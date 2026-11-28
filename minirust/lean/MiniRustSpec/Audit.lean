@@ -19870,16 +19870,25 @@ example {M : Type} [Gen.Memory M] [Interp.MemoryOps M]
   MiniRustSpec.UnalignedVolatileMR.mr_dense2Enum_decodeM_eq
   MiniRustSpec.UnalignedVolatileMR.mr_optionBool_invalid_niche_decodeM
   MiniRustSpec.UnalignedVolatileMR.mr_maybeUninitU32_decodeM
+  MiniRustSpec.UnalignedVolatileMR.mr_node_transitionRange_unique_id
+  MiniRustSpec.UnalignedVolatileMR.mr_node_access_unique_root_id
+  MiniRustSpec.UnalignedVolatileMR.mr_uint_encode_and_check
+  MiniRustSpec.UnalignedVolatileMR.mr_bm_load_single
+  MiniRustSpec.UnalignedVolatileMR.mr_tbm_load_single
+  MiniRustSpec.UnalignedVolatileMR.mr_bm_store_single
+  MiniRustSpec.UnalignedVolatileMR.mr_tbm_store_single
   MiniRustSpec.UnalignedVolatileMR.part0_non_vacuity_instances
   MiniRustSpec.UnalignedVolatileMR.V06.checkKnownAllocAlign_iff_mr
   MiniRustSpec.UnalignedVolatileMR.V06.rangesDisjoint_iff_mrRangesOverlap
+  MiniRustSpec.UnalignedVolatileMR.V06.sim_rawPtr_load_uint_mr_tb
+  MiniRustSpec.UnalignedVolatileMR.V06.sim_rawPtr_store_uint_mr_tb
   MiniRustSpec.UnalignedVolatileMR.V06.uninhabited_load_store_parity
   MiniRustSpec.UnalignedVolatileMR.V06.sparse_enum_tag_correspondence_M
   MiniRustSpec.UnalignedVolatileMR.V06.option_bool_invalid_niche_correspondence_M
   MiniRustSpec.UnalignedVolatileMR.V06.ptr_byte_unaligned_coherence_correspondence_M
   MiniRustSpec.UnalignedVolatileMR.V06.w_unaligned_load_store_u32
   MiniRustSpec.UnalignedVolatileMR.V06.w_static_mut_volatile_store_then_load
-  MiniRustSpec.UnalignedVolatileMR.V06.w_immutable_static_write_ub_and_bm_div
+  MiniRustSpec.UnalignedVolatileMR.V06.w_immutable_static_write_ub_and_div
   MiniRustSpec.UnalignedVolatileMR.V06.w_volatile_copy_overlap_and_nonoverlapping_ub
   MiniRustSpec.UnalignedVolatileMR.V06.w_volatile_set_and_zero_count_misaligned_ub
   MiniRustSpec.UnalignedVolatileMR.V06.w_tb_disabled_frozen_protector_ub
@@ -19889,13 +19898,15 @@ example {M : Type} [Gen.Memory M] [Interp.MemoryOps M]
   MiniRustSpec.UnalignedVolatileMR.V06.w_divergences
   MiniRustSpec.UnalignedVolatileMR.V08.checkKnownAllocAlign_iff_mr
   MiniRustSpec.UnalignedVolatileMR.V08.rangesDisjoint_iff_mrRangesOverlap
+  MiniRustSpec.UnalignedVolatileMR.V08.sim_rawPtr_load_uint_mr_tb
+  MiniRustSpec.UnalignedVolatileMR.V08.sim_rawPtr_store_uint_mr_tb
   MiniRustSpec.UnalignedVolatileMR.V08.uninhabited_load_store_parity
   MiniRustSpec.UnalignedVolatileMR.V08.dense2_enum_tag_correspondence_M
   MiniRustSpec.UnalignedVolatileMR.V08.option_bool_invalid_niche_correspondence_M
   MiniRustSpec.UnalignedVolatileMR.V08.ptr_byte_unaligned_coherence_correspondence_M
   MiniRustSpec.UnalignedVolatileMR.V08.w_unaligned_load_store_u32
   MiniRustSpec.UnalignedVolatileMR.V08.w_static_mut_volatile_store_then_load
-  MiniRustSpec.UnalignedVolatileMR.V08.w_immutable_static_write_ub_and_bm_div
+  MiniRustSpec.UnalignedVolatileMR.V08.w_immutable_static_write_ub_and_div
   MiniRustSpec.UnalignedVolatileMR.V08.w_volatile_copy_overlap_and_nonoverlapping_ub
   MiniRustSpec.UnalignedVolatileMR.V08.w_volatile_set_and_zero_count_misaligned_ub
   MiniRustSpec.UnalignedVolatileMR.V08.w_tb_disabled_frozen_protector_ub
@@ -19905,9 +19916,233 @@ example {M : Type} [Gen.Memory M] [Interp.MemoryOps M]
   MiniRustSpec.UnalignedVolatileMR.V08.w_divergences
   MiniRustSpec.UnalignedVolatileMR.align_and_overlap_lockstep_parity
   MiniRustSpec.UnalignedVolatileMR.option_bool_invalid_niche_parity
+  MiniRustSpec.UnalignedVolatileMR.evalTerminator_outcome_class_lockstep_parity
   MiniRustSpec.UnalignedVolatileMR.w_lockstep_parity
 
--- Explicit statement-type pins for `MiniRustSpec.UnalignedVolatileMR` (V06, V08, Parity).
+-- Explicit statement-type pins for `MiniRustSpec.UnalignedVolatileMR` (V06, V08, Simulation, Parity).
+open MiniRustSpec MiniRustSpec.UnalignedVolatileMR in
+example
+    (u : SimUintTy) (isVolatile requiresAlign : Bool)
+    (s : Trusted.Rustc.V2026_06_01.MirSemantics.MachineState)
+    (ga : Trusted.Rustc.V2026_06_01.MirAst.CapturedAllocation) (base off : Nat)
+    (target : Trusted.Rustc.V2026_06_01.MirSemantics.ResolvedCallTarget)
+    (argOps : List Trusted.Rustc.V2026_06_01.MirAst.Operand)
+    (destLoc : Nat) (targetBb : Trusted.Rustc.V2026_06_01.MirAst.BasicBlockIdx)
+    (m : Interp.Mach) (mtb : Interp.MachTB)
+    (tPtr : Trusted.Rustc.V2026_06_01.MirSemantics.Value) (mPtr : Interp.Ptr)
+    (mPtrTB : Gen.ThinPointer Gen.TreeBorrowsProvenance)
+    (hAllocId : ga.allocId ≠ 0)
+    (hAlign : u.width ≤ ga.align.bytes) (hBaseDiv : u.width ∣ base)
+    (hNoBor0 : Trusted.Rustc.V2026_06_01.MirSemantics.lookupBorrow s.memory.borrows ga.allocId = .none)
+    (hGlob : Trusted.Rustc.V2026_06_01.MirSemantics.lookupGlobalAlloc s.memory.globals ga.allocId = .some ga)
+    (hRelM : V06.RelGlobalAlloc ga base m) (hRelTB : V06.RelGlobalAllocTB ga base mtb)
+    (hRelPtr : V06.RelPtr ga off base tPtr mPtr mPtrTB)
+    (hPt : Trusted.Rustc.V2026_06_01.MirSemantics.resolveIntrinsicPointeeTy? target V06.wBody.localDecls V06.wLayouts argOps = .some (V06.simRigidTy u))
+    (hFull : Trusted.Rustc.V2026_06_01.MirSemantics.resolveIntrinsicPointeeFullTy V06.wBody.localDecls V06.wLayouts argOps (V06.simRigidTy u) =
+      { kind := V06.simRigidTy u, layoutIdx := V06.simLayIdx u })
+    (hDestTy : Trusted.Rustc.V2026_06_01.MirSemantics.placeTy V06.wBody.localDecls V06.wLayouts { local_ := destLoc, projection := [] } =
+      .some { kind := V06.simRigidTy u, layoutIdx := V06.simLayIdx u })
+    (hDestSlot : ∃ slot, Trusted.Sequence.get? s.frame.locals destLoc = .some slot ∧ slot ≠ .dead)
+    (hNoProt : Trusted.Rustc.V2026_06_01.MirSemantics.hasProtectedWriteConflict s.memory.borrows s.memory.activeProtectors
+      destLoc .none .nil 0 0 (Trusted.Sequence.length s.memory.callStack) = false) :
+    let aligned : Bool := if requiresAlign then decide (off % u.width = 0) else true
+    (aligned = false →
+      Trusted.Rustc.V2026_06_01.MirSemantics.evalRawPtrLoadCall isVolatile requiresAlign s target V06.wBody.localDecls V06.wLayouts argOps
+        [tPtr] s.frame.locals { local_ := destLoc, projection := [] } (.some targetBb) =
+        Trusted.Rustc.V2026_06_01.MirSemantics.MirStepNode.fail .ub ∧
+      (∃ msg, mrLoad requiresAlign m mPtr u.mrTy = .error (.ub msg)) ∧
+      (∃ msg, mrLoadTB requiresAlign mtb mPtrTB u.mrTy = .error (.ub msg))) ∧
+    (aligned = true → off + u.width > ga.bytes.length →
+      Trusted.Rustc.V2026_06_01.MirSemantics.evalRawPtrLoadCall isVolatile requiresAlign s target V06.wBody.localDecls V06.wLayouts argOps
+        [tPtr] s.frame.locals { local_ := destLoc, projection := [] } (.some targetBb) =
+        Trusted.Rustc.V2026_06_01.MirSemantics.MirStepNode.fail .ub ∧
+      (∃ msg, mrLoad requiresAlign m mPtr u.mrTy = .error (.ub msg)) ∧
+      (∃ msg, mrLoadTB requiresAlign mtb mPtrTB u.mrTy = .error (.ub msg))) ∧
+    (aligned = true → off + u.width ≤ ga.bytes.length →
+      ((ga.bytes.drop off).take u.width).mapM id = none →
+      Trusted.Rustc.V2026_06_01.MirSemantics.evalRawPtrLoadCall isVolatile requiresAlign s target V06.wBody.localDecls V06.wLayouts argOps
+        [tPtr] s.frame.locals { local_ := destLoc, projection := [] } (.some targetBb) =
+        Trusted.Rustc.V2026_06_01.MirSemantics.MirStepNode.fail .ub ∧
+      (∃ msg, mrLoad requiresAlign m mPtr u.mrTy = .error (.ub msg)) ∧
+      (∃ msg, mrLoadTB requiresAlign mtb mPtrTB u.mrTy = .error (.ub msg))) ∧
+    (∀ ds, aligned = true → off + u.width ≤ ga.bytes.length →
+      ((ga.bytes.drop off).take u.width).mapM id = some ds →
+      ∃ s' m' mtb',
+        Trusted.Rustc.V2026_06_01.MirSemantics.evalRawPtrLoadCall isVolatile requiresAlign s target V06.wBody.localDecls V06.wLayouts argOps
+          [tPtr] s.frame.locals { local_ := destLoc, projection := [] } (.some targetBb) =
+          Trusted.Rustc.V2026_06_01.MirSemantics.MirStepNode.step s' ∧
+        Trusted.Sequence.get? s'.frame.locals destLoc = .some (.init (.scalar ⟨Interp.leValue ds, u.width⟩)) ∧
+        mrLoad requiresAlign m mPtr u.mrTy = .ok (.Int (Interp.leValue ds), m') ∧
+        mrLoadTB requiresAlign mtb mPtrTB u.mrTy = .ok (.Int (Interp.leValue ds), mtb') ∧
+        V06.RelGlobalAlloc ga base m' ∧ V06.RelGlobalAllocTB ga base mtb') :=
+  V06.sim_rawPtr_load_uint_mr_tb u isVolatile requiresAlign s ga base off target argOps destLoc targetBb
+    m mtb tPtr mPtr mPtrTB hAllocId hAlign hBaseDiv hNoBor0 hGlob hRelM hRelTB hRelPtr hPt hFull hDestTy hDestSlot hNoProt
+
+open MiniRustSpec MiniRustSpec.UnalignedVolatileMR in
+example
+    (u : SimUintTy) (isVolatile requiresAlign : Bool)
+    (s : Trusted.Rustc.V2026_06_01.MirSemantics.MachineState)
+    (ga : Trusted.Rustc.V2026_06_01.MirAst.CapturedAllocation) (base off v : Nat)
+    (target : Trusted.Rustc.V2026_06_01.MirSemantics.ResolvedCallTarget)
+    (argOps : List Trusted.Rustc.V2026_06_01.MirAst.Operand)
+    (destLoc : Nat) (targetBb : Trusted.Rustc.V2026_06_01.MirAst.BasicBlockIdx)
+    (m : Interp.Mach) (mtb : Interp.MachTB)
+    (tPtr : Trusted.Rustc.V2026_06_01.MirSemantics.Value) (mPtr : Interp.Ptr)
+    (mPtrTB : Gen.ThinPointer Gen.TreeBorrowsProvenance)
+    (hAllocId : ga.allocId ≠ 0) (hMut : ga.mutability = .mut)
+    (hAlign : u.width ≤ ga.align.bytes) (hBaseDiv : u.width ∣ base)
+    (hv : v < 2 ^ (8 * u.width))
+    (hNoBor0 : Trusted.Rustc.V2026_06_01.MirSemantics.lookupBorrow s.memory.borrows ga.allocId = .none)
+    (hGlob : Trusted.Rustc.V2026_06_01.MirSemantics.lookupGlobalAlloc s.memory.globals ga.allocId = .some ga)
+    (hRelM : V06.RelGlobalAlloc ga base m) (hRelTB : V06.RelGlobalAllocTB ga base mtb)
+    (hRelPtr : V06.RelPtr ga off base tPtr mPtr mPtrTB)
+    (hPt : Trusted.Rustc.V2026_06_01.MirSemantics.resolveIntrinsicPointeeTy? target V06.wBody.localDecls V06.wLayouts argOps = .some (V06.simRigidTy u))
+    (hFull : Trusted.Rustc.V2026_06_01.MirSemantics.resolveIntrinsicPointeeFullTy V06.wBody.localDecls V06.wLayouts argOps (V06.simRigidTy u) =
+      { kind := V06.simRigidTy u, layoutIdx := V06.simLayIdx u })
+    (hDestTy : Trusted.Rustc.V2026_06_01.MirSemantics.placeTy V06.wBody.localDecls V06.wLayouts { local_ := destLoc, projection := [] } =
+      .some { kind := .tuple [], layoutIdx := 0 })
+    (hDestSlot : ∃ slot, Trusted.Sequence.get? s.frame.locals destLoc = .some slot ∧ slot ≠ .dead)
+    (hNoProt : Trusted.Rustc.V2026_06_01.MirSemantics.hasProtectedWriteConflict s.memory.borrows s.memory.activeProtectors
+      destLoc .none .nil 0 0 (Trusted.Sequence.length s.memory.callStack) = false) :
+    let aligned : Bool := if requiresAlign then decide (off % u.width = 0) else true
+    (aligned = false →
+      Trusted.Rustc.V2026_06_01.MirSemantics.evalRawPtrStoreCall isVolatile requiresAlign s target V06.wBody.localDecls V06.wLayouts argOps
+        [tPtr, .scalar ⟨v, u.width⟩] s.frame.locals { local_ := destLoc, projection := [] } (.some targetBb) =
+        Trusted.Rustc.V2026_06_01.MirSemantics.MirStepNode.fail .ub ∧
+      (∃ msg, mrStore requiresAlign m mPtr (.Int v) u.mrTy = .error (.ub msg)) ∧
+      (∃ msg, mrStoreTB requiresAlign mtb mPtrTB (.Int v) u.mrTy = .error (.ub msg))) ∧
+    (aligned = true → off + u.width > ga.bytes.length →
+      Trusted.Rustc.V2026_06_01.MirSemantics.evalRawPtrStoreCall isVolatile requiresAlign s target V06.wBody.localDecls V06.wLayouts argOps
+        [tPtr, .scalar ⟨v, u.width⟩] s.frame.locals { local_ := destLoc, projection := [] } (.some targetBb) =
+        Trusted.Rustc.V2026_06_01.MirSemantics.MirStepNode.fail .ub ∧
+      (∃ msg, mrStore requiresAlign m mPtr (.Int v) u.mrTy = .error (.ub msg)) ∧
+      (∃ msg, mrStoreTB requiresAlign mtb mPtrTB (.Int v) u.mrTy = .error (.ub msg))) ∧
+    (aligned = true → off + u.width ≤ ga.bytes.length →
+      ∃ s' ga' m' mtb',
+        Trusted.Rustc.V2026_06_01.MirSemantics.evalRawPtrStoreCall isVolatile requiresAlign s target V06.wBody.localDecls V06.wLayouts argOps
+          [tPtr, .scalar ⟨v, u.width⟩] s.frame.locals { local_ := destLoc, projection := [] } (.some targetBb) =
+          Trusted.Rustc.V2026_06_01.MirSemantics.MirStepNode.step s' ∧
+        Trusted.Rustc.V2026_06_01.MirSemantics.lookupGlobalAlloc s'.memory.globals ga.allocId = .some ga' ∧
+        ga' = { ga with
+          bytes := ga.bytes.take off ++ (Interp.leBytes v u.width).map some ++ ga.bytes.drop (off + u.width),
+          relocations := [] } ∧
+        mrStore requiresAlign m mPtr (.Int v) u.mrTy = .ok m' ∧
+        mrStoreTB requiresAlign mtb mPtrTB (.Int v) u.mrTy = .ok mtb' ∧
+        V06.RelGlobalAlloc ga' base m' ∧ V06.RelGlobalAllocTB ga' base mtb') :=
+  V06.sim_rawPtr_store_uint_mr_tb u isVolatile requiresAlign s ga base off v target argOps destLoc targetBb
+    m mtb tPtr mPtr mPtrTB hAllocId hMut hAlign hBaseDiv hv hNoBor0 hGlob hRelM hRelTB hRelPtr hPt hFull hDestTy hDestSlot hNoProt
+
+open MiniRustSpec MiniRustSpec.UnalignedVolatileMR in
+example
+    (u : SimUintTy) (isVolatile requiresAlign : Bool)
+    (s : Trusted.Rustc.V2026_08_01.MirSemantics.MachineState)
+    (ga : Trusted.Rustc.V2026_08_01.MirAst.CapturedAllocation) (base off : Nat)
+    (target : Trusted.Rustc.V2026_08_01.MirSemantics.ResolvedCallTarget)
+    (argOps : List Trusted.Rustc.V2026_08_01.MirAst.Operand)
+    (destLoc : Nat) (targetBb : Trusted.Rustc.V2026_08_01.MirAst.BasicBlockIdx)
+    (m : Interp.Mach) (mtb : Interp.MachTB)
+    (tPtr : Trusted.Rustc.V2026_08_01.MirSemantics.Value) (mPtr : Interp.Ptr)
+    (mPtrTB : Gen.ThinPointer Gen.TreeBorrowsProvenance)
+    (hAllocId : ga.allocId ≠ 0)
+    (hAlign : u.width ≤ ga.align.bytes) (hBaseDiv : u.width ∣ base)
+    (hNoBor0 : Trusted.Rustc.V2026_08_01.MirSemantics.lookupBorrow s.memory.borrows ga.allocId = .none)
+    (hGlob : Trusted.Rustc.V2026_08_01.MirSemantics.lookupGlobalAlloc s.memory.globals ga.allocId = .some ga)
+    (hRelM : V08.RelGlobalAlloc ga base m) (hRelTB : V08.RelGlobalAllocTB ga base mtb)
+    (hRelPtr : V08.RelPtr ga off base tPtr mPtr mPtrTB)
+    (hPt : Trusted.Rustc.V2026_08_01.MirSemantics.resolveIntrinsicPointeeTy? target V08.wBody.localDecls V08.wLayouts argOps = .some (V08.simRigidTy u))
+    (hFull : Trusted.Rustc.V2026_08_01.MirSemantics.resolveIntrinsicPointeeFullTy V08.wBody.localDecls V08.wLayouts argOps (V08.simRigidTy u) =
+      { kind := V08.simRigidTy u, layoutIdx := V08.simLayIdx u })
+    (hDestTy : Trusted.Rustc.V2026_08_01.MirSemantics.placeTy V08.wBody.localDecls V08.wLayouts { local_ := destLoc, projection := [] } =
+      .some { kind := V08.simRigidTy u, layoutIdx := V08.simLayIdx u })
+    (hDestSlot : ∃ slot, Trusted.Sequence.get? s.frame.locals destLoc = .some slot ∧ slot ≠ .dead)
+    (hNoProt : Trusted.Rustc.V2026_08_01.MirSemantics.hasProtectedWriteConflict s.memory.borrows s.memory.activeProtectors
+      destLoc .none .nil 0 0 (Trusted.Sequence.length s.memory.callStack) = false) :
+    let aligned : Bool := if requiresAlign then decide (off % u.width = 0) else true
+    (aligned = false →
+      Trusted.Rustc.V2026_08_01.MirSemantics.evalRawPtrLoadCall isVolatile requiresAlign s target V08.wBody.localDecls V08.wLayouts argOps
+        [tPtr] s.frame.locals { local_ := destLoc, projection := [] } (.some targetBb) =
+        Trusted.Rustc.V2026_08_01.MirSemantics.MirStepNode.fail .ub ∧
+      (∃ msg, mrLoad requiresAlign m mPtr u.mrTy = .error (.ub msg)) ∧
+      (∃ msg, mrLoadTB requiresAlign mtb mPtrTB u.mrTy = .error (.ub msg))) ∧
+    (aligned = true → off + u.width > ga.bytes.length →
+      Trusted.Rustc.V2026_08_01.MirSemantics.evalRawPtrLoadCall isVolatile requiresAlign s target V08.wBody.localDecls V08.wLayouts argOps
+        [tPtr] s.frame.locals { local_ := destLoc, projection := [] } (.some targetBb) =
+        Trusted.Rustc.V2026_08_01.MirSemantics.MirStepNode.fail .ub ∧
+      (∃ msg, mrLoad requiresAlign m mPtr u.mrTy = .error (.ub msg)) ∧
+      (∃ msg, mrLoadTB requiresAlign mtb mPtrTB u.mrTy = .error (.ub msg))) ∧
+    (aligned = true → off + u.width ≤ ga.bytes.length →
+      ((ga.bytes.drop off).take u.width).mapM id = none →
+      Trusted.Rustc.V2026_08_01.MirSemantics.evalRawPtrLoadCall isVolatile requiresAlign s target V08.wBody.localDecls V08.wLayouts argOps
+        [tPtr] s.frame.locals { local_ := destLoc, projection := [] } (.some targetBb) =
+        Trusted.Rustc.V2026_08_01.MirSemantics.MirStepNode.fail .ub ∧
+      (∃ msg, mrLoad requiresAlign m mPtr u.mrTy = .error (.ub msg)) ∧
+      (∃ msg, mrLoadTB requiresAlign mtb mPtrTB u.mrTy = .error (.ub msg))) ∧
+    (∀ ds, aligned = true → off + u.width ≤ ga.bytes.length →
+      ((ga.bytes.drop off).take u.width).mapM id = some ds →
+      ∃ s' m' mtb',
+        Trusted.Rustc.V2026_08_01.MirSemantics.evalRawPtrLoadCall isVolatile requiresAlign s target V08.wBody.localDecls V08.wLayouts argOps
+          [tPtr] s.frame.locals { local_ := destLoc, projection := [] } (.some targetBb) =
+          Trusted.Rustc.V2026_08_01.MirSemantics.MirStepNode.step s' ∧
+        Trusted.Sequence.get? s'.frame.locals destLoc = .some (.init (.scalar ⟨Interp.leValue ds, u.width⟩)) ∧
+        mrLoad requiresAlign m mPtr u.mrTy = .ok (.Int (Interp.leValue ds), m') ∧
+        mrLoadTB requiresAlign mtb mPtrTB u.mrTy = .ok (.Int (Interp.leValue ds), mtb') ∧
+        V08.RelGlobalAlloc ga base m' ∧ V08.RelGlobalAllocTB ga base mtb') :=
+  V08.sim_rawPtr_load_uint_mr_tb u isVolatile requiresAlign s ga base off target argOps destLoc targetBb
+    m mtb tPtr mPtr mPtrTB hAllocId hAlign hBaseDiv hNoBor0 hGlob hRelM hRelTB hRelPtr hPt hFull hDestTy hDestSlot hNoProt
+
+open MiniRustSpec MiniRustSpec.UnalignedVolatileMR in
+example
+    (u : SimUintTy) (isVolatile requiresAlign : Bool)
+    (s : Trusted.Rustc.V2026_08_01.MirSemantics.MachineState)
+    (ga : Trusted.Rustc.V2026_08_01.MirAst.CapturedAllocation) (base off v : Nat)
+    (target : Trusted.Rustc.V2026_08_01.MirSemantics.ResolvedCallTarget)
+    (argOps : List Trusted.Rustc.V2026_08_01.MirAst.Operand)
+    (destLoc : Nat) (targetBb : Trusted.Rustc.V2026_08_01.MirAst.BasicBlockIdx)
+    (m : Interp.Mach) (mtb : Interp.MachTB)
+    (tPtr : Trusted.Rustc.V2026_08_01.MirSemantics.Value) (mPtr : Interp.Ptr)
+    (mPtrTB : Gen.ThinPointer Gen.TreeBorrowsProvenance)
+    (hAllocId : ga.allocId ≠ 0) (hMut : ga.mutability = .mut)
+    (hAlign : u.width ≤ ga.align.bytes) (hBaseDiv : u.width ∣ base)
+    (hv : v < 2 ^ (8 * u.width))
+    (hNoBor0 : Trusted.Rustc.V2026_08_01.MirSemantics.lookupBorrow s.memory.borrows ga.allocId = .none)
+    (hGlob : Trusted.Rustc.V2026_08_01.MirSemantics.lookupGlobalAlloc s.memory.globals ga.allocId = .some ga)
+    (hRelM : V08.RelGlobalAlloc ga base m) (hRelTB : V08.RelGlobalAllocTB ga base mtb)
+    (hRelPtr : V08.RelPtr ga off base tPtr mPtr mPtrTB)
+    (hPt : Trusted.Rustc.V2026_08_01.MirSemantics.resolveIntrinsicPointeeTy? target V08.wBody.localDecls V08.wLayouts argOps = .some (V08.simRigidTy u))
+    (hFull : Trusted.Rustc.V2026_08_01.MirSemantics.resolveIntrinsicPointeeFullTy V08.wBody.localDecls V08.wLayouts argOps (V08.simRigidTy u) =
+      { kind := V08.simRigidTy u, layoutIdx := V08.simLayIdx u })
+    (hDestTy : Trusted.Rustc.V2026_08_01.MirSemantics.placeTy V08.wBody.localDecls V08.wLayouts { local_ := destLoc, projection := [] } =
+      .some { kind := .tuple [], layoutIdx := 0 })
+    (hDestSlot : ∃ slot, Trusted.Sequence.get? s.frame.locals destLoc = .some slot ∧ slot ≠ .dead)
+    (hNoProt : Trusted.Rustc.V2026_08_01.MirSemantics.hasProtectedWriteConflict s.memory.borrows s.memory.activeProtectors
+      destLoc .none .nil 0 0 (Trusted.Sequence.length s.memory.callStack) = false) :
+    let aligned : Bool := if requiresAlign then decide (off % u.width = 0) else true
+    (aligned = false →
+      Trusted.Rustc.V2026_08_01.MirSemantics.evalRawPtrStoreCall isVolatile requiresAlign s target V08.wBody.localDecls V08.wLayouts argOps
+        [tPtr, .scalar ⟨v, u.width⟩] s.frame.locals { local_ := destLoc, projection := [] } (.some targetBb) =
+        Trusted.Rustc.V2026_08_01.MirSemantics.MirStepNode.fail .ub ∧
+      (∃ msg, mrStore requiresAlign m mPtr (.Int v) u.mrTy = .error (.ub msg)) ∧
+      (∃ msg, mrStoreTB requiresAlign mtb mPtrTB (.Int v) u.mrTy = .error (.ub msg))) ∧
+    (aligned = true → off + u.width > ga.bytes.length →
+      Trusted.Rustc.V2026_08_01.MirSemantics.evalRawPtrStoreCall isVolatile requiresAlign s target V08.wBody.localDecls V08.wLayouts argOps
+        [tPtr, .scalar ⟨v, u.width⟩] s.frame.locals { local_ := destLoc, projection := [] } (.some targetBb) =
+        Trusted.Rustc.V2026_08_01.MirSemantics.MirStepNode.fail .ub ∧
+      (∃ msg, mrStore requiresAlign m mPtr (.Int v) u.mrTy = .error (.ub msg)) ∧
+      (∃ msg, mrStoreTB requiresAlign mtb mPtrTB (.Int v) u.mrTy = .error (.ub msg))) ∧
+    (aligned = true → off + u.width ≤ ga.bytes.length →
+      ∃ s' ga' m' mtb',
+        Trusted.Rustc.V2026_08_01.MirSemantics.evalRawPtrStoreCall isVolatile requiresAlign s target V08.wBody.localDecls V08.wLayouts argOps
+          [tPtr, .scalar ⟨v, u.width⟩] s.frame.locals { local_ := destLoc, projection := [] } (.some targetBb) =
+          Trusted.Rustc.V2026_08_01.MirSemantics.MirStepNode.step s' ∧
+        Trusted.Rustc.V2026_08_01.MirSemantics.lookupGlobalAlloc s'.memory.globals ga.allocId = .some ga' ∧
+        ga' = { ga with
+          bytes := ga.bytes.take off ++ (Interp.leBytes v u.width).map some ++ ga.bytes.drop (off + u.width),
+          relocations := [] } ∧
+        mrStore requiresAlign m mPtr (.Int v) u.mrTy = .ok m' ∧
+        mrStoreTB requiresAlign mtb mPtrTB (.Int v) u.mrTy = .ok mtb' ∧
+        V08.RelGlobalAlloc ga' base m' ∧ V08.RelGlobalAllocTB ga' base mtb') :=
+  V08.sim_rawPtr_store_uint_mr_tb u isVolatile requiresAlign s ga base off v target argOps destLoc targetBb
+    m mtb tPtr mPtr mPtrTB hAllocId hMut hAlign hBaseDiv hv hNoBor0 hGlob hRelM hRelTB hRelPtr hPt hFull hDestTy hDestSlot hNoProt
 example (allocAlign effOff reqAlign base : Nat)
     (hReqPos : 0 < reqAlign) (hStrong : reqAlign ≤ allocAlign) (hBaseAligned : reqAlign ∣ base) :
     (Trusted.Rustc.V2026_06_01.MirSemantics.checkKnownAllocAlign allocAlign effOff reqAlign = .ok () ↔

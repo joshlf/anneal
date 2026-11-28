@@ -28069,6 +28069,9 @@ example (gId : Nat) (al : Trusted.Rustc.V2026_08_01.Layout.Align) (mutbl : Trust
   LeanMiriSpec.UnalignedVolatileLM.miri_intrinsics_eval_volatile_set_memory
   LeanMiriSpec.UnalignedVolatileLM.miri_intrinsics_eval_copy_and_nonoverlapping
   LeanMiriSpec.UnalignedVolatileLM.miri_intrinsics_eval_vendor_unmatched_names
+  LeanMiriSpec.UnalignedVolatileLM.miri_copyWith_zero_count_misaligned_and_null_ub
+  LeanMiriSpec.UnalignedVolatileLM.miri_readDiscriminant_sparse_enum
+  LeanMiriSpec.UnalignedVolatileLM.miri_readDiscriminant_option_bool_niche
   LeanMiriSpec.UnalignedVolatileLM.miri_computeSizeInBytes_iff
   LeanMiriSpec.UnalignedVolatileLM.miri_alloc_writeScalar_readOnly_err
   LeanMiriSpec.UnalignedVolatileLM.miri_alloc_writeRepeatedByte_readOnly_err
@@ -28076,10 +28079,15 @@ example (gId : Nat) (al : Trusted.Rustc.V2026_08_01.Layout.Align) (mutbl : Trust
   LeanMiriSpec.UnalignedVolatileLM.miri_validity_checkScalar_u8_range_iff
   LeanMiriSpec.UnalignedVolatileLM.miri_tb_disabled_frozen_protector_ub
   LeanMiriSpec.UnalignedVolatileLM.miri_alloc_copy_overlap_eq_distinct
+  LeanMiriSpec.UnalignedVolatileLM.miri_partial_init_maybeuninit_u32_alloc
   LeanMiriSpec.UnalignedVolatileLM.part0_miri_non_vacuity_and_e2e_alloc_witnesses
   LeanMiriSpec.UnalignedVolatileLM.V06.wrappingRangeContains_iff_miri
   LeanMiriSpec.UnalignedVolatileLM.V06.isizeMax_overflow_iff_miri_64
   LeanMiriSpec.UnalignedVolatileLM.V06.isizeMax_overflow_iff_miri_32
+  LeanMiriSpec.UnalignedVolatileLM.V06.sim_volatile_load_intrinsics_eval
+  LeanMiriSpec.UnalignedVolatileLM.V06.sim_volatile_store_intrinsics_eval
+  LeanMiriSpec.UnalignedVolatileLM.V06.sim_volatile_set_memory_intrinsics_eval
+  LeanMiriSpec.UnalignedVolatileLM.V06.sim_volatile_copy_copyWith
   LeanMiriSpec.UnalignedVolatileLM.V06.uninhabited_never_correspondence
   LeanMiriSpec.UnalignedVolatileLM.V06.option_bool_invalid_niche_correspondence
   LeanMiriSpec.UnalignedVolatileLM.V06.immutable_static_write_correspondence
@@ -28090,12 +28098,17 @@ example (gId : Nat) (al : Trusted.Rustc.V2026_08_01.Layout.Align) (mutbl : Trust
   LeanMiriSpec.UnalignedVolatileLM.V06.w_volatile_copy_overlap_and_nonoverlapping_ub
   LeanMiriSpec.UnalignedVolatileLM.V06.w_volatile_set_and_isize_overflow_ub
   LeanMiriSpec.UnalignedVolatileLM.V06.w_tb_disabled_frozen_protector_ub
+  LeanMiriSpec.UnalignedVolatileLM.V06.w_maybeuninit_partial_init_union
   LeanMiriSpec.UnalignedVolatileLM.V06.w_ptr_byte_unaligned_static_mut
   LeanMiriSpec.UnalignedVolatileLM.V06.w_uninhabited_and_invalid_niche_and_non_vacuity
   LeanMiriSpec.UnalignedVolatileLM.V06.w_divergences
   LeanMiriSpec.UnalignedVolatileLM.V08.wrappingRangeContains_iff_miri
   LeanMiriSpec.UnalignedVolatileLM.V08.isizeMax_overflow_iff_miri_64
   LeanMiriSpec.UnalignedVolatileLM.V08.isizeMax_overflow_iff_miri_32
+  LeanMiriSpec.UnalignedVolatileLM.V08.sim_volatile_load_intrinsics_eval
+  LeanMiriSpec.UnalignedVolatileLM.V08.sim_volatile_store_intrinsics_eval
+  LeanMiriSpec.UnalignedVolatileLM.V08.sim_volatile_set_memory_intrinsics_eval
+  LeanMiriSpec.UnalignedVolatileLM.V08.sim_volatile_copy_copyWith
   LeanMiriSpec.UnalignedVolatileLM.V08.uninhabited_never_correspondence
   LeanMiriSpec.UnalignedVolatileLM.V08.option_bool_invalid_niche_correspondence
   LeanMiriSpec.UnalignedVolatileLM.V08.immutable_static_write_correspondence
@@ -28106,6 +28119,7 @@ example (gId : Nat) (al : Trusted.Rustc.V2026_08_01.Layout.Align) (mutbl : Trust
   LeanMiriSpec.UnalignedVolatileLM.V08.w_volatile_copy_overlap_and_nonoverlapping_ub
   LeanMiriSpec.UnalignedVolatileLM.V08.w_volatile_set_and_isize_overflow_ub
   LeanMiriSpec.UnalignedVolatileLM.V08.w_tb_disabled_frozen_protector_ub
+  LeanMiriSpec.UnalignedVolatileLM.V08.w_maybeuninit_partial_init_union
   LeanMiriSpec.UnalignedVolatileLM.V08.w_ptr_byte_unaligned_static_mut
   LeanMiriSpec.UnalignedVolatileLM.V08.w_uninhabited_and_invalid_niche_and_non_vacuity
   LeanMiriSpec.UnalignedVolatileLM.V08.w_divergences
@@ -28114,22 +28128,57 @@ example (gId : Nat) (al : Trusted.Rustc.V2026_08_01.Layout.Align) (mutbl : Trust
   LeanMiriSpec.UnalignedVolatileLM.pm_gap2_static_mut_live_and_readonly
   LeanMiriSpec.UnalignedVolatileLM.pm_gap3_zero_count_isize_and_uninhabited
   LeanMiriSpec.UnalignedVolatileLM.pm_gap4_tb_overlap_and_two_regime
+  LeanMiriSpec.UnalignedVolatileLM.pm_gap5_b1_empty_discriminant_table
   LeanMiriSpec.UnalignedVolatileLM.wrappingRange_and_isize_lockstep_parity
   LeanMiriSpec.UnalignedVolatileLM.option_bool_invalid_niche_lm_parity
+  LeanMiriSpec.UnalignedVolatileLM.evalTerminator_outcome_class_lockstep_parity_lm
   LeanMiriSpec.UnalignedVolatileLM.w_lm_lockstep_parity
 
--- Explicit statement-type pins for `LeanMiriSpec.UnalignedVolatileLM` (V06, V08, Postmortem, Parity).
+-- Explicit import-isolation audit in `LeanMiriSpec.Audit`: verify `LeanMiriSpec.UnalignedVolatileLM`
+-- (and `LeanMiriSpec.Audit` itself) has zero `MiniRustSpec.*` and zero `Anneal.*` imports.
+open Lean Elab Command in
+elab "#assert_unaligned_volatile_lm_import_isolation" : command => do
+  let env ← getEnv
+  for modName in env.header.moduleNames do
+    if (`MiniRustSpec).isPrefixOf modName || (`Anneal).isPrefixOf modName then
+      throwError "LeanMiriSpec.Audit / UnalignedVolatileLM must not import {modName}"
+  logInfo "[UNALIGNED-VOLATILE-LM-IMPORT-ISOLATION] ok=true"
+
+#assert_unaligned_volatile_lm_import_isolation
+
+-- Explicit statement-type pins for `LeanMiriSpec.UnalignedVolatileLM` (V06, V08, Discriminant, Postmortem, Parity).
 open Miri.ABI Miri.Interpreter LeanMiriSpec.UnalignedVolatileLM in
 example (elemSize : Size) (count : UInt64) :
-    Nat.blt (2 ^ 63 - 1) (count.toNat * elemSize.bytes.toNat) = true ↔
-      IntegerOps.computeSizeInBytes elemSize count lmIsizeMax64 = none :=
+    let trustedIsizeMax64 :=
+      Nat.sub (Nat.div (Trusted.Rustc.V2026_06_01.MirSemantics.scalarModulus
+        (Trusted.Rustc.V2026_06_01.MirSemantics.layoutPointerBytes V06.wLayouts)) 2) 1
+    trustedIsizeMax64 = 2 ^ 63 - 1 ∧
+    (Nat.ble (Nat.mul count.toNat elemSize.bytes.toNat) trustedIsizeMax64 = false ↔
+      IntegerOps.computeSizeInBytes elemSize count lmIsizeMax64 = none) :=
   LeanMiriSpec.UnalignedVolatileLM.V06.isizeMax_overflow_iff_miri_64 elemSize count
 
 open Miri.ABI Miri.Interpreter LeanMiriSpec.UnalignedVolatileLM in
 example (elemSize : Size) (count : UInt64) :
-    Nat.blt (2 ^ 31 - 1) (count.toNat * elemSize.bytes.toNat) = true ↔
-      IntegerOps.computeSizeInBytes elemSize count lmIsizeMax32 = none :=
+    let trustedIsizeMax32 :=
+      Nat.sub (Nat.div (Trusted.Rustc.V2026_08_01.MirSemantics.scalarModulus
+        (Trusted.Rustc.V2026_08_01.MirSemantics.layoutPointerBytes V08.wLayouts32)) 2) 1
+    trustedIsizeMax32 = 2 ^ 31 - 1 ∧
+    (Nat.ble (Nat.mul count.toNat elemSize.bytes.toNat) trustedIsizeMax32 = false ↔
+      IntegerOps.computeSizeInBytes elemSize count lmIsizeMax32 = none) :=
   LeanMiriSpec.UnalignedVolatileLM.V08.isizeMax_overflow_iff_miri_32 elemSize count
+
+open Miri.ABI Miri.Memory Miri.Interpreter LeanMiriSpec.UnalignedVolatileLM in
+example :
+    let h := sparseDiscriminantHooks [0, 2]
+    let mkOp (b : UInt8) : OpTy LeanMiriSpec.Correspondence.AnnealProv :=
+      ⟨.immediate (.scalar (Scalar.fromScalarInt (ScalarInt.ofUInt8 b))), vgSparseEnumLayout⟩
+    Discriminant.readDiscriminant h () (mkOp 0) () = .ok 0 () ∧
+    Discriminant.readDiscriminant h () (mkOp 2) () = .ok 1 () ∧
+    Discriminant.readDiscriminant h () (mkOp 1) () =
+      .error (.undefinedBehavior "InvalidTag(no declared discriminant)") () ∧
+    Discriminant.readDiscriminant h () (mkOp 3) () =
+      .error (.undefinedBehavior "InvalidTag(outside valid range)") () :=
+  LeanMiriSpec.UnalignedVolatileLM.miri_readDiscriminant_sparse_enum
 
 open Miri.ABI Miri.Memory LeanMiriSpec.UnalignedVolatileLM in
 example {Prov MachineError HookState : Type} [PointerProvenance Prov]
@@ -28156,6 +28205,464 @@ example {Prov MachineError HookState : Type} [PointerProvenance Prov]
     Validity.checkScalar mLay sc mayBeNull st =
       .error (.failure (.invalidScalarBits (BitVec.ofNat 128 b.toNat) mLay)) st :=
   LeanMiriSpec.UnalignedVolatileLM.option_bool_invalid_niche_lm_parity b hge mayBeNull st
+
+open Miri.ABI Miri.Memory Miri.Interpreter LeanMiriSpec.Correspondence LeanMiriSpec.UnalignedVolatileLM in
+example (st : VolatileGlobalState) (nonoverlapping : Bool) (srcAddr dstAddr : UInt64) :
+    let h := volatileGlobalIntrinsicHooks LeanMiriSpec.Correspondence.annealTargetDataLayout lmIsizeMax64
+    let cnt0 := vgUsizeOp LeanMiriSpec.Correspondence.annealTargetDataLayout 0
+    (srcAddr.toNat % 4 ≠ 0 →
+      Intrinsics.copyWith h.memory () (vgPtrOp LeanMiriSpec.Correspondence.annealTargetDataLayout .u32 st.allocId srcAddr)
+        (vgPtrOp LeanMiriSpec.Correspondence.annealTargetDataLayout .u32 st.allocId dstAddr) cnt0 nonoverlapping st =
+        .error (.undefinedBehavior "misaligned pointer") st) ∧
+    (srcAddr.toNat % 4 = 0 → dstAddr.toNat % 4 ≠ 0 →
+      Intrinsics.copyWith h.memory () (vgPtrOp LeanMiriSpec.Correspondence.annealTargetDataLayout .u32 st.allocId srcAddr)
+        (vgPtrOp LeanMiriSpec.Correspondence.annealTargetDataLayout .u32 st.allocId dstAddr) cnt0 nonoverlapping st =
+        .error (.undefinedBehavior "misaligned pointer") st) ∧
+    (Intrinsics.copyWith h.memory () (vgRawAddrOp LeanMiriSpec.Correspondence.annealTargetDataLayout .u32 0)
+        (vgRawAddrOp LeanMiriSpec.Correspondence.annealTargetDataLayout .u32 0) cnt0 nonoverlapping st = .ok () st) ∧
+    (Intrinsics.eval h () "volatile_set_memory" #[]
+        #[vgRawAddrOp LeanMiriSpec.Correspondence.annealTargetDataLayout .u32 0, vgU8Op 0, cnt0]
+        (.ret vgUnitLayout) (some 1) st =
+        .error (.undefinedBehavior "null pointer in write_bytes") st) :=
+  LeanMiriSpec.UnalignedVolatileLM.miri_copyWith_zero_count_misaligned_and_null_ub st nonoverlapping srcAddr dstAddr
+
+open Miri.MIR Miri.Memory Miri.Interpreter LeanMiriSpec.UnalignedVolatileLM in
+example {P S C V : Type} [PointerProvenance P]
+    (h : IntrinsicHooks P S C V) (hNoMath : h.mathHooks = none) (choice : C)
+    (types : Array TyId) (args : Array (OpTy P)) (dest : V) (ret : Option BasicBlockId) (st : S) :
+    (∀ name ∈ ["unaligned_volatile_load", "unaligned_volatile_store",
+               "volatile_copy_memory", "volatile_copy_nonoverlapping_memory",
+               "read_unaligned", "write_unaligned", "read_volatile", "write_volatile"],
+      Intrinsics.eval h choice name types args dest ret st = .ok false st) :=
+  LeanMiriSpec.UnalignedVolatileLM.miri_intrinsics_eval_vendor_unmatched_names h hNoMath choice types args dest ret st
+
+-- Statement-type pins for the 8 universal V06 & V08 volatile step simulation theorems
+-- (`volatile_load`, `volatile_store`, `volatile_set_memory`, `volatile_copy*`).
+open Miri.ABI Miri.Memory Miri.Interpreter LeanMiriSpec.Correspondence LeanMiriSpec.UnalignedVolatileLM in
+example :
+    ∀ (u : LMUintTy) (s : Trusted.Rustc.V2026_06_01.MirSemantics.MachineState)
+      (ga : Trusted.Rustc.V2026_06_01.MirAst.CapturedAllocation) (off : Nat)
+      (target : Trusted.Rustc.V2026_06_01.MirSemantics.ResolvedCallTarget)
+      (argOps : List Trusted.Rustc.V2026_06_01.MirAst.Operand)
+      (destLoc : Nat) (targetBb : Trusted.Rustc.V2026_06_01.MirAst.BasicBlockIdx)
+      (st : VolatileGlobalState) (initAll : Bool),
+      ga.allocId ≠ 0 →
+      u.width ≤ ga.align.bytes →
+      u.width ∣ st.baseAddr.toNat →
+      st.baseAddr.toNat + off + u.width < 2 ^ 64 →
+      Trusted.Rustc.V2026_06_01.MirSemantics.lookupBorrow s.memory.borrows ga.allocId = .none →
+      Trusted.Rustc.V2026_06_01.MirSemantics.lookupGlobalAlloc s.memory.globals ga.allocId = .some ga →
+      V06.RelGlobalAlloc ga st.baseAddr st.allocId st.alloc →
+      st.alloc.initializationMask = InitMask.new st.alloc.byteSize initAll →
+      ((initAll = true → ∃ raw : List UInt8, ga.bytes = raw.map some) ∧
+       (initAll = false → ga.bytes = List.replicate ga.bytes.length none)) →
+      Trusted.Rustc.V2026_06_01.MirSemantics.resolveIntrinsicPointeeTy? target V06.wBody.localDecls V06.wLayouts argOps = .some (V06.simRigidTy u) →
+      Trusted.Rustc.V2026_06_01.MirSemantics.resolveIntrinsicPointeeFullTy V06.wBody.localDecls V06.wLayouts argOps (V06.simRigidTy u) =
+        { kind := V06.simRigidTy u, layoutIdx := V06.simLayIdx u } →
+      Trusted.Rustc.V2026_06_01.MirSemantics.placeTy V06.wBody.localDecls V06.wLayouts { local_ := destLoc, projection := [] } =
+        .some { kind := V06.simRigidTy u, layoutIdx := V06.simLayIdx u } →
+      (∃ slot, Trusted.Sequence.get? s.frame.locals destLoc = .some slot ∧ slot ≠ .dead) →
+      Trusted.Rustc.V2026_06_01.MirSemantics.hasProtectedWriteConflict s.memory.borrows s.memory.activeProtectors
+        destLoc .none .nil 0 0 (Trusted.Sequence.length s.memory.callStack) = false →
+      let h := volatileGlobalIntrinsicHooks LeanMiriSpec.Correspondence.annealTargetDataLayout lmIsizeMax64
+      let ptrOp := vgPtrOp LeanMiriSpec.Correspondence.annealTargetDataLayout u st.allocId (st.baseAddr + UInt64.ofNat off)
+      let tRes := Trusted.Rustc.V2026_06_01.MirSemantics.evalRawPtrLoadCall true true s target V06.wBody.localDecls V06.wLayouts argOps
+        [.ptr ⟨ga.allocId, off⟩ 8] s.frame.locals { local_ := destLoc, projection := [] } (.some targetBb)
+      let mRes := Intrinsics.eval h () "volatile_load" #[] #[ptrOp] (.ret u.miriLayout) (some targetBb) st
+      (off % u.width ≠ 0 → tRes = Trusted.Rustc.V2026_06_01.MirSemantics.MirStepNode.fail .ub ∧ mRes = .error (.undefinedBehavior "misaligned pointer") st) ∧
+      (off % u.width = 0 → ga.bytes.length < off + u.width → tRes = Trusted.Rustc.V2026_06_01.MirSemantics.MirStepNode.fail .ub ∧ (∃ msg, mRes = .error (.undefinedBehavior msg) st)) ∧
+      (off % u.width = 0 → off + u.width ≤ ga.bytes.length → initAll = false → tRes = Trusted.Rustc.V2026_06_01.MirSemantics.MirStepNode.fail .ub ∧ (∃ msg, mRes = .error (.undefinedBehavior msg) st)) ∧
+      (off % u.width = 0 → off + u.width ≤ ga.bytes.length → initAll = true →
+        ∃ s' st' msc ds,
+          (ga.bytes.drop off).take u.width = ds.map some ∧
+          tRes = Trusted.Rustc.V2026_06_01.MirSemantics.MirStepNode.step s' ∧
+          Trusted.Sequence.get? s'.frame.locals destLoc = .some (.init (.scalar ⟨lmLeValue ds, u.width⟩)) ∧
+          mRes = .ok true st' ∧
+          st'.retVal? = some (Scalar.fromScalarInt msc) ∧
+          st'.nextBlock? = some targetBb ∧
+          LMUintScalarRel (lmLeValue ds) u.width msc ∧
+          V06.RelGlobalAlloc ga st'.baseAddr st'.allocId st'.alloc) :=
+  LeanMiriSpec.UnalignedVolatileLM.V06.sim_volatile_load_intrinsics_eval
+
+open Miri.ABI Miri.Memory Miri.Interpreter LeanMiriSpec.Correspondence LeanMiriSpec.UnalignedVolatileLM in
+example :
+    ∀ (u : LMUintTy) (s : Trusted.Rustc.V2026_08_01.MirSemantics.MachineState)
+      (ga : Trusted.Rustc.V2026_08_01.MirAst.CapturedAllocation) (off : Nat)
+      (target : Trusted.Rustc.V2026_08_01.MirSemantics.ResolvedCallTarget)
+      (argOps : List Trusted.Rustc.V2026_08_01.MirAst.Operand)
+      (destLoc : Nat) (targetBb : Trusted.Rustc.V2026_08_01.MirAst.BasicBlockIdx)
+      (st : VolatileGlobalState) (initAll : Bool),
+      ga.allocId ≠ 0 →
+      u.width ≤ ga.align.bytes →
+      u.width ∣ st.baseAddr.toNat →
+      st.baseAddr.toNat + off + u.width < 2 ^ 64 →
+      Trusted.Rustc.V2026_08_01.MirSemantics.lookupBorrow s.memory.borrows ga.allocId = .none →
+      Trusted.Rustc.V2026_08_01.MirSemantics.lookupGlobalAlloc s.memory.globals ga.allocId = .some ga →
+      V08.RelGlobalAlloc ga st.baseAddr st.allocId st.alloc →
+      st.alloc.initializationMask = InitMask.new st.alloc.byteSize initAll →
+      ((initAll = true → ∃ raw : List UInt8, ga.bytes = raw.map some) ∧
+       (initAll = false → ga.bytes = List.replicate ga.bytes.length none)) →
+      Trusted.Rustc.V2026_08_01.MirSemantics.resolveIntrinsicPointeeTy? target V08.wBody.localDecls V08.wLayouts argOps = .some (V08.simRigidTy u) →
+      Trusted.Rustc.V2026_08_01.MirSemantics.resolveIntrinsicPointeeFullTy V08.wBody.localDecls V08.wLayouts argOps (V08.simRigidTy u) =
+        { kind := V08.simRigidTy u, layoutIdx := V08.simLayIdx u } →
+      Trusted.Rustc.V2026_08_01.MirSemantics.placeTy V08.wBody.localDecls V08.wLayouts { local_ := destLoc, projection := [] } =
+        .some { kind := V08.simRigidTy u, layoutIdx := V08.simLayIdx u } →
+      (∃ slot, Trusted.Sequence.get? s.frame.locals destLoc = .some slot ∧ slot ≠ .dead) →
+      Trusted.Rustc.V2026_08_01.MirSemantics.hasProtectedWriteConflict s.memory.borrows s.memory.activeProtectors
+        destLoc .none .nil 0 0 (Trusted.Sequence.length s.memory.callStack) = false →
+      let h := volatileGlobalIntrinsicHooks LeanMiriSpec.Correspondence.annealTargetDataLayout lmIsizeMax64
+      let ptrOp := vgPtrOp LeanMiriSpec.Correspondence.annealTargetDataLayout u st.allocId (st.baseAddr + UInt64.ofNat off)
+      let tRes := Trusted.Rustc.V2026_08_01.MirSemantics.evalRawPtrLoadCall true true s target V08.wBody.localDecls V08.wLayouts argOps
+        [.ptr ⟨ga.allocId, off⟩ 8] s.frame.locals { local_ := destLoc, projection := [] } (.some targetBb)
+      let mRes := Intrinsics.eval h () "volatile_load" #[] #[ptrOp] (.ret u.miriLayout) (some targetBb) st
+      (off % u.width ≠ 0 → tRes = Trusted.Rustc.V2026_08_01.MirSemantics.MirStepNode.fail .ub ∧ mRes = .error (.undefinedBehavior "misaligned pointer") st) ∧
+      (off % u.width = 0 → ga.bytes.length < off + u.width → tRes = Trusted.Rustc.V2026_08_01.MirSemantics.MirStepNode.fail .ub ∧ (∃ msg, mRes = .error (.undefinedBehavior msg) st)) ∧
+      (off % u.width = 0 → off + u.width ≤ ga.bytes.length → initAll = false → tRes = Trusted.Rustc.V2026_08_01.MirSemantics.MirStepNode.fail .ub ∧ (∃ msg, mRes = .error (.undefinedBehavior msg) st)) ∧
+      (off % u.width = 0 → off + u.width ≤ ga.bytes.length → initAll = true →
+        ∃ s' st' msc ds,
+          (ga.bytes.drop off).take u.width = ds.map some ∧
+          tRes = Trusted.Rustc.V2026_08_01.MirSemantics.MirStepNode.step s' ∧
+          Trusted.Sequence.get? s'.frame.locals destLoc = .some (.init (.scalar ⟨lmLeValue ds, u.width⟩)) ∧
+          mRes = .ok true st' ∧
+          st'.retVal? = some (Scalar.fromScalarInt msc) ∧
+          st'.nextBlock? = some targetBb ∧
+          LMUintScalarRel (lmLeValue ds) u.width msc ∧
+          V08.RelGlobalAlloc ga st'.baseAddr st'.allocId st'.alloc) :=
+  LeanMiriSpec.UnalignedVolatileLM.V08.sim_volatile_load_intrinsics_eval
+
+open Miri.ABI Miri.Memory Miri.Interpreter LeanMiriSpec.Correspondence LeanMiriSpec.UnalignedVolatileLM in
+example :
+    ∀ (u : LMUintTy) (s : Trusted.Rustc.V2026_06_01.MirSemantics.MachineState)
+      (ga : Trusted.Rustc.V2026_06_01.MirAst.CapturedAllocation) (off v : Nat)
+      (target : Trusted.Rustc.V2026_06_01.MirSemantics.ResolvedCallTarget)
+      (argOps : List Trusted.Rustc.V2026_06_01.MirAst.Operand)
+      (destLoc : Nat) (targetBb : Trusted.Rustc.V2026_06_01.MirAst.BasicBlockIdx)
+      (st : VolatileGlobalState) (raw : List UInt8),
+      ga.allocId ≠ 0 →
+      u.width ≤ ga.align.bytes →
+      u.width ∣ st.baseAddr.toNat →
+      st.baseAddr.toNat + off + u.width < 2 ^ 64 →
+      v < 2 ^ (8 * u.width) →
+      Trusted.Rustc.V2026_06_01.MirSemantics.lookupBorrow s.memory.borrows ga.allocId = .none →
+      Trusted.Rustc.V2026_06_01.MirSemantics.lookupGlobalAlloc s.memory.globals ga.allocId = .some ga →
+      ga.bytes = raw.map some →
+      V06.RelGlobalAlloc ga st.baseAddr st.allocId st.alloc →
+      st.alloc.initializationMask = InitMask.new st.alloc.byteSize true →
+      Trusted.Rustc.V2026_06_01.MirSemantics.resolveIntrinsicPointeeTy? target V06.wBody.localDecls V06.wLayouts argOps = .some (V06.simRigidTy u) →
+      Trusted.Rustc.V2026_06_01.MirSemantics.resolveIntrinsicPointeeFullTy V06.wBody.localDecls V06.wLayouts argOps (V06.simRigidTy u) =
+        { kind := V06.simRigidTy u, layoutIdx := V06.simLayIdx u } →
+      Trusted.Rustc.V2026_06_01.MirSemantics.placeTy V06.wBody.localDecls V06.wLayouts { local_ := destLoc, projection := [] } =
+        .some { kind := .tuple [], layoutIdx := 0 } →
+      (∃ slot, Trusted.Sequence.get? s.frame.locals destLoc = .some slot ∧ slot ≠ .dead) →
+      Trusted.Rustc.V2026_06_01.MirSemantics.hasProtectedWriteConflict s.memory.borrows s.memory.activeProtectors
+        destLoc .none .nil 0 0 (Trusted.Sequence.length s.memory.callStack) = false →
+      let h := volatileGlobalIntrinsicHooks LeanMiriSpec.Correspondence.annealTargetDataLayout lmIsizeMax64
+      let ptrOp := vgPtrOp LeanMiriSpec.Correspondence.annealTargetDataLayout u st.allocId (st.baseAddr + UInt64.ofNat off)
+      let valOp := vgUintOp u v
+      let tRes := Trusted.Rustc.V2026_06_01.MirSemantics.evalRawPtrStoreCall true true s target V06.wBody.localDecls V06.wLayouts argOps
+        [.ptr ⟨ga.allocId, off⟩ 8, .scalar ⟨v, u.width⟩] s.frame.locals
+        { local_ := destLoc, projection := [] } (.some targetBb)
+      let mRes := Intrinsics.eval h () "volatile_store" #[] #[ptrOp, valOp] (.ret vgUnitLayout) (some targetBb) st
+      (off % u.width ≠ 0 → tRes = Trusted.Rustc.V2026_06_01.MirSemantics.MirStepNode.fail .ub ∧ mRes = .error (.undefinedBehavior "misaligned pointer") st) ∧
+      (off % u.width = 0 → ga.mutability = .not → tRes = Trusted.Rustc.V2026_06_01.MirSemantics.MirStepNode.fail .ub ∧ mRes = .error (.undefinedBehavior "write to read-only allocation") st) ∧
+      (off % u.width = 0 → ga.mutability = .mut → ga.bytes.length < off + u.width → tRes = Trusted.Rustc.V2026_06_01.MirSemantics.MirStepNode.fail .ub ∧ mRes = .error (.undefinedBehavior "memory access out of bounds") st) ∧
+      (off % u.width = 0 → ga.mutability = .mut → off + u.width ≤ ga.bytes.length →
+        ∃ s' ga' st',
+          tRes = Trusted.Rustc.V2026_06_01.MirSemantics.MirStepNode.step s' ∧
+          Trusted.Rustc.V2026_06_01.MirSemantics.lookupGlobalAlloc s'.memory.globals ga.allocId = .some ga' ∧
+          ga'.bytes = (raw.take off ++ lmLeBytes v u.width ++ raw.drop (off + u.width)).map some ∧
+          mRes = .ok true st' ∧
+          st'.nextBlock? = some targetBb ∧
+          V06.RelGlobalAlloc ga' st'.baseAddr st'.allocId st'.alloc) :=
+  LeanMiriSpec.UnalignedVolatileLM.V06.sim_volatile_store_intrinsics_eval
+
+open Miri.ABI Miri.Memory Miri.Interpreter LeanMiriSpec.Correspondence LeanMiriSpec.UnalignedVolatileLM in
+example :
+    ∀ (u : LMUintTy) (s : Trusted.Rustc.V2026_08_01.MirSemantics.MachineState)
+      (ga : Trusted.Rustc.V2026_08_01.MirAst.CapturedAllocation) (off v : Nat)
+      (target : Trusted.Rustc.V2026_08_01.MirSemantics.ResolvedCallTarget)
+      (argOps : List Trusted.Rustc.V2026_08_01.MirAst.Operand)
+      (destLoc : Nat) (targetBb : Trusted.Rustc.V2026_08_01.MirAst.BasicBlockIdx)
+      (st : VolatileGlobalState) (raw : List UInt8),
+      ga.allocId ≠ 0 →
+      u.width ≤ ga.align.bytes →
+      u.width ∣ st.baseAddr.toNat →
+      st.baseAddr.toNat + off + u.width < 2 ^ 64 →
+      v < 2 ^ (8 * u.width) →
+      Trusted.Rustc.V2026_08_01.MirSemantics.lookupBorrow s.memory.borrows ga.allocId = .none →
+      Trusted.Rustc.V2026_08_01.MirSemantics.lookupGlobalAlloc s.memory.globals ga.allocId = .some ga →
+      ga.bytes = raw.map some →
+      V08.RelGlobalAlloc ga st.baseAddr st.allocId st.alloc →
+      st.alloc.initializationMask = InitMask.new st.alloc.byteSize true →
+      Trusted.Rustc.V2026_08_01.MirSemantics.resolveIntrinsicPointeeTy? target V08.wBody.localDecls V08.wLayouts argOps = .some (V08.simRigidTy u) →
+      Trusted.Rustc.V2026_08_01.MirSemantics.resolveIntrinsicPointeeFullTy V08.wBody.localDecls V08.wLayouts argOps (V08.simRigidTy u) =
+        { kind := V08.simRigidTy u, layoutIdx := V08.simLayIdx u } →
+      Trusted.Rustc.V2026_08_01.MirSemantics.placeTy V08.wBody.localDecls V08.wLayouts { local_ := destLoc, projection := [] } =
+        .some { kind := .tuple [], layoutIdx := 0 } →
+      (∃ slot, Trusted.Sequence.get? s.frame.locals destLoc = .some slot ∧ slot ≠ .dead) →
+      Trusted.Rustc.V2026_08_01.MirSemantics.hasProtectedWriteConflict s.memory.borrows s.memory.activeProtectors
+        destLoc .none .nil 0 0 (Trusted.Sequence.length s.memory.callStack) = false →
+      let h := volatileGlobalIntrinsicHooks LeanMiriSpec.Correspondence.annealTargetDataLayout lmIsizeMax64
+      let ptrOp := vgPtrOp LeanMiriSpec.Correspondence.annealTargetDataLayout u st.allocId (st.baseAddr + UInt64.ofNat off)
+      let valOp := vgUintOp u v
+      let tRes := Trusted.Rustc.V2026_08_01.MirSemantics.evalRawPtrStoreCall true true s target V08.wBody.localDecls V08.wLayouts argOps
+        [.ptr ⟨ga.allocId, off⟩ 8, .scalar ⟨v, u.width⟩] s.frame.locals
+        { local_ := destLoc, projection := [] } (.some targetBb)
+      let mRes := Intrinsics.eval h () "volatile_store" #[] #[ptrOp, valOp] (.ret vgUnitLayout) (some targetBb) st
+      (off % u.width ≠ 0 → tRes = Trusted.Rustc.V2026_08_01.MirSemantics.MirStepNode.fail .ub ∧ mRes = .error (.undefinedBehavior "misaligned pointer") st) ∧
+      (off % u.width = 0 → ga.mutability = .not → tRes = Trusted.Rustc.V2026_08_01.MirSemantics.MirStepNode.fail .ub ∧ mRes = .error (.undefinedBehavior "write to read-only allocation") st) ∧
+      (off % u.width = 0 → ga.mutability = .mut → ga.bytes.length < off + u.width → tRes = Trusted.Rustc.V2026_08_01.MirSemantics.MirStepNode.fail .ub ∧ mRes = .error (.undefinedBehavior "memory access out of bounds") st) ∧
+      (off % u.width = 0 → ga.mutability = .mut → off + u.width ≤ ga.bytes.length →
+        ∃ s' ga' st',
+          tRes = Trusted.Rustc.V2026_08_01.MirSemantics.MirStepNode.step s' ∧
+          Trusted.Rustc.V2026_08_01.MirSemantics.lookupGlobalAlloc s'.memory.globals ga.allocId = .some ga' ∧
+          ga'.bytes = (raw.take off ++ lmLeBytes v u.width ++ raw.drop (off + u.width)).map some ∧
+          mRes = .ok true st' ∧
+          st'.nextBlock? = some targetBb ∧
+          V08.RelGlobalAlloc ga' st'.baseAddr st'.allocId st'.alloc) :=
+  LeanMiriSpec.UnalignedVolatileLM.V08.sim_volatile_store_intrinsics_eval
+
+open Miri.ABI Miri.Memory Miri.Interpreter LeanMiriSpec.Correspondence LeanMiriSpec.UnalignedVolatileLM in
+example :
+    ∀ (u : LMUintTy) (s : Trusted.Rustc.V2026_06_01.MirSemantics.MachineState)
+      (ga : Trusted.Rustc.V2026_06_01.MirAst.CapturedAllocation) (off : Nat)
+      (byte : UInt8) (count : UInt64)
+      (target : Trusted.Rustc.V2026_06_01.MirSemantics.ResolvedCallTarget)
+      (argOps : List Trusted.Rustc.V2026_06_01.MirAst.Operand)
+      (destLoc : Nat) (targetBb : Trusted.Rustc.V2026_06_01.MirAst.BasicBlockIdx)
+      (st : VolatileGlobalState) (raw : List UInt8),
+      ga.allocId ≠ 0 →
+      u.width ≤ ga.align.bytes →
+      off % u.width = 0 →
+      st.baseAddr.toNat + off < 2 ^ 64 →
+      Trusted.Rustc.V2026_06_01.MirSemantics.lookupBorrow s.memory.borrows ga.allocId = .none →
+      Trusted.Rustc.V2026_06_01.MirSemantics.lookupGlobalAlloc s.memory.globals ga.allocId = .some ga →
+      ga.bytes = raw.map some →
+      V06.RelGlobalAlloc ga st.baseAddr st.allocId st.alloc →
+      st.alloc.initializationMask = InitMask.new st.alloc.byteSize true →
+      Trusted.Rustc.V2026_06_01.MirSemantics.resolveIntrinsicPointeeTy? target V06.wBody.localDecls V06.wLayouts argOps = .some (V06.simRigidTy u) →
+      Trusted.Rustc.V2026_06_01.MirSemantics.resolveIntrinsicPointeeFullTy V06.wBody.localDecls V06.wLayouts argOps (V06.simRigidTy u) =
+        { kind := V06.simRigidTy u, layoutIdx := V06.simLayIdx u } →
+      Trusted.Rustc.V2026_06_01.MirSemantics.placeTy V06.wBody.localDecls V06.wLayouts { local_ := destLoc, projection := [] } =
+        .some { kind := .tuple [], layoutIdx := 0 } →
+      (∃ slot, Trusted.Sequence.get? s.frame.locals destLoc = .some slot ∧ slot ≠ .dead) →
+      Trusted.Rustc.V2026_06_01.MirSemantics.hasProtectedWriteConflict s.memory.borrows s.memory.activeProtectors
+        destLoc .none .nil 0 0 (Trusted.Sequence.length s.memory.callStack) = false →
+      let h := volatileGlobalIntrinsicHooks LeanMiriSpec.Correspondence.annealTargetDataLayout lmIsizeMax64
+      let dstOp := vgPtrOp LeanMiriSpec.Correspondence.annealTargetDataLayout u st.allocId (st.baseAddr + UInt64.ofNat off)
+      let tRes := Trusted.Rustc.V2026_06_01.MirSemantics.evalVolatileSetMemoryCall s target V06.wBody.localDecls V06.wLayouts argOps
+        [.ptr ⟨ga.allocId, off⟩ 8, .scalar ⟨byte.toNat, 1⟩, .scalar ⟨count.toNat, 8⟩]
+        s.frame.locals { local_ := destLoc, projection := [] } (.some targetBb)
+      let mRes := Intrinsics.eval h () "volatile_set_memory" #[]
+        #[dstOp, vgU8Op byte, vgUsizeOp LeanMiriSpec.Correspondence.annealTargetDataLayout count]
+        (.ret vgUnitLayout) (some targetBb) st
+      let total := count.toNat * u.width
+      (2 ^ 63 - 1 < total → tRes = Trusted.Rustc.V2026_06_01.MirSemantics.MirStepNode.fail .ub ∧ mRes = .error (.undefinedBehavior "overflow computing total size of write_bytes") st) ∧
+      (count = 0 →
+        ∃ s' st',
+          tRes = Trusted.Rustc.V2026_06_01.MirSemantics.MirStepNode.step s' ∧
+          Trusted.Rustc.V2026_06_01.MirSemantics.lookupGlobalAlloc s'.memory.globals ga.allocId = .some ga ∧
+          mRes = .ok true st' ∧
+          st'.nextBlock? = some targetBb ∧
+          V06.RelGlobalAlloc ga st'.baseAddr st'.allocId st'.alloc) ∧
+      (0 < count.toNat → total ≤ 2 ^ 63 - 1 → off + total ≤ ga.bytes.length → ga.mutability = .not →
+        tRes = Trusted.Rustc.V2026_06_01.MirSemantics.MirStepNode.fail .ub ∧ mRes = .error (.undefinedBehavior "write to read-only allocation") st) ∧
+      (0 < count.toNat → total ≤ 2 ^ 63 - 1 → off + total < 2 ^ 64 → ga.bytes.length < off + total →
+        tRes = Trusted.Rustc.V2026_06_01.MirSemantics.MirStepNode.fail .ub ∧ mRes = .error (.undefinedBehavior "memory access out of bounds") st) ∧
+      (0 < count.toNat → total ≤ 2 ^ 63 - 1 → off + total ≤ ga.bytes.length → ga.mutability = .mut →
+        ∃ s' ga' st',
+          tRes = Trusted.Rustc.V2026_06_01.MirSemantics.MirStepNode.step s' ∧
+          Trusted.Rustc.V2026_06_01.MirSemantics.lookupGlobalAlloc s'.memory.globals ga.allocId = .some ga' ∧
+          ga'.bytes = (raw.take off ++ List.replicate total byte ++ raw.drop (off + total)).map some ∧
+          mRes = .ok true st' ∧
+          st'.nextBlock? = some targetBb ∧
+          V06.RelGlobalAlloc ga' st'.baseAddr st'.allocId st'.alloc) :=
+  LeanMiriSpec.UnalignedVolatileLM.V06.sim_volatile_set_memory_intrinsics_eval
+
+open Miri.ABI Miri.Memory Miri.Interpreter LeanMiriSpec.Correspondence LeanMiriSpec.UnalignedVolatileLM in
+example :
+    ∀ (u : LMUintTy) (s : Trusted.Rustc.V2026_08_01.MirSemantics.MachineState)
+      (ga : Trusted.Rustc.V2026_08_01.MirAst.CapturedAllocation) (off : Nat)
+      (byte : UInt8) (count : UInt64)
+      (target : Trusted.Rustc.V2026_08_01.MirSemantics.ResolvedCallTarget)
+      (argOps : List Trusted.Rustc.V2026_08_01.MirAst.Operand)
+      (destLoc : Nat) (targetBb : Trusted.Rustc.V2026_08_01.MirAst.BasicBlockIdx)
+      (st : VolatileGlobalState) (raw : List UInt8),
+      ga.allocId ≠ 0 →
+      u.width ≤ ga.align.bytes →
+      off % u.width = 0 →
+      st.baseAddr.toNat + off < 2 ^ 64 →
+      Trusted.Rustc.V2026_08_01.MirSemantics.lookupBorrow s.memory.borrows ga.allocId = .none →
+      Trusted.Rustc.V2026_08_01.MirSemantics.lookupGlobalAlloc s.memory.globals ga.allocId = .some ga →
+      ga.bytes = raw.map some →
+      V08.RelGlobalAlloc ga st.baseAddr st.allocId st.alloc →
+      st.alloc.initializationMask = InitMask.new st.alloc.byteSize true →
+      Trusted.Rustc.V2026_08_01.MirSemantics.resolveIntrinsicPointeeTy? target V08.wBody.localDecls V08.wLayouts argOps = .some (V08.simRigidTy u) →
+      Trusted.Rustc.V2026_08_01.MirSemantics.resolveIntrinsicPointeeFullTy V08.wBody.localDecls V08.wLayouts argOps (V08.simRigidTy u) =
+        { kind := V08.simRigidTy u, layoutIdx := V08.simLayIdx u } →
+      Trusted.Rustc.V2026_08_01.MirSemantics.placeTy V08.wBody.localDecls V08.wLayouts { local_ := destLoc, projection := [] } =
+        .some { kind := .tuple [], layoutIdx := 0 } →
+      (∃ slot, Trusted.Sequence.get? s.frame.locals destLoc = .some slot ∧ slot ≠ .dead) →
+      Trusted.Rustc.V2026_08_01.MirSemantics.hasProtectedWriteConflict s.memory.borrows s.memory.activeProtectors
+        destLoc .none .nil 0 0 (Trusted.Sequence.length s.memory.callStack) = false →
+      let h := volatileGlobalIntrinsicHooks LeanMiriSpec.Correspondence.annealTargetDataLayout lmIsizeMax64
+      let dstOp := vgPtrOp LeanMiriSpec.Correspondence.annealTargetDataLayout u st.allocId (st.baseAddr + UInt64.ofNat off)
+      let tRes := Trusted.Rustc.V2026_08_01.MirSemantics.evalVolatileSetMemoryCall s target V08.wBody.localDecls V08.wLayouts argOps
+        [.ptr ⟨ga.allocId, off⟩ 8, .scalar ⟨byte.toNat, 1⟩, .scalar ⟨count.toNat, 8⟩]
+        s.frame.locals { local_ := destLoc, projection := [] } (.some targetBb)
+      let mRes := Intrinsics.eval h () "volatile_set_memory" #[]
+        #[dstOp, vgU8Op byte, vgUsizeOp LeanMiriSpec.Correspondence.annealTargetDataLayout count]
+        (.ret vgUnitLayout) (some targetBb) st
+      let total := count.toNat * u.width
+      (2 ^ 63 - 1 < total → tRes = Trusted.Rustc.V2026_08_01.MirSemantics.MirStepNode.fail .ub ∧ mRes = .error (.undefinedBehavior "overflow computing total size of write_bytes") st) ∧
+      (count = 0 →
+        ∃ s' st',
+          tRes = Trusted.Rustc.V2026_08_01.MirSemantics.MirStepNode.step s' ∧
+          Trusted.Rustc.V2026_08_01.MirSemantics.lookupGlobalAlloc s'.memory.globals ga.allocId = .some ga ∧
+          mRes = .ok true st' ∧
+          st'.nextBlock? = some targetBb ∧
+          V08.RelGlobalAlloc ga st'.baseAddr st'.allocId st'.alloc) ∧
+      (0 < count.toNat → total ≤ 2 ^ 63 - 1 → off + total ≤ ga.bytes.length → ga.mutability = .not →
+        tRes = Trusted.Rustc.V2026_08_01.MirSemantics.MirStepNode.fail .ub ∧ mRes = .error (.undefinedBehavior "write to read-only allocation") st) ∧
+      (0 < count.toNat → total ≤ 2 ^ 63 - 1 → off + total < 2 ^ 64 → ga.bytes.length < off + total →
+        tRes = Trusted.Rustc.V2026_08_01.MirSemantics.MirStepNode.fail .ub ∧ mRes = .error (.undefinedBehavior "memory access out of bounds") st) ∧
+      (0 < count.toNat → total ≤ 2 ^ 63 - 1 → off + total ≤ ga.bytes.length → ga.mutability = .mut →
+        ∃ s' ga' st',
+          tRes = Trusted.Rustc.V2026_08_01.MirSemantics.MirStepNode.step s' ∧
+          Trusted.Rustc.V2026_08_01.MirSemantics.lookupGlobalAlloc s'.memory.globals ga.allocId = .some ga' ∧
+          ga'.bytes = (raw.take off ++ List.replicate total byte ++ raw.drop (off + total)).map some ∧
+          mRes = .ok true st' ∧
+          st'.nextBlock? = some targetBb ∧
+          V08.RelGlobalAlloc ga' st'.baseAddr st'.allocId st'.alloc) :=
+  LeanMiriSpec.UnalignedVolatileLM.V08.sim_volatile_set_memory_intrinsics_eval
+
+open Miri.ABI Miri.Memory Miri.Interpreter LeanMiriSpec.Correspondence LeanMiriSpec.UnalignedVolatileLM in
+example :
+    ∀ (u : LMUintTy) (nonoverlapping : Bool)
+      (s : Trusted.Rustc.V2026_06_01.MirSemantics.MachineState)
+      (ga : Trusted.Rustc.V2026_06_01.MirAst.CapturedAllocation) (srcOff dstOff : Nat) (count : UInt64)
+      (target : Trusted.Rustc.V2026_06_01.MirSemantics.ResolvedCallTarget)
+      (argOps : List Trusted.Rustc.V2026_06_01.MirAst.Operand)
+      (destLoc : Nat) (targetBb : Trusted.Rustc.V2026_06_01.MirAst.BasicBlockIdx)
+      (st : VolatileGlobalState) (raw : List UInt8),
+      ga.allocId ≠ 0 →
+      u.width ≤ ga.align.bytes →
+      u.width ∣ st.baseAddr.toNat →
+      st.baseAddr.toNat + srcOff < 2 ^ 64 →
+      st.baseAddr.toNat + dstOff < 2 ^ 64 →
+      Trusted.Rustc.V2026_06_01.MirSemantics.lookupBorrow s.memory.borrows ga.allocId = .none →
+      Trusted.Rustc.V2026_06_01.MirSemantics.lookupGlobalAlloc s.memory.globals ga.allocId = .some ga →
+      ga.bytes = raw.map some →
+      V06.RelGlobalAlloc ga st.baseAddr st.allocId st.alloc →
+      st.alloc.initializationMask = InitMask.new st.alloc.byteSize true →
+      Trusted.Rustc.V2026_06_01.MirSemantics.resolveIntrinsicPointeeTy? target V06.wBody.localDecls V06.wLayouts argOps = .some (V06.simRigidTy u) →
+      Trusted.Rustc.V2026_06_01.MirSemantics.resolveIntrinsicPointeeFullTy V06.wBody.localDecls V06.wLayouts argOps (V06.simRigidTy u) =
+        { kind := V06.simRigidTy u, layoutIdx := V06.simLayIdx u } →
+      Trusted.Rustc.V2026_06_01.MirSemantics.placeTy V06.wBody.localDecls V06.wLayouts { local_ := destLoc, projection := [] } =
+        .some { kind := .tuple [], layoutIdx := 0 } →
+      (∃ slot, Trusted.Sequence.get? s.frame.locals destLoc = .some slot ∧ slot ≠ .dead) →
+      Trusted.Rustc.V2026_06_01.MirSemantics.hasProtectedWriteConflict s.memory.borrows s.memory.activeProtectors
+        destLoc .none .nil 0 0 (Trusted.Sequence.length s.memory.callStack) = false →
+      let h := volatileGlobalIntrinsicHooks LeanMiriSpec.Correspondence.annealTargetDataLayout lmIsizeMax64
+      let srcOp := vgPtrOp LeanMiriSpec.Correspondence.annealTargetDataLayout u st.allocId (st.baseAddr + UInt64.ofNat srcOff)
+      let dstOp := vgPtrOp LeanMiriSpec.Correspondence.annealTargetDataLayout u st.allocId (st.baseAddr + UInt64.ofNat dstOff)
+      let cntOp := vgUsizeOp LeanMiriSpec.Correspondence.annealTargetDataLayout count
+      let tRes := Trusted.Rustc.V2026_06_01.MirSemantics.evalVolatileCopyCall nonoverlapping s target V06.wBody.localDecls V06.wLayouts argOps
+        [.ptr ⟨ga.allocId, dstOff⟩ 8, .ptr ⟨ga.allocId, srcOff⟩ 8, .scalar ⟨count.toNat, 8⟩]
+        s.frame.locals { local_ := destLoc, projection := [] } (.some targetBb)
+      let mRes := Intrinsics.copyWith h.memory () srcOp dstOp cntOp nonoverlapping st
+      let total := count.toNat * u.width
+      (2 ^ 63 - 1 < total → tRes = Trusted.Rustc.V2026_06_01.MirSemantics.MirStepNode.fail .ub ∧ mRes = .error (.undefinedBehavior "overflow computing total size of copy") st) ∧
+      (total ≤ 2 ^ 63 - 1 → (srcOff % u.width ≠ 0 ∨ dstOff % u.width ≠ 0) → tRes = Trusted.Rustc.V2026_06_01.MirSemantics.MirStepNode.fail .ub ∧ mRes = .error (.undefinedBehavior "misaligned pointer") st) ∧
+      (srcOff % u.width = 0 → dstOff % u.width = 0 → count = 0 →
+        ∃ s', tRes = Trusted.Rustc.V2026_06_01.MirSemantics.MirStepNode.step s' ∧ Trusted.Rustc.V2026_06_01.MirSemantics.lookupGlobalAlloc s'.memory.globals ga.allocId = .some ga ∧ mRes = .ok () st ∧ V06.RelGlobalAlloc ga st.baseAddr st.allocId st.alloc) ∧
+      (srcOff % u.width = 0 → dstOff % u.width = 0 → 0 < count.toNat → total ≤ 2 ^ 63 - 1 →
+        srcOff + total ≤ ga.bytes.length → dstOff + total ≤ ga.bytes.length → ga.mutability = .not →
+        (nonoverlapping = false ∨ srcOff + total ≤ dstOff ∨ dstOff + total ≤ srcOff) →
+        tRes = Trusted.Rustc.V2026_06_01.MirSemantics.MirStepNode.fail .ub ∧ mRes = .error (.undefinedBehavior "write to read-only allocation") st) ∧
+      (srcOff % u.width = 0 → dstOff % u.width = 0 → 0 < count.toNat → total ≤ 2 ^ 63 - 1 →
+        srcOff + total < 2 ^ 64 → dstOff + total < 2 ^ 64 →
+        (ga.bytes.length < srcOff + total ∨ ga.bytes.length < dstOff + total) →
+        (nonoverlapping = false ∨ srcOff + total ≤ dstOff ∨ dstOff + total ≤ srcOff) →
+        tRes = Trusted.Rustc.V2026_06_01.MirSemantics.MirStepNode.fail .ub ∧ mRes = .error (.undefinedBehavior "memory access out of bounds") st) ∧
+      (srcOff % u.width = 0 → dstOff % u.width = 0 → 0 < count.toNat → total ≤ 2 ^ 63 - 1 →
+        srcOff + total ≤ ga.bytes.length → dstOff + total ≤ ga.bytes.length →
+        ga.mutability = .mut → nonoverlapping = true → srcOff < dstOff + total ∧ dstOff < srcOff + total →
+        tRes = Trusted.Rustc.V2026_06_01.MirSemantics.MirStepNode.fail .ub ∧ mRes = .error (.undefinedBehavior "copy_nonoverlapping ranges overlap") st) ∧
+      (srcOff % u.width = 0 → dstOff % u.width = 0 → 0 < count.toNat → total ≤ 2 ^ 63 - 1 →
+        srcOff + total ≤ ga.bytes.length → dstOff + total ≤ ga.bytes.length →
+        ga.mutability = .mut → (nonoverlapping = false ∨ srcOff + total ≤ dstOff ∨ dstOff + total ≤ srcOff) →
+        ∃ s' ga' st',
+          tRes = Trusted.Rustc.V2026_06_01.MirSemantics.MirStepNode.step s' ∧
+          Trusted.Rustc.V2026_06_01.MirSemantics.lookupGlobalAlloc s'.memory.globals ga.allocId = .some ga' ∧
+          ga'.bytes = (raw.take dstOff ++ (raw.drop srcOff).take total ++ raw.drop (dstOff + total)).map some ∧
+          mRes = .ok () st' ∧
+          V06.RelGlobalAlloc ga' st'.baseAddr st'.allocId st'.alloc) :=
+  LeanMiriSpec.UnalignedVolatileLM.V06.sim_volatile_copy_copyWith
+
+open Miri.ABI Miri.Memory Miri.Interpreter LeanMiriSpec.Correspondence LeanMiriSpec.UnalignedVolatileLM in
+example :
+    ∀ (u : LMUintTy) (nonoverlapping : Bool)
+      (s : Trusted.Rustc.V2026_08_01.MirSemantics.MachineState)
+      (ga : Trusted.Rustc.V2026_08_01.MirAst.CapturedAllocation) (srcOff dstOff : Nat) (count : UInt64)
+      (target : Trusted.Rustc.V2026_08_01.MirSemantics.ResolvedCallTarget)
+      (argOps : List Trusted.Rustc.V2026_08_01.MirAst.Operand)
+      (destLoc : Nat) (targetBb : Trusted.Rustc.V2026_08_01.MirAst.BasicBlockIdx)
+      (st : VolatileGlobalState) (raw : List UInt8),
+      ga.allocId ≠ 0 →
+      u.width ≤ ga.align.bytes →
+      u.width ∣ st.baseAddr.toNat →
+      st.baseAddr.toNat + srcOff < 2 ^ 64 →
+      st.baseAddr.toNat + dstOff < 2 ^ 64 →
+      Trusted.Rustc.V2026_08_01.MirSemantics.lookupBorrow s.memory.borrows ga.allocId = .none →
+      Trusted.Rustc.V2026_08_01.MirSemantics.lookupGlobalAlloc s.memory.globals ga.allocId = .some ga →
+      ga.bytes = raw.map some →
+      V08.RelGlobalAlloc ga st.baseAddr st.allocId st.alloc →
+      st.alloc.initializationMask = InitMask.new st.alloc.byteSize true →
+      Trusted.Rustc.V2026_08_01.MirSemantics.resolveIntrinsicPointeeTy? target V08.wBody.localDecls V08.wLayouts argOps = .some (V08.simRigidTy u) →
+      Trusted.Rustc.V2026_08_01.MirSemantics.resolveIntrinsicPointeeFullTy V08.wBody.localDecls V08.wLayouts argOps (V08.simRigidTy u) =
+        { kind := V08.simRigidTy u, layoutIdx := V08.simLayIdx u } →
+      Trusted.Rustc.V2026_08_01.MirSemantics.placeTy V08.wBody.localDecls V08.wLayouts { local_ := destLoc, projection := [] } =
+        .some { kind := .tuple [], layoutIdx := 0 } →
+      (∃ slot, Trusted.Sequence.get? s.frame.locals destLoc = .some slot ∧ slot ≠ .dead) →
+      Trusted.Rustc.V2026_08_01.MirSemantics.hasProtectedWriteConflict s.memory.borrows s.memory.activeProtectors
+        destLoc .none .nil 0 0 (Trusted.Sequence.length s.memory.callStack) = false →
+      let h := volatileGlobalIntrinsicHooks LeanMiriSpec.Correspondence.annealTargetDataLayout lmIsizeMax64
+      let srcOp := vgPtrOp LeanMiriSpec.Correspondence.annealTargetDataLayout u st.allocId (st.baseAddr + UInt64.ofNat srcOff)
+      let dstOp := vgPtrOp LeanMiriSpec.Correspondence.annealTargetDataLayout u st.allocId (st.baseAddr + UInt64.ofNat dstOff)
+      let cntOp := vgUsizeOp LeanMiriSpec.Correspondence.annealTargetDataLayout count
+      let tRes := Trusted.Rustc.V2026_08_01.MirSemantics.evalVolatileCopyCall nonoverlapping s target V08.wBody.localDecls V08.wLayouts argOps
+        [.ptr ⟨ga.allocId, dstOff⟩ 8, .ptr ⟨ga.allocId, srcOff⟩ 8, .scalar ⟨count.toNat, 8⟩]
+        s.frame.locals { local_ := destLoc, projection := [] } (.some targetBb)
+      let mRes := Intrinsics.copyWith h.memory () srcOp dstOp cntOp nonoverlapping st
+      let total := count.toNat * u.width
+      (2 ^ 63 - 1 < total → tRes = Trusted.Rustc.V2026_08_01.MirSemantics.MirStepNode.fail .ub ∧ mRes = .error (.undefinedBehavior "overflow computing total size of copy") st) ∧
+      (total ≤ 2 ^ 63 - 1 → (srcOff % u.width ≠ 0 ∨ dstOff % u.width ≠ 0) → tRes = Trusted.Rustc.V2026_08_01.MirSemantics.MirStepNode.fail .ub ∧ mRes = .error (.undefinedBehavior "misaligned pointer") st) ∧
+      (srcOff % u.width = 0 → dstOff % u.width = 0 → count = 0 →
+        ∃ s', tRes = Trusted.Rustc.V2026_08_01.MirSemantics.MirStepNode.step s' ∧ Trusted.Rustc.V2026_08_01.MirSemantics.lookupGlobalAlloc s'.memory.globals ga.allocId = .some ga ∧ mRes = .ok () st ∧ V08.RelGlobalAlloc ga st.baseAddr st.allocId st.alloc) ∧
+      (srcOff % u.width = 0 → dstOff % u.width = 0 → 0 < count.toNat → total ≤ 2 ^ 63 - 1 →
+        srcOff + total ≤ ga.bytes.length → dstOff + total ≤ ga.bytes.length → ga.mutability = .not →
+        (nonoverlapping = false ∨ srcOff + total ≤ dstOff ∨ dstOff + total ≤ srcOff) →
+        tRes = Trusted.Rustc.V2026_08_01.MirSemantics.MirStepNode.fail .ub ∧ mRes = .error (.undefinedBehavior "write to read-only allocation") st) ∧
+      (srcOff % u.width = 0 → dstOff % u.width = 0 → 0 < count.toNat → total ≤ 2 ^ 63 - 1 →
+        srcOff + total < 2 ^ 64 → dstOff + total < 2 ^ 64 →
+        (ga.bytes.length < srcOff + total ∨ ga.bytes.length < dstOff + total) →
+        (nonoverlapping = false ∨ srcOff + total ≤ dstOff ∨ dstOff + total ≤ srcOff) →
+        tRes = Trusted.Rustc.V2026_08_01.MirSemantics.MirStepNode.fail .ub ∧ mRes = .error (.undefinedBehavior "memory access out of bounds") st) ∧
+      (srcOff % u.width = 0 → dstOff % u.width = 0 → 0 < count.toNat → total ≤ 2 ^ 63 - 1 →
+        srcOff + total ≤ ga.bytes.length → dstOff + total ≤ ga.bytes.length →
+        ga.mutability = .mut → nonoverlapping = true → srcOff < dstOff + total ∧ dstOff < srcOff + total →
+        tRes = Trusted.Rustc.V2026_08_01.MirSemantics.MirStepNode.fail .ub ∧ mRes = .error (.undefinedBehavior "copy_nonoverlapping ranges overlap") st) ∧
+      (srcOff % u.width = 0 → dstOff % u.width = 0 → 0 < count.toNat → total ≤ 2 ^ 63 - 1 →
+        srcOff + total ≤ ga.bytes.length → dstOff + total ≤ ga.bytes.length →
+        ga.mutability = .mut → (nonoverlapping = false ∨ srcOff + total ≤ dstOff ∨ dstOff + total ≤ srcOff) →
+        ∃ s' ga' st',
+          tRes = Trusted.Rustc.V2026_08_01.MirSemantics.MirStepNode.step s' ∧
+          Trusted.Rustc.V2026_08_01.MirSemantics.lookupGlobalAlloc s'.memory.globals ga.allocId = .some ga' ∧
+          ga'.bytes = (raw.take dstOff ++ (raw.drop srcOff).take total ++ raw.drop (dstOff + total)).map some ∧
+          mRes = .ok () st' ∧
+          V08.RelGlobalAlloc ga' st'.baseAddr st'.allocId st'.alloc) :=
+  LeanMiriSpec.UnalignedVolatileLM.V08.sim_volatile_copy_copyWith
 
 -- Exhaustively verify standard axioms across all imported `LeanMiriSpec.*` and
 -- `Miri.*` modules AND every constant elaborated in `LeanMiriSpec.Audit` itself.

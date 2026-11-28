@@ -137,17 +137,21 @@ import MiniRustSpec.Audit
   scoped divergences (pinned by `#assert_ptr_byte_coherence_mr_audit` and
   `[PTR-BYTE-COHERENCE-AUDIT]`).
 * `MiniRustSpec.UnalignedVolatileMR`: Episode 2 dual-authority correspondence
-  for volatile and unaligned raw-pointer intrinsics and helpers across both
+  for volatile and unaligned raw-pointer operations across both
   `Mach = Machine<BasicMemory<x86_64>>` and `MachTB = Machine<TreeBorrowsMemory<x86_64>>`
-  in lockstep for `V2026_06_01` and `V2026_08_01`: universal alignment,
-  zero-count/ZST, uninhabited-type, `VariantsShape.multiple` (`Sparse`, `Dense2`,
-  `Option<bool>` niche), `MaybeUninit`, overlap/disjointness, and `PtrByteFrag`
-  correspondence laws, end-to-end 3-way `Trusted evalTerminator` ↔ `Mach` ↔ `MachTB`
-  witnesses (including live `static mut` read-after-write, immutable `static`
-  `MachTB` `Frozen` UB, Tree Borrows `Disabled`/`Frozen`/protector UB, overlapping
-  `volatile_copy_memory` vs `volatile_copy_nonoverlapping_memory`, and classified
-  divergences `DIV-MR-*`), pinned by `#assert_unaligned_volatile_mr_audit` and
-  `[UNALIGNED-VOLATILE-MR-AUDIT]`.
+  in lockstep for `V2026_06_01` and `V2026_08_01`: genuine `Trusted ↔ MiniRust`
+  global-allocation/pointer state relations (`RelGlobalAlloc`, `RelGlobalAllocTB`,
+  `RelPtr`), universal 3-way step-simulation theorems (`sim_rawPtr_load_uint_mr_tb`,
+  `sim_rawPtr_store_uint_mr_tb`) across all four `(isVolatile, requiresAlign)` regimes,
+  universal alignment, zero-count/ZST, uninhabited-type, `VariantsShape.multiple`
+  (`Sparse`, `Dense2`, `Option<bool>` niche), `MaybeUninit`, overlap/disjointness,
+  and `PtrByteFrag` correspondence laws, end-to-end 3-way `Trusted evalTerminator`
+  ↔ `Mach` ↔ `MachTB` witnesses (including live `static mut` read-after-write,
+  immutable `static` divergence `DIV-MR-IMMUTABLE-GLOBAL` on both `Mach` and
+  reachable `MachTB`, Tree Borrows `Disabled`/`Frozen`/protector UB on `.Stack`,
+  overlapping `volatile_copy_memory` vs `volatile_copy_nonoverlapping_memory`,
+  and `DIV-MR-NO-VOLATILE-INTRINSICS`), pinned by `#assert_unaligned_volatile_mr_audit`
+  and `[UNALIGNED-VOLATILE-MR-AUDIT]`.
 * `MiniRustSpec.Audit`: fails the build unless the main theorems use only the
   standard axioms.
 
