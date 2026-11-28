@@ -7395,7 +7395,10 @@ Checks, in order:
    exact-range Tree Borrows read with active protectors) and decoded with
    `decodeRawPtrLoadValue` (3-way typed validity).
 7. The loaded value is written to `destination` with
-   `writeIntrinsicReturnWithProtectors` (Tree Borrows and protector checks on
+   `writeRawPtrIntrinsicReturn` (forwarding to
+   `writeIntrinsicReturnWithProtectors`, except that a `.deref` destination
+   into an immutable `static` is `.ub` and into a `static mut` is
+   `.unsupported`; Tree Borrows and protector checks on
    the return place, `.deref` destinations, and `.ub` on a normal return from a
    diverging call `targetOpt = .none`).
 
@@ -7582,7 +7585,7 @@ Checks, in order:
    provenance pointer is written with `writeRawPtrEndpointBytes` (bounds,
    immutable-global `.ub`, exact-range Tree Borrows write with active
    protectors, round-trip commit to the stack local or live `static mut`).
-5. `()` is written to `destination` with `writeIntrinsicReturnWithProtectors`.
+5. `()` is written to `destination` with `writeRawPtrIntrinsicReturn`.
 
 Reference (`library/core/src/intrinsics/mod.rs` at commit
 `14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
@@ -7817,7 +7820,7 @@ Evaluate a direct call to `core::intrinsics::volatile_copy_nonoverlapping_memory
    `.uninit` and provenance, exact-range Tree Borrows read on `src` then write on
    `dst` with active protectors, immutable-global `.ub`, round-trip commit to
    stack locals or live `static mut` allocations).
-6. `()` is written to `destination` with `writeIntrinsicReturnWithProtectors`.
+6. `()` is written to `destination` with `writeRawPtrIntrinsicReturn`.
 
 Reference (`library/core/src/intrinsics/mod.rs` at commit
 `14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
@@ -8028,7 +8031,7 @@ Evaluate a direct call to
    bytes equal to `val` (bounds, immutable-global `.ub`, exact-range Tree
    Borrows write with active protectors, round-trip commit to the stack local or
    live `static mut`).
-5. `()` is written to `destination` with `writeIntrinsicReturnWithProtectors`.
+5. `()` is written to `destination` with `writeRawPtrIntrinsicReturn`.
 
 Reference (`library/core/src/intrinsics/mod.rs` at commit
 `14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
