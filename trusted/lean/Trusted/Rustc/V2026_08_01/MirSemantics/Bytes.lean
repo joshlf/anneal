@@ -1818,6 +1818,34 @@ def encodeValueToBytes :
     | _ => .none
 
 /--
+Test whether every variant shape of a `VariantsShape.multiple` enum is fieldless
+(`FieldsShape.arbitrary .nil _`).
+
+Reference (`compiler/rustc_abi/src/lib.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_abi/src/lib.rs#L1950-L1954>
+
+> "    /// Enum-likes with more than one variant: each variant comes with
+>     /// a *discriminant* (usually the same as the variant index but the user can
+>     /// assign explicit discriminant values). That discriminant gets encoded
+>     /// as a *tag* on the machine."
+
+Modeling choice (supplied compiler fact): `TypeLayout` does not record `rustc`'s
+`TagEncoding`. A niche-encoded tag lives inside a field of the untagged
+(dataful) variant, so an enum whose variants are all fieldless has no field that
+could host a niche and its tag field holds the discriminant itself. Only under
+this structural condition do the byte decoder and validators interpret tag bits
+as a discriminant; every other multi-variant layout fails closed.
+-/
+@[reducible]
+def allVariantShapesFieldless : List FieldsShape → Bool
+  | .nil => true
+  | shape :: rest =>
+    match shape with
+    | .arbitrary .nil _ => allVariantShapesFieldless rest
+    | _ => false
+
+/--
 Fuel-bounded byte-level decoder converting a little-endian `List AbstractByte`
 into a runtime `Value` of type `ty` under `layouts`.
 
@@ -2239,26 +2267,12 @@ def decodeValueFromBytes :
               with
               | .some vals => .some (.aggregate variantIdx vals)
               | .none => .none
-          | .multiple tagLayout tagField variantShapes =>
-            match l.fields, scalarLayoutByteWidth tagLayout ptrBytes with
-            | .arbitrary outerOffsets _, .some tagSz =>
-              match get? outerOffsets tagField with
-              | .none => .none
-              | .some tagOff =>
-                match sliceAbstractBytes bytes tagOff.bytes tagSz with
-                | .none => .none
-                | .some tagSlice =>
-                  match decodeScalarLayoutBytes tagLayout tagSlice ptrBytes with
-                  | .some (.scalar tagSc) =>
-                    let varIdx := tagSc.bits
-                    match get? variantShapes varIdx with
-                    | .some (.arbitrary varOffsets _) =>
-                      match decodeFieldsBySpan bytes l.size.bytes varOffsets with
-                      | .some vals => .some (.aggregate varIdx vals)
-                      | .none => .none
-                    | _ => .none
-                  | _ => .none
-            | _, _ => .none
+          | .multiple _ _ _ =>
+            -- V2026_08_01 `TypeLayout` carries neither `TagEncoding`,
+            -- `variantDiscriminants`, nor per-variant `fieldLayouts`, so
+            -- multi-variant enums must fail closed rather than decoding
+            -- unvalidated payload bytes or guessing a discriminant-to-variant map.
+            .none
     | _ => .none
 
 end Trusted.Rustc.V2026_08_01.MirSemantics

@@ -560,6 +560,7 @@ theorem evalDirectRustIntrinsic?_frames {s : MachineState} {currentBody : Option
       | exact writeIntrinsicScalarResult_frames _ _ _ _ _
       | exact evalNonSelectIntrinsicCall_frames _ _ _ _ _ _ _ _ _ _
       | exact evalCoreMemPtrIntrinsicCall?_frames ‹_›
+      | exact evalUnlinkedPtrAccessCall?_frames ‹_›
       | exact applyUnwindAction_frames ‹_›
       | (dsimp only)
       | split)

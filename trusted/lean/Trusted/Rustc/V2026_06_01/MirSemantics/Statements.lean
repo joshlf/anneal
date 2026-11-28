@@ -15148,8 +15148,11 @@ def validateArrayChunksWith
         validateArrayChunksWith validateElem bytes elemSize stride (Nat.add curOff stride) rem
 
 /--
-Test whether every variant shape of a `VariantsShape.multiple` enum is fieldless
-(`FieldsShape.arbitrary .nil _`).
+Locate the byte offset and width `(tagOffset, tagByteWidth)` of the tag field
+`tagField` of a `VariantsShape.multiple` enum layout `l`, supporting both
+`FieldsShape.arbitrary` outer field offsets and scalar-represented
+`FieldsShape.primitive` layouts (`tagField = 0`, `tagSz = l.size.bytes`).
+Returns `.none` when the layout does not determine the tag location or width.
 
 Reference (`compiler/rustc_abi/src/lib.rs` at commit
 `14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
@@ -15159,27 +15162,32 @@ Reference (`compiler/rustc_abi/src/lib.rs` at commit
 >     /// a *discriminant* (usually the same as the variant index but the user can
 >     /// assign explicit discriminant values). That discriminant gets encoded
 >     /// as a *tag* on the machine."
-
-Modeling choice (supplied compiler fact): `TypeLayout` does not record `rustc`'s
-`TagEncoding`. A niche-encoded tag lives inside a field of the untagged
-(dataful) variant, so an enum whose variants are all fieldless has no field that
-could host a niche and its tag field holds the discriminant itself. Only under
-this structural condition do the byte and value validators below interpret tag
-bits as a discriminant; every other multi-variant layout fails closed.
 -/
 @[reducible]
-def allVariantShapesFieldless : List FieldsShape → Bool
-  | .nil => true
-  | shape :: rest =>
-    match shape with
-    | .arbitrary .nil _ => allVariantShapesFieldless rest
-    | _ => false
+def multiVariantTagOffAndSz?
+    (layouts : LayoutTable)
+    (l : TypeLayout)
+    (tagLayout : ScalarLayout)
+    (tagField : Nat) :
+    Option (Nat × Nat) :=
+  match l.fields, scalarLayoutTargetByteWidth layouts tagLayout with
+  | .arbitrary outerOffsets _, .some tagSz =>
+    match get? outerOffsets tagField with
+    | .none => .none
+    | .some tagOff => .some (tagOff.bytes, tagSz)
+  | .primitive, .some tagSz =>
+    match Bool.and (Nat.beq tagField 0) (Nat.beq tagSz l.size.bytes) with
+    | true =>
+      match l.backendRepr with
+      | .scalar _ => .some (0, tagSz)
+      | _ => .none
+    | false => .none
+  | _, _ => .none
 
 /--
-Locate the tag bytes of a `VariantsShape.multiple` enum whose outer
-`FieldsShape.arbitrary` offsets place the tag field `tagField`, returning
-`(tagOffset, tagByteWidth, tagSlice)` from the enum's byte image `bytes`, or
-`.none` when the layout does not determine them.
+Locate the tag bytes of a `VariantsShape.multiple` enum (`multiVariantTagOffAndSz?`),
+returning `(tagOffset, tagByteWidth, tagSlice)` from the enum's byte image
+`bytes`, or `.none` when the layout does not determine them.
 
 Reference (`compiler/rustc_abi/src/lib.rs` at commit
 `14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
@@ -15198,26 +15206,27 @@ def multiVariantTagSlice?
     (tagField : Nat)
     (bytes : List AbstractByte) :
     Option (Nat × Nat × List AbstractByte) :=
-  match l.fields, scalarLayoutTargetByteWidth layouts tagLayout with
-  | .arbitrary outerOffsets _, .some tagSz =>
-    match get? outerOffsets tagField with
+  match multiVariantTagOffAndSz? layouts l tagLayout tagField with
+  | .none => .none
+  | .some (tagOff, tagSz) =>
+    match sliceAbstractBytes bytes tagOff tagSz with
+    | .some tagSlice => .some (tagOff, tagSz, tagSlice)
     | .none => .none
-    | .some tagOff =>
-      match sliceAbstractBytes bytes tagOff.bytes tagSz with
-      | .some tagSlice => .some (tagOff.bytes, tagSz, tagSlice)
-      | .none => .none
-  | _, _ => .none
 
 /--
 3-way validity of the byte image `bytes` (already of length `l.size.bytes`) of a
 `VariantsShape.multiple tagLayout tagField variantShapes` enum layout `l`:
-1. The tag bytes must satisfy `tagLayout` (`validateScalarLayoutBytes`): an
-   uninitialized tag byte, provenance in an integer tag, or a tag outside the
-   tag's `WrappingRange` is `.ub` under either tag encoding.
+1. `tagLayout` must be `.initialized _ vr` (a `.union` tag fails closed
+   `.unsupported`). The tag bytes must satisfy `tagLayout`
+   (`validateScalarLayoutBytes`): an uninitialized tag byte, provenance in an
+   integer tag, or a tag outside the tag's `WrappingRange` is `.ub` under either
+   tag encoding.
 2. When every variant is fieldless (`allVariantShapesFieldless`), the tag is the
-   discriminant: a tag that names no variant (`resolveEnumVariantIdxByTag`, or a
-   default index `≥ length variantShapes`) is `.ub`, otherwise the value is
-   `.valid` (no other byte is data).
+   discriminant. After verifying `l.variantDiscriminants` is either empty
+   (default `0 .. n - 1`) or has length `length variantShapes`, a tag that names
+   no variant (`resolveEnumVariantIdxByTag`, or a default index `≥ length
+   variantShapes`) is `.ub`, otherwise the value is `.valid` (no other byte is
+   data).
 3. Otherwise the tag encoding (direct or niche) and the payload field types of
    the active variant are not recorded in `TypeLayout`, so a range-valid tag
    fails closed `.unsupported` (never accepting unvalidated payload bytes).
@@ -15244,33 +15253,44 @@ def validateMultiVariantTagBytes
     (variantShapes : List FieldsShape)
     (bytes : List AbstractByte) :
     TypedValidity :=
-  match multiVariantTagSlice? layouts l tagLayout tagField bytes with
-  | .none => .unsupported
-  | .some (_, _, tagSlice) =>
-    match validateScalarLayoutBytes mem layouts tagLayout tagSlice with
-    | .ub => .ub
-    | .unsupported => .unsupported
-    | .valid =>
-      match allVariantShapesFieldless variantShapes with
-      | false => .unsupported
-      | true =>
-        match decodeScalarBytes tagSlice false with
-        | .none => .unsupported
-        | .some (tagSc, _) =>
-          match resolveEnumVariantIdxByTag l.variantDiscriminants tagSc.bits with
-          | .none => .ub
-          | .some varIdx =>
-            match Nat.blt varIdx (length variantShapes) with
-            | true => .valid
-            | false => .ub
+  match tagLayout with
+  | .union _ => .unsupported
+  | .initialized _ _ =>
+    match multiVariantTagSlice? layouts l tagLayout tagField bytes with
+    | .none => .unsupported
+    | .some (_, _, tagSlice) =>
+      match validateScalarLayoutBytes mem layouts tagLayout tagSlice with
+      | .ub => .ub
+      | .unsupported => .unsupported
+      | .valid =>
+        match allVariantShapesFieldless variantShapes with
+        | false => .unsupported
+        | true =>
+          let discrsConsistent : Bool :=
+            match l.variantDiscriminants with
+            | .nil => true
+            | ds => Nat.beq (length ds) (length variantShapes)
+          match discrsConsistent with
+          | false => .unsupported
+          | true =>
+            match decodeScalarBytes tagSlice false with
+            | .none => .unsupported
+            | .some (tagSc, _) =>
+              match resolveEnumVariantIdxByTag l.variantDiscriminants tagSc.bits with
+              | .none => .ub
+              | .some varIdx =>
+                match Nat.blt varIdx (length variantShapes) with
+                | true => .valid
+                | false => .ub
 
 /--
 Decode the byte image `bytes` of a `VariantsShape.multiple` enum layout `l` whose
 variants are all fieldless (`allVariantShapesFieldless`) to
 `Value.aggregate varIdx .nil`, where `varIdx` is the variant named by the tag
-(`resolveEnumVariantIdxByTag`). Returns `.none` for any other layout, an
-undetermined tag, or a tag naming no variant. Callers must validate `bytes` with
-`validateMultiVariantTagBytes` first.
+(`resolveEnumVariantIdxByTag`). Returns `.none` for any other layout, a `.union`
+tag, inconsistent `variantDiscriminants`, an undetermined tag, or a tag naming
+no variant. Callers must validate `bytes` with `validateMultiVariantTagBytes`
+first.
 
 Reference (The Rust Reference 1.98.0, "Behavior considered undefined"):
 <https://doc.rust-lang.org/1.98.0/reference/behavior-considered-undefined.html#r-undefined.validity.enum>
@@ -15284,10 +15304,14 @@ def decodeFieldlessEnumBytes?
     (bytes : List AbstractByte) :
     Option Value :=
   match l.variants with
-  | .multiple tagLayout tagField variantShapes =>
+  | .multiple (.initialized pk vr) tagField variantShapes =>
+    let discrsConsistent : Bool :=
+      match l.variantDiscriminants with
+      | .nil => true
+      | ds => Nat.beq (length ds) (length variantShapes)
     match
-      allVariantShapesFieldless variantShapes,
-      multiVariantTagSlice? layouts l tagLayout tagField bytes
+      Bool.and (allVariantShapesFieldless variantShapes) discrsConsistent,
+      multiVariantTagSlice? layouts l (.initialized pk vr) tagField bytes
     with
     | true, .some (_, _, tagSlice) =>
       match decodeScalarBytes tagSlice false with
@@ -15332,11 +15356,15 @@ def fieldlessEnumTagBits?
       | false => .none
 
 /--
-Encode the value `v = Value.aggregate varIdx .nil` of a `VariantsShape.multiple`
-enum layout `l` whose variants are all fieldless into its byte image: the tag
-bytes (`fieldlessEnumTagBits?`, little-endian, no provenance) at the tag field's
-offset, every other byte `.uninit`. Returns `.none` for any other layout or
-value, or an out-of-range `varIdx`.
+Encode a value of a `VariantsShape.multiple` enum layout `l` whose variants are
+all fieldless into its byte image:
+- `Value.aggregate varIdx .nil` (from `Rvalue.aggregate`): writes
+  `fieldlessEnumTagBits?` in little-endian order at the tag offset;
+- `Value.scalar sc` (from `ConstValue.scalar` enum constants): verifies `sc`
+  matches the tag width, `WrappingRange`, and a valid variant discriminant and
+  writes `sc` at the tag offset;
+with every other byte `.uninit`. Returns `.none` for any other layout or value,
+or an invalid/out-of-range variant or discriminant.
 
 Reference (The Rust Reference 1.98.0, "Behavior considered undefined"):
 <https://doc.rust-lang.org/1.98.0/reference/behavior-considered-undefined.html#r-undefined.validity.enum>
@@ -15349,38 +15377,67 @@ def encodeFieldlessEnumValue?
     (l : TypeLayout)
     (v : Value) :
     Option (List AbstractByte) :=
-  match l.variants, v with
-  | .multiple tagLayout tagField variantShapes, .aggregate varIdx .nil =>
+  match l.variants with
+  | .multiple (.initialized pk vr) tagField variantShapes =>
+    let tagLayout := ScalarLayout.initialized pk vr
+    let discrsConsistent : Bool :=
+      match l.variantDiscriminants with
+      | .nil => true
+      | ds => Nat.beq (length ds) (length variantShapes)
     match
-      allVariantShapesFieldless variantShapes,
-      Nat.blt varIdx (length variantShapes),
-      l.fields,
-      scalarLayoutTargetByteWidth layouts tagLayout
+      Bool.and (allVariantShapesFieldless variantShapes) discrsConsistent,
+      multiVariantTagOffAndSz? layouts l tagLayout tagField
     with
-    | true, true, .arbitrary outerOffsets _, .some tagSz =>
-      match
-        get? outerOffsets tagField,
-        fieldlessEnumTagBits? tagLayout tagSz l.variantDiscriminants varIdx
-      with
-      | .some tagOff, .some tagBits =>
-        match encodeScalarBytes ⟨tagBits, tagSz⟩ .none with
-        | .some tagBytes =>
-          writeAbstractBytesAt (replicateUninitBytes l.size.bytes) tagOff.bytes tagBytes
-        | .none => .none
-      | _, _ => .none
-    | _, _, _, _ => .none
-  | _, _ => .none
+    | true, .some (tagOff, tagSz) =>
+      match v with
+      | .aggregate varIdx .nil =>
+        match Nat.blt varIdx (length variantShapes) with
+        | false => .none
+        | true =>
+          match fieldlessEnumTagBits? tagLayout tagSz l.variantDiscriminants varIdx with
+          | .some tagBits =>
+            match encodeScalarBytes ⟨tagBits, tagSz⟩ .none with
+            | .some tagBytes =>
+              writeAbstractBytesAt (replicateUninitBytes l.size.bytes) tagOff tagBytes
+            | .none => .none
+          | .none => .none
+      | .scalar sc =>
+        match
+          Bool.and (Nat.beq sc.sizeBytes tagSz)
+            (Bool.and (Nat.blt sc.bits (scalarModulus tagSz))
+              (wrappingRangeContains vr sc.bits))
+        with
+        | false => .none
+        | true =>
+          match resolveEnumVariantIdxByTag l.variantDiscriminants sc.bits with
+          | .some varIdx =>
+            match Nat.blt varIdx (length variantShapes) with
+            | true =>
+              match encodeScalarBytes sc .none with
+              | .some tagBytes =>
+                writeAbstractBytesAt (replicateUninitBytes l.size.bytes) tagOff tagBytes
+              | .none => .none
+            | false => .none
+          | .none => .none
+      | _ => .none
+    | _, _ => .none
+  | _ => .none
 
 /--
-3-way validity of a `Value` `v` at a `VariantsShape.multiple` enum layout with
-variant shapes `variantShapes`:
-- when every variant is fieldless, `Value.aggregate varIdx .nil` is `.valid`
-  iff `varIdx < length variantShapes` (each variant index names a variant with a
-  valid discriminant); an out-of-range `varIdx` or a variant carrying field
-  values is `.ub`;
-- any other value shape, or any enum with a variant that has fields (whose
-  payload field types `TypeLayout` does not record), fails closed
-  `.unsupported`.
+3-way validity of a `Value` `v` at a `VariantsShape.multiple` enum layout `l`:
+- For `Value.aggregate varIdx fields`: an out-of-range `varIdx ≥ length
+  variantShapes` or a field list whose length disagrees with `variantShapes[varIdx]`
+  is `.ub` for every multi-variant enum (fieldless or payloaded). When all
+  variants are fieldless, an in-range `Value.aggregate varIdx .nil` is `.valid`;
+  otherwise (payloaded enum, whose per-variant field types `TypeLayout` does not
+  record) it fails closed `.unsupported`.
+- For `Value.scalar sc` (from `ConstValue.scalar` enum constants): when all
+  variants are fieldless and `tagLayout = .initialized _ vr`, wrong width,
+  out-of-range bits, or a bit pattern naming no variant is `.ub`, while a valid
+  discriminant (with consistent `variantDiscriminants`) is `.valid`; payloaded
+  enums or undetermined tag layouts fail closed `.unsupported`.
+- `Value.unit` at a fieldless multi-variant enum is `.ub` (multiple variants
+  cannot be zero-sized).
 
 Reference (The Rust Reference 1.98.0, "Behavior considered undefined"):
 <https://doc.rust-lang.org/1.98.0/reference/behavior-considered-undefined.html#r-undefined.validity.enum>
@@ -15389,19 +15446,57 @@ Reference (The Rust Reference 1.98.0, "Behavior considered undefined"):
 > indicated by that discriminant must be valid at their respective type."
 -/
 def validateMultiVariantValue
+    (layouts : LayoutTable)
+    (l : TypeLayout)
+    (tagLayout : ScalarLayout)
     (variantShapes : List FieldsShape)
     (v : Value) :
     TypedValidity :=
-  match allVariantShapesFieldless variantShapes with
-  | false => .unsupported
-  | true =>
-    match v with
-    | .aggregate varIdx fields =>
-      match Nat.blt varIdx (length variantShapes), fields with
-      | false, _ => .ub
-      | true, _ :: _ => .ub
-      | true, .nil => .valid
-    | _ => .unsupported
+  match v with
+  | .aggregate varIdx fields =>
+    match Nat.blt varIdx (length variantShapes) with
+    | false => .ub
+    | true =>
+      match get? variantShapes varIdx with
+      | .some (.arbitrary varOffsets _) =>
+        match Nat.beq (length fields) (length varOffsets) with
+        | false => .ub
+        | true =>
+          match allVariantShapesFieldless variantShapes with
+          | true => .valid
+          | false => .unsupported
+      | _ => .unsupported
+  | .scalar sc =>
+    match allVariantShapesFieldless variantShapes, tagLayout,
+      scalarLayoutTargetByteWidth layouts tagLayout
+    with
+    | true, .initialized _ vr, .some tagSz =>
+      match
+        Bool.and (Nat.beq sc.sizeBytes tagSz)
+          (Bool.and (Nat.blt sc.bits (scalarModulus tagSz))
+            (wrappingRangeContains vr sc.bits))
+      with
+      | false => .ub
+      | true =>
+        let discrsConsistent : Bool :=
+          match l.variantDiscriminants with
+          | .nil => true
+          | ds => Nat.beq (length ds) (length variantShapes)
+        match discrsConsistent with
+        | false => .unsupported
+        | true =>
+          match resolveEnumVariantIdxByTag l.variantDiscriminants sc.bits with
+          | .none => .ub
+          | .some varIdx =>
+            match Nat.blt varIdx (length variantShapes) with
+            | true => .valid
+            | false => .ub
+    | _, _, _ => .unsupported
+  | .unit =>
+    match allVariantShapesFieldless variantShapes with
+    | true => .ub
+    | false => .unsupported
+  | _ => .unsupported
 
 /--
 3-way layout-directed byte-slice validity checker for `layouts.entries[lIdx]`
@@ -16088,7 +16183,8 @@ def validateValueAtLayoutIdx
           | _ =>
             match l.variants with
             | .empty => .ub
-            | .multiple _ _ variantShapes => validateMultiVariantValue variantShapes v
+            | .multiple tagLayout _ variantShapes =>
+              validateMultiVariantValue layouts l tagLayout variantShapes v
             | .single expectedVar =>
               match l.fields with
               | .union _ => .valid

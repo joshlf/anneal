@@ -6459,18 +6459,57 @@ def rawAccessIntAddr? (mem : Memory) (ptrBytes : Nat) : Value → Option Nat
   | _ => .none
 
 /--
+Three-way alignment verdict for an allocation whose guaranteed base alignment
+`allocAlign` (a positive power of two) is known, at effective byte offset
+`effOff`, against required alignment `reqAlign > 1` (a positive power of two):
+- when `reqAlign ≤ allocAlign` (`allocAlign` is a multiple of `reqAlign`), every
+  runtime placement of the allocation is a multiple of `reqAlign`, so the access
+  is aligned iff `effOff % reqAlign = 0` (`.ok ()` vs `.ub`);
+- when `allocAlign < reqAlign` (`allocAlign` divides `reqAlign`), every runtime
+  placement is a multiple of `allocAlign`, so `effOff % allocAlign ≠ 0` is
+  misaligned in every execution (`.ub`), whereas `effOff % allocAlign = 0` may
+  be aligned or misaligned depending on the runtime base address (`.unsupported`,
+  never false `.ub`).
+
+Reference (The Rust Reference 1.98.0, "Type Layout — Size and Alignment"):
+<https://doc.rust-lang.org/1.98.0/reference/type-layout.html#size-and-alignment>
+
+> "The alignment of a value specifies what addresses are valid to store the value at. A value of alignment n must only be stored at an address that is a multiple of n."
+-/
+@[reducible]
+def checkKnownAllocAlign (allocAlign effOff reqAlign : Nat) : MemOpRes Unit :=
+  match Nat.blt 0 allocAlign with
+  | false => .unsupported
+  | true =>
+    match Nat.ble reqAlign allocAlign with
+    | true =>
+      match Nat.beq (Nat.mod effOff reqAlign) 0 with
+      | true => .ok ()
+      | false => .ub
+    | false =>
+      match Nat.beq (Nat.mod effOff allocAlign) 0 with
+      | false => .ub
+      | true => .unsupported
+
+/--
 Three-way alignment check of the pointer argument `ptrVal` of a raw-pointer
 access (`read_unaligned`, `write_unaligned`, `read_volatile`, `write_volatile`,
 and the volatile intrinsics) against `reqAlign`, applied even when the access
 has size `0`:
+- `reqAlign ≤ 1` accepts every well-formed `ptrBytes`-wide thin pointer;
 - a provenance-free integer address with `reqAlign > 1` is undetermined
   (`.unsupported`) once any allocation's provenance has been exposed
   (`s.memory.exposedAllocIds ≠ []`), because the model's canonical integer
   address of an exposed allocation is not its runtime address (as in
-  `checkZeroCountCopyPtr`);
-- otherwise `checkPtrArgAligned` decides (`addr % reqAlign` for integer
-  addresses, the root allocation's alignment and effective offset for stack and
-  global pointers, `.ub` for definite misalignment).
+  `checkZeroCountCopyPtr`), and otherwise checks `addr % reqAlign = 0`;
+- for stack borrows and captured globals, applies `checkKnownAllocAlign` to the
+  root allocation's guaranteed alignment and effective offset (so weaker root
+  alignment fails closed `.unsupported` when runtime alignment is indeterminate
+  rather than falsely reporting `.ub`, while `effOff % allocAlign ≠ 0` is `.ub`;
+  unknown root alignment fails closed `.unsupported`);
+- for dead stack borrows or unbacked non-zero `allocId`s, faults `.ub` when
+  `nonZeroAccess = true` and fails closed `.unsupported` when `nonZeroAccess =
+  false`.
 
 Reference (`core::ptr::read_volatile` documentation, `library/core/src/ptr/mod.rs`
 at commit `14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
@@ -6490,8 +6529,8 @@ Reference (`core::ptr::read_unaligned` documentation,
 
 Justification: callers pass `reqAlign = align_of::<T>()` for the aligned
 operations and `reqAlign = 1` for `read_unaligned`, `write_unaligned`, and the
-`unaligned_volatile_*` intrinsics, for which `checkPtrArgAligned` succeeds on
-every well-formed thin pointer.
+`unaligned_volatile_*` intrinsics, for which every well-formed thin pointer
+succeeds.
 -/
 def checkRawPtrAccessAligned
     (s : MachineState)
@@ -6502,13 +6541,111 @@ def checkRawPtrAccessAligned
     (reqAlign : Nat)
     (nonZeroAccess : Bool) :
     MemOpRes Unit :=
-  match
-    rawAccessIntAddr? s.memory (layoutPointerBytes bodyLayouts) ptrVal,
-    Nat.ble reqAlign 1,
-    s.memory.exposedAllocIds
-  with
-  | .some _, false, _ :: _ => .unsupported
-  | _, _, _ => checkPtrArgAligned s locals bodyLocalDecls bodyLayouts ptrVal reqAlign nonZeroAccess
+  let ptrBytes := layoutPointerBytes bodyLayouts
+  let modW := scalarModulus ptrBytes
+  match ptrVal with
+  | .scalar sv =>
+    match Bool.and (Nat.beq sv.sizeBytes ptrBytes) (Nat.blt sv.bits modW) with
+    | false => .ub
+    | true =>
+      match Nat.ble reqAlign 1 with
+      | true => .ok ()
+      | false =>
+        match s.memory.exposedAllocIds with
+        | _ :: _ => .unsupported
+        | .nil =>
+          match Nat.beq (Nat.mod sv.bits reqAlign) 0 with
+          | true => .ok ()
+          | false => .ub
+  | .ptr p sz =>
+    match Nat.beq sz ptrBytes with
+    | false => .ub
+    | true =>
+      let isUnbackedInt :=
+        Bool.and (Nat.beq p.allocId 0) (Bool.not (isBackedPtr s.memory p))
+      match Bool.and isUnbackedInt (Bool.not (Nat.blt p.offsetBytes modW)) with
+      | true => .ub
+      | false =>
+        match Nat.ble reqAlign 1 with
+        | true => .ok ()
+        | false =>
+          match lookupBorrow s.memory.borrows p.tag with
+          | .some entry =>
+            match entry.allocDead with
+            | true =>
+              match nonZeroAccess with
+              | true => .ub
+              | false => .unsupported
+            | false =>
+              let deadSlotUb : Bool :=
+                match nonZeroAccess with
+                | false => false
+                | true =>
+                  match
+                    readFrameLocalSlot
+                      locals s.memory.callStack s.memory.callerLocals
+                      entry.targetFrameDepth entry.targetLocal
+                  with
+                  | .none => true
+                  | .some .dead => true
+                  | .some _ => false
+              match deadSlotUb with
+              | true => .ub
+              | false =>
+                match
+                  borrowPlaceByteOffset?
+                    locals
+                    s.memory.callerLocals
+                    bodyLocalDecls
+                    bodyLayouts
+                    entry
+                    s.memory.callStack
+                with
+                | .none => .unsupported
+                | .some placeOff =>
+                  let effOff := Nat.add placeOff p.offsetBytes
+                  let (targetDecls, targetLayouts) : List LocalDecl × LayoutTable :=
+                    match
+                      frameLocalDeclsAndLayoutsAtDepth
+                        s.memory.callStack
+                        bodyLocalDecls
+                        bodyLayouts
+                        entry.targetFrameDepth
+                    with
+                    | .some pair => pair
+                    | .none =>
+                      foreignFrameDeclsAndLayouts
+                        s.memory.callStack
+                        bodyLayouts
+                        entry.targetFrameDepth
+                        entry.targetLocal
+                  let rootAlign? : Option Nat :=
+                    match get? targetDecls entry.targetLocal with
+                    | .some rootDecl => exactRootAllocAlign? targetDecls targetLayouts rootDecl.ty
+                    | .none => .none
+                  match rootAlign? with
+                  | .some rootAlign => checkKnownAllocAlign rootAlign effOff reqAlign
+                  | .none => .unsupported
+          | .none =>
+            match lookupGlobalAlloc s.memory.globals p.allocId with
+            | .some gAlloc =>
+              match Align.isPowerOfTwoBytes gAlloc.align with
+              | true => checkKnownAllocAlign gAlloc.align.bytes p.offsetBytes reqAlign
+              | false => .unsupported
+            | .none =>
+              match isUnbackedInt with
+              | true =>
+                match s.memory.exposedAllocIds with
+                | _ :: _ => .unsupported
+                | .nil =>
+                  match Nat.beq (Nat.mod p.offsetBytes reqAlign) 0 with
+                  | true => .ok ()
+                  | false => .ub
+              | false =>
+                match nonZeroAccess with
+                | true => .ub
+                | false => .unsupported
+  | _ => .ub
 
 /--
 Check `checkRawPtrAccessAligned` on both pointer arguments of a volatile copy
@@ -6659,6 +6796,39 @@ def rawPtrIntAddrAccessStep?
       | _ :: _ => .some MirStepNode.unsupported
 
 /--
+Resolve the exact `(size_of::<T>(), align_of::<T>())` of the sized pointee `T`
+of a raw-pointer access, consulting the pointee's explicit consistent layout
+`elemTyFull.layoutIdx` (when carried on the pointer operand's `fieldLayouts`)
+first and falling back to `rigidTyLayoutDeterminedAux`,
+`exactRigidTyByteSize?`, and `exactRigidTyAlign?`. Returns `.none` when the
+layout is undetermined or has non-power-of-two alignment.
+
+Reference (The Rust Reference 1.98.0, "Type Layout — Size and Alignment"):
+<https://doc.rust-lang.org/1.98.0/reference/type-layout.html#size-and-alignment>
+
+> "The size of a value is the offset in bytes between successive elements in an array with that item type including alignment padding. The alignment of a value specifies what addresses are valid to store the value at."
+-/
+def resolveRawPtrElemLayout?
+    (bodyLocalDecls : List LocalDecl)
+    (bodyLayouts : LayoutTable)
+    (elemTy : RigidTy)
+    (elemTyFull : Ty) :
+    Option (Nat × Nat) :=
+  match consistentExplicitLayout? bodyLayouts elemTyFull with
+  | .some (_, l) =>
+    match Align.isPowerOfTwoBytes l.align with
+    | true => .some (l.size.bytes, l.align.bytes)
+    | false => .none
+  | .none =>
+    match
+      rigidTyLayoutDeterminedAux bodyLocalDecls bodyLayouts true 8 elemTy,
+      exactRigidTyByteSize? bodyLocalDecls bodyLayouts elemTy,
+      exactRigidTyAlign? bodyLocalDecls bodyLayouts elemTy
+    with
+    | true, .some elemSize, .some elemAlign => .some (elemSize, elemAlign)
+    | _, _, _ => .none
+
+/--
 Read the `accessLen > 0` bytes at the provenance pointer `p` for a raw-pointer
 load: resolves the live stack or global endpoint (`resolveLiveMemEndpoint`,
 reading live `s.memory.globals` for statics), checks bounds and the Tree
@@ -6788,9 +6958,13 @@ Decode the `size_of::<T>()`-byte slice `bytes` read by a raw-pointer load at
    invalid `bool` / `char` / niche / null references, invalid enum tags, and
    uninhabited types; `.unsupported` on unvalidated shapes such as payloaded
    multi-variant enums or fragmented pointer provenance).
-2. A valid slice is decoded with `decodePartialUninitValue` and must round-trip
-   through `encodeRawValueBytes` (`abstractBytesRefine`), so no byte or
-   provenance is lost; a fieldless multi-variant enum decodes through
+2. A valid slice is decoded with `decodePartialUninitValue`, verified to be a
+   well-formed typed runtime `Value` via `validateBlackBoxValue = .valid` (so
+   internal raw-byte carriers from `rawPtrCarrierFallback`, e.g. fragmented
+   provenance on `*const T` or provenance-free integers on `&T`/`fn()`, never
+   leak as loaded typed values and instead fail closed `.unsupported`), and must
+   round-trip through `encodeRawValueBytes` (`abstractBytesRefine`), so no byte
+   or provenance is lost; a fieldless multi-variant enum decodes through
    `decodeFieldlessEnumBytes?`. Any other decoding failure is `.unsupported`.
 
 Reference (`core::ptr::read_volatile` documentation, `library/core/src/ptr/mod.rs`
@@ -6823,12 +6997,15 @@ def decodeRawPtrLoadValue
   | .valid =>
     match decodePartialUninitValue mem bodyLocalDecls bodyLayouts false defaultCodecFuel (.some ty) bytes with
     | .some v =>
-      match encodeRawValueBytes mem bodyLocalDecls bodyLayouts defaultCodecFuel (.some ty) v with
-      | .some reencoded =>
-        match abstractBytesRefine reencoded bytes with
-        | true => .ok v
-        | false => .unsupported
-      | .none => .unsupported
+      match validateBlackBoxValue mem bodyLocalDecls bodyLayouts defaultCodecFuel ty v with
+      | .valid =>
+        match encodeRawValueBytes mem bodyLocalDecls bodyLayouts defaultCodecFuel (.some ty) v with
+        | .some reencoded =>
+          match abstractBytesRefine reencoded bytes with
+          | true => .ok v
+          | false => .unsupported
+        | .none => .unsupported
+      | _ => .unsupported
     | .none =>
       match resolveConsistentLayout? bodyLocalDecls bodyLayouts ty with
       | .some (_, l) =>
@@ -6839,9 +7016,11 @@ def decodeRawPtrLoadValue
 
 /--
 Scalar layout of a single-variant struct `ty` whose `BackendRepr` is one scalar
-and whose value `v` is held as that bare scalar or pointer (for example a
-`Box<T>`, which `evalShallowInitBox` represents by its data pointer), or `.none`
-for any other type or value shape.
+and whose value `v` is held as that bare scalar or pointer (including 1-field
+wrappers and multi-field structs whose other fields are ZSTs and whose scalar
+fills `l.size.bytes`, such as `alloc::boxed::Box<T, Global>` which
+`evalShallowInitBox` represents by its data pointer), or `.none` for any other
+type or value shape.
 
 Reference (`compiler/rustc_abi/src/lib.rs` at commit
 `14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
@@ -6852,7 +7031,9 @@ Reference (`compiler/rustc_abi/src/lib.rs` at commit
 
 Modeling choice: a struct whose whole representation is one scalar is accepted
 in its bare scalar form, as in `validateScalarLayoutValue` checks of
-single-field `BackendRepr.scalar` structs elsewhere in this semantics.
+`BackendRepr.scalar` structs elsewhere in this semantics. When the struct has
+multiple fields (e.g., `(Unique<T>, Global)` for `Box<T>`) and `sz0 =
+l.size.bytes`, the unique non-ZST scalar necessarily occupies offset `0`.
 -/
 def rawPtrBareScalarStructLayout?
     (bodyLocalDecls : List LocalDecl)
@@ -6869,9 +7050,16 @@ def rawPtrBareScalarStructLayout?
   | true, .adt _ _ =>
     match resolveConsistentLayout? bodyLocalDecls bodyLayouts ty with
     | .some (_, l) =>
-      match l.variants, l.fields, l.backendRepr with
-      | .single _, .arbitrary (off0 :: .nil) _, .scalar s0 => .some (l, off0, s0)
-      | _, _, _ => .none
+      match l.isUninhabited, l.variants, l.fields, l.backendRepr with
+      | false, .single _, .arbitrary (off0 :: .nil) _, .scalar s0 => .some (l, off0, s0)
+      | false, .single _, .arbitrary (_ :: _ :: _) _, .scalar s0 =>
+        match scalarLayoutTargetByteWidth bodyLayouts s0 with
+        | .some sz0 =>
+          match Nat.beq sz0 l.size.bytes with
+          | true => .some (l, { bytes := 0 }, s0)
+          | false => .none
+        | .none => .none
+      | _, _, _, _ => .none
     | .none => .none
   | _, _ => .none
 
@@ -7072,15 +7260,13 @@ def evalRawPtrLoadCall
         match isUnsizedRigidTy 8 elemTy with
         | true => MirStepNode.unsupported
         | false =>
-          match isUninhabitedRigidTy bodyLocalDecls bodyLayouts 8 elemTy with
+          let elemTyFull :=
+            resolveIntrinsicPointeeFullTy bodyLocalDecls bodyLayouts argOps elemTy
+          match isUninhabitedTy bodyLocalDecls bodyLayouts 8 elemTyFull with
           | true => MirStepNode.fail .ub
           | false =>
-            match
-              rigidTyLayoutDeterminedAux bodyLocalDecls bodyLayouts true 8 elemTy,
-              exactRigidTyByteSize? bodyLocalDecls bodyLayouts elemTy,
-              exactRigidTyAlign? bodyLocalDecls bodyLayouts elemTy
-            with
-            | true, .some elemSize, .some elemAlign =>
+            match resolveRawPtrElemLayout? bodyLocalDecls bodyLayouts elemTy elemTyFull with
+            | .some (elemSize, elemAlign) =>
               let reqAlign : Nat :=
                 match requiresAlign with
                 | true => elemAlign
@@ -7096,8 +7282,6 @@ def evalRawPtrLoadCall
                 | .ub => MirStepNode.fail .ub
                 | .unsupported => MirStepNode.unsupported
                 | .ok () =>
-                  let elemTyFull :=
-                    resolveIntrinsicPointeeFullTy bodyLocalDecls bodyLayouts argOps elemTy
                   match isZero with
                   | true =>
                     match decodeRawPtrLoadValue s.memory bodyLocalDecls bodyLayouts elemTyFull .nil with
@@ -7138,7 +7322,7 @@ def evalRawPtrLoadCall
                                 targetOpt
                                 loadedVal
                         | _ => MirStepNode.fail .ub
-            | _, _, _ => MirStepNode.unsupported
+            | .none => MirStepNode.unsupported
   | _ => MirStepNode.fail .ub
 
 /--
@@ -7155,9 +7339,12 @@ Checks, in order:
 1. Two arguments with a well-formed thin pointer `dst` (else `.ub`); `T` must
    resolve, be sized, and be inhabited (an uninhabited `T` is `.ub`: `val`
    cannot exist), with determined size and alignment (else `.unsupported`).
-2. Null (`rawPtrNullAccessStep?`) and alignment (`checkRawPtrAccessAligned`,
-   `align_of::<T>()` when `requiresAlign`, else `1`, even for a zero-sized `T`).
-3. `val` is validated and encoded at `T` (`encodeRawPtrStoreValue`).
+2. `val` is validated and encoded at `T` (`encodeRawPtrStoreValue`); an invalid
+   value faults with `.ub` immediately before null/alignment `.unsupported`
+   outcomes can mask it.
+3. Null (`rawPtrNullAccessStep?`) and alignment (`checkRawPtrAccessAligned`,
+   `align_of::<T>()` when `requiresAlign`, else `1`, even for a zero-sized `T`);
+   then any `.unsupported` encoding outcome from step 2 is surfaced.
 4. A zero-sized `T` writes no memory. Otherwise `size_of::<T>() <= isize::MAX`;
    a provenance-free integer address follows `rawPtrIntAddrAccessStep?`, and a
    provenance pointer is written with `writeRawPtrEndpointBytes` (bounds,
@@ -7257,69 +7444,68 @@ def evalRawPtrStoreCall
         match isUnsizedRigidTy 8 elemTy with
         | true => MirStepNode.unsupported
         | false =>
-          match isUninhabitedRigidTy bodyLocalDecls bodyLayouts 8 elemTy with
+          let elemTyFull :=
+            resolveIntrinsicPointeeFullTy bodyLocalDecls bodyLayouts argOps elemTy
+          match isUninhabitedTy bodyLocalDecls bodyLayouts 8 elemTyFull with
           | true => MirStepNode.fail .ub
           | false =>
-            match
-              rigidTyLayoutDeterminedAux bodyLocalDecls bodyLayouts true 8 elemTy,
-              exactRigidTyByteSize? bodyLocalDecls bodyLayouts elemTy,
-              exactRigidTyAlign? bodyLocalDecls bodyLayouts elemTy
-            with
-            | true, .some elemSize, .some elemAlign =>
+            match resolveRawPtrElemLayout? bodyLocalDecls bodyLayouts elemTy elemTyFull with
+            | .some (elemSize, elemAlign) =>
               let reqAlign : Nat :=
                 match requiresAlign with
                 | true => elemAlign
                 | false => 1
               let isZero := Nat.beq elemSize 0
-              match rawPtrNullAccessStep? isVolatile isZero dstNull with
-              | .some stepNode => stepNode
-              | .none =>
-                match
-                  checkRawPtrAccessAligned
-                    s locals' bodyLocalDecls bodyLayouts dstVal reqAlign (Bool.not isZero)
-                with
-                | .ub => MirStepNode.fail .ub
-                | .unsupported => MirStepNode.unsupported
-                | .ok () =>
-                  let elemTyFull :=
-                    resolveIntrinsicPointeeFullTy bodyLocalDecls bodyLayouts argOps elemTy
+              let storeRes :=
+                encodeRawPtrStoreValue
+                  s.memory bodyLocalDecls bodyLayouts elemTyFull elemSize storedVal
+              match storeRes with
+              | .ub => MirStepNode.fail .ub
+              | _ =>
+                match rawPtrNullAccessStep? isVolatile isZero dstNull with
+                | .some stepNode => stepNode
+                | .none =>
                   match
-                    encodeRawPtrStoreValue
-                      s.memory bodyLocalDecls bodyLayouts elemTyFull elemSize storedVal
+                    checkRawPtrAccessAligned
+                      s locals' bodyLocalDecls bodyLayouts dstVal reqAlign (Bool.not isZero)
                   with
                   | .ub => MirStepNode.fail .ub
                   | .unsupported => MirStepNode.unsupported
-                  | .ok storedBytes =>
-                    match isZero with
-                    | true =>
-                      writeIntrinsicReturnWithProtectors
-                        s bodyLocalDecls bodyLayouts locals' destination targetOpt .unit
-                    | false =>
-                      match Nat.ble elemSize isizeMax with
-                      | false => MirStepNode.fail .ub
+                  | .ok () =>
+                    match storeRes with
+                    | .ub => MirStepNode.fail .ub
+                    | .unsupported => MirStepNode.unsupported
+                    | .ok storedBytes =>
+                      match isZero with
                       | true =>
-                        match rawPtrIntAddrAccessStep? isVolatile s.memory ptrBytes dstVal with
-                        | .some stepNode => stepNode
-                        | .none =>
-                          match dstVal with
-                          | .ptr dstPtr _ =>
-                            match
-                              writeRawPtrEndpointBytes
-                                s locals' bodyLocalDecls bodyLayouts dstPtr storedBytes
-                            with
-                            | .ub => MirStepNode.fail .ub
-                            | .unsupported => MirStepNode.unsupported
-                            | .ok (locals₂, mem₂) =>
-                              writeIntrinsicReturnWithProtectors
-                                { s with memory := mem₂ }
-                                bodyLocalDecls
-                                bodyLayouts
-                                locals₂
-                                destination
-                                targetOpt
-                                .unit
-                          | _ => MirStepNode.fail .ub
-            | _, _, _ => MirStepNode.unsupported
+                        writeIntrinsicReturnWithProtectors
+                          s bodyLocalDecls bodyLayouts locals' destination targetOpt .unit
+                      | false =>
+                        match Nat.ble elemSize isizeMax with
+                        | false => MirStepNode.fail .ub
+                        | true =>
+                          match rawPtrIntAddrAccessStep? isVolatile s.memory ptrBytes dstVal with
+                          | .some stepNode => stepNode
+                          | .none =>
+                            match dstVal with
+                            | .ptr dstPtr _ =>
+                              match
+                                writeRawPtrEndpointBytes
+                                  s locals' bodyLocalDecls bodyLayouts dstPtr storedBytes
+                              with
+                              | .ub => MirStepNode.fail .ub
+                              | .unsupported => MirStepNode.unsupported
+                              | .ok (locals₂, mem₂) =>
+                                writeIntrinsicReturnWithProtectors
+                                  { s with memory := mem₂ }
+                                  bodyLocalDecls
+                                  bodyLayouts
+                                  locals₂
+                                  destination
+                                  targetOpt
+                                  .unit
+                            | _ => MirStepNode.fail .ub
+            | .none => MirStepNode.unsupported
   | _ => MirStepNode.fail .ub
 
 /--
@@ -7372,17 +7558,21 @@ Evaluate a direct call to `core::intrinsics::volatile_copy_nonoverlapping_memory
 (`nonOverlapping = false`), both with argument order
 `(dst: *mut T, src: *const T, count: usize)` (destination FIRST, the reverse of
 `copy` / `copy_nonoverlapping`):
-1. Malformed `dst` / `src` thin pointers or a malformed `count` are `.ub`; a null
-   `dst` or `src` is `.ub` even when `count * size_of::<T>() = 0`.
-2. `T` must resolve and be sized with determined size and alignment, else
-   `.unsupported`.
+1. Malformed `dst` / `src` thin pointers or a malformed `count` are `.ub`.
+2. `T` must resolve and be sized with determined size and alignment
+   (`resolveRawPtrElemLayout?`), else `.unsupported`.
 3. A zero-sized `T` copies `0` bytes for every `count`; otherwise a
    provenance-carrying `count` is `.unsupported` (after the alignment `.ub`
    check) and `count * size_of::<T>() <= isize::MAX` is required (`.ub`).
 4. Both pointers must be aligned to `align_of::<T>()` even when no byte is
-   copied (`checkRawPtrAccessPairAligned`).
-5. For `byteCount > 0`: a provenance-free integer address on either side is in
-   the outside-all-Rust-allocations volatile regime (`.unsupported`); otherwise
+   copied (`checkRawPtrAccessPairAligned`). When `count * size_of::<T>() = 0`,
+   aligned null and aligned dangling pointers are valid (the `"or that number
+   must be 0"` waiver in `ptr::copy_nonoverlapping` / `ptr::copy`, matching
+   `evalCopyCall` and `evalCopyNonOverlappingWithCount`) while no provenance
+   has been exposed, and the call is a no-op.
+5. For `byteCount > 0`: a null `dst` or `src` is `.ub`; a non-null
+   provenance-free integer address on either side is in the
+   outside-all-Rust-allocations volatile regime (`.unsupported`); otherwise
    `volatile_copy_nonoverlapping_memory` rejects overlapping ranges of the same
    allocation with `.ub` (`volatileCopyDisjointCheck`), and both copies run
    `evalCopyMemory` (read-snapshot `memmove` of `AbstractByte`s preserving
@@ -7448,10 +7638,12 @@ Reference (`library/core/src/ptr/mod.rs` at commit
 
 Modeling choice: `volatile_copy_memory` documents only its `memmove` lowering;
 the model applies the `ptr::copy` contract (overlap permitted, snapshot
-semantics). The null rule follows the module-level "never valid" clause, which
-the model applies also to zero-byte volatile copies (`.ub`), and the
-outside-allocation volatile regime is extended to provenance-free addresses of
-these copies (fail-closed `.unsupported`).
+semantics). The `"or that number must be 0"` clause waives pointer validity
+(including non-nullness) when `count * size_of::<T>() = 0` while preserving
+alignment, matching `evalCopyCall` and `evalCopyNonOverlappingWithCount`. For
+non-empty copies, null is `.ub` (per the module-level `"never valid"` clause)
+and non-null provenance-free addresses fail closed `.unsupported` (volatile
+outside-allocation regime).
 -/
 def evalVolatileCopyCall
     (nonOverlapping : Bool)
@@ -7478,55 +7670,53 @@ def evalVolatileCopyCall
     | _, .none, _ => MirStepNode.fail .ub
     | _, _, .ub => MirStepNode.fail .ub
     | .some dstNull, .some srcNull, countRes =>
-      match Bool.or dstNull srcNull with
-      | true => MirStepNode.fail .ub
-      | false =>
-        match resolveIntrinsicPointeeTy? target bodyLocalDecls bodyLayouts argOps with
-        | .none => intrinsicMissingPointeeStep bodyLocalDecls bodyLayouts argOps
-        | .some elemTy =>
-          match isUnsizedRigidTy 8 elemTy with
-          | true => MirStepNode.unsupported
-          | false =>
-            match
-              rigidTyLayoutDeterminedAux bodyLocalDecls bodyLayouts true 8 elemTy,
-              exactRigidTyByteSize? bodyLocalDecls bodyLayouts elemTy,
-              exactRigidTyAlign? bodyLocalDecls bodyLayouts elemTy
-            with
-            | true, .some elemSize, .some elemAlign =>
-              let byteCountRes : MemOpRes Nat :=
-                match Nat.beq elemSize 0 with
-                | true => .ok 0
-                | false =>
-                  match countRes with
-                  | .ok count =>
-                    match Nat.ble (Nat.mul count elemSize) isizeMax with
-                    | true => .ok (Nat.mul count elemSize)
-                    | false => .ub
-                  | .ub => .ub
-                  | .unsupported => .unsupported
-              match byteCountRes with
+      match resolveIntrinsicPointeeTy? target bodyLocalDecls bodyLayouts argOps with
+      | .none => intrinsicMissingPointeeStep bodyLocalDecls bodyLayouts argOps
+      | .some elemTy =>
+        match isUnsizedRigidTy 8 elemTy with
+        | true => MirStepNode.unsupported
+        | false =>
+          let elemTyFull :=
+            resolveIntrinsicPointeeFullTy bodyLocalDecls bodyLayouts argOps elemTy
+          match resolveRawPtrElemLayout? bodyLocalDecls bodyLayouts elemTy elemTyFull with
+          | .some (elemSize, elemAlign) =>
+            let byteCountRes : MemOpRes Nat :=
+              match Nat.beq elemSize 0 with
+              | true => .ok 0
+              | false =>
+                match countRes with
+                | .ok count =>
+                  match Nat.ble (Nat.mul count elemSize) isizeMax with
+                  | true => .ok (Nat.mul count elemSize)
+                  | false => .ub
+                | .ub => .ub
+                | .unsupported => .unsupported
+            match byteCountRes with
+            | .ub => MirStepNode.fail .ub
+            | .unsupported =>
+              match
+                checkRawPtrAccessPairAligned
+                  s locals' bodyLocalDecls bodyLayouts dstVal srcVal elemAlign false
+              with
               | .ub => MirStepNode.fail .ub
-              | .unsupported =>
-                match
-                  checkRawPtrAccessPairAligned
-                    s locals' bodyLocalDecls bodyLayouts dstVal srcVal elemAlign false
-                with
-                | .ub => MirStepNode.fail .ub
-                | _ => MirStepNode.unsupported
-              | .ok byteCount =>
-                let nonZero := Bool.not (Nat.beq byteCount 0)
-                match
-                  checkRawPtrAccessPairAligned
-                    s locals' bodyLocalDecls bodyLayouts dstVal srcVal elemAlign nonZero
-                with
-                | .ub => MirStepNode.fail .ub
-                | .unsupported => MirStepNode.unsupported
-                | .ok () =>
-                  match nonZero with
+              | _ => MirStepNode.unsupported
+            | .ok byteCount =>
+              let nonZero := Bool.not (Nat.beq byteCount 0)
+              match
+                checkRawPtrAccessPairAligned
+                  s locals' bodyLocalDecls bodyLayouts dstVal srcVal elemAlign nonZero
+              with
+              | .ub => MirStepNode.fail .ub
+              | .unsupported => MirStepNode.unsupported
+              | .ok () =>
+                match nonZero with
+                | false =>
+                  writeIntrinsicReturnWithProtectors
+                    s bodyLocalDecls bodyLayouts locals' destination targetOpt .unit
+                | true =>
+                  match Bool.or dstNull srcNull with
+                  | true => MirStepNode.fail .ub
                   | false =>
-                    writeIntrinsicReturnWithProtectors
-                      s bodyLocalDecls bodyLayouts locals' destination targetOpt .unit
-                  | true =>
                     match
                       rawAccessIntAddr? s.memory ptrBytes dstVal,
                       rawAccessIntAddr? s.memory ptrBytes srcVal,
@@ -7559,7 +7749,7 @@ def evalVolatileCopyCall
                             .unit
                     | .none, .none, _, _ => MirStepNode.fail .ub
                     | _, _, _, _ => MirStepNode.unsupported
-            | _, _, _ => MirStepNode.unsupported
+          | .none => MirStepNode.unsupported
   | _ => MirStepNode.fail .ub
 
 /--
@@ -7622,13 +7812,20 @@ Reference (`library/core/src/intrinsics/mod.rs` at commit
 
 Reference (`core::ptr::write_bytes` documentation, `library/core/src/ptr/mod.rs`
 at commit `14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
-<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/ptr/mod.rs#L646-L650>
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/ptr/mod.rs#L646-L663>
 
 > "/// Sets `count * size_of::<T>()` bytes of memory starting at `dst` to
 > /// `val`.
 > ///
 > /// `write_bytes` is similar to C's [`memset`], but sets `count *
 > /// size_of::<T>()` bytes to `val`."
+> ...
+> "/// * `dst` must be [valid] for writes of `count * size_of::<T>()` bytes.
+> ///
+> /// * `dst` must be properly aligned.
+> ///
+> /// Note that even if the effectively copied size (`count * size_of::<T>()`) is
+> /// `0`, the pointer must be properly aligned."
 
 Reference (`library/core/src/ptr/mod.rs` at commit
 `14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
@@ -7637,9 +7834,11 @@ Reference (`library/core/src/ptr/mod.rs` at commit
 > "//! * A [null] pointer is *never* valid for reads/writes.
 > //! * For memory accesses of [size zero][zst], *every* non-null pointer is valid for reads/writes."
 
-Modeling choice: as for `evalVolatileCopyCall`, the module-level null clause is
-applied to zero-byte volatile sets (`.ub`) and provenance-free addresses of a
-non-empty set fail closed `.unsupported`.
+Modeling choice: unlike `ptr::copy_nonoverlapping` / `ptr::copy`,
+`ptr::write_bytes` requires `dst` to be `[valid]` with no `"or that number must
+be 0"` waiver, so a null `dst` is `.ub` even when `count * size_of::<T>() = 0`;
+non-null provenance-free addresses of a non-empty set fail closed `.unsupported`
+(volatile outside-allocation regime).
 -/
 def evalVolatileSetMemoryCall
     (s : MachineState)
@@ -7674,12 +7873,10 @@ def evalVolatileSetMemoryCall
           match isUnsizedRigidTy 8 elemTy with
           | true => MirStepNode.unsupported
           | false =>
-            match
-              rigidTyLayoutDeterminedAux bodyLocalDecls bodyLayouts true 8 elemTy,
-              exactRigidTyByteSize? bodyLocalDecls bodyLayouts elemTy,
-              exactRigidTyAlign? bodyLocalDecls bodyLayouts elemTy
-            with
-            | true, .some elemSize, .some elemAlign =>
+            let elemTyFull :=
+              resolveIntrinsicPointeeFullTy bodyLocalDecls bodyLayouts argOps elemTy
+            match resolveRawPtrElemLayout? bodyLocalDecls bodyLayouts elemTy elemTyFull with
+            | .some (elemSize, elemAlign) =>
               let byteCountRes : MemOpRes Nat :=
                 match Nat.beq elemSize 0 with
                 | true => .ok 0
@@ -7738,7 +7935,7 @@ def evalVolatileSetMemoryCall
                             .unit
                       | .none, _ => MirStepNode.fail .ub
                       | .some _, _ => MirStepNode.unsupported
-            | _, _, _ => MirStepNode.unsupported
+            | .none => MirStepNode.unsupported
   | _ => MirStepNode.fail .ub
 
 /--
@@ -8037,9 +8234,9 @@ Dispatch a direct diverging MIR call (`target = .none`) to an inline-modeled
 compiler intrinsic:
 - `core::intrinsics::const_eval_select` fails closed `MirStepNode.unsupported`
   because its runtime callee `called_at_rt` may validly diverge (`-> !`).
-- The 8 core memory & pointer intrinsics execute with `targetOpt = .none`
-  (preserving `.unsupported` / `.fail .ub` and faulting `.fail .ub` upon normal
-  return).
+- The 8 core memory & pointer intrinsics and 7 volatile memory intrinsics
+  execute with `targetOpt = .none` (preserving `.unsupported` / `.fail .ub` and
+  faulting `.fail .ub` upon normal return).
 - `exact_div`, `copy_nonoverlapping`, `write_bytes`, and all other returning
   intrinsics execute and turn any normal return step `.tau (.running _)` into
   `MirStepNode.fail .ub` via `divergingCallReturnStep` while preserving
@@ -8109,9 +8306,11 @@ def evalDivergingRustIntrinsic?
 Dispatch a direct (`target.isIndirect = false`) call to a
 `CallConv.rustIntrinsic` compiler intrinsic in `evalTerminator` when
 `classifyRustIntrinsic? target.defPath` returns `.some kind`: the runtime
-dispatch of `const_eval_select`, the call-form memory intrinsics
-(`evalCopyNonOverlappingCall`, `evalWriteBytesCall`), the 8 core memory &
-pointer intrinsics (`evalCoreMemPtrIntrinsicCall?`), or a value-returning
+dispatch of `const_eval_select` (including unlinked
+`core::ptr::{read,write}_{unaligned,volatile}` via `evalUnlinkedPtrAccessCall?`),
+the call-form memory intrinsics (`evalCopyNonOverlappingCall`,
+`evalWriteBytesCall`), the 8 core memory & pointer intrinsics and 7 volatile
+memory intrinsics (`evalCoreMemPtrIntrinsicCall?`), or a value-returning
 intrinsic (`evalNonSelectIntrinsicCall`).
 
 Returns `.none` when `target.defPath` is not an inline-modeled intrinsic so
@@ -8290,9 +8489,25 @@ def evalDirectRustIntrinsic?
                            | .halted out => MirStepNode.retOutcome out
                            | .faulted fk => MirStepNode.fail fk
                          | false =>
-                           MirStepNode.extCall
-                             { defPath := rtTarget.defPath, typeArgs := rtTarget.typeArgs, args := unpackedArgs, memory := s.memory }
-                             (resumeExternalCall s locals' destination targetBb unwind)
+                           let rtTarget' :=
+                             withConstEvalSelectIntrinsicTypeArgs rtTarget tupleTyOpt true
+                           match
+                             evalUnlinkedPtrAccessCall?
+                               s
+                               rtTarget'
+                               bodyLocalDecls
+                               bodyLayouts
+                               selectArgOps
+                               unpackedArgs
+                               locals'
+                               destination
+                               (.some targetBb)
+                           with
+                           | .some stepNode => stepNode
+                           | .none =>
+                             MirStepNode.extCall
+                               { defPath := rtTarget.defPath, typeArgs := rtTarget.typeArgs, args := unpackedArgs, memory := s.memory }
+                               (resumeExternalCall s locals' destination targetBb unwind)
        | _ => MirStepNode.fail .ub)
   | .some .copyNonOverlapping =>
     .some

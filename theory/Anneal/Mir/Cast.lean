@@ -12645,7 +12645,9 @@ theorem tryTransmute_adt_multiple_enum_explicit_discriminants_eq
     (hTy : operandTy localDecls layouts op =
       some { kind := src.toTrustedRigidTy m pointee, layoutIdx := srcLIdx })
     (h_pw : layoutPointerBytes layouts = 8 ∨ (src ≠ .uint .wsize ∧ src ≠ .int .wsize) := by
-      first | exact Or.inl rfl | (left; assumption) | exact Or.inr ⟨(by intro h; cases h), (by intro h; cases h)⟩) :
+      first | exact Or.inl rfl | (left; assumption) | exact Or.inr ⟨(by intro h; cases h), (by intro h; cases h)⟩)
+    (hAllFieldless : allVariantShapesFieldless variantShapes = true := by decide)
+    (hDiscrsLen : l.variantDiscriminants = [] ∨ Trusted.Sequence.length l.variantDiscriminants = Trusted.Sequence.length variantShapes := by simp) :
     let dstTy : Ty := { kind := .adt defPath args, layoutIdx := dstLIdx }
     let resolvedOpt : Option Value :=
       match wrappingRangeContains validRange bits with
@@ -12686,8 +12688,8 @@ theorem tryTransmute_adt_multiple_enum_explicit_discriminants_eq
           | none => none := by
     rw [show defaultCodecFuel = 15 + 1 from rfl,
         decodeValueFromBytes_adt_multiple_enum_explicit_scalarLayout 15 layouts defPath args dstLIdx l
-          (.initialized (.int bitsWidth signed) validRange) variantShapes memoryOrder
-          hLookup hInhab hVar hFields hWidth,
+          (.int bitsWidth signed) validRange variantShapes memoryOrder
+          hLookup hInhab hVar hFields hWidth _ hAllFieldless hDiscrsLen,
         hBeqLen]
     dsimp only
     rw [decodeScalarLayoutBytes_initialized_int_eq bitsWidth signed validRange l.size.bytes _ hWidth,
@@ -12705,7 +12707,7 @@ theorem tryTransmute_adt_multiple_enum_explicit_discriminants_eq
       case some varIdx =>
         dsimp only
         rcases hFieldless bits hBits hW varIdx hR with ⟨varMemOrder, hGet⟩
-        rw [hGet]
+        rw [blt_length_of_get?_some _ _ _ hGet]
   have hValidAdt : layoutValidForAdt l = true := by
     unfold layoutValidForAdt
     rw [hFields]
@@ -12770,7 +12772,8 @@ theorem tryTransmute_adt_multiple_enum_scalarLayout_eq
       some { kind := src.toTrustedRigidTy m pointee, layoutIdx := srcLIdx })
     (hNoDiscr : l.variantDiscriminants = [] := by rfl)
     (h_pw : layoutPointerBytes layouts = 8 ∨ (src ≠ .uint .wsize ∧ src ≠ .int .wsize) := by
-      first | exact Or.inl rfl | (left; assumption) | exact Or.inr ⟨(by intro h; cases h), (by intro h; cases h)⟩) :
+      first | exact Or.inl rfl | (left; assumption) | exact Or.inr ⟨(by intro h; cases h), (by intro h; cases h)⟩)
+    (hAllFieldless : allVariantShapesFieldless variantShapes = true := by decide) :
     let dstTy : Ty := { kind := .adt defPath args, layoutIdx := dstLIdx }
     decodeValueFromBytes defaultCodecFuel layouts dstTy
         (encodeLittleEndianBytes bits (src.sizeBytes .bits64) none) =
@@ -12791,7 +12794,7 @@ theorem tryTransmute_adt_multiple_enum_scalarLayout_eq
       injection hRes with hEq
       subst hEq
       exact hFieldless tag hTagLt hIn)
-    hOp hTy h_pw
+    hOp hTy h_pw hAllFieldless (Or.inl hNoDiscr)
   dsimp only at hExp
   rw [hNoDiscr] at hExp
   refine ⟨?_, ?_⟩
@@ -12833,7 +12836,8 @@ theorem tryTransmute_adt_multiple_enumRange_evalByteCast_iff
       some { kind := src.toTrustedRigidTy m pointee, layoutIdx := srcLIdx })
     (hNoDiscr : l.variantDiscriminants = [] := by rfl)
     (h_pw : layoutPointerBytes layouts = 8 ∨ (src ≠ .uint .wsize ∧ src ≠ .int .wsize) := by
-      first | exact Or.inl rfl | (left; assumption) | exact Or.inr ⟨(by intro h; cases h), (by intro h; cases h)⟩) :
+      first | exact Or.inl rfl | (left; assumption) | exact Or.inr ⟨(by intro h; cases h), (by intro h; cases h)⟩)
+    (hAllFieldless : allVariantShapesFieldless variantShapes = true := by decide) :
     let dstTy : Ty := { kind := .adt defPath args, layoutIdx := dstLIdx }
     (evalByteCast locals op dstTy mem localDecls layouts =
       ok (.aggregate bits []) locals' mem ↔ (lo ≤ bits ∧ bits ≤ hi)) ∧
@@ -12842,7 +12846,7 @@ theorem tryTransmute_adt_multiple_enumRange_evalByteCast_iff
   have hBc := (tryTransmute_adt_multiple_enum_scalarLayout_eq locals locals' op mem localDecls layouts
     m pointee src srcLIdx defPath args dstLIdx l bitsWidth bits signed ⟨lo, hi⟩ variantShapes
     memoryOrder hSrcNp hValid hDstLIdx hLookup hInhab hVar hFields hLSz hWidth hFieldless hOp hTy
-    hNoDiscr h_pw).2
+    hNoDiscr h_pw hAllFieldless).2
   have hIff := wrappingRangeContains_nonwrapping_iff (v := bits) hLe
   rw [hBc]
   cases hW : wrappingRangeContains ⟨lo, hi⟩ bits
@@ -12884,7 +12888,8 @@ theorem tryTransmute_repr_u8_multiple_enum_validRange_iff
       .ok (.scalar ⟨bits, 1⟩) locals')
     (hTy : operandTy localDecls layouts op =
       some { kind := .uint .u8, layoutIdx := srcLIdx })
-    (hNoDiscr : l.variantDiscriminants = [] := by rfl) :
+    (hNoDiscr : l.variantDiscriminants = [] := by rfl)
+    (hAllFieldless : allVariantShapesFieldless variantShapes = true := by decide) :
     let enumTy : Ty := { kind := .adt defPath args, layoutIdx := enumLIdx }
     let tBytes := (encodeCastBytes bits 1 none).map CastByte.toTrustedAbstractByte
     (decodeValueFromBytes defaultCodecFuel layouts enumTy tBytes =
@@ -12912,7 +12917,7 @@ theorem tryTransmute_repr_u8_multiple_enum_validRange_iff
   have ⟨hDecEq, hBcEq⟩ := tryTransmute_adt_multiple_enum_scalarLayout_eq
     locals locals' op mem localDecls layouts .not .bool .u8 srcLIdx defPath args enumLIdx l
     8 bits false ⟨0, maxTag⟩ variantShapes memoryOrder rfl hValidU8 hEnumLIdx hLookup hInhab hVar hFields
-    hSz1 hWidth hFieldless' hOp hTy hNoDiscr
+    hSz1 hWidth hFieldless' hOp hTy hNoDiscr (Or.inr ⟨by intro h; cases h, by intro h; cases h⟩) hAllFieldless
   have hWRange := wrappingRangeContains_zero_max_iff maxTag bits
   rw [hMap, hDecEq, hBcEq]
   cases hW : wrappingRangeContains ⟨0, maxTag⟩ bits
@@ -13345,9 +13350,9 @@ theorem evalByteCast_adt_multiple_enum_explicit_to_scalar_ok
   have hEnc₀ :
       encodeValueToBytes defaultCodecFuel layouts srcTy (.aggregate varIdx []) =
         some (encodeLittleEndianBytes discrBits (dst.sizeBytes .bits64) none) := by
-    have hRt := (adt_multiple_enum_explicit_discriminant_roundtrip layouts defPath args srcLIdx l
+    have hRt := adt_multiple_enum_explicit_discriminant_encode layouts defPath args srcLIdx l
       bitsWidth varIdx discrBits signed validRange variantShapes memoryOrder varMemOrder
-      hLookup hInhab hVar hFields hNz hWidth hDiscrLtL hInRange hGetVar hEncDiscr hDecDiscr).1
+      hLookup hInhab hVar hFields hNz hWidth hGetVar hEncDiscr
     rw [hLSz] at hRt
     exact hRt
   have hEnc : encodeByteCastSourceBytes layouts (resolveTyWithLocalDecls localDecls layouts srcTy)
@@ -13626,6 +13631,9 @@ theorem evalByteCast_adt_multiple_enum_signed_negative_and_u128_agreement
         wrappingRangeContains vr128 tag = true →
         ∀ vi, resolveEnumVariantIdxByTag l128.variantDiscriminants tag = some vi →
         ∃ vm, Trusted.Sequence.get? vs128 vi = some (.arbitrary [] vm)) →
+      allVariantShapesFieldless vs128 = true →
+      (l128.variantDiscriminants = [] ∨
+        Trusted.Sequence.length l128.variantDiscriminants = Trusted.Sequence.length vs128) →
       evalOperand locals op128 mem.borrows mem.globals layouts mem.callerLocals localDecls
           mem.callStack =
         .ok (.scalar ⟨discr128, 16⟩) locals' →
@@ -13657,13 +13665,18 @@ theorem evalByteCast_adt_multiple_enum_signed_negative_and_u128_agreement
         nomatch hRes
       · injection hRes with hEq; subst hEq; exact ⟨vm1, rfl⟩
     · injection hRes with hEq; subst hEq; exact ⟨vm0, rfl⟩
+  have hDiscrs8Len :
+      l8.variantDiscriminants = [] ∨
+        Trusted.Sequence.length l8.variantDiscriminants =
+          Trusted.Sequence.length ([FieldsShape.arbitrary [] vm0, FieldsShape.arbitrary [] vm1] : List FieldsShape) :=
+    Or.inr (by rw [hDiscr8]; rfl)
   refine ⟨?_, ?_, ?_, ?_⟩
   · intro hOp255
     have hStep := (tryTransmute_adt_multiple_enum_explicit_discriminants_eq
       locals locals' op mem localDecls layouts m pointee .i8 srcLIdx defPath args dstLIdx l8
       8 255 true ⟨255, 1⟩ [FieldsShape.arbitrary [] vm0, FieldsShape.arbitrary [] vm1] memoryOrder rfl
       ⟨by decide, trivial⟩ hDstLIdx hLookup8 hInhab8 hVar8 hFields8 hSz8 hWidth8 hFieldless8
-      hOp255 hTyI8).2.1
+      hOp255 hTyI8 (Or.inr ⟨by intro h; cases h, by intro h; cases h⟩) rfl hDiscrs8Len).2.1
     rw [hDiscr8] at hStep
     exact hStep
   · intro hOp1
@@ -13671,7 +13684,7 @@ theorem evalByteCast_adt_multiple_enum_signed_negative_and_u128_agreement
       locals locals' op mem localDecls layouts m pointee .i8 srcLIdx defPath args dstLIdx l8
       8 1 true ⟨255, 1⟩ [FieldsShape.arbitrary [] vm0, FieldsShape.arbitrary [] vm1] memoryOrder rfl
       ⟨by decide, trivial⟩ hDstLIdx hLookup8 hInhab8 hVar8 hFields8 hSz8 hWidth8 hFieldless8
-      hOp1 hTyI8).2.1
+      hOp1 hTyI8 (Or.inr ⟨by intro h; cases h, by intro h; cases h⟩) rfl hDiscrs8Len).2.1
     rw [hDiscr8] at hStep
     exact hStep
   · intro hOp0
@@ -13680,18 +13693,18 @@ theorem evalByteCast_adt_multiple_enum_signed_negative_and_u128_agreement
       locals locals' op mem localDecls layouts m pointee .i8 srcLIdx defPath args dstLIdx l8
       8 0 true ⟨255, 1⟩ [FieldsShape.arbitrary [] vm0, FieldsShape.arbitrary [] vm1] memoryOrder rfl
       ⟨by decide, trivial⟩ hDstLIdx hLookup8 hInhab8 hVar8 hFields8 hSz8 hWidth8 hFieldless8
-      hOp0 hTyI8).2.1
+      hOp0 hTyI8 (Or.inr ⟨by intro h; cases h, by intro h; cases h⟩) rfl hDiscrs8Len).2.1
     rw [hDiscr8] at hStep
     exact hStep
   · intro op128 dstLIdx128 discr128 varIdx vr128 vs128 vmo hNe128 hLt128 hIn128 hLk128 hInh128
-      hVar128 hF128 hSz128 hRes128 _ hFl128 hOp128 hTy128
+      hVar128 hF128 hSz128 hRes128 _ hFl128 hAll128 hDiscrs128 hOp128 hTy128
     have hW128 : primitiveKindByteWidth (.int 128 false) = some l128.size.bytes :=
       congrArg some hSz128.symm
     have hStep := (tryTransmute_adt_multiple_enum_explicit_discriminants_eq
       locals locals' op128 mem localDecls layouts m pointee .u128 srcLIdx defPath args dstLIdx128
       l128 128 discr128 false vr128 vs128 memoryOrder rfl
       ⟨hLt128, trivial⟩ hNe128 hLk128 hInh128 hVar128 hF128 hSz128 hW128 hFl128
-      hOp128 hTy128).2.1
+      hOp128 hTy128 (Or.inr ⟨by intro h; cases h, by intro h; cases h⟩) hAll128 hDiscrs128).2.1
     rw [hIn128, hRes128] at hStep
     exact hStep
 
@@ -13799,6 +13812,11 @@ theorem evalByteCast_adt_multiple_enum_to_scalar_and_i128_roundtrip
         nomatch hRes
       · injection hRes with hEq; subst hEq; exact ⟨vm128_1, rfl⟩
     · injection hRes with hEq; subst hEq; exact ⟨vm128_0, rfl⟩
+  have hDiscrs128Len :
+      l128.variantDiscriminants = [] ∨
+        Trusted.Sequence.length l128.variantDiscriminants =
+          Trusted.Sequence.length ([FieldsShape.arbitrary [] vm128_0, FieldsShape.arbitrary [] vm128_1] : List FieldsShape) :=
+    Or.inr (by rw [hDiscr128]; rfl)
   refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · intro hOp0
     exact evalByteCast_adt_multiple_enum_explicit_to_scalar_ok
@@ -13820,7 +13838,7 @@ theorem evalByteCast_adt_multiple_enum_to_scalar_and_i128_roundtrip
       enumLIdx128 l128 128 neg1_128 true ⟨neg1_128, 1⟩
       [FieldsShape.arbitrary [] vm128_0, FieldsShape.arbitrary [] vm128_1] memoryOrder rfl
       ⟨by decide, trivial⟩ hEnumLIdx128 hLookup128 hInhab128 hVar128 hFields128 hSz128 hW128
-      hFieldless128 hOpNeg128 hTyI128).2.1
+      hFieldless128 hOpNeg128 hTyI128 (Or.inr ⟨by intro h; cases h, by intro h; cases h⟩) rfl hDiscrs128Len).2.1
     rw [hDiscr128] at hStep
     have hWrap : wrappingRangeContains ⟨neg1_128, 1⟩ neg1_128 = true := by decide
     have hRes0 : resolveEnumVariantIdxByTag [scalarModulus 16 - 1, 1] neg1_128 = some 0 := by decide
@@ -13832,7 +13850,7 @@ theorem evalByteCast_adt_multiple_enum_to_scalar_and_i128_roundtrip
       enumLIdx128 l128 128 1 true ⟨neg1_128, 1⟩
       [FieldsShape.arbitrary [] vm128_0, FieldsShape.arbitrary [] vm128_1] memoryOrder rfl
       ⟨by decide, trivial⟩ hEnumLIdx128 hLookup128 hInhab128 hVar128 hFields128 hSz128 hW128
-      hFieldless128 hOpPos128 hTyI128).2.1
+      hFieldless128 hOpPos128 hTyI128 (Or.inr ⟨by intro h; cases h, by intro h; cases h⟩) rfl hDiscrs128Len).2.1
     rw [hDiscr128] at hStep
     have hWrap : wrappingRangeContains ⟨neg1_128, 1⟩ 1 = true := by decide
     have hRes1 : resolveEnumVariantIdxByTag [scalarModulus 16 - 1, 1] 1 = some 1 := by decide
@@ -13846,7 +13864,7 @@ theorem evalByteCast_adt_multiple_enum_to_scalar_and_i128_roundtrip
       enumLIdx128 l128 128 0 true ⟨neg1_128, 1⟩
       [FieldsShape.arbitrary [] vm128_0, FieldsShape.arbitrary [] vm128_1] memoryOrder rfl
       ⟨by decide, trivial⟩ hEnumLIdx128 hLookup128 hInhab128 hVar128 hFields128 hSz128 hW128
-      hFieldless128 hOpGap128 hTyI128).2.1
+      hFieldless128 hOpGap128 hTyI128 (Or.inr ⟨by intro h; cases h, by intro h; cases h⟩) rfl hDiscrs128Len).2.1
     rw [hDiscr128] at hStep
     have hResNone : resolveEnumVariantIdxByTag [scalarModulus 16 - 1, 1] 0 = none := by decide
     rw [hWrap0, hResNone] at hStep

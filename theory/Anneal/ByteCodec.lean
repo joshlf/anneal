@@ -3513,7 +3513,8 @@ def fieldlessEnum {ε : Type}
         wrappingRangeContains validRange t = true →
         Trusted.Sequence.get? variantShapes t = some varShape →
         ∃ e : ε, toTag e = t)
-    (hNoDiscr : l.variantDiscriminants = [] := by rfl) :
+    (hNoDiscr : l.variantDiscriminants = [] := by rfl)
+    (hAllFieldlessB : allVariantShapesFieldless variantShapes = true := by decide) :
     MirValueCodec layouts { kind := .adt defPath args, layoutIdx := idx } ε sz where
   codec := FixedByteCodec.enumRepr sz hNz toTag ofTag hRound hBounds
   toValue := fun e => .aggregate (toTag e) []
@@ -3598,8 +3599,8 @@ def fieldlessEnum {ε : Type}
       rw [hWidth, hSize]
     rw [show defaultCodecFuel = 15 + 1 from rfl,
         decodeValueFromBytes_adt_multiple_enum_scalarLayout 15 layouts defPath args idx l
-          (.initialized (.int bitsWidth signed) validRange) variantShapes memoryOrder
-          hLookup hInhab hVar hFields hScalarWidth bs hNoDiscr]
+          (.int bitsWidth signed) validRange variantShapes memoryOrder
+          hLookup hInhab hVar hFields hScalarWidth bs hNoDiscr hAllFieldlessB]
     have hLenDef : Trusted.Sequence.length bs = bs.length := rfl
     rw [hLenDef, hSize]
     let enumC := FixedByteCodec.enumRepr sz hNz toTag ofTag hRound hBounds
@@ -3635,16 +3636,17 @@ def fieldlessEnum {ε : Type}
           have hTEq : t = toTag e := congrArg Subtype.val hSub
           subst hTEq
           rcases hTagValid e with ⟨hRangeTrue, vm, hGetVar⟩
-          simp only [hRangeTrue, ↓reduceDIte, Option.map_some]
-          rw [hGetVar]
+          simp only [hRangeTrue, ↓reduceDIte, Option.map_some,
+            blt_length_of_get?_some _ _ _ hGetVar]
         | none =>
           dsimp only [Option.map]
           by_cases hRange : wrappingRangeContains validRange t = true
           · simp only [hRange, ↓reduceDIte]
-            cases hGet : Trusted.Sequence.get? variantShapes t with
-            | none => rfl
-            | some varShape =>
-              rcases hTagComplete t varShape ht hRange hGet with ⟨e, hTagEq⟩
+            cases hLt : Nat.blt t (Trusted.Sequence.length variantShapes) with
+            | false => rfl
+            | true =>
+              obtain ⟨vm, hGet⟩ := allVariantShapesFieldless_get? variantShapes t hAllFieldlessB hLt
+              rcases hTagComplete t (.arbitrary [] vm) ht hRange hGet with ⟨e, hTagEq⟩
               have hMustDecode : enumC.decode bs = some e := by
                 apply (FixedByteCodec.enumRepr_decode_eq_some_iff
                   sz hNz toTag ofTag hRound hBounds bs e).mpr
@@ -11604,7 +11606,8 @@ def mirValueCodec (spec : CompactEnumSpec)
         wrappingRangeContains validRange t = true →
         Trusted.Sequence.get? variantShapes t = some varShape →
         ∃ v : CompactEnumVal spec, v.toTag = t)
-    (hNoDiscr : l.variantDiscriminants = [] := by rfl) :
+    (hNoDiscr : l.variantDiscriminants = [] := by rfl)
+    (hAllFieldlessB : allVariantShapesFieldless variantShapes = true := by decide) :
     MirValueCodec layouts { kind := .adt defPath args, layoutIdx := idx }
       (CompactEnumVal spec) spec.tagByteWidth :=
   MirValueCodec.fieldlessEnum
@@ -11612,6 +11615,7 @@ def mirValueCodec (spec : CompactEnumSpec)
     variantShapes memoryOrder toTag (ofTagNat spec)
     (ofTagNat_toTag spec) (toTag_lt spec) spec.tagByteWidth_pos
     hLookup hInhab hSize hVar hFields hWidth hAllFieldless hTagValid hTagComplete hNoDiscr
+    hAllFieldlessB
 
 end CompactEnumVal
 
