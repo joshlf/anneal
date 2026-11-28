@@ -6954,7 +6954,9 @@ def writeRawPtrEndpointBytes
 /--
 Return `true` when the captured layout at `lIdx` is or may contain a `union`
 (whose bytes are all data bytes rather than discardable padding). Fails
-conservatively to `true` when fuel is exhausted or a layout entry is missing.
+conservatively to `true` when fuel is exhausted, a layout entry is missing, a
+multi-variant enum has payload fields, or a non-empty struct lacks full
+`fieldLayouts` and is not scalar-initialized.
 
 Reference (The Rust Reference 1.98.0, "Behavior considered undefined — Invalid values"):
 <https://doc.rust-lang.org/1.98.0/reference/behavior-considered-undefined.html#invalid-values>
@@ -6967,28 +6969,34 @@ def layoutMayContainUnion (layouts : LayoutTable) : Nat → LayoutIdx → Bool
     match LayoutTable.lookup layouts lIdx with
     | .none => true
     | .some l =>
-      match l.fields with
-      | .union _ => true
-      | .primitive =>
-        match l.backendRepr with
-        | .scalar (.union _) => true
-        | _ => false
-      | .array _ count =>
-        match Nat.beq count 0 with
-        | true => false
-        | false =>
-          match l.fieldLayouts with
-          | elemIdx :: _ => layoutMayContainUnion layouts fuel' elemIdx
-          | .nil => true
-      | .arbitrary _ _ =>
-        match l.fieldLayouts with
-        | .nil =>
+      match l.variants with
+      | .empty => false
+      | .multiple _ _ variantShapes => Bool.not (allVariantShapesFieldless variantShapes)
+      | .single _ =>
+        match l.fields with
+        | .union _ => true
+        | .primitive =>
           match l.backendRepr with
           | .scalar (.union _) => true
-          | .scalarPair (.union _) _ => true
-          | .scalarPair _ (.union _) => true
           | _ => false
-        | fIdxs => anyListTrue (layoutMayContainUnion layouts fuel') fIdxs
+        | .array _ count =>
+          match Nat.beq count 0 with
+          | true => false
+          | false =>
+            match l.fieldLayouts with
+            | elemIdx :: _ => layoutMayContainUnion layouts fuel' elemIdx
+            | .nil => true
+        | .arbitrary offsets _ =>
+          match offsets with
+          | .nil => false
+          | _ :: _ =>
+            match Nat.beq (length l.fieldLayouts) (length offsets) with
+            | true => anyListTrue (layoutMayContainUnion layouts fuel') l.fieldLayouts
+            | false =>
+              match l.backendRepr with
+              | .scalar (.initialized _ _) => false
+              | .scalarPair (.initialized _ _) (.initialized _ _) => false
+              | _ => true
 
 /--
 Helper checking whether any element of a tuple's `RigidTy` list (paired with
@@ -7059,11 +7067,12 @@ def tyMayContainUnion
 /--
 Write the return value of a raw-pointer or volatile memory operation to
 `destination` (forwarding to `writeIntrinsicReturnWithProtectors`), while
-preventing a `.deref` return destination pointing to a mutable global
-(`static mut`) from hitting `foreignFrameDerefWrite`'s `.ub` fallback: an
-immutable global destination still faults `.ub` (`"Mutating immutable bytes"`),
-whereas a mutable global `.deref` destination fails closed `.unsupported`
-(never false `.ub`).
+preventing a `.deref` return destination pointing to a global from hitting
+`foreignFrameDerefWrite`'s unconditional `.ub` fallback: a known non-zero-sized
+write (`exactTyByteSize? > 0`) to an immutable global (`mutability = .not`)
+faults `.ub` (`"Mutating immutable bytes"`), whereas a zero-sized or
+unknown-size write to an immutable global or any `.deref` write to a mutable
+global (`static mut`) fails closed `.unsupported` (never false `.ub`).
 
 Reference (The Rust Reference 1.98.0, "Behavior considered undefined"):
 <https://doc.rust-lang.org/1.98.0/reference/behavior-considered-undefined.html>
@@ -7088,7 +7097,16 @@ def writeRawPtrIntrinsicReturn
         match lookupBorrow s.memory.borrows p.tag, lookupGlobalAlloc s.memory.globals p.allocId with
         | .none, .some gAlloc =>
           match gAlloc.mutability with
-          | .not => MirStepNode.fail .ub
+          | .not =>
+            match placeTyResolved bodyLocalDecls bodyLayouts destination with
+            | .some destTy =>
+              match exactTyByteSize? bodyLocalDecls bodyLayouts destTy with
+              | .some sz =>
+                match Nat.blt 0 sz with
+                | true => MirStepNode.fail .ub
+                | false => MirStepNode.unsupported
+              | .none => MirStepNode.unsupported
+            | .none => MirStepNode.unsupported
           | .mut => MirStepNode.unsupported
         | _, _ =>
           writeIntrinsicReturnWithProtectors
@@ -7356,11 +7374,11 @@ Checks, in order:
    `decodeRawPtrLoadValue` (3-way typed validity).
 7. The loaded value is written to `destination` with
    `writeRawPtrIntrinsicReturn` (forwarding to
-   `writeIntrinsicReturnWithProtectors`, except that a `.deref` destination
-   into an immutable `static` is `.ub` and into a `static mut` is
-   `.unsupported`; Tree Borrows and protector checks on
-   the return place, `.deref` destinations, and `.ub` on a normal return from a
-   diverging call `targetOpt = .none`).
+   `writeIntrinsicReturnWithProtectors`, except that a known non-zero-sized
+   `.deref` destination into an immutable `static` is `.ub` and any other
+   global `.deref` destination is `.unsupported`; Tree Borrows and protector
+   checks on the return place, `.deref` destinations, and `.ub` on a normal
+   return from a diverging call `targetOpt = .none`).
 
 Reference (`library/core/src/intrinsics/mod.rs` at commit
 `14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
