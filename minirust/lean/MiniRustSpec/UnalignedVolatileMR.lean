@@ -361,12 +361,12 @@ def mrPlain {P : Type} (bs : List UInt8) : List (Gen.AbstractByte P) :=
   bs.map (fun b => .Init b none)
 
 def mkMach (data : List Interp.Byte) (kind : Gen.AllocationKind := .Global)
-    (live : Bool := true) (base : Int := mrBase) : Interp.Mach :=
+    (live : Bool := true) (base : Int := mrBase) (align : Nat := 4) : Interp.Mach :=
   { prog := mrProg,
     mem :=
       { memory :=
           { allocations :=
-              [{ data := data, addr := base, align := ⟨4⟩, kind := kind, live := live,
+              [{ data := data, addr := base, align := ⟨align⟩, kind := kind, live := live,
                  extra := () }],
             _phantom := ⟨⟩ },
         accesses := [] },
@@ -377,14 +377,14 @@ def mkMach (data : List Interp.Byte) (kind : Gen.AllocationKind := .Global)
 
 def mkMachTB (data : List (Gen.AbstractByte Gen.TreeBorrowsProvenance))
     (perm : Gen.Permission := .Unprot .Unique) (kind : Gen.AllocationKind := .Global)
-    (live : Bool := true) (base : Int := mrBase) : Interp.MachTB :=
+    (live : Bool := true) (base : Int := mrBase) (align : Nat := 4) : Interp.MachTB :=
   { prog := mrProg,
     mem :=
       { memory :=
           { params := { implicit_writes := false },
             mem :=
               { allocations :=
-                  [{ data := data, addr := base, align := ⟨4⟩, kind := kind, live := live,
+                  [{ data := data, addr := base, align := ⟨align⟩, kind := kind, live := live,
                      extra :=
                        { root :=
                            { children := [],
@@ -1825,7 +1825,8 @@ theorem sim_rawPtr_load_uint_mr_tb
     (m : Interp.Mach) (mtb : Interp.MachTB)
     (tPtr : Value) (mPtr : Interp.Ptr) (mPtrTB : Gen.ThinPointer Gen.TreeBorrowsProvenance)
     (hAllocId : ga.allocId ≠ 0)
-    (hAlign : u.width ≤ ga.align.bytes) (hBaseDiv : u.width ∣ base)
+    (hAlign : requiresAlign = true → u.width ≤ ga.align.bytes)
+    (hBaseDiv : requiresAlign = true → u.width ∣ base)
     (hNoBor0 : lookupBorrow s.memory.borrows ga.allocId = .none)
     (hGlob : lookupGlobalAlloc s.memory.globals ga.allocId = .some ga)
     (hRelM : RelGlobalAlloc ga base m) (hRelTB : RelGlobalAllocTB ga base mtb)
@@ -1902,13 +1903,13 @@ theorem sim_rawPtr_load_uint_mr_tb
             targetDecls := wBody.localDecls, targetLayouts := wLayouts,
             rootTy? := .none, rootSlot? := .none, rootAlign? := .some ga.align.bytes } := by
     unfold resolveLiveMemEndpoint; simp only [hTag0, hNoBor0, hGlob, hPow2]
-  have hAlignCheck : ∀ (req : Bool),
+  have hAlignCheck : ∀ (req : Bool), req = requiresAlign →
       let reqAl := if req then u.width else 1
       let alBool := if req then decide (off % u.width = 0) else true
       checkRawPtrAccessAligned s s.frame.locals wBody.localDecls wLayouts (.ptr ⟨ga.allocId, off⟩ 8) reqAl true =
         (if alBool then .ok () else .ub) ∧
       Interp.Align.is_aligned ⟨reqAl⟩ ((base + off : Nat) : Int) = alBool := by
-    intro req
+    intro req hreq
     cases req with
     | false =>
       simp only [Bool.false_eq_true, ↓reduceIte]
@@ -1918,9 +1919,10 @@ theorem sim_rawPtr_load_uint_mr_tb
         show Nat.beq 8 8 = true from rfl]
     | true =>
       simp only [↓reduceIte]
-      have hiff := checkKnownAllocAlign_iff_mr ga.align.bytes off u.width base hLenPos hAlign hBaseDiv
+      have hiff := checkKnownAllocAlign_iff_mr ga.align.bytes off u.width base hLenPos
+        (hAlign hreq.symm) (hBaseDiv hreq.symm)
       have hMrBool : Interp.Align.is_aligned ⟨u.width⟩ ((base + off : Nat) : Int) = decide (off % u.width = 0) := by
-        rcases hBaseDiv with ⟨k, hk⟩
+        rcases hBaseDiv hreq.symm with ⟨k, hk⟩
         have hMod : (base + off) % u.width = off % u.width := by rw [hk, Nat.mul_add_mod]
         unfold Interp.Align.is_aligned
         rw [Bool.eq_iff_iff, beq_iff_eq, decide_eq_true_eq]
@@ -1951,7 +1953,7 @@ theorem sim_rawPtr_load_uint_mr_tb
   · have hReqT : requiresAlign = true := by
       cases requiresAlign with | false => simp at hMis | true => rfl
     subst hReqT
-    obtain ⟨hTAl, hMAl⟩ := hAlignCheck true
+    obtain ⟨hTAl, hMAl⟩ := hAlignCheck true rfl
     rw [hMis] at hTAl hMAl
     simp only [↓reduceIte, Bool.false_eq_true] at hTAl hMAl
     refine ⟨?_, ⟨_, mr_load_misaligned_ub m _ u.mrTy ⟨u.width⟩ ⟨u.width⟩ hMrLay hMAl⟩,
@@ -1967,7 +1969,7 @@ theorem sim_rawPtr_load_uint_mr_tb
         | .ok () => _) = MirStepNode.fail .ub
     have hNs : rawPtrNullAccessStep? isVolatile false false = .none := by cases isVolatile <;> rfl
     rw [hNs, hTAl]
-  · obtain ⟨hTAl, hMAl⟩ := hAlignCheck requiresAlign
+  · obtain ⟨hTAl, hMAl⟩ := hAlignCheck requiresAlign rfl
     rw [hAl] at hTAl hMAl
     have hBleF : Nat.ble (Nat.add off u.width) ga.bytes.length = false := by
       rw [Bool.eq_false_iff]; intro h
@@ -1999,7 +2001,7 @@ theorem sim_rawPtr_load_uint_mr_tb
          simp only [mrLoadTB, mrAccessAlign, hMrLay, Interp.LayoutStrategy.expect_align,
            Interp.LayoutStrategy.expect_size, Interp.typedLoadM, Interp.ConcurrentMemory.load, hOp,
            bind, Bind.bind, Except.bind, pure, Pure.pure, Except.pure])
-  · obtain ⟨hTAl, hMAl⟩ := hAlignCheck requiresAlign
+  · obtain ⟨hTAl, hMAl⟩ := hAlignCheck requiresAlign rfl
     rw [hAl] at hTAl hMAl
     have hBleT : Nat.ble (Nat.add off u.width) ga.bytes.length = true := by
       rw [Nat.ble_eq]; omega
@@ -2069,7 +2071,7 @@ theorem sim_rawPtr_load_uint_mr_tb
          simp only [mrLoadTB, mrAccessAlign, hMrLay, Interp.LayoutStrategy.expect_align,
            Interp.LayoutStrategy.expect_size, Interp.typedLoadM, Interp.ConcurrentMemory.load, hOp,
            hMrDecMNone, Interp.ub, bind, Bind.bind, Except.bind, pure, Pure.pure, Except.pure])
-  · obtain ⟨hTAl, hMAl⟩ := hAlignCheck requiresAlign
+  · obtain ⟨hTAl, hMAl⟩ := hAlignCheck requiresAlign rfl
     rw [hAl] at hTAl hMAl
     have hSliceEq : (ga.bytes.drop off).take u.width = ds.map some := map_opt_of_mapM_some _ ds hDs
     have hDsLen : ds.length = u.width := by
@@ -2213,7 +2215,8 @@ theorem sim_rawPtr_store_uint_mr_tb
     (m : Interp.Mach) (mtb : Interp.MachTB)
     (tPtr : Value) (mPtr : Interp.Ptr) (mPtrTB : Gen.ThinPointer Gen.TreeBorrowsProvenance)
     (hAllocId : ga.allocId ≠ 0) (hMut : ga.mutability = .mut)
-    (hAlign : u.width ≤ ga.align.bytes) (hBaseDiv : u.width ∣ base)
+    (hAlign : requiresAlign = true → u.width ≤ ga.align.bytes)
+    (hBaseDiv : requiresAlign = true → u.width ∣ base)
     (hv : v < 2 ^ (8 * u.width))
     (hNoBor0 : lookupBorrow s.memory.borrows ga.allocId = .none)
     (hGlob : lookupGlobalAlloc s.memory.globals ga.allocId = .some ga)
@@ -2332,13 +2335,13 @@ theorem sim_rawPtr_store_uint_mr_tb
             targetDecls := wBody.localDecls, targetLayouts := wLayouts,
             rootTy? := .none, rootSlot? := .none, rootAlign? := .some ga.align.bytes } := by
     unfold resolveLiveMemEndpoint; simp only [hTag0, hNoBor0, hGlob, hPow2]
-  have hAlignCheck : ∀ (req : Bool),
+  have hAlignCheck : ∀ (req : Bool), req = requiresAlign →
       let reqAl := if req then u.width else 1
       let alBool := if req then decide (off % u.width = 0) else true
       checkRawPtrAccessAligned s s.frame.locals wBody.localDecls wLayouts (.ptr ⟨ga.allocId, off⟩ 8) reqAl true =
         (if alBool then .ok () else .ub) ∧
       Interp.Align.is_aligned ⟨reqAl⟩ ((base + off : Nat) : Int) = alBool := by
-    intro req
+    intro req hreq
     cases req with
     | false =>
       simp only [Bool.false_eq_true, ↓reduceIte]
@@ -2348,9 +2351,10 @@ theorem sim_rawPtr_store_uint_mr_tb
         show Nat.beq 8 8 = true from rfl]
     | true =>
       simp only [↓reduceIte]
-      have hiff := checkKnownAllocAlign_iff_mr ga.align.bytes off u.width base hLenPos hAlign hBaseDiv
+      have hiff := checkKnownAllocAlign_iff_mr ga.align.bytes off u.width base hLenPos
+        (hAlign hreq.symm) (hBaseDiv hreq.symm)
       have hMrBool : Interp.Align.is_aligned ⟨u.width⟩ ((base + off : Nat) : Int) = decide (off % u.width = 0) := by
-        rcases hBaseDiv with ⟨k, hk⟩
+        rcases hBaseDiv hreq.symm with ⟨k, hk⟩
         have hMod : (base + off) % u.width = off % u.width := by rw [hk, Nat.mul_add_mod]
         unfold Interp.Align.is_aligned
         rw [Bool.eq_iff_iff, beq_iff_eq, decide_eq_true_eq]
@@ -2381,7 +2385,7 @@ theorem sim_rawPtr_store_uint_mr_tb
   · have hReqT : requiresAlign = true := by
       cases requiresAlign with | false => simp at hMis | true => rfl
     subst hReqT
-    obtain ⟨hTAl, hMAl⟩ := hAlignCheck true
+    obtain ⟨hTAl, hMAl⟩ := hAlignCheck true rfl
     rw [hMis] at hTAl hMAl
     simp only [↓reduceIte, Bool.false_eq_true] at hTAl hMAl
     refine ⟨?_,
@@ -2398,7 +2402,7 @@ theorem sim_rawPtr_store_uint_mr_tb
         | .ok () => _) = MirStepNode.fail .ub
     have hNs : rawPtrNullAccessStep? isVolatile false false = .none := by cases isVolatile <;> rfl
     rw [hNs, hTAl]
-  · obtain ⟨hTAl, hMAl⟩ := hAlignCheck requiresAlign
+  · obtain ⟨hTAl, hMAl⟩ := hAlignCheck requiresAlign rfl
     rw [hAl] at hTAl hMAl
     have hBleF : Nat.ble (Nat.add off u.width) ga.bytes.length = false := by
       rw [Bool.eq_false_iff]; intro h
@@ -2435,7 +2439,7 @@ theorem sim_rawPtr_store_uint_mr_tb
          simp only [mrStoreTB, mrAccessAlign, hMrLay, Interp.LayoutStrategy.expect_align,
            Interp.typedStoreM, hEncMR.2.1, hEncMR.2.2.2, Interp.ConcurrentMemory.store, hOp,
            bind, Bind.bind, Except.bind, pure, Pure.pure, Except.pure])
-  · obtain ⟨hTAl, hMAl⟩ := hAlignCheck requiresAlign
+  · obtain ⟨hTAl, hMAl⟩ := hAlignCheck requiresAlign rfl
     rw [hAl] at hTAl hMAl
     let newOptBytes : List (Option UInt8) :=
       ga.bytes.take off ++ (Interp.leBytes v u.width).map some ++ ga.bytes.drop (off + u.width)
@@ -3261,6 +3265,48 @@ theorem w_divergences :
         .ok (.Variant 0 (.Tuple []), mtb2)) := by
   exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, ⟨_, _, rfl, rfl⟩, rfl, ⟨_, _, rfl, rfl⟩⟩
 
+/-- `[adv ep2-B2]` Non-vacuity of the `requiresAlign = false` regime of `sim_rawPtr_load_uint_mr_tb`
+on an align-1 global at an odd base address: `read_unaligned::<u32>` at offset `1` of an align-1
+`static mut [u8; 8]` placed at `0x1001`. This is the canonical unaligned access, and the pre-B2
+unconditional `hAlign`/`hBaseDiv` hypotheses excluded it. `Trusted`, `Mach` and `MachTB` all step
+with the same value. -/
+theorem w_unaligned_load_u32_align1_global :
+    let gA1 := wMutGlobal 120 [some 1, some 2, some 3, some 4, some 5, some 6, some 7, some 8] 1
+    let sA1 : MachineState :=
+      { wState with memory := { wState.memory with globals := wState.memory.globals ++ [gA1] } }
+    let mA1 := mkMach (globalToMRBytes gA1) .Global true 0x1001 1
+    let mtbA1 := mkMachTB (globalToMRBytes gA1) (.Unprot .Unique) .Global true 0x1001 1
+    (∃ s' m' mtb',
+      evalRawPtrLoadCall false false sA1
+          { defPath := "core::ptr::read_unaligned", typeArgs := [.uint .u32], fnSig := .none,
+            isIndirect := false }
+          wBody.localDecls wLayouts
+          [.constant { ty := { kind := .rawPtr .not (.uint .u32), layoutIdx := 7 },
+                       val := .scalar (.ptr ⟨120, 1⟩ 8) }]
+          [.ptr ⟨120, 1⟩ 8] sA1.frame.locals { local_ := 0, projection := [] } (.some 2) =
+        MirStepNode.step s' ∧
+      get? s'.frame.locals 0 = .some (.init (.scalar ⟨Interp.leValue [2, 3, 4, 5], 4⟩)) ∧
+      mrLoad false mA1 ⟨((0x1001 + 1 : Nat) : Int), some (⟨0⟩, ())⟩ mrU32Ty =
+        .ok (.Int (Interp.leValue [2, 3, 4, 5]), m') ∧
+      mrLoadTB false mtbA1 ⟨((0x1001 + 1 : Nat) : Int), some (⟨0⟩, [])⟩ mrU32Ty =
+        .ok (.Int (Interp.leValue [2, 3, 4, 5]), mtb')) ∧
+    Interp.leValue [2, 3, 4, 5] = 0x05040302 := by
+  intro gA1 sA1 mA1 mtbA1
+  have hRelM : RelGlobalAlloc gA1 0x1001 mA1 := ⟨rfl, by decide, _, rfl, rfl, rfl, rfl, rfl⟩
+  have hRelTB : RelGlobalAllocTB gA1 0x1001 mtbA1 := ⟨rfl, _, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  have hSim := (sim_rawPtr_load_uint_mr_tb .u32 false false sA1 gA1 0x1001 1
+    { defPath := "core::ptr::read_unaligned", typeArgs := [.uint .u32], fnSig := .none,
+      isIndirect := false }
+    [.constant { ty := { kind := .rawPtr .not (.uint .u32), layoutIdx := 7 },
+                 val := .scalar (.ptr ⟨120, 1⟩ 8) }]
+    0 2 mA1 mtbA1 (.ptr ⟨120, 1⟩ 8) _ _
+    (by decide) (fun h => nomatch h) (fun h => nomatch h) rfl rfl
+    hRelM hRelTB ⟨rfl, rfl, rfl⟩
+    rfl rfl rfl ⟨.uninit, rfl, by intro h; cases h⟩ rfl).2.2.2
+    [2, 3, 4, 5] rfl (by decide) rfl
+  obtain ⟨s', m', mtb', hT, hLoc, hM, hTB, _, _⟩ := hSim
+  exact ⟨⟨s', m', mtb', hT, hLoc, hM, hTB⟩, by decide⟩
+
 end V06
 
 /-! ## Part 2. `V2026_08_01` Correspondence (`Trusted.Rustc.V2026_08_01` ↔ `Mach` & `MachTB`) -/
@@ -3829,7 +3875,8 @@ theorem sim_rawPtr_load_uint_mr_tb
     (m : Interp.Mach) (mtb : Interp.MachTB)
     (tPtr : Value) (mPtr : Interp.Ptr) (mPtrTB : Gen.ThinPointer Gen.TreeBorrowsProvenance)
     (hAllocId : ga.allocId ≠ 0)
-    (hAlign : u.width ≤ ga.align.bytes) (hBaseDiv : u.width ∣ base)
+    (hAlign : requiresAlign = true → u.width ≤ ga.align.bytes)
+    (hBaseDiv : requiresAlign = true → u.width ∣ base)
     (hNoBor0 : lookupBorrow s.memory.borrows ga.allocId = .none)
     (hGlob : lookupGlobalAlloc s.memory.globals ga.allocId = .some ga)
     (hRelM : RelGlobalAlloc ga base m) (hRelTB : RelGlobalAllocTB ga base mtb)
@@ -3906,13 +3953,13 @@ theorem sim_rawPtr_load_uint_mr_tb
             targetDecls := wBody.localDecls, targetLayouts := wLayouts,
             rootTy? := .none, rootSlot? := .none, rootAlign? := .some ga.align.bytes } := by
     unfold resolveLiveMemEndpoint; simp only [hTag0, hNoBor0, hGlob, hPow2]
-  have hAlignCheck : ∀ (req : Bool),
+  have hAlignCheck : ∀ (req : Bool), req = requiresAlign →
       let reqAl := if req then u.width else 1
       let alBool := if req then decide (off % u.width = 0) else true
       checkRawPtrAccessAligned s s.frame.locals wBody.localDecls wLayouts (.ptr ⟨ga.allocId, off⟩ 8) reqAl true =
         (if alBool then .ok () else .ub) ∧
       Interp.Align.is_aligned ⟨reqAl⟩ ((base + off : Nat) : Int) = alBool := by
-    intro req
+    intro req hreq
     cases req with
     | false =>
       simp only [Bool.false_eq_true, ↓reduceIte]
@@ -3922,9 +3969,10 @@ theorem sim_rawPtr_load_uint_mr_tb
         show Nat.beq 8 8 = true from rfl]
     | true =>
       simp only [↓reduceIte]
-      have hiff := checkKnownAllocAlign_iff_mr ga.align.bytes off u.width base hLenPos hAlign hBaseDiv
+      have hiff := checkKnownAllocAlign_iff_mr ga.align.bytes off u.width base hLenPos
+        (hAlign hreq.symm) (hBaseDiv hreq.symm)
       have hMrBool : Interp.Align.is_aligned ⟨u.width⟩ ((base + off : Nat) : Int) = decide (off % u.width = 0) := by
-        rcases hBaseDiv with ⟨k, hk⟩
+        rcases hBaseDiv hreq.symm with ⟨k, hk⟩
         have hMod : (base + off) % u.width = off % u.width := by rw [hk, Nat.mul_add_mod]
         unfold Interp.Align.is_aligned
         rw [Bool.eq_iff_iff, beq_iff_eq, decide_eq_true_eq]
@@ -3955,7 +4003,7 @@ theorem sim_rawPtr_load_uint_mr_tb
   · have hReqT : requiresAlign = true := by
       cases requiresAlign with | false => simp at hMis | true => rfl
     subst hReqT
-    obtain ⟨hTAl, hMAl⟩ := hAlignCheck true
+    obtain ⟨hTAl, hMAl⟩ := hAlignCheck true rfl
     rw [hMis] at hTAl hMAl
     simp only [↓reduceIte, Bool.false_eq_true] at hTAl hMAl
     refine ⟨?_, ⟨_, mr_load_misaligned_ub m _ u.mrTy ⟨u.width⟩ ⟨u.width⟩ hMrLay hMAl⟩,
@@ -3971,7 +4019,7 @@ theorem sim_rawPtr_load_uint_mr_tb
         | .ok () => _) = MirStepNode.fail .ub
     have hNs : rawPtrNullAccessStep? isVolatile false false = .none := by cases isVolatile <;> rfl
     rw [hNs, hTAl]
-  · obtain ⟨hTAl, hMAl⟩ := hAlignCheck requiresAlign
+  · obtain ⟨hTAl, hMAl⟩ := hAlignCheck requiresAlign rfl
     rw [hAl] at hTAl hMAl
     have hBleF : Nat.ble (Nat.add off u.width) ga.bytes.length = false := by
       rw [Bool.eq_false_iff]; intro h
@@ -4003,7 +4051,7 @@ theorem sim_rawPtr_load_uint_mr_tb
          simp only [mrLoadTB, mrAccessAlign, hMrLay, Interp.LayoutStrategy.expect_align,
            Interp.LayoutStrategy.expect_size, Interp.typedLoadM, Interp.ConcurrentMemory.load, hOp,
            bind, Bind.bind, Except.bind, pure, Pure.pure, Except.pure])
-  · obtain ⟨hTAl, hMAl⟩ := hAlignCheck requiresAlign
+  · obtain ⟨hTAl, hMAl⟩ := hAlignCheck requiresAlign rfl
     rw [hAl] at hTAl hMAl
     have hBleT : Nat.ble (Nat.add off u.width) ga.bytes.length = true := by
       rw [Nat.ble_eq]; omega
@@ -4073,7 +4121,7 @@ theorem sim_rawPtr_load_uint_mr_tb
          simp only [mrLoadTB, mrAccessAlign, hMrLay, Interp.LayoutStrategy.expect_align,
            Interp.LayoutStrategy.expect_size, Interp.typedLoadM, Interp.ConcurrentMemory.load, hOp,
            hMrDecMNone, Interp.ub, bind, Bind.bind, Except.bind, pure, Pure.pure, Except.pure])
-  · obtain ⟨hTAl, hMAl⟩ := hAlignCheck requiresAlign
+  · obtain ⟨hTAl, hMAl⟩ := hAlignCheck requiresAlign rfl
     rw [hAl] at hTAl hMAl
     have hSliceEq : (ga.bytes.drop off).take u.width = ds.map some := map_opt_of_mapM_some _ ds hDs
     have hDsLen : ds.length = u.width := by
@@ -4211,7 +4259,8 @@ theorem sim_rawPtr_store_uint_mr_tb
     (m : Interp.Mach) (mtb : Interp.MachTB)
     (tPtr : Value) (mPtr : Interp.Ptr) (mPtrTB : Gen.ThinPointer Gen.TreeBorrowsProvenance)
     (hAllocId : ga.allocId ≠ 0) (hMut : ga.mutability = .mut)
-    (hAlign : u.width ≤ ga.align.bytes) (hBaseDiv : u.width ∣ base)
+    (hAlign : requiresAlign = true → u.width ≤ ga.align.bytes)
+    (hBaseDiv : requiresAlign = true → u.width ∣ base)
     (hv : v < 2 ^ (8 * u.width))
     (hNoBor0 : lookupBorrow s.memory.borrows ga.allocId = .none)
     (hGlob : lookupGlobalAlloc s.memory.globals ga.allocId = .some ga)
@@ -4330,13 +4379,13 @@ theorem sim_rawPtr_store_uint_mr_tb
             targetDecls := wBody.localDecls, targetLayouts := wLayouts,
             rootTy? := .none, rootSlot? := .none, rootAlign? := .some ga.align.bytes } := by
     unfold resolveLiveMemEndpoint; simp only [hTag0, hNoBor0, hGlob, hPow2]
-  have hAlignCheck : ∀ (req : Bool),
+  have hAlignCheck : ∀ (req : Bool), req = requiresAlign →
       let reqAl := if req then u.width else 1
       let alBool := if req then decide (off % u.width = 0) else true
       checkRawPtrAccessAligned s s.frame.locals wBody.localDecls wLayouts (.ptr ⟨ga.allocId, off⟩ 8) reqAl true =
         (if alBool then .ok () else .ub) ∧
       Interp.Align.is_aligned ⟨reqAl⟩ ((base + off : Nat) : Int) = alBool := by
-    intro req
+    intro req hreq
     cases req with
     | false =>
       simp only [Bool.false_eq_true, ↓reduceIte]
@@ -4346,9 +4395,10 @@ theorem sim_rawPtr_store_uint_mr_tb
         show Nat.beq 8 8 = true from rfl]
     | true =>
       simp only [↓reduceIte]
-      have hiff := checkKnownAllocAlign_iff_mr ga.align.bytes off u.width base hLenPos hAlign hBaseDiv
+      have hiff := checkKnownAllocAlign_iff_mr ga.align.bytes off u.width base hLenPos
+        (hAlign hreq.symm) (hBaseDiv hreq.symm)
       have hMrBool : Interp.Align.is_aligned ⟨u.width⟩ ((base + off : Nat) : Int) = decide (off % u.width = 0) := by
-        rcases hBaseDiv with ⟨k, hk⟩
+        rcases hBaseDiv hreq.symm with ⟨k, hk⟩
         have hMod : (base + off) % u.width = off % u.width := by rw [hk, Nat.mul_add_mod]
         unfold Interp.Align.is_aligned
         rw [Bool.eq_iff_iff, beq_iff_eq, decide_eq_true_eq]
@@ -4379,7 +4429,7 @@ theorem sim_rawPtr_store_uint_mr_tb
   · have hReqT : requiresAlign = true := by
       cases requiresAlign with | false => simp at hMis | true => rfl
     subst hReqT
-    obtain ⟨hTAl, hMAl⟩ := hAlignCheck true
+    obtain ⟨hTAl, hMAl⟩ := hAlignCheck true rfl
     rw [hMis] at hTAl hMAl
     simp only [↓reduceIte, Bool.false_eq_true] at hTAl hMAl
     refine ⟨?_,
@@ -4396,7 +4446,7 @@ theorem sim_rawPtr_store_uint_mr_tb
         | .ok () => _) = MirStepNode.fail .ub
     have hNs : rawPtrNullAccessStep? isVolatile false false = .none := by cases isVolatile <;> rfl
     rw [hNs, hTAl]
-  · obtain ⟨hTAl, hMAl⟩ := hAlignCheck requiresAlign
+  · obtain ⟨hTAl, hMAl⟩ := hAlignCheck requiresAlign rfl
     rw [hAl] at hTAl hMAl
     have hBleF : Nat.ble (Nat.add off u.width) ga.bytes.length = false := by
       rw [Bool.eq_false_iff]; intro h
@@ -4433,7 +4483,7 @@ theorem sim_rawPtr_store_uint_mr_tb
          simp only [mrStoreTB, mrAccessAlign, hMrLay, Interp.LayoutStrategy.expect_align,
            Interp.typedStoreM, hEncMR.2.1, hEncMR.2.2.2, Interp.ConcurrentMemory.store, hOp,
            bind, Bind.bind, Except.bind, pure, Pure.pure, Except.pure])
-  · obtain ⟨hTAl, hMAl⟩ := hAlignCheck requiresAlign
+  · obtain ⟨hTAl, hMAl⟩ := hAlignCheck requiresAlign rfl
     rw [hAl] at hTAl hMAl
     let newOptBytes : List (Option UInt8) :=
       ga.bytes.take off ++ (Interp.leBytes v u.width).map some ++ ga.bytes.drop (off + u.width)
@@ -5213,6 +5263,48 @@ theorem w_divergences :
     (∃ mtb1, mrLoadTB true (mkMachTB (mrPlain [0])) (mrPtrTB 0) mrDense2EnumTy =
       .ok (.Variant 0 (.Tuple []), mtb1)) := by
   exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, ⟨_, _, rfl, rfl⟩, rfl, rfl, rfl, rfl, ⟨_, rfl⟩⟩
+
+/-- `[adv ep2-B2]` Non-vacuity of the `requiresAlign = false` regime of `sim_rawPtr_load_uint_mr_tb`
+on an align-1 global at an odd base address: `read_unaligned::<u32>` at offset `1` of an align-1
+`static mut [u8; 8]` placed at `0x1001`. This is the canonical unaligned access, and the pre-B2
+unconditional `hAlign`/`hBaseDiv` hypotheses excluded it. `Trusted`, `Mach` and `MachTB` all step
+with the same value. -/
+theorem w_unaligned_load_u32_align1_global :
+    let gA1 := wMutGlobal 120 [some 1, some 2, some 3, some 4, some 5, some 6, some 7, some 8] 1
+    let sA1 : MachineState :=
+      { wState with memory := { wState.memory with globals := wState.memory.globals ++ [gA1] } }
+    let mA1 := mkMach (globalToMRBytes gA1) .Global true 0x1001 1
+    let mtbA1 := mkMachTB (globalToMRBytes gA1) (.Unprot .Unique) .Global true 0x1001 1
+    (∃ s' m' mtb',
+      evalRawPtrLoadCall false false sA1
+          { defPath := "core::ptr::read_unaligned", typeArgs := [.uint .u32], fnSig := .none,
+            isIndirect := false }
+          wBody.localDecls wLayouts
+          [.constant { ty := { kind := .rawPtr .not (.uint .u32), layoutIdx := 7 },
+                       val := .scalar (.ptr ⟨120, 1⟩ 8) }]
+          [.ptr ⟨120, 1⟩ 8] sA1.frame.locals { local_ := 0, projection := [] } (.some 2) =
+        MirStepNode.step s' ∧
+      get? s'.frame.locals 0 = .some (.init (.scalar ⟨Interp.leValue [2, 3, 4, 5], 4⟩)) ∧
+      mrLoad false mA1 ⟨((0x1001 + 1 : Nat) : Int), some (⟨0⟩, ())⟩ mrU32Ty =
+        .ok (.Int (Interp.leValue [2, 3, 4, 5]), m') ∧
+      mrLoadTB false mtbA1 ⟨((0x1001 + 1 : Nat) : Int), some (⟨0⟩, [])⟩ mrU32Ty =
+        .ok (.Int (Interp.leValue [2, 3, 4, 5]), mtb')) ∧
+    Interp.leValue [2, 3, 4, 5] = 0x05040302 := by
+  intro gA1 sA1 mA1 mtbA1
+  have hRelM : RelGlobalAlloc gA1 0x1001 mA1 := ⟨rfl, by decide, _, rfl, rfl, rfl, rfl, rfl⟩
+  have hRelTB : RelGlobalAllocTB gA1 0x1001 mtbA1 := ⟨rfl, _, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  have hSim := (sim_rawPtr_load_uint_mr_tb .u32 false false sA1 gA1 0x1001 1
+    { defPath := "core::ptr::read_unaligned", typeArgs := [.uint .u32], fnSig := .none,
+      isIndirect := false }
+    [.constant { ty := { kind := .rawPtr .not (.uint .u32), layoutIdx := 7 },
+                 val := .scalar (.ptr ⟨120, 1⟩ 8) }]
+    0 2 mA1 mtbA1 (.ptr ⟨120, 1⟩ 8) _ _
+    (by decide) (fun h => nomatch h) (fun h => nomatch h) rfl rfl
+    hRelM hRelTB ⟨rfl, rfl, rfl⟩
+    rfl rfl rfl ⟨.uninit, rfl, by intro h; cases h⟩ rfl).2.2.2
+    [2, 3, 4, 5] rfl (by decide) rfl
+  obtain ⟨s', m', mtb', hT, hLoc, hM, hTB, _, _⟩ := hSim
+  exact ⟨⟨s', m', mtb', hT, hLoc, hM, hTB⟩, by decide⟩
 
 end V08
 
