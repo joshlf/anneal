@@ -22792,7 +22792,7 @@ example {body : CapturedMir} {s : MachineState} {m : AnnealStepState}
       get? s.frame.locals dstIdx = some (.init (.ptr dstPtr 8)) →
       WriteBytesScalarPreVal s.frame.locals countOp countSc →
       0 < countSc.bits * elemBytes →
-      countSc.bits * elemBytes ≤ isizeMaxBytes →
+      countSc.bits * elemBytes ≤ Correspondence.isizeMaxBytes →
       e_s ∈ allocMap → e_s.tag = srcPtr.tag →
       e_d ∈ allocMap → e_d.tag = dstPtr.tag →
       get? body.localDecls e_s.localIdx = some decl_s →
@@ -22881,7 +22881,7 @@ example {body : CapturedMir} {s : MachineState} {m : AnnealStepState}
       get? s.frame.locals ptrIdx = some (.init (.ptr ptrVal 8)) →
       WriteBytesScalarPreVal s.frame.locals countOp countSc →
       0 < countSc.bits * elemBytes →
-      countSc.bits * elemBytes ≤ isizeMaxBytes →
+      countSc.bits * elemBytes ≤ Correspondence.isizeMaxBytes →
       e ∈ allocMap → e.tag = ptrVal.tag →
       get? body.localDecls e.localIdx = some tgtDecl →
       IsIntegralTy tgtDecl.ty tgtKind →
@@ -23349,9 +23349,72 @@ example :
       stepMirFn b s₃ = .step s₄ ∧
       Miri.Interpreter.Step.step hooks () m₃ = (m₄, .ok true) ∧
       StateRelLM3_1 b s₄ m₄ [entry] ∧
-      stepMirFn b s₄ = .step (advanceStmt s₄ s₄.frame.locals) ∧
+      stepMirFn b s₄ = .fail .ub ∧
       Miri.Interpreter.Step.step hooks () m₄ = (m₅, .error (.undefinedBehavior msg)) :=
-  WitnessLM4_2.wit_lm4_2_copy_nonoverlapping_zero_misaligned_divergence
+  WitnessLM4_2.wit_lm4_2_copy_nonoverlapping_zero_misaligned_ub_agreement
+
+open WitnessLM4_2 in
+example :
+    ∃ (s₁ s₂ : MachineState) (m₁ m₂ : AnnealStepState),
+      let b := copyZeroScalarSrcBody
+      let hooks := annealStepHooks b.localDecls b.layouts
+      let entry := rawPtrAllocMapEntry b.localDecls b.layouts .mut 1 1 Witness.lm31AllocId1
+      stepMirFn b (ptr4ScalarAddrAnnealPre b 8) = .step s₁ ∧
+      Miri.Interpreter.Step.step hooks () (ptr4ScalarAddrMiriPre b unitK 8) = (m₁, .ok true) ∧
+      StateRelLM3_1 b s₁ m₁ [entry] ∧
+      stepMirFn b s₁ = .step s₂ ∧
+      Miri.Interpreter.Step.step hooks () m₁ = (m₂, .ok true) ∧
+      StateRelLM3_1 b s₂ m₂ [entry] ∧
+      get? s₂.frame.locals 1 = some (.init (.scalar ⟨42, 8⟩)) ∧
+      get? s₂.frame.locals 2 = some (.init (.scalar ⟨8, 8⟩)) :=
+  WitnessLM4_2.wit_lm4_2_copy_nonoverlapping_zero_dangling_ok
+
+open WitnessLM4_2 in
+example :
+    ∃ (s₁ s₂ : MachineState) (m₁ m₂ : AnnealStepState),
+      let b := copyZeroScalarDstBody
+      let hooks := annealStepHooks b.localDecls b.layouts
+      let entry := rawPtrAllocMapEntry b.localDecls b.layouts .mut 1 1 Witness.lm31AllocId1
+      stepMirFn b (ptr4ScalarAddrAnnealPre b 0) = .step s₁ ∧
+      Miri.Interpreter.Step.step hooks () (ptr4ScalarAddrMiriPre b unitK 0) = (m₁, .ok true) ∧
+      StateRelLM3_1 b s₁ m₁ [entry] ∧
+      stepMirFn b s₁ = .step s₂ ∧
+      Miri.Interpreter.Step.step hooks () m₁ = (m₂, .ok true) ∧
+      StateRelLM3_1 b s₂ m₂ [entry] ∧
+      get? s₂.frame.locals 1 = some (.init (.scalar ⟨42, 8⟩)) ∧
+      get? s₂.frame.locals 2 = some (.init (.scalar ⟨0, 8⟩)) :=
+  WitnessLM4_2.wit_lm4_2_copy_nonoverlapping_zero_null_ok
+
+open WitnessLM4_2 in
+example :
+    ∃ (s₁ : MachineState) (m₁ m₂ : AnnealStepState) (msg : String),
+      let b := copyNonzeroScalarSrcBody
+      let hooks := annealStepHooks b.localDecls b.layouts
+      let entry := rawPtrAllocMapEntry b.localDecls b.layouts .mut 1 1 Witness.lm31AllocId1
+      stepMirFn b (ptr4ScalarAddrAnnealPre b 0) = .step s₁ ∧
+      Miri.Interpreter.Step.step hooks () (ptr4ScalarAddrMiriPre b unitK 0) = (m₁, .ok true) ∧
+      StateRelLM3_1 b s₁ m₁ [entry] ∧
+      stepMirFn b s₁ = .fail .ub ∧
+      Miri.Interpreter.Step.step hooks () m₁ = (m₂, .error (.undefinedBehavior msg)) :=
+  WitnessLM4_2.wit_lm4_2_copy_nonoverlapping_nonzero_null_ub_agreement
+
+open WitnessLM4_2 in
+example :
+    ∃ (s₁ s₂ s₃ : MachineState) (m₁ m₂ m₃ : AnnealStepState),
+      let b := copyZeroOveralignedBody
+      let hooks := annealStepHooks b.localDecls b.layouts
+      let entry := rawPtrAllocMapEntry b.localDecls b.layouts .mut 1 1 Witness.lm31AllocId1
+      stepMirFn b (ptr4AnnealPre b) = .step s₁ ∧
+      Miri.Interpreter.Step.step hooks () (ptr4MiriPre b unitK) = (m₁, .ok true) ∧
+      StateRelLM3_1 b s₁ m₁ [entry] ∧
+      stepMirFn b s₁ = .step s₂ ∧
+      Miri.Interpreter.Step.step hooks () m₁ = (m₂, .ok true) ∧
+      StateRelLM3_1 b s₂ m₂ [entry] ∧
+      stepMirFn b s₂ = .step s₃ ∧
+      Miri.Interpreter.Step.step hooks () m₂ = (m₃, .ok true) ∧
+      StateRelLM3_1 b s₃ m₃ [entry] ∧
+      get? s₃.frame.locals 1 = some (.init (.scalar ⟨42, 8⟩)) :=
+  WitnessLM4_2.wit_lm4_2_copy_nonoverlapping_zero_overaligned_ok
 
 open WitnessLM4_2 in
 example :
@@ -23650,8 +23713,163 @@ example {body : CapturedMir} {s : MachineState} {m : AnnealStepState}
       get? s.frame.locals dstIdx = some (.init dstVal) →
       WriteBytesScalarPreVal s.frame.locals countOp countSc →
       countSc.bits = 0 →
-      ptrValueAligned elemAlign srcVal = true ∧
-        ptrValueAligned elemAlign dstVal = true)
+      (ptrValueAligned elemAlign srcVal = true ∧
+        ptrValueAligned elemAlign dstVal = true ∧
+        zeroByteCopyPrecheck s s.frame.locals body.localDecls body.layouts elemAlign
+          srcVal dstVal = .ok) ∨
+      ((ptrValueAligned elemAlign srcVal = false ∨
+        ptrValueAligned elemAlign dstVal = false) ∧
+        zeroByteCopyPrecheck s s.frame.locals body.localDecls body.layouts elemAlign
+          srcVal dstVal = .ub))
+    (htgt_same : ∀ srcPtr dstPtr e_s e_d decl_s decl_d,
+      get? s.frame.locals srcIdx = some (.init (.ptr srcPtr 8)) →
+      get? s.frame.locals dstIdx = some (.init (.ptr dstPtr 8)) →
+      e_s ∈ allocMap → e_s.tag = srcPtr.tag →
+      e_d ∈ allocMap → e_d.tag = dstPtr.tag →
+      get? body.localDecls e_s.localIdx = some decl_s →
+      get? body.localDecls e_d.localIdx = some decl_d →
+      decl_s.ty.kind = pointeeTy.kind ∧
+        decl_d.ty.kind = pointeeTy.kind ∧
+        unionLocalByteSize? body.localDecls body.layouts e_s.localIdx = none ∧
+        unionLocalByteSize? body.localDecls body.layouts e_d.localIdx = none)
+    (hptr_single : ∀ srcPtr dstPtr countSc,
+      get? s.frame.locals srcIdx = some (.init (.ptr srcPtr 8)) →
+      get? s.frame.locals dstIdx = some (.init (.ptr dstPtr 8)) →
+      WriteBytesScalarPreVal s.frame.locals countOp countSc →
+      0 < countSc.bits →
+      countSc.bits = 1 ∧
+        srcPtr.offsetBytes = 0 ∧
+        dstPtr.offsetBytes = 0)
+    (hlive_ok : ∀ srcPtr dstPtr countSc e_s e_d,
+      get? s.frame.locals srcIdx = some (.init (.ptr srcPtr 8)) →
+      get? s.frame.locals dstIdx = some (.init (.ptr dstPtr 8)) →
+      WriteBytesScalarPreVal s.frame.locals countOp countSc →
+      0 < countSc.bits →
+      e_s ∈ allocMap → e_s.tag = srcPtr.tag →
+      e_d ∈ allocMap → e_d.tag = dstPtr.tag →
+      get? s.frame.locals e_s.localIdx ≠ some .dead →
+      get? s.frame.locals e_d.localIdx ≠ some .dead →
+      e_s.perm ≠ .disabled ∧
+        (e_d.perm = .active ∨ e_d.perm = .reserved) ∧
+        get? s.frame.locals e_s.localIdx ≠ some .uninit)
+    (hres : resolveCopyElemLayout body.localDecls body.layouts (.copy ⟨srcIdx, []⟩)
+      (.copy ⟨dstIdx, []⟩) = .ok elemBytes elemAlign)
+    (hptr8 : layoutPointerBytes body.layouts = 8) :
+    StepRelLM3_1 body m
+      (copyNextAllocMap s.frame.locals allocMap dstIdx countOp elemBytes)
+      (stepMirFn body s)
+      (Miri.Interpreter.Step.step (annealStepHooks body.localDecls body.layouts) () m) :=
+  step_intrinsic_copyNonOverlapping_stage1_simulation_explicit
+    hstate hphase hbb hstmt hsrcDecl hsrcTy hsrcImm hdstDecl hdstTy hdstImm
+    hcountInt hcountOp hpt helem_pos hzero_align htgt_same hptr_single hlive_ok hres hptr8
+
+example {body : CapturedMir} {s : MachineState} {m : AnnealStepState}
+    {allocMap : List AllocMapEntry}
+    (hstate : StateRelLM3_1 body s m allocMap)
+    (hphase : ∀ p, body.phase ≠ .other p)
+    {bb : BasicBlockData} {srcIdx dstIdx : Local} {countOp : MirAst.Operand} {span : String}
+    {srcDecl dstDecl : MirAst.LocalDecl} {srcMut dstMut : Mutability} {pointeeTy countTy : Ty}
+    {ptId : Miri.MIR.TyId} {elemBytes elemAlign : Nat}
+    (hbb : get? body.basicBlocks s.frame.blockIdx = some bb)
+    (hstmt : get? bb.statements s.frame.stmtIdx =
+      some ⟨.intrinsic (.copyNonOverlapping (.copy ⟨srcIdx, []⟩) (.copy ⟨dstIdx, []⟩) countOp),
+        span⟩)
+    (hsrcDecl : get? body.localDecls srcIdx = some srcDecl)
+    (hsrcTy : srcDecl.ty.kind = .rawPtr srcMut pointeeTy.kind)
+    (hsrcImm : ∀ tf, m.stack.frames = #[tf] → IsImmediateFrameLocal tf srcIdx)
+    (hdstDecl : get? body.localDecls dstIdx = some dstDecl)
+    (hdstTy : dstDecl.ty.kind = .rawPtr dstMut pointeeTy.kind)
+    (hdstImm : ∀ tf, m.stack.frames = #[tf] → IsImmediateFrameLocal tf dstIdx)
+    (hcountInt : IsIntegralTy countTy .usize)
+    (hcountOp : ∀ tf, m.stack.frames = #[tf] → WellTypedScalarOperand body tf countOp countTy)
+    (hpt : CopyPointee body.layouts pointeeTy.kind ptId elemBytes elemAlign)
+    (helem_pos : 0 < elemBytes)
+    (hexp : s.memory.exposedAllocIds = [])
+    (hzero_live : ∀ p countSc e decl,
+      (get? s.frame.locals srcIdx = some (.init (.ptr p 8)) ∨
+        get? s.frame.locals dstIdx = some (.init (.ptr p 8))) →
+      WriteBytesScalarPreVal s.frame.locals countOp countSc →
+      countSc.bits = 0 →
+      e ∈ allocMap → e.tag = p.tag →
+      get? body.localDecls e.localIdx = some decl →
+      e.toBorrowEntry.allocDead = false ∧
+        ∃ bound, copyTyAlignBound? body.localDecls body.layouts 32 decl.ty = some bound ∧
+          0 < bound.val ∧ bound.val % elemAlign = 0)
+    (htgt_same : ∀ srcPtr dstPtr e_s e_d decl_s decl_d,
+      get? s.frame.locals srcIdx = some (.init (.ptr srcPtr 8)) →
+      get? s.frame.locals dstIdx = some (.init (.ptr dstPtr 8)) →
+      e_s ∈ allocMap → e_s.tag = srcPtr.tag →
+      e_d ∈ allocMap → e_d.tag = dstPtr.tag →
+      get? body.localDecls e_s.localIdx = some decl_s →
+      get? body.localDecls e_d.localIdx = some decl_d →
+      decl_s.ty.kind = pointeeTy.kind ∧
+        decl_d.ty.kind = pointeeTy.kind ∧
+        unionLocalByteSize? body.localDecls body.layouts e_s.localIdx = none ∧
+        unionLocalByteSize? body.localDecls body.layouts e_d.localIdx = none)
+    (hptr_single : ∀ srcPtr dstPtr countSc,
+      get? s.frame.locals srcIdx = some (.init (.ptr srcPtr 8)) →
+      get? s.frame.locals dstIdx = some (.init (.ptr dstPtr 8)) →
+      WriteBytesScalarPreVal s.frame.locals countOp countSc →
+      0 < countSc.bits →
+      countSc.bits = 1 ∧
+        srcPtr.offsetBytes = 0 ∧
+        dstPtr.offsetBytes = 0)
+    (hlive_ok : ∀ srcPtr dstPtr countSc e_s e_d,
+      get? s.frame.locals srcIdx = some (.init (.ptr srcPtr 8)) →
+      get? s.frame.locals dstIdx = some (.init (.ptr dstPtr 8)) →
+      WriteBytesScalarPreVal s.frame.locals countOp countSc →
+      0 < countSc.bits →
+      e_s ∈ allocMap → e_s.tag = srcPtr.tag →
+      e_d ∈ allocMap → e_d.tag = dstPtr.tag →
+      get? s.frame.locals e_s.localIdx ≠ some .dead →
+      get? s.frame.locals e_d.localIdx ≠ some .dead →
+      e_s.perm ≠ .disabled ∧
+        (e_d.perm = .active ∨ e_d.perm = .reserved) ∧
+        get? s.frame.locals e_s.localIdx ≠ some .uninit)
+    (hres : resolveCopyElemLayout body.localDecls body.layouts (.copy ⟨srcIdx, []⟩)
+      (.copy ⟨dstIdx, []⟩) = .ok elemBytes elemAlign)
+    (hptr8 : layoutPointerBytes body.layouts = 8) :
+    StepRelLM3_1 body m
+      (copyNextAllocMap s.frame.locals allocMap dstIdx countOp elemBytes)
+      (stepMirFn body s)
+      (Miri.Interpreter.Step.step (annealStepHooks body.localDecls body.layouts) () m) :=
+  step_intrinsic_copyNonOverlapping_stage1_simulation_explicit_of_live_targets
+    hstate hphase hbb hstmt hsrcDecl hsrcTy hsrcImm hdstDecl hdstTy hdstImm
+    hcountInt hcountOp hpt helem_pos hexp hzero_live htgt_same hptr_single hlive_ok hres hptr8
+
+example {body : CapturedMir} {s : MachineState} {m : AnnealStepState}
+    {allocMap : List AllocMapEntry}
+    (hstate : StateRelLM3_1 body s m allocMap)
+    (hphase : ∀ p, body.phase ≠ .other p)
+    {bb : BasicBlockData} {srcIdx dstIdx : Local} {countOp : MirAst.Operand} {span : String}
+    {srcDecl dstDecl : MirAst.LocalDecl} {srcMut dstMut : Mutability} {pointeeTy countTy : Ty}
+    {ptId : Miri.MIR.TyId} {elemBytes elemAlign : Nat}
+    (hbb : get? body.basicBlocks s.frame.blockIdx = some bb)
+    (hstmt : get? bb.statements s.frame.stmtIdx =
+      some ⟨.intrinsic (.copyNonOverlapping (.copy ⟨srcIdx, []⟩) (.copy ⟨dstIdx, []⟩) countOp),
+        span⟩)
+    (hsrcDecl : get? body.localDecls srcIdx = some srcDecl)
+    (hsrcTy : srcDecl.ty.kind = .rawPtr srcMut pointeeTy.kind)
+    (hsrcImm : ∀ tf, m.stack.frames = #[tf] → IsImmediateFrameLocal tf srcIdx)
+    (hdstDecl : get? body.localDecls dstIdx = some dstDecl)
+    (hdstTy : dstDecl.ty.kind = .rawPtr dstMut pointeeTy.kind)
+    (hdstImm : ∀ tf, m.stack.frames = #[tf] → IsImmediateFrameLocal tf dstIdx)
+    (hcountInt : IsIntegralTy countTy .usize)
+    (hcountOp : ∀ tf, m.stack.frames = #[tf] → WellTypedScalarOperand body tf countOp countTy)
+    (hpt : CopyPointee body.layouts pointeeTy.kind ptId elemBytes elemAlign)
+    (helem_pos : 0 < elemBytes)
+    (hlay : body.layouts = emptyLayoutTable)
+    (hexp : s.memory.exposedAllocIds = [])
+    (hsa : copyTySizeAndAlign? body.localDecls emptyLayoutTable 32 pointeeTy.kind =
+      some (elemBytes, elemAlign))
+    (hzero_live : ∀ p countSc e decl,
+      (get? s.frame.locals srcIdx = some (.init (.ptr p 8)) ∨
+        get? s.frame.locals dstIdx = some (.init (.ptr p 8))) →
+      WriteBytesScalarPreVal s.frame.locals countOp countSc →
+      countSc.bits = 0 →
+      e ∈ allocMap → e.tag = p.tag →
+      get? body.localDecls e.localIdx = some decl →
+      e.toBorrowEntry.allocDead = false ∧ decl.ty.kind = pointeeTy.kind)
     (htgt_same : ∀ srcPtr dstPtr e_s e_d decl_s decl_d,
       get? s.frame.locals srcIdx = some (.init (.ptr srcPtr 8)) →
       get? s.frame.locals dstIdx = some (.init (.ptr dstPtr 8)) →
@@ -23687,9 +23905,9 @@ example {body : CapturedMir} {s : MachineState} {m : AnnealStepState}
       (copyNextAllocMap s.frame.locals allocMap dstIdx countOp elemBytes)
       (stepMirFn body s)
       (Miri.Interpreter.Step.step (annealStepHooks body.localDecls body.layouts) () m) :=
-  step_intrinsic_copyNonOverlapping_stage1_simulation_explicit
+  step_intrinsic_copyNonOverlapping_stage1_simulation_explicit_of_live_targets_emptyLayout
     hstate hphase hbb hstmt hsrcDecl hsrcTy hsrcImm hdstDecl hdstTy hdstImm
-    hcountInt hcountOp hpt helem_pos hzero_align htgt_same hptr_single hlive_ok
+    hcountInt hcountOp hpt helem_pos hlay hexp hsa hzero_live htgt_same hptr_single hlive_ok
 
 open WitnessLM4_2 in
 example :
@@ -23938,6 +24156,8 @@ example
     (hfull : countSc.bits * elemBytes = integerKindByteWidth srcKind)
     (hsc_sz : srcSc.sizeBytes = integerKindByteWidth srcKind)
     (hsc_lt : srcSc.bits < scalarModulus (integerKindByteWidth srcKind))
+    (hres : resolveCopyElemLayout body.localDecls body.layouts (.copy ⟨srcIdx, []⟩)
+      (.copy ⟨dstIdx, []⟩) = .ok elemBytes elemAlign)
     (hptr8 : layoutPointerBytes body.layouts = 8 := by rfl) :
     StepRelLM3_1 body m
       (copyStage1FullBytesNextAllocMap s.frame.locals allocMap srcIdx dstIdx countOp elemBytes)
@@ -23947,7 +24167,7 @@ example
     hstate hphase hbb hstmt hprim hsrcDecl hsrcTy hsrcImm hdstDecl hdstTy hdstImm
     hcountInt hcountOp hpt hsrc_val hdst_val hoff0_s hoff0_d hcnt_pre hcnt_pos
     he_s het_s he_d het_d hperm_s hperm_d hne_loc hunion_s hunion_d
-    hslot_s hslot_d hdecl_s hsrcInt hdecl_d hdstInt hw_eq hfull hsc_sz hsc_lt hptr8
+    hslot_s hslot_d hdecl_s hsrcInt hdecl_d hdstInt hw_eq hfull hsc_sz hsc_lt hres hptr8
 
 open LeanMiriSpec.Correspondence in
 #assert_standard_axioms
@@ -24014,9 +24234,24 @@ open LeanMiriSpec.Correspondence in
   encodeUntypedValueToBytes_ptr_decode_roundtrip
   step_intrinsic_copyNonOverlapping_rawPtr_miri_unsupported
   stepMirFn_copyNonOverlapping_stage1_eq_lm4_2
+  copyZeroPtrAgree_scalar
+  copyTyAlignBound?_exact_of_sizeAndAlign
+  copyTyAlignBound?_exact_of_validLayout
+  alignIsPowerOfTwoBytes_of_validCopyAlign
+  copyZeroPtrAgree_ptr_root
+  isUnresolvedLayoutIdx_emptyLayoutTable
+  resolveCopyElemLayout_of_unresolved_ptrs
+  resolveCopyElemLayout_of_valid_ptrs
+  copyZeroPtrAgree_populated_layout_example
+  copyZeroAlign_of_agree
+  copyZeroPtrAgree_lm3_1
+  stepMirFn_copyNonOverlapping_stage1_eq_lm4_2_of_live_targets
+  stepMirFn_copyNonOverlapping_stage1_eq_lm4_2_of_live_targets_emptyLayout
   step_intrinsic_copyNonOverlapping_stage1_simulation_explicit
   step_intrinsic_copyNonOverlapping_stage1_simulation
   step_intrinsic_copyNonOverlapping_stage1_simulation_same_allocMap
+  step_intrinsic_copyNonOverlapping_stage1_simulation_explicit_of_live_targets
+  step_intrinsic_copyNonOverlapping_stage1_simulation_explicit_of_live_targets_emptyLayout
   step_intrinsic_copyNonOverlapping_stage1_uninit_src_divergence
   step_intrinsic_copyNonOverlapping_stage1_perm_divergence
   decodeValueFromBytes_encodeLittleEndianBytes_int
@@ -24092,7 +24327,14 @@ open LeanMiriSpec.Correspondence in
   WitnessLM4_2.wit_lm4_2_copy_nonoverlapping_overlap_ub
   WitnessLM4_2.wit_lm4_2_copy_nonoverlapping_oob_ub
   WitnessLM4_2.wit_lm4_2_copy_nonoverlapping_overflow_ub
-  WitnessLM4_2.wit_lm4_2_copy_nonoverlapping_zero_misaligned_divergence
+  WitnessLM4_2.wit_lm4_2_copy_nonoverlapping_zero_misaligned_ub_agreement
+  WitnessLM4_2.zc_scalarRel8
+  WitnessLM4_2.zc_scalarRel0
+  WitnessLM4_2.ptr4ScalarAddr_stateRel
+  WitnessLM4_2.wit_lm4_2_copy_nonoverlapping_zero_dangling_ok
+  WitnessLM4_2.wit_lm4_2_copy_nonoverlapping_zero_null_ok
+  WitnessLM4_2.wit_lm4_2_copy_nonoverlapping_nonzero_null_ub_agreement
+  WitnessLM4_2.wit_lm4_2_copy_nonoverlapping_zero_overaligned_ok
   WitnessLM4_2.wit_lm4_2_copy_nonoverlapping_ok
   WitnessLM4_2.wit_lm4_2_copy_nonoverlapping_disjoint_subrange_divergence
   WitnessLM4_2.wit_lm4_2_copy_nonoverlapping_cross_type_divergence

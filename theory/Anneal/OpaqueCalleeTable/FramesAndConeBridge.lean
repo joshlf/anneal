@@ -95,7 +95,8 @@ theorem evalNonSelectIntrinsicCall_frames (kind : RustIntrinsicKind) (s : Machin
     (MirLiftCore.evalNonSelectIntrinsicCall_calleeCtx_preserved kind s target bodyLocalDecls
       bodyLayouts argOps argVals locals' destination targetBb)
 
-/-- A modeled core memory / pointer intrinsic step frames its state. -/
+/-- Every trusted core memory/pointer intrinsic step (`evalCoreMemPtrIntrinsicCall?`)
+frames its state. -/
 theorem evalCoreMemPtrIntrinsicCall?_frames {kind : RustIntrinsicKind} {s : MachineState}
     {target : ResolvedCallTarget} {bodyLocalDecls : List LocalDecl} {bodyLayouts : LayoutTable}
     {argOps : List Operand} {argVals : List Value} {locals' : List LocalSlot}
@@ -107,19 +108,40 @@ theorem evalCoreMemPtrIntrinsicCall?_frames {kind : RustIntrinsicKind} {s : Mach
     (MirLiftCore.evalCoreMemPtrIntrinsicCall?_calleeCtx_preserved kind s target bodyLocalDecls
       bodyLayouts argOps argVals locals' destination targetOpt h)
 
-/-- A diverging intrinsic step faults or is unsupported, so it frames its state. -/
-theorem evalDivergingRustIntrinsic?_frames {s : MachineState} {target : ResolvedCallTarget}
-    {bodyLocalDecls : List LocalDecl} {bodyLayouts : LayoutTable} {argOps : List Operand}
-    {argVals : List Value} {locals' : List LocalSlot} {destination : Place} {n : MirStepNode}
-    (h : evalDivergingRustIntrinsic? s target bodyLocalDecls bodyLayouts argOps argVals locals'
-      destination = some n) :
-    FramesStep s n := by
+/-- A diverging-call intrinsic step (`evalDivergingRustIntrinsic?`) that fires is a fault or
+`unsupported` (`PureMirExec.evalDivergingRustIntrinsic?_eq_none_or_fault`). -/
+theorem evalDivergingRustIntrinsic?_some_fault {s : MachineState}
+    {target : ResolvedCallTarget} {bodyLocalDecls : List LocalDecl} {bodyLayouts : LayoutTable}
+    {argOps : List Operand} {argVals : List Value} {locals' : List LocalSlot}
+    {destination : Place} {n : MirStepNode}
+    (h : evalDivergingRustIntrinsic? s target bodyLocalDecls bodyLayouts argOps argVals
+      locals' destination = some n) :
+    (∃ fk, n = MirStepNode.fail fk) ∨ n = MirStepNode.unsupported := by
   rcases Anneal.PureMirExec.evalDivergingRustIntrinsic?_eq_none_or_fault s target bodyLocalDecls
-      bodyLayouts argOps argVals locals' destination with h1 | ⟨fk, h1⟩ | h1 <;>
-    rw [h1] at h
-  · nomatch h
-  · injection h with h; subst h; exact True.intro
-  · injection h with h; subst h; exact True.intro
+      bodyLayouts argOps argVals locals' destination with h0 | ⟨fk, h1⟩ | h2
+  · rw [h0] at h; cases h
+  · rw [h1] at h; injection h with h; exact Or.inl ⟨fk, h.symm⟩
+  · rw [h2] at h; injection h with h; exact Or.inr h.symm
+
+/-- Every diverging-call intrinsic step frames its state (it is a fault). -/
+theorem evalDivergingRustIntrinsic?_frames {s : MachineState}
+    {target : ResolvedCallTarget} {bodyLocalDecls : List LocalDecl} {bodyLayouts : LayoutTable}
+    {argOps : List Operand} {argVals : List Value} {locals' : List LocalSlot}
+    {destination : Place} {n : MirStepNode}
+    (h : evalDivergingRustIntrinsic? s target bodyLocalDecls bodyLayouts argOps argVals
+      locals' destination = some n) :
+    FramesStep s n := by
+  rcases evalDivergingRustIntrinsic?_some_fault h with ⟨_, rfl⟩ | rfl <;> exact True.intro
+
+/-- Every diverging-call intrinsic step has no successor state (it is a fault). -/
+theorem nodeSuccs_evalDivergingRustIntrinsic? {P : MachineState → Prop} {s : MachineState}
+    {target : ResolvedCallTarget} {bodyLocalDecls : List LocalDecl} {bodyLayouts : LayoutTable}
+    {argOps : List Operand} {argVals : List Value} {locals' : List LocalSlot}
+    {destination : Place} {n : MirStepNode}
+    (h : evalDivergingRustIntrinsic? s target bodyLocalDecls bodyLayouts argOps argVals
+      locals' destination = some n) :
+    MirLiftCore.NodeSuccs P n := by
+  rcases evalDivergingRustIntrinsic?_some_fault h with ⟨_, rfl⟩ | rfl <;> trivial
 
 /-- Unwinding through saved caller frames keeps the callee table and trait impls of the
 unwound memory. -/
@@ -1914,62 +1936,49 @@ theorem nodeSuccs_evalDirectRustIntrinsic?_lookup {cone : List DefPath}
   | none => exact h_fb
   | some kind =>
     rw [h_k] at h_cl
+    have h_nsel : ∀ (k : RustIntrinsicKind),
+        MirLiftCore.NodeSuccs (ClosedInvLookup cone root tbl)
+          (evalNonSelectIntrinsicCall k s target bodyLocalDecls bodyLayouts
+            argOps argVals locals' destination targetBb) := fun k =>
+      nodeSuccs_closedInvLookup_of_ctx h_inv
+        (MirLiftCore.evalNonSelectIntrinsicCall_calleeCtx_preserved k s target bodyLocalDecls
+          bodyLayouts argOps argVals locals' destination targetBb)
+        (MirLiftCore.evalNonSelectIntrinsicCall_callerBodies k s target bodyLocalDecls bodyLayouts
+          argOps argVals locals' destination targetBb)
     have h_step : ∀ (k : RustIntrinsicKind),
         MirLiftCore.NodeSuccs (ClosedInvLookup cone root tbl)
           (match evalCoreMemPtrIntrinsicCall? k s target bodyLocalDecls bodyLayouts
-              argOps argVals locals' destination (.some targetBb) with
-           | some sn => sn
-           | none => evalNonSelectIntrinsicCall k s target bodyLocalDecls bodyLayouts
+              argOps argVals locals' destination (some targetBb) with
+           | some stepNode => stepNode
+           | none =>
+             evalNonSelectIntrinsicCall k s target bodyLocalDecls bodyLayouts
                argOps argVals locals' destination targetBb) := by
       intro k
       cases h_cm : evalCoreMemPtrIntrinsicCall? k s target bodyLocalDecls bodyLayouts
-          argOps argVals locals' destination (.some targetBb) with
+          argOps argVals locals' destination (some targetBb) with
       | some sn =>
         exact nodeSuccs_closedInvLookup_of_ctx h_inv
-          (MirLiftCore.evalCoreMemPtrIntrinsicCall?_calleeCtx_preserved k s target bodyLocalDecls bodyLayouts
-            argOps argVals locals' destination (.some targetBb) h_cm)
-          (MirLiftCore.evalCoreMemPtrIntrinsicCall?_callerBodies k s target bodyLocalDecls bodyLayouts
-            argOps argVals locals' destination (.some targetBb) h_cm)
-      | none =>
-        exact nodeSuccs_closedInvLookup_of_ctx h_inv
-          (MirLiftCore.evalNonSelectIntrinsicCall_calleeCtx_preserved k s target bodyLocalDecls bodyLayouts
-            argOps argVals locals' destination targetBb)
-          (MirLiftCore.evalNonSelectIntrinsicCall_callerBodies k s target bodyLocalDecls bodyLayouts
-            argOps argVals locals' destination targetBb)
-    cases h_sp : (match kind with
-      | .constEvalSelect | .copyNonOverlapping | .writeBytes => true
-      | _ => false) with
-    | true =>
-      cases kind with
-      | constEvalSelect => cases h_cl
-      | copyNonOverlapping =>
-        exact nodeSuccs_closedInvLookup_of_ctx h_inv
-          (MirLiftCore.evalCopyNonOverlappingCall_calleeCtx_preserved s bodyLocalDecls bodyLayouts
-            argOps argVals locals' destination targetBb)
-          (MirLiftCore.evalCopyNonOverlappingCall_callerBodies s bodyLocalDecls bodyLayouts
-            argOps argVals locals' destination targetBb)
-      | writeBytes =>
-        exact nodeSuccs_closedInvLookup_of_ctx h_inv
-          (MirLiftCore.evalWriteBytesCall_calleeCtx_preserved s target bodyLocalDecls bodyLayouts
-            argOps argVals locals' destination targetBb)
-          (MirLiftCore.evalWriteBytesCall_callerBodies s target bodyLocalDecls bodyLayouts
-            argOps argVals locals' destination targetBb)
-      | _ => cases h_sp
-    | false =>
-      have h_eq :
-          evalDirectRustIntrinsic? s currentBody target bodyLocalDecls bodyLayouts
-            argOps argVals locals' destination targetBb unwind =
-          some (match evalCoreMemPtrIntrinsicCall? kind s target bodyLocalDecls bodyLayouts
-              argOps argVals locals' destination (.some targetBb) with
-           | some sn => sn
-           | none => evalNonSelectIntrinsicCall kind s target bodyLocalDecls bodyLayouts
-               argOps argVals locals' destination targetBb) := by
-        unfold evalDirectRustIntrinsic?; rw [h_k]
-        cases kind <;> first | (cases h_sp; done) | rfl
-      unfold evalDirectRustIntrinsic? at h_eq
-      rw [h_k] at h_eq
-      rw [h_eq]
-      exact h_step kind
+          (MirLiftCore.evalCoreMemPtrIntrinsicCall?_calleeCtx_preserved k s target bodyLocalDecls
+            bodyLayouts argOps argVals locals' destination (some targetBb) h_cm)
+          (MirLiftCore.evalCoreMemPtrIntrinsicCall?_callerBodies k s target bodyLocalDecls
+            bodyLayouts argOps argVals locals' destination (some targetBb) h_cm)
+      | none => exact h_nsel k
+    have h_step' := h_step kind
+    cases kind with
+    | constEvalSelect => cases h_cl
+    | copyNonOverlapping =>
+      exact nodeSuccs_closedInvLookup_of_ctx h_inv
+        (MirLiftCore.evalCopyNonOverlappingCall_calleeCtx_preserved s bodyLocalDecls bodyLayouts
+          argOps argVals locals' destination targetBb)
+        (MirLiftCore.evalCopyNonOverlappingCall_callerBodies s bodyLocalDecls bodyLayouts
+          argOps argVals locals' destination targetBb)
+    | writeBytes =>
+      exact nodeSuccs_closedInvLookup_of_ctx h_inv
+        (MirLiftCore.evalWriteBytesCall_calleeCtx_preserved s target bodyLocalDecls bodyLayouts
+          argOps argVals locals' destination targetBb)
+        (MirLiftCore.evalWriteBytesCall_callerBodies s target bodyLocalDecls bodyLayouts
+          argOps argVals locals' destination targetBb)
+    | _ => exact h_step'
 
 theorem nodeSuccs_evalTerminatorLookup {cone : List DefPath} {root : CapturedMir}
     {tbl : OpaqueCalleeTable} {s : MachineState} {term : Terminator}
@@ -2076,11 +2085,11 @@ theorem nodeSuccs_evalTerminatorLookup {cone : List DefPath} {root : CapturedMir
               exact closedInvLookup_push h_inv h_cur (inConeLookup_of_lookup h_dp h_lk)
           | none =>
             dsimp only
-            rcases Anneal.PureMirExec.evalDivergingRustIntrinsic?_eq_none_or_fault s tgt
-                (bodyLocalDeclsOf (some (s.memory.activeCallee.getD root)))
-                (s.memory.activeCallee.getD root).layouts argOps argVals locals' destination with
-              h_di | ⟨fk, h_di⟩ | h_di <;>
-              (rw [h_di]; repeat' (first | trivial | exact nodeSuccs_applyUnwindLookup h_inv _ _ | split))
+            repeat' (first
+              | trivial
+              | exact nodeSuccs_applyUnwindLookup h_inv _ _
+              | exact nodeSuccs_evalDivergingRustIntrinsic? ‹_›
+              | split)
   | tailCall func argOps =>
     have hq : MirLiftCore.CallTargetInCone cone s (s.memory.activeCallee.getD root) func
         (length argOps) := h_term
@@ -2540,62 +2549,49 @@ theorem nodeSuccs_evalDirectRustIntrinsic?_lookupPoly {cone : List DefPath}
   | none => exact h_fb
   | some kind =>
     rw [h_k] at h_cl
+    have h_nsel : ∀ (k : RustIntrinsicKind),
+        MirLiftCore.NodeSuccs (ClosedInvLookupPoly cone root tbl ti)
+          (evalNonSelectIntrinsicCall k s target bodyLocalDecls bodyLayouts
+            argOps argVals locals' destination targetBb) := fun k =>
+      nodeSuccs_closedInvLookupPoly_of_ctx h_inv
+        (MirLiftCore.evalNonSelectIntrinsicCall_calleeCtx_preserved k s target bodyLocalDecls
+          bodyLayouts argOps argVals locals' destination targetBb)
+        (MirLiftCore.evalNonSelectIntrinsicCall_callerBodies k s target bodyLocalDecls bodyLayouts
+          argOps argVals locals' destination targetBb)
     have h_step : ∀ (k : RustIntrinsicKind),
         MirLiftCore.NodeSuccs (ClosedInvLookupPoly cone root tbl ti)
           (match evalCoreMemPtrIntrinsicCall? k s target bodyLocalDecls bodyLayouts
-              argOps argVals locals' destination (.some targetBb) with
-           | some sn => sn
-           | none => evalNonSelectIntrinsicCall k s target bodyLocalDecls bodyLayouts
+              argOps argVals locals' destination (some targetBb) with
+           | some stepNode => stepNode
+           | none =>
+             evalNonSelectIntrinsicCall k s target bodyLocalDecls bodyLayouts
                argOps argVals locals' destination targetBb) := by
       intro k
       cases h_cm : evalCoreMemPtrIntrinsicCall? k s target bodyLocalDecls bodyLayouts
-          argOps argVals locals' destination (.some targetBb) with
+          argOps argVals locals' destination (some targetBb) with
       | some sn =>
         exact nodeSuccs_closedInvLookupPoly_of_ctx h_inv
-          (MirLiftCore.evalCoreMemPtrIntrinsicCall?_calleeCtx_preserved k s target bodyLocalDecls bodyLayouts
-            argOps argVals locals' destination (.some targetBb) h_cm)
-          (MirLiftCore.evalCoreMemPtrIntrinsicCall?_callerBodies k s target bodyLocalDecls bodyLayouts
-            argOps argVals locals' destination (.some targetBb) h_cm)
-      | none =>
-        exact nodeSuccs_closedInvLookupPoly_of_ctx h_inv
-          (MirLiftCore.evalNonSelectIntrinsicCall_calleeCtx_preserved k s target bodyLocalDecls bodyLayouts
-            argOps argVals locals' destination targetBb)
-          (MirLiftCore.evalNonSelectIntrinsicCall_callerBodies k s target bodyLocalDecls bodyLayouts
-            argOps argVals locals' destination targetBb)
-    cases h_sp : (match kind with
-      | .constEvalSelect | .copyNonOverlapping | .writeBytes => true
-      | _ => false) with
-    | true =>
-      cases kind with
-      | constEvalSelect => cases h_cl
-      | copyNonOverlapping =>
-        exact nodeSuccs_closedInvLookupPoly_of_ctx h_inv
-          (MirLiftCore.evalCopyNonOverlappingCall_calleeCtx_preserved s bodyLocalDecls bodyLayouts
-            argOps argVals locals' destination targetBb)
-          (MirLiftCore.evalCopyNonOverlappingCall_callerBodies s bodyLocalDecls bodyLayouts
-            argOps argVals locals' destination targetBb)
-      | writeBytes =>
-        exact nodeSuccs_closedInvLookupPoly_of_ctx h_inv
-          (MirLiftCore.evalWriteBytesCall_calleeCtx_preserved s target bodyLocalDecls bodyLayouts
-            argOps argVals locals' destination targetBb)
-          (MirLiftCore.evalWriteBytesCall_callerBodies s target bodyLocalDecls bodyLayouts
-            argOps argVals locals' destination targetBb)
-      | _ => cases h_sp
-    | false =>
-      have h_eq :
-          evalDirectRustIntrinsic? s currentBody target bodyLocalDecls bodyLayouts
-            argOps argVals locals' destination targetBb unwind =
-          some (match evalCoreMemPtrIntrinsicCall? kind s target bodyLocalDecls bodyLayouts
-              argOps argVals locals' destination (.some targetBb) with
-           | some sn => sn
-           | none => evalNonSelectIntrinsicCall kind s target bodyLocalDecls bodyLayouts
-               argOps argVals locals' destination targetBb) := by
-        unfold evalDirectRustIntrinsic?; rw [h_k]
-        cases kind <;> first | (cases h_sp; done) | rfl
-      unfold evalDirectRustIntrinsic? at h_eq
-      rw [h_k] at h_eq
-      rw [h_eq]
-      exact h_step kind
+          (MirLiftCore.evalCoreMemPtrIntrinsicCall?_calleeCtx_preserved k s target bodyLocalDecls
+            bodyLayouts argOps argVals locals' destination (some targetBb) h_cm)
+          (MirLiftCore.evalCoreMemPtrIntrinsicCall?_callerBodies k s target bodyLocalDecls
+            bodyLayouts argOps argVals locals' destination (some targetBb) h_cm)
+      | none => exact h_nsel k
+    have h_step' := h_step kind
+    cases kind with
+    | constEvalSelect => cases h_cl
+    | copyNonOverlapping =>
+      exact nodeSuccs_closedInvLookupPoly_of_ctx h_inv
+        (MirLiftCore.evalCopyNonOverlappingCall_calleeCtx_preserved s bodyLocalDecls bodyLayouts
+          argOps argVals locals' destination targetBb)
+        (MirLiftCore.evalCopyNonOverlappingCall_callerBodies s bodyLocalDecls bodyLayouts
+          argOps argVals locals' destination targetBb)
+    | writeBytes =>
+      exact nodeSuccs_closedInvLookupPoly_of_ctx h_inv
+        (MirLiftCore.evalWriteBytesCall_calleeCtx_preserved s target bodyLocalDecls bodyLayouts
+          argOps argVals locals' destination targetBb)
+        (MirLiftCore.evalWriteBytesCall_callerBodies s target bodyLocalDecls bodyLayouts
+          argOps argVals locals' destination targetBb)
+    | _ => exact h_step'
 
 theorem nodeSuccs_evalTerminatorLookupPoly {cone : List DefPath} {root : CapturedMir}
     {tbl t₂ : OpaqueCalleeTable} {ti : List TraitImplEntry} {s : MachineState} {term : Terminator}
@@ -2701,11 +2697,11 @@ theorem nodeSuccs_evalTerminatorLookupPoly {cone : List DefPath} {root : Capture
               exact closedInvLookupPoly_push h_inv h_cur (inConeLookupPoly_of_lookup h_dp h_no₁ h_lk)
           | none =>
             dsimp only
-            rcases Anneal.PureMirExec.evalDivergingRustIntrinsic?_eq_none_or_fault s tgt
-                (bodyLocalDeclsOf (some (s.memory.activeCallee.getD root)))
-                (s.memory.activeCallee.getD root).layouts argOps argVals locals' destination with
-              h_di | ⟨fk, h_di⟩ | h_di <;>
-              (rw [h_di]; repeat' (first | trivial | exact nodeSuccs_applyUnwindLookupPoly h_inv _ _ | split))
+            repeat' (first
+              | trivial
+              | exact nodeSuccs_applyUnwindLookupPoly h_inv _ _
+              | exact nodeSuccs_evalDivergingRustIntrinsic? ‹_›
+              | split)
   | tailCall func argOps =>
     have hq : MirLiftCore.CallTargetInConePoly cone t₂.toList s (s.memory.activeCallee.getD root)
         func (length argOps) := h_term

@@ -16,23 +16,23 @@
 //!    spurious `miri_ub_span` fields, and `ub_location_mismatch` entries whose
 //!    `observed_anneal_ub_span` already contains `miri_ub_span`, plus live Miri
 //!    oracle verification via `tests/miri-diff/sync_miri_suite.py --eval-miri`.
-//! 2. Full 89-test differential execution (`run_miri_diff_suite`):
+//! 2. Full 116-test differential execution (`run_miri_diff_suite`):
 //!    - Captures MIR from `tests/miri-diff/corpus` with Miri-matching flags
 //!      (`-Zmir-opt-level=0 -C debug-assertions=off -C overflow-checks=on`).
-//!    - Proves `TotalVerificationResult` for all 41 non-bug `pass` tests,
+//!    - Proves `TotalVerificationResult` for all 54 non-bug `pass` tests,
 //!      including `pass_direct_fn_call`, whose claim links the captured
 //!      `helper_add_ten` body as a callee.
 //!    - Proves `StatefulVerificationResult` (`post := False`) and
-//!      `¬ TotalClaim.holds` for the 9 `panic` tests that panic without an
+//!      `¬ TotalClaim.holds` for the 11 `panic` tests that panic without an
 //!      external call, and `ModularVerificationResult` (`post := False` under
 //!      a frame-preserving rely contract on external calls) and
 //!      `¬ TotalClaim.holds` for `panic_explicit_macro`, which panics after
 //!      calling the uncaptured `core::fmt::Arguments::<'a>::from_str`.
 //!    - Proves `¬ StatefulClaim.holds ∧ ¬ TotalClaim.holds` via
 //!      `refuteMirPointByStrictUB` and verifies Miri UB fault locations via
-//!      `MiriOracleProbe.lean` for all 38 non-bug `ub` tests.
+//!      `MiriOracleProbe.lean` for all 50 non-bug `ub` tests.
 //!    - Records no open Anneal bug (`[tests.known_anneal_bug]`), so the
-//!      corpus agrees with Miri on all 89 tests.
+//!      corpus agrees with Miri on all 116 tests.
 //!    - Runs `trusted/audit/TrustedBoundary.lean` in `verify-audit` mode
 //!      (statement-origin isolation, zero `sorryAx`, zero `axiom`, and full
 //!      Lean 4 kernel replay at `trustLevel := 0`).
@@ -56,6 +56,16 @@
 //! 4. Callee-linked certificate shapes: stateful and modular `panic` and `ub`
 //!    certificates rendered with a linked (unused) intra-crate callee still
 //!    build in Lake.
+//! 5. Targeted Category 12 run
+//!    (`end_to_end_miri_diff_category12_zero_count_copy_align_and_null`):
+//!    stages the corpus, checks that the 4 zero-count `copy_nonoverlapping`
+//!    alignment / null seeds lower to `NonDivergingIntrinsic.copyNonOverlapping`
+//!    and carry no `known_anneal_bug`, kernel-checks their 4
+//!    `Verify.MiriDiffCorpus.*` modules in Lake, runs `TrustedBoundary.lean`
+//!    in `verify-audit` mode (`VerifiedUnconditional` kernel replay) on the two
+//!    `pass` certificates, and verifies their exact Miri UB fault spans. Unlike
+//!    item 2, it does not build the Category 9 multi-callee modules, so it also
+//!    runs on hosts where those modules exceed the available memory.
 
 use std::env;
 use std::fs;
@@ -69,7 +79,7 @@ use cargo_anneal::{
     parse_miri_diff_manifest, render_miri_diff_report, render_miri_diff_verify_module,
     render_miri_diff_verify_module_with_callees,
     render_miri_diff_verify_module_with_panic_certificate, run_lake_verify_targets,
-    run_miri_diff_suite, verify_miri_diff_ub_locations,
+    run_miri_diff_suite, stage_miri_diff_workspace, verify_miri_diff_ub_locations,
 };
 
 fn unique_temp_dir(label: &str) -> PathBuf {
@@ -134,7 +144,7 @@ fn miri_diff_manifest_validation_rejects_stale_bugs_and_bad_paths() {
         manifest.rustc_commit,
         "14210df0e27ccd7d9e6a05b8085cbd438e4bbc65"
     );
-    assert_eq!(manifest.tests.len(), 112);
+    assert_eq!(manifest.tests.len(), 116);
 
     // Every `known_anneal_bug` must have status == "open_bug" and diverge from
     // `miri_verdict` (either by tag or by `ub_location_mismatch`); none remain
@@ -429,18 +439,18 @@ fn end_to_end_miri_differential_suite_and_ratchet() {
         rustc_wrapper: Some(wrapper_bin.clone()),
     };
 
-    let report = run_miri_diff_suite(&config).expect("112-test Miri differential suite must pass");
-    assert_eq!(report.total_tests, 112);
-    assert_eq!(report.verified_pass_count, 52);
+    let report = run_miri_diff_suite(&config).expect("116-test Miri differential suite must pass");
+    assert_eq!(report.total_tests, 116);
+    assert_eq!(report.verified_pass_count, 54);
     assert_eq!(report.verified_panic_count, 12);
-    assert_eq!(report.verified_strict_ub_count, 48);
+    assert_eq!(report.verified_strict_ub_count, 50);
     assert_eq!(report.ratcheted_known_bug_count, 0);
-    // 52 pass + 12 panic + 2 helper subjects (`helper_add_ten` and the empty
-    // `Drop::drop` of Category 9's `UnwindCleanupGuard`) = 66 certificate
+    // 54 pass + 12 panic + 2 helper subjects (`helper_add_ten` and the empty
+    // `Drop::drop` of Category 9's `UnwindCleanupGuard`) = 68 certificate
     // modules. Category 9's call-chain helpers and Category 11's probes and
     // `static`s are `__ANNEAL_MODEL_*` model items: never certified on their
     // own.
-    assert_eq!(report.audited_certificate_modules.len(), 66);
+    assert_eq!(report.audited_certificate_modules.len(), 68);
     for helper in [
         "Verify.MiriDiffCorpus.helper_add_ten",
         "Verify.MiriDiffCorpus.UnwindCleanupGuard_as_core_ops_Drop_drop",
@@ -479,6 +489,8 @@ fn end_to_end_miri_differential_suite_and_ratchet() {
         "Verify.MiriDiffCorpus.pass_fn_entry_returns_reborrowed_child",
         "Verify.MiriDiffCorpus.panic_multi_callee_unwind_cleanup_guard",
         "Verify.MiriDiffCorpus.pass_shared_temp_const_raw_ptr_read_and_freeze_retag",
+        "Verify.MiriDiffCorpus.pass_copy_nonoverlapping_zero_dangling",
+        "Verify.MiriDiffCorpus.pass_copy_nonoverlapping_zero_null",
     ] {
         assert!(
             report.audited_certificate_modules.iter().any(|m| m == module),
@@ -493,7 +505,7 @@ fn end_to_end_miri_differential_suite_and_ratchet() {
     );
 
     let summary = render_miri_diff_report(&report);
-    assert!(summary.contains("Total corpus tests:              112"));
+    assert!(summary.contains("Total corpus tests:              116"));
     assert!(summary.contains("Verified `panic` (SafePanic):    12"));
     assert!(summary.contains("of which modular (frame rely): 1"));
     assert!(summary.contains("Open Anneal bugs (ratcheted):    0"));
@@ -578,13 +590,17 @@ fn end_to_end_miri_differential_suite_and_ratchet() {
         "`helper_unwind_mid` must use `UnwindAction.continue_`:\n{unguarded_mir}"
     );
 
-    // The Category 9 and Category 10 `copy_nonoverlapping` seeds lower to the
-    // inline MIR statement
+    // The Category 9, Category 10, and Category 12 `copy_nonoverlapping` seeds
+    // lower to the inline MIR statement
     // `StatementKind.intrinsic (NonDivergingIntrinsic.copyNonOverlapping ...)`.
     for name in [
         "pass_intrinsics_write_bytes_copy_and_arith_offset",
         "ub_copy_nonoverlapping_partial_overlap_array",
         "pass_copy_nonoverlapping_multi_elem_array_pair",
+        "ub_copy_nonoverlapping_zero_misaligned",
+        "pass_copy_nonoverlapping_zero_dangling",
+        "pass_copy_nonoverlapping_zero_null",
+        "ub_copy_nonoverlapping_nonzero_null",
     ] {
         let mir = captured_mir(name);
         assert!(
@@ -1129,4 +1145,160 @@ fn end_to_end_miri_differential_suite_and_ratchet() {
     }
 
     let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn end_to_end_miri_diff_category12_zero_count_copy_align_and_null() {
+    struct TempDirGuard(PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let checkout_root = anneal_checkout_root();
+    let wrapper_bin = ensure_rustc_capture_binary(&checkout_root);
+
+    let checked_in_corpus = checkout_root.join("tests/miri-diff/corpus");
+    let manifest_path = checkout_root.join("tests/miri-diff/manifest.toml");
+    let full_manifest = load_miri_diff_manifest(&manifest_path).expect("load checked-in manifest");
+
+    let cat12_names = [
+        ("ub_copy_nonoverlapping_zero_misaligned", 1usize),
+        ("pass_copy_nonoverlapping_zero_dangling", 2usize),
+        ("pass_copy_nonoverlapping_zero_null", 2usize),
+        ("ub_copy_nonoverlapping_nonzero_null", 1usize),
+    ];
+    let mut cat12_manifest = full_manifest.clone();
+    cat12_manifest.tests.retain(|entry| {
+        cat12_names
+            .iter()
+            .any(|(name, _)| entry.name == *name)
+    });
+    assert_eq!(
+        cat12_manifest.tests.len(),
+        cat12_names.len(),
+        "manifest.toml must contain all 4 Category 12 zero-count copy seeds"
+    );
+    for entry in &cat12_manifest.tests {
+        assert!(
+            entry.known_anneal_bug.is_none(),
+            "Category 12 seed `{}` must not carry a known_anneal_bug",
+            entry.name
+        );
+    }
+
+    let temp_guard = TempDirGuard(unique_temp_dir("cat12"));
+    let temp_corpus = temp_guard.0.join("corpus");
+    fs::create_dir_all(temp_corpus.join("src")).expect("create temp corpus src");
+    fs::copy(
+        checked_in_corpus.join("Cargo.toml"),
+        temp_corpus.join("Cargo.toml"),
+    )
+    .expect("copy Cargo.toml");
+    fs::copy(
+        checked_in_corpus.join("src/lib.rs"),
+        temp_corpus.join("src/lib.rs"),
+    )
+    .expect("copy src/lib.rs");
+
+    let config = MiriDiffConfig {
+        corpus_root: temp_corpus.clone(),
+        manifest_path: manifest_path.clone(),
+        anneal_repo_root: Some(checkout_root.clone()),
+        rustc_wrapper: Some(wrapper_bin),
+    };
+    let (_report, _certs) =
+        stage_miri_diff_workspace(&config, &full_manifest).expect("stage miri-diff workspace");
+
+    let dot_anneal = temp_corpus.join(".anneal");
+    let mir_dir = dot_anneal.join("generated/Mir/MiriDiffCorpus");
+    for (name, min_copy_stmts) in cat12_names {
+        let mir = fs::read_to_string(mir_dir.join(format!("{name}.lean")))
+            .unwrap_or_else(|e| panic!("read captured MIR of `{name}`: {e}"));
+        let found = mir.matches("NonDivergingIntrinsic.copyNonOverlapping").count();
+        assert!(
+            found >= min_copy_stmts,
+            "`{name}` must lower at least {min_copy_stmts} `NonDivergingIntrinsic.copyNonOverlapping` \
+             statement(s) in captured MIR (found {found}):\n{mir}"
+        );
+    }
+
+    let targets: Vec<String> = cat12_names
+        .iter()
+        .map(|(name, _)| format!("Verify.MiriDiffCorpus.{name}"))
+        .collect();
+    run_lake_verify_targets(&dot_anneal, &targets)
+        .expect("all 4 Category 12 Verify.MiriDiffCorpus.* modules must kernel-check in Lake");
+
+    // Run `TrustedBoundary.lean` in `verify-audit` mode (statement-origin
+    // isolation, zero `sorryAx`/`axiom`, fresh kernel replay at `trustLevel := 0`)
+    // on both Category 12 `pass` certificates.
+    let lake_bin = env::var_os("LAKE")
+        .map(PathBuf::from)
+        .or_else(|| {
+            env::var_os("HOME")
+                .map(|h| PathBuf::from(h).join(".elan/bin/lake"))
+                .filter(|p| p.is_file())
+        })
+        .unwrap_or_else(|| PathBuf::from("lake"));
+    let trusted_boundary = checkout_root.join("trusted/audit/TrustedBoundary.lean");
+    let pass_names = [
+        "pass_copy_nonoverlapping_zero_dangling",
+        "pass_copy_nonoverlapping_zero_null",
+    ];
+    let pass_modules: Vec<String> = pass_names
+        .iter()
+        .map(|name| format!("Verify.MiriDiffCorpus.{name}"))
+        .collect();
+    let mut audit_cmd = Command::new(&lake_bin);
+    audit_cmd
+        .current_dir(&dot_anneal)
+        .arg("env")
+        .arg("lean")
+        .arg("--run")
+        .arg(&trusted_boundary)
+        .arg("verify-audit")
+        .arg("--allow-assumptions=false")
+        .arg("--allow-provisional-native=false")
+        .arg(format!("--verify-modules={}", pass_modules.join(",")));
+    let verify_dir = dot_anneal.join("generated/Verify/MiriDiffCorpus");
+    for name in pass_names {
+        audit_cmd.arg(format!(
+            "--source=Mir.MiriDiffCorpus.{name}={}",
+            mir_dir.join(format!("{name}.lean")).display()
+        ));
+        audit_cmd.arg(format!(
+            "--source=Verify.MiriDiffCorpus.{name}={}",
+            verify_dir.join(format!("{name}.lean")).display()
+        ));
+    }
+    let audit_out = audit_cmd
+        .output()
+        .expect("spawn TrustedBoundary verify-audit");
+    let audit_stdout = String::from_utf8_lossy(&audit_out.stdout);
+    let audit_stderr = String::from_utf8_lossy(&audit_out.stderr);
+    assert!(
+        audit_out.status.success(),
+        "TrustedBoundary verify-audit failed for Category 12 pass certificates ({}):\n{}\n{}",
+        audit_out.status,
+        audit_stdout,
+        audit_stderr
+    );
+    for module in &pass_modules {
+        let matched = audit_stdout.lines().any(|line| {
+            let parts: Vec<&str> = line.split('\t').collect();
+            parts.len() >= 3
+                && parts[0] == "VERIFY_AUDIT_ITEM"
+                && parts[1] == module
+                && parts[2] == "VerifiedUnconditional"
+        });
+        assert!(
+            matched,
+            "expected `VERIFY_AUDIT_ITEM\\t{module}\\tVerifiedUnconditional` in TrustedBoundary output:\n{audit_stdout}"
+        );
+    }
+
+    verify_miri_diff_ub_locations(&dot_anneal, "MiriDiffCorpus", &cat12_manifest)
+        .expect("Category 12 UB fault spans must match live Miri spans");
 }

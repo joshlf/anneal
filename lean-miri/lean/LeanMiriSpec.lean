@@ -386,8 +386,12 @@ import LeanMiriSpec.Audit
   executes `write_bytes` with its own, more restrictive `evalWriteBytesCall`)
   (`LM-4.2`).
 * `LeanMiriSpec.Correspondence.CopyLM4_2`: `NonDivergingIntrinsic.CopyNonOverlapping`
-  Stage-1 bridge (`stepMirFn_copyNonOverlapping_stage1_eq_lm4_2`), Stage-1
-  lockstep simulation (`step_intrinsic_copyNonOverlapping_stage1_simulation_explicit`,
+  Stage-1 bridge (`stepMirFn_copyNonOverlapping_stage1_eq_lm4_2`,
+  `stepMirFn_copyNonOverlapping_stage1_eq_lm4_2_of_live_targets` over arbitrary
+  64-bit `LayoutTable`s, and `…_emptyLayout` deriving `resolveCopyElemLayout`
+  and `hzero_align` purely semantically), Stage-1 lockstep simulation
+  (`step_intrinsic_copyNonOverlapping_stage1_simulation_explicit`,
+  `…_of_live_targets`, `…_of_live_targets_emptyLayout`,
   `step_intrinsic_copyNonOverlapping_stage1_simulation`,
   `step_intrinsic_copyNonOverlapping_stage1_simulation_same_allocMap`), Stage-1
   distinct-local full-byte multi-element `evalCopySubplaceMulti` / `copyBytesSubplace`
@@ -415,13 +419,15 @@ import LeanMiriSpec.Audit
   (`core::intrinsics::wrapping_offset` and `std::intrinsics::*`, which
   `rustc-capture` never emits and Stage-1 routes to `MirStepNode.extCall`).
 * `LeanMiriSpec.Correspondence.WitLM4_2`: concrete Stage-1 lockstep (including
+  zero-count `copy_nonoverlapping` UB agreement on a misaligned pointer,
+  positive zero-count lockstep through aligned dangling and aligned null
+  pointers, non-zero-count null UB agreement,
   distinct-local out-of-bounds UB via `copyAccessFitsAlloc?` and full-byte
   multi-element `copyBytesSubplace`), Stage-1 boundary (`extCall`,
   `Stage1ExtraIntrinsic`, multi-byte partial scalar `copy_nonoverlapping`
   `MirStepNode.unsupported`, and 5-step lockstep `TyId 80` pointer-valued
   `copy_nonoverlapping` on initialized pointer operands), and Stage-1 divergence
-  witnesses for `LM-4.2` (Stage-1 `Trusted` accepts zero-count misaligned
-  `copy_nonoverlapping`, rejects same-tag disjoint copies, stores ill-sized values
+  witnesses for `LM-4.2` (Stage-1 `Trusted` rejects same-tag disjoint copies, stores ill-sized values
   on cross-type copies, clobbers the whole destination on `count = 1` cross-width
   copies in 5-step lockstep, and rejects provenance-free `.scalar`
   pointers in `arith_offset`).
