@@ -20,11 +20,13 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 import audit_lean_hygiene  # noqa: E402
 import build_lean_dag  # noqa: E402
+import build_with_snapshot  # noqa: E402
 import diff_oracle_runner  # noqa: E402
 import farkas_cert_gen  # noqa: E402
 import olean_profiler  # noqa: E402
 import preflight_syntax_check  # noqa: E402
 import proof_health_scan  # noqa: E402
+import replay_multi_kernel  # noqa: E402
 import split_lean_module  # noqa: E402
 import stage_ref_pkg  # noqa: E402
 import verify_quorum  # noqa: E402
@@ -358,6 +360,255 @@ class BuildLeanDagTests(unittest.TestCase):
             )
             self.assertTrue(any(r["decl"] == "Demo.idNat_eq" for r in prof))
 
+    def test_merkle_key_invariance_across_memory_caps_and_prebuilt_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            base_src = root / "base_src"
+            leaf_src = root / "leaf_src"
+            override_src = root / "override_src"
+            snap_out = root / "snap_out"
+            leaf_out = root / "leaf_out"
+            miss_out = root / "miss_out"
+            (base_src / "SnapBase").mkdir(parents=True)
+            (leaf_src / "Leaf").mkdir(parents=True)
+            (override_src / "SnapBase").mkdir(parents=True)
+
+            (base_src / "SnapBase" / "Core.lean").write_text(
+                "module\nprelude\npublic import Init.Core\n@[expose] public section\n"
+                "namespace SnapBase\npublic def stepVal (n : Nat) : Nat := n\nend SnapBase\nend\n",
+                encoding="utf-8",
+            )
+            (leaf_src / "Leaf" / "Top.lean").write_text(
+                "module\nprelude\npublic import SnapBase.Core\npublic section\n"
+                "namespace Leaf\npublic theorem stepVal_eq (n : Nat) : SnapBase.stepVal n = n := rfl\n"
+                "end Leaf\nend\n",
+                encoding="utf-8",
+            )
+
+            lean_bin, sysroot = build_lean_dag.resolve_lean_toolchain(None)
+            base_roots = build_lean_dag.parse_root_specs(None, [f"SnapBase={base_src}"])
+
+            # 1. Build base under -M1024, then re-run under -M8192: Merkle keys must match
+            #    identically with 0 recompilations.
+            b_1024 = build_lean_dag.build_dag(
+                targets=["SnapBase.Core"],
+                roots=base_roots,
+                out_dir=snap_out,
+                extra_lean_paths=[],
+                lean_bin=lean_bin,
+                sysroot=sysroot,
+                jobs=1,
+                memory_mb=1024,
+                quiet=True,
+            )
+            self.assertTrue(b_1024["clean"], b_1024["failed"])
+            self.assertEqual(b_1024["built"], ["SnapBase.Core"])
+
+            b_8192 = build_lean_dag.build_dag(
+                targets=["SnapBase.Core"],
+                roots=base_roots,
+                out_dir=snap_out,
+                extra_lean_paths=[],
+                lean_bin=lean_bin,
+                sysroot=sysroot,
+                jobs=2,
+                memory_mb=8192,
+                quiet=True,
+            )
+            self.assertTrue(b_8192["clean"])
+            self.assertEqual(b_8192["built"], [])
+            self.assertEqual(b_8192["merkle_keys"], b_1024["merkle_keys"])
+            self.assertEqual(b_8192["local_cached"], ["SnapBase.Core"])
+
+            # Semantic flag change (`strict_warnings=True`) MUST change Merkle key.
+            b_strict_out = root / "strict_out"
+            b_strict = build_lean_dag.build_dag(
+                targets=["SnapBase.Core"],
+                roots=base_roots,
+                out_dir=b_strict_out,
+                extra_lean_paths=[],
+                lean_bin=lean_bin,
+                sysroot=sysroot,
+                jobs=1,
+                memory_mb=1024,
+                strict_warnings=True,
+                quiet=True,
+            )
+            self.assertNotEqual(
+                b_strict["merkle_keys"]["SnapBase.Core"],
+                b_1024["merkle_keys"]["SnapBase.Core"],
+            )
+
+            # 2. `--prebuilt-cache` HIT even when `SnapBase` sources remain visible in `roots`:
+            #    only `Leaf.Top` compiles and zero `SnapBase` `.olean`s copy into `leaf_out`.
+            combined_roots = build_lean_dag.parse_root_specs(
+                None, [f"Leaf={leaf_src}", f"SnapBase={base_src}"]
+            )
+            leaf_hit = build_lean_dag.build_dag(
+                targets=["Leaf.Top"],
+                roots=combined_roots,
+                out_dir=leaf_out,
+                extra_lean_paths=[],
+                prebuilt_caches=[snap_out],
+                lean_bin=lean_bin,
+                sysroot=sysroot,
+                jobs=2,
+                memory_mb=4096,
+                quiet=True,
+            )
+            self.assertTrue(leaf_hit["clean"], leaf_hit["failed"])
+            self.assertEqual(leaf_hit["built"], ["Leaf.Top"])
+            self.assertEqual(leaf_hit["prebuilt_hits"], ["SnapBase.Core"])
+            self.assertFalse((leaf_out / "SnapBase" / "Core.olean").exists())
+
+            # 3. `--prebuilt-cache` MISS when an overlay modifies `SnapBase.Core`:
+            #    both `SnapBase.Core` and `Leaf.Top` recompile into `miss_out`.
+            (override_src / "SnapBase" / "Core.lean").write_text(
+                "module\nprelude\npublic import Init.Core\n@[expose] public section\n"
+                "namespace SnapBase\npublic def stepVal (n : Nat) : Nat := n + 0\nend SnapBase\nend\n",
+                encoding="utf-8",
+            )
+            override_roots = build_lean_dag.parse_root_specs(
+                None, [f"Leaf={leaf_src}", f"SnapBase={override_src}"]
+            )
+            leaf_miss = build_lean_dag.build_dag(
+                targets=["Leaf.Top"],
+                roots=override_roots,
+                out_dir=miss_out,
+                extra_lean_paths=[],
+                prebuilt_caches=[snap_out],
+                lean_bin=lean_bin,
+                sysroot=sysroot,
+                jobs=2,
+                quiet=True,
+            )
+            self.assertTrue(leaf_miss["clean"], leaf_miss["failed"])
+            self.assertEqual(sorted(leaf_miss["built"]), ["Leaf.Top", "SnapBase.Core"])
+            self.assertEqual(leaf_miss["prebuilt_hits"], [])
+            self.assertTrue((miss_out / "SnapBase" / "Core.olean").is_file())
+
+
+class BuildWithSnapshotTests(unittest.TestCase):
+    def test_zero_copy_snapshot_build_verify_overlay_and_tamper_detection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            store_dir = root / "snap_store"
+            self.addCleanup(build_with_snapshot.make_tree_writable, store_dir)
+
+            base_dir = root / "base"
+            overlay_dir = root / "overlay"
+            out1 = root / "out1"
+            out2 = root / "out2"
+            farm_dir = root / "farm"
+            (base_dir / "SnapPkg").mkdir(parents=True)
+            (overlay_dir / "LeafPkg").mkdir(parents=True)
+
+            (base_dir / "SnapPkg" / "Base.lean").write_text(
+                "module\nprelude\npublic import Init.Core\n@[expose] public section\n"
+                "namespace SnapPkg\npublic def idVal (x : Nat) : Nat := x\nend SnapPkg\nend\n",
+                encoding="utf-8",
+            )
+            (overlay_dir / "LeafPkg" / "Proof.lean").write_text(
+                "module\nprelude\npublic import SnapPkg.Base\npublic section\n"
+                "namespace LeafPkg\npublic theorem idVal_rfl (x : Nat) : SnapPkg.idVal x = x := rfl\n"
+                "end LeafPkg\nend\n",
+                encoding="utf-8",
+            )
+
+            rc1, rep1 = build_with_snapshot.run_snapshot_workflow(
+                snapshot_dir_explicit=None,
+                snapshot_store=store_dir,
+                anneal_dir=None,
+                base_roots_raw=[f"SnapPkg={base_dir}"],
+                base_targets=[],
+                git_repo=None,
+                git_rev="HEAD",
+                git_subdirs=[],
+                overlay_roots_raw=[f"LeafPkg={overlay_dir}"],
+                overlay_targets=["LeafPkg.Proof"],
+                out_dir=out1,
+                link_farm_dir=farm_dir,
+                lean_bin_explicit=None,
+                dual_toolchain=False,
+                tc_434_arg=None,
+                tc_435_arg=None,
+                jobs=2,
+                memory_mb=2048,
+                strict_warnings=False,
+                verify_snapshot=True,
+                keep_snapshots=4,
+                disable_wrapper=False,
+                quiet=True,
+            )
+            self.assertEqual(rc1, 0, rep1)
+            self.assertTrue(rep1["clean"])
+            self.assertEqual(rep1["copied_source_files"], 0)
+            self.assertEqual(rep1["copied_base_olean_files"], 0)
+            tc_info = rep1["toolchains"][0]
+            self.assertFalse(tc_info["snapshot_hit"])
+            self.assertTrue(tc_info["verification"]["valid"])
+            self.assertEqual(rep1["overlay_builds"][0]["built"], ["LeafPkg.Proof"])
+            self.assertFalse((out1 / "SnapPkg" / "Base.olean").exists())
+            self.assertTrue((farm_dir / "LeafPkg" / "Proof.olean").is_symlink())
+            self.assertTrue((farm_dir / "SnapPkg" / "Base.olean").is_symlink())
+
+            # Second consumer run under a different `-M` cap hits the sealed snapshot in place.
+            rc2, rep2 = build_with_snapshot.run_snapshot_workflow(
+                snapshot_dir_explicit=None,
+                snapshot_store=store_dir,
+                anneal_dir=None,
+                base_roots_raw=[f"SnapPkg={base_dir}"],
+                base_targets=[],
+                git_repo=None,
+                git_rev="HEAD",
+                git_subdirs=[],
+                overlay_roots_raw=[f"LeafPkg={overlay_dir}"],
+                overlay_targets=["LeafPkg.Proof"],
+                out_dir=out2,
+                link_farm_dir=None,
+                lean_bin_explicit=None,
+                dual_toolchain=False,
+                tc_434_arg=None,
+                tc_435_arg=None,
+                jobs=2,
+                memory_mb=8192,
+                strict_warnings=False,
+                verify_snapshot=True,
+                keep_snapshots=4,
+                disable_wrapper=False,
+                quiet=True,
+            )
+            self.assertEqual(rc2, 0, rep2)
+            self.assertTrue(rep2["toolchains"][0]["snapshot_hit"])
+            self.assertEqual(rep2["overlay_builds"][0]["built"], ["LeafPkg.Proof"])
+
+            # Mutating permissions or corrupting bytes inside a snapshot fails `--verify-snapshot`.
+            snap_dir = pathlib.Path(tc_info["snapshot_dir"])
+            tampered_copy = root / "tampered_snap"
+            self.addCleanup(build_with_snapshot.make_tree_writable, tampered_copy)
+            import shutil as _shutil
+
+            _shutil.copytree(snap_dir, tampered_copy)
+            build_with_snapshot.make_tree_writable(tampered_copy)
+            writable_ver = build_with_snapshot.verify_snapshot_dir(
+                tampered_copy, require_readonly=True
+            )
+            self.assertFalse(writable_ver["valid"])
+
+            olean_fp = tampered_copy / "SnapPkg" / "Base.olean"
+            raw = bytearray(olean_fp.read_bytes())
+            raw[-1] ^= 0xFF
+            olean_fp.write_bytes(bytes(raw))
+            build_with_snapshot.seal_tree_readonly(tampered_copy)
+            corrupt_ver = build_with_snapshot.verify_snapshot_dir(
+                tampered_copy, require_readonly=True
+            )
+            self.assertFalse(corrupt_ver["valid"])
+            self.assertTrue(
+                any("SHA-256 mismatch" in err for err in corrupt_ver["errors"]),
+                corrupt_ver["errors"],
+            )
+
 
 class VerifyQuorumTests(unittest.TestCase):
     def test_requires_explicit_export_root(self) -> None:
@@ -448,6 +699,177 @@ class VerifyQuorumTests(unittest.TestCase):
             )
             self.assertEqual(rc_mut, 0, rep_mut)
             self.assertTrue(rep_mut["mutant_ndjsons"][0]["rejected_by_all"])
+
+
+class ReplayMultiKernelTests(unittest.TestCase):
+    def test_missing_root_scope_fails_closed(self) -> None:
+        rc, rep = replay_multi_kernel.run_multi_kernel_replay(
+            lean_file=None,
+            dep_files=[],
+            root_dir=None,
+            module_name="Demo",
+            ndjson_file=None,
+            export_roots=[],
+            lean_paths=[],
+            lean_paths_435=[],
+            prebuilt_caches=[],
+            neg_files=[],
+            mutant_ndjsons=[],
+            permitted_axioms=list(verify_quorum.DEFAULT_PERMITTED_AXIOMS),
+            strict_prelude_cone=True,
+        )
+        self.assertEqual(rc, 2)
+        self.assertEqual(rep["stage"], "missing_root_scope")
+
+    def test_strict_prelude_cone_pass1_positive_and_negative_guards(self) -> None:
+        try:
+            verify_quorum.resolve_tc_435(None)
+        except FileNotFoundError:
+            self.skipTest("Lean v4.35.0 toolchain not installed on this host")
+
+        init_lemmas = ROOT / "lean" / "Workbench" / "Pass1" / "InitLemmas.lean"
+        wb_lean_root = ROOT / "lean"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            td = pathlib.Path(tmp)
+            mut_nd = td / "corrupted_mutant.ndjson"
+            mut_nd.write_text(
+                '{"in":1,"str":{"pre":0,"str":"bad"}}\n{"thm":{"name":1}}\n',
+                encoding="utf-8",
+            )
+
+            # 1. Real `$WB` Pass-1 module (`Workbench.Pass1.InitLemmas.ite_true_of`):
+            #    pure `Init.Prelude` statement cone passes `--strict-prelude-cone` + all kernels +
+            #    automatic forged-axiom tamper + `--require-mutant-reject`.
+            rc_p1, rep_p1 = replay_multi_kernel.run_multi_kernel_replay(
+                lean_file=init_lemmas,
+                dep_files=[],
+                root_dir=wb_lean_root,
+                module_name="Workbench.Pass1.InitLemmas",
+                ndjson_file=None,
+                export_roots=["Workbench.Pass1.InitLemmas.ite_true_of"],
+                lean_paths=[],
+                lean_paths_435=[],
+                prebuilt_caches=[],
+                neg_files=[],
+                mutant_ndjsons=[mut_nd],
+                permitted_axioms=list(verify_quorum.DEFAULT_PERMITTED_AXIOMS),
+                strict_prelude_cone=True,
+            )
+            self.assertEqual(rc_p1, 0, rep_p1)
+            self.assertTrue(rep_p1["passed"])
+            self.assertTrue(rep_p1["ndjson"]["strict_prelude_cone_clean"])
+            self.assertLess(rep_p1["ndjson"]["cone_analysis_ms"], 1000.0)
+            self.assertTrue(rep_p1["mutant_ndjsons"][0]["rejected_by_all"])
+
+            # 2. `Init.Core` statement-cone dependency (`bool_and_iff` uses `Init.Core`'s `Iff`):
+            #    rejected by `--strict-prelude-cone` in <1s with exact declaration chain,
+            #    while allowed when `--strict-prelude-cone` is False.
+            rc_iff_strict, rep_iff_strict = replay_multi_kernel.run_multi_kernel_replay(
+                lean_file=init_lemmas,
+                dep_files=[],
+                root_dir=wb_lean_root,
+                module_name="Workbench.Pass1.InitLemmas",
+                ndjson_file=None,
+                export_roots=["Workbench.Pass1.InitLemmas.bool_and_iff"],
+                lean_paths=[],
+                lean_paths_435=[],
+                prebuilt_caches=[],
+                neg_files=[],
+                mutant_ndjsons=[],
+                permitted_axioms=list(verify_quorum.DEFAULT_PERMITTED_AXIOMS),
+                strict_prelude_cone=True,
+                skip_v434=True,
+            )
+            self.assertEqual(rc_iff_strict, 2)
+            self.assertEqual(rep_iff_strict["stage"], "strict_prelude_cone")
+            self.assertIn("Iff", rep_iff_strict["statement_cone_offenders"])
+            self.assertEqual(
+                rep_iff_strict["dependency_chains"]["Iff"][0],
+                "Workbench.Pass1.InitLemmas.bool_and_iff",
+            )
+            self.assertLess(rep_iff_strict["ndjson"]["cone_analysis_ms"], 1000.0)
+
+            rc_iff_std, rep_iff_std = replay_multi_kernel.run_multi_kernel_replay(
+                lean_file=init_lemmas,
+                dep_files=[],
+                root_dir=wb_lean_root,
+                module_name="Workbench.Pass1.InitLemmas",
+                ndjson_file=None,
+                export_roots=["Workbench.Pass1.InitLemmas.bool_and_iff"],
+                lean_paths=[],
+                lean_paths_435=[],
+                prebuilt_caches=[],
+                neg_files=[],
+                mutant_ndjsons=[],
+                permitted_axioms=list(verify_quorum.DEFAULT_PERMITTED_AXIOMS),
+                strict_prelude_cone=False,
+                skip_v434=True,
+            )
+            self.assertEqual(rc_iff_std, 0, rep_iff_std)
+
+            # 3. `Nat.land` blowup rejected in <1s with exact offending decls & overhead ratio.
+            nat_land_src = td / "ReplayNatLand.lean"
+            nat_land_src.write_text(
+                "prelude\nimport Init.Core\nimport Init.Data.Nat.Bitwise.Basic\n"
+                "theorem bad_land : Eq (Nat.land 5 7) 5 := rfl\n",
+                encoding="utf-8",
+            )
+            rc_land, rep_land = replay_multi_kernel.run_multi_kernel_replay(
+                lean_file=nat_land_src,
+                dep_files=[],
+                root_dir=td,
+                module_name="ReplayNatLand",
+                ndjson_file=None,
+                export_roots=["bad_land"],
+                lean_paths=[],
+                lean_paths_435=[],
+                prebuilt_caches=[],
+                neg_files=[],
+                mutant_ndjsons=[],
+                permitted_axioms=list(verify_quorum.DEFAULT_PERMITTED_AXIOMS),
+                strict_prelude_cone=True,
+                skip_v434=True,
+            )
+            self.assertEqual(rc_land, 2)
+            self.assertEqual(rep_land["stage"], "strict_prelude_cone")
+            self.assertIn("Nat.land", rep_land["offending_declarations"])
+            self.assertGreater(rep_land["ndjson"]["baseline_overhead_ratio"], 15.0)
+            self.assertLess(rep_land["ndjson"]["cone_analysis_ms"], 1000.0)
+
+            # 4. Leaked `sorryAx` / disallowed axiom rejected with exact dependency chain.
+            sorry_nd = td / "leaked_sorry.ndjson"
+            sorry_nd.write_text(
+                '{"in":1,"str":{"pre":0,"str":"sorryAx"}}\n'
+                '{"in":2,"str":{"pre":0,"str":"leakedThm"}}\n'
+                '{"ie":0,"sort":0}\n'
+                '{"ie":1,"const":{"name":1,"us":[]}}\n'
+                '{"axiom":{"name":1,"levelParams":[],"type":0,"isUnsafe":false}}\n'
+                '{"thm":{"name":2,"levelParams":[],"type":0,"value":1}}\n',
+                encoding="utf-8",
+            )
+            rc_sorry, rep_sorry = replay_multi_kernel.run_multi_kernel_replay(
+                lean_file=None,
+                dep_files=[],
+                root_dir=None,
+                module_name="LeakedSorry",
+                ndjson_file=sorry_nd,
+                export_roots=["leakedThm"],
+                lean_paths=[],
+                lean_paths_435=[],
+                prebuilt_caches=[],
+                neg_files=[],
+                mutant_ndjsons=[],
+                permitted_axioms=list(verify_quorum.DEFAULT_PERMITTED_AXIOMS),
+                strict_prelude_cone=True,
+            )
+            self.assertEqual(rc_sorry, 2)
+            self.assertEqual(rep_sorry["stage"], "disallowed_axioms")
+            self.assertTrue(rep_sorry["leaked_sorry_ax"])
+            self.assertEqual(
+                rep_sorry["axiom_dependency_chains"]["sorryAx"],
+                ["leakedThm", "sorryAx"],
+            )
 
 
 class DiffOracleRunnerTests(unittest.TestCase):

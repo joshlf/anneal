@@ -159,11 +159,19 @@ def inspect_ndjson_text(ndjson_text: str) -> dict[str, Any]:
             if key in obj:
                 decls += 1
                 payload = obj[key]
-                raw_id = payload.get("name") if isinstance(payload, dict) else None
-                resolved = names.get(raw_id, str(raw_id)) if isinstance(raw_id, int) else str(raw_id)
-                decl_names.append(resolved)
-                if key == "axiom":
-                    axioms.append(resolved)
+                if key == "inductive" and isinstance(payload, dict):
+                    for subkey in ("types", "ctors", "recs"):
+                        for entry in payload.get(subkey, []):
+                            if isinstance(entry, dict) and isinstance(entry.get("name"), int):
+                                decl_names.append(names.get(entry["name"], str(entry["name"])))
+                else:
+                    raw_id = payload.get("name") if isinstance(payload, dict) else None
+                    resolved = (
+                        names.get(raw_id, str(raw_id)) if isinstance(raw_id, int) else str(raw_id)
+                    )
+                    decl_names.append(resolved)
+                    if key == "axiom":
+                        axioms.append(resolved)
     has_nat_land = any(
         nm == "Nat.land" or nm.startswith("Nat.land.")
         for nm in (*decl_names, *names.values())

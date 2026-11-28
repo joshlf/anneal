@@ -2362,6 +2362,7 @@
       "summary": "Incremental, Merkle-cached, cgroup-governed Lean 4 DAG builder for Lake-free trees.",
       "cli_flags": [
         "--anneal-dir",
+        "--base-snapshot",
         "--jobs",
         "--json",
         "--lean-bin",
@@ -2369,8 +2370,40 @@
         "--memory-mb",
         "--no-wrapper",
         "--out-dir",
+        "--prebuilt-cache",
         "--root",
         "--strict-warnings"
+      ]
+    },
+    {
+      "name": "build_with_snapshot",
+      "path": "scripts/build_with_snapshot.py",
+      "badge": "host_script",
+      "summary": "Zero-copy read-only `.olean` snapshot builder, verifier, and overlay consumer CLI.",
+      "cli_flags": [
+        "--anneal-dir",
+        "--base-root",
+        "--base-target",
+        "--dual-toolchain",
+        "--git-repo",
+        "--git-rev",
+        "--git-subdir",
+        "--jobs",
+        "--json",
+        "--keep-snapshots",
+        "--lean-bin",
+        "--link-farm",
+        "--memory-mb",
+        "--no-wrapper",
+        "--out-dir",
+        "--overlay-root",
+        "--receipt-out",
+        "--snapshot-dir",
+        "--snapshot-store",
+        "--strict-warnings",
+        "--tc-434",
+        "--tc-435",
+        "--verify-snapshot"
       ]
     },
     {
@@ -2458,6 +2491,40 @@
         "--reach-prefix",
         "--reach-root",
         "--root-dir"
+      ]
+    },
+    {
+      "name": "replay_multi_kernel",
+      "path": "scripts/replay_multi_kernel.py",
+      "badge": "host_script",
+      "summary": "Unified multi-kernel NDJSON v3.1.0 export + quorum replay CLI with `--strict-prelude-cone`.",
+      "cli_flags": [
+        "--allow-nat-land",
+        "--anneal-kc",
+        "--dep-file",
+        "--export-root",
+        "--file",
+        "--jobs",
+        "--json",
+        "--kernel-dir",
+        "--lean-path",
+        "--lean-path-435",
+        "--max-sparse-cases-on",
+        "--module",
+        "--ndjson",
+        "--neg-file",
+        "--no-wrapper",
+        "--palladium",
+        "--permitted-axiom",
+        "--prebuilt-cache",
+        "--receipt-out",
+        "--require-mutant-reject",
+        "--root-dir",
+        "--skip-tamper-check",
+        "--skip-v434",
+        "--strict-prelude-cone",
+        "--tc-434",
+        "--tc-435"
       ]
     },
     {

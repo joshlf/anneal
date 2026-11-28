@@ -61,8 +61,13 @@ scripts.
       (`measureExpr`, `profileDecl`).
 - `scripts/` — Standalone Python 3.10+ CLI diagnostics (`--help`, `--json`):
   - `build_lean_dag.py`: Incremental, Merkle-cached, cgroup-governed multi-root
-    Lean 4 DAG builder (`--anneal-dir` / `--root` / `--out-dir`) for Lake-free
-    trees (`trusted/lean`, `theory`, `correspondence`, `vendor/lean-miri`).
+    Lean 4 DAG builder (`--anneal-dir` / `--root` / `--prebuilt-cache` /
+    `--out-dir`) for Lake-free trees (`trusted/lean`, `theory`,
+    `correspondence`, `vendor/lean-miri`).
+  - `build_with_snapshot.py`: Zero-copy read-only `.olean` snapshot builder,
+    verifier (`--verify-snapshot`), and overlay consumer layering downstream
+    modules atop content-addressed snapshots without copying base `.lean` or
+    `.olean` files.
   - `proof_health_scan.py`: `<50ms` static Pass-1 `TrustedBoundary` scanner
     (catches banned tactics, missing `prelude`, disallowed imports, `>=33`-item
     list literals, and cross-module `.eq_1` diamond hazards).
@@ -83,6 +88,11 @@ scripts.
     optional `anneal-kc`/`palladium`) with root-scoped `leanexport`, `Nat.land`
     export-cone guard, and automatic + `--require-mutant-reject` tampered-NDJSON
     negative checks.
+  - `replay_multi_kernel.py`: Unified multi-kernel NDJSON v3.1.0 export and
+    quorum replay CLI wrapping `verify_quorum.py` with `--strict-prelude-cone`
+    (detecting `Nat.land` / `Init.Core` statement-cone blowups with exact
+    dependency chains in `<1s`), root-scope/`sorryAx` leak checks, and
+    `--require-mutant-reject`.
   - `diff_oracle_runner.py`: Standard-library JSONL differential test harness
     comparing model evaluators against native runtimes across 4-way
     `TerminalOutcome` tags, IEEE-754 `f64` bit patterns, byte buffers, and

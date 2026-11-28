@@ -147,24 +147,36 @@ def resolve_lean_toolchain(explicit_lean_bin: str | None) -> tuple[pathlib.Path,
     return lean_bin, pathlib.Path(pref.stdout.strip()).resolve()
 
 
+def sha256_file(path: pathlib.Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def parse_root_specs(
     anneal_dir: pathlib.Path | None,
     raw_roots: list[str],
 ) -> list[tuple[str, pathlib.Path]]:
-    """Returns `(optional_module_prefix, root_dir)` ordered most-specific prefix first."""
+    """Returns `(optional_module_prefix, root_dir)` ordered most-specific prefix first.
+
+    Explicit `--root` entries precede `--anneal-dir` subroots of equal prefix length so
+    caller overlays cleanly override base checkout modules when desired.
+    """
     specs: list[tuple[str, pathlib.Path]] = []
-    if anneal_dir is not None:
-        base = anneal_dir.resolve()
-        for prefix, rel in ANNEAL_SUBROOTS:
-            cand = base / rel
-            if cand.is_dir():
-                specs.append((prefix, cand.resolve()))
     for raw in raw_roots:
         if "=" in raw:
             pfx, p_str = raw.split("=", 1)
             specs.append((pfx.strip(), pathlib.Path(p_str).resolve()))
         else:
             specs.append(("", pathlib.Path(raw).resolve()))
+    if anneal_dir is not None:
+        base = anneal_dir.resolve()
+        for prefix, rel in ANNEAL_SUBROOTS:
+            cand = base / rel
+            if cand.is_dir():
+                specs.append((prefix, cand.resolve()))
     # Longest non-empty module prefix wins; bare roots (`""`) serve as fallback.
     specs.sort(key=lambda item: (item[0] == "", -len(item[0])))
     return specs
@@ -216,6 +228,44 @@ def resolve_target_to_module(
     return target, found[0], found[1]
 
 
+def artifacts_exist_in(base_dir: pathlib.Path, mod: str, is_module: bool) -> bool:
+    stem = base_dir / pathlib.Path(*mod.split("."))
+    exts = (".olean", ".olean.server", ".olean.private") if is_module else (".olean",)
+    return all(stem.with_suffix(ext).is_file() for ext in exts)
+
+
+def load_dag_cache(cache_dir: pathlib.Path) -> dict[str, str]:
+    cache_file = cache_dir / ".dag_cache.json"
+    if not cache_file.is_file():
+        return {}
+    try:
+        raw = json.loads(cache_file.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            return {str(k): str(v) for k, v in raw.items() if isinstance(v, str)}
+    except (OSError, json.JSONDecodeError):
+        pass
+    return {}
+
+
+def compute_semantic_flags(*, strict_warnings: bool) -> list[str]:
+    """Returns compiler flags that affect `.olean` semantics (excluding `-M`/`-t` caps)."""
+    flags = ["-DElab.async=false", "-Ddebug.skipKernelTC=false"]
+    if strict_warnings:
+        flags.extend(["-DautoImplicit=false", "-DwarningAsError=true"])
+    return flags
+
+
+def compute_toolchain_fingerprint(lean_bin: pathlib.Path, sysroot: pathlib.Path) -> str:
+    h = hashlib.sha256()
+    h.update(sha256_file(lean_bin).encode("utf-8") + b"\0")
+    init_olean = sysroot / "lib" / "lean" / "Init.olean"
+    if init_olean.is_file():
+        h.update(sha256_file(init_olean).encode("utf-8") + b"\0")
+    else:
+        h.update(str(sysroot.resolve()).encode("utf-8") + b"\0")
+    return h.hexdigest()
+
+
 def build_dag(
     *,
     targets: list[str],
@@ -224,6 +274,8 @@ def build_dag(
     extra_lean_paths: list[pathlib.Path],
     lean_bin: pathlib.Path,
     sysroot: pathlib.Path,
+    prebuilt_caches: list[pathlib.Path] | None = None,
+    base_snapshots: list[pathlib.Path] | None = None,
     jobs: int = 4,
     memory_mb: int = 4096,
     strict_warnings: bool = False,
@@ -234,17 +286,48 @@ def build_dag(
     out_resolved = out_dir.resolve()
     out_resolved.mkdir(parents=True, exist_ok=True)
     cache_file = out_resolved / ".dag_cache.json"
-    try:
-        prev_cache: dict[str, str] = (
-            json.loads(cache_file.read_text(encoding="utf-8")) if cache_file.is_file() else {}
-        )
-    except json.JSONDecodeError:
-        prev_cache = {}
+    prev_cache = load_dag_cache(out_resolved)
+
+    tc_fingerprint = compute_toolchain_fingerprint(lean_bin, sysroot)
+    resolved_prebuilt: list[tuple[pathlib.Path, dict[str, str]]] = []
+    seen_prebuilt: set[pathlib.Path] = set()
+    for snap_raw in [*(base_snapshots or []), *(prebuilt_caches or [])]:
+        snap_dir = snap_raw.resolve()
+        if not snap_dir.is_dir():
+            raise FileNotFoundError(f"Prebuilt cache / snapshot directory not found: {snap_raw}")
+        if snap_dir == out_resolved or snap_dir in seen_prebuilt:
+            continue
+        manifest_fp = snap_dir / "snapshot_manifest.json"
+        if manifest_fp.is_file():
+            manifest = json.loads(manifest_fp.read_text(encoding="utf-8"))
+            snap_tc_fp = manifest.get("toolchain_fingerprint")
+            if snap_tc_fp and snap_tc_fp != tc_fingerprint:
+                raise RuntimeError(
+                    f"Snapshot toolchain mismatch for `{snap_dir}`: "
+                    f"snapshot={snap_tc_fp[:12]} vs active={tc_fingerprint[:12]}"
+                )
+        seen_prebuilt.add(snap_dir)
+        resolved_prebuilt.append((snap_dir, load_dag_cache(snap_dir)))
 
     srcs: dict[str, tuple[pathlib.Path, pathlib.Path]] = {}
     deps: dict[str, list[str]] = {}
+    ext_prebuilt_deps: dict[str, dict[str, str]] = {}
     is_module_map: dict[str, bool] = {}
     src_sha_map: dict[str, str] = {}
+    prebuilt_olean_sha_memo: dict[tuple[pathlib.Path, str], str] = {}
+
+    def resolve_external_prebuilt_digest(mod_name: str) -> str | None:
+        rel_olean = pathlib.Path(*mod_name.split(".")).with_suffix(".olean")
+        for snap_dir, snap_cache in resolved_prebuilt:
+            cand = snap_dir / rel_olean
+            if cand.is_file():
+                if mod_name in snap_cache:
+                    return snap_cache[mod_name]
+                memo_key = (snap_dir, mod_name)
+                if memo_key not in prebuilt_olean_sha_memo:
+                    prebuilt_olean_sha_memo[memo_key] = sha256_file(cand)
+                return prebuilt_olean_sha_memo[memo_key]
+        return None
 
     stack: list[str] = []
     for raw_t in targets:
@@ -262,12 +345,16 @@ def build_dag(
         masked = strip_comments_and_strings(raw_bytes.decode("utf-8", errors="replace"))
         is_module_map[mod] = bool(MODULE_HDR_RE.search(masked))
         mod_deps: list[str] = []
+        mod_ext_deps: dict[str, str] = {}
         for imp in IMPORT_RE.findall(masked):
             if imp == mod:
                 continue
             if imp not in srcs:
                 resolved = find_module_source(imp, roots)
                 if resolved is None:
+                    ext_dig = resolve_external_prebuilt_digest(imp)
+                    if ext_dig is not None:
+                        mod_ext_deps[imp] = ext_dig
                     continue
                 srcs[imp] = resolved
             if imp not in mod_deps:
@@ -275,10 +362,13 @@ def build_dag(
             if imp not in deps:
                 stack.append(imp)
         deps[mod] = mod_deps
+        ext_prebuilt_deps[mod] = mod_ext_deps
 
-    flags = ["-t0", "-DElab.async=false", "-Ddebug.skipKernelTC=false", f"-M{memory_mb}"]
-    if strict_warnings:
-        flags.extend(["-DautoImplicit=false", "-DwarningAsError=true"])
+    semantic_flags = compute_semantic_flags(strict_warnings=strict_warnings)
+    runtime_flags = ["-t0"]
+    if memory_mb > 0:
+        runtime_flags.append(f"-M{memory_mb}")
+    compile_flags = [*runtime_flags, *semantic_flags]
 
     merkle: dict[str, str] = {}
     visiting: set[str] = set()
@@ -290,12 +380,14 @@ def build_dag(
             raise RuntimeError(f"Import cycle detected involving `{m}`")
         visiting.add(m)
         h = hashlib.sha256()
-        h.update(b"workbench-lean-dag-v1\0")
-        h.update(str(lean_bin).encode("utf-8") + b"\0")
-        h.update(" ".join(flags).encode("utf-8") + b"\0")
+        h.update(b"workbench-lean-dag-v2\0")
+        h.update(tc_fingerprint.encode("utf-8") + b"\0")
+        h.update(" ".join(semantic_flags).encode("utf-8") + b"\0")
         h.update(src_sha_map[m].encode("utf-8") + b"\0")
         for d in sorted(deps[m]):
             h.update(f"{d}:{compute_key(d)}\0".encode("utf-8"))
+        for ext_imp, ext_dig in sorted(ext_prebuilt_deps[m].items()):
+            h.update(f"ext:{ext_imp}:{ext_dig}\0".encode("utf-8"))
         visiting.remove(m)
         digest = h.hexdigest()
         merkle[m] = digest
@@ -304,14 +396,21 @@ def build_dag(
     for mod in sorted(deps):
         compute_key(mod)
 
-    def artifacts_exist(m: str) -> bool:
-        stem = out_resolved / pathlib.Path(*m.split("."))
-        exts = (".olean", ".olean.server", ".olean.private") if is_module_map[m] else (".olean",)
-        return all(stem.with_suffix(ext).is_file() for ext in exts)
-
-    cached_mods = {
-        m for m in deps if prev_cache.get(m) == merkle[m] and artifacts_exist(m)
+    local_cached_mods = {
+        m
+        for m in deps
+        if prev_cache.get(m) == merkle[m] and artifacts_exist_in(out_resolved, m, is_module_map[m])
     }
+    prebuilt_hit_mods: set[str] = set()
+    for m in deps:
+        if m in local_cached_mods:
+            continue
+        for snap_dir, snap_cache in resolved_prebuilt:
+            if snap_cache.get(m) == merkle[m] and artifacts_exist_in(snap_dir, m, is_module_map[m]):
+                prebuilt_hit_mods.add(m)
+                break
+
+    cached_mods = local_cached_mods | prebuilt_hit_mods
     done_mods = set(cached_mods)
     pending = set(deps.keys()) - done_mods
     built_mods: list[str] = []
@@ -319,6 +418,7 @@ def build_dag(
 
     lean_path_entries = [
         str(out_resolved),
+        *(str(snap_dir) for snap_dir, _ in resolved_prebuilt),
         *(str(p.resolve()) for p in extra_lean_paths),
         str(sysroot / "lib" / "lean"),
     ]
@@ -333,7 +433,7 @@ def build_dag(
         cmd = [
             *wrapper,
             str(lean_bin),
-            *flags,
+            *compile_flags,
             "-R",
             str(src_root),
             "-o",
@@ -385,9 +485,14 @@ def build_dag(
     return {
         "clean": len(failed_mods) == 0,
         "out_dir": str(out_resolved),
+        "lean_path": env["LEAN_PATH"],
+        "toolchain_fingerprint": tc_fingerprint,
         "total_modules": len(deps),
         "built": built_mods,
         "cached": sorted(cached_mods),
+        "local_cached": sorted(local_cached_mods),
+        "prebuilt_hits": sorted(prebuilt_hit_mods),
+        "merkle_keys": dict(sorted(merkle.items())),
         "failed": failed_mods,
         "elapsed_sec": round(time.monotonic() - t0, 3),
     }
@@ -403,14 +508,18 @@ def main(argv: list[str] | None = None) -> int:
                         help="Source root directory (`PATH` or `Prefix=PATH`, repeatable).")
     parser.add_argument("--out-dir", required=True,
                         help="Output directory for compiled `.olean` artifacts and `.dag_cache.json`.")
+    parser.add_argument("--prebuilt-cache", action="append", default=[], dest="prebuilt_caches",
+                        help="Read-only prebuilt `.olean` cache directory with `.dag_cache.json` (repeatable).")
+    parser.add_argument("--base-snapshot", action="append", default=[], dest="base_snapshots",
+                        help="Immutable base `.olean` snapshot directory (repeatable).")
     parser.add_argument("--lean-path", action="append", default=[], dest="lean_paths",
                         help="Extra prebuilt `.olean` directory to append to `LEAN_PATH` (repeatable).")
     parser.add_argument("--lean-bin", default=None,
                         help="Optional path to `lean` binary (defaults to workbench toolchain).")
     parser.add_argument("--jobs", type=int, default=max(1, min(os.cpu_count() or 1, 4)),
                         help="Max concurrent `lean` compile jobs (default: min(cpu, 4)).")
-    parser.add_argument("--memory-mb", type=int, default=4096,
-                        help="Per-process `-M` memory cap in MiB passed to `lean` (default: 4096).")
+    parser.add_argument("--memory-mb", "--memory", type=int, default=4096, dest="memory_mb",
+                        help="Per-process `-M` memory cap in MiB passed to `lean` (default: 4096; excluded from Merkle key).")
     parser.add_argument("--strict-warnings", action="store_true",
                         help="Pass `-DautoImplicit=false -DwarningAsError=true` to `lean`.")
     parser.add_argument("--no-wrapper", action="store_true",
@@ -429,6 +538,8 @@ def main(argv: list[str] | None = None) -> int:
         roots=roots,
         out_dir=pathlib.Path(args.out_dir),
         extra_lean_paths=[pathlib.Path(p) for p in args.lean_paths],
+        prebuilt_caches=[pathlib.Path(p) for p in args.prebuilt_caches],
+        base_snapshots=[pathlib.Path(p) for p in args.base_snapshots],
         lean_bin=lean_bin,
         sysroot=sysroot,
         jobs=args.jobs,
@@ -442,7 +553,8 @@ def main(argv: list[str] | None = None) -> int:
     else:
         print(
             f"DAG build {'succeeded' if report['clean'] else 'FAILED'} in {report['elapsed_sec']}s: "
-            f"{len(report['built'])} built, {len(report['cached'])} cached, "
+            f"{len(report['built'])} built, {len(report['cached'])} cached "
+            f"({len(report['prebuilt_hits'])} prebuilt, {len(report['local_cached'])} local), "
             f"{len(report['failed'])} failed (out: {report['out_dir']})."
         )
     return 0 if report["clean"] else 1
