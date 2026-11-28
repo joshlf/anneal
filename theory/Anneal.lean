@@ -25,6 +25,7 @@ import Anneal.PureLift
 import Anneal.OleanSpecStrengthAuditor
 import Anneal.OpaqueCalleeTable
 import Anneal.CompilerQueryEnv
+import Anneal.Mir.VolatileBridge
 
 namespace Anneal
 

@@ -62,6 +62,7 @@ import LeanMiriSpec.UnwindSetDiscrAndFnPtrLM
 import LeanMiriSpec.FloatArithLM
 import LeanMiriSpec.ClosureFnPtrLM
 import LeanMiriSpec.PtrByteCoherenceLM
+import LeanMiriSpec.UnalignedVolatileLM
 import LeanMiriSpec.Audit
 
 /-!
@@ -547,6 +548,17 @@ import LeanMiriSpec.Audit
   witnesses for every named attack, `Kani#5205` via vendored `Validity.checkPrimitive`,
   `V2026_06_01 ↔ V2026_08_01` parity, the correspondence-gap postmortem, and
   `#assert_ptr_byte_coherence_lm_audit`.
+* `LeanMiriSpec.UnalignedVolatileLM`: Episode 2 dual-authority correspondence for
+  volatile and unaligned raw-pointer intrinsics and helpers against the unmodified
+  vendored `lean-miri` authority (`Miri.Interpreter.Intrinsics`,
+  `Miri.Interpreter.IntegerOps`, `Miri.Memory.Allocation`, `Miri.Memory.ProvenanceMap`,
+  `Miri.Memory.Validity`, `Miri.ABI.WrappingRange`, and `Miri.TreeBorrows.Permission`)
+  in lockstep for `V2026_06_01` and `V2026_08_01`, including direct vendor-surface
+  characterization, 64-bit & 32-bit `isize::MAX` overflow biconditionals, read-only
+  and mutable global allocation laws, invalid niche/tag & uninhabited-type laws,
+  Tree Borrows and overlap-safe `Allocation.copy` vs `copyRangesOverlap` witnesses,
+  the mandatory correspondence-gap postmortem (`mir-correspondence-postmortem.md`)
+  with theorem-backed postmortem witnesses, and `#assert_unaligned_volatile_lm_audit`.
 * `LeanMiriSpec.Audit`: statement pins and axiom audit (`#assert_standard_axioms`
   plus exhaustive environment-wide verification across `LeanMiriSpec.*` and
   `Miri.*`).

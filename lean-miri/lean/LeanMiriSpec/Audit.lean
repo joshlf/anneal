@@ -62,6 +62,7 @@ import LeanMiriSpec.Correspondence.MiriDiffWitnesses
 import LeanMiriSpec.Correspondence.WideSliceDstLM
 import LeanMiriSpec.ClosureFnPtrLM
 import LeanMiriSpec.PtrByteCoherenceLM
+import LeanMiriSpec.UnalignedVolatileLM
 
 /-!
 # Axiom Audit (`LeanMiriSpec.Audit`)
@@ -28060,6 +28061,101 @@ example (gId : Nat) (al : Trusted.Rustc.V2026_08_01.Layout.Align) (mutbl : Trust
     trRead (trEntries pvRt bs) 0 8 = .ok none ∧
     trRead (trEntries pvCt bs) 0 8 = .error (.readPartialPointer (Size.ofBytes 0)) :=
   LeanMiriSpec.PtrByteCoherenceLM.V08.globalAlloc_misaligned_reloc_strips_8 gId al mutbl p1 p2 a1 a2 ha1 ha2 hp1a hp1t hp2a hp2t
+
+-- Episode 2 volatile & unaligned raw-pointer correspondence (`LeanMiriSpec.UnalignedVolatileLM`).
+#assert_standard_axioms
+  LeanMiriSpec.UnalignedVolatileLM.miri_intrinsics_eval_volatile_load
+  LeanMiriSpec.UnalignedVolatileLM.miri_intrinsics_eval_volatile_store
+  LeanMiriSpec.UnalignedVolatileLM.miri_intrinsics_eval_volatile_set_memory
+  LeanMiriSpec.UnalignedVolatileLM.miri_intrinsics_eval_copy_and_nonoverlapping
+  LeanMiriSpec.UnalignedVolatileLM.miri_intrinsics_eval_vendor_unmatched_names
+  LeanMiriSpec.UnalignedVolatileLM.miri_computeSizeInBytes_iff
+  LeanMiriSpec.UnalignedVolatileLM.miri_alloc_writeScalar_readOnly_err
+  LeanMiriSpec.UnalignedVolatileLM.miri_alloc_writeRepeatedByte_readOnly_err
+  LeanMiriSpec.UnalignedVolatileLM.miri_validity_checkPrimitive_never_err
+  LeanMiriSpec.UnalignedVolatileLM.miri_validity_checkScalar_u8_range_iff
+  LeanMiriSpec.UnalignedVolatileLM.miri_tb_disabled_frozen_protector_ub
+  LeanMiriSpec.UnalignedVolatileLM.miri_alloc_copy_overlap_eq_distinct
+  LeanMiriSpec.UnalignedVolatileLM.part0_miri_non_vacuity_and_e2e_alloc_witnesses
+  LeanMiriSpec.UnalignedVolatileLM.V06.wrappingRangeContains_iff_miri
+  LeanMiriSpec.UnalignedVolatileLM.V06.isizeMax_overflow_iff_miri_64
+  LeanMiriSpec.UnalignedVolatileLM.V06.isizeMax_overflow_iff_miri_32
+  LeanMiriSpec.UnalignedVolatileLM.V06.uninhabited_never_correspondence
+  LeanMiriSpec.UnalignedVolatileLM.V06.option_bool_invalid_niche_correspondence
+  LeanMiriSpec.UnalignedVolatileLM.V06.immutable_static_write_correspondence
+  LeanMiriSpec.UnalignedVolatileLM.V06.ptr_byte_unaligned_coherence_correspondence
+  LeanMiriSpec.UnalignedVolatileLM.V06.w_unaligned_load_store_u32
+  LeanMiriSpec.UnalignedVolatileLM.V06.w_static_mut_volatile_store_then_load
+  LeanMiriSpec.UnalignedVolatileLM.V06.w_immutable_static_write_ub
+  LeanMiriSpec.UnalignedVolatileLM.V06.w_volatile_copy_overlap_and_nonoverlapping_ub
+  LeanMiriSpec.UnalignedVolatileLM.V06.w_volatile_set_and_isize_overflow_ub
+  LeanMiriSpec.UnalignedVolatileLM.V06.w_tb_disabled_frozen_protector_ub
+  LeanMiriSpec.UnalignedVolatileLM.V06.w_ptr_byte_unaligned_static_mut
+  LeanMiriSpec.UnalignedVolatileLM.V06.w_uninhabited_and_invalid_niche_and_non_vacuity
+  LeanMiriSpec.UnalignedVolatileLM.V06.w_divergences
+  LeanMiriSpec.UnalignedVolatileLM.V08.wrappingRangeContains_iff_miri
+  LeanMiriSpec.UnalignedVolatileLM.V08.isizeMax_overflow_iff_miri_64
+  LeanMiriSpec.UnalignedVolatileLM.V08.isizeMax_overflow_iff_miri_32
+  LeanMiriSpec.UnalignedVolatileLM.V08.uninhabited_never_correspondence
+  LeanMiriSpec.UnalignedVolatileLM.V08.option_bool_invalid_niche_correspondence
+  LeanMiriSpec.UnalignedVolatileLM.V08.immutable_static_write_correspondence
+  LeanMiriSpec.UnalignedVolatileLM.V08.ptr_byte_unaligned_coherence_correspondence
+  LeanMiriSpec.UnalignedVolatileLM.V08.w_unaligned_load_store_u32
+  LeanMiriSpec.UnalignedVolatileLM.V08.w_static_mut_volatile_store_then_load
+  LeanMiriSpec.UnalignedVolatileLM.V08.w_immutable_static_write_ub
+  LeanMiriSpec.UnalignedVolatileLM.V08.w_volatile_copy_overlap_and_nonoverlapping_ub
+  LeanMiriSpec.UnalignedVolatileLM.V08.w_volatile_set_and_isize_overflow_ub
+  LeanMiriSpec.UnalignedVolatileLM.V08.w_tb_disabled_frozen_protector_ub
+  LeanMiriSpec.UnalignedVolatileLM.V08.w_ptr_byte_unaligned_static_mut
+  LeanMiriSpec.UnalignedVolatileLM.V08.w_uninhabited_and_invalid_niche_and_non_vacuity
+  LeanMiriSpec.UnalignedVolatileLM.V08.w_divergences
+  LeanMiriSpec.UnalignedVolatileLM.pm_vendor_intrinsics_unmatched_arms
+  LeanMiriSpec.UnalignedVolatileLM.pm_gap1_multi_variant_niche_and_sparse
+  LeanMiriSpec.UnalignedVolatileLM.pm_gap2_static_mut_live_and_readonly
+  LeanMiriSpec.UnalignedVolatileLM.pm_gap3_zero_count_isize_and_uninhabited
+  LeanMiriSpec.UnalignedVolatileLM.pm_gap4_tb_overlap_and_two_regime
+  LeanMiriSpec.UnalignedVolatileLM.wrappingRange_and_isize_lockstep_parity
+  LeanMiriSpec.UnalignedVolatileLM.option_bool_invalid_niche_lm_parity
+  LeanMiriSpec.UnalignedVolatileLM.w_lm_lockstep_parity
+
+-- Explicit statement-type pins for `LeanMiriSpec.UnalignedVolatileLM` (V06, V08, Postmortem, Parity).
+open Miri.ABI Miri.Interpreter LeanMiriSpec.UnalignedVolatileLM in
+example (elemSize : Size) (count : UInt64) :
+    Nat.blt (2 ^ 63 - 1) (count.toNat * elemSize.bytes.toNat) = true ↔
+      IntegerOps.computeSizeInBytes elemSize count lmIsizeMax64 = none :=
+  LeanMiriSpec.UnalignedVolatileLM.V06.isizeMax_overflow_iff_miri_64 elemSize count
+
+open Miri.ABI Miri.Interpreter LeanMiriSpec.UnalignedVolatileLM in
+example (elemSize : Size) (count : UInt64) :
+    Nat.blt (2 ^ 31 - 1) (count.toNat * elemSize.bytes.toNat) = true ↔
+      IntegerOps.computeSizeInBytes elemSize count lmIsizeMax32 = none :=
+  LeanMiriSpec.UnalignedVolatileLM.V08.isizeMax_overflow_iff_miri_32 elemSize count
+
+open Miri.ABI Miri.Memory LeanMiriSpec.UnalignedVolatileLM in
+example {Prov MachineError HookState : Type} [PointerProvenance Prov]
+    (b : UInt8) (hge : 3 ≤ b.toNat)
+    (mayBeNull : Scalar Prov → HookState → EStateM.Result MachineError HookState Bool) (st : HookState) :
+    let l6 : Trusted.Rustc.V2026_06_01.Layout.TypeLayout :=
+      V06.lay 1 1 (.scalar (.initialized (.int 8 false) ⟨0, 2⟩))
+        (.arbitrary [⟨0⟩] [0])
+        (.multiple (.initialized (.int 8 false) ⟨0, 2⟩) 0 [.arbitrary [] [], .arbitrary [⟨0⟩] [0]])
+        false [] [0, 1]
+    let l8 : Trusted.Rustc.V2026_08_01.Layout.TypeLayout :=
+      V08.lay 1 1 (.scalar (.initialized (.int 8 false) ⟨0, 2⟩))
+        (.arbitrary [⟨0⟩] [0])
+        (.multiple (.initialized (.int 8 false) ⟨0, 2⟩) 0 [.arbitrary [] [], .arbitrary [⟨0⟩] [0]])
+        false []
+    let mLay : ScalarValidityLayout := ⟨Size.ofBytes 1, ⟨BitVec.ofNat 128 0, BitVec.ofNat 128 2⟩⟩
+    let sc : Scalar Prov := Scalar.fromScalarInt (ScalarInt.ofUInt8 b)
+    Trusted.Rustc.V2026_06_01.MirSemantics.validateMultiVariantTagBytes
+        V06.wState.memory V06.wLayouts l6 (.initialized (.int 8 false) ⟨0, 2⟩) 0
+        [.arbitrary [] [], .arbitrary [⟨0⟩] [0]] [.init b none] = .ub ∧
+    Trusted.Rustc.V2026_08_01.MirSemantics.validateMultiVariantTagBytes
+        V08.wState.memory V08.wLayouts l8 (.initialized (.int 8 false) ⟨0, 2⟩) 0
+        [.arbitrary [] [], .arbitrary [⟨0⟩] [0]] [.init b none] = .ub ∧
+    Validity.checkScalar mLay sc mayBeNull st =
+      .error (.failure (.invalidScalarBits (BitVec.ofNat 128 b.toNat) mLay)) st :=
+  LeanMiriSpec.UnalignedVolatileLM.option_bool_invalid_niche_lm_parity b hge mayBeNull st
 
 -- Exhaustively verify standard axioms across all imported `LeanMiriSpec.*` and
 -- `Miri.*` modules AND every constant elaborated in `LeanMiriSpec.Audit` itself.

@@ -20,6 +20,7 @@ import MiniRustSpec.Correspondence.WideSliceDst
 import MiniRustSpec.Correspondence.IntrinsicBoundary
 import MiniRustSpec.ClosureFnPtrMR
 import MiniRustSpec.PtrByteCoherenceMR
+import MiniRustSpec.UnalignedVolatileMR
 
 /-!
 # Axiom audit
@@ -214,7 +215,8 @@ elab "#assert_minirustspec_import_isolation" : command => do
   let allowed := [ib]
   let core := [`MiniRustSpec.Correspondence.Translate, `MiniRustSpec.Correspondence.Simulation,
     `MiniRustSpec.Correspondence.IntrinsicFallback, `MiniRustSpec.Interp, `MiniRustSpec.Generated,
-    `MiniRustSpec.ClosureFnPtrMR, `MiniRustSpec.PtrByteCoherenceMR]
+    `MiniRustSpec.ClosureFnPtrMR, `MiniRustSpec.PtrByteCoherenceMR,
+    `MiniRustSpec.UnalignedVolatileMR]
   let translate := `MiniRustSpec.Correspondence.Translate
   let negDirect : Array (Lean.Name × Array Lean.Name) :=
     #[(translate, #[`Anneal.Scalars]), (`Anneal.Scalars, #[])]
@@ -19836,6 +19838,112 @@ example {M : Type} [Gen.Memory M] [Interp.MemoryOps M]
     Trusted.Rustc.V2026_08_01.MirSemantics.validateValueForTy? layouts8 (some ty8) (.scalar ⟨v.toNat, 1⟩) =
       Trusted.Rustc.V2026_06_01.MirSemantics.validateValueForTy? layouts6 (some ty6) (.scalar ⟨v.toNat, 1⟩) :=
   MiniRustSpec.PtrByteCoherenceMR.kani5205_bool_parity pv layouts6 layouts8 ty6 hty6 ty8 hty8 v
+
+#check_theorem_deps "[UNALIGNED-VOLATILE-MR-AUDIT]"
+  MiniRustSpec.UnalignedVolatileMR.mrStore_u32_eq
+  MiniRustSpec.UnalignedVolatileMR.mrLoad_u32_eq
+  MiniRustSpec.UnalignedVolatileMR.mrStoreTB_u32_eq
+  MiniRustSpec.UnalignedVolatileMR.mrLoadTB_u32_eq
+  MiniRustSpec.UnalignedVolatileMR.mr_align1_always_aligned
+  MiniRustSpec.UnalignedVolatileMR.mr_bm_load_misaligned_ub
+  MiniRustSpec.UnalignedVolatileMR.mr_bm_store_misaligned_ub
+  MiniRustSpec.UnalignedVolatileMR.mr_tbm_load_misaligned_ub
+  MiniRustSpec.UnalignedVolatileMR.mr_tbm_store_misaligned_ub
+  MiniRustSpec.UnalignedVolatileMR.mr_bm_load_zero_len_ok
+  MiniRustSpec.UnalignedVolatileMR.mr_bm_store_zero_len_ok
+  MiniRustSpec.UnalignedVolatileMR.mr_tbm_load_zero_len_ok
+  MiniRustSpec.UnalignedVolatileMR.mr_tbm_store_zero_len_ok
+  MiniRustSpec.UnalignedVolatileMR.mr_load_misaligned_ub
+  MiniRustSpec.UnalignedVolatileMR.mr_loadTB_misaligned_ub
+  MiniRustSpec.UnalignedVolatileMR.mr_store_misaligned_ub
+  MiniRustSpec.UnalignedVolatileMR.mr_storeTB_misaligned_ub
+  MiniRustSpec.UnalignedVolatileMR.mr_set_misaligned_ub
+  MiniRustSpec.UnalignedVolatileMR.mr_setTB_misaligned_ub
+  MiniRustSpec.UnalignedVolatileMR.mr_copy_src_misaligned_ub
+  MiniRustSpec.UnalignedVolatileMR.mr_copyTB_src_misaligned_ub
+  MiniRustSpec.UnalignedVolatileMR.mr_never_decodeM_none
+  MiniRustSpec.UnalignedVolatileMR.mr_load_never_ub
+  MiniRustSpec.UnalignedVolatileMR.mr_loadTB_never_ub
+  MiniRustSpec.UnalignedVolatileMR.mr_store_never_specPanic
+  MiniRustSpec.UnalignedVolatileMR.mr_storeTB_never_specPanic
+  MiniRustSpec.UnalignedVolatileMR.mr_sparseEnum_decodeM_eq
+  MiniRustSpec.UnalignedVolatileMR.mr_dense2Enum_decodeM_eq
+  MiniRustSpec.UnalignedVolatileMR.mr_optionBool_invalid_niche_decodeM
+  MiniRustSpec.UnalignedVolatileMR.mr_maybeUninitU32_decodeM
+  MiniRustSpec.UnalignedVolatileMR.part0_non_vacuity_instances
+  MiniRustSpec.UnalignedVolatileMR.V06.checkKnownAllocAlign_iff_mr
+  MiniRustSpec.UnalignedVolatileMR.V06.rangesDisjoint_iff_mrRangesOverlap
+  MiniRustSpec.UnalignedVolatileMR.V06.uninhabited_load_store_parity
+  MiniRustSpec.UnalignedVolatileMR.V06.sparse_enum_tag_correspondence_M
+  MiniRustSpec.UnalignedVolatileMR.V06.option_bool_invalid_niche_correspondence_M
+  MiniRustSpec.UnalignedVolatileMR.V06.ptr_byte_unaligned_coherence_correspondence_M
+  MiniRustSpec.UnalignedVolatileMR.V06.w_unaligned_load_store_u32
+  MiniRustSpec.UnalignedVolatileMR.V06.w_static_mut_volatile_store_then_load
+  MiniRustSpec.UnalignedVolatileMR.V06.w_immutable_static_write_ub_and_bm_div
+  MiniRustSpec.UnalignedVolatileMR.V06.w_volatile_copy_overlap_and_nonoverlapping_ub
+  MiniRustSpec.UnalignedVolatileMR.V06.w_volatile_set_and_zero_count_misaligned_ub
+  MiniRustSpec.UnalignedVolatileMR.V06.w_tb_disabled_frozen_protector_ub
+  MiniRustSpec.UnalignedVolatileMR.V06.w_maybeuninit_and_partial_init_union
+  MiniRustSpec.UnalignedVolatileMR.V06.w_ptr_byte_unaligned_static_mut
+  MiniRustSpec.UnalignedVolatileMR.V06.w_uninhabited_enum_and_non_vacuity
+  MiniRustSpec.UnalignedVolatileMR.V06.w_divergences
+  MiniRustSpec.UnalignedVolatileMR.V08.checkKnownAllocAlign_iff_mr
+  MiniRustSpec.UnalignedVolatileMR.V08.rangesDisjoint_iff_mrRangesOverlap
+  MiniRustSpec.UnalignedVolatileMR.V08.uninhabited_load_store_parity
+  MiniRustSpec.UnalignedVolatileMR.V08.dense2_enum_tag_correspondence_M
+  MiniRustSpec.UnalignedVolatileMR.V08.option_bool_invalid_niche_correspondence_M
+  MiniRustSpec.UnalignedVolatileMR.V08.ptr_byte_unaligned_coherence_correspondence_M
+  MiniRustSpec.UnalignedVolatileMR.V08.w_unaligned_load_store_u32
+  MiniRustSpec.UnalignedVolatileMR.V08.w_static_mut_volatile_store_then_load
+  MiniRustSpec.UnalignedVolatileMR.V08.w_immutable_static_write_ub_and_bm_div
+  MiniRustSpec.UnalignedVolatileMR.V08.w_volatile_copy_overlap_and_nonoverlapping_ub
+  MiniRustSpec.UnalignedVolatileMR.V08.w_volatile_set_and_zero_count_misaligned_ub
+  MiniRustSpec.UnalignedVolatileMR.V08.w_tb_disabled_frozen_protector_ub
+  MiniRustSpec.UnalignedVolatileMR.V08.w_maybeuninit_and_partial_init_union
+  MiniRustSpec.UnalignedVolatileMR.V08.w_ptr_byte_unaligned_static_mut
+  MiniRustSpec.UnalignedVolatileMR.V08.w_uninhabited_enum_and_non_vacuity
+  MiniRustSpec.UnalignedVolatileMR.V08.w_divergences
+  MiniRustSpec.UnalignedVolatileMR.align_and_overlap_lockstep_parity
+  MiniRustSpec.UnalignedVolatileMR.option_bool_invalid_niche_parity
+  MiniRustSpec.UnalignedVolatileMR.w_lockstep_parity
+
+-- Explicit statement-type pins for `MiniRustSpec.UnalignedVolatileMR` (V06, V08, Parity).
+example (allocAlign effOff reqAlign base : Nat)
+    (hReqPos : 0 < reqAlign) (hStrong : reqAlign ≤ allocAlign) (hBaseAligned : reqAlign ∣ base) :
+    (Trusted.Rustc.V2026_06_01.MirSemantics.checkKnownAllocAlign allocAlign effOff reqAlign = .ok () ↔
+      MiniRustSpec.Interp.Align.is_aligned ⟨reqAlign⟩ ((base + effOff : Nat) : Int) = true) ∧
+    (Trusted.Rustc.V2026_06_01.MirSemantics.checkKnownAllocAlign allocAlign effOff reqAlign = .ub ↔
+      MiniRustSpec.Interp.Align.is_aligned ⟨reqAlign⟩ ((base + effOff : Nat) : Int) = false) :=
+  MiniRustSpec.UnalignedVolatileMR.V06.checkKnownAllocAlign_iff_mr allocAlign effOff reqAlign base hReqPos hStrong hBaseAligned
+
+example (allocAlign effOff reqAlign base : Nat)
+    (hReqPos : 0 < reqAlign) (hStrong : reqAlign ≤ allocAlign) (hBaseAligned : reqAlign ∣ base) :
+    (Trusted.Rustc.V2026_08_01.MirSemantics.checkKnownAllocAlign allocAlign effOff reqAlign = .ok () ↔
+      MiniRustSpec.Interp.Align.is_aligned ⟨reqAlign⟩ ((base + effOff : Nat) : Int) = true) ∧
+    (Trusted.Rustc.V2026_08_01.MirSemantics.checkKnownAllocAlign allocAlign effOff reqAlign = .ub ↔
+      MiniRustSpec.Interp.Align.is_aligned ⟨reqAlign⟩ ((base + effOff : Nat) : Int) = false) :=
+  MiniRustSpec.UnalignedVolatileMR.V08.checkKnownAllocAlign_iff_mr allocAlign effOff reqAlign base hReqPos hStrong hBaseAligned
+
+example {M : Type} [MiniRustSpec.Gen.Memory M] [MiniRustSpec.Interp.MemoryOps M]
+    (b : UInt8) (hge : 3 ≤ b.toNat) :
+    let l6 : Trusted.Rustc.V2026_06_01.Layout.TypeLayout :=
+      MiniRustSpec.UnalignedVolatileMR.V06.lay 1 1 (.scalar (.initialized (.int 8 false) ⟨0, 2⟩))
+        (.arbitrary [⟨0⟩] [0])
+        (.multiple (.initialized (.int 8 false) ⟨0, 2⟩) 0 [.arbitrary [] [], .arbitrary [⟨0⟩] [0]])
+        false [] [0, 1]
+    let l8 : Trusted.Rustc.V2026_08_01.Layout.TypeLayout :=
+      MiniRustSpec.UnalignedVolatileMR.V08.lay 1 1 (.scalar (.initialized (.int 8 false) ⟨0, 2⟩))
+        (.arbitrary [⟨0⟩] [0])
+        (.multiple (.initialized (.int 8 false) ⟨0, 2⟩) 0 [.arbitrary [] [], .arbitrary [⟨0⟩] [0]])
+        false []
+    Trusted.Rustc.V2026_06_01.MirSemantics.validateMultiVariantTagBytes
+        MiniRustSpec.UnalignedVolatileMR.V06.wState.memory MiniRustSpec.UnalignedVolatileMR.V06.wLayouts l6
+        (.initialized (.int 8 false) ⟨0, 2⟩) 0 [.arbitrary [] [], .arbitrary [⟨0⟩] [0]] [.init b none] = .ub ∧
+    Trusted.Rustc.V2026_08_01.MirSemantics.validateMultiVariantTagBytes
+        MiniRustSpec.UnalignedVolatileMR.V08.wState.memory MiniRustSpec.UnalignedVolatileMR.V08.wLayouts l8
+        (.initialized (.int 8 false) ⟨0, 2⟩) 0 [.arbitrary [] [], .arbitrary [⟨0⟩] [0]] [.init b none] = .ub ∧
+    MiniRustSpec.Interp.Type.decodeM (M := M) MiniRustSpec.UnalignedVolatileMR.mrOptionBoolTy [.Init b none] = .ok none :=
+  MiniRustSpec.UnalignedVolatileMR.option_bool_invalid_niche_parity (M := M) b hge
 
 #assert_minirustspec_import_isolation
 
