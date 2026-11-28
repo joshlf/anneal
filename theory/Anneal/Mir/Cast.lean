@@ -13324,7 +13324,9 @@ theorem evalByteCast_adt_multiple_enum_explicit_to_scalar_ok
       Nat.beq (layoutPointerBytes layouts) 4 = false := by
         intro h; rcases h with h | h <;> nomatch h)
     (h_pw : layoutPointerBytes layouts = 8 ∨ (dst ≠ .uint .wsize ∧ dst ≠ .int .wsize) := by
-      first | exact Or.inl rfl | (left; assumption) | exact Or.inr ⟨(by intro h; cases h), (by intro h; cases h)⟩) :
+      first | exact Or.inl rfl | (left; assumption) | exact Or.inr ⟨(by intro h; cases h), (by intro h; cases h)⟩)
+    (hAllFieldless : allVariantShapesFieldless variantShapes = true := by
+      first | decide | assumption) :
     let dstTy : Ty := { kind := dst.toTrustedRigidTy m pointee, layoutIdx := dstLIdx }
     evalByteCast locals op dstTy mem localDecls layouts =
       ok (.scalar ⟨discrBits, dst.sizeBytes .bits64⟩) locals' mem ∧
@@ -13352,7 +13354,7 @@ theorem evalByteCast_adt_multiple_enum_explicit_to_scalar_ok
         some (encodeLittleEndianBytes discrBits (dst.sizeBytes .bits64) none) := by
     have hRt := adt_multiple_enum_explicit_discriminant_encode layouts defPath args srcLIdx l
       bitsWidth varIdx discrBits signed validRange variantShapes memoryOrder varMemOrder
-      hLookup hInhab hVar hFields hNz hWidth hGetVar hEncDiscr
+      hLookup hInhab hVar hFields hNz hWidth hGetVar hEncDiscr hAllFieldless
     rw [hLSz] at hRt
     exact hRt
   have hEnc : encodeByteCastSourceBytes layouts (resolveTyWithLocalDecls localDecls layouts srcTy)
@@ -13411,7 +13413,9 @@ theorem evalByteCast_adt_multiple_enum_to_scalar_ok
     (hNot32 : (dst = .uint .wsize ∨ dst = .int .wsize) →
       Nat.beq (layoutPointerBytes layouts) 4 = false := by
         intro h; rcases h with h | h <;> nomatch h)
-    (h_pw : layoutPointerBytes layouts = 8 := by first | rfl | assumption) :
+    (h_pw : layoutPointerBytes layouts = 8 := by first | rfl | assumption)
+    (hAllFieldless : allVariantShapesFieldless variantShapes = true := by
+      first | decide | assumption) :
     let dstTy : Ty := { kind := dst.toTrustedRigidTy m pointee, layoutIdx := dstLIdx }
     evalByteCast locals op dstTy mem localDecls layouts =
       ok (.scalar ⟨varIdx, dst.sizeBytes .bits64⟩) locals' mem :=
@@ -13419,7 +13423,8 @@ theorem evalByteCast_adt_multiple_enum_to_scalar_ok
     defPath args srcLIdx dstLIdx l bitsWidth varIdx varIdx signed validRange variantShapes
     memoryOrder varMemOrder m pointee dst hDstInt hVarLt hInRange hSrcLIdx hLookup hInhab hVar
     hFields hLSz hWidth hGetVar (by simp [resolveEnumDiscriminantForVariant, hNoDiscr])
-    (by simp [resolveEnumVariantIdxByTag, hNoDiscr]) hOp hTy hNot32).1
+    (by simp [resolveEnumVariantIdxByTag, hNoDiscr]) hOp hTy hNot32 (Or.inl h_pw)
+    hAllFieldless).1
 
 /--
 **Uninhabited single-variant `.primitive` wrapper ADTs fail closed (`evalByteCast_adt_primitive_uninhabited_unsupported`).**

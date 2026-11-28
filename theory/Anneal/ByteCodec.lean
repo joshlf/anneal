@@ -3548,6 +3548,8 @@ def fieldlessEnum {ε : Type}
     dsimp only
     rw [hVar]
     dsimp only
+    rw [hAllFieldlessB]
+    dsimp only
     rw [hFields, hScalarWidth, hGetVar]
     dsimp only
     have hGet0 : Trusted.Sequence.get? ([{ bytes := 0 }] : List Size) 0 = some { bytes := 0 } := rfl

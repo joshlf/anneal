@@ -8832,6 +8832,9 @@ private theorem abstractBytesHaveProv_encodeValueToBytes
             | array _ _ => rw [hlf] at henc; cases henc
           | multiple tagLayout tagField variantShapes =>
             rw [hlv] at henc; dsimp only at henc
+            cases hAF : allVariantShapesFieldless variantShapes
+            · rw [hAF] at henc; cases henc
+            rw [hAF] at henc
             cases v with
             | aggregate varIdx fieldVals =>
               dsimp only at henc

@@ -1520,6 +1520,34 @@ Default structural recursion budget for `encodeValueToBytes` and
 def defaultCodecFuel : Nat := 16
 
 /--
+Test whether every variant shape of a `VariantsShape.multiple` enum is fieldless
+(`FieldsShape.arbitrary .nil _`).
+
+Reference (`compiler/rustc_abi/src/lib.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_abi/src/lib.rs#L1950-L1954>
+
+> "    /// Enum-likes with more than one variant: each variant comes with
+>     /// a *discriminant* (usually the same as the variant index but the user can
+>     /// assign explicit discriminant values). That discriminant gets encoded
+>     /// as a *tag* on the machine."
+
+Modeling choice (supplied compiler fact): `TypeLayout` does not record `rustc`'s
+`TagEncoding`. A niche-encoded tag lives inside a field of the untagged
+(dataful) variant, so an enum whose variants are all fieldless has no field that
+could host a niche and its tag field holds the discriminant itself. Only under
+this structural condition do the byte decoder and validators interpret tag bits
+as a discriminant; every other multi-variant layout fails closed.
+-/
+@[reducible]
+def allVariantShapesFieldless : List FieldsShape → Bool
+  | .nil => true
+  | shape :: rest =>
+    match shape with
+    | .arbitrary .nil _ => allVariantShapesFieldless rest
+    | _ => false
+
+/--
 Fuel-bounded byte-level encoder converting a runtime `Value` of type `ty` under
 `layouts` into its little-endian `List AbstractByte` representation.
 
@@ -1781,69 +1809,13 @@ def encodeValueToBytes :
             | .union _, .aggregate _ fieldVals =>
               encodeUnionFieldsWith encodeFallback l.size.bytes fieldVals
             | _, _ => .none
-          | .multiple tagLayout tagField variantShapes =>
-            match v with
-            | .aggregate varIdx fieldVals =>
-              match
-                l.fields,
-                scalarLayoutByteWidth tagLayout ptrBytes,
-                get? variantShapes varIdx
-              with
-              | .arbitrary outerOffsets _,
-                .some tagSz,
-                .some (.arbitrary varOffsets _) =>
-                match get? outerOffsets tagField with
-                | .none => .none
-                | .some tagOff =>
-                  match encodeScalarBytes ⟨varIdx, tagSz⟩ .none with
-                  | .none => .none
-                  | .some tagBytes =>
-                    match
-                      writeAbstractBytesAt
-                        (replicateUninitBytes l.size.bytes)
-                        tagOff.bytes
-                        tagBytes
-                    with
-                    | .none => .none
-                    | .some bufWithTag =>
-                      encodeFieldsAtOffsetsWith
-                        encodeTyped
-                        encodeFallback
-                        varOffsets
-                        .nil
-                        fieldVals
-                        bufWithTag
-              | _, _, _ => .none
-            | _ => .none
+          | .multiple _ _ _ =>
+            -- V2026_08_01 `TypeLayout` carries neither `TagEncoding` nor
+            -- `variantDiscriminants`, so the tag bit pattern of a variant is
+            -- undetermined and multi-variant enums fail closed (as in
+            -- `decodeValueFromBytes`).
+            .none
     | _ => .none
-
-/--
-Test whether every variant shape of a `VariantsShape.multiple` enum is fieldless
-(`FieldsShape.arbitrary .nil _`).
-
-Reference (`compiler/rustc_abi/src/lib.rs` at commit
-`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
-<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_abi/src/lib.rs#L1950-L1954>
-
-> "    /// Enum-likes with more than one variant: each variant comes with
->     /// a *discriminant* (usually the same as the variant index but the user can
->     /// assign explicit discriminant values). That discriminant gets encoded
->     /// as a *tag* on the machine."
-
-Modeling choice (supplied compiler fact): `TypeLayout` does not record `rustc`'s
-`TagEncoding`. A niche-encoded tag lives inside a field of the untagged
-(dataful) variant, so an enum whose variants are all fieldless has no field that
-could host a niche and its tag field holds the discriminant itself. Only under
-this structural condition do the byte decoder and validators interpret tag bits
-as a discriminant; every other multi-variant layout fails closed.
--/
-@[reducible]
-def allVariantShapesFieldless : List FieldsShape → Bool
-  | .nil => true
-  | shape :: rest =>
-    match shape with
-    | .arbitrary .nil _ => allVariantShapesFieldless rest
-    | _ => false
 
 /--
 Fuel-bounded byte-level decoder converting a little-endian `List AbstractByte`
