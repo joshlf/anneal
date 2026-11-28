@@ -13432,6 +13432,25 @@ def isUninhabitedTy
   Bool.or layoutUninhab (isUninhabitedRigidTy localDecls layouts fuel ty.kind)
 
 /--
+Dialect-parity hook for `decodeRawPtrLoadValue`: in `V2026_08_01`, `Value`
+has no `.uninit` constructor (whole-local uninitialization lives at
+`LocalSlot.uninit`), so every decoded value is already free of `Value.uninit`.
+
+Reference (The Rust Reference 1.98.0, "Behavior considered undefined — Invalid values"):
+<https://doc.rust-lang.org/1.98.0/reference/behavior-considered-undefined.html#invalid-values>
+
+> "Note: Uninitialized memory is also implicitly invalid for any type that has a restricted set of valid values. In other words, the only cases in which reading uninitialized memory is permitted are inside `union`s and in “padding” (the gaps between the fields of a type)."
+-/
+@[reducible]
+def normalizeRawPtrLoadedValue?
+    (_layouts : LayoutTable)
+    (_ty : Ty)
+    (_bytes : List AbstractByte)
+    (v : Value) :
+    Option Value :=
+  .some v
+
+/--
 Test whether a thin reference `&T` / `&mut T` points to a sized,
 layout-uninhabited pointee `T` (e.g. `&!`, `&(u8, !)`; returns `false` for
 unsized `&[!]` and for `&&!` whose pointee `&!` is layout-inhabited).

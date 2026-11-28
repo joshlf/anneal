@@ -6992,19 +6992,177 @@ def writeRawPtrEndpointBytes
             | .some patched => commitRootAbstractBytes mem₁ locals ep patched
 
 /--
+Return `true` when the captured layout at `lIdx` is or may contain a `union`
+(whose bytes are all data bytes rather than discardable padding). Fails
+conservatively to `true` when fuel is exhausted or a layout entry is missing.
+
+Reference (The Rust Reference 1.98.0, "Behavior considered undefined — Invalid values"):
+<https://doc.rust-lang.org/1.98.0/reference/behavior-considered-undefined.html#invalid-values>
+
+> "Note: Uninitialized memory is also implicitly invalid for any type that has a restricted set of valid values. In other words, the only cases in which reading uninitialized memory is permitted are inside `union`s and in “padding” (the gaps between the fields of a type)."
+-/
+def layoutMayContainUnion (layouts : LayoutTable) : Nat → LayoutIdx → Bool
+  | .zero, _ => true
+  | .succ fuel', lIdx =>
+    match LayoutTable.lookup layouts lIdx with
+    | .none => true
+    | .some l =>
+      match l.fields with
+      | .union _ => true
+      | .primitive =>
+        match l.backendRepr with
+        | .scalar (.union _) => true
+        | _ => false
+      | .array _ count =>
+        match Nat.beq count 0 with
+        | true => false
+        | false =>
+          match l.fieldLayouts with
+          | elemIdx :: _ => layoutMayContainUnion layouts fuel' elemIdx
+          | .nil => true
+      | .arbitrary _ _ =>
+        match l.fieldLayouts with
+        | .nil =>
+          match l.backendRepr with
+          | .scalar (.union _) => true
+          | .scalarPair (.union _) _ => true
+          | .scalarPair _ (.union _) => true
+          | _ => false
+        | fIdxs => anyListTrue (layoutMayContainUnion layouts fuel') fIdxs
+
+/--
+Helper checking whether any element of a tuple's `RigidTy` list (paired with
+optional `fieldLayouts`) satisfies `pred`.
+-/
+@[reducible]
+def anyTupleTyPred
+    (pred : Ty → Bool)
+    (unresolvedIdx : Nat) :
+    List RigidTy → List Nat → Bool
+  | .nil, _ => false
+  | k :: restKs, fIdx :: restIdxs =>
+    Bool.or (pred { kind := k, layoutIdx := fIdx }) (anyTupleTyPred pred unresolvedIdx restKs restIdxs)
+  | k :: restKs, .nil =>
+    Bool.or (pred { kind := k, layoutIdx := unresolvedIdx }) (anyTupleTyPred pred unresolvedIdx restKs .nil)
+
+/--
+Return `true` when `ty` is or may contain a `union` (including `MaybeUninit<T>`
+or a composite containing a union field). Used by `decodeRawPtrLoadValue` to
+require exact byte preservation (`abstractBytesEq`) on union-containing loads
+so initialized union bytes are never silently downgraded to `.uninit` by
+`abstractBytesRefine`.
+
+Reference (The Rust Reference 1.98.0, "Behavior considered undefined — Invalid values"):
+<https://doc.rust-lang.org/1.98.0/reference/behavior-considered-undefined.html#invalid-values>
+
+> "Note: Uninitialized memory is also implicitly invalid for any type that has a restricted set of valid values. In other words, the only cases in which reading uninitialized memory is permitted are inside `union`s and in “padding” (the gaps between the fields of a type)."
+-/
+def tyMayContainUnion
+    (localDecls : List LocalDecl)
+    (layouts : LayoutTable) :
+    Nat → Ty → Bool
+  | .zero, _ => true
+  | .succ fuel', ty =>
+    match ty.kind with
+    | .bool | .char | .int _ | .uint _ | .float _ | .never
+    | .fnDef _ _ | .fnPtr _ _ _ _ | .ref _ _ | .rawPtr _ _ => false
+    | .tuple .nil => false
+    | .array elem n =>
+      match Nat.beq n 0 with
+      | true => false
+      | false =>
+        let elemTy : Ty :=
+          match resolveConsistentLayout? localDecls layouts ty with
+          | .some (_, { fields := .array _ _, fieldLayouts := elemIdx :: _, .. }) =>
+            { kind := elem, layoutIdx := elemIdx }
+          | _ => { kind := elem, layoutIdx := unresolvedLayoutIdx layouts }
+        tyMayContainUnion localDecls layouts fuel' elemTy
+    | .tuple ks =>
+      let fIdxs : List Nat :=
+        match resolveConsistentLayout? localDecls layouts ty with
+        | .some (_, l) =>
+          match Nat.beq (length l.fieldLayouts) (length ks) with
+          | true => l.fieldLayouts
+          | false => .nil
+        | .none => .nil
+      anyTupleTyPred
+        (fun fTy => tyMayContainUnion localDecls layouts fuel' fTy)
+        (unresolvedLayoutIdx layouts)
+        ks
+        fIdxs
+    | .adt _ _ | .closure _ _ =>
+      match resolveConsistentLayout? localDecls layouts ty with
+      | .some (lIdx, _) => layoutMayContainUnion layouts (.succ fuel') lIdx
+      | .none => true
+    | _ => true
+
+/--
+Write the return value of a raw-pointer or volatile memory operation to
+`destination` (forwarding to `writeIntrinsicReturnWithProtectors`), while
+preventing a `.deref` return destination pointing to a mutable global
+(`static mut`) from hitting `foreignFrameDerefWrite`'s `.ub` fallback: an
+immutable global destination still faults `.ub` (`"Mutating immutable bytes"`),
+whereas a mutable global `.deref` destination fails closed `.unsupported`
+(never false `.ub`).
+
+Reference (The Rust Reference 1.98.0, "Behavior considered undefined"):
+<https://doc.rust-lang.org/1.98.0/reference/behavior-considered-undefined.html>
+
+> "- Mutating immutable bytes."
+-/
+def writeRawPtrIntrinsicReturn
+    (s : MachineState)
+    (bodyLocalDecls : List LocalDecl)
+    (bodyLayouts : LayoutTable)
+    (locals' : List LocalSlot)
+    (destination : Place)
+    (targetOpt : Option BasicBlockIdx)
+    (retVal : Value) :
+    MirStepNode :=
+  match targetOpt, destination.projection with
+  | .some _, .deref :: _ =>
+    match get? locals' destination.local_ with
+    | .some (.init ptrOrFatVal) =>
+      match extractDerefPtrVal? ptrOrFatVal with
+      | .some p =>
+        match lookupBorrow s.memory.borrows p.tag, lookupGlobalAlloc s.memory.globals p.allocId with
+        | .none, .some gAlloc =>
+          match gAlloc.mutability with
+          | .not => MirStepNode.fail .ub
+          | .mut => MirStepNode.unsupported
+        | _, _ =>
+          writeIntrinsicReturnWithProtectors
+            s bodyLocalDecls bodyLayouts locals' destination targetOpt retVal
+      | .none =>
+        writeIntrinsicReturnWithProtectors
+          s bodyLocalDecls bodyLayouts locals' destination targetOpt retVal
+    | _ =>
+      writeIntrinsicReturnWithProtectors
+        s bodyLocalDecls bodyLayouts locals' destination targetOpt retVal
+  | _, _ =>
+    writeIntrinsicReturnWithProtectors
+      s bodyLocalDecls bodyLayouts locals' destination targetOpt retVal
+
+/--
 Decode the `size_of::<T>()`-byte slice `bytes` read by a raw-pointer load at
 `ty = T` into a `Value`:
 1. `validateTypedBytes` decides 3-way validity (`.ub` on uninitialized bytes,
    invalid `bool` / `char` / niche / null references, invalid enum tags, and
    uninhabited types; `.unsupported` on unvalidated shapes such as payloaded
    multi-variant enums or fragmented pointer provenance).
-2. A valid slice is decoded with `decodePartialUninitValue`, verified to be a
+2. A valid slice is decoded with `decodePartialUninitValue`, normalized with
+   `normalizeRawPtrLoadedValue?` (so union loads such as `MaybeUninit<T>` with
+   all-uninitialized bytes never produce `Value.uninit` in `V2026_06_01`,
+   preventing false `.ub` on subsequent copies/returns), verified to be a
    well-formed typed runtime `Value` via `validateBlackBoxValue = .valid` (so
    internal raw-byte carriers from `rawPtrCarrierFallback`, e.g. fragmented
    provenance on `*const T` or provenance-free integers on `&T`/`fn()`, never
    leak as loaded typed values and instead fail closed `.unsupported`), and must
-   round-trip through `encodeRawValueBytes` (`abstractBytesRefine`), so no byte
-   or provenance is lost; a fieldless multi-variant enum decodes through
+   round-trip through `encodeRawValueBytes` with exact byte preservation
+   (`abstractBytesEq`) whenever `tyMayContainUnion` holds (so partially
+   initialized union bytes are never silently wiped to `.uninit`) and
+   `abstractBytesRefine` otherwise (permitting struct padding to become
+   `.uninit`); a fieldless multi-variant enum decodes through
    `decodeFieldlessEnumBytes?`. Any other decoding failure is `.unsupported`.
 
 Reference (`core::ptr::read_volatile` documentation, `library/core/src/ptr/mod.rs`
@@ -7036,16 +7194,23 @@ def decodeRawPtrLoadValue
   | .unsupported => .unsupported
   | .valid =>
     match decodePartialUninitValue mem bodyLocalDecls bodyLayouts false defaultCodecFuel (.some ty) bytes with
-    | .some v =>
-      match validateBlackBoxValue mem bodyLocalDecls bodyLayouts defaultCodecFuel ty v with
-      | .valid =>
-        match encodeRawValueBytes mem bodyLocalDecls bodyLayouts defaultCodecFuel (.some ty) v with
-        | .some reencoded =>
-          match abstractBytesRefine reencoded bytes with
-          | true => .ok v
-          | false => .unsupported
-        | .none => .unsupported
-      | _ => .unsupported
+    | .some rawV =>
+      match normalizeRawPtrLoadedValue? bodyLayouts ty bytes rawV with
+      | .none => .unsupported
+      | .some v =>
+        match validateBlackBoxValue mem bodyLocalDecls bodyLayouts defaultCodecFuel ty v with
+        | .valid =>
+          match encodeRawValueBytes mem bodyLocalDecls bodyLayouts defaultCodecFuel (.some ty) v with
+          | .some reencoded =>
+            let preserved : Bool :=
+              match tyMayContainUnion bodyLocalDecls bodyLayouts defaultCodecFuel ty with
+              | true => abstractBytesEq reencoded bytes
+              | false => abstractBytesRefine reencoded bytes
+            match preserved with
+            | true => .ok v
+            | false => .unsupported
+          | .none => .unsupported
+        | _ => .unsupported
     | .none =>
       match resolveConsistentLayout? bodyLocalDecls bodyLayouts ty with
       | .some (_, l) =>
@@ -7355,7 +7520,7 @@ def evalRawPtrLoadCall
                       | .ub => MirStepNode.fail .ub
                       | .unsupported => MirStepNode.unsupported
                       | .ok zstVal =>
-                        writeIntrinsicReturnWithProtectors
+                        writeRawPtrIntrinsicReturn
                           s bodyLocalDecls bodyLayouts locals' destination targetOpt zstVal
                     | false =>
                       match rawPtrIntAddrAccessStep? isVolatile s.memory ptrBytes srcVal with
@@ -7377,7 +7542,7 @@ def evalRawPtrLoadCall
                             | .ub => MirStepNode.fail .ub
                             | .unsupported => MirStepNode.unsupported
                             | .ok loadedVal =>
-                              writeIntrinsicReturnWithProtectors
+                              writeRawPtrIntrinsicReturn
                                 { s with memory := { s.memory with borrows := borrows₁ } }
                                 bodyLocalDecls
                                 bodyLayouts
@@ -7548,7 +7713,7 @@ def evalRawPtrStoreCall
                       | .ok storedBytes =>
                         match isZero with
                         | true =>
-                          writeIntrinsicReturnWithProtectors
+                          writeRawPtrIntrinsicReturn
                             s bodyLocalDecls bodyLayouts locals' destination targetOpt .unit
                         | false =>
                           match rawPtrIntAddrAccessStep? isVolatile s.memory ptrBytes dstVal with
@@ -7563,7 +7728,7 @@ def evalRawPtrStoreCall
                               | .ub => MirStepNode.fail .ub
                               | .unsupported => MirStepNode.unsupported
                               | .ok (locals₂, mem₂) =>
-                                writeIntrinsicReturnWithProtectors
+                                writeRawPtrIntrinsicReturn
                                   { s with memory := mem₂ }
                                   bodyLocalDecls
                                   bodyLayouts
@@ -7787,7 +7952,7 @@ def evalVolatileCopyCall
                 | .ok () =>
                   match nonZero with
                   | false =>
-                    writeIntrinsicReturnWithProtectors
+                    writeRawPtrIntrinsicReturn
                       s bodyLocalDecls bodyLayouts locals' destination targetOpt .unit
                   | true =>
                     match
@@ -7812,7 +7977,7 @@ def evalVolatileCopyCall
                         | .ub => MirStepNode.fail .ub
                         | .unsupported => MirStepNode.unsupported
                         | .ok (locals₂, mem₂) =>
-                          writeIntrinsicReturnWithProtectors
+                          writeRawPtrIntrinsicReturn
                             { s with memory := mem₂ }
                             bodyLocalDecls
                             bodyLayouts
@@ -7985,7 +8150,7 @@ def evalVolatileSetMemoryCall
                   | .ok byte =>
                     match nonZero with
                     | false =>
-                      writeIntrinsicReturnWithProtectors
+                      writeRawPtrIntrinsicReturn
                         s bodyLocalDecls bodyLayouts locals' destination targetOpt .unit
                     | true =>
                       match rawAccessIntAddr? s.memory ptrBytes dstVal, dstVal with
@@ -7998,7 +8163,7 @@ def evalVolatileSetMemoryCall
                         | .ub => MirStepNode.fail .ub
                         | .unsupported => MirStepNode.unsupported
                         | .ok (locals₂, mem₂) =>
-                          writeIntrinsicReturnWithProtectors
+                          writeRawPtrIntrinsicReturn
                             { s with memory := mem₂ }
                             bodyLocalDecls
                             bodyLayouts

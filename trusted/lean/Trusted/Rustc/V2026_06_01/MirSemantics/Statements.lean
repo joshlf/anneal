@@ -13846,6 +13846,40 @@ def isUninhabitedTy
   Bool.or layoutUninhab (isUninhabitedRigidTy localDecls layouts fuel ty.kind)
 
 /--
+Normalize a `Value` decoded by `decodePartialUninitValue` for a raw-pointer
+load (`decodeRawPtrLoadValue`) so it never carries `Value.uninit`:
+`evalOperand` and `TerminatorKind.return_` in `V2026_06_01` fault with `.ub`
+on any `Value` satisfying `valueContainsUninit`, whereas unions such as
+`MaybeUninit<T>` with all-uninitialized bytes are valid values whose
+`decodeValueFromBytes` representation (`Value.aggregate 0 [...]` of `.unit`
+shells) has `valueContainsUninit = false` (matching `V2026_08_01`). When a
+partially uninitialized value still contains `Value.uninit` after consulting
+`decodeValueFromBytes`, returns `.none` so the caller fails closed
+`.unsupported` rather than planting a false `.ub` on a later copy or return.
+
+Reference (The Rust Reference 1.98.0, "Behavior considered undefined — Invalid values"):
+<https://doc.rust-lang.org/1.98.0/reference/behavior-considered-undefined.html#invalid-values>
+
+> "Note: Uninitialized memory is also implicitly invalid for any type that has a restricted set of valid values. In other words, the only cases in which reading uninitialized memory is permitted are inside `union`s and in “padding” (the gaps between the fields of a type)."
+-/
+@[reducible]
+def normalizeRawPtrLoadedValue?
+    (layouts : LayoutTable)
+    (ty : Ty)
+    (bytes : List AbstractByte)
+    (v : Value) :
+    Option Value :=
+  match valueContainsUninit v with
+  | false => .some v
+  | true =>
+    match decodeValueFromBytes defaultCodecFuel layouts ty bytes with
+    | .some v' =>
+      match valueContainsUninit v' with
+      | false => .some v'
+      | true => .none
+    | .none => .none
+
+/--
 Test whether a thin reference `&T` / `&mut T` points to a sized,
 layout-uninhabited pointee `T` (e.g. `&!`, `&(u8, !)`; returns `false` for
 unsized `&[!]` and for `&&!` whose pointee `&!` is layout-inhabited).

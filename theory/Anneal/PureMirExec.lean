@@ -2692,6 +2692,23 @@ private theorem coreMemPtrStepRel_ofIntAddrStep
       | nil => intro h; injection h with h; subst h; exact .fail _
       | cons _ _ => intro h; injection h with h; subst h; exact .unsupported
 
+private theorem writeRawPtrIntrinsicReturn_rel
+    (f : Memory → Memory) (P : Memory → Prop) (ms : MachineState)
+    (bodyLocalDecls : List LocalDecl) (bodyLayouts : LayoutTable)
+    (destination : Place) (targetOpt : Option BasicBlockIdx)
+    (m : Memory) (l : List LocalSlot) (rv : Value)
+    (h_P : P m) (h_bgf : MemBGFEq (f m) m) :
+    CoreMemPtrStepRel f P ms bodyLocalDecls bodyLayouts destination targetOpt
+      (writeRawPtrIntrinsicReturn { ms with memory := f m } bodyLocalDecls bodyLayouts l destination targetOpt rv)
+      (writeRawPtrIntrinsicReturn { ms with memory := m } bodyLocalDecls bodyLayouts l destination targetOpt rv) := by
+  unfold writeRawPtrIntrinsicReturn
+  simp only [h_bgf.1, h_bgf.2.1]
+  repeat' (first
+    | exact .fail _
+    | exact .unsupported
+    | exact .write m l rv h_P
+    | split)
+
 private theorem evalRawPtrLoadCall_rel
     (isVolatile requiresAlign : Bool)
     (f : Memory → Memory) (P : Memory → Prop) (E : ResolvedMemEndpoint → Prop) (ms : MachineState)
@@ -2726,14 +2743,15 @@ private theorem evalRawPtrLoadCall_rel
   have cl_read : ∀ p n b sl l rv,
       readRawPtrEndpointBytes ms locals' bodyLocalDecls bodyLayouts p n = .ok (b, sl) →
       CoreMemPtrStepRel f P ms bodyLocalDecls bodyLayouts destination targetOpt
-        (writeIntrinsicReturnWithProtectors { ms with memory := { f ms.memory with borrows := b } }
+        (writeRawPtrIntrinsicReturn { ms with memory := { f ms.memory with borrows := b } }
           bodyLocalDecls bodyLayouts l destination targetOpt rv)
-        (writeIntrinsicReturnWithProtectors { ms with memory := { ms.memory with borrows := b } }
+        (writeRawPtrIntrinsicReturn { ms with memory := { ms.memory with borrows := b } }
           bodyLocalDecls bodyLayouts l destination targetOpt rv) := by
     intro p n b sl l rv h
     obtain ⟨hPb, hfb⟩ := (h_rd p n).2 b sl h
     rw [hfb]
-    exact .write _ l rv hPb
+    exact writeRawPtrIntrinsicReturn_rel f P ms bodyLocalDecls bodyLayouts destination targetOpt
+      { ms.memory with borrows := b } l rv hPb (h_bgf _ hPb)
   unfold evalRawPtrLoadCall
   dsimp only
   simp only [isNullThinPtr_congr h_bgf0, h_ral,
@@ -2742,7 +2760,7 @@ private theorem evalRawPtrLoadCall_rel
     | exact .fail _
     | exact .unsupported
     | exact coreMemPtrStepRel_missingPointee
-    | exact .write ms.memory locals' _ h_P0
+    | exact writeRawPtrIntrinsicReturn_rel f P ms bodyLocalDecls bodyLayouts destination targetOpt ms.memory locals' _ h_P0 h_bgf0
     | exact coreMemPtrStepRel_ofNullStep (by assumption)
     | exact coreMemPtrStepRel_ofIntAddrStep (by assumption)
     | exact cl_read _ _ _ _ _ _ (by assumption)
@@ -2793,12 +2811,13 @@ private theorem evalRawPtrStoreCall_rel
   have cl_write : ∀ p bs l m rv,
       writeRawPtrEndpointBytes ms locals' bodyLocalDecls bodyLayouts p bs = .ok (l, m) →
       CoreMemPtrStepRel f P ms bodyLocalDecls bodyLayouts destination targetOpt
-        (writeIntrinsicReturnWithProtectors { ms with memory := f m }
+        (writeRawPtrIntrinsicReturn { ms with memory := f m }
           bodyLocalDecls bodyLayouts l destination targetOpt rv)
-        (writeIntrinsicReturnWithProtectors { ms with memory := m }
+        (writeRawPtrIntrinsicReturn { ms with memory := m }
           bodyLocalDecls bodyLayouts l destination targetOpt rv) := by
     intro p bs l m rv h
-    exact .write m l rv ((h_wr p bs).2 l m h)
+    have hPm := (h_wr p bs).2 l m h
+    exact writeRawPtrIntrinsicReturn_rel f P ms bodyLocalDecls bodyLayouts destination targetOpt m l rv hPm (h_bgf m hPm)
   have cl_write' : ∀ p bs l₁ m₁ l m rv,
       writeRawPtrEndpointBytes ms locals' bodyLocalDecls bodyLayouts p bs = .ok (l, m) →
       (match writeRawPtrEndpointBytes ms locals' bodyLocalDecls bodyLayouts p bs with
@@ -2806,16 +2825,17 @@ private theorem evalRawPtrStoreCall_rel
        | .ub => .ub
        | .unsupported => .unsupported) = .ok (l₁, m₁) →
       CoreMemPtrStepRel f P ms bodyLocalDecls bodyLayouts destination targetOpt
-        (writeIntrinsicReturnWithProtectors { ms with memory := m₁ }
+        (writeRawPtrIntrinsicReturn { ms with memory := m₁ }
           bodyLocalDecls bodyLayouts l₁ destination targetOpt rv)
-        (writeIntrinsicReturnWithProtectors { ms with memory := m }
+        (writeRawPtrIntrinsicReturn { ms with memory := m }
           bodyLocalDecls bodyLayouts l destination targetOpt rv) := by
     intro p bs l₁ m₁ l m rv h h'
     rw [h] at h'
     injection h' with h'
     injection h' with hl hm
     subst hl; subst hm
-    exact .write m l rv ((h_wr p bs).2 l m h)
+    have hPm := (h_wr p bs).2 l m h
+    exact writeRawPtrIntrinsicReturn_rel f P ms bodyLocalDecls bodyLayouts destination targetOpt m l rv hPm (h_bgf m hPm)
   unfold evalRawPtrStoreCall
   dsimp only
   simp only [isNullThinPtr_congr h_bgf0, h_ral,
@@ -2825,7 +2845,7 @@ private theorem evalRawPtrStoreCall_rel
     | exact .unsupported
     | (exfalso; simp_all only [reduceCtorEq]; done)
     | exact coreMemPtrStepRel_missingPointee
-    | exact .write ms.memory locals' _ h_P0
+    | exact writeRawPtrIntrinsicReturn_rel f P ms bodyLocalDecls bodyLayouts destination targetOpt ms.memory locals' _ h_P0 h_bgf0
     | exact coreMemPtrStepRel_ofNullStep (by assumption)
     | exact coreMemPtrStepRel_ofIntAddrStep (by assumption)
     | exact cl_write _ _ _ _ _ (by assumption)
@@ -2869,12 +2889,13 @@ private theorem evalVolatileCopyCall_rel
   have cl_copy : ∀ sp dp bc l m rv,
       evalCopyMemory ms locals' bodyLocalDecls bodyLayouts sp dp bc = .ok (l, m) →
       CoreMemPtrStepRel f P ms bodyLocalDecls bodyLayouts destination targetOpt
-        (writeIntrinsicReturnWithProtectors { ms with memory := f m }
+        (writeRawPtrIntrinsicReturn { ms with memory := f m }
           bodyLocalDecls bodyLayouts l destination targetOpt rv)
-        (writeIntrinsicReturnWithProtectors { ms with memory := m }
+        (writeRawPtrIntrinsicReturn { ms with memory := m }
           bodyLocalDecls bodyLayouts l destination targetOpt rv) := by
     intro sp dp bc l m rv h
-    exact .write m l rv ((h_copy sp dp bc).2 l m h)
+    have hPm := (h_copy sp dp bc).2 l m h
+    exact writeRawPtrIntrinsicReturn_rel f P ms bodyLocalDecls bodyLayouts destination targetOpt m l rv hPm (h_bgf m hPm)
   have cl_copy' : ∀ sp dp bc l₁ m₁ l m rv,
       evalCopyMemory ms locals' bodyLocalDecls bodyLayouts sp dp bc = .ok (l, m) →
       (match evalCopyMemory ms locals' bodyLocalDecls bodyLayouts sp dp bc with
@@ -2882,16 +2903,17 @@ private theorem evalVolatileCopyCall_rel
        | .ub => .ub
        | .unsupported => .unsupported) = .ok (l₁, m₁) →
       CoreMemPtrStepRel f P ms bodyLocalDecls bodyLayouts destination targetOpt
-        (writeIntrinsicReturnWithProtectors { ms with memory := m₁ }
+        (writeRawPtrIntrinsicReturn { ms with memory := m₁ }
           bodyLocalDecls bodyLayouts l₁ destination targetOpt rv)
-        (writeIntrinsicReturnWithProtectors { ms with memory := m }
+        (writeRawPtrIntrinsicReturn { ms with memory := m }
           bodyLocalDecls bodyLayouts l destination targetOpt rv) := by
     intro sp dp bc l₁ m₁ l m rv h h'
     rw [h] at h'
     injection h' with h'
     injection h' with hl hm
     subst hl; subst hm
-    exact .write m l rv ((h_copy sp dp bc).2 l m h)
+    have hPm := (h_copy sp dp bc).2 l m h
+    exact writeRawPtrIntrinsicReturn_rel f P ms bodyLocalDecls bodyLayouts destination targetOpt m l rv hPm (h_bgf m hPm)
   unfold evalVolatileCopyCall
   dsimp only
   simp only [isNullThinPtr_congr h_bgf0, decodeUsizeArg?_congr h_bgf0, rawAccessIntAddr?_congr h_bgf0,
@@ -2902,7 +2924,7 @@ private theorem evalVolatileCopyCall_rel
     | exact .unsupported
     | (exfalso; simp_all only [reduceCtorEq]; done)
     | exact coreMemPtrStepRel_missingPointee
-    | exact .write ms.memory locals' _ h_P0
+    | exact writeRawPtrIntrinsicReturn_rel f P ms bodyLocalDecls bodyLayouts destination targetOpt ms.memory locals' _ h_P0 h_bgf0
     | exact cl_copy _ _ _ _ _ _ (by assumption)
     | exact cl_copy' _ _ _ _ _ _ _ _ (by assumption) (by assumption)
     | (split <;> (try (rename_i heq; simp only [heq]))))
@@ -2950,12 +2972,13 @@ private theorem evalVolatileSetMemoryCall_rel
   have cl_write : ∀ p bs l m rv,
       writeRawPtrEndpointBytes ms locals' bodyLocalDecls bodyLayouts p bs = .ok (l, m) →
       CoreMemPtrStepRel f P ms bodyLocalDecls bodyLayouts destination targetOpt
-        (writeIntrinsicReturnWithProtectors { ms with memory := f m }
+        (writeRawPtrIntrinsicReturn { ms with memory := f m }
           bodyLocalDecls bodyLayouts l destination targetOpt rv)
-        (writeIntrinsicReturnWithProtectors { ms with memory := m }
+        (writeRawPtrIntrinsicReturn { ms with memory := m }
           bodyLocalDecls bodyLayouts l destination targetOpt rv) := by
     intro p bs l m rv h
-    exact .write m l rv ((h_wr p bs).2 l m h)
+    have hPm := (h_wr p bs).2 l m h
+    exact writeRawPtrIntrinsicReturn_rel f P ms bodyLocalDecls bodyLayouts destination targetOpt m l rv hPm (h_bgf m hPm)
   have cl_write' : ∀ p bs l₁ m₁ l m rv,
       writeRawPtrEndpointBytes ms locals' bodyLocalDecls bodyLayouts p bs = .ok (l, m) →
       (match writeRawPtrEndpointBytes ms locals' bodyLocalDecls bodyLayouts p bs with
@@ -2963,16 +2986,17 @@ private theorem evalVolatileSetMemoryCall_rel
        | .ub => .ub
        | .unsupported => .unsupported) = .ok (l₁, m₁) →
       CoreMemPtrStepRel f P ms bodyLocalDecls bodyLayouts destination targetOpt
-        (writeIntrinsicReturnWithProtectors { ms with memory := m₁ }
+        (writeRawPtrIntrinsicReturn { ms with memory := m₁ }
           bodyLocalDecls bodyLayouts l₁ destination targetOpt rv)
-        (writeIntrinsicReturnWithProtectors { ms with memory := m }
+        (writeRawPtrIntrinsicReturn { ms with memory := m }
           bodyLocalDecls bodyLayouts l destination targetOpt rv) := by
     intro p bs l₁ m₁ l m rv h h'
     rw [h] at h'
     injection h' with h'
     injection h' with hl hm
     subst hl; subst hm
-    exact .write m l rv ((h_wr p bs).2 l m h)
+    have hPm := (h_wr p bs).2 l m h
+    exact writeRawPtrIntrinsicReturn_rel f P ms bodyLocalDecls bodyLayouts destination targetOpt m l rv hPm (h_bgf m hPm)
   unfold evalVolatileSetMemoryCall
   dsimp only
   simp only [isNullThinPtr_congr h_bgf0, decodeUsizeArg?_congr h_bgf0, rawAccessIntAddr?_congr h_bgf0,
@@ -2982,7 +3006,7 @@ private theorem evalVolatileSetMemoryCall_rel
     | exact .unsupported
     | (exfalso; simp_all only [reduceCtorEq]; done)
     | exact coreMemPtrStepRel_missingPointee
-    | exact .write ms.memory locals' _ h_P0
+    | exact writeRawPtrIntrinsicReturn_rel f P ms bodyLocalDecls bodyLayouts destination targetOpt ms.memory locals' _ h_P0 h_bgf0
     | exact cl_write _ _ _ _ _ (by assumption)
     | exact cl_write' _ _ _ _ _ _ _ (by assumption) (by assumption)
     | (split <;> (try (rename_i heq; simp only [heq]))))

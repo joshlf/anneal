@@ -239,7 +239,9 @@ export Trusted.Rustc.V2026_06_01.MirSemantics (
   evalBlackBoxCall rawAccessIntAddr? checkKnownAllocAlign checkRawPtrAccessAligned
   checkRawPtrAccessPairAligned rawPtrNullAccessStep? rawPtrIntAddrAccessStep?
   resolveRawPtrElemLayout? readRawPtrEndpointBytes
-  rawPtrEndpointWritable writeRawPtrEndpointBytes decodeRawPtrLoadValue
+  rawPtrEndpointWritable writeRawPtrEndpointBytes
+  normalizeRawPtrLoadedValue? layoutMayContainUnion anyTupleTyPred tyMayContainUnion
+  writeRawPtrIntrinsicReturn decodeRawPtrLoadValue
   rawPtrBareScalarStructLayout? encodeRawPtrStoreValue evalRawPtrLoadCall
   evalRawPtrStoreCall volatileCopyDisjointCheck evalVolatileCopyCall
   decodeVolatileSetByte? evalVolatileSetMemoryCall
