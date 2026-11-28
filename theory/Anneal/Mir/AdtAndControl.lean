@@ -15216,6 +15216,8 @@ def LIntrinsicOp.fromRustIntrinsicKind? : RustIntrinsicKind → Option LIntrinsi
   | .writeBytes => none
   | .copy | .compareBytes | .rawEq | .typedSwapNonOverlapping
   | .ptrOffsetFrom | .ptrOffsetFromUnsigned | .ptrMask | .blackBox => none
+  | .volatileLoad | .unalignedVolatileLoad | .volatileStore | .unalignedVolatileStore
+  | .volatileCopyNonOverlappingMemory | .volatileCopyMemory | .volatileSetMemory => none
 
 /-- Map a value-returning `LIntrinsicOp` handled by `evalNonSelectIntrinsicCall` to its
 `RustIntrinsicKind` counterpart. -/
@@ -30725,9 +30727,14 @@ private theorem lowerIntrinsicKind_V2026_06_01_off_literals {defPath : DefPath}
   by_cases hNew : defPath ∈ ["core::intrinsics::copy", "core::intrinsics::compare_bytes",
       "core::intrinsics::raw_eq", "core::intrinsics::typed_swap_nonoverlapping",
       "core::intrinsics::ptr_offset_from", "core::intrinsics::ptr_offset_from_unsigned",
-      "core::intrinsics::ptr_mask", "core::intrinsics::black_box"]
+      "core::intrinsics::ptr_mask", "core::intrinsics::black_box",
+      "core::intrinsics::volatile_load", "core::intrinsics::unaligned_volatile_load",
+      "core::intrinsics::volatile_store", "core::intrinsics::unaligned_volatile_store",
+      "core::intrinsics::volatile_copy_nonoverlapping_memory",
+      "core::intrinsics::volatile_copy_memory", "core::intrinsics::volatile_set_memory"]
   · simp only [List.mem_cons, List.not_mem_nil, or_false] at hNew
-    rcases hNew with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
+    rcases hNew with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
+      rfl | rfl <;>
       exact ⟨by decide +kernel, by decide +kernel⟩
   simp only [List.mem_cons, List.not_mem_nil, or_false, not_or] at hNew
   simp only [adapterLiteralDefPaths_V2026_06_01, ep1RustIntrinsicDefPaths_V2026_06_01,
@@ -30739,6 +30746,22 @@ private theorem lowerIntrinsicKind_V2026_06_01_off_literals {defPath : DefPath}
     ep1RustIntrinsicDefPaths_V2026_06_01,
     ep1UnreachableDefPaths_V2026_06_01, ep1AbortingPanicDefPaths_V2026_06_01,
     ep1UnwindingPanicDefPaths_V2026_06_01, stringEq_eq_decide, hMem, hNew]
+
+set_option maxRecDepth 100000 in
+/-- No `DefPath` lowered to an `LIntrinsicOp` is one of the unlinked `core::ptr` raw-pointer
+access functions (`classifyUnlinkedPtrAccess?`). -/
+theorem classifyUnlinkedPtrAccess?_none_of_lower {defPath : DefPath} {op : LIntrinsicOp}
+    (hLower : lowerIntrinsicKind_V2026_06_01 defPath = some op) :
+    classifyUnlinkedPtrAccess? defPath = none := by
+  by_cases hMem : defPath ∈ adapterLiteralDefPaths_V2026_06_01
+  · have hAll : adapterLiteralDefPaths_V2026_06_01.all
+        (fun p => (classifyUnlinkedPtrAccess? p).isNone) = true := by decide +kernel
+    have h := List.all_eq_true.mp hAll defPath hMem
+    cases hc : classifyUnlinkedPtrAccess? defPath with
+    | none => rfl
+    | some k => rw [hc] at h; nomatch h
+  · rw [(lowerIntrinsicKind_V2026_06_01_off_literals hMem).1] at hLower
+    nomatch hLower
 
 /-- **Episode 1 adapter parity (`lowerIntrinsicKind_V2026_06_01_eq_ep1Table`)**: for every
 `DefPath`, `lowerIntrinsicKind_V2026_06_01` is Episode 1's `lower_intrinsic_kind_v2026_06_01`
@@ -32371,7 +32394,8 @@ theorem evalLoweredTerminator_call_nonReturning_with_target_extCall
     exact ⟨locals2, hTOps, by
       simp only [hT, LTerminator.toTrusted, evalTerminator, bodyLocalDeclsOf, hResTgt,
         hLayouts, hCorr.globals, hTOpsCS, hNoCallee, isDirectExactDivTarget, hNotEx,
-        evalDirectRustIntrinsic?, hNotRust]⟩
+        evalDirectRustIntrinsic?, hNotRust, evalUnlinkedPtrAccessCall?,
+        classifyUnlinkedPtrAccess?_none_of_lower hLower]⟩
 
 /-- **Target-presence boundary Part 2 (`evalLoweredTerminator_call_value_without_target_extCall`)**:
 a hand-built diverging (`target = none`) direct call to any of the 25 value-returning intrinsics is
@@ -32456,7 +32480,8 @@ theorem evalLoweredTerminator_call_value_without_target_extCall
       fun _ _ => rfl
     exact ⟨locals2, hTOps, by
       simp only [hT, LTerminator.toTrusted, evalTerminator, bodyLocalDeclsOf, hResTgt,
-        hLayouts, hCorr.globals, hTOpsCS, hNoCallee, hNotUnr, hNotAb, hNotPan]
+        hLayouts, hCorr.globals, hTOpsCS, hNoCallee, hNotUnr, hNotAb, hNotPan,
+        evalUnlinkedPtrAccessCall?, classifyUnlinkedPtrAccess?_none_of_lower hLower]
       rfl⟩
 
 /-- **Target-presence boundary for call-form memory intrinsics
@@ -32543,7 +32568,8 @@ theorem evalLoweredTerminator_call_memIntrinsic_without_target_extCall
       fun _ _ => rfl
     exact ⟨locals2, hTOps, by
       simp only [hT, LTerminator.toTrusted, evalTerminator, bodyLocalDeclsOf, hResTgt,
-        hLayouts, hGlobals, hTOpsCS, hNoCallee, hNotUnr, hNotAb, hNotPan]
+        hLayouts, hGlobals, hTOpsCS, hNoCallee, hNotUnr, hNotAb, hNotPan,
+        evalUnlinkedPtrAccessCall?, classifyUnlinkedPtrAccess?_none_of_lower hLower]
       rfl⟩
 
 /-! #### 5g.2: `three_way_compare` `Ordering` ADT Encoding (`orderingVariant?`, `intrinsic.rs:108-136`) -/

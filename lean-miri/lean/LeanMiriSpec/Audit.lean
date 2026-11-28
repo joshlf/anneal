@@ -23526,6 +23526,7 @@ example {s : MachineState} {body : CapturedMir} {term : Terminator}
     {defPath : DefPath} {typeArgs : List RigidTy}
     (hcls : classifyRustIntrinsic? defPath = none)
     (hexact : stringEq defPath "core::intrinsics::exact_div" = false)
+    (hptr : classifyUnlinkedPtrAccess? defPath = none)
     (hterm : term.kind = .call (.constant c) argOps destination (some targetBb) unwind)
     (hc : c.ty.kind = .fnDef defPath typeArgs)
     (hcallee : lookupCallee s.memory.callees body.layouts defPath typeArgs
@@ -23540,7 +23541,7 @@ example {s : MachineState} {body : CapturedMir} {term : Terminator}
           (resumeExternalCall s locals' destination targetBb unwind)
       | .ub => MirStepNode.fail .ub
       | .unsupported => MirStepNode.unsupported :=
-  evalTerminator_stage1_unclassified_call_extCall hcls hexact hterm hc hcallee hnc
+  evalTerminator_stage1_unclassified_call_extCall hcls hexact hptr hterm hc hcallee hnc
 
 example {body : CapturedMir} {s : MachineState}
     (hcal : s.memory.activeCallee = none)

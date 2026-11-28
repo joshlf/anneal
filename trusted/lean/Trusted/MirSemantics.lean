@@ -190,6 +190,9 @@ export Trusted.Rustc.V2026_06_01.MirSemantics (
   abstractBytesToGlobalOptBytes buildGlobalRelocsAux updateGlobalAllocById
   commitRootAbstractBytes evalCopyMemory
   validateTupleFieldsBytesWith validateLayoutFieldsWith validateArrayChunksWith
+  allVariantShapesFieldless multiVariantTagSlice? validateMultiVariantTagBytes
+  decodeFieldlessEnumBytes? fieldlessEnumTagBits? encodeFieldlessEnumValue?
+  validateMultiVariantValue
   validateTypedBytesForLayoutIdx validateTypedBytes allFieldLayoutsPermitUninit
   layoutPermitsUninit allTupleFieldsPermitUninit tyPermitsUninit
   validateScalarLayoutValue validateWideMetaValue validateLayoutFieldsValuesWith
@@ -232,7 +235,14 @@ export Trusted.Rustc.V2026_06_01.MirSemantics (
   readValidateAndPrepareSwapSlices evalTypedSwapNonOverlappingCall resolvePtrOffsetFromOffsets
   evalPtrOffsetFromDistance evalPtrOffsetFromCall
   resolvePtrAllocAlignAndPlaceOff evalPtrMaskCall resolveBlackBoxTy?
-  evalBlackBoxCall evalCoreMemPtrIntrinsicCall? divergingCallReturnStep
+  evalBlackBoxCall rawAccessIntAddr? checkRawPtrAccessAligned checkRawPtrAccessPairAligned
+  rawPtrNullAccessStep? rawPtrIntAddrAccessStep? readRawPtrEndpointBytes
+  rawPtrEndpointWritable writeRawPtrEndpointBytes decodeRawPtrLoadValue
+  rawPtrBareScalarStructLayout? encodeRawPtrStoreValue evalRawPtrLoadCall
+  evalRawPtrStoreCall volatileCopyDisjointCheck evalVolatileCopyCall
+  decodeVolatileSetByte? evalVolatileSetMemoryCall
+  evalCoreMemPtrIntrinsicCall? UnlinkedPtrAccessKind classifyUnlinkedPtrAccess?
+  evalUnlinkedPtrAccessCall? divergingCallReturnStep
   evalDivergingRustIntrinsic? evalDirectRustIntrinsic?
   isUnreachableCallTarget isAbortingPanicDefPath
   isUnwindingPanicDefPath evalTerminator

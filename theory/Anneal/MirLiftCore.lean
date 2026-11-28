@@ -2375,6 +2375,10 @@ theorem PureMirModularConverges.call_modular_resolved
       resolvedTarget.isIndirect = true ∨
       classifyRustIntrinsic? resolvedTarget.defPath = none := by
       first | exact Or.inr (by decide) | exact Or.inl (by decide))
+    (h_not_ptr :
+      resolvedTarget.isIndirect = true ∨
+      classifyUnlinkedPtrAccess? resolvedTarget.defPath = none := by
+      first | exact Or.inr (by decide) | exact Or.inl (by decide))
     (h_not_gen_clos :
       resolvedTarget.isIndirect = false ∨
       isGenericClosureArityMismatch callees resolvedTarget.defPath resolvedTarget.typeArgs = false := by
@@ -2435,6 +2439,11 @@ theorem PureMirModularConverges.call_modular_resolved
           exact False.elim (Bool.false_ne_true h_ind_t)
         · dsimp only [evalDirectRustIntrinsic?]
           rw [h_ni]
+          rcases h_not_ptr with h_ind_t' | h_np
+          · rw [h_ind] at h_ind_t'
+            exact False.elim (Bool.false_ne_true h_ind_t')
+          · dsimp only [evalUnlinkedPtrAccessCall?]
+            rw [h_np]
   rw [h_step_eq]
   dsimp only [MirStepNode.extCall, Trusted.ITree.ITreeF.map, mirModularWP,
     MirCallContract.toCallContract]
@@ -2540,7 +2549,8 @@ theorem PureMirModularConverges.call_poly_external_spec_pureTarget
           writePurePlaceValue envAfterArgs destination retVal = .ok updatedEnv ∧
           PureMirModularConverges contract body callees
             { bb := targetBb, stmtIdx := 0, env := updatedEnv } post traitImpls)
-    (h_not_intrinsic : classifyRustIntrinsic? targetDefPath = none := by decide) :
+    (h_not_intrinsic : classifyRustIntrinsic? targetDefPath = none := by decide)
+    (h_not_ptr : classifyUnlinkedPtrAccess? targetDefPath = none := by decide) :
     PureMirModularConverges contract body callees ps post traitImpls := by
   have h_rt := resolvePureCalleeTarget_ok_target h_res_pure
   subst h_rt
@@ -2564,6 +2574,7 @@ theorem PureMirModularConverges.call_poly_external_spec_pureTarget
       · rw [hp.1.2.1, hm.2.2.1])
     h_after
     (Or.inr h_not_intrinsic)
+    (Or.inr h_not_ptr)
   rcases h_unwind with hu | hu | h_nu | ⟨cleanupBb, h_cl, h_clean_wp⟩
   · exact Or.inl hu
   · exact Or.inr (Or.inl hu)
@@ -2633,7 +2644,8 @@ theorem PureMirModularConverges.call_intrinsic_pureTarget
     (h_after :
       PureMirModularConverges contract body callees
         { bb := targetBb, stmtIdx := 0, env := updatedEnv } post traitImpls)
-    (h_not_intrinsic : classifyRustIntrinsic? defPath = none := by decide) :
+    (h_not_intrinsic : classifyRustIntrinsic? defPath = none := by decide)
+    (h_not_ptr : classifyUnlinkedPtrAccess? defPath = none := by decide) :
     PureMirModularConverges contract body callees ps post traitImpls := by
   have h_rt := resolvePureCalleeTarget_ok_target h_res_pure
   subst h_rt
@@ -2662,6 +2674,7 @@ theorem PureMirModularConverges.call_intrinsic_pureTarget
       subst h_eq
       exact ⟨updatedEnv, h_wr, h_after⟩)
     (Or.inr h_not_intrinsic)
+    (Or.inr h_not_ptr)
 
 /--
 1-step inline `core::intrinsics::exact_div` call rule supporting both constant
@@ -12819,6 +12832,7 @@ theorem evalCoreMemPtrIntrinsicCall?_withCalleeCtx
     argOps argVals locals' destination targetOpt
     (fun _ => rfl) rfl
     (memCoreEq_withCalleeCtx c ac ti)
+    (fun _ => rfl)
     (fun _ _ => rfl)
     (commitRootAbstractBytes_withCalleeCtx c ac ti)
     (fun sp dp bc => evalCopyMemory_withCalleeCtx c ac ti s locals' bodyLocalDecls bodyLayouts sp dp bc)
@@ -12905,6 +12919,111 @@ theorem evalCoreMemPtrIntrinsicCall?_callerBodies
     exact h_ns_mono (fun _ h2 => hcb.trans h2)
       (writeIntrinsicReturnWithProtectors_callerBodies { s with memory := m } bodyLocalDecls
         bodyLayouts l destination targetOpt rv)
+
+theorem evalUnlinkedPtrAccessCall?_withCalleeCtx
+    (c : CalleeEnv) (ac : Option CapturedMir) (ti : List TraitImplEntry)
+    (s : MachineState) (target : ResolvedCallTarget)
+    (bodyLocalDecls : List LocalDecl) (bodyLayouts : LayoutTable)
+    (argOps : List Operand) (argVals : List Value) (locals' : List LocalSlot)
+    (destination : Place) (targetOpt : Option BasicBlockIdx) :
+    evalUnlinkedPtrAccessCall? (MachineState.mapMem (Memory.withCalleeCtx c ac ti) s)
+        target bodyLocalDecls bodyLayouts argOps argVals locals' destination targetOpt =
+      (evalUnlinkedPtrAccessCall? s target bodyLocalDecls bodyLayouts
+        argOps argVals locals' destination targetOpt).map
+          (MirStepNode.mapMem (Memory.withCalleeCtx c ac ti)) :=
+  evalUnlinkedPtrAccessCall?_mapMem (Memory.withCalleeCtx c ac ti)
+    (MirStepNode.mapMem (Memory.withCalleeCtx c ac ti)) s target bodyLocalDecls bodyLayouts
+    argOps argVals locals' destination targetOpt
+    (fun _ => rfl) rfl
+    (memCoreEq_withCalleeCtx c ac ti)
+    (fun _ => rfl)
+    (fun _ _ => rfl)
+    (commitRootAbstractBytes_withCalleeCtx c ac ti)
+    (fun sp dp bc => evalCopyMemory_withCalleeCtx c ac ti s locals' bodyLocalDecls bodyLayouts sp dp bc)
+    (fun m l rv => writeIntrinsicReturnWithProtectors_withCalleeCtx c ac ti { s with memory := m }
+      bodyLocalDecls bodyLayouts l destination targetOpt rv)
+
+theorem evalUnlinkedPtrAccessCall?_calleeCtx_preserved
+    (s : MachineState) (target : ResolvedCallTarget)
+    (bodyLocalDecls : List LocalDecl) (bodyLayouts : LayoutTable)
+    (argOps : List Operand) (argVals : List Value) (locals' : List LocalSlot)
+    (destination : Place) (targetOpt : Option BasicBlockIdx) {stepNode : MirStepNode}
+    (h_cm :
+      evalUnlinkedPtrAccessCall? s target bodyLocalDecls bodyLayouts
+        argOps argVals locals' destination targetOpt = some stepNode) :
+    stepNode =
+      MirStepNode.mapMem
+        (Memory.withCalleeCtx s.memory.callees s.memory.activeCallee s.memory.traitImpls)
+        stepNode := by
+  have h := evalUnlinkedPtrAccessCall?_withCalleeCtx
+    s.memory.callees s.memory.activeCallee s.memory.traitImpls
+    s target bodyLocalDecls bodyLayouts argOps argVals locals' destination targetOpt
+  rw [MachineState.withCalleeCtx_self, h_cm] at h
+  exact Option.some.inj h
+
+theorem evalUnlinkedPtrAccessCall?_withCallees
+    (c₂ : CalleeEnv) (s : MachineState) (target : ResolvedCallTarget)
+    (bodyLocalDecls : List LocalDecl) (bodyLayouts : LayoutTable)
+    (argOps : List Operand) (argVals : List Value) (locals' : List LocalSlot)
+    (destination : Place) (targetOpt : Option BasicBlockIdx) :
+    evalUnlinkedPtrAccessCall? (MachineState.mapMem (Memory.withCallees c₂) s)
+        target bodyLocalDecls bodyLayouts argOps argVals locals' destination targetOpt =
+      (evalUnlinkedPtrAccessCall? s target bodyLocalDecls bodyLayouts
+        argOps argVals locals' destination targetOpt).map
+          (MirStepNode.mapMem (Memory.withCallees c₂)) := by
+  rw [MachineState.withCallees_eq_withCalleeCtx,
+    evalUnlinkedPtrAccessCall?_withCalleeCtx]
+  cases h_cm : evalUnlinkedPtrAccessCall? s target bodyLocalDecls bodyLayouts
+      argOps argVals locals' destination targetOpt with
+  | none => rfl
+  | some sn =>
+    dsimp only [Option.map]
+    refine congrArg some ?_
+    have hp := evalUnlinkedPtrAccessCall?_calleeCtx_preserved _ _ _ _ _ _ _ _ _ h_cm
+    exact Eq.trans
+      (congrArg (MirStepNode.mapMem (Memory.withCalleeCtx c₂ s.memory.activeCallee s.memory.traitImpls)) hp)
+      (Eq.trans
+        (by rw [MirStepNode.mapMem_comp, ← Memory.withCallees_comp_withCalleeCtx, ← MirStepNode.mapMem_comp])
+        (congrArg (MirStepNode.mapMem (Memory.withCallees c₂)) hp.symm))
+
+theorem evalUnlinkedPtrAccessCall?_callerBodies
+    (s : MachineState) (target : ResolvedCallTarget)
+    (bodyLocalDecls : List LocalDecl) (bodyLayouts : LayoutTable)
+    (argOps : List Operand) (argVals : List Value) (locals' : List LocalSlot)
+    (destination : Place) (targetOpt : Option BasicBlockIdx) {stepNode : MirStepNode}
+    (h_cm :
+      evalUnlinkedPtrAccessCall? s target bodyLocalDecls bodyLayouts
+        argOps argVals locals' destination targetOpt = some stepNode) :
+    NodeSuccs (fun s' => CallerBodiesEq s.memory.callStack s'.memory.callStack) stepNode := by
+  have h_ns_mono : ∀ {P Q : MachineState → Prop} {n : MirStepNode},
+      (∀ st, P st → Q st) → NodeSuccs P n → NodeSuccs Q n := by
+    intro P Q n h hP
+    cases n with
+    | ret _ => trivial
+    | tau st => cases st with | running s' => exact h s' hP | _ => trivial
+    | vis e k =>
+      rcases e with _ | _ | _
+      · trivial
+      · dsimp only [NodeSuccs] at hP ⊢
+        revert hP
+        cases k PUnit.unit with | running s' => exact h s' | _ => intro _; trivial
+      · trivial
+  have hrel := evalUnlinkedPtrAccessCall?_rel_self
+    (fun m => CallerBodiesEq s.memory.callStack m.callStack) s target
+    bodyLocalDecls bodyLayouts argOps argVals locals' destination targetOpt h_cm
+    (CallerBodiesEq.refl _)
+    (fun _ _ _ _ hm _ => hm)
+    (fun _ _ _ _ hm _ => hm)
+    (fun _ _ _ _ _ _ hm hok => hm.trans (commitRootAbstractBytes_callerBodies hok))
+    (fun _ _ _ _ _ hok => evalCopyMemory_callerBodies hok)
+  cases hrel with
+  | fail _ => exact ns_fail
+  | unsupported => exact ns_unsupported
+  | write m l rv hcb =>
+    exact h_ns_mono (fun _ h2 => hcb.trans h2)
+      (writeIntrinsicReturnWithProtectors_callerBodies { s with memory := m } bodyLocalDecls
+        bodyLayouts l destination targetOpt rv)
+
 
 private theorem divergingCallReturnStep_mapMem_withCalleeCtx
     (c : CalleeEnv) (ac : Option CapturedMir) (ti : List TraitImplEntry) (n : MirStepNode) :
@@ -13174,9 +13293,13 @@ theorem evalTerminator_withCallees (cone : List DefPath) (c₂ : CalleeEnv) (s :
               (h_agree tgt.defPath h_dp).symm,
             evalDirectRustIntrinsic?_withCallees_of_nonSelect c₂ s (some cur) tgt
               (bodyLocalDeclsOf (some cur)) cur.layouts argOps argVals locals' destination
-              targetBb unwind h_cl]
+              targetBb unwind h_cl,
+            evalUnlinkedPtrAccessCall?_withCallees c₂ s tgt (bodyLocalDeclsOf (some cur))
+              cur.layouts argOps argVals locals' destination (some targetBb)]
           cases evalDirectRustIntrinsic? s (some cur) tgt (bodyLocalDeclsOf (some cur))
               cur.layouts argOps argVals locals' destination targetBb unwind <;>
+          cases evalUnlinkedPtrAccessCall? s tgt (bodyLocalDeclsOf (some cur))
+              cur.layouts argOps argVals locals' destination (some targetBb) <;>
             repeat' (first
               | exact nodeCC_fail | rfl
               | exact writeIntrinsicReturn_withCallees c₂ s _ _ _ _
@@ -13208,9 +13331,13 @@ theorem evalTerminator_withCallees (cone : List DefPath) (c₂ : CalleeEnv) (s :
           rw [h_ta, h_gc_eq, lookupCallee_nil_eq_of_findCallee_eq cur.layouts s.memory.traitImpls
               (h_agree tgt.defPath h_dp).symm,
             evalDivergingRustIntrinsic?_withCallees c₂ s tgt (bodyLocalDeclsOf (some cur))
-              cur.layouts argOps argVals locals' destination]
+              cur.layouts argOps argVals locals' destination,
+            evalUnlinkedPtrAccessCall?_withCallees c₂ s tgt (bodyLocalDeclsOf (some cur))
+              cur.layouts argOps argVals locals' destination none]
           cases evalDivergingRustIntrinsic? s tgt (bodyLocalDeclsOf (some cur))
               cur.layouts argOps argVals locals' destination <;>
+          cases evalUnlinkedPtrAccessCall? s tgt (bodyLocalDeclsOf (some cur))
+              cur.layouts argOps argVals locals' destination none <;>
             repeat' (first
               | exact nodeCC_fail | rfl
               | exact nodeCC_unwind c₂ s _ _
@@ -14187,6 +14314,20 @@ private theorem closedInv_push {cone : List DefPath} {root : CapturedMir} {c₁ 
   | head => exact h_saved
   | tail _ hf => exact h_inv.2.2 f hf
 
+theorem nodeSuccs_of_unlinked {cone : List DefPath} {root : CapturedMir} {c₁ : CalleeEnv}
+    {s : MachineState} (h_inv : ClosedInv cone root c₁ s)
+    {target : ResolvedCallTarget} {bodyLocalDecls : List LocalDecl} {bodyLayouts : LayoutTable}
+    {argOps : List Operand} {argVals : List Value} {locals' : List LocalSlot}
+    {destination : Place} {targetOpt : Option BasicBlockIdx} {sn : MirStepNode}
+    (h_cm : evalUnlinkedPtrAccessCall? s target bodyLocalDecls bodyLayouts argOps argVals
+      locals' destination targetOpt = some sn) :
+    NodeSuccs (ClosedInv cone root c₁) sn :=
+  nodeSuccs_closedInv_of_ctx h_inv
+    (evalUnlinkedPtrAccessCall?_calleeCtx_preserved s target bodyLocalDecls bodyLayouts
+      argOps argVals locals' destination targetOpt h_cm)
+    (evalUnlinkedPtrAccessCall?_callerBodies s target bodyLocalDecls bodyLayouts
+      argOps argVals locals' destination targetOpt h_cm)
+
 theorem nodeSuccs_evalDirectRustIntrinsic?_of_nonSelect {cone : List DefPath}
     {root : CapturedMir} {c₁ : CalleeEnv} {s : MachineState}
     (h_inv : ClosedInv cone root c₁ s) (currentBody : Option CapturedMir)
@@ -14339,6 +14480,7 @@ theorem nodeSuccs_evalTerminator {cone : List DefPath} {root : CapturedMir} {c�
                       | exact nodeSuccs_closedInv_of_ctx h_inv
                           (writeIntrinsicReturn_calleeCtx_preserved _ _ _ _ _)
                           (writeIntrinsicReturn_callerBodies _ _ _ _ _)
+                      | exact nodeSuccs_of_unlinked h_inv (by assumption)
                       | split))
               | split)
     | none =>
@@ -14375,7 +14517,7 @@ theorem nodeSuccs_evalTerminator {cone : List DefPath} {root : CapturedMir} {c�
                 (bodyLocalDeclsOf (some (s.memory.activeCallee.getD root)))
                 (s.memory.activeCallee.getD root).layouts argOps argVals locals' destination with
               h_di | ⟨fk, h_di⟩ | h_di <;>
-              (rw [h_di]; repeat' (first | trivial | exact nodeSuccs_applyUnwind h_inv _ _ | split))
+              (rw [h_di]; repeat' (first | trivial | exact nodeSuccs_applyUnwind h_inv _ _ | exact nodeSuccs_of_unlinked h_inv (by assumption) | split))
   | tailCall func argOps =>
     have hq : CallTargetInCone cone s (s.memory.activeCallee.getD root) func (length argOps) :=
       h_term
@@ -14832,9 +14974,13 @@ theorem evalTerminator_withCallees_poly (cone : List DefPath) (c₂ : CalleeEnv)
               s.memory.traitImpls (h_agree tgt.defPath h_dp).symm h_no₂ h_no₁,
             evalDirectRustIntrinsic?_withCallees_of_nonSelect c₂ s (some cur) tgt
               (bodyLocalDeclsOf (some cur)) cur.layouts argOps argVals locals' destination
-              targetBb unwind h_cl]
+              targetBb unwind h_cl,
+            evalUnlinkedPtrAccessCall?_withCallees c₂ s tgt (bodyLocalDeclsOf (some cur))
+              cur.layouts argOps argVals locals' destination (some targetBb)]
           cases evalDirectRustIntrinsic? s (some cur) tgt (bodyLocalDeclsOf (some cur))
               cur.layouts argOps argVals locals' destination targetBb unwind <;>
+          cases evalUnlinkedPtrAccessCall? s tgt (bodyLocalDeclsOf (some cur))
+              cur.layouts argOps argVals locals' destination (some targetBb) <;>
             repeat' (first
               | exact nodeCC_fail | rfl
               | exact writeIntrinsicReturn_withCallees c₂ s _ _ _ _
@@ -14866,9 +15012,13 @@ theorem evalTerminator_withCallees_poly (cone : List DefPath) (c₂ : CalleeEnv)
           rw [h_gc_eq, lookupCallee_eq_of_findCallee_eq_of_no_traitImpl cur.layouts tgt.typeArgs
               s.memory.traitImpls (h_agree tgt.defPath h_dp).symm h_no₂ h_no₁,
             evalDivergingRustIntrinsic?_withCallees c₂ s tgt (bodyLocalDeclsOf (some cur))
-              cur.layouts argOps argVals locals' destination]
+              cur.layouts argOps argVals locals' destination,
+            evalUnlinkedPtrAccessCall?_withCallees c₂ s tgt (bodyLocalDeclsOf (some cur))
+              cur.layouts argOps argVals locals' destination none]
           cases evalDivergingRustIntrinsic? s tgt (bodyLocalDeclsOf (some cur))
               cur.layouts argOps argVals locals' destination <;>
+          cases evalUnlinkedPtrAccessCall? s tgt (bodyLocalDeclsOf (some cur))
+              cur.layouts argOps argVals locals' destination none <;>
             repeat' (first
               | exact nodeCC_fail | rfl
               | exact nodeCC_unwind c₂ s _ _
@@ -15430,6 +15580,20 @@ theorem nodeSuccs_evalStmtPoly {cone : List DefPath} {root : CapturedMir} {c₁ 
     (evalStmt_calleeCtx_preserved s stmt localDecls layouts h_free)
     (evalStmt_callerBodies s stmt localDecls layouts)
 
+theorem nodeSuccsPoly_of_unlinked {cone : List DefPath} {root : CapturedMir} {c₁ : CalleeEnv}
+    {ti : List TraitImplEntry} {s : MachineState} (h_inv : ClosedInvPoly cone root c₁ ti s)
+    {target : ResolvedCallTarget} {bodyLocalDecls : List LocalDecl} {bodyLayouts : LayoutTable}
+    {argOps : List Operand} {argVals : List Value} {locals' : List LocalSlot}
+    {destination : Place} {targetOpt : Option BasicBlockIdx} {sn : MirStepNode}
+    (h_cm : evalUnlinkedPtrAccessCall? s target bodyLocalDecls bodyLayouts argOps argVals
+      locals' destination targetOpt = some sn) :
+    NodeSuccs (ClosedInvPoly cone root c₁ ti) sn :=
+  nodeSuccs_closedInvPoly_of_ctx h_inv
+    (evalUnlinkedPtrAccessCall?_calleeCtx_preserved s target bodyLocalDecls bodyLayouts
+      argOps argVals locals' destination targetOpt h_cm)
+    (evalUnlinkedPtrAccessCall?_callerBodies s target bodyLocalDecls bodyLayouts
+      argOps argVals locals' destination targetOpt h_cm)
+
 theorem nodeSuccs_evalDirectRustIntrinsic?_poly {cone : List DefPath}
     {root : CapturedMir} {c₁ : CalleeEnv} {ti : List TraitImplEntry} {s : MachineState}
     (h_inv : ClosedInvPoly cone root c₁ ti s) (currentBody : Option CapturedMir)
@@ -15578,6 +15742,7 @@ theorem nodeSuccs_evalTerminatorPoly {cone : List DefPath} {root : CapturedMir}
                       | exact nodeSuccs_closedInvPoly_of_ctx h_inv
                           (writeIntrinsicReturn_calleeCtx_preserved _ _ _ _ _)
                           (writeIntrinsicReturn_callerBodies _ _ _ _ _)
+                      | exact nodeSuccsPoly_of_unlinked h_inv (by assumption)
                       | split))
               | split)
     | none =>
@@ -15612,7 +15777,7 @@ theorem nodeSuccs_evalTerminatorPoly {cone : List DefPath} {root : CapturedMir}
                 (bodyLocalDeclsOf (some (s.memory.activeCallee.getD root)))
                 (s.memory.activeCallee.getD root).layouts argOps argVals locals' destination with
               h_di | ⟨fk, h_di⟩ | h_di <;>
-              (rw [h_di]; repeat' (first | trivial | exact nodeSuccs_applyUnwindPoly h_inv _ _ | split))
+              (rw [h_di]; repeat' (first | trivial | exact nodeSuccs_applyUnwindPoly h_inv _ _ | exact nodeSuccsPoly_of_unlinked h_inv (by assumption) | split))
   | tailCall func argOps =>
     have hq : CallTargetInConePoly cone c₂ s (s.memory.activeCallee.getD root) func
         (length argOps) := h_term

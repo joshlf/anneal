@@ -14728,6 +14728,195 @@ def validateArrayChunksWith
         validateArrayChunksWith validateElem bytes elemSize stride (Nat.add curOff stride) rem
 
 /--
+Test whether every variant shape of a `VariantsShape.multiple` enum is fieldless
+(`FieldsShape.arbitrary .nil _`).
+
+Reference (`compiler/rustc_abi/src/lib.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_abi/src/lib.rs#L1950-L1954>
+
+> "    /// Enum-likes with more than one variant: each variant comes with
+>     /// a *discriminant* (usually the same as the variant index but the user can
+>     /// assign explicit discriminant values). That discriminant gets encoded
+>     /// as a *tag* on the machine."
+
+Modeling choice (supplied compiler fact): `TypeLayout` does not record `rustc`'s
+`TagEncoding`. A niche-encoded tag lives inside a field of the untagged
+(dataful) variant, so an enum whose variants are all fieldless has no field that
+could host a niche and its tag field holds the discriminant itself. Only under
+this structural condition do the byte and value validators below interpret tag
+bits as a discriminant; every other multi-variant layout fails closed.
+-/
+@[reducible]
+def allVariantShapesFieldless : List FieldsShape → Bool
+  | .nil => true
+  | shape :: rest =>
+    match shape with
+    | .arbitrary .nil _ => allVariantShapesFieldless rest
+    | _ => false
+
+/--
+Locate the tag bytes of a `VariantsShape.multiple` enum whose outer
+`FieldsShape.arbitrary` offsets place the tag field `tagField`, returning
+`(tagOffset, tagByteWidth, tagSlice)` from the enum's byte image `bytes`, or
+`.none` when the layout does not determine them.
+
+Reference (`compiler/rustc_abi/src/lib.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_abi/src/lib.rs#L1950-L1954>
+
+> "    /// Enum-likes with more than one variant: each variant comes with
+>     /// a *discriminant* (usually the same as the variant index but the user can
+>     /// assign explicit discriminant values). That discriminant gets encoded
+>     /// as a *tag* on the machine."
+-/
+@[reducible]
+def multiVariantTagSlice?
+    (layouts : LayoutTable)
+    (l : TypeLayout)
+    (tagLayout : ScalarLayout)
+    (tagField : Nat)
+    (bytes : List AbstractByte) :
+    Option (Nat × Nat × List AbstractByte) :=
+  match l.fields, scalarLayoutTargetByteWidth layouts tagLayout with
+  | .arbitrary outerOffsets _, .some tagSz =>
+    match get? outerOffsets tagField with
+    | .none => .none
+    | .some tagOff =>
+      match sliceAbstractBytes bytes tagOff.bytes tagSz with
+      | .some tagSlice => .some (tagOff.bytes, tagSz, tagSlice)
+      | .none => .none
+  | _, _ => .none
+
+/--
+3-way validity of the byte image `bytes` (already of length `l.size.bytes`) of a
+`VariantsShape.multiple tagLayout tagField variantShapes` enum layout `l`:
+1. The tag bytes must satisfy `tagLayout` (`validateScalarLayoutBytes`): an
+   uninitialized tag byte, provenance in an integer tag, or a tag outside the
+   tag's `WrappingRange` is `.ub` under either tag encoding.
+2. When every variant is fieldless (`allVariantShapesFieldless`), the tag is the
+   discriminant. This dialect's `TypeLayout` records no per-variant
+   discriminant table, so a range-valid tag is `.valid` only when the
+   non-wrapping tag range holds exactly `length variantShapes` bit patterns
+   (then every in-range pattern is the discriminant of exactly one variant);
+   otherwise it fails closed `.unsupported`.
+3. Otherwise the tag encoding (direct or niche) and the payload field types of
+   the active variant are not recorded in `TypeLayout`, so a range-valid tag
+   fails closed `.unsupported` (never accepting unvalidated payload bytes).
+4. An undetermined tag location or width is `.unsupported`.
+
+Reference (The Rust Reference 1.98.0, "Behavior considered undefined"):
+<https://doc.rust-lang.org/1.98.0/reference/behavior-considered-undefined.html#r-undefined.validity.enum>
+
+> "An enum must have a valid discriminant, and all fields of the variant
+> indicated by that discriminant must be valid at their respective type."
+
+Justification: the discriminant of a fieldless enum is the whole value, so a
+valid discriminant is necessary and sufficient for validity. The tag
+`WrappingRange` captured from `rustc` bounds every valid tag bit pattern under
+both encodings (supplied compiler fact), so an out-of-range tag is never part of
+a valid value (point 1); distinct discriminants of `n` variants that all lie in
+a range of exactly `n` bit patterns occupy every pattern of it (point 2).
+-/
+def validateMultiVariantTagBytes
+    (mem : Memory)
+    (layouts : LayoutTable)
+    (l : TypeLayout)
+    (tagLayout : ScalarLayout)
+    (tagField : Nat)
+    (variantShapes : List FieldsShape)
+    (bytes : List AbstractByte) :
+    TypedValidity :=
+  match multiVariantTagSlice? layouts l tagLayout tagField bytes with
+  | .none => .unsupported
+  | .some (_, _, tagSlice) =>
+    match validateScalarLayoutBytes mem layouts tagLayout tagSlice with
+    | .ub => .ub
+    | .unsupported => .unsupported
+    | .valid =>
+      match allVariantShapesFieldless variantShapes, tagLayout with
+      | true, .initialized _ vr =>
+        match
+          Bool.and
+            (Nat.ble vr.start vr.end_)
+            (Nat.beq (Nat.add (Nat.sub vr.end_ vr.start) 1) (length variantShapes))
+        with
+        | true => .valid
+        | false => .unsupported
+      | _, _ => .unsupported
+
+/--
+Decoder of fieldless multi-variant enum byte images to
+`Value.aggregate varIdx .nil`. This dialect's `TypeLayout` records no
+per-variant discriminant table, so the variant index named by a tag bit pattern
+is undetermined and the decoder always fails closed with `.none` (callers report
+`.unsupported`).
+
+Reference (The Rust Reference 1.98.0, "Behavior considered undefined"):
+<https://doc.rust-lang.org/1.98.0/reference/behavior-considered-undefined.html#r-undefined.validity.enum>
+
+> "An enum must have a valid discriminant, and all fields of the variant
+> indicated by that discriminant must be valid at their respective type."
+-/
+def decodeFieldlessEnumBytes?
+    (_layouts : LayoutTable)
+    (_l : TypeLayout)
+    (_bytes : List AbstractByte) :
+    Option Value :=
+  .none
+
+/--
+Encoder of fieldless multi-variant enum values `Value.aggregate varIdx .nil` to
+byte images. This dialect's `TypeLayout` records no per-variant discriminant
+table, so the tag bit pattern of `varIdx` is undetermined and the encoder always
+fails closed with `.none` (callers report `.unsupported`).
+
+Reference (The Rust Reference 1.98.0, "Behavior considered undefined"):
+<https://doc.rust-lang.org/1.98.0/reference/behavior-considered-undefined.html#r-undefined.validity.enum>
+
+> "An enum must have a valid discriminant, and all fields of the variant
+> indicated by that discriminant must be valid at their respective type."
+-/
+def encodeFieldlessEnumValue?
+    (_layouts : LayoutTable)
+    (_l : TypeLayout)
+    (_v : Value) :
+    Option (List AbstractByte) :=
+  .none
+
+/--
+3-way validity of a `Value` `v` at a `VariantsShape.multiple` enum layout with
+variant shapes `variantShapes`:
+- when every variant is fieldless, `Value.aggregate varIdx .nil` is `.valid`
+  iff `varIdx < length variantShapes` (each variant index names a variant with a
+  valid discriminant); an out-of-range `varIdx` or a variant carrying field
+  values is `.ub`;
+- any other value shape, or any enum with a variant that has fields (whose
+  payload field types `TypeLayout` does not record), fails closed
+  `.unsupported`.
+
+Reference (The Rust Reference 1.98.0, "Behavior considered undefined"):
+<https://doc.rust-lang.org/1.98.0/reference/behavior-considered-undefined.html#r-undefined.validity.enum>
+
+> "An enum must have a valid discriminant, and all fields of the variant
+> indicated by that discriminant must be valid at their respective type."
+-/
+def validateMultiVariantValue
+    (variantShapes : List FieldsShape)
+    (v : Value) :
+    TypedValidity :=
+  match allVariantShapesFieldless variantShapes with
+  | false => .unsupported
+  | true =>
+    match v with
+    | .aggregate varIdx fields =>
+      match Nat.blt varIdx (length variantShapes), fields with
+      | false, _ => .ub
+      | true, _ :: _ => .ub
+      | true, .nil => .valid
+    | _ => .unsupported
+
+/--
 3-way layout-directed byte-slice validity checker for `layouts.entries[lIdx]`
 (used for ADTs, closures, and laid-out tuples/arrays in `typed_swap_nonoverlapping`).
 
@@ -14762,7 +14951,8 @@ def validateTypedBytesForLayoutIdx
             | true =>
               match l.variants with
               | .empty => .ub
-              | .multiple _ _ _ => .unsupported
+              | .multiple tagLayout tagField variantShapes =>
+                validateMultiVariantTagBytes mem layouts l tagLayout tagField variantShapes bytes
               | .single _ =>
                 match l.fields with
                 | .union _ => .valid
@@ -15406,7 +15596,7 @@ def validateValueAtLayoutIdx
         | false =>
           match l.variants with
           | .empty => .ub
-          | .multiple _ _ _ => .unsupported
+          | .multiple _ _ variantShapes => validateMultiVariantValue variantShapes v
           | .single expectedVar =>
             match l.fields with
             | .union _ => .valid

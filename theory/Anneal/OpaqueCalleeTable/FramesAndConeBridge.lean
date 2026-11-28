@@ -108,6 +108,19 @@ theorem evalCoreMemPtrIntrinsicCall?_frames {kind : RustIntrinsicKind} {s : Mach
     (MirLiftCore.evalCoreMemPtrIntrinsicCall?_calleeCtx_preserved kind s target bodyLocalDecls
       bodyLayouts argOps argVals locals' destination targetOpt h)
 
+/-- Every unlinked `core::ptr` raw-pointer access step (`evalUnlinkedPtrAccessCall?`) frames
+its state. -/
+theorem evalUnlinkedPtrAccessCall?_frames {s : MachineState}
+    {target : ResolvedCallTarget} {bodyLocalDecls : List LocalDecl} {bodyLayouts : LayoutTable}
+    {argOps : List Operand} {argVals : List Value} {locals' : List LocalSlot}
+    {destination : Place} {targetOpt : Option BasicBlockIdx} {n : MirStepNode}
+    (h : evalUnlinkedPtrAccessCall? s target bodyLocalDecls bodyLayouts argOps argVals
+      locals' destination targetOpt = some n) :
+    FramesStep s n :=
+  framesStep_of_ctx_fixed
+    (MirLiftCore.evalUnlinkedPtrAccessCall?_calleeCtx_preserved s target bodyLocalDecls
+      bodyLayouts argOps argVals locals' destination targetOpt h)
+
 /-- A diverging-call intrinsic step (`evalDivergingRustIntrinsic?`) that fires is a fault or
 `unsupported` (`PureMirExec.evalDivergingRustIntrinsic?_eq_none_or_fault`). -/
 theorem evalDivergingRustIntrinsic?_some_fault {s : MachineState}
@@ -634,6 +647,7 @@ theorem stepTerminatorWith_frames (prune : Bool) (resolve : CalleeResolver) (s :
         | exact hself
         | exact writeIntrinsicReturn_frames _ _ _ _ _
         | exact evalDirectRustIntrinsic?_frames ‹_›
+        | exact evalUnlinkedPtrAccessCall?_frames ‹_›
         | (dsimp only)
         | split)
     | none =>
@@ -644,6 +658,7 @@ theorem stepTerminatorWith_frames (prune : Bool) (resolve : CalleeResolver) (s :
         | exact hself
         | exact applyUnwindAction_frames ‹_›
         | exact evalDivergingRustIntrinsic?_frames ‹_›
+        | exact evalUnlinkedPtrAccessCall?_frames ‹_›
         | (dsimp only)
         | split)
   | tailCall func argOps =>
@@ -1918,6 +1933,20 @@ private theorem closedInvLookup_push {cone : List DefPath} {root : CapturedMir}
   | head => exact h_saved
   | tail _ hf => exact h_inv.2.2 f hf
 
+theorem nodeSuccsLookup_of_unlinked {cone : List DefPath} {root : CapturedMir}
+    {tbl : OpaqueCalleeTable} {s : MachineState} (h_inv : ClosedInvLookup cone root tbl s)
+    {target : ResolvedCallTarget} {bodyLocalDecls : List LocalDecl} {bodyLayouts : LayoutTable}
+    {argOps : List Operand} {argVals : List Value} {locals' : List LocalSlot}
+    {destination : Place} {targetOpt : Option BasicBlockIdx} {sn : MirStepNode}
+    (h_cm : evalUnlinkedPtrAccessCall? s target bodyLocalDecls bodyLayouts argOps argVals
+      locals' destination targetOpt = some sn) :
+    MirLiftCore.NodeSuccs (ClosedInvLookup cone root tbl) sn :=
+  nodeSuccs_closedInvLookup_of_ctx h_inv
+    (MirLiftCore.evalUnlinkedPtrAccessCall?_calleeCtx_preserved s target bodyLocalDecls bodyLayouts
+      argOps argVals locals' destination targetOpt h_cm)
+    (MirLiftCore.evalUnlinkedPtrAccessCall?_callerBodies s target bodyLocalDecls bodyLayouts
+      argOps argVals locals' destination targetOpt h_cm)
+
 theorem nodeSuccs_evalDirectRustIntrinsic?_lookup {cone : List DefPath}
     {root : CapturedMir} {tbl : OpaqueCalleeTable} {s : MachineState}
     (h_inv : ClosedInvLookup cone root tbl s) (currentBody : Option CapturedMir)
@@ -2047,6 +2076,7 @@ theorem nodeSuccs_evalTerminatorLookup {cone : List DefPath} {root : CapturedMir
               | exact nodeSuccs_closedInvLookup_of_ctx h_inv
                   (MirLiftCore.writeIntrinsicReturn_calleeCtx_preserved _ _ _ _ _)
                   (MirLiftCore.writeIntrinsicReturn_callerBodies _ _ _ _ _)
+              | exact nodeSuccsLookup_of_unlinked h_inv ‹_›
               | exact nodeSuccs_evalDirectRustIntrinsic?_lookup h_inv _ _ _ _ _ _ _ _ _ _ h_cl _
                   (by
                     repeat' (first
@@ -2054,6 +2084,7 @@ theorem nodeSuccs_evalTerminatorLookup {cone : List DefPath} {root : CapturedMir
                       | exact nodeSuccs_closedInvLookup_of_ctx h_inv
                           (MirLiftCore.writeIntrinsicReturn_calleeCtx_preserved _ _ _ _ _)
                           (MirLiftCore.writeIntrinsicReturn_callerBodies _ _ _ _ _)
+                      | exact nodeSuccsLookup_of_unlinked h_inv ‹_›
                       | split))
               | split)
     | none =>
@@ -2088,6 +2119,7 @@ theorem nodeSuccs_evalTerminatorLookup {cone : List DefPath} {root : CapturedMir
             repeat' (first
               | trivial
               | exact nodeSuccs_applyUnwindLookup h_inv _ _
+              | exact nodeSuccsLookup_of_unlinked h_inv ‹_›
               | exact nodeSuccs_evalDivergingRustIntrinsic? ‹_›
               | split)
   | tailCall func argOps =>
@@ -2422,6 +2454,21 @@ theorem nodeSuccs_closedInvLookupPoly_of_ctx {cone : List DefPath} {root : Captu
     congrArg MachineState.memory hs'
   exact closedInvLookupPoly_of_callerBodies h_inv (by rw [hm]) (by rw [hm]) (by rw [hm]) hb'
 
+theorem nodeSuccsLookupPoly_of_unlinked {cone : List DefPath} {root : CapturedMir}
+    {tbl : OpaqueCalleeTable} {ti : List TraitImplEntry} {s : MachineState}
+    (h_inv : ClosedInvLookupPoly cone root tbl ti s)
+    {target : ResolvedCallTarget} {bodyLocalDecls : List LocalDecl} {bodyLayouts : LayoutTable}
+    {argOps : List Operand} {argVals : List Value} {locals' : List LocalSlot}
+    {destination : Place} {targetOpt : Option BasicBlockIdx} {sn : MirStepNode}
+    (h_cm : evalUnlinkedPtrAccessCall? s target bodyLocalDecls bodyLayouts argOps argVals
+      locals' destination targetOpt = some sn) :
+    MirLiftCore.NodeSuccs (ClosedInvLookupPoly cone root tbl ti) sn :=
+  nodeSuccs_closedInvLookupPoly_of_ctx h_inv
+    (MirLiftCore.evalUnlinkedPtrAccessCall?_calleeCtx_preserved s target bodyLocalDecls bodyLayouts
+      argOps argVals locals' destination targetOpt h_cm)
+    (MirLiftCore.evalUnlinkedPtrAccessCall?_callerBodies s target bodyLocalDecls bodyLayouts
+      argOps argVals locals' destination targetOpt h_cm)
+
 theorem closedInvLookupPoly_return {cone : List DefPath} {root : CapturedMir}
     {tbl : OpaqueCalleeTable} {ti : List TraitImplEntry} {s : MachineState}
     {caller : SavedCallerFrame} {rest : List SavedCallerFrame} {retVal : Value}
@@ -2660,6 +2707,7 @@ theorem nodeSuccs_evalTerminatorLookupPoly {cone : List DefPath} {root : Capture
               | exact nodeSuccs_closedInvLookupPoly_of_ctx h_inv
                   (MirLiftCore.writeIntrinsicReturn_calleeCtx_preserved _ _ _ _ _)
                   (MirLiftCore.writeIntrinsicReturn_callerBodies _ _ _ _ _)
+              | exact nodeSuccsLookupPoly_of_unlinked h_inv ‹_›
               | exact nodeSuccs_evalDirectRustIntrinsic?_lookupPoly h_inv _ _ _ _ _ _ _ _ _ _ h_cl _
                   (by
                     repeat' (first
@@ -2667,6 +2715,7 @@ theorem nodeSuccs_evalTerminatorLookupPoly {cone : List DefPath} {root : Capture
                       | exact nodeSuccs_closedInvLookupPoly_of_ctx h_inv
                           (MirLiftCore.writeIntrinsicReturn_calleeCtx_preserved _ _ _ _ _)
                           (MirLiftCore.writeIntrinsicReturn_callerBodies _ _ _ _ _)
+                      | exact nodeSuccsLookupPoly_of_unlinked h_inv ‹_›
                       | split))
               | split)
     | none =>
@@ -2700,6 +2749,7 @@ theorem nodeSuccs_evalTerminatorLookupPoly {cone : List DefPath} {root : Capture
             repeat' (first
               | trivial
               | exact nodeSuccs_applyUnwindLookupPoly h_inv _ _
+              | exact nodeSuccsLookupPoly_of_unlinked h_inv ‹_›
               | exact nodeSuccs_evalDivergingRustIntrinsic? ‹_›
               | split)
   | tailCall func argOps =>

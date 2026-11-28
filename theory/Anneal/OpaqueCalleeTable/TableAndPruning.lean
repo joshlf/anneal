@@ -1750,9 +1750,16 @@ def stepTerminatorWith (prune : Bool) (resolve : CalleeResolver) (s : MachineSta
               with
               | .some stepNode => stepNode
               | .none =>
-                MirStepNode.extCall
-                  { defPath := target.defPath, typeArgs := target.typeArgs, args := argVals, memory := s.memory }
-                  (resumeExternalCall s locals' destination targetBb unwind)
+                match
+                  evalUnlinkedPtrAccessCall?
+                    s target bodyLocalDecls bodyLayouts argOps argVals locals' destination
+                    (.some targetBb)
+                with
+                | .some stepNode => stepNode
+                | .none =>
+                  MirStepNode.extCall
+                    { defPath := target.defPath, typeArgs := target.typeArgs, args := argVals, memory := s.memory }
+                    (resumeExternalCall s locals' destination targetBb unwind)
   -- Diverging call (`target == Option.none`, return type `!`):
   | .call func argOps destination .none unwind =>
     let bodyLocalDecls := bodyLocalDeclsOf currentBody
@@ -1837,9 +1844,15 @@ def stepTerminatorWith (prune : Bool) (resolve : CalleeResolver) (s : MachineSta
                   with
                   | .some stepNode => stepNode
                   | .none =>
-                    MirStepNode.extCall
-                      { defPath := target.defPath, typeArgs := target.typeArgs, args := argVals, memory := s.memory }
-                      (resumeExternalDivergingCall s locals' unwind)
+                    match
+                      evalUnlinkedPtrAccessCall?
+                        s target bodyLocalDecls bodyLayouts argOps argVals locals' destination .none
+                    with
+                    | .some stepNode => stepNode
+                    | .none =>
+                      MirStepNode.extCall
+                        { defPath := target.defPath, typeArgs := target.typeArgs, args := argVals, memory := s.memory }
+                        (resumeExternalDivergingCall s locals' unwind)
           | true =>
             match isGenericClosureArityMismatch s.memory.callees target.defPath target.typeArgs with
             | true => MirStepNode.unsupported

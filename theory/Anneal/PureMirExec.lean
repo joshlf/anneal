@@ -289,6 +289,8 @@ theorem evalWriteBytesCall_pushBaseStack_of_noCallWP
 def isCoreMemPtrIntrinsicKind : RustIntrinsicKind → Bool
   | .copy | .compareBytes | .rawEq | .typedSwapNonOverlapping
   | .ptrOffsetFrom | .ptrOffsetFromUnsigned | .ptrMask | .blackBox => true
+  | .volatileLoad | .unalignedVolatileLoad | .volatileStore | .unalignedVolatileStore
+  | .volatileCopyNonOverlappingMemory | .volatileCopyMemory | .volatileSetMemory => true
   | _ => false
 
 theorem writeIntrinsicReturnWithProtectors_isStmtNode
@@ -595,6 +597,14 @@ theorem decodePartialUninitValue_congr {m₁ m₂ : Memory} (h : MemBGFEq m₁ m
     simp only [bytesHaveRealProvenance_congr h, decodeThinPtrBytes_congr h,
       validateWideMetaBytes_congr h, decodeValueAtLayoutIdx_congr h, ih]
 
+theorem validateMultiVariantTagBytes_congr {m₁ m₂ : Memory} (h : MemBGFEq m₁ m₂)
+    (layouts : LayoutTable) (l : TypeLayout) (tagLayout : ScalarLayout) (tagField : Nat)
+    (variantShapes : List FieldsShape) (bs : List AbstractByte) :
+    validateMultiVariantTagBytes m₁ layouts l tagLayout tagField variantShapes bs =
+      validateMultiVariantTagBytes m₂ layouts l tagLayout tagField variantShapes bs := by
+  unfold validateMultiVariantTagBytes
+  simp only [validateScalarLayoutBytes_congr h]
+
 theorem validateTypedBytesForLayoutIdx_congr {m₁ m₂ : Memory} (h : MemBGFEq m₁ m₂)
     (layouts : LayoutTable) (fuel : Nat) (lIdx : LayoutIdx) (bs : List AbstractByte) :
     validateTypedBytesForLayoutIdx m₁ layouts fuel lIdx bs =
@@ -603,7 +613,7 @@ theorem validateTypedBytesForLayoutIdx_congr {m₁ m₂ : Memory} (h : MemBGFEq 
   | zero => rfl
   | succ fuel' ih =>
     unfold validateTypedBytesForLayoutIdx
-    simp only [validateScalarLayoutBytes_congr h, ih]
+    simp only [validateScalarLayoutBytes_congr h, validateMultiVariantTagBytes_congr h, ih]
 
 theorem validateTypedBytes_congr {m₁ m₂ : Memory} (h : MemBGFEq m₁ m₂)
     (localDecls : List LocalDecl) (layouts : LayoutTable)
@@ -2438,6 +2448,538 @@ private theorem evalBlackBoxCall_rel
       | valid => exact .write ms.memory locals' dummyVal h_P0
   · exact .fail .ub
 
+theorem rawAccessIntAddr?_congr {m₁ m₂ : Memory} (h : MemBGFEq m₁ m₂) (w : Nat) (v : Value) :
+    rawAccessIntAddr? m₁ w v = rawAccessIntAddr? m₂ w v := by
+  cases v with
+  | ptr p sz => unfold rawAccessIntAddr?; dsimp only; rw [isBackedPtr_congr h]
+  | _ => rfl
+
+theorem rawPtrIntAddrAccessStep?_congr {m₁ m₂ : Memory} (h : MemBGFEq m₁ m₂)
+    (h_exp : m₁.exposedAllocIds = m₂.exposedAllocIds) (isVolatile : Bool) (w : Nat) (v : Value) :
+    rawPtrIntAddrAccessStep? isVolatile m₁ w v = rawPtrIntAddrAccessStep? isVolatile m₂ w v := by
+  unfold rawPtrIntAddrAccessStep?
+  rw [rawAccessIntAddr?_congr h, h_exp]
+
+theorem decodeRawPtrLoadValue_congr {m₁ m₂ : Memory} (h : MemBGFEq m₁ m₂)
+    (localDecls : List LocalDecl) (layouts : LayoutTable) (ty : Ty) (bs : List AbstractByte) :
+    decodeRawPtrLoadValue m₁ localDecls layouts ty bs =
+      decodeRawPtrLoadValue m₂ localDecls layouts ty bs := by
+  unfold decodeRawPtrLoadValue
+  simp only [validateTypedBytes_congr h, decodePartialUninitValue_congr h,
+    encodeRawValueBytes_congr h]
+
+theorem encodeRawPtrStoreValue_congr {m₁ m₂ : Memory} (h : MemBGFEq m₁ m₂)
+    (localDecls : List LocalDecl) (layouts : LayoutTable) (ty : Ty) (n : Nat) (v : Value) :
+    encodeRawPtrStoreValue m₁ localDecls layouts ty n v =
+      encodeRawPtrStoreValue m₂ localDecls layouts ty n v := by
+  unfold encodeRawPtrStoreValue
+  simp only [validateScalarLayoutValue_congr h, validateBlackBoxValue_congr h,
+    encodeLeafForScalarLayout_congr h, encodeRawValueBytes_congr h]
+
+private theorem checkRawPtrAccessAligned_rel
+    (f : Memory → Memory) (ms : MachineState) (locals' : List LocalSlot)
+    (bodyLocalDecls : List LocalDecl) (bodyLayouts : LayoutTable)
+    (h_bgf0 : MemBGFEq (f ms.memory) ms.memory)
+    (h_exp : (f ms.memory).exposedAllocIds = ms.memory.exposedAllocIds)
+    (h_al : ∀ v a nz,
+      checkPtrArgAligned { ms with memory := f ms.memory } locals' bodyLocalDecls bodyLayouts v a nz =
+        checkPtrArgAligned ms locals' bodyLocalDecls bodyLayouts v a nz)
+    (v : Value) (a : Nat) (nz : Bool) :
+    checkRawPtrAccessAligned { ms with memory := f ms.memory } locals' bodyLocalDecls bodyLayouts v a nz =
+      checkRawPtrAccessAligned ms locals' bodyLocalDecls bodyLayouts v a nz := by
+  unfold checkRawPtrAccessAligned
+  dsimp only
+  rw [rawAccessIntAddr?_congr h_bgf0, h_exp, h_al]
+
+private theorem checkRawPtrAccessPairAligned_rel
+    (f : Memory → Memory) (ms : MachineState) (locals' : List LocalSlot)
+    (bodyLocalDecls : List LocalDecl) (bodyLayouts : LayoutTable)
+    (h_bgf0 : MemBGFEq (f ms.memory) ms.memory)
+    (h_exp : (f ms.memory).exposedAllocIds = ms.memory.exposedAllocIds)
+    (h_al : ∀ v a nz,
+      checkPtrArgAligned { ms with memory := f ms.memory } locals' bodyLocalDecls bodyLayouts v a nz =
+        checkPtrArgAligned ms locals' bodyLocalDecls bodyLayouts v a nz)
+    (v1 v2 : Value) (a : Nat) (nz : Bool) :
+    checkRawPtrAccessPairAligned { ms with memory := f ms.memory } locals' bodyLocalDecls bodyLayouts
+        v1 v2 a nz =
+      checkRawPtrAccessPairAligned ms locals' bodyLocalDecls bodyLayouts v1 v2 a nz := by
+  unfold checkRawPtrAccessPairAligned
+  rw [checkRawPtrAccessAligned_rel f ms locals' bodyLocalDecls bodyLayouts h_bgf0 h_exp h_al,
+    checkRawPtrAccessAligned_rel f ms locals' bodyLocalDecls bodyLayouts h_bgf0 h_exp h_al]
+
+private theorem readRawPtrEndpointBytes_rel
+    (f : Memory → Memory) (P : Memory → Prop) (E : ResolvedMemEndpoint → Prop) (ms : MachineState)
+    (locals' : List LocalSlot) (bodyLocalDecls : List LocalDecl) (bodyLayouts : LayoutTable)
+    (p : ProvenancePtr) (n : Nat)
+    (h_P0 : P ms.memory)
+    (h_bgf : ∀ m, P m → MemBGFEq (f m) m)
+    (h_ep : ∀ m l p, P m →
+      resolveLiveMemEndpoint { ms with memory := f m } l bodyLocalDecls bodyLayouts p =
+        resolveLiveMemEndpoint { ms with memory := m } l bodyLocalDecls bodyLayouts p ∧
+      ∀ ep, resolveLiveMemEndpoint { ms with memory := m } l bodyLocalDecls bodyLayouts p = .ok ep → E ep)
+    (h_ebr : ∀ m ep n, P m → E ep →
+      endpointBorrowsAfterRead (f m) ep n = endpointBorrowsAfterRead m ep n ∧
+      ∀ b, endpointBorrowsAfterRead m ep n = .some b →
+        P { m with borrows := b } ∧ { f m with borrows := b } = f { m with borrows := b }) :
+    readRawPtrEndpointBytes { ms with memory := f ms.memory } locals' bodyLocalDecls bodyLayouts p n =
+      readRawPtrEndpointBytes ms locals' bodyLocalDecls bodyLayouts p n ∧
+    ∀ b bs, readRawPtrEndpointBytes ms locals' bodyLocalDecls bodyLayouts p n = .ok (b, bs) →
+      P { ms.memory with borrows := b } ∧
+        { f ms.memory with borrows := b } = f { ms.memory with borrows := b } := by
+  have h_bgf0 := h_bgf ms.memory h_P0
+  have hres : resolveLiveMemEndpoint { ms with memory := f ms.memory } locals' bodyLocalDecls bodyLayouts p =
+      resolveLiveMemEndpoint ms locals' bodyLocalDecls bodyLayouts p := (h_ep ms.memory locals' p h_P0).1
+  have hE : ∀ ep, resolveLiveMemEndpoint ms locals' bodyLocalDecls bodyLayouts p = .ok ep → E ep :=
+    (h_ep ms.memory locals' p h_P0).2
+  unfold readRawPtrEndpointBytes
+  rw [hres]
+  cases hr : resolveLiveMemEndpoint ms locals' bodyLocalDecls bodyLayouts p with
+  | ub => exact ⟨rfl, fun _ _ h => nomatch h⟩
+  | unsupported => exact ⟨rfl, fun _ _ h => nomatch h⟩
+  | ok ep =>
+    obtain ⟨hb_eq, hb_P⟩ := h_ebr ms.memory ep n h_P0 (hE ep hr)
+    dsimp only
+    rw [hb_eq, readRootAbstractBytes_congr h_bgf0]
+    refine ⟨rfl, fun b bs hok => ?_⟩
+    revert hok
+    cases endpointAccessCheck ep n with
+    | ub => intro h; nomatch h
+    | unsupported => intro h; nomatch h
+    | ok u =>
+      cases u
+      dsimp only
+      cases hb : endpointBorrowsAfterRead ms.memory ep n with
+      | none => intro h; nomatch h
+      | some b₁ =>
+        dsimp only
+        cases readRootAbstractBytes ms.memory ep with
+        | none => intro h; nomatch h
+        | some rb =>
+          dsimp only
+          cases sliceAbstractBytes rb ep.effOff n with
+          | none => intro h; nomatch h
+          | some sl =>
+            intro h
+            injection h with h
+            injection h with h1 _
+            subst h1
+            exact hb_P b₁ hb
+
+private theorem writeRawPtrEndpointBytes_rel
+    (f : Memory → Memory) (P : Memory → Prop) (E : ResolvedMemEndpoint → Prop) (ms : MachineState)
+    (locals' : List LocalSlot) (bodyLocalDecls : List LocalDecl) (bodyLayouts : LayoutTable)
+    (p : ProvenancePtr) (bs : List AbstractByte)
+    (h_P0 : P ms.memory)
+    (h_bgf : ∀ m, P m → MemBGFEq (f m) m)
+    (h_ep : ∀ m l p, P m →
+      resolveLiveMemEndpoint { ms with memory := f m } l bodyLocalDecls bodyLayouts p =
+        resolveLiveMemEndpoint { ms with memory := m } l bodyLocalDecls bodyLayouts p ∧
+      ∀ ep, resolveLiveMemEndpoint { ms with memory := m } l bodyLocalDecls bodyLayouts p = .ok ep → E ep)
+    (h_ebw : ∀ m ep n, P m → E ep →
+      endpointBorrowsAfterWrite (f m) ep n = endpointBorrowsAfterWrite m ep n ∧
+      ∀ b, endpointBorrowsAfterWrite m ep n = .some b →
+        P { m with borrows := b } ∧ { f m with borrows := b } = f { m with borrows := b })
+    (h_commit : ∀ m l ep bs, P m → E ep →
+      commitRootAbstractBytes (f m) l ep bs =
+        (match commitRootAbstractBytes m l ep bs with
+         | .ok (l', m') => .ok (l', f m')
+         | .ub => .ub
+         | .unsupported => .unsupported) ∧
+      ∀ l' m', commitRootAbstractBytes m l ep bs = .ok (l', m') → P m') :
+    writeRawPtrEndpointBytes { ms with memory := f ms.memory } locals' bodyLocalDecls bodyLayouts p bs =
+      (match writeRawPtrEndpointBytes ms locals' bodyLocalDecls bodyLayouts p bs with
+       | .ok (l', m') => .ok (l', f m')
+       | .ub => .ub
+       | .unsupported => .unsupported) ∧
+    ∀ l' m', writeRawPtrEndpointBytes ms locals' bodyLocalDecls bodyLayouts p bs = .ok (l', m') →
+      P m' := by
+  have hres : resolveLiveMemEndpoint { ms with memory := f ms.memory } locals' bodyLocalDecls bodyLayouts p =
+      resolveLiveMemEndpoint ms locals' bodyLocalDecls bodyLayouts p := (h_ep ms.memory locals' p h_P0).1
+  have hE : ∀ ep, resolveLiveMemEndpoint ms locals' bodyLocalDecls bodyLayouts p = .ok ep → E ep :=
+    (h_ep ms.memory locals' p h_P0).2
+  unfold writeRawPtrEndpointBytes
+  rw [hres]
+  cases hr : resolveLiveMemEndpoint ms locals' bodyLocalDecls bodyLayouts p with
+  | ub => exact ⟨rfl, fun _ _ h => nomatch h⟩
+  | unsupported => exact ⟨rfl, fun _ _ h => nomatch h⟩
+  | ok ep =>
+    have hEp := hE ep hr
+    obtain ⟨hb_eq, hb_P⟩ := h_ebw ms.memory ep (length bs) h_P0 hEp
+    dsimp only
+    cases endpointAccessCheck ep (length bs) with
+    | ub => exact ⟨rfl, fun _ _ h => nomatch h⟩
+    | unsupported => exact ⟨rfl, fun _ _ h => nomatch h⟩
+    | ok u =>
+      cases u
+      dsimp only
+      cases rawPtrEndpointWritable ep with
+      | false => exact ⟨rfl, fun _ _ h => nomatch h⟩
+      | true =>
+        dsimp only
+        rw [hb_eq]
+        cases hb : endpointBorrowsAfterWrite ms.memory ep (length bs) with
+        | none => exact ⟨rfl, fun _ _ h => nomatch h⟩
+        | some b₁ =>
+          obtain ⟨hPb, hfb⟩ := hb_P b₁ hb
+          dsimp only
+          rw [hfb, readRootAbstractBytes_congr (h_bgf _ hPb)]
+          cases readRootAbstractBytes { ms.memory with borrows := b₁ } ep with
+          | none => exact ⟨rfl, fun _ _ h => nomatch h⟩
+          | some rb =>
+            dsimp only
+            cases writeAbstractBytesAt rb ep.effOff bs with
+            | none => exact ⟨rfl, fun _ _ h => nomatch h⟩
+            | some patched =>
+              dsimp only
+              exact h_commit _ locals' ep patched hPb hEp
+
+private theorem volatileCopyDisjointCheck_rel
+    (f : Memory → Memory) (P : Memory → Prop) (E : ResolvedMemEndpoint → Prop) (ms : MachineState)
+    (locals' : List LocalSlot) (bodyLocalDecls : List LocalDecl) (bodyLayouts : LayoutTable)
+    (h_P0 : P ms.memory)
+    (h_ep : ∀ m l p, P m →
+      resolveLiveMemEndpoint { ms with memory := f m } l bodyLocalDecls bodyLayouts p =
+        resolveLiveMemEndpoint { ms with memory := m } l bodyLocalDecls bodyLayouts p ∧
+      ∀ ep, resolveLiveMemEndpoint { ms with memory := m } l bodyLocalDecls bodyLayouts p = .ok ep → E ep)
+    (nonOverlapping : Bool) (dp sp : ProvenancePtr) (bc : Nat) :
+    volatileCopyDisjointCheck nonOverlapping { ms with memory := f ms.memory } locals'
+        bodyLocalDecls bodyLayouts dp sp bc =
+      volatileCopyDisjointCheck nonOverlapping ms locals' bodyLocalDecls bodyLayouts dp sp bc := by
+  have hres : ∀ p, resolveLiveMemEndpoint { ms with memory := f ms.memory } locals' bodyLocalDecls bodyLayouts p =
+      resolveLiveMemEndpoint ms locals' bodyLocalDecls bodyLayouts p :=
+    fun p => (h_ep ms.memory locals' p h_P0).1
+  unfold volatileCopyDisjointCheck
+  rw [hres, hres]
+
+private theorem coreMemPtrStepRel_ofNullStep
+    {f : Memory → Memory} {P : Memory → Prop} {ms : MachineState}
+    {ld : List LocalDecl} {ly : LayoutTable} {dest : Place} {tOpt : Option BasicBlockIdx}
+    {iv iz isn : Bool} {n : MirStepNode}
+    (h : rawPtrNullAccessStep? iv iz isn = some n) :
+    CoreMemPtrStepRel f P ms ld ly dest tOpt n n := by
+  unfold rawPtrNullAccessStep? at h
+  cases isn <;> cases iv <;> cases iz <;> simp only [reduceCtorEq, Option.some.injEq] at h <;>
+    subst h <;> first | exact .fail _ | exact .unsupported
+
+private theorem coreMemPtrStepRel_ofIntAddrStep
+    {f : Memory → Memory} {P : Memory → Prop} {ms : MachineState}
+    {ld : List LocalDecl} {ly : LayoutTable} {dest : Place} {tOpt : Option BasicBlockIdx}
+    {iv : Bool} {m : Memory} {w : Nat} {v : Value} {n : MirStepNode}
+    (h : rawPtrIntAddrAccessStep? iv m w v = some n) :
+    CoreMemPtrStepRel f P ms ld ly dest tOpt n n := by
+  unfold rawPtrIntAddrAccessStep? at h
+  revert h
+  cases rawAccessIntAddr? m w v with
+  | none => intro h; nomatch h
+  | some _ =>
+    dsimp only
+    cases iv with
+    | true => intro h; injection h with h; subst h; exact .unsupported
+    | false =>
+      dsimp only
+      cases m.exposedAllocIds with
+      | nil => intro h; injection h with h; subst h; exact .fail _
+      | cons _ _ => intro h; injection h with h; subst h; exact .unsupported
+
+private theorem evalRawPtrLoadCall_rel
+    (isVolatile requiresAlign : Bool)
+    (f : Memory → Memory) (P : Memory → Prop) (E : ResolvedMemEndpoint → Prop) (ms : MachineState)
+    (target : ResolvedCallTarget) (bodyLocalDecls : List LocalDecl) (bodyLayouts : LayoutTable)
+    (argOps : List Operand) (argVals : List Value) (locals' : List LocalSlot)
+    (destination : Place) (targetOpt : Option BasicBlockIdx)
+    (h_P0 : P ms.memory)
+    (h_bgf : ∀ m, P m → MemBGFEq (f m) m)
+    (h_exp : (f ms.memory).exposedAllocIds = ms.memory.exposedAllocIds)
+    (h_al : ∀ v a nz,
+      checkPtrArgAligned { ms with memory := f ms.memory } locals' bodyLocalDecls bodyLayouts v a nz =
+        checkPtrArgAligned ms locals' bodyLocalDecls bodyLayouts v a nz)
+    (h_ep : ∀ m l p, P m →
+      resolveLiveMemEndpoint { ms with memory := f m } l bodyLocalDecls bodyLayouts p =
+        resolveLiveMemEndpoint { ms with memory := m } l bodyLocalDecls bodyLayouts p ∧
+      ∀ ep, resolveLiveMemEndpoint { ms with memory := m } l bodyLocalDecls bodyLayouts p = .ok ep → E ep)
+    (h_ebr : ∀ m ep n, P m → E ep →
+      endpointBorrowsAfterRead (f m) ep n = endpointBorrowsAfterRead m ep n ∧
+      ∀ b, endpointBorrowsAfterRead m ep n = .some b →
+        P { m with borrows := b } ∧ { f m with borrows := b } = f { m with borrows := b }) :
+    CoreMemPtrStepRel f P ms bodyLocalDecls bodyLayouts destination targetOpt
+      (evalRawPtrLoadCall isVolatile requiresAlign { ms with memory := f ms.memory } target
+        bodyLocalDecls bodyLayouts argOps argVals locals' destination targetOpt)
+      (evalRawPtrLoadCall isVolatile requiresAlign ms target
+        bodyLocalDecls bodyLayouts argOps argVals locals' destination targetOpt) := by
+  have h_bgf0 := h_bgf ms.memory h_P0
+  have h_rd := fun p n =>
+    readRawPtrEndpointBytes_rel f P E ms locals' bodyLocalDecls bodyLayouts p n h_P0 h_bgf h_ep h_ebr
+  have h_rd1 : ∀ p n,
+      readRawPtrEndpointBytes { ms with memory := f ms.memory } locals' bodyLocalDecls bodyLayouts p n =
+        readRawPtrEndpointBytes ms locals' bodyLocalDecls bodyLayouts p n := fun p n => (h_rd p n).1
+  have cl_read : ∀ p n b sl l rv,
+      readRawPtrEndpointBytes ms locals' bodyLocalDecls bodyLayouts p n = .ok (b, sl) →
+      CoreMemPtrStepRel f P ms bodyLocalDecls bodyLayouts destination targetOpt
+        (writeIntrinsicReturnWithProtectors { ms with memory := { f ms.memory with borrows := b } }
+          bodyLocalDecls bodyLayouts l destination targetOpt rv)
+        (writeIntrinsicReturnWithProtectors { ms with memory := { ms.memory with borrows := b } }
+          bodyLocalDecls bodyLayouts l destination targetOpt rv) := by
+    intro p n b sl l rv h
+    obtain ⟨hPb, hfb⟩ := (h_rd p n).2 b sl h
+    rw [hfb]
+    exact .write _ l rv hPb
+  unfold evalRawPtrLoadCall
+  dsimp only
+  simp only [isNullThinPtr_congr h_bgf0,
+    checkRawPtrAccessAligned_rel f ms locals' bodyLocalDecls bodyLayouts h_bgf0 h_exp h_al,
+    rawPtrIntAddrAccessStep?_congr h_bgf0 h_exp, decodeRawPtrLoadValue_congr h_bgf0, h_rd1]
+  repeat' (first
+    | exact .fail _
+    | exact .unsupported
+    | exact coreMemPtrStepRel_missingPointee
+    | exact .write ms.memory locals' _ h_P0
+    | exact coreMemPtrStepRel_ofNullStep (by assumption)
+    | exact coreMemPtrStepRel_ofIntAddrStep (by assumption)
+    | exact cl_read _ _ _ _ _ _ (by assumption)
+    | (split <;> (try (rename_i heq; simp only [heq]))))
+
+private theorem evalRawPtrStoreCall_rel
+    (isVolatile requiresAlign : Bool)
+    (f : Memory → Memory) (P : Memory → Prop) (E : ResolvedMemEndpoint → Prop) (ms : MachineState)
+    (target : ResolvedCallTarget) (bodyLocalDecls : List LocalDecl) (bodyLayouts : LayoutTable)
+    (argOps : List Operand) (argVals : List Value) (locals' : List LocalSlot)
+    (destination : Place) (targetOpt : Option BasicBlockIdx)
+    (h_P0 : P ms.memory)
+    (h_bgf : ∀ m, P m → MemBGFEq (f m) m)
+    (h_exp : (f ms.memory).exposedAllocIds = ms.memory.exposedAllocIds)
+    (h_al : ∀ v a nz,
+      checkPtrArgAligned { ms with memory := f ms.memory } locals' bodyLocalDecls bodyLayouts v a nz =
+        checkPtrArgAligned ms locals' bodyLocalDecls bodyLayouts v a nz)
+    (h_ep : ∀ m l p, P m →
+      resolveLiveMemEndpoint { ms with memory := f m } l bodyLocalDecls bodyLayouts p =
+        resolveLiveMemEndpoint { ms with memory := m } l bodyLocalDecls bodyLayouts p ∧
+      ∀ ep, resolveLiveMemEndpoint { ms with memory := m } l bodyLocalDecls bodyLayouts p = .ok ep → E ep)
+    (h_ebw : ∀ m ep n, P m → E ep →
+      endpointBorrowsAfterWrite (f m) ep n = endpointBorrowsAfterWrite m ep n ∧
+      ∀ b, endpointBorrowsAfterWrite m ep n = .some b →
+        P { m with borrows := b } ∧ { f m with borrows := b } = f { m with borrows := b })
+    (h_commit : ∀ m l ep bs, P m → E ep →
+      commitRootAbstractBytes (f m) l ep bs =
+        (match commitRootAbstractBytes m l ep bs with
+         | .ok (l', m') => .ok (l', f m')
+         | .ub => .ub
+         | .unsupported => .unsupported) ∧
+      ∀ l' m', commitRootAbstractBytes m l ep bs = .ok (l', m') → P m') :
+    CoreMemPtrStepRel f P ms bodyLocalDecls bodyLayouts destination targetOpt
+      (evalRawPtrStoreCall isVolatile requiresAlign { ms with memory := f ms.memory } target
+        bodyLocalDecls bodyLayouts argOps argVals locals' destination targetOpt)
+      (evalRawPtrStoreCall isVolatile requiresAlign ms target
+        bodyLocalDecls bodyLayouts argOps argVals locals' destination targetOpt) := by
+  have h_bgf0 := h_bgf ms.memory h_P0
+  have h_wr := fun p bs =>
+    writeRawPtrEndpointBytes_rel f P E ms locals' bodyLocalDecls bodyLayouts p bs h_P0 h_bgf h_ep
+      h_ebw h_commit
+  have h_wr1 : ∀ p bs,
+      writeRawPtrEndpointBytes { ms with memory := f ms.memory } locals' bodyLocalDecls bodyLayouts p bs =
+        (match writeRawPtrEndpointBytes ms locals' bodyLocalDecls bodyLayouts p bs with
+         | .ok (l', m') => .ok (l', f m')
+         | .ub => .ub
+         | .unsupported => .unsupported) := fun p bs => (h_wr p bs).1
+  have cl_write : ∀ p bs l m rv,
+      writeRawPtrEndpointBytes ms locals' bodyLocalDecls bodyLayouts p bs = .ok (l, m) →
+      CoreMemPtrStepRel f P ms bodyLocalDecls bodyLayouts destination targetOpt
+        (writeIntrinsicReturnWithProtectors { ms with memory := f m }
+          bodyLocalDecls bodyLayouts l destination targetOpt rv)
+        (writeIntrinsicReturnWithProtectors { ms with memory := m }
+          bodyLocalDecls bodyLayouts l destination targetOpt rv) := by
+    intro p bs l m rv h
+    exact .write m l rv ((h_wr p bs).2 l m h)
+  have cl_write' : ∀ p bs l₁ m₁ l m rv,
+      writeRawPtrEndpointBytes ms locals' bodyLocalDecls bodyLayouts p bs = .ok (l, m) →
+      (match writeRawPtrEndpointBytes ms locals' bodyLocalDecls bodyLayouts p bs with
+       | .ok (l', m') => MemOpRes.ok (l', f m')
+       | .ub => .ub
+       | .unsupported => .unsupported) = .ok (l₁, m₁) →
+      CoreMemPtrStepRel f P ms bodyLocalDecls bodyLayouts destination targetOpt
+        (writeIntrinsicReturnWithProtectors { ms with memory := m₁ }
+          bodyLocalDecls bodyLayouts l₁ destination targetOpt rv)
+        (writeIntrinsicReturnWithProtectors { ms with memory := m }
+          bodyLocalDecls bodyLayouts l destination targetOpt rv) := by
+    intro p bs l₁ m₁ l m rv h h'
+    rw [h] at h'
+    injection h' with h'
+    injection h' with hl hm
+    subst hl; subst hm
+    exact .write m l rv ((h_wr p bs).2 l m h)
+  unfold evalRawPtrStoreCall
+  dsimp only
+  simp only [isNullThinPtr_congr h_bgf0,
+    checkRawPtrAccessAligned_rel f ms locals' bodyLocalDecls bodyLayouts h_bgf0 h_exp h_al,
+    rawPtrIntAddrAccessStep?_congr h_bgf0 h_exp, encodeRawPtrStoreValue_congr h_bgf0, h_wr1]
+  repeat' (first
+    | exact .fail _
+    | exact .unsupported
+    | (exfalso; simp_all only [reduceCtorEq]; done)
+    | exact coreMemPtrStepRel_missingPointee
+    | exact .write ms.memory locals' _ h_P0
+    | exact coreMemPtrStepRel_ofNullStep (by assumption)
+    | exact coreMemPtrStepRel_ofIntAddrStep (by assumption)
+    | exact cl_write _ _ _ _ _ (by assumption)
+    | exact cl_write' _ _ _ _ _ _ _ (by assumption) (by assumption)
+    | (split <;> (try (rename_i heq; simp only [heq]))))
+
+private theorem evalVolatileCopyCall_rel
+    (nonOverlapping : Bool)
+    (f : Memory → Memory) (P : Memory → Prop) (E : ResolvedMemEndpoint → Prop) (ms : MachineState)
+    (target : ResolvedCallTarget) (bodyLocalDecls : List LocalDecl) (bodyLayouts : LayoutTable)
+    (argOps : List Operand) (argVals : List Value) (locals' : List LocalSlot)
+    (destination : Place) (targetOpt : Option BasicBlockIdx)
+    (h_P0 : P ms.memory)
+    (h_bgf : ∀ m, P m → MemBGFEq (f m) m)
+    (h_exp : (f ms.memory).exposedAllocIds = ms.memory.exposedAllocIds)
+    (h_al : ∀ v a nz,
+      checkPtrArgAligned { ms with memory := f ms.memory } locals' bodyLocalDecls bodyLayouts v a nz =
+        checkPtrArgAligned ms locals' bodyLocalDecls bodyLayouts v a nz)
+    (h_ep : ∀ m l p, P m →
+      resolveLiveMemEndpoint { ms with memory := f m } l bodyLocalDecls bodyLayouts p =
+        resolveLiveMemEndpoint { ms with memory := m } l bodyLocalDecls bodyLayouts p ∧
+      ∀ ep, resolveLiveMemEndpoint { ms with memory := m } l bodyLocalDecls bodyLayouts p = .ok ep → E ep)
+    (h_copy : ∀ sp dp bc,
+      evalCopyMemory { ms with memory := f ms.memory } locals' bodyLocalDecls bodyLayouts sp dp bc =
+        (match evalCopyMemory ms locals' bodyLocalDecls bodyLayouts sp dp bc with
+         | .ok (l', m') => .ok (l', f m')
+         | .ub => .ub
+         | .unsupported => .unsupported) ∧
+      ∀ l' m', evalCopyMemory ms locals' bodyLocalDecls bodyLayouts sp dp bc = .ok (l', m') → P m') :
+    CoreMemPtrStepRel f P ms bodyLocalDecls bodyLayouts destination targetOpt
+      (evalVolatileCopyCall nonOverlapping { ms with memory := f ms.memory } target
+        bodyLocalDecls bodyLayouts argOps argVals locals' destination targetOpt)
+      (evalVolatileCopyCall nonOverlapping ms target
+        bodyLocalDecls bodyLayouts argOps argVals locals' destination targetOpt) := by
+  have h_bgf0 := h_bgf ms.memory h_P0
+  have h_cp1 : ∀ sp dp bc,
+      evalCopyMemory { ms with memory := f ms.memory } locals' bodyLocalDecls bodyLayouts sp dp bc =
+        (match evalCopyMemory ms locals' bodyLocalDecls bodyLayouts sp dp bc with
+         | .ok (l', m') => .ok (l', f m')
+         | .ub => .ub
+         | .unsupported => .unsupported) := fun sp dp bc => (h_copy sp dp bc).1
+  have cl_copy : ∀ sp dp bc l m rv,
+      evalCopyMemory ms locals' bodyLocalDecls bodyLayouts sp dp bc = .ok (l, m) →
+      CoreMemPtrStepRel f P ms bodyLocalDecls bodyLayouts destination targetOpt
+        (writeIntrinsicReturnWithProtectors { ms with memory := f m }
+          bodyLocalDecls bodyLayouts l destination targetOpt rv)
+        (writeIntrinsicReturnWithProtectors { ms with memory := m }
+          bodyLocalDecls bodyLayouts l destination targetOpt rv) := by
+    intro sp dp bc l m rv h
+    exact .write m l rv ((h_copy sp dp bc).2 l m h)
+  have cl_copy' : ∀ sp dp bc l₁ m₁ l m rv,
+      evalCopyMemory ms locals' bodyLocalDecls bodyLayouts sp dp bc = .ok (l, m) →
+      (match evalCopyMemory ms locals' bodyLocalDecls bodyLayouts sp dp bc with
+       | .ok (l', m') => MemOpRes.ok (l', f m')
+       | .ub => .ub
+       | .unsupported => .unsupported) = .ok (l₁, m₁) →
+      CoreMemPtrStepRel f P ms bodyLocalDecls bodyLayouts destination targetOpt
+        (writeIntrinsicReturnWithProtectors { ms with memory := m₁ }
+          bodyLocalDecls bodyLayouts l₁ destination targetOpt rv)
+        (writeIntrinsicReturnWithProtectors { ms with memory := m }
+          bodyLocalDecls bodyLayouts l destination targetOpt rv) := by
+    intro sp dp bc l₁ m₁ l m rv h h'
+    rw [h] at h'
+    injection h' with h'
+    injection h' with hl hm
+    subst hl; subst hm
+    exact .write m l rv ((h_copy sp dp bc).2 l m h)
+  unfold evalVolatileCopyCall
+  dsimp only
+  simp only [isNullThinPtr_congr h_bgf0, decodeUsizeArg?_congr h_bgf0, rawAccessIntAddr?_congr h_bgf0,
+    checkRawPtrAccessPairAligned_rel f ms locals' bodyLocalDecls bodyLayouts h_bgf0 h_exp h_al,
+    volatileCopyDisjointCheck_rel f P E ms locals' bodyLocalDecls bodyLayouts h_P0 h_ep, h_cp1]
+  repeat' (first
+    | exact .fail _
+    | exact .unsupported
+    | (exfalso; simp_all only [reduceCtorEq]; done)
+    | exact coreMemPtrStepRel_missingPointee
+    | exact .write ms.memory locals' _ h_P0
+    | exact cl_copy _ _ _ _ _ _ (by assumption)
+    | exact cl_copy' _ _ _ _ _ _ _ _ (by assumption) (by assumption)
+    | (split <;> (try (rename_i heq; simp only [heq]))))
+
+private theorem evalVolatileSetMemoryCall_rel
+    (f : Memory → Memory) (P : Memory → Prop) (E : ResolvedMemEndpoint → Prop) (ms : MachineState)
+    (target : ResolvedCallTarget) (bodyLocalDecls : List LocalDecl) (bodyLayouts : LayoutTable)
+    (argOps : List Operand) (argVals : List Value) (locals' : List LocalSlot)
+    (destination : Place) (targetOpt : Option BasicBlockIdx)
+    (h_P0 : P ms.memory)
+    (h_bgf : ∀ m, P m → MemBGFEq (f m) m)
+    (h_exp : (f ms.memory).exposedAllocIds = ms.memory.exposedAllocIds)
+    (h_al : ∀ v a nz,
+      checkPtrArgAligned { ms with memory := f ms.memory } locals' bodyLocalDecls bodyLayouts v a nz =
+        checkPtrArgAligned ms locals' bodyLocalDecls bodyLayouts v a nz)
+    (h_ep : ∀ m l p, P m →
+      resolveLiveMemEndpoint { ms with memory := f m } l bodyLocalDecls bodyLayouts p =
+        resolveLiveMemEndpoint { ms with memory := m } l bodyLocalDecls bodyLayouts p ∧
+      ∀ ep, resolveLiveMemEndpoint { ms with memory := m } l bodyLocalDecls bodyLayouts p = .ok ep → E ep)
+    (h_ebw : ∀ m ep n, P m → E ep →
+      endpointBorrowsAfterWrite (f m) ep n = endpointBorrowsAfterWrite m ep n ∧
+      ∀ b, endpointBorrowsAfterWrite m ep n = .some b →
+        P { m with borrows := b } ∧ { f m with borrows := b } = f { m with borrows := b })
+    (h_commit : ∀ m l ep bs, P m → E ep →
+      commitRootAbstractBytes (f m) l ep bs =
+        (match commitRootAbstractBytes m l ep bs with
+         | .ok (l', m') => .ok (l', f m')
+         | .ub => .ub
+         | .unsupported => .unsupported) ∧
+      ∀ l' m', commitRootAbstractBytes m l ep bs = .ok (l', m') → P m') :
+    CoreMemPtrStepRel f P ms bodyLocalDecls bodyLayouts destination targetOpt
+      (evalVolatileSetMemoryCall { ms with memory := f ms.memory } target
+        bodyLocalDecls bodyLayouts argOps argVals locals' destination targetOpt)
+      (evalVolatileSetMemoryCall ms target
+        bodyLocalDecls bodyLayouts argOps argVals locals' destination targetOpt) := by
+  have h_bgf0 := h_bgf ms.memory h_P0
+  have h_wr := fun p bs =>
+    writeRawPtrEndpointBytes_rel f P E ms locals' bodyLocalDecls bodyLayouts p bs h_P0 h_bgf h_ep
+      h_ebw h_commit
+  have h_wr1 : ∀ p bs,
+      writeRawPtrEndpointBytes { ms with memory := f ms.memory } locals' bodyLocalDecls bodyLayouts p bs =
+        (match writeRawPtrEndpointBytes ms locals' bodyLocalDecls bodyLayouts p bs with
+         | .ok (l', m') => .ok (l', f m')
+         | .ub => .ub
+         | .unsupported => .unsupported) := fun p bs => (h_wr p bs).1
+  have cl_write : ∀ p bs l m rv,
+      writeRawPtrEndpointBytes ms locals' bodyLocalDecls bodyLayouts p bs = .ok (l, m) →
+      CoreMemPtrStepRel f P ms bodyLocalDecls bodyLayouts destination targetOpt
+        (writeIntrinsicReturnWithProtectors { ms with memory := f m }
+          bodyLocalDecls bodyLayouts l destination targetOpt rv)
+        (writeIntrinsicReturnWithProtectors { ms with memory := m }
+          bodyLocalDecls bodyLayouts l destination targetOpt rv) := by
+    intro p bs l m rv h
+    exact .write m l rv ((h_wr p bs).2 l m h)
+  have cl_write' : ∀ p bs l₁ m₁ l m rv,
+      writeRawPtrEndpointBytes ms locals' bodyLocalDecls bodyLayouts p bs = .ok (l, m) →
+      (match writeRawPtrEndpointBytes ms locals' bodyLocalDecls bodyLayouts p bs with
+       | .ok (l', m') => MemOpRes.ok (l', f m')
+       | .ub => .ub
+       | .unsupported => .unsupported) = .ok (l₁, m₁) →
+      CoreMemPtrStepRel f P ms bodyLocalDecls bodyLayouts destination targetOpt
+        (writeIntrinsicReturnWithProtectors { ms with memory := m₁ }
+          bodyLocalDecls bodyLayouts l₁ destination targetOpt rv)
+        (writeIntrinsicReturnWithProtectors { ms with memory := m }
+          bodyLocalDecls bodyLayouts l destination targetOpt rv) := by
+    intro p bs l₁ m₁ l m rv h h'
+    rw [h] at h'
+    injection h' with h'
+    injection h' with hl hm
+    subst hl; subst hm
+    exact .write m l rv ((h_wr p bs).2 l m h)
+  unfold evalVolatileSetMemoryCall
+  dsimp only
+  simp only [isNullThinPtr_congr h_bgf0, decodeUsizeArg?_congr h_bgf0, rawAccessIntAddr?_congr h_bgf0,
+    checkRawPtrAccessAligned_rel f ms locals' bodyLocalDecls bodyLayouts h_bgf0 h_exp h_al, h_wr1]
+  repeat' (first
+    | exact .fail _
+    | exact .unsupported
+    | (exfalso; simp_all only [reduceCtorEq]; done)
+    | exact coreMemPtrStepRel_missingPointee
+    | exact .write ms.memory locals' _ h_P0
+    | exact cl_write _ _ _ _ _ (by assumption)
+    | exact cl_write' _ _ _ _ _ _ _ (by assumption) (by assumption)
+    | (split <;> (try (rename_i heq; simp only [heq]))))
+
 theorem evalCoreMemPtrIntrinsicCall?_rel
     (f : Memory → Memory) (P : Memory → Prop) (E : ResolvedMemEndpoint → Prop)
     (kind : RustIntrinsicKind) (ms : MachineState)
@@ -2447,6 +2989,7 @@ theorem evalCoreMemPtrIntrinsicCall?_rel
     (destination : Place) (targetOpt : Option BasicBlockIdx)
     (h_P0 : P ms.memory)
     (h_bgf : ∀ m, P m → MemBGFEq (f m) m)
+    (h_exp : (f ms.memory).exposedAllocIds = ms.memory.exposedAllocIds)
     (h_ep : ∀ m l p, P m →
       resolveLiveMemEndpoint { ms with memory := f m } l bodyLocalDecls bodyLayouts p =
         resolveLiveMemEndpoint { ms with memory := m } l bodyLocalDecls bodyLayouts p ∧
@@ -2502,6 +3045,13 @@ theorem evalCoreMemPtrIntrinsicCall?_rel
   | ptrOffsetFromUnsigned => exact evalPtrOffsetFromCall_rel f P ms target bodyLocalDecls bodyLayouts argOps argVals locals' destination targetOpt true h_P0 h_bgf0 h_off
   | ptrMask => exact evalPtrMaskCall_rel f P ms bodyLocalDecls bodyLayouts argVals locals' destination targetOpt h_P0 h_bgf0 h_ra
   | blackBox => exact evalBlackBoxCall_rel f P ms target bodyLocalDecls bodyLayouts argOps argVals locals' destination targetOpt h_P0 h_bgf0
+  | volatileLoad => exact evalRawPtrLoadCall_rel true true f P E ms target bodyLocalDecls bodyLayouts argOps argVals locals' destination targetOpt h_P0 h_bgf h_exp h_al h_ep h_ebr
+  | unalignedVolatileLoad => exact evalRawPtrLoadCall_rel true false f P E ms target bodyLocalDecls bodyLayouts argOps argVals locals' destination targetOpt h_P0 h_bgf h_exp h_al h_ep h_ebr
+  | volatileStore => exact evalRawPtrStoreCall_rel true true f P E ms target bodyLocalDecls bodyLayouts argOps argVals locals' destination targetOpt h_P0 h_bgf h_exp h_al h_ep h_ebw h_commit
+  | unalignedVolatileStore => exact evalRawPtrStoreCall_rel true false f P E ms target bodyLocalDecls bodyLayouts argOps argVals locals' destination targetOpt h_P0 h_bgf h_exp h_al h_ep h_ebw h_commit
+  | volatileCopyNonOverlappingMemory => exact evalVolatileCopyCall_rel true f P E ms target bodyLocalDecls bodyLayouts argOps argVals locals' destination targetOpt h_P0 h_bgf h_exp h_al h_ep h_copy
+  | volatileCopyMemory => exact evalVolatileCopyCall_rel false f P E ms target bodyLocalDecls bodyLayouts argOps argVals locals' destination targetOpt h_P0 h_bgf h_exp h_al h_ep h_copy
+  | volatileSetMemory => exact evalVolatileSetMemoryCall_rel f P E ms target bodyLocalDecls bodyLayouts argOps argVals locals' destination targetOpt h_P0 h_bgf h_exp h_al h_ep h_ebw h_commit
   | _ => trivial
 
 theorem evalCoreMemPtrIntrinsicCall?_rel_self
@@ -2521,7 +3071,7 @@ theorem evalCoreMemPtrIntrinsicCall?_rel_self
     CoreMemPtrStepRel id P ms bodyLocalDecls bodyLayouts destination targetOpt stepNode stepNode := by
   have h := evalCoreMemPtrIntrinsicCall?_rel id P (fun _ => True) kind ms target bodyLocalDecls bodyLayouts
     argOps argVals locals' destination targetOpt h_P0
-    (fun _ _ => ⟨rfl, rfl, rfl⟩)
+    (fun _ _ => ⟨rfl, rfl, rfl⟩) rfl
     (fun _ _ _ _ => ⟨rfl, fun _ _ => trivial⟩)
     (fun _ _ _ => rfl) (fun _ _ => rfl) (fun _ => rfl)
     (fun m ep n hm _ => ⟨rfl, fun b hb => ⟨h_ebr m ep n b hm hb, rfl⟩⟩)
@@ -2568,6 +3118,179 @@ theorem evalCoreMemPtrIntrinsicCall?_none_fault
   | fail fk => exact Or.inl ⟨fk, rfl⟩
   | unsupported => exact Or.inr rfl
   | write _ _ _ _ => exact Or.inl ⟨.ub, rfl⟩
+
+theorem evalUnlinkedPtrAccessCall?_rel
+    (f : Memory → Memory) (P : Memory → Prop) (E : ResolvedMemEndpoint → Prop)
+    (ms : MachineState)
+    (target : ResolvedCallTarget) (bodyLocalDecls : List LocalDecl)
+    (bodyLayouts : LayoutTable) (argOps : List Operand)
+    (argVals : List Value) (locals' : List LocalSlot)
+    (destination : Place) (targetOpt : Option BasicBlockIdx)
+    (h_P0 : P ms.memory)
+    (h_bgf : ∀ m, P m → MemBGFEq (f m) m)
+    (h_exp : (f ms.memory).exposedAllocIds = ms.memory.exposedAllocIds)
+    (h_ep : ∀ m l p, P m →
+      resolveLiveMemEndpoint { ms with memory := f m } l bodyLocalDecls bodyLayouts p =
+        resolveLiveMemEndpoint { ms with memory := m } l bodyLocalDecls bodyLayouts p ∧
+      ∀ ep, resolveLiveMemEndpoint { ms with memory := m } l bodyLocalDecls bodyLayouts p = .ok ep → E ep)
+    (h_al : ∀ v a nz,
+      checkPtrArgAligned { ms with memory := f ms.memory } locals' bodyLocalDecls bodyLayouts v a nz =
+        checkPtrArgAligned ms locals' bodyLocalDecls bodyLayouts v a nz)
+    (_h_off : ∀ v1 v2,
+      resolvePtrOffsetFromOffsets { ms with memory := f ms.memory } locals' bodyLocalDecls bodyLayouts v1 v2 =
+        resolvePtrOffsetFromOffsets ms locals' bodyLocalDecls bodyLayouts v1 v2)
+    (_h_ra : ∀ p,
+      resolvePtrAllocAlignAndPlaceOff { ms with memory := f ms.memory } locals' bodyLocalDecls bodyLayouts p =
+        resolvePtrAllocAlignAndPlaceOff ms locals' bodyLocalDecls bodyLayouts p)
+    (h_ebr : ∀ m ep n, P m → E ep →
+      endpointBorrowsAfterRead (f m) ep n = endpointBorrowsAfterRead m ep n ∧
+      ∀ b, endpointBorrowsAfterRead m ep n = .some b →
+        P { m with borrows := b } ∧ { f m with borrows := b } = f { m with borrows := b })
+    (h_ebw : ∀ m ep n, P m → E ep →
+      endpointBorrowsAfterWrite (f m) ep n = endpointBorrowsAfterWrite m ep n ∧
+      ∀ b, endpointBorrowsAfterWrite m ep n = .some b →
+        P { m with borrows := b } ∧ { f m with borrows := b } = f { m with borrows := b })
+    (h_commit : ∀ m l ep bs, P m → E ep →
+      commitRootAbstractBytes (f m) l ep bs =
+        (match commitRootAbstractBytes m l ep bs with
+         | .ok (l', m') => .ok (l', f m')
+         | .ub => .ub
+         | .unsupported => .unsupported) ∧
+      ∀ l' m', commitRootAbstractBytes m l ep bs = .ok (l', m') → P m')
+    (_h_copy : ∀ sp dp bc,
+      evalCopyMemory { ms with memory := f ms.memory } locals' bodyLocalDecls bodyLayouts sp dp bc =
+        (match evalCopyMemory ms locals' bodyLocalDecls bodyLayouts sp dp bc with
+         | .ok (l', m') => .ok (l', f m')
+         | .ub => .ub
+         | .unsupported => .unsupported) ∧
+      ∀ l' m', evalCopyMemory ms locals' bodyLocalDecls bodyLayouts sp dp bc = .ok (l', m') → P m') :
+    match
+      evalUnlinkedPtrAccessCall? { ms with memory := f ms.memory }
+        target bodyLocalDecls bodyLayouts argOps argVals locals' destination targetOpt,
+      evalUnlinkedPtrAccessCall? ms
+        target bodyLocalDecls bodyLayouts argOps argVals locals' destination targetOpt
+    with
+    | .none, .none => True
+    | .some sn₁, .some sn₂ =>
+      CoreMemPtrStepRel f P ms bodyLocalDecls bodyLayouts destination targetOpt sn₁ sn₂
+    | _, _ => False := by
+  unfold evalUnlinkedPtrAccessCall?
+  cases classifyUnlinkedPtrAccess? target.defPath with
+  | none => trivial
+  | some k =>
+    cases k with
+    | readUnaligned => exact evalRawPtrLoadCall_rel false false f P E ms target bodyLocalDecls bodyLayouts argOps argVals locals' destination targetOpt h_P0 h_bgf h_exp h_al h_ep h_ebr
+    | writeUnaligned => exact evalRawPtrStoreCall_rel false false f P E ms target bodyLocalDecls bodyLayouts argOps argVals locals' destination targetOpt h_P0 h_bgf h_exp h_al h_ep h_ebw h_commit
+    | readVolatile => exact evalRawPtrLoadCall_rel true true f P E ms target bodyLocalDecls bodyLayouts argOps argVals locals' destination targetOpt h_P0 h_bgf h_exp h_al h_ep h_ebr
+    | writeVolatile => exact evalRawPtrStoreCall_rel true true f P E ms target bodyLocalDecls bodyLayouts argOps argVals locals' destination targetOpt h_P0 h_bgf h_exp h_al h_ep h_ebw h_commit
+
+
+theorem evalUnlinkedPtrAccessCall?_rel_self
+    (P : Memory → Prop) (ms : MachineState)
+    (target : ResolvedCallTarget) (bodyLocalDecls : List LocalDecl)
+    (bodyLayouts : LayoutTable) (argOps : List Operand)
+    (argVals : List Value) (locals' : List LocalSlot)
+    (destination : Place) (targetOpt : Option BasicBlockIdx) {stepNode : MirStepNode}
+    (h_cm :
+      evalUnlinkedPtrAccessCall? ms target bodyLocalDecls bodyLayouts
+        argOps argVals locals' destination targetOpt = some stepNode)
+    (h_P0 : P ms.memory)
+    (h_ebr : ∀ m ep n b, P m → endpointBorrowsAfterRead m ep n = .some b → P { m with borrows := b })
+    (h_ebw : ∀ m ep n b, P m → endpointBorrowsAfterWrite m ep n = .some b → P { m with borrows := b })
+    (h_commit : ∀ m l ep bs l' m', P m → commitRootAbstractBytes m l ep bs = .ok (l', m') → P m')
+    (h_copy : ∀ sp dp bc l' m', evalCopyMemory ms locals' bodyLocalDecls bodyLayouts sp dp bc = .ok (l', m') → P m') :
+    CoreMemPtrStepRel id P ms bodyLocalDecls bodyLayouts destination targetOpt stepNode stepNode := by
+  have h := evalUnlinkedPtrAccessCall?_rel id P (fun _ => True) ms target bodyLocalDecls bodyLayouts
+    argOps argVals locals' destination targetOpt h_P0
+    (fun _ _ => ⟨rfl, rfl, rfl⟩) rfl
+    (fun _ _ _ _ => ⟨rfl, fun _ _ => trivial⟩)
+    (fun _ _ _ => rfl) (fun _ _ => rfl) (fun _ => rfl)
+    (fun m ep n hm _ => ⟨rfl, fun b hb => ⟨h_ebr m ep n b hm hb, rfl⟩⟩)
+    (fun m ep n hm _ => ⟨rfl, fun b hb => ⟨h_ebw m ep n b hm hb, rfl⟩⟩)
+    (fun m l ep bs hm _ => ⟨by dsimp only [id]; cases commitRootAbstractBytes m l ep bs with | ok p => cases p; rfl | ub => rfl | unsupported => rfl, fun l' m' hok => h_commit m l ep bs l' m' hm hok⟩)
+    (fun sp dp bc => ⟨by dsimp only [id]; cases evalCopyMemory ms locals' bodyLocalDecls bodyLayouts sp dp bc with | ok p => cases p; rfl | ub => rfl | unsupported => rfl, h_copy sp dp bc⟩)
+  rw [show ({ ms with memory := id ms.memory } : MachineState) = ms from rfl, h_cm] at h
+  exact h
+
+theorem evalUnlinkedPtrAccessCall?_isStmtNode
+    (s : MachineState) (target : ResolvedCallTarget)
+    (bodyLocalDecls : List LocalDecl) (bodyLayouts : LayoutTable)
+    (argOps : List Operand) (argVals : List Value) (locals' : List LocalSlot)
+    (destination : Place) (targetOpt : Option BasicBlockIdx)
+    {stepNode : MirStepNode}
+    (h :
+      evalUnlinkedPtrAccessCall? s target bodyLocalDecls bodyLayouts
+        argOps argVals locals' destination targetOpt = some stepNode) :
+    IsStmtNode stepNode := by
+  have hrel := evalUnlinkedPtrAccessCall?_rel_self (fun _ => True) s target
+    bodyLocalDecls bodyLayouts argOps argVals locals' destination targetOpt h
+    trivial (fun _ _ _ _ _ _ => trivial) (fun _ _ _ _ _ _ => trivial)
+    (fun _ _ _ _ _ _ _ _ => trivial) (fun _ _ _ _ _ _ => trivial)
+  cases hrel with
+  | fail fk => exact Or.inr (Or.inl ⟨fk, rfl⟩)
+  | unsupported => exact Or.inr (Or.inr rfl)
+  | write m l rv _ => exact writeIntrinsicReturnWithProtectors_isStmtNode { s with memory := m } bodyLocalDecls bodyLayouts l destination targetOpt rv
+
+theorem evalUnlinkedPtrAccessCall?_none_fault
+    (s : MachineState) (target : ResolvedCallTarget)
+    (bodyLocalDecls : List LocalDecl) (bodyLayouts : LayoutTable)
+    (argOps : List Operand) (argVals : List Value) (locals' : List LocalSlot)
+    (destination : Place)
+    {stepNode : MirStepNode}
+    (h :
+      evalUnlinkedPtrAccessCall? s target bodyLocalDecls bodyLayouts
+        argOps argVals locals' destination none = some stepNode) :
+    (∃ fk, stepNode = MirStepNode.fail fk) ∨ stepNode = MirStepNode.unsupported := by
+  have hrel := evalUnlinkedPtrAccessCall?_rel_self (fun _ => True) s target
+    bodyLocalDecls bodyLayouts argOps argVals locals' destination none h
+    trivial (fun _ _ _ _ _ _ => trivial) (fun _ _ _ _ _ _ => trivial)
+    (fun _ _ _ _ _ _ _ _ => trivial) (fun _ _ _ _ _ _ => trivial)
+  cases hrel with
+  | fail fk => exact Or.inl ⟨fk, rfl⟩
+  | unsupported => exact Or.inr rfl
+  | write _ _ _ _ => exact Or.inl ⟨.ub, rfl⟩
+
+
+theorem evalUnlinkedPtrAccessCall?_diverging_eq_none_or_fault
+    (s : MachineState) (target : ResolvedCallTarget) (bodyLocalDecls : List LocalDecl)
+    (bodyLayouts : LayoutTable) (argOps : List Operand) (argVals : List Value)
+    (locals' : List LocalSlot) (destination : Place) :
+    evalUnlinkedPtrAccessCall? s target bodyLocalDecls bodyLayouts argOps argVals locals' destination none = none ∨
+    (∃ fk, evalUnlinkedPtrAccessCall? s target bodyLocalDecls bodyLayouts argOps argVals locals' destination none =
+      some (MirStepNode.fail fk)) ∨
+    evalUnlinkedPtrAccessCall? s target bodyLocalDecls bodyLayouts argOps argVals locals' destination none =
+      some MirStepNode.unsupported := by
+  cases h : evalUnlinkedPtrAccessCall? s target bodyLocalDecls bodyLayouts argOps argVals locals' destination none with
+  | none => exact Or.inl rfl
+  | some n =>
+    rcases evalUnlinkedPtrAccessCall?_none_fault s target bodyLocalDecls bodyLayouts argOps argVals
+        locals' destination h with ⟨fk, rfl⟩ | rfl
+    · exact Or.inr (Or.inl ⟨fk, rfl⟩)
+    · exact Or.inr (Or.inr rfl)
+
+theorem classifyRustIntrinsic?_none_of_evalDirectRustIntrinsic?_none
+    {s : MachineState} {currentBody : Option CapturedMir} {target : ResolvedCallTarget}
+    {bodyLocalDecls : List LocalDecl} {bodyLayouts : LayoutTable} {argOps : List Operand}
+    {argVals : List Value} {locals' : List LocalSlot} {destination : Place}
+    {targetBb : BasicBlockIdx} {unwind : UnwindAction}
+    (h : evalDirectRustIntrinsic? s currentBody target bodyLocalDecls bodyLayouts argOps argVals
+      locals' destination targetBb unwind = none) :
+    classifyRustIntrinsic? target.defPath = none := by
+  unfold evalDirectRustIntrinsic? at h
+  cases hc : classifyRustIntrinsic? target.defPath with
+  | none => rfl
+  | some k => rw [hc] at h; cases k <;> (dsimp only at h; nomatch h)
+
+theorem evalDirectRustIntrinsic?_none_of_classify_none
+    (s : MachineState) (currentBody : Option CapturedMir) (target : ResolvedCallTarget)
+    (bodyLocalDecls : List LocalDecl) (bodyLayouts : LayoutTable) (argOps : List Operand)
+    (argVals : List Value) (locals' : List LocalSlot) (destination : Place)
+    (targetBb : BasicBlockIdx) (unwind : UnwindAction)
+    (h : classifyRustIntrinsic? target.defPath = none) :
+    evalDirectRustIntrinsic? s currentBody target bodyLocalDecls bodyLayouts argOps argVals
+      locals' destination targetBb unwind = none := by
+  unfold evalDirectRustIntrinsic?
+  rw [h]
 
 private theorem evalDivergingRustIntrinsic?_of_other
     (k : RustIntrinsicKind) (s : MachineState) (target : ResolvedCallTarget)
@@ -2679,6 +3402,7 @@ theorem evalCoreMemPtrIntrinsicCall?_mapMem
     (h_fail : ∀ fk, mapNode (.fail fk) = .fail fk)
     (h_unsup : mapNode .unsupported = .unsupported)
     (h_core : ∀ m, MemCoreEq (f m) m)
+    (h_exp : ∀ m, (f m).exposedAllocIds = m.exposedAllocIds)
     (h_b : ∀ m b, { f m with borrows := b } = f { m with borrows := b })
     (h_commit : ∀ m l ep bs,
       commitRootAbstractBytes (f m) l ep bs =
@@ -2703,7 +3427,7 @@ theorem evalCoreMemPtrIntrinsicCall?_mapMem
         argOps argVals locals' destination targetOpt).map mapNode := by
   have h := evalCoreMemPtrIntrinsicCall?_rel f (fun _ => True) (fun _ => True) kind ms target
     bodyLocalDecls bodyLayouts argOps argVals locals' destination targetOpt trivial
-    (fun m _ => (h_core m).toBGFEq)
+    (fun m _ => (h_core m).toBGFEq) (h_exp ms.memory)
     (fun m l p _ => ⟨resolveLiveMemEndpoint_congr_core (s₁ := { ms with memory := f m }) (s₂ := { ms with memory := m }) (h_core m) l bodyLocalDecls bodyLayouts p, fun _ _ => trivial⟩)
     (fun v a nz => checkPtrArgAligned_congr_core (s₁ := { ms with memory := f ms.memory }) (s₂ := ms) (h_core ms.memory) locals' bodyLocalDecls bodyLayouts v a nz)
     (fun v1 v2 => resolvePtrOffsetFromOffsets_congr_core (s₁ := { ms with memory := f ms.memory }) (s₂ := ms) (h_core ms.memory) locals' bodyLocalDecls bodyLayouts v1 v2)
@@ -2748,6 +3472,7 @@ private theorem evalCoreMemPtrIntrinsicCall?_pushBaseStack_nil
     argOps argVals locals' destination targetOpt
     (fun _ => rfl) rfl
     (memCoreEq_pushBaseStack_nil calleeBody)
+    (fun _ => rfl)
     (fun _ _ => rfl)
     (commitRootAbstractBytes_pushBaseStack_nil calleeBody)
     (fun sp dp bc => (evalCopyMemory_pushBaseStack calleeBody [] ms locals' bodyLocalDecls bodyLayouts sp dp bc (Or.inl rfl)).1)
@@ -2787,7 +3512,7 @@ theorem evalCoreMemPtrIntrinsicCall?_pushBaseStack_of_noCallWP
       (fun ep => ep.borrow? = .none ∧ ∃ g, ep.globalAlloc? = .some g)
       kind ms target bodyLocalDecls bodyLayouts argOps argVals locals' destination (.some targetBb)
       h_nil
-      (fun m _ => memBGFEq_pushBaseStack calleeBody baseStack m)
+      (fun m _ => memBGFEq_pushBaseStack calleeBody baseStack m) rfl
       (fun m l p hm => resolveLiveMemEndpoint_borrows_nil calleeBody baseStack { ms with memory := m } l bodyLocalDecls bodyLayouts p hm)
       (fun v a nz => checkPtrArgAligned_borrows_nil calleeBody baseStack ms locals' bodyLocalDecls bodyLayouts v a nz h_nil)
       (fun v1 v2 => resolvePtrOffsetFromOffsets_borrows_nil calleeBody baseStack ms locals' bodyLocalDecls bodyLayouts v1 v2 h_nil)
@@ -2828,6 +3553,169 @@ theorem evalCoreMemPtrIntrinsicCall?_pushBaseStack_of_noCallWP
             calleeBody baseStack { ms with memory := m } bodyLocalDecls bodyLayouts l
             destination targetBb rv h_st (Or.inr hm_nil) with ⟨ns, h_s1, h_s2⟩
         exact ⟨ns, h_s1, congrArg some h_s2⟩
+
+theorem evalUnlinkedPtrAccessCall?_mapMem
+    (f : Memory → Memory) (mapNode : MirStepNode → MirStepNode)
+    (ms : MachineState)
+    (target : ResolvedCallTarget) (bodyLocalDecls : List LocalDecl)
+    (bodyLayouts : LayoutTable) (argOps : List Operand)
+    (argVals : List Value) (locals' : List LocalSlot)
+    (destination : Place) (targetOpt : Option BasicBlockIdx)
+    (h_fail : ∀ fk, mapNode (.fail fk) = .fail fk)
+    (h_unsup : mapNode .unsupported = .unsupported)
+    (h_core : ∀ m, MemCoreEq (f m) m)
+    (h_exp : ∀ m, (f m).exposedAllocIds = m.exposedAllocIds)
+    (h_b : ∀ m b, { f m with borrows := b } = f { m with borrows := b })
+    (h_commit : ∀ m l ep bs,
+      commitRootAbstractBytes (f m) l ep bs =
+        match commitRootAbstractBytes m l ep bs with
+        | .ok (l', m') => .ok (l', f m')
+        | .ub => .ub
+        | .unsupported => .unsupported)
+    (h_copy : ∀ sp dp bc,
+      evalCopyMemory { ms with memory := f ms.memory } locals' bodyLocalDecls bodyLayouts sp dp bc =
+        match evalCopyMemory ms locals' bodyLocalDecls bodyLayouts sp dp bc with
+        | .ok (l', m') => .ok (l', f m')
+        | .ub => .ub
+        | .unsupported => .unsupported)
+    (h_wr : ∀ m l rv,
+      writeIntrinsicReturnWithProtectors { ms with memory := f m } bodyLocalDecls bodyLayouts
+          l destination targetOpt rv =
+        mapNode (writeIntrinsicReturnWithProtectors { ms with memory := m } bodyLocalDecls
+          bodyLayouts l destination targetOpt rv)) :
+    evalUnlinkedPtrAccessCall? { ms with memory := f ms.memory }
+        target bodyLocalDecls bodyLayouts argOps argVals locals' destination targetOpt =
+      (evalUnlinkedPtrAccessCall? ms target bodyLocalDecls bodyLayouts
+        argOps argVals locals' destination targetOpt).map mapNode := by
+  have h := evalUnlinkedPtrAccessCall?_rel f (fun _ => True) (fun _ => True) ms target
+    bodyLocalDecls bodyLayouts argOps argVals locals' destination targetOpt trivial
+    (fun m _ => (h_core m).toBGFEq) (h_exp ms.memory)
+    (fun m l p _ => ⟨resolveLiveMemEndpoint_congr_core (s₁ := { ms with memory := f m }) (s₂ := { ms with memory := m }) (h_core m) l bodyLocalDecls bodyLayouts p, fun _ _ => trivial⟩)
+    (fun v a nz => checkPtrArgAligned_congr_core (s₁ := { ms with memory := f ms.memory }) (s₂ := ms) (h_core ms.memory) locals' bodyLocalDecls bodyLayouts v a nz)
+    (fun v1 v2 => resolvePtrOffsetFromOffsets_congr_core (s₁ := { ms with memory := f ms.memory }) (s₂ := ms) (h_core ms.memory) locals' bodyLocalDecls bodyLayouts v1 v2)
+    (fun p => resolvePtrAllocAlignAndPlaceOff_congr_core (s₁ := { ms with memory := f ms.memory }) (s₂ := ms) (h_core ms.memory) locals' bodyLocalDecls bodyLayouts p)
+    (fun m ep n _ _ => ⟨endpointBorrowsAfterRead_congr_core (h_core m) ep n, fun b _ => ⟨trivial, h_b m b⟩⟩)
+    (fun m ep n _ _ => ⟨endpointBorrowsAfterWrite_congr_core (h_core m) ep n, fun b _ => ⟨trivial, h_b m b⟩⟩)
+    (fun m l ep bs _ _ => ⟨h_commit m l ep bs, fun _ _ _ => trivial⟩)
+    (fun sp dp bc => ⟨h_copy sp dp bc, fun _ _ _ => trivial⟩)
+  cases h1 : evalUnlinkedPtrAccessCall? { ms with memory := f ms.memory }
+      target bodyLocalDecls bodyLayouts argOps argVals locals' destination targetOpt with
+  | none =>
+    cases h2 : evalUnlinkedPtrAccessCall? ms target bodyLocalDecls bodyLayouts
+        argOps argVals locals' destination targetOpt with
+    | none => rfl
+    | some _ => rw [h1, h2] at h; exact False.elim h
+  | some sn₁ =>
+    cases h2 : evalUnlinkedPtrAccessCall? ms target bodyLocalDecls bodyLayouts
+        argOps argVals locals' destination targetOpt with
+    | none => rw [h1, h2] at h; exact False.elim h
+    | some sn₂ =>
+      rw [h1, h2] at h
+      dsimp only [Option.map]
+      refine congrArg some ?_
+      cases h with
+      | fail fk => exact (h_fail fk).symm
+      | unsupported => exact h_unsup.symm
+      | write m l rv _ => exact h_wr m l rv
+
+private theorem evalUnlinkedPtrAccessCall?_pushBaseStack_nil
+    (calleeBody : CapturedMir) (ms : MachineState)
+    (target : ResolvedCallTarget) (bodyLocalDecls : List LocalDecl)
+    (bodyLayouts : LayoutTable) (argOps : List Operand)
+    (argVals : List Value) (locals' : List LocalSlot)
+    (destination : Place) (targetOpt : Option BasicBlockIdx) :
+    evalUnlinkedPtrAccessCall? (MachineState.pushBaseStack calleeBody [] ms)
+        target bodyLocalDecls bodyLayouts argOps argVals locals' destination targetOpt =
+      (evalUnlinkedPtrAccessCall? ms target bodyLocalDecls bodyLayouts
+        argOps argVals locals' destination targetOpt).map
+          (MirStepNode.pushBaseStack calleeBody []) :=
+  evalUnlinkedPtrAccessCall?_mapMem (Memory.pushBaseStack calleeBody [])
+    (MirStepNode.pushBaseStack calleeBody []) ms target bodyLocalDecls bodyLayouts
+    argOps argVals locals' destination targetOpt
+    (fun _ => rfl) rfl
+    (memCoreEq_pushBaseStack_nil calleeBody)
+    (fun _ => rfl)
+    (fun _ _ => rfl)
+    (commitRootAbstractBytes_pushBaseStack_nil calleeBody)
+    (fun sp dp bc => (evalCopyMemory_pushBaseStack calleeBody [] ms locals' bodyLocalDecls bodyLayouts sp dp bc (Or.inl rfl)).1)
+    (fun m l rv => writeIntrinsicReturnWithProtectors_pushBaseStack_nil calleeBody { ms with memory := m }
+      bodyLocalDecls bodyLayouts l destination targetOpt rv)
+
+theorem evalUnlinkedPtrAccessCall?_pushBaseStack_of_noCallWP
+    (calleeBody : CapturedMir) (baseStack : List SavedCallerFrame)
+    (ms : MachineState)
+    (target : ResolvedCallTarget) (bodyLocalDecls : List LocalDecl)
+    (bodyLayouts : LayoutTable) (argOps : List Operand)
+    (argVals : List Value) (locals' : List LocalSlot)
+    (destination : Place) (targetBb : BasicBlockIdx)
+    {Q : MirExecState → Prop} {P : Value → Memory → Prop}
+    {stepNode : MirStepNode}
+    (h_cm :
+      evalUnlinkedPtrAccessCall? ms target bodyLocalDecls bodyLayouts
+        argOps argVals locals' destination (.some targetBb) = some stepNode)
+    (h_st : evalNodeNoCallWP Q (mirNormalPost P) stepNode)
+    (h_bor : baseStack = [] ∨ ms.memory.borrows = []) :
+    ∃ nextSt : MachineState,
+      stepNode = MirStepNode.step nextSt ∧
+      evalUnlinkedPtrAccessCall? (MachineState.pushBaseStack calleeBody baseStack ms)
+          target bodyLocalDecls bodyLayouts argOps argVals locals' destination (.some targetBb) =
+        some (MirStepNode.step (MachineState.pushBaseStack calleeBody baseStack nextSt)) := by
+  rcases h_bor with rfl | h_nil
+  · rcases evalUnlinkedPtrAccessCall?_isStmtNode ms target bodyLocalDecls bodyLayouts
+        argOps argVals locals' destination (.some targetBb) h_cm with ⟨ns, rfl⟩ | ⟨_, rfl⟩ | rfl
+    · refine ⟨ns, rfl, ?_⟩
+      rw [evalUnlinkedPtrAccessCall?_pushBaseStack_nil, h_cm]
+      rfl
+    · exact False.elim h_st
+    · exact False.elim h_st
+  · have h_rel := evalUnlinkedPtrAccessCall?_rel
+      (Memory.pushBaseStack calleeBody baseStack)
+      (fun m => m.borrows = [])
+      (fun ep => ep.borrow? = .none ∧ ∃ g, ep.globalAlloc? = .some g)
+      ms target bodyLocalDecls bodyLayouts argOps argVals locals' destination (.some targetBb)
+      h_nil
+      (fun m _ => memBGFEq_pushBaseStack calleeBody baseStack m) rfl
+      (fun m l p hm => resolveLiveMemEndpoint_borrows_nil calleeBody baseStack { ms with memory := m } l bodyLocalDecls bodyLayouts p hm)
+      (fun v a nz => checkPtrArgAligned_borrows_nil calleeBody baseStack ms locals' bodyLocalDecls bodyLayouts v a nz h_nil)
+      (fun v1 v2 => resolvePtrOffsetFromOffsets_borrows_nil calleeBody baseStack ms locals' bodyLocalDecls bodyLayouts v1 v2 h_nil)
+      (fun p => resolvePtrAllocAlignAndPlaceOff_borrows_nil calleeBody baseStack ms locals' bodyLocalDecls bodyLayouts p h_nil)
+      (fun m ep n hm hep => by
+        unfold endpointBorrowsAfterRead; rw [hep.1]
+        refine ⟨by dsimp only; rcases baseStack with _ | ⟨_, _⟩ <;> rfl, fun b hb => ?_⟩
+        injection hb with hb'; subst hb'
+        refine ⟨hm, ?_⟩
+        rcases baseStack with _ | ⟨_, _⟩ <;> rfl)
+      (fun m ep n hm hep => by
+        unfold endpointBorrowsAfterWrite; rw [hep.1]
+        refine ⟨by dsimp only; rcases baseStack with _ | ⟨_, _⟩ <;> rfl, fun b hb => ?_⟩
+        injection hb with hb'; subst hb'
+        refine ⟨hm, ?_⟩
+        rcases baseStack with _ | ⟨_, _⟩ <;> rfl)
+      (fun m l ep bs hm hep => by
+        obtain ⟨_, g, hg⟩ := hep
+        rcases commitRootAbstractBytes_pushBaseStack_global calleeBody baseStack m l ep bs hg with ⟨h_eq, h_b⟩
+        exact ⟨h_eq, fun l' m' hok => (h_b l' m' hok).trans hm⟩)
+      (fun sp dp bc => by
+        rcases evalCopyMemory_pushBaseStack calleeBody baseStack ms locals' bodyLocalDecls bodyLayouts sp dp bc (Or.inr h_nil) with ⟨h_eq, h_b⟩
+        exact ⟨h_eq, h_b h_nil⟩)
+    cases h1 : evalUnlinkedPtrAccessCall? (MachineState.pushBaseStack calleeBody baseStack ms)
+        target bodyLocalDecls bodyLayouts argOps argVals locals' destination (.some targetBb) with
+    | none =>
+      rw [show ({ ms with memory := Memory.pushBaseStack calleeBody baseStack ms.memory } : MachineState) =
+            MachineState.pushBaseStack calleeBody baseStack ms from rfl, h1, h_cm] at h_rel
+      exact False.elim h_rel
+    | some sn₁ =>
+      rw [show ({ ms with memory := Memory.pushBaseStack calleeBody baseStack ms.memory } : MachineState) =
+            MachineState.pushBaseStack calleeBody baseStack ms from rfl, h1, h_cm] at h_rel
+      cases h_rel with
+      | fail _ => exact False.elim h_st
+      | unsupported => exact False.elim h_st
+      | write m l rv hm_nil =>
+        rcases writeIntrinsicReturnWithProtectors_pushBaseStack_of_noCallWP
+            calleeBody baseStack { ms with memory := m } bodyLocalDecls bodyLayouts l
+            destination targetBb rv h_st (Or.inr hm_nil) with ⟨ns, h_s1, h_s2⟩
+        exact ⟨ns, h_s1, congrArg some h_s2⟩
+
 
 @[reducible]
 def selectTupleTyOpt : List RigidTy → Option RigidTy
@@ -6079,6 +6967,49 @@ private theorem evalCoreMemPtrIntrinsicCall?_borrows_ne_nil_of_noCallWP
   · exact False.elim h_st
   · exact False.elim h_st
 
+private theorem evalUnlinkedPtrAccessCall?_stmtStepBorrowsNeNil
+    (ms : MachineState) (target : ResolvedCallTarget)
+    (bodyLocalDecls : List LocalDecl) (bodyLayouts : LayoutTable)
+    (argOps : List Operand) (argVals : List Value) (locals' : List LocalSlot)
+    (destination : Place) (targetOpt : Option BasicBlockIdx) {stepNode : MirStepNode}
+    (h_ne : ms.memory.borrows ≠ [])
+    (h_cm :
+      evalUnlinkedPtrAccessCall? ms target bodyLocalDecls bodyLayouts
+        argOps argVals locals' destination targetOpt = some stepNode) :
+    stmtStepBorrowsNeNil stepNode := by
+  have hrel := evalUnlinkedPtrAccessCall?_rel_self (fun m => m.borrows ≠ []) ms target
+    bodyLocalDecls bodyLayouts argOps argVals locals' destination targetOpt h_cm h_ne
+    (fun _ _ _ _ hm hb => endpointBorrowsAfterRead_ne_nil hm hb)
+    (fun _ _ _ _ hm hb => endpointBorrowsAfterWrite_ne_nil hm hb)
+    (fun _ _ _ _ _ _ hm hok => by rw [commitRootAbstractBytes_borrows_eq hok]; exact hm)
+    (fun _ _ _ _ _ hok => evalCopyMemory_borrows_ne_nil h_ne hok)
+  cases hrel with
+  | fail _ => exact sn_fail
+  | unsupported => exact sn_unsup
+  | write m l rv hm_ne => exact writeIntrinsicReturnWithProtectors_stmtStepBorrowsNeNil hm_ne
+
+private theorem evalUnlinkedPtrAccessCall?_borrows_ne_nil_of_noCallWP
+    (ms : MachineState) (target : ResolvedCallTarget)
+    (bodyLocalDecls : List LocalDecl) (bodyLayouts : LayoutTable)
+    (argOps : List Operand) (argVals : List Value) (locals' : List LocalSlot)
+    (destination : Place) (targetBb : BasicBlockIdx) {stepNode : MirStepNode}
+    {Q : MirExecState → Prop} {P : Value → Memory → Prop}
+    (h_ne : ms.memory.borrows ≠ [])
+    (h_cm :
+      evalUnlinkedPtrAccessCall? ms target bodyLocalDecls bodyLayouts
+        argOps argVals locals' destination (.some targetBb) = some stepNode)
+    (h_st : evalNodeNoCallWP Q (mirNormalPost P) stepNode) :
+    ∃ nextSt : MachineState,
+      stepNode = MirStepNode.step nextSt ∧ nextSt.memory.borrows ≠ [] := by
+  rcases evalUnlinkedPtrAccessCall?_isStmtNode ms target bodyLocalDecls bodyLayouts
+      argOps argVals locals' destination (.some targetBb) h_cm with ⟨ns, rfl⟩ | ⟨fk, rfl⟩ | rfl
+  · exact ⟨ns, rfl,
+      evalUnlinkedPtrAccessCall?_stmtStepBorrowsNeNil ms target bodyLocalDecls bodyLayouts
+        argOps argVals locals' destination (.some targetBb) h_ne h_cm ns rfl⟩
+  · exact False.elim h_st
+  · exact False.elim h_st
+
+
 private theorem evalDirectRustIntrinsic?_borrows_ne_nil_of_noCallWP
     (ms : MachineState) (curBody : CapturedMir)
     (target : ResolvedCallTarget) (argOps : List Operand)
@@ -6514,7 +7445,12 @@ theorem wpMirExecNoCallSym_borrows_nil
                               rw [h_up] at h_wp; dsimp only at h_wp
                               rcases evalDivergingRustIntrinsic?_eq_none_or_fault ms rTarget
                                   curBody.localDecls curBody.layouts argOps aVals cLocals' cDest with
-                                h_di | ⟨fk, h_di⟩ | h_di <;> (rw [h_di] at h_wp; exact h_wp)
+                                h_di | ⟨fk, h_di⟩ | h_di <;> rw [h_di] at h_wp <;>
+                                  first
+                                  | exact h_wp
+                                  | (dsimp only at h_wp
+                                     rcases evalUnlinkedPtrAccessCall?_diverging_eq_none_or_fault ms rTarget curBody.localDecls curBody.layouts argOps aVals cLocals' cDest with
+                                       h_ul | ⟨fk', h_ul⟩ | h_ul <;> (rw [h_ul] at h_wp; exact h_wp))
                             | true =>
                               rw [h_up] at h_wp; dsimp only at h_wp
                               cases h_ap : applyUnwindAction ms cLocals' ms.memory cUnwind with
@@ -6563,7 +7499,18 @@ theorem wpMirExecNoCallSym_borrows_nil
                           rw [h_ind] at h_wp; dsimp only at h_wp
                           cases h_di : evalDirectRustIntrinsic? ms (some curBody) rTarget
                               curBody.localDecls curBody.layouts argOps aVals cLocals' cDest cTargetBb cUnwind with
-                          | none => rw [h_di] at h_wp; exact h_wp
+                          | none =>
+                            rw [h_di] at h_wp; dsimp only at h_wp
+                            cases h_ul : evalUnlinkedPtrAccessCall? ms rTarget curBody.localDecls
+                                curBody.layouts argOps aVals cLocals' cDest (.some cTargetBb) with
+                            | none => rw [h_ul] at h_wp; exact h_wp
+                            | some stepNode =>
+                              rw [h_ul] at h_wp; dsimp only at h_wp
+                              rcases evalUnlinkedPtrAccessCall?_borrows_ne_nil_of_noCallWP ms rTarget
+                                  curBody.localDecls curBody.layouts argOps aVals cLocals' cDest cTargetBb
+                                  h_ne h_ul h_wp with ⟨nextSt, rfl, h_nb⟩
+                              dsimp only [MirStepNode.step, evalNodeNoCallWP] at h_wp
+                              exact absurd (ih_run h_wp) h_nb
                           | some stepNode =>
                             rw [h_di] at h_wp; dsimp only at h_wp
                             rcases evalDirectRustIntrinsic?_borrows_ne_nil_of_noCallWP
@@ -7189,7 +8136,12 @@ theorem wpMirExecNoCallSym_pushCalleeFrame
                                 rw [h_up] at h_st; dsimp only at h_st
                                 rcases evalDivergingRustIntrinsic?_eq_none_or_fault ms rTarget
                                     curBody.localDecls curBody.layouts argOps aVals cLocals' cDest with
-                                  h_di | ⟨fk, h_di⟩ | h_di <;> (rw [h_di] at h_st; exact False.elim h_st)
+                                  h_di | ⟨fk, h_di⟩ | h_di <;> rw [h_di] at h_st <;>
+                                    first
+                                    | exact False.elim h_st
+                                    | (dsimp only at h_st
+                                       rcases evalUnlinkedPtrAccessCall?_diverging_eq_none_or_fault ms rTarget curBody.localDecls curBody.layouts argOps aVals cLocals' cDest with
+                                         h_ul | ⟨fk', h_ul⟩ | h_ul <;> (rw [h_ul] at h_st; exact False.elim h_st))
                               | true =>
                                 rw [h_up] at h_st h_step_body
                                 dsimp only at h_st h_step_body
@@ -7275,7 +8227,25 @@ theorem wpMirExecNoCallSym_pushCalleeFrame
                               evalDirectRustIntrinsic? ms (some curBody) rTarget
                                 curBody.localDecls curBody.layouts argOps aVals
                                 cLocals' cDest cTargetBb cUnwind with
-                            | none => rw [h_di] at h_st; exact False.elim h_st
+                            | none =>
+                              rw [h_di] at h_st; dsimp only at h_st
+                              have h_cl := classifyRustIntrinsic?_none_of_evalDirectRustIntrinsic?_none h_di
+                              rw [evalDirectRustIntrinsic?_none_of_classify_none _ _ _ _ _ _ _ _ _ _ _ h_cl]
+                                at h_step_body
+                              dsimp only at h_step_body
+                              cases h_ul : evalUnlinkedPtrAccessCall? ms rTarget curBody.localDecls
+                                  curBody.layouts argOps aVals cLocals' cDest (.some cTargetBb) with
+                              | none => rw [h_ul] at h_st; exact False.elim h_st
+                              | some stepNode =>
+                                rw [h_ul] at h_st; dsimp only at h_st
+                                rcases evalUnlinkedPtrAccessCall?_pushBaseStack_of_noCallWP
+                                    calleeBody baseStack ms rTarget curBody.localDecls curBody.layouts
+                                    argOps aVals cLocals' cDest cTargetBb h_ul h_st (Or.inr h_ms_bor) with
+                                  ⟨nextSt, rfl, h_m2⟩
+                                rw [h_m2] at h_step_body
+                                dsimp only [MirStepNode.step, evalNodeNoCallWP] at h_st h_step_body
+                                exact liftTau (st_un := .running nextSt) h_step_body h_st
+                                  (fun _ _ h => by cases h)
                             | some stepNode =>
                               rw [h_di] at h_st
                               dsimp only at h_st
@@ -7869,6 +8839,51 @@ theorem extCallAbortsProp_evalDirectRustIntrinsic?
         exact extCallAbortsProp_evalNonSelectIntrinsicCall rk s target
           bodyLocalDecls bodyLayouts argOps argVals locals' destination targetBb
 
+theorem extCallAbortsProp_unlinked_or_resume
+    (s : MachineState) (target : ResolvedCallTarget) (bodyLocalDecls : List LocalDecl)
+    (bodyLayouts : LayoutTable) (argOps : List Operand) (argVals : List Value)
+    (locals' : List LocalSlot) (destination : Place) (targetBb : BasicBlockIdx)
+    (unwind : UnwindAction) :
+    extCallAbortsProp
+      (match
+        evalUnlinkedPtrAccessCall? s target bodyLocalDecls bodyLayouts argOps argVals locals'
+          destination (.some targetBb)
+      with
+      | .some stepNode => stepNode
+      | .none =>
+        MirStepNode.extCall
+          { defPath := target.defPath, typeArgs := target.typeArgs, args := argVals, memory := s.memory }
+          (resumeExternalCall s locals' destination targetBb unwind)) := by
+  cases h : evalUnlinkedPtrAccessCall? s target bodyLocalDecls bodyLayouts argOps argVals locals'
+      destination (.some targetBb) with
+  | none => exact extCallAbortsProp_extCall_resume _ _ _ _ _ _
+  | some n =>
+    exact extCallAbortsProp_of_isStmtNode
+      (evalUnlinkedPtrAccessCall?_isStmtNode s target bodyLocalDecls bodyLayouts argOps argVals
+        locals' destination (.some targetBb) h)
+
+theorem extCallAbortsProp_unlinked_or_diverging
+    (s : MachineState) (target : ResolvedCallTarget) (bodyLocalDecls : List LocalDecl)
+    (bodyLayouts : LayoutTable) (argOps : List Operand) (argVals : List Value)
+    (locals' : List LocalSlot) (destination : Place) (unwind : UnwindAction) :
+    extCallAbortsProp
+      (match
+        evalUnlinkedPtrAccessCall? s target bodyLocalDecls bodyLayouts argOps argVals locals'
+          destination .none
+      with
+      | .some stepNode => stepNode
+      | .none =>
+        MirStepNode.extCall
+          { defPath := target.defPath, typeArgs := target.typeArgs, args := argVals, memory := s.memory }
+          (resumeExternalDivergingCall s locals' unwind)) := by
+  cases h : evalUnlinkedPtrAccessCall? s target bodyLocalDecls bodyLayouts argOps argVals locals'
+      destination .none with
+  | none => exact extCallAbortsProp_extCall_diverging _ _ _ _
+  | some n =>
+    exact extCallAbortsProp_of_isStmtNode
+      (evalUnlinkedPtrAccessCall?_isStmtNode s target bodyLocalDecls bodyLayouts argOps argVals
+        locals' destination .none h)
+
 theorem stepMirFn_extCall_aborts_prop
     (body : CapturedMir) (s : MachineState) :
     extCallAbortsProp (stepMirFn body s) := by
@@ -7938,7 +8953,7 @@ theorem stepMirFn_extCall_aborts_prop
                             dsimp only
                             rcases evalDivergingRustIntrinsic?_eq_none_or_fault s target _ _ argOps argVals locals' destination with
                               h_di | ⟨fk, h_di⟩ | h_di
-                            · rw [h_di]; exact extCallAbortsProp_extCall_diverging _ _ _ _
+                            · rw [h_di]; exact extCallAbortsProp_unlinked_or_diverging _ _ _ _ _ _ _ _ _
                             · rw [h_di]; trivial
                             · rw [h_di]; trivial
             | some targetBb =>
@@ -7986,7 +9001,7 @@ theorem stepMirFn_extCall_aborts_prop
                         cases h_di :
                           evalDirectRustIntrinsic? s _ target _ _ argOps argVals
                             locals' destination targetBb unwind with
-                        | none => exact extCallAbortsProp_extCall_resume _ _ _ _ _ _
+                        | none => exact extCallAbortsProp_unlinked_or_resume _ _ _ _ _ _ _ _ _ _
                         | some stepNode =>
                           exact extCallAbortsProp_evalDirectRustIntrinsic? s _ target
                             _ _ argOps argVals locals' destination targetBb unwind
@@ -8755,7 +9770,12 @@ theorem wpMirExecNoCallSym_pushBaseStack_nil_outer
                                 rw [h_uwp] at h_st; dsimp only at h_st
                                 rcases evalDivergingRustIntrinsic?_eq_none_or_fault ms target
                                     curBody.localDecls curBody.layouts argOps avs cLocals' cDest with
-                                  h_di | ⟨fk, h_di⟩ | h_di <;> (rw [h_di] at h_st; exact False.elim h_st)
+                                  h_di | ⟨fk, h_di⟩ | h_di <;> rw [h_di] at h_st <;>
+                                    first
+                                    | exact False.elim h_st
+                                    | (dsimp only at h_st
+                                       rcases evalUnlinkedPtrAccessCall?_diverging_eq_none_or_fault ms target curBody.localDecls curBody.layouts argOps avs cLocals' cDest with
+                                         h_ul | ⟨fk', h_ul⟩ | h_ul <;> (rw [h_ul] at h_st; exact False.elim h_st))
                               | true =>
                                 rw [h_uwp] at h_st h_step_body
                                 dsimp only at h_st h_step_body
@@ -8830,7 +9850,24 @@ theorem wpMirExecNoCallSym_pushBaseStack_nil_outer
                               evalDirectRustIntrinsic? ms (some curBody) target
                                 curBody.localDecls curBody.layouts argOps avs
                                 cLocals' cDest cTargetBb cUnw with
-                            | none => rw [h_di] at h_st; exact False.elim h_st
+                            | none =>
+                              rw [h_di] at h_st; dsimp only at h_st
+                              have h_cl := classifyRustIntrinsic?_none_of_evalDirectRustIntrinsic?_none h_di
+                              rw [evalDirectRustIntrinsic?_none_of_classify_none _ _ _ _ _ _ _ _ _ _ _ h_cl]
+                                at h_step_body
+                              dsimp only at h_step_body
+                              cases h_ul : evalUnlinkedPtrAccessCall? ms target curBody.localDecls
+                                  curBody.layouts argOps avs cLocals' cDest (.some cTargetBb) with
+                              | none => rw [h_ul] at h_st; exact False.elim h_st
+                              | some stepNode =>
+                                rw [h_ul] at h_st; dsimp only at h_st
+                                rcases evalUnlinkedPtrAccessCall?_pushBaseStack_of_noCallWP
+                                    body [] ms target curBody.localDecls curBody.layouts
+                                    argOps avs cLocals' cDest cTargetBb h_ul h_st (Or.inl rfl) with
+                                  ⟨nextSt, rfl, h_m2⟩
+                                rw [h_m2] at h_step_body
+                                rw [h_step_body]
+                                exact ih h_st
                             | some stepNode =>
                               rw [h_di] at h_st
                               dsimp only at h_st
@@ -12037,9 +13074,15 @@ def evalCallTerminatorUnified
               with
               | .some stepNode => stepNode
               | .none =>
-                MirStepNode.extCall
-                  { defPath := target.defPath, typeArgs := target.typeArgs, args := argVals, memory := s.memory }
-                  (resumeExternalCall s locals' destination targetBb unwind)
+                match
+                  evalUnlinkedPtrAccessCall? s target bodyLocalDecls bodyLayouts argOps argVals
+                    locals' destination (.some targetBb)
+                with
+                | .some stepNode => stepNode
+                | .none =>
+                  MirStepNode.extCall
+                    { defPath := target.defPath, typeArgs := target.typeArgs, args := argVals, memory := s.memory }
+                    (resumeExternalCall s locals' destination targetBb unwind)
         | .none =>
           match target.isIndirect with
           | false =>
@@ -12062,9 +13105,15 @@ def evalCallTerminatorUnified
                   with
                   | .some stepNode => stepNode
                   | .none =>
-                    MirStepNode.extCall
-                      { defPath := target.defPath, typeArgs := target.typeArgs, args := argVals, memory := s.memory }
-                      (resumeExternalDivergingCall s locals' unwind)
+                    match
+                      evalUnlinkedPtrAccessCall? s target bodyLocalDecls bodyLayouts argOps argVals
+                        locals' destination .none
+                    with
+                    | .some stepNode => stepNode
+                    | .none =>
+                      MirStepNode.extCall
+                        { defPath := target.defPath, typeArgs := target.typeArgs, args := argVals, memory := s.memory }
+                        (resumeExternalDivergingCall s locals' unwind)
           | true =>
             match isGenericClosureArityMismatch s.memory.callees target.defPath target.typeArgs with
             | true => MirStepNode.unsupported
@@ -13855,7 +14904,16 @@ private theorem stepMirFn_ret_normal_activeCallee_ceil
                             target (bodyLocalDeclsOf (some (s.memory.activeCallee.getD body)))
                             (s.memory.activeCallee.getD body).layouts
                             argOps argVals locals' dst targetBb unw with
-                        | none => rintro ⟨⟩
+                        | none =>
+                          dsimp only
+                          cases h_ul : evalUnlinkedPtrAccessCall? s target
+                              (bodyLocalDeclsOf (some (s.memory.activeCallee.getD body)))
+                              (s.memory.activeCallee.getD body).layouts argOps argVals locals' dst
+                              (some targetBb) with
+                          | none => rintro ⟨⟩
+                          | some n =>
+                            rcases evalUnlinkedPtrAccessCall?_isStmtNode _ _ _ _ _ _ _ _ _ h_ul with
+                              ⟨_, rfl⟩ | ⟨_, rfl⟩ | rfl <;> rintro ⟨⟩
                         | some stepNode =>
                           intro h
                           exact False.elim (evalDirectRustIntrinsic?_ne_ret_normal _ _ _ _ _ _ _ _ _ _ _ _ h_di _ _ h)
@@ -13879,7 +14937,14 @@ private theorem stepMirFn_ret_normal_activeCallee_ceil
                             rcases evalDivergingRustIntrinsic?_eq_none_or_fault s target
                                 (bodyLocalDeclsOf (some (s.memory.activeCallee.getD body)))
                                 (s.memory.activeCallee.getD body).layouts argOps argVals locals' dst with
-                              h_di | ⟨fk, h_di⟩ | h_di <;> (rw [h_di]; rintro ⟨⟩)
+                              h_di | ⟨fk, h_di⟩ | h_di <;> rw [h_di] <;>
+                              first
+                              | rintro ⟨⟩
+                              | (dsimp only
+                                 rcases evalUnlinkedPtrAccessCall?_diverging_eq_none_or_fault s target
+                                     (bodyLocalDeclsOf (some (s.memory.activeCallee.getD body)))
+                                     (s.memory.activeCallee.getD body).layouts argOps argVals locals' dst with
+                                   h_ul | ⟨fk', h_ul⟩ | h_ul <;> (rw [h_ul]; rintro ⟨⟩))
                           | true =>
                             dsimp only
                             cases h_a : applyUnwindAction s locals' s.memory unw
@@ -19923,7 +20988,8 @@ theorem PureMirModularConverges.call_modular
           writePurePlaceValue envAfterArgs destination retVal = .ok updatedEnv ∧
           PureMirModularConverges contract body callees
             { bb := targetBb, stmtIdx := 0, env := updatedEnv } post traitImpls)
-    (h_not_intrinsic : classifyRustIntrinsic? defPath = none := by decide) :
+    (h_not_intrinsic : classifyRustIntrinsic? defPath = none := by decide)
+    (h_not_ptr : classifyUnlinkedPtrAccess? defPath = none := by decide) :
     PureMirModularConverges contract body callees ps post traitImpls := by
   intro m hm h_ruc
   have h_stmt_none : get? bb.statements ps.stmtIdx = none := by
@@ -19968,6 +21034,8 @@ theorem PureMirModularConverges.call_modular
       rw [h_not_exact]
       dsimp only [evalDirectRustIntrinsic?]
       rw [h_not_intrinsic]
+      dsimp only [evalUnlinkedPtrAccessCall?]
+      rw [h_not_ptr]
   rw [h_step_eq]
   dsimp only [MirStepNode.extCall, Trusted.ITree.ITreeF.map, mirModularWP,
     MirCallContract.toCallContract]
@@ -20049,7 +21117,8 @@ theorem PureMirModularConverges.call_poly_external_spec
               sidecarBody extraPre extraPost)
             body callees
             { bb := targetBb, stmtIdx := 0, env := updatedEnv } post traitImpls)
-    (h_not_intrinsic : classifyRustIntrinsic? targetDefPath = none := by decide) :
+    (h_not_intrinsic : classifyRustIntrinsic? targetDefPath = none := by decide)
+    (h_not_ptr : classifyUnlinkedPtrAccess? targetDefPath = none := by decide) :
     PureMirModularConverges
       (polyExternalSpecCallContract targetDefPath expectedTypeArgs
         sidecarBody extraPre extraPost)
@@ -20068,7 +21137,7 @@ theorem PureMirModularConverges.call_poly_external_spec
       · exact False.elim hp
       · rw [hp.1.2.1, hm.2.2.1])
     h_after
-    h_not_intrinsic
+    h_not_intrinsic h_not_ptr
   rcases h_unwind with hu | hu | h_nu
   · exact Or.inl hu
   · exact Or.inr (Or.inl hu)
@@ -20127,7 +21196,8 @@ theorem PureMirModularConverges.call_external_spec
             (externalSpecCallContract targetDefPath sidecarBody extraPre extraPost)
             body callees
             { bb := targetBb, stmtIdx := 0, env := updatedEnv } post tr')
-    (h_not_intrinsic : classifyRustIntrinsic? targetDefPath = none := by decide) :
+    (h_not_intrinsic : classifyRustIntrinsic? targetDefPath = none := by decide)
+    (h_not_ptr : classifyUnlinkedPtrAccess? targetDefPath = none := by decide) :
     PureMirModularConverges
       (externalSpecCallContract targetDefPath sidecarBody extraPre extraPost)
       body callees ps post traitImpls := by
@@ -20174,6 +21244,8 @@ theorem PureMirModularConverges.call_external_spec
       rw [h_not_exact]
       dsimp only [evalDirectRustIntrinsic?]
       rw [h_not_intrinsic]
+      dsimp only [evalUnlinkedPtrAccessCall?]
+      rw [h_not_ptr]
   rw [h_step_eq]
   dsimp only [MirStepNode.extCall, Trusted.ITree.ITreeF.map, mirModularWP,
     MirCallContract.toCallContract]
@@ -20259,7 +21331,8 @@ theorem PureMirModularConverges.call_intrinsic
         (pureRustIntrinsicContract pointerBytes ubChecksEnabled rtEval)
         body callees
         { bb := targetBb, stmtIdx := 0, env := updatedEnv } post traitImpls)
-    (h_not_intrinsic : classifyRustIntrinsic? defPath = none := by decide) :
+    (h_not_intrinsic : classifyRustIntrinsic? defPath = none := by decide)
+    (h_not_ptr : classifyUnlinkedPtrAccess? defPath = none := by decide) :
     PureMirModularConverges
       (pureRustIntrinsicContract pointerBytes ubChecksEnabled rtEval)
       body callees ps post traitImpls := by
@@ -20281,7 +21354,7 @@ theorem PureMirModularConverges.call_intrinsic
     (fun rv h_eq => by
       subst h_eq
       exact ⟨updatedEnv, h_wr, h_after⟩)
-    h_not_intrinsic
+    h_not_intrinsic h_not_ptr
 
 /--
 1-step modular call rule parameterized by a subsumed sub-contract `subContract`
@@ -20364,7 +21437,8 @@ theorem PureMirModularConverges.call_modular_sub
           writePurePlaceValue envAfterArgs destination retVal = .ok updatedEnv ∧
           PureMirModularConverges contract body callees
             { bb := targetBb, stmtIdx := 0, env := updatedEnv } post traitImpls)
-    (h_not_intrinsic : classifyRustIntrinsic? defPath = none := by decide) :
+    (h_not_intrinsic : classifyRustIntrinsic? defPath = none := by decide)
+    (h_not_ptr : classifyUnlinkedPtrAccess? defPath = none := by decide) :
     PureMirModularConverges contract body callees ps post traitImpls := by
   refine PureMirModularConverges.call_modular
     h_phase h_bb h_end h_term h_dst_pure h_args_pure h_def h_args h_lookup
@@ -20377,7 +21451,7 @@ theorem PureMirModularConverges.call_modular_sub
     (fun m panicMem hm hp =>
       h_panic_stack m panicMem hm ((h_sub _ (h_contract_pre m hm)).2 _ hp))
     h_after
-    h_not_intrinsic
+    h_not_intrinsic h_not_ptr
   rcases h_contract_panic with hu | hu | h_np
   · exact Or.inl hu
   · exact Or.inr (Or.inl hu)
@@ -20439,7 +21513,8 @@ theorem PureMirModularConverges.call_poly_external_spec_sub
           writePurePlaceValue envAfterArgs destination retVal = .ok updatedEnv ∧
           PureMirModularConverges contract body callees
             { bb := targetBb, stmtIdx := 0, env := updatedEnv } post traitImpls)
-    (h_not_intrinsic : classifyRustIntrinsic? targetDefPath = none := by decide) :
+    (h_not_intrinsic : classifyRustIntrinsic? targetDefPath = none := by decide)
+    (h_not_ptr : classifyUnlinkedPtrAccess? targetDefPath = none := by decide) :
     PureMirModularConverges contract body callees ps post traitImpls := by
   refine PureMirModularConverges.call_modular_sub h_sub
     h_phase h_bb h_end h_term h_dst_pure h_args_pure h_def h_args
@@ -20455,7 +21530,7 @@ theorem PureMirModularConverges.call_poly_external_spec_sub
       · exact False.elim hp
       · rw [hp.1.2.1, hm.2.2.1])
     h_after
-    h_not_intrinsic
+    h_not_intrinsic h_not_ptr
   rcases h_unwind with hu | hu | h_nu
   · exact Or.inl hu
   · exact Or.inr (Or.inl hu)
@@ -20517,7 +21592,8 @@ theorem PureMirModularConverges.call_external_spec_sub
           writePurePlaceValue envAfterArgs destination retVal = .ok updatedEnv ∧
           PureMirModularConverges contract body callees
             { bb := targetBb, stmtIdx := 0, env := updatedEnv } post tr')
-    (h_not_intrinsic : classifyRustIntrinsic? targetDefPath = none := by decide) :
+    (h_not_intrinsic : classifyRustIntrinsic? targetDefPath = none := by decide)
+    (h_not_ptr : classifyUnlinkedPtrAccess? targetDefPath = none := by decide) :
     PureMirModularConverges contract body callees ps post traitImpls := by
   intro m hm h_ruc
   have h_stmt_none : get? bb.statements ps.stmtIdx = none := by
@@ -20562,6 +21638,8 @@ theorem PureMirModularConverges.call_external_spec_sub
       rw [h_not_exact]
       dsimp only [evalDirectRustIntrinsic?]
       rw [h_not_intrinsic]
+      dsimp only [evalUnlinkedPtrAccessCall?]
+      rw [h_not_ptr]
   rw [h_step_eq]
   dsimp only [MirStepNode.extCall, Trusted.ITree.ITreeF.map, mirModularWP,
     MirCallContract.toCallContract]
@@ -20661,7 +21739,8 @@ theorem PureMirModularConverges.call_intrinsic_sub
     (h_after :
       PureMirModularConverges contract body callees
         { bb := targetBb, stmtIdx := 0, env := updatedEnv } post traitImpls)
-    (h_not_intrinsic : classifyRustIntrinsic? defPath = none := by decide) :
+    (h_not_intrinsic : classifyRustIntrinsic? defPath = none := by decide)
+    (h_not_ptr : classifyUnlinkedPtrAccess? defPath = none := by decide) :
     PureMirModularConverges contract body callees ps post traitImpls := by
   refine PureMirModularConverges.call_modular_sub
     (calleePost := (· = retVal))
@@ -20681,7 +21760,7 @@ theorem PureMirModularConverges.call_intrinsic_sub
     (fun rv h_eq => by
       subst h_eq
       exact ⟨updatedEnv, h_wr, h_after⟩)
-    h_not_intrinsic
+    h_not_intrinsic h_not_ptr
 
 theorem bswapLoop_eq_pureBswapLoop (n b a : Nat) :
     bswapLoop n b a = pureBswapLoop n b a := by
@@ -24920,6 +25999,7 @@ theorem PureMirModularConverges.call_diverging_modular_sub
       isDirectExactDivTarget
         { defPath := defPath, typeArgs := extractCalleeTypeArgs func, fnSig := none, isIndirect := false } = false := by decide)
     (h_not_intrinsic : classifyRustIntrinsic? defPath = none := by decide)
+    (h_not_ptr : classifyUnlinkedPtrAccess? defPath = none := by decide)
     (h_contract_pre :
       ∀ m : Memory,
         ModularRootMemory body callees traitImpls m →
@@ -25016,6 +26096,8 @@ theorem PureMirModularConverges.call_diverging_modular_sub
       rw [h_not_unreach, h_not_abort, h_not_unwind]
       dsimp only [evalDivergingRustIntrinsic?]
       rw [h_not_exact, h_not_intrinsic]
+      dsimp only [evalUnlinkedPtrAccessCall?]
+      rw [h_not_ptr]
   rw [h_step_eq]
   dsimp only [MirStepNode.extCall, Trusted.ITree.ITreeF.map, mirModularWP,
     MirCallContract.toCallContract]

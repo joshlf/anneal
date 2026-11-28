@@ -2108,6 +2108,7 @@ theorem mir_evalTerminator_diverging_call_external_corresponds
     (hNotPanic : isUnwindingPanicDefPath defPath = false)
     (hNotIntr : classifyRustIntrinsic? defPath = .none := by rfl)
     (hNotExact : stringEq defPath "core::intrinsics::exact_div" = false := by rfl)
+    (hNotPtr : classifyUnlinkedPtrAccess? defPath = .none := by rfl)
     (hArgs :
       evalOperandsWithBodyCast
         s.frame.locals
@@ -2135,7 +2136,7 @@ theorem mir_evalTerminator_diverging_call_external_corresponds
   refine ⟨?_, ?_, ?_, ?_⟩
   · simp only [evalTerminator, bodyLocalDeclsOf, resolveCallTarget, hFunc, hArgs,
       hNotUnreach, hFindNone, hNotAbort, hNotPanic, evalDivergingRustIntrinsic?,
-      isDirectExactDivTarget, hNotExact, hNotIntr]
+      isDirectExactDivTarget, hNotExact, hNotIntr, evalUnlinkedPtrAccessCall?, hNotPtr]
   · intro retVal memAfter
     rfl
   · intro memAfter
@@ -2444,6 +2445,7 @@ theorem mir_evalTerminator_diverging_call_partition_and_cleanup_chain
       isAbortingPanicDefPath defPath = false →
       isUnwindingPanicDefPath defPath = false →
       classifyRustIntrinsic? defPath = .none →
+      classifyUnlinkedPtrAccess? defPath = .none →
       stringEq defPath "core::intrinsics::exact_div" = false →
       evalTerminator s ⟨.call func argOps destination .none unwind, span⟩ (.some callerBody) =
         MirStepNode.extCall
@@ -2469,10 +2471,10 @@ theorem mir_evalTerminator_diverging_call_partition_and_cleanup_chain
     simp only [evalTerminator, bodyLocalDeclsOf, resolveCallTarget, hFunc, hArgs, hFindNone,
       hNotUnreach, hNotAbort, hPanic]
     cases applyUnwindAction s locals' s.memory unwind <;> rfl
-  · intro hFindNone hNotUnreach hNotAbort hNotPanic hNotIntr hNotExact
+  · intro hFindNone hNotUnreach hNotAbort hNotPanic hNotIntr hNotPtr hNotExact
     simp only [evalTerminator, bodyLocalDeclsOf, resolveCallTarget, hFunc, hArgs, hFindNone,
       hNotUnreach, hNotAbort, hNotPanic, evalDivergingRustIntrinsic?, isDirectExactDivTarget,
-      hNotExact, hNotIntr]
+      hNotExact, hNotIntr, evalUnlinkedPtrAccessCall?, hNotPtr]
   · refine ⟨rfl, ?_, ?_, rfl⟩
     · simp [evalTerminator, pushDivergingCalleeFrame, unwindFromCallStack, restoreCallerProtectors]
     · intro hNil hCeil

@@ -12954,7 +12954,9 @@ theorem evalNonSelectIntrinsicCall_cases
       argOps argVals locals' destination targetBb
   | copyNonOverlapping | writeBytes | copy | compareBytes | rawEq
   | typedSwapNonOverlapping | ptrOffsetFrom | ptrOffsetFromUnsigned
-  | ptrMask | blackBox =>
+  | ptrMask | blackBox | volatileLoad | unalignedVolatileLoad | volatileStore
+  | unalignedVolatileStore | volatileCopyNonOverlappingMemory | volatileCopyMemory
+  | volatileSetMemory =>
     exact Or.inr (Or.inr fun _ => rfl)
 
 theorem writePlaceValue_deref_nil_borrows
