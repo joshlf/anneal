@@ -13838,10 +13838,12 @@ def isUninhabitedTy
     (fuel : Nat)
     (ty : Ty) :
     Bool :=
-  match consistentExplicitLayout? layouts ty with
-  | .some (_, l) =>
-    Bool.or l.isUninhabited (match l.variants with | .empty => true | _ => false)
-  | .none => isUninhabitedRigidTy localDecls layouts fuel ty.kind
+  let layoutUninhab :=
+    match consistentExplicitLayout? layouts ty with
+    | .some (_, l) =>
+      Bool.or l.isUninhabited (match l.variants with | .empty => true | _ => false)
+    | .none => false
+  Bool.or layoutUninhab (isUninhabitedRigidTy localDecls layouts fuel ty.kind)
 
 /--
 Test whether a thin reference `&T` / `&mut T` points to a sized,

@@ -13326,7 +13326,10 @@ theorem evalByteCast_adt_multiple_enum_explicit_to_scalar_ok
     (h_pw : layoutPointerBytes layouts = 8 ∨ (dst ≠ .uint .wsize ∧ dst ≠ .int .wsize) := by
       first | exact Or.inl rfl | (left; assumption) | exact Or.inr ⟨(by intro h; cases h), (by intro h; cases h)⟩)
     (hAllFieldless : allVariantShapesFieldless variantShapes = true := by
-      first | decide | assumption) :
+      first | decide | assumption)
+    (hDiscrsLen : l.variantDiscriminants = [] ∨
+      Trusted.Sequence.length l.variantDiscriminants = Trusted.Sequence.length variantShapes := by
+      first | simp | assumption) :
     let dstTy : Ty := { kind := dst.toTrustedRigidTy m pointee, layoutIdx := dstLIdx }
     evalByteCast locals op dstTy mem localDecls layouts =
       ok (.scalar ⟨discrBits, dst.sizeBytes .bits64⟩) locals' mem ∧
@@ -13354,7 +13357,7 @@ theorem evalByteCast_adt_multiple_enum_explicit_to_scalar_ok
         some (encodeLittleEndianBytes discrBits (dst.sizeBytes .bits64) none) := by
     have hRt := adt_multiple_enum_explicit_discriminant_encode layouts defPath args srcLIdx l
       bitsWidth varIdx discrBits signed validRange variantShapes memoryOrder varMemOrder
-      hLookup hInhab hVar hFields hNz hWidth hGetVar hEncDiscr hAllFieldless
+      hLookup hInhab hVar hFields hNz hWidth hGetVar hEncDiscr hAllFieldless hDiscrsLen
     rw [hLSz] at hRt
     exact hRt
   have hEnc : encodeByteCastSourceBytes layouts (resolveTyWithLocalDecls localDecls layouts srcTy)
@@ -13422,9 +13425,14 @@ theorem evalByteCast_adt_multiple_enum_to_scalar_ok
   (evalByteCast_adt_multiple_enum_explicit_to_scalar_ok locals locals' op mem localDecls layouts
     defPath args srcLIdx dstLIdx l bitsWidth varIdx varIdx signed validRange variantShapes
     memoryOrder varMemOrder m pointee dst hDstInt hVarLt hInRange hSrcLIdx hLookup hInhab hVar
-    hFields hLSz hWidth hGetVar (by simp [resolveEnumDiscriminantForVariant, hNoDiscr])
+    hFields hLSz hWidth hGetVar
+    (by
+      unfold resolveEnumDiscriminantForVariant
+      rw [hNoDiscr, hLSz]; dsimp only
+      unfold Nat.blt
+      rw [Nat.ble_eq.mpr hVarLt, hInRange]; rfl)
     (by simp [resolveEnumVariantIdxByTag, hNoDiscr]) hOp hTy hNot32 (Or.inl h_pw)
-    hAllFieldless).1
+    hAllFieldless (Or.inl hNoDiscr)).1
 
 /--
 **Uninhabited single-variant `.primitive` wrapper ADTs fail closed (`evalByteCast_adt_primitive_uninhabited_unsupported`).**

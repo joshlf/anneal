@@ -3887,57 +3887,120 @@ theorem adt_multiple_enum_fieldless_isIntoBytes
   cases hAF : allVariantShapesFieldless variantShapes
   · rw [hAF] at hEnc; dsimp only at hEnc; nomatch hEnc
   rw [hAF] at hEnc
-  dsimp only at hEnc
-  cases v with
-  | aggregate varIdx fieldVals =>
+  cases tagLayout with
+  | union _ => dsimp only at hEnc; nomatch hEnc
+  | initialized pk vr =>
     dsimp only at hEnc
-    rw [hFields, hWidth] at hEnc
-    cases hGet : get? variantShapes varIdx <;> rw [hGet] at hEnc
-    · nomatch hEnc
-    case some varShape =>
-      cases varShape with
-      | arbitrary varOffsets varMemOrder =>
-        have hNil := hFieldless varIdx varOffsets varMemOrder hGet
-        subst hNil
-        dsimp only at hEnc
-        have hGet0 : get? ([{ bytes := 0 }] : List Size) 0 = some { bytes := 0 } := rfl
-        rw [hGet0] at hEnc
-        dsimp only at hEnc
-        cases hDiscr :
-          resolveEnumDiscriminantForVariant tagLayout l.size.bytes l.variantDiscriminants varIdx <;>
-          rw [hDiscr] at hEnc
-        · nomatch hEnc
-        case some tagBits =>
+    cases hD : l.variantDiscriminants with
+    | nil =>
+      rw [hD] at hEnc; dsimp only at hEnc
+      cases v with
+      | aggregate varIdx fieldVals =>
+        cases fieldVals with
+        | cons _ _ => nomatch hEnc
+        | nil =>
           dsimp only at hEnc
-          cases hTagEnc : encodeScalarBytes ⟨tagBits, l.size.bytes⟩ none <;> rw [hTagEnc] at hEnc
+          rw [hWidth] at hEnc
+          cases hGet : get? variantShapes varIdx <;> rw [hGet] at hEnc
           · nomatch hEnc
-          case some tagBytes =>
-            dsimp only at hEnc
-            have ⟨hTagLen, hTagInit⟩ :=
-              encodeScalarBytes_length_and_init ⟨tagBits, l.size.bytes⟩ none tagBytes hTagEnc
-            dsimp only at hTagLen
-            have hWrite :
-                writeAbstractBytesAt (replicateUninitBytes l.size.bytes) 0 tagBytes =
-                  some tagBytes := by
-              rw [replicateUninitBytes_eq_replicate]
-              have hRep :
-                  List.replicate l.size.bytes AbstractByte.uninit =
-                    ([] : List AbstractByte) ++ List.replicate (tagBytes.length + 0) .uninit := by
-                change List.replicate l.size.bytes AbstractByte.uninit =
-                  List.replicate (length tagBytes) AbstractByte.uninit
-                rw [hTagLen]
-              rw [hRep]
-              simpa using writeAbstractBytesAt_append_replicate [] tagBytes 0
-            rw [hWrite] at hEnc
-            dsimp only at hEnc
-            cases fieldVals with
-            | nil =>
-              injection hEnc with hBs
-              subst hBs
-              exact ⟨hTagLen, hTagInit⟩
-            | cons _ _ => nomatch hEnc
+          case some varShape =>
+            cases varShape with
+            | arbitrary varOffsets varMemOrder =>
+              have hNil := hFieldless varIdx varOffsets varMemOrder hGet
+              subst hNil
+              dsimp only at hEnc
+              rw [hFields] at hEnc
+              dsimp only at hEnc
+              have hGet0 : get? ([{ bytes := 0 }] : List Size) 0 = some { bytes := 0 } := rfl
+              rw [hGet0] at hEnc
+              dsimp only at hEnc
+              cases hDiscr :
+                resolveEnumDiscriminantForVariant (.initialized pk vr) l.size.bytes [] varIdx <;>
+                rw [hDiscr] at hEnc
+              · nomatch hEnc
+              case some tagBits =>
+                dsimp only at hEnc
+                cases hTagEnc : encodeScalarBytes ⟨tagBits, l.size.bytes⟩ none <;> rw [hTagEnc] at hEnc
+                · nomatch hEnc
+                case some tagBytes =>
+                  dsimp only at hEnc
+                  have ⟨hTagLen, hTagInit⟩ :=
+                    encodeScalarBytes_length_and_init ⟨tagBits, l.size.bytes⟩ none tagBytes hTagEnc
+                  dsimp only at hTagLen
+                  have hWrite :
+                      writeAbstractBytesAt (replicateUninitBytes l.size.bytes) 0 tagBytes =
+                        some tagBytes := by
+                    rw [replicateUninitBytes_eq_replicate]
+                    have hRep :
+                        List.replicate l.size.bytes AbstractByte.uninit =
+                          ([] : List AbstractByte) ++ List.replicate (tagBytes.length + 0) .uninit := by
+                      change List.replicate l.size.bytes AbstractByte.uninit =
+                        List.replicate (length tagBytes) AbstractByte.uninit
+                      rw [hTagLen]
+                    rw [hRep]
+                    simpa using writeAbstractBytesAt_append_replicate [] tagBytes 0
+                  rw [hWrite] at hEnc
+                  injection hEnc with hBs
+                  subst hBs
+                  exact ⟨hTagLen, hTagInit⟩
+            | _ => nomatch hEnc
       | _ => nomatch hEnc
-  | _ => nomatch hEnc
+    | cons d ds =>
+      rw [hD] at hEnc; dsimp only at hEnc
+      cases hDC : Nat.beq (length (d :: ds)) (length variantShapes)
+      · rw [hDC] at hEnc; dsimp only at hEnc; nomatch hEnc
+      rw [hDC] at hEnc
+      cases v with
+      | aggregate varIdx fieldVals =>
+        cases fieldVals with
+        | cons _ _ => nomatch hEnc
+        | nil =>
+          dsimp only at hEnc
+          rw [hWidth] at hEnc
+          cases hGet : get? variantShapes varIdx <;> rw [hGet] at hEnc
+          · nomatch hEnc
+          case some varShape =>
+            cases varShape with
+            | arbitrary varOffsets varMemOrder =>
+              have hNil := hFieldless varIdx varOffsets varMemOrder hGet
+              subst hNil
+              dsimp only at hEnc
+              rw [hFields] at hEnc
+              dsimp only at hEnc
+              have hGet0 : get? ([{ bytes := 0 }] : List Size) 0 = some { bytes := 0 } := rfl
+              rw [hGet0] at hEnc
+              dsimp only at hEnc
+              cases hDiscr :
+                resolveEnumDiscriminantForVariant (.initialized pk vr) l.size.bytes (d :: ds) varIdx <;>
+                rw [hDiscr] at hEnc
+              · nomatch hEnc
+              case some tagBits =>
+                dsimp only at hEnc
+                cases hTagEnc : encodeScalarBytes ⟨tagBits, l.size.bytes⟩ none <;> rw [hTagEnc] at hEnc
+                · nomatch hEnc
+                case some tagBytes =>
+                  dsimp only at hEnc
+                  have ⟨hTagLen, hTagInit⟩ :=
+                    encodeScalarBytes_length_and_init ⟨tagBits, l.size.bytes⟩ none tagBytes hTagEnc
+                  dsimp only at hTagLen
+                  have hWrite :
+                      writeAbstractBytesAt (replicateUninitBytes l.size.bytes) 0 tagBytes =
+                        some tagBytes := by
+                    rw [replicateUninitBytes_eq_replicate]
+                    have hRep :
+                        List.replicate l.size.bytes AbstractByte.uninit =
+                          ([] : List AbstractByte) ++ List.replicate (tagBytes.length + 0) .uninit := by
+                      change List.replicate l.size.bytes AbstractByte.uninit =
+                        List.replicate (length tagBytes) AbstractByte.uninit
+                      rw [hTagLen]
+                    rw [hRep]
+                    simpa using writeAbstractBytesAt_append_replicate [] tagBytes 0
+                  rw [hWrite] at hEnc
+                  injection hEnc with hBs
+                  subst hBs
+                  exact ⟨hTagLen, hTagInit⟩
+            | _ => nomatch hEnc
+      | _ => nomatch hEnc
 
 /--
 **Divergence (generic `NonZero<T>` niche on the type-argument decoding path).**
@@ -4009,7 +4072,9 @@ theorem adt_multiple_enum_explicit_discriminant_encode
     (hEncDiscr :
       resolveEnumDiscriminantForVariant (.initialized (.int bitsWidth signed) validRange)
         l.size.bytes l.variantDiscriminants varIdx = some discrBits)
-    (hAllFieldless : allVariantShapesFieldless variantShapes = true := by decide) :
+    (hAllFieldless : allVariantShapesFieldless variantShapes = true := by decide)
+    (hDiscrsLen : l.variantDiscriminants = [] ∨ length l.variantDiscriminants = length variantShapes := by
+      first | simp | assumption) :
     encodeValueToBytes defaultCodecFuel layouts { kind := .adt defPath args, layoutIdx := idx }
         (.aggregate varIdx []) =
       some (encodeLittleEndianBytes discrBits l.size.bytes none) := by
@@ -4023,32 +4088,77 @@ theorem adt_multiple_enum_explicit_discriminant_encode
   dsimp only
   rw [hAllFieldless]
   dsimp only
-  rw [hFields, show scalarLayoutByteWidth (.initialized (.int bitsWidth signed) validRange) (layoutPointerBytes layouts) =
-    some l.size.bytes from hWidth, hGetVar]
-  dsimp only
-  have hGet0 : get? ([{ bytes := 0 }] : List Size) 0 = some { bytes := 0 } := rfl
-  rw [hGet0]
-  dsimp only
-  rw [hEncDiscr]
-  dsimp only
-  unfold encodeScalarBytes
-  dsimp only
-  rw [hNz]
-  dsimp only
-  have hWrite :
-      writeAbstractBytesAt (replicateUninitBytes l.size.bytes) 0 tagBytes = some tagBytes := by
-    rw [replicateUninitBytes_eq_replicate]
-    have hTagLen : length tagBytes = l.size.bytes :=
-      length_encodeLittleEndianBytes none l.size.bytes discrBits
-    have hRep :
-        List.replicate l.size.bytes AbstractByte.uninit =
-          ([] : List AbstractByte) ++ List.replicate (tagBytes.length + 0) .uninit := by
-      change List.replicate l.size.bytes AbstractByte.uninit =
-        List.replicate (length tagBytes) AbstractByte.uninit
-      rw [hTagLen]
-    rw [hRep]
-    simpa using writeAbstractBytesAt_append_replicate [] tagBytes 0
-  rw [hWrite]
+  have hFinish :
+      (match scalarLayoutByteWidth (.initialized (.int bitsWidth signed) validRange) (layoutPointerBytes layouts),
+          get? variantShapes varIdx with
+       | some tagSz, some (.arbitrary [] _) =>
+         let tagOffOpt : Option Nat :=
+           match l.fields with
+           | .arbitrary outerOffsets _ =>
+             match get? outerOffsets 0 with
+             | some tagOff => some tagOff.bytes
+             | none => none
+           | .primitive =>
+             match Bool.and (Nat.beq 0 0) (Nat.beq tagSz l.size.bytes) with
+             | true =>
+               match l.backendRepr with
+               | .scalar _ => some 0
+               | _ => none
+             | false => none
+           | _ => none
+         match tagOffOpt with
+         | none => none
+         | some tagOffBytes =>
+           match resolveEnumDiscriminantForVariant (.initialized (.int bitsWidth signed) validRange) tagSz
+             l.variantDiscriminants varIdx with
+           | none => none
+           | some tagBits =>
+             match encodeScalarBytes ⟨tagBits, tagSz⟩ none with
+             | none => none
+             | some tb => writeAbstractBytesAt (replicateUninitBytes l.size.bytes) tagOffBytes tb
+       | _, _ => none) = some tagBytes := by
+    rw [show scalarLayoutByteWidth (.initialized (.int bitsWidth signed) validRange) (layoutPointerBytes layouts) =
+      some l.size.bytes from hWidth, hGetVar]
+    dsimp only
+    rw [hFields]
+    dsimp only
+    have hGet0 : get? ([{ bytes := 0 }] : List Size) 0 = some { bytes := 0 } := rfl
+    rw [hGet0]
+    dsimp only
+    rw [hEncDiscr]
+    dsimp only
+    unfold encodeScalarBytes
+    dsimp only
+    rw [hNz]
+    dsimp only
+    have hWrite :
+        writeAbstractBytesAt (replicateUninitBytes l.size.bytes) 0 tagBytes = some tagBytes := by
+      rw [replicateUninitBytes_eq_replicate]
+      have hTagLen : length tagBytes = l.size.bytes :=
+        length_encodeLittleEndianBytes none l.size.bytes discrBits
+      have hRep :
+          List.replicate l.size.bytes AbstractByte.uninit =
+            ([] : List AbstractByte) ++ List.replicate (tagBytes.length + 0) .uninit := by
+        change List.replicate l.size.bytes AbstractByte.uninit =
+          List.replicate (length tagBytes) AbstractByte.uninit
+        rw [hTagLen]
+      rw [hRep]
+      simpa using writeAbstractBytesAt_append_replicate [] tagBytes 0
+    rw [hWrite]
+  cases hD : l.variantDiscriminants with
+  | nil =>
+    dsimp only
+    rw [← hD]
+    exact hFinish
+  | cons d ds =>
+    dsimp only
+    rcases hDiscrsLen with h0 | hLen
+    · rw [hD] at h0; cases h0
+    · rw [hD] at hLen
+      rw [hLen, Nat.beq_refl]
+      dsimp only
+      rw [← hD]
+      exact hFinish
 
 theorem adt_multiple_enum_explicit_discriminant_roundtrip
     (layouts : LayoutTable) (defPath : DefPath) (args : List RigidTy) (idx : LayoutIdx)
@@ -4082,7 +4192,7 @@ theorem adt_multiple_enum_explicit_discriminant_roundtrip
     | succ k => exact Nat.succ_pos k
   have hEnc := adt_multiple_enum_explicit_discriminant_encode layouts defPath args idx l bitsWidth
     varIdx discrBits signed validRange variantShapes memoryOrder varMemOrder hLookup hInhab hVar
-    hFields hNz hWidth hGetVar hEncDiscr hAllFieldless
+    hFields hNz hWidth hGetVar hEncDiscr hAllFieldless hDiscrsLen
   have hDec :
       decodeValueFromBytes defaultCodecFuel layouts enumTy tagBytes =
         some (.aggregate varIdx []) := by
@@ -4250,7 +4360,11 @@ theorem adt_multiple_enum_encode_decode_roundtrip
   adt_multiple_enum_explicit_discriminant_roundtrip layouts defPath args idx l bitsWidth varIdx
     varIdx signed validRange variantShapes memoryOrder varMemOrder hLookup hInhab hVar hFields hNz
     hWidth hVarLt hInRange hGetVar
-    (by simp [resolveEnumDiscriminantForVariant, hNoDiscr])
+    (by
+      unfold resolveEnumDiscriminantForVariant
+      rw [hNoDiscr]; dsimp only
+      unfold Nat.blt
+      rw [Nat.ble_eq.mpr hVarLt, hInRange]; rfl)
     (by simp [resolveEnumVariantIdxByTag, hNoDiscr])
     hAllFieldless (Or.inl hNoDiscr)
 

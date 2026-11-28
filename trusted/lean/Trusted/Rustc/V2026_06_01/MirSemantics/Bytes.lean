@@ -1623,20 +1623,18 @@ def resolveEnumDiscriminantForVariant
     (variantDiscriminants : List Nat)
     (varIdx : Nat) :
     Option Nat :=
-  match variantDiscriminants with
-  | .nil => .some varIdx
-  | d :: rest =>
-    match get? (d :: rest) varIdx with
-    | .some discrBits =>
-      let inWidth := Nat.blt discrBits (scalarModulus tagSz)
-      let inRange :=
-        match tagLayout with
-        | .initialized _ vr => wrappingRangeContains vr discrBits
-        | .union _ => true
-      match Bool.and inWidth inRange with
-      | true => .some discrBits
-      | false => .none
-    | .none => .none
+  let discrOpt : Option Nat :=
+    match variantDiscriminants with
+    | .nil => .some varIdx
+    | d :: rest => get? (d :: rest) varIdx
+  match discrOpt, tagLayout with
+  | .some discrBits, .initialized _ vr =>
+    let inWidth := Nat.blt discrBits (scalarModulus tagSz)
+    let inRange := wrappingRangeContains vr discrBits
+    match Bool.and inWidth inRange with
+    | true => .some discrBits
+    | false => .none
+  | _, _ => .none
 
 /--
 Test whether every variant shape of a `VariantsShape.multiple` enum is fieldless
@@ -1929,26 +1927,38 @@ def encodeValueToBytes :
               encodeUnionFieldsWith encodeFallback l.size.bytes fieldVals
             | _, _ => .none
           | .multiple tagLayout tagField variantShapes =>
-            -- Only enums whose variants are all fieldless are encoded: their tag field
-            -- holds the discriminant itself (`allVariantShapesFieldless`). A variant
-            -- with fields may host a niche-encoded tag, whose bit pattern `TypeLayout`
-            -- does not determine, so such enums fail closed.
-            match allVariantShapesFieldless variantShapes with
-            | false => .none
-            | true =>
-              match v with
-              | .aggregate varIdx fieldVals =>
-                match
-                  l.fields,
-                  scalarLayoutByteWidth tagLayout ptrBytes,
-                  get? variantShapes varIdx
-                with
-                | .arbitrary outerOffsets _,
-                  .some tagSz,
-                  .some (.arbitrary varOffsets _) =>
-                  match get? outerOffsets tagField with
+            -- Only enums whose variants are all fieldless with an `.initialized`
+            -- tag and consistent `variantDiscriminants` are encoded (matching
+            -- `decodeValueFromBytes` and `validateMultiVariantTagBytes`). A
+            -- variant with fields may host a niche-encoded tag, whose bit
+            -- pattern `TypeLayout` does not determine, so such enums fail closed.
+            match allVariantShapesFieldless variantShapes, tagLayout with
+            | true, .initialized _ _ =>
+              let discrsConsistent : Bool :=
+                match l.variantDiscriminants with
+                | .nil => true
+                | ds => Nat.beq (length ds) (length variantShapes)
+              match discrsConsistent, v with
+              | true, .aggregate varIdx .nil =>
+                match scalarLayoutByteWidth tagLayout ptrBytes, get? variantShapes varIdx with
+                | .some tagSz, .some (.arbitrary .nil _) =>
+                  let tagOffOpt : Option Nat :=
+                    match l.fields with
+                    | .arbitrary outerOffsets _ =>
+                      match get? outerOffsets tagField with
+                      | .some tagOff => .some tagOff.bytes
+                      | .none => .none
+                    | .primitive =>
+                      match Bool.and (Nat.beq tagField 0) (Nat.beq tagSz l.size.bytes) with
+                      | true =>
+                        match l.backendRepr with
+                        | .scalar _ => .some 0
+                        | _ => .none
+                      | false => .none
+                    | _ => .none
+                  match tagOffOpt with
                   | .none => .none
-                  | .some tagOff =>
+                  | .some tagOffBytes =>
                     match
                       resolveEnumDiscriminantForVariant
                         tagLayout
@@ -1961,23 +1971,13 @@ def encodeValueToBytes :
                       match encodeScalarBytes ⟨tagBits, tagSz⟩ .none with
                       | .none => .none
                       | .some tagBytes =>
-                        match
-                          writeAbstractBytesAt
-                            (replicateUninitBytes l.size.bytes)
-                            tagOff.bytes
-                            tagBytes
-                        with
-                        | .none => .none
-                        | .some bufWithTag =>
-                          encodeFieldsAtOffsetsWith
-                            encodeTyped
-                            encodeFallback
-                            varOffsets
-                            .nil
-                            fieldVals
-                            bufWithTag
-                | _, _, _ => .none
-              | _ => .none
+                        writeAbstractBytesAt
+                          (replicateUninitBytes l.size.bytes)
+                          tagOffBytes
+                          tagBytes
+                | _, _ => .none
+              | _, _ => .none
+            | _, _ => .none
     | _ => .none
 
 /--

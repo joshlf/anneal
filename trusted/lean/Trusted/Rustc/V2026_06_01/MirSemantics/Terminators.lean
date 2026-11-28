@@ -7080,7 +7080,7 @@ def rawPtrBareScalarStructLayout?
     (bodyLayouts : LayoutTable)
     (ty : Ty)
     (v : Value) :
-    Option (TypeLayout × Size × ScalarLayout) :=
+    Option (LayoutIdx × TypeLayout × Size × ScalarLayout) :=
   let isBare : Bool :=
     match v with
     | .scalar _ => true
@@ -7089,14 +7089,14 @@ def rawPtrBareScalarStructLayout?
   match isBare, ty.kind with
   | true, .adt _ _ =>
     match resolveConsistentLayout? bodyLocalDecls bodyLayouts ty with
-    | .some (_, l) =>
+    | .some (lIdx, l) =>
       match l.isUninhabited, l.variants, l.fields, l.backendRepr with
-      | false, .single _, .arbitrary (off0 :: .nil) _, .scalar s0 => .some (l, off0, s0)
+      | false, .single _, .arbitrary (off0 :: .nil) _, .scalar s0 => .some (lIdx, l, off0, s0)
       | false, .single _, .arbitrary (_ :: _ :: _) _, .scalar s0 =>
         match scalarLayoutTargetByteWidth bodyLayouts s0 with
         | .some sz0 =>
           match Nat.beq sz0 l.size.bytes with
-          | true => .some (l, { bytes := 0 }, s0)
+          | true => .some (lIdx, l, { bytes := 0 }, s0)
           | false => .none
         | .none => .none
       | _, _, _, _ => .none
@@ -7108,10 +7108,14 @@ Validate the value `v` passed to a raw-pointer store at `ty = T` and encode it
 into its `size_of::<T>()`-byte image:
 1. 3-way validity: a bare scalar or pointer held for a single-scalar struct
    (`rawPtrBareScalarStructLayout?`, such as a `Box<T>` data pointer) is checked
-   against that scalar's layout (`validateScalarLayoutValue`); every other value
-   is checked by `validateBlackBoxValue` (invalid `bool` / `char` / niche / null
-   reference / out-of-range enum variant is `.ub`, unvalidated shapes such as
-   payloaded multi-variant enums are `.unsupported`).
+   against that scalar's layout (`validateScalarLayoutValue`) and, whenever the
+   struct records per-field `fieldLayouts`, its encoded byte image is also
+   validated recursively with `validateTypedBytesForLayoutIdx` so inner
+   discriminant gaps or payloaded multi-variant enums (e.g. `Wrapper(Sparse)` or
+   `Wrapper(Option<bool>)`) cannot bypass field-level validity; every other
+   value is checked by `validateBlackBoxValue` (invalid `bool` / `char` / niche
+   / null reference / out-of-range enum variant is `.ub`, unvalidated shapes
+   such as payloaded multi-variant enums are `.unsupported`).
 2. Encoding: the bare scalar at its field offset when the scalar fills the
    struct exactly, otherwise `encodeRawValueBytes` (padding left `.uninit`),
    falling back to `encodeFieldlessEnumValue?` for fieldless enums. Any encoding
@@ -7143,36 +7147,54 @@ def encodeRawPtrStoreValue
     (v : Value) :
     MemOpRes (List AbstractByte) :=
   let bare? := rawPtrBareScalarStructLayout? bodyLocalDecls bodyLayouts ty v
-  let validity : TypedValidity :=
-    match bare? with
-    | .some (_, _, s0) => validateScalarLayoutValue mem bodyLayouts s0 v
-    | .none => validateBlackBoxValue mem bodyLocalDecls bodyLayouts defaultCodecFuel ty v
-  match validity with
-  | .ub => .ub
-  | .unsupported => .unsupported
-  | .valid =>
-    let encoded? : Option (List AbstractByte) :=
-      match bare? with
-      | .some (l, off0, s0) =>
-        match scalarLayoutTargetByteWidth bodyLayouts s0 with
-        | .some sz0 =>
-          match Bool.and (Nat.beq off0.bytes 0) (Nat.beq sz0 l.size.bytes) with
-          | true => encodeLeafForScalarLayout mem sz0 v
-          | false => .none
-        | .none => .none
-      | .none =>
+  match bare? with
+  | .some (lIdx, l, off0, s0) =>
+    match validateScalarLayoutValue mem bodyLayouts s0 v with
+    | .ub => .ub
+    | .unsupported => .unsupported
+    | .valid =>
+      match scalarLayoutTargetByteWidth bodyLayouts s0 with
+      | .none => .unsupported
+      | .some sz0 =>
+        match Bool.and (Nat.beq off0.bytes 0) (Nat.beq sz0 l.size.bytes) with
+        | false => .unsupported
+        | true =>
+          match encodeLeafForScalarLayout mem sz0 v with
+          | .none => .unsupported
+          | .some bs =>
+            let hasFieldLayouts : Bool :=
+              match l.fields with
+              | .arbitrary offsets _ => Nat.beq (length l.fieldLayouts) (length offsets)
+              | _ => false
+            let fieldValidity : TypedValidity :=
+              match hasFieldLayouts with
+              | true => validateTypedBytesForLayoutIdx mem bodyLayouts defaultCodecFuel lIdx bs
+              | false => .valid
+            match fieldValidity with
+            | .ub => .ub
+            | .unsupported => .unsupported
+            | .valid =>
+              match Nat.beq (length bs) elemSize with
+              | true => .ok bs
+              | false => .unsupported
+  | .none =>
+    match validateBlackBoxValue mem bodyLocalDecls bodyLayouts defaultCodecFuel ty v with
+    | .ub => .ub
+    | .unsupported => .unsupported
+    | .valid =>
+      let encoded? : Option (List AbstractByte) :=
         match encodeRawValueBytes mem bodyLocalDecls bodyLayouts defaultCodecFuel (.some ty) v with
         | .some bs => .some bs
         | .none =>
           match resolveConsistentLayout? bodyLocalDecls bodyLayouts ty with
           | .some (_, l) => encodeFieldlessEnumValue? bodyLayouts l v
           | .none => .none
-    match encoded? with
-    | .none => .unsupported
-    | .some bs =>
-      match Nat.beq (length bs) elemSize with
-      | true => .ok bs
-      | false => .unsupported
+      match encoded? with
+      | .none => .unsupported
+      | .some bs =>
+        match Nat.beq (length bs) elemSize with
+        | true => .ok bs
+        | false => .unsupported
 
 /--
 Evaluate a typed load `f::<T>(src: *const T) -> T` through a raw pointer:
@@ -7307,33 +7329,33 @@ def evalRawPtrLoadCall
           | false =>
             match resolveRawPtrElemLayout? bodyLocalDecls bodyLayouts elemTy elemTyFull with
             | .some (elemSize, elemAlign) =>
-              let reqAlign : Nat :=
-                match requiresAlign with
-                | true => elemAlign
-                | false => 1
-              let isZero := Nat.beq elemSize 0
-              match rawPtrNullAccessStep? isVolatile isZero srcNull with
-              | .some stepNode => stepNode
-              | .none =>
-                match
-                  checkRawPtrAccessAligned
-                    s locals' bodyLocalDecls bodyLayouts srcVal reqAlign (Bool.not isZero)
-                with
-                | .ub => MirStepNode.fail .ub
-                | .unsupported => MirStepNode.unsupported
-                | .ok () =>
-                  match isZero with
-                  | true =>
-                    match decodeRawPtrLoadValue s.memory bodyLocalDecls bodyLayouts elemTyFull .nil with
-                    | .ub => MirStepNode.fail .ub
-                    | .unsupported => MirStepNode.unsupported
-                    | .ok zstVal =>
-                      writeIntrinsicReturnWithProtectors
-                        s bodyLocalDecls bodyLayouts locals' destination targetOpt zstVal
-                  | false =>
-                    match Nat.ble elemSize isizeMax with
-                    | false => MirStepNode.fail .ub
+              match Nat.ble elemSize isizeMax with
+              | false => MirStepNode.fail .ub
+              | true =>
+                let reqAlign : Nat :=
+                  match requiresAlign with
+                  | true => elemAlign
+                  | false => 1
+                let isZero := Nat.beq elemSize 0
+                match rawPtrNullAccessStep? isVolatile isZero srcNull with
+                | .some stepNode => stepNode
+                | .none =>
+                  match
+                    checkRawPtrAccessAligned
+                      s locals' bodyLocalDecls bodyLayouts srcVal reqAlign (Bool.not isZero)
+                  with
+                  | .ub => MirStepNode.fail .ub
+                  | .unsupported => MirStepNode.unsupported
+                  | .ok () =>
+                    match isZero with
                     | true =>
+                      match decodeRawPtrLoadValue s.memory bodyLocalDecls bodyLayouts elemTyFull .nil with
+                      | .ub => MirStepNode.fail .ub
+                      | .unsupported => MirStepNode.unsupported
+                      | .ok zstVal =>
+                        writeIntrinsicReturnWithProtectors
+                          s bodyLocalDecls bodyLayouts locals' destination targetOpt zstVal
+                    | false =>
                       match rawPtrIntAddrAccessStep? isVolatile s.memory ptrBytes srcVal with
                       | .some stepNode => stepNode
                       | .none =>
@@ -7491,39 +7513,39 @@ def evalRawPtrStoreCall
           | false =>
             match resolveRawPtrElemLayout? bodyLocalDecls bodyLayouts elemTy elemTyFull with
             | .some (elemSize, elemAlign) =>
-              let reqAlign : Nat :=
-                match requiresAlign with
-                | true => elemAlign
-                | false => 1
-              let isZero := Nat.beq elemSize 0
-              let storeRes :=
-                encodeRawPtrStoreValue
-                  s.memory bodyLocalDecls bodyLayouts elemTyFull elemSize storedVal
-              match storeRes with
-              | .ub => MirStepNode.fail .ub
-              | _ =>
-                match rawPtrNullAccessStep? isVolatile isZero dstNull with
-                | .some stepNode => stepNode
-                | .none =>
-                  match
-                    checkRawPtrAccessAligned
-                      s locals' bodyLocalDecls bodyLayouts dstVal reqAlign (Bool.not isZero)
-                  with
-                  | .ub => MirStepNode.fail .ub
-                  | .unsupported => MirStepNode.unsupported
-                  | .ok () =>
-                    match storeRes with
+              match Nat.ble elemSize isizeMax with
+              | false => MirStepNode.fail .ub
+              | true =>
+                let reqAlign : Nat :=
+                  match requiresAlign with
+                  | true => elemAlign
+                  | false => 1
+                let isZero := Nat.beq elemSize 0
+                let storeRes :=
+                  encodeRawPtrStoreValue
+                    s.memory bodyLocalDecls bodyLayouts elemTyFull elemSize storedVal
+                match storeRes with
+                | .ub => MirStepNode.fail .ub
+                | _ =>
+                  match rawPtrNullAccessStep? isVolatile isZero dstNull with
+                  | .some stepNode => stepNode
+                  | .none =>
+                    match
+                      checkRawPtrAccessAligned
+                        s locals' bodyLocalDecls bodyLayouts dstVal reqAlign (Bool.not isZero)
+                    with
                     | .ub => MirStepNode.fail .ub
                     | .unsupported => MirStepNode.unsupported
-                    | .ok storedBytes =>
-                      match isZero with
-                      | true =>
-                        writeIntrinsicReturnWithProtectors
-                          s bodyLocalDecls bodyLayouts locals' destination targetOpt .unit
-                      | false =>
-                        match Nat.ble elemSize isizeMax with
-                        | false => MirStepNode.fail .ub
+                    | .ok () =>
+                      match storeRes with
+                      | .ub => MirStepNode.fail .ub
+                      | .unsupported => MirStepNode.unsupported
+                      | .ok storedBytes =>
+                        match isZero with
                         | true =>
+                          writeIntrinsicReturnWithProtectors
+                            s bodyLocalDecls bodyLayouts locals' destination targetOpt .unit
+                        | false =>
                           match rawPtrIntAddrAccessStep? isVolatile s.memory ptrBytes dstVal with
                           | .some stepNode => stepNode
                           | .none =>
@@ -7742,21 +7764,21 @@ def evalVolatileCopyCall
               | _ => MirStepNode.unsupported
             | .ok byteCount =>
               let nonZero := Bool.not (Nat.beq byteCount 0)
-              match
-                checkRawPtrAccessPairAligned
-                  s locals' bodyLocalDecls bodyLayouts dstVal srcVal elemAlign nonZero
-              with
-              | .ub => MirStepNode.fail .ub
-              | .unsupported => MirStepNode.unsupported
-              | .ok () =>
-                match nonZero with
-                | false =>
-                  writeIntrinsicReturnWithProtectors
-                    s bodyLocalDecls bodyLayouts locals' destination targetOpt .unit
-                | true =>
-                  match Bool.or dstNull srcNull with
-                  | true => MirStepNode.fail .ub
+              match Bool.and nonZero (Bool.or dstNull srcNull) with
+              | true => MirStepNode.fail .ub
+              | false =>
+                match
+                  checkRawPtrAccessPairAligned
+                    s locals' bodyLocalDecls bodyLayouts dstVal srcVal elemAlign nonZero
+                with
+                | .ub => MirStepNode.fail .ub
+                | .unsupported => MirStepNode.unsupported
+                | .ok () =>
+                  match nonZero with
                   | false =>
+                    writeIntrinsicReturnWithProtectors
+                      s bodyLocalDecls bodyLayouts locals' destination targetOpt .unit
+                  | true =>
                     match
                       rawAccessIntAddr? s.memory ptrBytes dstVal,
                       rawAccessIntAddr? s.memory ptrBytes srcVal,

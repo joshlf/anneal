@@ -2502,6 +2502,7 @@ theorem encodeRawPtrStoreValue_congr {m₁ m₂ : Memory} (h : MemBGFEq m₁ m�
       encodeRawPtrStoreValue m₂ localDecls layouts ty n v := by
   unfold encodeRawPtrStoreValue
   simp only [validateScalarLayoutValue_congr h, validateBlackBoxValue_congr h,
+    validateTypedBytesForLayoutIdx_congr h,
     encodeLeafForScalarLayout_congr h, encodeRawValueBytes_congr h]
 
 private theorem checkRawPtrAccessPairAligned_rel

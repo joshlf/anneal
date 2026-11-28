@@ -3537,6 +3537,11 @@ def fieldlessEnum {ε : Type}
     exact congrArg some hSize
   encode_toValue := fun e => by
     rcases (hTagValid e).2 with ⟨vm, hGetVar⟩
+    have hInRange : wrappingRangeContains validRange (toTag e) = true := (hTagValid e).1
+    have hLtMod : Nat.blt (toTag e) (scalarModulus sz) = true := by
+      have hB : toTag e < scalarModulus sz := by
+        simpa [scalarModulus, Nat.mul_comm] using hBounds e
+      exact Nat.ble_eq.mpr hB
     have hScalarWidth :
         scalarLayoutByteWidth (.initialized (.int bitsWidth signed) validRange) = some sz :=
       hWidth
@@ -3550,11 +3555,19 @@ def fieldlessEnum {ε : Type}
     dsimp only
     rw [hAllFieldlessB]
     dsimp only
-    rw [hFields, hScalarWidth, hGetVar]
+    rw [hNoDiscr]
+    dsimp only
+    rw [hScalarWidth, hGetVar]
+    dsimp only
+    rw [hFields]
     dsimp only
     have hGet0 : Trusted.Sequence.get? ([{ bytes := 0 }] : List Size) 0 = some { bytes := 0 } := rfl
-    rw [hGet0, hNoDiscr, hSize]
+    rw [hGet0]
     dsimp only
+    unfold resolveEnumDiscriminantForVariant
+    dsimp only
+    rw [hLtMod, hInRange, hSize]
+    simp only [Bool.and_self]
     unfold encodeScalarBytes
     have hBeq0 : Nat.beq sz 0 = false := nat_beq_eq_false_of_ne (by omega)
     dsimp only
