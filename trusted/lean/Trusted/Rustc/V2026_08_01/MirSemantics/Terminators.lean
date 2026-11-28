@@ -7171,7 +7171,9 @@ Checks, in order:
    `.unsupported`), and be inhabited (an uninhabited `T`, including a
    zero-sized one, is `.ub`: no value of `T` can be produced).
 2. `size_of::<T>()` and `align_of::<T>()` must be determined, else
-   `.unsupported`.
+   `.unsupported`; then `size_of::<T>() <= isize::MAX`, else `.ub` (checked
+   before the null and alignment steps so their `.unsupported` outcomes cannot
+   mask an impossible layout).
 3. Null (`rawPtrNullAccessStep?`): `.ub` for `read_unaligned`, a no-op for a
    volatile zero-sized `T`, `.unsupported` for a volatile non-zero-sized `T`.
 4. Alignment (`checkRawPtrAccessAligned`) against `align_of::<T>()` when
@@ -7181,8 +7183,8 @@ Checks, in order:
    result is the unique value decoded from the empty byte image
    (`decodeRawPtrLoadValue`, `.unsupported` if it cannot be determined), for
    any non-null aligned (possibly dangling) pointer.
-6. Otherwise `size_of::<T>() <= isize::MAX`; a provenance-free integer address
-   follows `rawPtrIntAddrAccessStep?` (volatile: `.unsupported`; non-volatile:
+6. Otherwise a provenance-free integer address follows
+   `rawPtrIntAddrAccessStep?` (volatile: `.unsupported`; non-volatile:
    `.ub`, or `.unsupported` after provenance exposure); a provenance pointer is
    read with `readRawPtrEndpointBytes` (live stack or `static` bytes, bounds,
    exact-range Tree Borrows read with active protectors) and decoded with
@@ -7360,15 +7362,18 @@ pointer:
 Checks, in order:
 1. Two arguments with a well-formed thin pointer `dst` (else `.ub`); `T` must
    resolve, be sized, and be inhabited (an uninhabited `T` is `.ub`: `val`
-   cannot exist), with determined size and alignment (else `.unsupported`).
+   cannot exist), with determined size and alignment (else `.unsupported`)
+   and `size_of::<T>() <= isize::MAX` (else `.ub`, before any null or
+   alignment outcome).
 2. `val` is validated and encoded at `T` (`encodeRawPtrStoreValue`); an invalid
    value faults with `.ub` immediately before null/alignment `.unsupported`
    outcomes can mask it.
 3. Null (`rawPtrNullAccessStep?`) and alignment (`checkRawPtrAccessAligned`,
    `align_of::<T>()` when `requiresAlign`, else `1`, even for a zero-sized `T`);
    then any `.unsupported` encoding outcome from step 2 is surfaced.
-4. A zero-sized `T` writes no memory. Otherwise `size_of::<T>() <= isize::MAX`;
-   a provenance-free integer address follows `rawPtrIntAddrAccessStep?`, and a
+4. A zero-sized `T` writes no memory (so no mutability or Tree Borrows check
+   applies, even for an immutable `static`). Otherwise a provenance-free
+   integer address follows `rawPtrIntAddrAccessStep?`, and a
    provenance pointer is written with `writeRawPtrEndpointBytes` (bounds,
    immutable-global `.ub`, exact-range Tree Borrows write with active
    protectors, round-trip commit to the stack local or live `static mut`).
@@ -7586,15 +7591,21 @@ Evaluate a direct call to `core::intrinsics::volatile_copy_nonoverlapping_memory
 3. A zero-sized `T` copies `0` bytes for every `count`; otherwise a
    provenance-carrying `count` is `.unsupported` (after the alignment `.ub`
    check) and `count * size_of::<T>() <= isize::MAX` is required (`.ub`).
-4. Both pointers must be aligned to `align_of::<T>()` even when no byte is
+4. For `byteCount > 0`, a null `dst` or `src` is `.ub` first, before the
+   alignment check, so an indeterminate alignment of the other pointer
+   (`.unsupported`) cannot mask it. Both pointers must then be aligned to
+   `align_of::<T>()` even when no byte is
    copied (`checkRawPtrAccessPairAligned`). When `count * size_of::<T>() = 0`,
    aligned null and aligned dangling pointers are valid (the `"or that number
    must be 0"` waiver in `ptr::copy_nonoverlapping` / `ptr::copy`, matching
    `evalCopyCall` and `evalCopyNonOverlappingWithCount`) while no provenance
    has been exposed, and the call is a no-op.
-5. For `byteCount > 0`: a null `dst` or `src` is `.ub`; a non-null
-   provenance-free integer address on either side is in the
-   outside-all-Rust-allocations volatile regime (`.unsupported`); otherwise
+5. For `byteCount > 0`: a non-null provenance-free integer address on either
+   side is in the outside-all-Rust-allocations volatile regime (`.unsupported`),
+   including a mixed copy whose other side is a Rust allocation that is out of
+   bounds or an immutable `static` (the model does not evaluate the Rust side
+   independently of the target-defined MMIO side, so it fails closed rather
+   than reporting `.ok`; it never reports a false `.ub`); otherwise
    `volatile_copy_nonoverlapping_memory` rejects overlapping ranges of the same
    allocation with `.ub` (`volatileCopyDisjointCheck`), and both copies run
    `evalCopyMemory` (read-snapshot `memmove` of `AbstractByte`s preserving

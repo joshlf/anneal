@@ -1601,11 +1601,12 @@ def resolveEnumVariantIdxByTag
 
 /--
 Resolve the machine discriminant bit pattern to write at `tagField` when
-encoding variant `varIdx` of a `VariantsShape.multiple` enum: when
-`variantDiscriminants` is empty, uses `varIdx` directly (`0 .. n - 1` default
-discriminants); when populated, looks up `variantDiscriminants[varIdx]` and
-validates that it fits in `tagSz` bytes (`< scalarModulus tagSz`) and satisfies
-`tagLayout`'s `WrappingRange`.
+encoding variant `varIdx` of a `VariantsShape.multiple` enum: the candidate is
+`varIdx` itself when `variantDiscriminants` is empty (`0 .. n - 1` default
+discriminants) and `variantDiscriminants[varIdx]` otherwise. In both cases the
+tag layout must be `.initialized _ vr` (a `.union` tag is `.none`) and the
+candidate must fit in `tagSz` bytes (`< scalarModulus tagSz`) and lie in `vr`,
+mirroring the checks `decodeValueFromBytes` applies to the decoded tag.
 
 Reference (`compiler/rustc_abi/src/lib.rs` at commit
 `14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
