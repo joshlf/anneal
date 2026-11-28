@@ -161,7 +161,15 @@ def tLayouts : LayoutTable :=
         lay 8 8 (.scalar (.initialized (.pointer 0) ⟨0, 18446744073709551615⟩)) .primitive (.single 0) false [13], -- 34: *(*const u32)
         lay 8 8 (.scalar (.initialized (.pointer 0) ⟨0, 18446744073709551615⟩)) .primitive (.single 0) false [18], -- 35: *MaybeUninit<u32>
         lay 8 8 (.scalar (.initialized (.pointer 0) ⟨0, 18446744073709551615⟩)) .primitive (.single 0) false [19], -- 36: *AlignedZst
-        lay 8 8 (.scalar (.initialized (.pointer 0) ⟨0, 18446744073709551615⟩)) .primitive (.single 0) false [20]  -- 37: *(&u32)
+        lay 8 8 (.scalar (.initialized (.pointer 0) ⟨0, 18446744073709551615⟩)) .primitive (.single 0) false [20], -- 37: *(&u32)
+        -- 38-41 `[adv ep2-B1]`: the layouts `trusted/rustc-capture` actually emits (it never
+        -- writes `variantDiscriminants`, so the table is empty).
+        lay 1 1 (.scalar (.initialized (.int 8 false) ⟨0, 2⟩)) (.arbitrary [⟨0⟩] [0])
+          (.multiple (.initialized (.int 8 false) ⟨0, 2⟩) 0 [.arbitrary [] [], .arbitrary [] []]),         -- 38: Sparse, no discrs
+        lay 8 8 (.scalar (.initialized (.pointer 0) ⟨0, 18446744073709551615⟩)) .primitive (.single 0) false [38], -- 39: *SparseNoDiscr
+        lay 1 1 (.scalar (.initialized (.int 8 false) ⟨0, 1⟩)) (.arbitrary [⟨0⟩] [0])
+          (.multiple (.initialized (.int 8 false) ⟨0, 1⟩) 0 [.arbitrary [] [], .arbitrary [] []]),         -- 40: Dense2, no discrs
+        lay 8 8 (.scalar (.initialized (.pointer 0) ⟨0, 18446744073709551615⟩)) .primitive (.single 0) false [40]  -- 41: *Dense2NoDiscr
       ] }
 
 def tLayouts32 : LayoutTable :=
@@ -214,12 +222,16 @@ def ptrLayoutFor : RigidTy → Nat
   | .adt "core::mem::maybe_uninit::MaybeUninit" _ => 35
   | .adt "t::AlignedZst" [] => 36
   | .ref _ _ => 37
+  | .adt "t::SparseNoDiscr" [] => 39
+  | .adt "t::Dense2NoDiscr" [] => 41
   | _ => 13
 def tyPtr (m : Mutability) (inner : RigidTy) : Ty := { kind := .rawPtr m inner, layoutIdx := ptrLayoutFor inner }
 def tyUsize : Ty := { kind := .uint .usize, layoutIdx := 14 }
 def tyMU32 : Ty := { kind := .adt "core::mem::maybe_uninit::MaybeUninit" [.uint .u32], layoutIdx := 18 }
 def tyZst16 : Ty := { kind := .adt "t::AlignedZst" [], layoutIdx := 19 }
 def tyRefU32 : Ty := { kind := .ref .not (.uint .u32), layoutIdx := 20 }
+def tySparseND : Ty := { kind := .adt "t::SparseNoDiscr" [], layoutIdx := 38 }
+def tyDense2ND : Ty := { kind := .adt "t::Dense2NoDiscr" [], layoutIdx := 40 }
 
 def ptrConst (m : Mutability) (inner : RigidTy) (allocId off : Nat) : Operand :=
   .constant { ty := tyPtr m inner, val := .scalar (.ptr ⟨allocId, off⟩ 8) }
@@ -252,7 +264,9 @@ def tDecls : List LocalDecl :=
     { ty := { kind := .tuple [.rawPtr .not (.uint .u32)], layoutIdx := 21 }, mutability := .mut, debugName := none },
     { ty := { kind := .tuple [.rawPtr .not (.uint .u32)], layoutIdx := 21 }, mutability := .mut, debugName := none },
     { ty := { kind := .tuple [.rawPtr .mut (.uint .u8), .rawPtr .not (.uint .u8), .uint .usize], layoutIdx := 22 },
-      mutability := .mut, debugName := none } ]
+      mutability := .mut, debugName := none },
+    { ty := tySparseND, mutability := .mut, debugName := none },
+    { ty := tyDense2ND, mutability := .mut, debugName := none } ]
 
 /- Global allocations:
   100: static mut u32 = [0, 0, 0, 0] (align 4, mut)
@@ -311,7 +325,8 @@ def tState : MachineState :=
             .init (.ptr ⟨10, 0⟩ 8),
             .init (.aggregate 0 [.ptr ⟨101, 0⟩ 8]),
             .init (.aggregate 0 [.ptr ⟨102, 1⟩ 8]),
-            .init (.aggregate 0 [.ptr ⟨102, 2⟩ 8, .ptr ⟨102, 0⟩ 8, .scalar ⟨4, 8⟩]) ] },
+            .init (.aggregate 0 [.ptr ⟨102, 2⟩ 8, .ptr ⟨102, 0⟩ 8, .scalar ⟨4, 8⟩]),
+            .uninit, .uninit ] },
     memory :=
       { emptyMemory with
         globals := tAllocs,
@@ -776,6 +791,274 @@ theorem p1_4_mmio_maybeuninit_and_const_eval_select :
         .some [some 1, some 2, some 1, some 2, some 3, some 4, some 7, some 8]) :=
   ⟨rfl, rfl, rfl, rfl, ⟨_, _, rfl, rfl, rfl⟩, ⟨_, _, rfl, rfl, rfl⟩,
    ⟨_, rfl, rfl⟩, ⟨_, rfl, rfl⟩, ⟨_, rfl, rfl⟩⟩
+
+/-! ### 1.7 `[adv ep2-B1]` Discriminating Controls
+
+Each negative witness above is paired here with a positive control (or a second negative
+witness) that isolates the guard it is meant to exercise, so a regression elsewhere (dangling
+pointer, out-of-bounds, wrong layout) cannot satisfy the test for the wrong reason:
+
+* the active-protector `.fail .ub` flips to `.step` once `activeProtectors := []` with the
+  same borrow stack, while `Frozen` reads stay `.step`;
+* exact-range Tree Borrows: an in-range read through tag `10` steps, a read/write one byte past
+  `rangeLen` is `.fail .ub`;
+* `isize::MAX`: the overflow `.fail .ub` fires even on provenance-free volatile MMIO addresses,
+  where an in-range count fails closed `.unsupported` (so it is not an out-of-bounds artifact),
+  on BOTH 64-bit and 32-bit;
+* `PtrByteFrag` through `volatile_copy_memory` / `volatile_set_memory`: a byte copy carries
+  provenance to an unaligned offset, a full overwrite strips it, and a partial overwrite of a
+  relocation fails closed `.unsupported`;
+* `volatile_copy_nonoverlapping_memory` disjointness is exact (adjacent ranges step, a one-byte
+  overlap and `dst = src` with `count = 1` are `.fail .ub`, `count = 0` with `dst = src` steps);
+* zero-byte copies/sets into an immutable `static` step (no false `.ub`), and out-of-bounds
+  sets/copies are `.fail .ub`;
+* `VariantsShape.multiple` positive controls: valid `Dense2`/`Sparse` loads decode to the
+  exact variant index, and a direct `Sparse` gap store is `.fail .ub` in V06.
+-/
+
+def tStateNP2 : MachineState :=
+  { tState with memory := { tState.memory with activeProtectors := [] } }
+
+theorem b1_tree_borrows_protector_and_range_controls :
+    -- Same write through tag 3 that is `.fail .ub` under protector 9 steps without it.
+    (∃ s1,
+      evalTerminator tStateNP2
+        (callTerm "core::ptr::write_unaligned" [.uint .u8]
+          [ptrConst .mut (.uint .u8) 3 0, intConst tyU8 9 1] { local_ := 1, projection := [] } (.some 1))
+        (.some tBody) = .step s1 ∧
+      get? s1.frame.locals 13 = .some (.init (.aggregate 0 [.scalar ⟨9, 1⟩, .scalar ⟨2, 1⟩,
+        .scalar ⟨3, 1⟩, .scalar ⟨4, 1⟩, .scalar ⟨5, 1⟩, .scalar ⟨6, 1⟩, .scalar ⟨7, 1⟩, .scalar ⟨8, 1⟩]))) ∧
+    -- Frozen (protected) and Unique tags still permit reads.
+    (∃ s1, evalTerminator tState
+        (callTerm "core::ptr::read_unaligned" [.uint .u8]
+          [ptrConst .not (.uint .u8) 2 0] { local_ := 1, projection := [] } (.some 1)) (.some tBody) = .step s1) ∧
+    (∃ s1, evalTerminator tState
+        (callTerm "core::ptr::read_unaligned" [.uint .u8]
+          [ptrConst .not (.uint .u8) 3 0] { local_ := 1, projection := [] } (.some 1)) (.some tBody) = .step s1) ∧
+    -- Foreign write through tag 3 disables Frozen tag 2: a later read through tag 2 is `.fail .ub`.
+    (∃ s1,
+      evalTerminator tStateNP2
+        (callTerm "core::ptr::write_unaligned" [.uint .u8]
+          [ptrConst .mut (.uint .u8) 3 0, intConst tyU8 9 1] { local_ := 1, projection := [] } (.some 1))
+        (.some tBody) = .step s1 ∧
+      evalTerminator s1
+        (callTerm "core::ptr::read_unaligned" [.uint .u8]
+          [ptrConst .not (.uint .u8) 2 0] { local_ := 1, projection := [] } (.some 2)) (.some tBody) = .fail .ub) ∧
+    -- Exact range: [4, 8) in range steps; [6, 10) and [5, 9) overrun rangeLen = 8.
+    (∃ s1,
+      evalTerminator tStateNoProt
+        (callTerm "core::ptr::read_unaligned" [.uint .u32]
+          [ptrConst .not (.uint .u32) 10 4] { local_ := 0, projection := [] } (.some 1)) (.some tBody) = .step s1 ∧
+      get? s1.frame.locals 0 = .some (.init (.scalar ⟨0x08070605, 4⟩))) ∧
+    evalTerminator tStateNoProt
+      (callTerm "core::ptr::read_unaligned" [.uint .u32]
+        [ptrConst .not (.uint .u32) 10 6] { local_ := 0, projection := [] } (.some 1)) (.some tBody) = .fail .ub ∧
+    evalTerminator tStateNoProt
+      (callTerm "core::ptr::write_unaligned" [.uint .u32]
+        [ptrConst .mut (.uint .u32) 10 5, intConst tyU32 1 4] { local_ := 1, projection := [] } (.some 1))
+      (.some tBody) = .fail .ub :=
+  ⟨⟨_, rfl, rfl⟩, ⟨_, rfl⟩, ⟨_, rfl⟩, ⟨_, rfl, rfl⟩, ⟨_, rfl, rfl⟩, rfl, rfl⟩
+
+theorem b1_isize_max_not_an_oob_artifact :
+    -- MMIO regime: in-range count fails closed, overflowing count is `.fail .ub` (64-bit).
+    evalTerminator tState
+      (callTerm "core::intrinsics::volatile_copy_memory" [.uint .u32]
+        [intPtrConst .mut (.uint .u32) 0x1000, intPtrConst .not (.uint .u32) 0x2000, intConst tyUsize 1 8]
+        { local_ := 1, projection := [] } (.some 1)) (.some tBody) = .unsupported ∧
+    evalTerminator tState
+      (callTerm "core::intrinsics::volatile_copy_memory" [.uint .u32]
+        [intPtrConst .mut (.uint .u32) 0x1000, intPtrConst .not (.uint .u32) 0x2000, intConst tyUsize (2 ^ 62) 8]
+        { local_ := 1, projection := [] } (.some 1)) (.some tBody) = .fail .ub ∧
+    evalTerminator tState
+      (callTerm "core::intrinsics::volatile_set_memory" [.uint .u8]
+        [intPtrConst .mut (.uint .u8) 0x1000, intConst tyU8 0 1, intConst tyUsize 1 8]
+        { local_ := 1, projection := [] } (.some 1)) (.some tBody) = .unsupported ∧
+    evalTerminator tState
+      (callTerm "core::intrinsics::volatile_set_memory" [.uint .u8]
+        [intPtrConst .mut (.uint .u8) 0x1000, intConst tyU8 0 1, intConst tyUsize (2 ^ 63) 8]
+        { local_ := 1, projection := [] } (.some 1)) (.some tBody) = .fail .ub ∧
+    -- Boundary: count * size = isize::MAX is NOT the overflow guard (MMIO -> `.unsupported`).
+    evalTerminator tState
+      (callTerm "core::intrinsics::volatile_set_memory" [.uint .u8]
+        [intPtrConst .mut (.uint .u8) 0x1000, intConst tyU8 0 1, intConst tyUsize (2 ^ 63 - 1) 8]
+        { local_ := 1, projection := [] } (.some 1)) (.some tBody) = .unsupported ∧
+    -- 32-bit: same split at 2^31 - 1.
+    evalTerminator tState32
+      (callTerm "core::intrinsics::volatile_set_memory" [.uint .u8]
+        [.constant { ty := { kind := .rawPtr .mut (.uint .u8), layoutIdx := 5 }, val := .scalar (.int ⟨0x1000, 4⟩) },
+         .constant { ty := { kind := .uint .u8, layoutIdx := 1 }, val := .scalar (.int ⟨0, 1⟩) },
+         .constant { ty := { kind := .uint .usize, layoutIdx := 4 }, val := .scalar (.int ⟨2 ^ 31 - 1, 4⟩) }]
+        { local_ := 0, projection := [] } (.some 1)) (.some tBody32) = .unsupported ∧
+    evalTerminator tState32
+      (callTerm "core::intrinsics::volatile_set_memory" [.uint .u8]
+        [.constant { ty := { kind := .rawPtr .mut (.uint .u8), layoutIdx := 5 }, val := .scalar (.int ⟨0x1000, 4⟩) },
+         .constant { ty := { kind := .uint .u8, layoutIdx := 1 }, val := .scalar (.int ⟨0, 1⟩) },
+         .constant { ty := { kind := .uint .usize, layoutIdx := 4 }, val := .scalar (.int ⟨2 ^ 31, 4⟩) }]
+        { local_ := 0, projection := [] } (.some 1)) (.some tBody32) = .fail .ub :=
+  ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+theorem b1_ptr_byte_frag_through_copy_and_set :
+    -- Byte copy of a pointer to an unaligned offset carries its relocation.
+    (∃ s1 s2,
+      evalTerminator tState
+        (callTerm "core::intrinsics::volatile_copy_memory" [.uint .u8]
+          [ptrConst .mut (.uint .u8) 103 1, ptrConst .not (.uint .u8) 114 0, intConst tyUsize 8 8]
+          { local_ := 1, projection := [] } (.some 1)) (.some tBody) = .step s1 ∧
+      (lookupGlobalAlloc s1.memory.globals 103).map (·.relocations) = .some [(1, ⟨100, 0⟩)] ∧
+      evalTerminator s1
+        (callTerm "core::ptr::read_unaligned" [tyPtr .not (.uint .u32) |>.kind]
+          [ptrConst .not (tyPtr .not (.uint .u32)).kind 103 1]
+          { local_ := 6, projection := [] } (.some 2)) (.some tBody) = .step s2 ∧
+      get? s2.frame.locals 6 = .some (.init (.ptr ⟨100, 0⟩ 8))) ∧
+    -- Full overwrite strips provenance: the reloaded pointer is the integer 0.
+    (∃ s1 s2,
+      evalTerminator tState
+        (callTerm "core::intrinsics::volatile_set_memory" [.uint .u8]
+          [ptrConst .mut (.uint .u8) 114 0, intConst tyU8 0 1, intConst tyUsize 8 8]
+          { local_ := 1, projection := [] } (.some 1)) (.some tBody) = .step s1 ∧
+      (lookupGlobalAlloc s1.memory.globals 114).map (·.relocations) = .some [] ∧
+      evalTerminator s1
+        (callTerm "core::ptr::read_unaligned" [tyPtr .not (.uint .u32) |>.kind]
+          [ptrConst .not (tyPtr .not (.uint .u32)).kind 114 0]
+          { local_ := 6, projection := [] } (.some 2)) (.some tBody) = .step s2 ∧
+      get? s2.frame.locals 6 = .some (.init (.scalar ⟨0, 8⟩))) ∧
+    -- Partial overwrite of a relocation (set or copy) fails closed.
+    evalTerminator tState
+      (callTerm "core::intrinsics::volatile_set_memory" [.uint .u8]
+        [ptrConst .mut (.uint .u8) 114 3, intConst tyU8 7 1, intConst tyUsize 1 8]
+        { local_ := 1, projection := [] } (.some 1)) (.some tBody) = .unsupported ∧
+    evalTerminator tState
+      (callTerm "core::intrinsics::volatile_copy_memory" [.uint .u8]
+        [ptrConst .mut (.uint .u8) 114 2, ptrConst .not (.uint .u8) 102 0, intConst tyUsize 2 8]
+        { local_ := 1, projection := [] } (.some 1)) (.some tBody) = .unsupported ∧
+    -- Pointer bytes read back as an integer fail closed (no forged address).
+    evalTerminator tState
+      (callTerm "core::ptr::read_unaligned" [.uint .u32]
+        [ptrConst .not (.uint .u32) 114 0] { local_ := 0, projection := [] } (.some 1)) (.some tBody) = .unsupported :=
+  ⟨⟨_, _, rfl, rfl, rfl, rfl⟩, ⟨_, _, rfl, rfl, rfl, rfl⟩, rfl, rfl, rfl⟩
+
+theorem b1_disjointness_bounds_and_zero_byte_immutable :
+    -- Adjacent ranges are disjoint (both directions); one-byte overlap and dst = src are `.ub`.
+    (∃ s1,
+      evalTerminator tState
+        (callTerm "core::intrinsics::volatile_copy_nonoverlapping_memory" [.uint .u8]
+          [ptrConst .mut (.uint .u8) 102 4, ptrConst .not (.uint .u8) 102 0, intConst tyUsize 4 8]
+          { local_ := 1, projection := [] } (.some 1)) (.some tBody) = .step s1 ∧
+      (lookupGlobalAlloc s1.memory.globals 102).map (·.bytes) =
+        .some [some 1, some 2, some 3, some 4, some 1, some 2, some 3, some 4]) ∧
+    (∃ s1,
+      evalTerminator tState
+        (callTerm "core::intrinsics::volatile_copy_nonoverlapping_memory" [.uint .u8]
+          [ptrConst .mut (.uint .u8) 102 0, ptrConst .not (.uint .u8) 102 4, intConst tyUsize 4 8]
+          { local_ := 1, projection := [] } (.some 1)) (.some tBody) = .step s1 ∧
+      (lookupGlobalAlloc s1.memory.globals 102).map (·.bytes) =
+        .some [some 5, some 6, some 7, some 8, some 5, some 6, some 7, some 8]) ∧
+    evalTerminator tState
+      (callTerm "core::intrinsics::volatile_copy_nonoverlapping_memory" [.uint .u8]
+        [ptrConst .mut (.uint .u8) 102 3, ptrConst .not (.uint .u8) 102 0, intConst tyUsize 4 8]
+        { local_ := 1, projection := [] } (.some 1)) (.some tBody) = .fail .ub ∧
+    evalTerminator tState
+      (callTerm "core::intrinsics::volatile_copy_nonoverlapping_memory" [.uint .u8]
+        [ptrConst .mut (.uint .u8) 102 0, ptrConst .not (.uint .u8) 102 0, intConst tyUsize 1 8]
+        { local_ := 1, projection := [] } (.some 1)) (.some tBody) = .fail .ub ∧
+    (∃ s1,
+      evalTerminator tState
+        (callTerm "core::intrinsics::volatile_copy_nonoverlapping_memory" [.uint .u8]
+          [ptrConst .mut (.uint .u8) 102 0, ptrConst .not (.uint .u8) 102 0, intConst tyUsize 0 8]
+          { local_ := 1, projection := [] } (.some 1)) (.some tBody) = .step s1) ∧
+    -- Backward overlapping volatile_copy_memory is also an exact memmove.
+    (∃ s1,
+      evalTerminator tState
+        (callTerm "core::intrinsics::volatile_copy_memory" [.uint .u8]
+          [ptrConst .mut (.uint .u8) 102 0, ptrConst .not (.uint .u8) 102 2, intConst tyUsize 4 8]
+          { local_ := 1, projection := [] } (.some 1)) (.some tBody) = .step s1 ∧
+      (lookupGlobalAlloc s1.memory.globals 102).map (·.bytes) =
+        .some [some 3, some 4, some 5, some 6, some 5, some 6, some 7, some 8]) ∧
+    -- Out of bounds by one byte: set, copy dst, copy src.
+    evalTerminator tState
+      (callTerm "core::intrinsics::volatile_set_memory" [.uint .u8]
+        [ptrConst .mut (.uint .u8) 102 6, intConst tyU8 1 1, intConst tyUsize 4 8]
+        { local_ := 1, projection := [] } (.some 1)) (.some tBody) = .fail .ub ∧
+    evalTerminator tState
+      (callTerm "core::intrinsics::volatile_copy_memory" [.uint .u8]
+        [ptrConst .mut (.uint .u8) 102 6, ptrConst .not (.uint .u8) 100 0, intConst tyUsize 4 8]
+        { local_ := 1, projection := [] } (.some 1)) (.some tBody) = .fail .ub ∧
+    evalTerminator tState
+      (callTerm "core::intrinsics::volatile_copy_memory" [.uint .u8]
+        [ptrConst .mut (.uint .u8) 102 0, ptrConst .not (.uint .u8) 100 2, intConst tyUsize 4 8]
+        { local_ := 1, projection := [] } (.some 1)) (.some tBody) = .fail .ub ∧
+    -- Zero-byte set/copy into an immutable static is not a write: `.step`, not false `.ub`.
+    (∃ s1,
+      evalTerminator tState
+        (callTerm "core::intrinsics::volatile_set_memory" [.uint .u8]
+          [ptrConst .mut (.uint .u8) 101 0, intConst tyU8 0xAA 1, intConst tyUsize 0 8]
+          { local_ := 1, projection := [] } (.some 1)) (.some tBody) = .step s1) ∧
+    (∃ s1,
+      evalTerminator tState
+        (callTerm "core::intrinsics::volatile_copy_memory" [.uint .u8]
+          [ptrConst .mut (.uint .u8) 101 0, ptrConst .not (.uint .u8) 102 0, intConst tyUsize 0 8]
+          { local_ := 1, projection := [] } (.some 1)) (.some tBody) = .step s1) :=
+  ⟨⟨_, rfl, rfl⟩, ⟨_, rfl, rfl⟩, rfl, rfl, ⟨_, rfl⟩, ⟨_, rfl, rfl⟩, rfl, rfl, rfl, ⟨_, rfl⟩, ⟨_, rfl⟩⟩
+
+theorem b1_multiple_variant_positive_controls :
+    (∃ s1,
+      evalTerminator tState
+        (callTerm "core::intrinsics::volatile_load" [tyDense2.kind] [ptrConst .not tyDense2.kind 106 0]
+          { local_ := 3, projection := [] } (.some 1)) (.some tBody) = .step s1 ∧
+      get? s1.frame.locals 3 = .some (.init (.aggregate 1 []))) ∧
+    (∃ s1,
+      evalTerminator tState
+        (callTerm "core::ptr::read_unaligned" [tySparse.kind] [ptrConst .not tySparse.kind 105 0]
+          { local_ := 2, projection := [] } (.some 1)) (.some tBody) = .step s1 ∧
+      get? s1.frame.locals 2 = .some (.init (.aggregate 1 []))) ∧
+    (∃ s1,
+      evalTerminator tState
+        (callTerm "core::ptr::read_unaligned" [tySparse.kind] [ptrConst .not tySparse.kind 107 0]
+          { local_ := 2, projection := [] } (.some 1)) (.some tBody) = .step s1 ∧
+      get? s1.frame.locals 2 = .some (.init (.aggregate 0 []))) ∧
+    -- Direct (unwrapped) Sparse gap store `1u8` is `.fail .ub` in V06.
+    evalTerminator tState
+      (callTerm "core::intrinsics::volatile_store" [tySparse.kind]
+        [ptrConst .mut tySparse.kind 107 0, intConst tySparse 1 1]
+        { local_ := 1, projection := [] } (.some 1)) (.some tBody) = .fail .ub :=
+  ⟨⟨_, rfl, rfl⟩, ⟨_, rfl, rfl⟩, ⟨_, rfl, rfl⟩, rfl⟩
+
+/-- `[adv ep2-B1]` TCB regression (`emptyDiscriminantTableDense`): with the empty
+`variantDiscriminants` table that `trusted/rustc-capture` emits, the V06 codec used to read the
+tag as the variant index, so `enum Sparse { A = 0, B = 2 }` (`vr = [0, 2]`) decoded the invalid
+gap tag `1` as variant `B` (missed UB) and rejected the valid tag `2` (false UB). A sparse range
+without a table now fails closed `.unsupported`; out-of-range tags stay `.fail .ub`; a dense
+`[0, n - 1]` range (where every in-range tag is a declared discriminant) still decodes. -/
+theorem b1_v06_empty_discriminant_table_fail_closed :
+    evalTerminator tState
+      (callTerm "core::ptr::read_unaligned" [tySparseND.kind] [ptrConst .not tySparseND.kind 106 0]
+        { local_ := 21, projection := [] } (.some 1)) (.some tBody) = .unsupported ∧
+    evalTerminator tState
+      (callTerm "core::intrinsics::volatile_load" [tySparseND.kind] [ptrConst .not tySparseND.kind 106 0]
+        { local_ := 21, projection := [] } (.some 1)) (.some tBody) = .unsupported ∧
+    evalTerminator tState
+      (callTerm "core::intrinsics::volatile_load" [tySparseND.kind] [ptrConst .not tySparseND.kind 105 0]
+        { local_ := 21, projection := [] } (.some 1)) (.some tBody) = .unsupported ∧
+    evalTerminator tState
+      (callTerm "core::intrinsics::volatile_load" [tySparseND.kind] [ptrConst .not tySparseND.kind 104 0]
+        { local_ := 21, projection := [] } (.some 1)) (.some tBody) = .fail .ub ∧
+    evalTerminator tState
+      (callTerm "core::intrinsics::volatile_store" [tySparseND.kind]
+        [ptrConst .mut tySparseND.kind 107 0, intConst tySparseND 1 1]
+        { local_ := 1, projection := [] } (.some 1)) (.some tBody) = .unsupported ∧
+    (∃ s1,
+      evalTerminator tState
+        (callTerm "core::intrinsics::volatile_load" [tyDense2ND.kind] [ptrConst .not tyDense2ND.kind 106 0]
+          { local_ := 22, projection := [] } (.some 1)) (.some tBody) = .step s1 ∧
+      get? s1.frame.locals 22 = .some (.init (.aggregate 1 []))) ∧
+    evalTerminator tState
+      (callTerm "core::intrinsics::volatile_load" [tyDense2ND.kind] [ptrConst .not tyDense2ND.kind 105 0]
+        { local_ := 22, projection := [] } (.some 1)) (.some tBody) = .fail .ub ∧
+    emptyDiscriminantTableDense (.initialized (.int 8 false) ⟨0, 2⟩) 2 = false ∧
+    emptyDiscriminantTableDense (.initialized (.int 8 false) ⟨255, 1⟩) 3 = false ∧
+    emptyDiscriminantTableDense (.initialized (.int 8 false) ⟨1, 2⟩) 2 = false ∧
+    emptyDiscriminantTableDense (.initialized (.int 8 false) ⟨0, 1⟩) 2 = true :=
+  ⟨rfl, rfl, rfl, rfl, rfl, ⟨_, rfl, rfl⟩, rfl, rfl, rfl, rfl, rfl⟩
 
 end V06
 
@@ -1406,6 +1689,238 @@ theorem p1_4_mmio_maybeuninit_and_const_eval_select :
         .some [some 1, some 2, some 1, some 2, some 3, some 4, some 7, some 8]) :=
   ⟨rfl, rfl, rfl, rfl, ⟨_, _, rfl, rfl, rfl⟩, ⟨_, _, rfl, rfl, rfl⟩,
    ⟨_, rfl, rfl⟩, ⟨_, rfl, rfl⟩, ⟨_, rfl, rfl⟩⟩
+
+/-! ### 2.7 `[adv ep2-B1]` Discriminating Controls
+
+Each negative witness above is paired here with a positive control (or a second negative
+witness) that isolates the guard it is meant to exercise, so a regression elsewhere (dangling
+pointer, out-of-bounds, wrong layout) cannot satisfy the test for the wrong reason:
+
+* the active-protector `.fail .ub` flips to `.step` once `activeProtectors := []` with the
+  same borrow stack, while `Frozen` reads stay `.step`;
+* exact-range Tree Borrows: an in-range read through tag `10` steps, a read/write one byte past
+  `rangeLen` is `.fail .ub`;
+* `isize::MAX`: the overflow `.fail .ub` fires even on provenance-free volatile MMIO addresses,
+  where an in-range count fails closed `.unsupported` (so it is not an out-of-bounds artifact),
+  on BOTH 64-bit and 32-bit;
+* `PtrByteFrag` through `volatile_copy_memory` / `volatile_set_memory`: a byte copy carries
+  provenance to an unaligned offset, a full overwrite strips it, and a partial overwrite of a
+  relocation fails closed `.unsupported`;
+* `volatile_copy_nonoverlapping_memory` disjointness is exact (adjacent ranges step, a one-byte
+  overlap and `dst = src` with `count = 1` are `.fail .ub`, `count = 0` with `dst = src` steps);
+* zero-byte copies/sets into an immutable `static` step (no false `.ub`), and out-of-bounds
+  sets/copies are `.fail .ub`;
+* `VariantsShape.multiple` positive controls: valid `Dense2`/`Sparse` loads decode to the
+  exact variant index, and a direct `Sparse` gap store is `.fail .ub` in V06 (V08 lacks
+  `variantDiscriminants`, so the same loads and the gap store fail closed `.unsupported`).
+-/
+
+def tStateNP2 : MachineState :=
+  { tState with memory := { tState.memory with activeProtectors := [] } }
+
+theorem b1_tree_borrows_protector_and_range_controls :
+    -- Same write through tag 3 that is `.fail .ub` under protector 9 steps without it.
+    (∃ s1,
+      evalTerminator tStateNP2
+        (callTerm "core::ptr::write_unaligned" [.uint .u8]
+          [ptrConst .mut (.uint .u8) 3 0, intConst tyU8 9 1] { local_ := 1, projection := [] } (.some 1))
+        (.some tBody) = .step s1 ∧
+      get? s1.frame.locals 13 = .some (.init (.aggregate 0 [.scalar ⟨9, 1⟩, .scalar ⟨2, 1⟩,
+        .scalar ⟨3, 1⟩, .scalar ⟨4, 1⟩, .scalar ⟨5, 1⟩, .scalar ⟨6, 1⟩, .scalar ⟨7, 1⟩, .scalar ⟨8, 1⟩]))) ∧
+    -- Frozen (protected) and Unique tags still permit reads.
+    (∃ s1, evalTerminator tState
+        (callTerm "core::ptr::read_unaligned" [.uint .u8]
+          [ptrConst .not (.uint .u8) 2 0] { local_ := 1, projection := [] } (.some 1)) (.some tBody) = .step s1) ∧
+    (∃ s1, evalTerminator tState
+        (callTerm "core::ptr::read_unaligned" [.uint .u8]
+          [ptrConst .not (.uint .u8) 3 0] { local_ := 1, projection := [] } (.some 1)) (.some tBody) = .step s1) ∧
+    -- Foreign write through tag 3 disables Frozen tag 2: a later read through tag 2 is `.fail .ub`.
+    (∃ s1,
+      evalTerminator tStateNP2
+        (callTerm "core::ptr::write_unaligned" [.uint .u8]
+          [ptrConst .mut (.uint .u8) 3 0, intConst tyU8 9 1] { local_ := 1, projection := [] } (.some 1))
+        (.some tBody) = .step s1 ∧
+      evalTerminator s1
+        (callTerm "core::ptr::read_unaligned" [.uint .u8]
+          [ptrConst .not (.uint .u8) 2 0] { local_ := 1, projection := [] } (.some 2)) (.some tBody) = .fail .ub) ∧
+    -- Exact range: [4, 8) in range steps; [6, 10) and [5, 9) overrun rangeLen = 8.
+    (∃ s1,
+      evalTerminator tStateNoProt
+        (callTerm "core::ptr::read_unaligned" [.uint .u32]
+          [ptrConst .not (.uint .u32) 10 4] { local_ := 0, projection := [] } (.some 1)) (.some tBody) = .step s1 ∧
+      get? s1.frame.locals 0 = .some (.init (.scalar ⟨0x08070605, 4⟩))) ∧
+    evalTerminator tStateNoProt
+      (callTerm "core::ptr::read_unaligned" [.uint .u32]
+        [ptrConst .not (.uint .u32) 10 6] { local_ := 0, projection := [] } (.some 1)) (.some tBody) = .fail .ub ∧
+    evalTerminator tStateNoProt
+      (callTerm "core::ptr::write_unaligned" [.uint .u32]
+        [ptrConst .mut (.uint .u32) 10 5, intConst tyU32 1 4] { local_ := 1, projection := [] } (.some 1))
+      (.some tBody) = .fail .ub :=
+  ⟨⟨_, rfl, rfl⟩, ⟨_, rfl⟩, ⟨_, rfl⟩, ⟨_, rfl, rfl⟩, ⟨_, rfl, rfl⟩, rfl, rfl⟩
+
+theorem b1_isize_max_not_an_oob_artifact :
+    -- MMIO regime: in-range count fails closed, overflowing count is `.fail .ub` (64-bit).
+    evalTerminator tState
+      (callTerm "core::intrinsics::volatile_copy_memory" [.uint .u32]
+        [intPtrConst .mut (.uint .u32) 0x1000, intPtrConst .not (.uint .u32) 0x2000, intConst tyUsize 1 8]
+        { local_ := 1, projection := [] } (.some 1)) (.some tBody) = .unsupported ∧
+    evalTerminator tState
+      (callTerm "core::intrinsics::volatile_copy_memory" [.uint .u32]
+        [intPtrConst .mut (.uint .u32) 0x1000, intPtrConst .not (.uint .u32) 0x2000, intConst tyUsize (2 ^ 62) 8]
+        { local_ := 1, projection := [] } (.some 1)) (.some tBody) = .fail .ub ∧
+    evalTerminator tState
+      (callTerm "core::intrinsics::volatile_set_memory" [.uint .u8]
+        [intPtrConst .mut (.uint .u8) 0x1000, intConst tyU8 0 1, intConst tyUsize 1 8]
+        { local_ := 1, projection := [] } (.some 1)) (.some tBody) = .unsupported ∧
+    evalTerminator tState
+      (callTerm "core::intrinsics::volatile_set_memory" [.uint .u8]
+        [intPtrConst .mut (.uint .u8) 0x1000, intConst tyU8 0 1, intConst tyUsize (2 ^ 63) 8]
+        { local_ := 1, projection := [] } (.some 1)) (.some tBody) = .fail .ub ∧
+    -- Boundary: count * size = isize::MAX is NOT the overflow guard (MMIO -> `.unsupported`).
+    evalTerminator tState
+      (callTerm "core::intrinsics::volatile_set_memory" [.uint .u8]
+        [intPtrConst .mut (.uint .u8) 0x1000, intConst tyU8 0 1, intConst tyUsize (2 ^ 63 - 1) 8]
+        { local_ := 1, projection := [] } (.some 1)) (.some tBody) = .unsupported ∧
+    -- 32-bit: same split at 2^31 - 1.
+    evalTerminator tState32
+      (callTerm "core::intrinsics::volatile_set_memory" [.uint .u8]
+        [.constant { ty := { kind := .rawPtr .mut (.uint .u8), layoutIdx := 5 }, val := .scalar (.int ⟨0x1000, 4⟩) },
+         .constant { ty := { kind := .uint .u8, layoutIdx := 1 }, val := .scalar (.int ⟨0, 1⟩) },
+         .constant { ty := { kind := .uint .usize, layoutIdx := 4 }, val := .scalar (.int ⟨2 ^ 31 - 1, 4⟩) }]
+        { local_ := 0, projection := [] } (.some 1)) (.some tBody32) = .unsupported ∧
+    evalTerminator tState32
+      (callTerm "core::intrinsics::volatile_set_memory" [.uint .u8]
+        [.constant { ty := { kind := .rawPtr .mut (.uint .u8), layoutIdx := 5 }, val := .scalar (.int ⟨0x1000, 4⟩) },
+         .constant { ty := { kind := .uint .u8, layoutIdx := 1 }, val := .scalar (.int ⟨0, 1⟩) },
+         .constant { ty := { kind := .uint .usize, layoutIdx := 4 }, val := .scalar (.int ⟨2 ^ 31, 4⟩) }]
+        { local_ := 0, projection := [] } (.some 1)) (.some tBody32) = .fail .ub :=
+  ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+theorem b1_ptr_byte_frag_through_copy_and_set :
+    -- Byte copy of a pointer to an unaligned offset carries its relocation.
+    (∃ s1 s2,
+      evalTerminator tState
+        (callTerm "core::intrinsics::volatile_copy_memory" [.uint .u8]
+          [ptrConst .mut (.uint .u8) 103 1, ptrConst .not (.uint .u8) 114 0, intConst tyUsize 8 8]
+          { local_ := 1, projection := [] } (.some 1)) (.some tBody) = .step s1 ∧
+      (lookupGlobalAlloc s1.memory.globals 103).map (·.relocations) = .some [(1, ⟨100, 0⟩)] ∧
+      evalTerminator s1
+        (callTerm "core::ptr::read_unaligned" [tyPtr .not (.uint .u32) |>.kind]
+          [ptrConst .not (tyPtr .not (.uint .u32)).kind 103 1]
+          { local_ := 6, projection := [] } (.some 2)) (.some tBody) = .step s2 ∧
+      get? s2.frame.locals 6 = .some (.init (.ptr ⟨100, 0⟩ 8))) ∧
+    -- Full overwrite strips provenance: the reloaded pointer is the integer 0.
+    (∃ s1 s2,
+      evalTerminator tState
+        (callTerm "core::intrinsics::volatile_set_memory" [.uint .u8]
+          [ptrConst .mut (.uint .u8) 114 0, intConst tyU8 0 1, intConst tyUsize 8 8]
+          { local_ := 1, projection := [] } (.some 1)) (.some tBody) = .step s1 ∧
+      (lookupGlobalAlloc s1.memory.globals 114).map (·.relocations) = .some [] ∧
+      evalTerminator s1
+        (callTerm "core::ptr::read_unaligned" [tyPtr .not (.uint .u32) |>.kind]
+          [ptrConst .not (tyPtr .not (.uint .u32)).kind 114 0]
+          { local_ := 6, projection := [] } (.some 2)) (.some tBody) = .step s2 ∧
+      get? s2.frame.locals 6 = .some (.init (.scalar ⟨0, 8⟩))) ∧
+    -- Partial overwrite of a relocation (set or copy) fails closed.
+    evalTerminator tState
+      (callTerm "core::intrinsics::volatile_set_memory" [.uint .u8]
+        [ptrConst .mut (.uint .u8) 114 3, intConst tyU8 7 1, intConst tyUsize 1 8]
+        { local_ := 1, projection := [] } (.some 1)) (.some tBody) = .unsupported ∧
+    evalTerminator tState
+      (callTerm "core::intrinsics::volatile_copy_memory" [.uint .u8]
+        [ptrConst .mut (.uint .u8) 114 2, ptrConst .not (.uint .u8) 102 0, intConst tyUsize 2 8]
+        { local_ := 1, projection := [] } (.some 1)) (.some tBody) = .unsupported ∧
+    -- Pointer bytes read back as an integer fail closed (no forged address).
+    evalTerminator tState
+      (callTerm "core::ptr::read_unaligned" [.uint .u32]
+        [ptrConst .not (.uint .u32) 114 0] { local_ := 0, projection := [] } (.some 1)) (.some tBody) = .unsupported :=
+  ⟨⟨_, _, rfl, rfl, rfl, rfl⟩, ⟨_, _, rfl, rfl, rfl, rfl⟩, rfl, rfl, rfl⟩
+
+theorem b1_disjointness_bounds_and_zero_byte_immutable :
+    -- Adjacent ranges are disjoint (both directions); one-byte overlap and dst = src are `.ub`.
+    (∃ s1,
+      evalTerminator tState
+        (callTerm "core::intrinsics::volatile_copy_nonoverlapping_memory" [.uint .u8]
+          [ptrConst .mut (.uint .u8) 102 4, ptrConst .not (.uint .u8) 102 0, intConst tyUsize 4 8]
+          { local_ := 1, projection := [] } (.some 1)) (.some tBody) = .step s1 ∧
+      (lookupGlobalAlloc s1.memory.globals 102).map (·.bytes) =
+        .some [some 1, some 2, some 3, some 4, some 1, some 2, some 3, some 4]) ∧
+    (∃ s1,
+      evalTerminator tState
+        (callTerm "core::intrinsics::volatile_copy_nonoverlapping_memory" [.uint .u8]
+          [ptrConst .mut (.uint .u8) 102 0, ptrConst .not (.uint .u8) 102 4, intConst tyUsize 4 8]
+          { local_ := 1, projection := [] } (.some 1)) (.some tBody) = .step s1 ∧
+      (lookupGlobalAlloc s1.memory.globals 102).map (·.bytes) =
+        .some [some 5, some 6, some 7, some 8, some 5, some 6, some 7, some 8]) ∧
+    evalTerminator tState
+      (callTerm "core::intrinsics::volatile_copy_nonoverlapping_memory" [.uint .u8]
+        [ptrConst .mut (.uint .u8) 102 3, ptrConst .not (.uint .u8) 102 0, intConst tyUsize 4 8]
+        { local_ := 1, projection := [] } (.some 1)) (.some tBody) = .fail .ub ∧
+    evalTerminator tState
+      (callTerm "core::intrinsics::volatile_copy_nonoverlapping_memory" [.uint .u8]
+        [ptrConst .mut (.uint .u8) 102 0, ptrConst .not (.uint .u8) 102 0, intConst tyUsize 1 8]
+        { local_ := 1, projection := [] } (.some 1)) (.some tBody) = .fail .ub ∧
+    (∃ s1,
+      evalTerminator tState
+        (callTerm "core::intrinsics::volatile_copy_nonoverlapping_memory" [.uint .u8]
+          [ptrConst .mut (.uint .u8) 102 0, ptrConst .not (.uint .u8) 102 0, intConst tyUsize 0 8]
+          { local_ := 1, projection := [] } (.some 1)) (.some tBody) = .step s1) ∧
+    -- Backward overlapping volatile_copy_memory is also an exact memmove.
+    (∃ s1,
+      evalTerminator tState
+        (callTerm "core::intrinsics::volatile_copy_memory" [.uint .u8]
+          [ptrConst .mut (.uint .u8) 102 0, ptrConst .not (.uint .u8) 102 2, intConst tyUsize 4 8]
+          { local_ := 1, projection := [] } (.some 1)) (.some tBody) = .step s1 ∧
+      (lookupGlobalAlloc s1.memory.globals 102).map (·.bytes) =
+        .some [some 3, some 4, some 5, some 6, some 5, some 6, some 7, some 8]) ∧
+    -- Out of bounds by one byte: set, copy dst, copy src.
+    evalTerminator tState
+      (callTerm "core::intrinsics::volatile_set_memory" [.uint .u8]
+        [ptrConst .mut (.uint .u8) 102 6, intConst tyU8 1 1, intConst tyUsize 4 8]
+        { local_ := 1, projection := [] } (.some 1)) (.some tBody) = .fail .ub ∧
+    evalTerminator tState
+      (callTerm "core::intrinsics::volatile_copy_memory" [.uint .u8]
+        [ptrConst .mut (.uint .u8) 102 6, ptrConst .not (.uint .u8) 100 0, intConst tyUsize 4 8]
+        { local_ := 1, projection := [] } (.some 1)) (.some tBody) = .fail .ub ∧
+    evalTerminator tState
+      (callTerm "core::intrinsics::volatile_copy_memory" [.uint .u8]
+        [ptrConst .mut (.uint .u8) 102 0, ptrConst .not (.uint .u8) 100 2, intConst tyUsize 4 8]
+        { local_ := 1, projection := [] } (.some 1)) (.some tBody) = .fail .ub ∧
+    -- Zero-byte set/copy into an immutable static is not a write: `.step`, not false `.ub`.
+    (∃ s1,
+      evalTerminator tState
+        (callTerm "core::intrinsics::volatile_set_memory" [.uint .u8]
+          [ptrConst .mut (.uint .u8) 101 0, intConst tyU8 0xAA 1, intConst tyUsize 0 8]
+          { local_ := 1, projection := [] } (.some 1)) (.some tBody) = .step s1) ∧
+    (∃ s1,
+      evalTerminator tState
+        (callTerm "core::intrinsics::volatile_copy_memory" [.uint .u8]
+          [ptrConst .mut (.uint .u8) 101 0, ptrConst .not (.uint .u8) 102 0, intConst tyUsize 0 8]
+          { local_ := 1, projection := [] } (.some 1)) (.some tBody) = .step s1) :=
+  ⟨⟨_, rfl, rfl⟩, ⟨_, rfl, rfl⟩, rfl, rfl, ⟨_, rfl⟩, ⟨_, rfl, rfl⟩, rfl, rfl, rfl, ⟨_, rfl⟩, ⟨_, rfl⟩⟩
+
+theorem b1_multiple_variant_v08_fail_closed_controls :
+    -- V08 has no `variantDiscriminants`: valid fieldless loads and the Sparse gap store fail
+    -- closed `.unsupported` (never `.step` with a guessed variant, never a false `.ub`).
+    evalTerminator tState
+      (callTerm "core::intrinsics::volatile_load" [tyDense2.kind] [ptrConst .not tyDense2.kind 106 0]
+        { local_ := 3, projection := [] } (.some 1)) (.some tBody) = .unsupported ∧
+    evalTerminator tState
+      (callTerm "core::ptr::read_unaligned" [tySparse.kind] [ptrConst .not tySparse.kind 105 0]
+        { local_ := 2, projection := [] } (.some 1)) (.some tBody) = .unsupported ∧
+    evalTerminator tState
+      (callTerm "core::ptr::read_unaligned" [tySparse.kind] [ptrConst .not tySparse.kind 107 0]
+        { local_ := 2, projection := [] } (.some 1)) (.some tBody) = .unsupported ∧
+    evalTerminator tState
+      (callTerm "core::intrinsics::volatile_store" [tySparse.kind]
+        [ptrConst .mut tySparse.kind 107 0, intConst tySparse 1 1]
+        { local_ := 1, projection := [] } (.some 1)) (.some tBody) = .unsupported ∧
+    -- Out-of-range Sparse `3u8` store is still `.fail .ub`.
+    evalTerminator tState
+      (callTerm "core::intrinsics::volatile_store" [tySparse.kind]
+        [ptrConst .mut tySparse.kind 107 0, intConst tySparse 3 1]
+        { local_ := 1, projection := [] } (.some 1)) (.some tBody) = .fail .ub :=
+  ⟨rfl, rfl, rfl, rfl, rfl⟩
 
 end V08
 

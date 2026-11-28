@@ -3682,7 +3682,10 @@ theorem validatePlace_enum_discriminant_simulation
     {m : AnnealStepState}
     {tf : Miri.Interpreter.Frame AnnealProv Miri.Interpreter.LocalLayout Unit}
     (hframes : m.stack.frames = #[tf]) {idx : Nat} (hlt : idx < tf.locals.size)
-    (hdiscr : tl.variantDiscriminants = .nil := by rfl) :
+    (hdiscr : tl.variantDiscriminants = .nil := by rfl)
+    (hDense : Trusted.Rustc.V2026_06_01.MirSemantics.emptyDiscriminantTableDense
+      (.initialized (.int 8 false) validRange) (Trusted.Sequence.length variantShapes) = true := by
+      first | rfl | assumption) :
     let place : Miri.Interpreter.RuntimePlace AnnealProv :=
       ⟨.local 0 idx none tf.localsIdentity, translateTy enumTy layouts⟩
     ((tf.locals[idx]'hlt).value = .dead →
@@ -3860,7 +3863,8 @@ theorem validatePlace_enum_discriminant_simulation
       rw [hk, hlook]; dsimp only []
       rw [hinh, hsz1, hvars, hfields, hdiscr]; dsimp only []
       rw [hall_fl]
-      rfl
+      try simp only [hDense]
+      try rfl
     exact ⟨hvp.2 _ _ hvisit_err, hdec_un⟩
   · have hcan := hrel.canonical
     rw [hsc_sz1] at hcan
@@ -3922,7 +3926,8 @@ theorem validatePlace_enum_discriminant_simulation
       rw [hk, hlook]; dsimp only []
       rw [hinh, hsz1, hvars, hfields, hdiscr]; dsimp only []
       rw [hall_fl]
-      rfl
+      try simp only [hDense]
+      try rfl
     have hdiscr :
         Miri.Interpreter.Discriminant.readDiscriminant
           (annealValidityHooks layouts).discriminant enumTy

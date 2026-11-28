@@ -457,7 +457,7 @@ theorem validateMultiVariantTagBytes_fieldless_gap_ub
     (hFieldless : allVariantShapesFieldless variantShapes = true)
     (hConsistent :
       (match l.variantDiscriminants with
-       | .nil => true
+       | .nil => emptyDiscriminantTableDense (.initialized pk vr) (length variantShapes)
        | ds => Nat.beq (length ds) (length variantShapes)) = true)
     (hDec : decodeScalarBytes tagSlice false = .some (tagSc, prov))
     (hNoVar : resolveEnumVariantIdxByTag l.variantDiscriminants tagSc.bits = .none) :
@@ -486,7 +486,7 @@ theorem validateMultiVariantTagBytes_fieldless_valid_and_decode
     (hFieldless : allVariantShapesFieldless variantShapes = true)
     (hConsistent :
       (match l.variantDiscriminants with
-       | .nil => true
+       | .nil => emptyDiscriminantTableDense (.initialized pk vr) (length variantShapes)
        | ds => Nat.beq (length ds) (length variantShapes)) = true)
     (hDec : decodeScalarBytes tagSlice false = .some (tagSc, prov))
     (hVar : resolveEnumVariantIdxByTag l.variantDiscriminants tagSc.bits = .some varIdx)
@@ -497,9 +497,9 @@ theorem validateMultiVariantTagBytes_fieldless_valid_and_decode
   · unfold validateMultiVariantTagBytes
     cases hd : l.variantDiscriminants with
     | nil =>
-      rw [hd] at hVar
+      rw [hd] at hConsistent hVar
       cases hVar
-      simp only [hSlice, hTagValid, hFieldless, hDec, hLt]
+      simp only [hSlice, hTagValid, hFieldless, hConsistent, hDec, hLt]
     | cons d ds =>
       rw [hd] at hConsistent hVar
       simp only [hSlice, hTagValid, hFieldless, hConsistent, hDec, hVar, hLt]
@@ -507,9 +507,9 @@ theorem validateMultiVariantTagBytes_fieldless_valid_and_decode
     rw [hVars]
     cases hd : l.variantDiscriminants with
     | nil =>
-      rw [hd] at hVar
+      rw [hd] at hConsistent hVar
       cases hVar
-      simp only [hFieldless, Bool.and_self, hSlice, hDec, hLt]
+      simp only [hFieldless, hConsistent, Bool.and_self, hSlice, hDec, hLt]
     | cons d ds =>
       rw [hd] at hConsistent hVar
       simp only [hFieldless, hConsistent, Bool.and_self, hSlice, hDec, hVar, hLt]

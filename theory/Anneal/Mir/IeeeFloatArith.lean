@@ -8927,6 +8927,9 @@ private theorem abstractBytesHaveProv_encodeValueToBytes
               cases hD : l.variantDiscriminants with
               | nil =>
                 rw [hD] at henc; dsimp only at henc
+                cases hDense : emptyDiscriminantTableDense (ScalarLayout.initialized pk vr) (length variantShapes)
+                · rw [hDense] at henc; cases henc
+                rw [hDense] at henc
                 rw [← hD] at henc
                 exact hbody henc
               | cons d ds =>

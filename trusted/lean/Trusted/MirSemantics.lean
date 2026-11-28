@@ -73,7 +73,8 @@ export Trusted.Rustc.V2026_06_01.MirSemantics (
   encodeUnionFieldsWith
   decodeFieldsAtOffsetsWith decodeFieldsBySpan decodeSeqFieldsWith
   defaultCodecFuel findDiscriminantVariantIdx? resolveEnumVariantIdxByTag
-  resolveEnumDiscriminantForVariant encodeValueToBytes decodeValueFromBytes lookupBorrow
+  resolveEnumDiscriminantForVariant emptyDiscriminantTableDense encodeValueToBytes
+  decodeValueFromBytes lookupBorrow
   updateBorrowPerm invalidateConflictingBorrows
   isBorrowDescendantOrSelfAux isBorrowDescendantOrSelf
   resolveTreeBorrowWriterTag updateBorrowPermTreeAtProj

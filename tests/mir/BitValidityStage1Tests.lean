@@ -345,6 +345,7 @@ theorem byteTag256_fieldless :
   rw [List.getElem?_replicate]
   simp [hLt256]
 
+set_option maxRecDepth 8192 in
 /-- Full-range 256-variant fieldless `#[repr(u8)]` enum is Stage-1 `FromBytes`. -/
 theorem byteTag256_isFromBytesTyped :
     IsFromBytesTyped stage1Layouts { kind := .adt "ByteTag256" [], layoutIdx := 14 } :=

@@ -15304,7 +15304,7 @@ def validateMultiVariantTagBytes
         | true =>
           let discrsConsistent : Bool :=
             match l.variantDiscriminants with
-            | .nil => true
+            | .nil => emptyDiscriminantTableDense tagLayout (length variantShapes)
             | ds => Nat.beq (length ds) (length variantShapes)
           match discrsConsistent with
           | false => .unsupported
@@ -15343,7 +15343,7 @@ def decodeFieldlessEnumBytes?
   | .multiple (.initialized pk vr) tagField variantShapes =>
     let discrsConsistent : Bool :=
       match l.variantDiscriminants with
-      | .nil => true
+      | .nil => emptyDiscriminantTableDense (.initialized pk vr) (length variantShapes)
       | ds => Nat.beq (length ds) (length variantShapes)
     match
       Bool.and (allVariantShapesFieldless variantShapes) discrsConsistent,
@@ -15418,7 +15418,7 @@ def encodeFieldlessEnumValue?
     let tagLayout := ScalarLayout.initialized pk vr
     let discrsConsistent : Bool :=
       match l.variantDiscriminants with
-      | .nil => true
+      | .nil => emptyDiscriminantTableDense tagLayout (length variantShapes)
       | ds => Nat.beq (length ds) (length variantShapes)
     match
       Bool.and (allVariantShapesFieldless variantShapes) discrsConsistent,
@@ -15516,7 +15516,7 @@ def validateMultiVariantValue
       | true =>
         let discrsConsistent : Bool :=
           match l.variantDiscriminants with
-          | .nil => true
+          | .nil => emptyDiscriminantTableDense tagLayout (length variantShapes)
           | ds => Nat.beq (length ds) (length variantShapes)
         match discrsConsistent with
         | false => .unsupported

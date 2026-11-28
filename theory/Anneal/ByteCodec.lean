@@ -3514,7 +3514,10 @@ def fieldlessEnum {ε : Type}
         Trusted.Sequence.get? variantShapes t = some varShape →
         ∃ e : ε, toTag e = t)
     (hNoDiscr : l.variantDiscriminants = [] := by rfl)
-    (hAllFieldlessB : allVariantShapesFieldless variantShapes = true := by decide) :
+    (hAllFieldlessB : allVariantShapesFieldless variantShapes = true := by decide)
+    (hDense : Trusted.Rustc.V2026_06_01.MirSemantics.emptyDiscriminantTableDense
+      (.initialized (.int bitsWidth signed) validRange)
+      (Trusted.Sequence.length variantShapes) = true := by first | rfl | assumption) :
     MirValueCodec layouts { kind := .adt defPath args, layoutIdx := idx } ε sz where
   codec := FixedByteCodec.enumRepr sz hNz toTag ofTag hRound hBounds
   toValue := fun e => .aggregate (toTag e) []
@@ -3556,6 +3559,8 @@ def fieldlessEnum {ε : Type}
     rw [hAllFieldlessB]
     dsimp only
     rw [hNoDiscr]
+    dsimp only
+    rw [hDense]
     dsimp only
     rw [hScalarWidth, hGetVar]
     dsimp only
@@ -3615,7 +3620,7 @@ def fieldlessEnum {ε : Type}
     rw [show defaultCodecFuel = 15 + 1 from rfl,
         decodeValueFromBytes_adt_multiple_enum_scalarLayout 15 layouts defPath args idx l
           (.int bitsWidth signed) validRange variantShapes memoryOrder
-          hLookup hInhab hVar hFields hScalarWidth bs hNoDiscr hAllFieldlessB]
+          hLookup hInhab hVar hFields hScalarWidth bs hNoDiscr hAllFieldlessB hDense]
     have hLenDef : Trusted.Sequence.length bs = bs.length := rfl
     rw [hLenDef, hSize]
     let enumC := FixedByteCodec.enumRepr sz hNz toTag ofTag hRound hBounds
@@ -11622,7 +11627,10 @@ def mirValueCodec (spec : CompactEnumSpec)
         Trusted.Sequence.get? variantShapes t = some varShape →
         ∃ v : CompactEnumVal spec, v.toTag = t)
     (hNoDiscr : l.variantDiscriminants = [] := by rfl)
-    (hAllFieldlessB : allVariantShapesFieldless variantShapes = true := by decide) :
+    (hAllFieldlessB : allVariantShapesFieldless variantShapes = true := by decide)
+    (hDense : Trusted.Rustc.V2026_06_01.MirSemantics.emptyDiscriminantTableDense
+      (.initialized (.int bitsWidth signed) validRange)
+      (Trusted.Sequence.length variantShapes) = true := by first | rfl | assumption) :
     MirValueCodec layouts { kind := .adt defPath args, layoutIdx := idx }
       (CompactEnumVal spec) spec.tagByteWidth :=
   MirValueCodec.fieldlessEnum
@@ -11630,7 +11638,7 @@ def mirValueCodec (spec : CompactEnumSpec)
     variantShapes memoryOrder toTag (ofTagNat spec)
     (ofTagNat_toTag spec) (toTag_lt spec) spec.tagByteWidth_pos
     hLookup hInhab hSize hVar hFields hWidth hAllFieldless hTagValid hTagComplete hNoDiscr
-    hAllFieldlessB
+    hAllFieldlessB hDense
 
 end CompactEnumVal
 
@@ -11890,6 +11898,7 @@ def u8ExhaustiveEnumLayout : TypeLayout :=
 def u8ExhaustiveLayouts : LayoutTable :=
   { pointerBits := 64, isLittleEndian := true, entries := [u8ExhaustiveEnumLayout] }
 
+set_option maxRecDepth 8192 in
 /--
 **Concrete `MirValueCodec.fieldlessEnum` Instance**: the compact single-constructor
 `CompactEnumVal u8ExhaustiveCompactSpec` is the `MirValueCodec` of a real 256-variant fieldless

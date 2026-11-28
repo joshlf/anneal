@@ -1638,6 +1638,49 @@ def resolveEnumDiscriminantForVariant
   | _, _ => .none
 
 /--
+`true` when an all-fieldless `VariantsShape.multiple` enum with tag layout
+`tagLayout`, `variantCount` variants and an EMPTY captured per-variant
+discriminant table (`variantDiscriminants = []`) still determines its valid
+tags: the tag must be `.initialized _ vr` with the dense non-wrapping range
+`vr = [0, variantCount - 1]` (`1 ≤ variantCount`). By pigeonhole the
+`variantCount` distinct discriminants then exhaust `vr`, so every in-range tag
+is a declared discriminant and the default `0 .. n - 1` index map is used. (A
+non-empty table must instead list exactly one discriminant per variant.)
+
+Any other empty-table layout (a sparse range such as `enum E { A = 0, B = 2 }`
+with `vr = [0, 2]`, an offset range, or a wrapping range such as
+`core::cmp::Ordering`'s `[255, 1]`) fails closed: without the table a gap tag
+(`1` above) cannot be told apart from a declared discriminant, so treating the
+tag as the variant index would accept the invalid value `1` as variant `B` and
+reject the valid tag `2`.
+
+Reference (The Rust Reference 1.98.0, "Behavior considered undefined"):
+<https://doc.rust-lang.org/1.98.0/reference/behavior-considered-undefined.html#r-undefined.validity.enum>
+
+> "An enum must have a valid discriminant, and all fields of the variant
+> indicated by that discriminant must be valid at their respective type."
+
+Reference (`compiler/rustc_abi/src/lib.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_abi/src/lib.rs#L1950-L1954>
+
+> "    /// Enum-likes with more than one variant: each variant comes with
+>     /// a *discriminant* (usually the same as the variant index but the user can
+>     /// assign explicit discriminant values). That discriminant gets encoded
+>     /// as a *tag* on the machine."
+-/
+@[reducible]
+def emptyDiscriminantTableDense
+    (tagLayout : ScalarLayout)
+    (variantCount : Nat) :
+    Bool :=
+  match tagLayout with
+  | .initialized _ vr =>
+    Bool.and (Nat.beq vr.start 0)
+      (Bool.and (Nat.ble 1 variantCount) (Nat.beq vr.end_ (Nat.sub variantCount 1)))
+  | .union _ => false
+
+/--
 Test whether every variant shape of a `VariantsShape.multiple` enum is fieldless
 (`FieldsShape.arbitrary .nil _`).
 
@@ -1937,7 +1980,7 @@ def encodeValueToBytes :
             | true, .initialized _ _ =>
               let discrsConsistent : Bool :=
                 match l.variantDiscriminants with
-                | .nil => true
+                | .nil => emptyDiscriminantTableDense tagLayout (length variantShapes)
                 | ds => Nat.beq (length ds) (length variantShapes)
               match discrsConsistent, v with
               | true, .aggregate varIdx .nil =>
@@ -2408,7 +2451,7 @@ def decodeValueFromBytes :
             | true, .initialized _ _ =>
               let discrsConsistent : Bool :=
                 match l.variantDiscriminants with
-                | .nil => true
+                | .nil => emptyDiscriminantTableDense tagLayout (length variantShapes)
                 | ds => Nat.beq (length ds) (length variantShapes)
               match discrsConsistent, scalarLayoutByteWidth tagLayout ptrBytes with
               | true, .some tagSz =>

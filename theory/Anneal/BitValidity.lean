@@ -3507,6 +3507,19 @@ theorem allVariantShapesFieldless_get? :
     | union _ => cases hAll
     | array _ _ => cases hAll
 
+/--
+`[adv ep2-B1]` The `discrsConsistent` guard of the V06 fieldless-enum byte codec
+(`encodeValueToBytes`, `decodeValueFromBytes`, `validateMultiVariantTagBytes`): an
+explicit discriminant table lists one discriminant per variant, and an empty table is
+only accepted for the dense non-wrapping tag range `[0, n - 1]`
+(`emptyDiscriminantTableDense`).
+-/
+abbrev enumDiscrsConsistent
+    (l : TypeLayout) (tagLayout : ScalarLayout) (variantShapes : List FieldsShape) : Bool :=
+  match l.variantDiscriminants with
+  | .nil => emptyDiscriminantTableDense tagLayout (length variantShapes)
+  | ds => Nat.beq (length ds) (length variantShapes)
+
 theorem decodeValueFromBytes_adt_multiple_enum_explicit_scalarLayout
     (fuel : Nat) (layouts : LayoutTable) (defPath : DefPath) (args : List RigidTy) (idx : LayoutIdx)
     (l : TypeLayout) (pk : PrimitiveKind) (validRange : WrappingRange)
@@ -3518,7 +3531,8 @@ theorem decodeValueFromBytes_adt_multiple_enum_explicit_scalarLayout
     (hWidth : scalarLayoutByteWidth (.initialized pk validRange) (layoutPointerBytes layouts) = some l.size.bytes)
     (bs : List AbstractByte)
     (hAllFieldless : allVariantShapesFieldless variantShapes = true := by decide)
-    (hDiscrsLen : l.variantDiscriminants = [] ∨ length l.variantDiscriminants = length variantShapes := by simp) :
+    (hDiscrsOk : enumDiscrsConsistent l (.initialized pk validRange) variantShapes = true := by
+      first | rfl | decide) :
     decodeValueFromBytes (fuel + 1) layouts { kind := .adt defPath args, layoutIdx := idx } bs =
       match Nat.beq (length bs) l.size.bytes with
       | false => none
@@ -3548,8 +3562,10 @@ theorem decodeValueFromBytes_adt_multiple_enum_explicit_scalarLayout
     have hGet0 : get? ([{ bytes := 0 }] : List Size) 0 = some { bytes := 0 } := rfl
     cases hD : l.variantDiscriminants with
     | nil =>
+      have hDense : emptyDiscriminantTableDense (.initialized pk validRange) (length variantShapes) = true := by
+        unfold enumDiscrsConsistent at hDiscrsOk; rw [hD] at hDiscrsOk; exact hDiscrsOk
       dsimp only
-      rw [hWidth]
+      rw [hDense, hWidth]
       dsimp only
       rw [hFields]
       dsimp only
@@ -3559,9 +3575,7 @@ theorem decodeValueFromBytes_adt_multiple_enum_explicit_scalarLayout
       rfl
     | cons d ds =>
       have hEq : Nat.beq (length (d :: ds)) (length variantShapes) = true := by
-        rcases hDiscrsLen with hNil | hL
-        · rw [hD] at hNil; nomatch hNil
-        · rw [hD] at hL; rw [hL]; exact Nat.beq_refl _
+        unfold enumDiscrsConsistent at hDiscrsOk; rw [hD] at hDiscrsOk; exact hDiscrsOk
       dsimp only
       rw [hEq, hWidth]
       dsimp only
@@ -3589,7 +3603,9 @@ theorem decodeValueFromBytes_adt_multiple_enum_scalarLayout
     (hWidth : scalarLayoutByteWidth (.initialized pk validRange) (layoutPointerBytes layouts) = some l.size.bytes)
     (bs : List AbstractByte)
     (hNoDiscr : l.variantDiscriminants = [] := by rfl)
-    (hAllFieldless : allVariantShapesFieldless variantShapes = true := by decide) :
+    (hAllFieldless : allVariantShapesFieldless variantShapes = true := by decide)
+    (hDense : emptyDiscriminantTableDense (.initialized pk validRange) (length variantShapes) = true := by
+      rfl) :
     decodeValueFromBytes (fuel + 1) layouts { kind := .adt defPath args, layoutIdx := idx } bs =
       match Nat.beq (length bs) l.size.bytes with
       | false => none
@@ -3602,7 +3618,7 @@ theorem decodeValueFromBytes_adt_multiple_enum_scalarLayout
         | _ => none := by
   rw [decodeValueFromBytes_adt_multiple_enum_explicit_scalarLayout fuel layouts defPath args idx l
     pk validRange variantShapes memoryOrder hLookup hInhab hVar hFields hWidth bs
-    hAllFieldless (Or.inl hNoDiscr), hNoDiscr]
+    hAllFieldless (by unfold enumDiscrsConsistent; rw [hNoDiscr]; exact hDense), hNoDiscr]
 
 /--
 Exact evaluation of `decodeValueFromBytes` on `encodeLittleEndianBytes bits l.size.bytes prov`
@@ -3627,7 +3643,9 @@ theorem adt_multiple_enum_scalarLayout_decode_encode_eq
     (bits : Nat) (prov : Option (Nat × Nat))
     (hBits : bits < scalarModulus l.size.bytes)
     (hNoDiscr : l.variantDiscriminants = [] := by rfl)
-    (hAllFieldless : allVariantShapesFieldless variantShapes = true := by decide) :
+    (hAllFieldless : allVariantShapesFieldless variantShapes = true := by decide)
+    (hDense : emptyDiscriminantTableDense (.initialized (.int bitsWidth signed) validRange)
+      (length variantShapes) = true := by first | rfl | assumption) :
     decodeValueFromBytes defaultCodecFuel layouts
         { kind := .adt defPath args, layoutIdx := idx }
         (encodeLittleEndianBytes bits l.size.bytes prov) =
@@ -3645,7 +3663,7 @@ theorem adt_multiple_enum_scalarLayout_decode_encode_eq
   rw [show defaultCodecFuel = 15 + 1 from rfl,
       decodeValueFromBytes_adt_multiple_enum_scalarLayout 15 layouts defPath args idx l
         (.int bitsWidth signed) validRange variantShapes memoryOrder
-        hLookup hInhab hVar hFields hWidth _ hNoDiscr hAllFieldless,
+        hLookup hInhab hVar hFields hWidth _ hNoDiscr hAllFieldless hDense,
       hBeqLen]
   dsimp only
   rw [decodeScalarLayoutBytes_initialized_int_eq bitsWidth signed validRange l.size.bytes _ hWidth,
@@ -3677,7 +3695,9 @@ theorem adt_multiple_enum_scalarLayout_isFromZeros_of_zeroInRange
     (hZeroValid : wrappingRangeContains validRange 0 = true)
     (hVar0 : get? variantShapes 0 = some (.arbitrary [] varMemOrder0))
     (hNoDiscr : l.variantDiscriminants = [] := by rfl)
-    (hAllFieldless : allVariantShapesFieldless variantShapes = true := by decide) :
+    (hAllFieldless : allVariantShapesFieldless variantShapes = true := by decide)
+    (hDense : emptyDiscriminantTableDense (.initialized (.int bitsWidth signed) validRange)
+      (length variantShapes) = true := by first | rfl | assumption) :
     IsFromZeros layouts { kind := .adt defPath args, layoutIdx := idx } := by
   refine ⟨l.size.bytes, .aggregate 0 [], by simp [rigidTyByteSize, hLookup], ?_⟩
   have hBeqLen : Nat.beq (length (zeroInitBytes l.size.bytes)) l.size.bytes = true := by
@@ -3685,7 +3705,7 @@ theorem adt_multiple_enum_scalarLayout_isFromZeros_of_zeroInRange
   rw [show defaultCodecFuel = 15 + 1 from rfl,
       decodeValueFromBytes_adt_multiple_enum_scalarLayout 15 layouts defPath args idx l
         (.int bitsWidth signed) validRange variantShapes memoryOrder
-        hLookup hInhab hVar hFields hWidth _ hNoDiscr hAllFieldless,
+        hLookup hInhab hVar hFields hWidth _ hNoDiscr hAllFieldless hDense,
       hBeqLen]
   dsimp only
   rw [decodeScalarLayoutBytes_initialized_int_eq bitsWidth signed validRange l.size.bytes
@@ -3779,7 +3799,10 @@ theorem adt_multiple_enum_scalarLayout_not_isFromZeros
     cases hD : l.variantDiscriminants with
     | nil =>
       rw [hD] at hDec hFinish
-      exact hFinish hDec
+      dsimp only at hDec
+      cases hDense : emptyDiscriminantTableDense (.initialized pk validRange) (length variantShapes) with
+      | false => rw [hDense] at hDec; nomatch hDec
+      | true => rw [hDense] at hDec; exact hFinish hDec
     | cons d ds =>
       rw [hD] at hDec hFinish
       dsimp only at hDec
@@ -3824,6 +3847,10 @@ theorem adt_multiple_enum_scalarLayout_isTryFromBytes
     · dsimp only at hDec
       rw [hNoDiscr] at hDec
       dsimp only at hDec
+      cases hDense : emptyDiscriminantTableDense (.initialized (.int bitsWidth signed) validRange)
+          (length variantShapes)
+      · rw [hDense] at hDec; nomatch hDec
+      rw [hDense] at hDec
       have hW : scalarLayoutByteWidth (.initialized (.int bitsWidth signed) validRange) (layoutPointerBytes layouts) = some l.size.bytes := hWidth
       rw [hW] at hDec
       dsimp only at hDec
@@ -3894,6 +3921,9 @@ theorem adt_multiple_enum_fieldless_isIntoBytes
     cases hD : l.variantDiscriminants with
     | nil =>
       rw [hD] at hEnc; dsimp only at hEnc
+      cases hDense : emptyDiscriminantTableDense (.initialized pk vr) (length variantShapes)
+      · rw [hDense] at hEnc; dsimp only at hEnc; nomatch hEnc
+      rw [hDense] at hEnc
       cases v with
       | aggregate varIdx fieldVals =>
         cases fieldVals with
@@ -4073,8 +4103,8 @@ theorem adt_multiple_enum_explicit_discriminant_encode
       resolveEnumDiscriminantForVariant (.initialized (.int bitsWidth signed) validRange)
         l.size.bytes l.variantDiscriminants varIdx = some discrBits)
     (hAllFieldless : allVariantShapesFieldless variantShapes = true := by decide)
-    (hDiscrsLen : l.variantDiscriminants = [] ∨ length l.variantDiscriminants = length variantShapes := by
-      first | simp | assumption) :
+    (hDiscrsOk : enumDiscrsConsistent l (.initialized (.int bitsWidth signed) validRange) variantShapes = true := by
+      first | rfl | decide | assumption) :
     encodeValueToBytes defaultCodecFuel layouts { kind := .adt defPath args, layoutIdx := idx }
         (.aggregate varIdx []) =
       some (encodeLittleEndianBytes discrBits l.size.bytes none) := by
@@ -4147,18 +4177,22 @@ theorem adt_multiple_enum_explicit_discriminant_encode
     rw [hWrite]
   cases hD : l.variantDiscriminants with
   | nil =>
+    have hDense : emptyDiscriminantTableDense (.initialized (.int bitsWidth signed) validRange)
+        (length variantShapes) = true := by
+      unfold enumDiscrsConsistent at hDiscrsOk; rw [hD] at hDiscrsOk; exact hDiscrsOk
+    dsimp only
+    rw [hDense]
     dsimp only
     rw [← hD]
     exact hFinish
   | cons d ds =>
     dsimp only
-    rcases hDiscrsLen with h0 | hLen
-    · rw [hD] at h0; cases h0
-    · rw [hD] at hLen
-      rw [hLen, Nat.beq_refl]
-      dsimp only
-      rw [← hD]
-      exact hFinish
+    have hLen : Nat.beq (length (d :: ds)) (length variantShapes) = true := by
+      unfold enumDiscrsConsistent at hDiscrsOk; rw [hD] at hDiscrsOk; exact hDiscrsOk
+    rw [hLen]
+    dsimp only
+    rw [← hD]
+    exact hFinish
 
 theorem adt_multiple_enum_explicit_discriminant_roundtrip
     (layouts : LayoutTable) (defPath : DefPath) (args : List RigidTy) (idx : LayoutIdx)
@@ -4179,7 +4213,8 @@ theorem adt_multiple_enum_explicit_discriminant_roundtrip
         l.size.bytes l.variantDiscriminants varIdx = some discrBits)
     (hDecDiscr : resolveEnumVariantIdxByTag l.variantDiscriminants discrBits = some varIdx)
     (hAllFieldless : allVariantShapesFieldless variantShapes = true := by decide)
-    (hDiscrsLen : l.variantDiscriminants = [] ∨ length l.variantDiscriminants = length variantShapes := by simp) :
+    (hDiscrsOk : enumDiscrsConsistent l (.initialized (.int bitsWidth signed) validRange) variantShapes = true := by
+      first | rfl | decide) :
     let enumTy : Ty := { kind := .adt defPath args, layoutIdx := idx }
     let tagBytes := encodeLittleEndianBytes discrBits l.size.bytes none
     encodeValueToBytes defaultCodecFuel layouts enumTy (.aggregate varIdx []) = some tagBytes ∧
@@ -4192,7 +4227,7 @@ theorem adt_multiple_enum_explicit_discriminant_roundtrip
     | succ k => exact Nat.succ_pos k
   have hEnc := adt_multiple_enum_explicit_discriminant_encode layouts defPath args idx l bitsWidth
     varIdx discrBits signed validRange variantShapes memoryOrder varMemOrder hLookup hInhab hVar
-    hFields hNz hWidth hGetVar hEncDiscr hAllFieldless hDiscrsLen
+    hFields hNz hWidth hGetVar hEncDiscr hAllFieldless hDiscrsOk
   have hDec :
       decodeValueFromBytes defaultCodecFuel layouts enumTy tagBytes =
         some (.aggregate varIdx []) := by
@@ -4203,7 +4238,7 @@ theorem adt_multiple_enum_explicit_discriminant_roundtrip
     rw [show defaultCodecFuel = 15 + 1 from rfl,
         decodeValueFromBytes_adt_multiple_enum_explicit_scalarLayout 15 layouts defPath args idx l
           (.int bitsWidth signed) validRange variantShapes memoryOrder
-          hLookup hInhab hVar hFields hWidth tagBytes hAllFieldless hDiscrsLen,
+          hLookup hInhab hVar hFields hWidth tagBytes hAllFieldless hDiscrsOk,
         hBeqLen]
     dsimp only
     rw [decodeScalarLayoutBytes_initialized_int_eq bitsWidth signed validRange l.size.bytes _ hWidth,
@@ -4351,7 +4386,9 @@ theorem adt_multiple_enum_encode_decode_roundtrip
     (hInRange : wrappingRangeContains validRange varIdx = true)
     (hGetVar : get? variantShapes varIdx = some (.arbitrary [] varMemOrder))
     (hNoDiscr : l.variantDiscriminants = [] := by rfl)
-    (hAllFieldless : allVariantShapesFieldless variantShapes = true := by decide) :
+    (hAllFieldless : allVariantShapesFieldless variantShapes = true := by decide)
+    (hDense : emptyDiscriminantTableDense (.initialized (.int bitsWidth signed) validRange)
+      (length variantShapes) = true := by first | rfl | assumption) :
     let enumTy : Ty := { kind := .adt defPath args, layoutIdx := idx }
     let tagBytes := encodeLittleEndianBytes varIdx l.size.bytes none
     encodeValueToBytes defaultCodecFuel layouts enumTy (.aggregate varIdx []) = some tagBytes ∧
@@ -4366,7 +4403,7 @@ theorem adt_multiple_enum_encode_decode_roundtrip
       unfold Nat.blt
       rw [Nat.ble_eq.mpr hVarLt, hInRange]; rfl)
     (by simp [resolveEnumVariantIdxByTag, hNoDiscr])
-    hAllFieldless (Or.inl hNoDiscr)
+    hAllFieldless (by unfold enumDiscrsConsistent; rw [hNoDiscr]; exact hDense)
 
 /--
 **Positive `l.fieldLayouts` niche-enforcement theorem.**
@@ -6549,7 +6586,9 @@ theorem adt_multiple_enum_stage1_rejects_tag_provenance
     (hGetVar : get? variantShapes varIdx = some (.arbitrary [] varMemOrder))
     (_hNoPtr : backendReprHasPointer l.backendRepr = false := by rfl)
     (hNoDiscr : l.variantDiscriminants = [] := by rfl)
-    (hAllFieldless : allVariantShapesFieldless variantShapes = true := by decide) :
+    (hAllFieldless : allVariantShapesFieldless variantShapes = true := by decide)
+    (hDense : emptyDiscriminantTableDense (.initialized (.int bitsWidth signed) validRange)
+      (length variantShapes) = true := by first | rfl | assumption) :
     abstractBytesHaveProv (encodeLittleEndianBytes varIdx l.size.bytes (some pv)) = true ∧
     decodeTypedValueFromBytes defaultCodecFuel layouts
         { kind := .adt defPath args, layoutIdx := idx }
@@ -6582,7 +6621,7 @@ theorem adt_multiple_enum_stage1_rejects_tag_provenance
       hVar]
     rw [decodeValueFromBytes_adt_multiple_enum_scalarLayout 15 layouts defPath args idx l
         (.int bitsWidth signed) validRange variantShapes memoryOrder
-        hLookup hInhab hVar hFields hWidthP _ hNoDiscr hAllFieldless,
+        hLookup hInhab hVar hFields hWidthP _ hNoDiscr hAllFieldless hDense,
       hBeqLen]
     dsimp only
     rw [decodeScalarLayoutBytes_initialized_int_eq bitsWidth signed validRange l.size.bytes _
@@ -6624,7 +6663,9 @@ theorem adt_multiple_fieldless_enum_stage1
         wrappingRangeContains validRange tag = true →
         ∃ varMemOrder, get? variantShapes tag = some (.arbitrary [] varMemOrder))
     (hNoDiscr : l.variantDiscriminants = [] := by rfl)
-    (hAllFieldless : allVariantShapesFieldless variantShapes = true := by decide) :
+    (hAllFieldless : allVariantShapesFieldless variantShapes = true := by decide)
+    (hDense : emptyDiscriminantTableDense (.initialized (.int bitsWidth signed) validRange)
+      (length variantShapes) = true := by first | rfl | assumption) :
     (∀ bits < scalarModulus l.size.bytes,
       decodeTypedValueFromBytes defaultCodecFuel layouts
           { kind := .adt defPath args, layoutIdx := idx }
@@ -6661,7 +6702,7 @@ theorem adt_multiple_fieldless_enum_stage1
         (abstractBytesHaveProv_encodeLittleEndianBytes_none _ _)]
     exact adt_multiple_enum_scalarLayout_decode_encode_eq layouts defPath args idx l bitsWidth
       signed validRange variantShapes memoryOrder hLookup hInhab hVar hFields hNz hWidth hFieldless
-      bits none hBits hNoDiscr hAllFieldless
+      bits none hBits hNoDiscr hAllFieldless hDense
   · rw [hIff.2]
     have hZeroLt : 0 < scalarModulus l.size.bytes := by
       rw [Anneal.Scalars.scalarModulus_eq_two_pow]
@@ -6677,7 +6718,7 @@ theorem adt_multiple_fieldless_enum_stage1
       obtain ⟨varMemOrder0, hVar0⟩ := hFieldless 0 hZeroLt hZ
       exact adt_multiple_enum_scalarLayout_isFromZeros_of_zeroInRange layouts defPath args idx l
         bitsWidth signed validRange variantShapes memoryOrder varMemOrder0 hLookup hInhab hVar
-        hFields hNz hWidth hZ hVar0 hNoDiscr hAllFieldless
+        hFields hNz hWidth hZ hVar0 hNoDiscr hAllFieldless hDense
 
 /--
 A full-range multi-variant fieldless enum (`validRange.start = 0`,
@@ -6702,7 +6743,9 @@ theorem adt_multiple_fieldless_enum_fullRange_isFromBytesTyped
       ∀ tag < scalarModulus l.size.bytes,
         ∃ varMemOrder, get? variantShapes tag = some (.arbitrary [] varMemOrder))
     (hNoDiscr : l.variantDiscriminants = [] := by rfl)
-    (hAllFieldless : allVariantShapesFieldless variantShapes = true := by decide) :
+    (hAllFieldless : allVariantShapesFieldless variantShapes = true := by decide)
+    (hDense : emptyDiscriminantTableDense (.initialized (.int bitsWidth signed) validRange)
+      (length variantShapes) = true := by first | rfl | assumption) :
     IsFromBytesTyped layouts { kind := .adt defPath args, layoutIdx := idx } := by
   refine ⟨l.size.bytes, by simp [rigidTyByteSize, hLookup], fun bs hLen hInit hProv => ?_⟩
   have hBeqLen : Nat.beq (length bs) l.size.bytes = true := by
@@ -6723,7 +6766,7 @@ theorem adt_multiple_fieldless_enum_fullRange_isFromBytesTyped
       variantShapes bs hLookup hInhab hVar hLen hProv,
     decodeValueFromBytes_adt_multiple_enum_scalarLayout 15 layouts defPath args idx l
       (.int bitsWidth signed) validRange variantShapes memoryOrder
-      hLookup hInhab hVar hFields hWidth bs hNoDiscr hAllFieldless,
+      hLookup hInhab hVar hFields hWidth bs hNoDiscr hAllFieldless hDense,
     hBeqLen]
   dsimp only
   rw [decodeScalarLayoutBytes_initialized_int_eq bitsWidth signed validRange l.size.bytes bs
