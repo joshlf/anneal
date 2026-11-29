@@ -56,11 +56,10 @@ quantified over arbitrary states, globals, offsets, values, and targets (against
 `wBody.localDecls`/`wLayouts` layout table) across all four `(isVolatile, requiresAlign)` regimes
 for `u8` and `u32` (misaligned UB, OOB UB, uninit-read UB, exact value equality + `s'` global
 preservation on initialized loads, and `RelGlobalAlloc`/`RelGlobalAllocTB` preservation on both
-loads and stores). The lifecycle witnesses (load/store, copy/set, `MaybeUninit`, ptr-byte, Tree
-Borrows) relate `wState` directly to `Mach`/`MachTB` via `RelGlobalAlloc`/`RelGlobalAllocTB`,
-`RelGlobalAlloc2`/`RelGlobalAllocTB2`, or `RelStackTB3`. The classification witnesses
-(`w_uninhabited_enum_and_non_vacuity`, `w_divergences`, and the `DIV-MR-UNDERALIGNED-VOLATILE`
-align-1 model) use standalone MiniRust states that no relation ties to `wState`.
+loads and stores). The lifecycle, validity, and divergence witnesses relate `wState` (and its
+derived fixture states) directly to `Mach`/`MachTB` via `RelGlobalAlloc`/`RelGlobalAllocTB`,
+`RelGlobalAlloc2`/`RelGlobalAllocTB2`, `RelGlobalAlloc2Ptr`/`RelGlobalAllocTB2Ptr`, or
+`RelStackTB3`.
 
 ## Scoped & Classified Divergences (all witnessed below)
 - `DIV-MR-VOLATILE-MMIO`: MiniRust has no volatile/MMIO outside-allocation regime (`BasicMemory::check_ptr`
@@ -1591,12 +1590,15 @@ def RelGlobalAllocTB2 (g0 : CapturedAllocation) (base0 : Nat)
     a1.extra.root = { children := [], permissions := List.replicate a1.data.length (.Unprot .Unique), «protected» := .No }
 
 /-- Two-allocation relation with a single 8-byte pointer relocation in `g1` at offset `relOff`
-pointing to `⟨g0.allocId, targetOff⟩`, paired with `Mach` alloc 1 holding the corresponding
-8 provenance-tagged bytes (`PtrByteCoherenceMR.V06.projBytes`) spliced into `globalToMRBytes g1`. -/
+pointing to `⟨g0.allocId, targetOff⟩`, pinning BOTH `g1.bytes` under the relocation
+(`[relOff, relOff + 8)` = LE `targetOff` bytes from `encodePtrBytes`) AND `Mach` alloc 1 holding
+the corresponding 8 provenance-tagged bytes (`PtrByteCoherenceMR.V06.projBytes`) spliced into
+`globalToMRBytes g1`. -/
 def RelGlobalAlloc2Ptr (g0 : CapturedAllocation) (base0 : Nat)
     (g1 : CapturedAllocation) (base1 relOff targetOff : Nat) (m : Interp.Mach) : Prop :=
   g0.relocations = [] ∧
   g1.relocations = [(relOff, ⟨g0.allocId, targetOff⟩)] ∧
+  (g1.bytes.drop relOff).take 8 = abstractBytesToGlobalOptBytes (encodePtrBytes targetOff 8 g0.allocId 0) ∧
   ∃ a0 a1, m.mem.memory.allocations = [a0, a1] ∧
     a0.live = true ∧ a0.addr = (base0 : Int) ∧ a0.align.bytes = g0.align.bytes ∧ a0.data = globalToMRBytes g0 ∧
     a1.live = true ∧ a1.addr = (base1 : Int) ∧ a1.align.bytes = g1.align.bytes ∧
@@ -1610,6 +1612,7 @@ def RelGlobalAllocTB2Ptr (g0 : CapturedAllocation) (base0 : Nat)
     (g1 : CapturedAllocation) (base1 relOff targetOff : Nat) (mtb : Interp.MachTB) : Prop :=
   g0.relocations = [] ∧
   g1.relocations = [(relOff, ⟨g0.allocId, targetOff⟩)] ∧
+  (g1.bytes.drop relOff).take 8 = abstractBytesToGlobalOptBytes (encodePtrBytes targetOff 8 g0.allocId 0) ∧
   ∃ a0 a1, mtb.mem.memory.mem.allocations = [a0, a1] ∧
     a0.live = true ∧ a0.addr = (base0 : Int) ∧ a0.align.bytes = g0.align.bytes ∧ a0.data = globalToMRBytes g0 ∧
     a0.extra.root = { children := [], permissions := List.replicate a0.data.length (.Unprot .Unique), «protected» := .No } ∧
@@ -3653,6 +3656,8 @@ theorem w_ptr_byte_unaligned_static_mut :
           { local_ := 5, projection := [] } (.some 2))
         (.some wBody) = MirStepNode.step s2 ∧
       lookupGlobalAlloc s2.memory.globals 105 = .some ga105' ∧
+      ga105'.bytes = [some 0, some 4, some 0, some 0, some 0, some 0, some 0, some 0,
+                      some 0, some 0, some 0, some 0, some 0, some 0, some 0, some 0] ∧
       get? s2.frame.locals 5 = .some (.init (.ptr ⟨100, 4⟩ 8)) ∧
       mrStore false m0 (mrPtr2 1 1 0x2000) (.Ptr ⟨mrPtr2 0 4 0x1000, none⟩) mrRawPtrTy = .ok m1 ∧
       mrLoad false m1 (mrPtr2 1 1 0x2000) mrRawPtrTy = .ok (.Ptr ⟨mrPtr2 0 4 0x1000, none⟩, m2) ∧
@@ -3662,9 +3667,9 @@ theorem w_ptr_byte_unaligned_static_mut :
       RelGlobalAllocTB2Ptr g100 0x1000 ga105' 0x2000 1 4 mtb2) := by
   exact ⟨⟨rfl, rfl, _, _, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩,
          ⟨rfl, rfl, _, _, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩,
-         ⟨_, _, _, _, _, _, _, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
-          ⟨rfl, rfl, _, _, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩,
-          ⟨rfl, rfl, _, _, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩⟩⟩
+         ⟨_, _, _, _, _, _, _, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
+          ⟨rfl, rfl, rfl, _, _, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩,
+          ⟨rfl, rfl, rfl, _, _, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩⟩⟩
 
 /-- 3-way witness & direct non-vacuity instantiations of EVERY V06 universal theorem
 (including `evalTerminator` `volatile_load::<Empty>` & `volatile_store::<Empty>` through `_8`,
@@ -3782,10 +3787,15 @@ theorem w_divergences :
                      val := .scalar (.int ⟨0x1000, 8⟩) }]
         { local_ := 0, projection := [] } (.some 1))
       (.some wBody) = MirStepNode.unsupported ∧
-    mrLoad true (mkMach (mrPlain [0, 0, 0, 0])) ⟨0x1000, none⟩ mrU32Ty =
-      .error (.ub "dereferencing pointer without provenance") ∧
-    mrLoadTB true (mkMachTB (mrPlain [0, 0, 0, 0])) ⟨0x1000, none⟩ mrU32Ty =
-      .error (.ub "dereferencing pointer without provenance") ∧
+    (let g100 := wMutGlobal 100 [some 0, some 0, some 0, some 0] 4
+     let m100 := mkMach (globalToMRBytes g100) .Global true mrBase 4
+     let mtb100 := mkMachTB (globalToMRBytes g100) (.Unprot .Unique) .Global true mrBase 4
+     lookupGlobalAlloc wState.memory.globals 100 = .some g100 ∧
+     RelGlobalAlloc g100 0x1000 m100 ∧ RelGlobalAllocTB g100 0x1000 mtb100 ∧
+     mrLoad true m100 ⟨0x1000, none⟩ mrU32Ty =
+       .error (.ub "dereferencing pointer without provenance") ∧
+     mrLoadTB true mtb100 ⟨0x1000, none⟩ mrU32Ty =
+       .error (.ub "dereferencing pointer without provenance")) ∧
     evalTerminator wState
       (callTerm "core::ptr::read_unaligned" [.uint .u32]
         [.constant { ty := { kind := .rawPtr .not (.uint .u32), layoutIdx := 7 },
@@ -3812,12 +3822,22 @@ theorem w_divergences :
       (.some wBody) = MirStepNode.unsupported ∧
     (let g108 := wMutGlobal 108 [some 0] 4
      let mtb108 := mkMachTB (globalToMRBytes g108) (.Unprot .Unique) .Global true mrBase 4
+     let gOptNone := wMutGlobal 121 [some 2] 4
+     let sOptNone : MachineState := { wState with memory := { wState.memory with globals := wState.memory.globals ++ [gOptNone] } }
+     let mtbOptNone := mkMachTB (globalToMRBytes gOptNone) (.Unprot .Unique) .Global true mrBase 4
      lookupGlobalAlloc wState.memory.globals 108 = .some g108 ∧
      RelGlobalAllocTB g108 0x1000 mtb108 ∧
+     evalTerminator sOptNone
+       (callTerm "core::intrinsics::volatile_load" [.adt "mr::OptionBool" []]
+         [.constant { ty := { kind := .rawPtr .not (.adt "mr::OptionBool" []), layoutIdx := 10 },
+                      val := .scalar (.ptr ⟨121, 0⟩ 8) }]
+         { local_ := 3, projection := [] } (.some 1))
+       (.some wBody) = MirStepNode.unsupported ∧
+     RelGlobalAllocTB gOptNone 0x1000 mtbOptNone ∧
      ∃ mtb1 mtb2,
        mrLoadTB true mtb108 (mrPtrTB 0) mrOptionBoolTy =
          .ok (.Variant 1 (.Bool false), mtb1) ∧
-       mrLoadTB true (mkMachTB (mrPlain [2])) (mrPtrTB 0) mrOptionBoolTy =
+       mrLoadTB true mtbOptNone (mrPtrTB 0) mrOptionBoolTy =
          .ok (.Variant 0 (.Tuple []), mtb2)) ∧
     -- DIV-MR-UNDERALIGNED-VOLATILE: align-1 global at offset 0 -> Trusted .unsupported vs MR depends on base
     (let gA1 := wMutGlobal 120 [some 1, some 2, some 3, some 4, some 5, some 6, some 7, some 8] 1
@@ -3838,10 +3858,12 @@ theorem w_divergences :
        mrLoadTB true mtbA1_0 (mrPtrTB 0 [] 0x1000) mrU32Ty = .ok (.Int 0x04030201, mtb1)) ∧
      mrLoad true mA1_1 (mrPtr 0 0x1001) mrU32Ty = .error (.ub "load from a misaligned pointer") ∧
      mrLoadTB true mtbA1_1 (mrPtrTB 0 [] 0x1001) mrU32Ty = .error (.ub "load from a misaligned pointer")) := by
-  exact ⟨rfl, rfl, rfl, rfl, rfl, rfl,
+  exact ⟨rfl,
+         ⟨rfl, ⟨rfl, rfl, _, rfl, rfl, rfl, rfl, rfl⟩, ⟨rfl, _, rfl, rfl, rfl, rfl, rfl, rfl⟩, rfl, rfl⟩,
+         rfl, rfl, rfl,
          ⟨rfl, ⟨rfl, rfl, _, rfl, rfl, rfl, rfl, rfl⟩, ⟨rfl, _, rfl, rfl, rfl, rfl, rfl, rfl⟩, ⟨_, _, rfl, rfl⟩⟩,
          rfl,
-         ⟨rfl, ⟨rfl, _, rfl, rfl, rfl, rfl, rfl, rfl⟩, ⟨_, _, rfl, rfl⟩⟩,
+         ⟨rfl, ⟨rfl, _, rfl, rfl, rfl, rfl, rfl, rfl⟩, rfl, ⟨rfl, _, rfl, rfl, rfl, rfl, rfl, rfl⟩, ⟨_, _, rfl, rfl⟩⟩,
          ⟨⟨rfl, rfl, _, rfl, rfl, rfl, rfl, rfl⟩, ⟨rfl, _, rfl, rfl, rfl, rfl, rfl, rfl⟩,
           ⟨rfl, rfl, _, rfl, rfl, rfl, rfl, rfl⟩, ⟨rfl, _, rfl, rfl, rfl, rfl, rfl, rfl⟩,
           rfl, mr_load_u32_align1_base_parity⟩⟩
@@ -4104,12 +4126,15 @@ def RelGlobalAllocTB2 (g0 : CapturedAllocation) (base0 : Nat)
     a1.extra.root = { children := [], permissions := List.replicate a1.data.length (.Unprot .Unique), «protected» := .No }
 
 /-- Two-allocation relation with a single 8-byte pointer relocation in `g1` at offset `relOff`
-pointing to `⟨g0.allocId, targetOff⟩`, paired with `Mach` alloc 1 holding the corresponding
-8 provenance-tagged bytes (`PtrByteCoherenceMR.V08.projBytes`) spliced into `globalToMRBytes g1`. -/
+pointing to `⟨g0.allocId, targetOff⟩`, pinning BOTH `g1.bytes` under the relocation
+(`[relOff, relOff + 8)` = LE `targetOff` bytes from `encodePtrBytes`) AND `Mach` alloc 1 holding
+the corresponding 8 provenance-tagged bytes (`PtrByteCoherenceMR.V08.projBytes`) spliced into
+`globalToMRBytes g1`. -/
 def RelGlobalAlloc2Ptr (g0 : CapturedAllocation) (base0 : Nat)
     (g1 : CapturedAllocation) (base1 relOff targetOff : Nat) (m : Interp.Mach) : Prop :=
   g0.relocations = [] ∧
   g1.relocations = [(relOff, ⟨g0.allocId, targetOff⟩)] ∧
+  (g1.bytes.drop relOff).take 8 = abstractBytesToGlobalOptBytes (encodePtrBytes targetOff 8 g0.allocId 0) ∧
   ∃ a0 a1, m.mem.memory.allocations = [a0, a1] ∧
     a0.live = true ∧ a0.addr = (base0 : Int) ∧ a0.align.bytes = g0.align.bytes ∧ a0.data = globalToMRBytes g0 ∧
     a1.live = true ∧ a1.addr = (base1 : Int) ∧ a1.align.bytes = g1.align.bytes ∧
@@ -4123,6 +4148,7 @@ def RelGlobalAllocTB2Ptr (g0 : CapturedAllocation) (base0 : Nat)
     (g1 : CapturedAllocation) (base1 relOff targetOff : Nat) (mtb : Interp.MachTB) : Prop :=
   g0.relocations = [] ∧
   g1.relocations = [(relOff, ⟨g0.allocId, targetOff⟩)] ∧
+  (g1.bytes.drop relOff).take 8 = abstractBytesToGlobalOptBytes (encodePtrBytes targetOff 8 g0.allocId 0) ∧
   ∃ a0 a1, mtb.mem.memory.mem.allocations = [a0, a1] ∧
     a0.live = true ∧ a0.addr = (base0 : Int) ∧ a0.align.bytes = g0.align.bytes ∧ a0.data = globalToMRBytes g0 ∧
     a0.extra.root = { children := [], permissions := List.replicate a0.data.length (.Unprot .Unique), «protected» := .No } ∧
@@ -6104,6 +6130,8 @@ theorem w_ptr_byte_unaligned_static_mut :
           { local_ := 5, projection := [] } (.some 2))
         (.some wBody) = MirStepNode.step s2 ∧
       lookupGlobalAlloc s2.memory.globals 105 = .some ga105' ∧
+      ga105'.bytes = [some 0, some 4, some 0, some 0, some 0, some 0, some 0, some 0,
+                      some 0, some 0, some 0, some 0, some 0, some 0, some 0, some 0] ∧
       get? s2.frame.locals 5 = .some (.init (.ptr ⟨100, 4⟩ 8)) ∧
       mrStore false m0 (mrPtr2 1 1 0x2000) (.Ptr ⟨mrPtr2 0 4 0x1000, none⟩) mrRawPtrTy = .ok m1 ∧
       mrLoad false m1 (mrPtr2 1 1 0x2000) mrRawPtrTy = .ok (.Ptr ⟨mrPtr2 0 4 0x1000, none⟩, m2) ∧
@@ -6113,9 +6141,9 @@ theorem w_ptr_byte_unaligned_static_mut :
       RelGlobalAllocTB2Ptr g100 0x1000 ga105' 0x2000 1 4 mtb2) := by
   exact ⟨⟨rfl, rfl, _, _, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩,
          ⟨rfl, rfl, _, _, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩,
-         ⟨_, _, _, _, _, _, _, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
-          ⟨rfl, rfl, _, _, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩,
-          ⟨rfl, rfl, _, _, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩⟩⟩
+         ⟨_, _, _, _, _, _, _, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
+          ⟨rfl, rfl, rfl, _, _, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩,
+          ⟨rfl, rfl, rfl, _, _, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩⟩⟩
 
 theorem w_uninhabited_enum_and_non_vacuity :
     (checkKnownAllocAlign 4 1 4 = .ub ↔ Interp.Align.is_aligned ⟨4⟩ ((0x1000 + 1 : Nat) : Int) = false) ∧
@@ -6222,10 +6250,15 @@ theorem w_divergences :
                      val := .scalar (.int ⟨0x1000, 8⟩) }]
         { local_ := 0, projection := [] } (.some 1))
       (.some wBody) = MirStepNode.unsupported ∧
-    mrLoad true (mkMach (mrPlain [0, 0, 0, 0])) ⟨0x1000, none⟩ mrU32Ty =
-      .error (.ub "dereferencing pointer without provenance") ∧
-    mrLoadTB true (mkMachTB (mrPlain [0, 0, 0, 0])) ⟨0x1000, none⟩ mrU32Ty =
-      .error (.ub "dereferencing pointer without provenance") ∧
+    (let g100 := wMutGlobal 100 [some 0, some 0, some 0, some 0] 4
+     let m100 := mkMach (globalToMRBytes g100) .Global true mrBase 4
+     let mtb100 := mkMachTB (globalToMRBytes g100) (.Unprot .Unique) .Global true mrBase 4
+     lookupGlobalAlloc wState.memory.globals 100 = .some g100 ∧
+     RelGlobalAlloc g100 0x1000 m100 ∧ RelGlobalAllocTB g100 0x1000 mtb100 ∧
+     mrLoad true m100 ⟨0x1000, none⟩ mrU32Ty =
+       .error (.ub "dereferencing pointer without provenance") ∧
+     mrLoadTB true mtb100 ⟨0x1000, none⟩ mrU32Ty =
+       .error (.ub "dereferencing pointer without provenance")) ∧
     evalTerminator wState
       (callTerm "core::ptr::read_unaligned" [.uint .u32]
         [.constant { ty := { kind := .rawPtr .not (.uint .u32), layoutIdx := 7 },
@@ -6292,7 +6325,9 @@ theorem w_divergences :
        mrLoadTB true mtbA1_0 (mrPtrTB 0 [] 0x1000) mrU32Ty = .ok (.Int 0x04030201, mtb1)) ∧
      mrLoad true mA1_1 (mrPtr 0 0x1001) mrU32Ty = .error (.ub "load from a misaligned pointer") ∧
      mrLoadTB true mtbA1_1 (mrPtrTB 0 [] 0x1001) mrU32Ty = .error (.ub "load from a misaligned pointer")) := by
-  exact ⟨rfl, rfl, rfl, rfl, rfl, rfl,
+  exact ⟨rfl,
+         ⟨rfl, ⟨rfl, rfl, _, rfl, rfl, rfl, rfl, rfl⟩, ⟨rfl, _, rfl, rfl, rfl, rfl, rfl, rfl⟩, rfl, rfl⟩,
+         rfl, rfl, rfl,
          ⟨rfl, ⟨rfl, rfl, _, rfl, rfl, rfl, rfl, rfl⟩, ⟨rfl, _, rfl, rfl, rfl, rfl, rfl, rfl⟩, ⟨_, _, rfl, rfl⟩⟩,
          rfl, rfl,
          ⟨rfl, ⟨rfl, _, rfl, rfl, rfl, rfl, rfl, rfl⟩, rfl⟩,
@@ -6478,7 +6513,7 @@ theorem evalTerminator_outcome_class_lockstep_parity :
   · rw [V08.w_volatile_set_and_zero_count_misaligned_ub.2.2.2.2.2.2.1,
         V06.w_volatile_set_and_zero_count_misaligned_ub.2.2.2.2.2.2.1]; rfl
   · rw [V08.w_divergences.1, V06.w_divergences.1]; rfl
-  · rw [V08.w_divergences.2.2.2.1, V06.w_divergences.2.2.2.1]; rfl
+  · rw [V08.w_divergences.2.2.1, V06.w_divergences.2.2.1]; rfl
 
 /-- Concrete non-vacuity instantiation of `Parity` theorems. -/
 theorem w_lockstep_parity :

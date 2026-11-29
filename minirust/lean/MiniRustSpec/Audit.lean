@@ -20483,6 +20483,9 @@ example :
         (g1 : Trusted.Rustc.V2026_06_01.MirAst.CapturedAllocation) (base1 relOff targetOff : Nat) (m : Interp.Mach) =>
       g0.relocations = [] ∧
       g1.relocations = [(relOff, ⟨g0.allocId, targetOff⟩)] ∧
+      (g1.bytes.drop relOff).take 8 =
+        Trusted.Rustc.V2026_06_01.MirSemantics.abstractBytesToGlobalOptBytes
+          (Trusted.Rustc.V2026_06_01.MirSemantics.encodePtrBytes targetOff 8 g0.allocId 0) ∧
       ∃ a0 a1, m.mem.memory.allocations = [a0, a1] ∧
         a0.live = true ∧ a0.addr = (base0 : Int) ∧ a0.align.bytes = g0.align.bytes ∧ a0.data = V06.globalToMRBytes g0 ∧
         a1.live = true ∧ a1.addr = (base1 : Int) ∧ a1.align.bytes = g1.align.bytes ∧
@@ -20497,6 +20500,9 @@ example :
         (g1 : Trusted.Rustc.V2026_06_01.MirAst.CapturedAllocation) (base1 relOff targetOff : Nat) (mtb : Interp.MachTB) =>
       g0.relocations = [] ∧
       g1.relocations = [(relOff, ⟨g0.allocId, targetOff⟩)] ∧
+      (g1.bytes.drop relOff).take 8 =
+        Trusted.Rustc.V2026_06_01.MirSemantics.abstractBytesToGlobalOptBytes
+          (Trusted.Rustc.V2026_06_01.MirSemantics.encodePtrBytes targetOff 8 g0.allocId 0) ∧
       ∃ a0 a1, mtb.mem.memory.mem.allocations = [a0, a1] ∧
         a0.live = true ∧ a0.addr = (base0 : Int) ∧ a0.align.bytes = g0.align.bytes ∧ a0.data = V06.globalToMRBytes g0 ∧
         a0.extra.root = { children := [], permissions := List.replicate a0.data.length (.Unprot .Unique), «protected» := .No } ∧
@@ -20513,6 +20519,9 @@ example :
         (g1 : Trusted.Rustc.V2026_08_01.MirAst.CapturedAllocation) (base1 relOff targetOff : Nat) (m : Interp.Mach) =>
       g0.relocations = [] ∧
       g1.relocations = [(relOff, ⟨g0.allocId, targetOff⟩)] ∧
+      (g1.bytes.drop relOff).take 8 =
+        Trusted.Rustc.V2026_08_01.MirSemantics.abstractBytesToGlobalOptBytes
+          (Trusted.Rustc.V2026_08_01.MirSemantics.encodePtrBytes targetOff 8 g0.allocId 0) ∧
       ∃ a0 a1, m.mem.memory.allocations = [a0, a1] ∧
         a0.live = true ∧ a0.addr = (base0 : Int) ∧ a0.align.bytes = g0.align.bytes ∧ a0.data = V08.globalToMRBytes g0 ∧
         a1.live = true ∧ a1.addr = (base1 : Int) ∧ a1.align.bytes = g1.align.bytes ∧
@@ -20527,6 +20536,9 @@ example :
         (g1 : Trusted.Rustc.V2026_08_01.MirAst.CapturedAllocation) (base1 relOff targetOff : Nat) (mtb : Interp.MachTB) =>
       g0.relocations = [] ∧
       g1.relocations = [(relOff, ⟨g0.allocId, targetOff⟩)] ∧
+      (g1.bytes.drop relOff).take 8 =
+        Trusted.Rustc.V2026_08_01.MirSemantics.abstractBytesToGlobalOptBytes
+          (Trusted.Rustc.V2026_08_01.MirSemantics.encodePtrBytes targetOff 8 g0.allocId 0) ∧
       ∃ a0 a1, mtb.mem.memory.mem.allocations = [a0, a1] ∧
         a0.live = true ∧ a0.addr = (base0 : Int) ∧ a0.align.bytes = g0.align.bytes ∧ a0.data = V08.globalToMRBytes g0 ∧
         a0.extra.root = { children := [], permissions := List.replicate a0.data.length (.Unprot .Unique), «protected» := .No } ∧

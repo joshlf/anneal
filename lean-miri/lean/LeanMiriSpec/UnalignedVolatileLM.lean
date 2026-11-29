@@ -1220,7 +1220,7 @@ theorem miri_copyWith_zero_count_misaligned_and_null_ub
       Miri.Memory.Pointer.withoutProvenance, Miri.Memory.Scalar.fromScalarInt,
       Miri.Memory.ScalarInt.size, Except.bind, Except.pure, Except.mapError,
       show Size.fromBits PointerWidth.w64.bits = Size.ofBytes 8 from rfl,
-      bne_self_eq_false, beq_self_eq_true, Bool.false_eq_true, ↓reduceIte,
+      bne_self_eq_false, Bool.false_eq_true, ↓reduceIte,
       Miri.Interpreter.IntegerOps.computeSizeInBytes,
       annealTargetDataLayout, lmIsizeMax64]
     rfl
@@ -1241,7 +1241,6 @@ theorem miri_copyWith_zero_count_misaligned_and_null_ub
       Miri.Memory.Pointer.withoutProvenance, Miri.Memory.Scalar.fromScalarInt,
       Miri.Memory.ScalarInt.size, Except.bind, Except.pure, Except.mapError,
       show Size.fromBits PointerWidth.w64.bits = Size.ofBytes 8 from rfl,
-      bne_self_eq_false, beq_self_eq_true, Bool.false_eq_true, ↓reduceIte,
       Miri.Interpreter.IntegerOps.computeSizeInBytes,
       annealTargetDataLayout, lmIsizeMax64]
     rfl
@@ -1262,7 +1261,6 @@ theorem miri_copyWith_zero_count_misaligned_and_null_ub
       Miri.Memory.Pointer.withoutProvenance, Miri.Memory.Scalar.fromScalarInt,
       Miri.Memory.ScalarInt.size, Except.bind, Except.pure, Except.mapError,
       show Size.fromBits PointerWidth.w64.bits = Size.ofBytes 8 from rfl,
-      bne_self_eq_false, beq_self_eq_true, Bool.false_eq_true, ↓reduceIte,
       Miri.Interpreter.IntegerOps.computeSizeInBytes,
       annealTargetDataLayout, lmIsizeMax64]
     rfl
@@ -1412,8 +1410,8 @@ theorem miri_readDiscriminant_option_bool_niche (b : UInt8) (hge : 3 ≤ b.toNat
     bne_self_eq_false, beq_self_eq_true, Bool.false_eq_true, ↓reduceIte,
     Miri.Interpreter.Immediate.toScalar, Miri.Memory.Scalar.tryToScalarInt,
     Miri.Memory.Scalar.fromScalarInt, Miri.Memory.ScalarInt.ofUInt8,
-    Miri.Memory.ScalarInt.toBits, Miri.ABI.Size.bits,
-    Miri.ABI.Scalar.validRange, Miri.ABI.Scalar.size, Miri.ABI.Primitive.size, Miri.ABI.Integer.size,
+    Miri.Memory.ScalarInt.toBits, 
+    Miri.ABI.Scalar.validRange, 
     Miri.ABI.BackendRepr.isSigned, show Size.ofBytes (UInt64.ofNat 1) = Size.ofBytes 1 from rfl,
     hTrunc1, Nat.sub_self, hCond0, hFrom2, hRelFalse, hContFalse]
   rfl
@@ -1701,7 +1699,7 @@ private theorem vg_getBytesUnchecked_oob (a : Allocation AnnealProv Unit)
   unfold Allocation.getBytesUnchecked
   delta_miri_private Miri.Memory.Allocation [Miri.Memory.Allocation.checkedSlice]
   rw [hEnd]
-  simp [hLen, hGt, Size.ofBytes, bind, Except.bind, pure, Except.pure, Except.mapError, throw, MonadExceptOf.throw, throwThe]
+  simp [hLen, hGt, Size.ofBytes, bind, Except.bind, Except.mapError, throw, MonadExceptOf.throw, throwThe]
 
 private theorem vg_initMask_new_setRange_inbounds (sz : Size) (off len : Nat)
     (hIn : off + len ≤ sz.bytes.toNat) :
@@ -1724,7 +1722,7 @@ private theorem vg_initMask_new_setRange_inbounds (sz : Size) (off len : Nat)
   dsimp only [bind, Except.bind, allocRange, Size.ofBytes]
   by_cases hFull : UInt64.ofNat off = 0 ∧ sz.bytes ≤ UInt64.ofNat off + UInt64.ofNat len
   · have hEq : UInt64.ofNat off + UInt64.ofNat len = sz.bytes := UInt64.le_antisymm hLe hFull.2
-    rw [if_pos hFull]
+    rw [ite_eq_left_iff.mpr (fun h => absurd hFull h)]
     simp only [pure, Except.pure]
     cases sz
     exact congrArg (fun x => (Except.ok (InitMask.mk (.Lazy true) ⟨x⟩) : Except InitMaskError InitMask)) hEq
@@ -1772,13 +1770,12 @@ private theorem vg_fromUInt_u8 (b0 : UInt8) :
       BitVec.ofNat 128 b0.toNat := by
     apply BitVec.eq_of_toNat_eq
     simp [BitVec.extractLsb, BitVec.extractLsb', BitVec.toNat_setWidth,
-      Nat.mod_eq_of_lt (by omega : b0.toNat < 2 ^ 128), Nat.mod_eq_of_lt hlt]
+      Nat.mod_eq_of_lt (by omega : b0.toNat < 2 ^ 128)]
   have hTrunc : Size.truncate (Size.ofBytes 1) (BitVec.ofNat 128 b0.toNat) =
       .ok (BitVec.ofNat 128 b0.toNat) := by
     unfold Size.truncate
     delta_miri_private Miri.ABI.Size [Miri.ABI.Size.integerWidth]
-    simp only [Size.bits, Size.ofBytes, bind, Bind.bind, Except.bind, pure, Pure.pure, Except.pure,
-      show (1 : UInt64).toNat * 8 = 8 from rfl]
+    simp only [Size.bits, Size.ofBytes, bind, Bind.bind, Except.bind, pure, Pure.pure, Except.pure]
     exact congrArg Except.ok hEq
   unfold Scalar.fromUInt ScalarInt.tryFromUInt
   delta_miri_private Miri.Memory.ScalarInt [Miri.Memory.ScalarInt.truncated, Miri.Memory.ScalarInt.checkedWidth]
@@ -1798,8 +1795,7 @@ private theorem vg_fromUInt_u32 (v : Nat) (hv : v < 2 ^ 32) :
       .ok (BitVec.ofNat 128 v) := by
     unfold Size.truncate
     delta_miri_private Miri.ABI.Size [Miri.ABI.Size.integerWidth]
-    simp only [Size.bits, Size.ofBytes, bind, Bind.bind, Except.bind, pure, Pure.pure, Except.pure,
-      show (4 : UInt64).toNat * 8 = 32 from rfl]
+    simp only [Size.bits, Size.ofBytes, bind, Bind.bind, Except.bind, pure, Pure.pure, Except.pure]
     exact congrArg Except.ok hEq
   unfold Scalar.fromUInt ScalarInt.tryFromUInt
   delta_miri_private Miri.Memory.ScalarInt [Miri.Memory.ScalarInt.truncated, Miri.Memory.ScalarInt.checkedWidth]
@@ -2064,7 +2060,7 @@ private theorem vg_writeScalar_u8_u32_spec (a : Allocation AnnealProv Unit)
       have hListNew : (raw.extract 0 off ++ #[UInt8.ofNat (v % 256)] ++ raw.extract (off + 1) raw.size).toList =
           raw.toList.take off ++ lmLeBytes v 1 ++ raw.toList.drop (off + 1) := by
         simp only [Array.toList_append, Array.toList_extract, List.extract_eq_take_drop,
-          List.drop_zero, Nat.sub_zero, List.toList_toArray, lmLeBytes,
+          List.drop_zero, Nat.sub_zero, lmLeBytes,
           show (raw.toList.drop (off + 1)).take (raw.size - (off + 1)) = raw.toList.drop (off + 1) by
             rw [List.take_of_length_le]; simp]
       unfold Allocation.writeScalar
@@ -2102,7 +2098,7 @@ private theorem vg_writeScalar_u8_u32_spec (a : Allocation AnnealProv Unit)
       have hListNew : (raw.extract 0 off ++ (lmLeBytes v 4).toArray ++ raw.extract (off + 4) raw.size).toList =
           raw.toList.take off ++ lmLeBytes v 4 ++ raw.toList.drop (off + 4) := by
         simp only [Array.toList_append, Array.toList_extract, List.extract_eq_take_drop,
-          List.drop_zero, Nat.sub_zero, List.toList_toArray,
+          List.drop_zero, Nat.sub_zero, 
           show (raw.toList.drop (off + 4)).take (raw.size - (off + 4)) = raw.toList.drop (off + 4) by
             rw [List.take_of_length_le]; simp]
       unfold Allocation.writeScalar
@@ -2210,7 +2206,7 @@ private theorem vgForIn_eq_fallback {P E : Type} (start : Nat) (byte : UInt8)
   | cons offset rest ih =>
     rw [List.forIn_cons]
     by_cases h : start + offset < s.snd.size
-    · simp only [vgLoopFallback, h, ↓reduceDIte, pure_bind, ih]; rfl
+    · simp only [vgLoopFallback, h, ↓reduceDIte, ih]; rfl
     · simp only [vgLoopFallback, h, ↓reduceDIte]; rfl
 
 private theorem vgFallback_eq_setList {P E : Type} (start : Nat) (byte : UInt8)
@@ -2265,7 +2261,7 @@ private theorem vg_writeRepeatedByte_spec (a : Allocation AnnealProv Unit)
     refine ⟨r', s', ?_⟩
     unfold Allocation.getBytesUnchecked at hErr
     unfold Allocation.writeRepeatedByte
-    simp only [Id.run, bind, Bind.bind, pure, Pure.pure, hErr]
+    simp only [Id.run, pure, Pure.pure, hErr]
   · subst h0
     have hSl := vg_getBytesUnchecked_inbounds a hLen off 0 hIn
     unfold Allocation.getBytesUnchecked at hSl
@@ -2302,7 +2298,7 @@ private theorem vg_writeRepeatedByte_spec (a : Allocation AnnealProv Unit)
     delta_miri_private Miri.Memory.Allocation [Miri.Memory.Allocation.setInitialization]
     simp only [Id.run, bind, Bind.bind, pure, Pure.pure, Except.bind, Except.pure, Except.mapError,
       hSl, hCntNz, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte, hSetM, hClear]
-    simp only [bind, Bind.bind, pure, Pure.pure, Size.ofBytes, hOffNat, hCntNat,
+    simp only [Size.ofBytes, hOffNat, hCntNat,
       Std.Legacy.Range.forIn_eq_forIn_range', Std.Legacy.Range.size,
       Nat.sub_zero, Nat.add_sub_cancel, Nat.div_one,
       vgForIn_eq_fallback, hFall]
@@ -2349,8 +2345,8 @@ private theorem vg_prov_prepareCopy_new (off total : Nat) (data : Array UInt8)
     have hSub : Size.sub ⟨UInt64.ofNat off + UInt64.ofNat total⟩ ⟨8 - 1⟩ =
         .ok (Size.ofBytes ((UInt64.ofNat off + UInt64.ofNat total) - 7)) := by
       unfold Size.sub Size.ofBytes; simp [show (8 : UInt64) - 1 = 7 from rfl, hNotLt7]
-    simp only [allocRange, Size.ofBytes, hge8, ↓reduceIte, hSub, Except.mapError,
-      bind, Bind.bind, Except.bind, pure, Pure.pure, Except.pure,
+    simp only [allocRange, Size.ofBytes, hge8, ↓reduceIte, hSub, 
+      pure, Pure.pure, Except.pure,
       ProvenanceMap.new, Array.filter_empty, List.forIn_toArray, List.forIn_nil]
     erw [hrp _, hrp _]
     rfl
@@ -2454,7 +2450,7 @@ private theorem vg_initMask_applyCopy_true (sz : Size) (off total : Nat)
     simp [hNz]
   have hMul : Size.mul (Size.ofBytes (UInt64.ofNat total)) 1 = .ok (Size.ofBytes (UInt64.ofNat total)) := by
     unfold Size.mul Size.ofBytes
-    simp [UInt64.mul_one, show (1 : UInt64).toNat = 1 from rfl, hTotNat]
+    simp [UInt64.mul_one]
   unfold InitMask.applyCopy
   erw [hAny]
   simp only [Bool.false_eq_true, ↓reduceIte, List.size_toArray, List.length_cons,
@@ -2527,7 +2523,7 @@ private theorem vg_copy_spec (a : Allocation AnnealProv Unit)
       unfold Allocation.getBytesUnchecked at hErr
       refine ⟨_, a, ?_, ⟨r', s', rfl⟩⟩
       unfold Allocation.copy Allocation.copyRepeatedly
-      simp only [Id.run, bind, Bind.bind, pure, Pure.pure, hErr]
+      simp only [Id.run, pure, Pure.pure, hErr]
     · have hD : a.byteSize.bytes.toNat < dstOff + cnt := by omega
       have hSlS := vg_getBytesUnchecked_inbounds a hLen srcOff cnt (by omega)
       obtain ⟨err, hErr, r', s', hEq⟩ := vg_getBytesUnchecked_oob a hLen dstOff cnt hDstLt64 hD
@@ -2537,7 +2533,7 @@ private theorem vg_copy_spec (a : Allocation AnnealProv Unit)
       unfold Allocation.copy Allocation.copyRepeatedly
       simp only [Id.run, bind, Bind.bind, pure, Pure.pure, hSlS]
       erw [hMul]
-      simp only [bind, Bind.bind, pure, Pure.pure, hErr]
+      simp only [hErr]
   · have hSlS := vg_getBytesUnchecked_inbounds a hLen srcOff cnt hInS
     have hSlD := vg_getBytesUnchecked_inbounds a hLen dstOff cnt hInD
     have hProvP := vg_prov_prepareCopy_new srcOff cnt (vgAllocRaw a) hSrcLt64
@@ -2552,10 +2548,10 @@ private theorem vg_copy_spec (a : Allocation AnnealProv Unit)
     simp only [Id.run, bind, Bind.bind, pure, Pure.pure, hSlS]
     rw [show Size.mul (allocRange (Size.ofBytes (UInt64.ofNat srcOff)) (Size.ofBytes (UInt64.ofNat cnt))).size 1 =
       .ok (Size.ofBytes (UInt64.ofNat cnt)) from hMul]
-    simp only [bind, Bind.bind, pure, Pure.pure, hSlD, hProvP, hMaskP,
+    simp only [hSlD, hProvP, hMaskP,
       show (allocRange (Size.ofBytes (UInt64.ofNat dstOff)) (Size.ofBytes (UInt64.ofNat cnt))).size.bytes =
         UInt64.ofNat cnt from rfl,
-      hCntNz, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
+      hCntNz, Bool.false_eq_true, ↓reduceIte]
     exact ⟨_, rfl⟩
   · subst hNo
     have hSlS := vg_getBytesUnchecked_inbounds a hLen srcOff cnt hInS
@@ -2581,7 +2577,7 @@ private theorem vg_copy_spec (a : Allocation AnnealProv Unit)
     simp only [Id.run, bind, Bind.bind, pure, Pure.pure, Except.bind, Except.pure, Except.mapError, hSlS]
     rw [show Size.mul (allocRange (Size.ofBytes (UInt64.ofNat srcOff)) (Size.ofBytes (UInt64.ofNat cnt))).size 1 =
       .ok (Size.ofBytes (UInt64.ofNat cnt)) from hMul]
-    simp only [bind, Bind.bind, pure, Pure.pure, Except.bind, Except.pure, Except.mapError,
+    simp only [
       hSlD, hProvP, hMaskP,
       show (allocRange (Size.ofBytes (UInt64.ofNat dstOff)) (Size.ofBytes (UInt64.ofNat cnt))).size.bytes =
         UInt64.ofNat cnt from rfl,
@@ -2626,7 +2622,7 @@ private theorem vg_copy_spec (a : Allocation AnnealProv Unit)
     simp only [Id.run, bind, Bind.bind, pure, Pure.pure, Except.bind, Except.pure, Except.mapError, hSlS]
     rw [show Size.mul (allocRange (Size.ofBytes (UInt64.ofNat srcOff)) (Size.ofBytes (UInt64.ofNat cnt))).size 1 =
       .ok (Size.ofBytes (UInt64.ofNat cnt)) from hMul]
-    simp only [bind, Bind.bind, pure, Pure.pure, Except.bind, Except.pure, Except.mapError,
+    simp only [
       hSlD, hProvP, hMaskP,
       show (allocRange (Size.ofBytes (UInt64.ofNat dstOff)) (Size.ofBytes (UInt64.ofNat cnt))).size.bytes =
         UInt64.ofNat cnt from rfl,
@@ -2643,11 +2639,10 @@ private theorem vg_copy_spec (a : Allocation AnnealProv Unit)
         List.range'_succ, List.range'_zero, List.forIn_cons, List.forIn_nil, Array.empty_append,
         show (allocRange (Size.ofBytes (UInt64.ofNat srcOff)) (Size.ofBytes (UInt64.ofNat cnt))).size =
           Size.ofBytes (UInt64.ofNat cnt) from rfl,
-        hEndDst, Except.mapError, bind, Bind.bind, Except.bind, pure, Pure.pure, Except.pure,
-        hMaskA, vg_prov_applyCopy_empty, EStateM.bind, EStateM.pure]
+        hEndDst, bind, Bind.bind, pure, Pure.pure]
       simp only [allocRange, Size.ofBytes, hDstOffNat, hDstAddNat, hUpdatedSz, bne_self_eq_false,
-        Bool.false_eq_true, ↓reduceIte, Except.mapError, bind, Bind.bind, Except.bind, pure, Pure.pure,
-        Except.pure, EStateM.bind, EStateM.pure, hMaskA, vg_prov_applyCopy_empty]
+        Bool.false_eq_true, ↓reduceIte, 
+        hMaskA, vg_prov_applyCopy_empty]
       refine ⟨_, rfl, ?_⟩
       exact ⟨rfl, by rw [hUpdatedSz, hRawSz], rfl, rfl, rfl, hNewList⟩
     | true =>
@@ -2675,13 +2670,10 @@ private theorem vg_copy_spec (a : Allocation AnnealProv Unit)
           Std.Legacy.Range.forIn_eq_forIn_range', Std.Legacy.Range.size,
           Nat.sub_zero, Nat.add_sub_cancel, Nat.div_one,
           List.range'_succ, List.range'_zero, List.forIn_cons, List.forIn_nil, Array.empty_append,
-          show (allocRange (Size.ofBytes (UInt64.ofNat srcOff)) (Size.ofBytes (UInt64.ofNat cnt))).size =
-            Size.ofBytes (UInt64.ofNat cnt) from rfl,
-          hEndDst, Except.mapError, bind, Bind.bind, Except.bind, pure, Pure.pure, Except.pure,
-          hMaskA, vg_prov_applyCopy_empty, EStateM.bind, EStateM.pure]
+          bind, Bind.bind, pure, Pure.pure]
         simp only [allocRange, Size.ofBytes, hDstOffNat, hDstAddNat, hUpdatedSz, bne_self_eq_false,
-          Bool.false_eq_true, ↓reduceIte, Except.mapError, bind, Bind.bind, Except.bind, pure, Pure.pure,
-          Except.pure, EStateM.bind, EStateM.pure, hMaskA, vg_prov_applyCopy_empty]
+          Bool.false_eq_true, ↓reduceIte, 
+          hMaskA, vg_prov_applyCopy_empty]
         refine ⟨_, rfl, ?_⟩
         exact ⟨rfl, by rw [hUpdatedSz, hRawSz], rfl, rfl, rfl, hNewList⟩
       · have hNot : ¬ (UInt64.ofNat srcOff < UInt64.ofNat dstOff + UInt64.ofNat cnt) := by
@@ -2698,13 +2690,10 @@ private theorem vg_copy_spec (a : Allocation AnnealProv Unit)
           Std.Legacy.Range.forIn_eq_forIn_range', Std.Legacy.Range.size,
           Nat.sub_zero, Nat.add_sub_cancel, Nat.div_one,
           List.range'_succ, List.range'_zero, List.forIn_cons, List.forIn_nil, Array.empty_append,
-          show (allocRange (Size.ofBytes (UInt64.ofNat srcOff)) (Size.ofBytes (UInt64.ofNat cnt))).size =
-            Size.ofBytes (UInt64.ofNat cnt) from rfl,
-          hEndDst, Except.mapError, bind, Bind.bind, Except.bind, pure, Pure.pure, Except.pure,
-          hMaskA, vg_prov_applyCopy_empty, EStateM.bind, EStateM.pure]
+          bind, Bind.bind, pure, Pure.pure]
         simp only [allocRange, Size.ofBytes, hDstOffNat, hDstAddNat, hUpdatedSz, bne_self_eq_false,
-          Bool.false_eq_true, ↓reduceIte, Except.mapError, bind, Bind.bind, Except.bind, pure, Pure.pure,
-          Except.pure, EStateM.bind, EStateM.pure, hMaskA, vg_prov_applyCopy_empty]
+          Bool.false_eq_true, ↓reduceIte, 
+          hMaskA, vg_prov_applyCopy_empty]
         refine ⟨_, rfl, ?_⟩
         exact ⟨rfl, by rw [hUpdatedSz, hRawSz], rfl, rfl, rfl, hNewList⟩
 
@@ -2816,10 +2805,10 @@ private theorem vg_initMask_setRange_full (sz : Size) (oldState newState : Bool)
     | mk b =>
       unfold AllocRange.endExclusive AllocRange.end allocRange Size.add Size.ZERO Size.ofBytes
       have hNotLt : ¬ (0 + b < 0) := by simp
-      simp [UInt64.zero_add, hNotLt, Except.mapError]
+      simp [UInt64.zero_add, Except.mapError]
   unfold InitMask.setRange InitMask.new
   rw [hEnd]
-  simp [allocRange, Size.ZERO, bind, Except.bind, pure, Except.pure, UInt64.le_refl]
+  simp [allocRange, Size.ZERO, bind, Except.bind, pure, Except.pure]
 
 private theorem vg_initMask_prepareCopy_uniform (sz : Size) (initAll : Bool) (off total : Nat)
     (hPos : 0 < total) (hIn : off + total ≤ sz.bytes.toNat) :
@@ -2966,7 +2955,7 @@ private theorem vg_copy_cross_spec (src dst : Allocation AnnealProv Unit)
       subst hEq; unfold Allocation.getBytesUnchecked at hErr
       refine ⟨_, dst, ?_, ⟨r', s', rfl⟩⟩
       unfold Allocation.copy Allocation.copyRepeatedly
-      simp only [Id.run, bind, Bind.bind, pure, Pure.pure, hErr]
+      simp only [Id.run, pure, Pure.pure, hErr]
     · have hD : dst.byteSize.bytes.toNat < dstOff + cnt := by omega
       have hSlS := vg_getBytesUnchecked_inbounds src hSrcLen srcOff cnt (by omega)
       obtain ⟨err, hErr, r', s', hEq⟩ := vg_getBytesUnchecked_oob dst hDstLen dstOff cnt hDstLt64 hD
@@ -2975,7 +2964,7 @@ private theorem vg_copy_cross_spec (src dst : Allocation AnnealProv Unit)
       unfold Allocation.copy Allocation.copyRepeatedly
       simp only [Id.run, bind, Bind.bind, pure, Pure.pure, hSlS]
       erw [hMul]
-      simp only [bind, Bind.bind, pure, Pure.pure, hErr]
+      simp only [hErr]
   · have hSlS := vg_getBytesUnchecked_inbounds src hSrcLen srcOff cnt hInS
     have hSlD := vg_getBytesUnchecked_inbounds dst hDstLen dstOff cnt hInD
     have hProvP := vg_prov_prepareCopy_new srcOff cnt (vgAllocRaw src) hSrcLt64
@@ -2991,10 +2980,10 @@ private theorem vg_copy_cross_spec (src dst : Allocation AnnealProv Unit)
     simp only [Id.run, bind, Bind.bind, pure, Pure.pure, hSlS]
     rw [show Size.mul (allocRange (Size.ofBytes (UInt64.ofNat srcOff)) (Size.ofBytes (UInt64.ofNat cnt))).size 1 =
       .ok (Size.ofBytes (UInt64.ofNat cnt)) from hMul]
-    simp only [bind, Bind.bind, pure, Pure.pure, hSlD, hProvP, hMaskP,
+    simp only [hSlD, hProvP, hMaskP,
       show (allocRange (Size.ofBytes (UInt64.ofNat dstOff)) (Size.ofBytes (UInt64.ofNat cnt))).size.bytes =
         UInt64.ofNat cnt from rfl,
-      hCntNz, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
+      hCntNz, Bool.false_eq_true, ↓reduceIte]
     exact ⟨_, rfl⟩
   · subst hD0 hSrcF
     have hInD : 0 + cnt ≤ dst.byteSize.bytes.toNat := by omega
@@ -3037,8 +3026,7 @@ private theorem vg_copy_cross_spec (src dst : Allocation AnnealProv Unit)
     simp only [Id.run, bind, Bind.bind, pure, Pure.pure, Except.bind, Except.pure, Except.mapError, hSlS]
     rw [show Size.mul (allocRange (Size.ofBytes (UInt64.ofNat srcOff)) (Size.ofBytes (UInt64.ofNat cnt))).size 1 =
       .ok (Size.ofBytes (UInt64.ofNat cnt)) from hMul]
-    simp only [bind, Bind.bind, pure, Pure.pure, EStateM.bind, EStateM.pure,
-      Except.bind, Except.pure, Except.mapError,
+    simp only [
       hSlD, hProvP, hMaskP,
       show (allocRange (Size.ofBytes (UInt64.ofNat 0)) (Size.ofBytes (UInt64.ofNat cnt))).size.bytes =
         UInt64.ofNat cnt from rfl,
@@ -3046,15 +3034,13 @@ private theorem vg_copy_cross_spec (src dst : Allocation AnnealProv Unit)
       hSetT, hClear, InitCopy.noBytesInit, Bool.not_false, Bool.true_and,
       show (#[UInt64.ofNat cnt].size == 1) = true from rfl]
     delta_miri_private Miri.Memory.Allocation [Miri.Memory.Allocation.checkedSlice]
-    simp only [Id.run, bind, Bind.bind, pure, Pure.pure, Except.bind, Except.pure, Except.mapError,
+    simp only [bind, Bind.bind, pure, Pure.pure, Except.bind, Except.pure, Except.mapError,
       hDstLen, bne_self_eq_false, hEndDst,
       show UInt64.ofNat 0 + UInt64.ofNat cnt = UInt64.ofNat cnt from UInt64.zero_add _,
       show (allocRange (Size.ofBytes (UInt64.ofNat 0)) (Size.ofBytes (UInt64.ofNat cnt))).start.bytes =
         UInt64.ofNat 0 from rfl,
-      show (allocRange (Size.ofBytes (UInt64.ofNat 0)) (Size.ofBytes (UInt64.ofNat cnt))).size.bytes =
-        UInt64.ofNat cnt from rfl,
       show (Size.ofBytes (UInt64.ofNat cnt)).bytes = UInt64.ofNat cnt from rfl,
-      hNotGt1, hNotGt2, Bool.or_self, Bool.false_eq_true, ↓reduceIte, hCntNz, hSetF, hClear]
+      hNotGt1, hNotGt2, Bool.or_self, Bool.false_eq_true, ↓reduceIte, hSetF, hClear]
     exact ⟨_, rfl, rfl, hDstLen, rfl, rfl, rfl⟩
   · subst hSrcT
     have hSlS := vg_getBytesUnchecked_inbounds src hSrcLen srcOff cnt hInS
@@ -3105,7 +3091,7 @@ private theorem vg_copy_cross_spec (src dst : Allocation AnnealProv Unit)
     simp only [Id.run, bind, Bind.bind, pure, Pure.pure, Except.bind, Except.pure, Except.mapError, hSlS]
     rw [show Size.mul (allocRange (Size.ofBytes (UInt64.ofNat srcOff)) (Size.ofBytes (UInt64.ofNat cnt))).size 1 =
       .ok (Size.ofBytes (UInt64.ofNat cnt)) from hMul]
-    simp only [bind, Bind.bind, pure, Pure.pure, Except.bind, Except.pure, Except.mapError,
+    simp only [bind, Bind.bind, pure, Pure.pure, 
       hSlD, hProvP, hMaskP,
       show (allocRange (Size.ofBytes (UInt64.ofNat dstOff)) (Size.ofBytes (UInt64.ofNat cnt))).size.bytes =
         UInt64.ofNat cnt from rfl,
@@ -3118,10 +3104,10 @@ private theorem vg_copy_cross_spec (src dst : Allocation AnnealProv Unit)
       List.range'_succ, List.range'_zero, List.forIn_cons, List.forIn_nil, Array.empty_append,
       show (allocRange (Size.ofBytes (UInt64.ofNat srcOff)) (Size.ofBytes (UInt64.ofNat cnt))).size =
         Size.ofBytes (UInt64.ofNat cnt) from rfl,
-      hEndDst, EStateM.bind, EStateM.pure]
+      hEndDst]
     simp only [allocRange, Size.ofBytes, hDstOffNat, hDstAddNat, hUpdatedSz, bne_self_eq_false,
-      Bool.false_eq_true, ↓reduceIte, Except.mapError, bind, Bind.bind, Except.bind, pure, Pure.pure,
-      Except.pure, EStateM.bind, EStateM.pure, hMaskA, vg_prov_applyCopy_empty]
+      Bool.false_eq_true, ↓reduceIte, 
+      hMaskA, vg_prov_applyCopy_empty]
     refine ⟨_, rfl, ?_⟩
     exact ⟨rfl, by rw [hUpdatedSz, hDRawSz], rfl, rfl, rfl, hNewList⟩
 
@@ -3346,7 +3332,7 @@ private theorem nat_blt_iff (a b : Nat) : Nat.blt a b = true ↔ a < b := by
 private theorem seq_length_eq {α : Type} (xs : List α) : Trusted.Sequence.length xs = xs.length := by
   induction xs with
   | nil => rfl
-  | cons _ _ ih => simp [Trusted.Sequence.length, ih]
+  | cons _ _ ih => simp [Trusted.Sequence.length]
 
 private theorem seq_get?_eq {α : Type} (xs : List α) (i : Nat) :
     Trusted.Sequence.get? xs i = xs[i]? := by
@@ -3381,7 +3367,7 @@ private theorem seq_set?_of_get?_some {α : Type} (xs : List α) (i : Nat) (old 
 
 private theorem uint8_ofNat_mod (n : Nat) : UInt8.ofNat (n % 256) = UInt8.ofNat n := by
   apply UInt8.toNat_inj.mp
-  simp [UInt8.toNat_ofNat]
+  simp []
 
 def lay (sz al : Nat) (br : BackendRepr) (fs : FieldsShape) (vs : VariantsShape)
     (uninh : Bool := false) (fls : List Nat := []) (discrs : List Nat := []) : TypeLayout :=
@@ -3535,7 +3521,7 @@ def RelGlobalAlloc (ga : CapturedAllocation) (base : UInt64) (aid : Miri.Memory.
   base.toNat ≠ 0 ∧
   base.toNat + ga.bytes.length < 2 ^ 64 ∧
   a.provenanceMap = ProvenanceMap.new ∧
-  (∀ i (hi : i < ga.bytes.length),
+  (∀ i (_hi : i < ga.bytes.length),
     a.initializationMask.get (Miri.ABI.Size.ofBytes (UInt64.ofNat i)) =
       .ok (ga.bytes[i]!.isSome)) ∧
   (∀ i (_hi : i < ga.bytes.length) (b : UInt8),
@@ -3720,7 +3706,7 @@ private theorem abstractBytesEq_refl_opt (bs : List (Option UInt8)) :
   | nil => rfl
   | cons x xs ih =>
     cases x with
-    | none => simp [optByteToAbstract, abstractBytesEq, abstractByteEq, ih]
+    | none => simp [optByteToAbstract, abstractBytesEq, ih]
     | some b => simp [optByteToAbstract, abstractBytesEq, abstractByteEq, ih]
 
 private theorem replicateAbstractByte_eq (n : Nat) (b : UInt8) :
@@ -4093,13 +4079,11 @@ theorem sim_volatile_load_intrinsics_eval
         scalarLayoutData, translateSizeBytes,
         show translateAlignBytes 1 = { pow2 := 0 } by decide,
         show translateAlignBytes 4 = { pow2 := 2 } by decide,
-        Miri.ABI.Align.ONE,
         bind, Bind.bind, EStateM.bind, pure, Pure.pure, EStateM.pure, throw, throwThe,
-        MonadExceptOf.throw, EStateM.throw,
+        MonadExceptOf.throw, 
         Miri.Interpreter.Immediate.toScalar, vg_scalar_fromPointer_toPointer,
-        Except.bind, Except.pure, Except.mapError,
         show (Miri.ABI.Size.ofBytes (st.baseAddr + UInt64.ofNat off)).bytes = st.baseAddr + UInt64.ofNat off from rfl,
-        bne_self_eq_false, beq_self_eq_true, hAddrNz, Bool.false_eq_true, ↓reduceIte,
+        hAddrNz, Bool.false_eq_true, ↓reduceIte,
         vgCheckAlign_eq]
       cases Miri.ABI.Size.isAligned (Miri.ABI.Size.ofBytes (st.baseAddr + UInt64.ofNat off)) _ with
       | error e => dsimp only [EStateM.pure, EStateM.bind]
@@ -4119,7 +4103,7 @@ theorem sim_volatile_load_intrinsics_eval
       rw [vg_size_isAligned_uint, Miri.ABI.Size.ofBytes, hModEq]; simp [hMis]
     refine ⟨?_, by rw [hMiriEvalEq, hMAl]⟩
     unfold evalRawPtrLoadCall
-    simp only [hNull, hPt, hSized, hFull, hInh, hElemLay, hIsize, hNz, Bool.not_false,
+    simp only [hNull, hPt, hSized, hFull, hInh, hElemLay, hIsize, hNz, 
       hTAl, Bool.false_eq_true, ↓reduceIte]
   case cOob =>
     intro hAl hOob
@@ -4129,7 +4113,7 @@ theorem sim_volatile_load_intrinsics_eval
     have hBleF : Nat.ble (Nat.add off u.width) (length ga.bytes) = false := by
       rw [seq_length_eq]; cases hb : Nat.ble (Nat.add off u.width) ga.bytes.length
       · rfl
-      · have := Nat.le_of_ble_eq_true hb; simp only [Nat.add_eq, Nat.mul_eq] at this; omega
+      · have := Nat.le_of_ble_eq_true hb; simp only [Nat.add_eq] at this; omega
     have hRdUb : readRawPtrEndpointBytes s s.frame.locals wBody.localDecls wLayouts ⟨ga.allocId, off⟩ u.width = .ub := by
       unfold readRawPtrEndpointBytes endpointAccessCheck
       simp only [hResEp, hBleF]
@@ -4137,7 +4121,7 @@ theorem sim_volatile_load_intrinsics_eval
       (by rw [hSzA, hLenA]) hProvA hMask (by omega)).1 (by rw [hSzA]; exact hOob)
     refine ⟨?_, ?_⟩
     · unfold evalRawPtrLoadCall
-      simp only [hNull, hPt, hSized, hFull, hInh, hElemLay, hIsize, hEq0, hNz, Bool.not_false,
+      simp only [hNull, hPt, hSized, hFull, hInh, hElemLay, hIsize, hEq0, Bool.not_false,
         hTAl, ↓reduceIte, hIntStep, hRdUb]
     · rw [hMiriEvalEq, hMAl, hRdM]
       rcases hEKind with ⟨_, rfl⟩ | ⟨_, _, rfl⟩ <;> exact ⟨_, rfl⟩
@@ -4173,7 +4157,7 @@ theorem sim_volatile_load_intrinsics_eval
       (by rw [hSzA, hLenA]) hProvA hMask (by omega)).2.1 (by rw [hSzA]; exact hIn) hF
     refine ⟨?_, ?_⟩
     · unfold evalRawPtrLoadCall
-      simp only [hNull, hPt, hSized, hFull, hInh, hElemLay, hIsize, hEq0, hNz, Bool.not_false,
+      simp only [hNull, hPt, hSized, hFull, hInh, hElemLay, hIsize, hEq0, Bool.not_false,
         hTAl, ↓reduceIte, hIntStep, hRdOk, hDecUb]
     · rw [hMiriEvalEq, hMAl, hRdM]; exact ⟨_, rfl⟩
   case cOk =>
@@ -4230,11 +4214,11 @@ theorem sim_volatile_load_intrinsics_eval
       | u8 =>
         simp only [LMUintTy.width] at hValLt
         have hlt : Nat.blt (lmLeValue ds) 256 = true := by unfold Nat.blt; rw [Nat.ble_eq]; omega
-        simp [validateValueForTy?, simRigidTy, simLayIdx, scalarModulus, hlt]
+        simp [validateValueForTy?, simRigidTy, simLayIdx]
       | u32 =>
         simp only [LMUintTy.width] at hValLt
         have hlt : Nat.blt (lmLeValue ds) 4294967296 = true := by unfold Nat.blt; rw [Nat.ble_eq]; omega
-        simp [validateValueForTy?, simRigidTy, simLayIdx, scalarModulus, hlt]
+        simp [validateValueForTy?, simRigidTy, simLayIdx]
     let s' : MachineState := {
       frame := ⟨targetBb, 0, s.frame.locals.set destLoc (.init (.scalar ⟨lmLeValue ds, u.width⟩))⟩,
       memory := { s.memory with
@@ -4255,7 +4239,7 @@ theorem sim_volatile_load_intrinsics_eval
     refine ⟨s', st', msc, ds, hDsGa, ?_, hGetLoc', ?_, rfl, rfl,
       ⟨hValLt, vgUintScalarInt_size u _, vgUintScalarInt_data u _ hValLt⟩, hRel⟩
     · unfold evalRawPtrLoadCall
-      simp only [hNull, hPt, hSized, hFull, hInh, hElemLay, hIsize, hEq0, hNz, Bool.not_false,
+      simp only [hNull, hPt, hSized, hFull, hInh, hElemLay, hIsize, hEq0, Bool.not_false,
         hTAl, ↓reduceIte, hIntStep, hRdOk, hDecOk, hWrRet]
     · rw [hMiriEvalEq, hMAl, hRdM]
 
@@ -4454,13 +4438,11 @@ theorem sim_volatile_store_intrinsics_eval
         scalarLayoutData, translateSizeBytes,
         show translateAlignBytes 1 = { pow2 := 0 } by decide,
         show translateAlignBytes 4 = { pow2 := 2 } by decide,
-        Miri.ABI.Align.ONE,
         bind, Bind.bind, EStateM.bind, pure, Pure.pure, EStateM.pure, throw, throwThe,
-        MonadExceptOf.throw, EStateM.throw,
+        MonadExceptOf.throw, 
         Miri.Interpreter.Immediate.toScalar, vg_scalar_fromPointer_toPointer,
-        Except.bind, Except.pure, Except.mapError,
         show (Miri.ABI.Size.ofBytes (st.baseAddr + UInt64.ofNat off)).bytes = st.baseAddr + UInt64.ofNat off from rfl,
-        bne_self_eq_false, beq_self_eq_true, hAddrNz, Bool.false_eq_true, ↓reduceIte,
+        hAddrNz, Bool.false_eq_true, ↓reduceIte,
         vgCheckAlign_eq]
       cases Miri.ABI.Size.isAligned (Miri.ABI.Size.ofBytes (st.baseAddr + UInt64.ofNat off)) _ with
       | error e => dsimp only [EStateM.pure, EStateM.bind]
@@ -4481,7 +4463,7 @@ theorem sim_volatile_store_intrinsics_eval
       rw [vg_size_isAligned_uint, Miri.ABI.Size.ofBytes, hModEq]; simp [hMis]
     refine ⟨?_, by rw [hMiriEvalEq, hMAl]⟩
     unfold evalRawPtrStoreCall
-    simp only [hNull, hPt, hSized, hFull, hInh, hElemLay, hIsize, hNz, Bool.not_false,
+    simp only [hNull, hPt, hSized, hFull, hInh, hElemLay, hIsize, hNz, 
       hEncTrusted, hTAl, Bool.false_eq_true, ↓reduceIte]
   case cRO =>
     intro hAl hRO
@@ -4495,10 +4477,10 @@ theorem sim_volatile_store_intrinsics_eval
       simp only [hResEp, seq_length_eq, List.length_map, lmLeBytes_length]
       cases Nat.ble (Nat.add off u.width) ga.bytes.length with
       | false => rfl
-      | true => simp [hRO, hEq0, hNz, show Nat.ble 0 off = true from rfl]
+      | true => simp [hRO, hEq0, show Nat.ble 0 off = true from rfl]
     refine ⟨?_, by rw [hMiriEvalEq, hMAl, hWrSpec.1 hARo]; rfl⟩
     unfold evalRawPtrStoreCall
-    simp only [hNull, hPt, hSized, hFull, hInh, hElemLay, hIsize, hEq0, hNz, Bool.not_false,
+    simp only [hNull, hPt, hSized, hFull, hInh, hElemLay, hIsize, hEq0, Bool.not_false,
       hEncTrusted, hTAl, ↓reduceIte, hIntStep, hWrUb]
   case cOob =>
     intro hAl hMut hOob
@@ -4509,7 +4491,7 @@ theorem sim_volatile_store_intrinsics_eval
     have hBleF : Nat.ble (Nat.add off u.width) ga.bytes.length = false := by
       cases hb : Nat.ble (Nat.add off u.width) ga.bytes.length
       · rfl
-      · have := Nat.le_of_ble_eq_true hb; simp only [Nat.add_eq, Nat.mul_eq] at this; omega
+      · have := Nat.le_of_ble_eq_true hb; simp only [Nat.add_eq] at this; omega
     have hWrUb : writeRawPtrEndpointBytes s s.frame.locals wBody.localDecls wLayouts ⟨ga.allocId, off⟩
         ((lmLeBytes v u.width).map (fun b => AbstractByte.init b none)) = .ub := by
       unfold writeRawPtrEndpointBytes endpointAccessCheck
@@ -4517,7 +4499,7 @@ theorem sim_volatile_store_intrinsics_eval
     obtain ⟨r', s', hWrM⟩ := hWrSpec.2.1 hAMut (by rw [hSzA]; exact hOob)
     refine ⟨?_, by rw [hMiriEvalEq, hMAl, hWrM]; rfl⟩
     unfold evalRawPtrStoreCall
-    simp only [hNull, hPt, hSized, hFull, hInh, hElemLay, hIsize, hEq0, hNz, Bool.not_false,
+    simp only [hNull, hPt, hSized, hFull, hInh, hElemLay, hIsize, hEq0, Bool.not_false,
       hEncTrusted, hTAl, ↓reduceIte, hIntStep, hWrUb]
   case cOk =>
     intro hAl hMut hIn
@@ -4547,7 +4529,7 @@ theorem sim_volatile_store_intrinsics_eval
       have hWin : Nat.ble 0 off = true := rfl
       unfold writeRawPtrEndpointBytes endpointAccessCheck rawPtrEndpointWritable
         endpointBorrowsAfterWrite readRootAbstractBytes commitRootAbstractBytes
-      simp only [hResEp, seq_length_eq, List.length_map, lmLeBytes_length, hBleT, hEq0, hNz, hWin,
+      simp only [hResEp, seq_length_eq, List.length_map, lmLeBytes_length, hBleT, hEq0, hWin,
         Bool.true_and, show layoutPointerBytes wLayouts = 8 from rfl,
         hMut, globalAllocSlice_no_relocs ga hRel0, hWrAt, List.length_map, hNewLen, Nat.beq_refl,
         abstractBytesToGlobalOptBytes_map_opt, buildGlobalRelocsAux_map_opt]
@@ -4585,7 +4567,7 @@ theorem sim_volatile_store_intrinsics_eval
         hBaseNz (by rw [hNewLen]; exact hBaseFit) hProv' (by rw [hSz']; exact hMask') hRaw' hAidEq
     refine ⟨s', ga', st', ?_, hLuGs, rfl, by rw [hMiriEvalEq, hMAl, hWrM], rfl, hRel'⟩
     unfold evalRawPtrStoreCall
-    simp only [hNull, hPt, hSized, hFull, hInh, hElemLay, hIsize, hEq0, hNz, Bool.not_false,
+    simp only [hNull, hPt, hSized, hFull, hInh, hElemLay, hIsize, hEq0, Bool.not_false,
       hEncTrusted, hTAl, ↓reduceIte, hIntStep, hCommit, hWrRet]
 
 /-- **Universal Step Simulation 3 (`volatile_set_memory`)**: for EVERY `u ∈ {u8, u32}`, EVERY
@@ -4753,17 +4735,12 @@ theorem sim_volatile_set_memory_intrinsics_eval
         LMUintTy.ptrLayout, LMUintTy.ptrTyId, LMUintTy.miriLayout, LMUintTy.width, scalarLayoutData,
         translateSizeBytes, translateAlignBytes, vgUsizeLayout,
         bind, Bind.bind, EStateM.bind, pure, Pure.pure, EStateM.pure, throw, throwThe,
-        MonadExceptOf.throw, EStateM.throw, Except.bind, Except.pure, Except.mapError,
+        MonadExceptOf.throw, Except.bind, Except.pure, Except.mapError,
         show Miri.ABI.Size.fromBits Miri.ABI.PointerWidth.w64.bits = Miri.ABI.Size.ofBytes 8 from rfl,
         show ((Miri.ABI.Size.ofBytes 8).bytes == 0) = false from rfl,
         show ((Miri.ABI.Size.ofBytes 1).bytes == 0) = false from rfl,
         show (Miri.ABI.Size.ofBytes (st.baseAddr + UInt64.ofNat off)).bytes = st.baseAddr + UInt64.ofNat off from rfl,
-        show ((BitVec.ofNat 128 byte.toNat).toNat > 255) ↔ False by
-          have hb : byte.toNat < 256 := byte.toFin.isLt
-          have h128 : (BitVec.ofNat 128 byte.toNat).toNat = byte.toNat := by
-            rw [BitVec.toNat_ofNat]; exact Nat.mod_eq_of_lt (by omega)
-          simp only [h128, iff_false]; omega,
-        bne_self_eq_false, beq_self_eq_true,
+        bne_self_eq_false, 
         Miri.Interpreter.Immediate.toScalar, Miri.Memory.Scalar.toPointer,
         Miri.Memory.Scalar.toBitsOrPtrInternal, Miri.Memory.Pointer.withOptionalProvenance,
         Miri.Memory.Scalar.fromPointer, Miri.Memory.Scalar.fromScalarInt,
@@ -4793,7 +4770,7 @@ theorem sim_volatile_set_memory_intrinsics_eval
     have hBleF : Nat.ble (Nat.mul count.toNat u.width) (2 ^ 63 - 1) = false := by
       cases hb : Nat.ble (Nat.mul count.toNat u.width) (2 ^ 63 - 1)
       · rfl
-      · have := Nat.le_of_ble_eq_true hb; simp only [Nat.add_eq, Nat.mul_eq] at this; omega
+      · have := Nat.le_of_ble_eq_true hb; simp only [Nat.mul_eq] at this; omega
     have hCompNone : IntegerOps.computeSizeInBytes (Miri.ABI.Size.ofBytes (UInt64.ofNat u.width)) count lmIsizeMax64 = none := by
       rw [← (isizeMax_overflow_iff_miri_64 (Miri.ABI.Size.ofBytes (UInt64.ofNat u.width)) count).2]
       have hw : (Miri.ABI.Size.ofBytes (UInt64.ofNat u.width)).bytes.toNat = u.width := by cases u <;> rfl
@@ -4898,7 +4875,7 @@ theorem sim_volatile_set_memory_intrinsics_eval
     have hBleF : Nat.ble (Nat.add off (count.toNat * u.width)) ga.bytes.length = false := by
       cases hb : Nat.ble (Nat.add off (count.toNat * u.width)) ga.bytes.length
       · rfl
-      · have := Nat.le_of_ble_eq_true hb; simp only [Nat.add_eq, Nat.mul_eq] at this; omega
+      · have := Nat.le_of_ble_eq_true hb; simp only [Nat.add_eq] at this; omega
     have hWrUb : writeRawPtrEndpointBytes s s.frame.locals wBody.localDecls wLayouts ⟨ga.allocId, off⟩
         (replicateAbstractByte (count.toNat * u.width) (.init (UInt8.ofNat byte.toNat) none)) = .ub := by
       rw [UInt8.ofNat_toNat, replicateAbstractByte_eq]
@@ -5219,42 +5196,42 @@ theorem sim_volatile_copy_copyWith
     cases u <;> (
       dsimp only [LMUintTy.miriAlign, LMUintTy.width] at hAlS hAlD
       simp only [IntrinsicHooks.memory, volatileGlobalIntrinsicHooks, vgPtrOp, vgUsizeOp,
-        vgPtrSizedScalarInt, vgCheckAlign_eq,
-        LMUintTy.ptrLayout, LMUintTy.ptrTyId, LMUintTy.miriLayout, LMUintTy.miriAlign, LMUintTy.width,
+        vgPtrSizedScalarInt, 
+        LMUintTy.ptrLayout, LMUintTy.ptrTyId, LMUintTy.miriLayout, LMUintTy.width,
         scalarLayoutData, translateSizeBytes,
         show translateAlignBytes 1 = { pow2 := 0 } by decide,
         show translateAlignBytes 4 = { pow2 := 2 } by decide,
-        Miri.ABI.Align.ONE, vgUsizeLayout,
+        vgUsizeLayout,
         bind, Bind.bind, EStateM.bind, pure, Pure.pure, EStateM.pure, throw, throwThe,
-        MonadExceptOf.throw, EStateM.throw, Except.bind, Except.pure, Except.mapError,
+        MonadExceptOf.throw, Except.bind, Except.pure, Except.mapError,
         show Miri.ABI.Size.fromBits Miri.ABI.PointerWidth.w64.bits = Miri.ABI.Size.ofBytes 8 from rfl,
         show ((Miri.ABI.Size.ofBytes 8).bytes == 0) = false from rfl,
-        bne_self_eq_false, beq_self_eq_true, Bool.false_eq_true, ↓reduceIte,
+        bne_self_eq_false, Bool.false_eq_true, ↓reduceIte,
         Miri.Interpreter.Immediate.toScalar, Miri.Memory.Scalar.toTargetUsize, Miri.Memory.Scalar.toUInt,
         Miri.Memory.Scalar.toBits, Miri.Memory.Scalar.toScalarInt, Miri.Memory.Scalar.tryToScalarInt,
         Miri.Memory.ScalarInt.toBits, Miri.Memory.ScalarInt.ofUInt64, Miri.Memory.ScalarInt.size,
-        vg_scalar_fromPointer_toPointer, Miri.Memory.Scalar.fromScalarInt,
+        Miri.Memory.Scalar.fromScalarInt,
         show annealTargetDataLayout.pointerWidth = Miri.ABI.PointerWidth.w64 from rfl,
         hCntLt128, hCntRound]
       cases IntegerOps.computeSizeInBytes _ count lmIsizeMax64 with
       | none => dsimp only [EStateM.bind, EStateM.pure, EStateM.throw]
       | some sz =>
-        simp only [EStateM.bind, EStateM.pure, EStateM.throw, Except.mapError,
+        simp only [EStateM.bind, EStateM.pure, 
           vg_scalar_fromPointer_toPointer, vgCheckAlign_eq, hAlS]
         cases bS with
-        | false => simp only [EStateM.bind, EStateM.pure, EStateM.throw, ↓reduceIte]
+        | false => simp only [↓reduceIte]
         | true =>
-          simp only [EStateM.bind, EStateM.pure, EStateM.throw, hAlD, Bool.true_eq_false, ↓reduceIte]
+          simp only [hAlD, Bool.true_eq_false, ↓reduceIte]
           cases bD with
-          | false => simp only [EStateM.bind, EStateM.pure, EStateM.throw, ↓reduceIte]
+          | false => simp only [↓reduceIte]
           | true =>
-            simp only [EStateM.bind, EStateM.pure, EStateM.throw, Bool.true_eq_false, ↓reduceIte]
+            simp only [Bool.true_eq_false, ↓reduceIte]
             obtain ⟨bZ, hBZ⟩ : ∃ b, (sz.bytes == 0) = b := ⟨_, rfl⟩
             rw [hBZ]
             cases bZ with
-            | true => simp only [EStateM.bind, EStateM.pure, EStateM.throw, ↓reduceIte]
+            | true => simp only [↓reduceIte]
             | false =>
-              simp only [EStateM.bind, EStateM.pure, EStateM.throw, Bool.false_eq_true, ↓reduceIte]
+              simp only [Bool.false_eq_true, ↓reduceIte]
               rw [hResolveSrc, hResolveDst])
   obtain ⟨slot, hGetSlot, hSlotNe⟩ := hDestSlot
   obtain ⟨hSetLoc, _⟩ := seq_set?_of_get?_some s.frame.locals destLoc slot (.init .unit) hGetSlot
@@ -5299,7 +5276,7 @@ theorem sim_volatile_copy_copyWith
     have hBleF : Nat.ble (Nat.mul count.toNat u.width) (2 ^ 63 - 1) = false := by
       cases hb : Nat.ble (Nat.mul count.toNat u.width) (2 ^ 63 - 1)
       · rfl
-      · have := Nat.le_of_ble_eq_true hb; simp only [Nat.add_eq, Nat.mul_eq] at this; omega
+      · have := Nat.le_of_ble_eq_true hb; simp only [Nat.mul_eq] at this; omega
     have hCompNone : IntegerOps.computeSizeInBytes (Miri.ABI.Size.ofBytes (UInt64.ofNat u.width)) count lmIsizeMax64 = none := by
       rw [← (isizeMax_overflow_iff_miri_64 (Miri.ABI.Size.ofBytes (UInt64.ofNat u.width)) count).2]
       have hw : (Miri.ABI.Size.ofBytes (UInt64.ofNat u.width)).bytes.toNat = u.width := by cases u <;> rfl
@@ -5428,12 +5405,12 @@ theorem sim_volatile_copy_copyWith
       · have hF : Nat.ble (Nat.add srcOff (count.toNat * u.width)) ga.bytes.length = false := by
           cases hb : Nat.ble (Nat.add srcOff (count.toNat * u.width)) ga.bytes.length
           · rfl
-          · have := Nat.le_of_ble_eq_true hb; simp only [Nat.add_eq, Nat.mul_eq] at this; omega
+          · have := Nat.le_of_ble_eq_true hb; simp only [Nat.add_eq] at this; omega
         rw [hF]
       · have hF : Nat.ble (Nat.add dstOff (count.toNat * u.width)) ga.bytes.length = false := by
           cases hb : Nat.ble (Nat.add dstOff (count.toNat * u.width)) ga.bytes.length
           · rfl
-          · have := Nat.le_of_ble_eq_true hb; simp only [Nat.add_eq, Nat.mul_eq] at this; omega
+          · have := Nat.le_of_ble_eq_true hb; simp only [Nat.add_eq] at this; omega
         cases Nat.ble (Nat.add srcOff (count.toNat * u.width)) ga.bytes.length
         · rfl
         · rw [hF]
@@ -5480,11 +5457,11 @@ theorem sim_volatile_copy_copyWith
       have h1 : Nat.ble (Nat.add dstOff (count.toNat * u.width)) srcOff = false := by
         cases hb : Nat.ble (Nat.add dstOff (count.toNat * u.width)) srcOff
         · rfl
-        · have := Nat.le_of_ble_eq_true hb; simp only [Nat.add_eq, Nat.mul_eq] at this; omega
+        · have := Nat.le_of_ble_eq_true hb; simp only [Nat.add_eq] at this; omega
       have h2 : Nat.ble (Nat.add srcOff (count.toNat * u.width)) dstOff = false := by
         cases hb : Nat.ble (Nat.add srcOff (count.toNat * u.width)) dstOff
         · rfl
-        · have := Nat.le_of_ble_eq_true hb; simp only [Nat.add_eq, Nat.mul_eq] at this; omega
+        · have := Nat.le_of_ble_eq_true hb; simp only [Nat.add_eq] at this; omega
       rw [h1, h2]; rfl
     obtain ⟨a', hCopyM⟩ := (vg_copy_spec st.alloc srcOff dstOff (count.toNat * u.width) true
       (by rw [hSzA, hLenA]) hProvA hMask hTotPos (by omega) (by omega)).2.2.1
@@ -5866,21 +5843,14 @@ theorem sim_volatile_set_memory_isize_overflow_32
     cases u <;> (
       dsimp only [LMUintTy.width] at hCompNone
       simp only [volatileGlobalIntrinsicHooks, vgPtrOp, vgU8Op, vgUsizeOp, vgPtrSizedScalarInt,
-        LMUintTy.ptrLayout, LMUintTy.ptrTyId, LMUintTy.miriLayout, LMUintTy.width, scalarLayoutData,
+        LMUintTy.ptrLayout, LMUintTy.ptrTyId, LMUintTy.miriLayout, scalarLayoutData,
         translateSizeBytes, translateAlignBytes, vgUsizeLayout,
         bind, Bind.bind, EStateM.bind, pure, Pure.pure, EStateM.pure, throw, throwThe,
         MonadExceptOf.throw, EStateM.throw, Except.bind, Except.pure, Except.mapError,
         show Miri.ABI.Size.fromBits Miri.ABI.PointerWidth.w32.bits = Miri.ABI.Size.ofBytes 4 from rfl,
         show ((Miri.ABI.Size.ofBytes 4).bytes == 0) = false from rfl,
         show ((Miri.ABI.Size.ofBytes 1).bytes == 0) = false from rfl,
-        show ((BitVec.ofNat 128 byte.toNat).toNat > 255) ↔ False by
-          have hb : byte.toNat < 256 := byte.toFin.isLt
-          have h128 : (BitVec.ofNat 128 byte.toNat).toNat = byte.toNat := by
-            rw [BitVec.toNat_ofNat]; exact Nat.mod_eq_of_lt (by omega)
-          simp only [h128, iff_false]; omega,
-        show ((BitVec.ofNat 128 (UInt32.ofNat (st.baseAddr + UInt64.ofNat off).toNat).toNat).toNat > 18446744073709551615) ↔ False by
-          simp only [iff_false]; omega,
-        bne_self_eq_false, beq_self_eq_true,
+        bne_self_eq_false, 
         Miri.Interpreter.Immediate.toScalar, Miri.Memory.Scalar.toPointer,
         Miri.Memory.Scalar.toBitsOrPtrInternal, Miri.Memory.Pointer.withOptionalProvenance,
         Miri.Memory.Scalar.fromPointer, Miri.Memory.Scalar.fromScalarInt,
@@ -6035,12 +6005,11 @@ theorem sim_unaligned_load_copyWith
       simp only [unalignedCopyHooks, ucCheckAlign, vgUsizeOp, vgPtrSizedScalarInt,
         LMUintTy.miriLayout, LMUintTy.width, scalarLayoutData,
         translateSizeBytes, show translateAlignBytes 1 = { pow2 := 0 } by decide,
-        Miri.ABI.Align.ONE, vg_scalar_fromPointer_toPointer, vgUsizeLayout,
-        bind, Bind.bind, EStateM.bind, pure, Pure.pure, EStateM.pure, throw, throwThe,
-        MonadExceptOf.throw, EStateM.throw, Except.bind, Except.pure, Except.mapError,
+        vg_scalar_fromPointer_toPointer, vgUsizeLayout,
+        bind, Bind.bind, EStateM.bind, pure, Pure.pure, EStateM.pure, 
+        Except.bind, Except.pure, Except.mapError,
         show Miri.ABI.Size.fromBits Miri.ABI.PointerWidth.w64.bits = Miri.ABI.Size.ofBytes 8 from rfl,
         show ((Miri.ABI.Size.ofBytes 8).bytes == 0) = false from rfl,
-        show (Miri.ABI.Align.mk 0) = (⟨0⟩ : Miri.ABI.Align) from rfl,
         bne_self_eq_false, beq_self_eq_true, Bool.and_self,
         Miri.Interpreter.Immediate.toScalar, Miri.Memory.Scalar.fromScalarInt,
         Miri.Memory.Scalar.toTargetUsize, Miri.Memory.Scalar.toUInt,
@@ -6077,7 +6046,7 @@ theorem sim_unaligned_load_copyWith
     subst hEqE
     refine ⟨?_, ?_⟩
     · unfold evalRawPtrLoadCall
-      simp only [hNull, hPt, hSized, hFull, hInh, hElemLay, hIsize, hEq0, hNz, Bool.not_false,
+      simp only [hNull, hPt, hSized, hFull, hInh, hElemLay, hIsize, hEq0, Bool.not_false,
         hCheckAl1, hIntStep, hRdUb]
     · rw [hMiriCopyEq, hCopyErr]; rfl
   case cUninit =>
@@ -6106,7 +6075,7 @@ theorem sim_unaligned_load_copyWith
       (by rw [hSz', hTmpSz]; omega) rfl
     refine ⟨?_, { st with tmp := tmp' }, by rw [hMiriCopyEq, hCopyOk], bad, hRdErr⟩
     unfold evalRawPtrLoadCall
-    simp only [hNull, hPt, hSized, hFull, hInh, hElemLay, hIsize, hEq0, hNz, Bool.not_false,
+    simp only [hNull, hPt, hSized, hFull, hInh, hElemLay, hIsize, hEq0, Bool.not_false,
       hCheckAl1, hIntStep, hRdOk, hDecUb]
   case cInit =>
     intro hIn hT
@@ -6168,11 +6137,11 @@ theorem sim_unaligned_load_copyWith
       | u8 =>
         simp only [LMUintTy.width] at hValLt
         have hlt : Nat.blt (lmLeValue ds) 256 = true := by unfold Nat.blt; rw [Nat.ble_eq]; omega
-        simp [validateValueForTy?, simRigidTy, simLayIdx, scalarModulus, hlt]
+        simp [validateValueForTy?, simRigidTy, simLayIdx]
       | u32 =>
         simp only [LMUintTy.width] at hValLt
         have hlt : Nat.blt (lmLeValue ds) 4294967296 = true := by unfold Nat.blt; rw [Nat.ble_eq]; omega
-        simp [validateValueForTy?, simRigidTy, simLayIdx, scalarModulus, hlt]
+        simp [validateValueForTy?, simRigidTy, simLayIdx]
     let s' : MachineState := {
       frame := ⟨targetBb, 0, s.frame.locals.set destLoc (.init (.scalar ⟨lmLeValue ds, u.width⟩))⟩,
       memory := { s.memory with
@@ -6192,7 +6161,7 @@ theorem sim_unaligned_load_copyWith
     refine ⟨s', { st with tmp := tmp' }, msc, ds, hDsGa, ?_, hGetLoc', by rw [hMiriCopyEq, hCopyOk],
       hRdM, ⟨hValLt, vgUintScalarInt_size u _, vgUintScalarInt_data u _ hValLt⟩, hRel⟩
     unfold evalRawPtrLoadCall
-    simp only [hNull, hPt, hSized, hFull, hInh, hElemLay, hIsize, hEq0, hNz, Bool.not_false,
+    simp only [hNull, hPt, hSized, hFull, hInh, hElemLay, hIsize, hEq0, Bool.not_false,
       hCheckAl1, hIntStep, hRdOk, hDecOk, hWrRet]
 
 /-- **Universal Step Simulation 6 (Unaligned Store: `write_unaligned` / `unaligned_volatile_store`)**:
@@ -6380,13 +6349,12 @@ theorem sim_unaligned_store_copyWith
       simp only [unalignedCopyHooks, ucCheckAlign, vgUsizeOp, vgPtrSizedScalarInt,
         LMUintTy.miriLayout, LMUintTy.width, scalarLayoutData,
         translateSizeBytes, show translateAlignBytes 1 = { pow2 := 0 } by decide,
-        Miri.ABI.Align.ONE, vg_scalar_fromPointer_toPointer, vgUsizeLayout,
-        bind, Bind.bind, EStateM.bind, pure, Pure.pure, EStateM.pure, throw, throwThe,
-        MonadExceptOf.throw, EStateM.throw, Except.bind, Except.pure, Except.mapError,
+        vg_scalar_fromPointer_toPointer, vgUsizeLayout,
+        bind, Bind.bind, EStateM.bind, pure, Pure.pure, EStateM.pure, 
+        Except.bind, Except.pure, Except.mapError,
         show Miri.ABI.Size.fromBits Miri.ABI.PointerWidth.w64.bits = Miri.ABI.Size.ofBytes 8 from rfl,
         show ((Miri.ABI.Size.ofBytes 8).bytes == 0) = false from rfl,
-        show (Miri.ABI.Align.mk 0) = (⟨0⟩ : Miri.ABI.Align) from rfl,
-        bne_self_eq_false, beq_self_eq_true, Bool.and_self, Bool.false_and,
+        bne_self_eq_false, beq_self_eq_true, Bool.and_self, 
         Miri.Interpreter.Immediate.toScalar, Miri.Memory.Scalar.fromScalarInt,
         Miri.Memory.Scalar.toTargetUsize, Miri.Memory.Scalar.toUInt,
         Miri.Memory.Scalar.toBits, Miri.Memory.Scalar.toScalarInt, Miri.Memory.Scalar.tryToScalarInt,
@@ -6425,7 +6393,7 @@ theorem sim_unaligned_store_copyWith
     subst hEqE
     refine ⟨?_, ?_⟩
     · unfold evalRawPtrStoreCall
-      simp only [hNull, hPt, hSized, hFull, hInh, hElemLay, hIsize, hEq0, hNz, Bool.not_false,
+      simp only [hNull, hPt, hSized, hFull, hInh, hElemLay, hIsize, hEq0, Bool.not_false,
         hEncTrusted, hCheckAl1, hIntStep, hWrUb]
     · rw [hMiriCopyEq, hCopyErr]; rfl
   case cRO =>
@@ -6439,7 +6407,7 @@ theorem sim_unaligned_store_copyWith
     obtain ⟨d', hCopyErr⟩ := hSpec.2.1 (by rw [hTmpSz]; omega) (by rw [hSzA]; exact hIn) (hRel.mut_iff.2 hRO)
     refine ⟨?_, ?_⟩
     · unfold evalRawPtrStoreCall
-      simp only [hNull, hPt, hSized, hFull, hInh, hElemLay, hIsize, hEq0, hNz, Bool.not_false,
+      simp only [hNull, hPt, hSized, hFull, hInh, hElemLay, hIsize, hEq0, Bool.not_false,
         hEncTrusted, hCheckAl1, hIntStep, hWrUb]
     · rw [hMiriCopyEq, hCopyErr]; rfl
   case cOk =>
@@ -6511,7 +6479,7 @@ theorem sim_unaligned_store_copyWith
         hBaseNz (by rw [hNewLen]; exact hBaseFit) hProv' (by rw [hSz']; exact hMask') hRaw' hAidEq
     refine ⟨s', ga', st', ?_, hLuGs, rfl, by rw [hMiriCopyEq, hCopyOk], hRel'⟩
     unfold evalRawPtrStoreCall
-    simp only [hNull, hPt, hSized, hFull, hInh, hElemLay, hIsize, hEq0, hNz, Bool.not_false,
+    simp only [hNull, hPt, hSized, hFull, hInh, hElemLay, hIsize, hEq0, Bool.not_false,
       hEncTrusted, hCheckAl1, hIntStep, hCommit, hWrRet]
 
 /-- Explicit per-node relation linking a Trusted `V06` `BorrowEntry` + `activeProtectors` to
@@ -6564,10 +6532,152 @@ private theorem hasProtectedTreeWriteConflict_of_mem_frozen
    `RelBorrowNode bProt ... locProt true`), Trusted `writeRawPtrEndpointBytes = .ub`, Miri's writer node
    `locB` succeeds locally, AND Miri's protected sibling `locProt` faults at
    `annealRelatednessToMiri (treeBorrowWriterRelatedness ...)` (`= .ForeignAccess`);
-4. Frozen local read (SUCCESS): Trusted `readRawPtrEndpointBytes = .ok (borrows', slice)` ∧
-   Miri `performAccess loc .Read .LocalAccess isProt = .Success loc' tr` preserving `RelBorrowNode`;
-5. Unique local write in a single-borrow unprotected table (SUCCESS): Trusted `writeRawPtrEndpointBytes = .ok (locals', mem')` ∧
-   Miri `performAccess loc .Write .LocalAccess isProt = .Success loc' tr` preserving `RelBorrowNode`! -/
+4. Frozen local read (SUCCESS): Trusted `readRawPtrEndpointBytes = .ok (borrows', slice)` with
+   post-state `lookupBorrow borrows' tag = .some b'` ∧ Miri `performAccess loc .Read .LocalAccess isProt = .Success loc' tr`
+   preserving `RelBorrowNode b' s.memory.activeProtectors loc' isProt`;
+5. Unique local write in a single-borrow unprotected table (SUCCESS): Trusted `writeRawPtrEndpointBytes = .ok (locals', mem')`
+   with post-state `lookupBorrow mem'.borrows tag = .some b'` ∧ Miri `performAccess loc .Write .LocalAccess isProt = .Success loc' tr`
+   preserving `RelBorrowNode b' mem'.activeProtectors loc' isProt`! -/
+private theorem resolveLiveMemEndpoint_borrow_lookup
+    (s : MachineState) (locals : List LocalSlot) (bodyLocalDecls : List LocalDecl) (bodyLayouts : LayoutTable)
+    (tag off : Nat) (ep : ResolvedMemEndpoint) (b : BorrowEntry)
+    (hRes : resolveLiveMemEndpoint s locals bodyLocalDecls bodyLayouts ⟨tag, off⟩ = .ok ep)
+    (hBor : ep.borrow? = .some (tag, b)) :
+    lookupBorrow s.memory.borrows tag = .some b ∧ b.tag = tag := by
+  have hLuTag : ∀ bs, lookupBorrow bs tag = .some b → b.tag = tag := by
+    intro bs
+    induction bs with
+    | nil => intro h; cases h
+    | cons e rest ih =>
+      unfold lookupBorrow
+      cases hEq : Nat.beq e.tag tag with
+      | true =>
+        intro h; injection h with hE; subst hE
+        exact Nat.eq_of_beq_eq_true hEq
+      | false => exact ih
+  unfold resolveLiveMemEndpoint at hRes
+  simp only [ProvenancePtr.tag] at hRes
+  cases hLu : lookupBorrow s.memory.borrows tag with
+  | none =>
+    rw [hLu] at hRes; dsimp only at hRes
+    cases hG : lookupGlobalAlloc s.memory.globals tag with
+    | none => rw [hG] at hRes; cases hRes
+    | some gAlloc =>
+      rw [hG] at hRes; dsimp only at hRes
+      injection hRes with hEp; subst hEp; cases hBor
+  | some entry =>
+    rw [hLu] at hRes; dsimp only at hRes
+    cases hDead : entry.allocDead with
+    | true => rw [hDead] at hRes; cases hRes
+    | false =>
+      rw [hDead] at hRes; dsimp only at hRes
+      cases hSlot : readFrameLocalSlot locals s.memory.callStack s.memory.callerLocals entry.targetFrameDepth entry.targetLocal with
+      | none => rw [hSlot] at hRes; cases hRes
+      | some slot =>
+        rw [hSlot] at hRes
+        cases slot with
+        | dead => cases hRes
+        | _ =>
+          dsimp only at hRes
+          cases hOff : borrowPlaceByteOffset? locals s.memory.callerLocals bodyLocalDecls bodyLayouts entry s.memory.callStack with
+          | none => rw [hOff] at hRes; cases hRes
+          | some placeOff =>
+            rw [hOff] at hRes; dsimp only at hRes
+            split at hRes
+            · cases hRes
+            · injection hRes with hEp; subst hEp
+              change some (tag, entry) = some (tag, b) at hBor
+              injection hBor with hPair
+              have hEB : entry = b := congrArg Prod.snd hPair
+              subst hEB
+              exact ⟨rfl, hLuTag _ hLu⟩
+
+private theorem lookupBorrow_freezeTreeBorrowsOnReadAtProj_frozen
+    (allBorrows borrows : List BorrowEntry) (targetLocal : Local) (readerTag : Option Nat)
+    (readProj : List ProjectionElem) (readRangeOff readRangeLen : Nat) (activeProtectors : List Nat)
+    (targetFrameDepth tag : Nat) (b : BorrowEntry)
+    (hLu : lookupBorrow borrows tag = .some b) (hPerm : b.perm = .frozen) :
+    lookupBorrow (freezeTreeBorrowsOnReadAtProj allBorrows borrows targetLocal readerTag
+      readProj readRangeOff readRangeLen activeProtectors targetFrameDepth) tag = .some b := by
+  have hTagEq : ∀ e : BorrowEntry,
+      (updateBorrowPermOnReadAtProj allBorrows e targetLocal readerTag readProj readRangeOff readRangeLen
+        activeProtectors targetFrameDepth).tag = e.tag := by
+    intro e
+    unfold updateBorrowPermOnReadAtProj
+    split
+    · rfl
+    · split
+      · rfl
+      · dsimp only; split
+        · rfl
+        · exact (applyTreeBorrowTransition_fields e _).1
+  have hFrozenEq : updateBorrowPermOnReadAtProj allBorrows b targetLocal readerTag readProj
+      readRangeOff readRangeLen activeProtectors targetFrameDepth = b := by
+    unfold updateBorrowPermOnReadAtProj
+    split
+    · rfl
+    · split
+      · rfl
+      · dsimp only; split
+        · rfl
+        · cases b; dsimp only at hPerm; subst hPerm
+          cases isBorrowProtected activeProtectors _ <;> rfl
+  induction borrows with
+  | nil => cases hLu
+  | cons e rest ih =>
+    unfold freezeTreeBorrowsOnReadAtProj lookupBorrow
+    unfold lookupBorrow at hLu
+    rw [hTagEq e]
+    cases hEq : Nat.beq e.tag tag with
+    | true =>
+      simp only [hEq] at hLu
+      injection hLu with hEB; subst hEB
+      rw [hFrozenEq]
+    | false =>
+      simp only [hEq] at hLu
+      exact ih hLu
+
+private theorem commitRootAbstractBytes_preserves_borrows_and_protectors
+    (mem : Memory) (locals : List LocalSlot) (ep : ResolvedMemEndpoint) (bs : List AbstractByte)
+    (locals' : List LocalSlot) (mem' : Memory)
+    (hC : commitRootAbstractBytes mem locals ep bs = .ok (locals', mem')) :
+    mem'.borrows = mem.borrows ∧ mem'.activeProtectors = mem.activeProtectors := by
+  unfold commitRootAbstractBytes at hC
+  split at hC
+  · cases hC
+  · split at hC
+    · split at hC
+      · cases hC
+      · dsimp only at hC
+        split at hC
+        · cases hC
+        · split at hC
+          · cases hC
+          · split at hC
+            · injection hC with hPair
+              have hM : mem' = { mem with globals := _ } := (congrArg Prod.snd hPair).symm
+              rw [hM]; exact ⟨rfl, rfl⟩
+            · cases hC
+    · split at hC
+      · cases hC
+      · split at hC
+        · split at hC
+          · injection hC with hPair
+            have hM : mem' = { mem with callStack := _, callerLocals := _ } := (congrArg Prod.snd hPair).symm
+            rw [hM]; exact ⟨rfl, rfl⟩
+          · cases hC
+        · split at hC
+          · cases hC
+          · split at hC
+            · cases hC
+            · split at hC
+              · cases hC
+              · split at hC
+                · injection hC with hPair
+                  have hM : mem' = { mem with callStack := _, callerLocals := _ } := (congrArg Prod.snd hPair).symm
+                  rw [hM]; exact ⟨rfl, rfl⟩
+                · cases hC
+
 theorem rawPtr_tb_access_ub_correspondence
     (s : MachineState) (locals : List LocalSlot)
     (bodyLocalDecls : List LocalDecl) (bodyLayouts : LayoutTable)
@@ -6597,7 +6707,6 @@ theorem rawPtr_tb_access_ub_correspondence
       b.perm = .unique →
       RelBorrowNode b s.memory.activeProtectors locB isProtB →
       bProt ∈ s.memory.borrows →
-      bProt.tag ≠ tag →
       treeBorrowWriterRelatedness bProt
         (resolveTreeBorrowWriterTag s.memory.borrows bProt (.some tag)) = .foreignAccess →
       bProt.perm = .frozen →
@@ -6624,10 +6733,11 @@ theorem rawPtr_tb_access_ub_correspondence
         ep.effOff len b.targetFrameDepth = false →
       readRootAbstractBytes s.memory ep = .some rootBytes →
       sliceAbstractBytes rootBytes ep.effOff len = .some slice →
-      (∃ borrows', readRawPtrEndpointBytes s locals bodyLocalDecls bodyLayouts ⟨tag, off⟩ len =
-        .ok (borrows', slice)) ∧
-      ∃ loc' tr, Miri.TreeBorrows.Tree.LocationState.performAccess loc .Read .LocalAccess isProt =
-        .Success loc' tr ∧ RelBorrowNode b s.memory.activeProtectors loc' isProt) ∧
+      ∃ borrows' b' loc' tr,
+        readRawPtrEndpointBytes s locals bodyLocalDecls bodyLayouts ⟨tag, off⟩ len = .ok (borrows', slice) ∧
+        lookupBorrow borrows' tag = .some b' ∧
+        Miri.TreeBorrows.Tree.LocationState.performAccess loc .Read .LocalAccess isProt = .Success loc' tr ∧
+        RelBorrowNode b' s.memory.activeProtectors loc' isProt) ∧
     (∀ (newBytes : List AbstractByte) (loc : Miri.TreeBorrows.Tree.LocationState) (isProt : Bool)
        (rootBytes writtenBytes : List AbstractByte) (locals' : List LocalSlot) (mem' : Memory),
       endpointAccessCheck ep (length newBytes) = .ok () →
@@ -6645,8 +6755,11 @@ theorem rawPtr_tb_access_ub_correspondence
         .ok (locals', mem') →
       writeRawPtrEndpointBytes s locals bodyLocalDecls bodyLayouts ⟨tag, off⟩ newBytes =
         .ok (locals', mem') ∧
-      ∃ loc' tr, Miri.TreeBorrows.Tree.LocationState.performAccess loc .Write .LocalAccess isProt =
-        .Success loc' tr ∧ RelBorrowNode b s.memory.activeProtectors loc' isProt) := by
+      ∃ b' loc' tr,
+        lookupBorrow mem'.borrows tag = .some b' ∧
+        Miri.TreeBorrows.Tree.LocationState.performAccess loc .Write .LocalAccess isProt = .Success loc' tr ∧
+        RelBorrowNode b' mem'.activeProtectors loc' isProt) := by
+  obtain ⟨hLuPre, hTagEq⟩ := resolveLiveMemEndpoint_borrow_lookup s locals bodyLocalDecls bodyLayouts tag off ep b hRes hBor
   refine ⟨?cDis, ?cFrz, ?cProt, ?cFrzRdOk, ?cUniqWrOk⟩
   · intro len loc isProt hChk hRelB hPerm
     rcases loc with ⟨p, acc, sifa⟩
@@ -6662,7 +6775,7 @@ theorem rawPtr_tb_access_ub_correspondence
     refine ⟨?_, nodeAccess_locationState_simulation .write .localAccess .frozen isProt sifa (fun h => by cases h)⟩
     unfold writeRawPtrEndpointBytes endpointBorrowsAfterWrite borrowsAfterWriteAccess
     simp only [hRes, hChk, hWr, hBor, hPerm]
-  · intro newBytes b1 b2 rest locB isProtB bProt locProt hChk hWr hBsEq hApNe hPermB hRelB hMem _hSib hRelKind hPerm hRelP hDepth hLoc hOv
+  · intro newBytes b1 b2 rest locB isProtB bProt locProt hChk hWr hBsEq hApNe hPermB hRelB hMem hRelKind hPerm hRelP hDepth hLoc hOv
     rcases locB with ⟨pB, accB, sifaB⟩
     obtain ⟨hPB, hAccB, _⟩ := hRelB
     dsimp only at hPB hAccB; subst hAccB; rw [hPermB] at hPB; subst hPB
@@ -6702,20 +6815,44 @@ theorem rawPtr_tb_access_ub_correspondence
     obtain ⟨hP, hAcc, hProtEq⟩ := hRelB
     dsimp only at hP hAcc; subst hAcc; rw [hPerm] at hP; subst hP
     obtain ⟨tr, hMiri⟩ := nodeAccess_locationState_simulation .read .localAccess .frozen isProt sifa (fun h => by cases h)
-    refine ⟨?_, ⟨.Frozen, true, sifa⟩, tr, hMiri, ⟨by rw [hPerm]; rfl, rfl, hProtEq⟩⟩
+    have hLuPost := lookupBorrow_freezeTreeBorrowsOnReadAtProj_frozen s.memory.borrows s.memory.borrows
+      b.targetLocal (.some tag)
+      (normalizeAccessBorrowProj ep.targetDecls ep.targetLayouts b.targetLocal b.targetProjection)
+      ep.effOff len s.memory.activeProtectors b.targetFrameDepth tag b hLuPre hPerm
+    refine ⟨_, b, ⟨.Frozen, true, sifa⟩, tr, ?_, hLuPost, hMiri, ⟨by rw [hPerm]; rfl, rfl, hProtEq⟩⟩
     unfold readRawPtrEndpointBytes endpointBorrowsAfterRead borrowsAfterReadAccess
     simp only [hRes, hChk, hBor, hPerm, hNoUb, hRoot, hSlice]
-    exact ⟨_, rfl⟩
   · intro newBytes loc isProt rootBytes writtenBytes locals' mem' hChk hWr hRelB hPerm hBs1 hAp0 borrows₁ hRoot hWrAt hCommit
     rcases loc with ⟨p, acc, sifa⟩
     obtain ⟨hP, hAcc, hProtEq⟩ := hRelB
     dsimp only at hP hAcc; subst hAcc; rw [hPerm] at hP; subst hP
     obtain ⟨tr, hMiri⟩ := nodeAccess_locationState_simulation .write .localAccess .unique isProt sifa (fun h => by cases h)
-    refine ⟨?_, ⟨.Unique, true, sifa⟩, tr, hMiri, ⟨by rw [hPerm]; rfl, rfl, hProtEq⟩⟩
     have hBorOk : endpointBorrowsAfterWrite s.memory ep (length newBytes) = .some borrows₁ := by
       unfold endpointBorrowsAfterWrite borrowsAfterWriteAccess
       simp only [hBor, hPerm, hBs1, hAp0]
       rfl
+    have hUpdB : updateBorrowPermAtProj b b.targetLocal (.some tag)
+        (normalizeAccessBorrowProj ep.targetDecls ep.targetLayouts b.targetLocal b.targetProjection)
+        ep.effOff (length newBytes) b.targetFrameDepth = b := by
+      unfold updateBorrowPermAtProj
+      split
+      · rfl
+      · have hRelLoc : treeBorrowWriterRelatedness b (.some tag) = .localAccess := by
+          unfold treeBorrowWriterRelatedness
+          simp only [hTagEq, Nat.beq_refl]
+        rw [hRelLoc]
+        cases b; dsimp only at hPerm; subst hPerm; rfl
+    have hBor1Eq : borrows₁ = [b] := by
+      dsimp only [borrows₁]
+      unfold invalidateConflictingBorrowsAtProj
+      rw [hUpdB]; rfl
+    obtain ⟨hMemB, hMemP⟩ := commitRootAbstractBytes_preserves_borrows_and_protectors
+      { s.memory with borrows := borrows₁ } locals ep writtenBytes locals' mem' hCommit
+    have hLuPost : lookupBorrow mem'.borrows tag = .some b := by
+      rw [hMemB, hBor1Eq]
+      unfold lookupBorrow
+      simp only [hTagEq, Nat.beq_refl]
+    refine ⟨?_, b, ⟨.Unique, true, sifa⟩, tr, hLuPost, hMiri, ⟨by rw [hPerm]; rfl, rfl, by rw [hMemP]; exact hProtEq⟩⟩
     unfold writeRawPtrEndpointBytes
     simp only [hRes, hChk, hWr, hBorOk, hRoot, hWrAt, hCommit]
 
@@ -6935,9 +7072,9 @@ theorem w_unaligned_load_store_u32 :
       simp only [unalignedCopyHooks, ucCheckAlign, vgUsizeOp, vgPtrSizedScalarInt, ucResolveOffset,
         LMUintTy.miriLayout, scalarLayoutData,
         translateSizeBytes, show translateAlignBytes 1 = { pow2 := 0 } by decide,
-        Miri.ABI.Align.ONE, vg_scalar_fromPointer_toPointer, vgUsizeLayout,
-        bind, Bind.bind, EStateM.bind, pure, Pure.pure, EStateM.pure, throw, throwThe,
-        MonadExceptOf.throw, EStateM.throw, Except.bind, Except.pure, Except.mapError,
+        vg_scalar_fromPointer_toPointer, vgUsizeLayout,
+        bind, Bind.bind, EStateM.bind, pure, Pure.pure, EStateM.pure, 
+        Except.bind, Except.pure, Except.mapError,
         Miri.Interpreter.Immediate.toScalar, Miri.Memory.Scalar.fromScalarInt,
         Miri.Memory.Scalar.toTargetUsize, Miri.Memory.Scalar.toUInt,
         Miri.Memory.Scalar.toBits, Miri.Memory.Scalar.toScalarInt, Miri.Memory.Scalar.tryToScalarInt,
@@ -6960,7 +7097,7 @@ theorem w_unaligned_load_store_u32 :
         show (0x2000 : UInt64) - 0x2000 = UInt64.ofNat 0 by decide,
         show (wAid102 == tmpId) = false by decide,
         show (tmpId == wAid102) = false by decide,
-        bne_self_eq_false, beq_self_eq_true, Bool.and_self, Bool.false_and, Bool.false_eq_true, ↓reduceIte, hCopyOk]
+        bne_self_eq_false, beq_self_eq_true, Bool.and_self, Bool.false_eq_true, ↓reduceIte, hCopyOk]
     have hInj := hStM.symm.trans hEval
     injection hInj with _ hSt1Eq
     rw [hSt1Eq]; dsimp only [st0]; exact ⟨rfl, rfl, by rw [hSz']; exact hM'⟩
@@ -7107,6 +7244,9 @@ theorem w_unaligned_sim_arms_non_vacuity :
     let sUninit : MachineState := { wState with memory := { wState.memory with globals := wState.memory.globals ++ [gUninit] } }
     -- 1. OOB u32 load & store on wGa102 at offset 6 (8 < 6 + 4) -> BOTH Trusted UB and Miri copyWith OOB UB
     (∃ a102 tmpLd tmpSt,
+      Allocation.fromBytes #[1, 2, 3, 4, 5, 6, 7, 8] lmAlign4 .Mut = .ok a102 ∧
+      Allocation.fromBytes #[0, 0, 0, 0] lmAlign1 .Mut = .ok tmpLd ∧
+      Allocation.fromBytes #[0x44, 0x33, 0x22, 0x11] lmAlign1 .Mut = .ok tmpSt ∧
       RelGlobalAlloc wGa102 0x1000 wAid102 a102 ∧
       evalRawPtrLoadCall false false wState { defPath := "core::ptr::read_unaligned", typeArgs := [.uint .u32] }
         wBody.localDecls wLayouts
@@ -7128,7 +7268,11 @@ theorem w_unaligned_sim_arms_non_vacuity :
         (vgUsizeOp annealTargetDataLayout 4) true ⟨a102, wAid102, 0x1000, tmpSt, tmpId, 0x2000⟩ =
         .error (.undefinedBehavior "memory access out of bounds") ⟨a102, wAid102, 0x1000, tmpSt, tmpId, 0x2000⟩) ∧
     -- 2. Uninit u32 load on all-uninit gUninit -> Trusted UB ∧ Miri copyWith ok + tmp'.readScalar .invalidUninitBytes
-    (∃ aU tmpLd stU bad,
+    (∃ aU0 aU tmpLd stU bad,
+      Allocation.fromBytes #[0, 0, 0, 0] lmAlign4 .Mut = .ok aU0 ∧
+      Allocation.writeUninit (allocRange Miri.ABI.Size.ZERO (Miri.ABI.Size.ofBytes 4))
+        (Miri.ABI.Size.ofBytes 8) aU0 = .ok () aU ∧
+      Allocation.fromBytes #[0, 0, 0, 0] lmAlign1 .Mut = .ok tmpLd ∧
       RelGlobalAlloc gUninit 0x1000 aid121 aU ∧
       evalRawPtrLoadCall false false sUninit { defPath := "core::ptr::read_unaligned", typeArgs := [.uint .u32] }
         wBody.localDecls wLayouts
@@ -7142,6 +7286,8 @@ theorem w_unaligned_sim_arms_non_vacuity :
         (allocRange Miri.ABI.Size.ZERO (Miri.ABI.Size.ofBytes 4)) false = .error (.invalidUninitBytes bad)) ∧
     -- 3. Read-only u32 store on immutable static wGa101 -> BOTH Trusted UB and Miri readOnlyAllocation UB
     (∃ aRO tmpSt,
+      Allocation.fromBytes #[1, 0, 0, 0] lmAlign4 .Not = .ok aRO ∧
+      Allocation.fromBytes #[0x44, 0x33, 0x22, 0x11] lmAlign1 .Mut = .ok tmpSt ∧
       RelGlobalAlloc wGa101 0x1000 wAid101 aRO ∧
       evalRawPtrStoreCall false false wState { defPath := "core::ptr::write_unaligned", typeArgs := [.uint .u32] }
         wBody.localDecls wLayouts
@@ -7153,13 +7299,22 @@ theorem w_unaligned_sim_arms_non_vacuity :
         (vgPtrOp annealTargetDataLayout .u8 wAid101 (0x1000 + UInt64.ofNat 0))
         (vgUsizeOp annealTargetDataLayout 4) true ⟨aRO, wAid101, 0x1000, tmpSt, tmpId, 0x2000⟩ =
         .error (.undefinedBehavior "write to read-only allocation") ⟨aRO, wAid101, 0x1000, tmpSt, tmpId, 0x2000⟩) ∧
-    -- 4. .u8 load & store on wGa102 at offset 1 (instantiating LMUintTy.u8 on BOTH unaligned sims)
-    (∃ (sLd8 sSt8 : MachineState) (ga8 : CapturedAllocation) (stLd8 stSt8 : UnalignedCopyState) (msc8 : Miri.Memory.ScalarInt),
+    -- 4. .u8 load & store on wGa102 at offset 1 (instantiating LMUintTy.u8 on BOTH unaligned sims with concrete copyWith & post-bytes)
+    (∃ (a102 tmpLd1 tmpSt1 : Allocation AnnealProv Unit) (sLd8 sSt8 : MachineState) (ga8 : CapturedAllocation)
+       (stLd8 stSt8 : UnalignedCopyState) (msc8 : Miri.Memory.ScalarInt),
+      Allocation.fromBytes #[1, 2, 3, 4, 5, 6, 7, 8] lmAlign4 .Mut = .ok a102 ∧
+      Allocation.fromBytes #[0] lmAlign1 .Mut = .ok tmpLd1 ∧
+      Allocation.fromBytes #[0x77] lmAlign1 .Mut = .ok tmpSt1 ∧
+      RelGlobalAlloc wGa102 0x1000 wAid102 a102 ∧
       evalRawPtrLoadCall false false wState { defPath := "core::ptr::read_unaligned", typeArgs := [.uint .u8] }
         wBody.localDecls wLayouts
         [.constant { ty := { kind := .rawPtr .not (.uint .u8), layoutIdx := 16 }, val := .scalar (.ptr ⟨102, 1⟩ 8) }]
         [.ptr ⟨102, 1⟩ 8] wState.frame.locals { local_ := 13, projection := [] } (.some 1) = MirStepNode.step sLd8 ∧
       get? sLd8.frame.locals 13 = .some (.init (.scalar ⟨2, 1⟩)) ∧
+      Intrinsics.copyWith hUc ()
+        (vgPtrOp annealTargetDataLayout .u8 wAid102 (0x1000 + UInt64.ofNat 1))
+        (vgPtrOp annealTargetDataLayout .u8 tmpId 0x2000)
+        (vgUsizeOp annealTargetDataLayout 1) true ⟨a102, wAid102, 0x1000, tmpLd1, tmpId, 0x2000⟩ = .ok () stLd8 ∧
       stLd8.tmp.readScalar annealTargetDataLayout (allocRange Miri.ABI.Size.ZERO (Miri.ABI.Size.ofBytes 1)) false =
         .ok (Scalar.fromScalarInt msc8) ∧ LMUintScalarRel 2 1 msc8 ∧
       evalRawPtrStoreCall false false wState { defPath := "core::ptr::write_unaligned", typeArgs := [.uint .u8] }
@@ -7168,24 +7323,45 @@ theorem w_unaligned_sim_arms_non_vacuity :
          .constant { ty := { kind := .uint .u8, layoutIdx := 1 }, val := .scalar (.int ⟨0x77, 1⟩) }]
         [.ptr ⟨102, 1⟩ 8, .scalar ⟨0x77, 1⟩] wState.frame.locals { local_ := 1, projection := [] } (.some 1) = MirStepNode.step sSt8 ∧
       lookupGlobalAlloc sSt8.memory.globals 102 = .some ga8 ∧
+      ga8.bytes = ([1, 0x77, 3, 4, 5, 6, 7, 8] : List UInt8).map some ∧
+      Intrinsics.copyWith hUc ()
+        (vgPtrOp annealTargetDataLayout .u8 tmpId 0x2000)
+        (vgPtrOp annealTargetDataLayout .u8 wAid102 (0x1000 + UInt64.ofNat 1))
+        (vgUsizeOp annealTargetDataLayout 1) true ⟨a102, wAid102, 0x1000, tmpSt1, tmpId, 0x2000⟩ = .ok () stSt8 ∧
       RelGlobalAlloc ga8 stSt8.baseAddr stSt8.allocId stSt8.alloc) ∧
     -- 5. Volatile store (isVolatile = true) on wGa102 at offset 1 via sim_unaligned_store_copyWith
-    (∃ (sVol : MachineState) (gaVol : CapturedAllocation) (stVol : UnalignedCopyState),
+    (∃ (a102 tmpSt4 : Allocation AnnealProv Unit) (sVol : MachineState) (gaVol : CapturedAllocation) (stVol : UnalignedCopyState),
+      Allocation.fromBytes #[1, 2, 3, 4, 5, 6, 7, 8] lmAlign4 .Mut = .ok a102 ∧
+      Allocation.fromBytes #[0x44, 0x33, 0x22, 0x11] lmAlign1 .Mut = .ok tmpSt4 ∧
+      RelGlobalAlloc wGa102 0x1000 wAid102 a102 ∧
       evalRawPtrStoreCall true false wState { defPath := "core::intrinsics::unaligned_volatile_store", typeArgs := [.uint .u32] }
         wBody.localDecls wLayouts
         [.constant { ty := { kind := .rawPtr .mut (.uint .u32), layoutIdx := 7 }, val := .scalar (.ptr ⟨102, 1⟩ 8) },
          .constant { ty := { kind := .uint .u32, layoutIdx := 2 }, val := .scalar (.int ⟨0x11223344, 4⟩) }]
         [.ptr ⟨102, 1⟩ 8, .scalar ⟨0x11223344, 4⟩] wState.frame.locals { local_ := 1, projection := [] } (.some 1) = MirStepNode.step sVol ∧
       lookupGlobalAlloc sVol.memory.globals 102 = .some gaVol ∧
+      gaVol.bytes = ([1, 0x44, 0x33, 0x22, 0x11, 6, 7, 8] : List UInt8).map some ∧
+      Intrinsics.copyWith hUc ()
+        (vgPtrOp annealTargetDataLayout .u8 tmpId 0x2000)
+        (vgPtrOp annealTargetDataLayout .u8 wAid102 (0x1000 + UInt64.ofNat 1))
+        (vgUsizeOp annealTargetDataLayout 4) true ⟨a102, wAid102, 0x1000, tmpSt4, tmpId, 0x2000⟩ = .ok () stVol ∧
       RelGlobalAlloc gaVol stVol.baseAddr stVol.allocId stVol.alloc) ∧
     -- 6. Align-1 store on gA1 at odd base 0x1001, odd offset 1 via sim_unaligned_store_copyWith
-    (∃ (sA1' : MachineState) (gaA1' : CapturedAllocation) (stA1' : UnalignedCopyState),
+    (∃ (aA1 tmpSt4 : Allocation AnnealProv Unit) (sA1' : MachineState) (gaA1' : CapturedAllocation) (stA1' : UnalignedCopyState),
+      Allocation.fromBytes #[1, 2, 3, 4, 5, 6, 7, 8] lmAlign1 .Mut = .ok aA1 ∧
+      Allocation.fromBytes #[0x44, 0x33, 0x22, 0x11] lmAlign1 .Mut = .ok tmpSt4 ∧
+      RelGlobalAlloc gA1 0x1001 aid120 aA1 ∧
       evalRawPtrStoreCall false false sA1 { defPath := "core::ptr::write_unaligned", typeArgs := [.uint .u32] }
         wBody.localDecls wLayouts
         [.constant { ty := { kind := .rawPtr .mut (.uint .u32), layoutIdx := 7 }, val := .scalar (.ptr ⟨120, 1⟩ 8) },
          .constant { ty := { kind := .uint .u32, layoutIdx := 2 }, val := .scalar (.int ⟨0x11223344, 4⟩) }]
         [.ptr ⟨120, 1⟩ 8, .scalar ⟨0x11223344, 4⟩] sA1.frame.locals { local_ := 1, projection := [] } (.some 1) = MirStepNode.step sA1' ∧
       lookupGlobalAlloc sA1'.memory.globals 120 = .some gaA1' ∧
+      gaA1'.bytes = ([1, 0x44, 0x33, 0x22, 0x11, 6, 7, 8] : List UInt8).map some ∧
+      Intrinsics.copyWith hUc ()
+        (vgPtrOp annealTargetDataLayout .u8 tmpId 0x2000)
+        (vgPtrOp annealTargetDataLayout .u8 aid120 (0x1001 + UInt64.ofNat 1))
+        (vgUsizeOp annealTargetDataLayout 4) true ⟨aA1, aid120, 0x1001, tmpSt4, tmpId, 0x2000⟩ = .ok () stA1' ∧
       RelGlobalAlloc gaA1' stA1'.baseAddr stA1'.allocId stA1'.alloc) := by
   dsimp only
   let tmpId : Miri.Memory.AllocId := ⟨200, by decide⟩
@@ -7199,32 +7375,32 @@ theorem w_unaligned_sim_arms_non_vacuity :
       relocations := [], align := ⟨4⟩, mutability := .mut }
   let sA1 : MachineState := { wState with memory := { wState.memory with globals := wState.memory.globals ++ [gA1] } }
   let sUninit : MachineState := { wState with memory := { wState.memory with globals := wState.memory.globals ++ [gUninit] } }
-  obtain ⟨a102, _, hMask102, hRel102⟩ := rel_wGa102
-  obtain ⟨aRO, _, hMaskRO, hRelRO⟩ := rel_wGa101
+  obtain ⟨a102, hFrom102, hMask102, hRel102⟩ := rel_wGa102
+  obtain ⟨aRO, hFromRO, hMaskRO, hRelRO⟩ := rel_wGa101
   have hTmpSt4C : ∃ tmpSt : Allocation AnnealProv Unit,
       Allocation.fromBytes #[0x44, 0x33, 0x22, 0x11] lmAlign1 .Mut = .ok tmpSt ∧
       tmpSt.byteSize.bytes.toNat = 4 ∧ tmpSt.len = 4 ∧ tmpSt.provenanceMap = ProvenanceMap.new ∧
       tmpSt.initializationMask = InitMask.new tmpSt.byteSize true ∧
       (vgAllocRaw tmpSt).toList = lmLeBytes 0x11223344 4 := ⟨_, rfl, rfl, rfl, rfl, rfl, rfl⟩
-  obtain ⟨tmpSt4, _, hTmpSt4Sz, hTmpSt4Len, hTmpSt4Prov, hTmpSt4Mask, hTmpSt4Raw⟩ := hTmpSt4C
+  obtain ⟨tmpSt4, hFromTmpSt4, hTmpSt4Sz, hTmpSt4Len, hTmpSt4Prov, hTmpSt4Mask, hTmpSt4Raw⟩ := hTmpSt4C
   have hTmpLd4C : ∃ tmpLd : Allocation AnnealProv Unit,
       Allocation.fromBytes #[0, 0, 0, 0] lmAlign1 .Mut = .ok tmpLd ∧
       tmpLd.byteSize.bytes.toNat = 4 ∧ tmpLd.len = 4 ∧ tmpLd.mutability = .Mut ∧
       tmpLd.provenanceMap = ProvenanceMap.new ∧
       tmpLd.initializationMask = InitMask.new tmpLd.byteSize true := ⟨_, rfl, rfl, rfl, rfl, rfl, rfl⟩
-  obtain ⟨tmpLd4, _, hTmpLd4Sz, hTmpLd4Len, hTmpLd4Mut, hTmpLd4Prov, hTmpLd4Mask⟩ := hTmpLd4C
+  obtain ⟨tmpLd4, hFromTmpLd4, hTmpLd4Sz, hTmpLd4Len, hTmpLd4Mut, hTmpLd4Prov, hTmpLd4Mask⟩ := hTmpLd4C
   have hTmpLd1C : ∃ tmpLd : Allocation AnnealProv Unit,
       Allocation.fromBytes #[0] lmAlign1 .Mut = .ok tmpLd ∧
       tmpLd.byteSize.bytes.toNat = 1 ∧ tmpLd.len = 1 ∧ tmpLd.mutability = .Mut ∧
       tmpLd.provenanceMap = ProvenanceMap.new ∧
       tmpLd.initializationMask = InitMask.new tmpLd.byteSize true := ⟨_, rfl, rfl, rfl, rfl, rfl, rfl⟩
-  obtain ⟨tmpLd1, _, hTmpLd1Sz, hTmpLd1Len, hTmpLd1Mut, hTmpLd1Prov, hTmpLd1Mask⟩ := hTmpLd1C
+  obtain ⟨tmpLd1, hFromTmpLd1, hTmpLd1Sz, hTmpLd1Len, hTmpLd1Mut, hTmpLd1Prov, hTmpLd1Mask⟩ := hTmpLd1C
   have hTmpSt1C : ∃ tmpSt : Allocation AnnealProv Unit,
       Allocation.fromBytes #[0x77] lmAlign1 .Mut = .ok tmpSt ∧
       tmpSt.byteSize.bytes.toNat = 1 ∧ tmpSt.len = 1 ∧ tmpSt.provenanceMap = ProvenanceMap.new ∧
       tmpSt.initializationMask = InitMask.new tmpSt.byteSize true ∧
       (vgAllocRaw tmpSt).toList = lmLeBytes 0x77 1 := ⟨_, rfl, rfl, rfl, rfl, rfl, rfl⟩
-  obtain ⟨tmpSt1, _, hTmpSt1Sz, hTmpSt1Len, hTmpSt1Prov, hTmpSt1Mask, hTmpSt1Raw⟩ := hTmpSt1C
+  obtain ⟨tmpSt1, hFromTmpSt1, hTmpSt1Sz, hTmpSt1Len, hTmpSt1Prov, hTmpSt1Mask, hTmpSt1Raw⟩ := hTmpSt1C
   have hA1C : ∃ aA1 : Allocation AnnealProv Unit,
       Allocation.fromBytes #[1, 2, 3, 4, 5, 6, 7, 8] lmAlign1 .Mut = .ok aA1 ∧
       aA1.initializationMask = InitMask.new aA1.byteSize true ∧
@@ -7232,7 +7408,7 @@ theorem w_unaligned_sim_arms_non_vacuity :
     ⟨_, rfl, rfl,
       RelGlobalAlloc.of_raw_init (raw := [1, 2, 3, 4, 5, 6, 7, 8]) rfl rfl (by simp [gA1]) rfl
         rfl rfl (by decide) (by decide) (by decide) rfl rfl rfl rfl⟩
-  obtain ⟨aA1, _, hA1Mask, hRelA1⟩ := hA1C
+  obtain ⟨aA1, hFromA1, hA1Mask, hRelA1⟩ := hA1C
   have hAUC : ∃ a0 aU : Allocation AnnealProv Unit,
       Allocation.fromBytes #[0, 0, 0, 0] lmAlign4 .Mut = .ok a0 ∧
       Allocation.writeUninit (allocRange Miri.ABI.Size.ZERO (Miri.ABI.Size.ofBytes 4))
@@ -7245,7 +7421,7 @@ theorem w_unaligned_sim_arms_non_vacuity :
       aU.initializationMask.get (Miri.ABI.Size.ofBytes 2) = .ok false ∧
       aU.initializationMask.get (Miri.ABI.Size.ofBytes 3) = .ok false :=
     ⟨_, _, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
-  obtain ⟨_, aU, _, _, hAUSz, hAULen, hAUMut, hAUProv, hAUMask, hmU0, hmU1, hmU2, hmU3⟩ := hAUC
+  obtain ⟨aU0, aU, hFromAU0, hWrAU, hAUSz, hAULen, hAUMut, hAUProv, hAUMask, hmU0, hmU1, hmU2, hmU3⟩ := hAUC
   have hRelAU : RelGlobalAlloc gUninit 0x1000 aid121 aU := by
     refine ⟨rfl, by decide, by simp [gUninit, hAUMut], hAUSz, hAULen, by decide, by decide, by decide, hAUProv, ?_, ?_, rfl⟩
     · intro i hi
@@ -7310,7 +7486,7 @@ theorem w_unaligned_sim_arms_non_vacuity :
     rfl rfl hRel102 hMask102 ⟨fun _ => ⟨[1, 2, 3, 4, 5, 6, 7, 8], rfl⟩, fun h => by cases h⟩
     hTmpLd1Sz hTmpLd1Len hTmpLd1Mut hTmpLd1Prov hTmpLd1Mask
     rfl rfl rfl ⟨.uninit, rfl, fun h => by cases h⟩ rfl).2.2 (by decide) rfl
-  obtain ⟨sLd8, stLd8, msc8, ds8, hDs8, hLd8T, hLoc8, _, hRd8, hSc8, _⟩ := hLd8
+  obtain ⟨sLd8, stLd8, msc8, ds8, hDs8, hLd8T, hLoc8, hLd8M, hRd8, hSc8, _⟩ := hLd8
   have hDs8Eq : ds8 = [2] := by
     have hL : ds8.map some = [some (2 : UInt8)] := by rw [← hDs8]; decide
     rcases ds8 with _ | ⟨x0, _ | _⟩ <;> simp at hL
@@ -7326,7 +7502,7 @@ theorem w_unaligned_sim_arms_non_vacuity :
     (by decide) (by dsimp only [stSt8_0]; decide) (by dsimp only [stSt8_0]; decide) (by decide)
     rfl rfl rfl hRel102 hMask102 hTmpSt1Sz hTmpSt1Len hTmpSt1Prov hTmpSt1Mask hTmpSt1Raw
     rfl rfl rfl ⟨.uninit, rfl, fun h => by cases h⟩ rfl).2.2 (by decide) rfl
-  obtain ⟨sSt8, ga8, stSt8, hSt8T, hLu8, _, _, hRel8⟩ := hSt8
+  obtain ⟨sSt8, ga8, stSt8, hSt8T, hLu8, hGa8B, hSt8M, hRel8⟩ := hSt8
   -- 5. Volatile store (isVolatile = true) on wGa102 at offset 1
   let stVol0 : UnalignedCopyState := ⟨a102, wAid102, 0x1000, tmpSt4, tmpId, 0x2000⟩
   have hStVol := (sim_unaligned_store_copyWith .u32 true wState wGa102 1 0x11223344
@@ -7337,7 +7513,7 @@ theorem w_unaligned_sim_arms_non_vacuity :
     (by decide) (by dsimp only [stVol0]; decide) (by dsimp only [stVol0]; decide) (by decide)
     rfl rfl rfl hRel102 hMask102 hTmpSt4Sz hTmpSt4Len hTmpSt4Prov hTmpSt4Mask hTmpSt4Raw
     rfl rfl rfl ⟨.uninit, rfl, fun h => by cases h⟩ rfl).2.2 (by decide) rfl
-  obtain ⟨sVol, gaVol, stVol, hVolT, hLuVol, _, _, hRelVol⟩ := hStVol
+  obtain ⟨sVol, gaVol, stVol, hVolT, hLuVol, hGaVolB, hVolM, hRelVol⟩ := hStVol
   -- 6. Align-1 store on gA1 at odd base 0x1001, odd offset 1
   let stA1_0 : UnalignedCopyState := ⟨aA1, aid120, 0x1001, tmpSt4, tmpId, 0x2000⟩
   have hStA1 := (sim_unaligned_store_copyWith .u32 false sA1 gA1 1 0x11223344
@@ -7348,14 +7524,22 @@ theorem w_unaligned_sim_arms_non_vacuity :
     (by decide) (by dsimp only [stA1_0]; decide) (by dsimp only [stA1_0]; decide) (by decide)
     rfl rfl rfl hRelA1 hA1Mask hTmpSt4Sz hTmpSt4Len hTmpSt4Prov hTmpSt4Mask hTmpSt4Raw
     rfl rfl rfl ⟨.uninit, rfl, fun h => by cases h⟩ rfl).2.2 (by decide) rfl
-  obtain ⟨sA1', gaA1', stA1', hA1T, hLuA1, _, _, hRelA1'⟩ := hStA1
-  exact ⟨⟨a102, tmpLd4, tmpSt4, hRel102, hOobLd.1, by simpa [stOobLd, tmpId, LMUintTy.width] using hOobLd.2,
+  obtain ⟨sA1', gaA1', stA1', hA1T, hLuA1, hGaA1B, hA1M, hRelA1'⟩ := hStA1
+  exact ⟨⟨a102, tmpLd4, tmpSt4, hFrom102, hFromTmpLd4, hFromTmpSt4, hRel102,
+          hOobLd.1, by simpa [stOobLd, tmpId, LMUintTy.width] using hOobLd.2,
           hOobSt.1, by simpa [stOobSt, tmpId, LMUintTy.width] using hOobSt.2⟩,
-         ⟨aU, tmpLd4, stU, bad, hRelAU, hUnT, by simpa [stUnLd, tmpId, aid121, LMUintTy.width] using hUnM, hUnBad⟩,
-         ⟨aRO, tmpSt4, hRelRO, hRoSt.1, by simpa [stRoSt, tmpId, LMUintTy.width] using hRoSt.2⟩,
-         ⟨sLd8, sSt8, ga8, stLd8, stSt8, msc8, hLd8T, hLoc8, hRd8, hSc8, hSt8T, hLu8, hRel8⟩,
-         ⟨sVol, gaVol, stVol, hVolT, hLuVol, hRelVol⟩,
-         ⟨sA1', gaA1', stA1', hA1T, hLuA1, hRelA1'⟩⟩
+         ⟨aU0, aU, tmpLd4, stU, bad, hFromAU0, hWrAU, hFromTmpLd4, hRelAU,
+          hUnT, by simpa [stUnLd, tmpId, aid121, LMUintTy.width] using hUnM, hUnBad⟩,
+         ⟨aRO, tmpSt4, hFromRO, hFromTmpSt4, hRelRO,
+          hRoSt.1, by simpa [stRoSt, tmpId, LMUintTy.width] using hRoSt.2⟩,
+         ⟨a102, tmpLd1, tmpSt1, sLd8, sSt8, ga8, stLd8, stSt8, msc8,
+          hFrom102, hFromTmpLd1, hFromTmpSt1, hRel102,
+          hLd8T, hLoc8, by simpa [stLd8_0, tmpId, LMUintTy.width] using hLd8M, hRd8, hSc8,
+          hSt8T, hLu8, by rw [hGa8B]; rfl, by simpa [stSt8_0, tmpId, LMUintTy.width] using hSt8M, hRel8⟩,
+         ⟨a102, tmpSt4, sVol, gaVol, stVol, hFrom102, hFromTmpSt4, hRel102,
+          hVolT, hLuVol, by rw [hGaVolB]; rfl, by simpa [stVol0, tmpId, LMUintTy.width] using hVolM, hRelVol⟩,
+         ⟨aA1, tmpSt4, sA1', gaA1', stA1', hFromA1, hFromTmpSt4, hRelA1,
+          hA1T, hLuA1, by rw [hGaA1B]; rfl, by simpa [stA1_0, tmpId, aid120, LMUintTy.width] using hA1M, hRelA1'⟩⟩
 
 
 /-- End-to-end live `static mut` `volatile_store` + `volatile_load` through `wBody` global `100`
@@ -7416,10 +7600,10 @@ theorem w_static_mut_volatile_store_then_load :
       rw [miri_intrinsics_eval_volatile_store]
       simp only [volatileGlobalIntrinsicHooks, vgPtrOp, vgUintOp, vgCheckAlign_eq, vgResolveOffset,
         vg_scalar_fromPointer_toPointer, Miri.Interpreter.Immediate.toScalar,
-        LMUintTy.ptrLayout, LMUintTy.ptrTyId, LMUintTy.miriLayout, LMUintTy.width,
+        LMUintTy.ptrLayout, LMUintTy.ptrTyId, LMUintTy.miriLayout, 
         scalarLayoutData, translateSizeBytes, show translateAlignBytes 4 = { pow2 := 2 } by decide,
         bind, Bind.bind, EStateM.bind, pure, Pure.pure, EStateM.pure, throw, throwThe,
-        MonadExceptOf.throw, EStateM.throw, Except.bind, Except.pure,
+        MonadExceptOf.throw, 
         show (Miri.ABI.Size.ofBytes 0x1000).bytes = 0x1000 from rfl,
         show Miri.ABI.Size.isAligned (Miri.ABI.Size.ofBytes 0x1000) { pow2 := 2 } = .ok true by decide,
         show ((0x1000 : UInt64) == 0) = false from rfl,
@@ -7726,17 +7910,14 @@ theorem w_tb_disabled_frozen_protector_ub :
       (∃ trB, Miri.TreeBorrows.Tree.LocationState.performAccess ⟨.Unique, true, .None⟩ .Write .LocalAccess false =
         .Success ⟨.Unique, true, .None⟩ trB) ∧
       (∃ st err, Miri.TreeBorrows.Tree.LocationState.performAccess ⟨.Frozen, true, .None⟩ .Write .ForeignAccess true = .Error st err) ∧
-      -- Arm 4 (Frozen local read -> SUCCESS on BOTH Trusted and Miri preserving RelBorrowNode)
-      (∃ bs', readRawPtrEndpointBytes wState wState.frame.locals wBody.localDecls wLayouts ⟨2, 0⟩ 1 =
-        .ok (bs', [.init 1 none])) ∧
-      (∃ loc' tr, Miri.TreeBorrows.Tree.LocationState.performAccess ⟨.Frozen, true, .None⟩ .Read .LocalAccess true =
-        .Success loc' tr ∧ RelBorrowNode b2 wState.memory.activeProtectors loc' true) ∧
-      -- Arm 5 (Unique local write on unprotected single-borrow state -> SUCCESS on BOTH Trusted and Miri preserving RelBorrowNode)
-      (let sUniq : MachineState := { wState with memory := { wState.memory with borrows := [b3], activeProtectors := [] } }
-       (∃ locs' mem', writeRawPtrEndpointBytes sUniq sUniq.frame.locals wBody.localDecls wLayouts ⟨3, 0⟩ [.init 9 none] =
-          .ok (locs', mem')) ∧
-       (∃ loc' tr, Miri.TreeBorrows.Tree.LocationState.performAccess ⟨.Unique, true, .None⟩ .Write .LocalAccess false =
-          .Success loc' tr ∧ RelBorrowNode b3 [] loc' false))) ∧
+      -- Arm 4 (Frozen local read -> SUCCESS on BOTH Trusted and Miri preserving post-state RelBorrowNode)
+      (∃ bs' b2' loc' tr,
+        readRawPtrEndpointBytes wState wState.frame.locals wBody.localDecls wLayouts ⟨2, 0⟩ 1 =
+          .ok (bs', [.init 1 none]) ∧
+        lookupBorrow bs' 2 = .some b2' ∧
+        Miri.TreeBorrows.Tree.LocationState.performAccess ⟨.Frozen, true, .None⟩ .Read .LocalAccess true =
+          .Success loc' tr ∧
+        RelBorrowNode b2' wState.memory.activeProtectors loc' true)) ∧
     evalTerminator wState
       (callTerm "core::ptr::read_unaligned" [.uint .u8]
         [.constant { ty := { kind := .rawPtr .not (.uint .u8), layoutIdx := 16 }, val := .scalar (.ptr ⟨1, 0⟩ 8) }]
@@ -7754,24 +7935,43 @@ theorem w_tb_disabled_frozen_protector_ub :
          .constant { ty := { kind := .uint .u8, layoutIdx := 1 }, val := .scalar (.int ⟨9, 1⟩) }]
         { local_ := 1, projection := [] } (.some 1))
       (.some wBody) = MirStepNode.fail .ub ∧
-    (∃ sRd,
+    (∃ sRd bs4 b2' loc' tr,
+      readRawPtrEndpointBytes wState wState.frame.locals wBody.localDecls wLayouts ⟨2, 0⟩ 1 =
+        .ok (bs4, [.init 1 none]) ∧
+      lookupBorrow bs4 2 = .some b2' ∧
       evalTerminator wState
         (callTerm "core::ptr::read_unaligned" [.uint .u8]
           [.constant { ty := { kind := .rawPtr .not (.uint .u8), layoutIdx := 16 }, val := .scalar (.ptr ⟨2, 0⟩ 8) }]
           { local_ := 13, projection := [] } (.some 1))
         (.some wBody) = MirStepNode.step sRd ∧
-      get? sRd.frame.locals 13 = .some (.init (.scalar ⟨1, 1⟩))) ∧
+      sRd.memory.borrows = bs4 ∧
+      get? sRd.frame.locals 13 = .some (.init (.scalar ⟨1, 1⟩)) ∧
+      Miri.TreeBorrows.Tree.LocationState.performAccess ⟨.Frozen, true, .None⟩ .Read .LocalAccess true =
+        .Success loc' tr ∧
+      RelBorrowNode b2' sRd.memory.activeProtectors loc' true) ∧
+    -- Arm 5 (Unique local write on synthetic single-borrow unprotected state `sUniq` -> SUCCESS on BOTH Trusted and Miri,
+    -- lifting `h5` to `evalTerminator` with `sWr.memory = mem5`, byte 0 = 9 in local 6, and post-state `RelBorrowNode`)
     (let b3 : BorrowEntry :=
        { tag := 3, targetLocal := 6, targetProjection := [], perm := .unique,
          rangeOffset := 0, rangeLen := 8, targetFrameDepth := 0, allocDead := false }
      let sUniq : MachineState := { wState with memory := { wState.memory with borrows := [b3], activeProtectors := [] } }
-     ∃ sWr,
+     ∃ sWr locs5 mem5 b3' loc' tr,
+       writeRawPtrEndpointBytes sUniq sUniq.frame.locals wBody.localDecls wLayouts ⟨3, 0⟩ [.init 9 none] =
+         .ok (locs5, mem5) ∧
+       lookupBorrow mem5.borrows 3 = .some b3' ∧
        evalTerminator sUniq
          (callTerm "core::ptr::write_unaligned" [.uint .u8]
            [.constant { ty := { kind := .rawPtr .mut (.uint .u8), layoutIdx := 16 }, val := .scalar (.ptr ⟨3, 0⟩ 8) },
             .constant { ty := { kind := .uint .u8, layoutIdx := 1 }, val := .scalar (.int ⟨9, 1⟩) }]
            { local_ := 1, projection := [] } (.some 1))
-         (.some wBody) = MirStepNode.step sWr) := by
+         (.some wBody) = MirStepNode.step sWr ∧
+       sWr.memory = mem5 ∧
+       get? sWr.frame.locals 6 = .some (.init (.aggregate 0
+         [.scalar ⟨9, 1⟩, .scalar ⟨2, 1⟩, .scalar ⟨3, 1⟩, .scalar ⟨4, 1⟩,
+          .scalar ⟨5, 1⟩, .scalar ⟨6, 1⟩, .scalar ⟨7, 1⟩, .scalar ⟨8, 1⟩])) ∧
+       Miri.TreeBorrows.Tree.LocationState.performAccess ⟨.Unique, true, .None⟩ .Write .LocalAccess false =
+         .Success loc' tr ∧
+       RelBorrowNode b3' mem5.activeProtectors loc' false) := by
   let b1 : BorrowEntry :=
     { tag := 1, targetLocal := 6, targetProjection := [], perm := .disabled,
       rangeOffset := 0, rangeLen := 8, targetFrameDepth := 0, allocDead := false }
@@ -7812,11 +8012,12 @@ theorem w_tb_disabled_frozen_protector_ub :
     [.init 9 none] ⟨.Frozen, true, .None⟩ true hChk2 hWr2 hRel2 rfl
   have h3 := (rawPtr_tb_access_ub_correspondence wState wState.frame.locals wBody.localDecls wLayouts 3 0 ep3 b3 hRes3 hBor3).2.2.1
     [.init 9 none] b1 b2 [b3] ⟨.Unique, true, .None⟩ false b2 ⟨.Frozen, true, .None⟩
-    hChk3 hWr3 rfl (by decide) rfl hRel3 (by simp [wState, b1, b2, b3]) (by decide) rfl rfl hRel2 rfl rfl hOv3
+    hChk3 hWr3 rfl (by decide) rfl hRel3 (by simp [wState, b2]) rfl rfl hRel2 rfl rfl hOv3
   have h4 := (rawPtr_tb_access_ub_correspondence wState wState.frame.locals wBody.localDecls wLayouts 2 0 ep2 b2 hRes2 hBor2).2.2.2.1
     1 ⟨.Frozen, true, .None⟩ true
     [.init 1 none, .init 2 none, .init 3 none, .init 4 none, .init 5 none, .init 6 none, .init 7 none, .init 8 none]
     [.init 1 none] hChk2 hRel2 rfl hNoUb2 hRoot2 hSlice2
+  obtain ⟨bs4, b2', loc4', tr4, hRd4, hLu4, hMiri4, hRel4'⟩ := h4
   let sUniq : MachineState := { wState with memory := { wState.memory with borrows := [b3], activeProtectors := [] } }
   have hEp5 : ∃ ep locs' mem', resolveLiveMemEndpoint sUniq sUniq.frame.locals wBody.localDecls wLayouts ⟨3, 0⟩ = .ok ep ∧
       ep.borrow? = .some (3, b3) ∧ endpointAccessCheck ep 1 = .ok () ∧ rawPtrEndpointWritable ep = true ∧
@@ -7844,6 +8045,7 @@ theorem w_tb_disabled_frozen_protector_ub :
     [.init 1 none, .init 2 none, .init 3 none, .init 4 none, .init 5 none, .init 6 none, .init 7 none, .init 8 none]
     [.init 9 none, .init 2 none, .init 3 none, .init 4 none, .init 5 none, .init 6 none, .init 7 none, .init 8 none]
     locs5 mem5 hChk5 hWr5 hRel5 rfl rfl rfl hRoot5 hWrAt5 hCommit5
+  obtain ⟨hWr5T, b3', loc5', tr5, hLu5, hMiri5, hRel5'⟩ := h5
   have hLift1 : evalTerminator wState
       (callTerm "core::ptr::read_unaligned" [.uint .u8]
         [.constant { ty := { kind := .rawPtr .not (.uint .u8), layoutIdx := 16 }, val := .scalar (.ptr ⟨1, 0⟩ 8) }]
@@ -7861,11 +8063,6 @@ theorem w_tb_disabled_frozen_protector_ub :
         [.ptr ⟨1, 0⟩ 8] wState.frame.locals { local_ := 13, projection := [] } (.some 1) := rfl
     rw [hD]; unfold evalRawPtrLoadCall
     simp only [show isNullThinPtr wState.memory (layoutPointerBytes wLayouts) (.ptr ⟨1, 0⟩ 8) = .some false from rfl,
-      show resolveIntrinsicPointeeTy? { defPath := "core::ptr::read_unaligned", typeArgs := [.uint .u8] }
-        wBody.localDecls wLayouts
-        [.constant { ty := { kind := .rawPtr .not (.uint .u8), layoutIdx := 16 }, val := .scalar (.ptr ⟨1, 0⟩ 8) }] =
-        .some (.uint .u8) from rfl,
-      show isUnsizedRigidTy 8 (.uint .u8) = false from rfl,
       show resolveIntrinsicPointeeFullTy wBody.localDecls wLayouts
         [.constant { ty := { kind := .rawPtr .not (.uint .u8), layoutIdx := 16 }, val := .scalar (.ptr ⟨1, 0⟩ 8) }]
         (.uint .u8) = { kind := .uint .u8, layoutIdx := 1 } from rfl,
@@ -7899,12 +8096,6 @@ theorem w_tb_disabled_frozen_protector_ub :
         [.ptr ⟨2, 0⟩ 8, .scalar ⟨9, 1⟩] wState.frame.locals { local_ := 1, projection := [] } (.some 1) := rfl
     rw [hD]; unfold evalRawPtrStoreCall
     simp only [show isNullThinPtr wState.memory (layoutPointerBytes wLayouts) (.ptr ⟨2, 0⟩ 8) = .some false from rfl,
-      show resolveIntrinsicPointeeTy? { defPath := "core::ptr::write_unaligned", typeArgs := [.uint .u8] }
-        wBody.localDecls wLayouts
-        [.constant { ty := { kind := .rawPtr .mut (.uint .u8), layoutIdx := 16 }, val := .scalar (.ptr ⟨2, 0⟩ 8) },
-         .constant { ty := { kind := .uint .u8, layoutIdx := 1 }, val := .scalar (.int ⟨9, 1⟩) }] =
-        .some (.uint .u8) from rfl,
-      show isUnsizedRigidTy 8 (.uint .u8) = false from rfl,
       show resolveIntrinsicPointeeFullTy wBody.localDecls wLayouts
         [.constant { ty := { kind := .rawPtr .mut (.uint .u8), layoutIdx := 16 }, val := .scalar (.ptr ⟨2, 0⟩ 8) },
          .constant { ty := { kind := .uint .u8, layoutIdx := 1 }, val := .scalar (.int ⟨9, 1⟩) }]
@@ -7941,12 +8132,6 @@ theorem w_tb_disabled_frozen_protector_ub :
         [.ptr ⟨3, 0⟩ 8, .scalar ⟨9, 1⟩] wState.frame.locals { local_ := 1, projection := [] } (.some 1) := rfl
     rw [hD]; unfold evalRawPtrStoreCall
     simp only [show isNullThinPtr wState.memory (layoutPointerBytes wLayouts) (.ptr ⟨3, 0⟩ 8) = .some false from rfl,
-      show resolveIntrinsicPointeeTy? { defPath := "core::ptr::write_unaligned", typeArgs := [.uint .u8] }
-        wBody.localDecls wLayouts
-        [.constant { ty := { kind := .rawPtr .mut (.uint .u8), layoutIdx := 16 }, val := .scalar (.ptr ⟨3, 0⟩ 8) },
-         .constant { ty := { kind := .uint .u8, layoutIdx := 1 }, val := .scalar (.int ⟨9, 1⟩) }] =
-        .some (.uint .u8) from rfl,
-      show isUnsizedRigidTy 8 (.uint .u8) = false from rfl,
       show resolveIntrinsicPointeeFullTy wBody.localDecls wLayouts
         [.constant { ty := { kind := .rawPtr .mut (.uint .u8), layoutIdx := 16 }, val := .scalar (.ptr ⟨3, 0⟩ 8) },
          .constant { ty := { kind := .uint .u8, layoutIdx := 1 }, val := .scalar (.int ⟨9, 1⟩) }]
@@ -7969,17 +8154,116 @@ theorem w_tb_disabled_frozen_protector_ub :
           [.constant { ty := { kind := .rawPtr .not (.uint .u8), layoutIdx := 16 }, val := .scalar (.ptr ⟨2, 0⟩ 8) }]
           { local_ := 13, projection := [] } (.some 1))
         (.some wBody) = MirStepNode.step sRd ∧
-      get? sRd.frame.locals 13 = .some (.init (.scalar ⟨1, 1⟩)) := ⟨_, rfl, rfl⟩
+      sRd.memory.borrows = bs4 ∧
+      sRd.memory.activeProtectors = wState.memory.activeProtectors ∧
+      get? sRd.frame.locals 13 = .some (.init (.scalar ⟨1, 1⟩)) := by
+    have hD : evalTerminator wState
+        (callTerm "core::ptr::read_unaligned" [.uint .u8]
+          [.constant { ty := { kind := .rawPtr .not (.uint .u8), layoutIdx := 16 }, val := .scalar (.ptr ⟨2, 0⟩ 8) }]
+          { local_ := 13, projection := [] } (.some 1))
+        (.some wBody) =
+      evalRawPtrLoadCall false false wState
+        { defPath := "core::ptr::read_unaligned", typeArgs := [.uint .u8] }
+        wBody.localDecls wLayouts
+        [.constant { ty := { kind := .rawPtr .not (.uint .u8), layoutIdx := 16 }, val := .scalar (.ptr ⟨2, 0⟩ 8) }]
+        [.ptr ⟨2, 0⟩ 8] wState.frame.locals { local_ := 13, projection := [] } (.some 1) := rfl
+    have hRd4C : ∃ bs4c sRd,
+        readRawPtrEndpointBytes wState wState.frame.locals wBody.localDecls wLayouts ⟨2, 0⟩ 1 =
+          .ok (bs4c, [.init 1 none]) ∧
+        let memAfterRead := { wState.memory with borrows := bs4c }
+        decodeRawPtrLoadValue wState.memory wBody.localDecls wLayouts { kind := .uint .u8, layoutIdx := 1 }
+          [.init 1 none] = .ok (.scalar ⟨1, 1⟩) ∧
+        writeRawPtrIntrinsicReturn { wState with memory := memAfterRead } wBody.localDecls wLayouts
+          wState.frame.locals { local_ := 13, projection := [] } (.some 1) (.scalar ⟨1, 1⟩) =
+          MirStepNode.step sRd ∧
+        sRd.memory.borrows = bs4c ∧
+        sRd.memory.activeProtectors = wState.memory.activeProtectors ∧
+        get? sRd.frame.locals 13 = .some (.init (.scalar ⟨1, 1⟩)) :=
+      ⟨_, _, rfl, rfl, rfl, rfl, rfl, rfl⟩
+    obtain ⟨bs4c, sRd, hRd4cEq, hDec4c, hRet4c, hBor4c, hProt4c, hLoc13c⟩ := hRd4C
+    have hPair := hRd4.symm.trans hRd4cEq
+    injection hPair with hPairEq
+    have hBsEq : bs4 = bs4c := congrArg Prod.fst hPairEq
+    refine ⟨sRd, ?_, by rw [hBsEq]; exact hBor4c, hProt4c, hLoc13c⟩
+    rw [hD]; unfold evalRawPtrLoadCall
+    simp only [show isNullThinPtr wState.memory (layoutPointerBytes wLayouts) (.ptr ⟨2, 0⟩ 8) = .some false from rfl,
+      show resolveIntrinsicPointeeFullTy wBody.localDecls wLayouts
+        [.constant { ty := { kind := .rawPtr .not (.uint .u8), layoutIdx := 16 }, val := .scalar (.ptr ⟨2, 0⟩ 8) }]
+        (.uint .u8) = { kind := .uint .u8, layoutIdx := 1 } from rfl,
+      show isUninhabitedTy wBody.localDecls wLayouts 8
+        { kind := .uint .u8, layoutIdx := 1 } = false from rfl,
+      show resolveRawPtrElemLayout? wBody.localDecls wLayouts (.uint .u8)
+        { kind := .uint .u8, layoutIdx := 1 } = .some (1, 1) from rfl,
+      show Nat.ble 1 (Nat.sub (Nat.div (scalarModulus (layoutPointerBytes wLayouts)) 2) 1) = true from rfl,
+      show Nat.beq 1 0 = false from rfl, Bool.not_false,
+      show checkRawPtrAccessAligned wState wState.frame.locals wBody.localDecls wLayouts
+        (.ptr ⟨2, 0⟩ 8) 1 true = .ok () from rfl,
+      show rawPtrIntAddrAccessStep? false wState.memory (layoutPointerBytes wLayouts) (.ptr ⟨2, 0⟩ 8) = .none from rfl,
+      hRd4, hBsEq, hDec4c, hRet4c]
+  obtain ⟨sRd, hTerm4, hRdBor4, hRdProt4, hRdLoc4⟩ := hLift4
   have hLift5 : ∃ sWr,
       evalTerminator sUniq
         (callTerm "core::ptr::write_unaligned" [.uint .u8]
           [.constant { ty := { kind := .rawPtr .mut (.uint .u8), layoutIdx := 16 }, val := .scalar (.ptr ⟨3, 0⟩ 8) },
            .constant { ty := { kind := .uint .u8, layoutIdx := 1 }, val := .scalar (.int ⟨9, 1⟩) }]
           { local_ := 1, projection := [] } (.some 1))
-        (.some wBody) = MirStepNode.step sWr := ⟨_, rfl⟩
+        (.some wBody) = MirStepNode.step sWr ∧
+      sWr.memory = mem5 ∧
+      get? sWr.frame.locals 6 = .some (.init (.aggregate 0
+        [.scalar ⟨9, 1⟩, .scalar ⟨2, 1⟩, .scalar ⟨3, 1⟩, .scalar ⟨4, 1⟩,
+         .scalar ⟨5, 1⟩, .scalar ⟨6, 1⟩, .scalar ⟨7, 1⟩, .scalar ⟨8, 1⟩])) := by
+    have hD : evalTerminator sUniq
+        (callTerm "core::ptr::write_unaligned" [.uint .u8]
+          [.constant { ty := { kind := .rawPtr .mut (.uint .u8), layoutIdx := 16 }, val := .scalar (.ptr ⟨3, 0⟩ 8) },
+           .constant { ty := { kind := .uint .u8, layoutIdx := 1 }, val := .scalar (.int ⟨9, 1⟩) }]
+          { local_ := 1, projection := [] } (.some 1))
+        (.some wBody) =
+      evalRawPtrStoreCall false false sUniq
+        { defPath := "core::ptr::write_unaligned", typeArgs := [.uint .u8] }
+        wBody.localDecls wLayouts
+        [.constant { ty := { kind := .rawPtr .mut (.uint .u8), layoutIdx := 16 }, val := .scalar (.ptr ⟨3, 0⟩ 8) },
+         .constant { ty := { kind := .uint .u8, layoutIdx := 1 }, val := .scalar (.int ⟨9, 1⟩) }]
+        [.ptr ⟨3, 0⟩ 8, .scalar ⟨9, 1⟩] sUniq.frame.locals { local_ := 1, projection := [] } (.some 1) := rfl
+    have hWr5C : ∃ locs5c mem5c sWr,
+        writeRawPtrEndpointBytes sUniq sUniq.frame.locals wBody.localDecls wLayouts ⟨3, 0⟩ [.init 9 none] =
+          .ok (locs5c, mem5c) ∧
+        writeRawPtrIntrinsicReturn { sUniq with memory := mem5c } wBody.localDecls wLayouts locs5c
+          { local_ := 1, projection := [] } (.some 1) .unit = MirStepNode.step sWr ∧
+        sWr.memory = mem5c ∧
+        get? sWr.frame.locals 6 = .some (.init (.aggregate 0
+          [.scalar ⟨9, 1⟩, .scalar ⟨2, 1⟩, .scalar ⟨3, 1⟩, .scalar ⟨4, 1⟩,
+           .scalar ⟨5, 1⟩, .scalar ⟨6, 1⟩, .scalar ⟨7, 1⟩, .scalar ⟨8, 1⟩])) :=
+      ⟨_, _, _, rfl, rfl, rfl, rfl⟩
+    obtain ⟨locs5c, mem5c, sWr, hWr5cEq, hRet5c, hMem5c, hLoc6c⟩ := hWr5C
+    have hPair := hWr5T.symm.trans hWr5cEq
+    injection hPair with hPairEq
+    have hLocsEq : locs5 = locs5c := congrArg Prod.fst hPairEq
+    have hMemEq : mem5 = mem5c := congrArg Prod.snd hPairEq
+    refine ⟨sWr, ?_, by rw [hMemEq]; exact hMem5c, hLoc6c⟩
+    rw [hD]; unfold evalRawPtrStoreCall
+    simp only [show isNullThinPtr sUniq.memory (layoutPointerBytes wLayouts) (.ptr ⟨3, 0⟩ 8) = .some false from rfl,
+      show resolveIntrinsicPointeeFullTy wBody.localDecls wLayouts
+        [.constant { ty := { kind := .rawPtr .mut (.uint .u8), layoutIdx := 16 }, val := .scalar (.ptr ⟨3, 0⟩ 8) },
+         .constant { ty := { kind := .uint .u8, layoutIdx := 1 }, val := .scalar (.int ⟨9, 1⟩) }]
+        (.uint .u8) = { kind := .uint .u8, layoutIdx := 1 } from rfl,
+      show isUninhabitedTy wBody.localDecls wLayouts 8
+        { kind := .uint .u8, layoutIdx := 1 } = false from rfl,
+      show resolveRawPtrElemLayout? wBody.localDecls wLayouts (.uint .u8)
+        { kind := .uint .u8, layoutIdx := 1 } = .some (1, 1) from rfl,
+      show Nat.ble 1 (Nat.sub (Nat.div (scalarModulus (layoutPointerBytes wLayouts)) 2) 1) = true from rfl,
+      show Nat.beq 1 0 = false from rfl, Bool.not_false,
+      show encodeRawPtrStoreValue sUniq.memory wBody.localDecls wLayouts
+        { kind := .uint .u8, layoutIdx := 1 } 1 (.scalar ⟨9, 1⟩) = .ok [.init 9 none] from rfl,
+      show checkRawPtrAccessAligned sUniq sUniq.frame.locals wBody.localDecls wLayouts
+        (.ptr ⟨3, 0⟩ 8) 1 true = .ok () from rfl,
+      show rawPtrIntAddrAccessStep? false sUniq.memory (layoutPointerBytes wLayouts) (.ptr ⟨3, 0⟩ 8) = .none from rfl,
+      hWr5T, hLocsEq, hMemEq, hRet5c]
+  obtain ⟨sWr, hTerm5, hWrMem5, hWrLoc5⟩ := hLift5
   exact ⟨⟨b1, b2, b3, rfl, rfl, rfl, rfl, rfl, rfl, rfl, hRel1, hRel2, hRel3,
-    h1.1, h1.2, h2.1, h2.2, h3.1, h3.2.1, h3.2.2, h4.1, h4.2, ⟨⟨locs5, mem5, h5.1⟩, h5.2⟩⟩,
-    hLift1, hLift2, hLift3, hLift4, hLift5⟩
+    h1.1, h1.2, h2.1, h2.2, h3.1, h3.2.1, h3.2.2, ⟨bs4, b2', loc4', tr4, hRd4, hLu4, hMiri4, hRel4'⟩⟩,
+    hLift1, hLift2, hLift3,
+    ⟨sRd, bs4, b2', loc4', tr4, hRd4, hLu4, hTerm4, hRdBor4, hRdLoc4, hMiri4, by rw [hRdProt4]; exact hRel4'⟩,
+    ⟨sWr, locs5, mem5, b3', loc5', tr5, hWr5T, hLu5, hTerm5, hWrMem5, hWrLoc5, hMiri5, hRel5'⟩⟩
 
 /-- End-to-end `MaybeUninit<u32>` (`[0x42, U, U, U]`) partial-init witness (`wBody` global `109`,
 local `4` / layout `9`), linked via `RelGlobalAlloc` to unmodified `Miri.Memory.Allocation`
@@ -8055,7 +8339,7 @@ theorem w_maybeuninit_partial_init_union :
       LMUintTy.ptrLayout, LMUintTy.ptrTyId, LMUintTy.miriLayout, scalarLayoutData,
       translateSizeBytes, show translateAlignBytes 1 = ⟨0⟩ by decide,
       bind, Bind.bind, EStateM.bind, pure, Pure.pure, EStateM.pure, throw, throwThe,
-      MonadExceptOf.throw, EStateM.throw, Except.bind, Except.pure,
+      MonadExceptOf.throw, 
       show (Miri.ABI.Size.ofBytes 0x1000).bytes = 0x1000 from rfl,
       show Miri.ABI.Size.isAligned (Miri.ABI.Size.ofBytes 0x1000) ⟨0⟩ = .ok true by decide,
       show ((0x1000 : UInt64) == 0) = false from rfl,
@@ -8074,7 +8358,7 @@ theorem w_maybeuninit_partial_init_union :
       LMUintTy.ptrLayout, LMUintTy.ptrTyId, LMUintTy.miriLayout, scalarLayoutData,
       translateSizeBytes, show translateAlignBytes 4 = ⟨2⟩ by decide,
       bind, Bind.bind, EStateM.bind, pure, Pure.pure, EStateM.pure, throw, throwThe,
-      MonadExceptOf.throw, EStateM.throw, Except.bind, Except.pure,
+      MonadExceptOf.throw, 
       show (Miri.ABI.Size.ofBytes 0x1000).bytes = 0x1000 from rfl,
       show Miri.ABI.Size.isAligned (Miri.ABI.Size.ofBytes 0x1000) ⟨2⟩ = .ok true by decide,
       show ((0x1000 : UInt64) == 0) = false from rfl,
@@ -8275,7 +8559,7 @@ theorem w_divergences :
       Miri.Memory.Pointer.withOptionalProvenance, Miri.Memory.Scalar.fromPointer, Miri.Memory.Scalar.fromScalarInt,
       Miri.Memory.ScalarInt.size,
       show Miri.ABI.Size.fromBits Miri.ABI.PointerWidth.w64.bits = Miri.ABI.Size.ofBytes 8 from rfl,
-      bne_self_eq_false, beq_self_eq_true, Bool.false_eq_true, ↓reduceIte,
+      bne_self_eq_false, Bool.false_eq_true, ↓reduceIte,
       Miri.Interpreter.IntegerOps.computeSizeInBytes, annealTargetDataLayout, lmIsizeMax64]
     rfl
   obtain ⟨a102', hWr102, _⟩ := (vg_writeRepeatedByte_spec a102 1 0x55 4
@@ -8297,7 +8581,7 @@ theorem w_divergences :
       translateSizeBytes, show translateAlignBytes 4 = { pow2 := 2 } by decide, vgUsizeLayout,
       vg_scalar_fromPointer_toPointer, Miri.Memory.Scalar.fromScalarInt,
       bind, Bind.bind, EStateM.bind, pure, Pure.pure, EStateM.pure, throw, throwThe,
-      MonadExceptOf.throw, EStateM.throw, Except.bind, Except.pure, Except.mapError,
+      MonadExceptOf.throw, Except.bind, Except.pure, Except.mapError,
       Miri.Interpreter.Immediate.toScalar, Miri.Memory.Scalar.toTargetUsize,
       Miri.Memory.Scalar.toUInt8, Miri.Memory.Scalar.toUInt, Miri.Memory.Scalar.toBits,
       Miri.Memory.Scalar.toScalarInt, Miri.Memory.Scalar.tryToScalarInt,
@@ -8308,7 +8592,6 @@ theorem w_divergences :
       show ((Miri.ABI.Size.ofBytes 1).bytes == 0) = false from rfl,
       show (BitVec.ofNat 128 (UInt8.toNat 0x55)).toNat = 0x55 by decide,
       show (BitVec.ofNat 128 (UInt64.toNat 1)).toNat = 1 by decide,
-      show ¬ ((0x55 : Nat) > 255) by decide,
       show ¬ ((1 : Nat) > 18446744073709551615) by decide,
       show IntegerOps.computeSizeInBytes (Miri.ABI.Size.ofBytes (UInt64.ofNat 4)) (UInt64.ofNat 1) lmIsizeMax64 =
         some (Miri.ABI.Size.ofBytes (UInt64.ofNat 4)) by decide,
@@ -8342,7 +8625,7 @@ private theorem nat_blt_iff (a b : Nat) : Nat.blt a b = true ↔ a < b := by
 private theorem seq_length_eq {α : Type} (xs : List α) : Trusted.Sequence.length xs = xs.length := by
   induction xs with
   | nil => rfl
-  | cons _ _ ih => simp [Trusted.Sequence.length, ih]
+  | cons _ _ ih => simp [Trusted.Sequence.length]
 
 private theorem seq_get?_eq {α : Type} (xs : List α) (i : Nat) :
     Trusted.Sequence.get? xs i = xs[i]? := by
@@ -8377,7 +8660,7 @@ private theorem seq_set?_of_get?_some {α : Type} (xs : List α) (i : Nat) (old 
 
 private theorem uint8_ofNat_mod (n : Nat) : UInt8.ofNat (n % 256) = UInt8.ofNat n := by
   apply UInt8.toNat_inj.mp
-  simp [UInt8.toNat_ofNat]
+  simp []
 
 def lay (sz al : Nat) (br : BackendRepr) (fs : FieldsShape) (vs : VariantsShape)
     (uninh : Bool := false) (fls : List Nat := []) : TypeLayout :=
@@ -8528,7 +8811,7 @@ def RelGlobalAlloc (ga : CapturedAllocation) (base : UInt64) (aid : Miri.Memory.
   base.toNat ≠ 0 ∧
   base.toNat + ga.bytes.length < 2 ^ 64 ∧
   a.provenanceMap = ProvenanceMap.new ∧
-  (∀ i (hi : i < ga.bytes.length),
+  (∀ i (_hi : i < ga.bytes.length),
     a.initializationMask.get (Miri.ABI.Size.ofBytes (UInt64.ofNat i)) =
       .ok (ga.bytes[i]!.isSome)) ∧
   (∀ i (_hi : i < ga.bytes.length) (b : UInt8),
@@ -8706,7 +8989,7 @@ private theorem abstractBytesEq_refl_opt (bs : List (Option UInt8)) :
   | nil => rfl
   | cons x xs ih =>
     cases x with
-    | none => simp [optByteToAbstract, abstractBytesEq, abstractByteEq, ih]
+    | none => simp [optByteToAbstract, abstractBytesEq, ih]
     | some b => simp [optByteToAbstract, abstractBytesEq, abstractByteEq, ih]
 
 private theorem replicateAbstractByte_eq (n : Nat) (b : UInt8) :
@@ -9053,13 +9336,11 @@ theorem sim_volatile_load_intrinsics_eval
         scalarLayoutData, translateSizeBytes,
         show translateAlignBytes 1 = { pow2 := 0 } by decide,
         show translateAlignBytes 4 = { pow2 := 2 } by decide,
-        Miri.ABI.Align.ONE,
         bind, Bind.bind, EStateM.bind, pure, Pure.pure, EStateM.pure, throw, throwThe,
-        MonadExceptOf.throw, EStateM.throw,
+        MonadExceptOf.throw, 
         Miri.Interpreter.Immediate.toScalar, vg_scalar_fromPointer_toPointer,
-        Except.bind, Except.pure, Except.mapError,
         show (Miri.ABI.Size.ofBytes (st.baseAddr + UInt64.ofNat off)).bytes = st.baseAddr + UInt64.ofNat off from rfl,
-        bne_self_eq_false, beq_self_eq_true, hAddrNz, Bool.false_eq_true, ↓reduceIte,
+        hAddrNz, Bool.false_eq_true, ↓reduceIte,
         vgCheckAlign_eq]
       cases Miri.ABI.Size.isAligned (Miri.ABI.Size.ofBytes (st.baseAddr + UInt64.ofNat off)) _ with
       | error e => dsimp only [EStateM.pure, EStateM.bind]
@@ -9079,7 +9360,7 @@ theorem sim_volatile_load_intrinsics_eval
       rw [vg_size_isAligned_uint, Miri.ABI.Size.ofBytes, hModEq]; simp [hMis]
     refine ⟨?_, by rw [hMiriEvalEq, hMAl]⟩
     unfold evalRawPtrLoadCall
-    simp only [hNull, hPt, hSized, hFull, hInh, hElemLay, hIsize, hNz, Bool.not_false,
+    simp only [hNull, hPt, hSized, hFull, hInh, hElemLay, hIsize, hNz, 
       hTAl, Bool.false_eq_true, ↓reduceIte]
   case cOob =>
     intro hAl hOob
@@ -9089,14 +9370,14 @@ theorem sim_volatile_load_intrinsics_eval
     have hBleF : Nat.ble (Nat.add off u.width) (length ga.bytes) = false := by
       rw [seq_length_eq]; cases hb : Nat.ble (Nat.add off u.width) ga.bytes.length
       · rfl
-      · have := Nat.le_of_ble_eq_true hb; simp only [Nat.add_eq, Nat.mul_eq] at this; omega
+      · have := Nat.le_of_ble_eq_true hb; simp only [Nat.add_eq] at this; omega
     have hRdUb : readRawPtrEndpointBytes s s.frame.locals wBody.localDecls wLayouts ⟨ga.allocId, off⟩ u.width = .ub := by
       unfold readRawPtrEndpointBytes endpointAccessCheck; simp only [hResEp, hBleF]
     obtain ⟨e, hRdM, hEKind⟩ := (vg_readScalar_u8_u32_spec st.alloc initAll u off
       (by rw [hSzA, hLenA]) hProvA hMask (by omega)).1 (by rw [hSzA]; exact hOob)
     refine ⟨?_, ?_⟩
     · unfold evalRawPtrLoadCall
-      simp only [hNull, hPt, hSized, hFull, hInh, hElemLay, hIsize, hEq0, hNz, Bool.not_false,
+      simp only [hNull, hPt, hSized, hFull, hInh, hElemLay, hIsize, hEq0, Bool.not_false,
         hTAl, ↓reduceIte, hIntStep, hRdUb]
     · rw [hMiriEvalEq, hMAl, hRdM]; rcases hEKind with ⟨_, rfl⟩ | ⟨_, _, rfl⟩ <;> exact ⟨_, rfl⟩
   case cUninit =>
@@ -9128,7 +9409,7 @@ theorem sim_volatile_load_intrinsics_eval
       (by rw [hSzA, hLenA]) hProvA hMask (by omega)).2.1 (by rw [hSzA]; exact hIn) hF
     refine ⟨?_, ?_⟩
     · unfold evalRawPtrLoadCall
-      simp only [hNull, hPt, hSized, hFull, hInh, hElemLay, hIsize, hEq0, hNz, Bool.not_false,
+      simp only [hNull, hPt, hSized, hFull, hInh, hElemLay, hIsize, hEq0, Bool.not_false,
         hTAl, ↓reduceIte, hIntStep, hRdOk, hDecUb]
     · rw [hMiriEvalEq, hMAl, hRdM]; exact ⟨_, rfl⟩
   case cOk =>
@@ -9185,11 +9466,11 @@ theorem sim_volatile_load_intrinsics_eval
       | u8 =>
         simp only [LMUintTy.width] at hValLt
         have hlt : Nat.blt (lmLeValue ds) 256 = true := by unfold Nat.blt; rw [Nat.ble_eq]; omega
-        simp [validateValueForTy?, simRigidTy, simLayIdx, scalarModulus, hlt]
+        simp [validateValueForTy?, simRigidTy, simLayIdx]
       | u32 =>
         simp only [LMUintTy.width] at hValLt
         have hlt : Nat.blt (lmLeValue ds) 4294967296 = true := by unfold Nat.blt; rw [Nat.ble_eq]; omega
-        simp [validateValueForTy?, simRigidTy, simLayIdx, scalarModulus, hlt]
+        simp [validateValueForTy?, simRigidTy, simLayIdx]
     let s' : MachineState := {
       frame := ⟨targetBb, 0, s.frame.locals.set destLoc (.init (.scalar ⟨lmLeValue ds, u.width⟩))⟩,
       memory := { s.memory with
@@ -9210,7 +9491,7 @@ theorem sim_volatile_load_intrinsics_eval
     refine ⟨s', st', msc, ds, hDsGa, ?_, hGetLoc', ?_, rfl, rfl,
       ⟨hValLt, vgUintScalarInt_size u _, vgUintScalarInt_data u _ hValLt⟩, hRel⟩
     · unfold evalRawPtrLoadCall
-      simp only [hNull, hPt, hSized, hFull, hInh, hElemLay, hIsize, hEq0, hNz, Bool.not_false,
+      simp only [hNull, hPt, hSized, hFull, hInh, hElemLay, hIsize, hEq0, Bool.not_false,
         hTAl, ↓reduceIte, hIntStep, hRdOk, hDecOk, hWrRet]
     · rw [hMiriEvalEq, hMAl, hRdM]
 
@@ -9396,13 +9677,11 @@ theorem sim_volatile_store_intrinsics_eval
         scalarLayoutData, translateSizeBytes,
         show translateAlignBytes 1 = { pow2 := 0 } by decide,
         show translateAlignBytes 4 = { pow2 := 2 } by decide,
-        Miri.ABI.Align.ONE,
         bind, Bind.bind, EStateM.bind, pure, Pure.pure, EStateM.pure, throw, throwThe,
-        MonadExceptOf.throw, EStateM.throw,
+        MonadExceptOf.throw, 
         Miri.Interpreter.Immediate.toScalar, vg_scalar_fromPointer_toPointer,
-        Except.bind, Except.pure, Except.mapError,
         show (Miri.ABI.Size.ofBytes (st.baseAddr + UInt64.ofNat off)).bytes = st.baseAddr + UInt64.ofNat off from rfl,
-        bne_self_eq_false, beq_self_eq_true, hAddrNz, Bool.false_eq_true, ↓reduceIte,
+        hAddrNz, Bool.false_eq_true, ↓reduceIte,
         vgCheckAlign_eq]
       cases Miri.ABI.Size.isAligned (Miri.ABI.Size.ofBytes (st.baseAddr + UInt64.ofNat off)) _ with
       | error e => dsimp only [EStateM.pure, EStateM.bind]
@@ -9423,7 +9702,7 @@ theorem sim_volatile_store_intrinsics_eval
       rw [vg_size_isAligned_uint, Miri.ABI.Size.ofBytes, hModEq]; simp [hMis]
     refine ⟨?_, by rw [hMiriEvalEq, hMAl]⟩
     unfold evalRawPtrStoreCall
-    simp only [hNull, hPt, hSized, hFull, hInh, hElemLay, hIsize, hNz, Bool.not_false,
+    simp only [hNull, hPt, hSized, hFull, hInh, hElemLay, hIsize, hNz, 
       hEncTrusted, hTAl, Bool.false_eq_true, ↓reduceIte]
   case cRO =>
     intro hAl hRO
@@ -9437,10 +9716,10 @@ theorem sim_volatile_store_intrinsics_eval
       simp only [hResEp, seq_length_eq, List.length_map, lmLeBytes_length]
       cases Nat.ble (Nat.add off u.width) ga.bytes.length with
       | false => rfl
-      | true => simp [hRO, hEq0, hNz, show Nat.ble 0 off = true from rfl]
+      | true => simp [hRO, hEq0, show Nat.ble 0 off = true from rfl]
     refine ⟨?_, by rw [hMiriEvalEq, hMAl, hWrSpec.1 hARo]; rfl⟩
     unfold evalRawPtrStoreCall
-    simp only [hNull, hPt, hSized, hFull, hInh, hElemLay, hIsize, hEq0, hNz, Bool.not_false,
+    simp only [hNull, hPt, hSized, hFull, hInh, hElemLay, hIsize, hEq0, Bool.not_false,
       hEncTrusted, hTAl, ↓reduceIte, hIntStep, hWrUb]
   case cOob =>
     intro hAl hMut hOob
@@ -9451,7 +9730,7 @@ theorem sim_volatile_store_intrinsics_eval
     have hBleF : Nat.ble (Nat.add off u.width) ga.bytes.length = false := by
       cases hb : Nat.ble (Nat.add off u.width) ga.bytes.length
       · rfl
-      · have := Nat.le_of_ble_eq_true hb; simp only [Nat.add_eq, Nat.mul_eq] at this; omega
+      · have := Nat.le_of_ble_eq_true hb; simp only [Nat.add_eq] at this; omega
     have hWrUb : writeRawPtrEndpointBytes s s.frame.locals wBody.localDecls wLayouts ⟨ga.allocId, off⟩
         ((lmLeBytes v u.width).map (fun b => AbstractByte.init b none)) = .ub := by
       unfold writeRawPtrEndpointBytes endpointAccessCheck
@@ -9459,7 +9738,7 @@ theorem sim_volatile_store_intrinsics_eval
     obtain ⟨r', s', hWrM⟩ := hWrSpec.2.1 hAMut (by rw [hSzA]; exact hOob)
     refine ⟨?_, by rw [hMiriEvalEq, hMAl, hWrM]; rfl⟩
     unfold evalRawPtrStoreCall
-    simp only [hNull, hPt, hSized, hFull, hInh, hElemLay, hIsize, hEq0, hNz, Bool.not_false,
+    simp only [hNull, hPt, hSized, hFull, hInh, hElemLay, hIsize, hEq0, Bool.not_false,
       hEncTrusted, hTAl, ↓reduceIte, hIntStep, hWrUb]
   case cOk =>
     intro hAl hMut hIn
@@ -9489,7 +9768,7 @@ theorem sim_volatile_store_intrinsics_eval
       have hWin : Nat.ble 0 off = true := rfl
       unfold writeRawPtrEndpointBytes endpointAccessCheck rawPtrEndpointWritable
         endpointBorrowsAfterWrite readRootAbstractBytes commitRootAbstractBytes
-      simp only [hResEp, seq_length_eq, List.length_map, lmLeBytes_length, hBleT, hEq0, hNz, hWin,
+      simp only [hResEp, seq_length_eq, List.length_map, lmLeBytes_length, hBleT, hEq0, hWin,
         Bool.true_and, show layoutPointerBytes wLayouts = 8 from rfl,
         hMut, globalAllocSlice_no_relocs ga hRel0, hWrAt, List.length_map, hNewLen, Nat.beq_refl,
         abstractBytesToGlobalOptBytes_map_opt, buildGlobalRelocsAux_map_opt]
@@ -9527,7 +9806,7 @@ theorem sim_volatile_store_intrinsics_eval
         hBaseNz (by rw [hNewLen]; exact hBaseFit) hProv' (by rw [hSz']; exact hMask') hRaw' hAidEq
     refine ⟨s', ga', st', ?_, hLuGs, rfl, by rw [hMiriEvalEq, hMAl, hWrM], rfl, hRel'⟩
     unfold evalRawPtrStoreCall
-    simp only [hNull, hPt, hSized, hFull, hInh, hElemLay, hIsize, hEq0, hNz, Bool.not_false,
+    simp only [hNull, hPt, hSized, hFull, hInh, hElemLay, hIsize, hEq0, Bool.not_false,
       hEncTrusted, hTAl, ↓reduceIte, hIntStep, hCommit, hWrRet]
 
 theorem sim_volatile_set_memory_intrinsics_eval
@@ -9683,17 +9962,12 @@ theorem sim_volatile_set_memory_intrinsics_eval
         LMUintTy.ptrLayout, LMUintTy.ptrTyId, LMUintTy.miriLayout, LMUintTy.width, scalarLayoutData,
         translateSizeBytes, translateAlignBytes, vgUsizeLayout,
         bind, Bind.bind, EStateM.bind, pure, Pure.pure, EStateM.pure, throw, throwThe,
-        MonadExceptOf.throw, EStateM.throw, Except.bind, Except.pure, Except.mapError,
+        MonadExceptOf.throw, Except.bind, Except.pure, Except.mapError,
         show Miri.ABI.Size.fromBits Miri.ABI.PointerWidth.w64.bits = Miri.ABI.Size.ofBytes 8 from rfl,
         show ((Miri.ABI.Size.ofBytes 8).bytes == 0) = false from rfl,
         show ((Miri.ABI.Size.ofBytes 1).bytes == 0) = false from rfl,
         show (Miri.ABI.Size.ofBytes (st.baseAddr + UInt64.ofNat off)).bytes = st.baseAddr + UInt64.ofNat off from rfl,
-        show ((BitVec.ofNat 128 byte.toNat).toNat > 255) ↔ False by
-          have hb : byte.toNat < 256 := byte.toFin.isLt
-          have h128 : (BitVec.ofNat 128 byte.toNat).toNat = byte.toNat := by
-            rw [BitVec.toNat_ofNat]; exact Nat.mod_eq_of_lt (by omega)
-          simp only [h128, iff_false]; omega,
-        bne_self_eq_false, beq_self_eq_true,
+        bne_self_eq_false, 
         Miri.Interpreter.Immediate.toScalar, Miri.Memory.Scalar.toPointer,
         Miri.Memory.Scalar.toBitsOrPtrInternal, Miri.Memory.Pointer.withOptionalProvenance,
         Miri.Memory.Scalar.fromPointer, Miri.Memory.Scalar.fromScalarInt,
@@ -9723,7 +9997,7 @@ theorem sim_volatile_set_memory_intrinsics_eval
     have hBleF : Nat.ble (Nat.mul count.toNat u.width) (2 ^ 63 - 1) = false := by
       cases hb : Nat.ble (Nat.mul count.toNat u.width) (2 ^ 63 - 1)
       · rfl
-      · have := Nat.le_of_ble_eq_true hb; simp only [Nat.add_eq, Nat.mul_eq] at this; omega
+      · have := Nat.le_of_ble_eq_true hb; simp only [Nat.mul_eq] at this; omega
     have hCompNone : IntegerOps.computeSizeInBytes (Miri.ABI.Size.ofBytes (UInt64.ofNat u.width)) count lmIsizeMax64 = none := by
       rw [← (isizeMax_overflow_iff_miri_64 (Miri.ABI.Size.ofBytes (UInt64.ofNat u.width)) count).2]
       have hw : (Miri.ABI.Size.ofBytes (UInt64.ofNat u.width)).bytes.toNat = u.width := by cases u <;> rfl
@@ -9828,7 +10102,7 @@ theorem sim_volatile_set_memory_intrinsics_eval
     have hBleF : Nat.ble (Nat.add off (count.toNat * u.width)) ga.bytes.length = false := by
       cases hb : Nat.ble (Nat.add off (count.toNat * u.width)) ga.bytes.length
       · rfl
-      · have := Nat.le_of_ble_eq_true hb; simp only [Nat.add_eq, Nat.mul_eq] at this; omega
+      · have := Nat.le_of_ble_eq_true hb; simp only [Nat.add_eq] at this; omega
     have hWrUb : writeRawPtrEndpointBytes s s.frame.locals wBody.localDecls wLayouts ⟨ga.allocId, off⟩
         (replicateAbstractByte (count.toNat * u.width) (.init (UInt8.ofNat byte.toNat) none)) = .ub := by
       rw [UInt8.ofNat_toNat, replicateAbstractByte_eq]
@@ -10127,42 +10401,42 @@ theorem sim_volatile_copy_copyWith
     cases u <;> (
       dsimp only [LMUintTy.miriAlign, LMUintTy.width] at hAlS hAlD
       simp only [IntrinsicHooks.memory, volatileGlobalIntrinsicHooks, vgPtrOp, vgUsizeOp,
-        vgPtrSizedScalarInt, vgCheckAlign_eq,
-        LMUintTy.ptrLayout, LMUintTy.ptrTyId, LMUintTy.miriLayout, LMUintTy.miriAlign, LMUintTy.width,
+        vgPtrSizedScalarInt, 
+        LMUintTy.ptrLayout, LMUintTy.ptrTyId, LMUintTy.miriLayout, LMUintTy.width,
         scalarLayoutData, translateSizeBytes,
         show translateAlignBytes 1 = { pow2 := 0 } by decide,
         show translateAlignBytes 4 = { pow2 := 2 } by decide,
-        Miri.ABI.Align.ONE, vgUsizeLayout,
+        vgUsizeLayout,
         bind, Bind.bind, EStateM.bind, pure, Pure.pure, EStateM.pure, throw, throwThe,
-        MonadExceptOf.throw, EStateM.throw, Except.bind, Except.pure, Except.mapError,
+        MonadExceptOf.throw, Except.bind, Except.pure, Except.mapError,
         show Miri.ABI.Size.fromBits Miri.ABI.PointerWidth.w64.bits = Miri.ABI.Size.ofBytes 8 from rfl,
         show ((Miri.ABI.Size.ofBytes 8).bytes == 0) = false from rfl,
-        bne_self_eq_false, beq_self_eq_true, Bool.false_eq_true, ↓reduceIte,
+        bne_self_eq_false, Bool.false_eq_true, ↓reduceIte,
         Miri.Interpreter.Immediate.toScalar, Miri.Memory.Scalar.toTargetUsize, Miri.Memory.Scalar.toUInt,
         Miri.Memory.Scalar.toBits, Miri.Memory.Scalar.toScalarInt, Miri.Memory.Scalar.tryToScalarInt,
         Miri.Memory.ScalarInt.toBits, Miri.Memory.ScalarInt.ofUInt64, Miri.Memory.ScalarInt.size,
-        vg_scalar_fromPointer_toPointer, Miri.Memory.Scalar.fromScalarInt,
+        Miri.Memory.Scalar.fromScalarInt,
         show annealTargetDataLayout.pointerWidth = Miri.ABI.PointerWidth.w64 from rfl,
         hCntLt128, hCntRound]
       cases IntegerOps.computeSizeInBytes _ count lmIsizeMax64 with
       | none => dsimp only [EStateM.bind, EStateM.pure, EStateM.throw]
       | some sz =>
-        simp only [EStateM.bind, EStateM.pure, EStateM.throw, Except.mapError,
+        simp only [EStateM.bind, EStateM.pure, 
           vg_scalar_fromPointer_toPointer, vgCheckAlign_eq, hAlS]
         cases bS with
-        | false => simp only [EStateM.bind, EStateM.pure, EStateM.throw, ↓reduceIte]
+        | false => simp only [↓reduceIte]
         | true =>
-          simp only [EStateM.bind, EStateM.pure, EStateM.throw, hAlD, Bool.true_eq_false, ↓reduceIte]
+          simp only [hAlD, Bool.true_eq_false, ↓reduceIte]
           cases bD with
-          | false => simp only [EStateM.bind, EStateM.pure, EStateM.throw, ↓reduceIte]
+          | false => simp only [↓reduceIte]
           | true =>
-            simp only [EStateM.bind, EStateM.pure, EStateM.throw, Bool.true_eq_false, ↓reduceIte]
+            simp only [Bool.true_eq_false, ↓reduceIte]
             obtain ⟨bZ, hBZ⟩ : ∃ b, (sz.bytes == 0) = b := ⟨_, rfl⟩
             rw [hBZ]
             cases bZ with
-            | true => simp only [EStateM.bind, EStateM.pure, EStateM.throw, ↓reduceIte]
+            | true => simp only [↓reduceIte]
             | false =>
-              simp only [EStateM.bind, EStateM.pure, EStateM.throw, Bool.false_eq_true, ↓reduceIte]
+              simp only [Bool.false_eq_true, ↓reduceIte]
               rw [hResolveSrc, hResolveDst])
   obtain ⟨slot, hGetSlot, hSlotNe⟩ := hDestSlot
   obtain ⟨hSetLoc, _⟩ := seq_set?_of_get?_some s.frame.locals destLoc slot (.init .unit) hGetSlot
@@ -10207,7 +10481,7 @@ theorem sim_volatile_copy_copyWith
     have hBleF : Nat.ble (Nat.mul count.toNat u.width) (2 ^ 63 - 1) = false := by
       cases hb : Nat.ble (Nat.mul count.toNat u.width) (2 ^ 63 - 1)
       · rfl
-      · have := Nat.le_of_ble_eq_true hb; simp only [Nat.add_eq, Nat.mul_eq] at this; omega
+      · have := Nat.le_of_ble_eq_true hb; simp only [Nat.mul_eq] at this; omega
     have hCompNone : IntegerOps.computeSizeInBytes (Miri.ABI.Size.ofBytes (UInt64.ofNat u.width)) count lmIsizeMax64 = none := by
       rw [← (isizeMax_overflow_iff_miri_64 (Miri.ABI.Size.ofBytes (UInt64.ofNat u.width)) count).2]
       have hw : (Miri.ABI.Size.ofBytes (UInt64.ofNat u.width)).bytes.toNat = u.width := by cases u <;> rfl
@@ -10336,12 +10610,12 @@ theorem sim_volatile_copy_copyWith
       · have hF : Nat.ble (Nat.add srcOff (count.toNat * u.width)) ga.bytes.length = false := by
           cases hb : Nat.ble (Nat.add srcOff (count.toNat * u.width)) ga.bytes.length
           · rfl
-          · have := Nat.le_of_ble_eq_true hb; simp only [Nat.add_eq, Nat.mul_eq] at this; omega
+          · have := Nat.le_of_ble_eq_true hb; simp only [Nat.add_eq] at this; omega
         rw [hF]
       · have hF : Nat.ble (Nat.add dstOff (count.toNat * u.width)) ga.bytes.length = false := by
           cases hb : Nat.ble (Nat.add dstOff (count.toNat * u.width)) ga.bytes.length
           · rfl
-          · have := Nat.le_of_ble_eq_true hb; simp only [Nat.add_eq, Nat.mul_eq] at this; omega
+          · have := Nat.le_of_ble_eq_true hb; simp only [Nat.add_eq] at this; omega
         cases Nat.ble (Nat.add srcOff (count.toNat * u.width)) ga.bytes.length
         · rfl
         · rw [hF]
@@ -10388,11 +10662,11 @@ theorem sim_volatile_copy_copyWith
       have h1 : Nat.ble (Nat.add dstOff (count.toNat * u.width)) srcOff = false := by
         cases hb : Nat.ble (Nat.add dstOff (count.toNat * u.width)) srcOff
         · rfl
-        · have := Nat.le_of_ble_eq_true hb; simp only [Nat.add_eq, Nat.mul_eq] at this; omega
+        · have := Nat.le_of_ble_eq_true hb; simp only [Nat.add_eq] at this; omega
       have h2 : Nat.ble (Nat.add srcOff (count.toNat * u.width)) dstOff = false := by
         cases hb : Nat.ble (Nat.add srcOff (count.toNat * u.width)) dstOff
         · rfl
-        · have := Nat.le_of_ble_eq_true hb; simp only [Nat.add_eq, Nat.mul_eq] at this; omega
+        · have := Nat.le_of_ble_eq_true hb; simp only [Nat.add_eq] at this; omega
       rw [h1, h2]; rfl
     obtain ⟨a', hCopyM⟩ := (vg_copy_spec st.alloc srcOff dstOff (count.toNat * u.width) true
       (by rw [hSzA, hLenA]) hProvA hMask hTotPos (by omega) (by omega)).2.2.1
@@ -10774,21 +11048,14 @@ theorem sim_volatile_set_memory_isize_overflow_32
     cases u <;> (
       dsimp only [LMUintTy.width] at hCompNone
       simp only [volatileGlobalIntrinsicHooks, vgPtrOp, vgU8Op, vgUsizeOp, vgPtrSizedScalarInt,
-        LMUintTy.ptrLayout, LMUintTy.ptrTyId, LMUintTy.miriLayout, LMUintTy.width, scalarLayoutData,
+        LMUintTy.ptrLayout, LMUintTy.ptrTyId, LMUintTy.miriLayout, scalarLayoutData,
         translateSizeBytes, translateAlignBytes, vgUsizeLayout,
         bind, Bind.bind, EStateM.bind, pure, Pure.pure, EStateM.pure, throw, throwThe,
         MonadExceptOf.throw, EStateM.throw, Except.bind, Except.pure, Except.mapError,
         show Miri.ABI.Size.fromBits Miri.ABI.PointerWidth.w32.bits = Miri.ABI.Size.ofBytes 4 from rfl,
         show ((Miri.ABI.Size.ofBytes 4).bytes == 0) = false from rfl,
         show ((Miri.ABI.Size.ofBytes 1).bytes == 0) = false from rfl,
-        show ((BitVec.ofNat 128 byte.toNat).toNat > 255) ↔ False by
-          have hb : byte.toNat < 256 := byte.toFin.isLt
-          have h128 : (BitVec.ofNat 128 byte.toNat).toNat = byte.toNat := by
-            rw [BitVec.toNat_ofNat]; exact Nat.mod_eq_of_lt (by omega)
-          simp only [h128, iff_false]; omega,
-        show ((BitVec.ofNat 128 (UInt32.ofNat (st.baseAddr + UInt64.ofNat off).toNat).toNat).toNat > 18446744073709551615) ↔ False by
-          simp only [iff_false]; omega,
-        bne_self_eq_false, beq_self_eq_true,
+        bne_self_eq_false, 
         Miri.Interpreter.Immediate.toScalar, Miri.Memory.Scalar.toPointer,
         Miri.Memory.Scalar.toBitsOrPtrInternal, Miri.Memory.Pointer.withOptionalProvenance,
         Miri.Memory.Scalar.fromPointer, Miri.Memory.Scalar.fromScalarInt,
@@ -10943,12 +11210,11 @@ theorem sim_unaligned_load_copyWith
       simp only [unalignedCopyHooks, ucCheckAlign, vgUsizeOp, vgPtrSizedScalarInt,
         LMUintTy.miriLayout, LMUintTy.width, scalarLayoutData,
         translateSizeBytes, show translateAlignBytes 1 = { pow2 := 0 } by decide,
-        Miri.ABI.Align.ONE, vg_scalar_fromPointer_toPointer, vgUsizeLayout,
-        bind, Bind.bind, EStateM.bind, pure, Pure.pure, EStateM.pure, throw, throwThe,
-        MonadExceptOf.throw, EStateM.throw, Except.bind, Except.pure, Except.mapError,
+        vg_scalar_fromPointer_toPointer, vgUsizeLayout,
+        bind, Bind.bind, EStateM.bind, pure, Pure.pure, EStateM.pure, 
+        Except.bind, Except.pure, Except.mapError,
         show Miri.ABI.Size.fromBits Miri.ABI.PointerWidth.w64.bits = Miri.ABI.Size.ofBytes 8 from rfl,
         show ((Miri.ABI.Size.ofBytes 8).bytes == 0) = false from rfl,
-        show (Miri.ABI.Align.mk 0) = (⟨0⟩ : Miri.ABI.Align) from rfl,
         bne_self_eq_false, beq_self_eq_true, Bool.and_self,
         Miri.Interpreter.Immediate.toScalar, Miri.Memory.Scalar.fromScalarInt,
         Miri.Memory.Scalar.toTargetUsize, Miri.Memory.Scalar.toUInt,
@@ -10985,7 +11251,7 @@ theorem sim_unaligned_load_copyWith
     subst hEqE
     refine ⟨?_, ?_⟩
     · unfold evalRawPtrLoadCall
-      simp only [hNull, hPt, hSized, hFull, hInh, hElemLay, hIsize, hEq0, hNz, Bool.not_false,
+      simp only [hNull, hPt, hSized, hFull, hInh, hElemLay, hIsize, hEq0, Bool.not_false,
         hCheckAl1, hIntStep, hRdUb]
     · rw [hMiriCopyEq, hCopyErr]; rfl
   case cUninit =>
@@ -11014,7 +11280,7 @@ theorem sim_unaligned_load_copyWith
       (by rw [hSz', hTmpSz]; omega) rfl
     refine ⟨?_, { st with tmp := tmp' }, by rw [hMiriCopyEq, hCopyOk], bad, hRdErr⟩
     unfold evalRawPtrLoadCall
-    simp only [hNull, hPt, hSized, hFull, hInh, hElemLay, hIsize, hEq0, hNz, Bool.not_false,
+    simp only [hNull, hPt, hSized, hFull, hInh, hElemLay, hIsize, hEq0, Bool.not_false,
       hCheckAl1, hIntStep, hRdOk, hDecUb]
   case cInit =>
     intro hIn hT
@@ -11076,11 +11342,11 @@ theorem sim_unaligned_load_copyWith
       | u8 =>
         simp only [LMUintTy.width] at hValLt
         have hlt : Nat.blt (lmLeValue ds) 256 = true := by unfold Nat.blt; rw [Nat.ble_eq]; omega
-        simp [validateValueForTy?, simRigidTy, simLayIdx, scalarModulus, hlt]
+        simp [validateValueForTy?, simRigidTy, simLayIdx]
       | u32 =>
         simp only [LMUintTy.width] at hValLt
         have hlt : Nat.blt (lmLeValue ds) 4294967296 = true := by unfold Nat.blt; rw [Nat.ble_eq]; omega
-        simp [validateValueForTy?, simRigidTy, simLayIdx, scalarModulus, hlt]
+        simp [validateValueForTy?, simRigidTy, simLayIdx]
     let s' : MachineState := {
       frame := ⟨targetBb, 0, s.frame.locals.set destLoc (.init (.scalar ⟨lmLeValue ds, u.width⟩))⟩,
       memory := { s.memory with
@@ -11100,7 +11366,7 @@ theorem sim_unaligned_load_copyWith
     refine ⟨s', { st with tmp := tmp' }, msc, ds, hDsGa, ?_, hGetLoc', by rw [hMiriCopyEq, hCopyOk],
       hRdM, ⟨hValLt, vgUintScalarInt_size u _, vgUintScalarInt_data u _ hValLt⟩, hRel⟩
     unfold evalRawPtrLoadCall
-    simp only [hNull, hPt, hSized, hFull, hInh, hElemLay, hIsize, hEq0, hNz, Bool.not_false,
+    simp only [hNull, hPt, hSized, hFull, hInh, hElemLay, hIsize, hEq0, Bool.not_false,
       hCheckAl1, hIntStep, hRdOk, hDecOk, hWrRet]
 
 /-- **Universal Step Simulation 6 (Unaligned Store: `write_unaligned` / `unaligned_volatile_store`)**:
@@ -11288,13 +11554,12 @@ theorem sim_unaligned_store_copyWith
       simp only [unalignedCopyHooks, ucCheckAlign, vgUsizeOp, vgPtrSizedScalarInt,
         LMUintTy.miriLayout, LMUintTy.width, scalarLayoutData,
         translateSizeBytes, show translateAlignBytes 1 = { pow2 := 0 } by decide,
-        Miri.ABI.Align.ONE, vg_scalar_fromPointer_toPointer, vgUsizeLayout,
-        bind, Bind.bind, EStateM.bind, pure, Pure.pure, EStateM.pure, throw, throwThe,
-        MonadExceptOf.throw, EStateM.throw, Except.bind, Except.pure, Except.mapError,
+        vg_scalar_fromPointer_toPointer, vgUsizeLayout,
+        bind, Bind.bind, EStateM.bind, pure, Pure.pure, EStateM.pure, 
+        Except.bind, Except.pure, Except.mapError,
         show Miri.ABI.Size.fromBits Miri.ABI.PointerWidth.w64.bits = Miri.ABI.Size.ofBytes 8 from rfl,
         show ((Miri.ABI.Size.ofBytes 8).bytes == 0) = false from rfl,
-        show (Miri.ABI.Align.mk 0) = (⟨0⟩ : Miri.ABI.Align) from rfl,
-        bne_self_eq_false, beq_self_eq_true, Bool.and_self, Bool.false_and,
+        bne_self_eq_false, beq_self_eq_true, Bool.and_self, 
         Miri.Interpreter.Immediate.toScalar, Miri.Memory.Scalar.fromScalarInt,
         Miri.Memory.Scalar.toTargetUsize, Miri.Memory.Scalar.toUInt,
         Miri.Memory.Scalar.toBits, Miri.Memory.Scalar.toScalarInt, Miri.Memory.Scalar.tryToScalarInt,
@@ -11333,7 +11598,7 @@ theorem sim_unaligned_store_copyWith
     subst hEqE
     refine ⟨?_, ?_⟩
     · unfold evalRawPtrStoreCall
-      simp only [hNull, hPt, hSized, hFull, hInh, hElemLay, hIsize, hEq0, hNz, Bool.not_false,
+      simp only [hNull, hPt, hSized, hFull, hInh, hElemLay, hIsize, hEq0, Bool.not_false,
         hEncTrusted, hCheckAl1, hIntStep, hWrUb]
     · rw [hMiriCopyEq, hCopyErr]; rfl
   case cRO =>
@@ -11347,7 +11612,7 @@ theorem sim_unaligned_store_copyWith
     obtain ⟨d', hCopyErr⟩ := hSpec.2.1 (by rw [hTmpSz]; omega) (by rw [hSzA]; exact hIn) (hRel.mut_iff.2 hRO)
     refine ⟨?_, ?_⟩
     · unfold evalRawPtrStoreCall
-      simp only [hNull, hPt, hSized, hFull, hInh, hElemLay, hIsize, hEq0, hNz, Bool.not_false,
+      simp only [hNull, hPt, hSized, hFull, hInh, hElemLay, hIsize, hEq0, Bool.not_false,
         hEncTrusted, hCheckAl1, hIntStep, hWrUb]
     · rw [hMiriCopyEq, hCopyErr]; rfl
   case cOk =>
@@ -11419,7 +11684,7 @@ theorem sim_unaligned_store_copyWith
         hBaseNz (by rw [hNewLen]; exact hBaseFit) hProv' (by rw [hSz']; exact hMask') hRaw' hAidEq
     refine ⟨s', ga', st', ?_, hLuGs, rfl, by rw [hMiriCopyEq, hCopyOk], hRel'⟩
     unfold evalRawPtrStoreCall
-    simp only [hNull, hPt, hSized, hFull, hInh, hElemLay, hIsize, hEq0, hNz, Bool.not_false,
+    simp only [hNull, hPt, hSized, hFull, hInh, hElemLay, hIsize, hEq0, Bool.not_false,
       hEncTrusted, hCheckAl1, hIntStep, hCommit, hWrRet]
 
 /-- Explicit per-node relation linking a Trusted `V08` `BorrowEntry` + `activeProtectors` to
@@ -11472,10 +11737,152 @@ private theorem hasProtectedTreeWriteConflict_of_mem_frozen
    `RelBorrowNode bProt ... locProt true`), Trusted `writeRawPtrEndpointBytes = .ub`, Miri's writer node
    `locB` succeeds locally, AND Miri's protected sibling `locProt` faults at
    `annealRelatednessToMiri (treeBorrowWriterRelatedness ...)` (`= .ForeignAccess`);
-4. Frozen local read (SUCCESS): Trusted `readRawPtrEndpointBytes = .ok (borrows', slice)` ∧
-   Miri `performAccess loc .Read .LocalAccess isProt = .Success loc' tr` preserving `RelBorrowNode`;
-5. Unique local write in a single-borrow unprotected table (SUCCESS): Trusted `writeRawPtrEndpointBytes = .ok (locals', mem')` ∧
-   Miri `performAccess loc .Write .LocalAccess isProt = .Success loc' tr` preserving `RelBorrowNode`! -/
+4. Frozen local read (SUCCESS): Trusted `readRawPtrEndpointBytes = .ok (borrows', slice)` with
+   post-state `lookupBorrow borrows' tag = .some b'` ∧ Miri `performAccess loc .Read .LocalAccess isProt = .Success loc' tr`
+   preserving `RelBorrowNode b' s.memory.activeProtectors loc' isProt`;
+5. Unique local write in a single-borrow unprotected table (SUCCESS): Trusted `writeRawPtrEndpointBytes = .ok (locals', mem')`
+   with post-state `lookupBorrow mem'.borrows tag = .some b'` ∧ Miri `performAccess loc .Write .LocalAccess isProt = .Success loc' tr`
+   preserving `RelBorrowNode b' mem'.activeProtectors loc' isProt`! -/
+private theorem resolveLiveMemEndpoint_borrow_lookup
+    (s : MachineState) (locals : List LocalSlot) (bodyLocalDecls : List LocalDecl) (bodyLayouts : LayoutTable)
+    (tag off : Nat) (ep : ResolvedMemEndpoint) (b : BorrowEntry)
+    (hRes : resolveLiveMemEndpoint s locals bodyLocalDecls bodyLayouts ⟨tag, off⟩ = .ok ep)
+    (hBor : ep.borrow? = .some (tag, b)) :
+    lookupBorrow s.memory.borrows tag = .some b ∧ b.tag = tag := by
+  have hLuTag : ∀ bs, lookupBorrow bs tag = .some b → b.tag = tag := by
+    intro bs
+    induction bs with
+    | nil => intro h; cases h
+    | cons e rest ih =>
+      unfold lookupBorrow
+      cases hEq : Nat.beq e.tag tag with
+      | true =>
+        intro h; injection h with hE; subst hE
+        exact Nat.eq_of_beq_eq_true hEq
+      | false => exact ih
+  unfold resolveLiveMemEndpoint at hRes
+  simp only [ProvenancePtr.tag] at hRes
+  cases hLu : lookupBorrow s.memory.borrows tag with
+  | none =>
+    rw [hLu] at hRes; dsimp only at hRes
+    cases hG : lookupGlobalAlloc s.memory.globals tag with
+    | none => rw [hG] at hRes; cases hRes
+    | some gAlloc =>
+      rw [hG] at hRes; dsimp only at hRes
+      injection hRes with hEp; subst hEp; cases hBor
+  | some entry =>
+    rw [hLu] at hRes; dsimp only at hRes
+    cases hDead : entry.allocDead with
+    | true => rw [hDead] at hRes; cases hRes
+    | false =>
+      rw [hDead] at hRes; dsimp only at hRes
+      cases hSlot : readFrameLocalSlot locals s.memory.callStack s.memory.callerLocals entry.targetFrameDepth entry.targetLocal with
+      | none => rw [hSlot] at hRes; cases hRes
+      | some slot =>
+        rw [hSlot] at hRes
+        cases slot with
+        | dead => cases hRes
+        | _ =>
+          dsimp only at hRes
+          cases hOff : borrowPlaceByteOffset? locals s.memory.callerLocals bodyLocalDecls bodyLayouts entry s.memory.callStack with
+          | none => rw [hOff] at hRes; cases hRes
+          | some placeOff =>
+            rw [hOff] at hRes; dsimp only at hRes
+            split at hRes
+            · cases hRes
+            · injection hRes with hEp; subst hEp
+              change some (tag, entry) = some (tag, b) at hBor
+              injection hBor with hPair
+              have hEB : entry = b := congrArg Prod.snd hPair
+              subst hEB
+              exact ⟨rfl, hLuTag _ hLu⟩
+
+private theorem lookupBorrow_freezeTreeBorrowsOnReadAtProj_frozen
+    (allBorrows borrows : List BorrowEntry) (targetLocal : Local) (readerTag : Option Nat)
+    (readProj : List ProjectionElem) (readRangeOff readRangeLen : Nat) (activeProtectors : List Nat)
+    (targetFrameDepth tag : Nat) (b : BorrowEntry)
+    (hLu : lookupBorrow borrows tag = .some b) (hPerm : b.perm = .frozen) :
+    lookupBorrow (freezeTreeBorrowsOnReadAtProj allBorrows borrows targetLocal readerTag
+      readProj readRangeOff readRangeLen activeProtectors targetFrameDepth) tag = .some b := by
+  have hTagEq : ∀ e : BorrowEntry,
+      (updateBorrowPermOnReadAtProj allBorrows e targetLocal readerTag readProj readRangeOff readRangeLen
+        activeProtectors targetFrameDepth).tag = e.tag := by
+    intro e
+    unfold updateBorrowPermOnReadAtProj
+    split
+    · rfl
+    · split
+      · rfl
+      · dsimp only; split
+        · rfl
+        · exact (applyTreeBorrowTransition_fields e _).1
+  have hFrozenEq : updateBorrowPermOnReadAtProj allBorrows b targetLocal readerTag readProj
+      readRangeOff readRangeLen activeProtectors targetFrameDepth = b := by
+    unfold updateBorrowPermOnReadAtProj
+    split
+    · rfl
+    · split
+      · rfl
+      · dsimp only; split
+        · rfl
+        · cases b; dsimp only at hPerm; subst hPerm
+          cases isBorrowProtected activeProtectors _ <;> rfl
+  induction borrows with
+  | nil => cases hLu
+  | cons e rest ih =>
+    unfold freezeTreeBorrowsOnReadAtProj lookupBorrow
+    unfold lookupBorrow at hLu
+    rw [hTagEq e]
+    cases hEq : Nat.beq e.tag tag with
+    | true =>
+      simp only [hEq] at hLu
+      injection hLu with hEB; subst hEB
+      rw [hFrozenEq]
+    | false =>
+      simp only [hEq] at hLu
+      exact ih hLu
+
+private theorem commitRootAbstractBytes_preserves_borrows_and_protectors
+    (mem : Memory) (locals : List LocalSlot) (ep : ResolvedMemEndpoint) (bs : List AbstractByte)
+    (locals' : List LocalSlot) (mem' : Memory)
+    (hC : commitRootAbstractBytes mem locals ep bs = .ok (locals', mem')) :
+    mem'.borrows = mem.borrows ∧ mem'.activeProtectors = mem.activeProtectors := by
+  unfold commitRootAbstractBytes at hC
+  split at hC
+  · cases hC
+  · split at hC
+    · split at hC
+      · cases hC
+      · dsimp only at hC
+        split at hC
+        · cases hC
+        · split at hC
+          · cases hC
+          · split at hC
+            · injection hC with hPair
+              have hM : mem' = { mem with globals := _ } := (congrArg Prod.snd hPair).symm
+              rw [hM]; exact ⟨rfl, rfl⟩
+            · cases hC
+    · split at hC
+      · cases hC
+      · split at hC
+        · split at hC
+          · injection hC with hPair
+            have hM : mem' = { mem with callStack := _, callerLocals := _ } := (congrArg Prod.snd hPair).symm
+            rw [hM]; exact ⟨rfl, rfl⟩
+          · cases hC
+        · split at hC
+          · cases hC
+          · split at hC
+            · cases hC
+            · split at hC
+              · cases hC
+              · split at hC
+                · injection hC with hPair
+                  have hM : mem' = { mem with callStack := _, callerLocals := _ } := (congrArg Prod.snd hPair).symm
+                  rw [hM]; exact ⟨rfl, rfl⟩
+                · cases hC
+
 theorem rawPtr_tb_access_ub_correspondence
     (s : MachineState) (locals : List LocalSlot)
     (bodyLocalDecls : List LocalDecl) (bodyLayouts : LayoutTable)
@@ -11505,7 +11912,6 @@ theorem rawPtr_tb_access_ub_correspondence
       b.perm = .unique →
       RelBorrowNode b s.memory.activeProtectors locB isProtB →
       bProt ∈ s.memory.borrows →
-      bProt.tag ≠ tag →
       treeBorrowWriterRelatedness bProt
         (resolveTreeBorrowWriterTag s.memory.borrows bProt (.some tag)) = .foreignAccess →
       bProt.perm = .frozen →
@@ -11532,10 +11938,11 @@ theorem rawPtr_tb_access_ub_correspondence
         ep.effOff len b.targetFrameDepth = false →
       readRootAbstractBytes s.memory ep = .some rootBytes →
       sliceAbstractBytes rootBytes ep.effOff len = .some slice →
-      (∃ borrows', readRawPtrEndpointBytes s locals bodyLocalDecls bodyLayouts ⟨tag, off⟩ len =
-        .ok (borrows', slice)) ∧
-      ∃ loc' tr, Miri.TreeBorrows.Tree.LocationState.performAccess loc .Read .LocalAccess isProt =
-        .Success loc' tr ∧ RelBorrowNode b s.memory.activeProtectors loc' isProt) ∧
+      ∃ borrows' b' loc' tr,
+        readRawPtrEndpointBytes s locals bodyLocalDecls bodyLayouts ⟨tag, off⟩ len = .ok (borrows', slice) ∧
+        lookupBorrow borrows' tag = .some b' ∧
+        Miri.TreeBorrows.Tree.LocationState.performAccess loc .Read .LocalAccess isProt = .Success loc' tr ∧
+        RelBorrowNode b' s.memory.activeProtectors loc' isProt) ∧
     (∀ (newBytes : List AbstractByte) (loc : Miri.TreeBorrows.Tree.LocationState) (isProt : Bool)
        (rootBytes writtenBytes : List AbstractByte) (locals' : List LocalSlot) (mem' : Memory),
       endpointAccessCheck ep (length newBytes) = .ok () →
@@ -11553,8 +11960,11 @@ theorem rawPtr_tb_access_ub_correspondence
         .ok (locals', mem') →
       writeRawPtrEndpointBytes s locals bodyLocalDecls bodyLayouts ⟨tag, off⟩ newBytes =
         .ok (locals', mem') ∧
-      ∃ loc' tr, Miri.TreeBorrows.Tree.LocationState.performAccess loc .Write .LocalAccess isProt =
-        .Success loc' tr ∧ RelBorrowNode b s.memory.activeProtectors loc' isProt) := by
+      ∃ b' loc' tr,
+        lookupBorrow mem'.borrows tag = .some b' ∧
+        Miri.TreeBorrows.Tree.LocationState.performAccess loc .Write .LocalAccess isProt = .Success loc' tr ∧
+        RelBorrowNode b' mem'.activeProtectors loc' isProt) := by
+  obtain ⟨hLuPre, hTagEq⟩ := resolveLiveMemEndpoint_borrow_lookup s locals bodyLocalDecls bodyLayouts tag off ep b hRes hBor
   refine ⟨?cDis, ?cFrz, ?cProt, ?cFrzRdOk, ?cUniqWrOk⟩
   · intro len loc isProt hChk hRelB hPerm
     rcases loc with ⟨p, acc, sifa⟩
@@ -11570,7 +11980,7 @@ theorem rawPtr_tb_access_ub_correspondence
     refine ⟨?_, nodeAccess_locationState_simulation .write .localAccess .frozen isProt sifa (fun h => by cases h)⟩
     unfold writeRawPtrEndpointBytes endpointBorrowsAfterWrite borrowsAfterWriteAccess
     simp only [hRes, hChk, hWr, hBor, hPerm]
-  · intro newBytes b1 b2 rest locB isProtB bProt locProt hChk hWr hBsEq hApNe hPermB hRelB hMem _hSib hRelKind hPerm hRelP hDepth hLoc hOv
+  · intro newBytes b1 b2 rest locB isProtB bProt locProt hChk hWr hBsEq hApNe hPermB hRelB hMem hRelKind hPerm hRelP hDepth hLoc hOv
     rcases locB with ⟨pB, accB, sifaB⟩
     obtain ⟨hPB, hAccB, _⟩ := hRelB
     dsimp only at hPB hAccB; subst hAccB; rw [hPermB] at hPB; subst hPB
@@ -11610,20 +12020,44 @@ theorem rawPtr_tb_access_ub_correspondence
     obtain ⟨hP, hAcc, hProtEq⟩ := hRelB
     dsimp only at hP hAcc; subst hAcc; rw [hPerm] at hP; subst hP
     obtain ⟨tr, hMiri⟩ := nodeAccess_locationState_simulation .read .localAccess .frozen isProt sifa (fun h => by cases h)
-    refine ⟨?_, ⟨.Frozen, true, sifa⟩, tr, hMiri, ⟨by rw [hPerm]; rfl, rfl, hProtEq⟩⟩
+    have hLuPost := lookupBorrow_freezeTreeBorrowsOnReadAtProj_frozen s.memory.borrows s.memory.borrows
+      b.targetLocal (.some tag)
+      (normalizeAccessBorrowProj ep.targetDecls ep.targetLayouts b.targetLocal b.targetProjection)
+      ep.effOff len s.memory.activeProtectors b.targetFrameDepth tag b hLuPre hPerm
+    refine ⟨_, b, ⟨.Frozen, true, sifa⟩, tr, ?_, hLuPost, hMiri, ⟨by rw [hPerm]; rfl, rfl, hProtEq⟩⟩
     unfold readRawPtrEndpointBytes endpointBorrowsAfterRead borrowsAfterReadAccess
     simp only [hRes, hChk, hBor, hPerm, hNoUb, hRoot, hSlice]
-    exact ⟨_, rfl⟩
   · intro newBytes loc isProt rootBytes writtenBytes locals' mem' hChk hWr hRelB hPerm hBs1 hAp0 borrows₁ hRoot hWrAt hCommit
     rcases loc with ⟨p, acc, sifa⟩
     obtain ⟨hP, hAcc, hProtEq⟩ := hRelB
     dsimp only at hP hAcc; subst hAcc; rw [hPerm] at hP; subst hP
     obtain ⟨tr, hMiri⟩ := nodeAccess_locationState_simulation .write .localAccess .unique isProt sifa (fun h => by cases h)
-    refine ⟨?_, ⟨.Unique, true, sifa⟩, tr, hMiri, ⟨by rw [hPerm]; rfl, rfl, hProtEq⟩⟩
     have hBorOk : endpointBorrowsAfterWrite s.memory ep (length newBytes) = .some borrows₁ := by
       unfold endpointBorrowsAfterWrite borrowsAfterWriteAccess
       simp only [hBor, hPerm, hBs1, hAp0]
       rfl
+    have hUpdB : updateBorrowPermAtProj b b.targetLocal (.some tag)
+        (normalizeAccessBorrowProj ep.targetDecls ep.targetLayouts b.targetLocal b.targetProjection)
+        ep.effOff (length newBytes) b.targetFrameDepth = b := by
+      unfold updateBorrowPermAtProj
+      split
+      · rfl
+      · have hRelLoc : treeBorrowWriterRelatedness b (.some tag) = .localAccess := by
+          unfold treeBorrowWriterRelatedness
+          simp only [hTagEq, Nat.beq_refl]
+        rw [hRelLoc]
+        cases b; dsimp only at hPerm; subst hPerm; rfl
+    have hBor1Eq : borrows₁ = [b] := by
+      dsimp only [borrows₁]
+      unfold invalidateConflictingBorrowsAtProj
+      rw [hUpdB]; rfl
+    obtain ⟨hMemB, hMemP⟩ := commitRootAbstractBytes_preserves_borrows_and_protectors
+      { s.memory with borrows := borrows₁ } locals ep writtenBytes locals' mem' hCommit
+    have hLuPost : lookupBorrow mem'.borrows tag = .some b := by
+      rw [hMemB, hBor1Eq]
+      unfold lookupBorrow
+      simp only [hTagEq, Nat.beq_refl]
+    refine ⟨?_, b, ⟨.Unique, true, sifa⟩, tr, hLuPost, hMiri, ⟨by rw [hPerm]; rfl, rfl, by rw [hMemP]; exact hProtEq⟩⟩
     unfold writeRawPtrEndpointBytes
     simp only [hRes, hChk, hWr, hBorOk, hRoot, hWrAt, hCommit]
 
@@ -11836,9 +12270,9 @@ theorem w_unaligned_load_store_u32 :
       simp only [unalignedCopyHooks, ucCheckAlign, vgUsizeOp, vgPtrSizedScalarInt, ucResolveOffset,
         LMUintTy.miriLayout, scalarLayoutData,
         translateSizeBytes, show translateAlignBytes 1 = { pow2 := 0 } by decide,
-        Miri.ABI.Align.ONE, vg_scalar_fromPointer_toPointer, vgUsizeLayout,
-        bind, Bind.bind, EStateM.bind, pure, Pure.pure, EStateM.pure, throw, throwThe,
-        MonadExceptOf.throw, EStateM.throw, Except.bind, Except.pure, Except.mapError,
+        vg_scalar_fromPointer_toPointer, vgUsizeLayout,
+        bind, Bind.bind, EStateM.bind, pure, Pure.pure, EStateM.pure, 
+        Except.bind, Except.pure, Except.mapError,
         Miri.Interpreter.Immediate.toScalar, Miri.Memory.Scalar.fromScalarInt,
         Miri.Memory.Scalar.toTargetUsize, Miri.Memory.Scalar.toUInt,
         Miri.Memory.Scalar.toBits, Miri.Memory.Scalar.toScalarInt, Miri.Memory.Scalar.tryToScalarInt,
@@ -11861,7 +12295,7 @@ theorem w_unaligned_load_store_u32 :
         show (0x2000 : UInt64) - 0x2000 = UInt64.ofNat 0 by decide,
         show (wAid102 == tmpId) = false by decide,
         show (tmpId == wAid102) = false by decide,
-        bne_self_eq_false, beq_self_eq_true, Bool.and_self, Bool.false_and, Bool.false_eq_true, ↓reduceIte, hCopyOk]
+        bne_self_eq_false, beq_self_eq_true, Bool.and_self, Bool.false_eq_true, ↓reduceIte, hCopyOk]
     have hInj := hStM.symm.trans hEval
     injection hInj with _ hSt1Eq
     rw [hSt1Eq]; dsimp only [st0]; exact ⟨rfl, rfl, by rw [hSz']; exact hM'⟩
@@ -12008,6 +12442,9 @@ theorem w_unaligned_sim_arms_non_vacuity :
     let sUninit : MachineState := { wState with memory := { wState.memory with globals := wState.memory.globals ++ [gUninit] } }
     -- 1. OOB u32 load & store on wGa102 at offset 6 (8 < 6 + 4) -> BOTH Trusted UB and Miri copyWith OOB UB
     (∃ a102 tmpLd tmpSt,
+      Allocation.fromBytes #[1, 2, 3, 4, 5, 6, 7, 8] lmAlign4 .Mut = .ok a102 ∧
+      Allocation.fromBytes #[0, 0, 0, 0] lmAlign1 .Mut = .ok tmpLd ∧
+      Allocation.fromBytes #[0x44, 0x33, 0x22, 0x11] lmAlign1 .Mut = .ok tmpSt ∧
       RelGlobalAlloc wGa102 0x1000 wAid102 a102 ∧
       evalRawPtrLoadCall false false wState { defPath := "core::ptr::read_unaligned", typeArgs := [.uint .u32] }
         wBody.localDecls wLayouts
@@ -12029,7 +12466,11 @@ theorem w_unaligned_sim_arms_non_vacuity :
         (vgUsizeOp annealTargetDataLayout 4) true ⟨a102, wAid102, 0x1000, tmpSt, tmpId, 0x2000⟩ =
         .error (.undefinedBehavior "memory access out of bounds") ⟨a102, wAid102, 0x1000, tmpSt, tmpId, 0x2000⟩) ∧
     -- 2. Uninit u32 load on all-uninit gUninit -> Trusted UB ∧ Miri copyWith ok + tmp'.readScalar .invalidUninitBytes
-    (∃ aU tmpLd stU bad,
+    (∃ aU0 aU tmpLd stU bad,
+      Allocation.fromBytes #[0, 0, 0, 0] lmAlign4 .Mut = .ok aU0 ∧
+      Allocation.writeUninit (allocRange Miri.ABI.Size.ZERO (Miri.ABI.Size.ofBytes 4))
+        (Miri.ABI.Size.ofBytes 8) aU0 = .ok () aU ∧
+      Allocation.fromBytes #[0, 0, 0, 0] lmAlign1 .Mut = .ok tmpLd ∧
       RelGlobalAlloc gUninit 0x1000 aid121 aU ∧
       evalRawPtrLoadCall false false sUninit { defPath := "core::ptr::read_unaligned", typeArgs := [.uint .u32] }
         wBody.localDecls wLayouts
@@ -12043,6 +12484,8 @@ theorem w_unaligned_sim_arms_non_vacuity :
         (allocRange Miri.ABI.Size.ZERO (Miri.ABI.Size.ofBytes 4)) false = .error (.invalidUninitBytes bad)) ∧
     -- 3. Read-only u32 store on immutable static wGa101 -> BOTH Trusted UB and Miri readOnlyAllocation UB
     (∃ aRO tmpSt,
+      Allocation.fromBytes #[1, 0, 0, 0] lmAlign4 .Not = .ok aRO ∧
+      Allocation.fromBytes #[0x44, 0x33, 0x22, 0x11] lmAlign1 .Mut = .ok tmpSt ∧
       RelGlobalAlloc wGa101 0x1000 wAid101 aRO ∧
       evalRawPtrStoreCall false false wState { defPath := "core::ptr::write_unaligned", typeArgs := [.uint .u32] }
         wBody.localDecls wLayouts
@@ -12054,13 +12497,22 @@ theorem w_unaligned_sim_arms_non_vacuity :
         (vgPtrOp annealTargetDataLayout .u8 wAid101 (0x1000 + UInt64.ofNat 0))
         (vgUsizeOp annealTargetDataLayout 4) true ⟨aRO, wAid101, 0x1000, tmpSt, tmpId, 0x2000⟩ =
         .error (.undefinedBehavior "write to read-only allocation") ⟨aRO, wAid101, 0x1000, tmpSt, tmpId, 0x2000⟩) ∧
-    -- 4. .u8 load & store on wGa102 at offset 1 (instantiating LMUintTy.u8 on BOTH unaligned sims)
-    (∃ (sLd8 sSt8 : MachineState) (ga8 : CapturedAllocation) (stLd8 stSt8 : UnalignedCopyState) (msc8 : Miri.Memory.ScalarInt),
+    -- 4. .u8 load & store on wGa102 at offset 1 (instantiating LMUintTy.u8 on BOTH unaligned sims with concrete copyWith & post-bytes)
+    (∃ (a102 tmpLd1 tmpSt1 : Allocation AnnealProv Unit) (sLd8 sSt8 : MachineState) (ga8 : CapturedAllocation)
+       (stLd8 stSt8 : UnalignedCopyState) (msc8 : Miri.Memory.ScalarInt),
+      Allocation.fromBytes #[1, 2, 3, 4, 5, 6, 7, 8] lmAlign4 .Mut = .ok a102 ∧
+      Allocation.fromBytes #[0] lmAlign1 .Mut = .ok tmpLd1 ∧
+      Allocation.fromBytes #[0x77] lmAlign1 .Mut = .ok tmpSt1 ∧
+      RelGlobalAlloc wGa102 0x1000 wAid102 a102 ∧
       evalRawPtrLoadCall false false wState { defPath := "core::ptr::read_unaligned", typeArgs := [.uint .u8] }
         wBody.localDecls wLayouts
         [.constant { ty := { kind := .rawPtr .not (.uint .u8), layoutIdx := 16 }, val := .scalar (.ptr ⟨102, 1⟩ 8) }]
         [.ptr ⟨102, 1⟩ 8] wState.frame.locals { local_ := 13, projection := [] } (.some 1) = MirStepNode.step sLd8 ∧
       get? sLd8.frame.locals 13 = .some (.init (.scalar ⟨2, 1⟩)) ∧
+      Intrinsics.copyWith hUc ()
+        (vgPtrOp annealTargetDataLayout .u8 wAid102 (0x1000 + UInt64.ofNat 1))
+        (vgPtrOp annealTargetDataLayout .u8 tmpId 0x2000)
+        (vgUsizeOp annealTargetDataLayout 1) true ⟨a102, wAid102, 0x1000, tmpLd1, tmpId, 0x2000⟩ = .ok () stLd8 ∧
       stLd8.tmp.readScalar annealTargetDataLayout (allocRange Miri.ABI.Size.ZERO (Miri.ABI.Size.ofBytes 1)) false =
         .ok (Scalar.fromScalarInt msc8) ∧ LMUintScalarRel 2 1 msc8 ∧
       evalRawPtrStoreCall false false wState { defPath := "core::ptr::write_unaligned", typeArgs := [.uint .u8] }
@@ -12069,24 +12521,45 @@ theorem w_unaligned_sim_arms_non_vacuity :
          .constant { ty := { kind := .uint .u8, layoutIdx := 1 }, val := .scalar (.int ⟨0x77, 1⟩) }]
         [.ptr ⟨102, 1⟩ 8, .scalar ⟨0x77, 1⟩] wState.frame.locals { local_ := 1, projection := [] } (.some 1) = MirStepNode.step sSt8 ∧
       lookupGlobalAlloc sSt8.memory.globals 102 = .some ga8 ∧
+      ga8.bytes = ([1, 0x77, 3, 4, 5, 6, 7, 8] : List UInt8).map some ∧
+      Intrinsics.copyWith hUc ()
+        (vgPtrOp annealTargetDataLayout .u8 tmpId 0x2000)
+        (vgPtrOp annealTargetDataLayout .u8 wAid102 (0x1000 + UInt64.ofNat 1))
+        (vgUsizeOp annealTargetDataLayout 1) true ⟨a102, wAid102, 0x1000, tmpSt1, tmpId, 0x2000⟩ = .ok () stSt8 ∧
       RelGlobalAlloc ga8 stSt8.baseAddr stSt8.allocId stSt8.alloc) ∧
     -- 5. Volatile store (isVolatile = true) on wGa102 at offset 1 via sim_unaligned_store_copyWith
-    (∃ (sVol : MachineState) (gaVol : CapturedAllocation) (stVol : UnalignedCopyState),
+    (∃ (a102 tmpSt4 : Allocation AnnealProv Unit) (sVol : MachineState) (gaVol : CapturedAllocation) (stVol : UnalignedCopyState),
+      Allocation.fromBytes #[1, 2, 3, 4, 5, 6, 7, 8] lmAlign4 .Mut = .ok a102 ∧
+      Allocation.fromBytes #[0x44, 0x33, 0x22, 0x11] lmAlign1 .Mut = .ok tmpSt4 ∧
+      RelGlobalAlloc wGa102 0x1000 wAid102 a102 ∧
       evalRawPtrStoreCall true false wState { defPath := "core::intrinsics::unaligned_volatile_store", typeArgs := [.uint .u32] }
         wBody.localDecls wLayouts
         [.constant { ty := { kind := .rawPtr .mut (.uint .u32), layoutIdx := 7 }, val := .scalar (.ptr ⟨102, 1⟩ 8) },
          .constant { ty := { kind := .uint .u32, layoutIdx := 2 }, val := .scalar (.int ⟨0x11223344, 4⟩) }]
         [.ptr ⟨102, 1⟩ 8, .scalar ⟨0x11223344, 4⟩] wState.frame.locals { local_ := 1, projection := [] } (.some 1) = MirStepNode.step sVol ∧
       lookupGlobalAlloc sVol.memory.globals 102 = .some gaVol ∧
+      gaVol.bytes = ([1, 0x44, 0x33, 0x22, 0x11, 6, 7, 8] : List UInt8).map some ∧
+      Intrinsics.copyWith hUc ()
+        (vgPtrOp annealTargetDataLayout .u8 tmpId 0x2000)
+        (vgPtrOp annealTargetDataLayout .u8 wAid102 (0x1000 + UInt64.ofNat 1))
+        (vgUsizeOp annealTargetDataLayout 4) true ⟨a102, wAid102, 0x1000, tmpSt4, tmpId, 0x2000⟩ = .ok () stVol ∧
       RelGlobalAlloc gaVol stVol.baseAddr stVol.allocId stVol.alloc) ∧
     -- 6. Align-1 store on gA1 at odd base 0x1001, odd offset 1 via sim_unaligned_store_copyWith
-    (∃ (sA1' : MachineState) (gaA1' : CapturedAllocation) (stA1' : UnalignedCopyState),
+    (∃ (aA1 tmpSt4 : Allocation AnnealProv Unit) (sA1' : MachineState) (gaA1' : CapturedAllocation) (stA1' : UnalignedCopyState),
+      Allocation.fromBytes #[1, 2, 3, 4, 5, 6, 7, 8] lmAlign1 .Mut = .ok aA1 ∧
+      Allocation.fromBytes #[0x44, 0x33, 0x22, 0x11] lmAlign1 .Mut = .ok tmpSt4 ∧
+      RelGlobalAlloc gA1 0x1001 aid120 aA1 ∧
       evalRawPtrStoreCall false false sA1 { defPath := "core::ptr::write_unaligned", typeArgs := [.uint .u32] }
         wBody.localDecls wLayouts
         [.constant { ty := { kind := .rawPtr .mut (.uint .u32), layoutIdx := 7 }, val := .scalar (.ptr ⟨120, 1⟩ 8) },
          .constant { ty := { kind := .uint .u32, layoutIdx := 2 }, val := .scalar (.int ⟨0x11223344, 4⟩) }]
         [.ptr ⟨120, 1⟩ 8, .scalar ⟨0x11223344, 4⟩] sA1.frame.locals { local_ := 1, projection := [] } (.some 1) = MirStepNode.step sA1' ∧
       lookupGlobalAlloc sA1'.memory.globals 120 = .some gaA1' ∧
+      gaA1'.bytes = ([1, 0x44, 0x33, 0x22, 0x11, 6, 7, 8] : List UInt8).map some ∧
+      Intrinsics.copyWith hUc ()
+        (vgPtrOp annealTargetDataLayout .u8 tmpId 0x2000)
+        (vgPtrOp annealTargetDataLayout .u8 aid120 (0x1001 + UInt64.ofNat 1))
+        (vgUsizeOp annealTargetDataLayout 4) true ⟨aA1, aid120, 0x1001, tmpSt4, tmpId, 0x2000⟩ = .ok () stA1' ∧
       RelGlobalAlloc gaA1' stA1'.baseAddr stA1'.allocId stA1'.alloc) := by
   dsimp only
   let tmpId : Miri.Memory.AllocId := ⟨200, by decide⟩
@@ -12100,32 +12573,32 @@ theorem w_unaligned_sim_arms_non_vacuity :
       relocations := [], align := ⟨4⟩, mutability := .mut }
   let sA1 : MachineState := { wState with memory := { wState.memory with globals := wState.memory.globals ++ [gA1] } }
   let sUninit : MachineState := { wState with memory := { wState.memory with globals := wState.memory.globals ++ [gUninit] } }
-  obtain ⟨a102, _, hMask102, hRel102⟩ := rel_wGa102
-  obtain ⟨aRO, _, hMaskRO, hRelRO⟩ := rel_wGa101
+  obtain ⟨a102, hFrom102, hMask102, hRel102⟩ := rel_wGa102
+  obtain ⟨aRO, hFromRO, hMaskRO, hRelRO⟩ := rel_wGa101
   have hTmpSt4C : ∃ tmpSt : Allocation AnnealProv Unit,
       Allocation.fromBytes #[0x44, 0x33, 0x22, 0x11] lmAlign1 .Mut = .ok tmpSt ∧
       tmpSt.byteSize.bytes.toNat = 4 ∧ tmpSt.len = 4 ∧ tmpSt.provenanceMap = ProvenanceMap.new ∧
       tmpSt.initializationMask = InitMask.new tmpSt.byteSize true ∧
       (vgAllocRaw tmpSt).toList = lmLeBytes 0x11223344 4 := ⟨_, rfl, rfl, rfl, rfl, rfl, rfl⟩
-  obtain ⟨tmpSt4, _, hTmpSt4Sz, hTmpSt4Len, hTmpSt4Prov, hTmpSt4Mask, hTmpSt4Raw⟩ := hTmpSt4C
+  obtain ⟨tmpSt4, hFromTmpSt4, hTmpSt4Sz, hTmpSt4Len, hTmpSt4Prov, hTmpSt4Mask, hTmpSt4Raw⟩ := hTmpSt4C
   have hTmpLd4C : ∃ tmpLd : Allocation AnnealProv Unit,
       Allocation.fromBytes #[0, 0, 0, 0] lmAlign1 .Mut = .ok tmpLd ∧
       tmpLd.byteSize.bytes.toNat = 4 ∧ tmpLd.len = 4 ∧ tmpLd.mutability = .Mut ∧
       tmpLd.provenanceMap = ProvenanceMap.new ∧
       tmpLd.initializationMask = InitMask.new tmpLd.byteSize true := ⟨_, rfl, rfl, rfl, rfl, rfl, rfl⟩
-  obtain ⟨tmpLd4, _, hTmpLd4Sz, hTmpLd4Len, hTmpLd4Mut, hTmpLd4Prov, hTmpLd4Mask⟩ := hTmpLd4C
+  obtain ⟨tmpLd4, hFromTmpLd4, hTmpLd4Sz, hTmpLd4Len, hTmpLd4Mut, hTmpLd4Prov, hTmpLd4Mask⟩ := hTmpLd4C
   have hTmpLd1C : ∃ tmpLd : Allocation AnnealProv Unit,
       Allocation.fromBytes #[0] lmAlign1 .Mut = .ok tmpLd ∧
       tmpLd.byteSize.bytes.toNat = 1 ∧ tmpLd.len = 1 ∧ tmpLd.mutability = .Mut ∧
       tmpLd.provenanceMap = ProvenanceMap.new ∧
       tmpLd.initializationMask = InitMask.new tmpLd.byteSize true := ⟨_, rfl, rfl, rfl, rfl, rfl, rfl⟩
-  obtain ⟨tmpLd1, _, hTmpLd1Sz, hTmpLd1Len, hTmpLd1Mut, hTmpLd1Prov, hTmpLd1Mask⟩ := hTmpLd1C
+  obtain ⟨tmpLd1, hFromTmpLd1, hTmpLd1Sz, hTmpLd1Len, hTmpLd1Mut, hTmpLd1Prov, hTmpLd1Mask⟩ := hTmpLd1C
   have hTmpSt1C : ∃ tmpSt : Allocation AnnealProv Unit,
       Allocation.fromBytes #[0x77] lmAlign1 .Mut = .ok tmpSt ∧
       tmpSt.byteSize.bytes.toNat = 1 ∧ tmpSt.len = 1 ∧ tmpSt.provenanceMap = ProvenanceMap.new ∧
       tmpSt.initializationMask = InitMask.new tmpSt.byteSize true ∧
       (vgAllocRaw tmpSt).toList = lmLeBytes 0x77 1 := ⟨_, rfl, rfl, rfl, rfl, rfl, rfl⟩
-  obtain ⟨tmpSt1, _, hTmpSt1Sz, hTmpSt1Len, hTmpSt1Prov, hTmpSt1Mask, hTmpSt1Raw⟩ := hTmpSt1C
+  obtain ⟨tmpSt1, hFromTmpSt1, hTmpSt1Sz, hTmpSt1Len, hTmpSt1Prov, hTmpSt1Mask, hTmpSt1Raw⟩ := hTmpSt1C
   have hA1C : ∃ aA1 : Allocation AnnealProv Unit,
       Allocation.fromBytes #[1, 2, 3, 4, 5, 6, 7, 8] lmAlign1 .Mut = .ok aA1 ∧
       aA1.initializationMask = InitMask.new aA1.byteSize true ∧
@@ -12133,7 +12606,7 @@ theorem w_unaligned_sim_arms_non_vacuity :
     ⟨_, rfl, rfl,
       RelGlobalAlloc.of_raw_init (raw := [1, 2, 3, 4, 5, 6, 7, 8]) rfl rfl (by simp [gA1]) rfl
         rfl rfl (by decide) (by decide) (by decide) rfl rfl rfl rfl⟩
-  obtain ⟨aA1, _, hA1Mask, hRelA1⟩ := hA1C
+  obtain ⟨aA1, hFromA1, hA1Mask, hRelA1⟩ := hA1C
   have hAUC : ∃ a0 aU : Allocation AnnealProv Unit,
       Allocation.fromBytes #[0, 0, 0, 0] lmAlign4 .Mut = .ok a0 ∧
       Allocation.writeUninit (allocRange Miri.ABI.Size.ZERO (Miri.ABI.Size.ofBytes 4))
@@ -12146,7 +12619,7 @@ theorem w_unaligned_sim_arms_non_vacuity :
       aU.initializationMask.get (Miri.ABI.Size.ofBytes 2) = .ok false ∧
       aU.initializationMask.get (Miri.ABI.Size.ofBytes 3) = .ok false :=
     ⟨_, _, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
-  obtain ⟨_, aU, _, _, hAUSz, hAULen, hAUMut, hAUProv, hAUMask, hmU0, hmU1, hmU2, hmU3⟩ := hAUC
+  obtain ⟨aU0, aU, hFromAU0, hWrAU, hAUSz, hAULen, hAUMut, hAUProv, hAUMask, hmU0, hmU1, hmU2, hmU3⟩ := hAUC
   have hRelAU : RelGlobalAlloc gUninit 0x1000 aid121 aU := by
     refine ⟨rfl, by decide, by simp [gUninit, hAUMut], hAUSz, hAULen, by decide, by decide, by decide, hAUProv, ?_, ?_, rfl⟩
     · intro i hi
@@ -12211,7 +12684,7 @@ theorem w_unaligned_sim_arms_non_vacuity :
     rfl rfl hRel102 hMask102 ⟨fun _ => ⟨[1, 2, 3, 4, 5, 6, 7, 8], rfl⟩, fun h => by cases h⟩
     hTmpLd1Sz hTmpLd1Len hTmpLd1Mut hTmpLd1Prov hTmpLd1Mask
     rfl rfl rfl ⟨.uninit, rfl, fun h => by cases h⟩ rfl).2.2 (by decide) rfl
-  obtain ⟨sLd8, stLd8, msc8, ds8, hDs8, hLd8T, hLoc8, _, hRd8, hSc8, _⟩ := hLd8
+  obtain ⟨sLd8, stLd8, msc8, ds8, hDs8, hLd8T, hLoc8, hLd8M, hRd8, hSc8, _⟩ := hLd8
   have hDs8Eq : ds8 = [2] := by
     have hL : ds8.map some = [some (2 : UInt8)] := by rw [← hDs8]; decide
     rcases ds8 with _ | ⟨x0, _ | _⟩ <;> simp at hL
@@ -12227,7 +12700,7 @@ theorem w_unaligned_sim_arms_non_vacuity :
     (by decide) (by dsimp only [stSt8_0]; decide) (by dsimp only [stSt8_0]; decide) (by decide)
     rfl rfl rfl hRel102 hMask102 hTmpSt1Sz hTmpSt1Len hTmpSt1Prov hTmpSt1Mask hTmpSt1Raw
     rfl rfl rfl ⟨.uninit, rfl, fun h => by cases h⟩ rfl).2.2 (by decide) rfl
-  obtain ⟨sSt8, ga8, stSt8, hSt8T, hLu8, _, _, hRel8⟩ := hSt8
+  obtain ⟨sSt8, ga8, stSt8, hSt8T, hLu8, hGa8B, hSt8M, hRel8⟩ := hSt8
   -- 5. Volatile store (isVolatile = true) on wGa102 at offset 1
   let stVol0 : UnalignedCopyState := ⟨a102, wAid102, 0x1000, tmpSt4, tmpId, 0x2000⟩
   have hStVol := (sim_unaligned_store_copyWith .u32 true wState wGa102 1 0x11223344
@@ -12238,7 +12711,7 @@ theorem w_unaligned_sim_arms_non_vacuity :
     (by decide) (by dsimp only [stVol0]; decide) (by dsimp only [stVol0]; decide) (by decide)
     rfl rfl rfl hRel102 hMask102 hTmpSt4Sz hTmpSt4Len hTmpSt4Prov hTmpSt4Mask hTmpSt4Raw
     rfl rfl rfl ⟨.uninit, rfl, fun h => by cases h⟩ rfl).2.2 (by decide) rfl
-  obtain ⟨sVol, gaVol, stVol, hVolT, hLuVol, _, _, hRelVol⟩ := hStVol
+  obtain ⟨sVol, gaVol, stVol, hVolT, hLuVol, hGaVolB, hVolM, hRelVol⟩ := hStVol
   -- 6. Align-1 store on gA1 at odd base 0x1001, odd offset 1
   let stA1_0 : UnalignedCopyState := ⟨aA1, aid120, 0x1001, tmpSt4, tmpId, 0x2000⟩
   have hStA1 := (sim_unaligned_store_copyWith .u32 false sA1 gA1 1 0x11223344
@@ -12249,14 +12722,22 @@ theorem w_unaligned_sim_arms_non_vacuity :
     (by decide) (by dsimp only [stA1_0]; decide) (by dsimp only [stA1_0]; decide) (by decide)
     rfl rfl rfl hRelA1 hA1Mask hTmpSt4Sz hTmpSt4Len hTmpSt4Prov hTmpSt4Mask hTmpSt4Raw
     rfl rfl rfl ⟨.uninit, rfl, fun h => by cases h⟩ rfl).2.2 (by decide) rfl
-  obtain ⟨sA1', gaA1', stA1', hA1T, hLuA1, _, _, hRelA1'⟩ := hStA1
-  exact ⟨⟨a102, tmpLd4, tmpSt4, hRel102, hOobLd.1, by simpa [stOobLd, tmpId, LMUintTy.width] using hOobLd.2,
+  obtain ⟨sA1', gaA1', stA1', hA1T, hLuA1, hGaA1B, hA1M, hRelA1'⟩ := hStA1
+  exact ⟨⟨a102, tmpLd4, tmpSt4, hFrom102, hFromTmpLd4, hFromTmpSt4, hRel102,
+          hOobLd.1, by simpa [stOobLd, tmpId, LMUintTy.width] using hOobLd.2,
           hOobSt.1, by simpa [stOobSt, tmpId, LMUintTy.width] using hOobSt.2⟩,
-         ⟨aU, tmpLd4, stU, bad, hRelAU, hUnT, by simpa [stUnLd, tmpId, aid121, LMUintTy.width] using hUnM, hUnBad⟩,
-         ⟨aRO, tmpSt4, hRelRO, hRoSt.1, by simpa [stRoSt, tmpId, LMUintTy.width] using hRoSt.2⟩,
-         ⟨sLd8, sSt8, ga8, stLd8, stSt8, msc8, hLd8T, hLoc8, hRd8, hSc8, hSt8T, hLu8, hRel8⟩,
-         ⟨sVol, gaVol, stVol, hVolT, hLuVol, hRelVol⟩,
-         ⟨sA1', gaA1', stA1', hA1T, hLuA1, hRelA1'⟩⟩
+         ⟨aU0, aU, tmpLd4, stU, bad, hFromAU0, hWrAU, hFromTmpLd4, hRelAU,
+          hUnT, by simpa [stUnLd, tmpId, aid121, LMUintTy.width] using hUnM, hUnBad⟩,
+         ⟨aRO, tmpSt4, hFromRO, hFromTmpSt4, hRelRO,
+          hRoSt.1, by simpa [stRoSt, tmpId, LMUintTy.width] using hRoSt.2⟩,
+         ⟨a102, tmpLd1, tmpSt1, sLd8, sSt8, ga8, stLd8, stSt8, msc8,
+          hFrom102, hFromTmpLd1, hFromTmpSt1, hRel102,
+          hLd8T, hLoc8, by simpa [stLd8_0, tmpId, LMUintTy.width] using hLd8M, hRd8, hSc8,
+          hSt8T, hLu8, by rw [hGa8B]; rfl, by simpa [stSt8_0, tmpId, LMUintTy.width] using hSt8M, hRel8⟩,
+         ⟨a102, tmpSt4, sVol, gaVol, stVol, hFrom102, hFromTmpSt4, hRel102,
+          hVolT, hLuVol, by rw [hGaVolB]; rfl, by simpa [stVol0, tmpId, LMUintTy.width] using hVolM, hRelVol⟩,
+         ⟨aA1, tmpSt4, sA1', gaA1', stA1', hFromA1, hFromTmpSt4, hRelA1,
+          hA1T, hLuA1, by rw [hGaA1B]; rfl, by simpa [stA1_0, tmpId, aid120, LMUintTy.width] using hA1M, hRelA1'⟩⟩
 
 
 theorem w_static_mut_volatile_store_then_load :
@@ -12314,10 +12795,10 @@ theorem w_static_mut_volatile_store_then_load :
       rw [miri_intrinsics_eval_volatile_store]
       simp only [volatileGlobalIntrinsicHooks, vgPtrOp, vgUintOp, vgCheckAlign_eq, vgResolveOffset,
         vg_scalar_fromPointer_toPointer, Miri.Interpreter.Immediate.toScalar,
-        LMUintTy.ptrLayout, LMUintTy.ptrTyId, LMUintTy.miriLayout, LMUintTy.width,
+        LMUintTy.ptrLayout, LMUintTy.ptrTyId, LMUintTy.miriLayout, 
         scalarLayoutData, translateSizeBytes, show translateAlignBytes 4 = { pow2 := 2 } by decide,
         bind, Bind.bind, EStateM.bind, pure, Pure.pure, EStateM.pure, throw, throwThe,
-        MonadExceptOf.throw, EStateM.throw, Except.bind, Except.pure,
+        MonadExceptOf.throw, 
         show (Miri.ABI.Size.ofBytes 0x1000).bytes = 0x1000 from rfl,
         show Miri.ABI.Size.isAligned (Miri.ABI.Size.ofBytes 0x1000) { pow2 := 2 } = .ok true by decide,
         show ((0x1000 : UInt64) == 0) = false from rfl,
@@ -12612,17 +13093,14 @@ theorem w_tb_disabled_frozen_protector_ub :
       (∃ trB, Miri.TreeBorrows.Tree.LocationState.performAccess ⟨.Unique, true, .None⟩ .Write .LocalAccess false =
         .Success ⟨.Unique, true, .None⟩ trB) ∧
       (∃ st err, Miri.TreeBorrows.Tree.LocationState.performAccess ⟨.Frozen, true, .None⟩ .Write .ForeignAccess true = .Error st err) ∧
-      -- Arm 4 (Frozen local read -> SUCCESS on BOTH Trusted and Miri preserving RelBorrowNode)
-      (∃ bs', readRawPtrEndpointBytes wState wState.frame.locals wBody.localDecls wLayouts ⟨2, 0⟩ 1 =
-        .ok (bs', [.init 1 none])) ∧
-      (∃ loc' tr, Miri.TreeBorrows.Tree.LocationState.performAccess ⟨.Frozen, true, .None⟩ .Read .LocalAccess true =
-        .Success loc' tr ∧ RelBorrowNode b2 wState.memory.activeProtectors loc' true) ∧
-      -- Arm 5 (Unique local write on unprotected single-borrow state -> SUCCESS on BOTH Trusted and Miri preserving RelBorrowNode)
-      (let sUniq : MachineState := { wState with memory := { wState.memory with borrows := [b3], activeProtectors := [] } }
-       (∃ locs' mem', writeRawPtrEndpointBytes sUniq sUniq.frame.locals wBody.localDecls wLayouts ⟨3, 0⟩ [.init 9 none] =
-          .ok (locs', mem')) ∧
-       (∃ loc' tr, Miri.TreeBorrows.Tree.LocationState.performAccess ⟨.Unique, true, .None⟩ .Write .LocalAccess false =
-          .Success loc' tr ∧ RelBorrowNode b3 [] loc' false))) ∧
+      -- Arm 4 (Frozen local read -> SUCCESS on BOTH Trusted and Miri preserving post-state RelBorrowNode)
+      (∃ bs' b2' loc' tr,
+        readRawPtrEndpointBytes wState wState.frame.locals wBody.localDecls wLayouts ⟨2, 0⟩ 1 =
+          .ok (bs', [.init 1 none]) ∧
+        lookupBorrow bs' 2 = .some b2' ∧
+        Miri.TreeBorrows.Tree.LocationState.performAccess ⟨.Frozen, true, .None⟩ .Read .LocalAccess true =
+          .Success loc' tr ∧
+        RelBorrowNode b2' wState.memory.activeProtectors loc' true)) ∧
     evalTerminator wState
       (callTerm "core::ptr::read_unaligned" [.uint .u8]
         [.constant { ty := { kind := .rawPtr .not (.uint .u8), layoutIdx := 16 }, val := .scalar (.ptr ⟨1, 0⟩ 8) }]
@@ -12640,24 +13118,43 @@ theorem w_tb_disabled_frozen_protector_ub :
          .constant { ty := { kind := .uint .u8, layoutIdx := 1 }, val := .scalar (.int ⟨9, 1⟩) }]
         { local_ := 1, projection := [] } (.some 1))
       (.some wBody) = MirStepNode.fail .ub ∧
-    (∃ sRd,
+    (∃ sRd bs4 b2' loc' tr,
+      readRawPtrEndpointBytes wState wState.frame.locals wBody.localDecls wLayouts ⟨2, 0⟩ 1 =
+        .ok (bs4, [.init 1 none]) ∧
+      lookupBorrow bs4 2 = .some b2' ∧
       evalTerminator wState
         (callTerm "core::ptr::read_unaligned" [.uint .u8]
           [.constant { ty := { kind := .rawPtr .not (.uint .u8), layoutIdx := 16 }, val := .scalar (.ptr ⟨2, 0⟩ 8) }]
           { local_ := 13, projection := [] } (.some 1))
         (.some wBody) = MirStepNode.step sRd ∧
-      get? sRd.frame.locals 13 = .some (.init (.scalar ⟨1, 1⟩))) ∧
+      sRd.memory.borrows = bs4 ∧
+      get? sRd.frame.locals 13 = .some (.init (.scalar ⟨1, 1⟩)) ∧
+      Miri.TreeBorrows.Tree.LocationState.performAccess ⟨.Frozen, true, .None⟩ .Read .LocalAccess true =
+        .Success loc' tr ∧
+      RelBorrowNode b2' sRd.memory.activeProtectors loc' true) ∧
+    -- Arm 5 (Unique local write on synthetic single-borrow unprotected state `sUniq` -> SUCCESS on BOTH Trusted and Miri,
+    -- lifting `h5` to `evalTerminator` with `sWr.memory = mem5`, byte 0 = 9 in local 6, and post-state `RelBorrowNode`)
     (let b3 : BorrowEntry :=
        { tag := 3, targetLocal := 6, targetProjection := [], perm := .unique,
          rangeOffset := 0, rangeLen := 8, targetFrameDepth := 0, allocDead := false }
      let sUniq : MachineState := { wState with memory := { wState.memory with borrows := [b3], activeProtectors := [] } }
-     ∃ sWr,
+     ∃ sWr locs5 mem5 b3' loc' tr,
+       writeRawPtrEndpointBytes sUniq sUniq.frame.locals wBody.localDecls wLayouts ⟨3, 0⟩ [.init 9 none] =
+         .ok (locs5, mem5) ∧
+       lookupBorrow mem5.borrows 3 = .some b3' ∧
        evalTerminator sUniq
          (callTerm "core::ptr::write_unaligned" [.uint .u8]
            [.constant { ty := { kind := .rawPtr .mut (.uint .u8), layoutIdx := 16 }, val := .scalar (.ptr ⟨3, 0⟩ 8) },
             .constant { ty := { kind := .uint .u8, layoutIdx := 1 }, val := .scalar (.int ⟨9, 1⟩) }]
            { local_ := 1, projection := [] } (.some 1))
-         (.some wBody) = MirStepNode.step sWr) := by
+         (.some wBody) = MirStepNode.step sWr ∧
+       sWr.memory = mem5 ∧
+       get? sWr.frame.locals 6 = .some (.init (.aggregate 0
+         [.scalar ⟨9, 1⟩, .scalar ⟨2, 1⟩, .scalar ⟨3, 1⟩, .scalar ⟨4, 1⟩,
+          .scalar ⟨5, 1⟩, .scalar ⟨6, 1⟩, .scalar ⟨7, 1⟩, .scalar ⟨8, 1⟩])) ∧
+       Miri.TreeBorrows.Tree.LocationState.performAccess ⟨.Unique, true, .None⟩ .Write .LocalAccess false =
+         .Success loc' tr ∧
+       RelBorrowNode b3' mem5.activeProtectors loc' false) := by
   let b1 : BorrowEntry :=
     { tag := 1, targetLocal := 6, targetProjection := [], perm := .disabled,
       rangeOffset := 0, rangeLen := 8, targetFrameDepth := 0, allocDead := false }
@@ -12698,11 +13195,12 @@ theorem w_tb_disabled_frozen_protector_ub :
     [.init 9 none] ⟨.Frozen, true, .None⟩ true hChk2 hWr2 hRel2 rfl
   have h3 := (rawPtr_tb_access_ub_correspondence wState wState.frame.locals wBody.localDecls wLayouts 3 0 ep3 b3 hRes3 hBor3).2.2.1
     [.init 9 none] b1 b2 [b3] ⟨.Unique, true, .None⟩ false b2 ⟨.Frozen, true, .None⟩
-    hChk3 hWr3 rfl (by decide) rfl hRel3 (by simp [wState, b1, b2, b3]) (by decide) rfl rfl hRel2 rfl rfl hOv3
+    hChk3 hWr3 rfl (by decide) rfl hRel3 (by simp [wState, b2]) rfl rfl hRel2 rfl rfl hOv3
   have h4 := (rawPtr_tb_access_ub_correspondence wState wState.frame.locals wBody.localDecls wLayouts 2 0 ep2 b2 hRes2 hBor2).2.2.2.1
     1 ⟨.Frozen, true, .None⟩ true
     [.init 1 none, .init 2 none, .init 3 none, .init 4 none, .init 5 none, .init 6 none, .init 7 none, .init 8 none]
     [.init 1 none] hChk2 hRel2 rfl hNoUb2 hRoot2 hSlice2
+  obtain ⟨bs4, b2', loc4', tr4, hRd4, hLu4, hMiri4, hRel4'⟩ := h4
   let sUniq : MachineState := { wState with memory := { wState.memory with borrows := [b3], activeProtectors := [] } }
   have hEp5 : ∃ ep locs' mem', resolveLiveMemEndpoint sUniq sUniq.frame.locals wBody.localDecls wLayouts ⟨3, 0⟩ = .ok ep ∧
       ep.borrow? = .some (3, b3) ∧ endpointAccessCheck ep 1 = .ok () ∧ rawPtrEndpointWritable ep = true ∧
@@ -12730,6 +13228,7 @@ theorem w_tb_disabled_frozen_protector_ub :
     [.init 1 none, .init 2 none, .init 3 none, .init 4 none, .init 5 none, .init 6 none, .init 7 none, .init 8 none]
     [.init 9 none, .init 2 none, .init 3 none, .init 4 none, .init 5 none, .init 6 none, .init 7 none, .init 8 none]
     locs5 mem5 hChk5 hWr5 hRel5 rfl rfl rfl hRoot5 hWrAt5 hCommit5
+  obtain ⟨hWr5T, b3', loc5', tr5, hLu5, hMiri5, hRel5'⟩ := h5
   have hLift1 : evalTerminator wState
       (callTerm "core::ptr::read_unaligned" [.uint .u8]
         [.constant { ty := { kind := .rawPtr .not (.uint .u8), layoutIdx := 16 }, val := .scalar (.ptr ⟨1, 0⟩ 8) }]
@@ -12747,11 +13246,6 @@ theorem w_tb_disabled_frozen_protector_ub :
         [.ptr ⟨1, 0⟩ 8] wState.frame.locals { local_ := 13, projection := [] } (.some 1) := rfl
     rw [hD]; unfold evalRawPtrLoadCall
     simp only [show isNullThinPtr wState.memory (layoutPointerBytes wLayouts) (.ptr ⟨1, 0⟩ 8) = .some false from rfl,
-      show resolveIntrinsicPointeeTy? { defPath := "core::ptr::read_unaligned", typeArgs := [.uint .u8] }
-        wBody.localDecls wLayouts
-        [.constant { ty := { kind := .rawPtr .not (.uint .u8), layoutIdx := 16 }, val := .scalar (.ptr ⟨1, 0⟩ 8) }] =
-        .some (.uint .u8) from rfl,
-      show isUnsizedRigidTy 8 (.uint .u8) = false from rfl,
       show resolveIntrinsicPointeeFullTy wBody.localDecls wLayouts
         [.constant { ty := { kind := .rawPtr .not (.uint .u8), layoutIdx := 16 }, val := .scalar (.ptr ⟨1, 0⟩ 8) }]
         (.uint .u8) = { kind := .uint .u8, layoutIdx := 1 } from rfl,
@@ -12785,12 +13279,6 @@ theorem w_tb_disabled_frozen_protector_ub :
         [.ptr ⟨2, 0⟩ 8, .scalar ⟨9, 1⟩] wState.frame.locals { local_ := 1, projection := [] } (.some 1) := rfl
     rw [hD]; unfold evalRawPtrStoreCall
     simp only [show isNullThinPtr wState.memory (layoutPointerBytes wLayouts) (.ptr ⟨2, 0⟩ 8) = .some false from rfl,
-      show resolveIntrinsicPointeeTy? { defPath := "core::ptr::write_unaligned", typeArgs := [.uint .u8] }
-        wBody.localDecls wLayouts
-        [.constant { ty := { kind := .rawPtr .mut (.uint .u8), layoutIdx := 16 }, val := .scalar (.ptr ⟨2, 0⟩ 8) },
-         .constant { ty := { kind := .uint .u8, layoutIdx := 1 }, val := .scalar (.int ⟨9, 1⟩) }] =
-        .some (.uint .u8) from rfl,
-      show isUnsizedRigidTy 8 (.uint .u8) = false from rfl,
       show resolveIntrinsicPointeeFullTy wBody.localDecls wLayouts
         [.constant { ty := { kind := .rawPtr .mut (.uint .u8), layoutIdx := 16 }, val := .scalar (.ptr ⟨2, 0⟩ 8) },
          .constant { ty := { kind := .uint .u8, layoutIdx := 1 }, val := .scalar (.int ⟨9, 1⟩) }]
@@ -12827,12 +13315,6 @@ theorem w_tb_disabled_frozen_protector_ub :
         [.ptr ⟨3, 0⟩ 8, .scalar ⟨9, 1⟩] wState.frame.locals { local_ := 1, projection := [] } (.some 1) := rfl
     rw [hD]; unfold evalRawPtrStoreCall
     simp only [show isNullThinPtr wState.memory (layoutPointerBytes wLayouts) (.ptr ⟨3, 0⟩ 8) = .some false from rfl,
-      show resolveIntrinsicPointeeTy? { defPath := "core::ptr::write_unaligned", typeArgs := [.uint .u8] }
-        wBody.localDecls wLayouts
-        [.constant { ty := { kind := .rawPtr .mut (.uint .u8), layoutIdx := 16 }, val := .scalar (.ptr ⟨3, 0⟩ 8) },
-         .constant { ty := { kind := .uint .u8, layoutIdx := 1 }, val := .scalar (.int ⟨9, 1⟩) }] =
-        .some (.uint .u8) from rfl,
-      show isUnsizedRigidTy 8 (.uint .u8) = false from rfl,
       show resolveIntrinsicPointeeFullTy wBody.localDecls wLayouts
         [.constant { ty := { kind := .rawPtr .mut (.uint .u8), layoutIdx := 16 }, val := .scalar (.ptr ⟨3, 0⟩ 8) },
          .constant { ty := { kind := .uint .u8, layoutIdx := 1 }, val := .scalar (.int ⟨9, 1⟩) }]
@@ -12855,17 +13337,116 @@ theorem w_tb_disabled_frozen_protector_ub :
           [.constant { ty := { kind := .rawPtr .not (.uint .u8), layoutIdx := 16 }, val := .scalar (.ptr ⟨2, 0⟩ 8) }]
           { local_ := 13, projection := [] } (.some 1))
         (.some wBody) = MirStepNode.step sRd ∧
-      get? sRd.frame.locals 13 = .some (.init (.scalar ⟨1, 1⟩)) := ⟨_, rfl, rfl⟩
+      sRd.memory.borrows = bs4 ∧
+      sRd.memory.activeProtectors = wState.memory.activeProtectors ∧
+      get? sRd.frame.locals 13 = .some (.init (.scalar ⟨1, 1⟩)) := by
+    have hD : evalTerminator wState
+        (callTerm "core::ptr::read_unaligned" [.uint .u8]
+          [.constant { ty := { kind := .rawPtr .not (.uint .u8), layoutIdx := 16 }, val := .scalar (.ptr ⟨2, 0⟩ 8) }]
+          { local_ := 13, projection := [] } (.some 1))
+        (.some wBody) =
+      evalRawPtrLoadCall false false wState
+        { defPath := "core::ptr::read_unaligned", typeArgs := [.uint .u8] }
+        wBody.localDecls wLayouts
+        [.constant { ty := { kind := .rawPtr .not (.uint .u8), layoutIdx := 16 }, val := .scalar (.ptr ⟨2, 0⟩ 8) }]
+        [.ptr ⟨2, 0⟩ 8] wState.frame.locals { local_ := 13, projection := [] } (.some 1) := rfl
+    have hRd4C : ∃ bs4c sRd,
+        readRawPtrEndpointBytes wState wState.frame.locals wBody.localDecls wLayouts ⟨2, 0⟩ 1 =
+          .ok (bs4c, [.init 1 none]) ∧
+        let memAfterRead := { wState.memory with borrows := bs4c }
+        decodeRawPtrLoadValue wState.memory wBody.localDecls wLayouts { kind := .uint .u8, layoutIdx := 1 }
+          [.init 1 none] = .ok (.scalar ⟨1, 1⟩) ∧
+        writeRawPtrIntrinsicReturn { wState with memory := memAfterRead } wBody.localDecls wLayouts
+          wState.frame.locals { local_ := 13, projection := [] } (.some 1) (.scalar ⟨1, 1⟩) =
+          MirStepNode.step sRd ∧
+        sRd.memory.borrows = bs4c ∧
+        sRd.memory.activeProtectors = wState.memory.activeProtectors ∧
+        get? sRd.frame.locals 13 = .some (.init (.scalar ⟨1, 1⟩)) :=
+      ⟨_, _, rfl, rfl, rfl, rfl, rfl, rfl⟩
+    obtain ⟨bs4c, sRd, hRd4cEq, hDec4c, hRet4c, hBor4c, hProt4c, hLoc13c⟩ := hRd4C
+    have hPair := hRd4.symm.trans hRd4cEq
+    injection hPair with hPairEq
+    have hBsEq : bs4 = bs4c := congrArg Prod.fst hPairEq
+    refine ⟨sRd, ?_, by rw [hBsEq]; exact hBor4c, hProt4c, hLoc13c⟩
+    rw [hD]; unfold evalRawPtrLoadCall
+    simp only [show isNullThinPtr wState.memory (layoutPointerBytes wLayouts) (.ptr ⟨2, 0⟩ 8) = .some false from rfl,
+      show resolveIntrinsicPointeeFullTy wBody.localDecls wLayouts
+        [.constant { ty := { kind := .rawPtr .not (.uint .u8), layoutIdx := 16 }, val := .scalar (.ptr ⟨2, 0⟩ 8) }]
+        (.uint .u8) = { kind := .uint .u8, layoutIdx := 1 } from rfl,
+      show isUninhabitedTy wBody.localDecls wLayouts 8
+        { kind := .uint .u8, layoutIdx := 1 } = false from rfl,
+      show resolveRawPtrElemLayout? wBody.localDecls wLayouts (.uint .u8)
+        { kind := .uint .u8, layoutIdx := 1 } = .some (1, 1) from rfl,
+      show Nat.ble 1 (Nat.sub (Nat.div (scalarModulus (layoutPointerBytes wLayouts)) 2) 1) = true from rfl,
+      show Nat.beq 1 0 = false from rfl, Bool.not_false,
+      show checkRawPtrAccessAligned wState wState.frame.locals wBody.localDecls wLayouts
+        (.ptr ⟨2, 0⟩ 8) 1 true = .ok () from rfl,
+      show rawPtrIntAddrAccessStep? false wState.memory (layoutPointerBytes wLayouts) (.ptr ⟨2, 0⟩ 8) = .none from rfl,
+      hRd4, hBsEq, hDec4c, hRet4c]
+  obtain ⟨sRd, hTerm4, hRdBor4, hRdProt4, hRdLoc4⟩ := hLift4
   have hLift5 : ∃ sWr,
       evalTerminator sUniq
         (callTerm "core::ptr::write_unaligned" [.uint .u8]
           [.constant { ty := { kind := .rawPtr .mut (.uint .u8), layoutIdx := 16 }, val := .scalar (.ptr ⟨3, 0⟩ 8) },
            .constant { ty := { kind := .uint .u8, layoutIdx := 1 }, val := .scalar (.int ⟨9, 1⟩) }]
           { local_ := 1, projection := [] } (.some 1))
-        (.some wBody) = MirStepNode.step sWr := ⟨_, rfl⟩
+        (.some wBody) = MirStepNode.step sWr ∧
+      sWr.memory = mem5 ∧
+      get? sWr.frame.locals 6 = .some (.init (.aggregate 0
+        [.scalar ⟨9, 1⟩, .scalar ⟨2, 1⟩, .scalar ⟨3, 1⟩, .scalar ⟨4, 1⟩,
+         .scalar ⟨5, 1⟩, .scalar ⟨6, 1⟩, .scalar ⟨7, 1⟩, .scalar ⟨8, 1⟩])) := by
+    have hD : evalTerminator sUniq
+        (callTerm "core::ptr::write_unaligned" [.uint .u8]
+          [.constant { ty := { kind := .rawPtr .mut (.uint .u8), layoutIdx := 16 }, val := .scalar (.ptr ⟨3, 0⟩ 8) },
+           .constant { ty := { kind := .uint .u8, layoutIdx := 1 }, val := .scalar (.int ⟨9, 1⟩) }]
+          { local_ := 1, projection := [] } (.some 1))
+        (.some wBody) =
+      evalRawPtrStoreCall false false sUniq
+        { defPath := "core::ptr::write_unaligned", typeArgs := [.uint .u8] }
+        wBody.localDecls wLayouts
+        [.constant { ty := { kind := .rawPtr .mut (.uint .u8), layoutIdx := 16 }, val := .scalar (.ptr ⟨3, 0⟩ 8) },
+         .constant { ty := { kind := .uint .u8, layoutIdx := 1 }, val := .scalar (.int ⟨9, 1⟩) }]
+        [.ptr ⟨3, 0⟩ 8, .scalar ⟨9, 1⟩] sUniq.frame.locals { local_ := 1, projection := [] } (.some 1) := rfl
+    have hWr5C : ∃ locs5c mem5c sWr,
+        writeRawPtrEndpointBytes sUniq sUniq.frame.locals wBody.localDecls wLayouts ⟨3, 0⟩ [.init 9 none] =
+          .ok (locs5c, mem5c) ∧
+        writeRawPtrIntrinsicReturn { sUniq with memory := mem5c } wBody.localDecls wLayouts locs5c
+          { local_ := 1, projection := [] } (.some 1) .unit = MirStepNode.step sWr ∧
+        sWr.memory = mem5c ∧
+        get? sWr.frame.locals 6 = .some (.init (.aggregate 0
+          [.scalar ⟨9, 1⟩, .scalar ⟨2, 1⟩, .scalar ⟨3, 1⟩, .scalar ⟨4, 1⟩,
+           .scalar ⟨5, 1⟩, .scalar ⟨6, 1⟩, .scalar ⟨7, 1⟩, .scalar ⟨8, 1⟩])) :=
+      ⟨_, _, _, rfl, rfl, rfl, rfl⟩
+    obtain ⟨locs5c, mem5c, sWr, hWr5cEq, hRet5c, hMem5c, hLoc6c⟩ := hWr5C
+    have hPair := hWr5T.symm.trans hWr5cEq
+    injection hPair with hPairEq
+    have hLocsEq : locs5 = locs5c := congrArg Prod.fst hPairEq
+    have hMemEq : mem5 = mem5c := congrArg Prod.snd hPairEq
+    refine ⟨sWr, ?_, by rw [hMemEq]; exact hMem5c, hLoc6c⟩
+    rw [hD]; unfold evalRawPtrStoreCall
+    simp only [show isNullThinPtr sUniq.memory (layoutPointerBytes wLayouts) (.ptr ⟨3, 0⟩ 8) = .some false from rfl,
+      show resolveIntrinsicPointeeFullTy wBody.localDecls wLayouts
+        [.constant { ty := { kind := .rawPtr .mut (.uint .u8), layoutIdx := 16 }, val := .scalar (.ptr ⟨3, 0⟩ 8) },
+         .constant { ty := { kind := .uint .u8, layoutIdx := 1 }, val := .scalar (.int ⟨9, 1⟩) }]
+        (.uint .u8) = { kind := .uint .u8, layoutIdx := 1 } from rfl,
+      show isUninhabitedTy wBody.localDecls wLayouts 8
+        { kind := .uint .u8, layoutIdx := 1 } = false from rfl,
+      show resolveRawPtrElemLayout? wBody.localDecls wLayouts (.uint .u8)
+        { kind := .uint .u8, layoutIdx := 1 } = .some (1, 1) from rfl,
+      show Nat.ble 1 (Nat.sub (Nat.div (scalarModulus (layoutPointerBytes wLayouts)) 2) 1) = true from rfl,
+      show Nat.beq 1 0 = false from rfl, Bool.not_false,
+      show encodeRawPtrStoreValue sUniq.memory wBody.localDecls wLayouts
+        { kind := .uint .u8, layoutIdx := 1 } 1 (.scalar ⟨9, 1⟩) = .ok [.init 9 none] from rfl,
+      show checkRawPtrAccessAligned sUniq sUniq.frame.locals wBody.localDecls wLayouts
+        (.ptr ⟨3, 0⟩ 8) 1 true = .ok () from rfl,
+      show rawPtrIntAddrAccessStep? false sUniq.memory (layoutPointerBytes wLayouts) (.ptr ⟨3, 0⟩ 8) = .none from rfl,
+      hWr5T, hLocsEq, hMemEq, hRet5c]
+  obtain ⟨sWr, hTerm5, hWrMem5, hWrLoc5⟩ := hLift5
   exact ⟨⟨b1, b2, b3, rfl, rfl, rfl, rfl, rfl, rfl, rfl, hRel1, hRel2, hRel3,
-    h1.1, h1.2, h2.1, h2.2, h3.1, h3.2.1, h3.2.2, h4.1, h4.2, ⟨⟨locs5, mem5, h5.1⟩, h5.2⟩⟩,
-    hLift1, hLift2, hLift3, hLift4, hLift5⟩
+    h1.1, h1.2, h2.1, h2.2, h3.1, h3.2.1, h3.2.2, ⟨bs4, b2', loc4', tr4, hRd4, hLu4, hMiri4, hRel4'⟩⟩,
+    hLift1, hLift2, hLift3,
+    ⟨sRd, bs4, b2', loc4', tr4, hRd4, hLu4, hTerm4, hRdBor4, hRdLoc4, hMiri4, by rw [hRdProt4]; exact hRel4'⟩,
+    ⟨sWr, locs5, mem5, b3', loc5', tr5, hWr5T, hLu5, hTerm5, hWrMem5, hWrLoc5, hMiri5, hRel5'⟩⟩
 
 theorem w_maybeuninit_partial_init_union :
     ∃ (a0 a1 : Allocation AnnealProv Unit) (s1 : MachineState),
@@ -12934,7 +13515,7 @@ theorem w_maybeuninit_partial_init_union :
       LMUintTy.ptrLayout, LMUintTy.ptrTyId, LMUintTy.miriLayout, scalarLayoutData,
       translateSizeBytes, show translateAlignBytes 1 = ⟨0⟩ by decide,
       bind, Bind.bind, EStateM.bind, pure, Pure.pure, EStateM.pure, throw, throwThe,
-      MonadExceptOf.throw, EStateM.throw, Except.bind, Except.pure,
+      MonadExceptOf.throw, 
       show (Miri.ABI.Size.ofBytes 0x1000).bytes = 0x1000 from rfl,
       show Miri.ABI.Size.isAligned (Miri.ABI.Size.ofBytes 0x1000) ⟨0⟩ = .ok true by decide,
       show ((0x1000 : UInt64) == 0) = false from rfl,
@@ -12953,7 +13534,7 @@ theorem w_maybeuninit_partial_init_union :
       LMUintTy.ptrLayout, LMUintTy.ptrTyId, LMUintTy.miriLayout, scalarLayoutData,
       translateSizeBytes, show translateAlignBytes 4 = ⟨2⟩ by decide,
       bind, Bind.bind, EStateM.bind, pure, Pure.pure, EStateM.pure, throw, throwThe,
-      MonadExceptOf.throw, EStateM.throw, Except.bind, Except.pure,
+      MonadExceptOf.throw, 
       show (Miri.ABI.Size.ofBytes 0x1000).bytes = 0x1000 from rfl,
       show Miri.ABI.Size.isAligned (Miri.ABI.Size.ofBytes 0x1000) ⟨2⟩ = .ok true by decide,
       show ((0x1000 : UInt64) == 0) = false from rfl,
@@ -13143,7 +13724,7 @@ theorem w_divergences :
       Miri.Memory.Pointer.withOptionalProvenance, Miri.Memory.Scalar.fromPointer, Miri.Memory.Scalar.fromScalarInt,
       Miri.Memory.ScalarInt.size,
       show Miri.ABI.Size.fromBits Miri.ABI.PointerWidth.w64.bits = Miri.ABI.Size.ofBytes 8 from rfl,
-      bne_self_eq_false, beq_self_eq_true, Bool.false_eq_true, ↓reduceIte,
+      bne_self_eq_false, Bool.false_eq_true, ↓reduceIte,
       Miri.Interpreter.IntegerOps.computeSizeInBytes, annealTargetDataLayout, lmIsizeMax64]
     rfl
   obtain ⟨a102', hWr102, _⟩ := (vg_writeRepeatedByte_spec a102 1 0x55 4
@@ -13165,7 +13746,7 @@ theorem w_divergences :
       translateSizeBytes, show translateAlignBytes 4 = { pow2 := 2 } by decide, vgUsizeLayout,
       vg_scalar_fromPointer_toPointer, Miri.Memory.Scalar.fromScalarInt,
       bind, Bind.bind, EStateM.bind, pure, Pure.pure, EStateM.pure, throw, throwThe,
-      MonadExceptOf.throw, EStateM.throw, Except.bind, Except.pure, Except.mapError,
+      MonadExceptOf.throw, Except.bind, Except.pure, Except.mapError,
       Miri.Interpreter.Immediate.toScalar, Miri.Memory.Scalar.toTargetUsize,
       Miri.Memory.Scalar.toUInt8, Miri.Memory.Scalar.toUInt, Miri.Memory.Scalar.toBits,
       Miri.Memory.Scalar.toScalarInt, Miri.Memory.Scalar.tryToScalarInt,
@@ -13176,7 +13757,6 @@ theorem w_divergences :
       show ((Miri.ABI.Size.ofBytes 1).bytes == 0) = false from rfl,
       show (BitVec.ofNat 128 (UInt8.toNat 0x55)).toNat = 0x55 by decide,
       show (BitVec.ofNat 128 (UInt64.toNat 1)).toNat = 1 by decide,
-      show ¬ ((0x55 : Nat) > 255) by decide,
       show ¬ ((1 : Nat) > 18446744073709551615) by decide,
       show IntegerOps.computeSizeInBytes (Miri.ABI.Size.ofBytes (UInt64.ofNat 4)) (UInt64.ofNat 1) lmIsizeMax64 =
         some (Miri.ABI.Size.ofBytes (UInt64.ofNat 4)) by decide,

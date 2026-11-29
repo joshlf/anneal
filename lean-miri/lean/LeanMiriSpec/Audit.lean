@@ -29192,7 +29192,7 @@ example :
         Trusted.Rustc.V2026_06_01.MirSemantics.rawPtrEndpointWritable ep = true →
         s.memory.borrows = b1 :: b2 :: rest → s.memory.activeProtectors ≠ [] →
         b.perm = .unique → V06.RelBorrowNode b s.memory.activeProtectors locB isProtB →
-        bProt ∈ s.memory.borrows → bProt.tag ≠ tag →
+        bProt ∈ s.memory.borrows →
         Trusted.Rustc.V2026_06_01.MirSemantics.treeBorrowWriterRelatedness bProt
           (Trusted.Rustc.V2026_06_01.MirSemantics.resolveTreeBorrowWriterTag s.memory.borrows bProt (.some tag)) = .foreignAccess →
         bProt.perm = .frozen → V06.RelBorrowNode bProt s.memory.activeProtectors locProt true →
@@ -29215,9 +29215,11 @@ example :
           ep.effOff len b.targetFrameDepth = false →
         Trusted.Rustc.V2026_06_01.MirSemantics.readRootAbstractBytes s.memory ep = .some rootBytes →
         Trusted.Rustc.V2026_06_01.MirSemantics.sliceAbstractBytes rootBytes ep.effOff len = .some slice →
-        (∃ borrows', Trusted.Rustc.V2026_06_01.MirSemantics.readRawPtrEndpointBytes s locals bodyLocalDecls bodyLayouts ⟨tag, off⟩ len = .ok (borrows', slice)) ∧
-        ∃ loc' tr, Miri.TreeBorrows.Tree.LocationState.performAccess loc .Read .LocalAccess isProt = .Success loc' tr ∧
-          V06.RelBorrowNode b s.memory.activeProtectors loc' isProt) ∧
+        ∃ borrows' b' loc' tr,
+          Trusted.Rustc.V2026_06_01.MirSemantics.readRawPtrEndpointBytes s locals bodyLocalDecls bodyLayouts ⟨tag, off⟩ len = .ok (borrows', slice) ∧
+          Trusted.Rustc.V2026_06_01.MirSemantics.lookupBorrow borrows' tag = .some b' ∧
+          Miri.TreeBorrows.Tree.LocationState.performAccess loc .Read .LocalAccess isProt = .Success loc' tr ∧
+          V06.RelBorrowNode b' s.memory.activeProtectors loc' isProt) ∧
       (∀ (newBytes : List Trusted.Rustc.V2026_06_01.MirSemantics.AbstractByte) (loc : Miri.TreeBorrows.Tree.LocationState) (isProt : Bool)
          (rootBytes writtenBytes : List Trusted.Rustc.V2026_06_01.MirSemantics.AbstractByte)
          (locals' : List Trusted.Rustc.V2026_06_01.MirSemantics.LocalSlot) (mem' : Trusted.Rustc.V2026_06_01.MirSemantics.Memory),
@@ -29232,8 +29234,10 @@ example :
         Trusted.Rustc.V2026_06_01.MirSemantics.writeAbstractBytesAt rootBytes ep.effOff newBytes = .some writtenBytes →
         Trusted.Rustc.V2026_06_01.MirSemantics.commitRootAbstractBytes { s.memory with borrows := borrows₁ } locals ep writtenBytes = .ok (locals', mem') →
         Trusted.Rustc.V2026_06_01.MirSemantics.writeRawPtrEndpointBytes s locals bodyLocalDecls bodyLayouts ⟨tag, off⟩ newBytes = .ok (locals', mem') ∧
-        ∃ loc' tr, Miri.TreeBorrows.Tree.LocationState.performAccess loc .Write .LocalAccess isProt = .Success loc' tr ∧
-          V06.RelBorrowNode b s.memory.activeProtectors loc' isProt) :=
+        ∃ b' loc' tr,
+          Trusted.Rustc.V2026_06_01.MirSemantics.lookupBorrow mem'.borrows tag = .some b' ∧
+          Miri.TreeBorrows.Tree.LocationState.performAccess loc .Write .LocalAccess isProt = .Success loc' tr ∧
+          V06.RelBorrowNode b' mem'.activeProtectors loc' isProt) :=
   LeanMiriSpec.UnalignedVolatileLM.V06.rawPtr_tb_access_ub_correspondence
 
 open Miri.ABI Miri.Memory Miri.Interpreter LeanMiriSpec.Correspondence LeanMiriSpec.UnalignedVolatileLM in
@@ -29267,7 +29271,7 @@ example :
         Trusted.Rustc.V2026_08_01.MirSemantics.rawPtrEndpointWritable ep = true →
         s.memory.borrows = b1 :: b2 :: rest → s.memory.activeProtectors ≠ [] →
         b.perm = .unique → V08.RelBorrowNode b s.memory.activeProtectors locB isProtB →
-        bProt ∈ s.memory.borrows → bProt.tag ≠ tag →
+        bProt ∈ s.memory.borrows →
         Trusted.Rustc.V2026_08_01.MirSemantics.treeBorrowWriterRelatedness bProt
           (Trusted.Rustc.V2026_08_01.MirSemantics.resolveTreeBorrowWriterTag s.memory.borrows bProt (.some tag)) = .foreignAccess →
         bProt.perm = .frozen → V08.RelBorrowNode bProt s.memory.activeProtectors locProt true →
@@ -29290,9 +29294,11 @@ example :
           ep.effOff len b.targetFrameDepth = false →
         Trusted.Rustc.V2026_08_01.MirSemantics.readRootAbstractBytes s.memory ep = .some rootBytes →
         Trusted.Rustc.V2026_08_01.MirSemantics.sliceAbstractBytes rootBytes ep.effOff len = .some slice →
-        (∃ borrows', Trusted.Rustc.V2026_08_01.MirSemantics.readRawPtrEndpointBytes s locals bodyLocalDecls bodyLayouts ⟨tag, off⟩ len = .ok (borrows', slice)) ∧
-        ∃ loc' tr, Miri.TreeBorrows.Tree.LocationState.performAccess loc .Read .LocalAccess isProt = .Success loc' tr ∧
-          V08.RelBorrowNode b s.memory.activeProtectors loc' isProt) ∧
+        ∃ borrows' b' loc' tr,
+          Trusted.Rustc.V2026_08_01.MirSemantics.readRawPtrEndpointBytes s locals bodyLocalDecls bodyLayouts ⟨tag, off⟩ len = .ok (borrows', slice) ∧
+          Trusted.Rustc.V2026_08_01.MirSemantics.lookupBorrow borrows' tag = .some b' ∧
+          Miri.TreeBorrows.Tree.LocationState.performAccess loc .Read .LocalAccess isProt = .Success loc' tr ∧
+          V08.RelBorrowNode b' s.memory.activeProtectors loc' isProt) ∧
       (∀ (newBytes : List Trusted.Rustc.V2026_08_01.MirSemantics.AbstractByte) (loc : Miri.TreeBorrows.Tree.LocationState) (isProt : Bool)
          (rootBytes writtenBytes : List Trusted.Rustc.V2026_08_01.MirSemantics.AbstractByte)
          (locals' : List Trusted.Rustc.V2026_08_01.MirSemantics.LocalSlot) (mem' : Trusted.Rustc.V2026_08_01.MirSemantics.Memory),
@@ -29307,8 +29313,10 @@ example :
         Trusted.Rustc.V2026_08_01.MirSemantics.writeAbstractBytesAt rootBytes ep.effOff newBytes = .some writtenBytes →
         Trusted.Rustc.V2026_08_01.MirSemantics.commitRootAbstractBytes { s.memory with borrows := borrows₁ } locals ep writtenBytes = .ok (locals', mem') →
         Trusted.Rustc.V2026_08_01.MirSemantics.writeRawPtrEndpointBytes s locals bodyLocalDecls bodyLayouts ⟨tag, off⟩ newBytes = .ok (locals', mem') ∧
-        ∃ loc' tr, Miri.TreeBorrows.Tree.LocationState.performAccess loc .Write .LocalAccess isProt = .Success loc' tr ∧
-          V08.RelBorrowNode b s.memory.activeProtectors loc' isProt) :=
+        ∃ b' loc' tr,
+          Trusted.Rustc.V2026_08_01.MirSemantics.lookupBorrow mem'.borrows tag = .some b' ∧
+          Miri.TreeBorrows.Tree.LocationState.performAccess loc .Write .LocalAccess isProt = .Success loc' tr ∧
+          V08.RelBorrowNode b' mem'.activeProtectors loc' isProt) :=
   LeanMiriSpec.UnalignedVolatileLM.V08.rawPtr_tb_access_ub_correspondence
 
 -- Exhaustively verify standard axioms across all imported `LeanMiriSpec.*` and
