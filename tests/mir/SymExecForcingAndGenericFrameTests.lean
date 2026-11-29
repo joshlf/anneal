@@ -488,6 +488,39 @@ theorem scalar_u8_shift_by_signed_i32_literal_4_under_5000hb {a : Nat}
    evalUncheckedShl_ub_of_neg_rhs (by decide) (by decide) (by decide) (by decide),
    evalUncheckedShr_ub_of_neg_rhs false (by decide) (by decide) (by decide) (by decide)⟩
 
+set_option maxHeartbeats 5000 in
+/-- Concrete closed-term single-`rfl` evaluation of the trusted
+`evalScalarBinOp` at the extreme widths under `maxHeartbeats = 5000`: `u128`
+wrapping `3 - 5 = 2^128 - 2` and its `subWithOverflow` underflow flag, signed
+`i128` `-1 + 2 = 1`, `-1 < 2`, and arithmetic `-1 >> 4 = -1`, `u8 0xF0 >> 4`
+by the signed `i32` literal `4`, `u8 0xF0 >> (-1 : i32)` (masked to `7`), and
+`usize` `2^32 * 2^32` unchecked-multiply UB. Guards against unary
+`Nat`/`Int` recursion traps (e.g. `Int.subNatNat (2^128) k`) creeping into the
+kernel evaluation path. -/
+theorem scalar_concrete_extreme_width_rfl_under_5000hb :
+    evalScalarBinOp .sub ⟨3, 16⟩ ⟨5, 16⟩ [] emptyMemory false =
+      .ok (.scalar ⟨340282366920938463463374607431768211454, 16⟩) [] emptyMemory ∧
+    evalScalarBinOp .subWithOverflow ⟨3, 16⟩ ⟨5, 16⟩ [] emptyMemory false =
+      .ok (.aggregate 0
+        [.scalar ⟨340282366920938463463374607431768211454, 16⟩, .scalar ⟨1, 1⟩])
+        [] emptyMemory ∧
+    evalScalarBinOp .add ⟨340282366920938463463374607431768211455, 16⟩ ⟨2, 16⟩
+        [] emptyMemory true =
+      .ok (.scalar ⟨1, 16⟩) [] emptyMemory ∧
+    evalScalarBinOp .lt ⟨340282366920938463463374607431768211455, 16⟩ ⟨2, 16⟩
+        [] emptyMemory true =
+      .ok (.scalar ⟨1, 1⟩) [] emptyMemory ∧
+    evalScalarBinOp .shr ⟨340282366920938463463374607431768211455, 16⟩ ⟨4, 4⟩
+        [] emptyMemory true =
+      .ok (.scalar ⟨340282366920938463463374607431768211455, 16⟩) [] emptyMemory ∧
+    evalScalarBinOp .shr ⟨0xF0, 1⟩ ⟨4, 4⟩ [] emptyMemory false =
+      .ok (.scalar ⟨0x0F, 1⟩) [] emptyMemory ∧
+    evalScalarBinOp .shr ⟨0xF0, 1⟩ ⟨4294967295, 4⟩ [] emptyMemory false =
+      .ok (.scalar ⟨1, 1⟩) [] emptyMemory ∧
+    evalScalarBinOp .mulUnchecked ⟨4294967296, 8⟩ ⟨4294967296, 8⟩
+        [] emptyMemory false = .ub :=
+  ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
 /-! ## Pillar 3: `Anneal.PureLift.BlockCfg` Public API Compatibility Checks -/
 
 private def countdownStepBb (bb : Nat) (st : Nat) : BlockStepResult Nat Nat :=
@@ -868,6 +901,39 @@ theorem generic_memFrameExt_and_traitCallFrame_positive_suite
             | tail _ hn => nomatch hn)
     exact ⟨m₂, hM, hCan₂, hExtUnproj, hExt, h13, hRoSlice⟩
 
+/-- Descriptor-level read-only frame soundness
+(`mergeTraitCallMem_preserves_readonly_descList`) on the `[&mut H, &[u8]]`
+signature for an arbitrary symbolic window write-back: every read-only span
+of the signature (the `&[u8]` slice on allocation `11`) keeps its liveness
+and exact bytes, with no owned-heap side condition. -/
+theorem generic_readonly_descList_frame_check
+    (newWindow : List AbstractByte)
+    (hWinLen : newWindow.length = 16)
+    (hWinProv : bytesProvInTraitAllocs [] newWindow = true) :
+    let m₀ := entryMemWithCallerV2026 demoCallerMem
+    let dsMut : List OpenCallArgDesc :=
+      [.mutParamRef 16 8 ptrMutH, .closedSliceRef false 1 1 ptrSliceB 16]
+    let spans := descListSpans dsMut
+    let callCm := projectTraitCallMem m₀ spans
+    let cm' := updateCallerAllocWindow callCm 12 8 newWindow
+    ∃ m₂,
+      mergeTraitCallMem m₀ spans callCm cm' .unit = some (m₂, cm', .unit) ∧
+      ∀ sp, sp ∈ spans → sp.isWritable = false →
+        ∃ a a2,
+          findV2026Alloc sp.allocId m₀.allocs = some a ∧
+          findV2026Alloc sp.allocId m₂.allocs = some a2 ∧
+          a.live = true ∧
+          a2.live = true ∧
+          (a2.bytes.drop sp.offset).take sp.size =
+            (a.bytes.drop sp.offset).take sp.size := by
+  intro m₀ dsMut spans callCm cm'
+  have hCan₀ : CanonicalMemV2026 m₀ :=
+    canonicalMemV2026_entryMemWithCallerV2026 demoCallerMem_valid
+  have hValid : descListValidInMem m₀ dsMut = true := rfl
+  have h3 := canary_mut_hasher_and_slice_window_splice newWindow hWinLen hWinProv
+  let ⟨m₂, hM, _⟩ := h3.2.2
+  exact ⟨m₂, hM, mergeTraitCallMem_preserves_readonly_descList hCan₀ hValid hM⟩
+
 /-- Fresh callee allocation remapping in `mergeTraitCallMem`: a callee
 allocation with colliding id `3` is relocated to the fresh caller id `14`, both
 thin pointer and aggregate fat-pointer return values are rewritten accordingly,
@@ -961,10 +1027,12 @@ theorem generic_all_six_negative_guard_refutations :
 #print axioms scalar_usize_mulUnchecked_under_5000hb
 #print axioms scalar_symbolic_i64_i128_signed_arith_under_5000hb
 #print axioms scalar_u8_shift_by_signed_i32_literal_4_under_5000hb
+#print axioms scalar_concrete_extreme_width_rfl_under_5000hb
 #print axioms blockCfg_public_api_compat
 #print axioms blockCfg_while_and_handleFree_api_compat
 #print axioms generic_fuelCut_combinators_check
 #print axioms generic_memFrameExt_and_traitCallFrame_positive_suite
+#print axioms generic_readonly_descList_frame_check
 #print axioms generic_fresh_callee_alloc_remap_check
 #print axioms generic_all_six_negative_guard_refutations
 #print axioms canary_unary_shared_ref_frame_lifecycle
@@ -1056,10 +1124,12 @@ def suiteTheorems : Array Lean.Name :=
     ``scalar_usize_mulUnchecked_under_5000hb,
     ``scalar_symbolic_i64_i128_signed_arith_under_5000hb,
     ``scalar_u8_shift_by_signed_i32_literal_4_under_5000hb,
+    ``scalar_concrete_extreme_width_rfl_under_5000hb,
     ``blockCfg_public_api_compat,
     ``blockCfg_while_and_handleFree_api_compat,
     ``generic_fuelCut_combinators_check,
     ``generic_memFrameExt_and_traitCallFrame_positive_suite,
+    ``generic_readonly_descList_frame_check,
     ``generic_fresh_callee_alloc_remap_check,
     ``generic_all_six_negative_guard_refutations]
 

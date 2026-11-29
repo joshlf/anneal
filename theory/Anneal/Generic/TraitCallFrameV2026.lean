@@ -56,6 +56,14 @@ updates:
    `mergeTraitCallMem_unchanged_of_descList`), unprojected caller frame
    preservation (`mergeTraitCallMem_preserves_unprojected`), and
    single-mutable-window write-back (`mergeTraitCallMem_mut_head_splice`).
+4. **Callee-Agnostic Merge Soundness:** For ANY callee post-state `cm'`, every
+   successful merge preserves liveness and exact bytes of read-only spans
+   (`mergeTraitCallMem_preserves_readonly_spans`, and the descriptor-level
+   `mergeTraitCallMem_preserves_readonly_descList` without owned-heap side
+   conditions), and yields a `CanonicalMemV2026` post-state that is a
+   `MemFrameExtV2026` extension on every unprojected allocation, including
+   collision-free placement of remapped fresh callee allocations
+   (`mergeTraitCallMem_memFrameExt_unprojected`).
 -/
 
 namespace Anneal.Generic
@@ -3829,5 +3837,40 @@ theorem mergeTraitCallMem_mut_head_splice {mem1 : V2026ByteMem}
     · change (dMut.validInMem mem2 && descListValidInMem mem2 dsRo) = true
       rw [hMutValidM2, hRoValidM2]
       rfl
+
+/-- Theorem 6d: Signature-list read-only frame soundness. For ANY valid
+descriptor list `ds` and ANY callee post-state `cm'`, a successful
+`mergeTraitCallMem` preserves liveness and the exact byte window of every
+read-only argument span (`&P` without `UnsafeCell`, `&[T]`), whatever the callee
+did to `&mut` siblings or fresh allocations. Unlike
+`mergeTraitCallMem_preserves_readonly_spans`, no owned-heap side condition is
+needed: descriptor spans are never owned heap buffers. -/
+theorem mergeTraitCallMem_preserves_readonly_descList {mem1 mem2 : V2026ByteMem}
+    {ds : List OpenCallArgDesc} {cm' cmRemapped : V2026CallerMem}
+    {retVal retVal' : Value}
+    (hCan1 : CanonicalMemV2026 mem1)
+    (hValid : descListValidInMem mem1 ds = true)
+    (hMerge :
+      mergeTraitCallMem mem1 (descListSpans ds)
+          (projectTraitCallMem mem1 (descListSpans ds)) cm' retVal =
+        some (mem2, cmRemapped, retVal')) :
+    ∀ sp, sp ∈ descListSpans ds → sp.isWritable = false →
+      ∃ a a2,
+        findV2026Alloc sp.allocId mem1.allocs = some a ∧
+        findV2026Alloc sp.allocId mem2.allocs = some a2 ∧
+        a.live = true ∧
+        a2.live = true ∧
+        (a2.bytes.drop sp.offset).take sp.size =
+          (a.bytes.drop sp.offset).take sp.size := by
+  intro sp hsp hRo
+  have hLive := descListSpans_live_in_mem hValid
+  have ⟨a, a2, hF1, hF2, hL, hB⟩ :=
+    mergeTraitCallMem_preserves_readonly_spans hCan1 hMerge sp hsp hRo
+      (fun sp2 hsp2 _ => (hLive sp2 hsp2).1)
+  have ⟨_, a', hF1', hLiveA'⟩ := hLive sp hsp
+  rw [hF1] at hF1'
+  injection hF1' with hEq
+  rw [← hEq] at hLiveA'
+  exact ⟨a, a2, hF1, hF2, hLiveA', hL.trans hLiveA', hB⟩
 
 end Anneal.Generic
