@@ -3459,6 +3459,25 @@ theorem lm_ub_failure_reason_locks :
   · rw [lmS1SliceCaseU.eq_src]; kernel_rfl
   · rw [lmS1SliceCaseU.eq_src]; kernel_rfl
 
+/-- **LeanMiri slice UB-reason mode invariance**: the `treeBorrows` runs of the 4 slice UB cells
+(`56` null, `57` misaligned, `58` OOB, `59` `isize::MAX` overflow) fail with the IDENTICAL typed
+vendored error value as the `basic` runs locked in `lm_ub_failure_reason_locks` (no Tree Borrows access
+fault can mask them). The arithmetic / arity / layout UB cells are mode-independent by construction
+(their harness takes no `tb` argument). -/
+theorem lm_slice_ub_reason_mode_invariance :
+    lmS1SliceCase true 56 =
+      .error (.validity (.failure (.invalidScalarBits 0#128
+        { size := Miri.ABI.Size.ofBytes 8,
+          validRange := ⟨1#128, 0xffffffffffffffff#128⟩ }))) ∧
+    lmS1SliceCase true 57 =
+      .error (.step (.undefinedBehavior
+        s!"validity pointer access: {repr (Miri.Memory.AccessError.alignmentCheckFailed ⟨⟨1⟩, ⟨2⟩⟩)}")) ∧
+    lmS1SliceCase true 58 =
+      .error (.proj (.bounds 3 3)) ∧
+    lmS1SliceCase true 59 =
+      .error (.step (.undefinedBehavior "InvalidMeta(SliceTooBig)")) := by
+  refine ⟨?_, ?_, ?_, ?_⟩ <;> (rw [lmS1SliceCaseU.eq_src]; kernel_rfl)
+
 /-! ## §3. Universal Symbolic Correspondence Theorems & Exhaustive 15/15 `Stage1ExtraIntrinsic` Pin -/
 
 section UniversalLaws
@@ -4353,6 +4372,7 @@ theorem ep1_lean_miri_stage1_extra_intrinsics_capstone :
     type_of% lmS1_companions ∧
     type_of% lm_honest_unsupported_boundary_reasons ∧
     type_of% lm_ub_failure_reason_locks ∧
+    type_of% lm_slice_ub_reason_mode_invariance ∧
     type_of% @lm_d1_all_10_ops_universal_correspondence ∧
     type_of% @lm_threeWayCompare_int_correspondence ∧
     type_of% lm_threeWayCompare_char_correspondence ∧
@@ -4368,6 +4388,7 @@ theorem ep1_lean_miri_stage1_extra_intrinsics_capstone :
    lmS1TrustedObserve_table, lmS1TrustedObserve_out_of_range, lmS1TrustedObserve_mode_sensitivity,
    lmS1_trusted_agreement, lmS1Trusted_companions, lmS1_companions,
    lm_honest_unsupported_boundary_reasons, lm_ub_failure_reason_locks,
+   lm_slice_ub_reason_mode_invariance,
    @lm_d1_all_10_ops_universal_correspondence, @lm_threeWayCompare_int_correspondence,
    lm_threeWayCompare_char_correspondence, lm_threeWayCompare_total_order_and_repeatability,
    @lm_threeWayCompare_int_total_order_laws, lm_threeWayCompare_char_total_order_laws,

@@ -1311,6 +1311,62 @@ theorem mrS1Trusted_companions :
   · kernel_rfl
   · refine ⟨_, _, rfl, rfl⟩
 
+/-- Fault site `(frame depth, blockIdx, stmtIdx)` of the `stepMirFn` step that faults with `.ub`
+in a bounded Trusted run (`none` if the run does not fault with UB within `fuel`). Read straight off
+the `MachineState` that unmodified `stepMirFn` is about to step (no shadow evaluation). -/
+def s1TrustedFaultSiteAux (body : Trusted.Rustc.V2026_06_01.MirAst.CapturedMir) :
+    Nat → Trusted.Rustc.V2026_06_01.MirSemantics.MachineState → Option (Nat × Nat × Nat)
+  | 0, _ => none
+  | n + 1, s =>
+    match s1TrustedStep body (.running s) with
+    | .running s' => s1TrustedFaultSiteAux body n s'
+    | .done .ub => some (Trusted.Sequence.length s.memory.callStack, s.frame.blockIdx, s.frame.stmtIdx)
+    | .done _ => none
+
+/-- Trusted UB fault site of canonical case `idx` in mode `tb` (same callee image as
+`mrS1TrustedObserve`). -/
+def s1TrustedFaultSite (tb : Bool) (idx : Nat) : Option (Nat × Nat × Nat) :=
+  match s1CaseFixture? idx with
+  | none => none
+  | some (body, callees) =>
+    s1TrustedFaultSiteAux body s1TrustedFuel
+      (Trusted.Rustc.V2026_06_01.MirSemantics.initMachineStateWithCallees body []
+        (if tb then callees else callees.map s1EraseRetags))
+
+/-- **Anti-masking Trusted UB fault-site locks**: Trusted UB carries no message, so a `.ub` cell
+could fault at an unintended program point and still match the table. This theorem pins, for ALL
+24/24 UB cells and both UB companions, the EXACT `(frame depth, block, statement)` at which
+unmodified `stepMirFn` faults:
+* `D1` / arity cells (`4..23`, `30`, `32`, `35`) fault at the intrinsic call terminator
+  (`bb0`, statement `0` of a statement-free block);
+* `40` / `46` fault at the `size_of_val` / `align_of_val` call terminator (`bb0` stmt `6`), not
+  while building the raw slice pointer;
+* `56` (null), `57` (misaligned), and `59` (`isize::MAX` overflow) fault exactly when the
+  `&[u32]` reference is created (`bb0` stmts `7`, `11`, `7`) — NOT at the earlier `offset` (`57`);
+* `58` faults at the out-of-bounds read `(*_4)[_5]` (`bb0` stmt `10`);
+* `51` faults ONLY in `treeBorrows`, inside the callee frame (depth `1`) at the write
+  `(*_3).0 = 88` (stmt `3`), and never in `basic`;
+* companions: invalid `char` at the `three_way_compare` call (stmt `3`), nested
+  `const_eval_select` at its call (stmt `2`). -/
+theorem mrS1Trusted_ub_fault_site_locks :
+    [4, 5, 7, 8, 10, 11, 13, 14, 16, 17, 19, 20, 22, 23, 30, 32, 35, 40, 46, 56, 57, 58, 59].map
+        (fun i => (i, s1TrustedFaultSite false i)) =
+      [(4, some (0, 0, 0)), (5, some (0, 0, 0)), (7, some (0, 0, 0)), (8, some (0, 0, 0)),
+       (10, some (0, 0, 0)), (11, some (0, 0, 0)), (13, some (0, 0, 0)), (14, some (0, 0, 0)),
+       (16, some (0, 0, 0)), (17, some (0, 0, 0)), (19, some (0, 0, 0)), (20, some (0, 0, 0)),
+       (22, some (0, 0, 0)), (23, some (0, 0, 0)), (30, some (0, 0, 0)), (32, some (0, 0, 0)),
+       (35, some (0, 0, 0)), (40, some (0, 0, 6)), (46, some (0, 0, 6)), (56, some (0, 0, 7)),
+       (57, some (0, 0, 11)), (58, some (0, 0, 10)), (59, some (0, 0, 7))] ∧
+    s1TrustedFaultSite true 51 = some (1, 0, 3) ∧
+    s1TrustedFaultSite false 51 = none ∧
+    s1TrustedFaultSiteAux s1Case30InvalidCharMir s1TrustedFuel
+        (Trusted.Rustc.V2026_06_01.MirSemantics.initMachineStateWithCallees
+          s1Case30InvalidCharMir [] []) = some (0, 0, 3) ∧
+    s1TrustedFaultSiteAux s1Case35NestedSelectMir s1TrustedFuel
+        (Trusted.Rustc.V2026_06_01.MirSemantics.initMachineStateWithCallees
+          s1Case35NestedSelectMir [] [s1ConstFn999]) = some (0, 0, 2) := by
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩ <;> decide +kernel
+
 /-! ## §2. Canonical 60-Case MiniRust Program Suite on `Mach` and `MachTB` (`mrS1Observe`)
 
 Every runnable case executes a real MiniRust `Program` through unmodified `bootProgramM` /
@@ -2193,6 +2249,37 @@ theorem mr_ub_and_boundary_reason_locks :
     s1RawDynUnOpStop true false = some (.unsupported "eval_un_op UnOp::ComputeAlign for vtable pointer metadata") := by
   refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_,
           ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;> kernel_rfl
+
+/-- **MiniRust UB-reason mode invariance (`MachTB`)**: for EVERY one of the 23 mode-insensitive UB
+cells, the `MachTB` (`TreeBorrowsMemory`) run faults with the IDENTICAL MiniRust UB message as the
+`Mach` (`BasicMemory`) run locked in `mr_ub_and_boundary_reason_locks` — so no `treeBorrows` UB cell
+can be masked by an unrelated Tree Borrows access fault. (Case `51` is the unique mode-sensitive
+cell and is locked separately.) -/
+theorem mr_ub_reason_mode_invariance :
+    s1RawStop true s1MrProg4 = some (.ub "overflow in unchecked add") ∧
+    s1RawStop true s1MrProg5 = some (.ub "overflow in unchecked add") ∧
+    s1RawStop true s1MrProg7 = some (.ub "overflow in unchecked sub") ∧
+    s1RawStop true s1MrProg8 = some (.ub "overflow in unchecked sub") ∧
+    s1RawStop true s1MrProg10 = some (.ub "overflow in unchecked mul") ∧
+    s1RawStop true s1MrProg11 = some (.ub "overflow in unchecked mul") ∧
+    s1RawStop true s1MrProg13 = some (.ub "division by zero") ∧
+    s1RawStop true s1MrProg14 = some (.ub "overflow in division") ∧
+    s1RawStop true s1MrProg16 = some (.ub "modulus of remainder is zero") ∧
+    s1RawStop true s1MrProg17 = some (.ub "overflow in remainder") ∧
+    s1RawStop true s1MrProg19 = some (.ub "overflow in unchecked shift") ∧
+    s1RawStop true s1MrProg20 = some (.ub "overflow in unchecked shift") ∧
+    s1RawStop true s1MrProg22 = some (.ub "overflow in unchecked shift") ∧
+    s1RawStop true s1MrProg23 = some (.ub "overflow in unchecked shift") ∧
+    s1RawStop true s1MrProg30 = some (.ub "call ABI violation: number of arguments does not agree") ∧
+    s1RawStop true s1MrProg32 = some (.ub "call ABI violation: number of arguments does not agree") ∧
+    s1RawStop true s1MrProg35 = some (.ub "call ABI violation: number of arguments does not agree") ∧
+    s1RawStop true s1MrProg40 = some (.ub "Value::Ptr: total size exeeds isize::MAX") ∧
+    s1RawStop true s1MrProg46 = some (.ub "Value::Ptr: total size exeeds isize::MAX") ∧
+    s1RawStop true s1MrProg56 = some (.ub "Value::Ptr: null safe pointer") ∧
+    s1RawStop true s1MrProg57 = some (.ub "Value::Ptr: unaligned safe pointer") ∧
+    s1RawStop true s1MrProg58 = some (.ub "access to out-of-bounds index") ∧
+    s1RawStop true s1MrProg59 = some (.ub "Value::Ptr: total size exeeds isize::MAX") := by
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;> kernel_rfl
 
 /-! ## §3. Universal Symbolic Correspondence Theorems
 
@@ -3543,11 +3630,14 @@ theorem ep1_minirust_stage1_extra_intrinsics_capstone :
     type_of% mrS1Trusted_companions ∧
     type_of% mrS1_companions ∧
     type_of% mr_ub_and_boundary_reason_locks ∧
+    type_of% mrS1Trusted_ub_fault_site_locks ∧
+    type_of% mr_ub_reason_mode_invariance ∧
     mrS1CaseCount = s1FixtureCaseCount :=
   ⟨mrS1Observe_table, @mrS1Observe_out_of_range, mrS1Observe_mode_sensitivity,
    mrS1TrustedObserve_table, @mrS1TrustedObserve_out_of_range, mrS1TrustedObserve_mode_sensitivity,
    @mrS1_trusted_agreement, mrS1Trusted_companions, mrS1_companions,
-   mr_ub_and_boundary_reason_locks, rfl⟩
+   mr_ub_and_boundary_reason_locks, mrS1Trusted_ub_fault_site_locks,
+   mr_ub_reason_mode_invariance, rfl⟩
 
 /-- **Episode 1 MiniRust 100%-constructive universal laws capstone** (`[propext, Quot.sound]` only,
 ready for direct 100%-constructive lifting in `Stage1ExtraIntrinsicsDualSpec`). -/
@@ -3655,6 +3745,7 @@ run_cmd do
       (ns ++ `mr_rawPtr_copy_drop_inertia_universal, `Trusted.Rustc.V2026_06_01.MirSemantics.evalTerminator),
       (ns ++ `mr_rawPtr_copy_drop_inertia_universal, `MiniRustSpec.Interp.TreeBorrowsMemory.retag_ptr),
       (ns ++ `mrS1_companions, `MiniRustSpec.Interp.stepM),
+      (ns ++ `mrS1Trusted_ub_fault_site_locks, `Trusted.Rustc.V2026_06_01.MirSemantics.stepMirFn),
       (ns ++ `mr_ub_and_boundary_reason_locks, `MiniRustSpec.Interp.evalUnOpM),
       (ns ++ `mr_charTy_decode_iff, `MiniRustSpec.Interp.Type.decodeM),
       (ns ++ `mr_slice_checkPtrM_ub_laws, `MiniRustSpec.Interp.checkPtrM),
