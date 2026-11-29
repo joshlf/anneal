@@ -758,6 +758,11 @@ public structure BinModuleMeta where
   metaTaggedNames : Array Name := #[]
   /-- Non-empty extension keys `(extName, count)` across all artifact parts. -/
   nonEmptyExtKeys : Array (Name × Nat) := #[]
+  /-- Raw binary `Lean.aliasExtension` entries `(alias, target)` across every
+  `.olean*`/`.ir*` part: a module-system file imported at `.private` level only
+  exposes its final part to `getModuleEntries`, while consumers of its public
+  part see that part's aliases. -/
+  rawAliasEntries : Array (Name × Name) := #[]
 
 /-- Total O(N) reachable object walk over one compacted region (`leanprover/lean4#16737`, V-U3, V-M2).
 Validates every reachable object (including `ModuleData.entries`): `m_rc == 0`, strict tag set
@@ -1769,9 +1774,9 @@ def binValidateConstantInfo (visParts : Array OleanLayer) (ciPtr : Nat)
 def binValidateModuleDataPart (modName : Name) (visParts : Array OleanLayer) (cur : OleanLayer)
     (allowCanonicalQuot : Bool) :
     BinM (Array Name × Array Name × Bool × Std.HashMap Name (Array Name) × Array (Name × Name) ×
-      Array Violation × Array Name × Array (Name × Nat)) := do
+      Array Violation × Array Name × Array (Name × Nat) × Array (Name × Name)) := do
   if cur.isEmptyDelta then
-    return (#[], #[], false, {}, #[], #[], #[], #[])
+    return (#[], #[], false, {}, #[], #[], #[], #[], #[])
   let mut deferred : Array Violation := #[]
   let (rb, _, ro) ← MonadExcept.ofExcept (binResolvePtr visParts cur.rootPtr)
   let (rc, cs, oth, tag) := binReadObjHdr rb ro
@@ -1825,6 +1830,7 @@ def binValidateModuleDataPart (modName : Name) (visParts : Array OleanLayer) (cu
   let mut seenExtNames : NameSet := {}
   let mut rawMeta : Array Name := #[]
   let mut nonEmptyExts : Array (Name × Nat) := #[]
+  let mut rawAliases : Array (Name × Name) := #[]
   for ep in entPtrs do
     let (pb, _, po) ← MonadExcept.ofExcept (binResolvePtr visParts ep)
     let (prc, pcs, poth, ptag) := binReadObjHdr pb po
@@ -1879,6 +1885,16 @@ def binValidateModuleDataPart (modName : Name) (visParts : Array OleanLayer) (cu
       for itemPtr in elems do
         let (mn, _) ← binValidateName visParts itemPtr
         rawMeta := rawMeta.push mn
+    else if extName == `Lean.aliasExtension then
+      for itemPtr in elems do
+        let (ib, _, io) ← MonadExcept.ofExcept (binResolvePtr visParts itemPtr)
+        let (irc, ics, ioth, itag) := binReadObjHdr ib io
+        if irc == 0 && itag == 0 && ioth == 2 && ics == 24 && io + 24 <= ib.size then
+          let (an, _) ← binValidateName visParts (binFld ib io 0)
+          let (tn, _) ← binValidateName visParts (binFld ib io 1)
+          rawAliases := rawAliases.push (an, tn)
+        else
+          throw ("malformedOleanRegion", s!"malformed Lean.aliasExtension entry at offset {io}")
     else if extName == `Lean.exportAttr then
       for itemPtr in elems do
         let (ib, _, io) ← MonadExcept.ofExcept (binResolvePtr visParts itemPtr)
@@ -1889,7 +1905,8 @@ def binValidateModuleDataPart (modName : Name) (visParts : Array OleanLayer) (cu
           rawExports := rawExports.push (dn, sym)
         else
           throw ("malformedOleanRegion", s!"malformed Lean.exportAttr entry at offset {io}")
-  return (constNames, extraNames, hasAxExt, axMap, rawExports, deferred, rawMeta, nonEmptyExts)
+  return (constNames, extraNames, hasAxExt, axMap, rawExports, deferred, rawMeta, nonEmptyExts,
+    rawAliases)
 
 /-- Pure binary validator for an `.olean*` + `.ir*` chain (public entry point for production
 auditing and direct unit/adversarial testing without `importModules`). -/
@@ -1905,7 +1922,7 @@ public def validateOleanBinaryChain (modName : Name) (oleanBytes irBytes : Array
     let visParts := olLayers.push layer
     match (binValidateModuleDataPart modName visParts layer allowCanonicalQuot).run olDagSt with
     | .error (tag, msg) => throw { tag, decl := modName, module := modName, detail := msg }
-    | .ok ((cns, exs, hasAx, axMap, rawExps, defVs, rawMeta, nonEmptyExts), st') =>
+    | .ok ((cns, exs, hasAx, axMap, rawExps, defVs, rawMeta, nonEmptyExts, rawAliases), st') =>
       olDagSt := st'
       if idx == 0 then
         binMeta := { binMeta with part0ConstNames := cns.foldl (·.insert ·) {} }
@@ -1916,7 +1933,8 @@ public def validateOleanBinaryChain (modName : Name) (oleanBytes irBytes : Array
         rawExportAttrDecls := binMeta.rawExportAttrDecls ++ rawExps
         deferredViolations := binMeta.deferredViolations ++ defVs
         metaTaggedNames := binMeta.metaTaggedNames ++ rawMeta
-        nonEmptyExtKeys := binMeta.nonEmptyExtKeys ++ nonEmptyExts }
+        nonEmptyExtKeys := binMeta.nonEmptyExtKeys ++ nonEmptyExts
+        rawAliasEntries := binMeta.rawAliasEntries ++ rawAliases }
     olLayers := visParts
   let mut irLayers : Array OleanLayer := #[]
   let mut irDagSt : BinDagState := {}
@@ -1927,10 +1945,11 @@ public def validateOleanBinaryChain (modName : Name) (oleanBytes irBytes : Array
     let visParts := irLayers.push layer
     match (binValidateModuleDataPart modName visParts layer false).run irDagSt with
     | .error (tag, msg) => throw { tag, decl := modName, module := modName, detail := msg }
-    | .ok ((cns, exs, hasAx, axMap, rawExps, defVs, rawMeta, nonEmptyExts), st') =>
+    | .ok ((cns, exs, hasAx, axMap, rawExps, defVs, rawMeta, nonEmptyExts, rawAliases), st') =>
       binMeta := { binMeta with
         metaTaggedNames := binMeta.metaTaggedNames ++ rawMeta
-        nonEmptyExtKeys := binMeta.nonEmptyExtKeys ++ nonEmptyExts }
+        nonEmptyExtKeys := binMeta.nonEmptyExtKeys ++ nonEmptyExts
+        rawAliasEntries := binMeta.rawAliasEntries ++ rawAliases }
       unless cns.isEmpty do
         throw { tag := "forgedIrDecl", decl := modName, module := modName,
                 detail := s!"IR artifact part carries {cns.size} unexpected kernel constant(s)" }
@@ -1976,11 +1995,12 @@ def validateOleanParts (m : Name) (oleanParts : Array System.FilePath) (disjoint
         | .error (tag, e) =>
           reportBinaryError m p tag e
           return (parents, binMeta)
-        | .ok ((cns, exs, hasAx, axMap, rawExps, defVs, rawMeta, nonEmptyExts), st') =>
+        | .ok ((cns, exs, hasAx, axMap, rawExps, defVs, rawMeta, nonEmptyExts, rawAliases), st') =>
           dagSt := st'
           binMeta := { binMeta with
             metaTaggedNames := binMeta.metaTaggedNames ++ rawMeta
-            nonEmptyExtKeys := binMeta.nonEmptyExtKeys ++ nonEmptyExts }
+            nonEmptyExtKeys := binMeta.nonEmptyExtKeys ++ nonEmptyExts
+            rawAliasEntries := binMeta.rawAliasEntries ++ rawAliases }
           if !isIRGroup then
             if idx == 0 then
               binMeta := { binMeta with part0ConstNames := cns.foldl (·.insert ·) {} }
@@ -7539,7 +7559,9 @@ def checkCompiledModuleSurface (L : Loaded) (i : Nat) (m : Name) (data : ModuleD
       for r in rv.rules do checkExprRefs r.rhs false
   -- `export` aliases (across `.olean` and `.ir` parts).
   let isTrustedMod := m.getRoot == `Trusted
-  for (a, t) in aliasExtension.getModuleEntries env i ++ aliasExtension.getModuleIREntries env i do
+  let binAliases := match bm? with | some bm => bm.rawAliasEntries | none => #[]
+  for (a, t) in aliasExtension.getModuleEntries env i ++ aliasExtension.getModuleIREntries env i ++
+      binAliases do
     if !compiledDeclNameAdmitted m a then
       report "forbiddenExport" a m s!"malformed export alias name {a}"
     let au := stripRootAndPrivate a
