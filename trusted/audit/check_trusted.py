@@ -992,9 +992,16 @@ def check_nat_xor_propext_parity(
     """
     if not isinstance(decl_name, str) or not decl_name:
         raise Failure(1, phase, "[nanodaNatXorPropextMismatch] empty declaration name")
-    k_set = frozenset(kernel_axioms)
-    e_set = frozenset(external_axioms)
-    reachable = frozenset(reachable_consts)
+    k_list = list(kernel_axioms)
+    e_list = list(external_axioms)
+    r_list = list(reachable_consts)
+    for label, items in (("kernel_axioms", k_list), ("external_axioms", e_list), ("reachable_consts", r_list)):
+        for item in items:
+            if not isinstance(item, str) or not item:
+                raise Failure(1, phase, f"[nanodaNatXorPropextMismatch] invalid {label} entry: {item!r}")
+    k_set = frozenset(k_list)
+    e_set = frozenset(e_list)
+    reachable = frozenset(r_list)
     raw_targets = () if primitive_targets is None else tuple(primitive_targets)
     filtered_targets = filter_primitive_targets(raw_targets, reachable)
     if "propext" in (e_set - k_set) and NAT_XOR_CONST not in reachable:
@@ -1554,7 +1561,7 @@ class Checker:
                         and ((self.last_status["returncode"] == 1 and response["category"] == "policy")
                              or has_hardening_policy_tag(response["message"]))):
                     raise Failure(1, mode, response["message"]) from failure
-            if has_hardening_policy_tag(str(failure)):
+            if has_hardening_policy_tag(str(failure)) and not (self.last_status and self.last_status.get("timeout")):
                 raise Failure(1, mode, str(failure)) from failure
             raise
         try:
