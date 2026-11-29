@@ -509,15 +509,6 @@ public def isCanonicalQuotVal (qv : QuotVal) : Bool :=
     Expr.equal qv.type (canonicalQuotType qv.kind)
   | none => false
 
-/-- Validate a `.quotInfo` declaration against its origin module and canonical 4-primitive schema. -/
-public def validateQuotInfo (m : Name) (isToolchainPrelude : Bool) (qv : QuotVal) : Except Violation Unit := do
-  unless isToolchainPrelude && m == `Init.Prelude do
-    throw { tag := "forgedQuotInfo", decl := qv.name, module := m,
-            detail := s!".quotInfo declaration {qv.name} is forbidden outside pinned Init.Prelude" }
-  unless isCanonicalQuotVal qv do
-    throw { tag := "forgedQuotInfo", decl := qv.name, module := m,
-            detail := s!".quotInfo declaration {qv.name} does not match canonical Init.Prelude Quot primitive schema" }
-
 /-- Whether any hierarchical component of `n` uses the kernel's reserved `_kernel_fresh` prefix
 (`leanprover/lean4#16767`). -/
 public def hasKernelFreshComponent : Name → Bool
@@ -592,9 +583,10 @@ def walkOleanRegion (b : ByteArray) (base root : Nat) (parents : Array OleanLaye
       else if tag == 250 && o + 24 <= sz && (cs == 0 || cs >= 24) then
         let (al, ms, dp) := (readU32LE b (o + 8), readU32LE b (o + 12), readU64LE b (o + 16))
         let absMs := if ms >= 2147483648 then 4294967296 - ms else ms
+        let limbsDisjoint := dp + 8 * al <= base + o || dp >= base + o + 24
         let limbsOk := al < 2147483648 && absMs > 0 && absMs <= al &&
           dp % 8 == 0 && base + 96 <= dp && dp + 8 * al <= base + sz &&
-          readU64LE b (dp - base + 8 * (absMs - 1)) != 0
+          limbsDisjoint && readU64LE b (dp - base + 8 * (absMs - 1)) != 0
         (if limbsOk then o + max cs 24 else sz + 1, 0, o, "malformedOleanRegion")
       else (sz + 1, 0, o, "malformedOleanRegion")
     unless rc == 0 && endO <= sz do throw (errTag, s!"invalid object (tag={tag}) at offset {o}")
@@ -704,7 +696,8 @@ def binDecodeNatInfo (visParts : Array OleanLayer) (ptr : Nat) :
   let ms := readU32LE b (o + 12)
   let dp := readU64LE b (o + 16)
   unless al < 2147483648 && 0 < ms && ms < 2147483648 && ms <= al &&
-      dp % 8 == 0 && base + 96 <= dp && dp + 8 * al <= base + b.size do
+      dp % 8 == 0 && base + 96 <= dp && dp + 8 * al <= base + b.size &&
+      (dp + 8 * al <= base + o || dp >= base + o + 24) do
     throw ("malformedOleanRegion", s!"non-canonical or negative Nat LeanMPZ (alloc={al}, size={ms}) at offset {o}")
   let topLimb := readU64LE b (dp - base + 8 * (ms - 1))
   unless topLimb != 0 do
@@ -743,7 +736,8 @@ def binValidateInt (visParts : Array OleanLayer) (ptr : Nat) : BinM Unit := do
   let isNeg := ms >= 2147483648
   let absMs := if isNeg then 4294967296 - ms else ms
   unless al < 2147483648 && absMs > 0 && absMs <= al &&
-      dp % 8 == 0 && base + 96 <= dp && dp + 8 * al <= base + b.size do
+      dp % 8 == 0 && base + 96 <= dp && dp + 8 * al <= base + b.size &&
+      (dp + 8 * al <= base + o || dp >= base + o + 24) do
     throw ("malformedOleanRegion", s!"non-canonical Int LeanMPZ at offset {o}")
   let topLimb := readU64LE b (dp - base + 8 * (absMs - 1))
   unless topLimb != 0 do
@@ -1603,7 +1597,7 @@ public def validateOleanBinaryChain (modName : Name) (oleanBytes irBytes : Array
       | .ok l => pure l
       | .error (tag, msg) => throw { tag, decl := modName, module := modName, detail := msg }
     let visParts := irLayers.push layer
-    match (binValidateModuleDataPart modName visParts layer allowCanonicalQuot).run irDagSt with
+    match (binValidateModuleDataPart modName visParts layer false).run irDagSt with
     | .error (tag, msg) => throw { tag, decl := modName, module := modName, detail := msg }
     | .ok ((cns, exs, hasAx, axMap, rawExps, defVs), st') =>
       unless cns.isEmpty do
@@ -1823,7 +1817,7 @@ def preloadArtifactChecks (req : Request) (sysMods : Array Name) :
       -- `.ir.sig`/`.ir` are compacted regions in the same format and must stay disjoint from `.olean*`.
       let allowQuot := isTool && m == `Init.Prelude
       let (olLayers, meta1) ← validateOleanParts m olean #[] true true allowQuot false {}
-      let (_, meta2) ← validateOleanParts m ir olLayers true true allowQuot true meta1
+      let (_, meta2) ← validateOleanParts m ir olLayers true true false true meta1
       binMetaMap := binMetaMap.insert m meta2
       if !isTool then
         let rootStr := (firstStr.dropEnd relSuffix.length).toString
@@ -2026,22 +2020,6 @@ def mdataShallowHash (m : MData) : UInt64 :=
 @[inline] def strictU64Eq (x y : UInt64) : Bool := x == y
 theorem strictU64Eq_refl (x : UInt64) : strictU64Eq x x = true := by simp [strictU64Eq]
 
-@[inline] def strictLevelDataEq (a b : Level.Data) : Bool := strictU64Eq a b
-theorem strictLevelDataEq_refl (a : Level.Data) : strictLevelDataEq a a = true := strictU64Eq_refl a
-
-@[inline] def strictExprDataEq (a b : Expr.Data) : Bool := strictU64Eq a b
-theorem strictExprDataEq_refl (a : Expr.Data) : strictExprDataEq a a = true := strictU64Eq_refl a
-
-@[inline] def strictBinderInfoEq : BinderInfo → BinderInfo → Bool
-  | .default, .default => true
-  | .implicit, .implicit => true
-  | .strictImplicit, .strictImplicit => true
-  | .instImplicit, .instImplicit => true
-  | _, _ => false
-
-theorem strictBinderInfoEq_refl (bi : BinderInfo) : strictBinderInfoEq bi bi = true := by
-  cases bi <;> rfl
-
 /-- Deep-metadata-exact `String` equality (`O(1)` on shared heap pointers; verifies `m_length` as
 well as UTF-8 bytes on distinct allocations so forged `m_length` cannot alias an honest string). -/
 @[inline] def strictStringDeepEq (a b : String) : Bool :=
@@ -2075,262 +2053,16 @@ def strictNameDeepEqP (a b : Name) : { r : Bool // a = b → r = true } :=
 termination_by sizeOf a
 
 @[inline] def strictNameDeepEq (a b : Name) : Bool := (strictNameDeepEqP a b).1
-theorem strictNameDeepEq_refl (n : Name) : strictNameDeepEq n n = true := (strictNameDeepEqP n n).2 rfl
-
-/-- Deep-metadata-exact `Level` equality (`O(1)` on shared pointers; checks all 64 bits of
-`Level.Data` and `Name.hash` at every reachable node, preventing `Level.beq` from ignoring forged
-upper-32-bit `Level.m_data` flags/depth on distinct allocations). -/
-def strictLevelDeepEqP (a b : Level) : { r : Bool // a = b → r = true } :=
-  withPtrEqP a b fun _ =>
-    if hdata : !strictLevelDataEq a.data b.data then
-      ⟨false, by intro h; subst h; rw [strictLevelDataEq_refl] at hdata; cases hdata⟩
-    else match a, b with
-      | .zero, .zero => ⟨true, fun _ => rfl⟩
-      | .succ u1, .succ u2 =>
-        let ru := strictLevelDeepEqP u1 u2
-        ⟨ru.1, by intro h; cases h; exact ru.2 rfl⟩
-      | .max u1 v1, .max u2 v2 =>
-        let ru := strictLevelDeepEqP u1 u2
-        if hru : ru.1 then
-          let rv := strictLevelDeepEqP v1 v2
-          ⟨rv.1, by intro h; cases h; exact rv.2 rfl⟩
-        else ⟨false, by intro h; cases h; exact absurd (ru.2 rfl) hru⟩
-      | .imax u1 v1, .imax u2 v2 =>
-        let ru := strictLevelDeepEqP u1 u2
-        if hru : ru.1 then
-          let rv := strictLevelDeepEqP v1 v2
-          ⟨rv.1, by intro h; cases h; exact rv.2 rfl⟩
-        else ⟨false, by intro h; cases h; exact absurd (ru.2 rfl) hru⟩
-      | .param n1, .param n2 =>
-        ⟨strictNameDeepEq n1 n2, by intro h; cases h; exact strictNameDeepEq_refl n1⟩
-      | .mvar m1, .mvar m2 =>
-        ⟨strictNameDeepEq m1.name m2.name, by intro h; cases h; exact strictNameDeepEq_refl m1.name⟩
-      | .zero, .succ _ | .zero, .max _ _ | .zero, .imax _ _ | .zero, .param _ | .zero, .mvar _
-      | .succ _, .zero | .succ _, .max _ _ | .succ _, .imax _ _ | .succ _, .param _ | .succ _, .mvar _
-      | .max _ _, .zero | .max _ _, .succ _ | .max _ _, .imax _ _ | .max _ _, .param _ | .max _ _, .mvar _
-      | .imax _ _, .zero | .imax _ _, .succ _ | .imax _ _, .max _ _ | .imax _ _, .param _ | .imax _ _, .mvar _
-      | .param _, .zero | .param _, .succ _ | .param _, .max _ _ | .param _, .imax _ _ | .param _, .mvar _
-      | .mvar _, .zero | .mvar _, .succ _ | .mvar _, .max _ _ | .mvar _, .imax _ _ | .mvar _, .param _ =>
-        ⟨false, by intro h; cases h⟩
-termination_by sizeOf a
-
-def strictListDeepEqP {α : Type} (eqP : (x y : α) → { r : Bool // x = y → r = true })
-    (xs ys : List α) : { r : Bool // xs = ys → r = true } :=
-  withPtrEqP xs ys fun _ =>
-    match xs, ys with
-    | [], [] => ⟨true, fun _ => rfl⟩
-    | x :: xs', y :: ys' =>
-      let rh := eqP x y
-      if hrh : rh.1 then
-        let rt := strictListDeepEqP eqP xs' ys'
-        ⟨rt.1, by intro h; cases h; exact rt.2 rfl⟩
-      else ⟨false, by intro h; cases h; exact absurd (rh.2 rfl) hrh⟩
-    | [], _ :: _ | _ :: _, [] => ⟨false, by intro h; cases h⟩
-termination_by xs.length
-
-def strictSubstringRawDeepEq (a b : Substring.Raw) : { r : Bool // a = b → r = true } :=
-  withPtrEqP a b fun _ =>
-    ⟨strictStringDeepEq a.str b.str && a.startPos == b.startPos && a.stopPos == b.stopPos, by
-      intro h; subst h; simp [strictStringDeepEq_refl]⟩
-
-def strictSourceInfoDeepEq (a b : SourceInfo) : { r : Bool // a = b → r = true } :=
-  withPtrEqP a b fun _ =>
-    match a, b with
-    | .none, .none => ⟨true, fun _ => rfl⟩
-    | .synthetic p1 e1 c1, .synthetic p2 e2 c2 =>
-      ⟨p1 == p2 && e1 == e2 && c1 == c2, by intro h; cases h; simp⟩
-    | .original l1 p1 t1 e1, .original l2 p2 t2 e2 =>
-      let rl := strictSubstringRawDeepEq l1 l2
-      let rt := strictSubstringRawDeepEq t1 t2
-      ⟨rl.1 && p1 == p2 && rt.1 && e1 == e2, by intro h; cases h; simp [rl.2 rfl, rt.2 rfl]⟩
-    | .none, .synthetic .. | .none, .original ..
-    | .synthetic .., .none | .synthetic .., .original ..
-    | .original .., .none | .original .., .synthetic .. =>
-      ⟨false, by intro h; cases h⟩
-
-def strictPreresolvedDeepEq (a b : Syntax.Preresolved) : { r : Bool // a = b → r = true } :=
-  withPtrEqP a b fun _ =>
-    match a, b with
-    | .namespace n1, .namespace n2 =>
-      ⟨strictNameDeepEq n1 n2, by intro h; cases h; exact strictNameDeepEq_refl n1⟩
-    | .decl d1 fs1, .decl d2 fs2 =>
-      let rfs := strictListDeepEqP (fun x y => ⟨strictStringDeepEq x y, by intro h; subst h; exact strictStringDeepEq_refl x⟩) fs1 fs2
-      ⟨strictNameDeepEq d1 d2 && rfs.1, by intro h; cases h; simp [strictNameDeepEq_refl, rfs.2 rfl]⟩
-    | .namespace _, .decl .. | .decl .., .namespace _ => ⟨false, by intro h; cases h⟩
-
-mutual
-def strictSyntaxDeepEqP (a b : Syntax) : { r : Bool // a = b → r = true } :=
-  withPtrEqP a b fun _ =>
-    match a, b with
-    | .missing, .missing => ⟨true, fun _ => rfl⟩
-    | .atom i1 v1, .atom i2 v2 =>
-      let ri := strictSourceInfoDeepEq i1 i2
-      ⟨ri.1 && strictStringDeepEq v1 v2, by intro h; cases h; simp [ri.2 rfl, strictStringDeepEq_refl]⟩
-    | .ident i1 rv1 v1 pr1, .ident i2 rv2 v2 pr2 =>
-      let ri := strictSourceInfoDeepEq i1 i2
-      let rrv := strictSubstringRawDeepEq rv1 rv2
-      let rpr := strictListDeepEqP strictPreresolvedDeepEq pr1 pr2
-      ⟨ri.1 && rrv.1 && strictNameDeepEq v1 v2 && rpr.1, by
-        intro h; cases h; simp [ri.2 rfl, rrv.2 rfl, strictNameDeepEq_refl, rpr.2 rfl]⟩
-    | .node i1 k1 as1, .node i2 k2 as2 =>
-      let ri := strictSourceInfoDeepEq i1 i2
-      if hrik : ri.1 && strictNameDeepEq k1 k2 then
-        let ras := strictSyntaxListDeepEqP as1.toList as2.toList
-        ⟨ras.1, by intro h; cases h; exact ras.2 rfl⟩
-      else ⟨false, by intro h; cases h; simp [ri.2 rfl, strictNameDeepEq_refl] at hrik⟩
-    | .missing, .atom .. | .missing, .ident .. | .missing, .node ..
-    | .atom .., .missing | .atom .., .ident .. | .atom .., .node ..
-    | .ident .., .missing | .ident .., .atom .. | .ident .., .node ..
-    | .node .., .missing | .node .., .atom .. | .node .., .ident .. =>
-      ⟨false, by intro h; cases h⟩
-termination_by sizeOf a
-decreasing_by
-  all_goals (cases as1; simp_wf; omega)
-
-def strictSyntaxListDeepEqP (xs ys : List Syntax) : { r : Bool // xs = ys → r = true } :=
-  withPtrEqP xs ys fun _ =>
-    match xs, ys with
-    | [], [] => ⟨true, fun _ => rfl⟩
-    | x :: xs', y :: ys' =>
-      let rh := strictSyntaxDeepEqP x y
-      if hrh : rh.1 then
-        let rt := strictSyntaxListDeepEqP xs' ys'
-        ⟨rt.1, by intro h; cases h; exact rt.2 rfl⟩
-      else ⟨false, by intro h; cases h; exact absurd (rh.2 rfl) hrh⟩
-    | [], _ :: _ | _ :: _, [] => ⟨false, by intro h; cases h⟩
-termination_by sizeOf xs
-end
-
-def strictDataValueDeepEq (a b : DataValue) : { r : Bool // a = b → r = true } :=
-  withPtrEqP a b fun _ =>
-    match a, b with
-    | .ofString s1, .ofString s2 => ⟨strictStringDeepEq s1 s2, by intro h; cases h; exact strictStringDeepEq_refl s1⟩
-    | .ofBool b1, .ofBool b2 => ⟨b1 == b2, by intro h; cases h; simp⟩
-    | .ofName n1, .ofName n2 => ⟨strictNameDeepEq n1 n2, by intro h; cases h; exact strictNameDeepEq_refl n1⟩
-    | .ofNat n1, .ofNat n2 => ⟨n1 == n2, by intro h; cases h; simp⟩
-    | .ofInt i1, .ofInt i2 => ⟨i1 == i2, by intro h; cases h; simp⟩
-    | .ofSyntax s1, .ofSyntax s2 =>
-      let rs := strictSyntaxDeepEqP s1 s2
-      ⟨rs.1, by intro h; cases h; exact rs.2 rfl⟩
-    | .ofString _, .ofBool _ | .ofString _, .ofName _ | .ofString _, .ofNat _ | .ofString _, .ofInt _ | .ofString _, .ofSyntax _
-    | .ofBool _, .ofString _ | .ofBool _, .ofName _ | .ofBool _, .ofNat _ | .ofBool _, .ofInt _ | .ofBool _, .ofSyntax _
-    | .ofName _, .ofString _ | .ofName _, .ofBool _ | .ofName _, .ofNat _ | .ofName _, .ofInt _ | .ofName _, .ofSyntax _
-    | .ofNat _, .ofString _ | .ofNat _, .ofBool _ | .ofNat _, .ofName _ | .ofNat _, .ofInt _ | .ofNat _, .ofSyntax _
-    | .ofInt _, .ofString _ | .ofInt _, .ofBool _ | .ofInt _, .ofName _ | .ofInt _, .ofNat _ | .ofInt _, .ofSyntax _
-    | .ofSyntax _, .ofString _ | .ofSyntax _, .ofBool _ | .ofSyntax _, .ofName _ | .ofSyntax _, .ofNat _ | .ofSyntax _, .ofInt _ =>
-      ⟨false, by intro h; cases h⟩
-
-def strictMDataDeepEq (a b : MData) : { r : Bool // a = b → r = true } :=
-  withPtrEqP a b fun _ =>
-    let r := strictListDeepEqP (fun (p1 p2 : Name × DataValue) =>
-      let rv := strictDataValueDeepEq p1.2 p2.2
-      ⟨strictNameDeepEq p1.1 p2.1 && rv.1, by intro h; cases h; simp [strictNameDeepEq_refl, rv.2 rfl]⟩) a.entries b.entries
-    ⟨r.1, by intro h; subst h; exact r.2 rfl⟩
-
-def strictLiteralDeepEq (a b : Literal) : { r : Bool // a = b → r = true } :=
-  withPtrEqP a b fun _ =>
-    match a, b with
-    | .natVal n1, .natVal n2 => ⟨n1 == n2, by intro h; cases h; simp⟩
-    | .strVal s1, .strVal s2 => ⟨strictStringDeepEq s1 s2, by intro h; cases h; exact strictStringDeepEq_refl s1⟩
-    | .natVal _, .strVal _ | .strVal _, .natVal _ => ⟨false, by intro h; cases h⟩
-
-/-- Deep-metadata-exact `Expr` equality (`O(1)` via `withPtrEq` on shared DAG nodes; on distinct
-heap allocations verifies all 64 bits of `Expr.Data`, all 64 bits of `Level.Data`, `Name.hash`,
-`String.m_length`, and `MData`/`Syntax` at every reachable child, closing `Expr.equal`'s child
-upper-bit blind spot). -/
-def strictExprDeepEqP (a b : Expr) : { r : Bool // a = b → r = true } :=
-  withPtrEqP a b fun _ =>
-    if hdata : !strictExprDataEq a.data b.data then
-      ⟨false, by intro h; subst h; rw [strictExprDataEq_refl] at hdata; cases hdata⟩
-    else match a, b with
-      | .bvar i1, .bvar i2 => ⟨i1 == i2, by intro h; cases h; simp⟩
-      | .fvar f1, .fvar f2 => ⟨strictNameDeepEq f1.name f2.name, by intro h; cases h; exact strictNameDeepEq_refl f1.name⟩
-      | .mvar m1, .mvar m2 => ⟨strictNameDeepEq m1.name m2.name, by intro h; cases h; exact strictNameDeepEq_refl m1.name⟩
-      | .sort u1, .sort u2 =>
-        let ru := strictLevelDeepEqP u1 u2
-        ⟨ru.1, by intro h; cases h; exact ru.2 rfl⟩
-      | .const n1 us1, .const n2 us2 =>
-        if hn : strictNameDeepEq n1 n2 then
-          let rus := strictListDeepEqP strictLevelDeepEqP us1 us2
-          ⟨rus.1, by intro h; cases h; exact rus.2 rfl⟩
-        else ⟨false, by intro h; cases h; simp [strictNameDeepEq_refl] at hn⟩
-      | .app f1 x1, .app f2 x2 =>
-        let rf := strictExprDeepEqP f1 f2
-        if hrf : rf.1 then
-          let rx := strictExprDeepEqP x1 x2
-          ⟨rx.1, by intro h; cases h; exact rx.2 rfl⟩
-        else ⟨false, by intro h; cases h; exact absurd (rf.2 rfl) hrf⟩
-      | .lam n1 t1 b1 bi1, .lam n2 t2 b2 bi2 =>
-        if hnb : strictNameDeepEq n1 n2 && strictBinderInfoEq bi1 bi2 then
-          let rt := strictExprDeepEqP t1 t2
-          if hrt : rt.1 then
-            let rb := strictExprDeepEqP b1 b2
-            ⟨rb.1, by intro h; cases h; exact rb.2 rfl⟩
-          else ⟨false, by intro h; cases h; exact absurd (rt.2 rfl) hrt⟩
-        else ⟨false, by intro h; cases h; simp [strictNameDeepEq_refl, strictBinderInfoEq_refl] at hnb⟩
-      | .forallE n1 t1 b1 bi1, .forallE n2 t2 b2 bi2 =>
-        if hnb : strictNameDeepEq n1 n2 && strictBinderInfoEq bi1 bi2 then
-          let rt := strictExprDeepEqP t1 t2
-          if hrt : rt.1 then
-            let rb := strictExprDeepEqP b1 b2
-            ⟨rb.1, by intro h; cases h; exact rb.2 rfl⟩
-          else ⟨false, by intro h; cases h; exact absurd (rt.2 rfl) hrt⟩
-        else ⟨false, by intro h; cases h; simp [strictNameDeepEq_refl, strictBinderInfoEq_refl] at hnb⟩
-      | .letE n1 t1 v1 b1 nd1, .letE n2 t2 v2 b2 nd2 =>
-        if hnn : strictNameDeepEq n1 n2 && nd1 == nd2 then
-          let rt := strictExprDeepEqP t1 t2
-          if hrt : rt.1 then
-            let rv := strictExprDeepEqP v1 v2
-            if hrv : rv.1 then
-              let rb := strictExprDeepEqP b1 b2
-              ⟨rb.1, by intro h; cases h; exact rb.2 rfl⟩
-            else ⟨false, by intro h; cases h; exact absurd (rv.2 rfl) hrv⟩
-          else ⟨false, by intro h; cases h; exact absurd (rt.2 rfl) hrt⟩
-        else ⟨false, by intro h; cases h; simp [strictNameDeepEq_refl] at hnn⟩
-      | .lit l1, .lit l2 =>
-        let rl := strictLiteralDeepEq l1 l2
-        ⟨rl.1, by intro h; cases h; exact rl.2 rfl⟩
-      | .mdata m1 e1, .mdata m2 e2 =>
-        let rm := strictMDataDeepEq m1 m2
-        if hrm : rm.1 then
-          let re := strictExprDeepEqP e1 e2
-          ⟨re.1, by intro h; cases h; exact re.2 rfl⟩
-        else ⟨false, by intro h; cases h; exact absurd (rm.2 rfl) hrm⟩
-      | .proj s1 i1 e1, .proj s2 i2 e2 =>
-        if hsi : strictNameDeepEq s1 s2 && i1 == i2 then
-          let re := strictExprDeepEqP e1 e2
-          ⟨re.1, by intro h; cases h; exact re.2 rfl⟩
-        else ⟨false, by intro h; cases h; simp [strictNameDeepEq_refl] at hsi⟩
-      | .bvar _, .fvar _ | .bvar _, .mvar _ | .bvar _, .sort _ | .bvar _, .const .. | .bvar _, .app .. | .bvar _, .lam .. | .bvar _, .forallE .. | .bvar _, .letE .. | .bvar _, .lit _ | .bvar _, .mdata .. | .bvar _, .proj ..
-      | .fvar _, .bvar _ | .fvar _, .mvar _ | .fvar _, .sort _ | .fvar _, .const .. | .fvar _, .app .. | .fvar _, .lam .. | .fvar _, .forallE .. | .fvar _, .letE .. | .fvar _, .lit _ | .fvar _, .mdata .. | .fvar _, .proj ..
-      | .mvar _, .bvar _ | .mvar _, .fvar _ | .mvar _, .sort _ | .mvar _, .const .. | .mvar _, .app .. | .mvar _, .lam .. | .mvar _, .forallE .. | .mvar _, .letE .. | .mvar _, .lit _ | .mvar _, .mdata .. | .mvar _, .proj ..
-      | .sort _, .bvar _ | .sort _, .fvar _ | .sort _, .mvar _ | .sort _, .const .. | .sort _, .app .. | .sort _, .lam .. | .sort _, .forallE .. | .sort _, .letE .. | .sort _, .lit _ | .sort _, .mdata .. | .sort _, .proj ..
-      | .const .., .bvar _ | .const .., .fvar _ | .const .., .mvar _ | .const .., .sort _ | .const .., .app .. | .const .., .lam .. | .const .., .forallE .. | .const .., .letE .. | .const .., .lit _ | .const .., .mdata .. | .const .., .proj ..
-      | .app .., .bvar _ | .app .., .fvar _ | .app .., .mvar _ | .app .., .sort _ | .app .., .const .. | .app .., .lam .. | .app .., .forallE .. | .app .., .letE .. | .app .., .lit _ | .app .., .mdata .. | .app .., .proj ..
-      | .lam .., .bvar _ | .lam .., .fvar _ | .lam .., .mvar _ | .lam .., .sort _ | .lam .., .const .. | .lam .., .app .. | .lam .., .forallE .. | .lam .., .letE .. | .lam .., .lit _ | .lam .., .mdata .. | .lam .., .proj ..
-      | .forallE .., .bvar _ | .forallE .., .fvar _ | .forallE .., .mvar _ | .forallE .., .sort _ | .forallE .., .const .. | .forallE .., .app .. | .forallE .., .lam .. | .forallE .., .letE .. | .forallE .., .lit _ | .forallE .., .mdata .. | .forallE .., .proj ..
-      | .letE .., .bvar _ | .letE .., .fvar _ | .letE .., .mvar _ | .letE .., .sort _ | .letE .., .const .. | .letE .., .app .. | .letE .., .lam .. | .letE .., .forallE .. | .letE .., .lit _ | .letE .., .mdata .. | .letE .., .proj ..
-      | .lit _, .bvar _ | .lit _, .fvar _ | .lit _, .mvar _ | .lit _, .sort _ | .lit _, .const .. | .lit _, .app .. | .lit _, .lam .. | .lit _, .forallE .. | .lit _, .letE .. | .lit _, .mdata .. | .lit _, .proj ..
-      | .mdata .., .bvar _ | .mdata .., .fvar _ | .mdata .., .mvar _ | .mdata .., .sort _ | .mdata .., .const .. | .mdata .., .app .. | .mdata .., .lam .. | .mdata .., .forallE .. | .mdata .., .letE .. | .mdata .., .lit _ | .mdata .., .proj ..
-      | .proj .., .bvar _ | .proj .., .fvar _ | .proj .., .mvar _ | .proj .., .sort _ | .proj .., .const .. | .proj .., .app .. | .proj .., .lam .. | .proj .., .forallE .. | .proj .., .letE .. | .proj .., .lit _ | .proj .., .mdata .. =>
-        ⟨false, by intro h; cases h⟩
-termination_by sizeOf a
-
-@[inline] def strictExprDeepEq (a b : Expr) : Bool := (strictExprDeepEqP a b).1
 
 /-- `Expr` memo key whose `BEq` compares the full 64-bit top-level `Expr.Data` AND binder-exact
 `Expr.equal` (names, levels, literals, binder infos compared exactly), and whose `Hashable` mixes the
 full data with shallow structural discriminators.
 
-`BEq` deliberately does NOT use `strictExprDeepEq`: pure-Lean deep equality cannot detect pointer
-identity of logically-equal values (`withPtrEq` only short-circuits *identical* pointers), so two
-pointer-disjoint copies of one internally-shared DAG make it walk the DAG as a tree — exponential in
-depth (a depth-`d` `app e e` chain costs `2^d`), reachable from any `.olean` whose stored data is
-honest (the binary validator accepts such DAGs in linear time). `lean_expr_equal` is
-pointer-pair-cached and polynomial. Child cached bits that `Expr.equal` ignores (`Expr.Data` upper
-bits, `Level.Data`, `Name.hash`, `String.m_length`) are instead verified for EVERY reachable heap
-object by the pointer-linear `exprIntegrityScan` pre-pass, so a structurally equal memo hit can no
-longer hide a forged child. -/
+Child cached bits that `Expr.equal` ignores (`Expr.Data` upper bits, `Level.Data`, `Name.hash`,
+`String.m_length`, `MData.ofSyntax` `SourceInfo`) are verified for every distinct reachable heap
+object by the pointer-linear `exprIntegrityScan` pass whenever any memo hit occurs in
+`validateExprInMemoryCore` (after the strictly fuel-charged pass succeeds, so fuel cannot be
+escaped and non-DAG trees pay zero second-pass overhead). -/
 public structure StrictExprKey where
   expr : Expr
 
@@ -2609,11 +2341,12 @@ public def exprLocalDataExpected : Expr → Option Expr.Data
       (t.data.hasLevelParam || v.data.hasLevelParam || b.data.hasLevelParam))
   | .lit l => some (Expr.mkData (mixHash 3 (hash l)))
 
-/-- Per-heap-object integrity of ONE `Expr` node: its stored `data` must equal the one-level
-recomputation from its children's stored `data` (`exprLocalDataExpected`), and every cached datum it
-embeds directly must be honest: `Name.hash` + strict UTF-8 + `m_length` of its `Name`s, full
-`Level.Data` of its `Level`s (bounded walk), `Literal.strVal` UTF-8 + `m_length`, and its `MData`. -/
-public def exprNodeIntegrity (e : Expr) : Except Violation Unit := do
+/-- Per-heap-object integrity of ONE `Expr` node under a single per-node fuel budget `nodeFuel`:
+its stored `data` must equal the one-level recomputation from its children's stored `data`
+(`exprLocalDataExpected`), and every cached datum it embeds directly must be honest: `Name.hash` +
+strict UTF-8 + `m_length` of its `Name`s, full `Level.Data` of its `Level`s, `Literal.strVal` UTF-8
++ `m_length` (byte-charged), and its `MData` / `MData.ofSyntax` (`SourceInfo` included). -/
+public def exprNodeIntegrity (e : Expr) (nodeFuel : Nat := 65536) : Except Violation Unit := do
   match exprLocalDataExpected e with
   | none =>
     throw { tag := "forgedExprMData", decl := .anonymous, module := .anonymous,
@@ -2624,36 +2357,44 @@ public def exprNodeIntegrity (e : Expr) : Except Violation Unit := do
     unless storedU64 == expU64 do
       throw { tag := "forgedExprMData", decl := .anonymous, module := .anonymous,
               detail := s!"forged Expr.m_data (stored={storedU64}, expected={expU64})" }
-  let nodeFuel := 65536
+  let mut rem := nodeFuel
   match e with
-  | .fvar fv => let _ ← validateNameInMemoryCore fv.name false nodeFuel
-  | .mvar mv => let _ ← validateNameInMemoryCore mv.name false nodeFuel
+  | .fvar fv => let (_, r') ← validateNameInMemoryCore fv.name false rem; rem := r'
+  | .mvar mv => let (_, r') ← validateNameInMemoryCore mv.name false rem; rem := r'
   | .const c lvls =>
-    let _ ← validateNameInMemoryCore c false nodeFuel
-    for l in lvls do let _ ← validateLevelInMemoryCore l none false nodeFuel
-  | .sort l => let _ ← validateLevelInMemoryCore l none false nodeFuel
-  | .lam bn _ _ _ | .forallE bn _ _ _ | .letE bn _ _ _ _ => let _ ← validateNameInMemoryCore bn false nodeFuel
-  | .proj s _ _ => let _ ← validateNameInMemoryCore s false nodeFuel
+    let (_, r0) ← validateNameInMemoryCore c false rem
+    rem := r0
+    for l in lvls do
+      let (_, r') ← validateLevelInMemoryCore l none false rem
+      rem := r'
+  | .sort l => let (_, r') ← validateLevelInMemoryCore l none false rem; rem := r'
+  | .lam bn _ _ _ | .forallE bn _ _ _ | .letE bn _ _ _ _ =>
+    let (_, r') ← validateNameInMemoryCore bn false rem; rem := r'
+  | .proj s _ _ => let (_, r') ← validateNameInMemoryCore s false rem; rem := r'
   | .lit (.strVal s) =>
+    let cost := s.utf8ByteSize / 64 + 1
+    if cost > rem then
+      throw { tag := "auditFuelExhausted", decl := .anonymous, module := .anonymous,
+              detail := "Expr integrity scan Literal.strVal exhausted fuel" }
     match validateStringUtf8 s with
     | .ok () => pure ()
     | .error msg =>
       throw { tag := "invalidUtf8Literal", decl := .anonymous, module := .anonymous,
               detail := s!"invalid UTF-8 in Literal.strVal: {msg}" }
-  | .mdata m _ => let _ ← validateMDataInMemoryCore m 200000
+  | .mdata m _ => let _ ← validateMDataInMemoryCore m rem
   | .bvar _ | .app .. | .lit (.natVal _) => pure ()
 
-/-- Pointer-linear integrity pre-pass: runs `exprNodeIntegrity` on EVERY distinct heap object
-reachable from `root` via `Expr.find?` (`lean_find_expr`, which visits each shared subterm pointer
-exactly once). By induction from the leaves this establishes that every cached `Expr.Data` under
-`root` is honest, so later structural memoization (`StrictExprKey`, polynomial `Expr.equal`) can
-never skip a forged child, and pointer-disjoint copies of a shared DAG cost linear (not
-exponential) time. Per-node work is bounded by fixed `Name`/`Level`/`MData` fuel caps. -/
-public def exprIntegrityScan (root : Expr) : Except Violation Unit :=
-  match root.find? (fun e => match exprNodeIntegrity e with | .ok _ => false | .error _ => true) with
+/-- Pointer-linear integrity scan: runs `exprNodeIntegrity` (bounded by `nodeFuel`) on EVERY
+distinct heap object reachable from `root` via `Expr.find?` (`lean_find_expr`, which visits each
+shared subterm pointer exactly once). By induction from the leaves this establishes that every
+cached `Expr.Data`, `Level.Data`, `Name.hash`, `String.m_length`, and `MData.ofSyntax` `SourceInfo`
+under `root` is honest, so structural memoization (`StrictExprKey`, polynomial `Expr.equal`) can
+never skip a forged pointer-disjoint twin. -/
+public def exprIntegrityScan (root : Expr) (nodeFuel : Nat := 65536) : Except Violation Unit :=
+  match root.find? (fun e => match exprNodeIntegrity e nodeFuel with | .ok _ => false | .error _ => true) with
   | none => pure ()
   | some bad =>
-    match exprNodeIntegrity bad with
+    match exprNodeIntegrity bad nodeFuel with
     | .error v => throw v
     | .ok _ => throw { tag := "forgedExprMData", decl := .anonymous, module := .anonymous,
                        detail := "Expr integrity scan flagged a node that later re-validated (nondeterminism)" }
@@ -2661,17 +2402,21 @@ public def exprIntegrityScan (root : Expr) : Except Violation Unit :=
 /-- Core iterative `StrictExprKey`-memoized in-memory `Expr` validator returning `(root.data, rem)`
 so callers (`validateLocalContext`, `validateKernelQuery`) can thread ONE global fuel budget across
 multiple expressions. Every node, `Name`, `Level`, `MData`, `Syntax`, and `Literal.strVal` byte
-block is charged against `rem`. -/
+block is charged against `rem` BEFORE any pointer-linear integrity pass runs (preventing uncharged
+fuel escapes), and `exprIntegrityScan` is only invoked if a `StrictExprKey` memo hit actually
+occurred (zero second-pass overhead on trees while still catching every forged pointer-disjoint twin). -/
 public def validateExprInMemoryCore (root : Expr) (allowedParams? : Option NameSet := none)
     (inScopeFVars? : Option FVarIdSet := none) (checkFresh : Bool := true)
     (requireClosed : Bool := false) (fuel : Nat := 2000000) : Except Violation (Expr.Data × Nat) := do
-  -- Pointer-linear integrity pre-pass FIRST: makes the structural `StrictExprKey` memo below sound.
-  exprIntegrityScan root
   let mut doneSet : Std.HashSet StrictExprKey := {}
+  let mut hadMemoHit := false
   let mut stack : Array (Expr × Bool) := #[(root, false)]
   let mut rem := fuel
   for _ in [0 : fuel + 1] do
     if stack.isEmpty then
+      if hadMemoHit then
+        let scanNodeFuel := min fuel (max (fuel - rem + 1) 65536)
+        exprIntegrityScan root scanNodeFuel
       let d := root.data
       if requireClosed && (d.hasFVar || d.hasExprMVar || d.hasLevelMVar || d.looseBVarRange != 0) then
         throw { tag := "malformedKernelQuery", decl := .anonymous, module := .anonymous,
@@ -2684,17 +2429,21 @@ public def validateExprInMemoryCore (root : Expr) (allowedParams? : Option NameS
     let (e, expanded) := stack.back!
     stack := stack.pop
     let key : StrictExprKey := ⟨e⟩
-    if doneSet.contains key then continue
+    if doneSet.contains key then
+      hadMemoHit := true
+      continue
     if !expanded then
       stack := stack.push (e, true)
-      let pushC (st0 : Array (Expr × Bool)) (c : Expr) : Array (Expr × Bool) :=
-        if doneSet.contains ⟨c⟩ then st0 else st0.push (c, false)
-      match e with
-      | .app f a => stack := pushC (pushC stack a) f
-      | .lam _ t b _ | .forallE _ t b _ => stack := pushC (pushC stack b) t
-      | .letE _ t v b _ => stack := pushC (pushC (pushC stack b) v) t
-      | .mdata _ b | .proj _ _ b => stack := pushC stack b
-      | _ => pure ()
+      let pushC (st0 : Array (Expr × Bool) × Bool) (c : Expr) : Array (Expr × Bool) × Bool :=
+        if doneSet.contains ⟨c⟩ then (st0.1, true) else (st0.1.push (c, false), st0.2)
+      let st' := match e with
+        | .app f a => pushC (pushC (stack, hadMemoHit) a) f
+        | .lam _ t b _ | .forallE _ t b _ => pushC (pushC (stack, hadMemoHit) b) t
+        | .letE _ t v b _ => pushC (pushC (pushC (stack, hadMemoHit) b) v) t
+        | .mdata _ b | .proj _ _ b => pushC (stack, hadMemoHit) b
+        | _ => (stack, hadMemoHit)
+      stack := st'.1
+      hadMemoHit := st'.2
     else
       -- Charge every nested `Level`, `MData`, `Name`, and `Literal.strVal` step against `rem`.
       let mut lvlData : Array Level.Data := #[]
@@ -2819,13 +2568,32 @@ public def validateExprInMemory (root : Expr) (allowedParams? : Option NameSet :
     (requireClosed : Bool := false) (fuel : Nat := 2000000) : Except Violation Expr.Data :=
   (·.1) <$> validateExprInMemoryCore root allowedParams? inScopeFVars? checkFresh requireClosed fuel
 
-/-- In-memory check of `levelParams` uniqueness and `Level.param` scoping for one declaration
-(defense-in-depth alongside pre-`importModules` binary validation; never trusts cached
-`hasLevelParam`/`hasParam` bits and threads a single fuel budget). -/
+/-- Validate a `.quotInfo` declaration against its origin module, canonical 4-primitive schema,
+and full in-memory metadata integrity (`Name.hash`, `Level.Data`, `Expr.Data`, UTF-8, closedness). -/
+public def validateQuotInfo (m : Name) (isToolchainPrelude : Bool) (qv : QuotVal) : Except Violation Unit := do
+  unless isToolchainPrelude && m == `Init.Prelude do
+    throw { tag := "forgedQuotInfo", decl := qv.name, module := m,
+            detail := s!".quotInfo declaration {qv.name} is forbidden outside pinned Init.Prelude" }
+  let _ ← validateNameInMemory qv.name true
+  let mut lpSet : NameSet := {}
+  for lp in qv.levelParams do
+    let _ ← validateNameInMemory lp true
+    lpSet := lpSet.insert lp
+  let _ ← validateExprInMemory qv.type (some lpSet) (some {}) true true 4096
+  unless isCanonicalQuotVal qv do
+    throw { tag := "forgedQuotInfo", decl := qv.name, module := m,
+            detail := s!".quotInfo declaration {qv.name} does not match canonical Init.Prelude Quot primitive schema" }
+
+/-- In-memory check of `levelParams` uniqueness, `Name.hash`/UTF-8 integrity on `levelParams`, and
+`Level.param` scoping for one declaration (defense-in-depth alongside pre-`importModules` binary
+validation; never trusts cached `hasLevelParam`/`hasParam` bits and threads a single fuel budget). -/
 public def validateDeclLevelParams (ci : ConstantInfo) (m : Name) (fuel : Nat := 1000000) :
     Except Violation Unit := do
   let mut lpSet : NameSet := {}
+  let mut rem := fuel
   for lp in ci.levelParams do
+    let (_, r') ← validateNameInMemoryCore lp false rem
+    rem := r'
     if lpSet.contains lp then
       throw { tag := "forgedLevelMData", decl := ci.name, module := m,
               detail := s!"duplicate level parameter {lp}" }
@@ -2874,21 +2642,44 @@ public def validateDeclLevelParams (ci : ConstantInfo) (m : Name) (fuel : Nat :=
       | _ => pure ()
     throw { tag := "auditFuelExhausted", decl := ci.name, module := m,
             detail := "Expr Level.param scoping check exhausted fuel" }
-  let mut rem := fuel
   rem ← checkExpr ci.type rem
   if let some v := ci.value? (allowOpaque := true) then rem ← checkExpr v rem
   if let .recInfo rv := ci then
     for r in rv.rules do rem ← checkExpr r.rhs rem
 
 /-- Fast `StrictExprKey`-memoized scan of an `Expr` for any `_kernel_fresh` component in
-`fvar`/`mvar`/`const`/`proj`/binder names (`lam`/`forallE`/`letE`). Returns `some offender`
-on hit, `none` if clean, or `.error` on fuel exhaustion. -/
+`fvar`/`mvar`/`const`/`proj`/binder names (`lam`/`forallE`/`letE`) AND `Level.param`/`Level.mvar`
+names inside `.sort` and `.const` universe arguments, threading one shared `fuel` budget.
+Returns `some offender` on hit, `none` if clean, or `.error` on fuel exhaustion. -/
 public def scanExprKernelFresh (root : Expr) (fuel : Nat := 1000000) :
     Except Violation (Option Name) := do
+  let scanLevel (l : Level) (rem0 : Nat) : Except Violation (Option Name × Nat) := do
+    let mut lstack : Array Level := #[l]
+    let mut rem := rem0
+    for _ in [0 : rem0 + 1] do
+      if lstack.isEmpty then return (none, rem)
+      if rem == 0 then
+        throw { tag := "auditFuelExhausted", decl := .anonymous, module := .anonymous,
+                detail := "kernel-fresh level scan exhausted fuel" }
+      rem := rem - 1
+      let cur := lstack.back!; lstack := lstack.pop
+      match cur with
+      | .param nm => if hasKernelFreshComponent nm then return (some nm, rem)
+      | .mvar mv => if hasKernelFreshComponent mv.name then return (some mv.name, rem)
+      | .succ u => lstack := lstack.push u
+      | .max u v | .imax u v => lstack := (lstack.push v).push u
+      | .zero => pure ()
+    throw { tag := "auditFuelExhausted", decl := .anonymous, module := .anonymous,
+            detail := "kernel-fresh level scan exhausted fuel" }
   let mut seen : Std.HashSet StrictExprKey := {}
   let mut stack : Array Expr := #[root]
-  for _ in [0 : fuel] do
+  let mut rem := fuel
+  for _ in [0 : fuel + 1] do
     if stack.isEmpty then return none
+    if rem == 0 then
+      throw { tag := "auditFuelExhausted", decl := .anonymous, module := .anonymous,
+              detail := "kernel-fresh expression scan exhausted fuel" }
+    rem := rem - 1
     let cur := stack.back!; stack := stack.pop
     let key : StrictExprKey := ⟨cur⟩
     if seen.contains key then continue
@@ -2896,7 +2687,16 @@ public def scanExprKernelFresh (root : Expr) (fuel : Nat := 1000000) :
     match cur with
     | .fvar fv => if hasKernelFreshComponent fv.name then return some fv.name
     | .mvar mv => if hasKernelFreshComponent mv.name then return some mv.name
-    | .const c _ => if hasKernelFreshComponent c then return some c
+    | .sort u =>
+      let (hit?, r') ← scanLevel u rem
+      if let some off := hit? then return some off
+      rem := r'
+    | .const c lvls =>
+      if hasKernelFreshComponent c then return some c
+      for u in lvls do
+        let (hit?, r') ← scanLevel u rem
+        if let some off := hit? then return some off
+        rem := r'
     | .proj s _ b =>
       if hasKernelFreshComponent s then return some s
       stack := stack.push b
@@ -2908,7 +2708,7 @@ public def scanExprKernelFresh (root : Expr) (fuel : Nat := 1000000) :
       if hasKernelFreshComponent bn then return some bn
       stack := ((stack.push b).push v).push t
     | .mdata _ b => stack := stack.push b
-    | .bvar _ | .sort _ | .lit _ => pure ()
+    | .bvar _ | .lit _ => pure ()
   throw { tag := "auditFuelExhausted", decl := .anonymous, module := .anonymous,
           detail := "kernel-fresh expression scan exhausted fuel" }
 
@@ -2958,8 +2758,8 @@ def envConstantCount (env : Environment) : Nat :=
 
 /-- Polynomial exact `Expr` comparison for `LocalDecl` agreement: full 64-bit top-level `Expr.Data`
 plus binder-exact, pointer-pair-cached `Expr.equal`. Child cached bits are covered separately by
-running `exprIntegrityScan` on BOTH the `decls`-side and the `fvarIdToDecl`-side expressions
-(`strictExprDeepEq` is exponential on pointer-disjoint copies of a shared DAG). -/
+running fuel-bounded `exprIntegrityScan` on BOTH the `decls`-side and the `fvarIdToDecl`-side
+expressions AFTER the strictly fuel-charged `validateExprInMemoryCore` pass succeeds. -/
 @[inline] def exprTopExactEq (a b : Expr) : Bool :=
   let da : UInt64 := a.data
   let db : UInt64 := b.data
@@ -2974,11 +2774,11 @@ def localDeclExactEq : LocalDecl → LocalDecl → Bool
     exprTopExactEq t1 t2 && exprTopExactEq v1 v2 && nd1 == nd2 && k1 == k2
   | _, _ => false
 
-/-- `exprIntegrityScan` over every expression stored in a `LocalDecl`. -/
-def localDeclIntegrityScan (d : LocalDecl) : Except Violation Unit := do
-  exprIntegrityScan d.type
+/-- `exprIntegrityScan` over every expression stored in a `LocalDecl` under `nodeFuel`. -/
+def localDeclIntegrityScan (d : LocalDecl) (nodeFuel : Nat := 65536) : Except Violation Unit := do
+  exprIntegrityScan d.type nodeFuel
   match d with
-  | .ldecl _ _ _ _ v _ _ => exprIntegrityScan v
+  | .ldecl _ _ _ _ v _ _ => exprIntegrityScan v nodeFuel
   | .cdecl .. => pure ()
 
 /-- Core `LocalContext` validator returning `(inScope, remainingFuel)` so `validateKernelQuery`
@@ -3006,25 +2806,16 @@ public def validateLocalContextCore (lctx : LocalContext) (fuel : Nat := 1000000
       if inScope.contains d.fvarId then
         throw { tag := "malformedLocalContext", decl := d.fvarId.name, module := .anonymous,
                 detail := s!"duplicate fvarId {d.fvarId.name} in LocalContext.decls" }
-      match lctx.fvarIdToDecl.find? d.fvarId with
-      | some dMap =>
-        unless localDeclExactEq d dMap do
-          throw { tag := "malformedLocalContext", decl := d.fvarId.name, module := .anonymous,
-                  detail := s!"LocalContext.decls[{idx}] disagrees with fvarIdToDecl[{d.fvarId.name}]" }
-        -- The kernel resolves fvars through `fvarIdToDecl`, so its copy must be integrity-checked
-        -- too (pointer-linear; an identical pointer is simply re-scanned).
-        localDeclIntegrityScan dMap
-      | none =>
-        throw { tag := "malformedLocalContext", decl := d.fvarId.name, module := .anonymous,
-                detail := s!"LocalDecl {d.fvarId.name} at slot {idx} missing from fvarIdToDecl" }
+      let some dMap := lctx.fvarIdToDecl.find? d.fvarId
+        | throw { tag := "malformedLocalContext", decl := d.fvarId.name, module := .anonymous,
+                  detail := s!"LocalDecl {d.fvarId.name} at slot {idx} missing from fvarIdToDecl" }
       let checkLocalExpr (e : Expr) (r0 : Nat) : Except Violation Nat := do
         let (ed, r') ← validateExprInMemoryCore e none (some inScope) true false r0
         if ed.looseBVarRange != 0 || ed.hasExprMVar || ed.hasLevelMVar then
           throw { tag := "malformedLocalContext", decl := d.fvarId.name, module := .anonymous,
                   detail := s!"LocalDecl {d.fvarId.name} expression contains loose bvars or mvars" }
         return r'
-      -- Check telescopic scoping: `d.type` (and `d.value` for `ldecl`) may only mention strictly
-      -- earlier `inScope` fvars (if an fvar is in `lctx.fvarIdToDecl` at >= idx, report malformedLocalContext).
+      -- Check telescopic scoping FIRST (strictly charging `rem`) before comparing or scanning `dMap`.
       let checkTelescopic (e : Expr) (r0 : Nat) : Except Violation Nat :=
         match checkLocalExpr e r0 with
         | .ok r' => pure r'
@@ -3037,10 +2828,18 @@ public def validateLocalContextCore (lctx : LocalContext) (fuel : Nat := 1000000
       match d with
       | .ldecl _ _ _ _ val _ _ => rem ← checkTelescopic val rem
       | .cdecl .. => pure ()
+      unless localDeclExactEq d dMap do
+        throw { tag := "malformedLocalContext", decl := d.fvarId.name, module := .anonymous,
+                detail := s!"LocalContext.decls[{idx}] disagrees with fvarIdToDecl[{d.fvarId.name}]" }
+      -- The kernel resolves fvars through `fvarIdToDecl`, so its copy must be integrity-checked
+      -- under a node budget bounded by the caller's `fuel`.
+      let scanNodeFuel := min fuel (max (fuel - rem + 1) 65536)
+      localDeclIntegrityScan dMap scanNodeFuel
       inScope := inScope.insert d.fvarId
       countInDecls := countInDecls + 1
   -- Reverse direction: every `(k, d)` in `fvarIdToDecl` must map `k == d.fvarId` to `decls[d.index]`.
   let mapEntries := lctx.fvarIdToDecl.foldl (init := #[]) fun acc k d => acc.push (k, d)
+  let revScanNodeFuel := min fuel (max (fuel - rem + 1) 65536)
   for (k, d) in mapEntries do
     if rem == 0 then
       throw { tag := "auditFuelExhausted", decl := k.name, module := .anonymous,
@@ -3061,7 +2860,7 @@ public def validateLocalContextCore (lctx : LocalContext) (fuel : Nat := 1000000
       unless localDeclExactEq d dSlot do
         throw { tag := "malformedLocalContext", decl := k.name, module := .anonymous,
                 detail := s!"fvarIdToDecl entry {k.name} disagrees with decls[{d.index}]" }
-      localDeclIntegrityScan d
+      localDeclIntegrityScan d revScanNodeFuel
     | none =>
       throw { tag := "malformedLocalContext", decl := k.name, module := .anonymous,
               detail := s!"fvarIdToDecl entry {k.name} points to empty slot {d.index}" }

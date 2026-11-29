@@ -852,6 +852,7 @@ def _walk_region(data: bytes, base: int, root: int, parents) -> set:
             ok = (
                 alloc >= 0 and abs_msz > 0 and abs_msz <= alloc
                 and (dptr & 7) == 0 and base + 96 <= dptr and dptr + 8 * alloc <= base + size
+                and (dptr + 8 * alloc <= base + o or dptr >= base + o + 24)
                 and u64(dptr - base + 8 * (abs_msz - 1)) != 0
             )
             end, n, at = (o + max(cs, 24) if ok else size + 1), 0, o
@@ -866,7 +867,7 @@ def _walk_region(data: bytes, base: int, root: int, parents) -> set:
                     seen.add(c)
                     stack.append(c)
             elif not (c & 1 or any(c in ps for ps in parents)):
-                raise ValueError(f"pointer {c:#x} at offset {o} escapes the region")
+                raise ValueError(f"pointer {c:#x} at offset {o} escapes the region [malformedOleanRegion]")
     return seen
 
 
