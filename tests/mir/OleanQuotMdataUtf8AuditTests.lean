@@ -3136,6 +3136,60 @@ def runVS5ExternZero (ctx : HarnessCtx) : CoreM Unit := do
   IO.println s!"  tags={tagsZ2}"
   IO.println s!"  why={whyZ2}"
 
+/-- V-S5 on a non-`module` file, whose compiled IR lives in the `.olean`
+`IR.declMapExt` table itself (`getModuleEntries`, not `getModuleIREntries`):
+a duplicated `IR.Decl`, and a forged `IR.Decl.extern` stub with a
+well-formed `ExternAttrData` but no `@[extern]` attribute. -/
+def runVS5NonModuleIR (ctx : HarnessCtx) : CoreM Unit := do
+  let { tmpDir, sysroot, childPath, leanBin, runnerPath, reqDir, .. } := ctx
+  let tw ← IO.FS.readBinFile (tmpDir / "vm2_src" / "VM2Twin.olean")
+  let twBase := baseAddrOf tw
+  let ents := arrElemsOf tw (rU64 tw (rootOffOf tw + 40))
+  let mut dm? : Option (Nat × Nat × Nat) := none
+  for h : idx in [0 : ents.size] do
+    let po := ents[idx] - twBase
+    let ep := rU64 tw (po + 8)
+    if let some en := decodeNameAt tw ep then
+      if (en.toString.splitOn "declMapExt").length > 1 then
+        dm? := some (idx, ep, rU64 tw (po + 16))
+  let some (dmIdx, dmNamePtr, dmArrPtr) := dm?
+    | throwError "IR.declMapExt not found in VM2Twin.olean"
+  let decls := arrElemsOf tw dmArrPtr
+  let mut fn? : Option (Nat × Nat × Nat × Nat) := none
+  for h : idx in [0 : decls.size] do
+    let doff := decls[idx] - twBase
+    let fPtr := rU64 tw (doff + 8)
+    if decodeNameAt tw fPtr == some `twinFn then
+      fn? := some (idx, fPtr, rU64 tw (doff + 16), rU64 tw (doff + 24))
+  let some (fnIdx, fPtr, xsPtr, tyPtr) := fn?
+    | throwError "twinFn IR.Decl not found in VM2Twin.olean"
+  let rebuild (b : ByteArray) (newDecls : Array Nat) : ByteArray :=
+    let (b1, arr) := appendArray b newDecls
+    let (b2, pair) := appendProd b1 dmNamePtr arr
+    let (b3, newEnts) := appendArray b2 (ents.set! dmIdx pair)
+    appendModuleDataRoot b3 (slot4? := some newEnts)
+  let dupBytes := rebuild tw (decls.push decls[fnIdx]!)
+  -- `ExternAttrData.mk [.opaque]` (1-field unboxed structure: a `List`).
+  let (s0, extData) := appendListCons tw 7 1
+  let (s1, extDecl) := appendIrExternDecl s0 fPtr xsPtr tyPtr extData
+  let stubBytes := rebuild s1 (decls.set! fnIdx extDecl)
+  let cases : Array (String × String × ByteArray × String) := #[
+    ("vs5_nonmod_dup_irdecl", "VS5_nonmodule_dup_irdecl", dupBytes,
+      "duplicate IR declaration entry in module table"),
+    ("vs5_nonmod_extern_stub", "VS5_nonmodule_extern_stub", stubBytes,
+      "forged IR.Decl.extern stub without @[extern]")]
+  for (lbl, title, bytes, needle) in cases do
+    let d := tmpDir / lbl
+    IO.FS.createDirAll d
+    IO.FS.writeBinFile (d / "VM2Twin.olean") bytes
+    let binRes := binErrTag (validateOleanBinaryChain `VM2Twin #[bytes] #[])
+    let (_, ok, _, tags, _) ← runAuditorCLI leanBin runnerPath childPath sysroot reqDir lbl
+      #[("VM2Twin", #[d / "VM2Twin.olean"], #[])] #["VM2Twin"] #["VM2Twin"]
+    let why ← cliWhy reqDir lbl needle
+    IO.println s!"{title}: bin={binRes} ok={ok}"
+    IO.println s!"  tags={tags}"
+    IO.println s!"  why={why}"
+
 def runVS5IrHijack (ctx : HarnessCtx) : CoreM (Array Json) := do
   let { tmpDir, sysroot, childPath, leanBin, runnerPath, reqDir, .. } := ctx
   let vq1Src := tmpDir / "vq1_src"
@@ -3947,6 +4001,7 @@ def runVN6Parity (ctx : HarnessCtx) : CoreM (Array Json) := do
   runUntamperedBatch ctx
   pyCases := pyCases ++ (← runVS5Exports ctx)
   runVS5ExternZero ctx
+  runVS5NonModuleIR ctx
   pyCases := pyCases ++ (← runVS5IrHijack ctx)
   pyCases := pyCases ++ (← runVN6Ext ctx)
   runVN6Scc ctx
@@ -4357,6 +4412,12 @@ VS5_zero_const: hon=0/true/true/none orphanOk=false
 VS5_zero_orphan_ir: ok=false
   tags=environmentLoadFailed=1,forgedIrDecl=1,shadowedConstant=1
   why=orphan IR declaration on zero-constant module
+VS5_nonmodule_dup_irdecl: bin=OK ok=false
+  tags=environmentLoadFailed=1,forgedIrDecl=1
+  why=duplicate IR declaration entry in module table
+VS5_nonmodule_extern_stub: bin=OK ok=false
+  tags=environmentLoadFailed=1,forgedIrDecl=1
+  why=forged IR.Decl.extern stub without @[extern]
 VS5_ir_nonempty_consts: ok=false
   tags=forgedIrDecl=1,oleanBinaryInvalid=1
   why=IR artifact part carries 2 unexpected kernel constant(s)
