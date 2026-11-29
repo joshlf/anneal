@@ -109,7 +109,7 @@ private theorem optionMatch_ok_elim {α β : Type} {o : Option α}
     (match (generalizing := false) o with
      | some a => f a
      | none => .fail) = .ok y → P := by
-  cases o with
+  induction o with
   | none => exact evalOutcome_fail_ne_ok
   | some a => exact k a rfl
 
@@ -123,10 +123,10 @@ private theorem optionBoolMatch_ok_elim {β : Type} {o : Option Bool}
      | some false => e
      | some true => t
      | none => .fail) = .ok y → P := by
-  cases o with
+  induction o with
   | none => exact evalOutcome_fail_ne_ok
   | some b =>
-    cases b with
+    induction b with
     | false => exact kF rfl
     | true => exact kT rfl
 
@@ -137,10 +137,10 @@ private theorem prependGuardedWrap_ne_continuing {Val : Type}
     {res : EvalOutcome (ExecFlow Val)} {st : SymState Val} {P : Prop} :
     prependGuardedWrap wrap1 clean1 wrapMut1 res = .ok (.continuing st) →
       P := by
-  cases res with
+  induction res with
   | fail => exact evalOutcome_fail_ne_ok
   | ok flow =>
-    cases flow with
+    induction flow with
     | continuing _ =>
       intro h; exact execFlow_guarded_ne_continuing (EvalOutcome.ok.inj h)
     | returned _ _ _ =>
@@ -148,16 +148,26 @@ private theorem prependGuardedWrap_ne_continuing {Val : Type}
     | guardedContinuing _ _ _ _ =>
       intro h; exact execFlow_guarded_ne_continuing (EvalOutcome.ok.inj h)
 
-/-- A `match` on an `Option Bool` (`some false` first) that is `some b` takes
-the arm of `b`. -/
-private theorem optionBoolMatchFT_some {β : Type} {o : Option Bool} {b : Bool}
-    (h : o = some b) (e t d : β) :
+/-- A two-level `match` on `Option` and `Option Bool` (`some false` first)
+reduces to `bif b then t else e` when the outer option is `some a` and the
+inner `Option Bool` is `some b`. -/
+private theorem optionBoolBranchFT_some {α β : Type}
+    {o : Option α} {a : α} {g : α → Option Bool} {b : Bool}
+    (h1 : o = some a) (h2 : g a = some b)
+    (e t : β) (d1 : α → β) (d0 : β) :
     (match (generalizing := false) o with
-     | some false => e
-     | some true => t
-     | none => d) = bif b then t else e := by
-  subst h
-  cases b <;> rfl
+     | some x =>
+       match g x with
+       | some false => e
+       | some true => t
+       | none => d1 x
+     | none => d0) = bif b then t else e := by
+  subst h1
+  dsimp only
+  rw [h2]
+  induction b with
+  | false => rfl
+  | true => rfl
 
 /-- A loop whose condition is `false` falls through at once, whatever its
 fuel. -/
@@ -166,17 +176,19 @@ private theorem runWhileFlowSteps_exit {Val : Type} {alg : ValAlgebra Val}
     (evalBody : SymState Val → EvalOutcome (ExecFlow Val))
     (hCond : evalRval alg cond s = some cv)
     (hBool : alg.asBool cv = some false) (fuel : Nat) :
-    runWhileFlowSteps alg cond evalBody fuel s = .ok (.continuing s) := by
-  cases fuel with
-  | zero =>
-    refine (runWhileFlowSteps_zero alg cond evalBody s).trans
-      ((optionMatch_some hCond _ _).trans ?_)
-    exact congrArg (fun ob => match ob with
-      | some false => EvalOutcome.ok (ExecFlow.continuing s)
-      | _ => .fail) hBool
-  | succ k =>
-    exact (runWhileFlowSteps_succ alg cond evalBody k s).trans
-      ((optionMatch_some hCond _ _).trans (optionBoolMatchFT_some hBool _ _ _))
+    runWhileFlowSteps alg cond evalBody fuel s = .ok (.continuing s) :=
+  Nat.casesOn
+    (motive := fun n =>
+      runWhileFlowSteps alg cond evalBody n s = .ok (.continuing s))
+    fuel
+    ((runWhileFlowSteps_zero alg cond evalBody s).trans
+      ((optionMatch_some hCond _ _).trans
+        (congrArg (fun ob => match ob with
+          | some false => EvalOutcome.ok (ExecFlow.continuing s)
+          | _ => .fail) hBool)))
+    (fun k =>
+      (runWhileFlowSteps_succ alg cond evalBody k s).trans
+        (optionBoolBranchFT_some hCond hBool _ _ _ _))
 
 /-- A loop iteration whose condition is `true` and whose body falls through
 continues from the final state of the body with one unit less fuel. -/
@@ -189,8 +201,7 @@ private theorem runWhileFlowSteps_iter {Val : Type} {alg : ValAlgebra Val}
     runWhileFlowSteps alg cond evalBody (k + 1) s =
       runWhileFlowSteps alg cond evalBody k s' := by
   refine (runWhileFlowSteps_succ alg cond evalBody k s).trans
-    ((optionMatch_some hCond _ _).trans
-      ((optionBoolMatchFT_some hBool _ _ _).trans ?_))
+    ((optionBoolBranchFT_some hCond hBool _ _ _ _).trans ?_)
   rw [hBody]
   rfl
 
@@ -202,19 +213,30 @@ private theorem runWhileFlowSteps_zero_elim {Val : Type}
     {s sF : SymState Val} {P : SymState Val → Prop}
     (h : runWhileFlowSteps alg cond evalBody 0 s = .ok (.continuing sF))
     (hExit : ∀ cv, evalRval alg cond sF = some cv →
-      alg.asBool cv = some false → P sF) : P s := by
-  revert h
-  rw [runWhileFlowSteps_zero]
-  refine optionMatch_ok_elim fun cv hCond => ?_
-  cases hBool : alg.asBool cv with
-  | none => exact evalOutcome_fail_ne_ok
-  | some b =>
-    cases b with
-    | true => exact evalOutcome_fail_ne_ok
-    | false =>
-      intro h
-      have hSt : s = sF := ExecFlow.continuing.inj (EvalOutcome.ok.inj h)
-      exact hSt ▸ hExit cv (hSt ▸ hCond) hBool
+      alg.asBool cv = some false → P sF) : P s :=
+  optionMatch_ok_elim
+    (fun cv hCond =>
+      Option.casesOn
+        (motive := fun ob =>
+          alg.asBool cv = ob →
+          (match ob with
+           | some false => EvalOutcome.ok (ExecFlow.continuing s)
+           | _ => .fail) = .ok (.continuing sF) → P s)
+        (alg.asBool cv)
+        (fun _ => evalOutcome_fail_ne_ok)
+        (fun b => Bool.casesOn
+          (motive := fun b =>
+            alg.asBool cv = some b →
+            (match some b with
+             | some false => EvalOutcome.ok (ExecFlow.continuing s)
+             | _ => .fail) = .ok (.continuing sF) → P s)
+          b
+          (fun hBool h =>
+            have hSt : s = sF := ExecFlow.continuing.inj (EvalOutcome.ok.inj h)
+            hSt ▸ hExit cv (hSt ▸ hCond) hBool)
+          (fun _ => evalOutcome_fail_ne_ok))
+        rfl)
+    h
 
 /-- Inversion of a `runWhileFlowSteps` run with fuel `k + 1` that falls
 through: either the condition is `false` in the final state, which is the
@@ -240,10 +262,11 @@ private theorem runWhileFlowSteps_succ_elim {Val : Type}
       have hSt : s = sF := ExecFlow.continuing.inj (EvalOutcome.ok.inj h)
       hSt ▸ hExit cv (hSt ▸ hCond) hBool)
     (fun hBool => ?_)
-  cases hBody : evalBody s with
+  generalize hBody : evalBody s = r
+  induction r with
   | fail => exact evalOutcome_fail_ne_ok
   | ok flow =>
-    cases flow with
+    induction flow with
     | continuing s' => exact hIter cv s' hCond hBool hBody
     | returned _ _ _ =>
       intro h; exact execFlow_returned_ne_continuing (EvalOutcome.ok.inj h)
@@ -273,34 +296,41 @@ theorem runWhileFlowSteps_cutpoint_sound {Val : Type} (alg : ValAlgebra Val)
         Inv sFinal ∧
         (Exists fun cv =>
           evalRval alg cond sFinal = some cv ∧ alg.asBool cv = some false) := by
+  let Post (fuel : Nat) (s : SymState Val) : Prop :=
+    Exists fun sFinal =>
+      runWhileFlowSteps alg cond evalBody fuel s = .ok (.continuing sFinal) ∧
+      Inv sFinal ∧
+      (Exists fun cv =>
+        evalRval alg cond sFinal = some cv ∧ alg.asBool cv = some false)
+  have step : ∀ fuel s, Inv s →
+      (∀ cv s', evalRval alg cond s = some cv →
+        alg.asBool cv = some true →
+        evalBody s = .ok (.continuing s') →
+        Inv s' → rank s' < rank s → Post fuel s) →
+      Post fuel s :=
+    fun fuel s hInv hCont =>
+      (hStep s hInv).elim fun cv hcv =>
+        hcv.2.elim
+          (fun hBool =>
+            ⟨s, runWhileFlowSteps_exit evalBody hcv.1 hBool fuel, hInv, cv,
+              hcv.1, hBool⟩)
+          (fun hTrue =>
+            hTrue.2.elim fun s' hs' =>
+              hCont cv s' hcv.1 hTrue.1 hs'.1 hs'.2.1 hs'.2.2)
   intro fuel
   induction fuel with
   | zero =>
-    intro s hInv hRank
-    exact (hStep s hInv).elim fun cv hcv =>
-      hcv.2.elim
-        (fun hBool =>
-          ⟨s, runWhileFlowSteps_exit evalBody hcv.1 hBool 0, hInv, cv,
-            hcv.1, hBool⟩)
-        (fun hTrue =>
-          hTrue.2.elim fun s' hs' =>
-            absurd (Nat.lt_of_lt_of_le hs'.2.2 hRank)
-              (Nat.not_lt_zero (rank s')))
+    exact fun s hInv hRank =>
+      step 0 s hInv fun _ s' _ _ _ _ hLt =>
+        absurd (Nat.lt_of_lt_of_le hLt hRank) (Nat.not_lt_zero (rank s'))
   | succ k ih =>
-    intro s hInv hRank
-    exact (hStep s hInv).elim fun cv hcv =>
-      hcv.2.elim
-        (fun hBool =>
-          ⟨s, runWhileFlowSteps_exit evalBody hcv.1 hBool (k + 1), hInv, cv,
-            hcv.1, hBool⟩)
-        (fun hTrue =>
-          hTrue.2.elim fun s' hs' =>
-            (ih s' hs'.2.1
-              (Nat.le_of_lt_succ (Nat.lt_of_lt_of_le hs'.2.2 hRank))).elim
-              fun sFinal h =>
-                ⟨sFinal,
-                  (runWhileFlowSteps_iter hcv.1 hTrue.1 hs'.1 k).trans h.1,
-                  h.2⟩)
+    exact fun s hInv hRank =>
+      step (k + 1) s hInv fun cv s' hCond hTrue hBody hInv' hLt =>
+        (ih s' hInv'
+          (Nat.le_of_lt_succ (Nat.lt_of_lt_of_le hLt hRank))).elim
+          fun sFinal h =>
+            ⟨sFinal, (runWhileFlowSteps_iter hCond hTrue hBody k).trans h.1,
+              h.2⟩
 
 /-- Terminator of a `BasicBlock Val`. -/
 inductive BlockTerm (Val : Type) where
@@ -938,7 +968,9 @@ private theorem optionRet_spec_sound {Ret : Type} {onFault : Prop}
       (match (generalizing := false) o with
        | some v => .ret v
        | none => .fault) PostRet := by
-  cases o <;> exact h
+  induction o with
+  | none => exact h
+  | some _ => exact h
 
 /-- A wrapped run (`.jumpWrapped` / `.convergedJump`) meets `BlockCfgSpec`
 when the inner run does and the wrapper preserves `PostRet`. -/
@@ -957,7 +989,7 @@ private theorem wrapped_spec_sound {Ret : Type} {onFault : Prop}
          | none => .fault
        | .diverged => .diverged
        | .fault => .fault) PostRet := by
-  cases r with
+  induction r with
   | ret v => exact optionRet_spec_sound (wrapRet v) (hWrap v hr)
   | diverged => exact True.intro
   | fault => exact hr
@@ -981,12 +1013,15 @@ private theorem branch_spec_sound {Ret : Type} {onFault : Prop}
        | .fault, _ => .fault
        | _, .fault => .fault
        | _, _ => .diverged) PostRet := by
-  cases rT with
+  induction rT with
   | fault => exact hT
-  | diverged => cases rF with
+  | diverged =>
+    induction rF with
     | fault => exact hF
-    | diverged | ret _ => exact True.intro
-  | ret vt => cases rF with
+    | diverged => exact True.intro
+    | ret _ => exact True.intro
+  | ret vt =>
+    induction rF with
     | fault => exact hF
     | diverged => exact True.intro
     | ret vf =>
@@ -1003,7 +1038,7 @@ private theorem stepResult_spec_sound {State Ret : Type} {onFault : Prop}
     (r : BlockStepResult State Ret)
     (hVC : StepSpecVC onFault BlockInv PostRet r) :
     RunStepSpec onFault PostRet run r := by
-  cases r with
+  induction r with
   | fault => exact hVC
   | ret v => exact hVC
   | jump nextBb st' => exact hRun 0 nextBb st' hVC
@@ -1035,11 +1070,14 @@ private theorem runBlockCfgLoop_spec_sound {State Ret : Type}
   | zero => exact fun _ _ _ _ => True.intro
   | succ fuel' ih =>
     intro wait bb st hInv
-    cases wait with
-    | zero =>
-      exact stepResult_spec_sound (runBlockCfgLoop stepBb fuel') ih
-        (stepBb bb st) (hLocal bb st hInv)
-    | succ wait' => exact ih wait' bb st hInv
+    exact Nat.casesOn
+      (motive := fun w =>
+        BlockCfgSpec onFault (runBlockCfgLoop stepBb (fuel' + 1) w bb st)
+          PostRet)
+      wait
+      (stepResult_spec_sound (runBlockCfgLoop stepBb fuel') ih
+        (stepBb bb st) (hLocal bb st hInv))
+      (fun wait' => ih wait' bb st hInv)
 
 theorem modular_block_cfg_loop_sound {State Ret : Type}
     (stepBb : Nat → State → BlockStepResult State Ret)
@@ -1083,15 +1121,16 @@ def StepReturnsHandleFree {Val : Type} (alg : ValAlgebra Val) :
 
 theorem handleFreeOutOpt_eq_some {Val : Type} (alg : ValAlgebra Val)
     (out out' : FuncOut Val) (h : handleFreeOutOpt alg out = some out') :
-    handleFreeOut alg out' = true := by
-  unfold handleFreeOutOpt at h
-  revert h
-  cases hFree : handleFreeOut alg out with
-  | true =>
-    intro h
-    exact Option.some.inj h ▸ hFree
-  | false =>
-    exact option_none_ne_some
+    handleFreeOut alg out' = true :=
+  Bool.casesOn
+    (motive := fun b =>
+      handleFreeOut alg out = b →
+      (if b then some out else none) = some out' →
+      handleFreeOut alg out' = true)
+    (handleFreeOut alg out)
+    (fun _ => option_none_ne_some)
+    (fun hFree h => Option.some.inj h ▸ hFree)
+    rfl h
 
 /-- Transfer `StepReturnsHandleFree` across `some r = some res`. -/
 private theorem stepReturnsHandleFree_of_some_eq {Val : Type}
@@ -1111,13 +1150,13 @@ theorem finishConvergedBranch_returnsHandleFree {Val : Type}
       finishConvergedBranch alg armSteps outerWrap joinBb joined = some res) :
     StepReturnsHandleFree alg res := by
   revert hFin
-  cases joined with
+  induction joined with
   | returned _ _ _ => exact option_none_ne_some
   | continuing stJoined =>
     exact stepReturnsHandleFree_of_some_eq
       (fun _ out h => handleFreeOutOpt_eq_some alg _ out h)
   | guardedContinuing wrapJoined stJoined valClean _ =>
-    cases valClean with
+    induction valClean with
     | false => exact stepReturnsHandleFree_of_some_eq True.intro
     | true =>
       exact stepReturnsHandleFree_of_some_eq
@@ -1135,7 +1174,7 @@ private theorem optionFallback_returnsHandleFree {Val : Type}
       (match (generalizing := false) o with
        | some res => res
        | none => fb) := by
-  cases o with
+  induction o with
   | none => exact hNone
   | some res => exact hSome res rfl
 
@@ -1168,23 +1207,24 @@ private theorem convergedBranch_returnsHandleFree {Val : Type}
             | none => none) with
         | some res => res
         | none => .branchJump mergeW tTgt fTgt st') := by
-  refine optionFallback_returnsHandleFree (fun res => ?_) hMerge
-  cases conv with
-  | none => exact option_none_ne_some
+  induction conv with
+  | none => exact hMerge
   | some joinBb =>
     dsimp only
-    cases armT joinBb with
-    | fail => exact option_none_ne_some
+    induction armT joinBb with
+    | fail => exact hMerge
     | ok resT =>
-      cases armF joinBb with
-      | fail => exact option_none_ne_some
+      induction armF joinBb with
+      | fail => exact hMerge
       | ok resF =>
         dsimp only
-        cases join resT.2 resF.2 with
-        | none => exact option_none_ne_some
+        induction join resT.2 resF.2 with
+        | none => exact hMerge
         | some joined =>
-          exact finishConvergedBranch_returnsHandleFree alg
-            (Nat.max resT.1 resF.1) outerWrap joinBb joined res
+          exact optionFallback_returnsHandleFree
+            (finishConvergedBranch_returnsHandleFree alg
+              (Nat.max resT.1 resF.1) outerWrap joinBb joined)
+            hMerge
 
 /-- A `match` on an `Option` whose `none` arm faults returns only handle-free
 values when its `some` arm does. -/
@@ -1196,7 +1236,7 @@ private theorem optionFault_returnsHandleFree {α Val : Type}
       (match (generalizing := false) o with
        | some a => f a
        | none => .fault) := by
-  cases o with
+  induction o with
   | none => exact True.intro
   | some a => exact h a
 
@@ -1212,9 +1252,10 @@ private theorem optionBoolStep_returnsHandleFree {Val : Type}
        | some true => t
        | some false => e
        | none => n) := by
-  cases o with
+  induction o with
   | none => exact hn
-  | some b => cases b with
+  | some b =>
+    induction b with
     | true => exact ht
     | false => exact he
 
@@ -1225,7 +1266,7 @@ private theorem iteStep_returnsHandleFree {Val : Type}
     {t e : BlockStepResult (SymState Val) (FuncOut Val)}
     (ht : StepReturnsHandleFree alg t) (he : StepReturnsHandleFree alg e) :
     StepReturnsHandleFree alg (if b then t else e) := by
-  cases b with
+  induction b with
   | true => exact ht
   | false => exact he
 
@@ -1233,10 +1274,15 @@ private theorem iteStep_returnsHandleFree {Val : Type}
 private theorem retIfHandleFree_returnsHandleFree {Val : Type}
     (alg : ValAlgebra Val) (out : FuncOut Val) :
     StepReturnsHandleFree alg
-      (if !handleFreeOut alg out then .fault else .ret out) := by
-  cases hFree : handleFreeOut alg out with
-  | false => exact True.intro
-  | true => exact hFree
+      (if !handleFreeOut alg out then .fault else .ret out) :=
+  Bool.casesOn
+    (motive := fun b =>
+      handleFreeOut alg out = b →
+      StepReturnsHandleFree alg (if !b then .fault else .ret out))
+    (handleFreeOut alg out)
+    (fun _ => True.intro)
+    (fun hFree => hFree)
+    rfl
 
 /-- Handle-freedom statement for the terminator dispatch of `stepBasicBlock`. -/
 private def BlockTermHandleFree {Val : Type} (alg : ValAlgebra Val)
@@ -1303,7 +1349,7 @@ private theorem blockTerm_returnsHandleFree {Val : Type}
       ∀ cv vt vf out,
         mergeW cv vt vf = some out → handleFreeOut alg out = true) :
     BlockTermHandleFree alg blocks bbIdx term st' mk outerWrap mergeW g := by
-  cases term with
+  induction term with
   | goto tgt => exact hMk tgt
   | branch cond tTgt fTgt =>
     exact optionFault_returnsHandleFree fun cv =>
@@ -1320,52 +1366,6 @@ private theorem blockTerm_returnsHandleFree {Val : Type}
       (optionFault_returnsHandleFree fun rv =>
         retIfHandleFree_returnsHandleFree alg
           (g ⟨rv, collectRootMutVals st'.loans⟩))
-
-/-- Handle-freedom statement for the body-outcome dispatch of
-`stepBasicBlock`. -/
-private def BlockBodyFlowHandleFree {Val : Type} (alg : ValAlgebra Val)
-    (bb : BasicBlock Val) (r : EvalOutcome (ExecFlow Val))
-    (guarded :
-      BasicBlock Val → (FuncOut Val → FuncOut Val) → SymState Val →
-        BlockStepResult (SymState Val) (FuncOut Val))
-    (cont :
-      BasicBlock Val → SymState Val →
-        BlockStepResult (SymState Val) (FuncOut Val)) : Prop :=
-  StepReturnsHandleFree alg
-    (match r with
-     | .fail => .fault
-     | .ok (.returned out valClean _) =>
-       if !valClean || !handleFreeOut alg out then .fault else .ret out
-     | .ok (.guardedContinuing wrapOut st' valClean _) =>
-       if !valClean then .fault else guarded bb wrapOut st'
-     | .ok (.continuing st') => cont bb st')
-
-/-- The body-outcome dispatch of `stepBasicBlock` returns only handle-free
-values when its terminator steps `guarded` and `cont` do. -/
-private theorem blockBodyFlow_returnsHandleFree {Val : Type}
-    (alg : ValAlgebra Val) (bb : BasicBlock Val)
-    (r : EvalOutcome (ExecFlow Val))
-    (guarded :
-      BasicBlock Val → (FuncOut Val → FuncOut Val) → SymState Val →
-        BlockStepResult (SymState Val) (FuncOut Val))
-    (cont :
-      BasicBlock Val → SymState Val →
-        BlockStepResult (SymState Val) (FuncOut Val))
-    (hGuarded :
-      ∀ bb wrapOut st', StepReturnsHandleFree alg (guarded bb wrapOut st'))
-    (hCont : ∀ bb st', StepReturnsHandleFree alg (cont bb st')) :
-    BlockBodyFlowHandleFree alg bb r guarded cont := by
-  cases r with
-  | fail => exact True.intro
-  | ok flow =>
-    cases flow with
-    | returned out valClean _ =>
-      cases valClean with
-      | false => exact True.intro
-      | true => exact retIfHandleFree_returnsHandleFree alg out
-    | guardedContinuing wrapOut st' valClean _ =>
-      exact iteStep_returnsHandleFree True.intro (hGuarded bb wrapOut st')
-    | continuing st' => exact hCont bb st'
 
 /-- The dispatch of `stepBasicBlock` on a block and the outcome of its body:
 `guarded` and `cont` step the terminator after a body that did not return,
@@ -1393,11 +1393,21 @@ private theorem blockBody_returnsHandleFree {Val : Type}
          | .ok (.guardedContinuing wrapOut st' valClean _) =>
            if !valClean then .fault else guarded bb wrapOut st'
          | .ok (.continuing st') => cont bb st') := by
-  cases o with
+  induction o with
   | none => exact True.intro
   | some bb =>
-    exact blockBodyFlow_returnsHandleFree alg bb (ev bb) guarded cont
-      hGuarded hCont
+    dsimp only
+    induction ev bb with
+    | fail => exact True.intro
+    | ok flow =>
+      induction flow with
+      | returned out valClean _ =>
+        induction valClean with
+        | false => exact True.intro
+        | true => exact retIfHandleFree_returnsHandleFree alg out
+      | guardedContinuing wrapOut st' valClean _ =>
+        exact iteStep_returnsHandleFree True.intro (hGuarded bb wrapOut st')
+      | continuing st' => exact hCont bb st'
 
 theorem stepBasicBlock_returnsHandleFree {Val : Type} (alg : ValAlgebra Val)
     (blocks : List (BasicBlock Val)) (bbIdx : BlockId) (st : SymState Val) :
@@ -1421,7 +1431,7 @@ private theorem optionSpec_of_eq_some {α : Type} {Q : α → Prop}
     match (generalizing := false) o with
     | some a => Q a
     | none => True := by
-  cases o with
+  induction o with
   | none => exact True.intro
   | some a => exact h a rfl
 
@@ -1433,7 +1443,7 @@ private theorem stepSpecVC_of_returnsHandleFree {Val : Type}
     (h : StepReturnsHandleFree alg r) :
     StepSpecVC True (fun _ _ => True)
       (fun out => handleFreeOut alg out = true) r := by
-  cases r with
+  induction r with
   | fault => exact True.intro
   | ret v => exact h
   | jump _ _ => exact True.intro
@@ -1506,7 +1516,7 @@ private theorem guardRet_of_guardOk {Val : Type} (b : Bool)
     (if b then BlockStepResult.fault else .ret o) =
       (.ret out : BlockStepResult (SymState Val) (FuncOut Val)) := by
   revert h
-  cases b with
+  induction b with
   | true => exact evalOutcome_fail_ne_ok
   | false =>
     intro h
@@ -1538,60 +1548,15 @@ private theorem retTail_of_evalTail {Val : Type} (alg : ValAlgebra Val)
        | none => .fault) =
       (.ret out : BlockStepResult (SymState Val) (FuncOut Val)) := by
   revert h
-  cases c with
+  induction c with
   | false => exact evalOutcome_fail_ne_ok
   | true =>
-    cases evalRval alg retExpr stF with
+    induction evalRval alg retExpr stF with
     | none => exact evalOutcome_fail_ne_ok
     | some retVal =>
       exact guardRet_of_guardOk
         (!handleFreeOut alg (g ⟨retVal, collectRootMutVals stF.loans⟩))
         (g ⟨retVal, collectRootMutVals stF.loans⟩) out
-
-/-- A `match` on an initial-state outcome that is `.ok st` takes its `.ok`
-arm. -/
-private theorem initStateMatch_ok {Val β : Type}
-    {e : EvalOutcome (SymState Val)} {st : SymState Val}
-    (h : e = .ok st) (d : β) (f : SymState Val → β) :
-    (match (generalizing := false) e with
-     | .fail => d
-     | .ok x => f x) = f st :=
-  congrArg (fun x => match (generalizing := false) x with
-    | .fail => d
-    | .ok s => f s) h
-
-/-- Two `match`es on the outcome of a plan, one with the arms of `evalFnValue`
-and one with the arms of `stepBasicBlock`, are related by `R` when their
-corresponding arms are. -/
-private theorem execFlowMatch_rel {Val α β : Type} {R : α → β → Prop}
-    (res : EvalOutcome (ExecFlow Val)) {d : α} {d' : β}
-    {fr : FuncOut Val → Bool → Option (MutRetSummary Val) → α}
-    {fr' : FuncOut Val → Bool → Option (MutRetSummary Val) → β}
-    {fc : SymState Val → α} {fc' : SymState Val → β}
-    {fg : (FuncOut Val → FuncOut Val) → SymState Val → Bool →
-      (Option (MutRetSummary Val) → Option (MutRetSummary Val)) → α}
-    {fg' : (FuncOut Val → FuncOut Val) → SymState Val → Bool →
-      (Option (MutRetSummary Val) → Option (MutRetSummary Val)) → β}
-    (hd : R d d') (hr : ∀ out c m, R (fr out c m) (fr' out c m))
-    (hc : ∀ st, R (fc st) (fc' st))
-    (hg : ∀ w st c m, R (fg w st c m) (fg' w st c m)) :
-    R (match res with
-       | .fail => d
-       | .ok (.returned out c m) => fr out c m
-       | .ok (.continuing st) => fc st
-       | .ok (.guardedContinuing w st c m) => fg w st c m)
-      (match res with
-       | .fail => d'
-       | .ok (.returned out c m) => fr' out c m
-       | .ok (.guardedContinuing w st c m) => fg' w st c m
-       | .ok (.continuing st) => fc' st) := by
-  cases res with
-  | fail => exact hd
-  | ok flow =>
-    cases flow with
-    | returned out c m => exact hr out c m
-    | continuing st => exact hc st
-    | guardedContinuing w st c m => exact hg w st c m
 
 /-- Peel the outer `!c1` guard on the `.guardedContinuing` return tail of
 `evalFnValue` and `stepBasicBlock`. -/
@@ -1603,7 +1568,7 @@ private theorem guarded_eval_rel {Val : Type} {c1 c2 : Bool}
     (if !c1 || !c2 then EvalOutcome.fail else e) = .ok out →
     (if !c1 then BlockStepResult.fault
      else if !c2 then .fault else s) = .ret out := by
-  cases c1 with
+  induction c1 with
   | false => exact evalOutcome_fail_ne_ok
   | true => exact h
 
@@ -1616,24 +1581,25 @@ theorem cfg_certificate_step_sound {Val : Type} (alg : ValAlgebra Val)
     (hInit : initFnState alg params = .ok st0)
     (hEval : evalFnValue alg params plan retExpr = .ok out) :
     runBlockCfg (stepBasicBlock alg [⟨plan, .ret retExpr⟩]) 0 st0 1 =
-      .ret out :=
-  runBlockCfg_succ_of_ret
-    (execFlowMatch_rel
-      (R := fun (e : EvalOutcome (FuncOut Val))
-        (s : BlockStepResult (SymState Val) (FuncOut Val)) =>
-          e = .ok out → s = .ret out)
-      (evalPlan alg plan st0)
-      evalOutcome_fail_ne_ok
-      (fun out' valClean _ =>
-        guardRet_of_guardOk (!valClean || !handleFreeOut alg out') out' out)
-      (fun stF =>
-        retTail_of_evalTail alg retExpr stF (stateCleanAtReturn stF) id out)
-      (fun guards stF valClean _ =>
-        guarded_eval_rel (c1 := valClean)
-          (retTail_of_evalTail alg retExpr stF (stateCleanAtReturn stF)
-            guards out))
-      ((initStateMatch_ok hInit _ _).symm.trans hEval))
-    0
+      .ret out := by
+  refine runBlockCfg_succ_of_ret ?_ 0
+  unfold evalFnValue at hEval
+  rw [hInit] at hEval
+  dsimp only at hEval
+  dsimp [stepBasicBlock, listGetOpt]
+  revert hEval
+  induction evalPlan alg plan st0 with
+  | fail => exact evalOutcome_fail_ne_ok
+  | ok flow =>
+    induction flow with
+    | returned out' valClean _ =>
+      exact guardRet_of_guardOk (!valClean || !handleFreeOut alg out') out' out
+    | continuing stF =>
+      exact retTail_of_evalTail alg retExpr stF (stateCleanAtReturn stF) id out
+    | guardedContinuing guards stF valClean _ =>
+      exact guarded_eval_rel (c1 := valClean)
+        (retTail_of_evalTail alg retExpr stF (stateCleanAtReturn stF)
+          guards out)
 
 /-- Single-block `CfgCertificate`: the 1-block CFG `[⟨plan, .ret retExpr⟩]`
 run for one step, certified by `cfg_certificate_step_sound`. -/
@@ -1647,24 +1613,40 @@ def CfgCertificate.singleBlock {Val : Type} (alg : ValAlgebra Val)
   sound := fun params st0 out hInit hEval =>
     cfg_certificate_step_sound alg params plan retExpr st0 out hInit hEval
 
+/-- A `match` on a body outcome (in `stepBasicBlock` arm order) that is
+`.ok (.continuing st)` takes its `.continuing` arm. -/
+private theorem flowMatch_continuing {Val β : Type}
+    {r : EvalOutcome (ExecFlow Val)} {st : SymState Val}
+    (h : r = .ok (.continuing st)) (d : β)
+    (fr : FuncOut Val → Bool → Option (MutRetSummary Val) → β)
+    (fg : (FuncOut Val → FuncOut Val) → SymState Val → Bool →
+      (Option (MutRetSummary Val) → Option (MutRetSummary Val)) → β)
+    (fc : SymState Val → β) :
+    (match (generalizing := false) r with
+     | .fail => d
+     | .ok (.returned out c m) => fr out c m
+     | .ok (.guardedContinuing w st' c m) => fg w st' c m
+     | .ok (.continuing st') => fc st') = fc st :=
+  h ▸ rfl
+
 /-- The `.ret` terminator tail of `stepBasicBlock` after a body that fell
 through returns the value of `retExpr` when the state is clean and the value is
 free of borrow handles. -/
 private theorem retTail_eq_ret {Val : Type} {alg : ValAlgebra Val}
-    {retExpr : RvalOp Val} {st : SymState Val} {rv : Val}
-    (hClean : stateCleanAtReturn st = true)
-    (hRet : evalRval alg retExpr st = some rv)
+    {c : Bool} {r : Option Val} {st : SymState Val} {rv : Val}
+    (hClean : c = true) (hRet : r = some rv)
     (hFree : handleFreeOut alg ⟨rv, collectRootMutVals st.loans⟩ = true) :
-    (if !stateCleanAtReturn st then BlockStepResult.fault
+    (if !c then BlockStepResult.fault
      else
-       match evalRval alg retExpr st with
+       match (generalizing := false) r with
        | some rv =>
          if !handleFreeOut alg ⟨rv, collectRootMutVals st.loans⟩ then .fault
          else .ret ⟨rv, collectRootMutVals st.loans⟩
        | none => .fault) =
       (.ret ⟨rv, collectRootMutVals st.loans⟩ :
         BlockStepResult (SymState Val) (FuncOut Val)) := by
-  rw [hClean, hRet]
+  subst hClean
+  subst hRet
   exact congrArg
     (fun b => if !b then BlockStepResult.fault
       else BlockStepResult.ret
@@ -1688,32 +1670,36 @@ theorem cfg_seq_blocks_equiv {Val : Type} (alg : ValAlgebra Val)
       0 st0 2 =
       .ret ⟨retVal, collectRootMutVals stF.loans⟩ ∧
     evalPlan alg (.seq p1 p2) st0 = .ok (.continuing stF) := by
-  have hStep1 :
-      stepBasicBlock alg [⟨p1, .goto 1⟩, ⟨p2, .ret retExpr⟩] 0 st0 =
-        .jump 1 st1 := by
-    dsimp [stepBasicBlock, listGetOpt]
-    rw [h1]
-  have hStep2 :
-      stepBasicBlock alg [⟨p1, .goto 1⟩, ⟨p2, .ret retExpr⟩] 1 st1 =
-        .ret ⟨retVal, collectRootMutVals stF.loans⟩ := by
-    dsimp [stepBasicBlock, listGetOpt]
-    rw [h2]
-    exact retTail_eq_ret hClean hRet hFree
-  refine ⟨(runBlockCfg_succ_of_jump hStep1 1).trans
-    (runBlockCfg_succ_of_ret hStep2 0), ?_⟩
+  refine ⟨(runBlockCfg_succ_of_jump
+      (by dsimp [stepBasicBlock, listGetOpt]
+          exact flowMatch_continuing h1 _ _ _ _) 1).trans
+    (runBlockCfg_succ_of_ret
+      (by dsimp [stepBasicBlock, listGetOpt]
+          exact (flowMatch_continuing h2 _ _ _ _).trans
+            (retTail_eq_ret hClean hRet hFree)) 0), ?_⟩
   rw [evalPlan_seq alg p1 p2 st0 hWf1 hWf2, h1]
   exact h2
 
-/-- A `match` on an `Option Bool` (`some true` first) that is `some b` takes
-the arm of `b`. -/
-private theorem optionBoolMatchTF_some {β : Type} {o : Option Bool} {b : Bool}
-    (h : o = some b) (t e d : β) :
+/-- A two-level `match` on `Option` and `Option Bool` (`some true` first)
+reduces to `bif b then t else e` when the outer option is `some a` and the
+inner `Option Bool` is `some b`. -/
+private theorem optionBoolBranch_some {α β : Type}
+    {o : Option α} {a : α} {g : α → Option Bool} {b : Bool}
+    (h1 : o = some a) (h2 : g a = some b)
+    (t e : β) (d1 : α → β) (d0 : β) :
     (match (generalizing := false) o with
-     | some true => t
-     | some false => e
-     | none => d) = bif b then t else e := by
-  subst h
-  cases b <;> rfl
+     | some x =>
+       match g x with
+       | some true => t
+       | some false => e
+       | none => d1 x
+     | none => d0) = bif b then t else e := by
+  subst h1
+  dsimp only
+  rw [h2]
+  induction b with
+  | false => rfl
+  | true => rfl
 
 /-- Block `0` of the loop CFG in `cfg_certificate_while_sound` jumps to the
 body block `1` when `cond` is `true`, and to the exit block `2` when it is
@@ -1728,7 +1714,7 @@ private theorem whileCfg_step_cond {Val : Type} (alg : ValAlgebra Val)
        ⟨body, .goto 0⟩,
        ⟨.skip, .ret retExpr⟩] 0 st =
       bif b then .jump 1 st else .jump 2 st :=
-  (optionMatch_some hCond _ _).trans (optionBoolMatchTF_some hBool _ _ _)
+  optionBoolBranch_some hCond hBool _ _ _ _
 
 /-- Exit path of the loop CFG in `cfg_certificate_while_sound`: when `cond`
 is `false`, block `0` jumps to block `2`, which returns. -/
@@ -1772,19 +1758,13 @@ private theorem whileCfg_run_body {Val : Type} (alg : ValAlgebra Val)
           [⟨.skip, .branch cond 1 2⟩,
            ⟨body, .goto 0⟩,
            ⟨.skip, .ret retExpr⟩])
-        0 st' n := by
-  have hStep2 :
-      stepBasicBlock alg
-        [⟨.skip, .branch cond 1 2⟩,
-         ⟨body, .goto 0⟩,
-         ⟨.skip, .ret retExpr⟩] 1 st =
-        .jump 0 st' := by
-    dsimp [stepBasicBlock, listGetOpt]
-    rw [hBody]
-  exact
+        0 st' n :=
+  (runBlockCfg_succ_of_jump
+    (whileCfg_step_cond alg cond body retExpr st cv true hCond hBool)
+    (n + 1)).trans
     (runBlockCfg_succ_of_jump
-      (whileCfg_step_cond alg cond body retExpr st cv true hCond hBool)
-      (n + 1)).trans (runBlockCfg_succ_of_jump hStep2 n)
+      (by dsimp [stepBasicBlock, listGetOpt]
+          exact flowMatch_continuing hBody _ _ _ _) n)
 
 /-- Loop CFG equivalence (`cfg_certificate_while_sound`): for the 3-block loop
 CFG `[⟨.skip, .branch cond 1 2⟩, ⟨body, .goto 0⟩, ⟨.skip, .ret retExpr⟩]`
