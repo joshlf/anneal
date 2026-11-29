@@ -51,9 +51,9 @@ UNTESTED_VARIANT_TEST_WORKSPACE_IMPORTS = (
     "MiniRustSpec.Correspondence.Translate",
 )
 
-# The dual-authority correspondence modules `MIR_AST_CATEGORIES` cites for the 14 variants
-# promoted to `proved_corresponding`, the cross-root kernel bridges closing the `Bundle`
-# modules over `LM`, and concrete kernel-checked theorem / variant evidence in each file.
+# The dual-authority correspondence modules `MIR_AST_CATEGORIES` cites for the 15 variants
+# promoted to `proved_corresponding`, the cross-root kernel bridges closing the `Bundle` /
+# `DualSpec` modules over `LM`, and concrete kernel-checked theorem / variant evidence in each file.
 MIR_DUAL_AUTHORITY_MODULES: dict[str, tuple[str, ...]] = {
     "UnwindSetDiscrAndFnPtr": (
         "minirust/lean/MiniRustSpec/UnwindSetDiscrAndFnPtrMR.lean",
@@ -69,15 +69,23 @@ MIR_DUAL_AUTHORITY_MODULES: dict[str, tuple[str, ...]] = {
         "lean-miri/lean/LeanMiriSpec/NullaryAndPtrCoercionLM.lean",
         "theory/Anneal/Mir/NullaryAndPtrCoercionBundle.lean",
     ),
+    "OpaqueCastAndFnEntryProtector": (
+        "minirust/lean/MiniRustSpec/OpaqueCastAndFnEntryProtectorMR.lean",
+        "lean-miri/lean/LeanMiriSpec/OpaqueCastAndFnEntryProtectorLM.lean",
+        "theory/Anneal/Mir/OpaqueCastAndFnEntryProtectorDualSpec.lean",
+    ),
 }
 MIR_BUNDLE_KERNEL_BRIDGES: dict[str, str] = {
     "DropBinderAndSubtype": "tests/mir/DropBinderAndSubtypeCorrTests.lean",
     "NullaryAndPtrCoercion": "tests/mir/NullaryAndPtrCoercionCorrTests.lean",
+    "OpaqueCastAndFnEntryProtector": "tests/mir/OpaqueCastAndFnEntryProtectorCorrespondenceTests.lean",
 }
 # Each promoted variant maps to `{rel_path: (theorems_or_bundle_variant_names, ...)}`.
 # For `MR`/`LM` files, every entry must be an actual `theorem`/`lemma` declaration in
 # comment-stripped Lean code; for `Bundle` files, the first entry is the variant
-# constructor listed in `allEp2Variants`/`allNpVariants` and the rest are theorems.
+# constructor listed in `allEp2Variants`/`allNpVariants` and the rest are theorems; for
+# `DualSpec` files, the first entry is the classification constructor pinning the variant's
+# honest boundary (`OcFpClass.castDerefBoundary`) and the rest are theorems.
 MIR_PROMOTED_VARIANT_THEOREMS: dict[str, dict[str, tuple[str, ...]]] = {
     "StatementKind.coverage": {
         "minirust/lean/MiniRustSpec/UnwindSetDiscrAndFnPtrMR.lean": (
@@ -161,6 +169,48 @@ MIR_PROMOTED_VARIANT_THEOREMS: dict[str, dict[str, tuple[str, ...]]] = {
         "lean-miri/lean/LeanMiriSpec/UnwindSetDiscrAndFnPtrLM.lean": (
             "step_unwindTerminate_directUnwind_abort_simulation",
             "w_c2_c3_unwind_all_regimes_and_terminate",
+        ),
+    },
+    "ProjectionElem.opaqueCast": {
+        "minirust/lean/MiniRustSpec/OpaqueCastAndFnEntryProtectorMR.lean": (
+            "mrOcTrusted_cast_erasure_agree",
+            "mr_translate_opaqueCast_fail_closed",
+            "trusted_evalStmt_assign_pure_cast_eq",
+            "ep1_minirust_opaquecast_fnentry_capstone",
+        ),
+        "lean-miri/lean/LeanMiriSpec/OpaqueCastAndFnEntryProtectorLM.lean": (
+            "lm_opaqueCast_phase_boundary",
+            "lm_d1_phase_boundary_table",
+            "lmOc_trusted_agreement",
+            "ep1_lean_miri_opaquecast_fnentry_capstone",
+        ),
+        "theory/Anneal/Mir/OpaqueCastAndFnEntryProtectorDualSpec.lean": (
+            ".castDerefBoundary",
+            "dual_exact_three_way_classification",
+            "dual_d1_cast_erasure_and_boundary",
+            "dual_d1_phase_boundary",
+            "dual_d1_companion_phase_boundary",
+            "dual_d1_phase_boundary_all_nat",
+            "dual_type_switch_erasure_boundary",
+            "dual_companion_three_way",
+            "lmCompanionCheckOf_sound",
+            "ocRunner_copy_lock",
+            "steps_eq_runToStopM_bm_of",
+            "trustedPostBorrowckObserve_table",
+            "ocEraseBody_fixture_fixed_iff",
+            "ocEraseBody_companion_fixed_iff",
+            "trustedPostBorrowckObserve_eq_uniform_erased",
+            "post_borrowck_bundle_closes_case8",
+            "postBorrowckDomain_bundle_claims",
+            "postBorrowck_modeSensitivity_present",
+            "dual_post_borrowck_exact_all_nat",
+            "dual_d3_zst_fixture_divergence",
+            "dual_d1_lowering_dependent_cells",
+            "dual_fuel_and_unsupported_audit",
+            "ocLoweringDependent_characterization",
+            "ep2_opaquecast_fnentry_dual_authority_capstone",
+            "ep2_opaquecast_fnentry_companion_phase_capstone",
+            "ep2_opaquecast_fnentry_post_borrowck_capstone",
         ),
     },
     "ProjectionElem.unwrapUnsafeBinder": {
@@ -354,6 +404,7 @@ MIR_PROMOTED_VARIANT_EVIDENCE: dict[str, tuple[str, ...]] = {
     "TerminatorKind.drop": ("DropBinderAndSubtype",),
     "TerminatorKind.unwindResume": ("UnwindSetDiscrAndFnPtr",),
     "TerminatorKind.unwindTerminate": ("UnwindSetDiscrAndFnPtr",),
+    "ProjectionElem.opaqueCast": ("OpaqueCastAndFnEntryProtector",),
     "ProjectionElem.unwrapUnsafeBinder": ("UnwindSetDiscrAndFnPtr", "NullaryAndPtrCoercion"),
     "Rvalue.nullaryOp": ("NullaryAndPtrCoercion",),
     "Rvalue.shallowInitBox": ("DropBinderAndSubtype",),
@@ -570,8 +621,8 @@ class NightlyVerificationSuiteTests(unittest.TestCase):
         # Exactly the `Trusted.Rustc.V2026_06_01.MirAst` constructors (checked against the Lean
         # inductives by `scripts/audit_mir_coverage_matrix.py`).
         self.assertEqual(mir["total_variants"], 94)
-        self.assertEqual(mir["proved_corresponding"], 90)
-        self.assertEqual(mir["supported_and_tested"], 1)
+        self.assertEqual(mir["proved_corresponding"], 91)
+        self.assertEqual(mir["supported_and_tested"], 0)
         self.assertEqual(mir["unsupported_fail_closed"], 3)
         self.assertEqual(mir["supported_untested"], 0)
         self.assertEqual(mir["untested_variants"], [])
@@ -589,8 +640,7 @@ class NightlyVerificationSuiteTests(unittest.TestCase):
         }
         self.assertEqual(statuses["StatementKind.constEvalCounter"], "proved_corresponding")
         self.assertEqual(statuses["TerminatorKind.tailCall"], "proved_corresponding")
-        # Explicit phase boundary (rejected after borrowck by rustc and Miri).
-        self.assertEqual(statuses["ProjectionElem.opaqueCast"], "supported_and_tested")
+        self.assertEqual(statuses["ProjectionElem.opaqueCast"], "proved_corresponding")
         self.assertGreaterEqual(mir["stage1_lowered_lintrinsic_op_variants"], 30)
 
         mr = stage_a["minirust_authority"]
@@ -629,7 +679,7 @@ class NightlyVerificationSuiteTests(unittest.TestCase):
         self.assertIn("LM-3.3", lm["milestones_merged"])
         self.assertGreater(lm["audited_declarations"], 500)
 
-    def test_mir_ast_categories_reconciled_to_90_of_94_proved_corresponding(self) -> None:
+    def test_mir_ast_categories_reconciled_to_91_of_94_proved_corresponding(self) -> None:
         statuses: dict[str, str] = {}
         for entry in suite.MIR_AST_CATEGORIES:
             for name, status in entry["variants"]:
@@ -641,19 +691,19 @@ class NightlyVerificationSuiteTests(unittest.TestCase):
         def with_status(status: str) -> list[str]:
             return [key for key, value in statuses.items() if value == status]
 
-        self.assertEqual(len(with_status("proved_corresponding")), 90)
-        self.assertEqual(with_status("supported_and_tested"), ["ProjectionElem.opaqueCast"])
+        self.assertEqual(len(with_status("proved_corresponding")), 91)
+        self.assertEqual(with_status("supported_and_tested"), [])
         self.assertEqual(with_status("supported_untested"), [])
         self.assertEqual(
             with_status("unsupported_fail_closed"),
             ["TerminatorKind.inlineAsm", "Rvalue.threadLocalRef", "AggregateKind.coroutine"],
         )
         self.assertEqual(
-            set(statuses.values()), {"proved_corresponding", "supported_and_tested", "unsupported_fail_closed"}
+            set(statuses.values()), {"proved_corresponding", "unsupported_fail_closed"}
         )
 
-        # The 14 variants promoted from `supported_and_tested` / `unsupported_fail_closed`.
-        self.assertEqual(len(MIR_PROMOTED_VARIANT_EVIDENCE), 14)
+        # The 15 variants promoted from `supported_and_tested` / `unsupported_fail_closed`.
+        self.assertEqual(len(MIR_PROMOTED_VARIANT_EVIDENCE), 15)
         self.assertEqual(set(MIR_PROMOTED_VARIANT_THEOREMS), set(MIR_PROMOTED_VARIANT_EVIDENCE))
         for key in MIR_PROMOTED_VARIANT_EVIDENCE:
             self.assertEqual(statuses[key], "proved_corresponding", key)
@@ -720,6 +770,26 @@ class NightlyVerificationSuiteTests(unittest.TestCase):
                     "ep2_nullary_ptrcoercion_fnptr_unwrap_root_capstone",
                 ),
             ),
+            (
+                MIR_BUNDLE_KERNEL_BRIDGES["OpaqueCastAndFnEntryProtector"],
+                (
+                    "d1_opaqueCast_canaries",
+                    "companion_direct_canaries",
+                    "d1_phase_boundary_canaries",
+                    "post_borrowck_canaries",
+                    "uniform_erased_and_cast_free_canaries",
+                    "d3_case17_fixture_divergence_canaries",
+                    "d1_lowering_dependent_canaries",
+                    "trusted_fuel_audit_canaries",
+                    "d2_fnentry_protector_canaries",
+                    "d2_indirect_fnptr_direct_canaries",
+                    "bm_driver_is_minirust_steps",
+                    "d3_safe_ptr_dereferenceable_canaries",
+                    "d3_some_vs_none_direct_canaries",
+                    "out_of_range_and_class_canaries",
+                    "root_capstone_instantiation",
+                ),
+            ),
         ):
             code = proof_code[rel]
             for sym in bridge_theorems:
@@ -769,9 +839,9 @@ class NightlyVerificationSuiteTests(unittest.TestCase):
                 mir["supported_untested"],
                 mir["unsupported_fail_closed"],
             ),
-            (94, 90, 1, 0, 3),
+            (94, 91, 0, 0, 3),
         )
-        self.assertEqual(mir["proved_corresponding_pct"], 95.74)
+        self.assertEqual(mir["proved_corresponding_pct"], 96.81)
         self.assertEqual(mir["supported_total"], 91)
         self.assertEqual(mir["supported_pct"], 96.81)
         self.assertEqual(mir["untested_variants"], [])
@@ -789,13 +859,126 @@ class NightlyVerificationSuiteTests(unittest.TestCase):
                 "StatementKind": (12, 0, 0, 12),
                 "NonDivergingIntrinsic": (2, 0, 0, 2),
                 "TerminatorKind": (10, 0, 1, 11),
-                "ProjectionElem": (7, 1, 0, 8),
+                "ProjectionElem": (8, 0, 0, 8),
                 "Rvalue": (14, 0, 1, 15),
                 "BinOp": (26, 0, 0, 26),
                 "UnOp": (3, 0, 0, 3),
                 "CastKind": (11, 0, 0, 11),
                 "AggregateKind": (5, 0, 1, 6),
             },
+        )
+
+    def test_opaquecast_cross_root_bridge_locks_every_shared_fixture(self) -> None:
+        """`ProjectionElem.opaqueCast` is `proved_corresponding` only because the cross-root
+        bridge closes the `DualSpec` over the real `LM` module on fixtures shared verbatim
+        with `MR`: `section Fixtures` must be textually identical in both modules, and every
+        one of its declarations must be locked by name in the bridge."""
+        mr_rel, lm_rel, dual_rel = MIR_DUAL_AUTHORITY_MODULES["OpaqueCastAndFnEntryProtector"]
+        bridge_rel = MIR_BUNDLE_KERNEL_BRIDGES["OpaqueCastAndFnEntryProtector"]
+        fixtures_re = re.compile(r"(?ms)^section Fixtures\n(.*?)^end Fixtures$")
+        decl_re = re.compile(
+            r"(?m)^(?:@\[[^\]\n]*\]\s*)?(?:def|abbrev|inductive|structure)\s+([A-Za-z_][\w?!']*)"
+        )
+
+        def fixtures_block(rel: str) -> str:
+            blocks = fixtures_re.findall((REPO_ROOT / rel).read_text(encoding="utf-8"))
+            self.assertEqual(len(blocks), 1, rel)
+            return blocks[0]
+
+        mr_block = fixtures_block(mr_rel)
+        self.assertEqual(mr_block, fixtures_block(lm_rel), "section Fixtures drifted between MR and LM")
+        names = decl_re.findall(mr_block)
+        self.assertEqual(len(names), 97)
+        self.assertEqual(len(set(names)), 97)
+        runner_decls = {"OcTrustedOutcome", "OcTrustedRun", "ocTrustedStep", "ocRunTrustedRaw"}
+        self.assertLessEqual(runner_decls, set(names))
+        # 29 root bodies + 6 `D2` callees = 35 shared `CapturedMir` fixtures.
+        self.assertEqual(len(re.findall(r"(?m)^def ocCase\w+ : CapturedMir :=", mr_block)), 35)
+
+        bridge_text = (REPO_ROOT / bridge_rel).read_text(encoding="utf-8")
+        bridge_code, lex_errors = mir_audit.strip_lean_source(bridge_text, keep_strings=False)
+        self.assertEqual(lex_errors, [])
+        # Every shared fixture declaration is name-quoted in the bridge's lock tables.
+        for name in names:
+            self.assertRegex(
+                bridge_code,
+                rf"`{re.escape(name)}(?![\w?!'.])",
+                f"{bridge_rel} has no lock for shared fixture {name}",
+            )
+        # The `Eq.refl` lock list is exactly the 93 identically-typed fixture definitions.
+        lock_list = re.search(r"(?s)let fixtureNames : List Name :=\s*\[(.*?)\]", bridge_code)
+        self.assertIsNotNone(lock_list)
+        locked = re.findall(r"`([A-Za-z_][\w?!']*)", lock_list.group(1))
+        self.assertEqual(sorted(locked), sorted(set(names) - runner_decls))
+        # The bridge closes over the real modules of both Lake roots and enforces its counts,
+        # the exhaustive shared-name audit, universal runner locks, and kernel-only rejections.
+        for marker in (
+            r'"\.lake/build/lib/lean"',
+            r'"examples/\.lake/build/lib/lean"',
+            r"\{ module := `Anneal\.Mir\.OpaqueCastAndFnEntryProtectorDualSpec \}",
+            r"\{ module := `MiniRustSpec\.OpaqueCastAndFnEntryProtectorMR \}",
+            r"\{ module := `LeanMiriSpec\.OpaqueCastAndFnEntryProtectorLM \}",
+        ):
+            self.assertRegex(bridge_text, marker)
+        for marker in (
+            "`lmOcObserveU.eq_src",
+            "`lmOcObserve_out_of_range",
+            "`ocRunner_copy_lock",
+            "`ocCombine_copy_lock",
+            "`ep2_cross_root_three_engine_capstone",
+            "`ep2_opaquecast_fnentry_companion_phase_capstone",
+            "`dual_companion_three_way",
+            "`dual_d1_phase_boundary",
+            "`dual_d1_companion_phase_boundary",
+            "`lmCompanionCheckOf",
+            "`lmCompanionObserve_eq_unrolled",
+            "`lmPhaseCompanionCheckOf",
+            "`bm_driver_is_minirust_steps",
+            "`postBorrowckBundleOf",
+            "`phase_fail_closed_of_fixture",
+            "`dual_d1_phase_boundary_all_nat",
+            "`postBorrowckDomainBundleOf",
+            "`postBorrowckDomain_bundle_claims",
+            "`postBorrowck_modeSensitivity_present",
+            "`trustedUniformErasedObserve",
+            "`ep2_opaquecast_fnentry_post_borrowck_capstone",
+            "`lmCompanion_zstDangling_is_canonical17",
+            "`lmCase7_is_case5_harness",
+            "`dual_fuel_and_unsupported_audit",
+            "`lmRawSteps_within_fuel",
+            "`dual_d1_lowering_dependent_cells",
+            "`ocLoweringDependent_characterization",
+            "`vendored_evalOperand_move_eq_copy",
+            "`lmCase2MoveAsCopy_eq",
+            "`LeanMiriSpec.Correspondence.annealEvalOperand",
+            "bundleCount = 8",
+            "eqLockCount = 94",
+            "sharedCount = 98",
+            "twinCount = rejectedCount",
+            "msg.startsWith",
+        ):
+            self.assertTrue(marker in bridge_code, marker)
+        for marker in (
+            'msg.startsWith "(kernel)"',
+            'msg.splitOn "type mismatch"',
+            "has no lock",
+            "reaches Trusted stepMirFn",
+            "reaches MiniRust stepM",
+        ):
+            self.assertTrue(marker in bridge_text, marker)
+
+        # `DualSpec` keeps strict import isolation: no `Miri.*` / `LeanMiriSpec.*` import.
+        dual_code, lex_errors = mir_audit.strip_lean_source(
+            (REPO_ROOT / dual_rel).read_text(encoding="utf-8"), keep_strings=False
+        )
+        self.assertEqual(lex_errors, [])
+        self.assertEqual(
+            re.findall(r"(?m)^import[ \t]+(\S+)[ \t]*$", dual_code),
+            [
+                "Anneal.DualCorrespondenceBundle",
+                "Anneal.Mir.DropBinderAndSubtypeBundle",
+                "MiniRustSpec.OpaqueCastAndFnEntryProtectorMR",
+            ],
         )
 
     def test_stage_b_blended_completeness_and_marginal_unlock_math(self) -> None:
@@ -2869,7 +3052,7 @@ class NightlyVerificationSuiteTests(unittest.TestCase):
             self.assertFalse(spec_olean.exists())
             self.assertTrue(miri_olean.exists())
 
-            # 2. `run_suite_and_generate_dashboard` records the new steps and reconciled 90/94
+            # 2. `run_suite_and_generate_dashboard` records the new steps and reconciled 91/94
             #    MIR matrix in both JSON and Markdown outputs for `quick` (13) and `nightly` (34).
             #    Stub Stage B corpus scanning and divergence discovery (covered by their own
             #    end-to-end tests) so running both profiles stays fast while Stage A, step
@@ -2974,9 +3157,9 @@ class NightlyVerificationSuiteTests(unittest.TestCase):
                 self.assertEqual(p2["steps_total"], expected_count, profile)
                 self.assertEqual(p2["steps_passed"], expected_count, profile)
                 mir = dash["pillar_1_completeness"]["syntactic_authorities"]["anneal_mir_ast"]
-                self.assertEqual(mir["proved_corresponding"], 90)
+                self.assertEqual(mir["proved_corresponding"], 91)
                 self.assertEqual(mir["total_variants"], 94)
-                self.assertIn("`90` (`95.74%`)", md)
+                self.assertIn("`91` (`96.81%`)", md)
                 self.assertIn("`lake_build_examples_trusted`", md)
                 if profile == "nightly":
                     self.assertIn("`lake_build_examples_miri_vendor`", md)
