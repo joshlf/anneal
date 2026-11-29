@@ -46,11 +46,17 @@ production `trusted/audit/OleanEnvAuditor.lean` and live production
   `[propext]` demand-driven second-kernel parity in both Lean and Python
   (including an exhaustive Lean/Python decision-table comparison).
 
-Forged data that is invisible to `Expr.equal` (cached `Level.Data` bits that
-do not feed the parent's `Expr.Data`, and `String.m_length` of literals,
-binder names, and `MData.ofSyntax` atoms) is loaded from real patched `.olean`
-files and placed behind an honest twin, pinning the per-node integrity scan
-that runs after a `StrictExprKey` memo hit.
+Forged data that is invisible to `Expr.equal` (cached `Level.Data` bits on
+`.sort`/`.const` that do not feed the parent's `Expr.Data`, and
+`String.m_length` on literals, binder names, `.const`/`.proj`/`.fvar`/`.mvar`
+names, and `MData.ofSyntax` atoms) is loaded from real patched `.olean` files
+and placed behind an honest twin, pinning every arm of `exprNodeIntegrity`
+after a `StrictExprKey` memo hit.
+
+The suite compiles `trusted/audit/OleanEnvAuditor.lean` to a native binary once
+per run and also drives the live end-to-end `check_trusted.py` `Checker`
+(`tool_admission` + `audit_olean_request` -> `Checker.inspect`) across honest
+and tampered fixtures inside the cleaned-up temporary directory.
 
 Every negative case pins three things: the fail-closed protocol outcome (a
 `policy` verdict with exit code 1, enforced on every auditor invocation), the
@@ -255,6 +261,95 @@ for group in sorted(groups):
     tag_union = sorted({t for _, _, _, tags, _, _ in rows for t in tags})
     print(f"PY_grp_{group}: n={len(rows)} rejected={len(rows) - len(bad)} bad={bad}")
     print(f"  tags={tag_union}")
+
+# Exhaustive 32-vector RFC 3629 UTF-8 boundary parity against Lean's
+# `validateUtf8Slice` (exact scalar count or rejection on every boundary).
+utf8_vecs = [bytes(v) for v in manifest["utf8_vectors"]]
+py_utf8_cells = []
+for raw in utf8_vecs:
+    try:
+        cnt = ct._validate_utf8_bytes(memoryview(raw), 0, len(raw))
+        py_utf8_cells.append(str(cnt))
+    except ValueError:
+        py_utf8_cells.append("E")
+py_utf8_grid = "".join(py_utf8_cells)
+print(f"PY_utf8_grid: n={len(py_utf8_grid)} ok={len(py_utf8_grid) - py_utf8_grid.count('E')} err={py_utf8_grid.count('E')}")
+print(f"PY_utf8_grid_equals_lean: {py_utf8_grid == manifest['lean_utf8_grid']}")
+
+# Live end-to-end `check_trusted.py` `Checker.tool_admission()` and
+# `Checker.audit_olean_request()` -> `Checker.inspect()` -> native
+# `OleanEnvAuditor` pipeline inside the cleaned-up temporary directory.
+import shutil
+tmp_root = Path(manifest["tmp_dir"]).resolve()
+ct_stage = tmp_root / "ct_stage"
+ct_cache = tmp_root / "ct_cache"
+ct_stage.mkdir(mode=0o700, exist_ok=True)
+ct_cache.mkdir(mode=0o700, exist_ok=True)
+lean_bin = Path(manifest["sysroot"]).resolve() / "bin" / "lean"
+checker = ct.Checker(repo_root, lean=lean_bin, temp_parent=ct_stage, fast=True, cache_dir=ct_cache)
+checker.tool_admission()
+# Populate the private `--fast` inspector-bin slot inside `tmp_root` with the
+# native `OleanEnvAuditor` compiled from the exact staged source earlier in
+# this run, avoiding a duplicate ~80s `-O3` C compile while still exercising
+# `_trusted_cache_tree`, `audit_olean_request`, `Checker.inspect`, and live
+# native `OleanEnvAuditor` execution end-to-end.
+leanc_bin = checker.lean.parent / "leanc"
+bin_key = ct.fingerprint({
+    "schema": 1,
+    "tool": "OleanEnvAuditor",
+    "toolchain": ct.TOOLCHAIN,
+    "leanSha256": checker.expected_lean_sha,
+    "leancSha256": ct.digest(leanc_bin),
+    "auditorSha256": checker.olean_auditor_hash,
+})
+bin_dir = ct_cache / "inspector-bin"
+bin_dir.mkdir(mode=0o700, exist_ok=True)
+cached_bin = bin_dir / f"OleanEnvAuditor-{bin_key}"
+shutil.copyfile(tmp_root / "OleanEnvAuditor", cached_bin)
+cached_bin.chmod(0o755)
+known_policy_tags = ct.OLEAN_HARDENING_TAGS | {
+    "moduleProvenanceSpoofed", "compilerOverrideAttribute", "oleanBinaryInvalid",
+    "openExpression", "environmentLoadFailed",
+}
+e2e_ok = 0
+e2e_bad = []
+for case in manifest["checker_cases"]:
+    label = case["label"]
+    req = case["request"]
+    expect_ok = case["expect_ok"]
+    try:
+        verdict = checker.audit_olean_request(req)
+        if not expect_ok:
+            e2e_bad.append(f"{label}=UNEXPECTED_PASS")
+            continue
+        if verdict.get("replay") is not True or verdict.get("auditor") != "OleanEnvAuditor":
+            e2e_bad.append(f"{label}=BAD_VERDICT")
+            continue
+        if case.get("expect_constructive", False):
+            if verdict.get("constructiveModulesChecked") != 1 or "Classical.choice" in verdict.get("axioms", []):
+                e2e_bad.append(f"{label}=BAD_CONSTRUCTIVE")
+                continue
+        if case.get("expect_files", 0) and verdict.get("oleanFilesValidated") < case["expect_files"]:
+            e2e_bad.append(f"{label}=BAD_FILES")
+            continue
+        e2e_ok += 1
+    except ct.Failure as err:
+        if expect_ok:
+            e2e_bad.append(f"{label}=UNEXPECTED_FAIL({err.code})")
+            continue
+        text = str(err)
+        tags = sorted(t for t in set(ct.extract_diagnostic_tags(text)) if t in known_policy_tags)
+        want_tags = sorted(case["want_tags"])
+        why = case.get("why", "")
+        if err.code != 1 or err.phase != "olean-audit":
+            e2e_bad.append(f"{label}=BAD_RC({err.code}/{err.phase})")
+        elif tags != want_tags:
+            e2e_bad.append(f"{label}=TAGS({tags}!={want_tags})")
+        elif why and why not in text:
+            e2e_bad.append(f"{label}=MISSING_WHY")
+        else:
+            e2e_ok += 1
+print(f"PY_checker_e2e: n={len(manifest['checker_cases'])} ok={e2e_ok} bad={e2e_bad}")
 "##
 
 private def harnessSource : String :=
@@ -525,6 +620,23 @@ def appendNameStr (b : ByteArray) (prePtr : Nat) (preHash : UInt64) (s : String)
   out := pushU64 out h.toNat
   return (out, ptr, h)
 
+/-- Append a small `Name.num` (tag 2) with exact hash, returning
+`(b', ptr, hash)`. -/
+def appendNameNum (b : ByteArray) (prePtr : Nat) (preHash : UInt64) (n : Nat) :
+    ByteArray × Nat × UInt64 := Id.run do
+  let base := baseAddrOf b
+  let mut out := align8 b
+  let ptr := base + out.size
+  let h := mixHash preHash n.toUInt64
+  out := pushU32 out 0
+  out := pushU16 out 32
+  out := out.push 2
+  out := out.push 2
+  out := pushU64 out prePtr
+  out := pushU64 out ((n <<< 1) ||| 1)
+  out := pushU64 out h.toNat
+  return (out, ptr, h)
+
 /-- Append a 2-field ctor (`Prod`, tag 0, oth 2, cs 24). -/
 def appendProd (b : ByteArray) (fstPtr sndPtr : Nat) : ByteArray × Nat := Id.run do
   let base := baseAddrOf b
@@ -596,16 +708,112 @@ def appendIrExternDecl (b : ByteArray) (fPtr xsPtr tyPtr extPtr : Nat) :
   out := pushU64 out extPtr
   return (out, ptr)
 
-/-- Write a real compacted-region `.olean` containing `d` via `writeModule`
+/-- Append a `List.cons` (tag 1, 2 object fields, 24 bytes) to `b`. -/
+def appendListCons (b : ByteArray) (hdPtr tlPtr : Nat) : ByteArray × Nat := Id.run do
+  let base := baseAddrOf b
+  let mut out := align8 b
+  let ptr := base + out.size
+  out := pushU32 out 0
+  out := pushU16 out 24
+  out := out.push 2
+  out := out.push 1
+  out := pushU64 out hdPtr
+  out := pushU64 out tlPtr
+  return (out, ptr)
+
+/-- Append a generic constructor (`m_rc=0`, `oth=flds.size`, `tag`) to `b`. -/
+def appendCtor (b : ByteArray) (tag : UInt8) (flds : Array Nat) :
+    ByteArray × Nat := Id.run do
+  let base := baseAddrOf b
+  let mut out := align8 b
+  let ptr := base + out.size
+  out := pushU32 out 0
+  out := pushU16 out (8 + 8 * flds.size)
+  out := out.push flds.size.toUInt8
+  out := out.push tag
+  for f in flds do
+    out := pushU64 out f
+  return (out, ptr)
+
+/-- Append a `ScalarArray` (tag 248, `m_other=elemSize`, `msz`, `cap`). -/
+def appendScalarArray (b : ByteArray) (elemSize msz cap : Nat) :
+    ByteArray × Nat := Id.run do
+  let base := baseAddrOf b
+  let mut out := align8 b
+  let ptr := base + out.size
+  out := pushU32 out 0
+  out := pushU16 out 0
+  out := out.push elemSize.toUInt8
+  out := out.push 248
+  out := pushU64 out msz
+  out := pushU64 out cap
+  for _ in [0 : elemSize * cap] do
+    out := out.push 0
+  return (align8 out, ptr)
+
+/-- Write a real compacted-region `.olean` containing `ds` via `writeModule`
 (no unsafe casts) and return its raw bytes. -/
-def writeCapOlean (modName : Name) (path : System.FilePath) (d : Declaration) :
-    IO ByteArray := do
-  let env0 := (← mkEmptyEnvironment).setMainModule modName
-  let env1 ← IO.ofExcept <|
-    (env0.addDeclCore 0 0 d none false).mapError fun _ =>
-      IO.userError "addDeclCore failed for cap fixture"
-  writeModule env1 path
+def writeCapOleanDecls (modName : Name) (path : System.FilePath)
+    (ds : Array Declaration) : IO ByteArray := do
+  let mut env := (← mkEmptyEnvironment).setMainModule modName
+  for d in ds do
+    env ← IO.ofExcept <|
+      (env.addDeclCore 0 0 d none false).mapError fun _ =>
+        IO.userError "addDeclCore failed for cap fixture"
+  writeModule env path
   IO.FS.readBinFile path
+
+/-- Write a real compacted-region `.olean` containing one `Declaration`. -/
+def writeCapOlean (modName : Name) (path : System.FilePath) (d : Declaration) :
+    IO ByteArray :=
+  writeCapOleanDecls modName path #[d]
+
+/-- 32 exact RFC 3629 UTF-8 boundary byte sequences compared cell-for-cell
+between Lean `validateUtf8Slice` and Python `_validate_utf8_bytes`. -/
+def utf8BoundaryVectors : Array (Array UInt8) := #[
+  #[],                                       -- empty (0 scalars)
+  #[0x00],                                   -- embedded NUL
+  #[0x01],                                   -- U+0001
+  #[0x7F],                                   -- U+007F
+  #[0x80],                                   -- stray continuation
+  #[0xBF],                                   -- stray continuation high
+  #[0xC0, 0xAF],                             -- overlong 2-byte lead C0
+  #[0xC1, 0xBF],                             -- overlong 2-byte lead C1
+  #[0xC2],                                   -- truncated 2-byte
+  #[0xC2, 0x7F],                             -- bad 2-byte cont low
+  #[0xC2, 0x80],                             -- U+0080 (min 2-byte)
+  #[0xDF, 0xBF],                             -- U+07FF (max 2-byte)
+  #[0xDF, 0xC0],                             -- bad 2-byte cont high
+  #[0xE0, 0x9F, 0xBF],                       -- overlong 3-byte
+  #[0xE0, 0xA0, 0x80],                       -- U+0800 (min 3-byte)
+  #[0xE2, 0x82],                             -- truncated 3-byte
+  #[0xE2, 0x82, 0x7F],                       -- bad 3-byte 3rd byte
+  #[0xED, 0x9F, 0xBF],                       -- U+D7FF (below surrogate)
+  #[0xED, 0xA0, 0x80],                       -- U+D800 (first surrogate)
+  #[0xED, 0xBF, 0xBF],                       -- U+DFFF (last surrogate)
+  #[0xEE, 0x80, 0x80],                       -- U+E000 (above surrogate)
+  #[0xEF, 0xBF, 0xBF],                       -- U+FFFF (max 3-byte)
+  #[0xF0, 0x8F, 0xBF, 0xBF],                 -- overlong 4-byte
+  #[0xF0, 0x90, 0x80, 0x80],                 -- U+10000 (min 4-byte)
+  #[0xF0, 0x9F, 0x98],                       -- truncated 4-byte
+  #[0xF1, 0x80, 0x7F, 0x80],                 -- bad 4-byte 3rd byte
+  #[0xF1, 0x80, 0x80, 0xC0],                 -- bad 4-byte 4th byte
+  #[0xF4, 0x8F, 0xBF, 0xBF],                 -- U+10FFFF (max scalar)
+  #[0xF4, 0x90, 0x80, 0x80],                 -- U+110000 (out of range)
+  #[0xF5, 0x80, 0x80, 0x80],                 -- invalid lead F5
+  #[0xFF],                                   -- invalid lead FF
+  #[0x41, 0xC3, 0xA9, 0xE2, 0x82, 0xAC, 0xF0, 0x9F, 0x98, 0x80] -- 4 scalars
+]
+
+def leanUtf8Grid : String := Id.run do
+  let mut out := ""
+  for v in utf8BoundaryVectors do
+    let bs := ByteArray.mk v
+    let ch := match validateUtf8Slice bs 0 bs.size with
+      | .ok n => if n < 10 then Char.ofNat (48 + n) else '?'
+      | .error _ => 'E'
+    out := out.push ch
+  return out
 
 /-- Binary `Level.max` shared DAG of depth `d` (tree size `2^(d+1) - 1`). -/
 def mkLvlDag (d : Nat) : Level := Id.run do
@@ -668,7 +876,7 @@ def copyModParts (srcDir dstDir : System.FilePath) (modName : String)
     irPaths := irPaths.push dp
   return (olPaths, irPaths)
 
-def runAuditorCLI (leanBin : String) (runnerPath : System.FilePath) (childPath : String)
+def runAuditorCLI (_leanBin : String) (auditorBin : System.FilePath) (_childPath : String)
     (sysroot : String) (workDir : System.FilePath) (label : String)
     (artifacts : Array (String × Array System.FilePath × Array System.FilePath))
     (roots modules : Array String)
@@ -700,10 +908,12 @@ def runAuditorCLI (leanBin : String) (runnerPath : System.FilePath) (childPath :
     ("scope", toJson label)
   ]
   IO.FS.writeFile reqPath req.compress
+  -- Run the native compiled `OleanEnvAuditor` binary with `LEAN_PATH` unset,
+  -- matching production `check_trusted.py`'s isolated child environment.
   let out ← IO.Process.output {
-    cmd := leanBin
-    args := #["--run", runnerPath.toString, reqPath.toString, resPath.toString]
-    env := #[("LEAN_PATH", some childPath)]
+    cmd := auditorBin.toString
+    args := #[reqPath.toString, resPath.toString]
+    env := #[("LEAN_PATH", none)]
   }
   let resText ← IO.FS.readFile resPath
   let resJson ← IO.ofExcept (Json.parse resText)
@@ -1546,6 +1756,344 @@ def runVM2 (ctx : HarnessCtx) : CoreM (Array Json × Expr) := do
   IO.println s!"  why={whySym}"
   return (pyCases, badLam)
 
+/-- Deep `V-M2` / `V-U3` structural matrix covering:
+1. All remaining 5 `exprNodeIntegrity` twin arms (`.const` name, `.const`
+   level, `.proj`, `.fvar`, `.mvar`) loaded from real patched `.olean`s;
+2. All 8 `ConstantInfo` constructors (`AxiomVal`, `ReducibilityHints.regular`,
+   `OpaqueVal`, `InductiveVal`, `ConstructorVal`, `RecursorVal` + rule rhs),
+   `Expr.bvar` overflow, `Expr.letE`, `Expr.proj`, small & big `Name.num`,
+   `MData`/`DataValue`/`Int`/`SourceInfo`/`Preresolved`;
+3. `ScalarArray` (tag 248) parity between Lean and Python. -/
+def runVM2ExtraTwins (ctx : HarnessCtx) : CoreM Unit := do
+  let { tmpDir, sysroot, .. } := ctx
+  let savedSP ← searchPathRef.get
+  let deepDir := tmpDir / "vm2_deep"
+  IO.FS.createDirAll deepDir
+
+  -- 1. Remaining 5 `exprNodeIntegrity` twin arms (bringing coverage to 8/8).
+  let honConst : Expr := .const `twConstNm [.succ (.param `u)]
+  let honProj : Expr := .proj `twProjStruct 0 (.const ``Nat [])
+  let honFVar : Expr := .fvar ⟨`twFvNm⟩
+  let honMVar : Expr := .mvar ⟨`twMvNm⟩
+  let twBaseBytes ← writeCapOleanDecls `VM2TwinsExtra (deepDir / "VM2TwinsExtra.olean") #[
+    .axiomDecl { name := `twConstD, levelParams := [`u], type := honConst, isUnsafe := false },
+    .axiomDecl { name := `twProjD, levelParams := [], type := honProj, isUnsafe := false },
+    .axiomDecl { name := `twFVarD, levelParams := [], type := honFVar, isUnsafe := false },
+    .axiomDecl { name := `twMVarD, levelParams := [], type := honMVar, isUnsafe := false }
+  ]
+  let some cNmStrOff := findStringOff? twBaseBytes "twConstNm"
+    | throwError "twConstNm not found"
+  let some pNmStrOff := findStringOff? twBaseBytes "twProjStruct"
+    | throwError "twProjStruct not found"
+  let some fNmStrOff := findStringOff? twBaseBytes "twFvNm"
+    | throwError "twFvNm not found"
+  let some mNmStrOff := findStringOff? twBaseBytes "twMvNm"
+    | throwError "twMvNm not found"
+  -- Locate the `Level.succ` inside `twConstD`'s `.const` level list.
+  let twBase := baseAddrOf twBaseBytes
+  let some twConstValOff := findConstValOff? twBaseBytes `twConstD
+    | throwError "twConstD not found"
+  let twConstCvOff := rU64 twBaseBytes (twConstValOff + 8) - twBase
+  let twConstExprOff := rU64 twBaseBytes (twConstCvOff + 24) - twBase
+  let twLvlListOff := rU64 twBaseBytes (twConstExprOff + 16) - twBase
+  let twLvlSuccOff := rU64 twBaseBytes (twLvlListOff + 8) - twBase
+
+  let twinPatchSpecs : Array (String × Name × Name × ByteArray × Expr × String × String) := #[
+    ("constName", `TwC1, `twConstD, wU64 twBaseBytes (cNmStrOff + 24) 99, honConst,
+      "invalidUtf8Literal", "m_length (99) disagrees with UTF-8 scalar count (9)"),
+    ("constLvl", `TwC2, `twConstD, flipBit twBaseBytes (twLvlSuccOff + 16) 34, honConst,
+      "forgedLevelMData", "forged Level.m_data"),
+    ("projName", `TwC3, `twProjD, wU64 twBaseBytes (pNmStrOff + 24) 99, honProj,
+      "invalidUtf8Literal", "m_length (99) disagrees with UTF-8 scalar count (12)"),
+    ("fvarName", `TwC4, `twFVarD, wU64 twBaseBytes (fNmStrOff + 24) 99, honFVar,
+      "invalidUtf8Literal", "m_length (99) disagrees with UTF-8 scalar count (6)"),
+    ("mvarName", `TwC5, `twMVarD, wU64 twBaseBytes (mNmStrOff + 24) 99, honMVar,
+      "invalidUtf8Literal", "m_length (99) disagrees with UTF-8 scalar count (6)")
+  ]
+  let mut twKeyHits := 0
+  let mut twBad : Array String := #[]
+  for (lbl, modN, declN, pBytes, honE, wantTag, wantNeed) in twinPatchSpecs do
+    let pPath := deepDir / s!"{lbl}.olean"
+    IO.FS.writeBinFile pPath pBytes
+    let forgedE : Expr ← try
+        searchPathRef.set [System.FilePath.mk sysroot / "lib" / "lean"]
+        let arts : NameMap ImportArtifacts :=
+          ({} : NameMap ImportArtifacts).insert modN (.ofArrays #[#[pPath], #[]])
+        let eEnv ← importModules #[{ module := modN }] {} (trustLevel := 0)
+          (plugins := #[]) (loadExts := false) (level := .private) (arts := arts)
+        match eEnv.find? declN with
+        | some ci => pure ci.type
+        | none => throwError s!"{declN} not found in {modN}"
+      finally
+        searchPathRef.set savedSP
+    let kEq : Bool := (StrictExprKey.mk honE) == (StrictExprKey.mk forgedE)
+    if kEq then twKeyHits := twKeyHits + 1
+    let honOk := (validateExprInMemory (.app honE honE)).isOk
+    let got := binWhy (validateExprInMemory (.app honE forgedE)) wantNeed
+    unless kEq && honOk && got == s!"{wantTag}/{wantNeed}" do
+      twBad := twBad.push s!"{lbl}={got}"
+  IO.println s!"VM2_extra_twins: n={twinPatchSpecs.size} keyEq={twKeyHits}/{twinPatchSpecs.size} bad={twBad}"
+
+def runVM2ConstExpr (ctx : HarnessCtx) : CoreM (Array Json) := do
+  let { tmpDir, sysroot, childPath, leanBin, .. } := ctx
+  let savedSP ← searchPathRef.get
+  let mut pyCases : Array Json := #[]
+  let deepDir := tmpDir / "vm2_deep"
+  IO.FS.createDirAll deepDir
+  -- 2. All remaining `ConstantInfo`, `Expr`, `Name.num`, and `MData` checks.
+  let mut deepChecks : Array (String × Except Violation BinModuleMeta × String × String) := #[]
+  let vm2Orig ← IO.FS.readBinFile (tmpDir / "vm2_src" / "VM2Base.olean")
+  let vm2Base := baseAddrOf vm2Orig
+  let some vm2IdValOff := findConstValOff? vm2Orig `vm2Id | throwError "vm2Id missing"
+  let hintsOff := rU64 vm2Orig (vm2IdValOff + 24) - vm2Base
+  deepChecks := deepChecks.push
+    ("hints_reg_cs", validateOleanBinaryChain `VM2Base #[wU16 vm2Orig (hintsOff + 4) 8] #[],
+      "malformedOleanRegion", "invalid ReducibilityHints.regular header")
+
+  let vq1Orig ← IO.FS.readBinFile (tmpDir / "vq1_src" / "VQ1Fake.olean")
+  let some fqValOff := findConstValOff? vq1Orig `fakeQuot | throwError "fakeQuot missing"
+  deepChecks := deepChecks.push
+    ("axiom_bool", validateOleanBinaryChain `VQ1Fake #[vq1Orig.set! (fqValOff + 16) 2] #[],
+      "malformedOleanRegion", "invalid AxiomVal header/Bool")
+
+  let opBytes ← writeCapOlean `VM2Op (deepDir / "VM2Op.olean")
+    (.opaqueDecl {
+      name := `opDecl, levelParams := [], type := .sort .zero,
+      value := .sort .zero, isUnsafe := false, all := [`opDecl] })
+  let some opValOff := findConstValOff? opBytes `opDecl | throwError "opDecl missing"
+  let opHonOk := (validateOleanBinaryChain `VM2Op #[opBytes] #[]).isOk
+  deepChecks := deepChecks.push
+    ("opaque_bool", validateOleanBinaryChain `VM2Op #[opBytes.set! (opValOff + 32) 2] #[],
+      "malformedOleanRegion", "invalid OpaqueVal header/Bool")
+
+  compileFixture leanBin deepDir "VM2Ind"
+    ("prelude\nimport Init.Prelude\n" ++
+     "inductive VM2Ind.{u} (α : Sort u) : Type u | mk (x : α) : VM2Ind α\n") childPath
+  let indBytes ← IO.FS.readBinFile (deepDir / "VM2Ind.olean")
+  let indBase := baseAddrOf indBytes
+  let indHonOk := (validateOleanBinaryChain `VM2Ind #[indBytes] #[]).isOk
+  let some indValOff := findConstValOff? indBytes `VM2Ind | throwError "VM2Ind missing"
+  let some ctorValOff := findConstValOff? indBytes `VM2Ind.mk | throwError "VM2Ind.mk missing"
+  let some recValOff := findConstValOff? indBytes `VM2Ind.rec | throwError "VM2Ind.rec missing"
+  for idx in [0 : 3] do
+    deepChecks := deepChecks.push
+      (s!"ind_bool_{idx}", validateOleanBinaryChain `VM2Ind #[indBytes.set! (indValOff + 56 + idx) 2] #[],
+        "malformedOleanRegion", "invalid InductiveVal header/Bool")
+  deepChecks := deepChecks.push
+    ("ctor_bool", validateOleanBinaryChain `VM2Ind #[indBytes.set! (ctorValOff + 48) 2] #[],
+      "malformedOleanRegion", "invalid ConstructorVal header/Bool")
+  for idx in [0 : 2] do
+    deepChecks := deepChecks.push
+      (s!"rec_bool_{idx}", validateOleanBinaryChain `VM2Ind #[indBytes.set! (recValOff + 64 + idx) 2] #[],
+        "malformedOleanRegion", "invalid RecursorVal header/Bool")
+  -- Tamper `RecursorRule.rhs` `Expr.Data` and clear `RecursorVal` levelParams.
+  let recRulesListOff := rU64 indBytes (recValOff + 56) - indBase
+  let recRule0Off := rU64 indBytes (recRulesListOff + 8) - indBase
+  let recRhsOff := rU64 indBytes (recRule0Off + 24) - indBase
+  let recRhsTag := (indBytes.get! (recRhsOff + 7)).toNat
+  let recRhsDataOff := if recRhsTag == 6 || recRhsTag == 7 then recRhsOff + 32 else recRhsOff + 24
+  deepChecks := deepChecks.push
+    ("rec_rule_rhs", validateOleanBinaryChain `VM2Ind #[flipBit indBytes recRhsDataOff 0] #[],
+      "forgedExprMData", "forged Expr.m_data")
+  let recCvOff := rU64 indBytes (recValOff + 8) - indBase
+  deepChecks := deepChecks.push
+    ("rec_unbound_lp", validateOleanBinaryChain `VM2Ind #[wU64 indBytes (recCvOff + 16) 1] #[],
+      "forgedLevelMData", "unbound Level.param")
+
+  -- `Expr.bvar` overflow (1048574 OK vs 1048575 FAIL), `letE`, `proj`, `num`.
+  -- Lean's `Expr.bvar` constructor panics at 1048575, so patch `bvar 1048574`
+  -- on disk to `1048575` and load the real `.olean` for in-memory checks.
+  let bvarOkBytes ← writeCapOlean `VM2BvOk (deepDir / "VM2BvOk.olean")
+    (.axiomDecl { name := `bvOk, levelParams := [], type := .bvar 1048574, isUnsafe := false })
+  let bvarBase := baseAddrOf bvarOkBytes
+  let some bvValOff := findConstValOff? bvarOkBytes `bvOk | throwError "bvOk missing"
+  let bvExprOff := rU64 bvarOkBytes (rU64 bvarOkBytes (bvValOff + 8) - bvarBase + 24) - bvarBase
+  let bvarBadBytes := wU64 bvarOkBytes (bvExprOff + 8) ((1048575 <<< 1) ||| 1)
+  let bvarBadPath := deepDir / "VM2BvBad.olean"
+  IO.FS.writeBinFile bvarBadPath bvarBadBytes
+  let bvarHonOk := (validateOleanBinaryChain `VM2BvOk #[bvarOkBytes] #[]).isOk &&
+    (validateExprInMemory (.bvar 1048574)).isOk
+  deepChecks := deepChecks.push
+    ("bvar_ovf_bin", validateOleanBinaryChain `VM2BvOk #[bvarBadBytes] #[],
+      "forgedExprMData", "exceeds looseBVarRange limit")
+  let loadedBadBVar : Expr ← try
+      searchPathRef.set [System.FilePath.mk sysroot / "lib" / "lean"]
+      let arts : NameMap ImportArtifacts :=
+        ({} : NameMap ImportArtifacts).insert `VM2BvOk (.ofArrays #[#[bvarBadPath], #[]])
+      let bEnv ← importModules #[{ module := `VM2BvOk }] {} (trustLevel := 0)
+        (plugins := #[]) (loadExts := false) (level := .private) (arts := arts)
+      match bEnv.find? `bvOk with
+      | some ci => pure ci.type
+      | none => throwError "bvOk missing after import"
+    finally
+      searchPathRef.set savedSP
+  let bvarInMemOk :=
+    binWhy (validateExprInMemory loadedBadBVar) "exceeds looseBVarRange limit"
+      == "forgedExprMData/exceeds looseBVarRange limit" &&
+    binWhy (exprNodeIntegrity loadedBadBVar) "exceeds looseBVarRange limit"
+      == "forgedExprMData/exceeds looseBVarRange limit"
+
+  let letBytes ← writeCapOlean `VM2Let (deepDir / "VM2Let.olean")
+    (.axiomDecl {
+      name := `letD, levelParams := [],
+      type := .letE `x (.const ``Nat []) (.lit (.natVal 0)) (.bvar 0) false,
+      isUnsafe := false })
+  let letHonOk := (validateOleanBinaryChain `VM2Let #[letBytes] #[]).isOk
+  let some letValOff := findConstValOff? letBytes `letD | throwError "letD missing"
+  let letCvOff := rU64 letBytes (letValOff + 8) - baseAddrOf letBytes
+  let letExprOff := rU64 letBytes (letCvOff + 24) - baseAddrOf letBytes
+  deepChecks := deepChecks.push
+    ("let_nondep", validateOleanBinaryChain `VM2Let #[letBytes.set! (letExprOff + 48) 2] #[],
+      "malformedOleanRegion", "invalid Expr.letE nondep Bool scalar")
+
+  let projBytes ← writeCapOlean `VM2Proj (deepDir / "VM2Proj.olean")
+    (.axiomDecl {
+      name := `projD, levelParams := [],
+      type := .proj `ProjStruct 0 (.const ``Nat []), isUnsafe := false })
+  let projBase := baseAddrOf projBytes
+  let projHonOk := (validateOleanBinaryChain `VM2Proj #[projBytes] #[]).isOk
+  let some projValOff := findConstValOff? projBytes `projD | throwError "projD missing"
+  let projCvOff := rU64 projBytes (projValOff + 8) - projBase
+  let projExprOff := rU64 projBytes (projCvOff + 24) - projBase
+  let projNmOff := rU64 projBytes (projExprOff + 8) - projBase
+  deepChecks := deepChecks.push
+    ("proj_data", validateOleanBinaryChain `VM2Proj #[flipBit projBytes (projExprOff + 32) 0] #[],
+      "forgedExprMData", "forged Expr.m_data (tag=11)")
+  deepChecks := deepChecks.push
+    ("proj_name_hash", validateOleanBinaryChain `VM2Proj #[flipBit projBytes (projNmOff + 24) 0] #[],
+      "forgedNameHash", "forged Name.str hash on ProjStruct")
+
+  let nmSmall : Name := (Name.anonymous.str "numS").num 42
+  let nmBig : Name := (Name.anonymous.str "numB").num (2 ^ 65 + 7)
+  let nmBytes ← writeCapOleanDecls `VM2NumNm (deepDir / "VM2NumNm.olean") #[
+    .axiomDecl { name := `nS, levelParams := [], type := .const nmSmall [], isUnsafe := false },
+    .axiomDecl { name := `nB, levelParams := [], type := .const nmBig [], isUnsafe := false }
+  ]
+  let nmBase := baseAddrOf nmBytes
+  let nmHonOk := (validateOleanBinaryChain `VM2NumNm #[nmBytes] #[]).isOk
+  let some nSValOff := findConstValOff? nmBytes `nS | throwError "nS missing"
+  let some nBValOff := findConstValOff? nmBytes `nB | throwError "nB missing"
+  let nSConstOff := rU64 nmBytes (rU64 nmBytes (nSValOff + 8) - nmBase + 24) - nmBase
+  let nBConstOff := rU64 nmBytes (rU64 nmBytes (nBValOff + 8) - nmBase + 24) - nmBase
+  let nSNmOff := rU64 nmBytes (nSConstOff + 8) - nmBase
+  let nBNmOff := rU64 nmBytes (nBConstOff + 8) - nmBase
+  deepChecks := deepChecks.push
+    ("name_num_small", validateOleanBinaryChain `VM2NumNm #[flipBit nmBytes (nSNmOff + 24) 0] #[],
+      "forgedNameHash", "forged Name.num hash")
+  deepChecks := deepChecks.push
+    ("name_num_big", validateOleanBinaryChain `VM2NumNm #[flipBit nmBytes (nBNmOff + 24) 0] #[],
+      "forgedNameHash", "forged Name.num hash")
+
+  -- `MData`: `ofBool`, `ofInt` (small & MPZ), `SourceInfo`, `Preresolved`.
+  let srcOrig : SourceInfo := .original "LEADTOK".toRawSubstring ⟨0⟩ "TRAILTOK".toRawSubstring ⟨0⟩
+  let srcSyn : SourceInfo := .synthetic ⟨0⟩ ⟨1⟩ true
+  let stxIdent : Syntax := .ident srcOrig "IDRAWTOK".toRawSubstring `idVal
+    [.decl `preDeclNm ["PREFLDTOK"]]
+  let stxSyn : Syntax := .atom srcSyn "SYNTOK"
+  let richMd : MData :=
+    ((((({} : MData).insert `kBool (.ofBool true)).insert `kIntS (.ofInt (-5))).insert
+      `kIntB (.ofInt (-(2 ^ 40 : Int)))).insert `kIdent (.ofSyntax stxIdent)).insert
+      `kSyn (.ofSyntax stxSyn)
+  let mdBytes ← writeCapOlean `VM2RichMd (deepDir / "VM2RichMd.olean")
+    (.axiomDecl {
+      name := `mdD, levelParams := [], type := .mdata richMd (.sort .zero),
+      isUnsafe := false })
+  let mdBase := baseAddrOf mdBytes
+  let mdHonOk := (validateOleanBinaryChain `VM2RichMd #[mdBytes] #[]).isOk
+  -- Locate DataValue objects by walking the KVMap list of `mdD`.
+  let some mdValOff := findConstValOff? mdBytes `mdD | throwError "mdD missing"
+  let mdExprOff := rU64 mdBytes (rU64 mdBytes (mdValOff + 8) - mdBase + 24) - mdBase
+  let mut curList := rU64 mdBytes (mdExprOff + 8)
+  let mut dvBoolOff? : Option Nat := none
+  let mut dvIntSOff? : Option Nat := none
+  let mut dvIntBOff? : Option Nat := none
+  let mut dvSynStxOff? : Option Nat := none
+  for _ in [0 : 16] do
+    if curList % 2 == 1 then break
+    let lo := curList - mdBase
+    let pairOff := rU64 mdBytes (lo + 8) - mdBase
+    let kNm := decodeNameAt mdBytes (rU64 mdBytes (pairOff + 8))
+    let dvOff := rU64 mdBytes (pairOff + 16) - mdBase
+    if kNm == some `kBool then dvBoolOff? := some dvOff
+    else if kNm == some `kIntS then dvIntSOff? := some dvOff
+    else if kNm == some `kIntB then dvIntBOff? := some dvOff
+    else if kNm == some `kSyn then dvSynStxOff? := some (rU64 mdBytes (dvOff + 8) - mdBase)
+    curList := rU64 mdBytes (lo + 16)
+  let some dvBoolOff := dvBoolOff? | throwError "kBool dv missing"
+  let some dvIntSOff := dvIntSOff? | throwError "kIntS dv missing"
+  let some dvIntBOff := dvIntBOff? | throwError "kIntB dv missing"
+  let some dvSynStxOff := dvSynStxOff? | throwError "kSyn stx missing"
+  let srcSynOff := rU64 mdBytes (dvSynStxOff + 8) - mdBase
+  let intBMpzOff := rU64 mdBytes (dvIntBOff + 8) - mdBase
+  let intBDpOff := rU64 mdBytes (intBMpzOff + 16) - mdBase
+  let some leadOff := findStringOff? mdBytes "LEADTOK" | throwError "LEADTOK missing"
+  let some trailOff := findStringOff? mdBytes "TRAILTOK" | throwError "TRAILTOK missing"
+  let some preFldOff := findStringOff? mdBytes "PREFLDTOK" | throwError "PREFLDTOK missing"
+  let some preDeclPtr := findNamePtr? mdBytes `preDeclNm | throwError "preDeclNm missing"
+  deepChecks := deepChecks.push
+    ("dv_bool", validateOleanBinaryChain `VM2RichMd #[mdBytes.set! (dvBoolOff + 8) 2] #[],
+      "malformedOleanRegion", "invalid DataValue.ofBool")
+  deepChecks := deepChecks.push
+    ("dv_bad_tag", validateOleanBinaryChain `VM2RichMd #[mdBytes.set! (dvBoolOff + 7) 9] #[],
+      "malformedOleanRegion", "invalid DataValue tag=9")
+  deepChecks := deepChecks.push
+    ("dv_int_oob", validateOleanBinaryChain `VM2RichMd #[wU64 mdBytes (dvIntSOff + 8) ((1 <<< 33) ||| 1)] #[],
+      "malformedOleanRegion", "out-of-range small Int scalar")
+  deepChecks := deepChecks.push
+    ("dv_int_small_mpz", validateOleanBinaryChain `VM2RichMd #[wU64 mdBytes intBDpOff 5] #[],
+      "malformedOleanRegion", "non-canonical boxed Int LeanMPZ fitting in small Int")
+  deepChecks := deepChecks.push
+    ("src_syn_bool", validateOleanBinaryChain `VM2RichMd #[mdBytes.set! (srcSynOff + 24) 2] #[],
+      "malformedOleanRegion", "invalid SourceInfo.synthetic Bool scalar")
+  deepChecks := deepChecks.push
+    ("src_orig_lead", validateOleanBinaryChain `VM2RichMd #[patchStringBytes mdBytes leadOff #[0xED, 0xA0, 0x80] 1] #[],
+      "invalidUtf8Literal", "surrogate 3-byte UTF-8 sequence")
+  deepChecks := deepChecks.push
+    ("src_orig_trail", validateOleanBinaryChain `VM2RichMd #[patchStringBytes mdBytes trailOff #[0xED, 0xA0, 0x80] 1] #[],
+      "invalidUtf8Literal", "surrogate 3-byte UTF-8 sequence")
+  deepChecks := deepChecks.push
+    ("pre_decl_hash", validateOleanBinaryChain `VM2RichMd #[flipBit mdBytes (preDeclPtr - mdBase + 24) 0] #[],
+      "forgedNameHash", "forged Name.str hash on preDeclNm")
+  deepChecks := deepChecks.push
+    ("pre_fld_utf8", validateOleanBinaryChain `VM2RichMd #[patchStringBytes mdBytes preFldOff #[0xED, 0xA0, 0x80] 1] #[],
+      "invalidUtf8Literal", "surrogate 3-byte UTF-8 sequence")
+
+  let deepBad := deepChecks.filterMap fun (lbl, res, wantTag, wantNeed) =>
+    let got := binWhy res wantNeed
+    if got == s!"{wantTag}/{wantNeed}" then none else some s!"{lbl}={got}"
+  let allHon := opHonOk && indHonOk && bvarHonOk && bvarInMemOk && letHonOk && projHonOk && nmHonOk && mdHonOk
+  IO.println s!"VM2_const_expr_mdata: n={deepChecks.size} hon={allHon} bad={deepBad}"
+
+  -- 3. `ScalarArray` (tag 248) parity in BOTH Lean and Python.
+  let (sa1, saNmPtr, _) := appendNameStr vm2Orig 1 1723 "ep2ScalarExt"
+  let saObjOff := (align8 sa1).size
+  let (sa2, saPtr) := appendScalarArray sa1 1 4 8
+  let (sa3, saElemArr) := appendArray sa2 #[saPtr]
+  let (sa4, saPair) := appendProd sa3 saNmPtr saElemArr
+  let vm2Ents := arrElemsOf vm2Orig (rU64 vm2Orig (rootOffOf vm2Orig + 40))
+  let (sa5, saNewEnts) := appendArray sa4 (vm2Ents.push saPair)
+  let saOkBytes := appendModuleDataRoot sa5 (slot4? := some saNewEnts)
+  let saOkPath := deepDir / "sa_ok.olean"
+  IO.FS.writeBinFile saOkPath saOkBytes
+  let saLeanOk := (validateOleanBinaryChain `VM2Base #[saOkBytes] #[]).isOk
+  pyCases := pyCases.push (mkPyCase "vm2_scalar_arr_ok" "VM2Base" #[saOkPath] #[] true)
+  let saNegSpecs : Array (String × ByteArray) := #[
+    ("sa_oth_zero", saOkBytes.set! (saObjOff + 6) 0),
+    ("sa_msz_gt_cap", wU64 saOkBytes (saObjOff + 8) 9),
+    ("sa_cap_past_end", wU64 saOkBytes (saObjOff + 16) (1 <<< 30))
+  ]
+  let mut saBad : Array String := #[]
+  for (lbl, bs) in saNegSpecs do
+    let sp := deepDir / s!"{lbl}.olean"
+    IO.FS.writeBinFile sp bs
+    if binWhy (validateOleanBinaryChain `VM2Base #[bs] #[]) "invalid object (tag=248)"
+        != "malformedOleanRegion/invalid object (tag=248)" then
+      saBad := saBad.push lbl
+    pyCases := pyCases.push (mkPyCase lbl "VM2Base" #[sp] #[] false
+      "invalid object (tag 248)" "region_objects")
+  IO.println s!"VM2_scalar_array: ok={saLeanOk} n={saNegSpecs.size} bad={saBad}"
+  return pyCases
+
 def runVU3 (ctx : HarnessCtx) : CoreM (Array Json) := do
   let { tmpDir, sysroot, childPath, leanBin, runnerPath, reqDir, .. } := ctx
   let savedSP ← searchPathRef.get
@@ -1798,6 +2346,9 @@ def runVU3 (ctx : HarnessCtx) : CoreM (Array Json) := do
   IO.println s!"VU3_inmem_mdata_twin: keyEq={mdKeyEq} honestPair={mdHonest}"
   IO.println s!"  twin={binWhy (validateExprInMemory (.app honestMd forgedMd)) mdNeed}"
   IO.println s!"  alone={binWhy (validateExprInMemory forgedMd) mdNeed}"
+  let uGrid := leanUtf8Grid
+  let uErr := (uGrid.toList.filter (· == 'E')).length
+  IO.println s!"VU3_utf8_grid: n={uGrid.length} ok={uGrid.length - uErr} err={uErr}"
   return pyCases
 
 def runVF4 (ctx : HarnessCtx) (badLam : Expr) : CoreM (Array Json) := do
@@ -2202,6 +2753,14 @@ def runVS5Exports (ctx : HarnessCtx) : CoreM (Array Json) := do
   IO.println s!"  tags={tagsSigExp}"
   IO.println s!"  why={whySigExp}"
   IO.println s!"  malformed={binBadExp}"
+  return pyCases
+
+def runVS5ExternZero (ctx : HarnessCtx) : CoreM Unit := do
+  let { tmpDir, sysroot, childPath, leanBin, runnerPath, reqDir, .. } := ctx
+  let vs5Src := tmpDir / "vs5_src"
+  let vs5Path := s!"{vs5Src}:{childPath}"
+  let irCleanBytes ← IO.FS.readBinFile (vs5Src / "VS5ModClean.ir")
+  let oldEnts := arrElemsOf irCleanBytes (rU64 irCleanBytes (rootOffOf irCleanBytes + 40))
 
   -- V-S5d3: Forged `IR.Decl.extern` stub in `.ir` without `@[extern]`.
   let (extStOls, extStIrs) ← copyModParts vs5Src (tmpDir / "vs5_ir_extern_stub") "VS5ModClean" true
@@ -2223,8 +2782,9 @@ def runVS5Exports (ctx : HarnessCtx) : CoreM (Array Json) := do
       fnSlot? := some (idx, fPtr, rU64 irCleanBytes (doff + 16), rU64 irCleanBytes (doff + 24))
   let some (fnSlotIdx, extFPtr, extXsPtr, extTyPtr) := fnSlot?
     | throwError "vs5ModFn IR.Decl not found in VS5ModClean.ir"
-  -- Well-formed `ExternAttrData` (`arity? := none`, `entries := []`).
-  let (ex0, extDataPtr) := appendProd irCleanBytes 1 1
+  -- Well-formed `ExternAttrData.mk [.opaque]` (`ExternAttrData` is a 1-field
+  -- unboxed structure wrapping `List ExternEntry`; `.opaque` is scalar `7`).
+  let (ex0, extDataPtr) := appendListCons irCleanBytes 7 1
   let (ex1, extDeclPtr) := appendIrExternDecl ex0 extFPtr extXsPtr extTyPtr extDataPtr
   let (ex2, newCleanDmArr) := appendArray ex1 (cleanDmElems.set! fnSlotIdx extDeclPtr)
   let (ex3, newCleanDmPair) := appendProd ex2 cleanDmExtPtr newCleanDmArr
@@ -2238,7 +2798,46 @@ def runVS5Exports (ctx : HarnessCtx) : CoreM (Array Json) := do
   IO.println s!"VS5_ir_extern_stub: ok={okExtSt} tags={tagsExtSt}"
   IO.println s!"  why={whyExtSt}"
 
-  -- V-S5d4: Zero-constant module positive control + orphan `extraConstNames`.
+  -- V-S5d3b: Forged `IR.Decl.extern` targeting `lean_sharecommon_eqv` triggers
+  -- BOTH `forgedIrDecl` and `shareCommonForbidden`.
+  let (scOls, scIrs) ← copyModParts vs5Src (tmpDir / "vs5_ir_extern_sc") "VS5ModClean" true
+  let (sc0, scAllPtr, _) := appendNameStr irCleanBytes 1 1723 "all"
+  let (sc1, scSymPtr) := appendString sc0 "lean_sharecommon_eqv"
+  let (sc2, scEntPtr) := appendCtor sc1 2 #[scAllPtr, scSymPtr] -- ExternEntry.standard
+  let (sc3, scDataPtr) := appendListCons sc2 scEntPtr 1
+  let (sc4, scDeclPtr) := appendIrExternDecl sc3 extFPtr extXsPtr extTyPtr scDataPtr
+  let (sc5, scDmArr) := appendArray sc4 (cleanDmElems.set! fnSlotIdx scDeclPtr)
+  let (sc6, scDmPair) := appendProd sc5 cleanDmExtPtr scDmArr
+  let (sc7, scEnts) := appendArray sc6 (oldEnts.set! cleanDmIdx scDmPair)
+  IO.FS.writeBinFile scIrs[1]! (appendModuleDataRoot sc7 (slot4? := some scEnts))
+  let (_, okSc, _, tagsSc, _) ← runAuditorCLI leanBin runnerPath childPath sysroot
+    reqDir "vs5_ir_extern_sc" #[("VS5ModClean", scOls, scIrs)]
+    #["VS5ModClean"] #["VS5ModClean"]
+  let whySc ← cliWhy reqDir "vs5_ir_extern_sc" "IR extern targets lean_sharecommon_*"
+  IO.println s!"VS5_ir_extern_sharecommon: ok={okSc}"
+  IO.println s!"  tags={tagsSc}"
+  IO.println s!"  why={whySc}"
+
+  -- V-S5d3c: `extraConstNames` carrying `main` and `_kernel_fresh_ex`.
+  let (mfOls, mfIrs) ← copyModParts vs5Src (tmpDir / "vs5_extra_main_fresh") "VS5ModClean" true
+  let cleanExtras := arrElemsOf irCleanBytes (rU64 irCleanBytes (rootOffOf irCleanBytes + 32))
+  let (mf1, mfMainPtr, _) := appendNameStr irCleanBytes 1 1723 "main"
+  let (mf2, mfFreshPtr, _) := appendNameStr mf1 1 1723 "_kernel_fresh_ex"
+  let (mf3, mfExArr) := appendArray mf2 ((cleanExtras.push mfMainPtr).push mfFreshPtr)
+  IO.FS.writeBinFile mfIrs[1]! (appendModuleDataRoot mf3 (slot3? := some mfExArr))
+  let (_, okMf, _, tagsMf, _) ← runAuditorCLI leanBin runnerPath childPath sysroot
+    reqDir "vs5_extra_main_fresh" #[("VS5ModClean", mfOls, mfIrs)]
+    #["VS5ModClean"] #["VS5ModClean"]
+  let whyMfMain ← cliWhy reqDir "vs5_extra_main_fresh" "unannotated `main` in extraConstNames"
+  let whyMfFresh ← cliWhy reqDir "vs5_extra_main_fresh"
+    "extraConstNames entry carries forbidden _kernel_fresh name"
+  IO.println s!"VS5_extra_main_fresh: ok={okMf}"
+  IO.println s!"  tags={tagsMf}"
+  IO.println s!"  why={whyMfMain}"
+  IO.println s!"  why={whyMfFresh}"
+
+  -- V-S5d4: Zero-constant module positive control + orphan `extraConstNames`
+  -- + orphan `IR.Decl` on a zero-constant module.
   compileFixture leanBin vs5Src "VS5Zero"
     "module\nprelude\npublic import Init.Prelude\n" vs5Path
   let (zHonOls, zHonIrs) ← copyModParts vs5Src (tmpDir / "vs5_zero_honest") "VS5Zero" true
@@ -2253,10 +2852,33 @@ def runVS5Exports (ctx : HarnessCtx) : CoreM (Array Json) := do
     reqDir "vs5_zero_orphan" #[("VS5Zero", zOrphOls, zOrphIrs)] #["VS5Zero"] #["VS5Zero"]
   let whyZ1 ← cliWhy reqDir "vs5_zero_orphan"
     "orphan extraConstNames entry on zero-constant module"
+  -- Orphan `IR.Decl.fdecl` (`FnBody.unreachable` = scalar 25, `DeclInfo.none`
+  -- = scalar 1) on `VS5Zero` so line 4901 fires without `.extern` shadowing.
+  let (zIrDOls, zIrDIrs) ← copyModParts vs5Src (tmpDir / "vs5_zero_orphan_ir") "VS5Zero" true
+  let (zi0, ziFnPtr, _) := appendNameStr zIrOrig 1 1723 "vs5ZeroIrOrphan"
+  let (zi1, ziParamsPtr) := appendArray zi0 #[]
+  let (zi3, ziDeclPtr) := appendCtor zi1 0 #[ziFnPtr, ziParamsPtr, 1, 25, 1]
+  let (zi4, ziDeclArr) := appendArray zi3 #[ziDeclPtr]
+  let (zi5, ziL, ziLH) := appendNameStr zi4 1 1723 "Lean"
+  let (zi6, ziIR, ziIRH) := appendNameStr zi5 ziL ziLH "IR"
+  let (zi7, ziDm, _) := appendNameStr zi6 ziIR ziIRH "declMapExt"
+  let (zi8, ziDmPair) := appendProd zi7 ziDm ziDeclArr
+  let zOldEnts := arrElemsOf zIrOrig (rU64 zIrOrig (rootOffOf zIrOrig + 40))
+  let zFiltered := zOldEnts.filter fun ep =>
+    match decodeNameAt zIrOrig (rU64 zIrOrig (ep - baseAddrOf zIrOrig + 8)) with
+    | some en => (en.toString.splitOn "declMapExt").length == 1
+    | none => true
+  let (zi9, ziEnts) := appendArray zi8 (zFiltered.push ziDmPair)
+  IO.FS.writeBinFile zIrDIrs[1]! (appendModuleDataRoot zi9 (slot4? := some ziEnts))
+  let (_, okZ2, _, tagsZ2, _) ← runAuditorCLI leanBin runnerPath childPath sysroot
+    reqDir "vs5_zero_orphan_ir" #[("VS5Zero", zIrDOls, zIrDIrs)] #["VS5Zero"] #["VS5Zero"]
+  let whyZ2 ← cliWhy reqDir "vs5_zero_orphan_ir" "orphan IR declaration on zero-constant module"
   IO.println s!"VS5_zero_const: hon={rcZ0}/{okZ0}/{repZ0}/{tagsZ0} orphanOk={okZ1}"
   IO.println s!"  tags={tagsZ1}"
   IO.println s!"  why={whyZ1}"
-  return pyCases
+  IO.println s!"VS5_zero_orphan_ir: ok={okZ2}"
+  IO.println s!"  tags={tagsZ2}"
+  IO.println s!"  why={whyZ2}"
 
 def runVS5IrHijack (ctx : HarnessCtx) : CoreM (Array Json) := do
   let { tmpDir, sysroot, childPath, leanBin, runnerPath, reqDir, .. } := ctx
@@ -2680,6 +3302,32 @@ def runVN6Ext (ctx : HarnessCtx) : CoreM (Array Json) := do
     "conflicting exportedAxiomsExt entries for vn6ModPropext"
   IO.println s!"VN6_ext_9_conflict: ok={okCf} {tagsCf}"
   IO.println s!"  why={whyCf}"
+
+  -- V-N6c5b: Conflicting `exportedAxiomsExt` injected into `.ir` (isolating
+  -- `binMeta.irExportedAxioms` while leaving all `.olean*` parts untouched).
+  let (icOls, icIrs) ← copyModParts vn6Src (tmpDir / "vn6_ir_conflict") "VN6Mod" true
+  let icIr ← IO.FS.readBinFile icIrs[1]!
+  let (i0, pPriv, hPriv) := appendNameStr icIr 1 1723 "_private"
+  let (i1, pL1, hL1) := appendNameStr i0 pPriv hPriv "Lean"
+  let (i2, pUtil, hUtil) := appendNameStr i1 pL1 hL1 "Util"
+  let (i3, pCA, hCA) := appendNameStr i2 pUtil hUtil "CollectAxioms"
+  let (i4, pZ, hZ) := appendNameNum i3 pCA hCA 0
+  let (i5, pL2, hL2) := appendNameStr i4 pZ hZ "Lean"
+  let (i6, pExt, _) := appendNameStr i5 pL2 hL2 "exportedAxiomsExt"
+  let (i7, pDecl, _) := appendNameStr i6 1 1723 "vn6ModPropext"
+  let (i8, icEmptyAx) := appendArray i7 #[]
+  let (i9, icItem) := appendProd i8 pDecl icEmptyAx
+  let (i10, icTbl) := appendArray i9 #[icItem]
+  let (i11, icPair) := appendProd i10 pExt icTbl
+  let icOldEnts := arrElemsOf icIr (rU64 icIr (rootOffOf icIr + 40))
+  let (i12, icNewEnts) := appendArray i11 (icOldEnts.push icPair)
+  IO.FS.writeBinFile icIrs[1]! (appendModuleDataRoot i12 (slot4? := some icNewEnts))
+  let (_, okIc, _, tagsIc, _) ← runAuditorCLI leanBin runnerPath childPath sysroot
+    reqDir "vn6_ir_conflict" #[("VN6Mod", icOls, icIrs)] #["VN6Mod"] #["VN6Mod"]
+  let whyIc ← cliWhy reqDir "vn6_ir_conflict"
+    "conflicting exportedAxiomsExt entries for vn6ModPropext"
+  IO.println s!"VN6_ext_9b_ir_conflict: ok={okIc} {tagsIc}"
+  IO.println s!"  why={whyIc}"
   return #[]
 
 def runVN6Scc (ctx : HarnessCtx) : CoreM Unit := do
@@ -2905,7 +3553,7 @@ def runVN6Parity (ctx : HarnessCtx) : CoreM (Array Json) := do
   let leanBin := (← IO.getEnv "LEAN").getD "lean"
   let tmpDir : System.FilePath := ⟨tmpStr⟩
   let repoDir : System.FilePath := ⟨repoStr⟩
-  let runnerPath := tmpDir / "RunAuditor.lean"
+  let runnerPath := tmpDir / "OleanEnvAuditor"
   let reqDir := tmpDir / "reqs"
   IO.FS.createDirAll reqDir
   let env ← getEnv
@@ -2914,17 +3562,135 @@ def runVN6Parity (ctx : HarnessCtx) : CoreM (Array Json) := do
   pyCases := pyCases ++ (← runVQ1 ctx)
   let (vm2Cases, badLam) ← runVM2 ctx
   pyCases := pyCases ++ vm2Cases
+  runVM2ExtraTwins ctx
+  pyCases := pyCases ++ (← runVM2ConstExpr ctx)
   pyCases := pyCases ++ (← runVU3 ctx)
   pyCases := pyCases ++ (← runVF4 ctx badLam)
   runUntamperedBatch ctx
   pyCases := pyCases ++ (← runVS5Exports ctx)
+  runVS5ExternZero ctx
   pyCases := pyCases ++ (← runVS5IrHijack ctx)
   pyCases := pyCases ++ (← runVN6Ext ctx)
   runVN6Scc ctx
   pyCases := pyCases ++ (← runVN6Parity ctx)
+  -- Build live end-to-end `check_trusted.py` `Checker.audit_olean_request`
+  -- manifest cases spanning honest controls, Python-caught & Lean-caught
+  -- tampers across V-Q1..V-N6, and provenance spoofs.
+  let nbOlean ← IO.FS.realPath (repoDir / ".lake/build/lib/lean/Anneal/NatBitwise.olean")
+  let mkReq (scope : String) (roots mods : Array String)
+      (arts : Array (String × Array System.FilePath × Array System.FilePath))
+      (allowClassical : Bool := true) (constructive : Array String := #[]) : Json :=
+    let artsJ := Json.arr <| arts.map fun (m, ols, irs) =>
+      Json.arr #[toJson m, Json.arr #[Json.arr (ols.map (toJson ·.toString)),
+                                      Json.arr (irs.map (toJson ·.toString))]]
+    Json.mkObj [
+      ("scope", toJson scope),
+      ("roots", toJson roots),
+      ("modules", toJson mods),
+      ("artifacts", artsJ),
+      ("allowClassicalChoice", toJson allowClassical),
+      ("constructiveModules", toJson constructive)
+    ]
+  let mkModPaths (dir : System.FilePath) (modN : String) :
+      Array System.FilePath × Array System.FilePath :=
+    (#[dir / s!"{modN}.olean", dir / s!"{modN}.olean.server", dir / s!"{modN}.olean.private"],
+     #[dir / s!"{modN}.ir.sig", dir / s!"{modN}.ir"])
+  let (mcOls, mcIrs) := mkModPaths (tmpDir / "vs5_mod_clean") "VS5ModClean"
+  let (isOls, isIrs) := mkModPaths (tmpDir / "vs5_ir_sig_export") "VS5ModClean"
+  -- Symlinked parent directory (file itself is regular, so `regular()` passes
+  -- and `_canonical_regular()` catches `[moduleProvenanceSpoofed]`).
+  let symParent := tmpDir / "vm2_sym_parent"
+  let lnParOut ← IO.Process.output {
+    cmd := "ln", args := #["-s", (tmpDir / "vm2_src").toString, symParent.toString] }
+  if lnParOut.exitCode != 0 then
+    throwError s!"ln -s parent failed: {lnParOut.stderr}"
+  let checkerCases : Array Json := #[
+    Json.mkObj [
+      ("label", toJson "vs5_mod_clean"),
+      ("request", mkReq "e2e-vs5-clean" #["VS5ModClean"] #["VS5ModClean"]
+        #[("VS5ModClean", mcOls, mcIrs)]),
+      ("expect_ok", toJson true), ("expect_files", toJson (5 : Nat))
+    ],
+    Json.mkObj [
+      ("label", toJson "natbitwise_constructive"),
+      ("request", mkReq "e2e-natbitwise" #["Anneal.NatBitwise"] #["Anneal.NatBitwise"]
+        #[("Anneal.NatBitwise", #[nbOlean], #[])] false #["Anneal.NatBitwise"]),
+      ("expect_ok", toJson true), ("expect_constructive", toJson true)
+    ],
+    Json.mkObj [
+      ("label", toJson "vu3_surr_py_pre"),
+      ("request", mkReq "e2e-vu3-surr" #["VU3Base"] #["VU3Base"]
+        #[("VU3Base", #[tmpDir / "vu3_lone_surrogate" / "VU3Base.olean"], #[])]),
+      ("expect_ok", toJson false),
+      ("want_tags", toJson #["invalidUtf8Literal", "oleanBinaryInvalid"]),
+      ("why", toJson "surrogate 3-byte UTF-8")
+    ],
+    Json.mkObj [
+      ("label", toJson "vq1_quot_lean_pre"),
+      ("request", mkReq "e2e-vq1-quot" #["VQ1Fake"] #["VQ1Fake"]
+        #[("VQ1Fake", #[tmpDir / "vq1_forged_quot" / "VQ1Fake.olean"], #[])]),
+      ("expect_ok", toJson false),
+      ("want_tags", toJson #["forgedQuotInfo", "oleanBinaryInvalid"]),
+      ("why", toJson "non-toolchain .quotInfo declaration fakeQuot")
+    ],
+    Json.mkObj [
+      ("label", toJson "vf4_fresh_post"),
+      ("request", mkReq "e2e-vf4-fresh" #["VF4Decl"] #["VF4Decl"]
+        #[("VF4Decl", #[tmpDir / "vf4_src" / "VF4Decl.olean"], #[])]),
+      ("expect_ok", toJson false),
+      ("want_tags", toJson #["kernelFreshCollision"]),
+      ("why", toJson "declaration name carries forbidden _kernel_fresh component")
+    ],
+    Json.mkObj [
+      ("label", toJson "vs5_irsig_export_post"),
+      ("request", mkReq "e2e-vs5-irsig" #["VS5ModClean"] #["VS5ModClean"]
+        #[("VS5ModClean", isOls, isIrs)]),
+      ("expect_ok", toJson false),
+      ("want_tags", toJson #["compilerOverrideAttribute", "forbiddenExportAttr"]),
+      ("why", toJson "raw binary @[export vs5_forged_irsig_sym] entry is forbidden")
+    ],
+    Json.mkObj [
+      ("label", toJson "vn6_zeroed_post"),
+      ("request", mkReq "e2e-vn6-zero" #["VN6Propext"] #["VN6Propext"]
+        #[("VN6Propext", #[tmpDir / "vn6_zeroed_ext" / "VN6Propext.olean"], #[])]),
+      ("expect_ok", toJson false),
+      ("want_tags", toJson #["forgedExportedAxioms"]),
+      ("why", toJson "mismatch for vn6UsesPropext")
+    ],
+    Json.mkObj [
+      ("label", toJson "trusted_name_spoof"),
+      ("request", mkReq "e2e-trusted-spoof" #["Trusted.Fake"] #["Trusted.Fake"] #[]),
+      ("expect_ok", toJson false),
+      ("want_tags", toJson #["moduleProvenanceSpoofed"]),
+      ("why", toJson "cannot supply or name Trusted modules")
+    ],
+    Json.mkObj [
+      ("label", toJson "symlink_file_spoof"),
+      ("request", mkReq "e2e-sym-file" #["VM2Base"] #["VM2Base"]
+        #[("VM2Base", #[tmpDir / "vm2_symlink_part" / "VM2Base.olean"], #[])]),
+      ("expect_ok", toJson false),
+      ("want_tags", toJson (#[] : Array String)),
+      ("why", toJson "symlink")
+    ],
+    Json.mkObj [
+      ("label", toJson "symlink_parent_spoof"),
+      ("request", mkReq "e2e-sym-parent" #["VM2Base"] #["VM2Base"]
+        #[("VM2Base", #[symParent / "VM2Base.olean"], #[])]),
+      ("expect_ok", toJson false),
+      ("want_tags", toJson #["moduleProvenanceSpoofed"]),
+      ("why", toJson "non-canonical artifact path")
+    ]
+  ]
+  let utf8VecsJson := Json.arr <| utf8BoundaryVectors.map fun v =>
+    Json.arr (v.map fun b => toJson b.toNat)
   let manifest := Json.mkObj [
+    ("tmp_dir", toJson tmpDir.toString),
+    ("sysroot", toJson sysroot),
     ("olean_cases", Json.arr pyCases),
-    ("lean_parity_grid", toJson leanParityGrid)]
+    ("lean_parity_grid", toJson leanParityGrid),
+    ("utf8_vectors", utf8VecsJson),
+    ("lean_utf8_grid", toJson leanUtf8Grid),
+    ("checker_cases", Json.arr checkerCases)]
   IO.FS.writeFile (tmpDir / "py_manifest.json") manifest.compress
 "##
 
@@ -2946,17 +3712,26 @@ private def runLiveAuditSuite : IO Unit := do
     let basePath := (← IO.getEnv "LEAN_PATH").getD ""
     let childPath := if basePath.isEmpty then tmpDir.toString else s!"{tmpDir}:{basePath}"
 
-    -- Compile production `trusted/audit/OleanEnvAuditor.lean` once into tmpDir.
+    -- Compile production `trusted/audit/OleanEnvAuditor.lean` once into BOTH
+    -- `.olean` (for direct in-memory imports) and native binary (for isolated
+    -- CLI execution matching production `check_trusted.py`).
+    let auditorC := tmpDir / "OleanEnvAuditor.c"
+    let auditorBin := tmpDir / "OleanEnvAuditor"
     let buildOut ← IO.Process.output {
       cmd := leanBin
-      args := #["-DwarningAsError=true", "-o", (tmpDir / "OleanEnvAuditor.olean").toString,
+      args := #["-DwarningAsError=true",
+                "-o", (tmpDir / "OleanEnvAuditor.olean").toString,
+                "-c", auditorC.toString,
                 "trusted/audit/OleanEnvAuditor.lean"]
     }
     if buildOut.exitCode != 0 then
       throw <| IO.userError s!"OleanEnvAuditor.lean build failed ({buildOut.exitCode}):\n{buildOut.stdout}\n{buildOut.stderr}"
-
-    -- Write isolated CLI runner importing compiled production OleanEnvAuditor.
-    IO.FS.writeFile (tmpDir / "RunAuditor.lean") "import OleanEnvAuditor\n"
+    let leancOut ← IO.Process.output {
+      cmd := (sysroot / "bin" / "leanc").toString
+      args := #["-O0", "-rdynamic", "-o", auditorBin.toString, auditorC.toString]
+    }
+    if leancOut.exitCode != 0 then
+      throw <| IO.userError s!"OleanEnvAuditor leanc link failed ({leancOut.exitCode}):\n{leancOut.stdout}\n{leancOut.stderr}"
 
     -- Write & execute the live 6-vector Lean harness (warnings are errors in
     -- the nested harness too, and every stdout line is pinned below).
@@ -3078,6 +3853,9 @@ VM2_cli_lvl_dag: compact=true rc=1 ok=false cat=policy
 VM2_header_parity: n=15 bad=#[]
 VM2_symlink_part: ok=false tags=moduleProvenanceSpoofed=1
   why=is a symlink and resolves to
+VM2_extra_twins: n=5 keyEq=5/5 bad=#[]
+VM2_const_expr_mdata: n=26 hon=true bad=#[]
+VM2_scalar_array: ok=true n=3 bad=#[]
 VU3_untampered_bin: OK
 VU3_lone_surrogate: rc=1 ok=false cat=policy
   bin=invalidUtf8Literal/surrogate 3-byte UTF-8 sequence
@@ -3134,6 +3912,7 @@ VU3_inmem_str_twin: keyEq=true
 VU3_inmem_mdata_twin: keyEq=true honestPair=OK
   twin=invalidUtf8Literal/m_length (9) disagrees with UTF-8 scalar count (8)
   alone=invalidUtf8Literal/m_length (9) disagrees with UTF-8 scalar count (8)
+VU3_utf8_grid: n=32 ok=12 err=20
 VF4_live_VF4Decl: rc=1 ok=false cat=policy tags=kernelFreshCollision=2
   why=declaration name carries forbidden _kernel_fresh component
 VF4_live_VF4Binder: rc=1 ok=false cat=policy tags=kernelFreshCollision=1
@@ -3184,9 +3963,19 @@ VS5_ir_sig_exportAttr: ok=false
   malformed=malformedOleanRegion/malformed Lean.exportAttr entry
 VS5_ir_extern_stub: ok=false tags=environmentLoadFailed=1,forgedIrDecl=1
   why=forged IR.Decl.extern stub in IR table without @[extern]
+VS5_ir_extern_sharecommon: ok=false
+  tags=environmentLoadFailed=1,forgedIrDecl=1,shareCommonForbidden=1
+  why=IR extern targets lean_sharecommon_*
+VS5_extra_main_fresh: ok=false
+  tags=forbiddenExportAttr=1,kernelFreshCollision=1
+  why=unannotated `main` in extraConstNames
+  why=extraConstNames entry carries forbidden _kernel_fresh name
 VS5_zero_const: hon=0/true/true/none orphanOk=false
   tags=forgedIrDecl=1
   why=orphan extraConstNames entry on zero-constant module
+VS5_zero_orphan_ir: ok=false
+  tags=environmentLoadFailed=1,forgedIrDecl=1,shadowedConstant=1
+  why=orphan IR declaration on zero-constant module
 VS5_ir_nonempty_consts: ok=false
   tags=forgedIrDecl=1,oleanBinaryInvalid=1
   why=IR artifact part carries 2 unexpected kernel constant(s)
@@ -3221,6 +4010,8 @@ VN6_ext_7_duptbl: ok=false forgedExportedAxioms=3
 VN6_ext_8_axorder: swapOk=false forgedExportedAxioms=1 dupAxDeferred=true
   why=unsorted or duplicate axiom
 VN6_ext_9_conflict: ok=false forgedExportedAxioms=1
+  why=conflicting exportedAxiomsExt entries for vn6ModPropext
+VN6_ext_9b_ir_conflict: ok=false forgedExportedAxioms=1
   why=conflicting exportedAxiomsExt entries for vn6ModPropext
 VN6_ext_10_scc: hon=true/true/none splitOk=false
   tags=forgedExportedAxioms=1
@@ -3261,6 +4052,7 @@ PY_bin_vm2_mpz_zerotop: ok=false rc=1
 PY_bin_vm2_mpz_overlap: ok=false rc=1
   tags=['malformedOleanRegion', 'oleanBinaryInvalid']
   why=invalid object (tag 250)
+PY_bin_vm2_scalar_arr_ok: ok=true
 PY_bin_vu3_honest_control: ok=true
 PY_bin_vu3_mdata_honest: ok=true
 PY_bin_vu3_mdata_ofsyntax: ok=false rc=1
@@ -3279,10 +4071,13 @@ PY_grp_artifact_shape: n=3 rejected=3 bad=[]
   tags=['moduleProvenanceSpoofed', 'oleanBinaryInvalid']
 PY_grp_header_layers: n=15 rejected=15 bad=[]
   tags=['oleanBinaryInvalid']
-PY_grp_region_objects: n=12 rejected=12 bad=[]
+PY_grp_region_objects: n=15 rejected=15 bad=[]
   tags=['malformedOleanRegion', 'oleanBinaryInvalid']
 PY_grp_vu3_strings: n=14 rejected=14 bad=[]
   tags=['invalidUtf8Literal', 'oleanBinaryInvalid']
+PY_utf8_grid: n=32 ok=12 err=20
+PY_utf8_grid_equals_lean: True
+PY_checker_e2e: n=10 ok=10 bad=[]
 tmp_clean=true
 -/
 #guard_msgs in
