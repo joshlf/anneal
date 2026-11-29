@@ -258,18 +258,24 @@ surrogate range endpoints `0xD800`/`0xDFFF` and out-of-range `0x110000` are UB;
 `'A'`; `0x41` compares `Equal` (`0`) and `0x40` compares `Less` (`255`), so the
 valid arm is non-vacuous and order-sensitive. -/
 theorem d2_char_validity_boundary_sweep_canaries :
+    mrS1TrustedObsOf .scalar (s1RunTrustedRaw (s1TestCharCmpMir 0x0000) []) = .okScalar 255 ∧
     mrS1TrustedObsOf .scalar (s1RunTrustedRaw (s1TestCharCmpMir 0xD800) []) = .ub ∧
     mrS1TrustedObsOf .scalar (s1RunTrustedRaw (s1TestCharCmpMir 0xDFFF) []) = .ub ∧
     mrS1TrustedObsOf .scalar (s1RunTrustedRaw (s1TestCharCmpMir 0x110000) []) = .ub ∧
+    mrS1TrustedObsOf .scalar (s1RunTrustedRaw (s1TestCharCmpMir 0xFFFFFFFF) []) = .ub ∧
     mrS1TrustedObsOf .scalar (s1RunTrustedRaw (s1TestCharCmpMir 0xD7FF) []) = .okScalar 1 ∧
     mrS1TrustedObsOf .scalar (s1RunTrustedRaw (s1TestCharCmpMir 0xE000) []) = .okScalar 1 ∧
     mrS1TrustedObsOf .scalar (s1RunTrustedRaw (s1TestCharCmpMir 0x10FFFF) []) = .okScalar 1 ∧
     mrS1TrustedObsOf .scalar (s1RunTrustedRaw (s1TestCharCmpMir 0x41) []) = .okScalar 0 ∧
     mrS1TrustedObsOf .scalar (s1RunTrustedRaw (s1TestCharCmpMir 0x40) []) = .okScalar 255 ∧
     s1MrProgTransmuteChar 0xD800 = s1MrProg30InvalidChar ∧
+    s1Run false (s1MrProgTransmuteChar 0x0000) = .okScalar 0x0000 ∧
+    s1Run true (s1MrProgTransmuteChar 0x0000) = .okScalar 0x0000 ∧
     s1Run true (s1MrProgTransmuteChar 0xD800) = .ub ∧
     s1Run true (s1MrProgTransmuteChar 0xDFFF) = .ub ∧
     s1Run true (s1MrProgTransmuteChar 0x110000) = .ub ∧
+    s1Run false (s1MrProgTransmuteChar 0xFFFFFFFF) = .ub ∧
+    s1Run true (s1MrProgTransmuteChar 0xFFFFFFFF) = .ub ∧
     s1Run false (s1MrProgTransmuteChar 0xD7FF) = .okScalar 0xD7FF ∧
     s1Run true (s1MrProgTransmuteChar 0xD7FF) = .okScalar 0xD7FF ∧
     s1Run true (s1MrProgTransmuteChar 0xE000) = .okScalar 0xE000 ∧
@@ -527,6 +533,7 @@ section CrossRootForgedControls
 open Lean Meta
 
 private structure CrossRootForgedArgs where
+  authC : Expr
   authUC : Expr
   invAuth : Expr
   swapUbAuth : Expr
@@ -593,7 +600,9 @@ private def buildForgedCore (a : CrossRootForgedArgs) :
   let mrObsTy0 := mkConst (crMrNs ++ `MrS1Obs)
   let lmObsTy := mkConst (crLmNs ++ `LmS1Obs)
   let lmObsC (c : Name) : Expr := mkConst (crLmNs ++ `LmS1Obs ++ c)
+  let lmObserve := mkConst (crLmNs ++ `lmS1Observe)
   let lmObserveU := mkConst (crLmNs ++ `lmS1ObserveU)
+  let lmTrObserve := mkConst (crLmNs ++ `lmS1TrustedObserve)
   let optVerdTy :=
     mkApp (mkConst ``Option [0]) (mkApp (mkConst (crCNs ++ `Verdict)) obsTy)
   let listMrTy := mkApp (mkConst ``List [0]) mrObsTy0
@@ -602,8 +611,12 @@ private def buildForgedCore (a : CrossRootForgedArgs) :
     mkApp2 (mkConst (crMrNs ++ `mrS1Observe)) (toExpr tb) (mkNatLit i)
   let trObs (tb : Bool) (i : Nat) : Expr :=
     mkApp2 (mkConst (crMrNs ++ `mrS1TrustedObserve)) (toExpr tb) (mkNatLit i)
+  let lmObs (tb : Bool) (i : Nat) : Expr :=
+    mkApp2 lmObserve (toExpr tb) (mkNatLit i)
   let lmObsU (tb : Bool) (i : Nat) : Expr :=
     mkApp2 lmObserveU (toExpr tb) (mkNatLit i)
+  let lmTrObs (tb : Bool) (i : Nat) : Expr :=
+    mkApp2 lmTrObserve (toExpr tb) (mkNatLit i)
   let mrC (c : Name) : Expr := mkConst (crMrNs ++ `MrS1Obs ++ c)
   let mrSc (n : Nat) : Expr := mkApp (mrC `okScalar) (mkNatLit n)
   let lmSc (n : Nat) : Expr := mkApp (lmObsC `okScalar) (mkNatLit n)
@@ -967,7 +980,44 @@ private def buildForgedCore (a : CrossRootForgedArgs) :
       eqCtl "forged LM out-of-range cell 60 returns okScalar 0 instead of unsupported"
         `lmOutOfRange60 lmObsTy (lmObsU false 60) (lmSc 0) (lmObsC `unsupported),
       eqCtl "forged observer-level out-of-range cell 100 returns ub instead of unsupported"
-        `obsOob100 mrObsTy0 (mkApp a.lmToMr (lmObsU true 100)) (mrC `ub) (mrC `unsupported) ]
+        `obsOob100 mrObsTy0 (mkApp a.lmToMr (lmObsU true 100)) (mrC `ub) (mrC `unsupported),
+      -- Direct forged controls on REAL (non-unrolled) `lmS1Observe`, REAL
+      -- `lmAuthority`, and REAL `lmS1TrustedObserve` across D1, D2, D3, D4, OOB!
+      ("forged REAL lmAuthority certificate negated (lmTableCheckOf authC = false)",
+        crThmD (crNs ++ `forged.realAuthTableFalse)
+          (crEqFalse (tblCheck a.authC)) (mkConst (crNs ++ `lmAuthority_tableCheck)),
+        crThmD (crNs ++ `honest.realAuthTableTrue)
+          (crEqTrue (tblCheck a.authC)) (mkConst (crNs ++ `lmAuthority_tableCheck))),
+      eqCtl "forged REAL lmS1Observe D1 case 0 (wrapping_add): returns ub instead of (4, 128)"
+        `realLmCase0 lmObsTy (lmObs false 0) (lmObsC `ub) (lmPair 4 128),
+      eqCtl "forged REAL lmS1Observe D1 case 4 (unchecked_add overflow): returns 4 instead of ub"
+        `realLmCase4 lmObsTy (lmObs false 4) (lmSc 4) (lmObsC `ub),
+      eqCtl "forged REAL lmS1Observe D1 case 12 (unchecked_div -7/2): floors to (252, 25)"
+        `realLmCase12 lmObsTy (lmObs false 12) (lmPair 252 25) (lmPair 253 25),
+      eqCtl "forged REAL lmS1Observe D1 case 20 (unchecked_shl neg -1i8): returns 0 instead of ub"
+        `realLmCase20 lmObsTy (lmObs true 20) (lmSc 0) (lmObsC `ub),
+      eqCtl "forged REAL lmS1Observe D2 case 25 (signed i8 -1<1): unsigned (1, 1)"
+        `realLmCase25 lmObsTy (lmObs false 25) (lmPair 1 1) (lmPair 1 255),
+      eqCtl "forged REAL lmS1Observe D2 case 28 (pure repeatability): non-repeatable (255, 1)"
+        `realLmCase28 lmObsTy (lmObs true 28) (lmPair 255 1) (lmPair 255 255),
+      eqCtl "forged REAL lmS1Observe D2 case 30 (arity UB): returns 0 instead of ub"
+        `realLmCase30 lmObsTy (lmObs false 30) (lmSc 0) (lmObsC `ub),
+      eqCtl "forged REAL lmS1Observe D3 case 31 (ub_checks): returns 0 instead of 1"
+        `realLmCase31 lmObsTy (lmObs false 31) (lmSc 0) (lmSc 1),
+      eqCtl "forged REAL lmS1Observe D3 case 34 (const_eval_select intrinsic): returns 99 instead of 4"
+        `realLmCase34 lmObsTy (lmObs false 34) (lmSc 99) (lmSc 4),
+      eqCtl "forged REAL lmS1Observe D3 case 35 (const_eval_select non-tuple UB): returns 42 instead of ub"
+        `realLmCase35 lmObsTy (lmObs true 35) (lmSc 42) (lmObsC `ub),
+      eqCtl "forged REAL lmS1Observe D3 case 40 (size_of_val overflow): returns 0 instead of ub"
+        `realLmCase40 lmObsTy (lmObs false 40) (lmSc 0) (lmObsC `ub),
+      eqCtl "forged REAL lmS1Observe D3 case 41 (extern type): returns ub instead of unsupported"
+        `realLmCase41 lmObsTy (lmObs false 41) (lmObsC `ub) (lmObsC `unsupported),
+      eqCtl "forged REAL lmS1Observe D3 case 42 (dyn Trait): returns 4 instead of unsupported"
+        `realLmCase42 lmObsTy (lmObs true 42) (lmSc 4) (lmObsC `unsupported),
+      eqCtl "forged REAL lmS1Observe out-of-range cell 60: returns ub instead of unsupported"
+        `realLmCase60 lmObsTy (lmObs false 60) (lmObsC `ub) (lmObsC `unsupported),
+      eqCtl "forged REAL lmS1TrustedObserve D4 case 51 TB: returns 88 instead of ub"
+        `realLmTrCase51Tb lmObsTy (lmTrObs true 51) (lmSc 88) (lmObsC `ub) ]
 
 private def buildForgedLocksAndCompanions (a : CrossRootForgedArgs) :
     CoreM (List (String × Declaration × Declaration)) := do
@@ -1035,6 +1085,18 @@ private def buildForgedLocksAndCompanions (a : CrossRootForgedArgs) :
     pure (lmRkC `scalar)
   let (stepForgedTy, stepTy, stepPf) ← univForged `s1TrustedStep fun xs =>
     pure (mkApp (mkConst (crNs ++ `mrRunToLm)) xs[1]!)
+  let (obsOfForgedTy, obsOfTy, obsOfPf) ← univForged `trustedObsOf fun _ =>
+    pure (mrC `unsupported)
+  let (trObsForgedTy, trObsTy, trObsPf) ← univForged `trustedObserve fun _ =>
+    pure (mrC `unsupported)
+  let lmCharCmp (x y : Nat) : Expr :=
+    mkApp (mkConst (crLmNs ++ `s1ObsOfStepNat)) <|
+      mkAppN (mkConst (crLmNs ++ `s1RunArith))
+        #[mkConst `Miri.MIR.BinOp.Cmp,
+          mkConst (crLmNs ++ `s1LmLayChar),
+          mkConst (crLmNs ++ `s1LmLayChar),
+          mkConst (crLmNs ++ `s1LmLayOrdering),
+          mkNatLit x, mkNatLit y]
   return [
       ("forged universal s1Combine lock (combine always returns its first half)",
         crThmD (crNs ++ `forged.combineUniversal) combForgedTy combPf,
@@ -1045,6 +1107,18 @@ private def buildForgedLocksAndCompanions (a : CrossRootForgedArgs) :
       ("forged universal s1TrustedStep lock (Trusted step is the identity)",
         crThmD (crNs ++ `forged.stepUniversal) stepForgedTy stepPf,
         crThmD (crNs ++ `honest.stepUniversal) stepTy stepPf),
+      ("forged universal trustedObsOf lock (every outcome maps to unsupported)",
+        crThmD (crNs ++ `forged.trustedObsOfUniversal) obsOfForgedTy obsOfPf,
+        crThmD (crNs ++ `honest.trustedObsOfUniversal) obsOfTy obsOfPf),
+      ("forged universal trustedObserve lock (every (tb, idx) maps to unsupported)",
+        crThmD (crNs ++ `forged.trustedObserveUniversal) trObsForgedTy trObsPf,
+        crThmD (crNs ++ `honest.trustedObserveUniversal) trObsTy trObsPf),
+      eqCtl "forged LM char boundary: surrogate 0xDFFF succeeds instead of ub"
+        `lmCharDfff mrObsTy0 (mkApp a.lmToMr (lmCharCmp 0xDFFF 0x41)) (mrSc 1) (mrC `ub),
+      eqCtl "forged LM char boundary: out-of-range 0x110000 succeeds instead of ub"
+        `lmChar110000 mrObsTy0 (mkApp a.lmToMr (lmCharCmp 0x110000 0x41)) (mrSc 1) (mrC `ub),
+      eqCtl "forged LM char boundary: valid 0xE000 < 0x10FFFF reversed to Greater (1)"
+        `lmCharE000 mrObsTy0 (mkApp a.lmToMr (lmCharCmp 0xE000 0x10FFFF)) (mrSc 1) (mrSc 255),
       ("forged universal runner lock (ub/unsupported-swapped outcome constructors)",
         crThmD (crNs ++ `forged.runnerUniversal) a.forgedRunnerTy a.forgedRunnerPf,
         crThmD (crNs ++ `honest.runnerUniversal) a.runnerTy a.runnerPf),
@@ -1451,7 +1525,7 @@ run_cmd do
             (mkConst (domNs ++ d)))
     for (tag, sel) in sels do
       let n := ns ++ `lmSideCheckU ++ tag
-      if tag == `d1 || tag == `d2 || tag == `d3 then
+      if tag != `unified then
         addThm n (eqTrue (mkApp2 (mkConst (bNs ++ `lmCheckOf)) sel authUC))
           reflTrue
       else
@@ -1961,7 +2035,158 @@ run_cmd do
     added := added.push rkOfLockName
     lockNames := lockNames.push rkOfLockName
 
-    -- EXHAUSTIVE shared-name audit: EVERY top-level declaration name that
+    -- UNIVERSAL lock of `lmS1TrustedObsOf` vs `mrS1TrustedObsOf` for EVERY
+    -- `(k : MR.S1RetKind)` and EVERY `(o : MR.S1TrustedOutcome)` (0 axioms,
+    -- pure constructive `casesOn` splitting).
+    let obsOfLockName := ns ++ `fixtureLock ++ `trustedObsOf
+    let (obsOfTy, obsOfPf) ← MetaM.run' do
+      let target ←
+        withLocalDeclD `k mrRkTy fun k =>
+          withLocalDeclD `o (mkConst (mrNs ++ `S1TrustedOutcome)) fun o =>
+            mkForallFVars #[k, o] <| mkEq mrObsTy0
+              (mkApp lmToMr
+                (mkApp2 (mkConst (lmNs ++ `lmS1TrustedObsOf))
+                  (mkApp mrRkToLm k) (mkApp mrOutToLm o)))
+              (mkApp2 (mkConst (mrNs ++ `mrS1TrustedObsOf)) k o)
+      let mvar ← mkFreshExprMVar (some target)
+      let (fvs, g0) ← mvar.mvarId!.introN 2
+      let kFv := fvs[0]!
+      let oFv := fvs[1]!
+      let solveScalar (g : MVarId) (fv : FVarId) (tl? : Option FVarId)
+          (cont : MVarId → Option FVarId → MetaM Unit) : MetaM Unit := do
+        for sg in ← g.cases fv do
+          let tl1 := tl?.map fun t => (sg.subst.apply (.fvar t)).fvarId!
+          if sg.ctorName == `Trusted.Rustc.V2026_06_01.MirSemantics.Value.scalar then
+            for ssg in ← sg.mvarId.cases sg.fields[0]!.fvarId! do
+              let tl2 := tl1.map fun t => (ssg.subst.apply (.fvar t)).fvarId!
+              cont ssg.mvarId tl2
+          else
+            sg.mvarId.refl
+      let rec solveScalarList (n : Nat) (g : MVarId) (listFv : FVarId) :
+          MetaM Unit := do
+        match n with
+        | 0 =>
+          for sg in ← g.cases listFv do sg.mvarId.refl
+        | n' + 1 =>
+          for sg in ← g.cases listFv do
+            if sg.ctorName == ``List.cons then
+              let hd := sg.fields[0]!.fvarId!
+              let tl := sg.fields[1]!.fvarId!
+              solveScalar sg.mvarId hd (some tl) fun g' tl'? => do
+                solveScalarList n' g' tl'?.get!
+            else
+              sg.mvarId.refl
+      for kg in ← g0.cases kFv do
+        let oFv' := (kg.subst.apply (.fvar oFv)).fvarId!
+        for og in ← kg.mvarId.cases oFv' do
+          if og.ctorName == mrNs ++ `S1TrustedOutcome.ret then
+            let vFv := og.fields[0]!.fvarId!
+            if kg.ctorName == mrNs ++ `S1RetKind.scalar then
+              solveScalar og.mvarId vFv none fun g' _ => g'.refl
+            else
+              let expectedLen :=
+                if kg.ctorName == mrNs ++ `S1RetKind.pair then 2 else 4
+              for vg in ← og.mvarId.cases vFv do
+                if vg.ctorName == `Trusted.Rustc.V2026_06_01.MirSemantics.Value.aggregate then
+                  let viFv := vg.fields[0]!.fvarId!
+                  let fsFv := vg.fields[1]!.fvarId!
+                  let gUnf ← vg.mvarId.withContext do
+                    let some (α, l, r) := (← vg.mvarId.getType).eq?
+                      | throwError "cross-root: expected Eq in trustedObsOf"
+                    vg.mvarId.change (mkEq α (mkApp l.appFn! (← whnf l.appArg!)) (← whnf r))
+                  let decExpr := mkApp2 (mkConst ``instDecidableEqNat) (.fvar viFv) (mkNatLit 0)
+                  let (dFvs, gGen) ← gUnf.generalize #[{ expr := decExpr }]
+                  for dg in ← gGen.cases dFvs[0]! do
+                    if dg.ctorName == ``Decidable.isTrue then
+                      let hEq := dg.fields[0]!.fvarId!
+                      let (subst, gSub) ← substCore dg.mvarId hEq
+                      let fsFv' := (subst.apply (dg.subst.apply (.fvar fsFv))).fvarId!
+                      solveScalarList expectedLen gSub fsFv'
+                    else
+                      dg.mvarId.refl
+                else
+                  vg.mvarId.refl
+          else
+            og.mvarId.refl
+      let pf ← instantiateMVars mvar
+      return (target, pf)
+    addThm obsOfLockName obsOfTy obsOfPf
+    added := added.push obsOfLockName
+    lockNames := lockNames.push obsOfLockName
+
+    -- UNIVERSAL lock of `lmS1TrustedObserve` vs `mrS1TrustedObserve` for EVERY
+    -- `(tb : Bool)` and EVERY `(idx : Nat)` (0 axioms, combining `s1CaseFixture?`,
+    -- `s1EraseRetags`, `s1RetKindOf`, `s1RunTrustedRaw`, and `trustedObsOf`).
+    let trObsLockName := ns ++ `fixtureLock ++ `trustedObserve
+    let (trObsTy, trObsPf) ← MetaM.run' do
+      let listMirTy := mkApp (mkConst ``List [0]) capMirTy0
+      let pairMirTy := mkApp2 (mkConst ``Prod [0, 0]) capMirTy0 listMirTy
+      let optPairTy := mkApp (mkConst ``Option [0]) pairMirTy
+      withLocalDeclD `tb boolTy fun tb =>
+        withLocalDeclD `idx natTy fun idx => do
+          let mkForTb (tbVal : Bool) : MetaM Expr := do
+            let mkCs (callees : Expr) (isLm : Bool) : Expr :=
+              if tbVal then callees
+              else mkApp4 (mkConst ``List.map [0, 0]) capMirTy0 capMirTy0
+                (mkConst ((if isLm then lmNs else mrNs) ++ `s1EraseRetags)) callees
+            let mkBranch (opt : Expr) (isLm : Bool) : Expr :=
+              let resTy := if isLm then lmObsTy else mrObsTy0
+              let noneRes :=
+                if isLm then lmObsC `unsupported
+                else mkConst (mrNs ++ `MrS1Obs.unsupported)
+              let someBody :=
+                mkLambda `p .default pairMirTy <|
+                  let body := mkApp3 (mkConst ``Prod.fst [0, 0]) capMirTy0 listMirTy (.bvar 0)
+                  let callees := mkApp3 (mkConst ``Prod.snd [0, 0]) capMirTy0 listMirTy (.bvar 0)
+                  let cs := mkCs callees isLm
+                  if isLm then
+                    mkApp2 (mkConst (lmNs ++ `lmS1TrustedObsOf))
+                      (mkApp (mkConst (lmNs ++ `s1RetKindOf)) idx)
+                      (mkApp2 (mkConst (lmNs ++ `s1RunTrustedRaw)) body cs)
+                  else
+                    mkApp2 (mkConst (mrNs ++ `mrS1TrustedObsOf))
+                      (mkApp (mkConst (mrNs ++ `s1RetKindOf)) idx)
+                      (mkApp2 (mkConst (mrNs ++ `s1RunTrustedRaw)) body cs)
+              let optRes := mkApp5 (mkConst ``Option.casesOn [1, 0]) pairMirTy
+                (mkLambda `_ .default optPairTy resTy) opt noneRes someBody
+              if isLm then mkApp lmToMr optRes else optRes
+            let optMot ← withLocalDeclD `opt optPairTy fun opt =>
+              mkLambdaFVars #[opt] (mkEq mrObsTy0 (mkBranch opt true) (mkBranch opt false))
+            let pfNone := mkRefl mrObsTy0 (mkConst (mrNs ++ `MrS1Obs.unsupported))
+            let pfSome ← withLocalDeclD `p pairMirTy fun p => do
+              let body := mkApp3 (mkConst ``Prod.fst [0, 0]) capMirTy0 listMirTy p
+              let callees := mkApp3 (mkConst ``Prod.snd [0, 0]) capMirTy0 listMirTy p
+              let cs := mkCs callees false
+              let hRk ← mkEqSymm (mkApp (mkConst rkOfLockName) idx)
+              let hRun ← mkEqSymm (mkApp2 (mkConst runLockName) body cs)
+              let fObs ← withLocalDeclD `k lmRkTy fun k =>
+                withLocalDeclD `o lmOutTy fun o =>
+                  mkLambdaFVars #[k, o]
+                    (mkApp lmToMr (mkApp2 (mkConst (lmNs ++ `lmS1TrustedObsOf)) k o))
+              let hArg1 ← mkCongrArg fObs hRk
+              let hCong ← mkCongr hArg1 hRun
+              let hObsOf := mkApp2 (mkConst obsOfLockName)
+                (mkApp (mkConst (mrNs ++ `s1RetKindOf)) idx)
+                (mkApp2 (mkConst (mrNs ++ `s1RunTrustedRaw)) body cs)
+              mkLambdaFVars #[p] (← mkEqTrans hCong hObsOf)
+            return mkApp5 (mkConst ``Option.casesOn [0, 0]) pairMirTy optMot
+              (mkApp (mkConst (mrNs ++ `s1CaseFixture?)) idx) pfNone pfSome
+          let tbMot ← withLocalDeclD `b boolTy fun b =>
+            mkLambdaFVars #[b] <| mkEq mrObsTy0
+              (mkApp lmToMr (mkApp2 (mkConst (lmNs ++ `lmS1TrustedObserve)) b idx))
+              (mkApp2 (mkConst (mrNs ++ `mrS1TrustedObserve)) b idx)
+          let pf := mkApp4 (mkConst ``Bool.casesOn [0]) tbMot tb
+            (← mkForTb false) (← mkForTb true)
+          let ty ← mkForallFVars #[tb, idx] <| mkEq mrObsTy0
+            (mkApp lmToMr (mkApp2 (mkConst (lmNs ++ `lmS1TrustedObserve)) tb idx))
+            (mkApp2 (mkConst (mrNs ++ `mrS1TrustedObserve)) tb idx)
+          return (ty, ← mkLambdaFVars #[tb, idx] pf)
+    addThm trObsLockName trObsTy trObsPf
+    added := added.push trObsLockName
+    lockNames := lockNames.push trObsLockName
+
+    -- EXHAUSTIVE symmetric shared-name audit (`MR → LM` AND `LM → MR`): EVERY
+    -- top-level declaration name (and every multi-part/private auxiliary) that
     -- BOTH `MiniRustSpec.Stage1ExtraIntrinsicsMR` and
     -- `LeanMiriSpec.Stage1ExtraIntrinsicsLM` declare MUST be covered above!
     let lockedShared : NameSet :=
@@ -1971,42 +2196,47 @@ run_cmd do
     let envNow ← getEnv
     let some mrModIdx := envNow.getModuleIdx? mrNs
       | throwError "cross-root: module {mrNs} not loaded"
-    let mut sharedTopLevel : Nat := 0
-    let mut sharedAux : Nat := 0
-    let mut sharedSyntax : Nat := 0
-    let lmPrivPrefix : Name := .num (`_private ++ lmNs) 0
-    for c in envNow.header.moduleData[mrModIdx.toNat]!.constNames do
-      -- Also scan MR-private declarations (`_private.<MR>.0.<MR>.x`).
-      let user := (privateToUserName? c).getD c
-      if mrNs.isPrefixOf user then
-        let suffix := user.replacePrefix mrNs .anonymous
-        let lmHas := envNow.contains (lmNs ++ suffix) ||
-          envNow.contains (lmPrivPrefix ++ lmNs ++ suffix)
-        -- Surface-syntax-only parser descriptors (e.g. the `local elab
-        -- "kernel_rfl"` tactic both modules declare) carry no kernel semantics
-        -- and embed their own module-qualified kind name, so they are counted
-        -- separately instead of locked.
-        let isSyntaxOnly := match envNow.find? c with
-          | some ci => ci.type.isConstOf ``Lean.ParserDescr ||
-              ci.type.isConstOf ``Lean.TrailingParserDescr
-          | none => false
-        if lmHas && isSyntaxOnly then
-          sharedSyntax := sharedSyntax + 1
-        else if suffix.getNumParts == 1 && lmHas then
-          unless lockedShared.contains suffix do
-            throwError "cross-root: shared MR/LM declaration {suffix} has no lock"
-          if c == user then sharedTopLevel := sharedTopLevel + 1
-          else sharedAux := sharedAux + 1
-        else if lmHas then
-          -- Multi-part shared names (constructors, recursors, matchers,
-          -- `_sparseCasesOn`, equation lemmas, ...) MUST hang off a locked root.
-          unless lockedShared.contains suffix.getRoot do
-            throwError "cross-root: shared MR/LM auxiliary {suffix} is not rooted in a locked declaration"
-          sharedAux := sharedAux + 1
-    unless sharedTopLevel = 157 && lockedShared.size = 157 do
-      throwError "cross-root: expected 157 shared top-level MR/LM names, got {sharedTopLevel} (locked {lockedShared.size})"
-    unless sharedAux ≥ 139 && sharedSyntax ≤ 1 do
-      throwError "cross-root: shared auxiliary audit vacuous or over-skipping (aux {sharedAux} < 139 or syntax-only {sharedSyntax} > 1)"
+    let some lmModIdx := envNow.getModuleIdx? lmNs
+      | throwError "cross-root: module {lmNs} not loaded"
+    let auditSharedDir (srcNs dstNs : Name) (srcModIdx : ModuleIdx) (dirTag : String) :
+        CoreM (Nat × Nat × Nat) := do
+      let mut topLevel : Nat := 0
+      let mut aux : Nat := 0
+      let mut syntaxOnly : Nat := 0
+      let dstPrivPrefix : Name := .num (`_private ++ dstNs) 0
+      for c in envNow.header.moduleData[srcModIdx.toNat]!.constNames do
+        let user := (privateToUserName? c).getD c
+        if srcNs.isPrefixOf user then
+          let suffix := user.replacePrefix srcNs .anonymous
+          let dstHas := envNow.contains (dstNs ++ suffix) ||
+            envNow.contains (dstPrivPrefix ++ dstNs ++ suffix)
+          let isSyntaxOnly := match envNow.find? c with
+            | some ci => ci.type.isConstOf ``Lean.ParserDescr ||
+                ci.type.isConstOf ``Lean.TrailingParserDescr
+            | none => false
+          if dstHas && isSyntaxOnly then
+            unless suffix == `tacticKernel_rfl do
+              throwError "cross-root ({dirTag}): unexpected syntax-only shared decl {suffix}"
+            syntaxOnly := syntaxOnly + 1
+          else if suffix.getNumParts == 1 && dstHas then
+            unless lockedShared.contains suffix do
+              throwError "cross-root ({dirTag}): shared MR/LM declaration {suffix} has no lock"
+            if c == user then topLevel := topLevel + 1
+            else aux := aux + 1
+          else if dstHas then
+            unless lockedShared.contains suffix.getRoot do
+              throwError "cross-root ({dirTag}): shared MR/LM auxiliary {suffix} is not rooted in a locked declaration"
+            aux := aux + 1
+      return (topLevel, aux, syntaxOnly)
+    let (sharedTopLevel, sharedAux, sharedSyntax) ←
+      auditSharedDir mrNs lmNs mrModIdx "MR→LM"
+    let (sharedTopLevelLm, sharedAuxLm, sharedSyntaxLm) ←
+      auditSharedDir lmNs mrNs lmModIdx "LM→MR"
+    unless sharedTopLevel = 157 && sharedTopLevelLm = 157 && lockedShared.size = 157 do
+      throwError "cross-root: expected 157 shared top-level MR↔LM names, got MR→LM={sharedTopLevel}, LM→MR={sharedTopLevelLm} (locked {lockedShared.size})"
+    unless sharedAux ≥ 139 && sharedAuxLm = sharedAux &&
+        sharedSyntax = 1 && sharedSyntaxLm = 1 do
+      throwError "cross-root: shared auxiliary/syntax audit mismatch (MR→LM aux={sharedAux}/syn={sharedSyntax}, LM→MR aux={sharedAuxLm}/syn={sharedSyntaxLm})"
 
     -- 4b. Unified cross-root 3-engine capstone.
     let crossName := ns ++ `ep2_cross_root_three_engine_capstone
@@ -2079,17 +2309,19 @@ run_cmd do
       dischargeRefl (runnerHead (lmOutC `unsupported)) 11
     let forgedRunnerTy ← MetaM.run' <| inferType forgedRunnerPf
     let (rejected, twins) ← runCrossRootForgedControls
-      { authUC, invAuth, swapUbAuth, swapPanicAuth,
+      { authC, authUC, invAuth, swapUbAuth, swapPanicAuth,
         mutatedAuthD1, mutatedAuthD2, mutatedAuthD3, mutatedAuthD4,
         lmToMr, mrOutToLm, mrRetKindToLm := mrRkToLm,
         runnerTy, runnerPf, forgedRunnerTy, forgedRunnerPf,
         nilMir, unsV, noneV }
 
-    -- 6. Axiom & non-triviality audit of EVERY added cross-root declaration
-    -- AND key LM theorems.
+    -- 6. Axiom, zero-`_unsafe_rec`, & non-triviality audit of EVERY added
+    -- cross-root declaration AND key LM theorems.
     let env ← getEnv
     let isStdAx (a : Name) : Bool :=
       a == ``propext || a == ``Classical.choice || a == ``Quot.sound
+    let isUnsafeRecName (n : Name) : Bool :=
+      match n with | .str _ "_unsafe_rec" => true | _ => false
     let rec isTrivialProp : Expr → Bool
       | .forallE _ dom body _ =>
         (!body.hasLooseBVars && body == dom) || isTrivialProp body
@@ -2104,9 +2336,13 @@ run_cmd do
         else if e.isAppOfArity ``Iff 2 then e.appFn!.appArg! == e.appArg!
         else if e.isAppOfArity ``And 2 then
           isTrivialProp e.appFn!.appArg! && isTrivialProp e.appArg!
+        else if e.isAppOfArity ``Or 2 then
+          isTrivialProp e.appFn!.appArg! || isTrivialProp e.appArg!
         else false
     let mut crAxioms : NameSet := {}
     for n in added do
+      if isUnsafeRecName n then
+        throwError "cross-root: {n} is an _unsafe_rec declaration"
       let some ci := env.find? n | throwError "cross-root: {n} missing"
       match ci with
       | .defnInfo v =>
@@ -2152,17 +2388,23 @@ run_cmd do
       throwError "cross-root self-test: sorryAx was not detected"
     unless !(← collectAxioms ``Lean.ofReduceBool).all isStdAx do
       throwError "cross-root self-test: Lean.ofReduceBool was not detected"
+    unless isUnsafeRecName (`Foo._unsafe_rec) && !isUnsafeRecName (`Foo.rec) do
+      throwError "cross-root self-test: _unsafe_rec detector failed"
     let trivEq := mkEq natTy (mkNatLit 1) (mkNatLit 1)
     let forallEq := Expr.forallE `x natTy (mkEq natTy (.bvar 0) (.bvar 0)) .default
     let eq12 := mkEq natTy (mkNatLit 1) (mkNatLit 2)
     let andTriv := mkApp2 (mkConst ``And) (mkConst ``True) trivEq
     let andMixed := mkApp2 (mkConst ``And) (mkConst ``True) eq12
+    let orTrivL := mkApp2 (mkConst ``Or) (mkConst ``True) eq12
+    let orTrivR := mkApp2 (mkConst ``Or) eq12 trivEq
+    let orNonTriv := mkApp2 (mkConst ``Or) eq12 eq12
     let implSelf := Expr.forallE `h eq12 eq12 .default
     let heqSelf := mkApp4 (mkConst ``HEq [1]) natTy (mkNatLit 1) natTy (mkNatLit 1)
     let heq12 := mkApp4 (mkConst ``HEq [1]) natTy (mkNatLit 1) natTy (mkNatLit 2)
     unless isTrivialProp (mkConst ``True) && isTrivialProp trivEq &&
         isTrivialProp forallEq && !isTrivialProp eq12 &&
         isTrivialProp andTriv && !isTrivialProp andMixed &&
+        isTrivialProp orTrivL && isTrivialProp orTrivR && !isTrivialProp orNonTriv &&
         isTrivialProp implSelf && isTrivialProp heqSelf && !isTrivialProp heq12 do
       throwError "cross-root self-test: trivial theorem detector failed"
 
@@ -2281,15 +2523,37 @@ run_cmd do
           throwError "cross-root reachability failure: {root} does not reach {r}"
         reachChecked := reachChecked + 1
 
+    -- Zero transitive `._unsafe_rec` reachability across ALL added cross-root
+    -- declarations (verified on `reachFrom` of every added decl).
+    for n in added do
+      for dep in (reachFrom n).toList do
+        if isUnsafeRecName dep then
+          throwError "cross-root: {n} transitively reaches _unsafe_rec constant {dep}"
+
     -- Per-cell LM reachability + anti-contamination: EVERY domain's LM cell
     -- expression MUST reach its specific vendored Miri entry point(s) AND MUST
     -- NOT reach Trusted `stepMirFn` or MiniRust `stepM`.
+    let locLayTy := mkConst `Miri.Interpreter.LocalLayout
+    let u32Arr2 := mkApp2 (mkConst ``Array.mk [0]) locLayTy <|
+      mkApp3 (mkConst ``List.cons [0]) locLayTy (mkConst (lmNs ++ `s1LmLayU32)) <|
+        mkApp3 (mkConst ``List.cons [0]) locLayTy (mkConst (lmNs ++ `s1LmLayU32)) <|
+          mkApp (mkConst ``List.nil [0]) locLayTy
     let perCellReqs : List (Name × Expr × List Name) :=
       [ (`d1_arith,
           mkApp2 (mkConst (lmNs ++ `s1RunFixArith))
             (mkConst (lmNs ++ `s1Case0Mir)) (mkNatLit 0),
           [ `Miri.Interpreter.Intrinsics.arithmetic,
             `Miri.Interpreter.ScalarOps.binary,
+            `Miri.Interpreter.IntegerOps.binary ]),
+        (`d1_div_rem,
+          mkApp2 (mkConst (lmNs ++ `s1RunFixArith))
+            (mkConst (lmNs ++ `s1Case12Mir)) (mkNatLit 0),
+          [ `Miri.Interpreter.Intrinsics.arithmetic,
+            `Miri.Interpreter.IntegerOps.binary ]),
+        (`d1_shifts,
+          mkApp2 (mkConst (lmNs ++ `s1RunFixArith))
+            (mkConst (lmNs ++ `s1Case18Mir)) (mkNatLit 0),
+          [ `Miri.Interpreter.Intrinsics.arithmetic,
             `Miri.Interpreter.IntegerOps.binary ]),
         (`d2_char_cmp,
           mkApp2 (mkConst (lmNs ++ `s1RunFixArith))
@@ -2302,7 +2566,9 @@ run_cmd do
           [ `Miri.Interpreter.Step.step,
             `Miri.Interpreter.ControlFlow.evalTerminator ]),
         (`d2_arity_ub,
-          mkConst (lmNs ++ `s1RunFixArityCheck),
+          mkApp4 (mkConst (lmNs ++ `s1RunFixArityCheck))
+            (mkConst (lmNs ++ `s1Case30Mir)) u32Arr2
+            (mkConst (lmNs ++ `s1LmLayOrdering)) (toExpr false),
           [ `Miri.Interpreter.Call.initStackFrame ]),
         (`d3_ub_checks,
           mkApp (mkConst (lmNs ++ `s1RunFixUbChecks)) (mkConst (lmNs ++ `s1Case31Mir)),
@@ -2310,14 +2576,36 @@ run_cmd do
         (`d3_const_eval_select,
           mkConst (lmNs ++ `s1RunCase33),
           [ `Miri.Interpreter.Step.step ]),
+        (`d3_select_intrinsic,
+          mkApp (mkConst (lmNs ++ `s1RunFixSelectIntrinsic))
+            (mkConst (lmNs ++ `s1Case34Mir)),
+          [ `Miri.Interpreter.Intrinsics.arithmetic ]),
+        (`d3_select_opaque,
+          mkApp2 (mkConst `LeanMiriSpec.OpaqueCastAndFnEntryProtectorLM.ocRunStep)
+            (mkConst (lmNs ++ `s1Case36RtStepMir)) (mkConst (lmNs ++ `s1U32Ty)),
+          [ `Miri.Interpreter.Step.step ]),
         (`d3_dynamic_layout,
           mkApp2 (mkConst (lmNs ++ `s1RunFixSizeAlign))
             (mkConst (lmNs ++ `s1Case39Mir)) (mkNatLit 0),
           [ `Miri.Interpreter.Intrinsics.eval,
             `Miri.Interpreter.DynamicLayout.sizeAndAlignFromMeta ]),
+        (`d3_extern,
+          mkApp2 (mkConst (lmNs ++ `s1RunFixSizeAlign))
+            (mkConst (lmNs ++ `s1Case41Mir)) (mkNatLit 0),
+          [ `Miri.Interpreter.Intrinsics.eval,
+            `Miri.Interpreter.DynamicLayout.sizeAndAlignFromMeta ]),
+        (`d3_dyn,
+          mkApp2 (mkConst (lmNs ++ `s1RunFixSizeAlign))
+            (mkConst (lmNs ++ `s1Case42Mir)) (mkNatLit 0),
+          [ `Miri.Interpreter.Intrinsics.eval,
+            `Miri.Interpreter.DynamicLayout.sizeAndAlignFromMeta ]),
         (`d4_rawPtr_copy,
           mkApp (mkConst (lmNs ++ `lmS1Case49RawPtrCopy)) (toExpr false),
           [ `Miri.Memory.Allocation.writeScalar,
+            `Miri.Memory.Allocation.readScalar ]),
+        (`d4_tb_protected_copy,
+          mkApp (mkConst (lmNs ++ `lmS1Case50ProtectedCopy)) (toExpr true),
+          [ `Miri.TreeBorrows.RetagPipeline.retagPointerValue,
             `Miri.Memory.Allocation.readScalar ]),
         (`d4_tb_protected_write,
           mkApp (mkConst (lmNs ++ `lmS1Case51ProtectedWrite)) (toExpr true),
@@ -2326,6 +2614,9 @@ run_cmd do
         (`d4_drop_rawPtr_local,
           mkApp (mkConst (lmNs ++ `lmS1Case52DropRawPtrLocal)) (toExpr false),
           [ `Miri.Memory.Allocation.writeUninit ]),
+        (`d4_needs_drop,
+          mkApp (mkConst (lmNs ++ `s1RunNeedsDrop)) (mkConst (lmNs ++ `s1LmTyGuarded)),
+          [ `Miri.Interpreter.Intrinsics.eval ]),
         (`d4_slice_from_raw_parts,
           mkApp2 (mkConst (lmNs ++ `lmS1SliceCase)) (toExpr false) (mkNatLit 53),
           [ `Miri.Memory.Validity.checkScalar,
@@ -2333,6 +2624,12 @@ run_cmd do
             `Miri.Interpreter.ValidityMachine.checkPointerAlign,
             `Miri.Interpreter.OpTy.len,
             `Miri.Interpreter.projectIndex ]),
+        (`d4_slice_ub_56,
+          mkApp2 (mkConst (lmNs ++ `lmS1SliceCase)) (toExpr true) (mkNatLit 56),
+          [ `Miri.Memory.Validity.checkScalar ]),
+        (`d4_slice_ub_58,
+          mkApp2 (mkConst (lmNs ++ `lmS1SliceCase)) (toExpr true) (mkNatLit 58),
+          [ `Miri.Interpreter.projectIndex ]),
         (`d4_guarded_drop_companion,
           mkApp (mkConst (lmNs ++ `lmS1GuardedDropCompanion)) (toExpr false),
           [ `Miri.TreeBorrows.RetagPipeline.retagPointerValue,
@@ -2390,11 +2687,11 @@ run_cmd do
   let ((addedCount, bundleCount, eqLockCount, sharedCount, sharedAuxCount,
         rejectedCount, twinCount, reachCount, crAxioms), _) ←
     liftCoreM <| act.toIO ctx { env := baseEnv }
-  unless addedCount ≥ 283 && bundleCount = 5 && eqLockCount = 152 &&
-      sharedCount = 157 && rejectedCount ≥ 119 &&
-      twinCount = rejectedCount && reachCount ≥ 280 do
+  unless addedCount ≥ 285 && bundleCount = 5 && eqLockCount = 152 &&
+      sharedCount = 157 && rejectedCount ≥ 140 &&
+      twinCount = rejectedCount && reachCount ≥ 298 do
     throwError "cross-root: unexpected counts (added={addedCount}, bundles={bundleCount}, eqLocks={eqLockCount}, shared={sharedCount}, rejected={rejectedCount}, twins={twinCount}, reach={reachCount})"
-  logInfo m!"s1 cross-root kernel bridge: added {addedCount} declarations ({bundleCount} bundles; {eqLockCount} Eq.refl + 3 bijection + 2 universal runner + 1 s1Combine + 1 universal s1RetKindOf locks covering {sharedCount}/157 shared MR/LM declarations + {sharedAuxCount} shared auxiliaries rooted in locks), kernel-rejected {rejectedCount} forged controls ({twinCount}/{rejectedCount} honest twins accepted), {reachCount} reachability edges across Trusted+MiniRust+Miri, axioms {crAxioms}"
+  logInfo m!"s1 cross-root kernel bridge: added {addedCount} declarations ({bundleCount} bundles; {eqLockCount} Eq.refl + 3 bijection + 2 universal runner + 1 s1Combine + 1 universal s1RetKindOf + 2 universal trustedObsOf/trustedObserve locks covering {sharedCount}/157 symmetric MR↔LM shared declarations + {sharedAuxCount} shared auxiliaries rooted in locks + 1 exact tacticKernel_rfl), kernel-rejected {rejectedCount} forged controls ({twinCount}/{rejectedCount} honest twins accepted), {reachCount} reachability edges across Trusted+MiniRust+Miri, zero _unsafe_rec, axioms {crAxioms}"
 
 /-! ## §3. Constructive Purity, Axiom Audit, and Auditor Self-Tests -/
 
@@ -2439,27 +2736,20 @@ run_cmd do
     let axs ← liftCoreM <| Lean.collectAxioms (bNs ++ d)
     unless isChoiceFree axs do
       throwError "constructive audit failure: {d} uses non-constructive axiom ({axs})"
-  -- Exhaustive 100% choice-free audit across the ENTIRE
-  -- `Anneal.Mir.Stage1ExtraIntrinsicsDualSpec` module (zero allowlist entries!).
-  let some modIdx := env.getModuleIdx? bNs
-    | throwError "constructive audit failure: module {bNs} not found"
-  let modData := env.header.moduleData[modIdx.toNat]!
-  -- NO namespace filter: private auxiliaries (`_private.<DualSpec>.0.…` matchers,
-  -- splitters, equation lemmas) and any declaration outside `bNs` are audited too.
-  let mut exhaustiveChoiceFree : Nat := 0
-  let mut privateAux : Nat := 0
-  for c in modData.constNames do
-    let axs ← liftCoreM <| Lean.collectAxioms c
-    unless isChoiceFree axs do
-      throwError "exhaustive constructive audit failure: {c} uses non-constructive axiom ({axs})"
-    exhaustiveChoiceFree := exhaustiveChoiceFree + 1
-    unless bNs.isPrefixOf c do privateAux := privateAux + 1
-  unless exhaustiveChoiceFree = modData.constNames.size && exhaustiveChoiceFree ≥ 370 &&
-      privateAux ≥ 1 do
-    throwError "exhaustive constructive audit vacuous: only {exhaustiveChoiceFree} decls checked ({privateAux} outside {bNs})"
-  -- Negative self-tests: constructive check rejects `Classical.choice`;
-  -- standard-axiom check rejects `sorryAx` and `Lean.ofReduceBool`;
-  -- trivial-prop detector rejects `True`, `1 = 1`, `∀ x : Nat, x = x`.
+  let isUnsafeRecName (n : Name) : Bool :=
+    match n with | .str _ "_unsafe_rec" => true | _ => false
+  let reachFromLocal (root : Name) : NameSet := Id.run do
+    let mut seen : NameSet := {}
+    let mut todo : Array Name := #[root]
+    while !todo.isEmpty do
+      let n := todo.back!
+      todo := todo.pop
+      if seen.contains n then continue
+      seen := seen.insert n
+      if let some ci := env.find? n then
+        for d in ci.getUsedConstantsAsSet do
+          if !seen.contains d then todo := todo.push d
+    return seen
   let rec isTrivialProp : Expr → Bool
     | .forallE _ dom body _ =>
       (!body.hasLooseBVars && body == dom) || isTrivialProp body
@@ -2474,7 +2764,42 @@ run_cmd do
       else if e.isAppOfArity ``Iff 2 then e.appFn!.appArg! == e.appArg!
       else if e.isAppOfArity ``And 2 then
         isTrivialProp e.appFn!.appArg! && isTrivialProp e.appArg!
+      else if e.isAppOfArity ``Or 2 then
+        isTrivialProp e.appFn!.appArg! || isTrivialProp e.appArg!
       else false
+  -- Exhaustive 100% choice-free + zero-`_unsafe_rec` + non-triviality audit across
+  -- the ENTIRE `Anneal.Mir.Stage1ExtraIntrinsicsDualSpec` module (zero allowlist!).
+  let some modIdx := env.getModuleIdx? bNs
+    | throwError "constructive audit failure: module {bNs} not found"
+  let modData := env.header.moduleData[modIdx.toNat]!
+  -- NO namespace filter: private auxiliaries (`_private.<DualSpec>.0.…` matchers,
+  -- splitters, equation lemmas) and any declaration outside `bNs` are audited too.
+  let mut exhaustiveChoiceFree : Nat := 0
+  let mut privateAux : Nat := 0
+  let mut dualSpecThms : Nat := 0
+  for c in modData.constNames do
+    if isUnsafeRecName c then
+      throwError "exhaustive audit failure: {c} is an _unsafe_rec declaration"
+    for dep in (reachFromLocal c).toList do
+      if isUnsafeRecName dep then
+        throwError "exhaustive audit failure: DualSpec {c} reaches _unsafe_rec {dep}"
+    if let some (.thmInfo v) := env.find? c then
+      if bNs.isPrefixOf c && !c.isInternal then
+        if isTrivialProp v.type then
+          throwError "DualSpec theorem audit failure: {c} is a trivial theorem"
+        dualSpecThms := dualSpecThms + 1
+    let axs ← liftCoreM <| Lean.collectAxioms c
+    unless isChoiceFree axs do
+      throwError "exhaustive constructive audit failure: {c} uses non-constructive axiom ({axs})"
+    exhaustiveChoiceFree := exhaustiveChoiceFree + 1
+    unless bNs.isPrefixOf c do privateAux := privateAux + 1
+  unless exhaustiveChoiceFree = modData.constNames.size && exhaustiveChoiceFree ≥ 370 &&
+      privateAux ≥ 1 && dualSpecThms ≥ 35 do
+    throwError "exhaustive constructive audit vacuous: only {exhaustiveChoiceFree} decls checked ({privateAux} outside {bNs}, {dualSpecThms} public theorems)"
+  -- Negative self-tests: constructive check rejects `Classical.choice`;
+  -- standard-axiom check rejects `sorryAx` and `Lean.ofReduceBool`;
+  -- `_unsafe_rec` check rejects `._unsafe_rec`;
+  -- trivial-prop detector rejects `True`, `1 = 1`, `∀ x : Nat, x = x`, `And`, `Or`, `P → P`, `HEq`.
   unless !isChoiceFree (← liftCoreM <| Lean.collectAxioms ``Classical.em) do
     throwError "self-test: Classical.choice was not detected"
   unless !(← liftCoreM <| Lean.collectAxioms ``sorryAx).all
@@ -2483,6 +2808,8 @@ run_cmd do
   unless !(← liftCoreM <| Lean.collectAxioms ``Lean.ofReduceBool).all
       (fun a => a == ``propext || a == ``Quot.sound || a == ``Classical.choice) do
     throwError "self-test: Lean.ofReduceBool was not detected"
+  unless isUnsafeRecName (`Foo._unsafe_rec) && !isUnsafeRecName (`Foo.rec) do
+    throwError "self-test: _unsafe_rec detector failed in §3"
   let natTy := mkConst ``Nat
   let eq11 := mkApp3 (mkConst ``Eq [1]) natTy (mkNatLit 1) (mkNatLit 1)
   let eq12 := mkApp3 (mkConst ``Eq [1]) natTy (mkNatLit 1) (mkNatLit 2)
@@ -2490,24 +2817,33 @@ run_cmd do
     (mkApp3 (mkConst ``Eq [1]) natTy (.bvar 0) (.bvar 0)) .default
   let andTriv := mkApp2 (mkConst ``And) (mkConst ``True) eq11
   let andMixed := mkApp2 (mkConst ``And) (mkConst ``True) eq12
+  let orTrivL := mkApp2 (mkConst ``Or) (mkConst ``True) eq12
+  let orTrivR := mkApp2 (mkConst ``Or) eq12 eq11
+  let orNonTriv := mkApp2 (mkConst ``Or) eq12 eq12
   let implSelf := Expr.forallE `h eq12 eq12 .default
   let heqSelf := mkApp4 (mkConst ``HEq [1]) natTy (mkNatLit 1) natTy (mkNatLit 1)
   let heq12 := mkApp4 (mkConst ``HEq [1]) natTy (mkNatLit 1) natTy (mkNatLit 2)
   unless isTrivialProp (mkConst ``True) && isTrivialProp eq11 &&
       isTrivialProp forallEq && !isTrivialProp eq12 &&
       isTrivialProp andTriv && !isTrivialProp andMixed &&
+      isTrivialProp orTrivL && isTrivialProp orTrivR && !isTrivialProp orNonTriv &&
       isTrivialProp implSelf && isTrivialProp heqSelf && !isTrivialProp heq12 do
     throwError "self-test: trivial theorem detector failed in §3"
-  -- Standard-3-axiom + zero sorryAx/ofReduceBool + non-triviality audit across
-  -- EVERY declaration in `Anneal.Mir.Stage1ExtraIntrinsicsCorrespondenceTests`.
+  -- Standard-3-axiom + zero sorryAx/ofReduceBool/`._unsafe_rec` + non-triviality
+  -- audit across EVERY declaration in `Anneal.Mir.Stage1ExtraIntrinsicsCorrespondenceTests`.
   let tNs := `Anneal.Mir.Stage1ExtraIntrinsicsCorrespondenceTests
   let mut checked : Nat := 0
   let mut thmChecked : Nat := 0
   for (c, info) in env.constants.map₂.toList do
+    if isUnsafeRecName c then
+      throwError "test audit failure: {c} is an _unsafe_rec declaration"
     if let .thmInfo v := info then
       if tNs.isPrefixOf c && !c.isInternal then
         if isTrivialProp v.type then
           throwError "test audit failure: {c} is a trivial theorem"
+        for dep in (reachFromLocal c).toList do
+          if isUnsafeRecName dep then
+            throwError "test audit failure: {c} reaches _unsafe_rec {dep}"
         thmChecked := thmChecked + 1
     for a in ← liftCoreM <| Lean.collectAxioms c do
       if a == ``sorryAx then throwError "test audit failure: {c} uses sorryAx"
@@ -2516,6 +2852,6 @@ run_cmd do
     if tNs.isPrefixOf c then checked := checked + 1
   unless checked ≥ 160 && thmChecked ≥ 16 do
     throwError "test audit vacuous: only {checked} test decls ({thmChecked} theorems)"
-  logInfo m!"s1 constructive audit: {exhaustiveChoiceFree} DualSpec decls (ALL module constants, incl. {privateAux} private auxiliaries; {constructiveDecls.length} spotlighted) 100% in [propext, Quot.sound]; {checked} test decls ({thmChecked} theorems) non-trivial & standard-axiom clean"
+  logInfo m!"s1 constructive audit: {exhaustiveChoiceFree} DualSpec decls (ALL module constants, incl. {privateAux} private auxiliaries & {dualSpecThms} non-trivial public theorems; {constructiveDecls.length} spotlighted) 100% in [propext, Quot.sound] & zero _unsafe_rec; {checked} test decls ({thmChecked} theorems) non-trivial, zero _unsafe_rec & standard-axiom clean"
 
 end Anneal.Mir.Stage1ExtraIntrinsicsCorrespondenceTests
