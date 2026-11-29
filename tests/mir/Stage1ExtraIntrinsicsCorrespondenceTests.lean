@@ -84,17 +84,21 @@ import MiniRustSpec.Stage1ExtraIntrinsicsMR
      boundaries, fuel, and 15/15 intrinsics is rejected BY THE KERNEL
      (`(kernel)` + `type mismatch`) while its paired honest twin is accepted
      (`twinCount = rejectedCount`), gating every forged STATEMENT through a
-     kernel well-formedness check (so no control is rejected merely for being
-     ill-typed) and rejecting duplicate or forged≡honest pairs;
-   - kernel-evaluates the 10-point `char`-validity boundary sweep on vendored
-     Miri (`Intrinsics.arithmetic` `BinOp.Cmp`), matching §1's Trusted values;
+     kernel well-formedness + `Prop`-sort check (so no control is rejected
+     merely for being ill-typed or non-`Prop`) and rejecting duplicate names,
+     duplicate `(type, value)` payloads, or forged≡honest pairs;
+   - kernel-evaluates a 15-point symmetric (left- AND right-operand)
+     `char`-validity boundary sweep on vendored Miri (`Intrinsics.arithmetic`
+     `BinOp.Cmp`), matching §1's Trusted values;
    - verifies transitive & per-cell reachability across Trusted, MiniRust, and
      vendored Miri, EXECUTION-PATH (definition-only, never via theorem
      statements/proofs) reachability of every positive edge for all three
-     observers and every LM per-cell runner (with walker self-tests), full-prefix
-     mutual 3-way anti-contamination across `MR`, `LM`, and BOTH Trusted
-     observers with self-tests, and exhaustive module-wide axiom, zero-`_unsafe_rec`,
-     & non-triviality audits across `CrossRoot`, `MR`, and `LM`.
+     observers (`lmS1Observe`, `lmS1ObserveU`, `mrS1Observe`, both Trusted
+     observers) and all 18 distinct-head LM per-cell runners (enforcing unique
+     runner heads with walker self-tests), full-prefix mutual 3-way
+     anti-contamination across `MR`, `LM`, and BOTH Trusted observers with
+     self-tests, and exhaustive module-wide axiom, zero-`_unsafe_rec`, &
+     non-triviality audits across `CrossRoot`, `MR`, and `LM`.
 3. **§3 Constructive purity, axiom audit, and auditor self-tests**: exhaustive
    100% choice-free `[propext, Quot.sound]` + zero-`_unsafe_rec` + theorem
    non-triviality audit of EVERY constant of module
@@ -134,10 +138,15 @@ theorem s1_codec_canaries :
     ¬ s1ValidRep (0, 7, 1, 0, 0) ∧ ¬ s1ValidRep (1, 2, 3, 0, 1) ∧
     ¬ s1ValidRep (3, 0, 0, 0, 0) ∧ s1ValidRep (2, 3, 12, 4, 30) ∧
     s1Codec.TightValidRep ∧
-    (∀ b : S1ObsRep, s1ValidRep b ↔ (s1Decode b).isSome = true) :=
+    (∀ b : S1ObsRep, s1ValidRep b ↔ (s1Decode b).isSome = true) ∧
+    (∀ o₁ o₂ : S1Obs, s1Encode o₁ = s1Encode o₂ → o₁ = o₂) ∧
+    (∀ b₁ b₂ : S1ObsRep, ∀ a : S1Obs, s1ValidRep b₁ → s1ValidRep b₂ →
+      s1Decode b₁ = some a → s1Decode b₂ = some a → b₁ = b₂) :=
   ⟨rfl, rfl, rfl, by decide +kernel, by decide +kernel, by decide +kernel,
    rfl, rfl, rfl, rfl, rfl, rfl, rfl,
-   id, id, id, True.intro, s1Codec_tight, s1ValidRep_iff_decode_isSome⟩
+   id, id, id, True.intro, s1Codec_tight, s1ValidRep_iff_decode_isSome,
+   fun _ _ h => s1Codec_encode_injective h,
+   fun _ _ _ hv₁ hv₂ h₁ h₂ => s1Codec_decode_injective_on_valid hv₁ hv₂ h₁ h₂⟩
 
 /-- `D1` Part 1 (`0..11`, direct `decide +kernel` execution): `wrapping_{add,sub,mul}`
 unsigned & signed wrap and `unchecked_{add,sub,mul}` ok & overflow/underflow UB
@@ -267,12 +276,24 @@ def s1TestCharCmpMir (code : Nat) : Trusted.Rustc.V2026_06_01.MirAst.CapturedMir
 /-- The parametric twin IS the shared fixture at `0xD800` (anti-mock lock). -/
 theorem s1TestCharCmpMir_lock : s1TestCharCmpMir 0xD800 = s1Case30InvalidCharMir := rfl
 
-/-- `D2` `char`-validity boundary sweep on BOTH Trusted (via the `rfl`-locked
-parametric fixture twin) and MiniRust in BOTH modes (direct `decide +kernel`):
-surrogate range endpoints `0xD800`/`0xDFFF` and out-of-range `0x110000` are UB;
-`0xD7FF`, `0xE000`, `0x10FFFF` are valid and compare `Greater` (`1`) against
-`'A'`; `0x41` compares `Equal` (`0`) and `0x40` compares `Less` (`255`), so the
-valid arm is non-vacuous and order-sensitive. -/
+/-- Right-operand symmetric twin of `s1TestCharCmpMir`: compares `'A'` (left)
+against `transmute::<u32, char>(code)` (right), verifying Trusted validates
+BOTH operands of `three_way_compare::<char>`. -/
+def s1TestCharCmpRhsMir (code : Nat) : Trusted.Rustc.V2026_06_01.MirAst.CapturedMir :=
+  s1Body "s1::case30_cmp_invalid_char_rhs_ub" 0 [s1I8Ty, s1U32Ty, s1CharTy]
+    [s1Bb [.storageLive 1, .storageLive 2,
+           .assign (s1Loc 1) (.use (s1ConstU32 code)),
+           .assign (s1Loc 2) (.cast .transmute (.copy (s1Loc 1)) s1CharTy)]
+       (.call (s1FnOp "core::intrinsics::three_way_compare" [.char])
+         [s1ConstChar 0x41, .copy (s1Loc 2)] (s1Loc 0) (some 1) .continue_),
+     s1Bb [] .return_]
+
+/-- `D2` `char`-validity boundary sweep on BOTH Trusted (left- AND right-operand
+via `s1TestCharCmpMir` / `s1TestCharCmpRhsMir`) and MiniRust in BOTH modes
+(direct `decide +kernel`): surrogate range endpoints `0xD800`/`0xDFFF` and
+out-of-range `0x110000`/`0xFFFFFFFF` are UB in BOTH operand positions;
+`0x0000`, `0xD7FF`, `0xE000`, `0x10FFFF` are valid and compare with exact
+antisymmetry against `'A'` (`0x41`). -/
 theorem d2_char_validity_boundary_sweep_canaries :
     mrS1TrustedObsOf .scalar (s1RunTrustedRaw (s1TestCharCmpMir 0x0000) []) = .okScalar 255 ∧
     mrS1TrustedObsOf .scalar (s1RunTrustedRaw (s1TestCharCmpMir 0xD800) []) = .ub ∧
@@ -284,6 +305,11 @@ theorem d2_char_validity_boundary_sweep_canaries :
     mrS1TrustedObsOf .scalar (s1RunTrustedRaw (s1TestCharCmpMir 0x10FFFF) []) = .okScalar 1 ∧
     mrS1TrustedObsOf .scalar (s1RunTrustedRaw (s1TestCharCmpMir 0x41) []) = .okScalar 0 ∧
     mrS1TrustedObsOf .scalar (s1RunTrustedRaw (s1TestCharCmpMir 0x40) []) = .okScalar 255 ∧
+    mrS1TrustedObsOf .scalar (s1RunTrustedRaw (s1TestCharCmpRhsMir 0xD800) []) = .ub ∧
+    mrS1TrustedObsOf .scalar (s1RunTrustedRaw (s1TestCharCmpRhsMir 0xDFFF) []) = .ub ∧
+    mrS1TrustedObsOf .scalar (s1RunTrustedRaw (s1TestCharCmpRhsMir 0x110000) []) = .ub ∧
+    mrS1TrustedObsOf .scalar (s1RunTrustedRaw (s1TestCharCmpRhsMir 0xFFFFFFFF) []) = .ub ∧
+    mrS1TrustedObsOf .scalar (s1RunTrustedRaw (s1TestCharCmpRhsMir 0xE000) []) = .okScalar 255 ∧
     s1MrProgTransmuteChar 0xD800 = s1MrProg30InvalidChar ∧
     s1Run false (s1MrProgTransmuteChar 0x0000) = .okScalar 0x0000 ∧
     s1Run true (s1MrProgTransmuteChar 0x0000) = .okScalar 0x0000 ∧
@@ -1161,6 +1187,8 @@ private def buildForgedLocksAndCompanions (a : CrossRootForgedArgs) :
         `lmChar110000 mrObsTy0 (mkApp a.lmToMr (lmCharCmp 0x110000 0x41)) (mrSc 1) (mrC `ub),
       eqCtl "forged LM char boundary: valid 0xE000 < 0x10FFFF reversed to Greater (1)"
         `lmCharE000 mrObsTy0 (mkApp a.lmToMr (lmCharCmp 0xE000 0x10FFFF)) (mrSc 1) (mrSc 255),
+      eqCtl "forged LM char boundary (RHS): surrogate 0xD800 in right operand succeeds instead of ub"
+        `lmCharRhsD800 mrObsTy0 (mkApp a.lmToMr (lmCharCmp 0x41 0xD800)) (mrSc 255) (mrC `ub),
       ("forged universal runner lock (ub/unsupported-swapped outcome constructors)",
         crThmD (crNs ++ `forged.runnerUniversal) a.forgedRunnerTy a.forgedRunnerPf,
         crThmD (crNs ++ `honest.runnerUniversal) a.runnerTy a.runnerPf),
@@ -1267,32 +1295,45 @@ private def runCrossRootForgedControls (a : CrossRootForgedArgs) :
   let mut rejected : Nat := 0
   let mut twins : Nat := 0
   let mut seenForged : NameSet := {}
+  let mut seenHonest : NameSet := {}
+  let mut seenPayloads : Array (Expr × Expr) := #[]
   for (what, d, h) in pairs do
-    -- Statement well-formedness gate: the forged STATEMENT itself must be a
-    -- kernel-well-typed proposition / type (checked by adding it as a scratch
-    -- axiom that is immediately rolled back), so a rejection can only come
-    -- from the forged VALUE failing to inhabit a well-formed claim, never from
-    -- a malformed claim (wrong constant arity, ill-typed argument, ...) that
-    -- the kernel would reject regardless of semantics.
-    let (dName, dTy, dVal?) : Name × Expr × Option Expr := match d with
+    -- Statement well-formedness & sort gate: the forged STATEMENT itself must
+    -- be a kernel-well-typed proposition (for `.thmDecl`, strictly `Prop`) or
+    -- type (checked by adding it as a scratch axiom that is immediately rolled
+    -- back), so a rejection can only come from the forged VALUE failing to
+    -- inhabit a well-formed claim, never from a malformed claim or sort mismatch.
+    let (dName, dTy, dVal?, dIsThm) : Name × Expr × Option Expr × Bool := match d with
+      | .thmDecl v => (v.name, v.type, some v.value, true)
+      | .defnDecl v => (v.name, v.type, some v.value, false)
+      | _ => (.anonymous, mkConst ``True, none, false)
+    let (hName, hTy, hVal?) : Name × Expr × Option Expr := match h with
       | .thmDecl v => (v.name, v.type, some v.value)
       | .defnDecl v => (v.name, v.type, some v.value)
       | _ => (.anonymous, mkConst ``True, none)
-    let (hTy, hVal?) : Expr × Option Expr := match h with
-      | .thmDecl v => (v.type, some v.value)
-      | .defnDecl v => (v.type, some v.value)
-      | _ => (mkConst ``True, none)
-    if dName.isAnonymous || dVal?.isNone || hVal?.isNone then
+    let some dVal := dVal?
+      | throwError "cross-root negative control MALFORMED: {what} forged decl is not a thm/def"
+    if dName.isAnonymous || hName.isAnonymous || hVal?.isNone then
       throwError "cross-root negative control MALFORMED: {what} is not a thm/def pair"
     if seenForged.contains dName then
-      throwError "cross-root negative control DUPLICATE: {dName}"
+      throwError "cross-root negative control DUPLICATE forged name: {dName}"
     seenForged := seenForged.insert dName
+    if seenHonest.contains hName then
+      throwError "cross-root negative control DUPLICATE honest name: {hName}"
+    seenHonest := seenHonest.insert hName
+    if seenPayloads.any (fun (ty', val') => ty' == dTy && val' == dVal) then
+      throwError "cross-root negative control DUPLICATE forged payload: {what} ({dName})"
+    seenPayloads := seenPayloads.push (dTy, dVal)
     if dTy == hTy && dVal? == hVal? then
       throwError "cross-root negative control VACUOUS: {what} forged and honest twins are identical"
     let wfAx : AxiomVal :=
       { name := dName ++ `wellFormed, levelParams := [], type := dTy, isUnsafe := false }
     if let some msg ← rejection (.axiomDecl wfAx) then
       throwError "cross-root negative control MALFORMED: forged statement of {what} is not kernel-well-typed: {msg}"
+    if dIsThm then
+      let isP ← MetaM.run' <| isProp dTy
+      unless isP do
+        throwError "cross-root negative control MALFORMED: forged theorem statement of {what} is not a Prop"
     match ← rejection d with
     | none =>
       throwError "cross-root negative control FAILED: kernel accepted {what}"
@@ -1310,13 +1351,16 @@ private def runCrossRootForgedControls (a : CrossRootForgedArgs) :
   if let some msg ← rejection (crThmD (crNs ++ `honest.selfTest)
       (crMkEq natTy (mkNatLit 2) (mkNatLit 2)) (crMkRefl natTy (mkNatLit 2))) then
     throwError "cross-root control harness self-test failed: {msg}"
-  -- Well-formedness gate self-test: an ill-typed claim (`@Eq Nat 0 true`) must
-  -- be caught by the gate itself.
+  -- Well-formedness & `Prop`-sort gate self-tests:
+  -- (1) an ill-typed claim (`@Eq Nat 0 true`) must be caught by `axiomDecl`;
+  -- (2) a well-typed non-`Prop` (`Nat`) must be caught by the `isProp` check.
   let illAx : AxiomVal :=
     { name := crNs ++ `selfTest.illTyped, levelParams := [],
       type := crMkEq natTy (mkNatLit 0) (mkConst ``Bool.true), isUnsafe := false }
   if (← rejection (.axiomDecl illAx)).isNone then
     throwError "cross-root control harness self-test failed: ill-typed statement passed the well-formedness gate"
+  if ← MetaM.run' <| isProp natTy then
+    throwError "cross-root control harness self-test failed: Nat passed the Prop-sort gate"
   return (rejected, twins)
 
 end CrossRootForgedControls
@@ -1762,28 +1806,40 @@ run_cmd do
 
     -- 3c'. LM `char`-validity boundary sweep through UNMODIFIED vendored
     -- `Miri.Interpreter.Intrinsics.arithmetic` (`BinOp.Cmp` on `char` layouts,
-    -- validated by `Miri.Memory.Scalar.toChar`), each cell kernel-evaluated by
-    -- `Eq.refl` against the SAME literal that §1
-    -- `d2_char_validity_boundary_sweep_canaries` pins for Trusted (`'A'` = 0x41
-    -- right operand), closing the boundary sweep on all THREE engines.
+    -- validated by `Miri.Memory.Scalar.toChar`), covering BOTH left-operand
+    -- (10 points) AND right-operand (5 points, incl. antisymmetry `'A' < 0xE000`),
+    -- each cell kernel-evaluated by `Eq.refl` against the SAME literals that §1
+    -- `d2_char_validity_boundary_sweep_canaries` pins for Trusted.
     let mut charSweepNames : Array Name := #[]
-    for (cp, expected) in
-        [ (0x0000, some 255), (0xD7FF, some 1), (0xD800, none), (0xDFFF, none),
-          (0xE000, some 1), (0x10FFFF, some 1), (0x110000, none),
-          (0xFFFFFFFF, none), (0x41, some 0), (0x40, some 255) ] do
+    for (tag, x, y, expected) in
+        [ ("lhs_0x0000", 0x0000, 0x41, some 255),
+          ("lhs_0xD7FF", 0xD7FF, 0x41, some 1),
+          ("lhs_0xD800", 0xD800, 0x41, none),
+          ("lhs_0xDFFF", 0xDFFF, 0x41, none),
+          ("lhs_0xE000", 0xE000, 0x41, some 1),
+          ("lhs_0x10FFFF", 0x10FFFF, 0x41, some 1),
+          ("lhs_0x110000", 0x110000, 0x41, none),
+          ("lhs_0xFFFFFFFF", 0xFFFFFFFF, 0x41, none),
+          ("lhs_0x41", 0x41, 0x41, some 0),
+          ("lhs_0x40", 0x40, 0x41, some 255),
+          ("rhs_0xD800", 0x41, 0xD800, none),
+          ("rhs_0xDFFF", 0x41, 0xDFFF, none),
+          ("rhs_0x110000", 0x41, 0x110000, none),
+          ("rhs_0xFFFFFFFF", 0x41, 0xFFFFFFFF, none),
+          ("rhs_0xE000", 0x41, 0xE000, some 255) ] do
       let lhs := mkApp lmToMr <| mkApp (mkConst (lmNs ++ `s1ObsOfStepNat)) <|
         mkAppN (mkConst (lmNs ++ `s1RunArith))
           #[mkConst `Miri.MIR.BinOp.Cmp, mkConst (lmNs ++ `s1LmLayChar),
             mkConst (lmNs ++ `s1LmLayChar), mkConst (lmNs ++ `s1LmLayOrdering),
-            mkNatLit cp, mkNatLit 0x41]
+            mkNatLit x, mkNatLit y]
       let rhs := match expected with
         | some v => mkApp (mkConst (mrNs ++ `MrS1Obs.okScalar)) (mkNatLit v)
         | none => mkConst (mrNs ++ `MrS1Obs.ub)
-      let cn := ns ++ `lmCharSweep ++ Name.mkSimple s!"cp_{cp}"
+      let cn := ns ++ `lmCharSweep ++ Name.mkSimple tag
       addThm cn (mkEq mrObsTy0 lhs rhs) (mkRefl mrObsTy0 lhs)
       added := added.push cn
       charSweepNames := charSweepNames.push cn
-    unless charSweepNames.size = 10 do
+    unless charSweepNames.size = 15 do
       throwError "cross-root: LM char boundary sweep incomplete"
 
     -- 3d. 3-engine companions, diagnostics, reason locks & LM theorems.
@@ -2433,11 +2489,13 @@ run_cmd do
       | .mdata _ e => isTrivialProp e
       | e =>
         if e.isConstOf ``True then true
-        else if e.isAppOfArity ``Eq 3 then e.appFn!.appArg! == e.appArg!
+        else if e.isAppOfArity ``Eq 3 then
+          e.appFn!.appArg!.consumeMData == e.appArg!.consumeMData
         else if e.isAppOfArity ``HEq 4 then
-          e.appFn!.appFn!.appFn!.appArg! == e.appFn!.appArg! &&
-            e.appFn!.appFn!.appArg! == e.appArg!
-        else if e.isAppOfArity ``Iff 2 then e.appFn!.appArg! == e.appArg!
+          e.appFn!.appFn!.appFn!.appArg!.consumeMData == e.appFn!.appArg!.consumeMData &&
+            e.appFn!.appFn!.appArg!.consumeMData == e.appArg!.consumeMData
+        else if e.isAppOfArity ``Iff 2 then
+          e.appFn!.appArg!.consumeMData == e.appArg!.consumeMData
         else if e.isAppOfArity ``And 2 then
           isTrivialProp e.appFn!.appArg! && isTrivialProp e.appArg!
         else if e.isAppOfArity ``Or 2 then
@@ -2674,9 +2732,11 @@ run_cmd do
             throwError "cross-root: {n} transitively reaches _unsafe_rec constant {dep}"
         throwError "cross-root: transitively reaches _unsafe_rec constant {dep}"
 
-    -- Per-cell LM reachability + anti-contamination: EVERY domain's LM cell
-    -- expression MUST reach its specific vendored Miri entry point(s) AND MUST
-    -- NOT reach Trusted `stepMirFn` or MiniRust `stepM`.
+    -- Per-runner LM execution-path reachability + anti-contamination: EVERY
+    -- distinct LM runner function across all 4 domains MUST have a unique head
+    -- constant (no padded duplicate-head entries!), MUST execute its specific
+    -- vendored Miri entry point(s), AND MUST NOT reach Trusted `trustedCore`
+    -- or `MiniRustSpec.Interp.*`.
     let locLayTy := mkConst `Miri.Interpreter.LocalLayout
     let u32Arr2 := mkApp2 (mkConst ``Array.mk [0]) locLayTy <|
       mkApp3 (mkConst ``List.cons [0]) locLayTy (mkConst (lmNs ++ `s1LmLayU32)) <|
@@ -2689,19 +2749,11 @@ run_cmd do
           [ `Miri.Interpreter.Intrinsics.arithmetic,
             `Miri.Interpreter.ScalarOps.binary,
             `Miri.Interpreter.IntegerOps.binary ]),
-        (`d1_div_rem,
-          mkApp2 (mkConst (lmNs ++ `s1RunFixArith))
-            (mkConst (lmNs ++ `s1Case12Mir)) (mkNatLit 0),
-          [ `Miri.Interpreter.Intrinsics.arithmetic,
-            `Miri.Interpreter.IntegerOps.binary ]),
-        (`d1_shifts,
-          mkApp2 (mkConst (lmNs ++ `s1RunFixArith))
-            (mkConst (lmNs ++ `s1Case18Mir)) (mkNatLit 0),
-          [ `Miri.Interpreter.Intrinsics.arithmetic,
-            `Miri.Interpreter.IntegerOps.binary ]),
         (`d2_char_cmp,
-          mkApp2 (mkConst (lmNs ++ `s1RunFixArith))
-            (mkConst (lmNs ++ `s1Case26Mir)) (mkNatLit 0),
+          mkAppN (mkConst (lmNs ++ `s1RunArith))
+            #[mkConst `Miri.MIR.BinOp.Cmp, mkConst (lmNs ++ `s1LmLayChar),
+              mkConst (lmNs ++ `s1LmLayChar), mkConst (lmNs ++ `s1LmLayOrdering),
+              mkNatLit 0x41, mkNatLit 0x3BB],
           [ `Miri.Interpreter.Intrinsics.arithmetic,
             `Miri.Interpreter.IntegerOps.binaryChar,
             `Miri.Memory.Scalar.toChar ]),
@@ -2724,6 +2776,13 @@ run_cmd do
           mkApp (mkConst (lmNs ++ `s1RunFixSelectIntrinsic))
             (mkConst (lmNs ++ `s1Case34Mir)),
           [ `Miri.Interpreter.Intrinsics.arithmetic ]),
+        (`d3_select_arity_ub,
+          mkConst (lmNs ++ `s1RunCase35),
+          [ `Miri.Interpreter.Call.initStackFrame ]),
+        (`d3_nested_select_ub,
+          mkApp (mkConst (lmNs ++ `s1RunFixNestedSelectArity))
+            (mkConst (lmNs ++ `s1Case35NestedSelectMir)),
+          [ `Miri.Interpreter.Call.initStackFrame ]),
         (`d3_select_opaque,
           mkApp2 (mkConst `LeanMiriSpec.OpaqueCastAndFnEntryProtectorLM.ocRunStep)
             (mkConst (lmNs ++ `s1Case36RtStepMir)) (mkConst (lmNs ++ `s1U32Ty)),
@@ -2731,16 +2790,6 @@ run_cmd do
         (`d3_dynamic_layout,
           mkApp2 (mkConst (lmNs ++ `s1RunFixSizeAlign))
             (mkConst (lmNs ++ `s1Case39Mir)) (mkNatLit 0),
-          [ `Miri.Interpreter.Intrinsics.eval,
-            `Miri.Interpreter.DynamicLayout.sizeAndAlignFromMeta ]),
-        (`d3_extern,
-          mkApp2 (mkConst (lmNs ++ `s1RunFixSizeAlign))
-            (mkConst (lmNs ++ `s1Case41Mir)) (mkNatLit 0),
-          [ `Miri.Interpreter.Intrinsics.eval,
-            `Miri.Interpreter.DynamicLayout.sizeAndAlignFromMeta ]),
-        (`d3_dyn,
-          mkApp2 (mkConst (lmNs ++ `s1RunFixSizeAlign))
-            (mkConst (lmNs ++ `s1Case42Mir)) (mkNatLit 0),
           [ `Miri.Interpreter.Intrinsics.eval,
             `Miri.Interpreter.DynamicLayout.sizeAndAlignFromMeta ]),
         (`d4_rawPtr_copy,
@@ -2768,12 +2817,6 @@ run_cmd do
             `Miri.Interpreter.ValidityMachine.checkPointerAlign,
             `Miri.Interpreter.OpTy.len,
             `Miri.Interpreter.projectIndex ]),
-        (`d4_slice_ub_56,
-          mkApp2 (mkConst (lmNs ++ `lmS1SliceCase)) (toExpr true) (mkNatLit 56),
-          [ `Miri.Memory.Validity.checkScalar ]),
-        (`d4_slice_ub_58,
-          mkApp2 (mkConst (lmNs ++ `lmS1SliceCase)) (toExpr true) (mkNatLit 58),
-          [ `Miri.Interpreter.projectIndex ]),
         (`d4_guarded_drop_companion,
           mkApp (mkConst (lmNs ++ `lmS1GuardedDropCompanion)) (toExpr false),
           [ `Miri.TreeBorrows.RetagPipeline.retagPointerValue,
@@ -2803,7 +2846,13 @@ run_cmd do
       s.toList.any fun n => (`MiniRustSpec.Interp).isPrefixOf n
     let hasMirSemPrefix (s : NameSet) : Bool :=
       s.toList.any fun n => (`Trusted.Rustc.V2026_06_01.MirSemantics).isPrefixOf n
+    let mut seenRunnerHeads : NameSet := {}
     for (cellTag, expr, reqsC) in perCellReqs do
+      let .const headFn _ := expr.getAppFn
+        | throwError "per-runner reachability: {cellTag} expression has non-constant head"
+      if seenRunnerHeads.contains headFn then
+        throwError "per-runner reachability PADDED: duplicate head runner {headFn} in {cellTag}"
+      seenRunnerHeads := seenRunnerHeads.insert headFn
       let seen := reachFromExpr expr
       for tc in trustedCore do
         if seen.contains tc then
@@ -2815,7 +2864,11 @@ run_cmd do
         unless execSeen.contains r do
           throwError "per-cell EXECUTION-PATH reachability FAILED: LM {cellTag} does not execute {r}"
         reachChecked := reachChecked + 1
-    -- Observer-level execution-path reachability for ALL THREE authorities.
+    unless seenRunnerHeads.size = 18 do
+      throwError "per-runner reachability: expected 18 distinct LM runner heads, got {seenRunnerHeads.size}"
+    -- Observer-level execution-path reachability for ALL THREE authorities
+    -- (plus the loop-unrolled evaluator `lmS1ObserveU` across all 18
+    -- non-unrolled vendored Miri entry points + `Scalar.toChar`).
     let mrExecCore : List Name :=
       [ mrStepMName,
         `MiniRustSpec.CrossFrameRefAndPanicMR.runToStopM,
@@ -2829,13 +2882,20 @@ run_cmd do
         `MiniRustSpec.Interp.Type.layout,
         `MiniRustSpec.Interp.Type.decodeM,
         `MiniRustSpec.Interp.TreeBorrowsMemory.retag_ptr ]
+    let miriLoopUnrolled : List Name :=
+      [ `Miri.Interpreter.ValidityMachine.checkPointerAccess,
+        `Miri.Interpreter.ValidityMachine.checkPointerAlign,
+        `Miri.TreeBorrows.RetagPipeline.retagPointerValue,
+        `Miri.TreeBorrows.MachineMemoryHooks.beforeMemoryWrite ]
+    let miriExecAll : List Name :=
+      miriCore.filter (· != lmNs ++ `lmS1Observe) ++ [`Miri.Memory.Scalar.toChar]
     let execReqs : List (Name × List Name) :=
       [ (mrNs ++ `mrS1TrustedObserve, trustedCore),
         (lmNs ++ `lmS1TrustedObserve, trustedCore),
         (mrNs ++ `mrS1Observe, mrExecCore),
         (mrNs ++ `s1EvalDynUnOp, [`MiniRustSpec.Interp.evalUnOpM]),
-        (lmNs ++ `lmS1Observe, miriCore.filter (· != lmNs ++ `lmS1Observe) ++
-          [`Miri.Memory.Scalar.toChar]) ]
+        (lmNs ++ `lmS1Observe, miriExecAll),
+        (lmNs ++ `lmS1ObserveU, miriExecAll.filter (!miriLoopUnrolled.contains ·)) ]
     for (root, rs) in execReqs do
       let execSeen := reachDefsFrom #[root]
       for r in rs do
@@ -2907,9 +2967,9 @@ run_cmd do
   let ((addedCount, bundleCount, eqLockCount, sharedCount, sharedAuxCount,
         rejectedCount, twinCount, reachCount, mrThmCount, lmThmCount, crAxioms), _) ←
     liftCoreM <| act.toIO ctx { env := baseEnv }
-  unless addedCount ≥ 295 && bundleCount = 5 && eqLockCount = 152 &&
-      sharedCount = 157 && rejectedCount ≥ 147 &&
-      twinCount = rejectedCount && reachCount ≥ 346 &&
+  unless addedCount ≥ 300 && bundleCount = 5 && eqLockCount = 152 &&
+      sharedCount = 157 && rejectedCount ≥ 148 &&
+      twinCount = rejectedCount && reachCount ≥ 356 &&
       mrThmCount ≥ 105 && lmThmCount ≥ 115 do
     throwError "cross-root: unexpected counts (added={addedCount}, bundles={bundleCount}, eqLocks={eqLockCount}, shared={sharedCount}, rejected={rejectedCount}, twins={twinCount}, reach={reachCount}, mrThms={mrThmCount}, lmThms={lmThmCount})"
   logInfo m!"s1 cross-root kernel bridge: added {addedCount} declarations ({bundleCount} bundles; {eqLockCount} Eq.refl + 3 bijection + 2 universal runner + 1 s1Combine + 1 universal s1RetKindOf + 2 universal trustedObsOf/trustedObserve locks covering {sharedCount}/157 symmetric MR↔LM shared declarations + {sharedAuxCount} shared auxiliaries rooted in locks + 1 exact tacticKernel_rfl), kernel-rejected {rejectedCount} forged controls ({twinCount}/{rejectedCount} honest twins accepted), {reachCount} reachability edges across Trusted+MiniRust+Miri, audited {mrThmCount} MR + {lmThmCount} LM public theorems non-trivial & zero _unsafe_rec, axioms {crAxioms}"
@@ -2980,11 +3040,13 @@ run_cmd do
     | .mdata _ e => isTrivialProp e
     | e =>
       if e.isConstOf ``True then true
-      else if e.isAppOfArity ``Eq 3 then e.appFn!.appArg! == e.appArg!
+      else if e.isAppOfArity ``Eq 3 then
+        e.appFn!.appArg!.consumeMData == e.appArg!.consumeMData
       else if e.isAppOfArity ``HEq 4 then
-        e.appFn!.appFn!.appFn!.appArg! == e.appFn!.appArg! &&
-          e.appFn!.appFn!.appArg! == e.appArg!
-      else if e.isAppOfArity ``Iff 2 then e.appFn!.appArg! == e.appArg!
+        e.appFn!.appFn!.appFn!.appArg!.consumeMData == e.appFn!.appArg!.consumeMData &&
+          e.appFn!.appFn!.appArg!.consumeMData == e.appArg!.consumeMData
+      else if e.isAppOfArity ``Iff 2 then
+        e.appFn!.appArg!.consumeMData == e.appArg!.consumeMData
       else if e.isAppOfArity ``And 2 then
         isTrivialProp e.appFn!.appArg! && isTrivialProp e.appArg!
       else if e.isAppOfArity ``Or 2 then
@@ -3104,7 +3166,7 @@ run_cmd do
         if (reachFromLocalMany #[c]).contains dep then
           throwError "test audit failure: {c} reaches _unsafe_rec {dep}"
       throwError "test audit failure: test decl reaches _unsafe_rec {dep}"
-  unless checked ≥ 160 && thmChecked ≥ 16 && defChecked ≥ 1 do
+  unless checked ≥ 160 && thmChecked ≥ 16 && defChecked ≥ 2 do
     throwError "test audit vacuous: only {checked} test decls ({thmChecked} theorems, {defChecked} public defs)"
   logInfo m!"s1 constructive audit: {exhaustiveChoiceFree} DualSpec decls (ALL module constants, incl. {privateAux} private auxiliaries & {dualSpecThms} non-trivial public theorems; {constructiveDecls.length} spotlighted) 100% in [propext, Quot.sound] & zero _unsafe_rec; {checked} test decls ({thmChecked} theorems, {defChecked} safe public defs) non-trivial, zero _unsafe_rec & standard-axiom clean"
 
