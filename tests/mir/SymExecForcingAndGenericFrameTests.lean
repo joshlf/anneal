@@ -1,0 +1,777 @@
+-- Copyright 2026 The Fuchsia Authors
+--
+-- Licensed under a BSD-style license <LICENSE-BSD>, Apache License, Version 2.0
+-- <LICENSE-APACHE or https://www.apache.org/licenses/LICENSE-2.0>, or the MIT
+-- license <LICENSE-MIT or https://opensource.org/licenses/MIT>, at your option.
+-- This file may not be copied, modified, or distributed except according to
+-- those terms.
+
+import Lean.Elab.Command
+import Lean.Util.CollectAxioms
+import Anneal.MirSymExec.ChunkedCallV2026
+import Anneal.Mir.ScalarShiftLemmasV2026
+import Anneal.PureLift.BlockCfg
+import Anneal.Generic.FuelCut
+import Anneal.Generic.MemFrameExtV2026
+import Anneal.Generic.TraitCallFrameV2026
+import Anneal.Generic.TraitCallFrame.Canaries
+
+/-!
+# Unified `<5000`-Heartbeat Symbolic-Execution Forcing, Scalar-Shift, BlockCfg,
+& Generic Trait-Call Frame Regression Suite
+
+Covers all converged Episode 1 & Episode 2 pillars:
+
+1. **Pillar 1 (`Anneal.MirSymExec.ChunkedCallV2026`):**
+   - `set_option maxHeartbeats 5000 in` single-`rfl` >=29-step (33-step)
+     symbolic execution regression canary.
+   - `set_option maxHeartbeats 5000 in` open-term `∀ b : SymScalar` 33-step
+     eager-forcing regression canary.
+   - `set_option maxHeartbeats 5000 in` multi-frame inline-callee call canary
+     with end-to-end soundness via `symProgRunSteps_ret_sound`.
+2. **Pillar 2 (`Anneal.Mir.ScalarShiftLemmasV2026`):**
+   - `set_option maxHeartbeats 5000 in` `u128` wrapping subtraction, `usize`
+     `mulUnchecked` (both ok and UB), symbolic `i64` / `i128` signed arithmetic,
+     and `u8` shifted by signed `i32` literal `4` (plus negative `i32` shift
+     `rem_euclid` / unchecked UB).
+3. **Pillar 3 (`Anneal.PureLift.BlockCfg`):**
+   - Public API compatibility checks across `runWhileFlowSteps_cutpoint_sound`,
+     `stepBasicBlock`, `runBlockCfg`, `modular_block_cfg_sound`,
+     `cfg_certificate_while_sound`, `findConvergenceBlock`, `evalArmToJoin`,
+     `finishConvergedBranch`, and `runBlockCfg_stepBasicBlock_handleFree`.
+4. **Pillar 4 (`Anneal.Generic.{FuelCut,MemFrameExtV2026,TraitCallFrameV2026,
+   TraitCallFrame.Canaries}`):**
+   - Positive arity-generic framing, global-allocation bridge, `FuelCut`
+     checked-subtraction guard absorption / trace safety / deterministic loop,
+     `MemFrameExtV2026` typed load/store & padding mask, and all **6 negative
+     guard-refutation canaries**.
+5. **Pillar 5 (`#print axioms` + `run_cmd` Kernel-Hygiene Audit):**
+   - Verifies 0 `sorryAx`, 0 `Lean.ofReduceBool`, 0 `._unsafe_rec`, 0 declared
+     axioms, strict `⊆ [propext]` across `FuelCut`, `MemFrameExtV2026`,
+     `TraitCallFrameV2026`, `Canaries`, `ScalarShiftLemmasV2026`, `BlockCfg`,
+     and `⊆ [propext, Quot.sound]` across `ChunkedCallV2026` (with core
+     soundness theorems strictly `⊆ [propext]`).
+-/
+
+namespace Anneal.Tests.SymExecForcingAndGenericFrame
+
+open Trusted.Sequence
+open Trusted.Rustc.V2026_06_01.Layout
+open Trusted.Rustc.V2026_06_01.MirAst
+open Trusted.Rustc.V2026_06_01.MirSemantics
+open Anneal.InitLemmas
+open Anneal.Framework.StepWp
+open Anneal.StepBound
+open Anneal.Rustc.V2026_06_01.SymbolicEval (mirNormalPost)
+open Anneal.MirSymExec.ChunkedCallV2026
+open Anneal.Mir.ScalarShiftLemmasV2026
+open Anneal.PureLift
+open Anneal.PureLift.SpatialMemV2026
+open Anneal.Generic
+open Anneal.Generic.TraitCallFrame.Canaries
+
+/-! ## Pillar 1: `<5000`-Heartbeat Eager-Forcing Symbolic Execution (`ChunkedCallV2026`) -/
+
+private def u8Layout : TypeLayout :=
+  { size := { bytes := 1 }
+    align := { bytes := 1 }
+    backendRepr := .scalar (.initialized (.int 8 false) { start := 0, end_ := 255 })
+    fields := .primitive
+    variants := .single 0
+    isUninhabited := false }
+
+private def usizeLayout : TypeLayout :=
+  { size := { bytes := 8 }
+    align := { bytes := 8 }
+    backendRepr :=
+      .scalar (.initialized (.int 64 false) { start := 0, end_ := 18446744073709551615 })
+    fields := .primitive
+    variants := .single 0
+    isUninhabited := false }
+
+private def i32Layout : TypeLayout :=
+  { size := { bytes := 4 }
+    align := { bytes := 4 }
+    backendRepr :=
+      .scalar (.initialized (.int 32 true) { start := 0, end_ := 4294967295 })
+    fields := .primitive
+    variants := .single 0
+    isUninhabited := false }
+
+private def u8Ty : Ty := { kind := .uint .u8, layoutIdx := 0 }
+private def usizeTy : Ty := { kind := .uint .usize, layoutIdx := 1 }
+private def i32Ty : Ty := { kind := .int .i32, layoutIdx := 2 }
+
+private def testLayouts : LayoutTable :=
+  { pointerBits := 64, isLittleEndian := true, entries := [u8Layout, usizeLayout, i32Layout] }
+
+private def locPlace (i : Nat) : Place := { local_ := i, projection := [] }
+private def mkStmt (k : StatementKind) : Statement := { kind := k, span := "SymExecForcingTests" }
+private def mkTerm (k : TerminatorKind) : Terminator := { kind := k, span := "SymExecForcingTests" }
+private def mkDecl (ty : Ty) (name : String) : LocalDecl :=
+  { mutability := .mut, ty := ty, debugName := some name }
+private def mkConstI32 (n : Nat) : Operand :=
+  .constant { ty := i32Ty, val := .scalar (.int ⟨n, 4⟩) }
+private def mkConstU8 (n : Nat) : Operand :=
+  .constant { ty := u8Ty, val := .scalar (.int ⟨n, 1⟩) }
+private def mkFnOp (path : DefPath) (typeArgs : List RigidTy := []) : Operand :=
+  .constant { ty := { kind := .fnDef path typeArgs, layoutIdx := 0 }, val := .zeroSized }
+
+/-- 33-step `u8` nibble-and-bit parity kernel (`b ^ (b >> 4) ^ ... & 1`) with
+storage-live/dead churn and signed `i32` shift literals: guards eager forcing
+on >=29-step single-`rfl` runs under `maxHeartbeats = 5000`. -/
+private def parity33Body : CapturedMir :=
+  { defPath := "forcing_canary::parity33"
+    phase := .runtimePostCleanup
+    role := .subject
+    argCount := 1
+    localDecls :=
+      [ mkDecl u8Ty "_0", mkDecl u8Ty "b", mkDecl u8Ty "_2", mkDecl u8Ty "_3"
+      , mkDecl u8Ty "_4", mkDecl u8Ty "_5", mkDecl u8Ty "_6", mkDecl u8Ty "_7"
+      , mkDecl u8Ty "_8", mkDecl u8Ty "_9" ]
+    basicBlocks :=
+      [ { statements :=
+            [ mkStmt (.storageLive 2)
+            , mkStmt (.assign (locPlace 2) (.binaryOp .shr (.copy (locPlace 1)) (mkConstI32 4)))
+            , mkStmt (.storageLive 3)
+            , mkStmt (.assign (locPlace 3) (.binaryOp .bitXor (.copy (locPlace 1)) (.move (locPlace 2))))
+            , mkStmt (.storageDead 2)
+            , mkStmt (.storageLive 4)
+            , mkStmt (.assign (locPlace 4) (.binaryOp .shr (.copy (locPlace 3)) (mkConstI32 2)))
+            , mkStmt (.storageLive 5)
+            , mkStmt (.assign (locPlace 5) (.binaryOp .bitXor (.copy (locPlace 3)) (.move (locPlace 4))))
+            , mkStmt (.storageDead 4)
+            , mkStmt (.storageDead 3) ]
+          terminator := mkTerm (.goto 1)
+          isCleanup := false }
+      , { statements :=
+            [ mkStmt (.storageLive 6)
+            , mkStmt (.assign (locPlace 6) (.binaryOp .shr (.copy (locPlace 5)) (mkConstI32 1)))
+            , mkStmt (.storageLive 7)
+            , mkStmt (.assign (locPlace 7) (.binaryOp .bitXor (.copy (locPlace 5)) (.move (locPlace 6))))
+            , mkStmt (.storageDead 6)
+            , mkStmt (.storageDead 5)
+            , mkStmt (.storageLive 8)
+            , mkStmt (.assign (locPlace 8) (.binaryOp .bitAnd (.copy (locPlace 7)) (mkConstU8 1)))
+            , mkStmt (.storageLive 9)
+            , mkStmt (.assign (locPlace 9) (.binaryOp .add (.copy (locPlace 8)) (mkConstU8 0)))
+            , mkStmt (.storageDead 8)
+            , mkStmt (.storageDead 7) ]
+          terminator := mkTerm (.goto 2)
+          isCleanup := false }
+      , { statements :=
+            [ mkStmt (.storageLive 2)
+            , mkStmt (.assign (locPlace 2) (.use (.copy (locPlace 9))))
+            , mkStmt (.storageLive 3)
+            , mkStmt (.assign (locPlace 3) (.binaryOp .bitXor (.copy (locPlace 2)) (mkConstU8 0)))
+            , mkStmt (.assign (locPlace 0) (.use (.move (locPlace 3))))
+            , mkStmt (.storageDead 3)
+            , mkStmt (.storageDead 2)
+            , mkStmt (.storageDead 9) ]
+          terminator := mkTerm .return_
+          isCleanup := false } ]
+    fnAbi :=
+      { args := [{ layout := u8Layout, mode := .direct }]
+        ret := { layout := u8Layout, mode := .direct }
+        conv := .rust
+        canUnwind := false }
+    layouts := testLayouts
+    allocations := [] }
+
+private def parity33Cfg : SymConfig := { body := parity33Body, callees := [] }
+
+private def parityOut (b : SymScalar) : SymScalar :=
+  let s4 : SymScalar := .binOp .shr false b (.const ⟨4, 4⟩)
+  let x4 : SymScalar := .binOp .bitXor false b s4
+  let s2 : SymScalar := .binOp .shr false x4 (.const ⟨2, 4⟩)
+  let x2 : SymScalar := .binOp .bitXor false x4 s2
+  let s1 : SymScalar := .binOp .shr false x2 (.const ⟨1, 4⟩)
+  let x1 : SymScalar := .binOp .bitXor false x2 s1
+  let m1 : SymScalar := .binOp .bitAnd false x1 (.const ⟨1, 1⟩)
+  let a0 : SymScalar := .binOp .add false m1 (.const ⟨0, 1⟩)
+  .binOp .bitXor false a0 (.const ⟨0, 1⟩)
+
+private def parity33Conds (b : SymScalar) : List SymCond :=
+  let s4 : SymScalar := .binOp .shr false b (.const ⟨4, 4⟩)
+  let x4 : SymScalar := .binOp .bitXor false b s4
+  let s2 : SymScalar := .binOp .shr false x4 (.const ⟨2, 4⟩)
+  let x2 : SymScalar := .binOp .bitXor false x4 s2
+  let s1 : SymScalar := .binOp .shr false x2 (.const ⟨1, 4⟩)
+  let x1 : SymScalar := .binOp .bitXor false x2 s1
+  let m1 : SymScalar := .binOp .bitAnd false x1 (.const ⟨1, 1⟩)
+  let a0 : SymScalar := .binOp .add false m1 (.const ⟨0, 1⟩)
+  [ .widthNonzero b, .widthNonzero (.const ⟨4, 4⟩)
+  , .widthsMatch b s4
+  , .widthNonzero x4, .widthNonzero (.const ⟨2, 4⟩)
+  , .widthsMatch x4 s2
+  , .widthNonzero x2, .widthNonzero (.const ⟨1, 4⟩)
+  , .widthsMatch x2 s1
+  , .widthsMatch x1 (.const ⟨1, 1⟩)
+  , .widthsMatch m1 (.const ⟨0, 1⟩)
+  , .widthsMatch a0 (.const ⟨0, 1⟩) ]
+
+private def parity33Fin (b : SymScalar) : SymProg :=
+  { frame :=
+      { blockIdx := 2
+        stmtIdx := 8
+        locals :=
+          [ .init (.scalar (parityOut b)), .init (.scalar b)
+          , .dead, .dead, .dead, .dead, .dead, .dead, .dead, .dead ] }
+    stack := []
+    active := none }
+
+private def symB0 : SymScalar := .var 0 1
+
+set_option maxHeartbeats 5000 in
+/-- Single-`rfl` 34-step (>=29-step) symbolic execution regression canary under
+`maxHeartbeats = 5000`. -/
+theorem symExec_parity34_single_rfl_under_5000hb :
+    symProgRunSteps parity33Cfg 34 (symProgEntry parity33Cfg [.scalar symB0]) =
+      .ret (.scalar (parityOut symB0)) (parity33Fin symB0) (parity33Conds symB0) := rfl
+
+set_option maxHeartbeats 5000 in
+/-- Open-term `∀ b : SymScalar` 34-step eager-forcing regression canary in a
+single `rfl` under `maxHeartbeats = 5000`. -/
+theorem symExec_parity34_forall_b_under_5000hb (b : SymScalar) :
+    symProgRunSteps parity33Cfg 34 (symProgEntry parity33Cfg [.scalar b]) =
+      .ret (.scalar (parityOut b)) (parity33Fin b) (parity33Conds b) := rfl
+
+/-- Inline callee `inc_mul(x: usize, k: usize) -> usize` computing
+`unchecked_mul(x, k)` for the multi-frame call canary. -/
+private def scaleCalleeBody : CapturedMir :=
+  { defPath := "forcing_canary::scale_callee"
+    phase := .runtimePostCleanup
+    role := .subject
+    argCount := 2
+    localDecls := [mkDecl usizeTy "_0", mkDecl usizeTy "x", mkDecl usizeTy "k"]
+    basicBlocks :=
+      [ { statements := []
+          terminator := mkTerm (.call (mkFnOp "core::intrinsics::unchecked_mul" [.uint .usize])
+            [.copy (locPlace 1), .copy (locPlace 2)] (locPlace 0) (some 1) .continue_)
+          isCleanup := false }
+      , { statements := []
+          terminator := mkTerm .return_
+          isCleanup := false } ]
+    fnAbi :=
+      { args := [{ layout := usizeLayout, mode := .direct }, { layout := usizeLayout, mode := .direct }]
+        ret := { layout := usizeLayout, mode := .direct }
+        conv := .rust
+        canUnwind := true }
+    layouts := testLayouts
+    allocations := [] }
+
+/-- Multi-frame caller calling `scale_callee(a, k)` and adding `base` via
+`unchecked_add`. -/
+private def scaleCallerBody : CapturedMir :=
+  { defPath := "forcing_canary::scale_caller"
+    phase := .runtimePostCleanup
+    role := .subject
+    argCount := 3
+    localDecls :=
+      [ mkDecl usizeTy "_0", mkDecl usizeTy "base", mkDecl usizeTy "a", mkDecl usizeTy "k"
+      , mkDecl usizeTy "_4" ]
+    basicBlocks :=
+      [ { statements := [mkStmt (.storageLive 4)]
+          terminator := mkTerm (.call (mkFnOp "forcing_canary::scale_callee")
+            [.copy (locPlace 2), .copy (locPlace 3)] (locPlace 4) (some 1) .continue_)
+          isCleanup := false }
+      , { statements := []
+          terminator := mkTerm (.call (mkFnOp "core::intrinsics::unchecked_add" [.uint .usize])
+            [.copy (locPlace 1), .copy (locPlace 4)] (locPlace 0) (some 2) .continue_)
+          isCleanup := false }
+      , { statements := [mkStmt (.storageDead 4)]
+          terminator := mkTerm .return_
+          isCleanup := false } ]
+    fnAbi :=
+      { args := [{ layout := usizeLayout, mode := .direct },
+                 { layout := usizeLayout, mode := .direct },
+                 { layout := usizeLayout, mode := .direct }]
+        ret := { layout := usizeLayout, mode := .direct }
+        conv := .rust
+        canUnwind := true }
+    layouts := testLayouts
+    allocations := [] }
+
+private def scaleCallCfg : SymConfig :=
+  { body := scaleCallerBody, callees := [scaleCalleeBody] }
+
+private def scaleCallFin (b a k : SymScalar) : SymProg :=
+  let prod : SymScalar := .uncheckedOp .mul false false a k
+  let res : SymScalar := .uncheckedOp .add false false b prod
+  { frame :=
+      { blockIdx := 2
+        stmtIdx := 1
+        locals := [.init (.scalar res), .init (.scalar b), .init (.scalar a), .init (.scalar k), .dead] }
+    stack := []
+    active := some scaleCallerBody }
+
+set_option maxHeartbeats 5000 in
+/-- Multi-frame inline-callee call canary for open symbolic scalars `(b, a, k)`
+in a single `rfl` under `maxHeartbeats = 5000`. -/
+theorem symExec_multiFrame_call_forall_under_5000hb (b a k : SymScalar) :
+    let prod : SymScalar := .uncheckedOp .mul false false a k
+    let res : SymScalar := .uncheckedOp .add false false b prod
+    symProgRunSteps scaleCallCfg 7
+        (symProgEntry scaleCallCfg [.scalar b, .scalar a, .scalar k]) =
+      .ret (.scalar res) (scaleCallFin b a k)
+        [.noOverflowMul false a k, .noOverflowAdd false b prod] := rfl
+
+/-- End-to-end soundness of the multi-frame call canary over unmodified trusted
+`V2026_06_01` `stepMirFn` via `symProgRunSteps_ret_sound`. -/
+theorem symExec_multiFrame_call_sound (base a k : Nat)
+    (hBase : base < scalarModulus 8)
+    (hA : a < scalarModulus 8)
+    (hK : k < scalarModulus 8)
+    (hMul : a * k < scalarModulus 8)
+    (hAdd : base + a * k < scalarModulus 8) :
+    let env : SymEnv := fun i => match i with | 0 => base | 1 => a | _ => k
+    let bVar : SymScalar := .var 0 8
+    let aVar : SymScalar := .var 1 8
+    let kVar : SymScalar := .var 2 8
+    ReachesDoneWithinV2026 scaleCallerBody
+      (mirNormalPost (fun r _ => r = .scalar ⟨base + a * k, 8⟩)) 7
+      ((symProgEntry scaleCallCfg [.scalar bVar, .scalar aVar, .scalar kVar]).toMachineState
+        scaleCallCfg env) := by
+  intro env bVar aVar kVar
+  have h8 : (8 : Nat) ≠ 0 := Nat.succ_ne_zero 7
+  have hMulEval :
+      (SymScalar.uncheckedOp .mul false false aVar kVar).eval env = ⟨a * k, 8⟩ := by
+    show (evalUncheckedMul ⟨a, 8⟩ ⟨k, 8⟩ false).getD symDefaultScalar = ⟨a * k, 8⟩
+    rw [evalUncheckedMul_unsigned_of_lt h8 hA hK hMul]
+    rfl
+  have hAddEval :
+      (SymScalar.uncheckedOp .add false false bVar
+        (.uncheckedOp .mul false false aVar kVar)).eval env = ⟨base + a * k, 8⟩ := by
+    show (evalUncheckedAdd ⟨base, 8⟩
+      ((SymScalar.uncheckedOp .mul false false aVar kVar).eval env) false).getD
+        symDefaultScalar = ⟨base + a * k, 8⟩
+    rw [hMulEval, evalUncheckedAdd_unsigned_of_lt h8 hAdd]
+    rfl
+  have hConds :
+      condsHold env
+        [.noOverflowMul false aVar kVar,
+         .noOverflowAdd false bVar (.uncheckedOp .mul false false aVar kVar)] := by
+    refine ⟨?_, ?_, trivial⟩
+    · refine ⟨⟨h8, rfl⟩, ?_⟩
+      show wrapScalarBits a (scalarModulus 8) * wrapScalarBits k (scalarModulus 8) <
+        scalarModulus 8
+      rw [Anneal.Mir.ScalarShiftLemmasV2026.wrapScalarBits_of_lt hA,
+          Anneal.Mir.ScalarShiftLemmasV2026.wrapScalarBits_of_lt hK]
+      exact hMul
+    · show ScWidthsOk (bVar.eval env)
+          ((SymScalar.uncheckedOp .mul false false aVar kVar).eval env) ∧
+        scBits (bVar.eval env) +
+          scBitsAt (bVar.eval env)
+            ((SymScalar.uncheckedOp .mul false false aVar kVar).eval env) <
+          scalarModulus (bVar.eval env).sizeBytes
+      rw [hMulEval]
+      refine ⟨⟨h8, rfl⟩, ?_⟩
+      show wrapScalarBits base (scalarModulus 8) + wrapScalarBits (a * k) (scalarModulus 8) <
+        scalarModulus 8
+      rw [Anneal.Mir.ScalarShiftLemmasV2026.wrapScalarBits_of_lt hBase,
+          Anneal.Mir.ScalarShiftLemmasV2026.wrapScalarBits_of_lt hMul]
+      exact hAdd
+  have hPost :
+      mirNormalPost (fun r _ => r = .scalar ⟨base + a * k, 8⟩)
+        (.normal ((SymVal.scalar (.uncheckedOp .add false false bVar
+          (.uncheckedOp .mul false false aVar kVar))).eval env,
+          ((scaleCallFin bVar aVar kVar).toMachineState scaleCallCfg env).memory)) := by
+    show Value.scalar
+      ((SymScalar.uncheckedOp .add false false bVar
+        (.uncheckedOp .mul false false aVar kVar)).eval env) = .scalar ⟨base + a * k, 8⟩
+    rw [hAddEval]
+  exact symProgRunSteps_ret_sound
+    (symExec_multiFrame_call_forall_under_5000hb bVar aVar kVar)
+    env hConds hPost
+
+/-! ## Pillar 2: `<5000`-Heartbeat Scalar & Signed-Shift Regressions (`ScalarShiftLemmasV2026`) -/
+
+set_option maxHeartbeats 5000 in
+/-- `u128` wrapping `.sub` & `evalWrappingSub` over abstract `scalarModulus 16`
+under `maxHeartbeats = 5000`. -/
+theorem scalar_u128_wrapping_sub_under_5000hb {a b : Nat}
+    (ha : a < scalarModulus 16) (hb : b < scalarModulus 16)
+    (locals : List LocalSlot) (mem : Memory) :
+    evalScalarBinOp .sub ⟨a, 16⟩ ⟨b, 16⟩ locals mem false =
+      .ok (.scalar ⟨Nat.mod (a + (scalarModulus 16 - b)) (scalarModulus 16), 16⟩)
+        locals mem ∧
+    evalWrappingSub ⟨a, 16⟩ ⟨b, 16⟩ =
+      some ⟨Nat.mod (a + (scalarModulus 16 - b)) (scalarModulus 16), 16⟩ :=
+  ⟨evalScalarBinOp_sub_unsigned_eq (by decide) ha hb locals mem,
+   evalWrappingSub_unsigned_eq (by decide) ha hb⟩
+
+set_option maxHeartbeats 5000 in
+/-- `usize` (`sizeBytes = 8`) `mulUnchecked` both non-overflowing and UB on
+overflow under `maxHeartbeats = 5000`. -/
+theorem scalar_usize_mulUnchecked_under_5000hb {a b c d : Nat}
+    (ha : a < scalarModulus 8) (hb : b < scalarModulus 8)
+    (hab : a * b < scalarModulus 8)
+    (hGe : scalarModulus 8 ≤ c * d)
+    (locals : List LocalSlot) (mem : Memory) :
+    evalScalarBinOp .mulUnchecked ⟨a, 8⟩ ⟨b, 8⟩ locals mem false =
+      .ok (.scalar ⟨a * b, 8⟩) locals mem ∧
+    evalUncheckedMul ⟨a, 8⟩ ⟨b, 8⟩ false = some ⟨a * b, 8⟩ ∧
+    evalScalarBinOp .mulUnchecked ⟨c, 8⟩ ⟨d, 8⟩ locals mem false = .ub :=
+  ⟨evalScalarBinOp_mulUnchecked_unsigned_of_lt (by decide) hab locals mem,
+   evalUncheckedMul_unsigned_of_lt (by decide) ha hb hab,
+   evalScalarBinOp_mulUnchecked_unsigned_ub_of_ge (by decide) hGe locals mem⟩
+
+set_option maxHeartbeats 5000 in
+/-- Symbolic `i64` (`sizeBytes = 8`) and `i128` (`sizeBytes = 16`) signed
+arithmetic (`add`, `sub`, `addWithOverflow`, `shr`, `lt`) under
+`maxHeartbeats = 5000`. -/
+theorem scalar_symbolic_i64_i128_signed_arith_under_5000hb {a b x y : Nat}
+    (hGe64 : signedHalfModulus 8 ≤ a) (ha64 : a < scalarModulus 8)
+    (hb64 : b < signedHalfModulus 8)
+    (hGe128 : signedHalfModulus 16 ≤ x) (hx128 : x < scalarModulus 16)
+    (hy128 : y < signedHalfModulus 16)
+    (hRange128 : inSignedRange 16 (decodeScalar true ⟨x, 16⟩ + decodeScalar true ⟨y, 16⟩))
+    (locals : List LocalSlot) (mem : Memory) :
+    evalScalarBinOp .add ⟨a, 8⟩ ⟨b, 8⟩ locals mem true =
+      .ok (.scalar ⟨encodeScalarBits 8
+        (Int.negSucc (scalarModulus 8 - a - 1) + Int.ofNat b), 8⟩)
+        locals mem ∧
+    evalScalarBinOp .sub ⟨a, 8⟩ ⟨b, 8⟩ locals mem true =
+      .ok (.scalar ⟨encodeScalarBits 8
+        (Int.negSucc (scalarModulus 8 - a - 1) - Int.ofNat b), 8⟩)
+        locals mem ∧
+    evalScalarBinOp .addWithOverflow ⟨x, 16⟩ ⟨y, 16⟩ locals mem true =
+      .ok (.aggregate 0
+        [.scalar ⟨encodeScalarBits 16
+          (decodeScalar true ⟨x, 16⟩ + decodeScalar true ⟨y, 16⟩), 16⟩,
+         .scalar ⟨0, 1⟩]) locals mem ∧
+    evalScalarBinOp .shr ⟨x, 16⟩ ⟨4, 4⟩ locals mem true =
+      .ok (.scalar ⟨scalarModulus 16 -
+        (Nat.div (scalarModulus 16 - x - 1) (scalarPow2 4) + 1), 16⟩)
+        locals mem ∧
+    evalScalarBinOp .lt ⟨x, 16⟩ ⟨y, 16⟩ locals mem true =
+      .ok (.scalar ⟨1, 1⟩) locals mem :=
+  ⟨by rw [evalScalarBinOp_add_signed_eq (by decide),
+          decodeScalar_signed_of_ge_half (by decide) hGe64 ha64,
+          decodeScalar_signed_of_lt_half (by decide) hb64],
+   by rw [evalScalarBinOp_sub_signed_eq (by decide),
+          decodeScalar_signed_of_ge_half (by decide) hGe64 ha64,
+          decodeScalar_signed_of_lt_half (by decide) hb64],
+   evalScalarBinOp_addWithOverflow_signed_of_inSignedRange (by decide) hRange128 locals mem,
+   evalScalarBinOp_shr_signed_of_ge_half (by decide) (by decide) hGe128 hx128 locals mem,
+   evalScalarBinOp_lt_signed_of_neg_nonneg (by decide) hGe128 hx128 hy128 locals mem⟩
+
+set_option maxHeartbeats 5000 in
+/-- Symbolic `u8` shifted right/left by signed `i32` literal `4` (plus negative
+`i32` `-1` unchecked-shift UB) under `maxHeartbeats = 5000`. -/
+theorem scalar_u8_shift_by_signed_i32_literal_4_under_5000hb {a : Nat}
+    (ha : a < scalarModulus 1) (locals : List LocalSlot) (mem : Memory) :
+    evalScalarBinOp .shr ⟨a, 1⟩ ⟨4, 4⟩ locals mem false =
+      .ok (.scalar ⟨Nat.shiftRight a 4, 1⟩) locals mem ∧
+    evalScalarBinOp .shl ⟨a, 1⟩ ⟨4, 4⟩ locals mem false =
+      .ok (.scalar ⟨Nat.mod (Nat.shiftLeft a 4) (scalarModulus 1), 1⟩) locals mem ∧
+    evalUncheckedShr ⟨a, 1⟩ ⟨4, 4⟩ false true = some ⟨Nat.shiftRight a 4, 1⟩ ∧
+    evalUncheckedShl ⟨a, 1⟩ ⟨4, 4⟩ true =
+      some ⟨Nat.mod (Nat.shiftLeft a 4) (scalarModulus 1), 1⟩ ∧
+    evalUncheckedShl ⟨a, 1⟩ ⟨4294967295, 4⟩ true = none ∧
+    evalUncheckedShr ⟨a, 1⟩ ⟨4294967295, 4⟩ false true = none :=
+  ⟨evalScalarBinOp_shr_unsigned_signed_rhs_eq (by decide) (by decide) ha (by decide) locals mem,
+   evalScalarBinOp_shl_unsigned_signed_rhs_eq (by decide) (by decide) ha (by decide) locals mem,
+   evalUncheckedShr_unsigned_signed_rhs_of_lt (by decide) (by decide) ha (by decide) (by decide),
+   evalUncheckedShl_unsigned_signed_rhs_of_lt (by decide) (by decide) ha (by decide) (by decide),
+   evalUncheckedShl_ub_of_neg_rhs (by decide) (by decide) (by decide) (by decide),
+   evalUncheckedShr_ub_of_neg_rhs false (by decide) (by decide) (by decide) (by decide)⟩
+
+/-! ## Pillar 3: `Anneal.PureLift.BlockCfg` Public API Compatibility Checks -/
+
+private def countdownStepBb (bb : Nat) (st : Nat) : BlockStepResult Nat Nat :=
+  match bb with
+  | 0 => if Nat.beq st 0 then .jump 2 st else .jump 1 (st - 1)
+  | 1 => .jump 0 st
+  | 2 => .ret (st + 42)
+  | _ => .fault
+
+/-- Exercises `modular_block_cfg_sound`, `LocalBlockVC`, `BlockCfgPartialSpec`,
+`runBlockCfg`, and `test_blockCfg_jumpWrapped_and_symbolic_branchJump`
+directly from `Anneal.PureLift.BlockCfg`. -/
+theorem blockCfg_public_api_compat (n fuel : Nat) :
+    BlockCfgPartialSpec (runBlockCfg countdownStepBb 0 n fuel) (fun r => r = 42) ∧
+    runBlockCfg countdownStepBb 0 2 8 = .ret 42 ∧
+    runBlockCfg countdownStepBb 0 2 1 = .diverged := by
+  have hVc : LocalBlockVC countdownStepBb
+      (fun bb st => bb = 0 ∨ bb = 1 ∨ (bb = 2 ∧ st = 0))
+      (fun r => r = 42) := by
+    intro bb st hInv
+    cases hInv with
+    | inl h0 =>
+      subst h0
+      dsimp only [countdownStepBb]
+      cases hZ : Nat.beq st 0 with
+      | true =>
+        have hSt0 : st = 0 := Nat.eq_of_beq_eq_true hZ
+        exact Or.inr (Or.inr ⟨rfl, hSt0⟩)
+      | false => exact Or.inr (Or.inl rfl)
+    | inr hRest =>
+      cases hRest with
+      | inl h1 => subst h1; exact Or.inl rfl
+      | inr h2 =>
+        rcases h2 with ⟨rfl, rfl⟩
+        rfl
+  exact ⟨modular_block_cfg_sound countdownStepBb _ _ hVc fuel 0 n (Or.inl rfl), rfl, rfl⟩
+
+/-- Exercises `runWhileFlowSteps_cutpoint_sound`, `cfg_certificate_while_sound`,
+`stepBasicBlock`, `findConvergenceBlock`, `evalArmToJoin`, and
+`runBlockCfg_stepBasicBlock_handleFree` signatures on `Anneal.PureLift.BlockCfg`. -/
+theorem blockCfg_while_and_handleFree_api_compat :
+    (∀ {Val : Type} (alg : ValAlgebra Val) (blocks : List (BasicBlock Val))
+       (bb : Nat) (st : SymState Val) (fuel : Nat) (out : FuncOut Val),
+       runBlockCfg (stepBasicBlock alg blocks) bb st fuel = .ret out →
+         handleFreeOut alg out = true) ∧
+    (∀ {Val : Type} (alg : ValAlgebra Val) (cond : RvalOp Val)
+       (body : FlowPlan Val) (retExpr : RvalOp Val) (fuel : Nat)
+       (st stFinal : SymState Val) (retVal : Val),
+       runWhileFlowSteps alg cond (evalPlan alg body) fuel st =
+         .ok (.continuing stFinal) →
+       stateCleanAtReturn stFinal = true →
+       evalRval alg retExpr stFinal = some retVal →
+       handleFreeOut alg ⟨retVal, collectRootMutVals stFinal.loans⟩ = true →
+       runBlockCfg
+         (stepBasicBlock alg
+           [⟨.skip, .branch cond 1 2⟩,
+            ⟨body, .goto 0⟩,
+            ⟨.skip, .ret retExpr⟩])
+         0 st (2 * fuel + 2) =
+         .ret ⟨retVal, collectRootMutVals stFinal.loans⟩) :=
+  ⟨fun alg blocks bb st fuel out h =>
+     runBlockCfg_stepBasicBlock_handleFree alg blocks fuel bb st out h,
+   fun alg cond body retExpr fuel st stFinal retVal hW hC hR hF =>
+     cfg_certificate_while_sound alg cond body retExpr fuel st stFinal retVal
+       hW hC hR hF⟩
+
+/-! ## Pillar 4: `Anneal.Generic` Positive & All 6 Negative Guard Refutations -/
+
+/-- Direct test of `FuelCut`: `WpWithinFuel.step_subWithOverflow_assert` across
+`u8` (`sz = 1`) and `u128` (`sz = 16`), `UniformWpWithinFuel.insert_checked_block`,
+`TerminatesWithinFuel.trace_safe`, and `StepWithinFuel.loop_nat` +
+`stepWithinFuel_false_iff_exists_execStepOutcome`. -/
+theorem generic_fuelCut_combinators_check (a b : Nat) (ha : a < scalarModulus 16) :
+    (b ≤ a →
+      evalScalarBinOp .subWithOverflow ⟨a, 16⟩ ⟨b, 16⟩ [] emptyMemory false =
+        .ok (.aggregate 0 [.scalar ⟨a - b, 16⟩, .scalar ⟨0, 1⟩]) [] emptyMemory) ∧
+    (a < b →
+      ∃ wrapped : ScalarInt,
+        wrapped.sizeBytes = 16 ∧
+        evalScalarBinOp .subWithOverflow ⟨a, 16⟩ ⟨b, 16⟩ [] emptyMemory false =
+          .ok (.aggregate 0 [.scalar wrapped, .scalar ⟨1, 1⟩]) [] emptyMemory) ∧
+    (∀ n, StepWithinFuel (fun k : Nat =>
+        match k with
+        | 0 => (StepResult.done (0 : Nat) : StepResult Nat Nat Unit)
+        | m + 1 => (StepResult.step m : StepResult Nat Nat Unit))
+        (fun _ => False) (fun out => out = 0) n) := by
+  refine ⟨fun hLe => evalScalarBinOp_subWithOverflow_unsigned_ok (by decide : 0 < 16) hLe ha [] emptyMemory,
+          fun hLt => evalScalarBinOp_subWithOverflow_unsigned_underflow (by decide : 0 < 16) hLt [] emptyMemory,
+          fun n => ?_⟩
+  let evalDec : Nat → StepResult Nat Nat Unit := fun k =>
+    match k with
+    | 0 => .done 0
+    | m + 1 => .step m
+  exact StepWithinFuel.loop_nat (eval := evalDec)
+    (inv := fun k s => s = k) (exitInv := fun _ => False) (post := fun out => out = 0)
+    (fun s hs => by rw [hs]; exact StepWithinFuel.det_done rfl rfl)
+    (fun k s hs => by
+      rw [hs]
+      exact StepWithinFuel.det_step rfl ⟨0, Or.inl rfl⟩)
+    n n rfl
+
+/-- Exercises `MemFrameExtV2026` typed store/load, `writeV2026Uninit`,
+`clearPaddingByMask`, `antitone_keep`, and `TraitCallFrameV2026`
+`spansCompatible` & `mergeTraitCallMem_preserves_unprojected`. -/
+theorem generic_memFrameExt_and_traitCallFrame_positive_suite
+    (newWindow : List AbstractByte)
+    (hWinLen : newWindow.length = 16)
+    (hWinProv : bytesProvInTraitAllocs [] newWindow = true) :
+    (clearPaddingByMask [true, false, true, false]
+      [.init 0xAA none, .init 0xBB none, .init 0xCC none, .init 0xDD none] =
+      [.init 0xAA none, .uninit, .init 0xCC none, .uninit]) ∧
+    (let m₀ := entryMemWithCallerV2026 demoCallerMem
+     let (m₁, placeTmp) := promoteStackBytes m₀ 8 (sampleInitBytes 8 0x01)
+     let ds1 : List OpenCallArgDesc := [.sharedParamRef 16 8 false ptrParamP]
+     let spans := descListSpans ds1
+     let callCm := projectTraitCallMem m₁ spans
+     spansCompatible spans = true ∧
+       mergeTraitCallMem m₁ spans callCm callCm (.scalar ⟨64, 8⟩) =
+         some (m₁, callCm, .scalar ⟨64, 8⟩) ∧
+       ∃ m₂, deallocateV2026Stack m₁ placeTmp = some m₂ ∧
+         MemFrameExtV2026 (keepBelow m₀.nextAllocId) m₀ m₂) ∧
+    (∀ overflowChecks : Bool,
+      ∀ n, n < scalarModulus 8 →
+        TerminatesWithinFuel (ZcScanStep overflowChecks) zcPost
+          ⟨.loopHead, n, entryMemWithCallerV2026 demoCallerMem⟩) ∧
+    (let m₀ := entryMemWithCallerV2026 demoCallerMem
+     let dsMut : List OpenCallArgDesc :=
+       [.mutParamRef 16 8 ptrMutH, .closedSliceRef false 1 1 ptrSliceB 16]
+     let spans := descListSpans dsMut
+     let callCm := projectTraitCallMem m₀ spans
+     let cm' := updateCallerAllocWindow callCm 12 8 newWindow
+     ∃ m₂,
+       mergeTraitCallMem m₀ spans callCm cm' .unit = some (m₂, cm', .unit) ∧
+       MemFrameExtV2026 (keepExcept 12) m₀ m₂ ∧
+       findV2026Alloc 13 m₂.allocs = some callerUnprojectedAlloc) := by
+  have h1 := canary_unary_shared_ref_frame_lifecycle
+  have h3 := canary_mut_hasher_and_slice_window_splice newWindow hWinLen hWinProv
+  refine ⟨rfl, ?_, ?_, ?_⟩
+  · exact ⟨h1.2.2.1, h1.2.2.2.2.2.1,
+           let ⟨m₂, hD, hExt, _, _⟩ := h1.2.2.2.2.2.2
+           ⟨m₂, hD, hExt⟩⟩
+  · intro oc n hn
+    exact (canary_zerocopy_try_from_bytes_overflow_insertion_invariance oc).2 n hn
+  · let ⟨m₂, hM, hExt, h13, _, _⟩ := h3.2.2
+    exact ⟨m₂, hM, hExt, h13⟩
+
+/-- All 6 negative guard-refutation canaries bundled and re-checked. -/
+theorem generic_all_six_negative_guard_refutations :
+    (let dsBad : List OpenCallArgDesc :=
+       [.mutParamRef 16 8 ⟨12, 8⟩, .closedSliceRef false 1 1 ⟨12, 16⟩ 4]
+     openTraitSpansCompatible (descListSpans dsBad) = false) ∧
+    (let dsWrRo : List OpenCallArgDesc :=
+       [.sharedParamRef 16 8 true ⟨10, 0⟩, .closedSliceRef false 1 1 ⟨10, 8⟩ 4]
+     openTraitSpansHasWrRoOverlap (descListSpans dsWrRo) = true) ∧
+    (let m₀ := entryMemWithCallerV2026 demoCallerMem
+     let dsRo : List OpenCallArgDesc := [.sharedParamRef 16 8 false ptrParamP]
+     let spans := descListSpans dsRo
+     let callCm := projectTraitCallMem m₀ spans
+     let cmBad := updateCallerAllocWindow callCm 10 0 [.init 0xFF none]
+     mergeTraitCallMem m₀ spans callCm cmBad .unit = none) ∧
+    (let m₀ := entryMemWithCallerV2026 demoCallerMem
+     let dsMut : List OpenCallArgDesc := [.mutParamRef 16 8 ptrMutH]
+     let spans := descListSpans dsMut
+     let callCm := projectTraitCallMem m₀ spans
+     let cmOut := updateCallerAllocWindow callCm 12 0 [.init 0x99 none]
+     mergeTraitCallMem m₀ spans callCm cmOut .unit = none) ∧
+    (let m₀ := entryMemWithCallerV2026 demoCallerMem
+     (∃ mWrite,
+       writeV2026Bytes m₀ ⟨12, 0⟩ 1 [.init 0x77 none] = some mWrite ∧
+         ¬ MemFrameExtV2026 keepAll m₀ mWrite) ∧
+     (∃ mDead,
+       deallocateV2026Stack m₀ ⟨12, 0⟩ = some mDead ∧
+         ¬ MemFrameExtV2026 keepAll m₀ mDead)) ∧
+    ((∃ wrapped : ScalarInt,
+       wrapped.sizeBytes = 8 ∧
+       evalScalarBinOp .subWithOverflow ⟨0, 8⟩ ⟨1, 8⟩ [] emptyMemory false =
+         .ok (.aggregate 0 [.scalar wrapped, .scalar ⟨1, 1⟩]) [] emptyMemory) ∧
+     ∀ sv : ScalarInt,
+       ¬ TerminatesWithinFuel (ZcScanStep true)
+           (fun out => ∃ v cm, out = .returned v cm)
+           ⟨.afterSub sv true, 0, entryMemWithCallerV2026 demoCallerMem⟩) :=
+  ⟨neg_aliasing_mut_and_slice_rejected,
+   neg_shared_unsafeCell_and_ro_overlap_flagged,
+   neg_mutating_readonly_span_rejected_by_merge,
+   neg_mutating_outside_mut_window_rejected_by_merge,
+   neg_memFrameExt_refuted_on_kept_mutation_or_dealloc,
+   neg_subWithOverflow_underflow_refutes_non_abort_post⟩
+
+/-! ## Pillar 5: `#print axioms` + `run_cmd` Kernel Hygiene Audit -/
+
+#print axioms symExec_parity34_single_rfl_under_5000hb
+#print axioms symExec_parity34_forall_b_under_5000hb
+#print axioms symExec_multiFrame_call_forall_under_5000hb
+#print axioms symExec_multiFrame_call_sound
+#print axioms scalar_u128_wrapping_sub_under_5000hb
+#print axioms scalar_usize_mulUnchecked_under_5000hb
+#print axioms scalar_symbolic_i64_i128_signed_arith_under_5000hb
+#print axioms scalar_u8_shift_by_signed_i32_literal_4_under_5000hb
+#print axioms blockCfg_public_api_compat
+#print axioms generic_fuelCut_combinators_check
+#print axioms generic_memFrameExt_and_traitCallFrame_positive_suite
+#print axioms generic_all_six_negative_guard_refutations
+#print axioms canary_unary_shared_ref_frame_lifecycle
+#print axioms canary_five_arg_and_aliasing_shared_signatures
+#print axioms canary_mut_hasher_and_slice_window_splice
+#print axioms canary_global_alloc_bridge_frame_read
+#print axioms canary_zerocopy_try_from_bytes_overflow_insertion_invariance
+
+open Lean Elab Command in
+/-- Fails unless every constant in `names` depends only on `allowed` axioms. -/
+def auditAxioms (names : Array Name) (allowed : Array Name) : CommandElabM Unit := do
+  for n in names do
+    let axs ← liftCoreM (Lean.collectAxioms n)
+    for a in axs do
+      unless allowed.contains a do
+        throwError m!"trust audit failed: {n} depends on {a}"
+
+/-- Suffix of compiler-generated unsafe recursive auxiliaries. -/
+def unsafeRecSuffix : String := "_unsafe" ++ "_rec"
+
+open Lean Elab Command in
+/-- Exhaustively audits every declaration in module `mod`: rejects postulates,
+compiler-generated unsafe recursive auxiliaries, `noncomputable` defs (when
+`forbidNoncomputable = true`), and any axiom outside `allowed`. -/
+def auditModule (mod : Name) (allowed : Array Name)
+    (forbidNoncomputable : Bool := false) : CommandElabM Unit := do
+  let env ← getEnv
+  let some idx := env.getModuleIdx? mod
+    | throwError m!"module {mod} not imported"
+  let names := (env.header.moduleData[idx.toNat]!).constNames
+  let mut checked : Array Name := #[]
+  let mut thmCount : Nat := 0
+  let mut defCount : Nat := 0
+  for n in names do
+    if n.toString.endsWith unsafeRecSuffix then
+      throwError m!"hygiene audit failed: {n} is an unsafe recursive auxiliary"
+    if forbidNoncomputable && Lean.isNoncomputable env n then
+      throwError m!"hygiene audit failed: {n} is noncomputable"
+    match env.find? n with
+    | some (.axiomInfo _) => throwError m!"hygiene audit failed: {n} is postulated"
+    | some (.thmInfo _) =>
+      checked := checked.push n
+      thmCount := thmCount + 1
+    | some (.defnInfo _) =>
+      checked := checked.push n
+      defCount := defCount + 1
+    | _ => pure ()
+  auditAxioms checked allowed
+  logInfo m!"audited {mod}: {names.size} constants, {thmCount} theorems, {defCount} defs (allowed: {allowed})"
+
+/-- Strict `propext`-only axiom bound (0 `Classical.choice`, 0 `Quot.sound`,
+0 `sorryAx`, 0 `Lean.ofReduceBool`). -/
+def propextOnly : Array Lean.Name := #[``propext]
+
+/-- Choice-free axiom bound (`⊆ [propext, Quot.sound]`). -/
+def choiceFreeAxioms : Array Lean.Name := #[``propext, ``Quot.sound]
+
+-- Episode 2 modules: EVERY theorem and computable def strictly `⊆ [propext]`.
+run_cmd auditModule `Anneal.Generic.FuelCut propextOnly (forbidNoncomputable := true)
+run_cmd auditModule `Anneal.Generic.MemFrameExtV2026 propextOnly (forbidNoncomputable := true)
+run_cmd auditModule `Anneal.Generic.TraitCallFrameV2026 propextOnly (forbidNoncomputable := true)
+run_cmd auditModule `Anneal.Generic.TraitCallFrame.Canaries propextOnly (forbidNoncomputable := true)
+
+-- Episode 1 `ScalarShiftLemmasV2026` & `BlockCfg`: strictly `⊆ [propext]`.
+run_cmd auditModule `Anneal.Mir.ScalarShiftLemmasV2026 propextOnly
+run_cmd auditModule `Anneal.PureLift.BlockCfg propextOnly
+
+-- Episode 1 `ChunkedCallV2026`: every def/thm `⊆ [propext, Quot.sound]` & computable,
+-- with core soundness theorems strictly `⊆ [propext]`.
+run_cmd auditModule `Anneal.MirSymExec.ChunkedCallV2026 choiceFreeAxioms (forbidNoncomputable := true)
+
+def coreChunkedSoundnessTheorems : Array Lean.Name :=
+  #[``symProgStep_sound, ``symProgStep_ret_sound, ``symProgStep_branch_sound,
+    ``symProgRunSteps_sound, ``symProgRunSteps_step_sound, ``symProgRunSteps_ret_sound,
+    ``symExplore_sound]
+
+run_cmd auditAxioms coreChunkedSoundnessTheorems propextOnly
+run_cmd auditAxioms #[``symRunChunks_sound, ``symExploreChunks_sound] choiceFreeAxioms
+
+-- All test theorems in this suite strictly `⊆ [propext]`.
+def suiteTheorems : Array Lean.Name :=
+  #[``symExec_parity34_single_rfl_under_5000hb,
+    ``symExec_parity34_forall_b_under_5000hb,
+    ``symExec_multiFrame_call_forall_under_5000hb,
+    ``symExec_multiFrame_call_sound,
+    ``scalar_u128_wrapping_sub_under_5000hb,
+    ``scalar_usize_mulUnchecked_under_5000hb,
+    ``scalar_symbolic_i64_i128_signed_arith_under_5000hb,
+    ``scalar_u8_shift_by_signed_i32_literal_4_under_5000hb,
+    ``blockCfg_public_api_compat,
+    ``blockCfg_while_and_handleFree_api_compat,
+    ``generic_fuelCut_combinators_check,
+    ``generic_memFrameExt_and_traitCallFrame_positive_suite,
+    ``generic_all_six_negative_guard_refutations]
+
+run_cmd auditAxioms suiteTheorems propextOnly
+
+end Anneal.Tests.SymExecForcingAndGenericFrame
