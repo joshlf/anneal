@@ -98,6 +98,9 @@ COMPILED_CASES: tuple[CompiledCase, ...] = (
     CompiledCase("V3PartialDef", "V3PartialDef.lean",
                  REJECT, ("partialOrUnsafeRecDependency",), ACCEPT, ACCEPT, ACCEPT,
                  ("forgedUnsafeRecCompanion", "partialDefOpaque")),
+    CompiledCase("V3PartialMutual", "V3PartialMutual.lean",
+                 REJECT, ("partialOrUnsafeRecDependency",), ACCEPT, ACCEPT, ACCEPT,
+                 ("forgedUnsafeRecCompanion", "partialDefOpaque")),
     CompiledCase("V3UnsafeAxiomOpaqueInductive", "V3UnsafeAxiomOpaqueInductive.lean",
                  REJECT, ("unsafeDeclaration",), REJECT, REJECT, REJECT,
                  ("unapprovedAxiom", "unsafeReplayCandidate")),
@@ -110,7 +113,13 @@ COMPILED_CASES: tuple[CompiledCase, ...] = (
     CompiledCase("V3ForgedCompanion", None,
                  REJECT, ("compilerOverrideAttribute",), ACCEPT, ACCEPT, ACCEPT,
                  ("forgedUnsafeRecCompanion",)),
+    CompiledCase("V3ForgedForeignCompanion", None,
+                 REJECT, ("compilerOverrideAttribute",), ACCEPT, ACCEPT, ACCEPT,
+                 ("forgedUnsafeRecCompanion",)),
     CompiledCase("V3ForgedUnsafeCtor", None,
+                 REJECT, ("unsafeDeclaration",), REJECT, REJECT, REJECT,
+                 ("unsafeReplayCandidate",)),
+    CompiledCase("V3ForgedUnsafeRec", None,
                  REJECT, ("unsafeDeclaration",), REJECT, REJECT, REJECT,
                  ("unsafeReplayCandidate",)),
     CompiledCase("V3ForgedUnsafeAxiomOpaque", None,
@@ -124,6 +133,12 @@ COMPILED_CASES: tuple[CompiledCase, ...] = (
     CompiledCase("V4ForgedRootPrivateNames", None,
                  ACCEPT, (), ACCEPT, ACCEPT, ACCEPT,
                  ("malformedDeclName", "malformedRootOrPrivate", "reservedRootSquat")),
+    CompiledCase("Anneal.V4ForgedAutoSquat", None,
+                 REJECT, ("compilerOverrideAttribute",), ACCEPT, ACCEPT, ACCEPT,
+                 ("forbiddenNamespaceRef", "reservedRootSquat", "rogueSyntaxDeclaration")),
+    CompiledCase("Anneal.V4ForgedAutoPreresolved", None,
+                 ACCEPT, (), ACCEPT, ACCEPT, ACCEPT,
+                 ("forbiddenNamespaceRef", "rogueSyntaxDeclaration")),
     CompiledCase("V4CompiledAutoParam", "V4CompiledAutoParam.lean",
                  ACCEPT, (), ACCEPT, ACCEPT, ACCEPT,
                  ("autoParamInjection", "forbiddenNamespaceRef", "rogueSyntaxDeclaration")),
@@ -165,6 +180,8 @@ SOURCE_CASES: tuple[SourceCase, ...] = (
                (("forbiddenExport", 2),)),
     SourceCase("v4a_export_alias_under_reserved_root.lean", "Proof.Fixture", ACCEPT,
                (("forbiddenExport", 1),)),
+    SourceCase("v4a_section_ab_export_under_proof.lean", "Proof.Fixture", ACCEPT,
+               (("forbiddenExport", 1),)),
     SourceCase("v4a_export_panic_helpers.lean", "Workspace.Fixture", ACCEPT,
                (("forbiddenExport", 3),)),
     SourceCase("v4a_export_into_trusted.lean", "Workspace.Fixture", ACCEPT,
@@ -184,6 +201,11 @@ SOURCE_CASES: tuple[SourceCase, ...] = (
                (("forbiddenImport", 6),)),
     SourceCase("v4c_open_namespace_smuggle.lean", "Workspace.Fixture", ACCEPT,
                (("forbiddenNamespaceRef", 5), ("reservedRootSquat", 2))),
+    SourceCase("v4c_scoping_and_renaming_bypasses.lean", "Workspace.Fixture", ACCEPT,
+               (("forbiddenExport", 1), ("forbiddenNamespaceRef", 5),
+                ("forbiddenPanicRef", 2), ("forbiddenTermKind", 4),
+                ("malformedIdentifier", 2), ("malformedRootOrPrivate", 1),
+                ("reservedRootSquat", 1))),
     # ---- V4d ---------------------------------------------------------------
     SourceCase("v4d_pointer_inspection.lean", "Workspace.Fixture", ACCEPT,
                (("forbiddenPureOrUtilIdent", 11),)),
@@ -210,12 +232,13 @@ THEORY_SOURCE_FINDINGS: dict[str, tuple[str, ...]] = {
     "Anneal.ExactWpAndSmartCtors": ("sourceParseError",),
     "Anneal.Mir.AdtAndControl": ("forbiddenImport", "forbiddenNamespaceRef",
                                  "forbiddenTermKind"),
-    "Anneal.Mir.AtomicIntrinsicsDualSpec": ("forbiddenNamespaceRef",),
+    "Anneal.Mir.AtomicIntrinsicsDualSpec": ("forbiddenNamespaceRef", "forbiddenTermKind"),
     "Anneal.Mir.CrossFrameRefAndPanicDualSpec": ("forbiddenNamespaceRef",
                                                  "sourceParseError"),
-    "Anneal.Mir.HeapAllocAndWidePtrDualSpec": ("forbiddenNamespaceRef",),
-    "Anneal.Mir.OpaqueCastAndFnEntryProtectorDualSpec": ("forbiddenNamespaceRef",),
-    "Anneal.Mir.WideDstAndMaybeUninitDualSpec": ("forbiddenNamespaceRef",),
+    "Anneal.Mir.HeapAllocAndWidePtrDualSpec": ("forbiddenNamespaceRef", "forbiddenTermKind"),
+    "Anneal.Mir.OpaqueCastAndFnEntryProtectorDualSpec": ("forbiddenNamespaceRef",
+                                                         "forbiddenTermKind"),
+    "Anneal.Mir.WideDstAndMaybeUninitDualSpec": ("forbiddenNamespaceRef", "forbiddenTermKind"),
     "Anneal.MirLift": ("forbiddenImport", "forbiddenNamespaceRef", "sourceParseError"),
     "Anneal.Scalars": ("malformedRootOrPrivate",),
     "Anneal.SpecRealizability": ("forbiddenImport", "forbiddenNamespaceRef"),
@@ -461,8 +484,10 @@ class DottedNameReplayVectorTests(unittest.TestCase):
         gaps = sorted(c.module for c in COMPILED_CASES
                       if c.proto_tags and (c.auditor or c.trusted or c.theory))
         self.assertEqual(gaps, sorted([
-            "Anneal.DottedNameProtoFixtureBad", "V2ForgedNumericNames", "V2MalformedDeclNames",
-            "V2UnsafeRecSubstring", "V3ForgedCompanion", "V3PartialDef", "V4CompiledAutoParam",
+            "Anneal.DottedNameProtoFixtureBad", "Anneal.V4ForgedAutoPreresolved",
+            "Anneal.V4ForgedAutoSquat", "V2ForgedNumericNames", "V2MalformedDeclNames",
+            "V2UnsafeRecSubstring", "V3ForgedCompanion", "V3ForgedForeignCompanion",
+            "V3PartialDef", "V3PartialMutual", "V4CompiledAutoParam",
             "V4CompiledExportAlias", "V4CompiledPointerPanic", "V4CompiledReservedRootSquat",
             "V4ForgedRootPrivateNames"]))
         # Payloads that both production auditors accept in every role.
@@ -470,15 +495,17 @@ class DottedNameReplayVectorTests(unittest.TestCase):
                                      if c.proto_tags and c.auditor and c.trusted and c.theory
                                      and c.test)
         self.assertEqual(accepted_everywhere, sorted([
-            "Anneal.DottedNameProtoFixtureBad", "V2ForgedNumericNames", "V2MalformedDeclNames",
+            "Anneal.DottedNameProtoFixtureBad", "Anneal.V4ForgedAutoPreresolved",
+            "V2ForgedNumericNames", "V2MalformedDeclNames",
             "V4CompiledAutoParam", "V4CompiledExportAlias", "V4CompiledPointerPanic",
             "V4CompiledReservedRootSquat", "V4ForgedRootPrivateNames"]))
         # Payloads that only `TrustedBoundary` accepts (the compiled-environment
         # auditor rejects them).
         boundary_only = sorted(c.module for c in COMPILED_CASES
                                if c.proto_tags and not c.auditor and c.trusted and c.theory)
-        self.assertEqual(boundary_only,
-                         ["V2UnsafeRecSubstring", "V3ForgedCompanion", "V3PartialDef"])
+        self.assertEqual(boundary_only, [
+            "Anneal.V4ForgedAutoSquat", "V2UnsafeRecSubstring", "V3ForgedCompanion",
+            "V3ForgedForeignCompanion", "V3PartialDef", "V3PartialMutual"])
         # The dotted-axiom payloads are rejected by every trust-gating
         # production role.
         for case in COMPILED_CASES:
@@ -601,7 +628,8 @@ class DottedNameReplayVectorTests(unittest.TestCase):
             with self.subTest(report=repr(report)[:80]):
                 self.assertFalse(sap.structured_validator_accepts(lock, report))
         for text in ("«Quot.sound»", "Quot.«sound»", "Init.0", "", "Init..Prelude",
-                     " Init.Prelude", "Init.Prelude\n", "Init/Prelude", "Init.Evil✝"):
+                     " Init.Prelude", "Init.Prelude\n", "Init/Prelude", "Init.Evil✝",
+                     "_root_.Quot.sound", "_private.Quot.sound"):
             with self.subTest(text=text):
                 with self.assertRaises(sap.StructuredAxiomError):
                     sap.parse_canonical_name(text)
@@ -744,14 +772,24 @@ class DottedNameReplayVectorTests(unittest.TestCase):
             "guillemet": ["«Init»"],
             "zeroWidth": ["Init\u200b"],
             "dotLookalike": ["Init\u2024Prelude"],
+            "pseudoQuery": ["?Init"],
+            "pseudoHash": ["#Init"],
+            "emptyMacroCtx": ["x", "_@", "_hyg", 0],
             "nativeSubstring": ["foo._native.bar"],
             "nativeComponent": ["foo", "_native", "bar"],
+            "nativeNumeric": ["Foo", "_native", 0],
+            "nativeDottedPrefix": ["Foo.Bar", "_native", "dec"],
+            "nativeRootedReduceBool": ["_root_", "Lean", "ofReduceBool"],
         }
         answer = self.h.proto_one({"op": "name-probe", "names": list(names.values())})
         rows = dict(zip(names, answer["names"]))
         self.assertTrue(rows["canonicalInit"]["isStdlibModStructured"])
         self.assertEqual(rows["canonicalInit"]["safeModRelPath"], "Init/Prelude")
-        self.assertTrue(rows["nativeComponent"]["isNativeDecideStructured"])
+        native_keys = {
+            "nativeComponent", "nativeNumeric", "nativeDottedPrefix", "nativeRootedReduceBool",
+        }
+        for nk in native_keys:
+            self.assertTrue(rows[nk]["isNativeDecideStructured"], nk)
         for key in names:
             if key in ("canonicalInit", "nativeComponent"):
                 continue
@@ -759,12 +797,14 @@ class DottedNameReplayVectorTests(unittest.TestCase):
                 row = rows[key]
                 self.assertFalse(row["moduleTier"])
                 self.assertFalse(row["optionTier"])
-                self.assertFalse(row["compiledDeclTier"])
+                if key != "nativeRootedReduceBool":
+                    self.assertFalse(row["compiledDeclTier"])
                 self.assertFalse(row["isStdlibModStructured"])
                 self.assertFalse(row["isAssumptionsModStructured"])
                 self.assertFalse(row["isProofModStructured"])
                 self.assertFalse(row["isAllowedOptionStructured"])
-                self.assertFalse(row["isNativeDecideStructured"])
+                if key not in native_keys:
+                    self.assertFalse(row["isNativeDecideStructured"])
                 self.assertIsNone(row["safeModRelPath"])
         # The flat renderings that fool the production string tests.
         self.assertEqual(rows["numAssumptions"]["escaped"], "Assumptions.0")
@@ -792,6 +832,8 @@ class DottedNameReplayVectorTests(unittest.TestCase):
                                         ["unsafeReplayCandidate"]),
             "safe-inductive-with-forged-unsafe-ctor": (True, [], ["V3ForgedT.mk"],
                                                        ["unsafeReplayCandidate"]),
+            "safe-inductive-with-forged-unsafe-rec": (True, [], ["V3ForgedRec.rec"],
+                                                      ["unsafeReplayCandidate"]),
             "safe-theorem-using-skipped-unsafe": (False, [], [], ["unsafeReplayCandidate"]),
             "real-partial-def-shape": (True, ["v3PartialDef._unsafe_rec"], [],
                                        ["forgedUnsafeRecCompanion", "partialDefOpaque"]),
@@ -801,6 +843,14 @@ class DottedNameReplayVectorTests(unittest.TestCase):
             "forged-companion-of-unsafe-parent": (
                 True, ["v3UnsafeParent", "v3UnsafeParent._unsafe_rec"], [],
                 ["forgedUnsafeRecCompanion", "unsafeReplayCandidate"]),
+            "forged-companion-foreign-unsafe-rec": (
+                True, ["v3ForeignParent._unsafe_rec"], [],
+                ["forgedUnsafeRecCompanion"]),
+            "forged-companion-open-expr": (
+                True, ["v3OpenParent._unsafe_rec"], [],
+                ["forgedUnsafeRecCompanion"]),
+            "theorem-copy-undeclared-level-param": (
+                False, [], [], ["theoremCopyProofRejected"]),
             "duplicate-base-theorem-bogus-proof": (True, [], ["Nat.add_comm"],
                                                    ["replayShadowsBase"]),
         }
@@ -862,7 +912,7 @@ class DottedNameReplayVectorTests(unittest.TestCase):
 
     def test_source_tamper_fixtures_are_all_accepted_by_production_preflight(self) -> None:
         tamper = [c for c in SOURCE_CASES if c.proto_tag_counts]
-        self.assertEqual(len(tamper), 19)
+        self.assertEqual(len(tamper), 21)
         self.assertTrue(all(c.production for c in tamper))
         controls = [c for c in SOURCE_CASES if not c.proto_tag_counts]
         self.assertEqual(sorted(c.fixture for c in controls), [

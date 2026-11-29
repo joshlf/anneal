@@ -32,6 +32,11 @@ from typing import Any, Iterable
 # whitespace, control character, or non-ASCII look-alike can occur inside it.
 STRICT_SEGMENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_']*\Z")
 
+# Compiler / namespace-escape sentinels forbidden in canonical policy names.
+RESERVED_INTERNAL_SEGMENTS: frozenset[str] = frozenset(
+    {"_root_", "_private", "_@", "_hyg", "_hygCtx", "_unsafe_rec"}
+)
+
 # Axioms that stay admitted when `allowClassicalChoice` is false.
 CONSTRUCTIVE_AXIOMS: frozenset[tuple[str, ...]] = frozenset(
     {("propext",), ("Quot", "sound")}
@@ -53,7 +58,7 @@ def parse_canonical_name(text: Any) -> tuple[str, ...]:
         raise StructuredAxiomError(f"policy name is not a string: {text!r}")
     segments = text.split(".")
     for segment in segments:
-        if not STRICT_SEGMENT_RE.match(segment):
+        if not STRICT_SEGMENT_RE.match(segment) or segment in RESERVED_INTERNAL_SEGMENTS:
             raise StructuredAxiomError(
                 f"non-canonical policy name {text!r} (segment {segment!r})"
             )
@@ -85,7 +90,7 @@ def validate_components(value: Any, what: str) -> tuple[str, ...]:
             raise StructuredAxiomError(
                 f"{what} has a non-string component {component!r}"
             )
-        if not STRICT_SEGMENT_RE.match(component):
+        if not STRICT_SEGMENT_RE.match(component) or component in RESERVED_INTERNAL_SEGMENTS:
             raise StructuredAxiomError(
                 f"{what} has a non-canonical component {component!r}"
             )

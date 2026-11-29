@@ -134,12 +134,20 @@ def isStrictIdStart (c : Char) : Bool := c.isAlpha || c == '_'
 names. -/
 def isStrictIdRest (c : Char) : Bool := c.isAlphanum || c == '_' || c == '\''
 
-/-- A strict segment: non-empty ASCII identifier with no separator, escape, or
-control character. -/
+/-- Compiler / namespace-escape sentinel segments that may never appear in a
+canonical policy name, module name, option name, or user-level declaration
+identifier. -/
+def reservedInternalSegments : List String := [
+  "_root_", "_private", "_@", "_hyg", "_hygCtx", "_unsafe_rec"]
+
+/-- A strict segment: non-empty ASCII identifier with no separator, escape,
+control character, or internal compiler/escape marker (`_root_`, `_private`,
+`_@`, `_hyg`, `_hygCtx`, `_unsafe_rec`). -/
 def isStrictSegment (s : String) : Bool :=
-  match s.toList with
-  | [] => false
-  | c :: cs => isStrictIdStart c && cs.all isStrictIdRest
+  !reservedInternalSegments.contains s &&
+    (match s.toList with
+     | [] => false
+     | c :: cs => isStrictIdStart c && cs.all isStrictIdRest)
 
 /-- Parse a canonical dotted name: every `.`-separated segment must be a strict
 ASCII identifier. Guillemets, empty segments, whitespace, numeric segments and
@@ -265,9 +273,13 @@ def isForbiddenSegmentChar (c : Char) : Bool :=
     v ≤ 0x20 || v == 0x7f || c == '.' || c == '/' || c == '\\'
   else
     c == '«' || c == '»' || c == '✝' || v ≤ 0x9f || c.isWhitespace ||
-    v == 0xa0 || v == 0xad || v == 0x1680 || v == 0x180e ||
+    v == 0xa0 || v == 0xad || v == 0x034f || v == 0x061c ||
+    v == 0x115f || v == 0x1160 || v == 0x1680 ||
+    (0x180b ≤ v && v ≤ 0x180e) ||
     (0x2000 ≤ v && v ≤ 0x200f) || (0x2028 ≤ v && v ≤ 0x202f) || (0x205f ≤ v && v ≤ 0x206f) ||
-    v == 0x3000 || v == 0xfeff ||
+    v == 0x2800 || v == 0x3000 || v == 0x3164 ||
+    (0xfe00 ≤ v && v ≤ 0xfe0f) || v == 0xfeff || v == 0xffa0 ||
+    (0xe0000 ≤ v && v ≤ 0xe01ef) ||
     -- dot look-alikes
     v == 0x2024 || v == 0x2025 || v == 0x2026 || v == 0x3002 || v == 0xfe52 || v == 0xff0e ||
     v == 0xff61 || v == 0x0701 || v == 0x0702 || v == 0xa60e || v == 0x10a50 ||
@@ -275,15 +287,18 @@ def isForbiddenSegmentChar (c : Char) : Bool :=
     v == 0x2044 || v == 0x2215 || v == 0x29f8 || v == 0xff0f || v == 0x2216 || v == 0x29f5 ||
     v == 0xff3c || v == 0xfe68
 
-/-- Component content admitted in compiled declaration names. -/
+/-- Component content admitted in compiled declaration names. Leading `?` / `#`
+(pseudo-syntax roots that switch escaping off for the entire rendered name) are
+rejected alongside separators, escapes, `✝`, controls, and look-alikes. -/
 def segmentContentOk (s : String) : Bool :=
-  !s.isEmpty && !(s.toList.any isForbiddenSegmentChar)
+  !s.isEmpty && !s.startsWith "?" && !s.startsWith "#" && !(s.toList.any isForbiddenSegmentChar)
 
 /-- Component content admitted in source-level user identifiers. -/
 def isUserIdentSegment (s : String) : Bool :=
-  match s.toList with
-  | [] => false
-  | c :: cs => segmentContentOk s && isIdFirst c && cs.all isIdRest
+  !reservedInternalSegments.contains s &&
+    (match s.toList with
+     | [] => false
+     | c :: cs => segmentContentOk s && isIdFirst c && cs.all isIdRest)
 
 /-- Validation tier of a name. -/
 inductive NameTier where
@@ -320,21 +335,23 @@ def stripPrivatePrefix? (cs : List NameComponent) : Option (List NameComponent) 
     | _ => none
   | _ => some cs
 
-/-- The macro-scope suffix `_@.<context…>._hyg.<scope>+`: everything after the
-first `_@` must be content-clean, contain the `_hyg` marker, and end in one or
-more numeric scopes. -/
+/-- The macro-scope suffix `_@.<module…>[.<pos>._hygCtx]._hyg.<scope>+`:
+a non-empty strict-module prefix (optionally followed by a single numeric
+position and `_hygCtx`), then `_hyg`, then one or more numeric scopes. -/
 def macroScopeSuffixOk (suffix : List NameComponent) : Bool :=
-  let contentOk := suffix.all fun
-    | .str s => segmentContentOk s
-    | .num _ => true
   let rev := suffix.reverse
   let scopes := rev.takeWhile fun
     | .num _ => true
     | .str _ => false
   let afterScopes := rev.drop scopes.length
-  contentOk && !scopes.isEmpty &&
+  !scopes.isEmpty &&
     (match afterScopes with
-     | .str "_hyg" :: _ => true
+     | .str "_hyg" :: beforeHygRev =>
+       let modRev := match beforeHygRev with
+         | .str "_hygCtx" :: .num _ :: rest => rest
+         | rest => rest
+       let mods := modRev.reverse
+       !mods.isEmpty && allStrComponents isStrictSegment mods
      | _ => false)
 
 /-- Compiled-declaration rule: content-clean string components; numeric
@@ -390,14 +407,28 @@ def isAllowedOptionStructured (opt : Name) : Bool :=
      ((hasRootComponent "pp" opt || hasRootComponent "linter" opt) && componentCount opt ≥ 2))
 
 /-- Structured replacement of `TrustedBoundary.isNativeDecideAxiom`: the two
-built-in axioms, or a well-formed compiled name with an interior `_native`
-component (never a substring). -/
+built-in axioms (ignoring leading `_root_` / `_private` layers), or any name
+with an interior `_native` component (never a substring inside one component,
+and never failing open when another component is numeric or malformed). -/
 def isNativeDecideStructured (n : Name) : Bool :=
-  n == `Lean.ofReduceBool || n == `Lean.ofReduceNat ||
-    (nameComponentsWellFormed .compiledDecl n &&
-      (match nameToStructuredComponents n with
-       | [] => false
-       | _ :: tail => tail.dropLast.contains (NameComponent.str "_native")))
+  let cs := nameToStructuredComponents n
+  let rec stripRp : Nat → List NameComponent → List NameComponent
+    | 0, xs => xs
+    | k + 1, xs =>
+      let xs' := xs.dropWhile (· == NameComponent.str "_root_")
+      let xs'' := match xs' with
+        | .str "_private" :: rest =>
+          let mods := rest.takeWhile fun | .str _ => true | .num _ => false
+          match rest.drop mods.length with
+          | .num _ :: user => user
+          | _ => xs'
+        | _ => xs'
+      if xs''.length < xs.length then stripRp k xs'' else xs''
+  let u := structuredComponentsToName (stripRp (cs.length + 1) cs)
+  u == `Lean.ofReduceBool || u == `Lean.ofReduceNat ||
+    (match cs with
+     | [] => false
+     | _ :: tail => tail.dropLast.contains (NameComponent.str "_native"))
 
 /-- Structured replacement of `forbiddenSourceIdentifier` on declaration names:
 a component that is exactly `_unsafe_rec` (never a substring of a flattened
@@ -463,8 +494,8 @@ def constantInfoKernelEq (a b : ConstantInfo) : Bool :=
   | .inductInfo x, .inductInfo y =>
     x.name == y.name && x.levelParams == y.levelParams && x.type == y.type &&
       x.numParams == y.numParams && x.numIndices == y.numIndices && x.all == y.all &&
-      x.ctors == y.ctors && x.isRec == y.isRec && x.isUnsafe == y.isUnsafe &&
-      x.isReflexive == y.isReflexive
+      x.ctors == y.ctors && x.numNested == y.numNested && x.isRec == y.isRec &&
+      x.isUnsafe == y.isUnsafe && x.isReflexive == y.isReflexive
   | .ctorInfo x, .ctorInfo y => x == y
   | .recInfo x, .recInfo y => x == y
   | _, _ => false
@@ -475,17 +506,21 @@ def declUsedConstants (ci : ConstantInfo) : NameSet :=
     rv.rules.foldl (fun s r => s ++ r.rhs.getUsedConstantsAsSet) ci.getUsedConstantsAsSet
   | _ => ci.getUsedConstantsAsSet
 
-/-- Does every constant of a companion `body` (other than `_unsafe_rec`
-companions and the parent itself) already occur in the kernel closure of
-`parent` through the candidate declarations? A companion is the parent's own
-source body with its recursive calls redirected, so it can never mention a
-constant the parent's closure does not. The search is bounded and fails closed.
--/
-def companionBodyCovered (find? : Name → Option ConstantInfo) (parent : Name) (body : Expr)
-    (fuel : Nat) : Bool := Id.run do
+/-- Does every constant of a companion `body` (mapping every referenced sibling
+companion `q._unsafe_rec` to its parent `q`, except `parent` itself and members
+of `parent`'s own mutual block `mutualSiblings`) already occur in the kernel
+closure of `parent` through the candidate declarations? A companion is the
+parent's own source body with its recursive calls redirected, so it can never
+mention a constant or unrelated companion outside its parent's mutual block /
+kernel closure. The search is bounded and fails closed. -/
+def companionBodyCovered (find? : Name → Option ConstantInfo) (parent : Name)
+    (mutualSiblings : List Name) (body : Expr) (fuel : Nat) : Bool := Id.run do
   let mut needed : NameSet := {}
   for c in body.getUsedConstants do
-    unless (companionParent? c).isSome || c == parent do needed := needed.insert c
+    match companionParent? c with
+    | some p =>
+      unless p == parent || mutualSiblings.contains p do needed := needed.insert p
+    | none => unless c == parent do needed := needed.insert c
   if needed.isEmpty then return true
   let mut visited : NameSet := NameSet.empty.insert parent
   let mut pending : List Name := [parent]
@@ -506,25 +541,45 @@ def companionBodyCovered (find? : Name → Option ConstantInfo) (parent : Name) 
 /-- Shape of a genuine equation-compiler code-generation companion
 `p._unsafe_rec` (the provenance-independent part of the production
 `genuineCompanion` check): a safe-`partial` definition whose parent is a safe,
-total *definition* with the same type and universe parameters, whose body
-recurses through an `_unsafe_rec` companion, and whose body mentions no constant
-outside the parent's kernel closure. The companion of a real `partial def` has
-an `opaque` parent and is therefore never genuine. -/
+total *definition* with the same type and universe parameters, whose body is
+closed, recurses only through same-candidate-set `_unsafe_rec` companions of
+safe definitions, and mentions no constant or unrelated sibling outside the
+parent's mutual block / kernel closure. The companion of a real `partial def`
+has an `opaque` parent and is therefore never genuine. -/
 def genuineCompanionShape (find? : Name → Option ConstantInfo) (ci : ConstantInfo) :
     Except String Unit := do
   let some parent := companionParent? ci.name | throw "not a companion name"
   if (companionParent? parent).isSome then throw "nested _unsafe_rec companion"
   let .defnInfo v := ci | throw "companion is not a definition"
   unless v.safety == .partial do throw "companion is not a safe partial definition"
+  if v.value.hasLooseBVars || v.value.hasFVar || v.value.hasMVar then
+    throw "companion body is an open expression"
   let some parentCi := find? parent | throw "companion without parent"
   let .defnInfo pv := parentCi
     | throw "companion parent is not a definition (partial def or forged sibling)"
   unless pv.safety == .safe do throw "companion parent is unsafe/partial"
   unless v.type == pv.type && v.levelParams == pv.levelParams do
     throw "companion type/universe parameters differ from its parent"
-  unless v.value.getUsedConstants.any (fun c => (companionParent? c).isSome) do
-    throw "companion body is not recursive through an _unsafe_rec companion"
-  unless companionBodyCovered find? parent v.value 8192 do
+  let used := v.value.getUsedConstants
+  let mut hasRecCall := false
+  for c in used do
+    if let some p := companionParent? c then
+      hasRecCall := true
+      let some sibCi := find? c
+        | throw s!"companion references unknown or foreign companion {c}"
+      let .defnInfo sv := sibCi
+        | throw s!"companion references non-definition companion {c}"
+      unless sv.safety == .partial do
+        throw s!"companion references non-partial companion {c}"
+      let some sibParentCi := find? p
+        | throw s!"companion references companion {c} without a candidate parent"
+      let .defnInfo spv := sibParentCi
+        | throw s!"companion references companion {c} whose parent is not a definition"
+      unless spv.safety == .safe do
+        throw s!"companion references companion {c} whose parent is unsafe/partial"
+  unless hasRecCall do
+    throw "companion body is not recursive through a candidate _unsafe_rec companion"
+  unless companionBodyCovered find? parent pv.all v.value 8192 do
     throw "companion body mentions a constant outside its parent's kernel closure"
 
 /-- Outcome of the hard pre-replay gate. -/
@@ -550,7 +605,9 @@ def inductiveClosureError? (find? : Name → Option ConstantInfo) (ci : Constant
     Option String :=
   match ci with
   | .inductInfo v =>
-    if !v.all.all (fun a => match find? a with | some (.inductInfo _) => true | _ => false) then
+    if v.all.isEmpty || !v.all.contains v.name then
+      some "inductive mutual block is empty or does not contain the inductive itself"
+    else if !v.all.all (fun a => match find? a with | some (.inductInfo _) => true | _ => false) then
       some "mutual block member missing from the replay candidates"
     else if !v.ctors.all (fun c => match find? c with
         | some (.ctorInfo cv) => cv.induct == v.name
@@ -563,7 +620,9 @@ def inductiveClosureError? (find? : Name → Option ConstantInfo) (ci : Constant
       if iv.ctors.contains v.name then none else some "constructor not listed by its inductive"
     | _ => some "constructor without its inductive among the replay candidates"
   | .recInfo v =>
-    if v.all.all (fun a => match find? a with | some (.inductInfo _) => true | _ => false) then none
+    if v.all.isEmpty then
+      some "recursor has an empty mutual block"
+    else if v.all.all (fun a => match find? a with | some (.inductInfo _) => true | _ => false) then none
     else some "recursor without its inductive among the replay candidates"
   | _ => none
 
@@ -717,18 +776,31 @@ def strictReplayWithPostCheck (base : Kernel.Environment) (cands : Array Constan
       if (env'.find? c).isSome then
         vs := vs.push { tag := "companionEnteredKernel", decl := c,
                         detail := s!"{c}: companion present in the replayed environment" }
-    let elabEnv := Environment.ofKernelEnv env'
+    let mut copyIdx : Nat := 0
     for copy in pre.theoremCopies do
       let checked : Bool :=
-        match copy.value? with
-        | some v =>
-          (match Kernel.check elabEnv {} v with
-           | .ok ty =>
-             (match Kernel.isDefEq elabEnv {} ty copy.type with
-              | .ok b => b
-              | .error _ => false)
-           | .error _ => false)
-        | none => false
+        match copy with
+        | .thmInfo tv =>
+          -- Pick a fresh name and check the full `Declaration.thmDecl`
+          -- through the real Lean kernel (`addDecl`), enforcing `levelParams`,
+          -- closedness, `isProp`, and proof typing (unlike bare `Kernel.check`,
+          -- which skips `levelParams` validation).
+          let fresh? : Option Name := Id.run do
+            for k in [0:pre.theoremCopies.size + 64] do
+              let cand := Name.str copy.name s!"_proto_copy_check_{copyIdx}_{k}"
+              if (env'.find? cand).isNone then return some cand
+            return none
+          match fresh? with
+          | some freshName =>
+            (env'.addDecl {} (.thmDecl {
+              name := freshName
+              levelParams := tv.levelParams
+              type := tv.type
+              value := tv.value
+            })).isOk
+          | none => false
+        | _ => false
+      copyIdx := copyIdx + 1
       unless checked do
         vs := vs.push { tag := "theoremCopyProofRejected", decl := copy.name,
                         detail := s!"{copy.name}: kernel rejected the proof of a theorem copy" }
@@ -915,35 +987,77 @@ def isAllowedSurfaceLean (u : Name) : Bool :=
   allowedRepoSurfaceLeanDecls.contains u ||
     allowedTheorySurfaceLeanPrefixes.any fun p => p.isPrefixOf u && p != u
 
-/-- Namespace-level forbidden reference: the `Lean` and `Lake` roots (outside
-the allowed surface declarations when `allowSurfaceLean`), and the `Std.Async` /
-`Std.Http` / `Std.Internal` sub-namespaces. -/
-def isForbiddenNamespaceRef (allowSurfaceLean : Bool) (n : Name) : Bool :=
-  let u := stripRootAndPrivatePrefixes n
-  match nameToStructuredComponents u with
+/-- Root namespaces exposing I/O, system, task/concurrency, dynamic-library, or
+build-system APIs that pure repository and target modules may never reference.
+-/
+def forbiddenEffectfulRoots : List String := [
+  "Lake", "IO", "BaseIO", "EIO", "EST", "ST", "Task", "System", "Dynlib"]
+
+/-- Namespace-level check on normalized components: `Lean` (outside the allowed
+surface declarations when `allowSurfaceLean`), effectful roots (`Lake`, `IO`,
+`BaseIO`, `EIO`, `EST`, `ST`, `Task`, `System`, `Dynlib`), `Init.System` /
+`Init.Meta`, `Std.Async` / `Std.Http` / `Std.Internal`, and `Internal.UV`. -/
+def forbiddenNamespaceComponents (allowSurfaceLean : Bool) (u : Name) (cs : List NameComponent) :
+    Bool :=
+  match cs with
   | .str r :: rest =>
-    r == "Lake" ||
+    forbiddenEffectfulRoots.contains r ||
     (r == "Lean" && !(allowSurfaceLean && isAllowedSurfaceLean u)) ||
+    (r == "Init" &&
+      (match rest with
+       | .str s :: _ => s == "System" || s == "Meta"
+       | _ => false)) ||
     (r == "Std" &&
       (match rest with
        | .str s :: _ => s == "Async" || s == "Http" || s == "Internal"
+       | _ => false)) ||
+    (r == "Internal" &&
+      (match rest with
+       | .str s :: _ => s == "UV"
        | _ => false))
   | _ => false
 
-/-- Term, `do`, and tactic syntax kinds with elaboration-time or run-time side
-effects (file embedding, debug tracing, panics, default-instance / value
-reflection, unsafe evaluation). -/
+/-- Namespace-level forbidden reference (see `forbiddenNamespaceComponents`). -/
+def isForbiddenNamespaceRef (allowSurfaceLean : Bool) (n : Name) : Bool :=
+  let u := stripRootAndPrivatePrefixes n
+  forbiddenNamespaceComponents allowSurfaceLean u (nameToStructuredComponents u)
+
+/-- Term, `do`, tactic, command, and attribute syntax kinds with elaboration-
+or run-time side effects (file embedding, debug tracing, panics, internal `%`
+elaborator macros, reflection, incomplete-proof escapes, unsafe/partial/meta
+modifiers, FFI attributes). -/
 def forbiddenTermKinds : List Name := [
   `Lean.includeStr, `Lean.byElab,
   `Lean.Parser.Term.defaultOrOfNonempty, `Lean.Parser.Term.valueOf,
+  `Lean.Parser.Term.letMVar, `Lean.Parser.Term.waitIfTypeMVar,
+  `Lean.Parser.Term.waitIfTypeContainsMVar, `Lean.Parser.Term.waitIfContainsMVar,
+  `Lean.Parser.Term.waitForExpectedType, `Lean.Parser.Term.clear,
+  `Lean.Parser.Term.noErrorIfUnused, `Lean.Parser.Term.typeOf,
+  `Lean.Parser.Term.ensureTypeOf, `Lean.Parser.Term.ensureExpectedType,
+  `Lean.Parser.Term.noImplicitLambda, `Lean.Parser.Term.structInstDefault,
+  `Lean.Parser.Term.forInMacro, `Lean.Parser.Term.forInMacro',
+  `Lean.Parser.Term.declName, `Lean.Parser.Term.withDeclName,
+  `Lean.Parser.Term.matchExpr, `Lean.Parser.Term.letExpr,
+  `Lean.Parser.Term.doMatchExpr, `Lean.Parser.Term.doLetExpr,
+  `Lean.Parser.Term.doLetMetaExpr,
   `Lean.Parser.Term.dbgTrace, `Lean.Parser.Term.idbg,
   `Lean.Parser.Term.doDbgTrace, `Lean.Parser.Term.doIdbg,
   `Lean.Parser.Tactic.dbgTrace, `termPrintln!__,
   `Lean.Parser.Term.panic, `Lean.Parser.Term.unreachable,
   `Lean.Parser.Term.assert, `Lean.Parser.Term.debugAssert,
-  `Lean.Parser.Term.doAssert, `Lean.Parser.Term.doDebugAssert,
+  `Lean.Parser.Term.doAssert, `Lean.Parser.Term.doAssertion,
+  `Lean.Parser.Term.doDebugAssert,
   `«term__[_]_!»,
-  `Lean.Parser.Term.unsafe, `Lean.Parser.Tactic.runTac, `Lean.Parser.Tactic.nativeDecide]
+  Name.str `Lean.Parser.Term ("sor" ++ "ry"),
+  `Lean.Parser.Tactic.tacticSorry, `Lean.Parser.Tactic.tacticAdmit,
+  `Lean.Parser.Term.unsafe, `Lean.Parser.Tactic.runTac, `Lean.Parser.Tactic.nativeDecide,
+  `Lean.Parser.Command.unsafe, `Lean.Parser.Command.partial, `Lean.Parser.Command.meta,
+  `Lean.Parser.Attr.extern, `Lean.Parser.Attr.export]
+
+/-- Simple attribute names that override compiled execution or invoke FFI /
+initialization hooks outside kernel checking. -/
+def forbiddenSimpleAttrNames : List Name := [
+  `implemented_by, `extern, `init, `builtin_init, `csimp, `cpass, `export]
 
 /-- Kinds additionally forbidden in target-role (workspace) modules: a
 `:= by tac` binder injects an `autoParam` tactic that elaborates in every
@@ -1011,7 +1125,9 @@ def namespacePrefixes : Name → List Name
 
 def isSensitiveNamespace (ns : Name) : Bool :=
   match nameToStructuredComponents ns with
-  | .str r :: _ => r == "Std" || r == "Lean" || r == "Lake"
+  | .str r :: _ =>
+    r == "Std" || r == "Lean" || r == "Init" || r == "Internal" ||
+      forbiddenEffectfulRoots.contains r
   | _ => false
 
 /-- Every namespace or constant an identifier may resolve to: itself, and itself
@@ -1023,20 +1139,6 @@ def candidateNames (scope : V4Scope) (id : Name) : List Name :=
   let u := structuredComponentsToName user
   if user.length < cs.length then [u]
   else u :: ((namespacePrefixes scope.currNamespace ++ scope.sensitiveNamespaces).map (· ++ u))
-
-/-- Namespace-level check on normalized components (see
-`isForbiddenNamespaceRef`). -/
-def forbiddenNamespaceComponents (allowSurfaceLean : Bool) (u : Name) (cs : List NameComponent) :
-    Bool :=
-  match cs with
-  | .str r :: rest =>
-    r == "Lake" ||
-    (r == "Lean" && !(allowSurfaceLean && isAllowedSurfaceLean u)) ||
-    (r == "Std" &&
-      (match rest with
-       | .str s :: _ => s == "Async" || s == "Http" || s == "Internal"
-       | _ => false))
-  | _ => false
 
 /-- Reference checks on an already normalized user-level name `u` with
 components `cs`. -/
@@ -1061,8 +1163,8 @@ def referenceViolation? (pol : V4Policy) (slot : IdentSlot) (c : Name) : Option 
   normalizedRefViolation? (pol.role == .theory) slot u (nameToStructuredComponents u)
 
 /-- One source identifier in reference position: structural validity, then the
-reference checks on the identifier itself and on its resolution under every
-sensitive enclosing / opened namespace. -/
+reference checks on the identifier itself and (for non-field references) on its
+resolution under every sensitive enclosing / opened namespace. -/
 def checkIdentRef (pol : V4Policy) (scope : V4Scope) (slot : IdentSlot) (id : Name) :
     V4Result Unit := do
   if let some e := sourceIdentViolation? id then v4Fail "malformedIdentifier" s!"{e}: {id}"
@@ -1071,7 +1173,7 @@ def checkIdentRef (pol : V4Policy) (scope : V4Scope) (slot : IdentSlot) (id : Na
   let u := if user.length < cs.length then structuredComponentsToName user else id
   let allowLean := pol.role == .theory
   if let some (tag, detail) := normalizedRefViolation? allowLean slot u user then v4Fail tag detail
-  unless user.length < cs.length do
+  unless user.length < cs.length || slot == .fieldOrCtor do
     for ns in scope.sensitiveNamespaces do
       let full := ns ++ u
       if forbiddenNamespaceComponents allowLean full (nameToStructuredComponents ns ++ user) then
@@ -1096,17 +1198,30 @@ def syntaxIdents (stx : Syntax) : List Name :=
     | .ident _ _ v _ => some v
     | _ => none
 
-/-- Namespace identifiers and item identifiers of an `open` declaration body. -/
-def openDeclParts (body : Syntax) : List Name × List Name :=
+/-- Parsed parts of an `open` declaration body. -/
+structure OpenDeclParts where
+  namespaces : List Name := []
+  fromItems : List Name := []
+  toItems : List Name := []
+  hiddenItems : List Name := []
+
+/-- Namespace identifiers, opened / renamed item identifiers, alias targets,
+and hidden identifiers of an `open` declaration body. -/
+def openDeclParts (body : Syntax) : OpenDeclParts :=
   let k := body.getKind
-  if k == `Lean.Parser.Command.openSimple then (syntaxIdents body[0], [])
-  else if k == `Lean.Parser.Command.openScoped then (syntaxIdents body[1], [])
-  else if k == `Lean.Parser.Command.openOnly then ([body[0].getId], syntaxIdents body[2])
-  else if k == `Lean.Parser.Command.openHiding then ([body[0].getId], [])
+  if k == `Lean.Parser.Command.openSimple then { namespaces := syntaxIdents body[0] }
+  else if k == `Lean.Parser.Command.openScoped then { namespaces := syntaxIdents body[1] }
+  else if k == `Lean.Parser.Command.openOnly then
+    { namespaces := [body[0].getId], fromItems := syntaxIdents body[2] }
+  else if k == `Lean.Parser.Command.openHiding then
+    { namespaces := [body[0].getId], hiddenItems := syntaxIdents body[2] }
   else if k == `Lean.Parser.Command.openRenaming then
-    ([body[0].getId], body[2].getArgs.toList.filterMap fun item =>
-      if item.getKind == `Lean.Parser.Command.openRenamingItem then some item[0].getId else none)
-  else ([], [])
+    let items := body[2].getArgs.toList.filter fun item =>
+      item.getKind == `Lean.Parser.Command.openRenamingItem && item.getArgs.size ≥ 3
+    { namespaces := [body[0].getId]
+      fromItems := items.map fun item => item[0].getId
+      toItems := items.map fun item => item[2].getId }
+  else {}
 
 def openNamespaceViolation? (pol : V4Policy) (c : Name) : Option (String × String) :=
   if isForbiddenNamespaceRef false c then
@@ -1119,8 +1234,9 @@ def openNamespaceViolation? (pol : V4Policy) (c : Name) : Option (String × Stri
       else none
     | none => some ("malformedIdentifier", s!"open of a malformed namespace {c}")
 
-/-- `open` in all its forms: every namespace candidate and every explicitly
-opened / renamed item is checked. -/
+/-- `open` in all its forms: every namespace candidate, every explicitly opened
+or renamed source item, every `renaming ... → toId` target alias, and every
+`hiding` identifier is validated. -/
 def validateOpenCommand (pol : V4Policy) (scope : V4Scope) (stx : Syntax) : V4Result Unit := do
   unless stx.getArgs.size == 2 do v4Fail "unsupportedOpenShape" "unsupported open shape"
   let body := stx[1]
@@ -1129,19 +1245,37 @@ def validateOpenCommand (pol : V4Policy) (scope : V4Scope) (stx : Syntax) : V4Re
     `Lean.Parser.Command.openRenaming]
   unless known.contains body.getKind do
     v4Fail "unsupportedOpenShape" s!"unsupported open form {body.getKind}"
-  let (nss, items) := openDeclParts body
-  if nss.isEmpty then v4Fail "unsupportedOpenShape" "open without a namespace"
-  for ns in nss do
+  let parts := openDeclParts body
+  if parts.namespaces.isEmpty then v4Fail "unsupportedOpenShape" "open without a namespace"
+  for ns in parts.namespaces do
     if let some e := sourceIdentViolation? ns then v4Fail "malformedIdentifier" s!"{e}: {ns}"
     for c in candidateNames scope ns do
       if let some (tag, detail) := openNamespaceViolation? pol c then v4Fail tag detail
-      for item in items do
+      for item in parts.fromItems do
         if let some e := sourceIdentViolation? item then
           v4Fail "malformedIdentifier" s!"{e}: {item}"
         if let some (tag, detail) := referenceViolation? pol .reference (c ++ item) then
           v4Fail tag detail
         if let some (tag, detail) := referenceViolation? pol .reference item then
           v4Fail tag detail
+  for toId in parts.toItems do
+    if let some e := sourceIdentViolation? toId then
+      v4Fail "malformedIdentifier" s!"{e}: {toId}"
+    let cs := nameToStructuredComponents toId
+    let user := dropLeadingRootComponents cs
+    let u := structuredComponentsToName user
+    if hasBangComponent u || isForbiddenRepoPanicRef u then
+      v4Fail "forbiddenPanicRef" s!"open renaming target is a panic/'!' identifier {toId}"
+    if isForbiddenPureOrUtilIdent u || isAutoOrOptParamIdent u then
+      v4Fail "forbiddenPureOrUtilIdent" s!"open renaming target shadows a forbidden identifier {toId}"
+    if isForbiddenNamespaceRef false u then
+      v4Fail "forbiddenNamespaceRef" s!"open renaming target enters a forbidden namespace {toId}"
+    let full := if user.length < cs.length then u else scope.currNamespace ++ u
+    if let some (tag, detail) := declaredNameViolation? pol full then
+      v4Fail tag s!"open renaming target: {detail}"
+  for hid in parts.hiddenItems do
+    if let some e := sourceIdentViolation? hid then
+      v4Fail "malformedIdentifier" s!"{e}: {hid}"
 
 /-- Why may this module not create the export alias `aliasName` for a
 declaration of `targetNs`? -/
@@ -1194,14 +1328,62 @@ def validateExportCommand (pol : V4Policy) (scope : V4Scope) (stx : Syntax) : V4
         isAutoOrOptParamIdent aliasName || isForbiddenNamespaceRef false aliasName then
       v4Fail "forbiddenExport" s!"disallowed export alias {aliasName}"
 
-/-- Scope after an `open` command (every namespace candidate becomes visible).
--/
+/-- Scope after an `open` command: only `openSimple` and `openHiding` bring
+arbitrary relative identifiers from a sensitive namespace into scope;
+`openOnly`, `openRenaming`, and `openScoped` do not open the whole namespace. -/
 def scopeAfterOpen (scope : V4Scope) (stx : Syntax) : V4Scope :=
-  let (nss, _) := openDeclParts stx[1]
-  let added := (nss.flatMap (candidateNames scope)).filter isSensitiveNamespace
-  let fresh := added.foldl (fun (acc : List Name) n => if acc.contains n then acc else n :: acc)
-    scope.sensitiveNamespaces
-  { scope with sensitiveNamespaces := fresh }
+  let body := stx[1]
+  let k := body.getKind
+  if k == `Lean.Parser.Command.openSimple || k == `Lean.Parser.Command.openHiding then
+    let parts := openDeclParts body
+    let added := (parts.namespaces.flatMap (candidateNames scope)).filter isSensitiveNamespace
+    let fresh := added.foldl (fun (acc : List Name) n => if acc.contains n then acc else n :: acc)
+      scope.sensitiveNamespaces
+    { scope with sensitiveNamespaces := fresh }
+  else scope
+
+/-- Optional header identifier of a `section` command (`args[2][0]`). -/
+def sectionHeaderIdent? (stx : Syntax) : Option Name :=
+  if stx.getArgs.size ≥ 3 && !stx[2].getArgs.isEmpty && stx[2][0].isIdent then
+    some stx[2][0].getId
+  else none
+
+/-- Optional header identifier of an `end` command (`args[1][0]`). -/
+def endHeaderIdent? (stx : Syntax) : Option Name :=
+  if stx.getArgs.size ≥ 2 && !stx[1].getArgs.isEmpty && stx[1][0].isIdent then
+    some stx[1][0].getId
+  else none
+
+/-- Scope stack after one command (`namespace` pushes one scope per component,
+`section` pushes one copy per header component so `end A.B` matches
+`section A.B` without erasing outer `open` / `namespace` frames, `end` pops one
+per component, `open` extends the innermost scope). -/
+def applyScopeCommand (scopes : List V4Scope) (stx : Syntax) : List V4Scope :=
+  let cur := scopes.headD {}
+  let k := stx.getKind
+  if k == `Lean.Parser.Command.namespace then
+    let comps := nameToStructuredComponents stx[1].getId
+    comps.foldl (fun (acc : List V4Scope) c =>
+      let top := acc.headD {}
+      let ns := structuredComponentsToName (nameToStructuredComponents top.currNamespace ++ [c])
+      let sens := if isSensitiveNamespace ns && !top.sensitiveNamespaces.contains ns
+        then ns :: top.sensitiveNamespaces else top.sensitiveNamespaces
+      { top with currNamespace := ns, sensitiveNamespaces := sens } :: acc)
+      scopes
+  else if k == `Lean.Parser.Command.section then
+    let n := match sectionHeaderIdent? stx with
+      | some id => Nat.max 1 (nameToStructuredComponents id).length
+      | none => 1
+    List.replicate n cur ++ scopes
+  else if k == `Lean.Parser.Command.end then
+    let n := match endHeaderIdent? stx with
+      | some id => Nat.max 1 (nameToStructuredComponents id).length
+      | none => 1
+    let rest := scopes.drop n
+    if rest.isEmpty then [{}] else rest
+  else if k == `Lean.Parser.Command.open then
+    scopeAfterOpen cur stx :: scopes.drop 1
+  else scopes
 
 def structBinderKinds : List Name := [
   `Lean.Parser.Command.structSimpleBinder, `Lean.Parser.Command.structExplicitBinder,
@@ -1209,6 +1391,17 @@ def structBinderKinds : List Name := [
 
 def setOptionKinds : List Name := [
   `Lean.Parser.Command.set_option, `Lean.Parser.Term.set_option, `Lean.Parser.Tactic.set_option]
+
+/-- Fuel-bounded scan of a `decide` tactic syntax tree for a `native`
+configuration flag (`decide +native`). Fails closed on fuel exhaustion. -/
+def syntaxMentionsNative : Nat → Syntax → Bool
+  | 0, _ => true
+  | fuel + 1, stx =>
+    match stx with
+    | .atom _ v => v == "native"
+    | .ident _ _ val _ => val == `native || stripRootAndPrivatePrefixes val == `native
+    | .node _ _ args => args.any (syntaxMentionsNative fuel)
+    | .missing => true
 
 /-- Fuel-bounded structural inspection of one command (or one decoded
 `autoParam` tactic). The fuel bounds nesting depth and fails closed. -/
@@ -1225,7 +1418,19 @@ def inspectSyntaxV4 (pol : V4Policy) : Nat → V4Scope → IdentSlot → Syntax 
         if forbiddenTargetOnlyKinds.contains k then
           v4Fail "autoParamInjection" s!"autoParam tactic binder {k} in a target-role module"
         else v4Fail "forbiddenTermKind" s!"disallowed syntax {k}"
-      if k == `Lean.Parser.Command.export then
+      if k == `Lean.Parser.Tactic.decide then
+        if syntaxMentionsNative fuel stx then
+          v4Fail "forbiddenTermKind" "native decide configuration (+native) is disallowed"
+        for child in args do
+          inspectSyntaxV4 pol fuel scope .reference child
+      else if k == `Lean.Parser.Attr.simple then
+        if args.size ≥ 1 && args[0]!.isIdent then
+          let attrName := stripRootAndPrivatePrefixes args[0]!.getId
+          if forbiddenSimpleAttrNames.contains attrName then
+            v4Fail "forbiddenTermKind" s!"disallowed compiler/FFI attribute {attrName}"
+        for child in args.toList.drop 1 do
+          inspectSyntaxV4 pol fuel scope .reference child
+      else if k == `Lean.Parser.Command.export then
         validateExportCommand pol scope stx
       else if k == `Lean.Parser.Command.open then
         validateOpenCommand pol scope stx
@@ -1234,8 +1439,21 @@ def inspectSyntaxV4 (pol : V4Policy) : Nat → V4Scope → IdentSlot → Syntax 
         if let some e := sourceIdentViolation? id then v4Fail "malformedIdentifier" s!"{e}: {id}"
         if let some (tag, detail) := declaredNameViolation? pol (scope.currNamespace ++ id) then
           v4Fail tag s!"namespace: {detail}"
-      else if k == `Lean.Parser.Command.end || k == `Lean.Parser.Command.section then
-        pure ()
+      else if k == `Lean.Parser.Command.section then
+        if let some id := sectionHeaderIdent? stx then
+          if let some e := sourceIdentViolation? id then v4Fail "malformedIdentifier" s!"{e}: {id}"
+        if args.size ≥ 1 then
+          inspectSyntaxV4 pol fuel scope .reference args[0]!
+      else if k == `Lean.Parser.Command.end then
+        if let some id := endHeaderIdent? stx then
+          if let some e := sourceIdentViolation? id then v4Fail "malformedIdentifier" s!"{e}: {id}"
+      else if k == `Lean.Parser.Command.mutual then
+        unless args.size == 3 do
+          v4Fail "forbiddenTermKind" "unsupported mutual-block shape"
+        let mut mutScopes : List V4Scope := [scope]
+        for child in args[1]!.getArgs do
+          inspectSyntaxV4 pol fuel (mutScopes.headD scope) .reference child
+          mutScopes := applyScopeCommand mutScopes child
       else if k == `Lean.Parser.Command.in && args.size == 3 then
         inspectSyntaxV4 pol fuel scope .reference args[0]!
         let inner :=
@@ -1247,7 +1465,8 @@ def inspectSyntaxV4 (pol : V4Policy) : Nat → V4Scope → IdentSlot → Syntax 
         else v4Fail "malformedIdentifier" "declaration without an identifier"
         for child in args.toList.drop 1 do
           inspectSyntaxV4 pol fuel scope .reference child
-      else if k == `Lean.Parser.Command.ctor || structBinderKinds.contains k then
+      else if k == `Lean.Parser.Command.ctor || k == `Lean.Parser.Command.structCtor ||
+          structBinderKinds.contains k then
         for child in args do
           let declSlot := child.isIdent || (child.getKind == nullKind &&
             !child.getArgs.isEmpty && child.getArgs.all Syntax.isIdent)
@@ -1255,6 +1474,8 @@ def inspectSyntaxV4 (pol : V4Policy) : Nat → V4Scope → IdentSlot → Syntax 
             for id in (if child.isIdent then [child.getId] else syntaxIdents child) do
               if let some e := sourceIdentViolation? id then
                 v4Fail "malformedIdentifier" s!"{e}: {id}"
+              if (nameToStructuredComponents id).contains rootNameComponent then
+                v4Fail "malformedRootOrPrivate" s!"_root_ prefix in constructor/field name {id}"
               if hasBangComponent id then
                 v4Fail "forbiddenPanicRef" s!"declaration of a '!' helper {id}"
           else
@@ -1287,31 +1508,6 @@ def inspectSyntaxV4 (pol : V4Policy) : Nat → V4Scope → IdentSlot → Syntax 
             (if k == nullKind || k == groupKind || k == `Lean.Parser.Term.structInstLVal then slot
              else .reference)
             child
-
-/-- Scope stack after one top-level command (`namespace` pushes one scope per
-component, `end` pops one per component, `section` pushes a copy, `open` extends
-the innermost scope). -/
-def applyScopeCommand (scopes : List V4Scope) (stx : Syntax) : List V4Scope :=
-  let cur := scopes.headD {}
-  let k := stx.getKind
-  if k == `Lean.Parser.Command.namespace then
-    let comps := nameToStructuredComponents stx[1].getId
-    comps.foldl (fun (acc : List V4Scope) c =>
-      let top := acc.headD {}
-      let ns := structuredComponentsToName (nameToStructuredComponents top.currNamespace ++ [c])
-      let sens := if isSensitiveNamespace ns && !top.sensitiveNamespaces.contains ns
-        then ns :: top.sensitiveNamespaces else top.sensitiveNamespaces
-      { top with currNamespace := ns, sensitiveNamespaces := sens } :: acc)
-      scopes
-  else if k == `Lean.Parser.Command.section then cur :: scopes
-  else if k == `Lean.Parser.Command.end then
-    let n := if stx[1].getArgs.isEmpty then 1
-      else Nat.max 1 (nameToStructuredComponents stx[1][0].getId).length
-    let rest := scopes.drop n
-    if rest.isEmpty then [{}] else rest
-  else if k == `Lean.Parser.Command.open then
-    scopeAfterOpen cur stx :: scopes.drop 1
-  else scopes
 
 structure V4SourceReport where
   ok : Bool
@@ -1373,7 +1569,7 @@ def validateSourceSyntaxV4 (env : Environment) (moduleName : Name) (text : Strin
     | .error (tag, detail) => vs := vs.push (fail tag detail)
     scopes := applyScopeCommand scopes stx
     if stx.isOfKind ``Parser.Command.open then
-      for id in (openDeclParts stx[1]).1 do
+      for id in (openDeclParts stx[1]).namespaces do
         pEnv := Parser.parserExtension.activateScoped pEnv id
   unless finished || !parsed do
     vs := vs.push (fail "sourceParseError" "command loop exhausted its fuel")
@@ -1393,13 +1589,19 @@ def isDigitsAfterPrefix (pre s : String) : Bool :=
      | [] => false
      | digits => digits.all Char.isDigit)
 
-/-- `_auto_<digits>` / `_autoParam` helper names emitted for `:= by tac`
-binders. -/
+/-- `_auto_<N>(_M)*` suffix grammar emitted by `declareTacticSyntax`. -/
+def isAutoDigitsSuffix (s : String) : Bool :=
+  ("_auto_").toList.isPrefixOf s.toList &&
+    (let tail := String.ofList (s.toList.drop 6)
+     let parts := tail.splitOn "_"
+     !parts.isEmpty && parts.all fun p => !p.isEmpty && p.toList.all Char.isDigit)
+
+/-- `_auto_<digits>(_digits)*` / `_autoParam` helper names emitted for
+`:= by tac` binders. -/
 def isAutoParamAuxName (n : Name) : Bool :=
   match stripRootAndPrivatePrefixes n with
   | .str _ s =>
-    s == "_autoParam" ||
-      isDigitsAfterPrefix "_auto_" s
+    s == "_autoParam" || isAutoDigitsSuffix s
   | _ => false
 
 /-- Component grammar of lazily realized equation / matcher / sparse-cases
@@ -1434,12 +1636,16 @@ def allowedCompiledLeanHelperPrefixes : List Name := [
   `Lean.Loop, `Lean.Order, `Lean.Grind, `Lean.Omega, `Lean.RArray, `Lean.Data.AC, `Lean.Sym]
 
 def isAllowedCompiledLeanHelper (u : Name) : Bool :=
-  allowedCompiledLeanHelperExact.contains u ||
-    allowedCompiledLeanHelperPrefixes.any fun p => p == u || p.isPrefixOf u
+  !isAutoParamAuxName u &&
+    (allowedCompiledLeanHelperExact.contains u ||
+      allowedCompiledLeanHelperPrefixes.any fun p => p == u || p.isPrefixOf u)
 
 /-- Why may a compiled repository declaration not reference constant `c`?
-`List.get!Internal` is admitted only inside an erased theorem proof value. -/
-def compiledRefViolation? (inThmValue : Bool) (c : Name) : Option (String × String) :=
+`List.get!Internal` is admitted only inside an erased theorem proof value.
+`leanHelperOk` authenticates `Lean.*` constants (verifying `Init.*` origin,
+safety, and type purity when an environment is available). -/
+def compiledRefViolation? (inThmValue : Bool) (c : Name)
+    (leanHelperOk : Name → Bool := isAllowedCompiledLeanHelper) : Option (String × String) :=
   let u := stripRootAndPrivatePrefixes c
   if hasMalformedRootOrPrivate u then
     some ("malformedRootOrPrivate", s!"malformed _root_/_private reference {c}")
@@ -1448,7 +1654,7 @@ def compiledRefViolation? (inThmValue : Bool) (c : Name) : Option (String × Str
   else if isForbiddenRepoPanicRef u && !(inThmValue && u == `List.get!Internal) then
     some ("forbiddenPanicRef", s!"runtime panic primitive or '!' helper {u}")
   else if normalizedRoot? u == some "Lean" then
-    if isAllowedCompiledLeanHelper u then none
+    if leanHelperOk c then none
     else some ("forbiddenNamespaceRef", s!"reference to non-helper Lean constant {u}")
   else if isForbiddenNamespaceRef true u then
     some ("forbiddenNamespaceRef", s!"reference into a forbidden namespace: {u}")
@@ -1458,12 +1664,26 @@ def decodeStringLit? : Expr → Option String
   | .lit (.strVal s) => some s
   | _ => none
 
+/-- Decode a closed `Nat` literal, either raw `.lit (.natVal n)` or the
+`OfNat.ofNat.{0} Nat (nat_lit n) (instOfNatNat (nat_lit n))` term emitted by
+`ToExpr Nat` inside `autoParam` `Name.num` components. -/
+def decodePureAutoNat? : Expr → Option Nat
+  | .lit (.natVal n) => some n
+  | e =>
+    let args := e.getAppArgs
+    if e.getAppFn.isConstOf ``OfNat.ofNat && args.size == 3 &&
+        args[0]!.isConstOf ``Nat then
+      match args[1]! with
+      | .lit (.natVal n) => some n
+      | _ => none
+    else none
+
 def nameMkStrArities : List (Name × Nat) := [
   (``Lean.Name.mkStr1, 1), (``Lean.Name.mkStr2, 2), (``Lean.Name.mkStr3, 3),
   (``Lean.Name.mkStr4, 4), (``Lean.Name.mkStr5, 5), (``Lean.Name.mkStr6, 6),
   (``Lean.Name.mkStr7, 7), (``Lean.Name.mkStr8, 8)]
 
-/-- Decode a closed literal `Lean.Name` (string components only). -/
+/-- Decode a closed literal `Lean.Name` (string and `Nat` components). -/
 def decodeNameLit? : Nat → Expr → Option Name
   | 0, _ => none
   | fuel + 1, e =>
@@ -1475,6 +1695,10 @@ def decodeNameLit? : Nat → Expr → Option Name
         let p ← decodeNameLit? fuel args[0]!
         let s ← decodeStringLit? args[1]!
         pure (.str p s)
+      else if (c == ``Lean.Name.mkNum || c == ``Lean.Name.num) && args.size == 2 then do
+        let p ← decodeNameLit? fuel args[0]!
+        let k ← decodePureAutoNat? args[1]!
+        pure (.num p k)
       else
         match nameMkStrArities.lookup c with
         | some k =>
@@ -1558,24 +1782,81 @@ def decodePureAutoSyntax? : Nat → Expr → Option Syntax
     | _ => none
 
 /-- Names an identifier of a decoded tactic was pre-resolved to at elaboration
-time. -/
-def preresolvedNames : Nat → Syntax → List Name
-  | 0, _ => []
+time; returns `none` (failing closed) if nesting exceeds `fuel`. -/
+def preresolvedNames? : Nat → Syntax → Option (List Name)
+  | 0, _ => none
   | fuel + 1, stx =>
     match stx with
-    | .ident _ _ _ pre => pre.map fun
-      | .namespace n => n
-      | .decl n _ => n
-    | .node _ _ args => args.toList.flatMap (preresolvedNames fuel)
-    | _ => []
+    | .ident _ _ _ pre =>
+      some (pre.map fun
+        | .namespace n => n
+        | .decl n _ => n)
+    | .node _ _ args => do
+      let lists ← args.toList.mapM (preresolvedNames? fuel)
+      pure (lists.foldl (· ++ ·) [])
+    | _ => some []
+
+/-- Validate one pre-resolved target name inside a decoded `autoParam` tactic:
+reject embedded `_root_`, macro-scope markers, malformed `_private` prefixes,
+`_private.<Mod>.0` referencing a forbidden module/namespace, `autoParam` /
+`optParam`, and forbidden pure / panic / namespace targets. -/
+def preresolvedTargetViolation? (n : Name)
+    (leanHelperOk : Name → Bool := isAllowedCompiledLeanHelper) : Option (String × String) :=
+  let cs := nameToStructuredComponents n
+  let c0 := dropLeadingRootComponents cs
+  if c0.isEmpty || c0.contains rootNameComponent ||
+      c0.contains (.str "_@") || c0.contains (.str "_hyg") then
+    some ("malformedRootOrPrivate", s!"malformed or macro-scoped preresolved name {n}")
+  else
+    let privErr? : Option (String × String) :=
+      match c0 with
+      | .str "_private" :: rest =>
+        let mods := rest.takeWhile fun | .str _ => true | .num _ => false
+        match rest.drop mods.length with
+        | .num 0 :: user =>
+          if mods.isEmpty || !allStrComponents isStrictSegment mods || user.isEmpty then
+            some ("malformedRootOrPrivate", s!"malformed _private preresolved target {n}")
+          else
+            let modName := structuredComponentsToName mods
+            let inner := dropLeadingRootComponents user
+            if inner.isEmpty || inner.contains rootNameComponent ||
+                inner.contains privateNameComponent then
+              some ("malformedRootOrPrivate", s!"nested/malformed _private preresolved target {n}")
+            else if isForbiddenImport modName || isForbiddenNamespaceRef false modName then
+              some ("forbiddenNamespaceRef",
+                s!"preresolved _private target from forbidden module {modName}")
+            else none
+        | _ => some ("malformedRootOrPrivate", s!"malformed _private preresolved target {n}")
+      | _ =>
+        if c0.contains privateNameComponent then
+          some ("malformedRootOrPrivate", s!"embedded _private in preresolved target {n}")
+        else none
+    match privErr? with
+    | some err => some err
+    | none =>
+      let u := stripRootAndPrivatePrefixes n
+      if isAutoOrOptParamIdent u then
+        some ("autoParamInjection", s!"autoParam tactic pre-resolves {u}")
+      else
+        compiledRefViolation? false n leanHelperOk
 
 /-- Authenticate one `Lean.Syntax`-typed constant as a literal `autoParam`
-tactic: canonical helper name, safe closed definition of type `Lean.Syntax`,
-literal syntax, and a tactic block that passes the source validator (including
-its pre-resolved identifiers). -/
-def authenticateAutoSyntaxConstant (pol : V4Policy) (ci : ConstantInfo) : Except String Unit := do
+tactic: canonical helper name (component-wise well formed and not squatting a
+reserved/toolchain root or shadowing a forbidden identifier), safe closed
+definition of type `Lean.Syntax`, literal syntax, and a tactic block that
+passes the source validator (including its pre-resolved identifiers). -/
+def authenticateAutoSyntaxConstant (pol : V4Policy) (ci : ConstantInfo)
+    (leanHelperOk : Name → Bool := isAllowedCompiledLeanHelper) : Except String Unit := do
   unless isAutoParamAuxName ci.name do
     throw "Lean.Syntax-typed declaration is not an autoParam helper"
+  unless nameComponentsWellFormed .compiledDecl ci.name do
+    throw "autoParam helper name is not component-wise well formed"
+  if let some (tag, detail) := declaredNameViolation? pol ci.name false then
+    throw s!"autoParam helper name rejected [{tag}]: {detail}"
+  let user := stripRootAndPrivatePrefixes ci.name
+  if hasBangComponent user || isForbiddenPureOrUtilIdent user || isAutoOrOptParamIdent user ||
+      forbiddenRepoPanicIdentifiers.contains user then
+    throw "autoParam helper name shadows a forbidden identifier"
   let .defnInfo v := ci | throw "autoParam helper is not a definition"
   unless v.safety == .safe && v.levelParams.isEmpty && v.type == .const ``Lean.Syntax [] do
     throw "autoParam helper is not a closed safe definition of type Lean.Syntax"
@@ -1583,8 +1864,10 @@ def authenticateAutoSyntaxConstant (pol : V4Policy) (ci : ConstantInfo) : Except
   match inspectSyntaxV4 pol 4096 {} .reference stx with
   | .error (tag, detail) => throw s!"autoParam tactic rejected [{tag}]: {detail}"
   | .ok () => pure ()
-  for n in preresolvedNames 4096 stx do
-    if let some (tag, detail) := compiledRefViolation? false n then
+  let some preNames := preresolvedNames? 4096 stx
+    | throw "autoParam tactic preresolved scan exhausted fuel"
+  for n in preNames do
+    if let some (tag, detail) := preresolvedTargetViolation? n leanHelperOk then
       throw s!"autoParam tactic pre-resolves a forbidden name [{tag}]: {detail}"
 
 /-- Only `_root_` / `_private`-rooted names change under normalization. -/
@@ -1625,7 +1908,8 @@ tactic helper. `okRefs` caches referenced constants already known to be
 admissible in every context, so each distinct reference is normalized and
 classified once per module. -/
 def validateCompiledConstantV4 (pol : V4Policy) (isAuthAuto : Name → Bool) (ci : ConstantInfo)
-    (okRefs : NameSet) (realizedHelper : Bool := false) : Array Violation × NameSet := Id.run do
+    (okRefs : NameSet) (realizedHelper : Bool := false)
+    (leanHelperOk : Name → Bool := isAllowedCompiledLeanHelper) : Array Violation × NameSet := Id.run do
   let n := ci.name
   let mut vs : Array Violation := #[]
   let mut ok := okRefs
@@ -1655,14 +1939,15 @@ def validateCompiledConstantV4 (pol : V4Policy) (isAuthAuto : Name → Bool) (ci
       else if isAuthAuto c || isAutoParamAuxName c then
         vs := push vs "autoParamInjection" s!"direct reference to the autoParam tactic {c}"
       else
-        match compiledRefViolation? inThm c with
+        match compiledRefViolation? inThm c leanHelperOk with
         | some (tag, detail) => vs := push vs tag detail
         | none =>
-          if (compiledRefViolation? false c).isNone then ok := ok.insert c
+          if (compiledRefViolation? false c leanHelperOk).isNone then ok := ok.insert c
   return (vs, ok)
 
 /-- V4 check of one `export` alias recorded in the compiled module. -/
-def validateCompiledAliasV4 (pol : V4Policy) (aliasName target : Name) : Array Violation :=
+def validateCompiledAliasV4 (pol : V4Policy) (aliasName target : Name)
+    (leanHelperOk : Name → Bool := isAllowedCompiledLeanHelper) : Array Violation :=
   let targetTrusted := normalizedRoot? target == some "Trusted"
   let mk (tag detail : String) : Violation :=
     { tag, decl := aliasName, detail := s!"alias {aliasName} → {target}: {detail}" }
@@ -1677,7 +1962,7 @@ def validateCompiledAliasV4 (pol : V4Policy) (aliasName target : Name) : Array V
     else #[]
   let targetV :=
     if isAutoOrOptParamIdent target then #[mk "forbiddenExport" "alias of autoParam/optParam"]
-    else match compiledRefViolation? false target with
+    else match compiledRefViolation? false target leanHelperOk with
       | some (_, detail) => #[mk "forbiddenExport" detail]
       | none => #[]
   nameV ++ shadowV ++ targetV
@@ -1697,7 +1982,8 @@ def isAutoCandidate (ci : ConstantInfo) : Bool :=
 
 /-- The authenticated `autoParam` tactic helpers of one module, and the
 rejections. Target-role modules may not carry any. -/
-def moduleAuthenticatedAutos (moduleName : Name) (consts : Array ConstantInfo) :
+def moduleAuthenticatedAutos (moduleName : Name) (consts : Array ConstantInfo)
+    (leanHelperOk : Name → Bool := isAllowedCompiledLeanHelper) :
     NameSet × Array Violation := Id.run do
   let pol := V4Policy.ofModule moduleName
   let mut auth : NameSet := {}
@@ -1708,7 +1994,7 @@ def moduleAuthenticatedAutos (moduleName : Name) (consts : Array ConstantInfo) :
         vs := vs.push { tag := "autoParamInjection", decl := ci.name,
                         detail := s!"{ci.name}: autoParam tactic helper in a target-role module" }
       else
-        match authenticateAutoSyntaxConstant pol ci with
+        match authenticateAutoSyntaxConstant pol ci leanHelperOk with
         | .ok () => auth := auth.insert ci.name
         | .error e =>
           vs := vs.push { tag := "rogueSyntaxDeclaration", decl := ci.name,
@@ -1718,27 +2004,31 @@ def moduleAuthenticatedAutos (moduleName : Name) (consts : Array ConstantInfo) :
 /-- Reference compiled-module validator for V4a–V4e (plus the V2 name tier):
 authenticated `autoParam` helpers, per-declaration name / reference checks, and
 `export` alias checks. `externalAuto` authenticates tactic helpers owned by
-other audited or toolchain modules; `isRealizedHelper` marks lazily realized
-reserved declarations of existing `Trusted` declarations. -/
+other audited or stdlib modules; `isRealizedHelper` marks lazily realized
+reserved declarations of existing `Trusted` declarations; `leanHelperOk`
+verifies `Lean.*` helper provenance and type purity when an environment is
+available. -/
 def validateCompiledModuleV4 (moduleName : Name) (consts : Array ConstantInfo)
     (aliases : Array (Name × Name)) (externalAuto : Name → Bool := fun _ => false)
-    (isRealizedHelper : Name → Bool := fun _ => false) : V4CompiledReport := Id.run do
+    (isRealizedHelper : Name → Bool := fun _ => false)
+    (leanHelperOk : Name → Bool := isAllowedCompiledLeanHelper) : V4CompiledReport := Id.run do
   let pol := V4Policy.ofModule moduleName
   let mut vs : Array Violation := #[]
   unless nameComponentsWellFormed .module moduleName do
     vs := vs.push { tag := "malformedModuleName", decl := moduleName,
                     detail := s!"module name {moduleName} is not a strict module name" }
-  let (auth, autoVs) := moduleAuthenticatedAutos moduleName consts
+  let (auth, autoVs) := moduleAuthenticatedAutos moduleName consts leanHelperOk
   vs := vs ++ autoVs
   let isAuth (n : Name) : Bool := auth.contains n || (pol.role != .target && externalAuto n)
   let mut okRefs : NameSet := {}
   for ci in consts do
     unless auth.contains ci.name do
-      let (cvs, ok) := validateCompiledConstantV4 pol isAuth ci okRefs (isRealizedHelper ci.name)
+      let (cvs, ok) := validateCompiledConstantV4 pol isAuth ci okRefs
+        (isRealizedHelper ci.name) leanHelperOk
       vs := vs ++ cvs
       okRefs := ok
   for (a, t) in aliases do
-    vs := vs ++ validateCompiledAliasV4 pol a t
+    vs := vs ++ validateCompiledAliasV4 pol a t leanHelperOk
   return { ok := vs.isEmpty, declarations := consts.size, autoTactics := auth.size,
            aliases := aliases.size, violations := vs }
 
@@ -1871,16 +2161,35 @@ def auditCompiledModules (env : Environment) (targets : Array Name) (allowClassi
       let rep ← strictReplayWithPostCheck base.toKernelEnv cands
       r := { r with replayed := rep.replayed, violations := r.violations ++ rep.violations }
   -- V4: authenticated autoParam helpers, references, reserved roots, export
-  -- aliases.
+  -- aliases. `leanHelperOk` checks `Init.*` provenance, safety, and type purity
+  -- so non-`Init` `Lean.Sym.*` / `Lean.Grind.*` metaprogramming constants or
+  -- `IO` order instances cannot ride the prefix allowlist.
+  let leanHelperOk (n : Name) : Bool :=
+    let u := stripRootAndPrivatePrefixes n
+    if hasMalformedRootOrPrivate u || !isAllowedCompiledLeanHelper u then false
+    else
+      match originModule? env n, env.find? n with
+      | some om, some ci =>
+        nameComponentsWellFormed .module om && hasRootComponent "Init" om &&
+          !ci.isUnsafe && (!(ci matches .opaqueInfo _) || u == `Lean.opaqueId) &&
+          !(ci.type.getUsedConstants.any fun c =>
+            let cu := stripRootAndPrivatePrefixes c
+            hasMalformedRootOrPrivate cu ||
+              (match normalizedRoot? cu with
+               | some r =>
+                 forbiddenEffectfulRoots.contains r ||
+                   (r == "Lean" && !isAllowedCompiledLeanHelper cu)
+               | none => true))
+      | _, _ => false
   let mut auth : NameSet := {}
   for (t, i) in idxs do
-    let (a, _) := moduleAuthenticatedAutos t env.header.moduleData[i]!.constants
+    let (a, _) := moduleAuthenticatedAutos t env.header.moduleData[i]!.constants leanHelperOk
     auth := a.foldl (fun s n => s.insert n) auth
   let externalAuto (n : Name) : Bool :=
     auth.contains n ||
       (isAutoParamAuxName n &&
         (match originModule? env n with
-         | some m => isToolchainModule m
+         | some m => isStdlibModStructured m
          | none => false))
   let realizedTrustedHelper (n : Name) : Bool :=
     isRealizedHelperOf (fun p =>
@@ -1890,7 +2199,8 @@ def auditCompiledModules (env : Environment) (targets : Array Name) (allowClassi
   for (t, i) in idxs do
     let data := env.header.moduleData[i]!
     let aliases := aliasExtension.getModuleEntries env i
-    let rep := validateCompiledModuleV4 t data.constants aliases externalAuto realizedTrustedHelper
+    let rep := validateCompiledModuleV4 t data.constants aliases externalAuto
+      realizedTrustedHelper leanHelperOk
     r := { r with autoTactics := r.autoTactics + rep.autoTactics,
                   aliases := r.aliases + rep.aliases,
                   violations := r.violations ++ rep.violations.filter fun v =>
@@ -2017,6 +2327,55 @@ def mkOpaque (n : Name) (type value : Expr) (isUnsafe : Bool) : ConstantInfo :=
 def mkThm (n : Name) (type value : Expr) : ConstantInfo :=
   .thmInfo { name := n, levelParams := [], type, value }
 
+def syntaxConst : Expr := mkConst ``Lean.Syntax
+
+def mkNameLit (comps : List String) : Expr :=
+  comps.foldl (fun acc s => mkApp2 (mkConst ``Lean.Name.mkStr) acc (mkStrLit s))
+    (mkConst ``Lean.Name.anonymous)
+
+def mkPrivateNameLit (modComps : List String) (idx : Nat) (userComps : List String) : Expr :=
+  let base := mkApp2 (mkConst ``Lean.Name.mkNum)
+    (mkNameLit ("_private" :: modComps)) (.lit (.natVal idx))
+  userComps.foldl (fun acc s => mkApp2 (mkConst ``Lean.Name.mkStr) acc (mkStrLit s)) base
+
+def mkArrayLit (xs : List Expr) : Expr :=
+  xs.foldl (fun acc x => mkApp3 (mkConst ``Array.push [.zero]) syntaxConst acc x)
+    (mkApp (mkConst ``Array.empty [.zero]) syntaxConst)
+
+def mkNodeLit (kind : List String) (children : List Expr) : Expr :=
+  mkApp3 (mkConst ``Lean.Syntax.node) (mkConst ``Lean.SourceInfo.none) (mkNameLit kind)
+    (mkArrayLit children)
+
+def mkAtomLit (s : String) : Expr := mkApp (mkConst ``Lean.mkAtom) (mkStrLit s)
+
+def mkIdentLit (comps : List String) : Expr :=
+  mkApp4 (mkConst ``Lean.Syntax.ident) (mkConst ``Lean.SourceInfo.none)
+    (mkApp (mkConst ``String.toRawSubstring) (mkStrLit (".".intercalate comps)))
+    (mkNameLit comps) (mkApp (mkConst ``List.nil [.zero]) (mkConst ``Lean.Syntax.Preresolved))
+
+def mkPreresolvedIdentLit (comps : List String) (pre : Expr) : Expr :=
+  mkApp4 (mkConst ``Lean.Syntax.ident) (mkConst ``Lean.SourceInfo.none)
+    (mkApp (mkConst ``String.toRawSubstring) (mkStrLit (".".intercalate comps)))
+    (mkNameLit comps)
+    (mkApp3 (mkConst ``List.cons [.zero]) (mkConst ``Lean.Syntax.Preresolved) pre
+      (mkApp (mkConst ``List.nil [.zero]) (mkConst ``Lean.Syntax.Preresolved)))
+
+def mkPreresolvedDecl (target : Expr) : Expr :=
+  mkApp2 (mkConst ``Lean.Syntax.Preresolved.decl) target
+    (mkApp (mkConst ``List.nil [.zero]) (mkConst ``String))
+
+/-- A literal `by <tactic>` block. -/
+def mkTacticBlock (tactic : Expr) : Expr :=
+  mkNodeLit ["Lean", "Parser", "Tactic", "tacticSeq"] [tactic]
+
+def omegaTactic : Expr := mkNodeLit ["Lean", "Parser", "Tactic", "omega"] [mkAtomLit "omega"]
+
+def autoName (owner : Name) : Name := .str owner "_auto_1"
+
+def mkAuto (owner : Name) (value : Expr) : ConstantInfo :=
+  .defnInfo { name := autoName owner, levelParams := [], type := syntaxConst, value,
+              hints := .opaque, safety := .safe }
+
 /-- A one-constructor inductive `ind : Type` whose stored constructor carries
 `ctorType`. -/
 def mkInductWithCtor (ind ctor : Name) (ctorType : Expr) (ctorUnsafe : Bool) (numFields : Nat) :
@@ -2026,6 +2385,20 @@ def mkInductWithCtor (ind ctor : Name) (ctorType : Expr) (ctorUnsafe : Bool) (nu
                 isUnsafe := false, isReflexive := false },
   .ctorInfo { name := ctor, levelParams := [], type := ctorType, induct := ind, cidx := 0,
               numParams := 0, numFields, isUnsafe := ctorUnsafe }]
+
+/-- A safe inductive + safe constructor paired with a forged `isUnsafe := true`
+recursor whose type and reduction rule carry `False` (`replay` silently skips
+checking the unsafe recursor and returns `.ok`). -/
+def mkInductWithForgedUnsafeRec (ind ctor recN : Name) : List ConstantInfo := [
+  .inductInfo { name := ind, levelParams := [], type := .sort (.succ .zero), numParams := 0,
+                numIndices := 0, all := [ind], ctors := [ctor], numNested := 0, isRec := false,
+                isUnsafe := false, isReflexive := false },
+  .ctorInfo { name := ctor, levelParams := [], type := mkConst ind, induct := ind, cidx := 0,
+              numParams := 0, numFields := 0, isUnsafe := false },
+  .recInfo { name := recN, levelParams := [`u], type := falseConst, all := [ind],
+             numParams := 0, numIndices := 0, numMotives := 1, numMinors := 1,
+             rules := [{ ctor := ctor, nfields := 0, rhs := falseConst }],
+             k := false, isUnsafe := true }]
 
 /-- Forged module contents that no Lean elaborator would emit (tampered `.olean`
 payloads). -/
@@ -2050,9 +2423,17 @@ def forgedModules : List (Name × List ConstantInfo) := [
     mkDefn `forgedParent natConst natZeroConst .safe,
     mkDefn (.str `forgedParent "_unsafe_rec") falseConst
       (mkConst (.str `forgedParent "_unsafe_rec")) .partial]),
+  (`V3ForgedForeignCompanion, [
+    mkDefn `forgedNonRec (.forallE `n natConst natConst .default)
+      (.lam `n natConst (.bvar 0) .default) .safe,
+    mkDefn (.str `forgedNonRec "_unsafe_rec") (.forallE `n natConst natConst .default)
+      (.lam `n natConst (mkApp (mkConst (.str `evilForeign "_unsafe_rec")) (.bvar 0)) .default)
+      .partial]),
   (`V3ForgedUnsafeCtor,
     mkInductWithCtor `ForgedT `ForgedT.mk (.forallE `n natConst (mkConst `ForgedT) .default)
       true 0),
+  (`V3ForgedUnsafeRec,
+    mkInductWithForgedUnsafeRec `ForgedRecT `ForgedRecT.mk `ForgedRecT.rec),
   (`V3ForgedUnsafeAxiomOpaque, [
     mkAxiom `forgedUnsafeAxiom falseConst true,
     mkOpaque `forgedUnsafeOpaque falseConst natZeroConst true]),
@@ -2064,7 +2445,19 @@ def forgedModules : List (Name × List ConstantInfo) := [
       natConst natZeroConst .safe,
     mkDefn (.str (.str (.str .anonymous "_private") "Spec") "noIndex") natConst natZeroConst .safe,
     mkDefn (.str (.str (.str .anonymous "Workspace") "_root_") "embedded") natConst natZeroConst
-      .safe])]
+      .safe]),
+  (`Anneal.V4ForgedAutoSquat, [
+    mkAuto `Proof.squat (mkTacticBlock omegaTactic),
+    mkAuto `Lean.Elab.squat (mkTacticBlock omegaTactic)]),
+  (`Anneal.V4ForgedAutoPreresolved, [
+    mkAuto `Anneal.V4ForgedAutoPreresolved.f
+      (mkTacticBlock (mkNodeLit ["Lean", "Parser", "Tactic", "exact"]
+        [mkAtomLit "exact", mkPreresolvedIdentLit ["x"] (mkPreresolvedDecl (mkNameLit ["autoParam"]))])),
+    mkAuto `Anneal.V4ForgedAutoPreresolved.g
+      (mkTacticBlock (mkNodeLit ["Lean", "Parser", "Tactic", "exact"]
+        [mkAtomLit "exact",
+         mkPreresolvedIdentLit ["y"]
+           (mkPreresolvedDecl (mkPrivateNameLit ["Lean", "Elab"] 0 ["benign"]))]))])]
 
 /-- `forge`: write the forged `.olean` payloads into `dir`. -/
 def opForge (j : Json) : IO Json := do
@@ -2072,7 +2465,10 @@ def opForge (j : Json) : IO Json := do
     | return errorResponse "malformedRequest" "missing dir"
   let mut out : Array Json := #[]
   for (modName, consts) in forgedModules do
-    let path := System.FilePath.mk dir / (modName.toString ++ ".olean")
+    let rel := modName.components.foldl (fun p c => p / c.toString) (System.FilePath.mk dir)
+    let path := rel.withExtension "olean"
+    if let some parent := path.parent then
+      IO.FS.createDirAll parent
     let data : ModuleData := {
       isModule := false
       imports := #[
@@ -2143,6 +2539,8 @@ def v3Witnesses : List (String × List ConstantInfo) := [
   ("safe-inductive-with-forged-unsafe-ctor",
     mkInductWithCtor `V3ForgedT `V3ForgedT.mk
       (.forallE `n natConst (mkConst `V3ForgedT) .default) true 0),
+  ("safe-inductive-with-forged-unsafe-rec",
+    mkInductWithForgedUnsafeRec `V3ForgedRec `V3ForgedRec.mk `V3ForgedRec.rec),
   ("safe-theorem-using-skipped-unsafe", [
     mkDefn `v3SkippedUnsafe falseConst natZeroConst .unsafe,
     mkThm `v3UsesSkipped falseConst (mkConst `v3SkippedUnsafe)]),
@@ -2161,7 +2559,22 @@ def v3Witnesses : List (String × List ConstantInfo) := [
   ("forged-companion-of-unsafe-parent", [
     mkDefn `v3UnsafeParent natToNat (.lam `n natConst (.bvar 0) .default) .unsafe,
     mkDefn (.str `v3UnsafeParent "_unsafe_rec") natToNat
-      (etaCall (.str `v3UnsafeParent "_unsafe_rec")) .partial])]
+      (etaCall (.str `v3UnsafeParent "_unsafe_rec")) .partial]),
+  ("forged-companion-foreign-unsafe-rec", [
+    mkDefn `v3ForeignParent natToNat (.lam `n natConst (.bvar 0) .default) .safe,
+    mkDefn (.str `v3ForeignParent "_unsafe_rec") natToNat
+      (etaCall (.str `evilForeign "_unsafe_rec")) .partial]),
+  ("forged-companion-open-expr", [
+    mkDefn `v3OpenParent natToNat (.lam `n natConst (.bvar 0) .default) .safe,
+    mkDefn (.str `v3OpenParent "_unsafe_rec") natToNat
+      (.lam `n natConst (mkApp (mkConst (.str `v3OpenParent "_unsafe_rec")) (.bvar 9)) .default)
+      .partial]),
+  ("theorem-copy-undeclared-level-param", [
+    mkThm `v3DupLevelThm (mkConst ``True) (mkConst ``True.intro),
+    mkThm `v3DupLevelThm (mkConst ``True)
+      (mkApp
+        (.lam `u (mkConst ``PUnit [Level.succ (.param `bogus)]) (mkConst ``True.intro) .default)
+        (mkConst ``PUnit.unit [Level.succ (.param `bogus)]))])]
 
 /-- A theorem that already exists in the base environment, re-submitted with a
 bogus proof: `replay` returns without sending it to the kernel. -/
@@ -2570,6 +2983,12 @@ def flatModRelPath (m : Name) : String :=
 #guard !nameComponentsWellFormed .module (.str .anonymous "Init\u200b")
 #guard !nameComponentsWellFormed .module (.str .anonymous "Init ")
 #guard !nameComponentsWellFormed .module (.str .anonymous "0Init")
+#guard !nameComponentsWellFormed .module `_root_.Init.Prelude
+#guard !nameComponentsWellFormed .module `_private.Init
+#guard !nameComponentsWellFormed .option `_root_.pp.all
+#guard safeModRelPath? `_root_.Init.Prelude == none
+#guard parseCanonicalName? "_root_.Quot.sound" == none
+#guard parseCanonicalName? "_private.Quot.sound" == none
 #guard nameComponentsWellFormed .option `pp.all
 #guard !nameComponentsWellFormed .option numPp
 #guard nameComponentsWellFormed .userDecl `Trusted.Sequence.set?
@@ -2604,6 +3023,16 @@ def flatModRelPath (m : Name) : String :=
   (.num (.str (.str .anonymous "x") "_hyg") 1)
 #guard !nameComponentsWellFormed .compiledDecl
   (.str (.num (.str (.str .anonymous "x") "_@") 1) "noHygMarker")
+-- B1 regressions: pseudo-syntax `?`/`#` roots, malformed macro-scope suffixes,
+-- and additional Unicode invisible / variation-selector / filler characters.
+#guard !nameComponentsWellFormed .compiledDecl (.str .anonymous "?Init")
+#guard !nameComponentsWellFormed .compiledDecl (.str .anonymous "#Init")
+#guard !nameComponentsWellFormed .compiledDecl (.num (.str (.str (.str .anonymous "x") "_@") "_hyg") 0)
+#guard !nameComponentsWellFormed .compiledDecl
+  (.num (.str (.num (.num (.str (.str .anonymous "x") "_@") 1) 2) "_hyg") 3)
+#guard !nameComponentsWellFormed .compiledDecl (.str .anonymous "Init\u061c")
+#guard !nameComponentsWellFormed .compiledDecl (.str .anonymous "Init\u3164")
+#guard !nameComponentsWellFormed .compiledDecl (.str .anonymous "Init\ufe0f")
 -- AFTER: structured classifiers.
 #guard hasRootComponent "Init" `Init.Prelude
 #guard !hasRootComponent "Init" dottedInitPrelude
@@ -2638,7 +3067,12 @@ def flatModRelPath (m : Name) : String :=
 #guard !isAllowedOptionStructured `autoImplicit
 #guard isNativeDecideStructured `Lean.ofReduceBool
 #guard isNativeDecideStructured `Lean.ofReduceNat
+#guard isNativeDecideStructured `_root_.Lean.ofReduceBool
+#guard isNativeDecideStructured
+  ((Name.num (.str (.str .anonymous "_private") "M") 0) ++ `Lean.ofReduceNat)
 #guard isNativeDecideStructured `foo._native.bar
+#guard isNativeDecideStructured (.num (.str (.str .anonymous "Foo") "_native") 0)
+#guard isNativeDecideStructured (.str (.str (.str .anonymous "Foo.Bar") "_native") "dec")
 #guard !isNativeDecideStructured (.str .anonymous "foo._native.bar")
 #guard !isNativeDecideStructured (.str (.str .anonymous "foo") "x._native.y")
 #guard !isNativeDecideStructured `_native.bar
@@ -2696,6 +3130,9 @@ tags=[unsafeReplayCandidate]
 safe-inductive-with-forged-unsafe-ctor: BEFORE accepted=true silentlyDropped=[]
 silentlyMismatched=[V3ForgedT.mk] | AFTER ok=false replayed=0 companions=0
 tags=[unsafeReplayCandidate]
+safe-inductive-with-forged-unsafe-rec: BEFORE accepted=true silentlyDropped=[]
+silentlyMismatched=[V3ForgedRec.rec] | AFTER ok=false replayed=0 companions=0
+tags=[unsafeReplayCandidate]
 safe-theorem-using-skipped-unsafe: BEFORE accepted=false silentlyDropped=[]
 silentlyMismatched=[] | AFTER ok=false replayed=0 companions=0
 tags=[unsafeReplayCandidate]
@@ -2713,6 +3150,15 @@ forged-companion-of-unsafe-parent: BEFORE accepted=true
 silentlyDropped=[v3UnsafeParent, v3UnsafeParent._unsafe_rec]
 silentlyMismatched=[] | AFTER ok=false replayed=0 companions=0
 tags=[forgedUnsafeRecCompanion, unsafeReplayCandidate]
+forged-companion-foreign-unsafe-rec: BEFORE accepted=true
+silentlyDropped=[v3ForeignParent._unsafe_rec] silentlyMismatched=[] | AFTER
+ok=false replayed=0 companions=0 tags=[forgedUnsafeRecCompanion]
+forged-companion-open-expr: BEFORE accepted=true
+silentlyDropped=[v3OpenParent._unsafe_rec] silentlyMismatched=[] | AFTER
+ok=false replayed=0 companions=0 tags=[forgedUnsafeRecCompanion]
+theorem-copy-undeclared-level-param: BEFORE accepted=false silentlyDropped=[]
+silentlyMismatched=[] | AFTER ok=false replayed=1 companions=0
+tags=[theoremCopyProofRejected]
 duplicate-base-theorem-bogus-proof: BEFORE accepted=true silentlyDropped=[]
 silentlyMismatched=[Nat.add_comm] | AFTER ok=false replayed=0 companions=0
 tags=[replayShadowsBase]
@@ -2780,6 +3226,24 @@ tags=[replayShadowsBase]
   mkDefn (.str (.str `t "_unsafe_rec") "_unsafe_rec") natToNat
     (etaCall (.str (.str `t "_unsafe_rec") "_unsafe_rec")) .partial]).violations ==
     ["forgedUnsafeRecCompanion"]
+-- B1 V3 regressions: empty `all` on inductive / recursor, `numNested` tamper.
+#guard violationTags (preReplaySafeFilter (fun _ => none) #[
+  .inductInfo { name := `EmptyAllInd, levelParams := [], type := .sort (.succ .zero),
+                numParams := 0, numIndices := 0, all := [], ctors := [], numNested := 0,
+                isRec := false, isUnsafe := false, isReflexive := false }]).violations ==
+    ["danglingInductiveMember"]
+#guard violationTags (preReplaySafeFilter (fun _ => none) #[
+  .recInfo { name := `EmptyAllRec, levelParams := [], type := natConst, all := [],
+             numParams := 0, numIndices := 0, numMotives := 0, numMinors := 0,
+             rules := [], k := false, isUnsafe := false }]).violations ==
+    ["danglingInductiveMember"]
+#guard !constantInfoKernelEq
+  (.inductInfo { name := `NestedT, levelParams := [], type := .sort (.succ .zero),
+                 numParams := 0, numIndices := 0, all := [`NestedT], ctors := [], numNested := 1,
+                 isRec := false, isUnsafe := false, isReflexive := false })
+  (.inductInfo { name := `NestedT, levelParams := [], type := .sort (.succ .zero),
+                 numParams := 0, numIndices := 0, all := [`NestedT], ctors := [], numNested := 0,
+                 isRec := false, isUnsafe := false, isReflexive := false })
 
 /-! The production insertion rule
 (`unless isCompanion do replayLocals := … insert`) puts `unsafe` / `partial`
@@ -3003,7 +3467,35 @@ def v4SourceCases : List (String × Name × String) := [
   ("v2-slash-decl", `Workspace.M, "def «a/b» : Nat := 0"),
   ("v2-option-spoof", `Workspace.M, "set_option «pp.evil✝» true in\ndef a : Nat := 0"),
   ("v2-option-control", `Workspace.M, "set_option maxHeartbeats 400000 in\ndef a : Nat := 0"),
-  ("v2-option-disallowed", `Workspace.M, "set_option autoImplicit true in\ndef a : Nat := 0")]
+  ("v2-option-disallowed", `Workspace.M, "set_option autoImplicit true in\ndef a : Nat := 0"),
+  -- B1 V4 source regressions (live bypasses of A0 now closed).
+  ("b1-mutual-open-std", `Workspace.M, "mutual\n  open Std\n  def a := Async.block\nend"),
+  ("b1-section-ab-wipe-open-std", `Workspace.M,
+    "open Std\nsection A.B\nend A.B\ndef a := Async.block"),
+  ("b1-section-ab-export-under-proof", `Proof.M,
+    "namespace Proof\nsection A.B\nend A.B\nexport Nat (succ)\nend Proof"),
+  ("b1-open-renaming-to-panic", `Workspace.M, "open Nat renaming succ → panic"),
+  ("b1-open-renaming-to-bang", `Workspace.M, "open Nat renaming succ → head!"),
+  ("b1-open-renaming-to-malformed", `Workspace.M, "open Nat renaming succ → «Init.Evil»"),
+  ("b1-open-renaming-to-reserved", `Workspace.M, "open Nat renaming succ → Proof.x"),
+  ("b1-open-hiding-malformed", `Workspace.M, "open Nat hiding «Init.Evil»"),
+  ("b1-open-only-std-control", `Workspace.M,
+    "open Std (HashMap)\ndef Async : Nat := 0\ndef x := Async"),
+  ("b1-init-system-ref", `Workspace.M, "def x := Init.System.FilePath.mk \"a\""),
+  ("b1-open-init-then-meta", `Workspace.M, "open Init\ndef x := Meta.foo"),
+  ("b1-export-init-meta", `Workspace.M, "export Init.Meta (foo)"),
+  ("b1-io-println", `Workspace.M, "def x := IO.println \"pwn\""),
+  ("b1-pct-type-of", `Workspace.M, "def x := type_of% 0"),
+  ("b1-pct-decl-name", `Workspace.M, "def x := decl_name%"),
+  ("b1-pct-no-implicit-lambda", `Workspace.M, "def x : Nat := no_implicit_lambda% 0"),
+  ("b1-pct-struct-inst-default", `Workspace.M, "def x : Nat := struct_inst_default%"),
+  ("b1-decide-plus-native", `Workspace.M, "theorem t : True := by decide +native"),
+  ("b1-incomplete-proof-tactic", `Workspace.M, "theorem t : True := by " ++ "sor" ++ "ry"),
+  ("b1-unsafe-command", `Workspace.M, "unsafe " ++ "def bad : Nat := 0"),
+  ("b1-partial-command", `Workspace.M, "partial " ++ "def bad : Nat := bad"),
+  ("b1-extern-attr", `Workspace.M, "@[extern \"lean_ptr_addr\"] opaque p : Nat → Nat"),
+  ("b1-implemented-by-attr", `Workspace.M, "@[implemented_by g] def f : Nat := 0"),
+  ("b1-struct-ctor-root", `Workspace.M, "structure S where\n  _root_.Proof.mk ::\n  x : Nat")]
 
 /--
 info: a-export-lean: ok=false parsed=true commands=3 tags=[forbiddenExport]
@@ -3092,6 +3584,42 @@ v2-slash-decl: ok=false parsed=true commands=1 tags=[malformedIdentifier]
 v2-option-spoof: ok=false parsed=true commands=1 tags=[forbiddenOption]
 v2-option-control: ok=true parsed=true commands=1 tags=[]
 v2-option-disallowed: ok=false parsed=true commands=1 tags=[forbiddenOption]
+b1-mutual-open-std: ok=false parsed=true commands=1 tags=[forbiddenNamespaceRef]
+b1-section-ab-wipe-open-std: ok=false parsed=true commands=4
+tags=[forbiddenNamespaceRef]
+b1-section-ab-export-under-proof: ok=false parsed=true commands=5
+tags=[forbiddenExport]
+b1-open-renaming-to-panic: ok=false parsed=true commands=1
+tags=[forbiddenPanicRef]
+b1-open-renaming-to-bang: ok=false parsed=true commands=1
+tags=[forbiddenPanicRef]
+b1-open-renaming-to-malformed: ok=false parsed=true commands=1
+tags=[malformedIdentifier]
+b1-open-renaming-to-reserved: ok=false parsed=true commands=1
+tags=[reservedRootSquat]
+b1-open-hiding-malformed: ok=false parsed=true commands=1
+tags=[malformedIdentifier]
+b1-open-only-std-control: ok=true parsed=true commands=3 tags=[]
+b1-init-system-ref: ok=false parsed=true commands=1 tags=[forbiddenNamespaceRef]
+b1-open-init-then-meta: ok=false parsed=true commands=2
+tags=[forbiddenNamespaceRef]
+b1-export-init-meta: ok=false parsed=true commands=1 tags=[forbiddenExport]
+b1-io-println: ok=false parsed=true commands=1 tags=[forbiddenNamespaceRef]
+b1-pct-type-of: ok=false parsed=true commands=1 tags=[forbiddenTermKind]
+b1-pct-decl-name: ok=false parsed=true commands=1 tags=[forbiddenTermKind]
+b1-pct-no-implicit-lambda: ok=false parsed=true commands=1
+tags=[forbiddenTermKind]
+b1-pct-struct-inst-default: ok=false parsed=true commands=1
+tags=[forbiddenTermKind]
+b1-decide-plus-native: ok=false parsed=true commands=1 tags=[forbiddenTermKind]
+b1-incomplete-proof-tactic: ok=false parsed=true commands=1
+tags=[forbiddenTermKind]
+b1-unsafe-command: ok=false parsed=true commands=1 tags=[forbiddenTermKind]
+b1-partial-command: ok=false parsed=true commands=1 tags=[forbiddenTermKind]
+b1-extern-attr: ok=false parsed=true commands=1 tags=[forbiddenTermKind]
+b1-implemented-by-attr: ok=false parsed=true commands=1 tags=[forbiddenTermKind]
+b1-struct-ctor-root: ok=false parsed=true commands=1
+tags=[malformedRootOrPrivate]
 -/
 #guard_msgs in
 #eval show CoreM Unit from do
@@ -3100,46 +3628,15 @@ v2-option-disallowed: ok=false parsed=true commands=1 tags=[forbiddenOption]
 
 /-! Compiled-module cases built from explicit `ConstantInfo` values. -/
 
-def syntaxConst : Expr := mkConst ``Lean.Syntax
-
-def mkNameLit (comps : List String) : Expr :=
-  comps.foldl (fun acc s => mkApp2 (mkConst ``Lean.Name.mkStr) acc (mkStrLit s))
-    (mkConst ``Lean.Name.anonymous)
-
-def mkArrayLit (xs : List Expr) : Expr :=
-  xs.foldl (fun acc x => mkApp3 (mkConst ``Array.push [.zero]) syntaxConst acc x)
-    (mkApp (mkConst ``Array.empty [.zero]) syntaxConst)
-
-def mkNodeLit (kind : List String) (children : List Expr) : Expr :=
-  mkApp3 (mkConst ``Lean.Syntax.node) (mkConst ``Lean.SourceInfo.none) (mkNameLit kind)
-    (mkArrayLit children)
-
-def mkAtomLit (s : String) : Expr := mkApp (mkConst ``Lean.mkAtom) (mkStrLit s)
-
-def mkIdentLit (comps : List String) : Expr :=
-  mkApp4 (mkConst ``Lean.Syntax.ident) (mkConst ``Lean.SourceInfo.none)
-    (mkApp (mkConst ``String.toRawSubstring) (mkStrLit (".".intercalate comps)))
-    (mkNameLit comps) (mkApp (mkConst ``List.nil [.zero]) (mkConst ``Lean.Syntax.Preresolved))
-
-/-- A literal `by <tactic>` block. -/
-def mkTacticBlock (tactic : Expr) : Expr :=
-  mkNodeLit ["Lean", "Parser", "Tactic", "tacticSeq"] [tactic]
-
-def omegaTactic : Expr := mkNodeLit ["Lean", "Parser", "Tactic", "omega"] [mkAtomLit "omega"]
-
-def autoName (owner : Name) : Name := .str owner "_auto_1"
-
-def mkAuto (owner : Name) (value : Expr) : ConstantInfo :=
-  .defnInfo { name := autoName owner, levelParams := [], type := syntaxConst, value,
-              hints := .opaque, safety := .safe }
-
 /-- `(h : autoParam Nat tac) → Nat`. -/
 def autoParamType (tac : Expr) : Expr :=
   .forallE `h (mkApp2 (mkConst ``autoParam [.succ .zero]) natConst tac) natConst .default
 
 def v4Compiled (moduleName : Name) (consts : List ConstantInfo)
-    (aliases : List (Name × Name) := []) : String :=
+    (aliases : List (Name × Name) := [])
+    (leanHelperOk : Name → Bool := isAllowedCompiledLeanHelper) : String :=
   let r := validateCompiledModuleV4 moduleName consts.toArray aliases.toArray
+    (leanHelperOk := leanHelperOk)
   s!"ok={r.ok} autoTactics={r.autoTactics} tags={r.tags}"
 
 def defOf (n : Name) (value : Expr := natZeroConst) : ConstantInfo := mkDefn n natConst value .safe
@@ -3203,7 +3700,38 @@ def v4CompiledCases : List (String × String) := [
   ("alias-trusted-control", v4Compiled `Trusted.MirAst []
     [(`Trusted.MirAst.Ty, `Trusted.Rustc.V2026_06_01.MirAst.Ty)]),
   ("alias-neutral-control",
-    v4Compiled `Workspace.M [] [(`Workspace.Api.helper, `Workspace.helper)])]
+    v4Compiled `Workspace.M [] [(`Workspace.Api.helper, `Workspace.helper)]),
+  -- B1 V4 compiled regressions (live bypasses of A0 now closed).
+  ("b1-auto-squat-proof", v4Compiled `Anneal.M [mkAuto `Proof.squat (mkTacticBlock omegaTactic)]),
+  ("b1-auto-squat-lean", v4Compiled `Anneal.M [mkAuto `Lean.Elab.squat (mkTacticBlock omegaTactic)]),
+  ("b1-auto-malformed-name",
+    v4Compiled `Anneal.M [mkAuto (.str .anonymous "a/b") (mkTacticBlock omegaTactic)]),
+  ("b1-auto-preresolved-autoparam", v4Compiled `Anneal.M [mkAuto `Anneal.M.f
+    (mkTacticBlock (mkNodeLit ["Lean", "Parser", "Tactic", "exact"]
+      [mkAtomLit "exact",
+       mkPreresolvedIdentLit ["x"] (mkPreresolvedDecl (mkNameLit ["autoParam"]))]))]),
+  ("b1-auto-preresolved-private-lean", v4Compiled `Anneal.M [mkAuto `Anneal.M.f
+    (mkTacticBlock (mkNodeLit ["Lean", "Parser", "Tactic", "exact"]
+      [mkAtomLit "exact",
+       mkPreresolvedIdentLit ["y"]
+         (mkPreresolvedDecl (mkPrivateNameLit ["Lean", "Elab"] 0 ["benign"]))]))]),
+  ("b1-auto-preresolved-private-control", v4Compiled `Anneal.M [mkAuto `Anneal.M.f
+    (mkTacticBlock (mkNodeLit ["Lean", "Parser", "Tactic", "exact"]
+      [mkAtomLit "exact",
+       mkPreresolvedIdentLit ["y"]
+         (mkPreresolvedDecl (mkPrivateNameLit ["Anneal", "M"] 0 ["benign"]))]))]),
+  ("b1-auto-tactic-incomplete-proof", v4Compiled `Anneal.M [mkAuto `Anneal.M.f
+    (mkTacticBlock (mkNodeLit ["Lean", "Parser", "Tactic", "tacticSorry"]
+      [mkAtomLit ("sor" ++ "ry")]))]),
+  ("b1-auto-nested-digits-control", v4Compiled `Anneal.M [
+    .defnInfo { name := .str `Anneal.M.f "_auto_1_2", levelParams := [], type := syntaxConst,
+                value := mkTacticBlock omegaTactic, hints := .opaque, safety := .safe }]),
+  ("b1-ref-init-system", v4Compiled `Anneal.M [defOf `Anneal.M.p (mkConst `Init.System.FilePath)]),
+  ("b1-ref-io-println", v4Compiled `Anneal.M [defOf `Anneal.M.p (mkConst `IO.println)]),
+  ("b1-ref-lean-grind-auto",
+    v4Compiled `Anneal.M [defOf `Anneal.M.p (mkConst `Lean.Grind.foo._auto_1)]),
+  ("b1-ref-lean-sym-non-init",
+    v4Compiled `Anneal.M [defOf `Anneal.M.p (mkConst `Lean.Sym.evilMeta)] [] (fun _ => false))]
 
 /--
 info: squat-proof-foreign-module: ok=false autoTactics=0
@@ -3251,6 +3779,24 @@ alias-of-bang-helper: ok=false autoTactics=0 tags=[forbiddenExport]
 alias-into-trusted-from-target: ok=false autoTactics=0 tags=[forbiddenExport]
 alias-trusted-control: ok=true autoTactics=0 tags=[]
 alias-neutral-control: ok=true autoTactics=0 tags=[]
+b1-auto-squat-proof: ok=false autoTactics=0 tags=[forbiddenNamespaceRef,
+reservedRootSquat, rogueSyntaxDeclaration]
+b1-auto-squat-lean: ok=false autoTactics=0 tags=[forbiddenNamespaceRef,
+reservedRootSquat, rogueSyntaxDeclaration]
+b1-auto-malformed-name: ok=false autoTactics=0 tags=[forbiddenNamespaceRef,
+malformedDeclName, rogueSyntaxDeclaration]
+b1-auto-preresolved-autoparam: ok=false autoTactics=0
+tags=[forbiddenNamespaceRef, rogueSyntaxDeclaration]
+b1-auto-preresolved-private-lean: ok=false autoTactics=0
+tags=[forbiddenNamespaceRef, rogueSyntaxDeclaration]
+b1-auto-preresolved-private-control: ok=true autoTactics=1 tags=[]
+b1-auto-tactic-incomplete-proof: ok=false autoTactics=0
+tags=[forbiddenNamespaceRef, rogueSyntaxDeclaration]
+b1-auto-nested-digits-control: ok=true autoTactics=1 tags=[]
+b1-ref-init-system: ok=false autoTactics=0 tags=[forbiddenNamespaceRef]
+b1-ref-io-println: ok=false autoTactics=0 tags=[forbiddenNamespaceRef]
+b1-ref-lean-grind-auto: ok=false autoTactics=0 tags=[autoParamInjection]
+b1-ref-lean-sym-non-init: ok=false autoTactics=0 tags=[forbiddenNamespaceRef]
 -/
 #guard_msgs in
 #eval do

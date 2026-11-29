@@ -140,9 +140,12 @@ before the kernel sees it:
 | Ill-typed `partial def` | ok | Absent | `partialReplayCandidate` |
 | `unsafe axiom`, `unsafe opaque`, `unsafe inductive` | ok | Absent | `unsafeReplayCandidate` |
 | Safe inductive with a forged `unsafe` constructor | ok | Stored constructor differs from the kernel's | `unsafeReplayCandidate` |
+| Safe inductive with a forged `unsafe` recursor | ok | Stored recursor (`type := False`) differs from the kernel's | `unsafeReplayCandidate` |
 | Base theorem re-submitted with a bogus proof | ok | Never checked | `replayShadowsBase` |
+| Duplicate theorem copy with undeclared universe param | error | Kernel `addDecl` required (bare `Kernel.check` misses it) | `theoremCopyProofRejected` |
 | Safe theorem using a skipped `unsafe` constant | error | | `unsafeReplayCandidate` |
-| `opaque` plus partial `_unsafe_rec` (a real `partial def`) | ok | Companion absent | `partialDefOpaque` |
+| `opaque` plus partial `_unsafe_rec` (real single or mutual `partial def`) | ok | Companion absent | `partialDefOpaque` |
+| Forged companion calling foreign `_unsafe_rec` or carrying open expr | ok | Companion absent | `forgedUnsafeRecCompanion` |
 | Genuine code-generation companion | ok | Companion absent | Accepted, companion tracked apart |
 
 Both production auditors reject `unsafe` and `partial` declarations by flag
@@ -150,22 +153,26 @@ before replay. Two gaps remain. `OleanEnvAuditor` inserts every non-companion,
 `unsafe` and `partial` ones included, into `replayLocals` and relies on the
 separate `violations.isEmpty` guard; on a four-candidate model the production
 insertion rule yields `replayLocals.size = 4` while the kernel checks one.
-`TrustedBoundary` accepts a real `partial def` and a forged `_unsafe_rec`
-companion (wrong type) in all three roles, because its companion exemption
-checks only the name and the parent's safety.
+`TrustedBoundary` accepts a real `partial def` (single or mutual) and a forged
+`_unsafe_rec` companion (wrong type or foreign `_unsafe_rec` callee) in all
+three roles, because its companion exemption checks only the name and the
+parent's safety.
 
 ### V4: source and compiled payloads
 
-Production `preflight` accepts all 19 tamper sources; both production
-auditors accept every compiled V4 payload in every role.
+Production `preflight` accepts all 21 tamper sources; `TrustedBoundary` accepts
+every compiled V4 payload in every role, and `OleanEnvAuditor` accepts every
+compiled V4 payload except `Anneal.V4ForgedAutoSquat` (where it rejects only
+`Lean.Elab.squat._auto_1` via `compilerOverrideAttribute` while missing
+`Proof.squat._auto_1`).
 
 | Sub-vector | Payloads | Reference verdict |
 | --- | --- | --- |
-| V4a | `export Lean (Expr)`, re-exported pointer and panic helpers, aliases under `Proof` / `Expected` / `Trusted` | `forbiddenExport` |
-| V4b | `:= by tac` binders, explicit `autoParam` / `optParam`, rogue `Lean.Syntax` declarations | `autoParamInjection`, `rogueSyntaxDeclaration` |
-| V4c | `default_or_ofNonempty%`, `value_of%`, `dbg_trace`, `include_str`, `Init.Meta` / `Std.Async` / `Std.Http` / umbrella imports, `open … renaming` | `forbiddenTermKind`, `forbiddenImport`, `forbiddenNamespaceRef` |
+| V4a | `export Lean (Expr)`, re-exported pointer/panic/`Init.Meta` helpers, aliases under `Proof` / `Expected` / `Trusted` (including via `section A.B; end A.B` scope tracking) | `forbiddenExport` |
+| V4b | `:= by tac` binders, explicit `autoParam` / `optParam`, rogue `Lean.Syntax` declarations, `_auto_1` root squatting and forbidden preresolved targets | `autoParamInjection`, `rogueSyntaxDeclaration`, `reservedRootSquat` |
+| V4c | `default_or_ofNonempty%`, `value_of%`, sibling `%`-term macros (`type_of%`, `decl_name%`, `no_implicit_lambda%`, `struct_inst_default%`), `dbg_trace`, `include_str`, `Init.Meta` / `Init.System` / `IO` / `Std.Async` / `Std.Http` / umbrella imports & refs, `open … renaming` target/hiding spoofing, `mutual` + `open` | `forbiddenTermKind`, `forbiddenImport`, `forbiddenNamespaceRef` |
 | V4d | The eleven pointer-inspection helpers, the panic primitives, `!` helpers | `forbiddenPureOrUtilIdent`, `forbiddenPanicRef` |
-| V4e | Declarations, namespaces, `open` and aliases under reserved roots; `_root_` and `_private` smuggling | `reservedRootSquat`, `malformedRootOrPrivate` |
+| V4e | Declarations, namespaces, `open`, structure constructors (`_root_.Proof.mk ::`), and aliases under reserved roots; `_root_` and `_private` smuggling | `reservedRootSquat`, `malformedRootOrPrivate` |
 
 Positive controls stay accepted: `{ panic := … }`, `(x).panic`, `.panic`,
 `.outOfBounds`, constructor and field declarations of those names, a neutral
