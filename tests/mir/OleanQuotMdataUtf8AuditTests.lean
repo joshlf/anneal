@@ -31,20 +31,24 @@ production `trusted/audit/OleanEnvAuditor.lean` and live production
   tags in `ModuleData.entries` verified pre-import in both Lean and Python with
   crash isolation.
 - `V-F4`: `_kernel_fresh` prefix guard (`lean4#16767`) across live `.olean`
-  declarations, binders, and `levelParams`, plus empty-`LocalContext`,
-  malformed/aliased/non-telescopic `LocalContext`, and `fvarIdToDecl` forged-
-  child kernel query checks.
+  declarations, binders, `levelParams`, and `ModuleData.entries`
+  (`Meta.instanceExtension` `ent.val` & `Lean.reduceBool` seeding,
+  `Meta.defaultInstanceExtension` instance/class names), plus empty-
+  `LocalContext`, malformed/aliased/non-telescopic `LocalContext`,
+  `fvarIdToDecl` forged-child, and `validateKernelQuery`/`safeKernel*` checks.
 - `V-S5`: `@[export]`, forged `.ir`/`.ir.sig` `Lean.exportAttr`, unannotated
   `main`, forged `IR.Decl.extern` stub, zero-constant module orphan, forged
   `.ir` `extraConstNames` foreign-ownership hijacking, duplicate/foreign
   `IR.Decl`, non-empty `.ir` `constNames`, and honest 5-part `module` controls.
-- `V-N6`: `exportedAxiomsExt` zeroing, over-claiming, single-entry omission,
-  foreign decl, duplicate table, unsorted/duplicate axioms, cross-part conflict,
-  mutual-inductive SCC DFS-root completeness, part-0 deletion on a `module`
-  file, `binSearch`-poisoning order swap, live honest audit of
-  `Anneal.NatBitwise` and its axiom regimes, and `lean4#16831` `Nat.xor`
-  `[propext]` demand-driven second-kernel parity in both Lean and Python
-  (including an exhaustive Lean/Python decision-table comparison).
+- `V-N6`: `exportedAxiomsExt` zeroing, over-claiming, single-entry omission
+  (both `module` and non-module part-0), foreign decl, duplicate table,
+  unsorted/duplicate axioms, cross-part conflict, mutual-inductive SCC DFS-root
+  completeness, `directNonSccAxioms` lower bound, non-cycle `stepExpectedFor`
+  exactness, `isLegalCycleKind` gating, part-0 deletion on a `module` file,
+  `binSearch`-poisoning order swap, live honest audit of `Anneal.NatBitwise`
+  and its axiom regimes, and `lean4#16831` `Nat.xor` `[propext]` demand-driven
+  second-kernel parity in both Lean and Python (including an exhaustive
+  Lean/Python decision-table comparison).
 
 Forged data that is invisible to `Expr.equal` (cached `Level.Data` bits on
 `.sort`/`.const` that do not feed the parent's `Expr.Data`, and
@@ -68,6 +72,7 @@ so no case can pass for an unrelated reason.
 private def pythonAuditScript : String :=
 r##"import importlib.util
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -307,10 +312,7 @@ bin_dir.mkdir(mode=0o700, exist_ok=True)
 cached_bin = bin_dir / f"OleanEnvAuditor-{bin_key}"
 shutil.copyfile(tmp_root / "OleanEnvAuditor", cached_bin)
 cached_bin.chmod(0o755)
-known_policy_tags = ct.OLEAN_HARDENING_TAGS | {
-    "moduleProvenanceSpoofed", "compilerOverrideAttribute", "oleanBinaryInvalid",
-    "openExpression", "environmentLoadFailed",
-}
+summary_re = re.compile(r"violation\(s\); ([^)]+)\): ")
 e2e_ok = 0
 e2e_bad = []
 for case in manifest["checker_cases"]:
@@ -325,8 +327,9 @@ for case in manifest["checker_cases"]:
         if verdict.get("replay") is not True or verdict.get("auditor") != "OleanEnvAuditor":
             e2e_bad.append(f"{label}=BAD_VERDICT")
             continue
-        if case.get("expect_constructive", False):
-            if verdict.get("constructiveModulesChecked") != 1 or "Classical.choice" in verdict.get("axioms", []):
+        exp_cons = case.get("expect_constructive", 0)
+        if exp_cons:
+            if verdict.get("constructiveModulesChecked") != exp_cons or "Classical.choice" in verdict.get("axioms", []):
                 e2e_bad.append(f"{label}=BAD_CONSTRUCTIVE")
                 continue
         if case.get("expect_files", 0) and verdict.get("oleanFilesValidated") < case["expect_files"]:
@@ -338,15 +341,26 @@ for case in manifest["checker_cases"]:
             e2e_bad.append(f"{label}=UNEXPECTED_FAIL({err.code})")
             continue
         text = str(err)
-        tags = sorted(t for t in set(ct.extract_diagnostic_tags(text)) if t in known_policy_tags)
-        want_tags = sorted(case["want_tags"])
-        why = case.get("why", "")
+        want_summary = case.get("want_summary", "")
+        whys = case.get("whys", [case["why"]] if case.get("why") else [])
         if err.code != 1 or err.phase != "olean-audit":
             e2e_bad.append(f"{label}=BAD_RC({err.code}/{err.phase})")
-        elif tags != want_tags:
-            e2e_bad.append(f"{label}=TAGS({tags}!={want_tags})")
-        elif why and why not in text:
-            e2e_bad.append(f"{label}=MISSING_WHY")
+            continue
+        if want_summary:
+            m = summary_re.search(text)
+            got_sum = m.group(1) if m else "NO_SUMMARY"
+            if got_sum != want_summary:
+                e2e_bad.append(f"{label}=SUMMARY({got_sum}!={want_summary})")
+                continue
+        else:
+            tags = sorted(set(ct.extract_diagnostic_tags(text)))
+            want_tags = sorted(case["want_tags"])
+            if tags != want_tags:
+                e2e_bad.append(f"{label}=TAGS({tags}!={want_tags})")
+                continue
+        missing = [w for w in whys if w not in text]
+        if missing:
+            e2e_bad.append(f"{label}=MISSING_WHY({missing})")
         else:
             e2e_ok += 1
 print(f"PY_checker_e2e: n={len(manifest['checker_cases'])} ok={e2e_ok} bad={e2e_bad}")
@@ -733,6 +747,22 @@ def appendCtor (b : ByteArray) (tag : UInt8) (flds : Array Nat) :
   out := out.push tag
   for f in flds do
     out := pushU64 out f
+  return (out, ptr)
+
+/-- Append an `Expr.const` (tag 4, 2 object fields, 8-byte `Expr.Data`) with
+empty universe list (`List.nil = 1`) and exact `data` word. -/
+def appendExprConst (b : ByteArray) (namePtr : Nat) (data : UInt64) :
+    ByteArray × Nat := Id.run do
+  let base := baseAddrOf b
+  let mut out := align8 b
+  let ptr := base + out.size
+  out := pushU32 out 0
+  out := pushU16 out 32
+  out := out.push 2
+  out := out.push 4
+  out := pushU64 out namePtr
+  out := pushU64 out 1
+  out := pushU64 out data.toNat
   return (out, ptr)
 
 /-- Append a `ScalarArray` (tag 248, `m_other=elemSize`, `msz`, `cap`). -/
@@ -2672,15 +2702,143 @@ def runVF4 (ctx : HarnessCtx) (badLam : Expr) : CoreM (Array Json) := do
       (.app (.lam `y (.const ``Nat []) (.bvar 0) .default) (.fvar fx)) with
     | .ok r => r == Expr.fvar fx | .error _ => false
   IO.println s!"VF4_honest_control: lctx={hcValid} check={hcCheck} isDefEq={hcDefEq} whnf={hcWhnf}"
+
+  -- V-F4 kernel query matrix: `validateKernelQuery` lparams/level-mvar/fuel
+  -- threading and `safeKernelCheck`/`safeKernelIsDefEq` error/false branches.
+  let kqChecks : Array (String × Except Violation Unit × String × String) := #[
+    ("dupLp", validateKernelQuery LocalContext.empty #[.sort (.param `u)] [`u, `u] true,
+      "forgedLevelMData", "duplicate level parameter u in kernel query"),
+    ("freshLp", validateKernelQuery LocalContext.empty #[.sort .zero] [`_kernel_fresh_u] true,
+      "kernelFreshCollision", "forbidden _kernel_fresh name component in _kernel_fresh_u"),
+    ("unboundLp", validateKernelQuery LocalContext.empty #[.sort (.param `v)] [`u] true,
+      "forgedLevelMData", "unbound Level.param v"),
+    ("sortLMVar", validateKernelQuery LocalContext.empty #[.sort (.mvar ⟨`lm⟩)],
+      "malformedKernelQuery", "level metavariable forbidden in kernel query"),
+    ("constLMVar", validateKernelQuery LocalContext.empty #[.const ``Nat [.mvar ⟨`lm⟩]],
+      "malformedKernelQuery", "level metavariable in Expr.const forbidden in kernel query"),
+    ("fuel0", validateKernelQuery LocalContext.empty #[.sort .zero] [`u] false 0,
+      "auditFuelExhausted", "in-memory Name validation exhausted fuel"),
+    ("fuelLctx", validateKernelQuery honestLctx #[.fvar fx] [`u] false 2,
+      "auditFuelExhausted", "LocalContext validation exhausted fuel"),
+    ("fuelExpr", validateKernelQuery LocalContext.empty #[.sort .zero] [`u] false 2,
+      "auditFuelExhausted", "in-memory Expr validation exhausted fuel")
+  ]
+  let kqBad := kqChecks.filterMap fun (lbl, res, tag, need) =>
+    let got := binWhy res need
+    if got == s!"{tag}/{need}" then none else some s!"{lbl}={got}"
+  let boundLpOk := (validateKernelQuery LocalContext.empty #[.sort (.param `u)] [`u] true).isOk
+  let illTypedCheck := binWhy
+    (safeKernelCheck env LocalContext.empty (.app (.const ``Nat []) (.const ``Nat [])))
+    "Kernel.check rejected expression"
+  let falseDefEq := match safeKernelIsDefEq env LocalContext.empty
+      (.lit (.natVal 0)) (.lit (.natVal 1)) with
+    | .ok false => true | _ => false
+  IO.println s!"VF4_kernel_query_matrix: n={kqChecks.size} boundLp={boundLpOk} falseDefEq={falseDefEq} bad={kqBad}"
+  IO.println s!"  illTypedCheck={illTypedCheck}"
   return #[]
 
+/-- Live `ModuleData.entries` checks for `Meta.instanceExtension` (`ent.val`
+validation and `nativeRoots` seeding via `Lean.reduceBool`) and
+`Meta.defaultInstanceExtension` (both `instanceName` and `className`
+`_kernel_fresh` checks) on a real compiled instance fixture. -/
+def runVF4Inst (ctx : HarnessCtx) : CoreM Unit := do
+  let { tmpDir, sysroot, childPath, leanBin, runnerPath, reqDir, .. } := ctx
+  let vf4Src := tmpDir / "vf4_src"
+  compileFixture leanBin vf4Src "VF4Inst"
+    ("prelude\nimport Init.Prelude\n" ++
+     "class VF4Cls (α : Type) where\n  val : α\n" ++
+     "@[default_instance] instance vf4Inst : VF4Cls Nat where\n  val := 0\n") childPath
+  let instOrig ← IO.FS.readBinFile (vf4Src / "VF4Inst.olean")
+  let instBase := baseAddrOf instOrig
+  let instEnts := arrElemsOf instOrig (rU64 instOrig (rootOffOf instOrig + 40))
+  let mut instExt? : Option (Nat × Nat × Nat) := none
+  let mut defInstExt? : Option (Nat × Nat × Nat) := none
+  for h : idx in [0 : instEnts.size] do
+    let po := instEnts[idx] - instBase
+    let ep := rU64 instOrig (po + 8)
+    if let some en := decodeNameAt instOrig ep then
+      if en == `Lean.Meta.instanceExtension then
+        instExt? := some (idx, ep, rU64 instOrig (po + 16))
+      else if en == `Lean.Meta.defaultInstanceExtension then
+        defInstExt? := some (idx, ep, rU64 instOrig (po + 16))
+  let some (instExtIdx, instExtPtr, instArrPtr) := instExt?
+    | throwError "Lean.Meta.instanceExtension not found in VF4Inst.olean"
+  let some (diExtIdx, diExtPtr, diArrPtr) := defInstExt?
+    | throwError "Lean.Meta.defaultInstanceExtension not found in VF4Inst.olean"
+
+  -- 1. `Meta.instanceExtension`: flip bit 40 (`hasFVar`) on existing `ent.val`
+  -- AND append a second `GlobalScopedEntry.global` whose `ent.val` is an honest
+  -- `Expr.const ``Lean.reduceBool []` (`ModuleData.constants` untouched).
+  let instItems := arrElemsOf instOrig instArrPtr
+  let item0Ptr := instItems[0]!
+  let item0Off := item0Ptr - instBase
+  let instEntOff := rU64 instOrig (item0Off + 8) - instBase
+  let valOff := rU64 instOrig (instEntOff + 16) - instBase
+  let b0 := flipBit instOrig (valOff + 24) 40
+  let (b1, pLean, hLean) := appendNameStr b0 1 1723 "Lean"
+  let (b2, pRB, _) := appendNameStr b1 pLean hLean "reduceBool"
+  let rbData : UInt64 := (Expr.const ``Lean.reduceBool []).data
+  let (b3, rbConstPtr) := appendExprConst b2 pRB rbData
+  let entAligned := align8 b3
+  let newEntPtr := instBase + entAligned.size
+  let rawEnt := instOrig.extract instEntOff (instEntOff + 56)
+  let b4 := wU64 (entAligned ++ rawEnt) (entAligned.size + 16) rbConstPtr
+  let (b5, item1Ptr) := appendCtor b4 0 #[newEntPtr]
+  let (b6, newInstArr) := appendArray b5 #[item0Ptr, item1Ptr]
+  let (b7, newInstPair) := appendProd b6 instExtPtr newInstArr
+  let (b8, newInstEnts) := appendArray b7 (instEnts.set! instExtIdx newInstPair)
+  let instPatched := appendModuleDataRoot b8 (slot4? := some newInstEnts)
+  let binInst := binErrTag (validateOleanBinaryChain `VF4Inst #[instPatched] #[])
+  let instDir := tmpDir / "vf4_inst_entries"
+  IO.FS.createDirAll instDir
+  let instPath := instDir / "VF4Inst.olean"
+  IO.FS.writeBinFile instPath instPatched
+  let (_, okInst, _, tagsInst, _) ← runAuditorCLI leanBin runnerPath childPath sysroot
+    reqDir "vf4_inst_entries" #[("VF4Inst", #[instPath], #[])] #["VF4Inst"] #["VF4Inst"]
+  let whyInstVal ← cliWhy reqDir "vf4_inst_entries"
+    "Meta.instanceExtension entry failed validation: forged Expr.m_data"
+  let whyInstNat ← cliWhy reqDir "vf4_inst_entries"
+    "kernel-native evaluator (Lean.reduceBool / Lean.reduceNat) reachable"
+  IO.println s!"VF4_inst_entries: bin={binInst} ok={okInst}"
+  IO.println s!"  tags={tagsInst}"
+  IO.println s!"  why={whyInstVal}"
+  IO.println s!"  why={whyInstNat}"
+
+  -- 2. `Meta.defaultInstanceExtension`: two entries isolating BOTH sides of
+  -- `hasKernelFreshComponent d.instanceName || ... d.className`.
+  let diItems := arrElemsOf instOrig diArrPtr
+  let di0Off := diItems[0]! - instBase
+  let diClsPtr := rU64 instOrig (di0Off + 8)
+  let diInstPtr := rU64 instOrig (di0Off + 16)
+  let diPrio := rU64 instOrig (di0Off + 24)
+  let (d1, pFreshInst, _) := appendNameStr instOrig 1 1723 "_kernel_fresh_di"
+  let (d2, pFreshCls, _) := appendNameStr d1 1 1723 "_kernel_fresh_cls"
+  let (d3, diItemA) := appendCtor d2 0 #[diClsPtr, pFreshInst, diPrio]
+  let (d4, diItemB) := appendCtor d3 0 #[pFreshCls, diInstPtr, diPrio]
+  let (d5, newDiArr) := appendArray d4 #[diItemA, diItemB]
+  let (d6, newDiPair) := appendProd d5 diExtPtr newDiArr
+  let (d7, newDiEnts) := appendArray d6 (instEnts.set! diExtIdx newDiPair)
+  let diPatched := appendModuleDataRoot d7 (slot4? := some newDiEnts)
+  let binDi := binErrTag (validateOleanBinaryChain `VF4Inst #[diPatched] #[])
+  let diDir := tmpDir / "vf4_definst_fresh"
+  IO.FS.createDirAll diDir
+  let diPath := diDir / "VF4Inst.olean"
+  IO.FS.writeBinFile diPath diPatched
+  let (_, okDi, _, tagsDi, _) ← runAuditorCLI leanBin runnerPath childPath sysroot
+    reqDir "vf4_definst_fresh" #[("VF4Inst", #[diPath], #[])] #["VF4Inst"] #["VF4Inst"]
+  let whyDi ← cliWhy reqDir "vf4_definst_fresh"
+    "Meta.defaultInstanceExtension carries forbidden _kernel_fresh name"
+  IO.println s!"VF4_definst_fresh: bin={binDi} ok={okDi} tags={tagsDi}"
+  IO.println s!"  why={whyDi}"
+
 /-- Positive control: every untampered single-part fixture base (plus the
-`_kernel_fresh` near-miss fixture) passes the full live audit in one request,
-so each negative case fails only because of its tamper. -/
+`_kernel_fresh` near-miss and instance fixtures) passes the full live audit in
+one request, so each negative case fails only because of its tamper. -/
 def runUntamperedBatch (ctx : HarnessCtx) : CoreM Unit := do
   let { tmpDir, sysroot, childPath, leanBin, runnerPath, reqDir, .. } := ctx
   let mods : Array (String × String) := #[("VQ1Alias", "vq1_src"), ("VM2Base", "vm2_src"),
-    ("VM2Twin", "vm2_src"), ("VU3Base", "vu3_src"), ("VF4Near", "vf4_src")]
+    ("VM2Twin", "vm2_src"), ("VU3Base", "vu3_src"), ("VF4Near", "vf4_src"),
+    ("VF4Inst", "vf4_src")]
   let (rc, ok, _, tags, rep) ← runAuditorCLI leanBin runnerPath childPath sysroot reqDir
     "untampered_batch" (mods.map fun (m, d) => (m, #[tmpDir / d / s!"{m}.olean"], #[]))
     (mods.map (·.1)) (mods.map (·.1))
@@ -3426,10 +3584,31 @@ def runVN6Ext (ctx : HarnessCtx) : CoreM (Array Json) := do
     "conflicting exportedAxiomsExt entries for vn6ModPropext"
   IO.println s!"VN6_ext_9b_ir_conflict: ok={okIc} {tagsIc}"
   IO.println s!"  why={whyIc}"
+
+  -- V-N6c5c: Non-module part-0 `exportedAxiomsExt` omission of a single
+  -- non-auxiliary declaration (`vn6UsesPropext` omitted, `vn6A` kept).
+  let nmKept := axItems.filter fun it =>
+    decodeNameAt n6Orig (rU64 n6Orig (it - n6Base + 8)) != some `vn6UsesPropext
+  if nmKept.size + 1 != axItems.size then
+    throwError "expected exactly one vn6UsesPropext entry in VN6Propext.olean"
+  let mut n6Omit := wU64 n6Orig (axArrOff + 8) nmKept.size
+  for h : idx in [0 : nmKept.size] do
+    n6Omit := wU64 n6Omit (axArrOff + 24 + 8 * idx) nmKept[idx]
+  let n6OmitDir := tmpDir / "vn6_nonmod_omit"
+  IO.FS.createDirAll n6OmitDir
+  let n6OmitPath := n6OmitDir / "VN6Propext.olean"
+  IO.FS.writeBinFile n6OmitPath n6Omit
+  let (_, okN6Om, _, tagsN6Om, _) ← runAuditorCLI leanBin runnerPath childPath sysroot
+    reqDir "vn6_nonmod_omit" #[("VN6Propext", #[n6OmitPath], #[])]
+    #["VN6Propext"] #["VN6Propext"]
+  let whyN6Om ← cliWhy reqDir "vn6_nonmod_omit"
+    "part-0 exportedAxiomsExt omits exported declaration vn6UsesPropext"
+  IO.println s!"VN6_ext_9c_nonmod_omit: ok={okN6Om} {tagsN6Om}"
+  IO.println s!"  why={whyN6Om}"
   return #[]
 
 def runVN6Scc (ctx : HarnessCtx) : CoreM Unit := do
-  let { tmpDir, sysroot, childPath, leanBin, runnerPath, reqDir, .. } := ctx
+  let { tmpDir, sysroot, childPath, leanBin, runnerPath, reqDir, env, .. } := ctx
   let vn6Src := tmpDir / "vn6_src"
   -- V-N6c6: Mutual-inductive 2-axiom SCC DFS-root completeness:
   -- untampered `VN6MutScc` exercises Lean's real SCC sentinel as a positive
@@ -3504,6 +3683,105 @@ def runVN6Scc (ctx : HarnessCtx) : CoreM Unit := do
   IO.println s!"VN6_ext_10_scc: hon={okSccHon}/{repSccHon}/{tagsSccHon} splitOk={okSccSp}"
   IO.println s!"  tags={tagsSccSp}"
   IO.println s!"  why={whySccSp}"
+
+  -- Helper to repoint one `exportedAxiomsExt` entry in `VN6MutScc.olean`.
+  let patchOneScc (target : Name) (newAxPtr? : Option Nat) : CoreM ByteArray := do
+    let (buf0, axPtr) := match newAxPtr? with
+      | some p => (sccOrig, p)
+      | none => appendArray sccOrig #[]
+    let mut hit := false
+    let mut b := buf0
+    let mut items := sccItems
+    for h : idx in [0 : sccItems.size] do
+      let io := sccItems[idx] - sccBase
+      let dnPtr := rU64 sccOrig (io + 8)
+      if decodeNameAt sccOrig dnPtr == some target then
+        let (b', newIp) := appendProd b dnPtr axPtr
+        b := b'
+        items := items.set! idx newIp
+        hit := true
+    if !hit then throwError s!"{target} not found in VN6MutScc exportedAxiomsExt"
+    let (b1, tbl) := appendArray b items
+    let (b2, pair) := appendProd b1 sccAxExtPtr tbl
+    let (b3, ents) := appendArray b2 (sccEnts.set! sccAxIdx pair)
+    pure (appendModuleDataRoot b3 (slot4? := some ents))
+
+  -- V-N6c7: `directNonSccAxioms` lower bound inside an SCC (`SccB` keeps full
+  -- `[propext, Quot.sound]` so `hasFullRoot` passes; ONLY `SccB.mkB -> #[]`).
+  let sccDirLbBytes ← patchOneScc `SccB.mkB none
+  let sccDirLbDir := tmpDir / "vn6_scc_direct_lb"
+  IO.FS.createDirAll sccDirLbDir
+  let sccDirLbPath := sccDirLbDir / "VN6MutScc.olean"
+  IO.FS.writeBinFile sccDirLbPath sccDirLbBytes
+  let (_, okDirLb, _, tagsDirLb, _) ← runAuditorCLI leanBin runnerPath childPath sysroot
+    reqDir "vn6_scc_direct_lb" #[("VN6MutScc", #[sccDirLbPath], #[])]
+    #["VN6MutScc"] #["VN6MutScc"]
+  let whyDirLb ← cliWhy reqDir "vn6_scc_direct_lb"
+    "mismatch for SccB.mkB: claimed=#[], expected=#[Quot.sound, propext]"
+  IO.println s!"VN6_ext_11_scc_direct: ok={okDirLb} {tagsDirLb}"
+  IO.println s!"  why={whyDirLb}"
+
+  -- V-N6c8: Non-cycle `stepExpectedFor` exactness on `SccA.ctorIdx`
+  -- (`expectedFor = {Quot.sound, propext}`, `stepExpectedFor = {propext}`):
+  -- under-claim (`#[]`) AND wrong-subset (`[Quot.sound]`) both fail.
+  let sccStepUnderBytes ← patchOneScc `SccA.ctorIdx none
+  let sccStepUnderDir := tmpDir / "vn6_scc_step_under"
+  IO.FS.createDirAll sccStepUnderDir
+  let sccStepUnderPath := sccStepUnderDir / "VN6MutScc.olean"
+  IO.FS.writeBinFile sccStepUnderPath sccStepUnderBytes
+  let (_, okStepU, _, tagsStepU, _) ← runAuditorCLI leanBin runnerPath childPath sysroot
+    reqDir "vn6_scc_step_under" #[("VN6MutScc", #[sccStepUnderPath], #[])]
+    #["VN6MutScc"] #["VN6MutScc"]
+  let whyStepU ← cliWhy reqDir "vn6_scc_step_under"
+    "mismatch for SccA.ctorIdx: claimed=#[]"
+
+  let sccStepWrongBytes ← patchOneScc `SccA.ctorIdx (some quotOnlyAxPtr)
+  let sccStepWrongDir := tmpDir / "vn6_scc_step_wrong"
+  IO.FS.createDirAll sccStepWrongDir
+  let sccStepWrongPath := sccStepWrongDir / "VN6MutScc.olean"
+  IO.FS.writeBinFile sccStepWrongPath sccStepWrongBytes
+  let (_, okStepW, _, tagsStepW, _) ← runAuditorCLI leanBin runnerPath childPath sysroot
+    reqDir "vn6_scc_step_wrong" #[("VN6MutScc", #[sccStepWrongPath], #[])]
+    #["VN6MutScc"] #["VN6MutScc"]
+  let whyStepW ← cliWhy reqDir "vn6_scc_step_wrong"
+    "mismatch for SccA.ctorIdx: claimed=#[Quot.sound]"
+  IO.println s!"VN6_ext_12_scc_step_u: ok={okStepU} {tagsStepU}"
+  IO.println s!"  why={whyStepU}"
+  IO.println s!"VN6_ext_12_scc_step_w: ok={okStepW} {tagsStepW}"
+  IO.println s!"  why={whyStepW}"
+
+  -- V-N6c9: `isLegalCycleKind` gating via direct `checkExportedAxiomsIntegrity`
+  -- (`directNonSccAxioms = {}` so ONLY `isLegalCycleKind` rejects `.thmInfo`
+  -- and safe `.defnInfo`, while permitting `.inductInfo` in the same cycle).
+  let checkCycleKind (dn : Name) (ci : ConstantInfo) : Array Violation :=
+    let md : ModuleData := {
+      isModule := false, imports := #[], constNames := #[dn], constants := #[ci],
+      extraConstNames := #[], entries := #[]
+    }
+    let bm : BinModuleMeta := {
+      part0ConstNames := NameSet.empty.insert dn
+      allPartConstNames := NameSet.empty.insert dn
+      oleanExportedAxioms := #[(true, ({} : Std.HashMap Name (Array Name)).insert dn #[])]
+    }
+    let axMap : Std.HashMap Name NameSet :=
+      ({} : Std.HashMap Name NameSet).insert `cycPeer (NameSet.empty.insert ``propext)
+    let cycSet : Std.HashSet Name := ({} : Std.HashSet Name).insert dn
+    let sccMap : Std.HashMap Name (Array Name) :=
+      ({} : Std.HashMap Name (Array Name)).insert dn #[dn, `cycPeer]
+    checkExportedAxiomsIntegrity env `CycTestMod md bm axMap cycSet {} sccMap
+  let cycThmVs := checkCycleKind `cycThm (.thmInfo {
+    name := `cycThm, levelParams := [], type := .const `cycPeer [], value := .const ``True.intro [] })
+  let cycSafeVs := checkCycleKind `cycSafe (.defnInfo {
+    name := `cycSafe, levelParams := [], type := .const `cycPeer [],
+    value := .const ``True.intro [], hints := .abbrev, safety := .safe })
+  let cycIndVs := checkCycleKind `cycInd (.inductInfo {
+    name := `cycInd, levelParams := [], type := .const `cycPeer [],
+    numParams := 0, numIndices := 0, all := [`cycInd, `cycPeer], ctors := [],
+    numNested := 0, isRec := true, isUnsafe := false, isReflexive := false })
+  let hasMismatch (vs : Array Violation) (dn : Name) : Bool :=
+    vs.size >= 1 && vs.all (·.tag == "forgedExportedAxioms") &&
+    vs.any fun v => (v.detail.splitOn s!"mismatch for {dn}").length > 1
+  IO.println s!"VN6_ext_13_cycle_kind: thmRej={hasMismatch cycThmVs `cycThm} safeDefRej={hasMismatch cycSafeVs `cycSafe} indOk={cycIndVs.isEmpty}"
 
 def runVN6Parity (ctx : HarnessCtx) : CoreM (Array Json) := do
   let { repoDir, sysroot, childPath, leanBin, runnerPath, reqDir, env, .. } := ctx
@@ -3665,6 +3943,7 @@ def runVN6Parity (ctx : HarnessCtx) : CoreM (Array Json) := do
   pyCases := pyCases ++ (← runVM2ConstExpr ctx)
   pyCases := pyCases ++ (← runVU3 ctx)
   pyCases := pyCases ++ (← runVF4 ctx badLam)
+  runVF4Inst ctx
   runUntamperedBatch ctx
   pyCases := pyCases ++ (← runVS5Exports ctx)
   runVS5ExternZero ctx
@@ -3705,16 +3984,14 @@ def runVN6Parity (ctx : HarnessCtx) : CoreM (Array Json) := do
     throwError s!"ln -s parent failed: {lnParOut.stderr}"
   let checkerCases : Array Json := #[
     Json.mkObj [
-      ("label", toJson "vs5_mod_clean"),
-      ("request", mkReq "e2e-vs5-clean" #["VS5ModClean"] #["VS5ModClean"]
-        #[("VS5ModClean", mcOls, mcIrs)]),
-      ("expect_ok", toJson true), ("expect_files", toJson (5 : Nat))
-    ],
-    Json.mkObj [
-      ("label", toJson "natbitwise_constructive"),
-      ("request", mkReq "e2e-natbitwise" #["Anneal.NatBitwise"] #["Anneal.NatBitwise"]
-        #[("Anneal.NatBitwise", #[nbOlean], #[])] false #["Anneal.NatBitwise"]),
-      ("expect_ok", toJson true), ("expect_constructive", toJson true)
+      ("label", toJson "honest_mod_and_constructive"),
+      ("request", mkReq "e2e-honest-batch"
+        #["Anneal.NatBitwise", "VS5ModClean"] #["Anneal.NatBitwise", "VS5ModClean"]
+        #[("Anneal.NatBitwise", #[nbOlean], #[]), ("VS5ModClean", mcOls, mcIrs)]
+        false #["Anneal.NatBitwise", "VS5ModClean"]),
+      ("expect_ok", toJson true),
+      ("expect_files", toJson (6 : Nat)),
+      ("expect_constructive", toJson (2 : Nat))
     ],
     Json.mkObj [
       ("label", toJson "vu3_surr_py_pre"),
@@ -3722,46 +3999,38 @@ def runVN6Parity (ctx : HarnessCtx) : CoreM (Array Json) := do
         #[("VU3Base", #[tmpDir / "vu3_lone_surrogate" / "VU3Base.olean"], #[])]),
       ("expect_ok", toJson false),
       ("want_tags", toJson #["invalidUtf8Literal", "oleanBinaryInvalid"]),
-      ("why", toJson "surrogate 3-byte UTF-8")
+      ("whys", toJson #["surrogate 3-byte UTF-8"])
     ],
     Json.mkObj [
       ("label", toJson "vq1_quot_lean_pre"),
       ("request", mkReq "e2e-vq1-quot" #["VQ1Fake"] #["VQ1Fake"]
         #[("VQ1Fake", #[tmpDir / "vq1_forged_quot" / "VQ1Fake.olean"], #[])]),
       ("expect_ok", toJson false),
-      ("want_tags", toJson #["forgedQuotInfo", "oleanBinaryInvalid"]),
-      ("why", toJson "non-toolchain .quotInfo declaration fakeQuot")
+      ("want_summary", toJson "forgedQuotInfo=1,oleanBinaryInvalid=1"),
+      ("whys", toJson #["non-toolchain .quotInfo declaration fakeQuot"])
     ],
     Json.mkObj [
-      ("label", toJson "vf4_fresh_post"),
-      ("request", mkReq "e2e-vf4-fresh" #["VF4Decl"] #["VF4Decl"]
-        #[("VF4Decl", #[tmpDir / "vf4_src" / "VF4Decl.olean"], #[])]),
+      ("label", toJson "post_import_batch"),
+      ("request", mkReq "e2e-post-batch"
+        #["VF4Decl", "VS5ModClean", "VN6Propext"]
+        #["VF4Decl", "VS5ModClean", "VN6Propext"]
+        #[("VF4Decl", #[tmpDir / "vf4_src" / "VF4Decl.olean"], #[]),
+          ("VS5ModClean", isOls, isIrs),
+          ("VN6Propext", #[tmpDir / "vn6_zeroed_ext" / "VN6Propext.olean"], #[])]),
       ("expect_ok", toJson false),
-      ("want_tags", toJson #["kernelFreshCollision"]),
-      ("why", toJson "declaration name carries forbidden _kernel_fresh component")
-    ],
-    Json.mkObj [
-      ("label", toJson "vs5_irsig_export_post"),
-      ("request", mkReq "e2e-vs5-irsig" #["VS5ModClean"] #["VS5ModClean"]
-        #[("VS5ModClean", isOls, isIrs)]),
-      ("expect_ok", toJson false),
-      ("want_tags", toJson #["compilerOverrideAttribute", "forbiddenExportAttr"]),
-      ("why", toJson "raw binary @[export vs5_forged_irsig_sym] entry is forbidden")
-    ],
-    Json.mkObj [
-      ("label", toJson "vn6_zeroed_post"),
-      ("request", mkReq "e2e-vn6-zero" #["VN6Propext"] #["VN6Propext"]
-        #[("VN6Propext", #[tmpDir / "vn6_zeroed_ext" / "VN6Propext.olean"], #[])]),
-      ("expect_ok", toJson false),
-      ("want_tags", toJson #["forgedExportedAxioms"]),
-      ("why", toJson "mismatch for vn6UsesPropext")
+      ("want_summary", toJson "compilerOverrideAttribute=1,forbiddenExportAttr=1,forgedExportedAxioms=1,kernelFreshCollision=2"),
+      ("whys", toJson #[
+        "declaration name carries forbidden _kernel_fresh component",
+        "raw binary @[export vs5_forged_irsig_sym] entry is forbidden",
+        "mismatch for vn6UsesPropext"
+      ])
     ],
     Json.mkObj [
       ("label", toJson "trusted_name_spoof"),
       ("request", mkReq "e2e-trusted-spoof" #["Trusted.Fake"] #["Trusted.Fake"] #[]),
       ("expect_ok", toJson false),
       ("want_tags", toJson #["moduleProvenanceSpoofed"]),
-      ("why", toJson "cannot supply or name Trusted modules")
+      ("whys", toJson #["cannot supply or name Trusted modules"])
     ],
     Json.mkObj [
       ("label", toJson "symlink_file_spoof"),
@@ -3769,7 +4038,7 @@ def runVN6Parity (ctx : HarnessCtx) : CoreM (Array Json) := do
         #[("VM2Base", #[tmpDir / "vm2_symlink_part" / "VM2Base.olean"], #[])]),
       ("expect_ok", toJson false),
       ("want_tags", toJson (#[] : Array String)),
-      ("why", toJson "symlink")
+      ("whys", toJson #["symlink"])
     ],
     Json.mkObj [
       ("label", toJson "symlink_parent_spoof"),
@@ -3777,7 +4046,7 @@ def runVN6Parity (ctx : HarnessCtx) : CoreM (Array Json) := do
         #[("VM2Base", #[symParent / "VM2Base.olean"], #[])]),
       ("expect_ok", toJson false),
       ("want_tags", toJson #["moduleProvenanceSpoofed"]),
-      ("why", toJson "non-canonical artifact path")
+      ("whys", toJson #["non-canonical artifact path"])
     ]
   ]
   let utf8VecsJson := Json.arr <| utf8BoundaryVectors.map fun v =>
@@ -4042,7 +4311,15 @@ VF4_lctx_username_mlength: forged=true
   map=malformedLocalContext/disagrees with fvarIdToDecl[a]
   slot=invalidUtf8Literal/m_length (2) disagrees with UTF-8 scalar count (1)
 VF4_honest_control: lctx=true check=true isDefEq=true whnf=true
-UNTAMPERED_batch: n=5 rc=0 ok=true replay=true tags=none
+VF4_kernel_query_matrix: n=8 boundLp=true falseDefEq=true bad=#[]
+  illTypedCheck=malformedKernelQuery/Kernel.check rejected expression
+VF4_inst_entries: bin=OK ok=false
+  tags=forgedExprMData=1,nativeDecideReached=1
+  why=Meta.instanceExtension entry failed validation: forged Expr.m_data
+  why=kernel-native evaluator (Lean.reduceBool / Lean.reduceNat) reachable
+VF4_definst_fresh: bin=OK ok=false tags=kernelFreshCollision=2
+  why=Meta.defaultInstanceExtension carries forbidden _kernel_fresh name
+UNTAMPERED_batch: n=6 rc=0 ok=true replay=true tags=none
 VS5_export_attr: ok=false
   tags=compilerOverrideAttribute=1,forbiddenExportAttr=1
   why=@[export vs5_exp_sym] is forbidden
@@ -4117,9 +4394,18 @@ VN6_ext_9_conflict: ok=false forgedExportedAxioms=1
   why=conflicting exportedAxiomsExt entries for vn6ModPropext
 VN6_ext_9b_ir_conflict: ok=false forgedExportedAxioms=1
   why=conflicting exportedAxiomsExt entries for vn6ModPropext
+VN6_ext_9c_nonmod_omit: ok=false forgedExportedAxioms=1
+  why=part-0 exportedAxiomsExt omits exported declaration vn6UsesPropext
 VN6_ext_10_scc: hon=true/true/none splitOk=false
   tags=forgedExportedAxioms=1
   why=has no exportedAxiomsExt member carrying full SCC axioms
+VN6_ext_11_scc_direct: ok=false forgedExportedAxioms=1
+  why=mismatch for SccB.mkB: claimed=#[], expected=#[Quot.sound, propext]
+VN6_ext_12_scc_step_u: ok=false forgedExportedAxioms=1
+  why=mismatch for SccA.ctorIdx: claimed=#[]
+VN6_ext_12_scc_step_w: ok=false forgedExportedAxioms=1
+  why=mismatch for SccA.ctorIdx: claimed=#[Quot.sound]
+VN6_ext_13_cycle_kind: thmRej=true safeDefRej=true indOk=true
 VN6_natbitwise_1: ok=true replay=true tags=none
 VN6_natbitwise_2: free=true prop=true both=true unexp=0
 VN6_natbitwise_3: samples=(true,true,true)
@@ -4181,7 +4467,7 @@ PY_grp_vu3_strings: n=14 rejected=14 bad=[]
   tags=['invalidUtf8Literal', 'oleanBinaryInvalid']
 PY_utf8_grid: n=32 ok=12 err=20
 PY_utf8_grid_equals_lean: True
-PY_checker_e2e: n=10 ok=10 bad=[]
+PY_checker_e2e: n=7 ok=7 bad=[]
 tmp_clean=true
 -/
 #guard_msgs in
