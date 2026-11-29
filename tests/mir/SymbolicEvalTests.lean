@@ -142,7 +142,7 @@ def addBoundedClaim : Claim where
 theorem addBoundedClaim_verified : VerificationResult addBoundedClaim := by
   refine verifyByWPFuelFree addBoundedClaim ?_
   rintro _ ⟨a, b, ha, hb, rfl⟩
-  (repeat' ((conv => whnf); split)); all_goals (conv => whnf)
+  (conv => whnf); repeat' (split <;> (conv => whnf))
   · simp_all; omega
   · rintro _ _ ⟨⟩
     simp; omega
@@ -165,7 +165,7 @@ theorem addBoundedTotalClaim_verified :
   refine verifyTotalMirFuelFree addBoundedTotalClaim ?_
   rintro _ _ ⟨a, b, ha, hb, rfl, rfl⟩
   rw [← wpMirSym_eq_wpMirBounded]
-  (repeat' ((conv => whnf); split)); all_goals (conv => whnf)
+  (conv => whnf); repeat' (split <;> (conv => whnf))
   · simp_all; omega
   · exact ⟨_, _, rfl, ⟨a + b, by omega, by simp; omega⟩, rfl⟩
 
@@ -217,7 +217,7 @@ theorem advanceOffsetSymClaim_verified :
   refine verifyByWPSafeFuelFree advanceOffsetSymClaim ?_
   rintro _ ⟨b, hb, rfl⟩
   dsimp [scalarModulus, scalarPow2] at hb
-  (repeat' ((conv => whnf); split)); all_goals (conv => whnf)
+  (conv => whnf); repeat' (split <;> (conv => whnf))
   · trivial
   · rintro ⟨_, hb', ⟨⟩⟩ _ ⟨⟩
     simp; omega
@@ -368,9 +368,8 @@ theorem clampReqMir_iff_arith (x : Nat) :
     MirBoolPredicateHolds clampReqMir [.scalar { bits := x, sizeBytes := 1 }] ↔
       (x < 20 ∧ x ≠ 15) := by
   rw [mirBoolPredicateHolds_iff_wpMirBoolSym 12 clampReqMir _ (by
-    ((repeat' ((conv => whnf); split)); all_goals (conv => whnf)) <;> trivial)]
-  (repeat' ((conv => lhs; whnf); split)) <;>
-    (conv => lhs; whnf) <;>
+    ((conv => whnf); repeat' (split <;> (conv => whnf))) <;> trivial)]
+  ((conv => lhs; whnf); repeat' (split <;> (conv => lhs; whnf))) <;>
     simp_all <;> omega
 
 /--
@@ -382,13 +381,13 @@ theorem clampOrStepClaim_verified : VerificationResult clampOrStepClaim := by
   rintro _ ⟨⟨x, hx, rfl⟩, h_req⟩
   dsimp [scalarModulus, scalarPow2] at hx
   have hx20 : x < 20 := ((clampReqMir_iff_arith x).1 h_req).1
-  (repeat' ((conv => whnf); split)); all_goals (conv => whnf)
+  (conv => whnf); repeat' (split <;> (conv => whnf))
   · refine ⟨mirBoolPredicateHolds_of_wp_fuelFree clampEnsMir _, ?_⟩
     rintro _ ⟨⟩; simp_all; omega
   · simp_all; omega
   · refine ⟨mirBoolPredicateHolds_of_fuelFree clampEnsMir _ (by
       rw [← wpMirSym_eq_wpMirBounded]
-      (repeat' ((conv => whnf); split)); all_goals (conv => whnf)
+      (conv => whnf); repeat' (split <;> (conv => whnf))
       all_goals first | (rintro _ _ ⟨⟩; rfl) | (simp_all; omega)), ?_⟩
     rintro _ ⟨⟩; simp_all
 
@@ -1313,7 +1312,7 @@ theorem rangeBoundsTraitDispatch_verified :
     VerificationResult rangeBoundsCallerClaim := by
   refine verifyByWPFuelFree rangeBoundsCallerClaim ?_
   rintro _ ⟨start, end_, idx, h_lo, h_hi, rfl⟩
-  (repeat' ((conv => whnf); split)); all_goals (conv => whnf)
+  (conv => whnf); repeat' (split <;> (conv => whnf))
   all_goals simp_all <;> omega
 
 /-! ## 9. Indirect `FnPtr` Calls (`ReifyFnPointer`, `fnPtrToPtr`, `TerminatorKind.call`, `TerminatorKind.tailCall`, `s.memory.fnPtrs`, and UB Refutation) -/
@@ -1556,7 +1555,7 @@ theorem guardedSliceLenSub_verified :
     VerificationResult guardedSliceLenSubClaim := by
   refine verifyByWPFuelFree guardedSliceLenSubClaim ?_
   rintro _ ⟨p, len, mid, h_le, h_len, rfl⟩
-  (repeat' ((conv => whnf); split)); all_goals (conv => whnf)
+  (conv => whnf); repeat' (split <;> (conv => whnf))
   · rintro _ _ _ ⟨⟩
     simp; omega
   · simp_all
@@ -1642,7 +1641,7 @@ theorem guardedPanicCall_verified :
     VerificationResult guardedPanicCallClaim := by
   refine verifyByWPSafeFuelFree guardedPanicCallClaim ?_
   rintro _ ⟨p, len, mid, h_len, h_mid, rfl⟩
-  (repeat' ((conv => whnf); split)); all_goals (conv => whnf)
+  (conv => whnf); repeat' (split <;> (conv => whnf))
   · rintro _ _ _ h_le ⟨⟩
     simp; omega
   · simp_all
@@ -1693,6 +1692,14 @@ def polyIdClaimFor (typeArgs : TypeSubst) : Claim where
       | _ => True)
   post args ret := args = [ret]
 
+private theorem validateLoadedValue_polyId_non_bc
+    {t : RigidTy} {l : TypeLayout} (h_nb : t ≠ .bool) (h_nc : t ≠ .char)
+    (v : Value) :
+    validateLoadedValue ((polyIdClaimFor [(t, l)]).body).layouts
+      ((polyIdClaimFor [(t, l)]).body).localDecls
+      (.move { local_ := 1, projection := [] }) v = true := by
+  cases t <;> first | contradiction | rfl
+
 /--
 Universally quantified polymorphic verification of `polyIdMir` over ALL
 `typeArgs : TypeSubst` with `typeArgs.length = 1` via `verifyPolyMirNoPanicSym`.
@@ -1742,11 +1749,17 @@ theorem polyId_all_typeArgs_verified :
               { frame := { blockIdx := 0, stmtIdx := 1,
                            locals := [.init v, .uninit] }
                 memory := s0.memory } := by
-          cases t <;> first | contradiction | (
-            (conv => lhs; whnf)
-            (conv in evalRvalue _ _ _ _ _ => delta evalRvalue evalUseRvalue; dsimp only [])
-            rw [h_op]
-            rfl)
+          have h_ac : s0.memory.activeCallee.getD body_t = body_t := rfl
+          have h_opi :
+              Operand.instantiate polyIdMir.layouts [(t, l)]
+                (.move { local_ := 1, projection := [] }) =
+              .move { local_ := 1, projection := [] } := rfl
+          (conv => lhs; whnf)
+          (conv in evalRvalue _ _ _ _ _ => delta evalRvalue evalUseRvalue; dsimp only [])
+          rw [h_op]
+          dsimp only
+          rw [h_ac, h_opi, validateLoadedValue_polyId_non_bc (l := l) h_nb h_nc v]
+          rfl
         have h_s2 :
             stepMirFn (polyIdClaimFor [(t, l)]).body
               { frame := { blockIdx := 0, stmtIdx := 1,
@@ -2412,6 +2425,14 @@ def pinnedWithSpecCalleesClaim : Claim where
   post args ret :=
     MirBoolPredicateHoldsWithCallees companionWithCallEnsMir [incU8CallbackMir] (args ++ [ret])
 
+-- The `by rfl` the two `*WithSpecCalleesAuto` combinators default to, run
+-- once on their only fixture and shared by both certificates below.
+private theorem pinnedWithSpecCallees_check :
+    checkMirAutoPinnedSpecWithSpecCallees 16 16 pinnedWithSpecCalleesSubjectMir
+      [incU8CallbackMir] [incU8CallbackMir]
+      (.some companionPinnedReqMir) (.some companionWithCallEnsMir) = true := by
+  rfl
+
 /--
 Kernel-checked verification of `pinnedWithSpecCalleesClaim` where both the
 subject body and its `ensures` companion predicate invoke a linked callee in
@@ -2424,6 +2445,7 @@ theorem pinnedWithSpecCallees_verified :
     [incU8CallbackMir]
     (.some companionPinnedReqMir)
     (.some companionWithCallEnsMir)
+    (h_check := pinnedWithSpecCallees_check)
 
 def pinnedWithSpecCalleesTotalClaim : TotalClaim where
   body := pinnedWithSpecCalleesSubjectMir
@@ -2446,6 +2468,7 @@ theorem pinnedWithSpecCalleesTotal_verified :
     [incU8CallbackMir]
     (.some companionPinnedReqMir)
     (.some companionWithCallEnsMir)
+    (h_check := pinnedWithSpecCallees_check)
 
 /-!
 ## 7. Scalar-Represented Fieldless Enum Return Classification (`DIFF-E`)
@@ -2746,6 +2769,21 @@ def ubTransmuteInvalidEnumTagB7C29Body : CapturedMir :=
     layouts := ubTransmuteInvalidEnumTagB7C29Layouts
     allocations := [] }
 
+/-- Both `by rfl` confirmations below (the tactic generated
+`MiriOracleConfirm` modules use), proved in one declaration so that the second
+run of the same 64-step body reuses the first one's reductions. -/
+private theorem confirm_tag_and_probe_ub_transmute_invalid_enum_tag__b7_c29 :
+    evalMirDiffTagBounded 64 ubTransmuteInvalidEnumTagB7C29Body
+        (initMachineStateWithMemory
+          ubTransmuteInvalidEnumTagB7C29Body [] emptyMemory) =
+      MirDiffTag.normalScalar 1 1 ∧
+    probeMirDiffExecBounded 64 ubTransmuteInvalidEnumTagB7C29Body
+        (.running
+          (initMachineStateWithMemory
+            ubTransmuteInvalidEnumTagB7C29Body [] emptyMemory)) =
+      (MirDiffTag.normalScalar 1 1, "none") :=
+  ⟨by rfl, by rfl⟩
+
 /--
 Kernel-checked `by rfl` confirmation that `evalMirDiffTagBounded` classifies
 `ub_transmute_invalid_enum_tag__b7_c29` (`ColorTag::Green`) as
@@ -2756,7 +2794,7 @@ theorem confirm_tag_ub_transmute_invalid_enum_tag__b7_c29 :
       (initMachineStateWithMemory
         ubTransmuteInvalidEnumTagB7C29Body [] emptyMemory) =
       MirDiffTag.normalScalar 1 1 :=
-  rfl
+  confirm_tag_and_probe_ub_transmute_invalid_enum_tag__b7_c29.1
 
 /--
 Kernel-checked `by rfl` confirmation that `probeMirDiffExecBounded` reports
@@ -2769,7 +2807,7 @@ theorem confirm_probe_ub_transmute_invalid_enum_tag__b7_c29 :
         (initMachineStateWithMemory
           ubTransmuteInvalidEnumTagB7C29Body [] emptyMemory)) =
       (MirDiffTag.normalScalar 1 1, "none") :=
-  rfl
+  confirm_tag_and_probe_ub_transmute_invalid_enum_tag__b7_c29.2
 
 /--
 Variant of `ColorTag` transmute that feeds out-of-range byte `3_u8` (`validRange`
@@ -2807,7 +2845,7 @@ theorem confirm_ub_transmute_invalid_enum_tag_out_of_range :
         (initMachineStateWithMemory
           ubTransmuteInvalidEnumTagOutOfRangeBody [] emptyMemory)) =
       (MirDiffTag.ub, "src/lib.rs:5006:32: 5006:46") :=
-  ⟨rfl, rfl⟩
+  ⟨by rfl, by rfl⟩
 
 /--
 Adversarial edge-case bodies for scalar-represented enum return classification:
@@ -3000,7 +3038,7 @@ theorem scalar_enum_return_edge_cases_confirmed :
       (initMachineStateWithMemory
         nicheOptionBoolNoneBody [] emptyMemory) =
       (MirDiffTag.normalOther, "none") :=
-  ⟨rfl, rfl, rfl, rfl, rfl⟩
+  ⟨by rfl, by rfl, by rfl, by rfl, by rfl⟩
 
 /--
 Kernel-checked `TotalVerificationResult` certification for
@@ -3020,6 +3058,7 @@ theorem confirm_total_claim_ub_transmute_invalid_enum_tag__b7_c29 :
                 .some (1, 1) } :=
   verifyTotalMirDiffScalarPointBounded
     ubTransmuteInvalidEnumTagB7C29Body 64 [] emptyMemory 1 1
+    confirm_tag_ub_transmute_invalid_enum_tag__b7_c29
 
 /--
 `rustc`-captured layout for `#[repr(u8)] pub enum SingleFive { Only = 5 }`:
@@ -3334,7 +3373,7 @@ theorem scalar_enum_return_b1_hardening_confirmed :
       (initMachineStateWithMemory
         outOfWidthRangeScalarEnumBody [] emptyMemory) =
       (MirDiffTag.normalOther, "none") :=
-  ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  ⟨by rfl, by rfl, by rfl, by rfl, by rfl, by rfl, by rfl, by rfl, by rfl⟩
 
 /-! ## 13. Safe Panics Across Uninterpreted External Calls (`verifyModularSafePanicMirBounded`) -/
 
@@ -3372,6 +3411,25 @@ def fmtPanicMir : CapturedMir :=
             .continue_)
         isCleanup := false } ]
 
+-- Six closed checks on `fmtPanicMir` share a single kernel evaluation.
+private theorem fmtPanic_closedChecks :
+    evalMirDiffTagBounded 16 fmtPanicMir
+        (initMachineStateWithMemory fmtPanicMir [] emptyMemory) =
+      .externalCall "core::fmt::Arguments::<'a>::from_str" ∧
+    reachesPanicBounded 16 fmtPanicMir
+        (initMachineStateWithMemory fmtPanicMir [] emptyMemory) = false ∧
+    reachesModularSafePanicBounded 16 fmtPanicMir
+        (initMachineStateWithMemory fmtPanicMir [] emptyMemory) = true ∧
+    reachesPanicAcrossCallsBounded (fun req => .returned .unit req.memory) 16
+        fmtPanicMir (initMachineStateWithMemory fmtPanicMir [] emptyMemory) =
+      true ∧
+    reachesPanicAcrossCallsBounded (fun req => .panicked req.memory) 16
+        fmtPanicMir (initMachineStateWithMemory fmtPanicMir [] emptyMemory) =
+      true ∧
+    reachesPanicAcrossCallsBounded (fun _ => .aborted) 16 fmtPanicMir
+        (initMachineStateWithMemory fmtPanicMir [] emptyMemory) = false := by
+  decide +kernel
+
 /--
 The pure differential classifier stops at the external call, so a
 `known_anneal_bug_ratchet` for `fmtPanicMir` must also check
@@ -3385,7 +3443,8 @@ theorem fmtPanic_classifier_stops_at_external_call :
         (initMachineStateWithMemory fmtPanicMir [] emptyMemory) = false ∧
     reachesModularSafePanicBounded 16 fmtPanicMir
         (initMachineStateWithMemory fmtPanicMir [] emptyMemory) = true :=
-  ⟨rfl, rfl, rfl⟩
+  ⟨fmtPanic_closedChecks.1, fmtPanic_closedChecks.2.1,
+    fmtPanic_closedChecks.2.2.1⟩
 
 /--
 Modular safe-panic certificate for `fmtPanicMir`, stated as generated `Verify`
@@ -3409,6 +3468,43 @@ theorem fmtPanic_modular_safe_panic_verified :
          pre := fun args mem => args = [] ∧ mem = emptyMemory
          post := fun _ _ _ _ => True } : TotalClaim).holds :=
   verifyModularSafePanicMirBounded fmtPanicMir [] 16 [] emptyMemory
+    -- `h_modular` is spelled out with the `.tau` / `.obs` / `.call` rewrites
+    -- tried before the `.ret` leaves: the default tactic tries `.ret .panic`
+    -- first and re-evaluates the rest of the run on every step it fails. The
+    -- call-free and linked-callee certificates below keep the default.
+    (by
+      intro answers h_init
+      repeat' (
+        try (conv =>
+          lhs; arg 4; whnf
+          try (arg 1; dsimp only [advanceStmt, pushCalleeFrame, resumeExternalCall,
+            resumeExternalDivergingCall, restoreCallFrame,
+            initMachineStateWithMemoryAndCallees, initMachineStateWithMemory,
+            initMachineState, emptyMemory]))
+        rw [reachesModularSafePanicExecBounded_succ]
+        (conv => lhs; arg 4; whnf)
+        first
+        | rw [reachesModularSafePanicExecStep_tau]
+        | rw [reachesModularSafePanicExecStep_obs]
+        | (rw [reachesModularSafePanicExecStep_call]; apply modular_call_branches_true)
+        | exact reachesModularSafePanicExecStep_ret_panic _ _ _
+        | exact reachesModularSafePanicExecStep_ret_abort _ _ _
+        | ((conv =>
+              lhs; arg 4
+              simp (config := { decide := false }) only [
+                evalOperandsWithBodyCast_cons, evalOperandsWithBodyCast_nil,
+                evalOperandWithBodyCast_constant, evalOperandWithBodyCast_copy,
+                evalOperandWithBodyCast_move_nil,
+                evalOperands_cons_eq, evalOperand_move_nil_eq, evalOperand_copy_nil_eq])
+           (conv in valueContainsUninit _ => arg 1; whnf)
+           (conv => lhs; arg 4; simp (config := { decide := false }) only [h_init]; whnf)
+           first
+           | rw [reachesModularSafePanicExecStep_tau]
+           | rw [reachesModularSafePanicExecStep_obs]
+           | (rw [reachesModularSafePanicExecStep_call]; apply modular_call_branches_true)
+           | exact reachesModularSafePanicExecStep_ret_panic _ _ _
+           | exact reachesModularSafePanicExecStep_ret_abort _ _ _)))
+    fmtPanic_closedChecks.2.2.2.1
 
 /--
 Execution of `fmtPanicMir` panics whether the uninterpreted callee returns
@@ -3429,11 +3525,10 @@ theorem fmtPanic_total_refuted_along_returned_and_panicked :
          post := fun _ _ _ _ => True } : TotalClaim).holds ∧
     reachesPanicAcrossCallsBounded (fun _ => .aborted) 16 fmtPanicMir
         (initMachineStateWithMemory fmtPanicMir [] emptyMemory) = false :=
-  ⟨rfl,
-   rfl,
-   refuteTotalClaimByBoundedPanicAcrossCalls _ 16 [] emptyMemory ⟨rfl, rfl⟩
-     (fun req => .panicked req.memory),
-   rfl⟩
+  ⟨fmtPanic_closedChecks.2.2.2.1, fmtPanic_closedChecks.2.2.2.2.1,
+    refuteTotalClaimByBoundedPanicAcrossCalls _ 16 [] emptyMemory ⟨rfl, rfl⟩
+      (fun req => .panicked req.memory) fmtPanic_closedChecks.2.2.2.2.1,
+    fmtPanic_closedChecks.2.2.2.2.2⟩
 
 /--
 Panics without any external call (`255 + 4` overflows `u8`): the modular
@@ -3497,20 +3592,8 @@ def extCallThenLinkedPanicMir : CapturedMir :=
         terminator := mkTerm .return_
         isCleanup := false } ]
 
-/-- Modular safe-panic certificate with a linked `callees` table. -/
-theorem extCallThenLinkedPanic_modular_safe_panic_verified :
-    ModularVerificationResult
-      { body := extCallThenLinkedPanicMir
-        envAssumed := framePreservingCallContract.holdsOn
-        pre := fun a m => a = [] ∧ m = emptyMemory
-        post := fun _ _ _ _ => False
-        callees := [panickingHelperMir] } ∧
-    ¬ ({ body := extCallThenLinkedPanicMir
-         pre := fun a m => a = [] ∧ m = emptyMemory
-         post := fun _ _ _ _ => True
-         callees := [panickingHelperMir] } : TotalClaim).holds :=
-  verifyModularSafePanicMirBounded extCallThenLinkedPanicMir
-    [panickingHelperMir] 24 [] emptyMemory
+-- Theorem `extCallThenLinkedPanic_modular_safe_panic_verified` follows
+-- `s13_linkedAndReturns_checks` below.
 
 /--
 Calls the unlinked `sym_test::external_get` into `_0` and returns it: an
@@ -3533,6 +3616,77 @@ def extCallReturnsMir : CapturedMir :=
         terminator := mkTerm .return_
         isCleanup := false } ]
 
+-- Share one kernel evaluation across `extCallThenLinkedPanic` and
+-- `extCallReturns`.
+private theorem s13_linkedAndReturns_checks :
+    reachesPanicAcrossCallsBounded (fun req => .returned .unit req.memory) 24
+        extCallThenLinkedPanicMir
+        (initMachineStateWithMemoryAndCallees extCallThenLinkedPanicMir []
+          emptyMemory [panickingHelperMir]) = true ∧
+    reachesModularSafePanicExecBounded 8 extCallReturnsMir
+        MirCallAnswerStream.unitEmpty
+        (.running
+          (initMachineStateWithMemory extCallReturnsMir [] emptyMemory)) =
+      false ∧
+    reachesPanicAcrossCallsBounded (fun req => .returned .unit req.memory) 8
+        extCallReturnsMir
+        (initMachineStateWithMemory extCallReturnsMir [] emptyMemory) =
+      false ∧
+    reachesPanicAcrossCallsBounded (fun req => .panicked req.memory) 8
+        extCallReturnsMir
+        (initMachineStateWithMemory extCallReturnsMir [] emptyMemory) =
+      true := by
+  decide +kernel
+
+/-- Modular safe-panic certificate with a linked `callees` table. -/
+theorem extCallThenLinkedPanic_modular_safe_panic_verified :
+    ModularVerificationResult
+      { body := extCallThenLinkedPanicMir
+        envAssumed := framePreservingCallContract.holdsOn
+        pre := fun a m => a = [] ∧ m = emptyMemory
+        post := fun _ _ _ _ => False
+        callees := [panickingHelperMir] } ∧
+    ¬ ({ body := extCallThenLinkedPanicMir
+         pre := fun a m => a = [] ∧ m = emptyMemory
+         post := fun _ _ _ _ => True
+         callees := [panickingHelperMir] } : TotalClaim).holds :=
+  verifyModularSafePanicMirBounded extCallThenLinkedPanicMir
+    [panickingHelperMir] 24 [] emptyMemory
+    -- Same explicit `h_modular` as `fmtPanic_modular_safe_panic_verified`.
+    (by
+      intro answers h_init
+      repeat' (
+        try (conv =>
+          lhs; arg 4; whnf
+          try (arg 1; dsimp only [advanceStmt, pushCalleeFrame, resumeExternalCall,
+            resumeExternalDivergingCall, restoreCallFrame,
+            initMachineStateWithMemoryAndCallees, initMachineStateWithMemory,
+            initMachineState, emptyMemory]))
+        rw [reachesModularSafePanicExecBounded_succ]
+        (conv => lhs; arg 4; whnf)
+        first
+        | rw [reachesModularSafePanicExecStep_tau]
+        | rw [reachesModularSafePanicExecStep_obs]
+        | (rw [reachesModularSafePanicExecStep_call]; apply modular_call_branches_true)
+        | exact reachesModularSafePanicExecStep_ret_panic _ _ _
+        | exact reachesModularSafePanicExecStep_ret_abort _ _ _
+        | ((conv =>
+              lhs; arg 4
+              simp (config := { decide := false }) only [
+                evalOperandsWithBodyCast_cons, evalOperandsWithBodyCast_nil,
+                evalOperandWithBodyCast_constant, evalOperandWithBodyCast_copy,
+                evalOperandWithBodyCast_move_nil,
+                evalOperands_cons_eq, evalOperand_move_nil_eq, evalOperand_copy_nil_eq])
+           (conv in valueContainsUninit _ => arg 1; whnf)
+           (conv => lhs; arg 4; simp (config := { decide := false }) only [h_init]; whnf)
+           first
+           | rw [reachesModularSafePanicExecStep_tau]
+           | rw [reachesModularSafePanicExecStep_obs]
+           | (rw [reachesModularSafePanicExecStep_call]; apply modular_call_branches_true)
+           | exact reachesModularSafePanicExecStep_ret_panic _ _ _
+           | exact reachesModularSafePanicExecStep_ret_abort _ _ _)))
+    s13_linkedAndReturns_checks.1
+
 /--
 The modular checker rejects `extCallReturnsMir`, and returning from the external
 call yields no panic witness. An unwinding callee still refutes the
@@ -3554,17 +3708,11 @@ theorem extCallReturns_modular_safe_panic_rejected :
     ¬ ({ body := extCallReturnsMir
          pre := fun args mem => args = [] ∧ mem = emptyMemory
          post := fun _ _ _ _ => True } : TotalClaim).holds := by
-  refine ⟨fun h_all => ?_, rfl,
+  refine ⟨fun h_all => ?_, s13_linkedAndReturns_checks.2.2.1,
     refuteTotalClaimByBoundedPanicAcrossCalls _ 8 [] emptyMemory ⟨rfl, rfl⟩
-      (fun req => .panicked req.memory)⟩
+      (fun req => .panicked req.memory) s13_linkedAndReturns_checks.2.2.2⟩
   have h_true := h_all MirCallAnswerStream.unitEmpty
-  have h_false :
-      reachesModularSafePanicExecBounded 8 extCallReturnsMir
-        MirCallAnswerStream.unitEmpty
-        (.running
-          (initMachineStateWithMemory extCallReturnsMir [] emptyMemory)) =
-          false := rfl
-  rw [h_false] at h_true
+  rw [s13_linkedAndReturns_checks.2.1] at h_true
   nomatch h_true
 
 /--
@@ -3598,7 +3746,7 @@ theorem abortOnly_modular_safe_panic_rejected :
       false ∧
     reachesModularSafePanicBounded 8 abortOnlyMir
         (initMachineStateWithMemory abortOnlyMir [] emptyMemory) = false :=
-  ⟨fun _ => rfl, rfl, rfl⟩
+  ⟨fun _ => by rfl, by rfl, by rfl⟩
 
 /--
 Calls the unlinked `sym_test::external_flag` into `_1` and branches on it,
@@ -3638,16 +3786,8 @@ def extCallBranchesMir : CapturedMir :=
         terminator := mkTerm .return_
         isCleanup := false } ]
 
-theorem extCallBranches_modular_safe_panic_rejected :
-    reachesModularSafePanicExecBounded 16 extCallBranchesMir
-        (fun _ => (.scalar { bits := 1, sizeBytes := 1 }, emptyMemory))
-        (.running
-          (initMachineStateWithMemory extCallBranchesMir [] emptyMemory)) =
-      false ∧
-    reachesModularSafePanicBounded 16 extCallBranchesMir
-        (initMachineStateWithMemory extCallBranchesMir [] emptyMemory) =
-      false :=
-  ⟨rfl, rfl⟩
+-- Theorem `extCallBranches_modular_safe_panic_rejected` follows
+-- `s13_tailClosedChecks` below.
 
 /--
 Reaches `unreachable` (undefined behavior) after the external call returns:
@@ -3669,15 +3809,8 @@ def extCallThenUbMir : CapturedMir :=
         terminator := mkTerm .unreachable
         isCleanup := false } ]
 
-theorem extCallThenUb_modular_safe_panic_rejected :
-    reachesModularSafePanicBounded 8 extCallThenUbMir
-        (initMachineStateWithMemory extCallThenUbMir [] emptyMemory) =
-      false ∧
-    reachesPanicAcrossCallsBounded (fun req => .returned .unit req.memory) 8
-        extCallThenUbMir
-        (initMachineStateWithMemory extCallThenUbMir [] emptyMemory) =
-      false :=
-  ⟨rfl, rfl⟩
+-- Theorem `extCallThenUb_modular_safe_panic_rejected` follows
+-- `s13_tailClosedChecks` below.
 
 /--
 Calls the linked callee `sym_test::fmt_panic`, which itself performs an external
@@ -3701,20 +3834,6 @@ def callerOfFmtPanicMir : CapturedMir :=
         terminator := mkTerm .return_
         isCleanup := false } ]
 
-theorem callerOfFmtPanic_modular_safe_panic_verified :
-    ModularVerificationResult
-      { body := callerOfFmtPanicMir
-        envAssumed := framePreservingCallContract.holdsOn
-        pre := fun a m => a = [] ∧ m = emptyMemory
-        post := fun _ _ _ _ => False
-        callees := [fmtPanicMir] } ∧
-    ¬ ({ body := callerOfFmtPanicMir
-         pre := fun a m => a = [] ∧ m = emptyMemory
-         post := fun _ _ _ _ => True
-         callees := [fmtPanicMir] } : TotalClaim).holds :=
-  verifyModularSafePanicMirBounded callerOfFmtPanicMir
-    [fmtPanicMir] 24 [] emptyMemory
-
 /--
 Calls an unlinked diverging function (`target = .none` that is not a built-in
 panic or abort entrypoint): `framePreservingCallContract` permits `.returned`,
@@ -3734,6 +3853,73 @@ def divergingExtCallMir : CapturedMir :=
             .continue_)
         isCleanup := false } ]
 
+-- Share one kernel evaluation across `extCallBranches`, `extCallThenUb`,
+-- `callerOfFmtPanic`, and `divergingExtCall`.
+private theorem s13_tailClosedChecks :
+    (reachesModularSafePanicExecBounded 16 extCallBranchesMir
+        (fun _ => (.scalar { bits := 1, sizeBytes := 1 }, emptyMemory))
+        (.running
+          (initMachineStateWithMemory extCallBranchesMir [] emptyMemory)) =
+      false ∧
+    reachesModularSafePanicBounded 16 extCallBranchesMir
+        (initMachineStateWithMemory extCallBranchesMir [] emptyMemory) =
+      false) ∧
+    (reachesModularSafePanicBounded 8 extCallThenUbMir
+        (initMachineStateWithMemory extCallThenUbMir [] emptyMemory) =
+      false ∧
+    reachesPanicAcrossCallsBounded (fun req => .returned .unit req.memory) 8
+        extCallThenUbMir
+        (initMachineStateWithMemory extCallThenUbMir [] emptyMemory) =
+      false) ∧
+    reachesPanicAcrossCallsBounded (fun req => .returned .unit req.memory) 24
+        callerOfFmtPanicMir
+        (initMachineStateWithMemoryAndCallees callerOfFmtPanicMir []
+          emptyMemory [fmtPanicMir]) = true ∧
+    (reachesModularSafePanicBounded 8 divergingExtCallMir
+        (initMachineStateWithMemory divergingExtCallMir [] emptyMemory) =
+      false ∧
+    reachesPanicAcrossCallsBounded (fun req => .returned .unit req.memory) 8
+        divergingExtCallMir
+        (initMachineStateWithMemory divergingExtCallMir [] emptyMemory) =
+      false) := by
+  decide +kernel
+
+theorem extCallBranches_modular_safe_panic_rejected :
+    reachesModularSafePanicExecBounded 16 extCallBranchesMir
+        (fun _ => (.scalar { bits := 1, sizeBytes := 1 }, emptyMemory))
+        (.running
+          (initMachineStateWithMemory extCallBranchesMir [] emptyMemory)) =
+      false ∧
+    reachesModularSafePanicBounded 16 extCallBranchesMir
+        (initMachineStateWithMemory extCallBranchesMir [] emptyMemory) =
+      false :=
+  s13_tailClosedChecks.1
+
+theorem extCallThenUb_modular_safe_panic_rejected :
+    reachesModularSafePanicBounded 8 extCallThenUbMir
+        (initMachineStateWithMemory extCallThenUbMir [] emptyMemory) =
+      false ∧
+    reachesPanicAcrossCallsBounded (fun req => .returned .unit req.memory) 8
+        extCallThenUbMir
+        (initMachineStateWithMemory extCallThenUbMir [] emptyMemory) =
+      false :=
+  s13_tailClosedChecks.2.1
+
+theorem callerOfFmtPanic_modular_safe_panic_verified :
+    ModularVerificationResult
+      { body := callerOfFmtPanicMir
+        envAssumed := framePreservingCallContract.holdsOn
+        pre := fun a m => a = [] ∧ m = emptyMemory
+        post := fun _ _ _ _ => False
+        callees := [fmtPanicMir] } ∧
+    ¬ ({ body := callerOfFmtPanicMir
+         pre := fun a m => a = [] ∧ m = emptyMemory
+         post := fun _ _ _ _ => True
+         callees := [fmtPanicMir] } : TotalClaim).holds :=
+  verifyModularSafePanicMirBounded callerOfFmtPanicMir
+    [fmtPanicMir] 24 [] emptyMemory
+    (h_panic := s13_tailClosedChecks.2.2.1)
+
 theorem divergingExtCall_modular_safe_panic_rejected :
     reachesModularSafePanicBounded 8 divergingExtCallMir
         (initMachineStateWithMemory divergingExtCallMir [] emptyMemory) =
@@ -3742,7 +3928,7 @@ theorem divergingExtCall_modular_safe_panic_rejected :
         divergingExtCallMir
         (initMachineStateWithMemory divergingExtCallMir [] emptyMemory) =
       false :=
-  ⟨rfl, rfl⟩
+  s13_tailClosedChecks.2.2.2
 
 /-! ## 14. `V2026_06_01` Closure-Captured Dereference Auto-Discharge & Soundness Canaries -/
 
@@ -3912,8 +4098,16 @@ private def mkV26ClosureEnsU32
       , mkDecl .mut u32Ty1, mkDecl .mut refU32Ty2 ]
     basicBlocks :=
       [ { statements :=
-            (List.range 26 |>.map (fun i => mkStmt (.storageLive (i + 3)))) ++
-            [ mkStmt (.assign ⟨5, []⟩ (.ref .shared ⟨2, []⟩))
+            [ mkStmt (.storageLive 3), mkStmt (.storageLive 4), mkStmt (.storageLive 5)
+            , mkStmt (.storageLive 6), mkStmt (.storageLive 7), mkStmt (.storageLive 8)
+            , mkStmt (.storageLive 9), mkStmt (.storageLive 10), mkStmt (.storageLive 11)
+            , mkStmt (.storageLive 12), mkStmt (.storageLive 13), mkStmt (.storageLive 14)
+            , mkStmt (.storageLive 15), mkStmt (.storageLive 16), mkStmt (.storageLive 17)
+            , mkStmt (.storageLive 18), mkStmt (.storageLive 19), mkStmt (.storageLive 20)
+            , mkStmt (.storageLive 21), mkStmt (.storageLive 22), mkStmt (.storageLive 23)
+            , mkStmt (.storageLive 24), mkStmt (.storageLive 25), mkStmt (.storageLive 26)
+            , mkStmt (.storageLive 27), mkStmt (.storageLive 28)
+            , mkStmt (.assign ⟨5, []⟩ (.ref .shared ⟨2, []⟩))
             , mkStmt (.assign ⟨4, []⟩ (.aggregate .tuple [.move ⟨5, []⟩]))
             , mkStmt (.assign ⟨12, []⟩ (.use (.move ⟨4, []⟩)))
             , mkStmt (.assign ⟨13, []⟩ (.use (.copy ⟨12, [.field 0 refU32Ty2]⟩)))
@@ -3970,6 +4164,202 @@ private def mkV26AddConstU32Mir (defPath : String) (delta : Nat) : CapturedMir :
     layouts := v26SubjectLayouts
     allocations := [] }
 
+private theorem optArgsTyped_of_typed {b : Bool} {body : CapturedMir} {args : List Value}
+    (h : ArgsTypedForSubject body args) : OptArgsTypedForSubject b body args := by
+  cases b with
+  | false => exact h
+  | true => exact True.intro
+
+private def scalarIntBeq (a b : ScalarInt) : Bool :=
+  Bool.and (Nat.beq a.bits b.bits) (Nat.beq a.sizeBytes b.sizeBytes)
+
+private theorem scalarInt_eq_of_beq {a b : ScalarInt}
+    (h : scalarIntBeq a b = true) : a = b := by
+  cases a with | mk ab asz =>
+  cases b with | mk bb bsz =>
+  dsimp only [scalarIntBeq] at h
+  cases hb : Nat.beq ab bb with
+  | false => rw [hb] at h; nomatch h
+  | true =>
+    rw [hb] at h
+    dsimp only [Bool.and] at h
+    rw [Nat.eq_of_beq_eq_true hb, Nat.eq_of_beq_eq_true h]
+
+private def optScalarBeq : Option ScalarInt → ScalarInt → Bool
+  | .some a, b => scalarIntBeq a b
+  | .none, _ => false
+
+private theorem optScalar_eq_of_beq {o : Option ScalarInt} {b : ScalarInt}
+    (h : optScalarBeq o b = true) : o = .some b := by
+  cases o with
+  | none => nomatch h
+  | some a => exact congrArg Option.some (scalarInt_eq_of_beq h)
+
+private def listScalar1Beq : List ScalarInt → ScalarInt → Bool
+  | [a], b => scalarIntBeq a b
+  | _, _ => false
+
+private theorem listScalar1_eq_of_beq {xs : List ScalarInt} {b : ScalarInt}
+    (h : listScalar1Beq xs b = true) : xs = [b] := by
+  cases xs with
+  | nil => nomatch h
+  | cons a rest =>
+    cases rest with
+    | nil => exact congrArg (· :: []) (scalarInt_eq_of_beq h)
+    | cons _ _ => nomatch h
+
+private def listScalar2Beq : List ScalarInt → ScalarInt → ScalarInt → Bool
+  | [a1, a2], b1, b2 => Bool.and (scalarIntBeq a1 b1) (scalarIntBeq a2 b2)
+  | _, _, _ => false
+
+private theorem listScalar2_eq_of_beq {xs : List ScalarInt} {b1 b2 : ScalarInt}
+    (h : listScalar2Beq xs b1 b2 = true) : xs = [b1, b2] := by
+  cases xs with
+  | nil => nomatch h
+  | cons a1 rest =>
+    cases rest with
+    | nil => nomatch h
+    | cons a2 rest2 =>
+      cases rest2 with
+      | nil =>
+        dsimp only [listScalar2Beq] at h
+        cases h1 : scalarIntBeq a1 b1 with
+        | false => rw [h1] at h; nomatch h
+        | true =>
+          rw [h1] at h
+          dsimp only [Bool.and] at h
+          rw [scalarInt_eq_of_beq h1, scalarInt_eq_of_beq h]
+      | cons _ _ => nomatch h
+
+-- Plain step-loop mirrors of `checkMirBoolExecBounded` and
+-- `checkMirRustPinnedSpecOptWithCallees` without periodic spine-normalization
+-- passes, proved equal via `stepMirStatePeriodic_eq` for closed kernel checks.
+-- `v26ModularAndCanary_checks` deliberately keeps the real
+-- `checkMirAutoModularPinnedSpec`, so the periodic normalizers still run on a
+-- closure-deref `ensures` body (`v26ReadAndOffsetEnsMir`) in this section.
+private def checkMirBoolExecPlain : Nat → CapturedMir → MirExecState → Bool
+  | 0, _, _ => false
+  | fuel' + 1, body, st =>
+    match stepMirState body st with
+    | .ret (.normal (.scalar { bits := 1, sizeBytes := 1 }, _)) => true
+    | .ret (.normal _) => false
+    | .ret .panic => true
+    | .ret .abort => true
+    | .tau st' => checkMirBoolExecPlain fuel' body st'
+    | .vis (.inl _) _ => false
+    | .vis (.inr (.inl _)) k => checkMirBoolExecPlain fuel' body (k PUnit.unit)
+    | .vis (.inr (.inr _)) _ => false
+
+private theorem checkMirBoolExecPlain_eq
+    (fuel : Nat) (body : CapturedMir) (st : MirExecState) :
+    checkMirBoolExecPlain fuel body st = checkMirBoolExecBounded fuel body st := by
+  induction fuel generalizing st with
+  | zero => rfl
+  | succ fuel' ih =>
+    unfold checkMirBoolExecPlain checkMirBoolExecBounded
+    rw [stepMirStatePeriodic_eq]
+    cases stepMirState body st with
+    | ret out =>
+      cases out with
+      | panic | abort => rfl
+      | normal p =>
+        rcases p with ⟨v, _⟩
+        cases v with
+        | uninit | unit | ptr _ _ | aggregate _ _ => rfl
+        | scalar sc =>
+          rcases sc with ⟨b, sz⟩
+          cases b with
+          | zero => rfl
+          | succ b1 =>
+            cases b1 with
+            | succ _ => rfl
+            | zero =>
+              cases sz with
+              | zero => rfl
+              | succ sz1 => cases sz1 <;> rfl
+    | tau st' => exact ih st'
+    | vis i k =>
+      rcases i with _ | (_ | _)
+      · rfl
+      · exact ih (k PUnit.unit)
+      · rfl
+
+private theorem checkMirBoolWithCalleesBounded_of_plain
+    {fuel : Nat} {specBody : CapturedMir} {callees : List CapturedMir}
+    {args : List Value}
+    (h : checkMirBoolExecPlain fuel specBody
+      (.running (initMachineStateWithCallees specBody args callees)) = true) :
+    checkMirBoolWithCalleesBounded fuel specBody callees args = true :=
+  (checkMirBoolExecPlain_eq fuel specBody _).symm.trans h
+
+private theorem checkMirBoolBounded_of_plain
+    {specBody : CapturedMir} {args : List Value}
+    (h : checkMirBoolExecPlain 128 specBody
+      (.running (initMachineState specBody args)) = true) :
+    checkMirBoolBounded 128 specBody args = true :=
+  (checkMirBoolExecPlain_eq 128 specBody _).symm.trans h
+
+private def checkMirRustPlainLoop
+    (specFuel : Nat) (subjectBody ensBody : CapturedMir) (args : List Value) :
+    Nat → MirExecState → Bool
+  | 0, _ => false
+  | fuel' + 1, st =>
+    match stepMirState subjectBody st with
+    | .ret (.normal (retVal, _)) =>
+      checkMirBoolExecPlain specFuel ensBody
+        (.running (initMachineState ensBody (args ++ [retVal])))
+    | .tau st' => checkMirRustPlainLoop specFuel subjectBody ensBody args fuel' st'
+    | .vis (.inr (.inl _)) k =>
+      checkMirRustPlainLoop specFuel subjectBody ensBody args fuel' (k PUnit.unit)
+    | _ => false
+
+private theorem checkMirRustPlainLoop_eq
+    (specFuel : Nat) (subjectBody ensBody : CapturedMir) (args : List Value)
+    (fuel : Nat) (st : MirExecState) :
+    checkMirRustPlainLoop specFuel subjectBody ensBody args fuel st =
+      checkMirRustPinnedSpecOptWithCallees.loop
+        specFuel subjectBody (.some ensBody) args fuel st := by
+  induction fuel generalizing st with
+  | zero => rfl
+  | succ fuel' ih =>
+    unfold checkMirRustPlainLoop checkMirRustPinnedSpecOptWithCallees.loop
+    rw [stepMirStatePeriodic_eq]
+    cases stepMirState subjectBody st with
+    | ret out =>
+      cases out with
+      | normal p =>
+        rcases p with ⟨retVal, mem'⟩
+        dsimp only
+        rw [strictValue_eq 16]
+        dsimp only [checkOptMirBoolBounded, checkMirBoolBounded,
+          checkMirBoolWithCalleesBounded, initMachineStateWithCallees]
+        exact checkMirBoolExecPlain_eq specFuel ensBody _
+      | panic => rfl
+      | abort => rfl
+    | tau st' => exact ih st'
+    | vis i k =>
+      rcases i with _ | (_ | _)
+      · rfl
+      · exact ih (k PUnit.unit)
+      · rfl
+
+private def checkMirRustPlain
+    (subjectFuel specFuel : Nat) (subjectBody ensBody : CapturedMir)
+    (args : List Value) : Bool :=
+  checkMirRustPlainLoop specFuel subjectBody ensBody args subjectFuel
+    (.running (initMachineState subjectBody args))
+
+private theorem checkMirRustPlain_eq
+    (subjectFuel specFuel : Nat) (subjectBody ensBody : CapturedMir) :
+    checkMirRustPlain subjectFuel specFuel subjectBody ensBody =
+      checkMirRustPinnedSpecOptWithCallees subjectFuel specFuel subjectBody []
+        (.some ensBody) := by
+  funext args
+  unfold checkMirRustPlain checkMirRustPinnedSpecOptWithCallees
+  rw [mapStrictList_eq (strictValue 16) (strictValue_eq 16)]
+  dsimp only [initMachineStateWithCallees]
+  exact checkMirRustPlainLoop_eq specFuel subjectBody ensBody args subjectFuel _
+
 def v26FfiReadRegMir : CapturedMir := mkV26AddConstU32Mir "sym_test::ffi_read_reg" 32
 def v26FfiReadRegReqMir : CapturedMir :=
   mkV26ClosureReqU32 "sym_test::__anodized_fn_requires_ffi_read_reg" "sym_test::ffi_read_reg" .eq 10
@@ -3984,13 +4374,69 @@ def v26FfiReadRegClaim : Claim where
       (argsMatchCalleeParamTys v26FfiReadRegMir args)
   post args ret := MirBoolPredicateHolds v26FfiReadRegEnsMir (args ++ [ret])
 
+private theorem v26FfiReadReg_checks :
+    checkMirBoolExecPlain 64 v26FfiReadRegEnsMir
+      (.running
+        (initMachineStateWithCallees v26FfiReadRegEnsMir
+          [.scalar ⟨10, 4⟩, .scalar ⟨42, 4⟩] [])) = true ∧
+    listScalar1Beq (extractOptMirRequiresPins 64 (.some v26FfiReadRegReqMir))
+      ⟨10, 4⟩ = true ∧
+    checkOptMirRequiresPinsScalarsForSubject 64 v26FfiReadRegMir
+      (.some v26FfiReadRegReqMir) [⟨10, 4⟩] = true ∧
+    checkOptMirRequiresPinsScalarsDirect 64 (.some v26FfiReadRegReqMir)
+      [⟨10, 4⟩] = false ∧
+    checkMirBoolExecPlain 128 v26FfiReadRegReqMir
+      (.running
+        (initMachineState v26FfiReadRegReqMir
+          [.aggregate 0 [.scalar { bits := 10, sizeBytes := 4 }]])) = true := by
+  decide +kernel
+
+private theorem v26FfiReadReg_subjEns64 :
+    checkMirRustPinnedSpecOptWithCallees 64 64 v26FfiReadRegMir []
+      (.some v26FfiReadRegEnsMir) [.scalar ⟨10, 4⟩] = true := by
+  have h :
+      checkMirRustPinnedSpecOptWithCallees 64 64 v26FfiReadRegMir []
+        (.some v26FfiReadRegEnsMir) [.scalar ⟨10, 4⟩] =
+      checkMirBoolWithCalleesBounded 64 v26FfiReadRegEnsMir []
+        [.scalar ⟨10, 4⟩, .scalar ⟨42, 4⟩] :=
+    by rfl
+  exact h.trans (checkMirBoolWithCalleesBounded_of_plain v26FfiReadReg_checks.1)
+
+private theorem v26FfiReadReg_subjSpecEns16 :
+    checkMirRustPinnedSpecOptWithSpecCallees 16 64 v26FfiReadRegMir [] []
+      (.some v26FfiReadRegEnsMir) [.scalar ⟨10, 4⟩] = true := by
+  have h :
+      checkMirRustPinnedSpecOptWithSpecCallees 16 64 v26FfiReadRegMir [] []
+        (.some v26FfiReadRegEnsMir) [.scalar ⟨10, 4⟩] =
+      checkMirBoolWithCalleesBounded 64 v26FfiReadRegEnsMir []
+        [.scalar ⟨10, 4⟩, .scalar ⟨42, 4⟩] :=
+    by rfl
+  exact h.trans (checkMirBoolWithCalleesBounded_of_plain v26FfiReadReg_checks.1)
+
+private theorem v26FfiReadReg_autoCheck :
+    checkMirAutoPinnedSpecWithCallees 64 64 v26FfiReadRegMir []
+      (.some v26FfiReadRegReqMir) (.some v26FfiReadRegEnsMir) = true := by
+  unfold checkMirAutoPinnedSpecWithCallees
+  rw [listScalar1_eq_of_beq v26FfiReadReg_checks.2.1,
+      mapStrictList_eq strictScalarInt strictScalarInt_eq]
+  dsimp only [mapScalarValues]
+  rw [v26FfiReadReg_checks.2.2.1, v26FfiReadReg_subjEns64]
+  rfl
+
 theorem v26FfiReadRegPinnedAuto_verified : VerificationResult v26FfiReadRegClaim :=
   dischargeRustPinnedContractAuto
     v26FfiReadRegClaim 64 64 (.some v26FfiReadRegReqMir) (.some v26FfiReadRegEnsMir)
+    (h_check := v26FfiReadReg_autoCheck)
 
 theorem v26FfiReadRegEqU32_verified : VerificationResult v26FfiReadRegClaim :=
   dischargeRustEqU32FuelFree
     v26FfiReadRegClaim v26FfiReadRegReqMir v26FfiReadRegEnsMir 10
+    (h_check := by
+      unfold checkMirRustEqScalar1SpecWithCallees
+      rw [strictScalarInt_eq]
+      dsimp only [v26FfiReadRegClaim]
+      rw [v26FfiReadReg_checks.2.2.1, v26FfiReadReg_subjSpecEns16,
+          Bool.and_self, Bool.or_true])
 
 def v26FfiReadRegTotalClaim : TotalClaim where
   body := v26FfiReadRegMir
@@ -4005,6 +4451,7 @@ def v26FfiReadRegTotalClaim : TotalClaim where
 theorem v26FfiReadRegTotalPinnedAuto_verified : TotalVerificationResult v26FfiReadRegTotalClaim :=
   dischargeRustTotalPinnedContractAuto
     v26FfiReadRegTotalClaim 64 64 (.some v26FfiReadRegReqMir) (.some v26FfiReadRegEnsMir)
+    (h_check := v26FfiReadReg_autoCheck)
 
 /-- Soundness canary (Pitfall A): without `argsMatchCalleeParamTys` / `argsMatchSignature`,
 an untyped aggregate `[.aggregate 0 [.scalar ⟨10, 4⟩]]` satisfies the closure-deref `requires`
@@ -4019,12 +4466,13 @@ theorem v26FfiReadRegUntypedClaim_refuted :
     checkOptMirRequiresPinsScalarsDirect 64 (.some v26FfiReadRegReqMir) [⟨10, 4⟩] = false ∧
     checkOptMirRequiresPinsScalarsForSubject 64 v26FfiReadRegMir (.some v26FfiReadRegReqMir) [⟨10, 4⟩] = true ∧
     ¬ v26FfiReadRegUntypedClaim.holds :=
-  ⟨rfl, rfl,
+  ⟨v26FfiReadReg_checks.2.2.2.1, v26FfiReadReg_checks.2.2.1,
     refuteClaimByBoundedUB
       v26FfiReadRegUntypedClaim
       16
       [.aggregate 0 [.scalar { bits := 10, sizeBytes := 4 }]]
-      ⟨rfl, mirBoolPredicateHolds_of_wp_fuelFree v26FfiReadRegReqMir _⟩⟩
+      ⟨rfl, mirBoolPredicateHolds_of_wp_fuelFree v26FfiReadRegReqMir _
+        (checkMirBoolBounded_of_plain v26FfiReadReg_checks.2.2.2.2)⟩⟩
 
 def v26ClampAddOneMir : CapturedMir := mkV26AddConstU32Mir "sym_test::clamp_add_one" 1
 def v26ClampAddOneReqMir : CapturedMir :=
@@ -4040,13 +4488,106 @@ def v26ClampAddOneClaim : Claim where
       (argsMatchCalleeParamTys v26ClampAddOneMir args)
   post args ret := MirBoolPredicateHolds v26ClampAddOneEnsMir (args ++ [ret])
 
+/-- Per-point half of `checkAllScalarRange1`: `checkFn` accepts every
+`.scalar ⟨k, sz⟩` with `k ≤ n`. It leaves out the `requires`-is-false disjunct,
+which `checkAllScalarRange1_of_points` shows is redundant once every point
+passes. -/
+private def checkAllScalarPoints1 (checkFn : List Value → Bool) (sz : Nat) :
+    Nat → Bool
+  | .zero => checkFn [.scalar { bits := 0, sizeBytes := sz }]
+  | .succ k =>
+    Bool.and (checkFn [.scalar { bits := .succ k, sizeBytes := sz }])
+      (checkAllScalarPoints1 checkFn sz k)
+
+private theorem checkAllScalarRange1_of_points (specFuel : Nat)
+    (reqBody : CapturedMir) (checkFn : List Value → Bool) (sz : Nat) :
+    ∀ n, checkAllScalarPoints1 checkFn sz n = true →
+      checkAllScalarRange1 specFuel reqBody checkFn sz n = true
+  | .zero, h => by
+    dsimp only [checkAllScalarPoints1] at h
+    dsimp only [checkAllScalarRange1]
+    rw [h, Bool.or_true]
+  | .succ k, h => by
+    dsimp only [checkAllScalarPoints1] at h
+    dsimp only [checkAllScalarRange1]
+    cases hk : checkFn [.scalar { bits := .succ k, sizeBytes := sz }] with
+    | false =>
+      rw [hk] at h
+      nomatch h
+    | true =>
+      rw [hk] at h
+      rw [Bool.or_true]
+      exact checkAllScalarRange1_of_points specFuel reqBody checkFn sz k h
+
+/-- `checkMirAutoBoundedRange1SpecWithCallees` from its three conjuncts, with
+the range sweep given as `checkAllScalarPoints1`. -/
+private theorem checkMirAutoBoundedRange1Spec_of_points
+    {subjectFuel specFuel : Nat} {subjectBody : CapturedMir}
+    {callees : List CapturedMir} {reqBody : CapturedMir}
+    {optEnsBody : Option CapturedMir} {boundSc : ScalarInt}
+    (h_ext : extractMirUpperBound1 specFuel reqBody = .some boundSc)
+    (h_arg : Nat.beq subjectBody.argCount 1 = true)
+    (h_ub :
+      checkMirUpperBound1ForSubject specFuel subjectBody reqBody boundSc = true)
+    (h_points :
+      checkAllScalarPoints1
+        (checkMirRustPinnedSpecOptWithCallees
+          subjectFuel specFuel subjectBody callees optEnsBody)
+        boundSc.sizeBytes boundSc.bits = true) :
+    checkMirAutoBoundedRange1SpecWithCallees
+      subjectFuel specFuel subjectBody callees reqBody optEnsBody = true := by
+  unfold checkMirAutoBoundedRange1SpecWithCallees
+  rw [h_ext]; dsimp only
+  rw [strictScalarInt_eq]; dsimp only
+  rw [h_arg, h_ub, checkAllScalarRange1_of_points _ _ _ _ _ h_points]
+  rfl
+
+-- Closed companion checks and the 16-point range sweep on `v26ClampAddOne*`
+-- share one kernel evaluation via `checkMirRustPlain`.
+private theorem v26ClampAddOne_checks :
+    optScalarBeq (extractMirUpperBound1 64 v26ClampAddOneReqMir) ⟨15, 4⟩ =
+      true ∧
+    scalarIntBeq (peekMirUpperBound v26ClampAddOneReqMir) ⟨15, 4⟩ = true ∧
+    scalarIntBeq (peekMirUpperBound v26ClampAddOneEnsMir) ⟨16, 4⟩ = true ∧
+    checkMirUpperBound1ForSubject 64 v26ClampAddOneMir v26ClampAddOneReqMir
+      ⟨15, 4⟩ = true ∧
+    checkMirUpperBound1ForSubject 64 v26ClampAddOneMir v26ClampAddOneReqMir
+      ⟨16, 4⟩ = false ∧
+    checkMirEnsuresUpperBound1 64 v26ClampAddOneEnsMir ⟨16, 4⟩ = true ∧
+    checkAllScalarPoints1
+      (checkMirRustPlain 64 64 v26ClampAddOneMir v26ClampAddOneEnsMir)
+      4 15 = true := by
+  decide +kernel
+
+private theorem v26ClampAddOne_autoBoundedCheck :
+    checkMirAutoBoundedRange1SpecWithCallees 64 64 v26ClampAddOneMir []
+      v26ClampAddOneReqMir (.some v26ClampAddOneEnsMir) = true :=
+  checkMirAutoBoundedRange1Spec_of_points
+    (optScalar_eq_of_beq v26ClampAddOne_checks.1) (by rfl)
+    v26ClampAddOne_checks.2.2.2.1
+    (by
+      rw [← checkMirRustPlain_eq]
+      exact v26ClampAddOne_checks.2.2.2.2.2.2)
+
 theorem v26ClampAddOneSymRange_verified : VerificationResult v26ClampAddOneClaim :=
   dischargeRustSymRange1Auto
     v26ClampAddOneClaim 64 64 v26ClampAddOneReqMir (.some v26ClampAddOneEnsMir)
+    (h_pre := fun _ h => ⟨h.1, optArgsTyped_of_typed (Or.inl h.2)⟩)
+    (h_bound := by
+      unfold checkMirAutoSymRange1Bound checkOptMirEnsuresUpperBound1
+      dsimp only [v26ClampAddOneClaim]
+      rw [scalarInt_eq_of_beq v26ClampAddOne_checks.2.1, strictScalarInt_eq]
+      dsimp only
+      rw [scalarInt_eq_of_beq v26ClampAddOne_checks.2.2.1, strictScalarInt_eq]
+      dsimp only
+      rw [v26ClampAddOne_checks.2.2.2.1, v26ClampAddOne_checks.2.2.2.2.2.1]
+      rfl)
 
 theorem v26ClampAddOneBoundedRange_verified : VerificationResult v26ClampAddOneClaim :=
   dischargeRustBoundedRange1Auto
     v26ClampAddOneClaim 64 64 v26ClampAddOneReqMir (.some v26ClampAddOneEnsMir)
+    (h_pre := fun _ h => ⟨h.1, optArgsTyped_of_typed (Or.inl h.2)⟩)
+    (h_check := v26ClampAddOne_autoBoundedCheck)
 
 def v26ClampAddOneTotalClaim : TotalClaim where
   body := v26ClampAddOneMir
@@ -4062,6 +4603,8 @@ theorem v26ClampAddOneTotalBoundedRange_verified :
     TotalVerificationResult v26ClampAddOneTotalClaim :=
   dischargeRustTotalBoundedRange1Auto
     v26ClampAddOneTotalClaim 64 64 v26ClampAddOneReqMir (.some v26ClampAddOneEnsMir)
+    (h_pre := fun _ mem h => ⟨h.1, optArgsTyped_of_typed (Or.inr (Or.inl ⟨mem, h.2⟩))⟩)
+    (h_check := v26ClampAddOne_autoBoundedCheck)
 
 def v26ZeroArgConstMir : CapturedMir :=
   mkMirBody "sym_test::zero_arg_const" 0
@@ -4138,6 +4681,33 @@ def v26FfiReadRegCallContract : MirCallContract where
         (And (MirBoolPredicateHolds v26FfiReadRegEnsMir (req.args ++ [retVal]))
           (retMatchesCalleeReturnTy v26FfiReadRegMir retVal))
 
+-- Modular caller, return-side canary, and mismatch checks share one kernel
+-- evaluation over `v26FfiReadReg*` and `v26ReadAndOffset*`.
+private theorem v26ModularAndCanary_checks :
+    checkCalleeEnsuresPinsRetDirect 64 v26FfiReadRegEnsMir [.scalar ⟨10, 4⟩]
+      ⟨42, 4⟩ = false ∧
+    checkCalleeEnsuresPinsRet 64 v26FfiReadRegEnsMir [.scalar ⟨10, 4⟩]
+      ⟨42, 4⟩ = true ∧
+    checkMirAutoModularPinnedSpec 64 64 v26ReadAndOffsetMir
+      (.some v26ReadAndOffsetReqMir) (.some v26ReadAndOffsetEnsMir)
+      "sym_test::ffi_read_reg" 1 (.some v26FfiReadRegReqMir)
+      v26FfiReadRegEnsMir [] = true ∧
+    checkMirBoolExecPlain 128 v26FfiReadRegEnsMir
+      (.running
+        (initMachineState v26FfiReadRegEnsMir
+          ([.scalar ⟨10, 4⟩] ++ [.aggregate 0 [.scalar ⟨42, 4⟩]]))) = true ∧
+    checkOptMirRequiresPinsScalarsForSubject 64 v26FfiReadRegMir
+      (.some v26FfiReadRegReqMir) [⟨11, 4⟩] = false ∧
+    checkOptMirRequiresPinsScalarsForSubject 64 v26FfiReadRegMir
+      (.some v26FfiReadRegReqMir) [⟨10, 8⟩] = false ∧
+    checkSubjectParamsMatchWidths v26FfiReadRegMir [⟨10, 4⟩] = true ∧
+    checkSubjectParamsMatchWidths v26FfiReadRegMir [⟨10, 8⟩] = false ∧
+    checkCalleeEnsuresPinsRet 64 v26FfiReadRegEnsMir [.scalar ⟨10, 4⟩]
+      ⟨41, 4⟩ = false ∧
+    checkCalleeEnsuresPinsRet 64 v26FfiReadRegEnsMir [.scalar ⟨10, 4⟩]
+      ⟨42, 8⟩ = false := by
+  decide +kernel
+
 theorem v26ReadAndOffsetModular_verified :
     checkCalleeEnsuresPinsRetDirect 64 v26FfiReadRegEnsMir [.scalar ⟨10, 4⟩] ⟨42, 4⟩ = false ∧
     checkCalleeEnsuresPinsRet 64 v26FfiReadRegEnsMir [.scalar ⟨10, 4⟩] ⟨42, 4⟩ = true ∧
@@ -4152,7 +4722,7 @@ theorem v26ReadAndOffsetModular_verified :
             (argsMatchSignature (v26ReadAndOffsetMir.instantiate .nil) args mem)
         post := fun args _ ret _ => MirBoolPredicateHolds v26ReadAndOffsetEnsMir (args ++ [ret])
         callees := [] } :=
-  ⟨rfl, rfl,
+  ⟨v26ModularAndCanary_checks.1, v26ModularAndCanary_checks.2.1,
     dischargeRustModularContractAuto
       v26FfiReadRegCallContract
       v26ReadAndOffsetMir
@@ -4165,7 +4735,10 @@ theorem v26ReadAndOffsetModular_verified :
       1
       (.some v26FfiReadRegReqMir)
       v26FfiReadRegEnsMir
-      []⟩
+      []
+      (h_pre := fun _ mem h =>
+        ⟨h.1, optArgsTyped_of_typed (Or.inr (Or.inl ⟨mem, h.2⟩))⟩)
+      (h_check := v26ModularAndCanary_checks.2.2.1)⟩
 
 /-- Soundness canary (Pitfall A, return side): the closure-deref `ensures` companion of
 `ffi_read_reg` is also satisfied by an untyped aggregate return value wrapping `42`
@@ -4176,6 +4749,7 @@ theorem v26FfiReadRegEnsUntypedRet_accepted :
     MirBoolPredicateHolds v26FfiReadRegEnsMir
       ([.scalar ⟨10, 4⟩] ++ [.aggregate 0 [.scalar ⟨42, 4⟩]]) :=
   mirBoolPredicateHolds_of_wp_fuelFree v26FfiReadRegEnsMir _
+    (checkMirBoolBounded_of_plain v26ModularAndCanary_checks.2.2.2.1)
 
 /-- The closure-deref checkers are exact: a wrong pinned value, a pin or return width that
 disagrees with the `u32` parameter / return binder, and a loosened upper bound are all
@@ -4190,7 +4764,15 @@ theorem v26ClosureDerefCheckers_reject_mismatches :
     extractMirUpperBound1 64 v26ClampAddOneReqMir = .some ⟨15, 4⟩ ∧
     checkMirUpperBound1ForSubject 64 v26ClampAddOneMir v26ClampAddOneReqMir ⟨15, 4⟩ = true ∧
     checkMirUpperBound1ForSubject 64 v26ClampAddOneMir v26ClampAddOneReqMir ⟨16, 4⟩ = false :=
-  ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  ⟨v26ModularAndCanary_checks.2.2.2.2.1,
+   v26ModularAndCanary_checks.2.2.2.2.2.1,
+   v26ModularAndCanary_checks.2.2.2.2.2.2.1,
+   v26ModularAndCanary_checks.2.2.2.2.2.2.2.1,
+   v26ModularAndCanary_checks.2.2.2.2.2.2.2.2.1,
+   v26ModularAndCanary_checks.2.2.2.2.2.2.2.2.2,
+   optScalar_eq_of_beq v26ClampAddOne_checks.1,
+   v26ClampAddOne_checks.2.2.2.1,
+   v26ClampAddOne_checks.2.2.2.2.1⟩
 
 /-- Reversed constant-on-LHS closure-deref `requires` (`#[spec(requires: 10 == port)]`):
 `extractMirRequiresPins` discovers `[⟨10, 4⟩]`, `checkMirRequiresPinsScalars` (`symExtractDerefSlicePinEq`)
@@ -4246,20 +4828,11 @@ def v26FfiReadRegReversedClaim : Claim where
       (argsMatchCalleeParamTys v26FfiReadRegMir args)
   post args ret := MirBoolPredicateHolds v26FfiReadRegEnsMir (args ++ [ret])
 
-theorem v26FfiReadRegReversedPinnedAuto_verified :
-    extractMirRequiresPins 64 v26FfiReadRegReversedReqMir = [⟨10, 4⟩] ∧
-    checkMirRequiresPinsScalars 64 v26FfiReadRegReversedReqMir [⟨10, 4⟩] = false ∧
-    checkOptMirRequiresPinsScalarsForSubject 64 v26FfiReadRegMir (.some v26FfiReadRegReversedReqMir) [⟨10, 4⟩] = true ∧
-    VerificationResult v26FfiReadRegReversedClaim :=
-  ⟨rfl, rfl, rfl,
-    dischargeRustPinnedContractAuto
-      v26FfiReadRegReversedClaim 64 64 (.some v26FfiReadRegReversedReqMir) (.some v26FfiReadRegEnsMir)⟩
+-- Theorems `v26FfiReadRegReversedPinnedAuto_verified` and
+-- `v26FfiReadRegReversedEqU32_verified` follow `v26Tail_checks` below.
 
-theorem v26FfiReadRegReversedEqU32_verified : VerificationResult v26FfiReadRegReversedClaim :=
-  dischargeRustEqU32FuelFree
-    v26FfiReadRegReversedClaim v26FfiReadRegReversedReqMir v26FfiReadRegEnsMir 10
-
-/-- Closure-deref `requires` with an intermediate local move (`_9 = copy (*_10); _11 = move _9; _7 = Eq(move _11, const 10)`). -/
+/-- Closure-deref `requires` with an intermediate local move
+(`_9 = copy (*_10); _11 = move _9; _7 = Eq(move _11, const 10)`). -/
 def v26FfiReadRegIntermMoveReqMir : CapturedMir :=
   let closureKind : RigidTy :=
     .closure "sym_test::__anodized_fn_requires_ffi_read_reg_move::{closure#0}"
@@ -4314,10 +4887,8 @@ def v26FfiReadRegIntermMoveTotalClaim : TotalClaim where
       (argsMatchSignature (v26FfiReadRegMir.instantiate .nil) args mem)
   post args _ ret _ := MirBoolPredicateHolds v26FfiReadRegEnsMir (args ++ [ret])
 
-theorem v26FfiReadRegIntermMoveTotal_verified :
-    TotalVerificationResult v26FfiReadRegIntermMoveTotalClaim :=
-  dischargeRustTotalPinnedContractAuto
-    v26FfiReadRegIntermMoveTotalClaim 64 64 (.some v26FfiReadRegIntermMoveReqMir) (.some v26FfiReadRegEnsMir)
+-- Theorem `v26FfiReadRegIntermMoveTotal_verified` follows `v26Tail_checks`
+-- below.
 
 /-- Two-parameter `u32` closure-deref short-circuit `requires` (`a == 10 && 20 == b`)
 and `ensures` (`30 == result`), discharged via both `dischargeRustPinnedContractAuto`
@@ -4453,16 +5024,121 @@ def v26AddTwoRegsClaim : Claim where
       (argsMatchCalleeParamTys v26AddTwoRegsMir args)
   post args ret := MirBoolPredicateHolds v26AddTwoRegsEnsMir (args ++ [ret])
 
+-- Share one kernel evaluation across the reversed-pin, intermediate-move, and
+-- two-argument closure-deref fixtures.
+private theorem v26Tail_checks :
+    (listScalar1Beq (extractMirRequiresPins 64 v26FfiReadRegReversedReqMir)
+        ⟨10, 4⟩ = true ∧
+      checkMirRequiresPinsScalars 64 v26FfiReadRegReversedReqMir [⟨10, 4⟩] =
+        false ∧
+      checkOptMirRequiresPinsScalarsForSubject 64 v26FfiReadRegMir
+        (.some v26FfiReadRegReversedReqMir) [⟨10, 4⟩] = true) ∧
+    (listScalar1Beq
+        (extractOptMirRequiresPins 64 (.some v26FfiReadRegIntermMoveReqMir))
+        ⟨10, 4⟩ = true ∧
+      checkOptMirRequiresPinsScalarsForSubject 64 v26FfiReadRegMir
+        (.some v26FfiReadRegIntermMoveReqMir) [⟨10, 4⟩] = true) ∧
+    (listScalar2Beq (extractMirRequiresPins 64 v26AddTwoRegsReqMir)
+        ⟨10, 4⟩ ⟨20, 4⟩ = true ∧
+      checkOptMirRequiresPinsScalarsForSubject 64 v26AddTwoRegsMir
+        (.some v26AddTwoRegsReqMir) [⟨10, 4⟩, ⟨20, 4⟩] = true ∧
+      checkMirBoolExecPlain 64 v26AddTwoRegsEnsMir
+        (.running
+          (initMachineStateWithCallees v26AddTwoRegsEnsMir
+            [.scalar ⟨10, 4⟩, .scalar ⟨20, 4⟩, .scalar ⟨30, 4⟩] [])) =
+        true) := by
+  decide +kernel
+
+theorem v26FfiReadRegReversedPinnedAuto_verified :
+    extractMirRequiresPins 64 v26FfiReadRegReversedReqMir = [⟨10, 4⟩] ∧
+    checkMirRequiresPinsScalars 64 v26FfiReadRegReversedReqMir [⟨10, 4⟩] = false ∧
+    checkOptMirRequiresPinsScalarsForSubject 64 v26FfiReadRegMir (.some v26FfiReadRegReversedReqMir) [⟨10, 4⟩] = true ∧
+    VerificationResult v26FfiReadRegReversedClaim := by
+  have h_ext := listScalar1_eq_of_beq v26Tail_checks.1.1
+  refine ⟨h_ext, v26Tail_checks.1.2.1, v26Tail_checks.1.2.2,
+    dischargeRustPinnedContractAuto
+      v26FfiReadRegReversedClaim 64 64 (.some v26FfiReadRegReversedReqMir) (.some v26FfiReadRegEnsMir)
+      (h_pre := fun _ h => ⟨h.1, optArgsTyped_of_typed (Or.inl h.2)⟩)
+      (h_check := ?_)⟩
+  unfold checkMirAutoPinnedSpecWithCallees extractOptMirRequiresPins
+  dsimp only [v26FfiReadRegReversedClaim]
+  rw [h_ext, mapStrictList_eq strictScalarInt strictScalarInt_eq]
+  dsimp only [mapScalarValues]
+  rw [v26Tail_checks.1.2.2, v26FfiReadReg_subjEns64]
+  rfl
+
+theorem v26FfiReadRegReversedEqU32_verified : VerificationResult v26FfiReadRegReversedClaim :=
+  dischargeRustEqU32FuelFree
+    v26FfiReadRegReversedClaim v26FfiReadRegReversedReqMir v26FfiReadRegEnsMir 10
+    (h_pre := fun _ h => ⟨h.1, optArgsTyped_of_typed (Or.inl h.2)⟩)
+    (h_check := by
+      unfold checkMirRustEqScalar1SpecWithCallees
+      rw [strictScalarInt_eq]
+      dsimp only [v26FfiReadRegReversedClaim]
+      rw [v26Tail_checks.1.2.2, v26FfiReadReg_subjSpecEns16,
+          Bool.and_self, Bool.or_true])
+
+theorem v26FfiReadRegIntermMoveTotal_verified :
+    TotalVerificationResult v26FfiReadRegIntermMoveTotalClaim :=
+  dischargeRustTotalPinnedContractAuto
+    v26FfiReadRegIntermMoveTotalClaim 64 64 (.some v26FfiReadRegIntermMoveReqMir) (.some v26FfiReadRegEnsMir)
+    (h_pre := fun _ mem h => ⟨h.1, optArgsTyped_of_typed (Or.inr (Or.inl ⟨mem, h.2⟩))⟩)
+    (h_check := by
+      unfold checkMirAutoPinnedSpecWithCallees
+      dsimp only [v26FfiReadRegIntermMoveTotalClaim]
+      rw [listScalar1_eq_of_beq v26Tail_checks.2.1.1,
+          mapStrictList_eq strictScalarInt strictScalarInt_eq]
+      dsimp only [mapScalarValues]
+      rw [v26Tail_checks.2.1.2, v26FfiReadReg_subjEns64]
+      rfl)
+
+private theorem v26AddTwoRegs_subjEns64 :
+    checkMirRustPinnedSpecOptWithCallees 64 64 v26AddTwoRegsMir []
+      (.some v26AddTwoRegsEnsMir) [.scalar ⟨10, 4⟩, .scalar ⟨20, 4⟩] =
+      true := by
+  have h :
+      checkMirRustPinnedSpecOptWithCallees 64 64 v26AddTwoRegsMir []
+        (.some v26AddTwoRegsEnsMir) [.scalar ⟨10, 4⟩, .scalar ⟨20, 4⟩] =
+      checkMirBoolWithCalleesBounded 64 v26AddTwoRegsEnsMir []
+        [.scalar ⟨10, 4⟩, .scalar ⟨20, 4⟩, .scalar ⟨30, 4⟩] :=
+    by rfl
+  exact h.trans
+    (checkMirBoolWithCalleesBounded_of_plain v26Tail_checks.2.2.2.2)
+
+private theorem v26AddTwoRegs_subjSpecEns16 :
+    checkMirRustPinnedSpecOptWithSpecCallees 16 64 v26AddTwoRegsMir [] []
+      (.some v26AddTwoRegsEnsMir) [.scalar ⟨10, 4⟩, .scalar ⟨20, 4⟩] =
+      true := by
+  have h :
+      checkMirRustPinnedSpecOptWithSpecCallees 16 64 v26AddTwoRegsMir [] []
+        (.some v26AddTwoRegsEnsMir) [.scalar ⟨10, 4⟩, .scalar ⟨20, 4⟩] =
+      checkMirBoolWithCalleesBounded 64 v26AddTwoRegsEnsMir []
+        [.scalar ⟨10, 4⟩, .scalar ⟨20, 4⟩, .scalar ⟨30, 4⟩] :=
+    by rfl
+  exact h.trans
+    (checkMirBoolWithCalleesBounded_of_plain v26Tail_checks.2.2.2.2)
+
 theorem v26AddTwoRegsPinnedAuto_verified :
     extractMirRequiresPins 64 v26AddTwoRegsReqMir = [⟨10, 4⟩, ⟨20, 4⟩] ∧
-    VerificationResult v26AddTwoRegsClaim :=
-  ⟨rfl,
+    VerificationResult v26AddTwoRegsClaim := by
+  have h_ext := listScalar2_eq_of_beq v26Tail_checks.2.2.1
+  refine ⟨h_ext,
     dischargeRustPinnedContractAuto
-      v26AddTwoRegsClaim 64 64 (.some v26AddTwoRegsReqMir) (.some v26AddTwoRegsEnsMir)⟩
+      v26AddTwoRegsClaim 64 64 (.some v26AddTwoRegsReqMir) (.some v26AddTwoRegsEnsMir)
+      (h_pre := fun _ h => ⟨h.1, optArgsTyped_of_typed (Or.inl h.2)⟩)
+      (h_check := ?_)⟩
+  unfold checkMirAutoPinnedSpecWithCallees extractOptMirRequiresPins
+  dsimp only [v26AddTwoRegsClaim]
+  rw [h_ext, mapStrictList_eq strictScalarInt strictScalarInt_eq]
+  dsimp only [mapScalarValues]
+  rw [v26Tail_checks.2.2.2.1, v26AddTwoRegs_subjEns64]
+  rfl
 
 theorem v26AddTwoRegsEq2U32_verified : VerificationResult v26AddTwoRegsClaim :=
   dischargeRustEq2U32FuelFree
     v26AddTwoRegsClaim v26AddTwoRegsReqMir v26AddTwoRegsEnsMir 10 20
+    (h_pins := v26Tail_checks.2.2.2.1)
+    (h_check := v26AddTwoRegs_subjSpecEns16)
 
 /-! ## 15. Frame-Restoring Modular `.return_` Over Symbolic Borrows (`evalTerminatorFrameSymTree`) -/
 
@@ -4915,6 +5591,10 @@ def s17PinEnsMir : CapturedMir :=
     (.ensures "sym_test::s17_pin")
 
 
+private theorem s17ReqMir_holds_10 :
+    MirBoolPredicateHolds s17ReqMir [.scalar ⟨10, 4⟩] :=
+  mirBoolPredicateHolds_of_wp_fuelFree s17ReqMir _
+
 def s17PinEqClaim : Claim where
   body := s17PinMir
   callees := s17FastCallees
@@ -4934,7 +5614,7 @@ theorem s17CallerPinnedAuto_verified : VerificationResult s17CallerClaim :=
   dischargeRustPinnedContractAuto s17CallerClaim 64 64 (.some s17ReqMir) (.some s17EnsMir)
 
 theorem s17CallerClaim_nonVacuous : ∃ args, s17CallerClaim.pre args :=
-  proveNonVacuousPre [.scalar ⟨10, 4⟩] ⟨rfl, mirBoolPredicateHolds_of_wp_fuelFree s17ReqMir _⟩
+  proveNonVacuousPre [.scalar ⟨10, 4⟩] ⟨rfl, s17ReqMir_holds_10⟩
 
 theorem s17SymPred_holds (x : Nat) :
     MirBoolPredicateHoldsWithCallees s17SymPredMir s17Callees [.scalar ⟨x, 4⟩, .scalar ⟨10, 4⟩] :=
@@ -4948,7 +5628,7 @@ theorem s17SymPred_holds_oddFuel (x : Nat) :
   mirBoolPredicateHoldsWithCallees_of_checkBounded 65 _ _ _
 
 theorem s17SymPred_refutes (x : Nat) :
-    checkMirBoolWithCalleesBounded 64 s17SymPredMir s17Callees [.scalar ⟨x, 4⟩, .scalar ⟨11, 4⟩] = false :=
+    checkMirBoolWithCalleesBounded 64 s17SymPredMir s17Callees [.scalar ⟨x, 4⟩, .scalar ⟨11, 4⟩] = false := by
   rfl
 
 /-- Looped multi-call fixture:
@@ -5016,14 +5696,14 @@ theorem s17LoopCallerPinnedAuto_verified : VerificationResult s17LoopCallerClaim
   dischargeRustPinnedContractAuto s17LoopCallerClaim 96 64 (.some s17ReqMir) (.some s17LoopEnsMir)
 
 theorem s17LoopCallerClaim_nonVacuous : ∃ args, s17LoopCallerClaim.pre args :=
-  proveNonVacuousPre [.scalar ⟨10, 4⟩] ⟨rfl, mirBoolPredicateHolds_of_wp_fuelFree s17ReqMir _⟩
+  proveNonVacuousPre [.scalar ⟨10, 4⟩] ⟨rfl, s17ReqMir_holds_10⟩
 
 /-- Refutation canary for the looped fixture: input `11` yields `11 + 3 * 32 = 107 ≠ 106`. -/
 theorem s17LoopCaller_refutes : checkMirRustPinnedSpecOptWithCallees 96 64 s17LoopCallerMir s17Callees
-    (.some s17LoopEnsMir) [.scalar ⟨11, 4⟩] = false := rfl
+    (.some s17LoopEnsMir) [.scalar ⟨11, 4⟩] = false := by rfl
 
 /-- Open-term definitional preservation: `strictBits 0 x = .some x` by `rfl`. -/
-theorem s17_strictBits_zero_sym (x : Nat) : strictBits 0 x = .some x := rfl
+theorem s17_strictBits_zero_sym (x : Nat) : strictBits 0 x = .some x := by rfl
 
 theorem s17_strictSavedCallerFrame_normalizes
     (body : CapturedMir) (x : Nat) (ty : Ty) (name : Option String) :
@@ -5074,7 +5754,7 @@ theorem s17_strictSavedCallerFrame_normalizes
         callerProtector := .some 7
         calleeProtectors := [1, 5]
         returnUnwind := .cleanup 3
-        isDiverging := false } :=
+        isDiverging := false } := by
   rfl
 
 /-- Direct depth-2 `strictCallStack` normalization check covering symbolic caller
@@ -5113,7 +5793,7 @@ theorem s17_strictCallStack_normalizes (body : CapturedMir) (x : Nat) :
           destination := { local_ := 0, projection := [] }
           returnTarget := 1
           returnUnwind := .terminate
-          isDiverging := false } ] :=
+          isDiverging := false } ] := by
   rfl
 
 def s17ThunkedBorrow : BorrowEntry where
@@ -5172,7 +5852,7 @@ theorem s17_strictMemory_normalizes (body : CapturedMir) (x : Nat) (defPath : De
         activeProtectors := [2, 3]
         nextProtector := 4
         fnPtrs := [{ allocId := 65536, defPath := defPath, fnSig := .some sig }]
-        exposedAllocIds := [65536, 9] } :=
+        exposedAllocIds := [65536, 9] } := by
   rfl
 
 /-- Public API visibility check for all key `Lower` spine-normalizer `_eq` theorems. -/
@@ -5196,14 +5876,14 @@ theorem s17_public_eq_theorems
    strictMemory_eq m, strictMachineState_eq argCount s⟩
 
 theorem s17Caller_check : checkMirRustPinnedSpecOptWithCallees 64 64 s17CallerMir s17Callees
-    (.some s17EnsMir) [.scalar ⟨10, 4⟩] = true := rfl
+    (.some s17EnsMir) [.scalar ⟨10, 4⟩] = true := by rfl
 
 /-- Refutation canary: the unpinned input `11` returns `11 + 64 = 75 ≠ 74`. -/
 theorem s17Caller_refutes : checkMirRustPinnedSpecOptWithCallees 64 64 s17CallerMir s17Callees
-    (.some s17EnsMir) [.scalar ⟨11, 4⟩] = false := rfl
+    (.some s17EnsMir) [.scalar ⟨11, 4⟩] = false := by rfl
 
 theorem s17SymPred_checkConcrete : checkMirBoolWithCalleesBounded 64 s17SymPredMir s17Callees
-    [.scalar ⟨5, 4⟩, .scalar ⟨10, 4⟩] = true := rfl
+    [.scalar ⟨5, 4⟩, .scalar ⟨10, 4⟩] = true := by rfl
 
 /-- Fuel canary: the `s17_pin` run needs `14` subject steps (fits `FuelFree`'s `16`). -/
 theorem s17Pin_fuelBoundary :
@@ -5211,10 +5891,10 @@ theorem s17Pin_fuelBoundary :
         (.some s17PinEnsMir) [.scalar ⟨10, 4⟩] = false ∧
     checkMirRustPinnedSpecOptWithSpecCallees 14 64 s17PinMir s17FastCallees s17FastCallees
         (.some s17PinEnsMir) [.scalar ⟨10, 4⟩] = true :=
-  ⟨rfl, rfl⟩
+  ⟨by rfl, by rfl⟩
 
 theorem s17PinEqClaim_nonVacuous : ∃ args, s17PinEqClaim.pre args :=
-  proveNonVacuousPre [.scalar ⟨10, 4⟩] ⟨rfl, mirBoolPredicateHolds_of_wp_fuelFree s17ReqMir _⟩
+  proveNonVacuousPre [.scalar ⟨10, 4⟩] ⟨rfl, s17ReqMir_holds_10⟩
 
 /-- Open-term looped predicate:
 `fn s17_sym_loop_pred(unused: u32, y: u32) -> bool { let mut acc = y; let mut i = 0; while i < 3 { s17_mid(&mut acc); i += 1; } acc == 106 }`.
@@ -5276,7 +5956,7 @@ open-term with symbolic `x`), ensuring neither `stepMirStatePeriodic` parity
 regresses across multi-iteration `activeCallee` restores. -/
 theorem s17LoopCaller_oddFuel :
     checkMirRustPinnedSpecOptWithCallees 97 64 s17LoopCallerMir s17Callees
-      (.some s17LoopEnsMir) [.scalar ⟨10, 4⟩] = true :=
+      (.some s17LoopEnsMir) [.scalar ⟨10, 4⟩] = true := by
   rfl
 
 theorem s17SymLoopPred_holds_oddFuel (x : Nat) :
@@ -5287,7 +5967,7 @@ theorem s17SymLoopPred_holds_oddFuel (x : Nat) :
 /-- Refutation canary for `s17SymLoopPred_holds`: `y = 11` yields `107 ≠ 106`. -/
 theorem s17SymLoopPred_refutes (x : Nat) :
     checkMirBoolWithCalleesBounded 128 s17SymLoopPredMir s17Callees
-      [.scalar ⟨x, 4⟩, .scalar ⟨11, 4⟩] = false :=
+      [.scalar ⟨x, 4⟩, .scalar ⟨11, 4⟩] = false := by
   rfl
 
 /-- Bits of the scalar in local slot `i` (sentinels `1000000` / `2000000` for a
@@ -5337,7 +6017,7 @@ cross-frame `&mut` write (`40`). -/
 theorem s17Pin_periodicTrace :
     s17PeriodicTrace s17PinMir 2 16
         (.running (initMachineStateWithCallees s17PinMir [.scalar ⟨10, 4⟩] s17FastCallees)) [] =
-      [(2, 10), (2, 40)] :=
+      [(2, 10), (2, 40)] := by
   rfl
 
 /-- Two `s17_mid` calls: depth-`2` normalization ticks observe the suspended
@@ -5347,7 +6027,7 @@ second `s17_leaf` write (`72`). -/
 theorem s17Caller_periodicTrace :
     s17PeriodicTrace s17CallerMir 2 64
         (.running (initMachineStateWithCallees s17CallerMir [.scalar ⟨10, 4⟩] s17Callees)) [] =
-      [(2, 40), (2, 42), (2, 72)] :=
+      [(2, 40), (2, 42), (2, 72)] := by
   rfl
 
 /-- Three looped `s17_mid` calls: depth-`2` ticks observe iter 0 pre/post leaf
@@ -5355,7 +6035,7 @@ theorem s17Caller_periodicTrace :
 theorem s17LoopCaller_periodicTrace :
     s17PeriodicTrace s17LoopCallerMir 2 96
         (.running (initMachineStateWithCallees s17LoopCallerMir [.scalar ⟨10, 4⟩] s17Callees)) [] =
-      [(2, 10), (2, 40), (2, 72), (2, 74), (2, 104)] :=
+      [(2, 10), (2, 40), (2, 72), (2, 74), (2, 104)] := by
   rfl
 
 /-- Open-term trace: with `x` symbolic in caller slot `1`, the depth-`2`
@@ -5364,7 +6044,7 @@ theorem s17SymPred_periodicTrace (x : Nat) :
     s17PeriodicTrace s17SymPredMir 3 64
         (.running (initMachineStateWithCallees s17SymPredMir
           [.scalar ⟨x, 4⟩, .scalar ⟨10, 4⟩] s17Callees)) [] =
-      [(2, 40)] :=
+      [(2, 40)] := by
   rfl
 
 /-- Open-term looped trace: three depth-`2` round trips with symbolic `x`. -/
@@ -5372,7 +6052,7 @@ theorem s17SymLoopPred_periodicTrace (x : Nat) :
     s17PeriodicTrace s17SymLoopPredMir 3 128
         (.running (initMachineStateWithCallees s17SymLoopPredMir
           [.scalar ⟨x, 4⟩, .scalar ⟨10, 4⟩] s17Callees)) [] =
-      [(2, 10), (2, 40), (2, 72), (2, 74), (2, 104)] :=
+      [(2, 10), (2, 40), (2, 72), (2, 74), (2, 104)] := by
   rfl
 
 /-! ### 17f. Modular external calls with computed (thunked) arguments
@@ -5465,7 +6145,7 @@ theorem s17ModCaller_check :
         "sym_test::s17_ext" 1 (.some s17ExtReqMir) s17ExtEnsMir [.scalar ⟨13, 4⟩] = false ∧
     checkMirRustModularPinnedSpec 32 64 s17ModCallerMir (.some s17ModEnsMir)
         "sym_test::s17_wrong_ext" 1 (.some s17ExtReqMir) s17ExtEnsMir [.scalar ⟨10, 4⟩] = false :=
-  ⟨rfl, rfl, rfl⟩
+  ⟨by rfl, by rfl, by rfl⟩
 
 theorem s17ModCallerPinned_verified :
     ModularVerificationResult
@@ -5565,6 +6245,7 @@ theorem local_and_qualified_probe_resolve :
           []
           emptyMemory)) =
       (MirDiffTag.normalScalar 1 1, "none") :=
-  ⟨rfl, rfl⟩
+  ⟨by rfl,
+   Anneal.Rustc.V2026_06_01.SymbolicEvalTests.confirm_probe_ub_transmute_invalid_enum_tag__b7_c29⟩
 
 end MiriOracleShadowCompatCheck

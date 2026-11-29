@@ -15,9 +15,11 @@ the repository root.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -1388,26 +1390,778 @@ class LayoutUnitTests(unittest.TestCase):
         self.assertTrue(cph.is_hrs_path("theory/T.lean", True, solo))
 
 
+class InternalHygieneMixin:
+    """`internal-path` and `internal-reference` checks in one layout.
+
+    Banned tokens are built from parts so that this file contains none.
+    """
+
+    ROOT = ""
+    LAYOUT = "standalone"
+    CLI = "cp" + "L"
+    CLIENT = "JET" + "SKI"
+    MOUNT = "/x" + "20/teams"
+    USER = "mark" + "dittmer"
+    WORKSTATION = "/usr/local/" + "google"
+
+    def internal(self, *args: str, key: str = "findings", **kw) -> set[tuple]:
+        """Internal findings as `(check, path, line, label)` tuples."""
+        out = set()
+        for f in self.run_check(*args, **kw)[1][key]:
+            if f["check"] == "internal-reference":
+                label = f["message"].split("(", 1)[1].split(")", 1)[0]
+                out.add((f["check"], f["path"], f["line"], label))
+            elif f["check"] == "internal-path":
+                out.add((f["check"], f["path"], f["line"], None))
+        return out
+
+    def ref(self, rel: str, line: int, label: str) -> tuple:
+        return ("internal-reference", self.ROOT + rel, line, label)
+
+    def seed(self, files: dict[str, str]) -> None:
+        """Commit `files` (relative to `ROOT`) into the `base` branch."""
+        for rel, text in files.items():
+            self.write(self.ROOT + rel, text)
+        self.commit("Seed")
+        git(self.repo, "branch", "-f", "base")
+
+    def test_layout_matches_fixture(self):
+        self.assertEqual(self.assert_clean(base=None)["layout"], self.LAYOUT)
+
+    def test_clean_identifiers_and_prose_pass(self):
+        self.write(self.ROOT + "theory/Clean.lean", HEADER_LEAN
+                   + "def checkPtrL := 1\n-- The coupling of checkPtrR.\n")
+        self.write(self.ROOT + "docs/clean.txt",
+                   "Normal prose: cplx, xcpl, cp-l, x20, remote, fleet.\n")
+        self.commit()
+        self.assertEqual(self.internal(), set())
+        self.assertEqual(self.internal(base=None), set())
+
+    def test_lean_token_in_new_and_modified_files(self):
+        self.write(self.ROOT + "theory/Bad.lean", HEADER_LEAN
+                   + f"def x := 1\n    let (checkPtrTy, {self.CLI}, y) := t\n")
+        self.write(self.ROOT + "ci/existing.py", HEADER_PY
+                   + f"\nVALUE = 1\n# uses {self.CLIENT}\n")
+        self.commit()
+        self.assertEqual(self.internal(), {
+            self.ref("theory/Bad.lean", 9, "internal-cli"),
+            self.ref("ci/existing.py", 10, "internal-client"),
+        })
+
+    def test_every_extension_is_scanned_case_insensitively(self):
+        self.write(self.ROOT + "docs/notes.txt", f"see {self.MOUNT}\n")
+        self.write(self.ROOT + "data/cfg.json",
+                   '{"p": "' + self.WORKSTATION.upper() + '/x"}\n')
+        self.write(self.ROOT + "scripts/tool",
+                   f"#!/bin/sh\necho {self.CLIENT.lower()}\n")
+        self.write(self.ROOT + "crates/a/src/lib.rs",
+                   HEADER_RS + f"// {self.USER.title()}\n")
+        self.commit()
+        expected = {
+            self.ref("docs/notes.txt", 1, "internal-mount"),
+            self.ref("data/cfg.json", 1, "internal-workstation"),
+            self.ref("scripts/tool", 2, "internal-client"),
+            self.ref("crates/a/src/lib.rs", 8, "internal-user-m"),
+        }
+        self.assertEqual(self.internal(), expected)
+        self.assertEqual(self.internal(base=None), expected)
+
+    def test_one_finding_per_label_and_line(self):
+        self.write(self.ROOT + "docs/two.txt",
+                   f"{self.CLI} {self.MOUNT} {self.CLI}\n")
+        self.commit()
+        self.assertEqual(self.internal(), {
+            self.ref("docs/two.txt", 1, "internal-cli"),
+            self.ref("docs/two.txt", 1, "internal-mount"),
+        })
+        lines = [f for f in self.findings()
+                 if f["check"] == "internal-reference"]
+        self.assertEqual(len(lines), 2, lines)
+
+    def test_banned_paths(self):
+        banned = ["HANDOFF.md", "docs/PROGRESS.md", "REPRODUCE-1.md",
+                  "skills/adversarial-rounds/SKILL.md",
+                  "skills/hierarchical-supervision/tool.py"]
+        allowed = ["docs/MY-HANDOFF.md", "HANDOFF.md.txt", "handoff.md",
+                   "skills/adversarial-roundsx/SKILL.md", "docs/skills/"
+                   "adversarial-rounds/SKILL.md"]
+        for rel in banned + allowed:
+            self.write(self.ROOT + rel, "Clean text.\n")
+        self.commit()
+        expected = {("internal-path", self.ROOT + rel, None, None)
+                    for rel in banned}
+        self.assertEqual(self.internal(), expected)
+        self.assertEqual(self.internal(base=None), expected)
+
+    def test_renamed_and_deleted_baton_paths(self):
+        self.seed({"docs/notes.md": HEADER_MD})
+        git(self.repo, "mv", self.ROOT + "docs/notes.md",
+            self.ROOT + "docs/HANDOFF.md")
+        self.commit()
+        self.assertEqual(self.internal(), {
+            ("internal-path", self.ROOT + "docs/HANDOFF.md", None, None)})
+        self.seed({})
+        git(self.repo, "rm", "-q", self.ROOT + "docs/HANDOFF.md")
+        self.commit()
+        self.assertEqual(self.internal(), set())
+
+    def test_vendored_corpora_are_excluded(self):
+        # Vendored paths never fail here, but the ones whose content
+        # `ci/test_repo_hygiene.py` still scans are reported as warnings, as
+        # are banned names anywhere in them.
+        expected = set()
+        for prefix in cph.LAYOUTS[self.LAYOUT].excluded:
+            self.write(prefix + "up/x.txt", f"{self.CLI} {self.MOUNT}\n")
+            self.write(prefix + "HANDOFF.md", "x\n")
+            expected.add(("internal-path", prefix + "HANDOFF.md", None, None))
+            if not prefix[len(self.ROOT):].startswith(
+                    cph.REPO_HYGIENE_EXCLUDED_PREFIXES):
+                expected |= {
+                    ("internal-reference", prefix + "up/x.txt", 1, label)
+                    for label in ("internal-cli", "internal-mount")}
+        self.commit()
+        for base in ("base", None):
+            code, report = self.run_check(base=base)
+            self.assertEqual(code, 0, report)
+            self.assertEqual(self.internal(base=base), set())
+            self.assertEqual(self.internal(base=base, key="warnings"),
+                             expected)
+        # Renaming a scanned vendored file into scope turns warnings into
+        # findings on every line.
+        scanned = [p for p in cph.LAYOUTS[self.LAYOUT].excluded
+                   if not p[len(self.ROOT):].startswith(
+                       cph.REPO_HYGIENE_EXCLUDED_PREFIXES)][0]
+        git(self.repo, "branch", "-f", "base")
+        (self.repo / self.ROOT / "docs").mkdir(parents=True, exist_ok=True)
+        git(self.repo, "mv", scanned + "up/x.txt", self.ROOT + "docs/x.txt")
+        self.commit()
+        self.assertEqual(self.internal(), {
+            self.ref("docs/x.txt", 1, "internal-cli"),
+            self.ref("docs/x.txt", 1, "internal-mount"),
+        })
+
+    def test_vendored_edits_warn_on_added_lines_only(self):
+        vendor = [p for p in cph.LAYOUTS[self.LAYOUT].excluded
+                  if not p[len(self.ROOT):].startswith(
+                      cph.REPO_HYGIENE_EXCLUDED_PREFIXES)][0]
+        filler = "".join(f"filler line {i}\n" for i in range(20))
+        self.write(vendor + "up/old.txt", f"old {self.MOUNT}\n" + filler)
+        self.commit("Seed")
+        git(self.repo, "branch", "-f", "base")
+        self.write(vendor + "up/old.txt",
+                   f"old {self.MOUNT}\n" + filler + f"new {self.CLI}\n")
+        self.commit()
+        self.assertEqual(self.internal(key="warnings"), {
+            ("internal-reference", vendor + "up/old.txt", 22,
+             "internal-cli")})
+        self.assertEqual(self.internal(), set())
+
+    def test_rename_into_scope_scans_every_line(self):
+        vendor = cph.LAYOUTS[self.LAYOUT].excluded[0]
+        self.write(vendor + "up/Raw.lean",
+                   f"def raw := 1\n-- {self.CLI}\n")
+        self.commit("Seed")
+        git(self.repo, "branch", "-f", "base")
+        (self.repo / self.ROOT / "theory").mkdir(parents=True, exist_ok=True)
+        git(self.repo, "mv", vendor + "up/Raw.lean",
+            self.ROOT + "theory/Raw.lean")
+        self.commit()
+        self.assertEqual(self.internal(), {
+            self.ref("theory/Raw.lean", 2, "internal-cli")})
+
+    def test_untouched_lines_do_not_fail_a_change(self):
+        # Shared filler keeps the edited file recognizably renamed below.
+        filler = "".join(f"filler line {i}\n" for i in range(20))
+        old = f"old {self.MOUNT}\n"
+        self.seed({"docs/legacy.txt": "line one\n" + old + filler})
+        self.write(self.ROOT + "docs/legacy.txt", "line 1\n" + old + filler)
+        self.commit()
+        self.assertEqual(self.internal(), set())
+        # A rename within scope adds no lines either.
+        git(self.repo, "mv", self.ROOT + "docs/legacy.txt",
+            self.ROOT + "docs/moved.txt")
+        self.commit()
+        self.assertEqual(self.internal(), set())
+        self.write(self.ROOT + "docs/moved.txt",
+                   "line 1\n" + old + filler + f"new {self.CLI}\n")
+        self.commit()
+        self.assertEqual(self.internal(), {
+            self.ref("docs/moved.txt", 23, "internal-cli")})
+        # Tree mode still reports the pre-existing reference.
+        self.assertEqual(self.internal(base=None), {
+            self.ref("docs/moved.txt", 2, "internal-mount"),
+            self.ref("docs/moved.txt", 23, "internal-cli"),
+        })
+
+    def test_removing_references_is_clean(self):
+        self.seed({"docs/a.txt": f"keep\n{self.CLI}\n",
+                   "docs/b.txt": f"{self.MOUNT}\n"})
+        self.write(self.ROOT + "docs/a.txt", "keep\n")
+        git(self.repo, "rm", "-q", self.ROOT + "docs/b.txt")
+        self.commit()
+        self.assertEqual(self.internal(), set())
+
+    def test_binary_blobs_skip_only_short_patterns(self):
+        # A NUL byte early in the blob makes it binary, as Git decides. Short
+        # literals match random bytes too often to check there, but longer
+        # ones are still caught, so a NUL cannot hide a whole file.
+        path = self.repo / self.ROOT / "assets" / "blob.bin"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        png = b"\x89PNG\r\n\x1a\n\xff\xfe " + self.CLI.encode() + b" \x00"
+        path.write_bytes(png + b"\n\x80\n")
+        self.commit()
+        for base in ("base", None):
+            code, report = self.run_check(base=base)
+            self.assertEqual(code, 0, report)
+            self.assertEqual(report["findings"], [], report)
+        path.write_bytes(png + b" " + self.MOUNT.encode() + b"\n\x80\n")
+        self.commit()
+        expected = {self.ref("assets/blob.bin", 3, "internal-mount")}
+        self.assertEqual(self.internal(), expected)
+        self.assertEqual(self.internal(base=None), expected)
+
+    def test_valid_utf8_with_nul_bytes_is_scanned(self):
+        path = self.repo / self.ROOT / "assets" / "data.bin"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"\x00\x01\n" + self.MOUNT.encode() + b"\x00\n")
+        self.commit()
+        self.assertEqual(self.internal(), {
+            self.ref("assets/data.bin", 2, "internal-mount")})
+
+    def test_symlink_target_is_scanned(self):
+        link = self.repo / self.ROOT / "docs" / "link"
+        link.parent.mkdir(parents=True, exist_ok=True)
+        os.symlink(self.MOUNT + "/x", link)
+        self.commit()
+        expected = {self.ref("docs/link", 1, "internal-mount")}
+        self.assertEqual(self.internal(), expected)
+        self.assertEqual(self.internal(base=None), expected)
+
+    def test_commit_messages_are_not_scanned(self):
+        self.write(self.ROOT + "docs/clean.txt", "Clean.\n")
+        self.commit(f"[ci] Add a note\n\nThanks to {self.USER} and "
+                    f"{self.CLI}.\n\n{TRAILER}\n")
+        self.assert_clean()
+
+    def test_binary_to_text_transition_scans_short_patterns_without_false_blame(
+        self,
+    ):
+        # At `base`, `del_bad.bin` and `edit_head.bin` hold only the short CLI
+        # token and pass tree mode as binary blobs. Turning either into text
+        # (even by deleting a line with zero added lines, or editing line 1)
+        # brings that short token into scope, while an untouched long pattern
+        # in `legacy_long.bin` is not falsely blamed on an unrelated edit.
+        del_path = self.repo / self.ROOT / "assets" / "del_bad.bin"
+        edit_path = self.repo / self.ROOT / "assets" / "edit_head.bin"
+        del_path.parent.mkdir(parents=True, exist_ok=True)
+        del_path.write_bytes(b"\x00\xff\n" + self.CLI.encode() + b"\n")
+        edit_path.write_bytes(b"\x00\xff\n" + self.CLI.encode() + b"\n")
+        self.commit("Seed binary blobs with short pattern")
+        git(self.repo, "branch", "-f", "base")
+        self.assertEqual(self.internal(base=None), set())
+        del_path.write_bytes(self.CLI.encode() + b"\n")
+        edit_path.write_bytes(b"clean header\n" + self.CLI.encode() + b"\n")
+        self.commit()
+        expected = {
+            self.ref("assets/del_bad.bin", 1, "internal-cli"),
+            self.ref("assets/edit_head.bin", 2, "internal-cli"),
+        }
+        self.assertEqual(self.internal(), expected)
+        self.assertEqual(self.internal(base=None), expected)
+
+        # Now seed a binary blob carrying a pre-existing long reference on
+        # line 2; turning line 1 into clean UTF-8 must not blame line 2 in
+        # diff mode, though tree mode still reports it.
+        del_path.unlink()
+        edit_path.unlink()
+        legacy = self.repo / self.ROOT / "assets" / "legacy_long.bin"
+        legacy.write_bytes(b"\x00\xff\nold " + self.MOUNT.encode()
+                           + b"\ntail\n")
+        self.commit("Seed legacy long-pattern binary")
+        git(self.repo, "branch", "-f", "base")
+        legacy.write_bytes(b"clean\nold " + self.MOUNT.encode() + b"\ntail\n")
+        self.commit()
+        self.assertEqual(self.internal(), set())
+        self.assertEqual(self.internal(base=None), {
+            self.ref("assets/legacy_long.bin", 2, "internal-mount")})
+
+    def test_non_utf8_text_is_scanned(self):
+        # A stray invalid byte must not hide a text file's references.
+        legacy = self.repo / self.ROOT / "docs" / "legacy.txt"
+        legacy.parent.mkdir(parents=True, exist_ok=True)
+        legacy.write_bytes(b"old \xff " + self.CLI.encode() + b"\nline two\n")
+        self.commit("Seed")
+        git(self.repo, "branch", "-f", "base")
+        # Pre-existing lines of a text file stay out of a diff-mode change.
+        legacy.write_bytes(b"old \xff " + self.CLI.encode() + b"\nline 2\n")
+        latin1 = self.repo / self.ROOT / "docs" / "latin1.txt"
+        latin1.write_bytes(b"caf\xe9\n" + self.MOUNT.encode() + b"\n")
+        self.commit()
+        self.assertEqual(self.internal(), {
+            self.ref("docs/latin1.txt", 2, "internal-mount")})
+        self.assertEqual(self.internal(base=None), {
+            self.ref("docs/latin1.txt", 2, "internal-mount"),
+            self.ref("docs/legacy.txt", 1, "internal-cli"),
+        })
+        # Appending an invalid byte cannot hide a newly added reference.
+        legacy.write_bytes(b"old \xff " + self.CLI.encode() + b"\nline 2\n"
+                           + self.MOUNT.encode() + b" \x80\n")
+        self.commit()
+        self.assertIn(self.ref("docs/legacy.txt", 3, "internal-mount"),
+                      self.internal())
+
+    def test_submodule_entries_and_typechange(self):
+        sub_sha = git(self.repo, "rev-parse", "HEAD").strip()
+        clean_sub = self.ROOT + "third_party/sub"
+        git(self.repo, "update-index", "--add", "--cacheinfo",
+            f"160000,{sub_sha},{clean_sub}")
+        git(self.repo, "commit", "-q", "-m", GOOD_MESSAGE)
+        self.assert_clean()
+        self.assert_clean(base=None)
+
+        # A gitlink at a banned path reports `internal-path` (exit 1) rather
+        # than crashing with `GitError` (exit 2) when `cat-file blob` runs.
+        git(self.repo, "branch", "-f", "base")
+        baton_sub = self.ROOT + "HANDOFF.md"
+        skill_sub = self.ROOT + "skills/adversarial-rounds/sub"
+        git(self.repo, "update-index", "--add", "--cacheinfo",
+            f"160000,{sub_sha},{baton_sub}")
+        git(self.repo, "update-index", "--add", "--cacheinfo",
+            f"160000,{sub_sha},{skill_sub}")
+        git(self.repo, "commit", "-q", "-m", GOOD_MESSAGE)
+        expected_paths = {
+            ("internal-path", baton_sub, None, None),
+            ("internal-path", skill_sub, None, None),
+        }
+        code, _ = self.run_check()
+        self.assertEqual(code, 1)
+        self.assertEqual(self.internal(), expected_paths)
+        self.assertEqual(self.internal(base=None), expected_paths)
+
+        # Replacing a submodule (`160000`) with a regular file (`100644`)
+        # scans the new blob's lines.
+        git(self.repo, "rm", "-q", "--cached", baton_sub, skill_sub)
+        git(self.repo, "commit", "-q", "-m", GOOD_MESSAGE)
+        git(self.repo, "branch", "-f", "base")
+        git(self.repo, "rm", "-q", "--cached", clean_sub)
+        self.write(clean_sub, f"now a blob with {self.CLI}\n")
+        self.commit()
+        self.assertEqual(self.internal(), {
+            self.ref("third_party/sub", 1, "internal-cli")})
+
+    def test_source_prose_and_symlinks_ignore_nul_plus_invalid_utf8(self):
+        # Combining NUL and invalid UTF-8 in source, prose, config, or symlink
+        # entries must not classify them as binary to hide banned references.
+        md = self.repo / self.ROOT / "docs" / "sneaky.md"
+        txt = self.repo / self.ROOT / "docs" / "sneaky.txt"
+        lean = self.repo / self.ROOT / "theory" / "Sneaky.lean"
+        cfg = self.repo / self.ROOT / "data" / "sneaky.json"
+        sh = self.repo / self.ROOT / "scripts" / "helper"
+        md.parent.mkdir(parents=True, exist_ok=True)
+        lean.parent.mkdir(parents=True, exist_ok=True)
+        cfg.parent.mkdir(parents=True, exist_ok=True)
+        sh.parent.mkdir(parents=True, exist_ok=True)
+        md.write_bytes(HEADER_MD.encode() + b"\x00\xff\n"
+                       + self.MOUNT.encode() + b"\n")
+        txt.write_bytes(b"\x00\xff\n" + self.CLI.encode() + b"\n")
+        lean.write_bytes(HEADER_LEAN.encode() + b"-- \x00\xff\n"
+                         + f"def x := {self.CLI}\n".encode())
+        cfg.write_bytes(b'{"k": "\x00\xff ' + self.CLIENT.encode() + b'"}\n')
+        sh.write_bytes(b"#!/bin/sh\n# \x00\xff\necho "
+                       + self.CLI.encode() + b"\n")
+
+        # A crafted `120000` symlink blob containing NUL + 0xff is also text.
+        sym_oid = subprocess.run(
+            ["git", "-C", str(self.repo), "hash-object", "-w", "--stdin"],
+            input=self.WORKSTATION.encode() + b"\x00\xff",
+            capture_output=True, check=True,
+        ).stdout.decode().strip()
+        git(self.repo, "add", "-A")
+        git(self.repo, "update-index", "--add", "--cacheinfo",
+            f"120000,{sym_oid},{self.ROOT}docs/raw_link")
+        git(self.repo, "commit", "-q", "-m", GOOD_MESSAGE)
+        expected = {
+            self.ref("docs/sneaky.md", 9, "internal-mount"),
+            self.ref("docs/sneaky.txt", 2, "internal-cli"),
+            self.ref("theory/Sneaky.lean", 9, "internal-cli"),
+            self.ref("data/sneaky.json", 1, "internal-client"),
+            self.ref("scripts/helper", 3, "internal-cli"),
+            self.ref("docs/raw_link", 1, "internal-workstation"),
+        }
+        self.assertEqual(self.internal(), expected)
+        self.assertEqual(self.internal(base=None), expected)
+
+    def test_rename_from_binary_to_text_extension_scans_all_lines(self):
+        # At `base`, `.bin` with NUL + 0xff is skipped as binary; renaming it
+        # untouched (`R100`) to `.md` brings it into text scope at `head`.
+        raw_bin = self.repo / self.ROOT / "assets" / "payload.bin"
+        raw_bin.parent.mkdir(parents=True, exist_ok=True)
+        raw_bin.write_bytes(HEADER_MD.encode() + b"\x00\xff\n"
+                            + self.CLI.encode() + b"\n")
+        self.commit("Seed binary payload")
+        git(self.repo, "branch", "-f", "base")
+        (self.repo / self.ROOT / "docs").mkdir(parents=True, exist_ok=True)
+        git(self.repo, "mv", self.ROOT + "assets/payload.bin",
+            self.ROOT + "docs/payload.md")
+        self.commit()
+        expected = {self.ref("docs/payload.md", 9, "internal-cli")}
+        self.assertEqual(self.internal(), expected)
+        self.assertEqual(self.internal(base=None), expected)
+
+    def test_banned_skill_entry_without_trailing_slash(self):
+        # A symlink or gitlink placed directly at `skills/<banned>` has no
+        # trailing slash in `ls-tree` / `ls-files`, and must still be flagged.
+        sub_sha = git(self.repo, "rev-parse", "HEAD").strip()
+        sym_dir = self.repo / self.ROOT / "skills"
+        sym_dir.mkdir(parents=True, exist_ok=True)
+        os.symlink("../docs", sym_dir / "adversarial-rounds")
+        os.symlink("../docs", sym_dir / "adversarial-roundsx")
+        git(self.repo, "add", "-A")
+        git(self.repo, "update-index", "--add", "--cacheinfo",
+            f"160000,{sub_sha},{self.ROOT}skills/hierarchical-supervision")
+        git(self.repo, "commit", "-q", "-m", GOOD_MESSAGE)
+        expected = {
+            ("internal-path", self.ROOT + "skills/adversarial-rounds",
+             None, None),
+            ("internal-path", self.ROOT + "skills/hierarchical-supervision",
+             None, None),
+        }
+        self.assertEqual(self.internal(), expected)
+        self.assertEqual(self.internal(base=None), expected)
+
+
+class MonorepoInternalHygieneTests(InternalHygieneMixin, RepoTestCase):
+    ROOT = "anneal/"
+    LAYOUT = "monorepo"
+
+    def test_root_paths_outside_anneal_are_out_of_scope(self):
+        self.write("ci/x.txt", f"{self.CLI}\n")
+        self.write("HANDOFF.md", "x\n")
+        self.write("skills/adversarial-rounds/SKILL.md", "x\n")
+        self.commit("not Anneal")
+        self.assertEqual(self.internal(), set())
+        self.assertEqual(self.internal(base=None), set())
+
+    def test_integration_paths_are_in_scope(self):
+        self.write(".github/workflows/anneal.yml", f"# {self.CLI}\n")
+        self.write("zerocopy/proofs/01_x/PROGRESS.md", "x\n")
+        self.commit()
+        expected = {
+            ("internal-reference", ".github/workflows/anneal.yml", 1,
+             "internal-cli"),
+            ("internal-path", "zerocopy/proofs/01_x/PROGRESS.md", None, None),
+        }
+        self.assertEqual(self.internal(), expected)
+        self.assertEqual(self.internal(base=None), expected)
+
+
+class StandaloneInternalHygieneTests(InternalHygieneMixin,
+                                     StandaloneRepoTestCase):
+    ROOT = ""
+    LAYOUT = "standalone"
+
+    def text_run(self) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, "-I", "-B", str(SCRIPT), "--repo",
+             str(self.repo), "--base", "base"],
+            capture_output=True, text=True, check=False,
+        )
+
+    def test_text_report_names_path_line_and_label_only(self):
+        # Findings carry the path, the 1-based line, and the pattern label,
+        # never the matched token, so CI logs do not repeat it.
+        self.write("docs/x.txt", f"ok\nsee {self.MOUNT}\n")
+        self.write("HANDOFF.md", "x\n")
+        self.commit()
+        res = self.text_run()
+        self.assertEqual(res.returncode, 1, res.stderr)
+        self.assertIn("[internal-reference] docs/x.txt:2: internal-"
+                      "infrastructure reference (internal-mount)", res.stderr)
+        self.assertIn("[internal-path] HANDOFF.md: ephemeral agent baton",
+                      res.stderr)
+        self.assertNotIn(self.MOUNT, res.stderr + res.stdout)
+        # Vendored hits that `ci/test_repo_hygiene.py` checks only warn.
+        git(self.repo, "branch", "-f", "base")
+        self.write("lean-miri/vendor/up/y.txt", f"{self.MOUNT}\n")
+        self.commit()
+        res = self.text_run()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("warning: [internal-reference] "
+                      "lean-miri/vendor/up/y.txt:1: ", res.stderr)
+        self.assertIn("`ci/test_repo_hygiene.py` checks it", res.stderr)
+
+    def test_cross_vendor_and_scope_to_vendor_renames(self):
+        # Moving from unscanned `minirust/vendor/` into scanned
+        # `lean-miri/vendor/` warns on every line (`entered` is true), while
+        # moving an in-scope file into `lean-miri/vendor/` does not re-warn on
+        # untouched pre-existing lines (`entered` is false).
+        self.write("minirust/vendor/up/a.txt", f"old {self.CLI}\n")
+        self.write("docs/legacy.txt", f"old {self.MOUNT}\n")
+        self.commit("Seed unscanned vendor and legacy doc")
+        git(self.repo, "branch", "-f", "base")
+        (self.repo / "lean-miri/vendor/up").mkdir(parents=True, exist_ok=True)
+        git(self.repo, "mv", "minirust/vendor/up/a.txt",
+            "lean-miri/vendor/up/a.txt")
+        git(self.repo, "mv", "docs/legacy.txt",
+            "lean-miri/vendor/up/legacy.txt")
+        self.commit()
+        self.assertEqual(self.internal(), set())
+        self.assertEqual(self.internal(key="warnings"), {
+            ("internal-reference", "lean-miri/vendor/up/a.txt", 1,
+             "internal-cli")})
+
+    def test_unscanned_vendor_edits_skip_base_tree_lookup(self):
+        self.write("minirust/vendor/up/a.txt", "v1\n")
+        base_sha = self.commit("Seed minirust vendor")
+        self.write("minirust/vendor/up/a.txt", f"v2 {self.CLI}\n")
+        head_sha = self.commit()
+        real_git = cph.Git(self.repo)
+        queried_commits: list[str] = []
+        orig = real_git.tree_records
+
+        def spy(commit: str, paths: list[str] | None = None):
+            queried_commits.append(commit)
+            return orig(commit, paths)
+
+        real_git.tree_records = spy  # type: ignore[method-assign]
+        files = cph.changed_files(real_git, base_sha, head_sha)
+        errs, warns = cph.internal_findings(
+            real_git, head_sha, cph.STANDALONE, files, base_sha)
+        self.assertEqual((errs, warns), ([], []))
+        self.assertEqual(queried_commits, [head_sha])
+
+
+class InternalUnitTests(unittest.TestCase):
+    CLI = InternalHygieneMixin.CLI
+
+    def naive(self, text: str) -> list[tuple[int, str]]:
+        return [(n, label)
+                for n, line in enumerate(text.split("\n"), 1)
+                for label, pat in cph.BANNED_CONTENT_PATTERNS
+                if pat.search(line)]
+
+    def test_hits_report_lines_and_labels(self):
+        text = f"a\n{self.CLI} x\r\nb\f{self.CLI}\n"
+        self.assertEqual(cph.internal_reference_hits(text),
+                         [(2, "internal-cli"), (3, "internal-cli")])
+        self.assertEqual(cph.internal_reference_hits(text, set()), [])
+        self.assertEqual(cph.internal_reference_hits(text, {1, 4}), [])
+        self.assertEqual(cph.internal_reference_hits(text, {3}),
+                         [(3, "internal-cli")])
+
+    def test_literal_screen_agrees_with_the_patterns(self):
+        samples = ["", "plain", "cplx xcpl", "\u0130\u0131\u017f\u212a"]
+        for (label, pat), lit in zip(cph.BANNED_CONTENT_PATTERNS,
+                                     cph._BANNED_LITERALS):
+            for variant in (lit, lit.upper(), lit.title()):
+                samples += [variant, f"x {variant} y", f"a\n{variant}\nb",
+                            f"_{variant}_", f"\u2200 {variant}"]
+            # Non-ASCII characters that IGNORECASE equates with ASCII.
+            for src, dst in cph._FOLD_EXTRA:
+                samples.append(lit.replace(dst, src))
+        for text in samples:
+            with self.subTest(text=text):
+                self.assertEqual(cph.internal_reference_hits(text),
+                                 self.naive(text))
+
+    def test_literals_are_plain_text(self):
+        for (label, pat), lit in zip(cph.BANNED_CONTENT_PATTERNS,
+                                     cph._BANNED_LITERALS):
+            with self.subTest(label=label):
+                self.assertEqual(pat.flags & re.IGNORECASE, re.IGNORECASE)
+                self.assertFalse(set(lit) & set(".^$*+?{}[]|()\\"), lit)
+                self.assertTrue(pat.search(lit), lit)
+
+    def test_fold_extra_covers_every_case_insensitive_code_point(self):
+        chars = sorted(set("".join(cph._BANNED_LITERALS)))
+        cls = re.compile("[" + "".join(re.escape(c) for c in chars) + "]",
+                         re.IGNORECASE)
+        for cp in range(0x80, 0x110000):
+            if 0xD800 <= cp < 0xE000 or not cls.fullmatch(chr(cp)):
+                continue
+            folded = cph._fold(chr(cp))
+            with self.subTest(cp=hex(cp)):
+                self.assertEqual(len(folded), 1)
+                self.assertTrue(
+                    re.fullmatch(re.escape(folded), chr(cp), re.IGNORECASE))
+                self.assertIn(folded, chars)
+
+    def test_path_messages(self):
+        mono, solo = cph.MONOREPO, cph.STANDALONE
+        for path, layout in (("HANDOFF.md", solo), ("a/PROGRESS.md", solo),
+                             ("REPRODUCE.md", solo),
+                             ("anneal/HANDOFF.md", mono),
+                             ("skills/adversarial-rounds", solo),
+                             ("skills/adversarial-rounds/x", solo),
+                             ("anneal/skills/hierarchical-supervision", mono),
+                             ("anneal/skills/hierarchical-supervision/x",
+                              mono)):
+            self.assertIsNotNone(cph.internal_path_message(path, layout), path)
+        for path, layout in (("HANDOFF.mdx", solo), ("xHANDOFF.md", solo),
+                             ("skills/adversarial-roundsx", solo),
+                             ("skills/adversarial-rounds/x", mono),
+                             ("anneal/skills/adversarial-rounds/x", solo),
+                             ("skills/other/x", solo)):
+            self.assertIsNone(cph.internal_path_message(path, layout), path)
+
+    def test_decode_blob(self):
+        dec = cph.decode_blob
+        self.assertEqual(dec(b"ok\n"), ("ok\n", False))
+        # Valid UTF-8 is text even with NUL bytes.
+        self.assertEqual(dec(b"\x00ok"), ("\x00ok", False))
+        self.assertEqual(dec(b"\x00\xff"), ("\x00\ufffd", True))
+        self.assertEqual(dec(b"\x00\xff", "assets/blob.bin"),
+                         ("\x00\ufffd", True))
+        # Symlinks, shebang scripts, and source/prose/config paths are text.
+        for path in ("docs/note.MD", "notes.txt", "AGENTS.md", "lakefile.toml",
+                     "data/x.json", "LICENSE-MIT", "Makefile"):
+            self.assertEqual(dec(b"\x00\xff", path), ("\x00\ufffd", False))
+        self.assertEqual(dec(b"#!/bin/sh\n\x00\xff"),
+                         ("#!/bin/sh\n\x00\ufffd", False))
+        self.assertEqual(dec(b"\x00\xff", is_symlink=True),
+                         ("\x00\ufffd", False))
+        self.assertEqual(dec(b"a\xff\nb"), ("a\ufffd\nb", False))
+        # Git only sniffs the first 8000 bytes for NUL.
+        late = b"x" * 8000 + b"\x00\xff"
+        self.assertFalse(dec(late)[1])
+        self.assertTrue(dec(late[1:])[1])
+        # A truncated sequence before a line feed keeps the line count.
+        text, _ = dec(b"a\xe2\x82\nb\n")
+        self.assertEqual(text.split("\n"), ["a\ufffd", "b", ""])
+
+    def test_binary_scan_skips_only_short_literals(self):
+        short = [label for (label, _), lit in zip(cph.BANNED_CONTENT_PATTERNS,
+                                                  cph._BANNED_LITERALS)
+                 if len(lit) < cph._BINARY_MIN_LITERAL]
+        self.assertEqual(short, ["internal-cli"])
+        for (label, _), lit in zip(cph.BANNED_CONTENT_PATTERNS,
+                                   cph._BANNED_LITERALS):
+            text = f"\x00 {lit} \ufffd\n"
+            hits = cph.internal_reference_hits(text, binary=True)
+            with self.subTest(label=label):
+                self.assertEqual(hits, [] if label in short else [(1, label)])
+
+    def test_every_banned_pattern_matches_and_respects_boundaries(self):
+        for (label, pat), lit in zip(cph.BANNED_CONTENT_PATTERNS,
+                                     cph._BANNED_LITERALS):
+            with self.subTest(label=label):
+                hits = cph.internal_reference_hits(f"prefix {lit} suffix\n")
+                self.assertIn((1, label), hits)
+                if pat.pattern.startswith(r"\b"):
+                    self.assertNotIn(
+                        (1, label),
+                        cph.internal_reference_hits(f"a{lit} suffix\n"))
+                if pat.pattern.endswith(r"\b"):
+                    self.assertNotIn(
+                        (1, label),
+                        cph.internal_reference_hits(f"prefix {lit}z\n"))
+
+    def test_git_blobs_rejects_malformed_batch_output(self):
+        oid = "a" * 40
+
+        class FakeGit(cph.Git):
+            def __init__(self, payload: bytes):
+                self.payload = payload
+
+            def run(self, *args: str, ok_codes: tuple[int, ...] = (0,),
+                    stdin: bytes | None = None) -> bytes:
+                return self.payload
+
+        self.assertEqual(FakeGit(b"").blobs([]), {})
+        self.assertEqual(FakeGit(f"{oid} blob 2\nhi\n".encode()).blobs([oid]),
+                         {oid: b"hi"})
+        bad_payloads = (
+            b"truncated-without-eol",
+            f"{oid} commit 2\nhi\n".encode(),
+            f"{oid} blob \u00b2\nhi\n".encode(),
+            f"{oid} blob 2\nhiX".encode(),
+            f"{oid} blob 2\nhi\nextra".encode(),
+        )
+        for payload in bad_payloads:
+            with self.subTest(payload=payload):
+                with self.assertRaises(cph.GitError):
+                    FakeGit(payload).blobs([oid])
+
+
+class RepoHygieneParityTests(unittest.TestCase):
+    """`ci/test_repo_hygiene.py` enforces the same definitions as this script.
+
+    The digest pins the pattern set, so that changing it is a deliberate,
+    reviewed edit to this test as well.
+    """
+
+    LABELS = (
+        "internal-client", "internal-service", "internal-cli",
+        "internal-user-m", "internal-user-j", "internal-mount",
+        "internal-remote", "internal-fuse", "internal-sync-bin",
+        "internal-fsd", "internal-proto", "internal-envelope",
+        "internal-workstation", "internal-sidecar-uri", "internal-repo",
+        "internal-team-dir", "internal-placeholder", "internal-flag-remote",
+        "internal-flag-ff", "internal-flag-chk", "internal-sym-sync",
+        "internal-launcher", "internal-bucket-tf", "internal-bucket-wtu",
+        "internal-infra-fsd", "internal-fleet-cfg", "internal-fleet-dir",
+    )
+    DIGEST = (
+        "53f8907db177f95a8a8dcf2fcf40dbc53575db2ee5dcbbdf9fe2f90fb1b5e933"
+    )
+
+    def test_shared_definitions(self):
+        import test_repo_hygiene as trh
+        self.assertIs(trh._BANNED_CONTENT_PATTERNS,
+                      cph.BANNED_CONTENT_PATTERNS)
+        self.assertIs(trh._BANNED_FILENAME_RE, cph.BANNED_FILENAME_RE)
+        self.assertIs(trh._BANNED_INTERNAL_PREFIXES,
+                      cph.BANNED_INTERNAL_PREFIXES)
+        self.assertIs(trh._EXCLUDED_PREFIXES,
+                      cph.REPO_HYGIENE_EXCLUDED_PREFIXES)
+        self.assertEqual(cph.REPO_HYGIENE_EXCLUDED_PREFIXES,
+                         ("minirust/vendor/", "theory/MiniRust/vendor/"))
+        self.assertLessEqual(set(trh._EXCLUDED_PREFIXES),
+                             set(cph.STANDALONE.excluded))
+
+    def test_pinned_definitions(self):
+        pats = cph.BANNED_CONTENT_PATTERNS
+        self.assertEqual(tuple(label for label, _ in pats), self.LABELS)
+        self.assertEqual(len(pats), 27)
+        self.assertEqual(cph.BANNED_FILENAME_RE.pattern,
+                         r"(^|/)(HANDOFF|PROGRESS|REPRODUCE[^/]*)\.md$")
+        self.assertEqual(cph.BANNED_FILENAME_RE.flags, re.UNICODE)
+        self.assertEqual(cph.BANNED_INTERNAL_PREFIXES, (
+            "skills/adversarial-rounds/", "skills/hierarchical-supervision/"))
+        blob = "\n".join(f"{label}\t{pat.pattern}\t{pat.flags}"
+                         for label, pat in pats)
+        self.assertEqual(hashlib.sha256(blob.encode()).hexdigest(),
+                         self.DIGEST)
+
+
 class RepositoryTreeTests(unittest.TestCase):
     def test_checked_in_tree_passes_tree_checks(self):
         here = Path(__file__).resolve().parent
-        res = subprocess.run(
-            ["git", "-C", str(here), "rev-parse", "--show-toplevel"],
-            capture_output=True, text=True, check=False,
-        )
-        if res.returncode != 0:
+        try:
+            repo = cph.Git(here).toplevel().resolve()
+        except cph.GitError:
             self.skipTest("not running from a Git checkout")
-        repo = Path(res.stdout.strip()).resolve()
-        res = subprocess.run(
-            [sys.executable, "-I", "-B", str(SCRIPT), "--repo", str(repo),
-             "--json"],
-            capture_output=True, text=True, check=False,
-        )
+        old_git_dir = os.environ.get("GIT_DIR")
+        os.environ["GIT_DIR"] = "/nonexistent-git-dir"
+        try:
+            res = subprocess.run(
+                [sys.executable, "-I", "-B", str(SCRIPT), "--repo", str(repo),
+                 "--json"],
+                capture_output=True, text=True, check=False,
+            )
+        finally:
+            if old_git_dir is None:
+                os.environ.pop("GIT_DIR", None)
+            else:
+                os.environ["GIT_DIR"] = old_git_dir
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        report = json.loads(res.stdout)
         # The detected layout matches where this file lives.
         rel = SCRIPT.relative_to(repo).as_posix()
         expected = "monorepo" if rel.startswith("anneal/") else "standalone"
-        self.assertEqual(json.loads(res.stdout)["layout"], expected)
+        self.assertEqual(report["layout"], expected)
+        self.assertEqual(report["findings"], [])
+        self.assertEqual(report["warnings"], [])
 
 
 if __name__ == "__main__":

@@ -37,7 +37,15 @@ tree at `--head`:
   block and one `anneal-receipt:v1` JSON footer that binds the checked
   comparison tuple and tree and lists every changed review-surface path
   (`--emit-receipt-footer` prints it).
-
+- `internal-path` and `internal-reference`: ephemeral agent batons
+  (`HANDOFF.md`, `PROGRESS.md`, `REPRODUCE*.md`), internal-only skills, and
+  case-insensitive internal-infrastructure references, with the definitions
+  that `ci/test_repo_hygiene.py` imports. With `--base`, they cover changed
+  paths, the added lines of changed files, and every line of files entering
+  Anneal scope or turning from binary into text; without it, every path and
+  line in scope at `--head`. Binary blobs skip only the shortest patterns
+  (see `decode_blob`), and commit messages are not scanned. Hits in vendored
+  paths that `ci/test_repo_hygiene.py` still checks are warnings.
 - `layout`: the candidate head changes the repository layout that the
   target base uses.
 
@@ -71,7 +79,7 @@ import re
 import subprocess
 import sys
 import tokenize
-from typing import Callable
+from typing import Callable, NamedTuple
 
 SCHEMA = "anneal-pr-hygiene/v1"
 SUBJECT_LIMIT = 72
@@ -173,6 +181,129 @@ HRS_CONFIG_NAMES = {
     ".gitmodules",
 }
 TRUST_TIER_RE = re.compile(r"--\s*anneal-trust-tier:")
+
+# Public-distribution hygiene. `ci/test_repo_hygiene.py` imports these
+# definitions and `internal_reference_hits`, so the two checks cannot drift.
+# Ephemeral agent batons that must never be committed.
+BANNED_FILENAME_RE = re.compile(
+    r"(^|/)(HANDOFF|PROGRESS|REPRODUCE[^/]*)\.md$")
+# Vendored corpora whose content `ci/test_repo_hygiene.py` skips, relative to
+# `Layout.root`; it checks the rest of `Layout.excluded` (see
+# `_hygiene_vendor`).
+REPO_HYGIENE_EXCLUDED_PREFIXES = (
+    "minirust/vendor/",
+    "theory/MiniRust/vendor/",
+)
+# Internal-only skills, relative to `Layout.root`.
+BANNED_INTERNAL_PREFIXES = (
+    "skills/adversarial-rounds/",
+    "skills/hierarchical-supervision/",
+)
+# Internal-infrastructure references, matched case-insensitively per line.
+# Each pattern is built from parts so that this file holds no verbatim
+# banned string and passes its own check.
+BANNED_CONTENT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
+    (label, re.compile(pat, re.IGNORECASE))
+    for label, pat in (
+        ("internal-client", r"\b" + "jet" + r"ski\b"),
+        ("internal-service", r"\b" + "rshell" + r"d\b"),
+        ("internal-cli", r"\b" + "cp" + r"l\b"),
+        ("internal-user-m", r"\b" + "mark" + r"dittmer\b"),
+        ("internal-user-j", r"\b" + "jsw" + r"renn\b"),
+        ("internal-mount", r"/x" + r"20\b"),
+        ("internal-remote", r"/rem" + r"ote/"),
+        ("internal-fuse", r"/mnt/" + r"fuse/"),
+        ("internal-sync-bin", r"remote-" + r"sync\b"),
+        ("internal-fsd", r"remote" + r"fsd\b"),
+        ("internal-proto", r"storage_" + r"remote\b"),
+        ("internal-envelope", r"MessageSet" + r"Payload\b"),
+        ("internal-workstation", r"/usr/local/" + r"google\b"),
+        ("internal-sidecar-uri", r"sidecar:" + r"//"),
+        ("internal-repo", r"anneal-" + r"private\b"),
+        ("internal-team-dir", r"teams/anneal-" + r"agent\b"),
+        ("internal-placeholder", r"Projects/" + r"<"),
+        ("internal-flag-remote", r"--remote-" + r"uri\b"),
+        ("internal-flag-ff", r"--verify-bundle-" + r"ff\b"),
+        ("internal-flag-chk", r"--check-unstable-" + r"ff\b"),
+        ("internal-sym-sync", r"REMOTE_" + r"SYNC"),
+        ("internal-launcher", r"run_capsule_" + r"diff_test"),
+        ("internal-bucket-tf", r"team" + r"food\b"),
+        ("internal-bucket-wtu", r"3p-" + r"wtu\b"),
+        ("internal-infra-fsd", r"x20" + r"fsd\b"),
+        ("internal-fleet-cfg", r"fleet_" + r"node\b"),
+        ("internal-fleet-dir", r"fleet-" + r"management\b"),
+    )
+)
+# A case-insensitive regex pass over the whole tree takes many seconds, so
+# each file is first screened for each pattern's literal text (the pattern
+# without its `\b` anchors) in case-folded form, and only lines holding a
+# literal are matched. `_FOLD_EXTRA` holds the only non-ASCII characters
+# that `re.IGNORECASE` equates with a character of some literal (a unit test
+# checks every code point), mapped so that folding keeps them one character
+# long; `str.lower` alone would leave dotless i and long s unfolded.
+_BANNED_LITERALS = tuple(
+    pat.pattern.replace(r"\b", "").lower()
+    for _, pat in BANNED_CONTENT_PATTERNS
+)
+_FOLD_EXTRA = (("\u0130", "i"), ("\u0131", "i"), ("\u017f", "s"),
+               ("\u212a", "k"))
+# Binary blobs skip literals shorter than this: three case-folded ASCII
+# letters match uniform random bytes about once per 2 MB, while four-character
+# literals match only once per hundreds of megabytes to gigabytes.
+_BINARY_MIN_LITERAL = 4
+
+
+def _fold(text: str) -> str:
+    """Case-fold `text` for the literal screen, keeping its line breaks."""
+    if not text.isascii():
+        for src, dst in _FOLD_EXTRA:
+            if src in text:
+                text = text.replace(src, dst)
+    return text.lower()
+
+
+def internal_reference_hits(
+    text: str,
+    lines: set[int] | None = None,
+    *,
+    binary: bool = False,
+    short_on_all_lines: bool = False,
+) -> list[tuple[int, str]]:
+    """Return a `(line, label)` pair per banned reference in `text`.
+
+    Lines are numbered from 1 and split at LF only, as Git numbers them.
+    `lines`, if given, limits the scan to those line numbers unless
+    `short_on_all_lines` is set (for a binary-to-text transition, where every
+    line newly gains patterns shorter than `_BINARY_MIN_LITERAL` while longer
+    patterns were already in scope on untouched lines). `binary` (see
+    `decode_blob`) skips patterns shorter than `_BINARY_MIN_LITERAL`.
+    """
+    if lines is not None and not lines and not short_on_all_lines:
+        return []
+    folded = _fold(text)
+    present = [
+        (label, pat, lit)
+        for (label, pat), lit in zip(
+            BANNED_CONTENT_PATTERNS, _BANNED_LITERALS)
+        if lit in folded and not (binary and len(lit) < _BINARY_MIN_LITERAL)
+        and (not (lines is not None and not lines)
+             or len(lit) < _BINARY_MIN_LITERAL)
+    ]
+    if not present:
+        return []
+    hits: list[tuple[int, str]] = []
+    # Folding never adds or removes a line feed, so the lines correspond.
+    for lineno, (line, fline) in enumerate(
+            zip(text.split("\n"), folded.split("\n")), 1):
+        in_added = lines is None or lineno in lines
+        if not in_added and not short_on_all_lines:
+            continue
+        for label, pat, lit in present:
+            if not in_added and len(lit) >= _BINARY_MIN_LITERAL:
+                continue
+            if lit in fline and pat.search(line):
+                hits.append((lineno, label))
+    return hits
 
 
 @dataclass(frozen=True)
@@ -317,10 +448,11 @@ class Git:
         self.env["GIT_CONFIG_GLOBAL"] = os.devnull
         self.env["LC_ALL"] = "C"
 
-    def run(self, *args: str, ok_codes: tuple[int, ...] = (0,)) -> bytes:
+    def run(self, *args: str, ok_codes: tuple[int, ...] = (0,),
+            stdin: bytes | None = None) -> bytes:
         res = subprocess.run(
             ["git", *GIT_OPTIONS, *args], cwd=self.repo, env=self.env,
-            capture_output=True, check=False,
+            input=stdin, capture_output=True, check=False,
         )
         if res.returncode not in ok_codes:
             stderr = res.stderr.decode("utf-8", "replace").strip()
@@ -350,6 +482,67 @@ class Git:
         except GitError:
             return None
         return data.decode("utf-8", "replace")
+
+    def tree_records(
+        self, commit: str, paths: list[str] | None = None
+    ) -> dict[str, tuple[str, str, str]]:
+        """Map paths in `commit` to `(mode, object_type, oid)`."""
+        if paths is not None and not paths:
+            return {}
+        extra = (
+            ("--", *paths) if paths is not None and len(paths) <= 256 else ()
+        )
+        keep = set(paths) if paths is not None and not extra else None
+        listing = self.run("ls-tree", "-r", "-z", "--full-tree", commit,
+                           *extra)
+        out: dict[str, tuple[str, str, str]] = {}
+        for entry in listing.decode("utf-8", "surrogateescape").split("\0"):
+            if not entry:
+                continue
+            meta, path = entry.split("\t", 1)
+            if keep is not None and path not in keep:
+                continue
+            parts = meta.split()
+            if len(parts) != 3:
+                raise GitError(f"malformed `git ls-tree` entry {entry[:80]!r}")
+            out[path] = (parts[0], parts[1], parts[2])
+        return out
+
+    def tree_entries(
+        self, commit: str, paths: list[str] | None = None
+    ) -> dict[str, tuple[str, str]]:
+        """Map paths in the tree at `commit` to their object type and ID."""
+        return {
+            path: (kind, oid)
+            for path, (_, kind, oid) in self.tree_records(commit, paths).items()
+        }
+
+    def blobs(self, oids: list[str]) -> dict[str, bytes]:
+        """Read many blobs with a single `git cat-file --batch`."""
+        unique = list(dict.fromkeys(oids))
+        if not unique:
+            return {}
+        data = self.run("cat-file", "--batch",
+                        stdin="".join(f"{o}\n" for o in unique).encode())
+        out: dict[str, bytes] = {}
+        pos = 0
+        for oid in unique:
+            eol = data.find(b"\n", pos)
+            if eol < 0:
+                raise GitError("truncated `git cat-file --batch` output")
+            header = data[pos:eol].decode("utf-8", "replace").split()
+            if (len(header) != 3 or header[0] != oid or header[1] != "blob"
+                    or not (header[2].isascii() and header[2].isdecimal())):
+                raise GitError(f"cannot read blob {oid}: {' '.join(header)}")
+            start = eol + 1
+            end = start + int(header[2])
+            if data[end:end + 1] != b"\n":
+                raise GitError("malformed `git cat-file --batch` output")
+            out[oid] = data[start:end]
+            pos = end + 1
+        if pos != len(data):
+            raise GitError("trailing bytes in `git cat-file --batch` output")
+        return out
 
 
 # ---------------------------------------------------------------------------
@@ -1552,6 +1745,234 @@ def crr_parity_findings(git: Git, head: str,
     return []
 
 
+def internal_path_message(path: str, layout: Layout = MONOREPO) -> str | None:
+    """Why `path` must not be committed, or `None` if it may be."""
+    if BANNED_FILENAME_RE.search(path):
+        return ("ephemeral agent baton; keep handoff, progress, and "
+                "reproduction notes out of the repository")
+    if (path.startswith(layout.root)
+            and (path[len(layout.root):] + "/").startswith(
+                BANNED_INTERNAL_PREFIXES)):
+        return "internal-only skill; keep it out of the repository"
+    return None
+
+
+# Git's own binary heuristic looks for a NUL byte this far into a blob.
+_BINARY_SNIFF_BYTES = 8000
+# Source, prose, and structured config extensions are never treated as binary
+# blobs even when both a NUL byte and an invalid UTF-8 byte appear (matching
+# `blob_text` in the header, wrap, review-round-id, and citation checks).
+ALWAYS_TEXT_EXTS = (
+    HEADER_EXTS
+    | {".txt", ".rst", ".json", ".lock", ".cfg", ".ini", ".csv", ".xml",
+       ".svg", ".html", ".css", ".js", ".ts", ".c", ".h", ".cc", ".cpp"}
+)
+
+
+ALWAYS_TEXT_NAMES = HRS_CONFIG_NAMES | {
+    "Makefile", "Dockerfile", "Justfile", ".gitignore", ".dockerignore",
+}
+
+
+def _always_text_path(path: str, is_symlink: bool = False) -> bool:
+    if is_symlink or not path:
+        return is_symlink
+    p = Path(path)
+    return (
+        p.suffix.lower() in ALWAYS_TEXT_EXTS
+        or p.name in ALWAYS_TEXT_NAMES
+        or p.name.startswith(("lakefile", "rust-toolchain", "LICENSE"))
+    )
+
+
+def decode_blob(
+    raw: bytes, path: str = "", *, is_symlink: bool = False
+) -> tuple[str, bool]:
+    """Decode a blob for the internal-reference scan.
+
+    Returns the text, with U+FFFD for invalid UTF-8 (replacement never
+    consumes a line feed, so line numbers are kept), and whether the blob is
+    binary: not valid UTF-8, holding a NUL byte in its first 8000 bytes as
+    Git decides, not starting with a `#!` shebang, and neither a symlink nor
+    a known source, prose, or config path (`_always_text_path`). Binary blobs
+    are still scanned, but only for patterns at least `_BINARY_MIN_LITERAL`
+    characters long, so no byte trick hides a file entirely.
+    """
+    try:
+        return raw.decode("utf-8"), False
+    except UnicodeDecodeError:
+        binary = (
+            not _always_text_path(path, is_symlink)
+            and not raw.startswith(b"#!")
+            and b"\0" in raw[:_BINARY_SNIFF_BYTES]
+        )
+        return raw.decode("utf-8", "replace"), binary
+
+
+def _hygiene_vendor(path: str, layout: Layout) -> bool:
+    """Whether `path` is a vendored path under `Layout.root`.
+
+    Such paths skip this script's lint, but `ci/test_repo_hygiene.py` still
+    checks their names and, outside `REPO_HYGIENE_EXCLUDED_PREFIXES`, their
+    content.
+    """
+    return path.startswith(layout.root) and path.startswith(layout.excluded)
+
+
+def _hygiene_scans_content(path: str, layout: Layout) -> bool:
+    return layout.in_scope(path) or (
+        _hygiene_vendor(path, layout)
+        and not path[len(layout.root):].startswith(
+            REPO_HYGIENE_EXCLUDED_PREFIXES))
+
+
+class _ScanItem(NamedTuple):
+    """A blob to scan for internal references, with its `base` blob if any.
+
+    `lines` limits the scan to those line numbers (`None` for every line).
+    """
+
+    path: str
+    is_sym: bool
+    oid: str
+    prev_oid: str | None = None
+    prev_path: str = ""
+    prev_sym: bool = False
+    lines: set[int] | None = None
+
+
+def internal_findings(
+    git: Git, head: str, layout: Layout,
+    files: dict[str, ChangedFile] | None = None,
+    base: str | None = None,
+) -> tuple[list[Finding], list[Finding]]:
+    """`internal-path` and `internal-reference` findings and warnings.
+
+    With `files` (diff mode), checks each non-deleted in-scope changed path,
+    every line of a file entering Anneal scope or text scope (added, copied,
+    renamed from outside scope, changed from a non-blob, or changed from a
+    binary blob at `base` to text at `head`), and the added lines of other
+    files, so untouched already-scanned lines never fail a change. Without
+    `files` (tree mode), checks every in-scope path and line. Like
+    `ci/test_repo_hygiene.py`, binary blobs are scanned for long patterns
+    only (see `decode_blob`); a symbolic link is scanned as its target text.
+
+    Vendored paths are out of scope, but `ci/test_repo_hygiene.py` still
+    checks most of them (see `_hygiene_vendor`), so the same checks report
+    their hits as warnings: the change passes here, yet the warning names
+    what that test would reject after merge.
+    """
+    out: list[Finding] = []
+    warn: list[Finding] = []
+
+    def report(check: str, msg: str, path: str,
+               line: int | None = None) -> None:
+        if layout.in_scope(path):
+            out.append(Finding(check, msg, path, line))
+        else:
+            warn.append(Finding(
+                check, msg + "; the path is out of scope here, but "
+                "`ci/test_repo_hygiene.py` checks it", path, line))
+
+    def path_check(path: str) -> None:
+        msg = internal_path_message(path, layout)
+        if msg is not None:
+            report("internal-path", msg, path)
+
+    scan: list[_ScanItem] = []
+    if files is None:
+        records = git.tree_records(head)
+        for path in sorted(records):
+            if not (layout.in_scope(path) or _hygiene_vendor(path, layout)):
+                continue
+            path_check(path)
+            mode, kind, oid = records[path]
+            if kind == "blob" and _hygiene_scans_content(path, layout):
+                scan.append(_ScanItem(path, mode == "120000", oid))
+    else:
+        changed = [
+            f for f in sorted(files.values(), key=lambda f: f.path)
+            if f.status != "D" and (layout.in_scope(f.path)
+                                    or _hygiene_vendor(f.path, layout))
+        ]
+        if not changed:
+            return [], []
+
+        def entered(f: ChangedFile) -> bool:
+            # Lines move from warnings into findings when a file enters
+            # Anneal scope, and into either when it enters content scanning.
+            covered = (layout.in_scope if layout.in_scope(f.path)
+                       else lambda p: _hygiene_scans_content(p, layout))
+            return f.status in ("A", "C") or (
+                f.old_path is not None and not covered(f.old_path))
+
+        records = git.tree_records(head, [f.path for f in changed])
+        prev_lookup = [
+            f.old_path or f.path for f in changed
+            if (not entered(f) and base is not None
+                and _hygiene_scans_content(f.path, layout))
+        ]
+        base_records = (
+            git.tree_records(base, prev_lookup) if prev_lookup else {}
+        )
+        for f in changed:
+            path_check(f.path)
+            rec = records.get(f.path)
+            if rec is None:
+                raise GitError(f"cannot find {head[:12]}:{f.path}")
+            # Submodule entries (`commit`) have no blob content here.
+            if rec[1] != "blob" or not _hygiene_scans_content(f.path, layout):
+                continue
+            is_sym = rec[0] == "120000"
+            oid = rec[2]
+            if entered(f):
+                scan.append(_ScanItem(f.path, is_sym, oid))
+                continue
+            if base is not None:
+                prev_path = f.old_path or f.path
+                prev = base_records.get(prev_path)
+                if prev is None or prev[1] != "blob":
+                    scan.append(_ScanItem(f.path, is_sym, oid))
+                    continue
+                prev_sym = prev[0] == "120000"
+                prev_oid = prev[2]
+                forced_flip = (
+                    not _always_text_path(prev_path, prev_sym)
+                    and _always_text_path(f.path, is_sym)
+                )
+                if prev_oid != oid or forced_flip:
+                    scan.append(_ScanItem(f.path, is_sym, oid, prev_oid,
+                                          prev_path, prev_sym, f.added))
+                    continue
+            if f.added:
+                scan.append(_ScanItem(f.path, is_sym, oid, lines=f.added))
+    need_oids = [item.oid for item in scan] + [
+        item.prev_oid for item in scan if item.prev_oid is not None
+    ]
+    blobs = git.blobs(need_oids)
+    for path, is_sym, oid, prev_oid, prev_path, prev_sym, lines in scan:
+        text, binary = decode_blob(blobs[oid], path, is_symlink=is_sym)
+        # A binary blob turning into text newly gains only the short patterns
+        # on untouched lines; long patterns were already in scope at `base`.
+        became_text = (
+            prev_oid is not None and not binary
+            and decode_blob(blobs[prev_oid], prev_path, is_symlink=prev_sym)[1]
+        )
+        if lines == set() and not became_text:
+            continue
+        for lineno, label in internal_reference_hits(
+            text, lines, binary=binary, short_on_all_lines=became_text
+        ):
+            report(
+                "internal-reference",
+                f"internal-infrastructure reference ({label}); public "
+                "content must not name internal tools, hosts, users, or "
+                "paths",
+                path, lineno,
+            )
+    return out, warn
+
+
 def detect_layout(git: Git, commit: str) -> Layout:
     """Return the layout of the tree at `commit` (see `MONOREPO_MARKER`).
 
@@ -1649,6 +2070,9 @@ def check(
     report.findings += agents_budget_findings(git, head, layout)
     report.findings += crr_parity_findings(git, head, layout)
     if target_base is None:
+        errs, warns = internal_findings(git, head, layout)
+        report.findings += errs
+        report.warnings += warns
         return report, meta
 
     merge_base = git.text("merge-base", target_base, head).strip()
@@ -1686,6 +2110,9 @@ def check(
         report.findings += commit_message_findings(c.sha, c.message)
 
     files = changed_files(git, merge_base, head)
+    errs, warns = internal_findings(git, head, layout, files, merge_base)
+    report.findings += errs
+    report.warnings += warns
     scoped = [f for f in files.values() if in_anneal_scope(f.path, layout)]
     citation_prefixes = layout.trusted_citation_prefixes
     check_paths = [f.path for f in scoped if f.status != "D"]
@@ -1728,6 +2155,9 @@ def check(
             continue
         content = git.blob_text(head, f.path)
         if content is None:
+            if (git.tree_entries(head, [f.path]).get(f.path, ("",))[0]
+                    == "commit"):
+                continue
             raise GitError(f"cannot read {head[:12]}:{f.path}")
         if entered_scope and needs_header(f.path, layout):
             report.findings += header_findings(f.path, content, max_year)
