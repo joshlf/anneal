@@ -26,6 +26,7 @@ import farkas_cert_gen  # noqa: E402
 import olean_profiler  # noqa: E402
 import preflight_syntax_check  # noqa: E402
 import proof_health_scan  # noqa: E402
+import replay_audit_lean  # noqa: E402
 import replay_multi_kernel  # noqa: E402
 import split_lean_module  # noqa: E402
 import stage_ref_pkg  # noqa: E402
@@ -1033,6 +1034,72 @@ class StageRefPkgTests(unittest.TestCase):
                 slug="Invalid_Slug!",
             )
             self.assertEqual(rc_bad, 2)
+
+
+class ReplayAuditTests(unittest.TestCase):
+    def test_bool_true_pre_replay_invariant_and_benign_init(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            td = pathlib.Path(tmp)
+            lean_exe = replay_audit_lean.resolve_lean_bin(None)
+            wrapper = replay_audit_lean.find_lean_wrapper(False)
+
+            benign = td / "BenignInit.lean"
+            benign.write_text(
+                "import Init\ntheorem benign_ok : Bool.true = Bool.true := rfl\n",
+                encoding="utf-8",
+            )
+            rc_ok, rep_ok = replay_audit_lean.run_replay_audit(
+                lean_file=benign,
+                base_module="Init",
+                root_dir=td,
+            )
+            self.assertEqual(rc_ok, 0, rep_ok)
+            self.assertTrue(rep_ok["passed"])
+
+            empty_base = td / "EmptyBase.lean"
+            empty_base.write_text("prelude\n", encoding="utf-8")
+            import subprocess
+            proc = subprocess.run(
+                [*wrapper, lean_exe, "-R", str(td), "-o", str(td / "EmptyBase.olean"), str(empty_base)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+
+            cases = [
+                (
+                    "BadLevels.lean",
+                    "prelude\ndef Bool.true.{u} (α : Sort u) : Sort u := α\n",
+                    "non-empty universe parameters",
+                ),
+                (
+                    "BadKind.lean",
+                    "prelude\ndef Bool.true : Prop := ∀ P : Prop, P → P\n",
+                    "must be a constructor of 'Bool'",
+                ),
+                (
+                    "BadOrigin.lean",
+                    "prelude\ninductive Bool\n| true\n",
+                    "must originate from 'Init.Prelude'",
+                ),
+            ]
+            for fname, src, expected_substr in cases:
+                p = td / fname
+                p.write_text(src, encoding="utf-8")
+                rc, rep = replay_audit_lean.run_replay_audit(
+                    lean_file=p,
+                    base_module="EmptyBase",
+                    extra_lean_paths=[str(td)],
+                    root_dir=td,
+                )
+                self.assertEqual(rc, 1, rep)
+                self.assertFalse(rep["passed"])
+                self.assertEqual(rep.get("stage"), "pre_replay", rep)
+                self.assertTrue(
+                    any(expected_substr in e for e in rep.get("pre_replay_errors", [])),
+                    f"Expected {expected_substr!r} in {rep}",
+                )
 
 
 if __name__ == "__main__":

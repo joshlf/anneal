@@ -37,6 +37,32 @@ def isIndAux (n : Name) : Bool :=
   s.endsWith "._flat_ctor" || (s.splitOn ".below.").length > 1 ||
   (s.splitOn "_sizeOf").length > 1
 
+-- Validate that any `Bool.true` constant is the standard zero-level `Bool`
+-- constructor originating from `Init.Prelude`.
+def checkBoolTrueInvariant (label : String) (env : Environment) (isTargetPrelude : Bool) : Option String :=
+  match env.find? `Bool.true with
+  | none => none
+  | some ci =>
+    let originMod? : Option Name :=
+      match env.getModuleIdxFor? `Bool.true with
+      | some idx => env.header.moduleNames[idx.toNat]?
+      | none => none
+    let isBoolCtor : Bool :=
+      match ci with
+      | .ctorInfo cv => cv.induct == `Bool && cv.levelParams.isEmpty
+      | _ => false
+    if !ci.levelParams.isEmpty then
+      some s!"{label}: constant 'Bool.true' has non-empty universe parameters ({ci.levelParams.length}); expected 0"
+    else if !isBoolCtor then
+      some s!"{label}: constant 'Bool.true' must be a constructor of 'Bool'"
+    else if isTargetPrelude then
+      some s!"{label}: target module cannot redefine 'Init.Prelude' constant 'Bool.true'"
+    else if originMod? != some `Init.Prelude then
+      let modDesc := originMod?.map Name.toString |>.getD "<local>"
+      some s!"{label}: constant 'Bool.true' must originate from 'Init.Prelude' (got '{modDesc}')"
+    else
+      none
+
 def main (args : List String) : IO UInt32 := do
   match args with
   | modNameStr :: baseModStr :: reachPrefix :: rootsCsv :: _ =>
@@ -74,6 +100,21 @@ def main (args : List String) : IO UInt32 := do
         | _ => pure ()
         if !reachPrefix.isEmpty && (n.toString == reachPrefix || n.toString.startsWith (reachPrefix ++ ".")) then
           scopedConsts := scopedConsts.push n
+    let mut preReplayErrors : Array String := #[]
+    if let some err := checkBoolTrueInvariant "base" base false then
+      preReplayErrors := preReplayErrors.push err
+    if let some err := checkBoolTrueInvariant "target" full (modName == `Init.Prelude) then
+      preReplayErrors := preReplayErrors.push err
+    if !preReplayErrors.isEmpty then
+      let payload := Json.mkObj [
+        ("module", toJson modNameStr),
+        ("base_module", toJson baseModStr),
+        ("stage", toJson "pre_replay"),
+        ("pre_replay_errors", toJson preReplayErrors.toList),
+        ("passed", toJson false)
+      ]
+      IO.println payload.compress
+      return 1
     let tReplay0 ← IO.monoMsNow
     let _replayed ← base.toKernelEnv.replay newConsts
     let tReplay1 ← IO.monoMsNow
@@ -302,6 +343,10 @@ def main(argv: list[str] | None = None) -> int:
                 print(report["stdout"], file=sys.stderr)
             if report.get("stderr"):
                 print(report["stderr"], file=sys.stderr)
+        elif report.get("stage") == "pre_replay":
+            print(f"[FAIL: pre_replay] {report['file']} ({report['compile_ms']} ms)", file=sys.stderr)
+            for err in report.get("pre_replay_errors", []):
+                print(f"  {err}", file=sys.stderr)
         elif "replayed_constants" in report:
             status = "PASS" if report["passed"] else "FAIL"
             print(f"[{status}] Replayed {report['replayed_constants']} constant(s) "
