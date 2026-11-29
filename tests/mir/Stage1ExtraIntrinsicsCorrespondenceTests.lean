@@ -83,7 +83,11 @@ import MiniRustSpec.Stage1ExtraIntrinsicsMR
      `lmAuthority`/`lmS1Observe`, mode-sensitivity, fixtures, universal locks,
      boundaries, fuel, and 15/15 intrinsics is rejected BY THE KERNEL
      (`(kernel)` + `type mismatch`) while its paired honest twin is accepted
-     (`twinCount = rejectedCount`);
+     (`twinCount = rejectedCount`), gating every forged STATEMENT through a
+     kernel well-formedness check (so no control is rejected merely for being
+     ill-typed) and rejecting duplicate or forged≡honest pairs;
+   - kernel-evaluates the 10-point `char`-validity boundary sweep on vendored
+     Miri (`Intrinsics.arithmetic` `BinOp.Cmp`), matching §1's Trusted values;
    - verifies transitive & per-cell reachability across Trusted, MiniRust, and
      vendored Miri, EXECUTION-PATH (definition-only, never via theorem
      statements/proofs) reachability of every positive edge for all three
@@ -1262,7 +1266,33 @@ private def runCrossRootForgedControls (a : CrossRootForgedArgs) :
   let pairs := (← buildForgedCore a) ++ (← buildForgedLocksAndCompanions a)
   let mut rejected : Nat := 0
   let mut twins : Nat := 0
+  let mut seenForged : NameSet := {}
   for (what, d, h) in pairs do
+    -- Statement well-formedness gate: the forged STATEMENT itself must be a
+    -- kernel-well-typed proposition / type (checked by adding it as a scratch
+    -- axiom that is immediately rolled back), so a rejection can only come
+    -- from the forged VALUE failing to inhabit a well-formed claim, never from
+    -- a malformed claim (wrong constant arity, ill-typed argument, ...) that
+    -- the kernel would reject regardless of semantics.
+    let (dName, dTy, dVal?) : Name × Expr × Option Expr := match d with
+      | .thmDecl v => (v.name, v.type, some v.value)
+      | .defnDecl v => (v.name, v.type, some v.value)
+      | _ => (.anonymous, mkConst ``True, none)
+    let (hTy, hVal?) : Expr × Option Expr := match h with
+      | .thmDecl v => (v.type, some v.value)
+      | .defnDecl v => (v.type, some v.value)
+      | _ => (mkConst ``True, none)
+    if dName.isAnonymous || dVal?.isNone || hVal?.isNone then
+      throwError "cross-root negative control MALFORMED: {what} is not a thm/def pair"
+    if seenForged.contains dName then
+      throwError "cross-root negative control DUPLICATE: {dName}"
+    seenForged := seenForged.insert dName
+    if dTy == hTy && dVal? == hVal? then
+      throwError "cross-root negative control VACUOUS: {what} forged and honest twins are identical"
+    let wfAx : AxiomVal :=
+      { name := dName ++ `wellFormed, levelParams := [], type := dTy, isUnsafe := false }
+    if let some msg ← rejection (.axiomDecl wfAx) then
+      throwError "cross-root negative control MALFORMED: forged statement of {what} is not kernel-well-typed: {msg}"
     match ← rejection d with
     | none =>
       throwError "cross-root negative control FAILED: kernel accepted {what}"
@@ -1280,6 +1310,13 @@ private def runCrossRootForgedControls (a : CrossRootForgedArgs) :
   if let some msg ← rejection (crThmD (crNs ++ `honest.selfTest)
       (crMkEq natTy (mkNatLit 2) (mkNatLit 2)) (crMkRefl natTy (mkNatLit 2))) then
     throwError "cross-root control harness self-test failed: {msg}"
+  -- Well-formedness gate self-test: an ill-typed claim (`@Eq Nat 0 true`) must
+  -- be caught by the gate itself.
+  let illAx : AxiomVal :=
+    { name := crNs ++ `selfTest.illTyped, levelParams := [],
+      type := crMkEq natTy (mkNatLit 0) (mkConst ``Bool.true), isUnsafe := false }
+  if (← rejection (.axiomDecl illAx)).isNone then
+    throwError "cross-root control harness self-test failed: ill-typed statement passed the well-formedness gate"
   return (rejected, twins)
 
 end CrossRootForgedControls
@@ -1722,6 +1759,32 @@ run_cmd do
       let (ty, pf) ← MetaM.run' <| mkPointwise ind intrCtors resTy lhs rhs
       addThm (ns ++ tag) ty pf
       added := added.push (ns ++ tag)
+
+    -- 3c'. LM `char`-validity boundary sweep through UNMODIFIED vendored
+    -- `Miri.Interpreter.Intrinsics.arithmetic` (`BinOp.Cmp` on `char` layouts,
+    -- validated by `Miri.Memory.Scalar.toChar`), each cell kernel-evaluated by
+    -- `Eq.refl` against the SAME literal that §1
+    -- `d2_char_validity_boundary_sweep_canaries` pins for Trusted (`'A'` = 0x41
+    -- right operand), closing the boundary sweep on all THREE engines.
+    let mut charSweepNames : Array Name := #[]
+    for (cp, expected) in
+        [ (0x0000, some 255), (0xD7FF, some 1), (0xD800, none), (0xDFFF, none),
+          (0xE000, some 1), (0x10FFFF, some 1), (0x110000, none),
+          (0xFFFFFFFF, none), (0x41, some 0), (0x40, some 255) ] do
+      let lhs := mkApp lmToMr <| mkApp (mkConst (lmNs ++ `s1ObsOfStepNat)) <|
+        mkAppN (mkConst (lmNs ++ `s1RunArith))
+          #[mkConst `Miri.MIR.BinOp.Cmp, mkConst (lmNs ++ `s1LmLayChar),
+            mkConst (lmNs ++ `s1LmLayChar), mkConst (lmNs ++ `s1LmLayOrdering),
+            mkNatLit cp, mkNatLit 0x41]
+      let rhs := match expected with
+        | some v => mkApp (mkConst (mrNs ++ `MrS1Obs.okScalar)) (mkNatLit v)
+        | none => mkConst (mrNs ++ `MrS1Obs.ub)
+      let cn := ns ++ `lmCharSweep ++ Name.mkSimple s!"cp_{cp}"
+      addThm cn (mkEq mrObsTy0 lhs rhs) (mkRefl mrObsTy0 lhs)
+      added := added.push cn
+      charSweepNames := charSweepNames.push cn
+    unless charSweepNames.size = 10 do
+      throwError "cross-root: LM char boundary sweep incomplete"
 
     -- 3d. 3-engine companions, diagnostics, reason locks & LM theorems.
     let rcName := ns ++ `three_engine_companions_and_diagnostics
@@ -2312,6 +2375,7 @@ run_cmd do
           mkConst (lmNs ++ `lmS1_trusted_agreement),
           mkConst runnerUnivName ] ++
         (d4DirectCellNames.toList.map mkConst) ++
+        (charSweepNames.toList.map mkConst) ++
         (lockNames.toList.map mkConst)
       let rec conj : List Expr → MetaM Expr
         | [] => return mkConst ``True.intro
@@ -2843,7 +2907,7 @@ run_cmd do
   let ((addedCount, bundleCount, eqLockCount, sharedCount, sharedAuxCount,
         rejectedCount, twinCount, reachCount, mrThmCount, lmThmCount, crAxioms), _) ←
     liftCoreM <| act.toIO ctx { env := baseEnv }
-  unless addedCount ≥ 285 && bundleCount = 5 && eqLockCount = 152 &&
+  unless addedCount ≥ 295 && bundleCount = 5 && eqLockCount = 152 &&
       sharedCount = 157 && rejectedCount ≥ 147 &&
       twinCount = rejectedCount && reachCount ≥ 346 &&
       mrThmCount ≥ 105 && lmThmCount ≥ 115 do
