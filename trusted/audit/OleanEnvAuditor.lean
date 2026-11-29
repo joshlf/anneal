@@ -642,6 +642,22 @@ pass `Level.Data` recomputation, and every structural memo (`StrictExprKey`) wou
 each lookup, uncharged against fuel. Honest universe levels are tiny (a few dozen nodes at most). -/
 public def levelTreeCap : Nat := 1024
 
+/-- Maximum number of universe `Level` arguments on a single `Expr.const` (bounding `List Level`
+comparison in `Expr.equal`; summed `Level` tree size across all arguments is capped at
+`2 * levelTreeCap`). -/
+public def constLevelsCap : Nat := 128
+
+/-- Maximum TREE size (counting every path through shared sub-nodes) of any admitted `Syntax`
+payload inside `MData.ofSyntax`, AND summed across all `.ofSyntax` entries in one `MData`.
+`Lean.Syntax.structEq` (called by `Expr.equal` via `KVMap.eqv` -> `DataValue.beq`) has neither a
+pointer-pair cache nor `withPtrEq`, so comparing pointer-disjoint copies of a depth-`d` shared
+`Syntax.node` DAG costs `2^d` uncharged against fuel. -/
+public def syntaxTreeCap : Nat := 4096
+
+/-- Maximum number of key-value entries in a single `MData` (`KVMap`). `KVMap.eqv` is `O(n^2)`
+over its entry list, so bounding entries keeps every `Expr.equal` lookup strictly `O(1)`. -/
+public def mdataEntriesCap : Nat := 128
+
 /-- Mutable memoization state shared strictly across already-validated layers of one compacted-region
 chain (`.olean*` or `.ir*`), keyed by 64-bit pointer address. -/
 structure BinDagState where
@@ -650,7 +666,8 @@ structure BinDagState where
   levelSizes : Std.HashMap Nat Nat := {}
   exprs : Std.HashMap Nat (Expr.Data × Array Name) := {}
   strings : Std.HashMap Nat String := {}
-  syntaxDone : Std.HashSet Nat := {}
+  syntaxSizes : Std.HashMap Nat Nat := {}
+  mdataDone : Std.HashSet Nat := {}
   fuel : Nat := 12000000
 
 abbrev BinM := StateT BinDagState (Except (String × String))
@@ -1030,29 +1047,52 @@ def binValidateSourceInfo (visParts : Array OleanLayer) (ptr : Nat) : BinM Unit 
   else
     throw ("malformedOleanRegion", s!"invalid SourceInfo tag={tag} at offset {o}")
 
-/-- Iterative 64-bit address-memoized 3-color acyclic binary `Syntax` validator (`MData.ofSyntax`). -/
-def binValidateSyntax (visParts : Array OleanLayer) (rootPtr : Nat) : BinM Unit := do
+/-- Iterative 64-bit address-memoized 3-color acyclic binary `Syntax` validator (`MData.ofSyntax`).
+Memoizes each validated node's exact TREE size in `BinDagState.syntaxSizes` and rejects any `Syntax`
+whose unfolded tree size exceeds `syntaxTreeCap` pre-`importModules` (blocking `Syntax.structEq`
+shared-DAG blow-up inside `Expr.equal`). Returns the validated tree size. -/
+def binValidateSyntax (visParts : Array OleanLayer) (rootPtr : Nat) : BinM Nat := do
   if rootPtr % 2 == 1 then
     unless (rootPtr >>> 1) == 0 do
       throw ("malformedOleanRegion", s!"invalid scalar Syntax tag {rootPtr >>> 1}")
-    return
-  if (← get).syntaxDone.contains rootPtr then return
+    return 1
+  if let some sz := (← get).syntaxSizes[rootPtr]? then return sz
   let mut stack : Array (Nat × Bool) := #[(rootPtr, false)]
   let mut visiting : Std.HashSet Nat := {}
   for _ in [0 : 2000000] do
-    if stack.isEmpty then return
+    if stack.isEmpty then
+      let some sz := (← get).syntaxSizes[rootPtr]?
+        | throw ("malformedOleanRegion", "internal Syntax decode miss")
+      return sz
     binConsumeFuel
     let (ptr, donePop) := stack.back!
     stack := stack.pop
     if donePop then
       visiting := visiting.erase ptr
-      modify fun st => { st with syntaxDone := st.syntaxDone.insert ptr }
+      if ((← get).syntaxSizes[ptr]?).isSome then continue
+      let (b, _, o) ← MonadExcept.ofExcept (binResolvePtr visParts ptr)
+      let (_, _, _, tag) := binReadObjHdr b o
+      let st0 ← get
+      let treeSize ←
+        if tag == 1 then
+          let args ← binDecodeArrayPtrs visParts (binFld b o 2)
+          let mut acc := 1
+          for a in args do
+            let cs := if a % 2 == 1 then 1 else st0.syntaxSizes.getD a syntaxTreeCap
+            acc := acc + cs
+            if acc > syntaxTreeCap then
+              throw ("malformedOleanRegion", s!"Syntax at offset {o} has tree size > {syntaxTreeCap} (shared-DAG syntax blow-up)")
+          pure acc
+        else pure 1
+      unless treeSize <= syntaxTreeCap do
+        throw ("malformedOleanRegion", s!"Syntax at offset {o} has tree size {treeSize} > {syntaxTreeCap} (shared-DAG syntax blow-up)")
+      modify fun st => { st with syntaxSizes := st.syntaxSizes.insert ptr treeSize }
       continue
     if ptr % 2 == 1 then
       unless (ptr >>> 1) == 0 do
         throw ("malformedOleanRegion", s!"invalid scalar Syntax tag {ptr >>> 1}")
       continue
-    if (← get).syntaxDone.contains ptr then continue
+    if ((← get).syntaxSizes[ptr]?).isSome then continue
     if visiting.contains ptr then
       throw ("malformedOleanRegion", s!"cyclic Syntax DAG at pointer {ptr}")
     visiting := visiting.insert ptr
@@ -1066,10 +1106,12 @@ def binValidateSyntax (visParts : Array OleanLayer) (rootPtr : Nat) : BinM Unit 
       binValidateSourceInfo visParts (binFld b o 0)
       let _ ← binValidateName visParts (binFld b o 1)
       let args ← binDecodeArrayPtrs visParts (binFld b o 2)
+      if args.size > syntaxTreeCap then
+        throw ("malformedOleanRegion", s!"Syntax.node at offset {o} has {args.size} children > {syntaxTreeCap}")
       for a in args do
         if a % 2 == 1 then
           unless (a >>> 1) == 0 do throw ("malformedOleanRegion", s!"invalid scalar Syntax child {a >>> 1}")
-        else if !(← get).syntaxDone.contains a then
+        else if ((← get).syntaxSizes[a]?).isNone then
           if visiting.contains a then throw ("malformedOleanRegion", "cyclic Syntax.node child")
           stack := stack.push (a, false)
     else if tag == 2 then -- .atom info val
@@ -1104,9 +1146,18 @@ def binValidateSyntax (visParts : Array OleanLayer) (rootPtr : Nat) : BinM Unit 
       throw ("malformedOleanRegion", s!"invalid Syntax tag={tag} at offset {o}")
   throw ("auditFuelExhausted", "binary Syntax validation exhausted fuel")
 
-/-- Validate binary `MData` (`KVMap`, unboxed `List (Name × DataValue)`). -/
+/-- Validate binary `MData` (`KVMap`, unboxed `List (Name × DataValue)`), memoized by 64-bit
+pointer address and enforcing `mdataEntriesCap` and summed `syntaxTreeCap`. -/
 def binValidateMData (visParts : Array OleanLayer) (ptr : Nat) : BinM Unit := do
+  if ptr % 2 == 1 then
+    unless (ptr >>> 1) == 0 do
+      throw ("malformedOleanRegion", s!"invalid scalar MData list tag {ptr >>> 1}")
+    return
+  if (← get).mdataDone.contains ptr then return
   let pairs ← binDecodeListPtrs visParts ptr
+  if pairs.size > mdataEntriesCap then
+    throw ("malformedOleanRegion", s!"MData has {pairs.size} entries > {mdataEntriesCap}")
+  let mut totalStxNodes := 0
   for pp in pairs do
     binConsumeFuel
     let (b, _, o) ← MonadExcept.ofExcept (binResolvePtr visParts pp)
@@ -1140,9 +1191,13 @@ def binValidateMData (visParts : Array OleanLayer) (ptr : Nat) : BinM Unit := do
     else if dtag == 5 then -- .ofSyntax
       unless doth == 1 && dcs == 16 && doff + 16 <= db.size do
         throw ("malformedOleanRegion", s!"invalid DataValue.ofSyntax at offset {doff}")
-      binValidateSyntax visParts (binFld db doff 0)
+      let stxSz ← binValidateSyntax visParts (binFld db doff 0)
+      totalStxNodes := totalStxNodes + stxSz
+      if totalStxNodes > syntaxTreeCap then
+        throw ("malformedOleanRegion", s!"MData total Syntax tree size {totalStxNodes} > {syntaxTreeCap}")
     else
       throw ("malformedOleanRegion", s!"invalid DataValue tag={dtag} at offset {doff}")
+  modify fun st => { st with mdataDone := st.mdataDone.insert ptr }
 
 /-- Iterative 64-bit address-memoized `Expr` validator verifying all 64 bits of `Expr.Data`
 (`hash`, `approxDepth`, `hasFVar`, `hasExprMVar`, `hasLevelMVar`, `hasLevelParam`, `looseBVarRange`),
@@ -1250,12 +1305,20 @@ def binValidateExpr (visParts : Array OleanLayer) (rootPtr : Nat) :
             throw ("malformedOleanRegion", s!"invalid Expr.const header at offset {o}")
           let (_, nh) ← binValidateName visParts (binFld b o 0)
           let lvlPtrs ← binDecodeListPtrs visParts (binFld b o 1)
+          if lvlPtrs.size > constLevelsCap then
+            throw ("malformedOleanRegion", s!"Expr.const at offset {o} has {lvlPtrs.size} level arguments > {constLevelsCap}")
           let mut lHash : UInt64 := 7
           let mut anyMVar := false
           let mut anyParam := false
           let mut ps : Array Name := #[]
+          let mut totalLvlNodes := 0
           for lp in lvlPtrs do
             let (ld, lps1) ← binValidateLevel visParts lp
+            let stNow ← get
+            let lSz := if lp % 2 == 1 then 1 else stNow.levelSizes.getD lp levelTreeCap
+            totalLvlNodes := totalLvlNodes + lSz
+            if totalLvlNodes > 2 * levelTreeCap then
+              throw ("malformedOleanRegion", s!"Expr.const at offset {o} summed Level tree size {totalLvlNodes} > {2 * levelTreeCap}")
             lHash := mixHash lHash ld.hash
             if ld.hasMVar then anyMVar := true
             if ld.hasParam then anyParam := true; ps := binMergeNames ps lps1
@@ -2161,17 +2224,16 @@ public def validateNameInMemoryCore (n : Name) (checkFresh : Bool := false)
 public def validateNameInMemory (n : Name) (checkFresh : Bool := false) : Except Violation UInt64 :=
   (·.1) <$> validateNameInMemoryCore n checkFresh 65536
 
-/-- Validate a `Level` in memory iteratively: verify all 64 bits of `Level.Data`, `Name.hash`,
-optional `Level.param` scoping, and optional `_kernel_fresh` guard. Returns the validated data and
-the UNUSED remainder of `fuel`, so callers can charge every visited `Level` node and `Name` component
-against one global budget instead of re-granting fresh fuel per call. -/
-public def validateLevelInMemoryCore (root : Level) (allowedParams? : Option NameSet := none)
-    (checkFresh : Bool := false) (fuel : Nat := 1000000) : Except Violation (Level.Data × Nat) := do
+/-- Internal tracked `Level` validator returning `(root.data, remainingFuel, visitedTreeNodes)` so
+`Expr.const` callers can cap the summed `Level` tree size across all universe arguments. -/
+def validateLevelInMemoryTracked (root : Level) (allowedParams? : Option NameSet := none)
+    (checkFresh : Bool := false) (fuel : Nat := 1000000) (nodeCap : Nat := levelTreeCap) :
+    Except Violation (Level.Data × Nat × Nat) := do
   let mut stack : Array (Level × Bool) := #[(root, false)]
   let mut rem := fuel
   let mut treeNodes := 0
   for _ in [0 : fuel + 1] do
-    if stack.isEmpty then return (root.data, rem)
+    if stack.isEmpty then return (root.data, rem, treeNodes)
     if rem == 0 then
       throw { tag := "auditFuelExhausted", decl := .anonymous, module := .anonymous,
               detail := "in-memory Level validation exhausted fuel" }
@@ -2180,9 +2242,9 @@ public def validateLevelInMemoryCore (root : Level) (allowedParams? : Option Nam
     stack := stack.pop
     if !expanded then
       treeNodes := treeNodes + 1
-      if treeNodes > levelTreeCap then
+      if treeNodes > nodeCap then
         throw { tag := "auditFuelExhausted", decl := .anonymous, module := .anonymous,
-                detail := s!"Level tree size exceeds {levelTreeCap} nodes (shared-DAG level blow-up)" }
+                detail := s!"Level tree size exceeds {nodeCap} nodes (shared-DAG level blow-up)" }
       stack := stack.push (l, true)
       match l with
       | .succ u => stack := stack.push (u, false)
@@ -2232,16 +2294,24 @@ public def validateLevelInMemoryCore (root : Level) (allowedParams? : Option Nam
   throw { tag := "auditFuelExhausted", decl := .anonymous, module := .anonymous,
           detail := "in-memory Level validation exhausted fuel" }
 
+/-- Validate a `Level` in memory iteratively: verify all 64 bits of `Level.Data`, `Name.hash`,
+optional `Level.param` scoping, and optional `_kernel_fresh` guard. Returns the validated data and
+the UNUSED remainder of `fuel`, so callers can charge every visited `Level` node and `Name` component
+against one global budget instead of re-granting fresh fuel per call. -/
+public def validateLevelInMemoryCore (root : Level) (allowedParams? : Option NameSet := none)
+    (checkFresh : Bool := false) (fuel : Nat := 1000000) : Except Violation (Level.Data × Nat) := do
+  let (d, rem, _) ← validateLevelInMemoryTracked root allowedParams? checkFresh fuel levelTreeCap
+  return (d, rem)
+
 /-- Validate a `Level` in memory (see `validateLevelInMemoryCore`). -/
 public def validateLevelInMemory (root : Level) (allowedParams? : Option NameSet := none)
     (checkFresh : Bool := false) (fuel : Nat := 1000000) : Except Violation Level.Data :=
   (·.1) <$> validateLevelInMemoryCore root allowedParams? checkFresh fuel
 
-/-- Linear fuel-charged iterative validator for in-memory `Syntax` (`MData.ofSyntax`).
-Avoids `HashMap Syntax` recursive-BEq DoS and fails closed with `auditFuelExhausted`. Every node,
-every `Name` component, AND every validated string byte (`1` unit per started `64`-byte block) is
-charged against `fuel`; returns the unused remainder so callers can thread one global budget. -/
-public def validateSyntaxInMemoryCore (stx : Syntax) (fuel : Nat := 200000) : Except Violation Nat := do
+/-- Internal tracked `Syntax` validator returning `(remainingFuel, visitedTreeNodes)` and enforcing
+`nodeCap <= syntaxTreeCap` so shared-DAG `Syntax` payloads cannot blow up `Syntax.structEq`. -/
+def validateSyntaxInMemoryTracked (stx : Syntax) (fuel : Nat := 200000)
+    (nodeCap : Nat := syntaxTreeCap) : Except Violation (Nat × Nat) := do
   let exhausted : Violation := { tag := "auditFuelExhausted", decl := .anonymous, module := .anonymous,
                                  detail := "in-memory Syntax validation exhausted fuel" }
   let checkStr (s : String) (r : Nat) : Except Violation Nat := do
@@ -2257,10 +2327,15 @@ public def validateSyntaxInMemoryCore (stx : Syntax) (fuel : Nat := 200000) : Ex
     | .synthetic _ _ _ | .none => pure r
   let mut stack : Array Syntax := #[stx]
   let mut rem := fuel
+  let mut treeNodes := 0
   for _ in [0 : fuel + 1] do
-    if stack.isEmpty then return rem
+    if stack.isEmpty then return (rem, treeNodes)
     if rem == 0 then throw exhausted
     rem := rem - 1
+    treeNodes := treeNodes + 1
+    if treeNodes > nodeCap then
+      throw { tag := "auditFuelExhausted", decl := .anonymous, module := .anonymous,
+              detail := s!"Syntax tree size exceeds {nodeCap} nodes (shared-DAG syntax blow-up)" }
     let cur := stack.back!
     stack := stack.pop
     match cur with
@@ -2269,9 +2344,9 @@ public def validateSyntaxInMemoryCore (stx : Syntax) (fuel : Nat := 200000) : Ex
       rem ← checkInfo info rem
       let (_, r') ← validateNameInMemoryCore kind false rem
       rem := r'
-      if args.size > rem then
+      if args.size > rem || treeNodes + args.size > nodeCap then
         throw { tag := "auditFuelExhausted", decl := .anonymous, module := .anonymous,
-                detail := "in-memory Syntax.node children exceed remaining fuel" }
+                detail := "in-memory Syntax.node children exceed fuel or syntaxTreeCap" }
       for a in args do stack := stack.push a
     | .atom info val =>
       rem ← checkInfo info rem
@@ -2282,6 +2357,8 @@ public def validateSyntaxInMemoryCore (stx : Syntax) (fuel : Nat := 200000) : Ex
       let (_, r') ← validateNameInMemoryCore val false rem
       rem := r'
       for pr in preresolved do
+        if rem == 0 then throw exhausted
+        rem := rem - 1
         match pr with
         | .namespace ns =>
           let (_, r') ← validateNameInMemoryCore ns false rem
@@ -2292,20 +2369,33 @@ public def validateSyntaxInMemoryCore (stx : Syntax) (fuel : Nat := 200000) : Ex
           for f in flds do rem ← checkStr f rem
   throw exhausted
 
+/-- Linear fuel-charged iterative validator for in-memory `Syntax` (`MData.ofSyntax`).
+Enforces `syntaxTreeCap`, avoids `HashMap Syntax` recursive-BEq DoS, and fails closed with
+`auditFuelExhausted`. Every node, every `Name` component, AND every validated string byte (`1` unit
+per started `64`-byte block) is charged against `fuel`; returns the unused remainder. -/
+public def validateSyntaxInMemoryCore (stx : Syntax) (fuel : Nat := 200000) : Except Violation Nat :=
+  (·.1) <$> validateSyntaxInMemoryTracked stx fuel syntaxTreeCap
+
 /-- Linear fuel-charged iterative validator for in-memory `Syntax` (see `validateSyntaxInMemoryCore`). -/
 public def validateSyntaxInMemory (stx : Syntax) (fuel : Nat := 200000) : Except Violation Unit :=
   (fun _ => ()) <$> validateSyntaxInMemoryCore stx fuel
 
 /-- Validate in-memory `MData` (`KVMap`), including `DataValue.ofString`, `.ofName`, `.ofSyntax`,
-charging all entries, names, string bytes, and `.ofSyntax` payloads against ONE shared `fuel` budget
-and returning the unused remainder. -/
+enforcing `mdataEntriesCap` and summed `syntaxTreeCap`, charging all entries, names, string bytes,
+and `.ofSyntax` payloads against ONE shared `fuel` budget and returning the unused remainder. -/
 public def validateMDataInMemoryCore (m : MData) (fuel : Nat := 200000) : Except Violation Nat := do
   let mut rem := fuel
+  let mut entryCount := 0
+  let mut stxBudget := syntaxTreeCap
   for (k, dv) in m.entries do
     if rem == 0 then
       throw { tag := "auditFuelExhausted", decl := k, module := .anonymous,
               detail := "in-memory MData validation exhausted fuel" }
     rem := rem - 1
+    entryCount := entryCount + 1
+    if entryCount > mdataEntriesCap then
+      throw { tag := "auditFuelExhausted", decl := k, module := .anonymous,
+              detail := s!"MData entries exceed {mdataEntriesCap}" }
     let (_, r') ← validateNameInMemoryCore k false rem
     rem := r'
     match dv with
@@ -2322,8 +2412,52 @@ public def validateMDataInMemoryCore (m : MData) (fuel : Nat := 200000) : Except
     | .ofName nm =>
       let (_, r') ← validateNameInMemoryCore nm false rem
       rem := r'
-    | .ofSyntax stx => rem ← validateSyntaxInMemoryCore stx rem
+    | .ofSyntax stx =>
+      let (r', usedStx) ← validateSyntaxInMemoryTracked stx rem stxBudget
+      rem := r'
+      stxBudget := stxBudget - usedStx
     | .ofBool _ | .ofNat _ | .ofInt _ => pure ()
+  return rem
+
+/-- Fast structural cap check on `MData` (`entries <= mdataEntriesCap` and summed `Syntax` tree
+nodes `<= syntaxTreeCap`), charging one global `rem` budget so `StrictExprKey` (`Expr.equal` ->
+`KVMap.eqv` -> `Syntax.structEq`) stays strictly bounded in `validateDeclLevelParams` and
+`scanExprKernelFresh`. -/
+def checkMDataTreeCaps (m : MData) (rem0 : Nat) (decl : Name := .anonymous)
+    (modName : Name := .anonymous) : Except Violation Nat := do
+  let mut rem := rem0
+  let mut entryCount := 0
+  let mut stxNodes := 0
+  for (_, dv) in m.entries do
+    if rem == 0 then
+      throw { tag := "auditFuelExhausted", decl, module := modName,
+              detail := "MData tree-cap scan exhausted fuel" }
+    rem := rem - 1
+    entryCount := entryCount + 1
+    if entryCount > mdataEntriesCap then
+      throw { tag := "auditFuelExhausted", decl, module := modName,
+              detail := s!"MData entries exceed {mdataEntriesCap}" }
+    if let .ofSyntax stx := dv then
+      let mut sstack : Array Syntax := #[stx]
+      for _ in [0 : syntaxTreeCap + 2] do
+        if sstack.isEmpty then break
+        if rem == 0 then
+          throw { tag := "auditFuelExhausted", decl, module := modName,
+                  detail := "MData.ofSyntax tree-cap scan exhausted fuel" }
+        rem := rem - 1
+        stxNodes := stxNodes + 1
+        if stxNodes > syntaxTreeCap then
+          throw { tag := "auditFuelExhausted", decl, module := modName,
+                  detail := s!"MData Syntax tree size exceeds {syntaxTreeCap} nodes (shared-DAG syntax blow-up)" }
+        let cur := sstack.back!; sstack := sstack.pop
+        if let .node _ _ args := cur then
+          if stxNodes + args.size > syntaxTreeCap then
+            throw { tag := "auditFuelExhausted", decl, module := modName,
+                    detail := s!"MData Syntax tree size exceeds {syntaxTreeCap} nodes (shared-DAG syntax blow-up)" }
+          for a in args do sstack := sstack.push a
+      unless sstack.isEmpty do
+        throw { tag := "auditFuelExhausted", decl, module := modName,
+                detail := s!"MData Syntax tree size exceeds {syntaxTreeCap} nodes (shared-DAG syntax blow-up)" }
   return rem
 
 /-- Validate in-memory `MData` (see `validateMDataInMemoryCore`). -/
@@ -2388,9 +2522,16 @@ public def exprNodeIntegrity (e : Expr) (nodeFuel : Nat := 65536) : Except Viola
   | .const c lvls =>
     let (_, r0) ← validateNameInMemoryCore c false rem
     rem := r0
+    let mut lvlCount := 0
+    let mut lvlBudget := 2 * levelTreeCap
     for l in lvls do
-      let (_, r') ← validateLevelInMemoryCore l none false rem
+      lvlCount := lvlCount + 1
+      if lvlCount > constLevelsCap then
+        throw { tag := "auditFuelExhausted", decl := c, module := .anonymous,
+                detail := s!"Expr.const level arguments exceed {constLevelsCap}" }
+      let (_, r', usedNodes) ← validateLevelInMemoryTracked l none false rem (min levelTreeCap lvlBudget)
       rem := r'
+      lvlBudget := lvlBudget - usedNodes
   | .sort l => let (_, r') ← validateLevelInMemoryCore l none false rem; rem := r'
   | .lam bn _ _ _ | .forallE bn _ _ _ | .letE bn _ _ _ _ =>
     let (_, r') ← validateNameInMemoryCore bn false rem; rem := r'
@@ -2481,9 +2622,16 @@ public def validateExprInMemoryCore (root : Expr) (allowedParams? : Option NameS
         let (nh, r0) ← validateNameInMemoryCore c checkFresh rem
         checkedNameHash := nh
         rem := r0
+        let mut lvlCount := 0
+        let mut lvlBudget := 2 * levelTreeCap
         for lvl in lvls do
-          let (ld, r') ← validateLevelInMemoryCore lvl allowedParams? checkFresh rem
+          lvlCount := lvlCount + 1
+          if lvlCount > constLevelsCap then
+            throw { tag := "auditFuelExhausted", decl := c, module := .anonymous,
+                    detail := s!"Expr.const level arguments exceed {constLevelsCap}" }
+          let (ld, r', usedNodes) ← validateLevelInMemoryTracked lvl allowedParams? checkFresh rem (min levelTreeCap lvlBudget)
           rem := r'
+          lvlBudget := lvlBudget - usedNodes
           lvlData := lvlData.push ld
       | .fvar fv =>
         let (_, r') ← validateNameInMemoryCore fv.name checkFresh rem
@@ -2622,20 +2770,20 @@ public def validateDeclLevelParams (ci : ConstantInfo) (m : Name) (fuel : Nat :=
       throw { tag := "forgedLevelMData", decl := ci.name, module := m,
               detail := s!"duplicate level parameter {lp}" }
     lpSet := lpSet.insert lp
-  let checkLevel (l : Level) (rem0 : Nat) : Except Violation Nat := do
+  let checkLevel (l : Level) (rem0 : Nat) (nodeCap : Nat := levelTreeCap) : Except Violation (Nat × Nat) := do
     let mut lstack : Array Level := #[l]
     let mut rem := rem0
     let mut treeNodes := 0
     for _ in [0 : rem0 + 1] do
-      if lstack.isEmpty then return rem
+      if lstack.isEmpty then return (rem, treeNodes)
       if rem == 0 then
         throw { tag := "auditFuelExhausted", decl := ci.name, module := m,
                 detail := "Level.param scoping check exhausted fuel" }
       rem := rem - 1
       treeNodes := treeNodes + 1
-      if treeNodes > levelTreeCap then
+      if treeNodes > nodeCap then
         throw { tag := "auditFuelExhausted", decl := ci.name, module := m,
-                detail := s!"Level tree size exceeds {levelTreeCap} nodes (shared-DAG level blow-up)" }
+                detail := s!"Level tree size exceeds {nodeCap} nodes (shared-DAG level blow-up)" }
       let cur := lstack.back!; lstack := lstack.pop
       match cur with
       | .param p =>
@@ -2660,15 +2808,30 @@ public def validateDeclLevelParams (ci : ConstantInfo) (m : Name) (fuel : Nat :=
       let cur := stack.back!; stack := stack.pop
       let key : StrictExprKey := ⟨cur⟩
       if seen.contains key then continue
-      seen := seen.insert key
       match cur with
-      | .sort u => rem ← checkLevel u rem
-      | .const _ us => for u in us do rem ← checkLevel u rem
+      | .sort u =>
+        let (r', _) ← checkLevel u rem levelTreeCap
+        rem := r'
+      | .const c us =>
+        let mut lvlCount := 0
+        let mut lvlBudget := 2 * levelTreeCap
+        for u in us do
+          lvlCount := lvlCount + 1
+          if lvlCount > constLevelsCap then
+            throw { tag := "auditFuelExhausted", decl := c, module := m,
+                    detail := s!"Expr.const level arguments exceed {constLevelsCap}" }
+          let (r', usedNodes) ← checkLevel u rem (min levelTreeCap lvlBudget)
+          rem := r'
+          lvlBudget := lvlBudget - usedNodes
       | .app f a => stack := (stack.push a).push f
       | .lam _ t b _ | .forallE _ t b _ => stack := (stack.push b).push t
       | .letE _ t v b _ => stack := ((stack.push b).push v).push t
-      | .mdata _ b | .proj _ _ b => stack := stack.push b
+      | .mdata md b =>
+        rem ← checkMDataTreeCaps md rem ci.name m
+        stack := stack.push b
+      | .proj _ _ b => stack := stack.push b
       | _ => pure ()
+      seen := seen.insert key
     throw { tag := "auditFuelExhausted", decl := ci.name, module := m,
             detail := "Expr Level.param scoping check exhausted fuel" }
   rem ← checkExpr ci.type rem
@@ -2678,28 +2841,30 @@ public def validateDeclLevelParams (ci : ConstantInfo) (m : Name) (fuel : Nat :=
 
 /-- Fast `StrictExprKey`-memoized scan of an `Expr` for any `_kernel_fresh` component in
 `fvar`/`mvar`/`const`/`proj`/binder names (`lam`/`forallE`/`letE`) AND `Level.param`/`Level.mvar`
-names inside `.sort` and `.const` universe arguments, threading one shared `fuel` budget.
+names inside `.sort` and `.const` universe arguments, enforcing `levelTreeCap`, `constLevelsCap`,
+`mdataEntriesCap`, and `syntaxTreeCap` under one shared `fuel` budget.
 Returns `some offender` on hit, `none` if clean, or `.error` on fuel exhaustion. -/
 public def scanExprKernelFresh (root : Expr) (fuel : Nat := 1000000) :
     Except Violation (Option Name) := do
-  let scanLevel (l : Level) (rem0 : Nat) : Except Violation (Option Name × Nat) := do
+  let scanLevel (l : Level) (rem0 : Nat) (nodeCap : Nat := levelTreeCap) :
+      Except Violation (Option Name × Nat × Nat) := do
     let mut lstack : Array Level := #[l]
     let mut rem := rem0
     let mut treeNodes := 0
     for _ in [0 : rem0 + 1] do
-      if lstack.isEmpty then return (none, rem)
+      if lstack.isEmpty then return (none, rem, treeNodes)
       if rem == 0 then
         throw { tag := "auditFuelExhausted", decl := .anonymous, module := .anonymous,
                 detail := "kernel-fresh level scan exhausted fuel" }
       rem := rem - 1
       treeNodes := treeNodes + 1
-      if treeNodes > levelTreeCap then
+      if treeNodes > nodeCap then
         throw { tag := "auditFuelExhausted", decl := .anonymous, module := .anonymous,
-                detail := s!"Level tree size exceeds {levelTreeCap} nodes (shared-DAG level blow-up)" }
+                detail := s!"Level tree size exceeds {nodeCap} nodes (shared-DAG level blow-up)" }
       let cur := lstack.back!; lstack := lstack.pop
       match cur with
-      | .param nm => if hasKernelFreshComponent nm then return (some nm, rem)
-      | .mvar mv => if hasKernelFreshComponent mv.name then return (some mv.name, rem)
+      | .param nm => if hasKernelFreshComponent nm then return (some nm, rem, treeNodes)
+      | .mvar mv => if hasKernelFreshComponent mv.name then return (some mv.name, rem, treeNodes)
       | .succ u => lstack := lstack.push u
       | .max u v | .imax u v => lstack := (lstack.push v).push u
       | .zero => pure ()
@@ -2717,20 +2882,26 @@ public def scanExprKernelFresh (root : Expr) (fuel : Nat := 1000000) :
     let cur := stack.back!; stack := stack.pop
     let key : StrictExprKey := ⟨cur⟩
     if seen.contains key then continue
-    seen := seen.insert key
     match cur with
     | .fvar fv => if hasKernelFreshComponent fv.name then return some fv.name
     | .mvar mv => if hasKernelFreshComponent mv.name then return some mv.name
     | .sort u =>
-      let (hit?, r') ← scanLevel u rem
+      let (hit?, r', _) ← scanLevel u rem levelTreeCap
       if let some off := hit? then return some off
       rem := r'
     | .const c lvls =>
       if hasKernelFreshComponent c then return some c
+      let mut lvlCount := 0
+      let mut lvlBudget := 2 * levelTreeCap
       for u in lvls do
-        let (hit?, r') ← scanLevel u rem
+        lvlCount := lvlCount + 1
+        if lvlCount > constLevelsCap then
+          throw { tag := "auditFuelExhausted", decl := c, module := .anonymous,
+                  detail := s!"Expr.const level arguments exceed {constLevelsCap}" }
+        let (hit?, r', usedNodes) ← scanLevel u rem (min levelTreeCap lvlBudget)
         if let some off := hit? then return some off
         rem := r'
+        lvlBudget := lvlBudget - usedNodes
     | .proj s _ b =>
       if hasKernelFreshComponent s then return some s
       stack := stack.push b
@@ -2741,8 +2912,11 @@ public def scanExprKernelFresh (root : Expr) (fuel : Nat := 1000000) :
     | .letE bn t v b _ =>
       if hasKernelFreshComponent bn then return some bn
       stack := ((stack.push b).push v).push t
-    | .mdata _ b => stack := stack.push b
+    | .mdata md b =>
+      rem ← checkMDataTreeCaps md rem
+      stack := stack.push b
     | .bvar _ | .lit _ => pure ()
+    seen := seen.insert key
   throw { tag := "auditFuelExhausted", decl := .anonymous, module := .anonymous,
           detail := "kernel-fresh expression scan exhausted fuel" }
 
