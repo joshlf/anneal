@@ -1210,6 +1210,11 @@ structure V4Scope where
   namespace's benign root, so it can never become a forbidden reference, and the
   tracked list stays linear in the number of `open` commands. -/
   sensitiveNamespaces : List Name := []
+  /-- Every namespace opened in this scope (any root), and every
+  `open ns (x)` / `open ns renaming x → y` alias, used only to resolve
+  `attribute [...]` targets, which are checked against the environment. -/
+  openedNamespaces : List Name := []
+  openedAliases : List (Name × Name) := []
   header : Option String := none
   isNamespace : Bool := false
   deriving Inhabited
@@ -1486,13 +1491,38 @@ bring arbitrary relative identifiers from a sensitive namespace into scope;
 -/
 def scopeAfterOpenBody (scope : V4Scope) (body : Syntax) : V4Scope :=
   let k := body.getKind
+  let parts := openDeclParts body
+  let nsCands := parts.namespaces.flatMap (candidateNames scope)
+  let addNew (acc : List Name) (n : Name) := if acc.contains n then acc else n :: acc
+  -- A4: record every opened namespace and alias for `attribute` target lookup.
+  let scope :=
+    if k == `Lean.Parser.Command.openSimple || k == `Lean.Parser.Command.openHiding then
+      { scope with openedNamespaces := nsCands.foldl addNew scope.openedNamespaces }
+    else if k == `Lean.Parser.Command.openOnly then
+      { scope with openedAliases := scope.openedAliases ++
+          nsCands.flatMap fun ns => parts.fromItems.map fun x => (x, ns ++ x) }
+    else if k == `Lean.Parser.Command.openRenaming then
+      { scope with openedAliases := scope.openedAliases ++
+          nsCands.flatMap fun ns =>
+            (parts.fromItems.zip parts.toItems).map fun (x, y) => (y, ns ++ x) }
+    else scope
   if k == `Lean.Parser.Command.openSimple || k == `Lean.Parser.Command.openHiding then
-    let parts := openDeclParts body
-    let added := (parts.namespaces.flatMap (candidateNames scope)).filter isSensitiveNamespace
-    let fresh := added.foldl (fun (acc : List Name) n => if acc.contains n then acc else n :: acc)
-      scope.sensitiveNamespaces
+    let added := nsCands.filter isSensitiveNamespace
+    let fresh := added.foldl addNew scope.sensitiveNamespaces
     { scope with sensitiveNamespaces := fresh }
   else scope
+
+/-- Every constant an `attribute [...]` target may resolve to: the plain
+candidates, plus resolution under every opened namespace and through every
+`open ns (x)` / `renaming` alias. -/
+def attributeTargetCandidates (scope : V4Scope) (tgt : Name) : List Name :=
+  let cs := nameToStructuredComponents tgt
+  let user := dropLeadingRootComponents cs
+  let u := structuredComponentsToName user
+  if user.length < cs.length then [u]
+  else
+    candidateNames scope tgt ++ scope.openedNamespaces.map (· ++ u) ++
+      scope.openedAliases.filterMap fun (a, full) => if a == u then some full else none
 
 def scopeAfterOpen (scope : V4Scope) (stx : Syntax) : V4Scope :=
   scopeAfterOpenBody scope stx[1]
@@ -1669,7 +1699,7 @@ def inspectSyntaxV4 (pol : V4Policy) : Nat → V4Scope → IdentSlot → Syntax 
           inspectSyntaxV4 pol fuel scope .reference child envFind?
         if args.size ≥ 5 then
           for tgt in syntaxIdents args[4]! do
-            for cand in candidateNames scope tgt do
+            for cand in attributeTargetCandidates scope tgt do
               if let some ci := envFind? cand then
                 if ci.isUnsafe || ci.isPartial then
                   v4Fail "forbiddenTermKind" s!"attribute targets unsafe/partial constant {cand}"
@@ -4261,6 +4291,16 @@ def v4SourceCases : List (String × Name × String) := [
     "def f : Nat := g\nwhere _root_.Proof.g (n : Nat) : Nat := n"),
   ("a1-let-rec-control", `Workspace.M,
     "def f : Nat :=\n  let rec g : Nat := 0\n  g"),
+  -- A4: `attribute` targets resolved through `open`.
+  ("a4-attr-open-in-unsafe", `Anneal.M, "open Array in\nattribute [simp] mapMUnsafe"),
+  ("a4-attr-open-unsafe", `Anneal.M, "open Array\nattribute [simp] mapMUnsafe"),
+  ("a4-attr-open-only-unsafe", `Anneal.M,
+    "open Array (mapMUnsafe)\nattribute [simp] mapMUnsafe"),
+  ("a4-attr-open-renaming-unsafe", `Anneal.M,
+    "open Array renaming mapMUnsafe → m\nattribute [simp] m"),
+  ("a4-attr-open-section-scoped-control", `Anneal.M,
+    "section\nopen Array\nend\nattribute [simp] Nat.add_comm"),
+  ("a4-attr-open-safe-control", `Anneal.M, "open Nat in\nattribute [simp] add_comm"),
   -- B2: term/tactic `open ... in`, `letEqnsDecl` squatting, top-level
   -- `namespace _root_`, unsafe `export`, `unsafeCast`/kernel escapes,
   -- `macro`/`syntax`/`simproc`/elaborator attributes, `attribute [-csimp]`,
@@ -4455,6 +4495,14 @@ a1-cmd-elab: ok=false parsed=true commands=1 tags=[forbiddenTermKind]
 a1-let-rec-root-squat: ok=false parsed=true commands=1 tags=[reservedRootSquat]
 a1-where-root-squat: ok=false parsed=true commands=1 tags=[reservedRootSquat]
 a1-let-rec-control: ok=true parsed=true commands=1 tags=[]
+a4-attr-open-in-unsafe: ok=false parsed=true commands=1 tags=[forbiddenTermKind]
+a4-attr-open-unsafe: ok=false parsed=true commands=2 tags=[forbiddenTermKind]
+a4-attr-open-only-unsafe: ok=false parsed=true commands=2
+tags=[forbiddenTermKind]
+a4-attr-open-renaming-unsafe: ok=false parsed=true commands=2
+tags=[forbiddenTermKind]
+a4-attr-open-section-scoped-control: ok=true parsed=true commands=4 tags=[]
+a4-attr-open-safe-control: ok=true parsed=true commands=1 tags=[]
 b2-term-open-std-async: ok=false parsed=true commands=1
 tags=[forbiddenNamespaceRef]
 b2-term-open-proof: ok=false parsed=true commands=1 tags=[reservedRootSquat]

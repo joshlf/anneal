@@ -246,6 +246,10 @@ by the real corpus:
   `autoParam` helper (this holds on all 15 corpus modules that carry such
   entries). A count bound alone admits a theory-role module whose entries tag
   foreign declarations.
+- `attribute [...]` targets are resolved through every `open` form (plain,
+  `in`, `(x)`, `renaming`) before the unsafe / partial check, so
+  `open Array in attribute [simp] mapMUnsafe` cannot launder an unsafe
+  constant into the simp set.
 
 ## Limits
 
