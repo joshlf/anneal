@@ -164,7 +164,10 @@ private theorem optionBoolBranchFT_some {α β : Type}
      | none => d0) = bif b then t else e := by
   subst h1
   dsimp only
-  rw [h2]
+  revert h2
+  generalize g a = ob
+  intro h2
+  subst h2
   induction b with
   | false => rfl
   | true => rfl
@@ -202,7 +205,10 @@ private theorem runWhileFlowSteps_iter {Val : Type} {alg : ValAlgebra Val}
       runWhileFlowSteps alg cond evalBody k s' := by
   refine (runWhileFlowSteps_succ alg cond evalBody k s).trans
     ((optionBoolBranchFT_some hCond hBool _ _ _ _).trans ?_)
-  rw [hBody]
+  revert hBody
+  generalize evalBody s = r
+  intro hBody
+  subst hBody
   rfl
 
 /-- Inversion of a `runWhileFlowSteps` run without fuel that falls through:
@@ -1677,7 +1683,11 @@ theorem cfg_seq_blocks_equiv {Val : Type} (alg : ValAlgebra Val)
       (by dsimp [stepBasicBlock, listGetOpt]
           exact (flowMatch_continuing h2 _ _ _ _).trans
             (retTail_eq_ret hClean hRet hFree)) 0), ?_⟩
-  rw [evalPlan_seq alg p1 p2 st0 hWf1 hWf2, h1]
+  rw [evalPlan_seq alg p1 p2 st0 hWf1 hWf2]
+  revert h1
+  generalize evalPlan alg p1 st0 = r
+  intro h1
+  subst h1
   exact h2
 
 /-- A two-level `match` on `Option` and `Option Bool` (`some true` first)
@@ -1696,7 +1706,10 @@ private theorem optionBoolBranch_some {α β : Type}
      | none => d0) = bif b then t else e := by
   subst h1
   dsimp only
-  rw [h2]
+  revert h2
+  generalize g a = ob
+  intro h2
+  subst h2
   induction b with
   | false => rfl
   | true => rfl
