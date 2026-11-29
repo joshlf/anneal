@@ -60,10 +60,13 @@ updates:
    successful merge preserves liveness and exact bytes of read-only spans
    (`mergeTraitCallMem_preserves_readonly_spans`, and the descriptor-level
    `mergeTraitCallMem_preserves_readonly_descList` without owned-heap side
-   conditions), and yields a `CanonicalMemV2026` post-state that is a
-   `MemFrameExtV2026` extension on every unprojected allocation, including
-   collision-free placement of remapped fresh callee allocations
-   (`mergeTraitCallMem_memFrameExt_unprojected`).
+   conditions), confines every byte mutation across ALL existing caller
+   allocations to mutable allocations at indices inside writable spans
+   (`mergeTraitCallMem_writes_confined_to_writable_spans`,
+   `mergeTraitCallMem_writes_confined_descList`), and yields a
+   `CanonicalMemV2026` post-state that is a `MemFrameExtV2026` extension on
+   every unprojected allocation, including collision-free placement of remapped
+   fresh callee allocations (`mergeTraitCallMem_memFrameExt_unprojected`).
 -/
 
 namespace Anneal.Generic
@@ -1849,12 +1852,15 @@ private theorem collectProjectedOneUpdate_props {spans : List OpenTraitCallSpan}
     (h : collectProjectedOneUpdate spans cm' tbl a = some (some u, chg)) :
     u.allocId = a.allocId ∧
       u.alignBytes = a.alignBytes ∧
+      u.mutability = a.mutability ∧
       u.bytes.length = a.bytes.length ∧
       (spans.any (fun sp => sp.isOwnedHeap && Nat.beq sp.allocId a.allocId) = false →
         ∃ a',
           findV2026Alloc a.allocId cm'.allocs = some a' ∧
           u.live = a.live ∧
           a'.bytes.length = a.bytes.length ∧
+          checkTraitAllocByteUpdates spans cm'.allocs a.allocId
+            (mutabilityBeq a.mutability .mut) 0 a.bytes a'.bytes = some true ∧
           (u.bytes = a'.bytes ∨
             u.bytes = remapChangedTraitAllocBytes tbl a.bytes a'.bytes)) := by
   dsimp only [collectProjectedOneUpdate] at h
@@ -1870,7 +1876,7 @@ private theorem collectProjectedOneUpdate_props {spans : List OpenTraitCallSpan}
       injection hp with hu _
       injection hu with hu'
       rw [← hu']
-      exact ⟨rfl, rfl, rfl, fun hF => by nomatch hF⟩
+      exact ⟨rfl, rfl, rfl, rfl, fun hF => by nomatch hF⟩
   | some a' =>
     rw [hF] at h
     dsimp only at h
@@ -1885,7 +1891,7 @@ private theorem collectProjectedOneUpdate_props {spans : List OpenTraitCallSpan}
         injection hp with hu _
         injection hu with hu'
         rw [← hu']
-        exact ⟨rfl, rfl, rfl, fun hF => by nomatch hF⟩
+        exact ⟨rfl, rfl, rfl, rfl, fun hF => by nomatch hF⟩
       | false =>
         rw [hOwn] at h
         cases hDeadA : (!a.live) with
@@ -1918,12 +1924,12 @@ private theorem collectProjectedOneUpdate_props {spans : List OpenTraitCallSpan}
             rw [← hu']
             cases tbl with
             | nil =>
-              exact ⟨rfl, rfl, hLenEq,
-                     fun _ => ⟨a', rfl, rfl, hLenEq, .inl rfl⟩⟩
+              exact ⟨rfl, rfl, rfl, hLenEq,
+                     fun _ => ⟨a', rfl, rfl, hLenEq, hBytes, .inl rfl⟩⟩
             | cons p ps =>
-              exact ⟨rfl, rfl,
+              exact ⟨rfl, rfl, rfl,
                      remapChangedTraitAllocBytes_length (p :: ps) a.bytes a'.bytes,
-                     fun _ => ⟨a', rfl, rfl, hLenEq, .inr rfl⟩⟩
+                     fun _ => ⟨a', rfl, rfl, hLenEq, hBytes, .inr rfl⟩⟩
 
 private theorem collectProjectedUpdates_unique_hit {spans : List OpenTraitCallSpan}
     {cm' : V2026CallerMem} {tbl : List (AllocId × AllocId)} {aid : AllocId}
@@ -2148,8 +2154,8 @@ theorem mergeTraitCallMem_preserves_readonly_spans {mem1 mem2 : V2026ByteMem}
                       rw [hAll s (.head _) hSEq]
                       exact ih (fun t ht => hAll t (.tail _ ht))
                 exact hWalk spans hNoOwned
-              have ⟨_, _, _, hOwnedProps⟩ := collectProjectedOneUpdate_props hOneU
-              have ⟨a'', hFindCm'', hULive, _, hUBytes⟩ := hOwnedProps hNoOwnedAny
+              have hOwnedProps := (collectProjectedOneUpdate_props hOneU).2.2.2.2
+              have ⟨a'', hFindCm'', hULive, _, _, hUBytes⟩ := hOwnedProps hNoOwnedAny
               rw [hAId, hFindCm'] at hFindCm''
               injection hFindCm'' with hA''Eq
               subst hA''Eq
@@ -2206,8 +2212,8 @@ private theorem collectProjectedUpdates_all_props {spans : List OpenTraitCallSpa
               rw [hUpdsEq] at hv
               cases hv with
               | head _ =>
-                have ⟨hId, hAl, hLen, _⟩ := collectProjectedOneUpdate_props hOne
-                exact ⟨a, .head _, hId, hAl, hLen⟩
+                have hP := collectProjectedOneUpdate_props hOne
+                exact ⟨a, .head _, hP.1, hP.2.1, hP.2.2.2.1⟩
               | tail _ ht =>
                 have ⟨src, hIn, hProps⟩ := collectProjectedUpdates_all_props hTail v ht
                 exact ⟨src, .tail _ hIn, hProps⟩
@@ -3872,5 +3878,279 @@ theorem mergeTraitCallMem_preserves_readonly_descList {mem1 mem2 : V2026ByteMem}
   injection hF1' with hEq
   rw [← hEq] at hLiveA'
   exact ⟨a, a2, hF1, hF2, hLiveA', hL.trans hLiveA', hB⟩
+
+/-! ## 7. Byte-Level Write-Confinement Soundness (`checkTraitAllocByteUpdates`) -/
+
+private theorem checkTraitAllocByteUpdates_cons (spans : List OpenTraitCallSpan)
+    (cmAllocs : List V2026ByteAlloc) (aid : AllocId) (isAllocMut : Bool)
+    (i : Nat) (b1 : AbstractByte) (r1 : List AbstractByte)
+    (b2 : AbstractByte) (r2 : List AbstractByte) :
+    checkTraitAllocByteUpdates spans cmAllocs aid isAllocMut i (b1 :: r1) (b2 :: r2) =
+      (if allocByteBeqV2026 b1 b2 then
+        checkTraitAllocByteUpdates spans cmAllocs aid isAllocMut (i + 1) r1 r2
+       else if isAllocMut && byteInWritableTraitSpan spans aid i &&
+           allocByteProvOk cmAllocs b2 then
+         match checkTraitAllocByteUpdates spans cmAllocs aid isAllocMut
+             (i + 1) r1 r2 with
+         | some _ => some true
+         | none => none
+       else
+         none) := rfl
+
+/-- Any successful `checkTraitAllocByteUpdates` preserves byte-list length and
+guarantees that every byte index `base + k` either unchanged or authorized by
+`isAllocMut = true` and `byteInWritableTraitSpan spans aid (base + k) = true`. -/
+theorem checkTraitAllocByteUpdates_confined {spans : List OpenTraitCallSpan}
+    {cmAllocs : List V2026ByteAlloc} {aid : AllocId} {isAllocMut : Bool} :
+    ∀ (base : Nat) (xs ys : List AbstractByte) {chg : Bool},
+      checkTraitAllocByteUpdates spans cmAllocs aid isAllocMut base xs ys =
+        some chg →
+      xs.length = ys.length ∧
+      ∀ k : Nat,
+        (isAllocMut = false ∨
+          byteInWritableTraitSpan spans aid (base + k) = false) →
+        (ys.drop k).head? = (xs.drop k).head?
+  | _, [], [], _, _ => ⟨rfl, fun _ _ => rfl⟩
+  | _, [], _ :: _, _, h => by nomatch h
+  | _, _ :: _, [], _, h => by nomatch h
+  | base, b1 :: r1, b2 :: r2, chg, h => by
+    rw [checkTraitAllocByteUpdates_cons] at h
+    cases hEqB : allocByteBeqV2026 b1 b2 with
+    | true =>
+      rw [hEqB] at h
+      have hTail := checkTraitAllocByteUpdates_confined (base + 1) r1 r2 h
+      refine ⟨congrArg Nat.succ hTail.1, fun k hGuard => ?_⟩
+      cases k with
+      | zero => exact congrArg some (eq_of_allocByteBeqV2026 hEqB).symm
+      | succ k' =>
+        have hShift : base + 1 + k' = base + (k' + 1) := by
+          rw [Nat.add_assoc, Nat.add_comm 1 k']
+        rw [← hShift] at hGuard
+        exact hTail.2 k' hGuard
+    | false =>
+      rw [hEqB] at h
+      cases hAuth :
+          (isAllocMut && byteInWritableTraitSpan spans aid base &&
+            allocByteProvOk cmAllocs b2) with
+      | false => rw [hAuth] at h; nomatch h
+      | true =>
+        rw [hAuth] at h
+        have hMutAndSpan := bool_and_left hAuth
+        have hMutTrue : isAllocMut = true := bool_and_left hMutAndSpan
+        have hSpanTrue : byteInWritableTraitSpan spans aid base = true :=
+          bool_and_right hMutAndSpan
+        cases hRec :
+            checkTraitAllocByteUpdates spans cmAllocs aid isAllocMut
+              (base + 1) r1 r2 with
+        | none => rw [hRec] at h; nomatch h
+        | some chgR =>
+          have hTail := checkTraitAllocByteUpdates_confined (base + 1) r1 r2 hRec
+          refine ⟨congrArg Nat.succ hTail.1, fun k hGuard => ?_⟩
+          cases k with
+          | zero =>
+            rw [Nat.add_zero] at hGuard
+            cases hGuard with
+            | inl hM => rw [hMutTrue] at hM; nomatch hM
+            | inr hS => rw [hSpanTrue] at hS; nomatch hS
+          | succ k' =>
+            have hShift : base + 1 + k' = base + (k' + 1) := by
+              rw [Nat.add_assoc, Nat.add_comm 1 k']
+            rw [← hShift] at hGuard
+            exact hTail.2 k' hGuard
+
+private theorem head_drop_remapChangedTraitAllocBytes
+    (tbl : List (AllocId × AllocId)) :
+    ∀ (k : Nat) (xs ys : List AbstractByte),
+      (ys.drop k).head? = (xs.drop k).head? →
+      ((remapChangedTraitAllocBytes tbl xs ys).drop k).head? =
+        (xs.drop k).head?
+  | 0, [], _, _ => rfl
+  | 0, b1 :: r1, [], _ => by
+    rw [remapChangedTraitAllocBytes_nil_right]
+  | 0, b1 :: r1, b2 :: r2, hEq => by
+    dsimp only [List.drop, List.head?] at hEq
+    injection hEq with hB
+    subst hB
+    change
+      some (if allocByteBeqV2026 b2 b2 then b2 else
+        match b2 with
+        | .uninit => .uninit
+        | .init byte none => .init byte none
+        | .init byte (some (aid, tag)) =>
+          .init byte (some (remapTraitAllocId tbl aid, tag))) = some b2
+    rw [allocByteBeqV2026_refl b2]
+    rfl
+  | _ + 1, [], _, _ => rfl
+  | k + 1, b1 :: r1, [], _ => by
+    rw [remapChangedTraitAllocBytes_nil_right]
+  | k + 1, _ :: r1, _ :: r2, hEq =>
+    head_drop_remapChangedTraitAllocBytes tbl k r1 r2 hEq
+
+/-- Theorem 6e (General Byte-Level Write-Confinement Soundness): For ANY
+canonical memory `mem1`, ANY span list `spans`, and ANY callee post-state `cm'`
+such that `mergeTraitCallMem` succeeds with `some (mem2, cmRemapped, retVal')`,
+every pre-existing caller allocation `a` (projected or unprojected) that is not
+transferred as an owned heap buffer survives in `mem2` as `a2` with identical
+metadata (`allocId`, `alignBytes`, `mutability`, `live`, `bytes.length`), and
+every byte at index `i` outside all writable spans (or in any immutable
+allocation) is preserved verbatim (`(a2.bytes.drop i).head? = (a.bytes.drop i).head?`). -/
+theorem mergeTraitCallMem_writes_confined_to_writable_spans
+    {mem1 mem2 : V2026ByteMem} {spans : List OpenTraitCallSpan}
+    {cm' cmRemapped : V2026CallerMem} {retVal retVal' : Value}
+    (hCan1 : CanonicalMemV2026 mem1)
+    (hMerge :
+      mergeTraitCallMem mem1 spans (projectTraitCallMem mem1 spans) cm' retVal =
+        some (mem2, cmRemapped, retVal')) :
+    ∀ aid a,
+      findV2026Alloc aid mem1.allocs = some a →
+      (∀ sp, sp ∈ spans → sp.allocId = aid → sp.isOwnedHeap = false) →
+      ∃ a2,
+        findV2026Alloc aid mem2.allocs = some a2 ∧
+        a2.allocId = a.allocId ∧
+        a2.alignBytes = a.alignBytes ∧
+        a2.mutability = a.mutability ∧
+        a2.live = a.live ∧
+        a2.bytes.length = a.bytes.length ∧
+        ∀ i : Nat,
+          (a.mutability = .not ∨ byteInWritableTraitSpan spans aid i = false) →
+          (a2.bytes.drop i).head? = (a.bytes.drop i).head? := by
+  intro aid a hFindM1 hNoOwned
+  cases hProj : spans.any (fun sp => Nat.beq sp.allocId aid) with
+  | false =>
+    have hFindM2 :=
+      (mergeTraitCallMem_preserves_unprojected hMerge).2 aid a hProj hFindM1
+    exact ⟨a, hFindM2, rfl, rfl, rfl, rfl, rfl, fun _ _ => rfl⟩
+  | true =>
+    have hFindCm :
+        findV2026Alloc aid (projectTraitCallMem mem1 spans).allocs = some a :=
+      findAlloc_projectTraitCallMem_of_any hProj hFindM1
+    have hAId : a.allocId = aid := (findV2026Alloc_some_mem hFindM1).1
+    unfold mergeTraitCallMem at hMerge
+    cases hG :
+        (!validCallerMemV2026 cm' ||
+          !sharedTraitSpansUnchanged
+            (projectTraitCallMem mem1 spans) cm' spans) with
+    | true => rw [hG] at hMerge; nomatch hMerge
+    | false =>
+      rw [hG] at hMerge
+      dsimp only at hMerge
+      cases hNew :
+          collectNewTraitAllocs (projectTraitCallMem mem1 spans) cm' _ _
+            cm'.allocs with
+      | none => rw [hNew] at hMerge; nomatch hMerge
+      | some newPair =>
+        cases newPair with
+        | mk newAllocs tbl =>
+          rw [hNew] at hMerge
+          dsimp only at hMerge
+          cases hUpd :
+              collectProjectedTraitUpdates spans cm' tbl
+                (projectTraitCallMem mem1 spans).allocs with
+          | none => rw [hUpd] at hMerge; nomatch hMerge
+          | some updPair =>
+            cases updPair with
+            | mk upds muts =>
+              rw [hUpd] at hMerge
+              injection hMerge with hTup
+              injection hTup with hMem2 _
+              rw [← hMem2]
+              have hValCm :
+                  allocIdsValidV2026 [] (projectTraitCallMem mem1 spans).allocs = true :=
+                projectTraitCallMem_valid spans hCan1
+              have hLiftAppend :
+                  ∀ a2,
+                    findV2026Alloc aid
+                      (replaceTraitAllocationsList mem1.allocs upds) = some a2 →
+                    findV2026Alloc aid
+                      (match remapNewTraitAllocs tbl newAllocs with
+                       | [] => replaceTraitAllocationsList mem1.allocs upds
+                       | _ =>
+                         replaceTraitAllocationsList mem1.allocs upds ++
+                           remapNewTraitAllocs tbl newAllocs) = some a2 := by
+                intro a2 hF
+                cases remapNewTraitAllocs tbl newAllocs with
+                | nil => exact hF
+                | cons _ _ => exact findV2026Alloc_append_left hF
+              cases collectProjectedUpdates_unique_hit hValCm hUpd hFindCm hFindM1 with
+              | inl hSame =>
+                exact ⟨a, hLiftAppend a hSame, rfl, rfl, rfl, rfl, rfl, fun _ _ => rfl⟩
+              | inr hHit =>
+                have ⟨u, _, hOneU, hFindU⟩ := hHit
+                have hNoOwnedAny :
+                    spans.any (fun s => s.isOwnedHeap && Nat.beq s.allocId a.allocId) =
+                      false := by
+                  have hWalk :
+                      ∀ ss : List OpenTraitCallSpan,
+                        (∀ s, s ∈ ss → s.allocId = aid → s.isOwnedHeap = false) →
+                        ss.any (fun s => s.isOwnedHeap && Nat.beq s.allocId a.allocId) =
+                          false := by
+                    intro ss
+                    induction ss with
+                    | nil => intro _; rfl
+                    | cons s sr ih =>
+                      intro hAll
+                      dsimp only [List.any]
+                      cases hIdS : Nat.beq s.allocId a.allocId with
+                      | false =>
+                        rw [Bool.and_false]
+                        exact ih (fun t ht => hAll t (.tail _ ht))
+                      | true =>
+                        have hSEq : s.allocId = aid :=
+                          (Nat.eq_of_beq_eq_true hIdS).trans hAId
+                        rw [hAll s (.head _) hSEq]
+                        exact ih (fun t ht => hAll t (.tail _ ht))
+                  exact hWalk spans hNoOwned
+                have hProps := collectProjectedOneUpdate_props hOneU
+                have hOwned := hProps.2.2.2.2 hNoOwnedAny
+                have ⟨a', _, hULive, _, hChk, hUBytes⟩ := hOwned
+                have hConf :=
+                  (checkTraitAllocByteUpdates_confined 0 a.bytes a'.bytes hChk).2
+                refine ⟨u, hLiftAppend u hFindU,
+                        hProps.1, hProps.2.1, hProps.2.2.1, hULive, hProps.2.2.2.1,
+                        fun i hGuard => ?_⟩
+                have hGuardBool :
+                    mutabilityBeq a.mutability .mut = false ∨
+                      byteInWritableTraitSpan spans a.allocId (0 + i) = false := by
+                  rw [Nat.zero_add, hAId]
+                  cases hGuard with
+                  | inl hNot => rw [hNot]; exact .inl rfl
+                  | inr hOut => exact .inr hOut
+                have hByteEq : (a'.bytes.drop i).head? = (a.bytes.drop i).head? :=
+                  hConf i hGuardBool
+                cases hUBytes with
+                | inl hEqB => rw [hEqB]; exact hByteEq
+                | inr hRemapB =>
+                  rw [hRemapB]
+                  exact head_drop_remapChangedTraitAllocBytes tbl i a.bytes a'.bytes hByteEq
+
+/-- Theorem 6f (Descriptor-List Byte-Level Write-Confinement Soundness):
+Corollary of `mergeTraitCallMem_writes_confined_to_writable_spans` for any
+valid `List OpenCallArgDesc` signature, with zero owned-heap side condition. -/
+theorem mergeTraitCallMem_writes_confined_descList {mem1 mem2 : V2026ByteMem}
+    {ds : List OpenCallArgDesc} {cm' cmRemapped : V2026CallerMem}
+    {retVal retVal' : Value}
+    (hCan1 : CanonicalMemV2026 mem1)
+    (hValid : descListValidInMem mem1 ds = true)
+    (hMerge :
+      mergeTraitCallMem mem1 (descListSpans ds)
+          (projectTraitCallMem mem1 (descListSpans ds)) cm' retVal =
+        some (mem2, cmRemapped, retVal')) :
+    ∀ aid a,
+      findV2026Alloc aid mem1.allocs = some a →
+      ∃ a2,
+        findV2026Alloc aid mem2.allocs = some a2 ∧
+        a2.allocId = a.allocId ∧
+        a2.alignBytes = a.alignBytes ∧
+        a2.mutability = a.mutability ∧
+        a2.live = a.live ∧
+        a2.bytes.length = a.bytes.length ∧
+        ∀ i : Nat,
+          (a.mutability = .not ∨
+            byteInWritableTraitSpan (descListSpans ds) aid i = false) →
+          (a2.bytes.drop i).head? = (a.bytes.drop i).head? := by
+  intro aid a hFindM1
+  have hLive := descListSpans_live_in_mem hValid
+  exact mergeTraitCallMem_writes_confined_to_writable_spans hCan1 hMerge aid a hFindM1
+    (fun sp hsp _ => (hLive sp hsp).1)
 
 end Anneal.Generic

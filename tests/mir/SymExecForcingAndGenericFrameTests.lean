@@ -934,6 +934,170 @@ theorem generic_readonly_descList_frame_check
   let ⟨m₂, hM, _⟩ := h3.2.2
   exact ⟨m₂, hM, mergeTraitCallMem_preserves_readonly_descList hCan₀ hValid hM⟩
 
+/-- Exercises `UniformWpWithinFuel.call_bracket`, `WpWithinFuel.bind_uniform`,
+`WpWithinFuel.bind_state`, `WpWithinFuel.step_rel`, and
+`StepWithinFuel.bind_block` on a 3-stage deterministic/relational transition
+chain (`0 → 1 → 2 → done 42`). -/
+theorem generic_fuelCut_call_bracket_and_bind_check :
+    let stepFn : Nat → StepResult Nat Nat Unit := fun s =>
+      match s with
+      | 0 => .step 1
+      | 1 => .step 2
+      | _ => .done 42
+    StepWithinFuel stepFn (fun _ => False) (fun out => out = 42) 0 ∧
+      WpWithinFuel (fun s r => r = stepFn s) (fun _ => False) (fun out => out = 42) 0 ∧
+      UniformWpWithinFuel (fun s r => r = stepFn s)
+        (fun s => s = 0) (fun _ => False) (fun out => out = 42) := by
+  intro stepFn
+  have h01 : StepWithinFuel stepFn (fun s => s = 1) (fun out => out = 42) 0 :=
+    StepWithinFuel.det_step rfl ⟨0, rfl⟩
+  have h12 : StepWithinFuel stepFn (fun s => s = 2) (fun out => out = 42) 1 :=
+    StepWithinFuel.det_step rfl ⟨0, rfl⟩
+  have h2Done : StepWithinFuel stepFn (fun _ => False) (fun out => out = 42) 2 :=
+    StepWithinFuel.det_done rfl rfl
+  have hDet : StepWithinFuel stepFn (fun _ => False) (fun out => out = 42) 0 :=
+    StepWithinFuel.bind_block h01 (fun s hs => by
+      rw [hs]
+      exact StepWithinFuel.bind_block h12 (fun t ht => by rw [ht]; exact h2Done))
+  have hW01 :
+      WpWithinFuel (fun s r => r = stepFn s) (fun s => s = 1) (fun out => out = 42) 0 :=
+    WpWithinFuel.step_rel (mid := fun s => s = 1)
+      ⟨.step 1, rfl⟩
+      (fun r hr => by rw [hr]; exact rfl)
+      ⟨0, fun _ hs => hs⟩
+  have hW12 :
+      WpWithinFuel (fun s r => r = stepFn s) (fun s => s = 2) (fun out => out = 42) 1 :=
+    WpWithinFuel.step_rel (mid := fun s => s = 2)
+      ⟨.step 2, rfl⟩
+      (fun r hr => by rw [hr]; exact rfl)
+      ⟨0, fun _ hs => hs⟩
+  have hW2Done :
+      WpWithinFuel (fun s r => r = stepFn s) (fun _ => False) (fun out => out = 42) 2 :=
+    WpWithinFuel.step_rel (mid := fun _ => False)
+      ⟨.done 42, rfl⟩
+      (fun r hr => by rw [hr]; exact rfl)
+      ⟨0, fun _ h => False.elim h⟩
+  have hU01 :
+      UniformWpWithinFuel (fun s r => r = stepFn s)
+        (fun s => s = 0) (fun s => s = 1) (fun out => out = 42) :=
+    let ⟨f, hf⟩ := hW01
+    ⟨f, fun s hs => by rw [hs]; exact hf⟩
+  have hU12 :
+      UniformWpWithinFuel (fun s r => r = stepFn s)
+        (fun s => s = 1) (fun s => s = 2) (fun out => out = 42) :=
+    let ⟨f, hf⟩ := hW12
+    ⟨f, fun s hs => by rw [hs]; exact hf⟩
+  have hU2Done :
+      UniformWpWithinFuel (fun s r => r = stepFn s)
+        (fun s => s = 2) (fun _ => False) (fun out => out = 42) :=
+    let ⟨f, hf⟩ := hW2Done
+    ⟨f, fun s hs => by rw [hs]; exact hf⟩
+  have hCall :
+      UniformWpWithinFuel (fun s r => r = stepFn s)
+        (fun s => s = 0) (fun _ => False) (fun out => out = 42) :=
+    UniformWpWithinFuel.call_bracket hU01
+      (fun s hs => by
+        rw [hs]
+        exact ⟨⟨.step 2, rfl⟩, fun r hr => by rw [hr]; exact rfl⟩)
+      hU2Done
+  have hRelBind :
+      WpWithinFuel (fun s r => r = stepFn s) (fun _ => False) (fun out => out = 42) 0 :=
+    WpWithinFuel.bind_state hW01 (WpWithinFuel.bind_uniform hW12 hU2Done)
+  exact ⟨hDet, hRelBind, hCall⟩
+
+/-- Exercises byte-level write-confinement soundness
+(`mergeTraitCallMem_writes_confined_descList`) on `[&mut H, &[u8]]` with an
+arbitrary symbolic window write-back: verifies that allocation `12` (`24` bytes)
+preserves every prefix byte `i < 8` outside the writable `[8, 24)` window, and
+immutable allocation `10` preserves every byte index `i`. -/
+theorem generic_write_confinement_check
+    (newWindow : List AbstractByte)
+    (hWinLen : newWindow.length = 16)
+    (hWinProv : bytesProvInTraitAllocs [] newWindow = true) :
+    let m₀ := entryMemWithCallerV2026 demoCallerMem
+    let dsMut : List OpenCallArgDesc :=
+      [.mutParamRef 16 8 ptrMutH, .closedSliceRef false 1 1 ptrSliceB 16]
+    let spans := descListSpans dsMut
+    let callCm := projectTraitCallMem m₀ spans
+    let cm' := updateCallerAllocWindow callCm 12 8 newWindow
+    ∃ m₂ a12 a10,
+      mergeTraitCallMem m₀ spans callCm cm' .unit = some (m₂, cm', .unit) ∧
+      findV2026Alloc 12 m₂.allocs = some a12 ∧
+      a12.bytes.length = 24 ∧
+      (a12.bytes.drop 0).head? = (callerHasherAlloc.bytes.drop 0).head? ∧
+      (a12.bytes.drop 7).head? = (callerHasherAlloc.bytes.drop 7).head? ∧
+      (∀ i : Nat, i < 8 →
+        (a12.bytes.drop i).head? = (callerHasherAlloc.bytes.drop i).head?) ∧
+      findV2026Alloc 10 m₂.allocs = some a10 ∧
+      ∀ i : Nat, (a10.bytes.drop i).head? = (callerParamAlloc.bytes.drop i).head? := by
+  intro m₀ dsMut spans callCm cm'
+  have hCan₀ : CanonicalMemV2026 m₀ :=
+    canonicalMemV2026_entryMemWithCallerV2026 demoCallerMem_valid
+  have hValid : descListValidInMem m₀ dsMut = true := rfl
+  have h3 := canary_mut_hasher_and_slice_window_splice newWindow hWinLen hWinProv
+  let ⟨m₂, hM, _⟩ := h3.2.2
+  have hConf := mergeTraitCallMem_writes_confined_descList hCan₀ hValid hM
+  have ⟨a12, hF12, _, _, _, _, hLen12, hB12⟩ := hConf 12 callerHasherAlloc rfl
+  have ⟨a10, hF10, _, _, _, _, _, hB10⟩ := hConf 10 callerParamAlloc rfl
+  refine ⟨m₂, a12, a10, hM, hF12, hLen12.trans rfl,
+          hB12 0 (.inr rfl), hB12 7 (.inr rfl), ?_,
+          hF10, fun i => hB10 i (.inl rfl)⟩
+  intro i hi
+  apply hB12 i (.inr ?_)
+  change (true && true && Nat.ble 8 i && Nat.blt i 24 || false) = false
+  rw [(nat_ble_false_iff 8 i).mpr hi]
+  rfl
+
+/-- Multi-allocation fresh callee remapping with inter-allocation provenance
+bytes (`remapTraitAllocBytes`), paired with a forged-provenance rejection
+check (`bytesProvInTraitAllocs`):
+- Two colliding fresh callee allocations (`id = 3` and `id = 5`, where alloc
+  `5` holds a byte with provenance `(3, 7)`) are relocated to `14` and `15`,
+  alloc `5`'s byte provenance is rewritten `(3, 7) → (14, 7)`, and the merged
+  memory satisfies `CanonicalMemV2026 m₂`.
+- A fresh callee allocation carrying forged provenance `(99, 0)` (not present
+  in `cm'`) is rejected (`none`), while the identical allocation with valid
+  caller provenance `(12, 0)` is accepted. -/
+theorem generic_multi_fresh_alloc_prov_remap_and_forged_prov_check :
+    let m₀ := entryMemWithCallerV2026 demoCallerMem
+    let spans := descListSpans [.mutParamRef 16 8 ptrMutH]
+    let callCm := projectTraitCallMem m₀ spans
+    let allocA : V2026ByteAlloc :=
+      { allocId := 3, alignBytes := 8, mutability := .mut
+      , bytes := [.init 0x11 none], live := true }
+    let allocB : V2026ByteAlloc :=
+      { allocId := 5, alignBytes := 8, mutability := .mut
+      , bytes := [.init 0x22 (some (3, 7))], live := true }
+    let allocForged : V2026ByteAlloc :=
+      { allocId := 5, alignBytes := 8, mutability := .mut
+      , bytes := [.init 0x22 (some (99, 0))], live := true }
+    let allocValidProv : V2026ByteAlloc :=
+      { allocId := 5, alignBytes := 8, mutability := .mut
+      , bytes := [.init 0x22 (some (12, 0))], live := true }
+    (∃ m₂ cm₂,
+      mergeTraitCallMem m₀ spans callCm ⟨callCm.allocs ++ [allocA, allocB]⟩
+          (.ptr ⟨5, 0⟩ 1) = some (m₂, cm₂, .ptr ⟨15, 0⟩ 1) ∧
+      findV2026Alloc 14 m₂.allocs = some { allocA with allocId := 14 } ∧
+      findV2026Alloc 15 m₂.allocs =
+        some { allocB with allocId := 15, bytes := [.init 0x22 (some (14, 7))] } ∧
+      CanonicalMemV2026 m₂) ∧
+    mergeTraitCallMem m₀ spans callCm ⟨callCm.allocs ++ [allocForged]⟩ .unit = none ∧
+    (∃ m₃ cm₃,
+      mergeTraitCallMem m₀ spans callCm ⟨callCm.allocs ++ [allocValidProv]⟩ .unit =
+        some (m₃, cm₃, .unit)) := by
+  intro m₀ spans callCm allocA allocB allocForged allocValidProv
+  have hCan₀ : CanonicalMemV2026 m₀ :=
+    canonicalMemV2026_entryMemWithCallerV2026 demoCallerMem_valid
+  have hMergeAB :
+      ∃ m₂ cm₂,
+        mergeTraitCallMem m₀ spans callCm ⟨callCm.allocs ++ [allocA, allocB]⟩
+          (.ptr ⟨5, 0⟩ 1) = some (m₂, cm₂, .ptr ⟨15, 0⟩ 1) := ⟨_, _, rfl⟩
+  have ⟨m₂, cm₂, hM⟩ := hMergeAB
+  have hCan₂ := (mergeTraitCallMem_memFrameExt_unprojected hCan₀ hM).1
+  refine ⟨⟨m₂, cm₂, hM, ?_, ?_, hCan₂⟩, rfl, ⟨_, _, rfl⟩⟩
+  · cases hM; rfl
+  · cases hM; rfl
+
 /-- Fresh callee allocation remapping in `mergeTraitCallMem`: a callee
 allocation with colliding id `3` is relocated to the fresh caller id `14`, both
 thin pointer and aggregate fat-pointer return values are rewritten accordingly,
@@ -1031,8 +1195,11 @@ theorem generic_all_six_negative_guard_refutations :
 #print axioms blockCfg_public_api_compat
 #print axioms blockCfg_while_and_handleFree_api_compat
 #print axioms generic_fuelCut_combinators_check
+#print axioms generic_fuelCut_call_bracket_and_bind_check
 #print axioms generic_memFrameExt_and_traitCallFrame_positive_suite
 #print axioms generic_readonly_descList_frame_check
+#print axioms generic_write_confinement_check
+#print axioms generic_multi_fresh_alloc_prov_remap_and_forged_prov_check
 #print axioms generic_fresh_callee_alloc_remap_check
 #print axioms generic_all_six_negative_guard_refutations
 #print axioms canary_unary_shared_ref_frame_lifecycle
@@ -1128,8 +1295,11 @@ def suiteTheorems : Array Lean.Name :=
     ``blockCfg_public_api_compat,
     ``blockCfg_while_and_handleFree_api_compat,
     ``generic_fuelCut_combinators_check,
+    ``generic_fuelCut_call_bracket_and_bind_check,
     ``generic_memFrameExt_and_traitCallFrame_positive_suite,
     ``generic_readonly_descList_frame_check,
+    ``generic_write_confinement_check,
+    ``generic_multi_fresh_alloc_prov_remap_and_forged_prov_check,
     ``generic_fresh_callee_alloc_remap_check,
     ``generic_all_six_negative_guard_refutations]
 
