@@ -2318,15 +2318,27 @@ termination_by sizeOf a
 
 @[inline] def strictExprDeepEq (a b : Expr) : Bool := (strictExprDeepEqP a b).1
 
-/-- `Expr` wrapper whose `BEq` and `Hashable` compare all 64 bits of `Expr.Data`, `Level.Data`,
-`Name.hash`, `String.m_length`, and `MData`/`Syntax` across every reachable child (`O(1)` on shared
-heap pointers via `withPtrEq`), preventing both `Expr.beq` and `Expr.equal` upper-bit cache
-poisoning and binder-name aliasing. -/
+/-- `Expr` memo key whose `BEq` compares the full 64-bit top-level `Expr.Data` AND binder-exact
+`Expr.equal` (names, levels, literals, binder infos compared exactly), and whose `Hashable` mixes the
+full data with shallow structural discriminators.
+
+`BEq` deliberately does NOT use `strictExprDeepEq`: pure-Lean deep equality cannot detect pointer
+identity of logically-equal values (`withPtrEq` only short-circuits *identical* pointers), so two
+pointer-disjoint copies of one internally-shared DAG make it walk the DAG as a tree — exponential in
+depth (a depth-`d` `app e e` chain costs `2^d`), reachable from any `.olean` whose stored data is
+honest (the binary validator accepts such DAGs in linear time). `lean_expr_equal` is
+pointer-pair-cached and polynomial. Child cached bits that `Expr.equal` ignores (`Expr.Data` upper
+bits, `Level.Data`, `Name.hash`, `String.m_length`) are instead verified for EVERY reachable heap
+object by the pointer-linear `exprIntegrityScan` pre-pass, so a structurally equal memo hit can no
+longer hide a forged child. -/
 public structure StrictExprKey where
   expr : Expr
 
 instance : BEq StrictExprKey where
-  beq a b := strictExprDeepEq a.expr b.expr
+  beq a b :=
+    let da : UInt64 := a.expr.data
+    let db : UInt64 := b.expr.data
+    da == db && Expr.equal a.expr b.expr
 
 instance : Hashable StrictExprKey where
   hash k :=
@@ -2562,6 +2574,90 @@ public def validateMDataInMemoryCore (m : MData) (fuel : Nat := 200000) : Except
 public def validateMDataInMemory (m : MData) (fuel : Nat := 200000) : Except Violation Unit :=
   (fun _ => ()) <$> validateMDataInMemoryCore m fuel
 
+/-- The `Expr.Data` Lean 4.34.1's computed field assigns to `e`, recomputed from `e`'s immediate
+fields and its children's STORED `data` (one level only, mirroring `Expr.data` in `Lean/Expr.lean`;
+`none` on a `bvar` whose `looseBVarRange` would overflow 20 bits). -/
+public def exprLocalDataExpected : Expr → Option Expr.Data
+  | .const n lvls => some (Expr.mkData (mixHash 5 <| mixHash (hash n) (hash lvls)) 0 0 false false
+      (lvls.any Level.hasMVar) (lvls.any Level.hasParam))
+  | .bvar idx => if idx + 1 < 1048576 then some (Expr.mkData (mixHash 7 <| hash idx) (idx + 1)) else none
+  | .sort lvl => some (Expr.mkData (mixHash 11 <| hash lvl) 0 0 false false lvl.hasMVar lvl.hasParam)
+  | .fvar fvarId => some (Expr.mkData (mixHash 13 <| hash fvarId) 0 0 true)
+  | .mvar mvarId => some (Expr.mkData (mixHash 17 <| hash mvarId) 0 0 false true)
+  | .mdata _ e =>
+    let d := e.data.approxDepth.toUInt32 + 1
+    some (Expr.mkData (mixHash d.toUInt64 e.data.hash) e.data.looseBVarRange.toNat d
+      e.data.hasFVar e.data.hasExprMVar e.data.hasLevelMVar e.data.hasLevelParam)
+  | .proj s i e =>
+    let d := e.data.approxDepth.toUInt32 + 1
+    some (Expr.mkData (mixHash d.toUInt64 <| mixHash (hash s) <| mixHash (hash i) e.data.hash)
+      e.data.looseBVarRange.toNat d e.data.hasFVar e.data.hasExprMVar e.data.hasLevelMVar e.data.hasLevelParam)
+  | .app f a => some (Expr.mkAppData f.data a.data)
+  | .lam _ t b _ | .forallE _ t b _ =>
+    let d := max t.data.approxDepth.toUInt32 b.data.approxDepth.toUInt32 + 1
+    some (Expr.mkDataForBinder (mixHash d.toUInt64 <| mixHash t.data.hash b.data.hash)
+      (max t.data.looseBVarRange.toNat (b.data.looseBVarRange.toNat - 1)) d
+      (t.data.hasFVar || b.data.hasFVar) (t.data.hasExprMVar || b.data.hasExprMVar)
+      (t.data.hasLevelMVar || b.data.hasLevelMVar) (t.data.hasLevelParam || b.data.hasLevelParam))
+  | .letE _ t v b _ =>
+    let d := max (max t.data.approxDepth.toUInt32 v.data.approxDepth.toUInt32) b.data.approxDepth.toUInt32 + 1
+    some (Expr.mkDataForLet (mixHash d.toUInt64 <| mixHash t.data.hash <| mixHash v.data.hash b.data.hash)
+      (max (max t.data.looseBVarRange.toNat v.data.looseBVarRange.toNat) (b.data.looseBVarRange.toNat - 1)) d
+      (t.data.hasFVar || v.data.hasFVar || b.data.hasFVar)
+      (t.data.hasExprMVar || v.data.hasExprMVar || b.data.hasExprMVar)
+      (t.data.hasLevelMVar || v.data.hasLevelMVar || b.data.hasLevelMVar)
+      (t.data.hasLevelParam || v.data.hasLevelParam || b.data.hasLevelParam))
+  | .lit l => some (Expr.mkData (mixHash 3 (hash l)))
+
+/-- Per-heap-object integrity of ONE `Expr` node: its stored `data` must equal the one-level
+recomputation from its children's stored `data` (`exprLocalDataExpected`), and every cached datum it
+embeds directly must be honest: `Name.hash` + strict UTF-8 + `m_length` of its `Name`s, full
+`Level.Data` of its `Level`s (bounded walk), `Literal.strVal` UTF-8 + `m_length`, and its `MData`. -/
+public def exprNodeIntegrity (e : Expr) : Except Violation Unit := do
+  match exprLocalDataExpected e with
+  | none =>
+    throw { tag := "forgedExprMData", decl := .anonymous, module := .anonymous,
+            detail := "Expr.bvar index exceeds looseBVarRange limit" }
+  | some d =>
+    let storedU64 : UInt64 := e.data
+    let expU64 : UInt64 := d
+    unless storedU64 == expU64 do
+      throw { tag := "forgedExprMData", decl := .anonymous, module := .anonymous,
+              detail := s!"forged Expr.m_data (stored={storedU64}, expected={expU64})" }
+  let nodeFuel := 65536
+  match e with
+  | .fvar fv => let _ ← validateNameInMemoryCore fv.name false nodeFuel
+  | .mvar mv => let _ ← validateNameInMemoryCore mv.name false nodeFuel
+  | .const c lvls =>
+    let _ ← validateNameInMemoryCore c false nodeFuel
+    for l in lvls do let _ ← validateLevelInMemoryCore l none false nodeFuel
+  | .sort l => let _ ← validateLevelInMemoryCore l none false nodeFuel
+  | .lam bn _ _ _ | .forallE bn _ _ _ | .letE bn _ _ _ _ => let _ ← validateNameInMemoryCore bn false nodeFuel
+  | .proj s _ _ => let _ ← validateNameInMemoryCore s false nodeFuel
+  | .lit (.strVal s) =>
+    match validateStringUtf8 s with
+    | .ok () => pure ()
+    | .error msg =>
+      throw { tag := "invalidUtf8Literal", decl := .anonymous, module := .anonymous,
+              detail := s!"invalid UTF-8 in Literal.strVal: {msg}" }
+  | .mdata m _ => let _ ← validateMDataInMemoryCore m 200000
+  | .bvar _ | .app .. | .lit (.natVal _) => pure ()
+
+/-- Pointer-linear integrity pre-pass: runs `exprNodeIntegrity` on EVERY distinct heap object
+reachable from `root` via `Expr.find?` (`lean_find_expr`, which visits each shared subterm pointer
+exactly once). By induction from the leaves this establishes that every cached `Expr.Data` under
+`root` is honest, so later structural memoization (`StrictExprKey`, polynomial `Expr.equal`) can
+never skip a forged child, and pointer-disjoint copies of a shared DAG cost linear (not
+exponential) time. Per-node work is bounded by fixed `Name`/`Level`/`MData` fuel caps. -/
+public def exprIntegrityScan (root : Expr) : Except Violation Unit :=
+  match root.find? (fun e => match exprNodeIntegrity e with | .ok _ => false | .error _ => true) with
+  | none => pure ()
+  | some bad =>
+    match exprNodeIntegrity bad with
+    | .error v => throw v
+    | .ok _ => throw { tag := "forgedExprMData", decl := .anonymous, module := .anonymous,
+                       detail := "Expr integrity scan flagged a node that later re-validated (nondeterminism)" }
+
 /-- Core iterative `StrictExprKey`-memoized in-memory `Expr` validator returning `(root.data, rem)`
 so callers (`validateLocalContext`, `validateKernelQuery`) can thread ONE global fuel budget across
 multiple expressions. Every node, `Name`, `Level`, `MData`, `Syntax`, and `Literal.strVal` byte
@@ -2569,6 +2665,8 @@ block is charged against `rem`. -/
 public def validateExprInMemoryCore (root : Expr) (allowedParams? : Option NameSet := none)
     (inScopeFVars? : Option FVarIdSet := none) (checkFresh : Bool := true)
     (requireClosed : Bool := false) (fuel : Nat := 2000000) : Except Violation (Expr.Data × Nat) := do
+  -- Pointer-linear integrity pre-pass FIRST: makes the structural `StrictExprKey` memo below sound.
+  exprIntegrityScan root
   let mut doneSet : Std.HashSet StrictExprKey := {}
   let mut stack : Array (Expr × Bool) := #[(root, false)]
   let mut rem := fuel
@@ -2858,14 +2956,30 @@ def envConstantCount (env : Environment) : Nat :=
 
 /-! ## `LocalContext` & Kernel Query Guard (V-F4, `leanprover/lean4#16767`) -/
 
+/-- Polynomial exact `Expr` comparison for `LocalDecl` agreement: full 64-bit top-level `Expr.Data`
+plus binder-exact, pointer-pair-cached `Expr.equal`. Child cached bits are covered separately by
+running `exprIntegrityScan` on BOTH the `decls`-side and the `fvarIdToDecl`-side expressions
+(`strictExprDeepEq` is exponential on pointer-disjoint copies of a shared DAG). -/
+@[inline] def exprTopExactEq (a b : Expr) : Bool :=
+  let da : UInt64 := a.data
+  let db : UInt64 := b.data
+  da == db && Expr.equal a b
+
 def localDeclExactEq : LocalDecl → LocalDecl → Bool
   | .cdecl i1 id1 u1 t1 bi1 k1, .cdecl i2 id2 u2 t2 bi2 k2 =>
     i1 == i2 && strictNameDeepEq id1.name id2.name && strictNameDeepEq u1 u2 &&
-    strictExprDeepEq t1 t2 && bi1 == bi2 && k1 == k2
+    exprTopExactEq t1 t2 && bi1 == bi2 && k1 == k2
   | .ldecl i1 id1 u1 t1 v1 nd1 k1, .ldecl i2 id2 u2 t2 v2 nd2 k2 =>
     i1 == i2 && strictNameDeepEq id1.name id2.name && strictNameDeepEq u1 u2 &&
-    strictExprDeepEq t1 t2 && strictExprDeepEq v1 v2 && nd1 == nd2 && k1 == k2
+    exprTopExactEq t1 t2 && exprTopExactEq v1 v2 && nd1 == nd2 && k1 == k2
   | _, _ => false
+
+/-- `exprIntegrityScan` over every expression stored in a `LocalDecl`. -/
+def localDeclIntegrityScan (d : LocalDecl) : Except Violation Unit := do
+  exprIntegrityScan d.type
+  match d with
+  | .ldecl _ _ _ _ v _ _ => exprIntegrityScan v
+  | .cdecl .. => pure ()
 
 /-- Core `LocalContext` validator returning `(inScope, remainingFuel)` so `validateKernelQuery`
 threads one global fuel budget across the context and all query expressions. -/
@@ -2897,6 +3011,9 @@ public def validateLocalContextCore (lctx : LocalContext) (fuel : Nat := 1000000
         unless localDeclExactEq d dMap do
           throw { tag := "malformedLocalContext", decl := d.fvarId.name, module := .anonymous,
                   detail := s!"LocalContext.decls[{idx}] disagrees with fvarIdToDecl[{d.fvarId.name}]" }
+        -- The kernel resolves fvars through `fvarIdToDecl`, so its copy must be integrity-checked
+        -- too (pointer-linear; an identical pointer is simply re-scanned).
+        localDeclIntegrityScan dMap
       | none =>
         throw { tag := "malformedLocalContext", decl := d.fvarId.name, module := .anonymous,
                 detail := s!"LocalDecl {d.fvarId.name} at slot {idx} missing from fvarIdToDecl" }
@@ -2944,6 +3061,7 @@ public def validateLocalContextCore (lctx : LocalContext) (fuel : Nat := 1000000
       unless localDeclExactEq d dSlot do
         throw { tag := "malformedLocalContext", decl := k.name, module := .anonymous,
                 detail := s!"fvarIdToDecl entry {k.name} disagrees with decls[{d.index}]" }
+      localDeclIntegrityScan d
     | none =>
       throw { tag := "malformedLocalContext", decl := k.name, module := .anonymous,
               detail := s!"fvarIdToDecl entry {k.name} points to empty slot {d.index}" }
