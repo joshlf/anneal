@@ -642,6 +642,12 @@ pass `Level.Data` recomputation, and every structural memo (`StrictExprKey`) wou
 each lookup, uncharged against fuel. Honest universe levels are tiny (a few dozen nodes at most). -/
 public def levelTreeCap : Nat := 1024
 
+/-- Maximum number of hierarchical components of any `Name` admitted from a compacted region
+(honest declaration names have a few dozen at most). Bounds per-node `Name` walks in the
+pointer-linear scans (`scanExprKernelFresh`, `exprIntegrityScan`) against many heap objects sharing
+one pathologically long `Name`. -/
+public def nameComponentsCap : Nat := 1024
+
 /-- Maximum number of universe `Level` arguments on a single `Expr.const` (bounding `List Level`
 comparison in `Expr.equal`; summed `Level` tree size across all arguments is capped at
 `2 * levelTreeCap`). -/
@@ -662,6 +668,7 @@ public def mdataEntriesCap : Nat := 128
 chain (`.olean*` or `.ir*`), keyed by 64-bit pointer address. -/
 structure BinDagState where
   names : Std.HashMap Nat (Name × UInt64) := {}
+  nameDepths : Std.HashMap Nat Nat := {}
   levels : Std.HashMap Nat (Level.Data × Array Name) := {}
   levelSizes : Std.HashMap Nat Nat := {}
   exprs : Std.HashMap Nat (Expr.Data × Array Name) := {}
@@ -846,6 +853,13 @@ def binValidateName (visParts : Array OleanLayer) (rootPtr : Nat) : BinM (Name �
           | some r => pure r
           | none => throw ("malformedOleanRegion", s!"unresolved Name parent at offset {o}")
       let storedHash : UInt64 := (readU64LE b (o + 24)).toUInt64
+      -- Component-count cap (`nameComponentsCap`), memoized per address: per-node `Name` walks
+      -- (e.g. `hasKernelFreshComponent` in pointer-linear scans) stay bounded per heap object.
+      let stD ← get
+      let depth := (if prePtr % 2 == 1 then 0 else stD.nameDepths.getD prePtr nameComponentsCap) + 1
+      unless depth <= nameComponentsCap do
+        throw ("malformedOleanRegion", s!"Name at offset {o} has more than {nameComponentsCap} components")
+      modify fun st => { st with nameDepths := st.nameDepths.insert ptr depth }
       if tag == 1 then
         let s ← binDecodeString visParts (binFld b o 1)
         let expHash := mixHash preHash s.hash
@@ -2795,54 +2809,48 @@ public def validateDeclLevelParams (ci : ConstantInfo) (m : Name) (fuel : Nat :=
       | .zero | .mvar _ => pure ()
     throw { tag := "auditFuelExhausted", decl := ci.name, module := m,
             detail := "Level.param scoping check exhausted fuel" }
-  let checkExpr (root : Expr) (rem0 : Nat) : Except Violation Nat := do
-    let mut seen : Std.HashSet StrictExprKey := {}
-    let mut stack : Array Expr := #[root]
-    let mut rem := rem0
-    for _ in [0 : rem0 + 1] do
-      if stack.isEmpty then return rem
-      if rem == 0 then
-        throw { tag := "auditFuelExhausted", decl := ci.name, module := m,
-                detail := "Expr Level.param scoping check exhausted fuel" }
-      rem := rem - 1
-      let cur := stack.back!; stack := stack.pop
-      let key : StrictExprKey := ⟨cur⟩
-      if seen.contains key then continue
-      match cur with
-      | .sort u =>
-        let (r', _) ← checkLevel u rem levelTreeCap
-        rem := r'
-      | .const c us =>
-        let mut lvlCount := 0
-        let mut lvlBudget := 2 * levelTreeCap
-        for u in us do
-          lvlCount := lvlCount + 1
-          if lvlCount > constLevelsCap then
-            throw { tag := "auditFuelExhausted", decl := c, module := m,
-                    detail := s!"Expr.const level arguments exceed {constLevelsCap}" }
-          let (r', usedNodes) ← checkLevel u rem (min levelTreeCap lvlBudget)
-          rem := r'
-          lvlBudget := lvlBudget - usedNodes
-      | .app f a => stack := (stack.push a).push f
-      | .lam _ t b _ | .forallE _ t b _ => stack := (stack.push b).push t
-      | .letE _ t v b _ => stack := ((stack.push b).push v).push t
-      | .mdata md b =>
-        rem ← checkMDataTreeCaps md rem ci.name m
-        stack := stack.push b
-      | .proj _ _ b => stack := stack.push b
-      | _ => pure ()
-      seen := seen.insert key
-    throw { tag := "auditFuelExhausted", decl := ci.name, module := m,
-            detail := "Expr Level.param scoping check exhausted fuel" }
-  rem ← checkExpr ci.type rem
-  if let some v := ci.value? (allowOpaque := true) then rem ← checkExpr v rem
+  -- Per-node check (never recursing into child `Expr`s): its work is bounded by `levelTreeCap`,
+  -- `constLevelsCap` (summed `2 * levelTreeCap`), `mdataEntriesCap`, and `syntaxTreeCap`.
+  let nodeFuel := rem
+  let nodeCheck (cur : Expr) : Except Violation Unit := do
+    match cur with
+    | .sort u => let _ ← checkLevel u nodeFuel levelTreeCap
+    | .const c us =>
+      let mut r := nodeFuel
+      let mut lvlCount := 0
+      let mut lvlBudget := 2 * levelTreeCap
+      for u in us do
+        lvlCount := lvlCount + 1
+        if lvlCount > constLevelsCap then
+          throw { tag := "auditFuelExhausted", decl := c, module := m,
+                  detail := s!"Expr.const level arguments exceed {constLevelsCap}" }
+        let (r', usedNodes) ← checkLevel u r (min levelTreeCap lvlBudget)
+        r := r'
+        lvlBudget := lvlBudget - usedNodes
+    | .mdata md _ => let _ ← checkMDataTreeCaps md nodeFuel ci.name m
+    | _ => pure ()
+  -- Pointer-linear traversal (`Expr.find?` / `lean_find_expr` visits each distinct heap object
+  -- once) instead of a structural `StrictExprKey` memo: a structural memo pays a full
+  -- `Expr.equal` on every lookup of a pointer-distinct twin (e.g. `O(|s|)` memcmp per `.lit` twin
+  -- sharing one large pointer-disjoint string copy), uncharged against fuel.
+  let checkExpr (root : Expr) : Except Violation Unit :=
+    match root.find? (fun n => match nodeCheck n with | .ok _ => false | .error _ => true) with
+    | none => pure ()
+    | some bad =>
+      match nodeCheck bad with
+      | .error v => throw v
+      | .ok _ => throw { tag := "auditFuelExhausted", decl := ci.name, module := m,
+                         detail := "Level.param scoping scan flagged a node that later re-validated" }
+  checkExpr ci.type
+  if let some v := ci.value? (allowOpaque := true) then checkExpr v
   if let .recInfo rv := ci then
-    for r in rv.rules do rem ← checkExpr r.rhs rem
+    for r in rv.rules do checkExpr r.rhs
 
-/-- Fast `StrictExprKey`-memoized scan of an `Expr` for any `_kernel_fresh` component in
+/-- Pointer-linear (`Expr.find?`) scan of an `Expr` for any `_kernel_fresh` component in
 `fvar`/`mvar`/`const`/`proj`/binder names (`lam`/`forallE`/`letE`) AND `Level.param`/`Level.mvar`
 names inside `.sort` and `.const` universe arguments, enforcing `levelTreeCap`, `constLevelsCap`,
-`mdataEntriesCap`, and `syntaxTreeCap` under one shared `fuel` budget.
+`mdataEntriesCap`, and `syntaxTreeCap` (each node's work is bounded by those caps; `fuel` is the
+per-node walk budget).
 Returns `some offender` on hit, `none` if clean, or `.error` on fuel exhaustion. -/
 public def scanExprKernelFresh (root : Expr) (fuel : Nat := 1000000) :
     Except Violation (Option Name) := do
@@ -2870,27 +2878,17 @@ public def scanExprKernelFresh (root : Expr) (fuel : Nat := 1000000) :
       | .zero => pure ()
     throw { tag := "auditFuelExhausted", decl := .anonymous, module := .anonymous,
             detail := "kernel-fresh level scan exhausted fuel" }
-  let mut seen : Std.HashSet StrictExprKey := {}
-  let mut stack : Array Expr := #[root]
-  let mut rem := fuel
-  for _ in [0 : fuel + 1] do
-    if stack.isEmpty then return none
-    if rem == 0 then
-      throw { tag := "auditFuelExhausted", decl := .anonymous, module := .anonymous,
-              detail := "kernel-fresh expression scan exhausted fuel" }
-    rem := rem - 1
-    let cur := stack.back!; stack := stack.pop
-    let key : StrictExprKey := ⟨cur⟩
-    if seen.contains key then continue
+  -- Per-node check (never recursing into child `Expr`s), bounded by the structural caps.
+  let nodeFresh (cur : Expr) : Except Violation (Option Name) := do
     match cur with
-    | .fvar fv => if hasKernelFreshComponent fv.name then return some fv.name
-    | .mvar mv => if hasKernelFreshComponent mv.name then return some mv.name
+    | .fvar fv => return if hasKernelFreshComponent fv.name then some fv.name else none
+    | .mvar mv => return if hasKernelFreshComponent mv.name then some mv.name else none
     | .sort u =>
-      let (hit?, r', _) ← scanLevel u rem levelTreeCap
-      if let some off := hit? then return some off
-      rem := r'
+      let (hit?, _, _) ← scanLevel u fuel levelTreeCap
+      return hit?
     | .const c lvls =>
       if hasKernelFreshComponent c then return some c
+      let mut r := fuel
       let mut lvlCount := 0
       let mut lvlBudget := 2 * levelTreeCap
       for u in lvls do
@@ -2898,27 +2896,22 @@ public def scanExprKernelFresh (root : Expr) (fuel : Nat := 1000000) :
         if lvlCount > constLevelsCap then
           throw { tag := "auditFuelExhausted", decl := c, module := .anonymous,
                   detail := s!"Expr.const level arguments exceed {constLevelsCap}" }
-        let (hit?, r', usedNodes) ← scanLevel u rem (min levelTreeCap lvlBudget)
+        let (hit?, r', usedNodes) ← scanLevel u r (min levelTreeCap lvlBudget)
         if let some off := hit? then return some off
-        rem := r'
+        r := r'
         lvlBudget := lvlBudget - usedNodes
-    | .proj s _ b =>
-      if hasKernelFreshComponent s then return some s
-      stack := stack.push b
-    | .app f a => stack := (stack.push a).push f
-    | .lam bn t b _ | .forallE bn t b _ =>
-      if hasKernelFreshComponent bn then return some bn
-      stack := (stack.push b).push t
-    | .letE bn t v b _ =>
-      if hasKernelFreshComponent bn then return some bn
-      stack := ((stack.push b).push v).push t
-    | .mdata md b =>
-      rem ← checkMDataTreeCaps md rem
-      stack := stack.push b
-    | .bvar _ | .lit _ => pure ()
-    seen := seen.insert key
-  throw { tag := "auditFuelExhausted", decl := .anonymous, module := .anonymous,
-          detail := "kernel-fresh expression scan exhausted fuel" }
+      return none
+    | .proj s _ _ => return if hasKernelFreshComponent s then some s else none
+    | .lam bn _ _ _ | .forallE bn _ _ _ | .letE bn _ _ _ _ =>
+      return if hasKernelFreshComponent bn then some bn else none
+    | .mdata md _ =>
+      let _ ← checkMDataTreeCaps md fuel
+      return none
+    | .app .. | .bvar _ | .lit _ => return none
+  -- Pointer-linear traversal (`Expr.find?`), never a structural memo (see `validateDeclLevelParams`).
+  match root.find? (fun n => match nodeFresh n with | .ok none => false | _ => true) with
+  | none => return none
+  | some bad => nodeFresh bad
 
 /-! ## Kernel-native evaluators
 
