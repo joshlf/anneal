@@ -87,17 +87,18 @@ import MiniRustSpec.Stage1ExtraIntrinsicsMR
      kernel well-formedness + `Prop`-sort check (so no control is rejected
      merely for being ill-typed or non-`Prop`) and rejecting duplicate names,
      duplicate `(type, value)` payloads, or forged≡honest pairs;
-   - kernel-evaluates an 18-point symmetric (left- AND right-operand)
-     `char`-validity boundary sweep on vendored Miri (`Intrinsics.arithmetic`
-     `BinOp.Cmp`), matching §1's Trusted values;
+   - kernel-evaluates a 19-point symmetric (10 left- + 9 non-redundant
+     right-operand) `char`-validity boundary sweep on vendored Miri
+     (`Intrinsics.arithmetic` `BinOp.Cmp`), matching §1's Trusted values;
    - verifies transitive & per-cell reachability across Trusted, MiniRust, and
      vendored Miri, EXECUTION-PATH (definition-only, never via theorem
      statements/proofs) reachability of every positive edge for all three
      observers (`lmS1Observe`, `lmS1ObserveU`, `mrS1Observe`, both Trusted
      observers) and all 18 distinct-head LM per-cell runners (enforcing unique
-     runner heads with walker self-tests), `eq_src` certification (standard
-     axioms only) of every `unroll_loops` twin that stands in for a vendored
-     Miri entry point inside the kernel-evaluated `lmS1ObserveU`, full-prefix mutual 3-way
+     runner heads with walker self-tests), exact 1-to-1 `eq_src` equality
+     certification (standard axioms, non-trivial, zero `_unsafe_rec`) of every
+     `unroll_loops` twin standing in for a vendored Miri entry point inside the
+     kernel-evaluated `lmS1ObserveU`, full-prefix mutual 3-way
      anti-contamination across `MR`, `LM`, and BOTH Trusted observers with
      self-tests, and exhaustive module-wide axiom, zero-`_unsafe_rec`, &
      non-triviality audits across `CrossRoot`, `MR`, and `LM`.
@@ -319,6 +320,7 @@ theorem d2_char_validity_boundary_sweep_canaries :
     mrS1TrustedObsOf .scalar (s1RunTrustedRaw (s1TestCharCmpRhsMir 0xD7FF) []) = .okScalar 255 ∧
     mrS1TrustedObsOf .scalar (s1RunTrustedRaw (s1TestCharCmpRhsMir 0x10FFFF) []) = .okScalar 255 ∧
     mrS1TrustedObsOf .scalar (s1RunTrustedRaw (s1TestCharCmpRhsMir 0x41) []) = .okScalar 0 ∧
+    mrS1TrustedObsOf .scalar (s1RunTrustedRaw (s1TestCharCmpRhsMir 0x40) []) = .okScalar 1 ∧
     s1MrProgTransmuteChar 0xD800 = s1MrProg30InvalidChar ∧
     s1Run false (s1MrProgTransmuteChar 0x0000) = .okScalar 0x0000 ∧
     s1Run true (s1MrProgTransmuteChar 0x0000) = .okScalar 0x0000 ∧
@@ -1198,6 +1200,8 @@ private def buildForgedLocksAndCompanions (a : CrossRootForgedArgs) :
         `lmCharE000 mrObsTy0 (mkApp a.lmToMr (lmCharCmp 0xE000 0x10FFFF)) (mrSc 1) (mrSc 255),
       eqCtl "forged LM char boundary (RHS): surrogate 0xD800 in right operand succeeds instead of ub"
         `lmCharRhsD800 mrObsTy0 (mkApp a.lmToMr (lmCharCmp 0x41 0xD800)) (mrSc 255) (mrC `ub),
+      eqCtl "forged LM char boundary (RHS): valid 'A' < 0xE000 reversed to Greater (1)"
+        `lmCharRhsE000 mrObsTy0 (mkApp a.lmToMr (lmCharCmp 0x41 0xE000)) (mrSc 1) (mrSc 255),
       ("forged universal runner lock (ub/unsupported-swapped outcome constructors)",
         crThmD (crNs ++ `forged.runnerUniversal) a.forgedRunnerTy a.forgedRunnerPf,
         crThmD (crNs ++ `honest.runnerUniversal) a.runnerTy a.runnerPf),
@@ -1837,6 +1841,7 @@ run_cmd do
           ("rhs_0xFFFFFFFF", 0x41, 0xFFFFFFFF, none),
           ("rhs_0xE000", 0x41, 0xE000, some 255),
           ("rhs_0x0000", 0x41, 0x0000, some 1),
+          ("rhs_0x40", 0x41, 0x40, some 1),
           ("rhs_0xD7FF", 0x41, 0xD7FF, some 255),
           ("rhs_0x10FFFF", 0x41, 0x10FFFF, some 255) ] do
       let lhs := mkApp lmToMr <| mkApp (mkConst (lmNs ++ `s1ObsOfStepNat)) <|
@@ -1851,7 +1856,7 @@ run_cmd do
       addThm cn (mkEq mrObsTy0 lhs rhs) (mkRefl mrObsTy0 lhs)
       added := added.push cn
       charSweepNames := charSweepNames.push cn
-    unless charSweepNames.size = 18 do
+    unless charSweepNames.size = 19 do
       throwError "cross-root: LM char boundary sweep incomplete"
 
     -- 3d. 3-engine companions, diagnostics, reason locks & LM theorems.
@@ -2916,30 +2921,47 @@ run_cmd do
         unless execSeen.contains r do
           throwError "execution-path reachability FAILED: {root} does not execute {r}"
         reachChecked := reachChecked + 1
-    -- Unrolled-twin certification: for EACH vendored Miri entry point that the
-    -- kernel-evaluated twin `lmS1ObserveU` does NOT execute directly, it MUST
-    -- execute an `unroll_loops` twin `X` whose `X.eq_src` THEOREM (standard
-    -- axioms only) equates `X` with a definition that DOES execute that vendored
-    -- entry point, so every D4 cell the kernel evaluates on the twin is certified
-    -- against unmodified vendored Miri (not merely against `lmS1Observe` as a
-    -- whole via `lmAuthority_eq_unrolled`).
+    -- Exact 1-to-1 unrolled-twin certification: for EACH vendored Miri entry
+    -- point `f ∈ miriLoopUnrolled` that the kernel-evaluated twin `lmS1ObserveU`
+    -- does NOT execute directly, `lmS1ObserveU` MUST execute a dedicated twin `x`
+    -- (`x ≠ lmS1ObserveU`, `x ≠ lmS1CaseU`) whose `x.eq_src` THEOREM is a
+    -- genuine non-trivial equality `∀ ..., f ... = x ...` (or `x ... = f ...`)
+    -- depending ONLY on standard axioms with ZERO transitive `._unsafe_rec`
+    -- reachability (preventing a monolithic `lmS1ObserveU.eq_src` match or a
+    -- non-equation theorem from falsely passing the per-function check!).
+    let rec stripForalls : Expr → Expr
+      | .forallE _ _ b _ => stripForalls b
+      | e => e
     let uExec := reachDefsFrom #[lmNs ++ `lmS1ObserveU]
-    let mut srcCache : Array (Name × NameSet) := #[]
+    let mut eqSrcTwins : Array (Name × Expr) := #[]
     for x in uExec.toList do
       if let some (.thmInfo src) := env.find? (x ++ `eq_src) then
-        srcCache := srcCache.push
-          (x, reachDefsFrom (src.type.getUsedConstants.filter (· != x)))
-    unless srcCache.size ≥ 20 do
-      throwError "unrolled-twin certification vacuous: only {srcCache.size} eq_src twins executed by lmS1ObserveU"
+        eqSrcTwins := eqSrcTwins.push (x, src.type)
+    unless eqSrcTwins.size ≥ 70 do
+      throwError "unrolled-twin certification vacuous: only {eqSrcTwins.size} eq_src twins executed by lmS1ObserveU"
+    let mut directEqSrcNames : Array Name := #[]
     for f in miriLoopUnrolled do
       if uExec.contains f then
         throwError "unrolled-twin certification: lmS1ObserveU unexpectedly executes {f} directly (update miriLoopUnrolled)"
-      let some (x, _) := srcCache.find? (fun (_, rhsSeen) => rhsSeen.contains f)
-        | throwError "unrolled-twin certification FAILED: no eq_src-certified twin executed by lmS1ObserveU covers vendored {f}"
-      for a in ← collectAxioms (x ++ `eq_src) do
+      let some (x, ty) := eqSrcTwins.find? (fun (x, ty) =>
+          x != lmNs ++ `lmS1ObserveU && x != lmNs ++ `lmS1CaseU &&
+          match (stripForalls ty).eq? with
+          | some (_, lhs, rhs) =>
+            (lhs.getAppFn.isConstOf f && rhs.getAppFn.isConstOf x) ||
+            (rhs.getAppFn.isConstOf f && lhs.getAppFn.isConstOf x)
+          | none => false)
+        | throwError "unrolled-twin certification FAILED: no direct 1-to-1 eq_src twin executed by lmS1ObserveU certifies vendored {f}"
+      if isTrivialProp ty then
+        throwError "unrolled-twin certification: {x}.eq_src is trivial"
+      let eqSrcName := x ++ `eq_src
+      for a in ← collectAxioms eqSrcName do
         unless isStdAx a do
-          throwError "unrolled-twin certification: {x}.eq_src depends on non-standard axiom {a}"
+          throwError "unrolled-twin certification: {eqSrcName} depends on non-standard axiom {a}"
+      directEqSrcNames := directEqSrcNames.push eqSrcName
       reachChecked := reachChecked + 1
+    for dep in (reachFromMany directEqSrcNames).toList do
+      if isUnsafeRecName dep then
+        throwError "unrolled-twin certification: direct eq_src twin reaches _unsafe_rec {dep}"
     -- Walker self-tests: the definition-only walker genuinely prunes theorem
     -- edges (MiniRust's `steps` / `stepsTB` and the non-monadic `evalRelOp` are
     -- linked to `mrS1Observe` ONLY through `bm_driver_is_minirust_steps`,
@@ -3003,8 +3025,8 @@ run_cmd do
   let ((addedCount, bundleCount, eqLockCount, sharedCount, sharedAuxCount,
         rejectedCount, twinCount, reachCount, mrThmCount, lmThmCount, crAxioms), _) ←
     liftCoreM <| act.toIO ctx { env := baseEnv }
-  unless addedCount ≥ 303 && bundleCount = 5 && eqLockCount = 152 &&
-      sharedCount = 157 && rejectedCount ≥ 148 &&
+  unless addedCount ≥ 304 && bundleCount = 5 && eqLockCount = 152 &&
+      sharedCount = 157 && rejectedCount ≥ 149 &&
       twinCount = rejectedCount && reachCount ≥ 360 &&
       mrThmCount ≥ 105 && lmThmCount ≥ 115 do
     throwError "cross-root: unexpected counts (added={addedCount}, bundles={bundleCount}, eqLocks={eqLockCount}, shared={sharedCount}, rejected={rejectedCount}, twins={twinCount}, reach={reachCount}, mrThms={mrThmCount}, lmThms={lmThmCount})"
@@ -3202,7 +3224,7 @@ run_cmd do
         if (reachFromLocalMany #[c]).contains dep then
           throwError "test audit failure: {c} reaches _unsafe_rec {dep}"
       throwError "test audit failure: test decl reaches _unsafe_rec {dep}"
-  unless checked ≥ 160 && thmChecked ≥ 16 && defChecked ≥ 2 do
+  unless checked ≥ 160 && thmChecked ≥ 16 && defChecked ≥ 4 do
     throwError "test audit vacuous: only {checked} test decls ({thmChecked} theorems, {defChecked} public defs)"
   logInfo m!"s1 constructive audit: {exhaustiveChoiceFree} DualSpec decls (ALL module constants, incl. {privateAux} private auxiliaries & {dualSpecThms} non-trivial public theorems; {constructiveDecls.length} spotlighted) 100% in [propext, Quot.sound] & zero _unsafe_rec; {checked} test decls ({thmChecked} theorems, {defChecked} safe public defs) non-trivial, zero _unsafe_rec & standard-axiom clean"
 
