@@ -171,7 +171,7 @@ via `partialOrUnsafeRecDependency` on `Lean.Syntax.getTailPos?`).
 | --- | --- | --- |
 | V4a | `export Lean (Expr)`, unsafe/unapproved alias targets (`export Array (mapMUnsafe)`), duplicate `ModuleData.entries` shadowing `aliasExtension`, re-exported pointer/panic/`Init.Meta` helpers, aliases under `Proof` / `Expected` / `Trusted` (including via `section A.B; end A.B` and strict `end`-header scope tracking) | `forbiddenExport`, `duplicateExtensionEntries`, `malformedScope` |
 | V4b | `:= by tac` binders, explicit `autoParam` / `optParam`, rogue `Lean.Syntax` declarations, `_auto_1` root squatting, `hygieneInfo` wrappers, and forbidden preresolved namespace/field targets | `autoParamInjection`, `rogueSyntaxDeclaration`, `reservedRootSquat` |
-| V4c | `default_or_ofNonempty%`, `value_of%`, sibling `%`-term macros (`type_of%`, `decl_name%`, `no_implicit_lambda%`, `struct_inst_default%`), `dbg_trace`, `include_str`, `Init.Meta` / `Init.System` / `IO` / `Std.Async` / `Std.Http` / umbrella imports & refs (source and `.olean`), `open … renaming` target/hiding spoofing, `mutual` + `open`, term/tactic `open … in`, unbalanced/mismatched `end` scope wipes, `deriving` handler injection (`TypeName`), `macro` / `syntax` / `simproc` / `bv_decide` / elaborator & delaborator attributes, and fail-closed `.olean` extension allowlist + target-role `metaExt` guard | `forbiddenTermKind`, `forbiddenImport`, `forbiddenNamespaceRef`, `forbiddenCompiledExtension`, `malformedScope` |
+| V4c | `default_or_ofNonempty%`, `value_of%`, sibling `%`-term macros (`type_of%`, `decl_name%`, `no_implicit_lambda%`, `struct_inst_default%`), `dbg_trace`, `include_str`, `Init.Meta` / `Init.System` / `IO` / `Std.Async` / `Std.Http` / umbrella imports & refs (source and `.olean`), `open … renaming` target/hiding spoofing, `mutual` + `open`, term/tactic `open … in`, unbalanced/mismatched/cross-boundary `end` scope wipes, `deriving` handler injection (`TypeName`), `macro` / `syntax` / `simproc` / `bv_decide` / elaborator & delaborator attributes, `attribute [simp]` / `instanceExtension` unsafe/forbidden target smuggling, and fail-closed `.olean` extension allowlist + deduplicated `metaExt` / intra-module duplicate constant checks | `forbiddenTermKind`, `forbiddenImport`, `forbiddenNamespaceRef`, `forbiddenCompiledExtension`, `malformedOleanTable`, `malformedScope` |
 | V4d | The eleven pointer-inspection helpers, `unsafeCast` / kernel escapes, the panic primitives, `!` helpers | `forbiddenPureOrUtilIdent`, `forbiddenPanicRef` |
 | V4e | Declarations, namespaces (including top-level `namespace _root_`), `open`, `let rec` / `where` (including `letEqnsDecl` match equations), structure constructors (`_root_.Proof.mk ::`), fake non-theorem `Trusted.<real>.eq_1` helpers, and aliases under reserved roots; `_root_` and `_private` smuggling | `reservedRootSquat`, `malformedRootOrPrivate` |
 
@@ -184,8 +184,8 @@ modules, and the surface `Lean.*` loop and order helpers in theory modules.
 
 The validators run over the real compiled modules and sources of the
 checkout; the Python suite prints the measured elapsed milliseconds. One run
-measured about 22 s for the 54127 compiled declarations, 6 s for the
-`trusted/lean` sources and 63 s for the `theory/Anneal` sources, with the
+measured about 25 s for the 53017 compiled declarations, 8 s for the
+`trusted/lean` sources and 79 s for the `theory/Anneal` sources, with the
 validators interpreted rather than compiled.
 
 | Corpus | Size | Findings |

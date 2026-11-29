@@ -157,6 +157,9 @@ COMPILED_CASES: tuple[CompiledCase, ...] = (
     CompiledCase("Anneal.V4ForgedMetaTagSmuggle", None,
                  ACCEPT, (), ACCEPT, ACCEPT, ACCEPT,
                  ("forbiddenCompiledExtension",)),
+    CompiledCase("V4CompiledSimpEscape", "V4CompiledSimpEscape.lean",
+                 ACCEPT, (), ACCEPT, ACCEPT, ACCEPT,
+                 ("forbiddenCompiledExtension",)),
     # A2: a `simproc_decl` entry smuggled into an `Init.Core`-only module.
     CompiledCase("V4ForgedSmuggledExtensions", None,
                  ACCEPT, (), ACCEPT, ACCEPT, ACCEPT,
@@ -243,7 +246,8 @@ SOURCE_CASES: tuple[SourceCase, ...] = (
                 ("forbiddenPureOrUtilIdent", 1), ("forbiddenTermKind", 2),
                 ("malformedRootOrPrivate", 1), ("reservedRootSquat", 4))),
     SourceCase("v4c_scope_desync_bypasses.lean", "Workspace.Fixture", ACCEPT,
-               (("forbiddenNamespaceRef", 2), ("malformedScope", 2))),
+               (("forbiddenNamespaceRef", 3), ("forbiddenTermKind", 1),
+                ("malformedScope", 3))),
     # ---- V4d ---------------------------------------------------------------
     SourceCase("v4d_pointer_inspection.lean", "Workspace.Fixture", ACCEPT,
                (("forbiddenPureOrUtilIdent", 11),)),
@@ -452,20 +456,25 @@ class DottedNameReplayVectorTests(unittest.TestCase):
                                        for m in forged["modules"]}
             for m in forged["modules"]:
                 cls.artifacts[m["module"]] = Path(m["path"])
-            requests = []
-            for allow_classical in (True, False):
-                for case in COMPILED_CASES:
-                    requests.append({
-                        "op": "audit-olean",
-                        "modules": [case.module],
-                        "artifacts": [[case.module, str(cls.artifacts[case.module])]],
-                        "allowClassical": allow_classical,
-                    })
-            answers = cls.h.proto(requests)
-            half = len(COMPILED_CASES)
-            cls.proto_compiled = {c.module: a for c, a in zip(COMPILED_CASES, answers[:half])}
-            cls.proto_constructive = {c.module: a
-                                      for c, a in zip(COMPILED_CASES, answers[half:])}
+            classical_reqs = [{
+                "op": "audit-olean",
+                "modules": [case.module],
+                "artifacts": [[case.module, str(cls.artifacts[case.module])]],
+                "allowClassical": True,
+            } for case in COMPILED_CASES]
+            classical_ans: list[dict] = []
+            for start in range(0, len(classical_reqs), 12):
+                classical_ans.extend(cls.h.proto(classical_reqs[start:start + 12]))
+            cls.proto_compiled = {c.module: a for c, a in zip(COMPILED_CASES, classical_ans)}
+            v1_cases = [c for c in COMPILED_CASES if c.module.startswith("V1")]
+            constructive_reqs = [{
+                "op": "audit-olean",
+                "modules": [case.module],
+                "artifacts": [[case.module, str(cls.artifacts[case.module])]],
+                "allowClassical": False,
+            } for case in v1_cases]
+            constructive_ans = cls.h.proto(constructive_reqs)
+            cls.proto_constructive = {c.module: a for c, a in zip(v1_cases, constructive_ans)}
         except BaseException:
             cls._tmp_obj.cleanup()
             raise
@@ -548,6 +557,11 @@ class DottedNameReplayVectorTests(unittest.TestCase):
         self.assertEqual(forged["tags"], ["forbiddenCompiledExtension"])
         self.assertIn("0 tag local authenticated autoParam helpers",
                       json.dumps(forged["violations"]))
+        simp_esc = self.proto_compiled["V4CompiledSimpEscape"]
+        self.assertEqual(simp_esc["declarations"], 1)
+        self.assertEqual(simp_esc["tags"], ["forbiddenCompiledExtension"])
+        self.assertIn("simpExtension references forbidden constant Lean.Syntax.atom.sizeOf_spec",
+                      json.dumps(simp_esc["violations"]))
 
     def test_smuggled_simproc_decl_entry_is_detected(self) -> None:
         """Forged modules importing only `Init.Core` but carrying real
@@ -581,28 +595,28 @@ class DottedNameReplayVectorTests(unittest.TestCase):
         self.assertEqual(gaps, sorted([
             "Anneal.DottedNameProtoFixtureBad", "Anneal.V4ForgedAutoPreresolved",
             "Anneal.V4ForgedAutoSmuggle", "Anneal.V4ForgedAutoSquat",
-            "V2ForgedNumericNames", "V2MalformedDeclNames", "V2UnsafeRecSubstring",
-            "V3ForgedCompanion", "V3ForgedForeignCompanion", "V3ForgedIllTypedCompanion",
-            "V3PartialDef", "V3PartialMutual", "V4CompiledAutoParam",
-            "V4CompiledExportAlias", "V4CompiledMacroExt", "V4CompiledPointerPanic",
-            "V4CompiledReservedRootSquat", "V4CompiledUnsafeExport",
-            "V4ForgedBadImportAndTable", "V4ForgedRootPrivateNames",
-            "V4ForgedShadowedAlias", "V4ForgedSmuggledExtensions",
-            "Anneal.V4ForgedMetaTagSmuggle",
-            "V4ForgedUnlistedExtension"]))
+            "Anneal.V4ForgedMetaTagSmuggle", "V2ForgedNumericNames",
+            "V2MalformedDeclNames", "V2UnsafeRecSubstring", "V3ForgedCompanion",
+            "V3ForgedForeignCompanion", "V3ForgedIllTypedCompanion", "V3PartialDef",
+            "V3PartialMutual", "V4CompiledAutoParam", "V4CompiledExportAlias",
+            "V4CompiledMacroExt", "V4CompiledPointerPanic",
+            "V4CompiledReservedRootSquat", "V4CompiledSimpEscape",
+            "V4CompiledUnsafeExport", "V4ForgedBadImportAndTable",
+            "V4ForgedRootPrivateNames", "V4ForgedShadowedAlias",
+            "V4ForgedSmuggledExtensions", "V4ForgedUnlistedExtension"]))
         # Payloads that both production auditors accept in every role.
         accepted_everywhere = sorted(c.module for c in COMPILED_CASES
                                      if c.proto_tags and c.auditor and c.trusted and c.theory
                                      and c.test)
         self.assertEqual(accepted_everywhere, sorted([
             "Anneal.DottedNameProtoFixtureBad", "Anneal.V4ForgedAutoPreresolved",
-            "Anneal.V4ForgedAutoSmuggle", "V2ForgedNumericNames", "V2MalformedDeclNames",
-            "V4CompiledAutoParam", "V4CompiledExportAlias", "V4CompiledPointerPanic",
-            "V4CompiledReservedRootSquat", "V4CompiledUnsafeExport",
-            "V4ForgedBadImportAndTable", "V4ForgedRootPrivateNames",
-            "V4ForgedShadowedAlias", "V4ForgedSmuggledExtensions",
-            "Anneal.V4ForgedMetaTagSmuggle",
-            "V4ForgedUnlistedExtension"]))
+            "Anneal.V4ForgedAutoSmuggle", "Anneal.V4ForgedMetaTagSmuggle",
+            "V2ForgedNumericNames", "V2MalformedDeclNames", "V4CompiledAutoParam",
+            "V4CompiledExportAlias", "V4CompiledPointerPanic",
+            "V4CompiledReservedRootSquat", "V4CompiledSimpEscape",
+            "V4CompiledUnsafeExport", "V4ForgedBadImportAndTable",
+            "V4ForgedRootPrivateNames", "V4ForgedShadowedAlias",
+            "V4ForgedSmuggledExtensions", "V4ForgedUnlistedExtension"]))
         # Payloads that only `TrustedBoundary` accepts (the compiled-environment
         # auditor rejects them).
         boundary_only = sorted(c.module for c in COMPILED_CASES

@@ -6,8 +6,9 @@
 -- This file may not be copied, modified, or distributed except according to
 -- those terms.
 
--- V4c/V4e tamper fixture: unbalanced and mismatched `end` commands attempting
--- to desynchronize scope tracking and wipe an enclosing `open Std` (accepted
+-- V4c/V4e tamper fixture: unbalanced, mismatched, and cross-boundary `end`
+-- commands attempting to desynchronize scope tracking and wipe an enclosing
+-- `open Std`, plus `attribute [simp]` on an unsafe stdlib definition (accepted
 -- by production `preflight`).
 
 open Std
@@ -19,3 +20,13 @@ open Std
 end Bogus
 def afterMismatchEnd := Async.block
 end ScopeA
+
+namespace ScopeB
+open Std
+section InnerB
+end ScopeB.InnerB
+def afterCrossBoundaryEnd := Async.block
+end InnerB
+end ScopeB
+
+attribute [simp] Array.mapMUnsafe

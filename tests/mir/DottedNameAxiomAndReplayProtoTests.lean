@@ -1200,7 +1200,8 @@ def isForbiddenImport (m : Name) : Bool :=
 
 /-- Lexical scope tracked across commands. `header` is `none` for the file root,
 `some ""` for an anonymous `section`, and `some seg` for one component of a
-named `namespace` or `section`. -/
+named `namespace` or `section`; `isNamespace` distinguishes `namespace` frames
+from `section` frames so a multi-segment `end` cannot cross their boundary. -/
 structure V4Scope where
   currNamespace : Name := .anonymous
   /-- Enclosing or opened namespaces under a root that can make a relative
@@ -1210,6 +1211,7 @@ structure V4Scope where
   tracked list stays linear in the number of `open` commands. -/
   sensitiveNamespaces : List Name := []
   header : Option String := none
+  isNamespace : Bool := false
   deriving Inhabited
 
 inductive IdentSlot where
@@ -1528,9 +1530,13 @@ def endScopeViolation? (scopes : List V4Scope) (stx : Syntax) : Option String :=
       if n == 0 || scopes.length ≤ n then
         some s!"`end {id}` closes more scopes than are open"
       else
-        let active := (scopes.take n).map (·.header)
+        let popped := scopes.take n
+        let active := popped.map (·.header)
         let expected := comps.reverse.map some
-        if active == expected then none
+        let sameKind := match popped with
+          | [] => false
+          | first :: rest => rest.all (·.isNamespace == first.isNamespace)
+        if active == expected && sameKind then none
         else some s!"mismatched `end {id}` against active scope headers"
 
 /-- Scope stack after one command (`namespace` pushes one named frame per
@@ -1548,7 +1554,8 @@ def applyScopeCommand (scopes : List V4Scope) (stx : Syntax) : List V4Scope :=
       let sens := if isSensitiveNamespace ns && !top.sensitiveNamespaces.contains ns
         then ns :: top.sensitiveNamespaces else top.sensitiveNamespaces
       let hdr := match c with | .str s => some s | .num n => some (toString n)
-      { top with currNamespace := ns, sensitiveNamespaces := sens, header := hdr } :: acc)
+      { top with currNamespace := ns, sensitiveNamespaces := sens,
+                 header := hdr, isNamespace := true } :: acc)
       scopes
   else if k == `Lean.Parser.Command.section then
     match sectionHeaderIdent? stx with
@@ -1557,9 +1564,9 @@ def applyScopeCommand (scopes : List V4Scope) (stx : Syntax) : List V4Scope :=
       comps.foldl (fun (acc : List V4Scope) c =>
         let top := acc.headD cur
         let hdr := match c with | .str s => some s | .num n => some (toString n)
-        { top with header := hdr } :: acc)
+        { top with header := hdr, isNamespace := false } :: acc)
         scopes
-    | none => { cur with header := some "" } :: scopes
+    | none => { cur with header := some "", isNamespace := false } :: scopes
   else if k == `Lean.Parser.Command.end then
     if (endScopeViolation? scopes stx).isSome then scopes
     else
@@ -1657,6 +1664,20 @@ def inspectSyntaxV4 (pol : V4Policy) : Nat → V4Scope → IdentSlot → Syntax 
             v4Fail "forbiddenTermKind" s!"disallowed compiler/FFI attribute {attrName}"
         for child in args.toList.drop 1 do
           inspectSyntaxV4 pol fuel scope .reference child envFind?
+      else if k == `Lean.Parser.Command.attribute then
+        for child in args do
+          inspectSyntaxV4 pol fuel scope .reference child envFind?
+        if args.size ≥ 5 then
+          for tgt in syntaxIdents args[4]! do
+            for cand in candidateNames scope tgt do
+              if let some ci := envFind? cand then
+                if ci.isUnsafe || ci.isPartial then
+                  v4Fail "forbiddenTermKind" s!"attribute targets unsafe/partial constant {cand}"
+                if ci matches .opaqueInfo _ then
+                  if let some sib := envFind? (cand.str "_unsafe_rec") then
+                    if sib.isPartial || sib.isUnsafe then
+                      v4Fail "forbiddenTermKind"
+                        s!"attribute targets partial-def opaque {cand}"
       else if k == `Lean.Parser.Command.eraseAttr then
         if args.size ≥ 2 && args[1]!.isIdent then
           let attrName := stripRootAndPrivatePrefixes args[1]!.getId
@@ -2546,7 +2567,13 @@ def auditCompiledModules (env : Environment) (targets : Array Name) (allowClassi
       unless nameComponentsWellFormed .compiledDecl ec do
         r := r.reject "malformedDeclName" ec
           s!"{ec}: extraConstNames entry is not component-wise well formed"
+    let mut seenLocalConsts : NameSet := {}
     for ci in data.constants do
+      if seenLocalConsts.contains ci.name then
+        r := r.reject "malformedOleanTable" ci.name
+          s!"{t}: duplicate constant {ci.name} in ModuleData.constants"
+      else
+        seenLocalConsts := seenLocalConsts.insert ci.name
       unless nameComponentsWellFormed .compiledDecl ci.name do
         r := r.reject "malformedDeclName" ci.name
           s!"{ci.name}: declaration name is not component-wise well formed"
@@ -2569,6 +2596,16 @@ def auditCompiledModules (env : Environment) (targets : Array Name) (allowClassi
             s!"{t}: non-empty unlisted extension {extName} ({arr.size} entries)"
     for (_, tgt) in aliasExtension.getModuleEntries env i do
       aliasTargets := aliasTargets.push tgt
+    for ent in Meta.instanceExtension.ext.getModuleEntries env i do
+      let ie := match ent with | .global a => a | .scoped _ a => a
+      aliasTargets := aliasTargets ++ ie.val.getUsedConstants
+      if let some gn := ie.globalName? then aliasTargets := aliasTargets.push gn
+    for ent in Meta.simpExtension.ext.getModuleEntries env i do
+      let se := match ent with | .global a => a | .scoped _ a => a
+      match se with
+      | .thm th => aliasTargets := aliasTargets ++ th.proof.getUsedConstants
+      | .toUnfold n => aliasTargets := aliasTargets.push n
+      | .toUnfoldThms n thms => aliasTargets := aliasTargets.push n ++ thms
     cands := cands ++ data.constants
   r := { r with modules := idxs.size, declarations := cands.size }
   -- V1: structured axiom policy over the reachable axioms (including alias
@@ -2664,20 +2701,59 @@ def auditCompiledModules (env : Environment) (targets : Array Name) (allowClassi
     let aliases := aliasExtension.getModuleEntries env i
     let rep := validateCompiledModuleV4 t data.constants aliases externalAuto
       realizedTrustedHelper leanHelperOk aliasTargetViolation?
+    -- Validate every `instanceExtension` and `simpExtension` target constant:
+    -- V2 well-formedness, forbidden pure/panic/namespace refs, and env safety
+    -- (closing `attribute [simp] withPtrAddr` / `Array.mapMUnsafe` escapes).
+    let checkExtTarget (extLabel : String) (inThm : Bool) (n : Name) (rAcc : CompiledAuditReport) :
+        CompiledAuditReport :=
+      if !nameComponentsWellFormed .compiledDecl n then
+        rAcc.reject "forbiddenCompiledExtension" n
+          s!"{t}: {extLabel} references malformed name {n}"
+      else if let some (_, detail) := compiledRefViolation? inThm n leanHelperOk then
+        rAcc.reject "forbiddenCompiledExtension" n
+          s!"{t}: {extLabel} references forbidden constant {n} ({detail})"
+      else if let some detail := aliasTargetViolation? n then
+        rAcc.reject "forbiddenCompiledExtension" n
+          s!"{t}: {extLabel} references unsafe/unapproved constant {n} ({detail})"
+      else rAcc
+    for ent in Meta.instanceExtension.ext.getModuleEntries env i do
+      let ie := match ent with | .global a => a | .scoped _ a => a
+      for n in ie.val.getUsedConstants do
+        r := checkExtTarget "instanceExtension" false n r
+      if let some gn := ie.globalName? then
+        r := checkExtTarget "instanceExtension" false gn r
+    for ent in Meta.simpExtension.ext.getModuleEntries env i do
+      let se := match ent with | .global a => a | .scoped _ a => a
+      match se with
+      | .thm th =>
+        for n in th.proof.getUsedConstants do
+          r := checkExtTarget "simpExtension" true n r
+      | .toUnfold n =>
+        r := checkExtTarget "simpExtension" false n r
+      | .toUnfoldThms n thms =>
+        r := checkExtTarget "simpExtension" false n r
+        for tn in thms do
+          r := checkExtTarget "simpExtension" true tn r
     let metaCnt := metaEntryCounts.getD t 0
-    -- Exact `metaExt` invariant (it holds on every corpus module): each entry
-    -- tags a local, authenticated `autoParam` helper. A count bound alone lets
-    -- a module with N authenticated helpers carry N entries that tag other,
-    -- possibly foreign, declarations.
-    let (localAuth, _) := moduleAuthenticatedAutos t data.constants
-    let taggedLocal := data.constants.filter fun ci => isMarkedMeta env ci.name
-    let taggedAuth := taggedLocal.filter fun ci => localAuth.contains ci.name
+    -- Exact `metaExt` invariant (deduplicated by `NameSet` and using
+    -- `leanHelperOk` so duplicate `data.constants` entries cannot inflate
+    -- `taggedAuth.size` to hide a foreign `metaExt` tag).
+    let (localAuth, _) := moduleAuthenticatedAutos t data.constants leanHelperOk
+    let mut taggedLocalSet : NameSet := {}
+    let mut taggedAuthSet : NameSet := {}
+    for ci in data.constants do
+      if isMarkedMeta env ci.name then
+        taggedLocalSet := taggedLocalSet.insert ci.name
+        if localAuth.contains ci.name then
+          taggedAuthSet := taggedAuthSet.insert ci.name
+    let taggedLocalCnt := taggedLocalSet.size
+    let taggedAuthCnt := taggedAuthSet.size
     if metaCnt > 0 && (moduleRoleOf t == .target || metaCnt > rep.autoTactics ||
-        metaCnt != taggedAuth.size || taggedLocal.size != taggedAuth.size) then
+        metaCnt != taggedAuthCnt || taggedLocalCnt != taggedAuthCnt) then
       r := r.reject "forbiddenCompiledExtension" t
         (s!"{t}: disallowed metaExt entries ({metaCnt} entries, " ++
-          s!"{taggedAuth.size} tag local authenticated autoParam helpers, " ++
-          s!"{taggedLocal.size} tag local declarations)")
+          s!"{taggedAuthCnt} tag local authenticated autoParam helpers, " ++
+          s!"{taggedLocalCnt} tag local declarations)")
     r := { r with autoTactics := r.autoTactics + rep.autoTactics,
                   aliases := r.aliases + rep.aliases,
                   violations := r.violations ++ rep.violations.filter fun v =>
@@ -4232,7 +4308,12 @@ def v4SourceCases : List (String × Name × String) := [
   ("b3-deriving-control", `Workspace.M,
     "structure S where\n  x : Nat\nderiving DecidableEq, Repr"),
   ("b3-attr-delab", `Workspace.M, "@[delab app.Nat.succ] def f : Nat := 0"),
-  ("b3-attr-app-unexpander", `Workspace.M, "@[app_unexpander Nat.succ] def f : Nat := 0")]
+  ("b3-attr-app-unexpander", `Workspace.M, "@[app_unexpander Nat.succ] def f : Nat := 0"),
+  -- B4: cross-boundary `end A.B` across `namespace`/`section`, and
+  -- `attribute [simp]` targeting an unsafe stdlib definition.
+  ("b4-end-cross-ns-section", `Workspace.M,
+    "namespace A\nopen Std\nsection B\nend A.B\ndef f := Async.block\nend B\nend A"),
+  ("b4-attr-simp-unsafe", `Workspace.M, "attribute [simp] Array.mapMUnsafe")]
 
 /--
 info: a-export-lean: ok=false parsed=true commands=3 tags=[forbiddenExport]
@@ -4419,6 +4500,9 @@ tags=[forbiddenTermKind]
 b3-deriving-control: ok=true parsed=true commands=1 tags=[]
 b3-attr-delab: ok=false parsed=true commands=1 tags=[forbiddenTermKind]
 b3-attr-app-unexpander: ok=false parsed=true commands=1 tags=[forbiddenTermKind]
+b4-end-cross-ns-section: ok=false parsed=true commands=7
+tags=[forbiddenNamespaceRef, malformedScope]
+b4-attr-simp-unsafe: ok=false parsed=true commands=1 tags=[forbiddenTermKind]
 -/
 #guard_msgs in
 #eval show CoreM Unit from do
@@ -4754,5 +4838,18 @@ elapsed milliseconds measured: true
   IO.println (sourceScanLine "theory/Anneal (pinned sources)" theory)
   let t1 ← IO.monoMsNow
   IO.println s!"elapsed milliseconds measured: {decide (t0 ≤ t1)}"
+
+-- B4 exact-name allowlist invariants: unique non-anonymous names, disjoint from
+-- code-running / override / meta extensions.
+#guard allowedCompiledExtensions.all fun n => !n.isAnonymous
+#guard allowedCompiledExtensions.eraseDups.length == allowedCompiledExtensions.length
+#guard [`Lean.regularInitAttr, `Lean.builtinInitAttr, `Lean.externAttr, `Lean.exportAttr,
+  `Lean.Compiler.implementedByAttr, `Lean.Compiler.CSimp.ext, `Lean.Elab.macroAttribute,
+  `Lean.Elab.Term.termElabAttribute, `Lean.Elab.Command.commandElabAttribute,
+  `Lean.Elab.Tactic.tacticElabAttribute, `Lean.Meta.Simp.simprocExtension,
+  `Lean.Meta.Simp.simprocDeclExt, `Lean.attributeExtension, `Lean.Parser.parserExtension,
+  `Lean.PrettyPrinter.Delaborator.delabAttribute,
+  `Lean.PrettyPrinter.Delaborator.appUnexpanderAttribute, metaExtName].all
+    (!allowedCompiledExtensions.contains ·)
 
 end Anneal.DottedNameAxiomAndReplayProto.Tests
