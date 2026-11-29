@@ -635,11 +635,19 @@ def validateOleanBytes (b : ByteArray) (parents disjoint : Array OleanLayer) (de
 
 /-! ## 64-bit Address-Memoized Acyclic Binary DAG Validator (V-Q1, V-M2, V-U3, V-S5, V-N6) -/
 
+/-- Maximum TREE size (counting every path through shared sub-levels) of any admitted `Level`.
+`lean_level_eq` (used by `Expr.equal` and `Level.beq`) has no pointer-pair cache, so comparing two
+pointer-disjoint copies of a depth-`d` `max l l` DAG costs `2^d`; with honest stored data such DAGs
+pass `Level.Data` recomputation, and every structural memo (`StrictExprKey`) would pay that cost on
+each lookup, uncharged against fuel. Honest universe levels are tiny (a few dozen nodes at most). -/
+public def levelTreeCap : Nat := 1024
+
 /-- Mutable memoization state shared strictly across already-validated layers of one compacted-region
 chain (`.olean*` or `.ir*`), keyed by 64-bit pointer address. -/
 structure BinDagState where
   names : Std.HashMap Nat (Name × UInt64) := {}
   levels : Std.HashMap Nat (Level.Data × Array Name) := {}
+  levelSizes : Std.HashMap Nat Nat := {}
   exprs : Std.HashMap Nat (Expr.Data × Array Name) := {}
   strings : Std.HashMap Nat String := {}
   syntaxDone : Std.HashSet Nat := {}
@@ -934,7 +942,18 @@ def binValidateLevel (visParts : Array OleanLayer) (rootPtr : Nat) :
       let expU64 : UInt64 := expData
       unless storedU64 == expU64 do
         throw ("forgedLevelMData", s!"forged Level.m_data at offset {o} (stored={storedU64}, expected={expU64})")
-      modify fun st => { st with levels := st.levels.insert ptr (expData, params) }
+      -- Tree-size cap (see `levelTreeCap`): `lean_level_eq` is not pointer-pair cached, so every
+      -- admitted `Level` must stay small as a TREE for structural comparisons to stay cheap.
+      let st0 ← get
+      let childSize (cp : Nat) : Nat := if cp % 2 == 1 then 1 else (st0.levelSizes.getD cp levelTreeCap)
+      let treeSize :=
+        if tag == 1 then 1 + childSize (binFld b o 0)
+        else if tag == 2 || tag == 3 then 1 + childSize (binFld b o 0) + childSize (binFld b o 1)
+        else 1
+      unless treeSize <= levelTreeCap do
+        throw ("malformedOleanRegion", s!"Level at offset {o} has tree size {treeSize} > {levelTreeCap} (shared-DAG level blow-up)")
+      modify fun st => { st with levels := st.levels.insert ptr (expData, params),
+                                 levelSizes := st.levelSizes.insert ptr treeSize }
   throw ("auditFuelExhausted", "binary Level validation exhausted fuel")
 
 /-- Walk a binary `List` iteratively, returning its element pointers (cycle & fuel guarded). -/
@@ -2150,6 +2169,7 @@ public def validateLevelInMemoryCore (root : Level) (allowedParams? : Option Nam
     (checkFresh : Bool := false) (fuel : Nat := 1000000) : Except Violation (Level.Data × Nat) := do
   let mut stack : Array (Level × Bool) := #[(root, false)]
   let mut rem := fuel
+  let mut treeNodes := 0
   for _ in [0 : fuel + 1] do
     if stack.isEmpty then return (root.data, rem)
     if rem == 0 then
@@ -2159,6 +2179,10 @@ public def validateLevelInMemoryCore (root : Level) (allowedParams? : Option Nam
     let (l, expanded) := stack.back!
     stack := stack.pop
     if !expanded then
+      treeNodes := treeNodes + 1
+      if treeNodes > levelTreeCap then
+        throw { tag := "auditFuelExhausted", decl := .anonymous, module := .anonymous,
+                detail := s!"Level tree size exceeds {levelTreeCap} nodes (shared-DAG level blow-up)" }
       stack := stack.push (l, true)
       match l with
       | .succ u => stack := stack.push (u, false)
@@ -2601,12 +2625,17 @@ public def validateDeclLevelParams (ci : ConstantInfo) (m : Name) (fuel : Nat :=
   let checkLevel (l : Level) (rem0 : Nat) : Except Violation Nat := do
     let mut lstack : Array Level := #[l]
     let mut rem := rem0
+    let mut treeNodes := 0
     for _ in [0 : rem0 + 1] do
       if lstack.isEmpty then return rem
       if rem == 0 then
         throw { tag := "auditFuelExhausted", decl := ci.name, module := m,
                 detail := "Level.param scoping check exhausted fuel" }
       rem := rem - 1
+      treeNodes := treeNodes + 1
+      if treeNodes > levelTreeCap then
+        throw { tag := "auditFuelExhausted", decl := ci.name, module := m,
+                detail := s!"Level tree size exceeds {levelTreeCap} nodes (shared-DAG level blow-up)" }
       let cur := lstack.back!; lstack := lstack.pop
       match cur with
       | .param p =>
@@ -2656,12 +2685,17 @@ public def scanExprKernelFresh (root : Expr) (fuel : Nat := 1000000) :
   let scanLevel (l : Level) (rem0 : Nat) : Except Violation (Option Name × Nat) := do
     let mut lstack : Array Level := #[l]
     let mut rem := rem0
+    let mut treeNodes := 0
     for _ in [0 : rem0 + 1] do
       if lstack.isEmpty then return (none, rem)
       if rem == 0 then
         throw { tag := "auditFuelExhausted", decl := .anonymous, module := .anonymous,
                 detail := "kernel-fresh level scan exhausted fuel" }
       rem := rem - 1
+      treeNodes := treeNodes + 1
+      if treeNodes > levelTreeCap then
+        throw { tag := "auditFuelExhausted", decl := .anonymous, module := .anonymous,
+                detail := s!"Level tree size exceeds {levelTreeCap} nodes (shared-DAG level blow-up)" }
       let cur := lstack.back!; lstack := lstack.pop
       match cur with
       | .param nm => if hasKernelFreshComponent nm then return (some nm, rem)
