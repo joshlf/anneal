@@ -150,13 +150,13 @@ private theorem prependGuardedWrap_ne_continuing {Val : Type}
 
 /-- A `match` on an `Option Bool` (`some false` first) that is `some b` takes
 the arm of `b`. -/
-private theorem optionBoolMatchF_some {β : Type} {o : Option Bool} {b : Bool}
+private theorem optionBoolMatchFT_some {β : Type} {o : Option Bool} {b : Bool}
     (h : o = some b) (e t d : β) :
     (match (generalizing := false) o with
      | some false => e
      | some true => t
      | none => d) = bif b then t else e := by
-  rw [h]
+  subst h
   cases b <;> rfl
 
 /-- A loop whose condition is `false` falls through at once, whatever its
@@ -176,7 +176,7 @@ private theorem runWhileFlowSteps_exit {Val : Type} {alg : ValAlgebra Val}
       | _ => .fail) hBool
   | succ k =>
     exact (runWhileFlowSteps_succ alg cond evalBody k s).trans
-      ((optionMatch_some hCond _ _).trans (optionBoolMatchF_some hBool _ _ _))
+      ((optionMatch_some hCond _ _).trans (optionBoolMatchFT_some hBool _ _ _))
 
 /-- A loop iteration whose condition is `true` and whose body falls through
 continues from the final state of the body with one unit less fuel. -/
@@ -190,7 +190,7 @@ private theorem runWhileFlowSteps_iter {Val : Type} {alg : ValAlgebra Val}
       runWhileFlowSteps alg cond evalBody k s' := by
   refine (runWhileFlowSteps_succ alg cond evalBody k s).trans
     ((optionMatch_some hCond _ _).trans
-      ((optionBoolMatchF_some hBool _ _ _).trans ?_))
+      ((optionBoolMatchFT_some hBool _ _ _).trans ?_))
   rw [hBody]
   rfl
 
@@ -836,9 +836,8 @@ private theorem runBlockCfg_step_eq {State Ret : Type}
            | none => .fault
          | .fault, _ => .fault
          | _, .fault => .fault
-         | _, _ => .diverged) := by
-  cases h
-  rfl
+         | _, _ => .diverged) :=
+  h ▸ runBlockCfg_succ stepBb bb st fuel
 
 /-- A step of `runBlockCfg` through a block that jumps. -/
 private theorem runBlockCfg_succ_of_jump {State Ret : Type}
@@ -855,6 +854,9 @@ private theorem runBlockCfg_succ_of_ret {State Ret : Type}
     runBlockCfg stepBb bb st (fuel + 1) = .ret v :=
   runBlockCfg_step_eq h fuel
 
+/-- Partial correctness of a CFG run: a returned value satisfies `PostRet`,
+divergence is allowed, and a fault is allowed exactly when `onFault` holds
+(`False` for `BlockCfgPartialSpec`, `True` for handle-freedom). -/
 private def BlockCfgSpec {Ret : Type} (onFault : Prop)
     (out : BlockCfgOutcome Ret) (PostRet : Ret → Prop) : Prop :=
   match out with
@@ -1013,6 +1015,10 @@ private theorem stepResult_spec_sound {State Ret : Type} {onFault : Prop}
     exact branch_spec_sound mergeRet _ _ (hRun 0 thenBb st' hVC.1)
       (hRun 0 elseBb st' hVC.2.1) hVC.2.2
 
+/-- `runBlockCfgLoop` meets `BlockCfgSpec` from every invariant-satisfying
+block state when every block step meets `StepSpecVC`: the shared core of
+`modular_block_cfg_loop_sound` and `runBlockCfgLoop_stepBasicBlock_handleFree`.
+-/
 private theorem runBlockCfgLoop_spec_sound {State Ret : Type}
     {onFault : Prop}
     (stepBb : Nat → State → BlockStepResult State Ret)
@@ -1334,6 +1340,8 @@ private def BlockBodyFlowHandleFree {Val : Type} (alg : ValAlgebra Val)
        if !valClean then .fault else guarded bb wrapOut st'
      | .ok (.continuing st') => cont bb st')
 
+/-- The body-outcome dispatch of `stepBasicBlock` returns only handle-free
+values when its terminator steps `guarded` and `cont` do. -/
 private theorem blockBodyFlow_returnsHandleFree {Val : Type}
     (alg : ValAlgebra Val) (bb : BasicBlock Val)
     (r : EvalOutcome (ExecFlow Val))
@@ -1696,14 +1704,15 @@ theorem cfg_seq_blocks_equiv {Val : Type} (alg : ValAlgebra Val)
   rw [evalPlan_seq alg p1 p2 st0 hWf1 hWf2, h1]
   exact h2
 
-/-- A `match` on an `Option Bool` that is `some b` takes the arm of `b`. -/
-private theorem optionBoolMatch_some {β : Type} {o : Option Bool} {b : Bool}
+/-- A `match` on an `Option Bool` (`some true` first) that is `some b` takes
+the arm of `b`. -/
+private theorem optionBoolMatchTF_some {β : Type} {o : Option Bool} {b : Bool}
     (h : o = some b) (t e d : β) :
     (match (generalizing := false) o with
      | some true => t
      | some false => e
      | none => d) = bif b then t else e := by
-  rw [h]
+  subst h
   cases b <;> rfl
 
 /-- Block `0` of the loop CFG in `cfg_certificate_while_sound` jumps to the
@@ -1719,7 +1728,7 @@ private theorem whileCfg_step_cond {Val : Type} (alg : ValAlgebra Val)
        ⟨body, .goto 0⟩,
        ⟨.skip, .ret retExpr⟩] 0 st =
       bif b then .jump 1 st else .jump 2 st :=
-  (optionMatch_some hCond _ _).trans (optionBoolMatch_some hBool _ _ _)
+  (optionMatch_some hCond _ _).trans (optionBoolMatchTF_some hBool _ _ _)
 
 /-- Exit path of the loop CFG in `cfg_certificate_while_sound`: when `cond`
 is `false`, block `0` jumps to block `2`, which returns. -/
