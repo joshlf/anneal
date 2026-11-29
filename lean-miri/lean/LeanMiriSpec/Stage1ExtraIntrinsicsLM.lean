@@ -1932,18 +1932,17 @@ def s1FixPtrTyOfPointee : Trusted.Rustc.V2026_06_01.MirAst.RigidTy → Option (M
   | _ => none
 
 /-- Extract the wide-pointer metadata scalar bits assigned to local `loc` in block `0` of `body`
-(from `.aggregate (.rawPtr _ _) [_, metaOp]`, defaulting to `0` for vtable pointer metadata). -/
+(from `.aggregate (.rawPtr _ _) [_, metaOp]`). Returns `some none` when the metadata operand is not a
+resolvable integer constant (e.g. a vtable pointer), so callers must decide explicitly — never a
+silent `0` default for slice / `str` lengths. -/
 def s1FixWideMetaBits (body : Trusted.Rustc.V2026_06_01.MirAst.CapturedMir) (loc : Nat) :
-    Option Nat :=
+    Option (Option Nat) :=
   match body.basicBlocks with
   | b :: _ =>
     b.statements.foldl (fun acc s =>
       match s.kind with
       | .assign p (.aggregate (.rawPtr _ _) [_, metaOp]) =>
-        if p.local_ == loc && p.projection.isEmpty then
-          match s1FixOperandBits body metaOp with
-          | some n => some n
-          | none => some 0
+        if p.local_ == loc && p.projection.isEmpty then some (s1FixOperandBits body metaOp)
         else acc
       | _ => acc) none
   | [] => none
@@ -2001,9 +2000,12 @@ def s1RunFixSizeAlign (body : Trusted.Rustc.V2026_06_01.MirAst.CapturedMir) (bb 
           match arg with
           | .copy p =>
             if p.projection.isEmpty then
-              match s1FixWideMetaBits body p.local_ with
-              | some metaBits => s1RunWideSizeAlign name ptrTy metaBits
-              | none => .error (.unsupported "missing wide-pointer metadata in shared fixture")
+              match s1FixWideMetaBits body p.local_, pointee with
+              | some (some metaBits), _ => s1RunWideSizeAlign name ptrTy metaBits
+              -- `dyn Trait`: the metadata is a vtable pointer (no integer length); the vendored
+              -- `DynamicLayout` `.dynamic` path never inspects it before failing closed.
+              | some none, .dynamic _ => s1RunWideSizeAlign name ptrTy 0
+              | _, _ => .error (.unsupported "unresolved wide-pointer metadata in shared fixture")
             else .error (.unsupported "projected arg in wide size/align fixture")
           | _ => .error (.unsupported "non-copy arg in wide size/align fixture")
         | _, _ => .error (.unsupported "unsupported size/align intrinsic or pointee")
@@ -2241,6 +2243,29 @@ def s1RunFixNestedSelectArity (body : Trusted.Rustc.V2026_06_01.MirAst.CapturedM
   match (s1FixTupleOperands body).mapM (s1FixOperandLay body) with
   | some lays =>
     s1RunCallArityCheck lays.toArray #[s1LmLayPairU32, s1LmLayUnit, s1LmLayUnit] s1LmLayU32
+  | none => .unsupported
+
+/-- The SHARED runtime-branch callee body of a `const_eval_select` fixture `body`, resolved by
+`defPath` among the case's SHARED linked `callees` (`none` if unlinked / malformed). -/
+def s1FixSelectRtCalleeBody (body : Trusted.Rustc.V2026_06_01.MirAst.CapturedMir)
+    (callees : List Trusted.Rustc.V2026_06_01.MirAst.CapturedMir) :
+    Option Trusted.Rustc.V2026_06_01.MirAst.CapturedMir :=
+  match s1FixSelectRtCallee body with
+  | some (.constant c) =>
+    match c.ty.kind with
+    | .fnDef path _ => callees.find? (fun k => k.defPath == path)
+    | _ => none
+  | _ => none
+
+/-- Case `35`: fixture-driven malformed non-tuple `const_eval_select` argument check — the runtime
+callee and its parameter layouts are resolved from the SHARED `s1CaseFixture? 35` (root + linked
+callees); fail closed `.unsupported` if resolution fails (never a silent empty signature). -/
+def s1RunCase35 : LmS1Obs :=
+  match s1CaseFixture? 35 with
+  | some (body, callees) =>
+    match (s1FixSelectRtCalleeBody body callees).bind s1FixCalleeArgLays with
+    | some lays => s1RunFixArityCheck body lays s1LmLayU32 (firstArgOnly := true)
+    | none => .unsupported
   | none => .unsupported
 
 /-- Runtime-selected body of `s1Case33Mir`: the SHARED runtime callee `s1RtFnAdd` itself (body
@@ -2740,8 +2765,7 @@ def lmS1Case (tb : Bool) : Nat → Option LmS1Obs
   | 32 => some (s1RunFixArityCheck s1Case32Mir #[] s1LmLayBool)
   | 33 => some (s1StepObs 4 (ocRunStep s1Case33RtStepMir s1U32Ty))
   | 34 => some (s1ObsOfStepNat (s1RunFixSelectIntrinsic s1Case34Mir))
-  | 35 => some (s1RunFixArityCheck s1Case35Mir
-      ((s1FixCalleeArgLays s1RtFnAdd).getD #[]) s1LmLayU32 (firstArgOnly := true))
+  | 35 => some s1RunCase35
   | 36 => some (s1StepObs 4 (ocRunStep s1Case36RtStepMir s1U32Ty))
   | 37 => some (s1RunArithPair (s1RunFixSizeAlign s1Case37Mir 0) (s1RunFixSizeAlign s1Case37Mir 1))
   | 38 => some (s1RunArithPair (s1RunFixSizeAlign s1Case38Mir 0) (s1RunFixSizeAlign s1Case38Mir 1))
@@ -3008,6 +3032,44 @@ theorem lmS1_companions :
   · kernel_rfl
   · rw [lmS1GuardedDropCompanionU.eq_src]; decide +kernel
   · rw [lmS1GuardedDropCompanionU.eq_src]; decide +kernel
+
+/-- The `.unsupported` reason carried by a vendored Miri `StepError` result (`none` otherwise). -/
+def s1UnsupportedReason? {α : Type} : Except Miri.Interpreter.StepError α → Option String
+  | .error (Miri.Interpreter.StepError.unsupported m) => some m
+  | _ => none
+
+/-- **Honest-boundary reason locks** (anti-masking): the 5 `.unsupported` cells (`36`, `41`, `42`,
+`47`, `48`) agree with Trusted only as `.unsupported`, so a harness/extraction failure would be
+silently indistinguishable from a genuine boundary. This theorem pins the EXACT vendored failure:
+1. case `36` really lowers `const_eval_select` to a direct call of the fixture's opaque runtime
+   callee `s1::opaque_rt_fn(10u32, 32u32)`, and vendored `Step.step` fails closed with
+   `CallLM4_2`'s non-`AnnealIntrinsic` call message (not a harness error);
+2. cases `41`/`47` (`extern type`) reach vendored `Intrinsics.eval` → `DynamicLayout`'s
+   `"extern type does not have known layout"`;
+3. cases `42`/`48` (`dyn Trait`) reach vendored `DynamicLayout`'s `.dynamic` vtable query
+   (`"dyn Trait vtable unlinked"`). -/
+theorem lm_honest_unsupported_boundary_reasons :
+    s1Case36RtStepMir =
+      s1Body "s1::case36_rt_selected" 0 [s1U32Ty]
+        [s1Bb [] (.call (s1FnOp "s1::opaque_rt_fn") [s1ConstU32 10, s1ConstU32 32] (s1Loc 0)
+            (some 1) .continue_),
+         s1Bb [] .return_] ∧
+    s1UnsupportedReason? (LeanMiriSpec.OpaqueCastAndFnEntryProtectorLM.ocRunStep
+        s1Case36RtStepMir s1U32Ty) =
+      some "call of a function other than an AnnealIntrinsic is outside Anneal's intrinsic fragment" ∧
+    s1UnsupportedReason? (s1RunFixSizeAlign s1Case41Mir 0) =
+      some "extern type does not have known layout" ∧
+    s1UnsupportedReason? (s1RunFixSizeAlign s1Case47Mir 0) =
+      some "extern type does not have known layout" ∧
+    s1UnsupportedReason? (s1RunFixSizeAlign s1Case42Mir 0) = some "dyn Trait vtable unlinked" ∧
+    s1UnsupportedReason? (s1RunFixSizeAlign s1Case48Mir 0) = some "dyn Trait vtable unlinked" := by
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
+  · kernel_rfl
+  · rw [LeanMiriSpec.OpaqueCastAndFnEntryProtectorLM.ocRunStepU.eq_src]; decide +kernel
+  · decide +kernel
+  · decide +kernel
+  · decide +kernel
+  · decide +kernel
 
 /-! ## §3. Universal Symbolic Correspondence Theorems & Exhaustive 15/15 `Stage1ExtraIntrinsic` Pin -/
 
@@ -3901,6 +3963,7 @@ theorem ep1_lean_miri_stage1_extra_intrinsics_capstone :
     type_of% lmS1_trusted_agreement ∧
     type_of% lmS1Trusted_companions ∧
     type_of% lmS1_companions ∧
+    type_of% lm_honest_unsupported_boundary_reasons ∧
     type_of% @lm_d1_all_10_ops_universal_correspondence ∧
     type_of% @lm_threeWayCompare_int_correspondence ∧
     type_of% lm_threeWayCompare_char_correspondence ∧
@@ -3915,6 +3978,7 @@ theorem ep1_lean_miri_stage1_extra_intrinsics_capstone :
   ⟨lmS1Observe_table, lmS1Observe_out_of_range, lmS1Observe_mode_sensitivity,
    lmS1TrustedObserve_table, lmS1TrustedObserve_out_of_range, lmS1TrustedObserve_mode_sensitivity,
    lmS1_trusted_agreement, lmS1Trusted_companions, lmS1_companions,
+   lm_honest_unsupported_boundary_reasons,
    @lm_d1_all_10_ops_universal_correspondence, @lm_threeWayCompare_int_correspondence,
    lm_threeWayCompare_char_correspondence, lm_threeWayCompare_total_order_and_repeatability,
    @lm_threeWayCompare_int_total_order_laws, lm_threeWayCompare_char_total_order_laws,

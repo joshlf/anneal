@@ -1468,13 +1468,19 @@ def s1MrProg25 : Program :=
   s1Prog [] (s1FinishPair
     (s1I8ToU64 (.BinOp (.Rel .Cmp) (cU32 10) (cU32 3)))
     (s1I8ToU64 (.BinOp (.Rel .Cmp) (s1CI8 (-1)) (s1CI8 1))))
+/-- A `char` operand: the code point is transmuted INTO the genuine MiniRust `char` validity type
+`s1MrCharTy` (real `Type.decodeM` validity check — surrogates / `≥ 0x110000` fault) and back to its
+`u32` scalar value, which `three_way_compare::<char>` then compares unsigned. -/
+@[reducible] def s1MrChar (code : Int) : ValueExpr :=
+  .UnOp (.Cast (.Transmute u32Ty)) (.UnOp (.Cast (.Transmute s1MrCharTy)) (cU32 code))
+
 def s1MrProg26 : Program :=
   s1Prog [] (s1FinishPair
-    (s1I8ToU64 (.BinOp (.Rel .Cmp) (cU32 0x41) (cU32 0x03BB)))
-    (s1I8ToU64 (.BinOp (.Rel .Cmp) (cU32 0x03BB) (cU32 0x41))))
+    (s1I8ToU64 (.BinOp (.Rel .Cmp) (s1MrChar 0x41) (s1MrChar 0x03BB)))
+    (s1I8ToU64 (.BinOp (.Rel .Cmp) (s1MrChar 0x03BB) (s1MrChar 0x41))))
 def s1MrProg27 : Program :=
   s1Prog [] (s1FinishPair
-    (s1I8ToU64 (.BinOp (.Rel .Cmp) (cU32 0x41) (cU32 0x41)))
+    (s1I8ToU64 (.BinOp (.Rel .Cmp) (s1MrChar 0x41) (s1MrChar 0x41)))
     (s1I8ToU64 (.BinOp (.Rel .Cmp) (s1CI8 1) (s1CI8 (-1)))))
 def s1MrProg28 : Program :=
   s1Prog [s1MrI8Ty, s1MrI8Ty, s1MrI8Ty, s1MrI8Ty]
