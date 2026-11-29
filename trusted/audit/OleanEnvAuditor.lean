@@ -932,9 +932,10 @@ def binValidateLevel (visParts : Array OleanLayer) (rootPtr : Nat) :
           pure ((readU64LE b (o + 16)).toUInt64,
                 Level.mkData (mixHash 2239 nh) 0 false true, #[nm])
         else
-          let (_, nh) ← binValidateName visParts (binFld b o 0)
+          -- `Level.mvar` hashes the `LMVarId` wrapper (derived `Hashable`), not the bare `Name`.
+          let (nm, _) ← binValidateName visParts (binFld b o 0)
           pure ((readU64LE b (o + 16)).toUInt64,
-                Level.mkData (mixHash 2237 nh) 0 true false, #[])
+                Level.mkData (mixHash 2237 (hash ({ name := nm } : LMVarId))) 0 true false, #[])
       let expU64 : UInt64 := expData
       unless storedU64 == expU64 do
         throw ("forgedLevelMData", s!"forged Level.m_data at offset {o} (stored={storedU64}, expected={expU64})")
@@ -1212,16 +1213,18 @@ def binValidateExpr (visParts : Array OleanLayer) (rootPtr : Nat) :
                 throw ("forgedExprMData", s!"Expr.bvar index {v} exceeds looseBVarRange limit")
             | none => throw ("forgedExprMData", s!"Expr.bvar index exceeds looseBVarRange limit at offset {o}")
           pure ((readU64LE b (o + 16)).toUInt64, Expr.mkData (mixHash 7 low64) (idx + 1), #[])
-        | 1 => -- .fvar id
+        | 1 => -- .fvar id (hashes the `FVarId` wrapper via derived `Hashable`, not the bare `Name`)
           unless oth == 1 && cs == 24 && o + 24 <= b.size do
             throw ("malformedOleanRegion", s!"invalid Expr.fvar header at offset {o}")
-          let (_, nh) ← binValidateName visParts (binFld b o 0)
-          pure ((readU64LE b (o + 16)).toUInt64, Expr.mkData (mixHash 13 nh) 0 0 true, #[])
-        | 2 => -- .mvar id
+          let (nm, _) ← binValidateName visParts (binFld b o 0)
+          pure ((readU64LE b (o + 16)).toUInt64,
+                Expr.mkData (mixHash 13 (hash ({ name := nm } : FVarId))) 0 0 true, #[])
+        | 2 => -- .mvar id (hashes the `MVarId` wrapper via derived `Hashable`, not the bare `Name`)
           unless oth == 1 && cs == 24 && o + 24 <= b.size do
             throw ("malformedOleanRegion", s!"invalid Expr.mvar header at offset {o}")
-          let (_, nh) ← binValidateName visParts (binFld b o 0)
-          pure ((readU64LE b (o + 16)).toUInt64, Expr.mkData (mixHash 17 nh) 0 0 false true, #[])
+          let (nm, _) ← binValidateName visParts (binFld b o 0)
+          pure ((readU64LE b (o + 16)).toUInt64,
+                Expr.mkData (mixHash 17 (hash ({ name := nm } : MVarId))) 0 0 false true, #[])
         | 3 => -- .sort lvl
           unless oth == 1 && cs == 24 && o + 24 <= b.size do
             throw ("malformedOleanRegion", s!"invalid Expr.sort header at offset {o}")
@@ -2060,13 +2063,15 @@ public def validateNameInMemory (n : Name) (checkFresh : Bool := false) : Except
   return accHash
 
 /-- Validate a `Level` in memory iteratively: verify all 64 bits of `Level.Data`, `Name.hash`,
-optional `Level.param` scoping, and optional `_kernel_fresh` guard. -/
-public def validateLevelInMemory (root : Level) (allowedParams? : Option NameSet := none)
-    (checkFresh : Bool := false) (fuel : Nat := 1000000) : Except Violation Level.Data := do
+optional `Level.param` scoping, and optional `_kernel_fresh` guard. Returns the validated data and
+the UNUSED remainder of `fuel`, so callers can charge every visited `Level` node (a shared `Level`
+DAG is walked as a tree) against one global budget instead of re-granting fresh fuel per call. -/
+public def validateLevelInMemoryCore (root : Level) (allowedParams? : Option NameSet := none)
+    (checkFresh : Bool := false) (fuel : Nat := 1000000) : Except Violation (Level.Data × Nat) := do
   let mut stack : Array (Level × Bool) := #[(root, false)]
   let mut rem := fuel
   for _ in [0 : fuel + 1] do
-    if stack.isEmpty then return root.data
+    if stack.isEmpty then return (root.data, rem)
     if rem == 0 then
       throw { tag := "auditFuelExhausted", decl := .anonymous, module := .anonymous,
               detail := "in-memory Level validation exhausted fuel" }
@@ -2110,8 +2115,9 @@ public def validateLevelInMemory (root : Level) (allowedParams? : Option NameSet
                       detail := s!"unbound Level.param {nm}" }
           pure (Level.mkData (mixHash 2239 nh) 0 false true)
         | .mvar mv =>
-          let nh ← validateNameInMemory mv.name checkFresh
-          pure (Level.mkData (mixHash 2237 nh) 0 true false)
+          let _ ← validateNameInMemory mv.name checkFresh
+          -- `Level.mvar` hashes the `LMVarId` wrapper (derived `Hashable`), not the bare `Name`.
+          pure (Level.mkData (mixHash 2237 (hash mv)) 0 true false)
       let storedU64 : UInt64 := l.data
       let expU64 : UInt64 := expData
       unless storedU64 == expU64 do
@@ -2120,56 +2126,76 @@ public def validateLevelInMemory (root : Level) (allowedParams? : Option NameSet
   throw { tag := "auditFuelExhausted", decl := .anonymous, module := .anonymous,
           detail := "in-memory Level validation exhausted fuel" }
 
+/-- Validate a `Level` in memory (see `validateLevelInMemoryCore`). -/
+public def validateLevelInMemory (root : Level) (allowedParams? : Option NameSet := none)
+    (checkFresh : Bool := false) (fuel : Nat := 1000000) : Except Violation Level.Data :=
+  (·.1) <$> validateLevelInMemoryCore root allowedParams? checkFresh fuel
+
 /-- Linear fuel-charged iterative validator for in-memory `Syntax` (`MData.ofSyntax`).
-Avoids `HashMap Syntax` recursive-BEq DoS and fails closed with `auditFuelExhausted`. -/
-public def validateSyntaxInMemory (stx : Syntax) (fuel : Nat := 200000) : Except Violation Unit := do
-  let checkStr (s : String) : Except Violation Unit :=
+Avoids `HashMap Syntax` recursive-BEq DoS and fails closed with `auditFuelExhausted`. Every node
+AND every validated string byte (`1` unit per started `64`-byte block: `SourceInfo.original`
+substrings share the whole source text, so per-node re-validation must be paid for) is charged
+against `fuel`; returns the unused remainder so callers can thread one global budget. -/
+public def validateSyntaxInMemoryCore (stx : Syntax) (fuel : Nat := 200000) : Except Violation Nat := do
+  let exhausted : Violation := { tag := "auditFuelExhausted", decl := .anonymous, module := .anonymous,
+                                 detail := "in-memory Syntax validation exhausted fuel" }
+  let checkStr (s : String) (r : Nat) : Except Violation Nat := do
+    let cost := s.utf8ByteSize / 64 + 1
+    if cost > r then throw exhausted
     match validateStringUtf8 s with
-    | .ok () => pure ()
+    | .ok () => pure (r - cost)
     | .error msg => throw { tag := "invalidUtf8Literal", decl := .anonymous, module := .anonymous,
                             detail := s!"invalid UTF-8 in MData.ofSyntax: {msg}" }
-  let checkInfo (info : SourceInfo) : Except Violation Unit :=
+  let checkInfo (info : SourceInfo) (r : Nat) : Except Violation Nat :=
     match info with
-    | .original lead _ trail _ => checkStr lead.str *> checkStr trail.str
-    | .synthetic _ _ _ | .none => pure ()
+    | .original lead _ trail _ => do checkStr trail.str (← checkStr lead.str r)
+    | .synthetic _ _ _ | .none => pure r
   let mut stack : Array Syntax := #[stx]
   let mut rem := fuel
   for _ in [0 : fuel + 1] do
-    if stack.isEmpty then return ()
-    if rem == 0 then
-      throw { tag := "auditFuelExhausted", decl := .anonymous, module := .anonymous,
-              detail := "in-memory Syntax validation exhausted fuel" }
+    if stack.isEmpty then return rem
+    if rem == 0 then throw exhausted
     rem := rem - 1
     let cur := stack.back!
     stack := stack.pop
     match cur with
     | .missing => pure ()
     | .node info kind args =>
-      checkInfo info
+      rem ← checkInfo info rem
       let _ ← validateNameInMemory kind false
       if args.size > rem then
         throw { tag := "auditFuelExhausted", decl := .anonymous, module := .anonymous,
                 detail := "in-memory Syntax.node children exceed remaining fuel" }
       for a in args do stack := stack.push a
     | .atom info val =>
-      checkInfo info
-      checkStr val
+      rem ← checkInfo info rem
+      rem ← checkStr val rem
     | .ident info rawVal val preresolved =>
-      checkInfo info
-      checkStr rawVal.str
+      rem ← checkInfo info rem
+      rem ← checkStr rawVal.str rem
       let _ ← validateNameInMemory val false
       for pr in preresolved do
         match pr with
         | .namespace ns => let _ ← validateNameInMemory ns false
         | .decl dn flds =>
           let _ ← validateNameInMemory dn false
-          for f in flds do checkStr f
-  throw { tag := "auditFuelExhausted", decl := .anonymous, module := .anonymous,
-          detail := "in-memory Syntax validation exhausted fuel" }
+          for f in flds do rem ← checkStr f rem
+  throw exhausted
 
-/-- Validate in-memory `MData` (`KVMap`), including `DataValue.ofString`, `.ofName`, `.ofSyntax`. -/
-public def validateMDataInMemory (m : MData) (fuel : Nat := 200000) : Except Violation Unit := do
+/-- Linear fuel-charged iterative validator for in-memory `Syntax` (see `validateSyntaxInMemoryCore`). -/
+public def validateSyntaxInMemory (stx : Syntax) (fuel : Nat := 200000) : Except Violation Unit :=
+  (fun _ => ()) <$> validateSyntaxInMemoryCore stx fuel
+
+/-- Validate in-memory `MData` (`KVMap`), including `DataValue.ofString`, `.ofName`, `.ofSyntax`,
+charging all entries (including every `.ofSyntax` payload) against ONE shared `fuel` budget and
+returning the unused remainder. -/
+public def validateMDataInMemoryCore (m : MData) (fuel : Nat := 200000) : Except Violation Nat := do
+  let mut rem := fuel
   for (k, dv) in m.entries do
+    if rem == 0 then
+      throw { tag := "auditFuelExhausted", decl := k, module := .anonymous,
+              detail := "in-memory MData validation exhausted fuel" }
+    rem := rem - 1
     let _ ← validateNameInMemory k false
     match dv with
     | .ofString s =>
@@ -2178,8 +2204,13 @@ public def validateMDataInMemory (m : MData) (fuel : Nat := 200000) : Except Vio
       | .error msg => throw { tag := "invalidUtf8Literal", decl := k, module := .anonymous,
                               detail := s!"invalid UTF-8 in MData.ofString: {msg}" }
     | .ofName nm => let _ ← validateNameInMemory nm false
-    | .ofSyntax stx => validateSyntaxInMemory stx fuel
+    | .ofSyntax stx => rem ← validateSyntaxInMemoryCore stx rem
     | .ofBool _ | .ofNat _ | .ofInt _ => pure ()
+  return rem
+
+/-- Validate in-memory `MData` (see `validateMDataInMemoryCore`). -/
+public def validateMDataInMemory (m : MData) (fuel : Nat := 200000) : Except Violation Unit :=
+  (fun _ => ()) <$> validateMDataInMemoryCore m fuel
 
 /-- Iterative `StrictExprKey`-memoized in-memory `Expr` validator (V-M2, V-U3, V-F4).
 Recomputes all 64 bits of `Expr.Data`, validates `Level.Data`, `Name.hash`, `Literal.strVal` UTF-8,
@@ -2217,6 +2248,21 @@ public def validateExprInMemory (root : Expr) (allowedParams? : Option NameSet :
       | .mdata _ b | .proj _ _ b => stack := pushC stack b
       | _ => pure ()
     else
+      -- Charge every nested `Level` / `MData` validation step against the ONE shared `rem` budget
+      -- (shared `Level` / `Syntax` DAGs are walked as trees, so per-node fuel must never be re-granted).
+      let mut lvlData : Array Level.Data := #[]
+      match e with
+      | .sort lvl =>
+        let (ld, r') ← validateLevelInMemoryCore lvl allowedParams? checkFresh rem
+        rem := r'
+        lvlData := lvlData.push ld
+      | .const _ lvls =>
+        for lvl in lvls do
+          let (ld, r') ← validateLevelInMemoryCore lvl allowedParams? checkFresh rem
+          rem := r'
+          lvlData := lvlData.push ld
+      | .mdata m _ => rem ← validateMDataInMemoryCore m rem
+      | _ => pure ()
       let expData : Expr.Data ← match e with
         | .bvar idx =>
           unless idx + 1 < 1048576 do
@@ -2224,31 +2270,32 @@ public def validateExprInMemory (root : Expr) (allowedParams? : Option NameSet :
                     detail := s!"Expr.bvar index {idx} exceeds looseBVarRange limit" }
           pure (Expr.mkData (mixHash 7 (hash idx)) (idx + 1))
         | .fvar fv =>
-          let nh ← validateNameInMemory fv.name checkFresh
+          let _ ← validateNameInMemory fv.name checkFresh
           if let some inScope := inScopeFVars? then
             unless inScope.contains fv do
               throw { tag := "undeclaredFVar", decl := fv.name, module := .anonymous,
                       detail := s!"undeclared free variable {fv.name} in kernel query" }
-          pure (Expr.mkData (mixHash 13 nh) 0 0 true)
+          -- Lean hashes the `FVarId` wrapper (derived `Hashable`), not the bare `Name`.
+          pure (Expr.mkData (mixHash 13 (hash fv)) 0 0 true)
         | .mvar mv =>
-          let nh ← validateNameInMemory mv.name checkFresh
+          let _ ← validateNameInMemory mv.name checkFresh
           if requireClosed || inScopeFVars?.isSome then
             throw { tag := "malformedKernelQuery", decl := mv.name, module := .anonymous,
                     detail := s!"metavariable {mv.name} forbidden in kernel query" }
-          pure (Expr.mkData (mixHash 17 nh) 0 0 false true)
-        | .sort lvl =>
-          let ld ← validateLevelInMemory lvl allowedParams? checkFresh (min rem 100000)
+          -- Lean hashes the `MVarId` wrapper (derived `Hashable`), not the bare `Name`.
+          pure (Expr.mkData (mixHash 17 (hash mv)) 0 0 false true)
+        | .sort _ =>
+          let ld := lvlData[0]!
           if (requireClosed || inScopeFVars?.isSome) && ld.hasMVar then
             throw { tag := "malformedKernelQuery", decl := .anonymous, module := .anonymous,
                     detail := "level metavariable forbidden in kernel query" }
           pure (Expr.mkData (mixHash 11 ld.hash) 0 0 false false ld.hasMVar ld.hasParam)
-        | .const c lvls =>
+        | .const c _ =>
           let nh ← validateNameInMemory c checkFresh
           let mut lHash : UInt64 := 7
           let mut anyMVar := false
           let mut anyParam := false
-          for lvl in lvls do
-            let ld ← validateLevelInMemory lvl allowedParams? checkFresh (min rem 100000)
+          for ld in lvlData do
             lHash := mixHash lHash ld.hash
             if ld.hasMVar then anyMVar := true
             if ld.hasParam then anyParam := true
@@ -2283,8 +2330,7 @@ public def validateExprInMemory (root : Expr) (allowedParams? : Option NameSet :
             | .error msg =>
               throw { tag := "invalidUtf8Literal", decl := .anonymous, module := .anonymous,
                       detail := s!"invalid UTF-8 in Literal.strVal: {msg}" }
-        | .mdata m b =>
-          validateMDataInMemory m (min rem 200000)
+        | .mdata _ b =>
           let d := b.data.approxDepth.toUInt32 + 1
           pure (Expr.mkData (mixHash d.toUInt64 b.data.hash) b.data.looseBVarRange.toNat d
             b.data.hasFVar b.data.hasExprMVar b.data.hasLevelMVar b.data.hasLevelParam)
