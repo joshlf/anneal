@@ -30,8 +30,11 @@ import MiniRustSpec.Stage1ExtraIntrinsicsMR
      (`-1 < 1`), `char` (`'A'` vs `'λ'`), `rust#164472` repeatability (`28`) vs
      stateful `Ord`-like `&mut u32` callee (`29`), malformed-arity UB (`30`),
      invalid surrogate/out-of-range `char` (`0xD800`, `0xDFFF`, `0x110000`) UB
-     vs valid upper-plane `char` (`0xE000`, `0x10FFFF`) ok, and lifted
-     total-order laws;
+     vs valid upper-plane `char` (`0xE000`, `0x10FFFF`) ok, a full Trusted +
+     MiniRust (both modes) boundary sweep (`0xD7FF`/`0xD800`/`0xDFFF`/`0xE000`/
+     `0x10FFFF`/`0x110000`, plus `Equal`/`Less` order witnesses) through an
+     `rfl`-locked parametric twin of the shared `s1Case30InvalidCharMir`, and
+     lifted total-order laws;
    - `D3` (`31..48` + nested-select companion): `ub_checks`, `const_eval_select`
      (runtime callee, runtime intrinsic `wrapping_add`, non-tuple UB, nested
      `const_eval_select` UB companion, and honest `.unsupported` opaque callee),
@@ -46,9 +49,10 @@ import MiniRustSpec.Stage1ExtraIntrinsicsMR
      `s1MrProg52ReadDroppedUb` (UB) companions, and `slice::from_raw_parts(_mut)`
      positive (`53..55`) + negative UB controls (`56..59`);
    - Out-of-range fail-closed guards (`60`, `1000`), fuel non-vacuity
-     (`fuel := 1`), exact `s1ClassOf` partition, unconditional `Mach` driver
-     identity, lifted UB fault-site / reason locks, and root-side capstone
-     instantiation.
+     (`fuel := 1`), exact `s1ClassOf` partition, the full `2 × 60` mode matrix
+     (Trusted = MiniRust on EVERY cell in BOTH modes; mode-invariant IFF not
+     Case `51`), unconditional `Mach` driver identity, lifted UB fault-site /
+     reason locks, and root-side capstone instantiation.
 2. **§2 Cross-root 3-way kernel closure (`run_cmd`)**: loads
    `.lake/build/lib/lean` (root) AND `examples/.lake/build/lib/lean`
    (`LeanMiriSpec.Stage1ExtraIntrinsicsLM`) into a fresh kernel `Environment`:
@@ -66,7 +70,11 @@ import MiniRustSpec.Stage1ExtraIntrinsicsMR
      `S1TrustedOutcome`, `S1TrustedRun`, and `S1RetKind`, universal locks for
      `s1TrustedStep` and `s1RunTrustedRaw` via `s1Runner_copy_lock`, universal
      lock for `s1Combine` via `s1Combine_copy_lock`, and universal lock for
-     `s1RetKindOf`), failing the build if any shared MR/LM name lacks a lock;
+     `s1RetKindOf`), failing the build if any shared MR/LM name lacks a lock,
+     and additionally requiring EVERY shared multi-part / private auxiliary
+     (constructors, recursors, matchers, `_sparseCasesOn`, equation lemmas) to
+     hang off a locked root; MiniRust's own `mrS1Expected*` tables are locked
+     onto `lmS1Expected*.map lmToMr` by `Eq.refl`;
    - verifies every forged control across all 4 domains, codec, authority,
      mode-sensitivity, fixtures, locks, boundaries, fuel, and 15/15 intrinsics
      is rejected BY THE KERNEL (`(kernel)` + `type mismatch`) while its paired
@@ -75,11 +83,12 @@ import MiniRustSpec.Stage1ExtraIntrinsicsMR
      vendored Miri, mutual 3-way anti-contamination with self-tests, and
      cross-root axiom & non-triviality audits.
 3. **§3 Constructive purity, axiom audit, and auditor self-tests**: exhaustive
-   100% choice-free `[propext, Quot.sound]` audit of
-   `Anneal.Mir.Stage1ExtraIntrinsicsDualSpec` (zero allowlist entries),
-   standard-3-axiom + non-triviality audit of this module, and self-tests
-   catching `Classical.choice`, `sorryAx`, `Lean.ofReduceBool`, and trivial props
-   (`True`, `1 = 1`, `∀ x : Nat, x = x`).
+   100% choice-free `[propext, Quot.sound]` audit of EVERY constant of module
+   `Anneal.Mir.Stage1ExtraIntrinsicsDualSpec` (no namespace filter, so private
+   auxiliaries are included; zero allowlist entries), standard-3-axiom +
+   non-triviality audit of this module, and self-tests catching
+   `Classical.choice`, `sorryAx`, `Lean.ofReduceBool`, and trivial props
+   (`True`, `1 = 1`, `∀ x : Nat, x = x`, `True ∧ 1 = 1`, `P → P`, `HEq a a`).
 -/
 
 namespace Anneal.Mir.Stage1ExtraIntrinsicsCorrespondenceTests
@@ -224,6 +233,49 @@ theorem d2_threeWayCompare_and_char_canaries :
     s1Run false (s1MrProgTransmuteChar 0x10FFFF) = .okScalar 0x10FFFF ∧
     s1Run false s1MrProg30InvalidChar ≠ s1Run false (s1MrProgTransmuteChar 0xE000) := by
   decide +kernel
+
+/-- Test-local code-point-parametric twin of the shared `section Fixtures`
+`s1Case30InvalidCharMir` (`transmute::<u32, char>(code)` fed into
+`three_way_compare::<char>(_, 'A')`), built ONLY from shared fixture helpers and
+locked back onto the real fixture at `0xD800` by `rfl` below, so the Trusted
+`char`-validity canaries can sweep every boundary code point (not just `0xD800`). -/
+def s1TestCharCmpMir (code : Nat) : Trusted.Rustc.V2026_06_01.MirAst.CapturedMir :=
+  s1Body "s1::case30_cmp_invalid_char_ub" 0 [s1I8Ty, s1U32Ty, s1CharTy]
+    [s1Bb [.storageLive 1, .storageLive 2,
+           .assign (s1Loc 1) (.use (s1ConstU32 code)),
+           .assign (s1Loc 2) (.cast .transmute (.copy (s1Loc 1)) s1CharTy)]
+       (.call (s1FnOp "core::intrinsics::three_way_compare" [.char])
+         [.copy (s1Loc 2), s1ConstChar 0x41] (s1Loc 0) (some 1) .continue_),
+     s1Bb [] .return_]
+
+/-- The parametric twin IS the shared fixture at `0xD800` (anti-mock lock). -/
+theorem s1TestCharCmpMir_lock : s1TestCharCmpMir 0xD800 = s1Case30InvalidCharMir := rfl
+
+/-- `D2` `char`-validity boundary sweep on BOTH Trusted (via the `rfl`-locked
+parametric fixture twin) and MiniRust in BOTH modes (direct `decide +kernel`):
+surrogate range endpoints `0xD800`/`0xDFFF` and out-of-range `0x110000` are UB;
+`0xD7FF`, `0xE000`, `0x10FFFF` are valid and compare `Greater` (`1`) against
+`'A'`; `0x41` compares `Equal` (`0`) and `0x40` compares `Less` (`255`), so the
+valid arm is non-vacuous and order-sensitive. -/
+theorem d2_char_validity_boundary_sweep_canaries :
+    mrS1TrustedObsOf .scalar (s1RunTrustedRaw (s1TestCharCmpMir 0xD800) []) = .ub ∧
+    mrS1TrustedObsOf .scalar (s1RunTrustedRaw (s1TestCharCmpMir 0xDFFF) []) = .ub ∧
+    mrS1TrustedObsOf .scalar (s1RunTrustedRaw (s1TestCharCmpMir 0x110000) []) = .ub ∧
+    mrS1TrustedObsOf .scalar (s1RunTrustedRaw (s1TestCharCmpMir 0xD7FF) []) = .okScalar 1 ∧
+    mrS1TrustedObsOf .scalar (s1RunTrustedRaw (s1TestCharCmpMir 0xE000) []) = .okScalar 1 ∧
+    mrS1TrustedObsOf .scalar (s1RunTrustedRaw (s1TestCharCmpMir 0x10FFFF) []) = .okScalar 1 ∧
+    mrS1TrustedObsOf .scalar (s1RunTrustedRaw (s1TestCharCmpMir 0x41) []) = .okScalar 0 ∧
+    mrS1TrustedObsOf .scalar (s1RunTrustedRaw (s1TestCharCmpMir 0x40) []) = .okScalar 255 ∧
+    s1MrProgTransmuteChar 0xD800 = s1MrProg30InvalidChar ∧
+    s1Run true (s1MrProgTransmuteChar 0xD800) = .ub ∧
+    s1Run true (s1MrProgTransmuteChar 0xDFFF) = .ub ∧
+    s1Run true (s1MrProgTransmuteChar 0x110000) = .ub ∧
+    s1Run false (s1MrProgTransmuteChar 0xD7FF) = .okScalar 0xD7FF ∧
+    s1Run true (s1MrProgTransmuteChar 0xD7FF) = .okScalar 0xD7FF ∧
+    s1Run true (s1MrProgTransmuteChar 0xE000) = .okScalar 0xE000 ∧
+    s1Run true (s1MrProgTransmuteChar 0x10FFFF) = .okScalar 0x10FFFF := by
+  repeat' apply And.intro
+  all_goals first | decide +kernel | rfl
 
 /-- Lifted `D2` universal total-order, `char`-validity, and `rust#164472`
 pure-repeatability laws from `Stage1ExtraIntrinsicsMR`. -/
@@ -394,6 +446,42 @@ theorem out_of_range_and_fuel_nonvacuity_canaries :
     mrProgStopsWithinFuel false s1MrProg0 120 = true ∧
     mrProgStopsWithinFuel true s1MrProg51 120 = true ∧
     mrProgStopsWithinFuel false s1MrProg0 1 = false := by
+  decide +kernel
+
+/-! ### Full `2 × 60` mode matrix (direct `decide +kernel`, per domain)
+
+The per-domain canaries above pin each cell's exact verdict in ONE mode per
+authority. The four theorems below close the remaining matrix directly: for
+EVERY cell and EVERY mode, Trusted and MiniRust agree exactly, and a cell is
+mode-invariant IFF it is not Case `51` (so a regression that silently flips
+any other cell under Tree Borrows, or makes `51` mode-invariant, is caught at
+the root without consulting any Episode 1 table theorem). -/
+
+theorem d1_full_mode_matrix_canaries :
+    ∀ i : Fin 24, ∀ tb : Bool,
+      trustedVerdict tb i.val = mrVerdict tb i.val ∧
+      (trustedVerdict tb i.val = trustedVerdict (!tb) i.val ↔ i.val ≠ 51) := by
+  decide +kernel
+
+theorem d2_full_mode_matrix_canaries :
+    ∀ i : Fin 7, ∀ tb : Bool,
+      trustedVerdict tb (24 + i.val) = mrVerdict tb (24 + i.val) ∧
+      (trustedVerdict tb (24 + i.val) = trustedVerdict (!tb) (24 + i.val) ↔
+        24 + i.val ≠ 51) := by
+  decide +kernel
+
+theorem d3_full_mode_matrix_canaries :
+    ∀ i : Fin 18, ∀ tb : Bool,
+      trustedVerdict tb (31 + i.val) = mrVerdict tb (31 + i.val) ∧
+      (trustedVerdict tb (31 + i.val) = trustedVerdict (!tb) (31 + i.val) ↔
+        31 + i.val ≠ 51) := by
+  decide +kernel
+
+theorem d4_full_mode_matrix_canaries :
+    ∀ i : Fin 11, ∀ tb : Bool,
+      trustedVerdict tb (49 + i.val) = mrVerdict tb (49 + i.val) ∧
+      (trustedVerdict tb (49 + i.val) = trustedVerdict (!tb) (49 + i.val) ↔
+        49 + i.val ≠ 51) := by
   decide +kernel
 
 /-- Unconditional `Mach` driver identity: on `BasicMemory`, the driver behind
@@ -869,6 +957,13 @@ private def buildForgedCore (a : CrossRootForgedArgs) :
         crThmD (crNs ++ `honest.frozenTableBasic)
           (crMkEq listMrTy (mkConst (crBNs ++ `s1LmExpectedBasic)) lmMapBasic)
           (crMkRefl listMrTy (mkConst (crBNs ++ `s1LmExpectedBasic)))),
+      ("forged cross-mode MiniRust expected-table lock (mrS1ExpectedBasic = lmS1ExpectedTb.map lmToMr)",
+        crThmD (crNs ++ `forged.mrExpectedCrossMode)
+          (crMkEq listMrTy (mkConst (crMrNs ++ `mrS1ExpectedBasic)) lmMapTb)
+          (crMkRefl listMrTy (mkConst (crMrNs ++ `mrS1ExpectedBasic))),
+        crThmD (crNs ++ `honest.mrExpectedTb)
+          (crMkEq listMrTy (mkConst (crMrNs ++ `mrS1ExpectedTb)) lmMapTb)
+          (crMkRefl listMrTy (mkConst (crMrNs ++ `mrS1ExpectedTb)))),
       eqCtl "forged LM out-of-range cell 60 returns okScalar 0 instead of unsupported"
         `lmOutOfRange60 lmObsTy (lmObsU false 60) (lmSc 0) (lmObsC `unsupported),
       eqCtl "forged observer-level out-of-range cell 100 returns ub instead of unsupported"
@@ -921,7 +1016,35 @@ private def buildForgedLocksAndCompanions (a : CrossRootForgedArgs) :
       String × Declaration × Declaration :=
     (what, crThmD (crNs ++ `forged ++ tag) (crMkEq ty lhs bad) (crMkRefl ty lhs),
       crThmD (crNs ++ `honest ++ tag) (crMkEq ty lhs good) (crMkRefl ty lhs))
+  -- Forged UNIVERSAL lock statements re-using the honest universal proof term:
+  -- the kernel must reject the mutated statement while the honest statement is
+  -- re-accepted verbatim.
+  let univForged (lockTag : Name) (badRhs : Array Expr → MetaM Expr) :
+      CoreM (Expr × Expr × Expr) := do
+    let lockName := crNs ++ `fixtureLock ++ lockTag
+    let some (.thmInfo info) := (← getEnv).find? lockName
+      | throwError "cross-root: universal lock {lockName} missing"
+    let forgedTy ← MetaM.run' <| forallTelescope info.type fun xs body => do
+      let some (ty, lhs, _) := body.eq?
+        | throwError "cross-root: universal lock {lockName} is not an equation"
+      mkForallFVars xs (crMkEq ty lhs (← badRhs xs))
+    return (forgedTy, info.type, mkConst lockName)
+  let (combForgedTy, combTy, combPf) ← univForged `s1Combine fun xs =>
+    pure (mkApp a.lmToMr xs[0]!)
+  let (rkForgedTy, rkTy, rkPf) ← univForged `s1RetKindOf fun _ =>
+    pure (lmRkC `scalar)
+  let (stepForgedTy, stepTy, stepPf) ← univForged `s1TrustedStep fun xs =>
+    pure (mkApp (mkConst (crNs ++ `mrRunToLm)) xs[1]!)
   return [
+      ("forged universal s1Combine lock (combine always returns its first half)",
+        crThmD (crNs ++ `forged.combineUniversal) combForgedTy combPf,
+        crThmD (crNs ++ `honest.combineUniversal) combTy combPf),
+      ("forged universal s1RetKindOf lock (every case returns a scalar)",
+        crThmD (crNs ++ `forged.retKindOfUniversal) rkForgedTy rkPf,
+        crThmD (crNs ++ `honest.retKindOfUniversal) rkTy rkPf),
+      ("forged universal s1TrustedStep lock (Trusted step is the identity)",
+        crThmD (crNs ++ `forged.stepUniversal) stepForgedTy stepPf,
+        crThmD (crNs ++ `honest.stepUniversal) stepTy stepPf),
       ("forged universal runner lock (ub/unsupported-swapped outcome constructors)",
         crThmD (crNs ++ `forged.runnerUniversal) a.forgedRunnerTy a.forgedRunnerPf,
         crThmD (crNs ++ `honest.runnerUniversal) a.runnerTy a.runnerPf),
@@ -1067,7 +1190,7 @@ run_cmd do
   let cNs := `Anneal.Mir.DropBinderAndSubtypeBundle.Corpus
   let mrNs := `MiniRustSpec.Stage1ExtraIntrinsicsMR
   let lmNs := `LeanMiriSpec.Stage1ExtraIntrinsicsLM
-  let act : CoreM (Nat × Nat × Nat × Nat × Nat × Nat × Nat × Array Name) := do
+  let act : CoreM (Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Array Name) := do
     let addDef (name : Name) (val : Expr) : CoreM Expr := do
       let ty ← MetaM.run' <| inferType val
       addDecl <| .defnDecl {
@@ -1201,6 +1324,17 @@ run_cmd do
       let rhs := mkApp4 (mkConst ``List.map [0, 0]) lmObsTy mrObsTy0 lmToMr
         (mkConst (lmNs ++ lmTbl))
       let n := ns ++ `trustedTableLock ++ mrTbl
+      addThm n (mkEq listMrTy lhs rhs) (mkRefl listMrTy lhs)
+      added := added.push n
+    -- MiniRust's OWN expected tables (`mrS1Expected*`, the RHS of
+    -- `mrS1Observe_table`) locked onto LM's frozen tables by `Eq.refl`.
+    for (mrTbl, lmTbl) in
+        [(`mrS1ExpectedBasic, `lmS1ExpectedBasic),
+         (`mrS1ExpectedTb, `lmS1ExpectedTb)] do
+      let lhs := mkConst (mrNs ++ mrTbl)
+      let rhs := mkApp4 (mkConst ``List.map [0, 0]) lmObsTy mrObsTy0 lmToMr
+        (mkConst (lmNs ++ lmTbl))
+      let n := ns ++ `expectedTableLock ++ mrTbl
       addThm n (mkEq listMrTy lhs rhs) (mkRefl listMrTy lhs)
       added := added.push n
 
@@ -1838,15 +1972,41 @@ run_cmd do
     let some mrModIdx := envNow.getModuleIdx? mrNs
       | throwError "cross-root: module {mrNs} not loaded"
     let mut sharedTopLevel : Nat := 0
+    let mut sharedAux : Nat := 0
+    let mut sharedSyntax : Nat := 0
+    let lmPrivPrefix : Name := .num (`_private ++ lmNs) 0
     for c in envNow.header.moduleData[mrModIdx.toNat]!.constNames do
-      if mrNs.isPrefixOf c then
-        let suffix := c.replacePrefix mrNs .anonymous
-        if suffix.getNumParts == 1 && envNow.contains (lmNs ++ suffix) then
+      -- Also scan MR-private declarations (`_private.<MR>.0.<MR>.x`).
+      let user := (privateToUserName? c).getD c
+      if mrNs.isPrefixOf user then
+        let suffix := user.replacePrefix mrNs .anonymous
+        let lmHas := envNow.contains (lmNs ++ suffix) ||
+          envNow.contains (lmPrivPrefix ++ lmNs ++ suffix)
+        -- Surface-syntax-only parser descriptors (e.g. the `local elab
+        -- "kernel_rfl"` tactic both modules declare) carry no kernel semantics
+        -- and embed their own module-qualified kind name, so they are counted
+        -- separately instead of locked.
+        let isSyntaxOnly := match envNow.find? c with
+          | some ci => ci.type.isConstOf ``Lean.ParserDescr ||
+              ci.type.isConstOf ``Lean.TrailingParserDescr
+          | none => false
+        if lmHas && isSyntaxOnly then
+          sharedSyntax := sharedSyntax + 1
+        else if suffix.getNumParts == 1 && lmHas then
           unless lockedShared.contains suffix do
             throwError "cross-root: shared MR/LM declaration {suffix} has no lock"
-          sharedTopLevel := sharedTopLevel + 1
+          if c == user then sharedTopLevel := sharedTopLevel + 1
+          else sharedAux := sharedAux + 1
+        else if lmHas then
+          -- Multi-part shared names (constructors, recursors, matchers,
+          -- `_sparseCasesOn`, equation lemmas, ...) MUST hang off a locked root.
+          unless lockedShared.contains suffix.getRoot do
+            throwError "cross-root: shared MR/LM auxiliary {suffix} is not rooted in a locked declaration"
+          sharedAux := sharedAux + 1
     unless sharedTopLevel = 157 && lockedShared.size = 157 do
       throwError "cross-root: expected 157 shared top-level MR/LM names, got {sharedTopLevel} (locked {lockedShared.size})"
+    unless sharedAux ≥ 139 && sharedSyntax ≤ 1 do
+      throwError "cross-root: shared auxiliary audit vacuous or over-skipping (aux {sharedAux} < 139 or syntax-only {sharedSyntax} > 1)"
 
     -- 4b. Unified cross-root 3-engine capstone.
     let crossName := ns ++ `ep2_cross_root_three_engine_capstone
@@ -1861,6 +2021,9 @@ run_cmd do
           mkConst (ns ++ `frozenTableLock ++ `s1LmExpectedTb),
           mkConst (ns ++ `trustedTableLock ++ `mrS1TrustedExpectedBasic),
           mkConst (ns ++ `trustedTableLock ++ `mrS1TrustedExpectedTb),
+          mkConst (ns ++ `expectedTableLock ++ `mrS1ExpectedBasic),
+          mkConst (ns ++ `expectedTableLock ++ `mrS1ExpectedTb),
+          mkConst (mrNs ++ `mrS1Observe_table),
           mkConst (ns ++ `directBundle_eq ++ `unified),
           mkConst (ns ++ `directBundle_eq ++ `d1),
           mkConst (ns ++ `directBundle_eq ++ `d2),
@@ -1928,12 +2091,19 @@ run_cmd do
     let isStdAx (a : Name) : Bool :=
       a == ``propext || a == ``Classical.choice || a == ``Quot.sound
     let rec isTrivialProp : Expr → Bool
-      | .forallE _ _ body _ => isTrivialProp body
+      | .forallE _ dom body _ =>
+        (!body.hasLooseBVars && body == dom) || isTrivialProp body
       | .letE _ _ _ body _ => isTrivialProp body
+      | .mdata _ e => isTrivialProp e
       | e =>
         if e.isConstOf ``True then true
         else if e.isAppOfArity ``Eq 3 then e.appFn!.appArg! == e.appArg!
+        else if e.isAppOfArity ``HEq 4 then
+          e.appFn!.appFn!.appFn!.appArg! == e.appFn!.appArg! &&
+            e.appFn!.appFn!.appArg! == e.appArg!
         else if e.isAppOfArity ``Iff 2 then e.appFn!.appArg! == e.appArg!
+        else if e.isAppOfArity ``And 2 then
+          isTrivialProp e.appFn!.appArg! && isTrivialProp e.appArg!
         else false
     let mut crAxioms : NameSet := {}
     for n in added do
@@ -1984,8 +2154,16 @@ run_cmd do
       throwError "cross-root self-test: Lean.ofReduceBool was not detected"
     let trivEq := mkEq natTy (mkNatLit 1) (mkNatLit 1)
     let forallEq := Expr.forallE `x natTy (mkEq natTy (.bvar 0) (.bvar 0)) .default
+    let eq12 := mkEq natTy (mkNatLit 1) (mkNatLit 2)
+    let andTriv := mkApp2 (mkConst ``And) (mkConst ``True) trivEq
+    let andMixed := mkApp2 (mkConst ``And) (mkConst ``True) eq12
+    let implSelf := Expr.forallE `h eq12 eq12 .default
+    let heqSelf := mkApp4 (mkConst ``HEq [1]) natTy (mkNatLit 1) natTy (mkNatLit 1)
+    let heq12 := mkApp4 (mkConst ``HEq [1]) natTy (mkNatLit 1) natTy (mkNatLit 2)
     unless isTrivialProp (mkConst ``True) && isTrivialProp trivEq &&
-        isTrivialProp forallEq && !isTrivialProp (mkEq natTy (mkNatLit 1) (mkNatLit 2)) do
+        isTrivialProp forallEq && !isTrivialProp eq12 &&
+        isTrivialProp andTriv && !isTrivialProp andMixed &&
+        isTrivialProp implSelf && isTrivialProp heqSelf && !isTrivialProp heq12 do
       throwError "cross-root self-test: trivial theorem detector failed"
 
     -- 7. Transitive & per-cell 3-engine reachability + anti-contamination audit
@@ -2203,20 +2381,20 @@ run_cmd do
     unless hasMiriPrefix (reachFrom (lmNs ++ `lmS1Observe)) do
       throwError "anti-Miri self-test failed: lmS1Observe not caught"
 
-    return (added.size, bundleCount, eqLockCount, sharedTopLevel,
+    return (added.size, bundleCount, eqLockCount, sharedTopLevel, sharedAux,
       rejected, twins, reachChecked, crAxioms.toArray)
 
   let ctx : Core.Context :=
     { fileName := "<s1-extra-intrinsics-cross-root>", fileMap := default,
       options := opts, maxHeartbeats := 0 }
-  let ((addedCount, bundleCount, eqLockCount, sharedCount,
+  let ((addedCount, bundleCount, eqLockCount, sharedCount, sharedAuxCount,
         rejectedCount, twinCount, reachCount, crAxioms), _) ←
     liftCoreM <| act.toIO ctx { env := baseEnv }
-  unless addedCount ≥ 260 && bundleCount = 5 && eqLockCount = 152 &&
-      sharedCount = 157 && rejectedCount ≥ 95 &&
+  unless addedCount ≥ 283 && bundleCount = 5 && eqLockCount = 152 &&
+      sharedCount = 157 && rejectedCount ≥ 119 &&
       twinCount = rejectedCount && reachCount ≥ 280 do
     throwError "cross-root: unexpected counts (added={addedCount}, bundles={bundleCount}, eqLocks={eqLockCount}, shared={sharedCount}, rejected={rejectedCount}, twins={twinCount}, reach={reachCount})"
-  logInfo m!"s1 cross-root kernel bridge: added {addedCount} declarations ({bundleCount} bundles; {eqLockCount} Eq.refl + 3 bijection + 2 universal runner + 1 s1Combine + 1 universal s1RetKindOf locks covering {sharedCount}/157 shared MR/LM declarations), kernel-rejected {rejectedCount} forged controls ({twinCount}/{rejectedCount} honest twins accepted), {reachCount} reachability edges across Trusted+MiniRust+Miri, axioms {crAxioms}"
+  logInfo m!"s1 cross-root kernel bridge: added {addedCount} declarations ({bundleCount} bundles; {eqLockCount} Eq.refl + 3 bijection + 2 universal runner + 1 s1Combine + 1 universal s1RetKindOf locks covering {sharedCount}/157 shared MR/LM declarations + {sharedAuxCount} shared auxiliaries rooted in locks), kernel-rejected {rejectedCount} forged controls ({twinCount}/{rejectedCount} honest twins accepted), {reachCount} reachability edges across Trusted+MiniRust+Miri, axioms {crAxioms}"
 
 /-! ## §3. Constructive Purity, Axiom Audit, and Auditor Self-Tests -/
 
@@ -2266,25 +2444,36 @@ run_cmd do
   let some modIdx := env.getModuleIdx? bNs
     | throwError "constructive audit failure: module {bNs} not found"
   let modData := env.header.moduleData[modIdx.toNat]!
+  -- NO namespace filter: private auxiliaries (`_private.<DualSpec>.0.…` matchers,
+  -- splitters, equation lemmas) and any declaration outside `bNs` are audited too.
   let mut exhaustiveChoiceFree : Nat := 0
+  let mut privateAux : Nat := 0
   for c in modData.constNames do
-    if bNs.isPrefixOf c then
-      let axs ← liftCoreM <| Lean.collectAxioms c
-      unless isChoiceFree axs do
-        throwError "exhaustive constructive audit failure: {c} uses non-constructive axiom ({axs})"
-      exhaustiveChoiceFree := exhaustiveChoiceFree + 1
-  unless exhaustiveChoiceFree ≥ 300 do
-    throwError "exhaustive constructive audit vacuous: only {exhaustiveChoiceFree} decls checked"
+    let axs ← liftCoreM <| Lean.collectAxioms c
+    unless isChoiceFree axs do
+      throwError "exhaustive constructive audit failure: {c} uses non-constructive axiom ({axs})"
+    exhaustiveChoiceFree := exhaustiveChoiceFree + 1
+    unless bNs.isPrefixOf c do privateAux := privateAux + 1
+  unless exhaustiveChoiceFree = modData.constNames.size && exhaustiveChoiceFree ≥ 370 &&
+      privateAux ≥ 1 do
+    throwError "exhaustive constructive audit vacuous: only {exhaustiveChoiceFree} decls checked ({privateAux} outside {bNs})"
   -- Negative self-tests: constructive check rejects `Classical.choice`;
   -- standard-axiom check rejects `sorryAx` and `Lean.ofReduceBool`;
   -- trivial-prop detector rejects `True`, `1 = 1`, `∀ x : Nat, x = x`.
   let rec isTrivialProp : Expr → Bool
-    | .forallE _ _ body _ => isTrivialProp body
+    | .forallE _ dom body _ =>
+      (!body.hasLooseBVars && body == dom) || isTrivialProp body
     | .letE _ _ _ body _ => isTrivialProp body
+    | .mdata _ e => isTrivialProp e
     | e =>
       if e.isConstOf ``True then true
       else if e.isAppOfArity ``Eq 3 then e.appFn!.appArg! == e.appArg!
+      else if e.isAppOfArity ``HEq 4 then
+        e.appFn!.appFn!.appFn!.appArg! == e.appFn!.appArg! &&
+          e.appFn!.appFn!.appArg! == e.appArg!
       else if e.isAppOfArity ``Iff 2 then e.appFn!.appArg! == e.appArg!
+      else if e.isAppOfArity ``And 2 then
+        isTrivialProp e.appFn!.appArg! && isTrivialProp e.appArg!
       else false
   unless !isChoiceFree (← liftCoreM <| Lean.collectAxioms ``Classical.em) do
     throwError "self-test: Classical.choice was not detected"
@@ -2299,8 +2488,15 @@ run_cmd do
   let eq12 := mkApp3 (mkConst ``Eq [1]) natTy (mkNatLit 1) (mkNatLit 2)
   let forallEq := Expr.forallE `x natTy
     (mkApp3 (mkConst ``Eq [1]) natTy (.bvar 0) (.bvar 0)) .default
+  let andTriv := mkApp2 (mkConst ``And) (mkConst ``True) eq11
+  let andMixed := mkApp2 (mkConst ``And) (mkConst ``True) eq12
+  let implSelf := Expr.forallE `h eq12 eq12 .default
+  let heqSelf := mkApp4 (mkConst ``HEq [1]) natTy (mkNatLit 1) natTy (mkNatLit 1)
+  let heq12 := mkApp4 (mkConst ``HEq [1]) natTy (mkNatLit 1) natTy (mkNatLit 2)
   unless isTrivialProp (mkConst ``True) && isTrivialProp eq11 &&
-      isTrivialProp forallEq && !isTrivialProp eq12 do
+      isTrivialProp forallEq && !isTrivialProp eq12 &&
+      isTrivialProp andTriv && !isTrivialProp andMixed &&
+      isTrivialProp implSelf && isTrivialProp heqSelf && !isTrivialProp heq12 do
     throwError "self-test: trivial theorem detector failed in §3"
   -- Standard-3-axiom + zero sorryAx/ofReduceBool + non-triviality audit across
   -- EVERY declaration in `Anneal.Mir.Stage1ExtraIntrinsicsCorrespondenceTests`.
@@ -2318,8 +2514,8 @@ run_cmd do
       unless a == ``propext || a == ``Quot.sound || a == ``Classical.choice do
         throwError "test audit failure: {c} uses non-standard axiom {a}"
     if tNs.isPrefixOf c then checked := checked + 1
-  unless checked ≥ 10 && thmChecked ≥ 10 do
+  unless checked ≥ 160 && thmChecked ≥ 16 do
     throwError "test audit vacuous: only {checked} test decls ({thmChecked} theorems)"
-  logInfo m!"s1 constructive audit: {exhaustiveChoiceFree} DualSpec decls ({constructiveDecls.length} spotlighted) 100% in [propext, Quot.sound]; {checked} test decls ({thmChecked} theorems) non-trivial & standard-axiom clean"
+  logInfo m!"s1 constructive audit: {exhaustiveChoiceFree} DualSpec decls (ALL module constants, incl. {privateAux} private auxiliaries; {constructiveDecls.length} spotlighted) 100% in [propext, Quot.sound]; {checked} test decls ({thmChecked} theorems) non-trivial & standard-axiom clean"
 
 end Anneal.Mir.Stage1ExtraIntrinsicsCorrespondenceTests
