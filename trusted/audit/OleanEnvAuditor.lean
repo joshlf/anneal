@@ -763,6 +763,17 @@ public structure BinModuleMeta where
   exposes its final part to `getModuleEntries`, while consumers of its public
   part see that part's aliases. -/
   rawAliasEntries : Array (Name × Name) := #[]
+  /-- Raw binary `Lean.Meta.defaultInstanceExtension`
+  `(className, instanceName)` entries across every `.olean*`/`.ir*` part. -/
+  rawDefaultInstanceEntries : Array (Name × Name) := #[]
+  /-- Raw binary `Lean.Meta.instanceExtension` target constant names
+  (`globalName?` and `val` constant references) across every `.olean*`/`.ir*`
+  part. -/
+  rawInstanceTargets : Array Name := #[]
+  /-- Raw binary `Lean.Meta.simpExtension` target constant names (`origin`,
+  `proof` constant references, `toUnfold`, `toUnfoldThms`) across every
+  `.olean*`/`.ir*` part. -/
+  rawSimpTargets : Array Name := #[]
 
 /-- Total O(N) reachable object walk over one compacted region (`leanprover/lean4#16737`, V-U3, V-M2).
 Validates every reachable object (including `ModuleData.entries`): `m_rc == 0`, strict tag set
@@ -1769,14 +1780,102 @@ def binValidateConstantInfo (visParts : Array OleanLayer) (ciPtr : Nat)
       binCheckLevelParamsScoped nm lpSet usedRhs
     return nm
 
-/-- Per-part typed validation of `ModuleData` over `visParts` (`parents.push curLayer`), returning
-`(constNames, extraConstNames, hasExportedAxiomsExt, exportedAxiomsMap, rawExportAttrPairs, deferredViolations)`. -/
+/-- Per-part decoded metadata returned by `binValidateModuleDataPart`. -/
+structure BinPartMeta where
+  constNames : Array Name := #[]
+  extraNames : Array Name := #[]
+  hasAxExt : Bool := false
+  axMap : Std.HashMap Name (Array Name) := {}
+  rawExports : Array (Name × Name) := #[]
+  deferred : Array Violation := #[]
+  rawMeta : Array Name := #[]
+  nonEmptyExts : Array (Name × Nat) := #[]
+  rawAliases : Array (Name × Name) := #[]
+  rawDefaultInstances : Array (Name × Name) := #[]
+  rawInstanceTargets : Array Name := #[]
+  rawSimpTargets : Array Name := #[]
+
+/-- Collect all `Expr.const` and `Expr.proj` struct names reachable from a
+compacted-region `Expr` pointer without checking `Expr.m_data` (preserving
+deferred `forgedExprMData` classification on extension payloads). -/
+def binCollectExprConsts (visParts : Array OleanLayer) (rootPtr : Nat) :
+    BinM (Array Name) := do
+  let mut seenPtrs : Std.HashSet Nat := {}
+  let mut seenNames : NameSet := {}
+  let mut out : Array Name := #[]
+  let mut stack : Array Nat := #[rootPtr]
+  let mut done := false
+  for _ in [0:200000] do
+    if stack.isEmpty then done := true; break
+    binConsumeFuel
+    let ptr := stack.back!
+    stack := stack.pop
+    if seenPtrs.contains ptr then continue
+    seenPtrs := seenPtrs.insert ptr
+    let (b, _, o) ← MonadExcept.ofExcept (binResolvePtr visParts ptr)
+    let (rc, cs, oth, tag) := binReadObjHdr b o
+    unless rc == 0 do
+      throw ("malformedOleanRegion", s!"non-zero rc on extension Expr at offset {o}")
+    if tag == 4 then
+      unless oth == 2 && cs == 32 && o + 32 <= b.size do
+        throw ("malformedOleanRegion", s!"invalid extension Expr.const at offset {o}")
+      let (dn, _) ← binValidateName visParts (binFld b o 0)
+      unless seenNames.contains dn do
+        seenNames := seenNames.insert dn
+        out := out.push dn
+    else if tag == 5 then
+      unless oth == 2 && cs == 32 && o + 32 <= b.size do
+        throw ("malformedOleanRegion", s!"invalid extension Expr.app at offset {o}")
+      stack := stack.push (binFld b o 0)
+      stack := stack.push (binFld b o 1)
+    else if tag == 6 || tag == 7 then
+      unless oth == 3 && cs >= 41 && o + cs <= b.size do
+        throw ("malformedOleanRegion", s!"invalid extension Expr.lam/forallE at offset {o}")
+      stack := stack.push (binFld b o 1)
+      stack := stack.push (binFld b o 2)
+    else if tag == 8 then
+      unless oth == 4 && cs >= 49 && o + cs <= b.size do
+        throw ("malformedOleanRegion", s!"invalid extension Expr.letE at offset {o}")
+      stack := stack.push (binFld b o 1)
+      stack := stack.push (binFld b o 2)
+      stack := stack.push (binFld b o 3)
+    else if tag == 10 then
+      unless oth == 2 && cs == 32 && o + 32 <= b.size do
+        throw ("malformedOleanRegion", s!"invalid extension Expr.mdata at offset {o}")
+      stack := stack.push (binFld b o 1)
+    else if tag == 11 then
+      unless oth == 3 && cs == 40 && o + 40 <= b.size do
+        throw ("malformedOleanRegion", s!"invalid extension Expr.proj at offset {o}")
+      let (sn, _) ← binValidateName visParts (binFld b o 0)
+      unless seenNames.contains sn do
+        seenNames := seenNames.insert sn
+        out := out.push sn
+      stack := stack.push (binFld b o 2)
+    else unless tag <= 3 || tag == 9 do
+      throw ("malformedOleanRegion", s!"invalid extension Expr tag={tag} at offset {o}")
+  unless done do
+    throw ("auditFuelExhausted", "extension Expr constant walk exhausted fuel")
+  return out
+
+/-- Unwrap `Lean.ScopedEnvExtension.Entry α` (`.global a` or `.scoped ns a`),
+validating the namespace name on `.scoped`. -/
+def binUnwrapScopedEntry (visParts : Array OleanLayer) (itemPtr : Nat) : BinM Nat := do
+  let (ib, _, io) ← MonadExcept.ofExcept (binResolvePtr visParts itemPtr)
+  let (irc, ics, ioth, itag) := binReadObjHdr ib io
+  if irc == 0 && itag == 0 && ioth == 1 && ics == 16 && io + 16 <= ib.size then
+    return binFld ib io 0
+  else if irc == 0 && itag == 1 && ioth == 2 && ics == 24 && io + 24 <= ib.size then
+    let _ ← binValidateName visParts (binFld ib io 0)
+    return binFld ib io 1
+  else
+    throw ("malformedOleanRegion", s!"malformed ScopedEnvExtension.Entry at offset {io}")
+
+/-- Per-part typed validation of `ModuleData` over `visParts`
+(`parents.push curLayer`). -/
 def binValidateModuleDataPart (modName : Name) (visParts : Array OleanLayer) (cur : OleanLayer)
-    (allowCanonicalQuot : Bool) :
-    BinM (Array Name × Array Name × Bool × Std.HashMap Name (Array Name) × Array (Name × Name) ×
-      Array Violation × Array Name × Array (Name × Nat) × Array (Name × Name)) := do
+    (allowCanonicalQuot : Bool) : BinM BinPartMeta := do
   if cur.isEmptyDelta then
-    return (#[], #[], false, {}, #[], #[], #[], #[], #[])
+    return {}
   let mut deferred : Array Violation := #[]
   let (rb, _, ro) ← MonadExcept.ofExcept (binResolvePtr visParts cur.rootPtr)
   let (rc, cs, oth, tag) := binReadObjHdr rb ro
@@ -1831,6 +1930,9 @@ def binValidateModuleDataPart (modName : Name) (visParts : Array OleanLayer) (cu
   let mut rawMeta : Array Name := #[]
   let mut nonEmptyExts : Array (Name × Nat) := #[]
   let mut rawAliases : Array (Name × Name) := #[]
+  let mut rawDefaultInstances : Array (Name × Name) := #[]
+  let mut rawInstanceTargets : Array Name := #[]
+  let mut rawSimpTargets : Array Name := #[]
   for ep in entPtrs do
     let (pb, _, po) ← MonadExcept.ofExcept (binResolvePtr visParts ep)
     let (prc, pcs, poth, ptag) := binReadObjHdr pb po
@@ -1895,6 +1997,73 @@ def binValidateModuleDataPart (modName : Name) (visParts : Array OleanLayer) (cu
           rawAliases := rawAliases.push (an, tn)
         else
           throw ("malformedOleanRegion", s!"malformed Lean.aliasExtension entry at offset {io}")
+    else if extName == `Lean.Meta.defaultInstanceExtension then
+      for itemPtr in elems do
+        let (ib, _, io) ← MonadExcept.ofExcept (binResolvePtr visParts itemPtr)
+        let (irc, ics, ioth, itag) := binReadObjHdr ib io
+        if irc == 0 && itag == 0 && ioth == 3 && ics == 32 && io + 32 <= ib.size then
+          let (cls, _) ← binValidateName visParts (binFld ib io 0)
+          let (inst, _) ← binValidateName visParts (binFld ib io 1)
+          let _ ← binDecodeNatInfo visParts (binFld ib io 2)
+          rawDefaultInstances := rawDefaultInstances.push (cls, inst)
+        else
+          throw ("malformedOleanRegion",
+            s!"malformed Lean.Meta.defaultInstanceExtension entry at offset {io}")
+    else if extName == `Lean.Meta.instanceExtension then
+      for itemPtr in elems do
+        let entPtr ← binUnwrapScopedEntry visParts itemPtr
+        let (eb, _, eo) ← MonadExcept.ofExcept (binResolvePtr visParts entPtr)
+        let (erc, ecs, eoth, etag) := binReadObjHdr eb eo
+        unless erc == 0 && etag == 0 && eoth == 5 && ecs >= 49 && eo + ecs <= eb.size do
+          throw ("malformedOleanRegion",
+            s!"malformed Lean.Meta.instanceExtension entry at offset {eo}")
+        let valConsts ← binCollectExprConsts visParts (binFld eb eo 1)
+        rawInstanceTargets := rawInstanceTargets ++ valConsts
+        let gnPtr := binFld eb eo 3
+        if gnPtr != 1 then
+          let (gb, _, go) ← MonadExcept.ofExcept (binResolvePtr visParts gnPtr)
+          let (grc, gcs, goth, gtag) := binReadObjHdr gb go
+          unless grc == 0 && gtag == 1 && goth == 1 && gcs == 16 && go + 16 <= gb.size do
+            throw ("malformedOleanRegion",
+              s!"malformed InstanceEntry.globalName? at offset {go}")
+          let (gn, _) ← binValidateName visParts (binFld gb go 0)
+          rawInstanceTargets := rawInstanceTargets.push gn
+    else if extName == `Lean.Meta.simpExtension then
+      for itemPtr in elems do
+        let entPtr ← binUnwrapScopedEntry visParts itemPtr
+        let (eb, _, eo) ← MonadExcept.ofExcept (binResolvePtr visParts entPtr)
+        let (erc, ecs, eoth, etag) := binReadObjHdr eb eo
+        unless erc == 0 do
+          throw ("malformedOleanRegion", s!"non-zero rc on SimpEntry at offset {eo}")
+        if etag == 0 && eoth == 1 && ecs == 16 && eo + 16 <= eb.size then
+          let (tb, _, to) ← MonadExcept.ofExcept (binResolvePtr visParts (binFld eb eo 0))
+          let (trc, tcs, toth, ttag) := binReadObjHdr tb to
+          unless trc == 0 && ttag == 0 && toth == 5 && tcs >= 52 && to + tcs <= tb.size do
+            throw ("malformedOleanRegion", s!"malformed SimpTheorem at offset {to}")
+          let proofConsts ← binCollectExprConsts visParts (binFld tb to 2)
+          rawSimpTargets := rawSimpTargets ++ proofConsts
+          let (ob, _, oo) ← MonadExcept.ofExcept (binResolvePtr visParts (binFld tb to 4))
+          let (orc, ocs, ooth, otag) := binReadObjHdr ob oo
+          unless orc == 0 do
+            throw ("malformedOleanRegion", s!"non-zero rc on SimpTheorem.origin at offset {oo}")
+          if otag == 0 then
+            unless ooth == 1 && ocs >= 18 && oo + ocs <= ob.size do
+              throw ("malformedOleanRegion", s!"malformed Origin.decl at offset {oo}")
+            let (dn, _) ← binValidateName visParts (binFld ob oo 0)
+            rawSimpTargets := rawSimpTargets.push dn
+          else unless otag == 1 || otag == 2 || otag == 3 do
+            throw ("malformedOleanRegion", s!"malformed SimpTheorem.origin tag={otag} at offset {oo}")
+        else if etag == 1 && eoth == 1 && ecs == 16 && eo + 16 <= eb.size then
+          let (dn, _) ← binValidateName visParts (binFld eb eo 0)
+          rawSimpTargets := rawSimpTargets.push dn
+        else if etag == 2 && eoth == 2 && ecs == 24 && eo + 24 <= eb.size then
+          let (dn, _) ← binValidateName visParts (binFld eb eo 0)
+          rawSimpTargets := rawSimpTargets.push dn
+          for tp in ← binDecodeArrayPtrs visParts (binFld eb eo 1) do
+            let (tn, _) ← binValidateName visParts tp
+            rawSimpTargets := rawSimpTargets.push tn
+        else
+          throw ("malformedOleanRegion", s!"malformed Lean.Meta.simpExtension entry at offset {eo}")
     else if extName == `Lean.exportAttr then
       for itemPtr in elems do
         let (ib, _, io) ← MonadExcept.ofExcept (binResolvePtr visParts itemPtr)
@@ -1905,8 +2074,9 @@ def binValidateModuleDataPart (modName : Name) (visParts : Array OleanLayer) (cu
           rawExports := rawExports.push (dn, sym)
         else
           throw ("malformedOleanRegion", s!"malformed Lean.exportAttr entry at offset {io}")
-  return (constNames, extraNames, hasAxExt, axMap, rawExports, deferred, rawMeta, nonEmptyExts,
-    rawAliases)
+  return {
+    constNames, extraNames, hasAxExt, axMap, rawExports, deferred, rawMeta, nonEmptyExts,
+    rawAliases, rawDefaultInstances, rawInstanceTargets, rawSimpTargets }
 
 /-- Pure binary validator for an `.olean*` + `.ir*` chain (public entry point for production
 auditing and direct unit/adversarial testing without `importModules`). -/
@@ -1922,19 +2092,22 @@ public def validateOleanBinaryChain (modName : Name) (oleanBytes irBytes : Array
     let visParts := olLayers.push layer
     match (binValidateModuleDataPart modName visParts layer allowCanonicalQuot).run olDagSt with
     | .error (tag, msg) => throw { tag, decl := modName, module := modName, detail := msg }
-    | .ok ((cns, exs, hasAx, axMap, rawExps, defVs, rawMeta, nonEmptyExts, rawAliases), st') =>
+    | .ok (pm, st') =>
       olDagSt := st'
       if idx == 0 then
-        binMeta := { binMeta with part0ConstNames := cns.foldl (·.insert ·) {} }
+        binMeta := { binMeta with part0ConstNames := pm.constNames.foldl (·.insert ·) {} }
       binMeta := { binMeta with
-        allPartConstNames := cns.foldl (·.insert ·) binMeta.allPartConstNames
-        oleanExtraConstNames := binMeta.oleanExtraConstNames.push exs
-        oleanExportedAxioms := binMeta.oleanExportedAxioms.push (hasAx, axMap)
-        rawExportAttrDecls := binMeta.rawExportAttrDecls ++ rawExps
-        deferredViolations := binMeta.deferredViolations ++ defVs
-        metaTaggedNames := binMeta.metaTaggedNames ++ rawMeta
-        nonEmptyExtKeys := binMeta.nonEmptyExtKeys ++ nonEmptyExts
-        rawAliasEntries := binMeta.rawAliasEntries ++ rawAliases }
+        allPartConstNames := pm.constNames.foldl (·.insert ·) binMeta.allPartConstNames
+        oleanExtraConstNames := binMeta.oleanExtraConstNames.push pm.extraNames
+        oleanExportedAxioms := binMeta.oleanExportedAxioms.push (pm.hasAxExt, pm.axMap)
+        rawExportAttrDecls := binMeta.rawExportAttrDecls ++ pm.rawExports
+        deferredViolations := binMeta.deferredViolations ++ pm.deferred
+        metaTaggedNames := binMeta.metaTaggedNames ++ pm.rawMeta
+        nonEmptyExtKeys := binMeta.nonEmptyExtKeys ++ pm.nonEmptyExts
+        rawAliasEntries := binMeta.rawAliasEntries ++ pm.rawAliases
+        rawDefaultInstanceEntries := binMeta.rawDefaultInstanceEntries ++ pm.rawDefaultInstances
+        rawInstanceTargets := binMeta.rawInstanceTargets ++ pm.rawInstanceTargets
+        rawSimpTargets := binMeta.rawSimpTargets ++ pm.rawSimpTargets }
     olLayers := visParts
   let mut irLayers : Array OleanLayer := #[]
   let mut irDagSt : BinDagState := {}
@@ -1945,20 +2118,23 @@ public def validateOleanBinaryChain (modName : Name) (oleanBytes irBytes : Array
     let visParts := irLayers.push layer
     match (binValidateModuleDataPart modName visParts layer false).run irDagSt with
     | .error (tag, msg) => throw { tag, decl := modName, module := modName, detail := msg }
-    | .ok ((cns, exs, hasAx, axMap, rawExps, defVs, rawMeta, nonEmptyExts, rawAliases), st') =>
+    | .ok (pm, st') =>
       binMeta := { binMeta with
-        metaTaggedNames := binMeta.metaTaggedNames ++ rawMeta
-        nonEmptyExtKeys := binMeta.nonEmptyExtKeys ++ nonEmptyExts
-        rawAliasEntries := binMeta.rawAliasEntries ++ rawAliases }
-      unless cns.isEmpty do
+        metaTaggedNames := binMeta.metaTaggedNames ++ pm.rawMeta
+        nonEmptyExtKeys := binMeta.nonEmptyExtKeys ++ pm.nonEmptyExts
+        rawAliasEntries := binMeta.rawAliasEntries ++ pm.rawAliases
+        rawDefaultInstanceEntries := binMeta.rawDefaultInstanceEntries ++ pm.rawDefaultInstances
+        rawInstanceTargets := binMeta.rawInstanceTargets ++ pm.rawInstanceTargets
+        rawSimpTargets := binMeta.rawSimpTargets ++ pm.rawSimpTargets }
+      unless pm.constNames.isEmpty do
         throw { tag := "forgedIrDecl", decl := modName, module := modName,
-                detail := s!"IR artifact part carries {cns.size} unexpected kernel constant(s)" }
+                detail := s!"IR artifact part carries {pm.constNames.size} unexpected kernel constant(s)" }
       irDagSt := st'
       binMeta := { binMeta with
-        irExtraConstNames := binMeta.irExtraConstNames.push exs
-        irExportedAxioms := binMeta.irExportedAxioms.push (hasAx, axMap)
-        rawExportAttrDecls := binMeta.rawExportAttrDecls ++ rawExps
-        deferredViolations := binMeta.deferredViolations ++ defVs }
+        irExtraConstNames := binMeta.irExtraConstNames.push pm.extraNames
+        irExportedAxioms := binMeta.irExportedAxioms.push (pm.hasAxExt, pm.axMap)
+        rawExportAttrDecls := binMeta.rawExportAttrDecls ++ pm.rawExports
+        deferredViolations := binMeta.deferredViolations ++ pm.deferred }
     irLayers := visParts
   return binMeta
 
@@ -1995,29 +2171,32 @@ def validateOleanParts (m : Name) (oleanParts : Array System.FilePath) (disjoint
         | .error (tag, e) =>
           reportBinaryError m p tag e
           return (parents, binMeta)
-        | .ok ((cns, exs, hasAx, axMap, rawExps, defVs, rawMeta, nonEmptyExts, rawAliases), st') =>
+        | .ok (pm, st') =>
           dagSt := st'
           binMeta := { binMeta with
-            metaTaggedNames := binMeta.metaTaggedNames ++ rawMeta
-            nonEmptyExtKeys := binMeta.nonEmptyExtKeys ++ nonEmptyExts
-            rawAliasEntries := binMeta.rawAliasEntries ++ rawAliases }
+            metaTaggedNames := binMeta.metaTaggedNames ++ pm.rawMeta
+            nonEmptyExtKeys := binMeta.nonEmptyExtKeys ++ pm.nonEmptyExts
+            rawAliasEntries := binMeta.rawAliasEntries ++ pm.rawAliases
+            rawDefaultInstanceEntries := binMeta.rawDefaultInstanceEntries ++ pm.rawDefaultInstances
+            rawInstanceTargets := binMeta.rawInstanceTargets ++ pm.rawInstanceTargets
+            rawSimpTargets := binMeta.rawSimpTargets ++ pm.rawSimpTargets }
           if !isIRGroup then
             if idx == 0 then
-              binMeta := { binMeta with part0ConstNames := cns.foldl (·.insert ·) {} }
+              binMeta := { binMeta with part0ConstNames := pm.constNames.foldl (·.insert ·) {} }
             binMeta := { binMeta with
-              allPartConstNames := cns.foldl (·.insert ·) binMeta.allPartConstNames
-              oleanExtraConstNames := binMeta.oleanExtraConstNames.push exs
-              oleanExportedAxioms := binMeta.oleanExportedAxioms.push (hasAx, axMap)
-              rawExportAttrDecls := binMeta.rawExportAttrDecls ++ rawExps
-              deferredViolations := binMeta.deferredViolations ++ defVs }
+              allPartConstNames := pm.constNames.foldl (·.insert ·) binMeta.allPartConstNames
+              oleanExtraConstNames := binMeta.oleanExtraConstNames.push pm.extraNames
+              oleanExportedAxioms := binMeta.oleanExportedAxioms.push (pm.hasAxExt, pm.axMap)
+              rawExportAttrDecls := binMeta.rawExportAttrDecls ++ pm.rawExports
+              deferredViolations := binMeta.deferredViolations ++ pm.deferred }
           else
-            unless cns.isEmpty do
-              reportBinaryError m p "forgedIrDecl" s!"IR artifact part carries {cns.size} unexpected kernel constant(s)"
+            unless pm.constNames.isEmpty do
+              reportBinaryError m p "forgedIrDecl" s!"IR artifact part carries {pm.constNames.size} unexpected kernel constant(s)"
             binMeta := { binMeta with
-              irExtraConstNames := binMeta.irExtraConstNames.push exs
-              irExportedAxioms := binMeta.irExportedAxioms.push (hasAx, axMap)
-              rawExportAttrDecls := binMeta.rawExportAttrDecls ++ rawExps
-              deferredViolations := binMeta.deferredViolations ++ defVs }
+              irExtraConstNames := binMeta.irExtraConstNames.push pm.extraNames
+              irExportedAxioms := binMeta.irExportedAxioms.push (pm.hasAxExt, pm.axMap)
+              rawExportAttrDecls := binMeta.rawExportAttrDecls ++ pm.rawExports
+              deferredViolations := binMeta.deferredViolations ++ pm.deferred }
       parents := visParts
       modify fun s => { s with oleanFilesValidated := s.oleanFilesValidated + 1 }
   return (parents, binMeta)
@@ -2247,7 +2426,8 @@ def listToolchainModules (libDir : System.FilePath) (roots : Array Name) : IO (A
   let mut result : Array Name := #[]
   let mut pending : List (System.FilePath × Name) := []
   for r in roots do
-    let rs := r.toString (escape := false)
+    let some rs := safeModRelPath? r
+      | fail s!"[unsafeModRelPath] invalid toolchain root {r}"
     let rootOlean := libDir / (rs ++ ".olean")
     if ← entryExistsOnDisk rootOlean then
       let md ← rootOlean.symlinkMetadata
@@ -7499,6 +7679,8 @@ def checkCompiledModuleSurface (L : Loaded) (i : Nat) (m : Name) (data : ModuleD
     (bm? : Option BinModuleMeta) : AuditM Unit := do
   let env := L.env
   for imp in data.imports do
+    unless validModuleName imp.module do
+      report "malformedModuleName" imp.module m s!"direct import {imp.module} is malformed"
     if isForbiddenImport imp.module then
       report "forbiddenImport" imp.module m s!"direct import of {imp.module} is forbidden"
   let mut seenExt : NameSet := {}
@@ -7623,11 +7805,14 @@ def checkCompiledModuleSurface (L : Loaded) (i : Nat) (m : Name) (data : ModuleD
       checkExprRefs v (ci matches .thmInfo _)
     if let .recInfo rv := ci then
       for r in rv.rules do checkExprRefs r.rhs false
-  -- `export` aliases (across `.olean` and `.ir` parts).
+  -- `export` aliases across loaded tables and every binary artifact part.
   let isTrustedMod := m.getRoot == `Trusted
   let binAliases := match bm? with | some bm => bm.rawAliasEntries | none => #[]
+  let mut seenAliases : Std.HashSet (Name × Name) := {}
   for (a, t) in aliasExtension.getModuleEntries env i ++ aliasExtension.getModuleIREntries env i ++
       binAliases do
+    if seenAliases.contains (a, t) then continue
+    seenAliases := seenAliases.insert (a, t)
     if !compiledDeclNameAdmitted m a then
       report "forbiddenExport" a m s!"malformed export alias name {a}"
     let au := stripRootAndPrivate a
@@ -7642,8 +7827,11 @@ def checkCompiledModuleSurface (L : Loaded) (i : Nat) (m : Name) (data : ModuleD
         report "forbiddenExport" a m s!"export alias {a} targets unsafe/partial constant {t}"
       if isForbiddenCompiledTarget t || isForbiddenCompiledTarget a then
         report "forbiddenExport" a m s!"export alias {a} targets forbidden constant {t}"
-  -- `simp` and `instance` attribute targets.
+  -- `simp`, `instance`, and `default_instance` targets across loaded tables
+  -- and every binary artifact part (skipping `kernelNativeEvaluators` already
+  -- reported as `nativeDecideReached`).
   let checkAttrTarget (lbl : String) (t : Name) : AuditM Unit := do
+    if kernelNativeEvaluators.contains t then return
     match env.find? t with
     | none => report "forbiddenAttributeTarget" t m s!"{lbl} entry targets unknown constant {t}"
     | some tci =>
@@ -7651,6 +7839,8 @@ def checkCompiledModuleSurface (L : Loaded) (i : Nat) (m : Name) (data : ModuleD
         report "forbiddenAttributeTarget" t m s!"{lbl} entry targets unsafe/partial constant {t}"
       if isForbiddenCompiledTarget t then
         report "forbiddenAttributeTarget" t m s!"{lbl} entry targets forbidden constant {t}"
+  let mut simpTargets : Array Name := #[]
+  let mut seenSimp : NameSet := {}
   for e in Meta.simpExtension.ext.getModuleEntries env i ++ Meta.simpExtension.ext.getModuleIREntries env i do
     let ent : Meta.SimpEntry := match e with
       | ScopedEnvExtension.Entry.global a => a
@@ -7658,20 +7848,49 @@ def checkCompiledModuleSurface (L : Loaded) (i : Nat) (m : Name) (data : ModuleD
     match ent with
     | .thm thm =>
       match thm.origin with
-      | .decl d .. => checkAttrTarget "simp" d
+      | .decl d .. =>
+        unless seenSimp.contains d do seenSimp := seenSimp.insert d; simpTargets := simpTargets.push d
       | _ => pure ()
-    | .toUnfold d => checkAttrTarget "simp" d
+      for c in thm.proof.getUsedConstants do
+        unless seenSimp.contains c do seenSimp := seenSimp.insert c; simpTargets := simpTargets.push c
+    | .toUnfold d =>
+      unless seenSimp.contains d do seenSimp := seenSimp.insert d; simpTargets := simpTargets.push d
     | .toUnfoldThms d thms =>
-      checkAttrTarget "simp" d
-      for th in thms do checkAttrTarget "simp" th
+      unless seenSimp.contains d do seenSimp := seenSimp.insert d; simpTargets := simpTargets.push d
+      for th in thms do
+        unless seenSimp.contains th do seenSimp := seenSimp.insert th; simpTargets := simpTargets.push th
+  if let some bm := bm? then
+    for t in bm.rawSimpTargets do
+      unless seenSimp.contains t do seenSimp := seenSimp.insert t; simpTargets := simpTargets.push t
+  for t in simpTargets do checkAttrTarget "simp" t
+  let mut instTargets : Array Name := #[]
+  let mut seenInst : NameSet := {}
   for e in Meta.instanceExtension.ext.getModuleEntries env i ++ Meta.instanceExtension.ext.getModuleIREntries env i do
     let ent := match e with | .global a => a | .scoped _ a => a
-    if let some g := ent.globalName? then checkAttrTarget "instance" g
+    if let some g := ent.globalName? then
+      unless seenInst.contains g do seenInst := seenInst.insert g; instTargets := instTargets.push g
+    for c in ent.val.getUsedConstants do
+      unless seenInst.contains c do seenInst := seenInst.insert c; instTargets := instTargets.push c
+  if let some bm := bm? then
+    for t in bm.rawInstanceTargets do
+      unless seenInst.contains t do seenInst := seenInst.insert t; instTargets := instTargets.push t
+  for t in instTargets do checkAttrTarget "instance" t
+  let mut defInstPairs : Array (Name × Name) := #[]
+  let mut seenDefInst : Std.HashSet (Name × Name) := {}
   for d in Meta.defaultInstanceExtension.getModuleEntries env i ++ Meta.defaultInstanceExtension.getModuleIREntries env i do
+    unless seenDefInst.contains (d.className, d.instanceName) do
+      seenDefInst := seenDefInst.insert (d.className, d.instanceName)
+      defInstPairs := defInstPairs.push (d.className, d.instanceName)
+  if let some bm := bm? then
+    for p in bm.rawDefaultInstanceEntries do
+      unless seenDefInst.contains p do
+        seenDefInst := seenDefInst.insert p
+        defInstPairs := defInstPairs.push p
+  for (cls, inst) in defInstPairs do
     -- Entries carrying `_kernel_fresh` are already rejected by the dedicated
     -- `kernelFreshCollision` sweep; audit all other default-instance targets.
-    unless hasKernelFreshComponent d.instanceName || hasKernelFreshComponent d.className do
-      checkAttrTarget "default_instance" d.instanceName
+    unless hasKernelFreshComponent inst || hasKernelFreshComponent cls do
+      checkAttrTarget "default_instance" inst
 
 /-- Exact kernel equality between a replay candidate and the constant the kernel
 stored for it. -/
@@ -7772,12 +7991,40 @@ def auditCore (req : Request) (env : Environment) (libDir : System.FilePath)
           unless nativeRootSet.contains d do
             nativeRootSet := nativeRootSet.insert d
             nativeRoots := nativeRoots.push d
+      for e in Meta.simpExtension.ext.getModuleEntries env i ++ Meta.simpExtension.ext.getModuleIREntries env i do
+        let ent : Meta.SimpEntry := match e with
+          | ScopedEnvExtension.Entry.global a => a
+          | ScopedEnvExtension.Entry.scoped _ a => a
+        match ent with
+        | .thm thm =>
+          if let .error v := validateExprInMemory thm.proof none (some {}) true true 200000 then
+            report v.tag m m s!"Meta.simpExtension proof failed validation: {v.detail}"
+          for d in thm.proof.getUsedConstants do
+            unless nativeRootSet.contains d do
+              nativeRootSet := nativeRootSet.insert d
+              nativeRoots := nativeRoots.push d
+        | _ => pure ()
+      let mut seenDefInstFresh : Std.HashSet (Name × Name) := {}
       for d in Meta.defaultInstanceExtension.getModuleEntries env i ++ Meta.defaultInstanceExtension.getModuleIREntries env i do
+        seenDefInstFresh := seenDefInstFresh.insert (d.className, d.instanceName)
         if hasKernelFreshComponent d.instanceName || hasKernelFreshComponent d.className then
           report "kernelFreshCollision" d.instanceName m "Meta.defaultInstanceExtension carries forbidden _kernel_fresh name"
         unless nativeRootSet.contains d.instanceName do
           nativeRootSet := nativeRootSet.insert d.instanceName
           nativeRoots := nativeRoots.push d.instanceName
+      if let some bm := binMetaMap[m]? then
+        for d in bm.rawInstanceTargets ++ bm.rawSimpTargets do
+          unless nativeRootSet.contains d do
+            nativeRootSet := nativeRootSet.insert d
+            nativeRoots := nativeRoots.push d
+        for (cls, inst) in bm.rawDefaultInstanceEntries do
+          unless seenDefInstFresh.contains (cls, inst) do
+            seenDefInstFresh := seenDefInstFresh.insert (cls, inst)
+            if hasKernelFreshComponent inst || hasKernelFreshComponent cls then
+              report "kernelFreshCollision" inst m "Meta.defaultInstanceExtension carries forbidden _kernel_fresh name"
+          unless nativeRootSet.contains inst do
+            nativeRootSet := nativeRootSet.insert inst
+            nativeRoots := nativeRoots.push inst
   let (nativeReach, _) := reachesNativeEvaluator env nativeRoots {} (envConstantCount env + 64)
   if nativeReach then
     report "nativeDecideReached" ``Lean.reduceBool ((origin? env ``Lean.reduceBool).getD .anonymous)

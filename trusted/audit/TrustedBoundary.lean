@@ -1550,6 +1550,8 @@ def checkCompiledModule (env : Environment) (i : Nat) (m : Name) (data : ModuleD
       fail s!"[malformedOleanTable] intra-module duplicate constant {cn} in {m}"
     seenLocal := seenLocal.insert cn
   for imp in data.imports do
+    unless validModuleName imp.module do
+      fail s!"[malformedModuleName] {m} directly imports malformed module {imp.module}"
     if isForbiddenImport imp.module then
       fail s!"[forbiddenImport] {m} directly imports forbidden module {imp.module}"
   let mut validatedAutos : NameSet := {}
@@ -1619,6 +1621,7 @@ def checkCompiledModule (env : Environment) (i : Nat) (m : Name) (data : ModuleD
       match thm.origin with
       | .decl d .. => checkTarget "simp" d
       | _ => pure ()
+      for c in thm.proof.getUsedConstants do checkTarget "simp" c
     | .toUnfold d => checkTarget "simp" d
     | .toUnfoldThms d thms =>
       checkTarget "simp" d
@@ -1628,6 +1631,7 @@ def checkCompiledModule (env : Environment) (i : Nat) (m : Name) (data : ModuleD
       | ScopedEnvExtension.Entry.global a => a
       | ScopedEnvExtension.Entry.scoped _ a => a
     if let some g := ent.globalName? then checkTarget "instance" g
+    for c in ent.val.getUsedConstants do checkTarget "instance" c
   for d in Meta.defaultInstanceExtension.getModuleEntries env i ++ Meta.defaultInstanceExtension.getModuleIREntries env i do
     checkTarget "default_instance" d.instanceName
 
@@ -1769,7 +1773,9 @@ def downstreamAudit (j : Json) (env : Environment) : IO Json := do
     if trusted.contains m.module || allDownstream.contains m.module then
       let mut testModRoots : List (Name × Name) := []
       let allowedSiblings : Name → Bool :=
-        if allDownstream.contains m.module then allDownstream.contains else fun _ => false
+        if strictDownstream.contains m.module then strictDownstream.contains
+        else if testModules.contains m.module then allDownstream.contains
+        else fun _ => false
       for ci in data.constants do
         checkInventoryOrigin env m.module allowedSiblings ci
         if !(← isCodegenUnsafeRec env m.module ci) then
@@ -2174,6 +2180,9 @@ def run (j : Json) : IO Json := do
   if mode == "setup" then
     let moduleName ← parseModuleName (← field (α := String) j "module") "setup module"
     let imports ← field (α := Array Import) j "imports"
+    for imp in imports do
+      unless validModuleName imp.module do
+        fail s!"[malformedModuleName] malformed setup import {imp.module}"
     let setup : ModuleSetup := {
       name := moduleName, imports? := some imports, importArts := (← artifacts j)}
     return toJson setup
