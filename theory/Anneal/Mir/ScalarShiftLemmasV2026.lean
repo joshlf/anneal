@@ -2600,7 +2600,8 @@ theorem evalScalarBinOp_shrUnchecked_ub_of_ge {szL szR a b : Nat} (isSigned : Bo
   dsimp only
   rw [Nat.ble_eq_true_of_le hGe]
 
-/-! ### Signed Overflow Converses, Unchecked-Arithmetic UB, `*WithOverflow`, `signExtendBits`, & Signed Comparisons -/
+/-! ### Signed Overflow Converses, Unchecked-Arithmetic UB, `*WithOverflow`,
+`signExtendBits`, & Signed Comparisons -/
 
 private theorem sub_le_half_of_ge_half {sz c : Nat} (hsz : sz ≠ 0)
     (hGe : signedHalfModulus sz ≤ c) (hLt : c < scalarModulus sz) :
@@ -2732,7 +2733,8 @@ theorem signedOverflowAdd_eq_true_of_not_inSignedRange {sz a b : Nat} (hsz : sz 
         signedHalfModulus sz) at hOut
       have hPosA : 0 < scalarModulus sz - ca := Nat.sub_pos_of_lt hcaLt
       have hPosB : 0 < scalarModulus sz - cb := Nat.sub_pos_of_lt hcbLt
-      have hSumNegGt : signedHalfModulus sz < (scalarModulus sz - ca) + (scalarModulus sz - cb) := by
+      have hSumNegGt :
+          signedHalfModulus sz < (scalarModulus sz - ca) + (scalarModulus sz - cb) := by
         have h1 : (scalarModulus sz - ca - 1) + 1 = scalarModulus sz - ca :=
           nat_sub_add_cancel hPosA
         have h2 : (scalarModulus sz - cb - 1) + 1 = scalarModulus sz - cb :=

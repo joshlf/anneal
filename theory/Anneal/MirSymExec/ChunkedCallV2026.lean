@@ -38,8 +38,11 @@ Design (zero shadow semantics):
    stepper (`symProgStep`) consults exactly the same trusted functions on the
    same env-independent data as `stepMirFn` (`get?` on `basicBlocks`,
    `lookupCallee`, `classifyRustIntrinsic?`, `resolveIntrinsicIsSigned`,
-   `extractCalleeDefPath?`, `evalConstValue`, `operandTy`, `placeTyResolved`),
-   and only scalar *bits* remain symbolic. Anything outside the supported
+   `extractCalleeDefPath?`, `evalConstValue`, `operandTy`, `placeTyResolved`,
+   `placeTouchesUnion`) or on a mirror proved equal to it whose `whnf` does not
+   nest once per list element (`symGet?`, `symSet?`, `symOperandTy`,
+   `symPlaceTouchesUnion`, `symResolveIntrinsicIsSigned`, ...), and only scalar
+   *bits* remain symbolic. Anything outside the supported
    fragment fails closed (`SymStepRes.stuck`).
 3. **Multi-frame state mirrors `MachineState`.** `SymProg` carries the active
    `SymFrame`, the `SymSaved` caller stack (concretized to trusted
@@ -1208,6 +1211,85 @@ theorem symPlaceTyResolved_eq (localDecls : List LocalDecl) (layouts : LayoutTab
   rw [symGet?_eq]
   rfl
 
+/-- `placeTouchesUnion` backed by `symGet?` (`symPlaceTouchesUnion_eq`), so a
+field projection of a local with a large index is checked in one `whnf`. -/
+def symPlaceTouchesUnion (localDecls : List LocalDecl) (layouts : LayoutTable) (p : Place) :
+    Bool :=
+  match p.projection with
+  | .nil => false
+  | .deref :: _ => false
+  | projHead :: projTail =>
+    match localDecls with
+    | .nil => false
+    | _ :: _ =>
+      match layouts.entries with
+      | .nil => false
+      | _ :: _ =>
+        match symGet? localDecls p.local_ with
+        | .some decl => tyProjTouchesUnion localDecls layouts decl.ty (projHead :: projTail)
+        | .none => false
+
+theorem symPlaceTouchesUnion_eq (localDecls : List LocalDecl) (layouts : LayoutTable)
+    (p : Place) :
+    symPlaceTouchesUnion localDecls layouts p = placeTouchesUnion localDecls layouts p := by
+  unfold symPlaceTouchesUnion placeTouchesUnion
+  simp only [symGet?_eq]
+  rfl
+
+/-- `resolveIntrinsicIsSigned` backed by `symOperandTy`
+(`symResolveIntrinsicIsSigned_eq`), so an intrinsic call without type arguments
+on a local with a large index resolves in one `whnf`. -/
+def symResolveIntrinsicIsSigned (target : ResolvedCallTarget)
+    (bodyLocalDecls : List LocalDecl) (bodyLayouts : LayoutTable) (argOps : List Operand)
+    (allowChar : Bool := false) (sameRhsTy : Bool := true) : Option Bool :=
+  match target.typeArgs with
+  | firstTy :: _ => intrinsicIntSignedness? allowChar firstTy
+  | .nil =>
+    match argOps with
+    | lhsOp :: restOps =>
+      match symOperandTy bodyLocalDecls bodyLayouts lhsOp with
+      | .some ty => intrinsicIntSignedness? allowChar ty.kind
+      | .none =>
+        match sameRhsTy, restOps with
+        | true, rhsOp :: _ =>
+          match symOperandTy bodyLocalDecls bodyLayouts rhsOp with
+          | .some ty => intrinsicIntSignedness? allowChar ty.kind
+          | .none => .none
+        | _, _ => .none
+    | .nil => .none
+
+theorem symResolveIntrinsicIsSigned_eq (target : ResolvedCallTarget)
+    (bodyLocalDecls : List LocalDecl) (bodyLayouts : LayoutTable) (argOps : List Operand)
+    (allowChar sameRhsTy : Bool) :
+    symResolveIntrinsicIsSigned target bodyLocalDecls bodyLayouts argOps allowChar sameRhsTy =
+      resolveIntrinsicIsSigned target bodyLocalDecls bodyLayouts argOps allowChar sameRhsTy := by
+  unfold symResolveIntrinsicIsSigned resolveIntrinsicIsSigned
+  simp only [symOperandTy_eq]
+  rfl
+
+/-- `resolveIntrinsicShiftSigned` backed by `symOperandTy`
+(`symResolveIntrinsicShiftSigned_eq`). -/
+def symResolveIntrinsicShiftSigned (target : ResolvedCallTarget)
+    (bodyLocalDecls : List LocalDecl) (bodyLayouts : LayoutTable) (argOps : List Operand) :
+    Option Bool :=
+  match target.typeArgs with
+  | _ :: shiftTy :: _ => intrinsicIntSignedness? false shiftTy
+  | _ =>
+    match argOps with
+    | _ :: rhsOp :: _ =>
+      match symOperandTy bodyLocalDecls bodyLayouts rhsOp with
+      | .some ty => intrinsicIntSignedness? false ty.kind
+      | .none => .none
+    | _ => .none
+
+theorem symResolveIntrinsicShiftSigned_eq (target : ResolvedCallTarget)
+    (bodyLocalDecls : List LocalDecl) (bodyLayouts : LayoutTable) (argOps : List Operand) :
+    symResolveIntrinsicShiftSigned target bodyLocalDecls bodyLayouts argOps =
+      resolveIntrinsicShiftSigned target bodyLocalDecls bodyLayouts argOps := by
+  unfold symResolveIntrinsicShiftSigned resolveIntrinsicShiftSigned
+  simp only [symOperandTy_eq]
+  rfl
+
 /-- Step function of `symInitLocalsAux`. -/
 def symInitLocalsStep (_ : LocalDecl) (ih : Nat → List SymVal → List SymSlot)
     (n : Nat) (args : List SymVal) : List SymSlot :=
@@ -1263,7 +1345,7 @@ def symOperand (globals : List CapturedAllocation) (layouts : LayoutTable)
         | true => none
       | _ => none
     | [.field idx _] =>
-      match placeTouchesUnion decls layouts p with
+      match symPlaceTouchesUnion decls layouts p with
       | true => none
       | false =>
         match symGet? locals p.local_ with
@@ -1286,7 +1368,7 @@ def symOperand (globals : List CapturedAllocation) (layouts : LayoutTable)
         | true => none
       | _ => none
     | [.field idx _] =>
-      match placeTouchesUnion decls layouts p with
+      match symPlaceTouchesUnion decls layouts p with
       | true => none
       | false =>
         match symGet? locals p.local_ with
@@ -1633,49 +1715,49 @@ def symIntrinsic (kind : RustIntrinsicKind) (target : ResolvedCallTarget)
     | .wrappingSub => symBin args (.wrappingOp .sub) (fun x y => [.widthsMatch x y])
     | .wrappingMul => symBin args (.wrappingOp .mul) (fun x y => [.widthsMatch x y])
     | .saturatingAdd =>
-      match resolveIntrinsicIsSigned target decls layouts argOps with
+      match symResolveIntrinsicIsSigned target decls layouts argOps with
       | some s => forceBoolHead s fun s' =>
         symBin args (.saturatingOp .add s') (fun x y => [.widthsMatch x y])
       | none => none
     | .saturatingSub =>
-      match resolveIntrinsicIsSigned target decls layouts argOps with
+      match symResolveIntrinsicIsSigned target decls layouts argOps with
       | some s => forceBoolHead s fun s' =>
         symBin args (.saturatingOp .sub s') (fun x y => [.widthsMatch x y])
       | none => none
     | .uncheckedAdd =>
-      match resolveIntrinsicIsSigned target decls layouts argOps with
+      match symResolveIntrinsicIsSigned target decls layouts argOps with
       | some s => forceBoolHead s fun s' =>
         symBin args (.uncheckedOp .add s' false) (fun x y => [.noOverflowAdd s' x y])
       | none => none
     | .uncheckedSub =>
-      match resolveIntrinsicIsSigned target decls layouts argOps with
+      match symResolveIntrinsicIsSigned target decls layouts argOps with
       | some s => forceBoolHead s fun s' =>
         symBin args (.uncheckedOp .sub s' false) (fun x y => [.noOverflowSub s' x y])
       | none => none
     | .uncheckedMul =>
-      match resolveIntrinsicIsSigned target decls layouts argOps with
+      match symResolveIntrinsicIsSigned target decls layouts argOps with
       | some s => forceBoolHead s fun s' =>
         symBin args (.uncheckedOp .mul s' false) (fun x y => [.noOverflowMul s' x y])
       | none => none
     | .uncheckedDiv =>
-      match resolveIntrinsicIsSigned target decls layouts argOps with
+      match symResolveIntrinsicIsSigned target decls layouts argOps with
       | some s => forceBoolHead s fun s' =>
         symBin args (.uncheckedOp .div s' false) (fun x y => [.divSafe s' x y])
       | none => none
     | .uncheckedRem =>
-      match resolveIntrinsicIsSigned target decls layouts argOps with
+      match symResolveIntrinsicIsSigned target decls layouts argOps with
       | some s => forceBoolHead s fun s' =>
         symBin args (.uncheckedOp .rem s' false) (fun x y => [.remSafe s' x y])
       | none => none
     | .uncheckedShl =>
-      match resolveIntrinsicShiftSigned target decls layouts argOps with
+      match symResolveIntrinsicShiftSigned target decls layouts argOps with
       | some rs => forceBoolHead rs fun rs' =>
         symBin args (.uncheckedOp .shl false rs') (fun x y => [.shiftInBounds rs' x y])
       | none => none
     | .uncheckedShr =>
       match
-        resolveIntrinsicIsSigned target decls layouts argOps (sameRhsTy := false),
-        resolveIntrinsicShiftSigned target decls layouts argOps
+        symResolveIntrinsicIsSigned target decls layouts argOps (sameRhsTy := false),
+        symResolveIntrinsicShiftSigned target decls layouts argOps
       with
       | some ls, some rs => forceBoolHead ls fun ls' => forceBoolHead rs fun rs' =>
         symBin args (.uncheckedOp .shr ls' rs') (fun x y => [.shiftInBounds rs' x y])
@@ -2436,7 +2518,8 @@ theorem symValsAsScalars?_sound (env : SymEnv) :
     rw [symValsAsScalars?_eq_foldr] at h
     change (match v.asScalar?,
         rest.foldr
-          (fun v ih => match v.asScalar?, ih with | some s, some ss => some (s :: ss) | _, _ => none)
+          (fun v ih =>
+            match v.asScalar?, ih with | some s, some ss => some (s :: ss) | _, _ => none)
           (some []) with
       | some s, some ss => some (s :: ss)
       | _, _ => none) = some fs at h
@@ -2590,7 +2673,7 @@ theorem symOperand_sound {globals : List CapturedAllocation} {layouts : LayoutTa
         cases rest with
         | cons _ _ => nomatch h
         | nil =>
-          simp only [symOperand] at h
+          simp only [symOperand, symPlaceTouchesUnion_eq] at h
           cases hu : placeTouchesUnion decls layouts { local_ := loc, projection := [.field idx fty] } with
           | true => rw [hu] at h; nomatch h
           | false =>
@@ -2683,7 +2766,7 @@ theorem symOperand_sound {globals : List CapturedAllocation} {layouts : LayoutTa
         cases rest with
         | cons _ _ => nomatch h
         | nil =>
-          simp only [symOperand] at h
+          simp only [symOperand, symPlaceTouchesUnion_eq] at h
           cases hu : placeTouchesUnion decls layouts { local_ := loc, projection := [.field idx fty] } with
           | true => rw [hu] at h; nomatch h
           | false =>
@@ -4306,7 +4389,7 @@ theorem symIntrinsic_sound {kind : RustIntrinsicKind} {target : ResolvedCallTarg
     rw [SymScalar.eval_wrappingOp]
     exact writeIntrinsicScalarResult_some s locals' dst bb (symWrapEval_isSome .mul hc.1)
   | saturatingAdd =>
-    simp only [symIntrinsic] at h
+    simp only [symIntrinsic, symResolveIntrinsicIsSigned_eq] at h
     cases hs : resolveIntrinsicIsSigned target decls layouts argOps with
     | none => rw [hs] at h; nomatch h
     | some sg =>
@@ -4318,7 +4401,7 @@ theorem symIntrinsic_sound {kind : RustIntrinsicKind} {target : ResolvedCallTarg
       rw [SymScalar.eval_saturatingOp]
       exact writeIntrinsicScalarResult_some s locals' dst bb (symSatEval_isSome .add sg hc.1)
   | saturatingSub =>
-    simp only [symIntrinsic] at h
+    simp only [symIntrinsic, symResolveIntrinsicIsSigned_eq] at h
     cases hs : resolveIntrinsicIsSigned target decls layouts argOps with
     | none => rw [hs] at h; nomatch h
     | some sg =>
@@ -4330,7 +4413,7 @@ theorem symIntrinsic_sound {kind : RustIntrinsicKind} {target : ResolvedCallTarg
       rw [SymScalar.eval_saturatingOp]
       exact writeIntrinsicScalarResult_some s locals' dst bb (symSatEval_isSome .sub sg hc.1)
   | uncheckedAdd =>
-    simp only [symIntrinsic] at h
+    simp only [symIntrinsic, symResolveIntrinsicIsSigned_eq] at h
     cases hs : resolveIntrinsicIsSigned target decls layouts argOps with
     | none => rw [hs] at h; nomatch h
     | some sg =>
@@ -4343,7 +4426,7 @@ theorem symIntrinsic_sound {kind : RustIntrinsicKind} {target : ResolvedCallTarg
       exact writeIntrinsicScalarResult_some s locals' dst bb
         (evalUncheckedAdd_isSome hc.1.1 hc.1.2)
   | uncheckedSub =>
-    simp only [symIntrinsic] at h
+    simp only [symIntrinsic, symResolveIntrinsicIsSigned_eq] at h
     cases hs : resolveIntrinsicIsSigned target decls layouts argOps with
     | none => rw [hs] at h; nomatch h
     | some sg =>
@@ -4356,7 +4439,7 @@ theorem symIntrinsic_sound {kind : RustIntrinsicKind} {target : ResolvedCallTarg
       exact writeIntrinsicScalarResult_some s locals' dst bb
         (evalUncheckedSub_isSome hc.1.1 hc.1.2)
   | uncheckedMul =>
-    simp only [symIntrinsic] at h
+    simp only [symIntrinsic, symResolveIntrinsicIsSigned_eq] at h
     cases hs : resolveIntrinsicIsSigned target decls layouts argOps with
     | none => rw [hs] at h; nomatch h
     | some sg =>
@@ -4369,7 +4452,7 @@ theorem symIntrinsic_sound {kind : RustIntrinsicKind} {target : ResolvedCallTarg
       exact writeIntrinsicScalarResult_some s locals' dst bb
         (evalUncheckedMul_isSome hc.1.1 hc.1.2)
   | uncheckedDiv =>
-    simp only [symIntrinsic] at h
+    simp only [symIntrinsic, symResolveIntrinsicIsSigned_eq] at h
     cases hs : resolveIntrinsicIsSigned target decls layouts argOps with
     | none => rw [hs] at h; nomatch h
     | some sg =>
@@ -4382,7 +4465,7 @@ theorem symIntrinsic_sound {kind : RustIntrinsicKind} {target : ResolvedCallTarg
       exact writeIntrinsicScalarResult_some s locals' dst bb
         (evalUncheckedDiv_isSome hc.1.1 hc.1.2.1 hc.1.2.2)
   | uncheckedRem =>
-    simp only [symIntrinsic] at h
+    simp only [symIntrinsic, symResolveIntrinsicIsSigned_eq] at h
     cases hs : resolveIntrinsicIsSigned target decls layouts argOps with
     | none => rw [hs] at h; nomatch h
     | some sg =>
@@ -4395,7 +4478,7 @@ theorem symIntrinsic_sound {kind : RustIntrinsicKind} {target : ResolvedCallTarg
       exact writeIntrinsicScalarResult_some s locals' dst bb
         (evalUncheckedRem_isSome hc.1.1 hc.1.2.1 hc.1.2.2)
   | uncheckedShl =>
-    simp only [symIntrinsic] at h
+    simp only [symIntrinsic, symResolveIntrinsicShiftSigned_eq] at h
     cases hs : resolveIntrinsicShiftSigned target decls layouts argOps with
     | none => rw [hs] at h; nomatch h
     | some rs =>
@@ -4408,7 +4491,8 @@ theorem symIntrinsic_sound {kind : RustIntrinsicKind} {target : ResolvedCallTarg
       exact writeIntrinsicScalarResult_some s locals' dst bb
         (evalUncheckedShl_isSome hc.1.1 hc.1.2.1 hc.1.2.2.1 hc.1.2.2.2)
   | uncheckedShr =>
-    simp only [symIntrinsic] at h
+    simp only [symIntrinsic, symResolveIntrinsicIsSigned_eq,
+      symResolveIntrinsicShiftSigned_eq] at h
     cases hs : resolveIntrinsicIsSigned target decls layouts argOps (sameRhsTy := false) with
     | none => rw [hs] at h; nomatch h
     | some ls =>
@@ -5500,7 +5584,8 @@ theorem symRunChunksAcc_cons (runStep : Nat → SymProg → SymStepRes) (k : Sym
     (ks : List SymChunk) (p : SymProg) :
     symRunChunksAcc runStep (k :: ks) (fun tl => tl) p =
       (runStep k p).bindRun (symRunChunksAcc runStep ks (fun tl => tl)) := by
-  have hL := symRunChunksAccFuel_eq runStep forceListFuel (k :: ks) (fun tl => tl) [] p (fun _ => rfl)
+  have hL :=
+    symRunChunksAccFuel_eq runStep forceListFuel (k :: ks) (fun tl => tl) [] p (fun _ => rfl)
   change symRunChunksAccFuel runStep forceListFuel (k :: ks) (fun tl => tl) p = _
   rw [hL, SymStepRes.addConds_nil]
   show (runStep k p).bindRun (symRunChunksFallback runStep ks) =
@@ -6237,7 +6322,7 @@ theorem symIntrinsic_ub_of_not_conds {kind : RustIntrinsicKind} {target : Resolv
     rw [symValsEval_two hx hy env]
     exact writeIntrinsicScalarResult_none_of_not (symWrapEval_complete .mul) (hn1 _ rfl)
   | saturatingAdd =>
-    simp only [symIntrinsic] at h
+    simp only [symIntrinsic, symResolveIntrinsicIsSigned_eq] at h
     cases hs : resolveIntrinsicIsSigned target decls layouts argOps with
     | none => rw [hs] at h; nomatch h
     | some sg =>
@@ -6248,7 +6333,7 @@ theorem symIntrinsic_ub_of_not_conds {kind : RustIntrinsicKind} {target : Resolv
       rw [hs]
       exact writeIntrinsicScalarResult_none_of_not (symSatEval_complete .add sg) (hn1 _ rfl)
   | saturatingSub =>
-    simp only [symIntrinsic] at h
+    simp only [symIntrinsic, symResolveIntrinsicIsSigned_eq] at h
     cases hs : resolveIntrinsicIsSigned target decls layouts argOps with
     | none => rw [hs] at h; nomatch h
     | some sg =>
@@ -6259,7 +6344,7 @@ theorem symIntrinsic_ub_of_not_conds {kind : RustIntrinsicKind} {target : Resolv
       rw [hs]
       exact writeIntrinsicScalarResult_none_of_not (symSatEval_complete .sub sg) (hn1 _ rfl)
   | uncheckedAdd =>
-    simp only [symIntrinsic] at h
+    simp only [symIntrinsic, symResolveIntrinsicIsSigned_eq] at h
     cases hs : resolveIntrinsicIsSigned target decls layouts argOps with
     | none => rw [hs] at h; nomatch h
     | some sg =>
@@ -6270,7 +6355,7 @@ theorem symIntrinsic_ub_of_not_conds {kind : RustIntrinsicKind} {target : Resolv
       rw [hs]
       exact writeIntrinsicScalarResult_none_of_not evalUncheckedAdd_complete (hn1 _ rfl)
   | uncheckedSub =>
-    simp only [symIntrinsic] at h
+    simp only [symIntrinsic, symResolveIntrinsicIsSigned_eq] at h
     cases hs : resolveIntrinsicIsSigned target decls layouts argOps with
     | none => rw [hs] at h; nomatch h
     | some sg =>
@@ -6281,7 +6366,7 @@ theorem symIntrinsic_ub_of_not_conds {kind : RustIntrinsicKind} {target : Resolv
       rw [hs]
       exact writeIntrinsicScalarResult_none_of_not evalUncheckedSub_complete (hn1 _ rfl)
   | uncheckedMul =>
-    simp only [symIntrinsic] at h
+    simp only [symIntrinsic, symResolveIntrinsicIsSigned_eq] at h
     cases hs : resolveIntrinsicIsSigned target decls layouts argOps with
     | none => rw [hs] at h; nomatch h
     | some sg =>
@@ -6292,7 +6377,7 @@ theorem symIntrinsic_ub_of_not_conds {kind : RustIntrinsicKind} {target : Resolv
       rw [hs]
       exact writeIntrinsicScalarResult_none_of_not evalUncheckedMul_complete (hn1 _ rfl)
   | uncheckedDiv =>
-    simp only [symIntrinsic] at h
+    simp only [symIntrinsic, symResolveIntrinsicIsSigned_eq] at h
     cases hs : resolveIntrinsicIsSigned target decls layouts argOps with
     | none => rw [hs] at h; nomatch h
     | some sg =>
@@ -6303,7 +6388,7 @@ theorem symIntrinsic_ub_of_not_conds {kind : RustIntrinsicKind} {target : Resolv
       rw [hs]
       exact writeIntrinsicScalarResult_none_of_not evalUncheckedDiv_complete (hn1 _ rfl)
   | uncheckedRem =>
-    simp only [symIntrinsic] at h
+    simp only [symIntrinsic, symResolveIntrinsicIsSigned_eq] at h
     cases hs : resolveIntrinsicIsSigned target decls layouts argOps with
     | none => rw [hs] at h; nomatch h
     | some sg =>
@@ -6314,7 +6399,7 @@ theorem symIntrinsic_ub_of_not_conds {kind : RustIntrinsicKind} {target : Resolv
       rw [hs]
       exact writeIntrinsicScalarResult_none_of_not evalUncheckedRem_complete (hn1 _ rfl)
   | uncheckedShl =>
-    simp only [symIntrinsic] at h
+    simp only [symIntrinsic, symResolveIntrinsicShiftSigned_eq] at h
     cases hs : resolveIntrinsicShiftSigned target decls layouts argOps with
     | none => rw [hs] at h; nomatch h
     | some rs =>
@@ -6325,7 +6410,8 @@ theorem symIntrinsic_ub_of_not_conds {kind : RustIntrinsicKind} {target : Resolv
       rw [hs]
       exact writeIntrinsicScalarResult_none_of_not evalUncheckedShl_complete (hn1 _ rfl)
   | uncheckedShr =>
-    simp only [symIntrinsic] at h
+    simp only [symIntrinsic, symResolveIntrinsicIsSigned_eq,
+      symResolveIntrinsicShiftSigned_eq] at h
     cases hs : resolveIntrinsicIsSigned target decls layouts argOps (sameRhsTy := false) with
     | none => rw [hs] at h; nomatch h
     | some ls =>
@@ -8077,7 +8163,8 @@ theorem symExplore_succ (cfg : SymConfig) (n : Nat) (pc : List SymCond) (p : Sym
     rw [forceDiffAppend_eq cs (fun tl => pc ++ tl) some]
     dsimp only
     exact symExploreAltsAcc_eq
-      (fun acc pre q' hq => (symExploreAcc_congr cfg n q' hq).trans (symExplore_eq_acc cfg n pre q').symm)
+      (fun acc pre q' hq =>
+        (symExploreAcc_congr cfg n q' hq).trans (symExplore_eq_acc cfg n pre q').symm)
       (fun tl => (List.append_assoc pc cs tl).symm) alts
   | stuck => rfl
 
@@ -8580,7 +8667,8 @@ list `acc` (`forceDiffAppend`) and forcing every intermediate and branch state
 (`forceSymProg` / `symExploreAltsAcc`) in the discriminant of a `match`. -/
 def symExploreChunksAccFuel (cfg : SymConfig) (fuel : Nat) :
     List SymChunk → (List SymCond → List SymCond) → SymProg → Option (List SymLeaf) :=
-  @Nat.rec (fun _ => List SymChunk → (List SymCond → List SymCond) → SymProg → Option (List SymLeaf))
+  @Nat.rec
+    (fun _ => List SymChunk → (List SymCond → List SymCond) → SymProg → Option (List SymLeaf))
     (fun ks acc p => symExploreChunksFallback cfg ks (acc []) p)
     (fun _ ih ks acc p =>
       match ks with
@@ -9111,7 +9199,14 @@ stop scaling:
   301 statements, and a 300-way `SwitchInt`, which need every list the engine
   walks to be walked with a recursion depth independent of its length
   (`forceLength`, `symSet?`, `forceFoldr`, `symSwitchAltsAux`,
-  `symExploreAltsLoop`). -/
+  `symExploreAltsLoop`).
+* `symProgRunSteps_wideFrame600_forall_canary`,
+  `symProgRunSteps_longBlock601_forall_canary`,
+  `symProgRunSteps_manyBlocks600_forall_canary`, and
+  `symProgRunSteps_wideProjCall600_forall_canary`: the same past the default
+  `maxRecDepth = 512`, including a field projection and an intrinsic call
+  without type arguments on locals `_598` / `_599` (`symGet?`,
+  `symPlaceTouchesUnion`, `symResolveIntrinsicIsSigned`). -/
 
 private def canaryU8Layout : TypeLayout :=
   { size := { bytes := 1 }
@@ -9810,7 +9905,8 @@ to `bb599` which assigns `_0 = copy _1` and returns. -/
 private def canaryManyBlocks600Body : CapturedMir :=
   canaryU8Body "canary::many_blocks_600" 0
     ({ statements := [], terminator := canaryTerm (.goto 599), isCleanup := false } ::
-      canaryRepeat 598 { statements := [], terminator := canaryTerm .unreachable, isCleanup := false }
+      canaryRepeat 598
+        { statements := [], terminator := canaryTerm .unreachable, isCleanup := false }
         [{ statements :=
              [canaryStmt (.assign (canaryLocalPlace 0) (.use (.copy (canaryLocalPlace 1))))]
            terminator := canaryTerm .return_
@@ -9832,5 +9928,74 @@ theorem symProgRunSteps_manyBlocks600_forall_canary (b : SymScalar) :
     symProgRunSteps canaryManyBlocks600Cfg 3
         (symProgEntry canaryManyBlocks600Cfg [.scalar b]) =
       .ret (.scalar b) (canaryManyBlocks600Fin b) [] := rfl
+
+/-- Layouts `[u8, bool, i32, (u8,)]`: index `3` gives `(u8,)` (laid out like
+`u8`) a resolved layout, so resolving the projection does not search the local
+declarations (`resolveTyWithLocalDecls` does that for layout index `0`). -/
+private def canaryTupLayouts : LayoutTable :=
+  { pointerBits := 64, isLittleEndian := true
+    entries := [canaryU8Layout, canaryBoolLayout, canaryI32Layout, canaryU8Layout] }
+
+/-- `(u8,)` and its field type, both with resolved layout index `3`. -/
+private def canaryTupU8Ty : Ty := { kind := .tuple [.uint .u8], layoutIdx := 3 }
+private def canaryTupFieldTy : Ty := { kind := .uint .u8, layoutIdx := 3 }
+
+/-- 600 locals; `_599 : (u8,)` is built from `b`, read through the field
+projection `_599.0` into `_598`, and `_598` is passed twice to
+`core::intrinsics::unchecked_add` with no type arguments, so the call resolves
+its signedness from the type of `_598`; both are dead again before the return,
+so the final frame has an all-dead tail. -/
+private def canaryWideProjCallBody : CapturedMir :=
+  { defPath := "canary::wide_proj_call"
+    phase := .runtimePostCleanup
+    role := .subject
+    argCount := 1
+    localDecls :=
+      canaryDecl canaryU8Ty "_0" :: canaryDecl canaryU8Ty "b" ::
+        canaryRepeat 597 (canaryDecl canaryU8Ty "t") [canaryDecl canaryTupU8Ty "tup"]
+    basicBlocks :=
+      [ { statements :=
+            [ canaryStmt (.storageLive 599)
+            , canaryStmt (.assign (canaryLocalPlace 599)
+                (.aggregate .tuple [.copy (canaryLocalPlace 1)]))
+            , canaryStmt (.storageLive 598)
+            , canaryStmt (.assign (canaryLocalPlace 598)
+                (.use (.copy { local_ := 599, projection := [.field 0 canaryTupFieldTy] }))) ]
+          terminator := canaryTerm (.call (canaryFnOp "core::intrinsics::unchecked_add")
+            [.copy (canaryLocalPlace 598), .copy (canaryLocalPlace 598)]
+            (canaryLocalPlace 0) (some 1) .continue_)
+          isCleanup := false }
+      , { statements := [canaryStmt (.storageDead 598), canaryStmt (.storageDead 599)]
+          terminator := canaryTerm .return_
+          isCleanup := false } ]
+    fnAbi := canaryCallsFnAbi
+    layouts := canaryTupLayouts
+    allocations := [] }
+
+private def canaryWideProjCallCfg : SymConfig :=
+  { body := canaryWideProjCallBody, callees := [] }
+
+private def canaryWideProjCallFin (b : SymScalar) : SymProg :=
+  { frame :=
+      { blockIdx := 1, stmtIdx := 2
+        locals :=
+          .init (.scalar (.uncheckedOp .add false false b b)) :: .init (.scalar b) ::
+            canaryRepeat 598 .dead [] }
+    stack := []
+    active := none }
+
+set_option maxHeartbeats 40000 in
+/-- Regression canary: a field projection of `_599` and an intrinsic call that
+resolves its signedness from the type of `_598`, in a 600-local frame, check
+by a single `rfl` for an arbitrary symbolic input `b`. The trusted
+`placeTouchesUnion` and `resolveIntrinsicIsSigned` index the local
+declarations with `get?` (through `operandTy` for the latter), whose `whnf`
+nests once per index; the engine calls `symPlaceTouchesUnion` and
+`symResolveIntrinsicIsSigned` instead. -/
+theorem symProgRunSteps_wideProjCall600_forall_canary (b : SymScalar) :
+    symProgRunSteps canaryWideProjCallCfg 8
+        (symProgEntry canaryWideProjCallCfg [.scalar b]) =
+      .ret (.scalar (.uncheckedOp .add false false b b)) (canaryWideProjCallFin b)
+        [.noOverflowAdd false b b] := rfl
 
 end Anneal.MirSymExec.ChunkedCallV2026
