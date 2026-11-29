@@ -31,10 +31,10 @@ import MiniRustSpec.Stage1ExtraIntrinsicsMR
      stateful `Ord`-like `&mut u32` callee (`29`), malformed-arity UB (`30`),
      invalid surrogate/out-of-range `char` (`0xD800`, `0xDFFF`, `0x110000`) UB
      vs valid upper-plane `char` (`0xE000`, `0x10FFFF`) ok, a full Trusted +
-     MiniRust (both modes) boundary sweep (`0xD7FF`/`0xD800`/`0xDFFF`/`0xE000`/
-     `0x10FFFF`/`0x110000`, plus `Equal`/`Less` order witnesses) through an
-     `rfl`-locked parametric twin of the shared `s1Case30InvalidCharMir`, and
-     lifted total-order laws;
+     MiniRust (both modes) boundary sweep (`0x0000`/`0xD7FF`/`0xD800`/`0xDFFF`/
+     `0xE000`/`0x10FFFF`/`0x110000`/`0xFFFFFFFF`, plus `Equal`/`Less` order
+     witnesses) through an `rfl`-locked parametric twin of the shared
+     `s1Case30InvalidCharMir`, and lifted total-order laws;
    - `D3` (`31..48` + nested-select companion): `ub_checks`, `const_eval_select`
      (runtime callee, runtime intrinsic `wrapping_add`, non-tuple UB, nested
      `const_eval_select` UB companion, and honest `.unsupported` opaque callee),
@@ -57,41 +57,50 @@ import MiniRustSpec.Stage1ExtraIntrinsicsMR
    `.lake/build/lib/lean` (root) AND `examples/.lake/build/lib/lean`
    (`LeanMiriSpec.Stage1ExtraIntrinsicsLM`) into a fresh kernel `Environment`:
    - builds genuine `S1LmAuthority` over REAL `lmS1Observe` (translation via
-     `LmS1Obs.rec.{1}`, zero mocks), kernel-evaluates `lmTableCheckOf` on the
-     loop-unrolled twin `lmS1ObserveU` and transports along `lmS1ObserveU.eq_src`,
-     discharges `S1LmFailClosed` from `lmS1Observe_out_of_range`, closes all 5
-     `DualCorrespondenceBundle` witnesses (unified + `D1`–`D4`) plus direct
-     `cert_transport` bundles locked by `Eq.refl`, all lifted dual theorems, the
-     15/15 `S1ExtraIntrinsic ≃ Stage1ExtraIntrinsic` bijection & `CallLM4_2`
+     `LmS1Obs.rec.{1}`, zero mocks), kernel-evaluates `lmTableCheckOf` and
+     direct `Eq.refl` domain side-checks (`d1`–`d4` + all 22 individual `D4`
+     cells) on the loop-unrolled twin `lmS1ObserveU` and transports along
+     `lmS1ObserveU.eq_src`, discharges `S1LmFailClosed` from
+     `lmS1Observe_out_of_range`, closes all 5 `DualCorrespondenceBundle`
+     witnesses (unified + `D1`–`D4`) plus direct `cert_transport` bundles
+     locked by `Eq.refl`, all lifted dual theorems, the 15/15
+     `S1ExtraIntrinsic ≃ Stage1ExtraIntrinsic` bijection & `CallLM4_2`
      alignment, and both capstones;
-   - EXHAUSTIVELY locks ALL 157 shared MR/LM top-level declarations (`150`
-     `section Fixtures` defs by `Eq.refl` + `mrS1CaseCount = lmS1CaseCount` +
-     `s1CaseModeSensitive = lmS1CaseModeSensitive`, constructor bijections for
-     `S1TrustedOutcome`, `S1TrustedRun`, and `S1RetKind`, universal locks for
-     `s1TrustedStep` and `s1RunTrustedRaw` via `s1Runner_copy_lock`, universal
-     lock for `s1Combine` via `s1Combine_copy_lock`, and universal lock for
-     `s1RetKindOf`), failing the build if any shared MR/LM name lacks a lock,
-     and additionally requiring EVERY shared multi-part / private auxiliary
-     (constructors, recursors, matchers, `_sparseCasesOn`, equation lemmas) to
-     hang off a locked root; MiniRust's own `mrS1Expected*` tables are locked
-     onto `lmS1Expected*.map lmToMr` by `Eq.refl`;
-   - verifies every forged control across all 4 domains, codec, authority,
-     mode-sensitivity, fixtures, locks, boundaries, fuel, and 15/15 intrinsics
-     is rejected BY THE KERNEL (`(kernel)` + `type mismatch`) while its paired
-     honest twin is accepted (`twinCount = rejectedCount`);
+   - EXHAUSTIVELY locks ALL 157 symmetric `MR ↔ LM` shared top-level
+     declarations (`150` `section Fixtures` defs by `Eq.refl` +
+     `mrS1CaseCount = lmS1CaseCount` + `s1CaseModeSensitive = lmS1CaseModeSensitive`,
+     constructor bijections for `S1TrustedOutcome`, `S1TrustedRun`, and
+     `S1RetKind`, universal locks for `s1TrustedStep` and `s1RunTrustedRaw` via
+     `s1Runner_copy_lock`, universal lock for `s1Combine` via
+     `s1Combine_copy_lock`, universal lock for `s1RetKindOf`, and universal
+     locks for `lmS1TrustedObsOf`/`lmS1TrustedObserve`), failing the build if
+     any shared `MR ↔ LM` name lacks a lock, requiring EVERY shared multi-part
+     / private auxiliary to hang off a locked root, and pinning the sole
+     syntax-only `ParserDescr` to exact `tacticKernel_rfl`; MiniRust's own
+     `mrS1Expected*` tables are locked onto `lmS1Expected*.map lmToMr` by
+     `Eq.refl`;
+   - verifies every forged control across all 4 domains, codec, REAL
+     `lmAuthority`/`lmS1Observe`, mode-sensitivity, fixtures, universal locks,
+     boundaries, fuel, and 15/15 intrinsics is rejected BY THE KERNEL
+     (`(kernel)` + `type mismatch`) while its paired honest twin is accepted
+     (`twinCount = rejectedCount`);
    - verifies transitive & per-cell reachability across Trusted, MiniRust, and
      vendored Miri, EXECUTION-PATH (definition-only, never via theorem
      statements/proofs) reachability of every positive edge for all three
-     observers and every LM per-cell runner (with walker self-tests), mutual
-     3-way anti-contamination over the full closure with self-tests, and
-     cross-root axiom & non-triviality audits.
+     observers and every LM per-cell runner (with walker self-tests), full-prefix
+     mutual 3-way anti-contamination across `MR`, `LM`, and BOTH Trusted
+     observers with self-tests, and exhaustive module-wide axiom, zero-`_unsafe_rec`,
+     & non-triviality audits across `CrossRoot`, `MR`, and `LM`.
 3. **§3 Constructive purity, axiom audit, and auditor self-tests**: exhaustive
-   100% choice-free `[propext, Quot.sound]` audit of EVERY constant of module
+   100% choice-free `[propext, Quot.sound]` + zero-`_unsafe_rec` + theorem
+   non-triviality audit of EVERY constant of module
    `Anneal.Mir.Stage1ExtraIntrinsicsDualSpec` (no namespace filter, so private
    auxiliaries are included; zero allowlist entries), standard-3-axiom +
-   non-triviality audit of this module, and self-tests catching
-   `Classical.choice`, `sorryAx`, `Lean.ofReduceBool`, and trivial props
-   (`True`, `1 = 1`, `∀ x : Nat, x = x`, `True ∧ 1 = 1`, `P → P`, `HEq a a`).
+   zero-`_unsafe_rec` + non-triviality audit of this module (including safe
+   helper definitions), and self-tests catching `Classical.choice`, `sorryAx`,
+   `Lean.ofReduceBool`, `._unsafe_rec`, and trivial props (`True`, `1 = 1`,
+   `∀ x : Nat, x = x`, `And`, `Or`, `False → P`, `P → P`, `∀ x, P x → P x`,
+   `∀ P, P → P`, `HEq a a`).
 -/
 
 namespace Anneal.Mir.Stage1ExtraIntrinsicsCorrespondenceTests
@@ -122,7 +131,7 @@ theorem s1_codec_canaries :
     ¬ s1ValidRep (3, 0, 0, 0, 0) ∧ s1ValidRep (2, 3, 12, 4, 30) ∧
     s1Codec.TightValidRep ∧
     (∀ b : S1ObsRep, s1ValidRep b ↔ (s1Decode b).isSome = true) :=
-  ⟨rfl, rfl, rfl, by decide, by decide, by decide,
+  ⟨rfl, rfl, rfl, by decide +kernel, by decide +kernel, by decide +kernel,
    rfl, rfl, rfl, rfl, rfl, rfl, rfl,
    id, id, id, True.intro, s1Codec_tight, s1ValidRep_iff_decode_isSome⟩
 
@@ -727,8 +736,19 @@ private def buildForgedCore (a : CrossRootForgedArgs) :
       eqCtl "forged REAL lmAuthority verdict: D1 case 4 (unchecked_add overflow) returns instead of ub"
         `realAuthCase4 optVerdTy (lmVerd a.authC true 4)
         (someVerd (retVerd (scalarObs 4))) ubVerd,
+      eqCtl "forged REAL lmAuthority verdict: D2 case 25 (signed i8 -1<1) unsigned (1, 1) instead of (1, 255)"
+        `realAuthCase25 optVerdTy (lmVerd a.authC false 25)
+        (someVerd (retVerd (pairObs 1 1))) (someVerd (retVerd (pairObs 1 255))),
+      eqCtl "forged REAL lmAuthority verdict: D2 case 28 (pure repeatability) returns (255, 1) instead of (255, 255)"
+        `realAuthCase28 optVerdTy (lmVerd a.authC true 28)
+        (someVerd (retVerd (pairObs 255 1))) (someVerd (retVerd (pairObs 255 255))),
+      eqCtl "forged REAL lmAuthority verdict: D3 case 34 (const_eval_select intrinsic) returns 99 instead of 4"
+        `realAuthCase34 optVerdTy (lmVerd a.authC false 34)
+        (someVerd (retVerd (scalarObs 99))) (someVerd (retVerd (scalarObs 4))),
       eqCtl "forged REAL lmAuthority verdict: D3 case 41 (extern type) ub instead of unsupported"
         `realAuthCase41 optVerdTy (lmVerd a.authC false 41) ubVerd a.unsV,
+      eqCtl "forged REAL lmAuthority verdict: OOB case 60 ub instead of fail-closed unsupported"
+        `realAuthCase60 optVerdTy (lmVerd a.authC true 60) ubVerd a.unsV,
       ("ill-typed 0 = 1",
         crThmD (crNs ++ `forged.zeroEqOne)
           (crMkEq natTy (mkNatLit 0) (mkNatLit 1)) (crMkRefl natTy (mkNatLit 0)),
@@ -743,6 +763,9 @@ private def buildForgedCore (a : CrossRootForgedArgs) :
       ("negated D3 LM side certificate",
         crThmD (crNs ++ `forged.lmD3False) (crEqFalse (domCheck `d3 a.authUC)) crReflFalse,
         crThmD (crNs ++ `honest.lmD3True) (crEqTrue (domCheck `d3 a.authUC)) crReflTrue),
+      ("negated D4 LM side certificate (direct Eq.refl)",
+        crThmD (crNs ++ `forged.lmD4False) (crEqFalse (domCheck `d4 a.authUC)) crReflFalse,
+        crThmD (crNs ++ `honest.lmD4True) (crEqTrue (domCheck `d4 a.authUC)) crReflTrue),
       ("mode-inverted D4 LM authority (Bool.not tb) certificate",
         crThmD (crNs ++ `forged.modeInverted) (crEqTrue (domCheck `d4 a.invAuth)) crReflTrue,
         crThmD (crNs ++ `honest.modeInvertedFalse) (crEqFalse (domCheck `d4 a.invAuth)) crReflFalse),
@@ -775,8 +798,8 @@ private def buildForgedCore (a : CrossRootForgedArgs) :
           (mkApp3 (mkConst (crBNs ++ `bundleOfSel)) (selOf `d4) a.invAuth crReflTrue),
         crDefD (crNs ++ `honest.bundleFromUnrolledD1) s1BundleTy
           (mkApp3 (mkConst (crBNs ++ `bundleOfSel)) (selOf `d1) a.authUC crReflTrue)),
-      ("forged D4 per-domain side certificate vs D1 mode-invariant acceptance",
-        crThmD (crNs ++ `forged.d4ModeInverted) (crEqTrue (domCheck `d4 a.invAuth)) crReflTrue,
+      ("forged unified LM table check on mode-inverted authority vs D1 mode-invariant acceptance",
+        crThmD (crNs ++ `forged.modeInvertedUnified) (crEqTrue (tblCheck a.invAuth)) crReflTrue,
         crThmD (crNs ++ `honest.d1ModeInverted) (crEqTrue (domCheck `d1 a.invAuth)) crReflTrue),
       ("forged mode-inverted D4 MR side check (case 51 flips between basic & TB)",
         crThmD (crNs ++ `forged.mrSideInvD4)
@@ -1279,7 +1302,7 @@ run_cmd do
   let cNs := `Anneal.Mir.DropBinderAndSubtypeBundle.Corpus
   let mrNs := `MiniRustSpec.Stage1ExtraIntrinsicsMR
   let lmNs := `LeanMiriSpec.Stage1ExtraIntrinsicsLM
-  let act : CoreM (Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Array Name) := do
+  let act : CoreM (Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Array Name) := do
     let addDef (name : Name) (val : Expr) : CoreM Expr := do
       let ty ← MetaM.run' <| inferType val
       addDecl <| .defnDecl {
@@ -2331,7 +2354,7 @@ run_cmd do
         nilMir, unsV, noneV }
 
     -- 6. Axiom, zero-`_unsafe_rec`, & non-triviality audit of EVERY added
-    -- cross-root declaration AND key LM theorems.
+    -- cross-root declaration AND EVERY public theorem in `MR` and `LM`.
     let env ← getEnv
     let isStdAx (a : Name) : Bool :=
       a == ``propext || a == ``Classical.choice || a == ``Quot.sound
@@ -2339,7 +2362,9 @@ run_cmd do
       match n with | .str _ "_unsafe_rec" => true | _ => false
     let rec isTrivialProp : Expr → Bool
       | .forallE _ dom body _ =>
-        (!body.hasLooseBVars && body == dom) || isTrivialProp body
+        dom.isConstOf ``False ||
+        (!body.hasLooseBVar 0 && body == dom.liftLooseBVars 0 1) ||
+        isTrivialProp body
       | .letE _ _ _ body _ => isTrivialProp body
       | .mdata _ e => isTrivialProp e
       | e =>
@@ -2391,14 +2416,26 @@ run_cmd do
         `ep1_lean_miri_stage1_extra_intrinsics_capstone ]
     for t in lmDeepThms do
       let n := lmNs ++ t
-      let some (.thmInfo v) := env.find? n
+      let some (.thmInfo _) := env.find? n
         | throwError "cross-root: required LM theorem {n} missing"
-      if isTrivialProp v.type then
-        throwError "cross-root: LM theorem {n} is trivial"
-      for a in ← collectAxioms n do
-        unless isStdAx a do
-          throwError "cross-root: LM theorem {n} depends on non-standard axiom {a}"
-        crAxioms := crAxioms.insert a
+    -- Exhaustive module-wide audit of EVERY public theorem in BOTH
+    -- `MiniRustSpec.Stage1ExtraIntrinsicsMR` and `LeanMiriSpec.Stage1ExtraIntrinsicsLM`.
+    let mut mrPublicThms : Array Name := #[]
+    let mut lmPublicThms : Array Name := #[]
+    for (modNs, modIdx, isMr) in [(mrNs, mrModIdx, true), (lmNs, lmModIdx, false)] do
+      for c in env.header.moduleData[modIdx.toNat]!.constNames do
+        if let some (.thmInfo v) := env.find? c then
+          if modNs.isPrefixOf c && !c.isInternal then
+            if isTrivialProp v.type then
+              throwError "cross-root: module theorem {c} is trivial"
+            for a in ← collectAxioms c do
+              unless isStdAx a do
+                throwError "cross-root: module theorem {c} depends on non-standard axiom {a}"
+              crAxioms := crAxioms.insert a
+            if isMr then mrPublicThms := mrPublicThms.push c
+            else lmPublicThms := lmPublicThms.push c
+    unless mrPublicThms.size ≥ 105 && lmPublicThms.size ≥ 115 do
+      throwError "cross-root: module-wide theorem audit vacuous (MR={mrPublicThms.size}, LM={lmPublicThms.size})"
     unless !(← collectAxioms ``sorryAx).all isStdAx do
       throwError "cross-root self-test: sorryAx was not detected"
     unless !(← collectAxioms ``Lean.ofReduceBool).all isStdAx do
@@ -2414,13 +2451,25 @@ run_cmd do
     let orTrivR := mkApp2 (mkConst ``Or) eq12 trivEq
     let orNonTriv := mkApp2 (mkConst ``Or) eq12 eq12
     let implSelf := Expr.forallE `h eq12 eq12 .default
+    let falseImpl := Expr.forallE `h (mkConst ``False) eq12 .default
+    let quantSelf := Expr.forallE `x natTy
+      (Expr.forallE `h (mkEq natTy (.bvar 0) (mkNatLit 0))
+        (mkEq natTy (.bvar 1) (mkNatLit 0)) .default) .default
+    let quantNonTriv := Expr.forallE `x natTy
+      (Expr.forallE `h (mkEq natTy (.bvar 0) (mkNatLit 0))
+        (mkEq natTy (.bvar 1) (mkNatLit 1)) .default) .default
+    let polySelf := Expr.forallE `P (mkSort 0)
+      (Expr.forallE `h (.bvar 0) (.bvar 1) .default) .default
     let heqSelf := mkApp4 (mkConst ``HEq [1]) natTy (mkNatLit 1) natTy (mkNatLit 1)
     let heq12 := mkApp4 (mkConst ``HEq [1]) natTy (mkNatLit 1) natTy (mkNatLit 2)
     unless isTrivialProp (mkConst ``True) && isTrivialProp trivEq &&
         isTrivialProp forallEq && !isTrivialProp eq12 &&
         isTrivialProp andTriv && !isTrivialProp andMixed &&
         isTrivialProp orTrivL && isTrivialProp orTrivR && !isTrivialProp orNonTriv &&
-        isTrivialProp implSelf && isTrivialProp heqSelf && !isTrivialProp heq12 do
+        isTrivialProp implSelf && isTrivialProp falseImpl &&
+        isTrivialProp quantSelf && !isTrivialProp quantNonTriv &&
+        isTrivialProp polySelf &&
+        isTrivialProp heqSelf && !isTrivialProp heq12 do
       throwError "cross-root self-test: trivial theorem detector failed"
 
     -- 7. Transitive & per-cell 3-engine reachability + anti-contamination audit
@@ -2539,11 +2588,27 @@ run_cmd do
         reachChecked := reachChecked + 1
 
     -- Zero transitive `._unsafe_rec` reachability across ALL added cross-root
-    -- declarations (verified on `reachFrom` of every added decl).
-    for n in added do
-      for dep in (reachFrom n).toList do
-        if isUnsafeRecName dep then
-          throwError "cross-root: {n} transitively reaches _unsafe_rec constant {dep}"
+    -- declarations PLUS ALL public theorems in `MR` and `LM` (fast single-BFS
+    -- check over the combined roots, with per-root blame on failure).
+    let reachFromMany (roots : Array Name) : NameSet := Id.run do
+      let mut seen : NameSet := {}
+      let mut todo : Array Name := roots
+      while !todo.isEmpty do
+        let n := todo.back!
+        todo := todo.pop
+        if seen.contains n then continue
+        seen := seen.insert n
+        if let some ci := env.find? n then
+          for d in ci.getUsedConstantsAsSet do
+            if !seen.contains d then todo := todo.push d
+      return seen
+    let allAuditRoots := added ++ mrPublicThms ++ lmPublicThms
+    for dep in (reachFromMany allAuditRoots).toList do
+      if isUnsafeRecName dep then
+        for n in allAuditRoots do
+          if (reachFrom n).contains dep then
+            throwError "cross-root: {n} transitively reaches _unsafe_rec constant {dep}"
+        throwError "cross-root: transitively reaches _unsafe_rec constant {dep}"
 
     -- Per-cell LM reachability + anti-contamination: EVERY domain's LM cell
     -- expression MUST reach its specific vendored Miri entry point(s) AND MUST
@@ -2668,12 +2733,19 @@ run_cmd do
             for d in ci.getUsedConstantsAsSet do
               if !seen.contains d then todo := todo.push d
       return seen
+    let hasMiriPrefix (s : NameSet) : Bool :=
+      s.toList.any fun n => (`Miri).isPrefixOf n
+    let hasMrInterpPrefix (s : NameSet) : Bool :=
+      s.toList.any fun n => (`MiniRustSpec.Interp).isPrefixOf n
+    let hasMirSemPrefix (s : NameSet) : Bool :=
+      s.toList.any fun n => (`Trusted.Rustc.V2026_06_01.MirSemantics).isPrefixOf n
     for (cellTag, expr, reqsC) in perCellReqs do
       let seen := reachFromExpr expr
-      if seen.contains stepMirFnName then
-        throwError "per-cell anti-contamination FAILED: LM {cellTag} reaches Trusted stepMirFn"
-      if seen.contains mrStepMName then
-        throwError "per-cell anti-contamination FAILED: LM {cellTag} reaches MiniRust stepM"
+      for tc in trustedCore do
+        if seen.contains tc then
+          throwError "per-cell anti-contamination FAILED: LM {cellTag} reaches Trusted {tc}"
+      if hasMrInterpPrefix seen then
+        throwError "per-cell anti-contamination FAILED: LM {cellTag} reaches MiniRustSpec.Interp.*"
       let execSeen := reachDefsFrom expr.getUsedConstants
       for r in reqsC do
         unless execSeen.contains r do
@@ -2724,52 +2796,59 @@ run_cmd do
       unless crossFull.contains n && crossFull.contains viaThm do
         throwError "execution-path walker self-test: capstone does not link {n} via {viaThm}"
 
-    -- Mutual 3-way anti-contamination + self-tests.
-    let hasMiriPrefix (s : NameSet) : Bool :=
-      s.toList.any fun n => (`Miri).isPrefixOf n
+    -- Full-prefix mutual 3-way anti-contamination + self-tests across LM, MR,
+    -- AND BOTH Trusted observers (`mrS1TrustedObserve` and `lmS1TrustedObserve`).
     for (lmTag, lmExpr) in
         [ (`lmS1Observe, lmObserve),
           (`lmS1ObserveU, lmObserveU),
           (`lmS1GuardedDropCompanion, mkConst (lmNs ++ `lmS1GuardedDropCompanion)) ] do
       let seen := reachFromExpr lmExpr
-      if seen.contains stepMirFnName then
-        throwError "anti-contamination FAILED: LM {lmTag} reaches Trusted stepMirFn"
-      if seen.contains mrStepMName then
-        throwError "anti-contamination FAILED: LM {lmTag} reaches MiniRust stepM"
+      for tc in trustedCore do
+        if seen.contains tc then
+          throwError "anti-contamination FAILED: LM {lmTag} reaches Trusted {tc}"
+      if hasMrInterpPrefix seen then
+        throwError "anti-contamination FAILED: LM {lmTag} reaches MiniRustSpec.Interp.*"
     let mrSeen := reachFrom (mrNs ++ `mrS1Observe)
-    if mrSeen.contains stepMirFnName then
-      throwError "anti-contamination FAILED: mrS1Observe reaches Trusted stepMirFn"
+    if hasMirSemPrefix mrSeen then
+      throwError "anti-contamination FAILED: mrS1Observe reaches Trusted MirSemantics.*"
     if hasMiriPrefix mrSeen then
       throwError "anti-contamination FAILED: mrS1Observe reaches vendored Miri.*"
-    let trSeen := reachFrom (mrNs ++ `mrS1TrustedObserve)
-    if trSeen.contains mrStepMName then
-      throwError "anti-contamination FAILED: mrS1TrustedObserve reaches MiniRust stepM"
-    if hasMiriPrefix trSeen then
-      throwError "anti-contamination FAILED: mrS1TrustedObserve reaches vendored Miri.*"
+    for (trTag, trRoot) in
+        [ (`mrS1TrustedObserve, mrNs ++ `mrS1TrustedObserve),
+          (`lmS1TrustedObserve, lmNs ++ `lmS1TrustedObserve) ] do
+      let trSeen := reachFrom trRoot
+      if hasMrInterpPrefix trSeen then
+        throwError "anti-contamination FAILED: {trTag} reaches MiniRustSpec.Interp.*"
+      if hasMiriPrefix trSeen then
+        throwError "anti-contamination FAILED: {trTag} reaches vendored Miri.*"
     -- Detector self-tests:
-    unless (reachFrom (mrNs ++ `mrS1TrustedObserve)).contains stepMirFnName do
+    let mrTrSeen := reachFrom (mrNs ++ `mrS1TrustedObserve)
+    let lmTrSeen := reachFrom (lmNs ++ `lmS1TrustedObserve)
+    unless mrTrSeen.contains stepMirFnName && hasMirSemPrefix mrTrSeen do
       throwError "anti-Trusted self-test failed: mrS1TrustedObserve not caught"
-    unless (reachFrom (lmNs ++ `lmS1TrustedObserve)).contains stepMirFnName do
+    unless lmTrSeen.contains stepMirFnName && hasMirSemPrefix lmTrSeen do
       throwError "anti-Trusted self-test failed: lmS1TrustedObserve not caught"
-    unless mrSeen.contains mrStepMName do
+    unless mrSeen.contains mrStepMName && hasMrInterpPrefix mrSeen do
       throwError "anti-MiniRust self-test failed: mrS1Observe not caught"
     unless hasMiriPrefix (reachFrom (lmNs ++ `lmS1Observe)) do
       throwError "anti-Miri self-test failed: lmS1Observe not caught"
 
     return (added.size, bundleCount, eqLockCount, sharedTopLevel, sharedAux,
-      rejected, twins, reachChecked, crAxioms.toArray)
+      rejected, twins, reachChecked, mrPublicThms.size, lmPublicThms.size,
+      crAxioms.toArray)
 
   let ctx : Core.Context :=
     { fileName := "<s1-extra-intrinsics-cross-root>", fileMap := default,
       options := opts, maxHeartbeats := 0 }
   let ((addedCount, bundleCount, eqLockCount, sharedCount, sharedAuxCount,
-        rejectedCount, twinCount, reachCount, crAxioms), _) ←
+        rejectedCount, twinCount, reachCount, mrThmCount, lmThmCount, crAxioms), _) ←
     liftCoreM <| act.toIO ctx { env := baseEnv }
   unless addedCount ≥ 285 && bundleCount = 5 && eqLockCount = 152 &&
-      sharedCount = 157 && rejectedCount ≥ 142 &&
-      twinCount = rejectedCount && reachCount ≥ 346 do
-    throwError "cross-root: unexpected counts (added={addedCount}, bundles={bundleCount}, eqLocks={eqLockCount}, shared={sharedCount}, rejected={rejectedCount}, twins={twinCount}, reach={reachCount})"
-  logInfo m!"s1 cross-root kernel bridge: added {addedCount} declarations ({bundleCount} bundles; {eqLockCount} Eq.refl + 3 bijection + 2 universal runner + 1 s1Combine + 1 universal s1RetKindOf + 2 universal trustedObsOf/trustedObserve locks covering {sharedCount}/157 symmetric MR↔LM shared declarations + {sharedAuxCount} shared auxiliaries rooted in locks + 1 exact tacticKernel_rfl), kernel-rejected {rejectedCount} forged controls ({twinCount}/{rejectedCount} honest twins accepted), {reachCount} reachability edges across Trusted+MiniRust+Miri, zero _unsafe_rec, axioms {crAxioms}"
+      sharedCount = 157 && rejectedCount ≥ 147 &&
+      twinCount = rejectedCount && reachCount ≥ 346 &&
+      mrThmCount ≥ 105 && lmThmCount ≥ 115 do
+    throwError "cross-root: unexpected counts (added={addedCount}, bundles={bundleCount}, eqLocks={eqLockCount}, shared={sharedCount}, rejected={rejectedCount}, twins={twinCount}, reach={reachCount}, mrThms={mrThmCount}, lmThms={lmThmCount})"
+  logInfo m!"s1 cross-root kernel bridge: added {addedCount} declarations ({bundleCount} bundles; {eqLockCount} Eq.refl + 3 bijection + 2 universal runner + 1 s1Combine + 1 universal s1RetKindOf + 2 universal trustedObsOf/trustedObserve locks covering {sharedCount}/157 symmetric MR↔LM shared declarations + {sharedAuxCount} shared auxiliaries rooted in locks + 1 exact tacticKernel_rfl), kernel-rejected {rejectedCount} forged controls ({twinCount}/{rejectedCount} honest twins accepted), {reachCount} reachability edges across Trusted+MiniRust+Miri, audited {mrThmCount} MR + {lmThmCount} LM public theorems non-trivial & zero _unsafe_rec, axioms {crAxioms}"
 
 /-! ## §3. Constructive Purity, Axiom Audit, and Auditor Self-Tests -/
 
@@ -2816,9 +2895,9 @@ run_cmd do
       throwError "constructive audit failure: {d} uses non-constructive axiom ({axs})"
   let isUnsafeRecName (n : Name) : Bool :=
     match n with | .str _ "_unsafe_rec" => true | _ => false
-  let reachFromLocal (root : Name) : NameSet := Id.run do
+  let reachFromLocalMany (roots : Array Name) : NameSet := Id.run do
     let mut seen : NameSet := {}
-    let mut todo : Array Name := #[root]
+    let mut todo : Array Name := roots
     while !todo.isEmpty do
       let n := todo.back!
       todo := todo.pop
@@ -2830,7 +2909,9 @@ run_cmd do
     return seen
   let rec isTrivialProp : Expr → Bool
     | .forallE _ dom body _ =>
-      (!body.hasLooseBVars && body == dom) || isTrivialProp body
+      dom.isConstOf ``False ||
+      (!body.hasLooseBVar 0 && body == dom.liftLooseBVars 0 1) ||
+      isTrivialProp body
     | .letE _ _ _ body _ => isTrivialProp body
     | .mdata _ e => isTrivialProp e
     | e =>
@@ -2858,9 +2939,6 @@ run_cmd do
   for c in modData.constNames do
     if isUnsafeRecName c then
       throwError "exhaustive audit failure: {c} is an _unsafe_rec declaration"
-    for dep in (reachFromLocal c).toList do
-      if isUnsafeRecName dep then
-        throwError "exhaustive audit failure: DualSpec {c} reaches _unsafe_rec {dep}"
     if let some (.thmInfo v) := env.find? c then
       if bNs.isPrefixOf c && !c.isInternal then
         if isTrivialProp v.type then
@@ -2871,13 +2949,20 @@ run_cmd do
       throwError "exhaustive constructive audit failure: {c} uses non-constructive axiom ({axs})"
     exhaustiveChoiceFree := exhaustiveChoiceFree + 1
     unless bNs.isPrefixOf c do privateAux := privateAux + 1
+  for dep in (reachFromLocalMany modData.constNames).toList do
+    if isUnsafeRecName dep then
+      for c in modData.constNames do
+        if (reachFromLocalMany #[c]).contains dep then
+          throwError "exhaustive audit failure: DualSpec {c} reaches _unsafe_rec {dep}"
+      throwError "exhaustive audit failure: DualSpec reaches _unsafe_rec {dep}"
   unless exhaustiveChoiceFree = modData.constNames.size && exhaustiveChoiceFree ≥ 370 &&
       privateAux ≥ 1 && dualSpecThms ≥ 94 do
     throwError "exhaustive constructive audit vacuous: only {exhaustiveChoiceFree} decls checked ({privateAux} outside {bNs}, {dualSpecThms} public theorems)"
   -- Negative self-tests: constructive check rejects `Classical.choice`;
   -- standard-axiom check rejects `sorryAx` and `Lean.ofReduceBool`;
   -- `_unsafe_rec` check rejects `._unsafe_rec`;
-  -- trivial-prop detector rejects `True`, `1 = 1`, `∀ x : Nat, x = x`, `And`, `Or`, `P → P`, `HEq`.
+  -- trivial-prop detector rejects `True`, `1 = 1`, `∀ x : Nat, x = x`, `And`,
+  -- `Or`, `False → P`, `P → P`, `∀ x, P x → P x`, `∀ P, P → P`, `HEq`.
   unless !isChoiceFree (← liftCoreM <| Lean.collectAxioms ``Classical.em) do
     throwError "self-test: Classical.choice was not detected"
   unless !(← liftCoreM <| Lean.collectAxioms ``sorryAx).all
@@ -2899,37 +2984,64 @@ run_cmd do
   let orTrivR := mkApp2 (mkConst ``Or) eq12 eq11
   let orNonTriv := mkApp2 (mkConst ``Or) eq12 eq12
   let implSelf := Expr.forallE `h eq12 eq12 .default
+  let falseImpl := Expr.forallE `h (mkConst ``False) eq12 .default
+  let quantSelf := Expr.forallE `x natTy
+    (Expr.forallE `h (mkApp3 (mkConst ``Eq [1]) natTy (.bvar 0) (mkNatLit 0))
+      (mkApp3 (mkConst ``Eq [1]) natTy (.bvar 1) (mkNatLit 0)) .default) .default
+  let quantNonTriv := Expr.forallE `x natTy
+    (Expr.forallE `h (mkApp3 (mkConst ``Eq [1]) natTy (.bvar 0) (mkNatLit 0))
+      (mkApp3 (mkConst ``Eq [1]) natTy (.bvar 1) (mkNatLit 1)) .default) .default
+  let polySelf := Expr.forallE `P (mkSort 0)
+    (Expr.forallE `h (.bvar 0) (.bvar 1) .default) .default
   let heqSelf := mkApp4 (mkConst ``HEq [1]) natTy (mkNatLit 1) natTy (mkNatLit 1)
   let heq12 := mkApp4 (mkConst ``HEq [1]) natTy (mkNatLit 1) natTy (mkNatLit 2)
   unless isTrivialProp (mkConst ``True) && isTrivialProp eq11 &&
       isTrivialProp forallEq && !isTrivialProp eq12 &&
       isTrivialProp andTriv && !isTrivialProp andMixed &&
       isTrivialProp orTrivL && isTrivialProp orTrivR && !isTrivialProp orNonTriv &&
-      isTrivialProp implSelf && isTrivialProp heqSelf && !isTrivialProp heq12 do
+      isTrivialProp implSelf && isTrivialProp falseImpl &&
+      isTrivialProp quantSelf && !isTrivialProp quantNonTriv &&
+      isTrivialProp polySelf &&
+      isTrivialProp heqSelf && !isTrivialProp heq12 do
     throwError "self-test: trivial theorem detector failed in §3"
   -- Standard-3-axiom + zero sorryAx/ofReduceBool/`._unsafe_rec` + non-triviality
-  -- audit across EVERY declaration in `Anneal.Mir.Stage1ExtraIntrinsicsCorrespondenceTests`.
+  -- audit across EVERY declaration in `Anneal.Mir.Stage1ExtraIntrinsicsCorrespondenceTests`
+  -- (including public helper definitions such as `s1TestCharCmpMir`).
   let tNs := `Anneal.Mir.Stage1ExtraIntrinsicsCorrespondenceTests
   let mut checked : Nat := 0
   let mut thmChecked : Nat := 0
+  let mut defChecked : Nat := 0
+  let mut testRoots : Array Name := #[]
   for (c, info) in env.constants.map₂.toList do
     if isUnsafeRecName c then
       throwError "test audit failure: {c} is an _unsafe_rec declaration"
-    if let .thmInfo v := info then
+    match info with
+    | .thmInfo v =>
       if tNs.isPrefixOf c && !c.isInternal then
         if isTrivialProp v.type then
           throwError "test audit failure: {c} is a trivial theorem"
-        for dep in (reachFromLocal c).toList do
-          if isUnsafeRecName dep then
-            throwError "test audit failure: {c} reaches _unsafe_rec {dep}"
+        testRoots := testRoots.push c
         thmChecked := thmChecked + 1
+    | .defnInfo v =>
+      if tNs.isPrefixOf c && !c.isInternal && !isPrivateName c then
+        if v.safety != .safe then
+          throwError "test audit failure: {c} is not safe"
+        testRoots := testRoots.push c
+        defChecked := defChecked + 1
+    | _ => pure ()
     for a in ← liftCoreM <| Lean.collectAxioms c do
       if a == ``sorryAx then throwError "test audit failure: {c} uses sorryAx"
       unless a == ``propext || a == ``Quot.sound || a == ``Classical.choice do
         throwError "test audit failure: {c} uses non-standard axiom {a}"
     if tNs.isPrefixOf c then checked := checked + 1
-  unless checked ≥ 160 && thmChecked ≥ 16 do
-    throwError "test audit vacuous: only {checked} test decls ({thmChecked} theorems)"
-  logInfo m!"s1 constructive audit: {exhaustiveChoiceFree} DualSpec decls (ALL module constants, incl. {privateAux} private auxiliaries & {dualSpecThms} non-trivial public theorems; {constructiveDecls.length} spotlighted) 100% in [propext, Quot.sound] & zero _unsafe_rec; {checked} test decls ({thmChecked} theorems) non-trivial, zero _unsafe_rec & standard-axiom clean"
+  for dep in (reachFromLocalMany testRoots).toList do
+    if isUnsafeRecName dep then
+      for c in testRoots do
+        if (reachFromLocalMany #[c]).contains dep then
+          throwError "test audit failure: {c} reaches _unsafe_rec {dep}"
+      throwError "test audit failure: test decl reaches _unsafe_rec {dep}"
+  unless checked ≥ 160 && thmChecked ≥ 16 && defChecked ≥ 1 do
+    throwError "test audit vacuous: only {checked} test decls ({thmChecked} theorems, {defChecked} public defs)"
+  logInfo m!"s1 constructive audit: {exhaustiveChoiceFree} DualSpec decls (ALL module constants, incl. {privateAux} private auxiliaries & {dualSpecThms} non-trivial public theorems; {constructiveDecls.length} spotlighted) 100% in [propext, Quot.sound] & zero _unsafe_rec; {checked} test decls ({thmChecked} theorems, {defChecked} safe public defs) non-trivial, zero _unsafe_rec & standard-axiom clean"
 
 end Anneal.Mir.Stage1ExtraIntrinsicsCorrespondenceTests
