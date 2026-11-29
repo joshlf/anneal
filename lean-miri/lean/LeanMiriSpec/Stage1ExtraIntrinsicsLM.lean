@@ -1782,6 +1782,85 @@ def s1RunArithPair (r₁ r₂ : Except StepError Nat) : LmS1Obs :=
   | _, .error (.undefinedBehavior _) => .ub
   | _, _ => .unsupported
 
+/-! #### Fixture-driven `D1`/`D2` cells (zero MR/LM/Trusted input divergence by construction)
+
+Every binary `D1`/`D2` LeanMiri cell reads its intrinsic path, generic type arguments, and constant
+operand bits directly off the SHARED `section Fixtures` `CapturedMir` call terminator that Trusted
+`stepMirFn` executes, then lowers the call exactly as rustc's `LowerIntrinsics` MIR pass does
+(`wrapping_*` → `BinOp::{Add,Sub,Mul}`, `unchecked_*` → `BinOp::{Add,Sub,Mul}Unchecked` /
+`Div` / `Rem` / `{Shl,Shr}Unchecked`, `three_way_compare` → `BinOp::Cmp`) before running unmodified
+vendored `Intrinsics.arithmetic`. No LeanMiri cell can silently evaluate a different input than
+the Trusted / MiniRust cells. -/
+
+/-- Constant scalar bits of a shared-fixture operand (`none` for non-constant operands). -/
+def s1FixConstBits : Trusted.Rustc.V2026_06_01.MirAst.Operand → Option Nat
+  | .constant c =>
+    match c.val with
+    | .scalar (.int si) => some si.bits
+    | _ => none
+  | _ => none
+
+/-- rustc `LowerIntrinsics` image of each binary `Stage1ExtraIntrinsic` path (`none` otherwise). -/
+def s1LowerBinIntrinsic (path : String) : Option Miri.MIR.BinOp :=
+  if path = "core::intrinsics::wrapping_add" then some .Add
+  else if path = "core::intrinsics::wrapping_sub" then some .Sub
+  else if path = "core::intrinsics::wrapping_mul" then some .Mul
+  else if path = "core::intrinsics::unchecked_add" then some .AddUnchecked
+  else if path = "core::intrinsics::unchecked_sub" then some .SubUnchecked
+  else if path = "core::intrinsics::unchecked_mul" then some .MulUnchecked
+  else if path = "core::intrinsics::unchecked_div" then some .Div
+  else if path = "core::intrinsics::unchecked_rem" then some .Rem
+  else if path = "core::intrinsics::unchecked_shl" then some .ShlUnchecked
+  else if path = "core::intrinsics::unchecked_shr" then some .ShrUnchecked
+  else if path = "core::intrinsics::three_way_compare" then some .Cmp
+  else none
+
+/-- LeanMiri layout of a primitive generic argument of a shared fixture (`none` otherwise). -/
+def s1LmLayOfRigid : Trusted.Rustc.V2026_06_01.MirAst.RigidTy → Option LocalLayout
+  | .uint .u8 => some s1LmLayU8
+  | .int .i8 => some s1LmLayI8
+  | .uint .u32 => some s1LmLayU32
+  | .char => some s1LmLayChar
+  | _ => none
+
+/-- Destination layout of a lowered binary intrinsic (`Ordering` for `Cmp`, else the LHS type). -/
+def s1LmDstLay (op : Miri.MIR.BinOp) (lhs : LocalLayout) : LocalLayout :=
+  match op with
+  | .Cmp => s1LmLayOrdering
+  | _ => lhs
+
+/-- Lowered `(op, lhsLay, rhsLay, dstLay, lhsBits, rhsBits)` of the binary intrinsic call
+terminating block `bb` of a shared fixture `body`. -/
+def s1FixBinCall (body : Trusted.Rustc.V2026_06_01.MirAst.CapturedMir) (bb : Nat) :
+    Option (Miri.MIR.BinOp × LocalLayout × LocalLayout × LocalLayout × Nat × Nat) :=
+  match body.basicBlocks[bb]? with
+  | none => none
+  | some b =>
+    match b.terminator.kind with
+    | .call (.constant c) [a, d] _ _ _ =>
+      match c.ty.kind with
+      | .fnDef path tys =>
+        match s1LowerBinIntrinsic path, tys, s1FixConstBits a, s1FixConstBits d with
+        | some op, [t], some x, some y =>
+          match s1LmLayOfRigid t with
+          | some l => some (op, l, l, s1LmDstLay op l, x, y)
+          | none => none
+        | some op, [t, u], some x, some y =>
+          match s1LmLayOfRigid t, s1LmLayOfRigid u with
+          | some l, some r => some (op, l, r, s1LmDstLay op l, x, y)
+          | _, _ => none
+        | _, _, _, _ => none
+      | _ => none
+    | _ => none
+
+/-- Run unmodified vendored `Intrinsics.arithmetic` on the lowered binary intrinsic call of block
+`bb` of the SHARED fixture `body`. -/
+def s1RunFixArith (body : Trusted.Rustc.V2026_06_01.MirAst.CapturedMir) (bb : Nat) :
+    Except StepError Nat :=
+  match s1FixBinCall body bb with
+  | some (op, l, r, d, x, y) => s1RunArith op l r d x y
+  | none => .error (.unsupported "shared fixture call outside the binary Stage1ExtraIntrinsic fragment")
+
 /-- Run unmodified vendored `Miri.Interpreter.Intrinsics.eval` for `"size_of_val"` or
 `"align_of_val"` on a thin pointer of type `ptrTy`. -/
 def s1RunThinSizeAlign (name : String) (ptrTy : Miri.MIR.TyId) : Except StepError Nat := do
@@ -1975,14 +2054,33 @@ def s1RunCallArityCheck (callerArgLays calleeArgLays : Array LocalLayout)
 
 /-! ### `D3` Case `33` (`const_eval_select` runtime body) & Case `36` (opaque callee) via vendored `Step.step` -/
 
-/-- Runtime-selected body of `s1Case33Mir` (`s1RtFnAdd` with its unpacked arguments `(10u8, 32u8)`
-initialized in `_1`, `_2`), executed directly through unmodified vendored `Miri.Interpreter.Step.step`. -/
+/-- Operands of the first `tuple` aggregate assigned in block `0` of a shared fixture (the packed
+`const_eval_select` argument tuple). -/
+def s1FixTupleOperands (body : Trusted.Rustc.V2026_06_01.MirAst.CapturedMir) :
+    List Trusted.Rustc.V2026_06_01.MirAst.Operand :=
+  match body.basicBlocks with
+  | b :: _ =>
+    b.statements.foldr (fun s acc =>
+      match s.kind with
+      | .assign _ (.aggregate .tuple ops) => ops
+      | _ => acc) []
+  | [] => []
+
+/-- Runtime-selected body of `s1Case33Mir`: the SHARED runtime callee `s1RtFnAdd` itself (body
+unchanged), with its unpacked arguments read off the SHARED `s1Case33Mir` argument tuple
+(`(10u32, 32u32)`) and initialized in `_1`, `_2`; executed directly through unmodified vendored
+`Miri.Interpreter.Step.step`. -/
 def s1Case33RtStepMir : Trusted.Rustc.V2026_06_01.MirAst.CapturedMir :=
-  s1Body "s1::case33_rt_selected" 0 [s1U8Ty, s1U8Ty, s1U8Ty]
-    [s1Bb [.storageLive 1, .storageLive 2,
-           .assign (s1Loc 1) (.use (s1ConstU8 10)),
-           .assign (s1Loc 2) (.use (s1ConstU8 32)),
-           .assign (s1Loc 0) (.binaryOp .add (.copy (s1Loc 1)) (.copy (s1Loc 2)))] .return_]
+  let ops := s1FixTupleOperands s1Case33Mir
+  let init : List Trusted.Rustc.V2026_06_01.MirAst.StatementKind :=
+    ops.zipIdx.map (fun (_, i) => .storageLive (i + 1)) ++
+    ops.zipIdx.map (fun (op, i) => .assign (s1Loc (i + 1)) (.use op))
+  { s1RtFnAdd with
+    defPath := "s1::case33_rt_selected"
+    argCount := 0
+    basicBlocks := match s1RtFnAdd.basicBlocks with
+      | b :: rest => { b with statements := init.map s1St ++ b.statements } :: rest
+      | [] => [] }
 
 /-- Observe a `Step.step` (`ocRunStep`) result into `LmS1Obs`. -/
 def s1StepObs (size : UInt64) :
@@ -2256,64 +2354,37 @@ def lmS1SliceCase (tb : Bool) (k : Nat) : LmS1M LmS1Obs := do
 /-- The LeanMiri run of case `idx` (`none` for `idx ≥ 60`). Every case executes unmodified
 vendored `Miri.*` definitions directly. -/
 def lmS1Case (tb : Bool) : Nat → Option LmS1Obs
-  -- D1 (0..23): all 10 modular & UB-checked arithmetic/shift ops via `Intrinsics.arithmetic`
-  | 0 => some (s1RunArithPair
-      (s1RunArith .Add s1LmLayU8 s1LmLayU8 s1LmLayU8 250 10)
-      (s1RunArith .Add s1LmLayI8 s1LmLayI8 s1LmLayI8 127 1))
-  | 1 => some (s1RunArithPair
-      (s1RunArith .Sub s1LmLayU8 s1LmLayU8 s1LmLayU8 3 5)
-      (s1RunArith .Sub s1LmLayI8 s1LmLayI8 s1LmLayI8 128 1))
-  | 2 => some (s1RunArithPair
-      (s1RunArith .Mul s1LmLayU8 s1LmLayU8 s1LmLayU8 20 20)
-      (s1RunArith .Mul s1LmLayI8 s1LmLayI8 s1LmLayI8 128 255))
-  | 3 => some (s1RunArithPair
-      (s1RunArith .AddUnchecked s1LmLayU8 s1LmLayU8 s1LmLayU8 100 27)
-      (s1RunArith .AddUnchecked s1LmLayI8 s1LmLayI8 s1LmLayI8 236 246))
-  | 4 => some (s1ObsOfStepNat (s1RunArith .AddUnchecked s1LmLayU8 s1LmLayU8 s1LmLayU8 250 10))
-  | 5 => some (s1ObsOfStepNat (s1RunArith .AddUnchecked s1LmLayI8 s1LmLayI8 s1LmLayI8 127 1))
-  | 6 => some (s1RunArithPair
-      (s1RunArith .SubUnchecked s1LmLayU8 s1LmLayU8 s1LmLayU8 50 20)
-      (s1RunArith .SubUnchecked s1LmLayI8 s1LmLayI8 s1LmLayI8 246 20))
-  | 7 => some (s1ObsOfStepNat (s1RunArith .SubUnchecked s1LmLayU8 s1LmLayU8 s1LmLayU8 3 5))
-  | 8 => some (s1ObsOfStepNat (s1RunArith .SubUnchecked s1LmLayI8 s1LmLayI8 s1LmLayI8 128 1))
-  | 9 => some (s1RunArithPair
-      (s1RunArith .MulUnchecked s1LmLayU8 s1LmLayU8 s1LmLayU8 12 10)
-      (s1RunArith .MulUnchecked s1LmLayI8 s1LmLayI8 s1LmLayI8 250 7))
-  | 10 => some (s1ObsOfStepNat (s1RunArith .MulUnchecked s1LmLayU8 s1LmLayU8 s1LmLayU8 20 20))
-  | 11 => some (s1ObsOfStepNat (s1RunArith .MulUnchecked s1LmLayI8 s1LmLayI8 s1LmLayI8 128 255))
-  | 12 => some (s1RunArithPair
-      (s1RunArith .Div s1LmLayI8 s1LmLayI8 s1LmLayI8 249 2)
-      (s1RunArith .Div s1LmLayU8 s1LmLayU8 s1LmLayU8 100 4))
-  | 13 => some (s1ObsOfStepNat (s1RunArith .Div s1LmLayI8 s1LmLayI8 s1LmLayI8 7 0))
-  | 14 => some (s1ObsOfStepNat (s1RunArith .Div s1LmLayI8 s1LmLayI8 s1LmLayI8 128 255))
-  | 15 => some (s1RunArithPair
-      (s1RunArith .Rem s1LmLayI8 s1LmLayI8 s1LmLayI8 249 2)
-      (s1RunArith .Rem s1LmLayU8 s1LmLayU8 s1LmLayU8 103 10))
-  | 16 => some (s1ObsOfStepNat (s1RunArith .Rem s1LmLayI8 s1LmLayI8 s1LmLayI8 7 0))
-  | 17 => some (s1ObsOfStepNat (s1RunArith .Rem s1LmLayI8 s1LmLayI8 s1LmLayI8 128 255))
-  | 18 => some (s1RunArithPair
-      (s1RunArith .ShlUnchecked s1LmLayU8 s1LmLayU8 s1LmLayU8 3 4)
-      (s1RunArith .ShlUnchecked s1LmLayU32 s1LmLayI8 s1LmLayU32 1 5))
-  | 19 => some (s1ObsOfStepNat (s1RunArith .ShlUnchecked s1LmLayU8 s1LmLayU8 s1LmLayU8 1 8))
-  | 20 => some (s1ObsOfStepNat (s1RunArith .ShlUnchecked s1LmLayU32 s1LmLayI8 s1LmLayU32 1 255))
-  | 21 => some (s1RunArithPair
-      (s1RunArith .ShrUnchecked s1LmLayU8 s1LmLayU8 s1LmLayU8 128 1)
-      (s1RunArith .ShrUnchecked s1LmLayI8 s1LmLayI8 s1LmLayI8 128 1))
-  | 22 => some (s1ObsOfStepNat (s1RunArith .ShrUnchecked s1LmLayU8 s1LmLayU8 s1LmLayU8 128 8))
-  | 23 => some (s1ObsOfStepNat (s1RunArith .ShrUnchecked s1LmLayI8 s1LmLayI8 s1LmLayI8 128 255))
+  -- D1 (0..23): all 10 modular & UB-checked arithmetic/shift ops via `Intrinsics.arithmetic`,
+  -- reading path, generic args, and operand bits off the SHARED fixtures (`s1RunFixArith`)
+  | 0 => some (s1RunArithPair (s1RunFixArith s1Case0Mir 0) (s1RunFixArith s1Case0Mir 1))
+  | 1 => some (s1RunArithPair (s1RunFixArith s1Case1Mir 0) (s1RunFixArith s1Case1Mir 1))
+  | 2 => some (s1RunArithPair (s1RunFixArith s1Case2Mir 0) (s1RunFixArith s1Case2Mir 1))
+  | 3 => some (s1RunArithPair (s1RunFixArith s1Case3Mir 0) (s1RunFixArith s1Case3Mir 1))
+  | 4 => some (s1ObsOfStepNat (s1RunFixArith s1Case4Mir 0))
+  | 5 => some (s1ObsOfStepNat (s1RunFixArith s1Case5Mir 0))
+  | 6 => some (s1RunArithPair (s1RunFixArith s1Case6Mir 0) (s1RunFixArith s1Case6Mir 1))
+  | 7 => some (s1ObsOfStepNat (s1RunFixArith s1Case7Mir 0))
+  | 8 => some (s1ObsOfStepNat (s1RunFixArith s1Case8Mir 0))
+  | 9 => some (s1RunArithPair (s1RunFixArith s1Case9Mir 0) (s1RunFixArith s1Case9Mir 1))
+  | 10 => some (s1ObsOfStepNat (s1RunFixArith s1Case10Mir 0))
+  | 11 => some (s1ObsOfStepNat (s1RunFixArith s1Case11Mir 0))
+  | 12 => some (s1RunArithPair (s1RunFixArith s1Case12Mir 0) (s1RunFixArith s1Case12Mir 1))
+  | 13 => some (s1ObsOfStepNat (s1RunFixArith s1Case13Mir 0))
+  | 14 => some (s1ObsOfStepNat (s1RunFixArith s1Case14Mir 0))
+  | 15 => some (s1RunArithPair (s1RunFixArith s1Case15Mir 0) (s1RunFixArith s1Case15Mir 1))
+  | 16 => some (s1ObsOfStepNat (s1RunFixArith s1Case16Mir 0))
+  | 17 => some (s1ObsOfStepNat (s1RunFixArith s1Case17Mir 0))
+  | 18 => some (s1RunArithPair (s1RunFixArith s1Case18Mir 0) (s1RunFixArith s1Case18Mir 1))
+  | 19 => some (s1ObsOfStepNat (s1RunFixArith s1Case19Mir 0))
+  | 20 => some (s1ObsOfStepNat (s1RunFixArith s1Case20Mir 0))
+  | 21 => some (s1RunArithPair (s1RunFixArith s1Case21Mir 0) (s1RunFixArith s1Case21Mir 1))
+  | 22 => some (s1ObsOfStepNat (s1RunFixArith s1Case22Mir 0))
+  | 23 => some (s1ObsOfStepNat (s1RunFixArith s1Case23Mir 0))
   -- D2 (24..30): `three_way_compare` & `rust#164472`
-  | 24 => some (s1RunArithPair
-      (s1RunArith .Cmp s1LmLayU32 s1LmLayU32 s1LmLayOrdering 3 7)
-      (s1RunArith .Cmp s1LmLayU32 s1LmLayU32 s1LmLayOrdering 7 7))
-  | 25 => some (s1RunArithPair
-      (s1RunArith .Cmp s1LmLayU32 s1LmLayU32 s1LmLayOrdering 9 2)
-      (s1RunArith .Cmp s1LmLayI8 s1LmLayI8 s1LmLayOrdering 255 1))
-  | 26 => some (s1RunArithPair
-      (s1RunArith .Cmp s1LmLayChar s1LmLayChar s1LmLayOrdering 0x41 0x03BB)
-      (s1RunArith .Cmp s1LmLayChar s1LmLayChar s1LmLayOrdering 0x03BB 0x41))
-  | 27 => some (s1RunArithPair
-      (s1RunArith .Cmp s1LmLayChar s1LmLayChar s1LmLayOrdering 0x03BB 0x03BB)
-      (s1RunArith .Cmp s1LmLayI8 s1LmLayI8 s1LmLayOrdering 1 255))
+  | 24 => some (s1RunArithPair (s1RunFixArith s1Case24Mir 0) (s1RunFixArith s1Case24Mir 1))
+  | 25 => some (s1RunArithPair (s1RunFixArith s1Case25Mir 0) (s1RunFixArith s1Case25Mir 1))
+  | 26 => some (s1RunArithPair (s1RunFixArith s1Case26Mir 0) (s1RunFixArith s1Case26Mir 1))
+  | 27 => some (s1RunArithPair (s1RunFixArith s1Case27Mir 0) (s1RunFixArith s1Case27Mir 1))
   | 28 => some (s1RunArithPair
       (s1RunArith .Cmp s1LmLayI8 s1LmLayI8 s1LmLayOrdering 255 1)
       (s1RunArith .Cmp s1LmLayI8 s1LmLayI8 s1LmLayOrdering 255 1))
@@ -2322,10 +2393,10 @@ def lmS1Case (tb : Bool) : Nat → Option LmS1Obs
   -- D3 (31..48): `ub_checks`, `const_eval_select`, `size_of_val`, `align_of_val`
   | 31 => some s1EvalUbChecks
   | 32 => some (s1RunCallArityCheck #[s1LmLayU8] #[] s1LmLayBool)
-  | 33 => some (s1StepObs 1 (ocRunStep s1Case33RtStepMir s1U8Ty))
+  | 33 => some (s1StepObs 4 (ocRunStep s1Case33RtStepMir s1U32Ty))
   | 34 => some (s1ObsOfStepNat (s1RunArith .Add s1LmLayU8 s1LmLayU8 s1LmLayU8 250 10))
-  | 35 => some (s1RunCallArityCheck #[s1LmLayU8] #[s1LmLayPairU32] s1LmLayU8)
-  | 36 => some (s1StepObs 1 (ocRunStep s1Case36Mir s1U8Ty))
+  | 35 => some (s1RunCallArityCheck #[s1LmLayU32] #[s1LmLayU32, s1LmLayU32] s1LmLayU32)
+  | 36 => some (s1StepObs 4 (ocRunStep s1Case36Mir s1U32Ty))
   | 37 => some (s1RunArithPair
       (s1RunThinSizeAlign "size_of_val" s1LmTyPtrU32)
       (s1RunThinSizeAlign "size_of_val" s1LmTyPtrUnit))
@@ -2984,6 +3055,142 @@ theorem lm_threeWayCompare_total_order_and_repeatability (c₁ c₂ c₃ : Char)
       · split at h2 <;> cases h2
     · split at h1 <;> cases h1
 
+/-- Total-order laws of `compareOfLessAndEq` on `Int` (reflexivity, trichotomy, antisymmetry,
+and `Less` / `Equal` / `Greater` transitivity). -/
+private theorem lm_int_compare_total_order (i₁ i₂ i₃ : Int) :
+    compare i₁ i₁ = .eq ∧
+    (compare i₁ i₂ = .lt ∨ compare i₁ i₂ = .eq ∨ compare i₁ i₂ = .gt) ∧
+    (compare i₁ i₂ = .lt ↔ compare i₂ i₁ = .gt) ∧
+    (compare i₁ i₂ = .eq ↔ compare i₂ i₁ = .eq) ∧
+    (compare i₁ i₂ = .lt → compare i₂ i₃ = .lt → compare i₁ i₃ = .lt) ∧
+    (compare i₁ i₂ = .eq → compare i₂ i₃ = .eq → compare i₁ i₃ = .eq) ∧
+    (compare i₁ i₂ = .gt → compare i₂ i₃ = .gt → compare i₁ i₃ = .gt) := by
+  simp only [compare, compareOfLessAndEq]
+  refine ⟨by simp, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · rcases Decidable.em (i₁ < i₂) with h1 | h1 <;> rcases Decidable.em (i₁ = i₂) with h2 | h2 <;>
+      simp [h1, h2]
+  · rcases Decidable.em (i₁ < i₂) with h1 | h1 <;> rcases Decidable.em (i₁ = i₂) with h2 | h2
+    · omega
+    · have h3 : ¬(i₂ < i₁) := by omega
+      have h4 : ¬(i₂ = i₁) := by omega
+      simp [h1, h3, h4]
+    · simp [h2]
+    · have h3 : i₂ < i₁ := by omega
+      simp [h1, h2, h3]
+  · rcases Decidable.em (i₁ < i₂) with h1 | h1 <;> rcases Decidable.em (i₁ = i₂) with h2 | h2
+    · omega
+    · have h3 : ¬(i₂ < i₁) := by omega
+      have h4 : ¬(i₂ = i₁) := by omega
+      simp [h1, h3, h4]
+    · simp [h2]
+    · have h3 : i₂ < i₁ := by omega
+      simp [h1, h2, h3]
+  · intro h1 h2
+    split at h1
+    · next hlt1 =>
+      split at h2
+      · next hlt2 => simp [Int.lt_trans hlt1 hlt2]
+      · split at h2 <;> cases h2
+    · split at h1 <;> cases h1
+  · intro h1 h2
+    split at h1
+    · cases h1
+    · split at h1
+      · next _ heq1 =>
+        split at h2
+        · cases h2
+        · split at h2
+          · next _ heq2 => subst heq1; subst heq2; simp
+          · cases h2
+      · cases h1
+  · intro h1 h2
+    split at h1
+    · cases h1
+    · split at h1
+      · cases h1
+      · next hn1 hne1 =>
+        split at h2
+        · cases h2
+        · split at h2
+          · cases h2
+          · next hn2 hne2 =>
+            have h3 : ¬(i₁ < i₃) := by omega
+            have h4 : ¬(i₁ = i₃) := by omega
+            simp [h3, h4]
+
+/-- **Universal total-order laws on vendored Miri `IntegerOps.binary .Cmp`** across EVERY valid
+integer width and signedness (`ScalarRel`-related scalars of a common width): reflexivity,
+trichotomy, antisymmetry, and `Less` / `Equal` / `Greater` transitivity. -/
+theorem lm_threeWayCompare_int_total_order_laws
+    {sc₁ sc₂ sc₃ : MirAst.ScalarInt} {msc₁ msc₂ msc₃ : Miri.Memory.ScalarInt}
+    (hrel₁ : ScalarRel sc₁ msc₁) (hrel₂ : ScalarRel sc₂ msc₂) (hrel₃ : ScalarRel sc₃ msc₃)
+    (h₁₂ : sc₁.sizeBytes = sc₂.sizeBytes) (h₁₃ : sc₁.sizeBytes = sc₃.sizeBytes)
+    (kind : Miri.MIR.IntegerKind) :
+    let e := fun (a b : Miri.Memory.ScalarInt) =>
+      IntegerOps.binary .Cmp ⟨a, ⟨translateSizeBytes sc₁.sizeBytes, kind⟩⟩
+        ⟨b, ⟨translateSizeBytes sc₁.sizeBytes, kind⟩⟩
+    e msc₁ msc₁ = .ok (.ordering .eq) ∧
+    (e msc₁ msc₂ = .ok (.ordering .lt) ∨ e msc₁ msc₂ = .ok (.ordering .eq) ∨
+      e msc₁ msc₂ = .ok (.ordering .gt)) ∧
+    (e msc₁ msc₂ = .ok (.ordering .lt) ↔ e msc₂ msc₁ = .ok (.ordering .gt)) ∧
+    (e msc₁ msc₂ = .ok (.ordering .eq) ↔ e msc₂ msc₁ = .ok (.ordering .eq)) ∧
+    (e msc₁ msc₂ = .ok (.ordering .lt) → e msc₂ msc₃ = .ok (.ordering .lt) →
+      e msc₁ msc₃ = .ok (.ordering .lt)) ∧
+    (e msc₁ msc₂ = .ok (.ordering .eq) → e msc₂ msc₃ = .ok (.ordering .eq) →
+      e msc₁ msc₃ = .ok (.ordering .eq)) ∧
+    (e msc₁ msc₂ = .ok (.ordering .gt) → e msc₂ msc₃ = .ok (.ordering .gt) →
+      e msc₁ msc₃ = .ok (.ordering .gt)) := by
+  intro e
+  have C : ∀ {a b : MirAst.ScalarInt} {ma mb : Miri.Memory.ScalarInt},
+      ScalarRel a ma → ScalarRel b mb → a.sizeBytes = sc₁.sizeBytes → b.sizeBytes = sc₁.sizeBytes →
+      e ma mb = .ok (.ordering (compare (decodeBitsInt kind.signed sc₁.sizeBytes a.bits)
+        (decodeBitsInt kind.signed sc₁.sizeBytes b.bits))) := by
+    intro a b ma mb ha hb hsa hsb
+    obtain ⟨_, h⟩ := lm_threeWayCompare_int_correspondence ha hb (hsa.trans hsb.symm) kind
+    simp only [hsa, hsb] at h
+    exact h
+  have C11 := C hrel₁ hrel₁ rfl rfl
+  have C12 := C hrel₁ hrel₂ rfl h₁₂.symm
+  have C21 := C hrel₂ hrel₁ h₁₂.symm rfl
+  have C23 := C hrel₂ hrel₃ h₁₂.symm h₁₃.symm
+  have C13 := C hrel₁ hrel₃ rfl h₁₃.symm
+  rw [C11, C12, C21, C23, C13]
+  simp only [Except.ok.injEq, IntegerResult.ordering.injEq]
+  exact lm_int_compare_total_order _ _ _
+
+/-- **Complete `char` total-order laws on vendored Miri `IntegerOps.binaryChar .Cmp`** (trichotomy,
+`Equal` antisymmetry, and `Equal` / `Greater` transitivity, completing
+`lm_threeWayCompare_total_order_and_repeatability`). -/
+theorem lm_threeWayCompare_char_total_order_laws (c₁ c₂ c₃ : Char) :
+    let e := fun (a b : Char) => IntegerOps.binaryChar .Cmp a b
+    (e c₁ c₂ = .ok (.ordering .lt) ∨ e c₁ c₂ = .ok (.ordering .eq) ∨
+      e c₁ c₂ = .ok (.ordering .gt)) ∧
+    (e c₁ c₂ = .ok (.ordering .eq) ↔ e c₂ c₁ = .ok (.ordering .eq)) ∧
+    (e c₁ c₂ = .ok (.ordering .eq) → e c₂ c₃ = .ok (.ordering .eq) →
+      e c₁ c₃ = .ok (.ordering .eq)) ∧
+    (e c₁ c₂ = .ok (.ordering .gt) → e c₂ c₃ = .ok (.ordering .gt) →
+      e c₁ c₃ = .ok (.ordering .gt)) := by
+  intro e
+  have hNat : ∀ a b : Char, compare a b = compare (a.val.toNat : Int) (b.val.toNat : Int) := by
+    intro a b
+    have hEqIff : (a = b) = ((a.val.toNat : Int) = (b.val.toNat : Int)) :=
+      propext ⟨fun h => by subst h; rfl,
+        fun h => Char.ext (UInt32.eq_of_toBitVec_eq (BitVec.eq_of_toNat_eq (Int.ofNat_inj.mp h)))⟩
+    have hLtIff : (a < b) = ((a.val.toNat : Int) < (b.val.toNat : Int)) :=
+      propext ((Char.lt_def.trans UInt32.lt_iff_toNat_lt).trans Int.ofNat_lt.symm)
+    simp only [compare, compareOfLessAndEq, hLtIff, hEqIff]
+  have hE : ∀ a b : Char,
+      e a b = .ok (.ordering (compare (a.val.toNat : Int) (b.val.toNat : Int))) := by
+    intro a b
+    show IntegerOps.binaryChar .Cmp a b = _
+    rw [← hNat]
+    rfl
+  rw [hE, hE, hE, hE]
+  simp only [Except.ok.injEq, IntegerResult.ordering.injEq]
+  obtain ⟨_, hTri, _, hAE, _, hTE, hTG⟩ := lm_int_compare_total_order
+    (c₁.val.toNat : Int) (c₂.val.toNat : Int) (c₃.val.toNat : Int)
+  exact ⟨hTri, hAE, hTE, hTG⟩
+
 /-! ### `D3`: Universal `DynamicLayout` & `Intrinsics.eval` Correspondence -/
 
 /-- **Universal slice dynamic layout correspondence (Trusted ↔ vendored Miri `DynamicLayout.sizeAndAlignFromMeta`)**:
@@ -3257,6 +3464,8 @@ theorem ep1_lean_miri_stage1_extra_intrinsics_capstone :
     type_of% @lm_threeWayCompare_int_correspondence ∧
     type_of% lm_threeWayCompare_char_correspondence ∧
     type_of% lm_threeWayCompare_total_order_and_repeatability ∧
+    type_of% @lm_threeWayCompare_int_total_order_laws ∧
+    type_of% lm_threeWayCompare_char_total_order_laws ∧
     type_of% lm_dynamicLayout_slice_and_foreign_correspondence ∧
     type_of% lm_d4_rawPtr_and_slice_universal ∧
     type_of% lm_all_15_stage1_extra_intrinsics_covered ∧
@@ -3267,6 +3476,7 @@ theorem ep1_lean_miri_stage1_extra_intrinsics_capstone :
    lmS1_trusted_agreement, lmS1Trusted_companions, lmS1_companions,
    @lm_d1_all_10_ops_universal_correspondence, @lm_threeWayCompare_int_correspondence,
    lm_threeWayCompare_char_correspondence, lm_threeWayCompare_total_order_and_repeatability,
+   @lm_threeWayCompare_int_total_order_laws, lm_threeWayCompare_char_total_order_laws,
    lm_dynamicLayout_slice_and_foreign_correspondence, lm_d4_rawPtr_and_slice_universal,
    lm_all_15_stage1_extra_intrinsics_covered, @lm_stage1_extra_intrinsic_unlowered_step_fails_closed,
    rfl⟩

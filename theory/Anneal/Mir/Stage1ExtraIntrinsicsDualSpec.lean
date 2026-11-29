@@ -805,6 +805,32 @@ theorem dual_mode_sensitivity_exact (A : S1LmAuthority)
   · rw [lmTableCheckOf_sound A hA false 51 h51]; rfl
   · rw [lmTableCheckOf_sound A hA true 51 h51]; rfl
 
+/-- **Dual-level `three_way_compare` total-order laws & `rust#164472` repeatability contrast**
+(100% constructive):
+1. universal reflexivity / trichotomy / antisymmetry / `Less`-`Equal`-`Greater` transitivity of
+   Trusted `evalThreeWayCompare` across EVERY integer width and signedness AND over ALL `char`s;
+2. in BOTH modes, pure primitive `three_way_compare` invoked twice on identical inputs (case `28`)
+   returns identical `(Less, Less) = (255, 255)`, while the stateful `&mut u32` `Ord`-like callee
+   (case `29`) returns `(Less, Greater) = (255, 1)`, on ALL THREE authorities. -/
+theorem dual_threeWayCompare_total_order_and_repeatability (A : S1LmAuthority)
+    (hA : lmTableCheckOf A = true) :
+    type_of% @mr_threeWayCompare_total_order_laws ∧
+    type_of% @mr_threeWayCompare_gt_transitive ∧
+    type_of% @mr_threeWayCompare_char_total_order_laws ∧
+    (∀ tb : Bool,
+      trustedVerdict tb 28 = some (.returns (.pair 255 255)) ∧
+      mrVerdict tb 28 = some (.returns (.pair 255 255)) ∧
+      A.verdict tb 28 = some (.returns (.pair 255 255)) ∧
+      trustedVerdict tb 29 = some (.returns (.pair 255 1)) ∧
+      mrVerdict tb 29 = some (.returns (.pair 255 1)) ∧
+      A.verdict tb 29 = some (.returns (.pair 255 1))) := by
+  refine ⟨@mr_threeWayCompare_total_order_laws, @mr_threeWayCompare_gt_transitive,
+    @mr_threeWayCompare_char_total_order_laws, fun tb => ?_⟩
+  have h28 : (28 : Nat) < mrS1CaseCount := by decide
+  have h29 : (29 : Nat) < mrS1CaseCount := by decide
+  rw [trustedVerdict_cell tb 28 h28, mrVerdict_cell tb 28 h28, lmTableCheckOf_sound A hA tb 28 h28,
+    trustedVerdict_cell tb 29 h29, mrVerdict_cell tb 29 h29, lmTableCheckOf_sound A hA tb 29 h29]
+  cases tb <;> exact ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
 section MiniRustDriver
 open MiniRustSpec MiniRustSpec.Gen MiniRustSpec.LibSpecr MiniRustSpec.Interp
 
@@ -1145,6 +1171,7 @@ theorem ep1_stage1_extra_intrinsics_dual_authority_capstone
     type_of% (dual_no_specPanic_all_cells A hA) ∧
     type_of% (dual_fail_closed_out_of_range A hFC) ∧
     type_of% (dual_mode_sensitivity_exact A hA) ∧
+    type_of% (dual_threeWayCompare_total_order_and_repeatability A hA) ∧
     type_of% dual_d4_machine_termination_contrast ∧
     type_of% (dual_fuel_and_unsupported_audit A hA) ∧
     type_of% @s1Runner_copy_lock ∧
@@ -1158,6 +1185,7 @@ theorem ep1_stage1_extra_intrinsics_dual_authority_capstone
    fun d => domain_bundle_claims d A hA,
    dual_exact_three_way_classification A hA, dual_no_specPanic_all_cells A hA,
    dual_fail_closed_out_of_range A hFC, dual_mode_sensitivity_exact A hA,
+   dual_threeWayCompare_total_order_and_repeatability A hA,
    dual_d4_machine_termination_contrast, dual_fuel_and_unsupported_audit A hA,
    @s1Runner_copy_lock, @s1Combine_copy_lock,
    ep1_minirust_stage1_extra_intrinsics_capstone,

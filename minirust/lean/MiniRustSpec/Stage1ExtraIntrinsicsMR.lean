@@ -2821,6 +2821,48 @@ theorem mr_threeWayCompare_total_order_laws
           · cases h2
       · cases h1
 
+/-- **`Greater` transitivity** for `evalThreeWayCompare` across EVERY integer width (`GoodSize`)
+and signedness, completing the transitivity triple (`Less`, `Equal`, `Greater`) of
+`mr_threeWayCompare_total_order_laws`. -/
+theorem mr_threeWayCompare_gt_transitive
+    (it : IntType) (hgood : GoodSize it.size.bytes) (x y z : Nat)
+    (hx : x < 2 ^ (8 * it.size.bytes)) (hy : y < 2 ^ (8 * it.size.bytes))
+    (hz : z < 2 ^ (8 * it.size.bytes)) :
+    evalThreeWayCompare ⟨x, it.size.bytes⟩ ⟨y, it.size.bytes⟩ (signednessBool it.signed) =
+        some ⟨1, 1⟩ →
+      evalThreeWayCompare ⟨y, it.size.bytes⟩ ⟨z, it.size.bytes⟩ (signednessBool it.signed) =
+        some ⟨1, 1⟩ →
+      evalThreeWayCompare ⟨x, it.size.bytes⟩ ⟨z, it.size.bytes⟩ (signednessBool it.signed) =
+        some ⟨1, 1⟩ := by
+  intro h1 h2
+  obtain ⟨_, _, hAyx, _, _, _⟩ := mr_threeWayCompare_total_order_laws it hgood y x z hy hx hz
+  obtain ⟨_, _, hAzy, _, hTzyx, _⟩ := mr_threeWayCompare_total_order_laws it hgood z y x hz hy hx
+  obtain ⟨_, _, hAzx, _, _, _⟩ := mr_threeWayCompare_total_order_laws it hgood z x y hz hx hy
+  exact hAzx.mp (hTzyx (hAzy.mpr h2) (hAyx.mpr h1))
+
+/-- **Universal total-order laws for `three_way_compare::<char>`** over ALL `c₁ c₂ c₃ : Char`
+(Trusted encodes `char` as its `u32` scalar value, compared unsigned): reflexivity, trichotomy,
+antisymmetry, and full transitivity (`Less`, `Equal`, `Greater`). -/
+theorem mr_threeWayCompare_char_total_order_laws (c₁ c₂ c₃ : Char) :
+    let e := fun (a b : Char) =>
+      evalThreeWayCompare ⟨a.val.toNat, 4⟩ ⟨b.val.toNat, 4⟩ false
+    e c₁ c₁ = some ⟨0, 1⟩ ∧
+    (e c₁ c₂ = some ⟨255, 1⟩ ∨ e c₁ c₂ = some ⟨0, 1⟩ ∨ e c₁ c₂ = some ⟨1, 1⟩) ∧
+    (e c₁ c₂ = some ⟨255, 1⟩ ↔ e c₂ c₁ = some ⟨1, 1⟩) ∧
+    (e c₁ c₂ = some ⟨0, 1⟩ ↔ e c₂ c₁ = some ⟨0, 1⟩) ∧
+    (e c₁ c₂ = some ⟨255, 1⟩ → e c₂ c₃ = some ⟨255, 1⟩ → e c₁ c₃ = some ⟨255, 1⟩) ∧
+    (e c₁ c₂ = some ⟨0, 1⟩ → e c₂ c₃ = some ⟨0, 1⟩ → e c₁ c₃ = some ⟨0, 1⟩) ∧
+    (e c₁ c₂ = some ⟨1, 1⟩ → e c₂ c₃ = some ⟨1, 1⟩ → e c₁ c₃ = some ⟨1, 1⟩) := by
+  have hGood4 : GoodSize ({ signed := .Unsigned, size := ⟨4⟩ } : IntType).size.bytes :=
+    Or.inr (Or.inr (Or.inl rfl))
+  have h₁ : c₁.val.toNat < 2 ^ (8 * 4) := c₁.val.toBitVec.isLt
+  have h₂ : c₂.val.toNat < 2 ^ (8 * 4) := c₂.val.toBitVec.isLt
+  have h₃ : c₃.val.toNat < 2 ^ (8 * 4) := c₃.val.toBitVec.isLt
+  obtain ⟨hR, hTri, hAL, hAE, hTL, hTE⟩ :=
+    mr_threeWayCompare_total_order_laws ⟨.Unsigned, ⟨4⟩⟩ hGood4 _ _ _ h₁ h₂ h₃
+  exact ⟨hR, hTri, hAL, hAE, hTL, hTE,
+    mr_threeWayCompare_gt_transitive ⟨.Unsigned, ⟨4⟩⟩ hGood4 _ _ _ h₁ h₂ h₃⟩
+
 /-- **`rust#164472` pure repeatability theorem**: `evalThreeWayCompare` is a pure mathematical
 function of its scalar operands and signedness (memory-free, deterministic, identical across
 repeated calls), and `evalNonSelectIntrinsicCall .threeWayCompare` into a direct local destination
@@ -3247,6 +3289,8 @@ theorem ep1_minirust_stage1_extra_intrinsics_constructive_universal_capstone :
     type_of% @mr_evalThreeWayCompare_int_correspondence ∧
     type_of% @mr_evalThreeWayCompare_char_correspondence ∧
     type_of% @mr_threeWayCompare_total_order_laws ∧
+    type_of% @mr_threeWayCompare_gt_transitive ∧
+    type_of% @mr_threeWayCompare_char_total_order_laws ∧
     type_of% @mr_threeWayCompare_pure_repeatability ∧
     type_of% @mr_ubChecks_universal ∧
     type_of% @mr_constEvalSelect_universal ∧
@@ -3256,7 +3300,8 @@ theorem ep1_minirust_stage1_extra_intrinsics_constructive_universal_capstone :
     type_of% @mr_slice_checkPtrM_ub_laws ∧
     type_of% @mr_all_15_stage1_extra_intrinsics_covered :=
   ⟨@mr_evalThreeWayCompare_int_correspondence, @mr_evalThreeWayCompare_char_correspondence,
-   @mr_threeWayCompare_total_order_laws, @mr_threeWayCompare_pure_repeatability,
+   @mr_threeWayCompare_total_order_laws, @mr_threeWayCompare_gt_transitive,
+   @mr_threeWayCompare_char_total_order_laws, @mr_threeWayCompare_pure_repeatability,
    @mr_ubChecks_universal, @mr_constEvalSelect_universal,
    @mr_evalSliceSizeOfVal_correspondence, mr_typeLayout_thin_and_slice,
    @mr_rawPtr_copy_drop_inertia_universal, @mr_slice_checkPtrM_ub_laws,
@@ -3278,6 +3323,8 @@ theorem ep1_minirust_stage1_extra_intrinsics_universal_capstone :
     type_of% @mr_evalThreeWayCompare_int_correspondence ∧
     type_of% @mr_evalThreeWayCompare_char_correspondence ∧
     type_of% @mr_threeWayCompare_total_order_laws ∧
+    type_of% @mr_threeWayCompare_gt_transitive ∧
+    type_of% @mr_threeWayCompare_char_total_order_laws ∧
     type_of% @mr_threeWayCompare_pure_repeatability ∧
     type_of% @mr_ubChecks_universal ∧
     type_of% @mr_constEvalSelect_universal ∧
@@ -3292,7 +3339,8 @@ theorem ep1_minirust_stage1_extra_intrinsics_universal_capstone :
    @mr_evalUncheckedDiv_correspondence, @mr_evalUncheckedRem_correspondence,
    @mr_evalUncheckedShl_correspondence, @mr_evalUncheckedShr_correspondence,
    @mr_evalThreeWayCompare_int_correspondence, @mr_evalThreeWayCompare_char_correspondence,
-   @mr_threeWayCompare_total_order_laws, @mr_threeWayCompare_pure_repeatability,
+   @mr_threeWayCompare_total_order_laws, @mr_threeWayCompare_gt_transitive,
+   @mr_threeWayCompare_char_total_order_laws, @mr_threeWayCompare_pure_repeatability,
    @mr_ubChecks_universal, @mr_constEvalSelect_universal,
    @mr_evalSliceSizeOfVal_correspondence, mr_typeLayout_thin_and_slice,
    @mr_rawPtr_copy_drop_inertia_universal, @mr_slice_checkPtrM_ub_laws,
