@@ -87,7 +87,7 @@ import MiniRustSpec.Stage1ExtraIntrinsicsMR
      kernel well-formedness + `Prop`-sort check (so no control is rejected
      merely for being ill-typed or non-`Prop`) and rejecting duplicate names,
      duplicate `(type, value)` payloads, or forged≡honest pairs;
-   - kernel-evaluates a 15-point symmetric (left- AND right-operand)
+   - kernel-evaluates an 18-point symmetric (left- AND right-operand)
      `char`-validity boundary sweep on vendored Miri (`Intrinsics.arithmetic`
      `BinOp.Cmp`), matching §1's Trusted values;
    - verifies transitive & per-cell reachability across Trusted, MiniRust, and
@@ -95,7 +95,9 @@ import MiniRustSpec.Stage1ExtraIntrinsicsMR
      statements/proofs) reachability of every positive edge for all three
      observers (`lmS1Observe`, `lmS1ObserveU`, `mrS1Observe`, both Trusted
      observers) and all 18 distinct-head LM per-cell runners (enforcing unique
-     runner heads with walker self-tests), full-prefix mutual 3-way
+     runner heads with walker self-tests), `eq_src` certification (standard
+     axioms only) of every `unroll_loops` twin that stands in for a vendored
+     Miri entry point inside the kernel-evaluated `lmS1ObserveU`, full-prefix mutual 3-way
      anti-contamination across `MR`, `LM`, and BOTH Trusted observers with
      self-tests, and exhaustive module-wide axiom, zero-`_unsafe_rec`, &
      non-triviality audits across `CrossRoot`, `MR`, and `LM`.
@@ -259,34 +261,37 @@ theorem d2_threeWayCompare_and_char_canaries :
     s1Run false s1MrProg30InvalidChar ≠ s1Run false (s1MrProgTransmuteChar 0xE000) := by
   decide +kernel
 
-/-- Test-local code-point-parametric twin of the shared `section Fixtures`
-`s1Case30InvalidCharMir` (`transmute::<u32, char>(code)` fed into
-`three_way_compare::<char>(_, 'A')`), built ONLY from shared fixture helpers and
-locked back onto the real fixture at `0xD800` by `rfl` below, so the Trusted
-`char`-validity canaries can sweep every boundary code point (not just `0xD800`). -/
-def s1TestCharCmpMir (code : Nat) : Trusted.Rustc.V2026_06_01.MirAst.CapturedMir :=
-  s1Body "s1::case30_cmp_invalid_char_ub" 0 [s1I8Ty, s1U32Ty, s1CharTy]
+/-- Operand-position-generic `char` comparison fixture: `transmute::<u32, char>(code)`
+compared against `'A'` via `three_way_compare::<char>`, with the transmuted value in
+the LEFT operand (`swap = false`) or the RIGHT operand (`swap = true`). Built ONLY
+from shared fixture helpers; the two operand positions differ ONLY by the order of
+the two call arguments (and the `defPath`), so the right-operand sweep cannot use a
+different (mocked) body than the `rfl`-locked left-operand one. -/
+def s1TestCharCmpMirGen (name : String) (swap : Bool) (code : Nat) :
+    Trusted.Rustc.V2026_06_01.MirAst.CapturedMir :=
+  s1Body name 0 [s1I8Ty, s1U32Ty, s1CharTy]
     [s1Bb [.storageLive 1, .storageLive 2,
            .assign (s1Loc 1) (.use (s1ConstU32 code)),
            .assign (s1Loc 2) (.cast .transmute (.copy (s1Loc 1)) s1CharTy)]
        (.call (s1FnOp "core::intrinsics::three_way_compare" [.char])
-         [.copy (s1Loc 2), s1ConstChar 0x41] (s1Loc 0) (some 1) .continue_),
+         (if swap then [s1ConstChar 0x41, .copy (s1Loc 2)]
+          else [.copy (s1Loc 2), s1ConstChar 0x41]) (s1Loc 0) (some 1) .continue_),
      s1Bb [] .return_]
+
+/-- Left-operand twin of the shared `section Fixtures` `s1Case30InvalidCharMir`,
+locked back onto the real fixture at `0xD800` by `rfl` below, so the Trusted
+`char`-validity canaries can sweep every boundary code point (not just `0xD800`). -/
+def s1TestCharCmpMir (code : Nat) : Trusted.Rustc.V2026_06_01.MirAst.CapturedMir :=
+  s1TestCharCmpMirGen "s1::case30_cmp_invalid_char_ub" false code
 
 /-- The parametric twin IS the shared fixture at `0xD800` (anti-mock lock). -/
 theorem s1TestCharCmpMir_lock : s1TestCharCmpMir 0xD800 = s1Case30InvalidCharMir := rfl
 
-/-- Right-operand symmetric twin of `s1TestCharCmpMir`: compares `'A'` (left)
-against `transmute::<u32, char>(code)` (right), verifying Trusted validates
-BOTH operands of `three_way_compare::<char>`. -/
+/-- Right-operand symmetric twin: compares `'A'` (left) against
+`transmute::<u32, char>(code)` (right), verifying Trusted validates BOTH operands
+of `three_way_compare::<char>`; same generic body as the `rfl`-locked left twin. -/
 def s1TestCharCmpRhsMir (code : Nat) : Trusted.Rustc.V2026_06_01.MirAst.CapturedMir :=
-  s1Body "s1::case30_cmp_invalid_char_rhs_ub" 0 [s1I8Ty, s1U32Ty, s1CharTy]
-    [s1Bb [.storageLive 1, .storageLive 2,
-           .assign (s1Loc 1) (.use (s1ConstU32 code)),
-           .assign (s1Loc 2) (.cast .transmute (.copy (s1Loc 1)) s1CharTy)]
-       (.call (s1FnOp "core::intrinsics::three_way_compare" [.char])
-         [s1ConstChar 0x41, .copy (s1Loc 2)] (s1Loc 0) (some 1) .continue_),
-     s1Bb [] .return_]
+  s1TestCharCmpMirGen "s1::case30_cmp_invalid_char_rhs_ub" true code
 
 /-- `D2` `char`-validity boundary sweep on BOTH Trusted (left- AND right-operand
 via `s1TestCharCmpMir` / `s1TestCharCmpRhsMir`) and MiniRust in BOTH modes
@@ -310,6 +315,10 @@ theorem d2_char_validity_boundary_sweep_canaries :
     mrS1TrustedObsOf .scalar (s1RunTrustedRaw (s1TestCharCmpRhsMir 0x110000) []) = .ub ∧
     mrS1TrustedObsOf .scalar (s1RunTrustedRaw (s1TestCharCmpRhsMir 0xFFFFFFFF) []) = .ub ∧
     mrS1TrustedObsOf .scalar (s1RunTrustedRaw (s1TestCharCmpRhsMir 0xE000) []) = .okScalar 255 ∧
+    mrS1TrustedObsOf .scalar (s1RunTrustedRaw (s1TestCharCmpRhsMir 0x0000) []) = .okScalar 1 ∧
+    mrS1TrustedObsOf .scalar (s1RunTrustedRaw (s1TestCharCmpRhsMir 0xD7FF) []) = .okScalar 255 ∧
+    mrS1TrustedObsOf .scalar (s1RunTrustedRaw (s1TestCharCmpRhsMir 0x10FFFF) []) = .okScalar 255 ∧
+    mrS1TrustedObsOf .scalar (s1RunTrustedRaw (s1TestCharCmpRhsMir 0x41) []) = .okScalar 0 ∧
     s1MrProgTransmuteChar 0xD800 = s1MrProg30InvalidChar ∧
     s1Run false (s1MrProgTransmuteChar 0x0000) = .okScalar 0x0000 ∧
     s1Run true (s1MrProgTransmuteChar 0x0000) = .okScalar 0x0000 ∧
@@ -1826,7 +1835,10 @@ run_cmd do
           ("rhs_0xDFFF", 0x41, 0xDFFF, none),
           ("rhs_0x110000", 0x41, 0x110000, none),
           ("rhs_0xFFFFFFFF", 0x41, 0xFFFFFFFF, none),
-          ("rhs_0xE000", 0x41, 0xE000, some 255) ] do
+          ("rhs_0xE000", 0x41, 0xE000, some 255),
+          ("rhs_0x0000", 0x41, 0x0000, some 1),
+          ("rhs_0xD7FF", 0x41, 0xD7FF, some 255),
+          ("rhs_0x10FFFF", 0x41, 0x10FFFF, some 255) ] do
       let lhs := mkApp lmToMr <| mkApp (mkConst (lmNs ++ `s1ObsOfStepNat)) <|
         mkAppN (mkConst (lmNs ++ `s1RunArith))
           #[mkConst `Miri.MIR.BinOp.Cmp, mkConst (lmNs ++ `s1LmLayChar),
@@ -1839,7 +1851,7 @@ run_cmd do
       addThm cn (mkEq mrObsTy0 lhs rhs) (mkRefl mrObsTy0 lhs)
       added := added.push cn
       charSweepNames := charSweepNames.push cn
-    unless charSweepNames.size = 15 do
+    unless charSweepNames.size = 18 do
       throwError "cross-root: LM char boundary sweep incomplete"
 
     -- 3d. 3-engine companions, diagnostics, reason locks & LM theorems.
@@ -2904,6 +2916,30 @@ run_cmd do
         unless execSeen.contains r do
           throwError "execution-path reachability FAILED: {root} does not execute {r}"
         reachChecked := reachChecked + 1
+    -- Unrolled-twin certification: for EACH vendored Miri entry point that the
+    -- kernel-evaluated twin `lmS1ObserveU` does NOT execute directly, it MUST
+    -- execute an `unroll_loops` twin `X` whose `X.eq_src` THEOREM (standard
+    -- axioms only) equates `X` with a definition that DOES execute that vendored
+    -- entry point, so every D4 cell the kernel evaluates on the twin is certified
+    -- against unmodified vendored Miri (not merely against `lmS1Observe` as a
+    -- whole via `lmAuthority_eq_unrolled`).
+    let uExec := reachDefsFrom #[lmNs ++ `lmS1ObserveU]
+    let mut srcCache : Array (Name × NameSet) := #[]
+    for x in uExec.toList do
+      if let some (.thmInfo src) := env.find? (x ++ `eq_src) then
+        srcCache := srcCache.push
+          (x, reachDefsFrom (src.type.getUsedConstants.filter (· != x)))
+    unless srcCache.size ≥ 20 do
+      throwError "unrolled-twin certification vacuous: only {srcCache.size} eq_src twins executed by lmS1ObserveU"
+    for f in miriLoopUnrolled do
+      if uExec.contains f then
+        throwError "unrolled-twin certification: lmS1ObserveU unexpectedly executes {f} directly (update miriLoopUnrolled)"
+      let some (x, _) := srcCache.find? (fun (_, rhsSeen) => rhsSeen.contains f)
+        | throwError "unrolled-twin certification FAILED: no eq_src-certified twin executed by lmS1ObserveU covers vendored {f}"
+      for a in ← collectAxioms (x ++ `eq_src) do
+        unless isStdAx a do
+          throwError "unrolled-twin certification: {x}.eq_src depends on non-standard axiom {a}"
+      reachChecked := reachChecked + 1
     -- Walker self-tests: the definition-only walker genuinely prunes theorem
     -- edges (MiniRust's `steps` / `stepsTB` and the non-monadic `evalRelOp` are
     -- linked to `mrS1Observe` ONLY through `bm_driver_is_minirust_steps`,
@@ -2967,9 +3003,9 @@ run_cmd do
   let ((addedCount, bundleCount, eqLockCount, sharedCount, sharedAuxCount,
         rejectedCount, twinCount, reachCount, mrThmCount, lmThmCount, crAxioms), _) ←
     liftCoreM <| act.toIO ctx { env := baseEnv }
-  unless addedCount ≥ 300 && bundleCount = 5 && eqLockCount = 152 &&
+  unless addedCount ≥ 303 && bundleCount = 5 && eqLockCount = 152 &&
       sharedCount = 157 && rejectedCount ≥ 148 &&
-      twinCount = rejectedCount && reachCount ≥ 356 &&
+      twinCount = rejectedCount && reachCount ≥ 360 &&
       mrThmCount ≥ 105 && lmThmCount ≥ 115 do
     throwError "cross-root: unexpected counts (added={addedCount}, bundles={bundleCount}, eqLocks={eqLockCount}, shared={sharedCount}, rejected={rejectedCount}, twins={twinCount}, reach={reachCount}, mrThms={mrThmCount}, lmThms={lmThmCount})"
   logInfo m!"s1 cross-root kernel bridge: added {addedCount} declarations ({bundleCount} bundles; {eqLockCount} Eq.refl + 3 bijection + 2 universal runner + 1 s1Combine + 1 universal s1RetKindOf + 2 universal trustedObsOf/trustedObserve locks covering {sharedCount}/157 symmetric MR↔LM shared declarations + {sharedAuxCount} shared auxiliaries rooted in locks + 1 exact tacticKernel_rfl), kernel-rejected {rejectedCount} forged controls ({twinCount}/{rejectedCount} honest twins accepted), {reachCount} reachability edges across Trusted+MiniRust+Miri, audited {mrThmCount} MR + {lmThmCount} LM public theorems non-trivial & zero _unsafe_rec, axioms {crAxioms}"
