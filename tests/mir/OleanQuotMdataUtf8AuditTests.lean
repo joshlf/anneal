@@ -46,6 +46,12 @@ production `trusted/audit/OleanEnvAuditor.lean` and live production
   `[propext]` demand-driven second-kernel parity in both Lean and Python
   (including an exhaustive Lean/Python decision-table comparison).
 
+Forged data that is invisible to `Expr.equal` (cached `Level.Data` bits that
+do not feed the parent's `Expr.Data`, and `String.m_length` of literals,
+binder names, and `MData.ofSyntax` atoms) is loaded from real patched `.olean`
+files and placed behind an honest twin, pinning the per-node integrity scan
+that runs after a `StrictExprKey` memo hit.
+
 Every negative case pins three things: the fail-closed protocol outcome (a
 `policy` verdict with exit code 1, enforced on every auditor invocation), the
 exact `tag=count` violation summary, and the reason text of the targeted
@@ -157,6 +163,25 @@ def parity_outcome(kernel, external, reachable):
 reach_k = parity_outcome(["propext"], [], {"Nat.xor"})
 reach_e = parity_outcome([], ["propext"], {"Nat.xor"})
 print(f"PY_parity_reachable_xor: kernelOnly={reach_k} externalOnly={reach_e}")
+
+
+def parity_why(kernel, external, reachable, needle):
+    try:
+        ct.check_nat_xor_propext_parity(
+            "t", kernel, external, reachable, primitive_targets=["Nat.xor"]
+        )
+    except ct.Failure as err:
+        return needle in str(err)
+    return False
+
+
+# Same tag, different branch: pin which reason fired.
+reasons = (
+    parity_why([], ["propext"], {"Nat.add"}, "via unreachable Nat.xor primitive target"),
+    parity_why(["propext"], [], {"Nat.xor"}, "second-kernel axiom parity mismatch"),
+    parity_why([], ["propext"], {"Nat.xor"}, "second-kernel axiom parity mismatch"),
+)
+print(f"PY_parity_reasons: {reasons}")
 
 # Malformed inputs fail closed with the parity tag (never a silent pass).
 bad_inputs = [
@@ -722,6 +747,17 @@ def binWhy (r : Except Violation α) (needle : String) : String :=
     if (v.detail.splitOn needle).length > 1 then s!"{v.tag}/{needle}"
     else s!"{v.tag}/MISSING<{needle}>"
 
+/-- Like `binWhy`, but the detail must also carry NO `: <reason>` suffix, which
+separates a bare object-shape rejection from a UTF-8 rejection of the same
+object (whose detail shares the shape prefix). -/
+def binWhyBare (r : Except Violation α) (needle : String) : String :=
+  match r with
+  | .ok _ => "OK"
+  | .error v =>
+    if (v.detail.splitOn needle).length > 1 && (v.detail.splitOn ": ").length == 1 then
+      s!"{v.tag}/{needle}"
+    else s!"{v.tag}/MISSING<{needle} without suffix>"
+
 /-- Exhaustive `checkNatXorPropextParity` decision table (one letter per cell)
 over all kernel/external subsets of three axioms and three reachability sets,
 in the same cell order as the Python `check_nat_xor_propext_parity` table. -/
@@ -1175,6 +1211,57 @@ def runVM2 (ctx : HarnessCtx) : CoreM (Array Json × Expr) := do
   IO.println s!"  bin={binTwin}"
   IO.println s!"  inQuot={qTwinRes}"
 
+  -- V-M2f1: Twins whose forged datum is invisible both to `Expr.equal` and to
+  -- the parent node's `Expr.Data` (a `Level.Data` depth bit, and the
+  -- `m_length` of a binder-name string), loaded from real patched `.olean`
+  -- files: behind a `StrictExprKey` memo hit only the per-node integrity scan
+  -- can catch them.
+  let lvlTwinBytes := flipBit vm2Orig (idLvlOff + 16) 40
+  let some twinXOff := findStringOff? twinOrig "x"
+    | throwError "binder name x not found in VM2Twin.olean"
+  let bnTwinBytes := wU64 twinOrig (twinXOff + 24) 2
+  let lvlTwinDir := tmpDir / "vm2_level_twin"
+  IO.FS.createDirAll lvlTwinDir
+  IO.FS.writeBinFile (lvlTwinDir / "VM2Base.olean") lvlTwinBytes
+  let bnTwinDir := tmpDir / "vm2_binder_twin"
+  IO.FS.createDirAll bnTwinDir
+  IO.FS.writeBinFile (bnTwinDir / "VM2Twin.olean") bnTwinBytes
+  let (forgedSort, forgedBnLam) : Expr × Expr ← try
+      searchPathRef.set [System.FilePath.mk sysroot / "lib" / "lean"]
+      let arts : NameMap ImportArtifacts :=
+        (({} : NameMap ImportArtifacts).insert `VM2Base
+          (.ofArrays #[#[lvlTwinDir / "VM2Base.olean"], #[]])).insert `VM2Twin
+          (.ofArrays #[#[bnTwinDir / "VM2Twin.olean"], #[]])
+      let lEnv ← importModules #[{ module := `VM2Base }, { module := `VM2Twin }] {}
+        (trustLevel := 0) (plugins := #[]) (loadExts := false) (level := .private)
+        (arts := arts)
+      let sortE ← match lEnv.find? `vm2Id with
+        | some ci => match ci.type with
+          | .forallE _ d _ _ => pure d
+          | _ => throwError "unexpected vm2Id type"
+        | none => throwError "vm2Id not found"
+      let lamE ← match lEnv.find? `twinFn with
+        | some (.defnInfo dv) => pure dv.value
+        | _ => throwError "twinFn not found"
+      pure (sortE, lamE)
+    finally
+      searchPathRef.set savedSP
+  let honestSort : Expr := .sort (.param `u)
+  let lvlNeed := "forged Level.m_data"
+  let bnNeed := "m_length (2) disagrees with UTF-8 scalar count (1)"
+  let lvlKeyEq : Bool := (StrictExprKey.mk honestSort) == (StrictExprKey.mk forgedSort)
+  let bnKeyEq : Bool := (StrictExprKey.mk honestLam) == (StrictExprKey.mk forgedBnLam)
+  let bnForged : Bool := match forgedBnLam with
+    | .lam (.str .anonymous s) _ _ _ => s.length == 2
+    | _ => false
+  let lvlHonest := binErrTag (validateExprInMemory (.app honestSort honestSort))
+  IO.println s!"VM2_level_twin: keyEq={lvlKeyEq} honestPair={lvlHonest}"
+  IO.println s!"  twin={binWhy (validateExprInMemory (.app honestSort forgedSort)) lvlNeed}"
+  IO.println s!"  alone={binWhy (validateExprInMemory forgedSort) lvlNeed}"
+  IO.println s!"VM2_binder_name_twin: keyEq={bnKeyEq} forged={bnForged}"
+  IO.println s!"  twin={binWhy (validateExprInMemory (.app honestLam forgedBnLam)) bnNeed}"
+  IO.println s!"  alone={binWhy (validateExprInMemory forgedBnLam) bnNeed}"
+
   -- V-M2f2: In-range `DefinitionVal.safety` flips (`safe` -> `unsafe` on
   -- `vm2Id`, `safe` -> `partial` on `twinFn`) are well-formed binaries that
   -- the live audit still rejects after import.
@@ -1294,9 +1381,9 @@ def runVM2 (ctx : HarnessCtx) : CoreM (Array Json × Expr) := do
   let lvl2047 : Level := mkLvlDag 10                -- shared max DAG = 2047
   let stx4096 : Syntax := .node .none `k #[mkStxDag 11] -- 1 + 4095 = 4096
   let stx4097 : Syntax := .node .none `k #[stx4096]     -- 4097 > 4096
-  let stx2048 : Syntax := .node .none `k #[mkStxDag 10] -- 1 + 2047 = 2048
+  let stxHalfCap : Syntax := .node .none `k #[mkStxDag 10] -- 1 + 2047 = 2048
   let mdStx4096 : MData :=
-    (({} : MData).insert `a (.ofSyntax stx2048)).insert `b (.ofSyntax stx2048)
+    (({} : MData).insert `a (.ofSyntax stxHalfCap)).insert `b (.ofSyntax stxHalfCap)
   let mdStx4097 : MData := mdStx4096.insert `c (.ofSyntax .missing)
   let mkMdN (n : Nat) : MData := Id.run do
     let mut m : MData := {}
@@ -1369,10 +1456,17 @@ def runVM2 (ctx : HarnessCtx) : CoreM (Array Json × Expr) := do
   IO.println s!"VM2_cli_lvl_dag: compact={dagCompact} rc={rcDag} ok={okDag} cat={catDag}"
   IO.println s!"  tags={tagsDag} why={whyDag}"
 
-  -- V-M2j: `.olean` header parity (Lean `validateOleanBinaryChain` + Python
-  -- `_validate_olean_parts`): magic, version, version padding, githash, base.
+  -- V-M2j: `.olean` header, root, and region-object parity (Lean
+  -- `validateOleanBinaryChain` + Python `_validate_olean_parts`): magic,
+  -- version, version padding, flags, githash, base alignment and overflow,
+  -- short file, root header/alignment/child/out-of-region, array bounds, and
+  -- constructor object size.
   let hdrDir := tmpDir / "vm2_hdr_parity"
   IO.FS.createDirAll hdrDir
+  let vm2Root := rootOffOf vm2Orig
+  let hdrMagic := "invalid .olean header magic/version/flags/githash"
+  let hdrBase := "invalid/overflowing .olean baseAddr"
+  let pyBase := "invalid/overflowing baseAddr"
   let hdrSpecs : Array (String × ByteArray × String × String) := #[
     ("hdr_bad_magic", vm2Orig.set! 0 0x78,
       "invalid .olean header magic/version/flags/githash", "invalid header magic/version/flags"),
@@ -1383,7 +1477,24 @@ def runVM2 (ctx : HarnessCtx) : CoreM (Array Json × Expr) := do
     ("hdr_bad_git", vm2Orig.set! 40 ((vm2Orig.get! 40) ^^^ 1),
       "invalid .olean header magic/version/flags/githash", "unpinned Lean version/githash"),
     ("hdr_zero_base", wU64 vm2Orig 80 0,
-      "invalid/overflowing .olean baseAddr", "invalid/overflowing baseAddr")
+      "invalid/overflowing .olean baseAddr", "invalid/overflowing baseAddr"),
+    ("hdr_bad_flags", vm2Orig.set! 6 2, hdrMagic, "invalid header magic/version/flags"),
+    ("hdr_unaligned_base", wU64 vm2Orig 80 (vm2Base + 4), hdrBase, pyBase),
+    ("hdr_overflow_base", wU64 vm2Orig 80 (18446744073709551616 - 8), hdrBase, pyBase),
+    ("hdr_short_file", vm2Orig.extract 0 95, hdrMagic, "size 95 outside [96, 256 MiB]"),
+    ("root_bad_header", vm2Orig.set! (vm2Root + 7) 1,
+      "invalid root object header", "invalid root object header"),
+    -- Unaligned rootPtr whose target bytes still read as a valid root header,
+    -- so only the alignment check itself can reject it.
+    ("root_unaligned",
+      wU64 (wU64 vm2Orig 88 (rootPtrOf vm2Orig - 4)) (vm2Root - 4) 0x0005003800000000,
+      "invalid root object header", "invalid root object header"),
+    ("root_kid_not_array", wU64 vm2Orig (vm2Root + 16) vm2CiPtrs[0]!,
+      "invalid or out-of-bounds root child pointer at slot 1",
+      "invalid or out-of-bounds root child ptr"),
+    ("root_out_of_region", wU64 vm2Orig 88 (vm2Base + vm2Orig.size + 8),
+      "out-of-region rootPtr is not a valid 96-byte empty delta layer",
+      "invalid out-of-region rootPtr")
   ]
   let mut hdrBad : Array String := #[]
   for (lbl, bs, leanNeed, pyNeed) in hdrSpecs do
@@ -1393,7 +1504,46 @@ def runVM2 (ctx : HarnessCtx) : CoreM (Array Json × Expr) := do
         != s!"oleanBinaryInvalid/{leanNeed}" then
       hdrBad := hdrBad.push lbl
     pyCases := pyCases.push (mkPyCase lbl "VM2Base" #[hp] #[] false pyNeed "header_layers")
-  IO.println s!"VM2_header_parity: n={hdrSpecs.size} bad={hdrBad}"
+  -- Region objects: an `Array` whose size exceeds its capacity, and a
+  -- constructor object whose `m_cs_sz` is smaller than its object fields.
+  let cnArrOff := rU64 vm2Orig (vm2Root + 16) - vm2Base
+  let regionSpecs : Array (String × ByteArray × String × String) := #[
+    ("arr_size_gt_cap", wU64 vm2Orig (cnArrOff + 8) (rU64 vm2Orig (cnArrOff + 16) + 1),
+      "invalid object (tag=246)", "invalid object (tag 246)"),
+    ("ctor_cs_too_small", wU16 vm2Orig (idNameOff + 4) 16,
+      "invalid object (tag=1)", "invalid object (tag 1)")
+  ]
+  for (lbl, bs, leanNeed, pyNeed) in regionSpecs do
+    let rp := hdrDir / s!"{lbl}.olean"
+    IO.FS.writeBinFile rp bs
+    if binWhy (validateOleanBinaryChain `VM2Base #[bs] #[]) leanNeed
+        != s!"malformedOleanRegion/{leanNeed}" then
+      hdrBad := hdrBad.push lbl
+    pyCases := pyCases.push (mkPyCase lbl "VM2Base" #[rp] #[] false pyNeed "region_objects")
+  IO.println s!"VM2_header_parity: n={hdrSpecs.size + regionSpecs.size} bad={hdrBad}"
+
+  -- Artifact-shape parity: wrong part counts (Python) and a symlinked part
+  -- (Python and the live auditor CLI).
+  let symDir := tmpDir / "vm2_symlink_part"
+  IO.FS.createDirAll symDir
+  let vm2OrigPath := vm2Src / "VM2Base.olean"
+  let symPath := symDir / "VM2Base.olean"
+  let lnOut ← IO.Process.output {
+    cmd := "ln", args := #["-s", vm2OrigPath.toString, symPath.toString] }
+  if lnOut.exitCode != 0 then
+    throwError s!"ln -s failed: {lnOut.stderr}"
+  let (_, okSym, _, tagsSym, _) ← runAuditorCLI leanBin runnerPath childPath sysroot
+    reqDir "vm2_symlink_part" #[("VM2Base", #[symPath], #[])] #["VM2Base"] #["VM2Base"]
+  let whySym ← cliWhy reqDir "vm2_symlink_part" "is a symlink and resolves to"
+  let shapeNeed := "expected 1 or 3 olean and 0 or 2 IR parts"
+  pyCases := pyCases.push (mkPyCase "shape_symlink_part" "VM2Base" #[symPath] #[] false
+    "non-canonical olean part" "artifact_shape")
+  pyCases := pyCases.push (mkPyCase "shape_two_oleans" "VM2Base"
+    #[vm2OrigPath, vm2OrigPath] #[] false shapeNeed "artifact_shape")
+  pyCases := pyCases.push (mkPyCase "shape_one_ir" "VM2Base"
+    #[vm2OrigPath] #[vm2OrigPath] false shapeNeed "artifact_shape")
+  IO.println s!"VM2_symlink_part: ok={okSym} tags={tagsSym}"
+  IO.println s!"  why={whySym}"
   return (pyCases, badLam)
 
 def runVU3 (ctx : HarnessCtx) : CoreM (Array Json) := do
@@ -1426,8 +1576,10 @@ def runVU3 (ctx : HarnessCtx) : CoreM (Array Json) := do
   -- (label, Lean reason, Python reason, tampered bytes, run the isolated CLI)
   let surrL := "surrogate 3-byte UTF-8 sequence"
   let surrP := "surrogate 3-byte UTF-8"
-  let shapeL := "invalid object (tag=249)"
-  let shapeP := "invalid object (tag 249)"
+  -- Object-shape rows must be rejected by the shape check itself, not by a
+  -- later UTF-8 check on the same object (`|bare` / `[invalidUtf8Literal] in`).
+  let shapeL := "invalid object (tag=249)|bare"
+  let shapeP := "[invalidUtf8Literal] in"
   let utf8Vectors : Array (String × String × String × ByteArray × Bool) := #[
     ("lone_surrogate", surrL, surrP,
       patchStringBytes vu3Orig strLitOff #[0xED, 0xA0, 0x80] 1, true),
@@ -1454,14 +1606,18 @@ def runVU3 (ctx : HarnessCtx) : CoreM (Array Json) := do
     ("size_gt_capacity", shapeL, shapeP,
       wU64 vu3Orig (strLitOff + 8) (strCap + 1), false),
     ("capacity_past_region", shapeL, shapeP,
-      wU64 vu3Orig (strLitOff + 16) (1 <<< 40), false)
+      wU64 vu3Orig (strLitOff + 16) (1 <<< 40), false),
+    ("string_nonzero_rc", shapeL, shapeP, wU32 vu3Orig strLitOff 1, false)
   ]
   for (vLabel, whyLean, whyPy, vBytes, runCli) in utf8Vectors do
     let cDir := tmpDir / s!"vu3_{vLabel}"
     IO.FS.createDirAll cDir
     let cPath := cDir / "VU3Base.olean"
     IO.FS.writeBinFile cPath vBytes
-    let binRes := binWhy (validateOleanBinaryChain `VU3Base #[vBytes] #[]) whyLean
+    let vRes := validateOleanBinaryChain `VU3Base #[vBytes] #[]
+    let binRes := match whyLean.splitOn "|bare" with
+      | [needle, ""] => binWhyBare vRes needle
+      | _ => binWhy vRes whyLean
     pyCases := pyCases.push
       (mkPyCase s!"vu3_{vLabel}" "VU3Base" #[cPath] #[] false whyPy "vu3_strings")
     if runCli then
@@ -1609,6 +1765,39 @@ def runVU3 (ctx : HarnessCtx) : CoreM (Array Json) := do
   IO.println s!"VU3_inmem_mlength: honestOk={inMemHonestOk}"
   IO.println s!"  str={inMemStrRes}"
   IO.println s!"  expr={inMemExprRes}"
+
+  -- V-U3 in-memory twins: a forged-`m_length` `Literal.strVal`, and a forged
+  -- `MData.ofSyntax` atom string loaded from a patched `.olean`, each behind
+  -- an `Expr.equal` honest twin, so only the per-node integrity scan behind
+  -- the `StrictExprKey` memo hit can catch them.
+  let honestStrExpr : Expr := .lit (.strVal "ABCDEFGH")
+  let strKeyEq : Bool := (StrictExprKey.mk honestStrExpr) == (StrictExprKey.mk badStrExpr)
+  let strTwin := binWhy (validateExprInMemory (.app honestStrExpr badStrExpr)) mlNeed
+  let mdTwinDir := tmpDir / "vu3_mdata_mlength"
+  IO.FS.createDirAll mdTwinDir
+  IO.FS.writeBinFile (mdTwinDir / "VU3MData.olean") (wU64 vu3MdOrig (mdTokOff + 24) 9)
+  let forgedMd : Expr ← try
+      searchPathRef.set [System.FilePath.mk sysroot / "lib" / "lean"]
+      let arts : NameMap ImportArtifacts :=
+        ({} : NameMap ImportArtifacts).insert `VU3MData
+          (.ofArrays #[#[mdTwinDir / "VU3MData.olean"], #[]])
+      let mEnv ← importModules #[{ module := `VU3MData }] {} (trustLevel := 0)
+        (plugins := #[]) (loadExts := false) (level := .private) (arts := arts)
+      match mEnv.find? `vu3MDataDef with
+      | some (.defnInfo dv) => pure dv.value
+      | _ => throwError "expected vu3MDataDef defnInfo"
+    finally
+      searchPathRef.set savedSP
+  let honestMd : Expr :=
+    .mdata (({} : MData).insert `k (.ofSyntax (.atom .none "MDATATOK"))) (.lit (.natVal 0))
+  let mdNeed := "m_length (9) disagrees with UTF-8 scalar count (8)"
+  let mdKeyEq : Bool := (StrictExprKey.mk honestMd) == (StrictExprKey.mk forgedMd)
+  let mdHonest := binErrTag (validateExprInMemory (.app honestMd honestMd))
+  IO.println s!"VU3_inmem_str_twin: keyEq={strKeyEq}"
+  IO.println s!"  twin={strTwin}"
+  IO.println s!"VU3_inmem_mdata_twin: keyEq={mdKeyEq} honestPair={mdHonest}"
+  IO.println s!"  twin={binWhy (validateExprInMemory (.app honestMd forgedMd)) mdNeed}"
+  IO.println s!"  alone={binWhy (validateExprInMemory forgedMd) mdNeed}"
   return pyCases
 
 def runVF4 (ctx : HarnessCtx) (badLam : Expr) : CoreM (Array Json) := do
@@ -1616,7 +1805,8 @@ def runVF4 (ctx : HarnessCtx) (badLam : Expr) : CoreM (Array Json) := do
   -- V-F4: _kernel_fresh Prefix Guard & LocalContext / Kernel Query Validation
   let vf4Src := tmpDir / "vf4_src"
   compileFixture leanBin vf4Src "VF4Decl"
-    "prelude\nimport Init.Prelude\ndef _kernel_fresh : Nat := 0\n" childPath
+    ("prelude\nimport Init.Prelude\ndef _kernel_fresh : Nat := 0\n" ++
+     "def vf4UsesFresh : Nat := _kernel_fresh\n") childPath
   compileFixture leanBin vf4Src "VF4Binder"
     "prelude\nimport Init.Prelude\ndef vf4Binder (_kernel_fresh_x : Nat) : Nat := _kernel_fresh_x\n" childPath
   compileFixture leanBin vf4Src "VF4Level"
@@ -1631,6 +1821,11 @@ def runVF4 (ctx : HarnessCtx) (badLam : Expr) : CoreM (Array Json) := do
     let why ← cliWhy reqDir s!"vf4_{m}" needle
     IO.println s!"VF4_live_{m}: rc={rc} ok={ok} cat={cat} tags={tags}"
     IO.println s!"  why={why}"
+  -- An ordinary declaration whose body references the `_kernel_fresh`
+  -- constant is reported on its own (expression scan of `.const` names).
+  let whyRef ← cliWhy reqDir "vf4_VF4Decl"
+    "vf4UsesFresh (VF4Decl): expression carries forbidden _kernel_fresh name _kernel_fresh"
+  IO.println s!"VF4_live_reference: why={(whyRef.splitOn "MISSING").length == 1}"
 
   -- V-F4 near misses: only the reserved `_kernel_fresh` prefix is banned.
   -- `VF4Near` joins the untampered live batch as a false-positive control.
@@ -1776,7 +1971,8 @@ def runVF4 (ctx : HarnessCtx) (badLam : Expr) : CoreM (Array Json) := do
     auxDeclToFullName := ({} : FVarIdMap Name).insert ⟨`ghost_aux⟩ `Ghost
   }
   -- `fvarIdToDecl` carries `badLam` (same top Expr.Data and `Expr.equal` as
-  -- `honestLam` in `decls[0]`): only `localDeclIntegrityScan dMap` catches it.
+  -- `honestLam` in `decls[0]`): only the `localDeclIntegrityScan` passes over
+  -- the `fvarIdToDecl` entry (forward and reverse) can catch it.
   let honestLam : Expr :=
     .lam `x (.const ``Nat []) (.app (.const ``Nat.succ []) (.bvar 0)) .default
   let dHonSlot : LocalDecl := .cdecl 0 ⟨`a⟩ `a honestLam .default .default
@@ -2027,7 +2223,9 @@ def runVS5Exports (ctx : HarnessCtx) : CoreM (Array Json) := do
       fnSlot? := some (idx, fPtr, rU64 irCleanBytes (doff + 16), rU64 irCleanBytes (doff + 24))
   let some (fnSlotIdx, extFPtr, extXsPtr, extTyPtr) := fnSlot?
     | throwError "vs5ModFn IR.Decl not found in VS5ModClean.ir"
-  let (ex1, extDeclPtr) := appendIrExternDecl irCleanBytes extFPtr extXsPtr extTyPtr 1
+  -- Well-formed `ExternAttrData` (`arity? := none`, `entries := []`).
+  let (ex0, extDataPtr) := appendProd irCleanBytes 1 1
+  let (ex1, extDeclPtr) := appendIrExternDecl ex0 extFPtr extXsPtr extTyPtr extDataPtr
   let (ex2, newCleanDmArr) := appendArray ex1 (cleanDmElems.set! fnSlotIdx extDeclPtr)
   let (ex3, newCleanDmPair) := appendProd ex2 cleanDmExtPtr newCleanDmArr
   let (ex4, newCleanEnts) := appendArray ex3 (oldEnts.set! cleanDmIdx newCleanDmPair)
@@ -2681,6 +2879,17 @@ def runVN6Parity (ctx : HarnessCtx) : CoreM (Array Json) := do
   IO.println s!"VN6_lean_parity_4: other={lpOther}"
   IO.println s!"VN6_lean_parity_5: kernelOnly={lpReachK}"
   IO.println s!"  externalOnly={lpReachE}"
+  -- Reasons: an unreachable-`Nat.xor` injection and a plain disagreement carry
+  -- the same tag, so pin which branch fired.
+  let parityWhy (r : Except Violation NatBitwiseAxiomRegime) (needle : String) : Bool :=
+    binWhy r needle == s!"nanodaNatXorPropextMismatch/{needle}"
+  let spuriousWhy := parityWhy (checkNatXorPropextParity `t_spurious #[] #[``propext]
+    (NameSet.empty.insert ``Nat.add) #[``Nat.xor]) "via unreachable Nat.xor primitive target"
+  let reachKWhy := parityWhy (checkNatXorPropextParity `t_k #[``propext] #[] xorReach)
+    "second-kernel axiom parity mismatch"
+  let reachEWhy := parityWhy (checkNatXorPropextParity `t_e #[] #[``propext] xorReach)
+    "second-kernel axiom parity mismatch"
+  IO.println s!"VN6_lean_parity_6: reasons=({spuriousWhy},{reachKWhy},{reachEWhy})"
   IO.println s!"VN6_lean_parity_grid: n={grid.length} F={gridCount 'F'} P={gridCount 'P'} B={gridCount 'B'} U={gridCount 'U'} X={gridCount 'X'} E={gridCount 'E'}"
   return pyCases
 
@@ -2842,6 +3051,12 @@ VM2_twin_child: topEq=true eq=true keyEq=true res=forgedExprMData
   scan=forgedExprMData
   bin=forgedExprMData/forged Expr.m_data (tag=4)
   inQuot=forgedExprMData/forged Expr.m_data
+VM2_level_twin: keyEq=true honestPair=OK
+  twin=forgedLevelMData/forged Level.m_data
+  alone=forgedLevelMData/forged Level.m_data
+VM2_binder_name_twin: keyEq=true forged=true
+  twin=invalidUtf8Literal/m_length (2) disagrees with UTF-8 scalar count (1)
+  alone=invalidUtf8Literal/m_length (2) disagrees with UTF-8 scalar count (1)
 VM2_safety_in_range: bin=OK/OK ok=false
   tags=partialOrUnsafeRecDependency=1,unsafeDeclaration=1
   why=vm2Id (VM2Base): unsafe declaration
@@ -2860,7 +3075,9 @@ VM2_fuel0_4: fresh=auditFuelExhausted lctx=auditFuelExhausted
 VM2_bin_caps: n=7 binBad=#[] inMemBad=#[]
 VM2_cli_lvl_dag: compact=true rc=1 ok=false cat=policy
   tags=malformedOleanRegion=1,oleanBinaryInvalid=1 why=shared-DAG level blow-up
-VM2_header_parity: n=5 bad=#[]
+VM2_header_parity: n=15 bad=#[]
+VM2_symlink_part: ok=false tags=moduleProvenanceSpoofed=1
+  why=is a symlink and resolves to
 VU3_untampered_bin: OK
 VU3_lone_surrogate: rc=1 ok=false cat=policy
   bin=invalidUtf8Literal/surrogate 3-byte UTF-8 sequence
@@ -2897,6 +3114,8 @@ VU3_size_gt_capacity:
   bin=invalidUtf8Literal/invalid object (tag=249)
 VU3_capacity_past_region:
   bin=invalidUtf8Literal/invalid object (tag=249)
+VU3_string_nonzero_rc:
+  bin=invalidUtf8Literal/invalid object (tag=249)
 VU3_valid_utf8_swap: bin=forgedExprMData/forged Expr.m_data (tag=9)
 VU3_mdata_surr: hon=OK bin=invalidUtf8Literal rc=1 ok=false cat=policy
   tags=invalidUtf8Literal=1,oleanBinaryInvalid=1
@@ -2910,12 +3129,18 @@ VU3_direct_utf8_mdata: pos=true allNeg=true richMdOk=true
 VU3_inmem_mlength: honestOk=true
   str=m_length (99) disagrees with UTF-8 scalar count (8)
   expr=invalidUtf8Literal/m_length (99) disagrees with UTF-8 scalar count (8)
-VF4_live_VF4Decl: rc=1 ok=false cat=policy tags=kernelFreshCollision=1
+VU3_inmem_str_twin: keyEq=true
+  twin=invalidUtf8Literal/m_length (99) disagrees with UTF-8 scalar count (8)
+VU3_inmem_mdata_twin: keyEq=true honestPair=OK
+  twin=invalidUtf8Literal/m_length (9) disagrees with UTF-8 scalar count (8)
+  alone=invalidUtf8Literal/m_length (9) disagrees with UTF-8 scalar count (8)
+VF4_live_VF4Decl: rc=1 ok=false cat=policy tags=kernelFreshCollision=2
   why=declaration name carries forbidden _kernel_fresh component
 VF4_live_VF4Binder: rc=1 ok=false cat=policy tags=kernelFreshCollision=1
   why=expression carries forbidden _kernel_fresh name _kernel_fresh_x
 VF4_live_VF4Level: rc=1 ok=false cat=policy tags=kernelFreshCollision=1
   why=level parameter _kernel_fresh_u carries forbidden _kernel_fresh
+VF4_live_reference: why=true
 VF4_near_miss: clean=true hits=true expr=true
 VF4_payload_live: bin=OK rc=1 ok=false cat=policy
   tags=kernelFreshCollision=1,openExpression=1
@@ -3011,6 +3236,7 @@ VN6_lean_parity_3: spurious=nanodaNatXorPropextMismatch
 VN6_lean_parity_4: other=forgedExportedAxioms
 VN6_lean_parity_5: kernelOnly=nanodaNatXorPropextMismatch
   externalOnly=nanodaNatXorPropextMismatch
+VN6_lean_parity_6: reasons=(true,true,true)
 VN6_lean_parity_grid: n=192 F=3 P=3 B=3 U=15 X=96 E=72
 PY_tags: exact=True pos=True neg=False
 PY_tags_extracted: ['forgedQuotInfo', 'invalidUtf8Literal']
@@ -3024,6 +3250,7 @@ PY_parity_honest_3: both=propext_and_quot_sound/True
 PY_parity_spurious: rc=1 ['nanodaNatXorPropextMismatch']
 PY_parity_other: rc=1 ['forgedExportedAxioms']
 PY_parity_reachable_xor: kernelOnly=X externalOnly=X
+PY_parity_reasons: (True, True, True)
 PY_parity_bad_inputs: n=6 failClosed=6
 PY_parity_grid: n=192 F=3 P=3 B=3 U=15 X=96 E=72
 PY_parity_grid_equals_lean: True
@@ -3048,11 +3275,13 @@ PY_bin_vm2_fwd_ptr: ok=false rc=1
   why=escapes the region
 PY_bin_vs5_good_empty_delta: ok=true
 PY_bin_vn6_natbitwise_live: ok=true
-PY_grp_header_layers: n=7 rejected=7 bad=[]
+PY_grp_artifact_shape: n=3 rejected=3 bad=[]
+  tags=['moduleProvenanceSpoofed', 'oleanBinaryInvalid']
+PY_grp_header_layers: n=15 rejected=15 bad=[]
   tags=['oleanBinaryInvalid']
-PY_grp_region_objects: n=10 rejected=10 bad=[]
+PY_grp_region_objects: n=12 rejected=12 bad=[]
   tags=['malformedOleanRegion', 'oleanBinaryInvalid']
-PY_grp_vu3_strings: n=13 rejected=13 bad=[]
+PY_grp_vu3_strings: n=14 rejected=14 bad=[]
   tags=['invalidUtf8Literal', 'oleanBinaryInvalid']
 tmp_clean=true
 -/
