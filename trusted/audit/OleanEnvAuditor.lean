@@ -2186,10 +2186,10 @@ instance : Hashable StrictExprKey where
       | .proj s i _ => mixHash 12 (mixHash s.hash i.toUInt64)
     mixHash d extra
 
-/-- Validate a `Name` in memory against a shared `fuel` budget: recompute exact `Name.hash`,
-validate strict RFC 3629 UTF-8 on every `.str` component (charging 1 unit per component plus 1 unit
-per started 64-byte string block), optionally reject `_kernel_fresh` components, and return
-`(recomputedHash, remainingFuel)`. -/
+/-- Validate a `Name` in memory against a shared `fuel` budget and `nameComponentsCap`: recompute
+exact `Name.hash`, validate strict RFC 3629 UTF-8 on every `.str` component (charging 1 unit per
+component plus 1 unit per started 64-byte string block), optionally reject `_kernel_fresh`
+components, and return `(recomputedHash, remainingFuel)`. -/
 public def validateNameInMemoryCore (n : Name) (checkFresh : Bool := false)
     (fuel : Nat := 65536) : Except Violation (UInt64 × Nat) := do
   let exhausted : Violation := { tag := "auditFuelExhausted", decl := n, module := .anonymous,
@@ -2198,16 +2198,22 @@ public def validateNameInMemoryCore (n : Name) (checkFresh : Bool := false)
   let mut cur := n
   let mut rem := fuel
   let mut done := false
-  for _ in [0 : fuel + 1] do
+  for _ in [0 : min fuel nameComponentsCap + 1] do
     match cur with
     | .anonymous => done := true; break
     | .str p s =>
+      if parts.size >= nameComponentsCap then
+        throw { tag := "auditFuelExhausted", decl := n, module := .anonymous,
+                detail := s!"in-memory Name exceeds {nameComponentsCap} components" }
       let cost := s.utf8ByteSize / 64 + 2
       if cost > rem then throw exhausted
       rem := rem - cost
       parts := parts.push (cur, true, s, 0)
       cur := p
     | .num p v =>
+      if parts.size >= nameComponentsCap then
+        throw { tag := "auditFuelExhausted", decl := n, module := .anonymous,
+                detail := s!"in-memory Name exceeds {nameComponentsCap} components" }
       if rem == 0 then throw exhausted
       rem := rem - 1
       parts := parts.push (cur, false, "", v)
@@ -2809,6 +2815,10 @@ public def validateDeclLevelParams (ci : ConstantInfo) (m : Name) (fuel : Nat :=
       | .zero | .mvar _ => pure ()
     throw { tag := "auditFuelExhausted", decl := ci.name, module := m,
             detail := "Level.param scoping check exhausted fuel" }
+  -- Fail closed if no fuel remains to scan expressions, even when `ci.type` has no `Level`/`MData`.
+  if rem == 0 then
+    throw { tag := "auditFuelExhausted", decl := ci.name, module := m,
+            detail := "Level.param scoping check exhausted fuel" }
   -- Per-node check (never recursing into child `Expr`s): its work is bounded by `levelTreeCap`,
   -- `constLevelsCap` (summed `2 * levelTreeCap`), `mdataEntriesCap`, and `syntaxTreeCap`.
   let nodeFuel := rem
@@ -2848,12 +2858,47 @@ public def validateDeclLevelParams (ci : ConstantInfo) (m : Name) (fuel : Nat :=
 
 /-- Pointer-linear (`Expr.find?`) scan of an `Expr` for any `_kernel_fresh` component in
 `fvar`/`mvar`/`const`/`proj`/binder names (`lam`/`forallE`/`letE`) AND `Level.param`/`Level.mvar`
-names inside `.sort` and `.const` universe arguments, enforcing `levelTreeCap`, `constLevelsCap`,
-`mdataEntriesCap`, and `syntaxTreeCap` (each node's work is bounded by those caps; `fuel` is the
-per-node walk budget).
+names inside `.sort` and `.const` universe arguments, enforcing `nameComponentsCap`, `levelTreeCap`,
+`constLevelsCap`, `mdataEntriesCap`, and `syntaxTreeCap` (each node's work is bounded by those caps;
+`fuel` is the per-node walk budget, failing closed when `fuel == 0`).
 Returns `some offender` on hit, `none` if clean, or `.error` on fuel exhaustion. -/
 public def scanExprKernelFresh (root : Expr) (fuel : Nat := 1000000) :
     Except Violation (Option Name) := do
+  if fuel == 0 then
+    throw { tag := "auditFuelExhausted", decl := .anonymous, module := .anonymous,
+            detail := "kernel-fresh expression scan exhausted fuel" }
+  -- Iterative bounded `Name` walk enforcing both `rem0` and `nameComponentsCap`.
+  let checkNameFresh (n : Name) (rem0 : Nat) : Except Violation (Option Name × Nat) := do
+    let mut cur := n
+    let mut rem := rem0
+    let mut depth := 0
+    for _ in [0 : min rem0 nameComponentsCap + 1] do
+      match cur with
+      | .anonymous => return (none, rem)
+      | .str p s =>
+        if depth >= nameComponentsCap then
+          throw { tag := "auditFuelExhausted", decl := n, module := .anonymous,
+                  detail := s!"kernel-fresh name scan exceeds {nameComponentsCap} components" }
+        if rem == 0 then
+          throw { tag := "auditFuelExhausted", decl := n, module := .anonymous,
+                  detail := "kernel-fresh name scan exhausted fuel" }
+        rem := rem - 1
+        depth := depth + 1
+        if s == "_kernel_fresh" || s.startsWith "_kernel_fresh" then
+          return (some n, rem)
+        cur := p
+      | .num p _ =>
+        if depth >= nameComponentsCap then
+          throw { tag := "auditFuelExhausted", decl := n, module := .anonymous,
+                  detail := s!"kernel-fresh name scan exceeds {nameComponentsCap} components" }
+        if rem == 0 then
+          throw { tag := "auditFuelExhausted", decl := n, module := .anonymous,
+                  detail := "kernel-fresh name scan exhausted fuel" }
+        rem := rem - 1
+        depth := depth + 1
+        cur := p
+    throw { tag := "auditFuelExhausted", decl := n, module := .anonymous,
+            detail := "kernel-fresh name scan exhausted fuel" }
   let scanLevel (l : Level) (rem0 : Nat) (nodeCap : Nat := levelTreeCap) :
       Except Violation (Option Name × Nat × Nat) := do
     let mut lstack : Array Level := #[l]
@@ -2871,8 +2916,14 @@ public def scanExprKernelFresh (root : Expr) (fuel : Nat := 1000000) :
                 detail := s!"Level tree size exceeds {nodeCap} nodes (shared-DAG level blow-up)" }
       let cur := lstack.back!; lstack := lstack.pop
       match cur with
-      | .param nm => if hasKernelFreshComponent nm then return (some nm, rem, treeNodes)
-      | .mvar mv => if hasKernelFreshComponent mv.name then return (some mv.name, rem, treeNodes)
+      | .param nm =>
+        let (hit?, r') ← checkNameFresh nm rem
+        rem := r'
+        if let some off := hit? then return (some off, rem, treeNodes)
+      | .mvar mv =>
+        let (hit?, r') ← checkNameFresh mv.name rem
+        rem := r'
+        if let some off := hit? then return (some off, rem, treeNodes)
       | .succ u => lstack := lstack.push u
       | .max u v | .imax u v => lstack := (lstack.push v).push u
       | .zero => pure ()
@@ -2881,14 +2932,15 @@ public def scanExprKernelFresh (root : Expr) (fuel : Nat := 1000000) :
   -- Per-node check (never recursing into child `Expr`s), bounded by the structural caps.
   let nodeFresh (cur : Expr) : Except Violation (Option Name) := do
     match cur with
-    | .fvar fv => return if hasKernelFreshComponent fv.name then some fv.name else none
-    | .mvar mv => return if hasKernelFreshComponent mv.name then some mv.name else none
+    | .fvar fv => return (← checkNameFresh fv.name fuel).1
+    | .mvar mv => return (← checkNameFresh mv.name fuel).1
     | .sort u =>
       let (hit?, _, _) ← scanLevel u fuel levelTreeCap
       return hit?
     | .const c lvls =>
-      if hasKernelFreshComponent c then return some c
-      let mut r := fuel
+      let (hitC?, r0) ← checkNameFresh c fuel
+      if let some off := hitC? then return some off
+      let mut r := r0
       let mut lvlCount := 0
       let mut lvlBudget := 2 * levelTreeCap
       for u in lvls do
@@ -2901,9 +2953,9 @@ public def scanExprKernelFresh (root : Expr) (fuel : Nat := 1000000) :
         r := r'
         lvlBudget := lvlBudget - usedNodes
       return none
-    | .proj s _ _ => return if hasKernelFreshComponent s then some s else none
+    | .proj s _ _ => return (← checkNameFresh s fuel).1
     | .lam bn _ _ _ | .forallE bn _ _ _ | .letE bn _ _ _ _ =>
-      return if hasKernelFreshComponent bn then some bn else none
+      return (← checkNameFresh bn fuel).1
     | .mdata md _ =>
       let _ ← checkMDataTreeCaps md fuel
       return none
