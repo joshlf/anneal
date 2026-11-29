@@ -1327,6 +1327,18 @@ open MiniRustSpec.WideDstAndMaybeUninitMR
 
 @[reducible] def s1MrI8IntTy : IntType := ⟨.Signed, ⟨1⟩⟩
 @[reducible] def s1MrI8Ty : «Type» := .Int s1MrI8IntTy
+@[reducible] def s1MrU32IntTy : IntType := ⟨.Unsigned, ⟨4⟩⟩
+/-- Genuine MiniRust `char` validity type (`0..0xD800 ∪ 0xE000..0x110000`) via `Type.Enum` +
+`Discriminator.Branch` with `.Invalid` fallback: transmuting any surrogate `0xD800..=0xDFFF` or
+codepoint `≥ 0x110000` faults with real MiniRust `Type.decodeM` UB, while valid Unicode scalar
+values (including `0xE000..=0x10FFFF`) decode cleanly. -/
+@[reducible] def s1MrCharTy : «Type» :=
+  .Enum
+    ⟨[(0, { ty := u32Ty, tagger := ⟨[]⟩ })]⟩
+    s1MrU32IntTy
+    (.Branch ⟨0⟩ s1MrU32IntTy .Invalid
+      ⟨[((0, 0xD800), .Known 0), ((0xE000, 0x110000), .Known 0)]⟩)
+    ⟨4⟩ ⟨4⟩
 @[reducible] def s1MrPairU32Ty : «Type» :=
   .Tuple [(⟨0⟩, u32Ty), (⟨4⟩, u32Ty)] ⟨⟨8⟩, ⟨4⟩, none⟩ none
 @[reducible] def s1MrGuardedTy : «Type» :=
@@ -1511,16 +1523,18 @@ def s1MrProg30 : Program :=
      (bbId 1, ⟨s1FinishScalar (s1I8ToU64 (wdLd 5)), exitTerm, .Regular⟩)]
   mkProg [(fnId 0, main), (fnId 1, cmpFn)]
 
-/-- Case 30 companion (UB): invalid surrogate `char` `0xD800` fails `Assume` valid-char check. -/
+/-- Transmute `code : u32` into genuine MiniRust `s1MrCharTy` (`0..0xD800 ∪ 0xE000..0x110000`)
+and back to `u32`, exercising unmodified MiniRust `Type.decodeM` / `decodeDiscriminantM`. -/
+def s1MrProgTransmuteChar (code : Int) : Program :=
+  s1Prog [u32Ty, s1MrCharTy]
+    ([.Assign (wdLc 5) (cU32 code),
+      .Assign (wdLc 6) (.UnOp (.Cast (.Transmute s1MrCharTy)) (wdLd 5))] ++
+     s1FinishScalar (wdToU64 (.UnOp (.Cast (.Transmute u32Ty)) (wdLd 6))))
+
+/-- Case 30 companion (UB): invalid surrogate `char` `0xD800` fails real MiniRust `s1MrCharTy`
+`Transmute` validity decoding (mirroring `s1Case30InvalidCharMir`'s `.cast .transmute`). -/
 def s1MrProg30InvalidChar : Program :=
-  let main := mkFn
-    [(locId 0, u32Ty), (locId 1, mrU64Ty), (locId 2, mrU64Ty), (locId 3, mrU64Ty), (locId 4, mrU64Ty),
-     (locId 5, u32Ty)] [] (locId 0)
-    [(bbId 0, ⟨[.StorageLive (locId 5), .Assign (wdLc 5) (cU32 0xD800)],
-       .Intrinsic .Assume [.BinOp (.Rel .Lt) (wdLd 5) (cU32 0xD800)] unitPlaceExpr (some (bbId 1)),
-       .Regular⟩),
-     (bbId 1, ⟨s1FinishScalar (wdCU64 0), exitTerm, .Regular⟩)]
-  mkProg [(fnId 0, main)]
+  s1MrProgTransmuteChar 0xD800
 
 /-! ### `D3` MiniRust programs (`31..48`) -/
 
@@ -1574,6 +1588,23 @@ def s1MrProg35 : Program :=
        .Call (cFn 1) .Rust [.ByValue (cU32 7)] (wdLc 5) (some (bbId 1)) none, .Regular⟩),
      (bbId 1, ⟨s1FinishScalar (wdToU64 (wdLd 5)), exitTerm, .Regular⟩)]
   mkProg [(fnId 0, main), (fnId 1, rtFn)]
+
+/-- Case 35 companion (UB): nested `const_eval_select` (expecting `(argsTuple, constFn, rtFn)`)
+called with the unpacked 2-arg `(10u32, 32u32)` tuple from `s1Case35NestedSelectMir` triggers
+`createFrameM` ABI arity UB on BOTH `Mach` and `MachTB`. -/
+def s1MrProg35NestedSelect : Program :=
+  let nestedSelectFn := mkFn
+    [(locId 0, u32Ty), (locId 1, s1MrPairU32Ty), (locId 2, unitType), (locId 3, unitType)]
+    [locId 1, locId 2, locId 3] (locId 0)
+    [(bbId 0, ⟨[.Assign (wdLc 0) (cU32 0)], .Return, .Regular⟩)]
+  let main := mkFn
+    [(locId 0, u32Ty), (locId 1, mrU64Ty), (locId 2, mrU64Ty), (locId 3, mrU64Ty), (locId 4, mrU64Ty),
+     (locId 5, u32Ty)] [] (locId 0)
+    [(bbId 0, ⟨[.StorageLive (locId 5)],
+       .Call (cFn 1) .Rust [.ByValue (cU32 10), .ByValue (cU32 32)] (wdLc 5) (some (bbId 1)) none,
+       .Regular⟩),
+     (bbId 1, ⟨s1FinishScalar (wdToU64 (wdLd 5)), exitTerm, .Regular⟩)]
+  mkProg [(fnId 0, main), (fnId 1, nestedSelectFn)]
 
 /-- Helper: assemble wide raw pointer over `[10, 20, 30, 40]` at locals `5` (arr), `6` (thin), `7` (wide). -/
 def s1MrWideArr (len : Int) : List Statement :=
@@ -2051,15 +2082,28 @@ theorem mrS1_trusted_agreement (tb : Bool) (idx : Nat) :
   · have hGe : mrS1CaseCount ≤ idx := Nat.le_of_not_lt hi
     rw [mrS1Observe_out_of_range tb idx hGe, mrS1TrustedObserve_out_of_range tb idx hGe]
 
-/-- MiniRust companion checks: invalid-`char` UB (`s1MrProg30InvalidChar`) and non-vacuous
-`Guarded::drop` sentinel (`s1MrProgGuardedDropDirect` = `okScalar 999`) on BOTH `Mach` and `MachTB`. -/
+/-- MiniRust companion checks (matching all 3 Trusted companions + `s1MrCharTy` boundary
+non-vacuity on BOTH `Mach` and `MachTB`):
+1. Invalid surrogate `char` `0xD800` (and `0xDFFF`, `0x110000`) faults with real `Type.decodeM` UB,
+   while valid upper-plane `char`s (`0xE000`, `0x10FFFF`) decode cleanly;
+2. Nested `const_eval_select` companion (`s1MrProg35NestedSelect`) faults with `createFrameM` UB;
+3. Non-vacuous `Guarded::drop` sentinel (`s1MrProgGuardedDropDirect`) returns `okScalar 999`. -/
 theorem mrS1_companions :
     s1Run false s1MrProg30InvalidChar = .ub ∧ s1Run true s1MrProg30InvalidChar = .ub ∧
+    s1Run false (s1MrProgTransmuteChar 0xE000) = .okScalar 0xE000 ∧
+    s1Run false (s1MrProgTransmuteChar 0x10FFFF) = .okScalar 0x10FFFF ∧
+    s1Run false (s1MrProgTransmuteChar 0xDFFF) = .ub ∧
+    s1Run false (s1MrProgTransmuteChar 0x110000) = .ub ∧
+    s1Run false s1MrProg35NestedSelect = .ub ∧ s1Run true s1MrProg35NestedSelect = .ub ∧
     s1Run false s1MrProgGuardedDropDirect = .okScalar 999 ∧
     s1Run true s1MrProgGuardedDropDirect = .okScalar 999 := by
-  refine ⟨?_, ?_, ?_, ?_⟩ <;> kernel_rfl
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;> kernel_rfl
 
-/-! ## §3. Universal Symbolic Correspondence Theorems (100% Constructive `[propext, Quot.sound]`) -/
+/-! ## §3. Universal Symbolic Correspondence Theorems
+
+`D2`, `D3`, `D4`, and the exhaustive 15-intrinsic theorem are 100% constructive
+(`[propext, Quot.sound]` only); the 10 `D1` symbolic arithmetic/shift theorems inherit
+`Classical.choice` solely from upstream `MiniRustSpec.Correspondence.{Arith,AnnealEval}`. -/
 
 section SymbolicCorrespondence
 
@@ -2865,9 +2909,10 @@ theorem mr_threeWayCompare_char_total_order_laws (c₁ c₂ c₃ : Char) :
 
 /-- **`rust#164472` pure repeatability theorem**: `evalThreeWayCompare` is a pure mathematical
 function of its scalar operands and signedness (memory-free, deterministic, identical across
-repeated calls), and `evalNonSelectIntrinsicCall .threeWayCompare` into a direct local destination
-leaves `s.memory.borrows` / globals completely unchanged (when `borrows = []`), contrasting with
-`s1Case29Mir` (`okPair 255 1`) vs `s1Case28Mir` (`okPair 255 255`). -/
+repeated calls), `evalNonSelectIntrinsicCall .threeWayCompare` into a direct local destination
+preserves `s.memory` completely when `s.memory.borrows = []` (leaving globals/callees untouched),
+and in BOTH `basic` and `treeBorrows` modes Case `28` (`okPair 255 255`) contrasts with stateful
+Case `29` (`okPair 255 1`) on Trusted and MiniRust. -/
 theorem mr_threeWayCompare_pure_repeatability
     (s : MachineState) (target : ResolvedCallTarget) (decls : List LocalDecl)
     (layouts : LayoutTable) (argOps : List Operand) (lhs rhs : ScalarInt)
@@ -2878,16 +2923,38 @@ theorem mr_threeWayCompare_pure_repeatability
     evalNonSelectIntrinsicCall .threeWayCompare s target decls layouts argOps
         [.scalar lhs, .scalar rhs] locals' { local_ := dst, projection := [] } targetBb =
       writeIntrinsicReturn s locals' { local_ := dst, projection := [] } targetBb (.scalar outSc) ∧
-    mrS1TrustedObserve false 28 = .okPair 255 255 ∧
-    mrS1TrustedObserve false 29 = .okPair 255 1 ∧
-    mrS1Observe false 28 = .okPair 255 255 ∧
-    mrS1Observe false 29 = .okPair 255 1 := by
-  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+    (∀ updatedLocals,
+      s.memory.borrows = [] →
+      writePlaceValue locals' [] { local_ := dst, projection := [] } (.scalar outSc)
+          (callStack := s.memory.callStack) = .ok updatedLocals →
+      writeIntrinsicReturn s locals' { local_ := dst, projection := [] } targetBb (.scalar outSc) =
+        MirStepNode.step {
+          frame := { s.frame with blockIdx := targetBb, stmtIdx := 0, locals := updatedLocals }
+          memory := s.memory
+        }) ∧
+    (∀ tb : Bool,
+      mrS1TrustedObserve tb 28 = .okPair 255 255 ∧
+      mrS1TrustedObserve tb 29 = .okPair 255 1 ∧
+      mrS1Observe tb 28 = .okPair 255 255 ∧
+      mrS1Observe tb 29 = .okPair 255 1) := by
+  refine ⟨?_, ?_, ?_⟩
   · simp [evalNonSelectIntrinsicCall, hSign, writeIntrinsicScalarResult, hEval]
-  · rw [mrS1TrustedObserve_eq_expected false 28 (by decide)]; rfl
-  · rw [mrS1TrustedObserve_eq_expected false 29 (by decide)]; rfl
-  · rw [mrS1_trusted_agreement false 28, mrS1TrustedObserve_eq_expected false 28 (by decide)]; rfl
-  · rw [mrS1_trusted_agreement false 29, mrS1TrustedObserve_eq_expected false 29 (by decide)]; rfl
+  · intro updatedLocals hB hW
+    simp only [writeIntrinsicReturn, hB, hW, invalidateDirectDestWriteBorrows]
+  · intro tb
+    cases tb with
+    | false =>
+      refine ⟨?_, ?_, ?_, ?_⟩
+      · rw [mrS1TrustedObserve_eq_expected false 28 (by decide)]; rfl
+      · rw [mrS1TrustedObserve_eq_expected false 29 (by decide)]; rfl
+      · rw [mrS1_trusted_agreement false 28, mrS1TrustedObserve_eq_expected false 28 (by decide)]; rfl
+      · rw [mrS1_trusted_agreement false 29, mrS1TrustedObserve_eq_expected false 29 (by decide)]; rfl
+    | true =>
+      refine ⟨?_, ?_, ?_, ?_⟩
+      · rw [mrS1TrustedObserve_eq_expected true 28 (by decide)]; rfl
+      · rw [mrS1TrustedObserve_eq_expected true 29 (by decide)]; rfl
+      · rw [mrS1_trusted_agreement true 28, mrS1TrustedObserve_eq_expected true 28 (by decide)]; rfl
+      · rw [mrS1_trusted_agreement true 29, mrS1TrustedObserve_eq_expected true 29 (by decide)]; rfl
 
 /-! ### `D3` Universal Laws (`ub_checks`, `const_eval_select`, `size_of_val`, `align_of_val`) -/
 
@@ -3026,8 +3093,10 @@ theorem mr_typeLayout_thin_and_slice :
    returns `.ok (.ptr p 8) locals` — leaving `locals` completely unchanged (source stays live &
    copyable) and never invoking drop glue or altering borrows/pointee state.
 2. In MiniRust, `TreeBorrowsMemory.retag_ptr` on `.Raw _` is universally a no-op (zero TB access).
-3. In Trusted `evalTerminator`, `.drop { local_ := l, projection := [] }` on a live local only
-   de-initializes slot `l` without calling any callee in `s.memory.callees`. -/
+3. In Trusted `evalTerminator`, `.drop { local_ := l, projection := [] } target unwind` on a live
+   local (with no active protectors) transitions directly to `target`, de-initializing ONLY slot `l`
+   without consulting `s.memory.callees` (even when `s1GuardedDrop ∈ s.memory.callees`) and leaving
+   `s.memory.globals` and `s.memory.callees` completely untouched! -/
 theorem mr_rawPtr_copy_drop_inertia_universal
     (locals : List LocalSlot) (l : Nat) (p : ProvenancePtr)
     (borrows : List BorrowEntry) (globals : List CapturedAllocation)
@@ -3037,14 +3106,32 @@ theorem mr_rawPtr_copy_drop_inertia_universal
     (tbm : TreeBorrowsMemory x86_64) (frameExtra : TreeBorrowsFrameExtra)
     (ptr : Pointer TreeBorrowsProvenance) (metaKind : PointerMetaKind)
     (fnEntry fnImplicitWrites : Bool)
-    (vtableLookup : ThinPointer TreeBorrowsProvenance → Interp VTable) :
+    (vtableLookup : ThinPointer TreeBorrowsProvenance → Interp VTable)
+    (s : MachineState) (currentBody : Option CapturedMir) (target : BasicBlockIdx)
+    (unwind : UnwindAction) (span : String) (dropLocals : List LocalSlot)
+    (hDropSlot : Trusted.Sequence.get? s.frame.locals l = .some (.init (.ptr p 8)))
+    (hDropSet : Trusted.Sequence.set? s.frame.locals l .uninit = .some dropLocals)
+    (hNoProt : s.memory.activeProtectors = []) :
     evalOperand locals (.copy { local_ := l, projection := [] })
         borrows globals layouts callerLocals decls callStack =
       .ok (.ptr p 8) locals ∧
     TreeBorrowsMemory.retag_ptr tbm frameExtra ptr (.Raw metaKind) fnEntry fnImplicitWrites vtableLookup =
-      .ok (ptr, tbm, frameExtra) := by
-  refine ⟨?_, rfl⟩
-  simp [evalOperand, readProjectedValue, hSlot]
+      .ok (ptr, tbm, frameExtra) ∧
+    MirSemantics.evalTerminator s
+        { kind := .drop { local_ := l, projection := [] } target unwind, span := span }
+        currentBody =
+      MirStepNode.step {
+        s with
+        frame := { blockIdx := target, stmtIdx := 0, locals := dropLocals }
+        memory := {
+          s.memory with
+          borrows := invalidateConflictingBorrows s.memory.borrows l .none
+            (Trusted.Sequence.length s.memory.callStack)
+        }
+      } := by
+  refine ⟨?_, rfl, ?_⟩
+  · simp [evalOperand, readProjectedValue, hSlot]
+  · simp only [MirSemantics.evalTerminator, hDropSlot, hDropSet, hNoProt]
 
 /-- **Universal `slice::from_raw_parts` `checkPtrM` UB laws** on `Mach` & `MachTB`:
 for `&[u32]` (`mrSliceU32Pointee`), `checkPtrM` universally faults with UB on:
@@ -3382,7 +3469,9 @@ run_cmd do
       (ns ++ `mr_evalSliceSizeOfVal_correspondence, `MiniRustSpec.Interp.LayoutStrategy.compute_size_and_align),
       (ns ++ `mr_typeLayout_thin_and_slice, `MiniRustSpec.Interp.Type.layout),
       (ns ++ `mr_rawPtr_copy_drop_inertia_universal, `Trusted.Rustc.V2026_06_01.MirSemantics.evalOperand),
+      (ns ++ `mr_rawPtr_copy_drop_inertia_universal, `Trusted.Rustc.V2026_06_01.MirSemantics.evalTerminator),
       (ns ++ `mr_rawPtr_copy_drop_inertia_universal, `MiniRustSpec.Interp.TreeBorrowsMemory.retag_ptr),
+      (ns ++ `mrS1_companions, `MiniRustSpec.Interp.stepM),
       (ns ++ `mr_slice_checkPtrM_ub_laws, `MiniRustSpec.Interp.checkPtrM),
       (ns ++ `mr_all_15_stage1_extra_intrinsics_covered, `Trusted.Rustc.V2026_06_01.MirSemantics.classifyRustIntrinsic?) ]
   for (thm, req) in bridgeReq do

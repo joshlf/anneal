@@ -1350,6 +1350,7 @@ def s1LmTyPtrSliceU32 : Miri.MIR.TyId := 222
 def s1LmTyPtrStr : Miri.MIR.TyId := 223
 def s1LmTyPtrExtern : Miri.MIR.TyId := 224
 def s1LmTyPtrDyn : Miri.MIR.TyId := 225
+def s1LmTyRawConstGuarded : Miri.MIR.TyId := 226
 
 def s1LmLayU8 : LocalLayout := ⟨s1LmTyU8, scalarLayoutData 1 false⟩
 def s1LmLayI8 : LocalLayout := ⟨s1LmTyI8, scalarLayoutData 1 true⟩
@@ -1447,6 +1448,7 @@ def s1LmLayoutOf (ty : Miri.MIR.TyId) : Except StepError LocalLayout :=
   else if ty == s1LmTyPtrStr then .ok (s1LmWidePtrLay s1LmTyPtrStr)
   else if ty == s1LmTyPtrExtern then .ok (s1LmThinPtrLay s1LmTyPtrExtern)
   else if ty == s1LmTyPtrDyn then .ok (s1LmWidePtrLay s1LmTyPtrDyn)
+  else if ty == s1LmTyRawConstGuarded then .ok (s1LmThinPtrLay s1LmTyRawConstGuarded)
   else .error (.unsupported "unknown Stage1ExtraIntrinsics TyId")
 
 def s1LmPointeeOf (ty : Miri.MIR.TyId) : Except StepError LocalLayout :=
@@ -1459,6 +1461,7 @@ def s1LmPointeeOf (ty : Miri.MIR.TyId) : Except StepError LocalLayout :=
   else if ty == s1LmTyPtrExtern then .ok s1LmLayExtern
   else if ty == s1LmTyPtrDyn then .ok s1LmLayDyn
   else if ty == s1LmTyRawMutGuarded then .ok s1LmLayGuarded
+  else if ty == s1LmTyRawConstGuarded then .ok s1LmLayGuarded
   else .error (.unsupported "not a pointer TyId")
 
 /-! ### Vendored `ScalarOpsHooks`, `DynamicLayoutHooks`, and `IntrinsicHooks` -/
@@ -1800,6 +1803,42 @@ def s1FixConstBits : Trusted.Rustc.V2026_06_01.MirAst.Operand → Option Nat
     | _ => none
   | _ => none
 
+/-- Resolve constant scalar bits assigned directly to local `loc` in block `0` of `body`
+(including 1-hop `.cast .transmute (.copy src) _`, used by `s1Case28Mir` and
+`s1Case30InvalidCharMir`). -/
+def s1FixLocalConstBits (body : Trusted.Rustc.V2026_06_01.MirAst.CapturedMir) (loc : Nat) :
+    Option Nat :=
+  match body.basicBlocks with
+  | b :: _ =>
+    let direct (k : Nat) : Option Nat :=
+      b.statements.foldl (fun acc s =>
+        match s.kind with
+        | .assign p (.use op) =>
+          if p.local_ == k && p.projection.isEmpty then s1FixConstBits op else acc
+        | _ => acc) none
+    match direct loc with
+    | some v => some v
+    | none =>
+      b.statements.foldl (fun acc s =>
+        match s.kind with
+        | .assign p (.cast .transmute (.copy src) _) =>
+          if p.local_ == loc && p.projection.isEmpty && src.projection.isEmpty then
+            direct src.local_
+          else acc
+        | _ => acc) none
+  | [] => none
+
+/-- Constant scalar bits of a shared-fixture operand, resolving both direct constants and copies
+of block-0 constant locals (`s1Case28Mir`, `s1Case30InvalidCharMir`). -/
+def s1FixOperandBits (body : Trusted.Rustc.V2026_06_01.MirAst.CapturedMir) :
+    Trusted.Rustc.V2026_06_01.MirAst.Operand → Option Nat
+  | .constant c =>
+    match c.val with
+    | .scalar (.int si) => some si.bits
+    | _ => none
+  | .copy p => if p.projection.isEmpty then s1FixLocalConstBits body p.local_ else none
+  | .move p => if p.projection.isEmpty then s1FixLocalConstBits body p.local_ else none
+
 /-- rustc `LowerIntrinsics` image of each binary `Stage1ExtraIntrinsic` path (`none` otherwise). -/
 def s1LowerBinIntrinsic (path : String) : Option Miri.MIR.BinOp :=
   if path = "core::intrinsics::wrapping_add" then some .Add
@@ -1820,7 +1859,13 @@ def s1LmLayOfRigid : Trusted.Rustc.V2026_06_01.MirAst.RigidTy → Option LocalLa
   | .uint .u8 => some s1LmLayU8
   | .int .i8 => some s1LmLayI8
   | .uint .u32 => some s1LmLayU32
+  | .uint .u64 => some s1LmLayU64
+  | .uint .usize => some s1LmLayUsize
+  | .int .isize => some s1LmLayIsize
+  | .bool => some s1LmLayBool
   | .char => some s1LmLayChar
+  | .tuple [] => some s1LmLayUnit
+  | .tuple [.uint .u32, .uint .u32] => some s1LmLayPairU32
   | _ => none
 
 /-- Destination layout of a lowered binary intrinsic (`Ordering` for `Cmp`, else the LHS type). -/
@@ -1840,7 +1885,7 @@ def s1FixBinCall (body : Trusted.Rustc.V2026_06_01.MirAst.CapturedMir) (bb : Nat
     | .call (.constant c) [a, d] _ _ _ =>
       match c.ty.kind with
       | .fnDef path tys =>
-        match s1LowerBinIntrinsic path, tys, s1FixConstBits a, s1FixConstBits d with
+        match s1LowerBinIntrinsic path, tys, s1FixOperandBits body a, s1FixOperandBits body d with
         | some op, [t], some x, some y =>
           match s1LmLayOfRigid t with
           | some l => some (op, l, l, s1LmDstLay op l, x, y)
@@ -1860,6 +1905,48 @@ def s1RunFixArith (body : Trusted.Rustc.V2026_06_01.MirAst.CapturedMir) (bb : Na
   match s1FixBinCall body bb with
   | some (op, l, r, d, x, y) => s1RunArith op l r d x y
   | none => .error (.unsupported "shared fixture call outside the binary Stage1ExtraIntrinsic fragment")
+
+/-- LeanMiri `LocalLayout` of a shared-fixture operand (`none` if outside the supported fragment). -/
+def s1FixOperandLay (body : Trusted.Rustc.V2026_06_01.MirAst.CapturedMir) :
+    Trusted.Rustc.V2026_06_01.MirAst.Operand → Option LocalLayout
+  | .constant c => s1LmLayOfRigid c.ty.kind
+  | .copy p =>
+    if p.projection.isEmpty then
+      (body.localDecls[p.local_]?).bind fun d => s1LmLayOfRigid d.ty.kind
+    else none
+  | .move p =>
+    if p.projection.isEmpty then
+      (body.localDecls[p.local_]?).bind fun d => s1LmLayOfRigid d.ty.kind
+    else none
+
+/-- Map a shared-fixture pointee `RigidTy` to `(ptrTy, isWide)` for `size_of_val` / `align_of_val`. -/
+def s1FixPtrTyOfPointee : Trusted.Rustc.V2026_06_01.MirAst.RigidTy → Option (Miri.MIR.TyId × Bool)
+  | .uint .u32 => some (s1LmTyPtrU32, false)
+  | .tuple [] => some (s1LmTyPtrUnit, false)
+  | .tuple [.uint .u32, .uint .u32] => some (s1LmTyPtrPairU32, false)
+  | .uint .u64 => some (s1LmTyPtrU64, false)
+  | .slice (.uint .u32) => some (s1LmTyPtrSliceU32, true)
+  | .str => some (s1LmTyPtrStr, true)
+  | .foreign _ => some (s1LmTyPtrExtern, false)
+  | .dynamic _ => some (s1LmTyPtrDyn, true)
+  | _ => none
+
+/-- Extract the wide-pointer metadata scalar bits assigned to local `loc` in block `0` of `body`
+(from `.aggregate (.rawPtr _ _) [_, metaOp]`, defaulting to `0` for vtable pointer metadata). -/
+def s1FixWideMetaBits (body : Trusted.Rustc.V2026_06_01.MirAst.CapturedMir) (loc : Nat) :
+    Option Nat :=
+  match body.basicBlocks with
+  | b :: _ =>
+    b.statements.foldl (fun acc s =>
+      match s.kind with
+      | .assign p (.aggregate (.rawPtr _ _) [_, metaOp]) =>
+        if p.local_ == loc && p.projection.isEmpty then
+          match s1FixOperandBits body metaOp with
+          | some n => some n
+          | none => some 0
+        else acc
+      | _ => acc) none
+  | [] => none
 
 /-- Run unmodified vendored `Miri.Interpreter.Intrinsics.eval` for `"size_of_val"` or
 `"align_of_val"` on a thin pointer of type `ptrTy`. -/
@@ -1891,6 +1978,37 @@ def s1RunWideSizeAlign (name : String) (ptrTy : Miri.MIR.TyId) (metaBits : Nat) 
     let b ← (resSc.toBits (Size.ofBytes 8)).mapError ScalarOps.scalarError
     pure b.toNat
   | .ok _ _ => .error (.unsupported "unhandled wide layout intrinsic")
+
+/-- Run unmodified vendored `Miri.Interpreter.Intrinsics.eval` (`"size_of_val"` / `"align_of_val"`)
+reading the intrinsic name, generic pointee type, and (for wide pointers) metadata length directly
+off block `bb` of the SHARED fixture `body`. -/
+def s1RunFixSizeAlign (body : Trusted.Rustc.V2026_06_01.MirAst.CapturedMir) (bb : Nat) :
+    Except StepError Nat :=
+  match body.basicBlocks[bb]? with
+  | none => .error (.unsupported "missing block in size/align fixture")
+  | some b =>
+    match b.terminator.kind with
+    | .call (.constant c) [arg] _ _ _ =>
+      match c.ty.kind with
+      | .fnDef path [pointee] =>
+        let name? : Option String :=
+          if path = "core::intrinsics::size_of_val" then some "size_of_val"
+          else if path = "core::intrinsics::align_of_val" then some "align_of_val"
+          else none
+        match name?, s1FixPtrTyOfPointee pointee with
+        | some name, some (ptrTy, false) => s1RunThinSizeAlign name ptrTy
+        | some name, some (ptrTy, true) =>
+          match arg with
+          | .copy p =>
+            if p.projection.isEmpty then
+              match s1FixWideMetaBits body p.local_ with
+              | some metaBits => s1RunWideSizeAlign name ptrTy metaBits
+              | none => .error (.unsupported "missing wide-pointer metadata in shared fixture")
+            else .error (.unsupported "projected arg in wide size/align fixture")
+          | _ => .error (.unsupported "non-copy arg in wide size/align fixture")
+        | _, _ => .error (.unsupported "unsupported size/align intrinsic or pointee")
+      | _ => .error (.unsupported "non-size/align call terminator")
+    | _ => .error (.unsupported "non-unary size/align call terminator")
 
 /-- Run unmodified vendored `Miri.Interpreter.Intrinsics.eval` for `"needs_drop"` on `ty`. -/
 def s1RunNeedsDrop (ty : Miri.MIR.TyId) : Except StepError Bool := do
@@ -2052,7 +2170,31 @@ def s1RunCallArityCheck (callerArgLays calleeArgLays : Array LocalLayout)
   | .error (.undefinedBehavior _) () => .ub
   | .error _ () => .unsupported
 
-/-! ### `D3` Case `33` (`const_eval_select` runtime body) & Case `36` (opaque callee) via vendored `Step.step` -/
+/-- Fixture-driven arity / ABI mismatch check through unmodified vendored
+`Miri.Interpreter.Call.initStackFrame`: reads caller argument layouts directly off block `0`'s
+call terminator in `body` (or, when `firstArgOnly := true`, the first argument of
+`const_eval_select`) and checks them against `calleeArgLays`. -/
+def s1RunFixArityCheck (body : Trusted.Rustc.V2026_06_01.MirAst.CapturedMir)
+    (calleeArgLays : Array LocalLayout) (retLay : LocalLayout)
+    (firstArgOnly : Bool := false) : LmS1Obs :=
+  match body.basicBlocks[0]? with
+  | none => .unsupported
+  | some b =>
+    match b.terminator.kind with
+    | .call _ args _ _ _ =>
+      let selected := if firstArgOnly then args.take 1 else args
+      match selected.mapM (s1FixOperandLay body) with
+      | some lays => s1RunCallArityCheck lays.toArray calleeArgLays retLay
+      | none => .unsupported
+    | _ => .unsupported
+
+/-- Extract the parameter `LocalLayout`s of a shared callee fixture (`localDecls[1..argCount]`). -/
+def s1FixCalleeArgLays (callee : Trusted.Rustc.V2026_06_01.MirAst.CapturedMir) :
+    Option (Array LocalLayout) :=
+  ((callee.localDecls.drop 1).take callee.argCount).mapM (fun d => s1LmLayOfRigid d.ty.kind)
+    |>.map List.toArray
+
+/-! ### `D3` `const_eval_select` (`33`, `34`, `36`, nested companion) via vendored `Step.step` & `Intrinsics.arithmetic` -/
 
 /-- Operands of the first `tuple` aggregate assigned in block `0` of a shared fixture (the packed
 `const_eval_select` argument tuple). -/
@@ -2065,6 +2207,41 @@ def s1FixTupleOperands (body : Trusted.Rustc.V2026_06_01.MirAst.CapturedMir) :
       | .assign _ (.aggregate .tuple ops) => ops
       | _ => acc) []
   | [] => []
+
+/-- Runtime-branch callee operand (3rd argument of `const_eval_select`) in block `0` of `body`. -/
+def s1FixSelectRtCallee (body : Trusted.Rustc.V2026_06_01.MirAst.CapturedMir) :
+    Option Trusted.Rustc.V2026_06_01.MirAst.Operand :=
+  match body.basicBlocks with
+  | b :: _ =>
+    match b.terminator.kind with
+    | .call _ [_, _, rtOp] _ _ _ => some rtOp
+    | _ => none
+  | [] => none
+
+/-- Fixture-driven `const_eval_select` runtime intrinsic dispatch (Case `34`): reads the 3rd
+argument (`called_at_rt` intrinsic `fnDef path tys`) and unpacked tuple operands directly off
+`body`, lowers via `s1LowerBinIntrinsic`, and runs unmodified vendored `Intrinsics.arithmetic`. -/
+def s1RunFixSelectIntrinsic (body : Trusted.Rustc.V2026_06_01.MirAst.CapturedMir) :
+    Except StepError Nat :=
+  match s1FixSelectRtCallee body, s1FixTupleOperands body with
+  | some (.constant c), [a, d] =>
+    match c.ty.kind with
+    | .fnDef path [t] =>
+      match s1LowerBinIntrinsic path, s1LmLayOfRigid t,
+            s1FixOperandBits body a, s1FixOperandBits body d with
+      | some op, some l, some x, some y => s1RunArith op l l (s1LmDstLay op l) x y
+      | _, _, _, _ => .error (.unsupported "unsupported select runtime intrinsic")
+    | _ => .error (.unsupported "non-fnDef select runtime intrinsic")
+  | _, _ => .error (.unsupported "malformed const_eval_select runtime intrinsic fixture")
+
+/-- Fixture-driven nested `const_eval_select` companion check (`s1Case35NestedSelectMir`): reads
+the unpacked tuple operands (`(10u32, 32u32)`) off `s1Case35NestedSelectMir` and checks them
+against `const_eval_select`'s 3-argument signature via vendored `Call.initStackFrame`. -/
+def s1RunFixNestedSelectArity (body : Trusted.Rustc.V2026_06_01.MirAst.CapturedMir) : LmS1Obs :=
+  match (s1FixTupleOperands body).mapM (s1FixOperandLay body) with
+  | some lays =>
+    s1RunCallArityCheck lays.toArray #[s1LmLayPairU32, s1LmLayUnit, s1LmLayUnit] s1LmLayU32
+  | none => .unsupported
 
 /-- Runtime-selected body of `s1Case33Mir`: the SHARED runtime callee `s1RtFnAdd` itself (body
 unchanged), with its unpacked arguments read off the SHARED `s1Case33Mir` argument tuple
@@ -2082,6 +2259,17 @@ def s1Case33RtStepMir : Trusted.Rustc.V2026_06_01.MirAst.CapturedMir :=
       | b :: rest => { b with statements := init.map s1St ++ b.statements } :: rest
       | [] => [] }
 
+/-- Runtime-selected body of `s1Case36Mir` (Case `36`): lowers `const_eval_select` directly to a
+call to its runtime callee operand (`s1::opaque_rt_fn`, read off `s1Case36Mir`) with the unpacked
+argument tuple (`[10u32, 32u32]`), so vendored `Step.step` genuinely hits `.unsupported` on the
+unlinked opaque external callee `s1::opaque_rt_fn` (not on unlowered `const_eval_select`). -/
+def s1Case36RtStepMir : Trusted.Rustc.V2026_06_01.MirAst.CapturedMir :=
+  let ops := s1FixTupleOperands s1Case36Mir
+  let rtOp := (s1FixSelectRtCallee s1Case36Mir).getD (s1FnOp "s1::missing_rt_callee")
+  s1Body "s1::case36_rt_selected" 0 [s1U32Ty]
+    [s1Bb [] (.call rtOp ops (s1Loc 0) (some 1) .continue_),
+     s1Bb [] .return_]
+
 /-- Observe a `Step.step` (`ocRunStep`) result into `LmS1Obs`. -/
 def s1StepObs (size : UInt64) :
     Except StepError (Option (Miri.Interpreter.LocalValue AnnealProv)) → LmS1Obs
@@ -2092,7 +2280,7 @@ def s1StepObs (size : UInt64) :
   | .error (.undefinedBehavior _) => .ub
   | _ => .unsupported
 
-/-! ### Memory, Tree Borrows, and Slice Harness (`29`, `49..59`, `Guarded::drop` companion) -/
+/-! ### Memory, Tree Borrows, Real `Step.step` Stateful-`Ord`, and Slice Harness (`29`, `49..59`, companion) -/
 
 /-- Typed failure of the `Stage1ExtraIntrinsics` vendored memory / projection / validity harness. -/
 inductive LmS1Fail where
@@ -2131,85 +2319,238 @@ def lmS1Run (r : LmS1M LmS1Obs) : LmS1Obs :=
 def lmS1Off (p : Pointer (Option Provenance)) (k : Nat) : LmS1M (Pointer (Option Provenance)) :=
   (p.wrappingOffset (Size.ofBytes (UInt64.ofNat k)) lmPtrArith).mapError .pointer
 
-/-- Case `29` (`rust#164472` stateful `Ord` contrast): allocates a 4-byte counter `0`, performs
-two calls retagging `&mut u32` with `.FnEntry .Mutable`, incrementing `0 → 1 → 2`, returning
-`Less (255)` on call 1 and `Greater (1)` on call 2. -/
+/-- Store an 8-byte pointer scalar WITH full `Provenance` into a live stack local slot through
+unmodified vendored `Scalar.fromMaybePointer`, `lmAccessTarget`, `lmTreeAccess`, and
+`Allocation.writeScalar` (used to execute real raw-pointer local copies in Cases `49`–`52`). -/
+def lmS1StorePtr (st : LmState) (slot : Pointer (Option Provenance))
+    (val : Pointer (Option Provenance)) : Except LmFailure LmState := do
+  let (id, offset, provenance, allocation) ← lmAccessTarget st slot 8
+  let range : AllocRange := ⟨offset, Size.ofBytes 8⟩
+  let st ← lmTreeAccess st true allocation slot id provenance range
+  match st.mem.live.find? (fun entry => entry.1 == id) with
+  | none => .error (.access (.allocationLookup (.unavailable id)))
+  | some (_, entry) =>
+    match Scalar.fromMaybePointer lmLayout val with
+    | .error e => .error (.scalar e)
+    | .ok sc =>
+      match Allocation.writeScalar lmLayout range sc entry.allocation with
+      | .error e _ => .error (.allocation e)
+      | .ok () written =>
+        match st.mem.setLiveAllocation id written with
+        | .error e => .error (.access (.allocationLookup e))
+        | .ok mem => .ok { st with mem := mem }
+
+/-- Load an 8-byte pointer scalar WITH full `Provenance` from a live stack local slot through
+unmodified vendored `lmAccessTarget`, `lmTreeAccess`, `Allocation.readScalar ... true`, and
+`Scalar.toPointer` (used to execute real raw-pointer local copies in Cases `49`–`52`). -/
+def lmS1LoadPtr (st : LmState) (slot : Pointer (Option Provenance)) :
+    Except LmFailure (Pointer (Option Provenance) × LmState) := do
+  let (id, offset, provenance, allocation) ← lmAccessTarget st slot 8
+  let range : AllocRange := ⟨offset, Size.ofBytes 8⟩
+  let st ← lmTreeAccess st false allocation slot id provenance range
+  match allocation.readScalar lmLayout range true with
+  | .error e => .error (.allocation e)
+  | .ok sc =>
+    match sc.toPointer lmLayout with
+    | .error e => .error (.scalar e)
+    | .ok ptr => .ok (ptr, st)
+
+/-- Multi-step execution of unmodified vendored `Miri.Interpreter.Step.step`, returning both local
+`_0` and the resulting `AnnealMachine` memory state when the frame returns. -/
+def s1RunMiriStepsWithMach
+    (hooks : Miri.Interpreter.StepHooks AnnealProv Miri.Interpreter.LocalLayout Unit AnnealMachine
+      Unit (Miri.Interpreter.RuntimePlace AnnealProv))
+    (steps : Nat) (st : AnnealStepState) :
+    Except StepError (Option (Miri.Interpreter.LocalValue AnnealProv) × AnnealMachine) :=
+  match steps with
+  | 0 => .error (.unsupported "out of fuel")
+  | n + 1 =>
+    let lastRet := st.stack.frames[0]?.bind (fun f => f.locals[0]?.map (·.value))
+    let (st', res) := Miri.Interpreter.Step.step hooks () st
+    match res with
+    | .error e => .error e
+    | .ok true =>
+      if st'.stack.frames.isEmpty then .ok (lastRet, st'.machine)
+      else s1RunMiriStepsWithMach hooks n st'
+    | .ok false => .ok (st'.stack.frames[0]?.bind (fun f => f.locals[0]?.map (·.value)), st'.machine)
+
+private def s1StepCtrAid : AllocId := ⟨1, by decide⟩
+private def s1StepCtrBase : UInt64 := 4294967296
+
+private def s1StepU32Scalar (n : Nat) : Scalar AnnealProv :=
+  match Scalar.fromUInt (BitVec.ofNat 128 n) (Size.ofBytes 4) with
+  | .ok s => s
+  | .error _ => Scalar.fromPointer annealTargetDataLayout ⟨.ZERO, .wildcard⟩
+
+private def s1StepCtrPtr : Scalar AnnealProv :=
+  Scalar.fromPointer annealTargetDataLayout
+    ⟨Size.ofBytes s1StepCtrBase, .concrete s1StepCtrAid .one⟩
+
+/-- Execute the ACTUAL SHARED `s1StatefulOrdCallee` fixture through unmodified vendored
+`Miri.Interpreter.Step.step` (`ocStepHooks s1StatefulOrdCallee` — deref load `*_1`, `BinaryOp.Add`,
+deref store `*_1 = _5`, vendored `ControlFlow.evalTerminator` `.SwitchInt`, and `Return`), returning
+`(returned i8 bits, updated u32 counter)` with ZERO Lean control-flow simulation! -/
+def s1RunStatefulOrdStep (ctrVal arg1 arg2 : Nat) : Except StepError (Nat × Nat) := do
+  let bytes : Array UInt8 :=
+    #[UInt8.ofNat (ctrVal % 256), UInt8.ofNat ((ctrVal / 256) % 256),
+      UInt8.ofNat ((ctrVal / 65536) % 256), UInt8.ofNat ((ctrVal / 16777216) % 256)]
+  let alloc ← match Allocation.fromBytes (Prov := AnnealProv) bytes ⟨2⟩ .Mut with
+    | .ok a => pure a
+    | .error e => throw (MemoryErrors.allocation e)
+  let mach : AnnealMachine :=
+    { AnnealMachine.empty with
+      memory := { (MemoryState.empty : AnnealMemory) with
+        live := #[(s1StepCtrAid, ⟨.stack, alloc.withExtra none⟩)] },
+      addresses := { AnnealMachine.empty.addresses with
+        baseAddr := #[⟨s1StepCtrAid, s1StepCtrBase⟩] } }
+  let locs : Array (Miri.Interpreter.LocalState AnnealProv Miri.Interpreter.LocalLayout) :=
+    (s1StatefulOrdCallee.localDecls.zipIdx.map fun (d, idx) =>
+      let l := some (translateTy d.ty s1StatefulOrdCallee.layouts)
+      if idx == 0 then ⟨.live (.immediate .uninit), l⟩
+      else if idx == 1 then ⟨.live (.immediate (.scalar s1StepCtrPtr)), l⟩
+      else if idx == 2 then ⟨.live (.immediate (.scalar (s1StepU32Scalar arg1))), l⟩
+      else if idx == 3 then ⟨.live (.immediate (.scalar (s1StepU32Scalar arg2))), l⟩
+      else ⟨.dead, l⟩).toArray
+  let (retOpt, mach') ← s1RunMiriStepsWithMach (ocStepHooks s1StatefulOrdCallee) 24
+    (wdMkStepState s1StatefulOrdCallee s1I8Ty locs mach)
+  let retBits ← match retOpt with
+    | some (.live (.immediate (.scalar sc))) =>
+      (sc.toBits (Size.ofBytes 1)).mapError ScalarOps.scalarError |>.map BitVec.toNat
+    | _ => throw (.unsupported "stateful_ord missing i8 return")
+  let newCtr ← match mach'.memory.live.find? (fun e => e.1 == s1StepCtrAid) with
+    | none => throw (.unsupported "stateful_ord missing counter allocation")
+    | some (_, entry) =>
+      match entry.allocation.readScalar annealTargetDataLayout ⟨Size.ZERO, Size.ofBytes 4⟩ false with
+      | .error e => throw (MemoryErrors.allocation e)
+      | .ok sc => (sc.toBits (Size.ofBytes 4)).mapError ScalarOps.scalarError |>.map BitVec.toNat
+  pure (retBits, newCtr)
+
+/-- Case `29` (`rust#164472` stateful `Ord` contrast): allocates a 4-byte counter `0` in `LmState`,
+and performs two calls retagging `&mut u32` with `.FnEntry .Mutable`, executing the SHARED
+`s1StatefulOrdCallee` fixture through unmodified vendored `Miri.Interpreter.Step.step` (including
+vendored `ControlFlow.evalTerminator` `.SwitchInt` and `BinaryOp.Add` — zero Lean `if`), storing
+the mutated counter back through the protected `&mut u32` reference, and ending each call! -/
 def lmS1Case29StatefulOrd (tb : Bool) : LmS1M LmS1Obs := do
   let (ctr, st) ← lmS1Mem (lmAllocate (lmInit tb) 4 4)
   let st ← lmS1Mem (lmStore st ctr 4 0)
-  -- Call 1: retag `&mut u32` at FnEntry, read 0, store 1, return 255
+  -- Call 1: retag `&mut u32` at FnEntry, run vendored `Step.step` on `s1StatefulOrdCallee`, store & endCall
   let (c1, st) ← lmS1Mem (lmRetag st ctr .reference lmFrozenFacts .Mutable .FnEntry true)
   let (v1, st) ← lmS1Mem (lmLoad st c1 4)
-  let st ← lmS1Mem (lmStore st c1 4 (v1 + 1))
+  let (r1, nextV1) ← (s1RunStatefulOrdStep v1 1 2).mapError .step
+  let st ← lmS1Mem (lmStore st c1 4 nextV1)
   let st ← lmS1Mem (lmEndCall st)
-  let r1 := if v1 == 0 then 255 else 1
-  -- Call 2: retag `&mut u32` at FnEntry, read 1, store 2, return 1
+  -- Call 2: retag `&mut u32` at FnEntry, run vendored `Step.step` on `s1StatefulOrdCallee`, store & endCall
   let (c2, st) ← lmS1Mem (lmRetag st ctr .reference lmFrozenFacts .Mutable .FnEntry true)
   let (v2, st) ← lmS1Mem (lmLoad st c2 4)
-  let st ← lmS1Mem (lmStore st c2 4 (v2 + 1))
+  let (r2, nextV2) ← (s1RunStatefulOrdStep v2 1 2).mapError .step
+  let st ← lmS1Mem (lmStore st c2 4 nextV2)
   let _ ← lmS1Mem (lmEndCall st)
-  let r2 := if v2 == 0 then 255 else 1
   pure (.okPair r1 r2)
 
 /-- Case `49` (`verus#3633` raw-ptr copy drop-inertia): verifies `needs_drop::<*mut Guarded>() = false`
-via vendored `Intrinsics.eval`, allocates `Guarded(77)`, copies `*mut Guarded` twice without
-invoking drop or disturbing memory, and reads `77` via both the copied and original pointer. -/
+and `needs_drop::<*const Guarded>() = false` via vendored `Intrinsics.eval`, allocates `Guarded(77)`
+and real 8-byte stack local slots for `_2.._8`, executes EVERY raw-pointer copy of `s1Case49Mir`
+through vendored `Allocation.readScalar ... true` (`Scalar.toPointer`) and `Allocation.writeScalar`
+(`Scalar.fromMaybePointer`) preserving full `Provenance`, verifies `_2` stays live and copyable, and
+dereferences the loaded copies from `_5` and `_7` to read `okPair 77 77`. -/
 def lmS1Case49RawPtrCopy (tb : Bool) : LmS1M LmS1Obs := do
-  let nd ← (s1RunNeedsDrop s1LmTyRawMutGuarded).mapError .step
-  if nd then .error (.harness "raw ptr unexpectedly needs_drop")
-  let (p, st) ← lmS1Mem (lmAllocate (lmInit tb) 4 4)
-  let st ← lmS1Mem (lmStore st p 4 77)
-  let p2 := p
-  let p3 := p2
-  let (v1, st) ← lmS1Mem (lmLoad st p3 4)
-  let (v2, _) ← lmS1Mem (lmLoad st p 4)
+  let ndMut ← (s1RunNeedsDrop s1LmTyRawMutGuarded).mapError .step
+  let ndConst ← (s1RunNeedsDrop s1LmTyRawConstGuarded).mapError .step
+  if ndMut || ndConst then .error (.harness "raw ptr unexpectedly needs_drop")
+  let (gPtr, st) ← lmS1Mem (lmAllocate (lmInit tb) 4 4)
+  let st ← lmS1Mem (lmStore st gPtr 4 77)
+  -- Real stack slots for locals `_2` (`*mut Guarded`), `_3` (`*const Guarded`), and copies `_4.._8`:
+  let (slot2, st) ← lmS1Mem (lmAllocate st 8 8)
+  let (slot3, st) ← lmS1Mem (lmAllocate st 8 8)
+  let (slot4, st) ← lmS1Mem (lmAllocate st 8 8)
+  let (slot5, st) ← lmS1Mem (lmAllocate st 8 8)
+  let (slot6, st) ← lmS1Mem (lmAllocate st 8 8)
+  let (slot7, st) ← lmS1Mem (lmAllocate st 8 8)
+  let (slot8, st) ← lmS1Mem (lmAllocate st 8 8)
+  let st ← lmS1Mem (lmS1StorePtr st slot2 gPtr)
+  let st ← lmS1Mem (lmS1StorePtr st slot3 gPtr)
+  -- `_4 = copy _2; _5 = copy _2; _6 = copy _3; _7 = copy _3; _8 = copy _2`:
+  let (p4, st) ← lmS1Mem (lmS1LoadPtr st slot2)
+  let st ← lmS1Mem (lmS1StorePtr st slot4 p4)
+  let (p5, st) ← lmS1Mem (lmS1LoadPtr st slot2)
+  let st ← lmS1Mem (lmS1StorePtr st slot5 p5)
+  let (p6, st) ← lmS1Mem (lmS1LoadPtr st slot3)
+  let st ← lmS1Mem (lmS1StorePtr st slot6 p6)
+  let (p7, st) ← lmS1Mem (lmS1LoadPtr st slot3)
+  let st ← lmS1Mem (lmS1StorePtr st slot7 p7)
+  let (p8, st) ← lmS1Mem (lmS1LoadPtr st slot2)
+  let st ← lmS1Mem (lmS1StorePtr st slot8 p8)
+  -- Dereference loaded copies from `_5` and `_7`:
+  let (loaded5, st) ← lmS1Mem (lmS1LoadPtr st slot5)
+  let (loaded7, st) ← lmS1Mem (lmS1LoadPtr st slot7)
+  let (v1, st) ← lmS1Mem (lmLoad st loaded5 4)
+  let (v2, _) ← lmS1Mem (lmLoad st loaded7 4)
   pure (.okPair v1 v2)
 
 /-- Case `50` (`verus#3633` TB inertia under live `FnEntry`-protected `&Guarded`): allocates
-`Guarded(77)`, enters a callee protecting `&Guarded` via `.FnEntry .Shared`, copies sibling raw
-`*mut Guarded` without accessing memory, reads via the protected reference (`77`), and ends call. -/
+`Guarded(77)` and real 8-byte raw-pointer local slots (`pSlot`, `copy1Slot`, `copy2Slot`), enters
+a callee protecting `&Guarded` via `.FnEntry .Shared`, executes BOTH sibling raw-pointer copies
+through vendored `lmS1LoadPtr` / `lmS1StorePtr` (`Allocation.{readScalar, writeScalar}` — proving
+copying raw-ptr locals never accesses `Guarded`'s allocation or disturbs its protected TB tree!),
+reads via the protected reference (`77`), and ends call. -/
 def lmS1Case50ProtectedCopy (tb : Bool) : LmS1M LmS1Obs := do
   let nd ← (s1RunNeedsDrop s1LmTyRawMutGuarded).mapError .step
   if nd then .error (.harness "raw ptr unexpectedly needs_drop")
-  let (p, st) ← lmS1Mem (lmAllocate (lmInit tb) 4 4)
-  let st ← lmS1Mem (lmStore st p 4 77)
-  let (r, st) ← lmS1Mem (lmRetag st p .reference lmFrozenFacts .Shared .FnEntry true)
-  -- Copying the raw pointer performs zero memory accesses and zero TB transitions:
-  let _pCopy := p
+  let (gPtr, st) ← lmS1Mem (lmAllocate (lmInit tb) 4 4)
+  let st ← lmS1Mem (lmStore st gPtr 4 77)
+  let (pSlot, st) ← lmS1Mem (lmAllocate st 8 8)
+  let (copy1Slot, st) ← lmS1Mem (lmAllocate st 8 8)
+  let (copy2Slot, st) ← lmS1Mem (lmAllocate st 8 8)
+  let st ← lmS1Mem (lmS1StorePtr st pSlot gPtr)
+  let (r, st) ← lmS1Mem (lmRetag st gPtr .reference lmFrozenFacts .Shared .FnEntry true)
+  -- Copy sibling `*mut Guarded` twice through real vendored Miri pointer memory reads/writes:
+  let (c1, st) ← lmS1Mem (lmS1LoadPtr st pSlot)
+  let st ← lmS1Mem (lmS1StorePtr st copy1Slot c1)
+  let (c2, st) ← lmS1Mem (lmS1LoadPtr st pSlot)
+  let st ← lmS1Mem (lmS1StorePtr st copy2Slot c2)
   let (v, st) ← lmS1Mem (lmLoad st r 4)
   let _ ← lmS1Mem (lmEndCall st)
   pure (.okScalar v)
 
 /-- Case `51` (**UNIQUE TREE BORROWS MODE-SENSITIVE CONTRAST**): identical live `FnEntry`-protected
-`&Guarded` as Case `50`, then writes `88` through the copied `*mut Guarded` (`lmStore` → vendored
-`MachineMemoryHooks.beforeMemoryWrite`). Succeeds (`88`) in `tb = false` (`basic`) and faults with
-Tree Borrows UB in `tb = true` (`treeBorrows`)! -/
+`&Guarded` and real `lmS1LoadPtr`/`lmS1StorePtr` sibling raw-pointer copy as Case `50`, then loads
+the copied `*mut Guarded` with provenance from `copySlot` and writes `88` through it (`lmStore` →
+vendored `MachineMemoryHooks.beforeMemoryWrite`). Succeeds (`88`) in `tb = false` (`basic`) and
+faults with Tree Borrows UB in `tb = true` (`treeBorrows`)! -/
 def lmS1Case51ProtectedWrite (tb : Bool) : LmS1M LmS1Obs := do
-  let (p, st) ← lmS1Mem (lmAllocate (lmInit tb) 4 4)
-  let st ← lmS1Mem (lmStore st p 4 77)
-  let (_, st) ← lmS1Mem (lmRetag st p .reference lmFrozenFacts .Shared .FnEntry true)
-  let pCopy := p
-  let st ← lmS1Mem (lmStore st pCopy 4 88)
-  let (v, st) ← lmS1Mem (lmLoad st p 4)
+  let (gPtr, st) ← lmS1Mem (lmAllocate (lmInit tb) 4 4)
+  let st ← lmS1Mem (lmStore st gPtr 4 77)
+  let (pSlot, st) ← lmS1Mem (lmAllocate st 8 8)
+  let (copySlot, st) ← lmS1Mem (lmAllocate st 8 8)
+  let st ← lmS1Mem (lmS1StorePtr st pSlot gPtr)
+  let (_, st) ← lmS1Mem (lmRetag st gPtr .reference lmFrozenFacts .Shared .FnEntry true)
+  let (pCopied, st) ← lmS1Mem (lmS1LoadPtr st pSlot)
+  let st ← lmS1Mem (lmS1StorePtr st copySlot pCopied)
+  let (pWrite, st) ← lmS1Mem (lmS1LoadPtr st copySlot)
+  let st ← lmS1Mem (lmStore st pWrite 4 88)
+  let (v, st) ← lmS1Mem (lmLoad st pWrite 4)
   let _ ← lmS1Mem (lmEndCall st)
   pure (.okScalar v)
 
-/-- Case `52` (`TerminatorKind.drop` on `*mut Guarded` local): allocates `Guarded(77)` AND an
-8-byte local slot for `*mut Guarded`, checks `needs_drop::<*mut Guarded>() = false`, de-initializes
-ONLY the raw-pointer local slot via vendored `Allocation.writeUninit`, and verifies `Guarded(77)`
-remains live and readable via an earlier `*const Guarded` copy. -/
+/-- Case `52` (`TerminatorKind.drop` on `*mut Guarded` local): allocates `Guarded(77)` AND real
+8-byte local slots for `_2 : *mut Guarded` and `_3 : *const Guarded` holding `gPtr` WITH provenance,
+checks `needs_drop::<*mut Guarded>() = false`, de-initializes ONLY `slot2` via vendored
+`Allocation.writeUninit`, verifies reading `slot2` now fails as uninit (non-vacuous drop!), and
+verifies loading `slot3` (with provenance) and dereferencing it still observes `Guarded(77)`. -/
 def lmS1Case52DropRawPtrLocal (tb : Bool) : LmS1M LmS1Obs := do
   let nd ← (s1RunNeedsDrop s1LmTyRawMutGuarded).mapError .step
   if nd then .error (.harness "raw ptr unexpectedly needs_drop")
   let (gPtr, st) ← lmS1Mem (lmAllocate (lmInit tb) 4 4)
   let st ← lmS1Mem (lmStore st gPtr 4 77)
-  let savedCopy := gPtr
-  -- Local slot holding the `*mut Guarded` variable itself:
-  let (slotPtr, st) ← lmS1Mem (lmAllocate st 8 8)
-  let st ← lmS1Mem (lmStore st slotPtr 8 gPtr.offset.bytes.toNat)
-  let (id, off, prov, alloc) ← lmS1Mem (lmAccessTarget st slotPtr 8)
+  -- Local slots holding `_2 : *mut Guarded` and `_3 : *const Guarded` with full provenance:
+  let (slot2, st) ← lmS1Mem (lmAllocate st 8 8)
+  let (slot3, st) ← lmS1Mem (lmAllocate st 8 8)
+  let st ← lmS1Mem (lmS1StorePtr st slot2 gPtr)
+  let st ← lmS1Mem (lmS1StorePtr st slot3 gPtr)
+  -- Drop `_2` (`slot2`) via vendored `Allocation.writeUninit`:
+  let (id, off, prov, alloc) ← lmS1Mem (lmAccessTarget st slot2 8)
   let range : AllocRange := ⟨off, Size.ofBytes 8⟩
-  let st ← lmS1Mem (lmTreeAccess st true alloc slotPtr id prov range)
+  let st ← lmS1Mem (lmTreeAccess st true alloc slot2 id prov range)
   let st ← match st.mem.live.find? (fun e => e.1 == id) with
     | none => .error (.harness "dead raw-ptr slot")
     | some (_, entry) =>
@@ -2219,7 +2560,13 @@ def lmS1Case52DropRawPtrLocal (tb : Bool) : LmS1M LmS1Obs := do
         match st.mem.setLiveAllocation id cleared with
         | .error e => .error (.mem (.access (.allocationLookup e)))
         | .ok mem => pure { st with mem := mem }
-  let (v, _) ← lmS1Mem (lmLoad st savedCopy 4)
+  -- Non-vacuity check: reading dropped `slot2` MUST fail as uninitialized:
+  match lmS1LoadPtr st slot2 with
+  | .ok _ => .error (.harness "dropped raw-ptr slot remained initialized")
+  | .error _ => pure ()
+  -- Earlier `*const Guarded` copy in `slot3` still loads with provenance and reads `Guarded(77)`:
+  let (savedPtr, st) ← lmS1Mem (lmS1LoadPtr st slot3)
+  let (v, _) ← lmS1Mem (lmLoad st savedPtr 4)
   pure (.okScalar v)
 
 /-- Non-vacuity companion: `needs_drop::<Guarded>() = true` via vendored `Intrinsics.eval`, and
@@ -2385,42 +2732,29 @@ def lmS1Case (tb : Bool) : Nat → Option LmS1Obs
   | 25 => some (s1RunArithPair (s1RunFixArith s1Case25Mir 0) (s1RunFixArith s1Case25Mir 1))
   | 26 => some (s1RunArithPair (s1RunFixArith s1Case26Mir 0) (s1RunFixArith s1Case26Mir 1))
   | 27 => some (s1RunArithPair (s1RunFixArith s1Case27Mir 0) (s1RunFixArith s1Case27Mir 1))
-  | 28 => some (s1RunArithPair
-      (s1RunArith .Cmp s1LmLayI8 s1LmLayI8 s1LmLayOrdering 255 1)
-      (s1RunArith .Cmp s1LmLayI8 s1LmLayI8 s1LmLayOrdering 255 1))
+  | 28 => some (s1RunArithPair (s1RunFixArith s1Case28Mir 0) (s1RunFixArith s1Case28Mir 1))
   | 29 => some (lmS1Run (lmS1Case29StatefulOrd tb))
-  | 30 => some (s1RunCallArityCheck #[s1LmLayU32] #[s1LmLayU32, s1LmLayU32] s1LmLayOrdering)
-  -- D3 (31..48): `ub_checks`, `const_eval_select`, `size_of_val`, `align_of_val`
+  | 30 => some (s1RunFixArityCheck s1Case30Mir #[s1LmLayU32, s1LmLayU32] s1LmLayOrdering)
+  -- D3 (31..48): `ub_checks`, `const_eval_select`, `size_of_val`, `align_of_val` (all fixture-driven)
   | 31 => some s1EvalUbChecks
-  | 32 => some (s1RunCallArityCheck #[s1LmLayU8] #[] s1LmLayBool)
+  | 32 => some (s1RunFixArityCheck s1Case32Mir #[] s1LmLayBool)
   | 33 => some (s1StepObs 4 (ocRunStep s1Case33RtStepMir s1U32Ty))
-  | 34 => some (s1ObsOfStepNat (s1RunArith .Add s1LmLayU8 s1LmLayU8 s1LmLayU8 250 10))
-  | 35 => some (s1RunCallArityCheck #[s1LmLayU32] #[s1LmLayU32, s1LmLayU32] s1LmLayU32)
-  | 36 => some (s1StepObs 4 (ocRunStep s1Case36Mir s1U32Ty))
-  | 37 => some (s1RunArithPair
-      (s1RunThinSizeAlign "size_of_val" s1LmTyPtrU32)
-      (s1RunThinSizeAlign "size_of_val" s1LmTyPtrUnit))
-  | 38 => some (s1RunArithPair
-      (s1RunThinSizeAlign "size_of_val" s1LmTyPtrPairU32)
-      (s1RunWideSizeAlign "size_of_val" s1LmTyPtrStr 5))
-  | 39 => some (s1RunArithPair
-      (s1RunWideSizeAlign "size_of_val" s1LmTyPtrSliceU32 3)
-      (s1RunWideSizeAlign "size_of_val" s1LmTyPtrSliceU32 0))
-  | 40 => some (s1ObsOfStepNat (s1RunWideSizeAlign "size_of_val" s1LmTyPtrSliceU32 (2 ^ 61)))
-  | 41 => some (s1ObsOfStepNat (s1RunThinSizeAlign "size_of_val" s1LmTyPtrExtern))
-  | 42 => some (s1ObsOfStepNat (s1RunWideSizeAlign "size_of_val" s1LmTyPtrDyn 0))
-  | 43 => some (s1RunArithPair
-      (s1RunThinSizeAlign "align_of_val" s1LmTyPtrU32)
-      (s1RunThinSizeAlign "align_of_val" s1LmTyPtrPairU32))
-  | 44 => some (s1RunArithPair
-      (s1RunThinSizeAlign "align_of_val" s1LmTyPtrU64)
-      (s1RunWideSizeAlign "align_of_val" s1LmTyPtrStr 5))
-  | 45 => some (s1RunArithPair
-      (s1RunWideSizeAlign "align_of_val" s1LmTyPtrSliceU32 3)
-      (s1RunWideSizeAlign "align_of_val" s1LmTyPtrSliceU32 0))
-  | 46 => some (s1ObsOfStepNat (s1RunWideSizeAlign "align_of_val" s1LmTyPtrSliceU32 (2 ^ 61)))
-  | 47 => some (s1ObsOfStepNat (s1RunThinSizeAlign "align_of_val" s1LmTyPtrExtern))
-  | 48 => some (s1ObsOfStepNat (s1RunWideSizeAlign "align_of_val" s1LmTyPtrDyn 0))
+  | 34 => some (s1ObsOfStepNat (s1RunFixSelectIntrinsic s1Case34Mir))
+  | 35 => some (s1RunFixArityCheck s1Case35Mir
+      ((s1FixCalleeArgLays s1RtFnAdd).getD #[]) s1LmLayU32 (firstArgOnly := true))
+  | 36 => some (s1StepObs 4 (ocRunStep s1Case36RtStepMir s1U32Ty))
+  | 37 => some (s1RunArithPair (s1RunFixSizeAlign s1Case37Mir 0) (s1RunFixSizeAlign s1Case37Mir 1))
+  | 38 => some (s1RunArithPair (s1RunFixSizeAlign s1Case38Mir 0) (s1RunFixSizeAlign s1Case38Mir 1))
+  | 39 => some (s1RunArithPair (s1RunFixSizeAlign s1Case39Mir 0) (s1RunFixSizeAlign s1Case39Mir 1))
+  | 40 => some (s1ObsOfStepNat (s1RunFixSizeAlign s1Case40Mir 0))
+  | 41 => some (s1ObsOfStepNat (s1RunFixSizeAlign s1Case41Mir 0))
+  | 42 => some (s1ObsOfStepNat (s1RunFixSizeAlign s1Case42Mir 0))
+  | 43 => some (s1RunArithPair (s1RunFixSizeAlign s1Case43Mir 0) (s1RunFixSizeAlign s1Case43Mir 1))
+  | 44 => some (s1RunArithPair (s1RunFixSizeAlign s1Case44Mir 0) (s1RunFixSizeAlign s1Case44Mir 1))
+  | 45 => some (s1RunArithPair (s1RunFixSizeAlign s1Case45Mir 0) (s1RunFixSizeAlign s1Case45Mir 1))
+  | 46 => some (s1ObsOfStepNat (s1RunFixSizeAlign s1Case46Mir 0))
+  | 47 => some (s1ObsOfStepNat (s1RunFixSizeAlign s1Case47Mir 0))
+  | 48 => some (s1ObsOfStepNat (s1RunFixSizeAlign s1Case48Mir 0))
   -- D4 (49..59): `verus#3633` & `slice::from_raw_parts(_mut)`
   | 49 => some (lmS1Run (lmS1Case49RawPtrCopy tb))
   | 50 => some (lmS1Run (lmS1Case50ProtectedCopy tb))
@@ -2446,20 +2780,75 @@ end Harness
 /-! ### Evaluable twins (while-loop and `KeyedArray` unrolling of vendored memory, TB & `Step.step`) -/
 
 section Twins
+open Miri.ABI Miri.Memory
 open LeanMiriSpec.HeapAllocAndWidePtrLM LeanMiriSpec.Correspondence
 open LeanMiriSpec.WideDstAndMaybeUninitLM
 open LeanMiriSpec.OpaqueCastAndFnEntryProtectorLM
 
+/-- Construct a singleton `ProvenanceMap` (`#[(offset, prov)], none`) directly via `constructor`,
+avoiding `Array.qsort` and well-founded `sortedKeys` during kernel reduction while remaining
+definitionally equal to the RHS of vendored `ProvenanceMap.insertPtr_new`. -/
+private def s1MkSingletonProv {Prov : Type} (offset : Size) (prov : Prov) :
+    ProvenanceMap Prov := by
+  constructor
+  · exact #[(offset, prov)]
+  · exact none
+
+/-- Kernel-reducible twin of vendored `Miri.Memory.ProvenanceMap.insertPtr`: on an empty
+`ProvenanceMap` (every fresh raw-pointer stack slot in Cases `49`–`52`), avoids `Array.qsort`'s
+well-founded recursion while matching `ProvenanceMap.insertPtr` identically on ALL maps
+(`s1InsertPtrU.eq_src` via vendored `ProvenanceMap.insertPtr_new`). -/
+def s1InsertPtrU {Prov : Type} (offset : Size) (prov : Prov) (pointerSize : Size)
+    (m : ProvenanceMap Prov) : EStateM.Result ProvenanceMapError (ProvenanceMap Prov) Unit :=
+  if m.ptrs.isEmpty && m.byteFragments.isNone && pointerSize.bytes != 0 then
+    match (allocRange offset pointerSize).endExclusive with
+    | .ok _ => .ok () (s1MkSingletonProv offset prov)
+    | .error _ => ProvenanceMap.insertPtr offset prov pointerSize m
+  else
+    ProvenanceMap.insertPtr offset prov pointerSize m
+
+theorem s1InsertPtrU.eq_src :
+    @Miri.Memory.ProvenanceMap.insertPtr = @s1InsertPtrU := by
+  funext Prov offset prov pointerSize m
+  rcases m with ⟨⟨l⟩, frags⟩
+  cases l with
+  | cons _ _ => rfl
+  | nil =>
+    cases frags with
+    | some _ => rfl
+    | none =>
+      cases hP : (pointerSize.bytes != 0) with
+      | false =>
+        unfold s1InsertPtrU
+        simp [hP]
+      | true =>
+        have hNe : pointerSize.bytes ≠ 0 := bne_iff_ne.mp hP
+        cases hEnd : (allocRange offset pointerSize).endExclusive with
+        | error _ =>
+          unfold s1InsertPtrU
+          simp [hP, hEnd]
+        | ok finish =>
+          change ProvenanceMap.insertPtr offset prov pointerSize ProvenanceMap.new = _
+          have hNew := ProvenanceMap.insertPtr_new (P := Prov) offset pointerSize finish prov hNe hEnd
+          unfold s1InsertPtrU
+          simp only [Array.isEmpty, Array.size, List.length_nil, decide_true,
+            Option.isNone_none, hP, Bool.true_and, ↓reduceIte, hEnd]
+          exact hNew
+
+unroll_loops s1WriteScalarU := Miri.Memory.Allocation.writeScalar fuel 0 with s1InsertPtrU
+unroll_loops lmS1StorePtrU := lmS1StorePtr fuel 0 with lmAccessTargetU, lmTreeAccessU, s1WriteScalarU
+unroll_loops lmS1LoadPtrU := lmS1LoadPtr fuel 0 with lmAccessTargetU, lmTreeAccessU
+unroll_loops s1RunStatefulOrdStepU := s1RunStatefulOrdStep fuel 0 with ocStepHooksU
 unroll_loops lmS1Case29StatefulOrdU := lmS1Case29StatefulOrd fuel 0
-  with lmAllocateU, lmStoreU, lmLoadU, lmRetagU, lmEndCallU
+  with lmAllocateU, lmStoreU, lmLoadU, lmRetagU, lmEndCallU, s1RunStatefulOrdStepU
 unroll_loops lmS1Case49RawPtrCopyU := lmS1Case49RawPtrCopy fuel 0
-  with lmAllocateU, lmStoreU, lmLoadU
+  with lmAllocateU, lmStoreU, lmLoadU, lmS1StorePtrU, lmS1LoadPtrU
 unroll_loops lmS1Case50ProtectedCopyU := lmS1Case50ProtectedCopy fuel 0
-  with lmAllocateU, lmStoreU, lmRetagU, lmLoadU, lmEndCallU
+  with lmAllocateU, lmStoreU, lmRetagU, lmLoadU, lmEndCallU, lmS1StorePtrU, lmS1LoadPtrU
 unroll_loops lmS1Case51ProtectedWriteU := lmS1Case51ProtectedWrite fuel 0
-  with lmAllocateU, lmStoreU, lmRetagU, lmLoadU, lmEndCallU
+  with lmAllocateU, lmStoreU, lmRetagU, lmLoadU, lmEndCallU, lmS1StorePtrU, lmS1LoadPtrU
 unroll_loops lmS1Case52DropRawPtrLocalU := lmS1Case52DropRawPtrLocal fuel 0
-  with lmAllocateU, lmStoreU, lmAccessTargetU, lmTreeAccessU, lmLoadU
+  with lmAllocateU, lmStoreU, lmAccessTargetU, lmTreeAccessU, lmLoadU, lmS1StorePtrU, lmS1LoadPtrU
 unroll_loops lmS1GuardedDropCompanionU := lmS1GuardedDropCompanion fuel 0
   with lmAllocateU, lmStoreU, lmRetagU, lmEndCallU, lmLoadU
 unroll_loops lmS1Array4U := lmS1Array4 fuel 0 with lmAllocateU, lmStoreU
@@ -2595,21 +2984,26 @@ theorem lmS1_trusted_agreement :
       exact Option.some.inj (cM.trans cT.symm)
   · rw [lmS1Observe_out_of_range tb idx hge, lmS1TrustedObserve_out_of_range tb idx hge]
 
-/-- **LeanMiri companion checks** (agreeing 100% with `lmS1Trusted_companions`):
-1. Invalid `char` surrogate `0xD800` rejected by vendored `Scalar.toChar` inside `Intrinsics.arithmetic .Cmp`;
-2. Nested `const_eval_select` ABI mismatch rejected by vendored `Call.initStackFrame`;
-3. `needs_drop::<*mut Guarded>() = false`, `needs_drop::<Guarded>() = true`, and `Guarded::drop`
-   mutates `Guarded(77)` → `999` in both `basic` and `treeBorrows` modes. -/
+/-- **LeanMiri companion checks** (100% fixture-driven, agreeing with `lmS1Trusted_companions`):
+1. Invalid `char` surrogate `0xD800` read off `s1Case30InvalidCharMir` and rejected by vendored
+   `Scalar.toChar` inside `Intrinsics.arithmetic .Cmp`;
+2. Nested `const_eval_select` ABI mismatch read off `s1Case35NestedSelectMir` (`u32` return) and
+   rejected by vendored `Call.initStackFrame`;
+3. `needs_drop::<*mut Guarded>() = false`, `needs_drop::<*const Guarded>() = false`,
+   `needs_drop::<Guarded>() = true`, and `Guarded::drop` mutates `Guarded(77)` → `999` in both
+   `basic` and `treeBorrows` modes. -/
 theorem lmS1_companions :
-    s1ObsOfStepNat (s1RunArith .Cmp s1LmLayChar s1LmLayChar s1LmLayOrdering 0xD800 0x41) = .ub ∧
-    s1RunCallArityCheck #[s1LmLayPairU32, s1LmLayUnit, s1LmLayU8] #[s1LmLayPairU32, s1LmLayUnit, s1LmLayUnit] s1LmLayU8 = .ub ∧
+    s1ObsOfStepNat (s1RunFixArith s1Case30InvalidCharMir 0) = .ub ∧
+    s1RunFixNestedSelectArity s1Case35NestedSelectMir = .ub ∧
     s1RunNeedsDrop s1LmTyRawMutGuarded = .ok false ∧
+    s1RunNeedsDrop s1LmTyRawConstGuarded = .ok false ∧
     s1RunNeedsDrop s1LmTyGuarded = .ok true ∧
     lmS1Run (lmS1GuardedDropCompanion false) = .okScalar 999 ∧
     lmS1Run (lmS1GuardedDropCompanion true) = .okScalar 999 := by
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · decide +kernel
   · decide +kernel
+  · kernel_rfl
   · kernel_rfl
   · kernel_rfl
   · rw [lmS1GuardedDropCompanionU.eq_src]; decide +kernel
@@ -2996,7 +3390,8 @@ theorem lm_threeWayCompare_char_correspondence (c₁ c₂ : Char) :
 
 /-- **Universal total-order laws & `rust#164472` repeatability on vendored `IntegerOps.binaryChar .Cmp`
 and `IntegerOps.binary .Cmp`**: reflexivity, antisymmetry, transitivity, pure determinism, plus
-contrast between Case `28` (`okPair 255 255`) and stateful Case `29` (`okPair 255 1`). -/
+contrast between Case `28` (`okPair 255 255`) and stateful Case `29` (`okPair 255 1`) across BOTH
+`basic` and `treeBorrows` modes! -/
 theorem lm_threeWayCompare_total_order_and_repeatability (c₁ c₂ c₃ : Char) :
     IntegerOps.binaryChar .Cmp c₁ c₁ = .ok (.ordering .eq) ∧
     (IntegerOps.binaryChar .Cmp c₁ c₂ = .ok (.ordering .lt) ↔
@@ -3004,18 +3399,31 @@ theorem lm_threeWayCompare_total_order_and_repeatability (c₁ c₂ c₃ : Char)
     (IntegerOps.binaryChar .Cmp c₁ c₂ = .ok (.ordering .lt) →
       IntegerOps.binaryChar .Cmp c₂ c₃ = .ok (.ordering .lt) →
       IntegerOps.binaryChar .Cmp c₁ c₃ = .ok (.ordering .lt)) ∧
-    lmS1Observe false 28 = .okPair 255 255 ∧
-    lmS1Observe false 29 = .okPair 255 1 ∧
-    lmS1TrustedObserve false 28 = .okPair 255 255 ∧
-    lmS1TrustedObserve false 29 = .okPair 255 1 := by
-  have h28 : lmS1Observe false 28 = .okPair 255 255 := by
-    have h := congrArg (fun l => l[28]?) lmS1Observe_table.1
-    rw [List.getElem?_map, List.getElem?_range (show 28 < lmS1CaseCount by decide)] at h
-    exact Option.some.inj h
-  have h29 : lmS1Observe false 29 = .okPair 255 1 := by
-    have h := congrArg (fun l => l[29]?) lmS1Observe_table.1
-    rw [List.getElem?_map, List.getElem?_range (show 29 < lmS1CaseCount by decide)] at h
-    exact Option.some.inj h
+    (∀ tb : Bool,
+      lmS1Observe tb 28 = .okPair 255 255 ∧
+      lmS1Observe tb 29 = .okPair 255 1 ∧
+      lmS1TrustedObserve tb 28 = .okPair 255 255 ∧
+      lmS1TrustedObserve tb 29 = .okPair 255 1) := by
+  have h28 : ∀ tb : Bool, lmS1Observe tb 28 = .okPair 255 255 := fun tb => by
+    cases tb with
+    | false =>
+      have h := congrArg (fun l => l[28]?) lmS1Observe_table.1
+      rw [List.getElem?_map, List.getElem?_range (show 28 < lmS1CaseCount by decide)] at h
+      exact Option.some.inj h
+    | true =>
+      have h := congrArg (fun l => l[28]?) lmS1Observe_table.2
+      rw [List.getElem?_map, List.getElem?_range (show 28 < lmS1CaseCount by decide)] at h
+      exact Option.some.inj h
+  have h29 : ∀ tb : Bool, lmS1Observe tb 29 = .okPair 255 1 := fun tb => by
+    cases tb with
+    | false =>
+      have h := congrArg (fun l => l[29]?) lmS1Observe_table.1
+      rw [List.getElem?_map, List.getElem?_range (show 29 < lmS1CaseCount by decide)] at h
+      exact Option.some.inj h
+    | true =>
+      have h := congrArg (fun l => l[29]?) lmS1Observe_table.2
+      rw [List.getElem?_map, List.getElem?_range (show 29 < lmS1CaseCount by decide)] at h
+      exact Option.some.inj h
   have hCmp : ∀ a b : Char, IntegerOps.binaryChar .Cmp a b = .ok (.ordering (compare a b)) :=
     fun _ _ => rfl
   have hEqIff : ∀ a b : Char, (a = b) = (a.val.toNat = b.val.toNat) := fun a b =>
@@ -3023,8 +3431,9 @@ theorem lm_threeWayCompare_total_order_and_repeatability (c₁ c₂ c₃ : Char)
       fun h => Char.ext (UInt32.eq_of_toBitVec_eq (BitVec.eq_of_toNat_eq h))⟩
   have hLtIff : ∀ a b : Char, (a < b) = (a.val.toNat < b.val.toNat) := fun a b =>
     propext (Char.lt_def.trans UInt32.lt_iff_toNat_lt)
-  refine ⟨?_, ?_, ?_, h28, h29, by rw [← lmS1_trusted_agreement]; exact h28,
-    by rw [← lmS1_trusted_agreement]; exact h29⟩
+  refine ⟨?_, ?_, ?_, fun tb => ⟨h28 tb, h29 tb,
+    by rw [← lmS1_trusted_agreement]; exact h28 tb,
+    by rw [← lmS1_trusted_agreement]; exact h29 tb⟩⟩
   · rw [hCmp]; simp [compare, compareOfLessAndEq]
   · rw [hCmp, hCmp]
     simp only [Except.ok.injEq, IntegerResult.ordering.injEq, compare, compareOfLessAndEq,
@@ -3358,11 +3767,12 @@ theorem lm_d4_rawPtr_and_slice_universal
 /-! ### Exhaustive 15/15 `Stage1ExtraIntrinsic` Partition Theorem (Pinning `CallLM4_2`) -/
 
 /-- Canonical non-empty matrix case indices exercising each of the 15
-`LeanMiriSpec.Correspondence.Stage1ExtraIntrinsic` (`CallLM4_2.lean:2494-2554`) variants. -/
+`LeanMiriSpec.Correspondence.Stage1ExtraIntrinsic` (`CallLM4_2.lean:2494-2554`) variants
+(aligned with `MiniRustSpec.Stage1ExtraIntrinsicsMR.S1ExtraIntrinsic.matrixCases`). -/
 def lmS1IntrinsicCases : Stage1ExtraIntrinsic → List Nat
   | .ubChecks => [31, 32]
   | .constEvalSelect => [33, 34, 35, 36]
-  | .wrappingAdd => [0]
+  | .wrappingAdd => [0, 34]
   | .wrappingSub => [1]
   | .wrappingMul => [2]
   | .uncheckedShl => [18, 19, 20]
@@ -3383,9 +3793,9 @@ for EVERY constructor `k : LeanMiriSpec.Correspondence.Stage1ExtraIntrinsic` (`C
 2. On the raw unlowered call form, `translateTerminator` lowers to `nonAnnealFnItemConst`
    (`TyId = 51`, where `annealDecodeFnItemTyId 51 = none`, and `step_call_nonAnnealIntrinsic_miri_unsupported`
    fails closed in `Step.step` under `annealStepHooks`);
-3. `lmS1IntrinsicCases k` is non-empty, every index is in-range (`< 60`), and on EVERY such case
-   in BOTH `basic` and `treeBorrows` modes, Trusted `stepMirFn` (`lmS1TrustedObserve`) and
-   vendored Miri (`lmS1Observe`) agree! -/
+3. `lmS1IntrinsicCases k` is non-empty, every index is in-range (`< 60`), on EVERY such case in
+   BOTH `basic` and `treeBorrows` modes Trusted `stepMirFn` (`lmS1TrustedObserve`) and vendored
+   Miri (`lmS1Observe`) agree, AND `k` has a non-vacuous positive normal-return witness! -/
 theorem lm_all_15_stage1_extra_intrinsics_covered (k : Stage1ExtraIntrinsic) :
     classifyRustIntrinsic? k.defPath = some k.toRustIntrinsicKind ∧
     AnnealIntrinsic.ofDefPath? k.defPath = none ∧
@@ -3402,17 +3812,48 @@ theorem lm_all_15_stage1_extra_intrinsics_covered (k : Stage1ExtraIntrinsic) :
                Miri.MIR.SpannedOperand)).toArray
              ⟨dstIdx, #[]⟩ (some targetBb) (translateUnwindAction unwind) .Normal defaultSpanRef }) ∧
     (lmS1IntrinsicCases k ≠ [] ∧
-     ∀ idx ∈ lmS1IntrinsicCases k,
+     (∀ idx ∈ lmS1IntrinsicCases k,
        idx < lmS1CaseCount ∧
        lmS1Observe false idx = lmS1TrustedObserve false idx ∧
-       lmS1Observe true idx = lmS1TrustedObserve true idx) := by
+       lmS1Observe true idx = lmS1TrustedObserve true idx) ∧
+     (∃ idx ∈ lmS1IntrinsicCases k,
+       lmS1TrustedObserve false idx ≠ .ub ∧ lmS1TrustedObserve false idx ≠ .unsupported ∧
+       lmS1Observe false idx = lmS1TrustedObserve false idx)) := by
   have hCls := Stage1ExtraIntrinsic.classify_eq k
+  have hOk : ∀ idx, idx < lmS1CaseCount →
+      lmS1TrustedExpectedBasic[idx]? ≠ some .ub →
+      lmS1TrustedExpectedBasic[idx]? ≠ some .unsupported →
+      lmS1TrustedObserve false idx ≠ .ub ∧ lmS1TrustedObserve false idx ≠ .unsupported ∧
+      lmS1Observe false idx = lmS1TrustedObserve false idx := by
+    intro idx hi h1 h2
+    have cT : some (lmS1TrustedObserve false idx) = lmS1TrustedExpectedBasic[idx]? := by
+      have h' := congrArg (fun l => l[idx]?) lmS1TrustedObserve_table.1
+      simpa [List.getElem?_map, List.getElem?_range hi] using h'
+    exact ⟨fun he => h1 (cT.symm.trans (congrArg some he)),
+      fun he => h2 (cT.symm.trans (congrArg some he)),
+      lmS1_trusted_agreement false idx⟩
   refine ⟨hCls.1, hCls.2.2, rfl,
     fun hterm hc hval => translateTerminator_nonAnnealIntrinsic_call hterm hc hval hCls.2.2,
-    ?_, fun idx hmem => ⟨?_, lmS1_trusted_agreement false idx, lmS1_trusted_agreement true idx⟩⟩
+    ?_, fun idx hmem => ⟨?_, lmS1_trusted_agreement false idx, lmS1_trusted_agreement true idx⟩, ?_⟩
   · cases k <;> decide
   · cases k <;> simp only [lmS1IntrinsicCases, List.mem_cons, List.not_mem_nil, or_false] at hmem <;>
       rcases hmem with rfl | rfl | rfl | rfl | rfl | rfl <;> decide
+  · cases k with
+    | ubChecks => exact ⟨31, by decide, hOk 31 (by decide) (by decide) (by decide)⟩
+    | constEvalSelect => exact ⟨33, by decide, hOk 33 (by decide) (by decide) (by decide)⟩
+    | wrappingAdd => exact ⟨0, by decide, hOk 0 (by decide) (by decide) (by decide)⟩
+    | wrappingSub => exact ⟨1, by decide, hOk 1 (by decide) (by decide) (by decide)⟩
+    | wrappingMul => exact ⟨2, by decide, hOk 2 (by decide) (by decide) (by decide)⟩
+    | uncheckedShl => exact ⟨18, by decide, hOk 18 (by decide) (by decide) (by decide)⟩
+    | uncheckedShr => exact ⟨21, by decide, hOk 21 (by decide) (by decide) (by decide)⟩
+    | uncheckedAdd => exact ⟨3, by decide, hOk 3 (by decide) (by decide) (by decide)⟩
+    | uncheckedSub => exact ⟨6, by decide, hOk 6 (by decide) (by decide) (by decide)⟩
+    | uncheckedMul => exact ⟨9, by decide, hOk 9 (by decide) (by decide) (by decide)⟩
+    | uncheckedDiv => exact ⟨12, by decide, hOk 12 (by decide) (by decide) (by decide)⟩
+    | uncheckedRem => exact ⟨15, by decide, hOk 15 (by decide) (by decide) (by decide)⟩
+    | threeWayCompare => exact ⟨24, by decide, hOk 24 (by decide) (by decide) (by decide)⟩
+    | sizeOfVal => exact ⟨37, by decide, hOk 37 (by decide) (by decide) (by decide)⟩
+    | alignOfVal => exact ⟨43, by decide, hOk 43 (by decide) (by decide) (by decide)⟩
 
 /-- Explicit pin tying `step_call_nonAnnealIntrinsic_miri_unsupported` directly to any
 `Stage1ExtraIntrinsic` binary call in `Step.step`. -/
@@ -3516,11 +3957,16 @@ run_cmd do
       (ns ++ `lmS1Observe, `Miri.Interpreter.evalOperand),
       (ns ++ `lmS1Observe, `Miri.Interpreter.Call.initStackFrame),
       (ns ++ `lmS1Observe, `Miri.Interpreter.Step.step),
+      (ns ++ `lmS1Observe, `Miri.Interpreter.ControlFlow.evalTerminator),
       (ns ++ `lmS1Observe, `Miri.Interpreter.OpTy.len),
       (ns ++ `lmS1Observe, `Miri.Interpreter.projectIndex),
       (ns ++ `lmS1Observe, `Miri.Interpreter.ValidityMachine.checkPointerAccess),
       (ns ++ `lmS1Observe, `Miri.Interpreter.ValidityMachine.checkPointerAlign),
       (ns ++ `lmS1Observe, `Miri.Memory.Validity.checkScalar),
+      (ns ++ `lmS1Observe, `Miri.Memory.Allocation.writeScalar),
+      (ns ++ `lmS1Observe, `Miri.Memory.Allocation.readScalar),
+      (ns ++ `lmS1Observe, `Miri.Memory.Scalar.fromMaybePointer),
+      (ns ++ `lmS1Observe, `Miri.Memory.Scalar.toPointer),
       (ns ++ `lmS1Observe, `Miri.Memory.Allocation.writeUninit),
       (ns ++ `lmS1Observe, `Miri.TreeBorrows.RetagPipeline.retagPointerValue),
       (ns ++ `lmS1Observe, `Miri.TreeBorrows.MachineMemoryHooks.beforeMemoryWrite),

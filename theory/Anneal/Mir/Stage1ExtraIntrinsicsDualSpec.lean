@@ -831,6 +831,61 @@ theorem dual_threeWayCompare_total_order_and_repeatability (A : S1LmAuthority)
   rw [trustedVerdict_cell tb 28 h28, mrVerdict_cell tb 28 h28, lmTableCheckOf_sound A hA tb 28 h28,
     trustedVerdict_cell tb 29 h29, mrVerdict_cell tb 29 h29, lmTableCheckOf_sound A hA tb 29 h29]
   cases tb <;> exact ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+/-- **Exhaustive 3-way 15/15 `Stage1ExtraIntrinsic` coverage theorem (100% constructive)**:
+for EVERY `k : S1ExtraIntrinsic`,
+1. Trusted `classifyRustIntrinsic? k.defPath = some k.toRustIntrinsicKind`;
+2. `k.matrixCases` is non-empty and every index lies strictly below `mrS1CaseCount`;
+3. ALL THREE authorities (`trustedVerdict`, `mrVerdict`, AND `A.verdict`) agree on EVERY index in
+   `k.matrixCases` across BOTH `basic` and `treeBorrows` modes;
+4. `k` has a non-vacuous positive normal-return witness (neither `.undefinedBehavior` nor
+   `.unsupported`) shared across all three authorities! -/
+theorem dual_all_15_stage1_extra_intrinsics_covered (A : S1LmAuthority)
+    (hA : lmTableCheckOf A = true) (k : S1ExtraIntrinsic) :
+    Trusted.Rustc.V2026_06_01.MirSemantics.classifyRustIntrinsic? k.defPath =
+      some k.toRustIntrinsicKind ∧
+    k.matrixCases ≠ [] ∧
+    (∀ idx ∈ k.matrixCases, idx < mrS1CaseCount ∧
+      (∀ tb : Bool,
+        trustedVerdict tb idx = mrVerdict tb idx ∧
+        mrVerdict tb idx = A.verdict tb idx)) ∧
+    (∃ idx ∈ k.matrixCases,
+      ∃ o : S1Obs,
+        trustedVerdict false idx = some (.returns o) ∧
+        mrVerdict false idx = some (.returns o) ∧
+        A.verdict false idx = some (.returns o)) := by
+  have hMR := mr_all_15_stage1_extra_intrinsics_covered k
+  refine ⟨hMR.1, hMR.2.1, fun idx hmem => ?_, ?_⟩
+  · have hi : idx < mrS1CaseCount := (hMR.2.2.1 idx hmem).1
+    exact ⟨hi, fun tb => (dual_exact_three_way_classification A hA tb idx hi).1⟩
+  · have hPos : ∀ idx (o : S1Obs), idx < mrS1CaseCount →
+        cellOf (trustedTable false) idx = some (.returns o) →
+        ∃ o' : S1Obs,
+          trustedVerdict false idx = some (.returns o') ∧
+          mrVerdict false idx = some (.returns o') ∧
+          A.verdict false idx = some (.returns o') := by
+      intro idx o hi hEq
+      have h3 := (dual_exact_three_way_classification A hA false idx hi).1
+      rw [trustedVerdict_cell false idx hi] at h3
+      exact ⟨o, (trustedVerdict_cell false idx hi).trans hEq,
+        h3.1.symm.trans hEq, (h3.2.symm.trans (h3.1.symm.trans hEq))⟩
+    cases k with
+    | ubChecks => exact ⟨31, by decide, hPos 31 (.scalar 1) (by decide) rfl⟩
+    | constEvalSelect => exact ⟨33, by decide, hPos 33 (.scalar 42) (by decide) rfl⟩
+    | wrappingAdd => exact ⟨0, by decide, hPos 0 (.pair 4 128) (by decide) rfl⟩
+    | wrappingSub => exact ⟨1, by decide, hPos 1 (.pair 254 127) (by decide) rfl⟩
+    | wrappingMul => exact ⟨2, by decide, hPos 2 (.pair 144 128) (by decide) rfl⟩
+    | uncheckedShl => exact ⟨18, by decide, hPos 18 (.pair 48 32) (by decide) rfl⟩
+    | uncheckedShr => exact ⟨21, by decide, hPos 21 (.pair 64 192) (by decide) rfl⟩
+    | uncheckedAdd => exact ⟨3, by decide, hPos 3 (.pair 127 226) (by decide) rfl⟩
+    | uncheckedSub => exact ⟨6, by decide, hPos 6 (.pair 30 226) (by decide) rfl⟩
+    | uncheckedMul => exact ⟨9, by decide, hPos 9 (.pair 120 214) (by decide) rfl⟩
+    | uncheckedDiv => exact ⟨12, by decide, hPos 12 (.pair 253 25) (by decide) rfl⟩
+    | uncheckedRem => exact ⟨15, by decide, hPos 15 (.pair 255 3) (by decide) rfl⟩
+    | threeWayCompare => exact ⟨24, by decide, hPos 24 (.pair 255 0) (by decide) rfl⟩
+    | sizeOfVal => exact ⟨37, by decide, hPos 37 (.pair 4 0) (by decide) rfl⟩
+    | alignOfVal => exact ⟨43, by decide, hPos 43 (.pair 4 4) (by decide) rfl⟩
+
 section MiniRustDriver
 open MiniRustSpec MiniRustSpec.Gen MiniRustSpec.LibSpecr MiniRustSpec.Interp
 
@@ -1096,6 +1151,7 @@ theorem dual_fuel_and_unsupported_audit (A : S1LmAuthority)
       | none => s1ClassOf idx == .honestUnsupported) = true ∧
     (allTbModes.all fun tb =>
       mrProgStopsWithinFuel tb s1MrProg30InvalidChar &&
+      mrProgStopsWithinFuel tb s1MrProg35NestedSelect &&
       mrProgStopsWithinFuel tb s1MrProgGuardedDropDirect) = true ∧
     mrProgStopsWithinFuel false s1MrProg0 1 = false ∧
     (∀ tb idx, idx < mrS1CaseCount → s1ClassOf idx = .threeWay →
@@ -1170,8 +1226,10 @@ theorem ep1_stage1_extra_intrinsics_dual_authority_capstone
     type_of% (dual_exact_three_way_classification A hA) ∧
     type_of% (dual_no_specPanic_all_cells A hA) ∧
     type_of% (dual_fail_closed_out_of_range A hFC) ∧
+    type_of% (observer_level_exact_all_nat A hA hFC) ∧
     type_of% (dual_mode_sensitivity_exact A hA) ∧
     type_of% (dual_threeWayCompare_total_order_and_repeatability A hA) ∧
+    type_of% (dual_all_15_stage1_extra_intrinsics_covered A hA) ∧
     type_of% dual_d4_machine_termination_contrast ∧
     type_of% (dual_fuel_and_unsupported_audit A hA) ∧
     type_of% @s1Runner_copy_lock ∧
@@ -1184,8 +1242,10 @@ theorem ep1_stage1_extra_intrinsics_dual_authority_capstone
    bundle_gate_honestUnsupported A hA, unified_bundle_witness_kinds A hA,
    fun d => domain_bundle_claims d A hA,
    dual_exact_three_way_classification A hA, dual_no_specPanic_all_cells A hA,
-   dual_fail_closed_out_of_range A hFC, dual_mode_sensitivity_exact A hA,
+   dual_fail_closed_out_of_range A hFC, observer_level_exact_all_nat A hA hFC,
+   dual_mode_sensitivity_exact A hA,
    dual_threeWayCompare_total_order_and_repeatability A hA,
+   dual_all_15_stage1_extra_intrinsics_covered A hA,
    dual_d4_machine_termination_contrast, dual_fuel_and_unsupported_audit A hA,
    @s1Runner_copy_lock, @s1Combine_copy_lock,
    ep1_minirust_stage1_extra_intrinsics_capstone,
