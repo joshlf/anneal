@@ -46,13 +46,19 @@ Converges `google/zerocopy:main`'s width-parametric scalar closed forms
    their hypothesis-free generalizations `evalScalarBinOp_shl_bits_eq` and
    `evalScalarBinOp_shr_unsigned_bits_eq`, and the arithmetic-shift closed
    forms `evalScalarBinOp_shr_signed_of_{lt,ge}_half`.
-4. **Wrapping, unchecked (unsigned & signed), and shift-UB closed forms**:
+4. **Wrapping, unchecked, checked (`*WithOverflow`), saturating, sign-extension,
+   and signed-comparison closed forms**:
    `evalWrapping{Add,Sub,Mul}_{eq,unsigned_eq}`,
-   `evalScalarBinOp_{add,sub,mul,shl,shr}Unchecked_unsigned_of_*`,
-   `evalScalarBinOp_{add,sub,mul}Unchecked_signed_of_inSignedRange`,
-   `evalScalarBinOp_shrUnchecked_signed_*`,
-   `evalUnchecked{Add,Sub,Mul,Shl,Shr}_{unsigned,signed}_*`, and out-of-range /
-   negative-shift UB lemmas (`evalUnchecked{Shl,Shr}_ub_of_{neg_rhs,ge}`).
+   `evalScalarBinOp_{add,sub,mul,shl,shr}Unchecked_{unsigned,signed}_*`,
+   `evalUnchecked{Add,Sub,Mul,Shl,Shr}_{unsigned,signed}_*`, overflow/shift UB
+   lemmas (`evalUnchecked{Shl,Shr}_ub_of_{neg_rhs,ge}`,
+   `signedOverflow{Add,Sub,Mul}_eq_true_of_not_inSignedRange`,
+   `evalScalarBinOp_{add,sub,mul}Unchecked_*_ub_*`),
+   `evalScalarBinOp_{add,sub,mul}WithOverflow_{unsigned,signed}_*`,
+   `evalSaturating{Add,Sub}_{unsigned,signed}_*`,
+   `signExtendBits_of_*` / `decodeScalar_signExtendBits_of_le`, and exact
+   signed comparison bridges (`signedLt_eq_decide_decode_lt`,
+   `signedLe_eq_decide_decode_le`, `evalScalarBinOp_{lt,le,gt,ge}_signed_eq`).
 5. **Pass-1 / kernel hygiene**: `prelude` + targeted `Init.*` only (no blanket
    `Init` import), no decision-procedure or classical case-splitting tactics,
    no native evaluation, no unsafe recursive auxiliaries, strictly `[propext]` /
