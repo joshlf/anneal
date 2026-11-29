@@ -1634,8 +1634,9 @@ private theorem flowMatch_continuing {Val β : Type}
   h ▸ rfl
 
 /-- The `.ret` terminator tail of `stepBasicBlock` after a body that fell
-through returns the value of `retExpr` when the state is clean and the value is
-free of borrow handles. -/
+through returns `rv` when the return-cleanliness check `c` holds, the return
+expression evaluates to `r = some rv`, and the output is free of borrow
+handles. -/
 private theorem retTail_eq_ret {Val : Type} {alg : ValAlgebra Val}
     {c : Bool} {r : Option Val} {st : SymState Val} {rv : Val}
     (hClean : c = true) (hRet : r = some rv)
