@@ -29,6 +29,7 @@ from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
+import signal
 import sys
 import tempfile
 import unittest
@@ -151,6 +152,10 @@ COMPILED_CASES: tuple[CompiledCase, ...] = (
     CompiledCase("V4ForgedShadowedAlias", None,
                  ACCEPT, (), ACCEPT, ACCEPT, ACCEPT,
                  ("duplicateExtensionEntries",)),
+    # A2: a `simproc_decl` entry smuggled into an `Init.Core`-only module.
+    CompiledCase("V4ForgedSmuggledExtensions", None,
+                 ACCEPT, (), ACCEPT, ACCEPT, ACCEPT,
+                 ("forbiddenCompiledExtension",)),
     CompiledCase("V4CompiledAutoParam", "V4CompiledAutoParam.lean",
                  ACCEPT, (), ACCEPT, ACCEPT, ACCEPT,
                  ("autoParamInjection", "forbiddenNamespaceRef", "rogueSyntaxDeclaration")),
@@ -383,6 +388,10 @@ def valid (n : Name) : Json := Json.bool (OleanEnvAuditor.validModuleName n)
 '''
 
 
+def _raise_interrupt(signum: int, _frame: object) -> None:
+    raise KeyboardInterrupt(f"interrupted by signal {signum}")
+
+
 class DottedNameReplayVectorTests(unittest.TestCase):
     """Builds the production tools once, then runs every vector."""
 
@@ -394,6 +403,12 @@ class DottedNameReplayVectorTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
+        # A run stopped by SIGTERM / SIGHUP (a wall-clock limit, a closed
+        # terminal) would otherwise exit without running any cleanup and leak
+        # the build directory; turn those signals into an exception so the
+        # `TemporaryDirectory` finalizer still removes it.
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            signal.signal(sig, _raise_interrupt)
         cls._tmp_obj = tempfile.TemporaryDirectory(prefix="anneal-dotted-name-proto-")
         try:
             cls.h = ph.ProductionHarness(Path(cls._tmp_obj.name))
@@ -412,7 +427,13 @@ class DottedNameReplayVectorTests(unittest.TestCase):
                     "V4CompiledExportAlias",
                     str(cls.artifacts["V4CompiledExportAlias"]),
                 ],
+                "smuggleExtensionsFrom": [
+                    "V4ExtensionDonor",
+                    str(cls.h.compile_fixture("V4ExtensionDonor.lean")),
+                ],
             })
+            cls.smuggled_extensions = {m["module"]: m.get("smuggledExtensions")
+                                       for m in forged["modules"]}
             for m in forged["modules"]:
                 cls.artifacts[m["module"]] = Path(m["path"])
             requests = []
@@ -500,6 +521,16 @@ class DottedNameReplayVectorTests(unittest.TestCase):
                                  json.dumps(proto["violations"])[:600])
                 self.assertEqual(proto["ok"], not case.proto_tags)
 
+    def test_smuggled_simproc_decl_entry_is_detected(self) -> None:
+        """A forged module importing only `Init.Core` but carrying a real
+        `simprocDeclExt` entry passes both production auditors in every role;
+        only the extension-entry check catches it."""
+        self.assertEqual(self.smuggled_extensions["V4ForgedSmuggledExtensions"], 1)
+        proto = self.proto_compiled["V4ForgedSmuggledExtensions"]
+        self.assertEqual(proto["tags"], ["forbiddenCompiledExtension"])
+        self.assertIn("Lean.Meta.Simp.simprocDeclExt",
+                      json.dumps(proto["violations"]))
+
     def test_every_tamper_payload_is_rejected_and_every_control_accepted(self) -> None:
         controls = {"V1CanonicalControl", "V1ConstructiveControl", "V3GenuineCompanions",
                     "Anneal.DottedNameProtoFixtureGood", "V4CompiledBenignControl"}
@@ -522,7 +553,7 @@ class DottedNameReplayVectorTests(unittest.TestCase):
             "V4CompiledExportAlias", "V4CompiledMacroExt", "V4CompiledPointerPanic",
             "V4CompiledReservedRootSquat", "V4CompiledUnsafeExport",
             "V4ForgedBadImportAndTable", "V4ForgedRootPrivateNames",
-            "V4ForgedShadowedAlias"]))
+            "V4ForgedShadowedAlias", "V4ForgedSmuggledExtensions"]))
         # Payloads that both production auditors accept in every role.
         accepted_everywhere = sorted(c.module for c in COMPILED_CASES
                                      if c.proto_tags and c.auditor and c.trusted and c.theory
@@ -533,7 +564,7 @@ class DottedNameReplayVectorTests(unittest.TestCase):
             "V4CompiledAutoParam", "V4CompiledExportAlias", "V4CompiledPointerPanic",
             "V4CompiledReservedRootSquat", "V4CompiledUnsafeExport",
             "V4ForgedBadImportAndTable", "V4ForgedRootPrivateNames",
-            "V4ForgedShadowedAlias"]))
+            "V4ForgedShadowedAlias", "V4ForgedSmuggledExtensions"]))
         # Payloads that only `TrustedBoundary` accepts (the compiled-environment
         # auditor rejects them).
         boundary_only = sorted(c.module for c in COMPILED_CASES
@@ -1025,6 +1056,28 @@ class DottedNameReplayVectorTests(unittest.TestCase):
     # ------------------------------------------------------------------
     # Hygiene of the harness itself
     # ------------------------------------------------------------------
+    def test_interrupted_run_removes_its_temporary_directory(self) -> None:
+        """SIGTERM mid-run must not leak a temporary directory."""
+        script = (
+            "import signal, sys, tempfile, time\n"
+            f"sys.path.insert(0, {str(SUITE_DIR)!r})\n"
+            "import test_dotted_name_replay_vectors as t\n"
+            "signal.signal(signal.SIGTERM, t._raise_interrupt)\n"
+            "d = tempfile.TemporaryDirectory(prefix='anneal-dotted-name-sigterm-')\n"
+            "print(d.name, flush=True)\n"
+            "time.sleep(60)\n"
+        )
+        import subprocess
+        proc = subprocess.Popen([sys.executable, "-B", "-c", script],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        assert proc.stdout is not None
+        path = Path(proc.stdout.readline().strip())
+        self.assertTrue(path.is_dir())
+        proc.send_signal(signal.SIGTERM)
+        proc.communicate(timeout=30)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertFalse(path.exists(), f"leaked {path}")
+
     def test_fixture_payloads_are_confined_to_fixtures(self) -> None:
         """Tamper keywords live only in `fixtures/`, never in the validator module."""
         text = ph.PROTO_LEAN.read_text(encoding="utf-8")
@@ -1034,6 +1087,7 @@ class DottedNameReplayVectorTests(unittest.TestCase):
         used = {c.fixture for c in COMPILED_CASES if c.fixture} | {c.fixture
                                                                    for c in SOURCE_CASES}
         used.add("V2DottedModule.lean")
+        used.add("V4ExtensionDonor.lean")
         self.assertEqual(sorted(used), sorted(os.listdir(ph.FIXTURES_DIR)))
 
 

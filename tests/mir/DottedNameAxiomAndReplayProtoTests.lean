@@ -2351,7 +2351,11 @@ def forbiddenCompiledExtensions : List Name := [
   `Lean.Compiler.implementedByAttr, `Lean.Compiler.CSimp.ext,
   `Lean.Elab.macroAttribute, `Lean.Elab.Term.termElabAttribute,
   `Lean.Elab.Command.commandElabAttribute, `Lean.Elab.Tactic.tacticElabAttribute,
-  `Lean.Meta.Simp.simprocExtension, `Lean.Parser.parserExtension]
+  `Lean.Meta.Simp.simprocExtension, `Lean.Parser.parserExtension,
+  -- A1/A2: `simproc_decl` registers MetaM code without the `simp` attribute,
+  -- and `attributeExtension` registers new attributes whose builders run when
+  -- the module is imported. Neither occurs in the repository corpus.
+  `Lean.Meta.Simp.simprocDeclExt, `Lean.attributeExtension]
 
 /-- Run the V1–V4 reference validators over the compiled contents of `targets`
 inside `env`. With `strictReplay`, every non-toolchain module of `env` must be a
@@ -2864,6 +2868,35 @@ def opForge (j : Json) : IO Json := do
       out := out.push (Json.mkObj [("module", Json.str shadowMod.toString),
         ("path", Json.str shadowPath.toString),
         ("declarations", Json.arr #[nameToComponentsJson `V4ForgedShadowedAlias.benign])])
+  -- Optionally forge `V4ForgedSmuggledExtensions`: copy the persistent
+  -- `simprocDeclExt` entries of a compiled donor module (which needs
+  -- `import Lean`) into a module that imports only `Init.Core`, so no
+  -- forbidden import gives it away.
+  if let .ok pair := j.getObjValAs? (String × String) "smuggleExtensionsFrom" then
+    let some srcMod := parseCanonicalName? pair.1
+      | return errorResponse "malformedRequestName" "bad smuggleExtensionsFrom module"
+    let arts : NameMap ImportArtifacts :=
+      ({} : NameMap ImportArtifacts).insert srcMod (.ofArrays #[#[System.FilePath.mk pair.2], #[]])
+    let srcEnv ← loadModules #[srcMod] arts
+    if let some idx := srcEnv.getModuleIdx? srcMod then
+      let srcData := srcEnv.header.moduleData[idx.toNat]!
+      let smuggled := srcData.entries.filter fun (en, arr) =>
+        en == `Lean.Meta.Simp.simprocDeclExt && !arr.isEmpty
+      let modName := `V4ForgedSmuggledExtensions
+      let path := (System.FilePath.mk dir / "V4ForgedSmuggledExtensions").withExtension "olean"
+      let data : ModuleData := {
+        isModule := false
+        imports := #[
+          { module := `Init.Core, importAll := false, isExported := true, isMeta := false }]
+        constNames := #[`V4ForgedSmuggledExtensions.benign]
+        constants := #[mkDefn `V4ForgedSmuggledExtensions.benign natConst natZeroConst .safe]
+        extraConstNames := #[]
+        entries := smuggled }
+      saveModuleData path modName data
+      out := out.push (Json.mkObj [("module", Json.str modName.toString),
+        ("path", Json.str path.toString),
+        ("smuggledExtensions", Json.num (JsonNumber.fromNat smuggled.size)),
+        ("declarations", Json.arr #[nameToComponentsJson `V4ForgedSmuggledExtensions.benign])])
   return Json.mkObj [("ok", Json.bool true), ("modules", Json.arr out)]
 
 /-- `name-probe`: renderings and structured verdicts of explicitly forged names.

@@ -236,6 +236,12 @@ by the real corpus:
   `elab_rules`, `#exit`) are rejected in every role.
 - `let rec` and `where` auxiliaries are checked as declarations, so a
   `_root_`-qualified auxiliary cannot squat a reserved root.
+- Compiled modules may not carry `Lean.Meta.Simp.simprocDeclExt` or
+  `Lean.attributeExtension` entries. A forged module importing only `Init.Core`
+  but carrying a real `simproc_decl` entry, copied from a donor module, is
+  accepted by both production auditors in every role.
+- The harness turns SIGTERM / SIGHUP into an exception, so a run stopped by a
+  wall-clock limit still removes its temporary directory.
 
 ## Limits
 
