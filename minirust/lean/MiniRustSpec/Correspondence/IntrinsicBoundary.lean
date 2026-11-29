@@ -25,8 +25,8 @@ that `StatementKind::Intrinsic(Assume)` *is* now inside `progInFragment`; see
 1. `Rvalue::NullaryOp(UbChecks)`: Anneal fails closed (`unsupported`), while
    `minimize` produces a `bool` constant fixed by the compilation session.
 2. `StatementKind::Intrinsic(CopyNonOverlapping)`: Anneal executes it, while
-   `minimize` aborts translation. With `count = 0` Anneal never checks that
-   `src` and `dst` are pointers (`bdCopyZeroScalars_step`), `count = 1` copies
+   `minimize` aborts translation. Even with `count = 0` Anneal rejects non-pointer
+   `src` and `dst` operands with `.ub` (`bdCopyZeroScalars_ub`), `count = 1` copies
    between the two 4-byte `u32` locals (`bdCopy1_anneal_ret`), and an
    out-of-bounds `count = 2` (`8` bytes across 4-byte locals) faults with UB
    (`bdCopy2_anneal_ub`, `bdCopy2_not_noUB`).
@@ -315,12 +315,20 @@ theorem bdCopy2_not_noUB : ¬ MirNoUBTree (mirCallTree (bdCopyBody 2) [.scalar �
 def bdCopyZeroScalars : MirAst.Statement :=
   mkStmt (.intrinsic (.copyNonOverlapping (constU32 0) (constU32 0) (bdConstUsize 0)))
 
-/-- With `count = 0`, Anneal steps past the statement in every state, even
-though neither `src` nor `dst` is a pointer. -/
-theorem bdCopyZeroScalars_step (s : MachineState) (decls : List LocalDecl)
+/-- Even with `count = 0`, Anneal rejects the statement with `.ub` in every state and
+under every `LayoutTable`: a wrong-width `count` (e.g. 32-bit target with 8-byte count)
+faults at `countScalarWellFormed`, and otherwise neither `src` nor `dst` is statically a
+pointer (both are `u32` constants), so `resolveCopyElemLayout = .ub`. -/
+theorem bdCopyZeroScalars_ub (s : MachineState) (decls : List LocalDecl)
     (layouts : LayoutTable) :
-    evalStmt s bdCopyZeroScalars decls layouts = MirStepNode.step (advanceStmt s s.frame.locals) :=
-  rfl
+    evalStmt s bdCopyZeroScalars decls layouts = MirStepNode.fail .ub := by
+  unfold evalStmt evalCopyNonOverlapping bdCopyZeroScalars mkStmt constU32 bdConstUsize
+  simp only [evalOperand, evalConstValue]
+  cases countScalarWellFormed (layoutPointerBytes layouts) ⟨0, 8⟩
+  · rfl
+  · unfold evalCopyNonOverlappingWithCount resolveCopyElemLayout operandPointeeLookup
+      operandTyResolved
+    rfl
 
 theorem bdCopy_translateStatement (decls : List LocalDecl) (src dst count : Operand) :
     translateStatement decls (mkStmt (.intrinsic (.copyNonOverlapping src dst count))) = none ∧

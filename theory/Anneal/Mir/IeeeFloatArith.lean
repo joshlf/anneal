@@ -8832,49 +8832,113 @@ private theorem abstractBytesHaveProv_encodeValueToBytes
             | array _ _ => rw [hlf] at henc; cases henc
           | multiple tagLayout tagField variantShapes =>
             rw [hlv] at henc; dsimp only at henc
-            cases v with
-            | aggregate varIdx fieldVals =>
+            cases hAF : allVariantShapesFieldless variantShapes
+            · rw [hAF] at henc; cases henc
+            rw [hAF] at henc
+            cases tagLayout with
+            | union _ => cases henc
+            | initialized pk vr =>
               dsimp only at henc
-              cases hlf : l.fields with
-              | arbitrary outerOffsets _ =>
-                rw [hlf] at henc
-                cases htsz : scalarLayoutByteWidth tagLayout (layoutPointerBytes layouts) with
-                | none => rw [htsz] at henc; cases henc
-                | some tagSz =>
-                  rw [htsz] at henc
-                  cases hvs : get? variantShapes varIdx with
-                  | none => rw [hvs] at henc; cases henc
-                  | some vshape =>
-                    rw [hvs] at henc
-                    cases vshape with
-                    | arbitrary varOffsets _ =>
-                      dsimp only at henc
-                      cases htoff : get? outerOffsets tagField with
-                      | none => rw [htoff] at henc; cases henc
-                      | some tagOff =>
-                        rw [htoff] at henc; dsimp only at henc
-                        cases hdsc : resolveEnumDiscriminantForVariant tagLayout tagSz l.variantDiscriminants varIdx with
-                        | none => rw [hdsc] at henc; cases henc
-                        | some tagBits =>
-                          rw [hdsc] at henc; dsimp only at henc
-                          cases htb : encodeScalarBytes ⟨tagBits, tagSz⟩ .none with
-                          | none => rw [htb] at henc; cases henc
-                          | some tagBytes =>
-                            rw [htb] at henc; dsimp only at henc
-                            cases hwt : writeAbstractBytesAt (replicateUninitBytes l.size.bytes) tagOff.bytes tagBytes with
-                            | none => rw [hwt] at henc; cases henc
-                            | some bufWithTag =>
-                              rw [hwt] at henc; dsimp only at henc
-                              have hbufTag := abstractBytesHaveProv_writeAbstractBytesAt _ tagBytes bufWithTag tagOff.bytes
-                                (abstractBytesHaveProv_replicateUninitBytes l.size.bytes)
-                                (abstractBytesHaveProv_encodeScalarBytes_none _ tagBytes htb) hwt
-                              exact abstractBytesHaveProv_encodeFieldsAtOffsetsWith _ _
-                                (fun k fv b hfv hb => ih _ fv b hfv hb)
-                                (fun fv b hfv hb => abstractBytesHaveProv_encodeUntypedValueToBytes fuel' fv b hfv hb)
-                                varOffsets .nil fieldVals bufWithTag bs hv hbufTag henc
-                    | _ => cases henc
-              | _ => rw [hlf] at henc; cases henc
-            | _ => cases henc
+              have hbody :
+                  (match true, v with
+                   | true, Value.aggregate varIdx [] =>
+                     match scalarLayoutByteWidth (ScalarLayout.initialized pk vr) (layoutPointerBytes layouts),
+                       get? variantShapes varIdx with
+                     | some tagSz, some (FieldsShape.arbitrary [] _) =>
+                       match
+                         match l.fields with
+                         | FieldsShape.arbitrary outerOffsets _ =>
+                           match get? outerOffsets tagField with
+                           | some tagOff => some tagOff.bytes
+                           | none => none
+                         | FieldsShape.primitive =>
+                           match Nat.beq tagField 0 && Nat.beq tagSz l.size.bytes with
+                           | true =>
+                             match l.backendRepr with
+                             | BackendRepr.scalar _ => some 0
+                             | _ => none
+                           | false => none
+                         | _ => none with
+                       | none => none
+                       | some tagOffBytes =>
+                         match resolveEnumDiscriminantForVariant (ScalarLayout.initialized pk vr) tagSz
+                           l.variantDiscriminants varIdx with
+                         | none => none
+                         | some tagBits =>
+                           match encodeScalarBytes ⟨tagBits, tagSz⟩ .none with
+                           | none => none
+                           | some tagBytes =>
+                             writeAbstractBytesAt (replicateUninitBytes l.size.bytes) tagOffBytes tagBytes
+                     | _, _ => none
+                   | _, _ => none) = some bs →
+                  abstractBytesHaveProv bs = false := by
+                intro henc'
+                cases v with
+                | aggregate varIdx fieldVals =>
+                  cases fieldVals with
+                  | cons _ _ => cases henc'
+                  | nil =>
+                    dsimp only at henc'
+                    cases htsz : scalarLayoutByteWidth (.initialized pk vr) (layoutPointerBytes layouts) with
+                    | none => rw [htsz] at henc'; cases henc'
+                    | some tagSz =>
+                      rw [htsz] at henc'
+                      cases hvs : get? variantShapes varIdx with
+                      | none => rw [hvs] at henc'; cases henc'
+                      | some vshape =>
+                        rw [hvs] at henc'
+                        cases vshape with
+                        | arbitrary varOffsets _ =>
+                          cases varOffsets with
+                          | cons _ _ => cases henc'
+                          | nil =>
+                            dsimp only at henc'
+                            generalize htoff_eq :
+                              (match l.fields with
+                               | FieldsShape.arbitrary outerOffsets _ =>
+                                 match get? outerOffsets tagField with
+                                 | some tagOff => some tagOff.bytes
+                                 | none => none
+                               | FieldsShape.primitive =>
+                                 match Nat.beq tagField 0 && Nat.beq tagSz l.size.bytes with
+                                 | true =>
+                                   match l.backendRepr with
+                                   | BackendRepr.scalar _ => some 0
+                                   | _ => none
+                                 | false => none
+                               | _ => none : Option Nat) = tagOffOpt at henc'
+                            cases tagOffOpt with
+                            | none => cases henc'
+                            | some tagOffBytes =>
+                              dsimp only at henc'
+                              cases hdsc : resolveEnumDiscriminantForVariant (.initialized pk vr) tagSz l.variantDiscriminants varIdx with
+                              | none => rw [hdsc] at henc'; cases henc'
+                              | some tagBits =>
+                                rw [hdsc] at henc'; dsimp only at henc'
+                                cases htb : encodeScalarBytes ⟨tagBits, tagSz⟩ .none with
+                                | none => rw [htb] at henc'; cases henc'
+                                | some tagBytes =>
+                                  rw [htb] at henc'; dsimp only at henc'
+                                  exact abstractBytesHaveProv_writeAbstractBytesAt _ tagBytes bs tagOffBytes
+                                    (abstractBytesHaveProv_replicateUninitBytes l.size.bytes)
+                                    (abstractBytesHaveProv_encodeScalarBytes_none _ tagBytes htb) henc'
+                        | _ => cases henc'
+                | _ => cases henc'
+              cases hD : l.variantDiscriminants with
+              | nil =>
+                rw [hD] at henc; dsimp only at henc
+                cases hDense : emptyDiscriminantTableDense (ScalarLayout.initialized pk vr) (length variantShapes)
+                · rw [hDense] at henc; cases henc
+                rw [hDense] at henc
+                rw [← hD] at henc
+                exact hbody henc
+              | cons d ds =>
+                rw [hD] at henc; dsimp only at henc
+                cases hDC : Nat.beq (length (d :: ds)) (length variantShapes)
+                · rw [hDC] at henc; cases henc
+                rw [hDC] at henc
+                rw [← hD] at henc
+                exact hbody henc
     | _ => rw [hkind] at henc; cases henc
 
 private theorem abstractBytesHaveProv_encodeArbitrarySlotsIntoBufAux
@@ -9841,42 +9905,129 @@ theorem decodeTypedValueFromBytes_adt_multiple_strip_eq_strict_stripProv
     dsimp only
     rw [hvar]
     dsimp only
-    cases l.fields with
-    | arbitrary outerOffsets _ =>
-      cases scalarLayoutByteWidth tag (layoutPointerBytes layouts) with
-      | none => rfl
-      | some tagSz =>
+    cases allVariantShapesFieldless varShapes with
+    | false => rfl
+    | true =>
+      cases tag with
+      | union _ => rfl
+      | initialized pk vr =>
         dsimp only
-        cases get? outerOffsets tagField with
-        | none => rfl
-        | some tagOff =>
-          dsimp only
-          rw [sliceAbstractBytes_stripAbstractBytesProv]
-          cases sliceAbstractBytes bs tagOff.bytes tagSz with
-          | none => rfl
-          | some tagSlice =>
-            dsimp only [Option.map]
-            rw [hdecTag tagSlice]
-            cases decodeScalarLayoutBytes tag tagSlice (layoutPointerBytes layouts) with
+        have hBody : ∀ (b : Bool) (wOpt : Option Nat),
+            (match b, wOpt with
+             | true, some tagSz =>
+               match
+                 match l.fields with
+                 | .arbitrary outerOffsets _ =>
+                   match get? outerOffsets tagField with
+                   | some tagOff => sliceAbstractBytes bs tagOff.bytes tagSz
+                   | none => none
+                 | .primitive =>
+                   match Bool.and (Nat.beq tagField 0) (Nat.beq tagSz l.size.bytes) with
+                   | true =>
+                     match l.backendRepr with
+                     | .scalar _ => sliceAbstractBytes bs 0 tagSz
+                     | _ => none
+                   | false => none
+                 | _ => none with
+               | none => none
+               | some tagSlice =>
+                 match decodeScalarLayoutBytes (.initialized pk vr) tagSlice (layoutPointerBytes layouts) with
+                 | some (.scalar tagSc) =>
+                   match resolveEnumVariantIdxByTag l.variantDiscriminants tagSc.bits with
+                   | some varIdx =>
+                     match Nat.blt varIdx (length varShapes) with
+                     | true => some (Value.aggregate varIdx [])
+                     | false => none
+                   | none => none
+                 | _ => none
+             | _, _ => none) =
+            (match b, wOpt with
+             | true, some tagSz =>
+               match
+                 match l.fields with
+                 | .arbitrary outerOffsets _ =>
+                   match get? outerOffsets tagField with
+                   | some tagOff => sliceAbstractBytes (stripAbstractBytesProv bs) tagOff.bytes tagSz
+                   | none => none
+                 | .primitive =>
+                   match Bool.and (Nat.beq tagField 0) (Nat.beq tagSz l.size.bytes) with
+                   | true =>
+                     match l.backendRepr with
+                     | .scalar _ => sliceAbstractBytes (stripAbstractBytesProv bs) 0 tagSz
+                     | _ => none
+                   | false => none
+                 | _ => none with
+               | none => none
+               | some tagSlice =>
+                 match decodeScalarLayoutBytes (.initialized pk vr) tagSlice (layoutPointerBytes layouts) with
+                 | some (.scalar tagSc) =>
+                   match resolveEnumVariantIdxByTag l.variantDiscriminants tagSc.bits with
+                   | some varIdx =>
+                     match Nat.blt varIdx (length varShapes) with
+                     | true => some (Value.aggregate varIdx [])
+                     | false => none
+                   | none => none
+                 | _ => none
+             | _, _ => none) := by
+          intro b wOpt
+          cases b with
+          | false => rfl
+          | true =>
+            cases wOpt with
             | none => rfl
-            | some tagVal =>
-              cases tagVal with
-              | scalar tagSc =>
-                dsimp only
-                cases resolveEnumVariantIdxByTag l.variantDiscriminants tagSc.bits with
+            | some tagSz =>
+              dsimp only
+              have hStep : ∀ (off : Nat),
+                  (match sliceAbstractBytes bs off tagSz with
+                   | none => none
+                   | some tagSlice =>
+                     match decodeScalarLayoutBytes (.initialized pk vr) tagSlice (layoutPointerBytes layouts) with
+                     | some (.scalar tagSc) =>
+                       match resolveEnumVariantIdxByTag l.variantDiscriminants tagSc.bits with
+                       | some varIdx =>
+                         match Nat.blt varIdx (length varShapes) with
+                         | true => some (Value.aggregate varIdx [])
+                         | false => none
+                       | none => none
+                     | _ => none) =
+                  (match sliceAbstractBytes (stripAbstractBytesProv bs) off tagSz with
+                   | none => none
+                   | some tagSlice =>
+                     match decodeScalarLayoutBytes (.initialized pk vr) tagSlice (layoutPointerBytes layouts) with
+                     | some (.scalar tagSc) =>
+                       match resolveEnumVariantIdxByTag l.variantDiscriminants tagSc.bits with
+                       | some varIdx =>
+                         match Nat.blt varIdx (length varShapes) with
+                         | true => some (Value.aggregate varIdx [])
+                         | false => none
+                       | none => none
+                     | _ => none) := by
+                intro off
+                rw [sliceAbstractBytes_stripAbstractBytesProv]
+                cases sliceAbstractBytes bs off tagSz with
                 | none => rfl
-                | some varIdx =>
+                | some tagSlice =>
+                  dsimp only [Option.map]
+                  rw [hdecTag tagSlice]
+              cases l.fields with
+              | arbitrary outerOffsets _ =>
+                dsimp only
+                cases get? outerOffsets tagField with
+                | none => rfl
+                | some tagOff => exact hStep tagOff.bytes
+              | primitive =>
+                dsimp only
+                cases Bool.and (Nat.beq tagField 0) (Nat.beq tagSz l.size.bytes) with
+                | false => rfl
+                | true =>
                   dsimp only
-                  cases get? varShapes varIdx with
-                  | none => rfl
-                  | some vshape =>
-                    cases vshape with
-                    | arbitrary varOffsets _ =>
-                      dsimp only
-                      rw [hdecSpan l.size.bytes varOffsets]
-                    | _ => rfl
-              | _ => rfl
-    | _ => rfl
+                  cases l.backendRepr with
+                  | scalar _ => exact hStep 0
+                  | scalarPair _ _ => rfl
+                  | memory => rfl
+              | array _ _ => rfl
+              | union _ => rfl
+        exact hBody _ _
 
 /-- Stripping provenance from every byte destroys uniform pointer provenance on every buffer. -/
 theorem abstractBytesUniformProv_stripAbstractBytesProv (bs : List AbstractByte) :

@@ -3682,7 +3682,10 @@ theorem validatePlace_enum_discriminant_simulation
     {m : AnnealStepState}
     {tf : Miri.Interpreter.Frame AnnealProv Miri.Interpreter.LocalLayout Unit}
     (hframes : m.stack.frames = #[tf]) {idx : Nat} (hlt : idx < tf.locals.size)
-    (hdiscr : tl.variantDiscriminants = .nil := by rfl) :
+    (hdiscr : tl.variantDiscriminants = .nil := by rfl)
+    (hDense : Trusted.Rustc.V2026_06_01.MirSemantics.emptyDiscriminantTableDense
+      (.initialized (.int 8 false) validRange) (Trusted.Sequence.length variantShapes) = true := by
+      first | rfl | assumption) :
     let place : Miri.Interpreter.RuntimePlace AnnealProv :=
       ⟨.local 0 idx none tf.localsIdentity, translateTy enumTy layouts⟩
     ((tf.locals[idx]'hlt).value = .dead →
@@ -3725,6 +3728,28 @@ theorem validatePlace_enum_discriminant_simulation
         ∃ v, decodeValueFromBytes (dFuel + 1) layouts enumTy
           [.init (UInt8.ofNat sc.bits) none] = some v)) := by
   intro place
+  have hall_fl : allVariantShapesFieldless variantShapes = true := by
+    suffices ∀ (vs : List FieldsShape),
+        (∀ i < vs.length, get? vs i = some (.arbitrary .nil .nil)) →
+        allVariantShapesFieldless vs = true from
+      this variantShapes hv_fieldless
+    intro vs
+    induction vs with
+    | nil => intro _; rfl
+    | cons v rest ih =>
+      intro h
+      have h0 : v = .arbitrary .nil .nil := by
+        have := h 0 (Nat.zero_lt_succ _)
+        injection this
+      subst h0
+      exact ih (fun i hi => h (i + 1) (Nat.succ_lt_succ hi))
+  have hlen_vs : Trusted.Sequence.length variantShapes = variantShapes.length := by
+    suffices ∀ (vs : List FieldsShape), Trusted.Sequence.length vs = vs.length from
+      this variantShapes
+    intro vs
+    induction vs with
+    | nil => rfl
+    | cons _ _ ih => exact congrArg Nat.succ ih
   obtain ⟨hb_not_lt, hb_in⟩ := adt_tyId_bounds hidx
   let initSession : Miri.Interpreter.ValidityVisitor.Session AnnealProv :=
     { path := ⟨"", #[]⟩, flags := ⟨false, false⟩, ctfeMode := none,
@@ -3836,8 +3861,10 @@ theorem validatePlace_enum_discriminant_simulation
     have hdec_un : decodeValueFromBytes (dFuel + 1) layouts enumTy [.uninit] = none := by
       unfold decodeValueFromBytes
       rw [hk, hlook]; dsimp only []
-      rw [hinh, hsz1, hvars, hfields, hdiscr]
-      rfl
+      rw [hinh, hsz1, hvars, hfields, hdiscr]; dsimp only []
+      rw [hall_fl]
+      try simp only [hDense]
+      try rfl
     exact ⟨hvp.2 _ _ hvisit_err, hdec_un⟩
   · have hcan := hrel.canonical
     rw [hsc_sz1] at hcan
@@ -3891,17 +3918,16 @@ theorem validatePlace_enum_discriminant_simulation
           (match decodeScalarLayoutBytes (.initialized (.int 8 false) validRange)
                   [.init (UInt8.ofNat sc.bits) none] with
            | some (.scalar tagSc) =>
-             match get? variantShapes tagSc.bits with
-             | some (.arbitrary varOffsets _) =>
-               match decodeFieldsBySpan [.init (UInt8.ofNat sc.bits) none] 1 varOffsets with
-               | some vals => some (.aggregate tagSc.bits vals)
-               | none => none
-             | _ => none
+             match Nat.blt tagSc.bits (Trusted.Sequence.length variantShapes) with
+             | true => some (.aggregate tagSc.bits .nil)
+             | false => none
            | _ => none) := by
       unfold decodeValueFromBytes
       rw [hk, hlook]; dsimp only []
-      rw [hinh, hsz1, hvars, hfields, hdiscr]
-      rfl
+      rw [hinh, hsz1, hvars, hfields, hdiscr]; dsimp only []
+      rw [hall_fl]
+      try simp only [hDense]
+      try rfl
     have hdiscr :
         Miri.Interpreter.Discriminant.readDiscriminant
           (annealValidityHooks layouts).discriminant enumTy
@@ -4119,12 +4145,12 @@ theorem validatePlace_enum_discriminant_simulation
           (annealValidityHooks layouts) enumTy (fuel + 2) initSession place m =
           .error (.undefinedBehavior "InvalidTag(no declared discriminant)") m := by
         rw [hstep_after_tag, estate_bind_err _ _ _ _ _ hd_err]
-      have hget_none : get? variantShapes sc.bits = none := by
-        rw [get?_eq_getElem?]
-        exact List.getElem?_eq_none hge
+      have hblt_false : Nat.blt sc.bits (Trusted.Sequence.length variantShapes) = false := by
+        rw [hlen_vs]
+        exact Bool.eq_false_iff.mpr (fun h => by have := Nat.ble_eq.mp h; omega)
       have hdec : decodeValueFromBytes (dFuel + 1) layouts enumTy
           [.init (UInt8.ofNat sc.bits) none] = none := by
-        rw [hdec_eq, hdsl, ite_true_eq hrt]; dsimp only []; rw [hget_none]
+        rw [hdec_eq, hdsl, ite_true_eq hrt]; dsimp only []; rw [hblt_false]
       exact ⟨hvp.2 _ _ hv_err, hdec⟩
     have hcase_ok :
         wrappingRangeContains validRange sc.bits = true →
@@ -4170,11 +4196,14 @@ theorem validatePlace_enum_discriminant_simulation
           estate_bind_ok _ _ _ _ _ hv_zst,
           estate_bind_ok _ _ _ _ _ hinh_hook]
         rfl
+      have hblt_true : Nat.blt sc.bits (Trusted.Sequence.length variantShapes) = true := by
+        rw [hlen_vs]
+        exact Nat.ble_eq.mpr hlt_v
       have hdec : decodeValueFromBytes (dFuel + 1) layouts enumTy
           [.init (UInt8.ofNat sc.bits) none] =
           some (.aggregate sc.bits .nil) := by
         rw [hdec_eq, hdsl, ite_true_eq hrt]; dsimp only []
-        rw [hv_fieldless sc.bits hlt_v]
+        rw [hblt_true]
       exact ⟨hvp.1 initSession m hv_ok rfl, hdec⟩
     refine ⟨hcase_oob, hcase_gap, hcase_ok, ?_⟩
     cases hrc : wrappingRangeContains validRange sc.bits with

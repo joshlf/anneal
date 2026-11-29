@@ -1601,11 +1601,12 @@ def resolveEnumVariantIdxByTag
 
 /--
 Resolve the machine discriminant bit pattern to write at `tagField` when
-encoding variant `varIdx` of a `VariantsShape.multiple` enum: when
-`variantDiscriminants` is empty, uses `varIdx` directly (`0 .. n - 1` default
-discriminants); when populated, looks up `variantDiscriminants[varIdx]` and
-validates that it fits in `tagSz` bytes (`< scalarModulus tagSz`) and satisfies
-`tagLayout`'s `WrappingRange`.
+encoding variant `varIdx` of a `VariantsShape.multiple` enum: the candidate is
+`varIdx` itself when `variantDiscriminants` is empty (`0 .. n - 1` default
+discriminants) and `variantDiscriminants[varIdx]` otherwise. In both cases the
+tag layout must be `.initialized _ vr` (a `.union` tag is `.none`) and the
+candidate must fit in `tagSz` bytes (`< scalarModulus tagSz`) and lie in `vr`,
+mirroring the checks `decodeValueFromBytes` applies to the decoded tag.
 
 Reference (`compiler/rustc_abi/src/lib.rs` at commit
 `14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
@@ -1623,20 +1624,89 @@ def resolveEnumDiscriminantForVariant
     (variantDiscriminants : List Nat)
     (varIdx : Nat) :
     Option Nat :=
-  match variantDiscriminants with
-  | .nil => .some varIdx
-  | d :: rest =>
-    match get? (d :: rest) varIdx with
-    | .some discrBits =>
-      let inWidth := Nat.blt discrBits (scalarModulus tagSz)
-      let inRange :=
-        match tagLayout with
-        | .initialized _ vr => wrappingRangeContains vr discrBits
-        | .union _ => true
-      match Bool.and inWidth inRange with
-      | true => .some discrBits
-      | false => .none
-    | .none => .none
+  let discrOpt : Option Nat :=
+    match variantDiscriminants with
+    | .nil => .some varIdx
+    | d :: rest => get? (d :: rest) varIdx
+  match discrOpt, tagLayout with
+  | .some discrBits, .initialized _ vr =>
+    let inWidth := Nat.blt discrBits (scalarModulus tagSz)
+    let inRange := wrappingRangeContains vr discrBits
+    match Bool.and inWidth inRange with
+    | true => .some discrBits
+    | false => .none
+  | _, _ => .none
+
+/--
+`true` when an all-fieldless `VariantsShape.multiple` enum with tag layout
+`tagLayout`, `variantCount` variants and an EMPTY captured per-variant
+discriminant table (`variantDiscriminants = []`) still determines its valid
+tags: the tag must be `.initialized _ vr` with the dense non-wrapping range
+`vr = [0, variantCount - 1]` (`1 ≤ variantCount`). By pigeonhole the
+`variantCount` distinct discriminants then exhaust `vr`, so every in-range tag
+is a declared discriminant and the default `0 .. n - 1` index map is used. (A
+non-empty table must instead list exactly one discriminant per variant.)
+
+Any other empty-table layout (a sparse range such as `enum E { A = 0, B = 2 }`
+with `vr = [0, 2]`, an offset range, or a wrapping range such as
+`core::cmp::Ordering`'s `[255, 1]`) fails closed: without the table a gap tag
+(`1` above) cannot be told apart from a declared discriminant, so treating the
+tag as the variant index would accept the invalid value `1` as variant `B` and
+reject the valid tag `2`.
+
+Reference (The Rust Reference 1.98.0, "Behavior considered undefined"):
+<https://doc.rust-lang.org/1.98.0/reference/behavior-considered-undefined.html#r-undefined.validity.enum>
+
+> "An enum must have a valid discriminant, and all fields of the variant
+> indicated by that discriminant must be valid at their respective type."
+
+Reference (`compiler/rustc_abi/src/lib.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_abi/src/lib.rs#L1950-L1954>
+
+> "    /// Enum-likes with more than one variant: each variant comes with
+>     /// a *discriminant* (usually the same as the variant index but the user can
+>     /// assign explicit discriminant values). That discriminant gets encoded
+>     /// as a *tag* on the machine."
+-/
+@[reducible]
+def emptyDiscriminantTableDense
+    (tagLayout : ScalarLayout)
+    (variantCount : Nat) :
+    Bool :=
+  match tagLayout with
+  | .initialized _ vr =>
+    Bool.and (Nat.beq vr.start 0)
+      (Bool.and (Nat.ble 1 variantCount) (Nat.beq vr.end_ (Nat.sub variantCount 1)))
+  | .union _ => false
+
+/--
+Test whether every variant shape of a `VariantsShape.multiple` enum is fieldless
+(`FieldsShape.arbitrary .nil _`).
+
+Reference (`compiler/rustc_abi/src/lib.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_abi/src/lib.rs#L1950-L1954>
+
+> "    /// Enum-likes with more than one variant: each variant comes with
+>     /// a *discriminant* (usually the same as the variant index but the user can
+>     /// assign explicit discriminant values). That discriminant gets encoded
+>     /// as a *tag* on the machine."
+
+Modeling choice (supplied compiler fact): `TypeLayout` does not record `rustc`'s
+`TagEncoding`. A niche-encoded tag lives inside a field of the untagged
+(dataful) variant, so an enum whose variants are all fieldless has no field that
+could host a niche and its tag field holds the discriminant itself. Only under
+this structural condition do the byte decoder and validators interpret tag bits
+as a discriminant; every other multi-variant layout fails closed.
+-/
+@[reducible]
+def allVariantShapesFieldless : List FieldsShape → Bool
+  | .nil => true
+  | shape :: rest =>
+    match shape with
+    | .arbitrary .nil _ => allVariantShapesFieldless rest
+    | _ => false
 
 /--
 Fuel-bounded byte-level encoder converting a runtime `Value` of type `ty` under
@@ -1901,48 +1971,57 @@ def encodeValueToBytes :
               encodeUnionFieldsWith encodeFallback l.size.bytes fieldVals
             | _, _ => .none
           | .multiple tagLayout tagField variantShapes =>
-            match v with
-            | .aggregate varIdx fieldVals =>
-              match
-                l.fields,
-                scalarLayoutByteWidth tagLayout ptrBytes,
-                get? variantShapes varIdx
-              with
-              | .arbitrary outerOffsets _,
-                .some tagSz,
-                .some (.arbitrary varOffsets _) =>
-                match get? outerOffsets tagField with
-                | .none => .none
-                | .some tagOff =>
-                  match
-                    resolveEnumDiscriminantForVariant
-                      tagLayout
-                      tagSz
-                      l.variantDiscriminants
-                      varIdx
-                  with
+            -- Only enums whose variants are all fieldless with an `.initialized`
+            -- tag and consistent `variantDiscriminants` are encoded (matching
+            -- `decodeValueFromBytes` and `validateMultiVariantTagBytes`). A
+            -- variant with fields may host a niche-encoded tag, whose bit
+            -- pattern `TypeLayout` does not determine, so such enums fail closed.
+            match allVariantShapesFieldless variantShapes, tagLayout with
+            | true, .initialized _ _ =>
+              let discrsConsistent : Bool :=
+                match l.variantDiscriminants with
+                | .nil => emptyDiscriminantTableDense tagLayout (length variantShapes)
+                | ds => Nat.beq (length ds) (length variantShapes)
+              match discrsConsistent, v with
+              | true, .aggregate varIdx .nil =>
+                match scalarLayoutByteWidth tagLayout ptrBytes, get? variantShapes varIdx with
+                | .some tagSz, .some (.arbitrary .nil _) =>
+                  let tagOffOpt : Option Nat :=
+                    match l.fields with
+                    | .arbitrary outerOffsets _ =>
+                      match get? outerOffsets tagField with
+                      | .some tagOff => .some tagOff.bytes
+                      | .none => .none
+                    | .primitive =>
+                      match Bool.and (Nat.beq tagField 0) (Nat.beq tagSz l.size.bytes) with
+                      | true =>
+                        match l.backendRepr with
+                        | .scalar _ => .some 0
+                        | _ => .none
+                      | false => .none
+                    | _ => .none
+                  match tagOffOpt with
                   | .none => .none
-                  | .some tagBits =>
-                    match encodeScalarBytes ⟨tagBits, tagSz⟩ .none with
+                  | .some tagOffBytes =>
+                    match
+                      resolveEnumDiscriminantForVariant
+                        tagLayout
+                        tagSz
+                        l.variantDiscriminants
+                        varIdx
+                    with
                     | .none => .none
-                    | .some tagBytes =>
-                      match
+                    | .some tagBits =>
+                      match encodeScalarBytes ⟨tagBits, tagSz⟩ .none with
+                      | .none => .none
+                      | .some tagBytes =>
                         writeAbstractBytesAt
                           (replicateUninitBytes l.size.bytes)
-                          tagOff.bytes
+                          tagOffBytes
                           tagBytes
-                      with
-                      | .none => .none
-                      | .some bufWithTag =>
-                        encodeFieldsAtOffsetsWith
-                          encodeTyped
-                          encodeFallback
-                          varOffsets
-                          .nil
-                          fieldVals
-                          bufWithTag
-              | _, _, _ => .none
-            | _ => .none
+                | _, _ => .none
+              | _, _ => .none
+            | _, _ => .none
     | _ => .none
 
 /--
@@ -2368,26 +2447,41 @@ def decodeValueFromBytes :
               | .some vals => .some (.aggregate variantIdx vals)
               | .none => .none
           | .multiple tagLayout tagField variantShapes =>
-            match l.fields, scalarLayoutByteWidth tagLayout ptrBytes with
-            | .arbitrary outerOffsets _, .some tagSz =>
-              match get? outerOffsets tagField with
-              | .none => .none
-              | .some tagOff =>
-                match sliceAbstractBytes bytes tagOff.bytes tagSz with
+            match allVariantShapesFieldless variantShapes, tagLayout with
+            | true, .initialized _ _ =>
+              let discrsConsistent : Bool :=
+                match l.variantDiscriminants with
+                | .nil => emptyDiscriminantTableDense tagLayout (length variantShapes)
+                | ds => Nat.beq (length ds) (length variantShapes)
+              match discrsConsistent, scalarLayoutByteWidth tagLayout ptrBytes with
+              | true, .some tagSz =>
+                let tagSliceOpt : Option (List AbstractByte) :=
+                  match l.fields with
+                  | .arbitrary outerOffsets _ =>
+                    match get? outerOffsets tagField with
+                    | .some tagOff => sliceAbstractBytes bytes tagOff.bytes tagSz
+                    | .none => .none
+                  | .primitive =>
+                    match Bool.and (Nat.beq tagField 0) (Nat.beq tagSz l.size.bytes) with
+                    | true =>
+                      match l.backendRepr with
+                      | .scalar _ => sliceAbstractBytes bytes 0 tagSz
+                      | _ => .none
+                    | false => .none
+                  | _ => .none
+                match tagSliceOpt with
                 | .none => .none
                 | .some tagSlice =>
                   match decodeScalarLayoutBytes tagLayout tagSlice ptrBytes with
                   | .some (.scalar tagSc) =>
                     match resolveEnumVariantIdxByTag l.variantDiscriminants tagSc.bits with
                     | .some varIdx =>
-                      match get? variantShapes varIdx with
-                      | .some (.arbitrary varOffsets _) =>
-                        match decodeFieldsBySpan bytes l.size.bytes varOffsets with
-                        | .some vals => .some (.aggregate varIdx vals)
-                        | .none => .none
-                      | _ => .none
+                      match Nat.blt varIdx (length variantShapes) with
+                      | true => .some (.aggregate varIdx .nil)
+                      | false => .none
                     | .none => .none
                   | _ => .none
+              | _, _ => .none
             | _, _ => .none
     | _ => .none
 

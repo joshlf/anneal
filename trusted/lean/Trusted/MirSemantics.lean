@@ -73,7 +73,8 @@ export Trusted.Rustc.V2026_06_01.MirSemantics (
   encodeUnionFieldsWith
   decodeFieldsAtOffsetsWith decodeFieldsBySpan decodeSeqFieldsWith
   defaultCodecFuel findDiscriminantVariantIdx? resolveEnumVariantIdxByTag
-  resolveEnumDiscriminantForVariant encodeValueToBytes decodeValueFromBytes lookupBorrow
+  resolveEnumDiscriminantForVariant emptyDiscriminantTableDense encodeValueToBytes
+  decodeValueFromBytes lookupBorrow
   updateBorrowPerm invalidateConflictingBorrows
   isBorrowDescendantOrSelfAux isBorrowDescendantOrSelf
   resolveTreeBorrowWriterTag updateBorrowPermTreeAtProj
@@ -190,6 +191,10 @@ export Trusted.Rustc.V2026_06_01.MirSemantics (
   abstractBytesToGlobalOptBytes buildGlobalRelocsAux updateGlobalAllocById
   commitRootAbstractBytes evalCopyMemory
   validateTupleFieldsBytesWith validateLayoutFieldsWith validateArrayChunksWith
+  allVariantShapesFieldless multiVariantTagOffAndSz? multiVariantTagSlice?
+  validateMultiVariantTagBytes
+  decodeFieldlessEnumBytes? fieldlessEnumTagBits? encodeFieldlessEnumValue?
+  validateMultiVariantValue
   validateTypedBytesForLayoutIdx validateTypedBytes allFieldLayoutsPermitUninit
   layoutPermitsUninit allTupleFieldsPermitUninit tyPermitsUninit
   validateScalarLayoutValue validateWideMetaValue validateLayoutFieldsValuesWith
@@ -232,7 +237,17 @@ export Trusted.Rustc.V2026_06_01.MirSemantics (
   readValidateAndPrepareSwapSlices evalTypedSwapNonOverlappingCall resolvePtrOffsetFromOffsets
   evalPtrOffsetFromDistance evalPtrOffsetFromCall
   resolvePtrAllocAlignAndPlaceOff evalPtrMaskCall resolveBlackBoxTy?
-  evalBlackBoxCall evalCoreMemPtrIntrinsicCall? divergingCallReturnStep
+  evalBlackBoxCall rawAccessIntAddr? checkKnownAllocAlign checkRawPtrAccessAligned
+  checkRawPtrAccessPairAligned rawPtrNullAccessStep? rawPtrIntAddrAccessStep?
+  resolveRawPtrElemLayout? readRawPtrEndpointBytes
+  rawPtrEndpointWritable writeRawPtrEndpointBytes
+  normalizeRawPtrLoadedValue? layoutMayContainUnion anyTupleTyPred tyMayContainUnion
+  writeRawPtrIntrinsicReturn decodeRawPtrLoadValue
+  rawPtrBareScalarStructLayout? encodeRawPtrStoreValue evalRawPtrLoadCall
+  evalRawPtrStoreCall volatileCopyDisjointCheck evalVolatileCopyCall
+  decodeVolatileSetByte? evalVolatileSetMemoryCall
+  evalCoreMemPtrIntrinsicCall? UnlinkedPtrAccessKind classifyUnlinkedPtrAccess?
+  evalUnlinkedPtrAccessCall? divergingCallReturnStep
   evalDivergingRustIntrinsic? evalDirectRustIntrinsic?
   isUnreachableCallTarget isAbortingPanicDefPath
   isUnwindingPanicDefPath evalTerminator
