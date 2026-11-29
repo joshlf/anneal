@@ -37,9 +37,11 @@ production `trusted/audit/OleanEnvAuditor.lean` and live production
   `LocalContext`, malformed/aliased/non-telescopic `LocalContext`,
   `fvarIdToDecl` forged-child, and `validateKernelQuery`/`safeKernel*` checks.
 - `V-S5`: `@[export]`, forged `.ir`/`.ir.sig` `Lean.exportAttr`, unannotated
-  `main`, forged `IR.Decl.extern` stub, zero-constant module orphan, forged
-  `.ir` `extraConstNames` foreign-ownership hijacking, duplicate/foreign
-  `IR.Decl`, non-empty `.ir` `constNames`, and honest 5-part `module` controls.
+  `main`, forged `IR.Decl.extern` stubs and duplicate/`main`/`_kernel_fresh`
+  `IR.Decl`s in both `module` `.ir` and non-`module` `.olean` tables,
+  zero-constant module orphans, forged `.ir` `extraConstNames` foreign-
+  ownership hijacking, non-empty `.ir` `constNames`, and honest 5-part `module`
+  controls.
 - `V-N6`: `exportedAxiomsExt` zeroing, over-claiming, single-entry omission
   (both `module` and non-module part-0), foreign decl, duplicate table,
   unsorted/duplicate axioms, cross-part conflict, mutual-inductive SCC DFS-root
@@ -3092,6 +3094,28 @@ def runVS5ExternZero (ctx : HarnessCtx) : CoreM Unit := do
   IO.println s!"  why={whyMfMain}"
   IO.println s!"  why={whyMfFresh}"
 
+  -- V-S5d3d: `module` `.ir` `IR.declMapExt` (`getModuleIREntries`) carrying
+  -- `main` and `_kernel_fresh_ir` (`IR.Decl.fdecl`).
+  let (imOls, imIrs) ← copyModParts vs5Src (tmpDir / "vs5_ir_main_fresh") "VS5ModClean" true
+  let (im4, imParams) := appendArray mf3 #[]
+  let (im5, imMainDecl) := appendCtor im4 0 #[mfMainPtr, imParams, 1, 25, 1]
+  let (im6, imFreshDecl) := appendCtor im5 0 #[mfFreshPtr, imParams, 1, 25, 1]
+  let (im7, imDmArr) := appendArray im6 ((cleanDmElems.push imMainDecl).push imFreshDecl)
+  let (im8, imDmPair) := appendProd im7 cleanDmExtPtr imDmArr
+  let (im9, imEnts) := appendArray im8 (oldEnts.set! cleanDmIdx imDmPair)
+  IO.FS.writeBinFile imIrs[1]!
+    (appendModuleDataRoot im9 (slot3? := some mfExArr) (slot4? := some imEnts))
+  let (_, okIm, _, tagsIm, _) ← runAuditorCLI leanBin runnerPath childPath sysroot
+    reqDir "vs5_ir_main_fresh" #[("VS5ModClean", imOls, imIrs)]
+    #["VS5ModClean"] #["VS5ModClean"]
+  let whyImMain ← cliWhy reqDir "vs5_ir_main_fresh" "unannotated `main` IR declaration"
+  let whyImFresh ← cliWhy reqDir "vs5_ir_main_fresh"
+    "IR declaration carries forbidden _kernel_fresh name"
+  IO.println s!"VS5_ir_main_fresh: ok={okIm}"
+  IO.println s!"  tags={tagsIm}"
+  IO.println s!"  why={whyImMain}"
+  IO.println s!"  why={whyImFresh}"
+
   -- V-S5d4: Zero-constant module positive control + orphan `extraConstNames`
   -- + orphan `IR.Decl` on a zero-constant module.
   compileFixture leanBin vs5Src "VS5Zero"
@@ -3189,6 +3213,32 @@ def runVS5NonModuleIR (ctx : HarnessCtx) : CoreM Unit := do
     IO.println s!"{title}: bin={binRes} ok={ok}"
     IO.println s!"  tags={tags}"
     IO.println s!"  why={why}"
+  -- Non-`module` `getModuleEntries` `main` and `_kernel_fresh` IR.Decl checks.
+  let twExtras := arrElemsOf tw (rU64 tw (rootOffOf tw + 32))
+  let (nm1, nmMain, _) := appendNameStr tw 1 1723 "main"
+  let (nm2, nmFresh, _) := appendNameStr nm1 1 1723 "_kernel_fresh_nm"
+  let (nm3, nmExArr) := appendArray nm2 ((twExtras.push nmMain).push nmFresh)
+  let (nm4, nmParams) := appendArray nm3 #[]
+  let (nm5, nmMainDecl) := appendCtor nm4 0 #[nmMain, nmParams, 1, 25, 1]
+  let (nm6, nmFreshDecl) := appendCtor nm5 0 #[nmFresh, nmParams, 1, 25, 1]
+  let (nm7, nmDmArr) := appendArray nm6 ((decls.push nmMainDecl).push nmFreshDecl)
+  let (nm8, nmDmPair) := appendProd nm7 dmNamePtr nmDmArr
+  let (nm9, nmEnts) := appendArray nm8 (ents.set! dmIdx nmDmPair)
+  let nmMfBytes := appendModuleDataRoot nm9 (slot3? := some nmExArr) (slot4? := some nmEnts)
+  let nmBin := binErrTag (validateOleanBinaryChain `VM2Twin #[nmMfBytes] #[])
+  let nmDir := tmpDir / "vs5_nonmod_ir_main_fresh"
+  IO.FS.createDirAll nmDir
+  IO.FS.writeBinFile (nmDir / "VM2Twin.olean") nmMfBytes
+  let (_, okNmMf, _, tagsNmMf, _) ← runAuditorCLI leanBin runnerPath childPath sysroot
+    reqDir "vs5_nonmod_ir_main_fresh" #[("VM2Twin", #[nmDir / "VM2Twin.olean"], #[])]
+    #["VM2Twin"] #["VM2Twin"]
+  let whyNmMain ← cliWhy reqDir "vs5_nonmod_ir_main_fresh" "unannotated `main` IR declaration"
+  let whyNmFresh ← cliWhy reqDir "vs5_nonmod_ir_main_fresh"
+    "IR declaration carries forbidden _kernel_fresh name"
+  IO.println s!"VS5_nonmodule_ir_main_fresh: bin={nmBin} ok={okNmMf}"
+  IO.println s!"  tags={tagsNmMf}"
+  IO.println s!"  why={whyNmMain}"
+  IO.println s!"  why={whyNmFresh}"
 
 def runVS5IrHijack (ctx : HarnessCtx) : CoreM (Array Json) := do
   let { tmpDir, sysroot, childPath, leanBin, runnerPath, reqDir, .. } := ctx
@@ -4406,6 +4456,10 @@ VS5_extra_main_fresh: ok=false
   tags=forbiddenExportAttr=1,kernelFreshCollision=1
   why=unannotated `main` in extraConstNames
   why=extraConstNames entry carries forbidden _kernel_fresh name
+VS5_ir_main_fresh: ok=false
+  tags=environmentLoadFailed=3,forbiddenExportAttr=1,kernelFreshCollision=1
+  why=unannotated `main` IR declaration
+  why=IR declaration carries forbidden _kernel_fresh name
 VS5_zero_const: hon=0/true/true/none orphanOk=false
   tags=forgedIrDecl=1
   why=orphan extraConstNames entry on zero-constant module
@@ -4418,6 +4472,10 @@ VS5_nonmodule_dup_irdecl: bin=OK ok=false
 VS5_nonmodule_extern_stub: bin=OK ok=false
   tags=environmentLoadFailed=1,forgedIrDecl=1
   why=forged IR.Decl.extern stub without @[extern]
+VS5_nonmodule_ir_main_fresh: bin=OK ok=false
+  tags=environmentLoadFailed=1,forbiddenExportAttr=1,kernelFreshCollision=1
+  why=unannotated `main` IR declaration
+  why=IR declaration carries forbidden _kernel_fresh name
 VS5_ir_nonempty_consts: ok=false
   tags=forgedIrDecl=1,oleanBinaryInvalid=1
   why=IR artifact part carries 2 unexpected kernel constant(s)
