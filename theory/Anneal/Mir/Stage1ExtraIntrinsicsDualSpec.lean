@@ -886,6 +886,76 @@ theorem dual_all_15_stage1_extra_intrinsics_covered (A : S1LmAuthority)
     | sizeOfVal => exact ⟨37, by decide, hPos 37 (.pair 4 0) (by decide) rfl⟩
     | alignOfVal => exact ⟨43, by decide, hPos 43 (.pair 4 4) (by decide) rfl⟩
 
+/-- **Dual-level `D4` closure (`verus#3633` raw-pointer copy drop-inertia & `slice::from_raw_parts(_mut)`,
+100% constructive)**:
+1. lifts universal raw-pointer copy/retag/drop inertia (`mr_rawPtr_copy_drop_inertia_universal`) and
+   universal `slice::from_raw_parts` `checkPtrM` UB laws (`mr_slice_checkPtrM_ub_laws`);
+2. closes ALL 4 `verus#3633` cells (`49..52`, including exact TB mode sensitivity on Case `51`) and
+   ALL 7 `slice::from_raw_parts(_mut)` cells (`53..59`, positive + null + unaligned + OOB +
+   `isize::MAX` overflow) across ALL THREE authorities in BOTH `basic` and `treeBorrows` modes! -/
+theorem dual_d4_rawPtr_drop_inertia_and_slice_closure (A : S1LmAuthority)
+    (hA : lmTableCheckOf A = true) :
+    type_of% @mr_rawPtr_copy_drop_inertia_universal ∧
+    type_of% @mr_slice_checkPtrM_ub_laws ∧
+    (∀ tb : Bool,
+      -- `verus#3633` Cases `49..52`
+      (trustedVerdict tb 49 = some (.returns (.pair 77 77)) ∧
+       mrVerdict tb 49 = some (.returns (.pair 77 77)) ∧
+       A.verdict tb 49 = some (.returns (.pair 77 77))) ∧
+      (trustedVerdict tb 50 = some (.returns (.scalar 77)) ∧
+       mrVerdict tb 50 = some (.returns (.scalar 77)) ∧
+       A.verdict tb 50 = some (.returns (.scalar 77))) ∧
+      (trustedVerdict tb 51 = (if tb then some .undefinedBehavior else some (.returns (.scalar 88))) ∧
+       mrVerdict tb 51 = (if tb then some .undefinedBehavior else some (.returns (.scalar 88))) ∧
+       A.verdict tb 51 = (if tb then some .undefinedBehavior else some (.returns (.scalar 88)))) ∧
+      (trustedVerdict tb 52 = some (.returns (.scalar 77)) ∧
+       mrVerdict tb 52 = some (.returns (.scalar 77)) ∧
+       A.verdict tb 52 = some (.returns (.scalar 77))) ∧
+      -- `slice::from_raw_parts(_mut)` Cases `53..59`
+      (trustedVerdict tb 53 = some (.returns (.slice 3 12 4 30)) ∧
+       mrVerdict tb 53 = some (.returns (.slice 3 12 4 30)) ∧
+       A.verdict tb 53 = some (.returns (.slice 3 12 4 30))) ∧
+      (trustedVerdict tb 54 = some (.returns (.slice 3 12 4 99)) ∧
+       mrVerdict tb 54 = some (.returns (.slice 3 12 4 99)) ∧
+       A.verdict tb 54 = some (.returns (.slice 3 12 4 99))) ∧
+      (trustedVerdict tb 55 = some (.returns (.slice 0 0 4 0)) ∧
+       mrVerdict tb 55 = some (.returns (.slice 0 0 4 0)) ∧
+       A.verdict tb 55 = some (.returns (.slice 0 0 4 0))) ∧
+      (trustedVerdict tb 56 = some .undefinedBehavior ∧
+       mrVerdict tb 56 = some .undefinedBehavior ∧
+       A.verdict tb 56 = some .undefinedBehavior) ∧
+      (trustedVerdict tb 57 = some .undefinedBehavior ∧
+       mrVerdict tb 57 = some .undefinedBehavior ∧
+       A.verdict tb 57 = some .undefinedBehavior) ∧
+      (trustedVerdict tb 58 = some .undefinedBehavior ∧
+       mrVerdict tb 58 = some .undefinedBehavior ∧
+       A.verdict tb 58 = some .undefinedBehavior) ∧
+      (trustedVerdict tb 59 = some .undefinedBehavior ∧
+       mrVerdict tb 59 = some .undefinedBehavior ∧
+       A.verdict tb 59 = some .undefinedBehavior)) := by
+  refine ⟨@mr_rawPtr_copy_drop_inertia_universal, @mr_slice_checkPtrM_ub_laws, fun tb => ?_⟩
+  have hAt : ∀ idx (v : Option (Corpus.Verdict S1Obs)), idx < mrS1CaseCount →
+      cellOf (trustedTable tb) idx = v → cellOf (mrTable tb) idx = v → cellOf (lmTable tb) idx = v →
+      trustedVerdict tb idx = v ∧ mrVerdict tb idx = v ∧ A.verdict tb idx = v := by
+    intro idx v hi hT hM hL
+    rw [trustedVerdict_cell tb idx hi, mrVerdict_cell tb idx hi, lmTableCheckOf_sound A hA tb idx hi]
+    exact ⟨hT, hM, hL⟩
+  cases tb with
+  | false =>
+    exact ⟨hAt 49 _ (by decide) rfl rfl rfl, hAt 50 _ (by decide) rfl rfl rfl,
+           hAt 51 _ (by decide) rfl rfl rfl, hAt 52 _ (by decide) rfl rfl rfl,
+           hAt 53 _ (by decide) rfl rfl rfl, hAt 54 _ (by decide) rfl rfl rfl,
+           hAt 55 _ (by decide) rfl rfl rfl, hAt 56 _ (by decide) rfl rfl rfl,
+           hAt 57 _ (by decide) rfl rfl rfl, hAt 58 _ (by decide) rfl rfl rfl,
+           hAt 59 _ (by decide) rfl rfl rfl⟩
+  | true =>
+    exact ⟨hAt 49 _ (by decide) rfl rfl rfl, hAt 50 _ (by decide) rfl rfl rfl,
+           hAt 51 _ (by decide) rfl rfl rfl, hAt 52 _ (by decide) rfl rfl rfl,
+           hAt 53 _ (by decide) rfl rfl rfl, hAt 54 _ (by decide) rfl rfl rfl,
+           hAt 55 _ (by decide) rfl rfl rfl, hAt 56 _ (by decide) rfl rfl rfl,
+           hAt 57 _ (by decide) rfl rfl rfl, hAt 58 _ (by decide) rfl rfl rfl,
+           hAt 59 _ (by decide) rfl rfl rfl⟩
+
 section MiniRustDriver
 open MiniRustSpec MiniRustSpec.Gen MiniRustSpec.LibSpecr MiniRustSpec.Interp
 
@@ -1128,18 +1198,24 @@ def mrProgStopsWithinFuel (tb : Bool) (prog : MiniRustSpec.Gen.Program) (fuel : 
     | .error _ => false
 
 /-- **Fuel & unsupported audit across all three authorities**:
-1. ZERO of the 120 canonical Trusted runs or 3 companion runs exhaust `s1TrustedFuel` (tag `3`);
+1. ZERO of the 120 canonical Trusted runs or 3 companion runs exhaust `s1TrustedFuel` (tag `3`),
+   with non-vacuity witness `1`-step Trusted run on `s1Case0Mir` staying `.running _`;
 2. The ONLY in-range Trusted `.unsupported` cells in BOTH modes are the 5 honest boundaries
    `[36, 41, 42, 47, 48]`;
-3. EVERY runnable MiniRust program (`mrS1Prog? idx` for all 55 `.threeWay` cases, plus the 2
-   companion programs `s1MrProg30InvalidChar`, `s1MrProgGuardedDropDirect`) stops cleanly in
-   `Stop.machineStop` or `Stop.ub` within `fuel := 120` in BOTH modes, with non-vacuity witness
-   `fuel := 1` failing on `s1MrProg0`;
+3. EVERY runnable MiniRust program (`mrS1Prog? idx` for all 55 `.threeWay` cases, plus all 4
+   companion programs `s1MrProg30InvalidChar`, `s1MrProg35NestedSelect`, `s1MrProgGuardedDropDirect`,
+   `s1MrProg52ReadDroppedUb`) stops cleanly in `Stop.machineStop` or `Stop.ub` within `fuel := 120`
+   in BOTH modes, with non-vacuity witness `fuel := 1` failing on `s1MrProg0`;
 4. No `.threeWay` cell on MiniRust or LeanMiri is `.unsupported`. -/
 theorem dual_fuel_and_unsupported_audit (A : S1LmAuthority)
     (hA : lmTableCheckOf A = true) :
     (allTbModes.all fun tb => (List.range mrS1CaseCount).all fun idx =>
       (trustedRawOutcome tb idx).map s1OutcomeTag != some 3) = true ∧
+    (match Nat.repeat (s1TrustedStep s1Case0Mir) 1
+        (.running (Trusted.Rustc.V2026_06_01.MirSemantics.initMachineStateWithCallees
+          s1Case0Mir [] [])) with
+      | .done _ => false
+      | .running _ => true) = true ∧
     (trustedRawCompanionOutcomes.all fun o =>
       s1OutcomeTag o != 3 && s1OutcomeTag o != 2) = true ∧
     (allTbModes.all fun tb =>
@@ -1152,11 +1228,12 @@ theorem dual_fuel_and_unsupported_audit (A : S1LmAuthority)
     (allTbModes.all fun tb =>
       mrProgStopsWithinFuel tb s1MrProg30InvalidChar &&
       mrProgStopsWithinFuel tb s1MrProg35NestedSelect &&
-      mrProgStopsWithinFuel tb s1MrProgGuardedDropDirect) = true ∧
+      mrProgStopsWithinFuel tb s1MrProgGuardedDropDirect &&
+      mrProgStopsWithinFuel tb s1MrProg52ReadDroppedUb) = true ∧
     mrProgStopsWithinFuel false s1MrProg0 1 = false ∧
     (∀ tb idx, idx < mrS1CaseCount → s1ClassOf idx = .threeWay →
       mrVerdict tb idx ≠ some .unsupported ∧ A.verdict tb idx ≠ some .unsupported) := by
-  refine ⟨by decide +kernel, by decide +kernel, by decide +kernel,
+  refine ⟨by decide +kernel, by decide +kernel, by decide +kernel, by decide +kernel,
     by decide +kernel, by decide +kernel, by decide +kernel, ?_⟩
   intro tb idx hi hCls
   rw [mrVerdict_cell tb idx hi, lmTableCheckOf_sound A hA tb idx hi]
@@ -1230,6 +1307,7 @@ theorem ep1_stage1_extra_intrinsics_dual_authority_capstone
     type_of% (dual_mode_sensitivity_exact A hA) ∧
     type_of% (dual_threeWayCompare_total_order_and_repeatability A hA) ∧
     type_of% (dual_all_15_stage1_extra_intrinsics_covered A hA) ∧
+    type_of% (dual_d4_rawPtr_drop_inertia_and_slice_closure A hA) ∧
     type_of% dual_d4_machine_termination_contrast ∧
     type_of% (dual_fuel_and_unsupported_audit A hA) ∧
     type_of% @s1Runner_copy_lock ∧
@@ -1246,6 +1324,7 @@ theorem ep1_stage1_extra_intrinsics_dual_authority_capstone
    dual_mode_sensitivity_exact A hA,
    dual_threeWayCompare_total_order_and_repeatability A hA,
    dual_all_15_stage1_extra_intrinsics_covered A hA,
+   dual_d4_rawPtr_drop_inertia_and_slice_closure A hA,
    dual_d4_machine_termination_contrast, dual_fuel_and_unsupported_audit A hA,
    @s1Runner_copy_lock, @s1Combine_copy_lock,
    ep1_minirust_stage1_extra_intrinsics_capstone,

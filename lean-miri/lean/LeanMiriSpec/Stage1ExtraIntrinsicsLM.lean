@@ -2063,6 +2063,21 @@ def s1EvalUbChecks : LmS1Obs :=
     | .error _ => .unsupported
   | _ => .unsupported
 
+/-- Fixture-driven `ub_checks` check (Case `31`): verifies block `0` of `body` calls
+`"core::intrinsics::ub_checks"` with `[]` type args and `[]` value args before executing
+unmodified vendored `Miri.Interpreter.evalOperand` on `.RuntimeChecks .UbChecks`. -/
+def s1RunFixUbChecks (body : Trusted.Rustc.V2026_06_01.MirAst.CapturedMir) : LmS1Obs :=
+  match body.basicBlocks[0]? with
+  | some b =>
+    match b.terminator.kind with
+    | .call (.constant c) [] _ _ _ =>
+      match c.ty.kind with
+      | .fnDef path [] =>
+        if path = "core::intrinsics::ub_checks" then s1EvalUbChecks else .unsupported
+      | _ => .unsupported
+    | _ => .unsupported
+  | none => .unsupported
+
 /-! ### `D2`/`D3` arity & ABI mismatch UB via vendored `Miri.Interpreter.Call.initStackFrame` (`30`, `32`, `35`, nested) -/
 
 /-- Minimal `CallHooks` checking argument arity and ABI type compatibility inside unmodified
@@ -2150,10 +2165,11 @@ def s1CallArityHooks (calleeArgLays : Array LocalLayout) (retLay : LocalLayout) 
   mplaceToMutRef := fun _ _ => throw (.unsupported "unused")
   fakeUnitReturn := fun _ => throw (.unsupported "unused")
 
-/-- Execute unmodified vendored `Miri.Interpreter.Call.initStackFrame` with `callerArgLays`
-against a callee expecting `calleeArgLays`, observing `.ub` when Miri throws `.undefinedBehavior`. -/
-def s1RunCallArityCheck (callerArgLays calleeArgLays : Array LocalLayout)
-    (retLay : LocalLayout) : LmS1Obs :=
+/-- Raw result of executing unmodified vendored `Miri.Interpreter.Call.initStackFrame` with
+`callerArgLays` against a callee expecting `calleeArgLays` (exposes exact `StepError` for
+anti-masking UB reason locks). -/
+def s1RunCallArityRaw (callerArgLays calleeArgLays : Array LocalLayout)
+    (retLay : LocalLayout) : Except StepError Unit :=
   let loadedBody : LoadedBody :=
     { identity := .ofCanonicalIndex 0
       body := {
@@ -2168,9 +2184,32 @@ def s1RunCallArityCheck (callerArgLays calleeArgLays : Array LocalLayout)
   match Call.initStackFrame (s1CallArityHooks calleeArgLays retLay) ()
       { kind := .Item 0, args := #[] } loadedBody callerArgLays args false retDest
       (.stop false) () with
-  | .ok () () => .okScalar 0
-  | .error (.undefinedBehavior _) () => .ub
-  | .error _ () => .unsupported
+  | .ok () () => .ok ()
+  | .error e () => .error e
+
+/-- Execute unmodified vendored `Miri.Interpreter.Call.initStackFrame` with `callerArgLays`
+against a callee expecting `calleeArgLays`, observing `.ub` when Miri throws `.undefinedBehavior`. -/
+def s1RunCallArityCheck (callerArgLays calleeArgLays : Array LocalLayout)
+    (retLay : LocalLayout) : LmS1Obs :=
+  match s1RunCallArityRaw callerArgLays calleeArgLays retLay with
+  | .ok () => .okScalar 0
+  | .error (.undefinedBehavior _) => .ub
+  | .error _ => .unsupported
+
+/-- Fixture-driven raw arity / ABI check returning exact `Except StepError Unit`. -/
+def s1RunFixArityRaw (body : Trusted.Rustc.V2026_06_01.MirAst.CapturedMir)
+    (calleeArgLays : Array LocalLayout) (retLay : LocalLayout)
+    (firstArgOnly : Bool := false) : Except StepError Unit :=
+  match body.basicBlocks[0]? with
+  | none => .error (.unsupported "missing block 0 in arity fixture")
+  | some b =>
+    match b.terminator.kind with
+    | .call _ args _ _ _ =>
+      let selected := if firstArgOnly then args.take 1 else args
+      match selected.mapM (s1FixOperandLay body) with
+      | some lays => s1RunCallArityRaw lays.toArray calleeArgLays retLay
+      | none => .error (.unsupported "unresolvable operand layout in arity fixture")
+    | _ => .error (.unsupported "missing call terminator in arity fixture")
 
 /-- Fixture-driven arity / ABI mismatch check through unmodified vendored
 `Miri.Interpreter.Call.initStackFrame`: reads caller argument layouts directly off block `0`'s
@@ -2179,16 +2218,10 @@ call terminator in `body` (or, when `firstArgOnly := true`, the first argument o
 def s1RunFixArityCheck (body : Trusted.Rustc.V2026_06_01.MirAst.CapturedMir)
     (calleeArgLays : Array LocalLayout) (retLay : LocalLayout)
     (firstArgOnly : Bool := false) : LmS1Obs :=
-  match body.basicBlocks[0]? with
-  | none => .unsupported
-  | some b =>
-    match b.terminator.kind with
-    | .call _ args _ _ _ =>
-      let selected := if firstArgOnly then args.take 1 else args
-      match selected.mapM (s1FixOperandLay body) with
-      | some lays => s1RunCallArityCheck lays.toArray calleeArgLays retLay
-      | none => .unsupported
-    | _ => .unsupported
+  match s1RunFixArityRaw body calleeArgLays retLay firstArgOnly with
+  | .ok () => .okScalar 0
+  | .error (.undefinedBehavior _) => .ub
+  | .error _ => .unsupported
 
 /-- Extract the parameter `LocalLayout`s of a shared callee fixture (`localDecls[1..argCount]`). -/
 def s1FixCalleeArgLays (callee : Trusted.Rustc.V2026_06_01.MirAst.CapturedMir) :
@@ -2236,14 +2269,23 @@ def s1RunFixSelectIntrinsic (body : Trusted.Rustc.V2026_06_01.MirAst.CapturedMir
     | _ => .error (.unsupported "non-fnDef select runtime intrinsic")
   | _, _ => .error (.unsupported "malformed const_eval_select runtime intrinsic fixture")
 
+/-- Raw result of fixture-driven nested `const_eval_select` companion check
+(`s1Case35NestedSelectMir`), exposing exact `StepError` for anti-masking UB reason locks. -/
+def s1RunFixNestedSelectArityRaw (body : Trusted.Rustc.V2026_06_01.MirAst.CapturedMir) :
+    Except StepError Unit :=
+  match (s1FixTupleOperands body).mapM (s1FixOperandLay body) with
+  | some lays =>
+    s1RunCallArityRaw lays.toArray #[s1LmLayPairU32, s1LmLayUnit, s1LmLayUnit] s1LmLayU32
+  | none => .error (.unsupported "unresolvable tuple operand layouts in nested select fixture")
+
 /-- Fixture-driven nested `const_eval_select` companion check (`s1Case35NestedSelectMir`): reads
 the unpacked tuple operands (`(10u32, 32u32)`) off `s1Case35NestedSelectMir` and checks them
 against `const_eval_select`'s 3-argument signature via vendored `Call.initStackFrame`. -/
 def s1RunFixNestedSelectArity (body : Trusted.Rustc.V2026_06_01.MirAst.CapturedMir) : LmS1Obs :=
-  match (s1FixTupleOperands body).mapM (s1FixOperandLay body) with
-  | some lays =>
-    s1RunCallArityCheck lays.toArray #[s1LmLayPairU32, s1LmLayUnit, s1LmLayUnit] s1LmLayU32
-  | none => .unsupported
+  match s1RunFixNestedSelectArityRaw body with
+  | .ok () => .okScalar 0
+  | .error (.undefinedBehavior _) => .ub
+  | .error _ => .unsupported
 
 /-- The SHARED runtime-branch callee body of a `const_eval_select` fixture `body`, resolved by
 `defPath` among the case's SHARED linked `callees` (`none` if unlinked / malformed). -/
@@ -2257,32 +2299,46 @@ def s1FixSelectRtCalleeBody (body : Trusted.Rustc.V2026_06_01.MirAst.CapturedMir
     | _ => none
   | _ => none
 
+/-- Raw Case `35` result returning exact `StepError` (fixture-driven from `s1CaseFixture? 35`). -/
+def s1RunCase35Raw : Except StepError Unit :=
+  match s1CaseFixture? 35 with
+  | some (body, callees) =>
+    match (s1FixSelectRtCalleeBody body callees).bind s1FixCalleeArgLays with
+    | some lays => s1RunFixArityRaw body lays s1LmLayU32 (firstArgOnly := true)
+    | none => .error (.unsupported "unresolved Case 35 runtime callee")
+  | none => .error (.unsupported "missing Case 35 fixture")
+
 /-- Case `35`: fixture-driven malformed non-tuple `const_eval_select` argument check — the runtime
 callee and its parameter layouts are resolved from the SHARED `s1CaseFixture? 35` (root + linked
 callees); fail closed `.unsupported` if resolution fails (never a silent empty signature). -/
 def s1RunCase35 : LmS1Obs :=
-  match s1CaseFixture? 35 with
-  | some (body, callees) =>
-    match (s1FixSelectRtCalleeBody body callees).bind s1FixCalleeArgLays with
-    | some lays => s1RunFixArityCheck body lays s1LmLayU32 (firstArgOnly := true)
-    | none => .unsupported
-  | none => .unsupported
+  match s1RunCase35Raw with
+  | .ok () => .okScalar 0
+  | .error (.undefinedBehavior _) => .ub
+  | .error _ => .unsupported
 
-/-- Runtime-selected body of `s1Case33Mir`: the SHARED runtime callee `s1RtFnAdd` itself (body
-unchanged), with its unpacked arguments read off the SHARED `s1Case33Mir` argument tuple
-(`(10u32, 32u32)`) and initialized in `_1`, `_2`; executed directly through unmodified vendored
-`Miri.Interpreter.Step.step`. -/
-def s1Case33RtStepMir : Trusted.Rustc.V2026_06_01.MirAst.CapturedMir :=
-  let ops := s1FixTupleOperands s1Case33Mir
-  let init : List Trusted.Rustc.V2026_06_01.MirAst.StatementKind :=
-    ops.zipIdx.map (fun (_, i) => .storageLive (i + 1)) ++
-    ops.zipIdx.map (fun (op, i) => .assign (s1Loc (i + 1)) (.use op))
-  { s1RtFnAdd with
-    defPath := "s1::case33_rt_selected"
-    argCount := 0
-    basicBlocks := match s1RtFnAdd.basicBlocks with
-      | b :: rest => { b with statements := init.map s1St ++ b.statements } :: rest
-      | [] => [] }
+/-- Runtime-selected body of Case `33`: resolves the SHARED runtime callee (`s1::rt_fn_add`)
+dynamically by `defPath` from `s1CaseFixture? 33` `(body, callees)` via `s1FixSelectRtCalleeBody`,
+and initializes its unpacked parameter locals `_1.._k` directly from `body`'s argument tuple
+(`none` if resolution fails — zero hardcoded callee!). -/
+def s1Case33RtStepMir? : Option Trusted.Rustc.V2026_06_01.MirAst.CapturedMir :=
+  match s1CaseFixture? 33 with
+  | none => none
+  | some (body, callees) =>
+    match s1FixSelectRtCalleeBody body callees with
+    | none => none
+    | some callee =>
+      let ops := s1FixTupleOperands body
+      let init : List Trusted.Rustc.V2026_06_01.MirAst.StatementKind :=
+        ops.zipIdx.map (fun (_, i) => .storageLive (i + 1)) ++
+        ops.zipIdx.map (fun (op, i) => .assign (s1Loc (i + 1)) (.use op))
+      match callee.basicBlocks with
+      | b :: rest =>
+        some { callee with
+          defPath := "s1::case33_rt_selected"
+          argCount := 0
+          basicBlocks := { b with statements := init.map s1St ++ b.statements } :: rest }
+      | [] => none
 
 /-- Runtime-selected body of `s1Case36Mir` (Case `36`): lowers `const_eval_select` directly to a
 call to its runtime callee operand (`s1::opaque_rt_fn`, read off `s1Case36Mir`) with the unpacked
@@ -2304,6 +2360,13 @@ def s1StepObs (size : UInt64) :
     | .error _ => .unsupported
   | .error (.undefinedBehavior _) => .ub
   | _ => .unsupported
+
+/-- Case `33`: execute the dynamically resolved `s1Case33RtStepMir?` body through unmodified
+vendored `Miri.Interpreter.Step.step` (`ocRunStep`). -/
+def s1RunCase33 : LmS1Obs :=
+  match s1Case33RtStepMir? with
+  | some body => s1StepObs 4 (ocRunStep body s1U32Ty)
+  | none => .unsupported
 
 /-! ### Memory, Tree Borrows, Real `Step.step` Stateful-`Ord`, and Slice Harness (`29`, `49..59`, companion) -/
 
@@ -2411,11 +2474,130 @@ private def s1StepCtrPtr : Scalar AnnealProv :=
   Scalar.fromPointer annealTargetDataLayout
     ⟨Size.ofBytes s1StepCtrBase, .concrete s1StepCtrAid .one⟩
 
-/-- Execute the ACTUAL SHARED `s1StatefulOrdCallee` fixture through unmodified vendored
-`Miri.Interpreter.Step.step` (`ocStepHooks s1StatefulOrdCallee` — deref load `*_1`, `BinaryOp.Add`,
-deref store `*_1 = _5`, vendored `ControlFlow.evalTerminator` `.SwitchInt`, and `Return`), returning
-`(returned i8 bits, updated u32 counter)` with ZERO Lean control-flow simulation! -/
-def s1RunStatefulOrdStep (ctrVal arg1 arg2 : Nat) : Except StepError (Nat × Nat) := do
+/-- Extract `(calleeDefPath, arg1Bits, arg2Bits)` from a 3-arg stateful-`Ord` call terminator
+in block `bb` of `body` (`_ = callee(&mut ctr, arg1, arg2)`). -/
+def s1FixStatefulCall (body : Trusted.Rustc.V2026_06_01.MirAst.CapturedMir) (bb : Nat) :
+    Option (String × Nat × Nat) :=
+  match body.basicBlocks[bb]? with
+  | some b =>
+    match b.terminator.kind with
+    | .call (.constant c) [_, op1, op2] _ _ _ =>
+      match c.ty.kind, s1FixOperandBits body op1, s1FixOperandBits body op2 with
+      | .fnDef path _, some a1, some a2 => some (path, a1, a2)
+      | _, _, _ => none
+    | _ => none
+  | none => none
+
+/-- Extract the initial `u32` field value of `Guarded(...)` from block `0` of `body`. -/
+def s1FixGuardedInitVal (body : Trusted.Rustc.V2026_06_01.MirAst.CapturedMir) : Option Nat :=
+  match body.basicBlocks with
+  | b :: _ =>
+    b.statements.foldl (fun acc s =>
+      match s.kind with
+      | .assign _ (.aggregate (.adt "s1::Guarded" 0 none) [op]) => s1FixConstBits op
+      | _ => acc) none
+  | [] => none
+
+/-- Extract the constant `u32` value written through `(*loc).0` in block `0` of `body`
+(reads `88` off `s1Case51Callee` and `999` off `s1GuardedDrop`). -/
+def s1FixDerefField0Write (body : Trusted.Rustc.V2026_06_01.MirAst.CapturedMir) : Option Nat :=
+  match body.basicBlocks with
+  | b :: _ =>
+    b.statements.foldl (fun acc s =>
+      match s.kind with
+      | .assign p (.use op) =>
+        match p.projection with
+        | [.deref, .field 0 _] => s1FixConstBits op
+        | _ => acc
+      | _ => acc) none
+  | [] => none
+
+/-- Resolve the first call terminator's callee body by `defPath` from `callees`. -/
+def s1FixFirstCalleeBody (body : Trusted.Rustc.V2026_06_01.MirAst.CapturedMir)
+    (callees : List Trusted.Rustc.V2026_06_01.MirAst.CapturedMir) :
+    Option Trusted.Rustc.V2026_06_01.MirAst.CapturedMir :=
+  match body.basicBlocks with
+  | b :: _ =>
+    match b.terminator.kind with
+    | .call (.constant c) _ _ _ _ =>
+      match c.ty.kind with
+      | .fnDef path _ => callees.find? (fun k => k.defPath == path)
+      | _ => none
+    | _ => none
+  | [] => none
+
+/-- Extract the 4-element `u32` array constant bits from block `0` of a slice fixture. -/
+def s1FixArray4Elems (body : Trusted.Rustc.V2026_06_01.MirAst.CapturedMir) :
+    Option (Nat × Nat × Nat × Nat) :=
+  match body.basicBlocks with
+  | b :: _ =>
+    b.statements.foldl (fun acc s =>
+      match s.kind with
+      | .assign _ (.aggregate (.array _) [o0, o1, o2, o3]) =>
+        match s1FixConstBits o0, s1FixConstBits o1, s1FixConstBits o2, s1FixConstBits o3 with
+        | some v0, some v1, some v2, some v3 => some (v0, v1, v2, v3)
+        | _, _, _, _ => acc
+      | _ => acc) none
+  | [] => none
+
+/-- Extract the wide-slice `len` constant bits from the `.aggregate (.rawPtr _ _)` statement in
+block `0` of a slice fixture. -/
+def s1FixSliceLen (body : Trusted.Rustc.V2026_06_01.MirAst.CapturedMir) : Option Nat :=
+  match body.basicBlocks with
+  | b :: _ =>
+    b.statements.foldl (fun acc s =>
+      match s.kind with
+      | .assign _ (.aggregate (.rawPtr _ _) [_, lenOp]) => s1FixOperandBits body lenOp
+      | _ => acc) none
+  | [] => none
+
+/-- Extract the constant slice index used in a `[.deref, .index idxLoc]` read or write in block `0`. -/
+def s1FixSliceIndex (body : Trusted.Rustc.V2026_06_01.MirAst.CapturedMir) : Option Nat :=
+  match body.basicBlocks with
+  | b :: _ =>
+    b.statements.foldl (fun acc s =>
+      match s.kind with
+      | .assign _ (.use (.copy p)) =>
+        match p.projection with
+        | [.deref, .index idxLoc] => s1FixLocalConstBits body idxLoc
+        | _ => acc
+      | .assign p _ =>
+        match p.projection with
+        | [.deref, .index idxLoc] => s1FixLocalConstBits body idxLoc
+        | _ => acc
+      | _ => acc) none
+  | [] => none
+
+/-- Extract the constant value written to `(*slice)[idx]` in block `0` (Case `54`: `99`). -/
+def s1FixSliceWriteVal (body : Trusted.Rustc.V2026_06_01.MirAst.CapturedMir) : Option Nat :=
+  match body.basicBlocks with
+  | b :: _ =>
+    b.statements.foldl (fun acc s =>
+      match s.kind with
+      | .assign p (.use op) =>
+        match p.projection with
+        | [.deref, .index _] => s1FixConstBits op
+        | _ => acc
+      | _ => acc) none
+  | [] => none
+
+/-- Extract the pointer offset constant in block `0` (Case `57`: `2`). -/
+def s1FixPtrOffsetVal (body : Trusted.Rustc.V2026_06_01.MirAst.CapturedMir) : Option Nat :=
+  match body.basicBlocks with
+  | b :: _ =>
+    b.statements.foldl (fun acc s =>
+      match s.kind with
+      | .assign _ (.binaryOp .offset _ offOp) => s1FixOperandBits body offOp
+      | _ => acc) none
+  | [] => none
+
+/-- Execute a dynamically resolved SHARED stateful-`Ord` callee (`s1StatefulOrdCallee` from
+`s1CaseFixture? 29`) through unmodified vendored `Miri.Interpreter.Step.step` (`ocStepHooks callee`
+— deref load `*_1`, `BinaryOp.Add`, deref store `*_1 = _5`, vendored `ControlFlow.evalTerminator`
+`.SwitchInt`, and `Return`), returning `(returned i8 bits, updated u32 counter)` with ZERO Lean
+control-flow simulation! -/
+def s1RunStatefulOrdStep (callee : Trusted.Rustc.V2026_06_01.MirAst.CapturedMir)
+    (ctrVal arg1 arg2 : Nat) : Except StepError (Nat × Nat) := do
   let bytes : Array UInt8 :=
     #[UInt8.ofNat (ctrVal % 256), UInt8.ofNat ((ctrVal / 256) % 256),
       UInt8.ofNat ((ctrVal / 65536) % 256), UInt8.ofNat ((ctrVal / 16777216) % 256)]
@@ -2429,15 +2611,15 @@ def s1RunStatefulOrdStep (ctrVal arg1 arg2 : Nat) : Except StepError (Nat × Nat
       addresses := { AnnealMachine.empty.addresses with
         baseAddr := #[⟨s1StepCtrAid, s1StepCtrBase⟩] } }
   let locs : Array (Miri.Interpreter.LocalState AnnealProv Miri.Interpreter.LocalLayout) :=
-    (s1StatefulOrdCallee.localDecls.zipIdx.map fun (d, idx) =>
-      let l := some (translateTy d.ty s1StatefulOrdCallee.layouts)
+    (callee.localDecls.zipIdx.map fun (d, idx) =>
+      let l := some (translateTy d.ty callee.layouts)
       if idx == 0 then ⟨.live (.immediate .uninit), l⟩
       else if idx == 1 then ⟨.live (.immediate (.scalar s1StepCtrPtr)), l⟩
       else if idx == 2 then ⟨.live (.immediate (.scalar (s1StepU32Scalar arg1))), l⟩
       else if idx == 3 then ⟨.live (.immediate (.scalar (s1StepU32Scalar arg2))), l⟩
       else ⟨.dead, l⟩).toArray
-  let (retOpt, mach') ← s1RunMiriStepsWithMach (ocStepHooks s1StatefulOrdCallee) 24
-    (wdMkStepState s1StatefulOrdCallee s1I8Ty locs mach)
+  let (retOpt, mach') ← s1RunMiriStepsWithMach (ocStepHooks callee) 24
+    (wdMkStepState callee s1I8Ty locs mach)
   let retBits ← match retOpt with
     | some (.live (.immediate (.scalar sc))) =>
       (sc.toBits (Size.ofBytes 1)).mapError ScalarOps.scalarError |>.map BitVec.toNat
@@ -2450,40 +2632,64 @@ def s1RunStatefulOrdStep (ctrVal arg1 arg2 : Nat) : Except StepError (Nat × Nat
       | .ok sc => (sc.toBits (Size.ofBytes 4)).mapError ScalarOps.scalarError |>.map BitVec.toNat
   pure (retBits, newCtr)
 
-/-- Case `29` (`rust#164472` stateful `Ord` contrast): allocates a 4-byte counter `0` in `LmState`,
-and performs two calls retagging `&mut u32` with `.FnEntry .Mutable`, executing the SHARED
-`s1StatefulOrdCallee` fixture through unmodified vendored `Miri.Interpreter.Step.step` (including
-vendored `ControlFlow.evalTerminator` `.SwitchInt` and `BinaryOp.Add` — zero Lean `if`), storing
-the mutated counter back through the protected `&mut u32` reference, and ending each call! -/
+/-- Case `29` (`rust#164472` stateful `Ord` contrast, 100% fixture-driven): reads initial counter
+(`0`), both call targets (`s1::stateful_ord`), and both argument pairs `(1, 2)` off `s1CaseFixture? 29`,
+allocates the counter in `LmState`, executes BOTH calls through unmodified vendored `Step.step` on
+the resolved callee body synchronized with `.FnEntry .Mutable` retags, and asserts the counter
+genuinely advanced `initCtr → initCtr + 1 → initCtr + 2`! -/
 def lmS1Case29StatefulOrd (tb : Bool) : LmS1M LmS1Obs := do
+  let (body, callees) ← match s1CaseFixture? 29 with
+    | some p => pure p
+    | none => .error (.harness "missing Case 29 fixture")
+  let initCtr ← match s1FixLocalConstBits body 1 with
+    | some v => pure v
+    | none => .error (.harness "missing Case 29 init counter")
+  let (p1, a1, b1) ← match s1FixStatefulCall body 0 with
+    | some t => pure t
+    | none => .error (.harness "missing Case 29 call 1")
+  let (p2, a2, b2) ← match s1FixStatefulCall body 1 with
+    | some t => pure t
+    | none => .error (.harness "missing Case 29 call 2")
+  let callee1 ← match callees.find? (fun k => k.defPath == p1) with
+    | some c => pure c
+    | none => .error (.harness "unresolved Case 29 callee 1")
+  let callee2 ← match callees.find? (fun k => k.defPath == p2) with
+    | some c => pure c
+    | none => .error (.harness "unresolved Case 29 callee 2")
   let (ctr, st) ← lmS1Mem (lmAllocate (lmInit tb) 4 4)
-  let st ← lmS1Mem (lmStore st ctr 4 0)
-  -- Call 1: retag `&mut u32` at FnEntry, run vendored `Step.step` on `s1StatefulOrdCallee`, store & endCall
+  let st ← lmS1Mem (lmStore st ctr 4 initCtr)
+  -- Call 1: retag `&mut u32` at FnEntry, run vendored `Step.step` on resolved callee, store & endCall
   let (c1, st) ← lmS1Mem (lmRetag st ctr .reference lmFrozenFacts .Mutable .FnEntry true)
   let (v1, st) ← lmS1Mem (lmLoad st c1 4)
-  let (r1, nextV1) ← (s1RunStatefulOrdStep v1 1 2).mapError .step
+  let (r1, nextV1) ← (s1RunStatefulOrdStep callee1 v1 a1 b1).mapError .step
   let st ← lmS1Mem (lmStore st c1 4 nextV1)
   let st ← lmS1Mem (lmEndCall st)
-  -- Call 2: retag `&mut u32` at FnEntry, run vendored `Step.step` on `s1StatefulOrdCallee`, store & endCall
+  -- Call 2: retag `&mut u32` at FnEntry, run vendored `Step.step` on resolved callee, store & endCall
   let (c2, st) ← lmS1Mem (lmRetag st ctr .reference lmFrozenFacts .Mutable .FnEntry true)
   let (v2, st) ← lmS1Mem (lmLoad st c2 4)
-  let (r2, nextV2) ← (s1RunStatefulOrdStep v2 1 2).mapError .step
+  let (r2, nextV2) ← (s1RunStatefulOrdStep callee2 v2 a2 b2).mapError .step
   let st ← lmS1Mem (lmStore st c2 4 nextV2)
-  let _ ← lmS1Mem (lmEndCall st)
+  let st ← lmS1Mem (lmEndCall st)
+  let (finalCtr, _) ← lmS1Mem (lmLoad st ctr 4)
+  if nextV1 != initCtr + 1 || finalCtr != initCtr + 2 then
+    .error (.harness "stateful_ord counter did not advance 0 -> 1 -> 2")
   pure (.okPair r1 r2)
 
-/-- Case `49` (`verus#3633` raw-ptr copy drop-inertia): verifies `needs_drop::<*mut Guarded>() = false`
-and `needs_drop::<*const Guarded>() = false` via vendored `Intrinsics.eval`, allocates `Guarded(77)`
-and real 8-byte stack local slots for `_2.._8`, executes EVERY raw-pointer copy of `s1Case49Mir`
-through vendored `Allocation.readScalar ... true` (`Scalar.toPointer`) and `Allocation.writeScalar`
-(`Scalar.fromMaybePointer`) preserving full `Provenance`, verifies `_2` stays live and copyable, and
-dereferences the loaded copies from `_5` and `_7` to read `okPair 77 77`. -/
+/-- Case `49` (`verus#3633` raw-ptr copy drop-inertia, 100% fixture-driven): verifies
+`needs_drop::<*mut Guarded>() = false` and `needs_drop::<*const Guarded>() = false` via vendored
+`Intrinsics.eval`, reads `Guarded`'s initial value (`77`) off `s1Case49Mir`, executes EVERY
+raw-pointer copy through vendored `Allocation.readScalar ... true` (`Scalar.toPointer`) and
+`Allocation.writeScalar` (`Scalar.fromMaybePointer`) preserving full `Provenance`, and dereferences
+the loaded copies from `_5` and `_7` to read `okPair 77 77`. -/
 def lmS1Case49RawPtrCopy (tb : Bool) : LmS1M LmS1Obs := do
+  let initVal ← match s1FixGuardedInitVal s1Case49Mir with
+    | some v => pure v
+    | none => .error (.harness "missing Case 49 Guarded init value")
   let ndMut ← (s1RunNeedsDrop s1LmTyRawMutGuarded).mapError .step
   let ndConst ← (s1RunNeedsDrop s1LmTyRawConstGuarded).mapError .step
   if ndMut || ndConst then .error (.harness "raw ptr unexpectedly needs_drop")
   let (gPtr, st) ← lmS1Mem (lmAllocate (lmInit tb) 4 4)
-  let st ← lmS1Mem (lmStore st gPtr 4 77)
+  let st ← lmS1Mem (lmStore st gPtr 4 initVal)
   -- Real stack slots for locals `_2` (`*mut Guarded`), `_3` (`*const Guarded`), and copies `_4.._8`:
   let (slot2, st) ← lmS1Mem (lmAllocate st 8 8)
   let (slot3, st) ← lmS1Mem (lmAllocate st 8 8)
@@ -2512,17 +2718,25 @@ def lmS1Case49RawPtrCopy (tb : Bool) : LmS1M LmS1Obs := do
   let (v2, _) ← lmS1Mem (lmLoad st loaded7 4)
   pure (.okPair v1 v2)
 
-/-- Case `50` (`verus#3633` TB inertia under live `FnEntry`-protected `&Guarded`): allocates
-`Guarded(77)` and real 8-byte raw-pointer local slots (`pSlot`, `copy1Slot`, `copy2Slot`), enters
-a callee protecting `&Guarded` via `.FnEntry .Shared`, executes BOTH sibling raw-pointer copies
-through vendored `lmS1LoadPtr` / `lmS1StorePtr` (`Allocation.{readScalar, writeScalar}` — proving
-copying raw-ptr locals never accesses `Guarded`'s allocation or disturbs its protected TB tree!),
-reads via the protected reference (`77`), and ends call. -/
+/-- Case `50` (`verus#3633` TB inertia under live `FnEntry`-protected `&Guarded`, fixture-driven):
+reads `Guarded`'s initial value (`77`) and resolves `s1Case50Callee` from `s1CaseFixture? 50`,
+enters the callee protecting `&Guarded` via `.FnEntry .Shared`, executes BOTH sibling raw-pointer
+copies through vendored `lmS1LoadPtr` / `lmS1StorePtr`, reads via the protected reference (`77`),
+and ends call. -/
 def lmS1Case50ProtectedCopy (tb : Bool) : LmS1M LmS1Obs := do
+  let (body, callees) ← match s1CaseFixture? 50 with
+    | some p => pure p
+    | none => .error (.harness "missing Case 50 fixture")
+  let initVal ← match s1FixGuardedInitVal body with
+    | some v => pure v
+    | none => .error (.harness "missing Case 50 Guarded init value")
+  let _ ← match s1FixFirstCalleeBody body callees with
+    | some c => pure c
+    | none => .error (.harness "unresolved Case 50 callee")
   let nd ← (s1RunNeedsDrop s1LmTyRawMutGuarded).mapError .step
   if nd then .error (.harness "raw ptr unexpectedly needs_drop")
   let (gPtr, st) ← lmS1Mem (lmAllocate (lmInit tb) 4 4)
-  let st ← lmS1Mem (lmStore st gPtr 4 77)
+  let st ← lmS1Mem (lmStore st gPtr 4 initVal)
   let (pSlot, st) ← lmS1Mem (lmAllocate st 8 8)
   let (copy1Slot, st) ← lmS1Mem (lmAllocate st 8 8)
   let (copy2Slot, st) ← lmS1Mem (lmAllocate st 8 8)
@@ -2537,14 +2751,27 @@ def lmS1Case50ProtectedCopy (tb : Bool) : LmS1M LmS1Obs := do
   let _ ← lmS1Mem (lmEndCall st)
   pure (.okScalar v)
 
-/-- Case `51` (**UNIQUE TREE BORROWS MODE-SENSITIVE CONTRAST**): identical live `FnEntry`-protected
-`&Guarded` and real `lmS1LoadPtr`/`lmS1StorePtr` sibling raw-pointer copy as Case `50`, then loads
-the copied `*mut Guarded` with provenance from `copySlot` and writes `88` through it (`lmStore` →
-vendored `MachineMemoryHooks.beforeMemoryWrite`). Succeeds (`88`) in `tb = false` (`basic`) and
-faults with Tree Borrows UB in `tb = true` (`treeBorrows`)! -/
+/-- Case `51` (**UNIQUE TREE BORROWS MODE-SENSITIVE CONTRAST**, 100% fixture-driven): reads
+`Guarded`'s initial value (`77`) off `s1Case51Mir` and the write payload (`88`) off the resolved
+`s1Case51Callee` from `s1CaseFixture? 51`, copies the sibling `*mut Guarded` through real
+`lmS1LoadPtr`/`lmS1StorePtr`, and writes `writeVal` through it (`lmStore` → vendored
+`MachineMemoryHooks.beforeMemoryWrite`). Succeeds (`88`) in `tb = false` (`basic`) and faults
+with Tree Borrows UB (`ProtectedDisabled .Frozen`) in `tb = true` (`treeBorrows`)! -/
 def lmS1Case51ProtectedWrite (tb : Bool) : LmS1M LmS1Obs := do
+  let (body, callees) ← match s1CaseFixture? 51 with
+    | some p => pure p
+    | none => .error (.harness "missing Case 51 fixture")
+  let initVal ← match s1FixGuardedInitVal body with
+    | some v => pure v
+    | none => .error (.harness "missing Case 51 Guarded init value")
+  let callee ← match s1FixFirstCalleeBody body callees with
+    | some c => pure c
+    | none => .error (.harness "unresolved Case 51 callee")
+  let writeVal ← match s1FixDerefField0Write callee with
+    | some v => pure v
+    | none => .error (.harness "missing Case 51 write payload")
   let (gPtr, st) ← lmS1Mem (lmAllocate (lmInit tb) 4 4)
-  let st ← lmS1Mem (lmStore st gPtr 4 77)
+  let st ← lmS1Mem (lmStore st gPtr 4 initVal)
   let (pSlot, st) ← lmS1Mem (lmAllocate st 8 8)
   let (copySlot, st) ← lmS1Mem (lmAllocate st 8 8)
   let st ← lmS1Mem (lmS1StorePtr st pSlot gPtr)
@@ -2552,21 +2779,30 @@ def lmS1Case51ProtectedWrite (tb : Bool) : LmS1M LmS1Obs := do
   let (pCopied, st) ← lmS1Mem (lmS1LoadPtr st pSlot)
   let st ← lmS1Mem (lmS1StorePtr st copySlot pCopied)
   let (pWrite, st) ← lmS1Mem (lmS1LoadPtr st copySlot)
-  let st ← lmS1Mem (lmStore st pWrite 4 88)
+  let st ← lmS1Mem (lmStore st pWrite 4 writeVal)
   let (v, st) ← lmS1Mem (lmLoad st pWrite 4)
   let _ ← lmS1Mem (lmEndCall st)
   pure (.okScalar v)
 
-/-- Case `52` (`TerminatorKind.drop` on `*mut Guarded` local): allocates `Guarded(77)` AND real
-8-byte local slots for `_2 : *mut Guarded` and `_3 : *const Guarded` holding `gPtr` WITH provenance,
-checks `needs_drop::<*mut Guarded>() = false`, de-initializes ONLY `slot2` via vendored
+/-- Case `52` (`TerminatorKind.drop` on `*mut Guarded` local, 100% fixture-driven): reads `Guarded`'s
+initial value (`77`) off `s1Case52Mir`, verifies block `0` terminates with `.drop`, checks
+`needs_drop::<*mut Guarded>() = false`, de-initializes ONLY `slot2` via vendored
 `Allocation.writeUninit`, verifies reading `slot2` now fails as uninit (non-vacuous drop!), and
 verifies loading `slot3` (with provenance) and dereferencing it still observes `Guarded(77)`. -/
 def lmS1Case52DropRawPtrLocal (tb : Bool) : LmS1M LmS1Obs := do
+  let initVal ← match s1FixGuardedInitVal s1Case52Mir with
+    | some v => pure v
+    | none => .error (.harness "missing Case 52 Guarded init value")
+  match s1Case52Mir.basicBlocks with
+  | b :: _ =>
+    match b.terminator.kind with
+    | .drop _ _ _ => pure ()
+    | _ => .error (.harness "Case 52 missing drop terminator")
+  | [] => .error (.harness "Case 52 empty blocks")
   let nd ← (s1RunNeedsDrop s1LmTyRawMutGuarded).mapError .step
   if nd then .error (.harness "raw ptr unexpectedly needs_drop")
   let (gPtr, st) ← lmS1Mem (lmAllocate (lmInit tb) 4 4)
-  let st ← lmS1Mem (lmStore st gPtr 4 77)
+  let st ← lmS1Mem (lmStore st gPtr 4 initVal)
   -- Local slots holding `_2 : *mut Guarded` and `_3 : *const Guarded` with full provenance:
   let (slot2, st) ← lmS1Mem (lmAllocate st 8 8)
   let (slot3, st) ← lmS1Mem (lmAllocate st 8 8)
@@ -2594,29 +2830,39 @@ def lmS1Case52DropRawPtrLocal (tb : Bool) : LmS1M LmS1Obs := do
   let (v, _) ← lmS1Mem (lmLoad st savedPtr 4)
   pure (.okScalar v)
 
-/-- Non-vacuity companion: `needs_drop::<Guarded>() = true` via vendored `Intrinsics.eval`, and
-executing `Guarded::drop`'s mutation overwrites `Guarded(77)` → `999`. -/
+/-- Non-vacuity companion (100% fixture-driven): verifies `needs_drop::<Guarded>() = true` via
+vendored `Intrinsics.eval`, reads `Guarded`'s initial value (`77`) off `s1GuardedDropDirectMir`,
+resolves `s1GuardedDrop`, reads its drop sentinel (`999`), and executes the mutation `77 → 999`. -/
 def lmS1GuardedDropCompanion (tb : Bool) : LmS1M LmS1Obs := do
+  let initVal ← match s1FixGuardedInitVal s1GuardedDropDirectMir with
+    | some v => pure v
+    | none => .error (.harness "missing GuardedDropDirect init value")
+  let dropCallee ← match s1FixFirstCalleeBody s1GuardedDropDirectMir [s1GuardedDrop] with
+    | some c => pure c
+    | none => .error (.harness "unresolved Guarded::drop callee")
+  let dropVal ← match s1FixDerefField0Write dropCallee with
+    | some v => pure v
+    | none => .error (.harness "missing Guarded::drop sentinel")
   let nd ← (s1RunNeedsDrop s1LmTyGuarded).mapError .step
   if !nd then .error (.harness "Guarded unexpectedly !needs_drop")
   let (gPtr, st) ← lmS1Mem (lmAllocate (lmInit tb) 4 4)
-  let st ← lmS1Mem (lmStore st gPtr 4 77)
+  let st ← lmS1Mem (lmStore st gPtr 4 initVal)
   let (r, st) ← lmS1Mem (lmRetag st gPtr .reference lmFrozenFacts .Mutable .FnEntry true)
-  let st ← lmS1Mem (lmStore st r 4 999)
+  let st ← lmS1Mem (lmStore st r 4 dropVal)
   let st ← lmS1Mem (lmEndCall st)
   let (v, _) ← lmS1Mem (lmLoad st gPtr 4)
   pure (.okScalar v)
 
-/-- Live `[u32; 4] = [10, 20, 30, 40]` allocation for `slice::from_raw_parts(_mut)`. -/
-def lmS1Array4 (tb : Bool) : LmS1M (Pointer (Option Provenance) × LmState) := do
+/-- Live `[u32; 4]` allocation populated directly from the shared fixture's array elements. -/
+def lmS1Array4 (tb : Bool) (v0 v1 v2 v3 : Nat) : LmS1M (Pointer (Option Provenance) × LmState) := do
   let (p, st) ← lmS1Mem (lmAllocate (lmInit tb) 16 4)
-  let st ← lmS1Mem (lmStore st p 4 10)
+  let st ← lmS1Mem (lmStore st p 4 v0)
   let q1 ← lmS1Off p 4
-  let st ← lmS1Mem (lmStore st q1 4 20)
+  let st ← lmS1Mem (lmStore st q1 4 v1)
   let q2 ← lmS1Off p 8
-  let st ← lmS1Mem (lmStore st q2 4 30)
+  let st ← lmS1Mem (lmStore st q2 4 v2)
   let q3 ← lmS1Off p 12
-  let st ← lmS1Mem (lmStore st q3 4 40)
+  let st ← lmS1Mem (lmStore st q3 4 v3)
   pure (p, st)
 
 /-- Validate a safe slice data pointer through vendored `Validity.checkScalar` (`pointerLayoutData true`),
@@ -2649,77 +2895,125 @@ def lmS1SliceProjCx (st : LmState) : ProjectionCx Provenance where
   deref := fun _ => .error (.invariant "unused")
   localIndex := fun _ => .error (.invariant "unused")
 
-/-- Cases `53..59`: complete `slice::from_raw_parts(_mut)` scenarios through vendored
-`Intrinsics.eval "size_of_val"/"align_of_val"`, `Validity.checkScalar`,
+/-- Cases `53..59` (100% fixture-driven): reads array elements, slice length, index, write
+payload, null address, and misalignment byte offset directly off `s1CaseFixture? k`, then runs
+vendored `Intrinsics.eval "size_of_val"/"align_of_val"`, `Validity.checkScalar`,
 `ValidityMachine.{checkPointerAccess, checkPointerAlign}`, `OpTy.len`, and `projectIndex`. -/
 def lmS1SliceCase (tb : Bool) (k : Nat) : LmS1M LmS1Obs := do
-  let (p, st) ← lmS1Array4 tb
+  let (body, _) ← match s1CaseFixture? k with
+    | some p => pure p
+    | none => .error (.harness "missing slice fixture")
+  let lenVal ← match s1FixSliceLen body with
+    | some v => pure v
+    | none => .error (.harness "missing slice len in fixture")
   match k with
   | 53 =>
-    let sz ← (s1RunWideSizeAlign "size_of_val" s1LmTyPtrSliceU32 3).mapError .step
-    let al ← (s1RunWideSizeAlign "align_of_val" s1LmTyPtrSliceU32 3).mapError .step
+    let (v0, v1, v2, v3) ← match s1FixArray4Elems body with
+      | some t => pure t
+      | none => .error (.harness "missing Case 53 array")
+    let idxVal ← match s1FixSliceIndex body with
+      | some v => pure v
+      | none => .error (.harness "missing Case 53 index")
+    let (p, st) ← lmS1Array4 tb v0 v1 v2 v3
+    let sz ← (s1RunWideSizeAlign "size_of_val" s1LmTyPtrSliceU32 lenVal).mapError .step
+    let al ← (s1RunWideSizeAlign "align_of_val" s1LmTyPtrSliceU32 lenVal).mapError .step
     lmS1CheckSafeSlicePtr st p sz
-    let m ← (Scalar.fromUInt (Prov := Provenance) (BitVec.ofNat 128 3) (Size.ofBytes 8)).mapError
+    let m ← (Scalar.fromUInt (Prov := Provenance) (BitVec.ofNat 128 lenVal) (Size.ofBytes 8)).mapError
       (fun e => .mem (.scalar e))
     let base : OpTy Provenance := ⟨.indirect ⟨p, .metadata m, none⟩, s1LmLaySliceU32⟩
     let l ← (base.len (lmS1SliceProjCx st)).mapError .proj
-    let elem ← (projectIndex (lmS1SliceProjCx st) base 2).mapError .proj
+    let elem ← (projectIndex (lmS1SliceProjCx st) base (UInt64.ofNat idxVal)).mapError .proj
     match elem.op with
     | .indirect pl =>
       let (v, _) ← lmS1Mem (lmLoad st pl.ptr 4)
       pure (.okSlice l.toNat sz al v)
     | .immediate _ => .error (.harness "immediate element")
   | 54 =>
-    let sz ← (s1RunWideSizeAlign "size_of_val" s1LmTyPtrSliceU32 3).mapError .step
-    let al ← (s1RunWideSizeAlign "align_of_val" s1LmTyPtrSliceU32 3).mapError .step
+    let (v0, v1, v2, v3) ← match s1FixArray4Elems body with
+      | some t => pure t
+      | none => .error (.harness "missing Case 54 array")
+    let idxVal ← match s1FixSliceIndex body with
+      | some v => pure v
+      | none => .error (.harness "missing Case 54 index")
+    let writeVal ← match s1FixSliceWriteVal body with
+      | some v => pure v
+      | none => .error (.harness "missing Case 54 write val")
+    let (p, st) ← lmS1Array4 tb v0 v1 v2 v3
+    let sz ← (s1RunWideSizeAlign "size_of_val" s1LmTyPtrSliceU32 lenVal).mapError .step
+    let al ← (s1RunWideSizeAlign "align_of_val" s1LmTyPtrSliceU32 lenVal).mapError .step
     lmS1CheckSafeSlicePtr st p sz
     let (mp, st) ← lmS1Mem (lmRetag st p .reference lmFrozenFacts .Mutable .Default true)
-    let m ← (Scalar.fromUInt (Prov := Provenance) (BitVec.ofNat 128 3) (Size.ofBytes 8)).mapError
+    let m ← (Scalar.fromUInt (Prov := Provenance) (BitVec.ofNat 128 lenVal) (Size.ofBytes 8)).mapError
       (fun e => .mem (.scalar e))
     let base : OpTy Provenance := ⟨.indirect ⟨mp, .metadata m, none⟩, s1LmLaySliceU32⟩
     let l ← (base.len (lmS1SliceProjCx st)).mapError .proj
-    let elem ← (projectIndex (lmS1SliceProjCx st) base 1).mapError .proj
+    let elem ← (projectIndex (lmS1SliceProjCx st) base (UInt64.ofNat idxVal)).mapError .proj
     match elem.op with
     | .indirect pl =>
-      let st ← lmS1Mem (lmStore st pl.ptr 4 99)
+      let st ← lmS1Mem (lmStore st pl.ptr 4 writeVal)
       let (v, _) ← lmS1Mem (lmLoad st pl.ptr 4)
       pure (.okSlice l.toNat sz al v)
     | .immediate _ => .error (.harness "immediate element")
   | 55 =>
-    let sz ← (s1RunWideSizeAlign "size_of_val" s1LmTyPtrSliceU32 0).mapError .step
-    let al ← (s1RunWideSizeAlign "align_of_val" s1LmTyPtrSliceU32 0).mapError .step
+    let (v0, v1, v2, v3) ← match s1FixArray4Elems body with
+      | some t => pure t
+      | none => .error (.harness "missing Case 55 array")
+    let (p, st) ← lmS1Array4 tb v0 v1 v2 v3
+    let sz ← (s1RunWideSizeAlign "size_of_val" s1LmTyPtrSliceU32 lenVal).mapError .step
+    let al ← (s1RunWideSizeAlign "align_of_val" s1LmTyPtrSliceU32 lenVal).mapError .step
     lmS1CheckSafeSlicePtr st p sz
-    let m ← (Scalar.fromUInt (Prov := Provenance) (BitVec.ofNat 128 0) (Size.ofBytes 8)).mapError
+    let m ← (Scalar.fromUInt (Prov := Provenance) (BitVec.ofNat 128 lenVal) (Size.ofBytes 8)).mapError
       (fun e => .mem (.scalar e))
     let base : OpTy Provenance := ⟨.indirect ⟨p, .metadata m, none⟩, s1LmLaySliceU32⟩
     let l ← (base.len (lmS1SliceProjCx st)).mapError .proj
     pure (.okSlice l.toNat sz al 0)
   | 56 =>
-    -- Null data pointer even with `len = 0` -> UB via `Validity.checkScalar`
-    lmS1CheckSafeSlicePtr st ⟨Size.ofBytes 0, none⟩ 0
+    -- Null data pointer (`addr = 0` from `s1Case56Mir`) even with `len = 0` -> UB via `Validity.checkScalar`
+    let nullAddr ← match s1FixLocalConstBits body 1 with
+      | some v => pure v
+      | none => .error (.harness "missing Case 56 null addr")
+    let sz ← (s1RunWideSizeAlign "size_of_val" s1LmTyPtrSliceU32 lenVal).mapError .step
+    lmS1CheckSafeSlicePtr (lmInit tb) ⟨Size.ofBytes (UInt64.ofNat nullAddr), none⟩ sz
     pure (.okScalar 0)
   | 57 =>
-    -- Misaligned `base + 2` for `&[u32]` (`len = 1`) -> UB via `ValidityMachine.checkPointerAlign`
-    let q := lmOcAddr p 2
-    lmS1CheckSafeSlicePtr st q 4
+    -- Misaligned `base + off` (`off = 2` from `s1Case57Mir`, `len = 1`) -> UB via `checkPointerAlign`
+    let initU64 ← match s1FixLocalConstBits body 1 with
+      | some v => pure v
+      | none => .error (.harness "missing Case 57 u64 init")
+    let offBytes ← match s1FixPtrOffsetVal body with
+      | some v => pure v
+      | none => .error (.harness "missing Case 57 offset")
+    let (p, st) ← lmS1Mem (lmAllocate (lmInit tb) 8 8)
+    let st ← lmS1Mem (lmStore st p 8 initU64)
+    let sz ← (s1RunWideSizeAlign "size_of_val" s1LmTyPtrSliceU32 lenVal).mapError .step
+    let q := lmOcAddr p offBytes
+    lmS1CheckSafeSlicePtr st q sz
     pure (.okScalar 0)
   | 58 =>
-    -- OOB index `slice[3]` when `len = 3` -> UB via `Projection.projectIndex` (`.bounds 3 3`)
-    let sz ← (s1RunWideSizeAlign "size_of_val" s1LmTyPtrSliceU32 3).mapError .step
+    -- OOB index `slice[idx]` (`idx = 3`, `len = 3` from `s1Case58Mir`) -> UB via `projectIndex`
+    let (v0, v1, v2, v3) ← match s1FixArray4Elems body with
+      | some t => pure t
+      | none => .error (.harness "missing Case 58 array")
+    let idxVal ← match s1FixSliceIndex body with
+      | some v => pure v
+      | none => .error (.harness "missing Case 58 index")
+    let (p, st) ← lmS1Array4 tb v0 v1 v2 v3
+    let sz ← (s1RunWideSizeAlign "size_of_val" s1LmTyPtrSliceU32 lenVal).mapError .step
     lmS1CheckSafeSlicePtr st p sz
-    let m ← (Scalar.fromUInt (Prov := Provenance) (BitVec.ofNat 128 3) (Size.ofBytes 8)).mapError
+    let m ← (Scalar.fromUInt (Prov := Provenance) (BitVec.ofNat 128 lenVal) (Size.ofBytes 8)).mapError
       (fun e => .mem (.scalar e))
     let base : OpTy Provenance := ⟨.indirect ⟨p, .metadata m, none⟩, s1LmLaySliceU32⟩
-    let elem ← (projectIndex (lmS1SliceProjCx st) base 3).mapError .proj
+    let elem ← (projectIndex (lmS1SliceProjCx st) base (UInt64.ofNat idxVal)).mapError .proj
     match elem.op with
     | .indirect pl =>
       let (v, _) ← lmS1Mem (lmLoad st pl.ptr 4)
       pure (.okScalar v)
     | .immediate _ => .error (.harness "immediate element")
-  | _ =>
-    -- Overflowing `len = 2^61` -> UB via `Intrinsics.eval "size_of_val"` (`InvalidMeta(SliceTooBig)`)
-    let sz ← (s1RunWideSizeAlign "size_of_val" s1LmTyPtrSliceU32 (2 ^ 61)).mapError .step
+  | 59 =>
+    -- Overflowing `len = 2^61` (read off `s1Case59Mir`) -> UB via `Intrinsics.eval "size_of_val"`
+    let sz ← (s1RunWideSizeAlign "size_of_val" s1LmTyPtrSliceU32 lenVal).mapError .step
     pure (.okScalar sz)
+  | _ => .error (.harness "non-slice case index")
 
 /-! ### The 60-case Real LeanMiri Observer (`lmS1Observe`) -/
 
@@ -2761,9 +3055,9 @@ def lmS1Case (tb : Bool) : Nat → Option LmS1Obs
   | 29 => some (lmS1Run (lmS1Case29StatefulOrd tb))
   | 30 => some (s1RunFixArityCheck s1Case30Mir #[s1LmLayU32, s1LmLayU32] s1LmLayOrdering)
   -- D3 (31..48): `ub_checks`, `const_eval_select`, `size_of_val`, `align_of_val` (all fixture-driven)
-  | 31 => some s1EvalUbChecks
+  | 31 => some (s1RunFixUbChecks s1Case31Mir)
   | 32 => some (s1RunFixArityCheck s1Case32Mir #[] s1LmLayBool)
-  | 33 => some (s1StepObs 4 (ocRunStep s1Case33RtStepMir s1U32Ty))
+  | 33 => some s1RunCase33
   | 34 => some (s1ObsOfStepNat (s1RunFixSelectIntrinsic s1Case34Mir))
   | 35 => some s1RunCase35
   | 36 => some (s1StepObs 4 (ocRunStep s1Case36RtStepMir s1U32Ty))
@@ -2879,9 +3173,10 @@ unroll_loops lmS1Array4U := lmS1Array4 fuel 0 with lmAllocateU, lmStoreU
 unroll_loops lmS1CheckSafeSlicePtrU := lmS1CheckSafeSlicePtr fuel 0 with lmOcValChecksU
 unroll_loops lmS1SliceProjCxU := lmS1SliceProjCx fuel 0 with getAllocInfoU
 unroll_loops lmS1SliceCaseU := lmS1SliceCase fuel 0
-  with lmS1Array4U, lmS1CheckSafeSlicePtrU, lmS1SliceProjCxU, lmRetagU, lmStoreU, lmLoadU
+  with lmS1Array4U, lmAllocateU, lmS1CheckSafeSlicePtrU, lmS1SliceProjCxU, lmRetagU, lmStoreU, lmLoadU
+unroll_loops s1RunCase33U := s1RunCase33 fuel 0 with ocRunStepU
 unroll_loops lmS1CaseU := lmS1Case fuel 0
-  with lmS1Case29StatefulOrdU, ocRunStepU,
+  with lmS1Case29StatefulOrdU, s1RunCase33U, ocRunStepU,
        lmS1Case49RawPtrCopyU, lmS1Case50ProtectedCopyU, lmS1Case51ProtectedWriteU,
        lmS1Case52DropRawPtrLocalU, lmS1SliceCaseU
 unroll_loops lmS1ObserveU := lmS1Observe fuel 0 with lmS1CaseU
@@ -3049,6 +3344,7 @@ silently indistinguishable from a genuine boundary. This theorem pins the EXACT 
 3. cases `42`/`48` (`dyn Trait`) reach vendored `DynamicLayout`'s `.dynamic` vtable query
    (`"dyn Trait vtable unlinked"`). -/
 theorem lm_honest_unsupported_boundary_reasons :
+    (s1Case33RtStepMir?.map (·.defPath)) = some "s1::case33_rt_selected" ∧
     s1Case36RtStepMir =
       s1Body "s1::case36_rt_selected" 0 [s1U32Ty]
         [s1Bb [] (.call (s1FnOp "s1::opaque_rt_fn") [s1ConstU32 10, s1ConstU32 32] (s1Loc 0)
@@ -3063,13 +3359,105 @@ theorem lm_honest_unsupported_boundary_reasons :
       some "extern type does not have known layout" ∧
     s1UnsupportedReason? (s1RunFixSizeAlign s1Case42Mir 0) = some "dyn Trait vtable unlinked" ∧
     s1UnsupportedReason? (s1RunFixSizeAlign s1Case48Mir 0) = some "dyn Trait vtable unlinked" := by
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · kernel_rfl
   · kernel_rfl
   · rw [LeanMiriSpec.OpaqueCastAndFnEntryProtectorLM.ocRunStepU.eq_src]; decide +kernel
   · decide +kernel
   · decide +kernel
   · decide +kernel
   · decide +kernel
+
+/-- **Anti-masking LeanMiri UB reason locks**: locks the EXACT typed vendored Miri error value for
+EVERY SINGLE UB cell in the 60-case matrix (`4, 5, 7, 8, 10, 11, 13, 14, 16, 17, 19, 20, 22, 23,
+30, 32, 35, 40, 46, 51 [treeBorrows], 56, 57, 58, 59` — all 24/24 UB cells!) plus BOTH UB
+companions (`s1Case30InvalidCharMir`, `s1Case35NestedSelectMir`), proving no UB verdict can be
+silently masked by an unrelated error! -/
+theorem lm_ub_failure_reason_locks :
+    s1RunFixArith s1Case4Mir 0 =
+      .error (Miri.Interpreter.ScalarOps.integerError (.undefinedBehavior (.arithmeticOverflow .AddUnchecked))) ∧
+    s1RunFixArith s1Case5Mir 0 =
+      .error (Miri.Interpreter.ScalarOps.integerError (.undefinedBehavior (.arithmeticOverflow .AddUnchecked))) ∧
+    s1RunFixArith s1Case7Mir 0 =
+      .error (Miri.Interpreter.ScalarOps.integerError (.undefinedBehavior (.arithmeticOverflow .SubUnchecked))) ∧
+    s1RunFixArith s1Case8Mir 0 =
+      .error (Miri.Interpreter.ScalarOps.integerError (.undefinedBehavior (.arithmeticOverflow .SubUnchecked))) ∧
+    s1RunFixArith s1Case10Mir 0 =
+      .error (Miri.Interpreter.ScalarOps.integerError (.undefinedBehavior (.arithmeticOverflow .MulUnchecked))) ∧
+    s1RunFixArith s1Case11Mir 0 =
+      .error (Miri.Interpreter.ScalarOps.integerError (.undefinedBehavior (.arithmeticOverflow .MulUnchecked))) ∧
+    s1RunFixArith s1Case13Mir 0 =
+      .error (Miri.Interpreter.ScalarOps.integerError (.undefinedBehavior .divisionByZero)) ∧
+    s1RunFixArith s1Case14Mir 0 =
+      .error (Miri.Interpreter.ScalarOps.integerError (.undefinedBehavior .divisionOverflow)) ∧
+    s1RunFixArith s1Case16Mir 0 =
+      .error (Miri.Interpreter.ScalarOps.integerError (.undefinedBehavior .remainderByZero)) ∧
+    s1RunFixArith s1Case17Mir 0 =
+      .error (Miri.Interpreter.ScalarOps.integerError (.undefinedBehavior .remainderOverflow)) ∧
+    s1RunFixArith s1Case19Mir 0 =
+      .error (Miri.Interpreter.ScalarOps.integerError (.undefinedBehavior (.shiftOverflow .ShlUnchecked 8 false))) ∧
+    s1RunFixArith s1Case20Mir 0 =
+      .error (Miri.Interpreter.ScalarOps.integerError (.undefinedBehavior (.shiftOverflow .ShlUnchecked (-1) true))) ∧
+    s1RunFixArith s1Case22Mir 0 =
+      .error (Miri.Interpreter.ScalarOps.integerError (.undefinedBehavior (.shiftOverflow .ShrUnchecked 8 false))) ∧
+    s1RunFixArith s1Case23Mir 0 =
+      .error (Miri.Interpreter.ScalarOps.integerError (.undefinedBehavior (.shiftOverflow .ShrUnchecked (-1) true))) ∧
+    s1RunFixArityRaw s1Case30Mir #[s1LmLayU32, s1LmLayU32] s1LmLayOrdering =
+      .error (.undefinedBehavior "calling a function with fewer arguments than it requires") ∧
+    s1RunFixArith s1Case30InvalidCharMir 0 =
+      .error (.undefinedBehavior "55296 is not a Unicode scalar value") ∧
+    s1RunFixArityRaw s1Case32Mir #[] s1LmLayBool =
+      .error (.undefinedBehavior "calling a function with more arguments than it expected") ∧
+    s1RunCase35Raw =
+      .error (.undefinedBehavior "calling a function with fewer arguments than it requires") ∧
+    s1RunFixNestedSelectArityRaw s1Case35NestedSelectMir =
+      .error (.undefinedBehavior "AbiMismatchArgument 0") ∧
+    s1RunFixSizeAlign s1Case40Mir 0 =
+      .error (.undefinedBehavior "InvalidMeta(SliceTooBig)") ∧
+    s1RunFixSizeAlign s1Case46Mir 0 =
+      .error (.undefinedBehavior "InvalidMeta(SliceTooBig)") ∧
+    lmS1Case51ProtectedWrite true =
+      .error (.mem (.treeAccess (.AccessFailure { start := 0, stop := 4 }
+        (.TransitionError 1 (.ProtectedDisabled .Frozen))))) ∧
+    lmS1SliceCase false 56 =
+      .error (.validity (.failure (.invalidScalarBits 0#128
+        { size := Miri.ABI.Size.ofBytes 8,
+          validRange := ⟨1#128, 0xffffffffffffffff#128⟩ }))) ∧
+    lmS1SliceCase false 57 =
+      .error (.step (.undefinedBehavior
+        s!"validity pointer access: {repr (Miri.Memory.AccessError.alignmentCheckFailed ⟨⟨1⟩, ⟨2⟩⟩)}")) ∧
+    lmS1SliceCase false 58 =
+      .error (.proj (.bounds 3 3)) ∧
+    lmS1SliceCase false 59 =
+      .error (.step (.undefinedBehavior "InvalidMeta(SliceTooBig)")) := by
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_,
+          ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · kernel_rfl
+  · kernel_rfl
+  · kernel_rfl
+  · kernel_rfl
+  · kernel_rfl
+  · kernel_rfl
+  · kernel_rfl
+  · kernel_rfl
+  · kernel_rfl
+  · kernel_rfl
+  · kernel_rfl
+  · kernel_rfl
+  · kernel_rfl
+  · kernel_rfl
+  · decide +kernel
+  · decide +kernel
+  · decide +kernel
+  · decide +kernel
+  · decide +kernel
+  · decide +kernel
+  · decide +kernel
+  · rw [lmS1Case51ProtectedWriteU.eq_src]; kernel_rfl
+  · rw [lmS1SliceCaseU.eq_src]; kernel_rfl
+  · rw [lmS1SliceCaseU.eq_src]; kernel_rfl
+  · rw [lmS1SliceCaseU.eq_src]; kernel_rfl
+  · rw [lmS1SliceCaseU.eq_src]; kernel_rfl
 
 /-! ## §3. Universal Symbolic Correspondence Theorems & Exhaustive 15/15 `Stage1ExtraIntrinsic` Pin -/
 
@@ -3964,6 +4352,7 @@ theorem ep1_lean_miri_stage1_extra_intrinsics_capstone :
     type_of% lmS1Trusted_companions ∧
     type_of% lmS1_companions ∧
     type_of% lm_honest_unsupported_boundary_reasons ∧
+    type_of% lm_ub_failure_reason_locks ∧
     type_of% @lm_d1_all_10_ops_universal_correspondence ∧
     type_of% @lm_threeWayCompare_int_correspondence ∧
     type_of% lm_threeWayCompare_char_correspondence ∧
@@ -3978,7 +4367,7 @@ theorem ep1_lean_miri_stage1_extra_intrinsics_capstone :
   ⟨lmS1Observe_table, lmS1Observe_out_of_range, lmS1Observe_mode_sensitivity,
    lmS1TrustedObserve_table, lmS1TrustedObserve_out_of_range, lmS1TrustedObserve_mode_sensitivity,
    lmS1_trusted_agreement, lmS1Trusted_companions, lmS1_companions,
-   lm_honest_unsupported_boundary_reasons,
+   lm_honest_unsupported_boundary_reasons, lm_ub_failure_reason_locks,
    @lm_d1_all_10_ops_universal_correspondence, @lm_threeWayCompare_int_correspondence,
    lm_threeWayCompare_char_correspondence, lm_threeWayCompare_total_order_and_repeatability,
    @lm_threeWayCompare_int_total_order_laws, lm_threeWayCompare_char_total_order_laws,

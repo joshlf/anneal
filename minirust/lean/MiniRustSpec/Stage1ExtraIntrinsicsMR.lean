@@ -1784,6 +1784,19 @@ def s1MrProg52 : Program :=
      s1FinishScalar (wdToU64 (.Load (.Field (.Deref (wdLd 7) s1MrGuardedTy) 0))))
   mkProg [(fnId 0, main), (fnId 2, s1MrGuardedDropFn)]
 
+/-- Case 52 non-vacuity companion (UB): identical `.Deinit (wdLc 6)` on `*mut Guarded` local as
+`s1MrProg52`, followed by loading the de-initialized local `wdLd 6` -> faults with real MiniRust
+`typedLoadM` UB on BOTH `Mach` and `MachTB` (proving `s1MrProg52`'s `.Deinit` genuinely
+uninitializes the raw-pointer local without dropping `Guarded`). -/
+def s1MrProg52ReadDroppedUb : Program :=
+  let main := s1Main [s1MrGuardedTy, rawThinTy, rawThinTy]
+    ([.Assign (wdLc 5) (.Tuple [cU32 77] s1MrGuardedTy),
+      .Assign (wdLc 6) (.AddrOf (wdLc 5) (.Raw .None)),
+      .Assign (wdLc 7) (.AddrOf (wdLc 5) (.Raw .None)),
+      .Deinit (wdLc 6)] ++
+     s1FinishScalar (wdToU64 (.Load (.Field (.Deref (wdLd 6) s1MrGuardedTy) 0))))
+  mkProg [(fnId 0, main), (fnId 2, s1MrGuardedDropFn)]
+
 /-- Case 53 (`slice::from_raw_parts` positive immutable). -/
 def s1MrProg53 : Program :=
   s1Prog [s1MrArr4Ty, rawThinTy, mrWideRawTy, mrSliceU32RefTy, mrUsizeTy]
@@ -1916,6 +1929,38 @@ def s1RunM {M : Type} [Memory M] [MemoryOps M] (params : Memory.Params M)
 def s1Run (tb : Bool) (prog : Program) : MrS1Obs :=
   if tb then s1RunM (M := TBM) ({ implicit_writes := true } : TreeBorrowsParams) prog
   else s1RunM (M := BM) () prog
+
+/-- Raw MiniRust `Stop` returned by booting and stepping `prog` on `Mach` (`tb = false`) or
+`MachTB` (`tb = true`), or `none` if fuel is exhausted without stopping (used for anti-masking
+UB and boundary reason locks). -/
+def s1RawStopM {M : Type} [Memory M] [MemoryOps M] (params : Memory.Params M)
+    (prog : Program) (fuel : Nat := 140) : Option Stop :=
+  match bootProgramM (M := M) params prog with
+  | .error s => some s
+  | .ok m0 =>
+    match runToStopM fuel m0 with
+    | .error (s, _) => some s
+    | .ok _ => none
+
+def s1RawStop (tb : Bool) (prog : Program) : Option Stop :=
+  if tb then s1RawStopM (M := TBM) ({ implicit_writes := true } : TreeBorrowsParams) prog
+  else s1RawStopM (M := BM) () prog
+
+/-- Raw `Stop` of `evalUnOpM` on `dyn Trait` (`ComputeSize` / `ComputeAlign`) with `m = none`. -/
+def s1RawDynUnOpStop (tb : Bool) (isSize : Bool) : Option Stop :=
+  let op : UnOp := if isSize then .ComputeSize s1MrDynTraitTy else .ComputeAlign s1MrDynTraitTy
+  if tb then
+    match evalUnOpM (M := TBM) op
+      (.Ptr { thin_pointer := { addr := 0, provenance := none }, metadata := none },
+        s1MrVTablePtrTy) none with
+    | .error s => some s
+    | .ok _ => none
+  else
+    match evalUnOpM (M := BM) op
+      (.Ptr { thin_pointer := { addr := 0, provenance := none }, metadata := none },
+        s1MrVTablePtrTy) none with
+    | .error s => some s
+    | .ok _ => none
 
 /-- MiniRust program of each runnable canonical case (`none` ONLY for the 5 honest
 `.unsupported` boundaries: case `36` opaque unlinked callee, cases `41`/`47` `extern type` which
@@ -2089,11 +2134,12 @@ theorem mrS1_trusted_agreement (tb : Bool) (idx : Nat) :
     rw [mrS1Observe_out_of_range tb idx hGe, mrS1TrustedObserve_out_of_range tb idx hGe]
 
 /-- MiniRust companion checks (matching all 3 Trusted companions + `s1MrCharTy` boundary
-non-vacuity on BOTH `Mach` and `MachTB`):
+non-vacuity + Case 52 `.Deinit` read-dropped non-vacuity on BOTH `Mach` and `MachTB`):
 1. Invalid surrogate `char` `0xD800` (and `0xDFFF`, `0x110000`) faults with real `Type.decodeM` UB,
    while valid upper-plane `char`s (`0xE000`, `0x10FFFF`) decode cleanly;
 2. Nested `const_eval_select` companion (`s1MrProg35NestedSelect`) faults with `createFrameM` UB;
-3. Non-vacuous `Guarded::drop` sentinel (`s1MrProgGuardedDropDirect`) returns `okScalar 999`. -/
+3. Non-vacuous `Guarded::drop` sentinel (`s1MrProgGuardedDropDirect`) returns `okScalar 999`;
+4. Non-vacuous Case 52 `.Deinit` companion (`s1MrProg52ReadDroppedUb`) faults with UB on BOTH modes. -/
 theorem mrS1_companions :
     s1Run false s1MrProg30InvalidChar = .ub ∧ s1Run true s1MrProg30InvalidChar = .ub ∧
     s1Run false (s1MrProgTransmuteChar 0xE000) = .okScalar 0xE000 ∧
@@ -2102,8 +2148,51 @@ theorem mrS1_companions :
     s1Run false (s1MrProgTransmuteChar 0x110000) = .ub ∧
     s1Run false s1MrProg35NestedSelect = .ub ∧ s1Run true s1MrProg35NestedSelect = .ub ∧
     s1Run false s1MrProgGuardedDropDirect = .okScalar 999 ∧
-    s1Run true s1MrProgGuardedDropDirect = .okScalar 999 := by
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;> kernel_rfl
+    s1Run true s1MrProgGuardedDropDirect = .okScalar 999 ∧
+    s1Run false s1MrProg52ReadDroppedUb = .ub ∧ s1Run true s1MrProg52ReadDroppedUb = .ub := by
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;> kernel_rfl
+
+/-- **Anti-masking MiniRust UB and `.unsupported` reason locks (100% constructive)**:
+locks the EXACT upstream MiniRust `Stop` constructor and error message for EVERY SINGLE UB cell in
+the 60-case matrix (`4, 5, 7, 8, 10, 11, 13, 14, 16, 17, 19, 20, 22, 23, 30, 32, 35, 40, 46,
+51 [MachTB], 56, 57, 58, 59` — all 24/24 UB cells!), all 3 UB companions (`s1MrProg30InvalidChar`,
+`s1MrProg35NestedSelect`, `s1MrProg52ReadDroppedUb`), AND both `evalUnOpM` honest `.unsupported`
+boundaries (`42`, `48`) on BOTH `BM` and `TBM`. Prevents any wrong-reason UB or boundary masking! -/
+theorem mr_ub_and_boundary_reason_locks :
+    s1RawStop false s1MrProg4 = some (.ub "overflow in unchecked add") ∧
+    s1RawStop false s1MrProg5 = some (.ub "overflow in unchecked add") ∧
+    s1RawStop false s1MrProg7 = some (.ub "overflow in unchecked sub") ∧
+    s1RawStop false s1MrProg8 = some (.ub "overflow in unchecked sub") ∧
+    s1RawStop false s1MrProg10 = some (.ub "overflow in unchecked mul") ∧
+    s1RawStop false s1MrProg11 = some (.ub "overflow in unchecked mul") ∧
+    s1RawStop false s1MrProg13 = some (.ub "division by zero") ∧
+    s1RawStop false s1MrProg14 = some (.ub "overflow in division") ∧
+    s1RawStop false s1MrProg16 = some (.ub "modulus of remainder is zero") ∧
+    s1RawStop false s1MrProg17 = some (.ub "overflow in remainder") ∧
+    s1RawStop false s1MrProg19 = some (.ub "overflow in unchecked shift") ∧
+    s1RawStop false s1MrProg20 = some (.ub "overflow in unchecked shift") ∧
+    s1RawStop false s1MrProg22 = some (.ub "overflow in unchecked shift") ∧
+    s1RawStop false s1MrProg23 = some (.ub "overflow in unchecked shift") ∧
+    s1RawStop false s1MrProg30 = some (.ub "call ABI violation: number of arguments does not agree") ∧
+    s1RawStop false s1MrProg30InvalidChar = some (.ub "transmuted value is not valid at new type") ∧
+    s1RawStop false s1MrProg32 = some (.ub "call ABI violation: number of arguments does not agree") ∧
+    s1RawStop false s1MrProg35 = some (.ub "call ABI violation: number of arguments does not agree") ∧
+    s1RawStop false s1MrProg35NestedSelect = some (.ub "call ABI violation: number of arguments does not agree") ∧
+    s1RawStop false s1MrProg40 = some (.ub "Value::Ptr: total size exeeds isize::MAX") ∧
+    s1RawStop false s1MrProg46 = some (.ub "Value::Ptr: total size exeeds isize::MAX") ∧
+    s1RawStop true s1MrProg51 = some (.ub "Tree Borrows: foreign write of protected Frozen reference which had a local read") ∧
+    s1RawStop false s1MrProg52ReadDroppedUb = some (.ub "load at type but the data in memory violates the language invariant") ∧
+    s1RawStop true s1MrProg52ReadDroppedUb = some (.ub "load at type but the data in memory violates the language invariant") ∧
+    s1RawStop false s1MrProg56 = some (.ub "Value::Ptr: null safe pointer") ∧
+    s1RawStop false s1MrProg57 = some (.ub "Value::Ptr: unaligned safe pointer") ∧
+    s1RawStop false s1MrProg58 = some (.ub "access to out-of-bounds index") ∧
+    s1RawStop false s1MrProg59 = some (.ub "Value::Ptr: total size exeeds isize::MAX") ∧
+    s1RawDynUnOpStop false true = some (.unsupported "eval_un_op UnOp::ComputeSize for vtable pointer metadata") ∧
+    s1RawDynUnOpStop true true = some (.unsupported "eval_un_op UnOp::ComputeSize for vtable pointer metadata") ∧
+    s1RawDynUnOpStop false false = some (.unsupported "eval_un_op UnOp::ComputeAlign for vtable pointer metadata") ∧
+    s1RawDynUnOpStop true false = some (.unsupported "eval_un_op UnOp::ComputeAlign for vtable pointer metadata") := by
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_,
+          ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;> kernel_rfl
 
 /-! ## §3. Universal Symbolic Correspondence Theorems
 
@@ -2797,6 +2886,88 @@ theorem mr_evalThreeWayCompare_char_correspondence (c₁ c₂ : Char) :
   rw [hOrd] at h
   exact h
 
+/-- **Universal MiniRust `char` validity decoding law (100% constructive)**:
+for EVERY `[Memory M] [MemoryOps M]` (`BM`, `TBM`, etc.) and EVERY 4-byte sequence `bytes` whose
+`u32` decoding is `n`, genuine MiniRust `Type.decodeM s1MrCharTy bytes`:
+1. returns `.ok (some (.Variant 0 (.Int n)))` iff `n` is a valid Unicode scalar value
+   (`(0 ≤ n ∧ n < 0xD800) ∨ (0xE000 ≤ n ∧ n < 0x110000)`);
+2. returns `.ok none` (which `evalCastM .Transmute` turns into UB) iff `n` is a surrogate or
+   out-of-range;
+3. for any `c : Nat` with `n = (c : Int)`, agrees identically with Lean/Rust `Nat.isValidChar c`! -/
+theorem mr_charTy_decode_iff {M : Type} [Memory M] [MemoryOps M]
+    (bytes : List (AbstractByte (Memory.Provenance M))) (n : Int)
+    (hlen : bytes.length = 4)
+    (hdec : Type.decodeIntM (M := M) s1MrU32IntTy bytes = .ok (some (.Int n))) :
+    (Type.decodeM (M := M) s1MrCharTy bytes = .ok (some (.Variant 0 (.Int n))) ↔
+      ((0 ≤ n ∧ n < 0xD800) ∨ (0xE000 ≤ n ∧ n < 0x110000))) ∧
+    (Type.decodeM (M := M) s1MrCharTy bytes = .ok none ↔
+      ¬((0 ≤ n ∧ n < 0xD800) ∨ (0xE000 ≤ n ∧ n < 0x110000))) ∧
+    (∀ c : Nat, n = (c : Int) →
+      (Type.decodeM (M := M) s1MrCharTy bytes = .ok (some (.Variant 0 (.Int (c : Int)))) ↔
+        Nat.isValidChar c)) := by
+  have hSub : subsliceWithLength bytes ((0 : Nat) : Int) ((4 : Nat) : Int) = .ok bytes := by
+    unfold subsliceWithLength
+    have hcond : (0 : Int) ≤ ((0 : Nat) : Int) ∧ (0 : Int) ≤ ((4 : Nat) : Int) ∧
+        ((0 : Nat) : Int) + ((4 : Nat) : Int) ≤ (bytes.length : Int) := by
+      rw [hlen]; exact ⟨by decide, by decide, by decide⟩
+    rw [ite_eq_left hcond]
+    change Except.ok ((bytes.drop 0).take 4) = Except.ok bytes
+    rw [List.drop_zero, ← hlen, List.take_length]
+  have hEval : Type.decodeM (M := M) s1MrCharTy bytes =
+      if (0 ≤ n ∧ n < 0xD800) ∨ (0xE000 ≤ n ∧ n < 0x110000) then
+        .ok (some (.Variant 0 (.Int n)))
+      else .ok none := by
+    unfold s1MrCharTy Type.decodeM
+    have hNe : ¬(bytes.length ≠ 4) := fun h => h hlen
+    simp only [hNe, ↓reduceIte]
+    change (do
+      let d ← decodeDiscriminantM (M := M)
+        (fun (_ : Unit) (offset : Offset) (size : LibSpecr.Size) => do
+          let bs ← subsliceWithLength bytes offset.bytes size.bytes
+          pure (bs, ()))
+        (.Branch ⟨0⟩ s1MrU32IntTy .Invalid
+          ⟨[((0, 0xD800), .Known 0), ((0xE000, 0x110000), .Known 0)]⟩) ()
+      match d.1 with
+      | none => pure none
+      | some discriminant =>
+        match ← Type.decodeVariantM [(0, { ty := u32Ty, tagger := ⟨[]⟩ })] discriminant bytes with
+        | some value => pure (some (Gen.Value.Variant discriminant value))
+        | none => pure none) = _
+    simp only [decodeDiscriminantM, decodeDiscriminantChildrenM, bind, Except.bind, pure,
+      Except.pure, hSub, hdec]
+    rcases Decidable.em (0 ≤ n ∧ n < 0xD800) with h1 | h1
+    · have hOr : (0 ≤ n ∧ n < 0xD800) ∨ (0xE000 ≤ n ∧ n < 0x110000) := Or.inl h1
+      rw [ite_eq_left h1, ite_eq_left hOr]
+      simp only [Type.decodeVariantM, Type.decodeM, hdec, ↓reduceIte]
+    · rcases Decidable.em (0xE000 ≤ n ∧ n < 0x110000) with h2 | h2
+      · have hOr : (0 ≤ n ∧ n < 0xD800) ∨ (0xE000 ≤ n ∧ n < 0x110000) := Or.inr h2
+        rw [ite_eq_right h1, ite_eq_left h2, ite_eq_left hOr]
+        simp only [Type.decodeVariantM, Type.decodeM, hdec, ↓reduceIte]
+      · have hNot : ¬((0 ≤ n ∧ n < 0xD800) ∨ (0xE000 ≤ n ∧ n < 0x110000)) :=
+          fun h => h.elim h1 h2
+        rw [ite_eq_right h1, ite_eq_right h2, ite_eq_right hNot]
+  have h1 : Type.decodeM (M := M) s1MrCharTy bytes = .ok (some (.Variant 0 (.Int n))) ↔
+      ((0 ≤ n ∧ n < 0xD800) ∨ (0xE000 ≤ n ∧ n < 0x110000)) := by
+    rw [hEval]
+    rcases Decidable.em ((0 ≤ n ∧ n < 0xD800) ∨ (0xE000 ≤ n ∧ n < 0x110000)) with h | h
+    · rw [ite_eq_left h]; exact Iff.intro (fun _ => h) (fun _ => rfl)
+    · rw [ite_eq_right h]; exact Iff.intro (fun heq => nomatch heq) (fun hp => False.elim (h hp))
+  have h2 : Type.decodeM (M := M) s1MrCharTy bytes = .ok none ↔
+      ¬((0 ≤ n ∧ n < 0xD800) ∨ (0xE000 ≤ n ∧ n < 0x110000)) := by
+    rw [hEval]
+    rcases Decidable.em ((0 ≤ n ∧ n < 0xD800) ∨ (0xE000 ≤ n ∧ n < 0x110000)) with h | h
+    · rw [ite_eq_left h]; exact Iff.intro (fun heq => nomatch heq) (fun hn => False.elim (hn h))
+    · rw [ite_eq_right h]; exact Iff.intro (fun _ => h) (fun _ => rfl)
+  refine ⟨h1, h2, fun c hc => ?_⟩
+  subst hc
+  refine h1.trans ⟨fun h => ?_, fun h => ?_⟩
+  · rcases h with ⟨_, hlt⟩ | ⟨hge, hlt⟩
+    · exact Or.inl (by omega)
+    · exact Or.inr ⟨by omega, by omega⟩
+  · rcases h with hlt | ⟨hgt, hlt⟩
+    · exact Or.inl ⟨by omega, by omega⟩
+    · exact Or.inr ⟨by omega, by omega⟩
+
 /-- **Universal total-order laws for `evalThreeWayCompare`** (reflexivity, antisymmetry,
 transitivity, and trichotomy) across EVERY integer width (`GoodSize`) and signedness, plus `char`! -/
 theorem mr_threeWayCompare_total_order_laws
@@ -3371,16 +3542,19 @@ theorem ep1_minirust_stage1_extra_intrinsics_capstone :
     type_of% @mrS1_trusted_agreement ∧
     type_of% mrS1Trusted_companions ∧
     type_of% mrS1_companions ∧
+    type_of% mr_ub_and_boundary_reason_locks ∧
     mrS1CaseCount = s1FixtureCaseCount :=
   ⟨mrS1Observe_table, @mrS1Observe_out_of_range, mrS1Observe_mode_sensitivity,
    mrS1TrustedObserve_table, @mrS1TrustedObserve_out_of_range, mrS1TrustedObserve_mode_sensitivity,
-   @mrS1_trusted_agreement, mrS1Trusted_companions, mrS1_companions, rfl⟩
+   @mrS1_trusted_agreement, mrS1Trusted_companions, mrS1_companions,
+   mr_ub_and_boundary_reason_locks, rfl⟩
 
 /-- **Episode 1 MiniRust 100%-constructive universal laws capstone** (`[propext, Quot.sound]` only,
 ready for direct 100%-constructive lifting in `Stage1ExtraIntrinsicsDualSpec`). -/
 theorem ep1_minirust_stage1_extra_intrinsics_constructive_universal_capstone :
     type_of% @mr_evalThreeWayCompare_int_correspondence ∧
     type_of% @mr_evalThreeWayCompare_char_correspondence ∧
+    type_of% @mr_charTy_decode_iff ∧
     type_of% @mr_threeWayCompare_total_order_laws ∧
     type_of% @mr_threeWayCompare_gt_transitive ∧
     type_of% @mr_threeWayCompare_char_total_order_laws ∧
@@ -3393,6 +3567,7 @@ theorem ep1_minirust_stage1_extra_intrinsics_constructive_universal_capstone :
     type_of% @mr_slice_checkPtrM_ub_laws ∧
     type_of% @mr_all_15_stage1_extra_intrinsics_covered :=
   ⟨@mr_evalThreeWayCompare_int_correspondence, @mr_evalThreeWayCompare_char_correspondence,
+   @mr_charTy_decode_iff,
    @mr_threeWayCompare_total_order_laws, @mr_threeWayCompare_gt_transitive,
    @mr_threeWayCompare_char_total_order_laws, @mr_threeWayCompare_pure_repeatability,
    @mr_ubChecks_universal, @mr_constEvalSelect_universal,
@@ -3415,6 +3590,7 @@ theorem ep1_minirust_stage1_extra_intrinsics_universal_capstone :
     type_of% @mr_evalUncheckedShr_correspondence ∧
     type_of% @mr_evalThreeWayCompare_int_correspondence ∧
     type_of% @mr_evalThreeWayCompare_char_correspondence ∧
+    type_of% @mr_charTy_decode_iff ∧
     type_of% @mr_threeWayCompare_total_order_laws ∧
     type_of% @mr_threeWayCompare_gt_transitive ∧
     type_of% @mr_threeWayCompare_char_total_order_laws ∧
@@ -3432,6 +3608,7 @@ theorem ep1_minirust_stage1_extra_intrinsics_universal_capstone :
    @mr_evalUncheckedDiv_correspondence, @mr_evalUncheckedRem_correspondence,
    @mr_evalUncheckedShl_correspondence, @mr_evalUncheckedShr_correspondence,
    @mr_evalThreeWayCompare_int_correspondence, @mr_evalThreeWayCompare_char_correspondence,
+   @mr_charTy_decode_iff,
    @mr_threeWayCompare_total_order_laws, @mr_threeWayCompare_gt_transitive,
    @mr_threeWayCompare_char_total_order_laws, @mr_threeWayCompare_pure_repeatability,
    @mr_ubChecks_universal, @mr_constEvalSelect_universal,
@@ -3478,6 +3655,8 @@ run_cmd do
       (ns ++ `mr_rawPtr_copy_drop_inertia_universal, `Trusted.Rustc.V2026_06_01.MirSemantics.evalTerminator),
       (ns ++ `mr_rawPtr_copy_drop_inertia_universal, `MiniRustSpec.Interp.TreeBorrowsMemory.retag_ptr),
       (ns ++ `mrS1_companions, `MiniRustSpec.Interp.stepM),
+      (ns ++ `mr_ub_and_boundary_reason_locks, `MiniRustSpec.Interp.evalUnOpM),
+      (ns ++ `mr_charTy_decode_iff, `MiniRustSpec.Interp.Type.decodeM),
       (ns ++ `mr_slice_checkPtrM_ub_laws, `MiniRustSpec.Interp.checkPtrM),
       (ns ++ `mr_all_15_stage1_extra_intrinsics_covered, `Trusted.Rustc.V2026_06_01.MirSemantics.classifyRustIntrinsic?) ]
   for (thm, req) in bridgeReq do
