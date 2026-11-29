@@ -23,10 +23,11 @@ import Anneal.Generic.TraitCallFrame.Canaries
 Covers all converged Episode 1 & Episode 2 pillars:
 
 1. **Pillar 1 (`Anneal.MirSymExec.ChunkedCallV2026`):**
-   - `set_option maxHeartbeats 5000 in` single-`rfl` >=29-step (33-step)
+   - `set_option maxHeartbeats 5000 in` single-`rfl` >=29-step (34-step)
      symbolic execution regression canary.
-   - `set_option maxHeartbeats 5000 in` open-term `∀ b : SymScalar` 33-step
-     eager-forcing regression canary.
+   - `set_option maxHeartbeats 5000 in` open-term `∀ b : SymScalar` 34-step
+     eager-forcing regression canary, plus a tightness companion proving the
+     run has not yet returned after 33 steps.
    - `set_option maxHeartbeats 5000 in` multi-frame inline-callee call canary
      with end-to-end soundness via `symProgRunSteps_ret_sound`.
 2. **Pillar 2 (`Anneal.Mir.ScalarShiftLemmasV2026`):**
@@ -41,10 +42,12 @@ Covers all converged Episode 1 & Episode 2 pillars:
      `finishConvergedBranch`, and `runBlockCfg_stepBasicBlock_handleFree`.
 4. **Pillar 4 (`Anneal.Generic.{FuelCut,MemFrameExtV2026,TraitCallFrameV2026,
    TraitCallFrame.Canaries}`):**
-   - Positive arity-generic framing, global-allocation bridge, `FuelCut`
-     checked-subtraction guard absorption / trace safety / deterministic loop,
-     `MemFrameExtV2026` typed load/store & padding mask, and all **6 negative
-     guard-refutation canaries**.
+   - Positive arity-generic framing, global-allocation bridge, fresh callee
+     allocation remapping, `FuelCut` checked-subtraction guard absorption on
+     `u8` / `u128` guard blocks driven by `evalScalarBinOp`, guard-block
+     insertion, trace safety, deterministic loop, `MemFrameExtV2026` padding
+     mask, and all **6 negative guard-refutation canaries** (each paired with
+     an accepting contrast witness).
 5. **Pillar 5 (`#print axioms` + `run_cmd` Kernel-Hygiene Audit):**
    - Verifies 0 `sorryAx`, 0 `Lean.ofReduceBool`, 0 `._unsafe_rec`, 0 declared
      axioms, strict `⊆ [propext]` across `FuelCut`, `MemFrameExtV2026`,
@@ -235,6 +238,14 @@ single `rfl` under `maxHeartbeats = 5000`. -/
 theorem symExec_parity34_forall_b_under_5000hb (b : SymScalar) :
     symProgRunSteps parity33Cfg 34 (symProgEntry parity33Cfg [.scalar b]) =
       .ret (.scalar (parityOut b)) (parity33Fin b) (parity33Conds b) := rfl
+
+set_option maxHeartbeats 5000 in
+/-- Tightness companion of the 34-step canary: after only 33 steps the open-term
+run has *not* returned yet (`.step _ _`), so the canary genuinely executes all
+34 (>= 29) symbolic steps in a single `rfl` under `maxHeartbeats = 5000`. -/
+theorem symExec_parity34_not_returned_at_33_under_5000hb (b : SymScalar) :
+    ∃ p cs, symProgRunSteps parity33Cfg 33 (symProgEntry parity33Cfg [.scalar b]) =
+      .step p cs := ⟨_, _, rfl⟩
 
 /-- Inline callee `inc_mul(x: usize, k: usize) -> usize` computing
 `unchecked_mul(x, k)` for the multi-frame call canary. -/
@@ -545,9 +556,100 @@ theorem blockCfg_while_and_handleFree_api_compat :
 
 /-! ## Pillar 4: `Anneal.Generic` Positive & All 6 Negative Guard Refutations -/
 
-/-- Direct test of `FuelCut`: `WpWithinFuel.step_subWithOverflow_assert` across
-`u8` (`sz = 1`) and `u128` (`sz = 16`), `UniformWpWithinFuel.insert_checked_block`,
-`TerminatesWithinFuel.trace_safe`, and `StepWithinFuel.loop_nat` +
+/-- Control points of a minimal 2-step checked-subtraction guard block
+(`subWithOverflow` + `assert(!ovf)`) followed by a single finishing step. -/
+private inductive SubGuardSt where
+  | start
+  | mid (sv : ScalarInt) (ovf : Bool)
+  | ok (n : Nat)
+
+/-- Step relation of the guard block at byte width `sz` for `a - b`: the
+`.start` transition is driven *by the trusted* `evalScalarBinOp .subWithOverflow`
+result, `assert` aborts with `.done false` on overflow, and `.ok n` finishes
+with `.done true`. -/
+private inductive SubGuardStep (sz a b : Nat) :
+    SubGuardSt → StepResult SubGuardSt Bool Unit → Prop where
+  | arith {sv : ScalarInt} {ovfBit : Nat}
+      (h : evalScalarBinOp .subWithOverflow ⟨a, sz⟩ ⟨b, sz⟩ [] emptyMemory false =
+        .ok (.aggregate 0 [.scalar sv, .scalar ⟨ovfBit, 1⟩]) [] emptyMemory) :
+      SubGuardStep sz a b .start (.step (.mid sv (!Nat.beq ovfBit 0)))
+  | assertOk {sv : ScalarInt} :
+      SubGuardStep sz a b (.mid sv false) (.step (.ok sv.bits))
+  | assertAbort {sv : ScalarInt} :
+      SubGuardStep sz a b (.mid sv true) (.done false)
+  | finish {n : Nat} :
+      SubGuardStep sz a b (.ok n) (.done true)
+
+/-- `WpWithinFuel.step_subWithOverflow_assert` on the guard block: for every
+nonzero width and in-range minuend, the block terminates with
+`out = Nat.ble b a` (normal `true` iff no underflow, abort `false` otherwise). -/
+private theorem subGuard_wp (sz a b : Nat) (hsz : 0 < sz)
+    (ha : a < scalarModulus sz) :
+    WpWithinFuel (SubGuardStep sz a b) (fun s => ∃ n, s = .ok n)
+      (fun out => out = Nat.ble b a) .start :=
+  WpWithinFuel.step_subWithOverflow_assert (step := SubGuardStep sz a b)
+    (stop := fun s => ∃ n, s = .ok n) (post := fun out => out = Nat.ble b a)
+    [] emptyMemory (fun sv ovf => SubGuardSt.mid sv ovf) (fun n => SubGuardSt.ok n)
+    false hsz ha
+    (fun sv ovfBit hEval =>
+      ⟨⟨_, .arith hEval⟩, fun r hr => by
+        cases hr with
+        | arith h' =>
+          rw [hEval] at h'
+          injection h' with hValEq _ _
+          injection hValEq with _ hListEq
+          injection hListEq with hSvEq hTailEq
+          injection hTailEq with hFlagEq _
+          injection hSvEq with hSv
+          injection hFlagEq with hFlagSc
+          injection hFlagSc with hOvf _
+          subst hSv hOvf
+          rfl⟩)
+    (fun sv ovf => by
+      cases ovf with
+      | false =>
+        exact ⟨⟨_, .assertOk⟩, fun r hr => by cases hr; exact rfl⟩
+      | true =>
+        exact ⟨⟨_, .assertAbort⟩, fun r hr => by cases hr; exact rfl⟩)
+    (fun _ => ⟨0, a - b, rfl⟩)
+    (fun hLt => ((nat_ble_false_iff b a).mpr hLt).symm)
+
+/-- Guard-block insertion (`UniformWpWithinFuel.insert_checked_block`): the
+checked block `{start} → {ok _}` composed with the downstream finishing step
+`{ok _} → ⊥` yields a total specification `{start} → ⊥` whose post reports
+exactly whether `b ≤ a`. -/
+private theorem subGuard_total (sz a b : Nat) (hsz : 0 < sz)
+    (ha : a < scalarModulus sz) :
+    UniformWpWithinFuel (SubGuardStep sz a b) (fun s => s = .start)
+      (fun _ => False) (fun out => out = Nat.ble b a ∨ out = true) := by
+  have ⟨f, hf⟩ := subGuard_wp sz a b hsz ha
+  have hGuard :
+      UniformWpWithinFuel (SubGuardStep sz a b) (fun s => s = .start)
+        (fun s => ∃ n, s = .ok n) (fun out => out = Nat.ble b a ∨ out = true) :=
+    ⟨f, fun s hs => by
+      subst hs
+      exact WpUntilFuel.mono (fun _ h => h) (fun _ h => .inl h) hf⟩
+  have hDown :
+      UniformWpWithinFuel (SubGuardStep sz a b) (fun s => ∃ n, s = .ok n)
+        (fun _ => False) (fun out => out = Nat.ble b a ∨ out = true) :=
+    ⟨1, fun s ⟨n, hn⟩ => by
+      subst hn
+      refine .inr ⟨⟨_, .finish⟩, fun r hr => ?_⟩
+      cases hr
+      exact .inr rfl⟩
+  exact UniformWpWithinFuel.insert_checked_block hGuard hDown
+
+/-- Deterministic countdown evaluator for `StepWithinFuel` tests. -/
+private def evalDec : Nat → StepResult Nat Nat Unit := fun k =>
+  match k with
+  | 0 => .done 0
+  | m + 1 => .step m
+
+/-- Direct test of `FuelCut`: `WpWithinFuel.step_subWithOverflow_assert` on
+`u8` (`sz = 1`) and `u128` (`sz = 16`) guard blocks (both the non-underflow
+`true` and the underflow-abort `false` outcome),
+`UniformWpWithinFuel.insert_checked_block`, `TerminatesWithinFuel.trace_safe`
+on the `ZcScanStep` loop, and `StepWithinFuel.loop_nat` +
 `stepWithinFuel_false_iff_exists_execStepOutcome`. -/
 theorem generic_fuelCut_combinators_check (a b : Nat) (ha : a < scalarModulus 16) :
     (b ≤ a →
@@ -558,25 +660,46 @@ theorem generic_fuelCut_combinators_check (a b : Nat) (ha : a < scalarModulus 16
         wrapped.sizeBytes = 16 ∧
         evalScalarBinOp .subWithOverflow ⟨a, 16⟩ ⟨b, 16⟩ [] emptyMemory false =
           .ok (.aggregate 0 [.scalar wrapped, .scalar ⟨1, 1⟩]) [] emptyMemory) ∧
-    (∀ n, StepWithinFuel (fun k : Nat =>
-        match k with
-        | 0 => (StepResult.done (0 : Nat) : StepResult Nat Nat Unit)
-        | m + 1 => (StepResult.step m : StepResult Nat Nat Unit))
-        (fun _ => False) (fun out => out = 0) n) := by
-  refine ⟨fun hLe => evalScalarBinOp_subWithOverflow_unsigned_ok (by decide : 0 < 16) hLe ha [] emptyMemory,
-          fun hLt => evalScalarBinOp_subWithOverflow_unsigned_underflow (by decide : 0 < 16) hLt [] emptyMemory,
-          fun n => ?_⟩
-  let evalDec : Nat → StepResult Nat Nat Unit := fun k =>
-    match k with
-    | 0 => .done 0
-    | m + 1 => .step m
-  exact StepWithinFuel.loop_nat (eval := evalDec)
-    (inv := fun k s => s = k) (exitInv := fun _ => False) (post := fun out => out = 0)
-    (fun s hs => by rw [hs]; exact StepWithinFuel.det_done rfl rfl)
-    (fun k s hs => by
-      rw [hs]
-      exact StepWithinFuel.det_step rfl ⟨0, Or.inl rfl⟩)
-    n n rfl
+    WpWithinFuel (SubGuardStep 16 a b) (fun s => ∃ n, s = .ok n)
+      (fun out => out = Nat.ble b a) .start ∧
+    WpWithinFuel (SubGuardStep 1 200 7) (fun s => ∃ n, s = .ok n)
+      (fun out => out = true) .start ∧
+    WpWithinFuel (SubGuardStep 1 7 200) (fun s => ∃ n, s = .ok n)
+      (fun out => out = false) .start ∧
+    UniformWpWithinFuel (SubGuardStep 16 a b) (fun s => s = .start)
+      (fun _ => False) (fun out => out = Nat.ble b a ∨ out = true) ∧
+    (∀ (oc : Bool) (n : Nat) (s : ZcScanState),
+      n < scalarModulus 8 →
+      RelStepStar (ZcScanStep oc) ⟨.loopHead, n, entryMemWithCallerV2026 demoCallerMem⟩ s →
+      (∃ r, ZcScanStep oc s r) ∧
+        (∀ r, ZcScanStep oc s r → ∀ k, r ≠ .fault k) ∧
+        (∀ out, ZcScanStep oc s (.done out) → zcPost out)) ∧
+    (∀ n, StepWithinFuel evalDec (fun _ => False) (fun out => out = 0) n) ∧
+    (∀ n, ∃ fuel, execStepOutcome evalDec (fun out => out = 0) (fun _ => False) fuel n) := by
+  have hLoop : ∀ n, StepWithinFuel evalDec (fun _ => False) (fun out => out = 0) n :=
+    fun n =>
+      StepWithinFuel.loop_nat (eval := evalDec)
+        (inv := fun k s => s = k) (exitInv := fun _ => False) (post := fun out => out = 0)
+        (fun s hs => by rw [hs]; exact StepWithinFuel.det_done rfl rfl)
+        (fun k s hs => by
+          rw [hs]
+          exact StepWithinFuel.det_step rfl ⟨0, Or.inl rfl⟩)
+        n n rfl
+  exact ⟨fun hLe =>
+           evalScalarBinOp_subWithOverflow_unsigned_ok (by decide : 0 < 16) hLe ha
+             [] emptyMemory,
+         fun hLt =>
+           evalScalarBinOp_subWithOverflow_unsigned_underflow (by decide : 0 < 16) hLt
+             [] emptyMemory,
+         subGuard_wp 16 a b (by decide) ha,
+         subGuard_wp 1 200 7 (by decide) (by decide),
+         subGuard_wp 1 7 200 (by decide) (by decide),
+         subGuard_total 16 a b (by decide) ha,
+         fun oc n s hn hReach =>
+           ((canary_zerocopy_try_from_bytes_overflow_insertion_invariance oc).2 n hn).trace_safe
+             hReach,
+         hLoop,
+         fun n => (stepWithinFuel_false_iff_exists_execStepOutcome evalDec _ n).mp (hLoop n)⟩
 
 /-- Exercises `MemFrameExtV2026` typed store/load, `writeV2026Uninit`,
 `clearPaddingByMask`, `antitone_keep`, and `TraitCallFrameV2026`
@@ -623,41 +746,76 @@ theorem generic_memFrameExt_and_traitCallFrame_positive_suite
   · let ⟨m₂, hM, hExt, h13, _, _⟩ := h3.2.2
     exact ⟨m₂, hM, hExt, h13⟩
 
-/-- All 6 negative guard-refutation canaries bundled and re-checked. -/
+/-- Fresh callee allocation remapping in `mergeTraitCallMem`: a callee
+allocation with colliding id `3` is relocated to the fresh caller id `14`, the
+returned pointer is rewritten accordingly, and the merged memory is a
+`MemFrameExtV2026 keepAll` extension of the entry memory. -/
+theorem generic_fresh_callee_alloc_remap_check :
+    let m₀ := entryMemWithCallerV2026 demoCallerMem
+    let spans := descListSpans [.mutParamRef 16 8 ptrMutH]
+    let callCm := projectTraitCallMem m₀ spans
+    ∃ m₂ cm₂,
+      mergeTraitCallMem m₀ spans callCm ⟨callCm.allocs ++ [calleeFreshAlloc]⟩
+          (.ptr ⟨3, 0⟩ 4) = some (m₂, cm₂, .ptr ⟨14, 0⟩ 4) ∧
+        findV2026Alloc 3 m₂.allocs = none ∧
+        findV2026Alloc 14 m₂.allocs = some { calleeFreshAlloc with allocId := 14 } ∧
+        MemFrameExtV2026 keepAll m₀ m₂ := by
+  intro m₀ spans callCm
+  have ⟨_, ⟨cm₂, hM⟩, h14, h3, hExt⟩ := canary_fresh_callee_alloc_remapped
+  exact ⟨_, cm₂, hM, h3, h14, hExt⟩
+
+/-- All 6 negative guard-refutation canaries bundled and re-checked, each
+paired with its accepting contrast witness (so every rejection is pinned to
+the guarded feature rather than to an unrelated failure). -/
 theorem generic_all_six_negative_guard_refutations :
     (let dsBad : List OpenCallArgDesc :=
        [.mutParamRef 16 8 ⟨12, 8⟩, .closedSliceRef false 1 1 ⟨12, 16⟩ 4]
-     openTraitSpansCompatible (descListSpans dsBad) = false) ∧
+     let dsAdj : List OpenCallArgDesc :=
+       [.mutParamRef 16 8 ⟨12, 8⟩, .closedSliceRef false 1 1 ⟨12, 24⟩ 4]
+     openTraitSpansCompatible (descListSpans dsBad) = false ∧
+       openTraitSpansCompatible (descListSpans dsAdj) = true) ∧
     (let dsWrRo : List OpenCallArgDesc :=
        [.sharedParamRef 16 8 true ⟨10, 0⟩, .closedSliceRef false 1 1 ⟨10, 8⟩ 4]
-     openTraitSpansHasWrRoOverlap (descListSpans dsWrRo) = true) ∧
+     let dsRoRo : List OpenCallArgDesc :=
+       [.sharedParamRef 16 8 false ⟨10, 0⟩, .closedSliceRef false 1 1 ⟨10, 8⟩ 4]
+     openTraitSpansHasWrRoOverlap (descListSpans dsWrRo) = true ∧
+       openTraitSpansHasWrRoOverlap (descListSpans dsRoRo) = false) ∧
     (let m₀ := entryMemWithCallerV2026 demoCallerMem
      let dsRo : List OpenCallArgDesc := [.sharedParamRef 16 8 false ptrParamP]
      let spans := descListSpans dsRo
      let callCm := projectTraitCallMem m₀ spans
      let cmBad := updateCallerAllocWindow callCm 10 0 [.init 0xFF none]
-     mergeTraitCallMem m₀ spans callCm cmBad .unit = none) ∧
+     let cmSame := updateCallerAllocWindow callCm 10 0 [.init 0xAA none]
+     mergeTraitCallMem m₀ spans callCm cmBad .unit = none ∧
+       mergeTraitCallMem m₀ spans callCm cmSame .unit = some (m₀, cmSame, .unit)) ∧
     (let m₀ := entryMemWithCallerV2026 demoCallerMem
      let dsMut : List OpenCallArgDesc := [.mutParamRef 16 8 ptrMutH]
      let spans := descListSpans dsMut
      let callCm := projectTraitCallMem m₀ spans
      let cmOut := updateCallerAllocWindow callCm 12 0 [.init 0x99 none]
-     mergeTraitCallMem m₀ spans callCm cmOut .unit = none) ∧
+     let cmIn := updateCallerAllocWindow callCm 12 8 [.init 0x99 none]
+     mergeTraitCallMem m₀ spans callCm cmOut .unit = none ∧
+       ∃ m₂, mergeTraitCallMem m₀ spans callCm cmIn .unit = some (m₂, cmIn, .unit)) ∧
     (let m₀ := entryMemWithCallerV2026 demoCallerMem
      (∃ mWrite,
        writeV2026Bytes m₀ ⟨12, 0⟩ 1 [.init 0x77 none] = some mWrite ∧
-         ¬ MemFrameExtV2026 keepAll m₀ mWrite) ∧
+         ¬ MemFrameExtV2026 keepAll m₀ mWrite ∧
+         MemFrameExtV2026 (keepExcept 12) m₀ mWrite) ∧
      (∃ mDead,
        deallocateV2026Stack m₀ ⟨12, 0⟩ = some mDead ∧
-         ¬ MemFrameExtV2026 keepAll m₀ mDead)) ∧
+         ¬ MemFrameExtV2026 keepAll m₀ mDead ∧
+         MemFrameExtV2026 (keepExcept 12) m₀ mDead)) ∧
     ((∃ wrapped : ScalarInt,
        wrapped.sizeBytes = 8 ∧
        evalScalarBinOp .subWithOverflow ⟨0, 8⟩ ⟨1, 8⟩ [] emptyMemory false =
          .ok (.aggregate 0 [.scalar wrapped, .scalar ⟨1, 1⟩]) [] emptyMemory) ∧
-     ∀ sv : ScalarInt,
+     ∀ (sv : ScalarInt) (ovfBit : Nat),
+       evalScalarBinOp .subWithOverflow ⟨0, 8⟩ ⟨1, 8⟩ [] emptyMemory false =
+           .ok (.aggregate 0 [.scalar sv, .scalar ⟨ovfBit, 1⟩]) [] emptyMemory →
        ¬ TerminatesWithinFuel (ZcScanStep true)
            (fun out => ∃ v cm, out = .returned v cm)
-           ⟨.afterSub sv true, 0, entryMemWithCallerV2026 demoCallerMem⟩) :=
+           ⟨.afterSub sv (!Nat.beq ovfBit 0), 0,
+             entryMemWithCallerV2026 demoCallerMem⟩) :=
   ⟨neg_aliasing_mut_and_slice_rejected,
    neg_shared_unsafeCell_and_ro_overlap_flagged,
    neg_mutating_readonly_span_rejected_by_merge,
@@ -669,6 +827,7 @@ theorem generic_all_six_negative_guard_refutations :
 
 #print axioms symExec_parity34_single_rfl_under_5000hb
 #print axioms symExec_parity34_forall_b_under_5000hb
+#print axioms symExec_parity34_not_returned_at_33_under_5000hb
 #print axioms symExec_multiFrame_call_forall_under_5000hb
 #print axioms symExec_multiFrame_call_sound
 #print axioms scalar_u128_wrapping_sub_under_5000hb
@@ -676,14 +835,17 @@ theorem generic_all_six_negative_guard_refutations :
 #print axioms scalar_symbolic_i64_i128_signed_arith_under_5000hb
 #print axioms scalar_u8_shift_by_signed_i32_literal_4_under_5000hb
 #print axioms blockCfg_public_api_compat
+#print axioms blockCfg_while_and_handleFree_api_compat
 #print axioms generic_fuelCut_combinators_check
 #print axioms generic_memFrameExt_and_traitCallFrame_positive_suite
+#print axioms generic_fresh_callee_alloc_remap_check
 #print axioms generic_all_six_negative_guard_refutations
 #print axioms canary_unary_shared_ref_frame_lifecycle
 #print axioms canary_five_arg_and_aliasing_shared_signatures
 #print axioms canary_mut_hasher_and_slice_window_splice
 #print axioms canary_global_alloc_bridge_frame_read
 #print axioms canary_zerocopy_try_from_bytes_overflow_insertion_invariance
+#print axioms canary_fresh_callee_alloc_remapped
 
 open Lean Elab Command in
 /-- Fails unless every constant in `names` depends only on `allowed` axioms. -/
@@ -760,6 +922,7 @@ run_cmd auditAxioms #[``symRunChunks_sound, ``symExploreChunks_sound] choiceFree
 def suiteTheorems : Array Lean.Name :=
   #[``symExec_parity34_single_rfl_under_5000hb,
     ``symExec_parity34_forall_b_under_5000hb,
+    ``symExec_parity34_not_returned_at_33_under_5000hb,
     ``symExec_multiFrame_call_forall_under_5000hb,
     ``symExec_multiFrame_call_sound,
     ``scalar_u128_wrapping_sub_under_5000hb,
@@ -770,6 +933,7 @@ def suiteTheorems : Array Lean.Name :=
     ``blockCfg_while_and_handleFree_api_compat,
     ``generic_fuelCut_combinators_check,
     ``generic_memFrameExt_and_traitCallFrame_positive_suite,
+    ``generic_fresh_callee_alloc_remap_check,
     ``generic_all_six_negative_guard_refutations]
 
 run_cmd auditAxioms suiteTheorems propextOnly

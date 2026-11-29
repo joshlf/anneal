@@ -52,6 +52,10 @@ Positive and negative kernel-checked canaries (complete proofs, trust base
      post-call validity of both `&mut H` and `&[u8]`.
    - Global-allocation bridge from `CapturedAllocation` / `Memory.globals` via
      `lookupGlobalAlloc` and `globalAllocSliceToAbstractBytes`.
+   - Fresh callee allocation remapping: a callee allocation whose id collides
+     with the caller namespace is relocated to `m₀.nextAllocId`, the returned
+     pointer is rewritten, and the merge is a `MemFrameExtV2026 keepAll`
+     extension (`canary_fresh_callee_alloc_remapped`).
 2. **Synthetic Loop & Overflow-Check Insertion Canary (`ZcScanStep`):**
    - Defines a hand-written synthetic 8-constructor state machine
      (`ZcScanPc`, `ZcScanState`, `ZcScanOut`, `ZcScanStep`) with a read-only
@@ -60,7 +64,8 @@ Positive and negative kernel-checked canaries (complete proofs, trust base
      `UniformWpWithinFuel` / `TerminatesWithinFuel` loop specifications whether
      V2026 `evalScalarBinOp .subWithOverflow` + `assert(!ovf)` guard steps are
      absent or inserted.
-3. **All 6 Negative Guard-Refutation Canaries:**
+3. **All 6 Negative Guard-Refutation Canaries** (each paired with an
+   accepting contrast witness differing only in the guarded feature):
    - `neg_aliasing_mut_and_slice_rejected`
    - `neg_shared_unsafeCell_and_ro_overlap_flagged`
    - `neg_mutating_readonly_span_rejected_by_merge`
@@ -602,59 +607,133 @@ theorem canary_zerocopy_try_from_bytes_overflow_insertion_invariance
   exact (terminatesWithinFuel_iff _ _ _).mpr
     ⟨fTotal, hfTotal _ ⟨rfl, rfl, hnLt, rfl⟩⟩
 
-/-! ## 4. Negative Non-Vacuity Canaries (All 6 Guard Refutations) -/
+/-! ## 4. Fresh Callee Allocation Remapping Canary -/
+
+/-- Fresh callee-side allocation whose id `3` collides with the caller's
+low allocation-id namespace (`3 < m₀.nextAllocId = 14`). -/
+def calleeFreshAlloc : V2026ByteAlloc :=
+  { allocId := 3
+  , alignBytes := 8
+  , mutability := .mut
+  , bytes := sampleInitBytes 4 0x42
+  , live := true }
+
+/-- Positive Canary 5: a `[&mut H]` callee that leaves `H` untouched but
+returns a pointer into a *fresh* callee allocation whose id `3` lies below the
+caller's `nextAllocId`. `mergeTraitCallMem` remaps the allocation to the fresh
+caller id `14 = m₀.nextAllocId`, rewrites the returned pointer to `⟨14, 0⟩`,
+leaves no allocation at the colliding id `3`, and appends it as a fresh
+`MemFrameExtV2026 keepAll` extension of the caller memory. -/
+theorem canary_fresh_callee_alloc_remapped :
+    let m₀ := entryMemWithCallerV2026 demoCallerMem
+    let dsMut : List OpenCallArgDesc := [.mutParamRef 16 8 ptrMutH]
+    let spans := descListSpans dsMut
+    let callCm := projectTraitCallMem m₀ spans
+    let cm' : V2026CallerMem := ⟨callCm.allocs ++ [calleeFreshAlloc]⟩
+    let m₂ : V2026ByteMem :=
+      { nextAllocId := m₀.nextAllocId + 1
+        allocs := m₀.allocs ++ [{ calleeFreshAlloc with allocId := 14 }] }
+    m₀.nextAllocId = 14 ∧
+      (∃ cm₂,
+        mergeTraitCallMem m₀ spans callCm cm' (.ptr ⟨3, 0⟩ 4) =
+          some (m₂, cm₂, .ptr ⟨14, 0⟩ 4)) ∧
+      findV2026Alloc 14 m₂.allocs = some { calleeFreshAlloc with allocId := 14 } ∧
+      findV2026Alloc 3 m₂.allocs = none ∧
+      MemFrameExtV2026 keepAll m₀ m₂ := by
+  intro m₀ dsMut spans callCm cm' m₂
+  have hCan₀ : CanonicalMemV2026 m₀ :=
+    canonicalMemV2026_entryMemWithCallerV2026 demoCallerMem_valid
+  have ⟨hExt, hFind⟩ :=
+    append_fresh_alloc_memFrameExt keepAll (alignBytes := 8)
+      (mutability := .mut) (bs := sampleInitBytes 4 0x42) hCan₀
+      ((nat_blt_iff _ _).mp rfl) (by decide) (by decide)
+  exact ⟨rfl, ⟨_, rfl⟩, hFind, rfl, hExt⟩
+
+/-! ## 5. Negative Non-Vacuity Canaries (All 6 Guard Refutations) -/
 
 /-- Negative Canary 1: Passing `[&mut H, &[u8]]` with overlapping non-empty byte
 ranges on the same allocation `12` (`[8, 24)` vs. `[16, 20)`) is rejected by
-`openTraitSpansCompatible`. -/
+`openTraitSpansCompatible`, while the adjacent disjoint slice `[24, 28)` on the
+same allocation is accepted (the rejection is caused by the overlap alone). -/
 theorem neg_aliasing_mut_and_slice_rejected :
     let dsBad : List OpenCallArgDesc :=
       [ .mutParamRef 16 8 ⟨12, 8⟩
       , .closedSliceRef false 1 1 ⟨12, 16⟩ 4 ]
-    openTraitSpansCompatible (descListSpans dsBad) = false := rfl
+    let dsAdj : List OpenCallArgDesc :=
+      [ .mutParamRef 16 8 ⟨12, 8⟩
+      , .closedSliceRef false 1 1 ⟨12, 24⟩ 4 ]
+    openTraitSpansCompatible (descListSpans dsBad) = false ∧
+      openTraitSpansCompatible (descListSpans dsAdj) = true := by
+  intro dsBad dsAdj
+  exact ⟨rfl, rfl⟩
 
 /-- Negative Canary 2: Overlapping a shared interior-mutable `&CellP`
 (`hasUnsafeCell = true`) with a read-only `&[u8]` on the same allocation sets
-`openTraitSpansHasWrRoOverlap = true`. -/
+`openTraitSpansHasWrRoOverlap = true`, while the identical layout with a plain
+`&P` (`hasUnsafeCell = false`) is not flagged. -/
 theorem neg_shared_unsafeCell_and_ro_overlap_flagged :
     let dsWrRo : List OpenCallArgDesc :=
       [ .sharedParamRef 16 8 true ⟨10, 0⟩
       , .closedSliceRef false 1 1 ⟨10, 8⟩ 4 ]
-    openTraitSpansHasWrRoOverlap (descListSpans dsWrRo) = true := rfl
+    let dsRoRo : List OpenCallArgDesc :=
+      [ .sharedParamRef 16 8 false ⟨10, 0⟩
+      , .closedSliceRef false 1 1 ⟨10, 8⟩ 4 ]
+    openTraitSpansHasWrRoOverlap (descListSpans dsWrRo) = true ∧
+      openTraitSpansHasWrRoOverlap (descListSpans dsRoRo) = false := by
+  intro dsWrRo dsRoRo
+  exact ⟨rfl, rfl⟩
 
 /-- Negative Canary 3: Mutating a byte inside a read-only `&P`
 (`hasUnsafeCell = false`) span in `cm'` causes `mergeTraitCallMem` to reject
-the post-state with `none`. -/
+the post-state with `none`, while re-writing the identical byte `0xAA` at the
+same position is accepted as the identity merge. -/
 theorem neg_mutating_readonly_span_rejected_by_merge :
     let m₀ := entryMemWithCallerV2026 demoCallerMem
     let dsRo : List OpenCallArgDesc := [.sharedParamRef 16 8 false ptrParamP]
     let spans := descListSpans dsRo
     let callCm := projectTraitCallMem m₀ spans
     let cmBad := updateCallerAllocWindow callCm 10 0 [.init 0xFF none]
-    mergeTraitCallMem m₀ spans callCm cmBad .unit = none := rfl
+    let cmSame := updateCallerAllocWindow callCm 10 0 [.init 0xAA none]
+    mergeTraitCallMem m₀ spans callCm cmBad .unit = none ∧
+      mergeTraitCallMem m₀ spans callCm cmSame .unit =
+        some (m₀, cmSame, .unit) := by
+  intro m₀ dsRo spans callCm cmBad cmSame
+  exact ⟨rfl, rfl⟩
 
 /-- Negative Canary 4: Mutating a byte of `aidH = 12` *outside* the `[8, 24)`
 window of `&mut H` (at offset `0`) causes `mergeTraitCallMem` to reject the
-post-state with `none`. -/
+post-state with `none`, while the identical byte write at offset `8` (inside
+the window) is accepted. -/
 theorem neg_mutating_outside_mut_window_rejected_by_merge :
     let m₀ := entryMemWithCallerV2026 demoCallerMem
     let dsMut : List OpenCallArgDesc := [.mutParamRef 16 8 ptrMutH]
     let spans := descListSpans dsMut
     let callCm := projectTraitCallMem m₀ spans
     let cmOutOfWindow := updateCallerAllocWindow callCm 12 0 [.init 0x99 none]
-    mergeTraitCallMem m₀ spans callCm cmOutOfWindow .unit = none := rfl
+    let cmInWindow := updateCallerAllocWindow callCm 12 8 [.init 0x99 none]
+    mergeTraitCallMem m₀ spans callCm cmOutOfWindow .unit = none ∧
+      ∃ m₂, mergeTraitCallMem m₀ spans callCm cmInWindow .unit =
+        some (m₂, cmInWindow, .unit) := by
+  intro m₀ dsMut spans callCm cmOutOfWindow cmInWindow
+  exact ⟨rfl, _, rfl⟩
 
-/-- Negative Canary 5: Mutating or deallocating an allocation kept by `keepAll`
-refutes `MemFrameExtV2026 keepAll`. -/
+/-- Negative Canary 5: Mutating or deallocating allocation `12` refutes
+`MemFrameExtV2026 keepAll`, while the very same post-states satisfy
+`MemFrameExtV2026 (keepExcept 12)` (the refutation is caused exactly by
+keeping `12`). -/
 theorem neg_memFrameExt_refuted_on_kept_mutation_or_dealloc :
     let m₀ := entryMemWithCallerV2026 demoCallerMem
     (∃ mWrite,
       writeV2026Bytes m₀ ⟨12, 0⟩ 1 [.init 0x77 none] = some mWrite ∧
-        ¬ MemFrameExtV2026 keepAll m₀ mWrite) ∧
+        ¬ MemFrameExtV2026 keepAll m₀ mWrite ∧
+        MemFrameExtV2026 (keepExcept 12) m₀ mWrite) ∧
     (∃ mDead,
       deallocateV2026Stack m₀ ⟨12, 0⟩ = some mDead ∧
-        ¬ MemFrameExtV2026 keepAll m₀ mDead) := by
+        ¬ MemFrameExtV2026 keepAll m₀ mDead ∧
+        MemFrameExtV2026 (keepExcept 12) m₀ mDead) := by
   intro m₀
+  have hCan₀ : CanonicalMemV2026 m₀ :=
+    canonicalMemV2026_entryMemWithCallerV2026 demoCallerMem_valid
   let mWrite : V2026ByteMem :=
     { m₀ with
       allocs :=
@@ -668,7 +747,14 @@ theorem neg_memFrameExt_refuted_on_kept_mutation_or_dealloc :
       allocs :=
         replaceV2026Alloc { callerHasherAlloc with live := false }
           m₀.allocs }
-  refine ⟨⟨mWrite, rfl, fun hExt => ?_⟩, ⟨mDead, rfl, fun hExt => ?_⟩⟩
+  have hWrite : writeV2026Bytes m₀ ⟨12, 0⟩ 1 [.init 0x77 none] = some mWrite :=
+    rfl
+  have hDead : deallocateV2026Stack m₀ ⟨12, 0⟩ = some mDead := rfl
+  have hUnkept : keepExcept 12 12 = false := rfl
+  refine ⟨⟨mWrite, hWrite, fun hExt => ?_,
+           writeV2026Bytes_unkept_memFrameExt hCan₀ hUnkept hWrite⟩,
+          ⟨mDead, hDead, fun hExt => ?_,
+           deallocateV2026Stack_unkept_memFrameExt hCan₀ hUnkept hDead⟩⟩
   · have hEq := hExt.findAlloc_eq rfl
       (rfl : findV2026Alloc 12 m₀.allocs = some callerHasherAlloc)
     have hFindW :
@@ -695,22 +781,36 @@ theorem neg_memFrameExt_refuted_on_kept_mutation_or_dealloc :
       congrArg V2026ByteAlloc.live hAllocEq.symm
     nomatch hLiveEq
 
-/-- Negative Canary 6: When `rem = 0`, an underflowing checked subtraction step
-sets `overflow = 1` (`evalScalarBinOp .subWithOverflow ⟨0, 8⟩ ⟨1, 8⟩`) and
-refutes `TerminatesWithinFuel` against any postcondition forbidding `.aborted`.
--/
+/-- Negative Canary 6: When `rem = 0`, the underflowing checked subtraction
+`evalScalarBinOp .subWithOverflow ⟨0, 8⟩ ⟨1, 8⟩` sets `overflow = 1`, and the
+`ZcScanStep true` state whose overflow flag is *derived from that evaluation*
+(exactly as `checked_sub` computes it, `!Nat.beq ovfBit 0`) refutes
+`TerminatesWithinFuel` against any postcondition forbidding `.aborted`. -/
 theorem neg_subWithOverflow_underflow_refutes_non_abort_post :
     (∃ wrapped : ScalarInt,
       wrapped.sizeBytes = 8 ∧
       evalScalarBinOp .subWithOverflow ⟨0, 8⟩ ⟨1, 8⟩ [] emptyMemory false =
         .ok (.aggregate 0 [.scalar wrapped, .scalar ⟨1, 1⟩]) [] emptyMemory) ∧
-    ∀ sv : ScalarInt,
+    ∀ (sv : ScalarInt) (ovfBit : Nat),
+      evalScalarBinOp .subWithOverflow ⟨0, 8⟩ ⟨1, 8⟩ [] emptyMemory false =
+          .ok (.aggregate 0 [.scalar sv, .scalar ⟨ovfBit, 1⟩]) [] emptyMemory →
       ¬ TerminatesWithinFuel (ZcScanStep true)
           (fun out => ∃ v cm, out = .returned v cm)
-          ⟨.afterSub sv true, 0, entryMemWithCallerV2026 demoCallerMem⟩ := by
-  refine ⟨evalScalarBinOp_subWithOverflow_unsigned_underflow
-            (by decide : 0 < 8) (by decide : 0 < 1) [] emptyMemory,
-          fun sv ⟨fuel, hFuel⟩ => ?_⟩
+          ⟨.afterSub sv (!Nat.beq ovfBit 0), 0,
+            entryMemWithCallerV2026 demoCallerMem⟩ := by
+  have hUnder :=
+    evalScalarBinOp_subWithOverflow_unsigned_underflow
+      (by decide : 0 < 8) (by decide : 0 < 1) [] emptyMemory
+  refine ⟨hUnder, fun sv ovfBit hEval ⟨fuel, hFuel⟩ => ?_⟩
+  have ⟨_, _, hW⟩ := hUnder
+  rw [hW] at hEval
+  injection hEval with hValEq _ _
+  injection hValEq with _ hListEq
+  injection hListEq with _ hTailEq
+  injection hTailEq with hFlagEq _
+  injection hFlagEq with hFlagSc
+  injection hFlagSc with hOvf _
+  subst hOvf
   cases fuel with
   | zero => nomatch hFuel
   | succ _ =>
