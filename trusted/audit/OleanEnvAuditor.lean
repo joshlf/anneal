@@ -208,10 +208,10 @@ variation-selector / tag code points. -/
 def isForbiddenNameChar (c : Char) : Bool :=
   let v := c.val
   v < 0x20 || v == 0x7f || (0x80 ≤ v && v ≤ 0xa0) || v == 0xad || v == 0x34f || v == 0x61c ||
-  v == 0x115f || v == 0x1160 || v == 0x17b4 || v == 0x17b5 || v == 0x180e ||
+  v == 0x115f || v == 0x1160 || v == 0x1680 || v == 0x17b4 || v == 0x17b5 || v == 0x180e ||
   (0x2000 ≤ v && v ≤ 0x200f) || (0x2028 ≤ v && v ≤ 0x202f) || (0x205f ≤ v && v ≤ 0x206f) ||
   v == 0x3000 || v == 0x3164 || (0xfe00 ≤ v && v ≤ 0xfe0f) || v == 0xfeff || v == 0xffa0 ||
-  (0xfff0 ≤ v && v ≤ 0xfffb) || (0xe0000 ≤ v && v ≤ 0xe0fff) ||
+  (0xfff0 ≤ v && v ≤ 0xfffb) || (0xe0000 ≤ v && v ≤ 0xe0fff) || c.isWhitespace ||
   c == '.' || c == '/' || c == '\\' || c == '«' || c == '»' || c == '✝' || c == ' '
 
 /-- Lean-internal name components that a module, option, or user-written
@@ -263,8 +263,6 @@ def parseCanonicalName? (tier : NameTier) (s : String) : Option Name :=
   else
     let n := (s.splitOn ".").foldl (fun acc seg => Name.str acc seg) Name.anonymous
     if nameComponentsWellFormed tier n then some n else none
-
-def toNames (xs : Array String) : Array Name := xs.map String.toName
 
 def validModuleName (n : Name) : Bool :=
   nameComponentsWellFormed .module n
@@ -756,9 +754,10 @@ public structure BinModuleMeta where
   irExportedAxioms : Array (Bool × Std.HashMap Name (Array Name)) := #[]
   rawExportAttrDecls : Array (Name × Name) := #[]
   deferredViolations : Array Violation := #[]
-  /-- Raw binary `metaExt` tags (declaration names) across every `.olean*` part.
-  -/
+  /-- Raw binary `metaExt` tags across every `.olean*`/`.ir*` part. -/
   metaTaggedNames : Array Name := #[]
+  /-- Non-empty extension keys `(extName, count)` across all artifact parts. -/
+  nonEmptyExtKeys : Array (Name × Nat) := #[]
 
 /-- Total O(N) reachable object walk over one compacted region (`leanprover/lean4#16737`, V-U3, V-M2).
 Validates every reachable object (including `ModuleData.entries`): `m_rc == 0`, strict tag set
@@ -1770,9 +1769,9 @@ def binValidateConstantInfo (visParts : Array OleanLayer) (ciPtr : Nat)
 def binValidateModuleDataPart (modName : Name) (visParts : Array OleanLayer) (cur : OleanLayer)
     (allowCanonicalQuot : Bool) :
     BinM (Array Name × Array Name × Bool × Std.HashMap Name (Array Name) × Array (Name × Name) ×
-      Array Violation × Array Name) := do
+      Array Violation × Array Name × Array (Name × Nat)) := do
   if cur.isEmptyDelta then
-    return (#[], #[], false, {}, #[], #[], #[])
+    return (#[], #[], false, {}, #[], #[], #[], #[])
   let mut deferred : Array Violation := #[]
   let (rb, _, ro) ← MonadExcept.ofExcept (binResolvePtr visParts cur.rootPtr)
   let (rc, cs, oth, tag) := binReadObjHdr rb ro
@@ -1825,6 +1824,7 @@ def binValidateModuleDataPart (modName : Name) (visParts : Array OleanLayer) (cu
   let mut rawExports : Array (Name × Name) := #[]
   let mut seenExtNames : NameSet := {}
   let mut rawMeta : Array Name := #[]
+  let mut nonEmptyExts : Array (Name × Nat) := #[]
   for ep in entPtrs do
     let (pb, _, po) ← MonadExcept.ofExcept (binResolvePtr visParts ep)
     let (prc, pcs, poth, ptag) := binReadObjHdr pb po
@@ -1841,6 +1841,8 @@ def binValidateModuleDataPart (modName : Name) (visParts : Array OleanLayer) (cu
     seenExtNames := seenExtNames.insert extName
     let arrPtr := binFld pb po 1
     let elems ← binDecodeArrayPtrs visParts arrPtr
+    if !elems.isEmpty then
+      nonEmptyExts := nonEmptyExts.push (extName, elems.size)
     if extName == exportedAxiomsExtName then
       if hasAxExt then
         deferred := deferred.push ⟨"forgedExportedAxioms", modName, modName,
@@ -1887,7 +1889,7 @@ def binValidateModuleDataPart (modName : Name) (visParts : Array OleanLayer) (cu
           rawExports := rawExports.push (dn, sym)
         else
           throw ("malformedOleanRegion", s!"malformed Lean.exportAttr entry at offset {io}")
-  return (constNames, extraNames, hasAxExt, axMap, rawExports, deferred, rawMeta)
+  return (constNames, extraNames, hasAxExt, axMap, rawExports, deferred, rawMeta, nonEmptyExts)
 
 /-- Pure binary validator for an `.olean*` + `.ir*` chain (public entry point for production
 auditing and direct unit/adversarial testing without `importModules`). -/
@@ -1903,7 +1905,7 @@ public def validateOleanBinaryChain (modName : Name) (oleanBytes irBytes : Array
     let visParts := olLayers.push layer
     match (binValidateModuleDataPart modName visParts layer allowCanonicalQuot).run olDagSt with
     | .error (tag, msg) => throw { tag, decl := modName, module := modName, detail := msg }
-    | .ok ((cns, exs, hasAx, axMap, rawExps, defVs, rawMeta), st') =>
+    | .ok ((cns, exs, hasAx, axMap, rawExps, defVs, rawMeta, nonEmptyExts), st') =>
       olDagSt := st'
       if idx == 0 then
         binMeta := { binMeta with part0ConstNames := cns.foldl (·.insert ·) {} }
@@ -1913,7 +1915,8 @@ public def validateOleanBinaryChain (modName : Name) (oleanBytes irBytes : Array
         oleanExportedAxioms := binMeta.oleanExportedAxioms.push (hasAx, axMap)
         rawExportAttrDecls := binMeta.rawExportAttrDecls ++ rawExps
         deferredViolations := binMeta.deferredViolations ++ defVs
-        metaTaggedNames := binMeta.metaTaggedNames ++ rawMeta }
+        metaTaggedNames := binMeta.metaTaggedNames ++ rawMeta
+        nonEmptyExtKeys := binMeta.nonEmptyExtKeys ++ nonEmptyExts }
     olLayers := visParts
   let mut irLayers : Array OleanLayer := #[]
   let mut irDagSt : BinDagState := {}
@@ -1924,8 +1927,10 @@ public def validateOleanBinaryChain (modName : Name) (oleanBytes irBytes : Array
     let visParts := irLayers.push layer
     match (binValidateModuleDataPart modName visParts layer false).run irDagSt with
     | .error (tag, msg) => throw { tag, decl := modName, module := modName, detail := msg }
-    | .ok ((cns, exs, hasAx, axMap, rawExps, defVs, rawMeta), st') =>
-      binMeta := { binMeta with metaTaggedNames := binMeta.metaTaggedNames ++ rawMeta }
+    | .ok ((cns, exs, hasAx, axMap, rawExps, defVs, rawMeta, nonEmptyExts), st') =>
+      binMeta := { binMeta with
+        metaTaggedNames := binMeta.metaTaggedNames ++ rawMeta
+        nonEmptyExtKeys := binMeta.nonEmptyExtKeys ++ nonEmptyExts }
       unless cns.isEmpty do
         throw { tag := "forgedIrDecl", decl := modName, module := modName,
                 detail := s!"IR artifact part carries {cns.size} unexpected kernel constant(s)" }
@@ -1971,9 +1976,11 @@ def validateOleanParts (m : Name) (oleanParts : Array System.FilePath) (disjoint
         | .error (tag, e) =>
           reportBinaryError m p tag e
           return (parents, binMeta)
-        | .ok ((cns, exs, hasAx, axMap, rawExps, defVs, rawMeta), st') =>
+        | .ok ((cns, exs, hasAx, axMap, rawExps, defVs, rawMeta, nonEmptyExts), st') =>
           dagSt := st'
-          binMeta := { binMeta with metaTaggedNames := binMeta.metaTaggedNames ++ rawMeta }
+          binMeta := { binMeta with
+            metaTaggedNames := binMeta.metaTaggedNames ++ rawMeta
+            nonEmptyExtKeys := binMeta.nonEmptyExtKeys ++ nonEmptyExts }
           if !isIRGroup then
             if idx == 0 then
               binMeta := { binMeta with part0ConstNames := cns.foldl (·.insert ·) {} }
@@ -4315,6 +4322,9 @@ def genuineCompanion (L : Loaded) (ci : ConstantInfo) : Except String Unit := do
   unless cv.all.contains ci.name && cv.all == pv.all.map (·.str "_unsafe_rec") do
     throw "companion mutual block is not the parent mutual block suffixed by _unsafe_rec"
   let recMod0 := origin? L.env ci.name
+  for comp in cv.all do
+    unless origin? L.env comp == recMod0 do
+      throw s!"companion mutual block member {comp} has foreign module origin"
   for member in pv.all do
     match L.env.find? member with
     | some (.defnInfo mv) =>
@@ -7150,35 +7160,73 @@ def isAllowedLeanHelperTarget (n : Name) : Bool :=
     [`Lean.Loop, `Lean.Order, `Lean.Grind, `Lean.Omega, `Lean.RArray, `Lean.Data.AC, `Lean.Sym].any
       fun pre => pre == n || pre.isPrefixOf n
 
+/-- Strip leading `_root_` and canonical `_private.<mod>.<idx>` prefixes to a
+bounded fixpoint (pure/total). -/
+def stripRootAndPrivate (n : Name) : Name :=
+  let rec go : Nat → List (String ⊕ Nat) → List (String ⊕ Nat)
+    | 0, ps => ps
+    | fuel + 1, .inl "_root_" :: rest => go fuel rest
+    | fuel + 1, .inl "_private" :: rest =>
+      let rec dropPriv : List (String ⊕ Nat) → Option (List (String ⊕ Nat))
+        | .inl _ :: xs => dropPriv xs
+        | .inr _ :: xs => some xs
+        | [] => none
+      match dropPriv rest with
+      | some after => go fuel after
+      | none => .inl "_private" :: rest
+    | _, ps => ps
+  partsToName (go 16 (namePartsAcc n []))
+
 /-- Debug, pointer-identity / reference-count inspection (`Init.Util`),
-unchecked-cast, and runtime panic identifiers that no audited compiled surface
-(alias, `simp`, `instance`) may target. -/
+dynamic-library loading, file-embedding, unchecked-cast, `autoParam`/`optParam`,
+and runtime panic identifiers that no audited compiled surface (constant body,
+alias, `simp`, `instance`, or `autoParam` preresolution) may target. -/
 def forbiddenPureIdentifiers : List Name := [
   `dbgTrace, `dbgTraceVal, `dbgTraceIfShared, `dbgStackTrace, `dbgStackTraceIf, `dbgSleep,
+  `lean_dbg_trace, `lean_dbg_trace_if_shared, `lean_dbg_stack_trace, `lean_dbg_sleep,
   `withPtrAddr, `withPtrEq, `withPtrEqDecEq, `ptrAddrUnsafe, `withPtrAddrUnsafe, `withPtrEqUnsafe,
-  `ptrEq, `ptrEqList, `isExclusiveUnsafe, `unsafeCast, `unsafeBaseIO, `unsafeEIO, `unsafeIO,
-  `lcProof, `lcUnreachable, `panic, `panicCore, `panicWithPos, `panicWithPosWithDecl,
-  `mkPanicMessage, `mkPanicMessageWithDecl, `outOfBounds, `includeStr]
+  `ptrEq, `ptrEqList, `isExclusiveUnsafe, `lean_ptr_addr, `lean_is_exclusive_obj,
+  `loadDynlib, `loadPlugin, `Lean.loadDynlib, `Lean.loadPlugin, `lean_load_dynlib,
+  `lean_load_plugin, `lean_dynlib_load, `lean_dynlib_get, `lean_dynlib_symbol_run_as_init,
+  `unsafeCast, `unsafeBaseIO, `unsafeEIO, `unsafeIO, `lcProof, `lcUnreachable,
+  `includeStr, `autoParam, `optParam]
+
+/-- Runtime panic primitives (`google/zerocopy#4703`). -/
+def forbiddenRepoPanicIdentifiers : List Name := [
+  `panic, `panicCore, `panicWithPos, `panicWithPosWithDecl, `outOfBounds,
+  `mkPanicMessage, `mkPanicMessageWithDecl, `String.Pos.sliceOrPanic, `String.Slice.Pos.sliceOrPanic]
+
+/-- Panic primitives, `sliceOrPanic` helpers, and `'!'`-containing helpers. -/
+def isForbiddenRepoPanicRef (n : Name) : Bool :=
+  let u := stripRootAndPrivate n
+  forbiddenRepoPanicIdentifiers.contains u ||
+    u.components.any fun
+      | .str .anonymous seg => seg.contains '!' || seg == "sliceOrPanic"
+      | _ => false
 
 /-- Effectful / metaprogramming roots no compiled surface target may live under.
 -/
 def forbiddenTargetRoots : List Name := [`Lake, `IO, `BaseIO, `EIO, `EST, `ST, `Task, `System]
 
 def isForbiddenCompiledTarget (n : Name) : Bool :=
-  let r := n.getRoot
-  forbiddenTargetRoots.contains r || (r == `Lean && !isAllowedLeanHelperTarget n) ||
-    forbiddenPureIdentifiers.contains n || n == `Init.Meta || (`Init.Meta).isPrefixOf n ||
-    n == `Init.System || (`Init.System).isPrefixOf n
+  let u := stripRootAndPrivate n
+  let r := u.getRoot
+  forbiddenTargetRoots.contains r || (r == `Lean && !isAllowedLeanHelperTarget u) ||
+    forbiddenPureIdentifiers.contains u || isForbiddenRepoPanicRef u ||
+    [`Init.Meta, `Init.System, `Std.Internal, `Std.Async, `Std.Http].any
+      (fun pre => pre == u || pre.isPrefixOf u)
 
 /-- Target-root namespaces reserved for verification targets and the audit
 tooling itself; `Proof` is admitted only inside `Proof.*` modules and `Specs`
-only inside `Specs.*` modules (`google/zerocopy#4703`). -/
+only inside `Specs.*` modules (`google/zerocopy#4703`). Strips leading `_root_`
+and `_private.<mod>.0` so `private def Expected.foo` cannot squat reserved
+roots. -/
 def reservedRepoTargetDeclRoots : List Name :=
   [`Expected, `Captured, `Proof, `IncorrectnessCheck, `IncorrectnessExpected, `Spec, `Specs,
    `SpecPreflight, `TrustedBoundary]
 
 def reservedRootSquat (m n : Name) : Bool :=
-  let r := n.getRoot
+  let r := (stripRootAndPrivate n).getRoot
   reservedRepoTargetDeclRoots.contains r &&
     !((r == `Proof && m.getRoot == `Proof) || (r == `Specs && m.getRoot == `Specs))
 
@@ -7197,7 +7245,7 @@ def isForbiddenImport (m : Name) : Bool :=
 /-- Is `n` an `autoParam` tactic helper name (`_auto_<N>(_<M>)*` or `_autoParam`
 final component)? -/
 def isAutoParamHelperName (n : Name) : Bool :=
-  match n with
+  match stripRootAndPrivate n with
   | .str _ "_autoParam" => true
   | .str _ s =>
     match s.dropPrefix? "_auto_" with
@@ -7206,6 +7254,145 @@ def isAutoParamHelperName (n : Name) : Bool :=
       !parts.isEmpty && parts.all fun seg => !seg.isEmpty && seg.all Char.isDigit
     | none => false
   | _ => false
+
+/-- Pure fuel-bounded decoder for `Lean.Syntax` literal constructor trees
+emitted by `Lean.Elab.Term.quoteAutoTactic` (`google/zerocopy#4492`). -/
+def decodePureAutoNat? : Expr → Option Nat
+  | .lit (.natVal n) => some n
+  | .app (.app (.app (.const ``OfNat.ofNat [.zero]) (.const ``Nat []))
+      (.lit (.natVal n)))
+      (.app (.const ``instOfNatNat []) (.lit (.natVal m))) =>
+    if n == m then some n else none
+  | _ => none
+
+def mkStrArity? : Name → Option Nat
+  | ``Lean.Name.mkStr1 => some 1 | ``Lean.Name.mkStr2 => some 2
+  | ``Lean.Name.mkStr3 => some 3 | ``Lean.Name.mkStr4 => some 4
+  | ``Lean.Name.mkStr5 => some 5 | ``Lean.Name.mkStr6 => some 6
+  | ``Lean.Name.mkStr7 => some 7 | ``Lean.Name.mkStr8 => some 8
+  | _ => none
+
+def decodePureAutoName? : Nat → Expr → Option Name
+  | 0, _ => none
+  | fuel + 1, e =>
+    match e with
+    | .const ``Lean.Name.anonymous [] => some .anonymous
+    | .app (.app (.const ``Lean.Name.str []) p) (.lit (.strVal s)) => do
+      return .str (← decodePureAutoName? fuel p) s
+    | .app (.app (.const ``Lean.Name.num []) p) nE => do
+      return .num (← decodePureAutoName? fuel p) (← decodePureAutoNat? nE)
+    | _ => do
+      let .const fn [] := e.getAppFn | none
+      let arity ← mkStrArity? fn
+      let args := e.getAppArgs
+      guard (args.size == arity)
+      let mut acc : Name := .anonymous
+      for a in args do
+        let .lit (.strVal s) := a | none
+        acc := .str acc s
+      return acc
+
+def decodePureStringList? : Nat → Expr → Option (List String)
+  | 0, _ => none
+  | fuel + 1, e =>
+    match e with
+    | .app (.const ``List.nil [.zero]) (.const ``String []) => some []
+    | .app (.app (.app (.const ``List.cons [.zero]) (.const ``String [])) (.lit (.strVal s))) tl => do
+      return s :: (← decodePureStringList? fuel tl)
+    | _ => none
+
+def decodePurePreresolvedList? : Nat → Expr → Option (List Syntax.Preresolved)
+  | 0, _ => none
+  | fuel + 1, e =>
+    match e with
+    | .app (.const ``List.nil [.zero]) (.const ``Lean.Syntax.Preresolved []) => some []
+    | .app (.app (.app (.const ``List.cons [.zero]) (.const ``Lean.Syntax.Preresolved [])) hd) tl => do
+      let item ← match hd with
+        | .app (.const ``Lean.Syntax.Preresolved.namespace []) nsE =>
+          some (Syntax.Preresolved.namespace (← decodePureAutoName? fuel nsE))
+        | .app (.app (.const ``Lean.Syntax.Preresolved.decl []) dE) lsE =>
+          some (Syntax.Preresolved.decl (← decodePureAutoName? fuel dE) (← decodePureStringList? fuel lsE))
+        | _ => none
+      return item :: (← decodePurePreresolvedList? fuel tl)
+    | _ => none
+
+def decodePureAutoSyntax? : Nat → Expr → Option Syntax
+  | 0, _ => none
+  | fuel + 1, e =>
+    match e with
+    | .const ``Lean.Syntax.missing [] => some .missing
+    | .app (.const ``Lean.mkAtom []) (.lit (.strVal val)) => some (Lean.mkAtom val)
+    | .app (.app (.const ``Lean.Syntax.atom []) (.const ``Lean.SourceInfo.none [])) (.lit (.strVal val)) =>
+      some (.atom .none val)
+    | .app (.app (.app (.app (.const ``Lean.Syntax.ident [])
+        (.const ``Lean.SourceInfo.none []))
+        (.app (.const ``String.toRawSubstring []) (.lit (.strVal raw))))
+        valE) prereE => do
+      let val ← decodePureAutoName? fuel valE
+      let prere ← decodePurePreresolvedList? fuel prereE
+      return .ident .none (String.toRawSubstring raw) val prere
+    | .app (.app (.app (.const ``Lean.Syntax.node [])
+        (.const ``Lean.SourceInfo.none [])) kindE) argsE => do
+      let k ← decodePureAutoName? fuel kindE
+      let args ← decodeArr fuel argsE #[]
+      return .node .none k args
+    | _ => none
+where
+  decodeArr : Nat → Expr → Array Syntax → Option (Array Syntax)
+    | 0, _, _ => none
+    | f + 1, e, acc =>
+      match e with
+      | .app (.const ``Array.empty [.zero]) (.const ``Lean.Syntax []) => some acc.reverse
+      | .app (.app (.app (.const ``Array.push [.zero]) (.const ``Lean.Syntax [])) arrE) elemE => do
+        let elem ← decodePureAutoSyntax? f elemE
+        decodeArr f arrE (acc.push elem)
+      | _ => none
+
+/-- Forbidden syntax kinds inside decoded `autoParam` tactic trees. -/
+def forbiddenAutoSyntaxKinds : List Name := [
+  `Lean.Parser.Term.unsafe, `Lean.byElab, `Lean.Parser.Tactic.runTac,
+  `Lean.Parser.Tactic.nativeDecide, `Lean.Parser.Tactic.bvDecide, `Lean.Parser.Tactic.bvDecide',
+  `Lean.Parser.Tactic.bvNormalize, `Lean.Parser.Tactic.bvCheck,
+  `Lean.Parser.Term.defaultOrOfNonempty, `Lean.Parser.Term.valueOf, `Lean.Parser.Term.letMVar,
+  `Lean.Parser.Term.waitIfTypeMVar, `Lean.Parser.Term.waitIfTypeContainsMVar,
+  `Lean.Parser.Term.waitIfContainsMVar, `Lean.Parser.Term.waitForExpectedType,
+  `Lean.Parser.Term.clear, `Lean.Parser.Term.noErrorIfUnused, `Lean.Parser.Term.typeOf,
+  `Lean.Parser.Term.ensureTypeOf, `Lean.Parser.Term.ensureExpectedType,
+  `Lean.Parser.Term.noImplicitLambda, `Lean.Parser.Term.structInstDefault,
+  `Lean.Parser.Term.forInMacro, `Lean.Parser.Term.forInMacro', `Lean.Parser.Term.declName,
+  `Lean.Parser.Term.withDeclName, `Lean.Parser.Term.includeStr, `Lean.Parser.Term.dbgTrace,
+  `Lean.Parser.Term.doDbgTrace, `Lean.Parser.Tactic.dbgTrace, `Lean.Parser.Term.panic,
+  `Lean.Parser.Term.unreachable, `Lean.Parser.Term.assert, `Lean.Parser.Term.doIdbg]
+
+/-- Validate every node, identifier, and `Syntax.Preresolved` target inside a
+decoded `autoParam` tactic tree (pure/total). -/
+def validateAutoSyntax (env : Environment) : Nat → Syntax → Bool
+  | 0, _ => false
+  | fuel + 1, stx =>
+    match stx with
+    | .ident _ _ val prere =>
+      let valU := stripRootAndPrivate val
+      !isForbiddenCompiledTarget valU && valU != `autoParam && valU != `optParam &&
+      prere.all fun pr =>
+        let cand := match pr with | .namespace ns => ns | .decl d _ => d
+        let u := stripRootAndPrivate cand
+        !u.isAnonymous && !isForbiddenCompiledTarget u &&
+          (match env.find? cand with
+           | some tci => !(tci.isUnsafe || tci.isPartial)
+           | none => true)
+    | .node _ k args =>
+      !forbiddenAutoSyntaxKinds.contains k &&
+        args.all (validateAutoSyntax env fuel)
+    | .atom _ _ => true
+    | .missing => false
+
+/-- Does `e` mention `Lean.Syntax` / `Lean.TSyntax` outside `autoParam` tactic
+arguments? -/
+def hasAutoSyntaxType (e : Expr) : Bool :=
+  e.getUsedConstants.any fun n =>
+    let u := stripRootAndPrivate n
+    u == `Lean.Syntax || (`Lean.Syntax).isPrefixOf u ||
+      u == `Lean.TSyntax || (`Lean.TSyntax).isPrefixOf u
 
 /-- Is `ci` a partial definition in disguise (an `opaque` whose `_unsafe_rec`
 sibling is `partial`/`unsafe`), or itself `unsafe` / `partial` / a codegen
@@ -7226,31 +7413,76 @@ def checkCompiledModuleSurface (L : Loaded) (i : Nat) (m : Name) (data : ModuleD
     if isForbiddenImport imp.module then
       report "forbiddenImport" imp.module m s!"direct import of {imp.module} is forbidden"
   let mut seenExt : NameSet := {}
+  let mut reportedForbExt : NameSet := {}
   for (extName, ents) in data.entries do
     if seenExt.contains extName && extName != exportedAxiomsExtName then
       report "duplicateExtensionEntries" extName m
         s!"duplicate ModuleData.entries extension key {extName}"
     seenExt := seenExt.insert extName
     if !ents.isEmpty && !allowedCompiledExtensions.contains extName then
+      reportedForbExt := reportedForbExt.insert extName
       report "forbiddenCompiledExtension" extName m
         s!"{ents.size} entr(ies) for extension {extName} outside the allowed compiled-extension set"
-  -- `metaExt`: every tag must mark a local, `Lean.Syntax`-typed `autoParam`
-  -- tactic helper.
+  -- Check non-empty extension keys across ALL binary artifact parts
+  -- (`.olean`, `.olean.server`, `.olean.private`, `.ir.sig`, `.ir`).
+  if let some bm := bm? then
+    for (extName, cnt) in bm.nonEmptyExtKeys do
+      if cnt > 0 && !allowedCompiledExtensions.contains extName &&
+          !reportedForbExt.contains extName then
+        reportedForbExt := reportedForbExt.insert extName
+        report "forbiddenCompiledExtension" extName m
+          s!"{cnt} entr(ies) for extension {extName} in artifact part outside the allowed compiled-extension set"
+  -- Authenticate every local `Lean.Syntax`-typed `autoParam` tactic helper and
+  -- reject any unauthenticated `Lean.Syntax` constant or forged `metaExt` tag.
+  let mut validatedAutos : NameSet := {}
+  for ci in data.constants do
+    if hasAutoSyntaxType ci.type then
+      let authOk := origin? env ci.name == some m && isAutoParamHelperName ci.name &&
+        (match ci with
+         | .defnInfo dv =>
+           dv.type == mkConst ``Lean.Syntax && dv.safety == .safe &&
+             (match decodePureAutoSyntax? 4096 dv.value with
+              | some stx => validateAutoSyntax env 4096 stx
+              | none => false)
+         | _ => false)
+      if authOk then
+        validatedAutos := validatedAutos.insert ci.name
+      else
+        report "autoParamInjection" ci.name m
+          s!"unauthenticated Lean.Syntax constant {ci.name} (forged or disallowed autoParam tactic)"
   if let some bm := bm? then
     for t in bm.metaTaggedNames do
-      let localHelper := origin? env t == some m && isAutoParamHelperName t &&
-        (match env.find? t with
-         | some (.defnInfo dv) => dv.type == mkConst ``Lean.Syntax && dv.safety == .safe
-         | _ => false)
-      unless localHelper do
+      unless validatedAutos.contains t do
         report "forbiddenCompiledExtension" t m
-          s!"metaExt tag on {t} is not a local autoParam tactic helper"
-  -- `export` aliases.
+          s!"metaExt tag on {t} is not an authenticated local autoParam tactic helper"
+  -- Audit compiled constant bodies and types for forbidden `Init.Util` / debug
+  -- / cast / panic helpers (admitting `List.get!Internal` strictly inside
+  -- erased `.thmInfo` proof values).
+  for ci in data.constants do
+    if validatedAutos.contains ci.name then continue
+    let checkExprRefs (e : Expr) (inThmProof : Bool) : AuditM Unit := do
+      for c in e.getUsedConstants do
+        let fromTool := match origin? env c with
+          | some om => L.toolchainProv.contains om
+          | none => false
+        if fromTool && c != ``autoParam && c != ``optParam then
+          let cu := stripRootAndPrivate c
+          if (forbiddenPureIdentifiers.contains cu || isForbiddenRepoPanicRef cu) &&
+              !(inThmProof && c == ``List.get!Internal) then
+            report (if isForbiddenRepoPanicRef cu then "forbiddenPanicRef" else "forbiddenPureOrUtilIdent")
+              ci.name m s!"declaration {ci.name} references forbidden toolchain helper {c}"
+    checkExprRefs ci.type false
+    if let some v := ci.value? (allowOpaque := true) then
+      checkExprRefs v (ci matches .thmInfo _)
+    if let .recInfo rv := ci then
+      for r in rv.rules do checkExprRefs r.rhs false
+  -- `export` aliases (across `.olean` and `.ir` parts).
   let isTrustedMod := m.getRoot == `Trusted
-  for (a, t) in aliasExtension.getModuleEntries env i do
+  for (a, t) in aliasExtension.getModuleEntries env i ++ aliasExtension.getModuleIREntries env i do
     if !compiledDeclNameAdmitted m a then
       report "forbiddenExport" a m s!"malformed export alias name {a}"
-    let ar := a.getRoot
+    let au := stripRootAndPrivate a
+    let ar := au.getRoot
     if (!isTrustedMod && ar == `Trusted) || ar == `Init || ar == `Std || ar == `Lean ||
         reservedRootSquat m a then
       report "forbiddenExport" a m s!"export alias {a} squats reserved root {ar}"
@@ -7506,9 +7738,7 @@ def auditCore (req : Request) (env : Environment) (libDir : System.FilePath)
           report "inventoryMismatch" n m s!"declaration attributed to {om}"
         match env.checked.get.find? n with
         | some stored =>
-          unless stored.type == ci.type && stored.value? true == ci.value? true &&
-              stored.levelParams == ci.levelParams && stored.isUnsafe == ci.isUnsafe &&
-              stored.isPartial == ci.isPartial && kindOf stored == kindOf ci do
+          unless kernelConstExactEq stored ci || (ci matches .quotInfo _) do
             if ← (if L.dynamicOk then reservedTheoremCopyOk env n stored ci else pure false) then
               extraEdges := extraEdges.push (m, declEdges ci)
             else
@@ -7527,9 +7757,7 @@ def auditCore (req : Request) (env : Environment) (libDir : System.FilePath)
       match env.checked.get.find? n with
       | none => report "inventoryMismatch" n m "declaration missing from the kernel environment"
       | some stored =>
-        unless stored.type == ci.type && stored.value? true == ci.value? true &&
-            stored.levelParams == ci.levelParams && stored.isUnsafe == ci.isUnsafe &&
-            stored.isPartial == ci.isPartial && kindOf stored == kindOf ci do
+        unless kernelConstExactEq stored ci || (ci matches .quotInfo _) do
           if ← (if L.dynamicOk then reservedTheoremCopyOk env n stored ci else pure false) then
             extraEdges := extraEdges.push (m, declEdges ci)
           else
@@ -7763,7 +7991,7 @@ def auditCore (req : Request) (env : Environment) (libDir : System.FilePath)
         report "malformedDeclName" ci.name m s!"malformed compiled declaration name {repr ci.name}"
       if reservedRootSquat m ci.name then
         report "reservedRootSquat" ci.name m
-          s!"declaration {ci.name} squats reserved target root {ci.name.getRoot}"
+          s!"declaration {ci.name} squats reserved target root {(stripRootAndPrivate ci.name).getRoot}"
     for n in data.extraConstNames do
       unless compiledDeclNameAdmitted m n (allowInnerUnsafeRec := true) do
         report "malformedDeclName" n m s!"malformed compiled helper name {repr n}"

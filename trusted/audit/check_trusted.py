@@ -120,6 +120,8 @@ OLEAN_STRUCTURED_HARDENING_TAGS = frozenset({
     "forbiddenPureOrUtilIdent",
     "forbiddenPanicRef",
     "forbiddenTermKind",
+    "autoParamInjection",
+    "malformedOleanTable",
 })
 _DIAGNOSTIC_TAG_RE = re.compile(r"\[([A-Za-z][A-Za-z0-9_]*)\]")
 SPEC_CHECK_ALLOWED_KEYS = frozenset({
@@ -995,7 +997,7 @@ def strict_json_loads(text: str):
 # `isForbiddenNameChar` in `OleanEnvAuditor.lean` / `TrustedBoundary.lean`).
 _FORBIDDEN_NAME_CHAR_RANGES = (
     (0x00, 0x1F), (0x7F, 0xA0), (0xAD, 0xAD), (0x34F, 0x34F), (0x61C, 0x61C), (0x115F, 0x1160),
-    (0x17B4, 0x17B5), (0x180E, 0x180E), (0x2000, 0x200F), (0x2028, 0x202F), (0x205F, 0x206F),
+    (0x1680, 0x1680), (0x17B4, 0x17B5), (0x180E, 0x180E), (0x2000, 0x200F), (0x2028, 0x202F), (0x205F, 0x206F),
     (0x3000, 0x3000), (0x3164, 0x3164), (0xFE00, 0xFE0F), (0xFEFF, 0xFEFF), (0xFFA0, 0xFFA0),
     (0xFFF0, 0xFFFB), (0xE0000, 0xE0FFF))
 _FORBIDDEN_NAME_CHARS = frozenset(".\\/«»✝ ")
@@ -1005,10 +1007,10 @@ _RESERVED_NAME_SEGMENTS = frozenset({
 
 def _forbidden_name_char(ch: str) -> bool:
     cp = ord(ch)
-    return ch in _FORBIDDEN_NAME_CHARS or any(lo <= cp <= hi for lo, hi in _FORBIDDEN_NAME_CHAR_RANGES)
+    return ch in _FORBIDDEN_NAME_CHARS or ch.isspace() or any(lo <= cp <= hi for lo, hi in _FORBIDDEN_NAME_CHAR_RANGES)
 
 
-def canonical_name_segment(seg) -> bool:
+def canonical_name_segment(seg, *, allow_bang_q: bool = True) -> bool:
     """A plain identifier name component: non-empty string, not starting with a digit or `'`, no
     forbidden characters, and not a reserved internal component (`Name.num` is never a string)."""
     if not isinstance(seg, str) or not seg or seg in _RESERVED_NAME_SEGMENTS:
@@ -1018,18 +1020,18 @@ def canonical_name_segment(seg) -> bool:
     for ch in seg:
         if _forbidden_name_char(ch):
             return False
-        if not (ch.isalnum() or ch in "_'!?" or ord(ch) >= 0x80):
+        if not (ch.isalnum() or ch in "_'" or (allow_bang_q and ch in "!?") or ord(ch) >= 0x80):
             return False
     return True
 
 
-def parse_canonical_name(text) -> tuple[str, ...] | None:
+def parse_canonical_name(text, *, allow_bang_q: bool = True) -> tuple[str, ...] | None:
     """Strict structured parse of a dotted policy name (`"Quot.sound"` -> `("Quot", "sound")`);
     `None` for guillemets, empty / numeric / reserved components, or forbidden characters."""
     if not isinstance(text, str) or not text:
         return None
     parts = tuple(text.split("."))
-    return parts if all(canonical_name_segment(p) for p in parts) else None
+    return parts if all(canonical_name_segment(p, allow_bang_q=allow_bang_q) for p in parts) else None
 
 
 def structured_axiom_policy(lock_axioms) -> frozenset:
@@ -1038,7 +1040,8 @@ def structured_axiom_policy(lock_axioms) -> frozenset:
     for entry in lock_axioms:
         if not (isinstance(entry, list) and len(entry) == 2):
             raise Failure(2, "lock", "malformed foundation lock axiom entry")
-        axiom, module = parse_canonical_name(entry[0]), parse_canonical_name(entry[1])
+        axiom = parse_canonical_name(entry[0], allow_bang_q=True)
+        module = parse_canonical_name(entry[1], allow_bang_q=False)
         if axiom is None or module is None:
             raise Failure(2, "lock", f"[malformedDeclName] non-canonical foundation lock axiom {entry!r}")
         policy.add((axiom, module))
@@ -1059,8 +1062,8 @@ def validate_axiom_components(result: dict, lock_axioms, phase: str) -> None:
         require(isinstance(item, dict) and set(item) == {"axiom", "module"}
                 and isinstance(item["axiom"], list) and isinstance(item["module"], list)
                 and item["axiom"] and item["module"]
-                and all(canonical_name_segment(seg) for seg in item["axiom"])
-                and all(canonical_name_segment(seg) for seg in item["module"]),
+                and all(canonical_name_segment(seg, allow_bang_q=True) for seg in item["axiom"])
+                and all(canonical_name_segment(seg, allow_bang_q=False) for seg in item["module"]),
                 phase, f"[malformedDeclName] malformed axiomComponents entry {item!r}")
         pair = (tuple(item["axiom"]), tuple(item["module"]))
         require(pair in policy, phase, f"[unapprovedAxiom] axiomComponents entry {item!r} outside the locked policy")
@@ -1579,7 +1582,7 @@ class Checker:
         if not _trusted_cache_tree(self.cache_dir, meta_path):
             return False
         try:
-            meta = json.loads(meta_path.read_text())
+            meta = strict_json_loads(meta_path.read_text())
         except (ValueError, OSError):
             return False
         if not isinstance(meta, dict) or "olean" not in meta or not set(meta).issubset(set(PARTS)):
@@ -2067,7 +2070,7 @@ class Checker:
         lock_file = versioned_lock if versioned_lock.is_file() else (source_copy / "foundation-lock.json")
         self.lock_path = lock_file
         try:
-            self.lock = json.loads(lock_file.read_text())
+            self.lock = strict_json_loads(lock_file.read_text())
         except (ValueError, OSError) as error:
             raise Failure(2, "lock", f"cannot read foundation lock: {error}") from error
         if not isinstance(self.lock, dict) or type(self.lock.get("schema")) is not int or self.lock.get("schema") != 1 or self.lock.get("toolchain") != TOOLCHAIN:
@@ -9411,7 +9414,7 @@ def _main() -> int:
         try:
             if base_snapshot is not None:
                 verify_base_snapshot(checkout, base_snapshot, tuple(args.expected_tcb_drift))
-            request = json.loads(args.audit_olean.read_text())
+            request = strict_json_loads(args.audit_olean.read_text())
         except Failure as error:
             print(f"Trusted check failed ({error.phase}): {error}", file=sys.stderr)
             return error.code
