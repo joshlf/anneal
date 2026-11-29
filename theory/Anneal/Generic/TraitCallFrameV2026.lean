@@ -67,6 +67,9 @@ updates:
    `CanonicalMemV2026` post-state that is a `MemFrameExtV2026` extension on
    every unprojected allocation, including collision-free placement of remapped
    fresh callee allocations (`mergeTraitCallMem_memFrameExt_unprojected`).
+   For all-read-only signatures these combine into the callee-agnostic frame
+   rule `mergeTraitCallMem_readOnly_descList_memFrameExt_keepAll`: every
+   accepted callee post-state yields a `MemFrameExtV2026 keepAll` extension.
 -/
 
 namespace Anneal.Generic
@@ -4152,5 +4155,77 @@ theorem mergeTraitCallMem_writes_confined_descList {mem1 mem2 : V2026ByteMem}
   have hLive := descListSpans_live_in_mem hValid
   exact mergeTraitCallMem_writes_confined_to_writable_spans hCan1 hMerge aid a hFindM1
     (fun sp hsp _ => (hLive sp hsp).1)
+
+/-- Pointwise `head?`-after-`drop` extensionality for lists. -/
+theorem list_eq_of_drop_head? {α : Type} :
+    ∀ (xs ys : List α),
+      (∀ i : Nat, (xs.drop i).head? = (ys.drop i).head?) → xs = ys
+  | [], [], _ => rfl
+  | [], _ :: _, h => by nomatch h 0
+  | _ :: _, [], h => by nomatch h 0
+  | x :: xs, y :: ys, h => by
+    have hHd : some x = some y := h 0
+    injection hHd with hXY
+    rw [hXY, list_eq_of_drop_head? xs ys (fun i => h (i + 1))]
+
+/-- No byte index is writable under an all-read-only descriptor list. -/
+theorem byteInWritableTraitSpan_false_of_allReadOnly
+    {ds : List OpenCallArgDesc} (hRo : descListAllReadOnly ds = true)
+    (aid i : Nat) :
+    byteInWritableTraitSpan (descListSpans ds) aid i = false := by
+  have hSpans := readOnly_spans_props hRo
+  have hAny :
+      ∀ (l : List OpenTraitCallSpan),
+        (∀ sp, sp ∈ l → sp.isWritable = false) →
+        l.any (fun sp =>
+          sp.isWritable && Nat.beq sp.allocId aid &&
+            Nat.ble sp.offset i && Nat.blt i (sp.offset + sp.size)) = false := by
+    intro l
+    induction l with
+    | nil => intro _; rfl
+    | cons sp rest ih =>
+      intro hW
+      show (sp.isWritable && Nat.beq sp.allocId aid &&
+          Nat.ble sp.offset i && Nat.blt i (sp.offset + sp.size) ||
+        rest.any (fun sp =>
+          sp.isWritable && Nat.beq sp.allocId aid &&
+            Nat.ble sp.offset i && Nat.blt i (sp.offset + sp.size))) = false
+      rw [hW sp (.head _), ih (fun sp' h' => hW sp' (.tail _ h'))]
+      rfl
+  exact hAny (descListSpans ds) (fun sp hsp => (hSpans sp hsp).2.1)
+
+/-- Theorem 6g: Callee-agnostic read-only trait-call frame rule. For ANY valid
+all-read-only descriptor list `ds` (`&P` without `UnsafeCell`, `&[T]`,
+scalars) and ANY callee post-state `cm'` (including callees that allocate
+fresh memory), a successful `mergeTraitCallMem` is a
+`MemFrameExtV2026 keepAll` extension: every pre-existing caller allocation is
+returned byte-for-byte identical, and only fresh allocations may be appended. -/
+theorem mergeTraitCallMem_readOnly_descList_memFrameExt_keepAll
+    {mem1 mem2 : V2026ByteMem} {ds : List OpenCallArgDesc}
+    {cm' cmRemapped : V2026CallerMem} {retVal retVal' : Value}
+    (hCan1 : CanonicalMemV2026 mem1)
+    (hValid : descListValidInMem mem1 ds = true)
+    (hRo : descListAllReadOnly ds = true)
+    (hMerge :
+      mergeTraitCallMem mem1 (descListSpans ds)
+          (projectTraitCallMem mem1 (descListSpans ds)) cm' retVal =
+        some (mem2, cmRemapped, retVal')) :
+    MemFrameExtV2026 keepAll mem1 mem2 := by
+  have ⟨hCan2, hExtU⟩ := mergeTraitCallMem_memFrameExt_unprojected hCan1 hMerge
+  have hConf := mergeTraitCallMem_writes_confined_descList hCan1 hValid hMerge
+  refine ⟨hCan1, hCan2, hExtU.nextLe, fun aid a _ hFind => ?_⟩
+  have ⟨a2, hF2, hId, hAl, hMut, hLive, _, hB⟩ := hConf aid a hFind
+  have hBytes : a2.bytes = a.bytes :=
+    list_eq_of_drop_head? _ _ (fun i =>
+      hB i (.inr (byteInWritableTraitSpan_false_of_allReadOnly hRo aid i)))
+  have hEq : a2 = a := by
+    cases a2 with
+    | mk id2 al2 mu2 bs2 lv2 =>
+      cases a with
+      | mk id1 al1 mu1 bs1 lv1 =>
+        dsimp only at hId hAl hMut hLive hBytes
+        subst hId hAl hMut hLive hBytes
+        rfl
+  rw [hF2, hEq]
 
 end Anneal.Generic

@@ -1098,6 +1098,43 @@ theorem generic_multi_fresh_alloc_prov_remap_and_forged_prov_check :
   · cases hM; rfl
   · cases hM; rfl
 
+/-- Callee-agnostic read-only trait-call frame rule
+(`mergeTraitCallMem_readOnly_descList_memFrameExt_keepAll`, Theorem 6g) on the
+5-argument read-only signature `[&P, u64, usize, usize, usize]`: for ANY callee
+post-state accepted by the merge, caller memory is a `MemFrameExtV2026 keepAll`
+extension (all pre-existing allocations byte-identical), plus the
+`[&P, &[u8], usize]` canary's caller-snapshot invariance. -/
+theorem generic_callee_agnostic_readonly_call_check :
+    (let m₀ := entryMemWithCallerV2026 demoCallerMem
+     let ds5 : List OpenCallArgDesc :=
+       [ .sharedParamRef 16 8 false ptrParamP
+       , .closedScalar u64TyV2026 (.scalar ⟨7, 8⟩)
+       , .closedScalar usizeTyV2026 (.scalar ⟨0, 8⟩)
+       , .closedScalar usizeTyV2026 (.scalar ⟨512, 8⟩)
+       , .closedScalar usizeTyV2026 (.scalar ⟨1024, 8⟩) ]
+     ∀ (cm' cm₂ : V2026CallerMem) (retVal ret₂ : Value) (m₂ : V2026ByteMem),
+       mergeTraitCallMem m₀ (descListSpans ds5)
+           (projectTraitCallMem m₀ (descListSpans ds5)) cm' retVal =
+         some (m₂, cm₂, ret₂) →
+       MemFrameExtV2026 keepAll m₀ m₂) ∧
+    (let m₀ := entryMemWithCallerV2026 demoCallerMem
+     let dsRo : List OpenCallArgDesc :=
+       [ .sharedParamRef 16 8 false ptrParamP
+       , .closedSliceRef false 1 1 ptrSliceB 16
+       , .closedScalar usizeTyV2026 (.scalar ⟨512, 8⟩) ]
+     ∀ (cm' cm₂ : V2026CallerMem) (retVal ret₂ : Value) (m₂ : V2026ByteMem),
+       mergeTraitCallMem m₀ (descListSpans dsRo)
+           (projectTraitCallMem m₀ (descListSpans dsRo)) cm' retVal =
+         some (m₂, cm₂, ret₂) →
+       extractCallerMemoryV2026 demoCallerMem m₂ = demoCallerMem) := by
+  refine ⟨fun cm' cm₂ retVal ret₂ m₂ hM =>
+            mergeTraitCallMem_readOnly_descList_memFrameExt_keepAll
+              (canonicalMemV2026_entryMemWithCallerV2026 demoCallerMem_valid)
+              rfl rfl hM,
+          fun cm' cm₂ retVal ret₂ m₂ hM =>
+            (canary_callee_agnostic_readonly_trait_call.1 cm' cm₂ retVal ret₂ m₂
+              hM).2.1⟩
+
 /-- Fresh callee allocation remapping in `mergeTraitCallMem`: a callee
 allocation with colliding id `3` is relocated to the fresh caller id `14`, both
 thin pointer and aggregate fat-pointer return values are rewritten accordingly,
@@ -1200,6 +1237,7 @@ theorem generic_all_six_negative_guard_refutations :
 #print axioms generic_readonly_descList_frame_check
 #print axioms generic_write_confinement_check
 #print axioms generic_multi_fresh_alloc_prov_remap_and_forged_prov_check
+#print axioms generic_callee_agnostic_readonly_call_check
 #print axioms generic_fresh_callee_alloc_remap_check
 #print axioms generic_all_six_negative_guard_refutations
 #print axioms canary_unary_shared_ref_frame_lifecycle
@@ -1208,6 +1246,7 @@ theorem generic_all_six_negative_guard_refutations :
 #print axioms canary_global_alloc_bridge_frame_read
 #print axioms canary_zerocopy_try_from_bytes_overflow_insertion_invariance
 #print axioms canary_fresh_callee_alloc_remapped
+#print axioms canary_callee_agnostic_readonly_trait_call
 
 open Lean Elab Command in
 /-- Fails unless every constant in `names` depends only on `allowed` axioms. -/
@@ -1300,6 +1339,7 @@ def suiteTheorems : Array Lean.Name :=
     ``generic_readonly_descList_frame_check,
     ``generic_write_confinement_check,
     ``generic_multi_fresh_alloc_prov_remap_and_forged_prov_check,
+    ``generic_callee_agnostic_readonly_call_check,
     ``generic_fresh_callee_alloc_remap_check,
     ``generic_all_six_negative_guard_refutations]
 
