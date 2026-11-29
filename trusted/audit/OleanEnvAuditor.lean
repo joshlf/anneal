@@ -300,8 +300,7 @@ def macroScopeTailOk (ps : List (String ⊕ Nat)) : Bool :=
 `Name.num` / `_root_` / stray `_hyg`, `_unsafe_rec` only as the final component,
 an optional single macro-scope suffix `_@.<ctx>._hyg.<n>+`, and no `?`/`#`
 pseudo-syntax root. -/
-def compiledDeclNameWellFormed (n : Name) (allowInnerUnsafeRec : Bool := false) : Bool :=
-  let ps := namePartsAcc0 n []
+def compiledSegmentPartsWellFormed (ps : List (String ⊕ Nat)) (allowInnerUnsafeRec : Bool) : Bool :=
   let body? : Option (List (String ⊕ Nat)) :=
     match ps with
     | .inl "_private" :: rest =>
@@ -326,6 +325,26 @@ def compiledDeclNameWellFormed (n : Name) (allowInnerUnsafeRec : Bool := false) 
       | [] => true
       | _ :: rest => macroScopeTailOk rest
     userOk && tailOk
+
+/-- Split name parts at every `_at_` component (IR specialization helpers
+such as `List.mapTR.loop._at_._private.M.0.f.spec_0`). -/
+def splitAtSpecSep : List (String ⊕ Nat) → List (List (String ⊕ Nat))
+  | [] => [[]]
+  | .inl "_at_" :: rest => [] :: splitAtSpecSep rest
+  | x :: rest =>
+    match splitAtSpecSep rest with
+    | cur :: segs => (x :: cur) :: segs
+    | [] => [[x]]
+
+def compiledDeclNameWellFormed (n : Name) (allowInnerUnsafeRec : Bool := false) : Bool :=
+  let ps := namePartsAcc0 n []
+  -- Compiler helper names (`allowInnerUnsafeRec`) may chain full declaration
+  -- names, each with its own canonical `_private.<mod>.0` prefix, through
+  -- `_at_` specialization separators; every segment must be well formed.
+  if allowInnerUnsafeRec then
+    (splitAtSpecSep ps).all fun seg => compiledSegmentPartsWellFormed seg true
+  else
+    compiledSegmentPartsWellFormed ps false
 where
   namePartsAcc0 : Name → List (String ⊕ Nat) → List (String ⊕ Nat)
     | .anonymous, acc => acc
