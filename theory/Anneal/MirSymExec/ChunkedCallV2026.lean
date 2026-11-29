@@ -903,23 +903,156 @@ theorem SymProg.toMemoryOver_entry (cfg : SymConfig) (env : SymEnv) (p : SymProg
 theorem SymProg.toMachineStateOver_entry (cfg : SymConfig) (env : SymEnv) (p : SymProg) :
     p.toMachineStateOver (symEntryMemory cfg) env = p.toMachineState cfg env := rfl
 
-/-- Symbolic counterpart of `initLocalsAux`, by `@Nat.rec` on the number of
-declarations. A `List.foldr` whose result is applied to `n` and `args` would
-make `whnf` re-traverse `args` on every unfolding (arguments beyond the arity
-of a structurally recursive function are copied by smart unfolding), which
-walks the shared `SymScalar` expressions in `args` as trees. -/
+/-! ### Head Forcing and Shallow List Recursion
+
+Continuation-passing helpers that rebuild a value from its head constructor
+before passing it on, so the continuation receives the reduced value instead of
+a term that still refers to the state it was computed from. Each is
+extensionally the identity (`force*Head_eq`); see "Eager CPS State Forcing"
+below for how runs use them.
+
+The list helpers below (`forceFoldr`, `forceLength`, `symSet?`) keep the
+recursion depth of the elaborator's `whnf` independent of the length of the
+list they walk. `whnf` iterates recursor, matcher, and beta steps in a loop, but
+it evaluates the arguments of `Nat` arithmetic (and of any function whose
+result it must reduce before continuing) in a nested call that spends one level
+of `maxRecDepth`. `List.length` adds one to the length of the tail, so its
+`whnf` nests once per element, and the trusted `Trusted.Sequence.set?` bounds
+check calls it: with the default `maxRecDepth`, a single `rfl` could not step a
+frame with more than about 150 locals. -/
+
+/-- Rebuild `b` from its boolean constructor (`false` / `true`) before passing
+it to `k`, preventing lazy `operandIsSigned` / `resolveIntrinsic*Signed` thunks
+from being captured inside `SymScalar` AST nodes. -/
+def forceBoolHead {α : Type} (b : Bool) (k : Bool → α) : α :=
+  match b with
+  | false => k false
+  | true => k true
+
+theorem forceBoolHead_eq {α : Type} (b : Bool) (k : Bool → α) :
+    forceBoolHead b k = k b := by
+  cases b <;> rfl
+
+/-- Rebuild `n` from its head constructor before passing it to `k`. -/
+def forceNatHead {α : Type} (n : Nat) (k : Nat → α) : α :=
+  @Nat.casesOn (fun _ => α) n (k 0) (fun m => k (Nat.succ m))
+
+theorem forceNatHead_eq {α : Type} (n : Nat) (k : Nat → α) :
+    forceNatHead n k = k n := by
+  cases n <;> rfl
+
+/-- Rebuild `o` from its head constructor before passing it to `k`. -/
+def forceOptionHead {β α : Type} (o : Option β) (k : Option β → α) : α :=
+  match o with
+  | none => k none
+  | some x => k (some x)
+
+theorem forceOptionHead_eq {β α : Type} (o : Option β) (k : Option β → α) :
+    forceOptionHead o k = k o := by
+  cases o <;> rfl
+
+/-- Fuel for the `@Nat.rec` loops over lists (`forceFoldrFuel`,
+`forceLengthFuel`, `forceListFuelWith`, `forceDiffAppendFuel`, and the chunk
+runners). Each loop stops at the end of its list and falls back to a
+structural definition if it ever runs out of fuel, so the fuel never changes a
+result (`forceFoldrFuel_eq`, `forceLengthFuel_eq`, ...). `2 ^ 32` exceeds the
+length of any list of locals, statements, switch targets, saved frames, side
+conditions, or chunks that a proof can check. -/
+def forceListFuel : Nat := 4294967296
+
+/-- `forceFoldr` with explicit `fuel`: `List.foldr cons nil` on the first
+`fuel` cells, then `List.foldr` itself. -/
+def forceFoldrFuel {β γ : Type} (cons : β → γ → γ) (nil : γ) (fuel : Nat) : List β → γ :=
+  @Nat.rec (fun _ => List β → γ) (fun xs => xs.foldr cons nil)
+    (fun _ ih xs =>
+      match xs with
+      | [] => nil
+      | x :: xs' => cons x (ih xs'))
+    fuel
+
+theorem forceFoldrFuel_eq {β γ : Type} (cons : β → γ → γ) (nil : γ) :
+    ∀ (fuel : Nat) (xs : List β), forceFoldrFuel cons nil fuel xs = xs.foldr cons nil
+  | 0, _ => rfl
+  | _ + 1, [] => rfl
+  | n + 1, x :: xs => congrArg (cons x) (forceFoldrFuel_eq cons nil n xs)
+
+/-- `List.foldr cons nil xs` as a fuel-driven `@Nat.rec` loop (zero unsafe
+recursive auxiliaries). Unlike `List.foldr` itself, a `forceFoldr` whose result
+is a function can be applied to further arguments (`forceFoldr cons nil xs a`)
+without `whnf` copying those arguments at every unfolding: `List.foldr` is a
+structurally recursive definition, which `whnf` unfolds through its
+smart-unfolding auxiliary together with every argument beyond its arity, and
+for the symbolic engine those arguments are locals and states holding shared
+`SymScalar` expressions, which the copy walks as trees. -/
+def forceFoldr {β γ : Type} (cons : β → γ → γ) (nil : γ) (xs : List β) : γ :=
+  forceFoldrFuel cons nil forceListFuel xs
+
+theorem forceFoldr_eq {β γ : Type} (cons : β → γ → γ) (nil : γ) (xs : List β) :
+    forceFoldr cons nil xs = xs.foldr cons nil :=
+  forceFoldrFuel_eq cons nil forceListFuel xs
+
+/-- `forceLength` with explicit `fuel`, adding the length to the accumulator
+`acc`. -/
+def forceLengthFuel {β : Type} (fuel : Nat) : List β → Nat → Nat :=
+  @Nat.rec (fun _ => List β → Nat → Nat)
+    (fun xs acc => Nat.add acc (length xs))
+    (fun _ ih xs acc =>
+      match xs with
+      | [] => acc
+      | _ :: xs' => forceNatHead (Nat.add acc 1) fun acc' => ih xs' acc')
+    fuel
+
+theorem forceLengthFuel_eq {β : Type} :
+    ∀ (fuel : Nat) (xs : List β) (acc : Nat),
+      forceLengthFuel fuel xs acc = Nat.add acc (length xs)
+  | 0, _, _ => rfl
+  | _ + 1, [], acc => (Nat.add_zero acc).symm
+  | n + 1, _ :: xs, acc => by
+    change forceNatHead (Nat.add acc 1) (fun acc' => forceLengthFuel n xs acc') = _
+    rw [forceNatHead_eq, forceLengthFuel_eq n xs (Nat.add acc 1)]
+    show acc + 1 + xs.length = acc + (xs.length + 1)
+    rw [Nat.add_assoc, Nat.add_comm 1]
+
+/-- `length xs`, counted by a tail-recursive loop whose accumulator is reduced
+to a literal at every cell (`forceNatHead`), so `whnf` computes it with a
+recursion depth that does not depend on the length of `xs`. -/
+def forceLength {β : Type} (xs : List β) : Nat :=
+  forceLengthFuel forceListFuel xs 0
+
+theorem forceLength_eq {β : Type} (xs : List β) : forceLength xs = length xs := by
+  unfold forceLength
+  rw [forceLengthFuel_eq]
+  exact Nat.zero_add _
+
+/-- The trusted `set?` with its bounds check against `forceLength` instead of
+`length` (`symSet?_eq`), so the symbolic engine can update a local of a frame
+with any number of locals in one `whnf` (see the section comment above). -/
+def symSet? {β : Type} (xs : List β) (i : Nat) (v : β) : Option (List β) :=
+  if i < forceLength xs then some (xs.set i v) else none
+
+theorem symSet?_eq {β : Type} (xs : List β) (i : Nat) (v : β) :
+    symSet? xs i v = set? xs i v := by
+  unfold symSet?
+  rw [forceLength_eq]
+  rfl
+
+/-- Step function of `symInitLocalsAux`. -/
+def symInitLocalsStep (_ : LocalDecl) (ih : Nat → List SymVal → List SymSlot)
+    (n : Nat) (args : List SymVal) : List SymSlot :=
+  match n, args with
+  | .zero, args => .uninit :: ih 1 args
+  | .succ idx, arg :: restArgs => .init arg :: ih (Nat.add idx 1) restArgs
+  | .succ idx, [] => .dead :: ih (Nat.add idx 1) []
+
+/-- Symbolic counterpart of `initLocalsAux`, by `forceFoldr` over the
+declarations (`symInitLocalsAux_eq_foldr`). -/
 def symInitLocalsAux (n : Nat) (decls : List LocalDecl) (args : List SymVal) : List SymSlot :=
-  @Nat.rec (fun _ => List LocalDecl → Nat → List SymVal → List SymSlot)
-    (fun _ _ _ => [])
-    (fun _ ih decls n args =>
-      match decls with
-      | [] => []
-      | _ :: decls' =>
-        match n, args with
-        | .zero, args => .uninit :: ih decls' 1 args
-        | .succ idx, arg :: restArgs => .init arg :: ih decls' (Nat.add idx 1) restArgs
-        | .succ idx, [] => .dead :: ih decls' (Nat.add idx 1) [])
-    (length decls) decls n args
+  forceFoldr symInitLocalsStep (fun _ _ => []) decls n args
+
+theorem symInitLocalsAux_eq_foldr (n : Nat) (decls : List LocalDecl) (args : List SymVal) :
+    symInitLocalsAux n decls args = decls.foldr symInitLocalsStep (fun _ _ => []) n args := by
+  unfold symInitLocalsAux
+  rw [forceFoldr_eq]
 
 /-- Symbolic entry state of `cfg.body` on symbolic arguments `args`. -/
 def symProgEntry (cfg : SymConfig) (args : List SymVal) : SymProg :=
@@ -975,7 +1108,7 @@ def symOperand (globals : List CapturedAllocation) (layouts : LayoutTable)
       | some (.init v) =>
         match v.containsUninit with
         | false =>
-          match set? locals p.local_ .uninit with
+          match symSet? locals p.local_ .uninit with
           | some locals' => some (v, locals')
           | none => none
         | true => none
@@ -1004,25 +1137,35 @@ def symOperand (globals : List CapturedAllocation) (layouts : LayoutTable)
     | _ => none
 
 /-- Symbolic `evalOperands` / `evalOperandsWithBodyCast` over `symOperand`, by
-`@Nat.rec` on the number of operands (see `symInitLocalsAux`: a `List.foldr`
-whose result is applied to `locals` would make `whnf` walk the shared
-`SymScalar` expressions in `locals` as trees on every unfolding). -/
+`forceFoldr` over the operands (`symOperands_eq_foldr`; see `forceFoldr` for
+why not `List.foldr` applied to `locals`). -/
 def symOperands (globals : List CapturedAllocation) (layouts : LayoutTable)
     (decls : List LocalDecl) (locals : List SymSlot) (ops : List Operand) :
     Option (List SymVal × List SymSlot) :=
-  @Nat.rec (fun _ => List Operand → List SymSlot → Option (List SymVal × List SymSlot))
-    (fun _ locals => some ([], locals))
-    (fun _ ih ops locals =>
-      match ops with
-      | [] => some ([], locals)
-      | op :: ops' =>
-        match symOperand globals layouts decls locals op with
-        | some (v, locals₁) =>
-          match ih ops' locals₁ with
-          | some (vs, locals₂) => some (v :: vs, locals₂)
-          | none => none
-        | none => none)
-    (length ops) ops locals
+  forceFoldr
+    (fun op ih locals =>
+      match symOperand globals layouts decls locals op with
+      | some (v, locals₁) =>
+        match ih locals₁ with
+        | some (vs, locals₂) => some (v :: vs, locals₂)
+        | none => none
+      | none => none)
+    (fun locals => some ([], locals)) ops locals
+
+theorem symOperands_eq_foldr (globals : List CapturedAllocation) (layouts : LayoutTable)
+    (decls : List LocalDecl) (locals : List SymSlot) (ops : List Operand) :
+    symOperands globals layouts decls locals ops =
+      ops.foldr
+        (fun op ih locals =>
+          match symOperand globals layouts decls locals op with
+          | some (v, locals₁) =>
+            match ih locals₁ with
+            | some (vs, locals₂) => some (v :: vs, locals₂)
+            | none => none
+          | none => none)
+        (fun locals => some ([], locals)) locals := by
+  unfold symOperands
+  rw [forceFoldr_eq]
 
 /-- Extract a list of symbolic scalars from symbolic values (for scalar aggregates). -/
 def symValsAsScalars? (vs : List SymVal) : Option (List SymScalar) :=
@@ -1123,44 +1266,6 @@ def symAggDiscriminant? (variantIdx fieldCount : Nat) (place : Place)
       | false => none
     | _ => some ⟨variantIdx, 8⟩
   | none => some ⟨variantIdx, 8⟩
-
-/-! ### Head Forcing
-
-Continuation-passing helpers that rebuild a value from its head constructor
-before passing it on, so the continuation receives the reduced value instead of
-a term that still refers to the state it was computed from. Each is
-extensionally the identity (`force*Head_eq`); see "Eager CPS State Forcing"
-below for how runs use them. -/
-
-/-- Rebuild `b` from its boolean constructor (`false` / `true`) before passing
-it to `k`, preventing lazy `operandIsSigned` / `resolveIntrinsic*Signed` thunks
-from being captured inside `SymScalar` AST nodes. -/
-def forceBoolHead {α : Type} (b : Bool) (k : Bool → α) : α :=
-  match b with
-  | false => k false
-  | true => k true
-
-theorem forceBoolHead_eq {α : Type} (b : Bool) (k : Bool → α) :
-    forceBoolHead b k = k b := by
-  cases b <;> rfl
-
-/-- Rebuild `n` from its head constructor before passing it to `k`. -/
-def forceNatHead {α : Type} (n : Nat) (k : Nat → α) : α :=
-  @Nat.casesOn (fun _ => α) n (k 0) (fun m => k (Nat.succ m))
-
-theorem forceNatHead_eq {α : Type} (n : Nat) (k : Nat → α) :
-    forceNatHead n k = k n := by
-  cases n <;> rfl
-
-/-- Rebuild `o` from its head constructor before passing it to `k`. -/
-def forceOptionHead {β α : Type} (o : Option β) (k : Option β → α) : α :=
-  match o with
-  | none => k none
-  | some x => k (some x)
-
-theorem forceOptionHead_eq {β α : Type} (o : Option β) (k : Option β → α) :
-    forceOptionHead o k = k o := by
-  cases o <;> rfl
 
 /-- Symbolic `evalRvalue`: `use` (including `bool` locals with `validBool`),
 `unaryOp` (`neg`, `not` on `bool`/int), `binaryOp` (all scalar arithmetic,
@@ -1264,14 +1369,14 @@ def symStmt (globals : List CapturedAllocation) (body : CapturedMir)
   | .storageLive loc =>
     match get? f.locals loc with
     | some _ =>
-      match set? f.locals loc .uninit with
+      match symSet? f.locals loc .uninit with
       | some locals' => some (f.advance locals', [])
       | none => none
     | none => none
   | .storageDead loc =>
     match get? f.locals loc with
     | some _ =>
-      match set? f.locals loc .dead with
+      match symSet? f.locals loc .dead with
       | some locals' => some (f.advance locals', [])
       | none => none
     | none => none
@@ -1281,7 +1386,7 @@ def symStmt (globals : List CapturedAllocation) (body : CapturedMir)
       match get? f.locals p.local_ with
       | some .dead => none
       | some _ =>
-        match set? f.locals p.local_ .uninit with
+        match symSet? f.locals p.local_ .uninit with
         | some locals' => some (f.advance locals', [])
         | none => none
       | none => none
@@ -1294,7 +1399,7 @@ def symStmt (globals : List CapturedAllocation) (body : CapturedMir)
         match get? locals₁ dst.local_ with
         | some .dead => none
         | some _ =>
-          match set? locals₁ dst.local_ (.init v) with
+          match symSet? locals₁ dst.local_ (.init v) with
           | some locals₂ => some (f.advance locals₂, cs)
           | none => none
         | none => none
@@ -1400,20 +1505,56 @@ def SymProg.jump (p : SymProg) (target : BasicBlockIdx) (locals' : List SymSlot)
 
 /-- Symbolic `SwitchInt` fork alternatives (explicit branches in order, then
 otherwise). Each explicit edge excludes all earlier branch values (`prior`),
-matching the first-match semantics of `lookupSwitchTarget`. Defined via
-`@Nat.rec` on `length bs` rather than an over-applied `List.foldr` so `whnf`
-never copies `prior` or shared `SymScalar` expressions on unfolding. -/
+matching the first-match semantics of `lookupSwitchTarget`
+(`symSwitchAltsAux_eq_foldr`). Defined by `forceFoldr` over the branches (see
+`forceFoldr` for why not `List.foldr` applied to `prior`), with the excluded
+values kept in a difference list `pre` (the list `pre []`): a left-nested
+`prior ++ [v₀] ++ ... ++ [vₖ]` would make reading the excluded values of the
+`k`-th edge cost `k` levels of `maxRecDepth` and `O(k²)` steps. -/
 def symSwitchAltsAux (p : SymProg) (d : SymScalar) (locals' : List SymSlot)
     (otherwise : BasicBlockIdx) (bs : List (Nat × BasicBlockIdx)) (prior : List Nat) :
     List (SymCond × SymProg) :=
-  @Nat.rec (fun _ => List (Nat × BasicBlockIdx) → List Nat → List (SymCond × SymProg))
-    (fun _ prior => [(.switchBranchOtherwise d prior, p.jump otherwise locals')])
-    (fun _ ih bs prior =>
-      match bs with
-      | [] => [(.switchBranchOtherwise d prior, p.jump otherwise locals')]
-      | vt :: rest =>
-        (.switchBranchEq d vt.1 prior, p.jump vt.2 locals') :: ih rest (prior ++ [vt.1]))
-    (length bs) bs prior
+  forceFoldr
+    (fun vt ih pre =>
+      (.switchBranchEq d vt.1 (pre []), p.jump vt.2 locals') :: ih (fun tl => pre (vt.1 :: tl)))
+    (fun pre => [(.switchBranchOtherwise d (pre []), p.jump otherwise locals')]) bs
+    (fun tl => prior ++ tl)
+
+private theorem symSwitchAltsAux_foldr_pre (p : SymProg) (d : SymScalar)
+    (locals' : List SymSlot) (otherwise : BasicBlockIdx) :
+    ∀ (bs : List (Nat × BasicBlockIdx)) (prior : List Nat) (pre : List Nat → List Nat),
+      (∀ tl, pre tl = prior ++ tl) →
+      bs.foldr
+          (fun vt ih pre =>
+            (SymCond.switchBranchEq d vt.1 (pre []), p.jump vt.2 locals') ::
+              ih (fun tl => pre (vt.1 :: tl)))
+          (fun pre => [(SymCond.switchBranchOtherwise d (pre []), p.jump otherwise locals')]) pre =
+        bs.foldr
+          (fun vt ih prior =>
+            (SymCond.switchBranchEq d vt.1 prior, p.jump vt.2 locals') :: ih (prior ++ [vt.1]))
+          (fun prior => [(SymCond.switchBranchOtherwise d prior, p.jump otherwise locals')]) prior
+  | [], prior, pre, h => by
+    show [(SymCond.switchBranchOtherwise d (pre []), p.jump otherwise locals')] =
+      [(SymCond.switchBranchOtherwise d prior, p.jump otherwise locals')]
+    rw [h [], List.append_nil]
+  | vt :: rest, prior, pre, h => by
+    show (SymCond.switchBranchEq d vt.1 (pre []), p.jump vt.2 locals') :: _ =
+      (SymCond.switchBranchEq d vt.1 prior, p.jump vt.2 locals') :: _
+    rw [h [], List.append_nil,
+      symSwitchAltsAux_foldr_pre p d locals' otherwise rest (prior ++ [vt.1])
+        (fun tl => pre (vt.1 :: tl))
+        (fun tl => (h (vt.1 :: tl)).trans (List.append_assoc prior [vt.1] tl).symm)]
+
+theorem symSwitchAltsAux_eq_foldr (p : SymProg) (d : SymScalar) (locals' : List SymSlot)
+    (otherwise : BasicBlockIdx) (bs : List (Nat × BasicBlockIdx)) (prior : List Nat) :
+    symSwitchAltsAux p d locals' otherwise bs prior =
+      bs.foldr
+        (fun vt ih prior =>
+          (.switchBranchEq d vt.1 prior, p.jump vt.2 locals') :: ih (prior ++ [vt.1]))
+        (fun prior => [(.switchBranchOtherwise d prior, p.jump otherwise locals')]) prior := by
+  unfold symSwitchAltsAux
+  rw [forceFoldr_eq]
+  exact symSwitchAltsAux_foldr_pre p d locals' otherwise bs prior _ (fun _ => rfl)
 
 /-- `symSwitchAltsAux` with the excluded-value accumulator first. -/
 def symSwitchAlts (p : SymProg) (d : SymScalar) (locals' : List SymSlot)
@@ -1461,7 +1602,7 @@ def symTerm (cfg : SymConfig) (p : SymProg) (body : CapturedMir) (term : Termina
             match get? caller.frame.locals caller.destination.local_ with
             | some .dead => .stuck
             | some _ =>
-              match set? caller.frame.locals caller.destination.local_ (.init v) with
+              match symSet? caller.frame.locals caller.destination.local_ (.init v) with
               | some locals' =>
                 .step
                   { frame := { caller.frame with
@@ -1480,7 +1621,7 @@ def symTerm (cfg : SymConfig) (p : SymProg) (body : CapturedMir) (term : Termina
       match get? p.frame.locals place.local_ with
       | some .dead => .stuck
       | some _ =>
-        match set? p.frame.locals place.local_ .uninit with
+        match symSet? p.frame.locals place.local_ .uninit with
         | some locals' => .step (p.jump target locals') []
         | none => .stuck
       | none => .stuck
@@ -1526,7 +1667,7 @@ def symTerm (cfg : SymConfig) (p : SymProg) (body : CapturedMir) (term : Termina
                   match get? locals' destination.local_ with
                   | some .dead => .stuck
                   | some _ =>
-                    match set? locals' destination.local_ (.init (.scalar r)) with
+                    match symSet? locals' destination.local_ (.init (.scalar r)) with
                     | some locals₂ => .step (p.jump targetBb locals₂) cs
                     | none => .stuck
                   | none => .stuck
@@ -1575,7 +1716,7 @@ def symProgStepBody (cfg : SymConfig) (body : CapturedMir)
         | some (f', cs) => .step { p with frame := f' } cs
         | none => .stuck
       | none =>
-        if p.frame.stmtIdx == length bb.statements then
+        if p.frame.stmtIdx == forceLength bb.statements then
           symTerm cfg p body bb.terminator
         else
           .stuck
@@ -1653,14 +1794,6 @@ its arity, node by node. The definitions below are shaped by both:
 * **List elements are forced in the discriminant of a `match`**, which returns
   before the loop continues, so the recursion depth of forcing a state does not
   grow with its number of locals or saved frames. -/
-
-/-- Fuel for the `@Nat.rec` loops of `forceListWith` and `forceDiffAppend`.
-The loops stop at the end of their list, and a loop that ran out of fuel would
-pass the rest of its list on unforced, so the fuel bounds how much of a list is
-forced and never changes a result (`forceListFuelWith_eq`,
-`forceDiffAppendFuel_eq`). `2 ^ 32` exceeds the length of any list of locals,
-saved frames, or side conditions that a proof can check. -/
-def forceListFuel : Nat := 4294967296
 
 /-- `forceListWith` with explicit `fuel`: rebuild the first `fuel` cells of a
 list, forcing each element with `fe`, before passing the list to `k`. -/
@@ -1991,19 +2124,33 @@ theorem symOperands_cons (globals : List CapturedAllocation) (layouts : LayoutTa
         match symOperands globals layouts decls locals₁ rest with
         | some (vs, locals₂) => some (v :: vs, locals₂)
         | none => none
-      | none => none := rfl
+      | none => none := by
+  have hRest := funext fun l => (symOperands_eq_foldr globals layouts decls l rest).symm
+  rw [symOperands_eq_foldr]
+  exact congrArg (fun ih => match symOperand globals layouts decls locals op with
+    | some (v, locals₁) =>
+      match ih locals₁ with
+      | some (vs, locals₂) => some (v :: vs, locals₂)
+      | none => none
+    | none => none) hRest
 theorem symInitLocalsAux_nil (n : Nat) (args : List SymVal) :
     symInitLocalsAux n [] args = [] := rfl
 theorem symInitLocalsAux_zero_cons (d : LocalDecl) (decls : List LocalDecl)
     (args : List SymVal) :
-    symInitLocalsAux 0 (d :: decls) args = .uninit :: symInitLocalsAux 1 decls args := rfl
+    symInitLocalsAux 0 (d :: decls) args = .uninit :: symInitLocalsAux 1 decls args := by
+  rw [symInitLocalsAux_eq_foldr, symInitLocalsAux_eq_foldr]
+  rfl
 theorem symInitLocalsAux_succ_cons_cons (idx : Nat) (d : LocalDecl) (decls : List LocalDecl)
     (a : SymVal) (rest : List SymVal) :
     symInitLocalsAux (idx + 1) (d :: decls) (a :: rest) =
-      .init a :: symInitLocalsAux (Nat.add idx 1) decls rest := rfl
+      .init a :: symInitLocalsAux (Nat.add idx 1) decls rest := by
+  rw [symInitLocalsAux_eq_foldr, symInitLocalsAux_eq_foldr]
+  rfl
 theorem symInitLocalsAux_succ_cons_nil (idx : Nat) (d : LocalDecl) (decls : List LocalDecl) :
     symInitLocalsAux (idx + 1) (d :: decls) [] =
-      .dead :: symInitLocalsAux (Nat.add idx 1) decls [] := rfl
+      .dead :: symInitLocalsAux (Nat.add idx 1) decls [] := by
+  rw [symInitLocalsAux_eq_foldr, symInitLocalsAux_eq_foldr]
+  rfl
 
 theorem length_symSlotsEval (env : SymEnv) :
     ∀ l : List SymSlot, (symSlotsEval env l).length = l.length
@@ -2322,6 +2469,7 @@ theorem symOperand_sound {globals : List CapturedAllocation} {layouts : LayoutTa
           | false =>
             rw [hc] at h
             dsimp only at h
+            rw [symSet?_eq] at h
             cases hs : set? locals loc .uninit with
             | none => rw [hs] at h; nomatch h
             | some l' =>
@@ -3454,6 +3602,7 @@ theorem symStmt_sound_over {cfg : SymConfig} {base : Memory} (hMem : SymMemCompa
         dsimp only at h
         dsimp only [Option.map]
         rw [set?_symSlotsEval_uninit]
+        rw [symSet?_eq] at h
         cases hs : set? p.frame.locals loc .uninit with
         | none => rw [hs] at h; nomatch h
         | some l' =>
@@ -3473,6 +3622,7 @@ theorem symStmt_sound_over {cfg : SymConfig} {base : Memory} (hMem : SymMemCompa
         dsimp only at h
         dsimp only [Option.map]
         rw [set?_symSlotsEval_dead]
+        rw [symSet?_eq] at h
         cases hs : set? p.frame.locals loc .dead with
         | none => rw [hs] at h; nomatch h
         | some l' =>
@@ -3499,6 +3649,7 @@ theorem symStmt_sound_over {cfg : SymConfig} {base : Memory} (hMem : SymMemCompa
             dsimp only at h
             dsimp only [Option.map, SymSlot.eval]
             rw [set?_symSlotsEval_uninit]
+            rw [symSet?_eq] at h
             cases hs : set? p.frame.locals dloc .uninit with
             | none => rw [hs] at h; nomatch h
             | some l' =>
@@ -3526,6 +3677,7 @@ theorem symStmt_sound_over {cfg : SymConfig} {base : Memory} (hMem : SymMemCompa
             | dead => nomatch h
             | uninit | init _ =>
               dsimp only at h
+              rw [symSet?_eq] at h
               cases hs : set? locals₁ dloc (.init v) with
               | none => rw [hs] at h; nomatch h
               | some l₂ =>
@@ -4213,6 +4365,7 @@ theorem symTerm_step_sound_obs_over {cfg : SymConfig} {base : Memory}
                   | dead => nomatch h
                   | uninit | init _ =>
                     dsimp only at h
+                    rw [symSet?_eq] at h
                     cases hw : set? cf.locals dloc (.init v) with
                     | none => rw [hw] at h; nomatch h
                     | some l' =>
@@ -4241,6 +4394,7 @@ theorem symTerm_step_sound_obs_over {cfg : SymConfig} {base : Memory}
           | dead => nomatch h
           | uninit | init _ =>
             dsimp only at h
+            rw [symSet?_eq] at h
             cases hw : set? p.frame.locals dloc .uninit with
             | none => rw [hw] at h; nomatch h
             | some l' =>
@@ -4317,6 +4471,7 @@ theorem symTerm_step_sound_obs_over {cfg : SymConfig} {base : Memory}
                         | dead => nomatch h
                         | uninit | init _ =>
                           dsimp only at h
+                          rw [symSet?_eq] at h
                           cases hw : set? locals' dloc (.init (.scalar res)) with
                           | none => rw [hw] at h; nomatch h
                           | some l₂ =>
@@ -4432,10 +4587,14 @@ theorem symTerm_ret_sound {cfg : SymConfig} {p : SymProg} {body : CapturedMir}
         MirStepNode.retNormal (v.eval env) (p.toMachineState cfg env).memory :=
   symTerm_ret_sound_over (symMemCompat_entry cfg) h env
 
-theorem symSwitchAlts_sound (p : SymProg) (d : SymScalar) (l : List SymSlot)
+private theorem symSwitchAlts_foldr_sound (p : SymProg) (d : SymScalar) (l : List SymSlot)
     (o : BasicBlockIdx) (env : SymEnv) :
     ∀ (prior : List Nat) (bs : List (Nat × BasicBlockIdx)) (c : SymCond) (q : SymProg),
-      (c, q) ∈ symSwitchAlts p d l o prior bs → c.holds env →
+      (c, q) ∈ bs.foldr
+        (fun vt ih prior =>
+          (SymCond.switchBranchEq d vt.1 prior, p.jump vt.2 l) :: ih (prior ++ [vt.1]))
+        (fun prior => [(SymCond.switchBranchOtherwise d prior, p.jump o l)]) prior →
+      c.holds env →
       (∀ u, u ∈ prior → (d.eval env).bits ≠ u) ∧
         q = p.jump (lookupSwitchTarget (d.eval env).bits bs o) l
   | prior, [], c, q, hm, hh => by
@@ -4451,7 +4610,7 @@ theorem symSwitchAlts_sound (p : SymProg) (d : SymScalar) (l : List SymSlot)
         | true => t | false => lookupSwitchTarget (d.eval env).bits rest o) l
       rw [nat_beq_true_of_eq hv]
     | tail _ hm' =>
-      obtain ⟨hp, hq⟩ := symSwitchAlts_sound p d l o env (prior ++ [v]) rest c q hm' hh
+      obtain ⟨hp, hq⟩ := symSwitchAlts_foldr_sound p d l o env (prior ++ [v]) rest c q hm' hh
       have hne : (d.eval env).bits ≠ v :=
         hp v (List.mem_append_right prior (List.Mem.head []))
       refine ⟨fun u hu => hp u (List.mem_append_left [v] hu), ?_⟩
@@ -4460,6 +4619,17 @@ theorem symSwitchAlts_sound (p : SymProg) (d : SymScalar) (l : List SymSlot)
         p.jump (match Nat.beq (d.eval env).bits v with
           | true => t | false => lookupSwitchTarget (d.eval env).bits rest o) l
       rw [nat_beq_false_of_ne hne]
+
+theorem symSwitchAlts_sound (p : SymProg) (d : SymScalar) (l : List SymSlot)
+    (o : BasicBlockIdx) (env : SymEnv) :
+    ∀ (prior : List Nat) (bs : List (Nat × BasicBlockIdx)) (c : SymCond) (q : SymProg),
+      (c, q) ∈ symSwitchAlts p d l o prior bs → c.holds env →
+      (∀ u, u ∈ prior → (d.eval env).bits ≠ u) ∧
+        q = p.jump (lookupSwitchTarget (d.eval env).bits bs o) l := by
+  intro prior bs c q hm hh
+  unfold symSwitchAlts at hm
+  rw [symSwitchAltsAux_eq_foldr] at hm
+  exact symSwitchAlts_foldr_sound p d l o env prior bs c q hm hh
 
 theorem symTerm_branch_sound_obs_over {cfg : SymConfig} {base : Memory}
     (hMem : SymMemCompat cfg base) {p : SymProg} {body : CapturedMir}
@@ -4651,6 +4821,7 @@ theorem symProgStep_dispatch_over {cfg : SymConfig} (base : Memory) {p : SymProg
       | none =>
         rw [hs] at h
         dsimp only at h ⊢
+        rw [forceLength_eq] at h
         revert h
         refine Anneal.Firewall.ite_eq_elim_imp (fun hLen hTerm => ?_) (fun _ hStuck => absurd hStuck.symm hr)
         rw [Anneal.ParametricCore.ite_prop_pos hLen]
@@ -6000,6 +6171,7 @@ theorem symTerm_call_ub_of_not_conds {cfg : SymConfig} {p : SymProg} {body : Cap
                     | dead => nomatch h
                     | uninit | init _ =>
                       dsimp only at h
+                      rw [symSet?_eq] at h
                       cases hw : set? locals' dloc (.init (.scalar res)) with
                       | none => rw [hw] at h; nomatch h
                       | some l₂ =>
@@ -7128,6 +7300,7 @@ theorem symStmt_ub_of_not_conds {cfg : SymConfig} {p : SymProg} {body : Captured
             | dead => nomatch h
             | uninit | init _ =>
               dsimp only at h
+              rw [symSet?_eq] at h
               cases hs : set? locals₁ dloc (.init v) with
               | none => rw [hs] at h; nomatch h
               | some _ => rw [hs] at h; injection h with h; injection h with _ h2
@@ -7344,51 +7517,138 @@ converged counterpart of `#4439`'s `symRunPaths`): every leaf records its
 accumulated path / side conditions, its symbolic return value, and its final
 program point. Soundness needs only ONE leaf whose conditions hold for a given
 environment (first-match `SwitchInt` edge conditions make leaves mutually
-exclusive per environment). Defined by `@Nat.rec` on the fuel and `List.foldr`
-over fork alternatives, so explorations reduce by `rfl`. -/
+exclusive per environment). Defined by `@Nat.rec` on the fuel and a
+tail-recursive loop over fork alternatives (`symExploreAltsLoop`), so
+explorations reduce by `rfl`. -/
 
 /-- A returned exploration leaf: conditions, return value, final program. -/
 abbrev SymLeaf := List SymCond × SymVal × SymProg
 
-/-- Combine the explorations of fork alternatives (`none` if any fails),
-forcing each alternative's `SymProg` (`forceSymProg`) in the discriminant of a
-`match` via `@Nat.rec` on `length alts`. -/
-def symExploreAlts (ih : List SymCond → SymProg → Option (List SymLeaf)) (pc : List SymCond)
+/-- Specification of `symExploreAltsLoop`: explore each fork alternative with
+`child` (after forcing its state), and combine the leaves (`none` if any
+alternative fails). -/
+def symExploreAltsSpec (child : SymCond → SymProg → Option (List SymLeaf))
     (alts : List (SymCond × SymProg)) : Option (List SymLeaf) :=
-  @Nat.rec (fun _ => List (SymCond × SymProg) → Option (List SymLeaf))
-    (fun _ => some [])
-    (fun _ recAlts alts =>
+  alts.foldr
+    (fun cq acc =>
+      match forceSymProg cq.2 some with
+      | some q' =>
+        match child cq.1 q', acc with
+        | some l₁, some l₂ => some (l₁ ++ l₂)
+        | _, _ => none
+      | none => none)
+    (some [])
+
+theorem symExploreAltsSpec_congr {child₁ child₂ : SymCond → SymProg → Option (List SymLeaf)}
+    (h : ∀ c q, child₁ c q = child₂ c q) (alts : List (SymCond × SymProg)) :
+    symExploreAltsSpec child₁ alts = symExploreAltsSpec child₂ alts := by
+  have hc : child₁ = child₂ := funext fun c => funext fun q => h c q
+  rw [hc]
+
+/-- Tail-recursive fork-alternative explorer: forces each alternative's state
+(`forceSymProg`), explores it with `child`, and appends its leaves to the
+difference list `leaves` (`forceDiffAppend`), each in the discriminant of a
+`match`, so the recursion depth of `whnf` does not grow with the number of
+alternatives (`@Nat.rec` on `fuel`, falling back to `symExploreAltsSpec`). -/
+def symExploreAltsLoop (child : SymCond → SymProg → Option (List SymLeaf)) (fuel : Nat) :
+    List (SymCond × SymProg) → (List SymLeaf → List SymLeaf) → Option (List SymLeaf) :=
+  @Nat.rec
+    (fun _ => List (SymCond × SymProg) → (List SymLeaf → List SymLeaf) → Option (List SymLeaf))
+    (fun alts leaves => (symExploreAltsSpec child alts).map leaves)
+    (fun _ loop alts leaves =>
       match alts with
-      | [] => some []
+      | [] => some (leaves [])
       | cq :: rest =>
         match forceSymProg cq.2 some with
         | some q' =>
-          match ih (pc ++ [cq.1]) q', recAlts rest with
-          | some l₁, some l₂ => some (l₁ ++ l₂)
-          | _, _ => none
+          match child cq.1 q' with
+          | some l₁ =>
+            match forceDiffAppend l₁ leaves some with
+            | some leaves' => loop rest leaves'
+            | none => none
+          | none => none
         | none => none)
-    (length alts) alts
+    fuel
+
+theorem symExploreAltsLoop_eq (child : SymCond → SymProg → Option (List SymLeaf)) :
+    ∀ (fuel : Nat) (alts : List (SymCond × SymProg)) (leaves : List SymLeaf → List SymLeaf)
+      (pre : List SymLeaf),
+      (∀ tl, leaves tl = pre ++ tl) →
+      symExploreAltsLoop child fuel alts leaves =
+        (symExploreAltsSpec child alts).map (fun l => pre ++ l)
+  | 0, alts, leaves, pre, h => by
+    have hl : leaves = fun l => pre ++ l := funext h
+    subst hl
+    rfl
+  | _ + 1, [], leaves, pre, h => by
+    show some (leaves []) = some (pre ++ [])
+    rw [h []]
+  | fuel + 1, (c, q) :: rest, leaves, pre, h => by
+    change (match forceSymProg q some with
+      | some q' =>
+        match child c q' with
+        | some l₁ =>
+          match forceDiffAppend l₁ leaves some with
+          | some leaves' => symExploreAltsLoop child fuel rest leaves'
+          | none => none
+        | none => none
+      | none => none) =
+      (match forceSymProg q some with
+      | some q' =>
+        match child c q', symExploreAltsSpec child rest with
+        | some l₁, some l₂ => some (l₁ ++ l₂)
+        | _, _ => none
+      | none => none).map (fun l => pre ++ l)
+    rw [forceSymProg_eq q some]
+    dsimp only
+    cases child c q with
+    | none => rfl
+    | some l₁ =>
+      dsimp only
+      rw [forceDiffAppend_eq l₁ leaves some]
+      dsimp only
+      rw [symExploreAltsLoop_eq child fuel rest (fun tl => leaves (l₁ ++ tl)) (pre ++ l₁)
+        (fun tl => (h (l₁ ++ tl)).trans (List.append_assoc pre l₁ tl).symm)]
+      cases symExploreAltsSpec child rest with
+      | none => rfl
+      | some l₂ =>
+        show some ((pre ++ l₁) ++ l₂) = some (pre ++ (l₁ ++ l₂))
+        rw [List.append_assoc]
+
+theorem symExploreAltsLoop_eq_spec (child : SymCond → SymProg → Option (List SymLeaf))
+    (alts : List (SymCond × SymProg)) :
+    symExploreAltsLoop child forceListFuel alts (fun tl => tl) = symExploreAltsSpec child alts := by
+  rw [symExploreAltsLoop_eq child forceListFuel alts (fun tl => tl) [] (fun _ => rfl)]
+  cases symExploreAltsSpec child alts <;> rfl
+
+/-- Combine the explorations of fork alternatives (`none` if any fails), forcing
+each alternative's `SymProg` (`forceSymProg`); tail-recursive in the number of
+alternatives (`symExploreAltsLoop`, `symExploreAlts_eq_spec`). -/
+def symExploreAlts (ih : List SymCond → SymProg → Option (List SymLeaf)) (pc : List SymCond)
+    (alts : List (SymCond × SymProg)) : Option (List SymLeaf) :=
+  symExploreAltsLoop (fun c q => ih (pc ++ [c]) q) forceListFuel alts (fun tl => tl)
+
+theorem symExploreAlts_eq_spec (ih : List SymCond → SymProg → Option (List SymLeaf))
+    (pc : List SymCond) (alts : List (SymCond × SymProg)) :
+    symExploreAlts ih pc alts = symExploreAltsSpec (fun c q => ih (pc ++ [c]) q) alts :=
+  symExploreAltsLoop_eq_spec _ alts
 
 /-- Accumulator-passing fork-alternative explorer: forces each alternative's
 `SymProg` (`forceSymProg`) and extends the difference list `acc` with `cq.1`
-without creating a left-nested `List.append` chain. -/
+without creating a left-nested `List.append` chain; tail-recursive in the
+number of alternatives (`symExploreAltsLoop`). -/
 def symExploreAltsAcc
     (ih : (List SymCond → List SymCond) → SymProg → Option (List SymLeaf))
     (acc : List SymCond → List SymCond)
     (alts : List (SymCond × SymProg)) : Option (List SymLeaf) :=
-  @Nat.rec (fun _ => List (SymCond × SymProg) → Option (List SymLeaf))
-    (fun _ => some [])
-    (fun _ recAlts alts =>
-      match alts with
-      | [] => some []
-      | cq :: rest =>
-        match forceSymProg cq.2 some with
-        | some q' =>
-          match ih (fun tl => acc (cq.1 :: tl)) q', recAlts rest with
-          | some l₁, some l₂ => some (l₁ ++ l₂)
-          | _, _ => none
-        | none => none)
-    (length alts) alts
+  symExploreAltsLoop (fun c q => ih (fun tl => acc (c :: tl)) q) forceListFuel alts (fun tl => tl)
+
+theorem symExploreAltsAcc_eq_spec
+    (ih : (List SymCond → List SymCond) → SymProg → Option (List SymLeaf))
+    (acc : List SymCond → List SymCond) (alts : List (SymCond × SymProg)) :
+    symExploreAltsAcc ih acc alts =
+      symExploreAltsSpec (fun c q => ih (fun tl => acc (c :: tl)) q) alts :=
+  symExploreAltsLoop_eq_spec _ alts
 
 theorem symExploreAltsAcc_eq
     {ihAcc : (List SymCond → List SymCond) → SymProg → Option (List SymLeaf)}
@@ -7399,25 +7659,10 @@ theorem symExploreAltsAcc_eq
     (hacc : ∀ tl, acc tl = pre ++ tl) :
     ∀ alts : List (SymCond × SymProg),
       symExploreAltsAcc ihAcc acc alts = symExploreAlts ih pre alts
-  | [] => rfl
-  | (c, q) :: rest => by
-    change (match forceSymProg q some with
-      | some q' =>
-        match ihAcc (fun tl => acc (c :: tl)) q', symExploreAltsAcc ihAcc acc rest with
-        | some l₁, some l₂ => some (l₁ ++ l₂)
-        | _, _ => none
-      | none => none) =
-      (match forceSymProg q some with
-      | some q' =>
-        match ih (pre ++ [c]) q', symExploreAlts ih pre rest with
-        | some l₁, some l₂ => some (l₁ ++ l₂)
-        | _, _ => none
-      | none => none)
-    rw [forceSymProg_eq q some]
-    dsimp only
-    rw [hih (fun tl => acc (c :: tl)) (pre ++ [c]) q
-        (fun tl => (hacc (c :: tl)).trans (List.append_assoc pre [c] tl).symm),
-      symExploreAltsAcc_eq hih hacc rest]
+  | alts => by
+    rw [symExploreAltsAcc_eq_spec, symExploreAlts_eq_spec]
+    exact symExploreAltsSpec_congr (fun c q => hih (fun tl => acc (c :: tl)) (pre ++ [c]) q
+      (fun tl => (hacc (c :: tl)).trans (List.append_assoc pre [c] tl).symm)) alts
 
 /-- Accumulator-passing core of `symExplore`: explores all symbolic paths from
 `p` within `fuel` steps per path, keeping accumulated conditions in the
@@ -7469,24 +7714,10 @@ theorem symExploreAltsAcc_congr
     {acc₁ acc₂ : List SymCond → List SymCond} (hacc : ∀ tl, acc₁ tl = acc₂ tl) :
     ∀ alts : List (SymCond × SymProg),
       symExploreAltsAcc ih acc₁ alts = symExploreAltsAcc ih acc₂ alts
-  | [] => rfl
-  | (c, q) :: rest => by
-    change (match forceSymProg q some with
-      | some q' =>
-        match ih (fun tl => acc₁ (c :: tl)) q', symExploreAltsAcc ih acc₁ rest with
-        | some l₁, some l₂ => some (l₁ ++ l₂)
-        | _, _ => none
-      | none => none) =
-      (match forceSymProg q some with
-      | some q' =>
-        match ih (fun tl => acc₂ (c :: tl)) q', symExploreAltsAcc ih acc₂ rest with
-        | some l₁, some l₂ => some (l₁ ++ l₂)
-        | _, _ => none
-      | none => none)
-    rw [forceSymProg_eq q some]
-    dsimp only
-    rw [hih (fun tl => acc₁ (c :: tl)) (fun tl => acc₂ (c :: tl)) q (fun tl => hacc (c :: tl)),
-      symExploreAltsAcc_congr hih hacc rest]
+  | alts => by
+    rw [symExploreAltsAcc_eq_spec, symExploreAltsAcc_eq_spec]
+    exact symExploreAltsSpec_congr (fun c q => hih (fun tl => acc₁ (c :: tl))
+      (fun tl => acc₂ (c :: tl)) q (fun tl => hacc (c :: tl))) alts
 
 theorem symExploreAcc_congr (cfg : SymConfig) :
     ∀ (n : Nat) {acc₁ acc₂ : List SymCond → List SymCond} (p : SymProg),
@@ -7584,10 +7815,10 @@ theorem symExplore_succ (cfg : SymConfig) (n : Nat) (pc : List SymCond) (p : Sym
       (fun tl => (List.append_assoc pc cs tl).symm) alts
   | stuck => rfl
 
-theorem symExploreAlts_mem {ih : List SymCond → SymProg → Option (List SymLeaf)}
+private theorem symExploreAltsSpec_mem {ih : List SymCond → SymProg → Option (List SymLeaf)}
     {pc : List SymCond} :
     ∀ {alts : List (SymCond × SymProg)} {leaves : List SymLeaf} {l : SymLeaf},
-      symExploreAlts ih pc alts = some leaves → l ∈ leaves →
+      symExploreAltsSpec (fun c q => ih (pc ++ [c]) q) alts = some leaves → l ∈ leaves →
       ∃ c q sub, (c, q) ∈ alts ∧ ih (pc ++ [c]) q = some sub ∧ l ∈ sub
   | [], leaves, l, h, hm => by
     have h' : some ([] : List SymLeaf) = some leaves := h
@@ -7597,7 +7828,7 @@ theorem symExploreAlts_mem {ih : List SymCond → SymProg → Option (List SymLe
   | (c, q) :: rest, leaves, l, h, hm => by
     have h' : (match forceSymProg q some with
         | some q' =>
-          match ih (pc ++ [c]) q', symExploreAlts ih pc rest with
+          match ih (pc ++ [c]) q', symExploreAltsSpec (fun c q => ih (pc ++ [c]) q) rest with
           | some l₁, some l₂ => some (l₁ ++ l₂)
           | _, _ => none
         | none => none) = some leaves := h
@@ -7606,7 +7837,7 @@ theorem symExploreAlts_mem {ih : List SymCond → SymProg → Option (List SymLe
     cases h1 : ih (pc ++ [c]) q with
     | none => rw [h1] at h'; nomatch h'
     | some l₁ =>
-      cases h2 : symExploreAlts ih pc rest with
+      cases h2 : symExploreAltsSpec (fun c q => ih (pc ++ [c]) q) rest with
       | none => rw [h1, h2] at h'; nomatch h'
       | some l₂ =>
         rw [h1, h2] at h'
@@ -7614,8 +7845,17 @@ theorem symExploreAlts_mem {ih : List SymCond → SymProg → Option (List SymLe
         subst h''
         rcases List.mem_append.mp hm with hl | hl
         · exact ⟨c, q, l₁, List.Mem.head _, h1, hl⟩
-        · obtain ⟨c', q', sub, hmem, hih, hl'⟩ := symExploreAlts_mem h2 hl
+        · obtain ⟨c', q', sub, hmem, hih, hl'⟩ := symExploreAltsSpec_mem h2 hl
           exact ⟨c', q', sub, List.Mem.tail _ hmem, hih, hl'⟩
+
+theorem symExploreAlts_mem {ih : List SymCond → SymProg → Option (List SymLeaf)}
+    {pc : List SymCond} :
+    ∀ {alts : List (SymCond × SymProg)} {leaves : List SymLeaf} {l : SymLeaf},
+      symExploreAlts ih pc alts = some leaves → l ∈ leaves →
+      ∃ c q sub, (c, q) ∈ alts ∧ ih (pc ++ [c]) q = some sub ∧ l ∈ sub := by
+  intro alts leaves l h hm
+  rw [symExploreAlts_eq_spec] at h
+  exact symExploreAltsSpec_mem h hm
 
 /-- Every leaf's conditions extend the starting conditions. -/
 theorem symExplore_prefix (cfg : SymConfig) :
@@ -8584,7 +8824,19 @@ stop scaling:
 * `symProgRunSteps_sharedScalars69_oneShot_canary`: a run whose scalars share
   subterms twenty levels deep (`2 ^ 20` nodes as a tree) through an aggregate
   and an inline call, which needs `symOperands` and `symInitLocalsAux` to keep
-  `whnf` from copying their arguments. -/
+  `whnf` from copying their arguments (`forceFoldr`).
+* The `forall` variants of the call and shared-scalar runs, and the
+  `symExplore` / `symExploreChunks` / `symRunChunks` canaries over them and over
+  a shared-scalar `SwitchInt`: the same guards for the path explorers and chunk
+  runners.
+* `symProgRunSteps_wideFrame300_forall_canary`,
+  `symProgRunSteps_longBlock301_forall_canary`,
+  `symProgRunSteps_wideSwitch300_forall_canary`, and
+  `symExplore_wideSwitch300_oneShot_canary`: a frame of 300 locals, a block of
+  301 statements, and a 300-way `SwitchInt`, which need every list the engine
+  walks to be walked with a recursion depth independent of its length
+  (`forceLength`, `symSet?`, `forceFoldr`, `symSwitchAltsAux`,
+  `symExploreAltsLoop`). -/
 
 private def canaryU8Layout : TypeLayout :=
   { size := { bytes := 1 }
@@ -9058,5 +9310,150 @@ theorem symExploreChunks_sharedSwitch_forall_canary (b : SymScalar) :
         (symProgEntry canarySharedSwitchCfg [.scalar b])).map
       (fun ls => ls.map (fun l => l.1.length)) =
       some [25, 25, 25, 25, 25, 25, 25] := rfl
+
+/-! ### Wide frames, long blocks, and wide switches
+
+The canaries below guard the recursion depth of `whnf` against the size of a
+frame, a block, or a `SwitchInt`: each needs more than the default
+`maxRecDepth` when the engine computes a `List.length` (the trusted `set?`
+bounds check, the end-of-block test, or a `@Nat.rec` on the length of a list),
+recurses on a list in non-tail position, or left-nests `List.append`. -/
+
+/-- `n` copies of `x` in front of `acc` (built by a tail-recursive loop). -/
+private def canaryRepeat {β : Type} (n : Nat) (x : β) (acc : List β) : List β :=
+  @Nat.rec (fun _ => List β → List β) (fun acc => acc) (fun _ ih acc => ih (x :: acc)) n acc
+
+/-- `[0, 1, ..., n - 1]` (built by a tail-recursive loop). -/
+private def canaryRange (n : Nat) : List Nat :=
+  @Nat.rec (fun _ => List Nat → List Nat) (fun acc => acc) (fun k ih acc => ih (k :: acc)) n []
+
+/-- `[(0, t), (1, t), ..., (n - 1, t)]` (built by a tail-recursive loop). -/
+private def canarySwitchBranches (n t : Nat) : List (Nat × BasicBlockIdx) :=
+  @Nat.rec (fun _ => List (Nat × BasicBlockIdx) → List (Nat × BasicBlockIdx)) (fun acc => acc)
+    (fun k ih acc => ih ((k, t) :: acc)) n []
+
+private def canaryU8Body (name : String) (nTemps : Nat) (bbs : List BasicBlockData) :
+    CapturedMir :=
+  { defPath := name
+    phase := .runtimePostCleanup
+    role := .subject
+    argCount := 1
+    localDecls :=
+      canaryDecl canaryU8Ty "_0" :: canaryDecl canaryU8Ty "b" ::
+        canaryRepeat nTemps (canaryDecl canaryU8Ty "t") []
+    basicBlocks := bbs
+    fnAbi :=
+      { args := [{ layout := canaryU8Layout, mode := .direct }]
+        ret := { layout := canaryU8Layout, mode := .direct }
+        conv := .rust
+        canUnwind := false }
+    layouts := canaryCallsLayouts
+    allocations := [] }
+
+/-- 300 locals; `_299` is written and read in the only block. -/
+private def canaryWideFrameBody : CapturedMir :=
+  canaryU8Body "canary::wide_frame" 298
+    [ { statements :=
+          [ canaryStmt (.storageLive 299)
+          , canaryStmt (.assign (canaryLocalPlace 299) (.use (.copy (canaryLocalPlace 1))))
+          , canaryStmt (.assign (canaryLocalPlace 0) (.use (.copy (canaryLocalPlace 299))))
+          , canaryStmt (.storageDead 299) ]
+        terminator := canaryTerm .return_
+        isCleanup := false } ]
+
+private def canaryWideFrameCfg : SymConfig := { body := canaryWideFrameBody, callees := [] }
+
+private def canaryWideFrameFin (b : SymScalar) : SymProg :=
+  { frame :=
+      { blockIdx := 0, stmtIdx := 4
+        locals := .init (.scalar b) :: .init (.scalar b) :: canaryRepeat 298 .dead [] }
+    stack := []
+    active := none }
+
+set_option maxHeartbeats 10000 in
+/-- Regression canary: a run over a frame with 300 locals checks with a single
+`rfl` for an arbitrary symbolic input `b`. Entering the frame
+(`symInitLocalsAux`), updating `_299` (`symSet?` rather than the trusted
+`set?`, whose bounds check computes `List.length`), and forcing the frame
+(`forceSymProg`) each need a recursion depth independent of the number of
+locals; with `List.length` the default `maxRecDepth` caps frames at about 150
+locals. -/
+theorem symProgRunSteps_wideFrame300_forall_canary (b : SymScalar) :
+    symProgRunSteps canaryWideFrameCfg 5 (symProgEntry canaryWideFrameCfg [.scalar b]) =
+      .ret (.scalar b) (canaryWideFrameFin b) [] := rfl
+
+/-- One block of 300 `nop`s followed by `_0 = copy _1` and a return. -/
+private def canaryLongBlockBody : CapturedMir :=
+  canaryU8Body "canary::long_block" 0
+    [ { statements :=
+          canaryRepeat 300 (canaryStmt .nop)
+            [canaryStmt (.assign (canaryLocalPlace 0) (.use (.copy (canaryLocalPlace 1))))]
+        terminator := canaryTerm .return_
+        isCleanup := false } ]
+
+private def canaryLongBlockCfg : SymConfig := { body := canaryLongBlockBody, callees := [] }
+
+/-- The state before the last statement (index `300`) of the long block. -/
+private def canaryLongBlockAt (b : SymScalar) (i : Nat) (l0 : SymSlot) : SymProg :=
+  { frame := { blockIdx := 0, stmtIdx := i, locals := [l0, .init (.scalar b)] }
+    stack := []
+    active := none }
+
+set_option maxHeartbeats 5000 in
+/-- Regression canary: the last statement and the return of a block of 301
+statements check with a single `rfl` for an arbitrary symbolic input `b`. The
+end-of-block test compares the statement index with `forceLength
+bb.statements`; with `List.length` the default `maxRecDepth` caps blocks at
+about 150 statements. -/
+theorem symProgRunSteps_longBlock301_forall_canary (b : SymScalar) :
+    symProgRunSteps canaryLongBlockCfg 2 (canaryLongBlockAt b 300 .uninit) =
+      .ret (.scalar b) (canaryLongBlockAt b 301 (.init (.scalar b))) [] := rfl
+
+/-- `StorageLive(_2); _2 = Add(copy _1, copy _1)`, then a 300-way `SwitchInt`
+on `_2` (every edge and `otherwise` to `bb1`). -/
+private def canaryWideSwitchBody : CapturedMir :=
+  canaryU8Body "canary::wide_switch" 1
+    [ { statements :=
+          [ canaryStmt (.storageLive 2)
+          , canaryStmt (.assign (canaryLocalPlace 2)
+              (.binaryOp .add (.copy (canaryLocalPlace 1)) (.copy (canaryLocalPlace 1)))) ]
+        terminator := canaryTerm (.switchInt (.copy (canaryLocalPlace 2))
+          { branches := canarySwitchBranches 300 1, otherwise := 1 })
+        isCleanup := false }
+    , { statements :=
+          [canaryStmt (.assign (canaryLocalPlace 0) (.use (.copy (canaryLocalPlace 1))))]
+        terminator := canaryTerm .return_
+        isCleanup := false } ]
+
+private def canaryWideSwitchCfg : SymConfig := { body := canaryWideSwitchBody, callees := [] }
+
+/-- The `otherwise` edge condition of a fork, if any. -/
+private def canaryLastEdge : SymStepRes → Option SymCond
+  | .branch alts _ => alts.getLast?.map Prod.fst
+  | _ => none
+
+set_option maxHeartbeats 5000 in
+/-- Regression canary: the `otherwise` edge of a 300-way `SwitchInt` excludes
+exactly the values `[0, ..., 299]` by a single `rfl`, for an arbitrary
+symbolic input `b`. `symSwitchAltsAux` keeps the excluded values in a
+difference list; a left-nested `[] ++ [0] ++ ... ++ [299]` exceeds the default
+`maxRecDepth` here. -/
+theorem symProgRunSteps_wideSwitch300_forall_canary (b : SymScalar) :
+    canaryLastEdge (symProgRunSteps canaryWideSwitchCfg 3
+        (symProgEntry canaryWideSwitchCfg [.scalar b])) =
+      some (.switchBranchOtherwise (.binOp .add false b b) (canaryRange 300)) := rfl
+
+set_option maxHeartbeats 6000 in
+/-- Regression canary: `symExplore` and `symExploreChunks` explore all 301 paths
+of the 300-way `SwitchInt` by a single `rfl`. `symExploreAltsLoop` combines the
+alternatives in tail position; combining them by recursion on the rest of the
+alternatives exceeds the default `maxRecDepth` here. -/
+theorem symExplore_wideSwitch300_oneShot_canary :
+    (symExplore canaryWideSwitchCfg 5 [] (symProgEntry canaryWideSwitchCfg [.scalar canaryB0])).map
+        (fun ls => Nat.beq (forceLength ls) 301) = some true ∧
+      (symExploreChunks canaryWideSwitchCfg [3, 2] []
+        (symProgEntry canaryWideSwitchCfg [.scalar canaryB0])).map
+        (fun ls => Nat.beq (forceLength ls) 301) = some true :=
+  ⟨rfl, rfl⟩
 
 end Anneal.MirSymExec.ChunkedCallV2026
