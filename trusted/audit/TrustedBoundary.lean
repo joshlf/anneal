@@ -290,6 +290,25 @@ def isNativeDecideAxiom (n : Name) : Bool :=
   n == ``Lean.ofReduceBool || n == ``Lean.ofReduceNat || n == ``Lean.trustCompiler ||
     n.components.any (· == `_native)
 
+/-- An admissible provisional native-evaluation axiom reached from a verified
+theorem: either a builtin (`Lean.ofReduceBool` / `Lean.ofReduceNat`) from the
+standard library, or a generated `native_decide` axiom (exact `_native`
+component, final `ax_` component, no universe parameters, type exactly
+`@Eq.{1} Bool e Bool.true` for closed `e`) declared in a `Proof.*` workspace
+module. A `_native`-named axiom anywhere else is unapproved. -/
+def admissibleNativeAxiom (n modName : Name) (ci : ConstantInfo) : Bool :=
+  ((n == ``Lean.ofReduceBool || n == ``Lean.ofReduceNat) && isStdlibMod modName) ||
+  (hasModRoot `Proof modName && compiledDeclNameWellFormed n &&
+    n.components.any (· == `_native) &&
+    (match n with | .str _ last => last.startsWith "ax_" | _ => false) &&
+    ci.levelParams.isEmpty &&
+    (let ty := ci.type
+     ty.isAppOfArity ``Eq 3 &&
+       (match ty.getAppFn with | .const _ [lvl] => lvl == Level.one | _ => false) &&
+       ty.getAppArgs[0]! == mkConst ``Bool && ty.getAppArgs[2]! == mkConst ``Bool.true &&
+       !(ty.getAppArgs[1]!.hasFVar || ty.getAppArgs[1]!.hasMVar ||
+         ty.getAppArgs[1]!.hasLooseBVars || ty.getAppArgs[1]!.hasLevelParam)))
+
 /-! ## Source preflight surface (`google/zerocopy#4492`, `google/zerocopy#4703`) -/
 
 /-- Debug, pointer-identity / reference-count inspection (`Init.Util`),
@@ -444,16 +463,16 @@ def namespacePrefixes : Name → List Name
 
 /-- Every name `id` could resolve to under the conservative state `st`. -/
 def resolutionCandidates (st : PreflightState) (id : Name) : List Name :=
-  let u := stripLeadingRoot id
-  if u != id then [u]
+  if id.getRoot == `_root_ then [stripLeadingRoot id]
   else
-    let scope := (namespacePrefixes st.currNs).map (· ++ id)
-    let opened := st.opens.map (· ++ id)
+    -- (Duplicates are harmless for the membership checks of every caller.)
+    let scope := (namespacePrefixes st.currNs).map (Name.appendCore · id)
+    let opened := st.opens.map (Name.appendCore · id)
     let aliased := st.aliases.filterMap fun (a, t) =>
       if a == id then some t
-      else if a.isPrefixOf id then some (t ++ id.replacePrefix a .anonymous)
+      else if a.isPrefixOf id then some (Name.appendCore t (id.replacePrefix a .anonymous))
       else none
-    (u :: scope ++ opened ++ aliased).eraseDups
+    id :: scope ++ opened ++ aliased
 
 /-- Bare `panic` / `outOfBounds` also name user constructors and `cases`
 alternatives throughout the corpus (`Trusted.Effect.Outcome.panic`,
@@ -464,16 +483,41 @@ compiled audit rejects every resolved reference to the toolchain panic helpers.
 def isAmbiguousBarePanicName (val : Name) : Bool :=
   val == `panic || val == `outOfBounds
 
+/-- Roots under which `isForbiddenNamespace` can hold (it strips `_root_` /
+`_private` and tests effectful roots plus `Init.*` / `Std.*` prefixes). -/
+def forbiddenNamespaceRootCandidates : NameSet :=
+  ([`Init, `Std, `_root_, `_private] ++ forbiddenRootNamespaces).foldl (·.insert ·) {}
+
+def forbiddenPureIdentifierSet : NameSet :=
+  forbiddenPureIdentifiers.foldl (·.insert ·) {}
+
+/-- Final components of every forbidden pure / panic identifier. -/
+def forbiddenLastComponents : NameSet :=
+  (forbiddenPureIdentifiers ++ forbiddenRepoPanicIdentifiers).foldl (init := {}) fun acc n =>
+    match n with
+    | .str _ s => acc.insert (Name.mkSimple s)
+    | _ => acc
+
+/-- Exact pre-filter for `isForbiddenRepoPanicRef` (stripping prefixes never
+changes the final component). -/
+def mayBePanicRef (c : Name) : Bool :=
+  match c with
+  | .str _ s => forbiddenLastComponents.contains (Name.mkSimple s) || c.components.any fun
+      | .str .anonymous seg => seg.contains '!' || seg == "sliceOrPanic"
+      | _ => false
+  | _ => true
+
 def checkIdentRef (env : Environment) (st : PreflightState) (val : Name)
     (allowedFieldOrCtor? : Option Name) : IO Unit := do
   for cand in resolutionCandidates st val do
-    if forbiddenPureIdentifiers.contains cand then
+    if forbiddenPureIdentifierSet.contains cand then
       fail s!"[forbiddenPureOrUtilIdent] disallowed reference {val}"
-    if isForbiddenNamespace cand then
+    if forbiddenNamespaceRootCandidates.contains cand.getRoot && isForbiddenNamespace cand then
       fail s!"[forbiddenNamespaceRef] disallowed forbidden-namespace reference {val} ({cand})"
     if isUnsafeOrPartialConst env cand then
       fail s!"[forbiddenNamespaceRef] disallowed unsafe/partial reference {val} ({cand})"
-    if isForbiddenRepoPanicRef cand && allowedFieldOrCtor? != some (stripLeadingRoot val) &&
+    if mayBePanicRef cand && isForbiddenRepoPanicRef cand &&
+        allowedFieldOrCtor? != some (stripLeadingRoot val) &&
         !(isAmbiguousBarePanicName val && cand == val) then
       fail s!"[forbiddenPanicRef] disallowed panicking reference {val}"
 
@@ -566,28 +610,38 @@ forbidden-namespace / unsafe-const identifiers and panic helpers, admitting
 `{ panic := ... }`, `(x).panic`, and `.outOfBounds` slots), with term- and
 tactic-level `open ... in` validated and scoped (fuel-bounded by syntax depth).
 -/
-def checkIdentRefs (env : Environment) (moduleName : Name) :
+def checkIdentRefs (env : Environment) (moduleName : Name)
+    (cache? : Option (IO.Ref NameSet) := none) :
     Nat → PreflightState → Syntax → Option Name → IO Unit
   | 0, _, _, _ => fail "[malformedScope] syntax nesting exceeds the preflight fuel"
   | fuel + 1, st, stx, allowed? => do
     match stx with
-    | .ident _ _ val _ => checkIdentRef env st val allowed?
+    | .ident _ _ val _ =>
+      -- `cache?` memoizes identifiers already validated under the unchanged
+      -- command-level state `st` with no field/constructor exemption.
+      match cache?, allowed? with
+      | some cache, none =>
+        unless (← cache.get).contains val do
+          checkIdentRef env st val none
+          cache.modify (·.insert val)
+      | _, _ => checkIdentRef env st val allowed?
     | .node _ k args =>
       if (k == ``Parser.Term.open || k == `Lean.Parser.Tactic.open) && args.size == 4 then
         let st' ← applyOpenDecl env moduleName st args[1]!
-        checkIdentRefs env moduleName fuel st' args[3]! none
+        -- The opened state differs from the cached one: validate uncached.
+        checkIdentRefs env moduleName none fuel st' args[3]! none
       else if k == ``Parser.Term.structInstLVal && args.size ≥ 1 then
-        checkIdentRefs env moduleName fuel st args[0]! (some `panic)
-        for c in args.extract 1 args.size do checkIdentRefs env moduleName fuel st c none
+        checkIdentRefs env moduleName cache? fuel st args[0]! (some `panic)
+        for c in args.extract 1 args.size do checkIdentRefs env moduleName cache? fuel st c none
       else if k == ``Parser.Term.proj && args.size == 3 then
-        checkIdentRefs env moduleName fuel st args[0]! none
-        checkIdentRefs env moduleName fuel st args[2]! (some `panic)
+        checkIdentRefs env moduleName cache? fuel st args[0]! none
+        checkIdentRefs env moduleName cache? fuel st args[2]! (some `panic)
       else if k == ``Parser.Term.dotIdent && args.size == 2 then
         let dotted := args[1]!.getId
         unless dotted == `outOfBounds || dotted == `panic do
-          checkIdentRefs env moduleName fuel st args[1]! none
+          checkIdentRefs env moduleName cache? fuel st args[1]! none
       else
-        for c in args do checkIdentRefs env moduleName fuel st c none
+        for c in args do checkIdentRefs env moduleName cache? fuel st c none
     | _ => pure ()
 
 /-- Identifier of the `declId` node directly under a declaration body (depth ≤
@@ -640,7 +694,7 @@ def applyPreflightCommand (env : Environment) (moduleName : Name) :
     if k == ``Parser.Command.declaration || k == ``Parser.Command.variable ||
         k == ``Parser.Command.universe || k == ``Parser.Command.deriving ||
         k == `Lean.Parser.Command.notation || k == `Lean.Parser.Command.mixfix then
-      checkIdentRefs env moduleName preflightFuel st stx none
+      checkIdentRefs env moduleName (some (← IO.mkRef {})) preflightFuel st stx none
     if k == ``Parser.Command.namespace then
       let id := stx[1].getId
       if hasRootComponent id && !(moduleName == scalarsModule && id == scalarsRootNamespace) then
@@ -707,7 +761,7 @@ def applyPreflightCommand (env : Environment) (moduleName : Name) :
         let aliasName := st.currNs ++ it
         let ar := aliasName.getRoot
         if ar == `Init || ar == `Std || ar == `Lean || reservedRootSquat moduleName aliasName ||
-            kernelAcceleratedNames.contains aliasName ||
+            kernelAcceleratedNames.contains aliasName || forbiddenRootNamespaces.contains ar ||
             (ar == `Trusted && moduleName.getRoot != `Trusted) then
           fail s!"[forbiddenExport] export alias {aliasName} squats reserved root {ar}"
       return st'
@@ -718,10 +772,19 @@ def applyPreflightCommand (env : Environment) (moduleName : Name) :
               forbiddenPureIdentifiers.contains c || isForbiddenRepoPanicRef c then
             fail s!"[forbiddenAttributeTarget] attribute target {idStx.getId} resolves to forbidden {c}"
       return st
-    if k == ``Parser.Command.declaration then
+    if k == ``Parser.Command.declaration || k == `Lean.Parser.Command.notation ||
+        k == `Lean.Parser.Command.mixfix then
       let decl := stx[1]
-      if let some id := declIdIdent? decl then
-        checkDeclaredName moduleName st.currNs id true
+      match (if k == ``Parser.Command.declaration then declIdIdent? decl else none) with
+      | some id => checkDeclaredName moduleName st.currNs id true
+      | none =>
+        -- Anonymous instances, notations, and mixfix declarations generate
+        -- constants inside the current namespace: its root must be admissible.
+        let r := st.currNs.getRoot
+        if !st.currNs.isAnonymous &&
+            (reservedRootSquat moduleName st.currNs || r == `Init || r == `Std || r == `Lean ||
+              forbiddenRootNamespaces.contains r) then
+          fail s!"[reservedRootSquat] cannot generate declarations in reserved namespace {st.currNs}"
       for id in nestedDeclIdents preflightFuel decl #[] do
         checkDeclaredName moduleName st.currNs id false
       return st
@@ -1041,9 +1104,19 @@ def isCodegenUnsafeRec (env : Environment) (modName : Name) (ci : ConstantInfo) 
   | .ok _ => return true
   | .error _ => return false
 
+/-- A `partial def` in disguise: an `opaque` whose `_unsafe_rec` codegen sibling
+is `partial` / `unsafe` (its compiled code is not the kernel's opaque body). -/
+def isPartialDefOpaque (env : Environment) (n : Name) (ci : ConstantInfo) : Bool :=
+  ci matches .opaqueInfo _ &&
+    (match env.checked.get.find? (n.str "_unsafe_rec") with
+     | some sib => sib.isPartial || sib.isUnsafe
+     | none => false)
+
 def closure (lookup : Name → IO ConstantInfo) (provenance : Name → IO Name)
     (allowed : Array Name) (axioms : Array (Name × Name)) (roots : Array Name)
-    (edgesOf : ConstantInfo → IO NameSet := declarationEdges) : IO (Array Name × Nat) := do
+    (edgesOf : ConstantInfo → IO NameSet := declarationEdges)
+    (isPartialDef : Name → ConstantInfo → Bool := fun _ _ => false) :
+    IO (Array Name × Nat) := do
   let mut pending := roots.toList
   let mut visited : NameSet := {}
   let mut reachedAxioms : NameSet := {}
@@ -1055,7 +1128,7 @@ def closure (lookup : Name → IO ConstantInfo) (provenance : Name → IO Name)
       let m ← provenance n
       unless allowed.contains m || isStdlibMod m do fail s!"foreign dependency {n} from {m}"
       let ci ← lookup n
-      if ci.isUnsafe || ci.isPartial then
+      if ci.isUnsafe || ci.isPartial || isPartialDef n ci then
         fail s!"dependency on unsafe/partial declaration {n} from {m}"
       if ci.isAxiom then
         unless structuredAxiomAllowed axioms n m do fail s!"unapproved axiom {n} from {m}"
@@ -1462,6 +1535,7 @@ def audit (j : Json) (env : Environment) : IO Json := do
   let lookup n := match env.checked.get.find? n with
     | some ci => pure ci | none => fail s!"missing dependency declaration {n}"
   let (reachedAxioms, visited) ← closure lookup (origin env) (trusted ++ foundation) axiomPolicy roots edgesOf
+    (isPartialDefOpaque env)
   let baseRoots := env.header.modules.filterMap fun m =>
     if foundation.contains m.module || isStdlibMod m.module then some m.module else none
   let base ← importEnv j baseRoots
@@ -1545,7 +1619,7 @@ def downstreamAudit (j : Json) (env : Environment) : IO Json := do
             unless allowedAll.contains modName || isStdlibMod modName do
               fail s!"foreign dependency {n} from {modName}"
             let depCi ← lookup n
-            if depCi.isUnsafe || depCi.isPartial then
+            if depCi.isUnsafe || depCi.isPartial || isPartialDefOpaque env n depCi then
               fail s!"{rootName} in {m.module} depends on unsafe/partial declaration {n} from {modName}"
             if depCi.isAxiom then
               if n == `sorryAx then fail s!"{rootName} in {m.module} depends on sorryAx"
@@ -1557,8 +1631,10 @@ def downstreamAudit (j : Json) (env : Environment) : IO Json := do
             pending := deps ++ pending
   if !claimRoots.isEmpty then
     let _ ← closure lookup (origin env) (foundation ++ trusted ++ theory ++ claimModules) axiomPolicy claimRoots edgesOf
+      (isPartialDefOpaque env)
   if !theoryExampleRoots.isEmpty then
     let _ ← closure lookup (origin env) (foundation ++ trusted ++ theory ++ examples) axiomPolicy theoryExampleRoots edgesOf
+      (isPartialDefOpaque env)
   for reqMod in allDownstream do
     unless seenModules.contains reqMod do fail s!"missing required downstream module {reqMod}"
   let baseRoots := env.header.modules.filterMap fun m =>
@@ -1768,7 +1844,7 @@ def verifyAudit (j : Json) : IO Json := do
         if !isWorkspaceMod modName && !isNativeDecideAxiom n then
           visitedNonWorkspace := visitedNonWorkspace.insert n
         let depCi ← lookup n
-        if depCi.isUnsafe || depCi.isPartial then
+        if depCi.isUnsafe || depCi.isPartial || isPartialDefOpaque env n depCi then
           fail s!"{thmName} depends on unsafe/partial declaration {n} from {modName}"
         if depCi.isAxiom then
           if n == `sorryAx then
@@ -1778,6 +1854,8 @@ def verifyAudit (j : Json) : IO Json := do
             if isNativeDecideAxiom n then
               unless allowProvisionalNative do
                 fail s!"{thmName} depends on provisional native_decide axiom {n} from {modName} (provisional native evaluation requires --provisional)"
+              unless admissibleNativeAxiom n modName depCi do
+                fail s!"{thmName} depends on malformed or spoofed native-evaluation axiom {n} from {modName}"
               reachedProvisional := reachedProvisional.insert n
             else if isAssumptionsMod modName then
               unless allowAssumptions do
@@ -1829,7 +1907,7 @@ def verifyAudit (j : Json) : IO Json := do
         if !isWorkspaceMod modName && !isNativeDecideAxiom n then
           visitedNonWorkspace := visitedNonWorkspace.insert n
         let depCi ← lookup n
-        if depCi.isUnsafe || depCi.isPartial then
+        if depCi.isUnsafe || depCi.isPartial || isPartialDefOpaque env n depCi then
           fail s!"{thmName} depends on unsafe/partial declaration {n} from {modName}"
         if depCi.isAxiom then
           if n == `sorryAx then
@@ -1839,6 +1917,8 @@ def verifyAudit (j : Json) : IO Json := do
             if isNativeDecideAxiom n then
               unless allowProvisionalNative do
                 fail s!"{thmName} depends on provisional native_decide axiom {n} from {modName} (provisional native evaluation requires --provisional)"
+              unless admissibleNativeAxiom n modName depCi do
+                fail s!"{thmName} depends on malformed or spoofed native-evaluation axiom {n} from {modName}"
             else if isAssumptionsMod modName then
               unless allowAssumptions do
                 fail s!"{thmName} depends on assumption axiom {n} from {modName} (conditional verification requires allow_assumptions)"
