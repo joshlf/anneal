@@ -38,17 +38,25 @@ Design (zero shadow semantics):
    stepper (`symProgStep`) consults exactly the same trusted functions on the
    same env-independent data as `stepMirFn` (`get?` on `basicBlocks`,
    `lookupCallee`, `classifyRustIntrinsic?`, `resolveIntrinsicIsSigned`,
-   `extractCalleeDefPath?`, `evalConstValue`, `operandTy`, `placeTyResolved`),
-   and only scalar *bits* remain symbolic. Anything outside the supported
+   `extractCalleeDefPath?`, `evalConstValue`, `operandTy`, `placeTyResolved`,
+   `placeTouchesUnion`) or on a mirror proved equal to it whose `whnf` does not
+   nest once per list element (`symGet?`, `symSet?`, `symOperandTy`,
+   `symPlaceTouchesUnion`, `symResolveIntrinsicIsSigned`, ...), and only scalar
+   *bits* remain symbolic. Anything outside the supported
    fragment fails closed (`SymStepRes.stuck`).
 3. **Multi-frame state mirrors `MachineState`.** `SymProg` carries the active
    `SymFrame`, the `SymSaved` caller stack (concretized to trusted
    `SavedCallerFrame`s), and `Memory.activeCallee`; `SymProg.toMachineState`
    rebuilds the exact trusted `MachineState` (`Memory.callees`,
    `Memory.callStack`, empty borrow / protector tables).
-4. **Chunked runner.** `symProgRunSteps` is defined by `@Nat.rec`, so explicit
-   checkpoints reduce by `rfl`; `symRunChunks` threads a list of chunk sizes.
-   Soundness (`symProgStep_sound`, `symProgRunSteps_sound`,
+4. **Eager-forcing chunked runner.** `symProgRunSteps` and `symProgRunStepsWith`
+   are defined by `@Nat.rec` and force every intermediate `SymProg` through
+   `forceSymProg` in the discriminant of a `match`, eliminating exponential
+   lazy `whnf` re-reduction; they keep their recursive call in tail position,
+   so a single `rfl` covers runs of hundreds of steps under the default
+   `maxRecDepth` and `maxHeartbeats` (Part XXII). `symRunChunks` /
+   `symRunChunksWith` thread a list of chunk sizes for longer runs or explicit
+   checkpoints. Soundness (`symProgStep_sound`, `symProgRunSteps_sound`,
    `symProgRunSteps_ret_sound`, `symRunChunks_sound`) is proved once,
    generically, against `stepMirFn` / `v2026Step` and lifted to
    `StepsToV2026`, `StepStageCut`, `ReachesDoneWithinV2026`,
@@ -898,15 +906,505 @@ theorem SymProg.toMemoryOver_entry (cfg : SymConfig) (env : SymEnv) (p : SymProg
 theorem SymProg.toMachineStateOver_entry (cfg : SymConfig) (env : SymEnv) (p : SymProg) :
     p.toMachineStateOver (symEntryMemory cfg) env = p.toMachineState cfg env := rfl
 
-/-- Symbolic counterpart of `initLocalsAux` (by `List.foldr`). -/
+/-! ### Head Forcing and Shallow List Recursion
+
+Continuation-passing helpers that rebuild a value from its head constructor
+before passing it on, so the continuation receives the reduced value instead of
+a term that still refers to the state it was computed from. Each is
+extensionally the identity (`force*Head_eq`); see "Eager CPS State Forcing"
+below for how runs use them.
+
+The list helpers below (`forceFoldr`, `forceLength`, `symSet?`) keep the
+recursion depth of the elaborator's `whnf` independent of the length of the
+list they walk. `whnf` iterates recursor, matcher, and beta steps in a loop, but
+it evaluates the arguments of `Nat` arithmetic (and of any function whose
+result it must reduce before continuing) in a nested call that spends one level
+of `maxRecDepth`. `List.length` adds one to the length of the tail, so its
+`whnf` nests once per element, and the trusted `Trusted.Sequence.set?` bounds
+check calls it: with the default `maxRecDepth`, a single `rfl` could not step a
+frame with more than about 150 locals. -/
+
+/-- Rebuild `b` from its boolean constructor (`false` / `true`) before passing
+it to `k`, preventing lazy `operandIsSigned` / `resolveIntrinsic*Signed` thunks
+from being captured inside `SymScalar` AST nodes. -/
+def forceBoolHead {α : Type} (b : Bool) (k : Bool → α) : α :=
+  match b with
+  | false => k false
+  | true => k true
+
+theorem forceBoolHead_eq {α : Type} (b : Bool) (k : Bool → α) :
+    forceBoolHead b k = k b := by
+  cases b <;> rfl
+
+/-- Rebuild `n` from its head constructor before passing it to `k`, using
+`Nat.add m 1` (definitionally `Nat.succ m`) so repeated increments stay
+depth-1 closed additions that `whnf` folds back to compact `Nat` literals
+rather than stacking unary `Nat.succ` towers. -/
+def forceNatHead {α : Type} (n : Nat) (k : Nat → α) : α :=
+  @Nat.casesOn (fun _ => α) n (k 0) (fun m => k (Nat.add m 1))
+
+theorem forceNatHead_eq {α : Type} (n : Nat) (k : Nat → α) :
+    forceNatHead n k = k n := by
+  cases n <;> rfl
+
+/-- Rebuild `o` from its head constructor before passing it to `k`. -/
+def forceOptionHead {β α : Type} (o : Option β) (k : Option β → α) : α :=
+  match o with
+  | none => k none
+  | some x => k (some x)
+
+theorem forceOptionHead_eq {β α : Type} (o : Option β) (k : Option β → α) :
+    forceOptionHead o k = k o := by
+  cases o <;> rfl
+
+/-- Fuel for the `@Nat.rec` loops over lists (`forceFoldrFuel`,
+`forceLengthFuel`, `forceRevAppendFuel`, `symGetFuel`, `symSetFuel`,
+`forceListFuelWith`, `forceDiffAppendFuel`, and the chunk runners). Each loop
+stops at the end of its list and falls back to a structural definition if it
+ever runs out of fuel, so the fuel never changes a result (`forceFoldrFuel_eq`,
+`forceLengthFuel_eq`, `symGetFuel_eq`, `symSetFuel_eq`, ...). `2 ^ 32` exceeds
+the length of any list of locals, statements, switch targets, saved frames,
+side conditions, or chunks that a proof can check. -/
+def forceListFuel : Nat := 4294967296
+
+/-- `forceFoldr` with explicit `fuel`: `List.foldr cons nil` on the first
+`fuel` cells, then `List.foldr` itself. -/
+def forceFoldrFuel {β γ : Type} (cons : β → γ → γ) (nil : γ) (fuel : Nat) : List β → γ :=
+  @Nat.rec (fun _ => List β → γ) (fun xs => xs.foldr cons nil)
+    (fun _ ih xs =>
+      match xs with
+      | [] => nil
+      | x :: xs' => cons x (ih xs'))
+    fuel
+
+theorem forceFoldrFuel_eq {β γ : Type} (cons : β → γ → γ) (nil : γ) :
+    ∀ (fuel : Nat) (xs : List β), forceFoldrFuel cons nil fuel xs = xs.foldr cons nil
+  | 0, _ => rfl
+  | _ + 1, [] => rfl
+  | n + 1, x :: xs => congrArg (cons x) (forceFoldrFuel_eq cons nil n xs)
+
+/-- `List.foldr cons nil xs` as a fuel-driven `@Nat.rec` loop (zero unsafe
+recursive auxiliaries). Unlike `List.foldr` itself, a `forceFoldr` whose result
+is a function can be applied to further arguments (`forceFoldr cons nil xs a`)
+without `whnf` copying those arguments at every unfolding: `List.foldr` is a
+structurally recursive definition, which `whnf` unfolds through its
+smart-unfolding auxiliary together with every argument beyond its arity, and
+for the symbolic engine those arguments are locals and states holding shared
+`SymScalar` expressions, which the copy walks as trees. -/
+def forceFoldr {β γ : Type} (cons : β → γ → γ) (nil : γ) (xs : List β) : γ :=
+  forceFoldrFuel cons nil forceListFuel xs
+
+theorem forceFoldr_eq {β γ : Type} (cons : β → γ → γ) (nil : γ) (xs : List β) :
+    forceFoldr cons nil xs = xs.foldr cons nil :=
+  forceFoldrFuel_eq cons nil forceListFuel xs
+
+/-- `forceLength` with explicit `fuel`, adding the length to the accumulator
+`acc`. Forces `Nat.add acc 1` inline in the discriminant of a `match` (never
+unfolding a helper in tail position) and passes `Nat.add m 1` (never stacking
+unary `Nat.succ` constructors), so both `whnf` recursion depth and `isDefEq`
+stay O(1) at arbitrary list lengths. -/
+def forceLengthFuel {β : Type} (fuel : Nat) : List β → Nat → Nat :=
+  @Nat.rec (fun _ => List β → Nat → Nat)
+    (fun xs acc => Nat.add acc (length xs))
+    (fun _ ih xs acc =>
+      match xs with
+      | [] => acc
+      | _ :: xs' =>
+        match Nat.add acc 1 with
+        | 0 => ih xs' 0
+        | m + 1 => ih xs' (Nat.add m 1))
+    fuel
+
+theorem forceLengthFuel_eq {β : Type} :
+    ∀ (fuel : Nat) (xs : List β) (acc : Nat),
+      forceLengthFuel fuel xs acc = Nat.add acc (length xs)
+  | 0, _, _ => rfl
+  | _ + 1, [], acc => (Nat.add_zero acc).symm
+  | n + 1, _ :: xs, acc => by
+    change forceLengthFuel n xs (Nat.add acc 1) = _
+    rw [forceLengthFuel_eq n xs (Nat.add acc 1)]
+    show acc + 1 + xs.length = acc + (xs.length + 1)
+    rw [Nat.add_assoc, Nat.add_comm 1]
+
+/-- `length xs`, counted by a tail-recursive `@Nat.rec` loop whose accumulator
+is forced inline to a depth-1 `Nat` literal at every cell, so `whnf` computes
+it with O(1) recursion depth and plain `rfl` compares it directly against `Nat`
+literals. -/
+def forceLength {β : Type} (xs : List β) : Nat :=
+  forceLengthFuel forceListFuel xs 0
+
+theorem forceLength_eq {β : Type} (xs : List β) : forceLength xs = length xs := by
+  unfold forceLength
+  rw [forceLengthFuel_eq]
+  exact Nat.zero_add _
+
+/-- Fuel-driven tail-recursive `List.reverseAux` (`@Nat.rec`, zero unsafe
+recursive auxiliaries, O(1) `whnf` recursion depth). -/
+def forceRevAppendFuel {β : Type} (fuel : Nat) : List β → List β → List β :=
+  @Nat.rec (fun _ => List β → List β → List β)
+    (fun xs acc => xs.reverseAux acc)
+    (fun _ ih xs acc =>
+      match xs with
+      | [] => acc
+      | x :: xs' => ih xs' (x :: acc))
+    fuel
+
+theorem forceRevAppendFuel_eq {β : Type} :
+    ∀ (fuel : Nat) (xs acc : List β),
+      forceRevAppendFuel fuel xs acc = xs.reverseAux acc
+  | 0, _, _ => rfl
+  | _ + 1, [], _ => rfl
+  | n + 1, x :: xs, acc => forceRevAppendFuel_eq n xs (x :: acc)
+
+/-- Fuel-driven tail-recursive `Trusted.Sequence.get?` (`@Nat.rec`, O(1) `whnf`
+recursion depth for arbitrary index `i`). -/
+def symGetFuel {β : Type} (fuel : Nat) : List β → Nat → Option β :=
+  @Nat.rec (fun _ => List β → Nat → Option β)
+    (fun xs i => get? xs i)
+    (fun _ ih xs i =>
+      match xs with
+      | [] => none
+      | x :: xs' =>
+        match i with
+        | 0 => some x
+        | i' + 1 => ih xs' i')
+    fuel
+
+theorem symGetFuel_eq {β : Type} :
+    ∀ (fuel : Nat) (xs : List β) (i : Nat), symGetFuel fuel xs i = get? xs i
+  | 0, _, _ => rfl
+  | _ + 1, [], _ => rfl
+  | _ + 1, _ :: _, 0 => rfl
+  | n + 1, _ :: xs, i + 1 => symGetFuel_eq n xs i
+
+/-- Trusted `get?` executed by an O(1)-recursion-depth `@Nat.rec` loop
+(`symGet?_eq`), so indexing past 500 locals, statements, or basic blocks never
+hits `maxRecDepth`. -/
+def symGet? {β : Type} (xs : List β) (i : Nat) : Option β :=
+  symGetFuel forceListFuel xs i
+
+theorem symGet?_eq {β : Type} (xs : List β) (i : Nat) : symGet? xs i = get? xs i :=
+  symGetFuel_eq forceListFuel xs i
+
+/-- Fuel-driven single-pass tail-recursive `Trusted.Sequence.set?`: walks only
+the first `i` cells (accumulating the reversed prefix in `revPre`), replaces
+cell `i` with `v`, and splices `revPre` back via `forceRevAppendFuel`. Avoids
+both the `List.length` bounds scan and structurally recursive `List.set`,
+keeping `whnf` recursion depth O(1) at arbitrary frame sizes and indices. -/
+def symSetFuel {β : Type} (v : β) (fuel : Nat) :
+    Nat → List β → List β → Option (List β) :=
+  @Nat.rec (fun _ => Nat → List β → List β → Option (List β))
+    (fun i xs revPre =>
+      if i < xs.length then some (revPre.reverseAux (xs.set i v)) else none)
+    (fun _ ih i xs revPre =>
+      match xs with
+      | [] => none
+      | x :: xs' =>
+        match i with
+        | 0 => some (forceRevAppendFuel forceListFuel revPre (v :: xs'))
+        | i' + 1 => ih i' xs' (x :: revPre))
+    fuel
+
+theorem symSetFuel_eq {β : Type} (v : β) :
+    ∀ (fuel : Nat) (i : Nat) (xs revPre : List β),
+      symSetFuel v fuel i xs revPre = (set? xs i v).map (fun ys => revPre.reverseAux ys)
+  | 0, i, xs, revPre => by
+    show (if i < xs.length then some (revPre.reverseAux (xs.set i v)) else none) =
+      (if i < xs.length then some (xs.set i v) else none).map (fun ys => revPre.reverseAux ys)
+    cases h : decide (i < xs.length) with
+    | true =>
+      have hlt : i < xs.length := of_decide_eq_true h
+      rw [Anneal.ParametricCore.ite_prop_pos hlt, Anneal.ParametricCore.ite_prop_pos hlt]
+      rfl
+    | false =>
+      have hge : ¬ i < xs.length := of_decide_eq_false h
+      rw [Anneal.ParametricCore.ite_prop_neg hge, Anneal.ParametricCore.ite_prop_neg hge]
+      rfl
+  | _ + 1, i, [], revPre => by
+    show none = (if i < 0 then some ([].set i v) else none).map _
+    rw [Anneal.ParametricCore.ite_prop_neg (Nat.not_lt_zero i)]
+    rfl
+  | _ + 1, 0, x :: xs, revPre => by
+    show some (forceRevAppendFuel forceListFuel revPre (v :: xs)) =
+      (if 0 < (x :: xs).length then some ((x :: xs).set 0 v) else none).map _
+    have hpos : 0 < (x :: xs).length := Nat.zero_lt_succ xs.length
+    rw [forceRevAppendFuel_eq, Anneal.ParametricCore.ite_prop_pos hpos]
+    rfl
+  | n + 1, i + 1, x :: xs, revPre => by
+    show symSetFuel v n i xs (x :: revPre) =
+      (if i + 1 < xs.length + 1 then some (x :: xs.set i v) else none).map _
+    rw [symSetFuel_eq v n i xs (x :: revPre)]
+    unfold set?
+    cases h : decide (i < xs.length) with
+    | true =>
+      have hlt : i < xs.length := of_decide_eq_true h
+      rw [Anneal.ParametricCore.ite_prop_pos hlt,
+        Anneal.ParametricCore.ite_prop_pos (Nat.succ_lt_succ hlt)]
+      rfl
+    | false =>
+      have hge : ¬ i < xs.length := of_decide_eq_false h
+      rw [Anneal.ParametricCore.ite_prop_neg hge,
+        Anneal.ParametricCore.ite_prop_neg (fun h' => hge (Nat.lt_of_succ_lt_succ h'))]
+      rfl
+
+/-- Trusted `set?` executed by a single-pass O(1)-recursion-depth `@Nat.rec`
+loop (`symSet?_eq`), so updating any local in an arbitrarily wide frame runs in
+one `whnf` pass without `List.length` or `List.set` recursion depth limits. -/
+def symSet? {β : Type} (xs : List β) (i : Nat) (v : β) : Option (List β) :=
+  symSetFuel v forceListFuel i xs []
+
+theorem symSet?_eq {β : Type} (xs : List β) (i : Nat) (v : β) :
+    symSet? xs i v = set? xs i v := by
+  unfold symSet?
+  rw [symSetFuel_eq]
+  cases set? xs i v <;> rfl
+
+/-- `placeTy` backed by `symGet?` (`symPlaceTy_eq`). -/
+def symPlaceTy (localDecls : List LocalDecl) (layouts : LayoutTable := emptyLayoutTable)
+    (p : Place) : Option Ty :=
+  match symGet? localDecls p.local_ with
+  | .some decl => resolveProjectedTy layouts decl.ty p.projection
+  | .none => .none
+
+theorem symPlaceTy_eq (localDecls : List LocalDecl) (layouts : LayoutTable) (p : Place) :
+    symPlaceTy localDecls layouts p = placeTy localDecls layouts p := by
+  unfold symPlaceTy placeTy
+  rw [symGet?_eq]
+  rfl
+
+/-- `operandTy` backed by `symPlaceTy` (`symOperandTy_eq`). -/
+def symOperandTy (localDecls : List LocalDecl) (layouts : LayoutTable := emptyLayoutTable)
+    (op : Operand) : Option Ty :=
+  match op with
+  | .copy p => symPlaceTy localDecls layouts p
+  | .move p => symPlaceTy localDecls layouts p
+  | .constant c => .some c.ty
+
+theorem symOperandTy_eq (localDecls : List LocalDecl) (layouts : LayoutTable) (op : Operand) :
+    symOperandTy localDecls layouts op = operandTy localDecls layouts op := by
+  cases op <;> simp only [symOperandTy, operandTy, symPlaceTy_eq]
+
+/-- `operandIsSigned` backed by `symOperandTy` (`symOperandIsSigned_eq`). -/
+def symOperandIsSigned (localDecls : List LocalDecl) (op : Operand)
+    (layouts : LayoutTable := emptyLayoutTable) : Bool :=
+  match symOperandTy localDecls layouts op with
+  | .some ty => tyIsSigned ty
+  | .none => false
+
+theorem symOperandIsSigned_eq (localDecls : List LocalDecl) (op : Operand)
+    (layouts : LayoutTable) :
+    symOperandIsSigned localDecls op layouts = operandIsSigned localDecls op layouts := by
+  unfold symOperandIsSigned operandIsSigned
+  rw [symOperandTy_eq]
+  rfl
+
+/-- `placeTyResolved` backed by `symGet?` (`symPlaceTyResolved_eq`). -/
+def symPlaceTyResolved (localDecls : List LocalDecl) (layouts : LayoutTable)
+    (p : Place) : Option Ty :=
+  match symGet? localDecls p.local_ with
+  | .some decl => resolveProjectedTyResolved localDecls layouts decl.ty p.projection
+  | .none => .none
+
+theorem symPlaceTyResolved_eq (localDecls : List LocalDecl) (layouts : LayoutTable) (p : Place) :
+    symPlaceTyResolved localDecls layouts p = placeTyResolved localDecls layouts p := by
+  unfold symPlaceTyResolved placeTyResolved
+  rw [symGet?_eq]
+  rfl
+
+/-- `placeTouchesUnion` backed by `symGet?` (`symPlaceTouchesUnion_eq`), so a
+field projection of a local with a large index is checked in one `whnf`. -/
+def symPlaceTouchesUnion (localDecls : List LocalDecl) (layouts : LayoutTable) (p : Place) :
+    Bool :=
+  match p.projection with
+  | .nil => false
+  | .deref :: _ => false
+  | projHead :: projTail =>
+    match localDecls with
+    | .nil => false
+    | _ :: _ =>
+      match layouts.entries with
+      | .nil => false
+      | _ :: _ =>
+        match symGet? localDecls p.local_ with
+        | .some decl => tyProjTouchesUnion localDecls layouts decl.ty (projHead :: projTail)
+        | .none => false
+
+theorem symPlaceTouchesUnion_eq (localDecls : List LocalDecl) (layouts : LayoutTable)
+    (p : Place) :
+    symPlaceTouchesUnion localDecls layouts p = placeTouchesUnion localDecls layouts p := by
+  unfold symPlaceTouchesUnion placeTouchesUnion
+  cases p.projection with
+  | nil => rfl
+  | cons projHead projTail =>
+    cases projHead with
+    | deref => rfl
+    | field _ _ | index _ | constantIndex _ _ _ | subslice _ _ _ | downcast _ | opaqueCast _
+    | unwrapUnsafeBinder _ =>
+      cases localDecls with
+      | nil => rfl
+      | cons d ds =>
+        cases layouts.entries with
+        | nil => rfl
+        | cons l ls =>
+          dsimp only
+          rw [symGet?_eq]
+          rfl
+
+/-- `resolveIntrinsicIsSigned` backed by `symOperandTy`
+(`symResolveIntrinsicIsSigned_eq`), so an intrinsic call without type arguments
+on a local with a large index resolves in one `whnf`. -/
+def symResolveIntrinsicIsSigned (target : ResolvedCallTarget)
+    (bodyLocalDecls : List LocalDecl) (bodyLayouts : LayoutTable) (argOps : List Operand)
+    (allowChar : Bool := false) (sameRhsTy : Bool := true) : Option Bool :=
+  match target.typeArgs with
+  | firstTy :: _ => intrinsicIntSignedness? allowChar firstTy
+  | .nil =>
+    match argOps with
+    | lhsOp :: restOps =>
+      match symOperandTy bodyLocalDecls bodyLayouts lhsOp with
+      | .some ty => intrinsicIntSignedness? allowChar ty.kind
+      | .none =>
+        match sameRhsTy, restOps with
+        | true, rhsOp :: _ =>
+          match symOperandTy bodyLocalDecls bodyLayouts rhsOp with
+          | .some ty => intrinsicIntSignedness? allowChar ty.kind
+          | .none => .none
+        | _, _ => .none
+    | .nil => .none
+
+theorem symResolveIntrinsicIsSigned_eq (target : ResolvedCallTarget)
+    (bodyLocalDecls : List LocalDecl) (bodyLayouts : LayoutTable) (argOps : List Operand)
+    (allowChar sameRhsTy : Bool) :
+    symResolveIntrinsicIsSigned target bodyLocalDecls bodyLayouts argOps allowChar sameRhsTy =
+      resolveIntrinsicIsSigned target bodyLocalDecls bodyLayouts argOps allowChar sameRhsTy := by
+  unfold symResolveIntrinsicIsSigned resolveIntrinsicIsSigned
+  cases target.typeArgs with
+  | cons _ _ => rfl
+  | nil =>
+    cases argOps with
+    | nil => rfl
+    | cons lhsOp restOps =>
+      dsimp only
+      rw [symOperandTy_eq]
+      cases operandTy bodyLocalDecls bodyLayouts lhsOp with
+      | some _ => rfl
+      | none =>
+        cases sameRhsTy with
+        | false => rfl
+        | true =>
+          cases restOps with
+          | nil => rfl
+          | cons rhsOp _ =>
+            dsimp only
+            rw [symOperandTy_eq]
+            rfl
+
+/-- `resolveIntrinsicShiftSigned` backed by `symOperandTy`
+(`symResolveIntrinsicShiftSigned_eq`). -/
+def symResolveIntrinsicShiftSigned (target : ResolvedCallTarget)
+    (bodyLocalDecls : List LocalDecl) (bodyLayouts : LayoutTable) (argOps : List Operand) :
+    Option Bool :=
+  match target.typeArgs with
+  | _ :: shiftTy :: _ => intrinsicIntSignedness? false shiftTy
+  | _ =>
+    match argOps with
+    | _ :: rhsOp :: _ =>
+      match symOperandTy bodyLocalDecls bodyLayouts rhsOp with
+      | .some ty => intrinsicIntSignedness? false ty.kind
+      | .none => .none
+    | _ => .none
+
+theorem symResolveIntrinsicShiftSigned_eq (target : ResolvedCallTarget)
+    (bodyLocalDecls : List LocalDecl) (bodyLayouts : LayoutTable) (argOps : List Operand) :
+    symResolveIntrinsicShiftSigned target bodyLocalDecls bodyLayouts argOps =
+      resolveIntrinsicShiftSigned target bodyLocalDecls bodyLayouts argOps := by
+  unfold symResolveIntrinsicShiftSigned resolveIntrinsicShiftSigned
+  cases target.typeArgs with
+  | nil =>
+    cases argOps with
+    | nil => rfl
+    | cons _ restOps =>
+      cases restOps with
+      | nil => rfl
+      | cons rhsOp _ =>
+        dsimp only
+        rw [symOperandTy_eq]
+        rfl
+  | cons _ restTys =>
+    cases restTys with
+    | cons _ _ => rfl
+    | nil =>
+      cases argOps with
+      | nil => rfl
+      | cons _ restOps =>
+        cases restOps with
+        | nil => rfl
+        | cons rhsOp _ =>
+          dsimp only
+          rw [symOperandTy_eq]
+          rfl
+
+/-- Fuel-driven tail-recursive `lookupSwitchTarget` (`@Nat.rec`, zero unsafe
+recursive auxiliaries), falling back to `lookupSwitchTarget` when `fuel` runs
+out. Keeps concrete-discriminant `SwitchInt` lookup at O(1) `whnf` recursion
+depth past default `maxRecDepth = 512`. -/
+def symLookupSwitchTargetFuel (val : Nat) (fuel : Nat) :
+    List (Nat × BasicBlockIdx) → BasicBlockIdx → BasicBlockIdx :=
+  @Nat.rec (fun _ => List (Nat × BasicBlockIdx) → BasicBlockIdx → BasicBlockIdx)
+    (fun bs otherwise => lookupSwitchTarget val bs otherwise)
+    (fun _ ih bs otherwise =>
+      match bs with
+      | .nil => otherwise
+      | (branchVal, target) :: rest =>
+        match Nat.beq val branchVal with
+        | true => target
+        | false => ih rest otherwise)
+    fuel
+
+theorem symLookupSwitchTargetFuel_eq (val : Nat) :
+    ∀ (fuel : Nat) (bs : List (Nat × BasicBlockIdx)) (otherwise : BasicBlockIdx),
+      symLookupSwitchTargetFuel val fuel bs otherwise = lookupSwitchTarget val bs otherwise
+  | 0, _, _ => rfl
+  | _ + 1, .nil, _ => rfl
+  | n + 1, (branchVal, target) :: rest, otherwise => by
+    change (match Nat.beq val branchVal with
+      | true => target
+      | false => symLookupSwitchTargetFuel val n rest otherwise) =
+      match Nat.beq val branchVal with
+      | true => target
+      | false => lookupSwitchTarget val rest otherwise
+    cases Nat.beq val branchVal with
+    | true => rfl
+    | false => exact symLookupSwitchTargetFuel_eq val n rest otherwise
+
+/-- `lookupSwitchTarget` backed by `symLookupSwitchTargetFuel`
+(`symLookupSwitchTarget_eq`). -/
+def symLookupSwitchTarget (val : Nat) (bs : List (Nat × BasicBlockIdx))
+    (otherwise : BasicBlockIdx) : BasicBlockIdx :=
+  symLookupSwitchTargetFuel val forceListFuel bs otherwise
+
+theorem symLookupSwitchTarget_eq (val : Nat) (bs : List (Nat × BasicBlockIdx))
+    (otherwise : BasicBlockIdx) :
+    symLookupSwitchTarget val bs otherwise = lookupSwitchTarget val bs otherwise :=
+  symLookupSwitchTargetFuel_eq val forceListFuel bs otherwise
+
+/-- Step function of `symInitLocalsAux`. -/
+def symInitLocalsStep (_ : LocalDecl) (ih : Nat → List SymVal → List SymSlot)
+    (n : Nat) (args : List SymVal) : List SymSlot :=
+  match n, args with
+  | .zero, args => .uninit :: ih 1 args
+  | .succ idx, arg :: restArgs => .init arg :: ih (Nat.add idx 1) restArgs
+  | .succ idx, [] => .dead :: ih (Nat.add idx 1) []
+
+/-- Symbolic counterpart of `initLocalsAux`, by `forceFoldr` over the
+declarations (`symInitLocalsAux_eq_foldr`). -/
 def symInitLocalsAux (n : Nat) (decls : List LocalDecl) (args : List SymVal) : List SymSlot :=
-  decls.foldr
-    (fun _ ih n args =>
-      match n, args with
-      | .zero, args => .uninit :: ih 1 args
-      | .succ idx, arg :: restArgs => .init arg :: ih (Nat.add idx 1) restArgs
-      | .succ idx, [] => .dead :: ih (Nat.add idx 1) [])
-    (fun _ _ => []) n args
+  forceFoldr symInitLocalsStep (fun _ _ => []) decls n args
+
+theorem symInitLocalsAux_eq_foldr (n : Nat) (decls : List LocalDecl) (args : List SymVal) :
+    symInitLocalsAux n decls args = decls.foldr symInitLocalsStep (fun _ _ => []) n args := by
+  unfold symInitLocalsAux
+  rw [forceFoldr_eq]
 
 /-- Symbolic entry state of `cfg.body` on symbolic arguments `args`. -/
 def symProgEntry (cfg : SymConfig) (args : List SymVal) : SymProg :=
@@ -938,19 +1436,19 @@ def symOperand (globals : List CapturedAllocation) (layouts : LayoutTable)
   | .copy p =>
     match p.projection with
     | [] =>
-      match get? locals p.local_ with
+      match symGet? locals p.local_ with
       | some (.init v) =>
         match v.containsUninit with
         | false => some (v, locals)
         | true => none
       | _ => none
     | [.field idx _] =>
-      match placeTouchesUnion decls layouts p with
+      match symPlaceTouchesUnion decls layouts p with
       | true => none
       | false =>
-        match get? locals p.local_ with
+        match symGet? locals p.local_ with
         | some (.init (.aggregate _ fs)) =>
-          match get? fs idx with
+          match symGet? fs idx with
           | some s => some (.scalar s, locals)
           | none => none
         | _ => none
@@ -958,22 +1456,22 @@ def symOperand (globals : List CapturedAllocation) (layouts : LayoutTable)
   | .move p =>
     match p.projection with
     | [] =>
-      match get? locals p.local_ with
+      match symGet? locals p.local_ with
       | some (.init v) =>
         match v.containsUninit with
         | false =>
-          match set? locals p.local_ .uninit with
+          match symSet? locals p.local_ .uninit with
           | some locals' => some (v, locals')
           | none => none
         | true => none
       | _ => none
     | [.field idx _] =>
-      match placeTouchesUnion decls layouts p with
+      match symPlaceTouchesUnion decls layouts p with
       | true => none
       | false =>
-        match get? locals p.local_ with
+        match symGet? locals p.local_ with
         | some (.init (.aggregate _ fs)) =>
-          match get? fs idx with
+          match symGet? fs idx with
           | some s => some (.scalar s, locals)
           | none => none
         | _ => none
@@ -990,11 +1488,13 @@ def symOperand (globals : List CapturedAllocation) (layouts : LayoutTable)
       | none => none
     | _ => none
 
-/-- Symbolic `evalOperands` / `evalOperandsWithBodyCast` over `symOperand` (by `List.foldr`). -/
+/-- Symbolic `evalOperands` / `evalOperandsWithBodyCast` over `symOperand`, by
+`forceFoldr` over the operands (`symOperands_eq_foldr`; see `forceFoldr` for
+why not `List.foldr` applied to `locals`). -/
 def symOperands (globals : List CapturedAllocation) (layouts : LayoutTable)
     (decls : List LocalDecl) (locals : List SymSlot) (ops : List Operand) :
     Option (List SymVal × List SymSlot) :=
-  ops.foldr
+  forceFoldr
     (fun op ih locals =>
       match symOperand globals layouts decls locals op with
       | some (v, locals₁) =>
@@ -1002,16 +1502,43 @@ def symOperands (globals : List CapturedAllocation) (layouts : LayoutTable)
         | some (vs, locals₂) => some (v :: vs, locals₂)
         | none => none
       | none => none)
-    (fun locals => some ([], locals)) locals
+    (fun locals => some ([], locals)) ops locals
 
-/-- Extract a list of symbolic scalars from symbolic values (for scalar aggregates). -/
+theorem symOperands_eq_foldr (globals : List CapturedAllocation) (layouts : LayoutTable)
+    (decls : List LocalDecl) (locals : List SymSlot) (ops : List Operand) :
+    symOperands globals layouts decls locals ops =
+      ops.foldr
+        (fun op ih locals =>
+          match symOperand globals layouts decls locals op with
+          | some (v, locals₁) =>
+            match ih locals₁ with
+            | some (vs, locals₂) => some (v :: vs, locals₂)
+            | none => none
+          | none => none)
+        (fun locals => some ([], locals)) locals := by
+  unfold symOperands
+  rw [forceFoldr_eq]
+
+/-- Extract a list of symbolic scalars from symbolic values (for scalar aggregates),
+via `forceFoldr` (`symValsAsScalars?_eq_foldr`). -/
 def symValsAsScalars? (vs : List SymVal) : Option (List SymScalar) :=
-  vs.foldr
+  forceFoldr
     (fun v ih =>
       match v.asScalar?, ih with
       | some s, some ss => some (s :: ss)
       | _, _ => none)
-    (some [])
+    (some []) vs
+
+theorem symValsAsScalars?_eq_foldr (vs : List SymVal) :
+    symValsAsScalars? vs =
+      vs.foldr
+        (fun v ih =>
+          match v.asScalar?, ih with
+          | some s, some ss => some (s :: ss)
+          | _, _ => none)
+        (some []) := by
+  unfold symValsAsScalars?
+  rw [forceFoldr_eq]
 
 /-- Env-independent sufficient condition for `validateLoadedValue` (types
 other than `bool` / `char` impose no bit-validity check). -/
@@ -1020,7 +1547,7 @@ def loadedValueStaticOk (layouts : LayoutTable) (decls : List LocalDecl)
   match op with
   | .constant _ => true
   | .copy _ | .move _ =>
-    match operandTy decls layouts op with
+    match symOperandTy decls layouts op with
     | some ty =>
       match ty.kind with
       | .bool => false
@@ -1067,7 +1594,7 @@ def symScalarBinOp (op : BinOp) (signed : Bool) (a b : SymScalar) :
 (exact mirror of `evalPlaceDiscriminant` when `valueListContainsUninit = false`). -/
 def symAggDiscriminant? (variantIdx fieldCount : Nat) (place : Place)
     (decls : List LocalDecl) (layouts : LayoutTable) : Option ScalarInt :=
-  match placeTyResolved decls layouts place with
+  match symPlaceTyResolved decls layouts place with
   | some pTy =>
     match pTy.kind with
     | .never => none
@@ -1081,7 +1608,7 @@ def symAggDiscriminant? (variantIdx fieldCount : Nat) (place : Place)
           | 2 => some ⟨1, 1⟩
           | _ => none
         | false => some ⟨variantIdx, 8⟩
-      match LayoutTable.lookup layouts pTy.layoutIdx with
+      match symGet? layouts.entries pTy.layoutIdx with
       | some { isUninhabited := true, .. } => none
       | some { variants := .empty, .. } => none
       | some { variants := .single expectedIdx, .. } =>
@@ -1092,7 +1619,7 @@ def symAggDiscriminant? (variantIdx fieldCount : Nat) (place : Place)
         let varBoundsOk :=
           match variants with
           | .nil => true
-          | _ :: _ => Nat.ble (.succ variantIdx) (length variants)
+          | _ :: _ => Nat.ble (.succ variantIdx) (forceLength variants)
         match varBoundsOk with
         | true => evalOrderingOrVariant
         | false => none
@@ -1118,7 +1645,7 @@ def symRvalue (globals : List CapturedAllocation) (layouts : LayoutTable)
       match loadedValueStaticOk layouts decls op with
       | true => some (v, locals', [])
       | false =>
-        match operandTy decls layouts op with
+        match symOperandTy decls layouts op with
         | some ty =>
           match ty.kind, v.asScalar? with
           | .bool, some sc => some (v, locals', [.validBool sc])
@@ -1137,7 +1664,7 @@ def symRvalue (globals : List CapturedAllocation) (layouts : LayoutTable)
     | some (v, locals') =>
       match v.asScalar? with
       | some x =>
-        match operandTy decls layouts op with
+        match symOperandTy decls layouts op with
         | some ty =>
           match ty.kind with
           | .bool => some (.scalar (.unaryOp .notBool x), locals', [.validBool x])
@@ -1153,10 +1680,10 @@ def symRvalue (globals : List CapturedAllocation) (layouts : LayoutTable)
       | some (rv, locals₂) =>
         match lv.asScalar?, rv.asScalar? with
         | some a, some b =>
-          let signed := operandIsSigned decls lhsOp layouts
-          match symScalarBinOp op signed a b with
-          | some (res, cs) => some (res, locals₂, cs)
-          | none => none
+          forceBoolHead (symOperandIsSigned decls lhsOp layouts) fun signed =>
+            match symScalarBinOp op signed a b with
+            | some (res, cs) => some (res, locals₂, cs)
+            | none => none
         | _, _ => none
       | none => none
     | none => none
@@ -1165,8 +1692,8 @@ def symRvalue (globals : List CapturedAllocation) (layouts : LayoutTable)
     | some (v, locals') =>
       match v.asScalar?, intCastTargetBytes targetTy.kind with
       | some x, some targetBytes =>
-        let signed := operandIsSigned decls op layouts
-        some (.scalar (.castInt signed targetBytes x), locals', [.widthNonzero x])
+        forceBoolHead (symOperandIsSigned decls op layouts) fun signed =>
+          some (.scalar (.castInt signed targetBytes x), locals', [.widthNonzero x])
       | _, _ => none
     | none => none
   | .aggregate .tuple ops | .aggregate (.array _) ops | .aggregate (.closure _) ops =>
@@ -1179,18 +1706,29 @@ def symRvalue (globals : List CapturedAllocation) (layouts : LayoutTable)
   | .discriminant place =>
     match place.projection with
     | [] =>
-      match get? locals place.local_ with
+      match symGet? locals place.local_ with
       | some (.init (.aggregate variantIdx fs)) =>
-        match symAggDiscriminant? variantIdx (length fs) place decls layouts with
+        match symAggDiscriminant? variantIdx (forceLength fs) place decls layouts with
         | some sc => some (.concrete (.scalar sc), locals, [])
         | none => none
       | _ => none
     | _ :: _ => none
   | _ => none
 
-/-- Advance the statement index of a symbolic frame with new locals. -/
+/-- Advance the statement index of a symbolic frame with new locals. The frame
+is destructured first so that the new index `Nat.add i 1` mentions only the old
+index: it then reduces to a literal even when the locals mention free
+variables (`whnf` evaluates `Nat` arithmetic on closed terms only), instead of
+a successor that keeps referring to the previous frame. -/
 def SymFrame.advance (f : SymFrame) (locals' : List SymSlot) : SymFrame :=
-  { f with stmtIdx := Nat.add f.stmtIdx 1, locals := locals' }
+  match f with
+  | ⟨b, i, _⟩ => ⟨b, Nat.add i 1, locals'⟩
+
+/-- Replace a frame's locals, destructuring `f` so `blockIdx` and `stmtIdx` do
+not carry projections into earlier states. -/
+def SymFrame.withLocals (f : SymFrame) (locals' : List SymSlot) : SymFrame :=
+  match f with
+  | ⟨b, i, _⟩ => ⟨b, i, locals'⟩
 
 /-- Symbolic `evalStmt` under empty borrow / protector tables. -/
 def symStmt (globals : List CapturedAllocation) (body : CapturedMir)
@@ -1199,26 +1737,26 @@ def symStmt (globals : List CapturedAllocation) (body : CapturedMir)
   | .nop | .coverage | .constEvalCounter | .backwardIncompatibleDropHint _ =>
     some (f.advance f.locals, [])
   | .storageLive loc =>
-    match get? f.locals loc with
+    match symGet? f.locals loc with
     | some _ =>
-      match set? f.locals loc .uninit with
+      match symSet? f.locals loc .uninit with
       | some locals' => some (f.advance locals', [])
       | none => none
     | none => none
   | .storageDead loc =>
-    match get? f.locals loc with
+    match symGet? f.locals loc with
     | some _ =>
-      match set? f.locals loc .dead with
+      match symSet? f.locals loc .dead with
       | some locals' => some (f.advance locals', [])
       | none => none
     | none => none
   | .deinit p =>
     match p.projection with
     | [] =>
-      match get? f.locals p.local_ with
+      match symGet? f.locals p.local_ with
       | some .dead => none
       | some _ =>
-        match set? f.locals p.local_ .uninit with
+        match symSet? f.locals p.local_ .uninit with
         | some locals' => some (f.advance locals', [])
         | none => none
       | none => none
@@ -1228,10 +1766,10 @@ def symStmt (globals : List CapturedAllocation) (body : CapturedMir)
     | [] =>
       match symRvalue globals body.layouts body.localDecls f.locals rv with
       | some (v, locals₁, cs) =>
-        match get? locals₁ dst.local_ with
+        match symGet? locals₁ dst.local_ with
         | some .dead => none
         | some _ =>
-          match set? locals₁ dst.local_ (.init v) with
+          match symSet? locals₁ dst.local_ (.init v) with
           | some locals₂ => some (f.advance locals₂, cs)
           | none => none
         | none => none
@@ -1281,62 +1819,120 @@ def symIntrinsic (kind : RustIntrinsicKind) (target : ResolvedCallTarget)
     | .wrappingSub => symBin args (.wrappingOp .sub) (fun x y => [.widthsMatch x y])
     | .wrappingMul => symBin args (.wrappingOp .mul) (fun x y => [.widthsMatch x y])
     | .saturatingAdd =>
-      match resolveIntrinsicIsSigned target decls layouts argOps with
-      | some s => symBin args (.saturatingOp .add s) (fun x y => [.widthsMatch x y])
+      match symResolveIntrinsicIsSigned target decls layouts argOps with
+      | some s => forceBoolHead s fun s' =>
+        symBin args (.saturatingOp .add s') (fun x y => [.widthsMatch x y])
       | none => none
     | .saturatingSub =>
-      match resolveIntrinsicIsSigned target decls layouts argOps with
-      | some s => symBin args (.saturatingOp .sub s) (fun x y => [.widthsMatch x y])
+      match symResolveIntrinsicIsSigned target decls layouts argOps with
+      | some s => forceBoolHead s fun s' =>
+        symBin args (.saturatingOp .sub s') (fun x y => [.widthsMatch x y])
       | none => none
     | .uncheckedAdd =>
-      match resolveIntrinsicIsSigned target decls layouts argOps with
-      | some s => symBin args (.uncheckedOp .add s false) (fun x y => [.noOverflowAdd s x y])
+      match symResolveIntrinsicIsSigned target decls layouts argOps with
+      | some s => forceBoolHead s fun s' =>
+        symBin args (.uncheckedOp .add s' false) (fun x y => [.noOverflowAdd s' x y])
       | none => none
     | .uncheckedSub =>
-      match resolveIntrinsicIsSigned target decls layouts argOps with
-      | some s => symBin args (.uncheckedOp .sub s false) (fun x y => [.noOverflowSub s x y])
+      match symResolveIntrinsicIsSigned target decls layouts argOps with
+      | some s => forceBoolHead s fun s' =>
+        symBin args (.uncheckedOp .sub s' false) (fun x y => [.noOverflowSub s' x y])
       | none => none
     | .uncheckedMul =>
-      match resolveIntrinsicIsSigned target decls layouts argOps with
-      | some s => symBin args (.uncheckedOp .mul s false) (fun x y => [.noOverflowMul s x y])
+      match symResolveIntrinsicIsSigned target decls layouts argOps with
+      | some s => forceBoolHead s fun s' =>
+        symBin args (.uncheckedOp .mul s' false) (fun x y => [.noOverflowMul s' x y])
       | none => none
     | .uncheckedDiv =>
-      match resolveIntrinsicIsSigned target decls layouts argOps with
-      | some s => symBin args (.uncheckedOp .div s false) (fun x y => [.divSafe s x y])
+      match symResolveIntrinsicIsSigned target decls layouts argOps with
+      | some s => forceBoolHead s fun s' =>
+        symBin args (.uncheckedOp .div s' false) (fun x y => [.divSafe s' x y])
       | none => none
     | .uncheckedRem =>
-      match resolveIntrinsicIsSigned target decls layouts argOps with
-      | some s => symBin args (.uncheckedOp .rem s false) (fun x y => [.remSafe s x y])
+      match symResolveIntrinsicIsSigned target decls layouts argOps with
+      | some s => forceBoolHead s fun s' =>
+        symBin args (.uncheckedOp .rem s' false) (fun x y => [.remSafe s' x y])
       | none => none
     | .uncheckedShl =>
-      match resolveIntrinsicShiftSigned target decls layouts argOps with
-      | some rs => symBin args (.uncheckedOp .shl false rs) (fun x y => [.shiftInBounds rs x y])
+      match symResolveIntrinsicShiftSigned target decls layouts argOps with
+      | some rs => forceBoolHead rs fun rs' =>
+        symBin args (.uncheckedOp .shl false rs') (fun x y => [.shiftInBounds rs' x y])
       | none => none
     | .uncheckedShr =>
       match
-        resolveIntrinsicIsSigned target decls layouts argOps (sameRhsTy := false),
-        resolveIntrinsicShiftSigned target decls layouts argOps
+        symResolveIntrinsicIsSigned target decls layouts argOps (sameRhsTy := false),
+        symResolveIntrinsicShiftSigned target decls layouts argOps
       with
-      | some ls, some rs =>
-        symBin args (.uncheckedOp .shr ls rs) (fun x y => [.shiftInBounds rs x y])
+      | some ls, some rs => forceBoolHead ls fun ls' => forceBoolHead rs fun rs' =>
+        symBin args (.uncheckedOp .shr ls' rs') (fun x y => [.shiftInBounds rs' x y])
       | _, _ => none
     | _ => none
 
-/-- Jump the active frame to block `target` with locals `locals'`. -/
+/-- Jump the active frame to block `target` with locals `locals'`, destructuring
+`p` so `stack` and `active` do not carry projections into earlier states. -/
 def SymProg.jump (p : SymProg) (target : BasicBlockIdx) (locals' : List SymSlot) :
     SymProg :=
-  { p with frame := { blockIdx := target, stmtIdx := 0, locals := locals' } }
+  match p with
+  | ⟨_, stk, act⟩ => ⟨⟨target, 0, locals'⟩, stk, act⟩
+
+/-- Jump the active frame to block `target` keeping its locals, destructuring
+`p` and `p.frame` so no field projections into earlier states remain. -/
+def SymProg.goto (p : SymProg) (target : BasicBlockIdx) : SymProg :=
+  match p with
+  | ⟨⟨_, _, locs⟩, stk, act⟩ => ⟨⟨target, 0, locs⟩, stk, act⟩
 
 /-- Symbolic `SwitchInt` fork alternatives (explicit branches in order, then
 otherwise). Each explicit edge excludes all earlier branch values (`prior`),
-matching the first-match semantics of `lookupSwitchTarget`. -/
+matching the first-match semantics of `lookupSwitchTarget`
+(`symSwitchAltsAux_eq_foldr`). Defined by `forceFoldr` over the branches (see
+`forceFoldr` for why not `List.foldr` applied to `prior`), with the excluded
+values kept in a difference list `pre` (the list `pre []`): a left-nested
+`prior ++ [v₀] ++ ... ++ [vₖ]` would make reading the excluded values of the
+`k`-th edge cost `k` levels of `maxRecDepth` and `O(k²)` steps. -/
 def symSwitchAltsAux (p : SymProg) (d : SymScalar) (locals' : List SymSlot)
     (otherwise : BasicBlockIdx) (bs : List (Nat × BasicBlockIdx)) (prior : List Nat) :
     List (SymCond × SymProg) :=
-  bs.foldr
-    (fun vt ih prior =>
-      (.switchBranchEq d vt.1 prior, p.jump vt.2 locals') :: ih (prior ++ [vt.1]))
-    (fun prior => [(.switchBranchOtherwise d prior, p.jump otherwise locals')]) prior
+  forceFoldr
+    (fun vt ih pre =>
+      (.switchBranchEq d vt.1 (pre []), p.jump vt.2 locals') :: ih (fun tl => pre (vt.1 :: tl)))
+    (fun pre => [(.switchBranchOtherwise d (pre []), p.jump otherwise locals')]) bs
+    (fun tl => prior ++ tl)
+
+private theorem symSwitchAltsAux_foldr_pre (p : SymProg) (d : SymScalar)
+    (locals' : List SymSlot) (otherwise : BasicBlockIdx) :
+    ∀ (bs : List (Nat × BasicBlockIdx)) (prior : List Nat) (pre : List Nat → List Nat),
+      (∀ tl, pre tl = prior ++ tl) →
+      bs.foldr
+          (fun vt ih pre =>
+            (SymCond.switchBranchEq d vt.1 (pre []), p.jump vt.2 locals') ::
+              ih (fun tl => pre (vt.1 :: tl)))
+          (fun pre => [(SymCond.switchBranchOtherwise d (pre []), p.jump otherwise locals')]) pre =
+        bs.foldr
+          (fun vt ih prior =>
+            (SymCond.switchBranchEq d vt.1 prior, p.jump vt.2 locals') :: ih (prior ++ [vt.1]))
+          (fun prior => [(SymCond.switchBranchOtherwise d prior, p.jump otherwise locals')]) prior
+  | [], prior, pre, h => by
+    show [(SymCond.switchBranchOtherwise d (pre []), p.jump otherwise locals')] =
+      [(SymCond.switchBranchOtherwise d prior, p.jump otherwise locals')]
+    rw [h [], List.append_nil]
+  | vt :: rest, prior, pre, h => by
+    show (SymCond.switchBranchEq d vt.1 (pre []), p.jump vt.2 locals') :: _ =
+      (SymCond.switchBranchEq d vt.1 prior, p.jump vt.2 locals') :: _
+    rw [h [], List.append_nil,
+      symSwitchAltsAux_foldr_pre p d locals' otherwise rest (prior ++ [vt.1])
+        (fun tl => pre (vt.1 :: tl))
+        (fun tl => (h (vt.1 :: tl)).trans (List.append_assoc prior [vt.1] tl).symm)]
+
+theorem symSwitchAltsAux_eq_foldr (p : SymProg) (d : SymScalar) (locals' : List SymSlot)
+    (otherwise : BasicBlockIdx) (bs : List (Nat × BasicBlockIdx)) (prior : List Nat) :
+    symSwitchAltsAux p d locals' otherwise bs prior =
+      bs.foldr
+        (fun vt ih prior =>
+          (.switchBranchEq d vt.1 prior, p.jump vt.2 locals') :: ih (prior ++ [vt.1]))
+        (fun prior => [(.switchBranchOtherwise d prior, p.jump otherwise locals')]) prior := by
+  unfold symSwitchAltsAux
+  rw [forceFoldr_eq]
+  exact symSwitchAltsAux_foldr_pre p d locals' otherwise bs prior _ (fun _ => rfl)
 
 /-- `symSwitchAltsAux` with the excluded-value accumulator first. -/
 def symSwitchAlts (p : SymProg) (d : SymScalar) (locals' : List SymSlot)
@@ -1349,7 +1945,7 @@ def symTerm (cfg : SymConfig) (p : SymProg) (body : CapturedMir) (term : Termina
     SymStepRes :=
   match term.kind with
   | .goto target =>
-    .step { p with frame := { p.frame with blockIdx := target, stmtIdx := 0 } } []
+    .step (p.goto target) []
   | .switchInt discr targets =>
     match symOperand cfg.body.allocations body.layouts body.localDecls p.frame.locals discr with
     | some (v, locals') =>
@@ -1357,7 +1953,7 @@ def symTerm (cfg : SymConfig) (p : SymProg) (body : CapturedMir) (term : Termina
       | some d =>
         match d.asConst? with
         | some sc =>
-          .step (p.jump (lookupSwitchTarget sc.bits targets.branches targets.otherwise)
+          .step (p.jump (symLookupSwitchTarget sc.bits targets.branches targets.otherwise)
             locals') []
         | none =>
           .branch (symSwitchAlts p d locals' targets.otherwise [] targets.branches) []
@@ -1371,7 +1967,7 @@ def symTerm (cfg : SymConfig) (p : SymProg) (body : CapturedMir) (term : Termina
       | none => .stuck
     | none => .stuck
   | .return_ =>
-    match get? p.frame.locals 0 with
+    match symGet? p.frame.locals 0 with
     | some (.init v) =>
       match v.containsUninit with
       | true => .stuck
@@ -1381,14 +1977,13 @@ def symTerm (cfg : SymConfig) (p : SymProg) (body : CapturedMir) (term : Termina
         | caller :: rest =>
           match caller.destination.projection with
           | [] =>
-            match get? caller.frame.locals caller.destination.local_ with
+            match symGet? caller.frame.locals caller.destination.local_ with
             | some .dead => .stuck
             | some _ =>
-              match set? caller.frame.locals caller.destination.local_ (.init v) with
+              match symSet? caller.frame.locals caller.destination.local_ (.init v) with
               | some locals' =>
                 .step
-                  { frame := { caller.frame with
-                               blockIdx := caller.returnTarget
+                  { frame := { blockIdx := caller.returnTarget
                                stmtIdx := 0
                                locals := locals' }
                     stack := rest
@@ -1400,10 +1995,10 @@ def symTerm (cfg : SymConfig) (p : SymProg) (body : CapturedMir) (term : Termina
   | .drop place target _ =>
     match place.projection with
     | [] =>
-      match get? p.frame.locals place.local_ with
+      match symGet? p.frame.locals place.local_ with
       | some .dead => .stuck
       | some _ =>
-        match set? p.frame.locals place.local_ .uninit with
+        match symSet? p.frame.locals place.local_ .uninit with
         | some locals' => .step (p.jump target locals') []
         | none => .stuck
       | none => .stuck
@@ -1429,7 +2024,7 @@ def symTerm (cfg : SymConfig) (p : SymProg) (body : CapturedMir) (term : Termina
                          locals := symInitLocalsAux 0 calleeBody.localDecls args }
               stack :=
                 { callerBody := body
-                  frame := { p.frame with locals := locals' }
+                  frame := p.frame.withLocals locals'
                   destination := destination
                   returnTarget := targetBb
                   returnUnwind := unwind } :: p.stack
@@ -1446,10 +2041,10 @@ def symTerm (cfg : SymConfig) (p : SymProg) (body : CapturedMir) (term : Termina
               | some (r, cs) =>
                 match destination.projection with
                 | [] =>
-                  match get? locals' destination.local_ with
+                  match symGet? locals' destination.local_ with
                   | some .dead => .stuck
                   | some _ =>
-                    match set? locals' destination.local_ (.init (.scalar r)) with
+                    match symSet? locals' destination.local_ (.init (.scalar r)) with
                     | some locals₂ => .step (p.jump targetBb locals₂) cs
                     | none => .stuck
                   | none => .stuck
@@ -1484,34 +2079,44 @@ def symTermObs (cfg : SymConfig) (p : SymProg) (body : CapturedMir) (term : Term
 /-- One symbolic step of the multi-frame program `p`, fetching root basic blocks
 through an arbitrary block-lookup table `rootLook` (e.g. a dense
 `Chunk8BlockTree.lookup?` for `O(log N)` / `O(1)` lookup without unfolding
-`cfg.body.basicBlocks`). -/
+`cfg.body.basicBlocks`). Case-splits `p.active` so `cfg.body` / `activeBody`
+pass directly without capturing `p` inside `p.active.getD cfg.body`, forces
+`p.frame.blockIdx` through `forceNatHead` on both branches so lookup tables
+never stall on projections into free-variable states, and indexes statements
+and callee blocks via `symGet?` with `forceLength` for O(1) `whnf` recursion
+depth. -/
 def symProgStepWith (cfg : SymConfig) (rootLook : Nat → Option BasicBlockData)
     (p : SymProg) : SymStepRes :=
-  let body := p.active.getD cfg.body
-  match body.phase with
-  | .other _ => .stuck
-  | _ =>
-    let bb? :=
-      match p.active with
-      | none => rootLook p.frame.blockIdx
-      | some activeBody => get? activeBody.basicBlocks p.frame.blockIdx
-    match bb? with
-    | none => .stuck
-    | some bb =>
-      match get? bb.statements p.frame.stmtIdx with
-      | some stmt =>
-        match symStmt cfg.body.allocations body p.frame stmt with
-        | some (f', cs) => .step { p with frame := f' } cs
-        | none => .stuck
-      | none =>
-        if p.frame.stmtIdx == length bb.statements then
-          symTerm cfg p body bb.terminator
-        else
-          .stuck
+  let stepBody (body : CapturedMir) (bb? : Option BasicBlockData) : SymStepRes :=
+    match body.phase with
+    | .other _ => .stuck
+    | _ =>
+      match bb? with
+      | none => .stuck
+      | some bb =>
+        forceNatHead p.frame.stmtIdx fun i =>
+          match symGet? bb.statements i with
+          | some stmt =>
+            match symStmt cfg.body.allocations body p.frame stmt with
+            | some (f', cs) =>
+              match p with
+              | ⟨_, stk, act⟩ => .step ⟨f', stk, act⟩ cs
+            | none => .stuck
+          | none =>
+            if i == forceLength bb.statements then
+              symTerm cfg p body bb.terminator
+            else
+              .stuck
+  match p.active with
+  | none =>
+    forceNatHead p.frame.blockIdx fun b => stepBody cfg.body (rootLook b)
+  | some activeBody =>
+    forceNatHead p.frame.blockIdx fun b =>
+      stepBody activeBody (symGet? activeBody.basicBlocks b)
 
 /-- One symbolic step of the multi-frame program `p`. -/
 def symProgStep (cfg : SymConfig) (p : SymProg) : SymStepRes :=
-  symProgStepWith cfg (fun idx => get? cfg.body.basicBlocks idx) p
+  symProgStepWith cfg (fun idx => symGet? cfg.body.basicBlocks idx) p
 
 /-! ## Part IV: Step-Chunked Runner (`@Nat.rec`) -/
 
@@ -1527,37 +2132,327 @@ def SymStepRes.bindRun (run : SymProg → SymStepRes) : SymStepRes → SymStepRe
   | .step p cs => (run p).addConds cs
   | r => r
 
-/-- Run up to `n` symbolic steps using an explicit root block-lookup table
-`rootLook` (`@Nat.rec` so explicit checkpoints reduce by `rfl`). -/
-def symProgRunStepsWith (cfg : SymConfig) (rootLook : Nat → Option BasicBlockData)
-    (n : Nat) : SymProg → SymStepRes :=
-  @Nat.rec (fun _ => SymProg → SymStepRes)
-    (fun p => .step p [])
-    (fun _ ih p => (symProgStepWith cfg rootLook p).bindRun ih)
+/-! ### Eager CPS State Forcing
+
+`symProgStep` / `symProgStepWith` build each successor lazily: struct updates,
+`set?` calls, and frame projections keep pointing into earlier states. The
+elaborator's `whnf` shares the reduction of those wrappers only through its
+cache of closed terms. Once a state mentions a free variable (a run stated for
+an arbitrary input), every read of a local at step `n` re-reduces the steps
+before it, and the cost of a single-`rfl` check grows by a factor of two to
+three per step.
+
+`forceSymProg p k` case-splits `p` down to its active `SymFrame`, `List SymSlot`,
+`SymVal` constructor head, `List SymSaved` caller frames, and `active` `Option`
+head in continuation-passing style without unfolding `SymNode` ASTs or
+`CapturedMir` bodies, and passes `k` the rebuilt `SymProg`. `symProgRunStepsWith`
+and `symProgRunSteps` (through their shared core `symRunStepsAcc`) and
+`symExplore` force every intermediate state in the discriminant of a `match`,
+so `whnf` reduces a run in one pass. Each `force*` function is extensionally
+the identity (`force*_eq`), so forcing changes reduction cost only, never
+meaning.
+
+The elaborator's `whnf` runs recursor (`@Nat.rec`), matcher, and beta steps in
+a loop, but unfolding a definition at the head of a term nests a `whnf` call
+that returns only with the final value, spending one level of `maxRecDepth`.
+Unfolding a structurally recursive function also copies every argument beyond
+its arity, node by node. The definitions below are shaped by both:
+
+* **Runs keep their recursive call in tail position.** `symRunStepsAcc` carries
+  the side conditions of the steps taken so far in an accumulator instead of
+  prefixing them onto the result of the recursive call, so the recursion depth
+  of a single `rfl` does not grow with the number of steps.
+* **Lists are walked by a fuel-driven `@Nat.rec` loop** (`forceListWith`,
+  `forceDiffAppend`). A continuation-passing `List.foldr` unfolds a definition
+  per element and has its growing continuation copied at every unfolding, which
+  costs quadratic time and a recursion depth linear in the list.
+* **List elements are forced in the discriminant of a `match`**, which returns
+  before the loop continues, so the recursion depth of forcing a state does not
+  grow with its number of locals or saved frames. -/
+
+/-- `forceListWith` with explicit `fuel`: rebuild the first `fuel` cells of a
+list, forcing each element with `fe`, before passing the list to `k`. -/
+def forceListFuelWith {β α : Type} (fe : β → (β → Option β) → Option β) (fuel : Nat) :
+    List β → (List β → α) → α :=
+  @Nat.rec (fun _ => List β → (List β → α) → α)
+    (fun rest k => k rest)
+    (fun _ ih rest k =>
+      match rest with
+      | [] => k []
+      | x :: rest' =>
+        match fe x some with
+        | some x' => ih rest' (fun tl => k (x' :: tl))
+        | none => ih rest' (fun tl => k (x :: tl)))
+    fuel
+
+theorem forceListFuelWith_eq {β α : Type} {fe : β → (β → Option β) → Option β}
+    (hfe : ∀ x c, fe x c = c x) :
+    ∀ (fuel : Nat) (xs : List β) (k : List β → α), forceListFuelWith fe fuel xs k = k xs
+  | 0, _, _ => rfl
+  | _ + 1, [], _ => rfl
+  | n + 1, x :: xs, k => by
+    change (match fe x some with
+      | some x' => forceListFuelWith fe n xs (fun tl => k (x' :: tl))
+      | none => forceListFuelWith fe n xs (fun tl => k (x :: tl))) = k (x :: xs)
+    rw [hfe x some]
+    exact forceListFuelWith_eq hfe n xs (fun tl => k (x :: tl))
+
+/-- Rebuild the spine of `xs`, forcing each element with the continuation-passing
+forcer `fe`, before passing it to `k`. Each element is forced in the
+discriminant of a `match` (`fe x some`), and the loop is a fuel-driven
+`@Nat.rec` (zero unsafe recursive auxiliaries), so forcing is linear in the
+length of `xs` and its recursion depth does not depend on that length. -/
+def forceListWith {β α : Type} (fe : β → (β → Option β) → Option β) (xs : List β)
+    (k : List β → α) : α :=
+  forceListFuelWith fe forceListFuel xs k
+
+theorem forceListWith_eq {β α : Type} {fe : β → (β → Option β) → Option β}
+    (hfe : ∀ x c, fe x c = c x) (xs : List β) (k : List β → α) :
+    forceListWith fe xs k = k xs :=
+  forceListFuelWith_eq hfe forceListFuel xs k
+
+/-- Rebuild `v` from its constructor head (plus an aggregate's variant index
+and field-list spine) without expanding deep `SymNode` ASTs or duplicating
+`SymScalar` expressions. -/
+def forceSymVal {α : Type} (v : SymVal) (k : SymVal → α) : α :=
+  match v with
+  | .unit => k .unit
+  | .scalar s => k (.scalar s)
+  | .aggregate idx fs =>
+    forceNatHead idx fun idx' =>
+      forceListWith (fun s c => c s) fs fun fs' => k (.aggregate idx' fs')
+  | .uninit => k .uninit
+  | .concrete c => k (.concrete c)
+
+theorem forceSymVal_eq {α : Type} (v : SymVal) (k : SymVal → α) :
+    forceSymVal v k = k v := by
+  cases v with
+  | unit => rfl
+  | scalar _ => rfl
+  | aggregate idx fs =>
+    change forceNatHead idx (fun idx' =>
+      forceListWith (fun s c => c s) fs fun fs' => k (.aggregate idx' fs')) = _
+    exact (forceNatHead_eq idx _).trans
+      (forceListWith_eq (fun _ _ => rfl) fs (fun fs' => k (.aggregate idx fs')))
+  | uninit => rfl
+  | concrete _ => rfl
+
+/-- Rebuild a slot, including the head of its `SymVal`. -/
+def forceSymSlot {α : Type} (sl : SymSlot) (k : SymSlot → α) : α :=
+  match sl with
+  | .dead => k .dead
+  | .uninit => k .uninit
+  | .init v => forceSymVal v fun v' => k (.init v')
+
+theorem forceSymSlot_eq {α : Type} (sl : SymSlot) (k : SymSlot → α) :
+    forceSymSlot sl k = k sl := by
+  cases sl with
+  | dead => rfl
+  | uninit => rfl
+  | init v => exact forceSymVal_eq v (fun v' => k (.init v'))
+
+/-- Rebuild a frame's `blockIdx`, `stmtIdx`, and `locals` slot spine. -/
+def forceSymFrame {α : Type} (f : SymFrame) (k : SymFrame → α) : α :=
+  match f with
+  | ⟨b, i, ls⟩ =>
+    forceNatHead b fun b' => forceNatHead i fun i' =>
+      forceListWith forceSymSlot ls fun ls' => k ⟨b', i', ls'⟩
+
+theorem forceSymFrame_eq {α : Type} (f : SymFrame) (k : SymFrame → α) :
+    forceSymFrame f k = k f := by
+  cases f with
+  | mk b i ls =>
+    change forceNatHead b (fun b' => forceNatHead i fun i' =>
+      forceListWith forceSymSlot ls fun ls' => k ⟨b', i', ls'⟩) = _
+    exact (forceNatHead_eq b _).trans ((forceNatHead_eq i _).trans
+      (forceListWith_eq (fun x c => forceSymSlot_eq x c) ls _))
+
+/-- Rebuild a saved caller frame, forcing its `frame`, destination local head,
+`returnTarget`, and `returnUnwind` head while leaving `callerBody` unexpanded. -/
+def forceSymSaved {α : Type} (sv : SymSaved) (k : SymSaved → α) : α :=
+  match sv with
+  | ⟨cb, fr, ⟨loc, proj⟩, tgt, unw⟩ =>
+    forceSymFrame fr fun fr' =>
+      forceNatHead loc fun loc' =>
+        forceNatHead tgt fun tgt' =>
+          match unw with
+          | .cleanup bb =>
+            forceNatHead bb fun bb' =>
+              k ⟨cb, fr', ⟨loc', proj⟩, tgt', .cleanup bb'⟩
+          | .unreachable => k ⟨cb, fr', ⟨loc', proj⟩, tgt', .unreachable⟩
+          | .terminate => k ⟨cb, fr', ⟨loc', proj⟩, tgt', .terminate⟩
+          | .continue_ => k ⟨cb, fr', ⟨loc', proj⟩, tgt', .continue_⟩
+
+theorem forceSymSaved_eq {α : Type} (sv : SymSaved) (k : SymSaved → α) :
+    forceSymSaved sv k = k sv := by
+  cases sv with
+  | mk cb fr dst tgt unw =>
+    cases dst with
+    | mk loc proj =>
+      change forceSymFrame fr (fun fr' =>
+        forceNatHead loc fun loc' =>
+          forceNatHead tgt fun tgt' =>
+            match unw with
+            | .cleanup bb =>
+              forceNatHead bb fun bb' =>
+                k ⟨cb, fr', ⟨loc', proj⟩, tgt', .cleanup bb'⟩
+            | .unreachable => k ⟨cb, fr', ⟨loc', proj⟩, tgt', .unreachable⟩
+            | .terminate => k ⟨cb, fr', ⟨loc', proj⟩, tgt', .terminate⟩
+            | .continue_ => k ⟨cb, fr', ⟨loc', proj⟩, tgt', .continue_⟩) = _
+      refine (forceSymFrame_eq fr _).trans ((forceNatHead_eq loc _).trans
+        ((forceNatHead_eq tgt _).trans ?_))
+      cases unw with
+      | cleanup bb => exact forceNatHead_eq bb _
+      | unreachable => rfl
+      | terminate => rfl
+      | continue_ => rfl
+
+/-- Rebuild a multi-frame symbolic program state: active `frame`, caller
+`stack`, and `active` callee head. -/
+def forceSymProg {α : Type} (p : SymProg) (k : SymProg → α) : α :=
+  match p with
+  | ⟨fr, stk, act⟩ =>
+    forceSymFrame fr fun fr' =>
+      forceListWith forceSymSaved stk fun stk' =>
+        forceOptionHead act fun act' => k ⟨fr', stk', act'⟩
+
+theorem forceSymProg_eq {α : Type} (p : SymProg) (k : SymProg → α) :
+    forceSymProg p k = k p := by
+  cases p with
+  | mk fr stk act =>
+    change forceSymFrame fr (fun fr' =>
+      forceListWith forceSymSaved stk fun stk' =>
+        forceOptionHead act fun act' => k ⟨fr', stk', act'⟩) = _
+    exact (forceSymFrame_eq fr _).trans
+      ((forceListWith_eq (fun x c => forceSymSaved_eq x c) stk _).trans
+        (forceOptionHead_eq act _))
+
+/-- `forceDiffAppend` with explicit `fuel`. -/
+def forceDiffAppendFuel {β α : Type} (k : (List β → List β) → α) (fuel : Nat) :
+    List β → (List β → List β) → α :=
+  @Nat.rec (fun _ => List β → (List β → List β) → α)
+    (fun rest acc => k (fun tl => acc (rest ++ tl)))
+    (fun _ ih rest acc =>
+      match rest with
+      | [] => k acc
+      | x :: rest' => ih rest' (fun tl => acc (x :: tl)))
+    fuel
+
+theorem forceDiffAppendFuel_eq {β α : Type} (k : (List β → List β) → α) :
+    ∀ (fuel : Nat) (xs : List β) (acc : List β → List β),
+      forceDiffAppendFuel k fuel xs acc = k (fun tl => acc (xs ++ tl))
+  | 0, _, _ => rfl
+  | _ + 1, [], _ => rfl
+  | n + 1, x :: xs, acc => forceDiffAppendFuel_eq k n xs (fun tl => acc (x :: tl))
+
+/-- Append `xs` to the difference list `acc` (a list represented by the
+function that prepends it), then pass the extended difference list to `k`. The
+loop walks `xs` cell by cell, so `acc` never holds an unevaluated `++`, and
+applying it to a tail rebuilds the list by beta reduction alone. -/
+def forceDiffAppend {β α : Type} (xs : List β) (acc : List β → List β)
+    (k : (List β → List β) → α) : α :=
+  forceDiffAppendFuel k forceListFuel xs acc
+
+theorem forceDiffAppend_eq {β α : Type} (xs : List β) (acc : List β → List β)
+    (k : (List β → List β) → α) :
+    forceDiffAppend xs acc k = k (fun tl => acc (xs ++ tl)) :=
+  forceDiffAppendFuel_eq k forceListFuel xs acc
+
+/-- Accumulator-passing core of `symProgRunStepsWith` and `symProgRunSteps`: run
+up to `n` steps of `step`, with `acc` the difference list of the side
+conditions recorded so far. Each intermediate `SymProg` is forced
+(`forceSymProg`), and its conditions are appended to `acc` (`forceDiffAppend`),
+in the discriminant of a `match`, so the recursive call `ih acc' p''` stays in
+tail position (`@Nat.rec`, so explicit checkpoints reduce by `rfl`). -/
+def symRunStepsAcc (step : SymProg → SymStepRes) (n : Nat) :
+    (List SymCond → List SymCond) → SymProg → SymStepRes :=
+  @Nat.rec (fun _ => (List SymCond → List SymCond) → SymProg → SymStepRes)
+    (fun acc p => .step p (acc []))
+    (fun _ ih acc p =>
+      match step p with
+      | .step p' cs =>
+        match forceSymProg p' some with
+        | some p'' =>
+          match forceDiffAppend cs acc some with
+          | some acc' => ih acc' p''
+          | none => .stuck
+        | none => .stuck
+      | .ret v fin cs => .ret v fin (acc cs)
+      | .branch alts cs => .branch alts (acc cs)
+      | .stuck => .stuck)
     n
 
+/-- Run up to `n` symbolic steps using an explicit root block-lookup table
+`rootLook` (`@Nat.rec` so explicit checkpoints reduce by `rfl`). Each
+intermediate `SymProg` is forced (`forceSymProg`) in the discriminant of a
+`match` (`symRunStepsAcc`), so `whnf` reduces multi-step runs in one pass. -/
+def symProgRunStepsWith (cfg : SymConfig) (rootLook : Nat → Option BasicBlockData)
+    (n : Nat) : SymProg → SymStepRes :=
+  symRunStepsAcc (symProgStepWith cfg rootLook) n (fun tl => tl)
+
 /-- Run up to `n` symbolic steps (stopping at return, fork, or stuck), by
-`@Nat.rec` so explicit checkpoints reduce by `rfl`. -/
+`@Nat.rec` so explicit checkpoints reduce by `rfl`. Each intermediate
+`SymProg` is forced (`forceSymProg`) in the discriminant of a `match`
+(`symRunStepsAcc`), so a single `rfl` covers runs of hundreds of steps under
+the default `maxRecDepth` and `maxHeartbeats`. -/
 def symProgRunSteps (cfg : SymConfig) (n : Nat) : SymProg → SymStepRes :=
-  @Nat.rec (fun _ => SymProg → SymStepRes)
-    (fun p => .step p [])
-    (fun _ ih p => (symProgStep cfg p).bindRun ih)
-    n
+  symRunStepsAcc (symProgStep cfg) n (fun tl => tl)
 
 /-- A chunk is a step count. -/
 abbrev SymChunk := Nat
 
+/-- Structural fallback for `symRunChunksAccFuel` at fuel `0` (never reached
+below `forceListFuel = 2^32` chunks, preserves extensional identity for lists
+of arbitrary length; uses `List.foldr`, computable with zero unsafe recursive
+auxiliaries). -/
+def symRunChunksFallback (runStep : Nat → SymProg → SymStepRes)
+    (ks : List SymChunk) (p : SymProg) : SymStepRes :=
+  ks.foldr (fun k ih p => (runStep k p).bindRun ih) (fun p => .step p []) p
+
+/-- Fuel-driven accumulator-passing core of `symRunChunksWith` and
+`symRunChunks`: walks `ks` without computing `length ks`, forcing each
+intermediate `SymProg` (`forceSymProg`) and appending side conditions onto the
+difference list `acc` (`forceDiffAppend`) in the discriminant of a `match`, so
+the recursive call `ih ks' acc' p''` stays in tail position (`@Nat.rec` on
+`fuel`). -/
+def symRunChunksAccFuel (runStep : Nat → SymProg → SymStepRes) (fuel : Nat) :
+    List SymChunk → (List SymCond → List SymCond) → SymProg → SymStepRes :=
+  @Nat.rec (fun _ => List SymChunk → (List SymCond → List SymCond) → SymProg → SymStepRes)
+    (fun ks acc p => (symRunChunksFallback runStep ks p).addConds (acc []))
+    (fun _ ih ks acc p =>
+      match ks with
+      | [] => .step p (acc [])
+      | k :: ks' =>
+        match runStep k p with
+        | .step p' cs =>
+          match forceSymProg p' some with
+          | some p'' =>
+            match forceDiffAppend cs acc some with
+            | some acc' => ih ks' acc' p''
+            | none => .stuck
+          | none => .stuck
+        | .ret v fin cs => .ret v fin (acc cs)
+        | .branch alts cs => .branch alts (acc cs)
+        | .stuck => .stuck)
+    fuel
+
+/-- Accumulator-passing chunk runner (`forceListFuel` steps before fallback). -/
+def symRunChunksAcc (runStep : Nat → SymProg → SymStepRes) (ks : List SymChunk) :
+    (List SymCond → List SymCond) → SymProg → SymStepRes :=
+  symRunChunksAccFuel runStep forceListFuel ks
+
 /-- Run a list of chunks in sequence using an explicit root block-lookup table
-`rootLook` (e.g. `Chunk8BlockTree.lookup?`). -/
+`rootLook` (e.g. `Chunk8BlockTree.lookup?`), by tail-recursive `@Nat.rec` on
+the number of chunks (`symRunChunksAcc`). -/
 def symRunChunksWith (cfg : SymConfig) (rootLook : Nat → Option BasicBlockData)
     (ks : List SymChunk) (p : SymProg) : SymStepRes :=
-  ks.foldr (fun k ih p => (symProgRunStepsWith cfg rootLook k p).bindRun ih)
-    (fun p => .step p []) p
+  symRunChunksAcc (symProgRunStepsWith cfg rootLook) ks (fun tl => tl) p
 
-/-- Run a list of chunks in sequence (structural recursion on the chunk list;
-each chunk is a `@Nat.rec` run, so pipelines reduce by `rfl`). -/
+/-- Run a list of chunks in sequence (tail-recursive `@Nat.rec` via
+`symRunChunksAcc`; each chunk is a `@Nat.rec` run, so pipelines reduce by
+`rfl` with constant recursion depth in the number of chunks). -/
 def symRunChunks (cfg : SymConfig) (ks : List SymChunk) (p : SymProg) : SymStepRes :=
-  ks.foldr (fun k ih p => (symProgRunSteps cfg k p).bindRun ih) (fun p => .step p []) p
+  symRunChunksAcc (symProgRunSteps cfg) ks (fun tl => tl) p
 
 /-- Total number of steps of a chunk list. -/
 def chunksTotal (ks : List SymChunk) : Nat :=
@@ -1604,19 +2499,32 @@ theorem symOperands_cons (globals : List CapturedAllocation) (layouts : LayoutTa
         match symOperands globals layouts decls locals₁ rest with
         | some (vs, locals₂) => some (v :: vs, locals₂)
         | none => none
-      | none => none := rfl
+      | none => none := by
+  rw [symOperands_eq_foldr]
+  dsimp only [List.foldr]
+  cases symOperand globals layouts decls locals op with
+  | none => rfl
+  | some pair =>
+    dsimp only
+    rw [symOperands_eq_foldr]
 theorem symInitLocalsAux_nil (n : Nat) (args : List SymVal) :
     symInitLocalsAux n [] args = [] := rfl
 theorem symInitLocalsAux_zero_cons (d : LocalDecl) (decls : List LocalDecl)
     (args : List SymVal) :
-    symInitLocalsAux 0 (d :: decls) args = .uninit :: symInitLocalsAux 1 decls args := rfl
+    symInitLocalsAux 0 (d :: decls) args = .uninit :: symInitLocalsAux 1 decls args := by
+  rw [symInitLocalsAux_eq_foldr, symInitLocalsAux_eq_foldr]
+  rfl
 theorem symInitLocalsAux_succ_cons_cons (idx : Nat) (d : LocalDecl) (decls : List LocalDecl)
     (a : SymVal) (rest : List SymVal) :
     symInitLocalsAux (idx + 1) (d :: decls) (a :: rest) =
-      .init a :: symInitLocalsAux (Nat.add idx 1) decls rest := rfl
+      .init a :: symInitLocalsAux (Nat.add idx 1) decls rest := by
+  rw [symInitLocalsAux_eq_foldr, symInitLocalsAux_eq_foldr]
+  rfl
 theorem symInitLocalsAux_succ_cons_nil (idx : Nat) (d : LocalDecl) (decls : List LocalDecl) :
     symInitLocalsAux (idx + 1) (d :: decls) [] =
-      .dead :: symInitLocalsAux (Nat.add idx 1) decls [] := rfl
+      .dead :: symInitLocalsAux (Nat.add idx 1) decls [] := by
+  rw [symInitLocalsAux_eq_foldr, symInitLocalsAux_eq_foldr]
+  rfl
 
 theorem length_symSlotsEval (env : SymEnv) :
     ∀ l : List SymSlot, (symSlotsEval env l).length = l.length
@@ -1717,9 +2625,15 @@ theorem symValsAsScalars?_sound (env : SymEnv) :
     subst h
     rfl
   | v :: rest, fs, h => by
-    change (match v.asScalar?, symValsAsScalars? rest with
+    rw [symValsAsScalars?_eq_foldr] at h
+    change (match v.asScalar?,
+        rest.foldr
+          (fun v ih =>
+            match v.asScalar?, ih with | some s, some ss => some (s :: ss) | _, _ => none)
+          (some []) with
       | some s, some ss => some (s :: ss)
       | _, _ => none) = some fs at h
+    rw [← symValsAsScalars?_eq_foldr rest] at h
     cases hv : v.asScalar? with
     | none => rw [hv] at h; nomatch h
     | some s =>
@@ -1840,6 +2754,7 @@ theorem symOperand_sound {globals : List CapturedAllocation} {layouts : LayoutTa
     cases proj with
     | nil =>
       simp only [symOperand] at h
+      rw [symGet?_eq] at h
       cases hg : get? locals loc with
       | none => rw [hg] at h; nomatch h
       | some sl =>
@@ -1868,12 +2783,13 @@ theorem symOperand_sound {globals : List CapturedAllocation} {layouts : LayoutTa
         cases rest with
         | cons _ _ => nomatch h
         | nil =>
-          simp only [symOperand] at h
+          simp only [symOperand, symPlaceTouchesUnion_eq] at h
           cases hu : placeTouchesUnion decls layouts { local_ := loc, projection := [.field idx fty] } with
           | true => rw [hu] at h; nomatch h
           | false =>
             rw [hu] at h
             dsimp only at h
+            rw [symGet?_eq] at h
             cases hg : get? locals loc with
             | none => rw [hg] at h; nomatch h
             | some sl =>
@@ -1885,6 +2801,7 @@ theorem symOperand_sound {globals : List CapturedAllocation} {layouts : LayoutTa
                 cases w with
                 | aggregate vidx fs =>
                   dsimp only at h
+                  rw [symGet?_eq] at h
                   cases hf : get? fs idx with
                   | none => rw [hf] at h; nomatch h
                   | some s =>
@@ -1921,6 +2838,7 @@ theorem symOperand_sound {globals : List CapturedAllocation} {layouts : LayoutTa
     cases proj with
     | nil =>
       simp only [symOperand] at h
+      rw [symGet?_eq] at h
       cases hg : get? locals loc with
       | none => rw [hg] at h; nomatch h
       | some sl =>
@@ -1935,6 +2853,7 @@ theorem symOperand_sound {globals : List CapturedAllocation} {layouts : LayoutTa
           | false =>
             rw [hc] at h
             dsimp only at h
+            rw [symSet?_eq] at h
             cases hs : set? locals loc .uninit with
             | none => rw [hs] at h; nomatch h
             | some l' =>
@@ -1957,12 +2876,13 @@ theorem symOperand_sound {globals : List CapturedAllocation} {layouts : LayoutTa
         cases rest with
         | cons _ _ => nomatch h
         | nil =>
-          simp only [symOperand] at h
+          simp only [symOperand, symPlaceTouchesUnion_eq] at h
           cases hu : placeTouchesUnion decls layouts { local_ := loc, projection := [.field idx fty] } with
           | true => rw [hu] at h; nomatch h
           | false =>
             rw [hu] at h
             dsimp only at h
+            rw [symGet?_eq] at h
             cases hg : get? locals loc with
             | none => rw [hg] at h; nomatch h
             | some sl =>
@@ -1974,6 +2894,7 @@ theorem symOperand_sound {globals : List CapturedAllocation} {layouts : LayoutTa
                 cases w with
                 | aggregate vidx fs =>
                   dsimp only at h
+                  rw [symGet?_eq] at h
                   cases hf : get? fs idx with
                   | none => rw [hf] at h; nomatch h
                   | some s =>
@@ -2146,7 +3067,7 @@ theorem validateLoadedValue_of_static {layouts : LayoutTable} {decls : List Loca
   cases op with
   | constant _ => rfl
   | copy p =>
-    simp only [loadedValueStaticOk] at h
+    simp only [loadedValueStaticOk, symOperandTy_eq] at h
     simp only [validateLoadedValue]
     revert h
     cases operandTy decls layouts (.copy p) with
@@ -2155,7 +3076,7 @@ theorem validateLoadedValue_of_static {layouts : LayoutTable} {decls : List Loca
       dsimp only
       cases ty.kind <;> first | (intro _; rfl) | (intro h; exact absurd h Bool.false_ne_true)
   | move p =>
-    simp only [loadedValueStaticOk] at h
+    simp only [loadedValueStaticOk, symOperandTy_eq] at h
     simp only [validateLoadedValue]
     revert h
     cases operandTy decls layouts (.move p) with
@@ -2640,6 +3561,7 @@ theorem evalPlaceDiscriminant_aggregate_eq {variantIdx : VariantIdx} {fs : List 
   rw [valueListContainsUninit_symFieldsEval]
   dsimp only
   unfold symAggDiscriminant? at h
+  rw [symPlaceTyResolved_eq] at h
   cases hty : placeTyResolved decls layouts place with
   | none =>
     rw [hty] at h
@@ -2660,7 +3582,9 @@ theorem evalPlaceDiscriminant_aggregate_eq {variantIdx : VariantIdx} {fs : List 
       rw [hk] at h
       dsimp only at h ⊢
       rw [length_symFieldsEval]
-      cases hl : LayoutTable.lookup layouts pTy.layoutIdx with
+      rw [symGet?_eq] at h
+      unfold LayoutTable.lookup
+      cases hl : get? layouts.entries pTy.layoutIdx with
       | none =>
         rw [hl] at h; dsimp only at h ⊢
         cases hord : Bool.and (stringEq defPath "core::cmp::Ordering") (Nat.beq (length fs) 0) with
@@ -2702,6 +3626,7 @@ theorem evalPlaceDiscriminant_aggregate_eq {variantIdx : VariantIdx} {fs : List 
                   | _ + 3, h => nomatch h
               | cons vh vt =>
                 dsimp only at h ⊢
+                rw [forceLength_eq] at h
                 cases hvb : Nat.ble (.succ variantIdx) (length (vh :: vt)) with
                 | false => rw [hvb] at h; nomatch h
                 | true =>
@@ -2775,6 +3700,7 @@ theorem symRvalue_sound {globals : List CapturedAllocation} {layouts : LayoutTab
       | false =>
         rw [h2] at h
         dsimp only at h
+        rw [symOperandTy_eq] at h
         cases hty : operandTy decls layouts op with
         | none => rw [hty] at h; nomatch h
         | some ty =>
@@ -2834,6 +3760,7 @@ theorem symRvalue_sound {globals : List CapturedAllocation} {layouts : LayoutTab
         | none => rw [ha] at h; nomatch h
         | some x =>
           rw [ha] at h; dsimp only at h
+          rw [symOperandTy_eq] at h
           cases hty : operandTy decls layouts op with
           | none => rw [hty] at h; nomatch h
           | some ty =>
@@ -2904,6 +3831,7 @@ theorem symRvalue_sound {globals : List CapturedAllocation} {layouts : LayoutTab
           | none => rw [ha, hb'] at h; nomatch h
           | some b =>
             rw [ha, hb'] at h; dsimp only at h
+            rw [forceBoolHead_eq, symOperandIsSigned_eq] at h
             cases hs : symScalarBinOp op (operandIsSigned decls lhsOp layouts) a b with
             | none => rw [hs] at h; nomatch h
             | some r3 =>
@@ -2937,7 +3865,8 @@ theorem symRvalue_sound {globals : List CapturedAllocation} {layouts : LayoutTab
           cases ht : intCastTargetBytes targetTy.kind with
           | none => rw [ha, ht] at h; nomatch h
           | some tb =>
-            rw [ha, ht] at h
+            rw [ha, ht] at h; dsimp only at h
+            rw [forceBoolHead_eq, symOperandIsSigned_eq] at h
             injection h with h; injection h with hv h; injection h with hl hcs
             subst hv; subst hl; subst hcs
             simp only [evalRvalue]
@@ -3009,6 +3938,7 @@ theorem symRvalue_sound {globals : List CapturedAllocation} {layouts : LayoutTab
     | cons _ _ => nomatch h
     | nil =>
       simp only [symRvalue] at h
+      rw [symGet?_eq] at h
       cases hg' : get? locals ploc with
       | none => rw [hg'] at h; nomatch h
       | some sl =>
@@ -3020,6 +3950,7 @@ theorem symRvalue_sound {globals : List CapturedAllocation} {layouts : LayoutTab
           cases w with
           | aggregate vidx fs =>
             dsimp only at h
+            rw [forceLength_eq] at h
             cases hd : symAggDiscriminant? vidx (length fs) { local_ := ploc, projection := [] }
                 decls layouts with
             | none => rw [hd] at h; nomatch h
@@ -3056,6 +3987,7 @@ theorem symStmt_sound_over {cfg : SymConfig} {base : Memory} (hMem : SymMemCompa
       rfl
     | storageLive loc =>
       simp only [symStmt] at h
+      rw [symGet?_eq] at h
       dsimp only [evalStmt, SymProg.toMachineStateOver, SymProg.toMemoryOver, SymFrame.eval]
       rw [get?_symSlotsEval]
       cases hg : get? p.frame.locals loc with
@@ -3065,6 +3997,7 @@ theorem symStmt_sound_over {cfg : SymConfig} {base : Memory} (hMem : SymMemCompa
         dsimp only at h
         dsimp only [Option.map]
         rw [set?_symSlotsEval_uninit]
+        rw [symSet?_eq] at h
         cases hs : set? p.frame.locals loc .uninit with
         | none => rw [hs] at h; nomatch h
         | some l' =>
@@ -3075,6 +4008,7 @@ theorem symStmt_sound_over {cfg : SymConfig} {base : Memory} (hMem : SymMemCompa
           rfl
     | storageDead loc =>
       simp only [symStmt] at h
+      rw [symGet?_eq] at h
       dsimp only [evalStmt, SymProg.toMachineStateOver, SymProg.toMemoryOver, SymFrame.eval]
       rw [get?_symSlotsEval]
       cases hg : get? p.frame.locals loc with
@@ -3084,6 +4018,7 @@ theorem symStmt_sound_over {cfg : SymConfig} {base : Memory} (hMem : SymMemCompa
         dsimp only at h
         dsimp only [Option.map]
         rw [set?_symSlotsEval_dead]
+        rw [symSet?_eq] at h
         cases hs : set? p.frame.locals loc .dead with
         | none => rw [hs] at h; nomatch h
         | some l' =>
@@ -3098,6 +4033,7 @@ theorem symStmt_sound_over {cfg : SymConfig} {base : Memory} (hMem : SymMemCompa
       | cons _ _ => nomatch h
       | nil =>
         simp only [symStmt] at h
+        rw [symGet?_eq] at h
         dsimp only [evalStmt, SymProg.toMachineStateOver, SymProg.toMemoryOver, SymFrame.eval]
         rw [get?_symSlotsEval]
         cases hg : get? p.frame.locals dloc with
@@ -3110,6 +4046,7 @@ theorem symStmt_sound_over {cfg : SymConfig} {base : Memory} (hMem : SymMemCompa
             dsimp only at h
             dsimp only [Option.map, SymSlot.eval]
             rw [set?_symSlotsEval_uninit]
+            rw [symSet?_eq] at h
             cases hs : set? p.frame.locals dloc .uninit with
             | none => rw [hs] at h; nomatch h
             | some l' =>
@@ -3129,6 +4066,7 @@ theorem symStmt_sound_over {cfg : SymConfig} {base : Memory} (hMem : SymMemCompa
           obtain ⟨v, locals₁, cs'⟩ := r
           rw [hr] at h
           dsimp only at h
+          rw [symGet?_eq] at h
           cases hg : get? locals₁ dloc with
           | none => rw [hg] at h; nomatch h
           | some sl =>
@@ -3137,6 +4075,7 @@ theorem symStmt_sound_over {cfg : SymConfig} {base : Memory} (hMem : SymMemCompa
             | dead => nomatch h
             | uninit | init _ =>
               dsimp only at h
+              rw [symSet?_eq] at h
               cases hs : set? locals₁ dloc (.init v) with
               | none => rw [hs] at h; nomatch h
               | some l₂ =>
@@ -3562,11 +4501,11 @@ theorem symIntrinsic_sound {kind : RustIntrinsicKind} {target : ResolvedCallTarg
     rw [SymScalar.eval_wrappingOp]
     exact writeIntrinsicScalarResult_some s locals' dst bb (symWrapEval_isSome .mul hc.1)
   | saturatingAdd =>
-    simp only [symIntrinsic] at h
+    simp only [symIntrinsic, symResolveIntrinsicIsSigned_eq] at h
     cases hs : resolveIntrinsicIsSigned target decls layouts argOps with
     | none => rw [hs] at h; nomatch h
     | some sg =>
-      rw [hs] at h
+      rw [hs] at h; dsimp only at h; rw [forceBoolHead_eq] at h
       obtain ⟨a, b, x, y, rfl, hx, hy, rfl, rfl⟩ := symBin_shape h
       rw [symValsEval_two hx hy env]
       dsimp only [evalNonSelectIntrinsicCall]
@@ -3574,11 +4513,11 @@ theorem symIntrinsic_sound {kind : RustIntrinsicKind} {target : ResolvedCallTarg
       rw [SymScalar.eval_saturatingOp]
       exact writeIntrinsicScalarResult_some s locals' dst bb (symSatEval_isSome .add sg hc.1)
   | saturatingSub =>
-    simp only [symIntrinsic] at h
+    simp only [symIntrinsic, symResolveIntrinsicIsSigned_eq] at h
     cases hs : resolveIntrinsicIsSigned target decls layouts argOps with
     | none => rw [hs] at h; nomatch h
     | some sg =>
-      rw [hs] at h
+      rw [hs] at h; dsimp only at h; rw [forceBoolHead_eq] at h
       obtain ⟨a, b, x, y, rfl, hx, hy, rfl, rfl⟩ := symBin_shape h
       rw [symValsEval_two hx hy env]
       dsimp only [evalNonSelectIntrinsicCall]
@@ -3586,11 +4525,11 @@ theorem symIntrinsic_sound {kind : RustIntrinsicKind} {target : ResolvedCallTarg
       rw [SymScalar.eval_saturatingOp]
       exact writeIntrinsicScalarResult_some s locals' dst bb (symSatEval_isSome .sub sg hc.1)
   | uncheckedAdd =>
-    simp only [symIntrinsic] at h
+    simp only [symIntrinsic, symResolveIntrinsicIsSigned_eq] at h
     cases hs : resolveIntrinsicIsSigned target decls layouts argOps with
     | none => rw [hs] at h; nomatch h
     | some sg =>
-      rw [hs] at h
+      rw [hs] at h; dsimp only at h; rw [forceBoolHead_eq] at h
       obtain ⟨a, b, x, y, rfl, hx, hy, rfl, rfl⟩ := symBin_shape h
       rw [symValsEval_two hx hy env]
       dsimp only [evalNonSelectIntrinsicCall]
@@ -3599,11 +4538,11 @@ theorem symIntrinsic_sound {kind : RustIntrinsicKind} {target : ResolvedCallTarg
       exact writeIntrinsicScalarResult_some s locals' dst bb
         (evalUncheckedAdd_isSome hc.1.1 hc.1.2)
   | uncheckedSub =>
-    simp only [symIntrinsic] at h
+    simp only [symIntrinsic, symResolveIntrinsicIsSigned_eq] at h
     cases hs : resolveIntrinsicIsSigned target decls layouts argOps with
     | none => rw [hs] at h; nomatch h
     | some sg =>
-      rw [hs] at h
+      rw [hs] at h; dsimp only at h; rw [forceBoolHead_eq] at h
       obtain ⟨a, b, x, y, rfl, hx, hy, rfl, rfl⟩ := symBin_shape h
       rw [symValsEval_two hx hy env]
       dsimp only [evalNonSelectIntrinsicCall]
@@ -3612,11 +4551,11 @@ theorem symIntrinsic_sound {kind : RustIntrinsicKind} {target : ResolvedCallTarg
       exact writeIntrinsicScalarResult_some s locals' dst bb
         (evalUncheckedSub_isSome hc.1.1 hc.1.2)
   | uncheckedMul =>
-    simp only [symIntrinsic] at h
+    simp only [symIntrinsic, symResolveIntrinsicIsSigned_eq] at h
     cases hs : resolveIntrinsicIsSigned target decls layouts argOps with
     | none => rw [hs] at h; nomatch h
     | some sg =>
-      rw [hs] at h
+      rw [hs] at h; dsimp only at h; rw [forceBoolHead_eq] at h
       obtain ⟨a, b, x, y, rfl, hx, hy, rfl, rfl⟩ := symBin_shape h
       rw [symValsEval_two hx hy env]
       dsimp only [evalNonSelectIntrinsicCall]
@@ -3625,11 +4564,11 @@ theorem symIntrinsic_sound {kind : RustIntrinsicKind} {target : ResolvedCallTarg
       exact writeIntrinsicScalarResult_some s locals' dst bb
         (evalUncheckedMul_isSome hc.1.1 hc.1.2)
   | uncheckedDiv =>
-    simp only [symIntrinsic] at h
+    simp only [symIntrinsic, symResolveIntrinsicIsSigned_eq] at h
     cases hs : resolveIntrinsicIsSigned target decls layouts argOps with
     | none => rw [hs] at h; nomatch h
     | some sg =>
-      rw [hs] at h
+      rw [hs] at h; dsimp only at h; rw [forceBoolHead_eq] at h
       obtain ⟨a, b, x, y, rfl, hx, hy, rfl, rfl⟩ := symBin_shape h
       rw [symValsEval_two hx hy env]
       dsimp only [evalNonSelectIntrinsicCall]
@@ -3638,11 +4577,11 @@ theorem symIntrinsic_sound {kind : RustIntrinsicKind} {target : ResolvedCallTarg
       exact writeIntrinsicScalarResult_some s locals' dst bb
         (evalUncheckedDiv_isSome hc.1.1 hc.1.2.1 hc.1.2.2)
   | uncheckedRem =>
-    simp only [symIntrinsic] at h
+    simp only [symIntrinsic, symResolveIntrinsicIsSigned_eq] at h
     cases hs : resolveIntrinsicIsSigned target decls layouts argOps with
     | none => rw [hs] at h; nomatch h
     | some sg =>
-      rw [hs] at h
+      rw [hs] at h; dsimp only at h; rw [forceBoolHead_eq] at h
       obtain ⟨a, b, x, y, rfl, hx, hy, rfl, rfl⟩ := symBin_shape h
       rw [symValsEval_two hx hy env]
       dsimp only [evalNonSelectIntrinsicCall]
@@ -3651,11 +4590,11 @@ theorem symIntrinsic_sound {kind : RustIntrinsicKind} {target : ResolvedCallTarg
       exact writeIntrinsicScalarResult_some s locals' dst bb
         (evalUncheckedRem_isSome hc.1.1 hc.1.2.1 hc.1.2.2)
   | uncheckedShl =>
-    simp only [symIntrinsic] at h
+    simp only [symIntrinsic, symResolveIntrinsicShiftSigned_eq] at h
     cases hs : resolveIntrinsicShiftSigned target decls layouts argOps with
     | none => rw [hs] at h; nomatch h
     | some rs =>
-      rw [hs] at h
+      rw [hs] at h; dsimp only at h; rw [forceBoolHead_eq] at h
       obtain ⟨a, b, x, y, rfl, hx, hy, rfl, rfl⟩ := symBin_shape h
       rw [symValsEval_two hx hy env]
       dsimp only [evalNonSelectIntrinsicCall]
@@ -3664,14 +4603,15 @@ theorem symIntrinsic_sound {kind : RustIntrinsicKind} {target : ResolvedCallTarg
       exact writeIntrinsicScalarResult_some s locals' dst bb
         (evalUncheckedShl_isSome hc.1.1 hc.1.2.1 hc.1.2.2.1 hc.1.2.2.2)
   | uncheckedShr =>
-    simp only [symIntrinsic] at h
+    simp only [symIntrinsic, symResolveIntrinsicIsSigned_eq,
+      symResolveIntrinsicShiftSigned_eq] at h
     cases hs : resolveIntrinsicIsSigned target decls layouts argOps (sameRhsTy := false) with
     | none => rw [hs] at h; nomatch h
     | some ls =>
       cases hr : resolveIntrinsicShiftSigned target decls layouts argOps with
       | none => rw [hs, hr] at h; nomatch h
       | some rs =>
-        rw [hs, hr] at h
+        rw [hs, hr] at h; dsimp only at h; rw [forceBoolHead_eq, forceBoolHead_eq] at h
         obtain ⟨a, b, x, y, rfl, hx, hy, rfl, rfl⟩ := symBin_shape h
         rw [symValsEval_two hx hy env]
         dsimp only [evalNonSelectIntrinsicCall]
@@ -3732,7 +4672,10 @@ theorem symTerm_step_sound_obs_over {cfg : SymConfig} {base : Memory}
       simp only [symTerm] at h
       injection h with h1 _
       subst h1
-      rfl
+      cases p with
+      | mk f stk act =>
+        cases f
+        rfl
     | switchInt discr targets =>
       simp only [symTerm] at h
       cases ho : symOperand cfg.body.allocations body.layouts body.localDecls p.frame.locals discr with
@@ -3759,7 +4702,7 @@ theorem symTerm_step_sound_obs_over {cfg : SymConfig} {base : Memory}
             dsimp only [evalTerminator, SymProg.toMachineStateOver, SymProg.toMemoryOver,
               SymFrame.eval, bodyLocalDeclsOf, SymObs.eval]
             rw [symOperand_bodyCast_sound ho env, symVal_eval_of_asScalar ha env,
-              symScalar_eval_of_asConst hk env]
+              symScalar_eval_of_asConst hk env, symLookupSwitchTarget_eq]
             rfl
     | assert cond expected target unwind =>
       simp only [symTerm] at h
@@ -3793,6 +4736,7 @@ theorem symTerm_step_sound_obs_over {cfg : SymConfig} {base : Memory}
             rfl
     | return_ =>
       simp only [symTerm] at h
+      rw [symGet?_eq] at h
       cases hg : get? p.frame.locals 0 with
       | none => rw [hg] at h; nomatch h
       | some sl =>
@@ -3816,6 +4760,7 @@ theorem symTerm_step_sound_obs_over {cfg : SymConfig} {base : Memory}
               | cons _ _ => nomatch h
               | nil =>
                 dsimp only at h
+                rw [symGet?_eq] at h
                 cases hg2 : get? cf.locals dloc with
                 | none => rw [hg2] at h; nomatch h
                 | some sl2 =>
@@ -3824,6 +4769,7 @@ theorem symTerm_step_sound_obs_over {cfg : SymConfig} {base : Memory}
                   | dead => nomatch h
                   | uninit | init _ =>
                     dsimp only at h
+                    rw [symSet?_eq] at h
                     cases hw : set? cf.locals dloc (.init v) with
                     | none => rw [hw] at h; nomatch h
                     | some l' =>
@@ -3844,6 +4790,7 @@ theorem symTerm_step_sound_obs_over {cfg : SymConfig} {base : Memory}
       | cons _ _ => nomatch h
       | nil =>
         simp only [symTerm] at h
+        rw [symGet?_eq] at h
         cases hg : get? p.frame.locals dloc with
         | none => rw [hg] at h; nomatch h
         | some sl =>
@@ -3852,6 +4799,7 @@ theorem symTerm_step_sound_obs_over {cfg : SymConfig} {base : Memory}
           | dead => nomatch h
           | uninit | init _ =>
             dsimp only at h
+            rw [symSet?_eq] at h
             cases hw : set? p.frame.locals dloc .uninit with
             | none => rw [hw] at h; nomatch h
             | some l' =>
@@ -3891,7 +4839,10 @@ theorem symTerm_step_sound_obs_over {cfg : SymConfig} {base : Memory}
               rw [symOperands_sound env _ _ _ ho]
               simp only [hl, checkCalleeTargetCompatible_direct, pushCalleeFrame, initLocals,
                 ← symSlotsEval_symInitLocalsAux]
-              rfl
+              cases p with
+              | mk f stk act =>
+                cases f
+                rfl
             | none =>
               rw [hl] at h
               dsimp only at h
@@ -3920,6 +4871,7 @@ theorem symTerm_step_sound_obs_over {cfg : SymConfig} {base : Memory}
                     | cons _ _ => nomatch h
                     | nil =>
                       dsimp only at h
+                      rw [symGet?_eq] at h
                       cases hg : get? locals' dloc with
                       | none => rw [hg] at h; nomatch h
                       | some sl =>
@@ -3928,6 +4880,7 @@ theorem symTerm_step_sound_obs_over {cfg : SymConfig} {base : Memory}
                         | dead => nomatch h
                         | uninit | init _ =>
                           dsimp only at h
+                          rw [symSet?_eq] at h
                           cases hw : set? locals' dloc (.init (.scalar res)) with
                           | none => rw [hw] at h; nomatch h
                           | some l₂ =>
@@ -3983,6 +4936,7 @@ theorem symTerm_ret_sound_over {cfg : SymConfig} {base : Memory}
     cases kind with
     | return_ =>
       simp only [symTerm] at h
+      rw [symGet?_eq] at h
       cases hg : get? p.frame.locals 0 with
       | none => rw [hg] at h; nomatch h
       | some sl =>
@@ -4043,10 +4997,14 @@ theorem symTerm_ret_sound {cfg : SymConfig} {p : SymProg} {body : CapturedMir}
         MirStepNode.retNormal (v.eval env) (p.toMachineState cfg env).memory :=
   symTerm_ret_sound_over (symMemCompat_entry cfg) h env
 
-theorem symSwitchAlts_sound (p : SymProg) (d : SymScalar) (l : List SymSlot)
+private theorem symSwitchAlts_foldr_sound (p : SymProg) (d : SymScalar) (l : List SymSlot)
     (o : BasicBlockIdx) (env : SymEnv) :
     ∀ (prior : List Nat) (bs : List (Nat × BasicBlockIdx)) (c : SymCond) (q : SymProg),
-      (c, q) ∈ symSwitchAlts p d l o prior bs → c.holds env →
+      (c, q) ∈ bs.foldr
+        (fun vt ih prior =>
+          (SymCond.switchBranchEq d vt.1 prior, p.jump vt.2 l) :: ih (prior ++ [vt.1]))
+        (fun prior => [(SymCond.switchBranchOtherwise d prior, p.jump o l)]) prior →
+      c.holds env →
       (∀ u, u ∈ prior → (d.eval env).bits ≠ u) ∧
         q = p.jump (lookupSwitchTarget (d.eval env).bits bs o) l
   | prior, [], c, q, hm, hh => by
@@ -4062,7 +5020,7 @@ theorem symSwitchAlts_sound (p : SymProg) (d : SymScalar) (l : List SymSlot)
         | true => t | false => lookupSwitchTarget (d.eval env).bits rest o) l
       rw [nat_beq_true_of_eq hv]
     | tail _ hm' =>
-      obtain ⟨hp, hq⟩ := symSwitchAlts_sound p d l o env (prior ++ [v]) rest c q hm' hh
+      obtain ⟨hp, hq⟩ := symSwitchAlts_foldr_sound p d l o env (prior ++ [v]) rest c q hm' hh
       have hne : (d.eval env).bits ≠ v :=
         hp v (List.mem_append_right prior (List.Mem.head []))
       refine ⟨fun u hu => hp u (List.mem_append_left [v] hu), ?_⟩
@@ -4071,6 +5029,17 @@ theorem symSwitchAlts_sound (p : SymProg) (d : SymScalar) (l : List SymSlot)
         p.jump (match Nat.beq (d.eval env).bits v with
           | true => t | false => lookupSwitchTarget (d.eval env).bits rest o) l
       rw [nat_beq_false_of_ne hne]
+
+theorem symSwitchAlts_sound (p : SymProg) (d : SymScalar) (l : List SymSlot)
+    (o : BasicBlockIdx) (env : SymEnv) :
+    ∀ (prior : List Nat) (bs : List (Nat × BasicBlockIdx)) (c : SymCond) (q : SymProg),
+      (c, q) ∈ symSwitchAlts p d l o prior bs → c.holds env →
+      (∀ u, u ∈ prior → (d.eval env).bits ≠ u) ∧
+        q = p.jump (lookupSwitchTarget (d.eval env).bits bs o) l := by
+  intro prior bs c q hm hh
+  unfold symSwitchAlts at hm
+  rw [symSwitchAltsAux_eq_foldr] at hm
+  exact symSwitchAlts_foldr_sound p d l o env prior bs c q hm hh
 
 theorem symTerm_branch_sound_obs_over {cfg : SymConfig} {base : Memory}
     (hMem : SymMemCompat cfg base) {p : SymProg} {body : CapturedMir}
@@ -4222,14 +5191,50 @@ theorem symProgStep_dispatch_over {cfg : SymConfig} (base : Memory) {p : SymProg
           stepMirFn cfg.body (p.toMachineStateOver base env) =
             evalTerminator (p.toMachineStateOver base env) bb.terminator
               (some (p.active.getD cfg.body)))) := by
-  unfold symProgStep symProgStepWith at h
-  dsimp only at h
-  have hbbEq : (match p.active with
-      | none => get? cfg.body.basicBlocks p.frame.blockIdx
-      | some activeBody => get? activeBody.basicBlocks p.frame.blockIdx) =
-      get? (p.active.getD cfg.body).basicBlocks p.frame.blockIdx := by
-    cases p.active <;> rfl
-  rw [hbbEq] at h
+  have hStepEq : symProgStep cfg p =
+      match (p.active.getD cfg.body).phase with
+      | .other _ => .stuck
+      | _ =>
+        match get? (p.active.getD cfg.body).basicBlocks p.frame.blockIdx with
+        | none => .stuck
+        | some bb =>
+          match get? bb.statements p.frame.stmtIdx with
+          | some stmt =>
+            match symStmt cfg.body.allocations (p.active.getD cfg.body) p.frame stmt with
+            | some (f', cs) => .step { p with frame := f' } cs
+            | none => .stuck
+          | none =>
+            if p.frame.stmtIdx == forceLength bb.statements then
+              symTerm cfg p (p.active.getD cfg.body) bb.terminator
+            else
+              .stuck := by
+    unfold symProgStep symProgStepWith
+    cases hp : p with
+    | mk fr stk act =>
+      cases act with
+      | none =>
+        dsimp only [Option.getD]
+        rw [forceNatHead_eq, symGet?_eq]
+        cases cfg.body.phase with
+        | other _ => rfl
+        | runtimePostCleanup | runtimeOptimized =>
+          cases get? cfg.body.basicBlocks fr.blockIdx with
+          | none => rfl
+          | some bb =>
+            dsimp only
+            rw [forceNatHead_eq, symGet?_eq]
+      | some ab =>
+        dsimp only [Option.getD]
+        rw [forceNatHead_eq, symGet?_eq]
+        cases ab.phase with
+        | other _ => rfl
+        | runtimePostCleanup | runtimeOptimized =>
+          cases get? ab.basicBlocks fr.blockIdx with
+          | none => rfl
+          | some bb =>
+            dsimp only
+            rw [forceNatHead_eq, symGet?_eq]
+  rw [hStepEq] at h
   rw [stepMirFn_toMachineStateOver]
   cases hph : (p.active.getD cfg.body).phase with
   | other _ =>
@@ -4261,6 +5266,7 @@ theorem symProgStep_dispatch_over {cfg : SymConfig} (base : Memory) {p : SymProg
       | none =>
         rw [hs] at h
         dsimp only at h ⊢
+        rw [forceLength_eq] at h
         revert h
         refine Anneal.Firewall.ite_eq_elim_imp (fun hLen hTerm => ?_) (fun _ hStuck => absurd hStuck.symm hr)
         rw [Anneal.ParametricCore.ite_prop_pos hLen]
@@ -4385,12 +5391,102 @@ theorem SymStepRes.bindRun_assoc (f g : SymProg → SymStepRes) :
   | .branch _ _ => rfl
   | .stuck => rfl
 
+/-- One step of `symRunStepsAcc`, with forcing removed (`forceSymProg_eq`,
+`forceDiffAppend_eq`). -/
+theorem symRunStepsAcc_succ_eq (step : SymProg → SymStepRes) (n : Nat)
+    (acc : List SymCond → List SymCond) (p : SymProg) :
+    symRunStepsAcc step (n + 1) acc p =
+      match step p with
+      | .step p' cs => symRunStepsAcc step n (fun tl => acc (cs ++ tl)) p'
+      | .ret v fin cs => .ret v fin (acc cs)
+      | .branch alts cs => .branch alts (acc cs)
+      | .stuck => .stuck := by
+  change (match step p with
+    | .step p' cs =>
+      match forceSymProg p' some with
+      | some p'' =>
+        match forceDiffAppend cs acc some with
+        | some acc' => symRunStepsAcc step n acc' p''
+        | none => .stuck
+      | none => .stuck
+    | .ret v fin cs => .ret v fin (acc cs)
+    | .branch alts cs => .branch alts (acc cs)
+    | .stuck => .stuck) = _
+  cases step p with
+  | step p' cs =>
+    dsimp only
+    rw [forceSymProg_eq p' some]
+    dsimp only
+    rw [forceDiffAppend_eq cs acc some]
+  | ret _ _ _ => rfl
+  | branch _ _ => rfl
+  | stuck => rfl
+
+/-- Running with an accumulator that prepends `pre` prefixes the conditions of
+the run from the empty accumulator with `pre`. -/
+theorem symRunStepsAcc_of_prefix (step : SymProg → SymStepRes) :
+    ∀ (n : Nat) (acc : List SymCond → List SymCond) (pre : List SymCond) (p : SymProg),
+      (∀ tl, acc tl = pre ++ tl) →
+      symRunStepsAcc step n acc p = (symRunStepsAcc step n (fun tl => tl) p).addConds pre
+  | 0, acc, pre, p, h => by
+    show SymStepRes.step p (acc []) = SymStepRes.step p (pre ++ [])
+    rw [h []]
+  | n + 1, acc, pre, p, h => by
+    rw [symRunStepsAcc_succ_eq, symRunStepsAcc_succ_eq]
+    cases step p with
+    | step p' cs =>
+      dsimp only
+      rw [symRunStepsAcc_of_prefix step n (fun tl => acc (cs ++ tl)) (pre ++ cs) p'
+          (fun tl => (h (cs ++ tl)).trans (List.append_assoc pre cs tl).symm),
+        symRunStepsAcc_of_prefix step n (fun tl => cs ++ tl) cs p' (fun _ => rfl),
+        SymStepRes.addConds_addConds]
+    | ret v fin cs =>
+      show SymStepRes.ret v fin (acc cs) = SymStepRes.ret v fin (pre ++ cs)
+      rw [h cs]
+    | branch alts cs =>
+      show SymStepRes.branch alts (acc cs) = SymStepRes.branch alts (pre ++ cs)
+      rw [h cs]
+    | stuck => rfl
+
+/-- The accumulator-passing runner satisfies the direct recursion of a run:
+take one step, then prefix its conditions onto the rest of the run. -/
+theorem symRunStepsAcc_succ (step : SymProg → SymStepRes) (k : Nat) (p : SymProg) :
+    symRunStepsAcc step (k + 1) (fun tl => tl) p =
+      (step p).bindRun (symRunStepsAcc step k (fun tl => tl)) := by
+  rw [symRunStepsAcc_succ_eq]
+  cases step p with
+  | step p' cs =>
+    exact symRunStepsAcc_of_prefix step k (fun tl => cs ++ tl) cs p' (fun _ => rfl)
+  | ret _ _ _ => rfl
+  | branch _ _ => rfl
+  | stuck => rfl
+
+theorem symProgRunStepsWith_zero (cfg : SymConfig) (rootLook : Nat → Option BasicBlockData)
+    (p : SymProg) :
+    symProgRunStepsWith cfg rootLook 0 p = .step p [] := rfl
+
+theorem symProgRunStepsWith_succ (cfg : SymConfig) (rootLook : Nat → Option BasicBlockData)
+    (k : Nat) (p : SymProg) :
+    symProgRunStepsWith cfg rootLook (k + 1) p =
+      (symProgStepWith cfg rootLook p).bindRun (symProgRunStepsWith cfg rootLook k) :=
+  symRunStepsAcc_succ (symProgStepWith cfg rootLook) k p
+
 theorem symProgRunSteps_zero (cfg : SymConfig) (p : SymProg) :
     symProgRunSteps cfg 0 p = .step p [] := rfl
 
 theorem symProgRunSteps_succ (cfg : SymConfig) (k : Nat) (p : SymProg) :
     symProgRunSteps cfg (k + 1) p = (symProgStep cfg p).bindRun (symProgRunSteps cfg k) :=
-  rfl
+  symRunStepsAcc_succ (symProgStep cfg) k p
+
+theorem SymStepRes.bindRun_congr {r : SymStepRes} {f g : SymProg → SymStepRes}
+    (h : ∀ q, f q = g q) : r.bindRun f = r.bindRun g := by
+  cases r with
+  | step q cs =>
+    show (f q).addConds cs = (g q).addConds cs
+    rw [h q]
+  | ret _ _ _ => rfl
+  | branch _ _ => rfl
+  | stuck => rfl
 
 theorem symProgRunSteps_add (cfg : SymConfig) :
     ∀ (k₁ k₂ : Nat) (p : SymProg),
@@ -4402,10 +5498,7 @@ theorem symProgRunSteps_add (cfg : SymConfig) :
     rw [SymStepRes.addConds_nil]
   | k₁ + 1, k₂, p => by
     rw [Nat.succ_add, symProgRunSteps_succ, symProgRunSteps_succ, SymStepRes.bindRun_assoc]
-    have ih : symProgRunSteps cfg (k₁ + k₂) =
-        fun q => (symProgRunSteps cfg k₁ q).bindRun (symProgRunSteps cfg k₂) :=
-      funext (symProgRunSteps_add cfg k₁ k₂)
-    rw [ih]
+    exact SymStepRes.bindRun_congr (symProgRunSteps_add cfg k₁ k₂)
 
 theorem symProgRunSteps_trans {cfg : SymConfig} {k₁ k₂ : Nat} {p q : SymProg}
     {cs₁ : List SymCond} {r : SymStepRes}
@@ -4558,13 +5651,84 @@ theorem symProgRunSteps_branch_sound (cfg : SymConfig) (env : SymEnv) :
     | ret _ _ _ => rw [hs] at h; nomatch h
     | stuck => rw [hs] at h; nomatch h
 
+/-- `symRunChunksAccFuel` is extensionally identical to `symRunChunksFallback`
+prefixed with `pre`, for every fuel value and chunk list. -/
+theorem symRunChunksAccFuel_eq (runStep : Nat → SymProg → SymStepRes) :
+    ∀ (fuel : Nat) (ks : List SymChunk) (acc : List SymCond → List SymCond)
+      (pre : List SymCond) (p : SymProg),
+      (∀ tl, acc tl = pre ++ tl) →
+      symRunChunksAccFuel runStep fuel ks acc p =
+        (symRunChunksFallback runStep ks p).addConds pre
+  | 0, ks, acc, pre, p, h => by
+    change (symRunChunksFallback runStep ks p).addConds (acc []) = _
+    rw [h [], List.append_nil]
+  | _ + 1, [], acc, pre, p, h => by
+    change SymStepRes.step p (acc []) = SymStepRes.step p (pre ++ [])
+    rw [h []]
+  | fuel + 1, k :: ks', acc, pre, p, h => by
+    change (match runStep k p with
+      | .step p' cs =>
+        match forceSymProg p' some with
+        | some p'' =>
+          match forceDiffAppend cs acc some with
+          | some acc' => symRunChunksAccFuel runStep fuel ks' acc' p''
+          | none => .stuck
+        | none => .stuck
+      | .ret v fin cs => .ret v fin (acc cs)
+      | .branch alts cs => .branch alts (acc cs)
+      | .stuck => .stuck) =
+      ((runStep k p).bindRun (symRunChunksFallback runStep ks')).addConds pre
+    cases runStep k p with
+    | step p' cs =>
+      dsimp only
+      rw [forceSymProg_eq p' some]
+      dsimp only
+      rw [forceDiffAppend_eq cs acc some]
+      dsimp only
+      rw [symRunChunksAccFuel_eq runStep fuel ks' (fun tl => acc (cs ++ tl)) (pre ++ cs) p'
+          (fun tl => (h (cs ++ tl)).trans (List.append_assoc pre cs tl).symm)]
+      exact (SymStepRes.addConds_addConds pre cs (symRunChunksFallback runStep ks' p')).symm
+    | ret v fin cs =>
+      show SymStepRes.ret v fin (acc cs) = SymStepRes.ret v fin (pre ++ cs)
+      rw [h cs]
+    | branch alts cs =>
+      show SymStepRes.branch alts (acc cs) = SymStepRes.branch alts (pre ++ cs)
+      rw [h cs]
+    | stuck => rfl
+
+/-- The accumulator-passing chunk runner satisfies the direct chunk recursion:
+run the first chunk, then bind the rest of the chunks onto its result. -/
+theorem symRunChunksAcc_cons (runStep : Nat → SymProg → SymStepRes) (k : SymChunk)
+    (ks : List SymChunk) (p : SymProg) :
+    symRunChunksAcc runStep (k :: ks) (fun tl => tl) p =
+      (runStep k p).bindRun (symRunChunksAcc runStep ks (fun tl => tl)) := by
+  have hL :=
+    symRunChunksAccFuel_eq runStep forceListFuel (k :: ks) (fun tl => tl) [] p (fun _ => rfl)
+  change symRunChunksAccFuel runStep forceListFuel (k :: ks) (fun tl => tl) p = _
+  rw [hL, SymStepRes.addConds_nil]
+  show (runStep k p).bindRun (symRunChunksFallback runStep ks) =
+    (runStep k p).bindRun (symRunChunksAcc runStep ks (fun tl => tl))
+  exact SymStepRes.bindRun_congr fun q =>
+    ((symRunChunksAccFuel_eq runStep forceListFuel ks (fun tl => tl) [] q (fun _ => rfl)).trans
+      (SymStepRes.addConds_nil _)).symm
+
+theorem symRunChunksWith_nil (cfg : SymConfig) (rootLook : Nat → Option BasicBlockData)
+    (p : SymProg) :
+    symRunChunksWith cfg rootLook [] p = .step p [] := rfl
+
+theorem symRunChunksWith_cons (cfg : SymConfig) (rootLook : Nat → Option BasicBlockData)
+    (k : SymChunk) (ks : List SymChunk) (p : SymProg) :
+    symRunChunksWith cfg rootLook (k :: ks) p =
+      (symProgRunStepsWith cfg rootLook k p).bindRun (symRunChunksWith cfg rootLook ks) :=
+  symRunChunksAcc_cons (symProgRunStepsWith cfg rootLook) k ks p
+
 theorem symRunChunks_nil (cfg : SymConfig) (p : SymProg) :
     symRunChunks cfg [] p = .step p [] := rfl
 
 theorem symRunChunks_cons (cfg : SymConfig) (k : SymChunk) (ks : List SymChunk)
     (p : SymProg) :
     symRunChunks cfg (k :: ks) p = (symProgRunSteps cfg k p).bindRun (symRunChunks cfg ks) :=
-  rfl
+  symRunChunksAcc_cons (symProgRunSteps cfg) k ks p
 
 /-- A chunk pipeline is exactly the run of its total step count. -/
 theorem symRunChunks_eq (cfg : SymConfig) :
@@ -4574,11 +5738,9 @@ theorem symRunChunks_eq (cfg : SymConfig) :
     rw [symRunChunks_nil]
     rfl
   | k :: ks, p => by
-    rw [symRunChunks_cons]
-    have ih : symRunChunks cfg ks = symProgRunSteps cfg (chunksTotal ks) :=
-      funext (symRunChunks_eq cfg ks)
-    rw [ih, show chunksTotal (k :: ks) = k + chunksTotal ks from rfl,
+    rw [symRunChunks_cons, show chunksTotal (k :: ks) = k + chunksTotal ks from rfl,
       symProgRunSteps_add]
+    exact SymStepRes.bindRun_congr (symRunChunks_eq cfg ks)
 
 theorem symProgEntry_toMachineState (cfg : SymConfig) (args : List SymVal) (env : SymEnv) :
     (symProgEntry cfg args).toMachineState cfg env =
@@ -4725,7 +5887,7 @@ theorem symProgStepWith_eq_symProgStep {cfg : SymConfig}
   | some _ => rfl
   | none =>
     dsimp only
-    rw [hLook p.frame.blockIdx]
+    rw [forceNatHead_eq, forceNatHead_eq, hLook p.frame.blockIdx, symGet?_eq]
 
 /-- Dense `Chunk8BlockTree` block-context step agreement (`O(log N)` spine + `O(1)` leaf). -/
 theorem symProgStepWith_blockCtx_eq (cfg : SymConfig) (ctx : SymBlockCtx cfg.body)
@@ -4740,13 +5902,8 @@ theorem symProgRunStepsWith_blockCtx_eq (cfg : SymConfig) (ctx : SymBlockCtx cfg
       symProgRunStepsWith cfg ctx.tree.lookup? n p = symProgRunSteps cfg n p
   | 0, _ => rfl
   | n + 1, p => by
-    change (symProgStepWith cfg ctx.tree.lookup? p).bindRun
-        (symProgRunStepsWith cfg ctx.tree.lookup? n) =
-      (symProgStep cfg p).bindRun (symProgRunSteps cfg n)
-    rw [symProgStepWith_blockCtx_eq cfg ctx p]
-    have ih : symProgRunStepsWith cfg ctx.tree.lookup? n = symProgRunSteps cfg n :=
-      funext (symProgRunStepsWith_blockCtx_eq cfg ctx n)
-    rw [ih]
+    rw [symProgRunStepsWith_succ, symProgRunSteps_succ, symProgStepWith_blockCtx_eq cfg ctx p]
+    exact SymStepRes.bindRun_congr (symProgRunStepsWith_blockCtx_eq cfg ctx n)
 
 /-- `symRunChunksWith` agrees with `symRunChunks` under any valid `SymBlockCtx`. -/
 theorem symRunChunksWith_blockCtx_eq (cfg : SymConfig) (ctx : SymBlockCtx cfg.body) :
@@ -4754,13 +5911,8 @@ theorem symRunChunksWith_blockCtx_eq (cfg : SymConfig) (ctx : SymBlockCtx cfg.bo
       symRunChunksWith cfg ctx.tree.lookup? ks p = symRunChunks cfg ks p
   | [], _ => rfl
   | k :: ks, p => by
-    change (symProgRunStepsWith cfg ctx.tree.lookup? k p).bindRun
-        (symRunChunksWith cfg ctx.tree.lookup? ks) =
-      (symProgRunSteps cfg k p).bindRun (symRunChunks cfg ks)
-    rw [symProgRunStepsWith_blockCtx_eq cfg ctx k p]
-    have ih : symRunChunksWith cfg ctx.tree.lookup? ks = symRunChunks cfg ks :=
-      funext (symRunChunksWith_blockCtx_eq cfg ctx ks)
-    rw [ih]
+    rw [symRunChunksWith_cons, symRunChunks_cons, symProgRunStepsWith_blockCtx_eq cfg ctx k p]
+    exact SymStepRes.bindRun_congr (symRunChunksWith_blockCtx_eq cfg ctx ks)
 
 /-- End-to-end multi-chunk soundness directly through a dense `Chunk8BlockTree`
 (`SymBlockCtx`) without linear `basicBlocks` traversal. -/
@@ -5288,102 +6440,103 @@ theorem symIntrinsic_ub_of_not_conds {kind : RustIntrinsicKind} {target : Resolv
     rw [symValsEval_two hx hy env]
     exact writeIntrinsicScalarResult_none_of_not (symWrapEval_complete .mul) (hn1 _ rfl)
   | saturatingAdd =>
-    simp only [symIntrinsic] at h
+    simp only [symIntrinsic, symResolveIntrinsicIsSigned_eq] at h
     cases hs : resolveIntrinsicIsSigned target decls layouts argOps with
     | none => rw [hs] at h; nomatch h
     | some sg =>
-      rw [hs] at h
+      rw [hs] at h; dsimp only at h; rw [forceBoolHead_eq] at h
       obtain ⟨a, b, x, y, rfl, hx, hy, rfl, rfl⟩ := symBin_shape h
       rw [symValsEval_two hx hy env]
       dsimp only [evalNonSelectIntrinsicCall]
       rw [hs]
       exact writeIntrinsicScalarResult_none_of_not (symSatEval_complete .add sg) (hn1 _ rfl)
   | saturatingSub =>
-    simp only [symIntrinsic] at h
+    simp only [symIntrinsic, symResolveIntrinsicIsSigned_eq] at h
     cases hs : resolveIntrinsicIsSigned target decls layouts argOps with
     | none => rw [hs] at h; nomatch h
     | some sg =>
-      rw [hs] at h
+      rw [hs] at h; dsimp only at h; rw [forceBoolHead_eq] at h
       obtain ⟨a, b, x, y, rfl, hx, hy, rfl, rfl⟩ := symBin_shape h
       rw [symValsEval_two hx hy env]
       dsimp only [evalNonSelectIntrinsicCall]
       rw [hs]
       exact writeIntrinsicScalarResult_none_of_not (symSatEval_complete .sub sg) (hn1 _ rfl)
   | uncheckedAdd =>
-    simp only [symIntrinsic] at h
+    simp only [symIntrinsic, symResolveIntrinsicIsSigned_eq] at h
     cases hs : resolveIntrinsicIsSigned target decls layouts argOps with
     | none => rw [hs] at h; nomatch h
     | some sg =>
-      rw [hs] at h
+      rw [hs] at h; dsimp only at h; rw [forceBoolHead_eq] at h
       obtain ⟨a, b, x, y, rfl, hx, hy, rfl, rfl⟩ := symBin_shape h
       rw [symValsEval_two hx hy env]
       dsimp only [evalNonSelectIntrinsicCall]
       rw [hs]
       exact writeIntrinsicScalarResult_none_of_not evalUncheckedAdd_complete (hn1 _ rfl)
   | uncheckedSub =>
-    simp only [symIntrinsic] at h
+    simp only [symIntrinsic, symResolveIntrinsicIsSigned_eq] at h
     cases hs : resolveIntrinsicIsSigned target decls layouts argOps with
     | none => rw [hs] at h; nomatch h
     | some sg =>
-      rw [hs] at h
+      rw [hs] at h; dsimp only at h; rw [forceBoolHead_eq] at h
       obtain ⟨a, b, x, y, rfl, hx, hy, rfl, rfl⟩ := symBin_shape h
       rw [symValsEval_two hx hy env]
       dsimp only [evalNonSelectIntrinsicCall]
       rw [hs]
       exact writeIntrinsicScalarResult_none_of_not evalUncheckedSub_complete (hn1 _ rfl)
   | uncheckedMul =>
-    simp only [symIntrinsic] at h
+    simp only [symIntrinsic, symResolveIntrinsicIsSigned_eq] at h
     cases hs : resolveIntrinsicIsSigned target decls layouts argOps with
     | none => rw [hs] at h; nomatch h
     | some sg =>
-      rw [hs] at h
+      rw [hs] at h; dsimp only at h; rw [forceBoolHead_eq] at h
       obtain ⟨a, b, x, y, rfl, hx, hy, rfl, rfl⟩ := symBin_shape h
       rw [symValsEval_two hx hy env]
       dsimp only [evalNonSelectIntrinsicCall]
       rw [hs]
       exact writeIntrinsicScalarResult_none_of_not evalUncheckedMul_complete (hn1 _ rfl)
   | uncheckedDiv =>
-    simp only [symIntrinsic] at h
+    simp only [symIntrinsic, symResolveIntrinsicIsSigned_eq] at h
     cases hs : resolveIntrinsicIsSigned target decls layouts argOps with
     | none => rw [hs] at h; nomatch h
     | some sg =>
-      rw [hs] at h
+      rw [hs] at h; dsimp only at h; rw [forceBoolHead_eq] at h
       obtain ⟨a, b, x, y, rfl, hx, hy, rfl, rfl⟩ := symBin_shape h
       rw [symValsEval_two hx hy env]
       dsimp only [evalNonSelectIntrinsicCall]
       rw [hs]
       exact writeIntrinsicScalarResult_none_of_not evalUncheckedDiv_complete (hn1 _ rfl)
   | uncheckedRem =>
-    simp only [symIntrinsic] at h
+    simp only [symIntrinsic, symResolveIntrinsicIsSigned_eq] at h
     cases hs : resolveIntrinsicIsSigned target decls layouts argOps with
     | none => rw [hs] at h; nomatch h
     | some sg =>
-      rw [hs] at h
+      rw [hs] at h; dsimp only at h; rw [forceBoolHead_eq] at h
       obtain ⟨a, b, x, y, rfl, hx, hy, rfl, rfl⟩ := symBin_shape h
       rw [symValsEval_two hx hy env]
       dsimp only [evalNonSelectIntrinsicCall]
       rw [hs]
       exact writeIntrinsicScalarResult_none_of_not evalUncheckedRem_complete (hn1 _ rfl)
   | uncheckedShl =>
-    simp only [symIntrinsic] at h
+    simp only [symIntrinsic, symResolveIntrinsicShiftSigned_eq] at h
     cases hs : resolveIntrinsicShiftSigned target decls layouts argOps with
     | none => rw [hs] at h; nomatch h
     | some rs =>
-      rw [hs] at h
+      rw [hs] at h; dsimp only at h; rw [forceBoolHead_eq] at h
       obtain ⟨a, b, x, y, rfl, hx, hy, rfl, rfl⟩ := symBin_shape h
       rw [symValsEval_two hx hy env]
       dsimp only [evalNonSelectIntrinsicCall]
       rw [hs]
       exact writeIntrinsicScalarResult_none_of_not evalUncheckedShl_complete (hn1 _ rfl)
   | uncheckedShr =>
-    simp only [symIntrinsic] at h
+    simp only [symIntrinsic, symResolveIntrinsicIsSigned_eq,
+      symResolveIntrinsicShiftSigned_eq] at h
     cases hs : resolveIntrinsicIsSigned target decls layouts argOps (sameRhsTy := false) with
     | none => rw [hs] at h; nomatch h
     | some ls =>
       cases hr : resolveIntrinsicShiftSigned target decls layouts argOps with
       | none => rw [hs, hr] at h; nomatch h
       | some rs =>
-        rw [hs, hr] at h
+        rw [hs, hr] at h; dsimp only at h; rw [forceBoolHead_eq, forceBoolHead_eq] at h
         obtain ⟨a, b, x, y, rfl, hx, hy, rfl, rfl⟩ := symBin_shape h
         rw [symValsEval_two hx hy env]
         dsimp only [evalNonSelectIntrinsicCall]
@@ -5458,6 +6611,7 @@ theorem symTerm_call_ub_of_not_conds {cfg : SymConfig} {p : SymProg} {body : Cap
                 | cons _ _ => nomatch h
                 | nil =>
                   dsimp only at h
+                  rw [symGet?_eq] at h
                   cases hg : get? locals' dloc with
                   | none => rw [hg] at h; nomatch h
                   | some sl =>
@@ -5466,6 +6620,7 @@ theorem symTerm_call_ub_of_not_conds {cfg : SymConfig} {p : SymProg} {body : Cap
                     | dead => nomatch h
                     | uninit | init _ =>
                       dsimp only at h
+                      rw [symSet?_eq] at h
                       cases hw : set? locals' dloc (.init (.scalar res)) with
                       | none => rw [hw] at h; nomatch h
                       | some l₂ =>
@@ -6398,6 +7553,7 @@ theorem symRvalue_ub_of_not_conds {globals : List CapturedAllocation} {layouts :
       | true => rw [h2] at h; nomatch h
       | false =>
         rw [h2] at h; dsimp only at h
+        rw [symOperandTy_eq] at h
         cases hty : operandTy decls layouts op with
         | none => rw [hty] at h; nomatch h
         | some ty =>
@@ -6458,6 +7614,7 @@ theorem symRvalue_ub_of_not_conds {globals : List CapturedAllocation} {layouts :
         | none => rw [ha] at h; nomatch h
         | some x =>
           rw [ha] at h; dsimp only at h
+          rw [symOperandTy_eq] at h
           cases hty : operandTy decls layouts op with
           | none => rw [hty] at h; nomatch h
           | some ty =>
@@ -6511,6 +7668,7 @@ theorem symRvalue_ub_of_not_conds {globals : List CapturedAllocation} {layouts :
           | none => rw [ha, hb'] at h; nomatch h
           | some b =>
             rw [ha, hb'] at h; dsimp only at h
+            rw [forceBoolHead_eq, symOperandIsSigned_eq] at h
             cases hs : symScalarBinOp op (operandIsSigned decls lhsOp layouts) a b with
             | none => rw [hs] at h; nomatch h
             | some r3 =>
@@ -6544,7 +7702,8 @@ theorem symRvalue_ub_of_not_conds {globals : List CapturedAllocation} {layouts :
           cases ht : intCastTargetBytes targetTy.kind with
           | none => rw [ha, ht] at h; nomatch h
           | some tb =>
-            rw [ha, ht] at h
+            rw [ha, ht] at h; dsimp only at h
+            rw [forceBoolHead_eq, symOperandIsSigned_eq] at h
             injection h with h; injection h with _ h; injection h with _ hcs
             injection hcs with hc; subst hc; exact False.elim hw
     | _ => nomatch h
@@ -6584,6 +7743,7 @@ theorem symStmt_ub_of_not_conds {cfg : SymConfig} {p : SymProg} {body : Captured
         obtain ⟨v, locals₁, cs'⟩ := r
         rw [hr] at h; dsimp only at h
         have hcs : cs' = [c] := by
+          rw [symGet?_eq] at h
           cases hg : get? locals₁ dloc with
           | none => rw [hg] at h; nomatch h
           | some sl =>
@@ -6592,6 +7752,7 @@ theorem symStmt_ub_of_not_conds {cfg : SymConfig} {p : SymProg} {body : Captured
             | dead => nomatch h
             | uninit | init _ =>
               dsimp only at h
+              rw [symSet?_eq] at h
               cases hs : set? locals₁ dloc (.init v) with
               | none => rw [hs] at h; nomatch h
               | some _ => rw [hs] at h; injection h with h; injection h with _ h2
@@ -6808,40 +7969,327 @@ converged counterpart of `#4439`'s `symRunPaths`): every leaf records its
 accumulated path / side conditions, its symbolic return value, and its final
 program point. Soundness needs only ONE leaf whose conditions hold for a given
 environment (first-match `SwitchInt` edge conditions make leaves mutually
-exclusive per environment). Defined by `@Nat.rec` on the fuel and `List.foldr`
-over fork alternatives, so explorations reduce by `rfl`. -/
+exclusive per environment). Defined by `@Nat.rec` on the fuel and a
+tail-recursive loop over fork alternatives (`symExploreAltsLoop`), so
+explorations reduce by `rfl`. -/
 
 /-- A returned exploration leaf: conditions, return value, final program. -/
 abbrev SymLeaf := List SymCond × SymVal × SymProg
 
-/-- Combine the explorations of fork alternatives (`none` if any fails). -/
-def symExploreAlts (ih : List SymCond → SymProg → Option (List SymLeaf)) (pc : List SymCond)
+/-- Specification of `symExploreAltsLoop`: explore each fork alternative with
+`child` (after forcing its state), and combine the leaves (`none` if any
+alternative fails). -/
+def symExploreAltsSpec (child : SymCond → SymProg → Option (List SymLeaf))
     (alts : List (SymCond × SymProg)) : Option (List SymLeaf) :=
   alts.foldr
     (fun cq acc =>
-      match ih (pc ++ [cq.1]) cq.2, acc with
-      | some l₁, some l₂ => some (l₁ ++ l₂)
-      | _, _ => none)
+      match forceSymProg cq.2 some with
+      | some q' =>
+        match child cq.1 q', acc with
+        | some l₁, some l₂ => some (l₁ ++ l₂)
+        | _, _ => none
+      | none => none)
     (some [])
 
-/-- Explore all symbolic paths from `p` within `fuel` steps per path, starting
-from accumulated conditions `pc`. -/
-def symExplore (cfg : SymConfig) (fuel : Nat) :
-    List SymCond → SymProg → Option (List SymLeaf) :=
-  @Nat.rec (fun _ => List SymCond → SymProg → Option (List SymLeaf))
+theorem symExploreAltsSpec_congr {child₁ child₂ : SymCond → SymProg → Option (List SymLeaf)}
+    (h : ∀ c q, child₁ c q = child₂ c q) :
+    ∀ (alts : List (SymCond × SymProg)),
+      symExploreAltsSpec child₁ alts = symExploreAltsSpec child₂ alts
+  | [] => rfl
+  | (c, q) :: rest => by
+    show (match forceSymProg q some with
+      | some q' =>
+        match child₁ c q', symExploreAltsSpec child₁ rest with
+        | some l₁, some l₂ => some (l₁ ++ l₂)
+        | _, _ => none
+      | none => none) =
+      (match forceSymProg q some with
+      | some q' =>
+        match child₂ c q', symExploreAltsSpec child₂ rest with
+        | some l₁, some l₂ => some (l₁ ++ l₂)
+        | _, _ => none
+      | none => none)
+    rw [forceSymProg_eq q some]
+    dsimp only
+    rw [h c q, symExploreAltsSpec_congr h rest]
+
+/-- Tail-recursive fork-alternative explorer: forces each alternative's state
+(`forceSymProg`), explores it with `child`, and appends its leaves to the
+difference list `leaves` (`forceDiffAppend`), each in the discriminant of a
+`match`, so the recursion depth of `whnf` does not grow with the number of
+alternatives (`@Nat.rec` on `fuel`, falling back to `symExploreAltsSpec`). -/
+def symExploreAltsLoop (child : SymCond → SymProg → Option (List SymLeaf)) (fuel : Nat) :
+    List (SymCond × SymProg) → (List SymLeaf → List SymLeaf) → Option (List SymLeaf) :=
+  @Nat.rec
+    (fun _ => List (SymCond × SymProg) → (List SymLeaf → List SymLeaf) → Option (List SymLeaf))
+    (fun alts leaves => (symExploreAltsSpec child alts).map leaves)
+    (fun _ loop alts leaves =>
+      match alts with
+      | [] => some (leaves [])
+      | cq :: rest =>
+        match forceSymProg cq.2 some with
+        | some q' =>
+          match child cq.1 q' with
+          | some l₁ =>
+            match forceDiffAppend l₁ leaves some with
+            | some leaves' => loop rest leaves'
+            | none => none
+          | none => none
+        | none => none)
+    fuel
+
+theorem symExploreAltsLoop_eq (child : SymCond → SymProg → Option (List SymLeaf)) :
+    ∀ (fuel : Nat) (alts : List (SymCond × SymProg)) (leaves : List SymLeaf → List SymLeaf)
+      (pre : List SymLeaf),
+      (∀ tl, leaves tl = pre ++ tl) →
+      symExploreAltsLoop child fuel alts leaves =
+        (symExploreAltsSpec child alts).map (fun l => pre ++ l)
+  | 0, alts, leaves, pre, h => by
+    change (symExploreAltsSpec child alts).map leaves =
+      (symExploreAltsSpec child alts).map (fun l => pre ++ l)
+    cases symExploreAltsSpec child alts with
+    | none => rfl
+    | some l => exact congrArg some (h l)
+  | _ + 1, [], leaves, pre, h => by
+    show some (leaves []) = some (pre ++ [])
+    rw [h []]
+  | fuel + 1, (c, q) :: rest, leaves, pre, h => by
+    change (match forceSymProg q some with
+      | some q' =>
+        match child c q' with
+        | some l₁ =>
+          match forceDiffAppend l₁ leaves some with
+          | some leaves' => symExploreAltsLoop child fuel rest leaves'
+          | none => none
+        | none => none
+      | none => none) =
+      (match forceSymProg q some with
+      | some q' =>
+        match child c q', symExploreAltsSpec child rest with
+        | some l₁, some l₂ => some (l₁ ++ l₂)
+        | _, _ => none
+      | none => none).map (fun l => pre ++ l)
+    rw [forceSymProg_eq q some]
+    dsimp only
+    cases child c q with
+    | none => rfl
+    | some l₁ =>
+      dsimp only
+      rw [forceDiffAppend_eq l₁ leaves some]
+      dsimp only
+      rw [symExploreAltsLoop_eq child fuel rest (fun tl => leaves (l₁ ++ tl)) (pre ++ l₁)
+        (fun tl => (h (l₁ ++ tl)).trans (List.append_assoc pre l₁ tl).symm)]
+      cases symExploreAltsSpec child rest with
+      | none => rfl
+      | some l₂ =>
+        show some ((pre ++ l₁) ++ l₂) = some (pre ++ (l₁ ++ l₂))
+        rw [List.append_assoc]
+
+theorem symExploreAltsLoop_eq_spec (child : SymCond → SymProg → Option (List SymLeaf))
+    (alts : List (SymCond × SymProg)) :
+    symExploreAltsLoop child forceListFuel alts (fun tl => tl) = symExploreAltsSpec child alts := by
+  rw [symExploreAltsLoop_eq child forceListFuel alts (fun tl => tl) [] (fun _ => rfl)]
+  cases symExploreAltsSpec child alts <;> rfl
+
+/-- Combine the explorations of fork alternatives (`none` if any fails), forcing
+each alternative's `SymProg` (`forceSymProg`); tail-recursive in the number of
+alternatives (`symExploreAltsLoop`, `symExploreAlts_eq_spec`). -/
+def symExploreAlts (ih : List SymCond → SymProg → Option (List SymLeaf)) (pc : List SymCond)
+    (alts : List (SymCond × SymProg)) : Option (List SymLeaf) :=
+  symExploreAltsLoop (fun c q => ih (pc ++ [c]) q) forceListFuel alts (fun tl => tl)
+
+theorem symExploreAlts_eq_spec (ih : List SymCond → SymProg → Option (List SymLeaf))
+    (pc : List SymCond) (alts : List (SymCond × SymProg)) :
+    symExploreAlts ih pc alts = symExploreAltsSpec (fun c q => ih (pc ++ [c]) q) alts :=
+  symExploreAltsLoop_eq_spec _ alts
+
+/-- Accumulator-passing fork-alternative explorer: forces each alternative's
+`SymProg` (`forceSymProg`) and extends the difference list `acc` with `cq.1`
+without creating a left-nested `List.append` chain; tail-recursive in the
+number of alternatives (`symExploreAltsLoop`). -/
+def symExploreAltsAcc
+    (ih : (List SymCond → List SymCond) → SymProg → Option (List SymLeaf))
+    (acc : List SymCond → List SymCond)
+    (alts : List (SymCond × SymProg)) : Option (List SymLeaf) :=
+  symExploreAltsLoop (fun c q => ih (fun tl => acc (c :: tl)) q) forceListFuel alts (fun tl => tl)
+
+theorem symExploreAltsAcc_eq_spec
+    (ih : (List SymCond → List SymCond) → SymProg → Option (List SymLeaf))
+    (acc : List SymCond → List SymCond) (alts : List (SymCond × SymProg)) :
+    symExploreAltsAcc ih acc alts =
+      symExploreAltsSpec (fun c q => ih (fun tl => acc (c :: tl)) q) alts :=
+  symExploreAltsLoop_eq_spec _ alts
+
+theorem symExploreAltsAcc_eq
+    {ihAcc : (List SymCond → List SymCond) → SymProg → Option (List SymLeaf)}
+    {ih : List SymCond → SymProg → Option (List SymLeaf)}
+    (hih : ∀ (acc : List SymCond → List SymCond) (pre : List SymCond) (p : SymProg),
+      (∀ tl, acc tl = pre ++ tl) → ihAcc acc p = ih pre p)
+    {acc : List SymCond → List SymCond} {pre : List SymCond}
+    (hacc : ∀ tl, acc tl = pre ++ tl) :
+    ∀ alts : List (SymCond × SymProg),
+      symExploreAltsAcc ihAcc acc alts = symExploreAlts ih pre alts
+  | alts => by
+    rw [symExploreAltsAcc_eq_spec, symExploreAlts_eq_spec]
+    exact symExploreAltsSpec_congr (fun c q => hih (fun tl => acc (c :: tl)) (pre ++ [c]) q
+      (fun tl => (hacc (c :: tl)).trans (List.append_assoc pre [c] tl).symm)) alts
+
+/-- Accumulator-passing core of `symExplore`: explores all symbolic paths from
+`p` within `fuel` steps per path, keeping accumulated conditions in the
+difference list `acc` (`forceDiffAppend`) and forcing every successor and
+branch state (`forceSymProg`) in the discriminant of a `match`. -/
+def symExploreAcc (cfg : SymConfig) (fuel : Nat) :
+    (List SymCond → List SymCond) → SymProg → Option (List SymLeaf) :=
+  @Nat.rec (fun _ => (List SymCond → List SymCond) → SymProg → Option (List SymLeaf))
     (fun _ _ => none)
-    (fun _ ih pc p =>
+    (fun _ ih acc p =>
       match symProgStep cfg p with
-      | .step q cs => ih (pc ++ cs) q
-      | .ret v fin cs => some [(pc ++ cs, v, fin)]
-      | .branch alts cs => symExploreAlts ih (pc ++ cs) alts
+      | .step q cs =>
+        match forceSymProg q some with
+        | some q' =>
+          match forceDiffAppend cs acc some with
+          | some acc' => ih acc' q'
+          | none => none
+        | none => none
+      | .ret v fin cs => some [(acc cs, v, fin)]
+      | .branch alts cs =>
+        match forceDiffAppend cs acc some with
+        | some acc' => symExploreAltsAcc ih acc' alts
+        | none => none
       | .stuck => none)
     fuel
 
-theorem symExploreAlts_mem {ih : List SymCond → SymProg → Option (List SymLeaf)}
+/-- Explore all symbolic paths from `p` within `fuel` steps per path, starting
+from accumulated conditions `pc`. As in `symRunStepsAcc`, each successor state
+and branch target is forced (`forceSymProg`) and conditions are accumulated via
+a difference list (`forceDiffAppend`), preventing left-nested `List.append`
+blowups across long runs and multi-way branches. -/
+def symExplore (cfg : SymConfig) (fuel : Nat) (pc : List SymCond) (p : SymProg) :
+    Option (List SymLeaf) :=
+  match fuel with
+  | 0 => none
+  | n + 1 => forceDiffAppend pc (fun tl => tl) fun acc => symExploreAcc cfg (n + 1) acc p
+
+theorem symExplore_eq_acc (cfg : SymConfig) (fuel : Nat) (pc : List SymCond) (p : SymProg) :
+    symExplore cfg fuel pc p = symExploreAcc cfg fuel (fun tl => pc ++ tl) p := by
+  cases fuel with
+  | zero => rfl
+  | succ n =>
+    exact forceDiffAppend_eq pc (fun tl => tl) (fun acc => symExploreAcc cfg (n + 1) acc p)
+
+theorem symExploreAltsAcc_congr
+    {ih : (List SymCond → List SymCond) → SymProg → Option (List SymLeaf)}
+    (hih : ∀ (acc₁ acc₂ : List SymCond → List SymCond) (p : SymProg),
+      (∀ tl, acc₁ tl = acc₂ tl) → ih acc₁ p = ih acc₂ p)
+    {acc₁ acc₂ : List SymCond → List SymCond} (hacc : ∀ tl, acc₁ tl = acc₂ tl) :
+    ∀ alts : List (SymCond × SymProg),
+      symExploreAltsAcc ih acc₁ alts = symExploreAltsAcc ih acc₂ alts
+  | alts => by
+    rw [symExploreAltsAcc_eq_spec, symExploreAltsAcc_eq_spec]
+    exact symExploreAltsSpec_congr (fun c q => hih (fun tl => acc₁ (c :: tl))
+      (fun tl => acc₂ (c :: tl)) q (fun tl => hacc (c :: tl))) alts
+
+theorem symExploreAcc_congr (cfg : SymConfig) :
+    ∀ (n : Nat) {acc₁ acc₂ : List SymCond → List SymCond} (p : SymProg),
+      (∀ tl, acc₁ tl = acc₂ tl) →
+      symExploreAcc cfg n acc₁ p = symExploreAcc cfg n acc₂ p
+  | 0, _, _, _, _ => rfl
+  | n + 1, acc₁, acc₂, p, h => by
+    change (match symProgStep cfg p with
+      | .step q cs =>
+        match forceSymProg q some with
+        | some q' =>
+          match forceDiffAppend cs acc₁ some with
+          | some acc' => symExploreAcc cfg n acc' q'
+          | none => none
+        | none => none
+      | .ret v fin cs => some [(acc₁ cs, v, fin)]
+      | .branch alts cs =>
+        match forceDiffAppend cs acc₁ some with
+        | some acc' => symExploreAltsAcc (symExploreAcc cfg n) acc' alts
+        | none => none
+      | .stuck => none) =
+      (match symProgStep cfg p with
+      | .step q cs =>
+        match forceSymProg q some with
+        | some q' =>
+          match forceDiffAppend cs acc₂ some with
+          | some acc' => symExploreAcc cfg n acc' q'
+          | none => none
+        | none => none
+      | .ret v fin cs => some [(acc₂ cs, v, fin)]
+      | .branch alts cs =>
+        match forceDiffAppend cs acc₂ some with
+        | some acc' => symExploreAltsAcc (symExploreAcc cfg n) acc' alts
+        | none => none
+      | .stuck => none)
+    cases symProgStep cfg p with
+    | step q cs =>
+      dsimp only
+      rw [forceSymProg_eq q some]
+      dsimp only
+      rw [forceDiffAppend_eq cs acc₁ some, forceDiffAppend_eq cs acc₂ some]
+      dsimp only
+      exact symExploreAcc_congr cfg n q (fun tl => h (cs ++ tl))
+    | ret v fin cs =>
+      dsimp only
+      rw [h cs]
+    | branch alts cs =>
+      dsimp only
+      rw [forceDiffAppend_eq cs acc₁ some, forceDiffAppend_eq cs acc₂ some]
+      dsimp only
+      exact symExploreAltsAcc_congr (fun _ _ q' hq => symExploreAcc_congr cfg n q' hq)
+        (fun tl => h (cs ++ tl)) alts
+    | stuck => rfl
+
+/-- One step of `symExplore`, with forcing removed (`forceSymProg_eq`,
+`forceDiffAppend_eq`). -/
+theorem symExplore_succ (cfg : SymConfig) (n : Nat) (pc : List SymCond) (p : SymProg) :
+    symExplore cfg (n + 1) pc p =
+      match symProgStep cfg p with
+      | .step q cs => symExplore cfg n (pc ++ cs) q
+      | .ret v fin cs => some [(pc ++ cs, v, fin)]
+      | .branch alts cs => symExploreAlts (symExplore cfg n) (pc ++ cs) alts
+      | .stuck => none := by
+  rw [symExplore_eq_acc]
+  change (match symProgStep cfg p with
+    | .step q cs =>
+      match forceSymProg q some with
+      | some q' =>
+        match forceDiffAppend cs (fun tl => pc ++ tl) some with
+        | some acc' => symExploreAcc cfg n acc' q'
+        | none => none
+      | none => none
+    | .ret v fin cs => some [(pc ++ cs, v, fin)]
+    | .branch alts cs =>
+      match forceDiffAppend cs (fun tl => pc ++ tl) some with
+      | some acc' => symExploreAltsAcc (symExploreAcc cfg n) acc' alts
+      | none => none
+    | .stuck => none) = _
+  cases symProgStep cfg p with
+  | step q cs =>
+    dsimp only
+    rw [forceSymProg_eq q some]
+    dsimp only
+    rw [forceDiffAppend_eq cs (fun tl => pc ++ tl) some]
+    dsimp only
+    rw [symExplore_eq_acc]
+    exact symExploreAcc_congr cfg n q (fun tl => (List.append_assoc pc cs tl).symm)
+  | ret _ _ _ => rfl
+  | branch alts cs =>
+    dsimp only
+    rw [forceDiffAppend_eq cs (fun tl => pc ++ tl) some]
+    dsimp only
+    exact symExploreAltsAcc_eq
+      (fun acc pre q' hq =>
+        (symExploreAcc_congr cfg n q' hq).trans (symExplore_eq_acc cfg n pre q').symm)
+      (fun tl => (List.append_assoc pc cs tl).symm) alts
+  | stuck => rfl
+
+private theorem symExploreAltsSpec_mem {ih : List SymCond → SymProg → Option (List SymLeaf)}
     {pc : List SymCond} :
     ∀ {alts : List (SymCond × SymProg)} {leaves : List SymLeaf} {l : SymLeaf},
-      symExploreAlts ih pc alts = some leaves → l ∈ leaves →
+      symExploreAltsSpec (fun c q => ih (pc ++ [c]) q) alts = some leaves → l ∈ leaves →
       ∃ c q sub, (c, q) ∈ alts ∧ ih (pc ++ [c]) q = some sub ∧ l ∈ sub
   | [], leaves, l, h, hm => by
     have h' : some ([] : List SymLeaf) = some leaves := h
@@ -6849,13 +8297,18 @@ theorem symExploreAlts_mem {ih : List SymCond → SymProg → Option (List SymLe
     subst h''
     nomatch hm
   | (c, q) :: rest, leaves, l, h, hm => by
-    have h' : (match ih (pc ++ [c]) q, symExploreAlts ih pc rest with
-        | some l₁, some l₂ => some (l₁ ++ l₂)
-        | _, _ => none) = some leaves := h
+    have h' : (match forceSymProg q some with
+        | some q' =>
+          match ih (pc ++ [c]) q', symExploreAltsSpec (fun c q => ih (pc ++ [c]) q) rest with
+          | some l₁, some l₂ => some (l₁ ++ l₂)
+          | _, _ => none
+        | none => none) = some leaves := h
+    rw [forceSymProg_eq q some] at h'
+    dsimp only at h'
     cases h1 : ih (pc ++ [c]) q with
     | none => rw [h1] at h'; nomatch h'
     | some l₁ =>
-      cases h2 : symExploreAlts ih pc rest with
+      cases h2 : symExploreAltsSpec (fun c q => ih (pc ++ [c]) q) rest with
       | none => rw [h1, h2] at h'; nomatch h'
       | some l₂ =>
         rw [h1, h2] at h'
@@ -6863,8 +8316,17 @@ theorem symExploreAlts_mem {ih : List SymCond → SymProg → Option (List SymLe
         subst h''
         rcases List.mem_append.mp hm with hl | hl
         · exact ⟨c, q, l₁, List.Mem.head _, h1, hl⟩
-        · obtain ⟨c', q', sub, hmem, hih, hl'⟩ := symExploreAlts_mem h2 hl
+        · obtain ⟨c', q', sub, hmem, hih, hl'⟩ := symExploreAltsSpec_mem h2 hl
           exact ⟨c', q', sub, List.Mem.tail _ hmem, hih, hl'⟩
+
+theorem symExploreAlts_mem {ih : List SymCond → SymProg → Option (List SymLeaf)}
+    {pc : List SymCond} :
+    ∀ {alts : List (SymCond × SymProg)} {leaves : List SymLeaf} {l : SymLeaf},
+      symExploreAlts ih pc alts = some leaves → l ∈ leaves →
+      ∃ c q sub, (c, q) ∈ alts ∧ ih (pc ++ [c]) q = some sub ∧ l ∈ sub := by
+  intro alts leaves l h hm
+  rw [symExploreAlts_eq_spec] at h
+  exact symExploreAltsSpec_mem h hm
 
 /-- Every leaf's conditions extend the starting conditions. -/
 theorem symExplore_prefix (cfg : SymConfig) :
@@ -6876,7 +8338,7 @@ theorem symExplore_prefix (cfg : SymConfig) :
         | .step q cs => symExplore cfg n (pc ++ cs) q
         | .ret v fin cs => some [(pc ++ cs, v, fin)]
         | .branch alts cs => symExploreAlts (symExplore cfg n) (pc ++ cs) alts
-        | .stuck => none) = some leaves := h
+        | .stuck => none) = some leaves := (symExplore_succ cfg n pc p).symm.trans h
     cases hs : symProgStep cfg p with
     | step q cs =>
       rw [hs] at h'
@@ -6916,7 +8378,7 @@ theorem symExplore_sound (cfg : SymConfig) :
         | .step q cs => symExplore cfg n (pc ++ cs) q
         | .ret v fin cs => some [(pc ++ cs, v, fin)]
         | .branch alts cs => symExploreAlts (symExplore cfg n) (pc ++ cs) alts
-        | .stuck => none) = some leaves := h
+        | .stuck => none) = some leaves := (symExplore_succ cfg n pc p).symm.trans h
     cases hs : symProgStep cfg p with
     | step q cs =>
       rw [hs] at h'
@@ -7214,7 +8676,7 @@ theorem symExplore_sound_over (cfg : SymConfig) {base : Memory} (hMem : SymMemCo
         | .step q cs => symExplore cfg n (pc ++ cs) q
         | .ret v fin cs => some [(pc ++ cs, v, fin)]
         | .branch alts cs => symExploreAlts (symExplore cfg n) (pc ++ cs) alts
-        | .stuck => none) = some leaves := h
+        | .stuck => none) = some leaves := (symExplore_succ cfg n pc p).symm.trans h
     cases hs : symProgStep cfg p with
     | step q cs =>
       rw [hs] at h'
@@ -7301,12 +8763,12 @@ theorem statefulVerificationResult_of_symExplore_mem (c : StatefulClaim) (cfg : 
   rw [symProgEntry_toMachineStateOver cfg hMem symArgs env, hb, hcal, hargs] at hR
   exact ⟨fuel, hR⟩
 
-/-- Chunked all-paths exploration: runs each chunk `k ∈ ks` via `symProgRunSteps`
-(returning immediately on `.ret`, continuing on `.step`, and fanning out over
-all fork alternatives via `symExploreAlts` on `.branch`). Defined via
-`List.foldr` (zero unsafe recursive auxiliaries, reduces by `rfl`). -/
-def symExploreChunks (cfg : SymConfig) (ks : List SymChunk) :
-    List SymCond → SymProg → Option (List SymLeaf) :=
+/-- Structural fallback for `symExploreChunksAccFuel` at fuel `0` (never
+reached below `forceListFuel = 2^32` chunks, preserves extensional identity for
+chunk lists of arbitrary length; uses `List.foldr`, computable with zero unsafe
+recursive auxiliaries). -/
+def symExploreChunksFallback (cfg : SymConfig)
+    (ks : List SymChunk) (pc : List SymCond) (p : SymProg) : Option (List SymLeaf) :=
   ks.foldr
     (fun k ih pc p =>
       match symProgRunSteps cfg k p with
@@ -7315,6 +8777,117 @@ def symExploreChunks (cfg : SymConfig) (ks : List SymChunk) :
       | .branch alts cs => symExploreAlts ih (pc ++ cs) alts
       | .stuck => none)
     (fun _ _ => none)
+    pc p
+
+/-- Fuel-driven accumulator-passing core of `symExploreChunks`: walks `ks`
+without computing `length ks`, keeping accumulated conditions in the difference
+list `acc` (`forceDiffAppend`) and forcing every intermediate and branch state
+(`forceSymProg` / `symExploreAltsAcc`) in the discriminant of a `match`. -/
+def symExploreChunksAccFuel (cfg : SymConfig) (fuel : Nat) :
+    List SymChunk → (List SymCond → List SymCond) → SymProg → Option (List SymLeaf) :=
+  @Nat.rec
+    (fun _ => List SymChunk → (List SymCond → List SymCond) → SymProg → Option (List SymLeaf))
+    (fun ks acc p => symExploreChunksFallback cfg ks (acc []) p)
+    (fun _ ih ks acc p =>
+      match ks with
+      | [] => none
+      | k :: ks' =>
+        match symProgRunSteps cfg k p with
+        | .step q cs =>
+          match forceSymProg q some with
+          | some q' =>
+            match forceDiffAppend cs acc some with
+            | some acc' => ih ks' acc' q'
+            | none => none
+          | none => none
+        | .ret v fin cs => some [(acc cs, v, fin)]
+        | .branch alts cs =>
+          match forceDiffAppend cs acc some with
+          | some acc' => symExploreAltsAcc (ih ks') acc' alts
+          | none => none
+        | .stuck => none)
+    fuel
+
+/-- Accumulator-passing core of `symExploreChunks` (`forceListFuel` chunks
+before fallback). -/
+def symExploreChunksAcc (cfg : SymConfig) (ks : List SymChunk) :
+    (List SymCond → List SymCond) → SymProg → Option (List SymLeaf) :=
+  symExploreChunksAccFuel cfg forceListFuel ks
+
+/-- Chunked all-paths exploration: runs each chunk `k ∈ ks` via `symProgRunSteps`
+(returning immediately on `.ret`, continuing on `.step`, and fanning out over
+all fork alternatives via `symExploreAltsAcc` on `.branch`). Defined via
+fuel-driven accumulator-passing `@Nat.rec` (`symExploreChunksAccFuel`) with
+difference-list condition accumulation (`forceDiffAppend`) and eager forcing
+(`forceSymProg`), avoiding both `length ks` recursion and left-nested
+`List.append` chains. -/
+def symExploreChunks (cfg : SymConfig) (ks : List SymChunk) (pc : List SymCond)
+    (p : SymProg) : Option (List SymLeaf) :=
+  match ks with
+  | [] => none
+  | _ :: _ => forceDiffAppend pc (fun tl => tl) fun acc => symExploreChunksAcc cfg ks acc p
+
+theorem symExploreChunksAccFuel_eq (cfg : SymConfig) :
+    ∀ (fuel : Nat) (ks : List SymChunk) (acc : List SymCond → List SymCond)
+      (pre : List SymCond) (p : SymProg),
+      (∀ tl, acc tl = pre ++ tl) →
+      symExploreChunksAccFuel cfg fuel ks acc p = symExploreChunksFallback cfg ks pre p
+  | 0, ks, acc, pre, p, h => by
+    change symExploreChunksFallback cfg ks (acc []) p = _
+    rw [h [], List.append_nil]
+  | _ + 1, [], _, _, _, _ => rfl
+  | fuel + 1, k :: ks', acc, pre, p, h => by
+    change (match symProgRunSteps cfg k p with
+      | .step q cs =>
+        match forceSymProg q some with
+        | some q' =>
+          match forceDiffAppend cs acc some with
+          | some acc' => symExploreChunksAccFuel cfg fuel ks' acc' q'
+          | none => none
+        | none => none
+      | .ret v fin cs => some [(acc cs, v, fin)]
+      | .branch alts cs =>
+        match forceDiffAppend cs acc some with
+        | some acc' => symExploreAltsAcc (symExploreChunksAccFuel cfg fuel ks') acc' alts
+        | none => none
+      | .stuck => none) =
+      (match symProgRunSteps cfg k p with
+      | .step q cs => symExploreChunksFallback cfg ks' (pre ++ cs) q
+      | .ret v fin cs => some [(pre ++ cs, v, fin)]
+      | .branch alts cs => symExploreAlts (symExploreChunksFallback cfg ks') (pre ++ cs) alts
+      | .stuck => none)
+    cases symProgRunSteps cfg k p with
+    | step q cs =>
+      dsimp only
+      rw [forceSymProg_eq q some]
+      dsimp only
+      rw [forceDiffAppend_eq cs acc some]
+      dsimp only
+      exact symExploreChunksAccFuel_eq cfg fuel ks' (fun tl => acc (cs ++ tl)) (pre ++ cs) q
+        (fun tl => (h (cs ++ tl)).trans (List.append_assoc pre cs tl).symm)
+    | ret v fin cs =>
+      dsimp only
+      rw [h cs]
+    | branch alts cs =>
+      dsimp only
+      rw [forceDiffAppend_eq cs acc some]
+      dsimp only
+      exact symExploreAltsAcc_eq
+        (fun acc' pre' q' hq => symExploreChunksAccFuel_eq cfg fuel ks' acc' pre' q' hq)
+        (fun tl => (h (cs ++ tl)).trans (List.append_assoc pre cs tl).symm) alts
+    | stuck => rfl
+
+theorem symExploreChunks_eq_fallback (cfg : SymConfig) (ks : List SymChunk) (pc : List SymCond)
+    (p : SymProg) :
+    symExploreChunks cfg ks pc p = symExploreChunksFallback cfg ks pc p := by
+  cases ks with
+  | nil => rfl
+  | cons k ks' =>
+    change forceDiffAppend pc (fun tl => tl)
+      (fun acc => symExploreChunksAccFuel cfg forceListFuel (k :: ks') acc p) = _
+    rw [forceDiffAppend_eq]
+    exact symExploreChunksAccFuel_eq cfg forceListFuel (k :: ks') (fun tl => pc ++ tl) pc p
+      (fun _ => rfl)
 
 theorem symExploreChunks_nil (cfg : SymConfig) (pc : List SymCond) (p : SymProg) :
     symExploreChunks cfg [] pc p = none := rfl
@@ -7326,7 +8899,22 @@ theorem symExploreChunks_cons (cfg : SymConfig) (k : SymChunk) (ks : List SymChu
       | .step q cs => symExploreChunks cfg ks (pc ++ cs) q
       | .ret v fin cs => some [(pc ++ cs, v, fin)]
       | .branch alts cs => symExploreAlts (symExploreChunks cfg ks) (pc ++ cs) alts
-      | .stuck => none := rfl
+      | .stuck => none := by
+  rw [symExploreChunks_eq_fallback]
+  change (match symProgRunSteps cfg k p with
+    | .step q cs => symExploreChunksFallback cfg ks (pc ++ cs) q
+    | .ret v fin cs => some [(pc ++ cs, v, fin)]
+    | .branch alts cs => symExploreAlts (symExploreChunksFallback cfg ks) (pc ++ cs) alts
+    | .stuck => none) = _
+  cases symProgRunSteps cfg k p with
+  | step q cs => exact (symExploreChunks_eq_fallback cfg ks (pc ++ cs) q).symm
+  | ret _ _ _ => rfl
+  | branch alts cs =>
+    dsimp only
+    rw [symExploreAlts_eq_spec, symExploreAlts_eq_spec]
+    exact symExploreAltsSpec_congr
+      (fun c q => (symExploreChunks_eq_fallback cfg ks ((pc ++ cs) ++ [c]) q).symm) alts
+  | stuck => rfl
 
 theorem symExploreChunks_prefix (cfg : SymConfig) :
     ∀ (ks : List SymChunk) {pc : List SymCond} {p : SymProg} {leaves : List SymLeaf}
@@ -7694,5 +9282,938 @@ theorem statefulVerificationResult_of_symLoop_mem (c : StatefulClaim) (cfg : Sym
   have hTot := reachesDoneWithinV2026_of_stepsTo hPreSteps hLoop
   rw [symProgEntry_toMachineStateOver cfg hMem symArgs env0, hb, hcal, hargs] at hTot
   exact ⟨_, hTot⟩
+
+/-! ## Part XXII: Eager-Forcing Single-`rfl` Regression Canaries
+
+Each canary checks a whole symbolic run with one `rfl` under an explicit
+`maxHeartbeats` and the default `maxRecDepth`, and guards one way a run can
+stop scaling:
+
+* `symProgRunSteps_parity33_oneShot_canary` and
+  `symProgRunStepsWith_parity33_oneShot_canary`: the cost of a 33-step
+  single-frame run on a closed state (`maxHeartbeats 5000`).
+* `symProgRunSteps_parity33_forall_canary` and
+  `symProgRunStepsWith_parity33_forall_canary`: the same run for an arbitrary
+  symbolic input `b`. A free variable disables `whnf`'s cache of closed terms,
+  so without `forceSymProg` the cost of this check grows by a factor of two to
+  three per step; the `With` variant also needs the block index handed to the
+  lookup table to be closed (`symProgStepWith`).
+* `symProgRunSteps_parityCalls107_oneShot_canary`: a 107-step run through three
+  inline calls, which needs the runner to keep its recursive call in tail
+  position (`symRunStepsAcc`) and saved caller frames to be forced
+  (`forceSymSaved`).
+* `symProgRunSteps_sharedScalars69_oneShot_canary`: a run whose scalars share
+  subterms twenty levels deep (`2 ^ 20` nodes as a tree) through an aggregate
+  and an inline call, which needs `symOperands` and `symInitLocalsAux` to keep
+  `whnf` from copying their arguments (`forceFoldr`).
+* The `forall` variants of the call and shared-scalar runs, and the
+  `symExplore` / `symExploreChunks` / `symRunChunks` canaries over them and over
+  a shared-scalar `SwitchInt`: the same guards for the path explorers and chunk
+  runners.
+* `symProgRunSteps_wideFrame300_forall_canary`,
+  `symProgRunSteps_longBlock301_forall_canary`,
+  `symProgRunSteps_wideSwitch300_forall_canary`, and
+  `symExplore_wideSwitch300_oneShot_canary`: a frame of 300 locals, a block of
+  301 statements, and a 300-way `SwitchInt`, which need every list the engine
+  walks to be walked with a recursion depth independent of its length
+  (`forceLength`, `symSet?`, `forceFoldr`, `symSwitchAltsAux`,
+  `symExploreAltsLoop`).
+* `symProgRunSteps_wideFrame600_forall_canary`,
+  `symProgRunSteps_longBlock601_forall_canary`,
+  `symProgRunSteps_manyBlocks600_forall_canary`,
+  `symProgRunSteps_wideProjCall600_forall_canary`,
+  `symProgRunSteps_wideConstSwitch600_forall_canary`, and
+  `symProgRunSteps_wideSwitch600_forall_canary`: the same past the default
+  `maxRecDepth = 512`, including a field projection, an intrinsic call without
+  type arguments on locals `_598` / `_599`, a 600-branch concrete `SwitchInt`,
+  and a 600-way symbolic `SwitchInt` (`symGet?`, `symPlaceTouchesUnion`,
+  `symResolveIntrinsicIsSigned`, `symLookupSwitchTarget`, `symSwitchAltsAux`).
+
+An `rfl` whose expected value contains a list of more than about 500 elements
+that is not syntactically shared with the computed list exceeds `maxRecDepth`
+in `isDefEq` (which compares two lists one nested call per element) even though
+the run itself reduces; the 600-scale canaries therefore keep long expected
+lists all-dead (`canaryRepeat`) or check them through `forceLength`. -/
+
+private def canaryU8Layout : TypeLayout :=
+  { size := { bytes := 1 }
+    align := { bytes := 1 }
+    backendRepr := .scalar (.initialized (.int 8 false) { start := 0, end_ := 255 })
+    fields := .primitive
+    variants := .single 0
+    isUninhabited := false }
+
+private def canaryBoolLayout : TypeLayout :=
+  { size := { bytes := 1 }
+    align := { bytes := 1 }
+    backendRepr := .scalar (.initialized (.int 8 false) { start := 0, end_ := 1 })
+    fields := .primitive
+    variants := .single 0
+    isUninhabited := false }
+
+private def canaryI32Layout : TypeLayout :=
+  { size := { bytes := 4 }
+    align := { bytes := 4 }
+    backendRepr := .scalar (.initialized (.int 32 true) { start := 0, end_ := 4294967295 })
+    fields := .primitive
+    variants := .single 0
+    isUninhabited := false }
+
+private def canaryU8Ty : Ty := { kind := .uint .u8, layoutIdx := 0 }
+private def canaryBoolTy : Ty := { kind := .bool, layoutIdx := 1 }
+private def canaryI32Ty : Ty := { kind := .int .i32, layoutIdx := 2 }
+
+private def canaryLocalPlace (i : Nat) : Place := { local_ := i, projection := [] }
+private def canaryStmt (k : StatementKind) : Statement := { kind := k, span := "canary_parity33" }
+private def canaryTerm (k : TerminatorKind) : Terminator := { kind := k, span := "canary_parity33" }
+private def canaryDecl (ty : Ty) (name : String) : LocalDecl :=
+  { mutability := .mut, ty := ty, debugName := some name }
+
+private def canaryConstU8 (n : Nat) : Operand :=
+  .constant { ty := canaryU8Ty, val := .scalar (.int ⟨n, 1⟩) }
+
+private def canaryConstI32 (n : Nat) : Operand :=
+  .constant { ty := canaryI32Ty, val := .scalar (.int ⟨n, 4⟩) }
+
+/-- 33-step 2-block `u8` parity-even MIR body exercising `storageLive`,
+`storageDead`, `copy`/`move`, `.shr` (with `i32` shift literals), `.bitXor`,
+`.bitAnd`, `.eq`, `.goto`, and `.return_`. -/
+private def canaryParity33Body : CapturedMir :=
+  { defPath := "canary::parity_even_u8"
+    phase := .runtimePostCleanup
+    role := .subject
+    argCount := 1
+    localDecls :=
+      [ canaryDecl canaryBoolTy "_0", canaryDecl canaryU8Ty "b"
+      , canaryDecl canaryU8Ty "_2", canaryDecl canaryU8Ty "_3"
+      , canaryDecl canaryU8Ty "_4", canaryDecl canaryU8Ty "_5"
+      , canaryDecl canaryU8Ty "_6", canaryDecl canaryU8Ty "_7"
+      , canaryDecl canaryU8Ty "_8", canaryDecl canaryU8Ty "_9" ]
+    basicBlocks :=
+      [ { statements :=
+            [ canaryStmt (.storageLive 2)
+            , canaryStmt (.assign (canaryLocalPlace 2) (.use (.copy (canaryLocalPlace 1))))
+            , canaryStmt (.storageLive 3)
+            , canaryStmt (.assign (canaryLocalPlace 3) (.use (.copy (canaryLocalPlace 1))))
+            , canaryStmt (.storageLive 4)
+            , canaryStmt (.assign (canaryLocalPlace 4)
+                (.binaryOp .shr (.move (canaryLocalPlace 3)) (canaryConstI32 4)))
+            , canaryStmt (.storageDead 3)
+            , canaryStmt (.storageLive 5)
+            , canaryStmt (.assign (canaryLocalPlace 5)
+                (.binaryOp .bitXor (.move (canaryLocalPlace 2)) (.move (canaryLocalPlace 4))))
+            , canaryStmt (.storageDead 4)
+            , canaryStmt (.storageDead 2)
+            , canaryStmt (.storageLive 6)
+            , canaryStmt (.assign (canaryLocalPlace 6) (.use (.copy (canaryLocalPlace 5))))
+            , canaryStmt (.storageLive 7) ]
+          terminator := canaryTerm (.goto 1)
+          isCleanup := false }
+      , { statements :=
+            [ canaryStmt (.assign (canaryLocalPlace 7)
+                (.binaryOp .shr (.move (canaryLocalPlace 6)) (canaryConstI32 2)))
+            , canaryStmt (.storageDead 6)
+            , canaryStmt (.storageLive 8)
+            , canaryStmt (.assign (canaryLocalPlace 8)
+                (.binaryOp .bitXor (.move (canaryLocalPlace 5)) (.move (canaryLocalPlace 7))))
+            , canaryStmt (.storageDead 7)
+            , canaryStmt (.storageDead 5)
+            , canaryStmt (.storageLive 9)
+            , canaryStmt (.assign (canaryLocalPlace 9)
+                (.binaryOp .shr (.copy (canaryLocalPlace 8)) (canaryConstI32 1)))
+            , canaryStmt (.storageLive 2)
+            , canaryStmt (.assign (canaryLocalPlace 2)
+                (.binaryOp .bitXor (.move (canaryLocalPlace 8)) (.move (canaryLocalPlace 9))))
+            , canaryStmt (.storageDead 9)
+            , canaryStmt (.storageDead 8)
+            , canaryStmt (.storageLive 3)
+            , canaryStmt (.assign (canaryLocalPlace 3)
+                (.binaryOp .bitAnd (.move (canaryLocalPlace 2)) (canaryConstU8 1)))
+            , canaryStmt (.storageDead 2)
+            , canaryStmt (.assign (canaryLocalPlace 0)
+                (.binaryOp .eq (.move (canaryLocalPlace 3)) (canaryConstU8 0)))
+            , canaryStmt (.storageDead 3) ]
+          terminator := canaryTerm .return_
+          isCleanup := false } ]
+    fnAbi :=
+      { args := [{ layout := canaryU8Layout, mode := .direct }]
+        ret := { layout := canaryBoolLayout, mode := .direct }
+        conv := .rust
+        canUnwind := false }
+    layouts :=
+      { pointerBits := 64, isLittleEndian := true
+        entries := [canaryU8Layout, canaryBoolLayout, canaryI32Layout] }
+    allocations := [] }
+
+private def canaryParity33Cfg : SymConfig := { body := canaryParity33Body, callees := [] }
+private def canaryParity33BlockCtx : SymBlockCtx canaryParity33Body :=
+  SymBlockCtx.ofBody canaryParity33Body
+
+private abbrev canaryB0 : SymScalar := .var 0 1
+private abbrev canaryC4 : SymScalar := .const ⟨4, 4⟩
+private abbrev canaryC2 : SymScalar := .const ⟨2, 4⟩
+private abbrev canaryC1 : SymScalar := .const ⟨1, 4⟩
+private abbrev canaryU1 : SymScalar := .const ⟨1, 1⟩
+private abbrev canaryU0 : SymScalar := .const ⟨0, 1⟩
+
+/-! Symbolic values of `canaryParity33Body` on the input scalar `b`. -/
+
+private abbrev canaryS4 (b : SymScalar) : SymScalar := .binOp .shr false b canaryC4
+private abbrev canaryX1 (b : SymScalar) : SymScalar := .binOp .bitXor false b (canaryS4 b)
+private abbrev canaryS2 (b : SymScalar) : SymScalar := .binOp .shr false (canaryX1 b) canaryC2
+private abbrev canaryX2 (b : SymScalar) : SymScalar :=
+  .binOp .bitXor false (canaryX1 b) (canaryS2 b)
+private abbrev canaryS1 (b : SymScalar) : SymScalar := .binOp .shr false (canaryX2 b) canaryC1
+private abbrev canaryX3 (b : SymScalar) : SymScalar :=
+  .binOp .bitXor false (canaryX2 b) (canaryS1 b)
+private abbrev canaryLsb (b : SymScalar) : SymScalar := .binOp .bitAnd false (canaryX3 b) canaryU1
+private abbrev canaryOut (b : SymScalar) : SymScalar := .binOp .eq false (canaryLsb b) canaryU0
+
+private def canaryParity33Fin (b : SymScalar) : SymProg :=
+  { frame :=
+      { blockIdx := 1, stmtIdx := 17
+        locals :=
+          [ .init (.scalar (canaryOut b)), .init (.scalar b)
+          , .dead, .dead, .dead, .dead, .dead, .dead, .dead, .dead ] }
+    stack := []
+    active := none }
+
+private abbrev canaryParity33Conds (b : SymScalar) : List SymCond :=
+  [ .widthNonzero b, .widthNonzero canaryC4
+  , .widthsMatch b (canaryS4 b)
+  , .widthNonzero (canaryX1 b), .widthNonzero canaryC2
+  , .widthsMatch (canaryX1 b) (canaryS2 b)
+  , .widthNonzero (canaryX2 b), .widthNonzero canaryC1
+  , .widthsMatch (canaryX2 b) (canaryS1 b)
+  , .widthsMatch (canaryX3 b) canaryU1
+  , .widthsMatch (canaryLsb b) canaryU0 ]
+
+set_option maxHeartbeats 5000 in
+/-- Regression canary: a 33-step symbolic run through `symProgRunSteps` checks
+with a single `rfl` well below `maxHeartbeats = 5000`. -/
+theorem symProgRunSteps_parity33_oneShot_canary :
+    symProgRunSteps canaryParity33Cfg 33
+        (symProgEntry canaryParity33Cfg [.scalar canaryB0]) =
+      .ret (.scalar (canaryOut canaryB0)) (canaryParity33Fin canaryB0)
+        (canaryParity33Conds canaryB0) := rfl
+
+set_option maxHeartbeats 5000 in
+/-- Regression canary: the same 33-step symbolic run through
+`symProgRunStepsWith` (dense `Chunk8BlockTree` lookup) also checks with a
+single `rfl` well below `maxHeartbeats = 5000`. -/
+theorem symProgRunStepsWith_parity33_oneShot_canary :
+    symProgRunStepsWith canaryParity33Cfg canaryParity33BlockCtx.tree.lookup? 33
+        (symProgEntry canaryParity33Cfg [.scalar canaryB0]) =
+      .ret (.scalar (canaryOut canaryB0)) (canaryParity33Fin canaryB0)
+        (canaryParity33Conds canaryB0) := rfl
+
+set_option maxHeartbeats 8000 in
+/-- Regression canary for state forcing: the 33-step run checks with a single
+`rfl` for an arbitrary symbolic input `b`. The free variable `b` keeps `whnf`
+from caching the states it reduces, so an unforced run re-reduces every earlier
+step at each read of a local (an unforced 12-step prefix already costs more
+than 300000 heartbeats, against about 500 forced). -/
+theorem symProgRunSteps_parity33_forall_canary (b : SymScalar) :
+    symProgRunSteps canaryParity33Cfg 33 (symProgEntry canaryParity33Cfg [.scalar b]) =
+      .ret (.scalar (canaryOut b)) (canaryParity33Fin b) (canaryParity33Conds b) := rfl
+
+set_option maxHeartbeats 8000 in
+/-- Regression canary: `symProgRunStepsWith` also checks the 33-step run for an
+arbitrary symbolic input `b`. `Chunk8BlockTree.lookup?` divides its index, which
+`whnf` evaluates on closed terms only, so `symProgStepWith` must hand it a block
+index that does not mention the state. -/
+theorem symProgRunStepsWith_parity33_forall_canary (b : SymScalar) :
+    symProgRunStepsWith canaryParity33Cfg canaryParity33BlockCtx.tree.lookup? 33
+        (symProgEntry canaryParity33Cfg [.scalar b]) =
+      .ret (.scalar (canaryOut b)) (canaryParity33Fin b) (canaryParity33Conds b) := rfl
+
+private def canaryFnOp (path : DefPath) : Operand :=
+  .constant { ty := { kind := .fnDef path [], layoutIdx := 0 }, val := .zeroSized }
+
+/-- Inline call `dest = canary::parity_even_u8(copy _1) -> next`. -/
+private def canaryParityCall (dest : Nat) (next : Nat) : Terminator :=
+  canaryTerm (.call (canaryFnOp "canary::parity_even_u8")
+    [.copy (canaryLocalPlace 1)] (canaryLocalPlace dest) (some next) .continue_)
+
+private def canaryCallsLayouts : LayoutTable :=
+  { pointerBits := 64, isLittleEndian := true
+    entries := [canaryU8Layout, canaryBoolLayout, canaryI32Layout] }
+
+private def canaryCallsFnAbi : FnAbi :=
+  { args := [{ layout := canaryU8Layout, mode := .direct }]
+    ret := { layout := canaryBoolLayout, mode := .direct }
+    conv := .rust
+    canUnwind := false }
+
+/-- Caller that evaluates `canary::parity_even_u8(b)` three times through
+inline calls (107 steps: each call pushes a `SymSaved` frame, runs the 33-step
+callee, and returns into the caller). -/
+private def canaryParityCallsBody : CapturedMir :=
+  { defPath := "canary::parity_even_u8_calls"
+    phase := .runtimePostCleanup
+    role := .subject
+    argCount := 1
+    localDecls :=
+      [ canaryDecl canaryBoolTy "_0", canaryDecl canaryU8Ty "b"
+      , canaryDecl canaryBoolTy "_2", canaryDecl canaryBoolTy "_3" ]
+    basicBlocks :=
+      [ { statements := [canaryStmt (.storageLive 2)]
+          terminator := canaryParityCall 2 1
+          isCleanup := false }
+      , { statements := [canaryStmt (.storageLive 3)]
+          terminator := canaryParityCall 3 2
+          isCleanup := false }
+      , { statements := [canaryStmt (.storageDead 3), canaryStmt (.storageDead 2)]
+          terminator := canaryParityCall 0 3
+          isCleanup := false }
+      , { statements := []
+          terminator := canaryTerm .return_
+          isCleanup := false } ]
+    fnAbi := canaryCallsFnAbi
+    layouts := canaryCallsLayouts
+    allocations := [] }
+
+private def canaryParityCallsCfg : SymConfig :=
+  { body := canaryParityCallsBody, callees := [canaryParity33Body] }
+
+private def canaryParityCallsBlockCtx : SymBlockCtx canaryParityCallsBody :=
+  SymBlockCtx.ofBody canaryParityCallsBody
+
+private def canaryParityCallsFinFor (b : SymScalar) : SymProg :=
+  { frame :=
+      { blockIdx := 3, stmtIdx := 0
+        locals :=
+          [.init (.scalar (canaryOut b)), .init (.scalar b), .dead, .dead] }
+    stack := []
+    active := some canaryParityCallsBody }
+
+private def canaryParityCallsFin : SymProg :=
+  canaryParityCallsFinFor canaryB0
+
+set_option maxHeartbeats 10000 in
+/-- Regression canary: a 107-step multi-frame run through three inline calls
+checks with a single `rfl` under the default `maxRecDepth` and
+`maxHeartbeats = 10000`. A runner that prefixes each step's conditions onto the
+result of its recursive call exceeds `maxRecDepth` on this run, and forcing
+saved frames with a continuation-passing `List.foldr` more than triples its
+`whnf` cost. -/
+theorem symProgRunSteps_parityCalls107_oneShot_canary :
+    symProgRunSteps canaryParityCallsCfg 107
+        (symProgEntry canaryParityCallsCfg [.scalar canaryB0]) =
+      .ret (.scalar (canaryOut canaryB0)) canaryParityCallsFin
+        (canaryParity33Conds canaryB0 ++
+          (canaryParity33Conds canaryB0 ++ canaryParity33Conds canaryB0)) := rfl
+
+set_option maxHeartbeats 12000 in
+/-- Regression canary: the 107-step three-call run checks with a single `rfl`
+for an arbitrary symbolic input `b` through both `symProgRunSteps` and
+`symProgRunStepsWith` (dense `Chunk8BlockTree`). -/
+theorem symProgRunSteps_parityCalls107_forall_canary (b : SymScalar) :
+    symProgRunSteps canaryParityCallsCfg 107
+        (symProgEntry canaryParityCallsCfg [.scalar b]) =
+      .ret (.scalar (canaryOut b)) (canaryParityCallsFinFor b)
+        (canaryParity33Conds b ++
+          (canaryParity33Conds b ++ canaryParity33Conds b)) := rfl
+
+set_option maxHeartbeats 12000 in
+/-- Regression canary: `symProgRunStepsWith` also checks the 107-step three-call
+run for an arbitrary symbolic input `b`. -/
+theorem symProgRunStepsWith_parityCalls107_forall_canary (b : SymScalar) :
+    symProgRunStepsWith canaryParityCallsCfg canaryParityCallsBlockCtx.tree.lookup? 107
+        (symProgEntry canaryParityCallsCfg [.scalar b]) =
+      .ret (.scalar (canaryOut b)) (canaryParityCallsFinFor b)
+        (canaryParity33Conds b ++
+          (canaryParity33Conds b ++ canaryParity33Conds b)) := rfl
+
+set_option maxHeartbeats 12000 in
+/-- Regression canary: `symExplore` checks the 107-step three-call run for an
+arbitrary symbolic input `b` without left-nested `List.append` recursion. -/
+theorem symExplore_parityCalls107_forall_canary (b : SymScalar) :
+    symExplore canaryParityCallsCfg 107 []
+        (symProgEntry canaryParityCallsCfg [.scalar b]) =
+      some [(canaryParity33Conds b ++
+          (canaryParity33Conds b ++ canaryParity33Conds b),
+        .scalar (canaryOut b), canaryParityCallsFinFor b)] := rfl
+
+private def canaryRepChunk (n : Nat) (k : SymChunk) : List SymChunk :=
+  @Nat.rec (fun _ => List SymChunk → List SymChunk)
+    (fun acc => acc) (fun _ ih acc => ih (k :: acc)) n []
+
+set_option maxHeartbeats 15000 in
+/-- Regression canary: `symRunChunks` checks the 107-step three-call run split
+into 107 single-step chunks for an arbitrary symbolic input `b`, guarding
+tail-recursive `symRunChunksAccFuel` against chunk-count recursion depth and
+`length ks` blowups. -/
+theorem symRunChunks_parityCalls107_chunks_forall_canary (b : SymScalar) :
+    symRunChunks canaryParityCallsCfg (canaryRepChunk 107 1)
+        (symProgEntry canaryParityCallsCfg [.scalar b]) =
+      .ret (.scalar (canaryOut b)) (canaryParityCallsFinFor b)
+        (canaryParity33Conds b ++
+          (canaryParity33Conds b ++ canaryParity33Conds b)) := rfl
+
+/-- `_2 = Add(copy _1, copy _1); _1 = Add(copy _2, copy _2); goto next`: each
+block squares the number of nodes of the scalar in `_1` as a tree while adding
+two nodes to it as a shared term. -/
+private def canaryDoubleBlock (next : Nat) : BasicBlockData :=
+  { statements :=
+      [ canaryStmt (.assign (canaryLocalPlace 2)
+          (.binaryOp .add (.copy (canaryLocalPlace 1)) (.copy (canaryLocalPlace 1))))
+      , canaryStmt (.assign (canaryLocalPlace 1)
+          (.binaryOp .add (.copy (canaryLocalPlace 2)) (.copy (canaryLocalPlace 2)))) ]
+    terminator := canaryTerm (.goto next)
+    isCleanup := false }
+
+/-- Ten doubling blocks, then a tuple aggregate and an inline call that both
+read the 20-level shared scalar in `_1` (69 steps). -/
+private def canarySharedBody : CapturedMir :=
+  { defPath := "canary::shared_scalars"
+    phase := .runtimePostCleanup
+    role := .subject
+    argCount := 1
+    localDecls :=
+      [ canaryDecl canaryBoolTy "_0", canaryDecl canaryU8Ty "b"
+      , canaryDecl canaryU8Ty "_2", canaryDecl canaryU8Ty "_3" ]
+    basicBlocks :=
+      [ { statements := [canaryStmt (.storageLive 2), canaryStmt (.storageLive 3)]
+          terminator := canaryTerm (.goto 1)
+          isCleanup := false }
+      , canaryDoubleBlock 2, canaryDoubleBlock 3, canaryDoubleBlock 4, canaryDoubleBlock 5
+      , canaryDoubleBlock 6, canaryDoubleBlock 7, canaryDoubleBlock 8, canaryDoubleBlock 9
+      , canaryDoubleBlock 10, canaryDoubleBlock 11
+      , { statements :=
+            [canaryStmt (.assign (canaryLocalPlace 3)
+              (.aggregate .tuple [.copy (canaryLocalPlace 1)]))]
+          terminator := canaryParityCall 0 12
+          isCleanup := false }
+      , { statements := []
+          terminator := canaryTerm .return_
+          isCleanup := false } ]
+    fnAbi := canaryCallsFnAbi
+    layouts := canaryCallsLayouts
+    allocations := [] }
+
+private def canarySharedCfg : SymConfig :=
+  { body := canarySharedBody, callees := [canaryParity33Body] }
+
+/-- `b` doubled `n` times: `canaryDouble b (n + 1) = d + d` for
+`d = canaryDouble b n`, sharing `d`. -/
+private def canaryDouble (b : SymScalar) (n : Nat) : SymScalar :=
+  @Nat.rec (fun _ => SymScalar) b (fun _ d => .binOp .add false d d) n
+
+/-- Side conditions of `n` successive doublings of `d`. -/
+private def canaryDoubleConds (n : Nat) (d : SymScalar) : List SymCond :=
+  @Nat.rec (fun _ => SymScalar → List SymCond) (fun _ => [])
+    (fun _ ih d => .widthsMatch d d :: ih (.binOp .add false d d)) n d
+
+private def canarySharedFinFor (b : SymScalar) : SymProg :=
+  { frame :=
+      { blockIdx := 12, stmtIdx := 0
+        locals :=
+          [ .init (.scalar (canaryOut (canaryDouble b 20)))
+          , .init (.scalar (canaryDouble b 20))
+          , .init (.scalar (canaryDouble b 19))
+          , .init (.aggregate 0 [canaryDouble b 20]) ] }
+    stack := []
+    active := some canarySharedBody }
+
+private def canarySharedFin : SymProg :=
+  canarySharedFinFor canaryB0
+
+set_option maxHeartbeats 8000 in
+/-- Regression canary: a 69-step run whose scalars share subterms twenty levels
+deep checks with a single `rfl` under `maxHeartbeats = 8000`. The aggregate
+and the inline call read locals holding those scalars through `symOperands` and
+`symInitLocalsAux`; when either is a `List.foldr` applied to the locals or the
+arguments, `whnf` copies the scalars as trees (`2 ^ 20` nodes) at each
+unfolding, and the aggregate step alone costs about 50000 heartbeats. -/
+theorem symProgRunSteps_sharedScalars69_oneShot_canary :
+    symProgRunSteps canarySharedCfg 69 (symProgEntry canarySharedCfg [.scalar canaryB0]) =
+      .ret (.scalar (canaryOut (canaryDouble canaryB0 20))) canarySharedFin
+        (canaryDoubleConds 20 canaryB0 ++ canaryParity33Conds (canaryDouble canaryB0 20)) := rfl
+
+set_option maxHeartbeats 12000 in
+/-- Regression canary: the 69-step 20-level shared-scalar run also checks with a
+single `rfl` for an arbitrary symbolic input `b`. -/
+theorem symProgRunSteps_sharedScalars69_forall_canary (b : SymScalar) :
+    symProgRunSteps canarySharedCfg 69 (symProgEntry canarySharedCfg [.scalar b]) =
+      .ret (.scalar (canaryOut (canaryDouble b 20))) (canarySharedFinFor b)
+        (canaryDoubleConds 20 b ++ canaryParity33Conds (canaryDouble b 20)) := rfl
+
+/-- Ten doubling blocks feeding a 6-way `SwitchInt` followed by arithmetic and
+return: guards `symExplore`, `symExploreChunks`, `symExploreAltsAcc`, and
+`symSwitchAltsAux` against kernel `whnf` timeouts when a 20-level shared scalar
+DAG flows through a multi-way branch (an unforced `pc ++ cs` chain exceeds
+200000 kernel heartbeats on this body). -/
+private def canarySharedSwitchBody : CapturedMir :=
+  { defPath := "canary::shared_switch"
+    phase := .runtimePostCleanup
+    role := .subject
+    argCount := 1
+    localDecls :=
+      [ canaryDecl canaryU8Ty "_0", canaryDecl canaryU8Ty "b"
+      , canaryDecl canaryU8Ty "_2" ]
+    basicBlocks :=
+      [ { statements := [canaryStmt (.storageLive 2)]
+          terminator := canaryTerm (.goto 1)
+          isCleanup := false }
+      , canaryDoubleBlock 2, canaryDoubleBlock 3, canaryDoubleBlock 4, canaryDoubleBlock 5
+      , canaryDoubleBlock 6, canaryDoubleBlock 7, canaryDoubleBlock 8, canaryDoubleBlock 9
+      , canaryDoubleBlock 10, canaryDoubleBlock 11
+      , { statements := []
+          terminator := canaryTerm (.switchInt (.copy (canaryLocalPlace 1))
+            { branches := [(0, 12), (1, 12), (2, 12), (3, 12), (4, 12), (5, 12)]
+              otherwise := 12 })
+          isCleanup := false }
+      , { statements :=
+            [ canaryStmt (.assign (canaryLocalPlace 2)
+                (.binaryOp .add (.copy (canaryLocalPlace 1)) (canaryConstU8 1)))
+            , canaryStmt (.assign (canaryLocalPlace 2)
+                (.binaryOp .add (.copy (canaryLocalPlace 1)) (canaryConstU8 1)))
+            , canaryStmt (.assign (canaryLocalPlace 2)
+                (.binaryOp .add (.copy (canaryLocalPlace 1)) (canaryConstU8 1)))
+            , canaryStmt (.assign (canaryLocalPlace 2)
+                (.binaryOp .add (.copy (canaryLocalPlace 1)) (canaryConstU8 1)))
+            , canaryStmt (.assign (canaryLocalPlace 0) (.use (.copy (canaryLocalPlace 2)))) ]
+          terminator := canaryTerm .return_
+          isCleanup := false } ]
+    fnAbi :=
+      { args := [{ layout := canaryU8Layout, mode := .direct }]
+        ret := { layout := canaryU8Layout, mode := .direct }
+        conv := .rust
+        canUnwind := false }
+    layouts := canaryCallsLayouts
+    allocations := [] }
+
+private def canarySharedSwitchCfg : SymConfig :=
+  { body := canarySharedSwitchBody, callees := [] }
+
+set_option maxHeartbeats 12000 in
+/-- Regression canary: `symExplore` explores all 7 paths of the 20-level shared
+scalar 6-way `SwitchInt` body for an arbitrary symbolic input `b` in one `rfl`
+under `maxHeartbeats = 12000` (eliminating the `>200000`-heartbeat kernel
+timeout from unforced `pc ++ cs` and unforced branch targets). -/
+theorem symExplore_sharedSwitch_forall_canary (b : SymScalar) :
+    (symExplore canarySharedSwitchCfg 45 []
+        (symProgEntry canarySharedSwitchCfg [.scalar b])).map
+      (fun ls => ls.map (fun l => l.1.length)) =
+      some [25, 25, 25, 25, 25, 25, 25] := rfl
+
+set_option maxHeartbeats 12000 in
+/-- Regression canary: `symExploreChunks` explores all 7 paths of the 20-level
+shared-scalar 6-way `SwitchInt` body for an arbitrary symbolic input `b` in one
+`rfl` under `maxHeartbeats = 12000`. -/
+theorem symExploreChunks_sharedSwitch_forall_canary (b : SymScalar) :
+    (symExploreChunks canarySharedSwitchCfg [35, 15] []
+        (symProgEntry canarySharedSwitchCfg [.scalar b])).map
+      (fun ls => ls.map (fun l => l.1.length)) =
+      some [25, 25, 25, 25, 25, 25, 25] := rfl
+
+/-! ### Wide frames, long blocks, and wide switches
+
+The canaries below guard the recursion depth of `whnf` against the size of a
+frame, a block, or a `SwitchInt`: each needs more than the default
+`maxRecDepth` when the engine computes a `List.length` (the trusted `set?`
+bounds check, the end-of-block test, or a `@Nat.rec` on the length of a list),
+recurses on a list in non-tail position, or left-nests `List.append`. -/
+
+/-- `n` copies of `x` in front of `acc` (built by a tail-recursive loop). -/
+private def canaryRepeat {β : Type} (n : Nat) (x : β) (acc : List β) : List β :=
+  @Nat.rec (fun _ => List β → List β) (fun acc => acc) (fun _ ih acc => ih (x :: acc)) n acc
+
+/-- `[0, 1, ..., n - 1]` (built by a tail-recursive loop). -/
+private def canaryRange (n : Nat) : List Nat :=
+  @Nat.rec (fun _ => List Nat → List Nat) (fun acc => acc) (fun k ih acc => ih (k :: acc)) n []
+
+/-- `[(0, t), (1, t), ..., (n - 1, t)]` (built by a tail-recursive loop). -/
+private def canarySwitchBranches (n t : Nat) : List (Nat × BasicBlockIdx) :=
+  @Nat.rec (fun _ => List (Nat × BasicBlockIdx) → List (Nat × BasicBlockIdx)) (fun acc => acc)
+    (fun k ih acc => ih ((k, t) :: acc)) n []
+
+private def canaryU8Body (name : String) (nTemps : Nat) (bbs : List BasicBlockData) :
+    CapturedMir :=
+  { defPath := name
+    phase := .runtimePostCleanup
+    role := .subject
+    argCount := 1
+    localDecls :=
+      canaryDecl canaryU8Ty "_0" :: canaryDecl canaryU8Ty "b" ::
+        canaryRepeat nTemps (canaryDecl canaryU8Ty "t") []
+    basicBlocks := bbs
+    fnAbi :=
+      { args := [{ layout := canaryU8Layout, mode := .direct }]
+        ret := { layout := canaryU8Layout, mode := .direct }
+        conv := .rust
+        canUnwind := false }
+    layouts := canaryCallsLayouts
+    allocations := [] }
+
+/-- 300 locals; `_299` is written and read in the only block. -/
+private def canaryWideFrameBody : CapturedMir :=
+  canaryU8Body "canary::wide_frame" 298
+    [ { statements :=
+          [ canaryStmt (.storageLive 299)
+          , canaryStmt (.assign (canaryLocalPlace 299) (.use (.copy (canaryLocalPlace 1))))
+          , canaryStmt (.assign (canaryLocalPlace 0) (.use (.copy (canaryLocalPlace 299))))
+          , canaryStmt (.storageDead 299) ]
+        terminator := canaryTerm .return_
+        isCleanup := false } ]
+
+private def canaryWideFrameCfg : SymConfig := { body := canaryWideFrameBody, callees := [] }
+
+private def canaryWideFrameFin (b : SymScalar) : SymProg :=
+  { frame :=
+      { blockIdx := 0, stmtIdx := 4
+        locals := .init (.scalar b) :: .init (.scalar b) :: canaryRepeat 298 .dead [] }
+    stack := []
+    active := none }
+
+set_option maxHeartbeats 10000 in
+/-- Regression canary: a run over a frame with 300 locals checks with a single
+`rfl` for an arbitrary symbolic input `b`. Entering the frame
+(`symInitLocalsAux`), updating `_299` (`symSet?` rather than the trusted
+`set?`, whose bounds check computes `List.length`), and forcing the frame
+(`forceSymProg`) each need a recursion depth independent of the number of
+locals; with `List.length` the default `maxRecDepth` caps frames at about 150
+locals. -/
+theorem symProgRunSteps_wideFrame300_forall_canary (b : SymScalar) :
+    symProgRunSteps canaryWideFrameCfg 5 (symProgEntry canaryWideFrameCfg [.scalar b]) =
+      .ret (.scalar b) (canaryWideFrameFin b) [] := rfl
+
+/-- One block of 300 `nop`s followed by `_0 = copy _1` and a return. -/
+private def canaryLongBlockBody : CapturedMir :=
+  canaryU8Body "canary::long_block" 0
+    [ { statements :=
+          canaryRepeat 300 (canaryStmt .nop)
+            [canaryStmt (.assign (canaryLocalPlace 0) (.use (.copy (canaryLocalPlace 1))))]
+        terminator := canaryTerm .return_
+        isCleanup := false } ]
+
+private def canaryLongBlockCfg : SymConfig := { body := canaryLongBlockBody, callees := [] }
+
+/-- The state before the last statement (index `300`) of the long block. -/
+private def canaryLongBlockAt (b : SymScalar) (i : Nat) (l0 : SymSlot) : SymProg :=
+  { frame := { blockIdx := 0, stmtIdx := i, locals := [l0, .init (.scalar b)] }
+    stack := []
+    active := none }
+
+set_option maxHeartbeats 5000 in
+/-- Regression canary: the last statement and the return of a block of 301
+statements check with a single `rfl` for an arbitrary symbolic input `b`. The
+end-of-block test compares the statement index with `forceLength
+bb.statements`; with `List.length` the default `maxRecDepth` caps blocks at
+about 150 statements. -/
+theorem symProgRunSteps_longBlock301_forall_canary (b : SymScalar) :
+    symProgRunSteps canaryLongBlockCfg 2 (canaryLongBlockAt b 300 .uninit) =
+      .ret (.scalar b) (canaryLongBlockAt b 301 (.init (.scalar b))) [] := rfl
+
+/-- `StorageLive(_2); _2 = Add(copy _1, copy _1)`, then a 300-way `SwitchInt`
+on `_2` (every edge and `otherwise` to `bb1`). -/
+private def canaryWideSwitchBody : CapturedMir :=
+  canaryU8Body "canary::wide_switch" 1
+    [ { statements :=
+          [ canaryStmt (.storageLive 2)
+          , canaryStmt (.assign (canaryLocalPlace 2)
+              (.binaryOp .add (.copy (canaryLocalPlace 1)) (.copy (canaryLocalPlace 1)))) ]
+        terminator := canaryTerm (.switchInt (.copy (canaryLocalPlace 2))
+          { branches := canarySwitchBranches 300 1, otherwise := 1 })
+        isCleanup := false }
+    , { statements :=
+          [canaryStmt (.assign (canaryLocalPlace 0) (.use (.copy (canaryLocalPlace 1))))]
+        terminator := canaryTerm .return_
+        isCleanup := false } ]
+
+private def canaryWideSwitchCfg : SymConfig := { body := canaryWideSwitchBody, callees := [] }
+
+/-- The `otherwise` edge condition of a fork, if any. -/
+private def canaryLastEdge : SymStepRes → Option SymCond
+  | .branch alts _ => alts.getLast?.map Prod.fst
+  | _ => none
+
+set_option maxHeartbeats 5000 in
+/-- Regression canary: the `otherwise` edge of a 300-way `SwitchInt` excludes
+exactly the values `[0, ..., 299]` by a single `rfl`, for an arbitrary
+symbolic input `b`. `symSwitchAltsAux` keeps the excluded values in a
+difference list; a left-nested `[] ++ [0] ++ ... ++ [299]` exceeds the default
+`maxRecDepth` here. -/
+theorem symProgRunSteps_wideSwitch300_forall_canary (b : SymScalar) :
+    canaryLastEdge (symProgRunSteps canaryWideSwitchCfg 3
+        (symProgEntry canaryWideSwitchCfg [.scalar b])) =
+      some (.switchBranchOtherwise (.binOp .add false b b) (canaryRange 300)) := rfl
+
+set_option maxHeartbeats 6000 in
+/-- Regression canary: `symExplore` and `symExploreChunks` explore all 301 paths
+of the 300-way `SwitchInt` by a single `rfl`. `symExploreAltsLoop` combines the
+alternatives in tail position; combining them by recursion on the rest of the
+alternatives exceeds the default `maxRecDepth` here. -/
+theorem symExplore_wideSwitch300_oneShot_canary :
+    (symExplore canaryWideSwitchCfg 5 [] (symProgEntry canaryWideSwitchCfg [.scalar canaryB0])).map
+        (fun ls => Nat.beq (forceLength ls) 301) = some true ∧
+      (symExploreChunks canaryWideSwitchCfg [3, 2] []
+        (symProgEntry canaryWideSwitchCfg [.scalar canaryB0])).map
+        (fun ls => Nat.beq (forceLength ls) 301) = some true :=
+  ⟨rfl, rfl⟩
+
+set_option maxHeartbeats 50000 in
+/-- Regression canary: `symExplore` and `symExploreChunks` explore all 301 paths
+of the 300-way `SwitchInt` for an arbitrary free symbolic input `b`, comparing
+`forceLength` directly against `301` by a single `rfl` (without closed `canaryB0`
+or `Nat.beq` workarounds). Guards inline-discriminant `forceLengthFuel` and
+`Nat.add m 1` head forcing against `maxRecDepth` and `Nat.succ`-tower blowups. -/
+theorem symExplore_wideSwitch300_forall_canary (b : SymScalar) :
+    (symExplore canaryWideSwitchCfg 5 [] (symProgEntry canaryWideSwitchCfg [.scalar b])).map
+        forceLength = some 301 ∧
+      (symExploreChunks canaryWideSwitchCfg [3, 2] []
+        (symProgEntry canaryWideSwitchCfg [.scalar b])).map
+        forceLength = some 301 :=
+  ⟨rfl, rfl⟩
+
+/-- 600 locals (past default `maxRecDepth = 512`); `_599` is written with a
+binary op, read, and killed in the only block. -/
+private def canaryWideFrame600Body : CapturedMir :=
+  canaryU8Body "canary::wide_frame_600" 598
+    [ { statements :=
+          [ canaryStmt (.storageLive 599)
+          , canaryStmt (.assign (canaryLocalPlace 599)
+              (.binaryOp .add (.copy (canaryLocalPlace 1)) (.copy (canaryLocalPlace 1))))
+          , canaryStmt (.assign (canaryLocalPlace 0) (.use (.copy (canaryLocalPlace 599))))
+          , canaryStmt (.storageDead 599) ]
+        terminator := canaryTerm .return_
+        isCleanup := false } ]
+
+private def canaryWideFrame600Cfg : SymConfig :=
+  { body := canaryWideFrame600Body, callees := [] }
+
+private def canaryWideFrame600Fin (b : SymScalar) : SymProg :=
+  { frame :=
+      { blockIdx := 0, stmtIdx := 4
+        locals := .init (.scalar (.binOp .add false b b)) :: .init (.scalar b) ::
+          canaryRepeat 598 .dead [] }
+    stack := []
+    active := none }
+
+set_option maxHeartbeats 25000 in
+/-- Regression canary: a 600-local frame (past default `maxRecDepth = 512`)
+checks by a single `rfl` for an arbitrary symbolic input `b`, guarding
+`symGet?`, single-pass `symSet?`, `symOperandTy`, and `symOperandIsSigned`
+against `List.getElem?` / `List.set` recursion-depth caps. -/
+theorem symProgRunSteps_wideFrame600_forall_canary (b : SymScalar) :
+    symProgRunSteps canaryWideFrame600Cfg 5
+        (symProgEntry canaryWideFrame600Cfg [.scalar b]) =
+      .ret (.scalar (.binOp .add false b b)) (canaryWideFrame600Fin b)
+        [.widthsMatch b b] := rfl
+
+/-- One block of 600 `nop`s followed by `_0 = copy _1` and a return (601
+statements, past default `maxRecDepth = 512`). -/
+private def canaryLongBlock601Body : CapturedMir :=
+  canaryU8Body "canary::long_block_601" 0
+    [ { statements :=
+          canaryRepeat 600 (canaryStmt .nop)
+            [canaryStmt (.assign (canaryLocalPlace 0) (.use (.copy (canaryLocalPlace 1))))]
+        terminator := canaryTerm .return_
+        isCleanup := false } ]
+
+private def canaryLongBlock601Cfg : SymConfig :=
+  { body := canaryLongBlock601Body, callees := [] }
+
+set_option maxHeartbeats 5000 in
+/-- Regression canary: the last statement (index `600`) and return (`601`) of a
+601-statement block check by a single `rfl` for an arbitrary free symbolic input
+`b` under `maxHeartbeats = 5000`. Guards `symGet?`, inline-discriminant
+`forceLength`, and `forceNatHead p.frame.stmtIdx` in `symProgStepWith` (without
+detaching `stmtIdx` from `p`, `p.frame.stmtIdx == forceLength bb.statements`
+mentions free `b`, disabling `reduce_nat` and hitting `maxRecDepth` inside
+unary `Nat.beq`). -/
+theorem symProgRunSteps_longBlock601_forall_canary (b : SymScalar) :
+    symProgRunSteps canaryLongBlock601Cfg 2 (canaryLongBlockAt b 600 .uninit) =
+      .ret (.scalar b) (canaryLongBlockAt b 601 (.init (.scalar b))) [] := rfl
+
+/-- 600 basic blocks (past default `maxRecDepth = 512`): `bb0` jumps directly
+to `bb599` which assigns `_0 = copy _1` and returns. -/
+private def canaryManyBlocks600Body : CapturedMir :=
+  canaryU8Body "canary::many_blocks_600" 0
+    ({ statements := [], terminator := canaryTerm (.goto 599), isCleanup := false } ::
+      canaryRepeat 598
+        { statements := [], terminator := canaryTerm .unreachable, isCleanup := false }
+        [{ statements :=
+             [canaryStmt (.assign (canaryLocalPlace 0) (.use (.copy (canaryLocalPlace 1))))]
+           terminator := canaryTerm .return_
+           isCleanup := false }])
+
+private def canaryManyBlocks600Cfg : SymConfig :=
+  { body := canaryManyBlocks600Body, callees := [] }
+
+private def canaryManyBlocks600Fin (b : SymScalar) : SymProg :=
+  { frame := { blockIdx := 599, stmtIdx := 1, locals := [.init (.scalar b), .init (.scalar b)] }
+    stack := []
+    active := none }
+
+set_option maxHeartbeats 5000 in
+/-- Regression canary: jumping to block `599` in a 600-block function (past
+default `maxRecDepth = 512`) checks by a single `rfl` for an arbitrary symbolic
+input `b` under `maxHeartbeats = 5000`, guarding `symGet?` on `basicBlocks`. -/
+theorem symProgRunSteps_manyBlocks600_forall_canary (b : SymScalar) :
+    symProgRunSteps canaryManyBlocks600Cfg 3
+        (symProgEntry canaryManyBlocks600Cfg [.scalar b]) =
+      .ret (.scalar b) (canaryManyBlocks600Fin b) [] := rfl
+
+/-- Layouts `[u8, bool, i32, (u8,)]`: index `3` gives `(u8,)` (laid out like
+`u8`) a resolved layout, so resolving the projection does not search the local
+declarations (`resolveTyWithLocalDecls` does that for layout index `0`). -/
+private def canaryTupLayouts : LayoutTable :=
+  { pointerBits := 64, isLittleEndian := true
+    entries := [canaryU8Layout, canaryBoolLayout, canaryI32Layout, canaryU8Layout] }
+
+/-- `(u8,)` and its field type, both with resolved layout index `3`. -/
+private def canaryTupU8Ty : Ty := { kind := .tuple [.uint .u8], layoutIdx := 3 }
+private def canaryTupFieldTy : Ty := { kind := .uint .u8, layoutIdx := 3 }
+
+/-- 600 locals; `_599 : (u8,)` is built from `b`, read through the field
+projection `_599.0` into `_598`, and `_598` is passed twice to
+`core::intrinsics::unchecked_add` with no type arguments, so the call resolves
+its signedness from the type of `_598`; both are dead again before the return,
+so the final frame has an all-dead tail. -/
+private def canaryWideProjCallBody : CapturedMir :=
+  { defPath := "canary::wide_proj_call"
+    phase := .runtimePostCleanup
+    role := .subject
+    argCount := 1
+    localDecls :=
+      canaryDecl canaryU8Ty "_0" :: canaryDecl canaryU8Ty "b" ::
+        canaryRepeat 597 (canaryDecl canaryU8Ty "t") [canaryDecl canaryTupU8Ty "tup"]
+    basicBlocks :=
+      [ { statements :=
+            [ canaryStmt (.storageLive 599)
+            , canaryStmt (.assign (canaryLocalPlace 599)
+                (.aggregate .tuple [.copy (canaryLocalPlace 1)]))
+            , canaryStmt (.storageLive 598)
+            , canaryStmt (.assign (canaryLocalPlace 598)
+                (.use (.copy { local_ := 599, projection := [.field 0 canaryTupFieldTy] }))) ]
+          terminator := canaryTerm (.call (canaryFnOp "core::intrinsics::unchecked_add")
+            [.copy (canaryLocalPlace 598), .copy (canaryLocalPlace 598)]
+            (canaryLocalPlace 0) (some 1) .continue_)
+          isCleanup := false }
+      , { statements := [canaryStmt (.storageDead 598), canaryStmt (.storageDead 599)]
+          terminator := canaryTerm .return_
+          isCleanup := false } ]
+    fnAbi := canaryCallsFnAbi
+    layouts := canaryTupLayouts
+    allocations := [] }
+
+private def canaryWideProjCallCfg : SymConfig :=
+  { body := canaryWideProjCallBody, callees := [] }
+
+private def canaryWideProjCallFin (b : SymScalar) : SymProg :=
+  { frame :=
+      { blockIdx := 1, stmtIdx := 2
+        locals :=
+          .init (.scalar (.uncheckedOp .add false false b b)) :: .init (.scalar b) ::
+            canaryRepeat 598 .dead [] }
+    stack := []
+    active := none }
+
+set_option maxHeartbeats 40000 in
+/-- Regression canary: a field projection of `_599` and an intrinsic call that
+resolves its signedness from the type of `_598`, in a 600-local frame, check
+by a single `rfl` for an arbitrary symbolic input `b`. The trusted
+`placeTouchesUnion` and `resolveIntrinsicIsSigned` index the local
+declarations with `get?` (through `operandTy` for the latter), whose `whnf`
+nests once per index; the engine calls `symPlaceTouchesUnion` and
+`symResolveIntrinsicIsSigned` instead. -/
+theorem symProgRunSteps_wideProjCall600_forall_canary (b : SymScalar) :
+    symProgRunSteps canaryWideProjCallCfg 8
+        (symProgEntry canaryWideProjCallCfg [.scalar b]) =
+      .ret (.scalar (.uncheckedOp .add false false b b)) (canaryWideProjCallFin b)
+        [.noOverflowAdd false b b] := rfl
+
+/-- Two 600-branch concrete-discriminant `SwitchInt` terminators (past default
+`maxRecDepth = 512`): `bb0` misses all 600 explicit branches and takes
+`otherwise := 1`; `bb1` matches the 600th branch `(599, 2)` and returns `_1`. -/
+private def canaryWideConstSwitch600Body : CapturedMir :=
+  canaryU8Body "canary::wide_const_switch_600" 0
+    [ { statements := []
+        terminator := canaryTerm (.switchInt (canaryConstI32 600)
+          { branches := canarySwitchBranches 600 2, otherwise := 1 })
+        isCleanup := false }
+    , { statements := []
+        terminator := canaryTerm (.switchInt (canaryConstI32 599)
+          { branches := canarySwitchBranches 600 2, otherwise := 99 })
+        isCleanup := false }
+    , { statements :=
+          [canaryStmt (.assign (canaryLocalPlace 0) (.use (.copy (canaryLocalPlace 1))))]
+        terminator := canaryTerm .return_
+        isCleanup := false } ]
+
+private def canaryWideConstSwitch600Cfg : SymConfig :=
+  { body := canaryWideConstSwitch600Body, callees := [] }
+
+private def canaryWideConstSwitch600Fin (b : SymScalar) : SymProg :=
+  { frame := { blockIdx := 2, stmtIdx := 1, locals := [.init (.scalar b), .init (.scalar b)] }
+    stack := []
+    active := none }
+
+set_option maxHeartbeats 10000 in
+/-- Regression canary: concrete-discriminant 600-branch `SwitchInt` lookup
+(both hitting `otherwise` after 600 misses and matching index `599`) checks by
+a single `rfl` for an arbitrary free symbolic input `b`, guarding
+`symLookupSwitchTarget` against trusted `lookupSwitchTarget`'s linear recursion
+depth cap. -/
+theorem symProgRunSteps_wideConstSwitch600_forall_canary (b : SymScalar) :
+    symProgRunSteps canaryWideConstSwitch600Cfg 4
+        (symProgEntry canaryWideConstSwitch600Cfg [.scalar b]) =
+      .ret (.scalar b) (canaryWideConstSwitch600Fin b) [] := rfl
+
+/-- `StorageLive(_2); _2 = Add(copy _1, copy _1)`, then a 600-way `SwitchInt`
+on `_2` (past default `maxRecDepth = 512`; every edge and `otherwise` to
+`bb1`). -/
+private def canaryWideSwitch600Body : CapturedMir :=
+  canaryU8Body "canary::wide_switch_600" 1
+    [ { statements :=
+          [ canaryStmt (.storageLive 2)
+          , canaryStmt (.assign (canaryLocalPlace 2)
+              (.binaryOp .add (.copy (canaryLocalPlace 1)) (.copy (canaryLocalPlace 1)))) ]
+        terminator := canaryTerm (.switchInt (.copy (canaryLocalPlace 2))
+          { branches := canarySwitchBranches 600 1, otherwise := 1 })
+        isCleanup := false }
+    , { statements :=
+          [canaryStmt (.assign (canaryLocalPlace 0) (.use (.copy (canaryLocalPlace 1))))]
+        terminator := canaryTerm .return_
+        isCleanup := false } ]
+
+private def canaryWideSwitch600Cfg : SymConfig :=
+  { body := canaryWideSwitch600Body, callees := [] }
+
+/-- Last element of a list by a tail-recursive `@Nat.rec` loop (`List.getLast?`
+and `getElem?` nest one `whnf` level per element). -/
+private def canaryLastFuel {α : Type} (fuel : Nat) : List α → Option α → Option α :=
+  @Nat.rec (fun _ => List α → Option α → Option α) (fun _ acc => acc)
+    (fun _ ih l acc =>
+      match l with
+      | .nil => acc
+      | x :: xs => ih xs (some x))
+    fuel
+
+/-- Number of alternatives of a fork, and the number and last of the values
+its `otherwise` edge excludes. -/
+private def canaryForkShape : SymStepRes → Option (Nat × Nat × Option Nat)
+  | .branch alts _ =>
+    match canaryLastFuel forceListFuel alts none with
+    | some (.switchBranchOtherwise _ vs, _) =>
+      some (forceLength alts, forceLength vs, canaryLastFuel forceListFuel vs none)
+    | _ => none
+  | _ => none
+
+set_option maxHeartbeats 10000 in
+/-- Regression canary: a 600-way symbolic `SwitchInt` forks into 601
+alternatives whose `otherwise` edge excludes the 600 values `[0, ..., 599]`, by
+a single `rfl` for an arbitrary symbolic input `b`, guarding `symSwitchAltsAux`
+past default `maxRecDepth = 512`. The excluded values are checked through
+their length and last element: an `rfl` against an expected list of more than
+about 500 elements that is not syntactically shared with the computed one
+(`canaryRange 600`) itself exceeds `maxRecDepth` in `isDefEq`, which compares
+two lists one nested call per element. -/
+theorem symProgRunSteps_wideSwitch600_forall_canary (b : SymScalar) :
+    canaryForkShape (symProgRunSteps canaryWideSwitch600Cfg 3
+        (symProgEntry canaryWideSwitch600Cfg [.scalar b])) =
+      some (601, 600, some 599) := rfl
 
 end Anneal.MirSymExec.ChunkedCallV2026
