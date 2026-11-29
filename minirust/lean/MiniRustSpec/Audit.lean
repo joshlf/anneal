@@ -20190,6 +20190,60 @@ example {M : Type} [MiniRustSpec.Gen.Memory M] [MiniRustSpec.Interp.MemoryOps M]
     MiniRustSpec.Interp.Type.decodeM (M := M) MiniRustSpec.UnalignedVolatileMR.mrOptionBoolTy [.Init b none] = .ok none :=
   MiniRustSpec.UnalignedVolatileMR.option_bool_invalid_niche_parity (M := M) b hge
 
+-- `[adv ep2-B3]` body pins for the two-allocation relations (`V06`).
+open MiniRustSpec MiniRustSpec.UnalignedVolatileMR in
+example :
+    V06.RelGlobalAlloc2 = (fun (g0 : Trusted.Rustc.V2026_06_01.MirAst.CapturedAllocation) (base0 : Nat)
+        (g1 : Trusted.Rustc.V2026_06_01.MirAst.CapturedAllocation) (base1 : Nat) (m : Interp.Mach) =>
+      g0.relocations = [] ∧ g1.relocations = [] ∧
+      ∃ a0 a1, m.mem.memory.allocations = [a0, a1] ∧
+        a0.live = true ∧ a0.addr = (base0 : Int) ∧ a0.align.bytes = g0.align.bytes ∧
+          a0.data = V06.globalToMRBytes g0 ∧
+        a1.live = true ∧ a1.addr = (base1 : Int) ∧ a1.align.bytes = g1.align.bytes ∧
+          a1.data = V06.globalToMRBytes g1) := rfl
+
+open MiniRustSpec MiniRustSpec.UnalignedVolatileMR in
+example :
+    V06.RelGlobalAllocTB2 = (fun (g0 : Trusted.Rustc.V2026_06_01.MirAst.CapturedAllocation) (base0 : Nat)
+        (g1 : Trusted.Rustc.V2026_06_01.MirAst.CapturedAllocation) (base1 : Nat) (mtb : Interp.MachTB) =>
+      g0.relocations = [] ∧ g1.relocations = [] ∧
+      ∃ a0 a1, mtb.mem.memory.mem.allocations = [a0, a1] ∧
+        a0.live = true ∧ a0.addr = (base0 : Int) ∧ a0.align.bytes = g0.align.bytes ∧
+          a0.data = V06.globalToMRBytes g0 ∧
+        a0.extra.root =
+          { children := [], permissions := List.replicate a0.data.length (.Unprot .Unique), «protected» := .No } ∧
+        a1.live = true ∧ a1.addr = (base1 : Int) ∧ a1.align.bytes = g1.align.bytes ∧
+          a1.data = V06.globalToMRBytes g1 ∧
+        a1.extra.root =
+          { children := [], permissions := List.replicate a1.data.length (.Unprot .Unique), «protected» := .No }) := rfl
+
+-- `[adv ep2-B3]` body pins for the two-allocation relations (`V08`).
+open MiniRustSpec MiniRustSpec.UnalignedVolatileMR in
+example :
+    V08.RelGlobalAlloc2 = (fun (g0 : Trusted.Rustc.V2026_08_01.MirAst.CapturedAllocation) (base0 : Nat)
+        (g1 : Trusted.Rustc.V2026_08_01.MirAst.CapturedAllocation) (base1 : Nat) (m : Interp.Mach) =>
+      g0.relocations = [] ∧ g1.relocations = [] ∧
+      ∃ a0 a1, m.mem.memory.allocations = [a0, a1] ∧
+        a0.live = true ∧ a0.addr = (base0 : Int) ∧ a0.align.bytes = g0.align.bytes ∧
+          a0.data = V08.globalToMRBytes g0 ∧
+        a1.live = true ∧ a1.addr = (base1 : Int) ∧ a1.align.bytes = g1.align.bytes ∧
+          a1.data = V08.globalToMRBytes g1) := rfl
+
+open MiniRustSpec MiniRustSpec.UnalignedVolatileMR in
+example :
+    V08.RelGlobalAllocTB2 = (fun (g0 : Trusted.Rustc.V2026_08_01.MirAst.CapturedAllocation) (base0 : Nat)
+        (g1 : Trusted.Rustc.V2026_08_01.MirAst.CapturedAllocation) (base1 : Nat) (mtb : Interp.MachTB) =>
+      g0.relocations = [] ∧ g1.relocations = [] ∧
+      ∃ a0 a1, mtb.mem.memory.mem.allocations = [a0, a1] ∧
+        a0.live = true ∧ a0.addr = (base0 : Int) ∧ a0.align.bytes = g0.align.bytes ∧
+          a0.data = V08.globalToMRBytes g0 ∧
+        a0.extra.root =
+          { children := [], permissions := List.replicate a0.data.length (.Unprot .Unique), «protected» := .No } ∧
+        a1.live = true ∧ a1.addr = (base1 : Int) ∧ a1.align.bytes = g1.align.bytes ∧
+          a1.data = V08.globalToMRBytes g1 ∧
+        a1.extra.root =
+          { children := [], permissions := List.replicate a1.data.length (.Unprot .Unique), «protected» := .No }) := rfl
+
 -- Definitional body pins for `UnalignedVolatileMR` relations and MiniRust operations (preventing
 -- silent weakening of `RelGlobalAlloc`, `RelGlobalAllocTB`, `RelPtr`, `mrLoad`, `mrStore`, or
 -- `mrCopyNonoverlapping` to trivial predicates/stubs).

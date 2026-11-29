@@ -1506,7 +1506,9 @@ theorem witness_multi_variant_non_vacuity :
 `readRawPtrEndpointBytes_tb_ub`, `writeRawPtrEndpointBytes_tb_ub`, `volatileCopyDisjointCheck_overlap_ub`,
 `rawPtrIntAddrAccessStep_nonvolatile_exposed_unsupported`, `evalRawPtrLoadCall_int_addr_two_regime`,
 `volatile_set_memory` fill post-state, `unaligned_volatile_{load,store}` at odd offset `1`,
-and `MaybeUninit<u32>` `[0x42, U, U, U]` partial-init roundtrip). -/
+`MaybeUninit<u32>` `[0x42, U, U, U]` partial-init roundtrip, the null three-regime load/store lifts,
+and the aligned-volatile controls at G102+1 (`.unsupported`, weak allocation alignment) and G100+1
+(`.fail .ub`, provably misaligned)). -/
 theorem witness_p0_2_and_p1_non_vacuity :
     evalTerminator wState
       { kind := .call (fnItemOp "core::intrinsics::volatile_store" [.uint .u32])
@@ -3742,10 +3744,10 @@ def stepClass08 : Trusted.Rustc.V2026_08_01.MirSemantics.MirStepNode → StepCla
 
 /-- `V06` and `V08` agree in `evalTerminator` outcome class AND post-state values/bytes across ALL
 15 shared volatile & raw-ptr fixtures:
-1. `volatile_load::<u32>(G100)` (`.step`, loaded `0`),
+1. `volatile_load::<u32>(G100)` (`.step`; outcome-class equality only),
 2. `volatile_store::<u32>(G100, 0x42)` -> `volatile_load` (`.step`, loaded `0x42`),
 3. `unaligned_volatile_store::<u32>(G102+1, 0x11223344)` -> `unaligned_volatile_load` (`.step`, loaded `0x11223344`),
-4. `read_unaligned::<u32>(G100)` (`.step`, loaded `0`),
+4. `read_unaligned::<u32>(G100)` (`.step`; outcome-class equality only),
 5. `write_unaligned::<u32>(G100, 0x99)` -> `read_unaligned` (`.step`, loaded `0x99`),
 6. `volatile_copy_memory::<u8>(G102+2, G102+0, 4)` (`.step`, G102 bytes `[1,2,1,2,3,4,7,8]`),
 7. `volatile_copy_nonoverlapping_memory::<u8>(G102+2, G102+0, 4)` (`.ub` overlap),

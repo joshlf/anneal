@@ -56,8 +56,11 @@ quantified over arbitrary states, globals, offsets, values, and targets (against
 `wBody.localDecls`/`wLayouts` layout table) across all four `(isVolatile, requiresAlign)` regimes
 for `u8` and `u32` (misaligned UB, OOB UB, uninit-read UB, exact value equality + `s'` global
 preservation on initialized loads, and `RelGlobalAlloc`/`RelGlobalAllocTB` preservation on both
-loads and stores). Every concrete 3-way witness relates `wState` directly to `Mach`/`MachTB` via
-`RelGlobalAlloc`/`RelGlobalAllocTB`, `RelGlobalAlloc2`/`RelGlobalAllocTB2`, or `RelStackTB3`.
+loads and stores). The lifecycle witnesses (load/store, copy/set, `MaybeUninit`, ptr-byte, Tree
+Borrows) relate `wState` directly to `Mach`/`MachTB` via `RelGlobalAlloc`/`RelGlobalAllocTB`,
+`RelGlobalAlloc2`/`RelGlobalAllocTB2`, or `RelStackTB3`. The classification witnesses
+(`w_uninhabited_enum_and_non_vacuity`, `w_divergences`, and the `DIV-MR-UNDERALIGNED-VOLATILE`
+align-1 model) use standalone MiniRust states that no relation ties to `wState`.
 
 ## Scoped & Classified Divergences (all witnessed below)
 - `DIV-MR-VOLATILE-MMIO`: MiniRust has no volatile/MMIO outside-allocation regime (`BasicMemory::check_ptr`
@@ -75,7 +78,8 @@ loads and stores). Every concrete 3-way witness relates `wState` directly to `Ma
   immutable `static` globals through root-path pointers (`&raw const STATIC`) succeed on BOTH `Mach` and
   reachable `MachTB` states (a `Frozen` root is unreachable from `TreeBorrowsMemory::allocate`), whereas
   `Trusted` faults `.fail .ub`. By contrast, a pointer derived via `&STATIC` is retagged to a `Frozen`
-  child tag in `MachTB`, where writes raise TB UB in agreement with `Trusted` (and Tree Borrows
+  child tag in `MachTB`, where writes raise TB UB in agreement with `Trusted` (this `.Global`
+  Frozen-child case is argued from the spec, not witnessed in this file; Tree Borrows
   `Disabled`/`Frozen`/protector UB is witnessed on related `.Stack` states in
   `w_tb_disabled_frozen_protector_ub`).
 - `DIV-MR-UNDERALIGNED-VOLATILE`: On an aligned volatile access (`requiresAlign = true`, e.g.
@@ -2737,7 +2741,10 @@ theorem sim_rawPtr_store_uint_mr_tb
 global allocation & pointer (`RelGlobalAlloc`, `RelGlobalAllocTB`, `RelPtr`):
 - Loads at `!` fault `.fail .ub` in `Trusted` AND `.error (.ub ...)` in `mrLoad` and `mrLoadTB`.
 - Stores at `!` fault `.fail .ub` in `Trusted` AND `.error (.specPanic ...)` in `mrStore` and
-  `mrStoreTB` (`DIV-MR-UNINHABITED-STORE-PANIC`). -/
+  `mrStoreTB` (`DIV-MR-UNINHABITED-STORE-PANIC`).
+The MiniRust conjuncts do not depend on the state and are stated at MiniRust `!` (`mrNeverTy`)
+only. For another uninhabited Trusted `elemTy` (e.g. `Empty`) the MiniRust side is still the `!`
+law, not an `Empty`-typed MiniRust instance. -/
 theorem uninhabited_load_store_parity
     (isVolatile requiresAlign : Bool) (s : MachineState) (ga : CapturedAllocation) (base off : Nat)
     (target : ResolvedCallTarget) (decls : List LocalDecl) (layouts : LayoutTable)
