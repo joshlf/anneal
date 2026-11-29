@@ -805,37 +805,76 @@ theorem dual_mode_sensitivity_exact (A : S1LmAuthority)
   · rw [lmTableCheckOf_sound A hA false 51 h51]; rfl
   · rw [lmTableCheckOf_sound A hA true 51 h51]; rfl
 
-/-- **Dual-level `three_way_compare` total-order, `char` validity & `rust#164472` repeatability
-contrast** (100% constructive):
-1. universal reflexivity / trichotomy / antisymmetry / `Less`-`Equal`-`Greater` transitivity of
-   Trusted `evalThreeWayCompare` across EVERY integer width and signedness AND over ALL `char`s,
-   universal MiniRust `char` validity (`mr_charTy_decode_iff`), and universal pure repeatability /
-   memory preservation (`mr_threeWayCompare_pure_repeatability`);
-2. in BOTH modes, pure primitive `three_way_compare` invoked twice on identical inputs (case `28`)
-   returns identical `(Less, Less) = (255, 255)`, while the stateful `&mut u32` `Ord`-like callee
-   (case `29`) returns `(Less, Greater) = (255, 1)`, on ALL THREE authorities. -/
+/-- **Dual-level `D2` closure (`three_way_compare` total-order, `char` validity & `rust#164472`
+repeatability contrast, 100% constructive)**:
+1. lifts universal integer and `char` correspondence (`mr_evalThreeWayCompare_int_correspondence`,
+   `mr_evalThreeWayCompare_char_correspondence`), universal reflexivity / trichotomy / antisymmetry
+   / `Less`-`Equal`-`Greater` transitivity across EVERY integer width and signedness AND over ALL
+   `char`s, universal MiniRust `char` validity (`mr_charTy_decode_iff`), and universal pure
+   repeatability / memory preservation (`mr_threeWayCompare_pure_repeatability`);
+2. closes ALL 7 `D2` cells (`24..30`: `u32`, signed `i8` catching unsigned-misinterpretation,
+   `char` ASCII + non-ASCII `'λ'`, pure `three_way_compare` repeatability `(255, 255)` vs stateful
+   `&mut u32` `Ord`-like callee `(255, 1)`, and malformed-arity UB) across ALL THREE authorities
+   in BOTH `basic` and `treeBorrows` modes! -/
 theorem dual_threeWayCompare_total_order_and_repeatability (A : S1LmAuthority)
     (hA : lmTableCheckOf A = true) :
+    type_of% @mr_evalThreeWayCompare_int_correspondence ∧
+    type_of% @mr_evalThreeWayCompare_char_correspondence ∧
     type_of% @mr_threeWayCompare_total_order_laws ∧
     type_of% @mr_threeWayCompare_gt_transitive ∧
     type_of% @mr_threeWayCompare_char_total_order_laws ∧
     type_of% @mr_charTy_decode_iff ∧
     type_of% @mr_threeWayCompare_pure_repeatability ∧
     (∀ tb : Bool,
-      trustedVerdict tb 28 = some (.returns (.pair 255 255)) ∧
-      mrVerdict tb 28 = some (.returns (.pair 255 255)) ∧
-      A.verdict tb 28 = some (.returns (.pair 255 255)) ∧
-      trustedVerdict tb 29 = some (.returns (.pair 255 1)) ∧
-      mrVerdict tb 29 = some (.returns (.pair 255 1)) ∧
-      A.verdict tb 29 = some (.returns (.pair 255 1))) := by
-  refine ⟨@mr_threeWayCompare_total_order_laws, @mr_threeWayCompare_gt_transitive,
+      -- Case `24`: `u32` `3 < 10`, `7 == 7`
+      (trustedVerdict tb 24 = some (.returns (.pair 255 0)) ∧
+       mrVerdict tb 24 = some (.returns (.pair 255 0)) ∧
+       A.verdict tb 24 = some (.returns (.pair 255 0))) ∧
+      -- Case `25`: `u32` `10 > 3`, signed `i8` `-1 < 1`
+      (trustedVerdict tb 25 = some (.returns (.pair 1 255)) ∧
+       mrVerdict tb 25 = some (.returns (.pair 1 255)) ∧
+       A.verdict tb 25 = some (.returns (.pair 1 255))) ∧
+      -- Case `26`: `char` `'A' < 'λ'`, `'λ' > 'A'`
+      (trustedVerdict tb 26 = some (.returns (.pair 255 1)) ∧
+       mrVerdict tb 26 = some (.returns (.pair 255 1)) ∧
+       A.verdict tb 26 = some (.returns (.pair 255 1))) ∧
+      -- Case `27`: `char` `'A' == 'A'`, signed `i8` `1 > -1`
+      (trustedVerdict tb 27 = some (.returns (.pair 0 1)) ∧
+       mrVerdict tb 27 = some (.returns (.pair 0 1)) ∧
+       A.verdict tb 27 = some (.returns (.pair 0 1))) ∧
+      -- Case `28`: `rust#164472` pure `three_way_compare` repeatable `(Less, Less)`
+      (trustedVerdict tb 28 = some (.returns (.pair 255 255)) ∧
+       mrVerdict tb 28 = some (.returns (.pair 255 255)) ∧
+       A.verdict tb 28 = some (.returns (.pair 255 255))) ∧
+      -- Case `29`: `rust#164472` stateful `&mut u32` `Ord`-like callee `(Less, Greater)`
+      (trustedVerdict tb 29 = some (.returns (.pair 255 1)) ∧
+       mrVerdict tb 29 = some (.returns (.pair 255 1)) ∧
+       A.verdict tb 29 = some (.returns (.pair 255 1))) ∧
+      -- Case `30`: malformed-arity `three_way_compare` UB
+      (trustedVerdict tb 30 = some .undefinedBehavior ∧
+       mrVerdict tb 30 = some .undefinedBehavior ∧
+       A.verdict tb 30 = some .undefinedBehavior)) := by
+  refine ⟨@mr_evalThreeWayCompare_int_correspondence, @mr_evalThreeWayCompare_char_correspondence,
+    @mr_threeWayCompare_total_order_laws, @mr_threeWayCompare_gt_transitive,
     @mr_threeWayCompare_char_total_order_laws, @mr_charTy_decode_iff,
     @mr_threeWayCompare_pure_repeatability, fun tb => ?_⟩
-  have h28 : (28 : Nat) < mrS1CaseCount := by decide
-  have h29 : (29 : Nat) < mrS1CaseCount := by decide
-  rw [trustedVerdict_cell tb 28 h28, mrVerdict_cell tb 28 h28, lmTableCheckOf_sound A hA tb 28 h28,
-    trustedVerdict_cell tb 29 h29, mrVerdict_cell tb 29 h29, lmTableCheckOf_sound A hA tb 29 h29]
-  cases tb <;> exact ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
+  have hAt : ∀ idx (v : Option (Corpus.Verdict S1Obs)), idx < mrS1CaseCount →
+      cellOf (trustedTable tb) idx = v → cellOf (mrTable tb) idx = v → cellOf (lmTable tb) idx = v →
+      trustedVerdict tb idx = v ∧ mrVerdict tb idx = v ∧ A.verdict tb idx = v := by
+    intro idx v hi hT hM hL
+    rw [trustedVerdict_cell tb idx hi, mrVerdict_cell tb idx hi, lmTableCheckOf_sound A hA tb idx hi]
+    exact ⟨hT, hM, hL⟩
+  cases tb with
+  | false =>
+    exact ⟨hAt 24 _ (by decide) rfl rfl rfl, hAt 25 _ (by decide) rfl rfl rfl,
+           hAt 26 _ (by decide) rfl rfl rfl, hAt 27 _ (by decide) rfl rfl rfl,
+           hAt 28 _ (by decide) rfl rfl rfl, hAt 29 _ (by decide) rfl rfl rfl,
+           hAt 30 _ (by decide) rfl rfl rfl⟩
+  | true =>
+    exact ⟨hAt 24 _ (by decide) rfl rfl rfl, hAt 25 _ (by decide) rfl rfl rfl,
+           hAt 26 _ (by decide) rfl rfl rfl, hAt 27 _ (by decide) rfl rfl rfl,
+           hAt 28 _ (by decide) rfl rfl rfl, hAt 29 _ (by decide) rfl rfl rfl,
+           hAt 30 _ (by decide) rfl rfl rfl⟩
 
 /-- **Dual-level `D3` closure (`ub_checks`, `const_eval_select`, `size_of_val`, `align_of_val`,
 100% constructive)**:
@@ -1443,10 +1482,12 @@ theorem rootBacked_observer_level (tb : Bool) (idx : Nat) :
 /-- **Episode 1 dual-authority capstone (100% constructive, `[propext, Quot.sound]` only)**:
 packages the constructive `CodecLaws`, all 5 genuine `DualCorrespondenceBundle` witnesses
 (unified + `D1`–`D4`) with non-vacuous `ModeSensitivityWitness` on Case `51`, exact 120-cell
-3-way classification, all-`Nat` raw-observer parity, fuel & unsupported audit, MiniRust driver
-identities & `verus#3633` termination contrast, Episode 2 verbatim copy locks
-(`s1Runner_copy_lock`, `s1Combine_copy_lock`), and MiniRust's constructive Episode 1 capstones
-(including all 15/15 `Stage1ExtraIntrinsic` coverage and universal `D2`/`D3`/`D4` laws). -/
+3-way classification, all-`Nat` raw-observer parity, explicit 60/60-case × 2-mode dual closures
+across all 4 domains (`D1` `0..23`, `D2` `24..30`, `D3` `31..48`, `D4` `49..59`), fuel &
+unsupported audit, MiniRust driver identities & `verus#3633` termination contrast, Episode 2
+verbatim copy locks (`s1Runner_copy_lock`, `s1Combine_copy_lock`), and MiniRust's constructive
+Episode 1 capstones (including all 15/15 `Stage1ExtraIntrinsic` coverage and universal
+`D2`/`D3`/`D4` laws). -/
 theorem ep1_stage1_extra_intrinsics_dual_authority_capstone
     (A : S1LmAuthority) (hA : lmTableCheckOf A = true) (hFC : S1LmFailClosed A) :
     type_of% s1Codec_tight ∧
@@ -1596,6 +1637,11 @@ run_cmd do
           `MiniRustSpec.Interp.stepM,
           `MiniRustSpec.Interp.evalUnOpM,
           `MiniRustSpec.Interp.checkPtrM,
+          ns ++ `dual_d1_arith_closure,
+          ns ++ `dual_threeWayCompare_total_order_and_repeatability,
+          ns ++ `dual_d3_runtime_mode_and_layout_closure,
+          ns ++ `dual_d4_rawPtr_drop_inertia_and_slice_closure,
+          ns ++ `dual_all_15_stage1_extra_intrinsics_covered,
           `MiniRustSpec.Stage1ExtraIntrinsicsMR.ep1_minirust_stage1_extra_intrinsics_capstone,
           `MiniRustSpec.Stage1ExtraIntrinsicsMR.ep1_minirust_stage1_extra_intrinsics_constructive_universal_capstone ]) ]
   for (root, rs) in reqs do
