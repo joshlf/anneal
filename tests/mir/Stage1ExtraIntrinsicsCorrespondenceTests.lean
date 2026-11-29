@@ -80,7 +80,10 @@ import MiniRustSpec.Stage1ExtraIntrinsicsMR
      is rejected BY THE KERNEL (`(kernel)` + `type mismatch`) while its paired
      honest twin is accepted (`twinCount = rejectedCount`);
    - verifies transitive & per-cell reachability across Trusted, MiniRust, and
-     vendored Miri, mutual 3-way anti-contamination with self-tests, and
+     vendored Miri, EXECUTION-PATH (definition-only, never via theorem
+     statements/proofs) reachability of every positive edge for all three
+     observers and every LM per-cell runner (with walker self-tests), mutual
+     3-way anti-contamination over the full closure with self-tests, and
      cross-root axiom & non-triviality audits.
 3. **§3 Constructive purity, axiom audit, and auditor self-tests**: exhaustive
    100% choice-free `[propext, Quot.sound]` audit of EVERY constant of module
@@ -708,7 +711,24 @@ private def buildForgedCore (a : CrossRootForgedArgs) :
       String × Declaration × Declaration :=
     (what, crThmD (crNs ++ `forged ++ tag) (crMkEq ty lhs bad) (crMkRefl ty lhs),
       crThmD (crNs ++ `honest ++ tag) (crMkEq ty lhs good) (crMkRefl ty lhs))
+  let verdTy := mkApp (mkConst (crCNs ++ `Verdict)) obsTy
+  let someVerd (v : Expr) : Expr := mkApp2 (mkConst ``Option.some [0]) verdTy v
+  let retVerd (o : Expr) : Expr := mkApp2 (mkConst (crCNs ++ `Verdict.returns)) obsTy o
+  let ubVerd : Expr := someVerd (mkApp (mkConst (crCNs ++ `Verdict.undefinedBehavior)) obsTy)
   return [
+      -- REAL-authority verdict controls: the kernel must push REAL (non-unrolled)
+      -- `lmS1Observe` through `lmAuthority`'s `LmS1Obs.rec` translation. (They
+      -- replace A1's `lmTableCheckOf authC = false` control proved by
+      -- `lmAuthority_tableCheck`, which a bare `true ≠ false` constructor clash
+      -- rejects without consulting the authority at all.)
+      eqCtl "forged REAL lmAuthority verdict: D1 case 0 (wrapping_add) returns (4, 0) instead of (4, 128)"
+        `realAuthCase0 optVerdTy (lmVerd a.authC false 0)
+        (someVerd (retVerd (pairObs 4 0))) (someVerd (retVerd (pairObs 4 128))),
+      eqCtl "forged REAL lmAuthority verdict: D1 case 4 (unchecked_add overflow) returns instead of ub"
+        `realAuthCase4 optVerdTy (lmVerd a.authC true 4)
+        (someVerd (retVerd (scalarObs 4))) ubVerd,
+      eqCtl "forged REAL lmAuthority verdict: D3 case 41 (extern type) ub instead of unsupported"
+        `realAuthCase41 optVerdTy (lmVerd a.authC false 41) ubVerd a.unsV,
       ("ill-typed 0 = 1",
         crThmD (crNs ++ `forged.zeroEqOne)
           (crMkEq natTy (mkNatLit 0) (mkNatLit 1)) (crMkRefl natTy (mkNatLit 0)),
@@ -983,11 +1003,6 @@ private def buildForgedCore (a : CrossRootForgedArgs) :
         `obsOob100 mrObsTy0 (mkApp a.lmToMr (lmObsU true 100)) (mrC `ub) (mrC `unsupported),
       -- Direct forged controls on REAL (non-unrolled) `lmS1Observe`, REAL
       -- `lmAuthority`, and REAL `lmS1TrustedObserve` across D1, D2, D3, D4, OOB!
-      ("forged REAL lmAuthority certificate negated (lmTableCheckOf authC = false)",
-        crThmD (crNs ++ `forged.realAuthTableFalse)
-          (crEqFalse (tblCheck a.authC)) (mkConst (crNs ++ `lmAuthority_tableCheck)),
-        crThmD (crNs ++ `honest.realAuthTableTrue)
-          (crEqTrue (tblCheck a.authC)) (mkConst (crNs ++ `lmAuthority_tableCheck))),
       eqCtl "forged REAL lmS1Observe D1 case 0 (wrapping_add): returns ub instead of (4, 128)"
         `realLmCase0 lmObsTy (lmObs false 0) (lmObsC `ub) (lmPair 4 128),
       eqCtl "forged REAL lmS1Observe D1 case 4 (unchecked_add overflow): returns 4 instead of ub"
@@ -2635,16 +2650,79 @@ run_cmd do
           [ `Miri.TreeBorrows.RetagPipeline.retagPointerValue,
             `Miri.Memory.Allocation.writeScalar,
             `Miri.Memory.Allocation.readScalar ]) ]
+    -- EXECUTION-PATH reachability: walk ONLY through definitions (never into
+    -- theorem statements or proofs), so a positive edge proves the observer
+    -- actually EXECUTES the engine entry point rather than merely mentioning it
+    -- in some correspondence theorem. Negative (anti-contamination) checks keep
+    -- using the full closure (strictly stronger).
+    let reachDefsFrom (roots : Array Name) : NameSet := Id.run do
+      let mut seen : NameSet := {}
+      let mut todo : Array Name := roots
+      while !todo.isEmpty do
+        let n := todo.back!
+        todo := todo.pop
+        if seen.contains n then continue
+        seen := seen.insert n
+        if let some ci := env.find? n then
+          unless ci matches .thmInfo _ do
+            for d in ci.getUsedConstantsAsSet do
+              if !seen.contains d then todo := todo.push d
+      return seen
     for (cellTag, expr, reqsC) in perCellReqs do
       let seen := reachFromExpr expr
       if seen.contains stepMirFnName then
         throwError "per-cell anti-contamination FAILED: LM {cellTag} reaches Trusted stepMirFn"
       if seen.contains mrStepMName then
         throwError "per-cell anti-contamination FAILED: LM {cellTag} reaches MiniRust stepM"
+      let execSeen := reachDefsFrom expr.getUsedConstants
       for r in reqsC do
-        unless seen.contains r do
-          throwError "per-cell reachability FAILED: LM {cellTag} does not reach {r}"
+        unless execSeen.contains r do
+          throwError "per-cell EXECUTION-PATH reachability FAILED: LM {cellTag} does not execute {r}"
         reachChecked := reachChecked + 1
+    -- Observer-level execution-path reachability for ALL THREE authorities.
+    let mrExecCore : List Name :=
+      [ mrStepMName,
+        `MiniRustSpec.CrossFrameRefAndPanicMR.runToStopM,
+        `MiniRustSpec.Interp.evalUnOpM,
+        `MiniRustSpec.Interp.checkPtrM,
+        `MiniRustSpec.Interp.evalBinOpM,
+        `MiniRustSpec.Interp.evalRelOpM,
+        `MiniRustSpec.Interp.evalIntBinOp,
+        `MiniRustSpec.Interp.evalIntBinOpWithOverflow,
+        `MiniRustSpec.Interp.LayoutStrategy.compute_size_and_align,
+        `MiniRustSpec.Interp.Type.layout,
+        `MiniRustSpec.Interp.Type.decodeM,
+        `MiniRustSpec.Interp.TreeBorrowsMemory.retag_ptr ]
+    let execReqs : List (Name × List Name) :=
+      [ (mrNs ++ `mrS1TrustedObserve, trustedCore),
+        (lmNs ++ `lmS1TrustedObserve, trustedCore),
+        (mrNs ++ `mrS1Observe, mrExecCore),
+        (mrNs ++ `s1EvalDynUnOp, [`MiniRustSpec.Interp.evalUnOpM]),
+        (lmNs ++ `lmS1Observe, miriCore.filter (· != lmNs ++ `lmS1Observe) ++
+          [`Miri.Memory.Scalar.toChar]) ]
+    for (root, rs) in execReqs do
+      let execSeen := reachDefsFrom #[root]
+      for r in rs do
+        unless env.contains r do
+          throwError "execution-path reachability: {r} is not a constant"
+        unless execSeen.contains r do
+          throwError "execution-path reachability FAILED: {root} does not execute {r}"
+        reachChecked := reachChecked + 1
+    -- Walker self-tests: the definition-only walker genuinely prunes theorem
+    -- edges (MiniRust's `steps` / `stepsTB` and the non-monadic `evalRelOp` are
+    -- linked to `mrS1Observe` ONLY through `bm_driver_is_minirust_steps`,
+    -- `stepsTB_eq_runToStopM`, and `mr_evalRelOp_cmp_bits`, which the full closure
+    -- of the cross-root capstone DOES reach).
+    let mrExec := reachDefsFrom #[mrNs ++ `mrS1Observe]
+    let crossFull := reachFrom crossName
+    for (n, viaThm) in
+        [ (`MiniRustSpec.Interp.steps, bmDriverName),
+          (`MiniRustSpec.Interp.stepsTB, bNs ++ `stepsTB_eq_runToStopM),
+          (`MiniRustSpec.Interp.evalRelOp, mrNs ++ `mr_evalRelOp_cmp_bits) ] do
+      if mrExec.contains n then
+        throwError "execution-path walker self-test: {n} unexpectedly executed by mrS1Observe"
+      unless crossFull.contains n && crossFull.contains viaThm do
+        throwError "execution-path walker self-test: capstone does not link {n} via {viaThm}"
 
     -- Mutual 3-way anti-contamination + self-tests.
     let hasMiriPrefix (s : NameSet) : Bool :=
@@ -2688,8 +2766,8 @@ run_cmd do
         rejectedCount, twinCount, reachCount, crAxioms), _) ←
     liftCoreM <| act.toIO ctx { env := baseEnv }
   unless addedCount ≥ 285 && bundleCount = 5 && eqLockCount = 152 &&
-      sharedCount = 157 && rejectedCount ≥ 140 &&
-      twinCount = rejectedCount && reachCount ≥ 298 do
+      sharedCount = 157 && rejectedCount ≥ 142 &&
+      twinCount = rejectedCount && reachCount ≥ 346 do
     throwError "cross-root: unexpected counts (added={addedCount}, bundles={bundleCount}, eqLocks={eqLockCount}, shared={sharedCount}, rejected={rejectedCount}, twins={twinCount}, reach={reachCount})"
   logInfo m!"s1 cross-root kernel bridge: added {addedCount} declarations ({bundleCount} bundles; {eqLockCount} Eq.refl + 3 bijection + 2 universal runner + 1 s1Combine + 1 universal s1RetKindOf + 2 universal trustedObsOf/trustedObserve locks covering {sharedCount}/157 symmetric MR↔LM shared declarations + {sharedAuxCount} shared auxiliaries rooted in locks + 1 exact tacticKernel_rfl), kernel-rejected {rejectedCount} forged controls ({twinCount}/{rejectedCount} honest twins accepted), {reachCount} reachability edges across Trusted+MiniRust+Miri, zero _unsafe_rec, axioms {crAxioms}"
 
@@ -2794,7 +2872,7 @@ run_cmd do
     exhaustiveChoiceFree := exhaustiveChoiceFree + 1
     unless bNs.isPrefixOf c do privateAux := privateAux + 1
   unless exhaustiveChoiceFree = modData.constNames.size && exhaustiveChoiceFree ≥ 370 &&
-      privateAux ≥ 1 && dualSpecThms ≥ 35 do
+      privateAux ≥ 1 && dualSpecThms ≥ 94 do
     throwError "exhaustive constructive audit vacuous: only {exhaustiveChoiceFree} decls checked ({privateAux} outside {bNs}, {dualSpecThms} public theorems)"
   -- Negative self-tests: constructive check rejects `Classical.choice`;
   -- standard-axiom check rejects `sorryAx` and `Lean.ofReduceBool`;
