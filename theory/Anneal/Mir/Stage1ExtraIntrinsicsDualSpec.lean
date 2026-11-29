@@ -805,10 +805,12 @@ theorem dual_mode_sensitivity_exact (A : S1LmAuthority)
   · rw [lmTableCheckOf_sound A hA false 51 h51]; rfl
   · rw [lmTableCheckOf_sound A hA true 51 h51]; rfl
 
-/-- **Dual-level `three_way_compare` total-order laws & `rust#164472` repeatability contrast**
-(100% constructive):
+/-- **Dual-level `three_way_compare` total-order, `char` validity & `rust#164472` repeatability
+contrast** (100% constructive):
 1. universal reflexivity / trichotomy / antisymmetry / `Less`-`Equal`-`Greater` transitivity of
-   Trusted `evalThreeWayCompare` across EVERY integer width and signedness AND over ALL `char`s;
+   Trusted `evalThreeWayCompare` across EVERY integer width and signedness AND over ALL `char`s,
+   universal MiniRust `char` validity (`mr_charTy_decode_iff`), and universal pure repeatability /
+   memory preservation (`mr_threeWayCompare_pure_repeatability`);
 2. in BOTH modes, pure primitive `three_way_compare` invoked twice on identical inputs (case `28`)
    returns identical `(Less, Less) = (255, 255)`, while the stateful `&mut u32` `Ord`-like callee
    (case `29`) returns `(Less, Greater) = (255, 1)`, on ALL THREE authorities. -/
@@ -817,6 +819,8 @@ theorem dual_threeWayCompare_total_order_and_repeatability (A : S1LmAuthority)
     type_of% @mr_threeWayCompare_total_order_laws ∧
     type_of% @mr_threeWayCompare_gt_transitive ∧
     type_of% @mr_threeWayCompare_char_total_order_laws ∧
+    type_of% @mr_charTy_decode_iff ∧
+    type_of% @mr_threeWayCompare_pure_repeatability ∧
     (∀ tb : Bool,
       trustedVerdict tb 28 = some (.returns (.pair 255 255)) ∧
       mrVerdict tb 28 = some (.returns (.pair 255 255)) ∧
@@ -825,12 +829,113 @@ theorem dual_threeWayCompare_total_order_and_repeatability (A : S1LmAuthority)
       mrVerdict tb 29 = some (.returns (.pair 255 1)) ∧
       A.verdict tb 29 = some (.returns (.pair 255 1))) := by
   refine ⟨@mr_threeWayCompare_total_order_laws, @mr_threeWayCompare_gt_transitive,
-    @mr_threeWayCompare_char_total_order_laws, fun tb => ?_⟩
+    @mr_threeWayCompare_char_total_order_laws, @mr_charTy_decode_iff,
+    @mr_threeWayCompare_pure_repeatability, fun tb => ?_⟩
   have h28 : (28 : Nat) < mrS1CaseCount := by decide
   have h29 : (29 : Nat) < mrS1CaseCount := by decide
   rw [trustedVerdict_cell tb 28 h28, mrVerdict_cell tb 28 h28, lmTableCheckOf_sound A hA tb 28 h28,
     trustedVerdict_cell tb 29 h29, mrVerdict_cell tb 29 h29, lmTableCheckOf_sound A hA tb 29 h29]
   cases tb <;> exact ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+/-- **Dual-level `D3` closure (`ub_checks`, `const_eval_select`, `size_of_val`, `align_of_val`,
+100% constructive)**:
+1. lifts universal `ub_checks`, `const_eval_select`, dynamic slice layout, and thin/slice layout
+   correspondence laws;
+2. closes ALL 18 `D3` cells (`31..48`: 13 `.threeWay` + 5 `.honestUnsupported` boundaries
+   `[36, 41, 42, 47, 48]`) across ALL THREE authorities in BOTH `basic` and `treeBorrows` modes! -/
+theorem dual_d3_runtime_mode_and_layout_closure (A : S1LmAuthority)
+    (hA : lmTableCheckOf A = true) :
+    type_of% @mr_ubChecks_universal ∧
+    type_of% @mr_constEvalSelect_universal ∧
+    type_of% @mr_evalSliceSizeOfVal_correspondence ∧
+    type_of% mr_typeLayout_thin_and_slice ∧
+    (∀ tb : Bool,
+      -- `ub_checks` (`31`, `32`) & `const_eval_select` (`33..36`)
+      (trustedVerdict tb 31 = some (.returns (.scalar 1)) ∧
+       mrVerdict tb 31 = some (.returns (.scalar 1)) ∧
+       A.verdict tb 31 = some (.returns (.scalar 1))) ∧
+      (trustedVerdict tb 32 = some .undefinedBehavior ∧
+       mrVerdict tb 32 = some .undefinedBehavior ∧
+       A.verdict tb 32 = some .undefinedBehavior) ∧
+      (trustedVerdict tb 33 = some (.returns (.scalar 42)) ∧
+       mrVerdict tb 33 = some (.returns (.scalar 42)) ∧
+       A.verdict tb 33 = some (.returns (.scalar 42))) ∧
+      (trustedVerdict tb 34 = some (.returns (.scalar 4)) ∧
+       mrVerdict tb 34 = some (.returns (.scalar 4)) ∧
+       A.verdict tb 34 = some (.returns (.scalar 4))) ∧
+      (trustedVerdict tb 35 = some .undefinedBehavior ∧
+       mrVerdict tb 35 = some .undefinedBehavior ∧
+       A.verdict tb 35 = some .undefinedBehavior) ∧
+      (trustedVerdict tb 36 = some .unsupported ∧
+       mrVerdict tb 36 = some .unsupported ∧
+       A.verdict tb 36 = some .unsupported) ∧
+      -- `size_of_val` (`37..42`)
+      (trustedVerdict tb 37 = some (.returns (.pair 4 0)) ∧
+       mrVerdict tb 37 = some (.returns (.pair 4 0)) ∧
+       A.verdict tb 37 = some (.returns (.pair 4 0))) ∧
+      (trustedVerdict tb 38 = some (.returns (.pair 8 5)) ∧
+       mrVerdict tb 38 = some (.returns (.pair 8 5)) ∧
+       A.verdict tb 38 = some (.returns (.pair 8 5))) ∧
+      (trustedVerdict tb 39 = some (.returns (.pair 12 0)) ∧
+       mrVerdict tb 39 = some (.returns (.pair 12 0)) ∧
+       A.verdict tb 39 = some (.returns (.pair 12 0))) ∧
+      (trustedVerdict tb 40 = some .undefinedBehavior ∧
+       mrVerdict tb 40 = some .undefinedBehavior ∧
+       A.verdict tb 40 = some .undefinedBehavior) ∧
+      (trustedVerdict tb 41 = some .unsupported ∧
+       mrVerdict tb 41 = some .unsupported ∧
+       A.verdict tb 41 = some .unsupported) ∧
+      (trustedVerdict tb 42 = some .unsupported ∧
+       mrVerdict tb 42 = some .unsupported ∧
+       A.verdict tb 42 = some .unsupported) ∧
+      -- `align_of_val` (`43..48`)
+      (trustedVerdict tb 43 = some (.returns (.pair 4 4)) ∧
+       mrVerdict tb 43 = some (.returns (.pair 4 4)) ∧
+       A.verdict tb 43 = some (.returns (.pair 4 4))) ∧
+      (trustedVerdict tb 44 = some (.returns (.pair 8 1)) ∧
+       mrVerdict tb 44 = some (.returns (.pair 8 1)) ∧
+       A.verdict tb 44 = some (.returns (.pair 8 1))) ∧
+      (trustedVerdict tb 45 = some (.returns (.pair 4 4)) ∧
+       mrVerdict tb 45 = some (.returns (.pair 4 4)) ∧
+       A.verdict tb 45 = some (.returns (.pair 4 4))) ∧
+      (trustedVerdict tb 46 = some .undefinedBehavior ∧
+       mrVerdict tb 46 = some .undefinedBehavior ∧
+       A.verdict tb 46 = some .undefinedBehavior) ∧
+      (trustedVerdict tb 47 = some .unsupported ∧
+       mrVerdict tb 47 = some .unsupported ∧
+       A.verdict tb 47 = some .unsupported) ∧
+      (trustedVerdict tb 48 = some .unsupported ∧
+       mrVerdict tb 48 = some .unsupported ∧
+       A.verdict tb 48 = some .unsupported)) := by
+  refine ⟨@mr_ubChecks_universal, @mr_constEvalSelect_universal,
+    @mr_evalSliceSizeOfVal_correspondence, mr_typeLayout_thin_and_slice, fun tb => ?_⟩
+  have hAt : ∀ idx (v : Option (Corpus.Verdict S1Obs)), idx < mrS1CaseCount →
+      cellOf (trustedTable tb) idx = v → cellOf (mrTable tb) idx = v → cellOf (lmTable tb) idx = v →
+      trustedVerdict tb idx = v ∧ mrVerdict tb idx = v ∧ A.verdict tb idx = v := by
+    intro idx v hi hT hM hL
+    rw [trustedVerdict_cell tb idx hi, mrVerdict_cell tb idx hi, lmTableCheckOf_sound A hA tb idx hi]
+    exact ⟨hT, hM, hL⟩
+  cases tb with
+  | false =>
+    exact ⟨hAt 31 _ (by decide) rfl rfl rfl, hAt 32 _ (by decide) rfl rfl rfl,
+           hAt 33 _ (by decide) rfl rfl rfl, hAt 34 _ (by decide) rfl rfl rfl,
+           hAt 35 _ (by decide) rfl rfl rfl, hAt 36 _ (by decide) rfl rfl rfl,
+           hAt 37 _ (by decide) rfl rfl rfl, hAt 38 _ (by decide) rfl rfl rfl,
+           hAt 39 _ (by decide) rfl rfl rfl, hAt 40 _ (by decide) rfl rfl rfl,
+           hAt 41 _ (by decide) rfl rfl rfl, hAt 42 _ (by decide) rfl rfl rfl,
+           hAt 43 _ (by decide) rfl rfl rfl, hAt 44 _ (by decide) rfl rfl rfl,
+           hAt 45 _ (by decide) rfl rfl rfl, hAt 46 _ (by decide) rfl rfl rfl,
+           hAt 47 _ (by decide) rfl rfl rfl, hAt 48 _ (by decide) rfl rfl rfl⟩
+  | true =>
+    exact ⟨hAt 31 _ (by decide) rfl rfl rfl, hAt 32 _ (by decide) rfl rfl rfl,
+           hAt 33 _ (by decide) rfl rfl rfl, hAt 34 _ (by decide) rfl rfl rfl,
+           hAt 35 _ (by decide) rfl rfl rfl, hAt 36 _ (by decide) rfl rfl rfl,
+           hAt 37 _ (by decide) rfl rfl rfl, hAt 38 _ (by decide) rfl rfl rfl,
+           hAt 39 _ (by decide) rfl rfl rfl, hAt 40 _ (by decide) rfl rfl rfl,
+           hAt 41 _ (by decide) rfl rfl rfl, hAt 42 _ (by decide) rfl rfl rfl,
+           hAt 43 _ (by decide) rfl rfl rfl, hAt 44 _ (by decide) rfl rfl rfl,
+           hAt 45 _ (by decide) rfl rfl rfl, hAt 46 _ (by decide) rfl rfl rfl,
+           hAt 47 _ (by decide) rfl rfl rfl, hAt 48 _ (by decide) rfl rfl rfl⟩
 
 /-- **Exhaustive 3-way 15/15 `Stage1ExtraIntrinsic` coverage theorem (100% constructive)**:
 for EVERY `k : S1ExtraIntrinsic`,
@@ -1306,6 +1411,7 @@ theorem ep1_stage1_extra_intrinsics_dual_authority_capstone
     type_of% (observer_level_exact_all_nat A hA hFC) ∧
     type_of% (dual_mode_sensitivity_exact A hA) ∧
     type_of% (dual_threeWayCompare_total_order_and_repeatability A hA) ∧
+    type_of% (dual_d3_runtime_mode_and_layout_closure A hA) ∧
     type_of% (dual_all_15_stage1_extra_intrinsics_covered A hA) ∧
     type_of% (dual_d4_rawPtr_drop_inertia_and_slice_closure A hA) ∧
     type_of% dual_d4_machine_termination_contrast ∧
@@ -1323,6 +1429,7 @@ theorem ep1_stage1_extra_intrinsics_dual_authority_capstone
    dual_fail_closed_out_of_range A hFC, observer_level_exact_all_nat A hA hFC,
    dual_mode_sensitivity_exact A hA,
    dual_threeWayCompare_total_order_and_repeatability A hA,
+   dual_d3_runtime_mode_and_layout_closure A hA,
    dual_all_15_stage1_extra_intrinsics_covered A hA,
    dual_d4_rawPtr_drop_inertia_and_slice_closure A hA,
    dual_d4_machine_termination_contrast, dual_fuel_and_unsupported_audit A hA,

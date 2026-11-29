@@ -2821,10 +2821,11 @@ def lmS1Case52DropRawPtrLocal (tb : Bool) : LmS1M LmS1Obs := do
         match st.mem.setLiveAllocation id cleared with
         | .error e => .error (.mem (.access (.allocationLookup e)))
         | .ok mem => pure { st with mem := mem }
-  -- Non-vacuity check: reading dropped `slot2` MUST fail as uninitialized:
+  -- Non-vacuity check (anti-masking): reading dropped `slot2` MUST fail specifically with
+  -- vendored Miri's `AllocError.invalidUninitBytes` at range `{ start := 0, size := 8 }`!
   match lmS1LoadPtr st slot2 with
-  | .ok _ => .error (.harness "dropped raw-ptr slot remained initialized")
-  | .error _ => pure ()
+  | .error (.allocation (.invalidUninitBytes (some ⟨⟨⟨0⟩, ⟨8⟩⟩, _⟩))) => pure ()
+  | _ => .error (.harness "dropped raw-ptr slot did not fail with invalidUninitBytes")
   -- Earlier `*const Guarded` copy in `slot3` still loads with provenance and reads `Guarded(77)`:
   let (savedPtr, st) ← lmS1Mem (lmS1LoadPtr st slot3)
   let (v, _) ← lmS1Mem (lmLoad st savedPtr 4)
@@ -3303,9 +3304,10 @@ theorem lmS1_trusted_agreement :
       exact Option.some.inj (cM.trans cT.symm)
   · rw [lmS1Observe_out_of_range tb idx hge, lmS1TrustedObserve_out_of_range tb idx hge]
 
-/-- **LeanMiri companion checks** (100% fixture-driven, agreeing with `lmS1Trusted_companions`):
-1. Invalid `char` surrogate `0xD800` read off `s1Case30InvalidCharMir` and rejected by vendored
-   `Scalar.toChar` inside `Intrinsics.arithmetic .Cmp`;
+/-- **LeanMiri companion checks** (100% fixture-driven + `char` boundary parity with `mrS1_companions`):
+1. Invalid `char` surrogate `0xD800` read off `s1Case30InvalidCharMir` (plus boundary codepoints
+   `0xDFFF`, `0x110000`) rejected by vendored `Scalar.toChar` inside `Intrinsics.arithmetic .Cmp`,
+   while valid upper-plane `char`s (`0xE000`, `0x10FFFF`) compare cleanly;
 2. Nested `const_eval_select` ABI mismatch read off `s1Case35NestedSelectMir` (`u32` return) and
    rejected by vendored `Call.initStackFrame`;
 3. `needs_drop::<*mut Guarded>() = false`, `needs_drop::<*const Guarded>() = false`,
@@ -3313,13 +3315,23 @@ theorem lmS1_trusted_agreement :
    `basic` and `treeBorrows` modes. -/
 theorem lmS1_companions :
     s1ObsOfStepNat (s1RunFixArith s1Case30InvalidCharMir 0) = .ub ∧
+    s1RunArith .Cmp s1LmLayChar s1LmLayChar s1LmLayOrdering 0xE000 0x10FFFF = .ok 255 ∧
+    s1RunArith .Cmp s1LmLayChar s1LmLayChar s1LmLayOrdering 0x10FFFF 0xE000 = .ok 1 ∧
+    s1RunArith .Cmp s1LmLayChar s1LmLayChar s1LmLayOrdering 0xDFFF 0x41 =
+      .error (.undefinedBehavior "57343 is not a Unicode scalar value") ∧
+    s1RunArith .Cmp s1LmLayChar s1LmLayChar s1LmLayOrdering 0x110000 0x41 =
+      .error (.undefinedBehavior "1114112 is not a Unicode scalar value") ∧
     s1RunFixNestedSelectArity s1Case35NestedSelectMir = .ub ∧
     s1RunNeedsDrop s1LmTyRawMutGuarded = .ok false ∧
     s1RunNeedsDrop s1LmTyRawConstGuarded = .ok false ∧
     s1RunNeedsDrop s1LmTyGuarded = .ok true ∧
     lmS1Run (lmS1GuardedDropCompanion false) = .okScalar 999 ∧
     lmS1Run (lmS1GuardedDropCompanion true) = .okScalar 999 := by
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · decide +kernel
+  · decide +kernel
+  · decide +kernel
+  · decide +kernel
   · decide +kernel
   · decide +kernel
   · kernel_rfl
@@ -3857,6 +3869,63 @@ theorem lm_threeWayCompare_char_correspondence (c₁ c₂ : Char) :
     · have hnotle : ¬(c₁.val.toNat ≤ c₂.val.toNat) := by omega
       simp only [hEq, hLt, hnotle, decide_false, ↓reduceIte, lmOrdBits]; rfl
 
+/-- **Universal vendored Miri `char` validity decoding law** (paralleling MiniRust's
+`mr_charTy_decode_iff`): for EVERY 32-bit pattern `u : UInt32`, vendored Miri `Scalar.toChar`
+succeeds with `.ok (Char.ofNat u.toNat)` iff `Nat.isValidChar u.toNat` and fails with
+`.error (.scalarInt (.invalidChar u))` (turned into UB by `ScalarOps.binary`) iff
+`¬ Nat.isValidChar u.toNat`! -/
+theorem lm_scalar_toChar_iff (u : UInt32) :
+    let sc : Scalar Provenance := .fromScalarInt (.ofUInt32 u)
+    (sc.toChar = .ok (Char.ofNat u.toNat) ↔ Nat.isValidChar u.toNat) ∧
+    (sc.toChar = .error (.scalarInt (.invalidChar u)) ↔ ¬ Nat.isValidChar u.toNat) := by
+  have hToU32 : (Miri.Memory.ScalarInt.ofUInt32 u).toUInt32 = .ok u := by
+    unfold Miri.Memory.ScalarInt.toUInt32 Miri.Memory.ScalarInt.toUInt
+      Miri.Memory.ScalarInt.toBits Miri.Memory.ScalarInt.ofUInt32
+    simp only [bne_self_eq_false, Bool.false_eq_true, ↓reduceIte, bind, Except.bind,
+      pure, Except.pure]
+    have hLt : u.toNat < 2 ^ 32 := u.toBitVec.isLt
+    have hB : (BitVec.ofNat 128 u.toNat).toNat = u.toNat := by
+      rw [BitVec.toNat_ofNat]; exact Nat.mod_eq_of_lt (by omega)
+    rw [hB, UInt32.ofNat_toNat]
+  have hChar : (Scalar.fromScalarInt (Prov := Provenance) (.ofUInt32 u)).toChar =
+      if !(u.toNat ≤ 0x10ffff && !(0xd800 ≤ u.toNat && u.toNat ≤ 0xdfff)) then
+        .error (.scalarInt (.invalidChar u))
+      else .ok (Char.ofNat u.toNat) := by
+    unfold Scalar.toChar Scalar.toScalarInt Scalar.tryToScalarInt Scalar.fromScalarInt
+      Miri.Memory.ScalarInt.toChar
+    simp only [bind, Except.bind, pure, Except.pure, hToU32]
+    change Except.mapError _
+      (if !(u.toNat ≤ 0x10ffff && !(0xd800 ≤ u.toNat && u.toNat ≤ 0xdfff)) then
+        Except.error (ScalarIntError.invalidChar u)
+      else Except.ok (Char.ofNat u.toNat)) = _
+    cases (u.toNat ≤ 0x10ffff && !(0xd800 ≤ u.toNat && u.toNat ≤ 0xdfff)) <;> rfl
+  have hBoolIff : (u.toNat ≤ 0x10ffff && !(0xd800 ≤ u.toNat && u.toNat ≤ 0xdfff)) = true ↔
+      Nat.isValidChar u.toNat := by
+    simp only [Bool.and_eq_true, Bool.not_eq_true', Bool.and_eq_false_iff,
+      decide_eq_true_eq, decide_eq_false_iff_not, Nat.isValidChar]
+    constructor
+    · rintro ⟨hle, hnot | hnot⟩
+      · exact Or.inl (by omega)
+      · exact Or.inr ⟨by omega, by omega⟩
+    · rintro (hlt | ⟨hgt, hlt⟩)
+      · exact ⟨by omega, Or.inl (by omega)⟩
+      · exact ⟨by omega, Or.inr (by omega)⟩
+  dsimp only
+  rw [hChar]
+  rcases Decidable.em (Nat.isValidChar u.toNat) with hv | hv
+  · have hb : (u.toNat ≤ 0x10ffff && !(0xd800 ≤ u.toNat && u.toNat ≤ 0xdfff)) = true :=
+      hBoolIff.mpr hv
+    rw [hb]
+    exact ⟨Iff.intro (fun _ => hv) (fun _ => rfl),
+      Iff.intro (fun heq => nomatch heq) (fun hn => False.elim (hn hv))⟩
+  · have hb : (u.toNat ≤ 0x10ffff && !(0xd800 ≤ u.toNat && u.toNat ≤ 0xdfff)) = false := by
+      cases h : (u.toNat ≤ 0x10ffff && !(0xd800 ≤ u.toNat && u.toNat ≤ 0xdfff)) with
+      | false => rfl
+      | true => exact False.elim (hv (hBoolIff.mp h))
+    rw [hb]
+    exact ⟨Iff.intro (fun heq => nomatch heq) (fun h => False.elim (hv h)),
+      Iff.intro (fun _ => hv) (fun _ => rfl)⟩
+
 /-- **Universal total-order laws & `rust#164472` repeatability on vendored `IntegerOps.binaryChar .Cmp`
 and `IntegerOps.binary .Cmp`**: reflexivity, antisymmetry, transitivity, pure determinism, plus
 contrast between Case `28` (`okPair 255 255`) and stateful Case `29` (`okPair 255 1`) across BOTH
@@ -4181,6 +4250,132 @@ theorem lm_dynamicLayout_slice_and_foreign_correspondence
         rw [Size.ofBytes, UInt64.lt_iff_toNat_lt, h1, h2]; omega
       simp only [hgtT, ↓reduceIte]
 
+/-- **Universal `str` and `dyn Trait` dynamic layout correspondence** (completing ALL 4 unsized
+`DynamicTypeKind`s `.slice`, `.str`, `.foreign`, `.dynamic` on vendored `DynamicLayout`):
+1. On `str` (`elemSz = 1`, `align = 1`) for ANY `len < 2^64`: agrees in BOTH value (`< 2^63`) and
+   UB (`≥ 2^63`: `"InvalidMeta(SliceTooBig)"`) with Trusted `evalSliceSizeOfVal 1 ⟨len, 8⟩`;
+2. On `dyn Trait` (`s1LmLayDyn`) for ANY vtable pointer `vp : Pointer Provenance`: fails closed with
+   `.unsupported "dyn Trait vtable unlinked"`. -/
+theorem lm_dynamicLayout_str_and_dyn_correspondence
+    (len : Nat) (hlen : len < 2 ^ 64) (vp : Pointer Provenance) (st : S1ImmState) :
+    let m : Scalar Provenance := .fromScalarInt (.ofUInt64 (UInt64.ofNat len))
+    let vSc : Scalar Provenance := .fromPointer lmLayout vp
+    (len < 2 ^ 63 →
+      evalSliceSizeOfVal 1 ⟨len, 8⟩ = some ⟨len, 8⟩ ∧
+      DynamicLayout.sizeAndAlignFromMeta s1DynHooks () 4 (.metadata m) s1LmLayStr st =
+        .ok (some (Size.ofBytes (UInt64.ofNat len), Align.ONE)) st) ∧
+    (2 ^ 63 ≤ len →
+      evalSliceSizeOfVal 1 ⟨len, 8⟩ = none ∧
+      DynamicLayout.sizeAndAlignFromMeta s1DynHooks () 4 (.metadata m) s1LmLayStr st =
+        .error (.undefinedBehavior "InvalidMeta(SliceTooBig)") st) ∧
+    DynamicLayout.sizeAndAlignFromMeta s1DynHooks () 4 (.metadata vSc) s1LmLayDyn st =
+      .error (.unsupported "dyn Trait vtable unlinked") st := by
+  have hMod : wrapScalarBits len (scalarModulus 8) = len := by
+    rw [wrapScalarBits_eq_mod, scalarModulus_eq_two_pow]; exact Nat.mod_eq_of_lt hlen
+  have hHalf : signedHalfModulus 8 = 2 ^ 63 := by decide
+  have hU64Sz : UInt64.size = 2 ^ 64 := by decide
+  have hU64 : (UInt64.ofNat len).toNat = len := UInt64.toNat_ofNat_of_lt (by omega)
+  have hToUsize : (Scalar.fromScalarInt (Prov := Provenance)
+      (Miri.Memory.ScalarInt.ofUInt64 (UInt64.ofNat len))).toTargetUsize
+      (Size.fromBits lmLayout.pointerWidth.bits) = .ok (UInt64.ofNat len) := by
+    unfold Scalar.toTargetUsize Scalar.toUInt Scalar.toBits Scalar.toScalarInt
+      Scalar.tryToScalarInt Scalar.fromScalarInt Miri.Memory.ScalarInt.toBits
+      Miri.Memory.ScalarInt.ofUInt64
+    have hSz : Size.fromBits lmLayout.pointerWidth.bits = Size.ofBytes 8 := by decide
+    rw [hSz]
+    have hZ : ((Size.ofBytes 8).bytes == 0) = false := by decide
+    simp only [bne_self_eq_false, hZ, Bool.false_eq_true, ↓reduceIte, bind, Except.bind,
+      Except.mapError, pure, Except.pure]
+    have hB : (BitVec.ofNat 128 len).toNat = len := by
+      rw [BitVec.toNat_ofNat]; exact Nat.mod_eq_of_lt (by omega)
+    rw [hU64, hB]
+    have hNotGt : ¬(len > 18446744073709551615) := by omega
+    simp only [hNotGt, ↓reduceIte]
+  have hStep :
+      DynamicLayout.sizeAndAlignFromMeta s1DynHooks () 4
+          (.metadata (.fromScalarInt (.ofUInt64 (UInt64.ofNat len)))) s1LmLayStr st =
+        (if lmWdMaxSize.bytes < (Size.ofBytes (UInt64.ofNat len)).bytes then
+          .error (.undefinedBehavior "InvalidMeta(SliceTooBig)") st
+        else
+          .ok (some (Size.ofBytes (UInt64.ofNat len), Align.ONE)) st) := by
+    have hClsStr : s1DynClassify s1LmTyStr = .ok .str := rfl
+    have hFldStr : s1DynField ⟨s1LmTyStr, lmWdStrLay⟩ 0 = .ok s1LmLayU8 := rfl
+    unfold DynamicLayout.sizeAndAlignFromMeta
+    have hUns : lmWdStrLay.isSized = false := by decide
+    simp only [s1LmLayStr, hUns, Bool.false_eq_true, ↓reduceIte, s1DynHooks, s1Lift,
+      hClsStr, hFldStr, bind, EStateM.bind, pure, EStateM.pure, Except.mapError]
+    split
+    · next a s hm =>
+      cases hm
+      rw [hToUsize]
+      split
+      · next b s2 hl =>
+        cases hl
+        have h1 : s1LmLayU8.layout.size.bytes.toNat = 1 := rfl
+        have hAl : s1LmLayU8.layout.align.abi = Align.ONE := rfl
+        have hSzEq : (Size.ofBytes (UInt64.ofNat
+            (min (s1LmLayU8.layout.size.bytes.toNat * (UInt64.ofNat len).toNat) (2 ^ 64 - 1)))) =
+            Size.ofBytes (UInt64.ofNat len) := by
+          rw [h1, hU64, Nat.one_mul, Nat.min_eq_left (by omega)]
+        have iteAppT : ∀ {p : Prop} (d : Decidable p)
+            (a b : S1ImmState → EStateM.Result StepError S1ImmState (Option (Size × Align))),
+            p → (@ite _ p d a b) st = a st := fun d _ _ hp => by
+              cases d with | isTrue _ => rfl | isFalse h => exact absurd hp h
+        have iteAppF : ∀ {p : Prop} (d : Decidable p)
+            (a b : S1ImmState → EStateM.Result StepError S1ImmState (Option (Size × Align))),
+            ¬p → (@ite _ p d a b) st = b st := fun d _ _ hp => by
+              cases d with | isTrue h => exact absurd h hp | isFalse _ => rfl
+        rcases Decidable.em (lmWdMaxSize.bytes < (Size.ofBytes (UInt64.ofNat len)).bytes) with hc | hc
+        · have hc' : (Size.ofBytes (UInt64.ofNat
+              (min (s1LmLayU8.layout.size.bytes.toNat * (UInt64.ofNat len).toNat) (2 ^ 64 - 1)))).bytes >
+              lmWdMaxSize.bytes := by
+            change lmWdMaxSize.bytes < _; rw [hSzEq]; exact hc
+          rw [ite_eq_left hc]
+          exact iteAppT _ _ _ hc'
+        · have hc' : ¬((Size.ofBytes (UInt64.ofNat
+              (min (s1LmLayU8.layout.size.bytes.toNat * (UInt64.ofNat len).toNat) (2 ^ 64 - 1)))).bytes >
+              lmWdMaxSize.bytes) := by
+            change ¬(lmWdMaxSize.bytes < _); rw [hSzEq]; exact hc
+          rw [ite_eq_right hc]
+          refine (iteAppF _ _ _ hc').trans ?_
+          change EStateM.Result.ok (some (_, s1LmLayU8.layout.align.abi)) st = _
+          rw [hSzEq, hAl]
+      · next e s2 hl => cases hl
+    · next e s hm => cases hm
+  have hDyn : DynamicLayout.sizeAndAlignFromMeta s1DynHooks () 4
+      (.metadata (.fromPointer lmLayout vp)) s1LmLayDyn st =
+      .error (.unsupported "dyn Trait vtable unlinked") st := by
+    have hClsDyn : s1DynClassify s1LmTyDyn = .ok (.dynamic 0) := rfl
+    have hPtr : (Scalar.fromPointer lmLayout vp).toPointer lmLayout = .ok vp.withOptionalProvenance := by
+      unfold Scalar.toPointer Scalar.fromPointer Scalar.toBitsOrPtrInternal
+      simp [bind, Except.bind, pure, Except.pure]
+    unfold DynamicLayout.sizeAndAlignFromMeta
+    have hUns : s1LmUnsizedOpaqueLay.isSized = false := by decide
+    simp only [s1LmLayDyn, hUns, Bool.false_eq_true, ↓reduceIte, s1DynHooks, s1Lift,
+      hClsDyn, bind, EStateM.bind, pure, Except.mapError]
+    change (match ((Scalar.fromPointer lmLayout vp).toPointer lmLayout).mapError ScalarOps.scalarError with
+      | .ok _ => EStateM.Result.error (StepError.unsupported "dyn Trait vtable unlinked") st
+      | .error e => EStateM.Result.error e st) = _
+    rw [hPtr]
+    rfl
+  refine ⟨fun hlt => ?_, fun hge => ?_, hDyn⟩
+  · have hnot : ¬(9223372036854775808 ≤ len) := by omega
+    refine ⟨?_, ?_⟩
+    · simp [evalSliceSizeOfVal, hMod, hHalf, nat_ble_eq_decide, Nat.mul_eq, hnot]
+    · rw [hStep]
+      have h2 : lmWdMaxSize.bytes.toNat = 2 ^ 63 - 1 := by decide
+      have hgtF : ¬(lmWdMaxSize.bytes < (Size.ofBytes (UInt64.ofNat len)).bytes) := by
+        rw [Size.ofBytes, UInt64.lt_iff_toNat_lt, hU64, h2]; omega
+      simp only [hgtF, ↓reduceIte]
+  · have hge1 : 9223372036854775808 ≤ len := by omega
+    refine ⟨?_, ?_⟩
+    · simp [evalSliceSizeOfVal, hMod, hHalf, nat_ble_eq_decide, Nat.mul_eq, hge1]
+    · rw [hStep]
+      have h2 : lmWdMaxSize.bytes.toNat = 2 ^ 63 - 1 := by decide
+      have hgtT : lmWdMaxSize.bytes < (Size.ofBytes (UInt64.ofNat len)).bytes := by
+        rw [Size.ofBytes, UInt64.lt_iff_toNat_lt, hU64, h2]; omega
+      simp only [hgtT, ↓reduceIte]
+
 /-! ### `D4`: Universal `verus#3633` & `slice::from_raw_parts` Laws -/
 
 /-- **Universal `D4` laws on vendored Miri**:
@@ -4232,6 +4427,32 @@ theorem lm_d4_rawPtr_and_slice_universal
   rw [hLen]
   simp only [hge, ↓reduceIte]
   rfl
+
+/-- **Universal `D4` null safe-slice-pointer rejection & `needs_drop` / `ub_checks` pin**:
+1. Vendored `Validity.checkScalar` under `pointerLayoutData true` (`validRange = [1, 2^64-1]`)
+   universally rejects the null scalar `0#128` (for ANY `MachineError`, `HookState`, and
+   relocation callback `onReloc`) with `.failure (.invalidScalarBits 0#128 ...)` — even at
+   `len = 0`;
+2. `Intrinsics.eval "needs_drop"` distinguishes raw pointers (`false`) from `Guarded` (`true`),
+   and `evalOperand (.RuntimeChecks .UbChecks)` returns `1` (`true`). -/
+theorem lm_d4_null_slice_ptr_and_runtime_checks
+    {MachineError HookState : Type}
+    (onReloc : Scalar Provenance → HookState → EStateM.Result MachineError HookState Bool)
+    (hs : HookState) :
+    let nullSc : Scalar Provenance := .fromScalarInt (.ofUInt64 0)
+    let nonNullLay : ScalarValidityLayout := ⟨Size.ofBytes 8, ⟨1#128, 0xffffffffffffffff#128⟩⟩
+    Scalar.fromMaybePointer lmLayout ⟨Size.ZERO, none⟩ = .ok nullSc ∧
+    Validity.checkScalar nonNullLay nullSc onReloc hs =
+      .error (.failure (.invalidScalarBits 0#128 nonNullLay)) hs ∧
+    s1RunNeedsDrop s1LmTyRawMutGuarded = .ok false ∧
+    s1RunNeedsDrop s1LmTyRawConstGuarded = .ok false ∧
+    s1RunNeedsDrop s1LmTyGuarded = .ok true ∧
+    s1RunFixUbChecks s1Case31Mir = .okScalar 1 := by
+  refine ⟨rfl, rfl, ?_, ?_, ?_, ?_⟩
+  · kernel_rfl
+  · kernel_rfl
+  · kernel_rfl
+  · decide +kernel
 
 /-! ### Exhaustive 15/15 `Stage1ExtraIntrinsic` Partition Theorem (Pinning `CallLM4_2`) -/
 
@@ -4376,11 +4597,14 @@ theorem ep1_lean_miri_stage1_extra_intrinsics_capstone :
     type_of% @lm_d1_all_10_ops_universal_correspondence ∧
     type_of% @lm_threeWayCompare_int_correspondence ∧
     type_of% lm_threeWayCompare_char_correspondence ∧
+    type_of% lm_scalar_toChar_iff ∧
     type_of% lm_threeWayCompare_total_order_and_repeatability ∧
     type_of% @lm_threeWayCompare_int_total_order_laws ∧
     type_of% lm_threeWayCompare_char_total_order_laws ∧
     type_of% lm_dynamicLayout_slice_and_foreign_correspondence ∧
+    type_of% lm_dynamicLayout_str_and_dyn_correspondence ∧
     type_of% lm_d4_rawPtr_and_slice_universal ∧
+    type_of% @lm_d4_null_slice_ptr_and_runtime_checks ∧
     type_of% lm_all_15_stage1_extra_intrinsics_covered ∧
     type_of% @lm_stage1_extra_intrinsic_unlowered_step_fails_closed ∧
     lmS1CaseCount = s1FixtureCaseCount :=
@@ -4390,9 +4614,11 @@ theorem ep1_lean_miri_stage1_extra_intrinsics_capstone :
    lm_honest_unsupported_boundary_reasons, lm_ub_failure_reason_locks,
    lm_slice_ub_reason_mode_invariance,
    @lm_d1_all_10_ops_universal_correspondence, @lm_threeWayCompare_int_correspondence,
-   lm_threeWayCompare_char_correspondence, lm_threeWayCompare_total_order_and_repeatability,
+   lm_threeWayCompare_char_correspondence, lm_scalar_toChar_iff,
+   lm_threeWayCompare_total_order_and_repeatability,
    @lm_threeWayCompare_int_total_order_laws, lm_threeWayCompare_char_total_order_laws,
-   lm_dynamicLayout_slice_and_foreign_correspondence, lm_d4_rawPtr_and_slice_universal,
+   lm_dynamicLayout_slice_and_foreign_correspondence, lm_dynamicLayout_str_and_dyn_correspondence,
+   lm_d4_rawPtr_and_slice_universal, @lm_d4_null_slice_ptr_and_runtime_checks,
    lm_all_15_stage1_extra_intrinsics_covered, @lm_stage1_extra_intrinsic_unlowered_step_fails_closed,
    rfl⟩
 
@@ -4446,6 +4672,7 @@ run_cmd do
       (ns ++ `lmS1Observe, `Miri.TreeBorrows.MachineMemoryHooks.beforeMemoryWrite),
       (ns ++ `lmS1Observe, `Miri.TreeBorrows.GlobalState.endCall),
       (ns ++ `lmS1TrustedObserve, `Trusted.Rustc.V2026_06_01.MirSemantics.stepMirFn),
+      (ns ++ `lm_scalar_toChar_iff, `Miri.Memory.Scalar.toChar),
       (ns ++ `lm_all_15_stage1_extra_intrinsics_covered, `LeanMiriSpec.Correspondence.Stage1ExtraIntrinsic.classify_eq),
       (ns ++ `lm_stage1_extra_intrinsic_unlowered_step_fails_closed, `LeanMiriSpec.Correspondence.step_call_nonAnnealIntrinsic_miri_unsupported) ]
   for (root, req) in bridgeReq do
