@@ -49,12 +49,15 @@ Each upstream MiniRust rule is quoted verbatim from its single vendored specific
 In both `V06` and `V08`, `RelGlobalAlloc` / `RelGlobalAllocTB` and `RelPtr` relate a live
 `Trusted` `CapturedAllocation` (`ga.bytes`, `ga.align`, `ga.relocations = []`) to a live
 single-allocation `Mach` (`BasicMemory`) and `MachTB` (`TreeBorrowsMemory`, `Unique` root)
-at an aligned base address `base`. `sim_rawPtr_load_uint_mr_tb` and `sim_rawPtr_store_uint_mr_tb`
-prove universal 3-way outcome-class and value/post-state simulation (`Trusted` ↔ `Mach` ↔ `MachTB`)
-across all four `(isVolatile, requiresAlign)` regimes for `u8` and `u32` (misaligned UB, OOB UB,
-uninit-read UB, exact value equality on initialized loads, and `RelGlobalAlloc`/`RelGlobalAllocTB`
-preservation on stores), and concrete 3-way witnesses instantiate `mkMach (globalToMRBytes g)` /
-`mkMachTB (globalToMRBytes g)` directly from `wBody.allocations`.
+at base address `base` (with `u.width ≤ ga.align.bytes` and `u.width ∣ base` required only when
+`requiresAlign = true`). `sim_rawPtr_load_uint_mr_tb` and `sim_rawPtr_store_uint_mr_tb` prove
+universal 3-way outcome-class and value/post-state simulation (`Trusted` ↔ `Mach` ↔ `MachTB`)
+quantified over arbitrary states, globals, offsets, values, and targets (against the fixed
+`wBody.localDecls`/`wLayouts` layout table) across all four `(isVolatile, requiresAlign)` regimes
+for `u8` and `u32` (misaligned UB, OOB UB, uninit-read UB, exact value equality + `s'` global
+preservation on initialized loads, and `RelGlobalAlloc`/`RelGlobalAllocTB` preservation on both
+loads and stores). Every concrete 3-way witness relates `wState` directly to `Mach`/`MachTB` via
+`RelGlobalAlloc`/`RelGlobalAllocTB`, `RelGlobalAlloc2`/`RelGlobalAllocTB2`, or `RelStackTB3`.
 
 ## Scoped & Classified Divergences (all witnessed below)
 - `DIV-MR-VOLATILE-MMIO`: MiniRust has no volatile/MMIO outside-allocation regime (`BasicMemory::check_ptr`
@@ -69,10 +72,19 @@ preservation on stores), and concrete 3-way witnesses instantiate `mkMach (globa
 - `DIV-MR-IMMUTABLE-GLOBAL`: Vendored MiniRust `Global` (`spec/lang/syntax.md`) has no per-global
   mutability field, and `TreeBorrowsMemory::allocate` (`spec/mem/tree_borrows/memory.md`) initializes
   every allocation (including `AllocationKind::Global`) with a `Unique` root permission. Thus writes to
-  immutable `static` globals succeed on BOTH `Mach` and reachable `MachTB` states (a `Frozen` root is
-  unreachable from `TreeBorrowsMemory::allocate`), whereas `Trusted` faults `.fail .ub`. (Tree Borrows
-  `Disabled`/`Frozen`/protector UB is tested separately on reachable `.Stack` states in
-  `w_tb_disabled_frozen_protector_ub`.)
+  immutable `static` globals through root-path pointers (`&raw const STATIC`) succeed on BOTH `Mach` and
+  reachable `MachTB` states (a `Frozen` root is unreachable from `TreeBorrowsMemory::allocate`), whereas
+  `Trusted` faults `.fail .ub`. By contrast, a pointer derived via `&STATIC` is retagged to a `Frozen`
+  child tag in `MachTB`, where writes raise TB UB in agreement with `Trusted` (and Tree Borrows
+  `Disabled`/`Frozen`/protector UB is witnessed on related `.Stack` states in
+  `w_tb_disabled_frozen_protector_ub`).
+- `DIV-MR-UNDERALIGNED-VOLATILE`: On an aligned volatile access (`requiresAlign = true`, e.g.
+  `volatile_load::<u32>`) to an allocation whose guaranteed alignment is weaker than the access
+  alignment (`alloc.align < reqAlign`, e.g. align-1 `[u8; 8]` at offset `0`), `Trusted`
+  `checkKnownAllocAlign` fails closed `MirStepNode.unsupported` because runtime base alignment is
+  unspecified; MiniRust checks the concrete runtime address `base + off`, stepping `.ok` when
+  `base = 0x1000` (4-byte aligned) and faulting `.error (.ub "load from a misaligned pointer")` when
+  `base = 0x1001`.
 - `DIV-MR-NO-VOLATILE-INTRINSICS`: Vendored MiniRust `IntrinsicOp` (`spec/lang/syntax.md`) contains no
   volatile load/store/copy/set intrinsics. `mrLoad`/`mrStore` (+ `TB`) invoke vendored `typed_load`/
   `typed_store` directly, while `mrCopy`/`mrCopyNonoverlapping`/`mrSet` (+ `TB`) are explicit
@@ -424,12 +436,82 @@ def mkMachTBProt (data : List (Gen.AbstractByte Gen.TreeBorrowsProvenance))
     global_ptrs := ⟨[]⟩, fn_ptrs := ⟨[]⟩, vtable_ptrs := ⟨[]⟩,
     stdout := ⟨[]⟩, stderr := ⟨[]⟩ }
 
+/-- Two-allocation `Mach` fixture (alloc 0 at `base0`, alloc 1 at `base1`), used to relate two
+distinct globals simultaneously (e.g. `G100` target + `G105` pointer-byte buffer). -/
+def mkMach2 (d0 d1 : List Interp.Byte) (base0 : Int := 0x1000) (base1 : Int := 0x2000)
+    (al0 : Nat := 4) (al1 : Nat := 4) : Interp.Mach :=
+  { prog := mrProg,
+    mem :=
+      { memory :=
+          { allocations :=
+              [{ data := d0, addr := base0, align := ⟨al0⟩, kind := .Global, live := true, extra := () },
+               { data := d1, addr := base1, align := ⟨al1⟩, kind := .Global, live := true, extra := () }],
+            _phantom := ⟨⟩ },
+        accesses := [] },
+    intptrcast := { exposed := ⟨[]⟩ },
+    threads := [], active_thread := 0, synchronized_threads := ⟨[]⟩, locks := [],
+    global_ptrs := ⟨[]⟩, fn_ptrs := ⟨[]⟩, vtable_ptrs := ⟨[]⟩,
+    stdout := ⟨[]⟩, stderr := ⟨[]⟩ }
+
+/-- Two-allocation `MachTB` fixture (alloc 0 at `base0`, alloc 1 at `base1`, both `Unique` roots). -/
+def mkMachTB2 (d0 d1 : List (Gen.AbstractByte Gen.TreeBorrowsProvenance))
+    (base0 : Int := 0x1000) (base1 : Int := 0x2000) (al0 : Nat := 4) (al1 : Nat := 4) : Interp.MachTB :=
+  { prog := mrProg,
+    mem :=
+      { memory :=
+          { params := { implicit_writes := false },
+            mem :=
+              { allocations :=
+                  [{ data := d0, addr := base0, align := ⟨al0⟩, kind := .Global, live := true,
+                     extra := { root := { children := [], permissions := List.replicate d0.length (.Unprot .Unique), «protected» := .No } } },
+                   { data := d1, addr := base1, align := ⟨al1⟩, kind := .Global, live := true,
+                     extra := { root := { children := [], permissions := List.replicate d1.length (.Unprot .Unique), «protected» := .No } } }],
+                _phantom := ⟨⟩ } },
+        accesses := [] },
+    intptrcast := { exposed := ⟨[]⟩ },
+    threads := [], active_thread := 0, synchronized_threads := ⟨[]⟩, locks := [],
+    global_ptrs := ⟨[]⟩, fn_ptrs := ⟨[]⟩, vtable_ptrs := ⟨[]⟩,
+    stdout := ⟨[]⟩, stderr := ⟨[]⟩ }
+
+/-- Single `.Stack` `MachTB` allocation carrying a 3-tag borrow tree matching `wState.memory.borrows`:
+root `[]` (`Unique`), child `[0]` (`Disabled`), and child `[1]` (strongly protected `Frozen`). -/
+def mkMachTBStack3 (data : List (Gen.AbstractByte Gen.TreeBorrowsProvenance))
+    (base : Int := mrBase) : Interp.MachTB :=
+  { prog := mrProg,
+    mem :=
+      { memory :=
+          { params := { implicit_writes := false },
+            mem :=
+              { allocations :=
+                  [{ data := data, addr := base, align := ⟨1⟩, kind := .Stack, live := true,
+                     extra :=
+                       { root :=
+                           { children :=
+                               [{ children := [],
+                                  permissions := List.replicate data.length (.Unprot .Disabled),
+                                  «protected» := .No },
+                                { children := [],
+                                  permissions := List.replicate data.length (.Prot (.Frozen true)),
+                                  «protected» := .Strong }],
+                             permissions := List.replicate data.length (.Unprot .Unique),
+                             «protected» := .No } } }],
+                _phantom := ⟨⟩ } },
+        accesses := [] },
+    intptrcast := { exposed := ⟨[]⟩ },
+    threads := [], active_thread := 0, synchronized_threads := ⟨[]⟩, locks := [],
+    global_ptrs := ⟨[]⟩, fn_ptrs := ⟨[]⟩, vtable_ptrs := ⟨[]⟩,
+    stdout := ⟨[]⟩, stderr := ⟨[]⟩ }
+
 def mrPtr (off : Int) (base : Int := mrBase) : Interp.Ptr := ⟨base + off, some (⟨0⟩, ())⟩
+def mrPtr2 (aid : Int) (off : Int) (base : Int) : Interp.Ptr := ⟨base + off, some (⟨aid⟩, ())⟩
 /-- `MachTB` pointer using Tree Borrows provenance (`spec/mem/tree_borrows/memory.md`):
 > "type TreeBorrowsProvenance = (AllocId, Path);" -/
 def mrPtrTB (off : Int) (path : List Int := []) (base : Int := mrBase) :
     Gen.ThinPointer Gen.TreeBorrowsProvenance :=
   ⟨base + off, some (⟨0⟩, path)⟩
+def mrPtrTB2 (aid : Int) (off : Int) (path : List Int := []) (base : Int) :
+    Gen.ThinPointer Gen.TreeBorrowsProvenance :=
+  ⟨base + off, some (⟨aid⟩, path)⟩
 
 /-! ### 0.2 Universal Alignment, Zero-Length, Uninhabited, and Enum/Union Laws (`Mach` & `MachTB`) -/
 
@@ -1196,6 +1278,49 @@ theorem mr_tbm_store_single (tbm : Interp.TBM)
       Int.toNat_natCast, hAcc, hWr, hSet]
     rfl
 
+/-- Concrete MiniRust alignment-dependence witness for `DIV-MR-UNDERALIGNED-VOLATILE`:
+loading `u32` (`requiresAlign = true`) from an align-1 8-byte global `[1..8]` at offset `0`
+succeeds (`0x04030201`) when placed at 4-aligned base `0x1000` and faults UB when placed at
+odd base `0x1001`, on BOTH `Mach` and `MachTB`. -/
+theorem mr_load_u32_align1_base_parity :
+    let bs : List Interp.Byte := mrPlain [1, 2, 3, 4, 5, 6, 7, 8]
+    let bsTB : List (Gen.AbstractByte Gen.TreeBorrowsProvenance) := mrPlain [1, 2, 3, 4, 5, 6, 7, 8]
+    (∃ m1 mtb1,
+      mrLoad true (mkMach bs .Global true 0x1000 1) (mrPtr 0 0x1000) mrU32Ty = .ok (.Int 0x04030201, m1) ∧
+      mrLoadTB true (mkMachTB bsTB (.Unprot .Unique) .Global true 0x1000 1) (mrPtrTB 0 [] 0x1000) mrU32Ty = .ok (.Int 0x04030201, mtb1)) ∧
+    mrLoad true (mkMach bs .Global true 0x1001 1) (mrPtr 0 0x1001) mrU32Ty = .error (.ub "load from a misaligned pointer") ∧
+    mrLoadTB true (mkMachTB bsTB (.Unprot .Unique) .Global true 0x1001 1) (mrPtrTB 0 [] 0x1001) mrU32Ty = .error (.ub "load from a misaligned pointer") := by
+  dsimp only
+  let bs : List Interp.Byte := mrPlain [1, 2, 3, 4, 5, 6, 7, 8]
+  let bsTB : List (Gen.AbstractByte Gen.TreeBorrowsProvenance) := mrPlain [1, 2, 3, 4, 5, 6, 7, 8]
+  let m0 := mkMach bs .Global true 0x1000 1
+  let mtb0 := mkMachTB bsTB (.Unprot .Unique) .Global true 0x1000 1
+  let aM : Gen.Allocation Unit Unit := { data := bs, addr := 0x1000, align := ⟨1⟩, kind := .Global, live := true, extra := () }
+  let aTB : Gen.Allocation Gen.Path Gen.TreeBorrowsAllocationExtra :=
+    { data := bsTB, addr := 0x1000, align := ⟨1⟩, kind := .Global, live := true,
+      extra := ⟨{ children := [], permissions := List.replicate bsTB.length (.Unprot .Unique), «protected» := .No }⟩ }
+  have hBmOk := (mr_bm_load_single m0.mem.memory aM 0x1000 0 4 ⟨4⟩ rfl rfl rfl (by decide) (by decide)).2 (by decide)
+  have hTbmOk := (mr_tbm_load_single mtb0.mem.memory aTB 0x1000 0 4 ⟨4⟩ rfl rfl rfl (by decide) rfl (by decide)).2 (by decide)
+  have hVal : (Interp.leValue [1, 2, 3, 4] : Int) = 0x04030201 := by decide
+  have hDecM : Interp.Type.decode mrU32Ty ((aM.data.drop 0).take 4) = .ok (some (.Int 0x04030201)) := by
+    rw [← hVal]; rfl
+  have hDecTB : Interp.Type.decodeM (M := Interp.TBM) mrU32Ty ((aTB.data.drop 0).take 4) = .ok (some (.Int 0x04030201)) := by
+    rw [← hVal]; rfl
+  let cm' : Gen.ConcurrentMemory Interp.BM :=
+    { m0.mem with accesses := m0.mem.accesses ++ [⟨.Load, .None, (0x1000 : Int), ⟨4⟩⟩] }
+  let cmtb' : Gen.ConcurrentMemory Interp.TBM :=
+    { mtb0.mem with accesses := mtb0.mem.accesses ++ [⟨.Load, .None, (0x1000 : Int), ⟨4⟩⟩] }
+  have hChk := mr_uint_encode_and_check .u32 0x04030201 (by decide) (some { m0 with mem := cm' }) (some { mtb0 with mem := cmtb' })
+  have hCm : Interp.CM.load m0.mem (mrPtr 0 0x1000) ⟨4⟩ ⟨4⟩ .None = .ok ((aM.data.drop 0).take 4, cm') := by
+    have hBm' : Interp.BM.load m0.mem.memory (mrPtr 0 0x1000) ⟨4⟩ ⟨4⟩ = .ok ((aM.data.drop 0).take 4, m0.mem.memory) := hBmOk
+    simp only [Interp.CM.load, hBm', bind, Bind.bind, Except.bind, pure, Pure.pure, Except.pure]; rfl
+  have hCmtb : Interp.ConcurrentMemory.load mtb0.mem (mrPtrTB 0 [] 0x1000) ⟨4⟩ ⟨4⟩ .None = .ok ((aTB.data.drop 0).take 4, cmtb') := by
+    have hOp : Interp.MemoryOps.load mtb0.mem.memory (mrPtrTB 0 [] 0x1000) ⟨4⟩ ⟨4⟩ = .ok ((aTB.data.drop 0).take 4, mtb0.mem.memory) := hTbmOk
+    simp only [Interp.ConcurrentMemory.load, hOp, bind, Bind.bind, Except.bind, pure, Pure.pure, Except.pure]; rfl
+  refine ⟨⟨{ m0 with mem := cm' }, { mtb0 with mem := cmtb' },
+    mrLoad_u32_eq true m0 (mrPtr 0 0x1000) _ cm' 0x04030201 hCm hDecM hChk.1,
+    mrLoadTB_u32_eq true mtb0 (mrPtrTB 0 [] 0x1000) _ cmtb' 0x04030201 hCmtb hDecTB hChk.2.1⟩, rfl, rfl⟩
+
 /-- Non-vacuity instantiation of Part 0 universal MiniRust laws (on both `Mach` and `MachTB`). -/
 theorem part0_non_vacuity_instances :
     mrLoad true (mkMach (mrPlain [0, 0, 0, 0])) (mrPtr 1) mrU32Ty =
@@ -1349,7 +1474,8 @@ def wBody : CapturedMir :=
         wDecl (.rawPtr .mut (.adt "mr::NonZeroU32" [])) 17,      -- _16: *mut NonZero<u32> (G100=0)
         wDecl (.uint .u8) 1,                                     -- _17: u8
         wDecl (.rawPtr .mut (.adt "mr::AlignedZst4" [])) 18,     -- _18: *mut AlignedZst4 (G100+1 misaligned)
-        wDecl (.adt "mr::AlignedZst4" []) 16 ],                  -- _19: AlignedZst4
+        wDecl (.adt "mr::AlignedZst4" []) 16,                    -- _19: AlignedZst4
+        wDecl (.rawPtr .mut .never) 8 ],                         -- _20: *mut ! (G100)
     basicBlocks := [],
     fnAbi := wFnAbi,
     layouts := wLayouts,
@@ -1383,7 +1509,8 @@ def wState : MachineState :=
             .init (.ptr ⟨100, 0⟩ 8),
             .uninit,
             .init (.ptr ⟨100, 1⟩ 8),
-            .uninit ] },
+            .uninit,
+            .init (.ptr ⟨100, 0⟩ 8) ] },
     memory :=
       { emptyMemory with
         globals := wBody.allocations,
@@ -1439,6 +1566,49 @@ def RelPtr (ga : CapturedAllocation) (off base : Nat)
   tPtr = .ptr ⟨ga.allocId, off⟩ 8 ∧
   mPtr = ⟨((base + off : Nat) : Int), some (⟨0⟩, ())⟩ ∧
   mPtrTB = ⟨((base + off : Nat) : Int), some (⟨0⟩, [])⟩
+
+/-- Two-allocation global relation (`Trusted ↔ Mach`): relates two live globals (`g0` at alloc 0
+with base `base0`, `g1` at alloc 1 with base `base1`). -/
+def RelGlobalAlloc2 (g0 : CapturedAllocation) (base0 : Nat)
+    (g1 : CapturedAllocation) (base1 : Nat) (m : Interp.Mach) : Prop :=
+  g0.relocations = [] ∧ g1.relocations = [] ∧
+  ∃ a0 a1, m.mem.memory.allocations = [a0, a1] ∧
+    a0.live = true ∧ a0.addr = (base0 : Int) ∧ a0.align.bytes = g0.align.bytes ∧ a0.data = globalToMRBytes g0 ∧
+    a1.live = true ∧ a1.addr = (base1 : Int) ∧ a1.align.bytes = g1.align.bytes ∧ a1.data = globalToMRBytes g1
+
+/-- Two-allocation global relation (`Trusted ↔ MachTB`): both globals have reachable `Unique` roots. -/
+def RelGlobalAllocTB2 (g0 : CapturedAllocation) (base0 : Nat)
+    (g1 : CapturedAllocation) (base1 : Nat) (mtb : Interp.MachTB) : Prop :=
+  g0.relocations = [] ∧ g1.relocations = [] ∧
+  ∃ a0 a1, mtb.mem.memory.mem.allocations = [a0, a1] ∧
+    a0.live = true ∧ a0.addr = (base0 : Int) ∧ a0.align.bytes = g0.align.bytes ∧ a0.data = globalToMRBytes g0 ∧
+    a0.extra.root = { children := [], permissions := List.replicate a0.data.length (.Unprot .Unique), «protected» := .No } ∧
+    a1.live = true ∧ a1.addr = (base1 : Int) ∧ a1.align.bytes = g1.align.bytes ∧ a1.data = globalToMRBytes g1 ∧
+    a1.extra.root = { children := [], permissions := List.replicate a1.data.length (.Unprot .Unique), «protected» := .No }
+
+/-- Stack allocation + 3-tag Tree Borrows relation (`Trusted ↔ MachTB`): relates a `Trusted` byte-array
+local (`locIdx`) and its 3 borrow entries (`tagDis` `.disabled`, `tagFroz` `.frozen` with an active
+protector, `tagUniq` `.unique`) to a live `.Stack` `MachTB` allocation carrying identical bytes and
+the corresponding 3-node tree (root `[]` `Unique`, child `[0]` `Disabled`, child `[1]` strongly
+protected `Frozen`). -/
+def RelStackTB3 (s : MachineState) (locIdx tagDis tagFroz tagUniq : Nat) (bs : List UInt8)
+    (m : Interp.Mach) (mtb : Interp.MachTB) : Prop :=
+  get? s.frame.locals locIdx = .some (.init (.aggregate 0 (bs.map (fun b => .scalar ⟨b.toNat, 1⟩)))) ∧
+  (∃ bD bF bU pId,
+    lookupBorrow s.memory.borrows tagDis = .some bD ∧ bD.targetLocal = locIdx ∧ bD.perm = .disabled ∧
+    bD.rangeOffset = 0 ∧ bD.rangeLen = bs.length ∧
+    lookupBorrow s.memory.borrows tagFroz = .some bF ∧ bF.targetLocal = locIdx ∧ bF.perm = .frozen ∧
+    bF.rangeOffset = 0 ∧ bF.rangeLen = bs.length ∧ bF.protector = .some pId ∧ pId ∈ s.memory.activeProtectors ∧
+    lookupBorrow s.memory.borrows tagUniq = .some bU ∧ bU.targetLocal = locIdx ∧ bU.perm = .unique ∧
+    bU.rangeOffset = 0 ∧ bU.rangeLen = bs.length) ∧
+  (∃ aM, m.mem.memory.allocations = [aM] ∧ aM.kind = .Stack ∧ aM.live = true ∧ aM.data = mrPlain bs) ∧
+  (∃ aTB, mtb.mem.memory.mem.allocations = [aTB] ∧ aTB.kind = .Stack ∧ aTB.live = true ∧ aTB.data = mrPlain bs ∧
+    aTB.extra.root =
+      { children :=
+          [{ children := [], permissions := List.replicate bs.length (.Unprot .Disabled), «protected» := .No },
+           { children := [], permissions := List.replicate bs.length (.Prot (.Frozen true)), «protected» := .Strong }],
+        permissions := List.replicate bs.length (.Unprot .Unique),
+        «protected» := .No })
 
 def simRigidTy : SimUintTy → RigidTy
   | .u8 => .uint .u8
@@ -1865,6 +2035,7 @@ theorem sim_rawPtr_load_uint_mr_tb
         evalRawPtrLoadCall isVolatile requiresAlign s target wBody.localDecls wLayouts argOps
           [tPtr] s.frame.locals { local_ := destLoc, projection := [] } (.some targetBb) =
           MirStepNode.step s' ∧
+        lookupGlobalAlloc s'.memory.globals ga.allocId = .some ga ∧
         get? s'.frame.locals destLoc = .some (.init (.scalar ⟨Interp.leValue ds, u.width⟩)) ∧
         mrLoad requiresAlign m mPtr u.mrTy = .ok (.Int (Interp.leValue ds), m') ∧
         mrLoadTB requiresAlign mtb mPtrTB u.mrTy = .ok (.Int (Interp.leValue ds), mtb') ∧
@@ -2181,7 +2352,7 @@ theorem sim_rawPtr_load_uint_mr_tb
     have hChk := mr_uint_encode_and_check u (Interp.leValue ds) hValLt
       (some { m with mem := cm' }) (some { mtb with mem := cmtb' })
     refine ⟨s', { m with mem := cm' }, { mtb with mem := cmtb' }, hStepT,
-      hGetNew, ?_, ?_,
+      hGlob, hGetNew, ?_, ?_,
       ⟨hRel0, hPow2, allocM, hAllM, hLiveM, hAddrM, hAlignM, hDataM⟩,
       ⟨hRel0, allocTB, hAllTB, hLiveTB, hAddrTB, hAlignTB, hDataTB, hRootTB⟩⟩
     · cases requiresAlign <;>
@@ -2570,17 +2741,19 @@ global allocation & pointer (`RelGlobalAlloc`, `RelGlobalAllocTB`, `RelPtr`):
 theorem uninhabited_load_store_parity
     (isVolatile requiresAlign : Bool) (s : MachineState) (ga : CapturedAllocation) (base off : Nat)
     (target : ResolvedCallTarget) (decls : List LocalDecl) (layouts : LayoutTable)
-    (argOps : List Operand) (ptrVal storedVal : Value) (locals' : List LocalSlot)
-    (dest : Place) (targetOpt : Option BasicBlockIdx) (isNull : Bool)
+    (argOps : List Operand) (elemTy : RigidTy) (ptrVal storedVal : Value) (locals' : List LocalSlot)
+    (dest : Place) (targetOpt : Option BasicBlockIdx)
     (m : Interp.Mach) (mPtr : Interp.Ptr) (mVal : Interp.Val)
     (mtb : Interp.MachTB) (mPtrTB : Gen.ThinPointer Gen.TreeBorrowsProvenance)
     (mValTB : Gen.Value Interp.TBM)
-    (_hRelM : RelGlobalAlloc ga base m) (_hRelTB : RelGlobalAllocTB ga base mtb)
-    (_hRelPtr : RelPtr ga off base ptrVal mPtr mPtrTB)
-    (hNull : isNullThinPtr s.memory (layoutPointerBytes layouts) ptrVal = .some isNull)
-    (hPt : resolveIntrinsicPointeeTy? target decls layouts argOps = .some .never)
+    (hPtrBytes : layoutPointerBytes layouts = 8)
+    (hNoBor0 : lookupBorrow s.memory.borrows ga.allocId = .none)
+    (hGlob : lookupGlobalAlloc s.memory.globals ga.allocId = .some ga)
+    (hRelPtr : RelPtr ga off base ptrVal mPtr mPtrTB)
+    (hPt : resolveIntrinsicPointeeTy? target decls layouts argOps = .some elemTy)
+    (hSized : isUnsizedRigidTy 8 elemTy = false)
     (hUninh : isUninhabitedTy decls layouts 8
-      (resolveIntrinsicPointeeFullTy decls layouts argOps .never) = true) :
+      (resolveIntrinsicPointeeFullTy decls layouts argOps elemTy) = true) :
     evalRawPtrLoadCall isVolatile requiresAlign s target decls layouts argOps [ptrVal]
       locals' dest targetOpt = MirStepNode.fail .ub ∧
     mrLoad requiresAlign m mPtr mrNeverTy =
@@ -2593,13 +2766,19 @@ theorem uninhabited_load_store_parity
       .error (.specPanic "trying to store a value which is ill-formed for its type") ∧
     mrStoreTB requiresAlign mtb mPtrTB mValTB mrNeverTy =
       .error (.specPanic "trying to store a value which is ill-formed for its type") := by
-  refine ⟨?_, mr_load_never_ub requiresAlign m mPtr, mr_loadTB_never_ub requiresAlign mtb mPtrTB,
-          ?_, mr_store_never_specPanic requiresAlign m mPtr mVal,
-          mr_storeTB_never_specPanic requiresAlign mtb mPtrTB mValTB⟩
+  rcases hRelPtr with ⟨rfl, rfl, rfl⟩
+  have hTag0 : ({ allocId := ga.allocId, offsetBytes := off } : ProvenancePtr).tag = ga.allocId := rfl
+  have hBacked : isBackedPtr s.memory ⟨ga.allocId, off⟩ = true := by
+    unfold isBackedPtr; simp only [hTag0, hNoBor0, hGlob]
+  have hNull : isNullThinPtr s.memory (layoutPointerBytes layouts) (.ptr ⟨ga.allocId, off⟩ 8) = .some false := by
+    unfold isNullThinPtr; simp only [hPtrBytes, hBacked, Bool.not_true, Bool.and_false]
+  refine ⟨?_, mr_load_never_ub requiresAlign m _, mr_loadTB_never_ub requiresAlign mtb _,
+          ?_, mr_store_never_specPanic requiresAlign m _ mVal,
+          mr_storeTB_never_specPanic requiresAlign mtb _ mValTB⟩
   · unfold evalRawPtrLoadCall
-    simp only [hNull, hPt, hUninh]
+    simp only [hNull, hPt, hSized, hUninh]
   · unfold evalRawPtrStoreCall
-    simp only [hNull, hPt, hUninh]
+    simp only [hNull, hPt, hSized, hUninh]
 
 /-- Universal P0-1 sparse fieldless enum correspondence (`Sparse { A = 0, B = 2 }`): for EVERY byte
 `b : UInt8` and BOTH `BasicMemory` and `TreeBorrowsMemory`, `Trusted.validateMultiVariantTagBytes`
@@ -2766,19 +2945,27 @@ theorem w_unaligned_load_store_u32 :
       mrLoad false m1 (mrPtr 1) mrU32Ty = .ok (.Int 0x11223344, m2) ∧
       mrLoadTB false mtb1 (mrPtrTB 1) mrU32Ty = .ok (.Int 0x11223344, mtb2) ∧
       RelGlobalAlloc ga1 0x1000 m2 ∧ RelGlobalAllocTB ga1 0x1000 mtb2) ∧
-    (∃ s1 s2,
+    (∃ s1 s2 ga1 m1 m2 mtb1 mtb2,
+      RelGlobalAlloc g102 0x1000 m0 ∧ RelGlobalAllocTB g102 0x1000 mtb0 ∧
       evalTerminator wState
         (callTerm "core::intrinsics::unaligned_volatile_store" [.uint .u32]
           [.constant { ty := { kind := .rawPtr .mut (.uint .u32), layoutIdx := 7 }, val := .scalar (.ptr ⟨102, 1⟩ 8) },
            .constant { ty := { kind := .uint .u32, layoutIdx := 2 }, val := .scalar (.int ⟨0x11223344, 4⟩) }]
           { local_ := 1, projection := [] } (.some 1))
         (.some wBody) = MirStepNode.step s1 ∧
+      lookupGlobalAlloc s1.memory.globals 102 = .some ga1 ∧
+      mrStore false m0 (mrPtr 1) (.Int 0x11223344) mrU32Ty = .ok m1 ∧
+      mrStoreTB false mtb0 (mrPtrTB 1) (.Int 0x11223344) mrU32Ty = .ok mtb1 ∧
+      RelGlobalAlloc ga1 0x1000 m1 ∧ RelGlobalAllocTB ga1 0x1000 mtb1 ∧
       evalTerminator s1
         (callTerm "core::intrinsics::unaligned_volatile_load" [.uint .u32]
           [.constant { ty := { kind := .rawPtr .not (.uint .u32), layoutIdx := 7 }, val := .scalar (.ptr ⟨102, 1⟩ 8) }]
           { local_ := 0, projection := [] } (.some 2))
         (.some wBody) = MirStepNode.step s2 ∧
-      get? s2.frame.locals 0 = .some (.init (.scalar ⟨0x11223344, 4⟩))) := by
+      get? s2.frame.locals 0 = .some (.init (.scalar ⟨0x11223344, 4⟩)) ∧
+      mrLoad false m1 (mrPtr 1) mrU32Ty = .ok (.Int 0x11223344, m2) ∧
+      mrLoadTB false mtb1 (mrPtrTB 1) mrU32Ty = .ok (.Int 0x11223344, mtb2) ∧
+      RelGlobalAlloc ga1 0x1000 m2 ∧ RelGlobalAllocTB ga1 0x1000 mtb2) := by
   dsimp only
   let g102 := wMutGlobal 102 [some 1, some 2, some 3, some 4, some 5, some 6, some 7, some 8] 4
   let m0 := mkMach (globalToMRBytes g102) .Global
@@ -2842,7 +3029,7 @@ theorem w_unaligned_load_store_u32 :
     hRelM1 hRelTB1 ⟨by rw [hGa1Eq]; rfl, rfl, rfl⟩
     rfl rfl rfl ⟨.uninit, by rw [hS1Eq]; rfl, by intro h; cases h⟩ (by rw [hS1Eq]; rfl)).2.2.2
     [0x44, 0x33, 0x22, 0x11] rfl (by rw [hGa1Eq]; decide) (by rw [hGa1Eq]; rfl)
-  obtain ⟨s2, m2, mtb2, hT2, hLoc2, hM2, hTB2, hRelM2, hRelTB2⟩ := hSimLd
+  obtain ⟨s2, m2, mtb2, hT2, _, hLoc2, hM2, hTB2, hRelM2, hRelTB2⟩ := hSimLd
   have hTerm2 : evalTerminator s1
       (callTerm "core::ptr::read_unaligned" [.uint .u32]
         [.constant { ty := { kind := .rawPtr .not (.uint .u32), layoutIdx := 7 }, val := .scalar (.ptr ⟨102, 1⟩ 8) }]
@@ -2860,8 +3047,256 @@ theorem w_unaligned_load_store_u32 :
           [.ptr ⟨102, 1⟩ 8] s1.frame.locals { local_ := 0, projection := [] } (.some 2) := by
       rw [hS1Eq, hGa1Eq]; rfl
     rw [hEq]; exact hT2
+  have hSimStV := (sim_rawPtr_store_uint_mr_tb .u32 true false wState g102 0x1000 1 0x11223344
+    { defPath := "core::intrinsics::unaligned_volatile_store", typeArgs := [.uint .u32], fnSig := .none, isIndirect := false }
+    [.constant { ty := { kind := .rawPtr .mut (.uint .u32), layoutIdx := 7 }, val := .scalar (.ptr ⟨102, 1⟩ 8) },
+     .constant { ty := { kind := .uint .u32, layoutIdx := 2 }, val := .scalar (.int ⟨0x11223344, 4⟩) }]
+    1 1 m0 mtb0 (.ptr ⟨102, 1⟩ 8) (mrPtr 1) (mrPtrTB 1)
+    (by decide) rfl (fun h => nomatch h) (fun h => nomatch h) (by decide) rfl rfl hRelM0 hRelTB0 ⟨rfl, rfl, rfl⟩
+    rfl rfl rfl ⟨.uninit, rfl, by intro h; cases h⟩ rfl).2.2 rfl (by decide)
+  obtain ⟨sv1, gav1, mv1, mtbv1, hTV1, hLuV1, hGav1Eq, hMV1, hTBV1, hRelMV1, hRelTBV1⟩ := hSimStV
+  have hTermV1 : evalTerminator wState
+      (callTerm "core::intrinsics::unaligned_volatile_store" [.uint .u32]
+        [.constant { ty := { kind := .rawPtr .mut (.uint .u32), layoutIdx := 7 }, val := .scalar (.ptr ⟨102, 1⟩ 8) },
+         .constant { ty := { kind := .uint .u32, layoutIdx := 2 }, val := .scalar (.int ⟨0x11223344, 4⟩) }]
+        { local_ := 1, projection := [] } (.some 1))
+      (.some wBody) = MirStepNode.step sv1 := Eq.trans rfl hTV1
+  have hSV1Eq : sv1 = s1 := by
+    have hEqV : evalTerminator wState
+        (callTerm "core::intrinsics::unaligned_volatile_store" [.uint .u32]
+          [.constant { ty := { kind := .rawPtr .mut (.uint .u32), layoutIdx := 7 }, val := .scalar (.ptr ⟨102, 1⟩ 8) },
+           .constant { ty := { kind := .uint .u32, layoutIdx := 2 }, val := .scalar (.int ⟨0x11223344, 4⟩) }]
+          { local_ := 1, projection := [] } (.some 1))
+        (.some wBody) = MirStepNode.step s1 := by rw [hS1Eq, hGa1Eq]; rfl
+    rw [hEqV] at hTermV1; injection hTermV1 with hs; injection hs with hs; exact hs.symm
+  have hSimLdV := (sim_rawPtr_load_uint_mr_tb .u32 true false sv1 gav1 0x1000 1
+    { defPath := "core::intrinsics::unaligned_volatile_load", typeArgs := [.uint .u32], fnSig := .none, isIndirect := false }
+    [.constant { ty := { kind := .rawPtr .not (.uint .u32), layoutIdx := 7 }, val := .scalar (.ptr ⟨102, 1⟩ 8) }]
+    0 2 mv1 mtbv1 (.ptr ⟨102, 1⟩ 8) (mrPtr 1) (mrPtrTB 1)
+    (by rw [hGav1Eq]; decide) (fun h => nomatch h) (fun h => nomatch h)
+    (by rw [hSV1Eq, hS1Eq, hGav1Eq]; rfl)
+    (by have ha : gav1.allocId = g102.allocId := (by rw [hGav1Eq]); rw [ha]; exact hLuV1)
+    hRelMV1 hRelTBV1 ⟨by rw [hGav1Eq]; rfl, rfl, rfl⟩
+    rfl rfl rfl ⟨.uninit, by rw [hSV1Eq, hS1Eq]; rfl, by intro h; cases h⟩ (by rw [hSV1Eq, hS1Eq]; rfl)).2.2.2
+    [0x44, 0x33, 0x22, 0x11] rfl (by rw [hGav1Eq]; decide) (by rw [hGav1Eq]; rfl)
+  obtain ⟨sv2, mv2, mtbv2, hTV2, _, hLocV2, hMV2, hTBV2, hRelMV2, hRelTBV2⟩ := hSimLdV
+  have hTermV2 : evalTerminator sv1
+      (callTerm "core::intrinsics::unaligned_volatile_load" [.uint .u32]
+        [.constant { ty := { kind := .rawPtr .not (.uint .u32), layoutIdx := 7 }, val := .scalar (.ptr ⟨102, 1⟩ 8) }]
+        { local_ := 0, projection := [] } (.some 2))
+      (.some wBody) = MirStepNode.step sv2 := by
+    have hEq : evalTerminator sv1
+        (callTerm "core::intrinsics::unaligned_volatile_load" [.uint .u32]
+          [.constant { ty := { kind := .rawPtr .not (.uint .u32), layoutIdx := 7 }, val := .scalar (.ptr ⟨102, 1⟩ 8) }]
+          { local_ := 0, projection := [] } (.some 2))
+        (.some wBody) =
+        evalRawPtrLoadCall true false sv1
+          { defPath := "core::intrinsics::unaligned_volatile_load", typeArgs := [.uint .u32], fnSig := .none, isIndirect := false }
+          wBody.localDecls wLayouts
+          [.constant { ty := { kind := .rawPtr .not (.uint .u32), layoutIdx := 7 }, val := .scalar (.ptr ⟨102, 1⟩ 8) }]
+          [.ptr ⟨102, 1⟩ 8] sv1.frame.locals { local_ := 0, projection := [] } (.some 2) := by
+      rw [hSV1Eq, hS1Eq, hGa1Eq]; rfl
+    rw [hEq]; exact hTV2
   exact ⟨⟨s1, s2, ga1, m1, m2, mtb1, mtb2, hRelM0, hRelTB0, hTerm1, hLu1, hM1, hTB1, hRelM1, hRelTB1,
-    hTerm2, hLoc2, hM2, hTB2, hRelM2, hRelTB2⟩, ⟨_, _, rfl, rfl, rfl⟩⟩
+    hTerm2, hLoc2, hM2, hTB2, hRelM2, hRelTB2⟩,
+    ⟨sv1, sv2, gav1, mv1, mv2, mtbv1, mtbv2, hRelM0, hRelTB0, hTermV1, hLuV1, hMV1, hTBV1, hRelMV1, hRelTBV1,
+     hTermV2, hLocV2, hMV2, hTBV2, hRelMV2, hRelTBV2⟩⟩
+
+/-- Direct 3-way non-vacuity instantiation of ALL remaining simulation arms across `Trusted`, `Mach`,
+and `MachTB`:
+1. `.u8` store + load (`sim_rawPtr_store_uint_mr_tb .u8` + `sim_rawPtr_load_uint_mr_tb .u8` on `G102+3`),
+2. Arm 1 (misaligned): aligned `volatile_load`/`volatile_store::<u32>` at `G100+1` -> UB on all 3,
+3. Arm 2 (OOB): aligned `volatile_load`/`volatile_store::<u32>` at `G100+4` -> UB on all 3,
+4. Arm 3 (uninit): `volatile_load::<u32>` on uninit `G103+0` -> UB on all 3! -/
+theorem w_sim_arms_and_u8_non_vacuity :
+    let g100 := wMutGlobal 100 [some 0, some 0, some 0, some 0] 4
+    let g102 := wMutGlobal 102 [some 1, some 2, some 3, some 4, some 5, some 6, some 7, some 8] 4
+    let g103 := wMutGlobal 103 [none, none, none, none] 4
+    let m100 := mkMach (globalToMRBytes g100) .Global
+    let mtb100 := mkMachTB (globalToMRBytes g100) (.Unprot .Unique) .Global
+    let m102 := mkMach (globalToMRBytes g102) .Global
+    let mtb102 := mkMachTB (globalToMRBytes g102) (.Unprot .Unique) .Global
+    let m103 := mkMach (globalToMRBytes g103) .Global
+    let mtb103 := mkMachTB (globalToMRBytes g103) (.Unprot .Unique) .Global
+    -- 1. .u8 store + load roundtrip via sims
+    (∃ s1 s2 ga1 m1 m2 mtb1 mtb2,
+      RelGlobalAlloc g102 0x1000 m102 ∧ RelGlobalAllocTB g102 0x1000 mtb102 ∧
+      evalRawPtrStoreCall true true wState
+        { defPath := "core::intrinsics::volatile_store", typeArgs := [.uint .u8], fnSig := .none, isIndirect := false }
+        wBody.localDecls wLayouts
+        [.constant { ty := { kind := .rawPtr .mut (.uint .u8), layoutIdx := 20 }, val := .scalar (.ptr ⟨102, 3⟩ 8) },
+         .constant { ty := { kind := .uint .u8, layoutIdx := 1 }, val := .scalar (.int ⟨0x7E, 1⟩) }]
+        [.ptr ⟨102, 3⟩ 8, .scalar ⟨0x7E, 1⟩] wState.frame.locals { local_ := 1, projection := [] } (.some 1) =
+        MirStepNode.step s1 ∧
+      lookupGlobalAlloc s1.memory.globals 102 = .some ga1 ∧
+      mrStore true m102 (mrPtr 3) (.Int 0x7E) mrU8Ty = .ok m1 ∧
+      mrStoreTB true mtb102 (mrPtrTB 3) (.Int 0x7E) mrU8Ty = .ok mtb1 ∧
+      RelGlobalAlloc ga1 0x1000 m1 ∧ RelGlobalAllocTB ga1 0x1000 mtb1 ∧
+      evalRawPtrLoadCall true true s1
+        { defPath := "core::intrinsics::volatile_load", typeArgs := [.uint .u8], fnSig := .none, isIndirect := false }
+        wBody.localDecls wLayouts
+        [.constant { ty := { kind := .rawPtr .not (.uint .u8), layoutIdx := 20 }, val := .scalar (.ptr ⟨102, 3⟩ 8) }]
+        [.ptr ⟨102, 3⟩ 8] s1.frame.locals { local_ := 17, projection := [] } (.some 2) =
+        MirStepNode.step s2 ∧
+      lookupGlobalAlloc s2.memory.globals 102 = .some ga1 ∧
+      get? s2.frame.locals 17 = .some (.init (.scalar ⟨0x7E, 1⟩)) ∧
+      mrLoad true m1 (mrPtr 3) mrU8Ty = .ok (.Int 0x7E, m2) ∧
+      mrLoadTB true mtb1 (mrPtrTB 3) mrU8Ty = .ok (.Int 0x7E, mtb2)) ∧
+    -- 2. Arm 1: misaligned u32 load & store on G100+1
+    (evalRawPtrLoadCall true true wState
+        { defPath := "core::intrinsics::volatile_load", typeArgs := [.uint .u32], fnSig := .none, isIndirect := false }
+        wBody.localDecls wLayouts
+        [.constant { ty := { kind := .rawPtr .not (.uint .u32), layoutIdx := 7 }, val := .scalar (.ptr ⟨100, 1⟩ 8) }]
+        [.ptr ⟨100, 1⟩ 8] wState.frame.locals { local_ := 0, projection := [] } (.some 1) = MirStepNode.fail .ub ∧
+      (∃ msg, mrLoad true m100 (mrPtr 1) mrU32Ty = .error (.ub msg)) ∧
+      (∃ msg, mrLoadTB true mtb100 (mrPtrTB 1) mrU32Ty = .error (.ub msg)) ∧
+      evalRawPtrStoreCall true true wState
+        { defPath := "core::intrinsics::volatile_store", typeArgs := [.uint .u32], fnSig := .none, isIndirect := false }
+        wBody.localDecls wLayouts
+        [.constant { ty := { kind := .rawPtr .mut (.uint .u32), layoutIdx := 7 }, val := .scalar (.ptr ⟨100, 1⟩ 8) },
+         .constant { ty := { kind := .uint .u32, layoutIdx := 2 }, val := .scalar (.int ⟨1, 4⟩) }]
+        [.ptr ⟨100, 1⟩ 8, .scalar ⟨1, 4⟩] wState.frame.locals { local_ := 1, projection := [] } (.some 1) = MirStepNode.fail .ub ∧
+      (∃ msg, mrStore true m100 (mrPtr 1) (.Int 1) mrU32Ty = .error (.ub msg)) ∧
+      (∃ msg, mrStoreTB true mtb100 (mrPtrTB 1) (.Int 1) mrU32Ty = .error (.ub msg))) ∧
+    -- 3. Arm 2: OOB u32 load & store on G100+4
+    (evalRawPtrLoadCall true true wState
+        { defPath := "core::intrinsics::volatile_load", typeArgs := [.uint .u32], fnSig := .none, isIndirect := false }
+        wBody.localDecls wLayouts
+        [.constant { ty := { kind := .rawPtr .not (.uint .u32), layoutIdx := 7 }, val := .scalar (.ptr ⟨100, 4⟩ 8) }]
+        [.ptr ⟨100, 4⟩ 8] wState.frame.locals { local_ := 0, projection := [] } (.some 1) = MirStepNode.fail .ub ∧
+      (∃ msg, mrLoad true m100 (mrPtr 4) mrU32Ty = .error (.ub msg)) ∧
+      (∃ msg, mrLoadTB true mtb100 (mrPtrTB 4) mrU32Ty = .error (.ub msg)) ∧
+      evalRawPtrStoreCall true true wState
+        { defPath := "core::intrinsics::volatile_store", typeArgs := [.uint .u32], fnSig := .none, isIndirect := false }
+        wBody.localDecls wLayouts
+        [.constant { ty := { kind := .rawPtr .mut (.uint .u32), layoutIdx := 7 }, val := .scalar (.ptr ⟨100, 4⟩ 8) },
+         .constant { ty := { kind := .uint .u32, layoutIdx := 2 }, val := .scalar (.int ⟨1, 4⟩) }]
+        [.ptr ⟨100, 4⟩ 8, .scalar ⟨1, 4⟩] wState.frame.locals { local_ := 1, projection := [] } (.some 1) = MirStepNode.fail .ub ∧
+      (∃ msg, mrStore true m100 (mrPtr 4) (.Int 1) mrU32Ty = .error (.ub msg)) ∧
+      (∃ msg, mrStoreTB true mtb100 (mrPtrTB 4) (.Int 1) mrU32Ty = .error (.ub msg))) ∧
+    -- 4. Arm 3: uninit u32 load on G103+0
+    (evalRawPtrLoadCall true true wState
+        { defPath := "core::intrinsics::volatile_load", typeArgs := [.uint .u32], fnSig := .none, isIndirect := false }
+        wBody.localDecls wLayouts
+        [.constant { ty := { kind := .rawPtr .not (.uint .u32), layoutIdx := 7 }, val := .scalar (.ptr ⟨103, 0⟩ 8) }]
+        [.ptr ⟨103, 0⟩ 8] wState.frame.locals { local_ := 0, projection := [] } (.some 1) = MirStepNode.fail .ub ∧
+      (∃ msg, mrLoad true m103 (mrPtr 0) mrU32Ty = .error (.ub msg)) ∧
+      (∃ msg, mrLoadTB true mtb103 (mrPtrTB 0) mrU32Ty = .error (.ub msg))) := by
+  dsimp only
+  let g100 := wMutGlobal 100 [some 0, some 0, some 0, some 0] 4
+  let g102 := wMutGlobal 102 [some 1, some 2, some 3, some 4, some 5, some 6, some 7, some 8] 4
+  let g103 := wMutGlobal 103 [none, none, none, none] 4
+  let m100 := mkMach (globalToMRBytes g100) .Global
+  let mtb100 := mkMachTB (globalToMRBytes g100) (.Unprot .Unique) .Global
+  let m102 := mkMach (globalToMRBytes g102) .Global
+  let mtb102 := mkMachTB (globalToMRBytes g102) (.Unprot .Unique) .Global
+  let m103 := mkMach (globalToMRBytes g103) .Global
+  let mtb103 := mkMachTB (globalToMRBytes g103) (.Unprot .Unique) .Global
+  have hR100M : RelGlobalAlloc g100 0x1000 m100 := ⟨rfl, by decide, _, rfl, rfl, rfl, rfl, rfl⟩
+  have hR100TB : RelGlobalAllocTB g100 0x1000 mtb100 := ⟨rfl, _, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  have hR102M : RelGlobalAlloc g102 0x1000 m102 := ⟨rfl, by decide, _, rfl, rfl, rfl, rfl, rfl⟩
+  have hR102TB : RelGlobalAllocTB g102 0x1000 mtb102 := ⟨rfl, _, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  have hR103M : RelGlobalAlloc g103 0x1000 m103 := ⟨rfl, by decide, _, rfl, rfl, rfl, rfl, rfl⟩
+  have hR103TB : RelGlobalAllocTB g103 0x1000 mtb103 := ⟨rfl, _, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  -- 1. .u8 store + load
+  have hU8St := (sim_rawPtr_store_uint_mr_tb .u8 true true wState g102 0x1000 3 0x7E
+    { defPath := "core::intrinsics::volatile_store", typeArgs := [.uint .u8], fnSig := .none, isIndirect := false }
+    [.constant { ty := { kind := .rawPtr .mut (.uint .u8), layoutIdx := 20 }, val := .scalar (.ptr ⟨102, 3⟩ 8) },
+     .constant { ty := { kind := .uint .u8, layoutIdx := 1 }, val := .scalar (.int ⟨0x7E, 1⟩) }]
+    1 1 m102 mtb102 (.ptr ⟨102, 3⟩ 8) (mrPtr 3) (mrPtrTB 3)
+    (by decide) rfl (fun _ => by decide) (fun _ => by decide) (by decide) rfl rfl hR102M hR102TB ⟨rfl, rfl, rfl⟩
+    rfl rfl rfl ⟨.uninit, rfl, by intro h; cases h⟩ rfl).2.2 rfl (by decide)
+  obtain ⟨s1, ga1, m1, mtb1, hT1, hLu1, hGa1Eq, hM1, hTB1, hRM1, hRTB1⟩ := hU8St
+  have hS1B : lookupBorrow s1.memory.borrows ga1.allocId = .none ∧
+      (∃ slot, get? s1.frame.locals 17 = .some slot ∧ slot ≠ .dead) ∧
+      hasProtectedWriteConflict s1.memory.borrows s1.memory.activeProtectors 17 .none .nil 0 0 (length s1.memory.callStack) = false := by
+    have hEq : s1 = {
+        frame := ⟨1, 0, wState.frame.locals.set 1 (.init .unit)⟩,
+        memory := { wState.memory with globals :=
+          [wMutGlobal 100 [some 0, some 0, some 0, some 0] 4,
+           wImmGlobal 101 [some 1, some 0, some 0, some 0] 4,
+           ga1,
+           wMutGlobal 103 [none, none, none, none] 4,
+           wMutGlobal 104 [some 0x42, none, none, none] 4,
+           wMutGlobal 105 (List.replicate 16 (some 0)) 4,
+           wMutGlobal 106 [some 3] 4,
+           wMutGlobal 107 [some 1] 4,
+           wMutGlobal 108 [some 0] 4] } } := by
+      have h0 := hT1
+      have h1 : evalRawPtrStoreCall true true wState
+          { defPath := "core::intrinsics::volatile_store", typeArgs := [.uint .u8], fnSig := .none, isIndirect := false }
+          wBody.localDecls wLayouts
+          [.constant { ty := { kind := .rawPtr .mut (.uint .u8), layoutIdx := 20 }, val := .scalar (.ptr ⟨102, 3⟩ 8) },
+           .constant { ty := { kind := .uint .u8, layoutIdx := 1 }, val := .scalar (.int ⟨0x7E, 1⟩) }]
+          [.ptr ⟨102, 3⟩ 8, .scalar ⟨0x7E, 1⟩] wState.frame.locals { local_ := 1, projection := [] } (.some 1) =
+          MirStepNode.step {
+            frame := ⟨1, 0, wState.frame.locals.set 1 (.init .unit)⟩,
+            memory := { wState.memory with globals :=
+              [wMutGlobal 100 [some 0, some 0, some 0, some 0] 4,
+               wImmGlobal 101 [some 1, some 0, some 0, some 0] 4,
+               ga1,
+               wMutGlobal 103 [none, none, none, none] 4,
+               wMutGlobal 104 [some 0x42, none, none, none] 4,
+               wMutGlobal 105 (List.replicate 16 (some 0)) 4,
+               wMutGlobal 106 [some 3] 4,
+               wMutGlobal 107 [some 1] 4,
+               wMutGlobal 108 [some 0] 4] } } := by
+        rw [hGa1Eq]; rfl
+      have hEq01 := h0.symm.trans h1
+      injection hEq01 with hs; injection hs
+    refine ⟨by rw [hEq, hGa1Eq]; rfl, ⟨.uninit, by rw [hEq]; rfl, by intro h; cases h⟩, by rw [hEq]; rfl⟩
+  have hU8Ld := (sim_rawPtr_load_uint_mr_tb .u8 true true s1 ga1 0x1000 3
+    { defPath := "core::intrinsics::volatile_load", typeArgs := [.uint .u8], fnSig := .none, isIndirect := false }
+    [.constant { ty := { kind := .rawPtr .not (.uint .u8), layoutIdx := 20 }, val := .scalar (.ptr ⟨102, 3⟩ 8) }]
+    17 2 m1 mtb1 (.ptr ⟨102, 3⟩ 8) (mrPtr 3) (mrPtrTB 3)
+    (by rw [hGa1Eq]; decide) (fun _ => by rw [hGa1Eq]; decide) (fun _ => by decide)
+    hS1B.1 (by have ha : ga1.allocId = g102.allocId := (by rw [hGa1Eq]); rw [ha]; exact hLu1)
+    hRM1 hRTB1 ⟨by rw [hGa1Eq]; rfl, rfl, rfl⟩
+    rfl rfl rfl hS1B.2.1 hS1B.2.2).2.2.2 [0x7E] rfl (by rw [hGa1Eq]; decide) (by rw [hGa1Eq]; rfl)
+  obtain ⟨s2, m2, mtb2, hT2, hLu2, hLoc2, hM2, hTB2, _, _⟩ := hU8Ld
+  have hLu2' : lookupGlobalAlloc s2.memory.globals 102 = .some ga1 := by
+    have ha : ga1.allocId = 102 := by rw [hGa1Eq]; rfl
+    rwa [← ha]
+  -- 2. Arm 1: misaligned
+  have hMisLd := (sim_rawPtr_load_uint_mr_tb .u32 true true wState g100 0x1000 1
+    { defPath := "core::intrinsics::volatile_load", typeArgs := [.uint .u32], fnSig := .none, isIndirect := false }
+    [.constant { ty := { kind := .rawPtr .not (.uint .u32), layoutIdx := 7 }, val := .scalar (.ptr ⟨100, 1⟩ 8) }]
+    0 1 m100 mtb100 (.ptr ⟨100, 1⟩ 8) (mrPtr 1) (mrPtrTB 1)
+    (by decide) (fun _ => by decide) (fun _ => by decide) rfl rfl hR100M hR100TB ⟨rfl, rfl, rfl⟩
+    rfl rfl rfl ⟨.uninit, rfl, by intro h; cases h⟩ rfl).1 rfl
+  have hMisSt := (sim_rawPtr_store_uint_mr_tb .u32 true true wState g100 0x1000 1 1
+    { defPath := "core::intrinsics::volatile_store", typeArgs := [.uint .u32], fnSig := .none, isIndirect := false }
+    [.constant { ty := { kind := .rawPtr .mut (.uint .u32), layoutIdx := 7 }, val := .scalar (.ptr ⟨100, 1⟩ 8) },
+     .constant { ty := { kind := .uint .u32, layoutIdx := 2 }, val := .scalar (.int ⟨1, 4⟩) }]
+    1 1 m100 mtb100 (.ptr ⟨100, 1⟩ 8) (mrPtr 1) (mrPtrTB 1)
+    (by decide) rfl (fun _ => by decide) (fun _ => by decide) (by decide) rfl rfl hR100M hR100TB ⟨rfl, rfl, rfl⟩
+    rfl rfl rfl ⟨.uninit, rfl, by intro h; cases h⟩ rfl).1 rfl
+  -- 3. Arm 2: OOB
+  have hOobLd := (sim_rawPtr_load_uint_mr_tb .u32 true true wState g100 0x1000 4
+    { defPath := "core::intrinsics::volatile_load", typeArgs := [.uint .u32], fnSig := .none, isIndirect := false }
+    [.constant { ty := { kind := .rawPtr .not (.uint .u32), layoutIdx := 7 }, val := .scalar (.ptr ⟨100, 4⟩ 8) }]
+    0 1 m100 mtb100 (.ptr ⟨100, 4⟩ 8) (mrPtr 4) (mrPtrTB 4)
+    (by decide) (fun _ => by decide) (fun _ => by decide) rfl rfl hR100M hR100TB ⟨rfl, rfl, rfl⟩
+    rfl rfl rfl ⟨.uninit, rfl, by intro h; cases h⟩ rfl).2.1 rfl (by decide)
+  have hOobSt := (sim_rawPtr_store_uint_mr_tb .u32 true true wState g100 0x1000 4 1
+    { defPath := "core::intrinsics::volatile_store", typeArgs := [.uint .u32], fnSig := .none, isIndirect := false }
+    [.constant { ty := { kind := .rawPtr .mut (.uint .u32), layoutIdx := 7 }, val := .scalar (.ptr ⟨100, 4⟩ 8) },
+     .constant { ty := { kind := .uint .u32, layoutIdx := 2 }, val := .scalar (.int ⟨1, 4⟩) }]
+    1 1 m100 mtb100 (.ptr ⟨100, 4⟩ 8) (mrPtr 4) (mrPtrTB 4)
+    (by decide) rfl (fun _ => by decide) (fun _ => by decide) (by decide) rfl rfl hR100M hR100TB ⟨rfl, rfl, rfl⟩
+    rfl rfl rfl ⟨.uninit, rfl, by intro h; cases h⟩ rfl).2.1 rfl (by decide)
+  -- 4. Arm 3: uninit
+  have hUnLd := (sim_rawPtr_load_uint_mr_tb .u32 true true wState g103 0x1000 0
+    { defPath := "core::intrinsics::volatile_load", typeArgs := [.uint .u32], fnSig := .none, isIndirect := false }
+    [.constant { ty := { kind := .rawPtr .not (.uint .u32), layoutIdx := 7 }, val := .scalar (.ptr ⟨103, 0⟩ 8) }]
+    0 1 m103 mtb103 (.ptr ⟨103, 0⟩ 8) (mrPtr 0) (mrPtrTB 0)
+    (by decide) (fun _ => by decide) (fun _ => by decide) rfl rfl hR103M hR103TB ⟨rfl, rfl, rfl⟩
+    rfl rfl rfl ⟨.uninit, rfl, by intro h; cases h⟩ rfl).2.2.1 rfl (by decide) rfl
+  exact ⟨⟨s1, s2, ga1, m1, m2, mtb1, mtb2, hR102M, hR102TB, hT1, hLu1, hM1, hTB1, hRM1, hRTB1,
+          hT2, hLu2', hLoc2, hM2, hTB2⟩,
+         ⟨hMisLd.1, hMisLd.2.1, hMisLd.2.2, hMisSt.1, hMisSt.2.1, hMisSt.2.2⟩,
+         ⟨hOobLd.1, hOobLd.2.1, hOobLd.2.2, hOobSt.1, hOobSt.2.1, hOobSt.2.2⟩,
+         hUnLd⟩
 
 /-- 3-way witness (P0-2, instantiating `RelGlobalAlloc`, `RelGlobalAllocTB`,
 `sim_rawPtr_store_uint_mr_tb`, and `sim_rawPtr_load_uint_mr_tb` directly over `wBody`'s global 100):
@@ -2937,7 +3372,7 @@ theorem w_static_mut_volatile_store_then_load :
     hRelM1 hRelTB1 ⟨by rw [hGa1Eq]; rfl, rfl, rfl⟩
     rfl rfl rfl ⟨.uninit, by rw [hS1Eq]; rfl, by intro h; cases h⟩ (by rw [hS1Eq]; rfl)).2.2.2
     [0x42, 0, 0, 0] rfl (by rw [hGa1Eq]; decide) (by rw [hGa1Eq]; rfl)
-  obtain ⟨s2, m2, mtb2, hT2, hLoc2, hM2, hTB2, hRelM2, hRelTB2⟩ := hSimLd
+  obtain ⟨s2, m2, mtb2, hT2, _, hLoc2, hM2, hTB2, hRelM2, hRelTB2⟩ := hSimLd
   have hTerm2 : evalTerminator s1
       (callTerm "core::intrinsics::volatile_load" [.uint .u32]
         [.copy { local_ := 7, projection := [] }]
@@ -2984,7 +3419,11 @@ order!), while `volatile_copy_nonoverlapping_memory`, `mrCopyNonoverlapping`, an
 `mrCopyNonoverlappingTB` ALL fault UB! -/
 theorem w_volatile_copy_overlap_and_nonoverlapping_ub :
     let g102 := wMutGlobal 102 [some 1, some 2, some 3, some 4, some 5, some 6, some 7, some 8] 4
-    (∃ s1,
+    let m0 := mkMach (globalToMRBytes g102) .Global
+    let mtb0 := mkMachTB (globalToMRBytes g102) (.Unprot .Unique) .Global
+    RelGlobalAlloc g102 0x1000 m0 ∧ RelGlobalAllocTB g102 0x1000 mtb0 ∧
+    -- Overlapping memmove preserves RelGlobalAlloc & RelGlobalAllocTB
+    (∃ s1 ga1 m1 mtb1,
       evalTerminator wState
         (callTerm "core::intrinsics::volatile_copy_memory" [.uint .u8]
           [.constant { ty := { kind := .rawPtr .mut (.uint .u8), layoutIdx := 20 }, val := .scalar (.ptr ⟨102, 2⟩ 8) },
@@ -2992,14 +3431,12 @@ theorem w_volatile_copy_overlap_and_nonoverlapping_ub :
            .constant { ty := { kind := .uint .usize, layoutIdx := 13 }, val := .scalar (.int ⟨4, 8⟩) }]
           { local_ := 1, projection := [] } (.some 1))
         (.some wBody) = MirStepNode.step s1 ∧
-      (lookupGlobalAlloc s1.memory.globals 102).map (·.bytes) =
-        .some [some 1, some 2, some 1, some 2, some 3, some 4, some 7, some 8]) ∧
-    (∃ m1,
-      mrCopy (mkMach (globalToMRBytes g102)) (mrPtr 2) (mrPtr 0) 4 mrU8Ty = .ok m1 ∧
-      m1.mem.memory.allocations.head?.map (·.data) = some (mrPlain [1, 2, 1, 2, 3, 4, 7, 8])) ∧
-    (∃ mtb1,
-      mrCopyTB (mkMachTB (globalToMRBytes g102)) (mrPtrTB 2) (mrPtrTB 0) 4 mrU8Ty = .ok mtb1 ∧
-      mtb1.mem.memory.mem.allocations.head?.map (·.data) = some (mrPlain [1, 2, 1, 2, 3, 4, 7, 8])) ∧
+      lookupGlobalAlloc s1.memory.globals 102 = .some ga1 ∧
+      ga1.bytes = [some 1, some 2, some 1, some 2, some 3, some 4, some 7, some 8] ∧
+      mrCopy m0 (mrPtr 2) (mrPtr 0) 4 mrU8Ty = .ok m1 ∧
+      mrCopyTB mtb0 (mrPtrTB 2) (mrPtrTB 0) 4 mrU8Ty = .ok mtb1 ∧
+      RelGlobalAlloc ga1 0x1000 m1 ∧ RelGlobalAllocTB ga1 0x1000 mtb1) ∧
+    -- Overlapping copy_nonoverlapping faults UB across all 3 models
     evalTerminator wState
       (callTerm "core::intrinsics::volatile_copy_nonoverlapping_memory" [.uint .u8]
         [.constant { ty := { kind := .rawPtr .mut (.uint .u8), layoutIdx := 20 }, val := .scalar (.ptr ⟨102, 2⟩ 8) },
@@ -3007,18 +3444,40 @@ theorem w_volatile_copy_overlap_and_nonoverlapping_ub :
          .constant { ty := { kind := .uint .usize, layoutIdx := 13 }, val := .scalar (.int ⟨4, 8⟩) }]
         { local_ := 1, projection := [] } (.some 1))
       (.some wBody) = MirStepNode.fail .ub ∧
-    mrCopyNonoverlapping (mkMach (globalToMRBytes g102)) (mrPtr 2) (mrPtr 0) 4 mrU8Ty =
+    mrCopyNonoverlapping m0 (mrPtr 2) (mrPtr 0) 4 mrU8Ty =
       .error (.ub "copy_nonoverlapping ranges overlap") ∧
-    mrCopyNonoverlappingTB (mkMachTB (globalToMRBytes g102)) (mrPtrTB 2) (mrPtrTB 0) 4 mrU8Ty =
-      .error (.ub "copy_nonoverlapping ranges overlap") := by
-  exact ⟨⟨_, rfl, rfl⟩, ⟨_, rfl, rfl⟩, ⟨_, rfl, rfl⟩, rfl, rfl, rfl⟩
+    mrCopyNonoverlappingTB mtb0 (mrPtrTB 2) (mrPtrTB 0) 4 mrU8Ty =
+      .error (.ub "copy_nonoverlapping ranges overlap") ∧
+    -- Disjoint copy_nonoverlapping success control preserves RelGlobalAlloc & RelGlobalAllocTB
+    (∃ s2 ga2 m2 mtb2,
+      evalTerminator wState
+        (callTerm "core::intrinsics::volatile_copy_nonoverlapping_memory" [.uint .u8]
+          [.constant { ty := { kind := .rawPtr .mut (.uint .u8), layoutIdx := 20 }, val := .scalar (.ptr ⟨102, 4⟩ 8) },
+           .constant { ty := { kind := .rawPtr .not (.uint .u8), layoutIdx := 20 }, val := .scalar (.ptr ⟨102, 0⟩ 8) },
+           .constant { ty := { kind := .uint .usize, layoutIdx := 13 }, val := .scalar (.int ⟨4, 8⟩) }]
+          { local_ := 1, projection := [] } (.some 1))
+        (.some wBody) = MirStepNode.step s2 ∧
+      lookupGlobalAlloc s2.memory.globals 102 = .some ga2 ∧
+      ga2.bytes = [some 1, some 2, some 3, some 4, some 1, some 2, some 3, some 4] ∧
+      mrCopyNonoverlapping m0 (mrPtr 4) (mrPtr 0) 4 mrU8Ty = .ok m2 ∧
+      mrCopyNonoverlappingTB mtb0 (mrPtrTB 4) (mrPtrTB 0) 4 mrU8Ty = .ok mtb2 ∧
+      RelGlobalAlloc ga2 0x1000 m2 ∧ RelGlobalAllocTB ga2 0x1000 mtb2) := by
+  exact ⟨⟨rfl, by decide, _, rfl, rfl, rfl, rfl, rfl⟩, ⟨rfl, _, rfl, rfl, rfl, rfl, rfl, rfl⟩,
+    ⟨_, _, _, _, rfl, rfl, rfl, rfl, rfl,
+     ⟨rfl, by decide, _, rfl, rfl, rfl, rfl, rfl⟩, ⟨rfl, _, rfl, rfl, rfl, rfl, rfl, rfl⟩⟩,
+    rfl, rfl, rfl,
+    ⟨_, _, _, _, rfl, rfl, rfl, rfl, rfl,
+     ⟨rfl, by decide, _, rfl, rfl, rfl, rfl, rfl⟩, ⟨rfl, _, rfl, rfl, rfl, rfl, rfl, rfl⟩⟩⟩
 
 /-- 3-way witness (P1-1 & P1-3): `volatile_set_memory` byte fill on live `static mut` agrees across
 `Trusted V06`, `mrSet`, and `mrSetTB`, AND `count = 0` misaligned `volatile_set_memory` AND
 misaligned `AlignedZst4` (`*mut AlignedZst4` at offset `1`) load/store fault UB across all 3 models! -/
 theorem w_volatile_set_and_zero_count_misaligned_ub :
     let g100 := wMutGlobal 100 [some 0, some 0, some 0, some 0] 4
-    (∃ s1,
+    let m0 := mkMach (globalToMRBytes g100) .Global
+    let mtb0 := mkMachTB (globalToMRBytes g100) (.Unprot .Unique) .Global
+    RelGlobalAlloc g100 0x1000 m0 ∧ RelGlobalAllocTB g100 0x1000 mtb0 ∧
+    (∃ s1 ga1 m1 mtb1,
       evalTerminator wState
         (callTerm "core::intrinsics::volatile_set_memory" [.uint .u8]
           [.constant { ty := { kind := .rawPtr .mut (.uint .u8), layoutIdx := 20 }, val := .scalar (.ptr ⟨100, 0⟩ 8) },
@@ -3026,14 +3485,11 @@ theorem w_volatile_set_and_zero_count_misaligned_ub :
            .constant { ty := { kind := .uint .usize, layoutIdx := 13 }, val := .scalar (.int ⟨4, 8⟩) }]
           { local_ := 1, projection := [] } (.some 1))
         (.some wBody) = MirStepNode.step s1 ∧
-      (lookupGlobalAlloc s1.memory.globals 100).map (·.bytes) =
-        .some [some 0xAB, some 0xAB, some 0xAB, some 0xAB]) ∧
-    (∃ m1,
-      mrSet (mkMach (globalToMRBytes g100)) (mrPtr 0) 0xAB 4 mrU8Ty = .ok m1 ∧
-      m1.mem.memory.allocations.head?.map (·.data) = some (mrPlain [0xAB, 0xAB, 0xAB, 0xAB])) ∧
-    (∃ mtb1,
-      mrSetTB (mkMachTB (globalToMRBytes g100)) (mrPtrTB 0) 0xAB 4 mrU8Ty = .ok mtb1 ∧
-      mtb1.mem.memory.mem.allocations.head?.map (·.data) = some (mrPlain [0xAB, 0xAB, 0xAB, 0xAB])) ∧
+      lookupGlobalAlloc s1.memory.globals 100 = .some ga1 ∧
+      ga1.bytes = [some 0xAB, some 0xAB, some 0xAB, some 0xAB] ∧
+      mrSet m0 (mrPtr 0) 0xAB 4 mrU8Ty = .ok m1 ∧
+      mrSetTB mtb0 (mrPtrTB 0) 0xAB 4 mrU8Ty = .ok mtb1 ∧
+      RelGlobalAlloc ga1 0x1000 m1 ∧ RelGlobalAllocTB ga1 0x1000 mtb1) ∧
     evalTerminator wState
       (callTerm "core::intrinsics::volatile_set_memory" [.uint .u32]
         [.constant { ty := { kind := .rawPtr .mut (.uint .u32), layoutIdx := 7 }, val := .scalar (.ptr ⟨100, 1⟩ 8) },
@@ -3041,10 +3497,8 @@ theorem w_volatile_set_and_zero_count_misaligned_ub :
          .constant { ty := { kind := .uint .usize, layoutIdx := 13 }, val := .scalar (.int ⟨0, 8⟩) }]
         { local_ := 1, projection := [] } (.some 1))
       (.some wBody) = MirStepNode.fail .ub ∧
-    mrSet (mkMach (globalToMRBytes g100)) (mrPtr 1) 0 0 mrU32Ty =
-      .error (.ub "store to a misaligned pointer") ∧
-    mrSetTB (mkMachTB (globalToMRBytes g100)) (mrPtrTB 1) 0 0 mrU32Ty =
-      .error (.ub "store to a misaligned pointer") ∧
+    mrSet m0 (mrPtr 1) 0 0 mrU32Ty = .error (.ub "store to a misaligned pointer") ∧
+    mrSetTB mtb0 (mrPtrTB 1) 0 0 mrU32Ty = .error (.ub "store to a misaligned pointer") ∧
     evalTerminator wState
       (callTerm "core::intrinsics::volatile_load" [.adt "mr::AlignedZst4" []]
         [.copy { local_ := 18, projection := [] }]
@@ -3056,15 +3510,14 @@ theorem w_volatile_set_and_zero_count_misaligned_ub :
          .constant { ty := { kind := .adt "mr::AlignedZst4" [], layoutIdx := 16 }, val := .zeroSized }]
         { local_ := 1, projection := [] } (.some 1))
       (.some wBody) = MirStepNode.fail .ub ∧
-    mrLoad true (mkMach (globalToMRBytes g100)) (mrPtr 1) mrZst4Ty =
-      .error (.ub "load from a misaligned pointer") ∧
-    mrLoadTB true (mkMachTB (globalToMRBytes g100)) (mrPtrTB 1) mrZst4Ty =
-      .error (.ub "load from a misaligned pointer") ∧
-    mrStore true (mkMach (globalToMRBytes g100)) (mrPtr 1) (.Tuple []) mrZst4Ty =
-      .error (.ub "store to a misaligned pointer") ∧
-    mrStoreTB true (mkMachTB (globalToMRBytes g100)) (mrPtrTB 1) (.Tuple []) mrZst4Ty =
-      .error (.ub "store to a misaligned pointer") := by
-  exact ⟨⟨_, rfl, rfl⟩, ⟨_, rfl, rfl⟩, ⟨_, rfl, rfl⟩, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+    mrLoad true m0 (mrPtr 1) mrZst4Ty = .error (.ub "load from a misaligned pointer") ∧
+    mrLoadTB true mtb0 (mrPtrTB 1) mrZst4Ty = .error (.ub "load from a misaligned pointer") ∧
+    mrStore true m0 (mrPtr 1) (.Tuple []) mrZst4Ty = .error (.ub "store to a misaligned pointer") ∧
+    mrStoreTB true mtb0 (mrPtrTB 1) (.Tuple []) mrZst4Ty = .error (.ub "store to a misaligned pointer") := by
+  exact ⟨⟨rfl, by decide, _, rfl, rfl, rfl, rfl, rfl⟩, ⟨rfl, _, rfl, rfl, rfl, rfl, rfl, rfl⟩,
+    ⟨_, _, _, _, rfl, rfl, rfl, rfl, rfl,
+     ⟨rfl, by decide, _, rfl, rfl, rfl, rfl, rfl⟩, ⟨rfl, _, rfl, rfl, rfl, rfl, rfl, rfl⟩⟩,
+    rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
 /-- 3-way witness (P1-2 Tree Borrows `MachTB` vs `Mach` flip on `.Stack`, well-typed `*mut u8`
 layout 20 and `u8` dest local `_17`):
@@ -3072,35 +3525,47 @@ layout 20 and `u8` dest local `_17`):
 - Write through `Frozen` tag -> UB in `Trusted V06` AND `MachTB` (succeeds on `Mach`),
 - Write conflicting with strongly protected child -> UB in `Trusted V06` AND `MachTB` (succeeds on `Mach`). -/
 theorem w_tb_disabled_frozen_protector_ub :
+    let stackBytes : List UInt8 := [1, 2, 3, 4, 5, 6, 7, 8]
+    let mStack := mkMach (mrPlain stackBytes) .Stack true mrBase 1
+    let mtbStack := mkMachTBStack3 (mrPlain stackBytes)
+    RelStackTB3 wState 6 1 2 3 stackBytes mStack mtbStack ∧
     evalTerminator wState
       (callTerm "core::ptr::read_unaligned" [.uint .u8]
         [.constant { ty := { kind := .rawPtr .not (.uint .u8), layoutIdx := 20 }, val := .scalar (.ptr ⟨1, 0⟩ 8) }]
         { local_ := 17, projection := [] } (.some 1))
       (.some wBody) = MirStepNode.fail .ub ∧
-    (∃ msg, mrLoadTB false (mkMachTB (mrPlain [1, 2, 3, 4]) (.Unprot .Disabled) .Stack) (mrPtrTB 0) mrU8Ty = .error (.ub msg)) ∧
-    (∃ m1, mrLoad false (mkMach (mrPlain [1, 2, 3, 4]) .Stack) (mrPtr 0) mrU8Ty = .ok (.Int 1, m1)) ∧
+    (∃ msg, mrLoadTB false mtbStack (mrPtrTB 0 [0]) mrU8Ty = .error (.ub msg)) ∧
+    (∃ m1, mrLoad false mStack (mrPtr 0) mrU8Ty = .ok (.Int 1, m1)) ∧
     evalTerminator wState
       (callTerm "core::ptr::write_unaligned" [.uint .u8]
         [.constant { ty := { kind := .rawPtr .mut (.uint .u8), layoutIdx := 20 }, val := .scalar (.ptr ⟨2, 0⟩ 8) },
          .constant { ty := { kind := .uint .u8, layoutIdx := 1 }, val := .scalar (.int ⟨9, 1⟩) }]
         { local_ := 1, projection := [] } (.some 1))
       (.some wBody) = MirStepNode.fail .ub ∧
-    (∃ msg, mrStoreTB false (mkMachTB (mrPlain [1, 2, 3, 4]) (.Unprot .Frozen) .Stack) (mrPtrTB 0) (.Int 9) mrU8Ty = .error (.ub msg)) ∧
+    (∃ msg, mrStoreTB false mtbStack (mrPtrTB 0 [1]) (.Int 9) mrU8Ty = .error (.ub msg)) ∧
     evalTerminator wState
       (callTerm "core::ptr::write_unaligned" [.uint .u8]
         [.constant { ty := { kind := .rawPtr .mut (.uint .u8), layoutIdx := 20 }, val := .scalar (.ptr ⟨3, 0⟩ 8) },
          .constant { ty := { kind := .uint .u8, layoutIdx := 1 }, val := .scalar (.int ⟨9, 1⟩) }]
         { local_ := 1, projection := [] } (.some 1))
       (.some wBody) = MirStepNode.fail .ub ∧
-    (∃ msg, mrStoreTB false (mkMachTBProt (mrPlain [1, 2, 3, 4])) (mrPtrTB 0) (.Int 9) mrU8Ty = .error (.ub msg)) ∧
-    (∃ m1, mrStore false (mkMach (mrPlain [1, 2, 3, 4]) .Stack) (mrPtr 0) (.Int 9) mrU8Ty = .ok m1) := by
-  exact ⟨rfl, ⟨_, rfl⟩, ⟨_, rfl⟩, rfl, ⟨_, rfl⟩, rfl, ⟨_, rfl⟩, ⟨_, rfl⟩⟩
+    (∃ msg, mrStoreTB false mtbStack (mrPtrTB 0 []) (.Int 9) mrU8Ty = .error (.ub msg)) ∧
+    (∃ m1, mrStore false mStack (mrPtr 0) (.Int 9) mrU8Ty = .ok m1) := by
+  exact ⟨⟨rfl, ⟨_, _, _, 9, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, by decide,
+                rfl, rfl, rfl, rfl, rfl⟩,
+          ⟨_, rfl, rfl, rfl, rfl⟩, ⟨_, rfl, rfl, rfl, rfl, rfl⟩⟩,
+         rfl, ⟨_, rfl⟩, ⟨_, rfl⟩, rfl, ⟨_, rfl⟩, rfl, ⟨_, rfl⟩, ⟨_, rfl⟩⟩
 
 /-- 3-way witness (P1-4 `MaybeUninit<u32>` & partial-init `[0x42, U, U, U]` union preservation):
 both fully uninitialized and partially initialized `MaybeUninit<u32>` loads + stores round-trip
 losslessly across `Trusted V06 evalTerminator`, `Mach`, and `MachTB`! -/
 theorem w_maybeuninit_and_partial_init_union :
-    (∃ s1 s2,
+    let g104 := wMutGlobal 104 [some 0x42, none, none, none] 4
+    let g103 := wMutGlobal 103 [none, none, none, none] 4
+    let m0 := mkMach2 (globalToMRBytes g104) (globalToMRBytes g103) 0x1000 0x2000 4 4
+    let mtb0 := mkMachTB2 (globalToMRBytes g104) (globalToMRBytes g103) 0x1000 0x2000 4 4
+    RelGlobalAlloc2 g104 0x1000 g103 0x2000 m0 ∧ RelGlobalAllocTB2 g104 0x1000 g103 0x2000 mtb0 ∧
+    (∃ s1 s2 ga103' m1 m2 mtb1 mtb2,
       evalTerminator wState
         (callTerm "core::ptr::read_volatile" [.adt "mr::MaybeUninitU32" []]
           [.constant { ty := { kind := .rawPtr .not (.adt "mr::MaybeUninitU32" []), layoutIdx := 11 },
@@ -3113,23 +3578,31 @@ theorem w_maybeuninit_and_partial_init_union :
            .copy { local_ := 4, projection := [] }]
           { local_ := 1, projection := [] } (.some 2))
         (.some wBody) = MirStepNode.step s2 ∧
-      (lookupGlobalAlloc s2.memory.globals 103).map (·.bytes) =
-        .some [some 0x42, none, none, none]) ∧
-    (∃ m1 m2,
-      mrLoad true (mkMach [.Init 0x42 none, .Uninit, .Uninit, .Uninit]) (mrPtr 0) mrMaybeUninitU32Ty =
+      lookupGlobalAlloc s2.memory.globals 103 = .some ga103' ∧
+      ga103'.bytes = [some 0x42, none, none, none] ∧
+      mrLoad true m0 (mrPtr2 0 0 0x1000) mrMaybeUninitU32Ty =
         .ok (.Union [[.Init 0x42 none, .Uninit, .Uninit, .Uninit]], m1) ∧
-      mrStore true m1 (mrPtr 0) (.Union [[.Init 0x42 none, .Uninit, .Uninit, .Uninit]]) mrMaybeUninitU32Ty = .ok m2) ∧
-    (∃ mtb1 mtb2,
-      mrLoadTB true (mkMachTB [.Init 0x42 none, .Uninit, .Uninit, .Uninit]) (mrPtrTB 0) mrMaybeUninitU32Ty =
+      mrStore true m1 (mrPtr2 1 0 0x2000) (.Union [[.Init 0x42 none, .Uninit, .Uninit, .Uninit]]) mrMaybeUninitU32Ty = .ok m2 ∧
+      mrLoadTB true mtb0 (mrPtrTB2 0 0 [] 0x1000) mrMaybeUninitU32Ty =
         .ok (.Union [[.Init 0x42 none, .Uninit, .Uninit, .Uninit]], mtb1) ∧
-      mrStoreTB true mtb1 (mrPtrTB 0) (.Union [[.Init 0x42 none, .Uninit, .Uninit, .Uninit]]) mrMaybeUninitU32Ty = .ok mtb2) := by
-  exact ⟨⟨_, _, rfl, rfl, rfl⟩, ⟨_, _, rfl, rfl⟩, ⟨_, _, rfl, rfl⟩⟩
+      mrStoreTB true mtb1 (mrPtrTB2 1 0 [] 0x2000) (.Union [[.Init 0x42 none, .Uninit, .Uninit, .Uninit]]) mrMaybeUninitU32Ty = .ok mtb2 ∧
+      RelGlobalAlloc2 g104 0x1000 ga103' 0x2000 m2 ∧ RelGlobalAllocTB2 g104 0x1000 ga103' 0x2000 mtb2) := by
+  exact ⟨⟨rfl, rfl, _, _, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩,
+         ⟨rfl, rfl, _, _, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩,
+         ⟨_, _, _, _, _, _, _, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
+          ⟨rfl, rfl, _, _, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩,
+          ⟨rfl, rfl, _, _, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩⟩⟩
 
 /-- 3-way witness (P0-1 `PtrByteFrag` unaligned pointer round-trip in `static mut`):
 storing and loading `*const u32` at unaligned offset `1` in `static mut [u8; 16]` preserves
 provenance identically across `Trusted V06 evalTerminator`, `Mach`, and `MachTB`! -/
 theorem w_ptr_byte_unaligned_static_mut :
-    (∃ s1 s2,
+    let g100 := wMutGlobal 100 [some 0, some 0, some 0, some 0] 4
+    let g105 := wMutGlobal 105 (List.replicate 16 (some 0)) 4
+    let m0 := mkMach2 (globalToMRBytes g100) (globalToMRBytes g105) 0x1000 0x2000 4 4
+    let mtb0 := mkMachTB2 (globalToMRBytes g100) (globalToMRBytes g105) 0x1000 0x2000 4 4
+    RelGlobalAlloc2 g100 0x1000 g105 0x2000 m0 ∧ RelGlobalAllocTB2 g100 0x1000 g105 0x2000 mtb0 ∧
+    (∃ s1 s2 m1 m2 mtb1 mtb2,
       evalTerminator wState
         (callTerm "core::ptr::write_unaligned" [.rawPtr .not (.uint .u32)]
           [.copy { local_ := 12, projection := [] },
@@ -3142,16 +3615,14 @@ theorem w_ptr_byte_unaligned_static_mut :
           [.copy { local_ := 12, projection := [] }]
           { local_ := 5, projection := [] } (.some 2))
         (.some wBody) = MirStepNode.step s2 ∧
-      get? s2.frame.locals 5 = .some (.init (.ptr ⟨100, 4⟩ 8))) ∧
-    (∃ m1 m2,
-      mrStore false (mkMach (List.replicate 16 (.Init 0 none))) (mrPtr 1)
-        (.Ptr ⟨mrPtr 4, none⟩) mrRawPtrTy = .ok m1 ∧
-      mrLoad false m1 (mrPtr 1) mrRawPtrTy = .ok (.Ptr ⟨mrPtr 4, none⟩, m2)) ∧
-    (∃ mtb1 mtb2,
-      mrStoreTB false (mkMachTB (List.replicate 16 (.Init 0 none))) (mrPtrTB 1)
-        (.Ptr ⟨mrPtrTB 4, none⟩) mrRawPtrTy = .ok mtb1 ∧
-      mrLoadTB false mtb1 (mrPtrTB 1) mrRawPtrTy = .ok (.Ptr ⟨mrPtrTB 4, none⟩, mtb2)) := by
-  exact ⟨⟨_, _, rfl, rfl, rfl⟩, ⟨_, _, rfl, rfl⟩, ⟨_, _, rfl, rfl⟩⟩
+      get? s2.frame.locals 5 = .some (.init (.ptr ⟨100, 4⟩ 8)) ∧
+      mrStore false m0 (mrPtr2 1 1 0x2000) (.Ptr ⟨mrPtr2 0 4 0x1000, none⟩) mrRawPtrTy = .ok m1 ∧
+      mrLoad false m1 (mrPtr2 1 1 0x2000) mrRawPtrTy = .ok (.Ptr ⟨mrPtr2 0 4 0x1000, none⟩, m2) ∧
+      mrStoreTB false mtb0 (mrPtrTB2 1 1 [] 0x2000) (.Ptr ⟨mrPtrTB2 0 4 [] 0x1000, none⟩) mrRawPtrTy = .ok mtb1 ∧
+      mrLoadTB false mtb1 (mrPtrTB2 1 1 [] 0x2000) mrRawPtrTy = .ok (.Ptr ⟨mrPtrTB2 0 4 [] 0x1000, none⟩, mtb2)) := by
+  exact ⟨⟨rfl, rfl, _, _, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩,
+         ⟨rfl, rfl, _, _, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩,
+         ⟨_, _, _, _, _, _, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩⟩
 
 /-- 3-way witness & direct non-vacuity instantiations of EVERY V06 universal theorem
 (including `evalTerminator` `volatile_load::<Empty>` & `volatile_store::<Empty>` through `_8`,
@@ -3193,9 +3664,20 @@ theorem w_uninhabited_enum_and_non_vacuity :
       .error (.ub "load at type but the data in memory violates the language invariant") ∧
     mrLoadTB true (mkMachTB (mrPlain [0, 0, 0, 0])) (mrPtrTB 0) mrNonZeroU32Ty =
       .error (.ub "load at type but the data in memory violates the language invariant") ∧
+    evalTerminator wState
+      (callTerm "core::intrinsics::volatile_load" [.never]
+        [.copy { local_ := 20, projection := [] }]
+        { local_ := 1, projection := [] } (.some 1))
+      (.some wBody) = MirStepNode.fail .ub ∧
+    (mrStore true (mkMach (globalToMRBytes (wMutGlobal 100 [some 0, some 0, some 0, some 0] 4)))
+        (mrPtr 0) (.Tuple []) mrNeverTy =
+      .error (.specPanic "trying to store a value which is ill-formed for its type") ∧
+     mrStoreTB true (mkMachTB (globalToMRBytes (wMutGlobal 100 [some 0, some 0, some 0, some 0] 4)))
+        (mrPtrTB 0) (.Tuple []) mrNeverTy =
+      .error (.specPanic "trying to store a value which is ill-formed for its type")) ∧
     (evalRawPtrLoadCall true true wState
       { defPath := "core::intrinsics::volatile_load", typeArgs := [.never], fnSig := .none, isIndirect := false }
-      wBody.localDecls wLayouts [.copy { local_ := 8, projection := [] }] [.ptr ⟨100, 0⟩ 8] wState.frame.locals
+      wBody.localDecls wLayouts [.copy { local_ := 20, projection := [] }] [.ptr ⟨100, 0⟩ 8] wState.frame.locals
       { local_ := 1, projection := [] } (.some 1) = MirStepNode.fail .ub) ∧
     (Interp.Type.decodeM (M := Interp.TBM) mrSparseEnumTy [.Init 1 none] = .ok none) ∧
     (Interp.Type.decodeM (M := Interp.TBM) mrOptionBoolTy [.Init 3 none] = .ok none) ∧
@@ -3203,20 +3685,27 @@ theorem w_uninhabited_enum_and_non_vacuity :
       .ok (some ⟨(4 : Int), some (tbProv 100 0)⟩)) := by
   let g100 := wMutGlobal 100 [some 0, some 0, some 0, some 0] 4
   have hAl := checkKnownAllocAlign_iff_mr 4 1 4 0x1000 (by decide) (by decide) (by decide)
-  have hUn := uninhabited_load_store_parity true true wState g100 0x1000 0
+  have hUnNever := uninhabited_load_store_parity true true wState g100 0x1000 0
     { defPath := "core::intrinsics::volatile_load", typeArgs := [.never], fnSig := .none, isIndirect := false }
-    wBody.localDecls wLayouts [.copy { local_ := 8, projection := [] }] (.ptr ⟨100, 0⟩ 8) .unit wState.frame.locals
-    { local_ := 1, projection := [] } (.some 1) false
+    wBody.localDecls wLayouts [.copy { local_ := 20, projection := [] }] .never (.ptr ⟨100, 0⟩ 8) .unit wState.frame.locals
+    { local_ := 1, projection := [] } (.some 1)
     (mkMach (globalToMRBytes g100)) (mrPtr 0) (.Tuple [])
     (mkMachTB (globalToMRBytes g100)) (mrPtrTB 0) (.Tuple [])
-    ⟨rfl, by decide, _, rfl, rfl, rfl, rfl, rfl⟩ ⟨rfl, _, rfl, rfl, rfl, rfl, rfl, rfl⟩ ⟨rfl, rfl, rfl⟩
-    rfl rfl rfl
+    rfl rfl rfl ⟨rfl, rfl, rfl⟩ rfl rfl rfl
+  have hUnEmpty := uninhabited_load_store_parity true true wState g100 0x1000 0
+    { defPath := "core::intrinsics::volatile_store", typeArgs := [.adt "mr::Empty" []], fnSig := .none, isIndirect := false }
+    wBody.localDecls wLayouts [.copy { local_ := 8, projection := [] }] (.adt "mr::Empty" []) (.ptr ⟨100, 0⟩ 8) .unit wState.frame.locals
+    { local_ := 1, projection := [] } (.some 1)
+    (mkMach (globalToMRBytes g100)) (mrPtr 0) (.Tuple [])
+    (mkMachTB (globalToMRBytes g100)) (mrPtrTB 0) (.Tuple [])
+    rfl rfl rfl ⟨rfl, rfl, rfl⟩ rfl rfl rfl
   have hSp := sparse_enum_tag_correspondence_M (M := Interp.TBM) 1
   have hOb := option_bool_invalid_niche_correspondence_M (M := Interp.TBM) 3 (by decide)
   have hPb := ptr_byte_unaligned_coherence_correspondence_M (M := Interp.TBM) tbProv 4 100 0 (by decide)
   exact ⟨hAl.2, rangesDisjoint_iff_mrRangesOverlap mrBase 0 2 4,
-         rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
-         hUn.1, hSp.2.2.2.mp rfl, hOb.2, hPb.2.1⟩
+         rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
+         ⟨hUnEmpty.2.2.2.2.1, hUnEmpty.2.2.2.2.2⟩,
+         hUnNever.1, hSp.2.2.2.mp rfl, hOb.2, hPb.2.1⟩
 
 /-- Classified divergence witnesses (`V06`):
 - `DIV-MR-VOLATILE-MMIO`: volatile non-null integer address `0x1000` is `.unsupported` in Trusted
@@ -3262,8 +3751,21 @@ theorem w_divergences :
       mrLoadTB true (mkMachTB (mrPlain [0])) (mrPtrTB 0) mrOptionBoolTy =
         .ok (.Variant 1 (.Bool false), mtb1) ∧
       mrLoadTB true (mkMachTB (mrPlain [2])) (mrPtrTB 0) mrOptionBoolTy =
-        .ok (.Variant 0 (.Tuple []), mtb2)) := by
-  exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, ⟨_, _, rfl, rfl⟩, rfl, ⟨_, _, rfl, rfl⟩⟩
+        .ok (.Variant 0 (.Tuple []), mtb2)) ∧
+    -- DIV-MR-UNDERALIGNED-VOLATILE: align-1 global at offset 0 -> Trusted .unsupported vs MR depends on base
+    (let gA1 := wMutGlobal 120 [some 1, some 2, some 3, some 4, some 5, some 6, some 7, some 8] 1
+     let sA1 : MachineState := { wState with memory := { wState.memory with globals := wState.memory.globals ++ [gA1] } }
+     evalTerminator sA1
+       (callTerm "core::intrinsics::volatile_load" [.uint .u32]
+         [.constant { ty := { kind := .rawPtr .not (.uint .u32), layoutIdx := 7 }, val := .scalar (.ptr ⟨120, 0⟩ 8) }]
+         { local_ := 0, projection := [] } (.some 1))
+       (.some wBody) = MirStepNode.unsupported ∧
+     (∃ m1 mtb1,
+       mrLoad true (mkMach (globalToMRBytes gA1) .Global true 0x1000 1) (mrPtr 0 0x1000) mrU32Ty = .ok (.Int 0x04030201, m1) ∧
+       mrLoadTB true (mkMachTB (globalToMRBytes gA1) (.Unprot .Unique) .Global true 0x1000 1) (mrPtrTB 0 [] 0x1000) mrU32Ty = .ok (.Int 0x04030201, mtb1)) ∧
+     mrLoad true (mkMach (globalToMRBytes gA1) .Global true 0x1001 1) (mrPtr 0 0x1001) mrU32Ty = .error (.ub "load from a misaligned pointer") ∧
+     mrLoadTB true (mkMachTB (globalToMRBytes gA1) (.Unprot .Unique) .Global true 0x1001 1) (mrPtrTB 0 [] 0x1001) mrU32Ty = .error (.ub "load from a misaligned pointer")) := by
+  exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, ⟨_, _, rfl, rfl⟩, rfl, ⟨_, _, rfl, rfl⟩, ⟨rfl, mr_load_u32_align1_base_parity⟩⟩
 
 /-- `[adv ep2-B2]` Non-vacuity of the `requiresAlign = false` regime of `sim_rawPtr_load_uint_mr_tb`
 on an align-1 global at an odd base address: `read_unaligned::<u32>` at offset `1` of an align-1
@@ -3304,7 +3806,7 @@ theorem w_unaligned_load_u32_align1_global :
     hRelM hRelTB ⟨rfl, rfl, rfl⟩
     rfl rfl rfl ⟨.uninit, rfl, by intro h; cases h⟩ rfl).2.2.2
     [2, 3, 4, 5] rfl (by decide) rfl
-  obtain ⟨s', m', mtb', hT, hLoc, hM, hTB, _, _⟩ := hSim
+  obtain ⟨s', m', mtb', hT, _, hLoc, hM, hTB, _, _⟩ := hSim
   exact ⟨⟨s', m', mtb', hT, hLoc, hM, hTB⟩, by decide⟩
 
 end V06
@@ -3416,7 +3918,8 @@ def wBody : CapturedMir :=
         wDecl (.rawPtr .mut (.adt "mr::NonZeroU32" [])) 17,      -- _16: *mut NonZero<u32> (G100 = 0)
         wDecl (.uint .u8) 1,                                     -- _17: u8
         wDecl (.rawPtr .mut (.adt "mr::AlignedZst4" [])) 21,     -- _18: *mut AlignedZst4 (G100+1 misaligned)
-        wDecl (.adt "mr::AlignedZst4" []) 16 ],                  -- _19: AlignedZst4
+        wDecl (.adt "mr::AlignedZst4" []) 16,                    -- _19: AlignedZst4
+        wDecl (.rawPtr .mut .never) 8 ],                         -- _20: *mut ! (G100)
     basicBlocks := [],
     fnAbi := wFnAbi,
     layouts := wLayouts,
@@ -3451,7 +3954,8 @@ def wState : MachineState :=
             .init (.ptr ⟨100, 0⟩ 8),
             .uninit,
             .init (.ptr ⟨100, 1⟩ 8),
-            .uninit ] },
+            .uninit,
+            .init (.ptr ⟨100, 0⟩ 8) ] },
     memory :=
       { emptyMemory with
         globals := wBody.allocations,
@@ -3500,6 +4004,49 @@ def RelPtr (ga : CapturedAllocation) (off base : Nat)
   tPtr = .ptr ⟨ga.allocId, off⟩ 8 ∧
   mPtr = ⟨((base + off : Nat) : Int), some (⟨0⟩, ())⟩ ∧
   mPtrTB = ⟨((base + off : Nat) : Int), some (⟨0⟩, [])⟩
+
+/-- Two-allocation global relation (`Trusted ↔ Mach`): relates two live globals (`g0` at alloc 0
+with base `base0`, `g1` at alloc 1 with base `base1`). -/
+def RelGlobalAlloc2 (g0 : CapturedAllocation) (base0 : Nat)
+    (g1 : CapturedAllocation) (base1 : Nat) (m : Interp.Mach) : Prop :=
+  g0.relocations = [] ∧ g1.relocations = [] ∧
+  ∃ a0 a1, m.mem.memory.allocations = [a0, a1] ∧
+    a0.live = true ∧ a0.addr = (base0 : Int) ∧ a0.align.bytes = g0.align.bytes ∧ a0.data = globalToMRBytes g0 ∧
+    a1.live = true ∧ a1.addr = (base1 : Int) ∧ a1.align.bytes = g1.align.bytes ∧ a1.data = globalToMRBytes g1
+
+/-- Two-allocation global relation (`Trusted ↔ MachTB`): both globals have reachable `Unique` roots. -/
+def RelGlobalAllocTB2 (g0 : CapturedAllocation) (base0 : Nat)
+    (g1 : CapturedAllocation) (base1 : Nat) (mtb : Interp.MachTB) : Prop :=
+  g0.relocations = [] ∧ g1.relocations = [] ∧
+  ∃ a0 a1, mtb.mem.memory.mem.allocations = [a0, a1] ∧
+    a0.live = true ∧ a0.addr = (base0 : Int) ∧ a0.align.bytes = g0.align.bytes ∧ a0.data = globalToMRBytes g0 ∧
+    a0.extra.root = { children := [], permissions := List.replicate a0.data.length (.Unprot .Unique), «protected» := .No } ∧
+    a1.live = true ∧ a1.addr = (base1 : Int) ∧ a1.align.bytes = g1.align.bytes ∧ a1.data = globalToMRBytes g1 ∧
+    a1.extra.root = { children := [], permissions := List.replicate a1.data.length (.Unprot .Unique), «protected» := .No }
+
+/-- Stack allocation + 3-tag Tree Borrows relation (`Trusted ↔ MachTB`): relates a `Trusted` byte-array
+local (`locIdx`) and its 3 borrow entries (`tagDis` `.disabled`, `tagFroz` `.frozen` with an active
+protector, `tagUniq` `.unique`) to a live `.Stack` `MachTB` allocation carrying identical bytes and
+the corresponding 3-node tree (root `[]` `Unique`, child `[0]` `Disabled`, child `[1]` strongly
+protected `Frozen`). -/
+def RelStackTB3 (s : MachineState) (locIdx tagDis tagFroz tagUniq : Nat) (bs : List UInt8)
+    (m : Interp.Mach) (mtb : Interp.MachTB) : Prop :=
+  get? s.frame.locals locIdx = .some (.init (.aggregate 0 (bs.map (fun b => .scalar ⟨b.toNat, 1⟩)))) ∧
+  (∃ bD bF bU pId,
+    lookupBorrow s.memory.borrows tagDis = .some bD ∧ bD.targetLocal = locIdx ∧ bD.perm = .disabled ∧
+    bD.rangeOffset = 0 ∧ bD.rangeLen = bs.length ∧
+    lookupBorrow s.memory.borrows tagFroz = .some bF ∧ bF.targetLocal = locIdx ∧ bF.perm = .frozen ∧
+    bF.rangeOffset = 0 ∧ bF.rangeLen = bs.length ∧ bF.protector = .some pId ∧ pId ∈ s.memory.activeProtectors ∧
+    lookupBorrow s.memory.borrows tagUniq = .some bU ∧ bU.targetLocal = locIdx ∧ bU.perm = .unique ∧
+    bU.rangeOffset = 0 ∧ bU.rangeLen = bs.length) ∧
+  (∃ aM, m.mem.memory.allocations = [aM] ∧ aM.kind = .Stack ∧ aM.live = true ∧ aM.data = mrPlain bs) ∧
+  (∃ aTB, mtb.mem.memory.mem.allocations = [aTB] ∧ aTB.kind = .Stack ∧ aTB.live = true ∧ aTB.data = mrPlain bs ∧
+    aTB.extra.root =
+      { children :=
+          [{ children := [], permissions := List.replicate bs.length (.Unprot .Disabled), «protected» := .No },
+           { children := [], permissions := List.replicate bs.length (.Prot (.Frozen true)), «protected» := .Strong }],
+        permissions := List.replicate bs.length (.Unprot .Unique),
+        «protected» := .No })
 
 def simRigidTy : SimUintTy → RigidTy
   | .u8 => .uint .u8
@@ -3915,6 +4462,7 @@ theorem sim_rawPtr_load_uint_mr_tb
         evalRawPtrLoadCall isVolatile requiresAlign s target wBody.localDecls wLayouts argOps
           [tPtr] s.frame.locals { local_ := destLoc, projection := [] } (.some targetBb) =
           MirStepNode.step s' ∧
+        lookupGlobalAlloc s'.memory.globals ga.allocId = .some ga ∧
         get? s'.frame.locals destLoc = .some (.init (.scalar ⟨Interp.leValue ds, u.width⟩)) ∧
         mrLoad requiresAlign m mPtr u.mrTy = .ok (.Int (Interp.leValue ds), m') ∧
         mrLoadTB requiresAlign mtb mPtrTB u.mrTy = .ok (.Int (Interp.leValue ds), mtb') ∧
@@ -4231,7 +4779,7 @@ theorem sim_rawPtr_load_uint_mr_tb
     have hChk := mr_uint_encode_and_check u (Interp.leValue ds) hValLt
       (some { m with mem := cm' }) (some { mtb with mem := cmtb' })
     refine ⟨s', { m with mem := cm' }, { mtb with mem := cmtb' }, hStepT,
-      hGetNew, ?_, ?_,
+      hGlob, hGetNew, ?_, ?_,
       ⟨hRel0, hPow2, allocM, hAllM, hLiveM, hAddrM, hAlignM, hDataM⟩,
       ⟨hRel0, allocTB, hAllTB, hLiveTB, hAddrTB, hAlignTB, hDataTB, hRootTB⟩⟩
     · cases requiresAlign <;>
@@ -4609,17 +5157,19 @@ theorem sim_rawPtr_store_uint_mr_tb
 theorem uninhabited_load_store_parity
     (isVolatile requiresAlign : Bool) (s : MachineState) (ga : CapturedAllocation) (base off : Nat)
     (target : ResolvedCallTarget) (decls : List LocalDecl) (layouts : LayoutTable)
-    (argOps : List Operand) (ptrVal storedVal : Value) (locals' : List LocalSlot)
-    (dest : Place) (targetOpt : Option BasicBlockIdx) (isNull : Bool)
+    (argOps : List Operand) (elemTy : RigidTy) (ptrVal storedVal : Value) (locals' : List LocalSlot)
+    (dest : Place) (targetOpt : Option BasicBlockIdx)
     (m : Interp.Mach) (mPtr : Interp.Ptr) (mVal : Interp.Val)
     (mtb : Interp.MachTB) (mPtrTB : Gen.ThinPointer Gen.TreeBorrowsProvenance)
     (mValTB : Gen.Value Interp.TBM)
-    (_hRelM : RelGlobalAlloc ga base m) (_hRelTB : RelGlobalAllocTB ga base mtb)
-    (_hRelPtr : RelPtr ga off base ptrVal mPtr mPtrTB)
-    (hNull : isNullThinPtr s.memory (layoutPointerBytes layouts) ptrVal = .some isNull)
-    (hPt : resolveIntrinsicPointeeTy? target decls layouts argOps = .some .never)
+    (hPtrBytes : layoutPointerBytes layouts = 8)
+    (hNoBor0 : lookupBorrow s.memory.borrows ga.allocId = .none)
+    (hGlob : lookupGlobalAlloc s.memory.globals ga.allocId = .some ga)
+    (hRelPtr : RelPtr ga off base ptrVal mPtr mPtrTB)
+    (hPt : resolveIntrinsicPointeeTy? target decls layouts argOps = .some elemTy)
+    (hSized : isUnsizedRigidTy 8 elemTy = false)
     (hUninh : isUninhabitedTy decls layouts 8
-      (resolveIntrinsicPointeeFullTy decls layouts argOps .never) = true) :
+      (resolveIntrinsicPointeeFullTy decls layouts argOps elemTy) = true) :
     evalRawPtrLoadCall isVolatile requiresAlign s target decls layouts argOps [ptrVal]
       locals' dest targetOpt = MirStepNode.fail .ub ∧
     mrLoad requiresAlign m mPtr mrNeverTy =
@@ -4632,13 +5182,19 @@ theorem uninhabited_load_store_parity
       .error (.specPanic "trying to store a value which is ill-formed for its type") ∧
     mrStoreTB requiresAlign mtb mPtrTB mValTB mrNeverTy =
       .error (.specPanic "trying to store a value which is ill-formed for its type") := by
-  refine ⟨?_, mr_load_never_ub requiresAlign m mPtr, mr_loadTB_never_ub requiresAlign mtb mPtrTB,
-          ?_, mr_store_never_specPanic requiresAlign m mPtr mVal,
-          mr_storeTB_never_specPanic requiresAlign mtb mPtrTB mValTB⟩
+  rcases hRelPtr with ⟨rfl, rfl, rfl⟩
+  have hTag0 : ({ allocId := ga.allocId, offsetBytes := off } : ProvenancePtr).tag = ga.allocId := rfl
+  have hBacked : isBackedPtr s.memory ⟨ga.allocId, off⟩ = true := by
+    unfold isBackedPtr; simp only [hTag0, hNoBor0, hGlob]
+  have hNull : isNullThinPtr s.memory (layoutPointerBytes layouts) (.ptr ⟨ga.allocId, off⟩ 8) = .some false := by
+    unfold isNullThinPtr; simp only [hPtrBytes, hBacked, Bool.not_true, Bool.and_false]
+  refine ⟨?_, mr_load_never_ub requiresAlign m _, mr_loadTB_never_ub requiresAlign mtb _,
+          ?_, mr_store_never_specPanic requiresAlign m _ mVal,
+          mr_storeTB_never_specPanic requiresAlign mtb _ mValTB⟩
   · unfold evalRawPtrLoadCall
-    simp only [hNull, hPt, hUninh]
+    simp only [hNull, hPt, hSized, hUninh]
   · unfold evalRawPtrStoreCall
-    simp only [hNull, hPt, hUninh]
+    simp only [hNull, hPt, hSized, hUninh]
 
 /-- Universal P0-1 dense fieldless enum correspondence (`Dense2 { A = 0, B = 1 }`) in `V08`:
 for EVERY byte `b : UInt8` and BOTH `BasicMemory` and `TreeBorrowsMemory`, `V08`
@@ -4791,19 +5347,27 @@ theorem w_unaligned_load_store_u32 :
       mrLoad false m1 (mrPtr 1) mrU32Ty = .ok (.Int 0x11223344, m2) ∧
       mrLoadTB false mtb1 (mrPtrTB 1) mrU32Ty = .ok (.Int 0x11223344, mtb2) ∧
       RelGlobalAlloc ga1 0x1000 m2 ∧ RelGlobalAllocTB ga1 0x1000 mtb2) ∧
-    (∃ s1 s2,
+    (∃ s1 s2 ga1 m1 m2 mtb1 mtb2,
+      RelGlobalAlloc g102 0x1000 m0 ∧ RelGlobalAllocTB g102 0x1000 mtb0 ∧
       evalTerminator wState
         (callTerm "core::intrinsics::unaligned_volatile_store" [.uint .u32]
           [.constant { ty := { kind := .rawPtr .mut (.uint .u32), layoutIdx := 7 }, val := .scalar (.ptr ⟨102, 1⟩ 8) },
            .constant { ty := { kind := .uint .u32, layoutIdx := 2 }, val := .scalar (.int ⟨0x11223344, 4⟩) }]
           { local_ := 1, projection := [] } (.some 1))
         (.some wBody) = MirStepNode.step s1 ∧
+      lookupGlobalAlloc s1.memory.globals 102 = .some ga1 ∧
+      mrStore false m0 (mrPtr 1) (.Int 0x11223344) mrU32Ty = .ok m1 ∧
+      mrStoreTB false mtb0 (mrPtrTB 1) (.Int 0x11223344) mrU32Ty = .ok mtb1 ∧
+      RelGlobalAlloc ga1 0x1000 m1 ∧ RelGlobalAllocTB ga1 0x1000 mtb1 ∧
       evalTerminator s1
         (callTerm "core::intrinsics::unaligned_volatile_load" [.uint .u32]
           [.constant { ty := { kind := .rawPtr .not (.uint .u32), layoutIdx := 7 }, val := .scalar (.ptr ⟨102, 1⟩ 8) }]
           { local_ := 0, projection := [] } (.some 2))
         (.some wBody) = MirStepNode.step s2 ∧
-      get? s2.frame.locals 0 = .some (.init (.scalar ⟨0x11223344, 4⟩))) := by
+      get? s2.frame.locals 0 = .some (.init (.scalar ⟨0x11223344, 4⟩)) ∧
+      mrLoad false m1 (mrPtr 1) mrU32Ty = .ok (.Int 0x11223344, m2) ∧
+      mrLoadTB false mtb1 (mrPtrTB 1) mrU32Ty = .ok (.Int 0x11223344, mtb2) ∧
+      RelGlobalAlloc ga1 0x1000 m2 ∧ RelGlobalAllocTB ga1 0x1000 mtb2) := by
   dsimp only
   let g102 := wMutGlobal 102 [some 1, some 2, some 3, some 4, some 5, some 6, some 7, some 8] 4
   let m0 := mkMach (globalToMRBytes g102) .Global
@@ -4869,7 +5433,7 @@ theorem w_unaligned_load_store_u32 :
     hRelM1 hRelTB1 ⟨by rw [hGa1Eq]; rfl, rfl, rfl⟩
     rfl rfl rfl ⟨.uninit, by rw [hS1Eq]; rfl, by intro h; cases h⟩ (by rw [hS1Eq]; rfl)).2.2.2
     [0x44, 0x33, 0x22, 0x11] rfl (by rw [hGa1Eq]; decide) (by rw [hGa1Eq]; rfl)
-  obtain ⟨s2, m2, mtb2, hT2, hLoc2, hM2, hTB2, hRelM2, hRelTB2⟩ := hSimLd
+  obtain ⟨s2, m2, mtb2, hT2, _, hLoc2, hM2, hTB2, hRelM2, hRelTB2⟩ := hSimLd
   have hTerm2 : evalTerminator s1
       (callTerm "core::ptr::read_unaligned" [.uint .u32]
         [.constant { ty := { kind := .rawPtr .not (.uint .u32), layoutIdx := 7 }, val := .scalar (.ptr ⟨102, 1⟩ 8) }]
@@ -4887,8 +5451,258 @@ theorem w_unaligned_load_store_u32 :
           [.ptr ⟨102, 1⟩ 8] s1.frame.locals { local_ := 0, projection := [] } (.some 2) := by
       rw [hS1Eq, hGa1Eq]; rfl
     rw [hEq]; exact hT2
+  have hSimStV := (sim_rawPtr_store_uint_mr_tb .u32 true false wState g102 0x1000 1 0x11223344
+    { defPath := "core::intrinsics::unaligned_volatile_store", typeArgs := [.uint .u32], fnSig := .none, isIndirect := false }
+    [.constant { ty := { kind := .rawPtr .mut (.uint .u32), layoutIdx := 7 }, val := .scalar (.ptr ⟨102, 1⟩ 8) },
+     .constant { ty := { kind := .uint .u32, layoutIdx := 2 }, val := .scalar (.int ⟨0x11223344, 4⟩) }]
+    1 1 m0 mtb0 (.ptr ⟨102, 1⟩ 8) (mrPtr 1) (mrPtrTB 1)
+    (by decide) rfl (fun h => nomatch h) (fun h => nomatch h) (by decide) rfl rfl hRelM0 hRelTB0 ⟨rfl, rfl, rfl⟩
+    rfl rfl rfl ⟨.uninit, rfl, by intro h; cases h⟩ rfl).2.2 rfl (by decide)
+  obtain ⟨sv1, gav1, mv1, mtbv1, hTV1, hLuV1, hGav1Eq, hMV1, hTBV1, hRelMV1, hRelTBV1⟩ := hSimStV
+  have hTermV1 : evalTerminator wState
+      (callTerm "core::intrinsics::unaligned_volatile_store" [.uint .u32]
+        [.constant { ty := { kind := .rawPtr .mut (.uint .u32), layoutIdx := 7 }, val := .scalar (.ptr ⟨102, 1⟩ 8) },
+         .constant { ty := { kind := .uint .u32, layoutIdx := 2 }, val := .scalar (.int ⟨0x11223344, 4⟩) }]
+        { local_ := 1, projection := [] } (.some 1))
+      (.some wBody) = MirStepNode.step sv1 := Eq.trans rfl hTV1
+  have hSV1Eq : sv1 = s1 := by
+    have hEqV : evalTerminator wState
+        (callTerm "core::intrinsics::unaligned_volatile_store" [.uint .u32]
+          [.constant { ty := { kind := .rawPtr .mut (.uint .u32), layoutIdx := 7 }, val := .scalar (.ptr ⟨102, 1⟩ 8) },
+           .constant { ty := { kind := .uint .u32, layoutIdx := 2 }, val := .scalar (.int ⟨0x11223344, 4⟩) }]
+          { local_ := 1, projection := [] } (.some 1))
+        (.some wBody) = MirStepNode.step s1 := by rw [hS1Eq, hGa1Eq]; rfl
+    rw [hEqV] at hTermV1; injection hTermV1 with hs; injection hs with hs; exact hs.symm
+  have hSimLdV := (sim_rawPtr_load_uint_mr_tb .u32 true false sv1 gav1 0x1000 1
+    { defPath := "core::intrinsics::unaligned_volatile_load", typeArgs := [.uint .u32], fnSig := .none, isIndirect := false }
+    [.constant { ty := { kind := .rawPtr .not (.uint .u32), layoutIdx := 7 }, val := .scalar (.ptr ⟨102, 1⟩ 8) }]
+    0 2 mv1 mtbv1 (.ptr ⟨102, 1⟩ 8) (mrPtr 1) (mrPtrTB 1)
+    (by rw [hGav1Eq]; decide) (fun h => nomatch h) (fun h => nomatch h)
+    (by rw [hSV1Eq, hS1Eq, hGav1Eq]; rfl)
+    (by have ha : gav1.allocId = g102.allocId := (by rw [hGav1Eq]); rw [ha]; exact hLuV1)
+    hRelMV1 hRelTBV1 ⟨by rw [hGav1Eq]; rfl, rfl, rfl⟩
+    rfl rfl rfl ⟨.uninit, by rw [hSV1Eq, hS1Eq]; rfl, by intro h; cases h⟩ (by rw [hSV1Eq, hS1Eq]; rfl)).2.2.2
+    [0x44, 0x33, 0x22, 0x11] rfl (by rw [hGav1Eq]; decide) (by rw [hGav1Eq]; rfl)
+  obtain ⟨sv2, mv2, mtbv2, hTV2, _, hLocV2, hMV2, hTBV2, hRelMV2, hRelTBV2⟩ := hSimLdV
+  have hTermV2 : evalTerminator sv1
+      (callTerm "core::intrinsics::unaligned_volatile_load" [.uint .u32]
+        [.constant { ty := { kind := .rawPtr .not (.uint .u32), layoutIdx := 7 }, val := .scalar (.ptr ⟨102, 1⟩ 8) }]
+        { local_ := 0, projection := [] } (.some 2))
+      (.some wBody) = MirStepNode.step sv2 := by
+    have hEq : evalTerminator sv1
+        (callTerm "core::intrinsics::unaligned_volatile_load" [.uint .u32]
+          [.constant { ty := { kind := .rawPtr .not (.uint .u32), layoutIdx := 7 }, val := .scalar (.ptr ⟨102, 1⟩ 8) }]
+          { local_ := 0, projection := [] } (.some 2))
+        (.some wBody) =
+        evalRawPtrLoadCall true false sv1
+          { defPath := "core::intrinsics::unaligned_volatile_load", typeArgs := [.uint .u32], fnSig := .none, isIndirect := false }
+          wBody.localDecls wLayouts
+          [.constant { ty := { kind := .rawPtr .not (.uint .u32), layoutIdx := 7 }, val := .scalar (.ptr ⟨102, 1⟩ 8) }]
+          [.ptr ⟨102, 1⟩ 8] sv1.frame.locals { local_ := 0, projection := [] } (.some 2) := by
+      rw [hSV1Eq, hS1Eq, hGa1Eq]; rfl
+    rw [hEq]; exact hTV2
   exact ⟨⟨s1, s2, ga1, m1, m2, mtb1, mtb2, hRelM0, hRelTB0, hTerm1, hLu1, hM1, hTB1, hRelM1, hRelTB1,
-    hTerm2, hLoc2, hM2, hTB2, hRelM2, hRelTB2⟩, ⟨_, _, rfl, rfl, rfl⟩⟩
+    hTerm2, hLoc2, hM2, hTB2, hRelM2, hRelTB2⟩,
+    ⟨sv1, sv2, gav1, mv1, mv2, mtbv1, mtbv2, hRelM0, hRelTB0, hTermV1, hLuV1, hMV1, hTBV1, hRelMV1, hRelTBV1,
+     hTermV2, hLocV2, hMV2, hTBV2, hRelMV2, hRelTBV2⟩⟩
+
+/-- Direct 3-way non-vacuity instantiation of ALL remaining simulation arms across `Trusted`, `Mach`,
+and `MachTB`:
+1. `.u8` store + load (`sim_rawPtr_store_uint_mr_tb .u8` + `sim_rawPtr_load_uint_mr_tb .u8` on `G102+3`),
+2. Arm 1 (misaligned): aligned `volatile_load`/`volatile_store::<u32>` at `G100+1` -> UB on all 3,
+3. Arm 2 (OOB): aligned `volatile_load`/`volatile_store::<u32>` at `G100+4` -> UB on all 3,
+4. Arm 3 (uninit): `volatile_load::<u32>` on uninit `G103+0` -> UB on all 3! -/
+theorem w_sim_arms_and_u8_non_vacuity :
+    let g100 := wMutGlobal 100 [some 0, some 0, some 0, some 0] 4
+    let g102 := wMutGlobal 102 [some 1, some 2, some 3, some 4, some 5, some 6, some 7, some 8] 4
+    let g103 := wMutGlobal 103 [none, none, none, none] 4
+    let m100 := mkMach (globalToMRBytes g100) .Global
+    let mtb100 := mkMachTB (globalToMRBytes g100) (.Unprot .Unique) .Global
+    let m102 := mkMach (globalToMRBytes g102) .Global
+    let mtb102 := mkMachTB (globalToMRBytes g102) (.Unprot .Unique) .Global
+    let m103 := mkMach (globalToMRBytes g103) .Global
+    let mtb103 := mkMachTB (globalToMRBytes g103) (.Unprot .Unique) .Global
+    -- 1. .u8 store + load roundtrip via sims
+    (∃ s1 s2 ga1 m1 m2 mtb1 mtb2,
+      RelGlobalAlloc g102 0x1000 m102 ∧ RelGlobalAllocTB g102 0x1000 mtb102 ∧
+      evalRawPtrStoreCall true true wState
+        { defPath := "core::intrinsics::volatile_store", typeArgs := [.uint .u8], fnSig := .none, isIndirect := false }
+        wBody.localDecls wLayouts
+        [.constant { ty := { kind := .rawPtr .mut (.uint .u8), layoutIdx := 20 }, val := .scalar (.ptr ⟨102, 3⟩ 8) },
+         .constant { ty := { kind := .uint .u8, layoutIdx := 1 }, val := .scalar (.int ⟨0x7E, 1⟩) }]
+        [.ptr ⟨102, 3⟩ 8, .scalar ⟨0x7E, 1⟩] wState.frame.locals { local_ := 1, projection := [] } (.some 1) =
+        MirStepNode.step s1 ∧
+      lookupGlobalAlloc s1.memory.globals 102 = .some ga1 ∧
+      mrStore true m102 (mrPtr 3) (.Int 0x7E) mrU8Ty = .ok m1 ∧
+      mrStoreTB true mtb102 (mrPtrTB 3) (.Int 0x7E) mrU8Ty = .ok mtb1 ∧
+      RelGlobalAlloc ga1 0x1000 m1 ∧ RelGlobalAllocTB ga1 0x1000 mtb1 ∧
+      evalRawPtrLoadCall true true s1
+        { defPath := "core::intrinsics::volatile_load", typeArgs := [.uint .u8], fnSig := .none, isIndirect := false }
+        wBody.localDecls wLayouts
+        [.constant { ty := { kind := .rawPtr .not (.uint .u8), layoutIdx := 20 }, val := .scalar (.ptr ⟨102, 3⟩ 8) }]
+        [.ptr ⟨102, 3⟩ 8] s1.frame.locals { local_ := 17, projection := [] } (.some 2) =
+        MirStepNode.step s2 ∧
+      lookupGlobalAlloc s2.memory.globals 102 = .some ga1 ∧
+      get? s2.frame.locals 17 = .some (.init (.scalar ⟨0x7E, 1⟩)) ∧
+      mrLoad true m1 (mrPtr 3) mrU8Ty = .ok (.Int 0x7E, m2) ∧
+      mrLoadTB true mtb1 (mrPtrTB 3) mrU8Ty = .ok (.Int 0x7E, mtb2)) ∧
+    -- 2. Arm 1: misaligned u32 load & store on G100+1
+    (evalRawPtrLoadCall true true wState
+        { defPath := "core::intrinsics::volatile_load", typeArgs := [.uint .u32], fnSig := .none, isIndirect := false }
+        wBody.localDecls wLayouts
+        [.constant { ty := { kind := .rawPtr .not (.uint .u32), layoutIdx := 7 }, val := .scalar (.ptr ⟨100, 1⟩ 8) }]
+        [.ptr ⟨100, 1⟩ 8] wState.frame.locals { local_ := 0, projection := [] } (.some 1) = MirStepNode.fail .ub ∧
+      (∃ msg, mrLoad true m100 (mrPtr 1) mrU32Ty = .error (.ub msg)) ∧
+      (∃ msg, mrLoadTB true mtb100 (mrPtrTB 1) mrU32Ty = .error (.ub msg)) ∧
+      evalRawPtrStoreCall true true wState
+        { defPath := "core::intrinsics::volatile_store", typeArgs := [.uint .u32], fnSig := .none, isIndirect := false }
+        wBody.localDecls wLayouts
+        [.constant { ty := { kind := .rawPtr .mut (.uint .u32), layoutIdx := 7 }, val := .scalar (.ptr ⟨100, 1⟩ 8) },
+         .constant { ty := { kind := .uint .u32, layoutIdx := 2 }, val := .scalar (.int ⟨1, 4⟩) }]
+        [.ptr ⟨100, 1⟩ 8, .scalar ⟨1, 4⟩] wState.frame.locals { local_ := 1, projection := [] } (.some 1) = MirStepNode.fail .ub ∧
+      (∃ msg, mrStore true m100 (mrPtr 1) (.Int 1) mrU32Ty = .error (.ub msg)) ∧
+      (∃ msg, mrStoreTB true mtb100 (mrPtrTB 1) (.Int 1) mrU32Ty = .error (.ub msg))) ∧
+    -- 3. Arm 2: OOB u32 load & store on G100+4
+    (evalRawPtrLoadCall true true wState
+        { defPath := "core::intrinsics::volatile_load", typeArgs := [.uint .u32], fnSig := .none, isIndirect := false }
+        wBody.localDecls wLayouts
+        [.constant { ty := { kind := .rawPtr .not (.uint .u32), layoutIdx := 7 }, val := .scalar (.ptr ⟨100, 4⟩ 8) }]
+        [.ptr ⟨100, 4⟩ 8] wState.frame.locals { local_ := 0, projection := [] } (.some 1) = MirStepNode.fail .ub ∧
+      (∃ msg, mrLoad true m100 (mrPtr 4) mrU32Ty = .error (.ub msg)) ∧
+      (∃ msg, mrLoadTB true mtb100 (mrPtrTB 4) mrU32Ty = .error (.ub msg)) ∧
+      evalRawPtrStoreCall true true wState
+        { defPath := "core::intrinsics::volatile_store", typeArgs := [.uint .u32], fnSig := .none, isIndirect := false }
+        wBody.localDecls wLayouts
+        [.constant { ty := { kind := .rawPtr .mut (.uint .u32), layoutIdx := 7 }, val := .scalar (.ptr ⟨100, 4⟩ 8) },
+         .constant { ty := { kind := .uint .u32, layoutIdx := 2 }, val := .scalar (.int ⟨1, 4⟩) }]
+        [.ptr ⟨100, 4⟩ 8, .scalar ⟨1, 4⟩] wState.frame.locals { local_ := 1, projection := [] } (.some 1) = MirStepNode.fail .ub ∧
+      (∃ msg, mrStore true m100 (mrPtr 4) (.Int 1) mrU32Ty = .error (.ub msg)) ∧
+      (∃ msg, mrStoreTB true mtb100 (mrPtrTB 4) (.Int 1) mrU32Ty = .error (.ub msg))) ∧
+    -- 4. Arm 3: uninit u32 load on G103+0
+    (evalRawPtrLoadCall true true wState
+        { defPath := "core::intrinsics::volatile_load", typeArgs := [.uint .u32], fnSig := .none, isIndirect := false }
+        wBody.localDecls wLayouts
+        [.constant { ty := { kind := .rawPtr .not (.uint .u32), layoutIdx := 7 }, val := .scalar (.ptr ⟨103, 0⟩ 8) }]
+        [.ptr ⟨103, 0⟩ 8] wState.frame.locals { local_ := 0, projection := [] } (.some 1) = MirStepNode.fail .ub ∧
+      (∃ msg, mrLoad true m103 (mrPtr 0) mrU32Ty = .error (.ub msg)) ∧
+      (∃ msg, mrLoadTB true mtb103 (mrPtrTB 0) mrU32Ty = .error (.ub msg))) := by
+  dsimp only
+  let g100 := wMutGlobal 100 [some 0, some 0, some 0, some 0] 4
+  let g102 := wMutGlobal 102 [some 1, some 2, some 3, some 4, some 5, some 6, some 7, some 8] 4
+  let g103 := wMutGlobal 103 [none, none, none, none] 4
+  let m100 := mkMach (globalToMRBytes g100) .Global
+  let mtb100 := mkMachTB (globalToMRBytes g100) (.Unprot .Unique) .Global
+  let m102 := mkMach (globalToMRBytes g102) .Global
+  let mtb102 := mkMachTB (globalToMRBytes g102) (.Unprot .Unique) .Global
+  let m103 := mkMach (globalToMRBytes g103) .Global
+  let mtb103 := mkMachTB (globalToMRBytes g103) (.Unprot .Unique) .Global
+  have hR100M : RelGlobalAlloc g100 0x1000 m100 := ⟨rfl, by decide, _, rfl, rfl, rfl, rfl, rfl⟩
+  have hR100TB : RelGlobalAllocTB g100 0x1000 mtb100 := ⟨rfl, _, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  have hR102M : RelGlobalAlloc g102 0x1000 m102 := ⟨rfl, by decide, _, rfl, rfl, rfl, rfl, rfl⟩
+  have hR102TB : RelGlobalAllocTB g102 0x1000 mtb102 := ⟨rfl, _, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  have hR103M : RelGlobalAlloc g103 0x1000 m103 := ⟨rfl, by decide, _, rfl, rfl, rfl, rfl, rfl⟩
+  have hR103TB : RelGlobalAllocTB g103 0x1000 mtb103 := ⟨rfl, _, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  -- 1. .u8 store + load
+  have hU8St := (sim_rawPtr_store_uint_mr_tb .u8 true true wState g102 0x1000 3 0x7E
+    { defPath := "core::intrinsics::volatile_store", typeArgs := [.uint .u8], fnSig := .none, isIndirect := false }
+    [.constant { ty := { kind := .rawPtr .mut (.uint .u8), layoutIdx := 20 }, val := .scalar (.ptr ⟨102, 3⟩ 8) },
+     .constant { ty := { kind := .uint .u8, layoutIdx := 1 }, val := .scalar (.int ⟨0x7E, 1⟩) }]
+    1 1 m102 mtb102 (.ptr ⟨102, 3⟩ 8) (mrPtr 3) (mrPtrTB 3)
+    (by decide) rfl (fun _ => by decide) (fun _ => by decide) (by decide) rfl rfl hR102M hR102TB ⟨rfl, rfl, rfl⟩
+    rfl rfl rfl ⟨.uninit, rfl, by intro h; cases h⟩ rfl).2.2 rfl (by decide)
+  obtain ⟨s1, ga1, m1, mtb1, hT1, hLu1, hGa1Eq, hM1, hTB1, hRM1, hRTB1⟩ := hU8St
+  have hS1B : lookupBorrow s1.memory.borrows ga1.allocId = .none ∧
+      (∃ slot, get? s1.frame.locals 17 = .some slot ∧ slot ≠ .dead) ∧
+      hasProtectedWriteConflict s1.memory.borrows s1.memory.activeProtectors 17 .none .nil 0 0 (length s1.memory.callStack) = false := by
+    have hEq : s1 = {
+        frame := ⟨1, 0, wState.frame.locals.set 1 (.init .unit)⟩,
+        memory := { wState.memory with globals :=
+          [wMutGlobal 100 [some 0, some 0, some 0, some 0] 4,
+           wImmGlobal 101 [some 1, some 0, some 0, some 0] 4,
+           ga1,
+           wMutGlobal 103 [none, none, none, none] 4,
+           wMutGlobal 104 [some 0x42, none, none, none] 4,
+           wMutGlobal 105 (List.replicate 16 (some 0)) 4,
+           wMutGlobal 106 [some 3] 4,
+           wMutGlobal 107 [some 2] 4,
+           wMutGlobal 108 [some 0] 4,
+           wMutGlobal 109 [some 1] 4] } } := by
+      have h0 := hT1
+      have h1 : evalRawPtrStoreCall true true wState
+          { defPath := "core::intrinsics::volatile_store", typeArgs := [.uint .u8], fnSig := .none, isIndirect := false }
+          wBody.localDecls wLayouts
+          [.constant { ty := { kind := .rawPtr .mut (.uint .u8), layoutIdx := 20 }, val := .scalar (.ptr ⟨102, 3⟩ 8) },
+           .constant { ty := { kind := .uint .u8, layoutIdx := 1 }, val := .scalar (.int ⟨0x7E, 1⟩) }]
+          [.ptr ⟨102, 3⟩ 8, .scalar ⟨0x7E, 1⟩] wState.frame.locals { local_ := 1, projection := [] } (.some 1) =
+          MirStepNode.step {
+            frame := ⟨1, 0, wState.frame.locals.set 1 (.init .unit)⟩,
+            memory := { wState.memory with globals :=
+              [wMutGlobal 100 [some 0, some 0, some 0, some 0] 4,
+               wImmGlobal 101 [some 1, some 0, some 0, some 0] 4,
+               ga1,
+               wMutGlobal 103 [none, none, none, none] 4,
+               wMutGlobal 104 [some 0x42, none, none, none] 4,
+               wMutGlobal 105 (List.replicate 16 (some 0)) 4,
+               wMutGlobal 106 [some 3] 4,
+               wMutGlobal 107 [some 2] 4,
+               wMutGlobal 108 [some 0] 4,
+               wMutGlobal 109 [some 1] 4] } } := by
+        rw [hGa1Eq]; rfl
+      have hEq01 := h0.symm.trans h1
+      injection hEq01 with hs; injection hs
+    refine ⟨by rw [hEq, hGa1Eq]; rfl, ⟨.uninit, by rw [hEq]; rfl, by intro h; cases h⟩, by rw [hEq]; rfl⟩
+  have hU8Ld := (sim_rawPtr_load_uint_mr_tb .u8 true true s1 ga1 0x1000 3
+    { defPath := "core::intrinsics::volatile_load", typeArgs := [.uint .u8], fnSig := .none, isIndirect := false }
+    [.constant { ty := { kind := .rawPtr .not (.uint .u8), layoutIdx := 20 }, val := .scalar (.ptr ⟨102, 3⟩ 8) }]
+    17 2 m1 mtb1 (.ptr ⟨102, 3⟩ 8) (mrPtr 3) (mrPtrTB 3)
+    (by rw [hGa1Eq]; decide) (fun _ => by rw [hGa1Eq]; decide) (fun _ => by decide)
+    hS1B.1 (by have ha : ga1.allocId = g102.allocId := (by rw [hGa1Eq]); rw [ha]; exact hLu1)
+    hRM1 hRTB1 ⟨by rw [hGa1Eq]; rfl, rfl, rfl⟩
+    rfl rfl rfl hS1B.2.1 hS1B.2.2).2.2.2 [0x7E] rfl (by rw [hGa1Eq]; decide) (by rw [hGa1Eq]; rfl)
+  obtain ⟨s2, m2, mtb2, hT2, hLu2, hLoc2, hM2, hTB2, _, _⟩ := hU8Ld
+  have hLu2' : lookupGlobalAlloc s2.memory.globals 102 = .some ga1 := by
+    have ha : ga1.allocId = 102 := by rw [hGa1Eq]; rfl
+    rwa [← ha]
+  -- 2. Arm 1: misaligned
+  have hMisLd := (sim_rawPtr_load_uint_mr_tb .u32 true true wState g100 0x1000 1
+    { defPath := "core::intrinsics::volatile_load", typeArgs := [.uint .u32], fnSig := .none, isIndirect := false }
+    [.constant { ty := { kind := .rawPtr .not (.uint .u32), layoutIdx := 7 }, val := .scalar (.ptr ⟨100, 1⟩ 8) }]
+    0 1 m100 mtb100 (.ptr ⟨100, 1⟩ 8) (mrPtr 1) (mrPtrTB 1)
+    (by decide) (fun _ => by decide) (fun _ => by decide) rfl rfl hR100M hR100TB ⟨rfl, rfl, rfl⟩
+    rfl rfl rfl ⟨.uninit, rfl, by intro h; cases h⟩ rfl).1 rfl
+  have hMisSt := (sim_rawPtr_store_uint_mr_tb .u32 true true wState g100 0x1000 1 1
+    { defPath := "core::intrinsics::volatile_store", typeArgs := [.uint .u32], fnSig := .none, isIndirect := false }
+    [.constant { ty := { kind := .rawPtr .mut (.uint .u32), layoutIdx := 7 }, val := .scalar (.ptr ⟨100, 1⟩ 8) },
+     .constant { ty := { kind := .uint .u32, layoutIdx := 2 }, val := .scalar (.int ⟨1, 4⟩) }]
+    1 1 m100 mtb100 (.ptr ⟨100, 1⟩ 8) (mrPtr 1) (mrPtrTB 1)
+    (by decide) rfl (fun _ => by decide) (fun _ => by decide) (by decide) rfl rfl hR100M hR100TB ⟨rfl, rfl, rfl⟩
+    rfl rfl rfl ⟨.uninit, rfl, by intro h; cases h⟩ rfl).1 rfl
+  -- 3. Arm 2: OOB
+  have hOobLd := (sim_rawPtr_load_uint_mr_tb .u32 true true wState g100 0x1000 4
+    { defPath := "core::intrinsics::volatile_load", typeArgs := [.uint .u32], fnSig := .none, isIndirect := false }
+    [.constant { ty := { kind := .rawPtr .not (.uint .u32), layoutIdx := 7 }, val := .scalar (.ptr ⟨100, 4⟩ 8) }]
+    0 1 m100 mtb100 (.ptr ⟨100, 4⟩ 8) (mrPtr 4) (mrPtrTB 4)
+    (by decide) (fun _ => by decide) (fun _ => by decide) rfl rfl hR100M hR100TB ⟨rfl, rfl, rfl⟩
+    rfl rfl rfl ⟨.uninit, rfl, by intro h; cases h⟩ rfl).2.1 rfl (by decide)
+  have hOobSt := (sim_rawPtr_store_uint_mr_tb .u32 true true wState g100 0x1000 4 1
+    { defPath := "core::intrinsics::volatile_store", typeArgs := [.uint .u32], fnSig := .none, isIndirect := false }
+    [.constant { ty := { kind := .rawPtr .mut (.uint .u32), layoutIdx := 7 }, val := .scalar (.ptr ⟨100, 4⟩ 8) },
+     .constant { ty := { kind := .uint .u32, layoutIdx := 2 }, val := .scalar (.int ⟨1, 4⟩) }]
+    1 1 m100 mtb100 (.ptr ⟨100, 4⟩ 8) (mrPtr 4) (mrPtrTB 4)
+    (by decide) rfl (fun _ => by decide) (fun _ => by decide) (by decide) rfl rfl hR100M hR100TB ⟨rfl, rfl, rfl⟩
+    rfl rfl rfl ⟨.uninit, rfl, by intro h; cases h⟩ rfl).2.1 rfl (by decide)
+  -- 4. Arm 3: uninit
+  have hUnLd := (sim_rawPtr_load_uint_mr_tb .u32 true true wState g103 0x1000 0
+    { defPath := "core::intrinsics::volatile_load", typeArgs := [.uint .u32], fnSig := .none, isIndirect := false }
+    [.constant { ty := { kind := .rawPtr .not (.uint .u32), layoutIdx := 7 }, val := .scalar (.ptr ⟨103, 0⟩ 8) }]
+    0 1 m103 mtb103 (.ptr ⟨103, 0⟩ 8) (mrPtr 0) (mrPtrTB 0)
+    (by decide) (fun _ => by decide) (fun _ => by decide) rfl rfl hR103M hR103TB ⟨rfl, rfl, rfl⟩
+    rfl rfl rfl ⟨.uninit, rfl, by intro h; cases h⟩ rfl).2.2.1 rfl (by decide) rfl
+  exact ⟨⟨s1, s2, ga1, m1, m2, mtb1, mtb2, hR102M, hR102TB, hT1, hLu1, hM1, hTB1, hRM1, hRTB1,
+          hT2, hLu2', hLoc2, hM2, hTB2⟩,
+         ⟨hMisLd.1, hMisLd.2.1, hMisLd.2.2, hMisSt.1, hMisSt.2.1, hMisSt.2.2⟩,
+         ⟨hOobLd.1, hOobLd.2.1, hOobLd.2.2, hOobSt.1, hOobSt.2.1, hOobSt.2.2⟩,
+         hUnLd⟩
 
 theorem w_static_mut_volatile_store_then_load :
     let g100 := wMutGlobal 100 [some 0, some 0, some 0, some 0] 4
@@ -4960,7 +5774,7 @@ theorem w_static_mut_volatile_store_then_load :
     hRelM1 hRelTB1 ⟨by rw [hGa1Eq]; rfl, rfl, rfl⟩
     rfl rfl rfl ⟨.uninit, by rw [hS1Eq]; rfl, by intro h; cases h⟩ (by rw [hS1Eq]; rfl)).2.2.2
     [0x42, 0, 0, 0] rfl (by rw [hGa1Eq]; decide) (by rw [hGa1Eq]; rfl)
-  obtain ⟨s2, m2, mtb2, hT2, hLoc2, hM2, hTB2, hRelM2, hRelTB2⟩ := hSimLd
+  obtain ⟨s2, m2, mtb2, hT2, _, hLoc2, hM2, hTB2, hRelM2, hRelTB2⟩ := hSimLd
   have hTerm2 : evalTerminator s1
       (callTerm "core::intrinsics::volatile_load" [.uint .u32]
         [.copy { local_ := 7, projection := [] }]
@@ -4998,7 +5812,11 @@ theorem w_immutable_static_write_ub_and_div :
 
 theorem w_volatile_copy_overlap_and_nonoverlapping_ub :
     let g102 := wMutGlobal 102 [some 1, some 2, some 3, some 4, some 5, some 6, some 7, some 8] 4
-    (∃ s1,
+    let m0 := mkMach (globalToMRBytes g102) .Global
+    let mtb0 := mkMachTB (globalToMRBytes g102) (.Unprot .Unique) .Global
+    RelGlobalAlloc g102 0x1000 m0 ∧ RelGlobalAllocTB g102 0x1000 mtb0 ∧
+    -- Overlapping memmove preserves RelGlobalAlloc & RelGlobalAllocTB
+    (∃ s1 ga1 m1 mtb1,
       evalTerminator wState
         (callTerm "core::intrinsics::volatile_copy_memory" [.uint .u8]
           [.constant { ty := { kind := .rawPtr .mut (.uint .u8), layoutIdx := 20 }, val := .scalar (.ptr ⟨102, 2⟩ 8) },
@@ -5006,14 +5824,12 @@ theorem w_volatile_copy_overlap_and_nonoverlapping_ub :
            .constant { ty := { kind := .uint .usize, layoutIdx := 13 }, val := .scalar (.int ⟨4, 8⟩) }]
           { local_ := 1, projection := [] } (.some 1))
         (.some wBody) = MirStepNode.step s1 ∧
-      (lookupGlobalAlloc s1.memory.globals 102).map (·.bytes) =
-        .some [some 1, some 2, some 1, some 2, some 3, some 4, some 7, some 8]) ∧
-    (∃ m1,
-      mrCopy (mkMach (globalToMRBytes g102)) (mrPtr 2) (mrPtr 0) 4 mrU8Ty = .ok m1 ∧
-      m1.mem.memory.allocations.head?.map (·.data) = some (mrPlain [1, 2, 1, 2, 3, 4, 7, 8])) ∧
-    (∃ mtb1,
-      mrCopyTB (mkMachTB (globalToMRBytes g102)) (mrPtrTB 2) (mrPtrTB 0) 4 mrU8Ty = .ok mtb1 ∧
-      mtb1.mem.memory.mem.allocations.head?.map (·.data) = some (mrPlain [1, 2, 1, 2, 3, 4, 7, 8])) ∧
+      lookupGlobalAlloc s1.memory.globals 102 = .some ga1 ∧
+      ga1.bytes = [some 1, some 2, some 1, some 2, some 3, some 4, some 7, some 8] ∧
+      mrCopy m0 (mrPtr 2) (mrPtr 0) 4 mrU8Ty = .ok m1 ∧
+      mrCopyTB mtb0 (mrPtrTB 2) (mrPtrTB 0) 4 mrU8Ty = .ok mtb1 ∧
+      RelGlobalAlloc ga1 0x1000 m1 ∧ RelGlobalAllocTB ga1 0x1000 mtb1) ∧
+    -- Overlapping copy_nonoverlapping faults UB across all 3 models
     evalTerminator wState
       (callTerm "core::intrinsics::volatile_copy_nonoverlapping_memory" [.uint .u8]
         [.constant { ty := { kind := .rawPtr .mut (.uint .u8), layoutIdx := 20 }, val := .scalar (.ptr ⟨102, 2⟩ 8) },
@@ -5021,15 +5837,37 @@ theorem w_volatile_copy_overlap_and_nonoverlapping_ub :
          .constant { ty := { kind := .uint .usize, layoutIdx := 13 }, val := .scalar (.int ⟨4, 8⟩) }]
         { local_ := 1, projection := [] } (.some 1))
       (.some wBody) = MirStepNode.fail .ub ∧
-    mrCopyNonoverlapping (mkMach (globalToMRBytes g102)) (mrPtr 2) (mrPtr 0) 4 mrU8Ty =
+    mrCopyNonoverlapping m0 (mrPtr 2) (mrPtr 0) 4 mrU8Ty =
       .error (.ub "copy_nonoverlapping ranges overlap") ∧
-    mrCopyNonoverlappingTB (mkMachTB (globalToMRBytes g102)) (mrPtrTB 2) (mrPtrTB 0) 4 mrU8Ty =
-      .error (.ub "copy_nonoverlapping ranges overlap") := by
-  exact ⟨⟨_, rfl, rfl⟩, ⟨_, rfl, rfl⟩, ⟨_, rfl, rfl⟩, rfl, rfl, rfl⟩
+    mrCopyNonoverlappingTB mtb0 (mrPtrTB 2) (mrPtrTB 0) 4 mrU8Ty =
+      .error (.ub "copy_nonoverlapping ranges overlap") ∧
+    -- Disjoint copy_nonoverlapping success control preserves RelGlobalAlloc & RelGlobalAllocTB
+    (∃ s2 ga2 m2 mtb2,
+      evalTerminator wState
+        (callTerm "core::intrinsics::volatile_copy_nonoverlapping_memory" [.uint .u8]
+          [.constant { ty := { kind := .rawPtr .mut (.uint .u8), layoutIdx := 20 }, val := .scalar (.ptr ⟨102, 4⟩ 8) },
+           .constant { ty := { kind := .rawPtr .not (.uint .u8), layoutIdx := 20 }, val := .scalar (.ptr ⟨102, 0⟩ 8) },
+           .constant { ty := { kind := .uint .usize, layoutIdx := 13 }, val := .scalar (.int ⟨4, 8⟩) }]
+          { local_ := 1, projection := [] } (.some 1))
+        (.some wBody) = MirStepNode.step s2 ∧
+      lookupGlobalAlloc s2.memory.globals 102 = .some ga2 ∧
+      ga2.bytes = [some 1, some 2, some 3, some 4, some 1, some 2, some 3, some 4] ∧
+      mrCopyNonoverlapping m0 (mrPtr 4) (mrPtr 0) 4 mrU8Ty = .ok m2 ∧
+      mrCopyNonoverlappingTB mtb0 (mrPtrTB 4) (mrPtrTB 0) 4 mrU8Ty = .ok mtb2 ∧
+      RelGlobalAlloc ga2 0x1000 m2 ∧ RelGlobalAllocTB ga2 0x1000 mtb2) := by
+  exact ⟨⟨rfl, by decide, _, rfl, rfl, rfl, rfl, rfl⟩, ⟨rfl, _, rfl, rfl, rfl, rfl, rfl, rfl⟩,
+    ⟨_, _, _, _, rfl, rfl, rfl, rfl, rfl,
+     ⟨rfl, by decide, _, rfl, rfl, rfl, rfl, rfl⟩, ⟨rfl, _, rfl, rfl, rfl, rfl, rfl, rfl⟩⟩,
+    rfl, rfl, rfl,
+    ⟨_, _, _, _, rfl, rfl, rfl, rfl, rfl,
+     ⟨rfl, by decide, _, rfl, rfl, rfl, rfl, rfl⟩, ⟨rfl, _, rfl, rfl, rfl, rfl, rfl, rfl⟩⟩⟩
 
 theorem w_volatile_set_and_zero_count_misaligned_ub :
     let g100 := wMutGlobal 100 [some 0, some 0, some 0, some 0] 4
-    (∃ s1,
+    let m0 := mkMach (globalToMRBytes g100) .Global
+    let mtb0 := mkMachTB (globalToMRBytes g100) (.Unprot .Unique) .Global
+    RelGlobalAlloc g100 0x1000 m0 ∧ RelGlobalAllocTB g100 0x1000 mtb0 ∧
+    (∃ s1 ga1 m1 mtb1,
       evalTerminator wState
         (callTerm "core::intrinsics::volatile_set_memory" [.uint .u8]
           [.constant { ty := { kind := .rawPtr .mut (.uint .u8), layoutIdx := 20 }, val := .scalar (.ptr ⟨100, 0⟩ 8) },
@@ -5037,14 +5875,11 @@ theorem w_volatile_set_and_zero_count_misaligned_ub :
            .constant { ty := { kind := .uint .usize, layoutIdx := 13 }, val := .scalar (.int ⟨4, 8⟩) }]
           { local_ := 1, projection := [] } (.some 1))
         (.some wBody) = MirStepNode.step s1 ∧
-      (lookupGlobalAlloc s1.memory.globals 100).map (·.bytes) =
-        .some [some 0xAB, some 0xAB, some 0xAB, some 0xAB]) ∧
-    (∃ m1,
-      mrSet (mkMach (globalToMRBytes g100)) (mrPtr 0) 0xAB 4 mrU8Ty = .ok m1 ∧
-      m1.mem.memory.allocations.head?.map (·.data) = some (mrPlain [0xAB, 0xAB, 0xAB, 0xAB])) ∧
-    (∃ mtb1,
-      mrSetTB (mkMachTB (globalToMRBytes g100)) (mrPtrTB 0) 0xAB 4 mrU8Ty = .ok mtb1 ∧
-      mtb1.mem.memory.mem.allocations.head?.map (·.data) = some (mrPlain [0xAB, 0xAB, 0xAB, 0xAB])) ∧
+      lookupGlobalAlloc s1.memory.globals 100 = .some ga1 ∧
+      ga1.bytes = [some 0xAB, some 0xAB, some 0xAB, some 0xAB] ∧
+      mrSet m0 (mrPtr 0) 0xAB 4 mrU8Ty = .ok m1 ∧
+      mrSetTB mtb0 (mrPtrTB 0) 0xAB 4 mrU8Ty = .ok mtb1 ∧
+      RelGlobalAlloc ga1 0x1000 m1 ∧ RelGlobalAllocTB ga1 0x1000 mtb1) ∧
     evalTerminator wState
       (callTerm "core::intrinsics::volatile_set_memory" [.uint .u32]
         [.constant { ty := { kind := .rawPtr .mut (.uint .u32), layoutIdx := 7 }, val := .scalar (.ptr ⟨100, 1⟩ 8) },
@@ -5052,10 +5887,8 @@ theorem w_volatile_set_and_zero_count_misaligned_ub :
          .constant { ty := { kind := .uint .usize, layoutIdx := 13 }, val := .scalar (.int ⟨0, 8⟩) }]
         { local_ := 1, projection := [] } (.some 1))
       (.some wBody) = MirStepNode.fail .ub ∧
-    mrSet (mkMach (globalToMRBytes g100)) (mrPtr 1) 0 0 mrU32Ty =
-      .error (.ub "store to a misaligned pointer") ∧
-    mrSetTB (mkMachTB (globalToMRBytes g100)) (mrPtrTB 1) 0 0 mrU32Ty =
-      .error (.ub "store to a misaligned pointer") ∧
+    mrSet m0 (mrPtr 1) 0 0 mrU32Ty = .error (.ub "store to a misaligned pointer") ∧
+    mrSetTB mtb0 (mrPtrTB 1) 0 0 mrU32Ty = .error (.ub "store to a misaligned pointer") ∧
     evalTerminator wState
       (callTerm "core::intrinsics::volatile_load" [.adt "mr::AlignedZst4" []]
         [.copy { local_ := 18, projection := [] }]
@@ -5067,43 +5900,54 @@ theorem w_volatile_set_and_zero_count_misaligned_ub :
          .constant { ty := { kind := .adt "mr::AlignedZst4" [], layoutIdx := 16 }, val := .zeroSized }]
         { local_ := 1, projection := [] } (.some 1))
       (.some wBody) = MirStepNode.fail .ub ∧
-    mrLoad true (mkMach (globalToMRBytes g100)) (mrPtr 1) mrZst4Ty =
-      .error (.ub "load from a misaligned pointer") ∧
-    mrLoadTB true (mkMachTB (globalToMRBytes g100)) (mrPtrTB 1) mrZst4Ty =
-      .error (.ub "load from a misaligned pointer") ∧
-    mrStore true (mkMach (globalToMRBytes g100)) (mrPtr 1) (.Tuple []) mrZst4Ty =
-      .error (.ub "store to a misaligned pointer") ∧
-    mrStoreTB true (mkMachTB (globalToMRBytes g100)) (mrPtrTB 1) (.Tuple []) mrZst4Ty =
-      .error (.ub "store to a misaligned pointer") := by
-  exact ⟨⟨_, rfl, rfl⟩, ⟨_, rfl, rfl⟩, ⟨_, rfl, rfl⟩, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+    mrLoad true m0 (mrPtr 1) mrZst4Ty = .error (.ub "load from a misaligned pointer") ∧
+    mrLoadTB true mtb0 (mrPtrTB 1) mrZst4Ty = .error (.ub "load from a misaligned pointer") ∧
+    mrStore true m0 (mrPtr 1) (.Tuple []) mrZst4Ty = .error (.ub "store to a misaligned pointer") ∧
+    mrStoreTB true mtb0 (mrPtrTB 1) (.Tuple []) mrZst4Ty = .error (.ub "store to a misaligned pointer") := by
+  exact ⟨⟨rfl, by decide, _, rfl, rfl, rfl, rfl, rfl⟩, ⟨rfl, _, rfl, rfl, rfl, rfl, rfl, rfl⟩,
+    ⟨_, _, _, _, rfl, rfl, rfl, rfl, rfl,
+     ⟨rfl, by decide, _, rfl, rfl, rfl, rfl, rfl⟩, ⟨rfl, _, rfl, rfl, rfl, rfl, rfl, rfl⟩⟩,
+    rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
 theorem w_tb_disabled_frozen_protector_ub :
+    let stackBytes : List UInt8 := [1, 2, 3, 4, 5, 6, 7, 8]
+    let mStack := mkMach (mrPlain stackBytes) .Stack true mrBase 1
+    let mtbStack := mkMachTBStack3 (mrPlain stackBytes)
+    RelStackTB3 wState 6 1 2 3 stackBytes mStack mtbStack ∧
     evalTerminator wState
       (callTerm "core::ptr::read_unaligned" [.uint .u8]
         [.constant { ty := { kind := .rawPtr .not (.uint .u8), layoutIdx := 20 }, val := .scalar (.ptr ⟨1, 0⟩ 8) }]
         { local_ := 17, projection := [] } (.some 1))
       (.some wBody) = MirStepNode.fail .ub ∧
-    (∃ msg, mrLoadTB false (mkMachTB (mrPlain [1, 2, 3, 4]) (.Unprot .Disabled) .Stack) (mrPtrTB 0) mrU8Ty = .error (.ub msg)) ∧
-    (∃ m1, mrLoad false (mkMach (mrPlain [1, 2, 3, 4]) .Stack) (mrPtr 0) mrU8Ty = .ok (.Int 1, m1)) ∧
+    (∃ msg, mrLoadTB false mtbStack (mrPtrTB 0 [0]) mrU8Ty = .error (.ub msg)) ∧
+    (∃ m1, mrLoad false mStack (mrPtr 0) mrU8Ty = .ok (.Int 1, m1)) ∧
     evalTerminator wState
       (callTerm "core::ptr::write_unaligned" [.uint .u8]
         [.constant { ty := { kind := .rawPtr .mut (.uint .u8), layoutIdx := 20 }, val := .scalar (.ptr ⟨2, 0⟩ 8) },
          .constant { ty := { kind := .uint .u8, layoutIdx := 1 }, val := .scalar (.int ⟨9, 1⟩) }]
         { local_ := 1, projection := [] } (.some 1))
       (.some wBody) = MirStepNode.fail .ub ∧
-    (∃ msg, mrStoreTB false (mkMachTB (mrPlain [1, 2, 3, 4]) (.Unprot .Frozen) .Stack) (mrPtrTB 0) (.Int 9) mrU8Ty = .error (.ub msg)) ∧
+    (∃ msg, mrStoreTB false mtbStack (mrPtrTB 0 [1]) (.Int 9) mrU8Ty = .error (.ub msg)) ∧
     evalTerminator wState
       (callTerm "core::ptr::write_unaligned" [.uint .u8]
         [.constant { ty := { kind := .rawPtr .mut (.uint .u8), layoutIdx := 20 }, val := .scalar (.ptr ⟨3, 0⟩ 8) },
          .constant { ty := { kind := .uint .u8, layoutIdx := 1 }, val := .scalar (.int ⟨9, 1⟩) }]
         { local_ := 1, projection := [] } (.some 1))
       (.some wBody) = MirStepNode.fail .ub ∧
-    (∃ msg, mrStoreTB false (mkMachTBProt (mrPlain [1, 2, 3, 4])) (mrPtrTB 0) (.Int 9) mrU8Ty = .error (.ub msg)) ∧
-    (∃ m1, mrStore false (mkMach (mrPlain [1, 2, 3, 4]) .Stack) (mrPtr 0) (.Int 9) mrU8Ty = .ok m1) := by
-  exact ⟨rfl, ⟨_, rfl⟩, ⟨_, rfl⟩, rfl, ⟨_, rfl⟩, rfl, ⟨_, rfl⟩, ⟨_, rfl⟩⟩
+    (∃ msg, mrStoreTB false mtbStack (mrPtrTB 0 []) (.Int 9) mrU8Ty = .error (.ub msg)) ∧
+    (∃ m1, mrStore false mStack (mrPtr 0) (.Int 9) mrU8Ty = .ok m1) := by
+  exact ⟨⟨rfl, ⟨_, _, _, 9, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, by decide,
+                rfl, rfl, rfl, rfl, rfl⟩,
+          ⟨_, rfl, rfl, rfl, rfl⟩, ⟨_, rfl, rfl, rfl, rfl, rfl⟩⟩,
+         rfl, ⟨_, rfl⟩, ⟨_, rfl⟩, rfl, ⟨_, rfl⟩, rfl, ⟨_, rfl⟩, ⟨_, rfl⟩⟩
 
 theorem w_maybeuninit_and_partial_init_union :
-    (∃ s1 s2,
+    let g104 := wMutGlobal 104 [some 0x42, none, none, none] 4
+    let g103 := wMutGlobal 103 [none, none, none, none] 4
+    let m0 := mkMach2 (globalToMRBytes g104) (globalToMRBytes g103) 0x1000 0x2000 4 4
+    let mtb0 := mkMachTB2 (globalToMRBytes g104) (globalToMRBytes g103) 0x1000 0x2000 4 4
+    RelGlobalAlloc2 g104 0x1000 g103 0x2000 m0 ∧ RelGlobalAllocTB2 g104 0x1000 g103 0x2000 mtb0 ∧
+    (∃ s1 s2 ga103' m1 m2 mtb1 mtb2,
       evalTerminator wState
         (callTerm "core::ptr::read_volatile" [.adt "mr::MaybeUninitU32" []]
           [.constant { ty := { kind := .rawPtr .not (.adt "mr::MaybeUninitU32" []), layoutIdx := 11 },
@@ -5116,20 +5960,28 @@ theorem w_maybeuninit_and_partial_init_union :
            .copy { local_ := 4, projection := [] }]
           { local_ := 1, projection := [] } (.some 2))
         (.some wBody) = MirStepNode.step s2 ∧
-      (lookupGlobalAlloc s2.memory.globals 103).map (·.bytes) =
-        .some [some 0x42, none, none, none]) ∧
-    (∃ m1 m2,
-      mrLoad true (mkMach [.Init 0x42 none, .Uninit, .Uninit, .Uninit]) (mrPtr 0) mrMaybeUninitU32Ty =
+      lookupGlobalAlloc s2.memory.globals 103 = .some ga103' ∧
+      ga103'.bytes = [some 0x42, none, none, none] ∧
+      mrLoad true m0 (mrPtr2 0 0 0x1000) mrMaybeUninitU32Ty =
         .ok (.Union [[.Init 0x42 none, .Uninit, .Uninit, .Uninit]], m1) ∧
-      mrStore true m1 (mrPtr 0) (.Union [[.Init 0x42 none, .Uninit, .Uninit, .Uninit]]) mrMaybeUninitU32Ty = .ok m2) ∧
-    (∃ mtb1 mtb2,
-      mrLoadTB true (mkMachTB [.Init 0x42 none, .Uninit, .Uninit, .Uninit]) (mrPtrTB 0) mrMaybeUninitU32Ty =
+      mrStore true m1 (mrPtr2 1 0 0x2000) (.Union [[.Init 0x42 none, .Uninit, .Uninit, .Uninit]]) mrMaybeUninitU32Ty = .ok m2 ∧
+      mrLoadTB true mtb0 (mrPtrTB2 0 0 [] 0x1000) mrMaybeUninitU32Ty =
         .ok (.Union [[.Init 0x42 none, .Uninit, .Uninit, .Uninit]], mtb1) ∧
-      mrStoreTB true mtb1 (mrPtrTB 0) (.Union [[.Init 0x42 none, .Uninit, .Uninit, .Uninit]]) mrMaybeUninitU32Ty = .ok mtb2) := by
-  exact ⟨⟨_, _, rfl, rfl, rfl⟩, ⟨_, _, rfl, rfl⟩, ⟨_, _, rfl, rfl⟩⟩
+      mrStoreTB true mtb1 (mrPtrTB2 1 0 [] 0x2000) (.Union [[.Init 0x42 none, .Uninit, .Uninit, .Uninit]]) mrMaybeUninitU32Ty = .ok mtb2 ∧
+      RelGlobalAlloc2 g104 0x1000 ga103' 0x2000 m2 ∧ RelGlobalAllocTB2 g104 0x1000 ga103' 0x2000 mtb2) := by
+  exact ⟨⟨rfl, rfl, _, _, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩,
+         ⟨rfl, rfl, _, _, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩,
+         ⟨_, _, _, _, _, _, _, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
+          ⟨rfl, rfl, _, _, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩,
+          ⟨rfl, rfl, _, _, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩⟩⟩
 
 theorem w_ptr_byte_unaligned_static_mut :
-    (∃ s1 s2,
+    let g100 := wMutGlobal 100 [some 0, some 0, some 0, some 0] 4
+    let g105 := wMutGlobal 105 (List.replicate 16 (some 0)) 4
+    let m0 := mkMach2 (globalToMRBytes g100) (globalToMRBytes g105) 0x1000 0x2000 4 4
+    let mtb0 := mkMachTB2 (globalToMRBytes g100) (globalToMRBytes g105) 0x1000 0x2000 4 4
+    RelGlobalAlloc2 g100 0x1000 g105 0x2000 m0 ∧ RelGlobalAllocTB2 g100 0x1000 g105 0x2000 mtb0 ∧
+    (∃ s1 s2 m1 m2 mtb1 mtb2,
       evalTerminator wState
         (callTerm "core::ptr::write_unaligned" [.rawPtr .not (.uint .u32)]
           [.copy { local_ := 12, projection := [] },
@@ -5142,16 +5994,14 @@ theorem w_ptr_byte_unaligned_static_mut :
           [.copy { local_ := 12, projection := [] }]
           { local_ := 5, projection := [] } (.some 2))
         (.some wBody) = MirStepNode.step s2 ∧
-      get? s2.frame.locals 5 = .some (.init (.ptr ⟨100, 4⟩ 8))) ∧
-    (∃ m1 m2,
-      mrStore false (mkMach (List.replicate 16 (.Init 0 none))) (mrPtr 1)
-        (.Ptr ⟨mrPtr 4, none⟩) mrRawPtrTy = .ok m1 ∧
-      mrLoad false m1 (mrPtr 1) mrRawPtrTy = .ok (.Ptr ⟨mrPtr 4, none⟩, m2)) ∧
-    (∃ mtb1 mtb2,
-      mrStoreTB false (mkMachTB (List.replicate 16 (.Init 0 none))) (mrPtrTB 1)
-        (.Ptr ⟨mrPtrTB 4, none⟩) mrRawPtrTy = .ok mtb1 ∧
-      mrLoadTB false mtb1 (mrPtrTB 1) mrRawPtrTy = .ok (.Ptr ⟨mrPtrTB 4, none⟩, mtb2)) := by
-  exact ⟨⟨_, _, rfl, rfl, rfl⟩, ⟨_, _, rfl, rfl⟩, ⟨_, _, rfl, rfl⟩⟩
+      get? s2.frame.locals 5 = .some (.init (.ptr ⟨100, 4⟩ 8)) ∧
+      mrStore false m0 (mrPtr2 1 1 0x2000) (.Ptr ⟨mrPtr2 0 4 0x1000, none⟩) mrRawPtrTy = .ok m1 ∧
+      mrLoad false m1 (mrPtr2 1 1 0x2000) mrRawPtrTy = .ok (.Ptr ⟨mrPtr2 0 4 0x1000, none⟩, m2) ∧
+      mrStoreTB false mtb0 (mrPtrTB2 1 1 [] 0x2000) (.Ptr ⟨mrPtrTB2 0 4 [] 0x1000, none⟩) mrRawPtrTy = .ok mtb1 ∧
+      mrLoadTB false mtb1 (mrPtrTB2 1 1 [] 0x2000) mrRawPtrTy = .ok (.Ptr ⟨mrPtrTB2 0 4 [] 0x1000, none⟩, mtb2)) := by
+  exact ⟨⟨rfl, rfl, _, _, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩,
+         ⟨rfl, rfl, _, _, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩,
+         ⟨_, _, _, _, _, _, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩⟩
 
 theorem w_uninhabited_enum_and_non_vacuity :
     (checkKnownAllocAlign 4 1 4 = .ub ↔ Interp.Align.is_aligned ⟨4⟩ ((0x1000 + 1 : Nat) : Int) = false) ∧
@@ -5188,9 +6038,20 @@ theorem w_uninhabited_enum_and_non_vacuity :
       .error (.ub "load at type but the data in memory violates the language invariant") ∧
     mrLoadTB true (mkMachTB (mrPlain [0, 0, 0, 0])) (mrPtrTB 0) mrNonZeroU32Ty =
       .error (.ub "load at type but the data in memory violates the language invariant") ∧
+    evalTerminator wState
+      (callTerm "core::intrinsics::volatile_load" [.never]
+        [.copy { local_ := 20, projection := [] }]
+        { local_ := 1, projection := [] } (.some 1))
+      (.some wBody) = MirStepNode.fail .ub ∧
+    (mrStore true (mkMach (globalToMRBytes (wMutGlobal 100 [some 0, some 0, some 0, some 0] 4)))
+        (mrPtr 0) (.Tuple []) mrNeverTy =
+      .error (.specPanic "trying to store a value which is ill-formed for its type") ∧
+     mrStoreTB true (mkMachTB (globalToMRBytes (wMutGlobal 100 [some 0, some 0, some 0, some 0] 4)))
+        (mrPtrTB 0) (.Tuple []) mrNeverTy =
+      .error (.specPanic "trying to store a value which is ill-formed for its type")) ∧
     (evalRawPtrLoadCall true true wState
       { defPath := "core::intrinsics::volatile_load", typeArgs := [.never], fnSig := .none, isIndirect := false }
-      wBody.localDecls wLayouts [.copy { local_ := 8, projection := [] }] [.ptr ⟨100, 0⟩ 8] wState.frame.locals
+      wBody.localDecls wLayouts [.copy { local_ := 20, projection := [] }] [.ptr ⟨100, 0⟩ 8] wState.frame.locals
       { local_ := 1, projection := [] } (.some 1) = MirStepNode.fail .ub) ∧
     (Interp.Type.decodeM (M := Interp.TBM) mrDense2EnumTy [.Init 2 none] = .ok none) ∧
     (Interp.Type.decodeM (M := Interp.TBM) mrOptionBoolTy [.Init 3 none] = .ok none) ∧
@@ -5198,20 +6059,27 @@ theorem w_uninhabited_enum_and_non_vacuity :
       .ok (some ⟨(4 : Int), some (tbProv 100 0)⟩)) := by
   let g100 := wMutGlobal 100 [some 0, some 0, some 0, some 0] 4
   have hAl := checkKnownAllocAlign_iff_mr 4 1 4 0x1000 (by decide) (by decide) (by decide)
-  have hUn := uninhabited_load_store_parity true true wState g100 0x1000 0
+  have hUnNever := uninhabited_load_store_parity true true wState g100 0x1000 0
     { defPath := "core::intrinsics::volatile_load", typeArgs := [.never], fnSig := .none, isIndirect := false }
-    wBody.localDecls wLayouts [.copy { local_ := 8, projection := [] }] (.ptr ⟨100, 0⟩ 8) .unit wState.frame.locals
-    { local_ := 1, projection := [] } (.some 1) false
+    wBody.localDecls wLayouts [.copy { local_ := 20, projection := [] }] .never (.ptr ⟨100, 0⟩ 8) .unit wState.frame.locals
+    { local_ := 1, projection := [] } (.some 1)
     (mkMach (globalToMRBytes g100)) (mrPtr 0) (.Tuple [])
     (mkMachTB (globalToMRBytes g100)) (mrPtrTB 0) (.Tuple [])
-    ⟨rfl, by decide, _, rfl, rfl, rfl, rfl, rfl⟩ ⟨rfl, _, rfl, rfl, rfl, rfl, rfl, rfl⟩ ⟨rfl, rfl, rfl⟩
-    rfl rfl rfl
+    rfl rfl rfl ⟨rfl, rfl, rfl⟩ rfl rfl rfl
+  have hUnEmpty := uninhabited_load_store_parity true true wState g100 0x1000 0
+    { defPath := "core::intrinsics::volatile_store", typeArgs := [.adt "mr::Empty" []], fnSig := .none, isIndirect := false }
+    wBody.localDecls wLayouts [.copy { local_ := 8, projection := [] }] (.adt "mr::Empty" []) (.ptr ⟨100, 0⟩ 8) .unit wState.frame.locals
+    { local_ := 1, projection := [] } (.some 1)
+    (mkMach (globalToMRBytes g100)) (mrPtr 0) (.Tuple [])
+    (mkMachTB (globalToMRBytes g100)) (mrPtrTB 0) (.Tuple [])
+    rfl rfl rfl ⟨rfl, rfl, rfl⟩ rfl rfl rfl
   have hD2 := dense2_enum_tag_correspondence_M (M := Interp.TBM) 2
   have hOb := option_bool_invalid_niche_correspondence_M (M := Interp.TBM) 3 (by decide)
   have hPb := ptr_byte_unaligned_coherence_correspondence_M (M := Interp.TBM) tbProv 4 100 0 (by decide)
   exact ⟨hAl.2, rangesDisjoint_iff_mrRangesOverlap mrBase 0 2 4,
-         rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
-         hUn.1, hD2.2.2.2.mp rfl, hOb.2, hPb.2.1⟩
+         rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
+         ⟨hUnEmpty.2.2.2.2.1, hUnEmpty.2.2.2.2.2⟩,
+         hUnNever.1, hD2.2.2.2.mp rfl, hOb.2, hPb.2.1⟩
 
 /-- Classified divergence witnesses (`V08`), including `DIV-MR-V08-FIELDLESS-DECODE`
 (BOTH sparse gap `1u8` in `{0, 2}` AND valid `Dense2` tag `0u8` fail closed `.unsupported` in V08
@@ -5261,8 +6129,21 @@ theorem w_divergences :
         { local_ := 2, projection := [] } (.some 1))
       (.some wBody) = MirStepNode.unsupported ∧
     (∃ mtb1, mrLoadTB true (mkMachTB (mrPlain [0])) (mrPtrTB 0) mrDense2EnumTy =
-      .ok (.Variant 0 (.Tuple []), mtb1)) := by
-  exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, ⟨_, _, rfl, rfl⟩, rfl, rfl, rfl, rfl, ⟨_, rfl⟩⟩
+      .ok (.Variant 0 (.Tuple []), mtb1)) ∧
+    -- DIV-MR-UNDERALIGNED-VOLATILE: align-1 global at offset 0 -> Trusted .unsupported vs MR depends on base
+    (let gA1 := wMutGlobal 120 [some 1, some 2, some 3, some 4, some 5, some 6, some 7, some 8] 1
+     let sA1 : MachineState := { wState with memory := { wState.memory with globals := wState.memory.globals ++ [gA1] } }
+     evalTerminator sA1
+       (callTerm "core::intrinsics::volatile_load" [.uint .u32]
+         [.constant { ty := { kind := .rawPtr .not (.uint .u32), layoutIdx := 7 }, val := .scalar (.ptr ⟨120, 0⟩ 8) }]
+         { local_ := 0, projection := [] } (.some 1))
+       (.some wBody) = MirStepNode.unsupported ∧
+     (∃ m1 mtb1,
+       mrLoad true (mkMach (globalToMRBytes gA1) .Global true 0x1000 1) (mrPtr 0 0x1000) mrU32Ty = .ok (.Int 0x04030201, m1) ∧
+       mrLoadTB true (mkMachTB (globalToMRBytes gA1) (.Unprot .Unique) .Global true 0x1000 1) (mrPtrTB 0 [] 0x1000) mrU32Ty = .ok (.Int 0x04030201, mtb1)) ∧
+     mrLoad true (mkMach (globalToMRBytes gA1) .Global true 0x1001 1) (mrPtr 0 0x1001) mrU32Ty = .error (.ub "load from a misaligned pointer") ∧
+     mrLoadTB true (mkMachTB (globalToMRBytes gA1) (.Unprot .Unique) .Global true 0x1001 1) (mrPtrTB 0 [] 0x1001) mrU32Ty = .error (.ub "load from a misaligned pointer")) := by
+  exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, ⟨_, _, rfl, rfl⟩, rfl, rfl, rfl, rfl, ⟨_, rfl⟩, ⟨rfl, mr_load_u32_align1_base_parity⟩⟩
 
 /-- `[adv ep2-B2]` Non-vacuity of the `requiresAlign = false` regime of `sim_rawPtr_load_uint_mr_tb`
 on an align-1 global at an odd base address: `read_unaligned::<u32>` at offset `1` of an align-1
@@ -5303,7 +6184,7 @@ theorem w_unaligned_load_u32_align1_global :
     hRelM hRelTB ⟨rfl, rfl, rfl⟩
     rfl rfl rfl ⟨.uninit, rfl, by intro h; cases h⟩ rfl).2.2.2
     [2, 3, 4, 5] rfl (by decide) rfl
-  obtain ⟨s', m', mtb', hT, hLoc, hM, hTB, _, _⟩ := hSim
+  obtain ⟨s', m', mtb', hT, _, hLoc, hM, hTB, _, _⟩ := hSim
   exact ⟨⟨s', m', mtb', hT, hLoc, hM, hTB⟩, by decide⟩
 
 end V08
@@ -5496,7 +6377,8 @@ elab "#assert_unaligned_volatile_mr_audit" : command => do
     "sim_rawPtr_load_uint_mr_tb", "sim_rawPtr_store_uint_mr_tb",
     "uninhabited_load_store_parity", "option_bool_invalid_niche_correspondence_M",
     "ptr_byte_unaligned_coherence_correspondence_M",
-    "w_unaligned_load_store_u32", "w_static_mut_volatile_store_then_load",
+    "w_unaligned_load_store_u32", "w_sim_arms_and_u8_non_vacuity", "w_unaligned_load_u32_align1_global",
+    "w_static_mut_volatile_store_then_load",
     "w_immutable_static_write_ub_and_div", "w_volatile_copy_overlap_and_nonoverlapping_ub",
     "w_volatile_set_and_zero_count_misaligned_ub", "w_tb_disabled_frozen_protector_ub",
     "w_maybeuninit_and_partial_init_union", "w_ptr_byte_unaligned_static_mut",

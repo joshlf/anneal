@@ -19887,6 +19887,8 @@ example {M : Type} [Gen.Memory M] [Interp.MemoryOps M]
   MiniRustSpec.UnalignedVolatileMR.V06.option_bool_invalid_niche_correspondence_M
   MiniRustSpec.UnalignedVolatileMR.V06.ptr_byte_unaligned_coherence_correspondence_M
   MiniRustSpec.UnalignedVolatileMR.V06.w_unaligned_load_store_u32
+  MiniRustSpec.UnalignedVolatileMR.V06.w_sim_arms_and_u8_non_vacuity
+  MiniRustSpec.UnalignedVolatileMR.V06.w_unaligned_load_u32_align1_global
   MiniRustSpec.UnalignedVolatileMR.V06.w_static_mut_volatile_store_then_load
   MiniRustSpec.UnalignedVolatileMR.V06.w_immutable_static_write_ub_and_div
   MiniRustSpec.UnalignedVolatileMR.V06.w_volatile_copy_overlap_and_nonoverlapping_ub
@@ -19905,6 +19907,8 @@ example {M : Type} [Gen.Memory M] [Interp.MemoryOps M]
   MiniRustSpec.UnalignedVolatileMR.V08.option_bool_invalid_niche_correspondence_M
   MiniRustSpec.UnalignedVolatileMR.V08.ptr_byte_unaligned_coherence_correspondence_M
   MiniRustSpec.UnalignedVolatileMR.V08.w_unaligned_load_store_u32
+  MiniRustSpec.UnalignedVolatileMR.V08.w_sim_arms_and_u8_non_vacuity
+  MiniRustSpec.UnalignedVolatileMR.V08.w_unaligned_load_u32_align1_global
   MiniRustSpec.UnalignedVolatileMR.V08.w_static_mut_volatile_store_then_load
   MiniRustSpec.UnalignedVolatileMR.V08.w_immutable_static_write_ub_and_div
   MiniRustSpec.UnalignedVolatileMR.V08.w_volatile_copy_overlap_and_nonoverlapping_ub
@@ -19972,6 +19976,7 @@ example
         Trusted.Rustc.V2026_06_01.MirSemantics.evalRawPtrLoadCall isVolatile requiresAlign s target V06.wBody.localDecls V06.wLayouts argOps
           [tPtr] s.frame.locals { local_ := destLoc, projection := [] } (.some targetBb) =
           Trusted.Rustc.V2026_06_01.MirSemantics.MirStepNode.step s' ∧
+        Trusted.Rustc.V2026_06_01.MirSemantics.lookupGlobalAlloc s'.memory.globals ga.allocId = .some ga ∧
         Trusted.Sequence.get? s'.frame.locals destLoc = .some (.init (.scalar ⟨Interp.leValue ds, u.width⟩)) ∧
         mrLoad requiresAlign m mPtr u.mrTy = .ok (.Int (Interp.leValue ds), m') ∧
         mrLoadTB requiresAlign mtb mPtrTB u.mrTy = .ok (.Int (Interp.leValue ds), mtb') ∧
@@ -20086,6 +20091,7 @@ example
         Trusted.Rustc.V2026_08_01.MirSemantics.evalRawPtrLoadCall isVolatile requiresAlign s target V08.wBody.localDecls V08.wLayouts argOps
           [tPtr] s.frame.locals { local_ := destLoc, projection := [] } (.some targetBb) =
           Trusted.Rustc.V2026_08_01.MirSemantics.MirStepNode.step s' ∧
+        Trusted.Rustc.V2026_08_01.MirSemantics.lookupGlobalAlloc s'.memory.globals ga.allocId = .some ga ∧
         Trusted.Sequence.get? s'.frame.locals destLoc = .some (.init (.scalar ⟨Interp.leValue ds, u.width⟩)) ∧
         mrLoad requiresAlign m mPtr u.mrTy = .ok (.Int (Interp.leValue ds), m') ∧
         mrLoadTB requiresAlign mtb mPtrTB u.mrTy = .ok (.Int (Interp.leValue ds), mtb') ∧
@@ -20183,6 +20189,121 @@ example {M : Type} [MiniRustSpec.Gen.Memory M] [MiniRustSpec.Interp.MemoryOps M]
         (.initialized (.int 8 false) ⟨0, 2⟩) 0 [.arbitrary [] [], .arbitrary [⟨0⟩] [0]] [.init b none] = .ub ∧
     MiniRustSpec.Interp.Type.decodeM (M := M) MiniRustSpec.UnalignedVolatileMR.mrOptionBoolTy [.Init b none] = .ok none :=
   MiniRustSpec.UnalignedVolatileMR.option_bool_invalid_niche_parity (M := M) b hge
+
+-- Definitional body pins for `UnalignedVolatileMR` relations and MiniRust operations (preventing
+-- silent weakening of `RelGlobalAlloc`, `RelGlobalAllocTB`, `RelPtr`, `mrLoad`, `mrStore`, or
+-- `mrCopyNonoverlapping` to trivial predicates/stubs).
+open MiniRustSpec MiniRustSpec.UnalignedVolatileMR in
+example :
+    V06.RelGlobalAlloc = (fun (ga : Trusted.Rustc.V2026_06_01.MirAst.CapturedAllocation) (base : Nat) (m : Interp.Mach) =>
+      ga.relocations = [] ∧
+      Trusted.Rustc.V2026_06_01.Layout.Align.isPowerOfTwoBytes ga.align = true ∧
+      ∃ alloc, m.mem.memory.allocations = [alloc] ∧ alloc.live = true ∧
+        alloc.addr = (base : Int) ∧ alloc.align.bytes = ga.align.bytes ∧
+        alloc.data = V06.globalToMRBytes ga) := rfl
+
+open MiniRustSpec MiniRustSpec.UnalignedVolatileMR in
+example :
+    V06.RelGlobalAllocTB = (fun (ga : Trusted.Rustc.V2026_06_01.MirAst.CapturedAllocation) (base : Nat) (mtb : Interp.MachTB) =>
+      ga.relocations = [] ∧
+      ∃ alloc, mtb.mem.memory.mem.allocations = [alloc] ∧ alloc.live = true ∧
+        alloc.addr = (base : Int) ∧ alloc.align.bytes = ga.align.bytes ∧
+        alloc.data = V06.globalToMRBytes ga ∧
+        alloc.extra.root =
+          { children := [], permissions := List.replicate alloc.data.length (.Unprot .Unique),
+            «protected» := .No }) := rfl
+
+open MiniRustSpec MiniRustSpec.UnalignedVolatileMR in
+example :
+    V06.RelPtr = (fun ga off base tPtr mPtr mPtrTB =>
+      tPtr = .ptr ⟨ga.allocId, off⟩ 8 ∧
+      mPtr = ⟨((base + off : Nat) : Int), some (⟨0⟩, ())⟩ ∧
+      mPtrTB = ⟨((base + off : Nat) : Int), some (⟨0⟩, [])⟩) := rfl
+
+open MiniRustSpec MiniRustSpec.UnalignedVolatileMR in
+example :
+    V08.RelGlobalAlloc = (fun (ga : Trusted.Rustc.V2026_08_01.MirAst.CapturedAllocation) (base : Nat) (m : Interp.Mach) =>
+      ga.relocations = [] ∧
+      Trusted.Rustc.V2026_08_01.Layout.Align.isPowerOfTwoBytes ga.align = true ∧
+      ∃ alloc, m.mem.memory.allocations = [alloc] ∧ alloc.live = true ∧
+        alloc.addr = (base : Int) ∧ alloc.align.bytes = ga.align.bytes ∧
+        alloc.data = V08.globalToMRBytes ga) := rfl
+
+open MiniRustSpec MiniRustSpec.UnalignedVolatileMR in
+example :
+    V08.RelGlobalAllocTB = (fun (ga : Trusted.Rustc.V2026_08_01.MirAst.CapturedAllocation) (base : Nat) (mtb : Interp.MachTB) =>
+      ga.relocations = [] ∧
+      ∃ alloc, mtb.mem.memory.mem.allocations = [alloc] ∧ alloc.live = true ∧
+        alloc.addr = (base : Int) ∧ alloc.align.bytes = ga.align.bytes ∧
+        alloc.data = V08.globalToMRBytes ga ∧
+        alloc.extra.root =
+          { children := [], permissions := List.replicate alloc.data.length (.Unprot .Unique),
+            «protected» := .No }) := rfl
+
+open MiniRustSpec MiniRustSpec.UnalignedVolatileMR in
+example :
+    V08.RelPtr = (fun ga off base tPtr mPtr mPtrTB =>
+      tPtr = .ptr ⟨ga.allocId, off⟩ 8 ∧
+      mPtr = ⟨((base + off : Nat) : Int), some (⟨0⟩, ())⟩ ∧
+      mPtrTB = ⟨((base + off : Nat) : Int), some (⟨0⟩, [])⟩) := rfl
+
+open MiniRustSpec MiniRustSpec.UnalignedVolatileMR in
+example :
+    mrLoad = (fun requiresAlign m ptr ty => do
+      let align ← mrAccessAlign requiresAlign ty
+      Interp.typedLoad m ptr ty align .None) := rfl
+
+open MiniRustSpec MiniRustSpec.UnalignedVolatileMR in
+example :
+    mrStore = (fun requiresAlign m ptr val ty => do
+      let align ← mrAccessAlign requiresAlign ty
+      Interp.typedStore m ptr val ty align .None) := rfl
+
+open MiniRustSpec MiniRustSpec.UnalignedVolatileMR in
+example :
+    mrLoadTB = (fun requiresAlign m ptr ty => do
+      let align ← mrAccessAlign requiresAlign ty
+      Interp.typedLoadM m ptr ty align .None) := rfl
+
+open MiniRustSpec MiniRustSpec.UnalignedVolatileMR in
+example :
+    mrStoreTB = (fun requiresAlign m ptr val ty => do
+      let align ← mrAccessAlign requiresAlign ty
+      Interp.typedStoreM m ptr val ty align .None) := rfl
+
+open MiniRustSpec MiniRustSpec.UnalignedVolatileMR in
+example :
+    mrCopyNonoverlapping = (fun m dst src count ty => do
+      let layout ← Interp.Type.layout ty
+      let size ← Interp.LayoutStrategy.expect_size layout "volatile copy of a sized type"
+      let align ← Interp.LayoutStrategy.expect_align layout "volatile copy of a sized type"
+      if !Interp.Align.is_aligned align src.addr then Interp.ub "load from a misaligned pointer"
+      else if !Interp.Align.is_aligned align dst.addr then Interp.ub "store to a misaligned pointer"
+      else if mrRangesOverlap dst.addr src.addr (count * size.bytes) then
+        Interp.ub "copy_nonoverlapping ranges overlap"
+      else do
+        let (bytes, cm) ← Interp.CM.load m.mem src ⟨count * size.bytes⟩ align .None
+        let cm' ← Interp.CM.store cm dst bytes align .None
+        pure { m with mem := cm' }) := rfl
+
+open MiniRustSpec MiniRustSpec.UnalignedVolatileMR in
+example :
+    mrCopyNonoverlappingTB = (fun m dst src count ty => do
+      let layout ← Interp.Type.layout ty
+      let size ← Interp.LayoutStrategy.expect_size layout "volatile copy of a sized type"
+      let align ← Interp.LayoutStrategy.expect_align layout "volatile copy of a sized type"
+      if !Interp.Align.is_aligned align src.addr then Interp.ub "load from a misaligned pointer"
+      else if !Interp.Align.is_aligned align dst.addr then Interp.ub "store to a misaligned pointer"
+      else if mrRangesOverlap dst.addr src.addr (count * size.bytes) then
+        Interp.ub "copy_nonoverlapping ranges overlap"
+      else do
+        let (bytes, cm) ← Interp.ConcurrentMemory.load m.mem src ⟨count * size.bytes⟩ align .None
+        let cm' ← Interp.ConcurrentMemory.store cm dst bytes align .None
+        pure { m with mem := cm' }) := rfl
+
+open MiniRustSpec MiniRustSpec.UnalignedVolatileMR in
+example :
+    @V06.globalToMRBytes = (fun _P ga => ga.bytes.map V06.globalByteToMR) := rfl
 
 #assert_minirustspec_import_isolation
 

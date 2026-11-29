@@ -32,9 +32,10 @@ lockstep parity theorems over the ground operational semantics of:
 1. Every load/store at an uninhabited type (`!`, `VariantsShape.empty`, or
    `isUninhabited = true`) is proved to step to `MirStepNode.fail .ub` (never
    `.tau` / `.ok`).
-2. Every universally quantified theorem in this module is paired with an explicit
-   concrete non-vacuity instantiation witness on real `MachineState` /
-   `CapturedMir` / `LayoutTable` inputs.
+2. Every hypothesis-bearing universally quantified theorem in this module is paired
+   with an explicit concrete non-vacuity instantiation witness on real
+   `MachineState` / `CapturedMir` / `LayoutTable` inputs (hypothesis-free `:= rfl`
+   classification equations are directly executable equations).
 
 **Scope**:
 1. All 7 `core::intrinsics::*volatile*` intrinsics (`volatile_load`,
@@ -43,23 +44,26 @@ lockstep parity theorems over the ground operational semantics of:
    `volatile_set_memory`) and all 4 unlinked `core::ptr::{read,write}_{unaligned,volatile}`
    helpers.
 2. `VariantsShape.multiple` byte-codec and validity soundness (P0-1): invalid
-   discriminant/niche bytes -> `.ub` (lifted through `decodeRawPtrLoadValue` and
-   `evalRawPtrLoadCall`), fieldless enum exact encode (`encodeFieldlessEnumValue?`),
-   decode (`decodeFieldlessEnumBytes?`), and validation (`validateMultiVariantTagBytes`)
-   in V06 (failing closed on empty discriminant tables for non-dense ranges via
-   `emptyDiscriminantTableDense`), dense-range tag validation with fail-closed
-   `.unsupported` raw-pointer loading (`decodeFieldlessEnumBytes? = .none`) in V08,
-   and payloaded multi-variant enum fail-closed `.unsupported`.
+   discriminant/niche bytes -> `.ub` (lifted end-to-end from
+   `validateMultiVariantTagBytes` -> `validateTypedBytes` -> `decodeRawPtrLoadValue`
+   -> `evalRawPtrLoadCall` -> `evalTerminator`), fieldless enum exact encode
+   (`encodeFieldlessEnumValue?`), decode (`decodeFieldlessEnumBytes?`), and
+   validation (`validateMultiVariantTagBytes`) in V06 (failing closed on empty
+   discriminant tables for non-dense ranges via `emptyDiscriminantTableDense`),
+   dense-range tag validation with fail-closed `.unsupported` raw-pointer loading
+   (`decodeFieldlessEnumBytes? = .none`) in V08, and payloaded multi-variant enum
+   fail-closed `.unsupported`.
 3. Live `static mut .global` read-after-write and immutable `static` write -> `.ub`
    (P0-2), plus `.deref` global return destinations (`writeRawPtrIntrinsicReturn`).
-4. Zero-count / ZST alignment and null guards + `isize::MAX` + weak-aligned
-   allocations (P1-1), exact-range Tree Borrows + active protectors + diverging
-   calls (P1-2), overlap-safe `volatile_copy_memory` vs disjoint
-   `volatile_copy_nonoverlapping_memory` + `(dst, src, count)` arg order (P1-3),
-   and two-regime volatile MMIO `.unsupported` vs non-volatile `.ub` (lifted to
-   `evalRawPtrLoadCall` and `evalTerminator`) + `MaybeUninit<u32>` normalization
-   and partial-init `[0x42, U, U, U]` roundtrip (full union suite in
-   `tests/mir/UnalignedVolatilePtrTests.lean`) (P1-4).
+4. Zero-count / ZST alignment and null guards (including null 3-regime load/store
+   lifts at `evalRawPtrLoadCall`/`evalRawPtrStoreCall` and `evalTerminator`) +
+   `isize::MAX` + weak-aligned allocations (P1-1), exact-range Tree Borrows +
+   active protectors + diverging calls (P1-2), overlap-safe `volatile_copy_memory`
+   vs disjoint `volatile_copy_nonoverlapping_memory` + `(dst, src, count)` arg order
+   (P1-3), and two-regime volatile MMIO `.unsupported` vs non-volatile `.ub` (lifted
+   to `evalRawPtrLoadCall` and `evalTerminator`) + `MaybeUninit<u32>` `[0x42, U, U, U]`
+   live `evalTerminator` load->store roundtrip preserving initialized/uninit bytes
+   (full union suite in `tests/mir/UnalignedVolatilePtrTests.lean`) (P1-4).
 -/
 
 namespace Anneal.Mir.VolatileBridge
@@ -543,6 +547,50 @@ theorem validateMultiVariantValue_payload_unsupported
   unfold validateMultiVariantValue
   simp only [hLt, hGet, hLen, hPay]
 
+/-- Direct universal P0-1 bridge from `validateMultiVariantTagBytes` to `validateTypedBytes`
+for any well-formed inhabited multi-variant ADT layout. -/
+theorem validateTypedBytes_adt_multiple_tag_eq
+    (mem : Memory) (bodyLocalDecls : List LocalDecl) (bodyLayouts : LayoutTable)
+    (fuel' : Nat) (adtName : DefPath) (adtArgs : List RigidTy) (lIdx : LayoutIdx)
+    (l : TypeLayout) (tagLayout : ScalarLayout) (tagField : Nat)
+    (variantShapes : List FieldsShape) (bytes : List AbstractByte)
+    (hLe : bodyLayouts.isLittleEndian = true)
+    (hRes : resolveConsistentLayout? bodyLocalDecls bodyLayouts
+      { kind := .adt adtName adtArgs, layoutIdx := lIdx } = .some (lIdx, l))
+    (hLk : LayoutTable.lookup bodyLayouts lIdx = .some l)
+    (hWf : TypeLayout.isWellFormed l = true)
+    (hInh : l.isUninhabited = false)
+    (hSz : Nat.beq (length bytes) l.size.bytes = true)
+    (hVars : l.variants = .multiple tagLayout tagField variantShapes) :
+    validateTypedBytes mem bodyLocalDecls bodyLayouts (.succ fuel')
+      { kind := .adt adtName adtArgs, layoutIdx := lIdx } bytes =
+    validateMultiVariantTagBytes mem bodyLayouts l tagLayout tagField variantShapes bytes := by
+  unfold validateTypedBytes
+  simp only [hLe, hRes]
+  unfold validateTypedBytesForLayoutIdx
+  simp only [hLe, hLk, hWf, hInh, hSz, hVars]
+
+/-- Corollary: `validateMultiVariantTagBytes = .ub` implies `validateTypedBytes = .ub`. -/
+theorem validateMultiVariantTagBytes_to_validateTypedBytes_ub
+    (mem : Memory) (bodyLocalDecls : List LocalDecl) (bodyLayouts : LayoutTable)
+    (fuel' : Nat) (adtName : DefPath) (adtArgs : List RigidTy) (lIdx : LayoutIdx)
+    (l : TypeLayout) (tagLayout : ScalarLayout) (tagField : Nat)
+    (variantShapes : List FieldsShape) (bytes : List AbstractByte)
+    (hLe : bodyLayouts.isLittleEndian = true)
+    (hRes : resolveConsistentLayout? bodyLocalDecls bodyLayouts
+      { kind := .adt adtName adtArgs, layoutIdx := lIdx } = .some (lIdx, l))
+    (hLk : LayoutTable.lookup bodyLayouts lIdx = .some l)
+    (hWf : TypeLayout.isWellFormed l = true)
+    (hInh : l.isUninhabited = false)
+    (hSz : Nat.beq (length bytes) l.size.bytes = true)
+    (hVars : l.variants = .multiple tagLayout tagField variantShapes)
+    (hTagUb : validateMultiVariantTagBytes mem bodyLayouts l tagLayout tagField variantShapes bytes = .ub) :
+    validateTypedBytes mem bodyLocalDecls bodyLayouts (.succ fuel')
+      { kind := .adt adtName adtArgs, layoutIdx := lIdx } bytes = .ub := by
+  rw [validateTypedBytes_adt_multiple_tag_eq mem bodyLocalDecls bodyLayouts fuel'
+        adtName adtArgs lIdx l tagLayout tagField variantShapes bytes
+        hLe hRes hLk hWf hInh hSz hVars, hTagUb]
+
 /-- Direct P0-1 lift from `validateTypedBytes = .ub` to `decodeRawPtrLoadValue = .ub`. -/
 theorem decodeRawPtrLoadValue_validate_ub
     (mem : Memory) (bodyLocalDecls : List LocalDecl) (bodyLayouts : LayoutTable)
@@ -551,6 +599,98 @@ theorem decodeRawPtrLoadValue_validate_ub
     decodeRawPtrLoadValue mem bodyLocalDecls bodyLayouts ty bytes = .ub := by
   unfold decodeRawPtrLoadValue
   simp only [hVal]
+
+/-- Direct lift of three-regime null handling (`rawPtrNullAccessStep?`) to `evalRawPtrLoadCall`:
+- non-volatile null (any size, including ZST) -> `MirStepNode.fail .ub`,
+- volatile non-ZST null -> `MirStepNode.unsupported`,
+- volatile ZST null -> `writeRawPtrIntrinsicReturn ... zstVal`. -/
+theorem evalRawPtrLoadCall_null_three_regime
+    (isVolatile requiresAlign : Bool) (s : MachineState) (target : ResolvedCallTarget)
+    (bodyLocalDecls : List LocalDecl) (bodyLayouts : LayoutTable)
+    (argOps : List Operand) (srcVal : Value)
+    (locals' : List LocalSlot) (destination : Place) (targetOpt : Option BasicBlockIdx)
+    (elemTy : RigidTy) (elemSize elemAlign : Nat)
+    (hNull : isNullThinPtr s.memory (layoutPointerBytes bodyLayouts) srcVal = .some true)
+    (hPt : resolveIntrinsicPointeeTy? target bodyLocalDecls bodyLayouts argOps = .some elemTy)
+    (hSized : isUnsizedRigidTy 8 elemTy = false)
+    (hInh : isUninhabitedTy bodyLocalDecls bodyLayouts 8
+      (resolveIntrinsicPointeeFullTy bodyLocalDecls bodyLayouts argOps elemTy) = false)
+    (hLay : resolveRawPtrElemLayout? bodyLocalDecls bodyLayouts elemTy
+      (resolveIntrinsicPointeeFullTy bodyLocalDecls bodyLayouts argOps elemTy) = .some (elemSize, elemAlign))
+    (hIsize : Nat.ble elemSize (Nat.sub (Nat.div (scalarModulus (layoutPointerBytes bodyLayouts)) 2) 1) = true) :
+    (isVolatile = false →
+      evalRawPtrLoadCall isVolatile requiresAlign s target bodyLocalDecls bodyLayouts
+        argOps [srcVal] locals' destination targetOpt = MirStepNode.fail .ub) ∧
+    (isVolatile = true → Nat.beq elemSize 0 = false →
+      evalRawPtrLoadCall isVolatile requiresAlign s target bodyLocalDecls bodyLayouts
+        argOps [srcVal] locals' destination targetOpt = MirStepNode.unsupported) ∧
+    (isVolatile = true → elemSize = 0 →
+      ∀ zstVal,
+        checkRawPtrAccessAligned s locals' bodyLocalDecls bodyLayouts srcVal
+          (if requiresAlign then elemAlign else 1) false = .ok () →
+        decodeRawPtrLoadValue s.memory bodyLocalDecls bodyLayouts
+          (resolveIntrinsicPointeeFullTy bodyLocalDecls bodyLayouts argOps elemTy) .nil = .ok zstVal →
+        evalRawPtrLoadCall isVolatile requiresAlign s target bodyLocalDecls bodyLayouts
+          argOps [srcVal] locals' destination targetOpt =
+          writeRawPtrIntrinsicReturn s bodyLocalDecls bodyLayouts locals' destination targetOpt zstVal) := by
+  refine ⟨fun hNV => ?_, fun hV hNz => ?_, fun hV hZ zstVal hAl hDec => ?_⟩
+  · subst hNV
+    unfold evalRawPtrLoadCall
+    simp only [hNull, hPt, hSized, hInh, hLay, hIsize]
+  · subst hV
+    unfold evalRawPtrLoadCall
+    simp only [hNull, hPt, hSized, hInh, hLay, hIsize, hNz, rawPtrNullAccessStep?]
+  · subst hV; subst hZ
+    cases requiresAlign <;>
+      (simp only [Bool.false_eq_true, ↓reduceIte] at hAl;
+       unfold evalRawPtrLoadCall;
+       simp only [hNull, hPt, hSized, hInh, hLay, hIsize,
+         show Nat.beq 0 0 = true from rfl, Bool.not_true, hAl, hDec])
+
+/-- Direct lift of null handling (`rawPtrNullAccessStep?`) to `evalRawPtrStoreCall` (for valid stored
+values): non-volatile null -> `.fail .ub`; volatile non-ZST null -> `.unsupported`; volatile ZST null
+-> `writeRawPtrIntrinsicReturn ... .unit`. -/
+theorem evalRawPtrStoreCall_null_three_regime
+    (isVolatile requiresAlign : Bool) (s : MachineState) (target : ResolvedCallTarget)
+    (bodyLocalDecls : List LocalDecl) (bodyLayouts : LayoutTable)
+    (argOps : List Operand) (dstVal storedVal : Value)
+    (locals' : List LocalSlot) (destination : Place) (targetOpt : Option BasicBlockIdx)
+    (elemTy : RigidTy) (elemSize elemAlign : Nat) (encBytes : List AbstractByte)
+    (hNull : isNullThinPtr s.memory (layoutPointerBytes bodyLayouts) dstVal = .some true)
+    (hPt : resolveIntrinsicPointeeTy? target bodyLocalDecls bodyLayouts argOps = .some elemTy)
+    (hSized : isUnsizedRigidTy 8 elemTy = false)
+    (hInh : isUninhabitedTy bodyLocalDecls bodyLayouts 8
+      (resolveIntrinsicPointeeFullTy bodyLocalDecls bodyLayouts argOps elemTy) = false)
+    (hLay : resolveRawPtrElemLayout? bodyLocalDecls bodyLayouts elemTy
+      (resolveIntrinsicPointeeFullTy bodyLocalDecls bodyLayouts argOps elemTy) = .some (elemSize, elemAlign))
+    (hIsize : Nat.ble elemSize (Nat.sub (Nat.div (scalarModulus (layoutPointerBytes bodyLayouts)) 2) 1) = true)
+    (hEnc : encodeRawPtrStoreValue s.memory bodyLocalDecls bodyLayouts
+      (resolveIntrinsicPointeeFullTy bodyLocalDecls bodyLayouts argOps elemTy) elemSize storedVal = .ok encBytes) :
+    (isVolatile = false →
+      evalRawPtrStoreCall isVolatile requiresAlign s target bodyLocalDecls bodyLayouts
+        argOps [dstVal, storedVal] locals' destination targetOpt = MirStepNode.fail .ub) ∧
+    (isVolatile = true → Nat.beq elemSize 0 = false →
+      evalRawPtrStoreCall isVolatile requiresAlign s target bodyLocalDecls bodyLayouts
+        argOps [dstVal, storedVal] locals' destination targetOpt = MirStepNode.unsupported) ∧
+    (isVolatile = true → elemSize = 0 →
+      checkRawPtrAccessAligned s locals' bodyLocalDecls bodyLayouts dstVal
+        (if requiresAlign then elemAlign else 1) false = .ok () →
+      evalRawPtrStoreCall isVolatile requiresAlign s target bodyLocalDecls bodyLayouts
+        argOps [dstVal, storedVal] locals' destination targetOpt =
+        writeRawPtrIntrinsicReturn s bodyLocalDecls bodyLayouts locals' destination targetOpt .unit) := by
+  refine ⟨fun hNV => ?_, fun hV hNz => ?_, fun hV hZ hAl => ?_⟩
+  · subst hNV
+    unfold evalRawPtrStoreCall
+    simp only [hNull, hPt, hSized, hInh, hLay, hIsize, hEnc]
+  · subst hV
+    unfold evalRawPtrStoreCall
+    simp only [hNull, hPt, hSized, hInh, hLay, hIsize, hEnc, hNz, rawPtrNullAccessStep?]
+  · subst hV; subst hZ
+    cases requiresAlign <;>
+      (simp only [Bool.false_eq_true, ↓reduceIte] at hAl;
+       unfold evalRawPtrStoreCall;
+       simp only [hNull, hPt, hSized, hInh, hLay, hIsize, hEnc,
+         show Nat.beq 0 0 = true from rfl, Bool.not_true, hAl])
 
 /-- Direct P0-1 lift from `decodeRawPtrLoadValue = .ub` to `evalRawPtrLoadCall = MirStepNode.fail .ub`. -/
 theorem evalRawPtrLoadCall_decode_ub
@@ -1072,7 +1212,10 @@ def wBody : CapturedMir :=
         wDecl (.tuple []) 0,
         wDecl (.array (.uint .u8) 8) 11,
         wDecl (.rawPtr .mut (.uint .u32)) 7,
-        wDecl (.rawPtr .mut (.tuple [])) 12 ],
+        wDecl (.rawPtr .mut (.tuple [])) 12,
+        wDecl (.adt "vb::Sparse" []) 4,
+        wDecl (.rawPtr .mut .never) 8,
+        wDecl (.adt "vb::MaybeUninitU32" []) 6 ],
     basicBlocks := [],
     fnAbi := wUnitFnAbi,
     layouts := wLayouts,
@@ -1080,8 +1223,9 @@ def wBody : CapturedMir :=
       [ wMutGlobal 100 [some 0, some 0, some 0, some 0] 4,
         wImmGlobal 101 [some 1, some 0, some 0, some 0] 4,
         wMutGlobal 102 [some 1, some 2, some 3, some 4, some 5, some 6, some 7, some 8] 1,
-        wMutGlobal 103 [some 1] 1,
-        wMutGlobal 104 [some 0x42, none, none, none] 4 ] }
+        wMutGlobal 103 [some 1, some 2] 1,
+        wMutGlobal 104 [some 0x42, none, none, none] 4,
+        wMutGlobal 105 [some 0, some 0, some 0, some 0] 4 ] }
 
 def wState : MachineState :=
   { frame :=
@@ -1090,13 +1234,16 @@ def wState : MachineState :=
           [ .uninit,
             .init (.ptr ⟨100, 0⟩ 8),
             .init (.ptr ⟨100, 0⟩ 8),
-            .init (.ptr ⟨100, 0⟩ 8),
-            .init (.ptr ⟨100, 0⟩ 8),
+            .init (.ptr ⟨103, 0⟩ 8),
+            .init (.ptr ⟨104, 0⟩ 8),
             .uninit,
             .init (.aggregate 0 [.scalar ⟨1, 1⟩, .scalar ⟨2, 1⟩, .scalar ⟨3, 1⟩, .scalar ⟨4, 1⟩,
                                  .scalar ⟨5, 1⟩, .scalar ⟨6, 1⟩, .scalar ⟨7, 1⟩, .scalar ⟨8, 1⟩]),
             .init (.ptr ⟨101, 0⟩ 8),
-            .init (.ptr ⟨101, 0⟩ 8) ] },
+            .init (.ptr ⟨101, 0⟩ 8),
+            .uninit,
+            .init (.ptr ⟨100, 0⟩ 8),
+            .uninit ] },
     memory :=
       { emptyMemory with
         globals := wBody.allocations,
@@ -1205,7 +1352,7 @@ theorem witness_dispatch_theorems_non_vacuity :
 
 /-- Non-vacuity witness for uninhabited load/store UB at BOTH `evalTerminator` AND evaluator /
 `validateTypedBytes` levels (`volatile_load::<Empty>` / `volatile_store::<Empty>` through `_2 : *mut Empty`,
-plus `volatile_load::<!>`). -/
+and `volatile_load::<!>` through `_10 : *mut !`). -/
 theorem witness_uninhabited_non_vacuity :
     evalTerminator wState
       { kind := .call (fnItemOp "core::intrinsics::volatile_load" [.adt "vb::Empty" []])
@@ -1220,8 +1367,14 @@ theorem witness_uninhabited_non_vacuity :
           { local_ := 5, projection := [] } (.some 1) .continue_,
         span := "" }
       (.some wBody) = MirStepNode.fail .ub ∧
+    evalTerminator wState
+      { kind := .call (fnItemOp "core::intrinsics::volatile_load" [.never])
+          [.copy { local_ := 10, projection := [] }]
+          { local_ := 5, projection := [] } (.some 1) .continue_,
+        span := "" }
+      (.some wBody) = MirStepNode.fail .ub ∧
     evalRawPtrLoadCall true true wState (directTarget "core::intrinsics::volatile_load" [.never])
-      wBody.localDecls wLayouts [.copy { local_ := 2, projection := [] }]
+      wBody.localDecls wLayouts [.copy { local_ := 10, projection := [] }]
       [.ptr ⟨100, 0⟩ 8] wState.frame.locals
       { local_ := 5, projection := [] } (.some 1) = MirStepNode.fail .ub ∧
     evalRawPtrStoreCall true true wState (directTarget "core::intrinsics::volatile_store" [.adt "vb::Empty" []])
@@ -1232,10 +1385,10 @@ theorem witness_uninhabited_non_vacuity :
     validateTypedBytesForLayoutIdx wState.memory wLayouts 16 3 [] = .ub ∧
     validateTypedBytesForLayoutIdx wState.memory
       { wLayouts with entries := [lay 0 1 .memory (.arbitrary [] []) .empty false] } 16 0 [] = .ub := by
-  refine ⟨rfl, rfl, ?_, ?_, ?_, ?_, ?_⟩
+  refine ⟨rfl, rfl, rfl, ?_, ?_, ?_, ?_, ?_⟩
   · exact evalRawPtrLoadCall_uninhabited_ub true true wState
       (directTarget "core::intrinsics::volatile_load" [.never])
-      wBody.localDecls wLayouts [.copy { local_ := 2, projection := [] }]
+      wBody.localDecls wLayouts [.copy { local_ := 10, projection := [] }]
       (.ptr ⟨100, 0⟩ 8) wState.frame.locals
       { local_ := 5, projection := [] } (.some 1) false .never rfl rfl rfl rfl
   · exact evalRawPtrStoreCall_uninhabited_ub true true wState
@@ -1252,7 +1405,9 @@ theorem witness_uninhabited_non_vacuity :
       (lay 0 1 .memory (.arbitrary [] []) .empty false) [] rfl rfl rfl rfl rfl rfl
 
 /-- Non-vacuity witness for P0-1 (`VariantsShape.multiple` invalid-tag `.ub`, fieldless gap `.ub`
-lifted through `decodeRawPtrLoadValue` and `evalRawPtrLoadCall`, fieldless valid decode & encode,
+lifted end-to-end from `validateMultiVariantTagBytes` -> `validateTypedBytes` ->
+`decodeRawPtrLoadValue` -> `evalRawPtrLoadCall` -> `evalTerminator`, valid fieldless `Sparse::B`
+(`G103+1`, byte `2`) control stepping to `.aggregate 1 []`, fieldless valid decode & encode,
 payloaded fail-closed `.unsupported`, and `validateMultiVariantValue`). -/
 theorem witness_multi_variant_non_vacuity :
     let lSparse := lay 1 1 (.scalar (.initialized (.int 8 false) ⟨0, 2⟩))
@@ -1271,10 +1426,21 @@ theorem witness_multi_variant_non_vacuity :
       [.arbitrary [] [], .arbitrary [] []] [.init 1 none] = .ub ∧
     decodeRawPtrLoadValue wState.memory wBody.localDecls wLayouts
       { kind := .adt "vb::Sparse" [], layoutIdx := 4 } [.init 1 none] = .ub ∧
-    evalRawPtrLoadCall false false wState (directTarget "core::ptr::read_unaligned" [.adt "vb::Sparse" []])
-      wBody.localDecls wLayouts [.copy { local_ := 3, projection := [] }]
-      [.ptr ⟨103, 0⟩ 8] wState.frame.locals { local_ := 5, projection := [] } (.some 1) =
-      MirStepNode.fail .ub ∧
+    evalTerminator wState
+      { kind := .call (fnItemOp "core::ptr::read_unaligned" [.adt "vb::Sparse" []])
+          [.copy { local_ := 3, projection := [] }]
+          { local_ := 9, projection := [] } (.some 1) .continue_,
+        span := "" }
+      (.some wBody) = MirStepNode.fail .ub ∧
+    (∃ s1,
+      evalTerminator wState
+        { kind := .call (fnItemOp "core::ptr::read_unaligned" [.adt "vb::Sparse" []])
+            [.constant { ty := { kind := .rawPtr .not (.adt "vb::Sparse" []), layoutIdx := 9 },
+                         val := .scalar (.ptr ⟨103, 1⟩ 8) }]
+            { local_ := 9, projection := [] } (.some 1) .continue_,
+          span := "" }
+        (.some wBody) = MirStepNode.step s1 ∧
+      get? s1.frame.locals 9 = .some (.init (.aggregate 1 .nil))) ∧
     (validateMultiVariantTagBytes wState.memory wLayouts lSparse (.initialized (.int 8 false) ⟨0, 2⟩) 0
       [.arbitrary [] [], .arbitrary [] []] [.init 2 none] = .valid ∧
      decodeFieldlessEnumBytes? wLayouts lSparse [.init 2 none] = .some (.aggregate 1 .nil)) ∧
@@ -1286,24 +1452,46 @@ theorem witness_multi_variant_non_vacuity :
     validateMultiVariantValue wLayouts lOptBool (.initialized (.int 8 false) ⟨0, 2⟩)
       [.arbitrary [] [], .arbitrary [⟨0⟩] [0]] (.aggregate 1 [.scalar ⟨1, 1⟩]) = .unsupported := by
   dsimp only
+  have hTagGap : validateMultiVariantTagBytes wState.memory wLayouts
+      (lay 1 1 (.scalar (.initialized (.int 8 false) ⟨0, 2⟩)) (.arbitrary [⟨0⟩] [0])
+        (.multiple (.initialized (.int 8 false) ⟨0, 2⟩) 0 [.arbitrary [] [], .arbitrary [] []])
+        false [] [0, 2])
+      (.initialized (.int 8 false) ⟨0, 2⟩) 0 [.arbitrary [] [], .arbitrary [] []] [.init 1 none] = .ub :=
+    validateMultiVariantTagBytes_fieldless_gap_ub wState.memory wLayouts _ (.int 8 false) ⟨0, 2⟩ 0
+      [.arbitrary [] [], .arbitrary [] []] [.init 1 none] [.init 1 none] 0 1 ⟨1, 1⟩ none
+      rfl rfl rfl rfl rfl rfl
+  have hValGap : validateTypedBytes wState.memory wBody.localDecls wLayouts defaultCodecFuel
+      { kind := .adt "vb::Sparse" [], layoutIdx := 4 } [.init 1 none] = .ub :=
+    validateMultiVariantTagBytes_to_validateTypedBytes_ub wState.memory wBody.localDecls wLayouts
+      15 "vb::Sparse" [] 4 _ (.initialized (.int 8 false) ⟨0, 2⟩) 0
+      [.arbitrary [] [], .arbitrary [] []] [.init 1 none]
+      rfl rfl rfl rfl rfl rfl rfl hTagGap
   have hDecGap : decodeRawPtrLoadValue wState.memory wBody.localDecls wLayouts
       { kind := .adt "vb::Sparse" [], layoutIdx := 4 } [.init 1 none] = .ub :=
     decodeRawPtrLoadValue_validate_ub wState.memory wBody.localDecls wLayouts
-      { kind := .adt "vb::Sparse" [], layoutIdx := 4 } [.init 1 none] rfl
-  refine ⟨?_, ?_, ?_, hDecGap, ?_, ?_, rfl, ?_, ?_, ?_⟩
+      { kind := .adt "vb::Sparse" [], layoutIdx := 4 } [.init 1 none] hValGap
+  have hTermGap : evalTerminator wState
+      { kind := .call (fnItemOp "core::ptr::read_unaligned" [.adt "vb::Sparse" []])
+          [.copy { local_ := 3, projection := [] }]
+          { local_ := 9, projection := [] } (.some 1) .continue_,
+        span := "" }
+      (.some wBody) = MirStepNode.fail .ub := by
+    have hUnl := evalTerminator_unlinked_ptr_access wState "core::ptr::read_unaligned"
+      [.adt "vb::Sparse" []] [.copy { local_ := 3, projection := [] }]
+      { local_ := 9, projection := [] } (.some 1) .continue_ "" (.some wBody)
+      [.ptr ⟨103, 0⟩ 8] wState.frame.locals _ rfl rfl rfl rfl rfl rfl rfl rfl
+    rw [hUnl]
+    exact evalRawPtrLoadCall_decode_ub false false wState
+      (directTarget "core::ptr::read_unaligned" [.adt "vb::Sparse" []])
+      wBody.localDecls wLayouts [.copy { local_ := 3, projection := [] }] ⟨103, 0⟩ 8
+      wState.frame.locals { local_ := 9, projection := [] } (.some 1)
+      (.adt "vb::Sparse" []) 1 1 wState.memory.borrows [.init 1 none]
+      rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl hDecGap
+  refine ⟨?_, ?_, hTagGap, hDecGap, hTermGap, ⟨_, rfl, rfl⟩, ?_, rfl, ?_, ?_, ?_⟩
   · exact validateMultiVariantTagBytes_invalid_tag_ub wState.memory wLayouts _ (.int 8 false) ⟨0, 2⟩ 0
       [.arbitrary [] [], .arbitrary [⟨0⟩] [0]] [.init 3 none] [.init 3 none] 0 1 rfl rfl
   · exact validateMultiVariantTagBytes_payload_unsupported wState.memory wLayouts _ (.int 8 false) ⟨0, 2⟩ 0
       [.arbitrary [] [], .arbitrary [⟨0⟩] [0]] [.init 1 none] [.init 1 none] 0 1 rfl rfl rfl
-  · exact validateMultiVariantTagBytes_fieldless_gap_ub wState.memory wLayouts _ (.int 8 false) ⟨0, 2⟩ 0
-      [.arbitrary [] [], .arbitrary [] []] [.init 1 none] [.init 1 none] 0 1 ⟨1, 1⟩ none
-      rfl rfl rfl rfl rfl rfl
-  · exact evalRawPtrLoadCall_decode_ub false false wState
-      (directTarget "core::ptr::read_unaligned" [.adt "vb::Sparse" []])
-      wBody.localDecls wLayouts [.copy { local_ := 3, projection := [] }] ⟨103, 0⟩ 8
-      wState.frame.locals { local_ := 5, projection := [] } (.some 1)
-      (.adt "vb::Sparse" []) 1 1 wState.memory.borrows [.init 1 none]
-      rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl hDecGap
   · exact validateMultiVariantTagBytes_fieldless_valid_and_decode wState.memory wLayouts _ (.int 8 false) ⟨0, 2⟩ 0
       [.arbitrary [] [], .arbitrary [] []] [.init 2 none] [.init 2 none] 0 1 1 ⟨2, 1⟩ none
       rfl rfl rfl rfl rfl rfl rfl rfl
@@ -1403,16 +1591,82 @@ theorem witness_p0_2_and_p1_non_vacuity :
             { local_ := 0, projection := [] } (.some 2) .continue_,
           span := "" }
         (.some wBody) = MirStepNode.step s2 ∧
-      get? s2.frame.locals 0 = .some (.init (.scalar ⟨0x11223344, 4⟩))) ∧
-    (∃ v' vRaw, normalizeRawPtrLoadedValue? wLayouts { kind := .adt "vb::MaybeUninitU32" [], layoutIdx := 6 }
-      [.init 0x42 none, .uninit, .uninit, .uninit] .uninit = .some v' ∧ valueContainsUninit v' = false ∧
-      decodeRawPtrLoadValue wState.memory wBody.localDecls wLayouts
-        { kind := .adt "vb::MaybeUninitU32" [], layoutIdx := 6 }
-        [.init 0x42 none, .uninit, .uninit, .uninit] = .ok vRaw ∧
-      valueContainsUninit vRaw = false ∧
-      encodeRawValueBytes wState.memory wBody.localDecls wLayouts defaultCodecFuel
-        (.some { kind := .adt "vb::MaybeUninitU32" [], layoutIdx := 6 }) vRaw =
-        .some [.init 0x42 none, .uninit, .uninit, .uninit]) := by
+      get? s2.frame.locals 0 = .some (.init (.scalar ⟨0x11223344, 4⟩)) ∧
+      evalTerminator wState
+        { kind := .call (fnItemOp "core::intrinsics::volatile_store" [.uint .u32])
+            [.constant { ty := { kind := .rawPtr .mut (.uint .u32), layoutIdx := 7 }, val := .scalar (.ptr ⟨102, 1⟩ 8) },
+             .constant { ty := { kind := .uint .u32, layoutIdx := 2 }, val := .scalar (.int ⟨0x11223344, 4⟩) }]
+            { local_ := 5, projection := [] } (.some 1) .continue_,
+          span := "" }
+        (.some wBody) = MirStepNode.unsupported ∧
+      evalTerminator wState
+        { kind := .call (fnItemOp "core::intrinsics::volatile_store" [.uint .u32])
+            [.constant { ty := { kind := .rawPtr .mut (.uint .u32), layoutIdx := 7 }, val := .scalar (.ptr ⟨100, 1⟩ 8) },
+             .constant { ty := { kind := .uint .u32, layoutIdx := 2 }, val := .scalar (.int ⟨0x11223344, 4⟩) }]
+            { local_ := 5, projection := [] } (.some 1) .continue_,
+          span := "" }
+        (.some wBody) = MirStepNode.fail .ub) ∧
+    (evalTerminator wState
+        { kind := .call (fnItemOp "core::intrinsics::volatile_load" [.uint .u32])
+            [.constant { ty := { kind := .rawPtr .not (.uint .u32), layoutIdx := 7 }, val := .scalar (.int ⟨0, 8⟩) }]
+            { local_ := 0, projection := [] } (.some 1) .continue_,
+          span := "" }
+        (.some wBody) = MirStepNode.unsupported ∧
+      evalTerminator wState
+        { kind := .call (fnItemOp "core::ptr::read_unaligned" [.uint .u32])
+            [.constant { ty := { kind := .rawPtr .not (.uint .u32), layoutIdx := 7 }, val := .scalar (.int ⟨0, 8⟩) }]
+            { local_ := 0, projection := [] } (.some 1) .continue_,
+          span := "" }
+        (.some wBody) = MirStepNode.fail .ub ∧
+      (∃ sZst,
+        evalTerminator wState
+          { kind := .call (fnItemOp "core::intrinsics::volatile_load" [.tuple []])
+              [.constant { ty := { kind := .rawPtr .not (.tuple []), layoutIdx := 12 }, val := .scalar (.int ⟨0, 8⟩) }]
+              { local_ := 5, projection := [] } (.some 1) .continue_,
+            span := "" }
+          (.some wBody) = MirStepNode.step sZst ∧
+        get? sZst.frame.locals 5 = .some (.init .unit)) ∧
+      evalTerminator wState
+        { kind := .call (fnItemOp "core::ptr::write_unaligned" [.uint .u32])
+            [.constant { ty := { kind := .rawPtr .mut (.uint .u32), layoutIdx := 7 }, val := .scalar (.int ⟨0, 8⟩) },
+             .constant { ty := { kind := .uint .u32, layoutIdx := 2 }, val := .scalar (.int ⟨1, 4⟩) }]
+            { local_ := 5, projection := [] } (.some 1) .continue_,
+          span := "" }
+        (.some wBody) = MirStepNode.fail .ub ∧
+      evalTerminator wState
+        { kind := .call (fnItemOp "core::intrinsics::volatile_store" [.uint .u32])
+            [.constant { ty := { kind := .rawPtr .mut (.uint .u32), layoutIdx := 7 }, val := .scalar (.int ⟨0, 8⟩) },
+             .constant { ty := { kind := .uint .u32, layoutIdx := 2 }, val := .scalar (.int ⟨1, 4⟩) }]
+            { local_ := 5, projection := [] } (.some 1) .continue_,
+          span := "" }
+        (.some wBody) = MirStepNode.unsupported ∧
+      (∃ sZstS,
+        evalTerminator wState
+          { kind := .call (fnItemOp "core::intrinsics::volatile_store" [.tuple []])
+              [.constant { ty := { kind := .rawPtr .mut (.tuple []), layoutIdx := 12 }, val := .scalar (.int ⟨0, 8⟩) },
+               .constant { ty := { kind := .tuple [], layoutIdx := 0 }, val := .zeroSized }]
+              { local_ := 5, projection := [] } (.some 1) .continue_,
+            span := "" }
+          (.some wBody) = MirStepNode.step sZstS)) ∧
+    (∃ s1 s2,
+      evalTerminator wState
+        { kind := .call (fnItemOp "core::intrinsics::volatile_load" [.adt "vb::MaybeUninitU32" []])
+            [.copy { local_ := 4, projection := [] }]
+            { local_ := 11, projection := [] } (.some 1) .continue_,
+          span := "" }
+        (.some wBody) = MirStepNode.step s1 ∧
+      evalTerminator s1
+        { kind := .call (fnItemOp "core::intrinsics::volatile_store" [.adt "vb::MaybeUninitU32" []])
+            [.constant { ty := { kind := .rawPtr .mut (.adt "vb::MaybeUninitU32" []), layoutIdx := 10 },
+                         val := .scalar (.ptr ⟨105, 0⟩ 8) },
+             .copy { local_ := 11, projection := [] }]
+            { local_ := 5, projection := [] } (.some 2) .continue_,
+          span := "" }
+        (.some wBody) = MirStepNode.step s2 ∧
+      (lookupGlobalAlloc s2.memory.globals 105).map (·.bytes) =
+        .some [some 0x42, none, none, none] ∧
+      ∃ v', normalizeRawPtrLoadedValue? wLayouts { kind := .adt "vb::MaybeUninitU32" [], layoutIdx := 6 }
+        [.init 0x42 none, .uninit, .uninit, .uninit] .uninit = .some v' ∧ valueContainsUninit v' = false) := by
   refine ⟨rfl,
           writeRawPtrEndpointBytes_immutable_global_ub wState wState.frame.locals wBody.localDecls wLayouts
             ⟨101, 0⟩ [.init 7 none, .init 0 none, .init 0 none, .init 0 none] _
@@ -1436,15 +1690,125 @@ theorem witness_p0_2_and_p1_non_vacuity :
           rawPtrIntAddrAccessStep_nonvolatile_unexposed_ub wState.memory 8 (.scalar ⟨0x1000, 8⟩) 0x1000 rfl rfl,
           rawPtrIntAddrAccessStep_nonvolatile_exposed_unsupported
             { wState.memory with exposedAllocIds := [100] } 8 (.scalar ⟨0x1000, 8⟩) 0x1000 100 [] rfl rfl,
-          ?hMmioVol, ?hMmioNv, ?hVolSet, ?hUnalVol, ?hMaybe⟩
+          ?hMmioVol, ?hMmioNv, ?hVolSet, ?hUnalVol, ?hNullLifts, ?hMaybe⟩
+  case hNullLifts =>
+    have hNullVolLoad : evalTerminator wState
+        { kind := .call (fnItemOp "core::intrinsics::volatile_load" [.uint .u32])
+            [.constant { ty := { kind := .rawPtr .not (.uint .u32), layoutIdx := 7 }, val := .scalar (.int ⟨0, 8⟩) }]
+            { local_ := 0, projection := [] } (.some 1) .continue_,
+          span := "" } (.some wBody) = MirStepNode.unsupported := by
+      have hD := evalTerminator_direct_volatile_intrinsic wState "core::intrinsics::volatile_load" [.uint .u32]
+        [.constant { ty := { kind := .rawPtr .not (.uint .u32), layoutIdx := 7 }, val := .scalar (.int ⟨0, 8⟩) }]
+        { local_ := 0, projection := [] } (.some 1) .continue_ "" (.some wBody)
+        [.scalar ⟨0, 8⟩] wState.frame.locals .volatileLoad _
+        rfl rfl rfl rfl rfl rfl rfl (fun h => by cases h) (fun h => by cases h) (fun h => by cases h) rfl
+      rw [hD]
+      exact (evalRawPtrLoadCall_null_three_regime true true wState
+        (directTarget "core::intrinsics::volatile_load" [.uint .u32]) wBody.localDecls wLayouts
+        [.constant { ty := { kind := .rawPtr .not (.uint .u32), layoutIdx := 7 }, val := .scalar (.int ⟨0, 8⟩) }]
+        (.scalar ⟨0, 8⟩) wState.frame.locals { local_ := 0, projection := [] } (.some 1)
+        (.uint .u32) 4 4 rfl rfl rfl rfl rfl rfl).2.1 rfl rfl
+    have hNullNvLoad : evalTerminator wState
+        { kind := .call (fnItemOp "core::ptr::read_unaligned" [.uint .u32])
+            [.constant { ty := { kind := .rawPtr .not (.uint .u32), layoutIdx := 7 }, val := .scalar (.int ⟨0, 8⟩) }]
+            { local_ := 0, projection := [] } (.some 1) .continue_,
+          span := "" } (.some wBody) = MirStepNode.fail .ub := by
+      have hU := evalTerminator_unlinked_ptr_access wState "core::ptr::read_unaligned" [.uint .u32]
+        [.constant { ty := { kind := .rawPtr .not (.uint .u32), layoutIdx := 7 }, val := .scalar (.int ⟨0, 8⟩) }]
+        { local_ := 0, projection := [] } (.some 1) .continue_ "" (.some wBody)
+        [.scalar ⟨0, 8⟩] wState.frame.locals _ rfl rfl rfl rfl rfl rfl rfl rfl
+      rw [hU]
+      exact (evalRawPtrLoadCall_null_three_regime false false wState
+        (directTarget "core::ptr::read_unaligned" [.uint .u32]) wBody.localDecls wLayouts
+        [.constant { ty := { kind := .rawPtr .not (.uint .u32), layoutIdx := 7 }, val := .scalar (.int ⟨0, 8⟩) }]
+        (.scalar ⟨0, 8⟩) wState.frame.locals { local_ := 0, projection := [] } (.some 1)
+        (.uint .u32) 4 4 rfl rfl rfl rfl rfl rfl).1 rfl
+    have hNullZstLoad : ∃ sZst,
+        evalTerminator wState
+          { kind := .call (fnItemOp "core::intrinsics::volatile_load" [.tuple []])
+              [.constant { ty := { kind := .rawPtr .not (.tuple []), layoutIdx := 12 }, val := .scalar (.int ⟨0, 8⟩) }]
+              { local_ := 5, projection := [] } (.some 1) .continue_,
+            span := "" } (.some wBody) = MirStepNode.step sZst ∧
+        get? sZst.frame.locals 5 = .some (.init .unit) := by
+      have hD := evalTerminator_direct_volatile_intrinsic wState "core::intrinsics::volatile_load" [.tuple []]
+        [.constant { ty := { kind := .rawPtr .not (.tuple []), layoutIdx := 12 }, val := .scalar (.int ⟨0, 8⟩) }]
+        { local_ := 5, projection := [] } (.some 1) .continue_ "" (.some wBody)
+        [.scalar ⟨0, 8⟩] wState.frame.locals .volatileLoad _
+        rfl rfl rfl rfl rfl rfl rfl (fun h => by cases h) (fun h => by cases h) (fun h => by cases h) rfl
+      have hL := (evalRawPtrLoadCall_null_three_regime true true wState
+        (directTarget "core::intrinsics::volatile_load" [.tuple []]) wBody.localDecls wLayouts
+        [.constant { ty := { kind := .rawPtr .not (.tuple []), layoutIdx := 12 }, val := .scalar (.int ⟨0, 8⟩) }]
+        (.scalar ⟨0, 8⟩) wState.frame.locals { local_ := 5, projection := [] } (.some 1)
+        (.tuple []) 0 1 rfl rfl rfl rfl rfl rfl).2.2 rfl rfl .unit rfl rfl
+      have hStep := hD.trans hL
+      rw [hStep]
+      exact ⟨_, rfl, rfl⟩
+    have hNullNvStore : evalTerminator wState
+        { kind := .call (fnItemOp "core::ptr::write_unaligned" [.uint .u32])
+            [.constant { ty := { kind := .rawPtr .mut (.uint .u32), layoutIdx := 7 }, val := .scalar (.int ⟨0, 8⟩) },
+             .constant { ty := { kind := .uint .u32, layoutIdx := 2 }, val := .scalar (.int ⟨1, 4⟩) }]
+            { local_ := 5, projection := [] } (.some 1) .continue_,
+          span := "" } (.some wBody) = MirStepNode.fail .ub := by
+      have hU := evalTerminator_unlinked_ptr_access wState "core::ptr::write_unaligned" [.uint .u32]
+        [.constant { ty := { kind := .rawPtr .mut (.uint .u32), layoutIdx := 7 }, val := .scalar (.int ⟨0, 8⟩) },
+         .constant { ty := { kind := .uint .u32, layoutIdx := 2 }, val := .scalar (.int ⟨1, 4⟩) }]
+        { local_ := 5, projection := [] } (.some 1) .continue_ "" (.some wBody)
+        [.scalar ⟨0, 8⟩, .scalar ⟨1, 4⟩] wState.frame.locals _ rfl rfl rfl rfl rfl rfl rfl rfl
+      rw [hU]
+      exact (evalRawPtrStoreCall_null_three_regime false false wState
+        (directTarget "core::ptr::write_unaligned" [.uint .u32]) wBody.localDecls wLayouts
+        [.constant { ty := { kind := .rawPtr .mut (.uint .u32), layoutIdx := 7 }, val := .scalar (.int ⟨0, 8⟩) },
+         .constant { ty := { kind := .uint .u32, layoutIdx := 2 }, val := .scalar (.int ⟨1, 4⟩) }]
+        (.scalar ⟨0, 8⟩) (.scalar ⟨1, 4⟩) wState.frame.locals { local_ := 5, projection := [] } (.some 1)
+        (.uint .u32) 4 4 [.init 1 none, .init 0 none, .init 0 none, .init 0 none]
+        rfl rfl rfl rfl rfl rfl rfl).1 rfl
+    have hNullVolStore : evalTerminator wState
+        { kind := .call (fnItemOp "core::intrinsics::volatile_store" [.uint .u32])
+            [.constant { ty := { kind := .rawPtr .mut (.uint .u32), layoutIdx := 7 }, val := .scalar (.int ⟨0, 8⟩) },
+             .constant { ty := { kind := .uint .u32, layoutIdx := 2 }, val := .scalar (.int ⟨1, 4⟩) }]
+            { local_ := 5, projection := [] } (.some 1) .continue_,
+          span := "" } (.some wBody) = MirStepNode.unsupported := by
+      have hD := evalTerminator_direct_volatile_intrinsic wState "core::intrinsics::volatile_store" [.uint .u32]
+        [.constant { ty := { kind := .rawPtr .mut (.uint .u32), layoutIdx := 7 }, val := .scalar (.int ⟨0, 8⟩) },
+         .constant { ty := { kind := .uint .u32, layoutIdx := 2 }, val := .scalar (.int ⟨1, 4⟩) }]
+        { local_ := 5, projection := [] } (.some 1) .continue_ "" (.some wBody)
+        [.scalar ⟨0, 8⟩, .scalar ⟨1, 4⟩] wState.frame.locals .volatileStore _
+        rfl rfl rfl rfl rfl rfl rfl (fun h => by cases h) (fun h => by cases h) (fun h => by cases h) rfl
+      rw [hD]
+      exact (evalRawPtrStoreCall_null_three_regime true true wState
+        (directTarget "core::intrinsics::volatile_store" [.uint .u32]) wBody.localDecls wLayouts
+        [.constant { ty := { kind := .rawPtr .mut (.uint .u32), layoutIdx := 7 }, val := .scalar (.int ⟨0, 8⟩) },
+         .constant { ty := { kind := .uint .u32, layoutIdx := 2 }, val := .scalar (.int ⟨1, 4⟩) }]
+        (.scalar ⟨0, 8⟩) (.scalar ⟨1, 4⟩) wState.frame.locals { local_ := 5, projection := [] } (.some 1)
+        (.uint .u32) 4 4 [.init 1 none, .init 0 none, .init 0 none, .init 0 none]
+        rfl rfl rfl rfl rfl rfl rfl).2.1 rfl rfl
+    have hNullZstStore : ∃ sZstS,
+        evalTerminator wState
+          { kind := .call (fnItemOp "core::intrinsics::volatile_store" [.tuple []])
+              [.constant { ty := { kind := .rawPtr .mut (.tuple []), layoutIdx := 12 }, val := .scalar (.int ⟨0, 8⟩) },
+               .constant { ty := { kind := .tuple [], layoutIdx := 0 }, val := .zeroSized }]
+              { local_ := 5, projection := [] } (.some 1) .continue_,
+            span := "" } (.some wBody) = MirStepNode.step sZstS := by
+      have hD := evalTerminator_direct_volatile_intrinsic wState "core::intrinsics::volatile_store" [.tuple []]
+        [.constant { ty := { kind := .rawPtr .mut (.tuple []), layoutIdx := 12 }, val := .scalar (.int ⟨0, 8⟩) },
+         .constant { ty := { kind := .tuple [], layoutIdx := 0 }, val := .zeroSized }]
+        { local_ := 5, projection := [] } (.some 1) .continue_ "" (.some wBody)
+        [.scalar ⟨0, 8⟩, .unit] wState.frame.locals .volatileStore _
+        rfl rfl rfl rfl rfl rfl rfl (fun h => by cases h) (fun h => by cases h) (fun h => by cases h) rfl
+      have hS := (evalRawPtrStoreCall_null_three_regime true true wState
+        (directTarget "core::intrinsics::volatile_store" [.tuple []]) wBody.localDecls wLayouts
+        [.constant { ty := { kind := .rawPtr .mut (.tuple []), layoutIdx := 12 }, val := .scalar (.int ⟨0, 8⟩) },
+         .constant { ty := { kind := .tuple [], layoutIdx := 0 }, val := .zeroSized }]
+        (.scalar ⟨0, 8⟩) .unit wState.frame.locals { local_ := 5, projection := [] } (.some 1)
+        (.tuple []) 0 1 [] rfl rfl rfl rfl rfl rfl rfl).2.2 rfl rfl rfl
+      have hStep := hD.trans hS
+      rw [hStep]
+      exact ⟨_, rfl⟩
+    exact ⟨hNullVolLoad, hNullNvLoad, hNullZstLoad, hNullNvStore, hNullVolStore, hNullZstStore⟩
   case hMaybe =>
-    refine ⟨.aggregate 0 [.unit], ?vRaw, rfl,
+    exact ⟨_, _, rfl, rfl, rfl, .aggregate 0 [.unit], rfl,
       normalizeRawPtrLoadedValue_no_uninit wLayouts { kind := .adt "vb::MaybeUninitU32" [], layoutIdx := 6 }
-        [.init 0x42 none, .uninit, .uninit, .uninit] .uninit (.aggregate 0 [.unit]) rfl,
-      ?hDecRaw, ?hNoUn, ?hEncRaw⟩
-    case hDecRaw => rfl
-    case hNoUn => rfl
-    case hEncRaw => rfl
+        [.init 0x42 none, .uninit, .uninit, .uninit] .uninit (.aggregate 0 [.unit]) rfl⟩
   · exact writeRawPtrIntrinsicReturn_global_deref_imm_nonzero_ub wState wBody.localDecls wLayouts
       wState.frame.locals 7 [] 1 (.scalar ⟨1, 4⟩) (.ptr ⟨101, 0⟩ 8) ⟨101, 0⟩
       (wImmGlobal 101 [some 1, some 0, some 0, some 0] 4)
@@ -1509,7 +1873,7 @@ theorem witness_p0_2_and_p1_non_vacuity :
   case hVolSet =>
     exact ⟨_, rfl, rfl⟩
   case hUnalVol =>
-    exact ⟨_, _, rfl, rfl, rfl⟩
+    exact ⟨_, _, rfl, rfl, rfl, rfl, rfl⟩
 
 /-- Non-vacuity witness for `(dst, src, count)` argument order and overlap-safe `memmove` on
 `volatile_copy_memory(dst = G102+2, src = G102+0, count = 4)` over `[1,2,3,4,5,6,7,8]` -> `[1,2,1,2,3,4,7,8]`. -/
@@ -1957,6 +2321,50 @@ theorem validateMultiVariantValue_payload_unsupported
   unfold validateMultiVariantValue
   simp only [hLt, hGet, hLen, hPay]
 
+/-- Direct universal P0-1 bridge from `validateMultiVariantTagBytes` to `validateTypedBytes`
+for any well-formed inhabited multi-variant ADT layout. -/
+theorem validateTypedBytes_adt_multiple_tag_eq
+    (mem : Memory) (bodyLocalDecls : List LocalDecl) (bodyLayouts : LayoutTable)
+    (fuel' : Nat) (adtName : DefPath) (adtArgs : List RigidTy) (lIdx : LayoutIdx)
+    (l : TypeLayout) (tagLayout : ScalarLayout) (tagField : Nat)
+    (variantShapes : List FieldsShape) (bytes : List AbstractByte)
+    (hLe : bodyLayouts.isLittleEndian = true)
+    (hRes : resolveConsistentLayout? bodyLocalDecls bodyLayouts
+      { kind := .adt adtName adtArgs, layoutIdx := lIdx } = .some (lIdx, l))
+    (hLk : LayoutTable.lookup bodyLayouts lIdx = .some l)
+    (hWf : TypeLayout.isWellFormed l = true)
+    (hInh : l.isUninhabited = false)
+    (hSz : Nat.beq (length bytes) l.size.bytes = true)
+    (hVars : l.variants = .multiple tagLayout tagField variantShapes) :
+    validateTypedBytes mem bodyLocalDecls bodyLayouts (.succ fuel')
+      { kind := .adt adtName adtArgs, layoutIdx := lIdx } bytes =
+    validateMultiVariantTagBytes mem bodyLayouts l tagLayout tagField variantShapes bytes := by
+  unfold validateTypedBytes
+  simp only [hLe, hRes]
+  unfold validateTypedBytesForLayoutIdx
+  simp only [hLe, hLk, hWf, hInh, hSz, hVars]
+
+/-- Corollary: `validateMultiVariantTagBytes = .ub` implies `validateTypedBytes = .ub`. -/
+theorem validateMultiVariantTagBytes_to_validateTypedBytes_ub
+    (mem : Memory) (bodyLocalDecls : List LocalDecl) (bodyLayouts : LayoutTable)
+    (fuel' : Nat) (adtName : DefPath) (adtArgs : List RigidTy) (lIdx : LayoutIdx)
+    (l : TypeLayout) (tagLayout : ScalarLayout) (tagField : Nat)
+    (variantShapes : List FieldsShape) (bytes : List AbstractByte)
+    (hLe : bodyLayouts.isLittleEndian = true)
+    (hRes : resolveConsistentLayout? bodyLocalDecls bodyLayouts
+      { kind := .adt adtName adtArgs, layoutIdx := lIdx } = .some (lIdx, l))
+    (hLk : LayoutTable.lookup bodyLayouts lIdx = .some l)
+    (hWf : TypeLayout.isWellFormed l = true)
+    (hInh : l.isUninhabited = false)
+    (hSz : Nat.beq (length bytes) l.size.bytes = true)
+    (hVars : l.variants = .multiple tagLayout tagField variantShapes)
+    (hTagUb : validateMultiVariantTagBytes mem bodyLayouts l tagLayout tagField variantShapes bytes = .ub) :
+    validateTypedBytes mem bodyLocalDecls bodyLayouts (.succ fuel')
+      { kind := .adt adtName adtArgs, layoutIdx := lIdx } bytes = .ub := by
+  rw [validateTypedBytes_adt_multiple_tag_eq mem bodyLocalDecls bodyLayouts fuel'
+        adtName adtArgs lIdx l tagLayout tagField variantShapes bytes
+        hLe hRes hLk hWf hInh hSz hVars, hTagUb]
+
 /-- Direct P0-1 lift from `validateTypedBytes = .ub` to `decodeRawPtrLoadValue = .ub`. -/
 theorem decodeRawPtrLoadValue_validate_ub
     (mem : Memory) (bodyLocalDecls : List LocalDecl) (bodyLayouts : LayoutTable)
@@ -1965,6 +2373,98 @@ theorem decodeRawPtrLoadValue_validate_ub
     decodeRawPtrLoadValue mem bodyLocalDecls bodyLayouts ty bytes = .ub := by
   unfold decodeRawPtrLoadValue
   simp only [hVal]
+
+/-- Direct lift of three-regime null handling (`rawPtrNullAccessStep?`) to `evalRawPtrLoadCall`:
+- non-volatile null (any size, including ZST) -> `MirStepNode.fail .ub`,
+- volatile non-ZST null -> `MirStepNode.unsupported`,
+- volatile ZST null -> `writeRawPtrIntrinsicReturn ... zstVal`. -/
+theorem evalRawPtrLoadCall_null_three_regime
+    (isVolatile requiresAlign : Bool) (s : MachineState) (target : ResolvedCallTarget)
+    (bodyLocalDecls : List LocalDecl) (bodyLayouts : LayoutTable)
+    (argOps : List Operand) (srcVal : Value)
+    (locals' : List LocalSlot) (destination : Place) (targetOpt : Option BasicBlockIdx)
+    (elemTy : RigidTy) (elemSize elemAlign : Nat)
+    (hNull : isNullThinPtr s.memory (layoutPointerBytes bodyLayouts) srcVal = .some true)
+    (hPt : resolveIntrinsicPointeeTy? target bodyLocalDecls bodyLayouts argOps = .some elemTy)
+    (hSized : isUnsizedRigidTy 8 elemTy = false)
+    (hInh : isUninhabitedTy bodyLocalDecls bodyLayouts 8
+      (resolveIntrinsicPointeeFullTy bodyLocalDecls bodyLayouts argOps elemTy) = false)
+    (hLay : resolveRawPtrElemLayout? bodyLocalDecls bodyLayouts elemTy
+      (resolveIntrinsicPointeeFullTy bodyLocalDecls bodyLayouts argOps elemTy) = .some (elemSize, elemAlign))
+    (hIsize : Nat.ble elemSize (Nat.sub (Nat.div (scalarModulus (layoutPointerBytes bodyLayouts)) 2) 1) = true) :
+    (isVolatile = false →
+      evalRawPtrLoadCall isVolatile requiresAlign s target bodyLocalDecls bodyLayouts
+        argOps [srcVal] locals' destination targetOpt = MirStepNode.fail .ub) ∧
+    (isVolatile = true → Nat.beq elemSize 0 = false →
+      evalRawPtrLoadCall isVolatile requiresAlign s target bodyLocalDecls bodyLayouts
+        argOps [srcVal] locals' destination targetOpt = MirStepNode.unsupported) ∧
+    (isVolatile = true → elemSize = 0 →
+      ∀ zstVal,
+        checkRawPtrAccessAligned s locals' bodyLocalDecls bodyLayouts srcVal
+          (if requiresAlign then elemAlign else 1) false = .ok () →
+        decodeRawPtrLoadValue s.memory bodyLocalDecls bodyLayouts
+          (resolveIntrinsicPointeeFullTy bodyLocalDecls bodyLayouts argOps elemTy) .nil = .ok zstVal →
+        evalRawPtrLoadCall isVolatile requiresAlign s target bodyLocalDecls bodyLayouts
+          argOps [srcVal] locals' destination targetOpt =
+          writeRawPtrIntrinsicReturn s bodyLocalDecls bodyLayouts locals' destination targetOpt zstVal) := by
+  refine ⟨fun hNV => ?_, fun hV hNz => ?_, fun hV hZ zstVal hAl hDec => ?_⟩
+  · subst hNV
+    unfold evalRawPtrLoadCall
+    simp only [hNull, hPt, hSized, hInh, hLay, hIsize]
+  · subst hV
+    unfold evalRawPtrLoadCall
+    simp only [hNull, hPt, hSized, hInh, hLay, hIsize, hNz, rawPtrNullAccessStep?]
+  · subst hV; subst hZ
+    cases requiresAlign <;>
+      (simp only [Bool.false_eq_true, ↓reduceIte] at hAl;
+       unfold evalRawPtrLoadCall;
+       simp only [hNull, hPt, hSized, hInh, hLay, hIsize,
+         show Nat.beq 0 0 = true from rfl, Bool.not_true, hAl, hDec])
+
+/-- Direct lift of null handling (`rawPtrNullAccessStep?`) to `evalRawPtrStoreCall` (for valid stored
+values): non-volatile null -> `.fail .ub`; volatile non-ZST null -> `.unsupported`; volatile ZST null
+-> `writeRawPtrIntrinsicReturn ... .unit`. -/
+theorem evalRawPtrStoreCall_null_three_regime
+    (isVolatile requiresAlign : Bool) (s : MachineState) (target : ResolvedCallTarget)
+    (bodyLocalDecls : List LocalDecl) (bodyLayouts : LayoutTable)
+    (argOps : List Operand) (dstVal storedVal : Value)
+    (locals' : List LocalSlot) (destination : Place) (targetOpt : Option BasicBlockIdx)
+    (elemTy : RigidTy) (elemSize elemAlign : Nat) (encBytes : List AbstractByte)
+    (hNull : isNullThinPtr s.memory (layoutPointerBytes bodyLayouts) dstVal = .some true)
+    (hPt : resolveIntrinsicPointeeTy? target bodyLocalDecls bodyLayouts argOps = .some elemTy)
+    (hSized : isUnsizedRigidTy 8 elemTy = false)
+    (hInh : isUninhabitedTy bodyLocalDecls bodyLayouts 8
+      (resolveIntrinsicPointeeFullTy bodyLocalDecls bodyLayouts argOps elemTy) = false)
+    (hLay : resolveRawPtrElemLayout? bodyLocalDecls bodyLayouts elemTy
+      (resolveIntrinsicPointeeFullTy bodyLocalDecls bodyLayouts argOps elemTy) = .some (elemSize, elemAlign))
+    (hIsize : Nat.ble elemSize (Nat.sub (Nat.div (scalarModulus (layoutPointerBytes bodyLayouts)) 2) 1) = true)
+    (hEnc : encodeRawPtrStoreValue s.memory bodyLocalDecls bodyLayouts
+      (resolveIntrinsicPointeeFullTy bodyLocalDecls bodyLayouts argOps elemTy) elemSize storedVal = .ok encBytes) :
+    (isVolatile = false →
+      evalRawPtrStoreCall isVolatile requiresAlign s target bodyLocalDecls bodyLayouts
+        argOps [dstVal, storedVal] locals' destination targetOpt = MirStepNode.fail .ub) ∧
+    (isVolatile = true → Nat.beq elemSize 0 = false →
+      evalRawPtrStoreCall isVolatile requiresAlign s target bodyLocalDecls bodyLayouts
+        argOps [dstVal, storedVal] locals' destination targetOpt = MirStepNode.unsupported) ∧
+    (isVolatile = true → elemSize = 0 →
+      checkRawPtrAccessAligned s locals' bodyLocalDecls bodyLayouts dstVal
+        (if requiresAlign then elemAlign else 1) false = .ok () →
+      evalRawPtrStoreCall isVolatile requiresAlign s target bodyLocalDecls bodyLayouts
+        argOps [dstVal, storedVal] locals' destination targetOpt =
+        writeRawPtrIntrinsicReturn s bodyLocalDecls bodyLayouts locals' destination targetOpt .unit) := by
+  refine ⟨fun hNV => ?_, fun hV hNz => ?_, fun hV hZ hAl => ?_⟩
+  · subst hNV
+    unfold evalRawPtrStoreCall
+    simp only [hNull, hPt, hSized, hInh, hLay, hIsize, hEnc]
+  · subst hV
+    unfold evalRawPtrStoreCall
+    simp only [hNull, hPt, hSized, hInh, hLay, hIsize, hEnc, hNz, rawPtrNullAccessStep?]
+  · subst hV; subst hZ
+    cases requiresAlign <;>
+      (simp only [Bool.false_eq_true, ↓reduceIte] at hAl;
+       unfold evalRawPtrStoreCall;
+       simp only [hNull, hPt, hSized, hInh, hLay, hIsize, hEnc,
+         show Nat.beq 0 0 = true from rfl, Bool.not_true, hAl])
 
 /-- Direct P0-1 lift from `decodeRawPtrLoadValue = .ub` to `evalRawPtrLoadCall = MirStepNode.fail .ub`. -/
 theorem evalRawPtrLoadCall_decode_ub
@@ -2422,7 +2922,10 @@ def wBody : CapturedMir :=
         wDecl (.tuple []) 0,
         wDecl (.array (.uint .u8) 8) 11,
         wDecl (.rawPtr .mut (.uint .u32)) 7,
-        wDecl (.rawPtr .mut (.tuple [])) 12 ],
+        wDecl (.rawPtr .mut (.tuple [])) 12,
+        wDecl (.adt "vb::Dense2" []) 4,
+        wDecl (.rawPtr .mut .never) 8,
+        wDecl (.adt "vb::MaybeUninitU32" []) 6 ],
     basicBlocks := [],
     fnAbi := wUnitFnAbi,
     layouts := wLayouts,
@@ -2430,8 +2933,9 @@ def wBody : CapturedMir :=
       [ wMutGlobal 100 [some 0, some 0, some 0, some 0] 4,
         wImmGlobal 101 [some 1, some 0, some 0, some 0] 4,
         wMutGlobal 102 [some 1, some 2, some 3, some 4, some 5, some 6, some 7, some 8] 1,
-        wMutGlobal 103 [some 2] 1,
-        wMutGlobal 104 [some 0x42, none, none, none] 4 ] }
+        wMutGlobal 103 [some 2, some 1] 1,
+        wMutGlobal 104 [some 0x42, none, none, none] 4,
+        wMutGlobal 105 [some 0, some 0, some 0, some 0] 4 ] }
 
 def wState : MachineState :=
   { frame :=
@@ -2440,13 +2944,16 @@ def wState : MachineState :=
           [ .uninit,
             .init (.ptr ⟨100, 0⟩ 8),
             .init (.ptr ⟨100, 0⟩ 8),
-            .init (.ptr ⟨100, 0⟩ 8),
-            .init (.ptr ⟨100, 0⟩ 8),
+            .init (.ptr ⟨103, 0⟩ 8),
+            .init (.ptr ⟨104, 0⟩ 8),
             .uninit,
             .init (.aggregate 0 [.scalar ⟨1, 1⟩, .scalar ⟨2, 1⟩, .scalar ⟨3, 1⟩, .scalar ⟨4, 1⟩,
                                  .scalar ⟨5, 1⟩, .scalar ⟨6, 1⟩, .scalar ⟨7, 1⟩, .scalar ⟨8, 1⟩]),
             .init (.ptr ⟨101, 0⟩ 8),
-            .init (.ptr ⟨101, 0⟩ 8) ] },
+            .init (.ptr ⟨101, 0⟩ 8),
+            .uninit,
+            .init (.ptr ⟨100, 0⟩ 8),
+            .uninit ] },
     memory :=
       { emptyMemory with
         globals := wBody.allocations,
@@ -2560,8 +3067,14 @@ theorem witness_uninhabited_non_vacuity :
           { local_ := 5, projection := [] } (.some 1) .continue_,
         span := "" }
       (.some wBody) = MirStepNode.fail .ub ∧
+    evalTerminator wState
+      { kind := .call (fnItemOp "core::intrinsics::volatile_load" [.never])
+          [.copy { local_ := 10, projection := [] }]
+          { local_ := 5, projection := [] } (.some 1) .continue_,
+        span := "" }
+      (.some wBody) = MirStepNode.fail .ub ∧
     evalRawPtrLoadCall true true wState (directTarget "core::intrinsics::volatile_load" [.never])
-      wBody.localDecls wLayouts [.copy { local_ := 2, projection := [] }]
+      wBody.localDecls wLayouts [.copy { local_ := 10, projection := [] }]
       [.ptr ⟨100, 0⟩ 8] wState.frame.locals
       { local_ := 5, projection := [] } (.some 1) = MirStepNode.fail .ub ∧
     evalRawPtrStoreCall true true wState (directTarget "core::intrinsics::volatile_store" [.adt "vb::Empty" []])
@@ -2572,10 +3085,10 @@ theorem witness_uninhabited_non_vacuity :
     validateTypedBytesForLayoutIdx wState.memory wLayouts 16 3 [] = .ub ∧
     validateTypedBytesForLayoutIdx wState.memory
       { wLayouts with entries := [lay 0 1 .memory (.arbitrary [] []) .empty false] } 16 0 [] = .ub := by
-  refine ⟨rfl, rfl, ?_, ?_, ?_, ?_, ?_⟩
+  refine ⟨rfl, rfl, rfl, ?_, ?_, ?_, ?_, ?_⟩
   · exact evalRawPtrLoadCall_uninhabited_ub true true wState
       (directTarget "core::intrinsics::volatile_load" [.never])
-      wBody.localDecls wLayouts [.copy { local_ := 2, projection := [] }]
+      wBody.localDecls wLayouts [.copy { local_ := 10, projection := [] }]
       (.ptr ⟨100, 0⟩ 8) wState.frame.locals
       { local_ := 5, projection := [] } (.some 1) false .never rfl rfl rfl rfl
   · exact evalRawPtrStoreCall_uninhabited_ub true true wState
@@ -2608,10 +3121,19 @@ theorem witness_multi_variant_non_vacuity :
       [.arbitrary [] [], .arbitrary [] []] [.init 2 none] = .ub ∧
     decodeRawPtrLoadValue wState.memory wBody.localDecls wLayouts
       { kind := .adt "vb::Dense2" [], layoutIdx := 4 } [.init 2 none] = .ub ∧
-    evalRawPtrLoadCall false false wState (directTarget "core::ptr::read_unaligned" [.adt "vb::Dense2" []])
-      wBody.localDecls wLayouts [.copy { local_ := 3, projection := [] }]
-      [.ptr ⟨103, 0⟩ 8] wState.frame.locals { local_ := 5, projection := [] } (.some 1) =
-      MirStepNode.fail .ub ∧
+    evalTerminator wState
+      { kind := .call (fnItemOp "core::ptr::read_unaligned" [.adt "vb::Dense2" []])
+          [.copy { local_ := 3, projection := [] }]
+          { local_ := 9, projection := [] } (.some 1) .continue_,
+        span := "" }
+      (.some wBody) = MirStepNode.fail .ub ∧
+    evalTerminator wState
+      { kind := .call (fnItemOp "core::ptr::read_unaligned" [.adt "vb::Dense2" []])
+          [.constant { ty := { kind := .rawPtr .not (.adt "vb::Dense2" []), layoutIdx := 9 },
+                       val := .scalar (.ptr ⟨103, 1⟩ 8) }]
+          { local_ := 9, projection := [] } (.some 1) .continue_,
+        span := "" }
+      (.some wBody) = MirStepNode.unsupported ∧
     validateMultiVariantTagBytes wState.memory wLayouts lDense2 (.initialized (.int 8 false) ⟨0, 1⟩) 0
       [.arbitrary [] [], .arbitrary [] []] [.init 1 none] = .valid ∧
     decodeFieldlessEnumBytes? wLayouts lDense2 [.init 1 none] = .none ∧
@@ -2623,24 +3145,46 @@ theorem witness_multi_variant_non_vacuity :
     validateMultiVariantValue wLayouts lOptBool (.initialized (.int 8 false) ⟨0, 2⟩)
       [.arbitrary [] [], .arbitrary [⟨0⟩] [0]] (.aggregate 1 [.scalar ⟨1, 1⟩]) = .unsupported := by
   dsimp only
+  have hTagOob : validateMultiVariantTagBytes wState.memory wLayouts
+      (lay 1 1 (.scalar (.initialized (.int 8 false) ⟨0, 1⟩)) (.arbitrary [⟨0⟩] [0])
+        (.multiple (.initialized (.int 8 false) ⟨0, 1⟩) 0 [.arbitrary [] [], .arbitrary [] []])
+        false [])
+      (.initialized (.int 8 false) ⟨0, 1⟩) 0 [.arbitrary [] [], .arbitrary [] []] [.init 2 none] = .ub :=
+    validateMultiVariantTagBytes_invalid_tag_ub wState.memory wLayouts _ (.int 8 false) ⟨0, 1⟩ 0
+      [.arbitrary [] [], .arbitrary [] []] [.init 2 none] [.init 2 none] 0 1 rfl rfl
+  have hValOob : validateTypedBytes wState.memory wBody.localDecls wLayouts defaultCodecFuel
+      { kind := .adt "vb::Dense2" [], layoutIdx := 4 } [.init 2 none] = .ub :=
+    validateMultiVariantTagBytes_to_validateTypedBytes_ub wState.memory wBody.localDecls wLayouts
+      15 "vb::Dense2" [] 4 _ (.initialized (.int 8 false) ⟨0, 1⟩) 0
+      [.arbitrary [] [], .arbitrary [] []] [.init 2 none]
+      rfl rfl rfl rfl rfl rfl rfl hTagOob
   have hDecOob : decodeRawPtrLoadValue wState.memory wBody.localDecls wLayouts
       { kind := .adt "vb::Dense2" [], layoutIdx := 4 } [.init 2 none] = .ub :=
     decodeRawPtrLoadValue_validate_ub wState.memory wBody.localDecls wLayouts
-      { kind := .adt "vb::Dense2" [], layoutIdx := 4 } [.init 2 none] rfl
-  refine ⟨?_, ?_, ?_, hDecOob, ?_, ?_, decodeFieldlessEnumBytes_v08_fail_closed wLayouts _ _,
+      { kind := .adt "vb::Dense2" [], layoutIdx := 4 } [.init 2 none] hValOob
+  have hTermOob : evalTerminator wState
+      { kind := .call (fnItemOp "core::ptr::read_unaligned" [.adt "vb::Dense2" []])
+          [.copy { local_ := 3, projection := [] }]
+          { local_ := 9, projection := [] } (.some 1) .continue_,
+        span := "" }
+      (.some wBody) = MirStepNode.fail .ub := by
+    have hUnl := evalTerminator_unlinked_ptr_access wState "core::ptr::read_unaligned"
+      [.adt "vb::Dense2" []] [.copy { local_ := 3, projection := [] }]
+      { local_ := 9, projection := [] } (.some 1) .continue_ "" (.some wBody)
+      [.ptr ⟨103, 0⟩ 8] wState.frame.locals _ rfl rfl rfl rfl rfl rfl rfl rfl
+    rw [hUnl]
+    exact evalRawPtrLoadCall_decode_ub false false wState
+      (directTarget "core::ptr::read_unaligned" [.adt "vb::Dense2" []])
+      wBody.localDecls wLayouts [.copy { local_ := 3, projection := [] }] ⟨103, 0⟩ 8
+      wState.frame.locals { local_ := 9, projection := [] } (.some 1)
+      (.adt "vb::Dense2" []) 1 1 wState.memory.borrows [.init 2 none]
+      rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl hDecOob
+  refine ⟨?_, ?_, hTagOob, hDecOob, hTermOob, rfl, ?_, decodeFieldlessEnumBytes_v08_fail_closed wLayouts _ _,
           encodeFieldlessEnumValue_v08_fail_closed wLayouts _ 1 .nil, rfl, ?_, ?_⟩
   · exact validateMultiVariantTagBytes_invalid_tag_ub wState.memory wLayouts _ (.int 8 false) ⟨0, 2⟩ 0
       [.arbitrary [] [], .arbitrary [⟨0⟩] [0]] [.init 3 none] [.init 3 none] 0 1 rfl rfl
   · exact validateMultiVariantTagBytes_payload_unsupported wState.memory wLayouts _ (.int 8 false) ⟨0, 2⟩ 0
       [.arbitrary [] [], .arbitrary [⟨0⟩] [0]] [.init 1 none] [.init 1 none] 0 1 rfl rfl rfl
-  · exact validateMultiVariantTagBytes_invalid_tag_ub wState.memory wLayouts _ (.int 8 false) ⟨0, 1⟩ 0
-      [.arbitrary [] [], .arbitrary [] []] [.init 2 none] [.init 2 none] 0 1 rfl rfl
-  · exact evalRawPtrLoadCall_decode_ub false false wState
-      (directTarget "core::ptr::read_unaligned" [.adt "vb::Dense2" []])
-      wBody.localDecls wLayouts [.copy { local_ := 3, projection := [] }] ⟨103, 0⟩ 8
-      wState.frame.locals { local_ := 5, projection := [] } (.some 1)
-      (.adt "vb::Dense2" []) 1 1 wState.memory.borrows [.init 2 none]
-      rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl hDecOob
   · exact validateMultiVariantTagBytes_v08_dense_valid wState.memory wLayouts _ (.int 8 false) ⟨0, 1⟩ 0
       [.arbitrary [] [], .arbitrary [] []] [.init 1 none] [.init 1 none] 0 1 rfl rfl rfl rfl
   · exact validateMultiVariantValue_oob_ub wLayouts _ _ [.arbitrary [] [], .arbitrary [⟨0⟩] [0]] 2 .nil rfl
@@ -2731,15 +3275,82 @@ theorem witness_p0_2_and_p1_non_vacuity :
             { local_ := 0, projection := [] } (.some 2) .continue_,
           span := "" }
         (.some wBody) = MirStepNode.step s2 ∧
-      get? s2.frame.locals 0 = .some (.init (.scalar ⟨0x11223344, 4⟩))) ∧
-    (normalizeRawPtrLoadedValue? wLayouts { kind := .adt "vb::MaybeUninitU32" [], layoutIdx := 6 }
-      [.init 0x42 none, .uninit, .uninit, .uninit] (.aggregate 0 [.unit]) = .some (.aggregate 0 [.unit]) ∧
-     ∃ vRaw, decodeRawPtrLoadValue wState.memory wBody.localDecls wLayouts
-       { kind := .adt "vb::MaybeUninitU32" [], layoutIdx := 6 }
-       [.init 0x42 none, .uninit, .uninit, .uninit] = .ok vRaw ∧
-       encodeRawValueBytes wState.memory wBody.localDecls wLayouts defaultCodecFuel
-         (.some { kind := .adt "vb::MaybeUninitU32" [], layoutIdx := 6 }) vRaw =
-         .some [.init 0x42 none, .uninit, .uninit, .uninit]) := by
+      get? s2.frame.locals 0 = .some (.init (.scalar ⟨0x11223344, 4⟩)) ∧
+      evalTerminator wState
+        { kind := .call (fnItemOp "core::intrinsics::volatile_store" [.uint .u32])
+            [.constant { ty := { kind := .rawPtr .mut (.uint .u32), layoutIdx := 7 }, val := .scalar (.ptr ⟨102, 1⟩ 8) },
+             .constant { ty := { kind := .uint .u32, layoutIdx := 2 }, val := .scalar (.int ⟨0x11223344, 4⟩) }]
+            { local_ := 5, projection := [] } (.some 1) .continue_,
+          span := "" }
+        (.some wBody) = MirStepNode.unsupported ∧
+      evalTerminator wState
+        { kind := .call (fnItemOp "core::intrinsics::volatile_store" [.uint .u32])
+            [.constant { ty := { kind := .rawPtr .mut (.uint .u32), layoutIdx := 7 }, val := .scalar (.ptr ⟨100, 1⟩ 8) },
+             .constant { ty := { kind := .uint .u32, layoutIdx := 2 }, val := .scalar (.int ⟨0x11223344, 4⟩) }]
+            { local_ := 5, projection := [] } (.some 1) .continue_,
+          span := "" }
+        (.some wBody) = MirStepNode.fail .ub) ∧
+    (evalTerminator wState
+        { kind := .call (fnItemOp "core::intrinsics::volatile_load" [.uint .u32])
+            [.constant { ty := { kind := .rawPtr .not (.uint .u32), layoutIdx := 7 }, val := .scalar (.int ⟨0, 8⟩) }]
+            { local_ := 0, projection := [] } (.some 1) .continue_,
+          span := "" }
+        (.some wBody) = MirStepNode.unsupported ∧
+      evalTerminator wState
+        { kind := .call (fnItemOp "core::ptr::read_unaligned" [.uint .u32])
+            [.constant { ty := { kind := .rawPtr .not (.uint .u32), layoutIdx := 7 }, val := .scalar (.int ⟨0, 8⟩) }]
+            { local_ := 0, projection := [] } (.some 1) .continue_,
+          span := "" }
+        (.some wBody) = MirStepNode.fail .ub ∧
+      (∃ sZst,
+        evalTerminator wState
+          { kind := .call (fnItemOp "core::intrinsics::volatile_load" [.tuple []])
+              [.constant { ty := { kind := .rawPtr .not (.tuple []), layoutIdx := 12 }, val := .scalar (.int ⟨0, 8⟩) }]
+              { local_ := 5, projection := [] } (.some 1) .continue_,
+            span := "" }
+          (.some wBody) = MirStepNode.step sZst ∧
+        get? sZst.frame.locals 5 = .some (.init .unit)) ∧
+      evalTerminator wState
+        { kind := .call (fnItemOp "core::ptr::write_unaligned" [.uint .u32])
+            [.constant { ty := { kind := .rawPtr .mut (.uint .u32), layoutIdx := 7 }, val := .scalar (.int ⟨0, 8⟩) },
+             .constant { ty := { kind := .uint .u32, layoutIdx := 2 }, val := .scalar (.int ⟨1, 4⟩) }]
+            { local_ := 5, projection := [] } (.some 1) .continue_,
+          span := "" }
+        (.some wBody) = MirStepNode.fail .ub ∧
+      evalTerminator wState
+        { kind := .call (fnItemOp "core::intrinsics::volatile_store" [.uint .u32])
+            [.constant { ty := { kind := .rawPtr .mut (.uint .u32), layoutIdx := 7 }, val := .scalar (.int ⟨0, 8⟩) },
+             .constant { ty := { kind := .uint .u32, layoutIdx := 2 }, val := .scalar (.int ⟨1, 4⟩) }]
+            { local_ := 5, projection := [] } (.some 1) .continue_,
+          span := "" }
+        (.some wBody) = MirStepNode.unsupported ∧
+      (∃ sZstS,
+        evalTerminator wState
+          { kind := .call (fnItemOp "core::intrinsics::volatile_store" [.tuple []])
+              [.constant { ty := { kind := .rawPtr .mut (.tuple []), layoutIdx := 12 }, val := .scalar (.int ⟨0, 8⟩) },
+               .constant { ty := { kind := .tuple [], layoutIdx := 0 }, val := .zeroSized }]
+              { local_ := 5, projection := [] } (.some 1) .continue_,
+            span := "" }
+          (.some wBody) = MirStepNode.step sZstS)) ∧
+    (∃ s1 s2,
+      evalTerminator wState
+        { kind := .call (fnItemOp "core::intrinsics::volatile_load" [.adt "vb::MaybeUninitU32" []])
+            [.copy { local_ := 4, projection := [] }]
+            { local_ := 11, projection := [] } (.some 1) .continue_,
+          span := "" }
+        (.some wBody) = MirStepNode.step s1 ∧
+      evalTerminator s1
+        { kind := .call (fnItemOp "core::intrinsics::volatile_store" [.adt "vb::MaybeUninitU32" []])
+            [.constant { ty := { kind := .rawPtr .mut (.adt "vb::MaybeUninitU32" []), layoutIdx := 10 },
+                         val := .scalar (.ptr ⟨105, 0⟩ 8) },
+             .copy { local_ := 11, projection := [] }]
+            { local_ := 5, projection := [] } (.some 2) .continue_,
+          span := "" }
+        (.some wBody) = MirStepNode.step s2 ∧
+      (lookupGlobalAlloc s2.memory.globals 105).map (·.bytes) =
+        .some [some 0x42, none, none, none] ∧
+      normalizeRawPtrLoadedValue? wLayouts { kind := .adt "vb::MaybeUninitU32" [], layoutIdx := 6 }
+        [.init 0x42 none, .uninit, .uninit, .uninit] (.aggregate 0 [.unit]) = .some (.aggregate 0 [.unit])) := by
   refine ⟨rfl,
           writeRawPtrEndpointBytes_immutable_global_ub wState wState.frame.locals wBody.localDecls wLayouts
             ⟨101, 0⟩ [.init 7 none, .init 0 none, .init 0 none, .init 0 none] _
@@ -2763,11 +3374,123 @@ theorem witness_p0_2_and_p1_non_vacuity :
           rawPtrIntAddrAccessStep_nonvolatile_unexposed_ub wState.memory 8 (.scalar ⟨0x1000, 8⟩) 0x1000 rfl rfl,
           rawPtrIntAddrAccessStep_nonvolatile_exposed_unsupported
             { wState.memory with exposedAllocIds := [100] } 8 (.scalar ⟨0x1000, 8⟩) 0x1000 100 [] rfl rfl,
-          ?hMmioVol, ?hMmioNv, ?hVolSet, ?hUnalVol, ?hMaybe⟩
+          ?hMmioVol, ?hMmioNv, ?hVolSet, ?hUnalVol, ?hNullLifts, ?hMaybe⟩
+  case hNullLifts =>
+    have hNullVolLoad : evalTerminator wState
+        { kind := .call (fnItemOp "core::intrinsics::volatile_load" [.uint .u32])
+            [.constant { ty := { kind := .rawPtr .not (.uint .u32), layoutIdx := 7 }, val := .scalar (.int ⟨0, 8⟩) }]
+            { local_ := 0, projection := [] } (.some 1) .continue_,
+          span := "" } (.some wBody) = MirStepNode.unsupported := by
+      have hD := evalTerminator_direct_volatile_intrinsic wState "core::intrinsics::volatile_load" [.uint .u32]
+        [.constant { ty := { kind := .rawPtr .not (.uint .u32), layoutIdx := 7 }, val := .scalar (.int ⟨0, 8⟩) }]
+        { local_ := 0, projection := [] } (.some 1) .continue_ "" (.some wBody)
+        [.scalar ⟨0, 8⟩] wState.frame.locals .volatileLoad _
+        rfl rfl rfl rfl rfl rfl rfl (fun h => by cases h) (fun h => by cases h) (fun h => by cases h) rfl
+      rw [hD]
+      exact (evalRawPtrLoadCall_null_three_regime true true wState
+        (directTarget "core::intrinsics::volatile_load" [.uint .u32]) wBody.localDecls wLayouts
+        [.constant { ty := { kind := .rawPtr .not (.uint .u32), layoutIdx := 7 }, val := .scalar (.int ⟨0, 8⟩) }]
+        (.scalar ⟨0, 8⟩) wState.frame.locals { local_ := 0, projection := [] } (.some 1)
+        (.uint .u32) 4 4 rfl rfl rfl rfl rfl rfl).2.1 rfl rfl
+    have hNullNvLoad : evalTerminator wState
+        { kind := .call (fnItemOp "core::ptr::read_unaligned" [.uint .u32])
+            [.constant { ty := { kind := .rawPtr .not (.uint .u32), layoutIdx := 7 }, val := .scalar (.int ⟨0, 8⟩) }]
+            { local_ := 0, projection := [] } (.some 1) .continue_,
+          span := "" } (.some wBody) = MirStepNode.fail .ub := by
+      have hU := evalTerminator_unlinked_ptr_access wState "core::ptr::read_unaligned" [.uint .u32]
+        [.constant { ty := { kind := .rawPtr .not (.uint .u32), layoutIdx := 7 }, val := .scalar (.int ⟨0, 8⟩) }]
+        { local_ := 0, projection := [] } (.some 1) .continue_ "" (.some wBody)
+        [.scalar ⟨0, 8⟩] wState.frame.locals _ rfl rfl rfl rfl rfl rfl rfl rfl
+      rw [hU]
+      exact (evalRawPtrLoadCall_null_three_regime false false wState
+        (directTarget "core::ptr::read_unaligned" [.uint .u32]) wBody.localDecls wLayouts
+        [.constant { ty := { kind := .rawPtr .not (.uint .u32), layoutIdx := 7 }, val := .scalar (.int ⟨0, 8⟩) }]
+        (.scalar ⟨0, 8⟩) wState.frame.locals { local_ := 0, projection := [] } (.some 1)
+        (.uint .u32) 4 4 rfl rfl rfl rfl rfl rfl).1 rfl
+    have hNullZstLoad : ∃ sZst,
+        evalTerminator wState
+          { kind := .call (fnItemOp "core::intrinsics::volatile_load" [.tuple []])
+              [.constant { ty := { kind := .rawPtr .not (.tuple []), layoutIdx := 12 }, val := .scalar (.int ⟨0, 8⟩) }]
+              { local_ := 5, projection := [] } (.some 1) .continue_,
+            span := "" } (.some wBody) = MirStepNode.step sZst ∧
+        get? sZst.frame.locals 5 = .some (.init .unit) := by
+      have hD := evalTerminator_direct_volatile_intrinsic wState "core::intrinsics::volatile_load" [.tuple []]
+        [.constant { ty := { kind := .rawPtr .not (.tuple []), layoutIdx := 12 }, val := .scalar (.int ⟨0, 8⟩) }]
+        { local_ := 5, projection := [] } (.some 1) .continue_ "" (.some wBody)
+        [.scalar ⟨0, 8⟩] wState.frame.locals .volatileLoad _
+        rfl rfl rfl rfl rfl rfl rfl (fun h => by cases h) (fun h => by cases h) (fun h => by cases h) rfl
+      have hL := (evalRawPtrLoadCall_null_three_regime true true wState
+        (directTarget "core::intrinsics::volatile_load" [.tuple []]) wBody.localDecls wLayouts
+        [.constant { ty := { kind := .rawPtr .not (.tuple []), layoutIdx := 12 }, val := .scalar (.int ⟨0, 8⟩) }]
+        (.scalar ⟨0, 8⟩) wState.frame.locals { local_ := 5, projection := [] } (.some 1)
+        (.tuple []) 0 1 rfl rfl rfl rfl rfl rfl).2.2 rfl rfl .unit rfl rfl
+      have hStep := hD.trans hL
+      rw [hStep]
+      exact ⟨_, rfl, rfl⟩
+    have hNullNvStore : evalTerminator wState
+        { kind := .call (fnItemOp "core::ptr::write_unaligned" [.uint .u32])
+            [.constant { ty := { kind := .rawPtr .mut (.uint .u32), layoutIdx := 7 }, val := .scalar (.int ⟨0, 8⟩) },
+             .constant { ty := { kind := .uint .u32, layoutIdx := 2 }, val := .scalar (.int ⟨1, 4⟩) }]
+            { local_ := 5, projection := [] } (.some 1) .continue_,
+          span := "" } (.some wBody) = MirStepNode.fail .ub := by
+      have hU := evalTerminator_unlinked_ptr_access wState "core::ptr::write_unaligned" [.uint .u32]
+        [.constant { ty := { kind := .rawPtr .mut (.uint .u32), layoutIdx := 7 }, val := .scalar (.int ⟨0, 8⟩) },
+         .constant { ty := { kind := .uint .u32, layoutIdx := 2 }, val := .scalar (.int ⟨1, 4⟩) }]
+        { local_ := 5, projection := [] } (.some 1) .continue_ "" (.some wBody)
+        [.scalar ⟨0, 8⟩, .scalar ⟨1, 4⟩] wState.frame.locals _ rfl rfl rfl rfl rfl rfl rfl rfl
+      rw [hU]
+      exact (evalRawPtrStoreCall_null_three_regime false false wState
+        (directTarget "core::ptr::write_unaligned" [.uint .u32]) wBody.localDecls wLayouts
+        [.constant { ty := { kind := .rawPtr .mut (.uint .u32), layoutIdx := 7 }, val := .scalar (.int ⟨0, 8⟩) },
+         .constant { ty := { kind := .uint .u32, layoutIdx := 2 }, val := .scalar (.int ⟨1, 4⟩) }]
+        (.scalar ⟨0, 8⟩) (.scalar ⟨1, 4⟩) wState.frame.locals { local_ := 5, projection := [] } (.some 1)
+        (.uint .u32) 4 4 [.init 1 none, .init 0 none, .init 0 none, .init 0 none]
+        rfl rfl rfl rfl rfl rfl rfl).1 rfl
+    have hNullVolStore : evalTerminator wState
+        { kind := .call (fnItemOp "core::intrinsics::volatile_store" [.uint .u32])
+            [.constant { ty := { kind := .rawPtr .mut (.uint .u32), layoutIdx := 7 }, val := .scalar (.int ⟨0, 8⟩) },
+             .constant { ty := { kind := .uint .u32, layoutIdx := 2 }, val := .scalar (.int ⟨1, 4⟩) }]
+            { local_ := 5, projection := [] } (.some 1) .continue_,
+          span := "" } (.some wBody) = MirStepNode.unsupported := by
+      have hD := evalTerminator_direct_volatile_intrinsic wState "core::intrinsics::volatile_store" [.uint .u32]
+        [.constant { ty := { kind := .rawPtr .mut (.uint .u32), layoutIdx := 7 }, val := .scalar (.int ⟨0, 8⟩) },
+         .constant { ty := { kind := .uint .u32, layoutIdx := 2 }, val := .scalar (.int ⟨1, 4⟩) }]
+        { local_ := 5, projection := [] } (.some 1) .continue_ "" (.some wBody)
+        [.scalar ⟨0, 8⟩, .scalar ⟨1, 4⟩] wState.frame.locals .volatileStore _
+        rfl rfl rfl rfl rfl rfl rfl (fun h => by cases h) (fun h => by cases h) (fun h => by cases h) rfl
+      rw [hD]
+      exact (evalRawPtrStoreCall_null_three_regime true true wState
+        (directTarget "core::intrinsics::volatile_store" [.uint .u32]) wBody.localDecls wLayouts
+        [.constant { ty := { kind := .rawPtr .mut (.uint .u32), layoutIdx := 7 }, val := .scalar (.int ⟨0, 8⟩) },
+         .constant { ty := { kind := .uint .u32, layoutIdx := 2 }, val := .scalar (.int ⟨1, 4⟩) }]
+        (.scalar ⟨0, 8⟩) (.scalar ⟨1, 4⟩) wState.frame.locals { local_ := 5, projection := [] } (.some 1)
+        (.uint .u32) 4 4 [.init 1 none, .init 0 none, .init 0 none, .init 0 none]
+        rfl rfl rfl rfl rfl rfl rfl).2.1 rfl rfl
+    have hNullZstStore : ∃ sZstS,
+        evalTerminator wState
+          { kind := .call (fnItemOp "core::intrinsics::volatile_store" [.tuple []])
+              [.constant { ty := { kind := .rawPtr .mut (.tuple []), layoutIdx := 12 }, val := .scalar (.int ⟨0, 8⟩) },
+               .constant { ty := { kind := .tuple [], layoutIdx := 0 }, val := .zeroSized }]
+              { local_ := 5, projection := [] } (.some 1) .continue_,
+            span := "" } (.some wBody) = MirStepNode.step sZstS := by
+      have hD := evalTerminator_direct_volatile_intrinsic wState "core::intrinsics::volatile_store" [.tuple []]
+        [.constant { ty := { kind := .rawPtr .mut (.tuple []), layoutIdx := 12 }, val := .scalar (.int ⟨0, 8⟩) },
+         .constant { ty := { kind := .tuple [], layoutIdx := 0 }, val := .zeroSized }]
+        { local_ := 5, projection := [] } (.some 1) .continue_ "" (.some wBody)
+        [.scalar ⟨0, 8⟩, .unit] wState.frame.locals .volatileStore _
+        rfl rfl rfl rfl rfl rfl rfl (fun h => by cases h) (fun h => by cases h) (fun h => by cases h) rfl
+      have hS := (evalRawPtrStoreCall_null_three_regime true true wState
+        (directTarget "core::intrinsics::volatile_store" [.tuple []]) wBody.localDecls wLayouts
+        [.constant { ty := { kind := .rawPtr .mut (.tuple []), layoutIdx := 12 }, val := .scalar (.int ⟨0, 8⟩) },
+         .constant { ty := { kind := .tuple [], layoutIdx := 0 }, val := .zeroSized }]
+        (.scalar ⟨0, 8⟩) .unit wState.frame.locals { local_ := 5, projection := [] } (.some 1)
+        (.tuple []) 0 1 [] rfl rfl rfl rfl rfl rfl rfl).2.2 rfl rfl rfl
+      have hStep := hD.trans hS
+      rw [hStep]
+      exact ⟨_, rfl⟩
+    exact ⟨hNullVolLoad, hNullNvLoad, hNullZstLoad, hNullNvStore, hNullVolStore, hNullZstStore⟩
   case hMaybe =>
-    refine ⟨normalizeRawPtrLoadedValue_v08_id _ _ _ _, ?vRaw, ?hDecRaw, ?hEncRaw⟩
-    case hDecRaw => rfl
-    case hEncRaw => rfl
+    exact ⟨_, _, rfl, rfl, rfl, normalizeRawPtrLoadedValue_v08_id _ _ _ _⟩
   · exact writeRawPtrIntrinsicReturn_global_deref_imm_nonzero_ub wState wBody.localDecls wLayouts
       wState.frame.locals 7 [] 1 (.scalar ⟨1, 4⟩) (.ptr ⟨101, 0⟩ 8) ⟨101, 0⟩
       (wImmGlobal 101 [some 1, some 0, some 0, some 0] 4)
@@ -2832,7 +3555,7 @@ theorem witness_p0_2_and_p1_non_vacuity :
   case hVolSet =>
     exact ⟨_, rfl, rfl⟩
   case hUnalVol =>
-    exact ⟨_, _, rfl, rfl, rfl⟩
+    exact ⟨_, _, rfl, rfl, rfl, rfl, rfl⟩
 
 theorem witness_volatile_copy_memory_overlap_and_arg_order :
     ∃ s1,
@@ -3017,109 +3740,335 @@ def stepClass08 : Trusted.Rustc.V2026_08_01.MirSemantics.MirStepNode → StepCla
   | .vis (.inl (.fail .unsupported)) _ => .unsupported
   | _ => .other
 
-/-- `V06` and `V08` agree in `evalTerminator` outcome class across the shared volatile & raw-ptr
-operations (`volatile_store`, `volatile_load`, `unaligned_volatile_store`, `unaligned_volatile_load`,
-`read_unaligned`, `write_unaligned`, `volatile_copy_memory`, `volatile_set_memory`, immutable static
-write `.ub`, two-regime MMIO `.unsupported` vs non-volatile `.ub`, diverging call `.ub`, and
-uninhabited `Empty` load/store `.ub`). -/
+/-- `V06` and `V08` agree in `evalTerminator` outcome class AND post-state values/bytes across ALL
+15 shared volatile & raw-ptr fixtures:
+1. `volatile_load::<u32>(G100)` (`.step`, loaded `0`),
+2. `volatile_store::<u32>(G100, 0x42)` -> `volatile_load` (`.step`, loaded `0x42`),
+3. `unaligned_volatile_store::<u32>(G102+1, 0x11223344)` -> `unaligned_volatile_load` (`.step`, loaded `0x11223344`),
+4. `read_unaligned::<u32>(G100)` (`.step`, loaded `0`),
+5. `write_unaligned::<u32>(G100, 0x99)` -> `read_unaligned` (`.step`, loaded `0x99`),
+6. `volatile_copy_memory::<u8>(G102+2, G102+0, 4)` (`.step`, G102 bytes `[1,2,1,2,3,4,7,8]`),
+7. `volatile_copy_nonoverlapping_memory::<u8>(G102+2, G102+0, 4)` (`.ub` overlap),
+8. `volatile_copy_nonoverlapping_memory::<u8>(G102+4, G102+0, 4)` (`.step` disjoint, G102 bytes `[1,2,3,4,1,2,3,4]`),
+9. `volatile_set_memory::<u8>(G100, 0xAB, 4)` (`.step`, G100 bytes `[0xAB,0xAB,0xAB,0xAB]`),
+10. Immutable `static` write `volatile_store::<u32>(G101, 7)` (`.ub`),
+11. Diverging call `volatile_load::<u32>(G100)` with `target = .none` (`.ub`),
+12. Two-regime MMIO volatile `volatile_load::<u32>(0x1000)` (`.unsupported`) vs non-volatile `read_unaligned` (`.ub`),
+13. Uninhabited `Empty` load & store and `!` load (`.ub`),
+14. Null 3-regime: `volatile_load::<u32>(0)` (`.unsupported`), `read_unaligned::<u32>(0)` (`.ub`), `volatile_load::<()>(0)` (`.step`),
+15. Partial-init `MaybeUninit<u32>` `G104` -> `G105` roundtrip preserving `[some 0x42, none, none, none]`. -/
 theorem evalTerminator_outcome_class_lockstep_parity :
-    stepClass08 (Trusted.Rustc.V2026_08_01.MirSemantics.evalTerminator V08.wState
+    -- 1. volatile_load (outcome class + value)
+    (stepClass08 (Trusted.Rustc.V2026_08_01.MirSemantics.evalTerminator V08.wState
       { kind := .call (V08.fnItemOp "core::intrinsics::volatile_load" [.uint .u32])
           [.copy { local_ := 1, projection := [] }] { local_ := 0, projection := [] } (.some 1) .continue_,
         span := "" } (.some V08.wBody)) =
-    stepClass06 (Trusted.Rustc.V2026_06_01.MirSemantics.evalTerminator V06.wState
+     stepClass06 (Trusted.Rustc.V2026_06_01.MirSemantics.evalTerminator V06.wState
       { kind := .call (V06.fnItemOp "core::intrinsics::volatile_load" [.uint .u32])
           [.copy { local_ := 1, projection := [] }] { local_ := 0, projection := [] } (.some 1) .continue_,
-        span := "" } (.some V06.wBody)) ∧
-    stepClass08 (Trusted.Rustc.V2026_08_01.MirSemantics.evalTerminator V08.wState
+        span := "" } (.some V06.wBody))) ∧
+    -- 2. volatile_store -> volatile_load (outcome class + loaded value 0x42)
+    (∃ s8a s8b s6a s6b,
+      Trusted.Rustc.V2026_08_01.MirSemantics.evalTerminator V08.wState
+        { kind := .call (V08.fnItemOp "core::intrinsics::volatile_store" [.uint .u32])
+            [.copy { local_ := 1, projection := [] },
+             .constant { ty := { kind := .uint .u32, layoutIdx := 2 }, val := .scalar (.int ⟨0x42, 4⟩) }]
+            { local_ := 5, projection := [] } (.some 1) .continue_,
+          span := "" } (.some V08.wBody) = Trusted.Rustc.V2026_08_01.MirSemantics.MirStepNode.step s8a ∧
+      Trusted.Rustc.V2026_08_01.MirSemantics.evalTerminator s8a
+        { kind := .call (V08.fnItemOp "core::intrinsics::volatile_load" [.uint .u32])
+            [.copy { local_ := 1, projection := [] }] { local_ := 0, projection := [] } (.some 2) .continue_,
+          span := "" } (.some V08.wBody) = Trusted.Rustc.V2026_08_01.MirSemantics.MirStepNode.step s8b ∧
+      Trusted.Rustc.V2026_06_01.MirSemantics.evalTerminator V06.wState
+        { kind := .call (V06.fnItemOp "core::intrinsics::volatile_store" [.uint .u32])
+            [.copy { local_ := 1, projection := [] },
+             .constant { ty := { kind := .uint .u32, layoutIdx := 2 }, val := .scalar (.int ⟨0x42, 4⟩) }]
+            { local_ := 5, projection := [] } (.some 1) .continue_,
+          span := "" } (.some V06.wBody) = Trusted.Rustc.V2026_06_01.MirSemantics.MirStepNode.step s6a ∧
+      Trusted.Rustc.V2026_06_01.MirSemantics.evalTerminator s6a
+        { kind := .call (V06.fnItemOp "core::intrinsics::volatile_load" [.uint .u32])
+            [.copy { local_ := 1, projection := [] }] { local_ := 0, projection := [] } (.some 2) .continue_,
+          span := "" } (.some V06.wBody) = Trusted.Rustc.V2026_06_01.MirSemantics.MirStepNode.step s6b ∧
+      Trusted.Sequence.get? s8b.frame.locals 0 = .some (.init (.scalar ⟨0x42, 4⟩)) ∧
+      Trusted.Sequence.get? s6b.frame.locals 0 = .some (.init (.scalar ⟨0x42, 4⟩))) ∧
+    -- 3. unaligned_volatile_store -> unaligned_volatile_load at odd offset 1
+    (∃ s8a s8b s6a s6b,
+      Trusted.Rustc.V2026_08_01.MirSemantics.evalTerminator V08.wState
+        { kind := .call (V08.fnItemOp "core::intrinsics::unaligned_volatile_store" [.uint .u32])
+            [.constant { ty := { kind := .rawPtr .mut (.uint .u32), layoutIdx := 7 }, val := .scalar (.ptr ⟨102, 1⟩ 8) },
+             .constant { ty := { kind := .uint .u32, layoutIdx := 2 }, val := .scalar (.int ⟨0x11223344, 4⟩) }]
+            { local_ := 5, projection := [] } (.some 1) .continue_,
+          span := "" } (.some V08.wBody) = Trusted.Rustc.V2026_08_01.MirSemantics.MirStepNode.step s8a ∧
+      Trusted.Rustc.V2026_08_01.MirSemantics.evalTerminator s8a
+        { kind := .call (V08.fnItemOp "core::intrinsics::unaligned_volatile_load" [.uint .u32])
+            [.constant { ty := { kind := .rawPtr .not (.uint .u32), layoutIdx := 7 }, val := .scalar (.ptr ⟨102, 1⟩ 8) }]
+            { local_ := 0, projection := [] } (.some 2) .continue_,
+          span := "" } (.some V08.wBody) = Trusted.Rustc.V2026_08_01.MirSemantics.MirStepNode.step s8b ∧
+      Trusted.Rustc.V2026_06_01.MirSemantics.evalTerminator V06.wState
+        { kind := .call (V06.fnItemOp "core::intrinsics::unaligned_volatile_store" [.uint .u32])
+            [.constant { ty := { kind := .rawPtr .mut (.uint .u32), layoutIdx := 7 }, val := .scalar (.ptr ⟨102, 1⟩ 8) },
+             .constant { ty := { kind := .uint .u32, layoutIdx := 2 }, val := .scalar (.int ⟨0x11223344, 4⟩) }]
+            { local_ := 5, projection := [] } (.some 1) .continue_,
+          span := "" } (.some V06.wBody) = Trusted.Rustc.V2026_06_01.MirSemantics.MirStepNode.step s6a ∧
+      Trusted.Rustc.V2026_06_01.MirSemantics.evalTerminator s6a
+        { kind := .call (V06.fnItemOp "core::intrinsics::unaligned_volatile_load" [.uint .u32])
+            [.constant { ty := { kind := .rawPtr .not (.uint .u32), layoutIdx := 7 }, val := .scalar (.ptr ⟨102, 1⟩ 8) }]
+            { local_ := 0, projection := [] } (.some 2) .continue_,
+          span := "" } (.some V06.wBody) = Trusted.Rustc.V2026_06_01.MirSemantics.MirStepNode.step s6b ∧
+      Trusted.Sequence.get? s8b.frame.locals 0 = .some (.init (.scalar ⟨0x11223344, 4⟩)) ∧
+      Trusted.Sequence.get? s6b.frame.locals 0 = .some (.init (.scalar ⟨0x11223344, 4⟩))) ∧
+    -- 4 & 5. read_unaligned and write_unaligned -> read_unaligned (value 0x99)
+    (∃ s8a s8b s6a s6b,
+      Trusted.Rustc.V2026_08_01.MirSemantics.evalTerminator V08.wState
+        { kind := .call (V08.fnItemOp "core::ptr::write_unaligned" [.uint .u32])
+            [.copy { local_ := 1, projection := [] },
+             .constant { ty := { kind := .uint .u32, layoutIdx := 2 }, val := .scalar (.int ⟨0x99, 4⟩) }]
+            { local_ := 5, projection := [] } (.some 1) .continue_,
+          span := "" } (.some V08.wBody) = Trusted.Rustc.V2026_08_01.MirSemantics.MirStepNode.step s8a ∧
+      Trusted.Rustc.V2026_08_01.MirSemantics.evalTerminator s8a
+        { kind := .call (V08.fnItemOp "core::ptr::read_unaligned" [.uint .u32])
+            [.copy { local_ := 1, projection := [] }] { local_ := 0, projection := [] } (.some 2) .continue_,
+          span := "" } (.some V08.wBody) = Trusted.Rustc.V2026_08_01.MirSemantics.MirStepNode.step s8b ∧
+      Trusted.Rustc.V2026_06_01.MirSemantics.evalTerminator V06.wState
+        { kind := .call (V06.fnItemOp "core::ptr::write_unaligned" [.uint .u32])
+            [.copy { local_ := 1, projection := [] },
+             .constant { ty := { kind := .uint .u32, layoutIdx := 2 }, val := .scalar (.int ⟨0x99, 4⟩) }]
+            { local_ := 5, projection := [] } (.some 1) .continue_,
+          span := "" } (.some V06.wBody) = Trusted.Rustc.V2026_06_01.MirSemantics.MirStepNode.step s6a ∧
+      Trusted.Rustc.V2026_06_01.MirSemantics.evalTerminator s6a
+        { kind := .call (V06.fnItemOp "core::ptr::read_unaligned" [.uint .u32])
+            [.copy { local_ := 1, projection := [] }] { local_ := 0, projection := [] } (.some 2) .continue_,
+          span := "" } (.some V06.wBody) = Trusted.Rustc.V2026_06_01.MirSemantics.MirStepNode.step s6b ∧
+      Trusted.Sequence.get? s8b.frame.locals 0 = .some (.init (.scalar ⟨0x99, 4⟩)) ∧
+      Trusted.Sequence.get? s6b.frame.locals 0 = .some (.init (.scalar ⟨0x99, 4⟩))) ∧
+    -- 6. volatile_copy_memory overlap memmove + exact G102 bytes
+    (∃ s8 s6,
+      Trusted.Rustc.V2026_08_01.MirSemantics.evalTerminator V08.wState
+        { kind := .call (V08.fnItemOp "core::intrinsics::volatile_copy_memory" [.uint .u8])
+            [.constant { ty := { kind := .rawPtr .mut (.uint .u8), layoutIdx := 14 }, val := .scalar (.ptr ⟨102, 2⟩ 8) },
+             .constant { ty := { kind := .rawPtr .not (.uint .u8), layoutIdx := 14 }, val := .scalar (.ptr ⟨102, 0⟩ 8) },
+             .constant { ty := { kind := .uint .usize, layoutIdx := 13 }, val := .scalar (.int ⟨4, 8⟩) }]
+            { local_ := 5, projection := [] } (.some 1) .continue_,
+          span := "" } (.some V08.wBody) = Trusted.Rustc.V2026_08_01.MirSemantics.MirStepNode.step s8 ∧
+      Trusted.Rustc.V2026_06_01.MirSemantics.evalTerminator V06.wState
+        { kind := .call (V06.fnItemOp "core::intrinsics::volatile_copy_memory" [.uint .u8])
+            [.constant { ty := { kind := .rawPtr .mut (.uint .u8), layoutIdx := 14 }, val := .scalar (.ptr ⟨102, 2⟩ 8) },
+             .constant { ty := { kind := .rawPtr .not (.uint .u8), layoutIdx := 14 }, val := .scalar (.ptr ⟨102, 0⟩ 8) },
+             .constant { ty := { kind := .uint .usize, layoutIdx := 13 }, val := .scalar (.int ⟨4, 8⟩) }]
+            { local_ := 5, projection := [] } (.some 1) .continue_,
+          span := "" } (.some V06.wBody) = Trusted.Rustc.V2026_06_01.MirSemantics.MirStepNode.step s6 ∧
+      (Trusted.Rustc.V2026_08_01.MirSemantics.lookupGlobalAlloc s8.memory.globals 102).map (·.bytes) =
+        .some [some 1, some 2, some 1, some 2, some 3, some 4, some 7, some 8] ∧
+      (Trusted.Rustc.V2026_06_01.MirSemantics.lookupGlobalAlloc s6.memory.globals 102).map (·.bytes) =
+        .some [some 1, some 2, some 1, some 2, some 3, some 4, some 7, some 8]) ∧
+    -- 7. volatile_copy_nonoverlapping_memory overlap (.ub)
+    (stepClass08 (Trusted.Rustc.V2026_08_01.MirSemantics.evalTerminator V08.wState
+      { kind := .call (V08.fnItemOp "core::intrinsics::volatile_copy_nonoverlapping_memory" [.uint .u8])
+          [.constant { ty := { kind := .rawPtr .mut (.uint .u8), layoutIdx := 14 }, val := .scalar (.ptr ⟨102, 2⟩ 8) },
+           .constant { ty := { kind := .rawPtr .not (.uint .u8), layoutIdx := 14 }, val := .scalar (.ptr ⟨102, 0⟩ 8) },
+           .constant { ty := { kind := .uint .usize, layoutIdx := 13 }, val := .scalar (.int ⟨4, 8⟩) }]
+          { local_ := 5, projection := [] } (.some 1) .continue_,
+        span := "" } (.some V08.wBody)) = .ub ∧
+     stepClass06 (Trusted.Rustc.V2026_06_01.MirSemantics.evalTerminator V06.wState
+      { kind := .call (V06.fnItemOp "core::intrinsics::volatile_copy_nonoverlapping_memory" [.uint .u8])
+          [.constant { ty := { kind := .rawPtr .mut (.uint .u8), layoutIdx := 14 }, val := .scalar (.ptr ⟨102, 2⟩ 8) },
+           .constant { ty := { kind := .rawPtr .not (.uint .u8), layoutIdx := 14 }, val := .scalar (.ptr ⟨102, 0⟩ 8) },
+           .constant { ty := { kind := .uint .usize, layoutIdx := 13 }, val := .scalar (.int ⟨4, 8⟩) }]
+          { local_ := 5, projection := [] } (.some 1) .continue_,
+        span := "" } (.some V06.wBody)) = .ub) ∧
+    -- 8. volatile_copy_nonoverlapping_memory disjoint (.step + exact G102 bytes)
+    (∃ s8 s6,
+      Trusted.Rustc.V2026_08_01.MirSemantics.evalTerminator V08.wState
+        { kind := .call (V08.fnItemOp "core::intrinsics::volatile_copy_nonoverlapping_memory" [.uint .u8])
+            [.constant { ty := { kind := .rawPtr .mut (.uint .u8), layoutIdx := 14 }, val := .scalar (.ptr ⟨102, 4⟩ 8) },
+             .constant { ty := { kind := .rawPtr .not (.uint .u8), layoutIdx := 14 }, val := .scalar (.ptr ⟨102, 0⟩ 8) },
+             .constant { ty := { kind := .uint .usize, layoutIdx := 13 }, val := .scalar (.int ⟨4, 8⟩) }]
+            { local_ := 5, projection := [] } (.some 1) .continue_,
+          span := "" } (.some V08.wBody) = Trusted.Rustc.V2026_08_01.MirSemantics.MirStepNode.step s8 ∧
+      Trusted.Rustc.V2026_06_01.MirSemantics.evalTerminator V06.wState
+        { kind := .call (V06.fnItemOp "core::intrinsics::volatile_copy_nonoverlapping_memory" [.uint .u8])
+            [.constant { ty := { kind := .rawPtr .mut (.uint .u8), layoutIdx := 14 }, val := .scalar (.ptr ⟨102, 4⟩ 8) },
+             .constant { ty := { kind := .rawPtr .not (.uint .u8), layoutIdx := 14 }, val := .scalar (.ptr ⟨102, 0⟩ 8) },
+             .constant { ty := { kind := .uint .usize, layoutIdx := 13 }, val := .scalar (.int ⟨4, 8⟩) }]
+            { local_ := 5, projection := [] } (.some 1) .continue_,
+          span := "" } (.some V06.wBody) = Trusted.Rustc.V2026_06_01.MirSemantics.MirStepNode.step s6 ∧
+      (Trusted.Rustc.V2026_08_01.MirSemantics.lookupGlobalAlloc s8.memory.globals 102).map (·.bytes) =
+        .some [some 1, some 2, some 3, some 4, some 1, some 2, some 3, some 4] ∧
+      (Trusted.Rustc.V2026_06_01.MirSemantics.lookupGlobalAlloc s6.memory.globals 102).map (·.bytes) =
+        .some [some 1, some 2, some 3, some 4, some 1, some 2, some 3, some 4]) ∧
+    -- 9. volatile_set_memory fill + exact G100 bytes
+    (∃ s8 s6,
+      Trusted.Rustc.V2026_08_01.MirSemantics.evalTerminator V08.wState
+        { kind := .call (V08.fnItemOp "core::intrinsics::volatile_set_memory" [.uint .u8])
+            [.constant { ty := { kind := .rawPtr .mut (.uint .u8), layoutIdx := 14 }, val := .scalar (.ptr ⟨100, 0⟩ 8) },
+             .constant { ty := { kind := .uint .u8, layoutIdx := 1 }, val := .scalar (.int ⟨0xAB, 1⟩) },
+             .constant { ty := { kind := .uint .usize, layoutIdx := 13 }, val := .scalar (.int ⟨4, 8⟩) }]
+            { local_ := 5, projection := [] } (.some 1) .continue_,
+          span := "" } (.some V08.wBody) = Trusted.Rustc.V2026_08_01.MirSemantics.MirStepNode.step s8 ∧
+      Trusted.Rustc.V2026_06_01.MirSemantics.evalTerminator V06.wState
+        { kind := .call (V06.fnItemOp "core::intrinsics::volatile_set_memory" [.uint .u8])
+            [.constant { ty := { kind := .rawPtr .mut (.uint .u8), layoutIdx := 14 }, val := .scalar (.ptr ⟨100, 0⟩ 8) },
+             .constant { ty := { kind := .uint .u8, layoutIdx := 1 }, val := .scalar (.int ⟨0xAB, 1⟩) },
+             .constant { ty := { kind := .uint .usize, layoutIdx := 13 }, val := .scalar (.int ⟨4, 8⟩) }]
+            { local_ := 5, projection := [] } (.some 1) .continue_,
+          span := "" } (.some V06.wBody) = Trusted.Rustc.V2026_06_01.MirSemantics.MirStepNode.step s6 ∧
+      (Trusted.Rustc.V2026_08_01.MirSemantics.lookupGlobalAlloc s8.memory.globals 100).map (·.bytes) =
+        .some [some 0xAB, some 0xAB, some 0xAB, some 0xAB] ∧
+      (Trusted.Rustc.V2026_06_01.MirSemantics.lookupGlobalAlloc s6.memory.globals 100).map (·.bytes) =
+        .some [some 0xAB, some 0xAB, some 0xAB, some 0xAB]) ∧
+    -- 10. immutable static write (.ub)
+    (stepClass08 (Trusted.Rustc.V2026_08_01.MirSemantics.evalTerminator V08.wState
       { kind := .call (V08.fnItemOp "core::intrinsics::volatile_store" [.uint .u32])
-          [.copy { local_ := 1, projection := [] },
-           .constant { ty := { kind := .uint .u32, layoutIdx := 2 }, val := .scalar (.int ⟨0x42, 4⟩) }]
+          [.constant { ty := { kind := .rawPtr .mut (.uint .u32), layoutIdx := 7 }, val := .scalar (.ptr ⟨101, 0⟩ 8) },
+           .constant { ty := { kind := .uint .u32, layoutIdx := 2 }, val := .scalar (.int ⟨7, 4⟩) }]
           { local_ := 5, projection := [] } (.some 1) .continue_,
-        span := "" } (.some V08.wBody)) =
-    stepClass06 (Trusted.Rustc.V2026_06_01.MirSemantics.evalTerminator V06.wState
+        span := "" } (.some V08.wBody)) = .ub ∧
+     stepClass06 (Trusted.Rustc.V2026_06_01.MirSemantics.evalTerminator V06.wState
       { kind := .call (V06.fnItemOp "core::intrinsics::volatile_store" [.uint .u32])
-          [.copy { local_ := 1, projection := [] },
-           .constant { ty := { kind := .uint .u32, layoutIdx := 2 }, val := .scalar (.int ⟨0x42, 4⟩) }]
+          [.constant { ty := { kind := .rawPtr .mut (.uint .u32), layoutIdx := 7 }, val := .scalar (.ptr ⟨101, 0⟩ 8) },
+           .constant { ty := { kind := .uint .u32, layoutIdx := 2 }, val := .scalar (.int ⟨7, 4⟩) }]
           { local_ := 5, projection := [] } (.some 1) .continue_,
-        span := "" } (.some V06.wBody)) ∧
-    stepClass08 (Trusted.Rustc.V2026_08_01.MirSemantics.evalTerminator V08.wState
-      { kind := .call (V08.fnItemOp "core::intrinsics::volatile_copy_memory" [.uint .u8])
-          [.constant { ty := { kind := .rawPtr .mut (.uint .u8), layoutIdx := 14 }, val := .scalar (.ptr ⟨102, 2⟩ 8) },
-           .constant { ty := { kind := .rawPtr .not (.uint .u8), layoutIdx := 14 }, val := .scalar (.ptr ⟨102, 0⟩ 8) },
-           .constant { ty := { kind := .uint .usize, layoutIdx := 13 }, val := .scalar (.int ⟨4, 8⟩) }]
-          { local_ := 5, projection := [] } (.some 1) .continue_,
-        span := "" } (.some V08.wBody)) =
-    stepClass06 (Trusted.Rustc.V2026_06_01.MirSemantics.evalTerminator V06.wState
-      { kind := .call (V06.fnItemOp "core::intrinsics::volatile_copy_memory" [.uint .u8])
-          [.constant { ty := { kind := .rawPtr .mut (.uint .u8), layoutIdx := 14 }, val := .scalar (.ptr ⟨102, 2⟩ 8) },
-           .constant { ty := { kind := .rawPtr .not (.uint .u8), layoutIdx := 14 }, val := .scalar (.ptr ⟨102, 0⟩ 8) },
-           .constant { ty := { kind := .uint .usize, layoutIdx := 13 }, val := .scalar (.int ⟨4, 8⟩) }]
-          { local_ := 5, projection := [] } (.some 1) .continue_,
-        span := "" } (.some V06.wBody)) ∧
-    stepClass08 (Trusted.Rustc.V2026_08_01.MirSemantics.evalTerminator V08.wState
-      { kind := .call (V08.fnItemOp "core::intrinsics::volatile_set_memory" [.uint .u8])
-          [.constant { ty := { kind := .rawPtr .mut (.uint .u8), layoutIdx := 14 }, val := .scalar (.ptr ⟨100, 0⟩ 8) },
-           .constant { ty := { kind := .uint .u8, layoutIdx := 1 }, val := .scalar (.int ⟨0xAB, 1⟩) },
-           .constant { ty := { kind := .uint .usize, layoutIdx := 13 }, val := .scalar (.int ⟨4, 8⟩) }]
-          { local_ := 5, projection := [] } (.some 1) .continue_,
-        span := "" } (.some V08.wBody)) =
-    stepClass06 (Trusted.Rustc.V2026_06_01.MirSemantics.evalTerminator V06.wState
-      { kind := .call (V06.fnItemOp "core::intrinsics::volatile_set_memory" [.uint .u8])
-          [.constant { ty := { kind := .rawPtr .mut (.uint .u8), layoutIdx := 14 }, val := .scalar (.ptr ⟨100, 0⟩ 8) },
-           .constant { ty := { kind := .uint .u8, layoutIdx := 1 }, val := .scalar (.int ⟨0xAB, 1⟩) },
-           .constant { ty := { kind := .uint .usize, layoutIdx := 13 }, val := .scalar (.int ⟨4, 8⟩) }]
-          { local_ := 5, projection := [] } (.some 1) .continue_,
-        span := "" } (.some V06.wBody)) ∧
-    stepClass08 (Trusted.Rustc.V2026_08_01.MirSemantics.evalTerminator V08.wState
+        span := "" } (.some V06.wBody)) = .ub) ∧
+    -- 11. diverging call target = .none (.ub)
+    (stepClass08 (Trusted.Rustc.V2026_08_01.MirSemantics.evalTerminator V08.wState
+      { kind := .call (V08.fnItemOp "core::intrinsics::volatile_load" [.uint .u32])
+          [.copy { local_ := 1, projection := [] }] { local_ := 0, projection := [] } .none .continue_,
+        span := "" } (.some V08.wBody)) = .ub ∧
+     stepClass06 (Trusted.Rustc.V2026_06_01.MirSemantics.evalTerminator V06.wState
+      { kind := .call (V06.fnItemOp "core::intrinsics::volatile_load" [.uint .u32])
+          [.copy { local_ := 1, projection := [] }] { local_ := 0, projection := [] } .none .continue_,
+        span := "" } (.some V06.wBody)) = .ub) ∧
+    -- 12. two-regime MMIO volatile (.unsupported) vs non-volatile (.ub)
+    (stepClass08 (Trusted.Rustc.V2026_08_01.MirSemantics.evalTerminator V08.wState
       { kind := .call (V08.fnItemOp "core::intrinsics::volatile_load" [.uint .u32])
           [.constant { ty := { kind := .rawPtr .not (.uint .u32), layoutIdx := 7 }, val := .scalar (.int ⟨0x1000, 8⟩) }]
           { local_ := 0, projection := [] } (.some 1) .continue_,
-        span := "" } (.some V08.wBody)) =
-    stepClass06 (Trusted.Rustc.V2026_06_01.MirSemantics.evalTerminator V06.wState
+        span := "" } (.some V08.wBody)) = .unsupported ∧
+     stepClass06 (Trusted.Rustc.V2026_06_01.MirSemantics.evalTerminator V06.wState
       { kind := .call (V06.fnItemOp "core::intrinsics::volatile_load" [.uint .u32])
           [.constant { ty := { kind := .rawPtr .not (.uint .u32), layoutIdx := 7 }, val := .scalar (.int ⟨0x1000, 8⟩) }]
           { local_ := 0, projection := [] } (.some 1) .continue_,
-        span := "" } (.some V06.wBody)) ∧
-    stepClass08 (Trusted.Rustc.V2026_08_01.MirSemantics.evalTerminator V08.wState
+        span := "" } (.some V06.wBody)) = .unsupported ∧
+     stepClass08 (Trusted.Rustc.V2026_08_01.MirSemantics.evalTerminator V08.wState
       { kind := .call (V08.fnItemOp "core::ptr::read_unaligned" [.uint .u32])
           [.constant { ty := { kind := .rawPtr .not (.uint .u32), layoutIdx := 7 }, val := .scalar (.int ⟨0x1000, 8⟩) }]
           { local_ := 0, projection := [] } (.some 1) .continue_,
-        span := "" } (.some V08.wBody)) =
-    stepClass06 (Trusted.Rustc.V2026_06_01.MirSemantics.evalTerminator V06.wState
+        span := "" } (.some V08.wBody)) = .ub ∧
+     stepClass06 (Trusted.Rustc.V2026_06_01.MirSemantics.evalTerminator V06.wState
       { kind := .call (V06.fnItemOp "core::ptr::read_unaligned" [.uint .u32])
           [.constant { ty := { kind := .rawPtr .not (.uint .u32), layoutIdx := 7 }, val := .scalar (.int ⟨0x1000, 8⟩) }]
           { local_ := 0, projection := [] } (.some 1) .continue_,
-        span := "" } (.some V06.wBody)) ∧
-    stepClass08 (Trusted.Rustc.V2026_08_01.MirSemantics.evalTerminator V08.wState
+        span := "" } (.some V06.wBody)) = .ub) ∧
+    -- 13. uninhabited Empty load/store and ! load (.ub)
+    (stepClass08 (Trusted.Rustc.V2026_08_01.MirSemantics.evalTerminator V08.wState
       { kind := .call (V08.fnItemOp "core::intrinsics::volatile_load" [.adt "vb::Empty" []])
           [.copy { local_ := 2, projection := [] }] { local_ := 5, projection := [] } (.some 1) .continue_,
-        span := "" } (.some V08.wBody)) =
-    stepClass06 (Trusted.Rustc.V2026_06_01.MirSemantics.evalTerminator V06.wState
+        span := "" } (.some V08.wBody)) = .ub ∧
+     stepClass06 (Trusted.Rustc.V2026_06_01.MirSemantics.evalTerminator V06.wState
       { kind := .call (V06.fnItemOp "core::intrinsics::volatile_load" [.adt "vb::Empty" []])
           [.copy { local_ := 2, projection := [] }] { local_ := 5, projection := [] } (.some 1) .continue_,
-        span := "" } (.some V06.wBody)) := by
-  refine ⟨?_, ?_, rfl, ?_, ?_, ?_, ?_⟩
-  · obtain ⟨s8, h8, _⟩ := V08.witness_dispatch_theorems_non_vacuity.1
+        span := "" } (.some V06.wBody)) = .ub ∧
+     stepClass08 (Trusted.Rustc.V2026_08_01.MirSemantics.evalTerminator V08.wState
+      { kind := .call (V08.fnItemOp "core::intrinsics::volatile_store" [.adt "vb::Empty" []])
+          [.copy { local_ := 2, projection := [] },
+           .constant { ty := { kind := .adt "vb::Empty" [], layoutIdx := 3 }, val := .zeroSized }]
+          { local_ := 5, projection := [] } (.some 1) .continue_,
+        span := "" } (.some V08.wBody)) = .ub ∧
+     stepClass06 (Trusted.Rustc.V2026_06_01.MirSemantics.evalTerminator V06.wState
+      { kind := .call (V06.fnItemOp "core::intrinsics::volatile_store" [.adt "vb::Empty" []])
+          [.copy { local_ := 2, projection := [] },
+           .constant { ty := { kind := .adt "vb::Empty" [], layoutIdx := 3 }, val := .zeroSized }]
+          { local_ := 5, projection := [] } (.some 1) .continue_,
+        span := "" } (.some V06.wBody)) = .ub ∧
+     stepClass08 (Trusted.Rustc.V2026_08_01.MirSemantics.evalTerminator V08.wState
+      { kind := .call (V08.fnItemOp "core::intrinsics::volatile_load" [.never])
+          [.copy { local_ := 10, projection := [] }] { local_ := 5, projection := [] } (.some 1) .continue_,
+        span := "" } (.some V08.wBody)) = .ub ∧
+     stepClass06 (Trusted.Rustc.V2026_06_01.MirSemantics.evalTerminator V06.wState
+      { kind := .call (V06.fnItemOp "core::intrinsics::volatile_load" [.never])
+          [.copy { local_ := 10, projection := [] }] { local_ := 5, projection := [] } (.some 1) .continue_,
+        span := "" } (.some V06.wBody)) = .ub) ∧
+    -- 14. null 3-regime: volatile u32 (.unsupported), read_unaligned u32 (.ub), volatile () (.step)
+    (stepClass08 (Trusted.Rustc.V2026_08_01.MirSemantics.evalTerminator V08.wState
+      { kind := .call (V08.fnItemOp "core::intrinsics::volatile_load" [.uint .u32])
+          [.constant { ty := { kind := .rawPtr .not (.uint .u32), layoutIdx := 7 }, val := .scalar (.int ⟨0, 8⟩) }]
+          { local_ := 0, projection := [] } (.some 1) .continue_,
+        span := "" } (.some V08.wBody)) = .unsupported ∧
+     stepClass06 (Trusted.Rustc.V2026_06_01.MirSemantics.evalTerminator V06.wState
+      { kind := .call (V06.fnItemOp "core::intrinsics::volatile_load" [.uint .u32])
+          [.constant { ty := { kind := .rawPtr .not (.uint .u32), layoutIdx := 7 }, val := .scalar (.int ⟨0, 8⟩) }]
+          { local_ := 0, projection := [] } (.some 1) .continue_,
+        span := "" } (.some V06.wBody)) = .unsupported ∧
+     stepClass08 (Trusted.Rustc.V2026_08_01.MirSemantics.evalTerminator V08.wState
+      { kind := .call (V08.fnItemOp "core::ptr::read_unaligned" [.uint .u32])
+          [.constant { ty := { kind := .rawPtr .not (.uint .u32), layoutIdx := 7 }, val := .scalar (.int ⟨0, 8⟩) }]
+          { local_ := 0, projection := [] } (.some 1) .continue_,
+        span := "" } (.some V08.wBody)) = .ub ∧
+     stepClass06 (Trusted.Rustc.V2026_06_01.MirSemantics.evalTerminator V06.wState
+      { kind := .call (V06.fnItemOp "core::ptr::read_unaligned" [.uint .u32])
+          [.constant { ty := { kind := .rawPtr .not (.uint .u32), layoutIdx := 7 }, val := .scalar (.int ⟨0, 8⟩) }]
+          { local_ := 0, projection := [] } (.some 1) .continue_,
+        span := "" } (.some V06.wBody)) = .ub ∧
+     stepClass08 (Trusted.Rustc.V2026_08_01.MirSemantics.evalTerminator V08.wState
+      { kind := .call (V08.fnItemOp "core::intrinsics::volatile_load" [.tuple []])
+          [.constant { ty := { kind := .rawPtr .not (.tuple []), layoutIdx := 12 }, val := .scalar (.int ⟨0, 8⟩) }]
+          { local_ := 5, projection := [] } (.some 1) .continue_,
+        span := "" } (.some V08.wBody)) = .step ∧
+     stepClass06 (Trusted.Rustc.V2026_06_01.MirSemantics.evalTerminator V06.wState
+      { kind := .call (V06.fnItemOp "core::intrinsics::volatile_load" [.tuple []])
+          [.constant { ty := { kind := .rawPtr .not (.tuple []), layoutIdx := 12 }, val := .scalar (.int ⟨0, 8⟩) }]
+          { local_ := 5, projection := [] } (.some 1) .continue_,
+        span := "" } (.some V06.wBody)) = .step) ∧
+    -- 15. MaybeUninit<u32> partial-init G104 -> G105 byte preservation
+    (∃ s8a s8b s6a s6b,
+      Trusted.Rustc.V2026_08_01.MirSemantics.evalTerminator V08.wState
+        { kind := .call (V08.fnItemOp "core::intrinsics::volatile_load" [.adt "vb::MaybeUninitU32" []])
+            [.copy { local_ := 4, projection := [] }] { local_ := 11, projection := [] } (.some 1) .continue_,
+          span := "" } (.some V08.wBody) = Trusted.Rustc.V2026_08_01.MirSemantics.MirStepNode.step s8a ∧
+      Trusted.Rustc.V2026_08_01.MirSemantics.evalTerminator s8a
+        { kind := .call (V08.fnItemOp "core::intrinsics::volatile_store" [.adt "vb::MaybeUninitU32" []])
+            [.constant { ty := { kind := .rawPtr .mut (.adt "vb::MaybeUninitU32" []), layoutIdx := 10 },
+                         val := .scalar (.ptr ⟨105, 0⟩ 8) },
+             .copy { local_ := 11, projection := [] }] { local_ := 5, projection := [] } (.some 2) .continue_,
+          span := "" } (.some V08.wBody) = Trusted.Rustc.V2026_08_01.MirSemantics.MirStepNode.step s8b ∧
+      Trusted.Rustc.V2026_06_01.MirSemantics.evalTerminator V06.wState
+        { kind := .call (V06.fnItemOp "core::intrinsics::volatile_load" [.adt "vb::MaybeUninitU32" []])
+            [.copy { local_ := 4, projection := [] }] { local_ := 11, projection := [] } (.some 1) .continue_,
+          span := "" } (.some V06.wBody) = Trusted.Rustc.V2026_06_01.MirSemantics.MirStepNode.step s6a ∧
+      Trusted.Rustc.V2026_06_01.MirSemantics.evalTerminator s6a
+        { kind := .call (V06.fnItemOp "core::intrinsics::volatile_store" [.adt "vb::MaybeUninitU32" []])
+            [.constant { ty := { kind := .rawPtr .mut (.adt "vb::MaybeUninitU32" []), layoutIdx := 10 },
+                         val := .scalar (.ptr ⟨105, 0⟩ 8) },
+             .copy { local_ := 11, projection := [] }] { local_ := 5, projection := [] } (.some 2) .continue_,
+          span := "" } (.some V06.wBody) = Trusted.Rustc.V2026_06_01.MirSemantics.MirStepNode.step s6b ∧
+      (Trusted.Rustc.V2026_08_01.MirSemantics.lookupGlobalAlloc s8b.memory.globals 105).map (·.bytes) =
+        .some [some 0x42, none, none, none] ∧
+      (Trusted.Rustc.V2026_06_01.MirSemantics.lookupGlobalAlloc s6b.memory.globals 105).map (·.bytes) =
+        .some [some 0x42, none, none, none]) := by
+  refine ⟨?c1, ?c2, ?c3, ?c4, ?c6, ⟨rfl, rfl⟩, ?c8, ?c9, ⟨rfl, rfl⟩, ⟨rfl, rfl⟩,
+          ⟨rfl, rfl, rfl, rfl⟩, ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩, ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩, ?c15⟩
+  case c1 =>
+    obtain ⟨s8, h8, _⟩ := V08.witness_dispatch_theorems_non_vacuity.1
     obtain ⟨s6, h6, _⟩ := V06.witness_dispatch_theorems_non_vacuity.1
     rw [h8, h6]; rfl
-  · obtain ⟨s8, _, h8, _, _⟩ := V08.witness_static_mut_volatile_store_then_load
-    obtain ⟨s6, _, h6, _, _⟩ := V06.witness_static_mut_volatile_store_then_load
-    rw [h8, h6]; rfl
-  · obtain ⟨s8, h8, _⟩ := V08.witness_p0_2_and_p1_non_vacuity.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-    obtain ⟨s6, h6, _⟩ := V06.witness_p0_2_and_p1_non_vacuity.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-    rw [h8, h6]; rfl
-  · rw [V08.witness_p0_2_and_p1_non_vacuity.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1,
-        V06.witness_p0_2_and_p1_non_vacuity.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1]; rfl
-  · rw [V08.witness_p0_2_and_p1_non_vacuity.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1,
-        V06.witness_p0_2_and_p1_non_vacuity.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1]; rfl
-  · rw [V08.witness_uninhabited_non_vacuity.1, V06.witness_uninhabited_non_vacuity.1]; rfl
+  case c2 =>
+    obtain ⟨s8a, s8b, h8a, h8b, h8v⟩ := V08.witness_static_mut_volatile_store_then_load
+    obtain ⟨s6a, s6b, h6a, h6b, h6v⟩ := V06.witness_static_mut_volatile_store_then_load
+    exact ⟨s8a, s8b, s6a, s6b, h8a, h8b, h6a, h6b, h8v, h6v⟩
+  case c3 => exact ⟨_, _, _, _, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  case c4 => exact ⟨_, _, _, _, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  case c6 => exact ⟨_, _, rfl, rfl, rfl, rfl⟩
+  case c8 => exact ⟨_, _, rfl, rfl, rfl, rfl⟩
+  case c9 => exact ⟨_, _, rfl, rfl, rfl, rfl⟩
+  case c15 => exact ⟨_, _, _, _, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
 /-- Explicit `V06 ↔ V08` schema-divergence classification for fieldless-enum raw-pointer loading:
 V06 decodes `Sparse` byte `2u8` to `.ok (.aggregate 1 [])` (explicit `variantDiscriminants = [0, 2]`),
-whereas V08 fails closed `.unsupported` on every fieldless-enum load (even dense `Dense2` byte `1u8`),
-while both reject out-of-range tags with `.ub`. -/
+whereas V08's `decodeFieldlessEnumBytes?` universally returns `.none` (so `decodeRawPtrLoadValue`
+fails closed `.unsupported` on valid `Dense2` byte `1u8`), while both reject out-of-range tags with `.ub`. -/
 theorem divergence_fieldless_enum_load :
+    (∀ layouts l bs,
+      Trusted.Rustc.V2026_08_01.MirSemantics.decodeFieldlessEnumBytes? layouts l bs = .none) ∧
     Trusted.Rustc.V2026_06_01.MirSemantics.decodeRawPtrLoadValue V06.wState.memory
       V06.wBody.localDecls V06.wLayouts { kind := .adt "vb::Sparse" [], layoutIdx := 4 }
       [.init 2 none] = .ok (.aggregate 1 .nil) ∧
@@ -3132,8 +4081,9 @@ theorem divergence_fieldless_enum_load :
     Trusted.Rustc.V2026_08_01.MirSemantics.decodeRawPtrLoadValue V08.wState.memory
       V08.wBody.localDecls V08.wLayouts { kind := .adt "vb::Dense2" [], layoutIdx := 4 }
       [.init 2 none] = .ub :=
-  ⟨V06.witness_multi_variant_non_vacuity.2.2.2.2.2.2.1,
-   V08.witness_multi_variant_non_vacuity.2.2.2.2.2.2.2.2.1,
+  ⟨V08.decodeFieldlessEnumBytes_v08_fail_closed,
+   V06.witness_multi_variant_non_vacuity.2.2.2.2.2.2.2.1,
+   V08.witness_multi_variant_non_vacuity.2.2.2.2.2.2.2.2.2.1,
    V06.witness_multi_variant_non_vacuity.2.2.2.1,
    V08.witness_multi_variant_non_vacuity.2.2.2.1⟩
 
