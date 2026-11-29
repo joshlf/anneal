@@ -297,6 +297,54 @@ class PreflightSyntaxCheckTests(unittest.TestCase):
             }
             self.assertIn("DISALLOWED_IMPORT", scan_codes)
 
+    def test_pr4703_target_root_squatting_and_init_util_panic_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            bad_util = root / "BadUtil.lean"
+            bad_util.write_text(
+                "prelude\nimport Init.Core\nimport Init.Util\n"
+                "def bad_ptr (x : Nat) : Nat := withPtrAddr x (fun _ => 0)\n"
+                "def bad_bang (xs : List Nat) : Nat := xs.head!\n"
+                "def bad_panic : Nat := panic \"boom\"\n",
+                encoding="utf-8",
+            )
+            ok_field_ctor = root / "OkFieldCtor.lean"
+            ok_field_ctor.write_text(
+                "prelude\nimport Init.Core\n"
+                "def mkS : S := { panic := 1 }\n"
+                "def getP (s : S) : Nat := s.panic\n"
+                "def mkErr : Err := .outOfBounds\n",
+                encoding="utf-8",
+            )
+            bad_roots = root / "BadRoots.lean"
+            bad_roots.write_text(
+                "prelude\nimport Init.Core\n"
+                "namespace Proof\ndef squat : Nat := 0\nend Proof\n"
+                "namespace Specs\ndef squat2 : Nat := 0\nend Specs\n"
+                "namespace IncorrectnessCheck\ndef squat3 : Nat := 0\nend IncorrectnessCheck\n",
+                encoding="utf-8",
+            )
+            rep = preflight_syntax_check.run_syntax_preflight(
+                [bad_util, ok_field_ctor, bad_roots], role="theory"
+            )
+            by_name = {pathlib.Path(f["file"]).name: f for f in rep["files"]}
+            self.assertFalse(by_name["BadUtil.lean"]["clean"])
+            util_msgs = "\n".join(v["message"] for v in by_name["BadUtil.lean"]["violations"])
+            self.assertIn("withPtrAddr", util_msgs)
+            self.assertIn("head!", util_msgs)
+            self.assertIn("panic", util_msgs)
+
+            self.assertTrue(
+                by_name["OkFieldCtor.lean"]["clean"],
+                by_name["OkFieldCtor.lean"]["violations"],
+            )
+
+            self.assertFalse(by_name["BadRoots.lean"]["clean"])
+            root_msgs = "\n".join(v["message"] for v in by_name["BadRoots.lean"]["violations"])
+            self.assertIn("Proof", root_msgs)
+            self.assertIn("Specs", root_msgs)
+            self.assertIn("IncorrectnessCheck", root_msgs)
+
 
 class BuildLeanDagTests(unittest.TestCase):
     def test_lake_free_module_dag_build_cache_and_audit(self) -> None:

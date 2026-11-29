@@ -181,6 +181,10 @@ def forbiddenPureIdentifiers : List Name := [
   `dbgStackTrace, `dbgStackTraceIf, `dbgSleep,
   `lean_dbg_trace, `lean_dbg_trace_if_shared,
   `lean_dbg_stack_trace, `lean_dbg_sleep,
+  `withPtrAddr, `withPtrEq, `withPtrEqDecEq,
+  `ptrAddrUnsafe, `withPtrAddrUnsafe, `withPtrEqUnsafe,
+  `ptrEq, `ptrEqList, `isExclusiveUnsafe,
+  `lean_ptr_addr, `lean_is_exclusive_obj,
   `loadDynlib, `loadPlugin,
   `lean_load_dynlib, `lean_load_plugin,
   `lean_dynlib_load, `lean_dynlib_get, `lean_dynlib_symbol_run_as_init,
@@ -210,6 +214,45 @@ partial def stripLeadingRootPrefix (n : Name) : Name :=
     stripLeadingRootPrefix (n.replacePrefix rootNamespace .anonymous)
   else n
 
+def stripOnePrivatePrefix (n : Name) : Name :=
+  let rec go : Name → Option Name
+    | .anonymous => none
+    | .num p idx =>
+      match go p with
+      | some rest => some (.num rest idx)
+      | none =>
+        if p.getRoot == privateHeader then some .anonymous
+        else none
+    | .str p seg =>
+      match go p with
+      | some rest => some (.str rest seg)
+      | none => none
+  (go n).getD n
+
+partial def stripRootAndPrivatePrefixes (n : Name) : Name :=
+  let s := stripLeadingRootPrefix n
+  let p := stripOnePrivatePrefix (privateToUserName s)
+  if p == s then s
+  else stripRootAndPrivatePrefixes p
+
+def hasBangComponent (id : Name) : Bool :=
+  id.components.any fun
+    | .str .anonymous seg => seg.contains '!'
+    | _ => false
+
+def forbiddenRepoPanicIdentifiers : List Name := [
+  `panic, `panicCore, `panicWithPos, `panicWithPosWithDecl,
+  `outOfBounds, `mkPanicMessage, `mkPanicMessageWithDecl,
+  `String.Pos.sliceOrPanic, `String.Slice.Pos.sliceOrPanic]
+
+def isForbiddenRepoPanicRef (n : Name) : Bool :=
+  let u := stripRootAndPrivatePrefixes n
+  forbiddenRepoPanicIdentifiers.contains u ||
+    hasBangComponent u ||
+    u.components.any fun
+      | .str .anonymous seg => seg == "sliceOrPanic"
+      | _ => false
+
 def isForbiddenPureNamespace (n : Name) (banLeanRoot : Bool := false) : Bool :=
   let u := stripLeadingRootPrefix n
   let r := u.getRoot
@@ -235,7 +278,12 @@ def reservedKernelRoots : List Name :=
    `LeanIR, `System, `IO, `Task, `Thunk, `Unit, `PUnit, `Empty, `PEmpty, `True,
    `False, `And, `Or, `Not, `Iff, `Exists, `Sigma, `PSigma, `Decidable,
    `Nonempty, `Ordering, `Rat, `Except, `EStateM, `StateM,
-   `Expected, `Captured, `SpecPreflight, `TrustedBoundary]
+   `Expected, `Captured, `Proof, `IncorrectnessCheck, `IncorrectnessExpected,
+   `SpecPreflight, `TrustedBoundary]
+
+def reservedRepoTargetDeclRoots : List Name :=
+  [`Expected, `Captured, `Proof, `IncorrectnessCheck, `IncorrectnessExpected,
+   `Spec, `Specs, `SpecPreflight, `TrustedBoundary]
 
 def kernelAcceleratedNames : List Name :=
   [`Nat.zero, `Nat.succ, `Nat.add, `Nat.sub, `Nat.mul, `Nat.pow, `Nat.gcd,
@@ -393,7 +441,8 @@ def validateRepoExport (currNs : Name) (openDecls : List OpenDecl)
   for itemId in itemIds do
     if !isValidSourceIdent itemId then
       bad := pushUnique bad { line := ln, column := col, message := s!"invalid export item `{itemId}`" }
-    if forbiddenPureIdentifiers.contains itemId || itemId == `autoParam ||
+    if forbiddenPureIdentifiers.contains itemId ||
+        isForbiddenRepoPanicRef itemId || itemId == `autoParam ||
         itemId == `optParam then
       bad := pushUnique bad { line := ln, column := col, message := s!"disallowed export item `{itemId}`" }
   for ns in candidateOpenNamespaces currNs openDecls nsId do
@@ -401,7 +450,8 @@ def validateRepoExport (currNs : Name) (openDecls : List OpenDecl)
       bad := pushUnique bad { line := ln, column := col, message := s!"cannot export from forbidden namespace `{ns}`" }
     for itemId in itemIds do
       let full := ns ++ itemId
-      if forbiddenPureIdentifiers.contains full || full == `autoParam ||
+      if forbiddenPureIdentifiers.contains full ||
+          isForbiddenRepoPanicRef full || full == `autoParam ||
           full == `optParam ||
           isForbiddenPureNamespace full (banLeanRoot := true) then
         bad := pushUnique bad { line := ln, column := col, message := s!"disallowed export item `{full}`" }
@@ -411,19 +461,24 @@ def validateRepoExport (currNs : Name) (openDecls : List OpenDecl)
     if !isTrusted && aliasRoot == `Trusted then
       bad := pushUnique bad { line := ln, column := col, message := s!"non-Trusted module cannot export alias `{aliasName}` in Trusted namespace" }
     if kernelAcceleratedNames.contains aliasName ||
-        reservedKernelRoots.contains aliasRoot then
+        reservedKernelRoots.contains aliasRoot ||
+        reservedRepoTargetDeclRoots.contains aliasRoot then
       bad := pushUnique bad { line := ln, column := col, message := s!"cannot export alias `{aliasName}` in reserved kernel namespace `{aliasRoot}`" }
     if forbiddenPureIdentifiers.contains aliasName ||
+        isForbiddenRepoPanicRef aliasName ||
         aliasName == `autoParam || aliasName == `optParam ||
         isForbiddenPureNamespace aliasName (banLeanRoot := true) then
       bad := pushUnique bad { line := ln, column := col, message := s!"disallowed export alias `{aliasName}`" }
   return bad
 
 def checkPureIdentRef (ln col : Nat) (val cand : Name) (acc : Array Violation)
-    (allowRepoSurfaceLean : Bool := false) : Array Violation :=
+    (allowRepoSurfaceLean : Bool := false)
+    (allowedFieldOrCtor? : Option Name := none) : Array Violation :=
   let u := stripLeadingRootPrefix cand
-  if forbiddenPureIdentifiers.contains u || u == `autoParam ||
-      u == `optParam ||
+  let panicBlocked :=
+    isForbiddenRepoPanicRef u && allowedFieldOrCtor? != some val
+  if forbiddenPureIdentifiers.contains u || panicBlocked ||
+      u == `autoParam || u == `optParam ||
       (isForbiddenPureNamespace u (banLeanRoot := true) &&
         !(allowRepoSurfaceLean && allowedRepoSurfaceLeanDecls.contains u)) then
     pushUnique acc { line := ln, column := col, message := s!"disallowed reference `{val}`" }
@@ -446,7 +501,8 @@ partial def inspectSyntaxFull (fmap : FileMap) (allowedKinds : NameSet) (s : Syn
     (acc : Array Violation) (requirePrelude : Bool := true)
     (currNs : Name := .anonymous) (openDecls : List OpenDecl := [])
     (checkPureRefs : Bool := true) (isTrusted : Bool := false)
-    (allowLocalSemireducible : Bool := false) : Array Violation :=
+    (allowLocalSemireducible : Bool := false)
+    (allowedFieldOrCtor? : Option Name := none) : Array Violation :=
   let (ln, col) := posOfSyntax fmap s
   match s with
   | .missing =>
@@ -459,9 +515,9 @@ partial def inspectSyntaxFull (fmap : FileMap) (allowedKinds : NameSet) (s : Syn
     if !checkPureRefs then acc
     else
       let allowLean := requirePrelude && !isTrusted
-      let acc := checkPureIdentRef ln col val val acc allowLean
+      let acc := checkPureIdentRef ln col val val acc allowLean allowedFieldOrCtor?
       (candidateOpenNamespaces currNs openDecls val).foldl
-        (fun a cand => checkPureIdentRef ln col val cand a allowLean) acc
+        (fun a cand => checkPureIdentRef ln col val cand a allowLean allowedFieldOrCtor?) acc
   | .node _ k args =>
     if allowLocalSemireducible && k == ``Parser.Command.in then
       match matchLocalSemireducibleIn? args with
@@ -510,6 +566,26 @@ partial def inspectSyntaxFull (fmap : FileMap) (allowedKinds : NameSet) (s : Syn
       else if k == ``Parser.Command.export && checkPureRefs then
         let acc := validateRepoExport currNs openDecls args ln col acc isTrusted
         args.foldl (fun a c => inspectSyntaxFull fmap allowedKinds c a requirePrelude currNs openDecls checkPureRefs isTrusted) acc
+      else if k == ``Parser.Term.structInstField && args.size == 2 &&
+          !args[1]!.isNone &&
+          args[0]!.isOfKind ``Parser.Term.structInstLVal &&
+          args[0]!.getArgs.size == 2 then
+        let lval := args[0]!
+        let acc :=
+          if allowedKinds.contains ``Parser.Term.structInstLVal then acc
+          else pushUnique acc { line := ln, column := col, message := s!"unsupported syntax kind `{``Parser.Term.structInstLVal}`" }
+        let acc := (inspectNodeKind ``Parser.Term.structInstLVal lval.getArgs requirePrelude).foldl
+          (fun a msg => pushUnique a { line := ln, column := col, message := msg }) acc
+        let acc := inspectSyntaxFull fmap allowedKinds lval[0] acc requirePrelude currNs openDecls checkPureRefs isTrusted (allowedFieldOrCtor? := some `panic)
+        let acc := inspectSyntaxFull fmap allowedKinds lval[1] acc requirePrelude currNs openDecls checkPureRefs isTrusted
+        inspectSyntaxFull fmap allowedKinds args[1]! acc requirePrelude currNs openDecls checkPureRefs isTrusted
+      else if k == ``Parser.Term.proj && args.size == 3 then
+        let acc := inspectSyntaxFull fmap allowedKinds args[0]! acc requirePrelude currNs openDecls checkPureRefs isTrusted
+        let acc := inspectSyntaxFull fmap allowedKinds args[1]! acc requirePrelude currNs openDecls checkPureRefs isTrusted
+        inspectSyntaxFull fmap allowedKinds args[2]! acc requirePrelude currNs openDecls checkPureRefs isTrusted (allowedFieldOrCtor? := some `panic)
+      else if k == ``Parser.Term.dotIdent && args.size == 2 then
+        let acc := inspectSyntaxFull fmap allowedKinds args[0]! acc requirePrelude currNs openDecls checkPureRefs isTrusted
+        inspectSyntaxFull fmap allowedKinds args[1]! acc requirePrelude currNs openDecls checkPureRefs isTrusted (allowedFieldOrCtor? := some `outOfBounds)
       else
         args.foldl (fun a c => inspectSyntaxFull fmap allowedKinds c a requirePrelude currNs openDecls checkPureRefs isTrusted) acc
 
@@ -747,11 +823,19 @@ partial def applyCommandScope (fmap : FileMap) (scopedNamespaces scopedPrefixes 
       bad := b'
     return (Parser.parserExtension.popScope tmpEnv, scopes, bad)
   else if k == ``Parser.Command.declaration then
+    let currNs := scopes.head!.currNamespace
+    let declRoot := match declarationIdent? stx with
+      | some id => (currNs ++ id.replacePrefix rootNamespace .anonymous).getRoot
+      | none => currNs.getRoot
+    let bad0 :=
+      if reservedRepoTargetDeclRoots.contains declRoot then
+        pushUnique acc { line := ln, column := col, message := s!"cannot declare in reserved kernel namespace `{declRoot}`" }
+      else acc
     match declarationIdent? stx with
     | some id =>
-      let (env, bad) := checkDeclNamespacePrefixes scopedNamespaces scopes.head!.currNamespace ln col id parserEnv acc
+      let (env, bad) := checkDeclNamespacePrefixes scopedNamespaces currNs ln col id parserEnv bad0
       return (env, scopes, bad)
-    | none => return (parserEnv, scopes, acc)
+    | none => return (parserEnv, scopes, bad0)
   else
     return (parserEnv, scopes, acc)
 
