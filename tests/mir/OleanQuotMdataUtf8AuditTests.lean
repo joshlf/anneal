@@ -1834,6 +1834,63 @@ def runVM2ExtraTwins (ctx : HarnessCtx) : CoreM Unit := do
       twBad := twBad.push s!"{lbl}={got}"
   IO.println s!"VM2_extra_twins: n={twinPatchSpecs.size} keyEq={twKeyHits}/{twinPatchSpecs.size} bad={twBad}"
 
+/-- `MData` / `MData.ofSyntax` twin matrix: one real `.olean` holds an `MData`
+with `.ofString`, `.ofName`, and an `.ofSyntax` node whose `ident` carries
+`SourceInfo.original` (leading and trailing strings), a raw value, a value
+name, and `Preresolved.decl` (name and field) plus `Preresolved.namespace`.
+For every one of these strings and names (and the node kind and the `MData`
+key), a copy with only that string's `m_length` forged is loaded and placed
+behind the honest in-memory `Expr.equal` twin (`Syntax.structEq` ignores
+`SourceInfo`), so each in-memory `MData` / `Syntax` check is pinned on its own
+behind a `StrictExprKey` memo hit. -/
+def runVM2MdSyntaxTwins (ctx : HarnessCtx) : CoreM Unit := do
+  let { tmpDir, sysroot, .. } := ctx
+  let savedSP ← searchPathRef.get
+  let mdDir := tmpDir / "vm2_md_twins"
+  IO.FS.createDirAll mdDir
+  let info : SourceInfo :=
+    .original "MDLEADTOK".toRawSubstring ⟨0⟩ "MDTRAILTOK".toRawSubstring ⟨0⟩
+  let stx : Syntax := .node .none `mdNodeKindTok #[
+    .ident info "MDRAWTOK".toRawSubstring `mdIdValTok
+      [.decl `mdPreDeclTok ["MDFLDTOK"], .namespace `mdNsTok]]
+  let md : MData :=
+    ((({} : MData).insert `mdKeyTok (.ofString "MDOFSTRTOK")).insert `mdK2
+      (.ofName `mdOfNameTok)).insert `mdK3 (.ofSyntax stx)
+  let honest : Expr := .mdata md (.sort .zero)
+  let base ← writeCapOlean `VM2MdTwin (mdDir / "VM2MdTwin.olean")
+    (.axiomDecl { name := `mdTwinD, levelParams := [], type := honest, isUnsafe := false })
+  let baseOk := (validateOleanBinaryChain `VM2MdTwin #[base] #[]).isOk &&
+    (validateExprInMemory (.app honest honest)).isOk
+  let targets := #["mdKeyTok", "MDOFSTRTOK", "mdOfNameTok", "mdNodeKindTok", "MDLEADTOK",
+    "MDTRAILTOK", "MDRAWTOK", "mdIdValTok", "mdPreDeclTok", "MDFLDTOK", "mdNsTok"]
+  let mut keyHits := 0
+  let mut bad : Array String := #[]
+  for h : idx in [0 : targets.size] do
+    let tok := targets[idx]
+    let some off := findStringOff? base tok | throwError s!"{tok} not found in VM2MdTwin"
+    let modN : Name := .mkSimple s!"MdTw{idx}"
+    let path := mdDir / s!"MdTw{idx}.olean"
+    IO.FS.writeBinFile path (wU64 base (off + 24) (tok.length + 1))
+    let forged : Expr ← try
+        searchPathRef.set [System.FilePath.mk sysroot / "lib" / "lean"]
+        let arts : NameMap ImportArtifacts :=
+          ({} : NameMap ImportArtifacts).insert modN (.ofArrays #[#[path], #[]])
+        let fEnv ← importModules #[{ module := modN }] {} (trustLevel := 0)
+          (plugins := #[]) (loadExts := false) (level := .private) (arts := arts)
+        match fEnv.find? `mdTwinD with
+        | some ci => pure ci.type
+        | none => throwError s!"mdTwinD not found in {modN}"
+      finally
+        searchPathRef.set savedSP
+    let kEq : Bool := (StrictExprKey.mk honest) == (StrictExprKey.mk forged)
+    if kEq then keyHits := keyHits + 1
+    let need := s!"disagrees with UTF-8 scalar count ({tok.length})"
+    let got := binWhy (validateExprInMemory (.app honest forged)) need
+    unless kEq && got == s!"invalidUtf8Literal/{need}" do
+      bad := bad.push s!"{tok}={got}"
+  IO.println s!"VM2_md_syntax_twins: n={targets.size} base={baseOk} keyEq={keyHits}/{targets.size}"
+  IO.println s!"  bad={bad}"
+
 def runVM2ConstExpr (ctx : HarnessCtx) : CoreM (Array Json) := do
   let { tmpDir, sysroot, childPath, leanBin, .. } := ctx
   let savedSP ← searchPathRef.get
@@ -2557,6 +2614,47 @@ def runVF4 (ctx : HarnessCtx) (badLam : Expr) : CoreM (Array Json) := do
   IO.println s!"VF4_bad_1: undFVar={undFVarTag}/{undCheckTag}"
   IO.println s!"VF4_bad_2: bvar={badBVarTag} mvar={badMVarTag}"
   IO.println s!"VF4_lctx_matrix: n={lctxChecks.size} bad={lctxBad} twinEq={twinEqTrue} twinHonOk={twinHonOk}"
+
+  -- `LocalDecl.userName` with a forged `String.m_length` (bytes and
+  -- `Name.hash` honest), loaded from the patched binder-name `.olean`: on the
+  -- `fvarIdToDecl` side only the deep `m_length` comparison of
+  -- `localDeclExactEq` can reject it; on the `decls` side the name validator
+  -- does.
+  let savedSP ← searchPathRef.get
+  let bnPath := tmpDir / "vm2_binder_twin" / "VM2Twin.olean"
+  let forgedX : Name ← try
+      searchPathRef.set [System.FilePath.mk sysroot / "lib" / "lean"]
+      let arts : NameMap ImportArtifacts :=
+        ({} : NameMap ImportArtifacts).insert `VM2Twin (.ofArrays #[#[bnPath], #[]])
+      let xEnv ← importModules #[{ module := `VM2Twin }] {} (trustLevel := 0)
+        (plugins := #[]) (loadExts := false) (level := .private) (arts := arts)
+      match xEnv.find? `twinFn with
+      | some (.defnInfo dv) =>
+        match dv.value with
+        | .lam bn _ _ _ => pure bn
+        | _ => throwError "twinFn binder not found"
+      | _ => throwError "twinFn not found"
+    finally
+      searchPathRef.set savedSP
+  let unForged : Bool := forgedX == `x && match forgedX with
+    | .str _ s => s.length == 2
+    | _ => false
+  let dHonX : LocalDecl := .cdecl 0 ⟨`a⟩ `x (.const ``Nat []) .default .default
+  let dForgedX : LocalDecl := .cdecl 0 ⟨`a⟩ forgedX (.const ``Nat []) .default .default
+  let lctxMapForged : LocalContext := {
+    fvarIdToDecl := ({} : PersistentHashMap FVarId LocalDecl).insert ⟨`a⟩ dForgedX
+    decls := (#[some dHonX] : Array (Option LocalDecl)).toPArray'
+  }
+  let lctxSlotForged : LocalContext := {
+    fvarIdToDecl := ({} : PersistentHashMap FVarId LocalDecl).insert ⟨`a⟩ dHonX
+    decls := (#[some dForgedX] : Array (Option LocalDecl)).toPArray'
+  }
+  let unMap := binWhy (validateLocalContext lctxMapForged) "disagrees with fvarIdToDecl[a]"
+  let unSlot := binWhy (validateLocalContext lctxSlotForged)
+    "m_length (2) disagrees with UTF-8 scalar count (1)"
+  IO.println s!"VF4_lctx_username_mlength: forged={unForged}"
+  IO.println s!"  map={unMap}"
+  IO.println s!"  slot={unSlot}"
 
   -- V-F4 positive control: honest LocalContext (x : Nat, h : x = x).
   let fx : FVarId := ⟨`x_ok⟩
@@ -3563,6 +3661,7 @@ def runVN6Parity (ctx : HarnessCtx) : CoreM (Array Json) := do
   let (vm2Cases, badLam) ← runVM2 ctx
   pyCases := pyCases ++ vm2Cases
   runVM2ExtraTwins ctx
+  runVM2MdSyntaxTwins ctx
   pyCases := pyCases ++ (← runVM2ConstExpr ctx)
   pyCases := pyCases ++ (← runVU3 ctx)
   pyCases := pyCases ++ (← runVF4 ctx badLam)
@@ -3854,6 +3953,8 @@ VM2_header_parity: n=15 bad=#[]
 VM2_symlink_part: ok=false tags=moduleProvenanceSpoofed=1
   why=is a symlink and resolves to
 VM2_extra_twins: n=5 keyEq=5/5 bad=#[]
+VM2_md_syntax_twins: n=11 base=true keyEq=11/11
+  bad=#[]
 VM2_const_expr_mdata: n=26 hon=true bad=#[]
 VM2_scalar_array: ok=true n=3 bad=#[]
 VU3_untampered_bin: OK
@@ -3937,6 +4038,9 @@ VF4_pos_4: scanLP=true scanLM=true
 VF4_bad_1: undFVar=undeclaredFVar/undeclaredFVar
 VF4_bad_2: bvar=malformedKernelQuery mvar=malformedKernelQuery
 VF4_lctx_matrix: n=11 bad=#[] twinEq=true twinHonOk=true
+VF4_lctx_username_mlength: forged=true
+  map=malformedLocalContext/disagrees with fvarIdToDecl[a]
+  slot=invalidUtf8Literal/m_length (2) disagrees with UTF-8 scalar count (1)
 VF4_honest_control: lctx=true check=true isDefEq=true whnf=true
 UNTAMPERED_batch: n=5 rc=0 ok=true replay=true tags=none
 VS5_export_attr: ok=false
