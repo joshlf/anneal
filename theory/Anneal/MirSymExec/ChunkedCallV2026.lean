@@ -1233,8 +1233,22 @@ theorem symPlaceTouchesUnion_eq (localDecls : List LocalDecl) (layouts : LayoutT
     (p : Place) :
     symPlaceTouchesUnion localDecls layouts p = placeTouchesUnion localDecls layouts p := by
   unfold symPlaceTouchesUnion placeTouchesUnion
-  simp only [symGet?_eq]
-  rfl
+  cases p.projection with
+  | nil => rfl
+  | cons projHead projTail =>
+    cases projHead with
+    | deref => rfl
+    | field _ _ | index _ | constantIndex _ _ _ | subslice _ _ _ | downcast _ | opaqueCast _
+    | unwrapUnsafeBinder _ =>
+      cases localDecls with
+      | nil => rfl
+      | cons d ds =>
+        cases layouts.entries with
+        | nil => rfl
+        | cons l ls =>
+          dsimp only
+          rw [symGet?_eq]
+          rfl
 
 /-- `resolveIntrinsicIsSigned` backed by `symOperandTy`
 (`symResolveIntrinsicIsSigned_eq`), so an intrinsic call without type arguments
@@ -1264,8 +1278,26 @@ theorem symResolveIntrinsicIsSigned_eq (target : ResolvedCallTarget)
     symResolveIntrinsicIsSigned target bodyLocalDecls bodyLayouts argOps allowChar sameRhsTy =
       resolveIntrinsicIsSigned target bodyLocalDecls bodyLayouts argOps allowChar sameRhsTy := by
   unfold symResolveIntrinsicIsSigned resolveIntrinsicIsSigned
-  simp only [symOperandTy_eq]
-  rfl
+  cases target.typeArgs with
+  | cons _ _ => rfl
+  | nil =>
+    cases argOps with
+    | nil => rfl
+    | cons lhsOp restOps =>
+      dsimp only
+      rw [symOperandTy_eq]
+      cases operandTy bodyLocalDecls bodyLayouts lhsOp with
+      | some _ => rfl
+      | none =>
+        cases sameRhsTy with
+        | false => rfl
+        | true =>
+          cases restOps with
+          | nil => rfl
+          | cons rhsOp _ =>
+            dsimp only
+            rw [symOperandTy_eq]
+            rfl
 
 /-- `resolveIntrinsicShiftSigned` backed by `symOperandTy`
 (`symResolveIntrinsicShiftSigned_eq`). -/
@@ -1287,8 +1319,74 @@ theorem symResolveIntrinsicShiftSigned_eq (target : ResolvedCallTarget)
     symResolveIntrinsicShiftSigned target bodyLocalDecls bodyLayouts argOps =
       resolveIntrinsicShiftSigned target bodyLocalDecls bodyLayouts argOps := by
   unfold symResolveIntrinsicShiftSigned resolveIntrinsicShiftSigned
-  simp only [symOperandTy_eq]
-  rfl
+  cases target.typeArgs with
+  | nil =>
+    cases argOps with
+    | nil => rfl
+    | cons _ restOps =>
+      cases restOps with
+      | nil => rfl
+      | cons rhsOp _ =>
+        dsimp only
+        rw [symOperandTy_eq]
+        rfl
+  | cons _ restTys =>
+    cases restTys with
+    | cons _ _ => rfl
+    | nil =>
+      cases argOps with
+      | nil => rfl
+      | cons _ restOps =>
+        cases restOps with
+        | nil => rfl
+        | cons rhsOp _ =>
+          dsimp only
+          rw [symOperandTy_eq]
+          rfl
+
+/-- Fuel-driven tail-recursive `lookupSwitchTarget` (`@Nat.rec`, zero unsafe
+recursive auxiliaries), falling back to `lookupSwitchTarget` when `fuel` runs
+out. Keeps concrete-discriminant `SwitchInt` lookup at O(1) `whnf` recursion
+depth past default `maxRecDepth = 512`. -/
+def symLookupSwitchTargetFuel (val : Nat) (fuel : Nat) :
+    List (Nat × BasicBlockIdx) → BasicBlockIdx → BasicBlockIdx :=
+  @Nat.rec (fun _ => List (Nat × BasicBlockIdx) → BasicBlockIdx → BasicBlockIdx)
+    (fun bs otherwise => lookupSwitchTarget val bs otherwise)
+    (fun _ ih bs otherwise =>
+      match bs with
+      | .nil => otherwise
+      | (branchVal, target) :: rest =>
+        match Nat.beq val branchVal with
+        | true => target
+        | false => ih rest otherwise)
+    fuel
+
+theorem symLookupSwitchTargetFuel_eq (val : Nat) :
+    ∀ (fuel : Nat) (bs : List (Nat × BasicBlockIdx)) (otherwise : BasicBlockIdx),
+      symLookupSwitchTargetFuel val fuel bs otherwise = lookupSwitchTarget val bs otherwise
+  | 0, _, _ => rfl
+  | _ + 1, .nil, _ => rfl
+  | n + 1, (branchVal, target) :: rest, otherwise => by
+    change (match Nat.beq val branchVal with
+      | true => target
+      | false => symLookupSwitchTargetFuel val n rest otherwise) =
+      match Nat.beq val branchVal with
+      | true => target
+      | false => lookupSwitchTarget val rest otherwise
+    cases Nat.beq val branchVal with
+    | true => rfl
+    | false => exact symLookupSwitchTargetFuel_eq val n rest otherwise
+
+/-- `lookupSwitchTarget` backed by `symLookupSwitchTargetFuel`
+(`symLookupSwitchTarget_eq`). -/
+def symLookupSwitchTarget (val : Nat) (bs : List (Nat × BasicBlockIdx))
+    (otherwise : BasicBlockIdx) : BasicBlockIdx :=
+  symLookupSwitchTargetFuel val forceListFuel bs otherwise
+
+theorem symLookupSwitchTarget_eq (val : Nat) (bs : List (Nat × BasicBlockIdx))
+    (otherwise : BasicBlockIdx) :
+    symLookupSwitchTarget val bs otherwise = lookupSwitchTarget val bs otherwise :=
+  symLookupSwitchTargetFuel_eq val forceListFuel bs otherwise
 
 /-- Step function of `symInitLocalsAux`. -/
 def symInitLocalsStep (_ : LocalDecl) (ih : Nat → List SymVal → List SymSlot)
@@ -1510,7 +1608,7 @@ def symAggDiscriminant? (variantIdx fieldCount : Nat) (place : Place)
           | 2 => some ⟨1, 1⟩
           | _ => none
         | false => some ⟨variantIdx, 8⟩
-      match LayoutTable.lookup layouts pTy.layoutIdx with
+      match symGet? layouts.entries pTy.layoutIdx with
       | some { isUninhabited := true, .. } => none
       | some { variants := .empty, .. } => none
       | some { variants := .single expectedIdx, .. } =>
@@ -1625,6 +1723,12 @@ a successor that keeps referring to the previous frame. -/
 def SymFrame.advance (f : SymFrame) (locals' : List SymSlot) : SymFrame :=
   match f with
   | ⟨b, i, _⟩ => ⟨b, Nat.add i 1, locals'⟩
+
+/-- Replace a frame's locals, destructuring `f` so `blockIdx` and `stmtIdx` do
+not carry projections into earlier states. -/
+def SymFrame.withLocals (f : SymFrame) (locals' : List SymSlot) : SymFrame :=
+  match f with
+  | ⟨b, i, _⟩ => ⟨b, i, locals'⟩
 
 /-- Symbolic `evalStmt` under empty borrow / protector tables. -/
 def symStmt (globals : List CapturedAllocation) (body : CapturedMir)
@@ -1771,6 +1875,12 @@ def SymProg.jump (p : SymProg) (target : BasicBlockIdx) (locals' : List SymSlot)
   match p with
   | ⟨_, stk, act⟩ => ⟨⟨target, 0, locals'⟩, stk, act⟩
 
+/-- Jump the active frame to block `target` keeping its locals, destructuring
+`p` and `p.frame` so no field projections into earlier states remain. -/
+def SymProg.goto (p : SymProg) (target : BasicBlockIdx) : SymProg :=
+  match p with
+  | ⟨⟨_, _, locs⟩, stk, act⟩ => ⟨⟨target, 0, locs⟩, stk, act⟩
+
 /-- Symbolic `SwitchInt` fork alternatives (explicit branches in order, then
 otherwise). Each explicit edge excludes all earlier branch values (`prior`),
 matching the first-match semantics of `lookupSwitchTarget`
@@ -1835,7 +1945,7 @@ def symTerm (cfg : SymConfig) (p : SymProg) (body : CapturedMir) (term : Termina
     SymStepRes :=
   match term.kind with
   | .goto target =>
-    .step { p with frame := { p.frame with blockIdx := target, stmtIdx := 0 } } []
+    .step (p.goto target) []
   | .switchInt discr targets =>
     match symOperand cfg.body.allocations body.layouts body.localDecls p.frame.locals discr with
     | some (v, locals') =>
@@ -1843,7 +1953,7 @@ def symTerm (cfg : SymConfig) (p : SymProg) (body : CapturedMir) (term : Termina
       | some d =>
         match d.asConst? with
         | some sc =>
-          .step (p.jump (lookupSwitchTarget sc.bits targets.branches targets.otherwise)
+          .step (p.jump (symLookupSwitchTarget sc.bits targets.branches targets.otherwise)
             locals') []
         | none =>
           .branch (symSwitchAlts p d locals' targets.otherwise [] targets.branches) []
@@ -1914,7 +2024,7 @@ def symTerm (cfg : SymConfig) (p : SymProg) (body : CapturedMir) (term : Termina
                          locals := symInitLocalsAux 0 calleeBody.localDecls args }
               stack :=
                 { callerBody := body
-                  frame := { p.frame with locals := locals' }
+                  frame := p.frame.withLocals locals'
                   destination := destination
                   returnTarget := targetBb
                   returnUnwind := unwind } :: p.stack
@@ -3472,7 +3582,9 @@ theorem evalPlaceDiscriminant_aggregate_eq {variantIdx : VariantIdx} {fs : List 
       rw [hk] at h
       dsimp only at h ⊢
       rw [length_symFieldsEval]
-      cases hl : LayoutTable.lookup layouts pTy.layoutIdx with
+      rw [symGet?_eq] at h
+      unfold LayoutTable.lookup
+      cases hl : get? layouts.entries pTy.layoutIdx with
       | none =>
         rw [hl] at h; dsimp only at h ⊢
         cases hord : Bool.and (stringEq defPath "core::cmp::Ordering") (Nat.beq (length fs) 0) with
@@ -4560,7 +4672,10 @@ theorem symTerm_step_sound_obs_over {cfg : SymConfig} {base : Memory}
       simp only [symTerm] at h
       injection h with h1 _
       subst h1
-      rfl
+      cases p with
+      | mk f stk act =>
+        cases f
+        rfl
     | switchInt discr targets =>
       simp only [symTerm] at h
       cases ho : symOperand cfg.body.allocations body.layouts body.localDecls p.frame.locals discr with
@@ -4587,7 +4702,7 @@ theorem symTerm_step_sound_obs_over {cfg : SymConfig} {base : Memory}
             dsimp only [evalTerminator, SymProg.toMachineStateOver, SymProg.toMemoryOver,
               SymFrame.eval, bodyLocalDeclsOf, SymObs.eval]
             rw [symOperand_bodyCast_sound ho env, symVal_eval_of_asScalar ha env,
-              symScalar_eval_of_asConst hk env]
+              symScalar_eval_of_asConst hk env, symLookupSwitchTarget_eq]
             rfl
     | assert cond expected target unwind =>
       simp only [symTerm] at h
@@ -4724,7 +4839,10 @@ theorem symTerm_step_sound_obs_over {cfg : SymConfig} {base : Memory}
               rw [symOperands_sound env _ _ _ ho]
               simp only [hl, checkCalleeTargetCompatible_direct, pushCalleeFrame, initLocals,
                 ← symSlotsEval_symInitLocalsAux]
-              rfl
+              cases p with
+              | mk f stk act =>
+                cases f
+                rfl
             | none =>
               rw [hl] at h
               dsimp only at h
@@ -9202,11 +9320,13 @@ stop scaling:
   `symExploreAltsLoop`).
 * `symProgRunSteps_wideFrame600_forall_canary`,
   `symProgRunSteps_longBlock601_forall_canary`,
-  `symProgRunSteps_manyBlocks600_forall_canary`, and
-  `symProgRunSteps_wideProjCall600_forall_canary`: the same past the default
-  `maxRecDepth = 512`, including a field projection and an intrinsic call
-  without type arguments on locals `_598` / `_599` (`symGet?`,
-  `symPlaceTouchesUnion`, `symResolveIntrinsicIsSigned`). -/
+  `symProgRunSteps_manyBlocks600_forall_canary`,
+  `symProgRunSteps_wideProjCall600_forall_canary`, and
+  `symProgRunSteps_wideConstSwitch600_forall_canary`: the same past the default
+  `maxRecDepth = 512`, including a field projection, an intrinsic call without
+  type arguments on locals `_598` / `_599`, and a 600-branch concrete
+  `SwitchInt` (`symGet?`, `symPlaceTouchesUnion`, `symResolveIntrinsicIsSigned`,
+  `symLookupSwitchTarget`). -/
 
 private def canaryU8Layout : TypeLayout :=
   { size := { bytes := 1 }
@@ -9864,7 +9984,7 @@ private def canaryWideFrame600Fin (b : SymScalar) : SymProg :=
     stack := []
     active := none }
 
-set_option maxHeartbeats 15000 in
+set_option maxHeartbeats 25000 in
 /-- Regression canary: a 600-local frame (past default `maxRecDepth = 512`)
 checks by a single `rfl` for an arbitrary symbolic input `b`, guarding
 `symGet?`, single-pass `symSet?`, `symOperandTy`, and `symOperandIsSigned`
@@ -9997,5 +10117,42 @@ theorem symProgRunSteps_wideProjCall600_forall_canary (b : SymScalar) :
         (symProgEntry canaryWideProjCallCfg [.scalar b]) =
       .ret (.scalar (.uncheckedOp .add false false b b)) (canaryWideProjCallFin b)
         [.noOverflowAdd false b b] := rfl
+
+/-- Two 600-branch concrete-discriminant `SwitchInt` terminators (past default
+`maxRecDepth = 512`): `bb0` misses all 600 explicit branches and takes
+`otherwise := 1`; `bb1` matches the 600th branch `(599, 2)` and returns `_1`. -/
+private def canaryWideConstSwitch600Body : CapturedMir :=
+  canaryU8Body "canary::wide_const_switch_600" 0
+    [ { statements := []
+        terminator := canaryTerm (.switchInt (canaryConstI32 600)
+          { branches := canarySwitchBranches 600 2, otherwise := 1 })
+        isCleanup := false }
+    , { statements := []
+        terminator := canaryTerm (.switchInt (canaryConstI32 599)
+          { branches := canarySwitchBranches 600 2, otherwise := 99 })
+        isCleanup := false }
+    , { statements :=
+          [canaryStmt (.assign (canaryLocalPlace 0) (.use (.copy (canaryLocalPlace 1))))]
+        terminator := canaryTerm .return_
+        isCleanup := false } ]
+
+private def canaryWideConstSwitch600Cfg : SymConfig :=
+  { body := canaryWideConstSwitch600Body, callees := [] }
+
+private def canaryWideConstSwitch600Fin (b : SymScalar) : SymProg :=
+  { frame := { blockIdx := 2, stmtIdx := 1, locals := [.init (.scalar b), .init (.scalar b)] }
+    stack := []
+    active := none }
+
+set_option maxHeartbeats 10000 in
+/-- Regression canary: concrete-discriminant 600-branch `SwitchInt` lookup
+(both hitting `otherwise` after 600 misses and matching index `599`) checks by
+a single `rfl` for an arbitrary free symbolic input `b`, guarding
+`symLookupSwitchTarget` against trusted `lookupSwitchTarget`'s linear recursion
+depth cap. -/
+theorem symProgRunSteps_wideConstSwitch600_forall_canary (b : SymScalar) :
+    symProgRunSteps canaryWideConstSwitch600Cfg 4
+        (symProgEntry canaryWideConstSwitch600Cfg [.scalar b]) =
+      .ret (.scalar b) (canaryWideConstSwitch600Fin b) [] := rfl
 
 end Anneal.MirSymExec.ChunkedCallV2026

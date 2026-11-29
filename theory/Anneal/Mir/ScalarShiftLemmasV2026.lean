@@ -1376,6 +1376,46 @@ theorem evalScalarBinOp_shl_signed_eq {szL szR a b : Nat}
         locals mem :=
   evalScalarBinOp_shl_eq true hszL hszR locals mem
 
+/-- Signed `.shl` with the shift amount read through `decodeScalar`
+(`RHS.rem_euclid(LHS::BITS)`), needing no range bound on `a`. -/
+theorem evalScalarBinOp_shl_signed_decode_eq {szL szR a b : Nat} (rs : Bool)
+    (hszL : szL ≠ 0) (hszR : szR ≠ 0)
+    (hShift : intEmodNat (decodeScalar rs ⟨b, szR⟩) (Nat.mul szL 8) =
+      Nat.mod b (Nat.mul szL 8))
+    (locals : List LocalSlot) (mem : Memory) :
+    evalScalarBinOp .shl ⟨a, szL⟩ ⟨b, szR⟩ locals mem true =
+      .ok (.scalar ⟨encodeScalarBits szL
+        (intShiftLeft (decodeScalar true ⟨a, szL⟩)
+          (intEmodNat (decodeScalar rs ⟨b, szR⟩) (Nat.mul szL 8))), szL⟩)
+        locals mem :=
+  evalScalarBinOp_shl_decode_eq true rs hszL hszR hShift locals mem
+
+/-- `evalScalarBinOp_shl_signed_decode_eq` for any in-range shift amount
+(negative signed amounts included) whose modulus is divisible by `8 * szL`. -/
+theorem evalScalarBinOp_shl_signed_decode_eq_of_dvd {szL szR a b : Nat} (rs : Bool)
+    (hszL : szL ≠ 0) (hszR : szR ≠ 0) (hb : b < scalarModulus szR)
+    (hdvd : Nat.mod (scalarModulus szR) (Nat.mul szL 8) = 0)
+    (locals : List LocalSlot) (mem : Memory) :
+    evalScalarBinOp .shl ⟨a, szL⟩ ⟨b, szR⟩ locals mem true =
+      .ok (.scalar ⟨encodeScalarBits szL
+        (intShiftLeft (decodeScalar true ⟨a, szL⟩)
+          (intEmodNat (decodeScalar rs ⟨b, szR⟩) (Nat.mul szL 8))), szL⟩)
+        locals mem :=
+  evalScalarBinOp_shl_decode_eq_of_dvd true rs hszL hszR hb hdvd locals mem
+
+/-- `evalScalarBinOp_shl_signed_decode_eq` for standard Rust widths
+(`szL ∈ {1, 2, 4, 8, 16}`), needing no range bound on `a`. -/
+theorem evalScalarBinOp_shl_signed_decode_eq_std {szL szR a b : Nat} (rs : Bool)
+    (hStd : szL = 1 ∨ szL = 2 ∨ szL = 4 ∨ szL = 8 ∨ szL = 16)
+    (hszR : szR ≠ 0) (hb : b < scalarModulus szR)
+    (locals : List LocalSlot) (mem : Memory) :
+    evalScalarBinOp .shl ⟨a, szL⟩ ⟨b, szR⟩ locals mem true =
+      .ok (.scalar ⟨encodeScalarBits szL
+        (intShiftLeft (decodeScalar true ⟨a, szL⟩)
+          (intEmodNat (decodeScalar rs ⟨b, szR⟩) (Nat.mul szL 8))), szL⟩)
+        locals mem :=
+  evalScalarBinOp_shl_decode_eq_std true rs hStd hszR hb locals mem
+
 /-- Signed arithmetic `.shr` in terms of `decodeScalar`, `intShiftRight`, and
 `encodeScalarBits`. Unlike unsigned logical `.shr`, `arithmeticShrBits`
 canonicalizes `a` via `wrapScalarBits` first, so no range bound on `a` is
@@ -3627,6 +3667,507 @@ theorem evalScalarBinOp_le_signed_of_neg_nonneg {sz a b : Nat} (hsz : sz ≠ 0)
   rw [signedLt_of_nonneg_neg hsz hbHalf haGe haLt]
   rfl
 
+private theorem nat_lt_of_ble_false {a b : Nat} (h : Nat.ble a b = false) : b < a :=
+  Nat.lt_of_not_le fun hle => by
+    rw [Nat.ble_eq_true_of_le hle] at h
+    nomatch h
+
+private theorem nat_ble_false_of_lt {a b : Nat} (h : b < a) : Nat.ble a b = false := by
+  cases hb : Nat.ble a b with
+  | false => rfl
+  | true => exact False.elim (Nat.not_le_of_gt h (Nat.le_of_ble_eq_true hb))
+
+private theorem int_ofNat_lt_ofNat_of_lt {m n : Nat} (h : m < n) :
+    Int.ofNat m < Int.ofNat n := by
+  change Int.NonNeg (Int.ofNat n - (Int.ofNat m + 1))
+  change Int.NonNeg (Int.subNatNat n (m + 1))
+  rw [Int.subNatNat_of_le h]
+  exact Int.NonNeg.mk (n - (m + 1))
+
+private theorem int_not_ofNat_lt_ofNat_of_le {m n : Nat} (h : n ≤ m) :
+    ¬ (Int.ofNat m < Int.ofNat n) := by
+  intro hLt
+  change Int.NonNeg (Int.subNatNat n (m + 1)) at hLt
+  have hSub : Int.subNatNat n (m + 1) = Int.negSucc (m - n) := by
+    unfold Int.subNatNat
+    rw [Nat.succ_sub h]
+  rw [hSub] at hLt
+  cases hLt
+
+private theorem int_negSucc_lt_ofNat (m n : Nat) :
+    Int.negSucc m < Int.ofNat n := by
+  change Int.NonNeg (Int.ofNat n - (Int.negSucc m + 1))
+  cases m with
+  | zero =>
+    change Int.NonNeg (Int.ofNat n)
+    exact Int.NonNeg.mk n
+  | succ m' =>
+    change Int.NonNeg (Int.ofNat (n + (m' + 1)))
+    exact Int.NonNeg.mk (n + (m' + 1))
+
+private theorem int_not_ofNat_lt_negSucc (m n : Nat) :
+    ¬ (Int.ofNat m < Int.negSucc n) := by
+  intro hLt
+  change Int.NonNeg (Int.negSucc n - Int.ofNat (m + 1)) at hLt
+  change Int.NonNeg (Int.negSucc (n + (m + 1))) at hLt
+  cases hLt
+
+private theorem int_negSucc_lt_negSucc_of_gt {m n : Nat} (h : n < m) :
+    Int.negSucc m < Int.negSucc n := by
+  change Int.NonNeg (Int.negSucc n - (Int.negSucc m + 1))
+  cases m with
+  | zero => nomatch h
+  | succ m' =>
+    have hLe : n ≤ m' := Nat.le_of_lt_succ h
+    change Int.NonNeg (Int.subNatNat (m' + 1) (n + 1))
+    rw [Int.subNatNat_of_le (Nat.succ_le_succ hLe)]
+    exact Int.NonNeg.mk ((m' + 1) - (n + 1))
+
+private theorem int_not_negSucc_lt_negSucc_of_le {m n : Nat} (h : m ≤ n) :
+    ¬ (Int.negSucc m < Int.negSucc n) := by
+  intro hLt
+  change Int.NonNeg (Int.negSucc n - (Int.negSucc m + 1)) at hLt
+  cases m with
+  | zero =>
+    change Int.NonNeg (Int.negSucc n) at hLt
+    cases hLt
+  | succ m' =>
+    change Int.NonNeg (Int.subNatNat (m' + 1) (n + 1)) at hLt
+    have hSub' : Int.subNatNat (m' + 1) (n + 1) = Int.negSucc (n - m' - 1) := by
+      unfold Int.subNatNat
+      have hPos : 0 < n - m' := Nat.sub_pos_of_lt h
+      rw [Nat.succ_sub_succ]
+      generalize n - m' = d at hPos ⊢
+      cases d with
+      | zero => nomatch hPos
+      | succ d' => rfl
+    rw [hSub'] at hLt
+    cases hLt
+
+private theorem int_ofNat_le_ofNat_of_le {m n : Nat} (h : m ≤ n) :
+    Int.ofNat m ≤ Int.ofNat n := by
+  cases m with
+  | zero =>
+    change Int.NonNeg (Int.ofNat n)
+    exact Int.NonNeg.mk n
+  | succ m' =>
+    change Int.NonNeg (Int.subNatNat n (m' + 1))
+    rw [Int.subNatNat_of_le h]
+    exact Int.NonNeg.mk (n - (m' + 1))
+
+private theorem int_not_ofNat_le_ofNat_of_gt {m n : Nat} (h : n < m) :
+    ¬ (Int.ofNat m ≤ Int.ofNat n) := by
+  intro hLe
+  cases m with
+  | zero => nomatch h
+  | succ m' =>
+    change Int.NonNeg (Int.subNatNat n (m' + 1)) at hLe
+    have hSub : Int.subNatNat n (m' + 1) = Int.negSucc (m' - n) := by
+      unfold Int.subNatNat
+      rw [Nat.succ_sub (Nat.le_of_lt_succ h)]
+    rw [hSub] at hLe
+    cases hLe
+
+private theorem int_not_ofNat_le_negSucc (m n : Nat) :
+    ¬ (Int.ofNat m ≤ Int.negSucc n) := by
+  intro hLe
+  cases m with
+  | zero =>
+    change Int.NonNeg (Int.negSucc n) at hLe
+    cases hLe
+  | succ m' =>
+    change Int.NonNeg (Int.negSucc (n + (m' + 1))) at hLe
+    cases hLe
+
+private theorem int_le_iff_not_lt (x y : Int) :
+    decide (x ≤ y) = Bool.not (decide (y < x)) := by
+  cases x with
+  | ofNat m =>
+    cases y with
+    | ofNat n =>
+      cases h : Nat.ble m n with
+      | true =>
+        have hLe : m ≤ n := Nat.le_of_ble_eq_true h
+        rw [decide_eq_true (int_ofNat_le_ofNat_of_le hLe),
+          decide_eq_false (int_not_ofNat_lt_ofNat_of_le hLe)]
+        rfl
+      | false =>
+        have hGt : n < m := nat_lt_of_ble_false h
+        rw [decide_eq_false (int_not_ofNat_le_ofNat_of_gt hGt),
+          decide_eq_true (int_ofNat_lt_ofNat_of_lt hGt)]
+        rfl
+    | negSucc n =>
+      rw [decide_eq_false (int_not_ofNat_le_negSucc m n),
+        decide_eq_true (int_negSucc_lt_ofNat n m)]
+      rfl
+  | negSucc m =>
+    cases y with
+    | ofNat n =>
+      have hLe : Int.negSucc m ≤ Int.ofNat n := by
+        change Int.NonNeg (Int.ofNat (n + (m + 1)))
+        exact Int.NonNeg.mk (n + (m + 1))
+      rw [decide_eq_true hLe, decide_eq_false (int_not_ofNat_lt_negSucc n m)]
+      rfl
+    | negSucc n =>
+      cases h : Nat.ble n m with
+      | true =>
+        have hLe : n ≤ m := Nat.le_of_ble_eq_true h
+        have h1 : Int.negSucc m ≤ Int.negSucc n := by
+          change Int.NonNeg (Int.subNatNat (m + 1) (n + 1))
+          rw [Int.subNatNat_of_le (Nat.succ_le_succ hLe)]
+          exact Int.NonNeg.mk ((m + 1) - (n + 1))
+        rw [decide_eq_true h1, decide_eq_false (int_not_negSucc_lt_negSucc_of_le hLe)]
+        rfl
+      | false =>
+        have hGt : m < n := nat_lt_of_ble_false h
+        have hNotLe : ¬ (Int.negSucc m ≤ Int.negSucc n) := by
+          intro hLe
+          change Int.NonNeg (Int.subNatNat (m + 1) (n + 1)) at hLe
+          have hSub : Int.subNatNat (m + 1) (n + 1) = Int.negSucc (n - m - 1) := by
+            unfold Int.subNatNat
+            have hPos : 0 < n - m := Nat.sub_pos_of_lt hGt
+            rw [Nat.succ_sub_succ]
+            generalize n - m = d at hPos ⊢
+            cases d with
+            | zero => nomatch hPos
+            | succ d' => rfl
+          rw [hSub] at hLe
+          cases hLe
+        rw [decide_eq_false hNotLe, decide_eq_true (int_negSucc_lt_negSucc_of_gt hGt)]
+        rfl
+
+/-- Abstract-modulus exact equivalence between trusted `signedLt a b sz` and
+`decide (decodeScalar true ⟨a, sz⟩ < decodeScalar true ⟨b, sz⟩)`, holding for
+all raw bit patterns `a b : Nat` and nonzero byte widths `sz` with zero
+`2^128` unfolding. -/
+theorem signedLt_eq_decide_decode_lt {sz a b : Nat} (hsz : sz ≠ 0) :
+    signedLt a b sz = decide (decodeScalar true ⟨a, sz⟩ < decodeScalar true ⟨b, sz⟩) := by
+  have hcaLt : wrapScalarBits a (scalarModulus sz) < scalarModulus sz :=
+    wrapScalarBits_lt a (scalarModulus_pos sz)
+  have hcbLt : wrapScalarBits b (scalarModulus sz) < scalarModulus sz :=
+    wrapScalarBits_lt b (scalarModulus_pos sz)
+  have hda : decodeScalar true ⟨a, sz⟩ =
+      decodeScalar true ⟨wrapScalarBits a (scalarModulus sz), sz⟩ :=
+    (decodeScalar_wrapScalarBits true sz a).symm
+  have hdb : decodeScalar true ⟨b, sz⟩ =
+      decodeScalar true ⟨wrapScalarBits b (scalarModulus sz), sz⟩ :=
+    (decodeScalar_wrapScalarBits true sz b).symm
+  have hLtWrap : signedLt a b sz =
+      signedLt (wrapScalarBits a (scalarModulus sz))
+        (wrapScalarBits b (scalarModulus sz)) sz := by
+    unfold signedLt
+    dsimp only
+    rw [wrapScalarBits_of_lt hcaLt, wrapScalarBits_of_lt hcbLt]
+  rw [hLtWrap, hda, hdb]
+  cases haH : Nat.ble (signedHalfModulus sz) (wrapScalarBits a (scalarModulus sz)) with
+  | false =>
+    have haLtH : wrapScalarBits a (scalarModulus sz) < signedHalfModulus sz :=
+      nat_lt_of_ble_false haH
+    rw [decodeScalar_signed_of_lt_half hsz haLtH]
+    cases hbH : Nat.ble (signedHalfModulus sz) (wrapScalarBits b (scalarModulus sz)) with
+    | false =>
+      have hbLtH : wrapScalarBits b (scalarModulus sz) < signedHalfModulus sz :=
+        nat_lt_of_ble_false hbH
+      rw [signedLt_of_nonneg_nonneg hsz haLtH hbLtH,
+        decodeScalar_signed_of_lt_half hsz hbLtH]
+      cases hCmp : Nat.ble (wrapScalarBits b (scalarModulus sz))
+          (wrapScalarBits a (scalarModulus sz)) with
+      | true =>
+        rw [decide_eq_false (int_not_ofNat_lt_ofNat_of_le (Nat.le_of_ble_eq_true hCmp))]
+        rfl
+      | false =>
+        rw [decide_eq_true (int_ofNat_lt_ofNat_of_lt (nat_lt_of_ble_false hCmp))]
+        rfl
+    | true =>
+      have hbGeH : signedHalfModulus sz ≤ wrapScalarBits b (scalarModulus sz) :=
+        Nat.le_of_ble_eq_true hbH
+      rw [signedLt_of_nonneg_neg hsz haLtH hbGeH hcbLt,
+        decodeScalar_signed_of_ge_half hsz hbGeH hcbLt,
+        decide_eq_false (int_not_ofNat_lt_negSucc _ _)]
+  | true =>
+    have haGeH : signedHalfModulus sz ≤ wrapScalarBits a (scalarModulus sz) :=
+      Nat.le_of_ble_eq_true haH
+    rw [decodeScalar_signed_of_ge_half hsz haGeH hcaLt]
+    cases hbH : Nat.ble (signedHalfModulus sz) (wrapScalarBits b (scalarModulus sz)) with
+    | false =>
+      have hbLtH : wrapScalarBits b (scalarModulus sz) < signedHalfModulus sz :=
+        nat_lt_of_ble_false hbH
+      rw [signedLt_of_neg_nonneg hsz haGeH hcaLt hbLtH,
+        decodeScalar_signed_of_lt_half hsz hbLtH,
+        decide_eq_true (int_negSucc_lt_ofNat _ _)]
+    | true =>
+      have hbGeH : signedHalfModulus sz ≤ wrapScalarBits b (scalarModulus sz) :=
+        Nat.le_of_ble_eq_true hbH
+      rw [signedLt_of_neg_neg hsz haGeH hcaLt hbGeH hcbLt,
+        decodeScalar_signed_of_ge_half hsz hbGeH hcbLt]
+      cases hCmp : Nat.ble (wrapScalarBits b (scalarModulus sz))
+          (wrapScalarBits a (scalarModulus sz)) with
+      | true =>
+        have hba : wrapScalarBits b (scalarModulus sz) ≤
+            wrapScalarBits a (scalarModulus sz) := Nat.le_of_ble_eq_true hCmp
+        have hSubLe : scalarModulus sz - wrapScalarBits a (scalarModulus sz) - 1 ≤
+            scalarModulus sz - wrapScalarBits b (scalarModulus sz) - 1 :=
+          Nat.sub_le_sub_right (Nat.sub_le_sub_left hba (scalarModulus sz)) 1
+        rw [decide_eq_false (int_not_negSucc_lt_negSucc_of_le hSubLe)]
+        rfl
+      | false =>
+        have hab : wrapScalarBits a (scalarModulus sz) <
+            wrapScalarBits b (scalarModulus sz) := nat_lt_of_ble_false hCmp
+        have hPosB : 0 < scalarModulus sz - wrapScalarBits b (scalarModulus sz) :=
+          Nat.sub_pos_of_lt hcbLt
+        have hSubLt : scalarModulus sz - wrapScalarBits b (scalarModulus sz) <
+            scalarModulus sz - wrapScalarBits a (scalarModulus sz) :=
+          Nat.sub_lt_sub_left hcaLt hab
+        have hSubLt1 : scalarModulus sz - wrapScalarBits b (scalarModulus sz) - 1 <
+            scalarModulus sz - wrapScalarBits a (scalarModulus sz) - 1 := by
+          have h1 : (scalarModulus sz - wrapScalarBits b (scalarModulus sz) - 1) + 1 =
+              scalarModulus sz - wrapScalarBits b (scalarModulus sz) :=
+            nat_sub_add_cancel hPosB
+          have hPosA : 0 < scalarModulus sz - wrapScalarBits a (scalarModulus sz) :=
+            Nat.sub_pos_of_lt hcaLt
+          have h2 : (scalarModulus sz - wrapScalarBits a (scalarModulus sz) - 1) + 1 =
+              scalarModulus sz - wrapScalarBits a (scalarModulus sz) :=
+            nat_sub_add_cancel hPosA
+          rw [← h1, ← h2] at hSubLt
+          exact Nat.lt_of_succ_lt_succ hSubLt
+        rw [decide_eq_true (int_negSucc_lt_negSucc_of_gt hSubLt1)]
+        rfl
+
+/-- Abstract-modulus exact equivalence between trusted `signedLe a b sz` and
+`decide (decodeScalar true ⟨a, sz⟩ ≤ decodeScalar true ⟨b, sz⟩)`. -/
+theorem signedLe_eq_decide_decode_le {sz a b : Nat} (hsz : sz ≠ 0) :
+    signedLe a b sz = decide (decodeScalar true ⟨a, sz⟩ ≤ decodeScalar true ⟨b, sz⟩) := by
+  unfold signedLe
+  rw [signedLt_eq_decide_decode_lt hsz, int_le_iff_not_lt]
+
+/-- Width-parametric signed `evalScalarBinOp .lt` closed form in terms of
+`decodeScalar true`. -/
+theorem evalScalarBinOp_lt_signed_eq {sz a b : Nat} (hsz : sz ≠ 0)
+    (locals : List LocalSlot) (mem : Memory) :
+    evalScalarBinOp .lt ⟨a, sz⟩ ⟨b, sz⟩ locals mem true =
+      .ok (.scalar (boolToScalar
+        (decide (decodeScalar true ⟨a, sz⟩ < decodeScalar true ⟨b, sz⟩)))) locals mem := by
+  unfold evalScalarBinOp
+  rw [nat_beq_zero_false_of_ne hsz, nat_beq_refl sz]
+  dsimp only
+  rw [signedLt_eq_decide_decode_lt hsz]
+
+/-- Width-parametric signed `evalScalarBinOp .le` closed form in terms of
+`decodeScalar true`. -/
+theorem evalScalarBinOp_le_signed_eq {sz a b : Nat} (hsz : sz ≠ 0)
+    (locals : List LocalSlot) (mem : Memory) :
+    evalScalarBinOp .le ⟨a, sz⟩ ⟨b, sz⟩ locals mem true =
+      .ok (.scalar (boolToScalar
+        (decide (decodeScalar true ⟨a, sz⟩ ≤ decodeScalar true ⟨b, sz⟩)))) locals mem := by
+  unfold evalScalarBinOp
+  rw [nat_beq_zero_false_of_ne hsz, nat_beq_refl sz]
+  dsimp only
+  rw [signedLe_eq_decide_decode_le hsz]
+
+/-- Width-parametric signed `evalScalarBinOp .gt` closed form in terms of
+`decodeScalar true`. -/
+theorem evalScalarBinOp_gt_signed_eq {sz a b : Nat} (hsz : sz ≠ 0)
+    (locals : List LocalSlot) (mem : Memory) :
+    evalScalarBinOp .gt ⟨a, sz⟩ ⟨b, sz⟩ locals mem true =
+      .ok (.scalar (boolToScalar
+        (decide (decodeScalar true ⟨b, sz⟩ < decodeScalar true ⟨a, sz⟩)))) locals mem := by
+  unfold evalScalarBinOp
+  rw [nat_beq_zero_false_of_ne hsz, nat_beq_refl sz]
+  dsimp only
+  rw [signedLt_eq_decide_decode_lt hsz]
+
+/-- Width-parametric signed `evalScalarBinOp .ge` closed form in terms of
+`decodeScalar true`. -/
+theorem evalScalarBinOp_ge_signed_eq {sz a b : Nat} (hsz : sz ≠ 0)
+    (locals : List LocalSlot) (mem : Memory) :
+    evalScalarBinOp .ge ⟨a, sz⟩ ⟨b, sz⟩ locals mem true =
+      .ok (.scalar (boolToScalar
+        (decide (decodeScalar true ⟨b, sz⟩ ≤ decodeScalar true ⟨a, sz⟩)))) locals mem := by
+  unfold evalScalarBinOp
+  rw [nat_beq_zero_false_of_ne hsz, nat_beq_refl sz]
+  dsimp only
+  rw [signedLe_eq_decide_decode_le hsz]
+
+/-! ### Saturating Arithmetic Closed Forms (`evalSaturatingAdd` / `evalSaturatingSub`) -/
+
+/-- Width-parametric unsigned `evalSaturatingAdd` when `a + b < scalarModulus sz`. -/
+theorem evalSaturatingAdd_unsigned_of_lt {sz a b : Nat} (hsz : sz ≠ 0)
+    (ha : a < scalarModulus sz) (hb : b < scalarModulus sz)
+    (hLt : a + b < scalarModulus sz) :
+    evalSaturatingAdd ⟨a, sz⟩ ⟨b, sz⟩ false = some ⟨a + b, sz⟩ := by
+  unfold evalSaturatingAdd
+  rw [nat_beq_zero_false_of_ne hsz, nat_beq_refl sz]
+  dsimp only
+  rw [wrapScalarBits_of_lt ha, wrapScalarBits_of_lt hb]
+  have hBle : Nat.ble (scalarModulus sz) (Nat.add a b) = false := nat_ble_false_of_lt hLt
+  rw [hBle]
+  rfl
+
+/-- Width-parametric unsigned `evalSaturatingAdd` clamping to `scalarModulus sz - 1`
+when `scalarModulus sz ≤ a + b`. -/
+theorem evalSaturatingAdd_unsigned_of_ge {sz a b : Nat} (hsz : sz ≠ 0)
+    (ha : a < scalarModulus sz) (hb : b < scalarModulus sz)
+    (hGe : scalarModulus sz ≤ a + b) :
+    evalSaturatingAdd ⟨a, sz⟩ ⟨b, sz⟩ false = some ⟨scalarModulus sz - 1, sz⟩ := by
+  unfold evalSaturatingAdd
+  rw [nat_beq_zero_false_of_ne hsz, nat_beq_refl sz]
+  dsimp only
+  rw [wrapScalarBits_of_lt ha, wrapScalarBits_of_lt hb]
+  have hBle : Nat.ble (scalarModulus sz) (Nat.add a b) = true := Nat.ble_eq_true_of_le hGe
+  rw [hBle]
+  rfl
+
+/-- Width-parametric unsigned `evalSaturatingSub` when `b ≤ a`. -/
+theorem evalSaturatingSub_unsigned_of_le {sz a b : Nat} (hsz : sz ≠ 0)
+    (ha : a < scalarModulus sz) (hb : b < scalarModulus sz) (hLe : b ≤ a) :
+    evalSaturatingSub ⟨a, sz⟩ ⟨b, sz⟩ false = some ⟨a - b, sz⟩ := by
+  unfold evalSaturatingSub
+  rw [nat_beq_zero_false_of_ne hsz, nat_beq_refl sz]
+  dsimp only
+  rw [wrapScalarBits_of_lt ha, wrapScalarBits_of_lt hb, Nat.ble_eq_true_of_le hLe]
+  rfl
+
+/-- Width-parametric unsigned `evalSaturatingSub` clamping to `0` when `a < b`. -/
+theorem evalSaturatingSub_unsigned_of_lt {sz a b : Nat} (hsz : sz ≠ 0)
+    (ha : a < scalarModulus sz) (hb : b < scalarModulus sz) (hLt : a < b) :
+    evalSaturatingSub ⟨a, sz⟩ ⟨b, sz⟩ false = some ⟨0, sz⟩ := by
+  unfold evalSaturatingSub
+  rw [nat_beq_zero_false_of_ne hsz, nat_beq_refl sz]
+  dsimp only
+  rw [wrapScalarBits_of_lt ha, wrapScalarBits_of_lt hb, nat_ble_false_of_lt hLt]
+  rfl
+
+/-- Width-parametric signed `evalSaturatingAdd` when the signed sum fits in range. -/
+theorem evalSaturatingAdd_signed_of_inSignedRange {sz a b : Nat} (hsz : sz ≠ 0)
+    (hRange : inSignedRange sz (decodeScalar true ⟨a, sz⟩ + decodeScalar true ⟨b, sz⟩)) :
+    evalSaturatingAdd ⟨a, sz⟩ ⟨b, sz⟩ true =
+      some ⟨encodeScalarBits sz
+        (decodeScalar true ⟨a, sz⟩ + decodeScalar true ⟨b, sz⟩), sz⟩ := by
+  have hRangeW : inSignedRange sz
+      (decodeScalar true ⟨wrapScalarBits a (scalarModulus sz), sz⟩ +
+        decodeScalar true ⟨wrapScalarBits b (scalarModulus sz), sz⟩) := by
+    rw [decodeScalar_wrapScalarBits, decodeScalar_wrapScalarBits]
+    exact hRange
+  unfold evalSaturatingAdd
+  rw [nat_beq_zero_false_of_ne hsz, nat_beq_refl sz]
+  dsimp only
+  rw [signedOverflowAdd_eq_false_of_inSignedRange hsz hRangeW]
+  dsimp only
+  rw [encodeScalarBits_add, encodeScalarBits_decodeScalar, encodeScalarBits_decodeScalar]
+  show some (ScalarInt.mk (wrapScalarBits
+      (Nat.add (wrapScalarBits a (scalarModulus sz)) (wrapScalarBits b (scalarModulus sz)))
+      (scalarModulus sz)) sz) =
+    some (ScalarInt.mk (Nat.mod
+      (wrapScalarBits a (scalarModulus sz) + wrapScalarBits b (scalarModulus sz))
+      (scalarModulus sz)) sz)
+  rw [wrapScalarBits_eq_mod]
+  rfl
+
+/-- Width-parametric signed `evalSaturatingAdd` clamping to `T::MAX` on positive
+overflow (`a < signedHalfModulus sz`). -/
+theorem evalSaturatingAdd_signed_of_overflow_nonneg {sz a b : Nat} (hsz : sz ≠ 0)
+    (ha : a < signedHalfModulus sz)
+    (hOut : ¬ inSignedRange sz (decodeScalar true ⟨a, sz⟩ + decodeScalar true ⟨b, sz⟩)) :
+    evalSaturatingAdd ⟨a, sz⟩ ⟨b, sz⟩ true = some ⟨signedHalfModulus sz - 1, sz⟩ := by
+  have haM : a < scalarModulus sz := Nat.lt_trans ha (signedHalfModulus_lt_modulus hsz)
+  have hOutW : ¬ inSignedRange sz
+      (decodeScalar true ⟨wrapScalarBits a (scalarModulus sz), sz⟩ +
+        decodeScalar true ⟨wrapScalarBits b (scalarModulus sz), sz⟩) := by
+    rw [decodeScalar_wrapScalarBits, decodeScalar_wrapScalarBits]
+    exact hOut
+  unfold evalSaturatingAdd
+  rw [nat_beq_zero_false_of_ne hsz, nat_beq_refl sz]
+  dsimp only
+  rw [signedOverflowAdd_eq_true_of_not_inSignedRange hsz hOutW]
+  dsimp only
+  rw [wrapScalarBits_of_lt haM, isSignedNegative_eq_false_of_lt_half ha]
+  rfl
+
+/-- Width-parametric signed `evalSaturatingAdd` clamping to `T::MIN` on negative
+overflow (`signedHalfModulus sz ≤ a < scalarModulus sz`). -/
+theorem evalSaturatingAdd_signed_of_overflow_neg {sz a b : Nat} (hsz : sz ≠ 0)
+    (haGe : signedHalfModulus sz ≤ a) (haM : a < scalarModulus sz)
+    (hOut : ¬ inSignedRange sz (decodeScalar true ⟨a, sz⟩ + decodeScalar true ⟨b, sz⟩)) :
+    evalSaturatingAdd ⟨a, sz⟩ ⟨b, sz⟩ true = some ⟨signedHalfModulus sz, sz⟩ := by
+  have hOutW : ¬ inSignedRange sz
+      (decodeScalar true ⟨wrapScalarBits a (scalarModulus sz), sz⟩ +
+        decodeScalar true ⟨wrapScalarBits b (scalarModulus sz), sz⟩) := by
+    rw [decodeScalar_wrapScalarBits, decodeScalar_wrapScalarBits]
+    exact hOut
+  unfold evalSaturatingAdd
+  rw [nat_beq_zero_false_of_ne hsz, nat_beq_refl sz]
+  dsimp only
+  rw [signedOverflowAdd_eq_true_of_not_inSignedRange hsz hOutW]
+  dsimp only
+  rw [wrapScalarBits_of_lt haM, isSignedNegative_eq_true_of_ge_half hsz haGe haM]
+  rfl
+
+/-- Width-parametric signed `evalSaturatingSub` when the signed difference fits. -/
+theorem evalSaturatingSub_signed_of_inSignedRange {sz a b : Nat} (hsz : sz ≠ 0)
+    (hRange : inSignedRange sz (decodeScalar true ⟨a, sz⟩ - decodeScalar true ⟨b, sz⟩)) :
+    evalSaturatingSub ⟨a, sz⟩ ⟨b, sz⟩ true =
+      some ⟨encodeScalarBits sz
+        (decodeScalar true ⟨a, sz⟩ - decodeScalar true ⟨b, sz⟩), sz⟩ := by
+  have hRangeW : inSignedRange sz
+      (decodeScalar true ⟨wrapScalarBits a (scalarModulus sz), sz⟩ -
+        decodeScalar true ⟨wrapScalarBits b (scalarModulus sz), sz⟩) := by
+    rw [decodeScalar_wrapScalarBits, decodeScalar_wrapScalarBits]
+    exact hRange
+  unfold evalSaturatingSub
+  rw [nat_beq_zero_false_of_ne hsz, nat_beq_refl sz]
+  dsimp only
+  rw [signedOverflowSub_eq_false_of_inSignedRange hsz hRangeW]
+  dsimp only
+  rw [encodeScalarBits_sub, encodeScalarBits_decodeScalar, encodeScalarBits_decodeScalar]
+  show some (ScalarInt.mk (wrapScalarBits
+      (Nat.add (wrapScalarBits a (scalarModulus sz))
+        (Nat.sub (scalarModulus sz) (wrapScalarBits b (scalarModulus sz))))
+      (scalarModulus sz)) sz) =
+    some (ScalarInt.mk (Nat.mod (wrapScalarBits a (scalarModulus sz) +
+      (scalarModulus sz - wrapScalarBits b (scalarModulus sz)))
+      (scalarModulus sz)) sz)
+  rw [wrapScalarBits_eq_mod]
+  rfl
+
+/-- Width-parametric signed `evalSaturatingSub` clamping to `T::MAX` on positive
+overflow (`a < signedHalfModulus sz`). -/
+theorem evalSaturatingSub_signed_of_overflow_nonneg {sz a b : Nat} (hsz : sz ≠ 0)
+    (ha : a < signedHalfModulus sz)
+    (hOut : ¬ inSignedRange sz (decodeScalar true ⟨a, sz⟩ - decodeScalar true ⟨b, sz⟩)) :
+    evalSaturatingSub ⟨a, sz⟩ ⟨b, sz⟩ true = some ⟨signedHalfModulus sz - 1, sz⟩ := by
+  have haM : a < scalarModulus sz := Nat.lt_trans ha (signedHalfModulus_lt_modulus hsz)
+  have hOutW : ¬ inSignedRange sz
+      (decodeScalar true ⟨wrapScalarBits a (scalarModulus sz), sz⟩ -
+        decodeScalar true ⟨wrapScalarBits b (scalarModulus sz), sz⟩) := by
+    rw [decodeScalar_wrapScalarBits, decodeScalar_wrapScalarBits]
+    exact hOut
+  unfold evalSaturatingSub
+  rw [nat_beq_zero_false_of_ne hsz, nat_beq_refl sz]
+  dsimp only
+  rw [signedOverflowSub_eq_true_of_not_inSignedRange hsz hOutW]
+  dsimp only
+  rw [wrapScalarBits_of_lt haM, isSignedNegative_eq_false_of_lt_half ha]
+  rfl
+
+/-- Width-parametric signed `evalSaturatingSub` clamping to `T::MIN` on negative
+overflow (`signedHalfModulus sz ≤ a < scalarModulus sz`). -/
+theorem evalSaturatingSub_signed_of_overflow_neg {sz a b : Nat} (hsz : sz ≠ 0)
+    (haGe : signedHalfModulus sz ≤ a) (haM : a < scalarModulus sz)
+    (hOut : ¬ inSignedRange sz (decodeScalar true ⟨a, sz⟩ - decodeScalar true ⟨b, sz⟩)) :
+    evalSaturatingSub ⟨a, sz⟩ ⟨b, sz⟩ true = some ⟨signedHalfModulus sz, sz⟩ := by
+  have hOutW : ¬ inSignedRange sz
+      (decodeScalar true ⟨wrapScalarBits a (scalarModulus sz), sz⟩ -
+        decodeScalar true ⟨wrapScalarBits b (scalarModulus sz), sz⟩) := by
+    rw [decodeScalar_wrapScalarBits, decodeScalar_wrapScalarBits]
+    exact hOut
+  unfold evalSaturatingSub
+  rw [nat_beq_zero_false_of_ne hsz, nat_beq_refl sz]
+  dsimp only
+  rw [signedOverflowSub_eq_true_of_not_inSignedRange hsz hOutW]
+  dsimp only
+  rw [wrapScalarBits_of_lt haM, isSignedNegative_eq_true_of_ge_half hsz haGe haM]
+  rfl
+
 /-! ## 6. Concrete & Symbolic Self-Check Canaries (Zero `2^128` Blowup) -/
 
 set_option maxHeartbeats 5000 in
@@ -3801,5 +4342,34 @@ theorem canary_symbolic_i128_overflow_sext_cmp {a b c : Nat}
    evalScalarBinOp_addUnchecked_signed_ub_of_not_inSignedRange (by decide) hOut locals mem,
    decodeScalar_signExtendBits_of_le (by decide) (by decide),
    evalScalarBinOp_lt_signed_of_neg_nonneg (by decide) hGe haM hbHalf locals mem⟩
+
+set_option maxHeartbeats 5000 in
+/-- Symbolic `u128`/`i128` saturating arithmetic (clamped), exact signed
+`gt`/`ge` via `decodeScalar true`, and signed `i128` `shl` by negative `i32`
+(`rem_euclid`) under `maxHeartbeats = 5000` with zero `2^128` unfolding. -/
+theorem canary_symbolic_i128_sat_signed_cmp_and_shift {a b : Nat}
+    (haM : a < scalarModulus 16) (hbM : b < scalarModulus 16)
+    (hGeSum : scalarModulus 16 ≤ a + b) (hGeA : signedHalfModulus 16 ≤ a)
+    (hOut : ¬ inSignedRange 16 (decodeScalar true ⟨a, 16⟩ + decodeScalar true ⟨a, 16⟩))
+    (locals : List LocalSlot) (mem : Memory) :
+    evalSaturatingAdd ⟨a, 16⟩ ⟨b, 16⟩ false = some ⟨scalarModulus 16 - 1, 16⟩ ∧
+    evalSaturatingAdd ⟨a, 16⟩ ⟨a, 16⟩ true = some ⟨signedHalfModulus 16, 16⟩ ∧
+    evalScalarBinOp .gt ⟨a, 16⟩ ⟨b, 16⟩ locals mem true =
+      .ok (.scalar (boolToScalar
+        (decide (decodeScalar true ⟨b, 16⟩ < decodeScalar true ⟨a, 16⟩)))) locals mem ∧
+    evalScalarBinOp .ge ⟨a, 16⟩ ⟨b, 16⟩ locals mem true =
+      .ok (.scalar (boolToScalar
+        (decide (decodeScalar true ⟨b, 16⟩ ≤ decodeScalar true ⟨a, 16⟩)))) locals mem ∧
+    evalScalarBinOp .shl ⟨a, 16⟩ ⟨4294967295, 4⟩ locals mem true =
+      .ok (.scalar ⟨encodeScalarBits 16
+        (intShiftLeft (decodeScalar true ⟨a, 16⟩)
+          (intEmodNat (decodeScalar true ⟨4294967295, 4⟩) (Nat.mul 16 8))), 16⟩)
+        locals mem :=
+  ⟨evalSaturatingAdd_unsigned_of_ge (by decide) haM hbM hGeSum,
+   evalSaturatingAdd_signed_of_overflow_neg (by decide) hGeA haM hOut,
+   evalScalarBinOp_gt_signed_eq (by decide) locals mem,
+   evalScalarBinOp_ge_signed_eq (by decide) locals mem,
+   evalScalarBinOp_shl_signed_decode_eq_std true (Or.inr (Or.inr (Or.inr (Or.inr rfl))))
+     (by decide) (by decide) locals mem⟩
 
 end Anneal.Mir.ScalarShiftLemmasV2026
