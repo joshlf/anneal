@@ -156,9 +156,13 @@ COMPILED_CASES: tuple[CompiledCase, ...] = (
     CompiledCase("V4ForgedSmuggledExtensions", None,
                  ACCEPT, (), ACCEPT, ACCEPT, ACCEPT,
                  ("forbiddenCompiledExtension",)),
+    CompiledCase("V4ForgedUnlistedExtension", None,
+                 ACCEPT, (), ACCEPT, ACCEPT, ACCEPT,
+                 ("forbiddenCompiledExtension",)),
     CompiledCase("V4CompiledAutoParam", "V4CompiledAutoParam.lean",
                  ACCEPT, (), ACCEPT, ACCEPT, ACCEPT,
-                 ("autoParamInjection", "forbiddenNamespaceRef", "rogueSyntaxDeclaration")),
+                 ("autoParamInjection", "forbiddenCompiledExtension",
+                  "forbiddenNamespaceRef", "rogueSyntaxDeclaration")),
     CompiledCase("V4CompiledExportAlias", "V4CompiledExportAlias.lean",
                  ACCEPT, (), ACCEPT, ACCEPT, ACCEPT, ("forbiddenExport",)),
     CompiledCase("V4CompiledUnsafeExport", "V4CompiledUnsafeExport.lean",
@@ -171,7 +175,8 @@ COMPILED_CASES: tuple[CompiledCase, ...] = (
                  ("forbiddenPanicRef", "forbiddenPureOrUtilIdent")),
     CompiledCase("Anneal.DottedNameProtoFixtureBad", "V4TheoryAutoParamForbiddenTactic.lean",
                  ACCEPT, (), ACCEPT, ACCEPT, ACCEPT,
-                 ("autoParamInjection", "forbiddenNamespaceRef", "rogueSyntaxDeclaration")),
+                 ("autoParamInjection", "forbiddenCompiledExtension",
+                  "forbiddenNamespaceRef", "rogueSyntaxDeclaration")),
     CompiledCase("Anneal.DottedNameProtoFixtureGood", "V4TheoryAutoParamBenignControl.lean",
                  ACCEPT, (), ACCEPT, ACCEPT, ACCEPT, ()),
     CompiledCase("V4CompiledBenignControl", "V4CompiledBenignControl.lean",
@@ -232,6 +237,8 @@ SOURCE_CASES: tuple[SourceCase, ...] = (
                (("forbiddenExport", 1), ("forbiddenNamespaceRef", 2),
                 ("forbiddenPureOrUtilIdent", 1), ("forbiddenTermKind", 2),
                 ("malformedRootOrPrivate", 1), ("reservedRootSquat", 4))),
+    SourceCase("v4c_scope_desync_bypasses.lean", "Workspace.Fixture", ACCEPT,
+               (("forbiddenNamespaceRef", 2), ("malformedScope", 2))),
     # ---- V4d ---------------------------------------------------------------
     SourceCase("v4d_pointer_inspection.lean", "Workspace.Fixture", ACCEPT,
                (("forbiddenPureOrUtilIdent", 11),)),
@@ -522,14 +529,20 @@ class DottedNameReplayVectorTests(unittest.TestCase):
                 self.assertEqual(proto["ok"], not case.proto_tags)
 
     def test_smuggled_simproc_decl_entry_is_detected(self) -> None:
-        """A forged module importing only `Init.Core` but carrying a real
-        `simprocDeclExt` entry passes both production auditors in every role;
-        only the extension-entry check catches it."""
+        """Forged modules importing only `Init.Core` but carrying real
+        `simprocDeclExt` or unlisted `delabAttribute` + target-role `metaExt`
+        entries pass both production auditors in every role; the fail-closed
+        extension allowlist catches both."""
         self.assertEqual(self.smuggled_extensions["V4ForgedSmuggledExtensions"], 1)
         proto = self.proto_compiled["V4ForgedSmuggledExtensions"]
         self.assertEqual(proto["tags"], ["forbiddenCompiledExtension"])
         self.assertIn("Lean.Meta.Simp.simprocDeclExt",
                       json.dumps(proto["violations"]))
+        unlisted = self.proto_compiled["V4ForgedUnlistedExtension"]
+        self.assertEqual(unlisted["tags"], ["forbiddenCompiledExtension"])
+        unlisted_json = json.dumps(unlisted["violations"])
+        self.assertIn("Lean.PrettyPrinter.Delaborator.delabAttribute", unlisted_json)
+        self.assertIn("metaExt", unlisted_json)
 
     def test_every_tamper_payload_is_rejected_and_every_control_accepted(self) -> None:
         controls = {"V1CanonicalControl", "V1ConstructiveControl", "V3GenuineCompanions",
@@ -553,7 +566,8 @@ class DottedNameReplayVectorTests(unittest.TestCase):
             "V4CompiledExportAlias", "V4CompiledMacroExt", "V4CompiledPointerPanic",
             "V4CompiledReservedRootSquat", "V4CompiledUnsafeExport",
             "V4ForgedBadImportAndTable", "V4ForgedRootPrivateNames",
-            "V4ForgedShadowedAlias", "V4ForgedSmuggledExtensions"]))
+            "V4ForgedShadowedAlias", "V4ForgedSmuggledExtensions",
+            "V4ForgedUnlistedExtension"]))
         # Payloads that both production auditors accept in every role.
         accepted_everywhere = sorted(c.module for c in COMPILED_CASES
                                      if c.proto_tags and c.auditor and c.trusted and c.theory
@@ -564,7 +578,8 @@ class DottedNameReplayVectorTests(unittest.TestCase):
             "V4CompiledAutoParam", "V4CompiledExportAlias", "V4CompiledPointerPanic",
             "V4CompiledReservedRootSquat", "V4CompiledUnsafeExport",
             "V4ForgedBadImportAndTable", "V4ForgedRootPrivateNames",
-            "V4ForgedShadowedAlias", "V4ForgedSmuggledExtensions"]))
+            "V4ForgedShadowedAlias", "V4ForgedSmuggledExtensions",
+            "V4ForgedUnlistedExtension"]))
         # Payloads that only `TrustedBoundary` accepts (the compiled-environment
         # auditor rejects them).
         boundary_only = sorted(c.module for c in COMPILED_CASES
@@ -1000,7 +1015,7 @@ class DottedNameReplayVectorTests(unittest.TestCase):
 
     def test_source_tamper_fixtures_are_all_accepted_by_production_preflight(self) -> None:
         tamper = [c for c in SOURCE_CASES if c.proto_tag_counts]
-        self.assertEqual(len(tamper), 22)
+        self.assertEqual(len(tamper), 23)
         self.assertTrue(all(c.production for c in tamper))
         controls = [c for c in SOURCE_CASES if not c.proto_tag_counts]
         self.assertEqual(sorted(c.fixture for c in controls), [

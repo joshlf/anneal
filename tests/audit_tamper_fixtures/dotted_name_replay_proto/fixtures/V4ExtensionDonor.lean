@@ -9,15 +9,21 @@
 import Lean
 open Lean Meta
 
-/-! Donor module (not audited itself): a real `simproc_decl`, whose
-`Lean.Meta.Simp.simprocDeclExt` entry the harness copies into the forged module
-`V4ForgedSmuggledExtensions`. That forged module imports only `Init.Core`, so
-the forbidden-import check cannot catch it; only the extension entry does. -/
+/-! Donor module (not audited itself): a real `simproc_decl`
+(`Lean.Meta.Simp.simprocDeclExt`) and a real `delab`
+(`Lean.PrettyPrinter.Delaborator.delabAttribute` + `metaExt`), whose entries the
+harness copies into `V4ForgedSmuggledExtensions` and
+`V4ForgedUnlistedExtension`. Both forged modules import only `Init.Core`, so no
+forbidden import gives them away. -/
 
 namespace V4ExtensionDonor
 
 def benign (n : Nat) : Nat := n
 
 simproc_decl donorSimproc (benign _) := fun _ => pure .continue
+
+@[delab app.V4ExtensionDonor.benign]
+def donorDelab : PrettyPrinter.Delaborator.Delab := do
+  `(0)
 
 end V4ExtensionDonor

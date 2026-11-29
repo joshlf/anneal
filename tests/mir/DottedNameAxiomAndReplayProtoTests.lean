@@ -593,6 +593,17 @@ def genuineCompanionShape (find? : Name → Option ConstantInfo) (ci : ConstantI
         throw s!"companion references companion {c} whose parent is unsafe/partial"
   unless hasRecCall do
     throw "companion body is not recursive through a candidate _unsafe_rec companion"
+  -- Verify `pv.all` is either empty or a genuine symmetric mutual block of
+  -- safe definitions, so a forged `pv.all` cannot smuggle unrelated siblings.
+  let validMutual :=
+    pv.all.isEmpty ||
+      (pv.all.contains parent &&
+        pv.all.all fun m =>
+          match find? m with
+          | some (.defnInfo mv) => mv.safety == .safe && mv.all == pv.all
+          | _ => false)
+  unless validMutual do
+    throw "companion parent mutual block `all` is inconsistent or forged"
   unless companionBodyCovered find? parent pv.all v.value 8192 do
     throw "companion body mentions a constant outside its parent's kernel closure"
 
@@ -1141,13 +1152,20 @@ def forbiddenTermKinds : List Name := [
   `Lean.Parser.Tactic.bvDecide]
 
 /-- Simple attribute names that override compiled execution, install
-elaborator / macro / simproc hooks, or invoke FFI / initialization outside
-kernel checking. -/
+elaborator / macro / simproc / pretty-printer hooks, or invoke FFI /
+initialization outside kernel checking. -/
 def forbiddenSimpleAttrNames : List Name := [
   `implemented_by, `extern, `init, `builtin_init, `csimp, `cpass, `export,
   `term_elab, `command_elab, `tactic, `macro, `simproc, `dsimproc,
   `builtin_simproc, `builtin_dsimproc, `builtin_term_elab,
-  `builtin_command_elab, `builtin_tactic, `builtin_macro]
+  `builtin_command_elab, `builtin_tactic, `builtin_macro,
+  `delab, `app_unexpander, `formatter, `parenthesizer, `widget_module]
+
+/-- Pure deriving classes admitted in `deriving` clauses (mirroring
+`TrustedBoundary.allowedDerivingClasses`); arbitrary deriving handlers run
+`CommandElabM` code and `TypeName` uses unsafe dynamic type tags. -/
+def allowedDerivingClasses : List Name := [
+  `DecidableEq, `BEq, `Repr, `Inhabited, `Ord, `Hashable, `ToString, `Nonempty]
 
 /-- Kinds additionally forbidden in target-role (workspace) modules: a
 `:= by tac` binder injects an `autoParam` tactic that elaborates in every
@@ -1180,7 +1198,9 @@ def isForbiddenImport (m : Name) : Bool :=
 
 /-! ### Source-level validator (`validateSourceSyntaxV4`) -/
 
-/-- Lexical scope tracked across commands. -/
+/-- Lexical scope tracked across commands. `header` is `none` for the file root,
+`some ""` for an anonymous `section`, and `some seg` for one component of a
+named `namespace` or `section`. -/
 structure V4Scope where
   currNamespace : Name := .anonymous
   /-- Enclosing or opened namespaces under a root that can make a relative
@@ -1189,6 +1209,7 @@ structure V4Scope where
   namespace's benign root, so it can never become a forbidden reference, and the
   tracked list stays linear in the number of `open` commands. -/
   sensitiveNamespaces : List Name := []
+  header : Option String := none
   deriving Inhabited
 
 inductive IdentSlot where
@@ -1486,10 +1507,36 @@ def endHeaderIdent? (stx : Syntax) : Option Name :=
     some stx[1][0].getId
   else none
 
-/-- Scope stack after one command (`namespace` pushes one scope per component,
-`section` pushes one copy per header component so `end A.B` matches
-`section A.B` without erasing outer `open` / `namespace` frames, `end` pops one
-per component, `open` extends the innermost scope). -/
+/-- Check whether an `end` command matches the active scope stack headers.
+Unbalanced or mismatched `end` commands fail closed so they cannot wipe an
+enclosing `open` or `namespace` frame. -/
+def endScopeViolation? (scopes : List V4Scope) (stx : Syntax) : Option String :=
+  if stx.getKind != `Lean.Parser.Command.end then none
+  else
+    match endHeaderIdent? stx with
+    | none =>
+      match scopes.head? with
+      | some s =>
+        if s.header == some "" && scopes.length > 1 then none
+        else some "unbalanced bare `end` without an active anonymous section"
+      | none => some "unbalanced bare `end` with empty scope stack"
+    | some id =>
+      let comps := (nameToStructuredComponents id).map fun
+        | .str s => s
+        | .num n => toString n
+      let n := comps.length
+      if n == 0 || scopes.length ≤ n then
+        some s!"`end {id}` closes more scopes than are open"
+      else
+        let active := (scopes.take n).map (·.header)
+        let expected := comps.reverse.map some
+        if active == expected then none
+        else some s!"mismatched `end {id}` against active scope headers"
+
+/-- Scope stack after one command (`namespace` pushes one named frame per
+component, `section` pushes one frame per header component or one anonymous
+frame, `end` pops only when headers match so mismatched `end` cannot wipe
+enclosing `open`/`namespace` frames, `open` extends the innermost scope). -/
 def applyScopeCommand (scopes : List V4Scope) (stx : Syntax) : List V4Scope :=
   let cur := scopes.headD {}
   let k := stx.getKind
@@ -1500,19 +1547,27 @@ def applyScopeCommand (scopes : List V4Scope) (stx : Syntax) : List V4Scope :=
       let ns := structuredComponentsToName (nameToStructuredComponents top.currNamespace ++ [c])
       let sens := if isSensitiveNamespace ns && !top.sensitiveNamespaces.contains ns
         then ns :: top.sensitiveNamespaces else top.sensitiveNamespaces
-      { top with currNamespace := ns, sensitiveNamespaces := sens } :: acc)
+      let hdr := match c with | .str s => some s | .num n => some (toString n)
+      { top with currNamespace := ns, sensitiveNamespaces := sens, header := hdr } :: acc)
       scopes
   else if k == `Lean.Parser.Command.section then
-    let n := match sectionHeaderIdent? stx with
-      | some id => Nat.max 1 (nameToStructuredComponents id).length
-      | none => 1
-    List.replicate n cur ++ scopes
+    match sectionHeaderIdent? stx with
+    | some id =>
+      let comps := nameToStructuredComponents id
+      comps.foldl (fun (acc : List V4Scope) c =>
+        let top := acc.headD cur
+        let hdr := match c with | .str s => some s | .num n => some (toString n)
+        { top with header := hdr } :: acc)
+        scopes
+    | none => { cur with header := some "" } :: scopes
   else if k == `Lean.Parser.Command.end then
-    let n := match endHeaderIdent? stx with
-      | some id => Nat.max 1 (nameToStructuredComponents id).length
-      | none => 1
-    let rest := scopes.drop n
-    if rest.isEmpty then [{}] else rest
+    if (endScopeViolation? scopes stx).isSome then scopes
+    else
+      let n := match endHeaderIdent? stx with
+        | some id => Nat.max 1 (nameToStructuredComponents id).length
+        | none => 1
+      let rest := scopes.drop n
+      if rest.isEmpty then [{}] else rest
   else if k == `Lean.Parser.Command.open then
     scopeAfterOpen cur stx :: scopes.drop 1
   else scopes
@@ -1609,6 +1664,17 @@ def inspectSyntaxV4 (pol : V4Policy) : Nat → V4Scope → IdentSlot → Syntax 
             v4Fail "forbiddenTermKind" s!"disallowed erasure of compiler/FFI attribute {attrName}"
         for child in args.toList.drop 2 do
           inspectSyntaxV4 pol fuel scope .reference child envFind?
+      else if k == `Lean.Parser.Command.derivingClass then
+        unless args.size ≥ 2 && args[1]!.isIdent do
+          v4Fail "forbiddenTermKind" "unsupported deriving class syntax"
+        let clsId := args[1]!.getId
+        if let some e := sourceIdentViolation? clsId then
+          v4Fail "malformedIdentifier" s!"{e}: {clsId}"
+        let cls := stripRootAndPrivatePrefixes clsId
+        unless allowedDerivingClasses.contains cls do
+          v4Fail "forbiddenTermKind" s!"disallowed deriving class {cls}"
+        for child in args.toList.drop 2 do
+          inspectSyntaxV4 pol fuel scope .reference child envFind?
       else if k == `Lean.Parser.Command.export then
         validateExportCommand pol scope stx envFind?
       else if k == `Lean.Parser.Command.open then
@@ -1637,8 +1703,10 @@ def inspectSyntaxV4 (pol : V4Policy) : Nat → V4Scope → IdentSlot → Syntax 
       else if k == `Lean.Parser.Command.mutual then
         unless args.size == 3 do
           v4Fail "forbiddenTermKind" "unsupported mutual-block shape"
-        let mut mutScopes : List V4Scope := [scope]
+        let mut mutScopes : List V4Scope := [{ scope with header := none }]
         for child in args[1]!.getArgs do
+          if let some err := endScopeViolation? mutScopes child then
+            v4Fail "malformedScope" err
           inspectSyntaxV4 pol fuel (mutScopes.headD scope) .reference child envFind?
           mutScopes := applyScopeCommand mutScopes child
       else if k == `Lean.Parser.Command.in && args.size == 3 then
@@ -1761,6 +1829,8 @@ def validateSourceSyntaxV4 (env : Environment) (moduleName : Name) (text : Strin
       parsed := false
       break
     commands := commands + 1
+    if let some err := endScopeViolation? scopes stx then
+      vs := vs.push (fail "malformedScope" err)
     match inspectSyntaxV4 pol depthFuel (scopes.headD {}) .reference stx (fun n => env.find? n) with
     | .ok () => pure ()
     | .error (tag, detail) => vs := vs.push (fail tag detail)
@@ -1801,12 +1871,17 @@ def isAutoParamAuxName (n : Name) : Bool :=
     s == "_autoParam" || isAutoDigitsSuffix s
   | _ => false
 
+/-- Component grammar of lazily realized equation / congruence theorems (must
+always be `.thmInfo`, never an arbitrary `.defnInfo` / `.axiomInfo`). -/
+def isRealizedThmOnlySuffix (s : String) : Bool :=
+  s == "eq_def" || s == "eq_unfold" || s == "congr_simp" || s == "else_eq" ||
+    isDigitsAfterPrefix "eq_" s || isDigitsAfterPrefix "congr_eq_" s
+
 /-- Component grammar of lazily realized equation / matcher / sparse-cases
 helpers. -/
 def isRealizedHelperSuffix (s : String) : Bool :=
-  s == "eq_def" || s == "eq_unfold" || s == "congr_simp" || s == "splitter" || s == "else_eq" ||
-    isDigitsAfterPrefix "eq_" s || isDigitsAfterPrefix "match_" s ||
-    isDigitsAfterPrefix "congr_eq_" s || isDigitsAfterPrefix "_sparseCasesOn_" s
+  isRealizedThmOnlySuffix s || s == "splitter" ||
+    isDigitsAfterPrefix "match_" s || isDigitsAfterPrefix "_sparseCasesOn_" s
 
 /-- Is `n` a lazily realized helper of a declaration that `ownsParent` accepts?
 Some non-empty run of trailing helper components must hang off an owned parent
@@ -1819,6 +1894,18 @@ def isRealizedHelperOf (ownsParent : Name → Bool) (n : Name) : Bool :=
   (List.range run.length).any fun k =>
     let parent := cs.take (cs.length - (k + 1))
     !parent.isEmpty && ownsParent (structuredComponentsToName parent)
+
+/-- Constant-kind-checked realized helper check: equation / congruence /
+`else_eq` helpers must be `.thmInfo`, and matcher / splitter helpers must be
+`.defnInfo` or `.thmInfo` (closing arbitrary `def` squatting of
+`Trusted.<real>.eq_1` by target-role modules). -/
+def isRealizedHelperDeclOf (ownsParent : Name → Bool) (ci : ConstantInfo) : Bool :=
+  isRealizedHelperOf ownsParent ci.name &&
+    (match stripRootAndPrivatePrefixes ci.name with
+     | .str _ last =>
+       if isRealizedThmOnlySuffix last then (ci matches .thmInfo _)
+       else (ci matches .thmInfo _) || (ci matches .defnInfo _)
+     | _ => false)
 
 /-- Pure `Init.*`-declared `Lean.*` proof / loop / arithmetic helpers that
 compiled repository declarations may reference. -/
@@ -2252,7 +2339,7 @@ verifies `Lean.*` helper provenance and type purity when an environment is
 available. -/
 def validateCompiledModuleV4 (moduleName : Name) (consts : Array ConstantInfo)
     (aliases : Array (Name × Name)) (externalAuto : Name → Bool := fun _ => false)
-    (isRealizedHelper : Name → Bool := fun _ => false)
+    (isRealizedHelper : ConstantInfo → Bool := fun _ => false)
     (leanHelperOk : Name → Bool := isAllowedCompiledLeanHelper)
     (aliasTargetViolation? : Name → Option String := fun _ => none) : V4CompiledReport := Id.run do
   let pol := V4Policy.ofModule moduleName
@@ -2267,7 +2354,7 @@ def validateCompiledModuleV4 (moduleName : Name) (consts : Array ConstantInfo)
   for ci in consts do
     unless auth.contains ci.name do
       let (cvs, ok) := validateCompiledConstantV4 pol isAuth ci okRefs
-        (isRealizedHelper ci.name) leanHelperOk
+        (isRealizedHelper ci) leanHelperOk
       vs := vs ++ cvs
       okRefs := ok
   for (a, t) in aliases do
@@ -2343,19 +2430,81 @@ def CompiledAuditReport.reject (r : CompiledAuditReport) (tag : String) (decl : 
 
 def CompiledAuditReport.tags (r : CompiledAuditReport) : List String := violationTags r.violations
 
-/-- Persistent `.olean` extension names that install compile-time code
-execution, compiler overrides, FFI hooks, macros, elaborators, simprocs, or
-syntax extensions; none occur in benign `Trusted` / `Anneal` modules. -/
-def forbiddenCompiledExtensions : List Name := [
-  `Lean.regularInitAttr, `Lean.builtinInitAttr, `Lean.externAttr, `Lean.exportAttr,
-  `Lean.Compiler.implementedByAttr, `Lean.Compiler.CSimp.ext,
-  `Lean.Elab.macroAttribute, `Lean.Elab.Term.termElabAttribute,
-  `Lean.Elab.Command.commandElabAttribute, `Lean.Elab.Tactic.tacticElabAttribute,
-  `Lean.Meta.Simp.simprocExtension, `Lean.Parser.parserExtension,
-  -- A1/A2: `simproc_decl` registers MetaM code without the `simp` attribute,
-  -- and `attributeExtension` registers new attributes whose builders run when
-  -- the module is imported. Neither occurs in the repository corpus.
-  `Lean.Meta.Simp.simprocDeclExt, `Lean.attributeExtension]
+/-- Build a private extension name `_private.<modComps>.0.<tailComps>`. -/
+def mkPrivateExtName (modComps tailComps : List String) : Name :=
+  let head := Name.num (modComps.foldl Name.str (.str .anonymous "_private")) 0
+  tailComps.foldl Name.str head
+
+/-- Persistent extension recording `meta` declarations (`autoParam` tactics).
+Admitted only in non-target modules, bounded by the authenticated `autoParam`
+tactic count of the module (`arr.size ≤ rep.autoTactics`). -/
+def metaExtName : Name :=
+  mkPrivateExtName ["Lean", "Compiler", "MetaAttr"] ["Lean", "metaExt"]
+
+/-- Fail-closed allowlist of persistent `.olean` extensions observed in benign
+`Trusted` / `Anneal` modules. Any non-empty extension outside this allowlist
+(init, extern, implemented_by, csimp, macro, elab, simproc, simprocDeclExt,
+attributeExtension, parserExtension, delabAttribute, appUnexpanderAttribute,
+forged extensions) is rejected structurally without relying on a denylist. -/
+def allowedCompiledExtensions : List Name := [
+  `Lean.Compiler.LCNF.UnreachableBranches.functionSummariesExt,
+  `Lean.Compiler.LCNF.baseExt,
+  `Lean.Compiler.LCNF.impureSigExt,
+  `Lean.Compiler.LCNF.monoExt,
+  `Lean.Compiler.LCNF.monoTypeExt,
+  `Lean.Compiler.LCNF.specExtension,
+  `Lean.Compiler.inlineAttrs,
+  `Lean.Elab.PartialFixpoint.eqnInfoExt,
+  `Lean.Elab.Structural.eqnInfoExt,
+  `Lean.Elab.Term.elabAsElim,
+  `Lean.Elab.WF.eqnInfoExt,
+  `Lean.IR.declMapExt,
+  `Lean.Meta.Ext.extExtension,
+  `Lean.Meta.Grind.grindExt,
+  `Lean.Meta.Match.Extension.extension,
+  `Lean.Meta.Monotonicity.monotoneExt,
+  `Lean.Meta.completionBlackListExt,
+  `Lean.Meta.congrKindsExt,
+  `Lean.Meta.instanceExtension,
+  `Lean.Meta.matcherLikeExt,
+  `Lean.Meta.simpExtension,
+  `Lean.aliasExtension,
+  `Lean.auxRecExt,
+  `Lean.backwardDefeqAttr,
+  `Lean.classExtension,
+  `Lean.declRangeExt,
+  `Lean.defeqAttr,
+  `Lean.deprecatedModuleExt,
+  `Lean.docStringExt,
+  `Lean.matchPatternAttr,
+  `Lean.noConfusionExt,
+  `Lean.noncomputableExt,
+  `Lean.projectionFnInfoExt,
+  `Lean.protectedExt,
+  mkPrivateExtName ["Lean", "AuxRecursor"] ["Lean", "sparseCasesOnExt"],
+  mkPrivateExtName ["Lean", "Compiler", "LCNF", "MonoTypes"]
+    ["Lean", "Compiler", "LCNF", "trivialStructureInfoExt"],
+  mkPrivateExtName ["Lean", "Compiler", "LCNF", "Specialize"]
+    ["Lean", "Compiler", "LCNF", "Specialize", "specCacheExt"],
+  mkPrivateExtName ["Lean", "Compiler", "LCNF", "ToImpureType"]
+    ["Lean", "Compiler", "LCNF", "ctorLayoutExt"],
+  mkPrivateExtName ["Lean", "Compiler", "LCNF", "ToImpureType"]
+    ["Lean", "Compiler", "LCNF", "impureTrivialStructureInfoExt"],
+  mkPrivateExtName ["Lean", "Compiler", "LCNF", "ToImpureType"]
+    ["Lean", "Compiler", "LCNF", "impureTypeExt"],
+  mkPrivateExtName ["Lean", "Compiler", "ModPkgExt"] ["Lean", "modPkgExt"],
+  mkPrivateExtName ["Lean", "DocString", "Extension"] ["Lean", "moduleDocExt"],
+  mkPrivateExtName ["Lean", "ExtraModUses"] ["Lean", "extraModUses"],
+  mkPrivateExtName ["Lean", "Meta", "Constructions", "SparseCasesOn"]
+    ["Lean", "Meta", "sparseCasesOnInfoExt"],
+  mkPrivateExtName ["Lean", "Meta", "MethodSpecs"] ["Lean", "methodSpecsAttr"],
+  mkPrivateExtName ["Lean", "Namespace"] ["Lean", "namespacesExt"],
+  mkPrivateExtName ["Lean", "Structure"] ["Lean", "structureExt"],
+  mkPrivateExtName ["Lean", "Util", "CollectAxioms"] ["Lean", "exportedAxiomsExt"],
+  `recExt,
+  `reducibilityCore,
+  `sineQueNon,
+  `symbolFrequency]
 
 /-- Run the V1–V4 reference validators over the compiled contents of `targets`
 inside `env`. With `strictReplay`, every non-toolchain module of `env` must be a
@@ -2374,6 +2523,7 @@ def auditCompiledModules (env : Environment) (targets : Array Name) (allowClassi
   -- V2 / V4: module, import, constant-table, extra-const, and extension checks.
   let mut cands : Array ConstantInfo := #[]
   let mut aliasTargets : Array Name := #[]
+  let mut metaEntryCounts : Std.HashMap Name Nat := {}
   for (t, i) in idxs do
     let data := env.header.moduleData[i]!
     unless nameComponentsWellFormed .module t do
@@ -2400,9 +2550,10 @@ def auditCompiledModules (env : Environment) (targets : Array Name) (allowClassi
       unless nameComponentsWellFormed .compiledDecl ci.name do
         r := r.reject "malformedDeclName" ci.name
           s!"{ci.name}: declaration name is not component-wise well formed"
-    -- Scan raw `ModuleData.entries` to catch duplicate extension keys (which
-    -- silently shadow `getModuleEntries` in Lean 4.34.1) and non-empty
-    -- compiler-override / compile-time-execution / syntax-extension entries.
+    -- Scan raw `ModuleData.entries` fail-closed: reject duplicate extension
+    -- keys (which silently shadow `getModuleEntries` in Lean 4.34.1) and any
+    -- non-empty extension outside `allowedCompiledExtensions` (tracking
+    -- `metaExt` separately against the authenticated `autoParam` count).
     let mut seenExts : NameSet := {}
     for (extName, arr) in data.entries do
       if seenExts.contains extName then
@@ -2410,9 +2561,12 @@ def auditCompiledModules (env : Environment) (targets : Array Name) (allowClassi
           s!"{t}: duplicate ModuleData.entries key {extName}"
       else
         seenExts := seenExts.insert extName
-      if !arr.isEmpty && forbiddenCompiledExtensions.contains extName then
-        r := r.reject "forbiddenCompiledExtension" t
-          s!"{t}: non-empty forbidden extension {extName} ({arr.size} entries)"
+      if !arr.isEmpty then
+        if extName == metaExtName then
+          metaEntryCounts := metaEntryCounts.insert t (metaEntryCounts.getD t 0 + arr.size)
+        else unless allowedCompiledExtensions.contains extName do
+          r := r.reject "forbiddenCompiledExtension" t
+            s!"{t}: non-empty unlisted extension {extName} ({arr.size} entries)"
     for (_, tgt) in aliasExtension.getModuleEntries env i do
       aliasTargets := aliasTargets.push tgt
     cands := cands ++ data.constants
@@ -2482,11 +2636,11 @@ def auditCompiledModules (env : Environment) (targets : Array Name) (allowClassi
              dv.safety == .safe && dv.levelParams.isEmpty &&
              dv.type == .const ``Lean.Syntax []
          | _, _ => false))
-  let realizedTrustedHelper (n : Name) : Bool :=
-    isRealizedHelperOf (fun p =>
+  let realizedTrustedHelper (ci : ConstantInfo) : Bool :=
+    isRealizedHelperDeclOf (fun p =>
       match originModule? env p with
       | some m => moduleRoleOf m == .trusted
-      | none => false) n
+      | none => false) ci
   let aliasTargetViolation? (target : Name) : Option String :=
     match env.find? target with
     | none => some "alias target is absent from the loaded environment"
@@ -2510,6 +2664,10 @@ def auditCompiledModules (env : Environment) (targets : Array Name) (allowClassi
     let aliases := aliasExtension.getModuleEntries env i
     let rep := validateCompiledModuleV4 t data.constants aliases externalAuto
       realizedTrustedHelper leanHelperOk aliasTargetViolation?
+    let metaCnt := metaEntryCounts.getD t 0
+    if metaCnt > 0 && (moduleRoleOf t == .target || metaCnt > rep.autoTactics) then
+      r := r.reject "forbiddenCompiledExtension" t
+        s!"{t}: disallowed metaExt entries ({metaCnt} > {rep.autoTactics} authenticated autoParams)"
     r := { r with autoTactics := r.autoTactics + rep.autoTactics,
                   aliases := r.aliases + rep.aliases,
                   violations := r.violations ++ rep.violations.filter fun v =>
@@ -2897,6 +3055,27 @@ def opForge (j : Json) : IO Json := do
         ("path", Json.str path.toString),
         ("smuggledExtensions", Json.num (JsonNumber.fromNat smuggled.size)),
         ("declarations", Json.arr #[nameToComponentsJson `V4ForgedSmuggledExtensions.benign])])
+      -- Also forge `V4ForgedUnlistedExtension`: copy `delabAttribute` (unlisted
+      -- in any denylist) and `metaExt` (forbidden in target-role modules) from
+      -- the donor module into a module importing only `Init.Core`.
+      let unlisted := srcData.entries.filter fun (en, arr) =>
+        (en == `Lean.PrettyPrinter.Delaborator.delabAttribute || en == metaExtName) &&
+          !arr.isEmpty
+      let unMod := `V4ForgedUnlistedExtension
+      let unPath := (System.FilePath.mk dir / "V4ForgedUnlistedExtension").withExtension "olean"
+      let unData : ModuleData := {
+        isModule := false
+        imports := #[
+          { module := `Init.Core, importAll := false, isExported := true, isMeta := false }]
+        constNames := #[`V4ForgedUnlistedExtension.benign]
+        constants := #[mkDefn `V4ForgedUnlistedExtension.benign natConst natZeroConst .safe]
+        extraConstNames := #[]
+        entries := unlisted }
+      saveModuleData unPath unMod unData
+      out := out.push (Json.mkObj [("module", Json.str unMod.toString),
+        ("path", Json.str unPath.toString),
+        ("unlistedExtensions", Json.num (JsonNumber.fromNat unlisted.size)),
+        ("declarations", Json.arr #[nameToComponentsJson `V4ForgedUnlistedExtension.benign])])
   return Json.mkObj [("ok", Json.bool true), ("modules", Json.arr out)]
 
 /-- `name-probe`: renderings and structured verdicts of explicitly forged names.
@@ -3683,6 +3862,18 @@ tags=[replayShadowsBase]
                hints := .opaque, safety := .safe })
   (.defnInfo { name := `HintT, levelParams := [], type := natConst, value := natZeroConst,
                hints := .abbrev, safety := .safe })
+-- B3 V3 regression: forged asymmetric `pv.all` cannot smuggle an unrelated
+-- companion into `mutualSiblings`.
+#guard violationTags (preReplaySafeFilter (fun _ => none) #[
+  .defnInfo { name := `asymA, levelParams := [], type := natToNat,
+              value := .lam `n natConst (.bvar 0) .default, hints := .opaque,
+              safety := .safe, all := [`asymA, `asymB] },
+  .defnInfo { name := `asymB, levelParams := [], type := natToNat,
+              value := .lam `n natConst (.bvar 0) .default, hints := .opaque,
+              safety := .safe, all := [`asymB] },
+  mkDefn (.str `asymA "_unsafe_rec") natToNat (etaCall (.str `asymB "_unsafe_rec")) .partial,
+  mkDefn (.str `asymB "_unsafe_rec") natToNat (etaCall (.str `asymB "_unsafe_rec"))
+    .partial]).violations == ["forgedUnsafeRecCompanion"]
 
 /-! The production insertion rule
 (`unless isCompanion do replayLocals := … insert`) puts `unsafe` / `partial`
@@ -3993,7 +4184,19 @@ def v4SourceCases : List (String × Name × String) := [
   ("b2-theory-guard-control", `Anneal.M, "#guard (1 + 1 == 2)"),
   ("b2-target-notation", `Workspace.M, "local notation \"bad\" => 0"),
   ("b2-theory-global-notation", `Anneal.M, "notation \"bad\" => 0"),
-  ("b2-theory-local-notation-control", `Anneal.M, "local notation \"okNot\" => 0")]
+  ("b2-theory-local-notation-control", `Anneal.M, "local notation \"okNot\" => 0"),
+  -- B3: unbalanced/mismatched `end` scope desync, `derivingClass` allowlist,
+  -- and pretty-printer / widget elaborator attributes.
+  ("b3-end-wipes-open-std", `Workspace.M, "open Std\nend\ndef f := Async.block"),
+  ("b3-end-mismatch-wipes-open-std", `Workspace.M,
+    "namespace A\nopen Std\nend Bogus\ndef f := Async.block\nend A"),
+  ("b3-section-match-control", `Workspace.M, "section A.B\ndef f : Nat := 0\nend A.B"),
+  ("b3-deriving-typename", `Workspace.M, "structure S where\n  x : Nat\nderiving TypeName"),
+  ("b3-deriving-instance-typename", `Workspace.M, "deriving instance TypeName for Nat"),
+  ("b3-deriving-control", `Workspace.M,
+    "structure S where\n  x : Nat\nderiving DecidableEq, Repr"),
+  ("b3-attr-delab", `Workspace.M, "@[delab app.Nat.succ] def f : Nat := 0"),
+  ("b3-attr-app-unexpander", `Workspace.M, "@[app_unexpander Nat.succ] def f : Nat := 0")]
 
 /--
 info: a-export-lean: ok=false parsed=true commands=3 tags=[forbiddenExport]
@@ -4169,6 +4372,17 @@ b2-target-notation: ok=false parsed=true commands=1 tags=[forbiddenTermKind]
 b2-theory-global-notation: ok=false parsed=true commands=1
 tags=[forbiddenTermKind]
 b2-theory-local-notation-control: ok=true parsed=true commands=1 tags=[]
+b3-end-wipes-open-std: ok=false parsed=true commands=3
+tags=[forbiddenNamespaceRef, malformedScope]
+b3-end-mismatch-wipes-open-std: ok=false parsed=true commands=5
+tags=[forbiddenNamespaceRef, malformedScope]
+b3-section-match-control: ok=true parsed=true commands=3 tags=[]
+b3-deriving-typename: ok=false parsed=true commands=1 tags=[forbiddenTermKind]
+b3-deriving-instance-typename: ok=false parsed=true commands=1
+tags=[forbiddenTermKind]
+b3-deriving-control: ok=true parsed=true commands=1 tags=[]
+b3-attr-delab: ok=false parsed=true commands=1 tags=[forbiddenTermKind]
+b3-attr-app-unexpander: ok=false parsed=true commands=1 tags=[forbiddenTermKind]
 -/
 #guard_msgs in
 #eval show CoreM Unit from do
@@ -4184,9 +4398,11 @@ def autoParamType (tac : Expr) : Expr :=
 def v4Compiled (moduleName : Name) (consts : List ConstantInfo)
     (aliases : List (Name × Name) := [])
     (leanHelperOk : Name → Bool := isAllowedCompiledLeanHelper)
-    (aliasTargetViolation? : Name → Option String := fun _ => none) : String :=
+    (aliasTargetViolation? : Name → Option String := fun _ => none)
+    (isRealizedHelper : ConstantInfo → Bool := fun _ => false) : String :=
   let r := validateCompiledModuleV4 moduleName consts.toArray aliases.toArray
-    (leanHelperOk := leanHelperOk) (aliasTargetViolation? := aliasTargetViolation?)
+    (isRealizedHelper := isRealizedHelper) (leanHelperOk := leanHelperOk)
+    (aliasTargetViolation? := aliasTargetViolation?)
   s!"ok={r.ok} autoTactics={r.autoTactics} tags={r.tags}"
 
 def defOf (n : Name) (value : Expr := natZeroConst) : ConstantInfo := mkDefn n natConst value .safe
@@ -4304,7 +4520,13 @@ def v4CompiledCases : List (String × String) := [
        mkPreresolvedIdentLit ["x"] (mkPreresolvedDeclFields (mkNameLit ["Nat"]) ["head!"])]))]),
   ("b2-ref-unsafe-cast", v4Compiled `Anneal.M [defOf `Anneal.M.p (mkConst `unsafeCast)]),
   ("b2-alias-unsafe-target", v4Compiled `Workspace.M [] [(`Workspace.m, `Array.mapMUnsafe)]
-    (aliasTargetViolation? := fun t => if t == `Array.mapMUnsafe then some "unsafe" else none))]
+    (aliasTargetViolation? := fun t => if t == `Array.mapMUnsafe then some "unsafe" else none)),
+  -- B3 V4 compiled regressions: `realizedTrustedHelper` constant-kind check.
+  ("b3-realized-trusted-eq-def-squat", v4Compiled `Workspace.M [defOf `Trusted.f.eq_1]
+    (isRealizedHelper := isRealizedHelperDeclOf (· == `Trusted.f))),
+  ("b3-realized-trusted-eq-thm-control", v4Compiled `Workspace.M
+    [mkThm `Trusted.f.eq_1 (mkConst ``True) (mkConst ``True.intro)]
+    (isRealizedHelper := isRealizedHelperDeclOf (· == `Trusted.f)))]
 
 /--
 info: squat-proof-foreign-module: ok=false autoTactics=0
@@ -4379,6 +4601,9 @@ b2-auto-preresolved-decl-field-bang: ok=false autoTactics=0
 tags=[forbiddenNamespaceRef, rogueSyntaxDeclaration]
 b2-ref-unsafe-cast: ok=false autoTactics=0 tags=[forbiddenPureOrUtilIdent]
 b2-alias-unsafe-target: ok=false autoTactics=0 tags=[forbiddenExport]
+b3-realized-trusted-eq-def-squat: ok=false autoTactics=0
+tags=[reservedRootSquat]
+b3-realized-trusted-eq-thm-control: ok=true autoTactics=0 tags=[]
 -/
 #guard_msgs in
 #eval do
@@ -4421,11 +4646,11 @@ axioms=#[Classical.choice, Quot.sound, propext] violations=0
 Anneal.NatBitwise (constructive, strict replay): modules=1 declarations=14
 companions=0 replayed=14 autoTactics=0 aliases=0 axioms=#[Quot.sound, propext]
 violations=0
-Anneal.MirLiftCore (module): modules=1 declarations=2649 companions=15
-replayed=0 autoTactics=42 aliases=0 axioms=#[Classical.choice, Quot.sound,
+Anneal.MirLiftCore (module): modules=1 declarations=2567 companions=15
+replayed=0 autoTactics=30 aliases=0 axioms=#[Classical.choice, Quot.sound,
 propext] violations=0
-Trusted + Anneal corpus: modules=94 declarations=54127 companions=916 replayed=0
-autoTactics=363 aliases=817 axioms=#[Classical.choice, Quot.sound, propext]
+Trusted + Anneal corpus: modules=94 declarations=53017 companions=916 replayed=0
+autoTactics=304 aliases=817 axioms=#[Classical.choice, Quot.sound, propext]
 violations=2
 corpus findings: tags=[malformedRootOrPrivate]
 knownTruePositives=[Anneal.Scalars._root_.Trusted.Rustc.V2026_06_01.MirAst.ScalarInt.ofBitVec,

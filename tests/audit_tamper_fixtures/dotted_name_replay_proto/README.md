@@ -160,7 +160,7 @@ parent's safety.
 
 ### V4: source and compiled payloads
 
-Production `preflight` accepts all 22 tamper sources; `TrustedBoundary` accepts
+Production `preflight` accepts all 23 tamper sources; `TrustedBoundary` accepts
 every compiled V4 payload in every role, and `OleanEnvAuditor` accepts every
 compiled V4 payload except `Anneal.V4ForgedAutoSquat` (where it rejects only
 `Lean.Elab.squat._auto_1` via `compilerOverrideAttribute` while missing
@@ -169,11 +169,11 @@ via `partialOrUnsafeRecDependency` on `Lean.Syntax.getTailPos?`).
 
 | Sub-vector | Payloads | Reference verdict |
 | --- | --- | --- |
-| V4a | `export Lean (Expr)`, unsafe/unapproved alias targets (`export Array (mapMUnsafe)`), duplicate `ModuleData.entries` shadowing `aliasExtension`, re-exported pointer/panic/`Init.Meta` helpers, aliases under `Proof` / `Expected` / `Trusted` (including via `section A.B; end A.B` scope tracking) | `forbiddenExport`, `duplicateExtensionEntries` |
+| V4a | `export Lean (Expr)`, unsafe/unapproved alias targets (`export Array (mapMUnsafe)`), duplicate `ModuleData.entries` shadowing `aliasExtension`, re-exported pointer/panic/`Init.Meta` helpers, aliases under `Proof` / `Expected` / `Trusted` (including via `section A.B; end A.B` and strict `end`-header scope tracking) | `forbiddenExport`, `duplicateExtensionEntries`, `malformedScope` |
 | V4b | `:= by tac` binders, explicit `autoParam` / `optParam`, rogue `Lean.Syntax` declarations, `_auto_1` root squatting, `hygieneInfo` wrappers, and forbidden preresolved namespace/field targets | `autoParamInjection`, `rogueSyntaxDeclaration`, `reservedRootSquat` |
-| V4c | `default_or_ofNonempty%`, `value_of%`, sibling `%`-term macros (`type_of%`, `decl_name%`, `no_implicit_lambda%`, `struct_inst_default%`), `dbg_trace`, `include_str`, `Init.Meta` / `Init.System` / `IO` / `Std.Async` / `Std.Http` / umbrella imports & refs (source and `.olean`), `open … renaming` target/hiding spoofing, `mutual` + `open`, term/tactic `open … in`, `macro` / `syntax` / `simproc` / `bv_decide` / elaborator attributes and compiled extension entries | `forbiddenTermKind`, `forbiddenImport`, `forbiddenNamespaceRef`, `forbiddenCompiledExtension` |
+| V4c | `default_or_ofNonempty%`, `value_of%`, sibling `%`-term macros (`type_of%`, `decl_name%`, `no_implicit_lambda%`, `struct_inst_default%`), `dbg_trace`, `include_str`, `Init.Meta` / `Init.System` / `IO` / `Std.Async` / `Std.Http` / umbrella imports & refs (source and `.olean`), `open … renaming` target/hiding spoofing, `mutual` + `open`, term/tactic `open … in`, unbalanced/mismatched `end` scope wipes, `deriving` handler injection (`TypeName`), `macro` / `syntax` / `simproc` / `bv_decide` / elaborator & delaborator attributes, and fail-closed `.olean` extension allowlist + target-role `metaExt` guard | `forbiddenTermKind`, `forbiddenImport`, `forbiddenNamespaceRef`, `forbiddenCompiledExtension`, `malformedScope` |
 | V4d | The eleven pointer-inspection helpers, `unsafeCast` / kernel escapes, the panic primitives, `!` helpers | `forbiddenPureOrUtilIdent`, `forbiddenPanicRef` |
-| V4e | Declarations, namespaces (including top-level `namespace _root_`), `open`, `let rec` / `where` (including `letEqnsDecl` match equations), structure constructors (`_root_.Proof.mk ::`), and aliases under reserved roots; `_root_` and `_private` smuggling | `reservedRootSquat`, `malformedRootOrPrivate` |
+| V4e | Declarations, namespaces (including top-level `namespace _root_`), `open`, `let rec` / `where` (including `letEqnsDecl` match equations), structure constructors (`_root_.Proof.mk ::`), fake non-theorem `Trusted.<real>.eq_1` helpers, and aliases under reserved roots; `_root_` and `_private` smuggling | `reservedRootSquat`, `malformedRootOrPrivate` |
 
 Positive controls stay accepted: `{ panic := … }`, `(x).panic`, `.panic`,
 `.outOfBounds`, constructor and field declarations of those names, a neutral
@@ -192,8 +192,8 @@ validators interpreted rather than compiled.
 | --- | --- | --- |
 | `Trusted.MirSemantics` and its imports, strict replay | 21 modules, 7625 declarations, 7333 replayed, 292 companions | 0 |
 | `Anneal.NatBitwise`, constructive, strict replay | 14 declarations | 0 |
-| `Anneal.MirLiftCore` | 2649 declarations | 0 |
-| All `Trusted` and `Anneal` modules | 94 modules, 54127 declarations, 916 companions, 363 `autoParam` tactics, 817 aliases | 2 |
+| `Anneal.MirLiftCore` | 2567 declarations | 0 |
+| All `Trusted` and `Anneal` modules | 94 modules, 53017 declarations, 916 companions, 304 `autoParam` tactics, 817 aliases | 2 |
 | `trusted/lean` sources | 40 files, 2894 commands | 0 |
 | `theory/Anneal` sources | 168 files, 32432 commands | 10 files |
 
