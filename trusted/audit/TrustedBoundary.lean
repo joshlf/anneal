@@ -839,7 +839,7 @@ def applyPreflightCommand (env : Environment) (idx : PreflightIndex) (moduleName
             fail s!"[forbiddenAttributeTarget] attribute target {idStx.getId} resolves to forbidden {c}"
       return st
     if k == ``Parser.Command.declaration || k == `Lean.Parser.Command.notation ||
-        k == `Lean.Parser.Command.mixfix then
+        k == `Lean.Parser.Command.mixfix || k == ``Parser.Command.deriving then
       let decl := stx[1]
       match (if k == ``Parser.Command.declaration then declIdIdent? decl else none) with
       | some id => checkDeclaredName moduleName st.currNs id true
