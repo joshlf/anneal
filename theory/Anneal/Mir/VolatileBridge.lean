@@ -1667,8 +1667,12 @@ theorem witness_p0_2_and_p1_non_vacuity :
         (.some wBody) = MirStepNode.step s2 ∧
       (lookupGlobalAlloc s2.memory.globals 105).map (·.bytes) =
         .some [some 0x42, none, none, none] ∧
-      ∃ v', normalizeRawPtrLoadedValue? wLayouts { kind := .adt "vb::MaybeUninitU32" [], layoutIdx := 6 }
-        [.init 0x42 none, .uninit, .uninit, .uninit] .uninit = .some v' ∧ valueContainsUninit v' = false) := by
+      let vLive : Value := .aggregate 0 [.unit,
+        .aggregate 0 [.scalar ⟨0x42, 1⟩, .scalar ⟨0, 0⟩, .scalar ⟨0, 0⟩, .scalar ⟨0, 0⟩]]
+      get? s1.frame.locals 11 = .some (.init vLive) ∧
+      normalizeRawPtrLoadedValue? wLayouts { kind := .adt "vb::MaybeUninitU32" [], layoutIdx := 6 }
+        [.init 0x42 none, .uninit, .uninit, .uninit] vLive = .some vLive ∧
+      valueContainsUninit vLive = false) := by
   refine ⟨rfl,
           writeRawPtrEndpointBytes_immutable_global_ub wState wState.frame.locals wBody.localDecls wLayouts
             ⟨101, 0⟩ [.init 7 none, .init 0 none, .init 0 none, .init 0 none] _
@@ -1808,9 +1812,11 @@ theorem witness_p0_2_and_p1_non_vacuity :
       exact ⟨_, rfl⟩
     exact ⟨hNullVolLoad, hNullNvLoad, hNullZstLoad, hNullNvStore, hNullVolStore, hNullZstStore⟩
   case hMaybe =>
-    exact ⟨_, _, rfl, rfl, rfl, .aggregate 0 [.unit], rfl,
+    let vLive : Value := .aggregate 0 [.unit,
+      .aggregate 0 [.scalar ⟨0x42, 1⟩, .scalar ⟨0, 0⟩, .scalar ⟨0, 0⟩, .scalar ⟨0, 0⟩]]
+    exact ⟨_, _, rfl, rfl, rfl, rfl, rfl,
       normalizeRawPtrLoadedValue_no_uninit wLayouts { kind := .adt "vb::MaybeUninitU32" [], layoutIdx := 6 }
-        [.init 0x42 none, .uninit, .uninit, .uninit] .uninit (.aggregate 0 [.unit]) rfl⟩
+        [.init 0x42 none, .uninit, .uninit, .uninit] vLive vLive rfl⟩
   · exact writeRawPtrIntrinsicReturn_global_deref_imm_nonzero_ub wState wBody.localDecls wLayouts
       wState.frame.locals 7 [] 1 (.scalar ⟨1, 4⟩) (.ptr ⟨101, 0⟩ 8) ⟨101, 0⟩
       (wImmGlobal 101 [some 1, some 0, some 0, some 0] 4)
@@ -3351,8 +3357,11 @@ theorem witness_p0_2_and_p1_non_vacuity :
         (.some wBody) = MirStepNode.step s2 ∧
       (lookupGlobalAlloc s2.memory.globals 105).map (·.bytes) =
         .some [some 0x42, none, none, none] ∧
+      let vLive : Value := .aggregate 0 [.unit,
+        .aggregate 0 [.scalar ⟨0x42, 1⟩, .scalar ⟨0, 0⟩, .scalar ⟨0, 0⟩, .scalar ⟨0, 0⟩]]
+      get? s1.frame.locals 11 = .some (.init vLive) ∧
       normalizeRawPtrLoadedValue? wLayouts { kind := .adt "vb::MaybeUninitU32" [], layoutIdx := 6 }
-        [.init 0x42 none, .uninit, .uninit, .uninit] (.aggregate 0 [.unit]) = .some (.aggregate 0 [.unit])) := by
+        [.init 0x42 none, .uninit, .uninit, .uninit] vLive = .some vLive) := by
   refine ⟨rfl,
           writeRawPtrEndpointBytes_immutable_global_ub wState wState.frame.locals wBody.localDecls wLayouts
             ⟨101, 0⟩ [.init 7 none, .init 0 none, .init 0 none, .init 0 none] _
@@ -3492,7 +3501,7 @@ theorem witness_p0_2_and_p1_non_vacuity :
       exact ⟨_, rfl⟩
     exact ⟨hNullVolLoad, hNullNvLoad, hNullZstLoad, hNullNvStore, hNullVolStore, hNullZstStore⟩
   case hMaybe =>
-    exact ⟨_, _, rfl, rfl, rfl, normalizeRawPtrLoadedValue_v08_id _ _ _ _⟩
+    exact ⟨_, _, rfl, rfl, rfl, rfl, normalizeRawPtrLoadedValue_v08_id _ _ _ _⟩
   · exact writeRawPtrIntrinsicReturn_global_deref_imm_nonzero_ub wState wBody.localDecls wLayouts
       wState.frame.locals 7 [] 1 (.scalar ⟨1, 4⟩) (.ptr ⟨101, 0⟩ 8) ⟨101, 0⟩
       (wImmGlobal 101 [some 1, some 0, some 0, some 0] 4)

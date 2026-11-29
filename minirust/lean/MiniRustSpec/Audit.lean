@@ -20359,6 +20359,184 @@ open MiniRustSpec MiniRustSpec.UnalignedVolatileMR in
 example :
     @V06.globalToMRBytes = (fun _P ga => ga.bytes.map V06.globalByteToMR) := rfl
 
+open MiniRustSpec MiniRustSpec.UnalignedVolatileMR in
+example :
+    @V08.globalToMRBytes = (fun _P ga => ga.bytes.map V08.globalByteToMR) := rfl
+
+open MiniRustSpec MiniRustSpec.UnalignedVolatileMR in
+example :
+    mrCopy = (fun m dst src count ty => do
+      let layout ← Interp.Type.layout ty
+      let size ← Interp.LayoutStrategy.expect_size layout "volatile copy of a sized type"
+      let align ← Interp.LayoutStrategy.expect_align layout "volatile copy of a sized type"
+      let (bytes, cm) ← Interp.CM.load m.mem src ⟨count * size.bytes⟩ align .None
+      let cm' ← Interp.CM.store cm dst bytes align .None
+      pure { m with mem := cm' }) := rfl
+
+open MiniRustSpec MiniRustSpec.UnalignedVolatileMR in
+example :
+    mrCopyTB = (fun m dst src count ty => do
+      let layout ← Interp.Type.layout ty
+      let size ← Interp.LayoutStrategy.expect_size layout "volatile copy of a sized type"
+      let align ← Interp.LayoutStrategy.expect_align layout "volatile copy of a sized type"
+      let (bytes, cm) ← Interp.ConcurrentMemory.load m.mem src ⟨count * size.bytes⟩ align .None
+      let cm' ← Interp.ConcurrentMemory.store cm dst bytes align .None
+      pure { m with mem := cm' }) := rfl
+
+open MiniRustSpec MiniRustSpec.UnalignedVolatileMR in
+example :
+    mrSet = (fun m dst val count ty => do
+      let layout ← Interp.Type.layout ty
+      let size ← Interp.LayoutStrategy.expect_size layout "volatile set of a sized type"
+      let align ← Interp.LayoutStrategy.expect_align layout "volatile set of a sized type"
+      let cm' ← Interp.CM.store m.mem dst (List.replicate (count * size.bytes) (.Init val none))
+        align .None
+      pure { m with mem := cm' }) := rfl
+
+open MiniRustSpec MiniRustSpec.UnalignedVolatileMR in
+example :
+    mrSetTB = (fun m dst val count ty => do
+      let layout ← Interp.Type.layout ty
+      let size ← Interp.LayoutStrategy.expect_size layout "volatile set of a sized type"
+      let align ← Interp.LayoutStrategy.expect_align layout "volatile set of a sized type"
+      let cm' ← Interp.ConcurrentMemory.store m.mem dst
+        (List.replicate (count * size.bytes) (.Init val none)) align .None
+      pure { m with mem := cm' }) := rfl
+
+open MiniRustSpec MiniRustSpec.UnalignedVolatileMR in
+example (data : List (Gen.AbstractByte Gen.TreeBorrowsProvenance)) (base : Int) :
+    mkMachTBStack3 data base =
+      { prog := mrProg,
+        mem :=
+          { memory :=
+              { params := { implicit_writes := false },
+                mem :=
+                  { allocations :=
+                      [{ data := data, addr := base, align := ⟨1⟩, kind := .Stack, live := true,
+                         extra :=
+                           { root :=
+                               { children :=
+                                   [{ children := [],
+                                      permissions := List.replicate data.length (.Unprot .Disabled),
+                                      «protected» := .No },
+                                    { children := [],
+                                      permissions := List.replicate data.length (.Prot (.Frozen true)),
+                                      «protected» := .Strong }],
+                                 permissions := List.replicate data.length (.Unprot .Unique),
+                                 «protected» := .No } } }],
+                    _phantom := ⟨⟩ } },
+            accesses := [] },
+        intptrcast := { exposed := ⟨[]⟩ },
+        threads := [], active_thread := 0, synchronized_threads := ⟨[]⟩, locks := [],
+        global_ptrs := ⟨[]⟩, fn_ptrs := ⟨[]⟩, vtable_ptrs := ⟨[]⟩,
+        stdout := ⟨[]⟩, stderr := ⟨[]⟩ } := rfl
+
+open MiniRustSpec MiniRustSpec.UnalignedVolatileMR in
+example :
+    V06.RelStackTB3 = (fun (s : Trusted.Rustc.V2026_06_01.MirSemantics.MachineState)
+        (locIdx tagDis tagFroz tagUniq : Nat) (bs : List UInt8)
+        (m : Interp.Mach) (mtb : Interp.MachTB) =>
+      Trusted.Sequence.get? s.frame.locals locIdx =
+        .some (.init (.aggregate 0 (bs.map (fun b => .scalar ⟨b.toNat, 1⟩)))) ∧
+      (∃ bD bF bU pId,
+        Trusted.Rustc.V2026_06_01.MirSemantics.lookupBorrow s.memory.borrows tagDis = .some bD ∧ bD.targetLocal = locIdx ∧ bD.perm = .disabled ∧
+        bD.rangeOffset = 0 ∧ bD.rangeLen = bs.length ∧
+        Trusted.Rustc.V2026_06_01.MirSemantics.lookupBorrow s.memory.borrows tagFroz = .some bF ∧ bF.targetLocal = locIdx ∧ bF.perm = .frozen ∧
+        bF.rangeOffset = 0 ∧ bF.rangeLen = bs.length ∧ bF.protector = .some pId ∧ pId ∈ s.memory.activeProtectors ∧
+        Trusted.Rustc.V2026_06_01.MirSemantics.lookupBorrow s.memory.borrows tagUniq = .some bU ∧ bU.targetLocal = locIdx ∧ bU.perm = .unique ∧
+        bU.rangeOffset = 0 ∧ bU.rangeLen = bs.length) ∧
+      (∃ aM, m.mem.memory.allocations = [aM] ∧ aM.kind = .Stack ∧ aM.live = true ∧ aM.data = mrPlain bs) ∧
+      (∃ aTB, mtb.mem.memory.mem.allocations = [aTB] ∧ aTB.kind = .Stack ∧ aTB.live = true ∧ aTB.data = mrPlain bs ∧
+        aTB.extra.root =
+          { children :=
+              [{ children := [], permissions := List.replicate bs.length (.Unprot .Disabled), «protected» := .No },
+               { children := [], permissions := List.replicate bs.length (.Prot (.Frozen true)), «protected» := .Strong }],
+            permissions := List.replicate bs.length (.Unprot .Unique),
+            «protected» := .No })) := rfl
+
+open MiniRustSpec MiniRustSpec.UnalignedVolatileMR in
+example :
+    V08.RelStackTB3 = (fun (s : Trusted.Rustc.V2026_08_01.MirSemantics.MachineState)
+        (locIdx tagDis tagFroz tagUniq : Nat) (bs : List UInt8)
+        (m : Interp.Mach) (mtb : Interp.MachTB) =>
+      Trusted.Sequence.get? s.frame.locals locIdx =
+        .some (.init (.aggregate 0 (bs.map (fun b => .scalar ⟨b.toNat, 1⟩)))) ∧
+      (∃ bD bF bU pId,
+        Trusted.Rustc.V2026_08_01.MirSemantics.lookupBorrow s.memory.borrows tagDis = .some bD ∧ bD.targetLocal = locIdx ∧ bD.perm = .disabled ∧
+        bD.rangeOffset = 0 ∧ bD.rangeLen = bs.length ∧
+        Trusted.Rustc.V2026_08_01.MirSemantics.lookupBorrow s.memory.borrows tagFroz = .some bF ∧ bF.targetLocal = locIdx ∧ bF.perm = .frozen ∧
+        bF.rangeOffset = 0 ∧ bF.rangeLen = bs.length ∧ bF.protector = .some pId ∧ pId ∈ s.memory.activeProtectors ∧
+        Trusted.Rustc.V2026_08_01.MirSemantics.lookupBorrow s.memory.borrows tagUniq = .some bU ∧ bU.targetLocal = locIdx ∧ bU.perm = .unique ∧
+        bU.rangeOffset = 0 ∧ bU.rangeLen = bs.length) ∧
+      (∃ aM, m.mem.memory.allocations = [aM] ∧ aM.kind = .Stack ∧ aM.live = true ∧ aM.data = mrPlain bs) ∧
+      (∃ aTB, mtb.mem.memory.mem.allocations = [aTB] ∧ aTB.kind = .Stack ∧ aTB.live = true ∧ aTB.data = mrPlain bs ∧
+        aTB.extra.root =
+          { children :=
+              [{ children := [], permissions := List.replicate bs.length (.Unprot .Disabled), «protected» := .No },
+               { children := [], permissions := List.replicate bs.length (.Prot (.Frozen true)), «protected» := .Strong }],
+            permissions := List.replicate bs.length (.Unprot .Unique),
+            «protected» := .No })) := rfl
+
+open MiniRustSpec MiniRustSpec.UnalignedVolatileMR in
+example :
+    V06.RelGlobalAlloc2Ptr = (fun (g0 : Trusted.Rustc.V2026_06_01.MirAst.CapturedAllocation) (base0 : Nat)
+        (g1 : Trusted.Rustc.V2026_06_01.MirAst.CapturedAllocation) (base1 relOff targetOff : Nat) (m : Interp.Mach) =>
+      g0.relocations = [] ∧
+      g1.relocations = [(relOff, ⟨g0.allocId, targetOff⟩)] ∧
+      ∃ a0 a1, m.mem.memory.allocations = [a0, a1] ∧
+        a0.live = true ∧ a0.addr = (base0 : Int) ∧ a0.align.bytes = g0.align.bytes ∧ a0.data = V06.globalToMRBytes g0 ∧
+        a1.live = true ∧ a1.addr = (base1 : Int) ∧ a1.align.bytes = g1.align.bytes ∧
+        a1.data = (V06.globalToMRBytes g1).take relOff ++
+          PtrByteCoherenceMR.V06.projBytes (fun _ _ => (⟨0⟩, ()))
+            (Trusted.Rustc.V2026_06_01.MirSemantics.encodePtrBytes (base0 + targetOff) 8 g0.allocId 0) ++
+          (V06.globalToMRBytes g1).drop (relOff + 8)) := rfl
+
+open MiniRustSpec MiniRustSpec.UnalignedVolatileMR in
+example :
+    V06.RelGlobalAllocTB2Ptr = (fun (g0 : Trusted.Rustc.V2026_06_01.MirAst.CapturedAllocation) (base0 : Nat)
+        (g1 : Trusted.Rustc.V2026_06_01.MirAst.CapturedAllocation) (base1 relOff targetOff : Nat) (mtb : Interp.MachTB) =>
+      g0.relocations = [] ∧
+      g1.relocations = [(relOff, ⟨g0.allocId, targetOff⟩)] ∧
+      ∃ a0 a1, mtb.mem.memory.mem.allocations = [a0, a1] ∧
+        a0.live = true ∧ a0.addr = (base0 : Int) ∧ a0.align.bytes = g0.align.bytes ∧ a0.data = V06.globalToMRBytes g0 ∧
+        a0.extra.root = { children := [], permissions := List.replicate a0.data.length (.Unprot .Unique), «protected» := .No } ∧
+        a1.live = true ∧ a1.addr = (base1 : Int) ∧ a1.align.bytes = g1.align.bytes ∧
+        a1.data = (V06.globalToMRBytes g1).take relOff ++
+          PtrByteCoherenceMR.V06.projBytes (fun _ _ => (⟨0⟩, []))
+            (Trusted.Rustc.V2026_06_01.MirSemantics.encodePtrBytes (base0 + targetOff) 8 g0.allocId 0) ++
+          (V06.globalToMRBytes g1).drop (relOff + 8) ∧
+        a1.extra.root = { children := [], permissions := List.replicate a1.data.length (.Unprot .Unique), «protected» := .No }) := rfl
+
+open MiniRustSpec MiniRustSpec.UnalignedVolatileMR in
+example :
+    V08.RelGlobalAlloc2Ptr = (fun (g0 : Trusted.Rustc.V2026_08_01.MirAst.CapturedAllocation) (base0 : Nat)
+        (g1 : Trusted.Rustc.V2026_08_01.MirAst.CapturedAllocation) (base1 relOff targetOff : Nat) (m : Interp.Mach) =>
+      g0.relocations = [] ∧
+      g1.relocations = [(relOff, ⟨g0.allocId, targetOff⟩)] ∧
+      ∃ a0 a1, m.mem.memory.allocations = [a0, a1] ∧
+        a0.live = true ∧ a0.addr = (base0 : Int) ∧ a0.align.bytes = g0.align.bytes ∧ a0.data = V08.globalToMRBytes g0 ∧
+        a1.live = true ∧ a1.addr = (base1 : Int) ∧ a1.align.bytes = g1.align.bytes ∧
+        a1.data = (V08.globalToMRBytes g1).take relOff ++
+          PtrByteCoherenceMR.V08.projBytes (fun _ _ => (⟨0⟩, ()))
+            (Trusted.Rustc.V2026_08_01.MirSemantics.encodePtrBytes (base0 + targetOff) 8 g0.allocId 0) ++
+          (V08.globalToMRBytes g1).drop (relOff + 8)) := rfl
+
+open MiniRustSpec MiniRustSpec.UnalignedVolatileMR in
+example :
+    V08.RelGlobalAllocTB2Ptr = (fun (g0 : Trusted.Rustc.V2026_08_01.MirAst.CapturedAllocation) (base0 : Nat)
+        (g1 : Trusted.Rustc.V2026_08_01.MirAst.CapturedAllocation) (base1 relOff targetOff : Nat) (mtb : Interp.MachTB) =>
+      g0.relocations = [] ∧
+      g1.relocations = [(relOff, ⟨g0.allocId, targetOff⟩)] ∧
+      ∃ a0 a1, mtb.mem.memory.mem.allocations = [a0, a1] ∧
+        a0.live = true ∧ a0.addr = (base0 : Int) ∧ a0.align.bytes = g0.align.bytes ∧ a0.data = V08.globalToMRBytes g0 ∧
+        a0.extra.root = { children := [], permissions := List.replicate a0.data.length (.Unprot .Unique), «protected» := .No } ∧
+        a1.live = true ∧ a1.addr = (base1 : Int) ∧ a1.align.bytes = g1.align.bytes ∧
+        a1.data = (V08.globalToMRBytes g1).take relOff ++
+          PtrByteCoherenceMR.V08.projBytes (fun _ _ => (⟨0⟩, []))
+            (Trusted.Rustc.V2026_08_01.MirSemantics.encodePtrBytes (base0 + targetOff) 8 g0.allocId 0) ++
+          (V08.globalToMRBytes g1).drop (relOff + 8) ∧
+        a1.extra.root = { children := [], permissions := List.replicate a1.data.length (.Unprot .Unique), «protected» := .No }) := rfl
+
 #assert_minirustspec_import_isolation
 
 #assert_adt_control_audit_coverage

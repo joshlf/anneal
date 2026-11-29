@@ -28098,6 +28098,7 @@ example (gId : Nat) (al : Trusted.Rustc.V2026_08_01.Layout.Align) (mutbl : Trust
   LeanMiriSpec.UnalignedVolatileLM.V06.immutable_static_write_correspondence
   LeanMiriSpec.UnalignedVolatileLM.V06.ptr_byte_unaligned_coherence_correspondence
   LeanMiriSpec.UnalignedVolatileLM.V06.w_unaligned_load_store_u32
+  LeanMiriSpec.UnalignedVolatileLM.V06.w_unaligned_sim_arms_non_vacuity
   LeanMiriSpec.UnalignedVolatileLM.V06.w_static_mut_volatile_store_then_load
   LeanMiriSpec.UnalignedVolatileLM.V06.w_immutable_static_write_ub
   LeanMiriSpec.UnalignedVolatileLM.V06.w_volatile_copy_overlap_and_nonoverlapping_ub
@@ -28124,6 +28125,7 @@ example (gId : Nat) (al : Trusted.Rustc.V2026_08_01.Layout.Align) (mutbl : Trust
   LeanMiriSpec.UnalignedVolatileLM.V08.immutable_static_write_correspondence
   LeanMiriSpec.UnalignedVolatileLM.V08.ptr_byte_unaligned_coherence_correspondence
   LeanMiriSpec.UnalignedVolatileLM.V08.w_unaligned_load_store_u32
+  LeanMiriSpec.UnalignedVolatileLM.V08.w_unaligned_sim_arms_non_vacuity
   LeanMiriSpec.UnalignedVolatileLM.V08.w_static_mut_volatile_store_then_load
   LeanMiriSpec.UnalignedVolatileLM.V08.w_immutable_static_write_ub
   LeanMiriSpec.UnalignedVolatileLM.V08.w_volatile_copy_overlap_and_nonoverlapping_ub
@@ -28793,6 +28795,521 @@ example :
         (.ret vgUnitLayout) (some targetBb) st =
         .error (.undefinedBehavior "overflow computing total size of write_bytes") st :=
   LeanMiriSpec.UnalignedVolatileLM.V08.sim_volatile_set_memory_isize_overflow_32
+
+
+-- Definitional body pins for `V08.RelBorrowNode`, `V08.v08PermToV06`, `V08.v08RelToV06`,
+-- `ucResolveOffset`, `ucCheckAlign`, `unalignedCopyHooks`, and `(volatileGlobalIntrinsicHooks ...).writeBytes`
+-- (pinning the P1-1 size-0-before-null check so it cannot regress silently).
+open Miri.ABI Miri.Memory Miri.Interpreter LeanMiriSpec.Correspondence LeanMiriSpec.UnalignedVolatileLM in
+example :
+    V08.v08PermToV06 = (fun p =>
+      match p with
+      | .cell => .cell
+      | .reservedFrz c => .reservedFrz c
+      | .reservedIM => .reservedIM
+      | .unique => .unique
+      | .frozen => .frozen
+      | .disabled => .disabled) := rfl
+
+open Miri.ABI Miri.Memory Miri.Interpreter LeanMiriSpec.Correspondence LeanMiriSpec.UnalignedVolatileLM in
+example :
+    V08.v08RelToV06 = (fun r =>
+      match r with
+      | .localAccess => .localAccess
+      | .foreignAccess => .foreignAccess) := rfl
+
+open Miri.ABI Miri.Memory LeanMiriSpec.Correspondence LeanMiriSpec.UnalignedVolatileLM in
+example :
+    V08.RelBorrowNode = (fun (b : Trusted.Rustc.V2026_08_01.MirSemantics.BorrowEntry)
+        (activeProtectors : List Nat) (loc : Miri.TreeBorrows.Tree.LocationState) (isProt : Bool) =>
+      loc.permission = annealPermToMiri (V08.v08PermToV06 b.perm) ∧
+      loc.accessed = true ∧
+      isProt = Trusted.Rustc.V2026_08_01.MirSemantics.isBorrowProtected activeProtectors b) := rfl
+
+open Miri.ABI Miri.Memory Miri.Interpreter LeanMiriSpec.Correspondence LeanMiriSpec.UnalignedVolatileLM in
+example :
+    ucResolveOffset = (fun (expectId : Miri.Memory.AllocId) (baseAddr : UInt64)
+        (ptr : Pointer (Option AnnealProv)) =>
+      match ptr.provenance with
+      | some (.concrete aid _) =>
+        if aid != expectId then .error (.undefinedBehavior "allocation mismatch")
+        else if ptr.offset.bytes < baseAddr then .error (.undefinedBehavior "pointer below allocation base")
+        else .ok (Size.ofBytes (ptr.offset.bytes - baseAddr))
+      | _ => .error (.undefinedBehavior "dangling or provenance-free pointer")) := rfl
+
+open Miri.ABI Miri.Memory Miri.Interpreter LeanMiriSpec.Correspondence LeanMiriSpec.UnalignedVolatileLM in
+example :
+    ucCheckAlign = (fun (ptr : Pointer (Option AnnealProv)) (align : Miri.ABI.Align) (st : UnalignedCopyState) =>
+      match ptr.offset.isAligned align with
+      | .ok true => .ok () st
+      | .ok false => .error (.undefinedBehavior "misaligned pointer") st
+      | .error e => .error (.invalidProgram (toString e)) st) := rfl
+
+open Miri.ABI Miri.Memory Miri.Interpreter LeanMiriSpec.Correspondence LeanMiriSpec.UnalignedVolatileLM in
+example (target : TargetDataLayout) (maxSize : Size) :
+    (volatileGlobalIntrinsicHooks target maxSize).writeBytes =
+      (fun _ dst byte size st =>
+        if size.bytes == 0 then
+          .ok () st
+        else if dst.offset.bytes == 0 then
+          .error (.undefinedBehavior "null pointer in write_bytes") st
+        else
+          match vgResolveOffset st dst with
+          | .error e => .error e st
+          | .ok dstOff =>
+            match Allocation.writeRepeatedByte dstOff byte size.bytes
+                (Size.fromBits target.pointerWidth.bits) st.alloc with
+            | .ok () alloc' => .ok () { st with alloc := alloc' }
+            | .error e _ => .error (vgAllocErrToStepError e) st) := rfl
+
+open Miri.ABI Miri.Memory Miri.Interpreter LeanMiriSpec.Correspondence LeanMiriSpec.UnalignedVolatileLM in
+example (target : TargetDataLayout) (maxSize : Size) :
+    (unalignedCopyHooks target maxSize).memCopy =
+      (fun _ src dst size nonoverlapping st =>
+        if size.bytes == 0 then
+          .ok () st
+        else if st.allocId == st.tmpId then
+          .error (.undefinedBehavior "unaligned scratch aliases target allocation") st
+        else
+          match src.provenance, dst.provenance with
+          | some (.concrete sid _), some (.concrete did _) =>
+            if sid == st.allocId && did == st.tmpId then
+              match ucResolveOffset st.allocId st.baseAddr src,
+                    ucResolveOffset st.tmpId st.tmpBaseAddr dst with
+              | .error e, _ => .error e st
+              | _, .error e => .error e st
+              | .ok srcOff, .ok dstOff =>
+                match Allocation.copy st.alloc (allocRange srcOff size) dstOff
+                    (Size.fromBits target.pointerWidth.bits) false nonoverlapping st.tmp with
+                | .ok () tmp' => .ok () { st with tmp := tmp' }
+                | .error e _ => .error (vgAllocErrToStepError e) st
+            else if sid == st.tmpId && did == st.allocId then
+              match ucResolveOffset st.tmpId st.tmpBaseAddr src,
+                    ucResolveOffset st.allocId st.baseAddr dst with
+              | .error e, _ => .error e st
+              | _, .error e => .error e st
+              | .ok srcOff, .ok dstOff =>
+                match Allocation.copy st.tmp (allocRange srcOff size) dstOff
+                    (Size.fromBits target.pointerWidth.bits) false nonoverlapping st.alloc with
+                | .ok () alloc' => .ok () { st with alloc := alloc' }
+                | .error e _ => .error (vgAllocErrToStepError e) st
+            else
+              .error (.undefinedBehavior "unaligned copy pointer provenance mismatch") st
+          | _, _ => .error (.undefinedBehavior "dangling or provenance-free pointer") st) := rfl
+
+-- Statement-type pins for `evalUnlinkedPtrAccessCall?_dispatch`, `sim_unaligned_{load,store}_copyWith`,
+-- and 5-arm `rawPtr_tb_access_ub_correspondence` (V06 & V08).
+open Miri.ABI Miri.Memory Miri.Interpreter LeanMiriSpec.Correspondence LeanMiriSpec.UnalignedVolatileLM in
+example :
+    ∀ (s : Trusted.Rustc.V2026_06_01.MirSemantics.MachineState)
+      (target : Trusted.Rustc.V2026_06_01.MirSemantics.ResolvedCallTarget)
+      (bodyLocalDecls : List Trusted.Rustc.V2026_06_01.MirAst.LocalDecl)
+      (bodyLayouts : Trusted.Rustc.V2026_06_01.Layout.LayoutTable)
+      (argOps : List Trusted.Rustc.V2026_06_01.MirAst.Operand)
+      (argVals : List Trusted.Rustc.V2026_06_01.MirSemantics.Value)
+      (locals' : List Trusted.Rustc.V2026_06_01.MirSemantics.LocalSlot)
+      (destination : Trusted.Rustc.V2026_06_01.MirAst.Place)
+      (targetOpt : Option Trusted.Rustc.V2026_06_01.MirAst.BasicBlockIdx),
+      (target.defPath = "core::ptr::read_unaligned" →
+        Trusted.Rustc.V2026_06_01.MirSemantics.evalUnlinkedPtrAccessCall? s target bodyLocalDecls bodyLayouts argOps argVals locals' destination targetOpt =
+          .some (Trusted.Rustc.V2026_06_01.MirSemantics.evalRawPtrLoadCall false false s target bodyLocalDecls bodyLayouts argOps argVals locals' destination targetOpt)) ∧
+      (target.defPath = "core::ptr::write_unaligned" →
+        Trusted.Rustc.V2026_06_01.MirSemantics.evalUnlinkedPtrAccessCall? s target bodyLocalDecls bodyLayouts argOps argVals locals' destination targetOpt =
+          .some (Trusted.Rustc.V2026_06_01.MirSemantics.evalRawPtrStoreCall false false s target bodyLocalDecls bodyLayouts argOps argVals locals' destination targetOpt)) ∧
+      (target.defPath = "core::ptr::read_volatile" →
+        Trusted.Rustc.V2026_06_01.MirSemantics.evalUnlinkedPtrAccessCall? s target bodyLocalDecls bodyLayouts argOps argVals locals' destination targetOpt =
+          .some (Trusted.Rustc.V2026_06_01.MirSemantics.evalRawPtrLoadCall true true s target bodyLocalDecls bodyLayouts argOps argVals locals' destination targetOpt)) ∧
+      (target.defPath = "core::ptr::write_volatile" →
+        Trusted.Rustc.V2026_06_01.MirSemantics.evalUnlinkedPtrAccessCall? s target bodyLocalDecls bodyLayouts argOps argVals locals' destination targetOpt =
+          .some (Trusted.Rustc.V2026_06_01.MirSemantics.evalRawPtrStoreCall true true s target bodyLocalDecls bodyLayouts argOps argVals locals' destination targetOpt)) :=
+  LeanMiriSpec.UnalignedVolatileLM.V06.evalUnlinkedPtrAccessCall?_dispatch
+
+open Miri.ABI Miri.Memory Miri.Interpreter LeanMiriSpec.Correspondence LeanMiriSpec.UnalignedVolatileLM in
+example :
+    ∀ (s : Trusted.Rustc.V2026_08_01.MirSemantics.MachineState)
+      (target : Trusted.Rustc.V2026_08_01.MirSemantics.ResolvedCallTarget)
+      (bodyLocalDecls : List Trusted.Rustc.V2026_08_01.MirAst.LocalDecl)
+      (bodyLayouts : Trusted.Rustc.V2026_08_01.Layout.LayoutTable)
+      (argOps : List Trusted.Rustc.V2026_08_01.MirAst.Operand)
+      (argVals : List Trusted.Rustc.V2026_08_01.MirSemantics.Value)
+      (locals' : List Trusted.Rustc.V2026_08_01.MirSemantics.LocalSlot)
+      (destination : Trusted.Rustc.V2026_08_01.MirAst.Place)
+      (targetOpt : Option Trusted.Rustc.V2026_08_01.MirAst.BasicBlockIdx),
+      (target.defPath = "core::ptr::read_unaligned" →
+        Trusted.Rustc.V2026_08_01.MirSemantics.evalUnlinkedPtrAccessCall? s target bodyLocalDecls bodyLayouts argOps argVals locals' destination targetOpt =
+          .some (Trusted.Rustc.V2026_08_01.MirSemantics.evalRawPtrLoadCall false false s target bodyLocalDecls bodyLayouts argOps argVals locals' destination targetOpt)) ∧
+      (target.defPath = "core::ptr::write_unaligned" →
+        Trusted.Rustc.V2026_08_01.MirSemantics.evalUnlinkedPtrAccessCall? s target bodyLocalDecls bodyLayouts argOps argVals locals' destination targetOpt =
+          .some (Trusted.Rustc.V2026_08_01.MirSemantics.evalRawPtrStoreCall false false s target bodyLocalDecls bodyLayouts argOps argVals locals' destination targetOpt)) ∧
+      (target.defPath = "core::ptr::read_volatile" →
+        Trusted.Rustc.V2026_08_01.MirSemantics.evalUnlinkedPtrAccessCall? s target bodyLocalDecls bodyLayouts argOps argVals locals' destination targetOpt =
+          .some (Trusted.Rustc.V2026_08_01.MirSemantics.evalRawPtrLoadCall true true s target bodyLocalDecls bodyLayouts argOps argVals locals' destination targetOpt)) ∧
+      (target.defPath = "core::ptr::write_volatile" →
+        Trusted.Rustc.V2026_08_01.MirSemantics.evalUnlinkedPtrAccessCall? s target bodyLocalDecls bodyLayouts argOps argVals locals' destination targetOpt =
+          .some (Trusted.Rustc.V2026_08_01.MirSemantics.evalRawPtrStoreCall true true s target bodyLocalDecls bodyLayouts argOps argVals locals' destination targetOpt)) :=
+  LeanMiriSpec.UnalignedVolatileLM.V08.evalUnlinkedPtrAccessCall?_dispatch
+
+open Miri.ABI Miri.Memory Miri.Interpreter LeanMiriSpec.Correspondence LeanMiriSpec.UnalignedVolatileLM in
+example :
+    ∀ (u : LMUintTy) (isVolatile : Bool)
+      (s : Trusted.Rustc.V2026_06_01.MirSemantics.MachineState)
+      (ga : Trusted.Rustc.V2026_06_01.MirAst.CapturedAllocation) (off : Nat)
+      (target : Trusted.Rustc.V2026_06_01.MirSemantics.ResolvedCallTarget)
+      (argOps : List Trusted.Rustc.V2026_06_01.MirAst.Operand)
+      (destLoc : Nat) (targetBb : Trusted.Rustc.V2026_06_01.MirAst.BasicBlockIdx)
+      (st : UnalignedCopyState) (initAll tmpInit : Bool),
+      ga.allocId ≠ 0 → st.allocId ≠ st.tmpId → st.baseAddr.toNat + off + u.width < 2 ^ 64 →
+      Trusted.Rustc.V2026_06_01.MirSemantics.lookupBorrow s.memory.borrows ga.allocId = .none →
+      Trusted.Rustc.V2026_06_01.MirSemantics.lookupGlobalAlloc s.memory.globals ga.allocId = .some ga →
+      V06.RelGlobalAlloc ga st.baseAddr st.allocId st.alloc →
+      st.alloc.initializationMask = InitMask.new st.alloc.byteSize initAll →
+      ((initAll = true → ∃ raw : List UInt8, ga.bytes = raw.map some) ∧
+       (initAll = false → ga.bytes = List.replicate ga.bytes.length none)) →
+      st.tmp.byteSize.bytes.toNat = u.width → st.tmp.len = u.width →
+      st.tmp.mutability = .Mut → st.tmp.provenanceMap = ProvenanceMap.new →
+      st.tmp.initializationMask = InitMask.new st.tmp.byteSize tmpInit →
+      Trusted.Rustc.V2026_06_01.MirSemantics.resolveIntrinsicPointeeTy? target V06.wBody.localDecls V06.wLayouts argOps = .some (V06.simRigidTy u) →
+      Trusted.Rustc.V2026_06_01.MirSemantics.resolveIntrinsicPointeeFullTy V06.wBody.localDecls V06.wLayouts argOps (V06.simRigidTy u) =
+        { kind := V06.simRigidTy u, layoutIdx := V06.simLayIdx u } →
+      Trusted.Rustc.V2026_06_01.MirSemantics.placeTy V06.wBody.localDecls V06.wLayouts { local_ := destLoc, projection := [] } =
+        .some { kind := V06.simRigidTy u, layoutIdx := V06.simLayIdx u } →
+      (∃ slot, Trusted.Sequence.get? s.frame.locals destLoc = .some slot ∧ slot ≠ .dead) →
+      Trusted.Rustc.V2026_06_01.MirSemantics.hasProtectedWriteConflict s.memory.borrows s.memory.activeProtectors
+        destLoc .none .nil 0 0 (Trusted.Sequence.length s.memory.callStack) = false →
+      let h := unalignedCopyHooks annealTargetDataLayout lmIsizeMax64
+      let srcOp := vgPtrOp annealTargetDataLayout .u8 st.allocId (st.baseAddr + UInt64.ofNat off)
+      let dstOp := vgPtrOp annealTargetDataLayout .u8 st.tmpId st.tmpBaseAddr
+      let cntOp := vgUsizeOp annealTargetDataLayout (UInt64.ofNat u.width)
+      let tRes := Trusted.Rustc.V2026_06_01.MirSemantics.evalRawPtrLoadCall isVolatile false s target V06.wBody.localDecls V06.wLayouts argOps
+        [.ptr ⟨ga.allocId, off⟩ 8] s.frame.locals { local_ := destLoc, projection := [] } (.some targetBb)
+      let mCopy := Intrinsics.copyWith h () srcOp dstOp cntOp true st
+      (ga.bytes.length < off + u.width →
+        tRes = Trusted.Rustc.V2026_06_01.MirSemantics.MirStepNode.fail .ub ∧
+        mCopy = .error (.undefinedBehavior "memory access out of bounds") st) ∧
+      (off + u.width ≤ ga.bytes.length → initAll = false →
+        tRes = Trusted.Rustc.V2026_06_01.MirSemantics.MirStepNode.fail .ub ∧
+        ∃ st', mCopy = .ok () st' ∧
+          (∃ bad, st'.tmp.readScalar annealTargetDataLayout
+            (allocRange Miri.ABI.Size.ZERO (Miri.ABI.Size.ofBytes (UInt64.ofNat u.width))) false =
+            .error (.invalidUninitBytes bad))) ∧
+      (off + u.width ≤ ga.bytes.length → initAll = true →
+        ∃ s' st' msc ds,
+          (ga.bytes.drop off).take u.width = ds.map some ∧
+          tRes = Trusted.Rustc.V2026_06_01.MirSemantics.MirStepNode.step s' ∧
+          Trusted.Sequence.get? s'.frame.locals destLoc = .some (.init (.scalar ⟨lmLeValue ds, u.width⟩)) ∧
+          mCopy = .ok () st' ∧
+          st'.tmp.readScalar annealTargetDataLayout
+            (allocRange Miri.ABI.Size.ZERO (Miri.ABI.Size.ofBytes (UInt64.ofNat u.width))) false =
+            .ok (Scalar.fromScalarInt msc) ∧
+          LMUintScalarRel (lmLeValue ds) u.width msc ∧
+          V06.RelGlobalAlloc ga st'.baseAddr st'.allocId st'.alloc) :=
+  LeanMiriSpec.UnalignedVolatileLM.V06.sim_unaligned_load_copyWith
+
+open Miri.ABI Miri.Memory Miri.Interpreter LeanMiriSpec.Correspondence LeanMiriSpec.UnalignedVolatileLM in
+example :
+    ∀ (u : LMUintTy) (isVolatile : Bool)
+      (s : Trusted.Rustc.V2026_08_01.MirSemantics.MachineState)
+      (ga : Trusted.Rustc.V2026_08_01.MirAst.CapturedAllocation) (off : Nat)
+      (target : Trusted.Rustc.V2026_08_01.MirSemantics.ResolvedCallTarget)
+      (argOps : List Trusted.Rustc.V2026_08_01.MirAst.Operand)
+      (destLoc : Nat) (targetBb : Trusted.Rustc.V2026_08_01.MirAst.BasicBlockIdx)
+      (st : UnalignedCopyState) (initAll tmpInit : Bool),
+      ga.allocId ≠ 0 → st.allocId ≠ st.tmpId → st.baseAddr.toNat + off + u.width < 2 ^ 64 →
+      Trusted.Rustc.V2026_08_01.MirSemantics.lookupBorrow s.memory.borrows ga.allocId = .none →
+      Trusted.Rustc.V2026_08_01.MirSemantics.lookupGlobalAlloc s.memory.globals ga.allocId = .some ga →
+      V08.RelGlobalAlloc ga st.baseAddr st.allocId st.alloc →
+      st.alloc.initializationMask = InitMask.new st.alloc.byteSize initAll →
+      ((initAll = true → ∃ raw : List UInt8, ga.bytes = raw.map some) ∧
+       (initAll = false → ga.bytes = List.replicate ga.bytes.length none)) →
+      st.tmp.byteSize.bytes.toNat = u.width → st.tmp.len = u.width →
+      st.tmp.mutability = .Mut → st.tmp.provenanceMap = ProvenanceMap.new →
+      st.tmp.initializationMask = InitMask.new st.tmp.byteSize tmpInit →
+      Trusted.Rustc.V2026_08_01.MirSemantics.resolveIntrinsicPointeeTy? target V08.wBody.localDecls V08.wLayouts argOps = .some (V08.simRigidTy u) →
+      Trusted.Rustc.V2026_08_01.MirSemantics.resolveIntrinsicPointeeFullTy V08.wBody.localDecls V08.wLayouts argOps (V08.simRigidTy u) =
+        { kind := V08.simRigidTy u, layoutIdx := V08.simLayIdx u } →
+      Trusted.Rustc.V2026_08_01.MirSemantics.placeTy V08.wBody.localDecls V08.wLayouts { local_ := destLoc, projection := [] } =
+        .some { kind := V08.simRigidTy u, layoutIdx := V08.simLayIdx u } →
+      (∃ slot, Trusted.Sequence.get? s.frame.locals destLoc = .some slot ∧ slot ≠ .dead) →
+      Trusted.Rustc.V2026_08_01.MirSemantics.hasProtectedWriteConflict s.memory.borrows s.memory.activeProtectors
+        destLoc .none .nil 0 0 (Trusted.Sequence.length s.memory.callStack) = false →
+      let h := unalignedCopyHooks annealTargetDataLayout lmIsizeMax64
+      let srcOp := vgPtrOp annealTargetDataLayout .u8 st.allocId (st.baseAddr + UInt64.ofNat off)
+      let dstOp := vgPtrOp annealTargetDataLayout .u8 st.tmpId st.tmpBaseAddr
+      let cntOp := vgUsizeOp annealTargetDataLayout (UInt64.ofNat u.width)
+      let tRes := Trusted.Rustc.V2026_08_01.MirSemantics.evalRawPtrLoadCall isVolatile false s target V08.wBody.localDecls V08.wLayouts argOps
+        [.ptr ⟨ga.allocId, off⟩ 8] s.frame.locals { local_ := destLoc, projection := [] } (.some targetBb)
+      let mCopy := Intrinsics.copyWith h () srcOp dstOp cntOp true st
+      (ga.bytes.length < off + u.width →
+        tRes = Trusted.Rustc.V2026_08_01.MirSemantics.MirStepNode.fail .ub ∧
+        mCopy = .error (.undefinedBehavior "memory access out of bounds") st) ∧
+      (off + u.width ≤ ga.bytes.length → initAll = false →
+        tRes = Trusted.Rustc.V2026_08_01.MirSemantics.MirStepNode.fail .ub ∧
+        ∃ st', mCopy = .ok () st' ∧
+          (∃ bad, st'.tmp.readScalar annealTargetDataLayout
+            (allocRange Miri.ABI.Size.ZERO (Miri.ABI.Size.ofBytes (UInt64.ofNat u.width))) false =
+            .error (.invalidUninitBytes bad))) ∧
+      (off + u.width ≤ ga.bytes.length → initAll = true →
+        ∃ s' st' msc ds,
+          (ga.bytes.drop off).take u.width = ds.map some ∧
+          tRes = Trusted.Rustc.V2026_08_01.MirSemantics.MirStepNode.step s' ∧
+          Trusted.Sequence.get? s'.frame.locals destLoc = .some (.init (.scalar ⟨lmLeValue ds, u.width⟩)) ∧
+          mCopy = .ok () st' ∧
+          st'.tmp.readScalar annealTargetDataLayout
+            (allocRange Miri.ABI.Size.ZERO (Miri.ABI.Size.ofBytes (UInt64.ofNat u.width))) false =
+            .ok (Scalar.fromScalarInt msc) ∧
+          LMUintScalarRel (lmLeValue ds) u.width msc ∧
+          V08.RelGlobalAlloc ga st'.baseAddr st'.allocId st'.alloc) :=
+  LeanMiriSpec.UnalignedVolatileLM.V08.sim_unaligned_load_copyWith
+
+open Miri.ABI Miri.Memory Miri.Interpreter LeanMiriSpec.Correspondence LeanMiriSpec.UnalignedVolatileLM in
+example :
+    ∀ (u : LMUintTy) (isVolatile : Bool)
+      (s : Trusted.Rustc.V2026_06_01.MirSemantics.MachineState)
+      (ga : Trusted.Rustc.V2026_06_01.MirAst.CapturedAllocation) (off v : Nat)
+      (target : Trusted.Rustc.V2026_06_01.MirSemantics.ResolvedCallTarget)
+      (argOps : List Trusted.Rustc.V2026_06_01.MirAst.Operand)
+      (destLoc : Nat) (targetBb : Trusted.Rustc.V2026_06_01.MirAst.BasicBlockIdx)
+      (st : UnalignedCopyState) (raw : List UInt8),
+      ga.allocId ≠ 0 → st.allocId ≠ st.tmpId → st.baseAddr.toNat + off + u.width < 2 ^ 64 →
+      v < 2 ^ (8 * u.width) →
+      Trusted.Rustc.V2026_06_01.MirSemantics.lookupBorrow s.memory.borrows ga.allocId = .none →
+      Trusted.Rustc.V2026_06_01.MirSemantics.lookupGlobalAlloc s.memory.globals ga.allocId = .some ga →
+      ga.bytes = raw.map some →
+      V06.RelGlobalAlloc ga st.baseAddr st.allocId st.alloc →
+      st.alloc.initializationMask = InitMask.new st.alloc.byteSize true →
+      st.tmp.byteSize.bytes.toNat = u.width → st.tmp.len = u.width →
+      st.tmp.provenanceMap = ProvenanceMap.new →
+      st.tmp.initializationMask = InitMask.new st.tmp.byteSize true →
+      (vgAllocRaw st.tmp).toList = lmLeBytes v u.width →
+      Trusted.Rustc.V2026_06_01.MirSemantics.resolveIntrinsicPointeeTy? target V06.wBody.localDecls V06.wLayouts argOps = .some (V06.simRigidTy u) →
+      Trusted.Rustc.V2026_06_01.MirSemantics.resolveIntrinsicPointeeFullTy V06.wBody.localDecls V06.wLayouts argOps (V06.simRigidTy u) =
+        { kind := V06.simRigidTy u, layoutIdx := V06.simLayIdx u } →
+      Trusted.Rustc.V2026_06_01.MirSemantics.placeTy V06.wBody.localDecls V06.wLayouts { local_ := destLoc, projection := [] } =
+        .some { kind := .tuple [], layoutIdx := 0 } →
+      (∃ slot, Trusted.Sequence.get? s.frame.locals destLoc = .some slot ∧ slot ≠ .dead) →
+      Trusted.Rustc.V2026_06_01.MirSemantics.hasProtectedWriteConflict s.memory.borrows s.memory.activeProtectors
+        destLoc .none .nil 0 0 (Trusted.Sequence.length s.memory.callStack) = false →
+      let h := unalignedCopyHooks annealTargetDataLayout lmIsizeMax64
+      let srcOp := vgPtrOp annealTargetDataLayout .u8 st.tmpId st.tmpBaseAddr
+      let dstOp := vgPtrOp annealTargetDataLayout .u8 st.allocId (st.baseAddr + UInt64.ofNat off)
+      let cntOp := vgUsizeOp annealTargetDataLayout (UInt64.ofNat u.width)
+      let tRes := Trusted.Rustc.V2026_06_01.MirSemantics.evalRawPtrStoreCall isVolatile false s target V06.wBody.localDecls V06.wLayouts argOps
+        [.ptr ⟨ga.allocId, off⟩ 8, .scalar ⟨v, u.width⟩] s.frame.locals { local_ := destLoc, projection := [] } (.some targetBb)
+      let mCopy := Intrinsics.copyWith h () srcOp dstOp cntOp true st
+      (ga.bytes.length < off + u.width →
+        tRes = Trusted.Rustc.V2026_06_01.MirSemantics.MirStepNode.fail .ub ∧
+        mCopy = .error (.undefinedBehavior "memory access out of bounds") st) ∧
+      (off + u.width ≤ ga.bytes.length → ga.mutability = .not →
+        tRes = Trusted.Rustc.V2026_06_01.MirSemantics.MirStepNode.fail .ub ∧
+        mCopy = .error (.undefinedBehavior "write to read-only allocation") st) ∧
+      (off + u.width ≤ ga.bytes.length → ga.mutability = .mut →
+        ∃ s' ga' st',
+          tRes = Trusted.Rustc.V2026_06_01.MirSemantics.MirStepNode.step s' ∧
+          Trusted.Rustc.V2026_06_01.MirSemantics.lookupGlobalAlloc s'.memory.globals ga.allocId = .some ga' ∧
+          ga'.bytes = (raw.take off ++ lmLeBytes v u.width ++ raw.drop (off + u.width)).map some ∧
+          mCopy = .ok () st' ∧
+          V06.RelGlobalAlloc ga' st'.baseAddr st'.allocId st'.alloc) :=
+  LeanMiriSpec.UnalignedVolatileLM.V06.sim_unaligned_store_copyWith
+
+open Miri.ABI Miri.Memory Miri.Interpreter LeanMiriSpec.Correspondence LeanMiriSpec.UnalignedVolatileLM in
+example :
+    ∀ (u : LMUintTy) (isVolatile : Bool)
+      (s : Trusted.Rustc.V2026_08_01.MirSemantics.MachineState)
+      (ga : Trusted.Rustc.V2026_08_01.MirAst.CapturedAllocation) (off v : Nat)
+      (target : Trusted.Rustc.V2026_08_01.MirSemantics.ResolvedCallTarget)
+      (argOps : List Trusted.Rustc.V2026_08_01.MirAst.Operand)
+      (destLoc : Nat) (targetBb : Trusted.Rustc.V2026_08_01.MirAst.BasicBlockIdx)
+      (st : UnalignedCopyState) (raw : List UInt8),
+      ga.allocId ≠ 0 → st.allocId ≠ st.tmpId → st.baseAddr.toNat + off + u.width < 2 ^ 64 →
+      v < 2 ^ (8 * u.width) →
+      Trusted.Rustc.V2026_08_01.MirSemantics.lookupBorrow s.memory.borrows ga.allocId = .none →
+      Trusted.Rustc.V2026_08_01.MirSemantics.lookupGlobalAlloc s.memory.globals ga.allocId = .some ga →
+      ga.bytes = raw.map some →
+      V08.RelGlobalAlloc ga st.baseAddr st.allocId st.alloc →
+      st.alloc.initializationMask = InitMask.new st.alloc.byteSize true →
+      st.tmp.byteSize.bytes.toNat = u.width → st.tmp.len = u.width →
+      st.tmp.provenanceMap = ProvenanceMap.new →
+      st.tmp.initializationMask = InitMask.new st.tmp.byteSize true →
+      (vgAllocRaw st.tmp).toList = lmLeBytes v u.width →
+      Trusted.Rustc.V2026_08_01.MirSemantics.resolveIntrinsicPointeeTy? target V08.wBody.localDecls V08.wLayouts argOps = .some (V08.simRigidTy u) →
+      Trusted.Rustc.V2026_08_01.MirSemantics.resolveIntrinsicPointeeFullTy V08.wBody.localDecls V08.wLayouts argOps (V08.simRigidTy u) =
+        { kind := V08.simRigidTy u, layoutIdx := V08.simLayIdx u } →
+      Trusted.Rustc.V2026_08_01.MirSemantics.placeTy V08.wBody.localDecls V08.wLayouts { local_ := destLoc, projection := [] } =
+        .some { kind := .tuple [], layoutIdx := 0 } →
+      (∃ slot, Trusted.Sequence.get? s.frame.locals destLoc = .some slot ∧ slot ≠ .dead) →
+      Trusted.Rustc.V2026_08_01.MirSemantics.hasProtectedWriteConflict s.memory.borrows s.memory.activeProtectors
+        destLoc .none .nil 0 0 (Trusted.Sequence.length s.memory.callStack) = false →
+      let h := unalignedCopyHooks annealTargetDataLayout lmIsizeMax64
+      let srcOp := vgPtrOp annealTargetDataLayout .u8 st.tmpId st.tmpBaseAddr
+      let dstOp := vgPtrOp annealTargetDataLayout .u8 st.allocId (st.baseAddr + UInt64.ofNat off)
+      let cntOp := vgUsizeOp annealTargetDataLayout (UInt64.ofNat u.width)
+      let tRes := Trusted.Rustc.V2026_08_01.MirSemantics.evalRawPtrStoreCall isVolatile false s target V08.wBody.localDecls V08.wLayouts argOps
+        [.ptr ⟨ga.allocId, off⟩ 8, .scalar ⟨v, u.width⟩] s.frame.locals { local_ := destLoc, projection := [] } (.some targetBb)
+      let mCopy := Intrinsics.copyWith h () srcOp dstOp cntOp true st
+      (ga.bytes.length < off + u.width →
+        tRes = Trusted.Rustc.V2026_08_01.MirSemantics.MirStepNode.fail .ub ∧
+        mCopy = .error (.undefinedBehavior "memory access out of bounds") st) ∧
+      (off + u.width ≤ ga.bytes.length → ga.mutability = .not →
+        tRes = Trusted.Rustc.V2026_08_01.MirSemantics.MirStepNode.fail .ub ∧
+        mCopy = .error (.undefinedBehavior "write to read-only allocation") st) ∧
+      (off + u.width ≤ ga.bytes.length → ga.mutability = .mut →
+        ∃ s' ga' st',
+          tRes = Trusted.Rustc.V2026_08_01.MirSemantics.MirStepNode.step s' ∧
+          Trusted.Rustc.V2026_08_01.MirSemantics.lookupGlobalAlloc s'.memory.globals ga.allocId = .some ga' ∧
+          ga'.bytes = (raw.take off ++ lmLeBytes v u.width ++ raw.drop (off + u.width)).map some ∧
+          mCopy = .ok () st' ∧
+          V08.RelGlobalAlloc ga' st'.baseAddr st'.allocId st'.alloc) :=
+  LeanMiriSpec.UnalignedVolatileLM.V08.sim_unaligned_store_copyWith
+
+open Miri.ABI Miri.Memory Miri.Interpreter LeanMiriSpec.Correspondence LeanMiriSpec.UnalignedVolatileLM in
+example :
+    ∀ (s : Trusted.Rustc.V2026_06_01.MirSemantics.MachineState)
+      (locals : List Trusted.Rustc.V2026_06_01.MirSemantics.LocalSlot)
+      (bodyLocalDecls : List Trusted.Rustc.V2026_06_01.MirAst.LocalDecl)
+      (bodyLayouts : Trusted.Rustc.V2026_06_01.Layout.LayoutTable)
+      (tag off : Nat) (ep : Trusted.Rustc.V2026_06_01.MirSemantics.ResolvedMemEndpoint)
+      (b : Trusted.Rustc.V2026_06_01.MirSemantics.BorrowEntry),
+      Trusted.Rustc.V2026_06_01.MirSemantics.resolveLiveMemEndpoint s locals bodyLocalDecls bodyLayouts ⟨tag, off⟩ = .ok ep →
+      ep.borrow? = .some (tag, b) →
+      (∀ (len : Nat) (loc : Miri.TreeBorrows.Tree.LocationState) (isProt : Bool),
+        Trusted.Rustc.V2026_06_01.MirSemantics.endpointAccessCheck ep len = .ok () →
+        V06.RelBorrowNode b s.memory.activeProtectors loc isProt →
+        b.perm = .disabled →
+        Trusted.Rustc.V2026_06_01.MirSemantics.readRawPtrEndpointBytes s locals bodyLocalDecls bodyLayouts ⟨tag, off⟩ len = .ub ∧
+        ∃ st' err, Miri.TreeBorrows.Tree.LocationState.performAccess loc .Read .LocalAccess isProt = .Error st' err) ∧
+      (∀ (newBytes : List Trusted.Rustc.V2026_06_01.MirSemantics.AbstractByte) (loc : Miri.TreeBorrows.Tree.LocationState) (isProt : Bool),
+        Trusted.Rustc.V2026_06_01.MirSemantics.endpointAccessCheck ep (Trusted.Sequence.length newBytes) = .ok () →
+        Trusted.Rustc.V2026_06_01.MirSemantics.rawPtrEndpointWritable ep = true →
+        V06.RelBorrowNode b s.memory.activeProtectors loc isProt →
+        b.perm = .frozen →
+        Trusted.Rustc.V2026_06_01.MirSemantics.writeRawPtrEndpointBytes s locals bodyLocalDecls bodyLayouts ⟨tag, off⟩ newBytes = .ub ∧
+        ∃ st' err, Miri.TreeBorrows.Tree.LocationState.performAccess loc .Write .LocalAccess isProt = .Error st' err) ∧
+      (∀ (newBytes : List Trusted.Rustc.V2026_06_01.MirSemantics.AbstractByte)
+         (b1 b2 : Trusted.Rustc.V2026_06_01.MirSemantics.BorrowEntry) (rest : List Trusted.Rustc.V2026_06_01.MirSemantics.BorrowEntry)
+         (locB : Miri.TreeBorrows.Tree.LocationState) (isProtB : Bool)
+         (bProt : Trusted.Rustc.V2026_06_01.MirSemantics.BorrowEntry) (locProt : Miri.TreeBorrows.Tree.LocationState),
+        Trusted.Rustc.V2026_06_01.MirSemantics.endpointAccessCheck ep (Trusted.Sequence.length newBytes) = .ok () →
+        Trusted.Rustc.V2026_06_01.MirSemantics.rawPtrEndpointWritable ep = true →
+        s.memory.borrows = b1 :: b2 :: rest → s.memory.activeProtectors ≠ [] →
+        b.perm = .unique → V06.RelBorrowNode b s.memory.activeProtectors locB isProtB →
+        bProt ∈ s.memory.borrows → bProt.tag ≠ tag →
+        Trusted.Rustc.V2026_06_01.MirSemantics.treeBorrowWriterRelatedness bProt
+          (Trusted.Rustc.V2026_06_01.MirSemantics.resolveTreeBorrowWriterTag s.memory.borrows bProt (.some tag)) = .foreignAccess →
+        bProt.perm = .frozen → V06.RelBorrowNode bProt s.memory.activeProtectors locProt true →
+        bProt.targetFrameDepth = b.targetFrameDepth → bProt.targetLocal = b.targetLocal →
+        Trusted.Rustc.V2026_06_01.MirSemantics.borrowEntryOverlapsWrite bProt
+          (Trusted.Rustc.V2026_06_01.MirSemantics.normalizeAccessBorrowProj ep.targetDecls ep.targetLayouts b.targetLocal b.targetProjection)
+          ep.effOff (Trusted.Sequence.length newBytes) = true →
+        Trusted.Rustc.V2026_06_01.MirSemantics.writeRawPtrEndpointBytes s locals bodyLocalDecls bodyLayouts ⟨tag, off⟩ newBytes = .ub ∧
+        (∃ trB, Miri.TreeBorrows.Tree.LocationState.performAccess locB .Write .LocalAccess isProtB = .Success locB trB) ∧
+        ∃ st' err, Miri.TreeBorrows.Tree.LocationState.performAccess locProt .Write
+          (annealRelatednessToMiri (Trusted.Rustc.V2026_06_01.MirSemantics.treeBorrowWriterRelatedness bProt
+            (Trusted.Rustc.V2026_06_01.MirSemantics.resolveTreeBorrowWriterTag s.memory.borrows bProt (.some tag)))) true = .Error st' err) ∧
+      (∀ (len : Nat) (loc : Miri.TreeBorrows.Tree.LocationState) (isProt : Bool)
+         (rootBytes slice : List Trusted.Rustc.V2026_06_01.MirSemantics.AbstractByte),
+        Trusted.Rustc.V2026_06_01.MirSemantics.endpointAccessCheck ep len = .ok () →
+        V06.RelBorrowNode b s.memory.activeProtectors loc isProt → b.perm = .frozen →
+        Trusted.Rustc.V2026_06_01.MirSemantics.hasTreeReadUB s.memory.borrows s.memory.borrows s.memory.activeProtectors
+          b.targetLocal (.some tag)
+          (Trusted.Rustc.V2026_06_01.MirSemantics.normalizeAccessBorrowProj ep.targetDecls ep.targetLayouts b.targetLocal b.targetProjection)
+          ep.effOff len b.targetFrameDepth = false →
+        Trusted.Rustc.V2026_06_01.MirSemantics.readRootAbstractBytes s.memory ep = .some rootBytes →
+        Trusted.Rustc.V2026_06_01.MirSemantics.sliceAbstractBytes rootBytes ep.effOff len = .some slice →
+        (∃ borrows', Trusted.Rustc.V2026_06_01.MirSemantics.readRawPtrEndpointBytes s locals bodyLocalDecls bodyLayouts ⟨tag, off⟩ len = .ok (borrows', slice)) ∧
+        ∃ loc' tr, Miri.TreeBorrows.Tree.LocationState.performAccess loc .Read .LocalAccess isProt = .Success loc' tr ∧
+          V06.RelBorrowNode b s.memory.activeProtectors loc' isProt) ∧
+      (∀ (newBytes : List Trusted.Rustc.V2026_06_01.MirSemantics.AbstractByte) (loc : Miri.TreeBorrows.Tree.LocationState) (isProt : Bool)
+         (rootBytes writtenBytes : List Trusted.Rustc.V2026_06_01.MirSemantics.AbstractByte)
+         (locals' : List Trusted.Rustc.V2026_06_01.MirSemantics.LocalSlot) (mem' : Trusted.Rustc.V2026_06_01.MirSemantics.Memory),
+        Trusted.Rustc.V2026_06_01.MirSemantics.endpointAccessCheck ep (Trusted.Sequence.length newBytes) = .ok () →
+        Trusted.Rustc.V2026_06_01.MirSemantics.rawPtrEndpointWritable ep = true →
+        V06.RelBorrowNode b s.memory.activeProtectors loc isProt → b.perm = .unique →
+        s.memory.borrows = [b] → s.memory.activeProtectors = [] →
+        let borrows₁ := Trusted.Rustc.V2026_06_01.MirSemantics.invalidateConflictingBorrowsAtProj [b] b.targetLocal (.some tag)
+          (Trusted.Rustc.V2026_06_01.MirSemantics.normalizeAccessBorrowProj ep.targetDecls ep.targetLayouts b.targetLocal b.targetProjection)
+          ep.effOff (Trusted.Sequence.length newBytes) b.targetFrameDepth
+        Trusted.Rustc.V2026_06_01.MirSemantics.readRootAbstractBytes { s.memory with borrows := borrows₁ } ep = .some rootBytes →
+        Trusted.Rustc.V2026_06_01.MirSemantics.writeAbstractBytesAt rootBytes ep.effOff newBytes = .some writtenBytes →
+        Trusted.Rustc.V2026_06_01.MirSemantics.commitRootAbstractBytes { s.memory with borrows := borrows₁ } locals ep writtenBytes = .ok (locals', mem') →
+        Trusted.Rustc.V2026_06_01.MirSemantics.writeRawPtrEndpointBytes s locals bodyLocalDecls bodyLayouts ⟨tag, off⟩ newBytes = .ok (locals', mem') ∧
+        ∃ loc' tr, Miri.TreeBorrows.Tree.LocationState.performAccess loc .Write .LocalAccess isProt = .Success loc' tr ∧
+          V06.RelBorrowNode b s.memory.activeProtectors loc' isProt) :=
+  LeanMiriSpec.UnalignedVolatileLM.V06.rawPtr_tb_access_ub_correspondence
+
+open Miri.ABI Miri.Memory Miri.Interpreter LeanMiriSpec.Correspondence LeanMiriSpec.UnalignedVolatileLM in
+example :
+    ∀ (s : Trusted.Rustc.V2026_08_01.MirSemantics.MachineState)
+      (locals : List Trusted.Rustc.V2026_08_01.MirSemantics.LocalSlot)
+      (bodyLocalDecls : List Trusted.Rustc.V2026_08_01.MirAst.LocalDecl)
+      (bodyLayouts : Trusted.Rustc.V2026_08_01.Layout.LayoutTable)
+      (tag off : Nat) (ep : Trusted.Rustc.V2026_08_01.MirSemantics.ResolvedMemEndpoint)
+      (b : Trusted.Rustc.V2026_08_01.MirSemantics.BorrowEntry),
+      Trusted.Rustc.V2026_08_01.MirSemantics.resolveLiveMemEndpoint s locals bodyLocalDecls bodyLayouts ⟨tag, off⟩ = .ok ep →
+      ep.borrow? = .some (tag, b) →
+      (∀ (len : Nat) (loc : Miri.TreeBorrows.Tree.LocationState) (isProt : Bool),
+        Trusted.Rustc.V2026_08_01.MirSemantics.endpointAccessCheck ep len = .ok () →
+        V08.RelBorrowNode b s.memory.activeProtectors loc isProt →
+        b.perm = .disabled →
+        Trusted.Rustc.V2026_08_01.MirSemantics.readRawPtrEndpointBytes s locals bodyLocalDecls bodyLayouts ⟨tag, off⟩ len = .ub ∧
+        ∃ st' err, Miri.TreeBorrows.Tree.LocationState.performAccess loc .Read .LocalAccess isProt = .Error st' err) ∧
+      (∀ (newBytes : List Trusted.Rustc.V2026_08_01.MirSemantics.AbstractByte) (loc : Miri.TreeBorrows.Tree.LocationState) (isProt : Bool),
+        Trusted.Rustc.V2026_08_01.MirSemantics.endpointAccessCheck ep (Trusted.Sequence.length newBytes) = .ok () →
+        Trusted.Rustc.V2026_08_01.MirSemantics.rawPtrEndpointWritable ep = true →
+        V08.RelBorrowNode b s.memory.activeProtectors loc isProt →
+        b.perm = .frozen →
+        Trusted.Rustc.V2026_08_01.MirSemantics.writeRawPtrEndpointBytes s locals bodyLocalDecls bodyLayouts ⟨tag, off⟩ newBytes = .ub ∧
+        ∃ st' err, Miri.TreeBorrows.Tree.LocationState.performAccess loc .Write .LocalAccess isProt = .Error st' err) ∧
+      (∀ (newBytes : List Trusted.Rustc.V2026_08_01.MirSemantics.AbstractByte)
+         (b1 b2 : Trusted.Rustc.V2026_08_01.MirSemantics.BorrowEntry) (rest : List Trusted.Rustc.V2026_08_01.MirSemantics.BorrowEntry)
+         (locB : Miri.TreeBorrows.Tree.LocationState) (isProtB : Bool)
+         (bProt : Trusted.Rustc.V2026_08_01.MirSemantics.BorrowEntry) (locProt : Miri.TreeBorrows.Tree.LocationState),
+        Trusted.Rustc.V2026_08_01.MirSemantics.endpointAccessCheck ep (Trusted.Sequence.length newBytes) = .ok () →
+        Trusted.Rustc.V2026_08_01.MirSemantics.rawPtrEndpointWritable ep = true →
+        s.memory.borrows = b1 :: b2 :: rest → s.memory.activeProtectors ≠ [] →
+        b.perm = .unique → V08.RelBorrowNode b s.memory.activeProtectors locB isProtB →
+        bProt ∈ s.memory.borrows → bProt.tag ≠ tag →
+        Trusted.Rustc.V2026_08_01.MirSemantics.treeBorrowWriterRelatedness bProt
+          (Trusted.Rustc.V2026_08_01.MirSemantics.resolveTreeBorrowWriterTag s.memory.borrows bProt (.some tag)) = .foreignAccess →
+        bProt.perm = .frozen → V08.RelBorrowNode bProt s.memory.activeProtectors locProt true →
+        bProt.targetFrameDepth = b.targetFrameDepth → bProt.targetLocal = b.targetLocal →
+        Trusted.Rustc.V2026_08_01.MirSemantics.borrowEntryOverlapsWrite bProt
+          (Trusted.Rustc.V2026_08_01.MirSemantics.normalizeAccessBorrowProj ep.targetDecls ep.targetLayouts b.targetLocal b.targetProjection)
+          ep.effOff (Trusted.Sequence.length newBytes) = true →
+        Trusted.Rustc.V2026_08_01.MirSemantics.writeRawPtrEndpointBytes s locals bodyLocalDecls bodyLayouts ⟨tag, off⟩ newBytes = .ub ∧
+        (∃ trB, Miri.TreeBorrows.Tree.LocationState.performAccess locB .Write .LocalAccess isProtB = .Success locB trB) ∧
+        ∃ st' err, Miri.TreeBorrows.Tree.LocationState.performAccess locProt .Write
+          (annealRelatednessToMiri (V08.v08RelToV06 (Trusted.Rustc.V2026_08_01.MirSemantics.treeBorrowWriterRelatedness bProt
+            (Trusted.Rustc.V2026_08_01.MirSemantics.resolveTreeBorrowWriterTag s.memory.borrows bProt (.some tag))))) true = .Error st' err) ∧
+      (∀ (len : Nat) (loc : Miri.TreeBorrows.Tree.LocationState) (isProt : Bool)
+         (rootBytes slice : List Trusted.Rustc.V2026_08_01.MirSemantics.AbstractByte),
+        Trusted.Rustc.V2026_08_01.MirSemantics.endpointAccessCheck ep len = .ok () →
+        V08.RelBorrowNode b s.memory.activeProtectors loc isProt → b.perm = .frozen →
+        Trusted.Rustc.V2026_08_01.MirSemantics.hasTreeReadUB s.memory.borrows s.memory.borrows s.memory.activeProtectors
+          b.targetLocal (.some tag)
+          (Trusted.Rustc.V2026_08_01.MirSemantics.normalizeAccessBorrowProj ep.targetDecls ep.targetLayouts b.targetLocal b.targetProjection)
+          ep.effOff len b.targetFrameDepth = false →
+        Trusted.Rustc.V2026_08_01.MirSemantics.readRootAbstractBytes s.memory ep = .some rootBytes →
+        Trusted.Rustc.V2026_08_01.MirSemantics.sliceAbstractBytes rootBytes ep.effOff len = .some slice →
+        (∃ borrows', Trusted.Rustc.V2026_08_01.MirSemantics.readRawPtrEndpointBytes s locals bodyLocalDecls bodyLayouts ⟨tag, off⟩ len = .ok (borrows', slice)) ∧
+        ∃ loc' tr, Miri.TreeBorrows.Tree.LocationState.performAccess loc .Read .LocalAccess isProt = .Success loc' tr ∧
+          V08.RelBorrowNode b s.memory.activeProtectors loc' isProt) ∧
+      (∀ (newBytes : List Trusted.Rustc.V2026_08_01.MirSemantics.AbstractByte) (loc : Miri.TreeBorrows.Tree.LocationState) (isProt : Bool)
+         (rootBytes writtenBytes : List Trusted.Rustc.V2026_08_01.MirSemantics.AbstractByte)
+         (locals' : List Trusted.Rustc.V2026_08_01.MirSemantics.LocalSlot) (mem' : Trusted.Rustc.V2026_08_01.MirSemantics.Memory),
+        Trusted.Rustc.V2026_08_01.MirSemantics.endpointAccessCheck ep (Trusted.Sequence.length newBytes) = .ok () →
+        Trusted.Rustc.V2026_08_01.MirSemantics.rawPtrEndpointWritable ep = true →
+        V08.RelBorrowNode b s.memory.activeProtectors loc isProt → b.perm = .unique →
+        s.memory.borrows = [b] → s.memory.activeProtectors = [] →
+        let borrows₁ := Trusted.Rustc.V2026_08_01.MirSemantics.invalidateConflictingBorrowsAtProj [b] b.targetLocal (.some tag)
+          (Trusted.Rustc.V2026_08_01.MirSemantics.normalizeAccessBorrowProj ep.targetDecls ep.targetLayouts b.targetLocal b.targetProjection)
+          ep.effOff (Trusted.Sequence.length newBytes) b.targetFrameDepth
+        Trusted.Rustc.V2026_08_01.MirSemantics.readRootAbstractBytes { s.memory with borrows := borrows₁ } ep = .some rootBytes →
+        Trusted.Rustc.V2026_08_01.MirSemantics.writeAbstractBytesAt rootBytes ep.effOff newBytes = .some writtenBytes →
+        Trusted.Rustc.V2026_08_01.MirSemantics.commitRootAbstractBytes { s.memory with borrows := borrows₁ } locals ep writtenBytes = .ok (locals', mem') →
+        Trusted.Rustc.V2026_08_01.MirSemantics.writeRawPtrEndpointBytes s locals bodyLocalDecls bodyLayouts ⟨tag, off⟩ newBytes = .ok (locals', mem') ∧
+        ∃ loc' tr, Miri.TreeBorrows.Tree.LocationState.performAccess loc .Write .LocalAccess isProt = .Success loc' tr ∧
+          V08.RelBorrowNode b s.memory.activeProtectors loc' isProt) :=
+  LeanMiriSpec.UnalignedVolatileLM.V08.rawPtr_tb_access_ub_correspondence
 
 -- Exhaustively verify standard axioms across all imported `LeanMiriSpec.*` and
 -- `Miri.*` modules AND every constant elaborated in `LeanMiriSpec.Audit` itself.
