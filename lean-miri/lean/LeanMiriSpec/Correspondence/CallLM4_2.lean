@@ -54,11 +54,19 @@ correspondence-local copy of the **pre-Stage-1** (`origin/sup/lm-0` at
   (single-element primitive writes at offset `0`, `.ub` past the end of a whole
   local, `.unsupported` on untracked pointers and other shapes), which is not
   `evalWriteBytesCall` below;
-* Stage-1 `evalCopyNonOverlapping` (`Statements.lean:1739`) differs from
-  `evalCopyNonOverlappingLM4_2` (no alignment check when `count = 0`, no bounds
-  check on distinct-local multi-element copies, same-tag ranges always treated
-  as overlapping, whole-value single-element copies across pointee types); see
-  the Stage-1 divergence witnesses of `WitLM4_2.lean` §6.
+* Stage-1 `evalCopyNonOverlapping` (`Statements.lean`) differs from
+  `evalCopyNonOverlappingLM4_2` (no bounds check on distinct-local
+  multi-element copies, same-tag ranges always treated as overlapping,
+  whole-value single-element copies across pointee types, and a zero-byte
+  precheck that resolves provenance pointers to their backing allocation and
+  fails closed when their alignment is undetermined, and on any integer
+  address with `elemAlign > 1` once any provenance has been exposed); see the Stage-1
+  divergence witnesses of `WitLM4_2.lean` §6. Both check alignment when
+  `count = 0` and (while no provenance has been exposed) accept aligned null
+  and aligned dangling pointers there
+  (`wit_lm4_2_copy_nonoverlapping_zero_misaligned_ub_agreement`,
+  `wit_lm4_2_copy_nonoverlapping_zero_dangling_ok`,
+  `wit_lm4_2_copy_nonoverlapping_zero_null_ok`).
 
 Every theorem whose Anneal side is `stepMirFnLM4_2` (or one of the definitions
 above) is therefore a statement about this reference model only, and says
@@ -724,8 +732,9 @@ def evalCopyRootIntScalars
 
 /-- Pre-Stage-1 reference `copy_nonoverlapping` evaluator once `srcVal`, `dstVal`,
 and `countBits` have been evaluated into `locals₃` (**not** Stage-1
-`evalCopyNonOverlappingWithCount`, `Statements.lean:1688`, which skips every check
-when `countBits = 0` and does not bounds-check scalar-root copies). -/
+`evalCopyNonOverlappingWithCount` (`Statements.lean`), which resolves the
+element layout, runs a provenance-aware zero-byte alignment precheck, and does
+not bounds-check scalar-root copies). -/
 def evalCopyNonOverlappingWithCountLM4_2
     (s : MachineState)
     (src dst : Operand)
@@ -1074,7 +1083,7 @@ theorem annealEvalOperand_scalar_lm3_1
     refine ⟨sc, msc, tf, heval_a, ?_, by rw [hsame]; exact hstate,
       .scalar sc msc hrel hlaysz hbool hchar, fun _ => rfl⟩
     rw [hsame]; exact heval_m
-  | copyLocal idx decl hdecl hsz_nz himm =>
+  | copyLocal idx decl hdecl hsz_nz himm _ =>
     obtain ⟨slot, mls, _, hlt_mf, hslot, hmls, hmls_eq, hloc⟩ := hfr.lookup_local hdecl
     have hcache := hloc.cachedLayout_eq
     have himm' := himm mls hmls
@@ -1298,7 +1307,7 @@ theorem WellTypedScalarOperand.translate_ne_move {body : CapturedMir}
   cases h with
   | constScalar c _ _ _ _ _ _ _ _ =>
     simp only [translateOperand, reduceCtorEq] at hp
-  | copyLocal idx _ _ _ _ =>
+  | copyLocal idx _ _ _ _ _ =>
     simp only [translateOperand, reduceCtorEq] at hp
 
 /-- The translation of a call of intrinsic `k` at any recognized `calleePath`
@@ -2036,7 +2045,8 @@ Stage-1 executes inline with its own `evalWriteBytesCall`.) -/
 
 /-- **Stage-1 external-call boundary**: Stage-1 `evalTerminator` on an unlinked
 direct call whose `DefPath` is neither `exact_div` nor recognized by
-`classifyRustIntrinsic?` evaluates the arguments and emits
+`classifyRustIntrinsic?` nor an unlinked `core::ptr` raw-pointer access
+(`classifyUnlinkedPtrAccess?`) evaluates the arguments and emits
 `MirStepNode.extCall` (or reports the arguments' undefined behavior). -/
 theorem evalTerminator_stage1_unclassified_call_extCall
     {s : MachineState} {body : CapturedMir} {term : Terminator}
@@ -2045,6 +2055,7 @@ theorem evalTerminator_stage1_unclassified_call_extCall
     {defPath : DefPath} {typeArgs : List RigidTy}
     (hcls : classifyRustIntrinsic? defPath = none)
     (hexact : stringEq defPath "core::intrinsics::exact_div" = false)
+    (hptr : classifyUnlinkedPtrAccess? defPath = none)
     (hterm : term.kind = .call (.constant c) argOps destination (some targetBb) unwind)
     (hc : c.ty.kind = .fnDef defPath typeArgs)
     (hcallee : lookupCallee s.memory.callees body.layouts defPath typeArgs
@@ -2071,6 +2082,8 @@ theorem evalTerminator_stage1_unclassified_call_extCall
     rw [hexact]
     dsimp only [evalDirectRustIntrinsic?]
     rw [hcls]
+    dsimp only [evalUnlinkedPtrAccessCall?]
+    rw [hptr]
   | ub => rfl
   | unsupported => rfl
 
@@ -2084,8 +2097,9 @@ def AnnealIntrinsic.stage1Unmodeled : AnnealIntrinsic → Bool
 theorem AnnealIntrinsic.stage1Unmodeled_classify {k : AnnealIntrinsic}
     (hk : k.stage1Unmodeled = true) :
     classifyRustIntrinsic? k.defPath = none ∧
-      stringEq k.defPath "core::intrinsics::exact_div" = false := by
-  cases k <;> first | exact absurd hk (by decide) | exact ⟨rfl, rfl⟩
+      stringEq k.defPath "core::intrinsics::exact_div" = false ∧
+      classifyUnlinkedPtrAccess? k.defPath = none := by
+  cases k <;> first | exact absurd hk (by decide) | exact ⟨rfl, rfl, rfl⟩
 
 /-- Stage-1 `classifyRustIntrinsic?` recognizes neither `std::intrinsics::*` offset
 alias that `AnnealIntrinsic.ofDefPath?` maps to `arith_offset` /
@@ -2133,8 +2147,8 @@ theorem stepMirFn_stage1_unmodeled_intrinsic_extCall
   rw [stepMirFn_eq_of_not_other body s hcal hphase]
   have hbeq_len : (s.frame.stmtIdx == length bb.statements) = true := by simp [hstmt_len]
   simp only [hbb, hstmt_none, hbeq_len, ↓reduceIte]
-  obtain ⟨hcls, hexact⟩ := AnnealIntrinsic.stage1Unmodeled_classify hk
-  exact evalTerminator_stage1_unclassified_call_extCall hcls hexact hterm hc hcallee hnc
+  obtain ⟨hcls, hexact, hptr⟩ := AnnealIntrinsic.stage1Unmodeled_classify hk
+  exact evalTerminator_stage1_unclassified_call_extCall hcls hexact hptr hterm hc hcallee hnc
 
 /-- The 12 `AnnealIntrinsic`s that Stage-1 `evalTerminator` evaluates inline
 (`exact_div`, `arith_offset`, `ctpop`, `ctlz`, `ctlz_nonzero`, `cttz`,
@@ -2188,9 +2202,9 @@ theorem stepMirFn_stage1_std_offset_alias_extCall
   simp only [hbb, hstmt_none, hbeq_len, ↓reduceIte]
   rcases halias with rfl | rfl
   · obtain ⟨⟨hcls, hexact⟩, _⟩ := stage1_std_offset_aliases_unclassified
-    exact evalTerminator_stage1_unclassified_call_extCall hcls hexact hterm hc hcallee hnc
+    exact evalTerminator_stage1_unclassified_call_extCall hcls hexact rfl hterm hc hcallee hnc
   · obtain ⟨_, ⟨hcls, hexact⟩⟩ := stage1_std_offset_aliases_unclassified
-    exact evalTerminator_stage1_unclassified_call_extCall hcls hexact hterm hc hcallee hnc
+    exact evalTerminator_stage1_unclassified_call_extCall hcls hexact rfl hterm hc hcallee hnc
 
 /-! ## 3. `rotate_left` / `rotate_right`
 

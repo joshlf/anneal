@@ -59,6 +59,10 @@ import LeanMiriSpec.Correspondence.Safety
 import LeanMiriSpec.Correspondence.MiriDiffWitnesses
 import LeanMiriSpec.Correspondence.WideSliceDstLM
 import LeanMiriSpec.UnwindSetDiscrAndFnPtrLM
+import LeanMiriSpec.FloatArithLM
+import LeanMiriSpec.ClosureFnPtrLM
+import LeanMiriSpec.PtrByteCoherenceLM
+import LeanMiriSpec.UnalignedVolatileLM
 import LeanMiriSpec.Audit
 
 /-!
@@ -383,8 +387,12 @@ import LeanMiriSpec.Audit
   executes `write_bytes` with its own, more restrictive `evalWriteBytesCall`)
   (`LM-4.2`).
 * `LeanMiriSpec.Correspondence.CopyLM4_2`: `NonDivergingIntrinsic.CopyNonOverlapping`
-  Stage-1 bridge (`stepMirFn_copyNonOverlapping_stage1_eq_lm4_2`), Stage-1
-  lockstep simulation (`step_intrinsic_copyNonOverlapping_stage1_simulation_explicit`,
+  Stage-1 bridge (`stepMirFn_copyNonOverlapping_stage1_eq_lm4_2`,
+  `stepMirFn_copyNonOverlapping_stage1_eq_lm4_2_of_live_targets` over arbitrary
+  64-bit `LayoutTable`s, and `…_emptyLayout` deriving `resolveCopyElemLayout`
+  and `hzero_align` purely semantically), Stage-1 lockstep simulation
+  (`step_intrinsic_copyNonOverlapping_stage1_simulation_explicit`,
+  `…_of_live_targets`, `…_of_live_targets_emptyLayout`,
   `step_intrinsic_copyNonOverlapping_stage1_simulation`,
   `step_intrinsic_copyNonOverlapping_stage1_simulation_same_allocMap`), Stage-1
   distinct-local full-byte multi-element `evalCopySubplaceMulti` / `copyBytesSubplace`
@@ -412,13 +420,15 @@ import LeanMiriSpec.Audit
   (`core::intrinsics::wrapping_offset` and `std::intrinsics::*`, which
   `rustc-capture` never emits and Stage-1 routes to `MirStepNode.extCall`).
 * `LeanMiriSpec.Correspondence.WitLM4_2`: concrete Stage-1 lockstep (including
+  zero-count `copy_nonoverlapping` UB agreement on a misaligned pointer,
+  positive zero-count lockstep through aligned dangling and aligned null
+  pointers, non-zero-count null UB agreement,
   distinct-local out-of-bounds UB via `copyAccessFitsAlloc?` and full-byte
   multi-element `copyBytesSubplace`), Stage-1 boundary (`extCall`,
   `Stage1ExtraIntrinsic`, multi-byte partial scalar `copy_nonoverlapping`
   `MirStepNode.unsupported`, and 5-step lockstep `TyId 80` pointer-valued
   `copy_nonoverlapping` on initialized pointer operands), and Stage-1 divergence
-  witnesses for `LM-4.2` (Stage-1 `Trusted` accepts zero-count misaligned
-  `copy_nonoverlapping`, rejects same-tag disjoint copies, stores ill-sized values
+  witnesses for `LM-4.2` (Stage-1 `Trusted` rejects same-tag disjoint copies, stores ill-sized values
   on cross-type copies, clobbers the whole destination on `count = 1` cross-width
   copies in 5-step lockstep, and rejects provenance-free `.scalar`
   pointers in `arith_offset`).
@@ -485,6 +495,70 @@ import LeanMiriSpec.Audit
   `unwrapUnsafeBinder`, and `AggregateKind.closure`; the Trusted strict checks
   the overlay does not enforce, and both sides' binder-read validity verdicts,
   are pinned by `w_ep2_strictCheck_and_validity`.
+* `LeanMiriSpec.FloatArithLM`: IEEE-754 floating-point arithmetic (`add`, `sub`,
+  `mul`, `div`, `rem`), bitwise negation (`neg`, preserving sNaN/qNaN payloads),
+  comparisons (`eq`, `ne`, `lt`, `le`, `gt`, `ge`), ordered `nanChoices`
+  correspondence (`f32`/`f64`, deterministic and nondeterministic modes, with
+  both authorities passing the original un-negated rhs for `.sub`),
+  `FloatOps.{unary, binary}` soundness and index-exact completeness
+  (`floatOps_binary_arith_pure_index_exact`), the nonempty-valid default binary
+  selector `annealChooseBinaryNaN` (contrasting with `annealChooseQuietedNaN`,
+  which fails on 2-element `∞ - ∞` lists), conservative step-hook overlay
+  (`annealStepHooksFloatArith`), real `Miri.Interpreter.Step.step` vs.
+  `stepMirFn` / `EvalRvalueFloatRel` simulations (immediate and indirect locals;
+  deterministic `copy/copy`, `const/const`, mixed `copy/const` & `const/copy`,
+  and `move/copy` arithmetic; nondeterministic `copy/copy` AND `const/const`
+  soundness + index-exact completeness plus index-exact mixed `const/copy` &
+  `copy/const`; exact-message uninit unary & binary UB lockstep; and
+  exact-message `f16`/`f128` + invalid-`BinOp` fail-closed boundaries),
+  `Ptr2IntTransmutePolicy` (`ucg#630` CTFE rejection vs. `reference#1752`
+  runtime provenance-stripping, provenance-free `{to,from}_bits` agreement,
+  explicit raw-pointer `usize -> *const T` / `*const T -> *const U` acceptance
+  vs. no-forgery `usize -> &T` / `usize -> fn()` and uninit UB under both
+  policies via `miriTransmuteScalarCheck`), and concrete witnesses
+  `w1_lm_finite_subnormal_overflow` .. `w12_lm_copy_const_nondet_sub_and_order_flip`
+  (including the `%` dividend sign on exactly-zero remainders, all five
+  IEEE-754 indeterminate forms, real `binary64` `Step.step`, and the mixed
+  `const/copy` vs. `copy/const` `.sub` candidate order; 71 public theorems, all
+  pinned by `axiomAudit_floatArithLM` and `#assert_float_arith_lm_standard_axioms`).
+* `LeanMiriSpec.ClosureFnPtrLM`: Episode 2 dual-authority correspondence for
+  non-capturing closure function pointers between the real `stepMirFn` and the
+  unmodified vendored `Step.step` / `Cast.cast` / `Call.evalCallTerminator`:
+  frame-directed closure-aware `CastHooks` / `CallHooks` (`resolve_closure` to
+  the body item for `FnOnce` and to `ClosureOnceShim` for `Fn` / `FnMut`, the
+  vendored `nonCapturingClosure`), universal vendored `nonCapturingClosure`,
+  `Cast.cast` (`ClosureFnPointer`, `UnsafeFnPointer`, `FnPtrToPtr` pointer
+  identity), `Call.passArgument`, and `Call.initStackFrame` laws (all
+  instantiated on concrete states), the full-stack stuttering simulation
+  `CfStutterSim` with exact receiver-mode `_1` checking (`cfClosureEnvRel`) and
+  a universally sound certificate checker (`cfStutterCheck_sound`,
+  `cfStutterSim_zero_lockstep`), kernel-checked `FnOnce` lockstep and
+  `Fn` / `FnMut` stuttering simulations across `ClosureOnceShim` (including full
+  reproducer parity `159` and `9147 : u32`, panic unwinding across
+  `ClosureOnceShim` + cleanup blocks, and Episode 1's `w_c8` end-to-end
+  closure), kernel-checked fail-closed negatives, boundaries, and the
+  non-closure-specific thin-pointer / `usize`-vs-`u64` false-positive UB
+  divergence witnesses, the correspondence-gap postmortem, and
+  `#assert_closure_fn_ptr_lm_audit`.
+* `LeanMiriSpec.PtrByteCoherenceLM`: Episode 2 dual-authority correspondence for
+  pointer-byte fragment coherence (`UCG#558` / `rust#148259`) against the unmodified
+  vendored `Miri.Memory.ProvenanceMap` (`fromParts`, `readPtr`, `inspectFragments`):
+  byte-vector injectivity of `normPtrByteOffset`, universal `Trusted` ↔ vendored `readPtr`
+  correspondence for 4- and 8-byte fragment streams in runtime and CTFE modes, three-way
+  witnesses for every named attack, `Kani#5205` via vendored `Validity.checkPrimitive`,
+  `V2026_06_01 ↔ V2026_08_01` parity, the correspondence-gap postmortem, and
+  `#assert_ptr_byte_coherence_lm_audit`.
+* `LeanMiriSpec.UnalignedVolatileLM`: Episode 2 dual-authority correspondence for
+  volatile and unaligned raw-pointer intrinsics and helpers against the unmodified
+  vendored `lean-miri` authority (`Miri.Interpreter.Intrinsics`,
+  `Miri.Interpreter.IntegerOps`, `Miri.Memory.Allocation`, `Miri.Memory.ProvenanceMap`,
+  `Miri.Memory.Validity`, `Miri.ABI.WrappingRange`, and `Miri.TreeBorrows.Permission`)
+  in lockstep for `V2026_06_01` and `V2026_08_01`, including direct vendor-surface
+  characterization, 64-bit & 32-bit `isize::MAX` overflow biconditionals, read-only
+  and mutable global allocation laws, invalid niche/tag & uninhabited-type laws,
+  Tree Borrows and overlap-safe `Allocation.copy` vs `copyRangesOverlap` witnesses,
+  the mandatory correspondence-gap postmortem (`mir-correspondence-postmortem.md`)
+  with theorem-backed postmortem witnesses, and `#assert_unaligned_volatile_lm_audit`.
 * `LeanMiriSpec.Audit`: statement pins and axiom audit (`#assert_standard_axioms`
   plus exhaustive environment-wide verification across `LeanMiriSpec.*` and
   `Miri.*`).

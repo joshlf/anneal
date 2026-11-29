@@ -19,7 +19,7 @@ import LeanMiriSpec.Correspondence.WriteBytesLM4_2
 > `evalCopyNonOverlappingWithCountLM4_2` / `evalCopyRootIntScalars`, defined in
 > `CallLM4_2.lean`) relates `lean-miri` to that reference model only. Stage-1
 > `evalCopyNonOverlapping` (`Statements.lean`) disagrees with it on (at least)
-> zero-count misaligned copies, same-tag disjoint sub-range copies, cross-type
+> same-tag disjoint sub-range copies, cross-type
 > single-element copies (`evalCopySingleDirect`), and partial distinct-local
 > scalar copies (`MirStepNode.unsupported` via `copyBytesSubplace` for `count > 1`,
 > or whole-source clobbering via `evalCopySingleDirect` for `count = 1`), each of
@@ -36,7 +36,10 @@ import LeanMiriSpec.Correspondence.WriteBytesLM4_2
 >   `StackScalarAllocShape`).
 > * §9 bridges `stepMirFn = stepMirFnLM4_2` on the aligned zero-count /
 >   single-element same-type integer fragment
->   (`stepMirFn_copyNonOverlapping_stage1_eq_lm4_2`) as well as full-local
+>   (`stepMirFn_copyNonOverlapping_stage1_eq_lm4_2`; on `count = 0` both machines
+>   check alignment and accept aligned null and dangling pointers, and Stage-1
+>   additionally requires its provenance-aware zero-byte precheck to determine
+>   the alignment) as well as full-local
 >   multi-element copies (`count * size_of::<T>() = localBytes` via
 >   `evalCopySubplaceMulti` / `copyBytesSubplace`,
 >   `step_intrinsic_copyNonOverlapping_stage1_full_bytes_distinct_int_simulation`),
@@ -55,8 +58,8 @@ One-step correspondence between the pre-Stage-1 reference model's
   2. `count * size_of::<T>() > isize::MAX` (`isizeMaxBytes`) overflow (UB in
      both);
   3. misaligned `src` or `dst` (`offset % align_of::<T>() ≠ 0`), including when
-     `count = 0` or `size_of::<T>() = 0` (UB in both; Stage-1 instead steps when
-     `count = 0`);
+     `count = 0` or `size_of::<T>() = 0` (UB in both; Stage-1 agrees,
+     `wit_lm4_2_copy_nonoverlapping_zero_misaligned_ub_agreement`);
   4. aligned zero-byte copy (`count * size_of::<T>() = 0`), including on
      provenance-free, dead, or out-of-bounds pointers (no-op step preserving
      `StateRelLM3_1` in both);
@@ -3119,6 +3122,40 @@ private theorem copyImmediateRel_of_integral {ty : Ty} {ly : LayoutTable}
     cases kind <;> rfl
   exact ⟨hrel, h1 ▸ h2 ▸ heq⟩
 
+/-- A well-typed `usize` `count` operand of a `StateRelLM3_1`-related state whose
+pre-state value is `countSc` is a well-formed 8-byte `usize` bit pattern
+(Stage-1 `countScalarWellFormed 8`). -/
+private theorem copyCount_wellFormed_lm3_1
+    {body : CapturedMir} {s : MachineState} {m : AnnealStepState}
+    {allocMap : List AllocMapEntry}
+    (hstate : StateRelLM3_1 body s m allocMap)
+    {tf : Miri.Interpreter.Frame AnnealProv Miri.Interpreter.LocalLayout Unit}
+    (hframes : m.stack.frames = #[tf])
+    {countOp : MirAst.Operand} {countTy : Ty} {countSc : MirAst.ScalarInt}
+    (hcountInt : IsIntegralTy countTy .usize)
+    (hcountOp : WellTypedScalarOperand body tf countOp countTy)
+    (hpre : WriteBytesScalarPreVal s.frame.locals countOp countSc) :
+    countScalarWellFormed 8 countSc = true := by
+  have hev : evalOperand s.frame.locals countOp s.memory.borrows s.memory.globals body.layouts
+      s.memory.callerLocals = .ok (.scalar countSc) s.frame.locals := by
+    rcases hpre with ⟨cc, rfl, hv⟩ | ⟨idx, rfl, hsl⟩
+    · unfold evalOperand; dsimp only; rw [hv]; rfl
+    · unfold evalOperand; dsimp only; rw [hsl]; rfl
+  rcases annealEvalOperand_scalar_lm3_1 hstate hframes hcountOp hcountInt.prim with
+    ⟨_, _, hub, _⟩ | ⟨_, hub, _⟩ | ⟨sc, msc, _, hev', _, _, hrelI, _⟩
+  · rw [hev] at hub; cases hub
+  · rw [hev] at hub; cases hub
+  · rw [hev] at hev'
+    injection hev' with hv _
+    injection hv with hsc
+    subst hsc
+    obtain ⟨hrel, hsz⟩ := copyImmediateRel_of_integral hcountInt hrelI
+    have hsz8 : countSc.sizeBytes = 8 := hsz
+    have hlt : countSc.bits < scalarModulus 8 := hsz8 ▸ hrel.canonical
+    unfold countScalarWellFormed
+    rw [hsz8, Nat.beq_refl, Nat.blt_eq.mpr hlt]
+    rfl
+
 private theorem copyScalarVal?_of_evalOperand_ok
     {body : CapturedMir} {tf : Miri.Interpreter.Frame AnnealProv Miri.Interpreter.LocalLayout Unit}
     {locals : List LocalSlot} {op : MirAst.Operand} {ty : Ty} {sc : MirAst.ScalarInt}
@@ -3136,7 +3173,7 @@ private theorem copyScalarVal?_of_evalOperand_ok
     injection hv with hsc
     subst hsc
     exact ⟨by simp [writeBytesScalarVal?, hval], Or.inl ⟨c, rfl, hval⟩⟩
-  | copyLocal idx _ _ _ _ =>
+  | copyLocal idx _ _ _ _ _ =>
     rw [evalOperand_copy_local_eq] at heval
     cases hslot : get? locals idx with
     | none => rw [hslot] at heval; cases heval
@@ -3416,6 +3453,32 @@ private theorem writePlaceValue_root_ok
     | uninit => dsimp only; rw [hset]
     | init _ => dsimp only; rw [hset]
 
+private theorem writePlaceValueUntyped_root_dead
+    {locals : List LocalSlot} {borrows : List BorrowEntry} {idx : Local}
+    {val : Value} {localDecls : List LocalDecl} {layouts : LayoutTable}
+    (hdead : get? locals idx = some .dead) :
+    writePlaceValueUntyped locals borrows { local_ := idx, projection := .nil } val localDecls layouts =
+      .ub := by
+  unfold writePlaceValueUntyped; dsimp only; rw [hdead]
+
+private theorem writePlaceValueUntyped_root_ok
+    {locals : List LocalSlot} {borrows : List BorrowEntry} {idx : Local}
+    {val : Value} {localDecls : List LocalDecl} {layouts : LayoutTable}
+    {slot_d : LocalSlot}
+    (hslot : get? locals idx = some slot_d)
+    (hne : slot_d ≠ .dead) :
+    writePlaceValueUntyped locals borrows { local_ := idx, projection := .nil } val localDecls layouts =
+      .ok (locals.set idx (.init val)) := by
+  have hlt : idx < locals.length := by
+    rw [get?_eq_getElem?] at hslot
+    exact (List.getElem?_eq_some_iff.mp hslot).1
+  have hset := set?_eq_some_set hlt (.init val)
+  unfold writePlaceValueUntyped; dsimp only; rw [hslot]
+  cases slot_d with
+  | dead => exact absurd rfl hne
+  | uninit => dsimp only; rw [hset]
+  | init _ => dsimp only; rw [hset]
+
 private theorem evalCopySingleDirect_dead_src_ub
     {s : MachineState} {src dst : MirAst.Operand}
     {localDecls : List LocalDecl} {layouts : LayoutTable}
@@ -3442,9 +3505,9 @@ private theorem evalCopySingleDirect_dead_dst_ub
     {srcPtr dstPtr : ProvenancePtr} {e_s e_d : AllocMapEntry}
     {pointeeTy : Ty} {idxS idxD : Nat}
     (_hcaller : s.memory.callerLocals = .nil)
-    (hprim : IsPrimScalarTy pointeeTy)
-    (hopS : operandPointeeTy localDecls layouts src = some { kind := pointeeTy.kind, layoutIdx := idxS })
-    (hopD : operandPointeeTy localDecls layouts dst = some { kind := pointeeTy.kind, layoutIdx := idxD })
+    (_hprim : IsPrimScalarTy pointeeTy)
+    (_hopS : operandPointeeTy localDecls layouts src = some { kind := pointeeTy.kind, layoutIdx := idxS })
+    (_hopD : operandPointeeTy localDecls layouts dst = some { kind := pointeeTy.kind, layoutIdx := idxD })
     {slot_s : LocalSlot}
     (hslot_s : get? s.frame.locals e_s.localIdx = some slot_s)
     (hdead_d : get? s.frame.locals e_d.localIdx = some .dead) :
@@ -3469,9 +3532,14 @@ private theorem evalCopySingleDirect_dead_dst_ub
       | init v_s =>
         cases hu : valueContainsUninit v_s
         · dsimp only [readProjectedValue]; rw [hu]; dsimp only
-          rw [hopS, hopD]; dsimp only
-          rw [sameRigidTyShape_of_primScalar hprim]; dsimp only
-          rw [writePlaceValue_root_dead hdead_d, hdead_d]
+          rw [hdead_d]; dsimp only
+          cases convertCopySingleValue? layouts (operandPointeeTy localDecls layouts src)
+              (operandPointeeTy localDecls layouts dst)
+              (placeTyResolved localDecls layouts { local_ := e_d.localIdx, projection := .nil }) v_s with
+          | none => rfl
+          | some finalVal =>
+            dsimp only
+            rw [writePlaceValueUntyped_root_dead hdead_d]
         · dsimp only [readProjectedValue]; rw [hu]
 
 private theorem evalCopySingleDirect_overlap_ub
@@ -3515,8 +3583,6 @@ private theorem evalCopySingleDirect_distinct_ok
     {localDecls : List LocalDecl} {layouts : LayoutTable}
     {srcPtr dstPtr : ProvenancePtr} {e_s e_d : AllocMapEntry}
     {pointeeTy : Ty} {idxS idxD : Nat} {sc_s : MirAst.ScalarInt} {slot_d : LocalSlot}
-    {decl_d : LocalDecl}
-    (hprim : IsPrimScalarTy pointeeTy)
     (hopS : operandPointeeTy localDecls layouts src = some { kind := pointeeTy.kind, layoutIdx := idxS })
     (hopD : operandPointeeTy localDecls layouts dst = some { kind := pointeeTy.kind, layoutIdx := idxD })
     (hne_tag : srcPtr.tag ≠ dstPtr.tag)
@@ -3524,9 +3590,11 @@ private theorem evalCopySingleDirect_distinct_ok
     (hslot_s : get? s.frame.locals e_s.localIdx = some (.init (.scalar sc_s)))
     (hslot_d : get? s.frame.locals e_d.localIdx = some slot_d)
     (hne_dead_d : slot_d ≠ .dead)
-    (hdecl_d : get? localDecls e_d.localIdx = some decl_d)
-    (hbool_d : decl_d.ty.kind = .bool → sc_s.sizeBytes = 1 ∧ (sc_s.bits = 0 ∨ sc_s.bits = 1))
-    (hchar_d : decl_d.ty.kind = .char → sc_s.sizeBytes = 4 ∧ isValidCharCode sc_s.bits = true)
+    (hconv : convertCopySingleValue? layouts
+      (some { kind := pointeeTy.kind, layoutIdx := idxS })
+      (some { kind := pointeeTy.kind, layoutIdx := idxD })
+      (placeTyResolved localDecls layouts { local_ := e_d.localIdx, projection := .nil })
+      (.scalar sc_s) = some (.scalar sc_s))
     (hstack : s.memory.callStack = .nil := by rfl) :
     evalCopySingleDirect s src dst localDecls layouts srcPtr dstPtr
         e_s.toBorrowEntry e_d.toBorrowEntry s.frame.locals =
@@ -3543,37 +3611,14 @@ private theorem evalCopySingleDirect_distinct_ok
     cases h : Nat.beq e_s.localIdx e_d.localIdx
     · rfl
     · exact absurd (Nat.eq_of_beq_eq_true h) hne_loc
-  have hlt_d : e_d.localIdx < s.frame.locals.length := by
-    rw [get?_eq_getElem?] at hslot_d
-    exact (List.getElem?_eq_some_iff.mp hslot_d).1
-  have hset_d := set?_eq_some_set hlt_d (.init (.scalar sc_s))
-  have hval_ok :
-      validateValueForTy? layouts
-        (placeTy localDecls layouts { local_ := e_d.localIdx, projection := .nil })
-        (.scalar sc_s) = true := by
-    unfold placeTy resolveProjectedTy
-    rw [hdecl_d]
-    rcases decl_d with ⟨_, ⟨kind_d, _⟩, _⟩
-    dsimp only at hbool_d hchar_d ⊢
-    unfold validateValueForTy?
-    cases hk : kind_d with
-    | bool =>
-      obtain ⟨hsz, hbits⟩ := hbool_d hk
-      rcases hbits with h0 | h1
-      · simp [hsz, h0]
-      · simp [hsz, h1]
-    | char =>
-      obtain ⟨hsz, hch⟩ := hchar_d hk
-      simp [hsz, hch]
-    | _ => rfl
   unfold evalCopySingleDirect
   dsimp only [AllocMapEntry.toBorrowEntry]
   rw [hb_tag]; dsimp only
   rw [hb_loc]; dsimp only
   rw [hslot_s]; dsimp only [readProjectedValue]
-  rw [hopS, hopD]; dsimp only
-  rw [sameRigidTyShape_of_primScalar hprim]; dsimp only
-  rw [writePlaceValue_root_ok hval_ok hslot_d hne_dead_d, hstack]
+  rw [hslot_d]; dsimp only
+  rw [hopS, hopD, hconv]; dsimp only
+  rw [writePlaceValueUntyped_root_ok hslot_d hne_dead_d, hstack]
   rfl
 
 private def copyMiriStmtAction (body : CapturedMir) (srcIdx dstIdx : Local)
@@ -5058,8 +5103,19 @@ theorem step_intrinsic_copyNonOverlapping_simulation_explicit
                                       borrows := (updateAllocMapOnWrite allocMap e_d.localIdx
                                         (some dstPtr.tag)).map AllocMapEntry.toBorrowEntry }) := by
                               rw [ha_red, ha_step1,
-                                evalCopySingleDirect_distinct_ok hprim_pt hopS hopD hne_tag hsame
-                                  hslot_s hslot_d hd_d hdecl_d hbool_d hchar_d hstate₃.callStack_nil,
+                                evalCopySingleDirect_distinct_ok hopS hopD hne_tag hsame
+                                  hslot_s hslot_d hd_d
+                                  (by
+                                    unfold placeTyResolved resolveProjectedTyResolved
+                                    rw [hdecl_d]
+                                    dsimp only [convertCopySingleValue?, valueHasProv,
+                                      Bool.false_and, Bool.false_or]
+                                    rw [← hk_d, sameRigidTyShape_of_primScalar hprim_d]
+                                    simp only [Bool.not_true]
+                                    rcases decl_d with ⟨_, ⟨dk, dl⟩, _⟩
+                                    rcases hprim_d with hk0 | hk0 | ⟨_, hk0⟩ | ⟨_, hk0⟩ <;>
+                                      (dsimp only at hk0 ⊢; subst hk0; rfl))
+                                  hstate₃.callStack_nil,
                                 hbor, copyInvalidateConflictingBorrows_eq_map_updateAllocMapOnWrite]
                             have hmap_eq : copyNextAllocMap s.frame.locals allocMap dstIdx countOp
                                 elemBytes =
@@ -6757,9 +6813,159 @@ theorem step_intrinsic_copyNonOverlapping_perm_range_divergence
 
 /-! ## 8. Stage-1 `Trusted` Provenance-Preserving `CopyNonOverlapping` Evaluation (Anneal Side Only) -/
 
+/-! ### 8.0 Stage-1 `evalCopyNonOverlappingWithCount` reduction lemmas -/
+
+/-- Stage-1 `evalCopyNonOverlappingWithCount` on a resolved element layout
+(`resolveCopyElemLayout = .ok elemBytes elemAlign`), an in-range `usize` count,
+a positive non-overflowing byte count, and two thin pointer values reduces to
+its non-zero-byte part `evalCopyNonOverlappingWithCountNonZero`. -/
+theorem evalCopyNonOverlappingWithCount_eq_nonZero_of_resolved
+    {s : MachineState} {src dst : MirAst.Operand}
+    {localDecls : List LocalDecl} {layouts : LayoutTable}
+    {srcVal dstVal : Value} {countBits elemBytes elemAlign : Nat} {locals₃ : List LocalSlot}
+    (hres : resolveCopyElemLayout localDecls layouts src dst = .ok elemBytes elemAlign)
+    (hlt : countBits < scalarModulus (layoutPointerBytes layouts))
+    (hpos : 0 < countBits * elemBytes)
+    (hle : countBits * elemBytes ≤ MirSemantics.isizeMaxBytes (layoutPointerBytes layouts))
+    (hthinS : isThinPtrValue (layoutPointerBytes layouts) srcVal = true)
+    (hthinD : isThinPtrValue (layoutPointerBytes layouts) dstVal = true) :
+    evalCopyNonOverlappingWithCount s src dst localDecls layouts srcVal dstVal countBits
+        locals₃ =
+      evalCopyNonOverlappingWithCountNonZero s src dst localDecls layouts srcVal dstVal
+        countBits locals₃ := by
+  have h1 : Nat.blt countBits (scalarModulus (layoutPointerBytes layouts)) = true :=
+    Nat.blt_eq.mpr hlt
+  have h2 : Nat.ble (Nat.mul countBits elemBytes) (MirSemantics.isizeMaxBytes (layoutPointerBytes layouts)) =
+      true := Nat.ble_eq.mpr hle
+  have h3 : Nat.beq (Nat.mul countBits elemBytes) 0 = false := by
+    cases h : Nat.beq (Nat.mul countBits elemBytes) 0
+    · rfl
+    · exact absurd (Nat.eq_of_beq_eq_true h) (Nat.ne_of_gt hpos)
+  unfold evalCopyNonOverlappingWithCount
+  simp only [h1, Bool.or_true, hres, h2, h3, hthinS, hthinD, Bool.and_self]
+
+/-- Stage-1 `evalCopyNonOverlappingWithCount` on a resolved element layout with
+`count = 0` is a no-op step exactly when the zero-byte precheck
+(`zeroByteCopyPrecheck`, alignment of both thin pointers to `elemAlign`, null and
+dangling accepted) succeeds. -/
+theorem evalCopyNonOverlappingWithCount_zero_of_resolved
+    {s : MachineState} {src dst : MirAst.Operand}
+    {localDecls : List LocalDecl} {layouts : LayoutTable}
+    {srcVal dstVal : Value} {elemBytes elemAlign : Nat} {locals₃ : List LocalSlot}
+    (hres : resolveCopyElemLayout localDecls layouts src dst = .ok elemBytes elemAlign)
+    (hok : zeroByteCopyPrecheck s locals₃ localDecls layouts elemAlign srcVal dstVal = .ok) :
+    evalCopyNonOverlappingWithCount s src dst localDecls layouts srcVal dstVal 0 locals₃ =
+      MirStepNode.step (advanceStmt s locals₃) := by
+  unfold evalCopyNonOverlappingWithCount
+  simp only [Nat.beq_refl, Bool.true_or, hres]
+  rw [show Nat.mul 0 elemBytes = 0 from Nat.zero_mul _,
+    show Nat.ble 0 (MirSemantics.isizeMaxBytes (layoutPointerBytes layouts)) = true from rfl]
+  dsimp only
+  rw [hok]
+
+/-- Stage-1 `evalCopyNonOverlappingWithCount` on a resolved element layout with
+`count = 0` faults `.ub` when the zero-byte precheck faults (a malformed or
+misaligned pointer). -/
+theorem evalCopyNonOverlappingWithCount_zero_ub_of_resolved
+    {s : MachineState} {src dst : MirAst.Operand}
+    {localDecls : List LocalDecl} {layouts : LayoutTable}
+    {srcVal dstVal : Value} {elemBytes elemAlign : Nat} {locals₃ : List LocalSlot}
+    (hres : resolveCopyElemLayout localDecls layouts src dst = .ok elemBytes elemAlign)
+    (hub : zeroByteCopyPrecheck s locals₃ localDecls layouts elemAlign srcVal dstVal = .ub) :
+    evalCopyNonOverlappingWithCount s src dst localDecls layouts srcVal dstVal 0 locals₃ =
+      MirStepNode.fail .ub := by
+  unfold evalCopyNonOverlappingWithCount
+  simp only [Nat.beq_refl, Bool.true_or, hres]
+  rw [show Nat.mul 0 elemBytes = 0 from Nat.zero_mul _,
+    show Nat.ble 0 (MirSemantics.isizeMaxBytes (layoutPointerBytes layouts)) = true from rfl]
+  dsimp only
+  rw [hub]
+
+/-- Stage-1 `evalCopyNonOverlappingWithCount` with a provenance-free `.scalar`
+source on a resolved positive-byte copy faults `.ub` (overflow, malformed
+destination, or no live source borrow). -/
+theorem evalCopyNonOverlappingWithCount_scalar_src_pos_ub
+    {s : MachineState} {src dst : MirAst.Operand}
+    {localDecls : List LocalDecl} {layouts : LayoutTable}
+    {sc : MirAst.ScalarInt} {dstVal : Value} {countBits elemBytes elemAlign : Nat}
+    {locals₃ : List LocalSlot}
+    (hres : resolveCopyElemLayout localDecls layouts src dst = .ok elemBytes elemAlign)
+    (hlt : countBits < scalarModulus (layoutPointerBytes layouts))
+    (hpos : 0 < countBits * elemBytes) :
+    evalCopyNonOverlappingWithCount s src dst localDecls layouts (.scalar sc) dstVal countBits
+        locals₃ = MirStepNode.fail .ub := by
+  have h1 : Nat.blt countBits (scalarModulus (layoutPointerBytes layouts)) = true :=
+    Nat.blt_eq.mpr hlt
+  have h3 : Nat.beq (Nat.mul countBits elemBytes) 0 = false := by
+    cases h : Nat.beq (Nat.mul countBits elemBytes) 0
+    · rfl
+    · exact absurd (Nat.eq_of_beq_eq_true h) (Nat.ne_of_gt hpos)
+  unfold evalCopyNonOverlappingWithCount
+  simp only [h1, Bool.or_true, hres, h3]
+  split <;> try rfl
+  split <;> rfl
+
+/-- Stage-1 `evalCopyNonOverlappingWithCount` with a provenance-free `.scalar`
+destination on a resolved positive-byte copy faults `.ub`. -/
+theorem evalCopyNonOverlappingWithCount_scalar_dst_pos_ub
+    {s : MachineState} {src dst : MirAst.Operand}
+    {localDecls : List LocalDecl} {layouts : LayoutTable}
+    {srcVal : Value} {sc : MirAst.ScalarInt} {countBits elemBytes elemAlign : Nat}
+    {locals₃ : List LocalSlot}
+    (hres : resolveCopyElemLayout localDecls layouts src dst = .ok elemBytes elemAlign)
+    (hlt : countBits < scalarModulus (layoutPointerBytes layouts))
+    (hpos : 0 < countBits * elemBytes) :
+    evalCopyNonOverlappingWithCount s src dst localDecls layouts srcVal (.scalar sc) countBits
+        locals₃ = MirStepNode.fail .ub := by
+  have h1 : Nat.blt countBits (scalarModulus (layoutPointerBytes layouts)) = true :=
+    Nat.blt_eq.mpr hlt
+  have h3 : Nat.beq (Nat.mul countBits elemBytes) 0 = false := by
+    cases h : Nat.beq (Nat.mul countBits elemBytes) 0
+    · rfl
+    · exact absurd (Nat.eq_of_beq_eq_true h) (Nat.ne_of_gt hpos)
+  unfold evalCopyNonOverlappingWithCount
+  simp only [h1, Bool.or_true, hres, h3]
+  split <;> try rfl
+  split <;> try rfl
+  unfold evalCopyNonOverlappingWithCountNonZero
+  cases srcVal <;> rfl
+
+
 /-- Stage-1 `evalCopySingleDirect` (`Statements.lean:1464`) on a raw-pointer
 pointee type (`pointeeKind = .rawPtr mut pk`) copies `.init (.ptr p 8)` from
 `e_s.localIdx` into `e_d.localIdx` **preserving `ProvenancePtr` `p` intact**. -/
+private theorem evalOperand_copy_rawPtr_local_eq
+    {locals : List LocalSlot} {idx : Local} {v : Value}
+    {decl : LocalDecl} {mutability : Mutability} {pk : RigidTy}
+    {borrows : List BorrowEntry} {globals : List CapturedAllocation}
+    {layouts : LayoutTable} {callerLocals : List LocalSlot}
+    {localDecls : List LocalDecl} {cs : List SavedCallerFrame}
+    (hdecl : get? localDecls idx = some decl)
+    (hty : decl.ty.kind = .rawPtr mutability pk)
+    (hval : get? locals idx = some (.init v))
+    (hv : (∃ sc, v = .scalar sc) ∨ (∃ p sz, v = .ptr p sz)) :
+    evalOperand locals (.copy ⟨idx, []⟩) borrows globals layouts callerLocals localDecls cs =
+      .ok v locals := by
+  have hmat : ∀ o, materializeReadPtrValue layouts o v = some v := by
+    intro o; rcases hv with ⟨sc, rfl⟩ | ⟨p, sz, rfl⟩ <;> (cases o <;> rfl)
+  have hvc : valueContainsUninit v = false := by
+    rcases hv with ⟨sc, rfl⟩ | ⟨p, sz, rfl⟩ <;> rfl
+  have hpty : placeTyResolved localDecls layouts ⟨idx, []⟩ = some decl.ty := by
+    unfold placeTyResolved resolveProjectedTyResolved
+    rw [hdecl]
+  have hvty : validateValueForTy? layouts (placeTyResolved localDecls layouts ⟨idx, []⟩) v = true := by
+    rw [hpty]; rcases decl with ⟨_, ⟨dk, dl⟩, _⟩; dsimp only at hty ⊢; subst hty
+    rcases hv with ⟨sc, rfl⟩ | ⟨p, sz, rfl⟩ <;> rfl
+  cases hld : localDecls with
+  | nil => rw [hld] at hdecl; nomatch hdecl
+  | cons _ _ =>
+    rw [hld] at hvty
+    unfold evalOperand readProjectedValue; dsimp only
+    rw [hval]; dsimp only
+    rw [hvc]; dsimp only
+    rw [hmat]; dsimp only
+    rw [hvty]
+
 theorem evalCopySingleDirect_rawPtr_distinct_ok
     {s : MachineState} {src dst : MirAst.Operand}
     {localDecls : List LocalDecl} {layouts : LayoutTable}
@@ -6793,27 +6999,25 @@ theorem evalCopySingleDirect_rawPtr_distinct_ok
     cases h : Nat.beq e_s.localIdx e_d.localIdx
     · rfl
     · exact absurd (Nat.eq_of_beq_eq_true h) hne_loc
-  have hlt_d : e_d.localIdx < s.frame.locals.length := by
-    rw [get?_eq_getElem?] at hslot_d
-    exact (List.getElem?_eq_some_iff.mp hslot_d).1
-  have hset_d := set?_eq_some_set hlt_d (.init (.ptr p 8))
-  have hval_ok :
-      validateValueForTy? layouts
-        (placeTy localDecls layouts { local_ := e_d.localIdx, projection := .nil })
-        (.ptr p 8) = true := by
-    unfold placeTy resolveProjectedTy
+  have hpty_d : placeTyResolved localDecls layouts { local_ := e_d.localIdx, projection := .nil } =
+      some decl_d.ty := by
+    unfold placeTyResolved resolveProjectedTyResolved
     rw [hdecl_d]
-    rcases decl_d with ⟨_, ⟨kind_d, _⟩, _⟩
-    dsimp only at hty_d ⊢
-    subst hty_d
-    rfl
   unfold evalCopySingleDirect
   dsimp only [AllocMapEntry.toBorrowEntry]
   rw [hb_tag]; dsimp only
   rw [hb_loc]; dsimp only
   rw [hslot_s]; dsimp only [readProjectedValue]
-  rw [hopS, hopD]; dsimp only [sameRigidTyShape]
-  rw [writePlaceValue_root_ok hval_ok hslot_d hne_dead_d, hstack]
+  rw [hslot_d]; dsimp only
+  rw [hopS, hopD, hpty_d]
+  rcases decl_d with ⟨_, ⟨kind_d, _⟩, _⟩
+  dsimp only at hty_d
+  subst hty_d
+  simp only [convertCopySingleValue?, valueHasProv, isNonPtrPrimitiveKind, sameRigidTyShape,
+    Bool.and_false, Bool.not_true, Bool.or_false]
+  rw [writePlaceValueUntyped_root_ok hslot_d hne_dead_d]
+  dsimp only
+  rw [hstack]
   rfl
 
 /-- **`stepMirFn_copyNonOverlapping_rawPtr_preserves_provenance` (`LM-4.2`,
@@ -6825,6 +7029,10 @@ targets local `e_s.localIdx` holding `.init (.ptr p 8)`, and `dst` targets a
 distinct live local `e_d.localIdx` (`decl_d.ty.kind = .rawPtr mutability pk`):
 Stage-1 copies `.init (.ptr p 8)` into `e_d.localIdx` with its `ProvenancePtr` `p`
 intact.
+
+Stage-1-specific hypotheses (auto-discharged on concrete bodies): `hptr8`
+(64-bit layout table), `hcnt_sz` (an 8-byte `usize` count), and `hres` (Stage-1
+`resolveCopyElemLayout` resolves a positive, non-overflowing element size).
 
 This is **not** a lockstep simulation: it says nothing about `lean-miri`. A
 Stage-1 `StepRelLM3_1` simulation of pointer-valued copies additionally needs a
@@ -6850,7 +7058,7 @@ theorem stepMirFn_copyNonOverlapping_rawPtr_preserves_provenance
     (hdst_val : get? s.frame.locals dstIdx = some (.init (.ptr dstPtr 8)))
     (hoff0_s : srcPtr.offsetBytes = 0)
     (hoff0_d : dstPtr.offsetBytes = 0)
-    (hcnt_pre : WriteBytesScalarPreVal s.frame.locals countOp countSc)
+    (_hcnt_pre : WriteBytesScalarPreVal s.frame.locals countOp countSc)
     (hcnt1 : countSc.bits = 1)
     (hlook_s : lookupBorrow s.memory.borrows srcPtr.tag = some e_s.toBorrowEntry)
     (hlook_d : lookupBorrow s.memory.borrows dstPtr.tag = some e_d.toBorrowEntry)
@@ -6865,7 +7073,31 @@ theorem stepMirFn_copyNonOverlapping_rawPtr_preserves_provenance
     (hty_d : decl_d.ty.kind = .rawPtr mutability pk)
     (hunion_s : unionLocalByteSize? body.localDecls body.layouts e_s.localIdx = none)
     (hunion_d : unionLocalByteSize? body.localDecls body.layouts e_d.localIdx = none)
-    (hstack : s.memory.callStack = .nil := by rfl) :
+    (hstack : s.memory.callStack = .nil := by rfl)
+    (hcnt_eval : evalOperand s.frame.locals countOp s.memory.borrows s.memory.globals
+      body.layouts s.memory.callerLocals body.localDecls s.memory.callStack =
+      .ok (.scalar countSc) s.frame.locals := by rfl)
+    (hsrc_mismatch :
+      (match copyPointeeByteSize? body.localDecls body.layouts
+          (operandPointeeTy body.localDecls body.layouts (.copy ⟨srcIdx, []⟩))
+          (operandPointeeTy body.localDecls body.layouts (.copy ⟨dstIdx, []⟩)),
+          get? s.frame.locals e_s.localIdx with
+        | .some eSz, .some _ =>
+          match placeTyResolved body.localDecls body.layouts
+              { local_ := e_s.localIdx, projection := [] } with
+          | .some sPlaceTy =>
+            match tyByteSize body.localDecls body.layouts sPlaceTy with
+            | .some pSz => Bool.not (Nat.beq pSz eSz)
+            | .none => false
+          | .none => false
+        | _, _ => false) = false := by rfl)
+    (hptr8 : layoutPointerBytes body.layouts = 8 := by rfl)
+    (hcnt_sz : countSc.sizeBytes = 8 := by rfl)
+    (hres : ∃ elemBytes elemAlign,
+      resolveCopyElemLayout body.localDecls body.layouts (.copy ⟨srcIdx, []⟩)
+          (.copy ⟨dstIdx, []⟩) = .ok elemBytes elemAlign ∧
+        0 < elemBytes ∧ elemBytes ≤ MirSemantics.isizeMaxBytes 8 := by
+      exact ⟨_, _, rfl, by decide, by decide⟩) :
     stepMirFn body s =
       MirStepNode.step
         (advanceStmt s (s.frame.locals.set e_d.localIdx (.init (.ptr p 8)))
@@ -6879,18 +7111,61 @@ theorem stepMirFn_copyNonOverlapping_rawPtr_preserves_provenance
     simp only [hbb, hstmt]; rfl
   have ha₁ : evalOperand s.frame.locals (.copy ⟨srcIdx, []⟩) s.memory.borrows s.memory.globals
       body.layouts s.memory.callerLocals body.localDecls s.memory.callStack =
-      .ok (.ptr srcPtr 8) s.frame.locals := by
-    unfold evalOperand; dsimp only; rw [hsrc_val]; rfl
+      .ok (.ptr srcPtr 8) s.frame.locals :=
+    evalOperand_copy_rawPtr_local_eq hsrcDecl hsrcTy hsrc_val (Or.inr ⟨srcPtr, 8, rfl⟩)
   have ha₂ : evalOperand s.frame.locals (.copy ⟨dstIdx, []⟩) s.memory.borrows s.memory.globals
       body.layouts s.memory.callerLocals body.localDecls s.memory.callStack =
-      .ok (.ptr dstPtr 8) s.frame.locals := by
-    unfold evalOperand; dsimp only; rw [hdst_val]; rfl
-  have ha₃ : evalOperand s.frame.locals countOp s.memory.borrows s.memory.globals
-      body.layouts s.memory.callerLocals body.localDecls s.memory.callStack =
-      .ok (.scalar countSc) s.frame.locals := by
-    rcases hcnt_pre with ⟨cc, rfl, hv⟩ | ⟨idx, rfl, hsl⟩
-    · unfold evalOperand; dsimp only; rw [hv]; rfl
-    · unfold evalOperand; dsimp only; rw [hsl]; rfl
+      .ok (.ptr dstPtr 8) s.frame.locals :=
+    evalOperand_copy_rawPtr_local_eq hdstDecl hdstTy hdst_val (Or.inr ⟨dstPtr, 8, rfl⟩)
+  have ha₃ := hcnt_eval
+  have hdst_mismatch :
+      (match copyPointeeByteSize? body.localDecls body.layouts
+          (operandPointeeTy body.localDecls body.layouts (.copy ⟨srcIdx, []⟩))
+          (operandPointeeTy body.localDecls body.layouts (.copy ⟨dstIdx, []⟩)),
+          get? s.frame.locals e_d.localIdx with
+        | .some eSz, .some _ =>
+          match placeTyResolved body.localDecls body.layouts
+              { local_ := e_d.localIdx, projection := [] } with
+          | .some dPlaceTy =>
+            match tyByteSize body.localDecls body.layouts dPlaceTy with
+            | .some pSz => Bool.not (Nat.beq pSz eSz)
+            | .none => false
+          | .none => false
+        | _, _ => false) = false := by
+    have hopS := operandPointeeTy_copy_rawPtr (layouts := body.layouts) hsrcDecl hsrcTy
+    have hopD := operandPointeeTy_copy_rawPtr (layouts := body.layouts) hdstDecl hdstTy
+    have hpty_d : placeTyResolved body.localDecls body.layouts
+        { local_ := e_d.localIdx, projection := [] } = some decl_d.ty := by
+      unfold placeTyResolved resolveProjectedTyResolved
+      rw [hdecl_d]
+    rw [hopS, hopD, hslot_d, hpty_d]
+    unfold copyPointeeByteSize?
+    dsimp only
+    rcases decl_d with ⟨_, ⟨dk, dl⟩, _⟩
+    dsimp only at hty_d ⊢; subst hty_d
+    obtain ⟨szOpt, hts⟩ : ∃ szOpt, ∀ idx, tyByteSize body.localDecls body.layouts
+        { kind := .rawPtr mutability pk, layoutIdx := idx } = szOpt := by
+      refine ⟨tyByteSize body.localDecls body.layouts
+        { kind := .rawPtr mutability pk, layoutIdx := 0 }, fun idx => ?_⟩
+      show (match tyByteSizeAndAlignAux body.localDecls body.layouts (7 + 1) _ with
+        | some (s, _) => some s | none => none) =
+        (match tyByteSizeAndAlignAux body.localDecls body.layouts (7 + 1) _ with
+        | some (s, _) => some s | none => none)
+      unfold tyByteSizeAndAlignAux; dsimp only
+      rcases hr1 : resolveTyWithLocalDecls body.localDecls body.layouts
+        { kind := .rawPtr mutability pk, layoutIdx := idx } with ⟨k1, l1⟩
+      rcases hr2 : resolveTyWithLocalDecls body.localDecls body.layouts
+        { kind := .rawPtr mutability pk, layoutIdx := 0 } with ⟨k2, l2⟩
+      have hk1 := resolveTyWithLocalDecls_kind body.localDecls body.layouts
+        { kind := .rawPtr mutability pk, layoutIdx := idx }
+      have hk2 := resolveTyWithLocalDecls_kind body.localDecls body.layouts
+        { kind := .rawPtr mutability pk, layoutIdx := 0 }
+      rw [hr1] at hk1; rw [hr2] at hk2; dsimp only at hk1 hk2; subst hk1; subst hk2
+      cases pk <;> cases Nat.beq (layoutPointerBytes body.layouts) 4 <;> simp
+    simp only [hts]
+    cases szOpt with
+    | none => rfl
+    | some sz => simp
   have hperm_ok :
       evalCopyNonOverlappingPermOk s (.copy ⟨srcIdx, []⟩) (.copy ⟨dstIdx, []⟩)
         body.localDecls body.layouts srcPtr dstPtr e_s.toBorrowEntry e_d.toBorrowEntry 1
@@ -6903,55 +7178,169 @@ theorem stepMirFn_copyNonOverlapping_rawPtr_preserves_provenance
     unfold evalCopyNonOverlappingPermOk resolveUnionEndpoint?
     dsimp only [AllocMapEntry.toBorrowEntry]
     rw [hunion_s, hunion_d, hoff0_s, hoff0_d]
-    exact evalCopySingleDirect_rawPtr_distinct_ok
-      (operandPointeeTy_copy_rawPtr hsrcDecl hsrcTy)
-      (operandPointeeTy_copy_rawPtr hdstDecl hdstTy)
-      hne_tag hne_loc hslot_s hslot_d hne_dead_d hdecl_d hty_d hstack
+    dsimp only
+    rw [hslot_s] at hsrc_mismatch
+    rw [hslot_d] at hdst_mismatch
+    rw [hslot_s, hslot_d]
+    cases hcp : copyPointeeByteSize? body.localDecls body.layouts
+        (operandPointeeTy body.localDecls body.layouts (.copy ⟨srcIdx, []⟩))
+        (operandPointeeTy body.localDecls body.layouts (.copy ⟨dstIdx, []⟩)) with
+    | none =>
+      dsimp only
+      exact evalCopySingleDirect_rawPtr_distinct_ok (layouts := body.layouts)
+        (operandPointeeTy_copy_rawPtr hsrcDecl hsrcTy)
+        (operandPointeeTy_copy_rawPtr hdstDecl hdstTy)
+        hne_tag hne_loc hslot_s hslot_d hne_dead_d hdecl_d hty_d hstack
+    | some eSz =>
+      rw [hcp] at hsrc_mismatch hdst_mismatch
+      dsimp only at hsrc_mismatch hdst_mismatch ⊢
+      have hs_false :
+          (match placeTyResolved body.localDecls body.layouts { local_ := e_s.localIdx, projection := [] } with
+            | some sPlaceTy =>
+              match tyByteSize body.localDecls body.layouts sPlaceTy with
+              | some pSz => Bool.not (Nat.beq pSz eSz)
+              | none => false
+            | none => false) = false := hsrc_mismatch
+      have hd_false :
+          (match placeTyResolved body.localDecls body.layouts { local_ := e_d.localIdx, projection := [] } with
+            | some dPlaceTy =>
+              match tyByteSize body.localDecls body.layouts dPlaceTy with
+              | some pSz => Bool.not (Nat.beq pSz eSz)
+              | none => false
+            | none => false) = false := hdst_mismatch
+      cases hps : placeTyResolved body.localDecls body.layouts { local_ := e_s.localIdx, projection := [] } with
+      | none =>
+        cases hpd : placeTyResolved body.localDecls body.layouts { local_ := e_d.localIdx, projection := [] } with
+        | none =>
+          dsimp only
+          exact evalCopySingleDirect_rawPtr_distinct_ok (layouts := body.layouts)
+            (operandPointeeTy_copy_rawPtr hsrcDecl hsrcTy)
+            (operandPointeeTy_copy_rawPtr hdstDecl hdstTy)
+            hne_tag hne_loc hslot_s hslot_d hne_dead_d hdecl_d hty_d hstack
+        | some dTy =>
+          rw [hpd] at hd_false; dsimp only at hd_false ⊢
+          cases htd : tyByteSize body.localDecls body.layouts dTy with
+          | none =>
+            dsimp only
+            exact evalCopySingleDirect_rawPtr_distinct_ok (layouts := body.layouts)
+              (operandPointeeTy_copy_rawPtr hsrcDecl hsrcTy)
+              (operandPointeeTy_copy_rawPtr hdstDecl hdstTy)
+              hne_tag hne_loc hslot_s hslot_d hne_dead_d hdecl_d hty_d hstack
+          | some dSz =>
+            rw [htd] at hd_false; dsimp only at hd_false ⊢; rw [hd_false]; try dsimp only
+            exact evalCopySingleDirect_rawPtr_distinct_ok (layouts := body.layouts)
+              (operandPointeeTy_copy_rawPtr hsrcDecl hsrcTy)
+              (operandPointeeTy_copy_rawPtr hdstDecl hdstTy)
+              hne_tag hne_loc hslot_s hslot_d hne_dead_d hdecl_d hty_d hstack
+      | some sTy =>
+        rw [hps] at hs_false; dsimp only at hs_false ⊢
+        cases hts_s : tyByteSize body.localDecls body.layouts sTy with
+        | none =>
+          cases hpd : placeTyResolved body.localDecls body.layouts { local_ := e_d.localIdx, projection := [] } with
+          | none =>
+            dsimp only
+            exact evalCopySingleDirect_rawPtr_distinct_ok (layouts := body.layouts)
+              (operandPointeeTy_copy_rawPtr hsrcDecl hsrcTy)
+              (operandPointeeTy_copy_rawPtr hdstDecl hdstTy)
+              hne_tag hne_loc hslot_s hslot_d hne_dead_d hdecl_d hty_d hstack
+          | some dTy =>
+            rw [hpd] at hd_false; dsimp only at hd_false ⊢
+            cases htd : tyByteSize body.localDecls body.layouts dTy with
+            | none =>
+              dsimp only
+              exact evalCopySingleDirect_rawPtr_distinct_ok (layouts := body.layouts)
+                (operandPointeeTy_copy_rawPtr hsrcDecl hsrcTy)
+                (operandPointeeTy_copy_rawPtr hdstDecl hdstTy)
+                hne_tag hne_loc hslot_s hslot_d hne_dead_d hdecl_d hty_d hstack
+            | some dSz =>
+              rw [htd] at hd_false; dsimp only at hd_false ⊢; rw [hd_false]; try dsimp only
+              exact evalCopySingleDirect_rawPtr_distinct_ok (layouts := body.layouts)
+                (operandPointeeTy_copy_rawPtr hsrcDecl hsrcTy)
+                (operandPointeeTy_copy_rawPtr hdstDecl hdstTy)
+                hne_tag hne_loc hslot_s hslot_d hne_dead_d hdecl_d hty_d hstack
+        | some sSz =>
+          rw [hts_s] at hs_false; dsimp only at hs_false ⊢; rw [hs_false]; try dsimp only
+          cases hpd : placeTyResolved body.localDecls body.layouts { local_ := e_d.localIdx, projection := [] } with
+          | none =>
+            dsimp only
+            exact evalCopySingleDirect_rawPtr_distinct_ok (layouts := body.layouts)
+              (operandPointeeTy_copy_rawPtr hsrcDecl hsrcTy)
+              (operandPointeeTy_copy_rawPtr hdstDecl hdstTy)
+              hne_tag hne_loc hslot_s hslot_d hne_dead_d hdecl_d hty_d hstack
+          | some dTy =>
+            rw [hpd] at hd_false; dsimp only at hd_false ⊢
+            cases htd : tyByteSize body.localDecls body.layouts dTy with
+            | none =>
+              dsimp only
+              exact evalCopySingleDirect_rawPtr_distinct_ok (layouts := body.layouts)
+                (operandPointeeTy_copy_rawPtr hsrcDecl hsrcTy)
+                (operandPointeeTy_copy_rawPtr hdstDecl hdstTy)
+                hne_tag hne_loc hslot_s hslot_d hne_dead_d hdecl_d hty_d hstack
+            | some dSz =>
+              rw [htd] at hd_false; dsimp only at hd_false ⊢; rw [hd_false]; try dsimp only
+              exact evalCopySingleDirect_rawPtr_distinct_ok (layouts := body.layouts)
+                (operandPointeeTy_copy_rawPtr hsrcDecl hsrcTy)
+                (operandPointeeTy_copy_rawPtr hdstDecl hdstTy)
+                hne_tag hne_loc hslot_s hslot_d hne_dead_d hdecl_d hty_d hstack
   have hact_fr : ∀ a b, copyEntriesTargetActiveFrame s.memory.callStack a b = true := by
     rw [hstack]; intros; rfl
   rw [hstep]
   unfold evalCopyNonOverlapping
   rw [ha₁]; dsimp only; rw [ha₂]; dsimp only; rw [ha₃]; dsimp only
-  unfold evalCopyNonOverlappingWithCount
-  rw [hcnt1]; dsimp only
+  obtain ⟨eb, ea, hres', heb_pos, heb_le⟩ := hres
+  have hwf : countScalarWellFormed (layoutPointerBytes body.layouts) countSc = true := by
+    rw [hptr8]; unfold countScalarWellFormed; rw [hcnt_sz, hcnt1]; rfl
+  rw [hwf]; dsimp only
+  rw [hcnt1, evalCopyNonOverlappingWithCount_eq_nonZero_of_resolved hres'
+    (by rw [hptr8]; decide) (by omega) (by rw [hptr8]; omega)
+    (by rw [hptr8]; rfl) (by rw [hptr8]; rfl)]
+  unfold evalCopyNonOverlappingWithCountNonZero
+  dsimp only
   rw [hlook_s, hlook_d]
   dsimp only [AllocMapEntry.toBorrowEntry]
   rcases hperm_d with hp_d | hp_d <;> rw [hp_d] <;>
     (cases hp_s : e_s.perm <;>
       first | (dsimp only []; rw [hact_fr]; exact hperm_ok) | exact absurd hp_s hperm_s)
 
-/-- `mergeByteProvenance` retains a non-`none` left provenance tag across all
-following bytes (`Bytes.lean:92`). -/
-theorem mergeByteProvenance_some_left (pr : Nat × Nat) (rest : Option (Nat × Nat)) :
-    mergeByteProvenance (some pr) rest = some pr := by
-  cases rest <;> rfl
+/-- W5 strict provenance merging: `mergeByteProvenance` retains provenance only when both
+halves carry identical `(allocId, tag)` and strips provenance (`none`) if either half lacks
+provenance (eliminating single-byte provenance contagion). -/
+theorem mergeByteProvenance_some_agree (pr : Nat × Nat) :
+    mergeByteProvenance (some pr) (some pr) = some pr ∧
+      mergeByteProvenance (some pr) none = none := by
+  rcases pr with ⟨a, t⟩
+  exact ⟨by unfold mergeByteProvenance; simp only [Nat.beq_refl, Bool.and_self], rfl⟩
+
+/-- `encodePtrBytesAux` produces exactly `n` `AbstractByte` elements. -/
+private theorem encodePtrBytesAux_length_lm4_2 (a t o pb : Nat) :
+    ∀ (x idx n : Nat), (encodePtrBytesAux a t o pb x idx n).length = n
+  | _, _, 0 => rfl
+  | x, idx, n + 1 => congrArg (· + 1) (encodePtrBytesAux_length_lm4_2 a t o pb (Nat.div x 256) (idx + 1) n)
 
 /-- `encodeLittleEndianBytes` produces exactly `n` `AbstractByte` elements. -/
 theorem encodeLittleEndianBytes_length_lm4_2 :
     ∀ (x n : Nat) (p : Option (Nat × Nat)), (encodeLittleEndianBytes x n p).length = n
-  | _, 0, _ => rfl
-  | x, n + 1, p => congrArg (· + 1) (encodeLittleEndianBytes_length_lm4_2 (Nat.div x 256) n p)
+  | _, 0, none => rfl
+  | x, n + 1, none => congrArg (· + 1) (encodeLittleEndianBytes_length_lm4_2 (Nat.div x 256) n none)
+  | x, n, some (a, t) => encodePtrBytesAux_length_lm4_2 a t (normPtrByteOffset n x) n x 0 n
 
-/-- `decodeLittleEndianBytes` inverts `encodeLittleEndianBytes` when provenance is `none`. -/
-theorem decodeLittleEndianBytes_encodeLittleEndianBytes_none_lm4_2 :
+private theorem decodeLittleEndianBits_encodeNone_lm4_2 :
     ∀ (w x : Nat),
-      decodeLittleEndianBytes (encodeLittleEndianBytes x w none) =
-        some (x % scalarModulus w, none)
+      decodeLittleEndianBits (encodeLittleEndianBytes x w none) =
+        some (x % scalarModulus w)
   | 0, x => by
     rw [scalarModulus_eq_two_pow]
-    exact congrArg (fun v => some (v, none)) (Nat.mod_one x).symm
+    exact congrArg some (Nat.mod_one x).symm
   | w + 1, x => by
-    unfold encodeLittleEndianBytes decodeLittleEndianBytes
-    change (match decodeLittleEndianBytes (encodeLittleEndianBytes (x / 256) w none) with
-      | some (highBits, restProv) =>
-        some ((UInt8.ofNat x).toBitVec.toNat + 256 * highBits, mergeByteProvenance none restProv)
-      | none => none) = _
-    rw [decodeLittleEndianBytes_encodeLittleEndianBytes_none_lm4_2 w (x / 256)]
-    dsimp only [mergeByteProvenance]
+    show (match decodeLittleEndianBits (encodeLittleEndianBytes (x / 256) w none) with
+      | some highBits => some ((UInt8.ofNat x).toBitVec.toNat + 256 * highBits)
+      | none => none) = some (x % scalarModulus (w + 1))
+    rw [decodeLittleEndianBits_encodeNone_lm4_2 w (x / 256)]
+    dsimp only
     simp only [scalarModulus_eq_two_pow]
     have hu8 : (UInt8.ofNat x).toBitVec.toNat = x % 256 := by simp [UInt8.ofNat]
     rw [hu8]
-    congr 1; congr 1
+    congr 1
     let M := 2 ^ (8 * w)
     have hpow : 2 ^ (8 * (w + 1)) = 256 * M := by
       dsimp only [M]
@@ -6973,44 +7362,86 @@ theorem decodeLittleEndianBytes_encodeLittleEndianBytes_none_lm4_2 :
     conv => rhs; rw [hx]
     rw [Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt hlt]
 
+private theorem decodeLittleEndianBits_encodePtrAux_lm4_2 (a t o pb : Nat) :
+    ∀ (w idx x : Nat),
+      decodeLittleEndianBits (encodePtrBytesAux a t o pb x idx w) =
+        decodeLittleEndianBits (encodeLittleEndianBytes x w none)
+  | 0, _, _ => rfl
+  | w + 1, idx, x => by
+    show (match decodeLittleEndianBits (encodePtrBytesAux a t o pb (x / 256) (idx + 1) w) with
+      | some highBits => some ((UInt8.ofNat x).toBitVec.toNat.add (Nat.mul 256 highBits))
+      | none => none) =
+      match decodeLittleEndianBits (encodeLittleEndianBytes (x / 256) w none) with
+      | some highBits => some ((UInt8.ofNat x).toBitVec.toNat.add (Nat.mul 256 highBits))
+      | none => none
+    rw [decodeLittleEndianBits_encodePtrAux_lm4_2 a t o pb w (idx + 1) (x / 256)]
+
+private theorem abstractBytesCoherentPtrProvAux_encodePtrAux_lm4_2 (a t o pb : Nat) :
+    ∀ (w idx x : Nat),
+      abstractBytesCoherentPtrProvAux a t o pb idx (encodePtrBytesAux a t o pb x idx w) =
+        Nat.beq (idx + w) pb
+  | 0, _, _ => rfl
+  | w + 1, idx, x => by
+    unfold encodePtrBytesAux abstractBytesCoherentPtrProvAux
+    simp only [Nat.beq_refl, Bool.true_and, Bool.and_self]
+    change abstractBytesCoherentPtrProvAux a t o pb (idx + 1)
+      (encodePtrBytesAux a t o pb (x / 256) (idx + 1) w) = Nat.beq (idx + (w + 1)) pb
+    rw [abstractBytesCoherentPtrProvAux_encodePtrAux_lm4_2 a t o pb w (idx + 1) (x / 256)]
+    have h : (idx + 1) + w = idx + (w + 1) := by omega
+    rw [h]
+
+/-- `decodeLittleEndianBytes` inverts `encodeLittleEndianBytes` when provenance is `none`. -/
+theorem decodeLittleEndianBytes_encodeLittleEndianBytes_none_lm4_2 :
+    ∀ (w x : Nat),
+      decodeLittleEndianBytes (encodeLittleEndianBytes x w none) =
+        some (x % scalarModulus w, none)
+  | w, x => by
+    unfold decodeLittleEndianBytes
+    rw [decodeLittleEndianBits_encodeNone_lm4_2]
+    cases w <;> rfl
+
 /-- `decodeLittleEndianBytes` inverts `encodeLittleEndianBytes` when every encoded
-byte carries provenance `some pr`, recovering `(x % scalarModulus w, some pr)` for
-every positive width `w > 0`. -/
+byte carries coherent pointer fragments for `some pr`, recovering
+`(x % scalarModulus w, some pr)` for every positive width `w > 0`. -/
 theorem decodeLittleEndianBytes_encodeLittleEndianBytes_some :
     ∀ (w x : Nat) (pr : Nat × Nat),
       decodeLittleEndianBytes (encodeLittleEndianBytes x w (some pr)) =
         some (x % scalarModulus w, if w = 0 then none else some pr)
   | 0, x, _ => decodeLittleEndianBytes_encodeLittleEndianBytes_none_lm4_2 0 x
-  | w + 1, x, pr => by
-    have hnone := decodeLittleEndianBytes_encodeLittleEndianBytes_none_lm4_2 (w + 1) x
-    unfold encodeLittleEndianBytes decodeLittleEndianBytes at hnone ⊢
-    change (match decodeLittleEndianBytes (encodeLittleEndianBytes (x / 256) w none) with
-      | some (highBits, restProv) =>
-        some ((UInt8.ofNat x).toBitVec.toNat + 256 * highBits, mergeByteProvenance none restProv)
-      | none => none) = _ at hnone
-    rw [decodeLittleEndianBytes_encodeLittleEndianBytes_none_lm4_2 w (x / 256)] at hnone
-    injection hnone with hpair
-    injection hpair with hbits _
-    change (match decodeLittleEndianBytes (encodeLittleEndianBytes (x / 256) w (some pr)) with
-      | some (highBits, restProv) =>
-        some ((UInt8.ofNat x).toBitVec.toNat + 256 * highBits,
-          mergeByteProvenance (some pr) restProv)
-      | none => none) = _
-    rw [decodeLittleEndianBytes_encodeLittleEndianBytes_some w (x / 256) pr]
+  | w + 1, x, (a, t) => by
+    unfold decodeLittleEndianBytes encodeLittleEndianBytes encodePtrBytes
+    rw [decodeLittleEndianBits_encodePtrAux_lm4_2, decodeLittleEndianBits_encodeNone_lm4_2]
+    unfold encodePtrBytesAux abstractBytesCoherentPtrProv?
     dsimp only
-    rw [mergeByteProvenance_some_left, hbits]
+    rw [Nat.beq_refl]
+    change some (x % scalarModulus (w + 1),
+      match match Bool.and (Nat.blt 0 (w + 1))
+          (Bool.and true (abstractBytesCoherentPtrProvAux a t
+            (normPtrByteOffset (w + 1) x) (w + 1) 1
+            (encodePtrBytesAux a t (normPtrByteOffset (w + 1) x) (w + 1) (x / 256) 1 w))) with
+        | true => some ({ allocId := a, tag := t, byteIdx := 0,
+                          origOffset := normPtrByteOffset (w + 1) x, ptrBytes := w + 1 } : PtrByteFrag)
+        | false => none with
+      | some frag => some (frag.allocId, frag.tag)
+      | none => none) = _
+    rw [abstractBytesCoherentPtrProvAux_encodePtrAux_lm4_2 a t
+      (normPtrByteOffset (w + 1) x) (w + 1) w 1 (x / 256)]
+    have h : 1 + w = w + 1 := Nat.add_comm 1 w
+    rw [h, Nat.beq_refl]
     rfl
 
 /-- **`encodeUntypedValueToBytes_ptr_decode_roundtrip` (`LM-4.2`, Stage-1 byte-codec
 provenance preservation)**: Stage-1 `encodeUntypedValueToBytes` +
 `decodeValueFromBytes` (`Bytes.lean`) round-trips any canonical 8-byte `ProvenancePtr` `p`
-(`p.offsetBytes < scalarModulus 8`) at any thin `.rawPtr mutability pk` type,
-preserving `(p.allocId, p.tag)` across all 8 `AbstractByte.init` bytes. -/
+(`p.offsetBytes < scalarModulus 8`) at any thin `.rawPtr mutability pk` type on 64-bit
+targets (`layoutPointerBytes layouts = 8`), preserving `(p.allocId, p.tag)` across all 8
+coherent `PtrByteFrag` bytes. -/
 theorem encodeUntypedValueToBytes_ptr_decode_roundtrip
     (p : ProvenancePtr) (hoff : p.offsetBytes < scalarModulus 8)
     (mutability : Mutability) (pk : RigidTy) (idx : Nat) (layouts : LayoutTable)
     (hthin : (match pk with | .slice _ => true | .str => true | .dynamic _ => true | _ => false) =
-      false) :
+      false)
+    (hptr : layoutPointerBytes layouts = 8 := by rfl) :
     ∃ bs,
       encodeUntypedValueToBytes defaultCodecFuel (.ptr p 8) = some bs ∧
       decodeValueFromBytes defaultCodecFuel layouts
@@ -7018,21 +7449,30 @@ theorem encodeUntypedValueToBytes_ptr_decode_roundtrip
   refine ⟨encodeLittleEndianBytes p.offsetBytes 8 (some (p.allocId, p.tag)), rfl, ?_⟩
   have hlen : length (encodeLittleEndianBytes p.offsetBytes 8 (some (p.allocId, p.tag))) = 8 :=
     encodeLittleEndianBytes_length_lm4_2 p.offsetBytes 8 (some (p.allocId, p.tag))
-  have hdec := decodeLittleEndianBytes_encodeLittleEndianBytes_some 8 p.offsetBytes
-    (p.allocId, p.tag)
-  rw [Nat.mod_eq_of_lt hoff] at hdec
+  have hbits : decodeLittleEndianBits
+      (encodeLittleEndianBytes p.offsetBytes 8 (some (p.allocId, p.tag))) = some p.offsetBytes := by
+    unfold encodeLittleEndianBytes encodePtrBytes
+    rw [decodeLittleEndianBits_encodePtrAux_lm4_2, decodeLittleEndianBits_encodeNone_lm4_2,
+      Nat.mod_eq_of_lt hoff]
+  have hcoh : abstractBytesCoherentPtrProv?
+      (encodeLittleEndianBytes p.offsetBytes 8 (some (p.allocId, p.tag))) =
+      some ⟨p.allocId, p.tag, 0, normPtrByteOffset 8 p.offsetBytes, 8⟩ := by
+    unfold encodeLittleEndianBytes encodePtrBytes encodePtrBytesAux abstractBytesCoherentPtrProv?
+    dsimp only
+    rw [Nat.beq_refl,
+      abstractBytesCoherentPtrProvAux_encodePtrAux_lm4_2 p.allocId p.tag
+        (normPtrByteOffset 8 p.offsetBytes) 8 7 1 (p.offsetBytes / 256)]
+    rfl
   show decodeValueFromBytes (15 + 1) layouts { kind := .rawPtr mutability pk, layoutIdx := idx }
       (encodeLittleEndianBytes p.offsetBytes 8 (some (p.allocId, p.tag))) = some (.ptr p 8)
-  generalize encodeLittleEndianBytes p.offsetBytes 8 (some (p.allocId, p.tag)) = bs at hlen hdec ⊢
-  have hnz : Nat.beq (length bs) 0 = false := by rw [hlen]; rfl
+  generalize encodeLittleEndianBytes p.offsetBytes 8 (some (p.allocId, p.tag)) = bs at hlen hbits hcoh ⊢
   unfold decodeValueFromBytes
   cases pk <;> first | exact absurd hthin Bool.noConfusion | (
     dsimp only
-    rw [hlen]
+    rw [hptr]
+    unfold decodeScalarBytes decodeLittleEndianBytes
     dsimp only
-    unfold decodeScalarBytes
-    dsimp only
-    rw [hnz, hlen, hdec]
+    rw [hlen, hbits, hcoh]
     cases p
     rfl)
 
@@ -7132,44 +7572,67 @@ theorem step_intrinsic_copyNonOverlapping_rawPtr_miri_unsupported
 
 /-! ## 9. Stage-1 `Trusted` Lockstep Simulation and Divergence Transfer for `CopyNonOverlapping` -/
 
-private theorem evalCopyNonOverlapping_stage1_unfold
+private theorem evalOperand_wellTypedCount_eq
     {body : CapturedMir} {s : MachineState}
     {tf : Miri.Interpreter.Frame AnnealProv Miri.Interpreter.LocalLayout Unit}
-    {srcIdx dstIdx : Local} {countOp : MirAst.Operand} {countTy : Ty}
-    (hop : WellTypedScalarOperand body tf countOp countTy) :
-    evalCopyNonOverlapping s (.copy ⟨srcIdx, []⟩) (.copy ⟨dstIdx, []⟩) countOp
-        body.localDecls body.layouts =
-      match
-        evalOperand s.frame.locals (.copy ⟨srcIdx, []⟩) s.memory.borrows s.memory.globals
-          body.layouts s.memory.callerLocals
-      with
-      | .ub => MirStepNode.fail .ub
-      | .unsupported => MirStepNode.unsupported
-      | .ok srcVal locals₁ =>
-        match
-          evalOperand locals₁ (.copy ⟨dstIdx, []⟩) s.memory.borrows s.memory.globals
-            body.layouts s.memory.callerLocals
-        with
-        | .ub => MirStepNode.fail .ub
-        | .unsupported => MirStepNode.unsupported
-        | .ok dstVal locals₂ =>
-          match
-            evalOperand locals₂ countOp s.memory.borrows s.memory.globals
-              body.layouts s.memory.callerLocals
-          with
-          | .ub => MirStepNode.fail .ub
-          | .unsupported => MirStepNode.unsupported
-          | .ok (.scalar countSc) locals₃ =>
-            evalCopyNonOverlappingWithCount s (.copy ⟨srcIdx, []⟩) (.copy ⟨dstIdx, []⟩)
-              body.localDecls body.layouts srcVal dstVal countSc.bits locals₃
-          | .ok _ _ => MirStepNode.fail .ub := by
-  cases hop <;> rfl
+    {countOp : MirAst.Operand} {countTy : Ty} {countSc : MirAst.ScalarInt}
+    (hcountInt : IsIntegralTy countTy .usize)
+    (hop : WellTypedScalarOperand body tf countOp countTy)
+    (hpre : WriteBytesScalarPreVal s.frame.locals countOp countSc) :
+    evalOperand s.frame.locals countOp s.memory.borrows s.memory.globals
+      body.layouts s.memory.callerLocals body.localDecls s.memory.callStack =
+      .ok (.scalar countSc) s.frame.locals := by
+  cases hop with
+  | constScalar c sc hval _ _ _ _ _ _ =>
+    rcases hpre with ⟨cc, hcc, hv⟩ | ⟨_, hcp, _⟩
+    · injection hcc with hcc_eq; subst hcc_eq
+      rw [hval] at hv; injection hv with hv; injection hv with hv; subst hv
+      unfold evalOperand; dsimp only; rw [hval]; rfl
+    · nomatch hcp
+  | copyLocal cIdx cDecl hdecl_c _ _ _ =>
+    rcases hpre with ⟨_, hcc, _⟩ | ⟨idx, hcp, hsl⟩
+    · nomatch hcc
+    · injection hcp with hp_eq; injection hp_eq with hidx_eq _; subst hidx_eq
+      have hmat : ∀ o, materializeReadPtrValue body.layouts o (.scalar countSc) =
+          some (.scalar countSc) := fun o => by cases o <;> rfl
+      have hpty : placeTyResolved body.localDecls body.layouts ⟨cIdx, []⟩ = some cDecl.ty := by
+        unfold placeTyResolved resolveProjectedTyResolved
+        rw [hdecl_c]
+      have hvty : validateValueForTy? body.layouts
+          (placeTyResolved body.localDecls body.layouts ⟨cIdx, []⟩) (.scalar countSc) = true := by
+        rw [hpty]; rcases cDecl with ⟨_, ⟨ck, cl⟩, _⟩
+        generalize Miri.MIR.IntegerKind.usize = ik at hcountInt
+        cases hcountInt with
+        | int it hk => dsimp only at hk ⊢; subst hk; rfl
+        | uint ut hk => dsimp only at hk ⊢; subst hk; rfl
+      cases hld : body.localDecls with
+      | nil => rw [hld] at hdecl_c; nomatch hdecl_c
+      | cons _ _ =>
+        rw [hld] at hvty
+        unfold evalOperand readProjectedValue; dsimp only
+        rw [hsl]; dsimp only
+        rw [hmat]; dsimp only
+        rw [hvty]
 
 private theorem evalCopyNonOverlapping_stage1_eq_of_withCount_eq
-    {body : CapturedMir} {s : MachineState}
+    {body : CapturedMir} {s : MachineState} {m : AnnealStepState}
+    {allocMap : List AllocMapEntry}
     {tf : Miri.Interpreter.Frame AnnealProv Miri.Interpreter.LocalLayout Unit}
-    {srcIdx dstIdx : Local} {countOp : MirAst.Operand} {countTy : Ty}
+    {srcIdx dstIdx : Local} {srcDecl dstDecl : LocalDecl}
+    {srcMut dstMut : Mutability} {pk : RigidTy}
+    {countOp : MirAst.Operand} {countTy : Ty}
+    (hstate : StateRelLM3_1 body s m allocMap)
+    (hframes : m.stack.frames = #[tf])
+    (hsrcDecl : get? body.localDecls srcIdx = some srcDecl)
+    (hsrcTy : srcDecl.ty.kind = .rawPtr srcMut pk)
+    (hsrcImm : IsImmediateFrameLocal tf srcIdx)
+    (hdstDecl : get? body.localDecls dstIdx = some dstDecl)
+    (hdstTy : dstDecl.ty.kind = .rawPtr dstMut pk)
+    (hdstImm : IsImmediateFrameLocal tf dstIdx)
+    (hcountInt : IsIntegralTy countTy .usize)
     (hop : WellTypedScalarOperand body tf countOp countTy)
+    (hwf : ∀ countSc, WriteBytesScalarPreVal s.frame.locals countOp countSc →
+      countScalarWellFormed (layoutPointerBytes body.layouts) countSc = true)
     (hwith : ∀ srcVal dstVal countSc,
       get? s.frame.locals srcIdx = some (.init srcVal) →
       get? s.frame.locals dstIdx = some (.init dstVal) →
@@ -7182,53 +7645,207 @@ private theorem evalCopyNonOverlapping_stage1_eq_of_withCount_eq
         body.localDecls body.layouts =
       evalCopyNonOverlappingLM4_2 s (.copy ⟨srcIdx, []⟩) (.copy ⟨dstIdx, []⟩) countOp
         body.localDecls body.layouts := by
-  rw [evalCopyNonOverlapping_stage1_unfold hop]
-  unfold evalCopyNonOverlappingLM4_2
-  rw [evalOperand_copy_local_eq (idx := srcIdx)]
-  cases hsrc : get? s.frame.locals srcIdx with
-  | none => rfl
-  | some slotS =>
-    cases slotS with
-    | dead | uninit => rfl
-    | init srcVal =>
-      dsimp only
-      cases valueContainsUninit srcVal
-      · dsimp only
-        rw [evalOperand_copy_local_eq (idx := dstIdx)]
-        cases hdst : get? s.frame.locals dstIdx with
-        | none => rfl
-        | some slotD =>
-          cases slotD with
-          | dead | uninit => rfl
-          | init dstVal =>
-            dsimp only
-            cases valueContainsUninit dstVal
-            · dsimp only
-              cases hop with
-              | constScalar c countSc hval _ _ _ _ _ _ =>
-                unfold evalOperand; dsimp only; rw [hval]; dsimp only
-                exact hwith srcVal dstVal countSc hsrc hdst (Or.inl ⟨c, rfl, hval⟩)
-              | copyLocal cIdx _ _ _ _ =>
-                rw [evalOperand_copy_local_eq (idx := cIdx)]
-                cases hc : get? s.frame.locals cIdx with
-                | none => rfl
-                | some slotC =>
-                  cases slotC with
-                  | dead | uninit => rfl
-                  | init vC =>
-                    cases vC with
-                    | scalar countSc =>
-                      dsimp only
-                      exact hwith srcVal dstVal countSc hsrc hdst (Or.inr ⟨cIdx, rfl, hc⟩)
-                    | aggregate _ fs => dsimp only [valueContainsUninit]; cases valueListContainsUninit fs <;> rfl
-                    | _ => rfl
-            · rfl
-      · rfl
+  have hstep_after_dst :
+      ∀ (srcVal dstVal : Value)
+        (tf₁ tf₂ : Miri.Interpreter.Frame AnnealProv Miri.Interpreter.LocalLayout Unit),
+        get? s.frame.locals srcIdx = some (.init srcVal) →
+        get? s.frame.locals dstIdx = some (.init dstVal) →
+        evalOperand s.frame.locals (.copy ⟨srcIdx, []⟩) s.memory.borrows s.memory.globals
+          body.layouts s.memory.callerLocals body.localDecls s.memory.callStack =
+          .ok srcVal s.frame.locals →
+        evalOperand s.frame.locals (.copy ⟨srcIdx, []⟩) s.memory.borrows s.memory.globals
+          body.layouts s.memory.callerLocals = .ok srcVal s.frame.locals →
+        evalOperand s.frame.locals (.copy ⟨dstIdx, []⟩) s.memory.borrows s.memory.globals
+          body.layouts s.memory.callerLocals body.localDecls s.memory.callStack =
+          .ok dstVal s.frame.locals →
+        evalOperand s.frame.locals (.copy ⟨dstIdx, []⟩) s.memory.borrows s.memory.globals
+          body.layouts s.memory.callerLocals = .ok dstVal s.frame.locals →
+        StateRelLM3_1 body s { m with stack := ⟨#[tf₂]⟩ } allocMap →
+        (∀ k : Nat, (tf₁.locals[k]?).map Miri.Interpreter.LocalState.value =
+          (tf.locals[k]?).map Miri.Interpreter.LocalState.value) →
+        (∀ k : Nat, (tf₂.locals[k]?).map Miri.Interpreter.LocalState.value =
+          (tf₁.locals[k]?).map Miri.Interpreter.LocalState.value) →
+        evalCopyNonOverlapping s (.copy ⟨srcIdx, []⟩) (.copy ⟨dstIdx, []⟩) countOp
+          body.localDecls body.layouts =
+        evalCopyNonOverlappingLM4_2 s (.copy ⟨srcIdx, []⟩) (.copy ⟨dstIdx, []⟩) countOp
+          body.localDecls body.layouts := by
+    intro srcVal dstVal tf₁ tf₂ hsrc_v hdst_v hsrc_ok₁ hsrc_ok₂ hdst_ok₁ hdst_ok₂ hstate₂ hvals₁ hvals₂
+    unfold evalCopyNonOverlapping evalCopyNonOverlappingLM4_2
+    rw [hsrc_ok₁, hsrc_ok₂]; dsimp only
+    rw [hdst_ok₁, hdst_ok₂]; dsimp only
+    have himm₂ : ∀ j, IsImmediateFrameLocal tf j → IsImmediateFrameLocal tf₂ j :=
+      fun j hj => IsImmediateFrameLocal.of_values_eq hvals₂
+        (IsImmediateFrameLocal.of_values_eq hvals₁ hj)
+    have hop₂ := hop.mono_immediate himm₂
+    rcases annealEvalOperand_scalar_lm3_1 hstate₂ rfl hop₂ hcountInt.prim with
+      ⟨_, _, hcnt_ub, _⟩ | ⟨_, hcnt_ub, _⟩ | ⟨countSc, _, _, hcnt_ok₂, _, _, _, _⟩
+    · have hcnt_ub₁ :
+          evalOperand s.frame.locals countOp s.memory.borrows s.memory.globals
+            body.layouts s.memory.callerLocals body.localDecls s.memory.callStack = .ub := by
+        cases hop with
+        | constScalar c sc hval _ _ _ _ _ _ =>
+          unfold evalOperand at hcnt_ub; dsimp only at hcnt_ub; rw [hval] at hcnt_ub; cases hcnt_ub
+        | copyLocal cIdx _ _ _ _ _ =>
+          unfold evalOperand readProjectedValue at hcnt_ub ⊢; dsimp only at hcnt_ub ⊢
+          cases hc : get? s.frame.locals cIdx with
+          | none => rfl
+          | some sl =>
+            cases sl with
+            | dead | uninit => rfl
+            | init v =>
+              rw [hc] at hcnt_ub; dsimp only at hcnt_ub
+              cases hv : valueContainsUninit v
+              · rw [hv] at hcnt_ub; cases hcnt_ub
+              · dsimp only; rw [hv]
+      rw [hcnt_ub₁, hcnt_ub]
+    · have hcnt_ub₁ :
+          evalOperand s.frame.locals countOp s.memory.borrows s.memory.globals
+            body.layouts s.memory.callerLocals body.localDecls s.memory.callStack = .ub := by
+        cases hop with
+        | constScalar c sc hval _ _ _ _ _ _ =>
+          unfold evalOperand at hcnt_ub; dsimp only at hcnt_ub; rw [hval] at hcnt_ub; cases hcnt_ub
+        | copyLocal cIdx _ _ _ _ _ =>
+          unfold evalOperand readProjectedValue at hcnt_ub ⊢; dsimp only at hcnt_ub ⊢
+          cases hc : get? s.frame.locals cIdx with
+          | none => rfl
+          | some sl =>
+            cases sl with
+            | dead | uninit => rfl
+            | init v =>
+              rw [hc] at hcnt_ub; dsimp only at hcnt_ub
+              cases hv : valueContainsUninit v
+              · rw [hv] at hcnt_ub; cases hcnt_ub
+              · dsimp only; rw [hv]
+      rw [hcnt_ub₁, hcnt_ub]
+    · have hpre : WriteBytesScalarPreVal s.frame.locals countOp countSc := by
+        cases hop with
+        | constScalar c sc hval _ _ _ _ _ _ =>
+          unfold evalOperand at hcnt_ok₂; dsimp only at hcnt_ok₂; rw [hval] at hcnt_ok₂
+          injection hcnt_ok₂ with hv _; injection hv with hsc; subst hsc
+          exact Or.inl ⟨c, rfl, hval⟩
+        | copyLocal cIdx _ _ _ _ _ =>
+          rw [evalOperand_copy_local_eq] at hcnt_ok₂
+          cases hc : get? s.frame.locals cIdx with
+          | none => rw [hc] at hcnt_ok₂; cases hcnt_ok₂
+          | some sl =>
+            cases sl with
+            | dead | uninit => rw [hc] at hcnt_ok₂; cases hcnt_ok₂
+            | init v =>
+              rw [hc] at hcnt_ok₂; dsimp only at hcnt_ok₂
+              cases hv : valueContainsUninit v
+              · rw [hv] at hcnt_ok₂; injection hcnt_ok₂ with hv_eq _; subst hv_eq
+                exact Or.inr ⟨cIdx, rfl, hc⟩
+              · rw [hv] at hcnt_ok₂; cases hcnt_ok₂
+      have hcnt_ok₁ := evalOperand_wellTypedCount_eq hcountInt hop hpre
+      rw [hcnt_ok₁, hcnt_ok₂]; dsimp only
+      rw [hwf countSc hpre]; dsimp only
+      exact hwith srcVal dstVal countSc hsrc_v hdst_v hpre
+  have hstep_after_src :
+      ∀ (srcVal : Value)
+        (tf₁ : Miri.Interpreter.Frame AnnealProv Miri.Interpreter.LocalLayout Unit),
+        get? s.frame.locals srcIdx = some (.init srcVal) →
+        ((∃ sc, srcVal = .scalar sc) ∨ (∃ p sz, srcVal = .ptr p sz)) →
+        StateRelLM3_1 body s { m with stack := ⟨#[tf₁]⟩ } allocMap →
+        (∀ k : Nat, (tf₁.locals[k]?).map Miri.Interpreter.LocalState.value =
+          (tf.locals[k]?).map Miri.Interpreter.LocalState.value) →
+        evalCopyNonOverlapping s (.copy ⟨srcIdx, []⟩) (.copy ⟨dstIdx, []⟩) countOp
+          body.localDecls body.layouts =
+        evalCopyNonOverlappingLM4_2 s (.copy ⟨srcIdx, []⟩) (.copy ⟨dstIdx, []⟩) countOp
+          body.localDecls body.layouts := by
+    intro srcVal tf₁ hsrc_v hsrc_shape hstate₁ hvals₁
+    have hsrc_ok₁ := evalOperand_copy_rawPtr_local_eq
+      (borrows := s.memory.borrows) (globals := s.memory.globals) (layouts := body.layouts)
+      (callerLocals := s.memory.callerLocals) (cs := s.memory.callStack)
+      hsrcDecl hsrcTy hsrc_v hsrc_shape
+    have hsrc_ok₂ :
+        evalOperand s.frame.locals (.copy ⟨srcIdx, []⟩) s.memory.borrows s.memory.globals
+          body.layouts s.memory.callerLocals = .ok srcVal s.frame.locals := by
+      unfold evalOperand readProjectedValue; dsimp only; rw [hsrc_v]
+      rcases hsrc_shape with ⟨_, rfl⟩ | ⟨_, _, rfl⟩ <;> rfl
+    have hdstImm₁ : IsImmediateFrameLocal tf₁ dstIdx :=
+      IsImmediateFrameLocal.of_values_eq hvals₁ hdstImm
+    rcases annealEvalOperand_rawPtr_lm3_1 hstate₁ rfl hdstDecl hdstTy hdstImm₁ with
+      ⟨hdst_dead, _⟩ |
+      ⟨_, hdst_un, _, _, _⟩ |
+      ⟨sc_d, _, tf₂, hdst_sc, _, _, _, hstate₂, hvals₂⟩ |
+      ⟨dstPtr, _, tf₂, hdst_ptr, _, _, hstate₂, hvals₂⟩
+    · unfold evalCopyNonOverlapping evalCopyNonOverlappingLM4_2
+      rw [hsrc_ok₁, hsrc_ok₂]; dsimp only
+      unfold evalOperand; dsimp only; rw [hdst_dead]
+    · unfold evalCopyNonOverlapping evalCopyNonOverlappingLM4_2
+      rw [hsrc_ok₁, hsrc_ok₂]; dsimp only
+      unfold evalOperand; dsimp only; rw [hdst_un]
+    · have hdst_ok₁ := evalOperand_copy_rawPtr_local_eq
+        (borrows := s.memory.borrows) (globals := s.memory.globals) (layouts := body.layouts)
+        (callerLocals := s.memory.callerLocals) (cs := s.memory.callStack)
+        hdstDecl hdstTy hdst_sc (Or.inl ⟨sc_d, rfl⟩)
+      have hdst_ok₂ :
+          evalOperand s.frame.locals (.copy ⟨dstIdx, []⟩) s.memory.borrows s.memory.globals
+            body.layouts s.memory.callerLocals = .ok (.scalar sc_d) s.frame.locals := by
+        unfold evalOperand readProjectedValue; dsimp only; rw [hdst_sc]
+      exact hstep_after_dst srcVal (.scalar sc_d) tf₁ tf₂ hsrc_v hdst_sc
+        hsrc_ok₁ hsrc_ok₂ hdst_ok₁ hdst_ok₂ hstate₂ hvals₁ hvals₂
+    · have hdst_ok₁ := evalOperand_copy_rawPtr_local_eq
+        (borrows := s.memory.borrows) (globals := s.memory.globals) (layouts := body.layouts)
+        (callerLocals := s.memory.callerLocals) (cs := s.memory.callStack)
+        hdstDecl hdstTy hdst_ptr (Or.inr ⟨dstPtr, 8, rfl⟩)
+      have hdst_ok₂ :
+          evalOperand s.frame.locals (.copy ⟨dstIdx, []⟩) s.memory.borrows s.memory.globals
+            body.layouts s.memory.callerLocals = .ok (.ptr dstPtr 8) s.frame.locals := by
+        unfold evalOperand readProjectedValue; dsimp only; rw [hdst_ptr]
+      exact hstep_after_dst srcVal (.ptr dstPtr 8) tf₁ tf₂ hsrc_v hdst_ptr
+        hsrc_ok₁ hsrc_ok₂ hdst_ok₁ hdst_ok₂ hstate₂ hvals₁ hvals₂
+  rcases annealEvalOperand_rawPtr_lm3_1 hstate hframes hsrcDecl hsrcTy hsrcImm with
+    ⟨hsrc_dead, _⟩ |
+    ⟨_, hsrc_un, _, _, _⟩ |
+    ⟨sc_s, _, tf₁, hsrc_sc, _, _, _, hstate₁, hvals₁⟩ |
+    ⟨srcPtr, _, tf₁, hsrc_ptr, _, _, hstate₁, hvals₁⟩
+  · unfold evalCopyNonOverlapping evalCopyNonOverlappingLM4_2 evalOperand; dsimp only; rw [hsrc_dead]
+  · unfold evalCopyNonOverlapping evalCopyNonOverlappingLM4_2 evalOperand; dsimp only; rw [hsrc_un]
+  · exact hstep_after_src (.scalar sc_s) tf₁ hsrc_sc (Or.inl ⟨sc_s, rfl⟩) hstate₁ hvals₁
+  · exact hstep_after_src (.ptr srcPtr 8) tf₁ hsrc_ptr (Or.inr ⟨srcPtr, 8, rfl⟩) hstate₁ hvals₁
 
-private theorem evalCopyNonOverlappingWithCount_stage1_single_eq
+private theorem primScalar_tyByteSize_layoutIdx_irrel
+    (localDecls : List LocalDecl) (layouts : LayoutTable)
+    {pointeeTy rTy : Ty} {idx : Nat}
+    (hprim : IsPrimScalarTy pointeeTy)
+    (hrk : rTy.kind = pointeeTy.kind) :
+    tyByteSize localDecls layouts rTy =
+      tyByteSize localDecls layouts { kind := pointeeTy.kind, layoutIdx := idx } := by
+  have hr₁ : (resolveTyWithLocalDecls localDecls layouts rTy).kind = pointeeTy.kind :=
+    (resolveTyWithLocalDecls_kind localDecls layouts rTy).trans hrk
+  have hr₂ : (resolveTyWithLocalDecls localDecls layouts
+      { kind := pointeeTy.kind, layoutIdx := idx }).kind = pointeeTy.kind :=
+    resolveTyWithLocalDecls_kind localDecls layouts { kind := pointeeTy.kind, layoutIdx := idx }
+  show (match tyByteSizeAndAlignAux localDecls layouts (7 + 1) rTy with
+    | some (s, _) => some s | none => none) =
+    (match tyByteSizeAndAlignAux localDecls layouts (7 + 1) _ with
+    | some (s, _) => some s | none => none)
+  unfold tyByteSizeAndAlignAux; dsimp only
+  rcases h1 : resolveTyWithLocalDecls localDecls layouts rTy with ⟨k1, l1⟩
+  rcases h2 : resolveTyWithLocalDecls localDecls layouts { kind := pointeeTy.kind, layoutIdx := idx } with ⟨k2, l2⟩
+  rw [h1] at hr₁; rw [h2] at hr₂; dsimp only at hr₁ hr₂
+  subst hr₂; subst hr₁
+  rcases hprim with hk | hk | ⟨it, hk⟩ | ⟨ut, hk⟩
+  · rw [hk]; cases Nat.beq (layoutPointerBytes layouts) 4 <;> simp
+  · rw [hk]; cases Nat.beq (layoutPointerBytes layouts) 4 <;> simp
+  · rw [hk]; cases it <;> cases Nat.beq (layoutPointerBytes layouts) 4 <;>
+      simp [rigidTyByteSize, rigidTyKindByteSize, rigidTyKindByteSizeFor, intCastTargetBytes]
+  · rw [hk]; cases ut <;> cases Nat.beq (layoutPointerBytes layouts) 4 <;>
+      simp [rigidTyByteSize, rigidTyKindByteSize, rigidTyKindByteSizeFor, intCastTargetBytes]
+
+private theorem evalCopyNonOverlappingWithCountNonZero_stage1_single_eq
     {s : MachineState} {src dst : MirAst.Operand}
     {localDecls : List LocalDecl} {layouts : LayoutTable}
     {srcPtr dstPtr : ProvenancePtr} {e_s e_d : AllocMapEntry}
+    {pointeeTy : Ty} {idxS idxD : Nat}
+    (hprim : IsPrimScalarTy pointeeTy)
+    (hopS : operandPointeeTy localDecls layouts src = some { kind := pointeeTy.kind, layoutIdx := idxS })
+    (hopD : operandPointeeTy localDecls layouts dst = some { kind := pointeeTy.kind, layoutIdx := idxD })
+    (hsrc_tgt : ∀ decl_s, get? localDecls e_s.localIdx = some decl_s →
+      decl_s.ty.kind = pointeeTy.kind)
+    (hdst_tgt : ∀ decl_d, get? localDecls e_d.localIdx = some decl_d →
+      decl_d.ty.kind = pointeeTy.kind)
     (hlookS : lookupBorrow s.memory.borrows srcPtr.tag = some e_s.toBorrowEntry)
     (hlookD : lookupBorrow s.memory.borrows dstPtr.tag = some e_d.toBorrowEntry)
     (hoffS : srcPtr.offsetBytes = 0)
@@ -7236,7 +7853,7 @@ private theorem evalCopyNonOverlappingWithCount_stage1_single_eq
     (hunionS : unionLocalByteSize? localDecls layouts e_s.localIdx = none)
     (hunionD : unionLocalByteSize? localDecls layouts e_d.localIdx = none)
     (hstack : s.memory.callStack = .nil := by rfl) :
-    evalCopyNonOverlappingWithCount s src dst localDecls layouts
+    evalCopyNonOverlappingWithCountNonZero s src dst localDecls layouts
         (.ptr srcPtr 8) (.ptr dstPtr 8) 1 s.frame.locals =
       match e_s.perm, e_d.perm with
       | .disabled, _ => MirStepNode.fail .ub
@@ -7245,7 +7862,7 @@ private theorem evalCopyNonOverlappingWithCount_stage1_single_eq
       | _, _ =>
         evalCopySingleDirect s src dst localDecls layouts srcPtr dstPtr
           e_s.toBorrowEntry e_d.toBorrowEntry s.frame.locals := by
-  unfold evalCopyNonOverlappingWithCount copyEntriesTargetActiveFrame
+  unfold evalCopyNonOverlappingWithCountNonZero copyEntriesTargetActiveFrame
   rw [hstack]
   dsimp only
   rw [hlookS, hlookD]
@@ -7258,8 +7875,102 @@ private theorem evalCopyNonOverlappingWithCount_stage1_single_eq
     unfold evalCopyNonOverlappingPermOk resolveUnionEndpoint?
     dsimp only [AllocMapEntry.toBorrowEntry]
     rw [hunionS, hunionD, hoffS, hoffD]
-    rfl
+    dsimp only
+    rw [hopS, hopD]
+    unfold copyPointeeByteSize?
+    dsimp only
+    rw [primScalar_tyByteSize_layoutIdx_irrel localDecls layouts
+      (rTy := { kind := pointeeTy.kind, layoutIdx := idxD }) (idx := idxS) hprim rfl]
+    cases hts : tyByteSize localDecls layouts { kind := pointeeTy.kind, layoutIdx := idxS } with
+    | none => rfl
+    | some eSz =>
+      dsimp only
+      cases get? s.frame.locals e_s.localIdx <;> cases get? s.frame.locals e_d.localIdx <;> dsimp only
+      · rfl
+      · unfold placeTyResolved resolveProjectedTyResolved
+        cases hd : get? localDecls e_d.localIdx with
+        | none => rfl
+        | some decl =>
+          dsimp only
+          rw [primScalar_tyByteSize_layoutIdx_irrel localDecls layouts
+            (rTy := decl.ty) (idx := idxS) hprim (hdst_tgt decl hd), hts]
+          simp only [Nat.beq_refl]; rfl
+      · unfold placeTyResolved resolveProjectedTyResolved
+        cases hs : get? localDecls e_s.localIdx with
+        | none => rfl
+        | some decl =>
+          dsimp only
+          rw [primScalar_tyByteSize_layoutIdx_irrel localDecls layouts
+            (rTy := decl.ty) (idx := idxS) hprim (hsrc_tgt decl hs), hts]
+          simp only [Nat.beq_refl]; rfl
+      · unfold placeTyResolved resolveProjectedTyResolved
+        cases hs : get? localDecls e_s.localIdx <;> cases hd : get? localDecls e_d.localIdx <;> dsimp only
+        · rfl
+        · rename_i declD
+          rw [primScalar_tyByteSize_layoutIdx_irrel localDecls layouts
+            (rTy := declD.ty) (idx := idxS) hprim (hdst_tgt declD hd), hts]
+          simp only [Nat.beq_refl]; rfl
+        · rename_i declS
+          rw [primScalar_tyByteSize_layoutIdx_irrel localDecls layouts
+            (rTy := declS.ty) (idx := idxS) hprim (hsrc_tgt declS hs), hts]
+          simp only [Nat.beq_refl]; rfl
+        · rename_i declS declD
+          rw [primScalar_tyByteSize_layoutIdx_irrel localDecls layouts
+            (rTy := declS.ty) (idx := idxS) hprim (hsrc_tgt declS hs),
+            primScalar_tyByteSize_layoutIdx_irrel localDecls layouts
+            (rTy := declD.ty) (idx := idxS) hprim (hdst_tgt declD hd), hts]
+          simp only [Nat.beq_refl]; rfl
   cases e_s.perm <;> cases e_d.perm <;> first | rfl | exact hperm_ok
+
+/-- Stage-1 `evalCopyNonOverlappingWithCount` on a single-element (`count = 1`)
+copy between two provenance pointers at offset `0` with a resolved positive,
+non-overflowing element size reduces to the Tree Borrows permission dispatch of
+`evalCopyNonOverlappingWithCountNonZero`. -/
+private theorem evalCopyNonOverlappingWithCount_stage1_single_eq
+    {s : MachineState} {src dst : MirAst.Operand}
+    {localDecls : List LocalDecl} {layouts : LayoutTable}
+    {srcPtr dstPtr : ProvenancePtr} {e_s e_d : AllocMapEntry}
+    {pointeeTy : Ty} {idxS idxD elemBytes elemAlign : Nat}
+    (hprim : IsPrimScalarTy pointeeTy)
+    (hopS : operandPointeeTy localDecls layouts src = some { kind := pointeeTy.kind, layoutIdx := idxS })
+    (hopD : operandPointeeTy localDecls layouts dst = some { kind := pointeeTy.kind, layoutIdx := idxD })
+    (hsrc_tgt : ∀ decl_s, get? localDecls e_s.localIdx = some decl_s →
+      decl_s.ty.kind = pointeeTy.kind)
+    (hdst_tgt : ∀ decl_d, get? localDecls e_d.localIdx = some decl_d →
+      decl_d.ty.kind = pointeeTy.kind)
+    (hlookS : lookupBorrow s.memory.borrows srcPtr.tag = some e_s.toBorrowEntry)
+    (hlookD : lookupBorrow s.memory.borrows dstPtr.tag = some e_d.toBorrowEntry)
+    (hoffS : srcPtr.offsetBytes = 0)
+    (hoffD : dstPtr.offsetBytes = 0)
+    (hunionS : unionLocalByteSize? localDecls layouts e_s.localIdx = none)
+    (hunionD : unionLocalByteSize? localDecls layouts e_d.localIdx = none)
+    (hstack : s.memory.callStack = .nil)
+    (hres : resolveCopyElemLayout localDecls layouts src dst = .ok elemBytes elemAlign)
+    (hptr8 : layoutPointerBytes layouts = 8)
+    (heb_pos : 0 < elemBytes)
+    (heb_le : elemBytes ≤ MirSemantics.isizeMaxBytes 8) :
+    evalCopyNonOverlappingWithCount s src dst localDecls layouts
+        (.ptr srcPtr 8) (.ptr dstPtr 8) 1 s.frame.locals =
+      match e_s.perm, e_d.perm with
+      | .disabled, _ => MirStepNode.fail .ub
+      | _, .frozen => MirStepNode.fail .ub
+      | _, .disabled => MirStepNode.fail .ub
+      | _, _ =>
+        evalCopySingleDirect s src dst localDecls layouts srcPtr dstPtr
+          e_s.toBorrowEntry e_d.toBorrowEntry s.frame.locals := by
+  rw [evalCopyNonOverlappingWithCount_eq_nonZero_of_resolved hres
+    (by rw [hptr8]; decide) (by omega) (by rw [hptr8]; omega)
+    (by rw [hptr8]; rfl) (by rw [hptr8]; rfl)]
+  exact evalCopyNonOverlappingWithCountNonZero_stage1_single_eq
+    hprim hopS hopD hsrc_tgt hdst_tgt
+    hlookS hlookD hoffS hoffD hunionS hunionD hstack
+
+/-- A Stage-1 integer cast target is at most `16` bytes wide on the default
+64-bit target. -/
+private theorem copyIntCastTargetBytes_le_sixteen {k : RigidTy} {b : Nat}
+    (h : intCastTargetBytes k = some b) : b ≤ 16 := by
+  unfold intCastTargetBytes at h
+  split at h <;> (cases h; try decide)
 
 private theorem sliceScalarBytes_zero_full {bits elemBytes : Nat}
     (hlt : bits < scalarModulus elemBytes) :
@@ -7298,6 +8009,7 @@ private theorem evalCopySingleDirect_eq_evalCopyRootIntScalars
     (hslot_s : get? s.frame.locals e_s.localIdx = some slot_s)
     (hslot_d : get? s.frame.locals e_d.localIdx = some slot_d)
     (hdecl_d : get? localDecls e_d.localIdx = some decl_d)
+    (hk_d : decl_d.ty.kind = pointeeTy.kind)
     (hint_d : intCastTargetBytes decl_d.ty.kind = some elemBytes)
     (hsc_spec : ∀ v_s, slot_s = .init v_s →
       ∃ sc_s, v_s = .scalar sc_s ∧
@@ -7345,14 +8057,21 @@ private theorem evalCopySingleDirect_eq_evalCopyRootIntScalars
           cases h : Nat.beq e_s.localIdx e_d.localIdx
           · rfl
           · exact absurd (Nat.eq_of_beq_eq_true h) hsame
-        have hbool_d : decl_d.ty.kind = .bool →
-            sc_s.sizeBytes = 1 ∧ (sc_s.bits = 0 ∨ sc_s.bits = 1) :=
-          fun h => by rw [h] at hint_d; cases hint_d
-        have hchar_d : decl_d.ty.kind = .char →
-            sc_s.sizeBytes = 4 ∧ isValidCharCode sc_s.bits = true :=
-          fun h => by rw [h] at hint_d; cases hint_d
-        rw [evalCopySingleDirect_distinct_ok hprim hopS hopD hne_tag hsame
-          hslot_s' hslot_d hd_d hdecl_d hbool_d hchar_d hstack]
+        have hconv : convertCopySingleValue? layouts
+            (some { kind := pointeeTy.kind, layoutIdx := idxS })
+            (some { kind := pointeeTy.kind, layoutIdx := idxD })
+            (placeTyResolved localDecls layouts { local_ := e_d.localIdx, projection := .nil })
+            (.scalar sc_s) = some (.scalar sc_s) := by
+          unfold placeTyResolved resolveProjectedTyResolved
+          rw [hdecl_d]
+          dsimp only [convertCopySingleValue?, valueHasProv, Bool.false_and, Bool.false_or]
+          rw [← hk_d, sameRigidTyShape_of_primScalar (isPrimScalarTy_of_kind_eq hprim hk_d.symm)]
+          simp only [Bool.not_true]
+          rcases decl_d with ⟨_, ⟨dk, dl⟩, _⟩
+          dsimp only at hint_d ⊢
+          cases dk <;> first | cases hint_d | rfl
+        rw [evalCopySingleDirect_distinct_ok hopS hopD hne_tag hsame
+          hslot_s' hslot_d hd_d hconv hstack]
         unfold evalCopyRootIntScalars
         dsimp only [AllocMapEntry.toBorrowEntry]
         rw [hls, hld]
@@ -7372,15 +8091,28 @@ private theorem evalCopySingleDirect_eq_evalCopyRootIntScalars
 from any `StateRelLM3_1`-related state at
 `StatementKind.intrinsic (.copyNonOverlapping (.copy ⟨srcIdx, []⟩) (.copy ⟨dstIdx, []⟩) countOp)`,
 Stage-1 `stepMirFn body s` equals `stepMirFnLM4_2 body s` whenever:
-1. on a zero-element copy (`countSc.bits = 0`), `srcVal` and `dstVal` are aligned
-   to `elemAlign` (`hzero_align`);
+0. Stage-1 resolves the element layout of the statement to the pointee's
+   `(elemBytes, elemAlign)` (`hres`) on a 64-bit layout table (`hptr8`);
+1. on a zero-element copy (`countSc.bits = 0`), either both pointers are
+   aligned and Stage-1's zero-byte precheck accepts them (`= .ok`), or at least
+   one pointer is misaligned/malformed and Stage-1's zero-byte precheck faults
+   (`= .ub`) (`hzero_align`): the reference model only checks
+   `offsetBytes % elemAlign = 0`, whereas Stage-1 `zeroByteCopyPrecheck`
+   locates each provenance pointer's backing allocation (a live stack local
+   whose declared alignment is a multiple of `elemAlign`, a captured global, or
+   an unbacked allocation) and fails closed (`.unsupported`) when the address
+   alignment is undetermined (including any integer address with `elemAlign > 1`
+   once any provenance has been exposed). No non-null exclusion is needed: while
+   no provenance has been exposed, both machines accept an aligned null pointer
+   (and an aligned dangling `NonNull::dangling()` pointer) at `count = 0`;
 2. on a positive-element copy (`0 < countSc.bits`) between provenance-carrying
    pointers `.ptr srcPtr 8` and `.ptr dstPtr 8`, `countSc.bits = 1`, both byte
    offsets are `0`, both target locals have the pointee type `pointeeTy.kind`, and
    neither target local is a union (`hptr_single`).
 
 Covers all outcomes on this fragment: dead/uninitialized operand UB, aligned
-`count = 0` no-op steps, positive-count provenance-free `.scalar` pointer UB,
+`count = 0` no-op steps, misaligned `count = 0` UB agreement, positive-count
+provenance-free `.scalar` pointer UB,
 dead target stack locals, uninitialized source locals, Tree Borrows permission
 failures, same-local overlap UB, and valid distinct-local single-element copies. -/
 theorem stepMirFn_copyNonOverlapping_stage1_eq_lm4_2
@@ -7410,8 +8142,14 @@ theorem stepMirFn_copyNonOverlapping_stage1_eq_lm4_2
       get? s.frame.locals dstIdx = some (.init dstVal) →
       WriteBytesScalarPreVal s.frame.locals countOp countSc →
       countSc.bits = 0 →
-      ptrValueAligned elemAlign srcVal = true ∧
-        ptrValueAligned elemAlign dstVal = true)
+      (ptrValueAligned elemAlign srcVal = true ∧
+        ptrValueAligned elemAlign dstVal = true ∧
+        zeroByteCopyPrecheck s s.frame.locals body.localDecls body.layouts elemAlign
+          srcVal dstVal = .ok) ∨
+      ((ptrValueAligned elemAlign srcVal = false ∨
+        ptrValueAligned elemAlign dstVal = false) ∧
+        zeroByteCopyPrecheck s s.frame.locals body.localDecls body.layouts elemAlign
+          srcVal dstVal = .ub))
     (hptr_single : ∀ srcPtr dstPtr countSc e_s e_d decl_s decl_d,
       get? s.frame.locals srcIdx = some (.init (.ptr srcPtr 8)) →
       get? s.frame.locals dstIdx = some (.init (.ptr dstPtr 8)) →
@@ -7427,25 +8165,43 @@ theorem stepMirFn_copyNonOverlapping_stage1_eq_lm4_2
         decl_s.ty.kind = pointeeTy.kind ∧
         decl_d.ty.kind = pointeeTy.kind ∧
         unionLocalByteSize? body.localDecls body.layouts e_s.localIdx = none ∧
-        unionLocalByteSize? body.localDecls body.layouts e_d.localIdx = none) :
+        unionLocalByteSize? body.localDecls body.layouts e_d.localIdx = none)
+    (hres : resolveCopyElemLayout body.localDecls body.layouts (.copy ⟨srcIdx, []⟩)
+      (.copy ⟨dstIdx, []⟩) = .ok elemBytes elemAlign := by rfl)
+    (hptr8 : layoutPointerBytes body.layouts = 8 := by rfl) :
     stepMirFn body s = stepMirFnLM4_2 body s := by
   obtain ⟨tf, hframes, _, _, hfr, hcal, _, _, hcaller, _, halloc, _⟩ := id hstate
   rw [stepMirFn_eq_of_not_other body s hcal hphase,
     stepMirFnLM4_2_eq_of_not_other body s hcal hphase]
   simp only [hbb, hstmt]
   dsimp only [evalStmt, evalStmtLM4_2]
-  apply evalCopyNonOverlapping_stage1_eq_of_withCount_eq (hcountOp tf hframes)
+  apply evalCopyNonOverlapping_stage1_eq_of_withCount_eq hstate hframes
+    hsrcDecl hsrcTy (hsrcImm tf hframes) hdstDecl hdstTy (hdstImm tf hframes)
+    _hcountInt (hcountOp tf hframes)
+    (fun countSc hpre => hptr8 ▸
+      copyCount_wellFormed_lm3_1 hstate hframes _hcountInt (hcountOp tf hframes) hpre)
   intro srcVal dstVal countSc hsrc hdst hcnt
+  have hcnt_lt : countSc.bits < scalarModulus (layoutPointerBytes body.layouts) := by
+    have hwf8 := copyCount_wellFormed_lm3_1 hstate hframes _hcountInt (hcountOp tf hframes) hcnt
+    simp only [countScalarWellFormed, Bool.and_eq_true, Nat.blt_eq] at hwf8
+    rw [hptr8]; exact hwf8.2
   obtain ⟨hopS_idx, hopS⟩ :=
     operandPointeeTy_copy_rawPtr_exists (layouts := body.layouts) hsrcDecl hsrcTy
   obtain ⟨hopD_idx, hopD⟩ :=
     operandPointeeTy_copy_rawPtr_exists (layouts := body.layouts) hdstDecl hdstTy
   by_cases hc0 : countSc.bits = 0
-  · obtain ⟨halS, halD⟩ := hzero_align srcVal dstVal countSc hsrc hdst hcnt hc0
-    rw [hc0]
-    unfold evalCopyNonOverlappingWithCount evalCopyNonOverlappingWithCountLM4_2
-    rw [copyPrecheck_eq _ _ 0 hopS hpt.wb.anneal_size hpt.anneal_align]
-    simp [halS, halD]
+  · rcases hzero_align srcVal dstVal countSc hsrc hdst hcnt hc0 with
+      ⟨halS, halD, hok⟩ | ⟨hmis, hub⟩
+    · rw [hc0, evalCopyNonOverlappingWithCount_zero_of_resolved hres hok]
+      unfold evalCopyNonOverlappingWithCountLM4_2
+      rw [copyPrecheck_eq _ _ 0 hopS hpt.wb.anneal_size hpt.anneal_align]
+      simp [halS, halD]
+    · rw [hc0, evalCopyNonOverlappingWithCount_zero_ub_of_resolved hres hub]
+      unfold evalCopyNonOverlappingWithCountLM4_2
+      rw [copyPrecheck_eq _ _ 0 hopS hpt.wb.anneal_size hpt.anneal_align]
+      rcases hmis with hms | hmd
+      · simp [hms]
+      · simp [hmd]
   · have hc_pos : 0 < countSc.bits := Nat.pos_of_ne_zero hc0
     have hb_c0 : Nat.beq countSc.bits 0 = false := by
       cases hb : Nat.beq countSc.bits 0
@@ -7460,8 +8216,9 @@ theorem stepMirFn_copyNonOverlapping_stage1_eq_lm4_2
     · rw [hsrc] at hd; cases hd
     · rw [hsrc] at hun; cases hun
     · rw [hsrc] at hsrc_sc; injection hsrc_sc with h; injection h with h; subst h
-      unfold evalCopyNonOverlappingWithCount evalCopyNonOverlappingWithCountLM4_2
-      rw [hb_c0, copyPrecheck_eq _ _ countSc.bits hopS hpt.wb.anneal_size hpt.anneal_align]
+      rw [evalCopyNonOverlappingWithCount_scalar_src_pos_ub hres hcnt_lt hpos]
+      unfold evalCopyNonOverlappingWithCountLM4_2
+      rw [copyPrecheck_eq _ _ countSc.bits hopS hpt.wb.anneal_size hpt.anneal_align]
       by_cases hle : countSc.bits * elemBytes ≤ isizeMaxBytes <;>
         by_cases hal :
           (ptrValueAligned elemAlign (.scalar sc_s) && ptrValueAligned elemAlign dstVal) = true <;>
@@ -7474,8 +8231,9 @@ theorem stepMirFn_copyNonOverlapping_stage1_eq_lm4_2
       · rw [hdst] at hd; cases hd
       · rw [hdst] at hun; cases hun
       · rw [hdst] at hdst_sc; injection hdst_sc with h; injection h with h; subst h
-        unfold evalCopyNonOverlappingWithCount evalCopyNonOverlappingWithCountLM4_2
-        rw [hb_c0, copyPrecheck_eq _ _ countSc.bits hopS hpt.wb.anneal_size hpt.anneal_align]
+        rw [evalCopyNonOverlappingWithCount_scalar_dst_pos_ub hres hcnt_lt hpos]
+        unfold evalCopyNonOverlappingWithCountLM4_2
+        rw [copyPrecheck_eq _ _ countSc.bits hopS hpt.wb.anneal_size hpt.anneal_align]
         by_cases hle : countSc.bits * elemBytes ≤ isizeMaxBytes <;>
           by_cases hal :
             (ptrValueAligned elemAlign (.ptr srcPtr 8) &&
@@ -7503,8 +8261,12 @@ theorem stepMirFn_copyNonOverlapping_stage1_eq_lm4_2
         have hlook_d : lookupBorrow s.memory.borrows dstPtr.tag = some e_d.toBorrowEntry := by
           rw [← het_d]; exact (halloc.borrow_sync e_d he_d).2
         rw [hcnt1,
-          evalCopyNonOverlappingWithCount_stage1_single_eq
-            hlook_s hlook_d hoff0_s hoff0_d hunion_s hunion_d hstate.callStack_nil,
+          evalCopyNonOverlappingWithCount_stage1_single_eq hprim_pt hopS hopD
+            (fun d hd => by rw [hdecl_s] at hd; injection hd with hd_eq; subst hd_eq; exact hk_s)
+            (fun d hd => by rw [hdecl_d] at hd; injection hd with hd_eq; subst hd_eq; exact hk_d)
+            hlook_s hlook_d hoff0_s hoff0_d hunion_s hunion_d hstate.callStack_nil
+            hres hptr8 helem_pos (by have : isizeMaxBytes = MirSemantics.isizeMaxBytes 8 := rfl
+                                     omega),
           evalCopyNonOverlappingWithCount_of_perm_or_single hopS
             hpt.wb.anneal_size hpt.anneal_align hle1 helem_pos halS halD
             hlook_s hdecl_s hrig_s hoff0_s hlook_d hdecl_d hrig_d hoff0_d]
@@ -7558,15 +8320,520 @@ theorem stepMirFn_copyNonOverlapping_stage1_eq_lm4_2
           rw [hd_int]
           have hbody_eq := evalCopySingleDirect_eq_evalCopyRootIntScalars
             hcaller hstate.callStack_nil hprim_pt hopS hopD hoff0_s hoff0_d helem_pos htag_loc
-            hslot_s hslot_d hdecl_d hd_int hsc_spec
+            hslot_s hslot_d hdecl_d hk_d hd_int hsc_spec
           cases e_s.perm <;> cases e_d.perm <;> first | rfl | exact hbody_eq
+
+/-! ### 9.1 Semantic discharge of the zero-count precheck -/
+
+/-- Per-pointer agreement of the reference model's `ptrValueAligned` with Stage-1's
+`checkZeroCountCopyPtr`. -/
+def CopyZeroPtrAgree (s : MachineState) (locals : List LocalSlot) (decls : List LocalDecl)
+    (layouts : LayoutTable) (elemAlign : Nat) (v : Value) : Prop :=
+  (ptrValueAligned elemAlign v = true ∧ checkZeroCountCopyPtr s locals decls layouts elemAlign v = .ok) ∨
+  (ptrValueAligned elemAlign v = false ∧ checkZeroCountCopyPtr s locals decls layouts elemAlign v = .ub)
+
+/-- A well-formed 8-byte provenance-free integer address (`.scalar`, as related by
+`StateRelLM3_1`) satisfies `CopyZeroPtrAgree` while no provenance has been exposed:
+Stage-1 `checkZeroCountCopyPtr` is exactly the alignment test of `ptrValueAligned`
+(aligned null and aligned dangling addresses are accepted). -/
+theorem copyZeroPtrAgree_scalar
+    {s : MachineState} {locals : List LocalSlot} {decls : List LocalDecl}
+    {layouts : LayoutTable} {elemAlign : Nat} {sc : MirAst.ScalarInt}
+    (hexp : s.memory.exposedAllocIds = [])
+    (hptr8 : layoutPointerBytes layouts = 8)
+    (hsz : sc.sizeBytes = 8)
+    (hlt : sc.bits < scalarModulus 8)
+    (hpos : 0 < elemAlign) :
+    CopyZeroPtrAgree s locals decls layouts elemAlign (.scalar sc) := by
+  have hb1 : Nat.blt sc.bits (scalarModulus 8) = true := Nat.blt_eq.mpr hlt
+  unfold CopyZeroPtrAgree checkZeroCountCopyPtr ptrValueAligned
+  rw [hptr8]; dsimp only; rw [hsz, hexp]
+  simp only [Nat.beq_refl, hb1, Bool.and_self, Bool.true_and]
+  have he0 : Nat.beq elemAlign 0 = false := by
+    cases h : Nat.beq elemAlign 0
+    · rfl
+    · exact absurd (Nat.eq_of_beq_eq_true h) (Nat.ne_of_gt hpos)
+  rw [he0]
+  by_cases hle : elemAlign ≤ 1
+  · have h1 : elemAlign = 1 := by omega
+    subst h1
+    have hm1 : Nat.beq (Nat.mod sc.bits 1) 0 = true := by
+      rw [show Nat.mod sc.bits 1 = 0 from Nat.mod_one sc.bits]; rfl
+    exact Or.inl ⟨by rw [hm1]; rfl, rfl⟩
+  · have hble : Nat.ble elemAlign 1 = false := by
+      cases h : Nat.ble elemAlign 1
+      · rfl
+      · exact absurd (Nat.le_of_ble_eq_true h) hle
+    rw [hble]
+    cases hm : Nat.beq (Nat.mod sc.bits elemAlign) 0
+    · exact Or.inr ⟨rfl, rfl⟩
+    · exact Or.inl ⟨rfl, rfl⟩
+
+/-- With an unresolved `layoutIdx`, Stage-1 `copyTyAlignBound?` is the exact
+alignment computed by `copyTySizeAndAlign?`. -/
+theorem copyTyAlignBound?_exact_of_sizeAndAlign {decls : List LocalDecl}
+    {layouts : LayoutTable} {ty : Ty} {sz al : Nat}
+    (hunres : isUnresolvedLayoutIdx layouts ty.layoutIdx = true)
+    (hsa : copyTySizeAndAlign? decls layouts 32 ty.kind = some (sz, al)) :
+    copyTyAlignBound? decls layouts 32 ty = some (.exact al) := by
+  have hns : copyIsUnsizedRigidTy 8 ty.kind = false := by
+    cases h : copyIsUnsizedRigidTy 8 ty.kind
+    · rfl
+    · unfold copyTySizeAndAlign? at hsa; rw [h] at hsa; cases hsa
+  unfold copyTyAlignBound?
+  rw [hns]; dsimp only; rw [hunres]; dsimp only; rw [hsa]
+
+/-- With a resolved, validated `layoutIdx` in any `LayoutTable`, Stage-1
+`copyTyAlignBound?` is the exact alignment recorded in that `TypeLayout`. -/
+theorem copyTyAlignBound?_exact_of_validLayout {decls : List LocalDecl}
+    {layouts : LayoutTable} {ty : Ty} {l : TypeLayout} {sz al : Nat}
+    (hns : copyIsUnsizedRigidTy 8 ty.kind = false)
+    (hres : isUnresolvedLayoutIdx layouts ty.layoutIdx = false)
+    (hlook : LayoutTable.lookup layouts ty.layoutIdx = some l)
+    (hval : copyValidatedLayoutFor? layouts ty.layoutIdx ty.kind l = some (sz, al)) :
+    copyTyAlignBound? decls layouts 32 ty = some (.exact al) := by
+  unfold copyTyAlignBound?
+  rw [hns]; dsimp only; rw [hres]; dsimp only; rw [hlook]; dsimp only; rw [hval]
+
+/-- Every `ValidCopyAlignPair` alignment (`1`, `2`, `4`, `8`, `16`) satisfies
+Stage-1's `Align.isPowerOfTwoBytes`. -/
+theorem alignIsPowerOfTwoBytes_of_validCopyAlign {abi : Miri.ABI.Align} {elemAlign : Nat}
+    (h : ValidCopyAlignPair abi elemAlign) :
+    Align.isPowerOfTwoBytes { bytes := elemAlign } = true := by
+  rcases h with ⟨_, rfl⟩ | ⟨_, rfl⟩ | ⟨_, rfl⟩ | ⟨_, rfl⟩ | ⟨_, rfl⟩ <;> rfl
+
+/-- A provenance pointer whose tag resolves to a live (`allocDead = false`) root
+borrow of a local whose alignment bound in any 64-bit `LayoutTable` is a
+positive multiple of `elemAlign` (`.exact` or `.atLeast`, same-aligned or
+over-aligned, on an empty or populated `LayoutTable`) satisfies
+`CopyZeroPtrAgree`: Stage-1 `stackBorrowAlignKnown` reduces to
+`offsetBytes % elemAlign = 0`. -/
+theorem copyZeroPtrAgree_ptr_root
+    {s : MachineState} {locals : List LocalSlot} {decls : List LocalDecl}
+    {layouts : LayoutTable} {elemAlign : Nat} {p : ProvenancePtr}
+    {e : AllocMapEntry} {decl : LocalDecl} {bound : PlaceAlignBound}
+    (hptr8 : layoutPointerBytes layouts = 8)
+    (hstack : s.memory.callStack = .nil)
+    (hlook : lookupBorrow s.memory.borrows p.tag = some e.toBorrowEntry)
+    (hlive : e.toBorrowEntry.allocDead = false)
+    (hdecl : get? decls e.localIdx = some decl)
+    (hbound : copyTyAlignBound? decls layouts 32 decl.ty = some bound)
+    (hb_pos : 0 < bound.val)
+    (hdvd : bound.val % elemAlign = 0)
+    (hpos : 0 < elemAlign) :
+    CopyZeroPtrAgree s locals decls layouts elemAlign (.ptr p 8) := by
+  have hroot : borrowPlaceByteOffset? locals s.memory.callerLocals decls layouts
+      e.toBorrowEntry s.memory.callStack = some 0 := rfl
+  have hframe : frameLocalDeclsAndLayoutsAtDepth s.memory.callStack decls layouts
+      e.toBorrowEntry.targetFrameDepth = some (decls, layouts) := by
+    rw [hstack]; rfl
+  have hpt : placeTyResolved decls layouts
+      { local_ := e.toBorrowEntry.targetLocal, projection := e.toBorrowEntry.targetProjection } =
+      some decl.ty := by
+    show placeTyResolved decls layouts { local_ := e.localIdx, projection := .nil } = _
+    unfold placeTyResolved; rw [hdecl]
+  have hroot_decl : get? decls e.toBorrowEntry.targetLocal = some decl := hdecl
+  unfold CopyZeroPtrAgree checkZeroCountCopyPtr ptrValueAligned
+  rw [hptr8]; dsimp only
+  rw [hlook]; dsimp only
+  unfold stackBorrowAlignKnown
+  rw [hlive, hroot, hframe]; dsimp only; rw [hroot_decl, hpt]; dsimp only; rw [hbound]
+  dsimp only
+  rw [show Nat.add 0 p.offsetBytes = p.offsetBytes from Nat.zero_add _]
+  have hb0 : Nat.beq bound.val 0 = false := by
+    cases h : Nat.beq bound.val 0
+    · rfl
+    · exact absurd (Nat.eq_of_beq_eq_true h) (Nat.ne_of_gt hb_pos)
+  have hdvd_b : Nat.beq (Nat.mod bound.val elemAlign) 0 = true := by
+    rw [show Nat.mod bound.val elemAlign = 0 from hdvd]; rfl
+  have he0 : Nat.beq elemAlign 0 = false := by
+    cases h : Nat.beq elemAlign 0
+    · rfl
+    · exact absurd (Nat.eq_of_beq_eq_true h) (Nat.ne_of_gt hpos)
+  rw [hb0, hdvd_b, he0]
+  dsimp only
+  by_cases hle : elemAlign ≤ 1
+  · have h1 : elemAlign = 1 := by omega
+    subst h1
+    have hm1 : Nat.beq (Nat.mod p.offsetBytes 1) 0 = true := by
+      rw [show Nat.mod p.offsetBytes 1 = 0 from Nat.mod_one p.offsetBytes]; rfl
+    exact Or.inl ⟨by rw [hm1]; rfl, rfl⟩
+  · have hble : Nat.ble elemAlign 1 = false := by
+      cases h : Nat.ble elemAlign 1
+      · rfl
+      · exact absurd (Nat.le_of_ble_eq_true h) hle
+    rw [hble]
+    cases hm : Nat.beq (Nat.mod p.offsetBytes elemAlign) 0
+    · exact Or.inr ⟨rfl, rfl⟩
+    · exact Or.inl ⟨rfl, rfl⟩
+
+/-- Every layout index is unresolved in the empty layout table. -/
+theorem isUnresolvedLayoutIdx_emptyLayoutTable (idx : Nat) :
+    isUnresolvedLayoutIdx emptyLayoutTable idx = true := by
+  cases idx <;> rfl
+
+/-- When both pointer operands carry unresolved `layoutIdx` entries in `layouts`
+and `copyTySizeAndAlign?` resolves their shared pointee kind to
+`(elemBytes, elemAlign)` with power-of-two `elemAlign`, Stage-1
+`resolveCopyElemLayout` returns `.ok elemBytes elemAlign`. -/
+theorem resolveCopyElemLayout_of_unresolved_ptrs
+    {decls : List LocalDecl} {layouts : LayoutTable}
+    {srcIdx dstIdx : Local} {srcDecl dstDecl : LocalDecl}
+    {srcMut dstMut : Mutability} {pointeeKind : RigidTy}
+    {elemBytes elemAlign : Nat}
+    (hsrcDecl : get? decls srcIdx = some srcDecl)
+    (hsrcTy : srcDecl.ty.kind = .rawPtr srcMut pointeeKind)
+    (hsrcUnres : isUnresolvedLayoutIdx layouts srcDecl.ty.layoutIdx = true)
+    (hdstDecl : get? decls dstIdx = some dstDecl)
+    (hdstTy : dstDecl.ty.kind = .rawPtr dstMut pointeeKind)
+    (hdstUnres : isUnresolvedLayoutIdx layouts dstDecl.ty.layoutIdx = true)
+    (hsa : copyTySizeAndAlign? decls layouts 32 pointeeKind = some (elemBytes, elemAlign))
+    (hpow2 : Align.isPowerOfTwoBytes { bytes := elemAlign } = true) :
+    resolveCopyElemLayout decls layouts (.copy ⟨srcIdx, []⟩) (.copy ⟨dstIdx, []⟩) =
+      .ok elemBytes elemAlign := by
+  have hns : copyIsUnsizedRigidTy 8 pointeeKind = false := by
+    cases h : copyIsUnsizedRigidTy 8 pointeeKind
+    · rfl
+    · unfold copyTySizeAndAlign? at hsa; rw [h] at hsa; cases hsa
+  have hopS : operandPointeeLookup decls layouts (.copy ⟨srcIdx, []⟩) =
+      .pointee pointeeKind .none := by
+    unfold operandPointeeLookup operandTyResolved placeTyResolved
+    dsimp only; rw [hsrcDecl]; dsimp only [resolveProjectedTyResolved]
+    rw [hsrcUnres]; dsimp only; rw [hsrcTy]
+  have hopD : operandPointeeLookup decls layouts (.copy ⟨dstIdx, []⟩) =
+      .pointee pointeeKind .none := by
+    unfold operandPointeeLookup operandTyResolved placeTyResolved
+    dsimp only; rw [hdstDecl]; dsimp only [resolveProjectedTyResolved]
+    rw [hdstUnres]; dsimp only; rw [hdstTy]
+  have hsingle : resolveSinglePointeeLayout decls layouts pointeeKind .none =
+      .ok elemBytes elemAlign := by
+    unfold resolveSinglePointeeLayout
+    rw [hns]; dsimp only; rw [hsa]; dsimp only; rw [hpow2]
+  unfold resolveCopyElemLayout
+  rw [hopS, hopD]; dsimp only; rw [hsingle]
+  simp only [Nat.beq_refl, Bool.and_self]
+
+/-- When both pointer operands carry resolved thin-pointer `TypeLayout` entries in
+a populated `LayoutTable` whose single `fieldLayouts` slot validates
+`pointeeKind` to `(elemBytes, elemAlign)` with power-of-two `elemAlign`, Stage-1
+`resolveCopyElemLayout` returns `.ok elemBytes elemAlign`. -/
+theorem resolveCopyElemLayout_of_valid_ptrs
+    {decls : List LocalDecl} {layouts : LayoutTable}
+    {srcIdx dstIdx : Local} {srcDecl dstDecl : LocalDecl}
+    {srcMut dstMut : Mutability} {pointeeKind : RigidTy}
+    {srcPtrL dstPtrL ptL : TypeLayout} {ptIdx elemBytes elemAlign : Nat}
+    (hns : copyIsUnsizedRigidTy 8 pointeeKind = false)
+    (hsrcDecl : get? decls srcIdx = some srcDecl)
+    (hsrcTy : srcDecl.ty.kind = .rawPtr srcMut pointeeKind)
+    (hsrcRes : isUnresolvedLayoutIdx layouts srcDecl.ty.layoutIdx = false)
+    (hsrcLook : LayoutTable.lookup layouts srcDecl.ty.layoutIdx = some srcPtrL)
+    (hsrcThin : copyIsThinPtrBackendRepr srcPtrL.backendRepr = true)
+    (hsrcFl : srcPtrL.fieldLayouts = [ptIdx])
+    (hdstDecl : get? decls dstIdx = some dstDecl)
+    (hdstTy : dstDecl.ty.kind = .rawPtr dstMut pointeeKind)
+    (hdstRes : isUnresolvedLayoutIdx layouts dstDecl.ty.layoutIdx = false)
+    (hdstLook : LayoutTable.lookup layouts dstDecl.ty.layoutIdx = some dstPtrL)
+    (hdstThin : copyIsThinPtrBackendRepr dstPtrL.backendRepr = true)
+    (hdstFl : dstPtrL.fieldLayouts = [ptIdx])
+    (hptLook : LayoutTable.lookup layouts ptIdx = some ptL)
+    (hptVal : copyValidatedLayoutFor? layouts ptIdx pointeeKind ptL = some (elemBytes, elemAlign))
+    (hpow2 : Align.isPowerOfTwoBytes { bytes := elemAlign } = true) :
+    resolveCopyElemLayout decls layouts (.copy ⟨srcIdx, []⟩) (.copy ⟨dstIdx, []⟩) =
+      .ok elemBytes elemAlign := by
+  have hopS : operandPointeeLookup decls layouts (.copy ⟨srcIdx, []⟩) =
+      .pointee pointeeKind (.some ptIdx) := by
+    unfold operandPointeeLookup operandTyResolved placeTyResolved
+    dsimp only; rw [hsrcDecl]; dsimp only [resolveProjectedTyResolved]
+    rw [hsrcRes]; dsimp only; rw [hsrcLook]; dsimp only
+    rw [hsrcThin, hsrcFl]; dsimp only; rw [hsrcTy]
+  have hopD : operandPointeeLookup decls layouts (.copy ⟨dstIdx, []⟩) =
+      .pointee pointeeKind (.some ptIdx) := by
+    unfold operandPointeeLookup operandTyResolved placeTyResolved
+    dsimp only; rw [hdstDecl]; dsimp only [resolveProjectedTyResolved]
+    rw [hdstRes]; dsimp only; rw [hdstLook]; dsimp only
+    rw [hdstThin, hdstFl]; dsimp only; rw [hdstTy]
+  have hsingle : resolveSinglePointeeLayout decls layouts pointeeKind (.some ptIdx) =
+      .ok elemBytes elemAlign := by
+    unfold resolveSinglePointeeLayout
+    rw [hns]; dsimp only; rw [hptLook]; dsimp only; rw [hptVal]; dsimp only; rw [hpow2]
+  unfold resolveCopyElemLayout
+  rw [hopS, hopD]; dsimp only; rw [hsingle]
+  simp only [Nat.beq_refl, Bool.and_self]
+
+/-- Non-vacuity witness exercising `copyTyAlignBound?_exact_of_validLayout`,
+`resolveCopyElemLayout_of_valid_ptrs`, and `copyZeroPtrAgree_ptr_root` on a
+populated `rustc-capture`-shaped `LayoutTable` (`entries = [(), u64, *mut u64]`,
+with `layoutIdx = 1` on `_1 : u64` and `layoutIdx = 2` on `_2 : *mut u64`). -/
+theorem copyZeroPtrAgree_populated_layout_example (off : Nat) :
+    let u64Lay : TypeLayout :=
+      { size := ⟨8⟩, align := ⟨8⟩, backendRepr := .memory, fields := .primitive,
+        variants := .single 0, isUninhabited := false, fieldLayouts := [] }
+    let ptrLay : TypeLayout :=
+      { size := ⟨8⟩, align := ⟨8⟩,
+        backendRepr := .scalar (.initialized (.pointer 0) ⟨0, 2 ^ 64 - 1⟩),
+        fields := .primitive, variants := .single 0, isUninhabited := false,
+        fieldLayouts := [1] }
+    let unitLay : TypeLayout :=
+      { size := ⟨0⟩, align := ⟨1⟩, backendRepr := .memory, fields := .arbitrary [] [],
+        variants := .single 0, isUninhabited := false, fieldLayouts := [] }
+    let layouts : LayoutTable :=
+      { pointerBits := 64, isLittleEndian := true, entries := [unitLay, u64Lay, ptrLay] }
+    let decls : List LocalDecl :=
+      [ { mutability := .mut, ty := { kind := .tuple [], layoutIdx := 0 }, debugName := none },
+        { mutability := .mut, ty := { kind := .uint .u64, layoutIdx := 1 }, debugName := none },
+        { mutability := .mut, ty := { kind := .rawPtr .mut (.uint .u64), layoutIdx := 2 },
+          debugName := none } ]
+    let e : AllocMapEntry :=
+      { tag := 1, localIdx := 1, allocId := ⟨1, by decide⟩, perm := .active }
+    let s : MachineState :=
+      { frame := { blockIdx := 0, stmtIdx := 0, locals := [.uninit, .init (.scalar ⟨42, 8⟩), .uninit] }
+        memory := { emptyMemory with borrows := [e.toBorrowEntry], nextTag := 2 } }
+    resolveCopyElemLayout decls layouts (.copy ⟨2, []⟩) (.copy ⟨2, []⟩) = .ok 8 8 ∧
+    CopyZeroPtrAgree s s.frame.locals decls layouts 8 (.ptr { allocId := 1, offsetBytes := off } 8) := by
+  intro u64Lay ptrLay unitLay layouts decls e s
+  have hres : resolveCopyElemLayout decls layouts (.copy ⟨2, []⟩) (.copy ⟨2, []⟩) = .ok 8 8 :=
+    resolveCopyElemLayout_of_valid_ptrs
+      (srcPtrL := ptrLay) (dstPtrL := ptrLay) (ptL := u64Lay) (ptIdx := 1)
+      rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl
+      (by dsimp +zetaDelta only; rfl) rfl
+  have hbound : copyTyAlignBound? decls layouts 32 { kind := .uint .u64, layoutIdx := 1 } =
+      some (.exact 8) :=
+    copyTyAlignBound?_exact_of_validLayout (l := u64Lay) rfl rfl rfl
+      (by dsimp +zetaDelta only; rfl)
+  exact ⟨hres, copyZeroPtrAgree_ptr_root rfl rfl rfl rfl rfl hbound (by decide) (by decide) (by decide)⟩
+
+/-- Per-pointer agreement on both `src` and `dst` yields the zero-count hypothesis
+`hzero_align` of `stepMirFn_copyNonOverlapping_stage1_eq_lm4_2`. -/
+theorem copyZeroAlign_of_agree
+    {s : MachineState} {locals : List LocalSlot} {decls : List LocalDecl}
+    {layouts : LayoutTable} {elemAlign : Nat} {srcVal dstVal : Value}
+    (hS : CopyZeroPtrAgree s locals decls layouts elemAlign srcVal)
+    (hD : CopyZeroPtrAgree s locals decls layouts elemAlign dstVal) :
+    (ptrValueAligned elemAlign srcVal = true ∧
+        ptrValueAligned elemAlign dstVal = true ∧
+        zeroByteCopyPrecheck s locals decls layouts elemAlign srcVal dstVal = .ok) ∨
+      ((ptrValueAligned elemAlign srcVal = false ∨
+        ptrValueAligned elemAlign dstVal = false) ∧
+        zeroByteCopyPrecheck s locals decls layouts elemAlign srcVal dstVal = .ub) := by
+  unfold zeroByteCopyPrecheck
+  rcases hS with ⟨haS, hcS⟩ | ⟨haS, hcS⟩ <;> rcases hD with ⟨haD, hcD⟩ | ⟨haD, hcD⟩ <;>
+    rw [hcS, hcD]
+  · exact Or.inl ⟨haS, haD, rfl⟩
+  · exact Or.inr ⟨Or.inr haD, rfl⟩
+  · exact Or.inr ⟨Or.inl haS, rfl⟩
+  · exact Or.inr ⟨Or.inl haS, rfl⟩
+
+/-- **Semantic discharge of the zero-count precheck (`LM-4.2`)**: under
+`StateRelLM3_1` on any 64-bit `LayoutTable` (`hptr8`) with no exposed provenance
+(`hexp`), every initialized raw-pointer operand value satisfies
+`CopyZeroPtrAgree` provided each provenance pointer it may hold targets a live
+root local whose alignment bound is a positive multiple of `elemAlign`
+(including both same-aligned and over-aligned locals, on empty or populated
+layout tables). Provenance-free integer addresses (aligned null, aligned
+dangling, or misaligned) need no extra hypothesis. -/
+theorem copyZeroPtrAgree_lm3_1
+    {body : CapturedMir} {s : MachineState} {m : AnnealStepState}
+    {allocMap : List AllocMapEntry}
+    (hstate : StateRelLM3_1 body s m allocMap)
+    {tf : Miri.Interpreter.Frame AnnealProv Miri.Interpreter.LocalLayout Unit}
+    (hframes : m.stack.frames = #[tf])
+    {idx : Local} {decl : LocalDecl} {mutability : Mutability} {pk : RigidTy}
+    {elemAlign : Nat} {v : Value}
+    (hdecl : get? body.localDecls idx = some decl)
+    (hty : decl.ty.kind = .rawPtr mutability pk)
+    (himm : IsImmediateFrameLocal tf idx)
+    (hval : get? s.frame.locals idx = some (.init v))
+    (hptr8 : layoutPointerBytes body.layouts = 8)
+    (hexp : s.memory.exposedAllocIds = [])
+    (hpos : 0 < elemAlign)
+    (hlive : ∀ p e tdecl, v = .ptr p 8 → e ∈ allocMap → e.tag = p.tag →
+      get? body.localDecls e.localIdx = some tdecl →
+      e.toBorrowEntry.allocDead = false ∧
+        ∃ bound, copyTyAlignBound? body.localDecls body.layouts 32 tdecl.ty = some bound ∧
+          0 < bound.val ∧ bound.val % elemAlign = 0) :
+    CopyZeroPtrAgree s s.frame.locals body.localDecls body.layouts elemAlign v := by
+  obtain ⟨_, _, _, _, _, _, _, _, _, _, halloc, _⟩ := id hstate
+  rcases annealEvalOperand_rawPtr_lm3_1 hstate hframes hdecl hty himm with
+    ⟨hd, _⟩ | ⟨_, hun, _⟩ | ⟨sc, _, _, hsc, hsz8, hrel, _⟩ | ⟨ptrVal, _, _, hptr, hptrRel, _⟩
+  · rw [hval] at hd; cases hd
+  · rw [hval] at hun; cases hun
+  · rw [hval] at hsc; injection hsc with h; injection h with h; subst h
+    exact copyZeroPtrAgree_scalar hexp hptr8 hsz8 (hsz8 ▸ hrel.canonical) hpos
+  · rw [hval] at hptr; injection hptr with h; injection h with h; subst h
+    rcases hptrRel with ⟨_, _, _, _, _, _, e, he, het, _⟩
+    obtain ⟨tdecl, htdecl, _⟩ := halloc.target_decl e he
+    obtain ⟨hdead, bound, hbound, hb_pos, hdvd⟩ := hlive ptrVal e tdecl rfl he het htdecl
+    have hlook : lookupBorrow s.memory.borrows ptrVal.tag = some e.toBorrowEntry := by
+      rw [← het]; exact (halloc.borrow_sync e he).2
+    exact copyZeroPtrAgree_ptr_root hptr8 hstate.callStack_nil hlook hdead htdecl
+      hbound hb_pos hdvd hpos
+
+/-- **`stepMirFn_copyNonOverlapping_stage1_eq_lm4_2_of_live_targets` (`LM-4.2`,
+Stage-1 bridge with semantic zero-count hypotheses, arbitrary `LayoutTable`)**:
+the conclusion of `stepMirFn_copyNonOverlapping_stage1_eq_lm4_2` with its
+Stage-1-internal zero-count hypothesis `hzero_align` replaced by semantic
+conditions over any 64-bit `LayoutTable`: no exposed provenance (`hexp`), and on
+`count = 0`, every provenance pointer operand targets a live (`allocDead = false`)
+root local whose alignment bound is a positive multiple of `elemAlign`
+(`hzero_live`, covering same-aligned and over-aligned backing locals as well as
+populated `LayoutTable`s). Provenance-free integer operands (aligned null,
+aligned `NonNull::dangling()`, or misaligned addresses) need no extra hypothesis.
+No non-null exclusion is needed. -/
+theorem stepMirFn_copyNonOverlapping_stage1_eq_lm4_2_of_live_targets
+    {body : CapturedMir} {s : MachineState} {m : AnnealStepState}
+    {allocMap : List AllocMapEntry}
+    (hstate : StateRelLM3_1 body s m allocMap)
+    (hphase : ∀ p, body.phase ≠ .other p)
+    {bb : BasicBlockData} {srcIdx dstIdx : Local} {countOp : MirAst.Operand} {span : String}
+    {srcDecl dstDecl : LocalDecl} {srcMut dstMut : Mutability} {pointeeTy countTy : Ty}
+    {ptId : Miri.MIR.TyId} {elemBytes elemAlign : Nat}
+    (hbb : get? body.basicBlocks s.frame.blockIdx = some bb)
+    (hstmt : get? bb.statements s.frame.stmtIdx =
+      some ⟨.intrinsic (.copyNonOverlapping (.copy ⟨srcIdx, []⟩) (.copy ⟨dstIdx, []⟩) countOp),
+        span⟩)
+    (hsrcDecl : get? body.localDecls srcIdx = some srcDecl)
+    (hsrcTy : srcDecl.ty.kind = .rawPtr srcMut pointeeTy.kind)
+    (hsrcImm : ∀ tf, m.stack.frames = #[tf] → IsImmediateFrameLocal tf srcIdx)
+    (hdstDecl : get? body.localDecls dstIdx = some dstDecl)
+    (hdstTy : dstDecl.ty.kind = .rawPtr dstMut pointeeTy.kind)
+    (hdstImm : ∀ tf, m.stack.frames = #[tf] → IsImmediateFrameLocal tf dstIdx)
+    (hcountInt : IsIntegralTy countTy .usize)
+    (hcountOp : ∀ tf, m.stack.frames = #[tf] → WellTypedScalarOperand body tf countOp countTy)
+    (hpt : CopyPointee body.layouts pointeeTy.kind ptId elemBytes elemAlign)
+    (helem_pos : 0 < elemBytes)
+    (hexp : s.memory.exposedAllocIds = [])
+    (hzero_live : ∀ p countSc e decl,
+      (get? s.frame.locals srcIdx = some (.init (.ptr p 8)) ∨
+        get? s.frame.locals dstIdx = some (.init (.ptr p 8))) →
+      WriteBytesScalarPreVal s.frame.locals countOp countSc →
+      countSc.bits = 0 →
+      e ∈ allocMap → e.tag = p.tag →
+      get? body.localDecls e.localIdx = some decl →
+      e.toBorrowEntry.allocDead = false ∧
+        ∃ bound, copyTyAlignBound? body.localDecls body.layouts 32 decl.ty = some bound ∧
+          0 < bound.val ∧ bound.val % elemAlign = 0)
+    (hptr_single : ∀ srcPtr dstPtr countSc e_s e_d decl_s decl_d,
+      get? s.frame.locals srcIdx = some (.init (.ptr srcPtr 8)) →
+      get? s.frame.locals dstIdx = some (.init (.ptr dstPtr 8)) →
+      WriteBytesScalarPreVal s.frame.locals countOp countSc →
+      0 < countSc.bits →
+      e_s ∈ allocMap → e_s.tag = srcPtr.tag →
+      e_d ∈ allocMap → e_d.tag = dstPtr.tag →
+      get? body.localDecls e_s.localIdx = some decl_s →
+      get? body.localDecls e_d.localIdx = some decl_d →
+      countSc.bits = 1 ∧
+        srcPtr.offsetBytes = 0 ∧
+        dstPtr.offsetBytes = 0 ∧
+        decl_s.ty.kind = pointeeTy.kind ∧
+        decl_d.ty.kind = pointeeTy.kind ∧
+        unionLocalByteSize? body.localDecls body.layouts e_s.localIdx = none ∧
+        unionLocalByteSize? body.localDecls body.layouts e_d.localIdx = none)
+    (hres : resolveCopyElemLayout body.localDecls body.layouts (.copy ⟨srcIdx, []⟩)
+      (.copy ⟨dstIdx, []⟩) = .ok elemBytes elemAlign := by rfl)
+    (hptr8 : layoutPointerBytes body.layouts = 8 := by rfl) :
+    stepMirFn body s = stepMirFnLM4_2 body s := by
+  have hpos : 0 < elemAlign := by
+    rcases hpt.align_pair.validCopyAlign with h | h | h | h | h <;> omega
+  obtain ⟨tf, hframes, _⟩ := id hstate
+  refine stepMirFn_copyNonOverlapping_stage1_eq_lm4_2 hstate hphase hbb hstmt
+    hsrcDecl hsrcTy hsrcImm hdstDecl hdstTy hdstImm hcountInt hcountOp hpt helem_pos
+    ?_ hptr_single hres hptr8
+  intro srcVal dstVal countSc hsrc hdst hcnt hc0
+  exact copyZeroAlign_of_agree
+    (copyZeroPtrAgree_lm3_1 hstate hframes hsrcDecl hsrcTy (hsrcImm tf hframes) hsrc hptr8 hexp
+      hpos (fun p e tdecl hv he het htd => by
+        subst hv; exact hzero_live p countSc e tdecl (Or.inl hsrc) hcnt hc0 he het htd))
+    (copyZeroPtrAgree_lm3_1 hstate hframes hdstDecl hdstTy (hdstImm tf hframes) hdst hptr8 hexp
+      hpos (fun p e tdecl hv he het htd => by
+        subst hv; exact hzero_live p countSc e tdecl (Or.inr hdst) hcnt hc0 he het htd))
+
+/-- **`stepMirFn_copyNonOverlapping_stage1_eq_lm4_2_of_live_targets_emptyLayout`**:
+empty-`LayoutTable` specialization of
+`stepMirFn_copyNonOverlapping_stage1_eq_lm4_2_of_live_targets` that derives
+`resolveCopyElemLayout = .ok elemBytes elemAlign`, `layoutPointerBytes = 8`, and
+`hzero_align` entirely from `hlay`, `hexp`, `hsa`, and `hzero_live` (zero
+TCB-internal hypotheses). -/
+theorem stepMirFn_copyNonOverlapping_stage1_eq_lm4_2_of_live_targets_emptyLayout
+    {body : CapturedMir} {s : MachineState} {m : AnnealStepState}
+    {allocMap : List AllocMapEntry}
+    (hstate : StateRelLM3_1 body s m allocMap)
+    (hphase : ∀ p, body.phase ≠ .other p)
+    {bb : BasicBlockData} {srcIdx dstIdx : Local} {countOp : MirAst.Operand} {span : String}
+    {srcDecl dstDecl : LocalDecl} {srcMut dstMut : Mutability} {pointeeTy countTy : Ty}
+    {ptId : Miri.MIR.TyId} {elemBytes elemAlign : Nat}
+    (hbb : get? body.basicBlocks s.frame.blockIdx = some bb)
+    (hstmt : get? bb.statements s.frame.stmtIdx =
+      some ⟨.intrinsic (.copyNonOverlapping (.copy ⟨srcIdx, []⟩) (.copy ⟨dstIdx, []⟩) countOp),
+        span⟩)
+    (hsrcDecl : get? body.localDecls srcIdx = some srcDecl)
+    (hsrcTy : srcDecl.ty.kind = .rawPtr srcMut pointeeTy.kind)
+    (hsrcImm : ∀ tf, m.stack.frames = #[tf] → IsImmediateFrameLocal tf srcIdx)
+    (hdstDecl : get? body.localDecls dstIdx = some dstDecl)
+    (hdstTy : dstDecl.ty.kind = .rawPtr dstMut pointeeTy.kind)
+    (hdstImm : ∀ tf, m.stack.frames = #[tf] → IsImmediateFrameLocal tf dstIdx)
+    (hcountInt : IsIntegralTy countTy .usize)
+    (hcountOp : ∀ tf, m.stack.frames = #[tf] → WellTypedScalarOperand body tf countOp countTy)
+    (hpt : CopyPointee body.layouts pointeeTy.kind ptId elemBytes elemAlign)
+    (helem_pos : 0 < elemBytes)
+    (hlay : body.layouts = emptyLayoutTable)
+    (hexp : s.memory.exposedAllocIds = [])
+    (hsa : copyTySizeAndAlign? body.localDecls emptyLayoutTable 32 pointeeTy.kind =
+      some (elemBytes, elemAlign))
+    (hzero_live : ∀ p countSc e decl,
+      (get? s.frame.locals srcIdx = some (.init (.ptr p 8)) ∨
+        get? s.frame.locals dstIdx = some (.init (.ptr p 8))) →
+      WriteBytesScalarPreVal s.frame.locals countOp countSc →
+      countSc.bits = 0 →
+      e ∈ allocMap → e.tag = p.tag →
+      get? body.localDecls e.localIdx = some decl →
+      e.toBorrowEntry.allocDead = false ∧ decl.ty.kind = pointeeTy.kind)
+    (hptr_single : ∀ srcPtr dstPtr countSc e_s e_d decl_s decl_d,
+      get? s.frame.locals srcIdx = some (.init (.ptr srcPtr 8)) →
+      get? s.frame.locals dstIdx = some (.init (.ptr dstPtr 8)) →
+      WriteBytesScalarPreVal s.frame.locals countOp countSc →
+      0 < countSc.bits →
+      e_s ∈ allocMap → e_s.tag = srcPtr.tag →
+      e_d ∈ allocMap → e_d.tag = dstPtr.tag →
+      get? body.localDecls e_s.localIdx = some decl_s →
+      get? body.localDecls e_d.localIdx = some decl_d →
+      countSc.bits = 1 ∧
+        srcPtr.offsetBytes = 0 ∧
+        dstPtr.offsetBytes = 0 ∧
+        decl_s.ty.kind = pointeeTy.kind ∧
+        decl_d.ty.kind = pointeeTy.kind ∧
+        unionLocalByteSize? body.localDecls body.layouts e_s.localIdx = none ∧
+        unionLocalByteSize? body.localDecls body.layouts e_d.localIdx = none) :
+    stepMirFn body s = stepMirFnLM4_2 body s := by
+  have hpos : 0 < elemAlign := by
+    rcases hpt.align_pair.validCopyAlign with h | h | h | h | h <;> omega
+  have hpow2 : Align.isPowerOfTwoBytes { bytes := elemAlign } = true :=
+    alignIsPowerOfTwoBytes_of_validCopyAlign hpt.align_pair
+  have hres : resolveCopyElemLayout body.localDecls body.layouts (.copy ⟨srcIdx, []⟩)
+      (.copy ⟨dstIdx, []⟩) = .ok elemBytes elemAlign := by
+    rw [hlay]
+    exact resolveCopyElemLayout_of_unresolved_ptrs hsrcDecl hsrcTy
+      (isUnresolvedLayoutIdx_emptyLayoutTable _) hdstDecl hdstTy
+      (isUnresolvedLayoutIdx_emptyLayoutTable _) hsa hpow2
+  refine stepMirFn_copyNonOverlapping_stage1_eq_lm4_2_of_live_targets hstate hphase hbb hstmt
+    hsrcDecl hsrcTy hsrcImm hdstDecl hdstTy hdstImm hcountInt hcountOp hpt helem_pos
+    hexp ?_ hptr_single hres (by rw [hlay])
+  intro p countSc e decl hloc hcnt hc0 he het hdecl
+  obtain ⟨hdead, hk⟩ := hzero_live p countSc e decl hloc hcnt hc0 he het hdecl
+  refine ⟨hdead, .exact elemAlign, ?_, hpos, Nat.mod_self elemAlign⟩
+  rw [hlay]
+  exact copyTyAlignBound?_exact_of_sizeAndAlign (isUnresolvedLayoutIdx_emptyLayoutTable _)
+    (hk ▸ hsa)
 
 /-- **`step_intrinsic_copyNonOverlapping_stage1_simulation_explicit` (`LM-4.2`,
 Stage-1 `Trusted`)**: one real Stage-1 `stepMirFn` step of
 `StatementKind.intrinsic (.copyNonOverlapping (.copy ⟨srcIdx, []⟩) (.copy ⟨dstIdx, []⟩) countOp)`
 in lockstep (`StepRelLM3_1`) with `lean-miri`'s `Miri.Interpreter.Step.step` under
 `copyNextAllocMap`, transferred from `step_intrinsic_copyNonOverlapping_simulation_explicit`
-via `stepMirFn_copyNonOverlapping_stage1_eq_lm4_2`. -/
+via `stepMirFn_copyNonOverlapping_stage1_eq_lm4_2`, under the same Stage-1-specific
+hypotheses: `hres` (Stage-1 `resolveCopyElemLayout` yields the pointee's
+`(elemBytes, elemAlign)`), `hptr8` (64-bit layout table), and the
+`zeroByteCopyPrecheck` agreement (`= .ok` on aligned or `= .ub` on misaligned)
+in `hzero_align` on `count = 0`. -/
 theorem step_intrinsic_copyNonOverlapping_stage1_simulation_explicit
     {body : CapturedMir} {s : MachineState} {m : AnnealStepState}
     {allocMap : List AllocMapEntry}
@@ -7594,8 +8861,14 @@ theorem step_intrinsic_copyNonOverlapping_stage1_simulation_explicit
       get? s.frame.locals dstIdx = some (.init dstVal) →
       WriteBytesScalarPreVal s.frame.locals countOp countSc →
       countSc.bits = 0 →
-      ptrValueAligned elemAlign srcVal = true ∧
-        ptrValueAligned elemAlign dstVal = true)
+      (ptrValueAligned elemAlign srcVal = true ∧
+        ptrValueAligned elemAlign dstVal = true ∧
+        zeroByteCopyPrecheck s s.frame.locals body.localDecls body.layouts elemAlign
+          srcVal dstVal = .ok) ∨
+      ((ptrValueAligned elemAlign srcVal = false ∨
+        ptrValueAligned elemAlign dstVal = false) ∧
+        zeroByteCopyPrecheck s s.frame.locals body.localDecls body.layouts elemAlign
+          srcVal dstVal = .ub))
     (htgt_same : ∀ srcPtr dstPtr e_s e_d decl_s decl_d,
       get? s.frame.locals srcIdx = some (.init (.ptr srcPtr 8)) →
       get? s.frame.locals dstIdx = some (.init (.ptr dstPtr 8)) →
@@ -7626,7 +8899,10 @@ theorem step_intrinsic_copyNonOverlapping_stage1_simulation_explicit
       get? s.frame.locals e_d.localIdx ≠ some .dead →
       e_s.perm ≠ .disabled ∧
         (e_d.perm = .active ∨ e_d.perm = .reserved) ∧
-        get? s.frame.locals e_s.localIdx ≠ some .uninit) :
+        get? s.frame.locals e_s.localIdx ≠ some .uninit)
+    (hres : resolveCopyElemLayout body.localDecls body.layouts (.copy ⟨srcIdx, []⟩)
+      (.copy ⟨dstIdx, []⟩) = .ok elemBytes elemAlign := by rfl)
+    (hptr8 : layoutPointerBytes body.layouts = 8 := by rfl) :
     StepRelLM3_1 body m
       (copyNextAllocMap s.frame.locals allocMap dstIdx countOp elemBytes)
       (stepMirFn body s)
@@ -7639,7 +8915,7 @@ theorem step_intrinsic_copyNonOverlapping_stage1_simulation_explicit
       obtain ⟨hk_s, hk_d, hun_s, hun_d⟩ :=
         htgt_same srcPtr dstPtr e_s e_d decl_s decl_d hsrc hdst he_s het_s he_d het_d
           hdecl_s hdecl_d
-      exact ⟨hcnt1, hoff0_s, hoff0_d, hk_s, hk_d, hun_s, hun_d⟩)]
+      exact ⟨hcnt1, hoff0_s, hoff0_d, hk_s, hk_d, hun_s, hun_d⟩) hres hptr8]
   refine step_intrinsic_copyNonOverlapping_simulation_explicit hstate hphase hbb hstmt
     hsrcDecl hsrcTy hsrcImm hdstDecl hdstTy hdstImm hcountInt hcountOp hpt ?_ ?_
   · intro srcPtr dstPtr e_s e_d decl_s decl_d hsrc hdst he_s het_s he_d het_d hdecl_s hdecl_d _
@@ -7668,7 +8944,8 @@ theorem step_intrinsic_copyNonOverlapping_stage1_simulation_explicit
 
 /-- **`step_intrinsic_copyNonOverlapping_stage1_simulation` (`LM-4.2`,
 Stage-1 `Trusted`)**: existential `allocMap'` packaging of
-`step_intrinsic_copyNonOverlapping_stage1_simulation_explicit`. -/
+`step_intrinsic_copyNonOverlapping_stage1_simulation_explicit` (same `hres`,
+`hptr8`, and `hzero_align` zero-byte precheck hypotheses). -/
 theorem step_intrinsic_copyNonOverlapping_stage1_simulation
     {body : CapturedMir} {s : MachineState} {m : AnnealStepState}
     {allocMap : List AllocMapEntry}
@@ -7696,8 +8973,14 @@ theorem step_intrinsic_copyNonOverlapping_stage1_simulation
       get? s.frame.locals dstIdx = some (.init dstVal) →
       WriteBytesScalarPreVal s.frame.locals countOp countSc →
       countSc.bits = 0 →
-      ptrValueAligned elemAlign srcVal = true ∧
-        ptrValueAligned elemAlign dstVal = true)
+      (ptrValueAligned elemAlign srcVal = true ∧
+        ptrValueAligned elemAlign dstVal = true ∧
+        zeroByteCopyPrecheck s s.frame.locals body.localDecls body.layouts elemAlign
+          srcVal dstVal = .ok) ∨
+      ((ptrValueAligned elemAlign srcVal = false ∨
+        ptrValueAligned elemAlign dstVal = false) ∧
+        zeroByteCopyPrecheck s s.frame.locals body.localDecls body.layouts elemAlign
+          srcVal dstVal = .ub))
     (htgt_same : ∀ srcPtr dstPtr e_s e_d decl_s decl_d,
       get? s.frame.locals srcIdx = some (.init (.ptr srcPtr 8)) →
       get? s.frame.locals dstIdx = some (.init (.ptr dstPtr 8)) →
@@ -7728,7 +9011,10 @@ theorem step_intrinsic_copyNonOverlapping_stage1_simulation
       get? s.frame.locals e_d.localIdx ≠ some .dead →
       e_s.perm ≠ .disabled ∧
         (e_d.perm = .active ∨ e_d.perm = .reserved) ∧
-        get? s.frame.locals e_s.localIdx ≠ some .uninit) :
+        get? s.frame.locals e_s.localIdx ≠ some .uninit)
+    (hres : resolveCopyElemLayout body.localDecls body.layouts (.copy ⟨srcIdx, []⟩)
+      (.copy ⟨dstIdx, []⟩) = .ok elemBytes elemAlign := by rfl)
+    (hptr8 : layoutPointerBytes body.layouts = 8 := by rfl) :
     ∃ allocMap',
       StepRelLM3_1 body m allocMap'
         (stepMirFn body s)
@@ -7736,13 +9022,14 @@ theorem step_intrinsic_copyNonOverlapping_stage1_simulation
   ⟨copyNextAllocMap s.frame.locals allocMap dstIdx countOp elemBytes,
     step_intrinsic_copyNonOverlapping_stage1_simulation_explicit hstate hphase hbb hstmt
       hsrcDecl hsrcTy hsrcImm hdstDecl hdstTy hdstImm hcountInt hcountOp hpt
-      helem_pos hzero_align htgt_same hptr_single hlive_ok⟩
+      helem_pos hzero_align htgt_same hptr_single hlive_ok hres hptr8⟩
 
 /-- **`step_intrinsic_copyNonOverlapping_stage1_simulation_same_allocMap` (`LM-4.2`,
 Stage-1 `Trusted`)**: specialization of
 `step_intrinsic_copyNonOverlapping_stage1_simulation_explicit` preserving `allocMap`
 when `dst` uses an `.active` borrow with any foreign borrows on `e_d.localIdx`
-already `.disabled` (or on zero-count / UB steps). -/
+already `.disabled` (or on zero-count / UB steps), with the same `hres`, `hptr8`,
+and `hzero_align` zero-byte precheck hypotheses. -/
 theorem step_intrinsic_copyNonOverlapping_stage1_simulation_same_allocMap
     {body : CapturedMir} {s : MachineState} {m : AnnealStepState}
     {allocMap : List AllocMapEntry}
@@ -7770,8 +9057,14 @@ theorem step_intrinsic_copyNonOverlapping_stage1_simulation_same_allocMap
       get? s.frame.locals dstIdx = some (.init dstVal) →
       WriteBytesScalarPreVal s.frame.locals countOp countSc →
       countSc.bits = 0 →
-      ptrValueAligned elemAlign srcVal = true ∧
-        ptrValueAligned elemAlign dstVal = true)
+      (ptrValueAligned elemAlign srcVal = true ∧
+        ptrValueAligned elemAlign dstVal = true ∧
+        zeroByteCopyPrecheck s s.frame.locals body.localDecls body.layouts elemAlign
+          srcVal dstVal = .ok) ∨
+      ((ptrValueAligned elemAlign srcVal = false ∨
+        ptrValueAligned elemAlign dstVal = false) ∧
+        zeroByteCopyPrecheck s s.frame.locals body.localDecls body.layouts elemAlign
+          srcVal dstVal = .ub))
     (htgt_same : ∀ srcPtr dstPtr e_s e_d decl_s decl_d,
       get? s.frame.locals srcIdx = some (.init (.ptr srcPtr 8)) →
       get? s.frame.locals dstIdx = some (.init (.ptr dstPtr 8)) →
@@ -7809,15 +9102,201 @@ theorem step_intrinsic_copyNonOverlapping_stage1_simulation_same_allocMap
       0 < countSc.bits * elemBytes →
       e_d ∈ allocMap → e_d.tag = dstPtr.tag →
       ∀ x ∈ allocMap, x.localIdx = e_d.localIdx →
-        (x.tag = dstPtr.tag ∧ x.perm = .active) ∨ (x.tag ≠ dstPtr.tag ∧ x.perm = .disabled)) :
+        (x.tag = dstPtr.tag ∧ x.perm = .active) ∨ (x.tag ≠ dstPtr.tag ∧ x.perm = .disabled))
+    (hres : resolveCopyElemLayout body.localDecls body.layouts (.copy ⟨srcIdx, []⟩)
+      (.copy ⟨dstIdx, []⟩) = .ok elemBytes elemAlign := by rfl)
+    (hptr8 : layoutPointerBytes body.layouts = 8 := by rfl) :
     StepRelLM3_1 body m allocMap
       (stepMirFn body s)
       (Miri.Interpreter.Step.step (annealStepHooks body.localDecls body.layouts) () m) := by
   exact stepRelLM3_1_of_copyNextAllocMap_active
     (step_intrinsic_copyNonOverlapping_stage1_simulation_explicit hstate hphase hbb hstmt
       hsrcDecl hsrcTy hsrcImm hdstDecl hdstTy hdstImm hcountInt hcountOp hpt
-      helem_pos hzero_align htgt_same hptr_single hlive_ok)
+      helem_pos hzero_align htgt_same hptr_single hlive_ok hres hptr8)
     hact
+
+/-- **`step_intrinsic_copyNonOverlapping_stage1_simulation_explicit_of_live_targets`
+(`LM-4.2`, Stage-1 `Trusted`)**: semantic zero-count lockstep simulation over any
+64-bit `LayoutTable`, replacing `hzero_align` by `hexp` and `hzero_live` (live
+root target whose alignment bound is a positive multiple of `elemAlign`). -/
+theorem step_intrinsic_copyNonOverlapping_stage1_simulation_explicit_of_live_targets
+    {body : CapturedMir} {s : MachineState} {m : AnnealStepState}
+    {allocMap : List AllocMapEntry}
+    (hstate : StateRelLM3_1 body s m allocMap)
+    (hphase : ∀ p, body.phase ≠ .other p)
+    {bb : BasicBlockData} {srcIdx dstIdx : Local} {countOp : MirAst.Operand} {span : String}
+    {srcDecl dstDecl : LocalDecl} {srcMut dstMut : Mutability} {pointeeTy countTy : Ty}
+    {ptId : Miri.MIR.TyId} {elemBytes elemAlign : Nat}
+    (hbb : get? body.basicBlocks s.frame.blockIdx = some bb)
+    (hstmt : get? bb.statements s.frame.stmtIdx =
+      some ⟨.intrinsic (.copyNonOverlapping (.copy ⟨srcIdx, []⟩) (.copy ⟨dstIdx, []⟩) countOp),
+        span⟩)
+    (hsrcDecl : get? body.localDecls srcIdx = some srcDecl)
+    (hsrcTy : srcDecl.ty.kind = .rawPtr srcMut pointeeTy.kind)
+    (hsrcImm : ∀ tf, m.stack.frames = #[tf] → IsImmediateFrameLocal tf srcIdx)
+    (hdstDecl : get? body.localDecls dstIdx = some dstDecl)
+    (hdstTy : dstDecl.ty.kind = .rawPtr dstMut pointeeTy.kind)
+    (hdstImm : ∀ tf, m.stack.frames = #[tf] → IsImmediateFrameLocal tf dstIdx)
+    (hcountInt : IsIntegralTy countTy .usize)
+    (hcountOp : ∀ tf, m.stack.frames = #[tf] → WellTypedScalarOperand body tf countOp countTy)
+    (hpt : CopyPointee body.layouts pointeeTy.kind ptId elemBytes elemAlign)
+    (helem_pos : 0 < elemBytes)
+    (hexp : s.memory.exposedAllocIds = [])
+    (hzero_live : ∀ p countSc e decl,
+      (get? s.frame.locals srcIdx = some (.init (.ptr p 8)) ∨
+        get? s.frame.locals dstIdx = some (.init (.ptr p 8))) →
+      WriteBytesScalarPreVal s.frame.locals countOp countSc →
+      countSc.bits = 0 →
+      e ∈ allocMap → e.tag = p.tag →
+      get? body.localDecls e.localIdx = some decl →
+      e.toBorrowEntry.allocDead = false ∧
+        ∃ bound, copyTyAlignBound? body.localDecls body.layouts 32 decl.ty = some bound ∧
+          0 < bound.val ∧ bound.val % elemAlign = 0)
+    (htgt_same : ∀ srcPtr dstPtr e_s e_d decl_s decl_d,
+      get? s.frame.locals srcIdx = some (.init (.ptr srcPtr 8)) →
+      get? s.frame.locals dstIdx = some (.init (.ptr dstPtr 8)) →
+      e_s ∈ allocMap → e_s.tag = srcPtr.tag →
+      e_d ∈ allocMap → e_d.tag = dstPtr.tag →
+      get? body.localDecls e_s.localIdx = some decl_s →
+      get? body.localDecls e_d.localIdx = some decl_d →
+      decl_s.ty.kind = pointeeTy.kind ∧
+        decl_d.ty.kind = pointeeTy.kind ∧
+        unionLocalByteSize? body.localDecls body.layouts e_s.localIdx = none ∧
+        unionLocalByteSize? body.localDecls body.layouts e_d.localIdx = none)
+    (hptr_single : ∀ srcPtr dstPtr countSc,
+      get? s.frame.locals srcIdx = some (.init (.ptr srcPtr 8)) →
+      get? s.frame.locals dstIdx = some (.init (.ptr dstPtr 8)) →
+      WriteBytesScalarPreVal s.frame.locals countOp countSc →
+      0 < countSc.bits →
+      countSc.bits = 1 ∧
+        srcPtr.offsetBytes = 0 ∧
+        dstPtr.offsetBytes = 0)
+    (hlive_ok : ∀ srcPtr dstPtr countSc e_s e_d,
+      get? s.frame.locals srcIdx = some (.init (.ptr srcPtr 8)) →
+      get? s.frame.locals dstIdx = some (.init (.ptr dstPtr 8)) →
+      WriteBytesScalarPreVal s.frame.locals countOp countSc →
+      0 < countSc.bits →
+      e_s ∈ allocMap → e_s.tag = srcPtr.tag →
+      e_d ∈ allocMap → e_d.tag = dstPtr.tag →
+      get? s.frame.locals e_s.localIdx ≠ some .dead →
+      get? s.frame.locals e_d.localIdx ≠ some .dead →
+      e_s.perm ≠ .disabled ∧
+        (e_d.perm = .active ∨ e_d.perm = .reserved) ∧
+        get? s.frame.locals e_s.localIdx ≠ some .uninit)
+    (hres : resolveCopyElemLayout body.localDecls body.layouts (.copy ⟨srcIdx, []⟩)
+      (.copy ⟨dstIdx, []⟩) = .ok elemBytes elemAlign := by rfl)
+    (hptr8 : layoutPointerBytes body.layouts = 8 := by rfl) :
+    StepRelLM3_1 body m
+      (copyNextAllocMap s.frame.locals allocMap dstIdx countOp elemBytes)
+      (stepMirFn body s)
+      (Miri.Interpreter.Step.step (annealStepHooks body.localDecls body.layouts) () m) := by
+  have hpos : 0 < elemAlign := by
+    rcases hpt.align_pair.validCopyAlign with h | h | h | h | h <;> omega
+  obtain ⟨tf, hframes, _⟩ := id hstate
+  refine step_intrinsic_copyNonOverlapping_stage1_simulation_explicit hstate hphase hbb hstmt
+    hsrcDecl hsrcTy hsrcImm hdstDecl hdstTy hdstImm hcountInt hcountOp hpt helem_pos
+    ?_ htgt_same hptr_single hlive_ok hres hptr8
+  intro srcVal dstVal countSc hsrc hdst hcnt hc0
+  exact copyZeroAlign_of_agree
+    (copyZeroPtrAgree_lm3_1 hstate hframes hsrcDecl hsrcTy (hsrcImm tf hframes) hsrc hptr8 hexp
+      hpos (fun p e tdecl hv he het htd => by
+        subst hv; exact hzero_live p countSc e tdecl (Or.inl hsrc) hcnt hc0 he het htd))
+    (copyZeroPtrAgree_lm3_1 hstate hframes hdstDecl hdstTy (hdstImm tf hframes) hdst hptr8 hexp
+      hpos (fun p e tdecl hv he het htd => by
+        subst hv; exact hzero_live p countSc e tdecl (Or.inr hdst) hcnt hc0 he het htd))
+
+/-- **`step_intrinsic_copyNonOverlapping_stage1_simulation_explicit_of_live_targets_emptyLayout`**:
+empty-`LayoutTable` specialization of
+`step_intrinsic_copyNonOverlapping_stage1_simulation_explicit_of_live_targets`
+discharging `hzero_align`, `hres`, and `hptr8` completely semantically. -/
+theorem step_intrinsic_copyNonOverlapping_stage1_simulation_explicit_of_live_targets_emptyLayout
+    {body : CapturedMir} {s : MachineState} {m : AnnealStepState}
+    {allocMap : List AllocMapEntry}
+    (hstate : StateRelLM3_1 body s m allocMap)
+    (hphase : ∀ p, body.phase ≠ .other p)
+    {bb : BasicBlockData} {srcIdx dstIdx : Local} {countOp : MirAst.Operand} {span : String}
+    {srcDecl dstDecl : LocalDecl} {srcMut dstMut : Mutability} {pointeeTy countTy : Ty}
+    {ptId : Miri.MIR.TyId} {elemBytes elemAlign : Nat}
+    (hbb : get? body.basicBlocks s.frame.blockIdx = some bb)
+    (hstmt : get? bb.statements s.frame.stmtIdx =
+      some ⟨.intrinsic (.copyNonOverlapping (.copy ⟨srcIdx, []⟩) (.copy ⟨dstIdx, []⟩) countOp),
+        span⟩)
+    (hsrcDecl : get? body.localDecls srcIdx = some srcDecl)
+    (hsrcTy : srcDecl.ty.kind = .rawPtr srcMut pointeeTy.kind)
+    (hsrcImm : ∀ tf, m.stack.frames = #[tf] → IsImmediateFrameLocal tf srcIdx)
+    (hdstDecl : get? body.localDecls dstIdx = some dstDecl)
+    (hdstTy : dstDecl.ty.kind = .rawPtr dstMut pointeeTy.kind)
+    (hdstImm : ∀ tf, m.stack.frames = #[tf] → IsImmediateFrameLocal tf dstIdx)
+    (hcountInt : IsIntegralTy countTy .usize)
+    (hcountOp : ∀ tf, m.stack.frames = #[tf] → WellTypedScalarOperand body tf countOp countTy)
+    (hpt : CopyPointee body.layouts pointeeTy.kind ptId elemBytes elemAlign)
+    (helem_pos : 0 < elemBytes)
+    (hlay : body.layouts = emptyLayoutTable)
+    (hexp : s.memory.exposedAllocIds = [])
+    (hsa : copyTySizeAndAlign? body.localDecls emptyLayoutTable 32 pointeeTy.kind =
+      some (elemBytes, elemAlign))
+    (hzero_live : ∀ p countSc e decl,
+      (get? s.frame.locals srcIdx = some (.init (.ptr p 8)) ∨
+        get? s.frame.locals dstIdx = some (.init (.ptr p 8))) →
+      WriteBytesScalarPreVal s.frame.locals countOp countSc →
+      countSc.bits = 0 →
+      e ∈ allocMap → e.tag = p.tag →
+      get? body.localDecls e.localIdx = some decl →
+      e.toBorrowEntry.allocDead = false ∧ decl.ty.kind = pointeeTy.kind)
+    (htgt_same : ∀ srcPtr dstPtr e_s e_d decl_s decl_d,
+      get? s.frame.locals srcIdx = some (.init (.ptr srcPtr 8)) →
+      get? s.frame.locals dstIdx = some (.init (.ptr dstPtr 8)) →
+      e_s ∈ allocMap → e_s.tag = srcPtr.tag →
+      e_d ∈ allocMap → e_d.tag = dstPtr.tag →
+      get? body.localDecls e_s.localIdx = some decl_s →
+      get? body.localDecls e_d.localIdx = some decl_d →
+      decl_s.ty.kind = pointeeTy.kind ∧
+        decl_d.ty.kind = pointeeTy.kind ∧
+        unionLocalByteSize? body.localDecls body.layouts e_s.localIdx = none ∧
+        unionLocalByteSize? body.localDecls body.layouts e_d.localIdx = none)
+    (hptr_single : ∀ srcPtr dstPtr countSc,
+      get? s.frame.locals srcIdx = some (.init (.ptr srcPtr 8)) →
+      get? s.frame.locals dstIdx = some (.init (.ptr dstPtr 8)) →
+      WriteBytesScalarPreVal s.frame.locals countOp countSc →
+      0 < countSc.bits →
+      countSc.bits = 1 ∧
+        srcPtr.offsetBytes = 0 ∧
+        dstPtr.offsetBytes = 0)
+    (hlive_ok : ∀ srcPtr dstPtr countSc e_s e_d,
+      get? s.frame.locals srcIdx = some (.init (.ptr srcPtr 8)) →
+      get? s.frame.locals dstIdx = some (.init (.ptr dstPtr 8)) →
+      WriteBytesScalarPreVal s.frame.locals countOp countSc →
+      0 < countSc.bits →
+      e_s ∈ allocMap → e_s.tag = srcPtr.tag →
+      e_d ∈ allocMap → e_d.tag = dstPtr.tag →
+      get? s.frame.locals e_s.localIdx ≠ some .dead →
+      get? s.frame.locals e_d.localIdx ≠ some .dead →
+      e_s.perm ≠ .disabled ∧
+        (e_d.perm = .active ∨ e_d.perm = .reserved) ∧
+        get? s.frame.locals e_s.localIdx ≠ some .uninit) :
+    StepRelLM3_1 body m
+      (copyNextAllocMap s.frame.locals allocMap dstIdx countOp elemBytes)
+      (stepMirFn body s)
+      (Miri.Interpreter.Step.step (annealStepHooks body.localDecls body.layouts) () m) := by
+  have hpos : 0 < elemAlign := by
+    rcases hpt.align_pair.validCopyAlign with h | h | h | h | h <;> omega
+  have hpow2 : Align.isPowerOfTwoBytes { bytes := elemAlign } = true :=
+    alignIsPowerOfTwoBytes_of_validCopyAlign hpt.align_pair
+  have hres : resolveCopyElemLayout body.localDecls body.layouts (.copy ⟨srcIdx, []⟩)
+      (.copy ⟨dstIdx, []⟩) = .ok elemBytes elemAlign := by
+    rw [hlay]
+    exact resolveCopyElemLayout_of_unresolved_ptrs hsrcDecl hsrcTy
+      (isUnresolvedLayoutIdx_emptyLayoutTable _) hdstDecl hdstTy
+      (isUnresolvedLayoutIdx_emptyLayoutTable _) hsa hpow2
+  refine step_intrinsic_copyNonOverlapping_stage1_simulation_explicit_of_live_targets
+    hstate hphase hbb hstmt hsrcDecl hsrcTy hsrcImm hdstDecl hdstTy hdstImm
+    hcountInt hcountOp hpt helem_pos hexp ?_ htgt_same hptr_single hlive_ok hres (by rw [hlay])
+  intro p countSc e decl hloc hcnt hc0 he het hdecl
+  obtain ⟨hdead, hk⟩ := hzero_live p countSc e decl hloc hcnt hc0 he het hdecl
+  refine ⟨hdead, .exact elemAlign, ?_, hpos, Nat.mod_self elemAlign⟩
+  rw [hlay]
+  exact copyTyAlignBound?_exact_of_sizeAndAlign (isUnresolvedLayoutIdx_emptyLayoutTable _)
+    (hk ▸ hsa)
 
 /-- **Stage-1 uninitialized-source divergence (`LM-4.2`, Stage-1 `Trusted`)**:
 copying `count = 1` element from an uninitialized (`.uninit`) live non-union
@@ -7826,7 +9305,10 @@ local:
 * Stage-1 `stepMirFn` (`evalCopySingleDirect`) rejects reading `.uninit` for a
   non-union local (`stepMirFn body s = MirStepNode.fail .ub`);
 * `lean-miri`'s untyped `Allocation.copyRepeatedly` copies uninitialized bytes
-  (`initialized.noBytesInit`) and returns `.ok true`. -/
+  (`initialized.noBytesInit`) and returns `.ok true`.
+Stage-1-specific hypotheses: `hres` (Stage-1 `resolveCopyElemLayout` yields
+`(elemBytes, elemAlign)`) and `hptr8` (64-bit layout table), both discharged by
+`rfl` on concrete bodies. -/
 theorem step_intrinsic_copyNonOverlapping_stage1_uninit_src_divergence
     {body : CapturedMir} {s : MachineState} {m : AnnealStepState}
     {allocMap : List AllocMapEntry}
@@ -7865,12 +9347,25 @@ theorem step_intrinsic_copyNonOverlapping_stage1_uninit_src_divergence
     (hunion_s : unionLocalByteSize? body.localDecls body.layouts e_s.localIdx = none)
     (hunion_d : unionLocalByteSize? body.localDecls body.layouts e_d.localIdx = none)
     (huninit_s : get? s.frame.locals e_s.localIdx = some .uninit)
-    (hdst_live : get? s.frame.locals e_d.localIdx ≠ some .dead) :
+    (hdst_live : get? s.frame.locals e_d.localIdx ≠ some .dead)
+    (hres : resolveCopyElemLayout body.localDecls body.layouts (.copy ⟨srcIdx, []⟩)
+      (.copy ⟨dstIdx, []⟩) = .ok elemBytes elemAlign := by rfl)
+    (hptr8 : layoutPointerBytes body.layouts = 8 := by rfl) :
     stepMirFn body s = MirStepNode.fail .ub ∧
     ∃ m',
       Miri.Interpreter.Step.step (annealStepHooks body.localDecls body.layouts) () m =
         (m', .ok true) := by
-  obtain ⟨_, _, _, _, _, hcal, _, _, _, _, halloc, _⟩ := id hstate
+  obtain ⟨tf, hframes, _, _, _, hcal, _, _, _, _, halloc, _⟩ := id hstate
+  have hwf : countScalarWellFormed (layoutPointerBytes body.layouts) countSc = true :=
+    hptr8 ▸ copyCount_wellFormed_lm3_1 hstate hframes hcountInt (hcountOp tf hframes) hcnt_pre
+  obtain ⟨decl_s₀, hdecl_s₀, hprim_s₀⟩ := halloc.target_decl e_s he_s
+  obtain ⟨_, _, hvalid_sz₀⟩ :=
+    primScalar_size_of_writeBytesPointee hprim_s₀ ((hsrc_tgt decl_s₀ hdecl_s₀).symm ▸ hpt.wb)
+  have heb_pos : 0 < elemBytes := by
+    rcases hvalid_sz₀ with h | h | h | h | h <;> omega
+  have heb_le : elemBytes ≤ MirSemantics.isizeMaxBytes 8 := by
+    have : MirSemantics.isizeMaxBytes 8 = 9223372036854775807 := rfl
+    rcases hvalid_sz₀ with h | h | h | h | h <;> omega
   have hstep : stepMirFn body s =
       evalCopyNonOverlapping s (.copy ⟨srcIdx, []⟩) (.copy ⟨dstIdx, []⟩) countOp
         body.localDecls body.layouts := by
@@ -7878,22 +9373,24 @@ theorem step_intrinsic_copyNonOverlapping_stage1_uninit_src_divergence
     simp only [hbb, hstmt]; rfl
   have ha₁ : evalOperand s.frame.locals (.copy ⟨srcIdx, []⟩) s.memory.borrows s.memory.globals
       body.layouts s.memory.callerLocals body.localDecls s.memory.callStack =
-      .ok (.ptr srcPtr 8) s.frame.locals := by
-    unfold evalOperand; dsimp only; rw [hsrc_val]; rfl
+      .ok (.ptr srcPtr 8) s.frame.locals :=
+    evalOperand_copy_rawPtr_local_eq hsrcDecl hsrcTy hsrc_val (Or.inr ⟨srcPtr, 8, rfl⟩)
   have ha₂ : evalOperand s.frame.locals (.copy ⟨dstIdx, []⟩) s.memory.borrows s.memory.globals
       body.layouts s.memory.callerLocals body.localDecls s.memory.callStack =
-      .ok (.ptr dstPtr 8) s.frame.locals := by
-    unfold evalOperand; dsimp only; rw [hdst_val]; rfl
+      .ok (.ptr dstPtr 8) s.frame.locals :=
+    evalOperand_copy_rawPtr_local_eq hdstDecl hdstTy hdst_val (Or.inr ⟨dstPtr, 8, rfl⟩)
   have ha₃ : evalOperand s.frame.locals countOp s.memory.borrows s.memory.globals
       body.layouts s.memory.callerLocals body.localDecls s.memory.callStack =
-      .ok (.scalar countSc) s.frame.locals := by
-    rcases hcnt_pre with ⟨cc, rfl, hv⟩ | ⟨idx, rfl, hsl⟩
-    · unfold evalOperand; dsimp only; rw [hv]; rfl
-    · unfold evalOperand; dsimp only; rw [hsl]; rfl
+      .ok (.scalar countSc) s.frame.locals :=
+    evalOperand_wellTypedCount_eq hcountInt (hcountOp tf hframes) hcnt_pre
   have hlook_s : lookupBorrow s.memory.borrows srcPtr.tag = some e_s.toBorrowEntry := by
     rw [← het_s]; exact (halloc.borrow_sync e_s he_s).2
   have hlook_d : lookupBorrow s.memory.borrows dstPtr.tag = some e_d.toBorrowEntry := by
     rw [← het_d]; exact (halloc.borrow_sync e_d he_d).2
+  obtain ⟨decl_s, hdecl_s, hprim_s⟩ := halloc.target_decl e_s he_s
+  have hprim_pt : IsPrimScalarTy pointeeTy := isPrimScalarTy_of_kind_eq hprim_s (hsrc_tgt decl_s hdecl_s)
+  obtain ⟨_, hopS⟩ := operandPointeeTy_copy_rawPtr_exists (layouts := body.layouts) hsrcDecl hsrcTy
+  obtain ⟨_, hopD⟩ := operandPointeeTy_copy_rawPtr_exists (layouts := body.layouts) hdstDecl hdstTy
   refine ⟨?_, (step_intrinsic_copyNonOverlapping_uninit_src_divergence hstate hphase hbb hstmt
     hsrcDecl hsrcTy hsrcImm hdstDecl hdstTy hdstImm hcountInt hcountOp hpt
     hsrc_val hdst_val hoff0_s hoff0_d hcnt_pre hcnt1 he_s het_s he_d het_d
@@ -7901,8 +9398,10 @@ theorem step_intrinsic_copyNonOverlapping_stage1_uninit_src_divergence
   rw [hstep]
   unfold evalCopyNonOverlapping
   rw [ha₁]; dsimp only; rw [ha₂]; dsimp only; rw [ha₃]; dsimp only
-  rw [hcnt1, evalCopyNonOverlappingWithCount_stage1_single_eq
-    hlook_s hlook_d hoff0_s hoff0_d hunion_s hunion_d hstate.callStack_nil,
+  rw [hwf]; dsimp only
+  rw [hcnt1, evalCopyNonOverlappingWithCount_stage1_single_eq hprim_pt hopS hopD hsrc_tgt hdst_tgt
+    hlook_s hlook_d hoff0_s hoff0_d hunion_s hunion_d hstate.callStack_nil
+    hres hptr8 heb_pos heb_le,
     evalCopySingleDirect_uninit_src_ub huninit_s]
   cases e_s.perm <;> cases e_d.perm <;> rfl
 
@@ -7913,7 +9412,9 @@ when `e_s.perm = .disabled` or `e_d.perm` is `.frozen` / `.disabled`:
   read permission on `src` and write permission on `dst`
   (`stepMirFn body s = MirStepNode.fail .ub`);
 * `lean-miri` under `annealMemoryCopyHooks` checks only allocation mutability
-  and returns `.ok true`. -/
+  and returns `.ok true`.
+Stage-1-specific hypotheses: `hres` and `hptr8`, as for
+`step_intrinsic_copyNonOverlapping_stage1_uninit_src_divergence`. -/
 theorem step_intrinsic_copyNonOverlapping_stage1_perm_divergence
     {body : CapturedMir} {s : MachineState} {m : AnnealStepState}
     {allocMap : List AllocMapEntry}
@@ -7952,12 +9453,25 @@ theorem step_intrinsic_copyNonOverlapping_stage1_perm_divergence
       decl_d.ty.kind = pointeeTy.kind)
     (hsrc_live : get? s.frame.locals e_s.localIdx ≠ some .dead)
     (hdst_live : get? s.frame.locals e_d.localIdx ≠ some .dead)
-    (hperm_bad : e_s.perm = .disabled ∨ e_d.perm = .frozen ∨ e_d.perm = .disabled) :
+    (hperm_bad : e_s.perm = .disabled ∨ e_d.perm = .frozen ∨ e_d.perm = .disabled)
+    (hres : resolveCopyElemLayout body.localDecls body.layouts (.copy ⟨srcIdx, []⟩)
+      (.copy ⟨dstIdx, []⟩) = .ok elemBytes elemAlign := by rfl)
+    (hptr8 : layoutPointerBytes body.layouts = 8 := by rfl) :
     stepMirFn body s = MirStepNode.fail .ub ∧
     ∃ m',
       Miri.Interpreter.Step.step (annealStepHooks body.localDecls body.layouts) () m =
         (m', .ok true) := by
-  obtain ⟨_, _, _, _, _, hcal, _, _, _, _, halloc, _⟩ := id hstate
+  obtain ⟨tf, hframes, _, _, _, hcal, _, _, _, _, halloc, _⟩ := id hstate
+  have hwf : countScalarWellFormed (layoutPointerBytes body.layouts) countSc = true :=
+    hptr8 ▸ copyCount_wellFormed_lm3_1 hstate hframes hcountInt (hcountOp tf hframes) hcnt_pre
+  obtain ⟨decl_s₀, hdecl_s₀, hprim_s₀⟩ := halloc.target_decl e_s he_s
+  obtain ⟨_, _, hvalid_sz₀⟩ :=
+    primScalar_size_of_writeBytesPointee hprim_s₀ ((hsrc_tgt decl_s₀ hdecl_s₀).symm ▸ hpt.wb)
+  have heb_pos : 0 < elemBytes := by
+    rcases hvalid_sz₀ with h | h | h | h | h <;> omega
+  have heb_le : elemBytes ≤ MirSemantics.isizeMaxBytes 8 := by
+    have : MirSemantics.isizeMaxBytes 8 = 9223372036854775807 := rfl
+    rcases hvalid_sz₀ with h | h | h | h | h <;> omega
   have hstep : stepMirFn body s =
       evalCopyNonOverlapping s (.copy ⟨srcIdx, []⟩) (.copy ⟨dstIdx, []⟩) countOp
         body.localDecls body.layouts := by
@@ -7965,18 +9479,16 @@ theorem step_intrinsic_copyNonOverlapping_stage1_perm_divergence
     simp only [hbb, hstmt]; rfl
   have ha₁ : evalOperand s.frame.locals (.copy ⟨srcIdx, []⟩) s.memory.borrows s.memory.globals
       body.layouts s.memory.callerLocals body.localDecls s.memory.callStack =
-      .ok (.ptr srcPtr 8) s.frame.locals := by
-    unfold evalOperand; dsimp only; rw [hsrc_val]; rfl
+      .ok (.ptr srcPtr 8) s.frame.locals :=
+    evalOperand_copy_rawPtr_local_eq hsrcDecl hsrcTy hsrc_val (Or.inr ⟨srcPtr, 8, rfl⟩)
   have ha₂ : evalOperand s.frame.locals (.copy ⟨dstIdx, []⟩) s.memory.borrows s.memory.globals
       body.layouts s.memory.callerLocals body.localDecls s.memory.callStack =
-      .ok (.ptr dstPtr 8) s.frame.locals := by
-    unfold evalOperand; dsimp only; rw [hdst_val]; rfl
+      .ok (.ptr dstPtr 8) s.frame.locals :=
+    evalOperand_copy_rawPtr_local_eq hdstDecl hdstTy hdst_val (Or.inr ⟨dstPtr, 8, rfl⟩)
   have ha₃ : evalOperand s.frame.locals countOp s.memory.borrows s.memory.globals
       body.layouts s.memory.callerLocals body.localDecls s.memory.callStack =
-      .ok (.scalar countSc) s.frame.locals := by
-    rcases hcnt_pre with ⟨cc, rfl, hv⟩ | ⟨idx, rfl, hsl⟩
-    · unfold evalOperand; dsimp only; rw [hv]; rfl
-    · unfold evalOperand; dsimp only; rw [hsl]; rfl
+      .ok (.scalar countSc) s.frame.locals :=
+    evalOperand_wellTypedCount_eq hcountInt (hcountOp tf hframes) hcnt_pre
   have hlook_s : lookupBorrow s.memory.borrows srcPtr.tag = some e_s.toBorrowEntry := by
     rw [← het_s]; exact (halloc.borrow_sync e_s he_s).2
   have hlook_d : lookupBorrow s.memory.borrows dstPtr.tag = some e_d.toBorrowEntry := by
@@ -7988,8 +9500,12 @@ theorem step_intrinsic_copyNonOverlapping_stage1_perm_divergence
   rw [hstep]
   unfold evalCopyNonOverlapping
   rw [ha₁]; dsimp only; rw [ha₂]; dsimp only; rw [ha₃]; dsimp only
-  unfold evalCopyNonOverlappingWithCount copyEntriesTargetActiveFrame
-  rw [hcnt1, hstate.callStack_nil]; dsimp only
+  rw [hwf]; dsimp only
+  rw [hcnt1, evalCopyNonOverlappingWithCount_eq_nonZero_of_resolved hres
+    (by rw [hptr8]; decide) (by omega) (by rw [hptr8]; omega)
+    (by rw [hptr8]; rfl) (by rw [hptr8]; rfl)]
+  unfold evalCopyNonOverlappingWithCountNonZero copyEntriesTargetActiveFrame
+  rw [hstate.callStack_nil]; dsimp only
   rw [hlook_s, hlook_d]
   dsimp only [AllocMapEntry.toBorrowEntry]
   cases hpS : e_s.perm <;> cases hpD : e_d.perm <;>
@@ -8033,10 +9549,81 @@ theorem decodeValueFromBytes_encodeLittleEndianBytes_int
     dsimp only
     rw [hsc_eq])
 
+private theorem abstractBytesHaveProv_encodeNone_lm4_2 :
+    ∀ (x n : Nat), abstractBytesHaveProv (encodeLittleEndianBytes x n none) = false
+  | _, 0 => rfl
+  | x, n + 1 => abstractBytesHaveProv_encodeNone_lm4_2 (Nat.div x 256) n
+
+private theorem decodeUntypedStorageBytes_encodeLittleEndianBytes_int
+    (layouts : LayoutTable) (decl_d : LocalDecl) (srcSc : MirAst.ScalarInt) (srcBytes : Nat)
+    (hint_d : intCastTargetBytes decl_d.ty.kind = some srcBytes)
+    (hsrc_pos : 0 < srcBytes)
+    (hsz : srcSc.sizeBytes = srcBytes)
+    (hlt : srcSc.bits < scalarModulus srcBytes)
+    (hptr8 : layoutPointerBytes layouts = 8 := by rfl) :
+    decodeUntypedStorageBytes defaultCodecFuel layouts decl_d.ty
+      (encodeLittleEndianBytes srcSc.bits srcBytes none) .strictUcg630Ub =
+      some (.scalar srcSc) := by
+  have hlen : length (encodeLittleEndianBytes srcSc.bits srcBytes none) = srcBytes :=
+    encodeLittleEndianBytes_length_lm4_2 srcSc.bits srcBytes none
+  have hprov : abstractBytesHaveProv (encodeLittleEndianBytes srcSc.bits srcBytes none) = false :=
+    abstractBytesHaveProv_encodeNone_lm4_2 srcSc.bits srcBytes
+  have hbits := decodeLittleEndianBits_encodeNone_lm4_2 srcBytes srcSc.bits
+  rw [Nat.mod_eq_of_lt hlt] at hbits
+  have hdec := decodeLittleEndianBytes_encodeLittleEndianBytes_none_lm4_2 srcBytes srcSc.bits
+  rw [Nat.mod_eq_of_lt hlt] at hdec
+  have hnz : Nat.beq srcBytes 0 = false := by
+    cases srcBytes with
+    | zero => exact absurd hsrc_pos (Nat.lt_irrefl 0)
+    | succ _ => rfl
+  have hdec_sc : ∀ s, decodeScalarBytes (encodeLittleEndianBytes srcSc.bits srcBytes none) s =
+      some (srcSc, none) := by
+    intro s; unfold decodeScalarBytes; dsimp only
+    rw [hlen, hnz, hdec]; dsimp only
+    cases srcSc; dsimp only at hsz; subst hsz; rfl
+  have hdv := decodeValueFromBytes_encodeLittleEndianBytes_int layouts decl_d srcSc srcBytes
+    hint_d hsrc_pos hsz hlt
+  rcases decl_d with ⟨_, ⟨dk, dl⟩, _⟩
+  dsimp only at hint_d hdv ⊢
+  show decodeUntypedStorageBytes (15 + 1) layouts ⟨dk, dl⟩
+    (encodeLittleEndianBytes srcSc.bits srcBytes none) .strictUcg630Ub = some (.scalar srcSc)
+  unfold decodeUntypedStorageBytes
+  cases dk with
+  | int it =>
+    cases it with
+    | isize =>
+      dsimp only [intCastTargetBytes] at hint_d
+      injection hint_d with hb8; subst hb8
+      dsimp only [normalizeCodecTy, policyRejectsProv]
+      rw [hptr8, hlen, Nat.beq_refl, hprov]; dsimp only
+      rw [hdec_sc true]
+    | i8 | i16 | i32 | i64 | i128 =>
+      dsimp only [normalizeCodecTy]
+      unfold decodeTypedValueFromBytes
+      dsimp only [normalizeCodecTy]
+      rw [hprov]; dsimp only
+      exact hdv
+  | uint ut =>
+    cases ut with
+    | usize =>
+      dsimp only [intCastTargetBytes] at hint_d
+      dsimp only [normalizeCodecTy, policyRejectsProv]
+      rw [hlen, hptr8, hprov, hbits]
+      injection hint_d with hb8; subst hb8
+      cases srcSc; dsimp only at hsz; subst hsz; rfl
+    | u8 | u16 | u32 | u64 | u128 =>
+      dsimp only [normalizeCodecTy]
+      unfold decodeTypedValueFromBytes
+      dsimp only [normalizeCodecTy]
+      rw [hprov]; dsimp only
+      exact hdv
+  | _ => cases hint_d
+
 private theorem copyTyByteSize_of_primScalar
     (localDecls : List LocalDecl) (layouts : LayoutTable) (ty : Ty) (sz : Nat)
     (hprim : IsPrimScalarTy ty)
-    (hsz : rigidTyKindByteSize ty.kind = some sz) :
+    (hsz : rigidTyKindByteSize ty.kind = some sz)
+    (hptr8 : layoutPointerBytes layouts = 8 := by rfl) :
     tyByteSize localDecls layouts ty = some sz := by
   rcases hr : resolveTyWithLocalDecls localDecls layouts ty with ⟨rk, rl⟩
   have hkind : rk = ty.kind := by
@@ -8044,16 +9631,21 @@ private theorem copyTyByteSize_of_primScalar
     rw [hr] at hk0
     exact hk0
   subst hkind
+  have h4 : Nat.beq (layoutPointerBytes layouts) 4 = false := by rw [hptr8]; rfl
   show (match tyByteSizeAndAlignAux localDecls layouts (7 + 1) ty with
     | .some (s, _) => .some s | .none => .none) = some sz
   unfold tyByteSizeAndAlignAux
   dsimp only
   rw [hr]
-  rcases hprim with hk | hk | ⟨it, hk⟩ | ⟨ut, hk⟩ <;> (
-    rw [hk] at hsz ⊢
-    unfold rigidTyByteSize
-    dsimp only
-    first | exact hsz | rw [hsz])
+  rcases hprim with hk | hk | ⟨it, hk⟩ | ⟨ut, hk⟩
+  · rw [hk] at hsz ⊢; injection hsz with hsz_eq; subst hsz_eq
+    simp [h4, rigidTyByteSize]
+  · rw [hk] at hsz ⊢; injection hsz with hsz_eq; subst hsz_eq
+    simp [h4, rigidTyByteSize]
+  · rw [hk] at hsz ⊢
+    cases it <;> (dsimp only [rigidTyKindByteSize, intCastTargetBytes] at hsz; injection hsz with hsz_eq; subst hsz_eq; simp [hptr8, rigidTyByteSize, rigidTyKindByteSize, intCastTargetBytes])
+  · rw [hk] at hsz ⊢
+    cases ut <;> (dsimp only [rigidTyKindByteSize, intCastTargetBytes] at hsz; injection hsz with hsz_eq; subst hsz_eq; simp [hptr8, rigidTyByteSize, rigidTyKindByteSize, intCastTargetBytes])
 
 private theorem copyPrim_and_kindSize_of_intCastTargetBytes {ty : Ty} {sz : Nat}
     (hint : intCastTargetBytes ty.kind = some sz) :
@@ -8094,12 +9686,13 @@ private theorem copyAccessFitsAlloc?_int_root
     (hslot : get? locals e.localIdx = some (.init v))
     (hdecl : get? localDecls e.localIdx = some decl)
     (hint : intCastTargetBytes decl.ty.kind = some sz)
-    (hoff0 : ptr.offsetBytes = 0) :
+    (hoff0 : ptr.offsetBytes = 0)
+    (hptr8 : layoutPointerBytes layouts = 8 := by rfl) :
     copyAccessFitsAlloc? localDecls layouts locals callerLocals callStack
       { ptr := ptr, entry := e.toBorrowEntry, rootValOpt := rootOpt, pointeeOpt := ptOpt }
       sz = some true := by
   obtain ⟨hprim, hksz, _⟩ := copyPrim_and_kindSize_of_intCastTargetBytes hint
-  have hty_sz := copyTyByteSize_of_primScalar localDecls layouts decl.ty sz hprim hksz
+  have hty_sz := copyTyByteSize_of_primScalar localDecls layouts decl.ty sz hprim hksz hptr8
   unfold copyAccessFitsAlloc? borrowPlaceByteOffset?
   dsimp only [AllocMapEntry.toBorrowEntry, resolveBorrowProjectionElems,
     stripTransparentProjections, normalizeSubsliceProjections]
@@ -8111,40 +9704,39 @@ private theorem copyAccessFitsAlloc?_int_root
     simp [Nat.ble_eq]
   rw [hble]
 
-private theorem copyEncodeValueToBytes_int_scalar
+private theorem copyEncodeTypedValueToBytes_int_scalar
     (layouts : LayoutTable) (decl : LocalDecl) (sc : MirAst.ScalarInt) (sz : Nat)
     (hint : intCastTargetBytes decl.ty.kind = some sz)
     (hpos : 0 < sz)
-    (hsz : sc.sizeBytes = sz) :
-    encodeValueToBytes defaultCodecFuel layouts decl.ty (.scalar sc) =
+    (hsz : sc.sizeBytes = sz)
+    (hptr8 : layoutPointerBytes layouts = 8 := by rfl) :
+    encodeTypedValueToBytes layouts decl.ty (.scalar sc) =
       some (encodeLittleEndianBytes sc.bits sz none) := by
   have hnz : Nat.beq sc.sizeBytes 0 = false := by
     rw [hsz]
     cases sz with
     | zero => exact absurd hpos (Nat.lt_irrefl 0)
     | succ _ => rfl
+  have h4 : Nat.beq (layoutPointerBytes layouts) 4 = false := by rw [hptr8]; rfl
   rcases decl with ⟨_, ⟨tk, tl⟩, _⟩
   dsimp only at hint ⊢
-  show encodeValueToBytes (15 + 1) layouts ⟨tk, tl⟩ (.scalar sc) = _
   cases tk with
-  | int _ =>
-    unfold encodeValueToBytes
+  | int it =>
+    unfold encodeTypedValueToBytes normalizeCodecTy
     dsimp only
-    rw [hint]
+    rw [h4]
+    cases it <;> (
+      dsimp only [intCastTargetBytes] at hint
+      injection hint with h_eq; subst h_eq
+      simp [encodeValueToBytes, intCastTargetBytes, hsz, encodeScalarBytes])
+  | uint ut =>
+    unfold encodeTypedValueToBytes normalizeCodecTy
     dsimp only
-    rw [hsz, Nat.beq_refl]
-    dsimp only
-    unfold encodeScalarBytes
-    rw [hnz, hsz]
-  | uint _ =>
-    unfold encodeValueToBytes
-    dsimp only
-    rw [hint]
-    dsimp only
-    rw [hsz, Nat.beq_refl]
-    dsimp only
-    unfold encodeScalarBytes
-    rw [hnz, hsz]
+    rw [h4]
+    cases ut <;> (
+      dsimp only [intCastTargetBytes] at hint
+      injection hint with h_eq; subst h_eq
+      simp [encodeValueToBytes, intCastTargetBytes, hsz, encodeScalarBytes])
   | _ => cases hint
 
 /-- **Stage-1 `evalCopyNonOverlappingPermOk` on full-byte copies between distinct
@@ -8192,18 +9784,23 @@ theorem evalCopyNonOverlappingPermOk_stage1_distinct_int_scalar_eq
       else
         borrowsAfterCopySlice s.memory.borrows s.memory.activeProtectors
           srcPtr dstPtr e_s.toBorrowEntry e_d.toBorrowEntry .nil .nil = some borrows')
-    (hstack : s.memory.callStack = .nil := by rfl) :
+    (hstack : s.memory.callStack = .nil := by rfl)
+    (hptr8 : layoutPointerBytes layouts = 8 := by rfl) :
     evalCopyNonOverlappingPermOk s src dst localDecls layouts srcPtr dstPtr
         e_s.toBorrowEntry e_d.toBorrowEntry countBits s.frame.locals =
       MirStepNode.step
         (advanceStmt s (s.frame.locals.set e_d.localIdx (.init (.scalar srcSc)))
           { s.memory with borrows := borrows' }) := by
-  have hbool_d : decl_d.ty.kind = .bool →
-      srcSc.sizeBytes = 1 ∧ (srcSc.bits = 0 ∨ srcSc.bits = 1) :=
-    fun h => by rw [h] at hint_d; cases hint_d
-  have hchar_d : decl_d.ty.kind = .char →
-      srcSc.sizeBytes = 4 ∧ isValidCharCode srcSc.bits = true :=
-    fun h => by rw [h] at hint_d; cases hint_d
+  have hprim_ptS : IsPrimScalarTy { kind := pointeeTy.kind, layoutIdx := idxS } :=
+    isPrimScalarTy_of_kind_eq hprim rfl
+  have hprim_ptD : IsPrimScalarTy { kind := pointeeTy.kind, layoutIdx := idxD } :=
+    isPrimScalarTy_of_kind_eq hprim rfl
+  have hptS_sz := copyTyByteSize_of_primScalar localDecls layouts
+    { kind := pointeeTy.kind, layoutIdx := idxS } elemBytes hprim_ptS hpt_sz hptr8
+  have hptD_sz := copyTyByteSize_of_primScalar localDecls layouts
+    { kind := pointeeTy.kind, layoutIdx := idxD } elemBytes hprim_ptD hpt_sz hptr8
+  obtain ⟨hprim_s, hksz_s, hindep_s⟩ := copyPrim_and_kindSize_of_intCastTargetBytes hint_s
+  obtain ⟨hprim_d, hksz_d, hindep_d⟩ := copyPrim_and_kindSize_of_intCastTargetBytes hint_d
   unfold evalCopyNonOverlappingPermOk resolveUnionEndpoint?
   dsimp only [AllocMapEntry.toBorrowEntry]
   rw [hunion_s, hunion_d, hoff0_s, hoff0_d]
@@ -8211,8 +9808,96 @@ theorem evalCopyNonOverlappingPermOk_stage1_distinct_int_scalar_eq
   | true =>
     simp only [hc1, ↓reduceIte] at hbor
     subst hbor
-    exact evalCopySingleDirect_distinct_ok hprim hopS hopD hne_tag hne_loc
-      hslot_s hslot_d (by nofun) hdecl_d hbool_d hchar_d hstack
+    have hc_eq1 : countBits = 1 := Nat.eq_of_beq_eq_true hc1
+    have helem_eq : elemBytes = srcBytes := by rw [hc_eq1, Nat.one_mul] at hfull; exact hfull
+    subst elemBytes
+    have hcp_sz : copyPointeeByteSize? localDecls layouts
+        (operandPointeeTy localDecls layouts src) (operandPointeeTy localDecls layouts dst) =
+        some srcBytes := by
+      rw [hopS, hopD]; unfold copyPointeeByteSize?; dsimp only; rw [hptS_sz, hptD_sz]
+    have hps : placeTyResolved localDecls layouts { local_ := e_s.localIdx, projection := [] } =
+        some decl_s.ty := by
+      unfold placeTyResolved resolveProjectedTyResolved; rw [hdecl_s]
+    have hpd : placeTyResolved localDecls layouts { local_ := e_d.localIdx, projection := [] } =
+        some decl_d.ty := by
+      unfold placeTyResolved resolveProjectedTyResolved; rw [hdecl_d]
+    have hts_s : tyByteSize localDecls layouts decl_s.ty = some srcBytes :=
+      copyTyByteSize_of_primScalar localDecls layouts decl_s.ty srcBytes hprim_s hksz_s hptr8
+    have hts_d : tyByteSize localDecls layouts decl_d.ty = some srcBytes :=
+      copyTyByteSize_of_primScalar localDecls layouts decl_d.ty srcBytes hprim_d hksz_d hptr8
+    dsimp only
+    rw [hcp_sz, hslot_s, hslot_d, hps, hpd]
+    dsimp only
+    rw [hts_s, hts_d]
+    simp only [Nat.beq_refl, Bool.not_true, Bool.not_false, Bool.and_self]
+    have hconv : convertCopySingleValue? layouts
+        (some { kind := pointeeTy.kind, layoutIdx := idxS })
+        (some { kind := pointeeTy.kind, layoutIdx := idxD })
+        (placeTyResolved localDecls layouts { local_ := e_d.localIdx, projection := .nil })
+        (.scalar srcSc) = some (.scalar srcSc) := by
+      have hnz : Nat.beq srcSc.sizeBytes 0 = false := by
+        rw [hsc_sz]; cases srcBytes with | zero => exact absurd hsrc_pos (Nat.lt_irrefl 0) | succ _ => rfl
+      have h4 : Nat.beq (layoutPointerBytes layouts) 4 = false := by rw [hptr8]; rfl
+      have henc_cases :
+          encodeTypedValueToBytes layouts { kind := pointeeTy.kind, layoutIdx := idxS } (.scalar srcSc) =
+            some (encodeLittleEndianBytes srcSc.bits srcBytes none) ∨
+          (encodeTypedValueToBytes layouts { kind := pointeeTy.kind, layoutIdx := idxS } (.scalar srcSc) = none ∧
+           encodeUntypedValueToBytes defaultCodecFuel (.scalar srcSc) =
+            some (encodeLittleEndianBytes srcSc.bits srcBytes none)) := by
+        rcases hprim with hk | hk | ⟨it, hk⟩ | ⟨ut, hk⟩
+        · rw [hk] at hpt_sz ⊢
+          dsimp only [rigidTyKindByteSize] at hpt_sz; injection hpt_sz with hs1; subst hs1
+          unfold encodeTypedValueToBytes normalizeCodecTy encodeValueToBytes
+          dsimp only; rw [hsc_sz]
+          cases hb0 : srcSc.bits with
+          | zero => exact Or.inl rfl
+          | succ b' =>
+            cases hb1 : b' with
+            | zero => exact Or.inl rfl
+            | succ _ =>
+              refine Or.inr ⟨rfl, ?_⟩
+              rw [← hb1, ← hb0]
+              unfold encodeUntypedValueToBytes encodeScalarBytes; rw [hnz, hsc_sz]
+        · rw [hk] at hpt_sz ⊢
+          dsimp only [rigidTyKindByteSize] at hpt_sz; injection hpt_sz with hs4; subst hs4
+          unfold encodeTypedValueToBytes normalizeCodecTy encodeValueToBytes
+          dsimp only; rw [hsc_sz]
+          cases isValidCharCode srcSc.bits
+          · refine Or.inr ⟨rfl, ?_⟩
+            unfold encodeUntypedValueToBytes encodeScalarBytes; rw [hnz, hsc_sz]
+          · left; unfold encodeScalarBytes; rw [hnz, hsc_sz]; rfl
+        · left; rw [hk] at hpt_sz ⊢
+          unfold encodeTypedValueToBytes normalizeCodecTy
+          dsimp only; rw [h4]
+          cases it <;> (
+            dsimp only [rigidTyKindByteSize, intCastTargetBytes] at hpt_sz
+            injection hpt_sz with hs_eq; subst hs_eq
+            simp [encodeValueToBytes, intCastTargetBytes, hsc_sz, encodeScalarBytes])
+        · left; rw [hk] at hpt_sz ⊢
+          unfold encodeTypedValueToBytes normalizeCodecTy
+          dsimp only; rw [h4]
+          cases ut <;> (
+            dsimp only [rigidTyKindByteSize, intCastTargetBytes] at hpt_sz
+            injection hpt_sz with hs_eq; subst hs_eq
+            simp [encodeValueToBytes, intCastTargetBytes, hsc_sz, encodeScalarBytes])
+      unfold placeTyResolved resolveProjectedTyResolved
+      rw [hdecl_d]
+      have hdec_untyped := decodeUntypedStorageBytes_encodeLittleEndianBytes_int layouts
+        decl_d srcSc srcBytes hint_d hsrc_pos hsc_sz hsc_lt hptr8
+      have hlen : length (encodeLittleEndianBytes srcSc.bits srcBytes none) = srcBytes :=
+        encodeLittleEndianBytes_length_lm4_2 srcSc.bits srcBytes none
+      rcases decl_d with ⟨_, ⟨dk, dl⟩, _⟩
+      dsimp only at hint_d hrig_d hdec_untyped ⊢
+      unfold convertCopySingleValue?
+      dsimp only [valueHasProv, Bool.false_and, Bool.false_or]
+      cases Bool.not (sameRigidTyShape pointeeTy.kind dk)
+      · cases dk <;> first | cases hint_d | rfl
+      · simp only [Bool.false_and, Bool.or_true]
+        rcases henc_cases with henc_ok | ⟨henc_none, hunt_ok⟩
+        · rw [henc_ok]; dsimp only; rw [hrig_d]; dsimp only; rw [hlen, Nat.beq_refl]; dsimp only; exact hdec_untyped
+        · rw [henc_none]; dsimp only; rw [hunt_ok]; dsimp only; rw [hrig_d]; dsimp only; rw [hlen, Nat.beq_refl]; dsimp only; exact hdec_untyped
+    exact evalCopySingleDirect_distinct_ok hopS hopD hne_tag hne_loc
+      hslot_s hslot_d (by nofun) hconv hstack
   | false =>
     simp only [hc1, Bool.false_eq_true, ↓reduceIte] at hbor
     have hb_tag : Nat.beq srcPtr.tag dstPtr.tag = false := by
@@ -8223,20 +9908,10 @@ theorem evalCopyNonOverlappingPermOk_stage1_distinct_int_scalar_eq
       cases h : Nat.beq e_s.localIdx e_d.localIdx
       · rfl
       · exact absurd (Nat.eq_of_beq_eq_true h) hne_loc
-    have hprim_ptS : IsPrimScalarTy { kind := pointeeTy.kind, layoutIdx := idxS } :=
-      isPrimScalarTy_of_kind_eq hprim rfl
-    have hprim_ptD : IsPrimScalarTy { kind := pointeeTy.kind, layoutIdx := idxD } :=
-      isPrimScalarTy_of_kind_eq hprim rfl
-    have hptS_sz := copyTyByteSize_of_primScalar localDecls layouts
-      { kind := pointeeTy.kind, layoutIdx := idxS } elemBytes hprim_ptS hpt_sz
-    have hptD_sz := copyTyByteSize_of_primScalar localDecls layouts
-      { kind := pointeeTy.kind, layoutIdx := idxD } elemBytes hprim_ptD hpt_sz
     have helem_pos : 0 < elemBytes := by
       cases he : elemBytes with
       | zero => rw [he, Nat.mul_zero] at hfull; omega
       | succ _ => omega
-    obtain ⟨_, _, hindep_s⟩ := copyPrim_and_kindSize_of_intCastTargetBytes hint_s
-    obtain ⟨_, _, hindep_d⟩ := copyPrim_and_kindSize_of_intCastTargetBytes hint_d
     have hwin_s := copyResolveArraySliceEndpoint?_int_scalar_nil localDecls layouts
       s.frame.locals srcPtr e_s srcSc
       (operandPointeeTy localDecls layouts src) (some elemBytes) decl_s srcBytes
@@ -8249,30 +9924,25 @@ theorem evalCopyNonOverlappingPermOk_stage1_distinct_int_scalar_eq
       s.frame.locals s.memory.callerLocals s.memory.callStack
       srcPtr e_s (.scalar srcSc) (some (.scalar srcSc))
       (operandPointeeTy localDecls layouts src) decl_s srcBytes
-      hslot_s hdecl_s hint_s hoff0_s
+      hslot_s hdecl_s hint_s hoff0_s hptr8
     have hfits_d := copyAccessFitsAlloc?_int_root localDecls layouts
       s.frame.locals s.memory.callerLocals s.memory.callStack
       dstPtr e_d (.scalar dstSc) (some (.scalar dstSc))
       (operandPointeeTy localDecls layouts dst) decl_d srcBytes
-      hslot_d hdecl_d hint_d hoff0_d
-    have henc := copyEncodeValueToBytes_int_scalar layouts decl_s srcSc srcBytes
-      hint_s hsrc_pos hsc_sz
+      hslot_d hdecl_d hint_d hoff0_d hptr8
+    have henc := copyEncodeTypedValueToBytes_int_scalar layouts decl_s srcSc srcBytes
+      hint_s hsrc_pos hsc_sz hptr8
     have hlen : length (encodeLittleEndianBytes srcSc.bits srcBytes none) = srcBytes :=
       encodeLittleEndianBytes_length_lm4_2 srcSc.bits srcBytes none
-    have hdec := decodeValueFromBytes_encodeLittleEndianBytes_int layouts decl_d srcSc srcBytes
-      hint_d hsrc_pos hsc_sz hsc_lt
-    have hplace_ty_d :
-        placeTy localDecls layouts { local_ := e_d.localIdx, projection := .nil } =
-          some decl_d.ty := by
-      unfold placeTy resolveProjectedTy; rw [hdecl_d]
-    have hval_ok :
-        validateValueForTy? layouts
-          (placeTy localDecls layouts { local_ := e_d.localIdx, projection := .nil })
-          (.scalar srcSc) = true := by
-      rw [hplace_ty_d]
+    have hdec_untyped := decodeUntypedStorageBytes_encodeLittleEndianBytes_int layouts
+      decl_d srcSc srcBytes hint_d hsrc_pos hsc_sz hsc_lt hptr8
+    have hthin_s : isPtrCopyKind decl_s.ty.kind = false := by
+      rcases decl_s with ⟨_, ⟨sk, _⟩, _⟩
+      dsimp only at hint_s ⊢
+      cases sk <;> first | cases hint_s | rfl
+    have hthin_d : isPtrCopyKind decl_d.ty.kind = false := by
       rcases decl_d with ⟨_, ⟨dk, _⟩, _⟩
       dsimp only at hint_d ⊢
-      unfold validateValueForTy?
       cases dk <;> first | cases hint_d | rfl
     have hres :
         resolveCopySubplaceMulti s.memory.callerLocals s.memory.callStack src dst
@@ -8313,6 +9983,8 @@ theorem evalCopyNonOverlappingPermOk_stage1_distinct_int_scalar_eq
         unfold placeTyResolved resolveProjectedTyResolved
         rw [hdecl_s]
         dsimp only
+        rw [hthin_s]
+        simp only [Bool.and_self, Bool.not_true]
         unfold srcValHasExactByteEncoding
         rw [hindep_s]
         dsimp only
@@ -8328,6 +10000,8 @@ theorem evalCopyNonOverlappingPermOk_stage1_distinct_int_scalar_eq
         dsimp only
         rw [hdecl_d]
         dsimp only [stripLeadingOpaqueCast]
+        rw [hthin_d]
+        dsimp only
         unfold dstTyHasExactByteDecode
         rw [hindep_d]
         dsimp only
@@ -8335,10 +10009,9 @@ theorem evalCopyNonOverlappingPermOk_stage1_distinct_int_scalar_eq
         dsimp only
         rw [Nat.beq_refl]
         dsimp only
-        rw [hdec]
+        rw [hdec_untyped]
         dsimp only
         rw [hb_loc]
-        rfl
     simp only [Bool.false_and]
     change evalCopySubplaceMulti s src dst localDecls layouts srcPtr dstPtr
       e_s.toBorrowEntry e_d.toBorrowEntry countBits s.frame.locals = _
@@ -8348,12 +10021,15 @@ theorem evalCopyNonOverlappingPermOk_stage1_distinct_int_scalar_eq
     rw [hbor]
     dsimp only
     unfold commitCopyDstPlaceWriteWithBorrows
-    rw [writePlaceValue_root_ok hval_ok hslot_d (by nofun)]
+    rw [writePlaceValueUntyped_root_ok hslot_d (by nofun)]
 
 /-- **Stage-1 `stepMirFn` evaluation on full-byte copies between distinct
 initialized integer locals at offset `0` (`LM-4.2`)**: when `0 < countSc.bits`
 and `countSc.bits * elemBytes = srcBytes`, Stage-1 `stepMirFn` steps to the
-state storing `.init (.scalar srcSc)` in `e_d.localIdx` with borrow table `borrows'`. -/
+state storing `.init (.scalar srcSc)` in `e_d.localIdx` with borrow table `borrows'`.
+Stage-1-specific hypotheses (auto-discharged on concrete bodies): `hptr8`
+(64-bit layout table), `hcnt_wf` (well-formed 8-byte `usize` count), and `hres`
+(Stage-1 `resolveCopyElemLayout` yields `elemBytes`). -/
 theorem stepMirFn_copyNonOverlapping_stage1_distinct_int_scalar_eq
     {body : CapturedMir} {s : MachineState}
     (hcal : s.memory.activeCallee = none)
@@ -8376,7 +10052,7 @@ theorem stepMirFn_copyNonOverlapping_stage1_distinct_int_scalar_eq
     (hdst_val : get? s.frame.locals dstIdx = some (.init (.ptr dstPtr 8)))
     (hoff0_s : srcPtr.offsetBytes = 0)
     (hoff0_d : dstPtr.offsetBytes = 0)
-    (hcnt_pre : WriteBytesScalarPreVal s.frame.locals countOp countSc)
+    (_hcnt_pre : WriteBytesScalarPreVal s.frame.locals countOp countSc)
     (hcnt_pos : 0 < countSc.bits)
     (hfull : countSc.bits * elemBytes = srcBytes)
     (hlook_s : lookupBorrow s.memory.borrows srcPtr.tag = some e_s.toBorrowEntry)
@@ -8403,7 +10079,15 @@ theorem stepMirFn_copyNonOverlapping_stage1_distinct_int_scalar_eq
       else
         borrowsAfterCopySlice s.memory.borrows s.memory.activeProtectors
           srcPtr dstPtr e_s.toBorrowEntry e_d.toBorrowEntry .nil .nil = some borrows')
-    (hstack : s.memory.callStack = .nil := by rfl) :
+    (hstack : s.memory.callStack = .nil := by rfl)
+    (hptr8 : layoutPointerBytes body.layouts = 8 := by rfl)
+    (hcnt_eval : evalOperand s.frame.locals countOp s.memory.borrows s.memory.globals
+      body.layouts s.memory.callerLocals body.localDecls s.memory.callStack =
+      .ok (.scalar countSc) s.frame.locals := by rfl)
+    (hcnt_wf : countScalarWellFormed 8 countSc = true := by rfl)
+    (hres : ∃ elemAlign, resolveCopyElemLayout body.localDecls body.layouts
+      (.copy ⟨srcIdx, []⟩) (.copy ⟨dstIdx, []⟩) = .ok elemBytes elemAlign := by
+      exact ⟨_, rfl⟩) :
     stepMirFn body s =
       MirStepNode.step
         (advanceStmt s (s.frame.locals.set e_d.localIdx (.init (.scalar srcSc)))
@@ -8415,18 +10099,13 @@ theorem stepMirFn_copyNonOverlapping_stage1_distinct_int_scalar_eq
     simp only [hbb, hstmt]; rfl
   have ha₁ : evalOperand s.frame.locals (.copy ⟨srcIdx, []⟩) s.memory.borrows s.memory.globals
       body.layouts s.memory.callerLocals body.localDecls s.memory.callStack =
-      .ok (.ptr srcPtr 8) s.frame.locals := by
-    unfold evalOperand; dsimp only; rw [hsrc_val]; rfl
+      .ok (.ptr srcPtr 8) s.frame.locals :=
+    evalOperand_copy_rawPtr_local_eq hsrcDecl hsrcTy hsrc_val (Or.inr ⟨srcPtr, 8, rfl⟩)
   have ha₂ : evalOperand s.frame.locals (.copy ⟨dstIdx, []⟩) s.memory.borrows s.memory.globals
       body.layouts s.memory.callerLocals body.localDecls s.memory.callStack =
-      .ok (.ptr dstPtr 8) s.frame.locals := by
-    unfold evalOperand; dsimp only; rw [hdst_val]; rfl
-  have ha₃ : evalOperand s.frame.locals countOp s.memory.borrows s.memory.globals
-      body.layouts s.memory.callerLocals body.localDecls s.memory.callStack =
-      .ok (.scalar countSc) s.frame.locals := by
-    rcases hcnt_pre with ⟨cc, rfl, hv⟩ | ⟨idx, rfl, hsl⟩
-    · unfold evalOperand; dsimp only; rw [hv]; rfl
-    · unfold evalOperand; dsimp only; rw [hsl]; rfl
+      .ok (.ptr dstPtr 8) s.frame.locals :=
+    evalOperand_copy_rawPtr_local_eq hdstDecl hdstTy hdst_val (Or.inr ⟨dstPtr, 8, rfl⟩)
+  have ha₃ := hcnt_eval
   have hcnt_nz : Nat.beq countSc.bits 0 = false := by
     cases h : countSc.bits with
     | zero => rw [h] at hcnt_pos; exact absurd hcnt_pos (Nat.lt_irrefl 0)
@@ -8436,14 +10115,25 @@ theorem stepMirFn_copyNonOverlapping_stage1_distinct_int_scalar_eq
     (operandPointeeTy_copy_rawPtr hsrcDecl hsrcTy)
     (operandPointeeTy_copy_rawPtr hdstDecl hdstTy)
     hoff0_s hoff0_d hfull hne_tag hne_loc hunion_s hunion_d
-    hslot_s hslot_d hdecl_s hint_s hdecl_d hint_d hrig_d hsrc_pos hsc_sz hsc_lt hbor hstack
+    hslot_s hslot_d hdecl_s hint_s hdecl_d hint_d hrig_d hsrc_pos hsc_sz hsc_lt hbor hstack hptr8
   have hact_fr : ∀ a b, copyEntriesTargetActiveFrame s.memory.callStack a b = true := by
     rw [hstack]; intros; rfl
   rw [hstep]
   unfold evalCopyNonOverlapping
   rw [ha₁]; dsimp only; rw [ha₂]; dsimp only; rw [ha₃]; dsimp only
-  unfold evalCopyNonOverlappingWithCount
-  rw [hcnt_nz]; dsimp only
+  rw [show countScalarWellFormed (layoutPointerBytes body.layouts) countSc = true from
+    hptr8 ▸ hcnt_wf]; dsimp only
+  obtain ⟨ea, hres'⟩ := hres
+  have hcnt_lt : countSc.bits < scalarModulus 8 := by
+    simp only [countScalarWellFormed, Bool.and_eq_true, Nat.blt_eq] at hcnt_wf
+    exact hcnt_wf.2
+  have hsb16 : srcBytes ≤ 16 := copyIntCastTargetBytes_le_sixteen hint_s
+  have hisz : MirSemantics.isizeMaxBytes 8 = 9223372036854775807 := rfl
+  rw [evalCopyNonOverlappingWithCount_eq_nonZero_of_resolved hres'
+    (by rw [hptr8]; exact hcnt_lt) (by omega) (by rw [hptr8, hisz]; omega)
+    (by rw [hptr8]; rfl) (by rw [hptr8]; rfl)]
+  unfold evalCopyNonOverlappingWithCountNonZero
+  dsimp only
   rw [hlook_s, hlook_d]
   dsimp only [AllocMapEntry.toBorrowEntry]
   rcases hperm_d with hp_d | hp_d <;> rw [hp_d] <;>
@@ -8570,7 +10260,9 @@ copies (`LM-4.2`)**: when `countSc.bits * elemBytes = srcBytes` (`= dstBytes`) o
 distinct initialized non-union integer locals at offset `0` and `borrowsAfterCopySlice`
 agrees with `invalidateConflictingBorrows` when `countSc.bits ≠ 1` (i.e., no foreign
 `.active` borrow on `e_s.localIdx` needs to be frozen), Stage-1 `stepMirFn` equals
-`stepMirFnLM4_2`. -/
+`stepMirFnLM4_2`. Stage-1-specific hypotheses (auto-discharged on concrete
+bodies): `hptr8` (64-bit layout table), `hcnt_wf` (well-formed 8-byte `usize`
+count), and `hres` (Stage-1 `resolveCopyElemLayout` yields `(elemBytes, elemAlign)`). -/
 theorem stepMirFn_copyNonOverlapping_stage1_full_bytes_distinct_int_eq_lm4_2
     {body : CapturedMir} {s : MachineState}
     (hcal : s.memory.activeCallee = none)
@@ -8622,7 +10314,14 @@ theorem stepMirFn_copyNonOverlapping_stage1_full_bytes_distinct_int_eq_lm4_2
         borrowsAfterCopySlice s.memory.borrows s.memory.activeProtectors
           srcPtr dstPtr e_s.toBorrowEntry e_d.toBorrowEntry .nil .nil =
           some (invalidateConflictingBorrows s.memory.borrows e_d.localIdx (some dstPtr.tag)))
-    (hstack : s.memory.callStack = .nil := by rfl) :
+    (hstack : s.memory.callStack = .nil := by rfl)
+    (hptr8 : layoutPointerBytes body.layouts = 8 := by rfl)
+    (hcnt_eval : evalOperand s.frame.locals countOp s.memory.borrows s.memory.globals
+      body.layouts s.memory.callerLocals body.localDecls s.memory.callStack =
+      .ok (.scalar countSc) s.frame.locals := by rfl)
+    (hcnt_wf : countScalarWellFormed 8 countSc = true := by rfl)
+    (hres : resolveCopyElemLayout body.localDecls body.layouts (.copy ⟨srcIdx, []⟩)
+      (.copy ⟨dstIdx, []⟩) = .ok elemBytes elemAlign := by rfl) :
     stepMirFn body s = stepMirFnLM4_2 body s :=
   (stepMirFn_copyNonOverlapping_stage1_distinct_int_scalar_eq
     hcal hphase hbb hstmt hprim hpt.wb.anneal_size hsrcDecl hsrcTy hdstDecl hdstTy
@@ -8632,7 +10331,7 @@ theorem stepMirFn_copyNonOverlapping_stage1_full_bytes_distinct_int_eq_lm4_2
     (by
       cases hc1 : Nat.beq countSc.bits 1
       · simp only [Bool.false_eq_true, ↓reduceIte]; exact hbor_eq hc1
-      · simp only [↓reduceIte]) hstack).trans
+      · simp only [↓reduceIte]) hstack hptr8 hcnt_eval hcnt_wf ⟨_, hres⟩).trans
   (stepMirFnLM4_2_copyNonOverlapping_full_bytes_distinct_int_scalar_eq
     hcal hphase hbb hstmt hsrcDecl hsrcTy hpt
     hsrc_val hdst_val hoff0_s hoff0_d hcnt_pre hfull hlook_s hlook_d
@@ -8911,7 +10610,10 @@ private theorem StateRelLM3_1.perm_map
 for full-local multi-element copies (`countSc.bits * elemBytes = integerKindByteWidth srcKind`)
 at offset `0` between distinct initialized non-union integer locals of equal byte
 width (`integerKindByteWidth dstKind = integerKindByteWidth srcKind`), tracking
-Stage-1's post-copy borrow state via `copyStage1FullBytesNextAllocMap`. -/
+Stage-1's post-copy borrow state via `copyStage1FullBytesNextAllocMap`.
+Stage-1-specific hypotheses: `hres` (Stage-1 `resolveCopyElemLayout` yields
+`(elemBytes, elemAlign)`) and `hptr8` (64-bit layout table); count
+well-formedness is derived from `StateRelLM3_1` (`copyCount_wellFormed_lm3_1`). -/
 theorem step_intrinsic_copyNonOverlapping_stage1_full_bytes_distinct_int_simulation
     {body : CapturedMir} {s : MachineState} {m : AnnealStepState}
     {allocMap : List AllocMapEntry}
@@ -8958,12 +10660,18 @@ theorem step_intrinsic_copyNonOverlapping_stage1_full_bytes_distinct_int_simulat
     (hw_eq : integerKindByteWidth dstKind = integerKindByteWidth srcKind)
     (hfull : countSc.bits * elemBytes = integerKindByteWidth srcKind)
     (hsc_sz : srcSc.sizeBytes = integerKindByteWidth srcKind)
-    (hsc_lt : srcSc.bits < scalarModulus (integerKindByteWidth srcKind)) :
+    (hsc_lt : srcSc.bits < scalarModulus (integerKindByteWidth srcKind))
+    (hres : resolveCopyElemLayout body.localDecls body.layouts (.copy ⟨srcIdx, []⟩)
+      (.copy ⟨dstIdx, []⟩) = .ok elemBytes elemAlign := by rfl)
+    (hptr8 : layoutPointerBytes body.layouts = 8 := by rfl) :
     StepRelLM3_1 body m
       (copyStage1FullBytesNextAllocMap s.frame.locals allocMap srcIdx dstIdx countOp elemBytes)
       (stepMirFn body s)
       (Miri.Interpreter.Step.step (annealStepHooks body.localDecls body.layouts) () m) := by
-  obtain ⟨_, _, _, _, _, hcal, hcs, hprot, _, hbor_eq, halloc, _⟩ := id hstate
+  obtain ⟨tf, hframes, _, _, _, hcal, hcs, hprot, _, hbor_eq, halloc, _⟩ := id hstate
+  have hcnt_eval := evalOperand_wellTypedCount_eq hcountInt (hcountOp tf hframes) hcnt_pre
+  have hcnt_wf : countScalarWellFormed 8 countSc = true :=
+    copyCount_wellFormed_lm3_1 hstate hframes hcountInt (hcountOp tf hframes) hcnt_pre
   let srcBytes := integerKindByteWidth srcKind
   obtain ⟨hrig_s, _, hvalid_s⟩ := hsrcInt.size_spec body.layouts
   obtain ⟨hrig_d, _, _⟩ := hdstInt.size_spec body.layouts
@@ -9063,7 +10771,7 @@ theorem step_intrinsic_copyNonOverlapping_stage1_full_bytes_distinct_int_simulat
       hsrc_val hdst_val hoff0_s hoff0_d hcnt_pre hcnt_pos hfull hlook_s hlook_d
       hperm_s hperm_d hne_tag hne_loc hunion_s hunion_d
       hslot_s hslot_d hdecl_s hint_s hdecl_d hint_d hrig_d' hsrc_pos hsc_sz hsc_lt
-      (by rw [hc1]; rfl) hcs
+      (by rw [hc1]; rfl) hcs hptr8 hcnt_eval hcnt_wf ⟨_, hres⟩
     rw [hmap_eq, hst_eq]
     exact .step _ m' hrel_lm
   | false =>
@@ -9095,7 +10803,7 @@ theorem step_intrinsic_copyNonOverlapping_stage1_full_bytes_distinct_int_simulat
       hsrc_val hdst_val hoff0_s hoff0_d hcnt_pre hcnt_pos hfull hlook_s hlook_d
       hperm_s hperm_d hne_tag hne_loc hunion_s hunion_d
       hslot_s hslot_d hdecl_s hint_s hdecl_d hint_d hrig_d' hsrc_pos hsc_sz hsc_lt
-      (by simp only [hc1, Bool.false_eq_true, ↓reduceIte]; exact hbor_slice) hcs
+      (by simp only [hc1, Bool.false_eq_true, ↓reduceIte]; exact hbor_slice) hcs hptr8 hcnt_eval hcnt_wf ⟨_, hres⟩
     rw [hmap_st_eq, hst_eq]
     exact .step _ m' (hrel_lm.perm_map
       (fun x => x.updateOnRead e_s.localIdx srcPtr.tag)

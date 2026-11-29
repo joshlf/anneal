@@ -65,6 +65,14 @@ def advanceStmt
   }
 
 /--
+Test whether `bytes` contains any `AbstractByte.uninit` byte.
+-/
+def hasUninitByte : List AbstractByte → Bool
+  | .nil => false
+  | .uninit :: _ => true
+  | .init _ _ :: rest => hasUninitByte rest
+
+/--
 Concatenate two `List Value` sequences.
 -/
 @[reducible]
@@ -133,14 +141,15 @@ a single pointee layout entry in `TypeLayout.fieldLayouts`.
 
 Reference (`compiler/rustc_abi/src/lib.rs` at commit
 `14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
-<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_abi/src/lib.rs#L1705-L1725>
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_abi/src/lib.rs#L2102-L2122>
 
-> "pub struct LayoutData<FieldIdx, VariantIdx> {
+> "pub struct LayoutData<FieldIdx: Idx, VariantIdx: Idx> {
+>     /// Says where the fields are located within the layout.
 >     pub fields: FieldsShape<FieldIdx>,
+> ...
 >     pub variants: Variants<FieldIdx, VariantIdx>,
->     pub abi: BackendRepr,
->     ...
-> }"
+> ...
+>     pub backend_repr: BackendRepr,"
 -/
 @[reducible]
 def operandPointeeTy
@@ -541,9 +550,34 @@ def padUnionAbstractBytes
     appendAbstractBytes bs (replicateUninitBytes (Nat.sub targetBytes len))
 
 /--
+Extract raw overlay bytes from the trailing element of a union aggregate's
+`fieldVals` when it is a `unionBytes`-element lossless raw-byte carrier
+`.aggregate 0 rawVals`.
+
+Reference (The Rust Reference 1.98.0, "Unions"):
+<https://doc.rust-lang.org/1.98.0/reference/items/unions.html>
+
+> "The key property of unions is that all fields of a union share common
+> storage. As a result, writes to one field of a union can overwrite its other
+> fields, and size of a union is determined by the size of its largest field."
+
+Modeling choice (`agent_docs/trusted-rust.md`): Reads the trailing lossless
+raw-byte overlay slot appended by `overlayRawAbstractByteVals`.
+-/
+def trailingUnionOverlayBytes? (unionBytes : Nat) : List Value → Option (List AbstractByte)
+  | .nil => .none
+  | .aggregate 0 rawVals :: .nil =>
+    match Nat.beq (length rawVals) unionBytes with
+    | true => decodeRawAbstractByteVals? rawVals
+    | false => .none
+  | _ :: .nil => .none
+  | _ :: rest => trailingUnionOverlayBytes? unionBytes rest
+
+/--
 Encode the `unionBytes`-byte storage image of a union local from its populated
-`fieldVals`, padding any uninitialized byte positions up to `unionBytes` with
-`AbstractByte.uninit`.
+`fieldVals`, preserving any lossless raw-byte overlay (including full
+`PtrByteFrag` metadata and invalid scalar bit patterns) and padding any
+uninitialized byte positions up to `unionBytes` with `AbstractByte.uninit`.
 
 Reference (The Rust Reference, "Unions"):
 <https://doc.rust-lang.org/1.98.0/reference/items/unions.html>
@@ -557,46 +591,63 @@ def encodeUnionStorageBytes
     (layouts : LayoutTable)
     (unionBytes : Nat)
     (fieldTarget : Option (Nat × Ty × Nat))
-    (fieldVals : List Value) :
+    (fieldVals : List Value)
+    (unionLayoutIdxOpt : Option Nat := .none) :
     List AbstractByte :=
-  let baseBytes : List AbstractByte :=
-    match fieldVals with
-    | .nil => replicateUninitBytes unionBytes
-    | _ :: _ =>
-      match
-        encodeUnionFieldsWith
-          (encodeUntypedValueToBytes defaultCodecFuel)
-          unionBytes
-          fieldVals
-      with
-      | .some bs => padUnionAbstractBytes unionBytes bs
-      | .none => replicateUninitBytes unionBytes
-  match fieldTarget with
-  | .none => baseBytes
-  | .some (fIdx, fTy, fBytes) =>
-    match Nat.beq fBytes 0 with
-    | true => baseBytes
-    | false =>
-      match get? fieldVals fIdx with
+  let layoutEncodedOpt : Option (List AbstractByte) :=
+    match unionLayoutIdxOpt with
+    | .some uIdx =>
+      match encodeByLayoutIdxAux 8 layouts uIdx (.aggregate 0 fieldVals) with
+      | .some bs => .some (padUnionAbstractBytes unionBytes bs)
+      | .none => .none
+    | .none => .none
+  match layoutEncodedOpt with
+  | .some bs => bs
+  | .none =>
+    match trailingUnionOverlayBytes? unionBytes fieldVals with
+    | .some rawBs => rawBs
+    | .none =>
+      let baseBytes : List AbstractByte :=
+        match fieldVals with
+        | .nil => replicateUninitBytes unionBytes
+        | _ :: _ =>
+          match
+            encodeUnionFieldsWith
+              (encodeUntypedValueToBytes defaultCodecFuel)
+              unionBytes
+              fieldVals
+          with
+          | .some bs => padUnionAbstractBytes unionBytes bs
+          | .none => replicateUninitBytes unionBytes
+      match fieldTarget with
       | .none => baseBytes
-      | .some .unit => baseBytes
-      | .some fv =>
-        let typedOpt : Option (List AbstractByte) :=
-          match encodeValueToBytes defaultCodecFuel layouts fTy fv with
-          | .some bs => .some bs
-          | .none =>
-            match encodeUntypedValueToBytes defaultCodecFuel fv with
-            | .some bs =>
-              match Nat.beq (length bs) fBytes with
-              | true => .some bs
-              | false => .none
-            | .none => .none
-        match typedOpt with
-        | .some fieldBs =>
-          match writeAbstractBytesAt baseBytes 0 fieldBs with
-          | .some merged => merged
+      | .some (fIdx, fTy, fBytes) =>
+        match Nat.beq fBytes 0 with
+        | true => baseBytes
+        | false =>
+          match get? fieldVals fIdx with
           | .none => baseBytes
-        | .none => baseBytes
+          | .some .unit => baseBytes
+          | .some fv =>
+            let typedOpt : Option (List AbstractByte) :=
+              match encodeTypedValueToBytes layouts fTy fv with
+              | .some bs => .some bs
+              | .none =>
+                match encodeValueToBytes defaultCodecFuel layouts fTy fv with
+                | .some bs => .some bs
+                | .none =>
+                  match encodeUntypedValueToBytes defaultCodecFuel fv with
+                  | .some bs =>
+                    match Nat.beq (length bs) fBytes with
+                    | true => .some bs
+                    | false => .none
+                  | .none => .none
+            match typedOpt with
+            | .some fieldBs =>
+              match writeAbstractBytesAt baseBytes 0 fieldBs with
+              | .some merged => merged
+              | .none => baseBytes
+            | .none => baseBytes
 
 /--
 Reset a union aggregate's `fields` list when its storage contains uninitialized
@@ -610,6 +661,107 @@ def resetUnionFields (fields : List Value) : List Value :=
   | .unit :: _ => .unit :: .nil
   | .aggregate .zero .nil :: _ => .aggregate .zero .nil :: .nil
   | _ => .nil
+
+/--
+Whether `k` is a non-pointer primitive scalar (`bool`, `char`, integer, or float)
+that must not receive a provenance-bearing `Value.ptr` directly without passing
+through `Ptr2IntTransmutePolicy` byte conversion.
+-/
+@[reducible]
+def isNonPtrPrimitiveKind : RigidTy → Bool
+  | .bool | .char | .int _ | .uint _ | .float _ => true
+  | _ => false
+
+/--
+Convert a copied single-element value `copiedVal` from `srcPt` to `dstEffTy`
+without forging pointer provenance, without letting pointer provenance leak
+into a non-pointer integer destination (even under matching pointee shapes),
+and without triggering premature write-time UB on invalid scalar bit patterns
+(`Kani#5205` / `#5196`).
+
+Reference (`core::ptr::copy_nonoverlapping` documentation, Rust 1.98.0):
+<https://doc.rust-lang.org/1.98.0/core/ptr/fn.copy_nonoverlapping.html>
+
+> "The copy is \"untyped\" in the sense that data may be uninitialized or
+> otherwise violate the requirements of `T`. The initialization state is
+> preserved exactly."
+
+Reference (`core::mem::transmute` documentation, Rust 1.98.0):
+<https://doc.rust-lang.org/1.98.0/core/mem/fn.transmute.html>
+
+> "Transmuting pointers to integers in a const context is undefined behavior,
+> unless the pointer was originally created from an integer."
+-/
+def convertCopySingleValue?
+    (layouts : LayoutTable)
+    (srcPtOpt dstPtOpt dstPlaceTyOpt : Option Ty)
+    (copiedVal : Value)
+    (srcLayouts : LayoutTable := layouts) :
+    Option Value :=
+  let effDstTyOpt : Option Ty :=
+    match dstPlaceTyOpt with
+    | .some t => .some t
+    | .none => dstPtOpt
+  let encodeCopied (sTyOpt : Option Ty) : Option (List AbstractByte) :=
+    match sTyOpt with
+    | .some sTy =>
+      match encodeTypedValueToBytes srcLayouts sTy copiedVal with
+      | .some bs => .some bs
+      | .none => encodeUntypedValueToBytes defaultCodecFuel copiedVal
+    | .none => encodeUntypedValueToBytes defaultCodecFuel copiedVal
+  match srcPtOpt, effDstTyOpt with
+  | .some srcPt, .some dstTy =>
+    let directProvLeak : Bool :=
+      Bool.and (valueHasProv copiedVal) (isNonPtrPrimitiveKind dstTy.kind)
+    let needsByteConvert : Bool :=
+      Bool.or directProvLeak (Bool.not (sameRigidTyShape srcPt.kind dstTy.kind))
+    match needsByteConvert with
+    | false =>
+      match dstTy.kind, copiedVal with
+      | .adt _ _, .scalar _ | .adt _ _, .ptr _ _ =>
+        match encodeCopied (.some srcPt) with
+        | .some bs => decodeUntypedStorageBytes defaultCodecFuel layouts dstTy bs .strictUcg630Ub
+        | .none => .none
+      | _, _ => .some copiedVal
+    | true =>
+      match encodeCopied (.some srcPt) with
+      | .some bs =>
+        match rigidTyByteSize layouts dstTy with
+        | .some dSz =>
+          match Nat.beq (length bs) dSz with
+          | true => decodeUntypedStorageBytes defaultCodecFuel layouts dstTy bs .strictUcg630Ub
+          | false =>
+            match tyByteSize .nil layouts dstTy with
+            | .some dSzTarget =>
+              match Nat.beq (length bs) dSzTarget with
+              | true => decodeUntypedStorageBytes defaultCodecFuel layouts dstTy bs .strictUcg630Ub
+              | false => .none
+            | .none => .none
+        | .none =>
+          match tyByteSize .nil layouts dstTy with
+          | .some dSzTarget =>
+            match Nat.beq (length bs) dSzTarget with
+            | true => decodeUntypedStorageBytes defaultCodecFuel layouts dstTy bs .strictUcg630Ub
+            | false => .none
+          | .none =>
+            match directProvLeak with
+            | true => .none
+            | false => .some copiedVal
+      | .none =>
+        match directProvLeak with
+        | true => .none
+        | false =>
+          match tyByteSize .nil layouts srcPt, tyByteSize .nil layouts dstTy with
+          | .some sSz, .some dSz =>
+            match Nat.beq sSz dSz with
+            | false => .none
+            | true => .none
+          | _, _ => .some copiedVal
+  | .none, .some dstTy =>
+    match Bool.and (valueHasProv copiedVal) (isNonPtrPrimitiveKind dstTy.kind) with
+    | true => .none
+    | false => .some copiedVal
+  | _, .none => .some copiedVal
 
 /--
 Evaluate the single-element direct value copy branch (`count == 1` and
@@ -664,44 +816,19 @@ def evalCopySingleDirect
           local_ := dstEntry.targetLocal
           projection := dstEntry.targetProjection
         }
+        let dstPlaceTyOpt : Option Ty :=
+          match get? locals₃ dstPlace.local_ with
+          | .some _ => placeTyResolved localDecls layouts dstPlace
+          | .none => .none
+        let srcPtOpt := operandPointeeTy localDecls layouts src
+        let dstPtOpt := operandPointeeTy localDecls layouts dst
         let convertedOpt : Option Value :=
-          match
-            operandPointeeTy localDecls layouts src,
-            operandPointeeTy localDecls layouts dst
-          with
-          | .some srcPt, .some dstPt =>
-            match sameRigidTyShape srcPt.kind dstPt.kind with
-            | true => .some copiedVal
-            | false =>
-              match
-                rigidTyByteSize layouts srcPt,
-                rigidTyByteSize layouts dstPt
-              with
-              | .some sSz, .some dSz =>
-                match Nat.beq sSz dSz with
-                | false => .none
-                | true =>
-                  match
-                    encodeValueToBytes
-                      defaultCodecFuel
-                      layouts
-                      srcPt
-                      copiedVal
-                  with
-                  | .some bs =>
-                    decodeValueFromBytes
-                      defaultCodecFuel
-                      layouts
-                      dstPt
-                      bs
-                  | .none => .none
-              | _, _ => .some copiedVal
-          | _, _ => .some copiedVal
+          convertCopySingleValue? layouts srcPtOpt dstPtOpt dstPlaceTyOpt copiedVal
         match convertedOpt with
         | .none => MirStepNode.fail .ub
         | .some finalVal =>
           match
-            writePlaceValue
+            writePlaceValueUntyped
               locals₃
               s.memory.borrows
               dstPlace
@@ -745,21 +872,7 @@ def evalCopySingleDirect
                     with
                     | .none => finalVal
                     | .some bs =>
-                      match
-                        decodeArrayChunksWith
-                          (fun chunk =>
-                            decodeValueFromBytes
-                              defaultCodecFuel
-                              layouts
-                              { kind := .uint .u8, layoutIdx := 0 }
-                              chunk)
-                          1
-                          (length bs)
-                          bs
-                      with
-                      | .some copiedBytes =>
-                        .aggregate 0 (spliceValues copiedBytes 0 dstElems)
-                      | .none => finalVal
+                      .aggregate 0 (spliceValues (encodeRawAbstractByteVals bs) 0 dstElems)
                 | _, _ => finalVal
               let callerWriteRes : PlaceWriteResult :=
                 match dstPlace.projection with
@@ -827,9 +940,9 @@ def evalCopySingleDirect
 
 /--
 Write `newVal` to `dstPlace` in `locals₃` (or `s.memory.callerLocals` when
-`dstPlace.local_` indexes a caller local), invalidate conflicting Tree Borrows
-tags on `dstTargetLocal` relative to `dstTag`, and advance `s` to the next
-statement.
+`dstPlace.local_` indexes a caller local) via `writePlaceValueUntyped`,
+invalidate conflicting Tree Borrows tags on `dstTargetLocal` relative to
+`dstTag`, and advance `s` to the next statement.
 -/
 def commitCopyDstPlaceWrite
     (s : MachineState)
@@ -842,7 +955,7 @@ def commitCopyDstPlaceWrite
     (layouts : LayoutTable := emptyLayoutTable) :
     MirStepNode :=
   match
-    writePlaceValue
+    writePlaceValueUntyped
       locals₃
       s.memory.borrows
       dstPlace
@@ -938,15 +1051,17 @@ Evaluate `copy_nonoverlapping` (`countBits > 0`) when `src`, `dst`, or both
 address a `FieldsShape.union` local (`srcUnionOpt` / `dstUnionOpt`).
 
 Enforces pointer alignment (`isAlignedOffset`), place and union byte bounds,
-non-overlap (`rangesDisjoint`), and Rust typed-memory bit-validity:
-- Uninitialized union bytes (`AbstractByte.uninit`) may be copied into a union
-  destination (`dstUnionOpt = .some _`), updating `dst` to its decoded typed
-  field/union value when all required bytes are valid or resetting `dst` to its
-  uninitialized union representation via `resetUnionFields` when `.uninit` bytes
-  remain.
-- Copying uninitialized union bytes into a non-union destination
-  (`dstUnionOpt = .none`) fails closed with `MirStepNode.fail .ub` unless every
-  uninitialized byte falls strictly within aggregate padding of `dst`'s layout.
+non-overlap (`rangesDisjoint`), UCG #558 pointer-byte fragment coherence
+without provenance forging, and read-time validity (`Kani#5205` / `#5196`):
+- Uninitialized union bytes (`AbstractByte.uninit`), invalid scalar bit
+  patterns, and intact or fragmented pointer bytes copied into a union
+  destination (`dstUnionOpt = .some _`) are preserved losslessly via
+  `decodeUnionBytesWithCountOpt`.
+- Copying into a non-union destination (`dstUnionOpt = .none`) uses
+  `decodeUntypedStorageBytes` (preserving `PtrByteFrag` in `[u8; N]`, never
+  forging pointer provenance, rejecting provenance into non-pointer scalars
+  under `.strictUcg630Ub`, and deferring `bool`/`char`/`Unaligned<bool>`
+  bit-validity checks to typed reads).
 
 Reference (`core::intrinsics::copy_nonoverlapping`, Rust 1.98.0):
 <https://doc.rust-lang.org/1.98.0/core/intrinsics/fn.copy_nonoverlapping.html>
@@ -971,10 +1086,10 @@ def evalCopyUnionBytes
     MirStepNode :=
   let elemBytesOpt : Option Nat :=
     match operandPointeeTy localDecls layouts src with
-    | .some pt => rigidTyByteSize layouts pt
+    | .some pt => tyByteSize localDecls layouts pt
     | .none =>
       match operandPointeeTy localDecls layouts dst with
-      | .some pt => rigidTyByteSize layouts pt
+      | .some pt => tyByteSize localDecls layouts pt
       | .none => .some 1
   match elemBytesOpt with
   | .none => MirStepNode.fail .ub
@@ -994,6 +1109,10 @@ def evalCopyUnionBytes
             | .init (.aggregate _ fs) => fs
             | .init otherVal => otherVal :: .nil
             | _ => .nil
+          let srcUnionLayoutIdxOpt : Option Nat :=
+            match get? localDecls srcEntry.targetLocal with
+            | .some decl => .some (resolveTyWithLocalDecls localDecls layouts decl.ty).layoutIdx
+            | .none => .none
           let srcEffStart :=
             Nat.add srcInfo.subBaseOffset srcPtr.offsetBytes
           let srcBoundsOk :=
@@ -1015,6 +1134,7 @@ def evalCopyUnionBytes
                 srcInfo.unionBytes
                 srcInfo.fieldTarget
                 srcFields
+                srcUnionLayoutIdxOpt
             match
               sliceAbstractBytes srcStorageBytes srcEffStart copyByteLen
             with
@@ -1055,14 +1175,12 @@ def evalCopyUnionBytes
               }
               let srcPlaceTyOpt : Option Ty :=
                 match srcInFrame with
-                | true => placeTy localDecls layouts srcPlace
+                | true => placeTyResolved localDecls layouts srcPlace
                 | false => .none
               let fullSrcBytesOpt : Option (List AbstractByte) :=
                 match srcPlaceTyOpt with
                 | .some sTy =>
-                  match
-                    encodeValueToBytes defaultCodecFuel layouts sTy srcSubVal
-                  with
+                  match encodeTypedValueToBytes layouts sTy srcSubVal with
                   | .some bs => .some bs
                   | .none =>
                     encodeUntypedValueToBytes defaultCodecFuel srcSubVal
@@ -1095,6 +1213,10 @@ def evalCopyUnionBytes
             | .init (.aggregate vIdx fs) => (vIdx, fs)
             | .init otherVal => (0, otherVal :: .nil)
             | _ => (0, .nil)
+          let dstUnionLayoutIdxOpt : Option Nat :=
+            match get? localDecls dstEntry.targetLocal with
+            | .some decl => .some (resolveTyWithLocalDecls localDecls layouts decl.ty).layoutIdx
+            | .none => .none
           let dstEffStart :=
             Nat.add dstInfo.subBaseOffset dstPtr.offsetBytes
           let dstBoundsOk :=
@@ -1129,50 +1251,64 @@ def evalCopyUnionBytes
                 dstInfo.unionBytes
                 dstInfo.fieldTarget
                 dstFields
+                dstUnionLayoutIdxOpt
             match
               writeAbstractBytesAt dstStorageBytes dstEffStart copiedBytes
             with
             | .none => MirStepNode.fail .ub
             | .some updatedUnionBytes =>
+              let losslessUnionOpt : Option Value :=
+                match dstUnionLayoutIdxOpt with
+                | .some uIdx =>
+                  match LayoutTable.lookup layouts uIdx with
+                  | .some { isUninhabited := false, variants := .single 0, fields := .union count, .. } =>
+                    decodeUnionBytesWithCountOpt layouts uIdx count updatedUnionBytes
+                  | _ => .none
+                | .none => .none
               let newUnionVal : Value :=
-                match dstInfo.fieldTarget with
-                | .some (dstFieldIdx, dstFieldTy, dstFieldBytes) =>
-                  match
-                    sliceAbstractBytes updatedUnionBytes 0 dstFieldBytes
-                  with
-                  | .some updatedFieldBytes =>
+                match losslessUnionOpt with
+                | .some unionVal => unionVal
+                | .none =>
+                  match dstInfo.fieldTarget with
+                  | .some (dstFieldIdx, dstFieldTy, dstFieldBytes) =>
                     match
-                      decodeValueFromBytes
-                        defaultCodecFuel
-                        layouts
-                        dstFieldTy
-                        updatedFieldBytes
+                      sliceAbstractBytes updatedUnionBytes 0 dstFieldBytes
                     with
-                    | .some decodedFieldVal =>
-                      Value.aggregate
-                        dstVar
-                        (setOrExtendFields
-                          (resetUnionFields dstFields)
-                          dstFieldIdx
-                          decodedFieldVal)
+                    | .some updatedFieldBytes =>
+                      match
+                        decodeUntypedStorageBytes
+                          defaultCodecFuel
+                          layouts
+                          dstFieldTy
+                          updatedFieldBytes
+                          .strictUcg630Ub
+                      with
+                      | .some decodedFieldVal =>
+                        Value.aggregate
+                          dstVar
+                          (setOrExtendFields
+                            (resetUnionFields dstFields)
+                            dstFieldIdx
+                            decodedFieldVal)
+                      | .none =>
+                        Value.aggregate dstVar (resetUnionFields dstFields)
                     | .none =>
                       Value.aggregate dstVar (resetUnionFields dstFields)
                   | .none =>
-                    Value.aggregate dstVar (resetUnionFields dstFields)
-                | .none =>
-                  let decodedRootOpt : Option Value :=
-                    match get? localDecls dstEntry.targetLocal with
-                    | .some decl =>
-                      decodeValueFromBytes
-                        defaultCodecFuel
-                        layouts
-                        decl.ty
-                        updatedUnionBytes
-                    | .none => .none
-                  match decodedRootOpt with
-                  | .some decodedUnionVal => decodedUnionVal
-                  | .none =>
-                    Value.aggregate dstVar (resetUnionFields dstFields)
+                    let decodedRootOpt : Option Value :=
+                      match get? localDecls dstEntry.targetLocal with
+                      | .some decl =>
+                        decodeUntypedStorageBytes
+                          defaultCodecFuel
+                          layouts
+                          (resolveTyWithLocalDecls localDecls layouts decl.ty)
+                          updatedUnionBytes
+                          .strictUcg630Ub
+                      | .none => .none
+                    match decodedRootOpt with
+                    | .some decodedUnionVal => decodedUnionVal
+                    | .none =>
+                      Value.aggregate dstVar (resetUnionFields dstFields)
               match
                 set? locals₃ dstEntry.targetLocal (.init newUnionVal)
               with
@@ -1223,7 +1359,7 @@ def evalCopyUnionBytes
             | .none => false
           let dstLocalPlaceTy : Option Ty :=
             match dstInFrame with
-            | true => placeTy localDecls layouts dstPlace
+            | true => placeTyResolved localDecls layouts dstPlace
             | false => .none
           let dstIsAdt : Bool :=
             match dstLocalPlaceTy with
@@ -1249,17 +1385,18 @@ def evalCopyUnionBytes
           | .some .uninit =>
             match dstPlace.projection, Nat.beq dstStart 0, dstTargetTyOpt with
             | .nil, true, .some dstPt =>
-              match rigidTyByteSize layouts dstPt with
+              match tyByteSize localDecls layouts dstPt with
               | .some dstBytes =>
                 match Nat.beq copyByteLen dstBytes with
                 | false => MirStepNode.fail .ub
                 | true =>
                   match
-                    decodeValueFromBytes
+                    decodeUntypedStorageBytes
                       defaultCodecFuel
                       layouts
                       dstPt
                       copiedBytes
+                      .strictUcg630Ub
                   with
                   | .some decodedVal =>
                     commitCopyDstPlaceWrite
@@ -1285,17 +1422,18 @@ def evalCopyUnionBytes
             | .ub =>
               match Nat.beq dstStart 0, dstTargetTyOpt with
               | true, .some dstPt =>
-                match rigidTyByteSize layouts dstPt with
+                match tyByteSize localDecls layouts dstPt with
                 | .some dstBytes =>
                   match Nat.beq copyByteLen dstBytes with
                   | false => MirStepNode.fail .ub
                   | true =>
                     match
-                      decodeValueFromBytes
+                      decodeUntypedStorageBytes
                         defaultCodecFuel
                         layouts
                         dstPt
                         copiedBytes
+                        .strictUcg630Ub
                     with
                     | .some decodedVal =>
                       commitCopyDstPlaceWrite
@@ -1321,41 +1459,35 @@ def evalCopyUnionBytes
                   with
                   | false => .none
                   | true =>
-                    match
-                      decodeArrayChunksWith
-                        (fun chunk =>
-                          decodeValueFromBytes
-                            defaultCodecFuel
-                            layouts
-                            { kind := .uint .u8, layoutIdx := 0 }
-                            chunk)
-                        1
-                        copyByteLen
-                        copiedBytes
-                    with
-                    | .some decodedByteVals =>
+                    match hasUninitByte copiedBytes with
+                    | true => .none
+                    | false =>
                       .some
                         (.aggregate 0
-                          (spliceValues decodedByteVals dstStart dstElems))
-                    | .none => .none
+                          (spliceValues (encodeRawAbstractByteVals copiedBytes) dstStart dstElems))
                 | _, _ => .none
               match dstTargetTyOpt with
               | .some dstPt =>
-                match
-                  encodeValueToBytes defaultCodecFuel layouts dstPt dstSubVal
-                with
+                let dstOldBytesOpt : Option (List AbstractByte) :=
+                  match encodeTypedValueToBytes layouts dstPt dstSubVal with
+                  | .some bs => .some bs
+                  | .none => encodeUntypedValueToBytes defaultCodecFuel dstSubVal
+                match dstOldBytesOpt with
                 | .some dstOldBytes =>
                   match
                     writeAbstractBytesAt dstOldBytes dstStart copiedBytes
                   with
                   | .none => MirStepNode.fail .ub
                   | .some updatedDstBytes =>
+                    let isPartialWrite : Bool := Nat.blt copyByteLen (length updatedDstBytes)
                     match
-                      decodeValueFromBytes
+                      decodeUntypedStorageBytes
                         defaultCodecFuel
                         layouts
                         dstPt
                         updatedDstBytes
+                        .strictUcg630Ub
+                        isPartialWrite
                     with
                     | .some decodedVal =>
                       commitCopyDstPlaceWrite
@@ -1614,7 +1746,10 @@ def elemsAreByteScalars : List Value → Bool
     match Nat.beq sc.sizeBytes 1 with
     | true => elemsAreByteScalars rest
     | false => false
-  | _ :: _ => false
+  | v :: rest =>
+    match isRawFragByteVal v with
+    | true => elemsAreByteScalars rest
+    | false => false
 
 /--
 One endpoint (`src` or `dst`) of a multi-element or sub-place
@@ -1695,9 +1830,17 @@ def copyPointeeSizesConflict
 
 /--
 Whether the place `⟨loc, proj⟩` of an active-frame local is statically a struct,
-enum, or tuple (`RigidTy.adt` / `RigidTy.tuple`), i.e. an aggregate whose
-`Value.aggregate 0 fields` representation is not a sequence of equally sized
-elements. `false` for caller-owned referents and untyped places.
+enum, tuple, or pointer (`RigidTy.adt` / `RigidTy.tuple` / `RigidTy.rawPtr` /
+`RigidTy.ref` / `RigidTy.fnPtr`), i.e. a place whose `Value.aggregate 0 fields`
+runtime representation (such as a 2-element wide pointer `[dataVal, metaVal]` or
+a raw-byte `PtrByteFrag` carrier) is not an element-indexable array or slice
+sequence. `false` for caller-owned referents and untyped places.
+
+Reference (The Rust Reference 1.98.0, "Type Layout — Pointers and references layout"):
+<https://doc.rust-lang.org/1.98.0/reference/type-layout.html#pointers-and-references-layout>
+
+> "Pointers to unsized types are sized. The size and alignment is guaranteed to
+> be at least equal to the size and alignment of a pointer to a sized type."
 -/
 @[reducible]
 def copyPlaceIsNonArrayAggregate
@@ -1713,6 +1856,9 @@ def copyPlaceIsNonArrayAggregate
     match placeTyResolved localDecls layouts { local_ := loc, projection := proj } with
     | .some { kind := .adt _ _, .. } => true
     | .some { kind := .tuple _, .. } => true
+    | .some { kind := .rawPtr _ _, .. } => true
+    | .some { kind := .ref _ _, .. } => true
+    | .some { kind := .fnPtr _ _ _ _, .. } => true
     | _ => false
 
 /--
@@ -2446,6 +2592,42 @@ def fieldLayoutsAllPrimitive (layouts : LayoutTable) : List Nat → Bool
     | _ => false
 
 /--
+Whether `k` is a thin pointer type (`.rawPtr`, `.ref`, or `.fnPtr` with sized
+pointee, i.e., not `.slice`, `.str`, or `.dynamic`).
+-/
+@[reducible]
+def isThinPtrCopyKind : RigidTy → Bool
+  | .fnPtr _ _ _ _ => true
+  | .rawPtr _ pointee | .ref _ pointee =>
+    match pointee with
+    | .slice _ | .str | .dynamic _ => false
+    | _ => true
+  | _ => false
+
+/--
+Whether `k` is any pointer type (`.fnPtr`, `.rawPtr`, or `.ref`, including both
+sized thin pointers of width `ptrBytes` and unsized wide pointers of width
+`2 * ptrBytes` to `[T]`, `str`, or `dyn Trait`).
+
+Reference (The Rust Reference 1.98.0, "Type Layout — Pointers and references layout"):
+<https://doc.rust-lang.org/1.98.0/reference/type-layout.html#pointers-and-references-layout>
+
+> "Pointers to sized types have the same size and alignment as usize."
+> "Pointers to unsized types are sized. The size and alignment is guaranteed to
+> be at least equal to the size and alignment of a pointer to a sized type."
+
+Modeling choice (`agent_docs/trusted-rust.md`): `encodeTypedValueToBytes` and
+`decodeUntypedStorageBytes` / `decodePtrBytesNoForge` represent both thin
+(`ptrBytes`) and wide (`2 * ptrBytes`) pointers as exact little-endian
+`PtrByteFrag` byte images (data pointer half followed by slice/`str` length
+scalar or `dyn` vtable pointer half).
+-/
+@[reducible]
+def isPtrCopyKind : RigidTy → Bool
+  | .fnPtr _ _ _ _ | .rawPtr _ _ | .ref _ _ => true
+  | _ => false
+
+/--
 Whether `encodeValueToBytes defaultCodecFuel layouts ty v` produces the exact
 in-memory byte representation of `v : ty` without falling back to untyped
 declaration-order field concatenation (which ignores `repr(Rust)` field
@@ -2486,37 +2668,40 @@ def srcValHasExactByteEncoding
   match isLayoutIndepByteKind ty.kind with
   | true => true
   | false =>
-    match ty.kind with
-    | .tuple (kHead :: kTail) =>
-      match LayoutTable.lookup layouts ty.layoutIdx with
-      | .some l =>
-        match l.isUninhabited, l.fields with
-        | false, .arbitrary offsets _ =>
-          Bool.and
-            (Nat.beq (length offsets) (length (kHead :: kTail)))
-            (listAllLayoutIndepScalar (kHead :: kTail))
-        | _, _ => false
-      | .none => false
-    | .adt _ .nil =>
-      match LayoutTable.lookup layouts ty.layoutIdx with
-      | .some l =>
-        match l.isUninhabited, l.variants, l.fields with
-        | false, .single _, .primitive =>
-          match l.backendRepr, v with
-          | .scalar sl, .scalar _ =>
-            Bool.and (Nat.ble 1 l.size.bytes) (scalarLayoutIsNonPtr sl)
-          | _, _ => false
-        | false, .single _, .arbitrary .nil _ => Nat.beq l.size.bytes 0
-        | false, .single _, .arbitrary offsets _ =>
-          match v with
-          | .aggregate _ fieldVals =>
+    match isPtrCopyKind ty.kind with
+    | true => true
+    | false =>
+      match ty.kind with
+      | .tuple (kHead :: kTail) =>
+        match LayoutTable.lookup layouts ty.layoutIdx with
+        | .some l =>
+          match l.isUninhabited, l.fields with
+          | false, .arbitrary offsets _ =>
             Bool.and
-              (Nat.beq (length offsets) (length fieldVals))
-              (allNonPtrScalarOrUnitValues fieldVals)
-          | _ => false
-        | _, _, _ => false
-      | .none => false
-    | _ => false
+              (Nat.beq (length offsets) (length (kHead :: kTail)))
+              (listAllLayoutIndepScalar (kHead :: kTail))
+          | _, _ => false
+        | .none => false
+      | .adt _ _ =>
+        match LayoutTable.lookup layouts ty.layoutIdx with
+        | .some l =>
+          match l.isUninhabited, l.variants, l.fields with
+          | false, .single _, .primitive =>
+            match l.backendRepr, v with
+            | .scalar sl, .scalar _ =>
+              Bool.and (Nat.ble 1 l.size.bytes) (scalarLayoutIsNonPtr sl)
+            | _, _ => false
+          | false, .single _, .arbitrary .nil _ => Nat.beq l.size.bytes 0
+          | false, .single _, .arbitrary offsets _ =>
+            match v with
+            | .aggregate _ fieldVals =>
+              Bool.and
+                (Nat.beq (length offsets) (length fieldVals))
+                (allNonPtrScalarOrUnitValues fieldVals)
+            | _ => false
+          | _, _, _ => false
+        | .none => false
+      | _ => false
 
 /--
 Whether `decodeValueFromBytes defaultCodecFuel layouts ty bs` decodes `bs` into
@@ -2555,43 +2740,46 @@ def dstTyHasExactByteDecode
   match isLayoutIndepByteKind ty.kind with
   | true => true
   | false =>
-    match ty.kind with
-    | .tuple (kHead :: kTail) =>
-      match LayoutTable.lookup layouts ty.layoutIdx with
-      | .some l =>
-        match l.isUninhabited, l.fields with
-        | false, .arbitrary offsets _ =>
-          Bool.and
-            (Nat.beq (length offsets) (length (kHead :: kTail)))
-            (listAllLayoutIndepScalar (kHead :: kTail))
-        | _, _ => false
-      | .none => false
-    | .adt _ .nil =>
-      match LayoutTable.lookup layouts ty.layoutIdx with
-      | .some l =>
-        match l.isUninhabited, l.variants, l.fields with
-        | false, .single _, .primitive =>
-          match l.backendRepr with
-          | .scalar sl =>
-            Bool.and (Nat.ble 1 l.size.bytes) (scalarLayoutIsNonPtr sl)
-          | _ => false
-        | false, .single _, .arbitrary .nil _ => Nat.beq l.size.bytes 0
-        | false, .single _, .arbitrary offsets _ =>
-          match
+    match isPtrCopyKind ty.kind with
+    | true => true
+    | false =>
+      match ty.kind with
+      | .tuple (kHead :: kTail) =>
+        match LayoutTable.lookup layouts ty.layoutIdx with
+        | .some l =>
+          match l.isUninhabited, l.fields with
+          | false, .arbitrary offsets _ =>
             Bool.and
-              (Nat.beq (length l.fieldLayouts) (length offsets))
-              (fieldLayoutsAllPrimitive layouts l.fieldLayouts)
-          with
-          | true => true
-          | false =>
-            match offsets, l.backendRepr with
-            | _ :: .nil, .scalar s0 => scalarLayoutIsNonPtr s0
-            | _ :: _ :: .nil, .scalarPair s0 s1 =>
-              Bool.and (scalarLayoutIsNonPtr s0) (scalarLayoutIsNonPtr s1)
-            | _, _ => false
-        | _, _, _ => false
-      | .none => false
-    | _ => false
+              (Nat.beq (length offsets) (length (kHead :: kTail)))
+              (listAllLayoutIndepScalar (kHead :: kTail))
+          | _, _ => false
+        | .none => false
+      | .adt _ _ =>
+        match LayoutTable.lookup layouts ty.layoutIdx with
+        | .some l =>
+          match l.isUninhabited, l.variants, l.fields with
+          | false, .single _, .primitive =>
+            match l.backendRepr with
+            | .scalar sl =>
+              Bool.and (Nat.ble 1 l.size.bytes) (scalarLayoutIsNonPtr sl)
+            | _ => false
+          | false, .single _, .arbitrary .nil _ => Nat.beq l.size.bytes 0
+          | false, .single _, .arbitrary offsets _ =>
+            match
+              Bool.and
+                (Nat.beq (length l.fieldLayouts) (length offsets))
+                (fieldLayoutsAllPrimitive layouts l.fieldLayouts)
+            with
+            | true => true
+            | false =>
+              match offsets, l.backendRepr with
+              | _ :: .nil, .scalar s0 => scalarLayoutIsNonPtr s0
+              | _ :: _ :: .nil, .scalarPair s0 s1 =>
+                Bool.and (scalarLayoutIsNonPtr s0) (scalarLayoutIsNonPtr s1)
+              | _, _ => false
+          | _, _, _ => false
+        | .none => false
+      | _ => false
 
 /--
 Byte-level path of a multi-element or sub-place `copy_nonoverlapping` when at
@@ -2655,6 +2843,29 @@ exact captured byte layout (such as enums, layout-free tuples/structs, or
 untyped caller-owned aggregates), and raw-byte pointer reinterpretation fail
 closed with `.unsupported`; a copy between two pointers with the same tag is
 undefined behavior as in the single-element path.
+
+Target pointer width: a thin-pointer destination (`isThinPtrCopyKind`) has the
+target pointer width `layoutPointerBytes layouts` (4 bytes on a 32-bit target),
+both for the partial-pointer-fragment window check and for the whole-value
+decode, so an in-order `copy_nonoverlapping::<u8>` of all 4 bytes of a 32-bit
+pointer into a `*const T` place decodes the coherent `PtrByteFrag` image back
+to the pointer instead of failing the size comparison against a 64-bit width.
+
+Reference (The Rust Reference 1.98.0, "Type Layout — Primitive data layout"):
+<https://doc.rust-lang.org/1.98.0/reference/type-layout.html#primitive-data-layout>
+
+> "usize and isize have a size big enough to contain every address on the
+> target platform. For example, on a 32 bit target, this is 4 bytes, and on a
+> 64 bit target, this is 8 bytes."
+
+Reference (The Rust Reference 1.98.0, "Type Layout — Pointers and references layout"):
+<https://doc.rust-lang.org/1.98.0/reference/type-layout.html#pointers-and-references-layout>
+
+> "Pointers to sized types have the same size and alignment as usize."
+
+Modeling choice (`agent_docs/trusted-rust.md`): on 64-bit targets the thin
+pointer width `layoutPointerBytes layouts = 8` equals `rigidTyByteSize`, so the
+64-bit cases are unchanged.
 -/
 def copyBytesSubplace
     (localDecls : List LocalDecl)
@@ -2706,8 +2917,27 @@ def copyBytesSubplace
       match resolveBorrowProjectionElems locals dstEp.entry.targetProjection with
       | .some rp => normalizeSubsliceProjections rp
       | .none => dstEp.entry.targetProjection
+    let srcSubPlaceTyOpt : Option Ty :=
+      match get? locals srcEp.entry.targetLocal with
+      | .some _ =>
+        placeTyResolved
+          localDecls
+          layouts
+          { local_ := srcEp.entry.targetLocal
+            projection := srcEp.entry.targetProjection }
+      | .none => .none
+    let srcSubSliceOk : Bool :=
+      match expBytesOpt, srcSubPlaceTyOpt with
+      | .some expB, .some srcTy =>
+        match isPtrCopyKind srcTy.kind, tyByteSize localDecls layouts srcTy with
+        | true, .some sB =>
+          Bool.and
+            (Nat.ble (Nat.add srcEp.ptr.offsetBytes expB) sB)
+            (Bool.or (Nat.blt 0 srcEp.ptr.offsetBytes) (Nat.blt expB sB))
+        | _, _ => false
+      | _, _ => false
     let wholeSrc : Option (Value × List ProjectionElem × Option (List ProjectionElem × List Value)) :=
-      match Nat.beq srcEp.ptr.offsetBytes 0, srcEp.rootValOpt with
+      match Bool.or (Nat.beq srcEp.ptr.offsetBytes 0) srcSubSliceOk, srcEp.rootValOpt with
       | true, .some srcRootVal =>
         match readProjectedValue locals srcRootVal srcEp.entry.targetProjection with
         | .ok srcSubVal => .some (srcSubVal, srcResolvedProj, .none)
@@ -2759,36 +2989,57 @@ def copyBytesSubplace
                 | _ => false
             match ekExact with
             | true =>
-              encodeValueToBytes
-                defaultCodecFuel
-                layouts
-                { kind := .array ek (length slicedElems), layoutIdx := unresolvedLayoutIdx layouts }
-                sVal
+              match
+                encodeValueToBytes
+                  defaultCodecFuel
+                  layouts
+                  { kind := .array ek (length slicedElems), layoutIdx := unresolvedLayoutIdx layouts }
+                  sVal
+              with
+              | .some bs => .some bs
+              | .none =>
+                match ek with
+                | .uint .u8 | .int .i8 => decodeRawAbstractByteVals? slicedElems
+                | _ => .none
             | false => .none
           | .none =>
             match allNonPtrScalarOrUnitValues slicedElems with
             | true => encodeUntypedValueToBytes defaultCodecFuel sVal
             | false => .none
         | .none =>
-          let srcPlaceTyOpt : Option Ty :=
-            match get? locals srcEp.entry.targetLocal with
-            | .some _ =>
-              placeTyResolved
-                localDecls
-                layouts
-                { local_ := srcEp.entry.targetLocal
-                  projection := srcEp.entry.targetProjection }
-            | .none => .none
-          match srcPlaceTyOpt with
-          | .some srcTy =>
-            match srcValHasExactByteEncoding layouts srcTy sVal with
-            | true => encodeValueToBytes defaultCodecFuel layouts srcTy sVal
-            | false => .none
-          | .none =>
-            match sVal with
-            | .scalar _ => encodeUntypedValueToBytes defaultCodecFuel sVal
-            | .unit => encodeUntypedValueToBytes defaultCodecFuel sVal
-            | _ => .none
+          let rawFullBsOpt : Option (List AbstractByte) :=
+            match srcSubPlaceTyOpt with
+            | .some srcTy =>
+              match srcValHasExactByteEncoding layouts srcTy sVal with
+              | true =>
+                match encodeTypedValueToBytes layouts srcTy sVal with
+                | .some bs => .some bs
+                | .none =>
+                  match isPtrCopyKind srcTy.kind, sVal with
+                  | true, .aggregate 0 rawVals => decodeRawAbstractByteVals? rawVals
+                  | _, _ =>
+                    match srcTy.kind, sVal with
+                    | .array (.uint .u8) n, .aggregate 0 rawVals =>
+                      match Nat.beq (length rawVals) n with
+                      | true => decodeRawAbstractByteVals? rawVals
+                      | false => .none
+                    | .array (.int .i8) n, .aggregate 0 rawVals =>
+                      match Nat.beq (length rawVals) n with
+                      | true => decodeRawAbstractByteVals? rawVals
+                      | false => .none
+                    | _, _ => .none
+              | false => .none
+            | .none =>
+              match sVal with
+              | .scalar _ => encodeUntypedValueToBytes defaultCodecFuel sVal
+              | .unit => encodeUntypedValueToBytes defaultCodecFuel sVal
+              | _ => .none
+          match rawFullBsOpt with
+          | .none => .none
+          | .some fullBs =>
+            match srcSubSliceOk, expBytesOpt with
+            | true, .some expB => sliceAbstractBytes fullBs srcEp.ptr.offsetBytes expB
+            | _, _ => .some fullBs
       match bsOpt with
       | .none => .unsupported
       | .some bs =>
@@ -2842,125 +3093,209 @@ def copyBytesSubplace
               match Nat.ble (Nat.add effDstStart (length bs)) (length dstElems) with
               | false => .unsupported
               | true =>
-                match
-                  decodeArrayChunksWith
-                    (fun chunk =>
-                      decodeValueFromBytes
-                        defaultCodecFuel
-                        layouts
-                        { kind := .uint .u8, layoutIdx := 0 }
-                        chunk)
-                    1
-                    (length bs)
-                    bs
-                with
-                | .some copiedBytes =>
+                match hasUninitByte bs with
+                | true => .unsupported
+                | false =>
                   commit
                     { local_ := dstLocal, projection := dstParentProj }
-                    (.aggregate 0 (spliceValues copiedBytes effDstStart dstElems))
+                    (.aggregate 0 (spliceValues (encodeRawAbstractByteVals bs) effDstStart dstElems))
                     (copySliceWindowProj dstParentProj effDstStart (length bs) (length dstElems))
-                | .none => .unsupported
             | .none =>
-              match Nat.beq dstEp.ptr.offsetBytes 0 with
-              | false => .unsupported
-              | true =>
-                let dstPlaceTyOpt : Option Ty :=
-                  match get? locals dstLocal with
-                  | .some _ =>
-                    placeTyResolved
-                      localDecls
-                      layouts
-                      { local_ := dstLocal, projection := dstEp.entry.targetProjection }
-                  | .none => .none
-                let dstTargetTyOpt : Option Ty :=
-                  match dstPlaceTyOpt with
-                  | .some t => .some t
-                  | .none =>
-                    match dstEp.pointeeOpt, dstEp.rootValOpt with
-                    | .some pt, .some dstRootVal =>
-                      match
-                        readProjectedValue locals dstRootVal dstEp.entry.targetProjection,
-                        rigidTyByteSize layouts pt
-                      with
-                      | .ok dstSubVal, .some ptBytes =>
-                        let repExact : Bool :=
-                          match dstSubVal with
-                          | .scalar sc =>
-                            Bool.and
-                              (isLayoutIndepScalarKind pt.kind)
-                              (Nat.beq ptBytes sc.sizeBytes)
-                          | _ => false
-                        match repExact with
-                        | true => .some pt
-                        | false => .none
-                      | _, _ => .none
-                    | _, _ => .none
-                let decodeAt
-                    (tyOpt : Option Ty)
-                    (dstProj dstEffProj : List ProjectionElem) :
-                    Option CopySliceOutcome :=
-                  let canWriteToSlot : Bool :=
-                    match dstEp.rootValOpt, stripLeadingOpaqueCast dstProj with
-                    | .none, _ :: _ => false
-                    | _, _ => true
-                  match canWriteToSlot, tyOpt with
-                  | true, .some dstTy =>
-                    match dstTyHasExactByteDecode layouts dstTy with
+              let dstPlaceTyOpt : Option Ty :=
+                match get? locals dstLocal with
+                | .some _ =>
+                  placeTyResolved
+                    localDecls
+                    layouts
+                    { local_ := dstLocal, projection := dstEp.entry.targetProjection }
+                | .none => .none
+              let partialPtrDstOutcomeOpt : Option CopySliceOutcome :=
+                match dstPlaceTyOpt with
+                | .some dstTy =>
+                  match isPtrCopyKind dstTy.kind, tyByteSize localDecls layouts dstTy with
+                  | true, .some dstBytes =>
+                    match
+                      Bool.and
+                        (Nat.ble (Nat.add dstEp.ptr.offsetBytes (length bs)) dstBytes)
+                        (Bool.or (Nat.blt 0 dstEp.ptr.offsetBytes) (Nat.blt (length bs) dstBytes))
+                    with
                     | false => .none
                     | true =>
-                      match rigidTyByteSize layouts dstTy with
+                      let oldDstBytesOpt : Option (List AbstractByte) :=
+                        match dstEp.rootValOpt with
+                        | .none =>
+                          match stripLeadingOpaqueCast dstEp.entry.targetProjection with
+                          | .nil => .some (replicateUninitBytes dstBytes)
+                          | _ :: _ => .none
+                        | .some dstRootVal =>
+                          match readProjectedValue locals dstRootVal dstEp.entry.targetProjection with
+                          | .ok (.aggregate 0 rawVals) =>
+                            match decodeRawAbstractByteVals? rawVals with
+                            | .some rawBs => .some rawBs
+                            | .none => encodeTypedValueToBytes layouts dstTy (.aggregate 0 rawVals)
+                          | .ok dstSubVal => encodeTypedValueToBytes layouts dstTy dstSubVal
+                          | _ => .none
+                      match oldDstBytesOpt with
                       | .none => .none
-                      | .some dstBytes =>
-                        match Nat.beq (length bs) dstBytes with
-                        | false => .none
-                        | true =>
-                          match decodeValueFromBytes defaultCodecFuel layouts dstTy bs with
+                      | .some oldDstBytes =>
+                        match writeAbstractBytesAt oldDstBytes dstEp.ptr.offsetBytes bs with
+                        | .none => .none
+                        | .some mergedBytes =>
+                          match
+                            decodeUntypedStorageBytes
+                              defaultCodecFuel
+                              layouts
+                              dstTy
+                              mergedBytes
+                              .strictUcg630Ub
+                              true
+                          with
                           | .some decodedVal =>
                             .some
                               (commit
-                                { local_ := dstLocal, projection := dstProj }
+                                { local_ := dstLocal, projection := dstEp.entry.targetProjection }
                                 decodedVal
-                                dstEffProj)
+                                dstResolvedProj)
                           | .none => .none
                   | _, _ => .none
-                match decodeAt dstTargetTyOpt dstEp.entry.targetProjection dstResolvedProj with
-                | .some outcome => outcome
-                | .none =>
-                  match dstWinOpt with
-                  | .some (dstParentProj, .zero, _) =>
-                    let parentTyOpt : Option Ty :=
-                      match get? locals dstLocal with
-                      | .some _ =>
-                        placeTyResolved
-                          localDecls
-                          layouts
-                          { local_ := dstLocal, projection := dstParentProj }
-                      | .none => .none
-                    match decodeAt parentTyOpt dstParentProj dstParentProj with
-                    | .some outcome => outcome
-                    | .none => .unsupported
+                | .none => .none
+              match partialPtrDstOutcomeOpt with
+              | .some outcome => outcome
+              | .none =>
+                match Nat.beq dstEp.ptr.offsetBytes 0 with
+                | false => .unsupported
+                | true =>
+                  let dstTargetTyOpt : Option Ty :=
+                    match dstPlaceTyOpt with
+                    | .some t => .some t
+                    | .none =>
+                      match dstEp.pointeeOpt, dstEp.rootValOpt with
+                      | .some pt, .some dstRootVal =>
+                        match
+                          readProjectedValue locals dstRootVal dstEp.entry.targetProjection,
+                          rigidTyByteSize layouts pt
+                        with
+                        | .ok dstSubVal, .some ptBytes =>
+                          let repExact : Bool :=
+                            match dstSubVal with
+                            | .scalar sc =>
+                              Bool.and
+                                (isLayoutIndepScalarKind pt.kind)
+                                (Nat.beq ptBytes sc.sizeBytes)
+                            | _ => false
+                          match repExact with
+                          | true => .some pt
+                          | false => .none
+                        | _, _ => .none
+                      | _, _ => .none
+                  let decodeAt
+                      (tyOpt : Option Ty)
+                      (dstProj dstEffProj : List ProjectionElem) :
+                      Option CopySliceOutcome :=
+                    let canWriteToSlot : Bool :=
+                      match dstEp.rootValOpt, stripLeadingOpaqueCast dstProj with
+                      | .none, _ :: _ => false
+                      | _, _ => true
+                    match canWriteToSlot, tyOpt with
+                    | true, .some dstTy =>
+                      match dstTyHasExactByteDecode layouts dstTy with
+                      | false => .none
+                      | true =>
+                        match rigidTyByteSize layouts dstTy with
+                        | .none => .none
+                        | .some dstBytes =>
+                          match Nat.beq (length bs) dstBytes with
+                          | false =>
+                            match tyByteSize localDecls layouts dstTy with
+                            | .none => .none
+                            | .some dstBytesTarget =>
+                              match Nat.beq (length bs) dstBytesTarget with
+                              | false => .none
+                              | true =>
+                                match
+                                  decodeUntypedStorageBytes
+                                    defaultCodecFuel
+                                    layouts
+                                    dstTy
+                                    bs
+                                    .strictUcg630Ub
+                                with
+                                | .some decodedVal =>
+                                  .some
+                                    (commit
+                                      { local_ := dstLocal, projection := dstProj }
+                                      decodedVal
+                                      dstEffProj)
+                                | .none =>
+                                  match
+                                    Bool.and
+                                      (isNonPtrPrimitiveKind dstTy.kind)
+                                      (policyRejectsProv .strictUcg630Ub bs)
+                                  with
+                                  | true => .some .ub
+                                  | false => .none
+                          | true =>
+                            match
+                              decodeUntypedStorageBytes
+                                defaultCodecFuel
+                                layouts
+                                dstTy
+                                bs
+                                .strictUcg630Ub
+                            with
+                            | .some decodedVal =>
+                              .some
+                                (commit
+                                  { local_ := dstLocal, projection := dstProj }
+                                  decodedVal
+                                  dstEffProj)
+                            | .none =>
+                              match
+                                Bool.and
+                                  (isNonPtrPrimitiveKind dstTy.kind)
+                                  (policyRejectsProv .strictUcg630Ub bs)
+                              with
+                              | true => .some .ub
+                              | false => .none
+                    | _, _ => .none
+                  match decodeAt dstTargetTyOpt dstEp.entry.targetProjection dstResolvedProj with
+                  | .some outcome => outcome
                   | .none =>
-                    match dstEp.rootValOpt, splitLastConstantIndex? dstResolvedProj with
-                    | .none, .some (initProj, .zero, _) =>
-                      match
-                        stripLeadingOpaqueCast initProj,
-                        copyPlaceIsNonArrayAggregate localDecls layouts locals dstLocal initProj
-                      with
-                      | .nil, false =>
-                        let parentTyOpt : Option Ty :=
-                          match get? locals dstLocal with
-                          | .some _ =>
-                            placeTyResolved
-                              localDecls
-                              layouts
-                              { local_ := dstLocal, projection := initProj }
-                          | .none => .none
-                        match decodeAt parentTyOpt initProj initProj with
-                        | .some outcome => outcome
-                        | .none => .unsupported
+                    match dstWinOpt with
+                    | .some (dstParentProj, .zero, _) =>
+                      let parentTyOpt : Option Ty :=
+                        match get? locals dstLocal with
+                        | .some _ =>
+                          placeTyResolved
+                            localDecls
+                            layouts
+                            { local_ := dstLocal, projection := dstParentProj }
+                        | .none => .none
+                      match decodeAt parentTyOpt dstParentProj dstParentProj with
+                      | .some outcome => outcome
+                      | .none => .unsupported
+                    | .none =>
+                      match dstEp.rootValOpt, splitLastConstantIndex? dstResolvedProj with
+                      | .none, .some (initProj, .zero, _) =>
+                        match
+                          stripLeadingOpaqueCast initProj,
+                          copyPlaceIsNonArrayAggregate localDecls layouts locals dstLocal initProj
+                        with
+                        | .nil, false =>
+                          let parentTyOpt : Option Ty :=
+                            match get? locals dstLocal with
+                            | .some _ =>
+                              placeTyResolved
+                                localDecls
+                                layouts
+                                { local_ := dstLocal, projection := initProj }
+                            | .none => .none
+                          match decodeAt parentTyOpt initProj initProj with
+                          | .some outcome => outcome
+                          | .none => .unsupported
+                        | _, _ => .unsupported
                       | _, _ => .unsupported
-                    | _, _ => .unsupported
-                  | _ => .unsupported
+                    | _ => .unsupported
 
 /--
 Resolve a `copy_nonoverlapping` of `n ≥ 1` elements that is neither a union
@@ -3137,7 +3472,7 @@ def commitCopyDstPlaceWriteWithBorrows
     (layouts : LayoutTable := emptyLayoutTable) :
     MirStepNode :=
   match
-    writePlaceValue
+    writePlaceValueUntyped
       locals₃
       s.memory.borrows
       dstPlace
@@ -3334,10 +3669,48 @@ def evalCopyNonOverlappingPermOk
       n
       locals₃
   | false =>
+    let elemSzOpt : Option Nat :=
+      copyPointeeByteSize?
+        localDecls
+        layouts
+        (operandPointeeTy localDecls layouts src)
+        (operandPointeeTy localDecls layouts dst)
+    let srcPlaceSizeMismatch : Bool :=
+      match elemSzOpt, get? locals₃ srcEntry.targetLocal with
+      | .some eSz, .some _ =>
+        match
+          placeTyResolved
+            localDecls
+            layouts
+            { local_ := srcEntry.targetLocal, projection := srcEntry.targetProjection }
+        with
+        | .some sPlaceTy =>
+          match tyByteSize localDecls layouts sPlaceTy with
+          | .some pSz => Bool.not (Nat.beq pSz eSz)
+          | .none => false
+        | .none => false
+      | _, _ => false
+    let dstPlaceSizeMismatch : Bool :=
+      match elemSzOpt, get? locals₃ dstEntry.targetLocal with
+      | .some eSz, .some _ =>
+        match
+          placeTyResolved
+            localDecls
+            layouts
+            { local_ := dstEntry.targetLocal, projection := dstEntry.targetProjection }
+        with
+        | .some dPlaceTy =>
+          match tyByteSize localDecls layouts dPlaceTy with
+          | .some pSz => Bool.not (Nat.beq pSz eSz)
+          | .none => false
+        | .none => false
+      | _, _ => false
     let isSingleDirect :=
       Bool.and
         (Nat.beq n 1)
-        (Bool.and (Nat.beq srcStart 0) (Nat.beq dstStart 0))
+        (Bool.and
+          (Bool.and (Nat.beq srcStart 0) (Nat.beq dstStart 0))
+          (Bool.and (Bool.not srcPlaceSizeMismatch) (Bool.not dstPlaceSizeMismatch)))
     match isSingleDirect with
     | true =>
       evalCopySingleDirect
@@ -3370,12 +3743,21 @@ Frame-qualified single-element direct value copy (`count == 1`, `srcStart == 0`,
 `dstStart == 0`) for `copy_nonoverlapping` when at least one of `srcEntry` or
 `dstEntry` targets a suspended caller frame (`copyEntriesTargetActiveFrame = false`,
 `DIV-MR-CALL-TARGET-LOCAL`). Reads the source value from `(srcEntry.targetFrameDepth,
-srcEntry.targetLocal)` (`readFrameLocalSlot`), checks disjointness on the pair
-`(targetFrameDepth, targetLocal)` and `targetProjection`, applies the Tree Borrows
-read-then-write check and transition (`borrowsAfterCopySingleDirect`), and writes
-the converted value to `(dstEntry.targetFrameDepth, dstEntry.targetLocal)`
-(`writeFrameLocalSlot`). Non-unit counts or non-zero byte offsets across frames
+srcEntry.targetLocal)` (`readFrameLocalSlot`), resolves the destination frame's
+`(dstDecls, dstLayouts)` via `foreignFrameDeclsAndLayouts` so `convertCopySingleValue?`
+enforces no-forge reference/fnPtr decoding, `.strictUcg630Ub` `ptr -> int` rejection,
+and untyped `Kani#5205` storage decoding against the destination place's actual type,
+checks disjointness on `(targetFrameDepth, targetLocal)` and `targetProjection`,
+applies `borrowsAfterCopySingleDirect`, and writes to `(dstEntry.targetFrameDepth,
+dstEntry.targetLocal)`. Non-unit counts or non-zero byte offsets across frames
 fail closed with `MirStepNode.unsupported`.
+
+Reference (`core::ptr::copy_nonoverlapping` documentation, Rust 1.98.0):
+<https://doc.rust-lang.org/1.98.0/core/ptr/fn.copy_nonoverlapping.html>
+
+> "The copy is \"untyped\" in the sense that data may be uninitialized or
+> otherwise violate the requirements of `T`. The initialization state is
+> preserved exactly."
 -/
 def evalForeignFrameCopySingleDirect
     (s : MachineState)
@@ -3431,39 +3813,35 @@ def evalForeignFrameCopySingleDirect
         | .ub => MirStepNode.fail .ub
         | .unsupported => MirStepNode.unsupported
         | .ok copiedVal =>
+          let (dstDecls, dstFrameLayouts) : List LocalDecl × LayoutTable :=
+            match Nat.beq dstEntry.targetFrameDepth (length s.memory.callStack) with
+            | true =>
+              match get? locals₃ dstEntry.targetLocal with
+              | .some _ => (localDecls, layouts)
+              | .none => (.nil, layouts)
+            | false =>
+              foreignFrameDeclsAndLayouts
+                s.memory.callStack
+                layouts
+                dstEntry.targetFrameDepth
+                dstEntry.targetLocal
+          let dstPlaceTyOpt : Option Ty :=
+            placeTyResolved
+              dstDecls
+              dstFrameLayouts
+              { local_ := dstEntry.targetLocal, projection := dstEntry.targetProjection }
+          let effDstLayouts : LayoutTable :=
+            match dstPlaceTyOpt with
+            | .some _ => dstFrameLayouts
+            | .none => layouts
           let convertedOpt : Option Value :=
-            match
-              operandPointeeTy localDecls layouts src,
-              operandPointeeTy localDecls layouts dst
-            with
-            | .some srcPt, .some dstPt =>
-              match sameRigidTyShape srcPt.kind dstPt.kind with
-              | true => .some copiedVal
-              | false =>
-                match
-                  rigidTyByteSize layouts srcPt,
-                  rigidTyByteSize layouts dstPt
-                with
-                | .some sSz, .some dSz =>
-                  match Nat.beq sSz dSz with
-                  | false => .none
-                  | true =>
-                    match
-                      encodeValueToBytes
-                        defaultCodecFuel
-                        layouts
-                        srcPt
-                        copiedVal
-                    with
-                    | .some bs =>
-                      decodeValueFromBytes
-                        defaultCodecFuel
-                        layouts
-                        dstPt
-                        bs
-                    | .none => .none
-                | _, _ => .some copiedVal
-            | _, _ => .some copiedVal
+            convertCopySingleValue?
+              effDstLayouts
+              (operandPointeeTy localDecls layouts src)
+              (operandPointeeTy localDecls layouts dst)
+              dstPlaceTyOpt
+              copiedVal
+              layouts
           match convertedOpt with
           | .none => MirStepNode.fail .ub
           | .some finalVal =>
@@ -3531,9 +3909,1577 @@ def evalForeignFrameCopySingleDirect
                 | .none => MirStepNode.fail .ub
       | _ => MirStepNode.fail .ub
 
+/-! ### Zero-byte `copy_nonoverlapping`: pointer validity, alignment, and size guard -/
+
 /--
-Execute a `NonDivergingIntrinsic.copyNonOverlapping src dst count` statement with
-pre-resolved count bits.
+Three-valued outcome of a pure, machine-state-reading but non-mutating
+precondition check on the zero-byte fragment of `copy_nonoverlapping::<T>`
+(`count * size_of::<T>() == 0`): the precondition holds in every execution
+(`.ok`), is violated in some execution permitted by the Rust abstract machine
+(`.ub`), or cannot be decided from the modeled state (`.unsupported`, fail
+closed).
+
+Modeling choice: this is an evaluator-internal verdict type; it carries no
+Rust-attributed property by itself (see `zeroByteCopyPrecheck` and
+`evalCopyNonOverlappingWithCount` for the modeled Rust rules).
+-/
+inductive ZeroCheck : Type where
+  /-- The checked precondition holds in every execution. -/
+  | ok : ZeroCheck
+  /-- The checked precondition is violated in some permitted execution. -/
+  | ub : ZeroCheck
+  /-- The modeled state does not determine the precondition (fail closed). -/
+  | unsupported : ZeroCheck
+
+/--
+Kleene strong conjunction of two independent `ZeroCheck` verdicts: `.ub` on
+either side wins (`ub ∧₃ _ = ub`, `_ ∧₃ ub = ub`), otherwise `.unsupported` on
+either side wins, and `ok ∧₃ ok = ok`.
+
+Both conjuncts are pure predicates over the same pre-state (neither performs a
+memory access), so a definite violation of the `dst` precondition is undefined
+behavior in every execution regardless of whether the `src` precondition could
+be decided; an undecided `src` check therefore never masks a definite `dst`
+violation (and vice versa).
+
+Reference (`core::ptr::copy_nonoverlapping` documentation,
+`library/core/src/ptr/mod.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/ptr/mod.rs#L455-L461>
+
+> "/// Behavior is undefined if any of the following conditions are violated:"
+> ...
+> "/// * Both `src` and `dst` must be properly aligned."
+-/
+@[reducible]
+def ZeroCheck.both : ZeroCheck → ZeroCheck → ZeroCheck
+  | .ub, _ => .ub
+  | _, .ub => .ub
+  | .unsupported, _ => .unsupported
+  | _, .unsupported => .unsupported
+  | .ok, .ok => .ok
+
+/--
+Convert a three-valued alignment verdict (`.some true` = aligned in every
+execution, `.some false` = misaligned in some permitted execution, `.none` =
+undetermined) into a `ZeroCheck`.
+
+Modeling choice: evaluator-internal plumbing with no Rust-attributed property.
+-/
+@[reducible]
+def ZeroCheck.ofAligned? : Option Bool → ZeroCheck
+  | .some true => .ok
+  | .some false => .ub
+  | .none => .unsupported
+
+/--
+`isize::MAX` (`2^(8 * ptrBytes - 1) - 1`) on a target with `ptrBytes`-byte
+pointers: the largest byte count `count * size_of::<T>()` a
+`copy_nonoverlapping::<T>` call may cover.
+
+Reference (`core::ptr::copy_nonoverlapping` source,
+`library/core/src/ptr/mod.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/ptr/mod.rs#L457-L459>
+
+> "/// * `src` must be [valid] for reads of `count * size_of::<T>()` bytes or that number must be 0."
+
+Reference (The Rust Reference 1.98.0, "Numeric types"):
+<https://doc.rust-lang.org/1.98.0/reference/types/numeric.html>
+
+> "The usize type is an unsigned integer type with the same number of bits as the platform’s pointer type. It can represent every memory address in the process."
+
+Reference (`core::ptr` module documentation, `library/core/src/ptr/mod.rs` at
+commit `14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/ptr/mod.rs#L126-L133>
+
+> "//! For any allocation with `base` address, `size`, and a set of
+> //! `addresses`, the following are guaranteed:
+> ...
+> //! - `size <= isize::MAX`"
+
+Justification and modeling choice: the copied byte count is the
+mathematical product `count * size_of::<T>()` (a `Nat`, never wrapped). No
+allocation, and hence no region a pointer can be valid for, spans more than
+`isize::MAX` bytes; a product above `isize::MAX` can therefore never satisfy
+the validity requirement when it is non-zero. A product above `isize::MAX` is
+treated as undefined behavior before any zero-byte short-circuit, matching the
+`count * size_of::<T>() <= isize::MAX` precondition enforced by
+`Terminators.evalCopyCall` (`isizeMax`); this ordering is a modeling choice
+(such a product is never `0`).
+-/
+@[reducible]
+def isizeMaxBytes (ptrBytes : Nat) : Nat :=
+  Nat.sub (Nat.div (scalarModulus ptrBytes) 2) 1
+
+/--
+Whether `v` has the shape of a thin raw-pointer value on a target with
+`ptrBytes`-byte pointers: an in-range `ptrBytes`-wide integer address
+(`.scalar ⟨bits, ptrBytes⟩`, `bits < 2^(8 * ptrBytes)`) or a `ptrBytes`-wide
+provenance pointer (`.ptr p ptrBytes`). Every other `Value` (`.unit`,
+`.aggregate`, `Value.uninit` in snapshots that have it, wrong-width scalars or
+pointers, out-of-range bits) is not a `*const T` / `*mut T` value.
+
+Reference (The Rust Reference 1.98.0, "Pointer types" / "Type Layout"):
+<https://doc.rust-lang.org/1.98.0/reference/type-layout.html#r-layout.pointer.thin>
+
+> "Pointers to sized types have the same size and alignment as `usize`."
+
+Modeling choice: the wildcard arm (rather than an explicit `Value.uninit` arm)
+keeps this definition byte-identical across snapshots whose `Value` differs in
+its non-pointer constructors.
+-/
+@[reducible]
+def isThinPtrValue (ptrBytes : Nat) : Value → Bool
+  | .scalar sv =>
+    Bool.and (Nat.beq sv.sizeBytes ptrBytes) (Nat.blt sv.bits (scalarModulus ptrBytes))
+  | .ptr _ sz => Nat.beq sz ptrBytes
+  | _ => false
+
+/--
+Whether the evaluated `count : usize` argument `sc` of a
+`copy_nonoverlapping` statement is a well-formed `usize` bit pattern on a
+target with `ptrBytes`-byte pointers (`sc.sizeBytes = ptrBytes` and
+`sc.bits < 2^(8 * ptrBytes)`).
+
+Reference (`library/core/src/ptr/mod.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/ptr/mod.rs#L530>
+
+> "pub const unsafe fn copy_nonoverlapping<T>(src: *const T, dst: *mut T, count: usize) {"
+
+Reference (The Rust Reference 1.98.0, "Numeric types"):
+<https://doc.rust-lang.org/1.98.0/reference/types/numeric.html>
+
+> "The usize type is an unsigned integer type with the same number of bits as the platform’s pointer type. It can represent every memory address in the process."
+
+Modeling choice: a `count` operand whose value is not such a bit pattern is
+ill-typed MIR and faults with `.ub` (as for any other ABI-incompatible
+argument).
+-/
+@[reducible]
+def countScalarWellFormed (ptrBytes : Nat) (sc : ScalarInt) : Bool :=
+  Bool.and (Nat.beq sc.sizeBytes ptrBytes) (Nat.blt sc.bits (scalarModulus ptrBytes))
+
+/--
+Whether some element of `ks` satisfies `pred` (helper for
+`copyIsUnsizedRigidTy`).
+
+Modeling choice: pure list helper with no Rust-attributed property.
+-/
+def copyAnyUnsizedRigidTy (pred : RigidTy → Bool) : List RigidTy → Bool
+  | .nil => false
+  | k :: rest =>
+    match pred k with
+    | true => true
+    | false => copyAnyUnsizedRigidTy pred rest
+
+/--
+Fuel-bounded structural test whether `ty` is a dynamically sized type: a slice,
+`str`, trait object, `extern` type, an array of such, or a tuple containing
+one. Self-contained (it depends only on `MirAst`) so that the zero-byte
+`copy_nonoverlapping` guard is portable across snapshots whose shared
+`isUnsizedRigidTy` lives in different modules.
+
+Reference (The Rust Reference 1.98.0, "Dynamically Sized Types"):
+<https://doc.rust-lang.org/1.98.0/reference/dynamically-sized-types.html>
+
+> "Structs may contain a DST as the last field; this makes the struct itself a
+> DST."
+
+Modeling choice: exhausting `fuel` answers `false`; callers never conclude
+anything stronger than "not structurally known to be unsized" from `false`
+(the subsequent layout resolution fails closed independently).
+-/
+def copyIsUnsizedRigidTy : Nat → RigidTy → Bool
+  | .zero, _ => false
+  | .succ fuel', ty =>
+    match ty with
+    | .slice _ => true
+    | .str => true
+    | .dynamic _ => true
+    | .foreign _ => true
+    | .array elemTy _ => copyIsUnsizedRigidTy fuel' elemTy
+    | .tuple ks => copyAnyUnsizedRigidTy (copyIsUnsizedRigidTy fuel') ks
+    | _ => false
+
+/--
+Self-contained copy of `layoutValidForResolvedAdt`: `true` when `l` at
+`layoutIdx` is structurally plausible as the layout of an `.adt` or `.closure`
+(every `layoutValidForAdt l` entry, plus inhabited single-variant
+`FieldsShape.primitive` wrapper layouts at a non-zero, hence non-synthesized,
+index).
+
+Reference (The Rust Reference 1.98.0, "The transparent representation"):
+<https://doc.rust-lang.org/1.98.0/reference/type-layout.html#the-transparent-representation>
+
+> "Structs and enums with this representation have the same layout and ABI as the
+> only non-size 0 non-alignment 1 field, if present, or unit otherwise."
+-/
+@[reducible]
+def copyLayoutValidForResolvedAdt (layoutIdx : Nat) (l : TypeLayout) : Bool :=
+  match layoutValidForAdt l with
+  | true => true
+  | false =>
+    match Nat.beq layoutIdx 0, l.isUninhabited, l.fields, l.variants with
+    | false, false, .primitive, .single _ => true
+    | _, _, _, _ => false
+
+/--
+Whether `layouts` describes a 64-bit target (`pointerBits = 64`, with the
+table default `pointerBits = 0` read as 64-bit like `layoutPointerBytes`).
+
+Reference (The Rust Reference 1.98.0, "Type Layout — Primitive data layout"):
+<https://doc.rust-lang.org/1.98.0/reference/type-layout.html#r-layout.primitive.platform-specific-alignment>
+
+> "The alignment of primitives is platform-specific. In most cases, their
+> alignment is equal to their size, but it may be less. In particular, `i128`
+> and `u128` are often aligned to 4 or 8 bytes even though their size is 16, and
+> on many 32-bit platforms, `i64`, `u64`, and `f64` are only aligned to 4 bytes,
+> not 8."
+
+Modeling choice: the structural (layout-free) size/alignment fallback of the
+zero-byte guard is only used on 64-bit targets (see `copyTySizeAndAlign?`).
+-/
+@[reducible]
+def copyTargetIs64 (layouts : LayoutTable) : Bool :=
+  match layouts.pointerBits with
+  | 0 => true
+  | n + 1 => Nat.beq (n + 1) 64
+
+/--
+Whether a `BackendRepr` is a thin pointer representation (`Scalar` whose
+primitive is a pointer).
+
+Reference (`compiler/rustc_abi/src/lib.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_abi/src/lib.rs#L1793-L1810>
+
+> "pub enum BackendRepr {
+> Scalar(Scalar),
+> ScalarPair(Scalar, Scalar),"
+-/
+@[reducible]
+def copyIsThinPtrBackendRepr : BackendRepr → Bool
+  | .scalar (.initialized (.pointer _) _) => true
+  | .scalar (.union (.pointer _)) => true
+  | _ => false
+
+/--
+Whether a `BackendRepr` is a wide pointer representation (`ScalarPair` whose
+first component's primitive is a pointer).
+
+Reference (`compiler/rustc_abi/src/lib.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_abi/src/lib.rs#L1793-L1810>
+
+> "pub enum BackendRepr {
+> Scalar(Scalar),
+> ScalarPair(Scalar, Scalar),"
+-/
+@[reducible]
+def copyIsWidePtrBackendRepr : BackendRepr → Bool
+  | .scalarPair (.initialized (.pointer _) _) _ => true
+  | .scalarPair (.union (.pointer _)) _ => true
+  | _ => false
+
+/--
+Whether a `BackendRepr` is a (thin or wide) pointer representation: a
+`Scalar` or the first component of a `ScalarPair` whose primitive is a
+pointer.
+
+Reference (`compiler/rustc_abi/src/lib.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_abi/src/lib.rs#L1793-L1810>
+
+> "pub enum BackendRepr {
+> Scalar(Scalar),
+> ScalarPair(Scalar, Scalar),"
+-/
+@[reducible]
+def copyIsPtrBackendRepr (r : BackendRepr) : Bool :=
+  Bool.or (copyIsThinPtrBackendRepr r) (copyIsWidePtrBackendRepr r)
+
+/--
+Whether some entry `idx ∈ fieldLayouts` is a dangling index into `layouts` or
+satisfies `check` (helper for `copyLayoutHasPlaceholder`).
+
+Modeling choice: a dangling `fieldLayouts` index is treated as possibly
+placeholder-bearing (fail closed).
+-/
+def copyAnyFieldLayoutHasPlaceholder
+    (layouts : LayoutTable)
+    (check : TypeLayout → Bool) :
+    List Nat → Bool
+  | .nil => false
+  | idx :: rest =>
+    match LayoutTable.lookup layouts idx with
+    | .none => true
+    | .some fl =>
+      match check fl with
+      | true => true
+      | false => copyAnyFieldLayoutHasPlaceholder layouts check rest
+
+/--
+Whether `l` matches the synthetic template `rustc-capture` emits for a
+parametric compound type whose field layouts were not interned (field depth
+`≥ 16`): `align = 1`, `size ≤ 1`, at least one field, and no `fieldLayouts`.
+
+Modeling choice (supplied `rustc-capture` fact, not a documented Rust
+guarantee): such a template does not determine the size or alignment of the
+instantiated type, so it is rejected (fail closed) both at the root and when
+reached transitively through `fieldLayouts` in `copyLayoutHasPlaceholder`. A
+genuine concrete `align = 1, size ≤ 1` compound layout captured without
+`fieldLayouts` is also rejected; this only costs precision (`.unsupported`),
+never soundness.
+-/
+@[reducible]
+def copyLayoutTruncatedParametric (l : TypeLayout) : Bool :=
+  let hasFields : Bool :=
+    match l.fields with
+    | .primitive => false
+    | .union n => Bool.not (Nat.beq n 0)
+    | .array _ _ => true
+    | .arbitrary offsets _ =>
+      match offsets with
+      | .nil => false
+      | _ :: _ => true
+  match l.fieldLayouts with
+  | _ :: _ => false
+  | .nil => Bool.and hasFields (Bool.and (Nat.beq l.align.bytes 1) (Nat.ble l.size.bytes 1))
+
+/--
+Fuel-bounded test whether the layout `l` is, or transitively (through
+`fieldLayouts`) contains, a pre-monomorphization generic placeholder layout
+(`TypeLayout.isParamPlaceholder`) or a depth-16 truncated parametric template
+(`copyLayoutTruncatedParametric`): the synthetic layouts that `rustc-capture`
+emits for type parameters `T` and nested parametric compounds before
+`LayoutTable.appendParamLayouts` substitutes the instantiated layouts.
+Recursion stops at pointer layouts (`copyIsPtrBackendRepr`), whose single
+`fieldLayouts` entry names the pointee rather than a field, so recursive types
+such as `struct Node { next: *mut Node }` never cycle.
+
+Reference (`compiler/rustc_middle/src/ty/layout.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_middle/src/ty/layout.rs#L706-L712>
+
+> "fn layout_of(&self, ty: Ty<'tcx>) -> Self::LayoutOfResult"
+
+Modeling choice: a placeholder-bearing or truncated-parametric layout is a
+template, not the layout of any concrete type, so it never determines
+`size_of::<T>()` or `align_of::<T>()`. Exhausting `fuel` answers `true` (fail
+closed; `32` exceeds the depth-16 `rustc-capture` field-interning limit).
+-/
+def copyLayoutHasPlaceholder (layouts : LayoutTable) : Nat → TypeLayout → Bool
+  | .zero, _ => true
+  | .succ fuel', l =>
+    match Bool.or (TypeLayout.isParamPlaceholder l) (copyLayoutTruncatedParametric l) with
+    | true => true
+    | false =>
+      match copyIsPtrBackendRepr l.backendRepr with
+      | true => false
+      | false =>
+        copyAnyFieldLayoutHasPlaceholder layouts (copyLayoutHasPlaceholder layouts fuel')
+          l.fieldLayouts
+
+/--
+Target byte size of a primitive scalar or pointer-width `RigidTy` on a target
+with `ptrBytes`-byte pointers, or `.none` for every other kind.
+
+Reference (The Rust Reference 1.98.0, "Type Layout — Primitive data layout"):
+<https://doc.rust-lang.org/1.98.0/reference/type-layout.html#r-layout.primitive.size-align>
+
+> "`usize` and `isize` have the same size and alignment."
+
+Reference (The Rust Reference 1.98.0, "Boolean type" and "Character type"):
+<https://doc.rust-lang.org/1.98.0/reference/types/boolean.html#r-type.bool.layout>
+<https://doc.rust-lang.org/1.98.0/reference/types/char.html#r-type.char.layout>
+
+> "An object with the boolean type has a size and alignment of 1 each."
+> "`char` is guaranteed to have the same size and alignment as `u32` on all platforms."
+
+Modeling choice: the fixed-width integer and float sizes are their bit widths
+divided by 8; function pointers are pointer-width.
+-/
+@[reducible]
+def copyPrimByteSize? (ptrBytes : Nat) : RigidTy → Option Nat
+  | .bool | .int .i8 | .uint .u8 => .some 1
+  | .int .i16 | .uint .u16 | .float .f16 => .some 2
+  | .char | .int .i32 | .uint .u32 | .float .f32 => .some 4
+  | .int .i64 | .uint .u64 | .float .f64 => .some 8
+  | .int .i128 | .uint .u128 | .float .f128 => .some 16
+  | .int .isize | .uint .usize | .fnPtr _ _ _ _ => .some ptrBytes
+  | _ => .none
+
+/--
+Last element of a tuple's field-type list (helper for `copyPtrIsWide?`).
+
+Modeling choice: pure list helper with no Rust-attributed property.
+-/
+def copyListLast? : List RigidTy → Option RigidTy
+  | .nil => .none
+  | k :: .nil => .some k
+  | _ :: rest => copyListLast? rest
+
+/--
+Fuel-bounded test whether a pointer to `pt` is a wide pointer: `.some true`
+for slices, `str`, trait objects, and tuples whose last field is such;
+`.some false` for every other structurally sized or `extern` pointee; `.none`
+when the pointee's sizedness is not determined structurally (an ADT, which may
+have an unsized tail, an unnormalized `.param` / `.alias`, or `.other`).
+
+Reference (The Rust Reference 1.98.0, "Dynamically Sized Types"):
+<https://doc.rust-lang.org/1.98.0/reference/dynamically-sized-types.html#r-dynamic-sized.pointer-types>
+
+> "Pointer types to DSTs are sized but have twice the size of pointers to sized
+> types, since they also store metadata:"
+> "Pointers to a struct or tuple with an unsized tail store the same metadata as
+> a pointer to that tail."
+-/
+def copyPtrIsWide? : Nat → RigidTy → Option Bool
+  | .zero, _ => .none
+  | .succ fuel', pt =>
+    match pt with
+    | .slice _ => .some true
+    | .str => .some true
+    | .dynamic _ => .some true
+    | .tuple ks =>
+      match copyListLast? ks with
+      | .none => .some false
+      | .some lastK => copyPtrIsWide? fuel' lastK
+    | .adt _ _ => .none
+    | .param _ _ => .none
+    | .alias _ _ => .none
+    | .other _ => .none
+    | _ => .some false
+
+/--
+Validate that a tuple's `fieldLayouts` and `offsets` match its field types `ks`
+pairwise, with each field well-formed, placed at an offset that is a multiple of
+its own alignment, aligned to at most `tupleAlign`, contained within `tupleSize`
+bytes, and with the sum of all field sizes at most `tupleSize` (rejecting
+overlapping non-ZST field layouts; helper for `copyLayoutMatchesRigidTyAux`).
+
+Reference (The Rust Reference 1.98.0, "The Rust representation"):
+<https://doc.rust-lang.org/1.98.0/reference/type-layout.html#r-layout.repr.rust.layout>
+
+> "The fields are properly aligned."
+> "The fields do not overlap."
+> "The alignment of the type is at least the maximum alignment of its fields."
+-/
+def copyTupleFieldLayoutsMatch
+    (check : Nat → RigidTy → TypeLayout → Bool)
+    (layouts : LayoutTable)
+    (tupleSize tupleAlign : Nat) :
+    Nat → List RigidTy → List Nat → List Size → Bool
+  | sumSz, .nil, .nil, .nil => Nat.ble sumSz tupleSize
+  | sumSz, k :: ks', fIdx :: fIdxs', off :: offs' =>
+    match LayoutTable.lookup layouts fIdx with
+    | .none => false
+    | .some fl =>
+      match
+        Bool.and (TypeLayout.isWellFormed fl)
+          (Bool.and (check fIdx k fl)
+            (Bool.and (Nat.ble fl.align.bytes tupleAlign)
+              (Bool.and (Nat.beq (Nat.mod off.bytes fl.align.bytes) 0)
+                (Nat.ble (Nat.add off.bytes fl.size.bytes) tupleSize))))
+      with
+      | false => false
+      | true =>
+        copyTupleFieldLayoutsMatch check layouts tupleSize tupleAlign
+          (Nat.add sumSz fl.size.bytes) ks' fIdxs' offs'
+  | _, _, _, _ => false
+
+/--
+Fuel-bounded structural consistency check between a compiler-supplied layout `l`
+(at index `layoutIdx`) and the type `kind` on target `layouts`: primitive sizes,
+`!` / function-item / `()` zero-sized shapes, thin (`ptrBytes`, scalar-pointer
+repr, `.primitive` fields) or wide (`2 * ptrBytes`, scalar-pair-pointer repr)
+pointers with alignment at most `ptrBytes`, arrays with `count = N`,
+`size = stride * N`, and element-layout consistency (validating `fieldLayouts`
+recursively; the stride, which is the element size, must be a multiple of the
+array's alignment, which is the element alignment), tuples with one offset per
+field and pairwise field-layout / alignment / size consistency, ADT/closure
+plausibility (`copyLayoutValidForResolvedAdt`), and — for compound types — no
+generic placeholder (`copyLayoutHasPlaceholder`) and no truncated parametric
+template (`copyLayoutTruncatedParametric`). An array or non-empty tuple layout
+without `fieldLayouts` is rejected: `rustc-capture` interns the element / field
+layouts of every array and non-empty tuple above its depth-16 truncation limit
+(`trusted/rustc-capture/src/rustc_2026_06_01/layout_lower.rs`,
+`intern_ty_layout_depth` / `intern_field_tys`), so an absent list marks a
+truncated (or hand-built) layout whose element or field shapes cannot be
+validated (modeling choice: fail closed, costing only precision). Exhausting
+`fuel` fails closed (`false`).
+
+Reference (The Rust Reference 1.98.0, "Type Layout — Size and Alignment"):
+<https://doc.rust-lang.org/1.98.0/reference/type-layout.html#size-and-alignment>
+
+> "The size of a value is the offset in bytes between successive elements in an array with that item type including alignment padding. The size of a value is always a multiple of its alignment."
+
+Reference (The Rust Reference 1.98.0, "Array Layout"):
+<https://doc.rust-lang.org/1.98.0/reference/type-layout.html#array-layout>
+
+> "An array of [T; N] has a size of size_of::<T>() * N and the same alignment of T. Arrays are laid out so that the zero-based nth element of the array is offset from the start of the array by n * size_of::<T>() bytes."
+
+Reference (The Rust Reference 1.98.0, "Dynamically Sized Types"):
+<https://doc.rust-lang.org/1.98.0/reference/dynamically-sized-types.html#r-dynamic-sized.pointer-types>
+
+> "Pointer types to DSTs are sized but have twice the size of pointers to sized
+> types, since they also store metadata:"
+-/
+def copyLayoutMatchesRigidTyAux :
+    Nat → LayoutTable → Nat → RigidTy → TypeLayout → Bool
+  | .zero, _, _, _, _ => false
+  | .succ fuel', layouts, layoutIdx, kind, l =>
+    let ptrBytes := layoutPointerBytes layouts
+    let compoundOk : Bool :=
+      Bool.not (copyLayoutHasPlaceholder layouts 32 l)
+    let singleOrEmptyVariant : Bool :=
+      match l.variants with
+      | .multiple _ _ _ => false
+      | _ => true
+    let zstOk : Bool :=
+      Bool.and (Bool.not l.isUninhabited)
+        (Bool.and (Nat.beq l.size.bytes 0) (Nat.beq l.align.bytes 1))
+    let ptrOk : RigidTy → Bool := fun pt =>
+      let thinOk : Bool :=
+        Bool.and (Nat.beq l.size.bytes ptrBytes)
+          (Bool.and (copyIsThinPtrBackendRepr l.backendRepr)
+            (match l.fields with | .primitive => true | _ => false))
+      let wideOk : Bool :=
+        Bool.and (Nat.beq l.size.bytes (Nat.mul 2 ptrBytes))
+          (copyIsWidePtrBackendRepr l.backendRepr)
+      let shapeOk : Bool :=
+        match copyPtrIsWide? 8 pt with
+        | .some true => wideOk
+        | .some false => thinOk
+        | .none => Bool.or thinOk wideOk
+      Bool.and (Bool.not l.isUninhabited) (Bool.and (Nat.ble l.align.bytes ptrBytes) shapeOk)
+    match kind with
+    | .never =>
+      Bool.and l.isUninhabited (Bool.and (Nat.beq l.size.bytes 0) (Nat.beq l.align.bytes 1))
+    | .fnDef _ _ => zstOk
+    | .ref _ pt => ptrOk pt
+    | .rawPtr _ pt => ptrOk pt
+    | .array elem n =>
+      match l.fields with
+      | .array stride count =>
+        let elemOk : Bool :=
+          match l.fieldLayouts with
+          | elemIdx :: .nil =>
+            match LayoutTable.lookup layouts elemIdx with
+            | .none => false
+            | .some elemL =>
+              Bool.and (TypeLayout.isWellFormed elemL)
+                (Bool.and (copyLayoutMatchesRigidTyAux fuel' layouts elemIdx elem elemL)
+                  (Bool.and (Nat.beq stride.bytes elemL.size.bytes)
+                    (Nat.beq l.align.bytes elemL.align.bytes)))
+          | .nil => false
+          | _ => false
+        Bool.and (Bool.and compoundOk singleOrEmptyVariant)
+          (Bool.and elemOk
+            (Bool.and (Size.isMultipleOfAlign stride l.align)
+              (Bool.and (Nat.beq count n) (Nat.beq l.size.bytes (Nat.mul stride.bytes n)))))
+      | _ => false
+    | .tuple ks =>
+      match ks with
+      | .nil => zstOk
+      | _ :: _ =>
+        match l.fields with
+        | .arbitrary offsets _ =>
+          let fieldsOk : Bool :=
+            match l.fieldLayouts with
+            | .nil => false
+            | fIdxs =>
+              copyTupleFieldLayoutsMatch
+                (copyLayoutMatchesRigidTyAux fuel' layouts)
+                layouts l.size.bytes l.align.bytes 0 ks fIdxs offsets
+          Bool.and (Bool.and compoundOk singleOrEmptyVariant)
+            (Bool.and (Nat.beq (length offsets) (length ks)) fieldsOk)
+        | _ => false
+    | .adt _ _ => Bool.and compoundOk (copyLayoutValidForResolvedAdt layoutIdx l)
+    | .closure _ _ => Bool.and compoundOk (copyLayoutValidForResolvedAdt layoutIdx l)
+    | _ =>
+      match copyPrimByteSize? ptrBytes kind, l.fields with
+      | .some sz, .primitive =>
+        Bool.and (Bool.not l.isUninhabited)
+          (Bool.and (Nat.beq l.size.bytes sz) (Nat.ble l.align.bytes sz))
+      | _, _ => false
+
+/--
+Whether the compiler-supplied layout `l` (found at index `layoutIdx`) is shape-
+and size-consistent with `kind` on target `layouts` (depth fuel `16`, exceeding
+the nesting depth of concrete captured compounds).
+
+Modeling choice: wrapper calling `copyLayoutMatchesRigidTyAux` with fuel `16`.
+-/
+@[reducible]
+def copyLayoutMatchesRigidTy
+    (layouts : LayoutTable)
+    (layoutIdx : Nat)
+    (kind : RigidTy)
+    (l : TypeLayout) :
+    Bool :=
+  copyLayoutMatchesRigidTyAux 16 layouts layoutIdx kind l
+
+/--
+`(size, align)` of a compiler-supplied layout `l` at `layoutIdx` used for the
+type `kind`, when `l` is well formed (power-of-two alignment, size a multiple
+of the alignment: `TypeLayout.isWellFormed`), is not a generic placeholder
+(`TypeLayout.isParamPlaceholder`), and is consistent with `kind`
+(`copyLayoutMatchesRigidTy`); `.none` otherwise.
+
+Reference (The Rust Reference 1.98.0, "Type Layout — Size and Alignment"):
+<https://doc.rust-lang.org/1.98.0/reference/type-layout.html#size-and-alignment>
+
+> "Alignment is measured in bytes, and must be at least 1, and always a power of 2."
+> "The size of a value is always a multiple of its alignment."
+-/
+@[reducible]
+def copyValidatedLayoutFor?
+    (layouts : LayoutTable)
+    (layoutIdx : Nat)
+    (kind : RigidTy)
+    (l : TypeLayout) :
+    Option (Nat × Nat) :=
+  match
+    Bool.and (TypeLayout.isWellFormed l)
+      (Bool.and (Bool.not (TypeLayout.isParamPlaceholder l))
+        (copyLayoutMatchesRigidTy layouts layoutIdx kind l))
+  with
+  | true => .some (l.size.bytes, l.align.bytes)
+  | false => .none
+
+/--
+`(size, align)` of `kind` from the first `LocalDecl` of structurally equal type
+(`rigidTyEq`) whose `layoutIdx` is resolved (`isUnresolvedLayoutIdx = false`, so
+a default `layoutIdx = 0` never aliases an unrelated `entries[0]`) and whose
+captured layout passes `copyValidatedLayoutFor?`.
+
+Reference (`compiler/rustc_middle/src/ty/layout.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_middle/src/ty/layout.rs#L706-L712>
+
+> "fn layout_of(&self, ty: Ty<'tcx>) -> Self::LayoutOfResult"
+
+Justification: `rustc` computes one layout per monomorphized type, so a
+validated layout of a local of type `kind` is the layout of `kind`.
+-/
+def copyFindDeclLayout?
+    (layouts : LayoutTable)
+    (kind : RigidTy) :
+    List LocalDecl → Option (Nat × Nat)
+  | .nil => .none
+  | decl :: rest =>
+    match rigidTyEq decl.ty.kind kind with
+    | false => copyFindDeclLayout? layouts kind rest
+    | true =>
+      match isUnresolvedLayoutIdx layouts decl.ty.layoutIdx with
+      | true => copyFindDeclLayout? layouts kind rest
+      | false =>
+        match LayoutTable.lookup layouts decl.ty.layoutIdx with
+        | .some l =>
+          match copyValidatedLayoutFor? layouts decl.ty.layoutIdx kind l with
+          | .some r => .some r
+          | .none => copyFindDeclLayout? layouts kind rest
+        | .none => copyFindDeclLayout? layouts kind rest
+
+/--
+Fuel-bounded exact `(size_of::<T>(), align_of::<T>())` of a sized type `kind`:
+1. structurally unsized kinds (`copyIsUnsizedRigidTy`) have none;
+2. a validated `LocalDecl` layout of the same type (`copyFindDeclLayout?`)
+   wins;
+3. otherwise `bool`/`u8`/`i8` are `(1, 1)` and `!`, function items, and `()`
+   are `(0, 1)` on every target, and arrays `[E; N]` are
+   `(N * size_of::<E>(), align_of::<E>())`;
+4. on 64-bit targets only (`copyTargetIs64`), 2-, 4-, and 8-byte primitives,
+   `usize`/`isize`, function pointers, and thin (`8`) or wide (`16`) pointers
+   are size-aligned / `8`-aligned; `i128`/`u128`/`f128`, multi-field tuples,
+   ADTs, closures, generic parameters, and every other kind have none without a
+   validated layout.
+
+Reference (The Rust Reference 1.98.0, "Type Layout — Primitive data layout"):
+<https://doc.rust-lang.org/1.98.0/reference/type-layout.html#r-layout.primitive.platform-specific-alignment>
+
+> "The alignment of primitives is platform-specific. In most cases, their
+> alignment is equal to their size, but it may be less. In particular, `i128`
+> and `u128` are often aligned to 4 or 8 bytes even though their size is 16, and
+> on many 32-bit platforms, `i64`, `u64`, and `f64` are only aligned to 4 bytes,
+> not 8."
+
+Reference (The Rust Reference 1.98.0, "Array Layout" and "Tuple Layout"):
+<https://doc.rust-lang.org/1.98.0/reference/type-layout.html#array-layout>
+<https://doc.rust-lang.org/1.98.0/reference/type-layout.html#r-layout.tuple.unit>
+
+> "An array of [T; N] has a size of size_of::<T>() * N and the same alignment of T. Arrays are laid out so that the zero-based nth element of the array is offset from the start of the array by n * size_of::<T>() bytes."
+> "The exception to this is the unit tuple (()), which is guaranteed as a zero-sized type to have a size of 0 and an alignment of 1."
+
+Modeling choice (supplied target facts, not documented Rust guarantees): the
+64-bit primitive and pointer alignments of step 4 hold on every 64-bit target
+`rustc` 1.98 supports; on other widths the fallback fails closed. Function
+items and `!` are zero-sized with alignment 1 (as `rustc` lays them out).
+-/
+def copyTySizeAndAlign?
+    (localDecls : List LocalDecl)
+    (layouts : LayoutTable) :
+    Nat → RigidTy → Option (Nat × Nat)
+  | .zero, _ => .none
+  | .succ fuel', kind =>
+    match copyIsUnsizedRigidTy 8 kind with
+    | true => .none
+    | false =>
+      match copyFindDeclLayout? layouts kind localDecls with
+      | .some r => .some r
+      | .none =>
+        match kind with
+        | .bool | .int .i8 | .uint .u8 => .some (1, 1)
+        | .never | .fnDef _ _ | .tuple .nil => .some (0, 1)
+        | .array elem n =>
+          match copyTySizeAndAlign? localDecls layouts fuel' elem with
+          | .some (esz, ea) => .some (Nat.mul esz n, ea)
+          | .none => .none
+        | _ =>
+          match copyTargetIs64 layouts with
+          | false => .none
+          | true =>
+            match kind with
+            | .int .i16 | .uint .u16 | .float .f16 => .some (2, 2)
+            | .char | .int .i32 | .uint .u32 | .float .f32 => .some (4, 4)
+            | .int .i64 | .uint .u64 | .float .f64 => .some (8, 8)
+            | .int .isize | .uint .usize | .fnPtr _ _ _ _ => .some (8, 8)
+            | .ref _ pt | .rawPtr _ pt =>
+              match copyPtrIsWide? 8 pt with
+              | .some false => .some (8, 8)
+              | .some true => .some (16, 8)
+              | .none => .none
+            | _ => .none
+
+/--
+Statically known alignment of an allocation or place of some type: exactly
+`a` (`.exact a`: the allocator may place it at any multiple of `a`, and every
+placement is a multiple of `a`) or at least `a` (`.atLeast a`: every placement
+is a multiple of `a`, but the exact alignment is not known, so placements need
+not range over all multiples of `a`).
+
+Reference (The Rust Reference 1.98.0, "Type Layout — Size and Alignment"):
+<https://doc.rust-lang.org/1.98.0/reference/type-layout.html#size-and-alignment>
+
+> "The alignment of a value specifies what addresses are valid to store the value at. A value of alignment n must only be stored at an address that is a multiple of n."
+-/
+inductive PlaceAlignBound : Type where
+  /-- The alignment is exactly `a`. -/
+  | exact (a : Nat) : PlaceAlignBound
+  /-- The alignment is some power of two that is at least `a`. -/
+  | atLeast (a : Nat) : PlaceAlignBound
+
+/--
+The alignment value carried by a `PlaceAlignBound` (a guaranteed divisor of
+every placement address in both cases).
+
+Modeling choice: projection with no further Rust-attributed property.
+-/
+@[reducible]
+def PlaceAlignBound.val : PlaceAlignBound → Nat
+  | .exact a => a
+  | .atLeast a => a
+
+/--
+Lower bound on the alignment of a tuple with field types `ks`: the maximum of
+the per-field lower bounds `bound k` (a field without a bound contributes `1`).
+
+Reference (The Rust Reference 1.98.0, "The Rust representation"):
+<https://doc.rust-lang.org/1.98.0/reference/type-layout.html#r-layout.repr.rust.layout>
+
+> "The alignment of the type is at least the maximum alignment of its fields."
+-/
+def copyTupleAlignLowerBound (bound : RigidTy → Option PlaceAlignBound) : List RigidTy → Nat
+  | .nil => 1
+  | k :: rest =>
+    let a : Nat :=
+      match bound k with
+      | .some b => b.val
+      | .none => 1
+    maxNat a (copyTupleAlignLowerBound bound rest)
+
+/--
+Fuel-bounded statically known alignment of a place or allocation of type `ty`:
+1. structurally unsized types have none;
+2. a validated layout at a resolved `ty.layoutIdx`
+   (`isUnresolvedLayoutIdx = false`), or else the exact `copyTySizeAndAlign?`
+   alignment, is `.exact`;
+3. otherwise on 64-bit targets (`copyTargetIs64`) `i128`/`u128`/`f128` have
+   `.atLeast 8`, on 32-bit targets (`pointerBits = 32`) multi-byte primitives
+   and pointers have `.atLeast 2`, an array inherits its element's bound, a
+   tuple has `.atLeast` the maximum of its fields' lower bounds, and every
+   other type has none.
+
+Reference (The Rust Reference 1.98.0, "Array Layout" and "The Rust representation"):
+<https://doc.rust-lang.org/1.98.0/reference/type-layout.html#array-layout>
+<https://doc.rust-lang.org/1.98.0/reference/type-layout.html#r-layout.repr.rust.layout>
+
+> "An array of [T; N] has a size of size_of::<T>() * N and the same alignment of T. Arrays are laid out so that the zero-based nth element of the array is offset from the start of the array by n * size_of::<T>() bytes."
+> "The alignment of the type is at least the maximum alignment of its fields."
+
+Justification and modeling choice (supplied target facts, not documented Rust
+guarantees): an array's alignment equals its element's (so `.exact` and
+`.atLeast` are inherited); a tuple without a layout entry is only known to be
+at least as aligned as its most-aligned field (`.atLeast`), so it never yields
+a definite misalignment verdict that a more-aligned real layout would refute.
+On all 64-bit targets supported by `rustc` 1.98, `i128`/`u128`/`f128` have
+alignment at least `8` (`8` on `s390x`, `16` on `x86_64`/`aarch64`), and on all
+32-bit targets (`pointerBits = 32`), multi-byte primitives and pointers have
+alignment at least `2` (`2` on `m68k`, `4` on `i686`/`armv7`/`wasm32`); both
+are tagged `.atLeast` so they never over-claim alignment or cause false `.ub`.
+-/
+def copyTyAlignBound?
+    (localDecls : List LocalDecl)
+    (layouts : LayoutTable) :
+    Nat → Ty → Option PlaceAlignBound
+  | .zero, _ => .none
+  | .succ fuel', ty =>
+    match copyIsUnsizedRigidTy 8 ty.kind with
+    | true => .none
+    | false =>
+      let explicit? : Option (Nat × Nat) :=
+        match isUnresolvedLayoutIdx layouts ty.layoutIdx with
+        | true => .none
+        | false =>
+          match LayoutTable.lookup layouts ty.layoutIdx with
+          | .some l => copyValidatedLayoutFor? layouts ty.layoutIdx ty.kind l
+          | .none => .none
+      match explicit? with
+      | .some (_, a) => .some (.exact a)
+      | .none =>
+        match copyTySizeAndAlign? localDecls layouts 32 ty.kind with
+        | .some (_, a) => .some (.exact a)
+        | .none =>
+          match ty.kind with
+          | .array elem _ =>
+            copyTyAlignBound? localDecls layouts fuel'
+              { kind := elem, layoutIdx := unresolvedLayoutIdx layouts }
+          | .tuple ks =>
+            .some
+              (.atLeast
+                (copyTupleAlignLowerBound
+                  (fun k =>
+                    copyTyAlignBound? localDecls layouts fuel'
+                      { kind := k, layoutIdx := unresolvedLayoutIdx layouts })
+                  ks))
+          | .int .i128 | .uint .u128 | .float .f128 =>
+            match copyTargetIs64 layouts with
+            | true => .some (.atLeast 8)
+            | false =>
+              match Nat.beq layouts.pointerBits 32 with
+              | true => .some (.atLeast 2)
+              | false => .none
+          | .int .i16 | .uint .u16 | .float .f16
+          | .char | .int .i32 | .uint .u32 | .float .f32
+          | .int .i64 | .uint .u64 | .float .f64
+          | .int .isize | .uint .usize | .fnPtr _ _ _ _
+          | .ref _ _ | .rawPtr _ _ =>
+            match Nat.beq layouts.pointerBits 32 with
+            | true => .some (.atLeast 2)
+            | false => .none
+          | _ => .none
+
+/--
+Three-valued alignment verdict for a provenance pointer whose tag resolves to
+the stack borrow `entry`, at byte offset `offsetBytes` from the borrowed
+place, against the required element alignment `elemAlign` (a positive power of
+two):
+- `elemAlign ≤ 1` is satisfied by every address (`.some true`);
+- a deallocated target (`entry.allocDead = true`) is undetermined (`.none`):
+  after a frame pop the same `(targetFrameDepth, targetLocal)` may name an
+  unrelated local of a later frame, so neither its declaration nor the place
+  offset can be trusted;
+- otherwise the address is `base + placeOff + offsetBytes` where `placeOff` is
+  the borrowed place's byte offset within the root local
+  (`borrowPlaceByteOffset?`) and `base` ranges over the placements of the root
+  local allowed by its statically known alignment
+  `rootBound = copyTyAlignBound? rootDecl.ty` (declarations of the target frame,
+  `frameLocalDeclsAndLayoutsAtDepth`); the borrowed place's own type bound
+  must be nonzero and a multiple of `elemAlign` (otherwise `.none`):
+  * `ra % elemAlign = 0`: every placement is a multiple of `elemAlign`, so the
+    verdict is exactly `(placeOff + offsetBytes) % elemAlign = 0` (one `O(1)`
+    `Nat.mod`);
+  * `.exact ra` with `ra % elemAlign ≠ 0` (so `ra < elemAlign`, e.g. a
+    `#[repr(packed)]` root): two consecutive placements differ by
+    `ra < elemAlign`, so some placement is misaligned (`.some false`);
+  * `.atLeast ra` with `ra % elemAlign ≠ 0`: misaligned in every execution
+    exactly when `elemAlign % ra = 0` and `(placeOff + offsetBytes) % ra ≠ 0`
+    (`.some false`), and undetermined otherwise (`.none`, never a false `.ub`).
+
+Reference (The Rust Reference 1.98.0, "Type Layout — Size and Alignment"):
+<https://doc.rust-lang.org/1.98.0/reference/type-layout.html#size-and-alignment>
+
+> "The alignment of a value specifies what addresses are valid to store the value at. A value of alignment n must only be stored at an address that is a multiple of n."
+
+Reference (The Rust Reference 1.98.0, "The alignment modifiers"):
+<https://doc.rust-lang.org/1.98.0/reference/type-layout.html#the-alignment-modifiers>
+
+> "The align and packed modifiers can be used to respectively raise or lower
+> the alignment of structs and unions. packed may also alter the padding
+> between fields (although it will not alter the padding inside of any
+> field)."
+
+Modeling choice: allocation addresses are chosen by the abstract machine, so a
+precondition violated for some placement compatible with the root local's
+alignment is undefined behavior; the canonical `stackLocalAddrPageBase` page
+address used for pointer comparisons is not a real alignment guarantee and is
+never consulted here (integer addresses derived from it by exposing provenance
+are handled by `checkZeroCountCopyPtr`). Root-frame caller referents (`callerLocals`) have no
+declaration in the target frame and are undetermined.
+-/
+def stackBorrowAlignKnown
+    (s : MachineState)
+    (locals : List LocalSlot)
+    (localDecls : List LocalDecl)
+    (layouts : LayoutTable)
+    (entry : BorrowEntry)
+    (offsetBytes elemAlign : Nat) :
+    Option Bool :=
+  match Nat.ble elemAlign 1 with
+  | true => .some true
+  | false =>
+    match entry.allocDead with
+    | true => .none
+    | false =>
+      match
+        borrowPlaceByteOffset?
+          locals
+          s.memory.callerLocals
+          localDecls
+          layouts
+          entry
+          s.memory.callStack
+      with
+      | .none => .none
+      | .some placeOff =>
+        match
+          frameLocalDeclsAndLayoutsAtDepth
+            s.memory.callStack
+            localDecls
+            layouts
+            entry.targetFrameDepth
+        with
+        | .none => .none
+        | .some (tDecls, tLays) =>
+          match
+            get? tDecls entry.targetLocal,
+            placeTyResolved tDecls tLays
+              { local_ := entry.targetLocal, projection := entry.targetProjection }
+          with
+          | .some rootDecl, .some placeTy =>
+            match
+              copyTyAlignBound? tDecls tLays 32 placeTy,
+              copyTyAlignBound? tDecls tLays 32 rootDecl.ty
+            with
+            | .some placeBound, .some rootBound =>
+              let off := Nat.add placeOff offsetBytes
+              let pa := placeBound.val
+              let ra := rootBound.val
+              match
+                Bool.and (Bool.not (Nat.beq pa 0)) (Nat.beq (Nat.mod pa elemAlign) 0),
+                Nat.beq ra 0
+              with
+              | true, false =>
+                match Nat.beq (Nat.mod ra elemAlign) 0 with
+                | true => .some (Nat.beq (Nat.mod off elemAlign) 0)
+                | false =>
+                  match rootBound with
+                  | .exact _ => .some false
+                  | .atLeast _ =>
+                    match
+                      Bool.and
+                        (Nat.beq (Nat.mod elemAlign ra) 0)
+                        (Bool.not (Nat.beq (Nat.mod off ra) 0))
+                    with
+                    | true => .some false
+                    | false => .none
+              | _, _ => .none
+            | _, _ => .none
+          | _, _ => .none
+
+/--
+Three-valued alignment verdict for a pointer at byte offset `offsetBytes` into
+the captured global allocation `g` against the required element alignment
+`elemAlign` (a positive power of two):
+- `elemAlign ≤ 1`: `.some true`;
+- `g.align` a power of two that is a multiple of `elemAlign`: every placement
+  of `g` is a multiple of `elemAlign`, so exactly `offsetBytes % elemAlign = 0`;
+- `g.align` a smaller power of two (hence a divisor of `elemAlign`) with
+  `offsetBytes % g.align ≠ 0`: misaligned in every execution (`.some false`);
+- otherwise undetermined (`.none`).
+
+Reference (The Rust Reference 1.98.0, "Type Layout — Size and Alignment"):
+<https://doc.rust-lang.org/1.98.0/reference/type-layout.html#size-and-alignment>
+
+> "The alignment of a value specifies what addresses are valid to store the value at. A value of alignment n must only be stored at an address that is a multiple of n."
+
+Modeling choice: `g.align` is the captured allocation alignment, a guaranteed
+divisor of the allocation's address; it is not assumed to be exact.
+-/
+@[reducible]
+def globalAllocAlignKnown (g : CapturedAllocation) (offsetBytes elemAlign : Nat) : Option Bool :=
+  match Nat.ble elemAlign 1 with
+  | true => .some true
+  | false =>
+    match Align.isPowerOfTwoBytes g.align with
+    | false => .none
+    | true =>
+      let ga := g.align.bytes
+      match Nat.beq (Nat.mod ga elemAlign) 0 with
+      | true => .some (Nat.beq (Nat.mod offsetBytes elemAlign) 0)
+      | false =>
+        match Nat.beq (Nat.mod offsetBytes ga) 0 with
+        | false => .some false
+        | true => .none
+
+/--
+Three-valued alignment verdict for a provenance pointer into an allocation
+whose base alignment is not modeled (a reified function pointer, or another
+unbacked non-zero `allocId`), at byte offset `offsetBytes`, against the
+required element alignment `elemAlign` (a positive power of two):
+- `elemAlign ≤ 1`: `.some true`;
+- `offsetBytes % elemAlign ≠ 0`: `.some false` — if the base alignment `A` is a
+  multiple of `elemAlign` every address is `≡ offsetBytes ≢ 0 (mod elemAlign)`,
+  and otherwise (`A < elemAlign`) the placement at a multiple of `elemAlign` is
+  allowed and misaligned;
+- otherwise undetermined (`.none`).
+
+Reference (The Rust Reference 1.98.0, "Type Layout — Size and Alignment"):
+<https://doc.rust-lang.org/1.98.0/reference/type-layout.html#size-and-alignment>
+
+> "The alignment of a value specifies what addresses are valid to store the value at. A value of alignment n must only be stored at an address that is a multiple of n."
+
+Modeling choice: the canonical `allocId * 65536 + offsetBytes` address used for
+pointer comparisons is not a real alignment guarantee and is never consulted.
+-/
+@[reducible]
+def unbackedAlignKnown (offsetBytes elemAlign : Nat) : Option Bool :=
+  match Nat.ble elemAlign 1 with
+  | true => .some true
+  | false =>
+    match Nat.beq (Nat.mod offsetBytes elemAlign) 0 with
+    | true => .none
+    | false => .some false
+
+/--
+Zero-byte `copy_nonoverlapping` precondition on one pointer argument `v`
+(evaluated with frame `locals`) for element alignment `elemAlign` (a positive
+power of two):
+- `v` must be a thin pointer value (`.scalar ⟨bits, ptrBytes⟩` with in-range
+  `bits`, or `.ptr p ptrBytes`); anything else is `.ub`;
+- an integer address (`.scalar`, or a provenance-free unbacked `.ptr` with
+  `allocId = 0`, whose `offsetBytes` must be `< 2^(8 * ptrBytes)`) is
+  undetermined (`.unsupported`) when `elemAlign > 1` and any allocation's
+  provenance has been exposed (`exposedAllocIds ≠ []`), and otherwise must
+  satisfy `addr % elemAlign = 0` (so aligned null and aligned
+  `NonNull::dangling()` are accepted, misaligned addresses are `.ub`);
+- a provenance pointer is checked by `stackBorrowAlignKnown` (stack borrow
+  tag), `globalAllocAlignKnown` (captured global), or `unbackedAlignKnown`
+  (function pointer or other unbacked allocation).
+No memory, slot, or Tree Borrows state is read or written beyond the borrow
+table and declarations used to locate the address.
+
+Reference (`core::ptr::copy_nonoverlapping` documentation,
+`library/core/src/ptr/mod.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/ptr/mod.rs#L455-L473>
+
+> "/// * `src` must be [valid] for reads of `count * size_of::<T>()` bytes or that number must be 0."
+> ...
+> "/// * Both `src` and `dst` must be properly aligned."
+> ...
+> "/// Note that even if the effectively copied size (`count * size_of::<T>()`) is
+> /// `0`, the pointers must be properly aligned."
+
+Reference (`core::ptr` module documentation, `library/core/src/ptr/mod.rs` at
+commit `14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/ptr/mod.rs#L61-L63>
+
+> "//! When a function requires proper alignment, it does so even if the access
+> //! has size 0, i.e., even if memory is not actually touched. Consider using
+> //! [`NonNull::dangling`] in such cases."
+
+Justification: when the copied byte count is `0` the validity requirement is
+discharged by its "or that number must be 0" clause (so null and dangling
+pointers are permitted), while the alignment requirement still applies.
+
+Modeling choice: an integer address is the concrete runtime address only while
+no provenance has been exposed. `evalPointerExposeProvenance` reports the
+canonical `allocId * 65536 + offsetBytes` address of an exposed allocation,
+which is neither a real alignment guarantee for under-aligned allocations nor a
+guaranteed valid placement for over-aligned allocations (e.g., `#[repr(align(131072))]`
+at odd `allocId` has canonical address `allocId * 65536 ≢ 0 (mod 131072)` even
+though every real execution aligns it to `131072`). Once
+`s.memory.exposedAllocIds` is non-empty, any well-formed integer address is
+therefore reported as undetermined (`.unsupported`) whenever `elemAlign > 1`
+(avoiding both false `.ok` and false `.ub`); `elemAlign ≤ 1` still succeeds and
+malformed scalar widths / out-of-range bit patterns remain `.ub`.
+-/
+def checkZeroCountCopyPtr
+    (s : MachineState)
+    (locals : List LocalSlot)
+    (localDecls : List LocalDecl)
+    (layouts : LayoutTable)
+    (elemAlign : Nat)
+    (v : Value) :
+    ZeroCheck :=
+  let ptrBytes := layoutPointerBytes layouts
+  let modW := scalarModulus ptrBytes
+  match v with
+  | .scalar sv =>
+    match Bool.and (Nat.beq sv.sizeBytes ptrBytes) (Nat.blt sv.bits modW) with
+    | false => .ub
+    | true =>
+      match Nat.ble elemAlign 1 with
+      | true => .ok
+      | false =>
+        match s.memory.exposedAllocIds with
+        | _ :: _ => .unsupported
+        | .nil =>
+          match Nat.beq (Nat.mod sv.bits elemAlign) 0 with
+          | true => .ok
+          | false => .ub
+  | .ptr p sz =>
+    match Nat.beq sz ptrBytes with
+    | false => .ub
+    | true =>
+      match lookupBorrow s.memory.borrows p.tag with
+      | .some entry =>
+        ZeroCheck.ofAligned?
+          (stackBorrowAlignKnown s locals localDecls layouts entry p.offsetBytes elemAlign)
+      | .none =>
+        match lookupGlobalAlloc s.memory.globals p.allocId with
+        | .some g => ZeroCheck.ofAligned? (globalAllocAlignKnown g p.offsetBytes elemAlign)
+        | .none =>
+          match lookupFnPtr s.memory.fnPtrs p.allocId, Nat.beq p.allocId 0 with
+          | .none, true =>
+            match Nat.blt p.offsetBytes modW with
+            | false => .ub
+            | true =>
+              match Nat.ble elemAlign 1 with
+              | true => .ok
+              | false =>
+                match s.memory.exposedAllocIds with
+                | _ :: _ => .unsupported
+                | .nil =>
+                  match Nat.beq (Nat.mod p.offsetBytes elemAlign) 0 with
+                  | true => .ok
+                  | false => .ub
+          | _, _ => ZeroCheck.ofAligned? (unbackedAlignKnown p.offsetBytes elemAlign)
+  | _ => .ub
+
+/--
+Zero-byte `copy_nonoverlapping` precondition on both pointer arguments: the
+Kleene strong conjunction (`ZeroCheck.both`) of `checkZeroCountCopyPtr` on
+`srcVal` and on `dstVal`.
+
+Reference (`core::ptr::copy_nonoverlapping` documentation,
+`library/core/src/ptr/mod.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/ptr/mod.rs#L461>
+
+> "/// * Both `src` and `dst` must be properly aligned."
+-/
+@[reducible]
+def zeroByteCopyPrecheck
+    (s : MachineState)
+    (locals : List LocalSlot)
+    (localDecls : List LocalDecl)
+    (layouts : LayoutTable)
+    (elemAlign : Nat)
+    (srcVal dstVal : Value) :
+    ZeroCheck :=
+  ZeroCheck.both
+    (checkZeroCountCopyPtr s locals localDecls layouts elemAlign srcVal)
+    (checkZeroCountCopyPtr s locals localDecls layouts elemAlign dstVal)
+
+/--
+Static classification of a `copy_nonoverlapping` pointer operand: its declared
+type is unavailable or not normalized (`.unknown`), is definitely not a pointer
+(`.nonPtr`), or is `*const T` / `*mut T` / `&T` with pointee `kind` and, when
+the pointer's captured layout is a pointer representation with a single
+`fieldLayouts` entry, that pointee layout index (`authLayoutIdx`).
+
+Reference (`library/core/src/ptr/mod.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/ptr/mod.rs#L530>
+
+> "pub const unsafe fn copy_nonoverlapping<T>(src: *const T, dst: *mut T, count: usize) {"
+-/
+inductive OperandPointeeLookup : Type where
+  /-- The operand's static type is unknown or not normalized. -/
+  | unknown : OperandPointeeLookup
+  /-- The operand's static type is definitely not a pointer. -/
+  | nonPtr : OperandPointeeLookup
+  /-- The operand is a pointer to `kind`, with an authoritative pointee layout
+      index when the pointer layout records one. -/
+  | pointee (kind : RigidTy) (authLayoutIdx : Option Nat) : OperandPointeeLookup
+
+/--
+Whether a type is definitely not a pointer type: scalars, tuples, arrays, `!`,
+function items, function pointers, and closures. ADTs, generic parameters,
+aliases, and `.other` are never classified as non-pointers (they may normalize
+to a pointer type or be uncaptured), nor are references and raw pointers.
+
+Reference (`library/core/src/ptr/mod.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/ptr/mod.rs#L530>
+
+> "pub const unsafe fn copy_nonoverlapping<T>(src: *const T, dst: *mut T, count: usize) {"
+-/
+@[reducible]
+def copyKindDefinitelyNonPtr : RigidTy → Bool
+  | .bool | .char | .int _ | .uint _ | .float _ | .never => true
+  | .tuple _ | .array _ _ | .fnDef _ _ | .fnPtr _ _ _ _ | .closure _ _ => true
+  | _ => false
+
+/--
+Classify the `copy_nonoverlapping` operand `op` (`OperandPointeeLookup`) from
+its resolved declared type (`operandTyResolved`, so projected places never
+synthesize `layoutIdx = 0` and alias `entries[0]`) and, for pointer types whose
+own `layoutIdx` is resolved (`isUnresolvedLayoutIdx = false`; in `rustc-capture`
+a pointer's pointee is always interned first so pointer layouts have index
+`≥ 1`), the pointer type's captured layout: when that layout is a thin pointer
+representation (`copyIsThinPtrBackendRepr`) with exactly one `fieldLayouts`
+entry `ptLayoutIdx`, `ptLayoutIdx` is the authoritative pointee layout index
+(also when `ptLayoutIdx = 0`).
+
+Reference (`compiler/rustc_abi/src/lib.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_abi/src/lib.rs#L2102-L2122>
+
+> "pub struct LayoutData<FieldIdx: Idx, VariantIdx: Idx> {
+>     /// Says where the fields are located within the layout.
+>     pub fields: FieldsShape<FieldIdx>,
+> ...
+>     pub variants: Variants<FieldIdx, VariantIdx>,
+> ...
+>     pub backend_repr: BackendRepr,"
+-/
+def operandPointeeLookup
+    (localDecls : List LocalDecl)
+    (layouts : LayoutTable)
+    (op : Operand) :
+    OperandPointeeLookup :=
+  match operandTyResolved localDecls layouts op with
+  | .none => .unknown
+  | .some ty =>
+    let auth : Option Nat :=
+      match isUnresolvedLayoutIdx layouts ty.layoutIdx with
+      | true => .none
+      | false =>
+        match LayoutTable.lookup layouts ty.layoutIdx with
+        | .some ptrLayout =>
+          match copyIsThinPtrBackendRepr ptrLayout.backendRepr, ptrLayout.fieldLayouts with
+          | true, ptLayoutIdx :: .nil => .some ptLayoutIdx
+          | _, _ => .none
+        | .none => .none
+    match ty.kind with
+    | .rawPtr _ pt => .pointee pt auth
+    | .ref _ pt => .pointee pt auth
+    | k =>
+      match copyKindDefinitelyNonPtr k with
+      | true => .nonPtr
+      | false => .unknown
+
+/--
+Resolved element layout of a `copy_nonoverlapping::<T>` statement: exact
+`size_of::<T>()` and `align_of::<T>()` (`.ok`), an ill-typed operand
+(`.ub`), or an undetermined layout (`.unsupported`).
+
+Modeling choice: evaluator-internal verdict type.
+-/
+inductive CopyElemLayout : Type where
+  /-- `size_of::<T>() = elemSize` and `align_of::<T>() = elemAlign`. -/
+  | ok (elemSize elemAlign : Nat) : CopyElemLayout
+  /-- The operand types make the statement ill-typed. -/
+  | ub : CopyElemLayout
+  /-- The element layout is not determined by the captured data. -/
+  | unsupported : CopyElemLayout
+
+/--
+Resolve `(size_of::<T>(), align_of::<T>())` for one pointer operand's pointee
+`kind`: a structurally unsized pointee is ill-typed (`.ub`); otherwise the
+authoritative pointee layout (`authLayoutIdx`, validated by
+`copyValidatedLayoutFor?`) or else `copyTySizeAndAlign?` determines it, and a
+non-power-of-two alignment or missing resolution is `.unsupported`.
+
+Reference (`library/core/src/ptr/mod.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/ptr/mod.rs#L530>
+
+> "pub const unsafe fn copy_nonoverlapping<T>(src: *const T, dst: *mut T, count: usize) {"
+
+Modeling choice: the generic parameter `T` of `copy_nonoverlapping` carries no
+`?Sized` relaxation, so a statement whose pointee is structurally unsized is
+ill-typed MIR, modeled as undefined behavior.
+-/
+def resolveSinglePointeeLayout
+    (localDecls : List LocalDecl)
+    (layouts : LayoutTable)
+    (kind : RigidTy)
+    (authLayoutIdx : Option Nat) :
+    CopyElemLayout :=
+  match copyIsUnsizedRigidTy 8 kind with
+  | true => .ub
+  | false =>
+    let explicit? : Option (Nat × Nat) :=
+      match authLayoutIdx with
+      | .some idx =>
+        match LayoutTable.lookup layouts idx with
+        | .some l => copyValidatedLayoutFor? layouts idx kind l
+        | .none => .none
+      | .none => .none
+    let resolved? : Option (Nat × Nat) :=
+      match explicit? with
+      | .some r => .some r
+      | .none => copyTySizeAndAlign? localDecls layouts 32 kind
+    match resolved? with
+    | .some (sz, al) =>
+      match Align.isPowerOfTwoBytes { bytes := al } with
+      | true => .ok sz al
+      | false => .unsupported
+    | .none => .unsupported
+
+/--
+Resolve the element layout of `copy_nonoverlapping::<T>(src, dst, count)` from
+both operands: a statically non-pointer operand or an unsized pointee is
+`.ub`; two resolved pointees must agree on `(size, align)` (else
+`.unsupported`); when only one pointee resolves, it is used only if both
+pointee types are structurally equal (`rigidTyEq`) or the other operand's type
+is unknown; otherwise `.unsupported`.
+
+Reference (`library/core/src/ptr/mod.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/ptr/mod.rs#L530>
+
+> "pub const unsafe fn copy_nonoverlapping<T>(src: *const T, dst: *mut T, count: usize) {"
+-/
+def resolveCopyElemLayout
+    (localDecls : List LocalDecl)
+    (layouts : LayoutTable)
+    (src dst : Operand) :
+    CopyElemLayout :=
+  match operandPointeeLookup localDecls layouts src, operandPointeeLookup localDecls layouts dst with
+  | .nonPtr, _ => .ub
+  | _, .nonPtr => .ub
+  | .pointee srcKind srcAuth, .pointee dstKind dstAuth =>
+    match
+      resolveSinglePointeeLayout localDecls layouts srcKind srcAuth,
+      resolveSinglePointeeLayout localDecls layouts dstKind dstAuth
+    with
+    | .ub, _ => .ub
+    | _, .ub => .ub
+    | .ok sSz sAl, .ok dSz dAl =>
+      match Bool.and (Nat.beq sSz dSz) (Nat.beq sAl dAl) with
+      | true => .ok sSz sAl
+      | false => .unsupported
+    | .ok sSz sAl, .unsupported =>
+      match rigidTyEq srcKind dstKind with
+      | true => .ok sSz sAl
+      | false => .unsupported
+    | .unsupported, .ok dSz dAl =>
+      match rigidTyEq srcKind dstKind with
+      | true => .ok dSz dAl
+      | false => .unsupported
+    | .unsupported, .unsupported => .unsupported
+  | .pointee srcKind srcAuth, .unknown =>
+    resolveSinglePointeeLayout localDecls layouts srcKind srcAuth
+  | .unknown, .pointee dstKind dstAuth =>
+    resolveSinglePointeeLayout localDecls layouts dstKind dstAuth
+  | .unknown, .unknown => .unsupported
+
+/--
+Execute the non-zero-byte part of a
+`NonDivergingIntrinsic.copyNonOverlapping src dst count` statement with
+pre-resolved count bits (`count * size_of::<T>() > 0`, or `count ≠ 0` with an
+undetermined element layout): both values must be live provenance pointers
+whose tags resolve to borrow entries with a readable source and writable
+destination permission, and the copy is delegated to the active-frame
+(`evalCopyNonOverlappingPermOk`) or foreign-frame
+(`evalForeignFrameCopySingleDirect`) implementation.
+
+Reference (`core::ptr::copy_nonoverlapping` documentation,
+`library/core/src/ptr/mod.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/ptr/mod.rs#L455-L465>
+
+> "/// * `src` must be [valid] for reads of `count * size_of::<T>()` bytes or that number must be 0.
+> ///
+> /// * `dst` must be [valid] for writes of `count * size_of::<T>()` bytes or that number must be 0."
+
+Reference (`library/core/src/ptr/mod.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/ptr/mod.rs#L18-L19>
+
+> "//! * A [null] pointer is *never* valid for reads/writes."
+-/
+def evalCopyNonOverlappingWithCountNonZero
+    (s : MachineState)
+    (src dst : Operand)
+    (localDecls : List LocalDecl)
+    (layouts : LayoutTable)
+    (srcVal dstVal : Value)
+    (countBits : Nat)
+    (locals₃ : List LocalSlot) :
+    MirStepNode :=
+  match srcVal, dstVal with
+  | .ptr srcPtr _, .ptr dstPtr _ =>
+    match
+      lookupBorrow s.memory.borrows srcPtr.tag,
+      lookupBorrow s.memory.borrows dstPtr.tag
+    with
+    | .some srcEntry, .some dstEntry =>
+      match srcEntry.perm, dstEntry.perm with
+      | .disabled, _ => MirStepNode.fail .ub
+      | _, .frozen => MirStepNode.fail .ub
+      | _, .disabled => MirStepNode.fail .ub
+      | _, _ =>
+        match copyEntriesTargetActiveFrame s.memory.callStack srcEntry dstEntry with
+        | false =>
+          evalForeignFrameCopySingleDirect
+            s
+            src
+            dst
+            localDecls
+            layouts
+            srcPtr
+            dstPtr
+            srcEntry
+            dstEntry
+            countBits
+            locals₃
+        | true =>
+          evalCopyNonOverlappingPermOk
+            s
+            src
+            dst
+            localDecls
+            layouts
+            srcPtr
+            dstPtr
+            srcEntry
+            dstEntry
+            countBits
+            locals₃
+    | _, _ => MirStepNode.fail .ub
+  | _, _ => MirStepNode.fail .ub
+
+/--
+Execute a `NonDivergingIntrinsic.copyNonOverlapping src dst count` statement
+(and, through `Terminators.evalCopyNonOverlappingCall`, a direct
+`copy_nonoverlapping::<T>(src, dst, count)` call) with pre-resolved count bits:
+0. `countBits` must be a `usize` bit pattern (`countBits < 2^(8 * ptrBytes)`,
+   trivially true for `count = 0`); otherwise `.ub`. This also covers the call
+   form, whose caller only checks the scalar's width.
+1. Resolve `(size_of::<T>(), align_of::<T>())` (`resolveCopyElemLayout`); an
+   ill-typed operand (statically non-pointer, or unsized pointee) faults `.ub`
+   for every count.
+2. Undetermined layout: for `count = 0` the alignment-agnostic zero-byte check
+   (`zeroByteCopyPrecheck` at alignment `1`) still faults malformed pointer
+   values with `.ub` and otherwise fails closed `.unsupported`; for
+   `count ≠ 0` both values must be thin pointer values (`isThinPtrValue`, else
+   `.ub`) and the copy is delegated unchanged to
+   `evalCopyNonOverlappingWithCountNonZero`.
+3. Resolved layout: `count * size_of::<T>() > isize::MAX` faults `.ub` before
+   any short-circuit. When `count * size_of::<T>() = 0` (`count = 0`, or a
+   zero-sized `T` such as `()` or `[u64; 0]` with any `count`), both pointers
+   must be well-formed thin pointer values aligned to `align_of::<T>()`
+   (`zeroByteCopyPrecheck`): aligned null and aligned dangling pointers are
+   accepted (while no provenance has been exposed; afterwards an integer
+   address with `align_of::<T>() > 1` is undetermined), and the statement is
+   then a no-op (no slot or memory access, no Tree Borrows access, no overlap
+   check); a malformed or misaligned pointer faults `.ub`, and an undetermined
+   alignment fails closed `.unsupported`.
+   Otherwise the gated non-zero copy runs as in step 2.
+
+Reference (`core::ptr::copy_nonoverlapping` documentation,
+`library/core/src/ptr/mod.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/ptr/mod.rs#L439-L473>
+
+> "/// Copies `count * size_of::<T>()` bytes from `src` to `dst`. The source
+> /// and destination must *not* overlap.
+> ...
+> /// # Safety
+> ///
+> /// Behavior is undefined if any of the following conditions are violated:
+> ///
+> /// * `src` must be [valid] for reads of `count * size_of::<T>()` bytes or that number must be 0.
+> ///
+> /// * `dst` must be [valid] for writes of `count * size_of::<T>()` bytes or that number must be 0.
+> ///
+> /// * Both `src` and `dst` must be properly aligned.
+> ///
+> /// * The region of memory beginning at `src` with a size of `count *
+> ///   size_of::<T>()` bytes must *not* overlap with the region of memory
+> ///   beginning at `dst` with the same size.
+> ...
+> /// Note that even if the effectively copied size (`count * size_of::<T>()`) is
+> /// `0`, the pointers must be properly aligned."
+
+Reference (`core::ptr::copy_nonoverlapping` source,
+`library/core/src/ptr/mod.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/ptr/mod.rs#L530-L547>
+
+> "pub const unsafe fn copy_nonoverlapping<T>(src: *const T, dst: *mut T, count: usize) {
+>     ub_checks::assert_unsafe_precondition!(
+>         check_language_ub,
+> ...
+>         ) => {
+>             let zero_size = count == 0 || size == 0;
+>             ub_checks::maybe_is_aligned_and_not_null(src, align, zero_size)
+>                 && ub_checks::maybe_is_aligned_and_not_null(dst, align, zero_size)
+>                 && ub_checks::maybe_is_nonoverlapping(src, dst, size, count)
+>         }
+>     );"
+
+Reference (`library/core/src/ub_checks.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/ub_checks.rs#L110-L125>
+
+> "/// Checks whether `ptr` is properly aligned with respect to the given alignment, and
+> /// if `is_zst == false`, that `ptr` is not null.
+> ...
+>     maybe_is_aligned(ptr, align) && (is_zst || !ptr.is_null())"
+
+Reference (`library/core/src/ptr/mod.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/ptr/mod.rs#L18-L19>
+
+> "//! * A [null] pointer is *never* valid for reads/writes.
+> //! * For memory accesses of [size zero][zst], *every* non-null pointer is valid for reads/writes."
+
+Justification: the documented `# Safety` contract is the normative premise.
+Its validity clauses are waived exactly when `count * size_of::<T>() = 0` ("or
+that number must be 0"), so on the zero-byte fragment neither a null nor a
+dangling pointer is undefined behavior, whereas the alignment clause applies
+"even if the effectively copied size ... is `0`". The quoted debug assertion
+(`zero_size = count == 0 || size == 0`, non-null required only when
+`!is_zst`) is supplied library behavior that agrees with this reading; it is
+not used as an additional premise. The general pointer-validity note above
+("A null pointer is never valid") concerns accesses of non-zero size and is
+superseded for this function by the explicit "or that number must be 0"
+waiver. Hence the zero-byte fragment accepts aligned null and aligned dangling
+pointers, and every non-zero-byte copy still requires live, non-null pointers
+(enforced by `evalCopyNonOverlappingWithCountNonZero`).
+
+Modeling choices and remaining gaps: the `count * size_of::<T>() <= isize::MAX`
+bound (`isizeMaxBytes`) is derived from validity rather than separately
+quoted; an undetermined element layout or alignment fails closed
+(`.unsupported`) rather than guessing; once any provenance has been exposed,
+integer addresses (including aligned null and aligned dangling ones) with
+`align_of::<T>() > 1` are undetermined, because exposed integers carry
+canonical addresses that are not alignment guarantees (`checkZeroCountCopyPtr`);
+`Terminators.evalCopyCall` (`core::intrinsics::copy`, via `checkPtrArgAligned`)
+does not apply this exposure restriction, so the two intrinsics differ on
+integer addresses after exposure; non-zero-byte copies with a resolved layout
+keep the existing (unchanged) non-zero semantics, which do not re-check
+alignment.
 -/
 def evalCopyNonOverlappingWithCount
     (s : MachineState)
@@ -3544,50 +5490,37 @@ def evalCopyNonOverlappingWithCount
     (countBits : Nat)
     (locals₃ : List LocalSlot) :
     MirStepNode :=
-  match Nat.beq countBits 0 with
-  | true => MirStepNode.step (advanceStmt s locals₃)
-  | false =>
-    match srcVal, dstVal with
-    | .ptr srcPtr _, .ptr dstPtr _ =>
-      match
-        lookupBorrow s.memory.borrows srcPtr.tag,
-        lookupBorrow s.memory.borrows dstPtr.tag
-      with
-      | .some srcEntry, .some dstEntry =>
-        match srcEntry.perm, dstEntry.perm with
-        | .disabled, _ => MirStepNode.fail .ub
-        | _, .frozen => MirStepNode.fail .ub
-        | _, .disabled => MirStepNode.fail .ub
-        | _, _ =>
-          match copyEntriesTargetActiveFrame s.memory.callStack srcEntry dstEntry with
-          | false =>
-            evalForeignFrameCopySingleDirect
-              s
-              src
-              dst
-              localDecls
-              layouts
-              srcPtr
-              dstPtr
-              srcEntry
-              dstEntry
-              countBits
-              locals₃
-          | true =>
-            evalCopyNonOverlappingPermOk
-              s
-              src
-              dst
-              localDecls
-              layouts
-              srcPtr
-              dstPtr
-              srcEntry
-              dstEntry
-              countBits
-              locals₃
-      | _, _ => MirStepNode.fail .ub
-    | _, _ => MirStepNode.fail .ub
+  let ptrBytes := layoutPointerBytes layouts
+  let nonZero : MirStepNode :=
+    match Bool.and (isThinPtrValue ptrBytes srcVal) (isThinPtrValue ptrBytes dstVal) with
+    | false => MirStepNode.fail .ub
+    | true =>
+      evalCopyNonOverlappingWithCountNonZero
+        s src dst localDecls layouts srcVal dstVal countBits locals₃
+  match Bool.or (Nat.beq countBits 0) (Nat.blt countBits (scalarModulus ptrBytes)) with
+  | false => MirStepNode.fail .ub
+  | true =>
+    match resolveCopyElemLayout localDecls layouts src dst with
+    | .ub => MirStepNode.fail .ub
+    | .unsupported =>
+      match Nat.beq countBits 0 with
+      | true =>
+        match zeroByteCopyPrecheck s locals₃ localDecls layouts 1 srcVal dstVal with
+        | .ub => MirStepNode.fail .ub
+        | _ => MirStepNode.unsupported
+      | false => nonZero
+    | .ok elemSize elemAlign =>
+      let totalBytes := Nat.mul countBits elemSize
+      match Nat.ble totalBytes (isizeMaxBytes ptrBytes) with
+      | false => MirStepNode.fail .ub
+      | true =>
+        match Nat.beq totalBytes 0 with
+        | true =>
+          match zeroByteCopyPrecheck s locals₃ localDecls layouts elemAlign srcVal dstVal with
+          | .ok => MirStepNode.step (advanceStmt s locals₃)
+          | .ub => MirStepNode.fail .ub
+          | .unsupported => MirStepNode.unsupported
+        | false => nonZero
 
 /--
 Execute a `NonDivergingIntrinsic.copyNonOverlapping src dst count` statement.
@@ -3649,16 +5582,19 @@ def evalCopyNonOverlapping
       | .ub => MirStepNode.fail .ub
       | .unsupported => MirStepNode.unsupported
       | .ok (.scalar countSc) locals₃ =>
-        evalCopyNonOverlappingWithCount
-          s
-          src
-          dst
-          localDecls
-          layouts
-          srcVal
-          dstVal
-          countSc.bits
-          locals₃
+        match countScalarWellFormed (layoutPointerBytes layouts) countSc with
+        | false => MirStepNode.fail .ub
+        | true =>
+          evalCopyNonOverlappingWithCount
+            s
+            src
+            dst
+            localDecls
+            layouts
+            srcVal
+            dstVal
+            countSc.bits
+            locals₃
       | .ok _ _ => MirStepNode.fail .ub
 
 /--
@@ -5709,15 +7645,24 @@ def evalStmt
           | true => MirStepNode.step (advanceStmt s locals')
           | false => MirStepNode.fail .ub
         | .none =>
+          let ptrBytes := layoutPointerBytes layouts
           let isNonNullEmptySlice :=
             match ptrOrFatVal with
-            | .aggregate 0 (.ptr p 8 :: .scalar ⟨0, 8⟩ :: .nil) =>
+            | .aggregate 0 (.ptr p pSz :: .scalar ⟨0, lSz⟩ :: .nil) =>
               Bool.and
-                (Bool.not isMutRefPlace)
-                (Bool.not
-                  (Bool.and
-                    (Nat.beq p.allocId 0)
-                    (Nat.beq p.offsetBytes 0)))
+                (Bool.and (Nat.beq pSz ptrBytes) (Nat.beq lSz ptrBytes))
+                (Bool.and
+                  (Bool.not isMutRefPlace)
+                  (Bool.not
+                    (Bool.and
+                      (Nat.beq p.allocId 0)
+                      (Nat.beq p.offsetBytes 0))))
+            | .aggregate 0 (.scalar s :: .scalar ⟨0, lSz⟩ :: .nil) =>
+              Bool.and
+                (Bool.and (Nat.beq s.sizeBytes ptrBytes) (Nat.beq lSz ptrBytes))
+                (Bool.and
+                  (Bool.not isMutRefPlace)
+                  (Bool.not (Nat.beq s.bits 0)))
             | _ => false
           match isNonNullEmptySlice with
           | true => MirStepNode.step (advanceStmt s locals')
@@ -6681,7 +8626,11 @@ a pointer `ptrVal` whose provenance tag resolved to a borrow entry targeting
 every dereferencing write (`writePlaceValue`, `evalPlaceWrite`,
 `StatementKind.setDiscriminant`), every safe reborrow (`Rvalue.ref`), every
 reference retag (`StatementKind.retag`), and every non-zero-length
-`copy_nonoverlapping` (`evalCopyNonOverlappingWithCount`) through it. This holds
+`copy_nonoverlapping` (`evalCopyNonOverlappingWithCount` with `count = n + 1`)
+through it whose element type is not zero-sized
+(`resolveCopyElemLayout ≠ .ok 0 _`): a zero-byte copy of a zero-sized `T`
+through a dead, aligned pointer accesses no memory and is not undefined
+behavior (`core::ptr::copy_nonoverlapping`: "or that number must be 0"). This holds
 for arbitrary frame locals `localsAfter` (in particular after `loc` has been
 revived by `StorageLive(loc)` and re-initialized) and arbitrary captured global
 allocations `globals`: the disabled stack borrow entry keeps shadowing any
@@ -6747,10 +8696,12 @@ theorem evalStmt_storageRevive_old_ptr_deref_ub
          MirStepNode.fail .ub) ∧
     evalStmt sAfter ⟨.setDiscriminant derefPlace n, span⟩ localDecls layouts =
       MirStepNode.fail .ub ∧
-    evalCopyNonOverlappingWithCount sAfter srcOp dstOp localDecls layouts
-      (.ptr ptrVal sz) otherVal (n + 1) localsAfter = MirStepNode.fail .ub ∧
-    evalCopyNonOverlappingWithCount sAfter srcOp dstOp localDecls layouts
-      otherVal (.ptr ptrVal sz) (n + 1) localsAfter = MirStepNode.fail .ub := by
+    ((∀ al, resolveCopyElemLayout localDecls layouts srcOp dstOp ≠ .ok 0 al) →
+      evalCopyNonOverlappingWithCount sAfter srcOp dstOp localDecls layouts
+        (.ptr ptrVal sz) otherVal (n + 1) localsAfter = MirStepNode.fail .ub) ∧
+    ((∀ al, resolveCopyElemLayout localDecls layouts srcOp dstOp ≠ .ok 0 al) →
+      evalCopyNonOverlappingWithCount sAfter srcOp dstOp localDecls layouts
+        otherVal (.ptr ptrVal sz) (n + 1) localsAfter = MirStepNode.fail .ub) := by
   dsimp only
   have hDis : lookupBorrow (disableLocalBorrows borrows loc d) ptrVal.tag =
       .some { entry with perm := .disabled, allocDead := true } :=
@@ -6789,44 +8740,255 @@ theorem evalStmt_storageRevive_old_ptr_deref_ub
     dsimp only
     rw [hPtrSlot]
     dsimp only
-    cases hPlaceTy : placeTy localDecls layouts ⟨ptrLoc, .nil⟩ with
-    | none =>
-      dsimp only
-      rw [hDis]
-    | some ty =>
-      rcases ty with ⟨kind, layIdx⟩
-      cases kind with
-      | rawPtr m p =>
-        cases retagKind <;> rfl
-      | ref m p =>
-        dsimp only
-        cases rigidTyIsUninhabited 16 p
-        · dsimp only; rw [hDis]
-        · rfl
-      | _ =>
-        dsimp only
+    cases localDecls with
+    | nil =>
+      dsimp only [placeTy, get?]
+      rw [List.getElem?_nil, hDis]
+    | cons decl0 declRest =>
+      dsimp only [placeTy, placeTyResolved]
+      cases hDecl : get? (decl0 :: declRest) ptrLoc with
+      | none =>
+        dsimp only [materializeReadPtrValue, validateValueForTy?]
         rw [hDis]
+      | some decl =>
+        rcases decl with ⟨_, ⟨kind, layIdx⟩, _⟩
+        dsimp only [resolveProjectedTy, resolveProjectedTyResolved, materializeReadPtrValue]
+        cases hVal : validateValueForTy? layouts (.some ⟨kind, layIdx⟩) (.ptr ptrVal sz) with
+        | false =>
+          cases kind with
+          | rawPtr _ _ => cases hVal
+          | _ => rfl
+        | true =>
+          dsimp only
+          cases kind with
+          | rawPtr m p =>
+            cases retagKind <;> rfl
+          | ref m p =>
+            dsimp only
+            cases rigidTyIsUninhabited 16 p
+            · dsimp only; rw [hDis]
+            · rfl
+          | _ =>
+            dsimp only
+            rw [hDis]
   · cases localDecls <;> cases restProj <;> simp [evalStmt, evalOperand, hPtrSlot, hDis]
-  · unfold evalCopyNonOverlappingWithCount
-    simp only [Nat.beq]
-    cases otherVal with
-    | ptr dstPtr dstSz =>
-      dsimp only
-      rw [hDis]
-      cases hDst : lookupBorrow (disableLocalBorrows borrows loc d) dstPtr.tag <;> rfl
-    | _ => rfl
-  · unfold evalCopyNonOverlappingWithCount
-    simp only [Nat.beq]
-    cases otherVal with
-    | ptr srcPtr srcSz =>
-      dsimp only
-      rw [hDis]
-      cases hSrc : lookupBorrow (disableLocalBorrows borrows loc d) srcPtr.tag with
-      | none => rfl
-      | some srcEntry =>
-        dsimp only
-        cases hPerm : srcEntry.perm <;> rfl
-    | _ => rfl
+  · exact fun hNonZst =>
+      let borrowsAfter := disableLocalBorrows borrows loc d
+      let sAfter : MachineState :=
+        { s with
+          frame := { s.frame with locals := localsAfter }
+          memory := { s.memory with borrows := borrowsAfter } }
+      let hNZ :
+          evalCopyNonOverlappingWithCountNonZero
+            sAfter srcOp dstOp localDecls layouts (.ptr ptrVal sz) otherVal (n + 1) localsAfter =
+            MirStepNode.fail .ub :=
+        match otherVal with
+        | .ptr dstPtr _ =>
+          let f : Option BorrowEntry → Option BorrowEntry → MirStepNode
+            | .some srcEntry, .some dstEntry =>
+              match srcEntry.perm, dstEntry.perm with
+              | .disabled, _ => MirStepNode.fail .ub
+              | _, .frozen => MirStepNode.fail .ub
+              | _, .disabled => MirStepNode.fail .ub
+              | _, _ =>
+                match copyEntriesTargetActiveFrame s.memory.callStack srcEntry dstEntry with
+                | false =>
+                  evalForeignFrameCopySingleDirect
+                    sAfter srcOp dstOp localDecls layouts ptrVal dstPtr srcEntry dstEntry
+                    (n + 1) localsAfter
+                | true =>
+                  evalCopyNonOverlappingPermOk
+                    sAfter srcOp dstOp localDecls layouts ptrVal dstPtr srcEntry dstEntry
+                    (n + 1) localsAfter
+            | _, _ => MirStepNode.fail .ub
+          Eq.trans
+            (congrArg (fun b => f b (lookupBorrow borrowsAfter dstPtr.tag)) hDis)
+            (@Option.rec BorrowEntry
+              (fun dOpt => f (.some { entry with perm := .disabled, allocDead := true }) dOpt =
+                MirStepNode.fail .ub)
+              rfl (fun _ => rfl) (lookupBorrow borrowsAfter dstPtr.tag))
+        | .scalar _ => rfl
+        | .unit => rfl
+        | .aggregate _ _ => rfl
+        | .uninit => rfl
+      let ptrBytes := layoutPointerBytes layouts
+      let nonZero : MirStepNode :=
+        match Bool.and (isThinPtrValue ptrBytes (.ptr ptrVal sz))
+                (isThinPtrValue ptrBytes otherVal) with
+        | false => MirStepNode.fail .ub
+        | true =>
+          evalCopyNonOverlappingWithCountNonZero
+            sAfter srcOp dstOp localDecls layouts (.ptr ptrVal sz) otherVal (n + 1) localsAfter
+      let hNonZero : nonZero = MirStepNode.fail .ub :=
+        @Bool.rec
+          (fun b =>
+            (match b with
+             | false => MirStepNode.fail .ub
+             | true =>
+               evalCopyNonOverlappingWithCountNonZero
+                 sAfter srcOp dstOp localDecls layouts (.ptr ptrVal sz) otherVal (n + 1)
+                 localsAfter) = MirStepNode.fail .ub)
+          rfl hNZ
+          (Bool.and (isThinPtrValue ptrBytes (.ptr ptrVal sz))
+            (isThinPtrValue ptrBytes otherVal))
+      let stepOf : CopyElemLayout → MirStepNode
+        | .ub => MirStepNode.fail .ub
+        | .unsupported => nonZero
+        | .ok elemSize elemAlign =>
+          let totalBytes := Nat.mul (n + 1) elemSize
+          match Nat.ble totalBytes (isizeMaxBytes ptrBytes) with
+          | false => MirStepNode.fail .ub
+          | true =>
+            match Nat.beq totalBytes 0 with
+            | true =>
+              match zeroByteCopyPrecheck sAfter localsAfter localDecls layouts elemAlign
+                      (.ptr ptrVal sz) otherVal with
+              | .ok => MirStepNode.step (advanceStmt sAfter localsAfter)
+              | .ub => MirStepNode.fail .ub
+              | .unsupported => MirStepNode.unsupported
+            | false => nonZero
+      let inner : stepOf (resolveCopyElemLayout localDecls layouts srcOp dstOp) =
+          MirStepNode.fail .ub :=
+        match hR : resolveCopyElemLayout localDecls layouts srcOp dstOp with
+        | .ub => rfl
+        | .unsupported => hNonZero
+        | .ok 0 al => absurd hR (hNonZst al)
+        | .ok (es' + 1) _ =>
+          @Bool.rec
+            (fun b =>
+              (match b with | false => MirStepNode.fail .ub | true => nonZero) =
+                MirStepNode.fail .ub)
+            rfl hNonZero
+            (Nat.ble (Nat.mul (n + 1) (es' + 1)) (isizeMaxBytes ptrBytes))
+      @Bool.rec
+        (fun b =>
+          (match b with
+           | false => MirStepNode.fail .ub
+           | true => stepOf (resolveCopyElemLayout localDecls layouts srcOp dstOp)) =
+            MirStepNode.fail .ub)
+        rfl inner (Nat.blt (n + 1) (scalarModulus ptrBytes))
+  · exact fun hNonZst =>
+      let borrowsAfter := disableLocalBorrows borrows loc d
+      let sAfter : MachineState :=
+        { s with
+          frame := { s.frame with locals := localsAfter }
+          memory := { s.memory with borrows := borrowsAfter } }
+      let hNZ :
+          evalCopyNonOverlappingWithCountNonZero
+            sAfter srcOp dstOp localDecls layouts otherVal (.ptr ptrVal sz) (n + 1) localsAfter =
+            MirStepNode.fail .ub :=
+        match otherVal with
+        | .ptr srcPtr _ =>
+          let f : Option BorrowEntry → Option BorrowEntry → MirStepNode
+            | .some srcEntry, .some dstEntry =>
+              match srcEntry.perm, dstEntry.perm with
+              | .disabled, _ => MirStepNode.fail .ub
+              | _, .frozen => MirStepNode.fail .ub
+              | _, .disabled => MirStepNode.fail .ub
+              | _, _ =>
+                match copyEntriesTargetActiveFrame s.memory.callStack srcEntry dstEntry with
+                | false =>
+                  evalForeignFrameCopySingleDirect
+                    sAfter srcOp dstOp localDecls layouts srcPtr ptrVal srcEntry dstEntry
+                    (n + 1) localsAfter
+                | true =>
+                  evalCopyNonOverlappingPermOk
+                    sAfter srcOp dstOp localDecls layouts srcPtr ptrVal srcEntry dstEntry
+                    (n + 1) localsAfter
+            | _, _ => MirStepNode.fail .ub
+          let hDstDis : ∀ (se : BorrowEntry),
+              f (.some se) (.some { entry with perm := .disabled, allocDead := true }) =
+                MirStepNode.fail .ub := fun se =>
+            let hP : ∀ (p : TreeBorrowPerm),
+                (match p, TreeBorrowPerm.disabled with
+                 | .disabled, _ => MirStepNode.fail .ub
+                 | _, .frozen => MirStepNode.fail .ub
+                 | _, .disabled => MirStepNode.fail .ub
+                 | _, _ =>
+                   match copyEntriesTargetActiveFrame s.memory.callStack se
+                           { entry with perm := .disabled, allocDead := true } with
+                   | false =>
+                     evalForeignFrameCopySingleDirect
+                       sAfter srcOp dstOp localDecls layouts srcPtr ptrVal se
+                       { entry with perm := .disabled, allocDead := true } (n + 1) localsAfter
+                   | true =>
+                     evalCopyNonOverlappingPermOk
+                       sAfter srcOp dstOp localDecls layouts srcPtr ptrVal se
+                       { entry with perm := .disabled, allocDead := true } (n + 1) localsAfter) =
+                  MirStepNode.fail .ub
+              | .cell => rfl
+              | .reservedFrz _ => rfl
+              | .reservedIM => rfl
+              | .unique => rfl
+              | .frozen => rfl
+              | .disabled => rfl
+            hP se.perm
+          Eq.trans
+            (congrArg (fun b => f (lookupBorrow borrowsAfter srcPtr.tag) b) hDis)
+            (@Option.rec BorrowEntry
+              (fun sOpt => f sOpt (.some { entry with perm := .disabled, allocDead := true }) =
+                MirStepNode.fail .ub)
+              rfl hDstDis (lookupBorrow borrowsAfter srcPtr.tag))
+        | .scalar _ => rfl
+        | .unit => rfl
+        | .aggregate _ _ => rfl
+        | .uninit => rfl
+      let ptrBytes := layoutPointerBytes layouts
+      let nonZero : MirStepNode :=
+        match Bool.and (isThinPtrValue ptrBytes otherVal)
+                (isThinPtrValue ptrBytes (.ptr ptrVal sz)) with
+        | false => MirStepNode.fail .ub
+        | true =>
+          evalCopyNonOverlappingWithCountNonZero
+            sAfter srcOp dstOp localDecls layouts otherVal (.ptr ptrVal sz) (n + 1) localsAfter
+      let hNonZero : nonZero = MirStepNode.fail .ub :=
+        @Bool.rec
+          (fun b =>
+            (match b with
+             | false => MirStepNode.fail .ub
+             | true =>
+               evalCopyNonOverlappingWithCountNonZero
+                 sAfter srcOp dstOp localDecls layouts otherVal (.ptr ptrVal sz) (n + 1)
+                 localsAfter) = MirStepNode.fail .ub)
+          rfl hNZ
+          (Bool.and (isThinPtrValue ptrBytes otherVal)
+            (isThinPtrValue ptrBytes (.ptr ptrVal sz)))
+      let stepOf : CopyElemLayout → MirStepNode
+        | .ub => MirStepNode.fail .ub
+        | .unsupported => nonZero
+        | .ok elemSize elemAlign =>
+          let totalBytes := Nat.mul (n + 1) elemSize
+          match Nat.ble totalBytes (isizeMaxBytes ptrBytes) with
+          | false => MirStepNode.fail .ub
+          | true =>
+            match Nat.beq totalBytes 0 with
+            | true =>
+              match zeroByteCopyPrecheck sAfter localsAfter localDecls layouts elemAlign
+                      otherVal (.ptr ptrVal sz) with
+              | .ok => MirStepNode.step (advanceStmt sAfter localsAfter)
+              | .ub => MirStepNode.fail .ub
+              | .unsupported => MirStepNode.unsupported
+            | false => nonZero
+      let inner : stepOf (resolveCopyElemLayout localDecls layouts srcOp dstOp) =
+          MirStepNode.fail .ub :=
+        match hR : resolveCopyElemLayout localDecls layouts srcOp dstOp with
+        | .ub => rfl
+        | .unsupported => hNonZero
+        | .ok 0 al => absurd hR (hNonZst al)
+        | .ok (es' + 1) _ =>
+          @Bool.rec
+            (fun b =>
+              (match b with | false => MirStepNode.fail .ub | true => nonZero) =
+                MirStepNode.fail .ub)
+            rfl hNonZero
+            (Nat.ble (Nat.mul (n + 1) (es' + 1)) (isizeMaxBytes ptrBytes))
+      @Bool.rec
+        (fun b =>
+          (match b with
+           | false => MirStepNode.fail .ub
+           | true => stepOf (resolveCopyElemLayout localDecls layouts srcOp dstOp)) =
+            MirStepNode.fail .ub)
+        rfl inner (Nat.blt (n + 1) (scalarModulus ptrBytes))
 
 /--
 Universal proof that a bare `StatementKind.placeMention` (`place.projection = []`)
@@ -8823,5 +10985,5596 @@ theorem evalStmt_assign_deref_union_field_sibling_borrow_invalidation_and_protec
           isBorrowProtected, natListContainsBool, borrowEntryWriteConflicts,
           treeBorrowWriterRelatedness, treeBorrowNodeAccess, treeBorrowPermTransition,
           treeBorrowTransitionIsUB]
+
+/-!
+## Shared Memory, Layout-Consistency, Tree Borrows, Exact Byte Codec, and Typed-Validity Helpers
+
+Supporting ground operational semantics promoted into the TCB for the 8 core
+memory & pointer intrinsics (`core::intrinsics::{copy, compare_bytes, raw_eq,
+typed_swap_nonoverlapping, ptr_offset_from, ptr_offset_from_unsigned, ptr_mask,
+black_box}`), matching `rustc 1.98.0-nightly (14210df0e 2026-05-31)` and the
+Rust Reference 1.98.0.
+
+All fuel-recursive helpers are top-level structurally recursive definitions over
+`Init.Core` primitives (no `let rec` / `WellFounded.fix`, no `partial`, no
+`unsafe`), ensuring kernel reducibility and `TrustedBoundary` containment.
+-/
+
+/--
+Three-way outcome for memory, alignment, layout, and pointer-resolution checks
+that distinguish defined results (`.ok`), immediate undefined behavior (`.ub`),
+and fail-closed unmodeled boundaries (`.unsupported`).
+
+Reference (The Rust Reference 1.98.0, "Behavior considered undefined"):
+<https://doc.rust-lang.org/1.98.0/reference/behavior-considered-undefined.html>
+
+> "Rust code is incorrect if it exhibits any of the behaviors in the following
+> list. This includes code within unsafe blocks and unsafe functions."
+-/
+inductive MemOpRes (α : Type) : Type where
+  /-- Operation succeeded with value `val`. -/
+  | ok (val : α) : MemOpRes α
+  /-- Operation triggered immediate undefined behavior. -/
+  | ub : MemOpRes α
+  /-- Operation reached an unmodeled semantic boundary (fail closed). -/
+  | unsupported : MemOpRes α
+
+/--
+Three-way typed validity outcome for byte slices (`typed_swap_nonoverlapping`)
+and runtime values (`black_box`): `.valid` when all modeled validity invariants
+hold, `.ub` when a documented validity invariant is violated, and `.unsupported`
+when the model lacks enough layout/target/provenance information to decide
+soundly without risking missed or false UB.
+
+Reference (The Rust Reference 1.98.0, "Behavior considered undefined — Invalid values"):
+<https://doc.rust-lang.org/1.98.0/reference/behavior-considered-undefined.html#invalid-values>
+
+> "The Rust compiler assumes that all values produced during program execution are “valid”, and producing an invalid value is hence immediate UB."
+-/
+inductive TypedValidity : Type where
+  /-- All modeled validity invariants hold. -/
+  | valid : TypedValidity
+  /-- A documented Rust validity invariant is violated (immediate UB). -/
+  | ub : TypedValidity
+  /-- Validity depends on unmodeled layout, enum, or provenance facts (fail closed). -/
+  | unsupported : TypedValidity
+
+/--
+Minimum of two natural numbers in `Init.Core`.
+-/
+@[reducible]
+def minNat (a b : Nat) : Nat :=
+  match Nat.ble a b with
+  | true => a
+  | false => b
+
+/--
+Allocation container identity unifying frame-qualified stack locals and global
+`CapturedAllocation` entries for disjointness and atomic-buffer checks.
+
+Reference (`library/core/src/ptr/mod.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/ptr/mod.rs#L21-L25>
+
+> "//! * For a pointer to be valid for reads/writes, it is necessary, but not always sufficient, that
+> //!   the pointer be *dereferenceable*. The [provenance] of the pointer is used to determine which
+> //!   [allocation] it is derived from; a pointer is dereferenceable if the memory range of the given
+> //!   size starting at the pointer is entirely contained within the bounds of that allocation. Note
+> //!   that in Rust, every (stack-allocated) variable is considered a separate allocation."
+-/
+inductive AllocKey : Type where
+  /-- Stack local `local_` belonging to the frame at depth `frameDepth`. -/
+  | stack (frameDepth : Nat) (local_ : Local) : AllocKey
+  /-- Global/static `CapturedAllocation` identified by `allocId`. -/
+  | global (allocId : AllocId) : AllocKey
+
+/--
+Structural equality on `AllocKey`.
+-/
+@[reducible]
+def AllocKey.beq : AllocKey → AllocKey → Bool
+  | .stack d1 l1, .stack d2 l2 => Bool.and (Nat.beq d1 d2) (Nat.beq l1 l2)
+  | .global a1, .global a2 => Nat.beq a1 a2
+  | _, _ => false
+
+/--
+Target-aware byte width of an integer `RigidTy`, resolving `usize` and `isize`
+from `layoutPointerBytes layouts` rather than hardcoding 8 bytes.
+
+Reference (The Rust Reference 1.98.0, "Numeric types"):
+<https://doc.rust-lang.org/1.98.0/reference/types/numeric.html>
+
+> "The usize type is an unsigned integer type with the same number of bits as the platform’s pointer type. It can represent every memory address in the process."
+> "The isize type is a signed two’s complement integer type with the same number of bits as the platform’s pointer type."
+-/
+@[reducible]
+def intTyTargetBytes (layouts : LayoutTable) : RigidTy → Option Nat
+  | .uint .u8 => .some 1
+  | .uint .u16 => .some 2
+  | .uint .u32 => .some 4
+  | .uint .u64 => .some 8
+  | .uint .u128 => .some 16
+  | .uint .usize => .some (layoutPointerBytes layouts)
+  | .int .i8 => .some 1
+  | .int .i16 => .some 2
+  | .int .i32 => .some 4
+  | .int .i64 => .some 8
+  | .int .i128 => .some 16
+  | .int .isize => .some (layoutPointerBytes layouts)
+  | _ => .none
+
+/--
+Byte width of an IEEE-754 floating-point `FloatTy`.
+
+Reference (The Rust Reference 1.98.0, "Floating-Point Types"):
+<https://doc.rust-lang.org/1.98.0/reference/types/numeric.html#floating-point-types>
+
+> "The IEEE 754-2008 “binary32” and “binary64” floating-point types are f32 and f64, respectively."
+-/
+@[reducible]
+def floatTyByteWidth : FloatTy → Nat
+  | .f16 => 2
+  | .f32 => 4
+  | .f64 => 8
+  | .f128 => 16
+
+/--
+Target-aware byte width of a `ScalarLayout` (`rustc_abi::Scalar`), using
+`layoutPointerBytes layouts` for `PrimitiveKind.pointer _` instead of assuming
+a 64-bit pointer width.
+
+Reference (`compiler/rustc_abi/src/lib.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_abi/src/lib.rs#L1379-L1393>
+
+> "pub enum Primitive {
+>     ...
+>     Int(Integer, bool),
+>     Float(Float),
+>     Pointer(AddressSpace),
+> }"
+-/
+@[reducible]
+def scalarLayoutTargetByteWidth (layouts : LayoutTable) (sl : ScalarLayout) : Option Nat :=
+  let pk :=
+    match sl with
+    | .initialized p _ => p
+    | .union p => p
+  match pk with
+  | .pointer _ => .some (layoutPointerBytes layouts)
+  | _ => primitiveKindByteWidth pk
+
+/--
+Test whether `VariantsShape` is `.single _`.
+-/
+@[reducible]
+def isSingleVariantShape : VariantsShape → Bool
+  | .single _ => true
+  | _ => false
+
+/--
+Return the last element of a tuple field list `ks` when every preceding element
+is sized (`isUnsized k = false`), or `.none` when `ks` is empty or has an
+unsized non-last element.
+
+Reference (The Rust Reference 1.98.0, "Dynamically Sized Types"):
+<https://doc.rust-lang.org/1.98.0/reference/dynamically-sized-types.html>
+
+> "Structs may contain a DST as the last field; this makes the struct itself a
+> DST."
+-/
+@[reducible]
+def tupleLastRigidTy? (isUnsized : RigidTy → Bool) : List RigidTy → Option RigidTy
+  | .nil => .none
+  | k :: .nil => .some k
+  | k :: rest =>
+    match isUnsized k with
+    | true => .none
+    | false => tupleLastRigidTy? isUnsized rest
+
+/--
+Fuel-bounded resolution of a known dynamically-sized wide-pointer tail
+(`[T]`, `str`, `dyn Trait`) through nested tuples (`(Hdr, [T])`, etc.).
+
+Reference (The Rust Reference 1.98.0, "Dynamically Sized Types"):
+<https://doc.rust-lang.org/1.98.0/reference/dynamically-sized-types.html#r-dynamic-sized.pointer-types>
+
+> "Pointer types to DSTs are sized but have twice the size of pointers to sized
+> types, since they also store metadata:"
+> "Pointers to slices store the number of elements; pointers to `str` store the
+> length in bytes."
+> "Pointers to trait objects store a pointer to a vtable."
+> "Pointers to a struct or tuple with an unsized tail store the same metadata as
+> a pointer to that tail."
+-/
+def knownWidePointeeTailAux? : Nat → RigidTy → Option RigidTy
+  | .zero, _ => .none
+  | .succ fuel', ty =>
+    match ty with
+    | .slice elem => .some (.slice elem)
+    | .str => .some .str
+    | .dynamic tr => .some (.dynamic tr)
+    | .tuple ks =>
+      match tupleLastRigidTy? (isUnsizedRigidTy fuel') ks with
+      | .some lastK => knownWidePointeeTailAux? fuel' lastK
+      | .none => .none
+    | _ => .none
+
+/--
+Fuel-bounded check for whether a pointer to `ty` may be a wide pointer (a slice,
+`str`, `dyn Trait`, an ADT whose fields are not in `RigidTy.adt`, a generic
+`.param`/`.alias`, `.other`, or a tuple whose last element may be unsized).
+`extern` `.foreign` types use thin pointers and answer `false`. Exhausting
+`fuel` answers `true` (fail closed).
+
+Reference (The Rust Reference 1.98.0, "Dynamically Sized Types"):
+<https://doc.rust-lang.org/1.98.0/reference/dynamically-sized-types.html>
+
+> "Structs may contain a DST as the last field; this makes the struct itself a
+> DST."
+-/
+def ptrPointeeMayBeUnsizedAux : Nat → RigidTy → Bool
+  | .zero, _ => true
+  | .succ fuel', ty =>
+    match ty with
+    | .slice _ => true
+    | .str => true
+    | .dynamic _ => true
+    | .adt _ _ => true
+    | .param _ _ => true
+    | .alias _ _ => true
+    | .other _ => true
+    | .tuple ks =>
+      match tupleLastRigidTy? (isUnsizedRigidTy fuel') ks with
+      | .some lastK => ptrPointeeMayBeUnsizedAux fuel' lastK
+      | .none => false
+    | _ => false
+
+/--
+Test whether `l : TypeLayout` has the size, alignment, and structural shape of a
+1-word thin pointer (`.primitive` of `ptrBytes`) or a 2-word wide pointer
+(`.arbitrary [o0, o1] _` of `2 * ptrBytes`) on `layouts`.
+
+Reference (The Rust Reference 1.98.0, "Dynamically Sized Types"):
+<https://doc.rust-lang.org/1.98.0/reference/dynamically-sized-types.html#r-dynamic-sized.pointer-types>
+
+> "Pointer types to DSTs are sized but have twice the size of pointers to sized
+> types"
+-/
+def isConsistentPtrLayout (layouts : LayoutTable) (l : TypeLayout) : Bool :=
+  let ptrBytes := layoutPointerBytes layouts
+  match
+    Bool.and
+      (TypeLayout.isWellFormed l)
+      (Bool.and
+        (Bool.not l.isUninhabited)
+        (Bool.and
+          (isSingleVariantShape l.variants)
+          (Nat.ble l.align.bytes ptrBytes)))
+  with
+  | false => false
+  | true =>
+    match l.fields with
+    | .primitive =>
+      match Nat.beq l.size.bytes ptrBytes with
+      | false => false
+      | true =>
+        match l.backendRepr with
+        | .scalar sl =>
+          match scalarLayoutTargetByteWidth layouts sl with
+          | .some w => Nat.beq w ptrBytes
+          | .none => false
+        | .memory => true
+        | .scalarPair _ _ => false
+    | .arbitrary (o0 :: o1 :: .nil) _ =>
+      let twoWords := Nat.mul 2 ptrBytes
+      let offsetsOk :=
+        Bool.or
+          (Bool.and (Nat.beq o0.bytes 0) (Nat.beq o1.bytes ptrBytes))
+          (Bool.and (Nat.beq o0.bytes ptrBytes) (Nat.beq o1.bytes 0))
+      let reprOk :=
+        match l.backendRepr with
+        | .scalarPair s0 s1 =>
+          match
+            scalarLayoutTargetByteWidth layouts s0,
+            scalarLayoutTargetByteWidth layouts s1
+          with
+          | .some w0, .some w1 => Bool.and (Nat.beq w0 ptrBytes) (Nat.beq w1 ptrBytes)
+          | _, _ => false
+        | .memory => true
+        | .scalar _ => false
+      Bool.and (Nat.beq l.size.bytes twoWords) (Bool.and offsetsOk reprOk)
+    | _ => false
+
+/--
+Look up the confirmed byte size of a pointer (`&T` / `*const T` / `*mut T`) to
+`pointee` from `localDecls` / `layouts`, strictly skipping unresolved
+`layoutIdx = 0` entries (`isUnresolvedLayoutIdx`) and validating
+`isConsistentPtrLayout` so an unrelated `entries[0]` never misclassifies a wide
+custom-DST pointer as thin or vice versa.
+
+Reference (`compiler/rustc_middle/src/ty/layout.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_middle/src/ty/layout.rs#L706-L712>
+
+> "fn layout_of(&self, ty: Ty<'tcx>) -> Self::LayoutOfResult"
+-/
+def declPtrToPointeeByteSize?
+    (localDecls : List LocalDecl)
+    (layouts : LayoutTable)
+    (pointee : RigidTy) :
+    Option Nat :=
+  match localDecls with
+  | .nil => .none
+  | decl :: rest =>
+    let matchesPt : Bool :=
+      match decl.ty.kind with
+      | .ref _ pt => rigidTyEq pt pointee
+      | .rawPtr _ pt => rigidTyEq pt pointee
+      | _ => false
+    match
+      Bool.and matchesPt (Bool.not (isUnresolvedLayoutIdx layouts decl.ty.layoutIdx))
+    with
+    | true =>
+      match LayoutTable.lookup layouts decl.ty.layoutIdx with
+      | .some l =>
+        match isConsistentPtrLayout layouts l with
+        | true => .some l.size.bytes
+        | false => declPtrToPointeeByteSize? rest layouts pointee
+      | .none => declPtrToPointeeByteSize? rest layouts pointee
+    | false => declPtrToPointeeByteSize? rest layouts pointee
+
+/--
+Helper checking that every `RigidTy` in `ks` satisfies `pred`.
+-/
+@[reducible]
+def allRigidTysSatisfy (pred : RigidTy → Bool) : List RigidTy → Bool
+  | .nil => true
+  | k :: rest =>
+    match pred k with
+    | true => allRigidTysSatisfy pred rest
+    | false => false
+
+/--
+Fuel-bounded gate testing whether Anneal's structural 64-bit layout helpers
+(`Bytes.rigidTyKindByteSize`, `Places.intrinsicRigidTyKindAlign`) can be trusted
+for `ty` on `layouts`:
+- Pointer-width types (`usize`, `isize`, `fn()`, thin/wide pointers) require a
+  64-bit table (`pointerBits == 64`).
+- When `withAlign = true`, 8- and 16-byte primitives (`i64`/`u64`/`f64`/`i128`/
+  `u128`/`f128`) require `pointerBits == 64` (on 32-bit platforms such as
+  `i686`, `u64`/`f64` may be 4-aligned), and 2- and 4-byte primitives require
+  `pointerBits ≥ 32`.
+- Pointers to possibly-unsized pointees (`ptrPointeeMayBeUnsizedAux`, e.g.,
+  custom DST `&Packet` or `&(u8, T)`) require a non-unresolved `LocalDecl`
+  confirming an 8-byte pointer layout (`declPtrToPointeeByteSize? = .some 8`)
+  unless the pointee is a directly handled top-level `[T]` / `str` / `dyn Trait`.
+
+Reference (The Rust Reference 1.98.0, "Type Layout — Primitive Types"):
+<https://doc.rust-lang.org/1.98.0/reference/type-layout.html#r-layout.primitive.platform-specific-alignment>
+
+> "The alignment of primitives is platform-specific. In most cases, their
+> alignment is equal to their size, but it may be less. In particular, `i128`
+> and `u128` are often aligned to 4 or 8 bytes even though their size is 16, and
+> on many 32-bit platforms, `i64`, `u64`, and `f64` are only aligned to 4 bytes,
+> not 8."
+-/
+def rigidTyLayoutDeterminedAux
+    (localDecls : List LocalDecl)
+    (layouts : LayoutTable)
+    (withAlign : Bool) :
+    Nat → RigidTy → Bool
+  | .zero, _ => false
+  | .succ fuel', ty =>
+    let ptrBits :=
+      match layouts.pointerBits with
+      | 0 => 64
+      | n + 1 => n + 1
+    let is64 := Nat.beq ptrBits 64
+    let isAtLeast32 := Nat.ble 32 ptrBits
+    match ty with
+    | .bool => true
+    | .never => true
+    | .fnDef _ _ => true
+    | .tuple .nil => true
+    | .int .i8 => true
+    | .uint .u8 => true
+    | .int .i16 => match withAlign with | true => isAtLeast32 | false => true
+    | .uint .u16 => match withAlign with | true => isAtLeast32 | false => true
+    | .float .f16 => match withAlign with | true => isAtLeast32 | false => true
+    | .int .i32 => match withAlign with | true => isAtLeast32 | false => true
+    | .uint .u32 => match withAlign with | true => isAtLeast32 | false => true
+    | .float .f32 => match withAlign with | true => isAtLeast32 | false => true
+    | .char => match withAlign with | true => isAtLeast32 | false => true
+    | .int .i64 => match withAlign with | true => is64 | false => true
+    | .uint .u64 => match withAlign with | true => is64 | false => true
+    | .float .f64 => match withAlign with | true => is64 | false => true
+    | .int .i128 => match withAlign with | true => is64 | false => true
+    | .uint .u128 => match withAlign with | true => is64 | false => true
+    | .float .f128 => match withAlign with | true => is64 | false => true
+    | .int .isize => is64
+    | .uint .usize => is64
+    | .fnPtr _ _ _ _ => is64
+    | .ref _ pt =>
+      match is64 with
+      | false => false
+      | true =>
+        match pt with
+        | .slice _ => true
+        | .str => true
+        | .dynamic _ => true
+        | _ =>
+          match ptrPointeeMayBeUnsizedAux 8 pt with
+          | false => true
+          | true =>
+            match declPtrToPointeeByteSize? localDecls layouts pt with
+            | .some sz => Nat.beq sz 8
+            | .none => false
+    | .rawPtr _ pt =>
+      match is64 with
+      | false => false
+      | true =>
+        match pt with
+        | .slice _ => true
+        | .str => true
+        | .dynamic _ => true
+        | _ =>
+          match ptrPointeeMayBeUnsizedAux 8 pt with
+          | false => true
+          | true =>
+            match declPtrToPointeeByteSize? localDecls layouts pt with
+            | .some sz => Nat.beq sz 8
+            | .none => false
+    | .array elem n =>
+      match Nat.beq n 0, withAlign with
+      | true, false => true
+      | _, _ => rigidTyLayoutDeterminedAux localDecls layouts withAlign fuel' elem
+    | .tuple ks =>
+      allRigidTysSatisfy
+        (rigidTyLayoutDeterminedAux localDecls layouts withAlign fuel')
+        ks
+    | .adt _ _ => true
+    | .closure _ _ => true
+    | _ => false
+
+/--
+Test whether an explicit `TypeLayout` entry `l` is both size-consistent and
+shape-consistent with the `Ty` it annotates on `layouts`, preventing mislabeled
+layout indices (such as a primitive `u64` entry annotating `[u8; 8]` or `u8`)
+from inflating alignment or widening Tree Borrows tag windows.
+
+Reference (The Rust Reference 1.98.0, "Type Layout"):
+<https://doc.rust-lang.org/1.98.0/reference/type-layout.html#size-and-alignment>
+
+> "The size of a value is the offset in bytes between successive elements in an array with that item type including alignment padding. The size of a value is always a multiple of its alignment."
+-/
+def explicitLayoutConsistent (layouts : LayoutTable) (ty : Ty) (l : TypeLayout) : Bool :=
+  let ptrBytes := layoutPointerBytes layouts
+  match TypeLayout.isWellFormed l with
+  | false => false
+  | true =>
+    match ty.kind with
+    | .bool =>
+      Bool.and (Bool.not l.isUninhabited)
+        (Bool.and (Nat.beq l.size.bytes 1)
+          (Bool.and (Nat.beq l.align.bytes 1)
+            (Bool.and (isSingleVariantShape l.variants)
+              (match l.fields with | .primitive => true | _ => false))))
+    | .char =>
+      Bool.and (Bool.not l.isUninhabited)
+        (Bool.and (Nat.beq l.size.bytes 4)
+          (Bool.and (Nat.ble l.align.bytes 4)
+            (Bool.and (isSingleVariantShape l.variants)
+              (match l.fields with | .primitive => true | _ => false))))
+    | .int _ =>
+      match intTyTargetBytes layouts ty.kind with
+      | .some sz =>
+        Bool.and (Bool.not l.isUninhabited)
+          (Bool.and (Nat.beq l.size.bytes sz)
+            (Bool.and (Nat.ble l.align.bytes sz)
+              (Bool.and (isSingleVariantShape l.variants)
+                (match l.fields with | .primitive => true | _ => false))))
+      | .none => false
+    | .uint _ =>
+      match intTyTargetBytes layouts ty.kind with
+      | .some sz =>
+        Bool.and (Bool.not l.isUninhabited)
+          (Bool.and (Nat.beq l.size.bytes sz)
+            (Bool.and (Nat.ble l.align.bytes sz)
+              (Bool.and (isSingleVariantShape l.variants)
+                (match l.fields with | .primitive => true | _ => false))))
+      | .none => false
+    | .float w =>
+      let sz := floatTyByteWidth w
+      Bool.and (Bool.not l.isUninhabited)
+        (Bool.and (Nat.beq l.size.bytes sz)
+          (Bool.and (Nat.ble l.align.bytes sz)
+            (Bool.and (isSingleVariantShape l.variants)
+              (match l.fields with | .primitive => true | _ => false))))
+    | .never =>
+      Bool.and l.isUninhabited
+        (Bool.and (Nat.beq l.size.bytes 0)
+          (Bool.and (Nat.beq l.align.bytes 1)
+            (match l.fields with | .primitive => true | _ => false)))
+    | .fnDef _ _ =>
+      Bool.and (Bool.not l.isUninhabited)
+        (Bool.and (Nat.beq l.size.bytes 0)
+          (Bool.and (Nat.beq l.align.bytes 1) (isSingleVariantShape l.variants)))
+    | .fnPtr _ _ _ _ =>
+      Bool.and (isConsistentPtrLayout layouts l) (Nat.beq l.size.bytes ptrBytes)
+    | .ref _ pt =>
+      match isConsistentPtrLayout layouts l with
+      | false => false
+      | true =>
+        match knownWidePointeeTailAux? 8 pt with
+        | .some _ => Nat.beq l.size.bytes (Nat.mul 2 ptrBytes)
+        | .none =>
+          match ptrPointeeMayBeUnsizedAux 8 pt with
+          | true =>
+            Bool.or (Nat.beq l.size.bytes ptrBytes) (Nat.beq l.size.bytes (Nat.mul 2 ptrBytes))
+          | false => Nat.beq l.size.bytes ptrBytes
+    | .rawPtr _ pt =>
+      match isConsistentPtrLayout layouts l with
+      | false => false
+      | true =>
+        match knownWidePointeeTailAux? 8 pt with
+        | .some _ => Nat.beq l.size.bytes (Nat.mul 2 ptrBytes)
+        | .none =>
+          match ptrPointeeMayBeUnsizedAux 8 pt with
+          | true =>
+            Bool.or (Nat.beq l.size.bytes ptrBytes) (Nat.beq l.size.bytes (Nat.mul 2 ptrBytes))
+          | false => Nat.beq l.size.bytes ptrBytes
+    | .array elem n =>
+      match isUnsizedRigidTy 8 elem with
+      | true => false
+      | false =>
+        match l.fields, l.variants with
+        | .array stride count, .single _ =>
+          let elemSzCheck : Bool :=
+            match intTyTargetBytes layouts elem with
+            | .some esz => Nat.beq stride.bytes esz
+            | .none =>
+              match elem with
+              | .bool => Nat.beq stride.bytes 1
+              | .char => Nat.beq stride.bytes 4
+              | .float fw => Nat.beq stride.bytes (floatTyByteWidth fw)
+              | .never => Nat.beq stride.bytes 0
+              | .fnDef _ _ => Nat.beq stride.bytes 0
+              | .tuple .nil => Nat.beq stride.bytes 0
+              | .fnPtr _ _ _ _ => Nat.beq stride.bytes ptrBytes
+              | _ => true
+          Bool.and (Nat.beq count n)
+            (Bool.and (Nat.beq l.size.bytes (Nat.mul stride.bytes n)) elemSzCheck)
+        | _, _ => false
+    | .tuple .nil =>
+      Bool.and (Bool.not l.isUninhabited)
+        (Bool.and (Nat.beq l.size.bytes 0)
+          (Bool.and (Nat.beq l.align.bytes 1) (isSingleVariantShape l.variants)))
+    | .tuple ks =>
+      match isUnsizedRigidTy 8 (.tuple ks) with
+      | true => false
+      | false =>
+        match l.fields, l.variants with
+        | .arbitrary offsets _, .single _ => Nat.beq (length offsets) (length ks)
+        | _, _ => false
+    | .adt _ _ => layoutValidForResolvedAdt ty.layoutIdx l
+    | .closure _ _ => layoutValidForResolvedAdt ty.layoutIdx l
+    | .str => false
+    | .slice _ => false
+    | .dynamic _ => false
+    | .foreign _ => false
+    | .param _ _ => false
+    | .alias _ _ => false
+    | .other _ => false
+
+/--
+Look up a `LocalDecl` matching `kind` whose explicit `TypeLayout` in `layouts`
+satisfies `explicitLayoutConsistent`, returning `(decl.ty.layoutIdx, l)`.
+-/
+def findConsistentDeclLayout?
+    (localDecls : List LocalDecl)
+    (layouts : LayoutTable)
+    (kind : RigidTy) :
+    Option (LayoutIdx × TypeLayout) :=
+  match isUnsizedRigidTy 8 kind with
+  | true => .none
+  | false =>
+    match localDecls with
+    | .nil => .none
+    | decl :: rest =>
+      match rigidTyEq decl.ty.kind kind with
+      | false => findConsistentDeclLayout? rest layouts kind
+      | true =>
+        match LayoutTable.lookup layouts decl.ty.layoutIdx with
+        | .some l =>
+          match explicitLayoutConsistent layouts decl.ty l with
+          | true => .some (decl.ty.layoutIdx, l)
+          | false => findConsistentDeclLayout? rest layouts kind
+        | .none => findConsistentDeclLayout? rest layouts kind
+
+/--
+Look up the explicit `TypeLayout` annotated on `ty` when `ty.layoutIdx` is in
+bounds and satisfies `explicitLayoutConsistent`, never adopting an inconsistent
+layout entry.
+-/
+def consistentExplicitLayout?
+    (layouts : LayoutTable)
+    (ty : Ty) :
+    Option (LayoutIdx × TypeLayout) :=
+  match LayoutTable.lookup layouts ty.layoutIdx with
+  | .some l =>
+    match explicitLayoutConsistent layouts ty l with
+    | true => .some (ty.layoutIdx, l)
+    | false => .none
+  | .none => .none
+
+/--
+Resolve a `Ty` to a consistent `(LayoutIdx × TypeLayout)` pair, checking
+`ty.layoutIdx` first and falling back to `findConsistentDeclLayout?`.
+-/
+def resolveConsistentLayout?
+    (localDecls : List LocalDecl)
+    (layouts : LayoutTable)
+    (ty : Ty) :
+    Option (LayoutIdx × TypeLayout) :=
+  match consistentExplicitLayout? layouts ty with
+  | .some pair => .some pair
+  | .none => findConsistentDeclLayout? localDecls layouts ty.kind
+
+/--
+Target-width- and layout-consistency-aware exact root ABI alignment of `ty : Ty`:
+1. Rejects structurally unsized types (`isUnsizedRigidTy 8 ty.kind = true`).
+2. Trusts `ty.layoutIdx` ONLY when `explicitLayoutConsistent layouts ty l = true`
+   (and `findConsistentDeclLayout?` otherwise).
+3. Computes recursive primitive, pointer, array, and tuple alignments directly
+   without ever calling `findDeclLayoutForRigidTy` (which does not check
+   `explicitLayoutConsistent` or `isUnresolvedLayoutIdx`), failing closed on
+   unlaid-out ADTs/closures and non-64-bit platform-dependent alignments unless
+   confirmed by a consistent explicit `TypeLayout`.
+4. `i128`, `u128`, and `f128` without a consistent `TypeLayout` (explicit or from
+   a local of the same type) fail closed (`.none`). The same value serves both
+   as the REQUIRED alignment (`copy`, `raw_eq`, `typed_swap_nonoverlapping`) and
+   as the GUARANTEED root-allocation alignment (`checkPtrArgAligned`,
+   `ptr_mask`), so any fixed guess is unsound in one of the two roles on some
+   target: the Reference states these types are often aligned to 4 or 8 bytes.
+
+Reference (The Rust Reference 1.98.0, "Type Layout — Size and Alignment"):
+<https://doc.rust-lang.org/1.98.0/reference/type-layout.html#size-and-alignment>
+
+> "The alignment of a value specifies what addresses are valid to store the value at. A value of alignment n must only be stored at an address that is a multiple of n."
+
+Reference (The Rust Reference 1.98.0, "Type Layout — Primitive data layout"):
+<https://doc.rust-lang.org/1.98.0/reference/type-layout.html#r-layout.primitive.platform-specific-alignment>
+<https://doc.rust-lang.org/1.98.0/reference/type-layout.html#r-layout.primitive.size-align>
+<https://doc.rust-lang.org/1.98.0/reference/type-layout.html#r-layout.pointer.thin>
+
+> "The alignment of primitives is platform-specific. In most cases, their
+> alignment is equal to their size, but it may be less. In particular, `i128`
+> and `u128` are often aligned to 4 or 8 bytes even though their size is 16, and
+> on many 32-bit platforms, `i64`, `u64`, and `f64` are only aligned to 4 bytes,
+> not 8."
+> "`usize` and `isize` have the same size and alignment."
+> "Pointers to sized types have the same size and alignment as `usize`."
+
+Reference (The Rust Reference 1.98.0, "Boolean type" and "Character type"):
+<https://doc.rust-lang.org/1.98.0/reference/types/boolean.html#r-type.bool.layout>
+<https://doc.rust-lang.org/1.98.0/reference/types/char.html#r-type.char.layout>
+
+> "An object with the boolean type has a size and alignment of 1 each."
+> "`char` is guaranteed to have the same size and alignment as `u32` on all platforms."
+
+Reference (The Rust Reference 1.98.0, "Type Layout — Tuple Layout" and "The Rust representation"):
+<https://doc.rust-lang.org/1.98.0/reference/type-layout.html#r-layout.tuple.def>
+<https://doc.rust-lang.org/1.98.0/reference/type-layout.html#r-layout.tuple.unit>
+<https://doc.rust-lang.org/1.98.0/reference/type-layout.html#r-layout.repr.rust.layout>
+
+> "Tuples are laid out according to the Rust representation."
+> "The exception to this is the unit tuple (()), which is guaranteed as a zero-sized type to have a size of 0 and an alignment of 1."
+> "The alignment of the type is at least the maximum alignment of its fields."
+
+Modeling choice (supplied target facts, not documented Rust guarantees): without
+a layout entry, 2-byte and 4-byte primitives are taken as size-aligned on targets with
+`pointerBits >= 32`, 8-byte primitives, `usize`/`isize`, and thin pointers as
+8-aligned only on 64-bit targets, and 1-tuples `(T,)` inherit `T`'s alignment
+(matching `rustc`); `>= 2`-field tuples without a consistent explicit or
+declaration `TypeLayout` fail closed `.none`, as does every other width.
+-/
+def exactRootAllocAlignAux?
+    (localDecls : List LocalDecl)
+    (layouts : LayoutTable) :
+    Nat → Ty → Option Nat
+  | .zero, _ => .none
+  | .succ fuel', ty =>
+    match isUnsizedRigidTy 8 ty.kind with
+    | true => .none
+    | false =>
+      match consistentExplicitLayout? layouts ty with
+      | .some (_, l) => .some l.align.bytes
+      | .none =>
+        match findConsistentDeclLayout? localDecls layouts ty.kind with
+        | .some (_, l) => .some l.align.bytes
+        | .none =>
+          let ptrBits :=
+            match layouts.pointerBits with
+            | 0 => 64
+            | n + 1 => n + 1
+          let is64 := Nat.beq ptrBits 64
+          let isAtLeast32 := Nat.ble 32 ptrBits
+          match ty.kind with
+          | .bool | .never | .fnDef _ _ | .tuple .nil | .int .i8 | .uint .u8 => .some 1
+          | .int .i16 | .uint .u16 | .float .f16 =>
+            match isAtLeast32 with | true => .some 2 | false => .none
+          | .int .i32 | .uint .u32 | .float .f32 | .char =>
+            match isAtLeast32 with | true => .some 4 | false => .none
+          | .int .i64 | .uint .u64 | .float .f64 =>
+            match is64 with | true => .some 8 | false => .none
+          | .int .i128 | .uint .u128 | .float .f128 => .none
+          | .int .isize | .uint .usize | .fnPtr _ _ _ _ =>
+            match is64 with | true => .some 8 | false => .none
+          | .ref _ pt | .rawPtr _ pt =>
+            match is64 with
+            | false => .none
+            | true =>
+              match knownWidePointeeTailAux? 8 pt with
+              | .some _ => .some 8
+              | .none =>
+                match ptrPointeeMayBeUnsizedAux 8 pt with
+                | false => .some 8
+                | true =>
+                  match declPtrToPointeeByteSize? localDecls layouts pt with
+                  | .some sz =>
+                    match Nat.beq sz 8 with | true => .some 8 | false => .none
+                  | .none => .none
+          | .array elem _ =>
+            exactRootAllocAlignAux? localDecls layouts fuel'
+              { kind := elem, layoutIdx := unresolvedLayoutIdx layouts }
+          | .tuple (k :: .nil) =>
+            exactRootAllocAlignAux? localDecls layouts fuel'
+              { kind := k, layoutIdx := unresolvedLayoutIdx layouts }
+          | .tuple _ => .none
+          | _ => .none
+
+/--
+Target-width- and layout-consistency-aware exact root ABI alignment of `ty : Ty`.
+-/
+@[reducible]
+def exactRootAllocAlign?
+    (localDecls : List LocalDecl)
+    (layouts : LayoutTable)
+    (ty : Ty) :
+    Option Nat :=
+  exactRootAllocAlignAux? localDecls layouts 8 ty
+
+/--
+Target-aware exact ABI byte alignment of `kind : RigidTy`.
+-/
+@[reducible]
+def exactRigidTyAlign?
+    (localDecls : List LocalDecl)
+    (layouts : LayoutTable)
+    (kind : RigidTy) :
+    Option Nat :=
+  exactRootAllocAlign? localDecls layouts { kind := kind, layoutIdx := unresolvedLayoutIdx layouts }
+
+/--
+Target-width- and layout-consistency-aware exact byte size of `ty`:
+1. Rejects structurally unsized types (`isUnsizedRigidTy 8 ty.kind = true`).
+2. Trusts `ty.layoutIdx` only when `explicitLayoutConsistent layouts ty l = true`.
+3. Resolves primitive, pointer-width (`layoutPointerBytes`), and confirmed
+   custom-DST pointer types directly without 64-bit assumptions.
+4. For `>= 2`-field tuples (which use the unspecified Rust representation,
+   including field reordering under `-Z randomize-layout`), requires a
+   consistent explicit or declaration `TypeLayout` and fails closed `.none`
+   otherwise (modeling choice: 1-tuples `(T,)` without a layout entry inherit
+   `T`'s byte size, matching `rustc`).
+
+Reference (The Rust Reference 1.98.0, "Type Layout — Size and Alignment",
+"Tuple Layout", and "The Rust representation"):
+<https://doc.rust-lang.org/1.98.0/reference/type-layout.html#size-and-alignment>
+<https://doc.rust-lang.org/1.98.0/reference/type-layout.html#r-layout.tuple.def>
+<https://doc.rust-lang.org/1.98.0/reference/type-layout.html#r-layout.tuple.unit>
+<https://doc.rust-lang.org/1.98.0/reference/type-layout.html#r-layout.repr.rust.layout>
+
+> "The size of a value is the offset in bytes between successive elements in an array with that item type including alignment padding. The size of a value is always a multiple of its alignment."
+> "Tuples are laid out according to the Rust representation."
+> "The exception to this is the unit tuple (()), which is guaranteed as a zero-sized type to have a size of 0 and an alignment of 1."
+> "The only data layout guarantees made by this representation are those required for soundness."
+-/
+def exactTyByteSizeAux?
+    (localDecls : List LocalDecl)
+    (layouts : LayoutTable) :
+    Nat → Ty → Option Nat
+  | .zero, _ => .none
+  | .succ fuel', ty =>
+    match isUnsizedRigidTy 8 ty.kind with
+    | true => .none
+    | false =>
+      match consistentExplicitLayout? layouts ty with
+      | .some (_, l) => .some l.size.bytes
+      | .none =>
+        let ptrBytes := layoutPointerBytes layouts
+        match ty.kind with
+        | .bool => .some 1
+        | .char => .some 4
+        | .never => .some 0
+        | .fnDef _ _ => .some 0
+        | .tuple .nil => .some 0
+        | .int _ => intTyTargetBytes layouts ty.kind
+        | .uint _ => intTyTargetBytes layouts ty.kind
+        | .float w => .some (floatTyByteWidth w)
+        | .fnPtr _ _ _ _ => .some ptrBytes
+        | .ref _ pt =>
+          match knownWidePointeeTailAux? 8 pt with
+          | .some _ => .some (Nat.mul 2 ptrBytes)
+          | .none =>
+            match ptrPointeeMayBeUnsizedAux 8 pt with
+            | false => .some ptrBytes
+            | true => declPtrToPointeeByteSize? localDecls layouts pt
+        | .rawPtr _ pt =>
+          match knownWidePointeeTailAux? 8 pt with
+          | .some _ => .some (Nat.mul 2 ptrBytes)
+          | .none =>
+            match ptrPointeeMayBeUnsizedAux 8 pt with
+            | false => .some ptrBytes
+            | true => declPtrToPointeeByteSize? localDecls layouts pt
+        | .array elem n =>
+          match findConsistentDeclLayout? localDecls layouts ty.kind with
+          | .some (_, l) => .some l.size.bytes
+          | .none =>
+            match exactTyByteSizeAux? localDecls layouts fuel'
+                { kind := elem, layoutIdx := unresolvedLayoutIdx layouts } with
+            | .some esz => .some (Nat.mul esz n)
+            | .none => .none
+        | .tuple (k :: .nil) =>
+          match findConsistentDeclLayout? localDecls layouts ty.kind with
+          | .some (_, l) => .some l.size.bytes
+          | .none =>
+            exactTyByteSizeAux? localDecls layouts fuel'
+              { kind := k, layoutIdx := unresolvedLayoutIdx layouts }
+        | .tuple ks =>
+          match findConsistentDeclLayout? localDecls layouts (.tuple ks) with
+          | .some (_, l) => .some l.size.bytes
+          | .none => .none
+        | .adt _ _ =>
+          match findConsistentDeclLayout? localDecls layouts ty.kind with
+          | .some (_, l) => .some l.size.bytes
+          | .none => .none
+        | .closure _ _ =>
+          match findConsistentDeclLayout? localDecls layouts ty.kind with
+          | .some (_, l) => .some l.size.bytes
+          | .none => .none
+        | _ => .none
+
+/--
+Target-aware exact byte size of `ty : Ty`.
+-/
+@[reducible]
+def exactTyByteSize?
+    (localDecls : List LocalDecl)
+    (layouts : LayoutTable)
+    (ty : Ty) :
+    Option Nat :=
+  exactTyByteSizeAux? localDecls layouts 8 ty
+
+/--
+Target-aware exact byte size of `kind : RigidTy` (using `unresolvedLayoutIdx`
+so no unrelated `entries[0]` is adopted).
+-/
+@[reducible]
+def exactRigidTyByteSize?
+    (localDecls : List LocalDecl)
+    (layouts : LayoutTable)
+    (kind : RigidTy) :
+    Option Nat :=
+  exactTyByteSize? localDecls layouts { kind := kind, layoutIdx := unresolvedLayoutIdx layouts }
+
+/--
+Test whether `p : ProvenancePtr` is backed by a live or recorded entry in
+`mem.borrows`, `mem.globals`, or `mem.fnPtrs`.
+-/
+@[reducible]
+def isBackedPtr (mem : Memory) (p : ProvenancePtr) : Bool :=
+  match lookupBorrow mem.borrows p.tag with
+  | .some _ => true
+  | .none =>
+    match lookupGlobalAlloc mem.globals p.allocId with
+    | .some _ => true
+    | .none =>
+      match lookupFnPtr mem.fnPtrs p.allocId with
+      | .some _ => true
+      | .none => false
+
+/--
+Validate that `v` is a well-formed `ptrBytes`-wide thin pointer value (rejecting
+over-wide `.scalar` bits and over-wide unbacked `allocId = 0` offsets `≥ 2^(8*ptrBytes)`)
+and test whether it is the null pointer (`0`, in either `.scalar ⟨0, ptrBytes⟩`
+or unbacked `.ptr ⟨0, 0⟩ ptrBytes` encoding). Returns `.none` if `v` is
+malformed.
+
+Reference (`library/core/src/ptr/mod.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/ptr/mod.rs#L18-L20>
+
+> "//! * A [null] pointer is *never* valid for reads/writes."
+-/
+@[reducible]
+def isNullThinPtr (mem : Memory) (ptrBytes : Nat) : Value → Option Bool
+  | .scalar sv =>
+    match Bool.and (Nat.beq sv.sizeBytes ptrBytes) (Nat.blt sv.bits (scalarModulus ptrBytes)) with
+    | true => .some (Nat.beq sv.bits 0)
+    | false => .none
+  | .ptr p sz =>
+    match Nat.beq sz ptrBytes with
+    | false => .none
+    | true =>
+      match Bool.and (Nat.beq p.allocId 0) (Bool.not (isBackedPtr mem p)) with
+      | true =>
+        match Nat.blt p.offsetBytes (scalarModulus ptrBytes) with
+        | true => .some (Nat.beq p.offsetBytes 0)
+        | false => .none
+      | false => .some false
+  | _ => .none
+
+/--
+Decode a `usize`-typed operand value (`count`, `bytes`, `mask`) on a target with
+pointer width `ptrBytes`:
+- `.scalar sc` with `sc.sizeBytes == ptrBytes` and `sc.bits < 2^(8*ptrBytes)` =>
+  `.ok sc.bits`.
+- Provenance-free unbacked `.ptr p ptrBytes` (`p.allocId == 0` and unbacked,
+  `p.offsetBytes < 2^(8*ptrBytes)`) => `.ok p.offsetBytes`.
+- Provenance-carrying `.ptr p ptrBytes` => `.unsupported` (symbolic allocation
+  base address is unknown).
+- Wrong width, over-wide bits/offset, or non-scalar/non-pointer `Value` => `.ub`.
+
+Reference (The Rust Reference 1.98.0, "Numeric types"):
+<https://doc.rust-lang.org/1.98.0/reference/types/numeric.html>
+
+> "The usize type is an unsigned integer type with the same number of bits as the platform’s pointer type. It can represent every memory address in the process."
+-/
+@[reducible]
+def decodeUsizeArg? (mem : Memory) (ptrBytes : Nat) : Value → MemOpRes Nat
+  | .scalar sc =>
+    match Bool.and (Nat.beq sc.sizeBytes ptrBytes) (Nat.blt sc.bits (scalarModulus ptrBytes)) with
+    | true => .ok sc.bits
+    | false => .ub
+  | .ptr p sz =>
+    match Nat.beq sz ptrBytes with
+    | false => .ub
+    | true =>
+      match Bool.and (Nat.beq p.allocId 0) (Bool.not (isBackedPtr mem p)) with
+      | true =>
+        match Nat.blt p.offsetBytes (scalarModulus ptrBytes) with
+        | true => .ok p.offsetBytes
+        | false => .ub
+      | false => .unsupported
+  | _ => .ub
+
+/--
+Check whether `metaVal` is a well-formed wide-pointer metadata component for
+pointer width `ptrBytes` (an in-range `ptrBytes`-wide scalar slice length or
+well-formed `ptrBytes`-wide vtable pointer).
+-/
+@[reducible]
+def isValidWidePtrMetaValForWidth (mem : Memory) (ptrBytes : Nat) (v : Value) : Bool :=
+  match isNullThinPtr mem ptrBytes v with
+  | .some _ => true
+  | .none => false
+
+/--
+Normalize a borrow entry's projection path for a non-zero-sized Tree Borrows
+access by truncating at the first enclosing `FieldsShape.union` container
+(`truncateTyProjAtUnion`), ensuring accesses through sibling union-field borrows
+(e.g., `u.a` vs `u.b`) properly conflict.
+
+Reference (The Rust Reference 1.98.0, "Unions"):
+<https://doc.rust-lang.org/1.98.0/reference/items/unions.html>
+
+> "The key property of unions is that all fields of a union share common
+> storage. As a result, writes to one field of a union can overwrite its other
+> fields, and size of a union is determined by the size of its largest field."
+-/
+def normalizeAccessBorrowProj
+    (targetDecls : List LocalDecl)
+    (targetLayouts : LayoutTable)
+    (targetLocal : Local)
+    (proj : List ProjectionElem) :
+    List ProjectionElem :=
+  match proj with
+  | .nil => .nil
+  | pHead :: pTail =>
+    match placeTouchesUnion targetDecls targetLayouts
+        { local_ := targetLocal, projection := pHead :: pTail } with
+    | false => pHead :: pTail
+    | true =>
+      match get? targetDecls targetLocal with
+      | .some decl =>
+        truncateTyProjAtUnion targetDecls targetLayouts decl.ty (pHead :: pTail)
+      | .none => pHead :: pTail
+
+/--
+Exact-range, union-truncated Tree Borrows read check and permission transition
+for a non-zero read of `[accessOff, accessOff + accessLen)` through `(tag, entry)`.
+Uses the exact access interval `(accessOff, accessLen)` rather than widening a
+ranged borrow to `(entry.rangeOffset, entry.rangeLen)`.
+
+Reference (MiniRust `spec/mem/tree_borrows/tree.md` at commit
+`5f78e227bbe30ae9fb5e1286a772d91a92e3622a`):
+<https://github.com/minirust/minirust/blob/5f78e227bbe30ae9fb5e1286a772d91a92e3622a/spec/mem/tree_borrows/tree.md#L89-L125>
+
+> "/// Recusively do state transition on `self` node and all its descendants.
+> /// `path` is the path from `self` to the accessed node.
+> /// `path` is None when the accessed node is not a descendant of `self`."
+
+Reference (The Rust Reference 1.98.0, "Behavior considered undefined"):
+<https://doc.rust-lang.org/1.98.0/reference/behavior-considered-undefined.html#r-undefined.alias>
+
+> "Breaking the pointer aliasing rules. The exact aliasing rules are not
+> determined yet, but here is an outline of the general principles:"
+
+Modeling choice: because the Reference leaves the exact aliasing rules
+undetermined, the Tree Borrows transitions applied here (following Miri and
+MiniRust, cited above) are a modeling choice of this semantics, not a
+documented Rust guarantee.
+-/
+def borrowsAfterReadAccess
+    (borrows : List BorrowEntry)
+    (activeProtectors : List Nat)
+    (targetDecls : List LocalDecl)
+    (targetLayouts : LayoutTable)
+    (tag : Nat)
+    (entry : BorrowEntry)
+    (accessOff accessLen : Nat) :
+    Option (List BorrowEntry) :=
+  match entry.perm with
+  | .disabled => .none
+  | _ =>
+    let effProj :=
+      normalizeAccessBorrowProj targetDecls targetLayouts entry.targetLocal entry.targetProjection
+    match
+      hasTreeReadUB
+        borrows
+        borrows
+        activeProtectors
+        entry.targetLocal
+        (.some tag)
+        effProj
+        accessOff
+        accessLen
+        entry.targetFrameDepth
+    with
+    | true => .none
+    | false =>
+      .some
+        (freezeTreeBorrowsOnReadAtProj
+          borrows
+          borrows
+          entry.targetLocal
+          (.some tag)
+          effProj
+          accessOff
+          accessLen
+          activeProtectors
+          entry.targetFrameDepth)
+
+/--
+Exact-range, union-truncated Tree Borrows write check and permission transition
+for a non-zero write of `[accessOff, accessOff + accessLen)` through `(tag, entry)`.
+Uses the exact access interval `(accessOff, accessLen)` rather than widening a
+ranged borrow to `(entry.rangeOffset, entry.rangeLen)`.
+
+Reference (Miri Tree Borrows implementation,
+`src/borrow_tracker/tree_borrows/perms.rs` and `tree.rs` at Miri commit
+`7fa591d7d4dd9af8154becbc8332f8096f8323b1`):
+<https://github.com/rust-lang/miri/blob/7fa591d7d4dd9af8154becbc8332f8096f8323b1/src/borrow_tracker/tree_borrows/perms.rs#L179-L198>
+<https://github.com/rust-lang/miri/blob/7fa591d7d4dd9af8154becbc8332f8096f8323b1/src/borrow_tracker/tree_borrows/tree.rs#L157-L159>
+
+> "ReservedFrz { conflicted: true } if protected => return None,
+> ReservedFrz { .. } | ReservedIM | Unique => Unique,
+> Frozen | Disabled => return None,"
+
+> "if protected && self.accessed && transition.produces_disabled() {
+>     return Err(TransitionError::ProtectedDisabled(old_perm));
+> }"
+
+Reference (The Rust Reference 1.98.0, "Behavior considered undefined"):
+<https://doc.rust-lang.org/1.98.0/reference/behavior-considered-undefined.html#r-undefined.alias>
+
+> "Breaking the pointer aliasing rules. The exact aliasing rules are not
+> determined yet, but here is an outline of the general principles:"
+
+Modeling choice: the Miri Tree Borrows transitions quoted above are a modeling
+choice of this semantics, not a documented Rust guarantee (the Reference leaves
+the exact aliasing rules undetermined).
+-/
+def borrowsAfterWriteAccess
+    (borrows : List BorrowEntry)
+    (activeProtectors : List Nat)
+    (targetDecls : List LocalDecl)
+    (targetLayouts : LayoutTable)
+    (tag : Nat)
+    (entry : BorrowEntry)
+    (accessOff accessLen : Nat) :
+    Option (List BorrowEntry) :=
+  let childWriteUB : Bool :=
+    match entry.perm with
+    | .frozen | .disabled => true
+    | .reservedFrz true => isBorrowProtected activeProtectors entry
+    | _ => false
+  match childWriteUB with
+  | true => .none
+  | false =>
+    let ancWriteUB : Bool :=
+      match borrows with
+      | _ :: _ :: _ => treeBorrowAncestorsChildAccessUB .write borrows entry.parentTag
+      | _ => false
+    match ancWriteUB with
+    | true => .none
+    | false =>
+      let effProj :=
+        normalizeAccessBorrowProj
+          targetDecls targetLayouts entry.targetLocal entry.targetProjection
+      let protConflict : Bool :=
+        match activeProtectors with
+        | .nil => false
+        | _ :: _ =>
+          match borrows with
+          | b₁ :: b₂ :: restBorrows =>
+            let allBorrows := b₁ :: b₂ :: restBorrows
+            hasProtectedTreeWriteConflict
+              allBorrows
+              allBorrows
+              activeProtectors
+              entry.targetLocal
+              (.some tag)
+              effProj
+              accessOff
+              accessLen
+              entry.targetFrameDepth
+          | _ =>
+            hasProtectedWriteConflict
+              borrows
+              activeProtectors
+              entry.targetLocal
+              (.some tag)
+              effProj
+              accessOff
+              accessLen
+              entry.targetFrameDepth
+      match protConflict with
+      | true => .none
+      | false =>
+        let borrows' : List BorrowEntry :=
+          match borrows with
+          | .nil => .nil
+          | single :: .nil =>
+            invalidateConflictingBorrowsAtProj
+              (single :: .nil)
+              entry.targetLocal
+              (.some tag)
+              effProj
+              accessOff
+              accessLen
+              entry.targetFrameDepth
+          | b₁ :: b₂ :: restBorrows =>
+            let allBorrows := b₁ :: b₂ :: restBorrows
+            invalidateTreeBorrowsAtProj
+              allBorrows
+              allBorrows
+              entry.targetLocal
+              (.some tag)
+              effProj
+              accessOff
+              accessLen
+              entry.targetFrameDepth
+        .some borrows'
+
+/--
+Test whether an untyped `Value` (such as a caller-owned referent without a
+`LocalDecl`) is leaf- or homogeneous-flat-array-shaped so its byte size and raw
+byte image are uniquely determined without hidden struct/tuple padding.
+-/
+def untypedValueHasExactByteImage : Nat → Value → Bool
+  | .zero, _ => false
+  | .succ _, .unit => true
+  | .succ _, .scalar sv => Nat.blt 0 sv.sizeBytes
+  | .succ _, .ptr _ sz => Nat.blt 0 sz
+  | .succ _, .uninit => false
+  | .succ _, .aggregate varIdx fields =>
+    match Nat.beq varIdx 0 with
+    | false => false
+    | true =>
+      match fields with
+      | .nil => true
+      | _ :: _ => isHomogeneousUntypedFields fields
+
+/--
+Resolved live memory allocation endpoint for a dereferenceable pointer argument
+in `copy`, `compare_bytes`, `raw_eq`, and `typed_swap_nonoverlapping`.
+
+Carries `tagWindow : Option (Nat × Nat)`, the exact half-open byte interval
+`[winStart, winEnd)` covered by the borrow tag (intersecting explicit range
+bounds `[entry.rangeOffset, min (rangeOffset + rangeLen) allocSize)` with the
+projected sub-place `[placeOff, placeOff + placeSize)` when both are present).
+-/
+structure ResolvedMemEndpoint : Type where
+  /-- Owning stack local or global allocation identity. -/
+  allocKey : AllocKey
+  /-- Total size of the owning root allocation in bytes. -/
+  allocSize : Nat
+  /-- Effective byte offset of the pointer from the start of the root allocation. -/
+  effOff : Nat
+  /-- Byte window `[winStart, winEnd)` tracked by the borrow tag, or `.none` if undetermined. -/
+  tagWindow : Option (Nat × Nat)
+  /-- Stack borrow `(tag, entry)` if stack-backed; `.none` for globals. -/
+  borrow? : Option (Nat × BorrowEntry)
+  /-- Backing global allocation if global-backed; `.none` for stack locals. -/
+  globalAlloc? : Option CapturedAllocation
+  /-- `LocalDecl` table of the owning frame. -/
+  targetDecls : List LocalDecl
+  /-- `LayoutTable` of the owning frame. -/
+  targetLayouts : LayoutTable
+  /-- Declared root type of the stack local, if available. -/
+  rootTy? : Option Ty
+  /-- Current root `LocalSlot` of the stack local, if stack-backed. -/
+  rootSlot? : Option LocalSlot
+  /-- Known guaranteed ABI alignment of the root allocation, if determined. -/
+  rootAlign? : Option Nat
+
+/--
+Resolve a pointer `p : ProvenancePtr` to a live stack or global
+`ResolvedMemEndpoint`:
+- Deallocated stack borrows (`entry.allocDead = true`, set by `StorageDead` and
+  frame teardown) fault immediately with `.ub` BEFORE inspecting
+  `(entry.targetFrameDepth, entry.targetLocal)`, preventing a dangling pointer
+  from aliasing a later callee's live local at the same depth/index and masking
+  dangling-pointer `.ub` as `.unsupported`.
+- Dead or out-of-frame stack locals and unbacked/non-existent allocations fault
+  with `.ub`.
+- Stack locals whose projection offset or root allocation size cannot be
+  determined cleanly (including padded untyped caller referents) fail closed
+  with `.unsupported`.
+- Computes `tagWindow` by intersecting any explicit `[rangeOffset, rangeEnd)`
+  borrow range with the projected sub-place `[placeOff, placeOff + placeSize)`
+  computed via `exactTyByteSize?`.
+
+Reference (`library/core/src/ptr/mod.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/ptr/mod.rs#L21-L25>
+
+> "//! * For a pointer to be valid for reads/writes, it is necessary, but not always sufficient, that
+> //!   the pointer be *dereferenceable*. The [provenance] of the pointer is used to determine which
+> //!   [allocation] it is derived from; a pointer is dereferenceable if the memory range of the given
+> //!   size starting at the pointer is entirely contained within the bounds of that allocation. Note
+> //!   that in Rust, every (stack-allocated) variable is considered a separate allocation."
+-/
+def resolveLiveMemEndpoint
+    (s : MachineState)
+    (locals : List LocalSlot)
+    (bodyLocalDecls : List LocalDecl)
+    (bodyLayouts : LayoutTable)
+    (p : ProvenancePtr) :
+    MemOpRes ResolvedMemEndpoint :=
+  match lookupBorrow s.memory.borrows p.tag with
+  | .some entry =>
+    match entry.allocDead with
+    | true => .ub
+    | false =>
+      match
+        readFrameLocalSlot
+          locals
+          s.memory.callStack
+          s.memory.callerLocals
+          entry.targetFrameDepth
+          entry.targetLocal
+      with
+      | .none => .ub
+      | .some .dead => .ub
+      | .some slot =>
+        let (targetDecls, targetLayouts) : List LocalDecl × LayoutTable :=
+          match activeFrameSlot? locals s.memory.callStack entry.targetFrameDepth entry.targetLocal with
+          | .some _ => (bodyLocalDecls, bodyLayouts)
+          | .none =>
+            foreignFrameDeclsAndLayouts
+              s.memory.callStack
+              bodyLayouts
+              entry.targetFrameDepth
+              entry.targetLocal
+        let rootTy? : Option Ty :=
+          match get? targetDecls entry.targetLocal with
+          | .some decl => .some decl.ty
+          | .none => .none
+        match
+          borrowPlaceByteOffset?
+            locals
+            s.memory.callerLocals
+            bodyLocalDecls
+            bodyLayouts
+            entry
+            s.memory.callStack
+        with
+        | .none => .unsupported
+        | .some placeOff =>
+          let rootSizeOpt : Option Nat :=
+            match rootTy? with
+            | .some rTy => exactTyByteSize? targetDecls targetLayouts rTy
+            | .none =>
+              match slot with
+              | .init rootVal =>
+                match untypedValueHasExactByteImage defaultCodecFuel rootVal with
+                | true => valueDefaultByteSize rootVal
+                | false => .none
+              | _ => .none
+          match rootSizeOpt with
+          | .none => .unsupported
+          | .some allocSize =>
+            let normProj :=
+              normalizeSubsliceProjections (stripTransparentProjections entry.targetProjection)
+            let projWinOpt : Option (Nat × Nat) :=
+              match normProj with
+              | .nil => .some (0, allocSize)
+              | _ :: _ =>
+                match
+                  placeTyResolved targetDecls targetLayouts
+                    { local_ := entry.targetLocal, projection := entry.targetProjection }
+                with
+                | .none => .none
+                | .some placeTy =>
+                  match exactTyByteSize? targetDecls targetLayouts placeTy with
+                  | .none => .none
+                  | .some pSz =>
+                    match Nat.ble (Nat.add placeOff pSz) allocSize with
+                    | true => .some (placeOff, Nat.add placeOff pSz)
+                    | false => .none
+            let tagWindow : Option (Nat × Nat) :=
+              match Nat.blt 0 entry.rangeLen with
+              | false => projWinOpt
+              | true =>
+                let rStart := entry.rangeOffset
+                let rEnd := minNat (Nat.add entry.rangeOffset entry.rangeLen) allocSize
+                match projWinOpt with
+                | .none => .none
+                | .some (pStart, pEnd) =>
+                  let iStart := maxNat rStart pStart
+                  let iEnd := minNat rEnd pEnd
+                  match Nat.ble iStart iEnd with
+                  | true => .some (iStart, iEnd)
+                  | false => .some (iStart, iStart)
+            let rootAlign? : Option Nat :=
+              match rootTy? with
+              | .some rTy => exactRootAllocAlign? targetDecls targetLayouts rTy
+              | .none => .none
+            .ok {
+              allocKey := .stack entry.targetFrameDepth entry.targetLocal
+              allocSize := allocSize
+              effOff := Nat.add placeOff p.offsetBytes
+              tagWindow := tagWindow
+              borrow? := .some (p.tag, entry)
+              globalAlloc? := .none
+              targetDecls := targetDecls
+              targetLayouts := targetLayouts
+              rootTy? := rootTy?
+              rootSlot? := .some slot
+              rootAlign? := rootAlign?
+            }
+  | .none =>
+    match lookupGlobalAlloc s.memory.globals p.allocId with
+    | .some gAlloc =>
+      let allocSize := length gAlloc.bytes
+      let gAlign? :=
+        match Align.isPowerOfTwoBytes gAlloc.align with
+        | true => .some gAlloc.align.bytes
+        | false => .none
+      .ok {
+        allocKey := .global gAlloc.allocId
+        allocSize := allocSize
+        effOff := p.offsetBytes
+        tagWindow := .some (0, allocSize)
+        borrow? := .none
+        globalAlloc? := .some gAlloc
+        targetDecls := bodyLocalDecls
+        targetLayouts := bodyLayouts
+        rootTy? := .none
+        rootSlot? := .none
+        rootAlign? := gAlign?
+      }
+    | .none => .ub
+
+/--
+Three-way allocation-bounds and Tree Borrows tag-window check for an access of
+`accessLen` bytes at `ep.effOff`:
+- Outside `[0, ep.allocSize]` => `.ub` (not dereferenceable).
+- Inside `[0, ep.allocSize]` with `accessLen = 0` => `.ok ()`.
+- Inside `[0, ep.allocSize]` with `accessLen > 0` and inside `ep.tagWindow` =>
+  `.ok ()`.
+- Inside `[0, ep.allocSize]` with `accessLen > 0` but outside `ep.tagWindow` (or
+  undetermined `tagWindow`) => `.unsupported` (Tree Borrows permits in-alloc
+  out-of-subplace accesses, but per-tag permissions cannot track sibling conflicts).
+
+Reference (`library/core/src/ptr/mod.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/ptr/mod.rs#L21-L25>
+
+> "//! * For a pointer to be valid for reads/writes, it is necessary, but not always sufficient, that
+> //!   the pointer be *dereferenceable*. The [provenance] of the pointer is used to determine which
+> //!   [allocation] it is derived from; a pointer is dereferenceable if the memory range of the given
+> //!   size starting at the pointer is entirely contained within the bounds of that allocation."
+-/
+@[reducible]
+def endpointAccessCheck (ep : ResolvedMemEndpoint) (accessLen : Nat) : MemOpRes Unit :=
+  match Nat.ble (Nat.add ep.effOff accessLen) ep.allocSize with
+  | false => .ub
+  | true =>
+    match Nat.beq accessLen 0 with
+    | true => .ok ()
+    | false =>
+      match ep.tagWindow with
+      | .none => .unsupported
+      | .some (winStart, winEnd) =>
+        match
+          Bool.and
+            (Nat.ble winStart ep.effOff)
+            (Nat.ble (Nat.add ep.effOff accessLen) winEnd)
+        with
+        | true => .ok ()
+        | false => .unsupported
+
+/--
+Three-way symbolic alignment check for a thin pointer argument `ptrVal` against
+required alignment `reqAlign` (a positive power of two):
+- Alignment `≤ 1` always holds for any valid `ptrBytes`-wide thin pointer.
+- For stack borrows, uses the exact symbolic criterion on the root allocation's
+  guaranteed alignment `rootAlign` (`exactRootAllocAlign?`) and total offset
+  `effOff = placeOff + p.offsetBytes`: `reqAlign ≤ rootAlign ∧ effOff % reqAlign == 0`
+  => `.ok ()`; definite misalignment (`effOff % reqAlign ≠ 0` or known
+  `rootAlign < reqAlign`) => `.ub`; unknown `rootAlign` with `effOff % reqAlign == 0`
+  => `.unsupported`.
+- For globals, applies the same exact criterion to `gAlloc.align.bytes` and
+  `p.offsetBytes`.
+- For provenance-free integer pointers (`.scalar` or unbacked `allocId == 0`),
+  checks `addr % reqAlign == 0` directly (so aligned null passes for 0-byte
+  `copy`, while misaligned addresses fault `.ub`).
+- For unknown unbacked `allocId ≠ 0`, faults `.ub` when `nonZeroAccess = true`
+  or `p.offsetBytes % reqAlign ≠ 0`, and fails closed `.unsupported` otherwise.
+- For a stack borrow whose allocation is deallocated (`entry.allocDead = true`),
+  faults `.ub` when `nonZeroAccess = true` (a dangling pointer is not
+  dereferenceable) and fails closed `.unsupported` otherwise: after a frame pop
+  the same `(targetFrameDepth, targetLocal)` may name an unrelated local of a
+  later callee, so neither the root alignment nor the place offset of the dead
+  allocation can be recovered from the current declarations (modeling choice).
+
+Reference (The Rust Reference 1.98.0, "Type Layout — Size and Alignment"):
+<https://doc.rust-lang.org/1.98.0/reference/type-layout.html#size-and-alignment>
+
+> "The alignment of a value specifies what addresses are valid to store the value at. A value of alignment n must only be stored at an address that is a multiple of n."
+-/
+def checkPtrArgAligned
+    (s : MachineState)
+    (locals : List LocalSlot)
+    (bodyLocalDecls : List LocalDecl)
+    (bodyLayouts : LayoutTable)
+    (ptrVal : Value)
+    (reqAlign : Nat)
+    (nonZeroAccess : Bool) :
+    MemOpRes Unit :=
+  let ptrBytes := layoutPointerBytes bodyLayouts
+  let modW := scalarModulus ptrBytes
+  match ptrVal with
+  | .scalar sv =>
+    match Bool.and (Nat.beq sv.sizeBytes ptrBytes) (Nat.blt sv.bits modW) with
+    | false => .ub
+    | true =>
+      match Nat.ble reqAlign 1 with
+      | true => .ok ()
+      | false =>
+        match Nat.beq (Nat.mod sv.bits reqAlign) 0 with
+        | true => .ok ()
+        | false => .ub
+  | .ptr p sz =>
+    match Nat.beq sz ptrBytes with
+    | false => .ub
+    | true =>
+      let isUnbackedInt :=
+        Bool.and (Nat.beq p.allocId 0) (Bool.not (isBackedPtr s.memory p))
+      match Bool.and isUnbackedInt (Bool.not (Nat.blt p.offsetBytes modW)) with
+      | true => .ub
+      | false =>
+        match Nat.ble reqAlign 1 with
+        | true => .ok ()
+        | false =>
+          match lookupBorrow s.memory.borrows p.tag with
+          | .some entry =>
+            match entry.allocDead with
+            | true =>
+              match nonZeroAccess with
+              | true => .ub
+              | false => .unsupported
+            | false =>
+              let deadSlotUb : Bool :=
+                match nonZeroAccess with
+                | false => false
+                | true =>
+                  match
+                    readFrameLocalSlot
+                      locals s.memory.callStack s.memory.callerLocals
+                      entry.targetFrameDepth entry.targetLocal
+                  with
+                  | .none => true
+                  | .some .dead => true
+                  | .some _ => false
+              match deadSlotUb with
+              | true => .ub
+              | false =>
+                match
+                  borrowPlaceByteOffset?
+                    locals
+                    s.memory.callerLocals
+                    bodyLocalDecls
+                    bodyLayouts
+                    entry
+                    s.memory.callStack
+                with
+                | .none => .unsupported
+                | .some placeOff =>
+                  let effOff := Nat.add placeOff p.offsetBytes
+                  let (targetDecls, targetLayouts) : List LocalDecl × LayoutTable :=
+                    match
+                      frameLocalDeclsAndLayoutsAtDepth
+                        s.memory.callStack
+                        bodyLocalDecls
+                        bodyLayouts
+                        entry.targetFrameDepth
+                    with
+                    | .some pair => pair
+                    | .none =>
+                      foreignFrameDeclsAndLayouts
+                        s.memory.callStack
+                        bodyLayouts
+                        entry.targetFrameDepth
+                        entry.targetLocal
+                  let rootAlign? : Option Nat :=
+                    match get? targetDecls entry.targetLocal with
+                    | .some rootDecl => exactRootAllocAlign? targetDecls targetLayouts rootDecl.ty
+                    | .none => .none
+                  match rootAlign? with
+                  | .some rootAlign =>
+                    match Bool.and (Nat.ble reqAlign rootAlign) (Nat.beq (Nat.mod effOff reqAlign) 0) with
+                    | true => .ok ()
+                    | false => .ub
+                  | .none =>
+                    match Nat.beq (Nat.mod effOff reqAlign) 0 with
+                    | false => .ub
+                    | true => .unsupported
+          | .none =>
+            match lookupGlobalAlloc s.memory.globals p.allocId with
+            | .some gAlloc =>
+              match Align.isPowerOfTwoBytes gAlloc.align with
+              | true =>
+                match
+                  Bool.and
+                    (Nat.ble reqAlign gAlloc.align.bytes)
+                    (Nat.beq (Nat.mod p.offsetBytes reqAlign) 0)
+                with
+                | true => .ok ()
+                | false => .ub
+              | false =>
+                match Nat.beq (Nat.mod p.offsetBytes reqAlign) 0 with
+                | false => .ub
+                | true => .unsupported
+            | .none =>
+              match isUnbackedInt with
+              | true =>
+                match Nat.beq (Nat.mod p.offsetBytes reqAlign) 0 with
+                | true => .ok ()
+                | false => .ub
+              | false =>
+                match nonZeroAccess with
+                | true => .ub
+                | false =>
+                  match Nat.beq (Nat.mod p.offsetBytes reqAlign) 0 with
+                  | false => .ub
+                  | true => .unsupported
+  | _ => .ub
+
+/-! ### Exact Abstract-Byte Storage Codec, Layout Data Mask, Padding Reset & Round-Trip Commit -/
+
+/--
+Structural equality on optional `PtrByteFrag` byte provenance.
+-/
+@[reducible]
+def optProvEq : Option PtrByteFrag → Option PtrByteFrag → Bool
+  | .none, .none => true
+  | .some f1, .some f2 => PtrByteFrag.beq f1 f2
+  | _, _ => false
+
+/--
+Elementwise exact equality on `List AbstractByte`.
+-/
+def abstractBytesEq : List AbstractByte → List AbstractByte → Bool
+  | .nil, .nil => true
+  | a :: as, b :: bs =>
+    match abstractByteEq a b with
+    | true => abstractBytesEq as bs
+    | false => false
+  | _, _ => false
+
+/--
+Byte-level refinement `stored ⊑ written`: `stored` either equals `written`
+(same byte and provenance) or is `.uninit` (demoting an initialized byte to
+uninitialized can only add UB on subsequent raw reads, never lose UB).
+-/
+@[reducible]
+def abstractByteRefines : AbstractByte → AbstractByte → Bool
+  | .uninit, _ => true
+  | .init b1 p1, .init b2 p2 =>
+    Bool.and (Nat.beq b1.toBitVec.toNat b2.toBitVec.toNat) (optProvEq p1 p2)
+  | .init _ _, .uninit => false
+
+/--
+Elementwise refinement `stored ⊑ written` on equal-length `List AbstractByte`s.
+-/
+def abstractBytesRefine : List AbstractByte → List AbstractByte → Bool
+  | .nil, .nil => true
+  | a :: as, b :: bs =>
+    match abstractByteRefines a b with
+    | true => abstractBytesRefine as bs
+    | false => false
+  | _, _ => false
+
+/--
+Test whether every byte in `bytes` is `AbstractByte.uninit`.
+-/
+def allBytesUninit : List AbstractByte → Bool
+  | .nil => true
+  | .uninit :: rest => allBytesUninit rest
+  | .init _ _ :: _ => false
+
+/--
+Helper verifying all remaining bytes are `.init _ expectedProv`.
+-/
+def allBytesMatchProv (expectedProv : Option PtrByteFrag) : List AbstractByte → Bool
+  | .nil => true
+  | .uninit :: _ => false
+  | .init _ p :: rest =>
+    match optProvEq expectedProv p with
+    | true => allBytesMatchProv expectedProv rest
+    | false => false
+
+/--
+Helper verifying every byte in `bytes` is initialized with `.none` provenance.
+-/
+def allBytesMatchNone : List AbstractByte → Bool
+  | .nil => true
+  | .init _ .none :: rest => allBytesMatchNone rest
+  | _ :: _ => false
+
+/--
+Check that every byte in non-empty `bytes` is either initialized with `.none`
+provenance (`allBytesMatchNone`) or forms a strictly coherent UCG #558 pointer
+byte image (`abstractBytesCoherentPtrProv?`), returning `.none` on any `.uninit`
+byte or fragmented/reversed/spliced provenance.
+-/
+def allBytesSameProv : List AbstractByte → Option (Option (Nat × Nat))
+  | .nil => .none
+  | b :: rest =>
+    let bytes := b :: rest
+    match allBytesMatchNone bytes with
+    | true => .some .none
+    | false =>
+      match abstractBytesCoherentPtrProv? bytes with
+      | .some frag => .some (.some (frag.allocId, frag.tag))
+      | .none => .none
+
+/--
+Test whether any byte in `bytes` carries real allocation provenance (excluding
+unbacked `allocId = 0` bytes with no backing borrow/global/fnPtr).
+-/
+def bytesHaveRealProvenance (mem : Memory) : List AbstractByte → Bool
+  | .nil => false
+  | .uninit :: rest => bytesHaveRealProvenance mem rest
+  | .init _ .none :: rest => bytesHaveRealProvenance mem rest
+  | .init _ (.some frag) :: rest =>
+    match Bool.and (Nat.beq frag.allocId 0) (Bool.not (isBackedPtr mem { allocId := 0, offsetBytes := 0 })) with
+    | true => bytesHaveRealProvenance mem rest
+    | false => true
+
+/--
+Extract concrete `UInt8` bytes from an initialized, provenance-free byte slice.
+-/
+def extractRawU8Bytes : List AbstractByte → Option (List UInt8)
+  | .nil => .some .nil
+  | .uninit :: _ => .none
+  | .init b _ :: rest =>
+    match extractRawU8Bytes rest with
+    | .some bs => .some (b :: bs)
+    | .none => .none
+
+/--
+Strip provenance from `bytes` for `compare_bytes` and `raw_eq`, checking
+initialization across the ENTIRE slice FIRST (so any `.uninit` byte faults `.ub`
+even if an earlier byte carries provenance), then failing closed `.unsupported`
+if any byte carries real allocation provenance.
+
+Reference (`library/core/src/intrinsics/mod.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/intrinsics/mod.rs#L2307-L2313>
+
+> "/// It's UB to call this if any of the *bytes* in `*a` or `*b` are uninitialized.
+> /// Note that this is a stricter criterion than just the *values* being
+> /// fully-initialized: if `T` has padding, it's UB to call this intrinsic.
+> ///
+> /// At compile-time, it is furthermore UB to call this if any of the bytes
+> /// in `*a` or `*b` have provenance."
+-/
+def stripProvenanceBytes (mem : Memory) (bytes : List AbstractByte) : MemOpRes (List UInt8) :=
+  match hasUninitByte bytes with
+  | true => .ub
+  | false =>
+    match bytesHaveRealProvenance mem bytes with
+    | true => .unsupported
+    | false =>
+      match extractRawU8Bytes bytes with
+      | .some raw => .ok raw
+      | .none => .ub
+
+/--
+Encode a `ProvenancePtr` of byte width `sz` in little-endian order, attaching
+`.none` provenance for unbacked `allocId = 0` integer addresses and
+`.some (p.allocId, p.tag)` for provenance-carrying pointers.
+-/
+@[reducible]
+def encodePtrRawBytes (mem : Memory) (p : ProvenancePtr) (sz : Nat) : Option (List AbstractByte) :=
+  let prov : Option (Nat × Nat) :=
+    match Bool.and (Nat.beq p.allocId 0) (Bool.not (isBackedPtr mem p)) with
+    | true => .none
+    | false => .some (p.allocId, p.tag)
+  encodeScalarBytes ⟨p.offsetBytes, sz⟩ prov
+
+/--
+Check that a 2-field `.scalarPair s0 s1` layout without `fieldLayouts` genuinely
+places its two scalars in memory order (`[0, 1]` or `[1, 0]`) at offsets
+`(firstOff, secondOff)` satisfying `firstOff = 0 ∧ 0 < sz0 ∧ 0 < sz1 ∧
+sz0 ≤ secondOff < sz0 + sz1 ∧ secondOff + sz1 ≤ totalSize`, separating true
+scalar-pair fields from trailing ZST fields after a nested pair.
+
+Reference (`compiler/rustc_abi/src/lib.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_abi/src/lib.rs#L1793-L1808>
+
+> "pub enum BackendRepr {
+>     Scalar(Scalar),
+>     ScalarPair(Scalar, Scalar),"
+-/
+def scalarPairOffsetsValid
+    (layouts : LayoutTable)
+    (offsets : List Size)
+    (memIdx : List Nat)
+    (s0 s1 : ScalarLayout)
+    (totalSize : Nat) :
+    Option (Nat × Nat × Nat × Nat × Bool) :=
+  match offsets, scalarLayoutTargetByteWidth layouts s0, scalarLayoutTargetByteWidth layouts s1 with
+  | off0 :: off1 :: .nil, .some sz0, .some sz1 =>
+    let pair? : Option (Nat × Nat × Bool) :=
+      match memIdx with
+      | 0 :: 1 :: .nil => .some (off0.bytes, off1.bytes, false)
+      | 1 :: 0 :: .nil => .some (off1.bytes, off0.bytes, true)
+      | _ => .none
+    match pair? with
+    | .none => .none
+    | .some (firstOff, secondOff, swapped) =>
+      match
+        Bool.and (Nat.beq firstOff 0)
+          (Bool.and (Nat.blt 0 sz0)
+            (Bool.and (Nat.blt 0 sz1)
+              (Bool.and (Nat.ble sz0 secondOff)
+                (Bool.and (Nat.blt secondOff (Nat.add sz0 sz1))
+                  (Nat.ble (Nat.add secondOff sz1) totalSize)))))
+      with
+      | true => .some (firstOff, sz0, secondOff, sz1, swapped)
+      | false => .none
+  | _, _, _ => .none
+
+/--
+Write each field value into `buf` at `offsets[i]` using `encodeField` and
+strictly verifying that each field's encoded byte length equals `expectedLen`.
+-/
+def encodeFieldsAtOffsetsExactWith
+    (encodeField : Nat → Value → Option (List AbstractByte))
+    (expectedLen : Nat → Option Nat) :
+    List Size → List Nat → List Value → List AbstractByte → Option (List AbstractByte)
+  | .nil, .nil, .nil, buf => .some buf
+  | off :: restOffs, fIdx :: restIdxs, fv :: restVals, buf =>
+    match encodeField fIdx fv, expectedLen fIdx with
+    | .some fBytes, .some expSz =>
+      match Nat.beq (length fBytes) expSz with
+      | false => .none
+      | true =>
+        match writeAbstractBytesAt buf off.bytes fBytes with
+        | .none => .none
+        | .some buf' =>
+          encodeFieldsAtOffsetsExactWith
+            encodeField expectedLen restOffs restIdxs restVals buf'
+    | _, _ => .none
+  | _, _, _, _ => .none
+
+/--
+Encode elements of a homogeneous flat untyped array of known element byte size.
+-/
+def encodeUntypedFlatElemsExact
+    (mem : Memory)
+    (elemSz : Nat) :
+    List Value → Option (List AbstractByte)
+  | .nil => .some .nil
+  | v :: rest =>
+    let elemBs? : Option (List AbstractByte) :=
+      match v with
+      | .unit =>
+        match Nat.beq elemSz 0 with
+        | true => .some .nil
+        | false => .none
+      | .scalar sv =>
+        match Nat.beq sv.sizeBytes elemSz with
+        | true => encodeScalarBytes sv .none
+        | false => .none
+      | .ptr p sz =>
+        match Nat.beq sz elemSz with
+        | true => encodePtrRawBytes mem p sz
+        | false => .none
+      | .uninit =>
+        match Nat.blt 0 elemSz with
+        | true => .some (replicateUninitBytes elemSz)
+        | false => .none
+      | .aggregate _ _ => .none
+    match elemBs?, encodeUntypedFlatElemsExact mem elemSz rest with
+    | .some eb, .some rb => .some (appendAbstractBytes eb rb)
+    | _, _ => .none
+
+/--
+Encode an untyped value only when it is a leaf (`.unit`, `.scalar`, `.ptr`) or a
+homogeneous flat array of equal-size leaves (no hidden struct/tuple padding).
+-/
+def encodeUntypedLeafOrArrayExact (mem : Memory) (v : Value) : Option (List AbstractByte) :=
+  match v with
+  | .unit => .some .nil
+  | .scalar sv => encodeScalarBytes sv .none
+  | .ptr p sz => encodePtrRawBytes mem p sz
+  | .uninit => .none
+  | .aggregate varIdx fields =>
+    match Nat.beq varIdx 0 with
+    | false => .none
+    | true =>
+      match fields with
+      | .nil => .some .nil
+      | v0 :: _ =>
+        match isHomogeneousUntypedFields fields, flatValueByteSize? v0 with
+        | true, .some elemSz => encodeUntypedFlatElemsExact mem elemSz fields
+        | _, _ => .none
+
+/--
+Encode an array's elements at `elemLIdx` with stride `stride` into `buf` starting
+at `curOff`.
+-/
+def encodeArrayElemsAtLayoutIdx
+    (encodeElem : Value → Option (List AbstractByte))
+    (elemSize stride curOff : Nat) :
+    List Value → List AbstractByte → Option (List AbstractByte)
+  | .nil, buf => .some buf
+  | ev :: rest, buf =>
+    match encodeElem ev with
+    | .none => .none
+    | .some eb =>
+      match Nat.beq (length eb) elemSize with
+      | false => .none
+      | true =>
+        match writeAbstractBytesAt buf curOff eb with
+        | .none => .none
+        | .some buf' =>
+          encodeArrayElemsAtLayoutIdx encodeElem elemSize stride (Nat.add curOff stride) rest buf'
+
+/--
+Concatenate two `List Bool`s.
+-/
+@[reducible]
+def appendBoolList : List Bool → List Bool → List Bool
+  | .nil, ys => ys
+  | x :: xs, ys => x :: appendBoolList xs ys
+
+/--
+Repeat a `List Bool` `count` times.
+-/
+def repeatBoolList (chunk : List Bool) : Nat → List Bool
+  | .zero => .nil
+  | .succ n => appendBoolList chunk (repeatBoolList chunk n)
+
+/--
+Bitwise-OR `patch` onto `base` starting at byte offset `off`, returning `.none`
+if `off + length patch > length base`.
+-/
+def orBoolListAt : List Bool → Nat → List Bool → Option (List Bool)
+  | base, _, .nil => .some base
+  | .nil, _, _ :: _ => .none
+  | b :: rest, .zero, p :: pRest =>
+    match orBoolListAt rest .zero pRest with
+    | .some tail' => .some (Bool.or b p :: tail')
+    | .none => .none
+  | b :: rest, .succ off, patch =>
+    match orBoolListAt rest off patch with
+    | .some tail' => .some (b :: tail')
+    | .none => .none
+
+/--
+Fold `orBoolListAt` over `FieldsShape.arbitrary` fields.
+-/
+def arbitraryFieldsDataMask
+    (fieldMask : Nat → Option (List Bool)) :
+    List Size → List Nat → List Bool → Option (List Bool)
+  | .nil, .nil, acc => .some acc
+  | off :: restOffs, fIdx :: restIdxs, acc =>
+    match fieldMask fIdx with
+    | .none => .none
+    | .some fm =>
+      match orBoolListAt acc off.bytes fm with
+      | .none => .none
+      | .some acc' => arbitraryFieldsDataMask fieldMask restOffs restIdxs acc'
+  | _, _, _ => .none
+
+/--
+Fold `orBoolListAt` at offset `0` over `FieldsShape.union` field layouts
+(computing the union of all fields' data byte positions, so bytes that are
+padding in every field remain `false` and get reset to `.uninit`).
+-/
+def unionFieldsDataMask
+    (fieldMask : Nat → Option (List Bool)) :
+    List Nat → List Bool → Option (List Bool)
+  | .nil, acc => .some acc
+  | fIdx :: restIdxs, acc =>
+    match fieldMask fIdx with
+    | .none => .none
+    | .some fm =>
+      match orBoolListAt acc 0 fm with
+      | .none => .none
+      | .some acc' => unionFieldsDataMask fieldMask restIdxs acc'
+
+/--
+Compute the exact data-vs-padding mask (`true` = data byte kept by a typed copy,
+`false` = padding byte reset to `.uninit`) for `layouts.entries[lIdx]`, aligned
+with `lean-miri`'s `unionRanges` (`ValidityVisitor.lean`) and `rustc`'s
+`union_data_range_uncached`:
+- Uninhabited union fields contribute an all-`false` mask so inhabited unions
+  containing an uninhabited field (`union U { a: u32, b: ! }`) remain exact.
+- Unions without `fieldLayouts` fail closed (`.none`) unless they have a
+  full-width `.scalar (.initialized _ _)` ABI (never accepting `.scalar (.union _)`
+  without `fieldLayouts`).
+- The scalar-array fast path fires ONLY when `elemFl.isUninhabited == false`,
+  `elemFl.variants = .single _`, `elemFl.backendRepr = .scalar (.initialized pk r)`,
+  and `scalarLayoutTargetByteWidth = elemFl.size.bytes = stride.bytes` (zero
+  internal or stride padding).
+
+Reference (`library/core/src/intrinsics/mod.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/intrinsics/mod.rs#L2545-L2563>
+
+> "/// Non-overlapping *typed* swap of a single value.
+> ...
+> /// * The memory pointed by `x` and `y` must both contain values of type `T`."
+-/
+def layoutDataMask (layouts : LayoutTable) : Nat → LayoutIdx → Option (List Bool)
+  | .zero, _ => .none
+  | .succ fuel', lIdx =>
+    match LayoutTable.lookup layouts lIdx with
+    | .none => .none
+    | .some l =>
+      match TypeLayout.isWellFormed l with
+      | false => .none
+      | true =>
+        match l.isUninhabited with
+        | true => .some (replicateBool l.size.bytes false)
+        | false =>
+          match l.variants with
+          | .empty => .some (replicateBool l.size.bytes false)
+          | .multiple _ _ _ => .none
+          | .single _ =>
+            match l.fields with
+            | .primitive =>
+              match Nat.beq l.size.bytes 0 with
+              | true => .some .nil
+              | false =>
+                match l.backendRepr with
+                | .scalar (.initialized pk r) =>
+                  match scalarLayoutTargetByteWidth layouts (.initialized pk r) with
+                  | .some w =>
+                    match Nat.beq w l.size.bytes with
+                    | true => .some (replicateBool l.size.bytes true)
+                    | false => .none
+                  | .none => .none
+                | _ => .none
+            | .arbitrary .nil _ => .some (replicateBool l.size.bytes false)
+            | .arbitrary offsets memIdx =>
+              match Nat.beq (length l.fieldLayouts) (length offsets) with
+              | true =>
+                arbitraryFieldsDataMask
+                  (fun fIdx => layoutDataMask layouts fuel' fIdx)
+                  offsets
+                  l.fieldLayouts
+                  (replicateBool l.size.bytes false)
+              | false =>
+                match offsets, l.backendRepr with
+                | off0 :: .nil, .scalar (.initialized pk0 r0) =>
+                  match scalarLayoutTargetByteWidth layouts (.initialized pk0 r0) with
+                  | .some sz0 =>
+                    orBoolListAt
+                      (replicateBool l.size.bytes false)
+                      off0.bytes
+                      (replicateBool sz0 true)
+                  | .none => .none
+                | off0 :: off1 :: .nil, .scalarPair (.initialized pk0 r0) (.initialized pk1 r1) =>
+                  match
+                    scalarPairOffsetsValid
+                      layouts (off0 :: off1 :: .nil) memIdx
+                      (.initialized pk0 r0) (.initialized pk1 r1) l.size.bytes
+                  with
+                  | .some (firstOff, sz0, secondOff, sz1, _) =>
+                    match
+                      orBoolListAt
+                        (replicateBool l.size.bytes false)
+                        firstOff
+                        (replicateBool sz0 true)
+                    with
+                    | .some m1 => orBoolListAt m1 secondOff (replicateBool sz1 true)
+                    | .none => .none
+                  | .none => .none
+                | _, _ => .none
+            | .array stride count =>
+              match Nat.beq count 0 with
+              | true =>
+                match Nat.beq l.size.bytes 0 with
+                | true => .some .nil
+                | false => .none
+              | false =>
+                match Nat.beq l.size.bytes (Nat.mul stride.bytes count) with
+                | false => .none
+                | true =>
+                  match l.fieldLayouts with
+                  | .nil => .none
+                  | elemLIdx :: _ =>
+                    match LayoutTable.lookup layouts elemLIdx with
+                    | .none => .none
+                    | .some elemFl =>
+                      let fastPath : Bool :=
+                        match elemFl.isUninhabited, elemFl.variants, elemFl.backendRepr with
+                        | false, .single _, .scalar (.initialized pk r) =>
+                          match scalarLayoutTargetByteWidth layouts (.initialized pk r) with
+                          | .some w =>
+                            Bool.and
+                              (Nat.beq elemFl.size.bytes stride.bytes)
+                              (Nat.beq w elemFl.size.bytes)
+                          | .none => false
+                        | _, _, _ => false
+                      match fastPath with
+                      | true => .some (replicateBool l.size.bytes true)
+                      | false =>
+                        match layoutDataMask layouts fuel' elemLIdx with
+                        | .none => .none
+                        | .some elemMask =>
+                          match Nat.ble (length elemMask) stride.bytes with
+                          | false => .none
+                          | true =>
+                            let paddedElem :=
+                              appendBoolList
+                                elemMask
+                                (replicateBool (Nat.sub stride.bytes (length elemMask)) false)
+                            .some (repeatBoolList paddedElem count)
+            | .union _ =>
+              match l.fieldLayouts with
+              | fHead :: fTail =>
+                unionFieldsDataMask
+                  (fun fIdx => layoutDataMask layouts fuel' fIdx)
+                  (fHead :: fTail)
+                  (replicateBool l.size.bytes false)
+              | .nil =>
+                match l.backendRepr with
+                | .scalar (.initialized pk r) =>
+                  match scalarLayoutTargetByteWidth layouts (.initialized pk r) with
+                  | .some w =>
+                    match Nat.beq w l.size.bytes with
+                    | true => .some (replicateBool l.size.bytes true)
+                    | false => .none
+                  | .none => .none
+                | _ => .none
+
+/--
+Test whether every typed slot in a layout-less union's slot list is empty
+(`.unit`, `.uninit`, or non-enum `.aggregate 0 .nil`).
+-/
+def allUntypedUnionSlotsEmpty (hasNonZstFieldlessEnum0 : Bool) : List Value → Bool
+  | .nil => true
+  | .unit :: rest => allUntypedUnionSlotsEmpty hasNonZstFieldlessEnum0 rest
+  | .uninit :: rest => allUntypedUnionSlotsEmpty hasNonZstFieldlessEnum0 rest
+  | .aggregate 0 .nil :: rest =>
+    match hasNonZstFieldlessEnum0 with
+    | true => false
+    | false => allUntypedUnionSlotsEmpty hasNonZstFieldlessEnum0 rest
+  | _ :: _ => false
+
+/--
+Merge ALL non-empty typed union slots into `(buf, bufMask)` using exact
+`fieldLayouts` and `layoutDataMask`, preserving every byte initialized by any
+field (including larger fields after smaller ones or byte-array fields covering
+another field's padding) and failing closed (`.none`) if two slots disagree on a
+non-padding byte.
+-/
+def mergeExactUnionTypedSlots
+    (layouts : LayoutTable)
+    (encodeAt : Nat → Value → Option (List AbstractByte))
+    (maskFuel totalSize : Nat) :
+    List Nat → List Value → List AbstractByte → List Bool → Option (List AbstractByte)
+  | .nil, .nil, buf, _ => .some buf
+  | fIdx :: restIdxs, fv :: restVals, buf, bufMask =>
+    match LayoutTable.lookup layouts fIdx with
+    | .none => .none
+    | .some fl =>
+      match Nat.beq fl.size.bytes 0 with
+      | true =>
+        mergeExactUnionTypedSlots layouts encodeAt maskFuel totalSize restIdxs restVals buf bufMask
+      | false =>
+        match fv with
+        | .uninit | .unit =>
+          mergeExactUnionTypedSlots layouts encodeAt maskFuel totalSize restIdxs restVals buf bufMask
+        | _ =>
+          match encodeAt fIdx fv, layoutDataMask layouts (.succ maskFuel) fIdx with
+          | .some fBs, .some fMask =>
+            match
+              Bool.and (Nat.beq (length fBs) fl.size.bytes)
+                (Bool.and (Nat.beq (length fMask) fl.size.bytes) (Nat.ble fl.size.bytes totalSize))
+            with
+            | false => .none
+            | true =>
+              match mergeMaskedAbstractBytes buf bufMask fBs fMask with
+              | .none => .none
+              | .some (buf', bufMask') =>
+                mergeExactUnionTypedSlots
+                  layouts encodeAt maskFuel totalSize restIdxs restVals buf' bufMask'
+          | _, _ => .none
+  | _, _, _, _ => .none
+
+/--
+Encode a single leaf value (`.scalar`, `.ptr`, or `.uninit`) into `expectedSz`
+raw little-endian bytes for a layout slot without `fieldLayouts`.
+-/
+def encodeLeafForScalarLayout
+    (mem : Memory)
+    (expectedSz : Nat) :
+    Value → Option (List AbstractByte)
+  | .uninit => .some (replicateUninitBytes expectedSz)
+  | .scalar sv =>
+    match Nat.beq sv.sizeBytes expectedSz with
+    | true => encodeScalarBytes sv .none
+    | false =>
+      match Bool.and (Nat.beq expectedSz 1) (Bool.and (Nat.beq sv.bits 0) (Nat.beq sv.sizeBytes 0)) with
+      | true => .some (.uninit :: .nil)
+      | false => .none
+  | .ptr p sz =>
+    match Nat.beq sz expectedSz with
+    | true => encodePtrRawBytes mem p sz
+    | false => .none
+  | .aggregate varIdx fields =>
+    match Nat.beq expectedSz 1 with
+    | true =>
+      match decodeRawAbstractByteVal? (.aggregate varIdx fields) with
+      | .some ab => .some (ab :: .nil)
+      | .none => .none
+    | false =>
+      match Bool.and (Nat.beq varIdx 0) (Bool.and (Nat.blt 2 (length fields)) (Nat.beq (length fields) expectedSz)) with
+      | true => decodeRawAbstractByteVals? fields
+      | false => .none
+  | _ => .none
+
+/--
+Exact, layout-directed raw abstract-byte encoder for `v` at `layouts.entries[lIdx]`:
+- Fails closed (`.none`) on big-endian `LayoutTable`s (`isLittleEndian = false`).
+- Preserves raw scalar bytes (including invalid `bool`/`char` bit patterns) so
+  `typed_swap_nonoverlapping` observes UB rather than misclassifying as
+  `.unsupported`.
+- Encodes `Value.uninit` sub-values as `replicateUninitBytes l.size.bytes`.
+- Encodes `.arbitrary` structs/tuples strictly from `TypeLayout.fields` +
+  `fieldLayouts` (or validated `.scalar`/memory-ordered `.scalarPair` when
+  `fieldLayouts = .nil`), NEVER guessing field types from generic `args` or
+  packing nested padded structs back-to-back.
+
+Reference (The Rust Reference 1.98.0, "Type Layout"):
+<https://doc.rust-lang.org/1.98.0/reference/type-layout.html#size-and-alignment>
+
+> "The size of a value is the offset in bytes between successive elements in an array with that item type including alignment padding."
+-/
+def encodeValueAtLayoutIdx
+    (mem : Memory)
+    (layouts : LayoutTable) :
+    Nat → LayoutIdx → Value → Option (List AbstractByte)
+  | .zero, _, _ => .none
+  | .succ fuel', lIdx, v =>
+    match layouts.isLittleEndian with
+    | false => .none
+    | true =>
+      match LayoutTable.lookup layouts lIdx with
+      | .none => .none
+      | .some l =>
+        match Bool.and (TypeLayout.isWellFormed l) (Bool.not l.isUninhabited) with
+        | false => .none
+        | true =>
+          match l.variants with
+          | .empty => .none
+          | .multiple _ _ _ => .none
+          | .single expectedVar =>
+            match l.fields with
+            | .primitive =>
+              match Nat.beq l.size.bytes 0 with
+              | true =>
+                match v with
+                | .unit => .some .nil
+                | .uninit => .some .nil
+                | .aggregate varIdx .nil =>
+                  match Nat.beq varIdx expectedVar with
+                  | true => .some .nil
+                  | false => .none
+                | _ => .none
+              | false =>
+                match l.backendRepr with
+                | .scalar sl =>
+                  match scalarLayoutTargetByteWidth layouts sl with
+                  | .some w =>
+                    match Nat.beq w l.size.bytes with
+                    | true => encodeLeafForScalarLayout mem l.size.bytes v
+                    | false => .none
+                  | .none => .none
+                | _ => encodeLeafForScalarLayout mem l.size.bytes v
+            | .arbitrary .nil _ =>
+              match v with
+              | .unit => .some (replicateUninitBytes l.size.bytes)
+              | .uninit => .some (replicateUninitBytes l.size.bytes)
+              | .aggregate varIdx .nil =>
+                match Nat.beq varIdx expectedVar with
+                | true => .some (replicateUninitBytes l.size.bytes)
+                | false => .none
+              | _ => .none
+            | .arbitrary offsets memIdx =>
+              match v with
+              | .uninit => .some (replicateUninitBytes l.size.bytes)
+              | .aggregate varIdx fieldVals =>
+                match
+                  Bool.and
+                    (Nat.beq varIdx expectedVar)
+                    (Nat.beq (length fieldVals) (length offsets))
+                with
+                | false =>
+                  match
+                    Bool.and (Nat.beq varIdx 0)
+                      (Bool.and (Nat.blt 2 (length fieldVals))
+                        (Nat.beq (length fieldVals) l.size.bytes)),
+                    l.backendRepr
+                  with
+                  | true, .scalarPair _ _ => decodeRawAbstractByteVals? fieldVals
+                  | _, _ => .none
+                | true =>
+                  match Nat.beq (length l.fieldLayouts) (length offsets) with
+                  | true =>
+                    encodeFieldsAtOffsetsExactWith
+                      (fun fIdx fv => encodeValueAtLayoutIdx mem layouts fuel' fIdx fv)
+                      (fun fIdx =>
+                        match LayoutTable.lookup layouts fIdx with
+                        | .some fl => .some fl.size.bytes
+                        | .none => .none)
+                      offsets
+                      l.fieldLayouts
+                      fieldVals
+                      (replicateUninitBytes l.size.bytes)
+                  | false =>
+                    match offsets, fieldVals, l.backendRepr with
+                    | off0 :: .nil, v0 :: .nil, .scalar s0 =>
+                      match scalarLayoutTargetByteWidth layouts s0 with
+                      | .some sz0 =>
+                        match encodeLeafForScalarLayout mem sz0 v0 with
+                        | .some b0 =>
+                          writeAbstractBytesAt (replicateUninitBytes l.size.bytes) off0.bytes b0
+                        | .none => .none
+                      | .none => .none
+                    | off0 :: off1 :: .nil, v0 :: v1 :: .nil, .scalarPair s0 s1 =>
+                      match
+                        scalarPairOffsetsValid layouts (off0 :: off1 :: .nil) memIdx s0 s1 l.size.bytes
+                      with
+                      | .some (firstOff, sz0, secondOff, sz1, swapped) =>
+                        let (firstVal, secondVal) :=
+                          match swapped with
+                          | false => (v0, v1)
+                          | true => (v1, v0)
+                        match
+                          encodeLeafForScalarLayout mem sz0 firstVal,
+                          encodeLeafForScalarLayout mem sz1 secondVal
+                        with
+                        | .some b0, .some b1 =>
+                          match writeAbstractBytesAt (replicateUninitBytes l.size.bytes) firstOff b0 with
+                          | .some buf1 => writeAbstractBytesAt buf1 secondOff b1
+                          | .none => .none
+                        | _, _ => .none
+                      | .none => .none
+                    | _, _, _ => .none
+              | _ => .none
+            | .array stride count =>
+              match Nat.beq count 0 with
+              | true =>
+                match Nat.beq l.size.bytes 0 with
+                | false => .none
+                | true =>
+                  match v with
+                  | .unit => .some .nil
+                  | .uninit => .some .nil
+                  | .aggregate varIdx .nil =>
+                    match Nat.beq varIdx expectedVar with
+                    | true => .some .nil
+                    | false => .none
+                  | _ => .none
+              | false =>
+                match Nat.beq l.size.bytes (Nat.mul stride.bytes count) with
+                | false => .none
+                | true =>
+                  match v with
+                  | .uninit => .some (replicateUninitBytes l.size.bytes)
+                  | .aggregate varIdx elems =>
+                    match
+                      Bool.and (Nat.beq varIdx expectedVar) (Nat.beq (length elems) count)
+                    with
+                    | false => .none
+                    | true =>
+                      match l.fieldLayouts with
+                      | elemLIdx :: _ =>
+                        match LayoutTable.lookup layouts elemLIdx with
+                        | .some elemFl =>
+                          match Nat.ble elemFl.size.bytes stride.bytes with
+                          | false => .none
+                          | true =>
+                            encodeArrayElemsAtLayoutIdx
+                              (fun ev => encodeValueAtLayoutIdx mem layouts fuel' elemLIdx ev)
+                              elemFl.size.bytes
+                              stride.bytes
+                              0
+                              elems
+                              (replicateUninitBytes l.size.bytes)
+                        | .none => .none
+                      | .nil => .none
+                  | _ => .none
+            | .union count =>
+              match v with
+              | .uninit => .some (replicateUninitBytes l.size.bytes)
+              | .unit =>
+                match Nat.beq l.size.bytes 0 with
+                | true => .some .nil
+                | false => .none
+              | .scalar sv =>
+                match Nat.ble sv.sizeBytes l.size.bytes with
+                | false => .none
+                | true =>
+                  match encodeScalarBytes sv .none with
+                  | .some bs => writeAbstractBytesAt (replicateUninitBytes l.size.bytes) 0 bs
+                  | .none => .none
+              | .ptr p sz =>
+                match Nat.ble sz l.size.bytes with
+                | false => .none
+                | true =>
+                  match encodePtrRawBytes mem p sz with
+                  | .some bs => writeAbstractBytesAt (replicateUninitBytes l.size.bytes) 0 bs
+                  | .none => .none
+              | .aggregate varIdx fieldVals =>
+                match Nat.beq varIdx 0 with
+                | false => .none
+                | true =>
+                  match splitUnionTypedAndOverlay count fieldVals with
+                  | .none => .none
+                  | .some (typedVals, overlayOpt) =>
+                    match overlayOpt with
+                    | .some rawVals =>
+                      match
+                        Bool.and
+                          (Nat.beq (length rawVals) l.size.bytes)
+                          (Nat.ble
+                            (unionNonUnitNonZstTypedSlotCount layouts count l.fieldLayouts typedVals)
+                            1)
+                      with
+                      | false => .none
+                      | true =>
+                        match overlayRawAbstractByteVals rawVals (replicateUninitBytes l.size.bytes) with
+                        | .none => .none
+                        | .some rawImg =>
+                          match Nat.beq (length l.fieldLayouts) (length typedVals) with
+                          | true =>
+                            mergeExactUnionTypedSlots
+                              layouts
+                              (fun fIdx fv => encodeValueAtLayoutIdx mem layouts fuel' fIdx fv)
+                              fuel'
+                              l.size.bytes
+                              l.fieldLayouts
+                              typedVals
+                              rawImg
+                              (replicateBool l.size.bytes true)
+                          | false =>
+                            match
+                              allUntypedUnionSlotsEmpty
+                                (layoutEntriesHaveNonZstFieldlessEnum0 layouts.entries)
+                                typedVals
+                            with
+                            | true => .some rawImg
+                            | false => .none
+                    | .none =>
+                      match Nat.beq (length l.fieldLayouts) (length typedVals) with
+                      | true =>
+                        mergeExactUnionTypedSlots
+                          layouts
+                          (fun fIdx fv => encodeValueAtLayoutIdx mem layouts fuel' fIdx fv)
+                          fuel'
+                          l.size.bytes
+                          l.fieldLayouts
+                          typedVals
+                          (replicateUninitBytes l.size.bytes)
+                          (replicateBool l.size.bytes false)
+                      | false =>
+                        let hasEnum0 := layoutEntriesHaveNonZstFieldlessEnum0 layouts.entries
+                        match allUntypedUnionSlotsEmpty hasEnum0 typedVals with
+                        | true => .some (replicateUninitBytes l.size.bytes)
+                        | false =>
+                          -- Untyped union payload (e.g., `MaybeUninit<[u8; N]>` without fieldLayouts):
+                          -- accept only leaf or homogeneous flat-array payloads.
+                          let payloadOpt : Option Value :=
+                            match typedVals with
+                            | fv :: .nil => .some fv
+                            | .unit :: fv :: .nil => .some fv
+                            | .aggregate 0 .nil :: fv :: .nil =>
+                              match hasEnum0 with
+                              | true => .none
+                              | false => .some fv
+                            | _ => .none
+                          match payloadOpt with
+                          | .none => .none
+                          | .some .uninit => .some (replicateUninitBytes l.size.bytes)
+                          | .some pv =>
+                            match encodeUntypedLeafOrArrayExact mem pv with
+                            | .some bs =>
+                              match Nat.ble (length bs) l.size.bytes with
+                              | true => writeAbstractBytesAt (replicateUninitBytes l.size.bytes) 0 bs
+                              | false => .none
+                            | .none => .none
+
+/--
+Encode array elements for a known element `RigidTy` when no `TypeLayout` entry
+with `fieldLayouts` is present.
+-/
+def encodeRawArrayElems
+    (encodeElem : Value → Option (List AbstractByte))
+    (elemSz : Nat) :
+    List Value → Option (List AbstractByte)
+  | .nil => .some .nil
+  | ev :: rest =>
+    match encodeElem ev, encodeRawArrayElems encodeElem elemSz rest with
+    | .some eb, .some rb =>
+      match Nat.beq (length eb) elemSz with
+      | true => .some (appendAbstractBytes eb rb)
+      | false => .none
+    | _, _ => .none
+
+/--
+Exact raw byte encoder for `v : Value` at optional `tyOpt : Option Ty`,
+preserving invalid scalar bit patterns and `.uninit` sub-values, enforcing
+little-endianness, and never guessing sequential layouts for `>= 2`-field tuples
+or unlaid-out ADTs.
+-/
+def encodeRawValueBytes
+    (mem : Memory)
+    (localDecls : List LocalDecl)
+    (layouts : LayoutTable) :
+    Nat → Option Ty → Value → Option (List AbstractByte)
+  | .zero, _, _ => .none
+  | .succ fuel', tyOpt, v =>
+    match layouts.isLittleEndian with
+    | false => .none
+    | true =>
+      match tyOpt with
+      | .none => encodeUntypedLeafOrArrayExact mem v
+      | .some ty =>
+        let ptrBytes := layoutPointerBytes layouts
+        match consistentExplicitLayout? layouts ty with
+        | .some (lIdx, _) => encodeValueAtLayoutIdx mem layouts (.succ fuel') lIdx v
+        | .none =>
+          match ty.kind with
+          | .bool => encodeLeafForScalarLayout mem 1 v
+          | .char => encodeLeafForScalarLayout mem 4 v
+          | .int _ =>
+            match intTyTargetBytes layouts ty.kind with
+            | .some sz => encodeLeafForScalarLayout mem sz v
+            | .none => .none
+          | .uint _ =>
+            match intTyTargetBytes layouts ty.kind with
+            | .some sz => encodeLeafForScalarLayout mem sz v
+            | .none => .none
+          | .float w => encodeLeafForScalarLayout mem (floatTyByteWidth w) v
+          | .never =>
+            match v with
+            | .unit | .uninit | .aggregate 0 .nil => .some .nil
+            | _ => .none
+          | .fnDef _ _ =>
+            match v with
+            | .unit | .uninit | .aggregate 0 .nil => .some .nil
+            | _ => .none
+          | .tuple .nil =>
+            match v with
+            | .unit | .uninit | .aggregate 0 .nil => .some .nil
+            | _ => .none
+          | .fnPtr _ _ _ _ => encodeLeafForScalarLayout mem ptrBytes v
+          | .ref _ pt =>
+            match knownWidePointeeTailAux? 8 pt with
+            | .some _ =>
+              match v with
+              | .uninit => .some (replicateUninitBytes (Nat.mul 2 ptrBytes))
+              | .aggregate 0 (dVal :: mVal :: .nil) =>
+                match
+                  encodeLeafForScalarLayout mem ptrBytes dVal,
+                  encodeLeafForScalarLayout mem ptrBytes mVal
+                with
+                | .some db, .some mb => .some (appendAbstractBytes db mb)
+                | _, _ => .none
+              | .aggregate 0 rawVals =>
+                match Bool.and (Nat.blt 2 (length rawVals)) (Nat.beq (length rawVals) (Nat.mul 2 ptrBytes)) with
+                | true => decodeRawAbstractByteVals? rawVals
+                | false => .none
+              | _ => .none
+            | .none =>
+              match ptrPointeeMayBeUnsizedAux 8 pt with
+              | false => encodeLeafForScalarLayout mem ptrBytes v
+              | true =>
+                match declPtrToPointeeByteSize? localDecls layouts pt with
+                | .some sz =>
+                  match Nat.beq sz ptrBytes with
+                  | true => encodeLeafForScalarLayout mem ptrBytes v
+                  | false =>
+                    match Nat.beq sz (Nat.mul 2 ptrBytes), v with
+                    | true, .uninit => .some (replicateUninitBytes sz)
+                    | true, .aggregate 0 (dVal :: mVal :: .nil) =>
+                      match
+                        encodeLeafForScalarLayout mem ptrBytes dVal,
+                        encodeLeafForScalarLayout mem ptrBytes mVal
+                      with
+                      | .some db, .some mb => .some (appendAbstractBytes db mb)
+                      | _, _ => .none
+                    | true, .aggregate 0 rawVals =>
+                      match Bool.and (Nat.blt 2 (length rawVals)) (Nat.beq (length rawVals) sz) with
+                      | true => decodeRawAbstractByteVals? rawVals
+                      | false => .none
+                    | _, _ => .none
+                | .none => .none
+          | .rawPtr _ pt =>
+            match knownWidePointeeTailAux? 8 pt with
+            | .some _ =>
+              match v with
+              | .uninit => .some (replicateUninitBytes (Nat.mul 2 ptrBytes))
+              | .aggregate 0 (dVal :: mVal :: .nil) =>
+                match
+                  encodeLeafForScalarLayout mem ptrBytes dVal,
+                  encodeLeafForScalarLayout mem ptrBytes mVal
+                with
+                | .some db, .some mb => .some (appendAbstractBytes db mb)
+                | _, _ => .none
+              | .aggregate 0 rawVals =>
+                match Bool.and (Nat.blt 2 (length rawVals)) (Nat.beq (length rawVals) (Nat.mul 2 ptrBytes)) with
+                | true => decodeRawAbstractByteVals? rawVals
+                | false => .none
+              | _ => .none
+            | .none =>
+              match ptrPointeeMayBeUnsizedAux 8 pt with
+              | false => encodeLeafForScalarLayout mem ptrBytes v
+              | true =>
+                match declPtrToPointeeByteSize? localDecls layouts pt with
+                | .some sz =>
+                  match Nat.beq sz ptrBytes with
+                  | true => encodeLeafForScalarLayout mem ptrBytes v
+                  | false =>
+                    match Nat.beq sz (Nat.mul 2 ptrBytes), v with
+                    | true, .uninit => .some (replicateUninitBytes sz)
+                    | true, .aggregate 0 (dVal :: mVal :: .nil) =>
+                      match
+                        encodeLeafForScalarLayout mem ptrBytes dVal,
+                        encodeLeafForScalarLayout mem ptrBytes mVal
+                      with
+                      | .some db, .some mb => .some (appendAbstractBytes db mb)
+                      | _, _ => .none
+                    | true, .aggregate 0 rawVals =>
+                      match Bool.and (Nat.blt 2 (length rawVals)) (Nat.beq (length rawVals) sz) with
+                      | true => decodeRawAbstractByteVals? rawVals
+                      | false => .none
+                    | _, _ => .none
+                | .none => .none
+          | .array elem n =>
+            match Nat.beq n 0 with
+            | true =>
+              match v with
+              | .unit | .uninit | .aggregate 0 .nil => .some .nil
+              | _ => .none
+            | false =>
+              let elemTy : Ty := { kind := elem, layoutIdx := unresolvedLayoutIdx layouts }
+              match exactTyByteSize? localDecls layouts elemTy with
+              | .none => .none
+              | .some elemSz =>
+                match v with
+                | .uninit => .some (replicateUninitBytes (Nat.mul elemSz n))
+                | .aggregate 0 elems =>
+                  match Nat.beq (length elems) n with
+                  | true =>
+                    encodeRawArrayElems
+                      (fun ev => encodeRawValueBytes mem localDecls layouts fuel' (.some elemTy) ev)
+                      elemSz
+                      elems
+                  | false => .none
+                | _ => .none
+          | .tuple (k :: .nil) =>
+            let innerTy : Ty := { kind := k, layoutIdx := unresolvedLayoutIdx layouts }
+            match v with
+            | .uninit =>
+              match exactTyByteSize? localDecls layouts innerTy with
+              | .some sz => .some (replicateUninitBytes sz)
+              | .none => .none
+            | .aggregate 0 (v0 :: .nil) =>
+              encodeRawValueBytes mem localDecls layouts fuel' (.some innerTy) v0
+            | _ => .none
+          | .tuple ks =>
+            match findConsistentDeclLayout? localDecls layouts (.tuple ks) with
+            | .some (lIdx, _) => encodeValueAtLayoutIdx mem layouts (.succ fuel') lIdx v
+            | .none => .none
+          | .adt _ _ =>
+            match findConsistentDeclLayout? localDecls layouts ty.kind with
+            | .some (lIdx, _) => encodeValueAtLayoutIdx mem layouts (.succ fuel') lIdx v
+            | .none => .none
+          | .closure _ _ =>
+            match findConsistentDeclLayout? localDecls layouts ty.kind with
+            | .some (lIdx, _) => encodeValueAtLayoutIdx mem layouts (.succ fuel') lIdx v
+            | .none => .none
+          | _ => .none
+
+/--
+Read the full root `List AbstractByte` image of `ep : ResolvedMemEndpoint`.
+-/
+def readRootAbstractBytes
+    (mem : Memory)
+    (ep : ResolvedMemEndpoint) :
+    Option (List AbstractByte) :=
+  match ep.globalAlloc? with
+  | .some gAlloc =>
+    globalAllocSliceToAbstractBytes gAlloc 0 ep.allocSize (layoutPointerBytes ep.targetLayouts)
+  | .none =>
+    match ep.rootSlot? with
+    | .some .uninit => .some (replicateUninitBytes ep.allocSize)
+    | .some (.init rootVal) =>
+      match encodeRawValueBytes mem ep.targetDecls ep.targetLayouts defaultCodecFuel ep.rootTy? rootVal with
+      | .some bs =>
+        match Nat.beq (length bs) ep.allocSize with
+        | true => .some bs
+        | false => .none
+      | .none => .none
+    | _ => .none
+
+/--
+Apply a data mask `mask` to `bytes`: keep bytes where `mask[i] = true` and reset
+padding bytes where `mask[i] = false` to `AbstractByte.uninit`.
+-/
+def applyDataMask : List Bool → List AbstractByte → Option (List AbstractByte)
+  | .nil, .nil => .some .nil
+  | true :: mRest, b :: bRest =>
+    match applyDataMask mRest bRest with
+    | .some tail' => .some (b :: tail')
+    | .none => .none
+  | false :: mRest, _ :: bRest =>
+    match applyDataMask mRest bRest with
+    | .some tail' => .some (.uninit :: tail')
+    | .none => .none
+  | _, _ => .none
+
+/--
+Compute the data-vs-padding mask for `ty : Ty`, consulting a consistent explicit
+layout first and falling back to structural masks for primitives, pointers,
+arrays, and 1-tuples.
+-/
+def tyDataMask
+    (localDecls : List LocalDecl)
+    (layouts : LayoutTable) :
+    Nat → Ty → Option (List Bool)
+  | .zero, _ => .none
+  | .succ fuel', ty =>
+    match resolveConsistentLayout? localDecls layouts ty with
+    | .some (lIdx, _) => layoutDataMask layouts (.succ fuel') lIdx
+    | .none =>
+      let ptrBytes := layoutPointerBytes layouts
+      match ty.kind with
+      | .bool => .some (replicateBool 1 true)
+      | .char => .some (replicateBool 4 true)
+      | .int _ =>
+        match intTyTargetBytes layouts ty.kind with
+        | .some sz => .some (replicateBool sz true)
+        | .none => .none
+      | .uint _ =>
+        match intTyTargetBytes layouts ty.kind with
+        | .some sz => .some (replicateBool sz true)
+        | .none => .none
+      | .float w => .some (replicateBool (floatTyByteWidth w) true)
+      | .tuple .nil | .fnDef _ _ => .some .nil
+      | .never => .some .nil
+      | .fnPtr _ _ _ _ => .some (replicateBool ptrBytes true)
+      | .ref _ pt =>
+        match knownWidePointeeTailAux? 8 pt with
+        | .some _ => .some (replicateBool (Nat.mul 2 ptrBytes) true)
+        | .none =>
+          match ptrPointeeMayBeUnsizedAux 8 pt with
+          | false => .some (replicateBool ptrBytes true)
+          | true =>
+            match declPtrToPointeeByteSize? localDecls layouts pt with
+            | .some sz => .some (replicateBool sz true)
+            | .none => .none
+      | .rawPtr _ pt =>
+        match knownWidePointeeTailAux? 8 pt with
+        | .some _ => .some (replicateBool (Nat.mul 2 ptrBytes) true)
+        | .none =>
+          match ptrPointeeMayBeUnsizedAux 8 pt with
+          | false => .some (replicateBool ptrBytes true)
+          | true =>
+            match declPtrToPointeeByteSize? localDecls layouts pt with
+            | .some sz => .some (replicateBool sz true)
+            | .none => .none
+      | .array elem n =>
+        match Nat.beq n 0 with
+        | true => .some .nil
+        | false =>
+          match tyDataMask localDecls layouts fuel'
+              { kind := elem, layoutIdx := unresolvedLayoutIdx layouts } with
+          | .some em => .some (repeatBoolList em n)
+          | .none => .none
+      | .tuple (k :: .nil) =>
+        tyDataMask localDecls layouts fuel'
+          { kind := k, layoutIdx := unresolvedLayoutIdx layouts }
+      | _ => .none
+
+/--
+Reset every padding byte of a typed `T` value's byte image `bytes` to
+`AbstractByte.uninit`, preserving all data bytes (including union data ranges
+and pointer provenance). Applied uniformly to both stack locals and global
+allocations in `typed_swap_nonoverlapping`.
+-/
+def resetTypedPaddingBytes
+    (fuel : Nat)
+    (localDecls : List LocalDecl)
+    (layouts : LayoutTable)
+    (ty : Ty)
+    (bytes : List AbstractByte) :
+    Option (List AbstractByte) :=
+  match tyDataMask localDecls layouts fuel ty with
+  | .none => .none
+  | .some mask => applyDataMask mask bytes
+
+/--
+Test whether `WrappingRange` `r` excludes at least one bit pattern in
+`[0, 2^(8 * widthBytes))`.
+-/
+@[reducible]
+def validRangeExcludesAny (widthBytes : Nat) (r : WrappingRange) : Bool :=
+  let maxVal := Nat.sub (scalarModulus widthBytes) 1
+  match Nat.ble r.start r.end_ with
+  | true => Bool.not (Bool.and (Nat.beq r.start 0) (Nat.ble maxVal r.end_))
+  | false => Bool.not (Nat.ble r.start (Nat.add r.end_ 1))
+
+/--
+Test whether `WrappingRange` `r` covers every non-null bit pattern
+`1..=(2^(8 * ptrBytes) - 1)` (i.e. `0..=MAX` or `1..=MAX`).
+-/
+@[reducible]
+def validRangeCoversAllNonNull (ptrBytes : Nat) (r : WrappingRange) : Bool :=
+  let maxVal := Nat.sub (scalarModulus ptrBytes) 1
+  match Nat.ble r.start r.end_ with
+  | true => Bool.and (Nat.ble r.start 1) (Nat.ble maxVal r.end_)
+  | false => Nat.ble r.start (Nat.add r.end_ 1)
+
+/--
+Helper testing whether any element in `xs` satisfies `pred`.
+-/
+@[reducible]
+def anyListTrue {α : Type} (pred : α → Bool) : List α → Bool
+  | .nil => false
+  | x :: rest =>
+    match pred x with
+    | true => true
+    | false => anyListTrue pred rest
+
+/--
+Fuel-bounded check for **layout uninhabitedness** of `ty : RigidTy`:
+- `!` is uninhabited; `[T; n]` is uninhabited iff `n > 0` and `T` is uninhabited;
+  a tuple is uninhabited iff any field is uninhabited; an ADT/closure is
+  uninhabited iff its consistent `TypeLayout` marks `isUninhabited = true` or
+  `variants = .empty`.
+- Pointer and reference types (`&T`, `&mut T`, `*const T`, `*mut T`, `fn()`) are
+  NEVER layout-uninhabited (`rustc_ty_utils::layout` assigns every `&T` an
+  inhabited non-null pointer scalar; uninhabited-pointee `&!` is checked on
+  reference values via `referenceToUninhabited`, not on `raw_eq::<&!>`).
+
+Reference (`compiler/rustc_abi/src/lib.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_abi/src/lib.rs#L1937-L1943>
+
+> "pub enum Variants<FieldIdx: Idx, VariantIdx: Idx> {
+>     /// A type with no valid variants. Must be uninhabited.
+>     Empty,"
+-/
+def isUninhabitedRigidTy
+    (localDecls : List LocalDecl)
+    (layouts : LayoutTable) :
+    Nat → RigidTy → Bool
+  | .zero, _ => false
+  | .succ fuel', ty =>
+    match ty with
+    | .never => true
+    | .array elem n =>
+      match Nat.beq n 0 with
+      | true => false
+      | false => isUninhabitedRigidTy localDecls layouts fuel' elem
+    | .tuple ks => anyListTrue (isUninhabitedRigidTy localDecls layouts fuel') ks
+    | .adt _ _ =>
+      match findConsistentDeclLayout? localDecls layouts ty with
+      | .some (_, l) =>
+        Bool.or l.isUninhabited (match l.variants with | .empty => true | _ => false)
+      | .none => false
+    | .closure _ _ =>
+      match findConsistentDeclLayout? localDecls layouts ty with
+      | .some (_, l) =>
+        Bool.or l.isUninhabited (match l.variants with | .empty => true | _ => false)
+      | .none => false
+    | _ => false
+
+/--
+Test whether `ty : Ty` is layout-uninhabited, consulting its consistent explicit
+`TypeLayout` first and then `isUninhabitedRigidTy`.
+-/
+def isUninhabitedTy
+    (localDecls : List LocalDecl)
+    (layouts : LayoutTable)
+    (fuel : Nat)
+    (ty : Ty) :
+    Bool :=
+  let layoutUninhab :=
+    match consistentExplicitLayout? layouts ty with
+    | .some (_, l) =>
+      Bool.or l.isUninhabited (match l.variants with | .empty => true | _ => false)
+    | .none => false
+  Bool.or layoutUninhab (isUninhabitedRigidTy localDecls layouts fuel ty.kind)
+
+/--
+Normalize a `Value` decoded by `decodePartialUninitValue` for a raw-pointer
+load (`decodeRawPtrLoadValue`) so it never carries `Value.uninit`:
+`evalOperand` and `TerminatorKind.return_` in `V2026_06_01` fault with `.ub`
+on any `Value` satisfying `valueContainsUninit`, whereas unions such as
+`MaybeUninit<T>` with all-uninitialized bytes are valid values whose
+`decodeValueFromBytes` representation (`Value.aggregate 0 [...]` of `.unit`
+shells) has `valueContainsUninit = false` (matching `V2026_08_01`). When a
+partially uninitialized value still contains `Value.uninit` after consulting
+`decodeValueFromBytes`, returns `.none` so the caller fails closed
+`.unsupported` rather than planting a false `.ub` on a later copy or return.
+
+Reference (The Rust Reference 1.98.0, "Behavior considered undefined — Invalid values"):
+<https://doc.rust-lang.org/1.98.0/reference/behavior-considered-undefined.html#invalid-values>
+
+> "Note: Uninitialized memory is also implicitly invalid for any type that has a restricted set of valid values. In other words, the only cases in which reading uninitialized memory is permitted are inside `union`s and in “padding” (the gaps between the fields of a type)."
+-/
+@[reducible]
+def normalizeRawPtrLoadedValue?
+    (layouts : LayoutTable)
+    (ty : Ty)
+    (bytes : List AbstractByte)
+    (v : Value) :
+    Option Value :=
+  match valueContainsUninit v with
+  | false => .some v
+  | true =>
+    match decodeValueFromBytes defaultCodecFuel layouts ty bytes with
+    | .some v' =>
+      match valueContainsUninit v' with
+      | false => .some v'
+      | true => .none
+    | .none => .none
+
+/--
+Test whether a thin reference `&T` / `&mut T` points to a sized,
+layout-uninhabited pointee `T` (e.g. `&!`, `&(u8, !)`; returns `false` for
+unsized `&[!]` and for `&&!` whose pointee `&!` is layout-inhabited).
+
+Reference (The Rust Reference 1.98.0, "Behavior considered undefined — Invalid values"):
+<https://doc.rust-lang.org/1.98.0/reference/behavior-considered-undefined.html#r-undefined.validity.reference-box>
+
+> "A reference or `Box<T>` must be aligned and non-null, it cannot be dangling,
+> and it must point to a valid value (in case of dynamically sized types, using
+> the actual dynamic type of the pointee as determined by the metadata). Note
+> that the last point (about pointing to a valid value) remains a subject of
+> some debate."
+-/
+def referenceToUninhabited
+    (localDecls : List LocalDecl)
+    (layouts : LayoutTable)
+    (pointee : RigidTy) :
+    Bool :=
+  match isUnsizedRigidTy 8 pointee with
+  | true => false
+  | false => isUninhabitedRigidTy localDecls layouts 8 pointee
+
+/--
+Test whether `(pk, r, bits)` is a Unicode surrogate code point (`0xD800..=0xDFFF`)
+inside a `char`-shaped `ScalarLayout` (`Int(32, false)` with `validRange =
+0..=0x10FFFF`). Because `TypeLayout` cannot distinguish `char` from a pattern
+type `u32 is 0..=0x10FFFF`, layout-driven validators fail closed `.unsupported`
+on such surrogates while direct `RigidTy.char` remains exact `.ub`.
+
+Reference (The Rust Reference 1.98.0, "Character type"):
+<https://doc.rust-lang.org/1.98.0/reference/types/char.html#r-type.char.intro>
+<https://doc.rust-lang.org/1.98.0/reference/types/char.html#r-type.char.value>
+
+> "The `char` type represents a single Unicode scalar value (i.e., a code point
+> that is not a surrogate)."
+> "A value of type `char` is represented as a 32-bit unsigned word in the 0x0000
+> to 0xD7FF or 0xE000 to 0x10FFFF range. It is immediate undefined behavior to
+> create a `char` that falls outside this range."
+-/
+@[reducible]
+def charShapedSurrogate (pk : PrimitiveKind) (r : WrappingRange) (bits : Nat) : Bool :=
+  match pk with
+  | .int 32 false =>
+    Bool.and (Nat.beq r.start 0)
+      (Bool.and (Nat.beq r.end_ 1114111)
+        (Bool.and (Nat.ble 55296 bits) (Nat.ble bits 57343)))
+  | _ => false
+
+/--
+Combine two `TypedValidity` outcomes without letting `.unsupported` in an
+earlier field or element mask a definite `.ub` in a later field or element
+(`.ub` absorbs both `.valid` and `.unsupported`).
+-/
+@[reducible]
+def TypedValidity.combine (a : TypedValidity) (b : Unit → TypedValidity) : TypedValidity :=
+  match a with
+  | .ub => .ub
+  | .valid => b ()
+  | .unsupported =>
+    match b () with
+    | .ub => .ub
+    | _ => .unsupported
+
+/--
+Validate `bytes` as a non-null `ptrBytes`-wide thin pointer (used for `&T`,
+`fn()`, and `dyn Trait` vtables):
+- Any `.uninit` byte or wrong byte length => `.ub`.
+- Fragmented or mixed provenance across the bytes => `.unsupported` (partial
+  pointers strip provenance and may be null).
+- Provenance-free `0` or unbacked `allocId = 0, offset = 0` => `.ub`.
+-/
+def validateNonNullPtrBytes
+    (mem : Memory)
+    (ptrBytes : Nat)
+    (bytes : List AbstractByte) :
+    TypedValidity :=
+  match Nat.beq (length bytes) ptrBytes with
+  | false => .ub
+  | true =>
+    match hasUninitByte bytes with
+    | true => .ub
+    | false =>
+      match allBytesSameProv bytes with
+      | .none => .unsupported
+      | .some .none =>
+        match decodeScalarBytes bytes false with
+        | .some (sv, _) =>
+          match Nat.beq sv.bits 0 with
+          | true => .ub
+          | false => .valid
+        | .none => .ub
+      | .some (.some (a, _)) =>
+        match decodeScalarBytes bytes false with
+        | .some (sv, _) =>
+          match
+            Bool.and (Nat.beq a 0)
+              (Bool.not (isBackedPtr mem { allocId := 0, offsetBytes := sv.bits }))
+          with
+          | true =>
+            match Nat.beq sv.bits 0 with
+            | true => .ub
+            | false => .valid
+          | false => .valid
+        | .none => .ub
+
+/--
+Validate `bytes` against a compiler `ScalarLayout` `sl` on `layouts` (enforcing
+little-endianness, target pointer width, initialization, non-pointer provenance
+rejection, fragmented-provenance guard on niche/non-null pointers, `validRange`,
+`validRangeCoversAllNonNull`, and `charShapedSurrogate`).
+-/
+def validateScalarLayoutBytes
+    (mem : Memory)
+    (layouts : LayoutTable)
+    (sl : ScalarLayout)
+    (bytes : List AbstractByte) :
+    TypedValidity :=
+  match layouts.isLittleEndian with
+  | false => .unsupported
+  | true =>
+    match scalarLayoutTargetByteWidth layouts sl with
+    | .none => .unsupported
+    | .some sz =>
+      match Nat.beq (length bytes) sz with
+      | false => .unsupported
+      | true =>
+        match sl with
+        | .union _ => .valid
+        | .initialized pk validRange =>
+          match hasUninitByte bytes with
+          | true => .ub
+          | false =>
+            match pk with
+            | .pointer _ =>
+              match allBytesSameProv bytes with
+              | .none =>
+                match validRangeExcludesAny sz validRange with
+                | true => .unsupported
+                | false => .valid
+              | .some .none =>
+                match decodeScalarBytes bytes false with
+                | .some (sv, _) =>
+                  match wrappingRangeContains validRange sv.bits with
+                  | true => .valid
+                  | false => .ub
+                | .none => .ub
+              | .some (.some (a, _)) =>
+                match decodeScalarBytes bytes false with
+                | .some (sv, _) =>
+                  match
+                    Bool.and (Nat.beq a 0)
+                      (Bool.not (isBackedPtr mem { allocId := 0, offsetBytes := sv.bits }))
+                  with
+                  | true =>
+                    match wrappingRangeContains validRange sv.bits with
+                    | true => .valid
+                    | false => .ub
+                  | false =>
+                    match validRangeCoversAllNonNull sz validRange with
+                    | true => .valid
+                    | false => .unsupported
+                | .none => .ub
+            | .int _ _ | .float _ =>
+              match bytesHaveRealProvenance mem bytes with
+              | true => .unsupported
+              | false =>
+                match decodeScalarBytes bytes false with
+                | .some (sv, _) =>
+                  match wrappingRangeContains validRange sv.bits with
+                  | false => .ub
+                  | true =>
+                    match charShapedSurrogate pk validRange sv.bits with
+                    | true => .unsupported
+                    | false => .valid
+                | .none => .ub
+
+/--
+Validate wide-pointer metadata bytes (`metaBytes`) for a known DST tail
+(`[T]`, `str`, or `dyn Trait`):
+- `dyn Trait` (both `&dyn Trait` and `*const dyn Trait`): vtable pointer must be
+  initialized and non-null (`validateNonNullPtrBytes`).
+- `[T]` / `str`: must be initialized and provenance-free; for references (`isRef
+  = true`), `len * elemSize ≤ isize::MAX` (with `hasHeaderPrefix = true` failing
+  closed `.unsupported` when not already oversized).
+-/
+def validateWideMetaBytes
+    (mem : Memory)
+    (localDecls : List LocalDecl)
+    (layouts : LayoutTable)
+    (isRef : Bool)
+    (hasHeaderPrefix : Bool)
+    (tailTy : RigidTy)
+    (metaBytes : List AbstractByte) :
+    TypedValidity :=
+  match layouts.isLittleEndian with
+  | false => .unsupported
+  | true =>
+    let ptrBytes := layoutPointerBytes layouts
+    match Nat.beq (length metaBytes) ptrBytes with
+    | false => .ub
+    | true =>
+      match tailTy with
+      | .dynamic _ => validateNonNullPtrBytes mem ptrBytes metaBytes
+      | .str =>
+        match hasUninitByte metaBytes with
+        | true => .ub
+        | false =>
+          match bytesHaveRealProvenance mem metaBytes with
+          | true => .unsupported
+          | false =>
+            match isRef with
+            | false => .valid
+            | true =>
+              match decodeScalarBytes metaBytes false with
+              | .none => .ub
+              | .some (lenSc, _) =>
+                let isizeMax := Nat.sub (signedHalfModulus ptrBytes) 1
+                match Nat.ble lenSc.bits isizeMax with
+                | false => .ub
+                | true =>
+                  match hasHeaderPrefix with
+                  | true => .unsupported
+                  | false => .valid
+      | .slice elemTy =>
+        match hasUninitByte metaBytes with
+        | true => .ub
+        | false =>
+          match bytesHaveRealProvenance mem metaBytes with
+          | true => .unsupported
+          | false =>
+            match isRef with
+            | false => .valid
+            | true =>
+              match decodeScalarBytes metaBytes false with
+              | .none => .ub
+              | .some (lenSc, _) =>
+                match exactRigidTyByteSize? localDecls layouts elemTy with
+                | .none => .unsupported
+                | .some elemSz =>
+                  let isizeMax := Nat.sub (signedHalfModulus ptrBytes) 1
+                  match Nat.ble (Nat.mul lenSc.bits elemSz) isizeMax with
+                  | false => .ub
+                  | true =>
+                    match hasHeaderPrefix with
+                    | true => .unsupported
+                    | false => .valid
+      | _ => .unsupported
+
+/--
+Decode a single scalar or pointer `Value` from `bytes` according to target-aware
+`ScalarLayout` `sl` (allowing `Value.uninit` when all bytes are `.uninit` in a
+`.union` scalar layout or when `allowUninit = true`). Rejects fragmented/mixed
+provenance when `sl` excludes any bit pattern and enforces `validRange` /
+`validRangeCoversAllNonNull`.
+-/
+def decodeScalarLayoutBytesTarget
+    (mem : Memory)
+    (layouts : LayoutTable)
+    (sl : ScalarLayout)
+    (allowUninit : Bool)
+    (bytes : List AbstractByte)
+    (enforceValidRange : Bool := true) :
+    Option Value :=
+  match layouts.isLittleEndian with
+  | false => .none
+  | true =>
+    match scalarLayoutTargetByteWidth layouts sl with
+    | .none => .none
+    | .some expectedSz =>
+      match Nat.beq (length bytes) expectedSz with
+      | false => .none
+      | true =>
+        match allBytesUninit bytes with
+        | true =>
+          match sl, allowUninit with
+          | .union _, _ => .some .uninit
+          | _, true => .some .uninit
+          | _, false => .none
+        | false =>
+          match hasUninitByte bytes with
+          | true => .none
+          | false =>
+            match sl with
+            | .union pk =>
+              match allBytesSameProv bytes, decodeScalarBytes bytes false with
+              | .some (.some (a, t)), .some (sv, _) =>
+                match Nat.beq a t, pk with
+                | true, .pointer _ =>
+                  .some (.ptr { allocId := a, offsetBytes := sv.bits } expectedSz)
+                | _, _ => .none
+              | .some .none, .some (sv, _) =>
+                .some (.scalar sv)
+              | _, _ => .none
+            | .initialized pk validRange =>
+              match pk with
+              | .pointer _ =>
+                match allBytesSameProv bytes, decodeScalarBytes bytes false with
+                | .some (.some (a, t)), .some (sv, _) =>
+                  match Nat.beq a t with
+                  | false => .none
+                  | true =>
+                    match
+                      Bool.and (Nat.beq a 0) (Bool.not (isBackedPtr mem { allocId := 0, offsetBytes := sv.bits }))
+                    with
+                    | true =>
+                      match Bool.or (Bool.not enforceValidRange) (wrappingRangeContains validRange sv.bits) with
+                      | true => .some (.scalar sv)
+                      | false => .none
+                    | false =>
+                      match validRangeCoversAllNonNull expectedSz validRange with
+                      | true => .some (.ptr { allocId := a, offsetBytes := sv.bits } expectedSz)
+                      | false => .none
+                | .some .none, .some (sv, _) =>
+                  match Bool.or (Bool.not enforceValidRange) (wrappingRangeContains validRange sv.bits) with
+                  | true => .some (.scalar sv)
+                  | false => .none
+                | _, _ => .none
+              | _ =>
+                match bytesHaveRealProvenance mem bytes with
+                | true => .none
+                | false =>
+                  match decodeScalarBytes bytes false with
+                  | .some (sv, _) =>
+                    match enforceValidRange with
+                    | false => .some (.scalar sv)
+                    | true =>
+                      match wrappingRangeContains validRange sv.bits with
+                      | false => .none
+                      | true =>
+                        match charShapedSurrogate pk validRange sv.bits with
+                        | true => .none
+                        | false => .some (.scalar sv)
+                  | .none => .none
+
+/--
+Decode `FieldsShape.arbitrary` fields strictly by `fieldLayouts` at `offsets`.
+-/
+def decodeFieldsAtLayoutIdxs
+    (decodeAt : LayoutIdx → List AbstractByte → Option Value)
+    (layouts : LayoutTable)
+    (bytes : List AbstractByte) :
+    List Size → List Nat → Option (List Value)
+  | .nil, .nil => .some .nil
+  | off :: restOffs, fIdx :: restIdxs =>
+    match LayoutTable.lookup layouts fIdx with
+    | .none => .none
+    | .some fl =>
+      match sliceAbstractBytes bytes off.bytes fl.size.bytes with
+      | .none => .none
+      | .some slice =>
+        match decodeAt fIdx slice, decodeFieldsAtLayoutIdxs decodeAt layouts bytes restOffs restIdxs with
+        | .some fv, .some fvs => .some (fv :: fvs)
+        | _, _ => .none
+  | _, _ => .none
+
+/--
+Decode `count` array chunks at `stride` starting from `curOff`.
+-/
+def decodeArrayElemsAtLayoutIdx
+    (decodeElem : List AbstractByte → Option Value)
+    (bytes : List AbstractByte)
+    (elemSize stride curOff : Nat) :
+    Nat → Option (List Value)
+  | .zero => .some .nil
+  | .succ rem =>
+    match sliceAbstractBytes bytes curOff elemSize with
+    | .none => .none
+    | .some slice =>
+      match
+        decodeElem slice,
+        decodeArrayElemsAtLayoutIdx decodeElem bytes elemSize stride (Nat.add curOff stride) rem
+      with
+      | .some ev, .some evs => .some (ev :: evs)
+      | _, _ => .none
+
+/--
+Decode every field of a union from offset `0` using `fieldLayouts`, demoting any
+field whose bytes cannot decode as a valid value to `.uninit` (or `.unit` for
+ZST fields).
+-/
+def decodeUnionFieldsAtLayoutIdxs
+    (decodeAt : LayoutIdx → List AbstractByte → Option Value)
+    (layouts : LayoutTable)
+    (bytes : List AbstractByte) :
+    List Nat → List Value
+  | .nil => .nil
+  | fIdx :: rest =>
+    let fv : Value :=
+      match LayoutTable.lookup layouts fIdx with
+      | .none => .uninit
+      | .some fl =>
+        match Nat.beq fl.size.bytes 0 with
+        | true => .unit
+        | false =>
+          match sliceAbstractBytes bytes 0 fl.size.bytes with
+          | .some slice =>
+            match decodeAt fIdx slice with
+            | .some v => v
+            | .none => .uninit
+          | .none => .uninit
+    fv :: decodeUnionFieldsAtLayoutIdxs decodeAt layouts bytes rest
+
+/--
+Exact layout-directed decoder (`decodeValueAtLayoutIdx`), mirroring
+`encodeValueAtLayoutIdx`:
+- Fails closed (`.none`) on big-endian `LayoutTable`s.
+- Decodes ADTs/structs/tuples/arrays strictly from `TypeLayout.fields`,
+  `fieldLayouts`, and `backendRepr` (in memory order for `.scalarPair`).
+- When `allowPartialUninit = true`, wholly-`.uninit` sub-values decode to
+  `Value.uninit` so stack byte buffers (`[u8; N]` / `AlignedBytes16`) and
+  partially initialized aggregates round-trip padding resets losslessly.
+-/
+def decodeValueAtLayoutIdx
+    (mem : Memory)
+    (layouts : LayoutTable)
+    (allowPartialUninit : Bool) :
+    Nat → LayoutIdx → List AbstractByte → (enforceValidRange : Bool := true) → Option Value
+  | .zero, _, _, _ => .none
+  | .succ fuel', lIdx, bytes, enforceValidRange =>
+    match layouts.isLittleEndian with
+    | false => .none
+    | true =>
+      match LayoutTable.lookup layouts lIdx with
+      | .none => .none
+      | .some l =>
+        match
+          Bool.and (TypeLayout.isWellFormed l)
+            (Bool.and (Bool.not l.isUninhabited) (Nat.beq (length bytes) l.size.bytes))
+        with
+        | false => .none
+        | true =>
+          match l.variants with
+          | .empty => .none
+          | .multiple _ _ _ => .none
+          | .single varIdx =>
+            match l.fields with
+            | .primitive =>
+              match Nat.beq l.size.bytes 0 with
+              | true => .some .unit
+              | false =>
+                match l.backendRepr with
+                | .scalar s0 =>
+                  decodeScalarLayoutBytesTarget mem layouts s0 allowPartialUninit bytes enforceValidRange
+                | _ =>
+                  match allBytesUninit bytes, allowPartialUninit with
+                  | true, true => .some .uninit
+                  | _, _ =>
+                    match bytesHaveRealProvenance mem bytes with
+                    | true => .none
+                    | false =>
+                      match decodeScalarBytes bytes false with
+                      | .some (sv, _) => .some (.scalar sv)
+                      | .none => .none
+            | .arbitrary .nil _ => .some (.aggregate varIdx .nil)
+            | .arbitrary offsets memIdx =>
+              match Bool.and allowPartialUninit (allBytesUninit bytes) with
+              | true => .some .uninit
+              | false =>
+                match Nat.beq (length l.fieldLayouts) (length offsets) with
+                | true =>
+                  match
+                    decodeFieldsAtLayoutIdxs
+                      (fun fIdx bs =>
+                        decodeValueAtLayoutIdx mem layouts allowPartialUninit fuel' fIdx bs enforceValidRange)
+                      layouts
+                      bytes
+                      offsets
+                      l.fieldLayouts
+                  with
+                  | .some vals => .some (.aggregate varIdx vals)
+                  | .none => .none
+                | false =>
+                  match offsets, l.backendRepr with
+                  | off0 :: .nil, .scalar s0 =>
+                    match scalarLayoutTargetByteWidth layouts s0 with
+                    | .some sz0 =>
+                      match sliceAbstractBytes bytes off0.bytes sz0 with
+                      | .some sl0 =>
+                        match decodeScalarLayoutBytesTarget mem layouts s0 allowPartialUninit sl0 enforceValidRange with
+                        | .some v0 => .some (.aggregate varIdx (v0 :: .nil))
+                        | .none => .none
+                      | .none => .none
+                    | .none => .none
+                  | off0 :: off1 :: .nil, .scalarPair s0 s1 =>
+                    match
+                      scalarPairOffsetsValid layouts (off0 :: off1 :: .nil) memIdx s0 s1 l.size.bytes
+                    with
+                    | .some (firstOff, sz0, secondOff, sz1, swapped) =>
+                      match
+                        sliceAbstractBytes bytes firstOff sz0,
+                        sliceAbstractBytes bytes secondOff sz1
+                      with
+                      | .some sl0, .some sl1 =>
+                        match
+                          decodeScalarLayoutBytesTarget mem layouts s0 allowPartialUninit sl0 enforceValidRange,
+                          decodeScalarLayoutBytesTarget mem layouts s1 allowPartialUninit sl1 enforceValidRange
+                        with
+                        | .some vFirst, .some vSecond =>
+                          match swapped with
+                          | false => .some (.aggregate varIdx (vFirst :: vSecond :: .nil))
+                          | true => .some (.aggregate varIdx (vSecond :: vFirst :: .nil))
+                        | _, _ => .none
+                      | _, _ => .none
+                    | .none => .none
+                  | _, _ => .none
+            | .array stride count =>
+              match Nat.beq count 0 with
+              | true => .some (.aggregate varIdx .nil)
+              | false =>
+                match Nat.beq l.size.bytes (Nat.mul stride.bytes count) with
+                | false => .none
+                | true =>
+                  match l.fieldLayouts with
+                  | elemLIdx :: _ =>
+                    match LayoutTable.lookup layouts elemLIdx with
+                    | .some elemFl =>
+                      match Nat.ble elemFl.size.bytes stride.bytes with
+                      | false => .none
+                      | true =>
+                        match
+                          decodeArrayElemsAtLayoutIdx
+                            (fun bs =>
+                              decodeValueAtLayoutIdx mem layouts allowPartialUninit fuel' elemLIdx bs enforceValidRange)
+                            bytes
+                            elemFl.size.bytes
+                            stride.bytes
+                            0
+                            count
+                        with
+                        | .some vals => .some (.aggregate varIdx vals)
+                        | .none => .none
+                    | .none => .none
+                  | .nil => .none
+            | .union count =>
+              match allBytesUninit bytes with
+              | true => .some .uninit
+              | false =>
+                let rawOverlayFallback : Unit → Option Value := fun _ =>
+                  match Bool.and (Nat.beq varIdx 0) (Nat.blt 0 count) with
+                  | false => .none
+                  | true =>
+                    match forceValueListOpt (encodeRawAbstractByteVals bytes) with
+                    | .some rawVals =>
+                      .some
+                        (.aggregate 0
+                          (appendValueList
+                            (replicateValue count .unit)
+                            (.aggregate 0 rawVals :: .nil)))
+                    | .none => .none
+                match l.fieldLayouts with
+                | fHead :: fTail =>
+                  match Nat.beq (length (fHead :: fTail)) count with
+                  | true =>
+                    let vals :=
+                      decodeUnionFieldsAtLayoutIdxs
+                        (fun fIdx bs =>
+                          decodeValueAtLayoutIdx mem layouts true fuel' fIdx bs true)
+                        layouts
+                        bytes
+                        (fHead :: fTail)
+                    match
+                      encodeValueAtLayoutIdx mem layouts (.succ fuel') lIdx (.aggregate varIdx vals)
+                    with
+                    | .some reBs =>
+                      match abstractBytesEq reBs bytes with
+                      | true => .some (.aggregate varIdx vals)
+                      | false => rawOverlayFallback ()
+                    | .none => rawOverlayFallback ()
+                  | false => rawOverlayFallback ()
+                | .nil =>
+                  match l.backendRepr with
+                  | .scalar s0 =>
+                    match decodeScalarLayoutBytesTarget mem layouts s0 true bytes true with
+                    | .some v => .some v
+                    | .none => rawOverlayFallback ()
+                  | _ => rawOverlayFallback ()
+
+/--
+Decode tuple fields at `offsets` pairing each element's `RigidTy` with its
+optional `TypeLayout` index from `fieldLayouts` so type-level invariants (`&!`,
+`&[T]`/`&str` lengths, `dyn` vtables, `char`) are preserved when committing into
+stack tuple locals.
+-/
+def decodeTupleFieldsAtOffsetsWith
+    (decodeField : RigidTy → Option LayoutIdx → List AbstractByte → Option Value)
+    (localDecls : List LocalDecl)
+    (layouts : LayoutTable)
+    (bytes : List AbstractByte) :
+    List Size → List RigidTy → List Nat → Option (List Value)
+  | .nil, .nil, _ => .some .nil
+  | off :: restOffs, k :: restKs, fIdxs =>
+    let (fIdxOpt, restIdxs) : Option LayoutIdx × List Nat :=
+      match fIdxs with
+      | fIdx :: tail => (.some fIdx, tail)
+      | .nil => (.none, .nil)
+    let fTy : Ty :=
+      match fIdxOpt with
+      | .some fIdx => { kind := k, layoutIdx := fIdx }
+      | .none => { kind := k, layoutIdx := unresolvedLayoutIdx layouts }
+    match exactTyByteSize? localDecls layouts fTy with
+    | .none => .none
+    | .some fSz =>
+      match sliceAbstractBytes bytes off.bytes fSz with
+      | .none => .none
+      | .some slice =>
+        match
+          decodeField k fIdxOpt slice,
+          decodeTupleFieldsAtOffsetsWith
+            decodeField localDecls layouts bytes restOffs restKs restIdxs
+        with
+        | .some fv, .some fvs => .some (fv :: fvs)
+        | _, _ => .none
+  | _, _, _ => .none
+
+/--
+Decode array chunks using `decodeElem`, returning `.none` if any chunk fails.
+-/
+def decodePartialUninitArrayChunks
+    (decodeElem : List AbstractByte → Option Value)
+    (elemSz : Nat) :
+    Nat → List AbstractByte → Option (List Value)
+  | .zero, .nil => .some .nil
+  | .succ rem, bs =>
+    let chunk := takeAbstractBytes elemSz bs
+    let rest := dropAbstractBytes elemSz bs
+    match Nat.beq (length chunk) elemSz with
+    | false => .none
+    | true =>
+      match decodeElem chunk, decodePartialUninitArrayChunks decodeElem elemSz rem rest with
+      | .some ev, .some evs => .some (ev :: evs)
+      | _, _ => .none
+  | _, _ => .none
+
+/--
+Decode a single thin pointer byte slice of width `ptrBytes` (for raw ptr, ref,
+or fnPtr).
+-/
+def decodeThinPtrBytes
+    (mem : Memory)
+    (ptrBytes : Nat)
+    (requireNonNull : Bool)
+    (allowUninit : Bool)
+    (bytes : List AbstractByte) :
+    Option Value :=
+  match Nat.beq (length bytes) ptrBytes with
+  | false => .none
+  | true =>
+    match allBytesUninit bytes with
+    | true =>
+      match allowUninit with
+      | true => .some .uninit
+      | false => .none
+    | false =>
+      match allBytesSameProv bytes, decodeScalarBytes bytes false with
+      | .some (.some (a, t)), .some (sv, _) =>
+        match Nat.beq a t with
+        | false => .none
+        | true =>
+          match
+            Bool.and requireNonNull
+              (Bool.and (Nat.beq a 0)
+                (Bool.and (Nat.beq sv.bits 0)
+                  (Bool.not (isBackedPtr mem { allocId := 0, offsetBytes := 0 }))))
+          with
+          | true => .none
+          | false => .some (.ptr { allocId := a, offsetBytes := sv.bits } ptrBytes)
+      | .some .none, .some (sv, _) =>
+        match requireNonNull with
+        | true => .none
+        | false => .some (.scalar sv)
+      | _, _ => .none
+
+/--
+Decode a `List AbstractByte` into a `Value` for committing into a stack
+`LocalSlot`, allowing `Value.uninit` in byte arrays (`[u8; N]`), unions, and
+wholly-uninit aggregate fields (so padding resets on stack byte buffers round-trip
+cleanly), preserving lossless `PtrByteFrag` raw-byte carriers across `[u8; N]`
+and partially-assembled or incoherent pointer slots (`UCG#558`), deferring
+bit-invalid `bool`/`char` checks to typed reads (`Kani#5205`, while
+`validateTypedBytes` enforces typed validity for `typed_swap_nonoverlapping`),
+and rejecting provenance-in-integer writes (guarded downstream by
+`abstractBytesRefine`).
+
+Reference (`core::ptr::copy` documentation, Rust 1.98.0):
+<https://doc.rust-lang.org/1.98.0/core/ptr/fn.copy.html>
+
+> "The copy is \"untyped\" in the sense that data may be uninitialized or
+> otherwise violate the requirements of `T`. The initialization state is
+> preserved exactly."
+-/
+def decodePartialUninitValue
+    (mem : Memory)
+    (localDecls : List LocalDecl)
+    (layouts : LayoutTable)
+    (allowUninitLeaf : Bool) :
+    Nat → Option Ty → List AbstractByte → Option Value
+  | .zero, _, _ => .none
+  | .succ fuel', tyOpt, bytes =>
+    match layouts.isLittleEndian with
+    | false => .none
+    | true =>
+      match tyOpt with
+      | .none =>
+        match bytes with
+        | .nil => .some .unit
+        | _ :: _ =>
+          match bytesHaveRealProvenance mem bytes with
+          | true =>
+            let ptrBytes := layoutPointerBytes layouts
+            match Nat.beq (length bytes) ptrBytes with
+            | true => decodeThinPtrBytes mem ptrBytes false allowUninitLeaf bytes
+            | false => .none
+          | false =>
+            match hasUninitByte bytes with
+            | true => .none
+            | false =>
+              match decodeScalarBytes bytes false with
+              | .some (sv, _) => .some (.scalar sv)
+              | .none => .none
+      | .some ty =>
+        let ptrBytes := layoutPointerBytes layouts
+        let rawPtrCarrierFallback (expWidth : Nat) : Option Value :=
+          match
+            Bool.and (Bool.not allowUninitLeaf)
+              (Bool.and (Nat.blt 2 expWidth) (Nat.beq (length bytes) expWidth))
+          with
+          | true => .some (.aggregate 0 (encodeRawAbstractByteVals bytes))
+          | false => .none
+        match ty.kind with
+        | .bool =>
+          match bytes with
+          | .uninit :: .nil =>
+            match allowUninitLeaf with | true => .some .uninit | false => .none
+          | .init b .none :: .nil => .some (.scalar ⟨b.toBitVec.toNat, 1⟩)
+          | _ => .none
+        | .char =>
+          match Nat.beq (length bytes) 4 with
+          | false => .none
+          | true =>
+            match allBytesUninit bytes, allowUninitLeaf with
+            | true, true => .some .uninit
+            | _, _ =>
+              match bytesHaveRealProvenance mem bytes with
+              | true => .none
+              | false =>
+                match decodeScalarBytes bytes false with
+                | .some (sv, _) => .some (.scalar sv)
+                | .none => .none
+        | .int _ | .uint _ =>
+          match intTyTargetBytes layouts ty.kind with
+          | .none => .none
+          | .some sz =>
+            match Nat.beq (length bytes) sz with
+            | false => .none
+            | true =>
+              match allBytesUninit bytes, allowUninitLeaf with
+              | true, true => .some .uninit
+              | _, _ =>
+                match bytesHaveRealProvenance mem bytes with
+                | true => .none
+                | false =>
+                  match decodeScalarBytes bytes false with
+                  | .some (sv, _) => .some (.scalar sv)
+                  | .none => .none
+        | .float w =>
+          let sz := floatTyByteWidth w
+          match Nat.beq (length bytes) sz with
+          | false => .none
+          | true =>
+            match allBytesUninit bytes, allowUninitLeaf with
+            | true, true => .some .uninit
+            | _, _ =>
+              match bytesHaveRealProvenance mem bytes with
+              | true => .none
+              | false =>
+                match decodeScalarBytes bytes false with
+                | .some (sv, _) => .some (.scalar sv)
+                | .none => .none
+        | .tuple .nil | .fnDef _ _ =>
+          match bytes with
+          | .nil => .some .unit
+          | _ :: _ => .none
+        | .never => .none
+        | .fnPtr _ _ _ _ =>
+          match decodeThinPtrBytes mem ptrBytes true allowUninitLeaf bytes with
+          | .some v => .some v
+          | .none => rawPtrCarrierFallback ptrBytes
+        | .ref _ pt =>
+          match knownWidePointeeTailAux? 8 pt with
+          | .some tailTy =>
+            let hasHeader := match pt with | .tuple _ => true | _ => false
+            match Nat.beq (length bytes) (Nat.mul 2 ptrBytes) with
+            | false => .none
+            | true =>
+              match allBytesUninit bytes, allowUninitLeaf with
+              | true, true => .some .uninit
+              | _, _ =>
+                let dBs := takeAbstractBytes ptrBytes bytes
+                let mBs := dropAbstractBytes ptrBytes bytes
+                match validateWideMetaBytes mem localDecls layouts true hasHeader tailTy mBs with
+                | .valid =>
+                  match
+                    decodeThinPtrBytes mem ptrBytes true false dBs,
+                    match tailTy with
+                    | .dynamic _ => decodeThinPtrBytes mem ptrBytes true false mBs
+                    | _ =>
+                      match bytesHaveRealProvenance mem mBs with
+                      | true => .none
+                      | false =>
+                        match decodeScalarBytes mBs false with
+                        | .some (msv, _) => .some (.scalar msv)
+                        | .none => .none
+                  with
+                  | .some dv, .some mv => .some (.aggregate 0 (dv :: mv :: .nil))
+                  | _, _ => rawPtrCarrierFallback (Nat.mul 2 ptrBytes)
+                | _ => rawPtrCarrierFallback (Nat.mul 2 ptrBytes)
+          | .none =>
+            match ptrPointeeMayBeUnsizedAux 8 pt with
+            | false =>
+              match referenceToUninhabited localDecls layouts pt with
+              | true => .none
+              | false =>
+                match decodeThinPtrBytes mem ptrBytes true allowUninitLeaf bytes with
+                | .some v => .some v
+                | .none => rawPtrCarrierFallback ptrBytes
+            | true =>
+              match declPtrToPointeeByteSize? localDecls layouts pt with
+              | .some sz =>
+                match Nat.beq sz ptrBytes with
+                | true =>
+                  match referenceToUninhabited localDecls layouts pt with
+                  | true => .none
+                  | false =>
+                    match decodeThinPtrBytes mem ptrBytes true allowUninitLeaf bytes with
+                    | .some v => .some v
+                    | .none => rawPtrCarrierFallback ptrBytes
+                | false => .none
+              | .none => .none
+        | .rawPtr _ pt =>
+          match knownWidePointeeTailAux? 8 pt with
+          | .some tailTy =>
+            let hasHeader := match pt with | .tuple _ => true | _ => false
+            match Nat.beq (length bytes) (Nat.mul 2 ptrBytes) with
+            | false => .none
+            | true =>
+              match allBytesUninit bytes, allowUninitLeaf with
+              | true, true => .some .uninit
+              | _, _ =>
+                let dBs := takeAbstractBytes ptrBytes bytes
+                let mBs := dropAbstractBytes ptrBytes bytes
+                match validateWideMetaBytes mem localDecls layouts false hasHeader tailTy mBs with
+                | .valid =>
+                  match
+                    decodeThinPtrBytes mem ptrBytes false false dBs,
+                    match tailTy with
+                    | .dynamic _ => decodeThinPtrBytes mem ptrBytes true false mBs
+                    | _ =>
+                      match bytesHaveRealProvenance mem mBs with
+                      | true => .none
+                      | false =>
+                        match decodeScalarBytes mBs false with
+                        | .some (msv, _) => .some (.scalar msv)
+                        | .none => .none
+                  with
+                  | .some dv, .some mv => .some (.aggregate 0 (dv :: mv :: .nil))
+                  | _, _ => rawPtrCarrierFallback (Nat.mul 2 ptrBytes)
+                | _ => rawPtrCarrierFallback (Nat.mul 2 ptrBytes)
+          | .none =>
+            match ptrPointeeMayBeUnsizedAux 8 pt with
+            | false =>
+              match decodeThinPtrBytes mem ptrBytes false allowUninitLeaf bytes with
+              | .some v => .some v
+              | .none => rawPtrCarrierFallback ptrBytes
+            | true =>
+              match declPtrToPointeeByteSize? localDecls layouts pt with
+              | .some sz =>
+                match Nat.beq sz ptrBytes with
+                | true =>
+                  match decodeThinPtrBytes mem ptrBytes false allowUninitLeaf bytes with
+                  | .some v => .some v
+                  | .none => rawPtrCarrierFallback ptrBytes
+                | false => .none
+              | .none => .none
+        | .array (.uint .u8) n =>
+          match Nat.beq (length bytes) n with
+          | false => .none
+          | true =>
+            match
+              decodePartialUninitArrayChunks
+                (fun chunk =>
+                  match chunk with
+                  | .uninit :: .nil => .some .uninit
+                  | .init b .none :: .nil => .some (.scalar ⟨b.toBitVec.toNat, 1⟩)
+                  | .init b (.some frag) :: .nil =>
+                    .some (encodeRawAbstractByteVal (.init b (.some frag)))
+                  | _ => .none)
+                1
+                n
+                bytes
+            with
+            | .some elems => .some (.aggregate 0 elems)
+            | .none => .none
+        | .array elem n =>
+          match Nat.beq n 0 with
+          | true =>
+            match bytes with
+            | .nil => .some (.aggregate 0 .nil)
+            | _ :: _ => .none
+          | false =>
+            let elemTy : Ty :=
+              match resolveConsistentLayout? localDecls layouts ty with
+              | .some (_, { fields := .array _ _, fieldLayouts := elemLIdx :: _, .. }) =>
+                { kind := elem, layoutIdx := elemLIdx }
+              | _ => { kind := elem, layoutIdx := unresolvedLayoutIdx layouts }
+            match exactTyByteSize? localDecls layouts elemTy with
+            | .none => .none
+            | .some elemSz =>
+              match Nat.beq (length bytes) (Nat.mul elemSz n) with
+              | false => .none
+              | true =>
+                match
+                  decodePartialUninitArrayChunks
+                    (fun chunk =>
+                      decodePartialUninitValue
+                        mem localDecls layouts true fuel' (.some elemTy) chunk)
+                    elemSz
+                    n
+                    bytes
+                with
+                | .some elems => .some (.aggregate 0 elems)
+                | .none => .none
+        | .tuple (k :: .nil) =>
+          let innerTy : Ty :=
+            match resolveConsistentLayout? localDecls layouts ty with
+            | .some (_, { fields := .arbitrary _ _, fieldLayouts := fIdx :: .nil, .. }) =>
+              { kind := k, layoutIdx := fIdx }
+            | _ => { kind := k, layoutIdx := unresolvedLayoutIdx layouts }
+          match
+            decodePartialUninitValue mem localDecls layouts allowUninitLeaf fuel' (.some innerTy) bytes
+          with
+          | .some v0 => .some (.aggregate 0 (v0 :: .nil))
+          | .none => .none
+        | .tuple ks =>
+          match resolveConsistentLayout? localDecls layouts ty with
+          | .some (_, l) =>
+            match l.fields, l.variants with
+            | .arbitrary offsets _, .single expectedVar =>
+              match
+                Bool.and (Nat.beq (length offsets) (length ks)) (Nat.beq (length bytes) l.size.bytes)
+              with
+              | false => .none
+              | true =>
+                match Bool.and allowUninitLeaf (allBytesUninit bytes) with
+                | true => .some .uninit
+                | false =>
+                  let fIdxs : List Nat :=
+                    match Nat.beq (length l.fieldLayouts) (length ks) with
+                    | true => l.fieldLayouts
+                    | false => .nil
+                  match
+                    decodeTupleFieldsAtOffsetsWith
+                      (fun fk fIdxOpt slice =>
+                        let fTy : Ty :=
+                          match fIdxOpt with
+                          | .some fIdx => { kind := fk, layoutIdx := fIdx }
+                          | .none => { kind := fk, layoutIdx := unresolvedLayoutIdx layouts }
+                        decodePartialUninitValue mem localDecls layouts true fuel' (.some fTy) slice)
+                      localDecls
+                      layouts
+                      bytes
+                      offsets
+                      ks
+                      fIdxs
+                  with
+                  | .some vals => .some (.aggregate expectedVar vals)
+                  | .none => .none
+            | _, _ => .none
+          | .none => .none
+        | .adt _ _ | .closure _ _ =>
+          match resolveConsistentLayout? localDecls layouts ty with
+          | .some (lIdx, _) => decodeValueAtLayoutIdx mem layouts true (.succ fuel') lIdx bytes false
+          | .none => .none
+        | _ => .none
+
+/--
+Convert a `List AbstractByte` into `List (Option UInt8)` for a global
+`CapturedAllocation`.
+-/
+def abstractBytesToGlobalOptBytes : List AbstractByte → List (Option UInt8)
+  | .nil => .nil
+  | .uninit :: rest => .none :: abstractBytesToGlobalOptBytes rest
+  | .init b _ :: rest => .some b :: abstractBytesToGlobalOptBytes rest
+
+/--
+Build global relocation records `(byteOffset, ProvenancePtr)` from `bytes` using
+pointer word size `ptrBytes`. Downstream `commitRootAbstractBytes` re-reads
+`globalAllocSliceToAbstractBytes` and enforces `abstractBytesEq`, so any partial
+pointer or 32-bit relocation width mismatch fails closed `.unsupported`.
+-/
+def buildGlobalRelocsAux (ptrBytes : Nat) : Nat → Nat → List AbstractByte → List (Nat × ProvenancePtr)
+  | _, _, .nil => .nil
+  | off, .succ skip, _ :: rest => buildGlobalRelocsAux ptrBytes (Nat.add off 1) skip rest
+  | off, .zero, b :: rest =>
+    match b with
+    | .init _ (.some frag) =>
+      let window := takeAbstractBytes ptrBytes (b :: rest)
+      match Nat.beq (length window) ptrBytes, abstractBytesCoherentPtrProv? window with
+      | true, .some wFrag =>
+        match Bool.and (Nat.beq frag.allocId wFrag.allocId) (Nat.beq wFrag.ptrBytes ptrBytes), ptrBytes with
+        | true, .succ ptrBytes' =>
+          (off, { allocId := wFrag.allocId, offsetBytes := wFrag.origOffset }) ::
+            buildGlobalRelocsAux ptrBytes (Nat.add off 1) ptrBytes' rest
+        | _, _ => buildGlobalRelocsAux ptrBytes (Nat.add off 1) 0 rest
+      | _, _ => buildGlobalRelocsAux ptrBytes (Nat.add off 1) 0 rest
+    | _ => buildGlobalRelocsAux ptrBytes (Nat.add off 1) 0 rest
+
+/--
+Replace the `CapturedAllocation` with `allocId` in `globals`.
+-/
+def updateGlobalAllocById
+    (allocId : AllocId)
+    (updated : CapturedAllocation) :
+    List CapturedAllocation → Option (List CapturedAllocation)
+  | .nil => .none
+  | g :: rest =>
+    match Nat.beq g.allocId allocId with
+    | true => .some (updated :: rest)
+    | false =>
+      match updateGlobalAllocById allocId updated rest with
+      | .some rest' => .some (g :: rest')
+      | .none => .none
+
+/--
+Commit a full root allocation byte image `newRootBytes` back into `ep` with
+mandatory round-trip verification:
+- On **global allocations**: requires `gAlloc.mutability == .mut` (else `.ub`),
+  updates bytes & relocations, re-reads `globalAllocSliceToAbstractBytes`, and
+  enforces exact `abstractBytesEq` (failing closed `.unsupported` on partial
+  pointers or relocation width bleed).
+- On **stack locals**: if all bytes are `.uninit`, commits `LocalSlot.uninit`;
+  otherwise decodes via `decodePartialUninitValue`, re-encodes via
+  `encodeRawValueBytes`, and enforces `abstractBytesRefine reencoded newRootBytes`
+  (failing closed `.unsupported` if any byte or provenance would be altered or
+  uninit padding would be promoted back to initialized).
+-/
+def commitRootAbstractBytes
+    (mem : Memory)
+    (locals : List LocalSlot)
+    (ep : ResolvedMemEndpoint)
+    (newRootBytes : List AbstractByte) :
+    MemOpRes (List LocalSlot × Memory) :=
+  match Nat.beq (length newRootBytes) ep.allocSize with
+  | false => .unsupported
+  | true =>
+    match ep.globalAlloc? with
+    | .some gAlloc =>
+      match gAlloc.mutability with
+      | .not => .ub
+      | .mut =>
+        let ptrBytes := layoutPointerBytes ep.targetLayouts
+        let updatedAlloc : CapturedAllocation := {
+          gAlloc with
+          bytes := abstractBytesToGlobalOptBytes newRootBytes
+          relocations := buildGlobalRelocsAux ptrBytes 0 0 newRootBytes
+        }
+        match globalAllocSliceToAbstractBytes updatedAlloc 0 ep.allocSize ptrBytes with
+        | .none => .unsupported
+        | .some rereadBytes =>
+          match abstractBytesEq rereadBytes newRootBytes with
+          | false => .unsupported
+          | true =>
+            match updateGlobalAllocById gAlloc.allocId updatedAlloc mem.globals with
+            | .some globals' => .ok (locals, { mem with globals := globals' })
+            | .none => .ub
+    | .none =>
+      match ep.allocKey with
+      | .global _ => .unsupported
+      | .stack frameDepth targetLocal =>
+        match allBytesUninit newRootBytes with
+        | true =>
+          match
+            writeFrameLocalSlot locals mem.callStack mem.callerLocals frameDepth targetLocal .uninit
+          with
+          | .some (locals', callStack', callerLocals') =>
+            .ok (locals', { mem with callStack := callStack', callerLocals := callerLocals' })
+          | .none => .ub
+        | false =>
+          match
+            decodePartialUninitValue
+              mem ep.targetDecls ep.targetLayouts false defaultCodecFuel ep.rootTy? newRootBytes
+          with
+          | .none => .unsupported
+          | .some decodedVal =>
+            match
+              encodeRawValueBytes
+                mem ep.targetDecls ep.targetLayouts defaultCodecFuel ep.rootTy? decodedVal
+            with
+            | .none => .unsupported
+            | .some reencoded =>
+              match abstractBytesRefine reencoded newRootBytes with
+              | false => .unsupported
+              | true =>
+                match
+                  writeFrameLocalSlot
+                    locals mem.callStack mem.callerLocals frameDepth targetLocal (.init decodedVal)
+                with
+                | .some (locals', callStack', callerLocals') =>
+                  .ok (locals', { mem with callStack := callStack', callerLocals := callerLocals' })
+                | .none => .ub
+
+/--
+Overlapping `memmove` byte-copy core (`core::intrinsics::copy`) for a positive
+`byteCount > 0`:
+- **Phase A (read-snapshot)**: resolves `srcPtr` to a live endpoint, checks
+  bounds and tag window (`endpointAccessCheck`), snapshots `byteCount` raw
+  `AbstractByte`s preserving provenance and `.uninit`, and applies exact-range
+  Tree Borrows read transitions yielding `borrows₁`.
+- **Phase B (write on post-read `borrows₁`)**: resolves `dstPtr` against
+  `borrows₁` (catching sibling `.unique` -> `.frozen` read-then-write UB),
+  checks bounds, tag window, and global mutability, applies exact-range Tree
+  Borrows write transitions yielding `borrows₂`, patches the snapshot into `dst`,
+  and commits via `commitRootAbstractBytes`.
+
+Reference (`core::ptr::copy` documentation, `library/core/src/ptr/mod.rs` at
+commit `14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/ptr/mod.rs#L554-L589>
+
+> "/// Copies `count * size_of::<T>()` bytes from `src` to `dst`. The source
+> /// and destination may overlap.
+> ...
+> /// Copying takes place as if the bytes were copied from `src`
+> /// to a temporary array and then copied from the array to `dst`.
+> ///
+> /// The copy is \"untyped\" in the sense that data may be uninitialized or otherwise violate the
+> /// requirements of `T`. The initialization state is preserved exactly.
+> ...
+> /// * `dst` must be [valid] for writes of `count * size_of::<T>()` bytes or that number must be 0,
+> ///   and `dst` must remain valid even when `src` is read for `count * size_of::<T>()` bytes. (This
+> ///   means if the memory ranges overlap, the `dst` pointer must not be invalidated by `src` reads.)"
+-/
+def evalCopyMemory
+    (s : MachineState)
+    (locals : List LocalSlot)
+    (bodyLocalDecls : List LocalDecl)
+    (bodyLayouts : LayoutTable)
+    (srcPtr dstPtr : ProvenancePtr)
+    (byteCount : Nat) :
+    MemOpRes (List LocalSlot × Memory) :=
+  match resolveLiveMemEndpoint s locals bodyLocalDecls bodyLayouts srcPtr with
+  | .ub => .ub
+  | .unsupported => .unsupported
+  | .ok srcEp =>
+    match Nat.ble (Nat.add srcEp.effOff byteCount) srcEp.allocSize with
+    | false => .ub
+    | true =>
+      match resolveLiveMemEndpoint s locals bodyLocalDecls bodyLayouts dstPtr with
+      | .ub => .ub
+      | .unsupported => .unsupported
+      | .ok dstEp0 =>
+        match Nat.ble (Nat.add dstEp0.effOff byteCount) dstEp0.allocSize with
+        | false => .ub
+        | true =>
+          let dstWritable : Bool :=
+            match dstEp0.globalAlloc? with
+            | .some g => match g.mutability with | .mut => true | .not => false
+            | .none => true
+          match dstWritable with
+          | false => .ub
+          | true =>
+            match endpointAccessCheck srcEp byteCount with
+            | .ub => .ub
+            | .unsupported => .unsupported
+            | .ok () =>
+              let borrows₁Opt : Option (List BorrowEntry) :=
+                match srcEp.borrow? with
+                | .none => .some s.memory.borrows
+                | .some (srcTag, srcEntry) =>
+                  borrowsAfterReadAccess
+                    s.memory.borrows
+                    s.memory.activeProtectors
+                    srcEp.targetDecls
+                    srcEp.targetLayouts
+                    srcTag
+                    srcEntry
+                    srcEp.effOff
+                    byteCount
+              match borrows₁Opt with
+              | .none => .ub
+              | .some borrows₁ =>
+                let s₁ : MachineState := { s with memory := { s.memory with borrows := borrows₁ } }
+                match resolveLiveMemEndpoint s₁ locals bodyLocalDecls bodyLayouts dstPtr with
+                | .ub => .ub
+                | .unsupported => .unsupported
+                | .ok dstEp =>
+                  match endpointAccessCheck dstEp byteCount with
+                  | .ub => .ub
+                  | .unsupported => .unsupported
+                  | .ok () =>
+                    let borrows₂Opt : Option (List BorrowEntry) :=
+                      match dstEp.borrow? with
+                      | .none => .some borrows₁
+                      | .some (dstTag, dstEntry) =>
+                        borrowsAfterWriteAccess
+                          borrows₁
+                          s.memory.activeProtectors
+                          dstEp.targetDecls
+                          dstEp.targetLayouts
+                          dstTag
+                          dstEntry
+                          dstEp.effOff
+                          byteCount
+                    match borrows₂Opt with
+                    | .none => .ub
+                    | .some borrows₂ =>
+                      let mem₂ : Memory := { s.memory with borrows := borrows₂ }
+                      match readRootAbstractBytes s.memory srcEp with
+                      | .none => .unsupported
+                      | .some srcRootBytes =>
+                        match sliceAbstractBytes srcRootBytes srcEp.effOff byteCount with
+                        | .none => .ub
+                        | .some snapshot =>
+                          match readRootAbstractBytes mem₂ dstEp with
+                          | .none => .unsupported
+                          | .some dstRootBytes =>
+                            match writeAbstractBytesAt dstRootBytes dstEp.effOff snapshot with
+                            | .none => .ub
+                            | .some patchedRootBytes =>
+                              commitRootAbstractBytes mem₂ locals dstEp patchedRootBytes
+
+/-! ### 3-Way Layout- and Target-Width-Aware Typed Byte & Value Validation -/
+
+/--
+Validate all fields of a tuple at `offsets`, pairing each element's `RigidTy`
+with its optional `TypeLayout` index from `fieldLayouts` so type-level validity
+invariants (`&!`, `&[T]`/`&str` lengths, `dyn` vtables, `char`) are enforced.
+-/
+def validateTupleFieldsBytesWith
+    (validateField : RigidTy → Option LayoutIdx → List AbstractByte → TypedValidity)
+    (localDecls : List LocalDecl)
+    (layouts : LayoutTable)
+    (bytes : List AbstractByte) :
+    List Size → List RigidTy → List Nat → TypedValidity
+  | .nil, .nil, _ => .valid
+  | off :: restOffs, k :: restKs, fIdxs =>
+    let (fIdxOpt, restIdxs) : Option LayoutIdx × List Nat :=
+      match fIdxs with
+      | fIdx :: tail => (.some fIdx, tail)
+      | .nil => (.none, .nil)
+    let fTy : Ty :=
+      match fIdxOpt with
+      | .some fIdx => { kind := k, layoutIdx := fIdx }
+      | .none => { kind := k, layoutIdx := unresolvedLayoutIdx layouts }
+    let headRes : TypedValidity :=
+      match exactTyByteSize? localDecls layouts fTy with
+      | .none => .unsupported
+      | .some fSz =>
+        match sliceAbstractBytes bytes off.bytes fSz with
+        | .none => .unsupported
+        | .some slice => validateField k fIdxOpt slice
+    TypedValidity.combine headRes fun _ =>
+      validateTupleFieldsBytesWith
+        validateField localDecls layouts bytes restOffs restKs restIdxs
+  | _, _, _ => .unsupported
+
+/--
+Validate all fields of a layout's `.arbitrary` shape at `offsets` using
+`fieldLayouts` (combining with `TypedValidity.combine` so an unresolved or
+unsupported earlier field never masks a definite `.ub` in a later field).
+-/
+def validateLayoutFieldsWith
+    (validateAt : LayoutIdx → List AbstractByte → TypedValidity)
+    (layouts : LayoutTable)
+    (bytes : List AbstractByte) :
+    List Size → List Nat → TypedValidity
+  | .nil, .nil => .valid
+  | off :: restOffs, fIdx :: restIdxs =>
+    let headRes : TypedValidity :=
+      match LayoutTable.lookup layouts fIdx with
+      | .none => .unsupported
+      | .some fl =>
+        match sliceAbstractBytes bytes off.bytes fl.size.bytes with
+        | .none => .unsupported
+        | .some slice => validateAt fIdx slice
+    TypedValidity.combine headRes fun _ =>
+      validateLayoutFieldsWith validateAt layouts bytes restOffs restIdxs
+  | _, _ => .unsupported
+
+/--
+Validate `count` array chunks at stride `stride` starting at `curOff`.
+-/
+def validateArrayChunksWith
+    (validateElem : List AbstractByte → TypedValidity)
+    (bytes : List AbstractByte)
+    (elemSize stride curOff : Nat) :
+    Nat → TypedValidity
+  | .zero => .valid
+  | .succ rem =>
+    match sliceAbstractBytes bytes curOff elemSize with
+    | .none => .unsupported
+    | .some slice =>
+      TypedValidity.combine (validateElem slice) fun _ =>
+        validateArrayChunksWith validateElem bytes elemSize stride (Nat.add curOff stride) rem
+
+/--
+Locate the byte offset and width `(tagOffset, tagByteWidth)` of the tag field
+`tagField` of a `VariantsShape.multiple` enum layout `l`, supporting both
+`FieldsShape.arbitrary` outer field offsets and scalar-represented
+`FieldsShape.primitive` layouts (`tagField = 0`, `tagSz = l.size.bytes`).
+Returns `.none` when the layout does not determine the tag location or width.
+
+Reference (`compiler/rustc_abi/src/lib.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_abi/src/lib.rs#L1950-L1954>
+
+> "    /// Enum-likes with more than one variant: each variant comes with
+>     /// a *discriminant* (usually the same as the variant index but the user can
+>     /// assign explicit discriminant values). That discriminant gets encoded
+>     /// as a *tag* on the machine."
+-/
+@[reducible]
+def multiVariantTagOffAndSz?
+    (layouts : LayoutTable)
+    (l : TypeLayout)
+    (tagLayout : ScalarLayout)
+    (tagField : Nat) :
+    Option (Nat × Nat) :=
+  match l.fields, scalarLayoutTargetByteWidth layouts tagLayout with
+  | .arbitrary outerOffsets _, .some tagSz =>
+    match get? outerOffsets tagField with
+    | .none => .none
+    | .some tagOff => .some (tagOff.bytes, tagSz)
+  | .primitive, .some tagSz =>
+    match Bool.and (Nat.beq tagField 0) (Nat.beq tagSz l.size.bytes) with
+    | true =>
+      match l.backendRepr with
+      | .scalar _ => .some (0, tagSz)
+      | _ => .none
+    | false => .none
+  | _, _ => .none
+
+/--
+Locate the tag bytes of a `VariantsShape.multiple` enum (`multiVariantTagOffAndSz?`),
+returning `(tagOffset, tagByteWidth, tagSlice)` from the enum's byte image
+`bytes`, or `.none` when the layout does not determine them.
+
+Reference (`compiler/rustc_abi/src/lib.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_abi/src/lib.rs#L1950-L1954>
+
+> "    /// Enum-likes with more than one variant: each variant comes with
+>     /// a *discriminant* (usually the same as the variant index but the user can
+>     /// assign explicit discriminant values). That discriminant gets encoded
+>     /// as a *tag* on the machine."
+-/
+@[reducible]
+def multiVariantTagSlice?
+    (layouts : LayoutTable)
+    (l : TypeLayout)
+    (tagLayout : ScalarLayout)
+    (tagField : Nat)
+    (bytes : List AbstractByte) :
+    Option (Nat × Nat × List AbstractByte) :=
+  match multiVariantTagOffAndSz? layouts l tagLayout tagField with
+  | .none => .none
+  | .some (tagOff, tagSz) =>
+    match sliceAbstractBytes bytes tagOff tagSz with
+    | .some tagSlice => .some (tagOff, tagSz, tagSlice)
+    | .none => .none
+
+/--
+3-way validity of the byte image `bytes` (already of length `l.size.bytes`) of a
+`VariantsShape.multiple tagLayout tagField variantShapes` enum layout `l`:
+1. `tagLayout` must be `.initialized _ vr` (a `.union` tag fails closed
+   `.unsupported`). The tag bytes must satisfy `tagLayout`
+   (`validateScalarLayoutBytes`): an uninitialized tag byte, provenance in an
+   integer tag, or a tag outside the tag's `WrappingRange` is `.ub` under either
+   tag encoding.
+2. When every variant is fieldless (`allVariantShapesFieldless`), the tag is the
+   discriminant. After verifying `l.variantDiscriminants` is either empty
+   (default `0 .. n - 1`) or has length `length variantShapes`, a tag that names
+   no variant (`resolveEnumVariantIdxByTag`, or a default index `≥ length
+   variantShapes`) is `.ub`, otherwise the value is `.valid` (no other byte is
+   data).
+3. Otherwise the tag encoding (direct or niche) and the payload field types of
+   the active variant are not recorded in `TypeLayout`, so a range-valid tag
+   fails closed `.unsupported` (never accepting unvalidated payload bytes).
+4. An undetermined tag location or width is `.unsupported`.
+
+Reference (The Rust Reference 1.98.0, "Behavior considered undefined"):
+<https://doc.rust-lang.org/1.98.0/reference/behavior-considered-undefined.html#r-undefined.validity.enum>
+
+> "An enum must have a valid discriminant, and all fields of the variant
+> indicated by that discriminant must be valid at their respective type."
+
+Justification: the discriminant of a fieldless enum is the whole value, so a
+valid discriminant is necessary and sufficient for validity (point 2). The tag
+`WrappingRange` captured from `rustc` bounds every valid tag bit pattern under
+both encodings (supplied compiler fact), so an out-of-range tag is never part of
+a valid value (point 1).
+-/
+def validateMultiVariantTagBytes
+    (mem : Memory)
+    (layouts : LayoutTable)
+    (l : TypeLayout)
+    (tagLayout : ScalarLayout)
+    (tagField : Nat)
+    (variantShapes : List FieldsShape)
+    (bytes : List AbstractByte) :
+    TypedValidity :=
+  match tagLayout with
+  | .union _ => .unsupported
+  | .initialized _ _ =>
+    match multiVariantTagSlice? layouts l tagLayout tagField bytes with
+    | .none => .unsupported
+    | .some (_, _, tagSlice) =>
+      match validateScalarLayoutBytes mem layouts tagLayout tagSlice with
+      | .ub => .ub
+      | .unsupported => .unsupported
+      | .valid =>
+        match allVariantShapesFieldless variantShapes with
+        | false => .unsupported
+        | true =>
+          let discrsConsistent : Bool :=
+            match l.variantDiscriminants with
+            | .nil => emptyDiscriminantTableDense tagLayout (length variantShapes)
+            | ds => Nat.beq (length ds) (length variantShapes)
+          match discrsConsistent with
+          | false => .unsupported
+          | true =>
+            match decodeScalarBytes tagSlice false with
+            | .none => .unsupported
+            | .some (tagSc, _) =>
+              match resolveEnumVariantIdxByTag l.variantDiscriminants tagSc.bits with
+              | .none => .ub
+              | .some varIdx =>
+                match Nat.blt varIdx (length variantShapes) with
+                | true => .valid
+                | false => .ub
+
+/--
+Decode the byte image `bytes` of a `VariantsShape.multiple` enum layout `l` whose
+variants are all fieldless (`allVariantShapesFieldless`) to
+`Value.aggregate varIdx .nil`, where `varIdx` is the variant named by the tag
+(`resolveEnumVariantIdxByTag`). Returns `.none` for any other layout, a `.union`
+tag, inconsistent `variantDiscriminants`, an undetermined tag, or a tag naming
+no variant. Callers must validate `bytes` with `validateMultiVariantTagBytes`
+first.
+
+Reference (The Rust Reference 1.98.0, "Behavior considered undefined"):
+<https://doc.rust-lang.org/1.98.0/reference/behavior-considered-undefined.html#r-undefined.validity.enum>
+
+> "An enum must have a valid discriminant, and all fields of the variant
+> indicated by that discriminant must be valid at their respective type."
+-/
+def decodeFieldlessEnumBytes?
+    (layouts : LayoutTable)
+    (l : TypeLayout)
+    (bytes : List AbstractByte) :
+    Option Value :=
+  match l.variants with
+  | .multiple (.initialized pk vr) tagField variantShapes =>
+    let discrsConsistent : Bool :=
+      match l.variantDiscriminants with
+      | .nil => emptyDiscriminantTableDense (.initialized pk vr) (length variantShapes)
+      | ds => Nat.beq (length ds) (length variantShapes)
+    match
+      Bool.and (allVariantShapesFieldless variantShapes) discrsConsistent,
+      multiVariantTagSlice? layouts l (.initialized pk vr) tagField bytes
+    with
+    | true, .some (_, _, tagSlice) =>
+      match decodeScalarBytes tagSlice false with
+      | .none => .none
+      | .some (tagSc, _) =>
+        match resolveEnumVariantIdxByTag l.variantDiscriminants tagSc.bits with
+        | .none => .none
+        | .some varIdx =>
+          match Nat.blt varIdx (length variantShapes) with
+          | true => .some (.aggregate varIdx .nil)
+          | false => .none
+    | _, _ => .none
+  | _ => .none
+
+/--
+Machine tag bit pattern of variant `varIdx` of a fieldless enum whose tag scalar
+is `tagLayout` (`tagSz` bytes wide): `resolveEnumDiscriminantForVariant`
+additionally restricted to bit patterns that fit `tagSz` bytes and lie in the
+tag's `.initialized` `WrappingRange` (a `.union` tag scalar is `.none`).
+
+Reference (The Rust Reference 1.98.0, "Behavior considered undefined"):
+<https://doc.rust-lang.org/1.98.0/reference/behavior-considered-undefined.html#r-undefined.validity.enum>
+
+> "An enum must have a valid discriminant, and all fields of the variant
+> indicated by that discriminant must be valid at their respective type."
+-/
+@[reducible]
+def fieldlessEnumTagBits?
+    (tagLayout : ScalarLayout)
+    (tagSz : Nat)
+    (variantDiscriminants : List Nat)
+    (varIdx : Nat) :
+    Option Nat :=
+  match resolveEnumDiscriminantForVariant tagLayout tagSz variantDiscriminants varIdx with
+  | .none => .none
+  | .some tagBits =>
+    match tagLayout with
+    | .union _ => .none
+    | .initialized _ vr =>
+      match Bool.and (Nat.blt tagBits (scalarModulus tagSz)) (wrappingRangeContains vr tagBits) with
+      | true => .some tagBits
+      | false => .none
+
+/--
+Encode a value of a `VariantsShape.multiple` enum layout `l` whose variants are
+all fieldless into its byte image:
+- `Value.aggregate varIdx .nil` (from `Rvalue.aggregate`): writes
+  `fieldlessEnumTagBits?` in little-endian order at the tag offset;
+- `Value.scalar sc` (from `ConstValue.scalar` enum constants): verifies `sc`
+  matches the tag width, `WrappingRange`, and a valid variant discriminant and
+  writes `sc` at the tag offset;
+with every other byte `.uninit`. Returns `.none` for any other layout or value,
+or an invalid/out-of-range variant or discriminant.
+
+Reference (The Rust Reference 1.98.0, "Behavior considered undefined"):
+<https://doc.rust-lang.org/1.98.0/reference/behavior-considered-undefined.html#r-undefined.validity.enum>
+
+> "An enum must have a valid discriminant, and all fields of the variant
+> indicated by that discriminant must be valid at their respective type."
+-/
+def encodeFieldlessEnumValue?
+    (layouts : LayoutTable)
+    (l : TypeLayout)
+    (v : Value) :
+    Option (List AbstractByte) :=
+  match l.variants with
+  | .multiple (.initialized pk vr) tagField variantShapes =>
+    let tagLayout := ScalarLayout.initialized pk vr
+    let discrsConsistent : Bool :=
+      match l.variantDiscriminants with
+      | .nil => emptyDiscriminantTableDense tagLayout (length variantShapes)
+      | ds => Nat.beq (length ds) (length variantShapes)
+    match
+      Bool.and (allVariantShapesFieldless variantShapes) discrsConsistent,
+      multiVariantTagOffAndSz? layouts l tagLayout tagField
+    with
+    | true, .some (tagOff, tagSz) =>
+      match v with
+      | .aggregate varIdx .nil =>
+        match Nat.blt varIdx (length variantShapes) with
+        | false => .none
+        | true =>
+          match fieldlessEnumTagBits? tagLayout tagSz l.variantDiscriminants varIdx with
+          | .some tagBits =>
+            match encodeScalarBytes ⟨tagBits, tagSz⟩ .none with
+            | .some tagBytes =>
+              writeAbstractBytesAt (replicateUninitBytes l.size.bytes) tagOff tagBytes
+            | .none => .none
+          | .none => .none
+      | .scalar sc =>
+        match
+          Bool.and (Nat.beq sc.sizeBytes tagSz)
+            (Bool.and (Nat.blt sc.bits (scalarModulus tagSz))
+              (wrappingRangeContains vr sc.bits))
+        with
+        | false => .none
+        | true =>
+          match resolveEnumVariantIdxByTag l.variantDiscriminants sc.bits with
+          | .some varIdx =>
+            match Nat.blt varIdx (length variantShapes) with
+            | true =>
+              match encodeScalarBytes sc .none with
+              | .some tagBytes =>
+                writeAbstractBytesAt (replicateUninitBytes l.size.bytes) tagOff tagBytes
+              | .none => .none
+            | false => .none
+          | .none => .none
+      | _ => .none
+    | _, _ => .none
+  | _ => .none
+
+/--
+3-way validity of a `Value` `v` at a `VariantsShape.multiple` enum layout `l`:
+- For `Value.aggregate varIdx fields`: an out-of-range `varIdx ≥ length
+  variantShapes` or a field list whose length disagrees with `variantShapes[varIdx]`
+  is `.ub` for every multi-variant enum (fieldless or payloaded). When all
+  variants are fieldless, an in-range `Value.aggregate varIdx .nil` is `.valid`;
+  otherwise (payloaded enum, whose per-variant field types `TypeLayout` does not
+  record) it fails closed `.unsupported`.
+- For `Value.scalar sc` (from `ConstValue.scalar` enum constants): when all
+  variants are fieldless and `tagLayout = .initialized _ vr`, wrong width,
+  out-of-range bits, or a bit pattern naming no variant is `.ub`, while a valid
+  discriminant (with consistent `variantDiscriminants`) is `.valid`; payloaded
+  enums or undetermined tag layouts fail closed `.unsupported`.
+- `Value.unit` at a fieldless multi-variant enum is `.ub` (multiple variants
+  cannot be zero-sized).
+
+Reference (The Rust Reference 1.98.0, "Behavior considered undefined"):
+<https://doc.rust-lang.org/1.98.0/reference/behavior-considered-undefined.html#r-undefined.validity.enum>
+
+> "An enum must have a valid discriminant, and all fields of the variant
+> indicated by that discriminant must be valid at their respective type."
+-/
+def validateMultiVariantValue
+    (layouts : LayoutTable)
+    (l : TypeLayout)
+    (tagLayout : ScalarLayout)
+    (variantShapes : List FieldsShape)
+    (v : Value) :
+    TypedValidity :=
+  match v with
+  | .aggregate varIdx fields =>
+    match Nat.blt varIdx (length variantShapes) with
+    | false => .ub
+    | true =>
+      match get? variantShapes varIdx with
+      | .some (.arbitrary varOffsets _) =>
+        match Nat.beq (length fields) (length varOffsets) with
+        | false => .ub
+        | true =>
+          match allVariantShapesFieldless variantShapes with
+          | true => .valid
+          | false => .unsupported
+      | _ => .unsupported
+  | .scalar sc =>
+    match allVariantShapesFieldless variantShapes, tagLayout,
+      scalarLayoutTargetByteWidth layouts tagLayout
+    with
+    | true, .initialized _ vr, .some tagSz =>
+      match
+        Bool.and (Nat.beq sc.sizeBytes tagSz)
+          (Bool.and (Nat.blt sc.bits (scalarModulus tagSz))
+            (wrappingRangeContains vr sc.bits))
+      with
+      | false => .ub
+      | true =>
+        let discrsConsistent : Bool :=
+          match l.variantDiscriminants with
+          | .nil => emptyDiscriminantTableDense tagLayout (length variantShapes)
+          | ds => Nat.beq (length ds) (length variantShapes)
+        match discrsConsistent with
+        | false => .unsupported
+        | true =>
+          match resolveEnumVariantIdxByTag l.variantDiscriminants sc.bits with
+          | .none => .ub
+          | .some varIdx =>
+            match Nat.blt varIdx (length variantShapes) with
+            | true => .valid
+            | false => .ub
+    | _, _, _ => .unsupported
+  | .unit =>
+    match allVariantShapesFieldless variantShapes with
+    | true => .ub
+    | false => .unsupported
+  | _ => .unsupported
+
+/--
+3-way layout-directed byte-slice validity checker for `layouts.entries[lIdx]`
+(used for ADTs, closures, and laid-out tuples/arrays in `typed_swap_nonoverlapping`).
+
+Modeling choice: `TypeLayout` carries `fieldLayouts : List LayoutIdx` and
+`ScalarLayout` valid ranges without per-field `RigidTy`s. Direct `&!`, arrays
+`[&!; n]`, and tuples `(..., &!)` reject uninhabited pointees via
+`referenceToUninhabited` in `validateTypedBytes`, while a `&!` stored inside an
+ADT/closure field relies on `rustc`'s captured `TypeLayout` (`isUninhabited` /
+`variants = .empty` on the field or enclosing layout) because `TypeLayout` does
+not record pointee `RigidTy`s for pointer fields.
+-/
+def validateTypedBytesForLayoutIdx
+    (mem : Memory)
+    (layouts : LayoutTable) :
+    Nat → LayoutIdx → List AbstractByte → TypedValidity
+  | .zero, _, _ => .unsupported
+  | .succ fuel', lIdx, bytes =>
+    match layouts.isLittleEndian with
+    | false => .unsupported
+    | true =>
+      match LayoutTable.lookup layouts lIdx with
+      | .none => .unsupported
+      | .some l =>
+        match TypeLayout.isWellFormed l with
+        | false => .unsupported
+        | true =>
+          match l.isUninhabited with
+          | true => .ub
+          | false =>
+            match Nat.beq (length bytes) l.size.bytes with
+            | false => .unsupported
+            | true =>
+              match l.variants with
+              | .empty => .ub
+              | .multiple tagLayout tagField variantShapes =>
+                validateMultiVariantTagBytes mem layouts l tagLayout tagField variantShapes bytes
+              | .single _ =>
+                match l.fields with
+                | .union _ => .valid
+                | .primitive =>
+                  match Nat.beq l.size.bytes 0 with
+                  | true => .valid
+                  | false =>
+                    match l.backendRepr with
+                    | .scalar s0 => validateScalarLayoutBytes mem layouts s0 bytes
+                    | _ => .unsupported
+                | .arbitrary .nil _ => .valid
+                | .arbitrary offsets memIdx =>
+                  match Nat.beq (length l.fieldLayouts) (length offsets) with
+                  | true =>
+                    validateLayoutFieldsWith
+                      (fun fIdx bs => validateTypedBytesForLayoutIdx mem layouts fuel' fIdx bs)
+                      layouts
+                      bytes
+                      offsets
+                      l.fieldLayouts
+                  | false =>
+                    match offsets, l.backendRepr with
+                    | off0 :: .nil, .scalar s0 =>
+                      match scalarLayoutTargetByteWidth layouts s0 with
+                      | .some sz0 =>
+                        match sliceAbstractBytes bytes off0.bytes sz0 with
+                        | .some sl0 => validateScalarLayoutBytes mem layouts s0 sl0
+                        | .none => .unsupported
+                      | .none => .unsupported
+                    | off0 :: off1 :: .nil, .scalarPair s0 s1 =>
+                      match
+                        scalarPairOffsetsValid
+                          layouts (off0 :: off1 :: .nil) memIdx s0 s1 l.size.bytes
+                      with
+                      | .some (firstOff, sz0, secondOff, sz1, _) =>
+                        match
+                          sliceAbstractBytes bytes firstOff sz0,
+                          sliceAbstractBytes bytes secondOff sz1
+                        with
+                        | .some sl0, .some sl1 =>
+                          TypedValidity.combine (validateScalarLayoutBytes mem layouts s0 sl0) fun _ =>
+                            validateScalarLayoutBytes mem layouts s1 sl1
+                        | _, _ => .unsupported
+                      | .none => .unsupported
+                    | _, _ => .unsupported
+                | .array stride count =>
+                  match Nat.beq count 0 with
+                  | true => .valid
+                  | false =>
+                    match Nat.beq l.size.bytes (Nat.mul stride.bytes count) with
+                    | false => .unsupported
+                    | true =>
+                      match l.fieldLayouts with
+                      | .nil => .unsupported
+                      | elemLIdx :: _ =>
+                        match LayoutTable.lookup layouts elemLIdx with
+                        | .none => .unsupported
+                        | .some elemFl =>
+                          match Nat.ble elemFl.size.bytes stride.bytes with
+                          | false => .unsupported
+                          | true =>
+                            validateArrayChunksWith
+                              (fun bs =>
+                                validateTypedBytesForLayoutIdx mem layouts fuel' elemLIdx bs)
+                              bytes
+                              elemFl.size.bytes
+                              stride.bytes
+                              0
+                              count
+
+/--
+3-way byte-slice validity checker for a typed value of `ty : Ty`
+(`typed_swap_nonoverlapping`, `kani#5205`):
+- Enforces `bool` (`0`/`1`), `char` (non-surrogate `≤ 0x10FFFF`), integer/float
+  initialization and non-provenance, non-null `fn()` and `&T`, uninhabited-pointee
+  `&!` rejection, wide-pointer metadata (slice length `≤ isize::MAX` and non-null
+  `dyn` vtables even on raw `*const dyn Trait`), custom-DST pointer sizing, and
+  layout-driven ADT/tuple/array validation (never substituting generic `args` as
+  field types).
+
+Reference (The Rust Reference 1.98.0, "Behavior considered undefined — Invalid values"):
+<https://doc.rust-lang.org/1.98.0/reference/behavior-considered-undefined.html#invalid-values>
+
+> "The Rust compiler assumes that all values produced during program execution are “valid”, and producing an invalid value is hence immediate UB."
+-/
+def validateTypedBytes
+    (mem : Memory)
+    (localDecls : List LocalDecl)
+    (layouts : LayoutTable) :
+    Nat → Ty → List AbstractByte → TypedValidity
+  | .zero, _, _ => .unsupported
+  | .succ fuel', ty, bytes =>
+    match layouts.isLittleEndian with
+    | false => .unsupported
+    | true =>
+      let ptrBytes := layoutPointerBytes layouts
+      match ty.kind with
+      | .never => .ub
+      | .bool =>
+        match Nat.beq (length bytes) 1 with
+        | false => .unsupported
+        | true =>
+          match hasUninitByte bytes with
+          | true => .ub
+          | false =>
+            match bytesHaveRealProvenance mem bytes with
+            | true => .unsupported
+            | false =>
+              match decodeScalarBytes bytes false with
+              | .some (sv, _) =>
+                match Nat.ble sv.bits 1 with
+                | true => .valid
+                | false => .ub
+              | .none => .ub
+      | .char =>
+        match Nat.beq (length bytes) 4 with
+        | false => .unsupported
+        | true =>
+          match hasUninitByte bytes with
+          | true => .ub
+          | false =>
+            match bytesHaveRealProvenance mem bytes with
+            | true => .unsupported
+            | false =>
+              match decodeScalarBytes bytes false with
+              | .some (sv, _) =>
+                match isValidCharCode sv.bits with
+                | true => .valid
+                | false => .ub
+              | .none => .ub
+      | .int _ | .uint _ =>
+        match intTyTargetBytes layouts ty.kind with
+        | .none => .unsupported
+        | .some sz =>
+          match Nat.beq (length bytes) sz with
+          | false => .unsupported
+          | true =>
+            match hasUninitByte bytes with
+            | true => .ub
+            | false =>
+              match bytesHaveRealProvenance mem bytes with
+              | true => .unsupported
+              | false => .valid
+      | .float w =>
+        match Nat.beq (length bytes) (floatTyByteWidth w) with
+        | false => .unsupported
+        | true =>
+          match hasUninitByte bytes with
+          | true => .ub
+          | false =>
+            match bytesHaveRealProvenance mem bytes with
+            | true => .unsupported
+            | false => .valid
+      | .tuple .nil | .fnDef _ _ =>
+        match bytes with
+        | .nil => .valid
+        | _ :: _ => .unsupported
+      | .fnPtr _ _ _ _ => validateNonNullPtrBytes mem ptrBytes bytes
+      | .ref _ pt =>
+        match knownWidePointeeTailAux? 8 pt with
+        | .some tailTy =>
+          let hasHeader :=
+            match pt with
+            | .tuple _ => true
+            | _ => false
+          match Nat.beq (length bytes) (Nat.mul 2 ptrBytes) with
+          | false =>
+            match Nat.beq (length bytes) ptrBytes with
+            | true => .ub
+            | false => .unsupported
+          | true =>
+            let dBs := takeAbstractBytes ptrBytes bytes
+            let mBs := dropAbstractBytes ptrBytes bytes
+            TypedValidity.combine (validateNonNullPtrBytes mem ptrBytes dBs) fun _ =>
+              validateWideMetaBytes mem localDecls layouts true hasHeader tailTy mBs
+        | .none =>
+          match ptrPointeeMayBeUnsizedAux 8 pt with
+          | false =>
+            match referenceToUninhabited localDecls layouts pt with
+            | true => .ub
+            | false => validateNonNullPtrBytes mem ptrBytes bytes
+          | true =>
+            match declPtrToPointeeByteSize? localDecls layouts pt with
+            | .some sz =>
+              match Nat.beq sz ptrBytes with
+              | true =>
+                match referenceToUninhabited localDecls layouts pt with
+                | true => .ub
+                | false => validateNonNullPtrBytes mem ptrBytes bytes
+              | false =>
+                match Nat.beq sz (Nat.mul 2 ptrBytes) with
+                | true =>
+                  match Nat.beq (length bytes) sz with
+                  | false =>
+                    match Nat.beq (length bytes) ptrBytes with
+                    | true => .ub
+                    | false => .unsupported
+                  | true =>
+                    let dBs := takeAbstractBytes ptrBytes bytes
+                    match validateNonNullPtrBytes mem ptrBytes dBs with
+                    | .ub => .ub
+                    | _ => .unsupported
+                | false => .unsupported
+            | .none =>
+              match Nat.beq (length bytes) (Nat.mul 2 ptrBytes) with
+              | true =>
+                let dBs := takeAbstractBytes ptrBytes bytes
+                match validateNonNullPtrBytes mem ptrBytes dBs with
+                | .ub => .ub
+                | _ => .unsupported
+              | false => .unsupported
+      | .rawPtr _ pt =>
+        match knownWidePointeeTailAux? 8 pt with
+        | .some tailTy =>
+          let hasHeader :=
+            match pt with
+            | .tuple _ => true
+            | _ => false
+          match Nat.beq (length bytes) (Nat.mul 2 ptrBytes) with
+          | false =>
+            match Nat.beq (length bytes) ptrBytes with
+            | true => .ub
+            | false => .unsupported
+          | true =>
+            let dBs := takeAbstractBytes ptrBytes bytes
+            let mBs := dropAbstractBytes ptrBytes bytes
+            match hasUninitByte dBs with
+            | true => .ub
+            | false => validateWideMetaBytes mem localDecls layouts false hasHeader tailTy mBs
+        | .none =>
+          match ptrPointeeMayBeUnsizedAux 8 pt with
+          | false =>
+            match Nat.beq (length bytes) ptrBytes with
+            | false => .unsupported
+            | true =>
+              match hasUninitByte bytes with
+              | true => .ub
+              | false => .valid
+          | true =>
+            match declPtrToPointeeByteSize? localDecls layouts pt with
+            | .some sz =>
+              match Nat.beq sz ptrBytes with
+              | true =>
+                match Nat.beq (length bytes) ptrBytes with
+                | false => .unsupported
+                | true =>
+                  match hasUninitByte bytes with
+                  | true => .ub
+                  | false => .valid
+              | false =>
+                match Nat.beq sz (Nat.mul 2 ptrBytes) with
+                | true =>
+                  match Nat.beq (length bytes) sz with
+                  | false =>
+                    match Nat.beq (length bytes) ptrBytes with
+                    | true => .ub
+                    | false => .unsupported
+                  | true =>
+                    let dBs := takeAbstractBytes ptrBytes bytes
+                    match hasUninitByte dBs with
+                    | true => .ub
+                    | false => .unsupported
+                | false => .unsupported
+            | .none => .unsupported
+      | .array elem n =>
+        match Nat.beq n 0 with
+        | true =>
+          match bytes with
+          | .nil => .valid
+          | _ :: _ => .unsupported
+        | false =>
+          let elemTy : Ty :=
+            match resolveConsistentLayout? localDecls layouts ty with
+            | .some (_, { fields := .array _ _, fieldLayouts := elemLIdx :: _, .. }) =>
+              { kind := elem, layoutIdx := elemLIdx }
+            | _ => { kind := elem, layoutIdx := unresolvedLayoutIdx layouts }
+          match exactTyByteSize? localDecls layouts elemTy with
+          | .none => .unsupported
+          | .some elemSz =>
+            match Nat.beq (length bytes) (Nat.mul elemSz n) with
+            | false => .unsupported
+            | true =>
+              validateArrayChunksWith
+                (fun bs => validateTypedBytes mem localDecls layouts fuel' elemTy bs)
+                bytes
+                elemSz
+                elemSz
+                0
+                n
+      | .tuple (k :: .nil) =>
+        let innerTy : Ty :=
+          match resolveConsistentLayout? localDecls layouts ty with
+          | .some (_, { fields := .arbitrary _ _, fieldLayouts := fIdx :: .nil, .. }) =>
+            { kind := k, layoutIdx := fIdx }
+          | _ => { kind := k, layoutIdx := unresolvedLayoutIdx layouts }
+        validateTypedBytes mem localDecls layouts fuel' innerTy bytes
+      | .tuple ks =>
+        match resolveConsistentLayout? localDecls layouts ty with
+        | .some (_, l) =>
+          match l.fields, l.variants with
+          | .arbitrary offsets _, .single _ =>
+            match Nat.beq (length offsets) (length ks), Nat.beq (length bytes) l.size.bytes with
+            | true, true =>
+              let fIdxs : List Nat :=
+                match Nat.beq (length l.fieldLayouts) (length ks) with
+                | true => l.fieldLayouts
+                | false => .nil
+              validateTupleFieldsBytesWith
+                (fun fk fIdxOpt slice =>
+                  let fTy : Ty :=
+                    match fIdxOpt with
+                    | .some fIdx => { kind := fk, layoutIdx := fIdx }
+                    | .none => { kind := fk, layoutIdx := unresolvedLayoutIdx layouts }
+                  validateTypedBytes mem localDecls layouts fuel' fTy slice)
+                localDecls
+                layouts
+                bytes
+                offsets
+                ks
+                fIdxs
+            | _, _ => .unsupported
+          | _, _ => .unsupported
+        | .none => .unsupported
+      | .adt _ _ | .closure _ _ =>
+        match resolveConsistentLayout? localDecls layouts ty with
+        | .some (lIdx, _) => validateTypedBytesForLayoutIdx mem layouts (.succ fuel') lIdx bytes
+        | .none => .unsupported
+      | _ => .unsupported
+
+/--
+Fold `TypedValidity` over a list of `LayoutIdx`s to check whether every field
+layout permits a wholly uninitialized value.
+-/
+def allFieldLayoutsPermitUninit
+    (check : LayoutIdx → TypedValidity) :
+    List Nat → TypedValidity
+  | .nil => .valid
+  | fIdx :: rest =>
+    TypedValidity.combine (check fIdx) fun _ => allFieldLayoutsPermitUninit check rest
+
+/--
+Test whether `layouts.entries[lIdx]` permits a wholly uninitialized value
+(`Value.uninit`): `.valid` for inhabited ZSTs, inhabited unions, and arrays /
+single-variant structs whose fields all permit uninit; `.ub` for uninhabited
+types, non-ZST primitives, and multi-variant enums; `.unsupported` when layout
+information is missing.
+
+Reference (The Rust Reference 1.98.0, "Behavior considered undefined — Invalid values"):
+<https://doc.rust-lang.org/1.98.0/reference/behavior-considered-undefined.html#invalid-values>
+
+> "Note: Uninitialized memory is also implicitly invalid for any type that has a restricted set of valid values. In other words, the only cases in which reading uninitialized memory is permitted are inside `union`s and in “padding” (the gaps between the fields of a type)."
+-/
+def layoutPermitsUninit (layouts : LayoutTable) : Nat → LayoutIdx → TypedValidity
+  | .zero, _ => .unsupported
+  | .succ fuel', lIdx =>
+    match LayoutTable.lookup layouts lIdx with
+    | .none => .unsupported
+    | .some l =>
+      match TypeLayout.isWellFormed l with
+      | false => .unsupported
+      | true =>
+        match l.isUninhabited with
+        | true => .ub
+        | false =>
+          match l.variants with
+          | .empty => .ub
+          | .multiple _ _ _ => .ub
+          | .single _ =>
+            match l.fields with
+            | .union _ => .valid
+            | .primitive =>
+              match Nat.beq l.size.bytes 0 with
+              | true => .valid
+              | false => .ub
+            | .arbitrary .nil _ => .valid
+            | .arbitrary offsets _ =>
+              match Nat.beq (length l.fieldLayouts) (length offsets) with
+              | true =>
+                allFieldLayoutsPermitUninit (layoutPermitsUninit layouts fuel') l.fieldLayouts
+              | false =>
+                match Nat.beq l.size.bytes 0 with
+                | true => .valid
+                | false => .unsupported
+            | .array _ count =>
+              match Nat.beq count 0 with
+              | true => .valid
+              | false =>
+                match l.fieldLayouts with
+                | elemLIdx :: _ => layoutPermitsUninit layouts fuel' elemLIdx
+                | .nil => .unsupported
+
+/--
+Fold `TypedValidity` over tuple element `RigidTy`s paired with optional
+`fieldLayouts` for `tyPermitsUninit`.
+-/
+def allTupleFieldsPermitUninit
+    (check : RigidTy → Option LayoutIdx → TypedValidity) :
+    List RigidTy → List Nat → TypedValidity
+  | .nil, _ => .valid
+  | k :: restKs, fIdx :: restIdxs =>
+    TypedValidity.combine (check k (.some fIdx)) fun _ =>
+      allTupleFieldsPermitUninit check restKs restIdxs
+  | k :: restKs, .nil =>
+    TypedValidity.combine (check k .none) fun _ =>
+      allTupleFieldsPermitUninit check restKs .nil
+
+/--
+Test whether `ty : Ty` permits a wholly uninitialized value (`Value.uninit`) for
+`black_box`.
+-/
+def tyPermitsUninit
+    (localDecls : List LocalDecl)
+    (layouts : LayoutTable) :
+    Nat → Ty → TypedValidity
+  | .zero, _ => .unsupported
+  | .succ fuel', ty =>
+    match ty.kind with
+    | .never => .ub
+    | .bool | .char | .int _ | .uint _ | .float _ => .ub
+    | .ref _ _ | .rawPtr _ _ | .fnPtr _ _ _ _ => .ub
+    | .tuple .nil | .fnDef _ _ => .valid
+    | .array elem n =>
+      match Nat.beq n 0 with
+      | true => .valid
+      | false =>
+        let elemTy : Ty :=
+          match resolveConsistentLayout? localDecls layouts ty with
+          | .some (_, { fields := .array _ _, fieldLayouts := elemLIdx :: _, .. }) =>
+            { kind := elem, layoutIdx := elemLIdx }
+          | _ => { kind := elem, layoutIdx := unresolvedLayoutIdx layouts }
+        tyPermitsUninit localDecls layouts fuel' elemTy
+    | .tuple ks =>
+      let fIdxs : List Nat :=
+        match resolveConsistentLayout? localDecls layouts ty with
+        | .some (_, l) =>
+          match Nat.beq (length l.fieldLayouts) (length ks) with
+          | true => l.fieldLayouts
+          | false => .nil
+        | .none => .nil
+      allTupleFieldsPermitUninit
+        (fun k fIdxOpt =>
+          let fTy : Ty :=
+            match fIdxOpt with
+            | .some fIdx => { kind := k, layoutIdx := fIdx }
+            | .none => { kind := k, layoutIdx := unresolvedLayoutIdx layouts }
+          tyPermitsUninit localDecls layouts fuel' fTy)
+        ks
+        fIdxs
+    | .adt _ _ | .closure _ _ =>
+      match resolveConsistentLayout? localDecls layouts ty with
+      | .some (lIdx, _) => layoutPermitsUninit layouts (.succ fuel') lIdx
+      | .none => .unsupported
+    | _ => .unsupported
+
+/--
+Validate a runtime `Value` against a `ScalarLayout` `sl` for `black_box`.
+-/
+def validateScalarLayoutValue
+    (mem : Memory)
+    (layouts : LayoutTable)
+    (sl : ScalarLayout)
+    (v : Value) :
+    TypedValidity :=
+  match scalarLayoutTargetByteWidth layouts sl with
+  | .none => .unsupported
+  | .some expectedSz =>
+    let modW := scalarModulus expectedSz
+    match sl with
+    | .union _ =>
+      match v with
+      | .uninit => .valid
+      | .scalar sc =>
+        match Bool.and (Nat.beq sc.sizeBytes expectedSz) (Nat.blt sc.bits modW) with
+        | true => .valid
+        | false => .ub
+      | .ptr _ sz =>
+        match Nat.beq sz expectedSz with
+        | true => .valid
+        | false => .ub
+      | .aggregate _ _ => .unsupported
+      | .unit => .ub
+    | .initialized pk validRange =>
+      match v with
+      | .uninit => .ub
+      | .unit => .ub
+      | .aggregate _ _ => .unsupported
+      | .scalar sc =>
+        match Bool.and (Nat.beq sc.sizeBytes expectedSz) (Nat.blt sc.bits modW) with
+        | false => .ub
+        | true =>
+          match wrappingRangeContains validRange sc.bits with
+          | false => .ub
+          | true =>
+            match charShapedSurrogate pk validRange sc.bits with
+            | true => .unsupported
+            | false => .valid
+      | .ptr p sz =>
+        match Nat.beq sz expectedSz with
+        | false => .ub
+        | true =>
+          match pk with
+          | .pointer _ =>
+            match
+              Bool.and (Nat.beq p.allocId 0) (Bool.not (isBackedPtr mem p))
+            with
+            | true =>
+              match Bool.and (Nat.blt p.offsetBytes modW) (wrappingRangeContains validRange p.offsetBytes) with
+              | true => .valid
+              | false => .ub
+            | false =>
+              match validRangeCoversAllNonNull expectedSz validRange with
+              | true => .valid
+              | false => .unsupported
+          | .int _ _ | .float _ =>
+            match Bool.and (Nat.beq p.allocId 0) (Bool.not (isBackedPtr mem p)) with
+            | false => .unsupported
+            | true =>
+              match Bool.and (Nat.blt p.offsetBytes modW) (wrappingRangeContains validRange p.offsetBytes) with
+              | false => .ub
+              | true =>
+                match charShapedSurrogate pk validRange p.offsetBytes with
+                | true => .unsupported
+                | false => .valid
+
+/--
+Validate wide-pointer metadata `metaVal : Value` for `black_box`.
+-/
+def validateWideMetaValue
+    (mem : Memory)
+    (localDecls : List LocalDecl)
+    (layouts : LayoutTable)
+    (isRef : Bool)
+    (hasHeaderPrefix : Bool)
+    (tailTy : RigidTy)
+    (metaVal : Value) :
+    TypedValidity :=
+  let ptrBytes := layoutPointerBytes layouts
+  match tailTy with
+  | .dynamic _ =>
+    match isNullThinPtr mem ptrBytes metaVal with
+    | .none => .ub
+    | .some true => .ub
+    | .some false => .valid
+  | .str =>
+    match decodeUsizeArg? mem ptrBytes metaVal with
+    | .ub => .ub
+    | .unsupported => .unsupported
+    | .ok lenBits =>
+      match isRef with
+      | false => .valid
+      | true =>
+        let isizeMax := Nat.sub (signedHalfModulus ptrBytes) 1
+        match Nat.ble lenBits isizeMax with
+        | false => .ub
+        | true =>
+          match hasHeaderPrefix with
+          | true => .unsupported
+          | false => .valid
+  | .slice elemTy =>
+    match decodeUsizeArg? mem ptrBytes metaVal with
+    | .ub => .ub
+    | .unsupported => .unsupported
+    | .ok lenBits =>
+      match isRef with
+      | false => .valid
+      | true =>
+        match exactRigidTyByteSize? localDecls layouts elemTy with
+        | .none => .unsupported
+        | .some elemSz =>
+          let isizeMax := Nat.sub (signedHalfModulus ptrBytes) 1
+          match Nat.ble (Nat.mul lenBits elemSz) isizeMax with
+          | false => .ub
+          | true =>
+            match hasHeaderPrefix with
+            | true => .unsupported
+            | false => .valid
+  | _ => .unsupported
+
+/--
+Validate field values against `fieldLayouts`.
+-/
+def validateLayoutFieldsValuesWith
+    (validateAt : LayoutIdx → Value → TypedValidity) :
+    List Nat → List Value → TypedValidity
+  | .nil, .nil => .valid
+  | fIdx :: restIdxs, fv :: restVals =>
+    TypedValidity.combine (validateAt fIdx fv) fun _ =>
+      validateLayoutFieldsValuesWith validateAt restIdxs restVals
+  | _, _ => .ub
+
+/--
+Validate all elements in a value list with `validateElem`.
+-/
+def validateValueListWith
+    (validateElem : Value → TypedValidity) :
+    List Value → TypedValidity
+  | .nil => .valid
+  | v :: rest =>
+    TypedValidity.combine (validateElem v) fun _ => validateValueListWith validateElem rest
+
+/--
+Validate tuple field values paired with their `RigidTy`s (and optional
+`fieldLayouts`).
+-/
+def validateTupleValuesWith
+    (validateField : RigidTy → Option LayoutIdx → Value → TypedValidity) :
+    List RigidTy → List Nat → List Value → TypedValidity
+  | .nil, _, .nil => .valid
+  | k :: restKs, fIdx :: restIdxs, fv :: restVals =>
+    TypedValidity.combine (validateField k (.some fIdx) fv) fun _ =>
+      validateTupleValuesWith validateField restKs restIdxs restVals
+  | k :: restKs, .nil, fv :: restVals =>
+    TypedValidity.combine (validateField k .none fv) fun _ =>
+      validateTupleValuesWith validateField restKs .nil restVals
+  | _, _, _ => .ub
+
+/--
+3-way layout-directed runtime `Value` validator for `layouts.entries[lIdx]`
+(used by `black_box` on ADTs, closures, and laid-out fields).
+
+Modeling choice: `TypeLayout` carries `fieldLayouts : List LayoutIdx` and
+`ScalarLayout` valid ranges without per-field `RigidTy`s. Direct `&!`, arrays
+`[&!; n]`, and tuples `(..., &!)` reject uninhabited pointees via
+`referenceToUninhabited` in `validateBlackBoxValue`, while a `&!` stored inside
+an ADT/closure field relies on `rustc`'s captured `TypeLayout` (`isUninhabited`
+/ `variants = .empty` on the field or enclosing layout) because `TypeLayout`
+does not record pointee `RigidTy`s for pointer fields.
+-/
+def validateValueAtLayoutIdx
+    (mem : Memory)
+    (layouts : LayoutTable) :
+    Nat → LayoutIdx → Value → TypedValidity
+  | .zero, _, _ => .unsupported
+  | .succ fuel', lIdx, v =>
+    match LayoutTable.lookup layouts lIdx with
+    | .none => .unsupported
+    | .some l =>
+      match TypeLayout.isWellFormed l with
+      | false => .unsupported
+      | true =>
+        match l.isUninhabited with
+        | true => .ub
+        | false =>
+          match v with
+          | .uninit => layoutPermitsUninit layouts (.succ fuel') lIdx
+          | _ =>
+            match l.variants with
+            | .empty => .ub
+            | .multiple tagLayout _ variantShapes =>
+              validateMultiVariantValue layouts l tagLayout variantShapes v
+            | .single expectedVar =>
+              match l.fields with
+              | .union _ => .valid
+              | .primitive =>
+                match Nat.beq l.size.bytes 0 with
+                | true =>
+                  match v with
+                  | .unit => .valid
+                  | .aggregate varIdx .nil =>
+                    match Nat.beq varIdx expectedVar with | true => .valid | false => .ub
+                  | _ => .ub
+                | false =>
+                  match l.backendRepr with
+                  | .scalar s0 => validateScalarLayoutValue mem layouts s0 v
+                  | _ => .unsupported
+              | .arbitrary .nil _ =>
+                match v with
+                | .unit => .valid
+                | .aggregate varIdx .nil =>
+                  match Nat.beq varIdx expectedVar with | true => .valid | false => .ub
+                | _ => .ub
+              | .arbitrary offsets memIdx =>
+                match v with
+                | .aggregate varIdx fVals =>
+                  match
+                    Bool.and
+                      (Nat.beq varIdx expectedVar)
+                      (Nat.beq (length fVals) (length offsets))
+                  with
+                  | false => .ub
+                  | true =>
+                    match Nat.beq (length l.fieldLayouts) (length offsets) with
+                    | true =>
+                      validateLayoutFieldsValuesWith
+                        (fun fIdx fv => validateValueAtLayoutIdx mem layouts fuel' fIdx fv)
+                        l.fieldLayouts
+                        fVals
+                    | false =>
+                      match offsets, fVals, l.backendRepr with
+                      | _ :: .nil, v0 :: .nil, .scalar s0 =>
+                        validateScalarLayoutValue mem layouts s0 v0
+                      | off0 :: off1 :: .nil, v0 :: v1 :: .nil, .scalarPair s0 s1 =>
+                        match
+                          scalarPairOffsetsValid
+                            layouts (off0 :: off1 :: .nil) memIdx s0 s1 l.size.bytes
+                        with
+                        | .some (_, _, _, _, swapped) =>
+                          let (vFirst, vSecond) :=
+                            match swapped with
+                            | false => (v0, v1)
+                            | true => (v1, v0)
+                          TypedValidity.combine (validateScalarLayoutValue mem layouts s0 vFirst) fun _ =>
+                            validateScalarLayoutValue mem layouts s1 vSecond
+                        | .none => .unsupported
+                      | _, _, _ => .unsupported
+                | _ => .ub
+              | .array _ count =>
+                match Nat.beq count 0 with
+                | true =>
+                  match v with
+                  | .unit => .valid
+                  | .aggregate varIdx .nil =>
+                    match Nat.beq varIdx expectedVar with | true => .valid | false => .ub
+                  | _ => .ub
+                | false =>
+                  match v with
+                  | .aggregate varIdx elems =>
+                    match
+                      Bool.and (Nat.beq varIdx expectedVar) (Nat.beq (length elems) count)
+                    with
+                    | false => .ub
+                    | true =>
+                      match l.fieldLayouts with
+                      | elemLIdx :: _ =>
+                        validateValueListWith
+                          (fun ev => validateValueAtLayoutIdx mem layouts fuel' elemLIdx ev)
+                          elems
+                      | .nil => .unsupported
+                  | _ => .ub
+
+/--
+3-way layout- and target-width-aware runtime `Value` validator for
+`core::intrinsics::black_box<T>(dummy: T) -> T`:
+- Allows `Value.uninit` iff `tyPermitsUninit` returns `.valid` (ZSTs, inhabited
+  unions, and aggregates thereof, such as `[MaybeUninit<u8>; N]` and
+  `(u32, MaybeUninit<u32>)`).
+- Rejects invalid `bool`, invalid/surrogate `char`, wrong-width scalars (using
+  `layoutPointerBytes` for `usize`/`isize`), null `&T`/wide `&[T]`/`&str`/
+  `&dyn`/`fn()`, uninhabited-pointee `&!` (while accepting `&&!`), null `dyn`
+  vtables on both `&dyn` and `*const dyn`, and oversized slice reference lengths.
+- Fails closed `.unsupported` on unknown/unsized `T`, provenance in non-pointer
+  scalars, `charShapedSurrogate` in layout scalars, unvalidated multi-variant
+  enums, and unconfirmed custom-DST pointer widths.
+
+Reference (`library/core/src/hint.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/hint.rs#L315-L321>
+
+> "/// An identity function that *__hints__* to the compiler to be maximally pessimistic about what
+> /// `black_box` could do.
+> ///
+> /// Unlike [`std::convert::identity`], a Rust compiler is encouraged to assume that `black_box` can
+> /// use `dummy` in any possible valid way that Rust code is allowed to without introducing undefined
+> /// behavior in the calling code."
+-/
+def validateBlackBoxValue
+    (mem : Memory)
+    (localDecls : List LocalDecl)
+    (layouts : LayoutTable) :
+    Nat → Ty → Value → TypedValidity
+  | .zero, _, _ => .unsupported
+  | .succ fuel', ty, v =>
+    let ptrBytes := layoutPointerBytes layouts
+    match v with
+    | .uninit => tyPermitsUninit localDecls layouts (.succ fuel') ty
+    | _ =>
+      match ty.kind with
+      | .never => .ub
+      | .bool =>
+        match v with
+        | .scalar sc =>
+          match Bool.and (Nat.beq sc.sizeBytes 1) (Nat.ble sc.bits 1) with
+          | true => .valid
+          | false => .ub
+        | .ptr p sz =>
+          match Nat.beq sz 1 with
+          | false => .ub
+          | true =>
+            match Bool.and (Nat.beq p.allocId 0) (Bool.not (isBackedPtr mem p)) with
+            | false => .unsupported
+            | true =>
+              match Nat.ble p.offsetBytes 1 with
+              | true => .valid
+              | false => .ub
+        | _ => .ub
+      | .char =>
+        match v with
+        | .scalar sc =>
+          match Bool.and (Nat.beq sc.sizeBytes 4) (isValidCharCode sc.bits) with
+          | true => .valid
+          | false => .ub
+        | .ptr p sz =>
+          match Nat.beq sz 4 with
+          | false => .ub
+          | true =>
+            match Bool.and (Nat.beq p.allocId 0) (Bool.not (isBackedPtr mem p)) with
+            | false => .unsupported
+            | true =>
+              match isValidCharCode p.offsetBytes with
+              | true => .valid
+              | false => .ub
+        | _ => .ub
+      | .int _ | .uint _ =>
+        match intTyTargetBytes layouts ty.kind with
+        | .none => .unsupported
+        | .some sz =>
+          let modSz := scalarModulus sz
+          match v with
+          | .scalar sc =>
+            match Bool.and (Nat.beq sc.sizeBytes sz) (Nat.blt sc.bits modSz) with
+            | true => .valid
+            | false => .ub
+          | .ptr p pSz =>
+            match Nat.beq pSz sz with
+            | false => .ub
+            | true =>
+              match Bool.and (Nat.beq p.allocId 0) (Bool.not (isBackedPtr mem p)) with
+              | true =>
+                match Nat.blt p.offsetBytes modSz with | true => .valid | false => .ub
+              | false => .unsupported
+          | _ => .ub
+      | .float w =>
+        let sz := floatTyByteWidth w
+        let modSz := scalarModulus sz
+        match v with
+        | .scalar sc =>
+          match Bool.and (Nat.beq sc.sizeBytes sz) (Nat.blt sc.bits modSz) with
+          | true => .valid
+          | false => .ub
+        | .ptr p pSz =>
+          match Nat.beq pSz sz with
+          | false => .ub
+          | true =>
+            match Bool.and (Nat.beq p.allocId 0) (Bool.not (isBackedPtr mem p)) with
+            | true =>
+              match Nat.blt p.offsetBytes modSz with | true => .valid | false => .ub
+            | false => .unsupported
+        | _ => .ub
+      | .tuple .nil | .fnDef _ _ =>
+        match v with
+        | .unit => .valid
+        | .aggregate 0 .nil => .valid
+        | _ => .ub
+      | .fnPtr _ _ _ _ =>
+        match isNullThinPtr mem ptrBytes v with
+        | .none => .ub
+        | .some true => .ub
+        | .some false => .valid
+      | .ref _ pt =>
+        match knownWidePointeeTailAux? 8 pt with
+        | .some tailTy =>
+          let hasHeader := match pt with | .tuple _ => true | _ => false
+          match v with
+          | .aggregate 0 (dVal :: mVal :: .nil) =>
+            match isNullThinPtr mem ptrBytes dVal with
+            | .none => .ub
+            | .some true => .ub
+            | .some false =>
+              validateWideMetaValue mem localDecls layouts true hasHeader tailTy mVal
+          | _ => .ub
+        | .none =>
+          match ptrPointeeMayBeUnsizedAux 8 pt with
+          | false =>
+            match referenceToUninhabited localDecls layouts pt with
+            | true => .ub
+            | false =>
+              match isNullThinPtr mem ptrBytes v with
+              | .none => .ub
+              | .some true => .ub
+              | .some false => .valid
+          | true =>
+            match declPtrToPointeeByteSize? localDecls layouts pt with
+            | .some sz =>
+              match Nat.beq sz ptrBytes with
+              | true =>
+                match referenceToUninhabited localDecls layouts pt with
+                | true => .ub
+                | false =>
+                  match isNullThinPtr mem ptrBytes v with
+                  | .none => .ub
+                  | .some true => .ub
+                  | .some false => .valid
+              | false =>
+                match Nat.beq sz (Nat.mul 2 ptrBytes) with
+                | true =>
+                  match v with
+                  | .aggregate 0 (dVal :: mVal :: .nil) =>
+                    match isNullThinPtr mem ptrBytes dVal, isValidWidePtrMetaValForWidth mem ptrBytes mVal with
+                    | .none, _ => .ub
+                    | .some true, _ => .ub
+                    | _, false => .ub
+                    | .some false, true => .unsupported
+                  | _ => .ub
+                | false => .unsupported
+            | .none =>
+              match v with
+              | .aggregate 0 (dVal :: mVal :: .nil) =>
+                match isNullThinPtr mem ptrBytes dVal, isValidWidePtrMetaValForWidth mem ptrBytes mVal with
+                | .none, _ => .ub
+                | .some true, _ => .ub
+                | _, false => .ub
+                | .some false, true => .unsupported
+              | _ =>
+                match isNullThinPtr mem ptrBytes v with
+                | .none => .ub
+                | .some true => .ub
+                | .some false => .unsupported
+      | .rawPtr _ pt =>
+        match knownWidePointeeTailAux? 8 pt with
+        | .some tailTy =>
+          let hasHeader := match pt with | .tuple _ => true | _ => false
+          match v with
+          | .aggregate 0 (dVal :: mVal :: .nil) =>
+            match isNullThinPtr mem ptrBytes dVal with
+            | .none => .ub
+            | .some _ =>
+              validateWideMetaValue mem localDecls layouts false hasHeader tailTy mVal
+          | _ => .ub
+        | .none =>
+          match ptrPointeeMayBeUnsizedAux 8 pt with
+          | false =>
+            match isNullThinPtr mem ptrBytes v with
+            | .none => .ub
+            | .some _ => .valid
+          | true =>
+            match declPtrToPointeeByteSize? localDecls layouts pt with
+            | .some sz =>
+              match Nat.beq sz ptrBytes with
+              | true =>
+                match isNullThinPtr mem ptrBytes v with
+                | .none => .ub
+                | .some _ => .valid
+              | false =>
+                match Nat.beq sz (Nat.mul 2 ptrBytes) with
+                | true =>
+                  match v with
+                  | .aggregate 0 (dVal :: mVal :: .nil) =>
+                    match isNullThinPtr mem ptrBytes dVal, isValidWidePtrMetaValForWidth mem ptrBytes mVal with
+                    | .none, _ => .ub
+                    | _, false => .ub
+                    | .some _, true => .unsupported
+                  | _ => .ub
+                | false => .unsupported
+            | .none =>
+              match v with
+              | .aggregate 0 (dVal :: mVal :: .nil) =>
+                match isNullThinPtr mem ptrBytes dVal, isValidWidePtrMetaValForWidth mem ptrBytes mVal with
+                | .none, _ => .ub
+                | _, false => .ub
+                | .some _, true => .unsupported
+              | _ =>
+                match isNullThinPtr mem ptrBytes v with
+                | .none => .ub
+                | .some _ => .unsupported
+      | .array elem n =>
+        match Nat.beq n 0 with
+        | true =>
+          match v with
+          | .unit => .valid
+          | .aggregate 0 .nil => .valid
+          | _ => .ub
+        | false =>
+          match v with
+          | .aggregate 0 elems =>
+            match Nat.beq (length elems) n with
+            | false => .ub
+            | true =>
+              let elemTy : Ty :=
+                match resolveConsistentLayout? localDecls layouts ty with
+                | .some (_, { fields := .array _ _, fieldLayouts := elemLIdx :: _, .. }) =>
+                  { kind := elem, layoutIdx := elemLIdx }
+                | _ => { kind := elem, layoutIdx := unresolvedLayoutIdx layouts }
+              validateValueListWith
+                (fun ev => validateBlackBoxValue mem localDecls layouts fuel' elemTy ev)
+                elems
+          | _ => .ub
+      | .tuple ks =>
+        match v with
+        | .aggregate 0 fVals =>
+          match Nat.beq (length fVals) (length ks) with
+          | false => .ub
+          | true =>
+            let fIdxs : List Nat :=
+              match resolveConsistentLayout? localDecls layouts ty with
+              | .some (_, l) =>
+                match Nat.beq (length l.fieldLayouts) (length ks) with
+                | true => l.fieldLayouts
+                | false => .nil
+              | .none => .nil
+            validateTupleValuesWith
+              (fun fk fIdxOpt fv =>
+                let fTy : Ty :=
+                  match fIdxOpt with
+                  | .some fIdx => { kind := fk, layoutIdx := fIdx }
+                  | .none => { kind := fk, layoutIdx := unresolvedLayoutIdx layouts }
+                validateBlackBoxValue mem localDecls layouts fuel' fTy fv)
+              ks
+              fIdxs
+              fVals
+        | _ => .ub
+      | .adt _ _ | .closure _ _ =>
+        match resolveConsistentLayout? localDecls layouts ty with
+        | .some (lIdx, _) => validateValueAtLayoutIdx mem layouts (.succ fuel') lIdx v
+        | .none => .unsupported
+      | _ => .unsupported
 
 end Trusted.Rustc.V2026_06_01.MirSemantics

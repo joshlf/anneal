@@ -56,8 +56,13 @@ by `stepMirFn_copyNonOverlapping_stage1_eq_lm4_2`):
 * `step_intrinsic_copyNonOverlapping_simulation` (with explicit `allocMap'`
   counterpart `step_intrinsic_copyNonOverlapping_simulation_explicit`; proved in
   `CopyLM4_2`). Stage-1 `evalCopyNonOverlapping` diverges from the reference
-  model on zero-count misaligned, multi-element out-of-bounds, same-tag disjoint
-  sub-range, and cross-type copies; see `WitLM4_2.lean` §6.
+  model on multi-element out-of-bounds, same-tag disjoint sub-range, and
+  cross-type copies; see `WitLM4_2.lean` §6. On zero-count copies both machines
+  check alignment (`wit_lm4_2_copy_nonoverlapping_zero_misaligned_ub_agreement`)
+  and accept aligned null and dangling pointers
+  (`wit_lm4_2_copy_nonoverlapping_zero_null_ok`,
+  `wit_lm4_2_copy_nonoverlapping_zero_dangling_ok`), while rejecting null on
+  non-zero counts (`wit_lm4_2_copy_nonoverlapping_nonzero_null_ub_agreement`).
 * `call_intrinsic_write_bytes_simulation` (with
   `call_intrinsic_write_bytes_simulation_explicit` and
   `call_intrinsic_write_bytes_perm_divergence`; proved in `WriteBytesLM4_2`):
@@ -89,8 +94,7 @@ by `stepMirFn_copyNonOverlapping_stage1_eq_lm4_2`):
    (`stepMirFn_stage1_std_offset_alias_extCall`).
 3. **Stage-1 `Trusted` divergences** (certified, but not fixable under
    `lean-miri/lean/**`):
-   * `copy_nonoverlapping` accepts zero-count misaligned copies;
-   * it does not bounds-check distinct scalar locals and copies the whole source
+   * `copy_nonoverlapping` does not bounds-check distinct scalar locals and copies the whole source
      value: out-of-bounds acceptance, partial-copy clobbering, ill-sized values on
      cross-type copies;
    * it rejects same-tag disjoint ranges;
@@ -116,16 +120,6 @@ open Trusted.Rustc.V2026_06_01.MirAst
 open Trusted.Rustc.V2026_06_01.MirSemantics
 
 /-! ## 1. `NonDivergingIntrinsic.Assume` -/
-
-private theorem WellTypedScalarOperand.evalOperand_localDecls_eq
-    {body : CapturedMir}
-    {tf : Miri.Interpreter.Frame AnnealProv Miri.Interpreter.LocalLayout Unit}
-    {op : MirAst.Operand} {ty : Ty} (hop : WellTypedScalarOperand body tf op ty)
-    (locals : List LocalSlot) (borrows : List BorrowEntry)
-    (globals : List CapturedAllocation) (callerLocals : List LocalSlot) :
-    evalOperand locals op borrows globals body.layouts callerLocals body.localDecls =
-      evalOperand locals op borrows globals body.layouts callerLocals := by
-  cases hop <;> rfl
 
 /-- **`step_intrinsic_assume_simulation` (`LM-4.2`)**: one real step of
 `StatementKind.intrinsic (.assume op)` in both machines, from any
@@ -196,10 +190,11 @@ theorem step_intrinsic_assume_simulation
         MirStepNode.fail .ub := by
       unfold evalStmt
       dsimp only
-      rw [hstate.callStack_nil, (hop tf hframes).evalOperand_localDecls_eq, ha]
+      rw [hstate.callStack_nil, (hop tf hframes).evalOperand_ub_of_nil_ub ha]
     rw [ha']
     exact .ub _ _
   · -- The operand is the one-byte scalar `sc` in Anneal and `msc` in `lean-miri`.
+    have himm_orig : ImmediateRel ty body.layouts (.scalar sc) (.scalar (.fromScalarInt msc)) := himm
     cases himm with
     | scalar _ _ hrel hsz _ _ =>
     have hsc1 : sc.sizeBytes = 1 :=
@@ -215,7 +210,7 @@ theorem step_intrinsic_assume_simulation
         | false => MirStepNode.fail .ub := by
       unfold evalStmt
       dsimp only
-      rw [hstate.callStack_nil, (hop tf hframes).evalOperand_localDecls_eq, ha]
+      rw [hstate.callStack_nil, (hop tf hframes).evalOperand_scalar_ok_of_nil_ok ha himm_orig]
       rfl
     rw [hanneal, hsc1]
     have hbeq1 : Nat.beq 1 1 = true := rfl

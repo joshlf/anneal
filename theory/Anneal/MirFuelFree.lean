@@ -6071,6 +6071,49 @@ theorem evalUnaryNot_eq_withMem
   unfold evalUnaryNot
   repeat' (first | exact rval_withMem_ub | exact rval_withMem_unsupported | exact rval_withMem_ok | split)
 
+theorem evalFloatUnaryNeg_eq_withMem
+    (sc : ScalarInt) (optTy : Option Ty) (locals : List LocalSlot)
+    (mem : Memory) :
+    evalFloatUnaryNeg sc optTy locals mem =
+      RvalueEvalResult.withMem mem
+        (evalFloatUnaryNeg sc optTy locals emptyMemory) := by
+  unfold evalFloatUnaryNeg
+  repeat' (first | exact rval_withMem_ub | exact rval_withMem_unsupported | exact rval_withMem_ok | split)
+
+theorem evalFloatScalarBinOp_eq_withMem
+    (op : BinOp) (lhs rhs : ScalarInt) (lhsTy? rhsTy? : Option Ty)
+    (locals : List LocalSlot) (mem : Memory) :
+    evalFloatScalarBinOp op lhs rhs lhsTy? rhsTy? locals mem =
+      RvalueEvalResult.withMem mem
+        (evalFloatScalarBinOp op lhs rhs lhsTy? rhsTy? locals emptyMemory) := by
+  unfold evalFloatScalarBinOp
+  cases lhsTy? with
+  | none => rfl
+  | some lTy =>
+    cases rhsTy? with
+    | none => rfl
+    | some rTy =>
+      dsimp only
+      cases ieeeFormatOfTy? lTy with
+      | none => rfl
+      | some fL =>
+        cases ieeeFormatOfTy? rTy with
+        | none => rfl
+        | some fR =>
+          dsimp only
+          cases
+            Bool.and
+              (match fL, fR with
+               | .binary32, .binary32 => true
+               | .binary64, .binary64 => true
+               | _, _ => false)
+              (Bool.and (Nat.beq lhs.sizeBytes fL.byteWidth) (Nat.beq rhs.sizeBytes fL.byteWidth))
+          with
+          | false => rfl
+          | true =>
+            dsimp only
+            cases evalFloatBinOp op fL lhs.bits rhs.bits <;> rfl
+
 private def evalByteCastBody
     (op : Operand) (targetTy : Ty) (localDecls : List LocalDecl) (layouts : LayoutTable)
     (v : Value) (locals' : List LocalSlot) (mem : Memory) : RvalueEvalResult :=
@@ -6548,7 +6591,11 @@ private theorem evalRvalue_binaryOp_pure_eq_withMem
         | scalar rhsSc =>
           cases op with
           | offset => exact absurd h_op (by decide)
-          | _ => exact evalScalarBinOp_eq_withMem _ lhsSc rhsSc locals₂ mem _
+          | _ =>
+            cases Bool.or (isFloatOptTy (operandTy localDecls layouts lhs))
+                (isFloatOptTy (operandTy localDecls layouts rhs)) with
+            | true => exact evalFloatScalarBinOp_eq_withMem _ lhsSc rhsSc _ _ locals₂ mem
+            | false => exact evalScalarBinOp_eq_withMem _ lhsSc rhsSc locals₂ mem _
         | ptr ptrVal sz =>
           rcases h_bor_or_np with h_borrows | h_np
           · cases isPtrRelationalBinOp op localDecls layouts lhs rhs with
@@ -6769,7 +6816,9 @@ theorem evalRvalue_pure_eq_withMem_core
       dsimp only [evalRvalue]
       rw [evalOperand_pure_eq locals op mem.borrows mem.globals layouts mem.callerLocals h_pure]
       rw [evalOperand_pure_eq locals op emptyMemory.borrows emptyMemory.globals layouts emptyMemory.callerLocals h_pure]
-      repeat' (first | exact rval_withMem_ub | exact rval_withMem_unsupported | exact rval_withMem_ok | split)
+      repeat' (first
+        | exact rval_withMem_ub | exact rval_withMem_unsupported | exact rval_withMem_ok
+        | exact evalFloatUnaryNeg_eq_withMem .. | split)
     | ptrMetadata =>
       dsimp only [evalRvalue, evalUnaryPtrMetadata]
       rw [evalOperand_pure_eq locals op mem.borrows mem.globals layouts mem.callerLocals h_pure]
@@ -10165,6 +10214,30 @@ theorem evalUnaryNot_pushBaseStack
       evalUnaryNot_eq_withMem _ _ _ mem]
   cases evalUnaryNot sc optTy locals emptyMemory <;> rfl
 
+theorem evalFloatUnaryNeg_pushBaseStack
+    (calleeBody : CapturedMir) (baseStack : List SavedCallerFrame)
+    (sc : ScalarInt) (optTy : Option Ty) (locals : List LocalSlot)
+    (mem : Memory) :
+    evalFloatUnaryNeg sc optTy locals
+        (Memory.pushBaseStack calleeBody baseStack mem) =
+      RvalueEvalResult.pushBaseStack calleeBody baseStack
+        (evalFloatUnaryNeg sc optTy locals mem) := by
+  rw [evalFloatUnaryNeg_eq_withMem _ _ _ (Memory.pushBaseStack calleeBody baseStack mem),
+      evalFloatUnaryNeg_eq_withMem _ _ _ mem]
+  cases evalFloatUnaryNeg sc optTy locals emptyMemory <;> rfl
+
+theorem evalFloatScalarBinOp_pushBaseStack
+    (calleeBody : CapturedMir) (baseStack : List SavedCallerFrame)
+    (op : BinOp) (lhs rhs : ScalarInt) (lhsTy? rhsTy? : Option Ty)
+    (locals : List LocalSlot) (mem : Memory) :
+    evalFloatScalarBinOp op lhs rhs lhsTy? rhsTy? locals
+        (Memory.pushBaseStack calleeBody baseStack mem) =
+      RvalueEvalResult.pushBaseStack calleeBody baseStack
+        (evalFloatScalarBinOp op lhs rhs lhsTy? rhsTy? locals mem) := by
+  rw [evalFloatScalarBinOp_eq_withMem _ _ _ _ _ _ (Memory.pushBaseStack calleeBody baseStack mem),
+      evalFloatScalarBinOp_eq_withMem _ _ _ _ _ _ mem]
+  cases evalFloatScalarBinOp op lhs rhs lhsTy? rhsTy? locals emptyMemory <;> rfl
+
 theorem evalRvalueRefDeref_pushBaseStack
     (calleeBody : CapturedMir)
     (locals : List LocalSlot) (borrowKind : BorrowKind) (place : Place)
@@ -10421,8 +10494,14 @@ theorem evalRvalue_pushBaseStack
               exact evalScalarPtrOffsetBinOp_pushBaseStack calleeBody []
                 locals₂ mem localDecls layouts lhsOp lhsSc rhsSc
             | _ =>
-              exact evalScalarBinOp_pushBaseStack calleeBody []
-                _ lhsSc rhsSc locals₂ mem _
+              cases Bool.or (isFloatOptTy (operandTy localDecls layouts lhsOp))
+                  (isFloatOptTy (operandTy localDecls layouts rhsOp)) with
+              | true =>
+                exact evalFloatScalarBinOp_pushBaseStack calleeBody []
+                  _ lhsSc rhsSc _ _ locals₂ mem
+              | false =>
+                exact evalScalarBinOp_pushBaseStack calleeBody []
+                  _ lhsSc rhsSc locals₂ mem _
           | ptr ptrVal sz =>
             cases isPtrRelationalBinOp op localDecls layouts lhsOp rhsOp with
             | false => rfl
@@ -10494,7 +10573,9 @@ theorem evalRvalue_pushBaseStack
         | _ => rfl
     | neg =>
       dsimp only [evalRvalue, Memory.pushBaseStack]
-      repeat' (first | exact rval_push_ub | exact rval_push_unsupported | exact rval_push_ok rfl | split)
+      repeat' (first
+        | exact rval_push_ub | exact rval_push_unsupported | exact rval_push_ok rfl
+        | exact evalFloatUnaryNeg_pushBaseStack calleeBody [] .. | split)
     | ptrMetadata =>
       dsimp only [evalRvalue, evalUnaryPtrMetadata, Memory.pushBaseStack]
       repeat' (first | exact rval_push_ub | exact rval_push_unsupported | exact rval_push_ok rfl | split)
@@ -10699,7 +10780,7 @@ def copyWriteDstVal
     (dstLoc : Local) (dstTag : Nat) (newVal : Value)
     (localDecls : List LocalDecl := .nil) (layouts : LayoutTable := emptyLayoutTable) :
     MirStepNode :=
-  match writePlaceValue locals₃ s.memory.borrows dstPlace newVal localDecls layouts with
+  match writePlaceValueUntyped locals₃ s.memory.borrows dstPlace newVal localDecls layouts with
   | .ok locals₄ =>
     let borrows' := invalidateConflictingBorrows s.memory.borrows dstLoc (.some dstTag) (length s.memory.callStack)
     MirStepNode.step (advanceStmt s locals₄ { s.memory with borrows := borrows' })
@@ -10764,21 +10845,59 @@ def evalCopyNonOverlappingPermOk
       s src dst localDecls layouts srcPtr dstPtr srcEntry dstEntry
       srcUnionOpt dstUnionOpt n locals₃
   | false =>
+    let elemSzOpt : Option Nat :=
+      copyPointeeByteSize?
+        localDecls
+        layouts
+        (operandPointeeTy localDecls layouts src)
+        (operandPointeeTy localDecls layouts dst)
+    let srcPlaceSizeMismatch : Bool :=
+      match elemSzOpt, get? locals₃ srcEntry.targetLocal with
+      | .some eSz, .some _ =>
+        match
+          placeTyResolved
+            localDecls
+            layouts
+            { local_ := srcEntry.targetLocal, projection := srcEntry.targetProjection }
+        with
+        | .some sPlaceTy =>
+          match tyByteSize localDecls layouts sPlaceTy with
+          | .some pSz => Bool.not (Nat.beq pSz eSz)
+          | .none => false
+        | .none => false
+      | _, _ => false
+    let dstPlaceSizeMismatch : Bool :=
+      match elemSzOpt, get? locals₃ dstEntry.targetLocal with
+      | .some eSz, .some _ =>
+        match
+          placeTyResolved
+            localDecls
+            layouts
+            { local_ := dstEntry.targetLocal, projection := dstEntry.targetProjection }
+        with
+        | .some dPlaceTy =>
+          match tyByteSize localDecls layouts dPlaceTy with
+          | .some pSz => Bool.not (Nat.beq pSz eSz)
+          | .none => false
+        | .none => false
+      | _, _ => false
     let isSingleDirect :=
-      Bool.and (Nat.beq n 1) (Bool.and (Nat.beq srcStart 0) (Nat.beq dstStart 0))
+      Bool.and
+        (Nat.beq n 1)
+        (Bool.and
+          (Bool.and (Nat.beq srcStart 0) (Nat.beq dstStart 0))
+          (Bool.and (Bool.not srcPlaceSizeMismatch) (Bool.not dstPlaceSizeMismatch)))
     match isSingleDirect with
     | true =>
       evalCopySingleDirect s src dst localDecls layouts srcPtr dstPtr srcEntry dstEntry locals₃
     | false =>
       evalCopySubplaceMulti s src dst localDecls layouts srcPtr dstPtr srcEntry dstEntry n locals₃
 
-theorem evalCopyNonOverlappingWithCount_eq
+theorem evalCopyNonOverlappingWithCountNonZero_eq
     (s : MachineState) (src dst : Operand) (localDecls : List LocalDecl) (layouts : LayoutTable)
     (srcVal dstVal : Value) (countBits : Nat) (locals₃ : List LocalSlot) :
-    evalCopyNonOverlappingWithCount s src dst localDecls layouts srcVal dstVal countBits locals₃ =
-      match Nat.beq countBits 0 with
-      | true => MirStepNode.step (advanceStmt s locals₃)
-      | false =>
+    evalCopyNonOverlappingWithCountNonZero s src dst localDecls layouts srcVal dstVal countBits
+        locals₃ =
         match srcVal, dstVal with
         | .ptr srcPtr _, .ptr dstPtr _ =>
           match lookupBorrow s.memory.borrows srcPtr.tag, lookupBorrow s.memory.borrows dstPtr.tag with
@@ -10797,33 +10916,29 @@ theorem evalCopyNonOverlappingWithCount_eq
                   srcEntry dstEntry countBits locals₃
           | _, _ => MirStepNode.fail .ub
         | _, _ => MirStepNode.fail .ub := by
-  unfold evalCopyNonOverlappingWithCount
-  cases Nat.beq countBits 0 with
-  | true => rfl
-  | false =>
-    dsimp only
-    cases srcVal with
-    | ptr srcPtr _ =>
-      cases dstVal with
-      | ptr dstPtr _ =>
-        dsimp only
-        cases lookupBorrow s.memory.borrows srcPtr.tag with
+  unfold evalCopyNonOverlappingWithCountNonZero
+  cases srcVal with
+  | ptr srcPtr _ =>
+    cases dstVal with
+    | ptr dstPtr _ =>
+      dsimp only
+      cases lookupBorrow s.memory.borrows srcPtr.tag with
+      | none => rfl
+      | some srcEntry =>
+        cases lookupBorrow s.memory.borrows dstPtr.tag with
         | none => rfl
-        | some srcEntry =>
-          cases lookupBorrow s.memory.borrows dstPtr.tag with
-          | none => rfl
-          | some dstEntry =>
-            dsimp only
-            have h_ok :
-                _root_.Trusted.Rustc.V2026_06_01.MirSemantics.evalCopyNonOverlappingPermOk
-                  s src dst localDecls layouts srcPtr dstPtr srcEntry dstEntry countBits locals₃ =
-                evalCopyNonOverlappingPermOk
-                  s src dst localDecls layouts srcPtr dstPtr srcEntry dstEntry countBits locals₃ :=
-              rfl
-            rw [h_ok]
-            cases srcEntry.perm <;> cases dstEntry.perm <;> rfl
-      | _ => rfl
+        | some dstEntry =>
+          dsimp only
+          have h_ok :
+              _root_.Trusted.Rustc.V2026_06_01.MirSemantics.evalCopyNonOverlappingPermOk
+                s src dst localDecls layouts srcPtr dstPtr srcEntry dstEntry countBits locals₃ =
+              evalCopyNonOverlappingPermOk
+                s src dst localDecls layouts srcPtr dstPtr srcEntry dstEntry countBits locals₃ :=
+            rfl
+          rw [h_ok]
+          cases srcEntry.perm <;> cases dstEntry.perm <;> rfl
     | _ => rfl
+  | _ => rfl
 
 theorem copyWriteDstVal_pushBaseStack
     (calleeBody : CapturedMir)
@@ -11047,6 +11162,72 @@ theorem evalForeignFrameCopySingleDirect_isStmtNode
     | exact Or.inr (Or.inr rfl)
     | split)
 
+theorem evalCopyNonOverlappingWithCountNonZero_pushBaseStack
+    (calleeBody : CapturedMir)
+    (s : MachineState) (src dst : Operand)
+    (localDecls : List LocalDecl) (layouts : LayoutTable)
+    (srcVal dstVal : Value) (countBits : Nat) (locals₃ : List LocalSlot) :
+    evalCopyNonOverlappingWithCountNonZero
+        (MachineState.pushBaseStack calleeBody [] s)
+        src dst localDecls layouts srcVal dstVal countBits locals₃ =
+      MirStepNode.pushBaseStack calleeBody []
+        (evalCopyNonOverlappingWithCountNonZero
+          s src dst localDecls layouts srcVal dstVal countBits locals₃) := by
+  rw [evalCopyNonOverlappingWithCountNonZero_eq, evalCopyNonOverlappingWithCountNonZero_eq]
+  cases srcVal with
+  | ptr srcPtr _ =>
+    cases dstVal with
+    | ptr dstPtr _ =>
+      dsimp only [MachineState.pushBaseStack, Memory.pushBaseStack]
+      cases lookupBorrow s.memory.borrows srcPtr.tag with
+      | none => rfl
+      | some srcEntry =>
+        cases lookupBorrow s.memory.borrows dstPtr.tag with
+        | none => rfl
+        | some dstEntry =>
+          dsimp only
+          cases srcEntry.perm <;> cases dstEntry.perm <;>
+            first
+            | rfl
+            | (cases copyEntriesTargetActiveFrame s.memory.callStack srcEntry dstEntry with
+               | false =>
+                 exact evalForeignFrameCopySingleDirect_pushBaseStack calleeBody
+                   s src dst localDecls layouts srcPtr dstPtr srcEntry dstEntry countBits locals₃
+               | true =>
+                 exact evalCopyNonOverlappingPermOk_pushBaseStack calleeBody
+                   s src dst localDecls layouts srcPtr dstPtr srcEntry dstEntry countBits locals₃)
+    | _ => rfl
+  | _ => rfl
+
+/-- The zero-byte `copy_nonoverlapping` precondition never reads `Memory.activeCallee`, so it is
+invariant under `MachineState.pushBaseStack` with an empty base stack. -/
+theorem zeroByteCopyPrecheck_pushBaseStack
+    (calleeBody : CapturedMir) (s : MachineState) (locals₃ : List LocalSlot)
+    (localDecls : List LocalDecl) (layouts : LayoutTable) (elemAlign : Nat)
+    (srcVal dstVal : Value) :
+    zeroByteCopyPrecheck (MachineState.pushBaseStack calleeBody [] s) locals₃ localDecls layouts
+        elemAlign srcVal dstVal =
+      zeroByteCopyPrecheck s locals₃ localDecls layouts elemAlign srcVal dstVal := rfl
+
+/-- With no Tree Borrows entries, the zero-byte `copy_nonoverlapping` precondition reads neither
+`Memory.callStack` nor `Memory.activeCallee` (no stack-borrow resolution happens), so it is
+invariant under `MachineState.pushBaseStack` for every base stack. -/
+theorem zeroByteCopyPrecheck_pushBaseStack_of_borrows_nil
+    (calleeBody : CapturedMir) (baseStack : List SavedCallerFrame) (s : MachineState)
+    (locals₃ : List LocalSlot) (localDecls : List LocalDecl) (layouts : LayoutTable)
+    (elemAlign : Nat) (srcVal dstVal : Value) (h_nil : s.memory.borrows = []) :
+    zeroByteCopyPrecheck (MachineState.pushBaseStack calleeBody baseStack s) locals₃ localDecls
+        layouts elemAlign srcVal dstVal =
+      zeroByteCopyPrecheck s locals₃ localDecls layouts elemAlign srcVal dstVal := by
+  have hc : ∀ v, checkZeroCountCopyPtr (MachineState.pushBaseStack calleeBody baseStack s) locals₃
+      localDecls layouts elemAlign v =
+      checkZeroCountCopyPtr s locals₃ localDecls layouts elemAlign v := by
+    intro v
+    unfold checkZeroCountCopyPtr
+    cases v <;> simp [MachineState.pushBaseStack, Memory.pushBaseStack, h_nil, lookupBorrow]
+  unfold zeroByteCopyPrecheck
+  rw [hc, hc]
+
 theorem evalCopyNonOverlappingWithCount_pushBaseStack
     (calleeBody : CapturedMir)
     (s : MachineState) (src dst : Operand)
@@ -11058,34 +11239,38 @@ theorem evalCopyNonOverlappingWithCount_pushBaseStack
       MirStepNode.pushBaseStack calleeBody []
         (evalCopyNonOverlappingWithCount
           s src dst localDecls layouts srcVal dstVal countBits locals₃) := by
-  rw [evalCopyNonOverlappingWithCount_eq, evalCopyNonOverlappingWithCount_eq]
-  cases Nat.beq countBits 0 with
-  | true => rfl
-  | false =>
-    cases srcVal with
-    | ptr srcPtr _ =>
-      cases dstVal with
-      | ptr dstPtr _ =>
-        dsimp only [MachineState.pushBaseStack, Memory.pushBaseStack]
-        cases lookupBorrow s.memory.borrows srcPtr.tag with
-        | none => rfl
-        | some srcEntry =>
-          cases lookupBorrow s.memory.borrows dstPtr.tag with
-          | none => rfl
-          | some dstEntry =>
-            dsimp only
-            cases srcEntry.perm <;> cases dstEntry.perm <;>
-              first
-              | rfl
-              | (cases copyEntriesTargetActiveFrame s.memory.callStack srcEntry dstEntry with
-                 | false =>
-                   exact evalForeignFrameCopySingleDirect_pushBaseStack calleeBody
-                     s src dst localDecls layouts srcPtr dstPtr srcEntry dstEntry countBits locals₃
-                 | true =>
-                   exact evalCopyNonOverlappingPermOk_pushBaseStack calleeBody
-                     s src dst localDecls layouts srcPtr dstPtr srcEntry dstEntry countBits locals₃)
-      | _ => rfl
-    | _ => rfl
+  unfold evalCopyNonOverlappingWithCount
+  simp only [zeroByteCopyPrecheck_pushBaseStack, evalCopyNonOverlappingWithCountNonZero_pushBaseStack]
+  repeat' (first | rfl | exact step_push_fail | exact step_push_unsupported | (dsimp only) | split)
+
+theorem evalCopyNonOverlappingWithCountNonZero_isStmtNode
+    (s : MachineState) (src dst : Operand)
+    (localDecls : List LocalDecl) (layouts : LayoutTable)
+    (srcVal dstVal : Value) (countBits : Nat) (locals₃ : List LocalSlot) :
+    IsStmtNode
+      (evalCopyNonOverlappingWithCountNonZero
+        s src dst localDecls layouts srcVal dstVal countBits locals₃) := by
+  rw [evalCopyNonOverlappingWithCountNonZero_eq]
+  cases srcVal with
+  | ptr srcPtr _ =>
+    cases dstVal with
+    | ptr dstPtr _ =>
+      dsimp only
+      cases lookupBorrow s.memory.borrows srcPtr.tag with
+      | none => exact Or.inr (Or.inl ⟨_, rfl⟩)
+      | some srcEntry =>
+        cases lookupBorrow s.memory.borrows dstPtr.tag with
+        | none => exact Or.inr (Or.inl ⟨_, rfl⟩)
+        | some dstEntry =>
+          dsimp only
+          cases srcEntry.perm <;> cases dstEntry.perm <;>
+            first
+            | exact Or.inr (Or.inl ⟨_, rfl⟩)
+            | (cases copyEntriesTargetActiveFrame s.memory.callStack srcEntry dstEntry with
+               | false => exact evalForeignFrameCopySingleDirect_isStmtNode ..
+               | true => exact evalCopyNonOverlappingPermOk_isStmtNode ..)
+    | _ => exact Or.inr (Or.inl ⟨_, rfl⟩)
+  | _ => exact Or.inr (Or.inl ⟨_, rfl⟩)
 
 theorem evalCopyNonOverlappingWithCount_isStmtNode
     (s : MachineState) (src dst : Operand)
@@ -11094,51 +11279,40 @@ theorem evalCopyNonOverlappingWithCount_isStmtNode
     IsStmtNode
       (evalCopyNonOverlappingWithCount
         s src dst localDecls layouts srcVal dstVal countBits locals₃) := by
-  rw [evalCopyNonOverlappingWithCount_eq]
-  cases Nat.beq countBits 0 with
-  | true => exact Or.inl ⟨_, rfl⟩
-  | false =>
-    cases srcVal with
-    | ptr srcPtr _ =>
-      cases dstVal with
-      | ptr dstPtr _ =>
-        dsimp only
-        cases lookupBorrow s.memory.borrows srcPtr.tag with
-        | none => exact Or.inr (Or.inl ⟨_, rfl⟩)
-        | some srcEntry =>
-          cases lookupBorrow s.memory.borrows dstPtr.tag with
-          | none => exact Or.inr (Or.inl ⟨_, rfl⟩)
-          | some dstEntry =>
-            dsimp only
-            cases srcEntry.perm <;> cases dstEntry.perm <;>
-              first
-              | exact Or.inr (Or.inl ⟨_, rfl⟩)
-              | (cases copyEntriesTargetActiveFrame s.memory.callStack srcEntry dstEntry with
-                 | false => exact evalForeignFrameCopySingleDirect_isStmtNode ..
-                 | true => exact evalCopyNonOverlappingPermOk_isStmtNode ..)
-      | _ => exact Or.inr (Or.inl ⟨_, rfl⟩)
-    | _ => exact Or.inr (Or.inl ⟨_, rfl⟩)
+  have hNZ := evalCopyNonOverlappingWithCountNonZero_isStmtNode s src dst localDecls layouts
+    srcVal dstVal countBits locals₃
+  unfold evalCopyNonOverlappingWithCount
+  dsimp only
+  repeat' (first
+    | (dsimp only)
+    | exact Or.inl ⟨_, rfl⟩
+    | exact Or.inr (Or.inl ⟨_, rfl⟩)
+    | exact Or.inr (Or.inr rfl)
+    | exact hNZ
+    | split)
 
 /-- With no Tree Borrows entries, the statement-form `copy_nonoverlapping` core either copies
-nothing (`count = 0`: it only advances) or faults (no borrow entry for a pointer argument). -/
+nothing (a zero-byte copy: it only advances), fails closed, or faults (no borrow entry for a
+pointer argument of a non-zero-byte copy). -/
 theorem evalCopyNonOverlappingWithCount_borrows_nil
     (s : MachineState) (src dst : Operand)
     (localDecls : List LocalDecl) (layouts : LayoutTable)
     (srcVal dstVal : Value) (countBits : Nat) (locals₃ : List LocalSlot)
     (h_nil : s.memory.borrows = []) :
-    (Nat.beq countBits 0 = true ∧
-      evalCopyNonOverlappingWithCount
-          s src dst localDecls layouts srcVal dstVal countBits locals₃ =
-        MirStepNode.step (advanceStmt s locals₃)) ∨
+    evalCopyNonOverlappingWithCount
+        s src dst localDecls layouts srcVal dstVal countBits locals₃ =
+      MirStepNode.step (advanceStmt s locals₃) ∨
+    evalCopyNonOverlappingWithCount
+        s src dst localDecls layouts srcVal dstVal countBits locals₃ =
+      MirStepNode.unsupported ∨
     ∃ fk : FailureKind,
       evalCopyNonOverlappingWithCount
           s src dst localDecls layouts srcVal dstVal countBits locals₃ =
         MirStepNode.fail fk := by
-  rw [evalCopyNonOverlappingWithCount_eq]
-  cases h_c : Nat.beq countBits 0 with
-  | true => exact Or.inl ⟨rfl, rfl⟩
-  | false =>
-    refine Or.inr ?_
+  have hNZ : ∃ fk : FailureKind,
+      evalCopyNonOverlappingWithCountNonZero s src dst localDecls layouts srcVal dstVal countBits
+        locals₃ = MirStepNode.fail fk := by
+    rw [evalCopyNonOverlappingWithCountNonZero_eq]
     cases srcVal with
     | ptr srcPtr _ =>
       cases dstVal with
@@ -11148,6 +11322,50 @@ theorem evalCopyNonOverlappingWithCount_borrows_nil
         exact ⟨_, rfl⟩
       | _ => exact ⟨_, rfl⟩
     | _ => exact ⟨_, rfl⟩
+  unfold evalCopyNonOverlappingWithCount
+  dsimp only
+  repeat' (first
+    | (dsimp only)
+    | exact Or.inl rfl
+    | exact Or.inr (Or.inl rfl)
+    | exact Or.inr (Or.inr ⟨_, rfl⟩)
+    | exact Or.inr (Or.inr hNZ)
+    | split)
+
+/-- With no Tree Borrows entries, the statement-form `copy_nonoverlapping` core commutes with
+`MachineState.pushBaseStack` for every base stack. -/
+theorem evalCopyNonOverlappingWithCount_pushBaseStack_of_borrows_nil
+    (calleeBody : CapturedMir) (baseStack : List SavedCallerFrame)
+    (s : MachineState) (src dst : Operand)
+    (localDecls : List LocalDecl) (layouts : LayoutTable)
+    (srcVal dstVal : Value) (countBits : Nat) (locals₃ : List LocalSlot)
+    (h_nil : s.memory.borrows = []) :
+    evalCopyNonOverlappingWithCount
+        (MachineState.pushBaseStack calleeBody baseStack s)
+        src dst localDecls layouts srcVal dstVal countBits locals₃ =
+      MirStepNode.pushBaseStack calleeBody baseStack
+        (evalCopyNonOverlappingWithCount
+          s src dst localDecls layouts srcVal dstVal countBits locals₃) := by
+  have hNZ : ∀ (s' : MachineState), s'.memory.borrows = [] →
+      evalCopyNonOverlappingWithCountNonZero s' src dst localDecls layouts srcVal dstVal
+        countBits locals₃ = MirStepNode.fail .ub := by
+    intro s' h'
+    rw [evalCopyNonOverlappingWithCountNonZero_eq]
+    cases srcVal with
+    | ptr srcPtr _ =>
+      cases dstVal with
+      | ptr dstPtr _ =>
+        dsimp only
+        rw [h']
+        rfl
+      | _ => rfl
+    | _ => rfl
+  have h₁ := hNZ (MachineState.pushBaseStack calleeBody baseStack s) h_nil
+  have h₂ := hNZ s h_nil
+  unfold evalCopyNonOverlappingWithCount
+  simp only [zeroByteCopyPrecheck_pushBaseStack_of_borrows_nil calleeBody baseStack s locals₃
+    localDecls layouts _ srcVal dstVal h_nil, h₁, h₂]
+  repeat' (first | rfl | exact step_push_fail | exact step_push_unsupported | (dsimp only) | split)
 
 theorem evalCopyNonOverlapping_isStmtNode
     (s : MachineState) (src dst count : Operand)
@@ -11170,8 +11388,12 @@ theorem evalCopyNonOverlapping_isStmtNode
       | ok countVal locals₃ =>
         cases countVal with
         | scalar countSc =>
-          exact evalCopyNonOverlappingWithCount_isStmtNode s src dst localDecls layouts
-            srcVal dstVal countSc.bits locals₃
+          dsimp only
+          cases countScalarWellFormed (layoutPointerBytes layouts) countSc with
+          | false => exact Or.inr (Or.inl ⟨_, rfl⟩)
+          | true =>
+            exact evalCopyNonOverlappingWithCount_isStmtNode s src dst localDecls layouts
+              srcVal dstVal countSc.bits locals₃
         | _ => exact Or.inr (Or.inl ⟨_, rfl⟩)
 
 theorem evalCopyNonOverlapping_pushBaseStack
@@ -11201,9 +11423,13 @@ theorem evalCopyNonOverlapping_pushBaseStack
       | ok countVal locals₃ =>
         cases countVal with
         | scalar countSc =>
-          exact evalCopyNonOverlappingWithCount_pushBaseStack
-            calleeBody s src dst localDecls layouts
-            srcVal dstVal countSc.bits locals₃
+          dsimp only
+          cases countScalarWellFormed (layoutPointerBytes layouts) countSc with
+          | false => rfl
+          | true =>
+            exact evalCopyNonOverlappingWithCount_pushBaseStack
+              calleeBody s src dst localDecls layouts
+              srcVal dstVal countSc.bits locals₃
         | _ => rfl
 
 /--
@@ -12726,7 +12952,11 @@ theorem evalNonSelectIntrinsicCall_cases
   | alignOfVal =>
     exact evalAlignOfValIntrinsicCall_cases target bodyLocalDecls bodyLayouts
       argOps argVals locals' destination targetBb
-  | copyNonOverlapping | writeBytes =>
+  | copyNonOverlapping | writeBytes | copy | compareBytes | rawEq
+  | typedSwapNonOverlapping | ptrOffsetFrom | ptrOffsetFromUnsigned
+  | ptrMask | blackBox | volatileLoad | unalignedVolatileLoad | volatileStore
+  | unalignedVolatileStore | volatileCopyNonOverlappingMemory | volatileCopyMemory
+  | volatileSetMemory =>
     exact Or.inr (Or.inr fun _ => rfl)
 
 theorem writePlaceValue_deref_nil_borrows

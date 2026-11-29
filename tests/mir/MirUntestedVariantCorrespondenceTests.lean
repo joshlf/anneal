@@ -1117,7 +1117,8 @@ theorem tailCall_trusted_direct_enters_without_push
       hargs, hc]
   · simp only [frameDeallocConflict] at hc
     simp only [evalTerminator, evalTailCallTerminator, bodyLocalDeclsOf, resolveCallTarget, hfunc,
-      hargs, hc, hfind, checkCalleeTargetCompatible_direct, frameTeardownMem, tailEntryMem]
+      hargs, hc, hfind, checkCalleeTargetCompatible_direct, calleeEntryArgs, frameTeardownMem,
+      tailEntryMem]
   · rw [enterTail_callStack, hstack]
   · rw [enterTail_callStack, narrow_length, hstack]
   · intro caller rest hcs
@@ -1337,7 +1338,7 @@ theorem tailCall_trusted_external
     fun _ _ => rfl⟩ <;>
     simp only [frameDeallocConflict] at hc <;>
     simp only [evalTerminator, evalTailCallTerminator, bodyLocalDeclsOf, resolveCallTarget, hfunc,
-      hargs, hc, hnone, frameTeardownMem, externalTargetCanUnwind]
+      hargs, hc, hnone, Bool.false_and, frameTeardownMem, externalTargetCanUnwind]
 
 /-- The `MirExecState` a step node denotes (`tau`, `ret`, or a fault). -/
 def nodeState : MirStepNode → Option MirExecState
@@ -1503,7 +1504,7 @@ theorem tailCall_trusted_fail_closed_universal
     simp only [frameDeallocConflict] at hc
     simp only [evalTerminator, evalTailCallTerminator, bodyLocalDeclsOf, resolveCallTarget,
       evalTailFunc_fold, evalTailArgs_fold, hnodirect, h, hfi, hargs, hc, hfind,
-      checkCalleeTargetCompatible_direct, frameTeardownMem, tailEntryMem]
+      checkCalleeTargetCompatible_direct, calleeEntryArgs, frameTeardownMem, tailEntryMem]
 
 set_option linter.unusedSimpArgs false in
 /-- **Trusted non-function callees (universal).** Whatever a non-direct callee operand
@@ -1770,7 +1771,7 @@ theorem tailCall_trusted_direct_and_unsupported_fail_closed
     simp only [frameDeallocConflict] at hc
     simp only [evalTerminator, evalTailCallTerminator, bodyLocalDeclsOf, resolveCallTarget,
       evalTailFunc_fold, evalTailArgs_fold, hnodirect, h, hfi, hargs, hc, hfind,
-      checkCalleeTargetCompatible_direct, frameTeardownMem, tailEntryMem]
+      checkCalleeTargetCompatible_direct, calleeEntryArgs, frameTeardownMem, tailEntryMem]
   · intro target l argVals l' hres hargs hc
     simp only [frameDeallocConflict] at hc
     simp only [evalTerminator, evalTailCallTerminator, bodyLocalDeclsOf, evalTailArgs_fold, hres,
@@ -5366,10 +5367,11 @@ frame:
 and a source borrow whose root slot exists neither in the frame nor among the caller-owned
 referents is UB. The element-window copy itself (`copySliceElements`) is characterized by
 `copyNonOverlapping_trusted_elem_window_universal` and pinned by the witnesses below.
-A `count = 0` copy never reaches this resolution: Trusted steps without the alignment check,
-whereas Miri checks alignment "including for zero-length copies"
-(`copyNonOverlapping_leanMiri_check_order`) — a pre-existing, documented difference outside
-this file's scope (`LeanMiriSpec`'s `wit_lm4_2_copy_nonoverlapping_zero_misaligned_divergence`). -/
+A zero-byte copy (`count = 0`, or a zero-sized element type) never reaches this resolution:
+Trusted's `evalCopyNonOverlappingWithCount` instead checks that both pointers are well-formed
+and aligned to `align_of::<T>()` without accessing memory (aligned null and dangling pointers
+are accepted), matching Miri, which checks alignment "including for zero-length copies"
+(`copyNonOverlapping_leanMiri_check_order`; see `tests/mir/ZeroCountCopyAlignTests.lean`). -/
 theorem copyNonOverlapping_trusted_subplace_resolution_universal
     (callerLocals : List LocalSlot) (callStack : List SavedCallerFrame) (src dst : Operand)
     (decls : List LocalDecl) (layouts : LayoutTable) (srcPtr dstPtr : ProvenancePtr)

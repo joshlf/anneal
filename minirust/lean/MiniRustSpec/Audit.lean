@@ -18,6 +18,9 @@ import MiniRustSpec.Correspondence.Provenance
 import MiniRustSpec.Correspondence.ProvenanceWitness
 import MiniRustSpec.Correspondence.WideSliceDst
 import MiniRustSpec.Correspondence.IntrinsicBoundary
+import MiniRustSpec.ClosureFnPtrMR
+import MiniRustSpec.PtrByteCoherenceMR
+import MiniRustSpec.UnalignedVolatileMR
 
 /-!
 # Axiom audit
@@ -49,7 +52,12 @@ witnesses of `Correspondence.WideSliceDst`), or `[DEINIT-AUDIT]` (the projected-
 of `Correspondence.DeinitWindow`, the `Rvalue::Discriminant` lowering, the
 sub-place audit hook `subplace_audit_closure` of `Correspondence.DeinitBridge`
 — the one `MiniRustSpec` module that imports `Anneal.Mir.AdtAndControl` — and
-their witnesses), ending in `sorry_free=true`. A group that depends on `sorryAx` or
+their witnesses), or `[CLOSURE-FNPTR-AUDIT]` (the closure function-pointer correspondence of
+`MiniRustSpec.ClosureFnPtrMR`: callee-directed `ClosureFnPointer` laws, `ClosureFnPtrEntryRel` on
+`Mach` and `MachTB`, fail-closed laws, and three-way witnesses on verbatim `rustc-capture` bodies),
+or `[PTR-BYTE-COHERENCE-AUDIT]` (the pointer-byte fragment coherence and read-time validity
+correspondence of `MiniRustSpec.PtrByteCoherenceMR` for `V2026_06_01` and `V2026_08_01`),
+ending in `sorry_free=true`. A group that depends on `sorryAx` or
 on any other non-standard axiom fails the build instead.
 
 `#assert_minirustspec_import_isolation` (`[IMPORT-ISOLATION]`) fails the build unless the
@@ -206,7 +214,9 @@ elab "#assert_minirustspec_import_isolation" : command => do
   let ib := `MiniRustSpec.Correspondence.IntrinsicBoundary
   let allowed := [ib]
   let core := [`MiniRustSpec.Correspondence.Translate, `MiniRustSpec.Correspondence.Simulation,
-    `MiniRustSpec.Correspondence.IntrinsicFallback, `MiniRustSpec.Interp, `MiniRustSpec.Generated]
+    `MiniRustSpec.Correspondence.IntrinsicFallback, `MiniRustSpec.Interp, `MiniRustSpec.Generated,
+    `MiniRustSpec.ClosureFnPtrMR, `MiniRustSpec.PtrByteCoherenceMR,
+    `MiniRustSpec.UnalignedVolatileMR]
   let translate := `MiniRustSpec.Correspondence.Translate
   let negDirect : Array (Lean.Name × Array Lean.Name) :=
     #[(translate, #[`Anneal.Scalars]), (`Anneal.Scalars, #[])]
@@ -5657,7 +5667,7 @@ open MiniRustSpec.Correspondence in
   bdCopy1_anneal_ret
   bdCopy2_anneal_ub
   bdCopy2_not_noUB
-  bdCopyZeroScalars_step
+  bdCopyZeroScalars_ub
   bdCopy_translateStatement
   bdCopy_rejected
   bdOffset1_anneal_ret
@@ -5667,7 +5677,7 @@ open MiniRustSpec.Correspondence in
   bdArithOffset_anneal_ret
   bdMirCallReq_fields
   bdWriteBytes_untracked_unsupported
-  bdRawEq_extCall
+  bdRawEq_inline_ub
   bdColdPath_extCall
   bdCtpop_anneal_ret
   bdExactDivI32_anneal_ret
@@ -19112,6 +19122,1432 @@ elab "#assert_all_minirustspec_standard_axioms" : command => do
         throwError "{c} (in MiniRustSpec.Audit) depends on the non-standard axiom {a}"
     checked := checked + 1
   logInfo m!"MiniRustSpec.Audit: exhaustively verified standard axioms for {checked} declarations across all MiniRustSpec.* modules"
+
+/-! ## `MiniRustSpec.ClosureFnPtrMR` (`[CLOSURE-FNPTR-AUDIT]`)
+
+Every public theorem of the closure function-pointer correspondence: the
+universal callee-directed laws, the `ClosureFnPtrEntryRel` laws on `Mach` and
+`MachTB`, the fail-closed laws, and the kernel-checked three-way witnesses on
+verbatim `rustc-capture` bodies (including the `9147` difftest reproducer). -/
+
+#check_theorem_deps "[CLOSURE-FNPTR-AUDIT]"
+  MiniRustSpec.ClosureFnPtrMR.checkClosureCalleeSig_callee_directed
+  MiniRustSpec.ClosureFnPtrMR.checkClosureCalleeSig_unlinked_ok
+  MiniRustSpec.ClosureFnPtrMR.closureCoercionTag_dispatch_flags
+  MiniRustSpec.ClosureFnPtrMR.closureFnPointer_reify_callee_directed
+  MiniRustSpec.ClosureFnPtrMR.closureFnPointer_reify_fail_closed
+  MiniRustSpec.ClosureFnPtrMR.closureFnPointer_normal_spelling_unsupported
+  MiniRustSpec.ClosureFnPtrMR.closure_entry_locals_layout
+  MiniRustSpec.ClosureFnPtrMR.initLocalsAux_succ_get?
+  MiniRustSpec.ClosureFnPtrMR.closure_entry_frame_binds_env_then_args
+  MiniRustSpec.ClosureFnPtrMR.closure_indirect_call_prepends_env
+  MiniRustSpec.ClosureFnPtrMR.closure_indirect_tailCall_prepends_env
+  MiniRustSpec.ClosureFnPtrMR.closure_indirect_call_fail_closed
+  MiniRustSpec.ClosureFnPtrMR.closure_indirect_call_generic_unsupported
+  MiniRustSpec.ClosureFnPtrMR.closure_direct_call_dispatches_unchanged
+  MiniRustSpec.ClosureFnPtrMR.constEvalSelect_closure_runtime_target_dispatch
+  MiniRustSpec.ClosureFnPtrMR.closure_reify_establishes_entryRel_M
+  MiniRustSpec.ClosureFnPtrMR.closureFnPtrEntryRel_call_arity
+  MiniRustSpec.ClosureFnPtrMR.closure_indirect_call_correspondence_M
+  MiniRustSpec.ClosureFnPtrMR.classifyOwnClosureEnvTy_by_upvars
+  MiniRustSpec.ClosureFnPtrMR.minirust_createFrameM_arity_law
+  MiniRustSpec.ClosureFnPtrMR.minirust_createFrameM_abi_mismatch_law
+  MiniRustSpec.ClosureFnPtrMR.closure_typed_sig_call_correspondence_M
+  MiniRustSpec.ClosureFnPtrMR.rigidTyMatchesCalleeDecl_fixedInt_eq
+  MiniRustSpec.ClosureFnPtrMR.cfTranslateAbiTy_fixedInt_abi_compat_iff
+  MiniRustSpec.ClosureFnPtrMR.closure_fixedInt_sig_call_correspondence_M
+  MiniRustSpec.ClosureFnPtrMR.minirust_ptr_rel_eq_same_addr_M
+  MiniRustSpec.ClosureFnPtrMR.minirust_closure_call_return_tb_wfLive
+  MiniRustSpec.ClosureFnPtrMR.closure_coercion_widening_identity_general_mach_and_tb
+  MiniRustSpec.ClosureFnPtrMR.closure_coercion_widening_identity_mach_and_tb
+  MiniRustSpec.ClosureFnPtrMR.cfInit_eq_initMachineStateWithCallees
+  MiniRustSpec.ClosureFnPtrMR.cfRunStep_of_step
+  MiniRustSpec.ClosureFnPtrMR.cfRunStep_of_fail
+  MiniRustSpec.ClosureFnPtrMR.cfRunStep_of_unsupported
+  MiniRustSpec.ClosureFnPtrMR.cfShapeTag_inj
+  MiniRustSpec.ClosureFnPtrMR.cfMrAgrees_of_decide
+  MiniRustSpec.ClosureFnPtrMR.cfMrUb_of_decide
+  MiniRustSpec.ClosureFnPtrMR.cf_fn_closure_three_way_witness
+  MiniRustSpec.ClosureFnPtrMR.cf_fnMut_closure_three_way_witness
+  MiniRustSpec.ClosureFnPtrMR.cf_fnOnce_closure_three_way_witness
+  MiniRustSpec.ClosureFnPtrMR.cf_zero_and_two_arg_closure_three_way_witness
+  MiniRustSpec.ClosureFnPtrMR.cf_unsafe_closure_three_way_witness
+  MiniRustSpec.ClosureFnPtrMR.cf_widen_and_identity_three_way_witness
+  MiniRustSpec.ClosureFnPtrMR.cf_tailCall_closure_three_way_witness
+  MiniRustSpec.ClosureFnPtrMR.cf_mixed_fnItem_and_closure_three_way_witness
+  MiniRustSpec.ClosureFnPtrMR.cf_constEvalSelect_closure_three_way_witness
+  MiniRustSpec.ClosureFnPtrMR.cf_finding_0007_parity_three_way_witness
+  MiniRustSpec.ClosureFnPtrMR.cf_env_prepend_three_receiver_modes_witness
+  MiniRustSpec.ClosureFnPtrMR.cf_coercion_fail_closed_witness
+  MiniRustSpec.ClosureFnPtrMR.cf_indirect_call_fail_closed_three_way_witness
+  MiniRustSpec.ClosureFnPtrMR.closure_indirect_call_law_instance_fn
+  MiniRustSpec.ClosureFnPtrMR.closure_indirect_call_law_instance_fnMut
+  MiniRustSpec.ClosureFnPtrMR.closure_indirect_call_law_instance_fnOnce
+  MiniRustSpec.ClosureFnPtrMR.closureFnPtrEntryRel_instance_mach_and_tb
+  MiniRustSpec.ClosureFnPtrMR.closure_indirect_call_correspondence_instance_mach_and_tb
+  MiniRustSpec.ClosureFnPtrMR.closure_typed_sig_instances_mach_and_tb
+  MiniRustSpec.ClosureFnPtrMR.closure_fixedInt_sig_instances_mach_and_tb
+  MiniRustSpec.ClosureFnPtrMR.closure_forged_and_tailCall_law_instances_mach_and_tb
+  MiniRustSpec.ClosureFnPtrMR.cf_ptr_and_usize_abi_divergence_witness
+  MiniRustSpec.ClosureFnPtrMR.cf_abi_divergence_not_closure_specific_witness
+  MiniRustSpec.ClosureFnPtrMR.closure_coercion_widening_identity_general_instances_mach_and_tb
+
+/-! ## `MiniRustSpec.PtrByteCoherenceMR` (`[PTR-BYTE-COHERENCE-AUDIT]`)
+
+Every headline theorem of the pointer-byte fragment coherence (`UCG#558` /
+`rust#148259`) and read-time validity (`Kani#5205`) correspondence, for both
+`V2026_06_01` and `V2026_08_01`: the exact characterizations of both
+authorities, the `Trusted → MiniRust` soundness law, the shared stripping laws,
+the offset-splice strict refinement with its exact gap characterization, the
+wide-pointer and `Kani#5205` laws, the lockstep parity theorems, the
+non-vacuity instantiations, and the kernel-checked witnesses across
+`BasicMemory` and `TreeBorrowsMemory`. -/
+
+#assert_standard_axioms
+  MiniRustSpec.PtrByteCoherenceMR.mrProvM_eq_some_iff
+  MiniRustSpec.PtrByteCoherenceMR.decodePtrProvenanceM_eq_some_iff
+  MiniRustSpec.PtrByteCoherenceMR.decodePtrM_eq
+  MiniRustSpec.PtrByteCoherenceMR.decodePtr_eq_M
+  MiniRustSpec.PtrByteCoherenceMR.decodePtrProvenance_eq_M
+  MiniRustSpec.PtrByteCoherenceMR.encodePtr_eq_M
+  MiniRustSpec.PtrByteCoherenceMR.encodePtrBytes_eq_M
+  MiniRustSpec.PtrByteCoherenceMR.encodePtrM_of_encode
+  MiniRustSpec.PtrByteCoherenceMR.encodePtr_of_encode
+  MiniRustSpec.PtrByteCoherenceMR.endianness_encode_ptr
+  MiniRustSpec.PtrByteCoherenceMR.encodeIntM_usize_of_encode
+  MiniRustSpec.PtrByteCoherenceMR.encodeIntM_usize
+  MiniRustSpec.PtrByteCoherenceMR.encodeWidePtrM_slice_of_encode
+  MiniRustSpec.PtrByteCoherenceMR.encodeWidePtrM_slice_eq
+  MiniRustSpec.PtrByteCoherenceMR.encodeWidePtrM_dyn_of_encode
+  MiniRustSpec.PtrByteCoherenceMR.encodeWidePtrM_dyn_eq
+  MiniRustSpec.PtrByteCoherenceMR.decodeWidePtrM_slice_eq
+  MiniRustSpec.PtrByteCoherenceMR.decodeWidePtrM_dyn_eq
+  MiniRustSpec.PtrByteCoherenceMR.minirust_bool_decodeM_iff
+  MiniRustSpec.PtrByteCoherenceMR.minirust_u8_decodeM
+  MiniRustSpec.PtrByteCoherenceMR.minirust_bool_uninit_decodeM
+  MiniRustSpec.PtrByteCoherenceMR.minirust_u32_decodeM
+  MiniRustSpec.PtrByteCoherenceMR.minirust_char_decodeM_eq
+  MiniRustSpec.PtrByteCoherenceMR.minirust_char_decodeM_iff
+  MiniRustSpec.PtrByteCoherenceMR.minirust_char_uninit_decodeM
+  MiniRustSpec.PtrByteCoherenceMR.tbProv_inj
+  MiniRustSpec.PtrByteCoherenceMR.bmProv_eq_iff
+  MiniRustSpec.PtrByteCoherenceMR.coherent_parity
+  MiniRustSpec.PtrByteCoherenceMR.encode_parity
+  MiniRustSpec.PtrByteCoherenceMR.thinDecode_parity
+  MiniRustSpec.PtrByteCoherenceMR.lockstep_parity
+  MiniRustSpec.PtrByteCoherenceMR.w_lockstep_parity
+  MiniRustSpec.PtrByteCoherenceMR.lockstep_parity_instance
+  MiniRustSpec.PtrByteCoherenceMR.globalAlloc_parity
+  MiniRustSpec.PtrByteCoherenceMR.kani5205_char_parity
+  MiniRustSpec.PtrByteCoherenceMR.ep2_b3_parity_instance
+  MiniRustSpec.PtrByteCoherenceMR.kani5205_bool_parity
+  MiniRustSpec.PtrByteCoherenceMR.ep2_b4_parity_instance
+  MiniRustSpec.PtrByteCoherenceMR.V06.coherent?_eq_some_iff
+  MiniRustSpec.PtrByteCoherenceMR.V06.coherent_decode_agreement
+  MiniRustSpec.PtrByteCoherenceMR.V06.trusted_coherent_implies_minirust_retains
+  MiniRustSpec.PtrByteCoherenceMR.V06.trusted_retains_implies_minirust_retains
+  MiniRustSpec.PtrByteCoherenceMR.V06.converse_gap_iff
+  MiniRustSpec.PtrByteCoherenceMR.V06.offset_splice_trusted_strips
+  MiniRustSpec.PtrByteCoherenceMR.V06.offset_splice_minirust_retains
+  MiniRustSpec.PtrByteCoherenceMR.V06.offset_splice_decode_divergence
+  MiniRustSpec.PtrByteCoherenceMR.V06.permuted_strips_trusted
+  MiniRustSpec.PtrByteCoherenceMR.V06.permuted_strips_minirust
+  MiniRustSpec.PtrByteCoherenceMR.V06.reversal_strips
+  MiniRustSpec.PtrByteCoherenceMR.V06.swap01_strips
+  MiniRustSpec.PtrByteCoherenceMR.V06.dupHead_strips
+  MiniRustSpec.PtrByteCoherenceMR.V06.w1_transforms_decode_strips
+  MiniRustSpec.PtrByteCoherenceMR.V06.mixed_provenance_strips_trusted
+  MiniRustSpec.PtrByteCoherenceMR.V06.mixed_provenance_strips_minirust
+  MiniRustSpec.PtrByteCoherenceMR.V06.missing_provenance_strips_trusted
+  MiniRustSpec.PtrByteCoherenceMR.V06.missing_provenance_strips_minirust
+  MiniRustSpec.PtrByteCoherenceMR.V06.uninit_rejected_trusted
+  MiniRustSpec.PtrByteCoherenceMR.V06.uninit_rejected_minirust
+  MiniRustSpec.PtrByteCoherenceMR.V06.proj_encodePtrBytes
+  MiniRustSpec.PtrByteCoherenceMR.V06.encodePtrM_proj
+  MiniRustSpec.PtrByteCoherenceMR.V06.encodePtr_proj
+  MiniRustSpec.PtrByteCoherenceMR.V06.decodePtrM_proj_encodePtrBytes
+  MiniRustSpec.PtrByteCoherenceMR.V06.thinDecode_encodePtrBytes
+  MiniRustSpec.PtrByteCoherenceMR.V06.decodePtrBytesNoForge_thin
+  MiniRustSpec.PtrByteCoherenceMR.V06.scalarLayoutPtr_coherent
+  MiniRustSpec.PtrByteCoherenceMR.V06.scalarLayoutPtr_incoherent
+  MiniRustSpec.PtrByteCoherenceMR.V06.scalarLayoutPtr_union_coherent
+  MiniRustSpec.PtrByteCoherenceMR.V06.scalarLayoutPtr_union_incoherent
+  MiniRustSpec.PtrByteCoherenceMR.V06.scalarLayoutNonPtr_strictUb_rejects_prov
+  MiniRustSpec.PtrByteCoherenceMR.V06.encodeUntyped_ptr
+  MiniRustSpec.PtrByteCoherenceMR.V06.encodeValueToBytes_thinPtr
+  MiniRustSpec.PtrByteCoherenceMR.V06.rawCarrier_roundtrip
+  MiniRustSpec.PtrByteCoherenceMR.V06.rawCarrier_ptr_roundtrip
+  MiniRustSpec.PtrByteCoherenceMR.V06.decodePtrBytesNoForge_slice
+  MiniRustSpec.PtrByteCoherenceMR.V06.decodePtrBytesNoForge_str
+  MiniRustSpec.PtrByteCoherenceMR.V06.decodePtrBytesNoForge_dyn
+  MiniRustSpec.PtrByteCoherenceMR.V06.slice_meta_with_provenance_rejected
+  MiniRustSpec.PtrByteCoherenceMR.V06.encodeWidePtrM_slice_proj
+  MiniRustSpec.PtrByteCoherenceMR.V06.encodeWidePtrM_dyn_proj
+  MiniRustSpec.PtrByteCoherenceMR.V06.coherent_wide_slice_decode_agreement
+  MiniRustSpec.PtrByteCoherenceMR.V06.coherent_wide_dyn_decode_agreement
+  MiniRustSpec.PtrByteCoherenceMR.V06.swapped_wide_slice_div
+  MiniRustSpec.PtrByteCoherenceMR.V06.minirust_bool_invalid
+  MiniRustSpec.PtrByteCoherenceMR.V06.minirust_u8_valid
+  MiniRustSpec.PtrByteCoherenceMR.V06.kani5205_bool_correspondence_M
+  MiniRustSpec.PtrByteCoherenceMR.V06.w_roundtrip
+  MiniRustSpec.PtrByteCoherenceMR.V06.w_ucg558_w1
+  MiniRustSpec.PtrByteCoherenceMR.V06.w_mixed_missing_uninit
+  MiniRustSpec.PtrByteCoherenceMR.V06.w_offset_splice_p_p4
+  MiniRustSpec.PtrByteCoherenceMR.V06.w_offset_splice_p_p256
+  MiniRustSpec.PtrByteCoherenceMR.V06.w_basic_memory_tag_blind
+  MiniRustSpec.PtrByteCoherenceMR.V06.w_wide_slice
+  MiniRustSpec.PtrByteCoherenceMR.V06.w_wide_swapped_halves
+  MiniRustSpec.PtrByteCoherenceMR.V06.w_wide_dyn
+  MiniRustSpec.PtrByteCoherenceMR.V06.w_kani5205_bool
+  MiniRustSpec.PtrByteCoherenceMR.V06.w_kani5205_char
+  MiniRustSpec.PtrByteCoherenceMR.V06.kani5205_char_divergence
+  MiniRustSpec.PtrByteCoherenceMR.V06.kani5205_char_divergence_instance
+  MiniRustSpec.PtrByteCoherenceMR.V06.kani5205_char_correspondence_M
+  MiniRustSpec.PtrByteCoherenceMR.V06.w_kani5205_char_enum_instance
+  MiniRustSpec.PtrByteCoherenceMR.V06.globalAlloc_reloc_correspondence_M
+  MiniRustSpec.PtrByteCoherenceMR.V06.globalAlloc_misaligned_reloc_strips_M
+  MiniRustSpec.PtrByteCoherenceMR.V06.w_mr_global_reloc_and_copyMemory
+  MiniRustSpec.PtrByteCoherenceMR.V06.w_kani5205_unaligned_and_maybeuninit
+  MiniRustSpec.PtrByteCoherenceMR.V06.coherent_decode_agreement_instance
+  MiniRustSpec.PtrByteCoherenceMR.V06.encode_roundtrip_instance
+  MiniRustSpec.PtrByteCoherenceMR.V06.rawCarrier_ptr_roundtrip_instance
+  MiniRustSpec.PtrByteCoherenceMR.V06.strip_laws_instance
+  MiniRustSpec.PtrByteCoherenceMR.V06.offset_splice_instance
+  MiniRustSpec.PtrByteCoherenceMR.V06.wide_and_bool_instance
+  MiniRustSpec.PtrByteCoherenceMR.V06.ep2_b1_mr_non_vacuity_instances
+  MiniRustSpec.PtrByteCoherenceMR.V06.ep2_b2_mr_non_vacuity_instances
+  MiniRustSpec.PtrByteCoherenceMR.V06.ep2_b3_mr_non_vacuity_instances
+  MiniRustSpec.PtrByteCoherenceMR.V08.coherent?_eq_some_iff
+  MiniRustSpec.PtrByteCoherenceMR.V08.coherent_decode_agreement
+  MiniRustSpec.PtrByteCoherenceMR.V08.trusted_coherent_implies_minirust_retains
+  MiniRustSpec.PtrByteCoherenceMR.V08.trusted_retains_implies_minirust_retains
+  MiniRustSpec.PtrByteCoherenceMR.V08.converse_gap_iff
+  MiniRustSpec.PtrByteCoherenceMR.V08.offset_splice_trusted_strips
+  MiniRustSpec.PtrByteCoherenceMR.V08.offset_splice_minirust_retains
+  MiniRustSpec.PtrByteCoherenceMR.V08.offset_splice_decode_divergence
+  MiniRustSpec.PtrByteCoherenceMR.V08.permuted_strips_trusted
+  MiniRustSpec.PtrByteCoherenceMR.V08.permuted_strips_minirust
+  MiniRustSpec.PtrByteCoherenceMR.V08.reversal_strips
+  MiniRustSpec.PtrByteCoherenceMR.V08.swap01_strips
+  MiniRustSpec.PtrByteCoherenceMR.V08.dupHead_strips
+  MiniRustSpec.PtrByteCoherenceMR.V08.w1_transforms_decode_strips
+  MiniRustSpec.PtrByteCoherenceMR.V08.mixed_provenance_strips_trusted
+  MiniRustSpec.PtrByteCoherenceMR.V08.mixed_provenance_strips_minirust
+  MiniRustSpec.PtrByteCoherenceMR.V08.missing_provenance_strips_trusted
+  MiniRustSpec.PtrByteCoherenceMR.V08.missing_provenance_strips_minirust
+  MiniRustSpec.PtrByteCoherenceMR.V08.uninit_rejected_trusted
+  MiniRustSpec.PtrByteCoherenceMR.V08.uninit_rejected_minirust
+  MiniRustSpec.PtrByteCoherenceMR.V08.proj_encodePtrBytes
+  MiniRustSpec.PtrByteCoherenceMR.V08.encodePtrM_proj
+  MiniRustSpec.PtrByteCoherenceMR.V08.encodePtr_proj
+  MiniRustSpec.PtrByteCoherenceMR.V08.decodePtrM_proj_encodePtrBytes
+  MiniRustSpec.PtrByteCoherenceMR.V08.thinDecode_encodePtrBytes
+  MiniRustSpec.PtrByteCoherenceMR.V08.decodePtrBytesNoForge_thin
+  MiniRustSpec.PtrByteCoherenceMR.V08.scalarLayoutPtr_coherent
+  MiniRustSpec.PtrByteCoherenceMR.V08.scalarLayoutPtr_incoherent
+  MiniRustSpec.PtrByteCoherenceMR.V08.scalarLayoutPtr_union_coherent
+  MiniRustSpec.PtrByteCoherenceMR.V08.scalarLayoutPtr_union_incoherent
+  MiniRustSpec.PtrByteCoherenceMR.V08.scalarLayoutNonPtr_strictUb_rejects_prov
+  MiniRustSpec.PtrByteCoherenceMR.V08.encodeUntyped_ptr
+  MiniRustSpec.PtrByteCoherenceMR.V08.encodeValueToBytes_thinPtr
+  MiniRustSpec.PtrByteCoherenceMR.V08.rawCarrier_roundtrip
+  MiniRustSpec.PtrByteCoherenceMR.V08.rawCarrier_ptr_roundtrip
+  MiniRustSpec.PtrByteCoherenceMR.V08.decodePtrBytesNoForge_slice
+  MiniRustSpec.PtrByteCoherenceMR.V08.decodePtrBytesNoForge_str
+  MiniRustSpec.PtrByteCoherenceMR.V08.decodePtrBytesNoForge_dyn
+  MiniRustSpec.PtrByteCoherenceMR.V08.slice_meta_with_provenance_rejected
+  MiniRustSpec.PtrByteCoherenceMR.V08.encodeWidePtrM_slice_proj
+  MiniRustSpec.PtrByteCoherenceMR.V08.encodeWidePtrM_dyn_proj
+  MiniRustSpec.PtrByteCoherenceMR.V08.coherent_wide_slice_decode_agreement
+  MiniRustSpec.PtrByteCoherenceMR.V08.coherent_wide_dyn_decode_agreement
+  MiniRustSpec.PtrByteCoherenceMR.V08.swapped_wide_slice_div
+  MiniRustSpec.PtrByteCoherenceMR.V08.minirust_bool_invalid
+  MiniRustSpec.PtrByteCoherenceMR.V08.minirust_u8_valid
+  MiniRustSpec.PtrByteCoherenceMR.V08.kani5205_bool_correspondence_M
+  MiniRustSpec.PtrByteCoherenceMR.V08.w_roundtrip
+  MiniRustSpec.PtrByteCoherenceMR.V08.w_ucg558_w1
+  MiniRustSpec.PtrByteCoherenceMR.V08.w_mixed_missing_uninit
+  MiniRustSpec.PtrByteCoherenceMR.V08.w_offset_splice_p_p4
+  MiniRustSpec.PtrByteCoherenceMR.V08.w_offset_splice_p_p256
+  MiniRustSpec.PtrByteCoherenceMR.V08.w_basic_memory_tag_blind
+  MiniRustSpec.PtrByteCoherenceMR.V08.w_wide_slice
+  MiniRustSpec.PtrByteCoherenceMR.V08.w_wide_swapped_halves
+  MiniRustSpec.PtrByteCoherenceMR.V08.w_wide_dyn
+  MiniRustSpec.PtrByteCoherenceMR.V08.w_kani5205_bool
+  MiniRustSpec.PtrByteCoherenceMR.V08.w_kani5205_char
+  MiniRustSpec.PtrByteCoherenceMR.V08.kani5205_char_divergence
+  MiniRustSpec.PtrByteCoherenceMR.V08.kani5205_char_divergence_instance
+  MiniRustSpec.PtrByteCoherenceMR.V08.kani5205_char_correspondence_M
+  MiniRustSpec.PtrByteCoherenceMR.V08.w_kani5205_char_enum_instance
+  MiniRustSpec.PtrByteCoherenceMR.V08.globalAlloc_reloc_correspondence_M
+  MiniRustSpec.PtrByteCoherenceMR.V08.globalAlloc_misaligned_reloc_strips_M
+  MiniRustSpec.PtrByteCoherenceMR.V08.w_mr_global_reloc_and_copyMemory
+  MiniRustSpec.PtrByteCoherenceMR.V08.w_kani5205_unaligned_and_maybeuninit
+  MiniRustSpec.PtrByteCoherenceMR.V08.coherent_decode_agreement_instance
+  MiniRustSpec.PtrByteCoherenceMR.V08.encode_roundtrip_instance
+  MiniRustSpec.PtrByteCoherenceMR.V08.rawCarrier_ptr_roundtrip_instance
+  MiniRustSpec.PtrByteCoherenceMR.V08.strip_laws_instance
+  MiniRustSpec.PtrByteCoherenceMR.V08.offset_splice_instance
+  MiniRustSpec.PtrByteCoherenceMR.V08.wide_and_bool_instance
+  MiniRustSpec.PtrByteCoherenceMR.V08.ep2_b1_mr_non_vacuity_instances
+  MiniRustSpec.PtrByteCoherenceMR.V08.ep2_b2_mr_non_vacuity_instances
+  MiniRustSpec.PtrByteCoherenceMR.V08.ep2_b3_mr_non_vacuity_instances
+
+#check_theorem_deps "[PTR-BYTE-COHERENCE-AUDIT]"
+  MiniRustSpec.PtrByteCoherenceMR.mrProvM_eq_some_iff
+  MiniRustSpec.PtrByteCoherenceMR.decodePtrProvenanceM_eq_some_iff
+  MiniRustSpec.PtrByteCoherenceMR.decodePtrM_eq
+  MiniRustSpec.PtrByteCoherenceMR.decodePtr_eq_M
+  MiniRustSpec.PtrByteCoherenceMR.decodePtrProvenance_eq_M
+  MiniRustSpec.PtrByteCoherenceMR.encodePtr_eq_M
+  MiniRustSpec.PtrByteCoherenceMR.encodePtrBytes_eq_M
+  MiniRustSpec.PtrByteCoherenceMR.encodePtrM_of_encode
+  MiniRustSpec.PtrByteCoherenceMR.encodePtr_of_encode
+  MiniRustSpec.PtrByteCoherenceMR.endianness_encode_ptr
+  MiniRustSpec.PtrByteCoherenceMR.encodeIntM_usize_of_encode
+  MiniRustSpec.PtrByteCoherenceMR.encodeIntM_usize
+  MiniRustSpec.PtrByteCoherenceMR.encodeWidePtrM_slice_of_encode
+  MiniRustSpec.PtrByteCoherenceMR.encodeWidePtrM_slice_eq
+  MiniRustSpec.PtrByteCoherenceMR.encodeWidePtrM_dyn_of_encode
+  MiniRustSpec.PtrByteCoherenceMR.encodeWidePtrM_dyn_eq
+  MiniRustSpec.PtrByteCoherenceMR.decodeWidePtrM_slice_eq
+  MiniRustSpec.PtrByteCoherenceMR.decodeWidePtrM_dyn_eq
+  MiniRustSpec.PtrByteCoherenceMR.minirust_bool_decodeM_iff
+  MiniRustSpec.PtrByteCoherenceMR.minirust_u8_decodeM
+  MiniRustSpec.PtrByteCoherenceMR.minirust_bool_uninit_decodeM
+  MiniRustSpec.PtrByteCoherenceMR.minirust_u32_decodeM
+  MiniRustSpec.PtrByteCoherenceMR.minirust_char_decodeM_eq
+  MiniRustSpec.PtrByteCoherenceMR.minirust_char_decodeM_iff
+  MiniRustSpec.PtrByteCoherenceMR.minirust_char_uninit_decodeM
+  MiniRustSpec.PtrByteCoherenceMR.tbProv_inj
+  MiniRustSpec.PtrByteCoherenceMR.bmProv_eq_iff
+  MiniRustSpec.PtrByteCoherenceMR.coherent_parity
+  MiniRustSpec.PtrByteCoherenceMR.encode_parity
+  MiniRustSpec.PtrByteCoherenceMR.thinDecode_parity
+  MiniRustSpec.PtrByteCoherenceMR.lockstep_parity
+  MiniRustSpec.PtrByteCoherenceMR.w_lockstep_parity
+  MiniRustSpec.PtrByteCoherenceMR.lockstep_parity_instance
+  MiniRustSpec.PtrByteCoherenceMR.globalAlloc_parity
+  MiniRustSpec.PtrByteCoherenceMR.kani5205_char_parity
+  MiniRustSpec.PtrByteCoherenceMR.ep2_b3_parity_instance
+  MiniRustSpec.PtrByteCoherenceMR.kani5205_bool_parity
+  MiniRustSpec.PtrByteCoherenceMR.ep2_b4_parity_instance
+  MiniRustSpec.PtrByteCoherenceMR.V06.coherent?_eq_some_iff
+  MiniRustSpec.PtrByteCoherenceMR.V06.coherent_decode_agreement
+  MiniRustSpec.PtrByteCoherenceMR.V06.trusted_coherent_implies_minirust_retains
+  MiniRustSpec.PtrByteCoherenceMR.V06.trusted_retains_implies_minirust_retains
+  MiniRustSpec.PtrByteCoherenceMR.V06.converse_gap_iff
+  MiniRustSpec.PtrByteCoherenceMR.V06.offset_splice_trusted_strips
+  MiniRustSpec.PtrByteCoherenceMR.V06.offset_splice_minirust_retains
+  MiniRustSpec.PtrByteCoherenceMR.V06.offset_splice_decode_divergence
+  MiniRustSpec.PtrByteCoherenceMR.V06.permuted_strips_trusted
+  MiniRustSpec.PtrByteCoherenceMR.V06.permuted_strips_minirust
+  MiniRustSpec.PtrByteCoherenceMR.V06.reversal_strips
+  MiniRustSpec.PtrByteCoherenceMR.V06.swap01_strips
+  MiniRustSpec.PtrByteCoherenceMR.V06.dupHead_strips
+  MiniRustSpec.PtrByteCoherenceMR.V06.w1_transforms_decode_strips
+  MiniRustSpec.PtrByteCoherenceMR.V06.mixed_provenance_strips_trusted
+  MiniRustSpec.PtrByteCoherenceMR.V06.mixed_provenance_strips_minirust
+  MiniRustSpec.PtrByteCoherenceMR.V06.missing_provenance_strips_trusted
+  MiniRustSpec.PtrByteCoherenceMR.V06.missing_provenance_strips_minirust
+  MiniRustSpec.PtrByteCoherenceMR.V06.uninit_rejected_trusted
+  MiniRustSpec.PtrByteCoherenceMR.V06.uninit_rejected_minirust
+  MiniRustSpec.PtrByteCoherenceMR.V06.proj_encodePtrBytes
+  MiniRustSpec.PtrByteCoherenceMR.V06.encodePtrM_proj
+  MiniRustSpec.PtrByteCoherenceMR.V06.encodePtr_proj
+  MiniRustSpec.PtrByteCoherenceMR.V06.decodePtrM_proj_encodePtrBytes
+  MiniRustSpec.PtrByteCoherenceMR.V06.thinDecode_encodePtrBytes
+  MiniRustSpec.PtrByteCoherenceMR.V06.decodePtrBytesNoForge_thin
+  MiniRustSpec.PtrByteCoherenceMR.V06.scalarLayoutPtr_coherent
+  MiniRustSpec.PtrByteCoherenceMR.V06.scalarLayoutPtr_incoherent
+  MiniRustSpec.PtrByteCoherenceMR.V06.scalarLayoutPtr_union_coherent
+  MiniRustSpec.PtrByteCoherenceMR.V06.scalarLayoutPtr_union_incoherent
+  MiniRustSpec.PtrByteCoherenceMR.V06.scalarLayoutNonPtr_strictUb_rejects_prov
+  MiniRustSpec.PtrByteCoherenceMR.V06.encodeUntyped_ptr
+  MiniRustSpec.PtrByteCoherenceMR.V06.encodeValueToBytes_thinPtr
+  MiniRustSpec.PtrByteCoherenceMR.V06.rawCarrier_roundtrip
+  MiniRustSpec.PtrByteCoherenceMR.V06.rawCarrier_ptr_roundtrip
+  MiniRustSpec.PtrByteCoherenceMR.V06.decodePtrBytesNoForge_slice
+  MiniRustSpec.PtrByteCoherenceMR.V06.decodePtrBytesNoForge_str
+  MiniRustSpec.PtrByteCoherenceMR.V06.decodePtrBytesNoForge_dyn
+  MiniRustSpec.PtrByteCoherenceMR.V06.slice_meta_with_provenance_rejected
+  MiniRustSpec.PtrByteCoherenceMR.V06.encodeWidePtrM_slice_proj
+  MiniRustSpec.PtrByteCoherenceMR.V06.encodeWidePtrM_dyn_proj
+  MiniRustSpec.PtrByteCoherenceMR.V06.coherent_wide_slice_decode_agreement
+  MiniRustSpec.PtrByteCoherenceMR.V06.coherent_wide_dyn_decode_agreement
+  MiniRustSpec.PtrByteCoherenceMR.V06.swapped_wide_slice_div
+  MiniRustSpec.PtrByteCoherenceMR.V06.minirust_bool_invalid
+  MiniRustSpec.PtrByteCoherenceMR.V06.minirust_u8_valid
+  MiniRustSpec.PtrByteCoherenceMR.V06.kani5205_bool_correspondence_M
+  MiniRustSpec.PtrByteCoherenceMR.V06.w_roundtrip
+  MiniRustSpec.PtrByteCoherenceMR.V06.w_ucg558_w1
+  MiniRustSpec.PtrByteCoherenceMR.V06.w_mixed_missing_uninit
+  MiniRustSpec.PtrByteCoherenceMR.V06.w_offset_splice_p_p4
+  MiniRustSpec.PtrByteCoherenceMR.V06.w_offset_splice_p_p256
+  MiniRustSpec.PtrByteCoherenceMR.V06.w_basic_memory_tag_blind
+  MiniRustSpec.PtrByteCoherenceMR.V06.w_wide_slice
+  MiniRustSpec.PtrByteCoherenceMR.V06.w_wide_swapped_halves
+  MiniRustSpec.PtrByteCoherenceMR.V06.w_wide_dyn
+  MiniRustSpec.PtrByteCoherenceMR.V06.w_kani5205_bool
+  MiniRustSpec.PtrByteCoherenceMR.V06.w_kani5205_char
+  MiniRustSpec.PtrByteCoherenceMR.V06.kani5205_char_divergence
+  MiniRustSpec.PtrByteCoherenceMR.V06.kani5205_char_divergence_instance
+  MiniRustSpec.PtrByteCoherenceMR.V06.kani5205_char_correspondence_M
+  MiniRustSpec.PtrByteCoherenceMR.V06.w_kani5205_char_enum_instance
+  MiniRustSpec.PtrByteCoherenceMR.V06.globalAlloc_reloc_correspondence_M
+  MiniRustSpec.PtrByteCoherenceMR.V06.globalAlloc_misaligned_reloc_strips_M
+  MiniRustSpec.PtrByteCoherenceMR.V06.w_mr_global_reloc_and_copyMemory
+  MiniRustSpec.PtrByteCoherenceMR.V06.w_kani5205_unaligned_and_maybeuninit
+  MiniRustSpec.PtrByteCoherenceMR.V06.coherent_decode_agreement_instance
+  MiniRustSpec.PtrByteCoherenceMR.V06.encode_roundtrip_instance
+  MiniRustSpec.PtrByteCoherenceMR.V06.rawCarrier_ptr_roundtrip_instance
+  MiniRustSpec.PtrByteCoherenceMR.V06.strip_laws_instance
+  MiniRustSpec.PtrByteCoherenceMR.V06.offset_splice_instance
+  MiniRustSpec.PtrByteCoherenceMR.V06.wide_and_bool_instance
+  MiniRustSpec.PtrByteCoherenceMR.V06.ep2_b1_mr_non_vacuity_instances
+  MiniRustSpec.PtrByteCoherenceMR.V06.ep2_b2_mr_non_vacuity_instances
+  MiniRustSpec.PtrByteCoherenceMR.V06.ep2_b3_mr_non_vacuity_instances
+  MiniRustSpec.PtrByteCoherenceMR.V08.coherent?_eq_some_iff
+  MiniRustSpec.PtrByteCoherenceMR.V08.coherent_decode_agreement
+  MiniRustSpec.PtrByteCoherenceMR.V08.trusted_coherent_implies_minirust_retains
+  MiniRustSpec.PtrByteCoherenceMR.V08.trusted_retains_implies_minirust_retains
+  MiniRustSpec.PtrByteCoherenceMR.V08.converse_gap_iff
+  MiniRustSpec.PtrByteCoherenceMR.V08.offset_splice_trusted_strips
+  MiniRustSpec.PtrByteCoherenceMR.V08.offset_splice_minirust_retains
+  MiniRustSpec.PtrByteCoherenceMR.V08.offset_splice_decode_divergence
+  MiniRustSpec.PtrByteCoherenceMR.V08.permuted_strips_trusted
+  MiniRustSpec.PtrByteCoherenceMR.V08.permuted_strips_minirust
+  MiniRustSpec.PtrByteCoherenceMR.V08.reversal_strips
+  MiniRustSpec.PtrByteCoherenceMR.V08.swap01_strips
+  MiniRustSpec.PtrByteCoherenceMR.V08.dupHead_strips
+  MiniRustSpec.PtrByteCoherenceMR.V08.w1_transforms_decode_strips
+  MiniRustSpec.PtrByteCoherenceMR.V08.mixed_provenance_strips_trusted
+  MiniRustSpec.PtrByteCoherenceMR.V08.mixed_provenance_strips_minirust
+  MiniRustSpec.PtrByteCoherenceMR.V08.missing_provenance_strips_trusted
+  MiniRustSpec.PtrByteCoherenceMR.V08.missing_provenance_strips_minirust
+  MiniRustSpec.PtrByteCoherenceMR.V08.uninit_rejected_trusted
+  MiniRustSpec.PtrByteCoherenceMR.V08.uninit_rejected_minirust
+  MiniRustSpec.PtrByteCoherenceMR.V08.proj_encodePtrBytes
+  MiniRustSpec.PtrByteCoherenceMR.V08.encodePtrM_proj
+  MiniRustSpec.PtrByteCoherenceMR.V08.encodePtr_proj
+  MiniRustSpec.PtrByteCoherenceMR.V08.decodePtrM_proj_encodePtrBytes
+  MiniRustSpec.PtrByteCoherenceMR.V08.thinDecode_encodePtrBytes
+  MiniRustSpec.PtrByteCoherenceMR.V08.decodePtrBytesNoForge_thin
+  MiniRustSpec.PtrByteCoherenceMR.V08.scalarLayoutPtr_coherent
+  MiniRustSpec.PtrByteCoherenceMR.V08.scalarLayoutPtr_incoherent
+  MiniRustSpec.PtrByteCoherenceMR.V08.scalarLayoutPtr_union_coherent
+  MiniRustSpec.PtrByteCoherenceMR.V08.scalarLayoutPtr_union_incoherent
+  MiniRustSpec.PtrByteCoherenceMR.V08.scalarLayoutNonPtr_strictUb_rejects_prov
+  MiniRustSpec.PtrByteCoherenceMR.V08.encodeUntyped_ptr
+  MiniRustSpec.PtrByteCoherenceMR.V08.encodeValueToBytes_thinPtr
+  MiniRustSpec.PtrByteCoherenceMR.V08.rawCarrier_roundtrip
+  MiniRustSpec.PtrByteCoherenceMR.V08.rawCarrier_ptr_roundtrip
+  MiniRustSpec.PtrByteCoherenceMR.V08.decodePtrBytesNoForge_slice
+  MiniRustSpec.PtrByteCoherenceMR.V08.decodePtrBytesNoForge_str
+  MiniRustSpec.PtrByteCoherenceMR.V08.decodePtrBytesNoForge_dyn
+  MiniRustSpec.PtrByteCoherenceMR.V08.slice_meta_with_provenance_rejected
+  MiniRustSpec.PtrByteCoherenceMR.V08.encodeWidePtrM_slice_proj
+  MiniRustSpec.PtrByteCoherenceMR.V08.encodeWidePtrM_dyn_proj
+  MiniRustSpec.PtrByteCoherenceMR.V08.coherent_wide_slice_decode_agreement
+  MiniRustSpec.PtrByteCoherenceMR.V08.coherent_wide_dyn_decode_agreement
+  MiniRustSpec.PtrByteCoherenceMR.V08.swapped_wide_slice_div
+  MiniRustSpec.PtrByteCoherenceMR.V08.minirust_bool_invalid
+  MiniRustSpec.PtrByteCoherenceMR.V08.minirust_u8_valid
+  MiniRustSpec.PtrByteCoherenceMR.V08.kani5205_bool_correspondence_M
+  MiniRustSpec.PtrByteCoherenceMR.V08.w_roundtrip
+  MiniRustSpec.PtrByteCoherenceMR.V08.w_ucg558_w1
+  MiniRustSpec.PtrByteCoherenceMR.V08.w_mixed_missing_uninit
+  MiniRustSpec.PtrByteCoherenceMR.V08.w_offset_splice_p_p4
+  MiniRustSpec.PtrByteCoherenceMR.V08.w_offset_splice_p_p256
+  MiniRustSpec.PtrByteCoherenceMR.V08.w_basic_memory_tag_blind
+  MiniRustSpec.PtrByteCoherenceMR.V08.w_wide_slice
+  MiniRustSpec.PtrByteCoherenceMR.V08.w_wide_swapped_halves
+  MiniRustSpec.PtrByteCoherenceMR.V08.w_wide_dyn
+  MiniRustSpec.PtrByteCoherenceMR.V08.w_kani5205_bool
+  MiniRustSpec.PtrByteCoherenceMR.V08.w_kani5205_char
+  MiniRustSpec.PtrByteCoherenceMR.V08.kani5205_char_divergence
+  MiniRustSpec.PtrByteCoherenceMR.V08.kani5205_char_divergence_instance
+  MiniRustSpec.PtrByteCoherenceMR.V08.kani5205_char_correspondence_M
+  MiniRustSpec.PtrByteCoherenceMR.V08.w_kani5205_char_enum_instance
+  MiniRustSpec.PtrByteCoherenceMR.V08.globalAlloc_reloc_correspondence_M
+  MiniRustSpec.PtrByteCoherenceMR.V08.globalAlloc_misaligned_reloc_strips_M
+  MiniRustSpec.PtrByteCoherenceMR.V08.w_mr_global_reloc_and_copyMemory
+  MiniRustSpec.PtrByteCoherenceMR.V08.w_kani5205_unaligned_and_maybeuninit
+  MiniRustSpec.PtrByteCoherenceMR.V08.coherent_decode_agreement_instance
+  MiniRustSpec.PtrByteCoherenceMR.V08.encode_roundtrip_instance
+  MiniRustSpec.PtrByteCoherenceMR.V08.rawCarrier_ptr_roundtrip_instance
+  MiniRustSpec.PtrByteCoherenceMR.V08.strip_laws_instance
+  MiniRustSpec.PtrByteCoherenceMR.V08.offset_splice_instance
+  MiniRustSpec.PtrByteCoherenceMR.V08.wide_and_bool_instance
+  MiniRustSpec.PtrByteCoherenceMR.V08.ep2_b1_mr_non_vacuity_instances
+  MiniRustSpec.PtrByteCoherenceMR.V08.ep2_b2_mr_non_vacuity_instances
+  MiniRustSpec.PtrByteCoherenceMR.V08.ep2_b3_mr_non_vacuity_instances
+
+-- Explicit statement-type pins for key MiniRustSpec.PtrByteCoherenceMR theorems
+-- (matching LeanMiriSpec/Audit.lean statement-pin rigor across V06 & V08):
+example {M : Type} [MiniRustSpec.Gen.Memory M] [MiniRustSpec.Interp.MemoryOps M]
+    (c : Nat) (hc : c < 2 ^ 32) :
+    ((∃ v, MiniRustSpec.Interp.Type.decodeM (M := M) MiniRustSpec.PtrByteCoherenceMR.minirustCharType
+        ((MiniRustSpec.Interp.leBytes c 4).map (fun b => MiniRustSpec.Gen.AbstractByte.Init b none)) = .ok (some v)) ↔
+      (c < 0xD800 ∨ (0xE000 ≤ c ∧ c ≤ 0x10FFFF))) :=
+  MiniRustSpec.PtrByteCoherenceMR.minirust_char_decodeM_iff (M := M) c hc
+
+example {M : Type} [MiniRustSpec.Gen.Memory M] [MiniRustSpec.Interp.MemoryOps M]
+    (pv : Nat → Nat → MiniRustSpec.Gen.Memory.Provenance M)
+    (layouts : Trusted.Rustc.V2026_06_01.Layout.LayoutTable)
+    (tyChar : Trusted.Rustc.V2026_06_01.MirAst.Ty) (hty : tyChar.kind = .char)
+    (c : Nat) (hc : c < 2 ^ 32) :
+    let bs := Trusted.Rustc.V2026_06_01.MirSemantics.encodePlainLittleEndianBytes c 4
+    Trusted.Rustc.V2026_06_01.MirSemantics.decodeUntypedStorageBytes
+      Trusted.Rustc.V2026_06_01.MirSemantics.defaultCodecFuel layouts tyChar bs = some (.scalar ⟨c, 4⟩) ∧
+    ((Trusted.Rustc.V2026_06_01.MirSemantics.decodeTypedValueFromBytes
+        Trusted.Rustc.V2026_06_01.MirSemantics.defaultCodecFuel layouts tyChar bs).isSome = true ↔
+      ∃ v, MiniRustSpec.Interp.Type.decodeM (M := M) MiniRustSpec.PtrByteCoherenceMR.minirustCharType
+        (MiniRustSpec.PtrByteCoherenceMR.V06.projBytes pv bs) = .ok (some v)) ∧
+    (Trusted.Rustc.V2026_06_01.MirSemantics.validateValueForTy? layouts (some tyChar) (.scalar ⟨c, 4⟩) = true ↔
+      ∃ v, MiniRustSpec.Interp.Type.decodeM (M := M) MiniRustSpec.PtrByteCoherenceMR.minirustCharType
+        (MiniRustSpec.PtrByteCoherenceMR.V06.projBytes pv bs) = .ok (some v)) :=
+  MiniRustSpec.PtrByteCoherenceMR.V06.kani5205_char_correspondence_M (M := M) pv layouts tyChar hty c hc
+
+example {M : Type} [MiniRustSpec.Gen.Memory M] [MiniRustSpec.Interp.MemoryOps M]
+    (pv : Nat → Nat → MiniRustSpec.Gen.Memory.Provenance M)
+    (layouts : Trusted.Rustc.V2026_08_01.Layout.LayoutTable)
+    (tyChar : Trusted.Rustc.V2026_08_01.MirAst.Ty) (hty : tyChar.kind = .char)
+    (c : Nat) (hc : c < 2 ^ 32) :
+    let bs := Trusted.Rustc.V2026_08_01.MirSemantics.encodePlainLittleEndianBytes c 4
+    Trusted.Rustc.V2026_08_01.MirSemantics.decodeUntypedStorageBytes
+      Trusted.Rustc.V2026_08_01.MirSemantics.defaultCodecFuel layouts tyChar bs = some (.scalar ⟨c, 4⟩) ∧
+    ((Trusted.Rustc.V2026_08_01.MirSemantics.decodeTypedValueFromBytes
+        Trusted.Rustc.V2026_08_01.MirSemantics.defaultCodecFuel layouts tyChar bs).isSome = true ↔
+      ∃ v, MiniRustSpec.Interp.Type.decodeM (M := M) MiniRustSpec.PtrByteCoherenceMR.minirustCharType
+        (MiniRustSpec.PtrByteCoherenceMR.V08.projBytes pv bs) = .ok (some v)) ∧
+    (Trusted.Rustc.V2026_08_01.MirSemantics.validateValueForTy? layouts (some tyChar) (.scalar ⟨c, 4⟩) = true ↔
+      ∃ v, MiniRustSpec.Interp.Type.decodeM (M := M) MiniRustSpec.PtrByteCoherenceMR.minirustCharType
+        (MiniRustSpec.PtrByteCoherenceMR.V08.projBytes pv bs) = .ok (some v)) :=
+  MiniRustSpec.PtrByteCoherenceMR.V08.kani5205_char_correspondence_M (M := M) pv layouts tyChar hty c hc
+
+example {M : Type} [MiniRustSpec.Gen.Memory M] [MiniRustSpec.Interp.MemoryOps M]
+    (pv : Nat → Nat → MiniRustSpec.Gen.Memory.Provenance M) (isRef : Bool) (pb : Nat)
+    (bs : List Trusted.Rustc.V2026_06_01.MirSemantics.AbstractByte) :
+    MiniRustSpec.PtrByteCoherenceMR.V08.projBytes pv (bs.map MiniRustSpec.PtrByteCoherenceMR.byte68) =
+      MiniRustSpec.PtrByteCoherenceMR.V06.projBytes pv bs ∧
+    (Trusted.Rustc.V2026_08_01.MirSemantics.abstractBytesCoherentPtrProv?
+        (bs.map MiniRustSpec.PtrByteCoherenceMR.byte68)).isSome =
+      (Trusted.Rustc.V2026_06_01.MirSemantics.abstractBytesCoherentPtrProv? bs).isSome ∧
+    MiniRustSpec.PtrByteCoherenceMR.thinView08
+        (MiniRustSpec.PtrByteCoherenceMR.V08.thinDecode isRef pb
+          (bs.map MiniRustSpec.PtrByteCoherenceMR.byte68)) =
+      MiniRustSpec.PtrByteCoherenceMR.thinView06
+        (MiniRustSpec.PtrByteCoherenceMR.V06.thinDecode isRef pb bs) ∧
+    MiniRustSpec.PtrByteCoherenceMR.mrProvM M
+        (MiniRustSpec.PtrByteCoherenceMR.V08.projBytes pv
+          (bs.map MiniRustSpec.PtrByteCoherenceMR.byte68)) =
+      MiniRustSpec.PtrByteCoherenceMR.mrProvM M
+        (MiniRustSpec.PtrByteCoherenceMR.V06.projBytes pv bs) :=
+  MiniRustSpec.PtrByteCoherenceMR.lockstep_parity (M := M) pv isRef pb bs
+
+example {M : Type} [MiniRustSpec.Gen.Memory M] [MiniRustSpec.Interp.MemoryOps M]
+    (pv : Nat → Nat → MiniRustSpec.Gen.Memory.Provenance M)
+    (bs : List Trusted.Rustc.V2026_06_01.MirSemantics.AbstractByte)
+    (f : Trusted.Rustc.V2026_06_01.MirSemantics.PtrByteFrag) (isRef : Bool) (hlen : bs.length = 8)
+    (h : Trusted.Rustc.V2026_06_01.MirSemantics.abstractBytesCoherentPtrProv? bs = some f)
+    (hw : f.ptrBytes = 8) :
+    ∃ data, MiniRustSpec.PtrByteCoherenceMR.V06.trData bs = some data ∧
+      MiniRustSpec.PtrByteCoherenceMR.V06.thinDecode isRef 8 bs =
+        some (.ptr { allocId := f.allocId, offsetBytes := MiniRustSpec.Interp.leValue data } 8) ∧
+      MiniRustSpec.Interp.decodePtrM (M := M) (MiniRustSpec.PtrByteCoherenceMR.V06.projBytes pv bs) =
+        .ok (some { addr := ((MiniRustSpec.Interp.leValue data : Nat) : Int),
+                    provenance := some (pv f.allocId f.tag) }) :=
+  MiniRustSpec.PtrByteCoherenceMR.V06.coherent_decode_agreement (M := M) pv bs f isRef hlen h hw
+
+example {M : Type} [MiniRustSpec.Gen.Memory M] [MiniRustSpec.Interp.MemoryOps M]
+    (pv : Nat → Nat → MiniRustSpec.Gen.Memory.Provenance M)
+    (bs : List Trusted.Rustc.V2026_08_01.MirSemantics.AbstractByte)
+    (f : Trusted.Rustc.V2026_08_01.MirSemantics.PtrByteFrag) (isRef : Bool) (hlen : bs.length = 8)
+    (h : Trusted.Rustc.V2026_08_01.MirSemantics.abstractBytesCoherentPtrProv? bs = some f)
+    (hw : f.ptrBytes = 8) :
+    ∃ data, MiniRustSpec.PtrByteCoherenceMR.V08.trData bs = some data ∧
+      MiniRustSpec.PtrByteCoherenceMR.V08.thinDecode isRef 8 bs =
+        some (.ptr { allocId := f.allocId, offsetBytes := MiniRustSpec.Interp.leValue data } 8) ∧
+      MiniRustSpec.Interp.decodePtrM (M := M) (MiniRustSpec.PtrByteCoherenceMR.V08.projBytes pv bs) =
+        .ok (some { addr := ((MiniRustSpec.Interp.leValue data : Nat) : Int),
+                    provenance := some (pv f.allocId f.tag) }) :=
+  MiniRustSpec.PtrByteCoherenceMR.V08.coherent_decode_agreement (M := M) pv bs f isRef hlen h hw
+
+example {M : Type} [MiniRustSpec.Gen.Memory M] [MiniRustSpec.Interp.MemoryOps M]
+    (pv : Nat → Nat → MiniRustSpec.Gen.Memory.Provenance M)
+    (hinj : ∀ a t a' t', pv a t = pv a' t' → a = a' ∧ t = t')
+    (bs : List Trusted.Rustc.V2026_06_01.MirSemantics.AbstractByte)
+    (p : MiniRustSpec.Gen.Memory.Provenance M)
+    (hmr : MiniRustSpec.PtrByteCoherenceMR.mrProvM M (MiniRustSpec.PtrByteCoherenceMR.V06.projBytes pv bs) = some p) :
+    Trusted.Rustc.V2026_06_01.MirSemantics.abstractBytesCoherentPtrProv? bs = none ↔
+      ∃ (i j : Nat) (vi vj : UInt8) (fi fj : Trusted.Rustc.V2026_06_01.MirSemantics.PtrByteFrag),
+        bs[i]? = some (.init vi (some fi)) ∧ bs[j]? = some (.init vj (some fj)) ∧
+        (fi.origOffset ≠ fj.origOffset ∨ fi.ptrBytes ≠ fj.ptrBytes ∨ fi.ptrBytes ≠ bs.length) :=
+  MiniRustSpec.PtrByteCoherenceMR.V06.converse_gap_iff (M := M) pv hinj bs p hmr
+
+example {M : Type} [MiniRustSpec.Gen.Memory M] [MiniRustSpec.Interp.MemoryOps M]
+    (pv : Nat → Nat → MiniRustSpec.Gen.Memory.Provenance M)
+    (hinj : ∀ a t a' t', pv a t = pv a' t' → a = a' ∧ t = t')
+    (bs : List Trusted.Rustc.V2026_08_01.MirSemantics.AbstractByte)
+    (p : MiniRustSpec.Gen.Memory.Provenance M)
+    (hmr : MiniRustSpec.PtrByteCoherenceMR.mrProvM M (MiniRustSpec.PtrByteCoherenceMR.V08.projBytes pv bs) = some p) :
+    Trusted.Rustc.V2026_08_01.MirSemantics.abstractBytesCoherentPtrProv? bs = none ↔
+      ∃ (i j : Nat) (vi vj : UInt8) (fi fj : Trusted.Rustc.V2026_08_01.MirSemantics.PtrByteFrag),
+        bs[i]? = some (.init vi (some fi)) ∧ bs[j]? = some (.init vj (some fj)) ∧
+        (fi.origOffset ≠ fj.origOffset ∨ fi.ptrBytes ≠ fj.ptrBytes ∨ fi.ptrBytes ≠ bs.length) :=
+  MiniRustSpec.PtrByteCoherenceMR.V08.converse_gap_iff (M := M) pv hinj bs p hmr
+
+example {M : Type} [MiniRustSpec.Gen.Memory M] [MiniRustSpec.Interp.MemoryOps M]
+    (pv : Nat → Nat → MiniRustSpec.Gen.Memory.Provenance M)
+    (gId : Nat) (al : Trusted.Rustc.V2026_06_01.Layout.Align)
+    (mutbl : Trusted.Rustc.V2026_06_01.MirAst.Mutability)
+    (targetPtr : Trusted.Rustc.V2026_06_01.MirAst.ProvenancePtr)
+    (addr : Nat) (haddr : addr < 2 ^ 64) :
+    let alloc : Trusted.Rustc.V2026_06_01.MirAst.CapturedAllocation :=
+      { allocId := gId, bytes := MiniRustSpec.PtrByteCoherenceMR.V06.leOptBytes addr 8,
+        relocations := [(0, targetPtr)], align := al, mutability := mutbl }
+    let bs := Trusted.Rustc.V2026_06_01.MirSemantics.encodePtrBytes addr 8 targetPtr.allocId targetPtr.tag
+    Trusted.Rustc.V2026_06_01.MirSemantics.globalAllocSliceToAbstractBytes alloc 0 8 8 = some bs ∧
+    MiniRustSpec.Interp.encodePtrM (M := M) ⟨(addr : Int), some (pv targetPtr.allocId targetPtr.tag)⟩ =
+      .ok (MiniRustSpec.PtrByteCoherenceMR.V06.projBytes pv bs) ∧
+    MiniRustSpec.Interp.decodePtrM (M := M) (MiniRustSpec.PtrByteCoherenceMR.V06.projBytes pv bs) =
+      .ok (some ⟨(addr : Int), some (pv targetPtr.allocId targetPtr.tag)⟩) ∧
+    Trusted.Rustc.V2026_06_01.MirSemantics.evalGlobalDerefRead [] alloc 0 8 []
+        MiniRustSpec.PtrByteCoherenceMR.V06.wLayouts (some MiniRustSpec.PtrByteCoherenceMR.V06.wTyRawPtrU8) =
+      .ok (.ptr { allocId := targetPtr.allocId, offsetBytes := addr } 8) [] ∧
+    Trusted.Rustc.V2026_06_01.MirSemantics.evalGlobalDerefRead [] alloc 0 8 []
+        MiniRustSpec.PtrByteCoherenceMR.V06.wLayouts (some { kind := .ref .not (.uint .u8), layoutIdx := 0 }) =
+      .ok (.ptr { allocId := targetPtr.allocId, offsetBytes := addr } 8) [] ∧
+    Trusted.Rustc.V2026_06_01.MirSemantics.evalGlobalDerefRead [] alloc 0 8 []
+        MiniRustSpec.PtrByteCoherenceMR.V06.wLayouts (some { kind := .uint .u64, layoutIdx := 0 }) = .ub :=
+  MiniRustSpec.PtrByteCoherenceMR.V06.globalAlloc_reloc_correspondence_M (M := M) pv gId al mutbl targetPtr addr haddr
+
+example {M : Type} [MiniRustSpec.Gen.Memory M] [MiniRustSpec.Interp.MemoryOps M]
+    (pv : Nat → Nat → MiniRustSpec.Gen.Memory.Provenance M)
+    (gId : Nat) (al : Trusted.Rustc.V2026_08_01.Layout.Align)
+    (mutbl : Trusted.Rustc.V2026_08_01.MirAst.Mutability)
+    (targetPtr : Trusted.Rustc.V2026_08_01.MirAst.ProvenancePtr)
+    (addr : Nat) (haddr : addr < 2 ^ 64) :
+    let alloc : Trusted.Rustc.V2026_08_01.MirAst.CapturedAllocation :=
+      { allocId := gId, bytes := MiniRustSpec.PtrByteCoherenceMR.V08.leOptBytes addr 8,
+        relocations := [(0, targetPtr)], align := al, mutability := mutbl }
+    let bs := Trusted.Rustc.V2026_08_01.MirSemantics.encodePtrBytes addr 8 targetPtr.allocId targetPtr.tag
+    Trusted.Rustc.V2026_08_01.MirSemantics.globalAllocSliceToAbstractBytes alloc 0 8 8 = some bs ∧
+    MiniRustSpec.Interp.encodePtrM (M := M) ⟨(addr : Int), some (pv targetPtr.allocId targetPtr.tag)⟩ =
+      .ok (MiniRustSpec.PtrByteCoherenceMR.V08.projBytes pv bs) ∧
+    MiniRustSpec.Interp.decodePtrM (M := M) (MiniRustSpec.PtrByteCoherenceMR.V08.projBytes pv bs) =
+      .ok (some ⟨(addr : Int), some (pv targetPtr.allocId targetPtr.tag)⟩) ∧
+    Trusted.Rustc.V2026_08_01.MirSemantics.evalGlobalDerefRead [] alloc 0 8 []
+        MiniRustSpec.PtrByteCoherenceMR.V08.wLayouts (some MiniRustSpec.PtrByteCoherenceMR.V08.wTyRawPtrU8) =
+      .ok (.ptr { allocId := targetPtr.allocId, offsetBytes := addr } 8) [] ∧
+    Trusted.Rustc.V2026_08_01.MirSemantics.evalGlobalDerefRead [] alloc 0 8 []
+        MiniRustSpec.PtrByteCoherenceMR.V08.wLayouts (some { kind := .ref .not (.uint .u8), layoutIdx := 0 }) =
+      .ok (.ptr { allocId := targetPtr.allocId, offsetBytes := addr } 8) [] ∧
+    Trusted.Rustc.V2026_08_01.MirSemantics.evalGlobalDerefRead [] alloc 0 8 []
+        MiniRustSpec.PtrByteCoherenceMR.V08.wLayouts (some { kind := .uint .u64, layoutIdx := 0 }) = .ub :=
+  MiniRustSpec.PtrByteCoherenceMR.V08.globalAlloc_reloc_correspondence_M (M := M) pv gId al mutbl targetPtr addr haddr
+
+example {M : Type} [MiniRustSpec.Gen.Memory M] [MiniRustSpec.Interp.MemoryOps M]
+    (pv : Nat → Nat → MiniRustSpec.Gen.Memory.Provenance M)
+    (alloc : Trusted.Rustc.V2026_06_01.MirAst.CapturedAllocation) (off len pb : Nat) :
+    Trusted.Rustc.V2026_08_01.MirSemantics.globalAllocSliceToAbstractBytes
+        (MiniRustSpec.PtrByteCoherenceMR.alloc68 alloc) off len pb =
+      (Trusted.Rustc.V2026_06_01.MirSemantics.globalAllocSliceToAbstractBytes alloc off len pb).map
+        (List.map MiniRustSpec.PtrByteCoherenceMR.byte68) ∧
+    (∀ bs, Trusted.Rustc.V2026_06_01.MirSemantics.globalAllocSliceToAbstractBytes alloc off len pb = some bs →
+      MiniRustSpec.PtrByteCoherenceMR.V08.projBytes pv (bs.map MiniRustSpec.PtrByteCoherenceMR.byte68) =
+        MiniRustSpec.PtrByteCoherenceMR.V06.projBytes pv bs ∧
+      MiniRustSpec.PtrByteCoherenceMR.mrProvM M
+          (MiniRustSpec.PtrByteCoherenceMR.V08.projBytes pv (bs.map MiniRustSpec.PtrByteCoherenceMR.byte68)) =
+        MiniRustSpec.PtrByteCoherenceMR.mrProvM M (MiniRustSpec.PtrByteCoherenceMR.V06.projBytes pv bs)) :=
+  MiniRustSpec.PtrByteCoherenceMR.globalAlloc_parity (M := M) pv alloc off len pb
+
+/-! `[adv ep2-A3]` statement pins (exact signatures) for B3 headline theorems. -/
+
+open MiniRustSpec MiniRustSpec.PtrByteCoherenceMR MiniRustSpec.PtrByteCoherenceMR.V06 Trusted.Sequence Trusted.Rustc.V2026_06_01.MirAst Trusted.Rustc.V2026_06_01.MirSemantics Trusted.Rustc.V2026_06_01.Layout in
+example {M : Type} [Gen.Memory M] [Interp.MemoryOps M]
+    (pv : Nat → Nat → Gen.Memory.Provenance M)
+    (gId : Nat) (al : Align) (mutbl : Mutability) (p1 p2 : ProvenancePtr)
+    (a1 a2 : Nat) (ha1 : a1 < 2 ^ 64) (ha2 : a2 < 2 ^ 64) :
+    let alloc : CapturedAllocation :=
+      { allocId := gId, bytes := leOptBytes a1 8 ++ leOptBytes a2 8,
+        relocations := [(0, p1), (8, p2)], align := al, mutability := mutbl }
+    let bs := (encodePtrBytes a1 8 p1.allocId p1.tag).drop 4 ++
+              (encodePtrBytes a2 8 p2.allocId p2.tag).take 4
+    let misAddr : Nat := (a1 / 256 ^ 4) + (a2 % 256 ^ 4) * 256 ^ 4
+    globalAllocSliceToAbstractBytes alloc 4 8 8 = some bs ∧
+    abstractBytesCoherentPtrProv? bs = none ∧
+    mrProvM M (projBytes pv bs) = none ∧
+    Interp.decodePtrM (M := M) (projBytes pv bs) = .ok (some ⟨(misAddr : Int), none⟩) ∧
+    evalGlobalDerefRead [] alloc 4 8 [] wLayouts (some wTyRawPtrU8) =
+      .ok (.scalar ⟨misAddr, 8⟩) [] ∧
+    evalGlobalDerefRead [] alloc 4 8 [] wLayouts (some { kind := .ref .not (.uint .u8), layoutIdx := 0 }) = .ub :=
+  MiniRustSpec.PtrByteCoherenceMR.V06.globalAlloc_misaligned_reloc_strips_M pv gId al mutbl p1 p2 a1 a2 ha1 ha2
+
+open MiniRustSpec MiniRustSpec.PtrByteCoherenceMR MiniRustSpec.PtrByteCoherenceMR.V08 Trusted.Sequence Trusted.Rustc.V2026_08_01.MirAst Trusted.Rustc.V2026_08_01.MirSemantics Trusted.Rustc.V2026_08_01.Layout in
+example {M : Type} [Gen.Memory M] [Interp.MemoryOps M]
+    (pv : Nat → Nat → Gen.Memory.Provenance M)
+    (gId : Nat) (al : Align) (mutbl : Mutability) (p1 p2 : ProvenancePtr)
+    (a1 a2 : Nat) (ha1 : a1 < 2 ^ 64) (ha2 : a2 < 2 ^ 64) :
+    let alloc : CapturedAllocation :=
+      { allocId := gId, bytes := leOptBytes a1 8 ++ leOptBytes a2 8,
+        relocations := [(0, p1), (8, p2)], align := al, mutability := mutbl }
+    let bs := (encodePtrBytes a1 8 p1.allocId p1.tag).drop 4 ++
+              (encodePtrBytes a2 8 p2.allocId p2.tag).take 4
+    let misAddr : Nat := (a1 / 256 ^ 4) + (a2 % 256 ^ 4) * 256 ^ 4
+    globalAllocSliceToAbstractBytes alloc 4 8 8 = some bs ∧
+    abstractBytesCoherentPtrProv? bs = none ∧
+    mrProvM M (projBytes pv bs) = none ∧
+    Interp.decodePtrM (M := M) (projBytes pv bs) = .ok (some ⟨(misAddr : Int), none⟩) ∧
+    evalGlobalDerefRead [] alloc 4 8 [] wLayouts (some wTyRawPtrU8) =
+      .ok (.scalar ⟨misAddr, 8⟩) [] ∧
+    evalGlobalDerefRead [] alloc 4 8 [] wLayouts (some { kind := .ref .not (.uint .u8), layoutIdx := 0 }) = .ub :=
+  MiniRustSpec.PtrByteCoherenceMR.V08.globalAlloc_misaligned_reloc_strips_M pv gId al mutbl p1 p2 a1 a2 ha1 ha2
+
+open MiniRustSpec MiniRustSpec.PtrByteCoherenceMR in
+example {M : Type} [Gen.Memory M] [Interp.MemoryOps M]
+    (pv : Nat → Nat → Gen.Memory.Provenance M) (c : Nat) :
+    Trusted.Rustc.V2026_08_01.MirSemantics.isValidCharCode c =
+      Trusted.Rustc.V2026_06_01.MirSemantics.isValidCharCode c ∧
+    Trusted.Rustc.V2026_08_01.MirSemantics.encodePlainLittleEndianBytes c 4 =
+      (Trusted.Rustc.V2026_06_01.MirSemantics.encodePlainLittleEndianBytes c 4).map byte68 ∧
+    V08.projBytes pv (Trusted.Rustc.V2026_08_01.MirSemantics.encodePlainLittleEndianBytes c 4) =
+      V06.projBytes pv (Trusted.Rustc.V2026_06_01.MirSemantics.encodePlainLittleEndianBytes c 4) ∧
+    Interp.Type.decodeM (M := M) minirustCharType
+        (V08.projBytes pv (Trusted.Rustc.V2026_08_01.MirSemantics.encodePlainLittleEndianBytes c 4)) =
+      Interp.Type.decodeM (M := M) minirustCharType
+        (V06.projBytes pv (Trusted.Rustc.V2026_06_01.MirSemantics.encodePlainLittleEndianBytes c 4)) :=
+  MiniRustSpec.PtrByteCoherenceMR.kani5205_char_parity pv c
+
+open MiniRustSpec MiniRustSpec.PtrByteCoherenceMR in
+example {M : Type} [Gen.Memory M] [Interp.MemoryOps M]
+    (pv : Nat → Nat → Gen.Memory.Provenance M)
+    (layouts6 : Trusted.Rustc.V2026_06_01.Layout.LayoutTable)
+    (layouts8 : Trusted.Rustc.V2026_08_01.Layout.LayoutTable)
+    (ty6 : Trusted.Rustc.V2026_06_01.MirAst.Ty) (hty6 : ty6.kind = .bool)
+    (ty8 : Trusted.Rustc.V2026_08_01.MirAst.Ty) (hty8 : ty8.kind = .bool)
+    (v : UInt8) :
+    V08.projBytes pv [.init v none] = V06.projBytes pv [.init v none] ∧
+    Interp.Type.decodeM (M := M) .Bool (V08.projBytes pv [.init v none]) =
+      Interp.Type.decodeM (M := M) .Bool (V06.projBytes pv [.init v none]) ∧
+    (Trusted.Rustc.V2026_08_01.MirSemantics.decodeTypedValueFromBytes
+        Trusted.Rustc.V2026_08_01.MirSemantics.defaultCodecFuel layouts8 ty8 [.init v none]).isSome =
+      (Trusted.Rustc.V2026_06_01.MirSemantics.decodeTypedValueFromBytes
+        Trusted.Rustc.V2026_06_01.MirSemantics.defaultCodecFuel layouts6 ty6 [.init v none]).isSome ∧
+    Trusted.Rustc.V2026_08_01.MirSemantics.validateValueForTy? layouts8 (some ty8) (.scalar ⟨v.toNat, 1⟩) =
+      Trusted.Rustc.V2026_06_01.MirSemantics.validateValueForTy? layouts6 (some ty6) (.scalar ⟨v.toNat, 1⟩) :=
+  MiniRustSpec.PtrByteCoherenceMR.kani5205_bool_parity pv layouts6 layouts8 ty6 hty6 ty8 hty8 v
+
+#check_theorem_deps "[UNALIGNED-VOLATILE-MR-AUDIT]"
+  MiniRustSpec.UnalignedVolatileMR.mrStore_u32_eq
+  MiniRustSpec.UnalignedVolatileMR.mrLoad_u32_eq
+  MiniRustSpec.UnalignedVolatileMR.mrStoreTB_u32_eq
+  MiniRustSpec.UnalignedVolatileMR.mrLoadTB_u32_eq
+  MiniRustSpec.UnalignedVolatileMR.mr_align1_always_aligned
+  MiniRustSpec.UnalignedVolatileMR.mr_bm_load_misaligned_ub
+  MiniRustSpec.UnalignedVolatileMR.mr_bm_store_misaligned_ub
+  MiniRustSpec.UnalignedVolatileMR.mr_tbm_load_misaligned_ub
+  MiniRustSpec.UnalignedVolatileMR.mr_tbm_store_misaligned_ub
+  MiniRustSpec.UnalignedVolatileMR.mr_bm_load_zero_len_ok
+  MiniRustSpec.UnalignedVolatileMR.mr_bm_store_zero_len_ok
+  MiniRustSpec.UnalignedVolatileMR.mr_tbm_load_zero_len_ok
+  MiniRustSpec.UnalignedVolatileMR.mr_tbm_store_zero_len_ok
+  MiniRustSpec.UnalignedVolatileMR.mr_load_misaligned_ub
+  MiniRustSpec.UnalignedVolatileMR.mr_loadTB_misaligned_ub
+  MiniRustSpec.UnalignedVolatileMR.mr_store_misaligned_ub
+  MiniRustSpec.UnalignedVolatileMR.mr_storeTB_misaligned_ub
+  MiniRustSpec.UnalignedVolatileMR.mr_set_misaligned_ub
+  MiniRustSpec.UnalignedVolatileMR.mr_setTB_misaligned_ub
+  MiniRustSpec.UnalignedVolatileMR.mr_copy_src_misaligned_ub
+  MiniRustSpec.UnalignedVolatileMR.mr_copyTB_src_misaligned_ub
+  MiniRustSpec.UnalignedVolatileMR.mr_never_decodeM_none
+  MiniRustSpec.UnalignedVolatileMR.mr_load_never_ub
+  MiniRustSpec.UnalignedVolatileMR.mr_loadTB_never_ub
+  MiniRustSpec.UnalignedVolatileMR.mr_store_never_specPanic
+  MiniRustSpec.UnalignedVolatileMR.mr_storeTB_never_specPanic
+  MiniRustSpec.UnalignedVolatileMR.mr_sparseEnum_decodeM_eq
+  MiniRustSpec.UnalignedVolatileMR.mr_dense2Enum_decodeM_eq
+  MiniRustSpec.UnalignedVolatileMR.mr_optionBool_invalid_niche_decodeM
+  MiniRustSpec.UnalignedVolatileMR.mr_maybeUninitU32_decodeM
+  MiniRustSpec.UnalignedVolatileMR.mr_node_transitionRange_unique_id
+  MiniRustSpec.UnalignedVolatileMR.mr_node_access_unique_root_id
+  MiniRustSpec.UnalignedVolatileMR.mr_uint_encode_and_check
+  MiniRustSpec.UnalignedVolatileMR.mr_bm_load_single
+  MiniRustSpec.UnalignedVolatileMR.mr_tbm_load_single
+  MiniRustSpec.UnalignedVolatileMR.mr_bm_store_single
+  MiniRustSpec.UnalignedVolatileMR.mr_tbm_store_single
+  MiniRustSpec.UnalignedVolatileMR.part0_non_vacuity_instances
+  MiniRustSpec.UnalignedVolatileMR.V06.checkKnownAllocAlign_iff_mr
+  MiniRustSpec.UnalignedVolatileMR.V06.rangesDisjoint_iff_mrRangesOverlap
+  MiniRustSpec.UnalignedVolatileMR.V06.sim_rawPtr_load_uint_mr_tb
+  MiniRustSpec.UnalignedVolatileMR.V06.sim_rawPtr_store_uint_mr_tb
+  MiniRustSpec.UnalignedVolatileMR.V06.uninhabited_load_store_parity
+  MiniRustSpec.UnalignedVolatileMR.V06.sparse_enum_tag_correspondence_M
+  MiniRustSpec.UnalignedVolatileMR.V06.option_bool_invalid_niche_correspondence_M
+  MiniRustSpec.UnalignedVolatileMR.V06.ptr_byte_unaligned_coherence_correspondence_M
+  MiniRustSpec.UnalignedVolatileMR.V06.w_unaligned_load_store_u32
+  MiniRustSpec.UnalignedVolatileMR.V06.w_sim_arms_and_u8_non_vacuity
+  MiniRustSpec.UnalignedVolatileMR.V06.w_unaligned_load_u32_align1_global
+  MiniRustSpec.UnalignedVolatileMR.V06.w_static_mut_volatile_store_then_load
+  MiniRustSpec.UnalignedVolatileMR.V06.w_immutable_static_write_ub_and_div
+  MiniRustSpec.UnalignedVolatileMR.V06.w_volatile_copy_overlap_and_nonoverlapping_ub
+  MiniRustSpec.UnalignedVolatileMR.V06.w_volatile_set_and_zero_count_misaligned_ub
+  MiniRustSpec.UnalignedVolatileMR.V06.w_tb_disabled_frozen_protector_ub
+  MiniRustSpec.UnalignedVolatileMR.V06.w_maybeuninit_and_partial_init_union
+  MiniRustSpec.UnalignedVolatileMR.V06.w_ptr_byte_unaligned_static_mut
+  MiniRustSpec.UnalignedVolatileMR.V06.w_uninhabited_enum_and_non_vacuity
+  MiniRustSpec.UnalignedVolatileMR.V06.w_divergences
+  MiniRustSpec.UnalignedVolatileMR.V08.checkKnownAllocAlign_iff_mr
+  MiniRustSpec.UnalignedVolatileMR.V08.rangesDisjoint_iff_mrRangesOverlap
+  MiniRustSpec.UnalignedVolatileMR.V08.sim_rawPtr_load_uint_mr_tb
+  MiniRustSpec.UnalignedVolatileMR.V08.sim_rawPtr_store_uint_mr_tb
+  MiniRustSpec.UnalignedVolatileMR.V08.uninhabited_load_store_parity
+  MiniRustSpec.UnalignedVolatileMR.V08.dense2_enum_tag_correspondence_M
+  MiniRustSpec.UnalignedVolatileMR.V08.option_bool_invalid_niche_correspondence_M
+  MiniRustSpec.UnalignedVolatileMR.V08.ptr_byte_unaligned_coherence_correspondence_M
+  MiniRustSpec.UnalignedVolatileMR.V08.w_unaligned_load_store_u32
+  MiniRustSpec.UnalignedVolatileMR.V08.w_sim_arms_and_u8_non_vacuity
+  MiniRustSpec.UnalignedVolatileMR.V08.w_unaligned_load_u32_align1_global
+  MiniRustSpec.UnalignedVolatileMR.V08.w_static_mut_volatile_store_then_load
+  MiniRustSpec.UnalignedVolatileMR.V08.w_immutable_static_write_ub_and_div
+  MiniRustSpec.UnalignedVolatileMR.V08.w_volatile_copy_overlap_and_nonoverlapping_ub
+  MiniRustSpec.UnalignedVolatileMR.V08.w_volatile_set_and_zero_count_misaligned_ub
+  MiniRustSpec.UnalignedVolatileMR.V08.w_tb_disabled_frozen_protector_ub
+  MiniRustSpec.UnalignedVolatileMR.V08.w_maybeuninit_and_partial_init_union
+  MiniRustSpec.UnalignedVolatileMR.V08.w_ptr_byte_unaligned_static_mut
+  MiniRustSpec.UnalignedVolatileMR.V08.w_uninhabited_enum_and_non_vacuity
+  MiniRustSpec.UnalignedVolatileMR.V08.w_divergences
+  MiniRustSpec.UnalignedVolatileMR.align_and_overlap_lockstep_parity
+  MiniRustSpec.UnalignedVolatileMR.option_bool_invalid_niche_parity
+  MiniRustSpec.UnalignedVolatileMR.evalTerminator_outcome_class_lockstep_parity
+  MiniRustSpec.UnalignedVolatileMR.w_lockstep_parity
+
+-- Explicit statement-type pins for `MiniRustSpec.UnalignedVolatileMR` (V06, V08, Simulation, Parity).
+open MiniRustSpec MiniRustSpec.UnalignedVolatileMR in
+example
+    (u : SimUintTy) (isVolatile requiresAlign : Bool)
+    (s : Trusted.Rustc.V2026_06_01.MirSemantics.MachineState)
+    (ga : Trusted.Rustc.V2026_06_01.MirAst.CapturedAllocation) (base off : Nat)
+    (target : Trusted.Rustc.V2026_06_01.MirSemantics.ResolvedCallTarget)
+    (argOps : List Trusted.Rustc.V2026_06_01.MirAst.Operand)
+    (destLoc : Nat) (targetBb : Trusted.Rustc.V2026_06_01.MirAst.BasicBlockIdx)
+    (m : Interp.Mach) (mtb : Interp.MachTB)
+    (tPtr : Trusted.Rustc.V2026_06_01.MirSemantics.Value) (mPtr : Interp.Ptr)
+    (mPtrTB : Gen.ThinPointer Gen.TreeBorrowsProvenance)
+    (hAllocId : ga.allocId ≠ 0)
+    (hAlign : requiresAlign = true → u.width ≤ ga.align.bytes)
+    (hBaseDiv : requiresAlign = true → u.width ∣ base)
+    (hNoBor0 : Trusted.Rustc.V2026_06_01.MirSemantics.lookupBorrow s.memory.borrows ga.allocId = .none)
+    (hGlob : Trusted.Rustc.V2026_06_01.MirSemantics.lookupGlobalAlloc s.memory.globals ga.allocId = .some ga)
+    (hRelM : V06.RelGlobalAlloc ga base m) (hRelTB : V06.RelGlobalAllocTB ga base mtb)
+    (hRelPtr : V06.RelPtr ga off base tPtr mPtr mPtrTB)
+    (hPt : Trusted.Rustc.V2026_06_01.MirSemantics.resolveIntrinsicPointeeTy? target V06.wBody.localDecls V06.wLayouts argOps = .some (V06.simRigidTy u))
+    (hFull : Trusted.Rustc.V2026_06_01.MirSemantics.resolveIntrinsicPointeeFullTy V06.wBody.localDecls V06.wLayouts argOps (V06.simRigidTy u) =
+      { kind := V06.simRigidTy u, layoutIdx := V06.simLayIdx u })
+    (hDestTy : Trusted.Rustc.V2026_06_01.MirSemantics.placeTy V06.wBody.localDecls V06.wLayouts { local_ := destLoc, projection := [] } =
+      .some { kind := V06.simRigidTy u, layoutIdx := V06.simLayIdx u })
+    (hDestSlot : ∃ slot, Trusted.Sequence.get? s.frame.locals destLoc = .some slot ∧ slot ≠ .dead)
+    (hNoProt : Trusted.Rustc.V2026_06_01.MirSemantics.hasProtectedWriteConflict s.memory.borrows s.memory.activeProtectors
+      destLoc .none .nil 0 0 (Trusted.Sequence.length s.memory.callStack) = false) :
+    let aligned : Bool := if requiresAlign then decide (off % u.width = 0) else true
+    (aligned = false →
+      Trusted.Rustc.V2026_06_01.MirSemantics.evalRawPtrLoadCall isVolatile requiresAlign s target V06.wBody.localDecls V06.wLayouts argOps
+        [tPtr] s.frame.locals { local_ := destLoc, projection := [] } (.some targetBb) =
+        Trusted.Rustc.V2026_06_01.MirSemantics.MirStepNode.fail .ub ∧
+      (∃ msg, mrLoad requiresAlign m mPtr u.mrTy = .error (.ub msg)) ∧
+      (∃ msg, mrLoadTB requiresAlign mtb mPtrTB u.mrTy = .error (.ub msg))) ∧
+    (aligned = true → off + u.width > ga.bytes.length →
+      Trusted.Rustc.V2026_06_01.MirSemantics.evalRawPtrLoadCall isVolatile requiresAlign s target V06.wBody.localDecls V06.wLayouts argOps
+        [tPtr] s.frame.locals { local_ := destLoc, projection := [] } (.some targetBb) =
+        Trusted.Rustc.V2026_06_01.MirSemantics.MirStepNode.fail .ub ∧
+      (∃ msg, mrLoad requiresAlign m mPtr u.mrTy = .error (.ub msg)) ∧
+      (∃ msg, mrLoadTB requiresAlign mtb mPtrTB u.mrTy = .error (.ub msg))) ∧
+    (aligned = true → off + u.width ≤ ga.bytes.length →
+      ((ga.bytes.drop off).take u.width).mapM id = none →
+      Trusted.Rustc.V2026_06_01.MirSemantics.evalRawPtrLoadCall isVolatile requiresAlign s target V06.wBody.localDecls V06.wLayouts argOps
+        [tPtr] s.frame.locals { local_ := destLoc, projection := [] } (.some targetBb) =
+        Trusted.Rustc.V2026_06_01.MirSemantics.MirStepNode.fail .ub ∧
+      (∃ msg, mrLoad requiresAlign m mPtr u.mrTy = .error (.ub msg)) ∧
+      (∃ msg, mrLoadTB requiresAlign mtb mPtrTB u.mrTy = .error (.ub msg))) ∧
+    (∀ ds, aligned = true → off + u.width ≤ ga.bytes.length →
+      ((ga.bytes.drop off).take u.width).mapM id = some ds →
+      ∃ s' m' mtb',
+        Trusted.Rustc.V2026_06_01.MirSemantics.evalRawPtrLoadCall isVolatile requiresAlign s target V06.wBody.localDecls V06.wLayouts argOps
+          [tPtr] s.frame.locals { local_ := destLoc, projection := [] } (.some targetBb) =
+          Trusted.Rustc.V2026_06_01.MirSemantics.MirStepNode.step s' ∧
+        Trusted.Rustc.V2026_06_01.MirSemantics.lookupGlobalAlloc s'.memory.globals ga.allocId = .some ga ∧
+        Trusted.Sequence.get? s'.frame.locals destLoc = .some (.init (.scalar ⟨Interp.leValue ds, u.width⟩)) ∧
+        mrLoad requiresAlign m mPtr u.mrTy = .ok (.Int (Interp.leValue ds), m') ∧
+        mrLoadTB requiresAlign mtb mPtrTB u.mrTy = .ok (.Int (Interp.leValue ds), mtb') ∧
+        V06.RelGlobalAlloc ga base m' ∧ V06.RelGlobalAllocTB ga base mtb') :=
+  V06.sim_rawPtr_load_uint_mr_tb u isVolatile requiresAlign s ga base off target argOps destLoc targetBb
+    m mtb tPtr mPtr mPtrTB hAllocId hAlign hBaseDiv hNoBor0 hGlob hRelM hRelTB hRelPtr hPt hFull hDestTy hDestSlot hNoProt
+
+open MiniRustSpec MiniRustSpec.UnalignedVolatileMR in
+example
+    (u : SimUintTy) (isVolatile requiresAlign : Bool)
+    (s : Trusted.Rustc.V2026_06_01.MirSemantics.MachineState)
+    (ga : Trusted.Rustc.V2026_06_01.MirAst.CapturedAllocation) (base off v : Nat)
+    (target : Trusted.Rustc.V2026_06_01.MirSemantics.ResolvedCallTarget)
+    (argOps : List Trusted.Rustc.V2026_06_01.MirAst.Operand)
+    (destLoc : Nat) (targetBb : Trusted.Rustc.V2026_06_01.MirAst.BasicBlockIdx)
+    (m : Interp.Mach) (mtb : Interp.MachTB)
+    (tPtr : Trusted.Rustc.V2026_06_01.MirSemantics.Value) (mPtr : Interp.Ptr)
+    (mPtrTB : Gen.ThinPointer Gen.TreeBorrowsProvenance)
+    (hAllocId : ga.allocId ≠ 0) (hMut : ga.mutability = .mut)
+    (hAlign : requiresAlign = true → u.width ≤ ga.align.bytes)
+    (hBaseDiv : requiresAlign = true → u.width ∣ base)
+    (hv : v < 2 ^ (8 * u.width))
+    (hNoBor0 : Trusted.Rustc.V2026_06_01.MirSemantics.lookupBorrow s.memory.borrows ga.allocId = .none)
+    (hGlob : Trusted.Rustc.V2026_06_01.MirSemantics.lookupGlobalAlloc s.memory.globals ga.allocId = .some ga)
+    (hRelM : V06.RelGlobalAlloc ga base m) (hRelTB : V06.RelGlobalAllocTB ga base mtb)
+    (hRelPtr : V06.RelPtr ga off base tPtr mPtr mPtrTB)
+    (hPt : Trusted.Rustc.V2026_06_01.MirSemantics.resolveIntrinsicPointeeTy? target V06.wBody.localDecls V06.wLayouts argOps = .some (V06.simRigidTy u))
+    (hFull : Trusted.Rustc.V2026_06_01.MirSemantics.resolveIntrinsicPointeeFullTy V06.wBody.localDecls V06.wLayouts argOps (V06.simRigidTy u) =
+      { kind := V06.simRigidTy u, layoutIdx := V06.simLayIdx u })
+    (hDestTy : Trusted.Rustc.V2026_06_01.MirSemantics.placeTy V06.wBody.localDecls V06.wLayouts { local_ := destLoc, projection := [] } =
+      .some { kind := .tuple [], layoutIdx := 0 })
+    (hDestSlot : ∃ slot, Trusted.Sequence.get? s.frame.locals destLoc = .some slot ∧ slot ≠ .dead)
+    (hNoProt : Trusted.Rustc.V2026_06_01.MirSemantics.hasProtectedWriteConflict s.memory.borrows s.memory.activeProtectors
+      destLoc .none .nil 0 0 (Trusted.Sequence.length s.memory.callStack) = false) :
+    let aligned : Bool := if requiresAlign then decide (off % u.width = 0) else true
+    (aligned = false →
+      Trusted.Rustc.V2026_06_01.MirSemantics.evalRawPtrStoreCall isVolatile requiresAlign s target V06.wBody.localDecls V06.wLayouts argOps
+        [tPtr, .scalar ⟨v, u.width⟩] s.frame.locals { local_ := destLoc, projection := [] } (.some targetBb) =
+        Trusted.Rustc.V2026_06_01.MirSemantics.MirStepNode.fail .ub ∧
+      (∃ msg, mrStore requiresAlign m mPtr (.Int v) u.mrTy = .error (.ub msg)) ∧
+      (∃ msg, mrStoreTB requiresAlign mtb mPtrTB (.Int v) u.mrTy = .error (.ub msg))) ∧
+    (aligned = true → off + u.width > ga.bytes.length →
+      Trusted.Rustc.V2026_06_01.MirSemantics.evalRawPtrStoreCall isVolatile requiresAlign s target V06.wBody.localDecls V06.wLayouts argOps
+        [tPtr, .scalar ⟨v, u.width⟩] s.frame.locals { local_ := destLoc, projection := [] } (.some targetBb) =
+        Trusted.Rustc.V2026_06_01.MirSemantics.MirStepNode.fail .ub ∧
+      (∃ msg, mrStore requiresAlign m mPtr (.Int v) u.mrTy = .error (.ub msg)) ∧
+      (∃ msg, mrStoreTB requiresAlign mtb mPtrTB (.Int v) u.mrTy = .error (.ub msg))) ∧
+    (aligned = true → off + u.width ≤ ga.bytes.length →
+      ∃ s' ga' m' mtb',
+        Trusted.Rustc.V2026_06_01.MirSemantics.evalRawPtrStoreCall isVolatile requiresAlign s target V06.wBody.localDecls V06.wLayouts argOps
+          [tPtr, .scalar ⟨v, u.width⟩] s.frame.locals { local_ := destLoc, projection := [] } (.some targetBb) =
+          Trusted.Rustc.V2026_06_01.MirSemantics.MirStepNode.step s' ∧
+        Trusted.Rustc.V2026_06_01.MirSemantics.lookupGlobalAlloc s'.memory.globals ga.allocId = .some ga' ∧
+        ga' = { ga with
+          bytes := ga.bytes.take off ++ (Interp.leBytes v u.width).map some ++ ga.bytes.drop (off + u.width),
+          relocations := [] } ∧
+        mrStore requiresAlign m mPtr (.Int v) u.mrTy = .ok m' ∧
+        mrStoreTB requiresAlign mtb mPtrTB (.Int v) u.mrTy = .ok mtb' ∧
+        V06.RelGlobalAlloc ga' base m' ∧ V06.RelGlobalAllocTB ga' base mtb') :=
+  V06.sim_rawPtr_store_uint_mr_tb u isVolatile requiresAlign s ga base off v target argOps destLoc targetBb
+    m mtb tPtr mPtr mPtrTB hAllocId hMut hAlign hBaseDiv hv hNoBor0 hGlob hRelM hRelTB hRelPtr hPt hFull hDestTy hDestSlot hNoProt
+
+open MiniRustSpec MiniRustSpec.UnalignedVolatileMR in
+example
+    (u : SimUintTy) (isVolatile requiresAlign : Bool)
+    (s : Trusted.Rustc.V2026_08_01.MirSemantics.MachineState)
+    (ga : Trusted.Rustc.V2026_08_01.MirAst.CapturedAllocation) (base off : Nat)
+    (target : Trusted.Rustc.V2026_08_01.MirSemantics.ResolvedCallTarget)
+    (argOps : List Trusted.Rustc.V2026_08_01.MirAst.Operand)
+    (destLoc : Nat) (targetBb : Trusted.Rustc.V2026_08_01.MirAst.BasicBlockIdx)
+    (m : Interp.Mach) (mtb : Interp.MachTB)
+    (tPtr : Trusted.Rustc.V2026_08_01.MirSemantics.Value) (mPtr : Interp.Ptr)
+    (mPtrTB : Gen.ThinPointer Gen.TreeBorrowsProvenance)
+    (hAllocId : ga.allocId ≠ 0)
+    (hAlign : requiresAlign = true → u.width ≤ ga.align.bytes)
+    (hBaseDiv : requiresAlign = true → u.width ∣ base)
+    (hNoBor0 : Trusted.Rustc.V2026_08_01.MirSemantics.lookupBorrow s.memory.borrows ga.allocId = .none)
+    (hGlob : Trusted.Rustc.V2026_08_01.MirSemantics.lookupGlobalAlloc s.memory.globals ga.allocId = .some ga)
+    (hRelM : V08.RelGlobalAlloc ga base m) (hRelTB : V08.RelGlobalAllocTB ga base mtb)
+    (hRelPtr : V08.RelPtr ga off base tPtr mPtr mPtrTB)
+    (hPt : Trusted.Rustc.V2026_08_01.MirSemantics.resolveIntrinsicPointeeTy? target V08.wBody.localDecls V08.wLayouts argOps = .some (V08.simRigidTy u))
+    (hFull : Trusted.Rustc.V2026_08_01.MirSemantics.resolveIntrinsicPointeeFullTy V08.wBody.localDecls V08.wLayouts argOps (V08.simRigidTy u) =
+      { kind := V08.simRigidTy u, layoutIdx := V08.simLayIdx u })
+    (hDestTy : Trusted.Rustc.V2026_08_01.MirSemantics.placeTy V08.wBody.localDecls V08.wLayouts { local_ := destLoc, projection := [] } =
+      .some { kind := V08.simRigidTy u, layoutIdx := V08.simLayIdx u })
+    (hDestSlot : ∃ slot, Trusted.Sequence.get? s.frame.locals destLoc = .some slot ∧ slot ≠ .dead)
+    (hNoProt : Trusted.Rustc.V2026_08_01.MirSemantics.hasProtectedWriteConflict s.memory.borrows s.memory.activeProtectors
+      destLoc .none .nil 0 0 (Trusted.Sequence.length s.memory.callStack) = false) :
+    let aligned : Bool := if requiresAlign then decide (off % u.width = 0) else true
+    (aligned = false →
+      Trusted.Rustc.V2026_08_01.MirSemantics.evalRawPtrLoadCall isVolatile requiresAlign s target V08.wBody.localDecls V08.wLayouts argOps
+        [tPtr] s.frame.locals { local_ := destLoc, projection := [] } (.some targetBb) =
+        Trusted.Rustc.V2026_08_01.MirSemantics.MirStepNode.fail .ub ∧
+      (∃ msg, mrLoad requiresAlign m mPtr u.mrTy = .error (.ub msg)) ∧
+      (∃ msg, mrLoadTB requiresAlign mtb mPtrTB u.mrTy = .error (.ub msg))) ∧
+    (aligned = true → off + u.width > ga.bytes.length →
+      Trusted.Rustc.V2026_08_01.MirSemantics.evalRawPtrLoadCall isVolatile requiresAlign s target V08.wBody.localDecls V08.wLayouts argOps
+        [tPtr] s.frame.locals { local_ := destLoc, projection := [] } (.some targetBb) =
+        Trusted.Rustc.V2026_08_01.MirSemantics.MirStepNode.fail .ub ∧
+      (∃ msg, mrLoad requiresAlign m mPtr u.mrTy = .error (.ub msg)) ∧
+      (∃ msg, mrLoadTB requiresAlign mtb mPtrTB u.mrTy = .error (.ub msg))) ∧
+    (aligned = true → off + u.width ≤ ga.bytes.length →
+      ((ga.bytes.drop off).take u.width).mapM id = none →
+      Trusted.Rustc.V2026_08_01.MirSemantics.evalRawPtrLoadCall isVolatile requiresAlign s target V08.wBody.localDecls V08.wLayouts argOps
+        [tPtr] s.frame.locals { local_ := destLoc, projection := [] } (.some targetBb) =
+        Trusted.Rustc.V2026_08_01.MirSemantics.MirStepNode.fail .ub ∧
+      (∃ msg, mrLoad requiresAlign m mPtr u.mrTy = .error (.ub msg)) ∧
+      (∃ msg, mrLoadTB requiresAlign mtb mPtrTB u.mrTy = .error (.ub msg))) ∧
+    (∀ ds, aligned = true → off + u.width ≤ ga.bytes.length →
+      ((ga.bytes.drop off).take u.width).mapM id = some ds →
+      ∃ s' m' mtb',
+        Trusted.Rustc.V2026_08_01.MirSemantics.evalRawPtrLoadCall isVolatile requiresAlign s target V08.wBody.localDecls V08.wLayouts argOps
+          [tPtr] s.frame.locals { local_ := destLoc, projection := [] } (.some targetBb) =
+          Trusted.Rustc.V2026_08_01.MirSemantics.MirStepNode.step s' ∧
+        Trusted.Rustc.V2026_08_01.MirSemantics.lookupGlobalAlloc s'.memory.globals ga.allocId = .some ga ∧
+        Trusted.Sequence.get? s'.frame.locals destLoc = .some (.init (.scalar ⟨Interp.leValue ds, u.width⟩)) ∧
+        mrLoad requiresAlign m mPtr u.mrTy = .ok (.Int (Interp.leValue ds), m') ∧
+        mrLoadTB requiresAlign mtb mPtrTB u.mrTy = .ok (.Int (Interp.leValue ds), mtb') ∧
+        V08.RelGlobalAlloc ga base m' ∧ V08.RelGlobalAllocTB ga base mtb') :=
+  V08.sim_rawPtr_load_uint_mr_tb u isVolatile requiresAlign s ga base off target argOps destLoc targetBb
+    m mtb tPtr mPtr mPtrTB hAllocId hAlign hBaseDiv hNoBor0 hGlob hRelM hRelTB hRelPtr hPt hFull hDestTy hDestSlot hNoProt
+
+open MiniRustSpec MiniRustSpec.UnalignedVolatileMR in
+example
+    (u : SimUintTy) (isVolatile requiresAlign : Bool)
+    (s : Trusted.Rustc.V2026_08_01.MirSemantics.MachineState)
+    (ga : Trusted.Rustc.V2026_08_01.MirAst.CapturedAllocation) (base off v : Nat)
+    (target : Trusted.Rustc.V2026_08_01.MirSemantics.ResolvedCallTarget)
+    (argOps : List Trusted.Rustc.V2026_08_01.MirAst.Operand)
+    (destLoc : Nat) (targetBb : Trusted.Rustc.V2026_08_01.MirAst.BasicBlockIdx)
+    (m : Interp.Mach) (mtb : Interp.MachTB)
+    (tPtr : Trusted.Rustc.V2026_08_01.MirSemantics.Value) (mPtr : Interp.Ptr)
+    (mPtrTB : Gen.ThinPointer Gen.TreeBorrowsProvenance)
+    (hAllocId : ga.allocId ≠ 0) (hMut : ga.mutability = .mut)
+    (hAlign : requiresAlign = true → u.width ≤ ga.align.bytes)
+    (hBaseDiv : requiresAlign = true → u.width ∣ base)
+    (hv : v < 2 ^ (8 * u.width))
+    (hNoBor0 : Trusted.Rustc.V2026_08_01.MirSemantics.lookupBorrow s.memory.borrows ga.allocId = .none)
+    (hGlob : Trusted.Rustc.V2026_08_01.MirSemantics.lookupGlobalAlloc s.memory.globals ga.allocId = .some ga)
+    (hRelM : V08.RelGlobalAlloc ga base m) (hRelTB : V08.RelGlobalAllocTB ga base mtb)
+    (hRelPtr : V08.RelPtr ga off base tPtr mPtr mPtrTB)
+    (hPt : Trusted.Rustc.V2026_08_01.MirSemantics.resolveIntrinsicPointeeTy? target V08.wBody.localDecls V08.wLayouts argOps = .some (V08.simRigidTy u))
+    (hFull : Trusted.Rustc.V2026_08_01.MirSemantics.resolveIntrinsicPointeeFullTy V08.wBody.localDecls V08.wLayouts argOps (V08.simRigidTy u) =
+      { kind := V08.simRigidTy u, layoutIdx := V08.simLayIdx u })
+    (hDestTy : Trusted.Rustc.V2026_08_01.MirSemantics.placeTy V08.wBody.localDecls V08.wLayouts { local_ := destLoc, projection := [] } =
+      .some { kind := .tuple [], layoutIdx := 0 })
+    (hDestSlot : ∃ slot, Trusted.Sequence.get? s.frame.locals destLoc = .some slot ∧ slot ≠ .dead)
+    (hNoProt : Trusted.Rustc.V2026_08_01.MirSemantics.hasProtectedWriteConflict s.memory.borrows s.memory.activeProtectors
+      destLoc .none .nil 0 0 (Trusted.Sequence.length s.memory.callStack) = false) :
+    let aligned : Bool := if requiresAlign then decide (off % u.width = 0) else true
+    (aligned = false →
+      Trusted.Rustc.V2026_08_01.MirSemantics.evalRawPtrStoreCall isVolatile requiresAlign s target V08.wBody.localDecls V08.wLayouts argOps
+        [tPtr, .scalar ⟨v, u.width⟩] s.frame.locals { local_ := destLoc, projection := [] } (.some targetBb) =
+        Trusted.Rustc.V2026_08_01.MirSemantics.MirStepNode.fail .ub ∧
+      (∃ msg, mrStore requiresAlign m mPtr (.Int v) u.mrTy = .error (.ub msg)) ∧
+      (∃ msg, mrStoreTB requiresAlign mtb mPtrTB (.Int v) u.mrTy = .error (.ub msg))) ∧
+    (aligned = true → off + u.width > ga.bytes.length →
+      Trusted.Rustc.V2026_08_01.MirSemantics.evalRawPtrStoreCall isVolatile requiresAlign s target V08.wBody.localDecls V08.wLayouts argOps
+        [tPtr, .scalar ⟨v, u.width⟩] s.frame.locals { local_ := destLoc, projection := [] } (.some targetBb) =
+        Trusted.Rustc.V2026_08_01.MirSemantics.MirStepNode.fail .ub ∧
+      (∃ msg, mrStore requiresAlign m mPtr (.Int v) u.mrTy = .error (.ub msg)) ∧
+      (∃ msg, mrStoreTB requiresAlign mtb mPtrTB (.Int v) u.mrTy = .error (.ub msg))) ∧
+    (aligned = true → off + u.width ≤ ga.bytes.length →
+      ∃ s' ga' m' mtb',
+        Trusted.Rustc.V2026_08_01.MirSemantics.evalRawPtrStoreCall isVolatile requiresAlign s target V08.wBody.localDecls V08.wLayouts argOps
+          [tPtr, .scalar ⟨v, u.width⟩] s.frame.locals { local_ := destLoc, projection := [] } (.some targetBb) =
+          Trusted.Rustc.V2026_08_01.MirSemantics.MirStepNode.step s' ∧
+        Trusted.Rustc.V2026_08_01.MirSemantics.lookupGlobalAlloc s'.memory.globals ga.allocId = .some ga' ∧
+        ga' = { ga with
+          bytes := ga.bytes.take off ++ (Interp.leBytes v u.width).map some ++ ga.bytes.drop (off + u.width),
+          relocations := [] } ∧
+        mrStore requiresAlign m mPtr (.Int v) u.mrTy = .ok m' ∧
+        mrStoreTB requiresAlign mtb mPtrTB (.Int v) u.mrTy = .ok mtb' ∧
+        V08.RelGlobalAlloc ga' base m' ∧ V08.RelGlobalAllocTB ga' base mtb') :=
+  V08.sim_rawPtr_store_uint_mr_tb u isVolatile requiresAlign s ga base off v target argOps destLoc targetBb
+    m mtb tPtr mPtr mPtrTB hAllocId hMut hAlign hBaseDiv hv hNoBor0 hGlob hRelM hRelTB hRelPtr hPt hFull hDestTy hDestSlot hNoProt
+example (allocAlign effOff reqAlign base : Nat)
+    (hReqPos : 0 < reqAlign) (hStrong : reqAlign ≤ allocAlign) (hBaseAligned : reqAlign ∣ base) :
+    (Trusted.Rustc.V2026_06_01.MirSemantics.checkKnownAllocAlign allocAlign effOff reqAlign = .ok () ↔
+      MiniRustSpec.Interp.Align.is_aligned ⟨reqAlign⟩ ((base + effOff : Nat) : Int) = true) ∧
+    (Trusted.Rustc.V2026_06_01.MirSemantics.checkKnownAllocAlign allocAlign effOff reqAlign = .ub ↔
+      MiniRustSpec.Interp.Align.is_aligned ⟨reqAlign⟩ ((base + effOff : Nat) : Int) = false) :=
+  MiniRustSpec.UnalignedVolatileMR.V06.checkKnownAllocAlign_iff_mr allocAlign effOff reqAlign base hReqPos hStrong hBaseAligned
+
+example (allocAlign effOff reqAlign base : Nat)
+    (hReqPos : 0 < reqAlign) (hStrong : reqAlign ≤ allocAlign) (hBaseAligned : reqAlign ∣ base) :
+    (Trusted.Rustc.V2026_08_01.MirSemantics.checkKnownAllocAlign allocAlign effOff reqAlign = .ok () ↔
+      MiniRustSpec.Interp.Align.is_aligned ⟨reqAlign⟩ ((base + effOff : Nat) : Int) = true) ∧
+    (Trusted.Rustc.V2026_08_01.MirSemantics.checkKnownAllocAlign allocAlign effOff reqAlign = .ub ↔
+      MiniRustSpec.Interp.Align.is_aligned ⟨reqAlign⟩ ((base + effOff : Nat) : Int) = false) :=
+  MiniRustSpec.UnalignedVolatileMR.V08.checkKnownAllocAlign_iff_mr allocAlign effOff reqAlign base hReqPos hStrong hBaseAligned
+
+example {M : Type} [MiniRustSpec.Gen.Memory M] [MiniRustSpec.Interp.MemoryOps M]
+    (b : UInt8) (hge : 3 ≤ b.toNat) :
+    let l6 : Trusted.Rustc.V2026_06_01.Layout.TypeLayout :=
+      MiniRustSpec.UnalignedVolatileMR.V06.lay 1 1 (.scalar (.initialized (.int 8 false) ⟨0, 2⟩))
+        (.arbitrary [⟨0⟩] [0])
+        (.multiple (.initialized (.int 8 false) ⟨0, 2⟩) 0 [.arbitrary [] [], .arbitrary [⟨0⟩] [0]])
+        false [] [0, 1]
+    let l8 : Trusted.Rustc.V2026_08_01.Layout.TypeLayout :=
+      MiniRustSpec.UnalignedVolatileMR.V08.lay 1 1 (.scalar (.initialized (.int 8 false) ⟨0, 2⟩))
+        (.arbitrary [⟨0⟩] [0])
+        (.multiple (.initialized (.int 8 false) ⟨0, 2⟩) 0 [.arbitrary [] [], .arbitrary [⟨0⟩] [0]])
+        false []
+    Trusted.Rustc.V2026_06_01.MirSemantics.validateMultiVariantTagBytes
+        MiniRustSpec.UnalignedVolatileMR.V06.wState.memory MiniRustSpec.UnalignedVolatileMR.V06.wLayouts l6
+        (.initialized (.int 8 false) ⟨0, 2⟩) 0 [.arbitrary [] [], .arbitrary [⟨0⟩] [0]] [.init b none] = .ub ∧
+    Trusted.Rustc.V2026_08_01.MirSemantics.validateMultiVariantTagBytes
+        MiniRustSpec.UnalignedVolatileMR.V08.wState.memory MiniRustSpec.UnalignedVolatileMR.V08.wLayouts l8
+        (.initialized (.int 8 false) ⟨0, 2⟩) 0 [.arbitrary [] [], .arbitrary [⟨0⟩] [0]] [.init b none] = .ub ∧
+    MiniRustSpec.Interp.Type.decodeM (M := M) MiniRustSpec.UnalignedVolatileMR.mrOptionBoolTy [.Init b none] = .ok none :=
+  MiniRustSpec.UnalignedVolatileMR.option_bool_invalid_niche_parity (M := M) b hge
+
+-- `[adv ep2-B3]` body pins for the two-allocation relations (`V06`).
+open MiniRustSpec MiniRustSpec.UnalignedVolatileMR in
+example :
+    V06.RelGlobalAlloc2 = (fun (g0 : Trusted.Rustc.V2026_06_01.MirAst.CapturedAllocation) (base0 : Nat)
+        (g1 : Trusted.Rustc.V2026_06_01.MirAst.CapturedAllocation) (base1 : Nat) (m : Interp.Mach) =>
+      g0.relocations = [] ∧ g1.relocations = [] ∧
+      ∃ a0 a1, m.mem.memory.allocations = [a0, a1] ∧
+        a0.live = true ∧ a0.addr = (base0 : Int) ∧ a0.align.bytes = g0.align.bytes ∧
+          a0.data = V06.globalToMRBytes g0 ∧
+        a1.live = true ∧ a1.addr = (base1 : Int) ∧ a1.align.bytes = g1.align.bytes ∧
+          a1.data = V06.globalToMRBytes g1) := rfl
+
+open MiniRustSpec MiniRustSpec.UnalignedVolatileMR in
+example :
+    V06.RelGlobalAllocTB2 = (fun (g0 : Trusted.Rustc.V2026_06_01.MirAst.CapturedAllocation) (base0 : Nat)
+        (g1 : Trusted.Rustc.V2026_06_01.MirAst.CapturedAllocation) (base1 : Nat) (mtb : Interp.MachTB) =>
+      g0.relocations = [] ∧ g1.relocations = [] ∧
+      ∃ a0 a1, mtb.mem.memory.mem.allocations = [a0, a1] ∧
+        a0.live = true ∧ a0.addr = (base0 : Int) ∧ a0.align.bytes = g0.align.bytes ∧
+          a0.data = V06.globalToMRBytes g0 ∧
+        a0.extra.root =
+          { children := [], permissions := List.replicate a0.data.length (.Unprot .Unique), «protected» := .No } ∧
+        a1.live = true ∧ a1.addr = (base1 : Int) ∧ a1.align.bytes = g1.align.bytes ∧
+          a1.data = V06.globalToMRBytes g1 ∧
+        a1.extra.root =
+          { children := [], permissions := List.replicate a1.data.length (.Unprot .Unique), «protected» := .No }) := rfl
+
+-- `[adv ep2-B3]` body pins for the two-allocation relations (`V08`).
+open MiniRustSpec MiniRustSpec.UnalignedVolatileMR in
+example :
+    V08.RelGlobalAlloc2 = (fun (g0 : Trusted.Rustc.V2026_08_01.MirAst.CapturedAllocation) (base0 : Nat)
+        (g1 : Trusted.Rustc.V2026_08_01.MirAst.CapturedAllocation) (base1 : Nat) (m : Interp.Mach) =>
+      g0.relocations = [] ∧ g1.relocations = [] ∧
+      ∃ a0 a1, m.mem.memory.allocations = [a0, a1] ∧
+        a0.live = true ∧ a0.addr = (base0 : Int) ∧ a0.align.bytes = g0.align.bytes ∧
+          a0.data = V08.globalToMRBytes g0 ∧
+        a1.live = true ∧ a1.addr = (base1 : Int) ∧ a1.align.bytes = g1.align.bytes ∧
+          a1.data = V08.globalToMRBytes g1) := rfl
+
+open MiniRustSpec MiniRustSpec.UnalignedVolatileMR in
+example :
+    V08.RelGlobalAllocTB2 = (fun (g0 : Trusted.Rustc.V2026_08_01.MirAst.CapturedAllocation) (base0 : Nat)
+        (g1 : Trusted.Rustc.V2026_08_01.MirAst.CapturedAllocation) (base1 : Nat) (mtb : Interp.MachTB) =>
+      g0.relocations = [] ∧ g1.relocations = [] ∧
+      ∃ a0 a1, mtb.mem.memory.mem.allocations = [a0, a1] ∧
+        a0.live = true ∧ a0.addr = (base0 : Int) ∧ a0.align.bytes = g0.align.bytes ∧
+          a0.data = V08.globalToMRBytes g0 ∧
+        a0.extra.root =
+          { children := [], permissions := List.replicate a0.data.length (.Unprot .Unique), «protected» := .No } ∧
+        a1.live = true ∧ a1.addr = (base1 : Int) ∧ a1.align.bytes = g1.align.bytes ∧
+          a1.data = V08.globalToMRBytes g1 ∧
+        a1.extra.root =
+          { children := [], permissions := List.replicate a1.data.length (.Unprot .Unique), «protected» := .No }) := rfl
+
+-- Definitional body pins for `UnalignedVolatileMR` relations and MiniRust operations (preventing
+-- silent weakening of `RelGlobalAlloc`, `RelGlobalAllocTB`, `RelPtr`, `mrLoad`, `mrStore`, or
+-- `mrCopyNonoverlapping` to trivial predicates/stubs).
+open MiniRustSpec MiniRustSpec.UnalignedVolatileMR in
+example :
+    V06.RelGlobalAlloc = (fun (ga : Trusted.Rustc.V2026_06_01.MirAst.CapturedAllocation) (base : Nat) (m : Interp.Mach) =>
+      ga.relocations = [] ∧
+      Trusted.Rustc.V2026_06_01.Layout.Align.isPowerOfTwoBytes ga.align = true ∧
+      ∃ alloc, m.mem.memory.allocations = [alloc] ∧ alloc.live = true ∧
+        alloc.addr = (base : Int) ∧ alloc.align.bytes = ga.align.bytes ∧
+        alloc.data = V06.globalToMRBytes ga) := rfl
+
+open MiniRustSpec MiniRustSpec.UnalignedVolatileMR in
+example :
+    V06.RelGlobalAllocTB = (fun (ga : Trusted.Rustc.V2026_06_01.MirAst.CapturedAllocation) (base : Nat) (mtb : Interp.MachTB) =>
+      ga.relocations = [] ∧
+      ∃ alloc, mtb.mem.memory.mem.allocations = [alloc] ∧ alloc.live = true ∧
+        alloc.addr = (base : Int) ∧ alloc.align.bytes = ga.align.bytes ∧
+        alloc.data = V06.globalToMRBytes ga ∧
+        alloc.extra.root =
+          { children := [], permissions := List.replicate alloc.data.length (.Unprot .Unique),
+            «protected» := .No }) := rfl
+
+open MiniRustSpec MiniRustSpec.UnalignedVolatileMR in
+example :
+    V06.RelPtr = (fun ga off base tPtr mPtr mPtrTB =>
+      tPtr = .ptr ⟨ga.allocId, off⟩ 8 ∧
+      mPtr = ⟨((base + off : Nat) : Int), some (⟨0⟩, ())⟩ ∧
+      mPtrTB = ⟨((base + off : Nat) : Int), some (⟨0⟩, [])⟩) := rfl
+
+open MiniRustSpec MiniRustSpec.UnalignedVolatileMR in
+example :
+    V08.RelGlobalAlloc = (fun (ga : Trusted.Rustc.V2026_08_01.MirAst.CapturedAllocation) (base : Nat) (m : Interp.Mach) =>
+      ga.relocations = [] ∧
+      Trusted.Rustc.V2026_08_01.Layout.Align.isPowerOfTwoBytes ga.align = true ∧
+      ∃ alloc, m.mem.memory.allocations = [alloc] ∧ alloc.live = true ∧
+        alloc.addr = (base : Int) ∧ alloc.align.bytes = ga.align.bytes ∧
+        alloc.data = V08.globalToMRBytes ga) := rfl
+
+open MiniRustSpec MiniRustSpec.UnalignedVolatileMR in
+example :
+    V08.RelGlobalAllocTB = (fun (ga : Trusted.Rustc.V2026_08_01.MirAst.CapturedAllocation) (base : Nat) (mtb : Interp.MachTB) =>
+      ga.relocations = [] ∧
+      ∃ alloc, mtb.mem.memory.mem.allocations = [alloc] ∧ alloc.live = true ∧
+        alloc.addr = (base : Int) ∧ alloc.align.bytes = ga.align.bytes ∧
+        alloc.data = V08.globalToMRBytes ga ∧
+        alloc.extra.root =
+          { children := [], permissions := List.replicate alloc.data.length (.Unprot .Unique),
+            «protected» := .No }) := rfl
+
+open MiniRustSpec MiniRustSpec.UnalignedVolatileMR in
+example :
+    V08.RelPtr = (fun ga off base tPtr mPtr mPtrTB =>
+      tPtr = .ptr ⟨ga.allocId, off⟩ 8 ∧
+      mPtr = ⟨((base + off : Nat) : Int), some (⟨0⟩, ())⟩ ∧
+      mPtrTB = ⟨((base + off : Nat) : Int), some (⟨0⟩, [])⟩) := rfl
+
+open MiniRustSpec MiniRustSpec.UnalignedVolatileMR in
+example :
+    mrLoad = (fun requiresAlign m ptr ty => do
+      let align ← mrAccessAlign requiresAlign ty
+      Interp.typedLoad m ptr ty align .None) := rfl
+
+open MiniRustSpec MiniRustSpec.UnalignedVolatileMR in
+example :
+    mrStore = (fun requiresAlign m ptr val ty => do
+      let align ← mrAccessAlign requiresAlign ty
+      Interp.typedStore m ptr val ty align .None) := rfl
+
+open MiniRustSpec MiniRustSpec.UnalignedVolatileMR in
+example :
+    mrLoadTB = (fun requiresAlign m ptr ty => do
+      let align ← mrAccessAlign requiresAlign ty
+      Interp.typedLoadM m ptr ty align .None) := rfl
+
+open MiniRustSpec MiniRustSpec.UnalignedVolatileMR in
+example :
+    mrStoreTB = (fun requiresAlign m ptr val ty => do
+      let align ← mrAccessAlign requiresAlign ty
+      Interp.typedStoreM m ptr val ty align .None) := rfl
+
+open MiniRustSpec MiniRustSpec.UnalignedVolatileMR in
+example :
+    mrCopyNonoverlapping = (fun m dst src count ty => do
+      let layout ← Interp.Type.layout ty
+      let size ← Interp.LayoutStrategy.expect_size layout "volatile copy of a sized type"
+      let align ← Interp.LayoutStrategy.expect_align layout "volatile copy of a sized type"
+      if !Interp.Align.is_aligned align src.addr then Interp.ub "load from a misaligned pointer"
+      else if !Interp.Align.is_aligned align dst.addr then Interp.ub "store to a misaligned pointer"
+      else if mrRangesOverlap dst.addr src.addr (count * size.bytes) then
+        Interp.ub "copy_nonoverlapping ranges overlap"
+      else do
+        let (bytes, cm) ← Interp.CM.load m.mem src ⟨count * size.bytes⟩ align .None
+        let cm' ← Interp.CM.store cm dst bytes align .None
+        pure { m with mem := cm' }) := rfl
+
+open MiniRustSpec MiniRustSpec.UnalignedVolatileMR in
+example :
+    mrCopyNonoverlappingTB = (fun m dst src count ty => do
+      let layout ← Interp.Type.layout ty
+      let size ← Interp.LayoutStrategy.expect_size layout "volatile copy of a sized type"
+      let align ← Interp.LayoutStrategy.expect_align layout "volatile copy of a sized type"
+      if !Interp.Align.is_aligned align src.addr then Interp.ub "load from a misaligned pointer"
+      else if !Interp.Align.is_aligned align dst.addr then Interp.ub "store to a misaligned pointer"
+      else if mrRangesOverlap dst.addr src.addr (count * size.bytes) then
+        Interp.ub "copy_nonoverlapping ranges overlap"
+      else do
+        let (bytes, cm) ← Interp.ConcurrentMemory.load m.mem src ⟨count * size.bytes⟩ align .None
+        let cm' ← Interp.ConcurrentMemory.store cm dst bytes align .None
+        pure { m with mem := cm' }) := rfl
+
+open MiniRustSpec MiniRustSpec.UnalignedVolatileMR in
+example :
+    @V06.globalToMRBytes = (fun _P ga => ga.bytes.map V06.globalByteToMR) := rfl
+
+open MiniRustSpec MiniRustSpec.UnalignedVolatileMR in
+example :
+    @V08.globalToMRBytes = (fun _P ga => ga.bytes.map V08.globalByteToMR) := rfl
+
+open MiniRustSpec MiniRustSpec.UnalignedVolatileMR in
+example :
+    mrCopy = (fun m dst src count ty => do
+      let layout ← Interp.Type.layout ty
+      let size ← Interp.LayoutStrategy.expect_size layout "volatile copy of a sized type"
+      let align ← Interp.LayoutStrategy.expect_align layout "volatile copy of a sized type"
+      let (bytes, cm) ← Interp.CM.load m.mem src ⟨count * size.bytes⟩ align .None
+      let cm' ← Interp.CM.store cm dst bytes align .None
+      pure { m with mem := cm' }) := rfl
+
+open MiniRustSpec MiniRustSpec.UnalignedVolatileMR in
+example :
+    mrCopyTB = (fun m dst src count ty => do
+      let layout ← Interp.Type.layout ty
+      let size ← Interp.LayoutStrategy.expect_size layout "volatile copy of a sized type"
+      let align ← Interp.LayoutStrategy.expect_align layout "volatile copy of a sized type"
+      let (bytes, cm) ← Interp.ConcurrentMemory.load m.mem src ⟨count * size.bytes⟩ align .None
+      let cm' ← Interp.ConcurrentMemory.store cm dst bytes align .None
+      pure { m with mem := cm' }) := rfl
+
+open MiniRustSpec MiniRustSpec.UnalignedVolatileMR in
+example :
+    mrSet = (fun m dst val count ty => do
+      let layout ← Interp.Type.layout ty
+      let size ← Interp.LayoutStrategy.expect_size layout "volatile set of a sized type"
+      let align ← Interp.LayoutStrategy.expect_align layout "volatile set of a sized type"
+      let cm' ← Interp.CM.store m.mem dst (List.replicate (count * size.bytes) (.Init val none))
+        align .None
+      pure { m with mem := cm' }) := rfl
+
+open MiniRustSpec MiniRustSpec.UnalignedVolatileMR in
+example :
+    mrSetTB = (fun m dst val count ty => do
+      let layout ← Interp.Type.layout ty
+      let size ← Interp.LayoutStrategy.expect_size layout "volatile set of a sized type"
+      let align ← Interp.LayoutStrategy.expect_align layout "volatile set of a sized type"
+      let cm' ← Interp.ConcurrentMemory.store m.mem dst
+        (List.replicate (count * size.bytes) (.Init val none)) align .None
+      pure { m with mem := cm' }) := rfl
+
+open MiniRustSpec MiniRustSpec.UnalignedVolatileMR in
+example (data : List (Gen.AbstractByte Gen.TreeBorrowsProvenance)) (base : Int) :
+    mkMachTBStack3 data base =
+      { prog := mrProg,
+        mem :=
+          { memory :=
+              { params := { implicit_writes := false },
+                mem :=
+                  { allocations :=
+                      [{ data := data, addr := base, align := ⟨1⟩, kind := .Stack, live := true,
+                         extra :=
+                           { root :=
+                               { children :=
+                                   [{ children := [],
+                                      permissions := List.replicate data.length (.Unprot .Disabled),
+                                      «protected» := .No },
+                                    { children := [],
+                                      permissions := List.replicate data.length (.Prot (.Frozen true)),
+                                      «protected» := .Strong }],
+                                 permissions := List.replicate data.length (.Unprot .Unique),
+                                 «protected» := .No } } }],
+                    _phantom := ⟨⟩ } },
+            accesses := [] },
+        intptrcast := { exposed := ⟨[]⟩ },
+        threads := [], active_thread := 0, synchronized_threads := ⟨[]⟩, locks := [],
+        global_ptrs := ⟨[]⟩, fn_ptrs := ⟨[]⟩, vtable_ptrs := ⟨[]⟩,
+        stdout := ⟨[]⟩, stderr := ⟨[]⟩ } := rfl
+
+open MiniRustSpec MiniRustSpec.UnalignedVolatileMR in
+example :
+    V06.RelStackTB3 = (fun (s : Trusted.Rustc.V2026_06_01.MirSemantics.MachineState)
+        (locIdx tagDis tagFroz tagUniq : Nat) (bs : List UInt8)
+        (m : Interp.Mach) (mtb : Interp.MachTB) =>
+      Trusted.Sequence.get? s.frame.locals locIdx =
+        .some (.init (.aggregate 0 (bs.map (fun b => .scalar ⟨b.toNat, 1⟩)))) ∧
+      (∃ bD bF bU pId,
+        Trusted.Rustc.V2026_06_01.MirSemantics.lookupBorrow s.memory.borrows tagDis = .some bD ∧ bD.targetLocal = locIdx ∧ bD.perm = .disabled ∧
+        bD.rangeOffset = 0 ∧ bD.rangeLen = bs.length ∧
+        Trusted.Rustc.V2026_06_01.MirSemantics.lookupBorrow s.memory.borrows tagFroz = .some bF ∧ bF.targetLocal = locIdx ∧ bF.perm = .frozen ∧
+        bF.rangeOffset = 0 ∧ bF.rangeLen = bs.length ∧ bF.protector = .some pId ∧ pId ∈ s.memory.activeProtectors ∧
+        Trusted.Rustc.V2026_06_01.MirSemantics.lookupBorrow s.memory.borrows tagUniq = .some bU ∧ bU.targetLocal = locIdx ∧ bU.perm = .unique ∧
+        bU.rangeOffset = 0 ∧ bU.rangeLen = bs.length) ∧
+      (∃ aM, m.mem.memory.allocations = [aM] ∧ aM.kind = .Stack ∧ aM.live = true ∧ aM.data = mrPlain bs) ∧
+      (∃ aTB, mtb.mem.memory.mem.allocations = [aTB] ∧ aTB.kind = .Stack ∧ aTB.live = true ∧ aTB.data = mrPlain bs ∧
+        aTB.extra.root =
+          { children :=
+              [{ children := [], permissions := List.replicate bs.length (.Unprot .Disabled), «protected» := .No },
+               { children := [], permissions := List.replicate bs.length (.Prot (.Frozen true)), «protected» := .Strong }],
+            permissions := List.replicate bs.length (.Unprot .Unique),
+            «protected» := .No })) := rfl
+
+open MiniRustSpec MiniRustSpec.UnalignedVolatileMR in
+example :
+    V08.RelStackTB3 = (fun (s : Trusted.Rustc.V2026_08_01.MirSemantics.MachineState)
+        (locIdx tagDis tagFroz tagUniq : Nat) (bs : List UInt8)
+        (m : Interp.Mach) (mtb : Interp.MachTB) =>
+      Trusted.Sequence.get? s.frame.locals locIdx =
+        .some (.init (.aggregate 0 (bs.map (fun b => .scalar ⟨b.toNat, 1⟩)))) ∧
+      (∃ bD bF bU pId,
+        Trusted.Rustc.V2026_08_01.MirSemantics.lookupBorrow s.memory.borrows tagDis = .some bD ∧ bD.targetLocal = locIdx ∧ bD.perm = .disabled ∧
+        bD.rangeOffset = 0 ∧ bD.rangeLen = bs.length ∧
+        Trusted.Rustc.V2026_08_01.MirSemantics.lookupBorrow s.memory.borrows tagFroz = .some bF ∧ bF.targetLocal = locIdx ∧ bF.perm = .frozen ∧
+        bF.rangeOffset = 0 ∧ bF.rangeLen = bs.length ∧ bF.protector = .some pId ∧ pId ∈ s.memory.activeProtectors ∧
+        Trusted.Rustc.V2026_08_01.MirSemantics.lookupBorrow s.memory.borrows tagUniq = .some bU ∧ bU.targetLocal = locIdx ∧ bU.perm = .unique ∧
+        bU.rangeOffset = 0 ∧ bU.rangeLen = bs.length) ∧
+      (∃ aM, m.mem.memory.allocations = [aM] ∧ aM.kind = .Stack ∧ aM.live = true ∧ aM.data = mrPlain bs) ∧
+      (∃ aTB, mtb.mem.memory.mem.allocations = [aTB] ∧ aTB.kind = .Stack ∧ aTB.live = true ∧ aTB.data = mrPlain bs ∧
+        aTB.extra.root =
+          { children :=
+              [{ children := [], permissions := List.replicate bs.length (.Unprot .Disabled), «protected» := .No },
+               { children := [], permissions := List.replicate bs.length (.Prot (.Frozen true)), «protected» := .Strong }],
+            permissions := List.replicate bs.length (.Unprot .Unique),
+            «protected» := .No })) := rfl
+
+open MiniRustSpec MiniRustSpec.UnalignedVolatileMR in
+example :
+    V06.RelGlobalAlloc2Ptr = (fun (g0 : Trusted.Rustc.V2026_06_01.MirAst.CapturedAllocation) (base0 : Nat)
+        (g1 : Trusted.Rustc.V2026_06_01.MirAst.CapturedAllocation) (base1 relOff targetOff : Nat) (m : Interp.Mach) =>
+      g0.relocations = [] ∧
+      g1.relocations = [(relOff, ⟨g0.allocId, targetOff⟩)] ∧
+      (g1.bytes.drop relOff).take 8 =
+        Trusted.Rustc.V2026_06_01.MirSemantics.abstractBytesToGlobalOptBytes
+          (Trusted.Rustc.V2026_06_01.MirSemantics.encodePtrBytes targetOff 8 g0.allocId 0) ∧
+      ∃ a0 a1, m.mem.memory.allocations = [a0, a1] ∧
+        a0.live = true ∧ a0.addr = (base0 : Int) ∧ a0.align.bytes = g0.align.bytes ∧ a0.data = V06.globalToMRBytes g0 ∧
+        a1.live = true ∧ a1.addr = (base1 : Int) ∧ a1.align.bytes = g1.align.bytes ∧
+        a1.data = (V06.globalToMRBytes g1).take relOff ++
+          PtrByteCoherenceMR.V06.projBytes (fun _ _ => (⟨0⟩, ()))
+            (Trusted.Rustc.V2026_06_01.MirSemantics.encodePtrBytes (base0 + targetOff) 8 g0.allocId 0) ++
+          (V06.globalToMRBytes g1).drop (relOff + 8)) := rfl
+
+open MiniRustSpec MiniRustSpec.UnalignedVolatileMR in
+example :
+    V06.RelGlobalAllocTB2Ptr = (fun (g0 : Trusted.Rustc.V2026_06_01.MirAst.CapturedAllocation) (base0 : Nat)
+        (g1 : Trusted.Rustc.V2026_06_01.MirAst.CapturedAllocation) (base1 relOff targetOff : Nat) (mtb : Interp.MachTB) =>
+      g0.relocations = [] ∧
+      g1.relocations = [(relOff, ⟨g0.allocId, targetOff⟩)] ∧
+      (g1.bytes.drop relOff).take 8 =
+        Trusted.Rustc.V2026_06_01.MirSemantics.abstractBytesToGlobalOptBytes
+          (Trusted.Rustc.V2026_06_01.MirSemantics.encodePtrBytes targetOff 8 g0.allocId 0) ∧
+      ∃ a0 a1, mtb.mem.memory.mem.allocations = [a0, a1] ∧
+        a0.live = true ∧ a0.addr = (base0 : Int) ∧ a0.align.bytes = g0.align.bytes ∧ a0.data = V06.globalToMRBytes g0 ∧
+        a0.extra.root = { children := [], permissions := List.replicate a0.data.length (.Unprot .Unique), «protected» := .No } ∧
+        a1.live = true ∧ a1.addr = (base1 : Int) ∧ a1.align.bytes = g1.align.bytes ∧
+        a1.data = (V06.globalToMRBytes g1).take relOff ++
+          PtrByteCoherenceMR.V06.projBytes (fun _ _ => (⟨0⟩, []))
+            (Trusted.Rustc.V2026_06_01.MirSemantics.encodePtrBytes (base0 + targetOff) 8 g0.allocId 0) ++
+          (V06.globalToMRBytes g1).drop (relOff + 8) ∧
+        a1.extra.root = { children := [], permissions := List.replicate a1.data.length (.Unprot .Unique), «protected» := .No }) := rfl
+
+open MiniRustSpec MiniRustSpec.UnalignedVolatileMR in
+example :
+    V08.RelGlobalAlloc2Ptr = (fun (g0 : Trusted.Rustc.V2026_08_01.MirAst.CapturedAllocation) (base0 : Nat)
+        (g1 : Trusted.Rustc.V2026_08_01.MirAst.CapturedAllocation) (base1 relOff targetOff : Nat) (m : Interp.Mach) =>
+      g0.relocations = [] ∧
+      g1.relocations = [(relOff, ⟨g0.allocId, targetOff⟩)] ∧
+      (g1.bytes.drop relOff).take 8 =
+        Trusted.Rustc.V2026_08_01.MirSemantics.abstractBytesToGlobalOptBytes
+          (Trusted.Rustc.V2026_08_01.MirSemantics.encodePtrBytes targetOff 8 g0.allocId 0) ∧
+      ∃ a0 a1, m.mem.memory.allocations = [a0, a1] ∧
+        a0.live = true ∧ a0.addr = (base0 : Int) ∧ a0.align.bytes = g0.align.bytes ∧ a0.data = V08.globalToMRBytes g0 ∧
+        a1.live = true ∧ a1.addr = (base1 : Int) ∧ a1.align.bytes = g1.align.bytes ∧
+        a1.data = (V08.globalToMRBytes g1).take relOff ++
+          PtrByteCoherenceMR.V08.projBytes (fun _ _ => (⟨0⟩, ()))
+            (Trusted.Rustc.V2026_08_01.MirSemantics.encodePtrBytes (base0 + targetOff) 8 g0.allocId 0) ++
+          (V08.globalToMRBytes g1).drop (relOff + 8)) := rfl
+
+open MiniRustSpec MiniRustSpec.UnalignedVolatileMR in
+example :
+    V08.RelGlobalAllocTB2Ptr = (fun (g0 : Trusted.Rustc.V2026_08_01.MirAst.CapturedAllocation) (base0 : Nat)
+        (g1 : Trusted.Rustc.V2026_08_01.MirAst.CapturedAllocation) (base1 relOff targetOff : Nat) (mtb : Interp.MachTB) =>
+      g0.relocations = [] ∧
+      g1.relocations = [(relOff, ⟨g0.allocId, targetOff⟩)] ∧
+      (g1.bytes.drop relOff).take 8 =
+        Trusted.Rustc.V2026_08_01.MirSemantics.abstractBytesToGlobalOptBytes
+          (Trusted.Rustc.V2026_08_01.MirSemantics.encodePtrBytes targetOff 8 g0.allocId 0) ∧
+      ∃ a0 a1, mtb.mem.memory.mem.allocations = [a0, a1] ∧
+        a0.live = true ∧ a0.addr = (base0 : Int) ∧ a0.align.bytes = g0.align.bytes ∧ a0.data = V08.globalToMRBytes g0 ∧
+        a0.extra.root = { children := [], permissions := List.replicate a0.data.length (.Unprot .Unique), «protected» := .No } ∧
+        a1.live = true ∧ a1.addr = (base1 : Int) ∧ a1.align.bytes = g1.align.bytes ∧
+        a1.data = (V08.globalToMRBytes g1).take relOff ++
+          PtrByteCoherenceMR.V08.projBytes (fun _ _ => (⟨0⟩, []))
+            (Trusted.Rustc.V2026_08_01.MirSemantics.encodePtrBytes (base0 + targetOff) 8 g0.allocId 0) ++
+          (V08.globalToMRBytes g1).drop (relOff + 8) ∧
+        a1.extra.root = { children := [], permissions := List.replicate a1.data.length (.Unprot .Unique), «protected» := .No }) := rfl
 
 #assert_minirustspec_import_isolation
 

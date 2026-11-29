@@ -1342,7 +1342,7 @@ theorem mir_evalRvalue_reifyFnPointer_callee_sig_and_unsafeFnPointer_corresponds
       hSigFalse, evalOperand, evalConstValue]
   · simp [evalRvalue, evalReifyFnPointer, hClosureSafe, hNeUnsafeClosure,
       hSafeCompatClosure, hIsClosureSafe, extractReifyCoercionTarget?,
-      emptyMemory, checkCalleeSig, findFnPtrEntry?, nextFnPtrAllocId,
+      emptyMemory, checkClosureCalleeSig, findCallee?, findFnPtrEntry?, nextFnPtrAllocId,
       evalOperand, evalConstValue, callConvEq]
   · simp [evalRvalue, evalReifyFnPointer, hClosureSafe, hNeUnsafeClosure,
       hSafeCompatClosure, hIsClosureSafe, extractReifyCoercionTarget?,
@@ -1471,12 +1471,13 @@ theorem mir_evalTerminator_indirect_call_and_tailCall_corresponds
         s.memory.callStack = .ok argVals (locals' argVals) →
       lookupCallee s.memory.callees callerBody.layouts fnEntry.defPath fnEntry.typeArgs s.memory.traitImpls = .some calleeBody →
       checkCalleeTargetCompatible resolvedTarget calleeBody (length argVals) = true →
+      let entryArgs := calleeEntryArgs resolvedTarget calleeBody argVals
       evalTerminator s ⟨.call func argOps destination (.some targetBb) unwind, span⟩ (.some callerBody) =
         MirStepNode.step
-          (pushCalleeFrame s callerBody (locals' argVals) destination targetBb calleeBody argVals unwind) ∧
+          (pushCalleeFrame s callerBody (locals' argVals) destination targetBb calleeBody entryArgs unwind) ∧
       evalTerminator s ⟨.call func argOps destination .none unwind, span⟩ (.some callerBody) =
         MirStepNode.step
-          (pushDivergingCalleeFrame s callerBody (locals' argVals) destination unwind calleeBody argVals) ∧
+          (pushDivergingCalleeFrame s callerBody (locals' argVals) destination unwind calleeBody entryArgs) ∧
       (tailTeardownConflict = false →
         evalTerminator s ⟨.tailCall func argOps, span⟩ (.some callerBody) =
           MirStepNode.step
@@ -1485,8 +1486,8 @@ theorem mir_evalTerminator_indirect_call_and_tailCall_corresponds
                 s.memory.callStack
                 memAfterTeardown
                 (length s.frame.locals)
-                (length (initLocals calleeBody argVals)))
-              calleeBody argVals)) ∧
+                (length (initLocals calleeBody entryArgs)))
+              calleeBody entryArgs)) ∧
       (tailTeardownConflict = true →
         evalTerminator s ⟨.tailCall func argOps, span⟩ (.some callerBody) =
           MirStepNode.fail .ub)) ∧
@@ -1502,6 +1503,7 @@ theorem mir_evalTerminator_indirect_call_and_tailCall_corresponds
         callerBody.localDecls
         s.memory.callStack = .ok argVals (locals' argVals) →
       lookupCallee s.memory.callees callerBody.layouts fnEntry.defPath fnEntry.typeArgs s.memory.traitImpls = .none →
+      isGenericClosureArityMismatch s.memory.callees fnEntry.defPath fnEntry.typeArgs = false →
       evalTerminator s ⟨.call func argOps destination (.some targetBb) unwind, span⟩ (.some callerBody) =
         MirStepNode.extCall
           { defPath := fnEntry.defPath, typeArgs := fnEntry.typeArgs, args := argVals, memory := s.memory }
@@ -1561,10 +1563,10 @@ theorem mir_evalTerminator_indirect_call_and_tailCall_corresponds
     refine ⟨?_, ?_, fun hTear => ?_, fun hTear => ?_⟩ <;>
       simp only [evalTerminator, evalTailCallTerminator, bodyLocalDeclsOf, resolveCallTarget,
         Nat.beq_refl, Bool.and_self, *]
-  · intro hLookup hCompatSite hArgs hFindNone
+  · intro hLookup hCompatSite hArgs hFindNone hNotGenClos
     refine ⟨?_, ?_, fun hTear => ?_, fun hTear => ?_⟩ <;>
       simp only [evalTerminator, evalTailCallTerminator, bodyLocalDeclsOf, isDirectExactDivTarget,
-        resolveCallTarget, Nat.beq_refl, Bool.and_self, *]
+        resolveCallTarget, Nat.beq_refl, Bool.and_self, Bool.and_false, *]
   · intro hLookupNone
     refine ⟨?_, ?_, ?_⟩ <;>
       simp only [evalTerminator, bodyLocalDeclsOf, evalTailCallTerminator, resolveCallTarget, hNoDirect, hEvalFunc,
@@ -1717,6 +1719,7 @@ theorem mir_evalTerminator_diverging_call_args_and_unreachable
         .ok target localsAfterFunc →
       target.isIndirect = true →
       lookupCallee s.memory.callees callerBody.layouts target.defPath target.typeArgs s.memory.traitImpls = .none →
+      isGenericClosureArityMismatch s.memory.callees target.defPath target.typeArgs = false →
       evalOperandsWithBodyCast
         localsAfterFunc
         argOps
@@ -1741,8 +1744,8 @@ theorem mir_evalTerminator_diverging_call_args_and_unreachable
     simp only [evalTerminator, bodyLocalDeclsOf, resolveCallTarget, hFunc, hArgsOk, hFind, hUnreach1]
   · intro argVals locals' hFunc hFind hArgsOk
     simp only [evalTerminator, bodyLocalDeclsOf, resolveCallTarget, hFunc, hArgsOk, hFind, hUnreach2]
-  · intro target localsAfterFunc argVals locals' hResolveOk hIndirect hFind hArgsOk
-    simp only [evalTerminator, bodyLocalDeclsOf, hResolveOk, hArgsOk, hFind, hIndirect]
+  · intro target localsAfterFunc argVals locals' hResolveOk hIndirect hFind hNotGenClos hArgsOk
+    simp only [evalTerminator, bodyLocalDeclsOf, hResolveOk, hArgsOk, hFind, hIndirect, hNotGenClos]
 
 /--
 Universal characterization of diverging `TerminatorKind.call` (`target = .none`)
@@ -1831,7 +1834,7 @@ theorem mir_evalTerminator_diverging_call_linked_callee_corresponds
   dsimp only
   refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · simp only [evalTerminator, bodyLocalDeclsOf, resolveCallTarget, hFunc, hArgs, hFind,
-      checkCalleeTargetCompatible]
+      checkCalleeTargetCompatible, calleeEntryArgs]
   · intro calleeLocals
     unfold evalTerminator pushDivergingCalleeFrame
     dsimp only
@@ -2057,6 +2060,9 @@ theorem mir_evalTerminator_diverging_call_external_corresponds
     (hFindNone : lookupCallee s.memory.callees callerBody.layouts defPath (extractCalleeTypeArgs func) s.memory.traitImpls = .none)
     (hNotAbort : isAbortingPanicDefPath defPath = false)
     (hNotPanic : isUnwindingPanicDefPath defPath = false)
+    (hNotIntr : classifyRustIntrinsic? defPath = .none := by rfl)
+    (hNotExact : stringEq defPath "core::intrinsics::exact_div" = false := by rfl)
+    (hNotPtr : classifyUnlinkedPtrAccess? defPath = .none := by rfl)
     (hArgs :
       evalOperandsWithBodyCast
         s.frame.locals
@@ -2083,7 +2089,8 @@ theorem mir_evalTerminator_diverging_call_external_corresponds
     (resumeExternalDivergingCall s locals' unwind .aborted = .halted .abort) := by
   refine ⟨?_, ?_, ?_, ?_⟩
   · simp only [evalTerminator, bodyLocalDeclsOf, resolveCallTarget, hFunc, hArgs,
-      hNotUnreach, hFindNone, hNotAbort, hNotPanic]
+      hNotUnreach, hFindNone, hNotAbort, hNotPanic, evalDivergingRustIntrinsic?,
+      isDirectExactDivTarget, hNotExact, hNotIntr, evalUnlinkedPtrAccessCall?, hNotPtr]
   · intro retVal memAfter
     rfl
   · intro memAfter
@@ -2391,6 +2398,9 @@ theorem mir_evalTerminator_diverging_call_partition_and_cleanup_chain
       isUnreachableCallTarget defPath = false →
       isAbortingPanicDefPath defPath = false →
       isUnwindingPanicDefPath defPath = false →
+      classifyRustIntrinsic? defPath = .none →
+      classifyUnlinkedPtrAccess? defPath = .none →
+      stringEq defPath "core::intrinsics::exact_div" = false →
       evalTerminator s ⟨.call func argOps destination .none unwind, span⟩ (.some callerBody) =
         MirStepNode.extCall
           { defPath := defPath, typeArgs := extractCalleeTypeArgs func, args := argVals, memory := s.memory }
@@ -2415,9 +2425,10 @@ theorem mir_evalTerminator_diverging_call_partition_and_cleanup_chain
     simp only [evalTerminator, bodyLocalDeclsOf, resolveCallTarget, hFunc, hArgs, hFindNone,
       hNotUnreach, hNotAbort, hPanic]
     cases applyUnwindAction s locals' s.memory unwind <;> rfl
-  · intro hFindNone hNotUnreach hNotAbort hNotPanic
+  · intro hFindNone hNotUnreach hNotAbort hNotPanic hNotIntr hNotPtr hNotExact
     simp only [evalTerminator, bodyLocalDeclsOf, resolveCallTarget, hFunc, hArgs, hFindNone,
-      hNotUnreach, hNotAbort, hNotPanic]
+      hNotUnreach, hNotAbort, hNotPanic, evalDivergingRustIntrinsic?, isDirectExactDivTarget,
+      hNotExact, hNotIntr, evalUnlinkedPtrAccessCall?, hNotPtr]
   · refine ⟨rfl, ?_, ?_, rfl⟩
     · simp [evalTerminator, pushDivergingCalleeFrame, unwindFromCallStack, restoreCallerProtectors]
     · intro hNil hCeil
@@ -2625,7 +2636,8 @@ theorem mir_evalTerminator_const_eval_select_intrinsic_corresponds
     (hConv0 : calleeBody0.fnAbi.conv = .rust)
     (hParams0 : calleeBody0.typeParamCount = 0 := by rfl)
     (hv1 : valueContainsUninit v1 = false := by rfl)
-    (hv2 : valueContainsUninit v2 = false := by rfl) :
+    (hv2 : valueContainsUninit v2 = false := by rfl)
+    (hNotClos2 : calleeOwnClosureShape? calleeBody2 = .none := by rfl) :
     let dest : Place := { local_ := 0, projection := .nil }
     let constFnOp : Operand :=
       .constant { ty := { kind := .fnDef "core::ct_callee" .nil, layoutIdx := 0 }, val := .zeroSized }
@@ -2742,12 +2754,15 @@ theorem mir_evalTerminator_const_eval_select_intrinsic_corresponds
   have hExN : stringEq "core::panicking::panic_nounwind" "core::intrinsics::exact_div" = false := rfl
   have hKindP : classifyRustIntrinsic? "core::panicking::panic" = .none := rfl
   have hExP : stringEq "core::panicking::panic" "core::intrinsics::exact_div" = false := rfl
+  have hNotClos0 : calleeOwnClosureShape? calleeBody0 = .none := by
+    unfold calleeOwnClosureShape?; rw [hArgs0]
   refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, rfl, rfl, rfl, rfl, rfl, rfl⟩
   · unfold evalTerminator mkIntrinsicCallTerm
     simp [extractCalleeDefPath?, extractCalleeTypeArgs, evalOperand,
       readProjectedValue, valueContainsUninit, valueListContainsUninit, hv1, hv2,
       evalConstValue, emptyMemory, get?, lookupCallee,
       resolveCalleeBodyAndArgs?, findCallee?, checkCalleeTargetCompatible,
+      constEvalSelectCalleeCompatible, constEvalSelectEntryArgs, hNotClos2,
       hFindSel2, hFindSel0, isDirectExactDivTarget, evalDirectRustIntrinsic?,
       hKind, hEx, unpackConstEvalSelectArgs?, resolveConstEvalSelectTarget?,
       hMatch2, hArgs2, hConv2, hParams2, callConvEq, length]
@@ -2755,6 +2770,7 @@ theorem mir_evalTerminator_const_eval_select_intrinsic_corresponds
     simp [extractCalleeDefPath?, extractCalleeTypeArgs, evalOperand,
       readProjectedValue, evalConstValue, emptyMemory, get?, lookupCallee,
       resolveCalleeBodyAndArgs?, findCallee?, checkCalleeTargetCompatible,
+      constEvalSelectCalleeCompatible, constEvalSelectEntryArgs, hNotClos0,
       hFindSel2, hFindSel0, isDirectExactDivTarget, evalDirectRustIntrinsic?,
       hKind, hEx, resolveConstEvalSelectTarget?, hMiss20, hMatch0, hArgs0, hConv0,
       hParams0, callConvEq, length]
@@ -2793,6 +2809,7 @@ theorem mir_evalTerminator_const_eval_select_intrinsic_corresponds
       readProjectedValue, valueContainsUninit, valueListContainsUninit, hv1, hv2,
       evalConstValue, get?, lookupCallee,
       resolveCalleeBodyAndArgs?, findCallee?, checkCalleeTargetCompatible,
+      constEvalSelectCalleeCompatible, hNotClos0,
       hFindSel2, hFindSel0, isDirectExactDivTarget, evalDirectRustIntrinsic?,
       hKind, hEx, unpackConstEvalSelectArgs?, resolveConstEvalSelectTarget?,
       hMiss20, hMatch0, hArgs0, hConv0, hParams0, callConvEq, length]
@@ -4827,12 +4844,13 @@ private def diffCInspectDstSlot (es : MirExecState) :
 (`pass_copy_nonoverlapping_uninit_bytes_to_uninit__b2_c8`), stepping `bb0`
 through `copy_nonoverlapping` (`stmtIdx = 26`, `count = 4`) succeeds, advances
 to `(blockIdx = 0, stmtIdx = 27)`, and resets `dst` (`_3`) to uninitialized
-union state `Value.aggregate 0 [.aggregate 0 []]`. -/
+union state `Value.aggregate 0 [.unit, .unit]` (no raw overlay needed when all
+bytes are uninitialized). -/
 theorem confirm_finding_0002_bb0_copy_nonoverlapping_resets_dst :
     diffCInspectDstSlot
       (diffCStepN 27 diffCFinding0002Body
         (.running (initMachineState diffCFinding0002Body []))) =
-      .some (0, 27, .some (.init (.aggregate 0 [.aggregate 0 []]))) := by
+      .some (0, 27, .some (.init (.aggregate 0 [.unit, .unit]))) := by
   decide +kernel
 
 /-- Kernel confirmation (1b): exact reproduction of `finding_0002`
@@ -4957,7 +4975,7 @@ theorem confirm_copy_nonoverlapping_init_union_bytes_to_uninit :
          .some
            (.init
              (.aggregate 0
-               [.aggregate 0 [],
+               [.unit, .unit,
                 .aggregate 0
                   [.scalar ⟨1, 1⟩, .scalar ⟨2, 1⟩,
                    .scalar ⟨3, 1⟩, .scalar ⟨4, 1⟩]]))) ∧
@@ -4968,7 +4986,7 @@ theorem confirm_copy_nonoverlapping_init_union_bytes_to_uninit :
 
 /-- Kernel confirmation (2b): even when `dst`'s borrow carries a `.subslice 0 4 false`
 projection while `dst` holds uninitialized union state `Value.aggregate 0 [.aggregate 0 []]`,
-`evalCopyNonOverlappingWithCount` initializes `dst.value` to `[1, 2, 3, 4]`. -/
+`evalCopyNonOverlappingWithCount` initializes `dst`'s raw union byte overlay to `[1, 2, 3, 4]`. -/
 theorem confirm_copy_nonoverlapping_init_union_to_subslice_uninit_dst :
     let u8PtrTy : Ty := { kind := .rawPtr .not (.uint .u8), layoutIdx := 4 }
     let mutU8PtrTy : Ty := { kind := .rawPtr .mut (.uint .u8), layoutIdx := 4 }
@@ -5004,18 +5022,20 @@ theorem confirm_copy_nonoverlapping_init_union_to_subslice_uninit_dst :
       MirStepNode.step
         (advanceStmt s0
           [.init (.aggregate 0 [.aggregate 0 [], initArr]),
-           .init (.aggregate 0 [.aggregate 0 [], initArr]),
+           .init (.aggregate 0 [.unit, .unit, initArr]),
            .init (.ptr ⟨1, 0⟩ 8),
            .init (.ptr ⟨2, 0⟩ 8)]
           s0.memory) := by
   rfl
 
 /-- Kernel confirmation (3): out-of-bounds `copy_nonoverlapping` (`count = 5` on
-`[u8; 4]`), copying uninitialized union bytes into a non-union `[u8; 4]`
-destination, misaligned pointer offsets (`offsetBytes = 1` at `align = 4`),
+`[u8; 4]`), misaligned pointer offsets (`offsetBytes = 1` at `align = 4`),
 overlapping same-union ranges (`src == dst`, `count = 4`), and frozen destination
-borrows all return `MirStepNode.fail .ub`, whereas `count = 1` uninitialized
-union copy resets `dst` cleanly. -/
+borrows all return `MirStepNode.fail .ub`, whereas untyped byte copies of
+uninitialized union bytes (`count = 4` or `count = 1`) into `[u8; 4]` store
+uninitialized byte scalars (deferring UB to typed read per UCG / Kani#5205) and
+`count = 1` uninitialized union copy marks byte 0 uninit while preserving bytes
+1..3. -/
 theorem confirm_copy_nonoverlapping_union_ub_and_edge_cases :
     let u8PtrTy : Ty := { kind := .rawPtr .not (.uint .u8), layoutIdx := 4 }
     let mutU8PtrTy : Ty := { kind := .rawPtr .mut (.uint .u8), layoutIdx := 4 }
@@ -5056,14 +5076,28 @@ theorem confirm_copy_nonoverlapping_union_ub_and_edge_cases :
     evalCopyNonOverlappingWithCount
       s0 (.copy ⟨3, []⟩) (.copy ⟨4, []⟩) decls diffCFinding0002Layouts
       (.ptr ⟨1, 0⟩ 8) (.ptr ⟨2, 0⟩ 8) 5 locals = MirStepNode.fail .ub ∧
-    -- (b) Copying uninitialized union bytes (`count = 4`) into non-union `[u8; 4]` -> `.ub`
+    -- (b) Untyped copy of uninitialized union bytes (`count = 4`) into `[u8; 4]` writes uninit byte scalars
     evalCopyNonOverlappingWithCount
       s0 (.copy ⟨3, []⟩) (.copy ⟨4, []⟩) decls diffCFinding0002Layouts
-      (.ptr ⟨1, 0⟩ 8) (.ptr ⟨3, 0⟩ 8) 4 locals = MirStepNode.fail .ub ∧
-    -- (c) Partial uninitialized union copy (`count = 1`) into non-union `[u8; 4]` -> `.ub`
+      (.ptr ⟨1, 0⟩ 8) (.ptr ⟨3, 0⟩ 8) 4 locals =
+      MirStepNode.step
+        (advanceStmt s0
+          [.init (.aggregate 0 [.aggregate 0 []]),
+           .init (.aggregate 0 [.aggregate 0 [], initArr]),
+           .init (.aggregate 0 [.scalar ⟨0, 0⟩, .scalar ⟨0, 0⟩, .scalar ⟨0, 0⟩, .scalar ⟨0, 0⟩]),
+           .init .unit, .init .unit, .init .unit]
+          s0.memory) ∧
+    -- (c) Partial untyped copy of uninitialized union byte (`count = 1`) into `[u8; 4]` marks byte 0 uninit
     evalCopyNonOverlappingWithCount
       s0 (.copy ⟨3, []⟩) (.copy ⟨4, []⟩) decls diffCFinding0002Layouts
-      (.ptr ⟨1, 0⟩ 8) (.ptr ⟨3, 0⟩ 8) 1 locals = MirStepNode.fail .ub ∧
+      (.ptr ⟨1, 0⟩ 8) (.ptr ⟨3, 0⟩ 8) 1 locals =
+      MirStepNode.step
+        (advanceStmt s0
+          [.init (.aggregate 0 [.aggregate 0 []]),
+           .init (.aggregate 0 [.aggregate 0 [], initArr]),
+           .init (.aggregate 0 [.scalar ⟨0, 0⟩, .scalar ⟨2, 1⟩, .scalar ⟨3, 1⟩, .scalar ⟨4, 1⟩]),
+           .init .unit, .init .unit, .init .unit]
+          s0.memory) ∧
     -- (d) Misaligned offset (`offsetBytes = 1`, pointee `u32` align = 4) -> `.ub`
     evalCopyNonOverlappingWithCount
       s0 (.copy ⟨5, []⟩) (.copy ⟨4, []⟩) decls diffCFinding0002Layouts
@@ -5076,14 +5110,14 @@ theorem confirm_copy_nonoverlapping_union_ub_and_edge_cases :
     evalCopyNonOverlappingWithCount
       s0 (.copy ⟨3, []⟩) (.copy ⟨4, []⟩) decls diffCFinding0002Layouts
       (.ptr ⟨1, 0⟩ 8) (.ptr ⟨4, 0⟩ 8) 4 locals = MirStepNode.fail .ub ∧
-    -- (g) Partial `count = 1` uninitialized union copy into union `dst` succeeds and resets `dst`
+    -- (g) Partial `count = 1` uninitialized union copy into union `dst` marks byte 0 uninit while preserving bytes 1..3
     evalCopyNonOverlappingWithCount
       s0 (.copy ⟨3, []⟩) (.copy ⟨4, []⟩) decls diffCFinding0002Layouts
       (.ptr ⟨1, 0⟩ 8) (.ptr ⟨2, 0⟩ 8) 1 locals =
       MirStepNode.step
         (advanceStmt s0
           [.init (.aggregate 0 [.aggregate 0 []]),
-           .init (.aggregate 0 [.aggregate 0 []]),
+           .init (.aggregate 0 [.unit, .unit, .aggregate 0 [.scalar ⟨0, 0⟩, .scalar ⟨2, 1⟩, .scalar ⟨3, 1⟩, .scalar ⟨4, 1⟩]]),
            .init initArr,
            .init .unit, .init .unit, .init .unit]
           { s0.memory with
@@ -6938,7 +6972,9 @@ theorem ep1_a1_subplace_copy_and_opaquecast_hardening :
          rootValOpt := .some (.scalar ⟨0, 1⟩), pointeeOpt := .some u8Ty }
      copyBytesSubplace declsBool emptyLayoutTable
        (.init src2 :: .init (.scalar ⟨0, 1⟩) :: .nil) .nil .nil sEp dEp (.some 1) 1
-       (.some (.nil, 0, .scalar ⟨0, 1⟩ :: .scalar ⟨2, 1⟩ :: .nil)) .none = .unsupported) ∧
+       (.some (.nil, 0, .scalar ⟨0, 1⟩ :: .scalar ⟨2, 1⟩ :: .nil)) .none =
+       .write { local_ := 1, projection := .nil } (.scalar ⟨2, 1⟩)
+         (.subslice 1 2 false :: .nil) .nil) ∧
     (let declsF32 : List LocalDecl :=
        { mutability := .not, ty := arrU8_8Ty, debugName := .none } ::
        { mutability := .mut, ty := f32Ty, debugName := .none } :: .nil
