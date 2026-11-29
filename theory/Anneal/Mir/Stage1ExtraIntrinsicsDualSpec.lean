@@ -991,6 +991,62 @@ theorem dual_all_15_stage1_extra_intrinsics_covered (A : S1LmAuthority)
     | sizeOfVal => exact ⟨37, by decide, hPos 37 (.pair 4 0) (by decide) rfl⟩
     | alignOfVal => exact ⟨43, by decide, hPos 43 (.pair 4 4) (by decide) rfl⟩
 
+/-- **Dual-level `D1` closure (all 10 modular & UB-checked arithmetic / shift intrinsics,
+100% constructive)**: in BOTH `basic` and `treeBorrows` modes, ALL 24 `D1` cells (`0..23`) carry the
+EXACT brief-mandated verdict on ALL THREE authorities (Trusted `stepMirFn`, MiniRust, and any
+certified LeanMiri authority `A`): the unsigned/signed wrap, in-range, truncating-division,
+signed-remainder, mixed-signedness-shift and sign-extending-shift values of cases
+`0, 1, 2, 3, 6, 9, 12, 15, 18, 21`, and `.undefinedBehavior` for every overflow / underflow /
+division-or-remainder-by-zero / `MIN / -1` / `MIN % -1` / shift-count `== width` / negative
+shift-count cell (`4, 5, 7, 8, 10, 11, 13, 14, 16, 17, 19, 20, 22, 23`). (The universal symbolic
+`D1` laws inherit `Classical.choice` upstream and therefore live in MR / LM, not here.) -/
+theorem dual_d1_arith_closure (A : S1LmAuthority) (hA : lmTableCheckOf A = true) :
+    ∀ tb : Bool,
+      -- Case `0`: `wrapping_add`: `250u8+10u8 = 4`, `127i8+1i8 = -128`
+      (trustedVerdict tb 0 = some (.returns (.pair 4 128)) ∧ mrVerdict tb 0 = some (.returns (.pair 4 128)) ∧ A.verdict tb 0 = some (.returns (.pair 4 128))) ∧
+      -- Case `1`: `wrapping_sub`: `3u8-5u8 = 254`, `-128i8-1i8 = 127`
+      (trustedVerdict tb 1 = some (.returns (.pair 254 127)) ∧ mrVerdict tb 1 = some (.returns (.pair 254 127)) ∧ A.verdict tb 1 = some (.returns (.pair 254 127))) ∧
+      -- Case `2`: `wrapping_mul`: `20u8*20u8 = 144`, `-128i8*-1i8 = -128`
+      (trustedVerdict tb 2 = some (.returns (.pair 144 128)) ∧ mrVerdict tb 2 = some (.returns (.pair 144 128)) ∧ A.verdict tb 2 = some (.returns (.pair 144 128))) ∧
+      -- Case `3`: `unchecked_add` in range
+      (trustedVerdict tb 3 = some (.returns (.pair 127 226)) ∧ mrVerdict tb 3 = some (.returns (.pair 127 226)) ∧ A.verdict tb 3 = some (.returns (.pair 127 226))) ∧
+      (trustedVerdict tb 4 = some .undefinedBehavior ∧ mrVerdict tb 4 = some .undefinedBehavior ∧ A.verdict tb 4 = some .undefinedBehavior) ∧
+      (trustedVerdict tb 5 = some .undefinedBehavior ∧ mrVerdict tb 5 = some .undefinedBehavior ∧ A.verdict tb 5 = some .undefinedBehavior) ∧
+      -- Case `6`: `unchecked_sub` in range
+      (trustedVerdict tb 6 = some (.returns (.pair 30 226)) ∧ mrVerdict tb 6 = some (.returns (.pair 30 226)) ∧ A.verdict tb 6 = some (.returns (.pair 30 226))) ∧
+      (trustedVerdict tb 7 = some .undefinedBehavior ∧ mrVerdict tb 7 = some .undefinedBehavior ∧ A.verdict tb 7 = some .undefinedBehavior) ∧
+      (trustedVerdict tb 8 = some .undefinedBehavior ∧ mrVerdict tb 8 = some .undefinedBehavior ∧ A.verdict tb 8 = some .undefinedBehavior) ∧
+      -- Case `9`: `unchecked_mul` in range
+      (trustedVerdict tb 9 = some (.returns (.pair 120 214)) ∧ mrVerdict tb 9 = some (.returns (.pair 120 214)) ∧ A.verdict tb 9 = some (.returns (.pair 120 214))) ∧
+      (trustedVerdict tb 10 = some .undefinedBehavior ∧ mrVerdict tb 10 = some .undefinedBehavior ∧ A.verdict tb 10 = some .undefinedBehavior) ∧
+      (trustedVerdict tb 11 = some .undefinedBehavior ∧ mrVerdict tb 11 = some .undefinedBehavior ∧ A.verdict tb 11 = some .undefinedBehavior) ∧
+      -- Case `12`: `unchecked_div`: `-7i8/2i8 = -3` (truncation toward zero)
+      (trustedVerdict tb 12 = some (.returns (.pair 253 25)) ∧ mrVerdict tb 12 = some (.returns (.pair 253 25)) ∧ A.verdict tb 12 = some (.returns (.pair 253 25))) ∧
+      (trustedVerdict tb 13 = some .undefinedBehavior ∧ mrVerdict tb 13 = some .undefinedBehavior ∧ A.verdict tb 13 = some .undefinedBehavior) ∧
+      (trustedVerdict tb 14 = some .undefinedBehavior ∧ mrVerdict tb 14 = some .undefinedBehavior ∧ A.verdict tb 14 = some .undefinedBehavior) ∧
+      -- Case `15`: `unchecked_rem`: `-7i8%2i8 = -1`
+      (trustedVerdict tb 15 = some (.returns (.pair 255 3)) ∧ mrVerdict tb 15 = some (.returns (.pair 255 3)) ∧ A.verdict tb 15 = some (.returns (.pair 255 3))) ∧
+      (trustedVerdict tb 16 = some .undefinedBehavior ∧ mrVerdict tb 16 = some .undefinedBehavior ∧ A.verdict tb 16 = some .undefinedBehavior) ∧
+      (trustedVerdict tb 17 = some .undefinedBehavior ∧ mrVerdict tb 17 = some .undefinedBehavior ∧ A.verdict tb 17 = some .undefinedBehavior) ∧
+      -- Case `18`: `unchecked_shl` incl. mixed-signedness `1u32 << 5i8`
+      (trustedVerdict tb 18 = some (.returns (.pair 48 32)) ∧ mrVerdict tb 18 = some (.returns (.pair 48 32)) ∧ A.verdict tb 18 = some (.returns (.pair 48 32))) ∧
+      (trustedVerdict tb 19 = some .undefinedBehavior ∧ mrVerdict tb 19 = some .undefinedBehavior ∧ A.verdict tb 19 = some .undefinedBehavior) ∧
+      (trustedVerdict tb 20 = some .undefinedBehavior ∧ mrVerdict tb 20 = some .undefinedBehavior ∧ A.verdict tb 20 = some .undefinedBehavior) ∧
+      -- Case `21`: `unchecked_shr`: logical `128u8>>1 = 64`, arithmetic `-128i8>>1 = -64`
+      (trustedVerdict tb 21 = some (.returns (.pair 64 192)) ∧ mrVerdict tb 21 = some (.returns (.pair 64 192)) ∧ A.verdict tb 21 = some (.returns (.pair 64 192))) ∧
+      (trustedVerdict tb 22 = some .undefinedBehavior ∧ mrVerdict tb 22 = some .undefinedBehavior ∧ A.verdict tb 22 = some .undefinedBehavior) ∧
+      (trustedVerdict tb 23 = some .undefinedBehavior ∧ mrVerdict tb 23 = some .undefinedBehavior ∧ A.verdict tb 23 = some .undefinedBehavior) := by
+  intro tb
+  have hAt : ∀ idx (v : Option (Corpus.Verdict S1Obs)), idx < mrS1CaseCount →
+      cellOf (trustedTable tb) idx = v → cellOf (mrTable tb) idx = v → cellOf (lmTable tb) idx = v →
+      trustedVerdict tb idx = v ∧ mrVerdict tb idx = v ∧ A.verdict tb idx = v := by
+    intro idx v hi hT hM hL
+    rw [trustedVerdict_cell tb idx hi, mrVerdict_cell tb idx hi, lmTableCheckOf_sound A hA tb idx hi]
+    exact ⟨hT, hM, hL⟩
+  cases tb with
+  | false => exact ⟨hAt 0 _ (by decide) rfl rfl rfl, hAt 1 _ (by decide) rfl rfl rfl, hAt 2 _ (by decide) rfl rfl rfl, hAt 3 _ (by decide) rfl rfl rfl, hAt 4 _ (by decide) rfl rfl rfl, hAt 5 _ (by decide) rfl rfl rfl, hAt 6 _ (by decide) rfl rfl rfl, hAt 7 _ (by decide) rfl rfl rfl, hAt 8 _ (by decide) rfl rfl rfl, hAt 9 _ (by decide) rfl rfl rfl, hAt 10 _ (by decide) rfl rfl rfl, hAt 11 _ (by decide) rfl rfl rfl, hAt 12 _ (by decide) rfl rfl rfl, hAt 13 _ (by decide) rfl rfl rfl, hAt 14 _ (by decide) rfl rfl rfl, hAt 15 _ (by decide) rfl rfl rfl, hAt 16 _ (by decide) rfl rfl rfl, hAt 17 _ (by decide) rfl rfl rfl, hAt 18 _ (by decide) rfl rfl rfl, hAt 19 _ (by decide) rfl rfl rfl, hAt 20 _ (by decide) rfl rfl rfl, hAt 21 _ (by decide) rfl rfl rfl, hAt 22 _ (by decide) rfl rfl rfl, hAt 23 _ (by decide) rfl rfl rfl⟩
+  | true => exact ⟨hAt 0 _ (by decide) rfl rfl rfl, hAt 1 _ (by decide) rfl rfl rfl, hAt 2 _ (by decide) rfl rfl rfl, hAt 3 _ (by decide) rfl rfl rfl, hAt 4 _ (by decide) rfl rfl rfl, hAt 5 _ (by decide) rfl rfl rfl, hAt 6 _ (by decide) rfl rfl rfl, hAt 7 _ (by decide) rfl rfl rfl, hAt 8 _ (by decide) rfl rfl rfl, hAt 9 _ (by decide) rfl rfl rfl, hAt 10 _ (by decide) rfl rfl rfl, hAt 11 _ (by decide) rfl rfl rfl, hAt 12 _ (by decide) rfl rfl rfl, hAt 13 _ (by decide) rfl rfl rfl, hAt 14 _ (by decide) rfl rfl rfl, hAt 15 _ (by decide) rfl rfl rfl, hAt 16 _ (by decide) rfl rfl rfl, hAt 17 _ (by decide) rfl rfl rfl, hAt 18 _ (by decide) rfl rfl rfl, hAt 19 _ (by decide) rfl rfl rfl, hAt 20 _ (by decide) rfl rfl rfl, hAt 21 _ (by decide) rfl rfl rfl, hAt 22 _ (by decide) rfl rfl rfl, hAt 23 _ (by decide) rfl rfl rfl⟩
+
 /-- **Dual-level `D4` closure (`verus#3633` raw-pointer copy drop-inertia & `slice::from_raw_parts(_mut)`,
 100% constructive)**:
 1. lifts universal raw-pointer copy/retag/drop inertia (`mr_rawPtr_copy_drop_inertia_universal`) and
@@ -1413,6 +1469,7 @@ theorem ep1_stage1_extra_intrinsics_dual_authority_capstone
     type_of% (dual_threeWayCompare_total_order_and_repeatability A hA) ∧
     type_of% (dual_d3_runtime_mode_and_layout_closure A hA) ∧
     type_of% (dual_all_15_stage1_extra_intrinsics_covered A hA) ∧
+    type_of% (dual_d1_arith_closure A hA) ∧
     type_of% (dual_d4_rawPtr_drop_inertia_and_slice_closure A hA) ∧
     type_of% dual_d4_machine_termination_contrast ∧
     type_of% (dual_fuel_and_unsupported_audit A hA) ∧
@@ -1431,6 +1488,7 @@ theorem ep1_stage1_extra_intrinsics_dual_authority_capstone
    dual_threeWayCompare_total_order_and_repeatability A hA,
    dual_d3_runtime_mode_and_layout_closure A hA,
    dual_all_15_stage1_extra_intrinsics_covered A hA,
+   dual_d1_arith_closure A hA,
    dual_d4_rawPtr_drop_inertia_and_slice_closure A hA,
    dual_d4_machine_termination_contrast, dual_fuel_and_unsupported_audit A hA,
    @s1Runner_copy_lock, @s1Combine_copy_lock,
