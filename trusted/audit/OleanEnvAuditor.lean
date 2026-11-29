@@ -362,15 +362,207 @@ def readU16LE (b : ByteArray) (o : Nat) : Nat := (b.get! o).toNat ||| ((b.get! (
 def readU32LE (b : ByteArray) (o : Nat) : Nat := readU16LE b o ||| (readU16LE b (o + 2) <<< 16)
 def readU64LE (b : ByteArray) (o : Nat) : Nat := readU32LE b o ||| (readU32LE b (o + 4) <<< 32)
 
+/-! ## Strict RFC 3629 UTF-8, Canonical `Quot`, and `_kernel_fresh` Guards -/
+
+/-- Strict RFC 3629 UTF-8 validator over `b[start..stop)`.
+Rejects embedded NUL (`0x00`), overlong encodings, UTF-16 surrogates (`U+D800..U+DFFF`),
+codepoints `> U+10FFFF`, truncated sequences, and stray continuation bytes.
+Returns the exact Unicode scalar value count (`m_length`). -/
+public def validateUtf8Slice (b : ByteArray) (start stop : Nat) : Except String Nat := do
+  if start > stop || stop > b.size then
+    throw s!"UTF-8 slice [{start}, {stop}) out of bounds (size={b.size})"
+  let mut i := start
+  let mut scalars := 0
+  for _ in [0 : stop - start + 1] do
+    if i >= stop then return scalars
+    let b0 := (b.get! i).toNat
+    if b0 == 0 then
+      throw s!"embedded NUL byte at offset {i}"
+    else if b0 <= 0x7F then
+      i := i + 1; scalars := scalars + 1
+    else if b0 >= 0xC2 && b0 <= 0xDF then
+      if i + 1 >= stop then throw s!"truncated 2-byte UTF-8 sequence at offset {i}"
+      let b1 := (b.get! (i + 1)).toNat
+      unless b1 >= 0x80 && b1 <= 0xBF do
+        throw s!"invalid 2-byte UTF-8 continuation byte at offset {i + 1}"
+      i := i + 2; scalars := scalars + 1
+    else if b0 >= 0xE0 && b0 <= 0xEF then
+      if i + 2 >= stop then throw s!"truncated 3-byte UTF-8 sequence at offset {i}"
+      let b1 := (b.get! (i + 1)).toNat
+      let b2 := (b.get! (i + 2)).toNat
+      let b1Ok :=
+        if b0 == 0xE0 then b1 >= 0xA0 && b1 <= 0xBF
+        else if b0 == 0xED then b1 >= 0x80 && b1 <= 0x9F
+        else b1 >= 0x80 && b1 <= 0xBF
+      unless b1Ok && b2 >= 0x80 && b2 <= 0xBF do
+        throw s!"invalid, overlong, or surrogate 3-byte UTF-8 sequence at offset {i}"
+      i := i + 3; scalars := scalars + 1
+    else if b0 >= 0xF0 && b0 <= 0xF4 then
+      if i + 3 >= stop then throw s!"truncated 4-byte UTF-8 sequence at offset {i}"
+      let b1 := (b.get! (i + 1)).toNat
+      let b2 := (b.get! (i + 2)).toNat
+      let b3 := (b.get! (i + 3)).toNat
+      let b1Ok :=
+        if b0 == 0xF0 then b1 >= 0x90 && b1 <= 0xBF
+        else if b0 == 0xF4 then b1 >= 0x80 && b1 <= 0x8F
+        else b1 >= 0x80 && b1 <= 0xBF
+      unless b1Ok && b2 >= 0x80 && b2 <= 0xBF && b3 >= 0x80 && b3 <= 0xBF do
+        throw s!"invalid, overlong, or out-of-range 4-byte UTF-8 sequence at offset {i}"
+      i := i + 4; scalars := scalars + 1
+    else
+      throw s!"invalid UTF-8 lead or stray continuation byte {b0} at offset {i}"
+  throw "UTF-8 validation exhausted fuel"
+
+/-- Crash-safe in-memory strict UTF-8 and `m_length` validator for a `String`
+(`String.toUTF8` copies raw bytes without UTF-8 decoding; `String.length` reads `m_length`). -/
+public def validateStringUtf8 (s : String) : Except String Unit := do
+  let bs := s.toUTF8
+  let scalars ← validateUtf8Slice bs 0 bs.size
+  unless scalars == s.length do
+    throw s!"string m_length ({s.length}) disagrees with UTF-8 scalar count ({scalars})"
+
+/-- Exact canonical types of Lean 4.34.1's four built-in `Init.Prelude` quotient primitives. -/
+def canonicalQuotType : QuotKind → Expr
+  | .type =>
+    -- `{α : Sort u} → (r : α → α → Prop) → Sort u`
+    let u := Level.param `u
+    .forallE `α (.sort u)
+      (.forallE `r
+        (.forallE `a (.bvar 0) (.forallE `a (.bvar 1) (.sort .zero) .default) .default)
+        (.sort u) .default)
+      .implicit
+  | .ctor =>
+    -- `{α : Sort u} → (r : α → α → Prop) → (a : α) → Quot.{u} α r`
+    let u := Level.param `u
+    .forallE `α (.sort u)
+      (.forallE `r
+        (.forallE `a (.bvar 0) (.forallE `a (.bvar 1) (.sort .zero) .default) .default)
+        (.forallE `a (.bvar 1)
+          (.app (.app (.const ``Quot [u]) (.bvar 2)) (.bvar 1)) .default)
+        .default)
+      .implicit
+  | .lift =>
+    -- `{α : Sort u} → {r : α → α → Prop} → {β : Sort v} → (f : α → β) →
+    --   (∀ a b, r a b → f a = f b) → Quot r → β`
+    let u := Level.param `u
+    let v := Level.param `v
+    .forallE `α (.sort u)
+      (.forallE `r
+        (.forallE `a (.bvar 0) (.forallE `a (.bvar 1) (.sort .zero) .default) .default)
+        (.forallE `β (.sort v)
+          (.forallE `f (.forallE `a (.bvar 2) (.bvar 1) .default)
+            (.forallE `a
+              (.forallE `a (.bvar 3)
+                (.forallE `b (.bvar 4)
+                  (.forallE `a
+                    (.app (.app (.bvar 4) (.bvar 1)) (.bvar 0))
+                    (.app (.app (.app (.const ``Eq [v]) (.bvar 4))
+                      (.app (.bvar 3) (.bvar 2)))
+                      (.app (.bvar 3) (.bvar 1)))
+                    .default)
+                  .default)
+                .default)
+              (.forallE `a
+                (.app (.app (.const ``Quot [u]) (.bvar 4)) (.bvar 3))
+                (.bvar 3) .default)
+              .default)
+            .default)
+          .implicit)
+        .implicit)
+      .implicit
+  | .ind =>
+    -- `{α : Sort u} → {r : α → α → Prop} → {β : Quot r → Prop} →
+    --   (mk : ∀ a, β (Quot.mk r a)) → ∀ q, β q`
+    let u := Level.param `u
+    .forallE `α (.sort u)
+      (.forallE `r
+        (.forallE `a (.bvar 0) (.forallE `a (.bvar 1) (.sort .zero) .default) .default)
+        (.forallE `β
+          (.forallE `a (.app (.app (.const ``Quot [u]) (.bvar 1)) (.bvar 0))
+            (.sort .zero) .default)
+          (.forallE `mk
+            (.forallE `a (.bvar 2)
+              (.app (.bvar 1)
+                (.app (.app (.app (.const ``Quot.mk [u]) (.bvar 3)) (.bvar 2)) (.bvar 0)))
+              .default)
+            (.forallE `q
+              (.app (.app (.const ``Quot [u]) (.bvar 3)) (.bvar 2))
+              (.app (.bvar 2) (.bvar 0)) .default)
+            .default)
+          .implicit)
+        .implicit)
+      .implicit
+
+/-- Whether `qv` exactly matches one of the four canonical `Init.Prelude` quotient primitives
+(exact name, `QuotKind`, `levelParams`, closedness, and binder-exact `Expr.equal` type). -/
+public def isCanonicalQuotVal (qv : QuotVal) : Bool :=
+  let expectedMeta : Option (Name × List Name) := match qv.kind with
+    | .type => some (``Quot, [`u])
+    | .ctor => some (``Quot.mk, [`u])
+    | .lift => some (``Quot.lift, [`u, `v])
+    | .ind  => some (``Quot.ind, [`u])
+  match expectedMeta with
+  | some (expName, expParams) =>
+    qv.name == expName && qv.levelParams == expParams &&
+    !(qv.type.hasFVar || qv.type.hasMVar || qv.type.hasLooseBVars || qv.type.hasLevelMVar) &&
+    Expr.equal qv.type (canonicalQuotType qv.kind)
+  | none => false
+
+/-- Validate a `.quotInfo` declaration against its origin module and canonical 4-primitive schema. -/
+public def validateQuotInfo (m : Name) (isToolchainPrelude : Bool) (qv : QuotVal) : Except Violation Unit := do
+  unless isToolchainPrelude && m == `Init.Prelude do
+    throw { tag := "forgedQuotInfo", decl := qv.name, module := m,
+            detail := s!".quotInfo declaration {qv.name} is forbidden outside pinned Init.Prelude" }
+  unless isCanonicalQuotVal qv do
+    throw { tag := "forgedQuotInfo", decl := qv.name, module := m,
+            detail := s!".quotInfo declaration {qv.name} does not match canonical Init.Prelude Quot primitive schema" }
+
+/-- Whether any hierarchical component of `n` uses the kernel's reserved `_kernel_fresh` prefix
+(`leanprover/lean4#16767`). -/
+public def hasKernelFreshComponent : Name → Bool
+  | .anonymous => false
+  | .str p s => s == "_kernel_fresh" || s.startsWith "_kernel_fresh" || hasKernelFreshComponent p
+  | .num p _ => hasKernelFreshComponent p
+
 def oleanMagicBytes : ByteArray := "olean".toUTF8
 def oleanVerBytes : ByteArray := "4.34.1".toUTF8
 def oleanGitBytes : ByteArray := "5045d0056413266e57c625dcd7c365b10e377c52".toUTF8
 
-/-- One validated compacted-region layer: `baseAddr`, byte size, `rootPtr`, root kids, reachable bitset. -/
-abbrev OleanLayer := Nat × Nat × Nat × Array Nat × ByteArray
+/-- Extension name of Lean 4.34.1's `exportedAxiomsExt` in serialized `ModuleData.entries`. -/
+def exportedAxiomsExtName : Name :=
+  ((((((Name.anonymous.str "_private").str "Lean").str "Util").str "CollectAxioms").num 0).str "Lean").str "exportedAxiomsExt"
 
-/-- Total O(N) reachable object walk over one compacted region (`leanprover/lean4#16737`). -/
-def walkOleanRegion (b : ByteArray) (base root : Nat) (parents : Array OleanLayer) : Except String ByteArray := do
+/-- One validated compacted-region layer (retaining a zero-copy handle to `bytes` so later layers
+in the same pointer-space chain can resolve parent pointers without forward references). -/
+public structure OleanLayer where
+  baseAddr : Nat
+  byteSize : Nat
+  rootPtr : Nat
+  kids : Array Nat
+  seen : ByteArray
+  bytes : ByteArray
+  isEmptyDelta : Bool := false
+
+/-- Decoded binary metadata extracted pre-`importModules` from a module's `.olean*` and `.ir*`
+chains while keeping `loadExts := false`. -/
+public structure BinModuleMeta where
+  part0ConstNames : NameSet := {}
+  allPartConstNames : NameSet := {}
+  oleanExtraConstNames : Array (Array Name) := #[]
+  irExtraConstNames : Array (Array Name) := #[]
+  oleanExportedAxioms : Array (Bool × Std.HashMap Name (Array Name)) := #[]
+  irExportedAxioms : Array (Bool × Std.HashMap Name (Array Name)) := #[]
+  rawExportAttrDecls : Array (Name × Name) := #[]
+  deferredViolations : Array Violation := #[]
+
+/-- Total O(N) reachable object walk over one compacted region (`leanprover/lean4#16737`, V-U3, V-M2).
+Validates every reachable object (including `ModuleData.entries`): `m_rc == 0`, strict tag set
+(rejecting runtime-only tags `244`, `245`, `247`, `251..255`), strict RFC 3629 UTF-8 + exact
+`m_length` + trailing NUL on every tag-`249` `String`, canonical GMP `LeanMPZ` (`m_size != 0`,
+non-zero top limb, in-region limbs), and strictly downward/parent pointers (no cycles or forward
+pointers into later layers). Returns `(specificTag, detail)` on failure. -/
+def walkOleanRegion (b : ByteArray) (base root : Nat) (parents : Array OleanLayer) :
+    Except (String × String) ByteArray := do
   let sz := b.size
   let mut seen := ByteArray.mk (Array.replicate ((sz >>> 6) + 2) 0)
   let rIdx := (root - base) >>> 3
@@ -381,66 +573,1082 @@ def walkOleanRegion (b : ByteArray) (base root : Nat) (parents : Array OleanLaye
     let o := stack.back! - base; stack := stack.pop
     let (rc, cs, oth, tag) := (readU32LE b o, readU16LE b (o + 4), (b.get! (o + 6)).toNat, (b.get! (o + 7)).toNat)
     let (msz, cap) := if o + 24 <= sz then (readU64LE b (o + 8), readU64LE b (o + 16)) else (1, 0)
-    let (endO, n, atO) :=
-      if tag <= 243 && (cs == 0 || cs >= 8 + 8 * oth) then (o + max cs (8 + 8 * oth), oth, o + 8)
-      else if tag == 246 && msz <= cap then (o + 24 + 8 * cap, msz, o + 24)
-      else if tag == 248 && oth > 0 && msz <= cap then (o + 24 + oth * cap, 0, o + 24)
-      else if tag == 249 && 1 <= msz && msz <= cap && o + 32 + cap <= sz && b.get! (o + 32 + msz - 1) == 0 && readU64LE b (o + 24) < msz then (o + 32 + cap, 0, o + 24)
+    if tag == 249 then
+      unless rc == 0 && 1 <= msz && msz <= cap && o + 32 + cap <= sz && b.get! (o + 32 + msz - 1) == 0 do
+        throw ("invalidUtf8Literal", s!"invalid object (tag=249) at offset {o}")
+      let mlen := readU64LE b (o + 24)
+      match validateUtf8Slice b (o + 32) (o + 32 + msz - 1) with
+      | .error msg =>
+        throw ("invalidUtf8Literal", s!"invalid object (tag=249) at offset {o}: {msg}")
+      | .ok scalars =>
+        unless scalars == mlen do
+          throw ("invalidUtf8Literal", s!"invalid object (tag=249) at offset {o}: m_length={mlen} != UTF-8 scalar count {scalars}")
+      continue
+    let (endO, n, atO, errTag) :=
+      if tag <= 243 && (cs == 0 || cs >= 8 + 8 * oth) then (o + max cs (8 + 8 * oth), oth, o + 8, "malformedOleanRegion")
+      else if tag == 246 && msz <= cap then (o + 24 + 8 * cap, msz, o + 24, "malformedOleanRegion")
+      else if tag == 248 && oth > 0 && msz <= cap then (o + 24 + oth * cap, 0, o + 24, "malformedOleanRegion")
       else if tag == 250 && o + 24 <= sz && (cs == 0 || cs >= 24) then
         let (al, ms, dp) := (readU32LE b (o + 8), readU32LE b (o + 12), readU64LE b (o + 16))
         let absMs := if ms >= 2147483648 then 4294967296 - ms else ms
-        let ok := al < 2147483648 && absMs <= al && (al == 0 || (dp % 8 == 0 && base + 96 <= dp && dp + 8 * al <= base + sz))
-        (if ok then o + max cs 24 else sz + 1, 0, o)
-      else (sz + 1, 0, o)
-    unless rc == 0 && endO <= sz do throw s!"invalid object (tag={tag}) at offset {o}"
+        let limbsOk := al < 2147483648 && absMs > 0 && absMs <= al &&
+          dp % 8 == 0 && base + 96 <= dp && dp + 8 * al <= base + sz &&
+          readU64LE b (dp - base + 8 * (absMs - 1)) != 0
+        (if limbsOk then o + max cs 24 else sz + 1, 0, o, "malformedOleanRegion")
+      else (sz + 1, 0, o, "malformedOleanRegion")
+    unless rc == 0 && endO <= sz do throw (errTag, s!"invalid object (tag={tag}) at offset {o}")
     for j in [0:n] do
       let c := readU64LE b (atO + 8 * j)
       if c % 8 == 0 && base + 96 <= c && c < base + o then -- post-order compaction: acyclic, strictly downward
         let ci := (c - base) >>> 3; let bi := ci >>> 3; let cur := seen.get! bi; let mk := (1 <<< (ci &&& 7)).toUInt8
         if cur &&& mk == 0 then seen := seen.set! bi (cur ||| mk); stack := stack.push c
-      else unless c % 2 == 1 || (c % 8 == 0 && parents.any fun (pb, ps, _, _, pSeen) =>
-          pb + 96 <= c && c <= pb + ps - 8 && (let pi := (c - pb) >>> 3; (pSeen.get! (pi >>> 3) &&& (1 <<< (pi &&& 7)).toUInt8) != 0)) do
-        throw s!"out-of-region pointer at offset {o}"
-  throw "compacted-region object walk exhausted its fuel"
+      else unless c % 2 == 1 || (c % 8 == 0 && parents.any fun pl =>
+          pl.baseAddr + 96 <= c && c <= pl.baseAddr + pl.byteSize - 8 &&
+          (let pi := (c - pl.baseAddr) >>> 3; (pl.seen.get! (pi >>> 3) &&& (1 <<< (pi &&& 7)).toUInt8) != 0)) do
+        throw ("malformedOleanRegion", s!"out-of-region pointer at offset {o}")
+  throw ("auditFuelExhausted", "compacted-region object walk exhausted its fuel")
 
 /-- Pre-`importModules` binary `.olean*`/`.ir*` validation (`leanprover/lean4#16737`). -/
-def validateOleanBytes (b : ByteArray) (parents disjoint : Array OleanLayer) (deep : Bool := true) : Except String OleanLayer := do
+def validateOleanBytes (b : ByteArray) (parents disjoint : Array OleanLayer) (deep : Bool := true) :
+    Except (String × String) OleanLayer := do
   let sz := b.size
   unless sz >= 96 && b.extract 0 5 == oleanMagicBytes && b.get! 5 == 2 && b.get! 6 <= 1 && b.extract 7 13 == oleanVerBytes && b.extract 40 80 == oleanGitBytes do
-    throw "invalid .olean header magic/version/flags/githash"
-  for idx in [13:40] do unless b.get! idx == 0 do throw "non-NUL padding in .olean version field"
+    throw ("oleanBinaryInvalid", "invalid .olean header magic/version/flags/githash")
+  for idx in [13:40] do unless b.get! idx == 0 do throw ("oleanBinaryInvalid", "non-NUL padding in .olean version field")
   let (baseAddr, rootPtr) := (readU64LE b 80, readU64LE b 88)
-  unless baseAddr > 0 && baseAddr % 8 == 0 && baseAddr + sz < 18446744073709551616 do throw "invalid/overflowing .olean baseAddr"
-  for (pb, ps, _) in parents ++ disjoint do unless baseAddr + sz <= pb || pb + ps <= baseAddr do throw "overlapping compacted-region layer"
+  unless baseAddr > 0 && baseAddr % 8 == 0 && baseAddr + sz < 18446744073709551616 do
+    throw ("oleanBinaryInvalid", "invalid/overflowing .olean baseAddr")
+  for pl in parents ++ disjoint do
+    unless baseAddr + sz <= pl.baseAddr || pl.baseAddr + pl.byteSize <= baseAddr do
+      throw ("oleanBinaryInvalid", "overlapping compacted-region layer")
   if baseAddr + 96 <= rootPtr && rootPtr <= baseAddr + sz - 8 then
     let off := rootPtr - baseAddr
     let (rc, csSz, mOther, mTag) := (readU32LE b off, readU16LE b (off + 4), (b.get! (off + 6)).toNat, (b.get! (off + 7)).toNat)
     unless rootPtr % 8 == 0 && rc == 0 && mTag == 0 && mOther == 5 && csSz == 56 && off + 56 <= sz do
-      throw s!"invalid root object header (rc={rc}, tag={mTag}, cs_sz={csSz}, other={mOther})"
+      throw ("oleanBinaryInvalid", s!"invalid root object header (rc={rc}, tag={mTag}, cs_sz={csSz}, other={mOther})")
+    unless (b.get! (off + 48)).toNat <= 1 do
+      throw ("malformedOleanRegion", s!"invalid ModuleData.isModule Bool scalar byte at offset {off + 48}")
     let mut kids : Array Nat := #[]
     for k in [0:5] do
       let c := readU64LE b (off + 8 + 8 * k); let own := c % 8 == 0 && baseAddr + 96 <= c && c <= baseAddr + sz - 8
-      unless (if own then (b.get! (c - baseAddr + 7)).toNat == 246 else parents.any fun (_, _, _, pk, _) => pk[k]? == some c) do
-        throw s!"invalid or out-of-bounds root child pointer at slot {k}"
+      unless (if own then (b.get! (c - baseAddr + 7)).toNat == 246 else parents.any fun pl => pl.kids[k]? == some c) do
+        throw ("oleanBinaryInvalid", s!"invalid or out-of-bounds root child pointer at slot {k}")
       kids := kids.push c
     let seen ← if deep then walkOleanRegion b baseAddr rootPtr parents else pure ByteArray.empty
-    return (baseAddr, sz, rootPtr, kids, seen)
-  else unless !parents.isEmpty && sz == 96 && parents.any fun (_, _, pr, _, _) => pr == rootPtr do
-    throw "out-of-region rootPtr is not a valid 96-byte empty delta layer"
-  return (baseAddr, sz, rootPtr, #[], ByteArray.empty)
+    return { baseAddr, byteSize := sz, rootPtr, kids, seen, bytes := b, isEmptyDelta := false }
+  else unless !parents.isEmpty && sz == 96 && parents.any fun pl => pl.rootPtr == rootPtr do
+    throw ("oleanBinaryInvalid", "out-of-region rootPtr is not a valid 96-byte empty delta layer")
+  return { baseAddr, byteSize := sz, rootPtr, kids := #[], seen := ByteArray.empty, bytes := b, isEmptyDelta := true }
 
-def validateOleanParts (m : Name) (oleanParts : Array System.FilePath) (disjoint : Array OleanLayer := #[]) (deep : Bool := true) : AuditM (Array OleanLayer) := do
+/-! ## 64-bit Address-Memoized Acyclic Binary DAG Validator (V-Q1, V-M2, V-U3, V-S5, V-N6) -/
+
+/-- Mutable memoization state shared strictly across already-validated layers of one compacted-region
+chain (`.olean*` or `.ir*`), keyed by 64-bit pointer address. -/
+structure BinDagState where
+  names : Std.HashMap Nat (Name × UInt64) := {}
+  levels : Std.HashMap Nat (Level.Data × Array Name) := {}
+  exprs : Std.HashMap Nat (Expr.Data × Array Name) := {}
+  strings : Std.HashMap Nat String := {}
+  syntaxDone : Std.HashSet Nat := {}
+  fuel : Nat := 12000000
+
+abbrev BinM := StateT BinDagState (Except (String × String))
+
+def binConsumeFuel : BinM Unit := do
+  let st ← get
+  if st.fuel == 0 then throw ("auditFuelExhausted", "binary compacted-region DAG validation exhausted fuel")
+  set { st with fuel := st.fuel - 1 }
+
+def binResolvePtr (visParts : Array OleanLayer) (ptr : Nat) : Except (String × String) (ByteArray × Nat × Nat) := do
+  if ptr % 2 == 1 then throw ("malformedOleanRegion", s!"expected heap pointer, got scalar {ptr >>> 1}")
+  unless ptr % 8 == 0 do throw ("malformedOleanRegion", s!"unaligned pointer {ptr}")
+  for pl in visParts do
+    if pl.baseAddr + 96 <= ptr && ptr <= pl.baseAddr + pl.byteSize - 8 then
+      let off := ptr - pl.baseAddr
+      if !pl.seen.isEmpty then
+        let pi := off >>> 3
+        unless (pl.seen.get! (pi >>> 3) &&& (1 <<< (pi &&& 7)).toUInt8) != 0 do
+          throw ("malformedOleanRegion", s!"pointer {ptr} does not target a valid reachable object header")
+      return (pl.bytes, pl.baseAddr, off)
+  throw ("malformedOleanRegion", s!"pointer {ptr} outside visible compacted-region prefix (possible forward pointer)")
+
+def binReadObjHdr (b : ByteArray) (off : Nat) : Nat × Nat × Nat × Nat :=
+  (readU32LE b off, readU16LE b (off + 4), (b.get! (off + 6)).toNat, (b.get! (off + 7)).toNat)
+
+def binFld (b : ByteArray) (off idx : Nat) : Nat :=
+  readU64LE b (off + 8 + 8 * idx)
+
+def binMergeNames (a b : Array Name) : Array Name := Id.run do
+  if b.isEmpty then return a
+  if a.isEmpty then return b
+  let mut out := a
+  for n in b do
+    unless out.contains n do out := out.push n
+  return out
+
+/-- Decode a canonical `Nat` (`Lean` scalar `0 .. 2^63 - 1` or positive canonical `LeanMPZ` `>= 2^63`).
+Returns `(hashLow64, natValueIfSmallEnough, isAtLeast2Pow64)` without allocating unbounded bignums
+for huge limb arrays. -/
+def binDecodeNatInfo (visParts : Array OleanLayer) (ptr : Nat) :
+    BinM (UInt64 × Option Nat × Bool) := do
+  binConsumeFuel
+  if ptr % 2 == 1 then
+    let v := ptr >>> 1
+    return (v.toUInt64, some v, false)
+  let (b, base, o) ← MonadExcept.ofExcept (binResolvePtr visParts ptr)
+  let (rc, cs, _, tag) := binReadObjHdr b o
+  unless rc == 0 && tag == 250 && o + 24 <= b.size && (cs == 0 || cs >= 24) && o + max cs 24 <= b.size do
+    throw ("malformedOleanRegion", s!"expected canonical Nat LeanMPZ at offset {o}, got tag={tag}")
+  let al := readU32LE b (o + 8)
+  let ms := readU32LE b (o + 12)
+  let dp := readU64LE b (o + 16)
+  unless al < 2147483648 && 0 < ms && ms < 2147483648 && ms <= al &&
+      dp % 8 == 0 && base + 96 <= dp && dp + 8 * al <= base + b.size do
+    throw ("malformedOleanRegion", s!"non-canonical or negative Nat LeanMPZ (alloc={al}, size={ms}) at offset {o}")
+  let topLimb := readU64LE b (dp - base + 8 * (ms - 1))
+  unless topLimb != 0 do
+    throw ("malformedOleanRegion", s!"non-canonical Nat LeanMPZ with leading zero limb at offset {o}")
+  let limb0 := readU64LE b (dp - base)
+  if ms == 1 then
+    unless limb0 >= 9223372036854775808 do
+      throw ("malformedOleanRegion", s!"non-canonical boxed Nat LeanMPZ below 2^63 at offset {o}")
+    return (limb0.toUInt64, some limb0, false)
+  else
+    let exact? := if ms <= 16 then
+      Id.run do
+        let mut acc := 0
+        for k in [0:ms] do
+          let idx := ms - 1 - k
+          acc := (acc <<< 64) ||| readU64LE b (dp - base + 8 * idx)
+        return some acc
+      else none
+    return (limb0.toUInt64, exact?, true)
+
+/-- Validate a canonical `Int` (`Lean` 32-bit scalar or canonical `LeanMPZ` outside `[-2^31, 2^31 - 1]`). -/
+def binValidateInt (visParts : Array OleanLayer) (ptr : Nat) : BinM Unit := do
+  binConsumeFuel
+  if ptr % 2 == 1 then
+    let v := ptr >>> 1
+    unless v < 4294967296 do
+      throw ("malformedOleanRegion", s!"out-of-range small Int scalar {v}")
+    return
+  let (b, base, o) ← MonadExcept.ofExcept (binResolvePtr visParts ptr)
+  let (rc, cs, _, tag) := binReadObjHdr b o
+  unless rc == 0 && tag == 250 && o + 24 <= b.size && (cs == 0 || cs >= 24) && o + max cs 24 <= b.size do
+    throw ("malformedOleanRegion", s!"expected canonical Int LeanMPZ at offset {o}, got tag={tag}")
+  let al := readU32LE b (o + 8)
+  let ms := readU32LE b (o + 12)
+  let dp := readU64LE b (o + 16)
+  let isNeg := ms >= 2147483648
+  let absMs := if isNeg then 4294967296 - ms else ms
+  unless al < 2147483648 && absMs > 0 && absMs <= al &&
+      dp % 8 == 0 && base + 96 <= dp && dp + 8 * al <= base + b.size do
+    throw ("malformedOleanRegion", s!"non-canonical Int LeanMPZ at offset {o}")
+  let topLimb := readU64LE b (dp - base + 8 * (absMs - 1))
+  unless topLimb != 0 do
+    throw ("malformedOleanRegion", s!"non-canonical Int LeanMPZ with leading zero limb at offset {o}")
+  if absMs == 1 then
+    let limb0 := readU64LE b (dp - base)
+    let minBig := if isNeg then 2147483649 else 2147483648
+    unless limb0 >= minBig do
+      throw ("malformedOleanRegion", s!"non-canonical boxed Int LeanMPZ fitting in small Int at offset {o}")
+
+/-- Decode and validate a compacted-region `String` (tag `249`), memoized by 64-bit address. -/
+def binDecodeString (visParts : Array OleanLayer) (ptr : Nat) : BinM String := do
+  if let some s := (← get).strings[ptr]? then return s
+  binConsumeFuel
+  let (b, _, o) ← MonadExcept.ofExcept (binResolvePtr visParts ptr)
+  let (rc, _, _, tag) := binReadObjHdr b o
+  unless rc == 0 && tag == 249 && o + 32 <= b.size do
+    throw ("invalidUtf8Literal", s!"expected LeanString (tag=249) at offset {o}, got tag={tag}")
+  let (msz, cap, mlen) := (readU64LE b (o + 8), readU64LE b (o + 16), readU64LE b (o + 24))
+  unless 1 <= msz && msz <= cap && o + 32 + cap <= b.size && b.get! (o + 32 + msz - 1) == 0 do
+    throw ("invalidUtf8Literal", s!"malformed LeanString header/NUL at offset {o}")
+  match validateUtf8Slice b (o + 32) (o + 32 + msz - 1) with
+  | .error msg => throw ("invalidUtf8Literal", s!"invalid UTF-8 string at offset {o}: {msg}")
+  | .ok scalars =>
+    unless scalars == mlen do
+      throw ("invalidUtf8Literal", s!"forged String.m_length={mlen} != UTF-8 scalar count {scalars} at offset {o}")
+    let some s := String.fromUTF8? (b.extract (o + 32) (o + 32 + msz - 1))
+      | throw ("invalidUtf8Literal", s!"String.fromUTF8? rejected validated bytes at offset {o}")
+    modify fun st => { st with strings := st.strings.insert ptr s }
+    return s
+
+/-- Iterative 64-bit address-memoized `Name` decoder & exact `Name.hash` validator (V-M2, V-U3). -/
+def binValidateName (visParts : Array OleanLayer) (rootPtr : Nat) : BinM (Name × UInt64) := do
+  if rootPtr % 2 == 1 then
+    unless (rootPtr >>> 1) == 0 do
+      throw ("malformedOleanRegion", s!"invalid scalar Name {rootPtr >>> 1}")
+    return (.anonymous, 1723)
+  if let some res := (← get).names[rootPtr]? then return res
+  -- Explicit iterative stack: `(ptr, expanded)` with 3-color `visiting` guard.
+  let mut stack : Array (Nat × Bool) := #[(rootPtr, false)]
+  let mut visiting : Std.HashSet Nat := {}
+  for _ in [0 : 1000000] do
+    if stack.isEmpty then
+      let some res := (← get).names[rootPtr]?
+        | throw ("malformedOleanRegion", "internal Name decode miss")
+      return res
+    binConsumeFuel
+    let (ptr, expanded) := stack.back!
+    stack := stack.pop
+    if ptr % 2 == 1 then
+      unless (ptr >>> 1) == 0 do
+        throw ("malformedOleanRegion", s!"invalid scalar Name {ptr >>> 1}")
+      continue
+    if ((← get).names[ptr]?).isSome then
+      visiting := visiting.erase ptr
+      continue
+    let (b, _, o) ← MonadExcept.ofExcept (binResolvePtr visParts ptr)
+    let (rc, cs, oth, tag) := binReadObjHdr b o
+    unless rc == 0 && (tag == 1 || tag == 2) && oth == 2 && cs == 32 && o + 32 <= b.size do
+      throw ("malformedOleanRegion", s!"invalid Name header (tag={tag}, oth={oth}, cs={cs}) at offset {o}")
+    let prePtr := binFld b o 0
+    if !expanded then
+      if visiting.contains ptr then
+        throw ("malformedOleanRegion", s!"cyclic Name at offset {o}")
+      visiting := visiting.insert ptr
+      stack := stack.push (ptr, true)
+      if prePtr % 2 == 0 then
+        if ((← get).names[prePtr]?).isNone then
+          if visiting.contains prePtr then
+            throw ("malformedOleanRegion", s!"cyclic Name parent at offset {o}")
+          stack := stack.push (prePtr, false)
+    else
+      visiting := visiting.erase ptr
+      let (preName, preHash) ←
+        if prePtr % 2 == 1 then
+          unless (prePtr >>> 1) == 0 do
+            throw ("malformedOleanRegion", s!"invalid scalar Name parent {prePtr >>> 1}")
+          pure (Name.anonymous, (1723 : UInt64))
+        else
+          match (← get).names[prePtr]? with
+          | some r => pure r
+          | none => throw ("malformedOleanRegion", s!"unresolved Name parent at offset {o}")
+      let storedHash : UInt64 := (readU64LE b (o + 24)).toUInt64
+      if tag == 1 then
+        let s ← binDecodeString visParts (binFld b o 1)
+        let expHash := mixHash preHash s.hash
+        unless storedHash == expHash do
+          throw ("forgedNameHash", s!"forged Name.str hash on {preName.str s} (stored={storedHash}, expected={expHash})")
+        modify fun st => { st with names := st.names.insert ptr (preName.str s, expHash) }
+      else
+        let (low64, exact?, isBig64) ← binDecodeNatInfo visParts (binFld b o 1)
+        let numVal ← match exact? with
+          | some v => pure v
+          | none => throw ("malformedOleanRegion", s!"oversized Name.num component at offset {o}")
+        let numHash : UInt64 := if isBig64 then 17 else low64
+        let expHash := mixHash preHash numHash
+        unless storedHash == expHash do
+          throw ("forgedNameHash", s!"forged Name.num hash on {preName.num numVal} (stored={storedHash}, expected={expHash})")
+        modify fun st => { st with names := st.names.insert ptr (preName.num numVal, expHash) }
+  throw ("auditFuelExhausted", "binary Name validation exhausted fuel")
+
+/-- Iterative 64-bit address-memoized `Level` validator verifying all 64 bits of `Level.Data`
+(including hash, `hasMVar`, `hasParam`, `depth`, and zero reserved bits) and collecting `Level.param` names. -/
+def binValidateLevel (visParts : Array OleanLayer) (rootPtr : Nat) :
+    BinM (Level.Data × Array Name) := do
+  if rootPtr % 2 == 1 then
+    unless (rootPtr >>> 1) == 0 do
+      throw ("malformedOleanRegion", s!"invalid scalar Level {rootPtr >>> 1}")
+    return (Level.mkData 2221 0 false false, #[])
+  if let some res := (← get).levels[rootPtr]? then return res
+  let mut stack : Array (Nat × Bool) := #[(rootPtr, false)]
+  let mut visiting : Std.HashSet Nat := {}
+  for _ in [0 : 1000000] do
+    if stack.isEmpty then
+      let some res := (← get).levels[rootPtr]?
+        | throw ("malformedOleanRegion", "internal Level decode miss")
+      return res
+    binConsumeFuel
+    let (ptr, expanded) := stack.back!
+    stack := stack.pop
+    if ptr % 2 == 1 then
+      unless (ptr >>> 1) == 0 do
+        throw ("malformedOleanRegion", s!"invalid scalar Level {ptr >>> 1}")
+      continue
+    if ((← get).levels[ptr]?).isSome then
+      visiting := visiting.erase ptr
+      continue
+    let (b, _, o) ← MonadExcept.ofExcept (binResolvePtr visParts ptr)
+    let (rc, cs, oth, tag) := binReadObjHdr b o
+    unless rc == 0 do
+      throw ("malformedOleanRegion", s!"non-zero rc on Level at offset {o}")
+    let pushChild (st0 : Array (Nat × Bool)) (cp : Nat) : BinM (Array (Nat × Bool)) := do
+      if cp % 2 == 1 then
+        unless (cp >>> 1) == 0 do throw ("malformedOleanRegion", s!"invalid scalar Level child {cp >>> 1}")
+        return st0
+      if ((← get).levels[cp]?).isSome then return st0
+      if visiting.contains cp then throw ("malformedOleanRegion", s!"cyclic Level at offset {o}")
+      return st0.push (cp, false)
+    let getChild (cp : Nat) : BinM (Level.Data × Array Name) := do
+      if cp % 2 == 1 then
+        unless (cp >>> 1) == 0 do throw ("malformedOleanRegion", s!"invalid scalar Level child {cp >>> 1}")
+        return (Level.mkData 2221 0 false false, #[])
+      match (← get).levels[cp]? with
+      | some r => return r
+      | none => throw ("malformedOleanRegion", s!"unresolved Level child at offset {o}")
+    if !expanded then
+      if visiting.contains ptr then throw ("malformedOleanRegion", s!"cyclic Level at offset {o}")
+      visiting := visiting.insert ptr
+      stack := stack.push (ptr, true)
+      if tag == 1 then
+        unless oth == 1 && cs == 24 && o + 24 <= b.size do
+          throw ("malformedOleanRegion", s!"invalid Level.succ header at offset {o}")
+        stack ← pushChild stack (binFld b o 0)
+      else if tag == 2 || tag == 3 then
+        unless oth == 2 && cs == 32 && o + 32 <= b.size do
+          throw ("malformedOleanRegion", s!"invalid Level.max/imax header at offset {o}")
+        stack ← pushChild stack (binFld b o 0)
+        stack ← pushChild stack (binFld b o 1)
+      else if tag == 4 || tag == 5 then
+        unless oth == 1 && cs == 24 && o + 24 <= b.size do
+          throw ("malformedOleanRegion", s!"invalid Level.param/mvar header at offset {o}")
+      else
+        throw ("malformedOleanRegion", s!"invalid Level tag={tag} at offset {o}")
+    else
+      visiting := visiting.erase ptr
+      let (storedU64, expData, params) : (UInt64 × Level.Data × Array Name) ←
+        if tag == 1 then
+          let (ud, ups) ← getChild (binFld b o 0)
+          let depth := ud.depth.toNat + 1
+          unless depth < 16777216 do
+            throw ("forgedLevelMData", s!"Level.succ depth overflow ({depth}) at offset {o}")
+          pure ((readU64LE b (o + 16)).toUInt64,
+                Level.mkData (mixHash 2243 ud.hash) depth ud.hasMVar ud.hasParam, ups)
+        else if tag == 2 || tag == 3 then
+          let (ud, ups) ← getChild (binFld b o 0)
+          let (vd, vps) ← getChild (binFld b o 1)
+          let depth := max ud.depth.toNat vd.depth.toNat + 1
+          unless depth < 16777216 do
+            throw ("forgedLevelMData", s!"Level.max/imax depth overflow ({depth}) at offset {o}")
+          let seed : UInt64 := if tag == 2 then 2251 else 2267
+          pure ((readU64LE b (o + 24)).toUInt64,
+                Level.mkData (mixHash seed (mixHash ud.hash vd.hash)) depth
+                  (ud.hasMVar || vd.hasMVar) (ud.hasParam || vd.hasParam),
+                binMergeNames ups vps)
+        else if tag == 4 then
+          let (nm, nh) ← binValidateName visParts (binFld b o 0)
+          pure ((readU64LE b (o + 16)).toUInt64,
+                Level.mkData (mixHash 2239 nh) 0 false true, #[nm])
+        else
+          let (_, nh) ← binValidateName visParts (binFld b o 0)
+          pure ((readU64LE b (o + 16)).toUInt64,
+                Level.mkData (mixHash 2237 nh) 0 true false, #[])
+      let expU64 : UInt64 := expData
+      unless storedU64 == expU64 do
+        throw ("forgedLevelMData", s!"forged Level.m_data at offset {o} (stored={storedU64}, expected={expU64})")
+      modify fun st => { st with levels := st.levels.insert ptr (expData, params) }
+  throw ("auditFuelExhausted", "binary Level validation exhausted fuel")
+
+/-- Walk a binary `List` iteratively, returning its element pointers (cycle & fuel guarded). -/
+def binDecodeListPtrs (visParts : Array OleanLayer) (headPtr : Nat) : BinM (Array Nat) := do
+  let mut cur := headPtr
+  let mut out : Array Nat := #[]
+  let mut seen : Std.HashSet Nat := {}
+  for _ in [0 : 1000000] do
+    binConsumeFuel
+    if cur % 2 == 1 then
+      unless (cur >>> 1) == 0 do
+        throw ("malformedOleanRegion", s!"invalid scalar List tag {cur >>> 1}")
+      return out
+    if seen.contains cur then
+      throw ("malformedOleanRegion", "cyclic List in compacted region")
+    seen := seen.insert cur
+    let (b, _, o) ← MonadExcept.ofExcept (binResolvePtr visParts cur)
+    let (rc, cs, oth, tag) := binReadObjHdr b o
+    unless rc == 0 && tag == 1 && oth == 2 && cs == 24 && o + 24 <= b.size do
+      throw ("malformedOleanRegion", s!"invalid List.cons header (tag={tag}, oth={oth}, cs={cs}) at offset {o}")
+    out := out.push (binFld b o 0)
+    cur := binFld b o 1
+  throw ("auditFuelExhausted", "binary List decode exhausted fuel")
+
+/-- Decode a binary `LeanArray` (tag `246`) into its element pointers. -/
+def binDecodeArrayPtrs (visParts : Array OleanLayer) (arrPtr : Nat) : BinM (Array Nat) := do
+  binConsumeFuel
+  let (b, _, o) ← MonadExcept.ofExcept (binResolvePtr visParts arrPtr)
+  let (rc, _, _, tag) := binReadObjHdr b o
+  unless rc == 0 && tag == 246 && o + 24 <= b.size do
+    throw ("malformedOleanRegion", s!"expected LeanArray (tag=246) at offset {o}, got tag={tag}")
+  let msz := readU64LE b (o + 8)
+  let cap := readU64LE b (o + 16)
+  unless msz <= cap && o + 24 + 8 * cap <= b.size do
+    throw ("malformedOleanRegion", s!"invalid LeanArray bounds (size={msz}, cap={cap}) at offset {o}")
+  let mut out : Array Nat := Array.mkEmpty msz
+  for j in [0:msz] do
+    out := out.push (readU64LE b (o + 24 + 8 * j))
+  return out
+
+def binValidateSubstringRaw (visParts : Array OleanLayer) (ptr : Nat) : BinM Unit := do
+  binConsumeFuel
+  let (b, _, o) ← MonadExcept.ofExcept (binResolvePtr visParts ptr)
+  let (rc, cs, oth, tag) := binReadObjHdr b o
+  unless rc == 0 && tag == 0 && oth == 3 && cs == 32 && o + 32 <= b.size do
+    throw ("malformedOleanRegion", s!"invalid Substring.Raw header at offset {o}")
+  let _ ← binDecodeString visParts (binFld b o 0)
+  let _ ← binDecodeNatInfo visParts (binFld b o 1)
+  let _ ← binDecodeNatInfo visParts (binFld b o 2)
+
+def binValidateSourceInfo (visParts : Array OleanLayer) (ptr : Nat) : BinM Unit := do
+  binConsumeFuel
+  if ptr % 2 == 1 then
+    unless (ptr >>> 1) == 2 do
+      throw ("malformedOleanRegion", s!"invalid scalar SourceInfo tag {ptr >>> 1}")
+    return
+  let (b, _, o) ← MonadExcept.ofExcept (binResolvePtr visParts ptr)
+  let (rc, cs, oth, tag) := binReadObjHdr b o
+  unless rc == 0 do throw ("malformedOleanRegion", s!"non-zero rc on SourceInfo at offset {o}")
+  if tag == 0 then
+    unless oth == 4 && cs == 40 && o + 40 <= b.size do
+      throw ("malformedOleanRegion", s!"invalid SourceInfo.original header at offset {o}")
+    binValidateSubstringRaw visParts (binFld b o 0)
+    let _ ← binDecodeNatInfo visParts (binFld b o 1)
+    binValidateSubstringRaw visParts (binFld b o 2)
+    let _ ← binDecodeNatInfo visParts (binFld b o 3)
+  else if tag == 1 then
+    unless oth == 2 && cs >= 25 && o + cs <= b.size do
+      throw ("malformedOleanRegion", s!"invalid SourceInfo.synthetic header at offset {o}")
+    let _ ← binDecodeNatInfo visParts (binFld b o 0)
+    let _ ← binDecodeNatInfo visParts (binFld b o 1)
+    unless (b.get! (o + 24)).toNat <= 1 do
+      throw ("malformedOleanRegion", s!"invalid SourceInfo.synthetic Bool scalar at offset {o + 24}")
+  else
+    throw ("malformedOleanRegion", s!"invalid SourceInfo tag={tag} at offset {o}")
+
+/-- Iterative 64-bit address-memoized 3-color acyclic binary `Syntax` validator (`MData.ofSyntax`). -/
+def binValidateSyntax (visParts : Array OleanLayer) (rootPtr : Nat) : BinM Unit := do
+  if rootPtr % 2 == 1 then
+    unless (rootPtr >>> 1) == 0 do
+      throw ("malformedOleanRegion", s!"invalid scalar Syntax tag {rootPtr >>> 1}")
+    return
+  if (← get).syntaxDone.contains rootPtr then return
+  let mut stack : Array (Nat × Bool) := #[(rootPtr, false)]
+  let mut visiting : Std.HashSet Nat := {}
+  for _ in [0 : 2000000] do
+    if stack.isEmpty then return
+    binConsumeFuel
+    let (ptr, donePop) := stack.back!
+    stack := stack.pop
+    if donePop then
+      visiting := visiting.erase ptr
+      modify fun st => { st with syntaxDone := st.syntaxDone.insert ptr }
+      continue
+    if ptr % 2 == 1 then
+      unless (ptr >>> 1) == 0 do
+        throw ("malformedOleanRegion", s!"invalid scalar Syntax tag {ptr >>> 1}")
+      continue
+    if (← get).syntaxDone.contains ptr then continue
+    if visiting.contains ptr then
+      throw ("malformedOleanRegion", s!"cyclic Syntax DAG at pointer {ptr}")
+    visiting := visiting.insert ptr
+    stack := stack.push (ptr, true)
+    let (b, _, o) ← MonadExcept.ofExcept (binResolvePtr visParts ptr)
+    let (rc, cs, oth, tag) := binReadObjHdr b o
+    unless rc == 0 do throw ("malformedOleanRegion", s!"non-zero rc on Syntax at offset {o}")
+    if tag == 1 then -- .node info kind args
+      unless oth == 3 && cs == 32 && o + 32 <= b.size do
+        throw ("malformedOleanRegion", s!"invalid Syntax.node header at offset {o}")
+      binValidateSourceInfo visParts (binFld b o 0)
+      let _ ← binValidateName visParts (binFld b o 1)
+      let args ← binDecodeArrayPtrs visParts (binFld b o 2)
+      for a in args do
+        if a % 2 == 1 then
+          unless (a >>> 1) == 0 do throw ("malformedOleanRegion", s!"invalid scalar Syntax child {a >>> 1}")
+        else if !(← get).syntaxDone.contains a then
+          if visiting.contains a then throw ("malformedOleanRegion", "cyclic Syntax.node child")
+          stack := stack.push (a, false)
+    else if tag == 2 then -- .atom info val
+      unless oth == 2 && cs == 24 && o + 24 <= b.size do
+        throw ("malformedOleanRegion", s!"invalid Syntax.atom header at offset {o}")
+      binValidateSourceInfo visParts (binFld b o 0)
+      let _ ← binDecodeString visParts (binFld b o 1)
+    else if tag == 3 then -- .ident info rawVal val preresolved
+      unless oth == 4 && cs == 40 && o + 40 <= b.size do
+        throw ("malformedOleanRegion", s!"invalid Syntax.ident header at offset {o}")
+      binValidateSourceInfo visParts (binFld b o 0)
+      binValidateSubstringRaw visParts (binFld b o 1)
+      let _ ← binValidateName visParts (binFld b o 2)
+      let prs ← binDecodeListPtrs visParts (binFld b o 3)
+      for pp in prs do
+        let (pb, _, po) ← MonadExcept.ofExcept (binResolvePtr visParts pp)
+        let (prc, pcs, poth, ptag) := binReadObjHdr pb po
+        unless prc == 0 do throw ("malformedOleanRegion", s!"non-zero rc on Preresolved at offset {po}")
+        if ptag == 0 then
+          unless poth == 1 && pcs == 16 && po + 16 <= pb.size do
+            throw ("malformedOleanRegion", s!"invalid Preresolved.namespace at offset {po}")
+          let _ ← binValidateName visParts (binFld pb po 0)
+        else if ptag == 1 then
+          unless poth == 2 && pcs == 24 && po + 24 <= pb.size do
+            throw ("malformedOleanRegion", s!"invalid Preresolved.decl at offset {po}")
+          let _ ← binValidateName visParts (binFld pb po 0)
+          let flds ← binDecodeListPtrs visParts (binFld pb po 1)
+          for fp in flds do let _ ← binDecodeString visParts fp
+        else
+          throw ("malformedOleanRegion", s!"invalid Preresolved tag={ptag} at offset {po}")
+    else
+      throw ("malformedOleanRegion", s!"invalid Syntax tag={tag} at offset {o}")
+  throw ("auditFuelExhausted", "binary Syntax validation exhausted fuel")
+
+/-- Validate binary `MData` (`KVMap`, unboxed `List (Name × DataValue)`). -/
+def binValidateMData (visParts : Array OleanLayer) (ptr : Nat) : BinM Unit := do
+  let pairs ← binDecodeListPtrs visParts ptr
+  for pp in pairs do
+    binConsumeFuel
+    let (b, _, o) ← MonadExcept.ofExcept (binResolvePtr visParts pp)
+    let (rc, cs, oth, tag) := binReadObjHdr b o
+    unless rc == 0 && tag == 0 && oth == 2 && cs == 24 && o + 24 <= b.size do
+      throw ("malformedOleanRegion", s!"invalid MData pair header at offset {o}")
+    let _ ← binValidateName visParts (binFld b o 0)
+    let dvPtr := binFld b o 1
+    let (db, _, doff) ← MonadExcept.ofExcept (binResolvePtr visParts dvPtr)
+    let (drc, dcs, doth, dtag) := binReadObjHdr db doff
+    unless drc == 0 do throw ("malformedOleanRegion", s!"non-zero rc on DataValue at offset {doff}")
+    if dtag == 0 then -- .ofString
+      unless doth == 1 && dcs == 16 && doff + 16 <= db.size do
+        throw ("malformedOleanRegion", s!"invalid DataValue.ofString at offset {doff}")
+      let _ ← binDecodeString visParts (binFld db doff 0)
+    else if dtag == 1 then -- .ofBool
+      unless doth == 0 && dcs >= 9 && doff + dcs <= db.size && (db.get! (doff + 8)).toNat <= 1 do
+        throw ("malformedOleanRegion", s!"invalid DataValue.ofBool at offset {doff}")
+    else if dtag == 2 then -- .ofName
+      unless doth == 1 && dcs == 16 && doff + 16 <= db.size do
+        throw ("malformedOleanRegion", s!"invalid DataValue.ofName at offset {doff}")
+      let _ ← binValidateName visParts (binFld db doff 0)
+    else if dtag == 3 then -- .ofNat
+      unless doth == 1 && dcs == 16 && doff + 16 <= db.size do
+        throw ("malformedOleanRegion", s!"invalid DataValue.ofNat at offset {doff}")
+      let _ ← binDecodeNatInfo visParts (binFld db doff 0)
+    else if dtag == 4 then -- .ofInt
+      unless doth == 1 && dcs == 16 && doff + 16 <= db.size do
+        throw ("malformedOleanRegion", s!"invalid DataValue.ofInt at offset {doff}")
+      binValidateInt visParts (binFld db doff 0)
+    else if dtag == 5 then -- .ofSyntax
+      unless doth == 1 && dcs == 16 && doff + 16 <= db.size do
+        throw ("malformedOleanRegion", s!"invalid DataValue.ofSyntax at offset {doff}")
+      binValidateSyntax visParts (binFld db doff 0)
+    else
+      throw ("malformedOleanRegion", s!"invalid DataValue tag={dtag} at offset {doff}")
+
+/-- Iterative 64-bit address-memoized `Expr` validator verifying all 64 bits of `Expr.Data`
+(`hash`, `approxDepth`, `hasFVar`, `hasExprMVar`, `hasLevelMVar`, `hasLevelParam`, `looseBVarRange`),
+scalar ranges (`BinderInfo <= 3`, `nondep <= 1`), `Name.hash`, `Level.Data`, `Literal.strVal` UTF-8,
+and `MData` / `MData.ofSyntax`, while collecting `Level.param` names for scoping verification. -/
+def binValidateExpr (visParts : Array OleanLayer) (rootPtr : Nat) :
+    BinM (Expr.Data × Array Name) := do
+  if let some res := (← get).exprs[rootPtr]? then return res
+  let mut stack : Array (Nat × Bool) := #[(rootPtr, false)]
+  let mut visiting : Std.HashSet Nat := {}
+  for _ in [0 : 4000000] do
+    if stack.isEmpty then
+      let some res := (← get).exprs[rootPtr]?
+        | throw ("malformedOleanRegion", "internal Expr decode miss")
+      return res
+    binConsumeFuel
+    let (ptr, expanded) := stack.back!
+    stack := stack.pop
+    if ((← get).exprs[ptr]?).isSome then
+      visiting := visiting.erase ptr
+      continue
+    let (b, _, o) ← MonadExcept.ofExcept (binResolvePtr visParts ptr)
+    let (rc, cs, oth, tag) := binReadObjHdr b o
+    unless rc == 0 do throw ("malformedOleanRegion", s!"non-zero rc on Expr at offset {o}")
+    let pushE (st0 : Array (Nat × Bool)) (cp : Nat) : BinM (Array (Nat × Bool)) := do
+      if ((← get).exprs[cp]?).isSome then return st0
+      if visiting.contains cp then throw ("malformedOleanRegion", s!"cyclic Expr DAG at offset {o}")
+      return st0.push (cp, false)
+    let getE (cp : Nat) : BinM (Expr.Data × Array Name) := do
+      match (← get).exprs[cp]? with
+      | some r => return r
+      | none => throw ("malformedOleanRegion", s!"unresolved Expr child at offset {o}")
+    if !expanded then
+      if visiting.contains ptr then throw ("malformedOleanRegion", s!"cyclic Expr at offset {o}")
+      visiting := visiting.insert ptr
+      stack := stack.push (ptr, true)
+      if tag == 5 then -- .app f a
+        unless oth == 2 && cs == 32 && o + 32 <= b.size do
+          throw ("malformedOleanRegion", s!"invalid Expr.app header at offset {o}")
+        stack ← pushE stack (binFld b o 0)
+        stack ← pushE stack (binFld b o 1)
+      else if tag == 6 || tag == 7 then -- .lam / .forallE
+        unless oth == 3 && cs >= 41 && o + cs <= b.size do
+          throw ("malformedOleanRegion", s!"invalid Expr.lam/forallE header at offset {o}")
+        unless (b.get! (o + 40)).toNat <= 3 do
+          throw ("malformedOleanRegion", s!"invalid BinderInfo scalar {(b.get! (o + 40)).toNat} at offset {o + 40}")
+        stack ← pushE stack (binFld b o 1)
+        stack ← pushE stack (binFld b o 2)
+      else if tag == 8 then -- .letE
+        unless oth == 4 && cs >= 49 && o + cs <= b.size do
+          throw ("malformedOleanRegion", s!"invalid Expr.letE header at offset {o}")
+        unless (b.get! (o + 48)).toNat <= 1 do
+          throw ("malformedOleanRegion", s!"invalid Expr.letE nondep Bool scalar at offset {o + 48}")
+        stack ← pushE stack (binFld b o 1)
+        stack ← pushE stack (binFld b o 2)
+        stack ← pushE stack (binFld b o 3)
+      else if tag == 10 then -- .mdata m e
+        unless oth == 2 && cs == 32 && o + 32 <= b.size do
+          throw ("malformedOleanRegion", s!"invalid Expr.mdata header at offset {o}")
+        stack ← pushE stack (binFld b o 1)
+      else if tag == 11 then -- .proj s i e
+        unless oth == 3 && cs == 40 && o + 40 <= b.size do
+          throw ("malformedOleanRegion", s!"invalid Expr.proj header at offset {o}")
+        stack ← pushE stack (binFld b o 2)
+      else if tag <= 4 || tag == 9 then
+        pure ()
+      else
+        throw ("malformedOleanRegion", s!"invalid Expr tag={tag} at offset {o}")
+    else
+      visiting := visiting.erase ptr
+      let (storedU64, expData, lps) : (UInt64 × Expr.Data × Array Name) ←
+        match tag with
+        | 0 => -- .bvar idx
+          unless oth == 1 && cs == 24 && o + 24 <= b.size do
+            throw ("malformedOleanRegion", s!"invalid Expr.bvar header at offset {o}")
+          let (low64, exact?, isBig64) ← binDecodeNatInfo visParts (binFld b o 0)
+          let idx ← match exact? with
+            | some v =>
+              if !isBig64 && v + 1 < 1048576 then
+                pure v
+              else
+                throw ("forgedExprMData", s!"Expr.bvar index {v} exceeds looseBVarRange limit")
+            | none => throw ("forgedExprMData", s!"Expr.bvar index exceeds looseBVarRange limit at offset {o}")
+          pure ((readU64LE b (o + 16)).toUInt64, Expr.mkData (mixHash 7 low64) (idx + 1), #[])
+        | 1 => -- .fvar id
+          unless oth == 1 && cs == 24 && o + 24 <= b.size do
+            throw ("malformedOleanRegion", s!"invalid Expr.fvar header at offset {o}")
+          let (_, nh) ← binValidateName visParts (binFld b o 0)
+          pure ((readU64LE b (o + 16)).toUInt64, Expr.mkData (mixHash 13 nh) 0 0 true, #[])
+        | 2 => -- .mvar id
+          unless oth == 1 && cs == 24 && o + 24 <= b.size do
+            throw ("malformedOleanRegion", s!"invalid Expr.mvar header at offset {o}")
+          let (_, nh) ← binValidateName visParts (binFld b o 0)
+          pure ((readU64LE b (o + 16)).toUInt64, Expr.mkData (mixHash 17 nh) 0 0 false true, #[])
+        | 3 => -- .sort lvl
+          unless oth == 1 && cs == 24 && o + 24 <= b.size do
+            throw ("malformedOleanRegion", s!"invalid Expr.sort header at offset {o}")
+          let (ld, ps) ← binValidateLevel visParts (binFld b o 0)
+          pure ((readU64LE b (o + 16)).toUInt64,
+                Expr.mkData (mixHash 11 ld.hash) 0 0 false false ld.hasMVar ld.hasParam, ps)
+        | 4 => -- .const declName us
+          unless oth == 2 && cs == 32 && o + 32 <= b.size do
+            throw ("malformedOleanRegion", s!"invalid Expr.const header at offset {o}")
+          let (_, nh) ← binValidateName visParts (binFld b o 0)
+          let lvlPtrs ← binDecodeListPtrs visParts (binFld b o 1)
+          let mut lHash : UInt64 := 7
+          let mut anyMVar := false
+          let mut anyParam := false
+          let mut ps : Array Name := #[]
+          for lp in lvlPtrs do
+            let (ld, lps1) ← binValidateLevel visParts lp
+            lHash := mixHash lHash ld.hash
+            if ld.hasMVar then anyMVar := true
+            if ld.hasParam then anyParam := true; ps := binMergeNames ps lps1
+          pure ((readU64LE b (o + 24)).toUInt64,
+                Expr.mkData (mixHash 5 (mixHash nh lHash)) 0 0 false false anyMVar anyParam, ps)
+        | 5 => -- .app f a
+          let (fd, fps) ← getE (binFld b o 0)
+          let (ad, aps) ← getE (binFld b o 1)
+          pure ((readU64LE b (o + 24)).toUInt64, Expr.mkAppData fd ad, binMergeNames fps aps)
+        | 6 | 7 => -- .lam / .forallE
+          let _ ← binValidateName visParts (binFld b o 0)
+          let (td, tps) ← getE (binFld b o 1)
+          let (bd, bps) ← getE (binFld b o 2)
+          let d := max td.approxDepth.toUInt32 bd.approxDepth.toUInt32 + 1
+          let exp := Expr.mkDataForBinder (mixHash d.toUInt64 (mixHash td.hash bd.hash))
+            (max td.looseBVarRange.toNat (bd.looseBVarRange.toNat - 1)) d
+            (td.hasFVar || bd.hasFVar) (td.hasExprMVar || bd.hasExprMVar)
+            (td.hasLevelMVar || bd.hasLevelMVar) (td.hasLevelParam || bd.hasLevelParam)
+          pure ((readU64LE b (o + 32)).toUInt64, exp, binMergeNames tps bps)
+        | 8 => -- .letE
+          let _ ← binValidateName visParts (binFld b o 0)
+          let (td, tps) ← getE (binFld b o 1)
+          let (vd, vps) ← getE (binFld b o 2)
+          let (bd, bps) ← getE (binFld b o 3)
+          let d := max (max td.approxDepth.toUInt32 vd.approxDepth.toUInt32) bd.approxDepth.toUInt32 + 1
+          let exp := Expr.mkDataForLet (mixHash d.toUInt64 (mixHash td.hash (mixHash vd.hash bd.hash)))
+            (max (max td.looseBVarRange.toNat vd.looseBVarRange.toNat) (bd.looseBVarRange.toNat - 1)) d
+            (td.hasFVar || vd.hasFVar || bd.hasFVar)
+            (td.hasExprMVar || vd.hasExprMVar || bd.hasExprMVar)
+            (td.hasLevelMVar || vd.hasLevelMVar || bd.hasLevelMVar)
+            (td.hasLevelParam || vd.hasLevelParam || bd.hasLevelParam)
+          pure ((readU64LE b (o + 40)).toUInt64, exp, binMergeNames (binMergeNames tps vps) bps)
+        | 9 => -- .lit l
+          unless oth == 1 && cs == 24 && o + 24 <= b.size do
+            throw ("malformedOleanRegion", s!"invalid Expr.lit header at offset {o}")
+          let (lb, _, lo) ← MonadExcept.ofExcept (binResolvePtr visParts (binFld b o 0))
+          let (lrc, lcs, loth, ltag) := binReadObjHdr lb lo
+          unless lrc == 0 && loth == 1 && lcs == 16 && lo + 16 <= lb.size do
+            throw ("malformedOleanRegion", s!"invalid Literal header at offset {lo}")
+          let lh : UInt64 ←
+            if ltag == 0 then
+              let (low64, _, _) ← binDecodeNatInfo visParts (binFld lb lo 0)
+              pure low64
+            else if ltag == 1 then
+              let s ← binDecodeString visParts (binFld lb lo 0)
+              pure s.hash
+            else
+              throw ("malformedOleanRegion", s!"invalid Literal tag={ltag} at offset {lo}")
+          pure ((readU64LE b (o + 16)).toUInt64, Expr.mkData (mixHash 3 lh), #[])
+        | 10 => -- .mdata m e
+          binValidateMData visParts (binFld b o 0)
+          let (ed, eps) ← getE (binFld b o 1)
+          let d := ed.approxDepth.toUInt32 + 1
+          let exp := Expr.mkData (mixHash d.toUInt64 ed.hash) ed.looseBVarRange.toNat d
+            ed.hasFVar ed.hasExprMVar ed.hasLevelMVar ed.hasLevelParam
+          pure ((readU64LE b (o + 24)).toUInt64, exp, eps)
+        | 11 => -- .proj s i e
+          let (_, sh) ← binValidateName visParts (binFld b o 0)
+          let (low64, _, _) ← binDecodeNatInfo visParts (binFld b o 1)
+          let (ed, eps) ← getE (binFld b o 2)
+          let d := ed.approxDepth.toUInt32 + 1
+          let exp := Expr.mkData (mixHash d.toUInt64 (mixHash sh (mixHash low64 ed.hash)))
+            ed.looseBVarRange.toNat d ed.hasFVar ed.hasExprMVar ed.hasLevelMVar ed.hasLevelParam
+          pure ((readU64LE b (o + 32)).toUInt64, exp, eps)
+        | _ => throw ("malformedOleanRegion", s!"invalid Expr tag={tag} at offset {o}")
+      let expU64 : UInt64 := expData
+      unless storedU64 == expU64 do
+        throw ("forgedExprMData", s!"forged Expr.m_data (tag={tag}) at offset {o} (stored={storedU64}, expected={expU64})")
+      modify fun st => { st with exprs := st.exprs.insert ptr (expData, lps) }
+  throw ("auditFuelExhausted", "binary Expr validation exhausted fuel")
+
+def binCheckLevelParamsScoped (declName : Name) (lpSet : NameSet) (used : Array Name) : BinM Unit := do
+  for u in used do
+    unless lpSet.contains u do
+      throw ("forgedLevelMData", s!"unbound Level.param {u} in declaration {declName}")
+
+def binValidateNameList (visParts : Array OleanLayer) (listPtr : Nat) : BinM (Array Name) := do
+  let ptrs ← binDecodeListPtrs visParts listPtr
+  let mut out : Array Name := Array.mkEmpty ptrs.size
+  for p in ptrs do
+    let (nm, _) ← binValidateName visParts p
+    out := out.push nm
+  return out
+
+/-- Validate one binary `ConstantVal`, returning `(declName, levelParamSet)`. -/
+def binValidateConstantVal (visParts : Array OleanLayer) (cvPtr : Nat) : BinM (Name × NameSet) := do
+  binConsumeFuel
+  let (b, _, o) ← MonadExcept.ofExcept (binResolvePtr visParts cvPtr)
+  let (rc, cs, oth, tag) := binReadObjHdr b o
+  unless rc == 0 && tag == 0 && oth == 3 && cs == 32 && o + 32 <= b.size do
+    throw ("malformedOleanRegion", s!"invalid ConstantVal header at offset {o}")
+  let (declName, _) ← binValidateName visParts (binFld b o 0)
+  let lps ← binValidateNameList visParts (binFld b o 1)
+  let mut lpSet : NameSet := {}
+  for lp in lps do
+    if lpSet.contains lp then
+      throw ("forgedLevelMData", s!"duplicate level parameter {lp} in {declName}")
+    lpSet := lpSet.insert lp
+  let (_, usedInType) ← binValidateExpr visParts (binFld b o 2)
+  binCheckLevelParamsScoped declName lpSet usedInType
+  return (declName, lpSet)
+
+/-- Validate one binary `ConstantInfo` object (all 8 constructors, exact scalar bounds,
+`ReducibilityHints.regular` `cs_sz >= 12`, `DefinitionVal.safety <= 2`, `QuotKind <= 3`,
+non-toolchain `.quotInfo` ban, and `Level.param` scoping). Returns `ci.name`. -/
+def binValidateConstantInfo (visParts : Array OleanLayer) (ciPtr : Nat)
+    (allowCanonicalQuot : Bool) : BinM Name := do
+  binConsumeFuel
+  let (b, _, o) ← MonadExcept.ofExcept (binResolvePtr visParts ciPtr)
+  let (rc, cs, oth, tag) := binReadObjHdr b o
+  unless rc == 0 && tag <= 7 && oth == 1 && cs == 16 && o + 16 <= b.size do
+    throw ("malformedOleanRegion", s!"invalid ConstantInfo header (tag={tag}, oth={oth}, cs={cs}) at offset {o}")
+  let (vb, _, vo) ← MonadExcept.ofExcept (binResolvePtr visParts (binFld b o 0))
+  let (vrc, vcs, voth, vtag) := binReadObjHdr vb vo
+  unless vrc == 0 && vtag == 0 do
+    throw ("malformedOleanRegion", s!"invalid ConstantInfo payload header at offset {vo}")
+  match tag with
+  | 0 => -- AxiomVal
+    unless voth == 1 && vcs >= 17 && vo + vcs <= vb.size && (vb.get! (vo + 16)).toNat <= 1 do
+      throw ("malformedOleanRegion", s!"invalid AxiomVal header/Bool at offset {vo}")
+    let (nm, _) ← binValidateConstantVal visParts (binFld vb vo 0)
+    return nm
+  | 1 => -- DefinitionVal
+    unless voth == 4 && vcs >= 41 && vo + vcs <= vb.size do
+      throw ("malformedOleanRegion", s!"invalid DefinitionVal header at offset {vo}")
+    let safety := (vb.get! (vo + 40)).toNat
+    unless safety <= 2 do
+      throw ("malformedOleanRegion", s!"out-of-range DefinitionVal.safety={safety} at offset {vo + 40}")
+    let (nm, lpSet) ← binValidateConstantVal visParts (binFld vb vo 0)
+    let (_, usedVal) ← binValidateExpr visParts (binFld vb vo 1)
+    binCheckLevelParamsScoped nm lpSet usedVal
+    let hintsPtr := binFld vb vo 2
+    if hintsPtr % 2 == 1 then
+      unless (hintsPtr >>> 1) <= 1 do
+        throw ("malformedOleanRegion", s!"invalid scalar ReducibilityHints {hintsPtr >>> 1}")
+    else
+      let (hb, _, ho) ← MonadExcept.ofExcept (binResolvePtr visParts hintsPtr)
+      let (hrc, hcs, hoth, htag) := binReadObjHdr hb ho
+      unless hrc == 0 && htag == 2 && hoth == 0 && hcs >= 12 && ho + hcs <= hb.size do
+        throw ("malformedOleanRegion", s!"invalid ReducibilityHints.regular header (cs={hcs}) at offset {ho}")
+    let _ ← binValidateNameList visParts (binFld vb vo 3)
+    return nm
+  | 2 => -- TheoremVal
+    unless voth == 3 && vcs == 32 && vo + 32 <= vb.size do
+      throw ("malformedOleanRegion", s!"invalid TheoremVal header at offset {vo}")
+    let (nm, lpSet) ← binValidateConstantVal visParts (binFld vb vo 0)
+    let (_, usedVal) ← binValidateExpr visParts (binFld vb vo 1)
+    binCheckLevelParamsScoped nm lpSet usedVal
+    let _ ← binValidateNameList visParts (binFld vb vo 2)
+    return nm
+  | 3 => -- OpaqueVal
+    unless voth == 3 && vcs >= 33 && vo + vcs <= vb.size && (vb.get! (vo + 32)).toNat <= 1 do
+      throw ("malformedOleanRegion", s!"invalid OpaqueVal header/Bool at offset {vo}")
+    let (nm, lpSet) ← binValidateConstantVal visParts (binFld vb vo 0)
+    let (_, usedVal) ← binValidateExpr visParts (binFld vb vo 1)
+    binCheckLevelParamsScoped nm lpSet usedVal
+    let _ ← binValidateNameList visParts (binFld vb vo 2)
+    return nm
+  | 4 => -- QuotVal
+    unless voth == 1 && vcs >= 17 && vo + vcs <= vb.size do
+      throw ("malformedOleanRegion", s!"invalid QuotVal header at offset {vo}")
+    let qkind := (vb.get! (vo + 16)).toNat
+    unless qkind <= 3 do
+      throw ("forgedQuotInfo", s!"out-of-range QuotKind={qkind} at offset {vo + 16}")
+    let (nm, _) ← binValidateConstantVal visParts (binFld vb vo 0)
+    unless allowCanonicalQuot do
+      throw ("forgedQuotInfo", s!"non-toolchain .quotInfo declaration {nm} rejected pre-importModules")
+    return nm
+  | 5 => -- InductiveVal
+    unless voth == 6 && vcs >= 59 && vo + vcs <= vb.size &&
+        (vb.get! (vo + 56)).toNat <= 1 && (vb.get! (vo + 57)).toNat <= 1 && (vb.get! (vo + 58)).toNat <= 1 do
+      throw ("malformedOleanRegion", s!"invalid InductiveVal header/Bool at offset {vo}")
+    let (nm, _) ← binValidateConstantVal visParts (binFld vb vo 0)
+    let _ ← binDecodeNatInfo visParts (binFld vb vo 1)
+    let _ ← binDecodeNatInfo visParts (binFld vb vo 2)
+    let _ ← binValidateNameList visParts (binFld vb vo 3)
+    let _ ← binValidateNameList visParts (binFld vb vo 4)
+    let _ ← binDecodeNatInfo visParts (binFld vb vo 5)
+    return nm
+  | 6 => -- ConstructorVal
+    unless voth == 5 && vcs >= 49 && vo + vcs <= vb.size && (vb.get! (vo + 48)).toNat <= 1 do
+      throw ("malformedOleanRegion", s!"invalid ConstructorVal header/Bool at offset {vo}")
+    let (nm, _) ← binValidateConstantVal visParts (binFld vb vo 0)
+    let _ ← binValidateName visParts (binFld vb vo 1)
+    let _ ← binDecodeNatInfo visParts (binFld vb vo 2)
+    let _ ← binDecodeNatInfo visParts (binFld vb vo 3)
+    let _ ← binDecodeNatInfo visParts (binFld vb vo 4)
+    return nm
+  | _ => -- RecursorVal (tag == 7)
+    unless voth == 7 && vcs >= 66 && vo + vcs <= vb.size &&
+        (vb.get! (vo + 64)).toNat <= 1 && (vb.get! (vo + 65)).toNat <= 1 do
+      throw ("malformedOleanRegion", s!"invalid RecursorVal header/Bool at offset {vo}")
+    let (nm, lpSet) ← binValidateConstantVal visParts (binFld vb vo 0)
+    let _ ← binValidateNameList visParts (binFld vb vo 1)
+    let _ ← binDecodeNatInfo visParts (binFld vb vo 2)
+    let _ ← binDecodeNatInfo visParts (binFld vb vo 3)
+    let _ ← binDecodeNatInfo visParts (binFld vb vo 4)
+    let _ ← binDecodeNatInfo visParts (binFld vb vo 5)
+    let rulePtrs ← binDecodeListPtrs visParts (binFld vb vo 6)
+    for rp in rulePtrs do
+      let (rb, _, ro) ← MonadExcept.ofExcept (binResolvePtr visParts rp)
+      let (rrc, rcs, roth, rtag) := binReadObjHdr rb ro
+      unless rrc == 0 && rtag == 0 && roth == 3 && rcs == 32 && ro + 32 <= rb.size do
+        throw ("malformedOleanRegion", s!"invalid RecursorRule header at offset {ro}")
+      let _ ← binValidateName visParts (binFld rb ro 0)
+      let _ ← binDecodeNatInfo visParts (binFld rb ro 1)
+      let (_, usedRhs) ← binValidateExpr visParts (binFld rb ro 2)
+      binCheckLevelParamsScoped nm lpSet usedRhs
+    return nm
+
+/-- Per-part typed validation of `ModuleData` over `visParts` (`parents.push curLayer`), returning
+`(constNames, extraConstNames, hasExportedAxiomsExt, exportedAxiomsMap, rawExportAttrPairs, deferredViolations)`. -/
+def binValidateModuleDataPart (modName : Name) (visParts : Array OleanLayer) (cur : OleanLayer)
+    (allowCanonicalQuot : Bool) :
+    BinM (Array Name × Array Name × Bool × Std.HashMap Name (Array Name) × Array (Name × Name) × Array Violation) := do
+  if cur.isEmptyDelta then
+    return (#[], #[], false, {}, #[], #[])
+  let mut deferred : Array Violation := #[]
+  let (rb, _, ro) ← MonadExcept.ofExcept (binResolvePtr visParts cur.rootPtr)
+  let (rc, cs, oth, tag) := binReadObjHdr rb ro
+  unless rc == 0 && tag == 0 && oth == 5 && cs == 56 && ro + 56 <= rb.size && (rb.get! (ro + 48)).toNat <= 1 do
+    throw ("malformedOleanRegion", s!"invalid ModuleData root header at offset {ro}")
+  -- Slot 0: imports (`Array Import`) — validate every `Import.module` `Name.hash` and 3 `Bool` bytes.
+  let impPtrs ← binDecodeArrayPtrs visParts (binFld rb ro 0)
+  for ip in impPtrs do
+    let (ib, _, io) ← MonadExcept.ofExcept (binResolvePtr visParts ip)
+    let (irc, ics, ioth, itag) := binReadObjHdr ib io
+    unless irc == 0 && itag == 0 && ioth == 1 && ics >= 19 && io + ics <= ib.size &&
+        (ib.get! (io + 16)).toNat <= 1 && (ib.get! (io + 17)).toNat <= 1 && (ib.get! (io + 18)).toNat <= 1 do
+      throw ("malformedOleanRegion", s!"invalid Import header/Bool at offset {io}")
+    let _ ← binValidateName visParts (binFld ib io 0)
+  -- Slots 1 & 2: `constNames` vs `constants` — length, 1-to-1 name match, uniqueness, full ConstantInfo validation.
+  let cnPtrs ← binDecodeArrayPtrs visParts (binFld rb ro 1)
+  let ciPtrs ← binDecodeArrayPtrs visParts (binFld rb ro 2)
+  unless cnPtrs.size == ciPtrs.size do
+    throw ("constNameAliasMismatch", s!"constNames.size ({cnPtrs.size}) != constants.size ({ciPtrs.size})")
+  let mut constNames : Array Name := Array.mkEmpty cnPtrs.size
+  let mut seenConsts : NameSet := {}
+  for h : idx in [0:cnPtrs.size] do
+    let (cn, _) ← binValidateName visParts cnPtrs[idx]
+    let ciName ← binValidateConstantInfo visParts ciPtrs[idx]! allowCanonicalQuot
+    unless cn == ciName do
+      throw ("constNameAliasMismatch", s!"constNames[{idx}]={cn} aliases constants[{idx}].name={ciName}")
+    if seenConsts.contains cn then
+      throw ("constNameAliasMismatch", s!"intra-part duplicate constant {cn}")
+    seenConsts := seenConsts.insert cn
+    constNames := constNames.push cn
+  -- Slot 3: `extraConstNames` — validate `Name.hash` and detect intra-part duplicates.
+  let exPtrs ← binDecodeArrayPtrs visParts (binFld rb ro 3)
+  let mut extraNames : Array Name := Array.mkEmpty exPtrs.size
+  let mut seenExtras : NameSet := {}
+  for ep in exPtrs do
+    let (en, _) ← binValidateName visParts ep
+    if seenExtras.contains en then
+      deferred := deferred.push ⟨"forgedIrDecl", en, modName,
+        s!"intra-part duplicate extraConstNames entry {en}"⟩
+      deferred := deferred.push ⟨"shadowedConstant", en, modName,
+        s!"intra-part duplicate extraConstNames entry {en}"⟩
+    else
+      seenExtras := seenExtras.insert en
+    extraNames := extraNames.push en
+  -- Slot 4: `entries : Array (Name × Array EnvExtensionEntry)` — validate ext names, decode
+  -- `exportedAxiomsExt` (order + uniqueness) and `Lean.exportAttr`.
+  let entPtrs ← binDecodeArrayPtrs visParts (binFld rb ro 4)
+  let mut hasAxExt := false
+  let mut axMap : Std.HashMap Name (Array Name) := {}
+  let mut rawExports : Array (Name × Name) := #[]
+  for ep in entPtrs do
+    let (pb, _, po) ← MonadExcept.ofExcept (binResolvePtr visParts ep)
+    let (prc, pcs, poth, ptag) := binReadObjHdr pb po
+    unless prc == 0 && ptag == 0 && poth == 2 && pcs == 24 && po + 24 <= pb.size do
+      throw ("malformedOleanRegion", s!"invalid ModuleData.entries pair at offset {po}")
+    let (extName, _) ← binValidateName visParts (binFld pb po 0)
+    let arrPtr := binFld pb po 1
+    let elems ← binDecodeArrayPtrs visParts arrPtr
+    if extName == exportedAxiomsExtName then
+      if hasAxExt then
+        deferred := deferred.push ⟨"forgedExportedAxioms", modName, modName,
+          "duplicate exportedAxiomsExt table in single artifact part"⟩
+      hasAxExt := true
+      let mut prevName? : Option Name := none
+      for itemPtr in elems do
+        let (ib, _, io) ← MonadExcept.ofExcept (binResolvePtr visParts itemPtr)
+        let (irc, ics, ioth, itag) := binReadObjHdr ib io
+        unless irc == 0 && itag == 0 && ioth == 2 && ics == 24 && io + 24 <= ib.size do
+          throw ("forgedExportedAxioms", s!"malformed exportedAxiomsExt entry at offset {io}")
+        let (dn, _) ← binValidateName visParts (binFld ib io 0)
+        if let some prev := prevName? then
+          unless Name.quickLt prev dn do
+            deferred := deferred.push ⟨"forgedExportedAxioms", dn, modName,
+              s!"unsorted or duplicate exportedAxiomsExt entry {dn} after {prev} (binSearch poisoning)"⟩
+        prevName? := some dn
+        let axPtrs ← binDecodeArrayPtrs visParts (binFld ib io 1)
+        let mut axs : Array Name := Array.mkEmpty axPtrs.size
+        for ap in axPtrs do
+          let (axn, _) ← binValidateName visParts ap
+          axs := axs.push axn
+        if axMap.contains dn then
+          deferred := deferred.push ⟨"forgedExportedAxioms", dn, modName,
+            s!"duplicate exportedAxiomsExt entry for {dn}"⟩
+        axMap := axMap.insert dn axs
+    else if extName == `Lean.exportAttr then
+      for itemPtr in elems do
+        let (ib, _, io) ← MonadExcept.ofExcept (binResolvePtr visParts itemPtr)
+        let (irc, ics, ioth, itag) := binReadObjHdr ib io
+        if irc == 0 && itag == 0 && ioth == 2 && ics == 24 && io + 24 <= ib.size then
+          let (dn, _) ← binValidateName visParts (binFld ib io 0)
+          let (sym, _) ← binValidateName visParts (binFld ib io 1)
+          rawExports := rawExports.push (dn, sym)
+        else
+          throw ("malformedOleanRegion", s!"malformed Lean.exportAttr entry at offset {io}")
+  return (constNames, extraNames, hasAxExt, axMap, rawExports, deferred)
+
+/-- Pure binary validator for an `.olean*` + `.ir*` chain (public entry point for production
+auditing and direct unit/adversarial testing without `importModules`). -/
+public def validateOleanBinaryChain (modName : Name) (oleanBytes irBytes : Array ByteArray)
+    (allowCanonicalQuot : Bool := false) : Except Violation BinModuleMeta := do
+  let mut binMeta : BinModuleMeta := {}
+  let mut olLayers : Array OleanLayer := #[]
+  let mut olDagSt : BinDagState := {}
+  for h : idx in [0:oleanBytes.size] do
+    let layer ← match validateOleanBytes oleanBytes[idx] olLayers #[] true with
+      | .ok l => pure l
+      | .error (tag, msg) => throw { tag, decl := modName, module := modName, detail := msg }
+    let visParts := olLayers.push layer
+    match (binValidateModuleDataPart modName visParts layer allowCanonicalQuot).run olDagSt with
+    | .error (tag, msg) => throw { tag, decl := modName, module := modName, detail := msg }
+    | .ok ((cns, exs, hasAx, axMap, rawExps, defVs), st') =>
+      olDagSt := st'
+      if idx == 0 then
+        binMeta := { binMeta with part0ConstNames := cns.foldl (·.insert ·) {} }
+      binMeta := { binMeta with
+        allPartConstNames := cns.foldl (·.insert ·) binMeta.allPartConstNames
+        oleanExtraConstNames := binMeta.oleanExtraConstNames.push exs
+        oleanExportedAxioms := binMeta.oleanExportedAxioms.push (hasAx, axMap)
+        rawExportAttrDecls := binMeta.rawExportAttrDecls ++ rawExps
+        deferredViolations := binMeta.deferredViolations ++ defVs }
+    olLayers := visParts
+  let mut irLayers : Array OleanLayer := #[]
+  let mut irDagSt : BinDagState := {}
+  for h : idx in [0:irBytes.size] do
+    let layer ← match validateOleanBytes irBytes[idx] irLayers olLayers true with
+      | .ok l => pure l
+      | .error (tag, msg) => throw { tag, decl := modName, module := modName, detail := msg }
+    let visParts := irLayers.push layer
+    match (binValidateModuleDataPart modName visParts layer allowCanonicalQuot).run irDagSt with
+    | .error (tag, msg) => throw { tag, decl := modName, module := modName, detail := msg }
+    | .ok ((_, exs, hasAx, axMap, rawExps, defVs), st') =>
+      irDagSt := st'
+      binMeta := { binMeta with
+        irExtraConstNames := binMeta.irExtraConstNames.push exs
+        irExportedAxioms := binMeta.irExportedAxioms.push (hasAx, axMap)
+        rawExportAttrDecls := binMeta.rawExportAttrDecls ++ rawExps
+        deferredViolations := binMeta.deferredViolations ++ defVs }
+    irLayers := visParts
+  return binMeta
+
+def reportBinaryError (m : Name) (p : System.FilePath) (tag msg : String) : AuditM Unit := do
+  report "oleanBinaryInvalid" m m s!"{p}: {msg}"
+  if tag != "oleanBinaryInvalid" then
+    report tag m m s!"{p}: {msg}"
+  if tag == "constNameAliasMismatch" then
+    report "inventoryMismatch" m m s!"{p}: {msg}"
+
+def validateOleanParts (m : Name) (oleanParts : Array System.FilePath) (disjoint : Array OleanLayer := #[])
+    (deep : Bool := true) (typed : Bool := false) (allowCanonicalQuot : Bool := false)
+    (isIRGroup : Bool := false) (meta0 : BinModuleMeta := {}) :
+    AuditM (Array OleanLayer × BinModuleMeta) := do
   let mut parents : Array OleanLayer := #[]
-  for p in oleanParts do
+  let mut dagSt : BinDagState := {}
+  let mut binMeta := meta0
+  for h : idx in [0:oleanParts.size] do
+    let p := oleanParts[idx]
     let some sz ← (show IO (Option Nat) from do try pure (some (← p.metadata).byteSize.toNat) catch _ => pure none)
-      | report "oleanBinaryInvalid" m m s!"cannot stat {p}"; return parents
-    unless sz >= 96 && sz <= 256 * 1024 * 1024 do report "oleanBinaryInvalid" m m s!"{p} byte size {sz} outside [96, 256 MiB]"; return parents
+      | report "oleanBinaryInvalid" m m s!"cannot stat {p}"; return (parents, binMeta)
+    unless sz >= 96 && sz <= 256 * 1024 * 1024 do
+      report "oleanBinaryInvalid" m m s!"{p} byte size {sz} outside [96, 256 MiB]"; return (parents, binMeta)
     let some bytes ← (show IO (Option ByteArray) from do try pure (some (← IO.FS.readBinFile p)) catch _ => pure none)
-      | report "oleanBinaryInvalid" m m s!"cannot read {p}"; return parents
+      | report "oleanBinaryInvalid" m m s!"cannot read {p}"; return (parents, binMeta)
     match validateOleanBytes bytes parents disjoint deep with
-    | .ok layer => parents := parents.push layer; modify fun s => { s with oleanFilesValidated := s.oleanFilesValidated + 1 }
-    | .error e => report "oleanBinaryInvalid" m m s!"{p}: {e}"; return parents
-  return parents
+    | .error (tag, e) =>
+      reportBinaryError m p tag e
+      return (parents, binMeta)
+    | .ok layer =>
+      let visParts := parents.push layer
+      if deep && typed then
+        match (binValidateModuleDataPart m visParts layer allowCanonicalQuot).run dagSt with
+        | .error (tag, e) =>
+          reportBinaryError m p tag e
+          return (parents, binMeta)
+        | .ok ((cns, exs, hasAx, axMap, rawExps, defVs), st') =>
+          dagSt := st'
+          if !isIRGroup then
+            if idx == 0 then
+              binMeta := { binMeta with part0ConstNames := cns.foldl (·.insert ·) {} }
+            binMeta := { binMeta with
+              allPartConstNames := cns.foldl (·.insert ·) binMeta.allPartConstNames
+              oleanExtraConstNames := binMeta.oleanExtraConstNames.push exs
+              oleanExportedAxioms := binMeta.oleanExportedAxioms.push (hasAx, axMap)
+              rawExportAttrDecls := binMeta.rawExportAttrDecls ++ rawExps
+              deferredViolations := binMeta.deferredViolations ++ defVs }
+          else
+            binMeta := { binMeta with
+              irExtraConstNames := binMeta.irExtraConstNames.push exs
+              irExportedAxioms := binMeta.irExportedAxioms.push (hasAx, axMap)
+              rawExportAttrDecls := binMeta.rawExportAttrDecls ++ rawExps
+              deferredViolations := binMeta.deferredViolations ++ defVs }
+      parents := visParts
+      modify fun s => { s with oleanFilesValidated := s.oleanFilesValidated + 1 }
+  return (parents, binMeta)
 
 /-- Canonical-path check of one artifact part: the path must be absolute, must be a regular file
 whose `realPath` is the path itself, and its directory must canonicalize to itself. -/
@@ -552,14 +1760,19 @@ def checkNoToolchainShadow (m : Name) (artRoot : System.FilePath) : AuditM Unit 
       unless done do report "auditFuelExhausted" m m s!"shadow scan under {sub} exhausted its fuel"
     | _ => pure ()
 
-/-- Pre-`importModules` artifact checks (shape, canonical paths, binary bounds, shadowing, foundation). -/
-def preloadArtifactChecks (req : Request) (sysMods : Array Name) : AuditM Nat := do
+/-- Pre-`importModules` artifact checks (shape, canonical paths, binary bounds, typed DAG validation,
+shadowing, foundation). Returns `(partsChecked, binMetaMap)` where `binMetaMap` holds the raw
+binary `exportedAxiomsExt` claims, `part0ConstNames`, `extraConstNames`, and `exportAttr` records
+for each audited artifact module. -/
+def preloadArtifactChecks (req : Request) (sysMods : Array Name) :
+    AuditM (Nat × Std.HashMap Name BinModuleMeta) := do
   let libDir := req.sysroot / "lib" / "lean"
   for br in req.approvedBuildRoots do
     let notDir ← (show IO Bool from do try pure ((← br.symlinkMetadata).type != .dir) catch _ => pure true)
     if notDir || (← realPathOrEmpty br) != br then
       report "moduleProvenanceSpoofed" .anonymous .anonymous s!"approvedBuildRoots entry {br} is not a canonical directory"
   let mut checked := 0; let mut seen : NameSet := {}; let mut checkedRoots : Std.HashSet String := {}
+  let mut binMetaMap : Std.HashMap Name BinModuleMeta := {}
   for (m, olean, ir) in req.artifacts do
     if seen.contains m then report "moduleProvenanceSpoofed" m m "duplicate artifact entry"; continue
     seen := seen.insert m
@@ -584,7 +1797,10 @@ def preloadArtifactChecks (req : Request) (sysMods : Array Name) : AuditM Nat :=
         report "missingPrivateArtifact" m m s!"companion part {p} exists but was omitted from the artifacts"
     if allCanon then
       -- `.ir.sig`/`.ir` are compacted regions in the same format and must stay disjoint from `.olean*`.
-      let olLayers ← validateOleanParts m olean; let _ ← validateOleanParts m ir olLayers
+      let allowQuot := isTool && m == `Init.Prelude
+      let (olLayers, meta1) ← validateOleanParts m olean #[] true true allowQuot false {}
+      let (_, meta2) ← validateOleanParts m ir olLayers true true allowQuot true meta1
+      binMetaMap := binMetaMap.insert m meta2
       if !isTool then
         let rootStr := (firstStr.dropEnd relSuffix.length).toString
         let artRoot : System.FilePath := ⟨if rootStr.isEmpty then "/" else rootStr⟩
@@ -612,8 +1828,9 @@ def preloadArtifactChecks (req : Request) (sysMods : Array Name) : AuditM Nat :=
       let mut okAll := true
       for sp in sysOlean ++ sysIR do unless (← checkCanonicalPart sm sp) && pathWithinRoot libDir sp do okAll := false
       if okAll then
-        let olLayers ← validateOleanParts sm sysOlean #[] false; let _ ← validateOleanParts sm sysIR olLayers false
-  return checked
+        let (olLayers, _) ← validateOleanParts sm sysOlean #[] false false true false {}
+        let _ ← validateOleanParts sm sysIR olLayers false false true true {}
+  return (checked, binMetaMap)
 
 /-! ## Environment -/
 
@@ -724,34 +1941,453 @@ def exprEdges (e : Expr) (acc : NameSet) : NameSet :=
 def isClosedExpr (e : Expr) : Bool := !(e.hasFVar || e.hasMVar || e.hasLooseBVars || e.hasLevelMVar)
 
 /-- All constants a stored declaration mentions: type, value (including opaque and theorem
-bodies), mutual blocks, constructors, parent inductive, recursor rules, literal types. -/
+bodies), mutual blocks, constructors, parent inductive, recursor rules, quotient primitives,
+literal types. Every `ConstantInfo` constructor is matched explicitly (no wildcard). -/
 def declEdges (ci : ConstantInfo) : NameSet := Id.run do
   let mut acc := exprEdges ci.type {}
   if let some v := ci.value? (allowOpaque := true) then acc := exprEdges v acc
   match ci with
+  | .axiomInfo _ => pure ()
   | .defnInfo v => acc := v.all.foldl (·.insert ·) acc
   | .thmInfo v => acc := v.all.foldl (·.insert ·) acc
   | .opaqueInfo v => acc := v.all.foldl (·.insert ·) acc
+  | .quotInfo qv =>
+    acc := exprEdges qv.type acc
+    match qv.kind with
+    | .type => pure ()
+    | .ctor => acc := acc.insert ``Quot
+    | .lift => acc := (acc.insert ``Quot).insert ``Eq
+    | .ind  => acc := (acc.insert ``Quot).insert ``Quot.mk
   | .inductInfo v => acc := (v.all ++ v.ctors).foldl (·.insert ·) acc
   | .ctorInfo v => acc := acc.insert v.induct
   | .recInfo v =>
     acc := v.all.foldl (·.insert ·) acc
     for r in v.rules do
       acc := exprEdges r.rhs (acc.insert r.ctor)
-  | _ => pure ()
   return acc
 
 def declIsClosed (ci : ConstantInfo) : Bool :=
   isClosedExpr ci.type && (ci.value? (allowOpaque := true)).all isClosedExpr &&
   (match ci with
    | .recInfo v => v.rules.all (isClosedExpr ·.rhs)
-   | _ => true)
+   | .quotInfo qv => isCanonicalQuotVal qv
+   | .axiomInfo _ | .defnInfo _ | .thmInfo _ | .opaqueInfo _ | .inductInfo _ | .ctorInfo _ => true)
 
 def kindOf (ci : ConstantInfo) : String :=
   match ci with
   | .axiomInfo _ => "axiom" | .defnInfo _ => "definition" | .thmInfo _ => "theorem"
   | .opaqueInfo _ => "opaque" | .quotInfo _ => "quotient" | .inductInfo _ => "inductive"
   | .ctorInfo _ => "constructor" | .recInfo _ => "recursor"
+
+/-! ## In-Memory Defense-in-Depth Validators (`StrictExprKey`, V-M2, V-U3, V-F4) -/
+
+/-- Shallow O(1) discriminator hash for `MData` so distinct metadata nodes do not collide on
+`Expr.data.hash` (which ignores `MData`). -/
+def mdataShallowHash (m : MData) : UInt64 :=
+  m.entries.foldl (init := 29) fun acc (k, dv) =>
+    let dvTag : UInt64 := match dv with
+      | .ofString s => mixHash 1 (s.length.toUInt64)
+      | .ofBool b => if b then 2 else 3
+      | .ofName n => mixHash 4 n.hash
+      | .ofNat n => mixHash 5 n.toUInt64
+      | .ofInt i => mixHash 6 i.natAbs.toUInt64
+      | .ofSyntax _ => 7
+    mixHash acc (mixHash k.hash dvTag)
+
+/-- `Expr` wrapper whose `BEq` and `Hashable` compare the full 64-bit `Expr.Data` AND binder-exact
+`Expr.equal`, preventing `Expr.beq` upper-bit cache poisoning and binder-name aliasing. -/
+public structure StrictExprKey where
+  expr : Expr
+
+instance : BEq StrictExprKey where
+  beq a b :=
+    let da : UInt64 := a.expr.data
+    let db : UInt64 := b.expr.data
+    da == db && Expr.equal a.expr b.expr
+
+instance : Hashable StrictExprKey where
+  hash k :=
+    let d : UInt64 := k.expr.data
+    let extra : UInt64 := match k.expr with
+      | .bvar _ => 1
+      | .fvar fv => mixHash 2 fv.name.hash
+      | .mvar mv => mixHash 3 mv.name.hash
+      | .sort _ => 4
+      | .const c _ => mixHash 5 c.hash
+      | .app _ _ => 6
+      | .lam bn _ _ bi => mixHash 7 (mixHash bn.hash bi.hash)
+      | .forallE bn _ _ bi => mixHash 8 (mixHash bn.hash bi.hash)
+      | .letE bn _ _ _ nd => mixHash 9 (mixHash bn.hash (if nd then 11 else 13))
+      | .lit _ => 10
+      | .mdata m _ => mixHash 11 (mdataShallowHash m)
+      | .proj s i _ => mixHash 12 (mixHash s.hash i.toUInt64)
+    mixHash d extra
+
+/-- Validate a `Name` in memory: recompute exact `Name.hash`, validate strict RFC 3629 UTF-8 on
+every `.str` component, and optionally reject `_kernel_fresh` components. -/
+public def validateNameInMemory (n : Name) (checkFresh : Bool := false) : Except Violation UInt64 := do
+  -- Iterative bottom-up walk to avoid C stack overflow on deep names.
+  let mut parts : Array (Name × Bool × String × Nat) := #[]
+  let mut cur := n
+  let mut done := false
+  for _ in [0 : 65536] do
+    match cur with
+    | .anonymous => done := true; break
+    | .str p s => parts := parts.push (cur, true, s, 0); cur := p
+    | .num p v => parts := parts.push (cur, false, "", v); cur := p
+  unless done do
+    throw { tag := "auditFuelExhausted", decl := n, module := .anonymous,
+            detail := "in-memory Name validation exhausted fuel" }
+  let mut accHash : UInt64 := 1723
+  for k in [0 : parts.size] do
+    let (node, isStr, s, v) := parts[parts.size - 1 - k]!
+    if isStr then
+      if checkFresh && (s == "_kernel_fresh" || s.startsWith "_kernel_fresh") then
+        throw { tag := "kernelFreshCollision", decl := n, module := .anonymous,
+                detail := s!"forbidden _kernel_fresh name component in {n}" }
+      match validateStringUtf8 s with
+      | .error msg =>
+        throw { tag := "invalidUtf8Literal", decl := n, module := .anonymous,
+                detail := s!"invalid UTF-8 in Name.str: {msg}" }
+      | .ok () => pure ()
+      accHash := mixHash accHash s.hash
+    else
+      let nh : UInt64 := if v < UInt64.size then v.toUInt64 else 17
+      accHash := mixHash accHash nh
+    unless node.hash == accHash do
+      throw { tag := "forgedNameHash", decl := n, module := .anonymous,
+              detail := s!"forged Name.hash (stored={node.hash}, expected={accHash})" }
+  return accHash
+
+/-- Validate a `Level` in memory iteratively: verify all 64 bits of `Level.Data`, `Name.hash`,
+optional `Level.param` scoping, and optional `_kernel_fresh` guard. -/
+public def validateLevelInMemory (root : Level) (allowedParams? : Option NameSet := none)
+    (checkFresh : Bool := false) (fuel : Nat := 1000000) : Except Violation Level.Data := do
+  let mut stack : Array (Level × Bool) := #[(root, false)]
+  let mut rem := fuel
+  for _ in [0 : fuel + 1] do
+    if stack.isEmpty then return root.data
+    if rem == 0 then
+      throw { tag := "auditFuelExhausted", decl := .anonymous, module := .anonymous,
+              detail := "in-memory Level validation exhausted fuel" }
+    rem := rem - 1
+    let (l, expanded) := stack.back!
+    stack := stack.pop
+    if !expanded then
+      stack := stack.push (l, true)
+      match l with
+      | .succ u => stack := stack.push (u, false)
+      | .max u v | .imax u v => stack := (stack.push (v, false)).push (u, false)
+      | _ => pure ()
+    else
+      let expData : Level.Data ← match l with
+        | .zero => pure (Level.mkData 2221 0 false false)
+        | .succ u =>
+          let depth := u.data.depth.toNat + 1
+          unless depth < 16777216 do
+            throw { tag := "forgedLevelMData", decl := .anonymous, module := .anonymous,
+                    detail := s!"Level.succ depth overflow ({depth})" }
+          pure (Level.mkData (mixHash 2243 u.data.hash) depth u.data.hasMVar u.data.hasParam)
+        | .max u v =>
+          let depth := max u.data.depth.toNat v.data.depth.toNat + 1
+          unless depth < 16777216 do
+            throw { tag := "forgedLevelMData", decl := .anonymous, module := .anonymous,
+                    detail := s!"Level.max depth overflow ({depth})" }
+          pure (Level.mkData (mixHash 2251 (mixHash u.data.hash v.data.hash)) depth
+                  (u.data.hasMVar || v.data.hasMVar) (u.data.hasParam || v.data.hasParam))
+        | .imax u v =>
+          let depth := max u.data.depth.toNat v.data.depth.toNat + 1
+          unless depth < 16777216 do
+            throw { tag := "forgedLevelMData", decl := .anonymous, module := .anonymous,
+                    detail := s!"Level.imax depth overflow ({depth})" }
+          pure (Level.mkData (mixHash 2267 (mixHash u.data.hash v.data.hash)) depth
+                  (u.data.hasMVar || v.data.hasMVar) (u.data.hasParam || v.data.hasParam))
+        | .param nm =>
+          let nh ← validateNameInMemory nm checkFresh
+          if let some allowed := allowedParams? then
+            unless allowed.contains nm do
+              throw { tag := "forgedLevelMData", decl := nm, module := .anonymous,
+                      detail := s!"unbound Level.param {nm}" }
+          pure (Level.mkData (mixHash 2239 nh) 0 false true)
+        | .mvar mv =>
+          let nh ← validateNameInMemory mv.name checkFresh
+          pure (Level.mkData (mixHash 2237 nh) 0 true false)
+      let storedU64 : UInt64 := l.data
+      let expU64 : UInt64 := expData
+      unless storedU64 == expU64 do
+        throw { tag := "forgedLevelMData", decl := .anonymous, module := .anonymous,
+                detail := s!"forged Level.m_data (stored={storedU64}, expected={expU64})" }
+  throw { tag := "auditFuelExhausted", decl := .anonymous, module := .anonymous,
+          detail := "in-memory Level validation exhausted fuel" }
+
+/-- Linear fuel-charged iterative validator for in-memory `Syntax` (`MData.ofSyntax`).
+Avoids `HashMap Syntax` recursive-BEq DoS and fails closed with `auditFuelExhausted`. -/
+public def validateSyntaxInMemory (stx : Syntax) (fuel : Nat := 200000) : Except Violation Unit := do
+  let checkStr (s : String) : Except Violation Unit :=
+    match validateStringUtf8 s with
+    | .ok () => pure ()
+    | .error msg => throw { tag := "invalidUtf8Literal", decl := .anonymous, module := .anonymous,
+                            detail := s!"invalid UTF-8 in MData.ofSyntax: {msg}" }
+  let checkInfo (info : SourceInfo) : Except Violation Unit :=
+    match info with
+    | .original lead _ trail _ => checkStr lead.str *> checkStr trail.str
+    | .synthetic _ _ _ | .none => pure ()
+  let mut stack : Array Syntax := #[stx]
+  let mut rem := fuel
+  for _ in [0 : fuel + 1] do
+    if stack.isEmpty then return ()
+    if rem == 0 then
+      throw { tag := "auditFuelExhausted", decl := .anonymous, module := .anonymous,
+              detail := "in-memory Syntax validation exhausted fuel" }
+    rem := rem - 1
+    let cur := stack.back!
+    stack := stack.pop
+    match cur with
+    | .missing => pure ()
+    | .node info kind args =>
+      checkInfo info
+      let _ ← validateNameInMemory kind false
+      if args.size > rem then
+        throw { tag := "auditFuelExhausted", decl := .anonymous, module := .anonymous,
+                detail := "in-memory Syntax.node children exceed remaining fuel" }
+      for a in args do stack := stack.push a
+    | .atom info val =>
+      checkInfo info
+      checkStr val
+    | .ident info rawVal val preresolved =>
+      checkInfo info
+      checkStr rawVal.str
+      let _ ← validateNameInMemory val false
+      for pr in preresolved do
+        match pr with
+        | .namespace ns => let _ ← validateNameInMemory ns false
+        | .decl dn flds =>
+          let _ ← validateNameInMemory dn false
+          for f in flds do checkStr f
+  throw { tag := "auditFuelExhausted", decl := .anonymous, module := .anonymous,
+          detail := "in-memory Syntax validation exhausted fuel" }
+
+/-- Validate in-memory `MData` (`KVMap`), including `DataValue.ofString`, `.ofName`, `.ofSyntax`. -/
+public def validateMDataInMemory (m : MData) (fuel : Nat := 200000) : Except Violation Unit := do
+  for (k, dv) in m.entries do
+    let _ ← validateNameInMemory k false
+    match dv with
+    | .ofString s =>
+      match validateStringUtf8 s with
+      | .ok () => pure ()
+      | .error msg => throw { tag := "invalidUtf8Literal", decl := k, module := .anonymous,
+                              detail := s!"invalid UTF-8 in MData.ofString: {msg}" }
+    | .ofName nm => let _ ← validateNameInMemory nm false
+    | .ofSyntax stx => validateSyntaxInMemory stx fuel
+    | .ofBool _ | .ofNat _ | .ofInt _ => pure ()
+
+/-- Iterative `StrictExprKey`-memoized in-memory `Expr` validator (V-M2, V-U3, V-F4).
+Recomputes all 64 bits of `Expr.Data`, validates `Level.Data`, `Name.hash`, `Literal.strVal` UTF-8,
+`MData`/`MData.ofSyntax` UTF-8, `_kernel_fresh` in fvars/mvars/consts/projs/binders, `Level.param`
+scoping, optional `LocalContext` fvar membership, and optional closedness. -/
+public def validateExprInMemory (root : Expr) (allowedParams? : Option NameSet := none)
+    (inScopeFVars? : Option FVarIdSet := none) (checkFresh : Bool := true)
+    (requireClosed : Bool := false) (fuel : Nat := 2000000) : Except Violation Expr.Data := do
+  let mut doneSet : Std.HashSet StrictExprKey := {}
+  let mut stack : Array (Expr × Bool) := #[(root, false)]
+  let mut rem := fuel
+  for _ in [0 : fuel + 1] do
+    if stack.isEmpty then
+      let d := root.data
+      if requireClosed && (d.hasFVar || d.hasExprMVar || d.hasLevelMVar || d.looseBVarRange != 0) then
+        throw { tag := "malformedKernelQuery", decl := .anonymous, module := .anonymous,
+                detail := "expression is not closed" }
+      return d
+    if rem == 0 then
+      throw { tag := "auditFuelExhausted", decl := .anonymous, module := .anonymous,
+              detail := "in-memory Expr validation exhausted fuel" }
+    rem := rem - 1
+    let (e, expanded) := stack.back!
+    stack := stack.pop
+    let key : StrictExprKey := ⟨e⟩
+    if doneSet.contains key then continue
+    if !expanded then
+      stack := stack.push (e, true)
+      let pushC (st0 : Array (Expr × Bool)) (c : Expr) : Array (Expr × Bool) :=
+        if doneSet.contains ⟨c⟩ then st0 else st0.push (c, false)
+      match e with
+      | .app f a => stack := pushC (pushC stack a) f
+      | .lam _ t b _ | .forallE _ t b _ => stack := pushC (pushC stack b) t
+      | .letE _ t v b _ => stack := pushC (pushC (pushC stack b) v) t
+      | .mdata _ b | .proj _ _ b => stack := pushC stack b
+      | _ => pure ()
+    else
+      let expData : Expr.Data ← match e with
+        | .bvar idx =>
+          unless idx + 1 < 1048576 do
+            throw { tag := "forgedExprMData", decl := .anonymous, module := .anonymous,
+                    detail := s!"Expr.bvar index {idx} exceeds looseBVarRange limit" }
+          pure (Expr.mkData (mixHash 7 (hash idx)) (idx + 1))
+        | .fvar fv =>
+          let nh ← validateNameInMemory fv.name checkFresh
+          if let some inScope := inScopeFVars? then
+            unless inScope.contains fv do
+              throw { tag := "undeclaredFVar", decl := fv.name, module := .anonymous,
+                      detail := s!"undeclared free variable {fv.name} in kernel query" }
+          pure (Expr.mkData (mixHash 13 nh) 0 0 true)
+        | .mvar mv =>
+          let nh ← validateNameInMemory mv.name checkFresh
+          if requireClosed || inScopeFVars?.isSome then
+            throw { tag := "malformedKernelQuery", decl := mv.name, module := .anonymous,
+                    detail := s!"metavariable {mv.name} forbidden in kernel query" }
+          pure (Expr.mkData (mixHash 17 nh) 0 0 false true)
+        | .sort lvl =>
+          let ld ← validateLevelInMemory lvl allowedParams? checkFresh (min rem 100000)
+          if (requireClosed || inScopeFVars?.isSome) && ld.hasMVar then
+            throw { tag := "malformedKernelQuery", decl := .anonymous, module := .anonymous,
+                    detail := "level metavariable forbidden in kernel query" }
+          pure (Expr.mkData (mixHash 11 ld.hash) 0 0 false false ld.hasMVar ld.hasParam)
+        | .const c lvls =>
+          let nh ← validateNameInMemory c checkFresh
+          let mut lHash : UInt64 := 7
+          let mut anyMVar := false
+          let mut anyParam := false
+          for lvl in lvls do
+            let ld ← validateLevelInMemory lvl allowedParams? checkFresh (min rem 100000)
+            lHash := mixHash lHash ld.hash
+            if ld.hasMVar then anyMVar := true
+            if ld.hasParam then anyParam := true
+          if (requireClosed || inScopeFVars?.isSome) && anyMVar then
+            throw { tag := "malformedKernelQuery", decl := c, module := .anonymous,
+                    detail := "level metavariable in Expr.const forbidden in kernel query" }
+          pure (Expr.mkData (mixHash 5 (mixHash nh lHash)) 0 0 false false anyMVar anyParam)
+        | .app f a =>
+          pure (Expr.mkAppData f.data a.data)
+        | .lam bn t b _ | .forallE bn t b _ =>
+          let _ ← validateNameInMemory bn checkFresh
+          let d := max t.data.approxDepth.toUInt32 b.data.approxDepth.toUInt32 + 1
+          pure (Expr.mkDataForBinder (mixHash d.toUInt64 (mixHash t.data.hash b.data.hash))
+            (max t.data.looseBVarRange.toNat (b.data.looseBVarRange.toNat - 1)) d
+            (t.data.hasFVar || b.data.hasFVar) (t.data.hasExprMVar || b.data.hasExprMVar)
+            (t.data.hasLevelMVar || b.data.hasLevelMVar) (t.data.hasLevelParam || b.data.hasLevelParam))
+        | .letE bn t v b _ =>
+          let _ ← validateNameInMemory bn checkFresh
+          let d := max (max t.data.approxDepth.toUInt32 v.data.approxDepth.toUInt32) b.data.approxDepth.toUInt32 + 1
+          pure (Expr.mkDataForLet (mixHash d.toUInt64 (mixHash t.data.hash (mixHash v.data.hash b.data.hash)))
+            (max (max t.data.looseBVarRange.toNat v.data.looseBVarRange.toNat) (b.data.looseBVarRange.toNat - 1)) d
+            (t.data.hasFVar || v.data.hasFVar || b.data.hasFVar)
+            (t.data.hasExprMVar || v.data.hasExprMVar || b.data.hasExprMVar)
+            (t.data.hasLevelMVar || v.data.hasLevelMVar || b.data.hasLevelMVar)
+            (t.data.hasLevelParam || v.data.hasLevelParam || b.data.hasLevelParam))
+        | .lit l =>
+          match l with
+          | .natVal v => pure (Expr.mkData (mixHash 3 (hash v)))
+          | .strVal s =>
+            match validateStringUtf8 s with
+            | .ok () => pure (Expr.mkData (mixHash 3 s.hash))
+            | .error msg =>
+              throw { tag := "invalidUtf8Literal", decl := .anonymous, module := .anonymous,
+                      detail := s!"invalid UTF-8 in Literal.strVal: {msg}" }
+        | .mdata m b =>
+          validateMDataInMemory m (min rem 200000)
+          let d := b.data.approxDepth.toUInt32 + 1
+          pure (Expr.mkData (mixHash d.toUInt64 b.data.hash) b.data.looseBVarRange.toNat d
+            b.data.hasFVar b.data.hasExprMVar b.data.hasLevelMVar b.data.hasLevelParam)
+        | .proj s i b =>
+          let sh ← validateNameInMemory s checkFresh
+          let d := b.data.approxDepth.toUInt32 + 1
+          pure (Expr.mkData (mixHash d.toUInt64 (mixHash sh (mixHash (hash i) b.data.hash)))
+            b.data.looseBVarRange.toNat d b.data.hasFVar b.data.hasExprMVar
+            b.data.hasLevelMVar b.data.hasLevelParam)
+      let storedU64 : UInt64 := e.data
+      let expU64 : UInt64 := expData
+      unless storedU64 == expU64 do
+        throw { tag := "forgedExprMData", decl := .anonymous, module := .anonymous,
+                detail := s!"forged Expr.m_data (stored={storedU64}, expected={expU64})" }
+      doneSet := doneSet.insert key
+  throw { tag := "auditFuelExhausted", decl := .anonymous, module := .anonymous,
+          detail := "in-memory Expr validation exhausted fuel" }
+
+/-- Fast in-memory check of `levelParams` uniqueness and `Level.param` scoping for one declaration
+(defense-in-depth alongside pre-`importModules` binary validation). -/
+public def validateDeclLevelParams (ci : ConstantInfo) (m : Name) (fuel : Nat := 1000000) :
+    Except Violation Unit := do
+  let mut lpSet : NameSet := {}
+  for lp in ci.levelParams do
+    if lpSet.contains lp then
+      throw { tag := "forgedLevelMData", decl := ci.name, module := m,
+              detail := s!"duplicate level parameter {lp}" }
+    lpSet := lpSet.insert lp
+  let checkLevel (l : Level) : Except Violation Unit := do
+    if !l.hasParam then return ()
+    let mut lstack : Array Level := #[l]
+    for _ in [0 : 65536] do
+      if lstack.isEmpty then return ()
+      let cur := lstack.back!; lstack := lstack.pop
+      match cur with
+      | .param p =>
+        unless lpSet.contains p do
+          throw { tag := "forgedLevelMData", decl := ci.name, module := m,
+                  detail := s!"unbound Level.param {p} in {ci.name}" }
+      | .succ u => if u.hasParam then lstack := lstack.push u
+      | .max u v | .imax u v =>
+        if u.hasParam then lstack := lstack.push u
+        if v.hasParam then lstack := lstack.push v
+      | .zero | .mvar _ => pure ()
+    throw { tag := "auditFuelExhausted", decl := ci.name, module := m,
+            detail := "Level.param scoping check exhausted fuel" }
+  let checkExpr (root : Expr) : Except Violation Unit := do
+    if !root.hasLevelParam then return ()
+    let mut seen : Std.HashSet StrictExprKey := {}
+    let mut stack : Array Expr := #[root]
+    for _ in [0 : fuel] do
+      if stack.isEmpty then return ()
+      let cur := stack.back!; stack := stack.pop
+      if !cur.hasLevelParam then continue
+      let key : StrictExprKey := ⟨cur⟩
+      if seen.contains key then continue
+      seen := seen.insert key
+      match cur with
+      | .sort u => checkLevel u
+      | .const _ us => for u in us do checkLevel u
+      | .app f a => stack := (stack.push a).push f
+      | .lam _ t b _ | .forallE _ t b _ => stack := (stack.push b).push t
+      | .letE _ t v b _ => stack := ((stack.push b).push v).push t
+      | .mdata _ b | .proj _ _ b => stack := stack.push b
+      | _ => pure ()
+    throw { tag := "auditFuelExhausted", decl := ci.name, module := m,
+            detail := "Expr Level.param scoping check exhausted fuel" }
+  checkExpr ci.type
+  if let some v := ci.value? (allowOpaque := true) then checkExpr v
+  if let .recInfo rv := ci then
+    for r in rv.rules do checkExpr r.rhs
+
+/-- Fast `StrictExprKey`-memoized scan of an `Expr` for any `_kernel_fresh` component in
+`fvar`/`mvar`/`const`/`proj`/binder names (`lam`/`forallE`/`letE`). Returns `some offender`
+on hit, `none` if clean, or `.error` on fuel exhaustion. -/
+public def scanExprKernelFresh (root : Expr) (fuel : Nat := 1000000) :
+    Except Violation (Option Name) := do
+  let mut seen : Std.HashSet StrictExprKey := {}
+  let mut stack : Array Expr := #[root]
+  for _ in [0 : fuel] do
+    if stack.isEmpty then return none
+    let cur := stack.back!; stack := stack.pop
+    let key : StrictExprKey := ⟨cur⟩
+    if seen.contains key then continue
+    seen := seen.insert key
+    match cur with
+    | .fvar fv => if hasKernelFreshComponent fv.name then return some fv.name
+    | .mvar mv => if hasKernelFreshComponent mv.name then return some mv.name
+    | .const c _ => if hasKernelFreshComponent c then return some c
+    | .proj s _ b =>
+      if hasKernelFreshComponent s then return some s
+      stack := stack.push b
+    | .app f a => stack := (stack.push a).push f
+    | .lam bn t b _ | .forallE bn t b _ =>
+      if hasKernelFreshComponent bn then return some bn
+      stack := (stack.push b).push t
+    | .letE bn t v b _ =>
+      if hasKernelFreshComponent bn then return some bn
+      stack := ((stack.push b).push v).push t
+    | .mdata _ b => stack := stack.push b
+    | .bvar _ | .sort _ | .lit _ => pure ()
+  throw { tag := "auditFuelExhausted", decl := .anonymous, module := .anonymous,
+          detail := "kernel-fresh expression scan exhausted fuel" }
 
 /-! ## Kernel-native evaluators
 
@@ -795,6 +2431,154 @@ def reachesNativeEvaluator (env : Environment) (roots : Array Name) (clean : Nam
 def envConstantCount (env : Environment) : Nat :=
   env.header.moduleData.foldl (fun a d => a + d.constants.size) 0 + env.constants.map₂.toList.length
 
+/-! ## `LocalContext` & Kernel Query Guard (V-F4, `leanprover/lean4#16767`) -/
+
+def localDeclExactEq : LocalDecl → LocalDecl → Bool
+  | .cdecl i1 id1 u1 t1 bi1 k1, .cdecl i2 id2 u2 t2 bi2 k2 =>
+    i1 == i2 && id1 == id2 && u1 == u2 &&
+    ((t1.data : UInt64) == (t2.data : UInt64)) && Expr.equal t1 t2 && bi1 == bi2 && k1 == k2
+  | .ldecl i1 id1 u1 t1 v1 nd1 k1, .ldecl i2 id2 u2 t2 v2 nd2 k2 =>
+    i1 == i2 && id1 == id2 && u1 == u2 &&
+    ((t1.data : UInt64) == (t2.data : UInt64)) && Expr.equal t1 t2 &&
+    ((v1.data : UInt64) == (v2.data : UInt64)) && Expr.equal v1 v2 && nd1 == nd2 && k1 == k2
+  | _, _ => false
+
+/-- Validate a `LocalContext` before passing it to any Lean kernel API (`leanprover/lean4#16767`):
+1. exact bijection between `decls` slots and `fvarIdToDecl` entries (catching aliased map keys),
+2. exact `d.index == slotIndex` alignment and uniqueness of `fvarId`,
+3. strict telescopic fvar scoping (each decl's `type`/`value` may reference ONLY strictly earlier fvars),
+4. zero `_kernel_fresh` components in `fvarId`, `userName`, `auxDeclToFullName`, or `type`/`value`,
+5. verified `Expr.Data`, zero loose bvars, zero expr/level mvars. -/
+public def validateLocalContext (lctx : LocalContext) (fuel : Nat := 1000000) :
+    Except Violation FVarIdSet := do
+  let mut inScope : FVarIdSet := {}
+  let mut countInDecls : Nat := 0
+  let nSlots := lctx.decls.size
+  for idx in [0 : nSlots] do
+    match lctx.decls.get! idx with
+    | none => pure ()
+    | some d =>
+      if hasKernelFreshComponent d.fvarId.name || hasKernelFreshComponent d.userName then
+        throw { tag := "kernelFreshCollision", decl := d.fvarId.name, module := .anonymous,
+                detail := s!"LocalDecl at slot {idx} carries forbidden _kernel_fresh name" }
+      unless d.index == idx do
+        throw { tag := "malformedLocalContext", decl := d.fvarId.name, module := .anonymous,
+                detail := s!"LocalDecl slot index mismatch (slot={idx}, d.index={d.index})" }
+      if inScope.contains d.fvarId then
+        throw { tag := "malformedLocalContext", decl := d.fvarId.name, module := .anonymous,
+                detail := s!"duplicate fvarId {d.fvarId.name} in LocalContext.decls" }
+      match lctx.fvarIdToDecl.find? d.fvarId with
+      | some dMap =>
+        unless localDeclExactEq d dMap do
+          throw { tag := "malformedLocalContext", decl := d.fvarId.name, module := .anonymous,
+                  detail := s!"LocalContext.decls[{idx}] disagrees with fvarIdToDecl[{d.fvarId.name}]" }
+      | none =>
+        throw { tag := "malformedLocalContext", decl := d.fvarId.name, module := .anonymous,
+                detail := s!"LocalDecl {d.fvarId.name} at slot {idx} missing from fvarIdToDecl" }
+      let checkLocalExpr (e : Expr) : Except Violation Unit := do
+        let ed ← validateExprInMemory e none (some inScope) true false (min fuel 500000)
+        if ed.looseBVarRange != 0 || ed.hasExprMVar || ed.hasLevelMVar then
+          throw { tag := "malformedLocalContext", decl := d.fvarId.name, module := .anonymous,
+                  detail := s!"LocalDecl {d.fvarId.name} expression contains loose bvars or mvars" }
+      -- Check telescopic scoping: `d.type` (and `d.value` for `ldecl`) may only mention strictly
+      -- earlier `inScope` fvars (if an fvar is in `lctx.fvarIdToDecl` at >= idx, report malformedLocalContext).
+      let checkTelescopic (e : Expr) : Except Violation Unit :=
+        match checkLocalExpr e with
+        | .ok () => pure ()
+        | .error v =>
+          if v.tag == "undeclaredFVar" && (lctx.fvarIdToDecl.find? ⟨v.decl⟩).isSome then
+            throw { tag := "malformedLocalContext", decl := v.decl, module := .anonymous,
+                    detail := s!"telescopic scoping violation: {d.fvarId.name} (slot {idx}) references non-earlier fvar {v.decl}" }
+          else throw v
+      checkTelescopic d.type
+      match d with
+      | .ldecl _ _ _ _ val _ _ => checkTelescopic val
+      | .cdecl .. => pure ()
+      inScope := inScope.insert d.fvarId
+      countInDecls := countInDecls + 1
+  -- Reverse direction: every `(k, d)` in `fvarIdToDecl` must map `k == d.fvarId` to `decls[d.index]`.
+  let mapEntries := lctx.fvarIdToDecl.foldl (init := #[]) fun acc k d => acc.push (k, d)
+  for (k, d) in mapEntries do
+    if hasKernelFreshComponent k.name || hasKernelFreshComponent d.fvarId.name || hasKernelFreshComponent d.userName then
+      throw { tag := "kernelFreshCollision", decl := k.name, module := .anonymous,
+              detail := s!"fvarIdToDecl entry {k.name} carries forbidden _kernel_fresh name" }
+    unless k == d.fvarId do
+      throw { tag := "malformedLocalContext", decl := k.name, module := .anonymous,
+              detail := s!"aliased fvarIdToDecl key {k.name} != decl.fvarId {d.fvarId.name}" }
+    unless d.index < nSlots do
+      throw { tag := "malformedLocalContext", decl := k.name, module := .anonymous,
+              detail := s!"fvarIdToDecl entry {k.name} index {d.index} out of decls bounds {nSlots}" }
+    match lctx.decls.get! d.index with
+    | some dSlot =>
+      unless localDeclExactEq d dSlot do
+        throw { tag := "malformedLocalContext", decl := k.name, module := .anonymous,
+                detail := s!"fvarIdToDecl entry {k.name} disagrees with decls[{d.index}]" }
+    | none =>
+      throw { tag := "malformedLocalContext", decl := k.name, module := .anonymous,
+              detail := s!"fvarIdToDecl entry {k.name} points to empty slot {d.index}" }
+  unless mapEntries.size == countInDecls do
+    throw { tag := "malformedLocalContext", decl := .anonymous, module := .anonymous,
+            detail := s!"fvarIdToDecl size ({mapEntries.size}) != live decls count ({countInDecls})" }
+  -- Check `auxDeclToFullName` entries.
+  let auxEntries := lctx.auxDeclToFullName.foldl (init := #[]) fun acc fv nm => acc.push (fv, nm)
+  for (fv, nm) in auxEntries do
+    if hasKernelFreshComponent fv.name || hasKernelFreshComponent nm then
+      throw { tag := "kernelFreshCollision", decl := fv.name, module := .anonymous,
+              detail := s!"auxDeclToFullName entry carries forbidden _kernel_fresh name" }
+    unless inScope.contains fv do
+      throw { tag := "malformedLocalContext", decl := fv.name, module := .anonymous,
+              detail := s!"auxDeclToFullName references undeclared fvar {fv.name}" }
+  return inScope
+
+/-- Validate a `LocalContext` and every query `Expr` (and optional `levelParams`) before calling
+Lean's kernel (`addDeclCore`, `Kernel.check`, `Kernel.isDefEq`, `Kernel.whnf`). -/
+public def validateKernelQuery (lctx : LocalContext) (exprs : Array Expr)
+    (lparams : List Name := []) (checkLevelParams : Bool := false) (fuel : Nat := 1000000) :
+    Except Violation Unit := do
+  let mut lpSet : NameSet := {}
+  for lp in lparams do
+    if hasKernelFreshComponent lp then
+      throw { tag := "kernelFreshCollision", decl := lp, module := .anonymous,
+              detail := s!"level parameter {lp} carries forbidden _kernel_fresh name" }
+    if lpSet.contains lp then
+      throw { tag := "forgedLevelMData", decl := lp, module := .anonymous,
+              detail := s!"duplicate level parameter {lp} in kernel query" }
+    lpSet := lpSet.insert lp
+  let inScope ← validateLocalContext lctx fuel
+  let allowedLp? : Option NameSet := if checkLevelParams then some lpSet else none
+  for e in exprs do
+    let ed ← validateExprInMemory e allowedLp? (some inScope) true false fuel
+    if ed.looseBVarRange != 0 || ed.hasExprMVar || ed.hasLevelMVar then
+      throw { tag := "malformedKernelQuery", decl := .anonymous, module := .anonymous,
+              detail := "kernel query expression contains loose bvars or metavariables" }
+
+/-- Guarded wrapper around `Lean.Kernel.check` enforcing `validateKernelQuery` first. -/
+public def safeKernelCheck (env : Environment) (lctx : LocalContext) (e : Expr) :
+    Except Violation Expr := do
+  validateKernelQuery lctx #[e]
+  match Kernel.check env lctx e with
+  | .ok ty => return ty
+  | .error _ => throw { tag := "malformedKernelQuery", decl := .anonymous, module := .anonymous,
+                        detail := "Kernel.check rejected expression" }
+
+/-- Guarded wrapper around `Lean.Kernel.isDefEq` enforcing `validateKernelQuery` first. -/
+public def safeKernelIsDefEq (env : Environment) (lctx : LocalContext) (a b : Expr) :
+    Except Violation Bool := do
+  validateKernelQuery lctx #[a, b]
+  match Kernel.isDefEq env lctx a b with
+  | .ok r => return r
+  | .error _ => throw { tag := "malformedKernelQuery", decl := .anonymous, module := .anonymous,
+                        detail := "Kernel.isDefEq rejected expression pair" }
+
+/-- Guarded wrapper around `Lean.Kernel.whnf` enforcing `validateKernelQuery` first. -/
+public def safeKernelWhnf (env : Environment) (lctx : LocalContext) (e : Expr) :
+    Except Violation Expr := do
+  validateKernelQuery lctx #[e]
+  match Kernel.whnf env lctx e with
+  | .ok r => return r
+  | .error _ => throw { tag := "malformedKernelQuery", decl := .anonymous, module := .anonymous,
+                        detail := "Kernel.whnf rejected expression" }
+
 /-! ## Kernel helpers -/
 
 /-- Absolute kernel heartbeat threshold for a relative budget, clamped into `[1, USize.size - 1]`
@@ -813,10 +2597,14 @@ def freshName (env : Environment) (base : Name) : Name := Id.run do
     candidate := base.appendIndexAfter i
   return base.str "olean_auditor_fresh_exhausted"
 
-/-- Ask the kernel to type check `theorem _ : type := value` against `env`. -/
+/-- Ask the kernel to type check `theorem _ : type := value` against `env`, routed through
+`validateKernelQuery` (`leanprover/lean4#16767`). -/
 def kernelAccepts (env : Environment) (lparams : List Name) (type value : Expr) (budget : Nat) :
     IO Bool := do
   unless isClosedExpr type && isClosedExpr value do return false
+  match validateKernelQuery {} #[type, value] lparams (checkLevelParams := true) with
+  | .error _ => return false
+  | .ok () => pure ()
   let name := freshName env `_olean_auditor_kernel_check
   let decl := Declaration.thmDecl { name, levelParams := lparams, type, value }
   let threshold ← kernelHeartbeatThreshold budget
@@ -824,10 +2612,14 @@ def kernelAccepts (env : Environment) (lparams : List Name) (type value : Expr) 
   | .ok _ => return true
   | .error _ => return false
 
-/-- Ask the kernel to type check a partial companion body `value : type` against `env`. -/
+/-- Ask the kernel to type check a partial companion body `value : type` against `env`, routed
+through `validateKernelQuery` (`leanprover/lean4#16767`). -/
 def kernelAcceptsPartial (env : Environment) (lparams : List Name) (type value : Expr) (budget : Nat) :
     IO Bool := do
   unless isClosedExpr type && isClosedExpr value do return false
+  match validateKernelQuery {} #[type, value] lparams (checkLevelParams := true) with
+  | .error _ => return false
+  | .ok () => pure ()
   let name := freshName env `_olean_auditor_companion_check
   let decl := Declaration.mutualDefnDecl [{
     name, levelParams := lparams, type, value, hints := .opaque, safety := .partial
@@ -1692,17 +3484,39 @@ def genuineCompanion (L : Loaded) (ci : ConstantInfo) : Except String Unit := do
     unless pLits.contains l do
       throw s!"companion introduces literal {reprStr l} absent from parent closure"
 
+/-- Bounded transitive reachability check: can `roots` reach `target` in `env` via `declEdges`?
+Fails closed (`true`) on fuel exhaustion so circular theorem-over-theorem proofs are rejected. -/
+def reachesTargetConst (env : Environment) (roots : NameSet) (target : Name) (fuel : Nat) : Bool := Id.run do
+  if roots.contains target then return true
+  let mut visited := roots
+  let mut pending := roots.toList
+  for _ in [0:fuel] do
+    match pending with
+    | [] => return false
+    | cur :: rest =>
+      pending := rest
+      if cur == target then return true
+      let some ci := env.find? cur | continue
+      for d in declEdges ci do
+        if d == target then return true
+        unless visited.contains d do
+          visited := visited.insert d
+          pending := d :: pending
+  return true
+
 /-- A lazily realized reserved theorem (`.eq_def`, `.eq_1`, ...) may be stored by several audited
 modules with different proofs of the same statement; the environment keeps one of them. Another
 copy is accepted only if it is a theorem with the same statement and universe parameters whose own
-proof the kernel accepts; its proof's dependencies are then audited as additional roots. -/
+proof is non-circular (neither directly nor transitively reaching `n`) and accepted by the kernel;
+its proof's dependencies are then audited as additional roots. -/
 def reservedTheoremCopyOk (env : Environment) (n : Name) (stored ci : ConstantInfo) : IO Bool := do
   unless isReservedName env n do return false
   let .thmInfo sv := stored | return false
   let .thmInfo cv := ci | return false
   unless sv.type == cv.type && sv.levelParams == cv.levelParams && declIsClosed ci do return false
-  -- Refuse circular self-proofs (`n` is already in `env`).
-  if (exprEdges cv.value {}).contains n then return false
+  -- Refuse direct or transitive circular self-proofs (`n` is already in `env`).
+  let valEdges := exprEdges cv.value {}
+  if reachesTargetConst env valEdges n (envConstantCount env + 64) then return false
   -- Defense-in-depth (`A1-1`): never hand a duplicate reserved theorem copy reaching a
   -- kernel-native evaluator (`Lean.reduceBool` / `Lean.reduceNat`) to `kernelAccepts`.
   let (nativeReach, _) := reachesNativeEvaluator env (declEdges ci).toArray {} (envConstantCount env + 64)
@@ -2001,12 +3815,15 @@ def simpleRetCompat : SimpleRet → SimpleRet → Bool
   | .natLit x, .natLit y => x == y | .strLit x, .strLit y => x == y | .param _, .param _ => true | _, _ => false
 
 /-- Module-entry scans: every attribute, tag, compiler-pipeline and postponed-compilation entry
-stored by a module (both `.olean` and `.ir` tables), judged by the module that stores it. -/
-def scanModuleEntries (L : Loaded) (toolchainNames : Std.HashSet Name) :
+stored by a module (both `.olean` and `.ir` tables, plus live extension state), judged by the
+module that stores it. -/
+def scanModuleEntries (L : Loaded) (toolchainNames : Std.HashSet Name)
+    (binMetaMap : Std.HashMap Name BinModuleMeta := {}) :
     AuditM (Std.HashSet (Name × Name × Name) × NameSet) := do
   let env := L.env
   let mut toolchainCSimp : Std.HashSet (Name × Name × Name) := {}
   let mut toolchainImplByTargets : NameSet := {}
+  let mut toolchainExports : Std.HashSet (Name × Name) := {}
   let checkExtTarget (m n : Name) : AuditM Unit := do
     checkPrivateName L toolchainNames m n (env.find? n) ((env.find? n).isNone && (IR.findEnvDecl env n).isSome)
     if isShareCommonName env n then report "shareCommonForbidden" n m "Init.ShareCommon referenced in compiler extension"
@@ -2029,13 +3846,24 @@ def scanModuleEntries (L : Loaded) (toolchainNames : Std.HashSet Name) :
     if isTool then
       for (_, tgt) in Compiler.implementedByAttr.ext.getModuleEntries env i ++ Compiler.implementedByAttr.ext.getModuleIREntries env i do
         toolchainImplByTargets := toolchainImplByTargets.insert tgt
+      for (n, sym) in exportAttr.ext.getModuleEntries env i ++ exportAttr.ext.getModuleIREntries env i do
+        toolchainExports := toolchainExports.insert (n, sym)
       continue
     for (n, tgt) in Compiler.implementedByAttr.ext.getModuleEntries env i ++ Compiler.implementedByAttr.ext.getModuleIREntries env i do
       checkExtTarget m n; checkExtTarget m tgt; report "compilerOverrideAttribute" n m "implemented_by"
     for (n, ed) in externAttr.ext.getModuleEntries env i ++ externAttr.ext.getModuleIREntries env i do
       checkExtTarget m n; report "compilerOverrideAttribute" n m "extern"
       if externDataMentionsShareCommon ed then report "shareCommonForbidden" n m "@[extern] targets lean_sharecommon_*"
-    for (lbl, ext) in #[("export", exportAttr.ext), ("init", regularInitAttr.ext), ("builtin_init", builtinInitAttr.ext)] do
+    for (n, sym) in exportAttr.ext.getModuleEntries env i ++ exportAttr.ext.getModuleIREntries env i do
+      checkExtTarget m n
+      report "compilerOverrideAttribute" n m "export"
+      report "forbiddenExportAttr" n m s!"@[export {sym}] is forbidden in non-toolchain module"
+    if let some bm := binMetaMap[m]? then
+      for (n, sym) in bm.rawExportAttrDecls do
+        checkExtTarget m n
+        report "compilerOverrideAttribute" n m "export"
+        report "forbiddenExportAttr" n m s!"raw binary @[export {sym}] entry is forbidden in non-toolchain module"
+    for (lbl, ext) in #[("init", regularInitAttr.ext), ("builtin_init", builtinInitAttr.ext)] do
       for (n, _) in ext.getModuleEntries env i ++ ext.getModuleIREntries env i do
         checkExtTarget m n; report "compilerOverrideAttribute" n m lbl
     for (lbl, ext) in #[("tagged_return", Compiler.LCNF.taggedReturnAttr.ext), ("unbox", IR.UnboxResult.unboxAttr.ext), ("never_extract", neverExtractAttr.ext)] do
@@ -2107,6 +3935,36 @@ def scanModuleEntries (L : Loaded) (toolchainNames : Std.HashSet Name) :
   for (_, dn) in (Compiler.LCNF.Specialize.specCacheExt.getState env).toList do report "compilerOverrideAttribute" dn .anonymous "specialize_cache: live specialization cache entry"
   for (lbl, st) in #[("tagged_return", Compiler.LCNF.taggedReturnAttr.ext.getState env), ("unbox", IR.UnboxResult.unboxAttr.ext.getState env), ("never_extract", neverExtractAttr.ext.getState env)] do
     for n in st do report "compilerOverrideAttribute" n .anonymous s!"{lbl}: live {lbl} entry"
+  -- Live `exportAttr` state check (V-S5): reject any non-toolchain or unattributed `@[export]` entry.
+  let (liveExpList, liveExpMap) := exportAttr.ext.getState env
+  for n in liveExpList do
+    let om := (origin? env n).getD .anonymous
+    unless L.toolchainProv.contains om && (liveExpMap.find? n).any (fun sym => toolchainExports.contains (n, sym)) do
+      report "compilerOverrideAttribute" n om "export"
+      report "forbiddenExportAttr" n om "live @[export] entry outside pinned toolchain"
+  for (n, sym) in liveExpMap.toList do
+    let om := (origin? env n).getD .anonymous
+    unless L.toolchainProv.contains om && toolchainExports.contains (n, sym) do
+      report "compilerOverrideAttribute" n om "export"
+      report "forbiddenExportAttr" n om s!"live @[export {sym}] entry outside pinned toolchain"
+  -- Live `externAttr`, `implementedByAttr`, `regularInitAttr`, `builtinInitAttr` state checks.
+  for (lbl, liveNames, liveMap) in #[
+      ("implemented_by", (Compiler.implementedByAttr.ext.getState env).1, (Compiler.implementedByAttr.ext.getState env).2.toList.map Prod.fst),
+      ("init", (regularInitAttr.ext.getState env).1, (regularInitAttr.ext.getState env).2.toList.map Prod.fst),
+      ("builtin_init", (builtinInitAttr.ext.getState env).1, (builtinInitAttr.ext.getState env).2.toList.map Prod.fst)] do
+    for n in liveNames ++ liveMap do
+      let om := (origin? env n).getD .anonymous
+      unless L.toolchainProv.contains om do
+        report "compilerOverrideAttribute" n om s!"{lbl}: live {lbl} entry outside pinned toolchain"
+  let (liveExtNames, liveExtMap) := externAttr.ext.getState env
+  for n in liveExtNames do
+    let om := (origin? env n).getD .anonymous
+    unless L.toolchainProv.contains om do report "compilerOverrideAttribute" n om "extern: live extern entry"
+  for (n, ed) in liveExtMap.toList do
+    let om := (origin? env n).getD .anonymous
+    unless L.toolchainProv.contains om do
+      report "compilerOverrideAttribute" n om "extern: live extern entry"
+      if externDataMentionsShareCommon ed then report "shareCommonForbidden" n om "live @[extern] targets lean_sharecommon_*"
   for (n, kind) in (Compiler.inlineAttrs.ext.getState env).toList do
     if kind == .macroInline then
       let om := (origin? env n).getD .anonymous
@@ -2356,39 +4214,76 @@ def checkIRDeclBody (L : Loaded) (m : Name) (toolchainImplByTargets : NameSet) (
   for c in IR.collectUsedDecls L.env [d] do checkCompiledCallee L m d.name c "IR" toolchainImplByTargets true
 
 /-- IR checks for one non-toolchain module. Audits every entry in both module and `.ir` tables
-directly (preventing duplicate-entry `binSearch` shadowing in `IR.findEnvDecl`). -/
+directly (preventing duplicate-entry `binSearch` shadowing in `IR.findEnvDecl`), enforces raw
+`.ir` / `.olean` `extraConstNames` ownership, zero-constant orphan `extraConstNames` rejection,
+and unannotated `main` prohibition (`V-S5`). -/
 def checkModuleIR (L : Loaded) (i : Nat) (m : Name) (data : ModuleData)
-    (toolchainImplByTargets : NameSet) : AuditM Unit := do
+    (toolchainImplByTargets : NameSet) (toolchainNames : Std.HashSet Name)
+    (binMeta? : Option BinModuleMeta) (seenExtraOwners : Std.HashMap Name Name) :
+    AuditM (Std.HashMap Name Name) := do
   let env := L.env
   let mut irNames : NameSet := {}
   let mut seenMod : NameSet := {}
   for d in IR.declMapExt.getModuleEntries env i do
     let n := d.name
+    if n == `main then
+      report "forbiddenExportAttr" `main m "unannotated `main` IR declaration acts as an implicit exported symbol"
+    if hasKernelFreshComponent n then
+      report "kernelFreshCollision" n m "IR declaration carries forbidden _kernel_fresh name"
     if seenMod.contains n then
       report "environmentLoadFailed" n m "duplicate IR declaration entry in module table"
+      report "forgedIrDecl" n m "duplicate IR declaration entry in module table"
     seenMod := seenMod.insert n
     irNames := irNames.insert n
+    if !data.isModule then
+      match d with
+      | .extern f .. =>
+        unless isExtern env f || isExternC env f do
+          report "environmentLoadFailed" f m "opaque IR stub in module table without @[extern]"
+          report "forgedIrDecl" f m "forged IR.Decl.extern stub without @[extern]"
+      | .fdecl .. => pure ()
     checkIRDeclBody L m toolchainImplByTargets d
   let mut seenIR : NameSet := {}
   for d in IR.declMapExt.getModuleIREntries env i do
     let n := d.name
+    if n == `main then
+      report "forbiddenExportAttr" `main m "unannotated `main` IR declaration acts as an implicit exported symbol"
+    if hasKernelFreshComponent n then
+      report "kernelFreshCollision" n m "IR declaration carries forbidden _kernel_fresh name"
     if seenIR.contains n then
       report "environmentLoadFailed" n m "duplicate IR declaration entry in IR table"
+      report "forgedIrDecl" n m "duplicate IR declaration entry in IR table"
     seenIR := seenIR.insert n
     irNames := irNames.insert n
     match d with
     | .extern f .. =>
       unless isExtern env f || isExternC env f do
         report "environmentLoadFailed" f m "opaque IR stub in IR table without @[extern]"
+        report "forgedIrDecl" f m "forged IR.Decl.extern stub in IR table without @[extern]"
     | .fdecl .. => pure ()
     checkIRDeclBody L m toolchainImplByTargets d
   let kernelNames : NameSet := data.constNames.foldl (·.insert ·) {}
-  let extraNames : NameSet := data.extraConstNames.foldl (·.insert ·) {}
+  let mut extraNames : NameSet := data.extraConstNames.foldl (·.insert ·) {}
+  let mut rawExtras : Array Name := #[]
+  if let some bm := binMeta? then
+    for partExtras in bm.oleanExtraConstNames ++ bm.irExtraConstNames do
+      for en in partExtras do
+        rawExtras := rawExtras.push en
+        extraNames := extraNames.insert en
+  -- Zero-constant modules cannot legitimately own any `extraConstNames` or `IR.Decl`s (V-S5).
+  if kernelNames.isEmpty then
+    for n in irNames do
+      report "forgedIrDecl" n m "orphan IR declaration on zero-constant module"
+    for n in data.extraConstNames ++ rawExtras do
+      report "forgedIrDecl" n m "orphan extraConstNames entry on zero-constant module"
   for n in irNames do
     unless kernelNames.contains n || extraNames.contains n do
       report "environmentLoadFailed" n m "IR declaration not owned by its module"
+      report "forgedIrDecl" n m "foreign IR declaration not owned by its module"
     unless origin? env n == some m do
       report "environmentLoadFailed" n m "IR declaration provenance mismatch"
+      report "forgedIrDecl" n m s!"IR declaration attributed to {(origin? env n).getD .anonymous}, not {m}"
+      report "shadowedConstant" n m s!"IR declaration ownership conflict with {(origin? env n).getD .anonymous}"
     let some d := IR.findEnvDecl env n
       | report "environmentLoadFailed" n m "IR declaration not resolvable"; continue
     modify fun (s : AuditState) => { s with irDecls := s.irDecls + 1 }
@@ -2396,10 +4291,43 @@ def checkModuleIR (L : Loaded) (i : Nat) (m : Name) (data : ModuleData)
     | .extern f .. =>
       unless isExtern env f || isExternC env f do
         report "environmentLoadFailed" f m "opaque IR stub without @[extern] (compiled code not loaded)"
+        report "forgedIrDecl" f m "opaque IR stub without @[extern]"
     | .fdecl .. => pure ()
+  let mut owners := seenExtraOwners
+  let mut checkedThisMod : NameSet := {}
+  -- Enforce ownership & hygiene on BOTH header `extraConstNames` and raw binary `.olean*`/`.ir*` `extraConstNames`.
+  let mut seenHeaderExtra : NameSet := {}
   for n in data.extraConstNames do
+    if seenHeaderExtra.contains n then
+      report "forgedIrDecl" n m "duplicate entry in ModuleData.extraConstNames"
+      report "shadowedConstant" n m "duplicate entry in ModuleData.extraConstNames"
+    seenHeaderExtra := seenHeaderExtra.insert n
+  for n in data.extraConstNames ++ rawExtras do
+    if checkedThisMod.contains n then continue
+    checkedThisMod := checkedThisMod.insert n
+    if n == `main then
+      report "forbiddenExportAttr" `main m "unannotated `main` in extraConstNames acts as an implicit exported symbol"
+    if hasKernelFreshComponent n then
+      report "kernelFreshCollision" n m "extraConstNames entry carries forbidden _kernel_fresh name"
+    checkPrivateName L toolchainNames m n none (isIRHelper := true)
+    if isShareCommonName env n then
+      report "shareCommonForbidden" n m "IR helper references Init.ShareCommon"
+    if toolchainNames.contains n || compilerReservedNames.contains n then
+      report "compilerOverrideAttribute" n m
+        "toolchain_name: IR helper reuses a name the pinned toolchain declares"
     unless origin? env n == some m do
       report "environmentLoadFailed" n m "IR helper provenance mismatch"
+      report "forgedIrDecl" n m s!"extraConstNames entry {n} attributed to {(origin? env n).getD .anonymous}, not {m}"
+      report "shadowedConstant" n m s!"cross-module extraConstNames ownership hijacking for {n}"
+    if (env.find? n).isSome && !kernelNames.contains n then
+      report "forgedIrDecl" n m s!"extraConstNames entry {n} collides with foreign kernel constant"
+      report "shadowedConstant" n m s!"extraConstNames entry {n} collides with foreign kernel constant"
+    if let some prevMod := owners[n]? then
+      if prevMod != m then
+        report "forgedIrDecl" n m s!"extraConstNames entry {n} claimed by both {prevMod} and {m}"
+        report "shadowedConstant" n m s!"cross-module duplicate extraConstNames entry {n} ({prevMod} vs {m})"
+    else
+      owners := owners.insert n m
   -- Compiled code that exists but was not loaded, plus duplicate/provenance checks on LCNF
   -- phase tables and dead-branch summaries, and cross-phase consistency for compiled definitions.
   let checkOwned (label : String) (needIR : Bool) (n : Name) (seen : NameSet) : AuditM NameSet := do
@@ -2457,6 +4385,7 @@ def checkModuleIR (L : Loaded) (i : Nat) (m : Name) (data : ModuleData)
       report "environmentLoadFailed" n m "base-phase LCNF body without IR body"
     if (Compiler.LCNF.getDeclCore? env Compiler.LCNF.monoExt n).isSome then
       report "environmentLoadFailed" n m "mono-phase LCNF body without IR body"
+  return owners
 
 /-- Statement-origin separation: walking a claim theorem's statement (unfolding declarations of
 `statementUnfold`) must never reach a module of `statementForbidden`. -/
@@ -2507,6 +4436,9 @@ def closure (L : Loaded) (roots : Array Name) (visited0 : NameSet) (genuine : Na
         | report "missingDeclaration" n ((origin? env n).getD .anonymous) "dependency not found"; continue
       let some m := origin? env n
         | report "missingDeclaration" n .anonymous "dependency without module origin"; continue
+      if let .quotInfo qv := ci then
+        if let .error v := validateQuotInfo m (L.toolchainProv.contains m) qv then
+          report v.tag v.decl v.module v.detail
       unless declIsClosed ci do
         report "openExpression" n m "open expression in stored declaration"
       if ci.isUnsafe then
@@ -2599,10 +4531,13 @@ public def withKernelFaithfulMeta (x : MetaM α) (heartbeats : Nat := 400000) : 
     modifyThe Core.State fun s => { s with cache := savedCoreCache }
 
 /-- Ask Lean's kernel directly to confirm `val : expectedTy` (both closed) under a clamped
-heartbeat threshold `[1, USize.size - 1]`. -/
+heartbeat threshold `[1, USize.size - 1]`, routed through `validateKernelQuery`. -/
 def kernelConfirmsHasType (env : Environment) (val expectedTy : Expr) (budget : Nat := 400) :
     IO Bool := do
   unless isClosedExpr val && isClosedExpr expectedTy do return false
+  match validateKernelQuery {} #[val, expectedTy] [] (checkLevelParams := true) with
+  | .error _ => return false
+  | .ok () => pure ()
   let name := freshName env `_olean_auditor_spec_type_check
   let decl := Declaration.defnDecl {
     name, levelParams := [], type := expectedTy, value := val, hints := .opaque, safety := .safe
@@ -3180,13 +5115,20 @@ public def auditDeclsForSpec (env : Environment) (ctx : SpecAuditCtx) (roots : A
         let some ci := env.find? n | addV "missingDeclaration" n ((effectiveOrigin? env ctx n).getD .anonymous) "dependency not found"; continue
         let some m := effectiveOrigin? env ctx n | addV "missingDeclaration" n .anonymous "dependency without module origin"; continue
         let isTool := ctx.toolchainProv.contains m; if !isTool then rootMods := rootMods.insert m
+        if let .quotInfo qv := ci then
+          if let .error v := validateQuotInfo m isTool qv then addV v.tag v.decl v.module v.detail
         unless declIsClosed ci do addV "openExpression" n m "open expression in stored declaration"
         if ci.isUnsafe then addV "unsafeDeclaration" n m "unsafe declaration reached"
         else if ci.isPartial then addV "partialOrUnsafeRecDependency" n m "partial declaration reached"
         if kernelNativeEvaluators.contains n then addV "nativeDecideReached" n m "kernel-native evaluator (Lean.reduceBool / Lean.reduceNat) reached"
         if isShareCommonName env n then addV "shareCommonForbidden" n m "Init.ShareCommon reached"
         if let .opaqueInfo _ := ci then if (env.find? (n.str "_unsafe_rec")).any fun s => s.isPartial || s.isUnsafe then addV "partialOrUnsafeRecDependency" n m "partial def (opaque with _unsafe_rec) reached"
-        if !isTool then for k in overrideKinds env ctx.toolchainProv n do addV "compilerOverrideAttribute" n m k
+        if !isTool then
+          for k in overrideKinds env ctx.toolchainProv n do
+            addV "compilerOverrideAttribute" n m k
+            if k == "export" then addV "forbiddenExportAttr" n m "@[export] attribute forbidden"
+          if n == `main then addV "forbiddenExportAttr" n m "unannotated `main` forbidden"
+          if hasKernelFreshComponent n then addV "kernelFreshCollision" n m "declaration carries forbidden _kernel_fresh name"
         if badCSimp.contains n then addV "compilerOverrideAttribute" n m "csimp_target"
         if ci matches .axiomInfo _ then checkSpecAx ci m
         for d in declEdges ci do unless visited.contains d do visited := visited.insert d; pending := d :: pending
@@ -3829,7 +5771,9 @@ def exprUsesOpaqueTheorem (env : Environment) (e : Expr) (fuel : Nat := 100000) 
     match stack with
     | [] => return false
     | (x, bm) :: rest =>
-      stack := rest; if seen.contains (x, bm) then continue; seen := seen.insert (x, bm)
+      stack := rest
+      if seen.contains (x, bm) then continue
+      seen := seen.insert (x, bm)
       match x with
       | .proj _ _ s => if scrutineeHasThm s bm then return true else stack := (s, bm) :: stack
       | .app f a =>
@@ -3844,10 +5788,413 @@ def exprUsesOpaqueTheorem (env : Environment) (e : Expr) (fuel : Nat := 100000) 
       | .mdata _ b => stack := (b, bm) :: stack | _ => pure ()
   return false
 
+/-! ## Independent Tarjan-SCC Axiom Closures, `exportedAxiomsExt` Integrity, & `lean4#16831` Parity (V-N6) -/
+
+def nameSetEq (a b : NameSet) : Bool :=
+  a.size == b.size && a.all b.contains
+
+def nameSetSubset (a b : NameSet) : Bool :=
+  a.all b.contains
+
+def axiomClosureEdges (env : Environment) (n : Name) : Array Name := Id.run do
+  let some ci := env.find? n | return #[]
+  let mut s : NameSet := {}
+  match ci with
+  | .axiomInfo v => s := exprEdges v.type s
+  | .defnInfo v => s := exprEdges v.value (exprEdges v.type s)
+  | .thmInfo v => s := exprEdges v.value (exprEdges v.type s)
+  | .opaqueInfo v => s := exprEdges v.value (exprEdges v.type s)
+  | .quotInfo _ => pure ()
+  | .inductInfo v =>
+    s := exprEdges v.type s
+    for c in v.ctors do s := s.insert c
+  | .ctorInfo v =>
+    s := (exprEdges v.type s).insert v.induct
+  | .recInfo v =>
+    s := exprEdges v.type s
+    for r in v.rules do s := exprEdges r.rhs s
+  return s.toArray
+
+/-- Exact direct edge set traversed by Lean 4.34.1 `Lean.CollectAxioms.collect` (used to verify
+one-step local consistency of `exportedAxiomsExt` entries while rejecting any fabricated or dropped
+axiom). -/
+def collectAxiomsEdges (ci : ConstantInfo) : Array Name := Id.run do
+  let mut s : NameSet := exprEdges ci.type {}
+  match ci with
+  | .defnInfo v => s := exprEdges v.value s
+  | .thmInfo v => s := exprEdges v.value s
+  | .opaqueInfo v => s := exprEdges v.value s
+  | .inductInfo v => for c in v.ctors do s := s.insert c
+  | .axiomInfo _ | .quotInfo _ | .ctorInfo _ | .recInfo _ => pure ()
+  return s.toArray
+
+/-- Iterative Tarjan SCC computation of exact transitive axiom closures over all constants
+reachable from `roots` (covering `.type`, `.value?`, `.recInfo.rules.rhs`, `.inductInfo.ctors`,
+`.ctorInfo.induct`). Returns `(axiomMap, inCycleSet, sccMembers)` where `inCycleSet` holds every
+constant belonging to a non-trivial SCC (size `>= 2` or self-loop) and `sccMembers` maps every
+cycle member to its full SCC member list. Total and fuel-bounded (0 recursion). -/
+def independentAxiomClosuresDetailed (env : Environment) (roots : Array Name)
+    (fuel : Nat := 20000000) :
+    Except Violation (Std.HashMap Name NameSet × Std.HashSet Name × Std.HashMap Name (Array Name)) := do
+  let mut nameToId : Std.HashMap Name Nat := {}
+  let mut idToName : Array Name := #[]
+  let mut edgesArr : Array (Array Name) := #[]
+  let mut disc : Array Nat := #[]
+  let mut low : Array Nat := #[]
+  let mut onStack : Array Bool := #[]
+  let mut sccId : Array Nat := #[]
+  let mut sccAxioms : Array NameSet := #[]
+  let mut tarjanStack : Array Nat := #[]
+  let mut inCycle : Std.HashSet Name := {}
+  let mut sccMembers : Std.HashMap Name (Array Name) := {}
+  let mut nextDisc : Nat := 1
+  let mut rem := fuel
+  for r in roots do
+    if let some rid := nameToId[r]? then
+      if disc[rid]! > 0 then continue
+    let rid := idToName.size
+    nameToId := nameToId.insert r rid
+    idToName := idToName.push r
+    edgesArr := edgesArr.push (axiomClosureEdges env r)
+    disc := disc.push nextDisc
+    low := low.push nextDisc
+    nextDisc := nextDisc + 1
+    onStack := onStack.push true
+    sccId := sccId.push 0
+    tarjanStack := tarjanStack.push rid
+    let mut dfsStack : Array (Nat × Nat) := #[(rid, 0)]
+    let mut loopDone := false
+    for _ in [0 : rem + 1] do
+      if dfsStack.isEmpty then loopDone := true; break
+      if rem == 0 then
+        throw { tag := "auditFuelExhausted", decl := r, module := .anonymous,
+                detail := "Tarjan SCC independent axiom closure exhausted fuel" }
+      rem := rem - 1
+      let (u, ei) := dfsStack.back!
+      dfsStack := dfsStack.pop
+      let es := edgesArr[u]!
+      if h : ei < es.size then
+        dfsStack := dfsStack.push (u, ei + 1)
+        let vName := es[ei]
+        match nameToId[vName]? with
+        | none =>
+          let vid := idToName.size
+          nameToId := nameToId.insert vName vid
+          idToName := idToName.push vName
+          edgesArr := edgesArr.push (axiomClosureEdges env vName)
+          disc := disc.push nextDisc
+          low := low.push nextDisc
+          nextDisc := nextDisc + 1
+          onStack := onStack.push true
+          sccId := sccId.push 0
+          tarjanStack := tarjanStack.push vid
+          dfsStack := dfsStack.push (vid, 0)
+        | some vid =>
+          if onStack[vid]! then
+            low := low.set! u (min low[u]! disc[vid]!)
+      else
+        if !dfsStack.isEmpty then
+          let (p, _) := dfsStack.back!
+          low := low.set! p (min low[p]! low[u]!)
+        if low[u]! == disc[u]! then
+          let myScc := sccAxioms.size + 1
+          let mut comp : Array Nat := #[]
+          let mut popped := false
+          for _ in [0 : tarjanStack.size + 1] do
+            if tarjanStack.isEmpty then break
+            let w := tarjanStack.back!
+            tarjanStack := tarjanStack.pop
+            onStack := onStack.set! w false
+            sccId := sccId.set! w myScc
+            comp := comp.push w
+            if w == u then popped := true; break
+          unless popped do
+            throw { tag := "auditFuelExhausted", decl := r, module := .anonymous,
+                    detail := "Tarjan SCC stack pop invariant failed" }
+          let hasSelfLoop := comp.size == 1 && edgesArr[u]!.contains idToName[u]!
+          let isNonTrivial := comp.size >= 2 || hasSelfLoop
+          let compNames : Array Name := if isNonTrivial then comp.map (idToName[·]!) else #[]
+          let mut axSet : NameSet := {}
+          for w in comp do
+            let wName := idToName[w]!
+            if isNonTrivial then
+              inCycle := inCycle.insert wName
+              sccMembers := sccMembers.insert wName compNames
+            if env.find? wName matches some (.axiomInfo _) then
+              axSet := axSet.insert wName
+            for depName in edgesArr[w]! do
+              if let some depId := nameToId[depName]? then
+                let depScc := sccId[depId]!
+                if depScc > 0 && depScc != myScc then
+                  axSet := axSet ++ sccAxioms[depScc - 1]!
+          sccAxioms := sccAxioms.push axSet
+    unless loopDone do
+      throw { tag := "auditFuelExhausted", decl := r, module := .anonymous,
+              detail := "Tarjan SCC independent axiom closure exhausted fuel" }
+  let mut axiomMap : Std.HashMap Name NameSet := {}
+  for h : idx in [0 : idToName.size] do
+    let sid := sccId[idx]!
+    if sid > 0 then
+      axiomMap := axiomMap.insert idToName[idx] sccAxioms[sid - 1]!
+  return (axiomMap, inCycle, sccMembers)
+
+/-- Iterative Tarjan SCC computation of exact transitive axiom closures over all constants
+reachable from `roots` (covering `.type`, `.value?`, `.recInfo.rules.rhs`, `.inductInfo.ctors`,
+`.ctorInfo.induct`). Returns `(axiomMap, inCycleSet)` where `inCycleSet` holds every constant
+belonging to a non-trivial SCC (size `>= 2` or self-loop). Total and fuel-bounded (0 recursion). -/
+public def independentAxiomClosures (env : Environment) (roots : Array Name)
+    (fuel : Nat := 20000000) : Except Violation (Std.HashMap Name NameSet × Std.HashSet Name) := do
+  let (axiomMap, inCycle, _) ← independentAxiomClosuresDetailed env roots fuel
+  return (axiomMap, inCycle)
+
+/-- Lower bound on axioms directly reachable from a constructor's `type` when skipping back-edges
+to its inductive family (`iv.all`). Accounts for Lean 4.34.1 `CollectAxioms.lean`'s `#[]` back-edge
+sentinel on inductive/constructor cycles (e.g., `Anneal.MirLiftCore.LiftTerminator.goto`) without
+allowing any constructor to omit axioms introduced directly by its own field types. -/
+public def ctorDirectAxioms (env : Environment) (cv : ConstructorVal)
+    (axiomMap : Std.HashMap Name NameSet) : NameSet := Id.run do
+  let skipSet : NameSet := match env.find? cv.induct with
+    | some (.inductInfo iv) => (iv.all ++ iv.ctors).foldl (·.insert ·) (NameSet.empty.insert cv.induct)
+    | _ => NameSet.empty.insert cv.induct
+  let mut acc : NameSet := {}
+  for d in exprEdges cv.type {} do
+    unless skipSet.contains d do
+      if let some ds := axiomMap[d]? then
+        acc := acc ++ ds
+  return acc
+
+def looksLikeOldCodegenName (n : Name) : Bool :=
+  match n with
+  | .str _ s => s.startsWith "_cstage" || s.startsWith "_spec_" || s.startsWith "_elambda"
+  | _ => false
+
+/-- Non-module async-realized helper names (`realizeConst` under `-DElab.async=true`) that Lean
+4.34.1 `exportedAxiomsExt` (`asyncMode := .mainOnly`) omits because `exportedEnv.find?` misses
+nested async realizations. On non-module `.olean`s, all bodies remain intact in part 0 so
+`CollectAxioms` walks omitted declarations directly; on `module` files (`data.isModule = true`)
+this predicate is NEVER consulted because part 0 erases private/non-exposed bodies. -/
+def isAsyncRealizedNonModuleAux (dn : Name) : Bool :=
+  isPrivateName dn || looksLikeOldCodegenName dn ||
+    match dn with
+    | .str _ s =>
+      s == "induct" || s == "induct_unfolding" || s == "fun_cases" || s == "fun_cases_unfolding" ||
+      s == "splitter" || s == "eq_def" || s == "eq_unfold" || s == "brecOn" || s == "below" ||
+      s == "ibelow" || s == "binductionOn" || s == "casesOn" || s == "recOn" ||
+      s == "noConfusion" || s == "noConfusionType" || s == "ctorIdx" || s == "ctorElim" ||
+      s == "elim" || s == "congr_simp" || s == "_sunfold" ||
+      s.startsWith "eq_" || s.startsWith "_sparseCasesOn_"
+    | _ => false
+
+/-- Whether `ci` is a declaration kind that can legally participate in a Lean 4.34.1 kernel
+recursion/inductive cycle (`CollectAxioms.lean` `#[]` back-edge sentinel). Safe definitions,
+theorems, axioms, opaques, and quot primitives can never take cycle slack. -/
+def isLegalCycleKind : ConstantInfo → Bool
+  | .ctorInfo _ | .inductInfo _ => true
+  | .defnInfo dv => dv.safety != .safe
+  | _ => false
+
+/-- Cross-check per-part decoded binary `exportedAxiomsExt` tables of module `m` against
+`independentAxiomClosures`, enforcing:
+1. zero foreign `declName` entries in `exportedAxiomsExt`,
+2. uniform agreement across `.olean`/`.olean.server`/`.olean.private`/`.ir*` parts,
+3. part-0 completeness (strictly every non-codegen part-0 constant on `module` files; whole-table
+   presence and every non-realized / axiom constant on non-module files; and every constant claimed
+   in a later part),
+4. exact match with `independentAxiomClosures` / one-step local `CollectAxioms` consistency (never
+   allowing forged/fabricated axioms, confining `#[]` back-edge sentinel slack strictly to legal
+   cycle members within `[directNonScc, full]`), and
+5. SCC DFS-root completeness (at least one member of every non-trivial SCC owned by `m` must carry
+   the full external axiom union of the SCC). -/
+public def checkExportedAxiomsIntegrity (env : Environment) (m : Name) (data : ModuleData)
+    (binMeta : BinModuleMeta) (axiomMap : Std.HashMap Name NameSet)
+    (inCycle : Std.HashSet Name) (allClaimed : Std.HashMap Name NameSet := {})
+    (sccMembers : Std.HashMap Name (Array Name) := {}) : Array Violation := Id.run do
+  let mut vs : Array Violation := binMeta.deferredViolations
+  let mut modConstMap : Std.HashMap Name ConstantInfo := {}
+  for ci in data.constants do modConstMap := modConstMap.insert ci.name ci
+  let mut mergedClaims : Std.HashMap Name NameSet := {}
+  let allParts := binMeta.oleanExportedAxioms ++ binMeta.irExportedAxioms
+  for (hasExt, partMap) in allParts do
+    if !hasExt then continue
+    for (dn, axs) in partMap.toList do
+      unless binMeta.allPartConstNames.contains dn || modConstMap.contains dn do
+        vs := vs.push ⟨"forgedExportedAxioms", dn, m,
+          s!"exportedAxiomsExt contains foreign declaration {dn} not owned by {m}"⟩
+        continue
+      let claimed : NameSet := axs.foldl (·.insert ·) {}
+      if let some prev := mergedClaims[dn]? then
+        unless nameSetEq prev claimed do
+          vs := vs.push ⟨"forgedExportedAxioms", dn, m,
+            s!"conflicting exportedAxiomsExt entries for {dn} across module parts"⟩
+      else
+        mergedClaims := mergedClaims.insert dn claimed
+  let effectiveClaimed : Std.HashMap Name NameSet :=
+    mergedClaims.toList.foldl (fun acc (k, v) => if acc.contains k then acc else acc.insert k v) allClaimed
+  let recorded (u : Name) : NameSet :=
+    match effectiveClaimed[u]? with
+    | some s => s
+    | none => axiomMap.getD u {}
+  let getCi (dn : Name) : Option ConstantInfo :=
+    if origin? env dn == some m then env.find? dn else modConstMap[dn]? <|> env.find? dn
+  let expectedFor (dn : Name) : NameSet :=
+    if origin? env dn == some m then
+      axiomMap.getD dn {}
+    else
+      match modConstMap[dn]? with
+      | some ci => Id.run do
+        let mut acc : NameSet := if ci matches .axiomInfo _ then NameSet.empty.insert dn else {}
+        for d in declEdges ci do
+          acc := acc ++ axiomMap.getD d {}
+        return acc
+      | none => axiomMap.getD dn {}
+  let directNonSccAxioms (dn : Name) (ci : ConstantInfo) (sccSet : NameSet) : NameSet := Id.run do
+    let mut acc : NameSet := if ci matches .axiomInfo _ then NameSet.empty.insert dn else {}
+    for u in collectAxiomsEdges ci do
+      unless sccSet.contains u do
+        acc := acc ++ recorded u
+    return acc
+  let stepExpectedFor (dn : Name) (ci : ConstantInfo) : NameSet := Id.run do
+    let mut acc : NameSet := if ci matches .axiomInfo _ then NameSet.empty.insert dn else {}
+    for u in collectAxiomsEdges ci do
+      acc := acc ++ recorded u
+    return acc
+  let claimMatches (dn : Name) (claimed : NameSet) (expSet : NameSet) : Bool :=
+    if !nameSetSubset claimed expSet then false
+    else if nameSetEq claimed expSet then true
+    else
+      match getCi dn with
+      | none => false
+      | some ci =>
+        if inCycle.contains dn then
+          if !isLegalCycleKind ci then false
+          else
+            let sccArr := sccMembers.getD dn #[dn]
+            let sccSet : NameSet :=
+              if sccArr.size >= 2 then sccArr.foldl (·.insert ·) {}
+              else match ci with
+                | .ctorInfo cv =>
+                  match env.find? cv.induct with
+                  | some (.inductInfo iv) => (iv.all ++ iv.ctors).foldl (·.insert ·) (NameSet.empty.insert cv.induct)
+                  | _ => NameSet.empty.insert cv.induct
+                | .inductInfo iv => (iv.all ++ iv.ctors).foldl (·.insert ·) {}
+                | _ => NameSet.empty.insert dn
+            nameSetSubset (directNonSccAxioms dn ci sccSet) claimed
+        else
+          -- Non-cycle declaration: `CollectAxioms.lean` never hits a back-edge sentinel on `dn`
+          -- itself, so `claimed` must match the exact one-step union of its direct dependencies'
+          -- recorded axiom sets (accounting for a direct cycle dependency whose own cached entry
+          -- hit the `#[]` sentinel, while catching any forged/dropped entry immediately).
+          nameSetEq claimed (stepExpectedFor dn ci)
+  -- Part-0 completeness: reject wholesale `exportedAxiomsExt` deletion on any non-empty module,
+  -- reject any missing non-codegen part-0 constant on `module` files, and reject any missing
+  -- later-part / axiom / non-realized constant on non-module files.
+  let (hasPart0Ext, part0Map) := binMeta.oleanExportedAxioms.getD 0 (false, {})
+  if !hasPart0Ext && !binMeta.part0ConstNames.isEmpty then
+    vs := vs.push ⟨"forgedExportedAxioms", m, m,
+      s!"part-0 exportedAxiomsExt table is missing on non-empty module {m}"⟩
+  for dn in binMeta.part0ConstNames do
+    let expSet := expectedFor dn
+    match part0Map[dn]? with
+    | none =>
+      let isAx := (getCi dn) matches some (.axiomInfo _)
+      let mustExist :=
+        mergedClaims.contains dn || isAx ||
+        (if data.isModule then !looksLikeOldCodegenName dn
+         else !isAsyncRealizedNonModuleAux dn)
+      if mustExist && hasPart0Ext then
+        vs := vs.push ⟨"forgedExportedAxioms", dn, m,
+          s!"part-0 exportedAxiomsExt omits exported declaration {dn} (expected axioms: {(expSet.toArray.map Name.toString).qsort (· < ·)})"⟩
+    | some claimedArr =>
+      let claimed : NameSet := claimedArr.foldl (·.insert ·) {}
+      unless claimMatches dn claimed expSet do
+        vs := vs.push ⟨"forgedExportedAxioms", dn, m,
+          s!"part-0 exportedAxiomsExt mismatch for {dn}: claimed={(claimed.toArray.map Name.toString).qsort (· < ·)}, expected={(expSet.toArray.map Name.toString).qsort (· < ·)}"⟩
+  -- Cross-check every remaining claimed declaration in any part.
+  for (dn, claimed) in mergedClaims.toList do
+    let expSet := expectedFor dn
+    unless claimMatches dn claimed expSet do
+      vs := vs.push ⟨"forgedExportedAxioms", dn, m,
+        s!"exportedAxiomsExt mismatch for {dn}: claimed={(claimed.toArray.map Name.toString).qsort (· < ·)}, expected={(expSet.toArray.map Name.toString).qsort (· < ·)}"⟩
+  -- SCC DFS-root completeness: for every non-trivial SCC owned by `m` whose members all appear in
+  -- `mergedClaims`, at least one member (the first visited by `CollectAxioms.collect`) must carry
+  -- the complete union of axioms entering the SCC from outside.
+  let mut checkedSccReps : NameSet := {}
+  for (dn, _) in mergedClaims.toList do
+    if !inCycle.contains dn then continue
+    let some sccArr := sccMembers[dn]? | continue
+    if sccArr.size < 2 then continue
+    let rep := sccArr[0]!
+    if checkedSccReps.contains rep then continue
+    checkedSccReps := checkedSccReps.insert rep
+    let allInMod := sccArr.all (fun w => origin? env w == some m && mergedClaims.contains w)
+    if !allInMod then continue
+    let sccSet : NameSet := sccArr.foldl (·.insert ·) {}
+    let mut sccFull : NameSet := {}
+    for w in sccArr do
+      if let some ci := getCi w then
+        sccFull := sccFull ++ directNonSccAxioms w ci sccSet
+    let hasFullRoot := sccArr.any (fun w => nameSetEq (mergedClaims.getD w {}) sccFull)
+    unless hasFullRoot do
+      vs := vs.push ⟨"forgedExportedAxioms", rep, m,
+        s!"non-trivial SCC rooted at {rep} has no exportedAxiomsExt member carrying full SCC axioms {(sccFull.toArray.map Name.toString).qsort (· < ·)}"⟩
+  return vs
+
+/-- Demand-driven `primitiveTargets` filter for second-kernel checkers (`leanprover/lean4#16831`):
+keeps ONLY primitive targets actually present in the theorem's reachable kernel dependency closure
+(preventing unreachable `Nat.xor` from injecting spurious `propext`), preserving order and
+deduplicating. -/
+public def filterPrimitiveTargets (primitiveTargets : Array Name) (reachableConsts : NameSet) :
+    Array Name := Id.run do
+  let mut seen : NameSet := {}
+  let mut out : Array Name := #[]
+  for t in primitiveTargets do
+    if reachableConsts.contains t && !seen.contains t then
+      seen := seen.insert t
+      out := out.push t
+  return out
+
+/-- Axiom regime classification for `Anneal.NatBitwise` theorems (`leanprover/lean4#16831`). -/
+public inductive NatBitwiseAxiomRegime where
+  | axiomFree
+  | propextOnly
+  | propextAndQuotSound
+  | unexpected
+  deriving BEq, Repr
+
+/-- Classify a declaration's axiom set into `[]`, `[propext]`, `[propext, Quot.sound]`, or
+`unexpected`. -/
+public def classifyNatBitwiseAxioms (axioms : Array Name) : NatBitwiseAxiomRegime :=
+  let s : NameSet := axioms.foldl (·.insert ·) {}
+  if s.isEmpty then .axiomFree
+  else if s.size == 1 && s.contains ``propext then .propextOnly
+  else if s.size == 2 && s.contains ``propext && s.contains ``Quot.sound then .propextAndQuotSound
+  else .unexpected
+
+/-- Pure `leanprover/lean4#16831` `Nat.xor` `[propext]` second-kernel parity check: rejects any
+external/second-kernel axiom mismatch (emitting `nanodaNatXorPropextMismatch` whenever `propext`
+is injected via an unreachable `Nat.xor` primitive target or disagrees across kernels). -/
+public def checkNatXorPropextParity (declName : Name) (kernelAxioms externalAxioms : Array Name)
+    (reachableConsts : NameSet) (primitiveTargets : Array Name := #[]) :
+    Except Violation NatBitwiseAxiomRegime := do
+  let kSet : NameSet := kernelAxioms.foldl (·.insert ·) {}
+  let eSet : NameSet := externalAxioms.foldl (·.insert ·) {}
+  if eSet.contains ``propext && !kSet.contains ``propext &&
+      (!reachableConsts.contains ``Nat.xor ||
+       (primitiveTargets.contains ``Nat.xor && !reachableConsts.contains ``Nat.xor)) then
+    throw { tag := "nanodaNatXorPropextMismatch", decl := declName, module := .anonymous,
+            detail := s!"second kernel injected propext via unreachable Nat.xor primitive target for {declName}" }
+  unless nameSetEq kSet eSet do
+    let propextDiff := eSet.contains ``propext != kSet.contains ``propext
+    let tag := if propextDiff then "nanodaNatXorPropextMismatch" else "forgedExportedAxioms"
+    throw { tag, decl := declName, module := .anonymous,
+            detail := s!"second-kernel axiom parity mismatch for {declName}: kernel={(kSet.toArray.map Name.toString).qsort (· < ·)}, external={(eSet.toArray.map Name.toString).qsort (· < ·)}" }
+  return classifyNatBitwiseAxioms kernelAxioms
+
 /-- Provenance, inventory, policy and replay checks over one loaded environment. -/
 def auditCore (req : Request) (env : Environment) (libDir : System.FilePath)
     (artMap : Std.HashMap Name (Array System.FilePath × Array System.FilePath))
-    (modIdx : Std.HashMap Name Nat) (preloaded : Nat) (toolchainNames : Std.HashSet Name) :
+    (modIdx : Std.HashMap Name Nat) (preloaded : Nat) (toolchainNames : Std.HashSet Name)
+    (binMetaMap : Std.HashMap Name BinModuleMeta := {}) :
     AuditM (Loaded × Nat × Nat × Bool × Nat) := do
   -- Provenance of every loaded module, including `Lean.findOLean` root containment for toolchain modules.
   let mut toolchainProv : Std.HashSet Name := {}
@@ -3945,7 +6292,7 @@ def auditCore (req : Request) (env : Environment) (libDir : System.FilePath)
         | .error _ => false
       unless same do
         report "graphMismatch" m m "compiled imports differ from the admitted import DAG"
-  let (_toolchainCSimp, toolchainImplByTargets) ← scanModuleEntries L toolchainNames
+  let (_toolchainCSimp, toolchainImplByTargets) ← scanModuleEntries L toolchainNames binMetaMap
   -- Inventory consistency, companions, overrides, tags, ShareCommon ban, _private audit, axiom sweep, and IR.
   let mut genuine : NameSet := {}
   let mut strictRoots : Array Name := #[]
@@ -3954,6 +6301,9 @@ def auditCore (req : Request) (env : Environment) (libDir : System.FilePath)
   let mut replayLocals : Std.HashMap Name ConstantInfo := {}
   let mut allNames : NameSet := {}
   let mut extraEdges : Array (Name × NameSet) := #[]
+  let mut seenExtraOwners : Std.HashMap Name Name := {}
+  let mut tarjanRoots : Array Name := #[]
+  let mut tarjanRootSet : NameSet := {}
   let mut audited := 0
   let budget := 400
   for m in nonToolchain do
@@ -3962,10 +6312,52 @@ def auditCore (req : Request) (env : Environment) (libDir : System.FilePath)
     for imp in data.imports do
       if imp.module == `Init.ShareCommon || (`Init.ShareCommon).isPrefixOf imp.module then
         report "shareCommonForbidden" imp.module m "direct import of Init.ShareCommon is forbidden"
-    unless data.constNames == data.constants.map ConstantInfo.name do
+    -- V-Q1: strict `constNames`/`constants` 1-to-1 alignment and intra-module uniqueness.
+    if data.constNames.size != data.constants.size then
+      report "constNameAliasMismatch" m m s!"constNames.size ({data.constNames.size}) != constants.size ({data.constants.size})"
       report "inventoryMismatch" m m "constNames differ from stored constants"
+    else
+      let mut modSeenNames : NameSet := {}
+      for h : ciIdx in [0 : data.constNames.size] do
+        let cn := data.constNames[ciIdx]
+        let ciName := data.constants[ciIdx]!.name
+        unless cn == ciName do
+          report "constNameAliasMismatch" ciName m s!"constNames[{ciIdx}]={cn} aliases constants[{ciIdx}].name={ciName}"
+          report "inventoryMismatch" m m "constNames differ from stored constants"
+        if modSeenNames.contains cn then
+          report "constNameAliasMismatch" cn m s!"intra-module duplicate constant {cn}"
+          report "inventoryMismatch" cn m s!"intra-module duplicate constant {cn}"
+        modSeenNames := modSeenNames.insert cn
     for ci in data.constants do
       let n := ci.name
+      unless tarjanRootSet.contains n do
+        tarjanRootSet := tarjanRootSet.insert n
+        tarjanRoots := tarjanRoots.push n
+      -- V-Q1: reject ANY `.quotInfo` declaration outside pinned `Init.Prelude` BEFORE `replayLocals`.
+      if let .quotInfo _ := ci then
+        report "forgedQuotInfo" n m "non-toolchain .quotInfo declaration is forbidden"
+      -- V-S5: unannotated `main` acts as an implicit exported symbol.
+      if n == `main then
+        report "forbiddenExportAttr" `main m "unannotated `main` declaration acts as an implicit exported symbol"
+      -- V-M2 (in-memory defense-in-depth): levelParams uniqueness & Level.param scoping.
+      if let .error v := validateDeclLevelParams ci m then
+        report v.tag v.decl v.module v.detail
+      -- V-F4 (`lean4#16767`): ban `_kernel_fresh` in decl name, levelParams, and all Exprs.
+      if hasKernelFreshComponent n then
+        report "kernelFreshCollision" n m "declaration name carries forbidden _kernel_fresh component"
+      for lp in ci.levelParams do
+        if hasKernelFreshComponent lp then
+          report "kernelFreshCollision" n m s!"level parameter {lp} carries forbidden _kernel_fresh component"
+      let checkFreshExpr (e : Expr) : AuditM Unit := do
+        match scanExprKernelFresh e with
+        | .ok none => pure ()
+        | .ok (some off) =>
+          report "kernelFreshCollision" n m s!"expression carries forbidden _kernel_fresh name {off}"
+        | .error v => report v.tag n m v.detail
+      checkFreshExpr ci.type
+      if let some v := ci.value? (allowOpaque := true) then checkFreshExpr v
+      if let .recInfo rv := ci then
+        for r in rv.rules do checkFreshExpr r.rhs
       if isShareCommonName env n || (declEdges ci).any (isShareCommonName env) then
         report "shareCommonForbidden" n m "declaration references Init.ShareCommon"
       if ci matches .axiomInfo _ then
@@ -3980,6 +6372,10 @@ def auditCore (req : Request) (env : Environment) (libDir : System.FilePath)
         -- A lazily realized reserved declaration (`.eq_1`, `.congr_simp`, ...) may be stored by
         -- several audited modules; it is audited once, in the module the environment attributes
         -- it to, and every other copy must be identical to the stored declaration.
+        for d in declEdges ci do
+          unless tarjanRootSet.contains d do
+            tarjanRootSet := tarjanRootSet.insert d
+            tarjanRoots := tarjanRoots.push d
         unless req.modules.contains om && nonToolchain.contains om && isReservedName env n do
           report "inventoryMismatch" n m s!"declaration attributed to {om}"
         match env.checked.get.find? n with
@@ -4043,6 +6439,8 @@ def auditCore (req : Request) (env : Environment) (libDir : System.FilePath)
             report "partialOrUnsafeRecDependency" n m "partial def (opaque with _unsafe_rec)"
       for k in overrideKinds env L.toolchainProv n do
         report "compilerOverrideAttribute" n m k
+        if k == "export" then
+          report "forbiddenExportAttr" n m "@[export] attribute forbidden on non-toolchain declaration"
       checkIntrinsicTags L n m budget
       if req.checkOpaqueTheoremReadiness then
         let rhsFlag := match ci with | .recInfo rv => rv.rules.any (exprUsesOpaqueTheorem env ·.rhs) | _ => false
@@ -4055,16 +6453,34 @@ def auditCore (req : Request) (env : Environment) (libDir : System.FilePath)
       else
         strictRoots := strictRoots.push n
       unless isCompanion do replayLocals := replayLocals.insert n ci
-    for n in data.extraConstNames do
-      checkPrivateName L toolchainNames m n none (isIRHelper := true)
-      if isShareCommonName env n then report "shareCommonForbidden" n m "IR helper references Init.ShareCommon"
-      if toolchainNames.contains n || compilerReservedNames.contains n then
-        report "compilerOverrideAttribute" n m
-          "toolchain_name: IR helper reuses a name the pinned toolchain declares"
-    checkModuleIR L i m data toolchainImplByTargets
+    seenExtraOwners ← checkModuleIR L i m data toolchainImplByTargets toolchainNames binMetaMap[m]? seenExtraOwners
+  -- V-N6: independent Tarjan-SCC axiom closure cross-check against raw binary `exportedAxiomsExt`.
+  match independentAxiomClosuresDetailed env tarjanRoots with
+  | .error v => report v.tag v.decl v.module v.detail
+  | .ok (axiomMap, inCycle, sccMembers) =>
+    let mut allClaimed : Std.HashMap Name NameSet := {}
+    for m in nonToolchain do
+      if let some bm := binMetaMap[m]? then
+        for (hasExt, partMap) in bm.oleanExportedAxioms ++ bm.irExportedAxioms do
+          if !hasExt then continue
+          for (dn, axs) in partMap.toList do
+            if origin? env dn == some m && !allClaimed.contains dn then
+              allClaimed := allClaimed.insert dn (axs.foldl (·.insert ·) {})
+    for m in nonToolchain do
+      let some i := modIdx[m]? | continue
+      if let some bm := binMetaMap[m]? then
+        for v in checkExportedAxiomsIntegrity env m env.header.moduleData[i]! bm axiomMap inCycle
+            allClaimed sccMembers do
+          report v.tag v.decl v.module v.detail
   -- Stage-2 (`env.constants.map₂`) + full kernel constant sweep (Vector 1, 2, 4).
   for (n, ci) in env.constants.map₂.toList do
     let om := (origin? env n).getD env.header.mainModule
+    if let .quotInfo _ := ci then
+      report "forgedQuotInfo" n om "stage-2 .quotInfo declaration is forbidden"
+    if n == `main then
+      report "forbiddenExportAttr" `main om "stage-2 unannotated `main` is forbidden"
+    if hasKernelFreshComponent n then
+      report "kernelFreshCollision" n om "stage-2 constant carries forbidden _kernel_fresh component"
     checkPrivateName L toolchainNames om n (some ci)
     if isShareCommonName env n || (declEdges ci).any (isShareCommonName env) then
       report "shareCommonForbidden" n om "stage-2 constant references Init.ShareCommon"
@@ -4211,7 +6627,7 @@ def audit (req : Request) : IO Json := do
   unless realLib == libDir && pathWithinRoot realSys realLib do
     fail s!"[moduleProvenanceSpoofed] toolchain libDir is not canonical within sysroot: {libDir}"
   let sysMods ← listToolchainModules libDir req.toolchainRoots
-  let (preloaded, preSt) ← (preloadArtifactChecks req sysMods).run {}
+  let ((preloaded, binMetaMap), preSt) ← (preloadArtifactChecks req sysMods).run {}
   if !preSt.violations.isEmpty then failWithViolations req preSt.violations
   let toolchainNames ← toolchainNameInventory req sysMods
   let env ← loadEnvironment req req.roots
@@ -4221,7 +6637,7 @@ def audit (req : Request) : IO Json := do
   let mut modIdx : Std.HashMap Name Nat := {}
   for h : i in [0:env.header.modules.size] do
     modIdx := modIdx.insert env.header.modules[i].module i
-  let (result, st) ← (auditCore req env libDir artMap modIdx preloaded toolchainNames).run
+  let (result, st) ← (auditCore req env libDir artMap modIdx preloaded toolchainNames binMetaMap).run
     { oleanFilesValidated := preSt.oleanFilesValidated }
   let (L, partsChecked, audited, replayed, replayedCount) := result
   let endUs ← IO.monoNanosNow

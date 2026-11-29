@@ -74,6 +74,27 @@ OLEAN_COUNT_KEYS = ("loadedModules", "artifactPartsChecked", "oleanFilesValidate
                     "codegenCompanions", "irDeclarationsChecked", "intrinsicTagsChecked",
                     "kernelTagConfirmations", "constructiveModulesChecked", "specStrengthChecksPassed",
                     "localTestAxioms", "replayedDeclarations", "importMicros", "elapsedMicros")
+# Hardened diagnostic tags emitted by `OleanEnvAuditor` and second-kernel parity checks (V-Q1..V-N6).
+# Every tag in this set must fail closed with exit code 1 (policy violation).
+OLEAN_HARDENING_TAGS = frozenset({
+    "forgedQuotInfo",
+    "constNameAliasMismatch",
+    "forgedExprMData",
+    "forgedLevelMData",
+    "forgedNameHash",
+    "malformedOleanRegion",
+    "invalidUtf8Literal",
+    "kernelFreshCollision",
+    "undeclaredFVar",
+    "malformedLocalContext",
+    "malformedKernelQuery",
+    "forbiddenExportAttr",
+    "forgedIrDecl",
+    "shadowedConstant",
+    "forgedExportedAxioms",
+    "nanodaNatXorPropextMismatch",
+})
+_DIAGNOSTIC_TAG_RE = re.compile(r"\[([A-Za-z][A-Za-z0-9_]*)\]")
 SPEC_CHECK_ALLOWED_KEYS = frozenset({
     "kind", "claim", "defId", "cert", "requiredCategories",
     "requireDeterministic", "requireInputSensitive"})
@@ -737,30 +758,107 @@ def _validate_olean_parts(module: str, olean_parts: list[str], phase: str, ir_pa
     _validate_layer_chain(module, ir_parts, phase, _validate_layer_chain(module, olean_parts, phase))
 
 
+def _validate_utf8_bytes(mv: memoryview, start: int, stop: int) -> int:
+    """Strict RFC 3629 UTF-8 byte validator over `mv[start:stop]`.
+
+    Rejects embedded NUL (`0x00`), overlong encodings, UTF-16 surrogates (`U+D800..U+DFFF`),
+    codepoints `> U+10FFFF`, truncated continuations, and stray continuations.
+    Returns the exact Unicode scalar value count (`m_length`).
+    """
+    if start < 0 or start > stop or stop > len(mv):
+        raise ValueError(f"UTF-8 slice [{start}, {stop}) out of bounds")
+    i = start
+    scalars = 0
+    while i < stop:
+        b0 = mv[i]
+        if b0 == 0:
+            raise ValueError(f"embedded NUL byte at offset {i}")
+        if b0 <= 0x7F:
+            i += 1
+        elif 0xC2 <= b0 <= 0xDF:
+            if i + 1 >= stop:
+                raise ValueError(f"truncated 2-byte UTF-8 sequence at offset {i}")
+            b1 = mv[i + 1]
+            if not (0x80 <= b1 <= 0xBF):
+                raise ValueError(f"invalid 2-byte UTF-8 continuation at offset {i + 1}")
+            i += 2
+        elif 0xE0 <= b0 <= 0xEF:
+            if i + 2 >= stop:
+                raise ValueError(f"truncated 3-byte UTF-8 sequence at offset {i}")
+            b1, b2 = mv[i + 1], mv[i + 2]
+            if b0 == 0xE0:
+                b1_ok = 0xA0 <= b1 <= 0xBF
+            elif b0 == 0xED:
+                b1_ok = 0x80 <= b1 <= 0x9F
+            else:
+                b1_ok = 0x80 <= b1 <= 0xBF
+            if not (b1_ok and 0x80 <= b2 <= 0xBF):
+                raise ValueError(f"invalid/overlong/surrogate 3-byte UTF-8 at offset {i}")
+            i += 3
+        elif 0xF0 <= b0 <= 0xF4:
+            if i + 3 >= stop:
+                raise ValueError(f"truncated 4-byte UTF-8 sequence at offset {i}")
+            b1, b2, b3 = mv[i + 1], mv[i + 2], mv[i + 3]
+            if b0 == 0xF0:
+                b1_ok = 0x90 <= b1 <= 0xBF
+            elif b0 == 0xF4:
+                b1_ok = 0x80 <= b1 <= 0x8F
+            else:
+                b1_ok = 0x80 <= b1 <= 0xBF
+            if not (b1_ok and 0x80 <= b2 <= 0xBF and 0x80 <= b3 <= 0xBF):
+                raise ValueError(f"invalid/overlong/out-of-range 4-byte UTF-8 at offset {i}")
+            i += 4
+        else:
+            raise ValueError(f"invalid UTF-8 lead or stray continuation byte {b0:#x} at offset {i}")
+        scalars += 1
+    return scalars
+
+
 def _walk_region(data: bytes, base: int, root: int, parents) -> set:
-    """Validate every own-region object reachable from `root` (m_rc 0, known kind, bounds, MPZ/String/ScalarArray)."""
+    """Validate every own-region object reachable from `root` (m_rc 0, known kind, bounds,
+    strict RFC 3629 UTF-8 + `m_length` on tag-249 String, canonical MPZ, ScalarArray)."""
     size, seen, stack, mv = len(data), {root}, [root], memoryview(data)
     u64 = lambda p: int.from_bytes(mv[p:p + 8], "little")
     while stack:
         o = stack.pop() - base
         cs, oth, tag = data[o + 4] | (data[o + 5] << 8), data[o + 6], data[o + 7]
         msz, cap = (u64(o + 8), u64(o + 16)) if o + 24 <= size else (1, 0)
+        if tag == 249:
+            if (mv[o:o + 4] != b"\x00\x00\x00\x00" or not (1 <= msz <= cap)
+                    or o + 32 + cap > size or data[o + 32 + msz - 1] != 0):
+                raise ValueError(f"invalid object (tag 249) at offset {o} [invalidUtf8Literal]")
+            mlen = u64(o + 24)
+            try:
+                scalars = _validate_utf8_bytes(mv, o + 32, o + 32 + msz - 1)
+            except ValueError as err:
+                raise ValueError(f"invalid object (tag 249) at offset {o} [invalidUtf8Literal]: {err}") from err
+            if scalars != mlen:
+                raise ValueError(
+                    f"invalid object (tag 249) at offset {o} [invalidUtf8Literal]: "
+                    f"m_length {mlen} != UTF-8 scalar count {scalars}"
+                )
+            continue
         if tag <= 243 and (cs == 0 or cs >= 8 + 8 * oth):
             end, n, at = o + max(cs, 8 + 8 * oth), oth, o + 8
         elif tag == 246 and msz <= cap:
             end, n, at = o + 24 + 8 * cap, msz, o + 24
         elif tag == 248 and oth > 0 and msz <= cap:
             end, n, at = o + 24 + oth * cap, 0, o + 24
-        elif tag == 249 and 1 <= msz <= cap and o + 32 + cap <= size and data[o + 32 + msz - 1] == 0 and u64(o + 24) < msz:
-            end, n, at = o + 32 + cap, 0, o + 24
         elif tag == 250 and o + 24 <= size and (cs == 0 or cs >= 24):
-            alloc, msz_i, dptr = int.from_bytes(mv[o + 8:o + 12], "little", signed=True), int.from_bytes(mv[o + 12:o + 16], "little", signed=True), u64(o + 16)
-            ok = alloc >= 0 and abs(msz_i) <= alloc and (alloc == 0 or ((dptr & 7) == 0 and base + 96 <= dptr and dptr + 8 * alloc <= base + size))
+            alloc = int.from_bytes(mv[o + 8:o + 12], "little", signed=True)
+            msz_i = int.from_bytes(mv[o + 12:o + 16], "little", signed=True)
+            dptr = u64(o + 16)
+            abs_msz = abs(msz_i)
+            ok = (
+                alloc >= 0 and abs_msz > 0 and abs_msz <= alloc
+                and (dptr & 7) == 0 and base + 96 <= dptr and dptr + 8 * alloc <= base + size
+                and u64(dptr - base + 8 * (abs_msz - 1)) != 0
+            )
             end, n, at = (o + max(cs, 24) if ok else size + 1), 0, o
         else:
             end, n, at = size + 1, 0, o
         if mv[o:o + 4] != b"\x00\x00\x00\x00" or end > size:
-            raise ValueError(f"invalid object (tag {tag}) at offset {o}")
+            raise ValueError(f"invalid object (tag {tag}) at offset {o} [malformedOleanRegion]")
         for p in range(at, at + 8 * n, 8):
             c = u64(p)
             if c & 7 == 0 and base + 96 <= c < base + o:  # Compaction is post-order: own fields point strictly down.
@@ -802,6 +900,8 @@ def _validate_layer_chain(module: str, chain, phase: str, disjoint=()) -> list[t
             # Pinned roots are `ModuleData`-shaped: tag 0, 5 object fields, 56 bytes.
             if (root_ptr & 7) != 0 or off + 56 > size or data[off:off + 8] != b"\x00\x00\x00\x00\x38\x00\x05\x00":
                 raise Failure(1, phase, f"[oleanBinaryInvalid] {module}: invalid root object header in {p}")
+            if data[off + 48] > 1:
+                raise Failure(1, phase, f"[oleanBinaryInvalid] [malformedOleanRegion] {module}: invalid isModule Bool scalar in {p}")
             kids = tuple(int.from_bytes(data[off + 8 + 8 * k:off + 16 + 8 * k], "little") for k in range(5))
             for k, child in enumerate(kids):  # Own-region `Array` fields (bounds: `_walk_region`) or a parent's same slot.
                 own = (child & 7) == 0 and base_addr + 96 <= child <= base_addr + size - 8
@@ -815,6 +915,111 @@ def _validate_layer_chain(module: str, chain, phase: str, disjoint=()) -> list[t
             raise Failure(1, phase, f"[oleanBinaryInvalid] {module}: invalid out-of-region rootPtr in {p}")
         parents.append((base_addr, size, root_ptr, kids, seen))
     return parents
+
+
+# ---------------------------------------------------------------------------
+# Diagnostic-tag recognition & lean4#16831 Nat.xor [propext] parity (V-N6)
+# ---------------------------------------------------------------------------
+
+NAT_XOR_CONST = "Nat.xor"
+NAT_BITWISE_CONST = "Nat.bitwise"
+
+
+def extract_diagnostic_tags(message: str) -> tuple[str, ...]:
+    """Return the unique diagnostic tags `[tag]` occurring in an auditor message (order-preserving)."""
+    seen: set[str] = set()
+    out: list[str] = []
+    for match in _DIAGNOSTIC_TAG_RE.finditer(message):
+        tag = match.group(1)
+        if tag not in seen:
+            seen.add(tag)
+            out.append(tag)
+    return tuple(out)
+
+
+def has_hardening_policy_tag(message: str) -> bool:
+    """Whether `message` carries any recognized V-Q1..V-N6 hardening diagnostic tag."""
+    return any(tag in OLEAN_HARDENING_TAGS for tag in extract_diagnostic_tags(message))
+
+
+def filter_primitive_targets(primitive_targets, reachable_consts) -> list[str]:
+    """Demand-driven `primitiveTargets` filter (`lean4#16831`).
+
+    Keeps ONLY primitive targets actually present in `reachable_consts` (preserving order and
+    deduplicating), so unreachable `Nat.xor` is never exported into a 0-axiom theorem's
+    second-kernel check and cannot spuriously inject `propext`.
+    """
+    reachable = frozenset(reachable_consts)
+    seen: set[str] = set()
+    filtered: list[str] = []
+    for target in primitive_targets:
+        if not isinstance(target, str) or not target:
+            raise Failure(1, "nanoda-parity", f"[nanodaNatXorPropextMismatch] invalid primitive target: {target!r}")
+        if target in reachable and target not in seen:
+            seen.add(target)
+            filtered.append(target)
+    return filtered
+
+
+def classify_nat_bitwise_axioms(axioms) -> str:
+    """Classify an `Anneal.NatBitwise` declaration's axiom set into exact regimes:
+    `[]` -> `"axiom_free"`, `["propext"]` -> `"propext_only"`,
+    `["propext", "Quot.sound"]` -> `"propext_and_quot_sound"`, else `"unexpected"`."""
+    ax_set = frozenset(axioms)
+    if not ax_set:
+        return "axiom_free"
+    if ax_set == frozenset({"propext"}):
+        return "propext_only"
+    if ax_set == frozenset({"propext", "Quot.sound"}):
+        return "propext_and_quot_sound"
+    return "unexpected"
+
+
+def check_nat_xor_propext_parity(
+    decl_name: str,
+    kernel_axioms,
+    external_axioms,
+    reachable_consts,
+    *,
+    primitive_targets=None,
+    phase: str = "nanoda-parity",
+) -> dict:
+    """Fail-closed `lean4#16831` `Nat.xor` / `[propext]` second-kernel parity check.
+
+    Emits `Failure(1, phase, "[nanodaNatXorPropextMismatch] ...")` whenever an external /
+    second-kernel check injects `propext` purely via an unreachable `Nat.xor` primitive target
+    (or disagrees with the Lean kernel on `propext`), and fails closed on any axiom mismatch.
+    """
+    if not isinstance(decl_name, str) or not decl_name:
+        raise Failure(1, phase, "[nanodaNatXorPropextMismatch] empty declaration name")
+    k_set = frozenset(kernel_axioms)
+    e_set = frozenset(external_axioms)
+    reachable = frozenset(reachable_consts)
+    raw_targets = () if primitive_targets is None else tuple(primitive_targets)
+    filtered_targets = filter_primitive_targets(raw_targets, reachable)
+    if "propext" in (e_set - k_set) and NAT_XOR_CONST not in reachable:
+        raise Failure(
+            1,
+            phase,
+            f"[nanodaNatXorPropextMismatch] {decl_name}: second kernel injected propext via "
+            f"unreachable {NAT_XOR_CONST} primitive target "
+            f"(expected={sorted(k_set)}, actual={sorted(e_set)})",
+        )
+    if k_set != e_set:
+        tag = "nanodaNatXorPropextMismatch" if "propext" in (k_set ^ e_set) else "forgedExportedAxioms"
+        raise Failure(
+            1,
+            phase,
+            f"[{tag}] {decl_name}: second-kernel axiom parity mismatch "
+            f"(expected={sorted(k_set)}, actual={sorted(e_set)})",
+        )
+    return {
+        "declaration": decl_name,
+        "axioms": sorted(k_set),
+        "regime": classify_nat_bitwise_axioms(k_set),
+        "filteredPrimitiveTargets": filtered_targets,
+        "parityOk": True,
+    }
 
 
 class Checker:
@@ -1338,15 +1543,19 @@ class Checker:
                 self.process(mode, ["-j1", "-M2048", "--run", str(program), str(request_path), str(result_path)])
         except Failure as failure:
             self.budget()
-            if self.last_status and self.last_status["returncode"] == 1 and not self.last_status["timeout"] and result_path.is_file():
+            if self.last_status and self.last_status["returncode"] in (1, 2) and not self.last_status["timeout"] and result_path.is_file():
                 try:
                     response = json.loads(result_path.read_text())
                 except (ValueError, OSError):
                     raise failure
                 if (isinstance(response, dict) and set(response) == {"ok", "category", "message"}
-                        and response["ok"] is False and response["category"] == "policy"
-                        and isinstance(response["message"], str) and response["message"]):
+                        and response["ok"] is False
+                        and isinstance(response["message"], str) and response["message"]
+                        and ((self.last_status["returncode"] == 1 and response["category"] == "policy")
+                             or has_hardening_policy_tag(response["message"]))):
                     raise Failure(1, mode, response["message"]) from failure
+            if has_hardening_policy_tag(str(failure)):
+                raise Failure(1, mode, str(failure)) from failure
             raise
         try:
             response = json.loads(result_path.read_text())
