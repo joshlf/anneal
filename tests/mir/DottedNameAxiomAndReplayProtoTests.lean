@@ -406,6 +406,16 @@ def isAllowedOptionStructured (opt : Name) : Bool :=
      nameMatchesStructuredAxiom opt ["maxRecDepth"] ||
      ((hasRootComponent "pp" opt || hasRootComponent "linter" opt) && componentCount opt ≥ 2))
 
+/-- Theory modules may additionally set the two elaboration options the
+repository uses (`Elab.async`, `autoImplicit`). Options that switch off kernel
+checking or change compilation (`debug.skipKernelTC`, `bootstrap.*`,
+`compiler.*`, `allowUnsafeReducibility`, …) stay forbidden. -/
+def theoryExtraOptions : List Name := [`Elab.async, `autoImplicit]
+
+def isAllowedTheoryOption (opt : Name) : Bool :=
+  nameComponentsWellFormed .option opt &&
+    (isAllowedOptionStructured opt || theoryExtraOptions.contains opt)
+
 /-- Structured replacement of `TrustedBoundary.isNativeDecideAxiom`: the two
 built-in axioms (ignoring leading `_root_` / `_private` layers), or any name
 with an interior `_native` component (never a substring inside one component,
@@ -1052,7 +1062,11 @@ def forbiddenTermKinds : List Name := [
   `Lean.Parser.Tactic.tacticSorry, `Lean.Parser.Tactic.tacticAdmit,
   `Lean.Parser.Term.unsafe, `Lean.Parser.Tactic.runTac, `Lean.Parser.Tactic.nativeDecide,
   `Lean.Parser.Command.unsafe, `Lean.Parser.Command.partial, `Lean.Parser.Command.meta,
-  `Lean.Parser.Attr.extern, `Lean.Parser.Attr.export]
+  `Lean.Parser.Attr.extern, `Lean.Parser.Attr.export,
+  -- Commands that run arbitrary code while the file is elaborated.
+  `Lean.Parser.Command.eval, `Lean.Parser.Command.evalBang, `Lean.runCmd, `Lean.runElab,
+  `Lean.runMeta, `Lean.Parser.Command.initialize, `Lean.Parser.Command.elab,
+  `Lean.Parser.Command.elab_rules, `Lean.Parser.Command.exit]
 
 /-- Simple attribute names that override compiled execution or invoke FFI /
 initialization hooks outside kernel checking. -/
@@ -1178,6 +1192,24 @@ def checkIdentRef (pol : V4Policy) (scope : V4Scope) (slot : IdentSlot) (id : Na
       let full := ns ++ u
       if forbiddenNamespaceComponents allowLean full (nameToStructuredComponents ns ++ user) then
         v4Fail "forbiddenNamespaceRef" s!"reference into a forbidden namespace: {full}"
+
+/-- The name declared by a `let rec` / `where` declaration (`letRecDecl` →
+`letDecl` → `letIdDecl` → identifier), found by a fuel-bounded descent along
+first children. -/
+def letRecDeclIdent? : Nat → Syntax → Option Name
+  | 0, _ => none
+  | fuel + 1, stx =>
+    match stx with
+    | .ident _ _ v _ => some v
+    | .node _ k args =>
+      if k == `Lean.Parser.Term.letRecDecl then
+        args.toList.findSome? fun c =>
+          if c.getKind == `Lean.Parser.Term.letDecl then letRecDeclIdent? fuel c else none
+      else if k == `Lean.Parser.Term.letDecl || k == `Lean.Parser.Term.letIdDecl ||
+          k == `Lean.Parser.Term.letId || k == nullKind then
+        args.toList.findSome? (letRecDeclIdent? fuel)
+      else none
+    | _ => none
 
 /-- A declared name: structurally valid, not a panicking `!` helper, and not
 squatting a root. -/
@@ -1460,6 +1492,13 @@ def inspectSyntaxV4 (pol : V4Policy) : Nat → V4Scope → IdentSlot → Syntax 
           if args[0]!.getKind == `Lean.Parser.Command.open then scopeAfterOpen scope args[0]!
           else scope
         inspectSyntaxV4 pol fuel inner .reference args[2]!
+      else if k == `Lean.Parser.Term.letRecDecl then
+        -- `let rec` / `where` auxiliaries are declarations too: a
+        -- `_root_`-qualified name escapes the enclosing declaration.
+        if let some id := letRecDeclIdent? 8 stx then
+          checkDeclaredIdent pol scope id
+        for child in args do
+          inspectSyntaxV4 pol fuel scope .reference child
       else if k == `Lean.Parser.Command.declId then
         if stx[0].isIdent then checkDeclaredIdent pol scope stx[0].getId
         else v4Fail "malformedIdentifier" "declaration without an identifier"
@@ -1497,7 +1536,7 @@ def inspectSyntaxV4 (pol : V4Policy) : Nat → V4Scope → IdentSlot → Syntax 
       else if setOptionKinds.contains k then
         let opt := stx[1].getId
         let optOk :=
-          if pol.role == .theory then nameComponentsWellFormed .option opt
+          if pol.role == .theory then isAllowedTheoryOption opt
           else isAllowedOptionStructured opt
         unless optOk do v4Fail "forbiddenOption" s!"unsupported set_option {opt}"
         for child in args.toList.drop 2 do
@@ -3495,7 +3534,30 @@ def v4SourceCases : List (String × Name × String) := [
   ("b1-partial-command", `Workspace.M, "partial " ++ "def bad : Nat := bad"),
   ("b1-extern-attr", `Workspace.M, "@[extern \"lean_ptr_addr\"] opaque p : Nat → Nat"),
   ("b1-implemented-by-attr", `Workspace.M, "@[implemented_by g] def f : Nat := 0"),
-  ("b1-struct-ctor-root", `Workspace.M, "structure S where\n  _root_.Proof.mk ::\n  x : Nat")]
+  ("b1-struct-ctor-root", `Workspace.M, "structure S where\n  _root_.Proof.mk ::\n  x : Nat"),
+  -- A1: theory-role options, compile-time code execution, `let rec` / `where`.
+  ("a1-theory-option-bootstrap", `Anneal.M,
+    "set_option bootstrap.genMatcherCode false in\ndef a : Nat := 0"),
+  ("a1-theory-option-unsafe-reducibility", `Anneal.M,
+    "set_option allowUnsafeReducibility true in\ndef a : Nat := 0"),
+  ("a1-theory-option-skip-kernel", `Anneal.M,
+    "set_option debug.skipKernelTC true in\ntheorem t : True := trivial"),
+  ("a1-theory-option-compiler", `Anneal.M,
+    "set_option compiler.extract_closed false in\ndef a : Nat := 0"),
+  ("a1-theory-option-elab-async-control", `Anneal.M,
+    "set_option Elab.async false in\ndef a : Nat := 0"),
+  ("a1-theory-option-auto-implicit-control", `Anneal.M,
+    "set_option autoImplicit false in\ndef a : Nat := 0"),
+  ("a1-cmd-eval", `Anneal.M, "#eval (1 : Nat)"),
+  ("a1-cmd-run-cmd", `Anneal.M, "run_cmd pure ()"),
+  ("a1-cmd-initialize", `Anneal.M, "initialize pure ()"),
+  ("a1-cmd-elab", `Anneal.M, "elab \"foo\" : term => pure default"),
+  ("a1-let-rec-root-squat", `Workspace.M,
+    "def f : Nat :=\n  let rec _root_.Proof.g : Nat := 0\n  g"),
+  ("a1-where-root-squat", `Workspace.M,
+    "def f : Nat := g\nwhere _root_.Proof.g (n : Nat) : Nat := n"),
+  ("a1-let-rec-control", `Workspace.M,
+    "def f : Nat :=\n  let rec g : Nat := 0\n  g")]
 
 /--
 info: a-export-lean: ok=false parsed=true commands=3 tags=[forbiddenExport]
@@ -3620,6 +3682,23 @@ b1-extern-attr: ok=false parsed=true commands=1 tags=[forbiddenTermKind]
 b1-implemented-by-attr: ok=false parsed=true commands=1 tags=[forbiddenTermKind]
 b1-struct-ctor-root: ok=false parsed=true commands=1
 tags=[malformedRootOrPrivate]
+a1-theory-option-bootstrap: ok=false parsed=true commands=1
+tags=[forbiddenOption]
+a1-theory-option-unsafe-reducibility: ok=false parsed=true commands=1
+tags=[forbiddenOption]
+a1-theory-option-skip-kernel: ok=false parsed=true commands=1
+tags=[forbiddenOption]
+a1-theory-option-compiler: ok=false parsed=true commands=1
+tags=[forbiddenOption]
+a1-theory-option-elab-async-control: ok=true parsed=true commands=1 tags=[]
+a1-theory-option-auto-implicit-control: ok=true parsed=true commands=1 tags=[]
+a1-cmd-eval: ok=false parsed=true commands=1 tags=[forbiddenTermKind]
+a1-cmd-run-cmd: ok=false parsed=true commands=1 tags=[forbiddenTermKind]
+a1-cmd-initialize: ok=false parsed=true commands=1 tags=[forbiddenTermKind]
+a1-cmd-elab: ok=false parsed=true commands=1 tags=[forbiddenTermKind]
+a1-let-rec-root-squat: ok=false parsed=true commands=1 tags=[reservedRootSquat]
+a1-where-root-squat: ok=false parsed=true commands=1 tags=[reservedRootSquat]
+a1-let-rec-control: ok=true parsed=true commands=1 tags=[]
 -/
 #guard_msgs in
 #eval show CoreM Unit from do
@@ -3897,7 +3976,7 @@ def sourceScanLine (label : String) (s : SourceScanSummary) : String :=
 info: trusted/lean (all sources): files=40 clean=40 commands=2894 flagged=#[]
 theory/Anneal (pinned sources): files=15 clean=12 commands=3661
 flagged=#[(Anneal.Scalars, [malformedRootOrPrivate]), (Anneal.MirLift,
-[forbiddenImport, forbiddenNamespaceRef, sourceParseError]),
+[forbiddenImport, forbiddenNamespaceRef, forbiddenTermKind, sourceParseError]),
 (Anneal.SpecRealizability, [forbiddenImport, forbiddenNamespaceRef])]
 elapsed milliseconds measured: true
 -/

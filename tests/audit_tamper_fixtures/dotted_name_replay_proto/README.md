@@ -224,6 +224,18 @@ by the real corpus:
 - `autoParam` tactic helpers are authenticated as literal syntax in both
   Trusted and theory modules, and rejected in target-role modules.
 
+## Options, compile-time commands, and auxiliaries
+
+- Theory modules may set only the production options plus `Elab.async` and
+  `autoImplicit`; options that switch off kernel checking or change
+  compilation (`debug.skipKernelTC`, `bootstrap.*`, `compiler.*`,
+  `allowUnsafeReducibility`) are rejected in every role.
+- Commands that run code during elaboration (`#eval`, `#eval!`, `run_cmd`,
+  `run_elab`, `run_meta`, `initialize`, `builtin_initialize`, `elab`,
+  `elab_rules`, `#exit`) are rejected in every role.
+- `let rec` and `where` auxiliaries are checked as declarations, so a
+  `_root_`-qualified auxiliary cannot squat a reserved root.
+
 ## Limits
 
 - The source validator is syntactic. An identifier that resolves through an

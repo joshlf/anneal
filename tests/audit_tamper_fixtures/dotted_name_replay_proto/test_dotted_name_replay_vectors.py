@@ -230,16 +230,16 @@ SOURCE_CASES: tuple[SourceCase, ...] = (
 # one writes `namespace _root_.…` inside a namespace.
 THEORY_SOURCE_FINDINGS: dict[str, tuple[str, ...]] = {
     "Anneal.ExactWpAndSmartCtors": ("sourceParseError",),
-    "Anneal.Mir.AdtAndControl": ("forbiddenImport", "forbiddenNamespaceRef",
-                                 "forbiddenTermKind"),
+    "Anneal.Mir.AdtAndControl": ("forbiddenImport", "forbiddenTermKind"),
     "Anneal.Mir.AtomicIntrinsicsDualSpec": ("forbiddenNamespaceRef", "forbiddenTermKind"),
-    "Anneal.Mir.CrossFrameRefAndPanicDualSpec": ("forbiddenNamespaceRef",
+    "Anneal.Mir.CrossFrameRefAndPanicDualSpec": ("forbiddenTermKind",
                                                  "sourceParseError"),
     "Anneal.Mir.HeapAllocAndWidePtrDualSpec": ("forbiddenNamespaceRef", "forbiddenTermKind"),
     "Anneal.Mir.OpaqueCastAndFnEntryProtectorDualSpec": ("forbiddenNamespaceRef",
                                                          "forbiddenTermKind"),
     "Anneal.Mir.WideDstAndMaybeUninitDualSpec": ("forbiddenNamespaceRef", "forbiddenTermKind"),
-    "Anneal.MirLift": ("forbiddenImport", "forbiddenNamespaceRef", "sourceParseError"),
+    "Anneal.MirLift": ("forbiddenImport", "forbiddenNamespaceRef", "forbiddenTermKind",
+                       "sourceParseError"),
     "Anneal.Scalars": ("malformedRootOrPrivate",),
     "Anneal.SpecRealizability": ("forbiddenImport", "forbiddenNamespaceRef"),
 }
