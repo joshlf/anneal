@@ -646,8 +646,8 @@ theorem canary_fresh_callee_alloc_remapped :
         allocs := m₀.allocs ++ [{ calleeFreshAlloc with allocId := 14 }] }
     m₀.nextAllocId = 14 ∧
       (∃ cm₂,
-        mergeTraitCallMem m₀ spans callCm cm' (.ptr ⟨3, 0⟩ 4) =
-          some (m₂, cm₂, .ptr ⟨14, 0⟩ 4) ∧
+        mergeTraitCallMem m₀ spans callCm cm' (.ptr ⟨3, 0⟩ 8) =
+          some (m₂, cm₂, .ptr ⟨14, 0⟩ 8) ∧
         mergeTraitCallMem m₀ spans callCm cm'
           (.aggregate 0 [.ptr ⟨3, 0⟩ 8, .scalar ⟨4, 8⟩]) =
           some (m₂, cm₂, .aggregate 0 [.ptr ⟨14, 0⟩ 8, .scalar ⟨4, 8⟩])) ∧
@@ -688,8 +688,8 @@ theorem canary_callee_agnostic_readonly_trait_call :
       (∃ m₂ cm₂, mergeTraitCallMem m₀ spans callCm callCm .unit =
         some (m₂, cm₂, .unit)) ∧
       (∃ m₂ cm₂, mergeTraitCallMem m₀ spans callCm
-          ⟨callCm.allocs ++ [calleeFreshAlloc]⟩ (.ptr ⟨3, 0⟩ 4) =
-        some (m₂, cm₂, .ptr ⟨14, 0⟩ 4)) := by
+          ⟨callCm.allocs ++ [calleeFreshAlloc]⟩ (.ptr ⟨3, 0⟩ 8) =
+        some (m₂, cm₂, .ptr ⟨14, 0⟩ 8)) := by
   intro m₀ dsRo spans callCm
   have hCan₀ : CanonicalMemV2026 m₀ :=
     canonicalMemV2026_entryMemWithCallerV2026 demoCallerMem_valid

@@ -33,8 +33,9 @@ Covers all converged Episode 1 & Episode 2 pillars:
 2. **Pillar 2 (`Anneal.Mir.ScalarShiftLemmasV2026`):**
    - `set_option maxHeartbeats 5000 in` `u128` wrapping subtraction, `usize`
      `mulUnchecked` (both ok and UB), symbolic `i64` / `i128` signed arithmetic,
-     and `u8` shifted by signed `i32` literal `4` (plus negative `i32` shift
-     `rem_euclid` / unchecked UB).
+     `u8` shifted by signed `i32` literal `4` (plus negative `i32` shift
+     `rem_euclid` / unchecked UB), and closed-term concrete extreme-width
+     `rfl` evaluation (`u128`, `i128`, `u8` by `i32`, `usize` UB).
 3. **Pillar 3 (`Anneal.PureLift.BlockCfg`):**
    - Public API compatibility checks across `runWhileFlowSteps_cutpoint_sound`,
      `stepBasicBlock`, `runBlockCfg`, `modular_block_cfg_sound`,
@@ -42,12 +43,18 @@ Covers all converged Episode 1 & Episode 2 pillars:
      `finishConvergedBranch`, and `runBlockCfg_stepBasicBlock_handleFree`.
 4. **Pillar 4 (`Anneal.Generic.{FuelCut,MemFrameExtV2026,TraitCallFrameV2026,
    TraitCallFrame.Canaries}`):**
-   - Positive arity-generic framing, global-allocation bridge, fresh callee
-     allocation remapping, `FuelCut` checked-subtraction guard absorption on
-     `u8` / `u128` guard blocks driven by `evalScalarBinOp`, guard-block
-     insertion, trace safety, deterministic loop, `MemFrameExtV2026` padding
-     mask, and all **6 negative guard-refutation canaries** (each paired with
-     an accepting contrast witness).
+   - Positive arity-generic framing, global-allocation bridge, callee-agnostic
+     read-only (`MemFrameExtV2026 keepAll`) and mutable-head
+     (`MemFrameExtV2026 (keepExcept aidH)` + post-call validity + window
+     confinement) frame rules, byte-level write confinement across all caller
+     allocations, single- & multi-allocation fresh-callee provenance remapping
+     with forged-provenance rejection, `FuelCut` checked-subtraction guard
+     absorption & exact two's-complement underflow law on `u8` / `u128` guard
+     blocks driven by `evalScalarBinOp`, `call_bracket` / `bind_*` /
+     `insert_checked_block` / `trace_safe` / deterministic loop combinators,
+     `MemFrameExtV2026` typed load/store & padding mask, and all **6 negative
+     guard-refutation canaries** (each paired with an accepting contrast
+     witness).
 5. **Pillar 5 (`#print axioms` + `run_cmd` Kernel-Hygiene Audit):**
    - Verifies 0 `sorryAx`, 0 `Lean.ofReduceBool`, 0 `._unsafe_rec`, 0 declared
      axioms, strict `⊆ [propext]` across `FuelCut`, `MemFrameExtV2026`,
@@ -1194,7 +1201,7 @@ theorem generic_fresh_callee_alloc_remap_check :
     let callCm := projectTraitCallMem m₀ spans
     ∃ m₂ cm₂,
       mergeTraitCallMem m₀ spans callCm ⟨callCm.allocs ++ [calleeFreshAlloc]⟩
-          (.ptr ⟨3, 0⟩ 4) = some (m₂, cm₂, .ptr ⟨14, 0⟩ 4) ∧
+          (.ptr ⟨3, 0⟩ 8) = some (m₂, cm₂, .ptr ⟨14, 0⟩ 8) ∧
         mergeTraitCallMem m₀ spans callCm ⟨callCm.allocs ++ [calleeFreshAlloc]⟩
           (.aggregate 0 [.ptr ⟨3, 0⟩ 8, .scalar ⟨4, 8⟩]) =
           some (m₂, cm₂, .aggregate 0 [.ptr ⟨14, 0⟩ 8, .scalar ⟨4, 8⟩]) ∧
