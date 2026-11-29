@@ -18,7 +18,8 @@ import Trusted.Rustc.V2026_06_01.MirSemantics.Scalars
 import Anneal.InitLemmas
 
 /-!
-# Width-Parametric Arithmetic & Signed Shift-Amount Scalar Lemmas (`Anneal.Mir.ScalarShiftLemmasV2026`)
+# Width-Parametric Arithmetic & Signed Shift-Amount Scalar Lemmas
+(`Anneal.Mir.ScalarShiftLemmasV2026`)
 
 Converges `google/zerocopy:main`'s width-parametric scalar closed forms
 (`#4453`) and signed shift-amount lemmas (`#4521`) directly against unmodified
@@ -31,18 +32,26 @@ Converges `google/zerocopy:main`'s width-parametric scalar closed forms
    widths never unfold concrete `2^128` literals (`Int.subNatNat (2^128) k`).
 2. **Width- and signedness-parametric `evalScalarBinOp` equations**:
    `evalScalarBinOp_{add,sub,mul,shl,shr}_eq` (plus signed specializations
-   `evalScalarBinOp_{add,sub,mul,shl,shr}_signed_eq`).
-3. **Unsigned closed forms & signed shift-amount lemmas (`#4521`)**:
+   `evalScalarBinOp_{add,sub,mul,shl,shr}_signed_eq`). The trusted `.shl` /
+   `.shr` reduce the raw bits `b` of the shift amount modulo the bit width, so
+   the shift equations hold for every shift-amount operand;
+   `evalScalarBinOp_{shl,shr}_decode_eq` (and `_of_dvd` / `_std`) restate the
+   amount as Rust's `rem_euclid` of the decoded operand, negative amounts
+   included.
+3. **Closed forms & signed shift-amount lemmas (`#4521`)**:
    `evalScalarBinOp_{add,sub,mul,shl,shr}_unsigned_eq`,
    `evalScalarBinOp_{shl,shr}_unsigned_of_decode_eq`, and
    `evalScalarBinOp_{shl,shr}_unsigned_signed_rhs_eq` (covering untyped Rust
-   shift literals such as `i32` `4` applied to `u8`/`u16`/`u32`/`u64`/`u128`).
+   shift literals such as `i32` `4` applied to `u8`/`u16`/`u32`/`u64`/`u128`),
+   their hypothesis-free generalizations `evalScalarBinOp_shl_bits_eq` and
+   `evalScalarBinOp_shr_unsigned_bits_eq`, and the arithmetic-shift closed
+   forms `evalScalarBinOp_shr_signed_of_{lt,ge}_half`.
 4. **Unchecked unsigned closed forms**:
    `evalScalarBinOp_{add,sub,mul,shl,shr}Unchecked_unsigned_of_*` and
    corresponding closed forms for `evalUnchecked{Add,Sub,Mul,Shl,Shr}`.
-5. **Pass-1 / kernel hygiene**: `prelude` + targeted `Init.*` only (no
-   `import Init`), zero `omega`/`bv_decide`/`by_cases`/`grind`/`sorry`/
-   `native_decide`/`._unsafe_rec`, choice-free.
+5. **Pass-1 / kernel hygiene**: `prelude` + targeted `Init.*` only (no blanket
+   `Init` import), no decision-procedure or classical case-splitting tactics,
+   no native evaluation, no unsafe recursive auxiliaries, choice-free.
 -/
 
 namespace Anneal.Mir.ScalarShiftLemmasV2026
@@ -172,6 +181,15 @@ theorem scalarModulus_mod_bitWidth_std {szL szR : Nat} (hszR : szR ≠ 0)
   · exact scalarModulus_mod_of_dvd_256 hszR (by decide)
   · exact scalarModulus_mod_of_dvd_256 hszR (by decide)
 
+/-- The bit width `8 * sz` of a nonzero byte width is nonzero. -/
+theorem bitWidth_ne_zero {sz : Nat} (hsz : sz ≠ 0) : Nat.mul sz 8 ≠ 0 :=
+  Nat.ne_of_gt (nat_mul_pos (Nat.pos_of_ne_zero hsz) (by decide : 0 < 8))
+
+/-- Standard Rust byte widths are nonzero. -/
+theorem stdWidth_ne_zero {sz : Nat}
+    (hStd : sz = 1 ∨ sz = 2 ∨ sz = 4 ∨ sz = 8 ∨ sz = 16) : sz ≠ 0 := by
+  rcases hStd with rfl | rfl | rfl | rfl | rfl <;> exact Nat.succ_ne_zero _
+
 theorem wrapScalarBits_eq_mod (v m : Nat) :
     wrapScalarBits v m = Nat.mod v m := by
   unfold wrapScalarBits
@@ -250,7 +268,7 @@ theorem isSignedNegative_eq_true_of_ge_half {bits sz : Nat} (hsz : sz ≠ 0)
   rw [wrapScalarBits_of_lt hLt]
   exact Nat.ble_eq_true_of_le hGe
 
-/-! ### Pure `Nat` Modular Arithmetic Helpers (Zero `omega`) -/
+/-! ### Pure `Nat` Modular Arithmetic Helpers -/
 
 private theorem nat_mul_mod_left_reduce (a b m : Nat) :
     Nat.mod (Nat.mod a m * b) m = Nat.mod (a * b) m := by
@@ -576,7 +594,7 @@ theorem encodeScalarBits_decodeScalar (sz : Nat) (isSigned : Bool) (bits : Nat) 
         rw [hDec, encodeScalarBits_negSucc_of_lt hSubLt,
           nat_sub_add_cancel hPosSub, nat_sub_sub_self (Nat.le_of_lt hcLt)]
 
-/-! ### `IntBalance` Arithmetic Closure (Constructive, Zero `omega`) -/
+/-! ### `IntBalance` Arithmetic Closure (Constructive) -/
 
 private theorem intBalance_add (x y : Int) :
     IntBalance (x + y) (intPos x + intPos y) (intNeg x + intNeg y) := by
@@ -870,7 +888,8 @@ theorem encodeScalarBits_mul (sz : Nat) (x y : Int) :
         Nat.mod ((encodeScalarBits sz x + intNeg x) * (encodeScalarBits sz y + intNeg y) +
             intNeg x * intNeg y) m =
           Nat.mod (intPos x * intPos y + intNeg x * intNeg y) m := by
-      rw [← nat_mod_add_mod ((encodeScalarBits sz x + intNeg x) * (encodeScalarBits sz y + intNeg y)),
+      rw [← nat_mod_add_mod
+          ((encodeScalarBits sz x + intNeg x) * (encodeScalarBits sz y + intNeg y)),
         ← nat_mod_add_mod (intPos x * intPos y)]
       apply congrArg (fun z => Nat.mod (z + intNeg x * intNeg y) m)
       rw [← nat_mul_mod_left_reduce (encodeScalarBits sz x + intNeg x),
@@ -1108,9 +1127,27 @@ theorem evalScalarBinOp_mul_eq {sz a b : Nat} (isSigned : Bool) (hsz : sz ≠ 0)
   rfl
 
 /-- Width- and signedness-parametric `.shl` in terms of `decodeScalar`,
-`intShiftLeft`, `intEmodNat`, and `encodeScalarBits`, whenever the decoded shift
-amount reduces modulo `8 * szL` to `Nat.mod b (8 * szL)`. -/
-theorem evalScalarBinOp_shl_eq {szL szR a b : Nat} (isSigned rs : Bool)
+`intShiftLeft`, and `encodeScalarBits`. `evalScalarBinOp` reduces the raw bits
+`b` of the shift amount modulo the bit width `8 * szL`, whatever the width and
+signedness of the shift-amount operand, so the equation needs no hypothesis on
+`b`. -/
+theorem evalScalarBinOp_shl_eq {szL szR a b : Nat} (isSigned : Bool)
+    (hszL : szL ≠ 0) (hszR : szR ≠ 0)
+    (locals : List LocalSlot) (mem : Memory) :
+    evalScalarBinOp .shl ⟨a, szL⟩ ⟨b, szR⟩ locals mem isSigned =
+      .ok (.scalar ⟨encodeScalarBits szL
+        (intShiftLeft (decodeScalar isSigned ⟨a, szL⟩) (Nat.mod b (Nat.mul szL 8))), szL⟩)
+        locals mem := by
+  unfold evalScalarBinOp
+  rw [nat_beq_zero_false_of_ne hszL, nat_beq_zero_false_of_ne hszR]
+  dsimp only
+  rw [encodeScalarBits_intShiftLeft]
+
+/-- `.shl` with the shift amount read through `decodeScalar`, as Rust defines it
+(`RHS.rem_euclid(LHS::BITS)`): valid whenever the Euclidean remainder of the
+decoded shift amount modulo `8 * szL` is `Nat.mod b (8 * szL)`
+(`intEmodNat_decodeScalar_of_decode_eq`, `intEmodNat_decodeScalar_of_dvd`). -/
+theorem evalScalarBinOp_shl_decode_eq {szL szR a b : Nat} (isSigned rs : Bool)
     (hszL : szL ≠ 0) (hszR : szR ≠ 0)
     (hShift : intEmodNat (decodeScalar rs ⟨b, szR⟩) (Nat.mul szL 8) =
       Nat.mod b (Nat.mul szL 8))
@@ -1120,14 +1157,12 @@ theorem evalScalarBinOp_shl_eq {szL szR a b : Nat} (isSigned rs : Bool)
         (intShiftLeft (decodeScalar isSigned ⟨a, szL⟩)
           (intEmodNat (decodeScalar rs ⟨b, szR⟩) (Nat.mul szL 8))), szL⟩)
         locals mem := by
-  unfold evalScalarBinOp
-  rw [nat_beq_zero_false_of_ne hszL, nat_beq_zero_false_of_ne hszR]
-  dsimp only
-  rw [hShift, encodeScalarBits_intShiftLeft]
+  rw [hShift]
+  exact evalScalarBinOp_shl_eq isSigned hszL hszR locals mem
 
-/-- Width- and signedness-parametric `.shl` for any shift-amount width whose
-modulus is divisible by `8 * szL` (e.g., all standard Rust widths `szL ∈ {1,2,4,8,16}`). -/
-theorem evalScalarBinOp_shl_eq_of_dvd {szL szR a b : Nat} (isSigned rs : Bool)
+/-- `evalScalarBinOp_shl_decode_eq` for any in-range shift amount (negative
+signed amounts included) whose modulus is divisible by `8 * szL`. -/
+theorem evalScalarBinOp_shl_decode_eq_of_dvd {szL szR a b : Nat} (isSigned rs : Bool)
     (hszL : szL ≠ 0) (hszR : szR ≠ 0) (hb : b < scalarModulus szR)
     (hdvd : Nat.mod (scalarModulus szR) (Nat.mul szL 8) = 0)
     (locals : List LocalSlot) (mem : Memory) :
@@ -1136,15 +1171,46 @@ theorem evalScalarBinOp_shl_eq_of_dvd {szL szR a b : Nat} (isSigned rs : Bool)
         (intShiftLeft (decodeScalar isSigned ⟨a, szL⟩)
           (intEmodNat (decodeScalar rs ⟨b, szR⟩) (Nat.mul szL 8))), szL⟩)
         locals mem :=
-  evalScalarBinOp_shl_eq isSigned rs hszL hszR
-    (intEmodNat_decodeScalar_of_dvd rs hszR
-      (Nat.ne_of_gt (nat_mul_pos (Nat.pos_of_ne_zero hszL) (by decide : 0 < 8))) hb hdvd)
+  evalScalarBinOp_shl_decode_eq isSigned rs hszL hszR
+    (intEmodNat_decodeScalar_of_dvd rs hszR (bitWidth_ne_zero hszL) hb hdvd)
     locals mem
+
+/-- `evalScalarBinOp_shl_decode_eq` for the standard Rust widths
+(`szL ∈ {1, 2, 4, 8, 16}`) and any in-range shift amount of nonzero width. -/
+theorem evalScalarBinOp_shl_decode_eq_std {szL szR a b : Nat} (isSigned rs : Bool)
+    (hStd : szL = 1 ∨ szL = 2 ∨ szL = 4 ∨ szL = 8 ∨ szL = 16)
+    (hszR : szR ≠ 0) (hb : b < scalarModulus szR)
+    (locals : List LocalSlot) (mem : Memory) :
+    evalScalarBinOp .shl ⟨a, szL⟩ ⟨b, szR⟩ locals mem isSigned =
+      .ok (.scalar ⟨encodeScalarBits szL
+        (intShiftLeft (decodeScalar isSigned ⟨a, szL⟩)
+          (intEmodNat (decodeScalar rs ⟨b, szR⟩) (Nat.mul szL 8))), szL⟩)
+        locals mem :=
+  evalScalarBinOp_shl_decode_eq_of_dvd isSigned rs (stdWidth_ne_zero hStd) hszR hb
+    (scalarModulus_mod_bitWidth_std hszR hStd) locals mem
 
 /-- Width- and signedness-parametric `.shr` (logical when `isSigned = false`,
 arithmetic two's-complement when `isSigned = true`) in terms of `decodeScalar`,
-`intShiftRight`, `intEmodNat`, and `encodeScalarBits`. -/
-theorem evalScalarBinOp_shr_eq {szL szR a b : Nat} (isSigned rs : Bool)
+`intShiftRight`, and `encodeScalarBits`. As for `.shl`, the shift amount is the
+raw `Nat.mod b (8 * szL)` for every shift-amount operand; `a` must be in range
+because the unsigned shift does not canonicalize its left operand first. -/
+theorem evalScalarBinOp_shr_eq {szL szR a b : Nat} (isSigned : Bool)
+    (hszL : szL ≠ 0) (hszR : szR ≠ 0) (ha : a < scalarModulus szL)
+    (locals : List LocalSlot) (mem : Memory) :
+    evalScalarBinOp .shr ⟨a, szL⟩ ⟨b, szR⟩ locals mem isSigned =
+      .ok (.scalar ⟨encodeScalarBits szL
+        (intShiftRight (decodeScalar isSigned ⟨a, szL⟩) (Nat.mod b (Nat.mul szL 8))), szL⟩)
+        locals mem := by
+  unfold evalScalarBinOp
+  rw [nat_beq_zero_false_of_ne hszL, nat_beq_zero_false_of_ne hszR]
+  dsimp only
+  rw [encodeScalarBits_intShiftRight_of_lt isSigned hszL ha
+    (nat_mod_lt b (Nat.pos_of_ne_zero (bitWidth_ne_zero hszL)))]
+  rfl
+
+/-- `.shr` with the shift amount read through `decodeScalar`
+(`RHS.rem_euclid(LHS::BITS)`); see `evalScalarBinOp_shl_decode_eq`. -/
+theorem evalScalarBinOp_shr_decode_eq {szL szR a b : Nat} (isSigned rs : Bool)
     (hszL : szL ≠ 0) (hszR : szR ≠ 0) (ha : a < scalarModulus szL)
     (hShift : intEmodNat (decodeScalar rs ⟨b, szR⟩) (Nat.mul szL 8) =
       Nat.mod b (Nat.mul szL 8))
@@ -1154,16 +1220,12 @@ theorem evalScalarBinOp_shr_eq {szL szR a b : Nat} (isSigned rs : Bool)
         (intShiftRight (decodeScalar isSigned ⟨a, szL⟩)
           (intEmodNat (decodeScalar rs ⟨b, szR⟩) (Nat.mul szL 8))), szL⟩)
         locals mem := by
-  unfold evalScalarBinOp
-  rw [nat_beq_zero_false_of_ne hszL, nat_beq_zero_false_of_ne hszR]
-  dsimp only
-  have hwPos : 0 < Nat.mul szL 8 := nat_mul_pos (Nat.pos_of_ne_zero hszL) (by decide : 0 < 8)
-  rw [hShift, encodeScalarBits_intShiftRight_of_lt isSigned hszL ha (nat_mod_lt b hwPos)]
-  rfl
+  rw [hShift]
+  exact evalScalarBinOp_shr_eq isSigned hszL hszR ha locals mem
 
-/-- Width- and signedness-parametric `.shr` for any shift-amount width whose
-modulus is divisible by `8 * szL`. -/
-theorem evalScalarBinOp_shr_eq_of_dvd {szL szR a b : Nat} (isSigned rs : Bool)
+/-- `evalScalarBinOp_shr_decode_eq` for any in-range shift amount (negative
+signed amounts included) whose modulus is divisible by `8 * szL`. -/
+theorem evalScalarBinOp_shr_decode_eq_of_dvd {szL szR a b : Nat} (isSigned rs : Bool)
     (hszL : szL ≠ 0) (hszR : szR ≠ 0) (ha : a < scalarModulus szL)
     (hb : b < scalarModulus szR)
     (hdvd : Nat.mod (scalarModulus szR) (Nat.mul szL 8) = 0)
@@ -1173,10 +1235,23 @@ theorem evalScalarBinOp_shr_eq_of_dvd {szL szR a b : Nat} (isSigned rs : Bool)
         (intShiftRight (decodeScalar isSigned ⟨a, szL⟩)
           (intEmodNat (decodeScalar rs ⟨b, szR⟩) (Nat.mul szL 8))), szL⟩)
         locals mem :=
-  evalScalarBinOp_shr_eq isSigned rs hszL hszR ha
-    (intEmodNat_decodeScalar_of_dvd rs hszR
-      (Nat.ne_of_gt (nat_mul_pos (Nat.pos_of_ne_zero hszL) (by decide : 0 < 8))) hb hdvd)
+  evalScalarBinOp_shr_decode_eq isSigned rs hszL hszR ha
+    (intEmodNat_decodeScalar_of_dvd rs hszR (bitWidth_ne_zero hszL) hb hdvd)
     locals mem
+
+/-- `evalScalarBinOp_shr_decode_eq` for the standard Rust widths
+(`szL ∈ {1, 2, 4, 8, 16}`) and any in-range shift amount of nonzero width. -/
+theorem evalScalarBinOp_shr_decode_eq_std {szL szR a b : Nat} (isSigned rs : Bool)
+    (hStd : szL = 1 ∨ szL = 2 ∨ szL = 4 ∨ szL = 8 ∨ szL = 16)
+    (hszR : szR ≠ 0) (ha : a < scalarModulus szL) (hb : b < scalarModulus szR)
+    (locals : List LocalSlot) (mem : Memory) :
+    evalScalarBinOp .shr ⟨a, szL⟩ ⟨b, szR⟩ locals mem isSigned =
+      .ok (.scalar ⟨encodeScalarBits szL
+        (intShiftRight (decodeScalar isSigned ⟨a, szL⟩)
+          (intEmodNat (decodeScalar rs ⟨b, szR⟩) (Nat.mul szL 8))), szL⟩)
+        locals mem :=
+  evalScalarBinOp_shr_decode_eq_of_dvd isSigned rs (stdWidth_ne_zero hStd) hszR ha hb
+    (scalarModulus_mod_bitWidth_std hszR hStd) locals mem
 
 /-! ### Signed Specializations via `decodeScalar` -/
 
@@ -1204,29 +1279,23 @@ theorem evalScalarBinOp_mul_signed_eq {sz a b : Nat} (hsz : sz ≠ 0)
         locals mem :=
   evalScalarBinOp_mul_eq true hsz locals mem
 
-theorem evalScalarBinOp_shl_signed_eq {szL szR a b : Nat} (rs : Bool)
+theorem evalScalarBinOp_shl_signed_eq {szL szR a b : Nat}
     (hszL : szL ≠ 0) (hszR : szR ≠ 0)
-    (hShift : intEmodNat (decodeScalar rs ⟨b, szR⟩) (Nat.mul szL 8) =
-      Nat.mod b (Nat.mul szL 8))
     (locals : List LocalSlot) (mem : Memory) :
     evalScalarBinOp .shl ⟨a, szL⟩ ⟨b, szR⟩ locals mem true =
       .ok (.scalar ⟨encodeScalarBits szL
-        (intShiftLeft (decodeScalar true ⟨a, szL⟩)
-          (intEmodNat (decodeScalar rs ⟨b, szR⟩) (Nat.mul szL 8))), szL⟩)
+        (intShiftLeft (decodeScalar true ⟨a, szL⟩) (Nat.mod b (Nat.mul szL 8))), szL⟩)
         locals mem :=
-  evalScalarBinOp_shl_eq true rs hszL hszR hShift locals mem
+  evalScalarBinOp_shl_eq true hszL hszR locals mem
 
-theorem evalScalarBinOp_shr_signed_eq {szL szR a b : Nat} (rs : Bool)
+theorem evalScalarBinOp_shr_signed_eq {szL szR a b : Nat}
     (hszL : szL ≠ 0) (hszR : szR ≠ 0) (ha : a < scalarModulus szL)
-    (hShift : intEmodNat (decodeScalar rs ⟨b, szR⟩) (Nat.mul szL 8) =
-      Nat.mod b (Nat.mul szL 8))
     (locals : List LocalSlot) (mem : Memory) :
     evalScalarBinOp .shr ⟨a, szL⟩ ⟨b, szR⟩ locals mem true =
       .ok (.scalar ⟨encodeScalarBits szL
-        (intShiftRight (decodeScalar true ⟨a, szL⟩)
-          (intEmodNat (decodeScalar rs ⟨b, szR⟩) (Nat.mul szL 8))), szL⟩)
+        (intShiftRight (decodeScalar true ⟨a, szL⟩) (Nat.mod b (Nat.mul szL 8))), szL⟩)
         locals mem :=
-  evalScalarBinOp_shr_eq true rs hszL hszR ha hShift locals mem
+  evalScalarBinOp_shr_eq true hszL hszR ha locals mem
 
 /-! ## 4. Unsigned Closed Forms & Signed Shift-Amount Lemmas (`#4521`) -/
 
@@ -1262,6 +1331,74 @@ theorem evalScalarBinOp_mul_unsigned_eq {sz a b : Nat} (hsz : sz ≠ 0)
   rw [evalScalarBinOp_mul_eq false hsz, decodeScalar_unsigned_of_lt ha,
     decodeScalar_unsigned_of_lt hb, int_ofNat_mul, encodeScalarBits_ofNat]
 
+/-- Closed form of `.shl` on raw bits, for every width and signedness of both
+operands: `evalScalarBinOp` shifts `a` by `Nat.mod b (8 * szL)` and wraps,
+reading neither the signedness of `a` nor the width or signedness of the shift
+amount. The `_of_decode_eq` and `_signed_rhs_eq` forms below are instances. -/
+theorem evalScalarBinOp_shl_bits_eq {szL szR a b : Nat} (isSigned : Bool)
+    (hszL : szL ≠ 0) (hszR : szR ≠ 0)
+    (locals : List LocalSlot) (mem : Memory) :
+    evalScalarBinOp .shl ⟨a, szL⟩ ⟨b, szR⟩ locals mem isSigned =
+      .ok (.scalar ⟨Nat.mod (Nat.shiftLeft a (Nat.mod b (Nat.mul szL 8)))
+        (scalarModulus szL), szL⟩) locals mem := by
+  unfold evalScalarBinOp
+  rw [nat_beq_zero_false_of_ne hszL, nat_beq_zero_false_of_ne hszR]
+  dsimp only
+  rw [shiftLeftBits_eq_nat_shiftLeft]
+
+/-- Closed form of logical `.shr` for an in-range unsigned left operand and
+every shift-amount operand, of any width and signedness. -/
+theorem evalScalarBinOp_shr_unsigned_bits_eq {szL szR a b : Nat}
+    (hszL : szL ≠ 0) (hszR : szR ≠ 0) (h₁ : a < scalarModulus szL)
+    (locals : List LocalSlot) (mem : Memory) :
+    evalScalarBinOp .shr ⟨a, szL⟩ ⟨b, szR⟩ locals mem false =
+      .ok (.scalar ⟨Nat.shiftRight a (Nat.mod b (Nat.mul szL 8)), szL⟩)
+        locals mem := by
+  unfold evalScalarBinOp
+  rw [nat_beq_zero_false_of_ne hszL, nat_beq_zero_false_of_ne hszR]
+  dsimp only
+  rw [wrapScalarBits_of_lt (shiftRightUnsignedBits_lt h₁),
+    shiftRightUnsignedBits_eq_nat_shiftRight]
+
+/-- Arithmetic `.shr` of a non-negative signed left operand
+(`a < signedHalfModulus szL`) is the logical shift, for every shift-amount
+operand. -/
+theorem evalScalarBinOp_shr_signed_of_lt_half {szL szR a b : Nat}
+    (hszL : szL ≠ 0) (hszR : szR ≠ 0) (ha : a < signedHalfModulus szL)
+    (locals : List LocalSlot) (mem : Memory) :
+    evalScalarBinOp .shr ⟨a, szL⟩ ⟨b, szR⟩ locals mem true =
+      .ok (.scalar ⟨Nat.shiftRight a (Nat.mod b (Nat.mul szL 8)), szL⟩)
+        locals mem := by
+  have haM : a < scalarModulus szL :=
+    Nat.lt_trans ha (signedHalfModulus_lt_modulus hszL)
+  rw [evalScalarBinOp_shr_eq true hszL hszR haM, decodeScalar_signed_of_lt_half hszL ha]
+  dsimp only [intShiftRight]
+  rw [encodeScalarBits_ofNat, scalarPow2_eq_nat_pow, ← nat_shiftRight_eq_div_pow,
+    nat_mod_eq_of_lt (by
+      rw [nat_shiftRight_eq_div_pow]
+      exact Nat.lt_of_le_of_lt (nat_div_le_self a _) haM)]
+
+/-- Arithmetic `.shr` of a negative signed left operand
+(`signedHalfModulus szL ≤ a`), as a closed `Nat` form over the abstract modulus
+`M = scalarModulus szL`: with `s = Nat.mod b (8 * szL)`, the result is
+`M - ((M - a - 1) / 2 ^ s + 1)`, the encoding of `floor (-(M - a) / 2 ^ s)`. -/
+theorem evalScalarBinOp_shr_signed_of_ge_half {szL szR a b : Nat}
+    (hszL : szL ≠ 0) (hszR : szR ≠ 0)
+    (hGe : signedHalfModulus szL ≤ a) (hLt : a < scalarModulus szL)
+    (locals : List LocalSlot) (mem : Memory) :
+    evalScalarBinOp .shr ⟨a, szL⟩ ⟨b, szR⟩ locals mem true =
+      .ok (.scalar ⟨scalarModulus szL -
+        (Nat.div (scalarModulus szL - a - 1) (scalarPow2 (Nat.mod b (Nat.mul szL 8))) + 1),
+        szL⟩) locals mem := by
+  have hK : Nat.div (scalarModulus szL - a - 1) (scalarPow2 (Nat.mod b (Nat.mul szL 8))) <
+      scalarModulus szL :=
+    Nat.lt_of_le_of_lt (nat_div_le_self _ _)
+      (Nat.lt_of_le_of_lt (Nat.sub_le_sub_right (Nat.sub_le _ a) 1)
+        (Nat.sub_lt (scalarModulus_pos szL) Nat.zero_lt_one))
+  rw [evalScalarBinOp_shr_eq true hszL hszR hLt, decodeScalar_signed_of_ge_half hszL hGe hLt]
+  dsimp only [intShiftRight]
+  rw [encodeScalarBits_negSucc_of_lt hK]
+
 /-- Width-parametric unsigned wrapping `.shl` closed form for ANY shift-amount
 operand (signed or unsigned) that decodes to `Int.ofNat b` (`#4521`). -/
 theorem evalScalarBinOp_shl_unsigned_of_decode_eq {szL szR a b : Nat} (rs : Bool)
@@ -1272,9 +1409,8 @@ theorem evalScalarBinOp_shl_unsigned_of_decode_eq {szL szR a b : Nat} (rs : Bool
     evalScalarBinOp .shl ⟨a, szL⟩ ⟨b, szR⟩ locals mem false =
       .ok (.scalar ⟨Nat.mod (Nat.shiftLeft a (Nat.mod b (Nat.mul szL 8)))
         (scalarModulus szL), szL⟩) locals mem := by
-  have hwNe : Nat.mul szL 8 ≠ 0 :=
-    Nat.ne_of_gt (nat_mul_pos (Nat.pos_of_ne_zero hszL) (by decide : 0 < 8))
-  rw [evalScalarBinOp_shl_eq false rs hszL hszR
+  have hwNe : Nat.mul szL 8 ≠ 0 := bitWidth_ne_zero hszL
+  rw [evalScalarBinOp_shl_decode_eq false rs hszL hszR
       (intEmodNat_decodeScalar_of_decode_eq hwNe h₂),
     intEmodNat_decodeScalar_of_decode_eq hwNe h₂,
     decodeScalar_unsigned_of_lt h₁]
@@ -1317,9 +1453,8 @@ theorem evalScalarBinOp_shr_unsigned_of_decode_eq {szL szR a b : Nat} (rs : Bool
     evalScalarBinOp .shr ⟨a, szL⟩ ⟨b, szR⟩ locals mem false =
       .ok (.scalar ⟨Nat.shiftRight a (Nat.mod b (Nat.mul szL 8)), szL⟩)
         locals mem := by
-  have hwNe : Nat.mul szL 8 ≠ 0 :=
-    Nat.ne_of_gt (nat_mul_pos (Nat.pos_of_ne_zero hszL) (by decide : 0 < 8))
-  rw [evalScalarBinOp_shr_eq false rs hszL hszR h₁
+  have hwNe : Nat.mul szL 8 ≠ 0 := bitWidth_ne_zero hszL
+  rw [evalScalarBinOp_shr_decode_eq false rs hszL hszR h₁
       (intEmodNat_decodeScalar_of_decode_eq hwNe h₂),
     intEmodNat_decodeScalar_of_decode_eq hwNe h₂,
     decodeScalar_unsigned_of_lt h₁]
@@ -1660,20 +1795,43 @@ theorem canary_symbolic_i128_add_neg {a b : Nat}
     decodeScalar_signed_of_lt_half (by decide) hb]
 
 /-- Symbolic signed `i64` arithmetic right shift of a negative operand by an
-`i32` literal `4`. -/
+`i32` literal `4`, as a closed `Nat` form over the abstract `scalarModulus 8`
+(the sign-extending shift never subtracts from a literal `2^64`). -/
 theorem canary_symbolic_i64_shr_neg {a : Nat}
     (hGe : signedHalfModulus 8 ≤ a) (hLt : a < scalarModulus 8)
     (locals : List LocalSlot) (mem : Memory) :
     evalScalarBinOp .shr ⟨a, 8⟩ ⟨4, 4⟩ locals mem true =
-      .ok (.scalar ⟨encodeScalarBits 8
-        (Int.negSucc (Nat.div (scalarModulus 8 - a - 1) (scalarPow2 4))), 8⟩)
-        locals mem := by
-  have hDec : decodeScalar true ⟨4, 4⟩ = Int.ofNat 4 :=
-    decodeScalar_signed_of_lt_half (by decide) (by decide)
-  have hShift : intEmodNat (decodeScalar true ⟨4, 4⟩) (Nat.mul 8 8) = Nat.mod 4 (Nat.mul 8 8) :=
-    intEmodNat_decodeScalar_of_decode_eq (by decide) hDec
-  rw [evalScalarBinOp_shr_signed_eq true (by decide) (by decide) hLt hShift locals mem,
-    hShift, decodeScalar_signed_of_ge_half (by decide) hGe hLt]
-  rfl
+      .ok (.scalar ⟨scalarModulus 8 -
+        (Nat.div (scalarModulus 8 - a - 1) (scalarPow2 4) + 1), 8⟩) locals mem :=
+  evalScalarBinOp_shr_signed_of_ge_half (by decide) (by decide) hGe hLt locals mem
+
+/-- Symbolic signed `i128` arithmetic right shift by a `u32` amount `7`: the
+logical shift for a non-negative operand and the sign-extending closed form
+for a negative one, both over the abstract `scalarModulus 16`. -/
+theorem canary_symbolic_i128_shr {a : Nat} (locals : List LocalSlot) (mem : Memory) :
+    (a < signedHalfModulus 16 →
+      evalScalarBinOp .shr ⟨a, 16⟩ ⟨7, 4⟩ locals mem true =
+        .ok (.scalar ⟨Nat.shiftRight a 7, 16⟩) locals mem) ∧
+    (signedHalfModulus 16 ≤ a → a < scalarModulus 16 →
+      evalScalarBinOp .shr ⟨a, 16⟩ ⟨7, 4⟩ locals mem true =
+        .ok (.scalar ⟨scalarModulus 16 -
+          (Nat.div (scalarModulus 16 - a - 1) (scalarPow2 7) + 1), 16⟩) locals mem) :=
+  ⟨fun ha => evalScalarBinOp_shr_signed_of_lt_half (by decide) (by decide) ha locals mem,
+   fun hGe hLt =>
+    evalScalarBinOp_shr_signed_of_ge_half (by decide) (by decide) hGe hLt locals mem⟩
+
+/-- A negative signed shift amount is reduced by `rem_euclid`: the `i32` value
+`-1` has raw bits `2^32 - 1`, decodes to `Int.negSucc 0`, has Euclidean
+remainder `7` modulo the `8` bits of a `u8`, and `evalScalarBinOp` shifts a
+symbolic `u8` by `7`. -/
+theorem canary_symbolic_u8_shl_by_negative_i32 {a : Nat}
+    (locals : List LocalSlot) (mem : Memory) :
+    decodeScalar true ⟨4294967295, 4⟩ = Int.negSucc 0 ∧
+    intEmodNat (decodeScalar true ⟨4294967295, 4⟩) (Nat.mul 1 8) = 7 ∧
+    evalScalarBinOp .shl ⟨a, 1⟩ ⟨4294967295, 4⟩ locals mem false =
+      .ok (.scalar ⟨Nat.mod (Nat.shiftLeft a 7) (scalarModulus 1), 1⟩) locals mem :=
+  ⟨decodeScalar_signed_of_ge_half (by decide) (by decide) (by decide),
+   intEmodNat_decodeScalar_of_dvd true (by decide) (by decide) (by decide) (by decide),
+   evalScalarBinOp_shl_bits_eq false (by decide) (by decide) locals mem⟩
 
 end Anneal.Mir.ScalarShiftLemmasV2026
