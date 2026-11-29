@@ -9321,12 +9321,19 @@ stop scaling:
 * `symProgRunSteps_wideFrame600_forall_canary`,
   `symProgRunSteps_longBlock601_forall_canary`,
   `symProgRunSteps_manyBlocks600_forall_canary`,
-  `symProgRunSteps_wideProjCall600_forall_canary`, and
-  `symProgRunSteps_wideConstSwitch600_forall_canary`: the same past the default
+  `symProgRunSteps_wideProjCall600_forall_canary`,
+  `symProgRunSteps_wideConstSwitch600_forall_canary`, and
+  `symProgRunSteps_wideSwitch600_forall_canary`: the same past the default
   `maxRecDepth = 512`, including a field projection, an intrinsic call without
-  type arguments on locals `_598` / `_599`, and a 600-branch concrete
-  `SwitchInt` (`symGet?`, `symPlaceTouchesUnion`, `symResolveIntrinsicIsSigned`,
-  `symLookupSwitchTarget`). -/
+  type arguments on locals `_598` / `_599`, a 600-branch concrete `SwitchInt`,
+  and a 600-way symbolic `SwitchInt` (`symGet?`, `symPlaceTouchesUnion`,
+  `symResolveIntrinsicIsSigned`, `symLookupSwitchTarget`, `symSwitchAltsAux`).
+
+An `rfl` whose expected value contains a list of more than about 500 elements
+that is not syntactically shared with the computed list exceeds `maxRecDepth`
+in `isDefEq` (which compares two lists one nested call per element) even though
+the run itself reduces; the 600-scale canaries therefore keep long expected
+lists all-dead (`canaryRepeat`) or check them through `forceLength`. -/
 
 private def canaryU8Layout : TypeLayout :=
   { size := { bytes := 1 }
@@ -10154,5 +10161,59 @@ theorem symProgRunSteps_wideConstSwitch600_forall_canary (b : SymScalar) :
     symProgRunSteps canaryWideConstSwitch600Cfg 4
         (symProgEntry canaryWideConstSwitch600Cfg [.scalar b]) =
       .ret (.scalar b) (canaryWideConstSwitch600Fin b) [] := rfl
+
+/-- `StorageLive(_2); _2 = Add(copy _1, copy _1)`, then a 600-way `SwitchInt`
+on `_2` (past default `maxRecDepth = 512`; every edge and `otherwise` to
+`bb1`). -/
+private def canaryWideSwitch600Body : CapturedMir :=
+  canaryU8Body "canary::wide_switch_600" 1
+    [ { statements :=
+          [ canaryStmt (.storageLive 2)
+          , canaryStmt (.assign (canaryLocalPlace 2)
+              (.binaryOp .add (.copy (canaryLocalPlace 1)) (.copy (canaryLocalPlace 1)))) ]
+        terminator := canaryTerm (.switchInt (.copy (canaryLocalPlace 2))
+          { branches := canarySwitchBranches 600 1, otherwise := 1 })
+        isCleanup := false }
+    , { statements :=
+          [canaryStmt (.assign (canaryLocalPlace 0) (.use (.copy (canaryLocalPlace 1))))]
+        terminator := canaryTerm .return_
+        isCleanup := false } ]
+
+private def canaryWideSwitch600Cfg : SymConfig :=
+  { body := canaryWideSwitch600Body, callees := [] }
+
+/-- Last element of a list by a tail-recursive `@Nat.rec` loop (`List.getLast?`
+and `getElem?` nest one `whnf` level per element). -/
+private def canaryLastFuel {α : Type} (fuel : Nat) : List α → Option α → Option α :=
+  @Nat.rec (fun _ => List α → Option α → Option α) (fun _ acc => acc)
+    (fun _ ih l acc =>
+      match l with
+      | .nil => acc
+      | x :: xs => ih xs (some x))
+    fuel
+
+/-- Number of alternatives of a fork, and the number and last of the values
+its `otherwise` edge excludes. -/
+private def canaryForkShape : SymStepRes → Option (Nat × Nat × Option Nat)
+  | .branch alts _ =>
+    match canaryLastFuel forceListFuel alts none with
+    | some (.switchBranchOtherwise _ vs, _) =>
+      some (forceLength alts, forceLength vs, canaryLastFuel forceListFuel vs none)
+    | _ => none
+  | _ => none
+
+set_option maxHeartbeats 10000 in
+/-- Regression canary: a 600-way symbolic `SwitchInt` forks into 601
+alternatives whose `otherwise` edge excludes the 600 values `[0, ..., 599]`, by
+a single `rfl` for an arbitrary symbolic input `b`, guarding `symSwitchAltsAux`
+past default `maxRecDepth = 512`. The excluded values are checked through
+their length and last element: an `rfl` against an expected list of more than
+about 500 elements that is not syntactically shared with the computed one
+(`canaryRange 600`) itself exceeds `maxRecDepth` in `isDefEq`, which compares
+two lists one nested call per element. -/
+theorem symProgRunSteps_wideSwitch600_forall_canary (b : SymScalar) :
+    canaryForkShape (symProgRunSteps canaryWideSwitch600Cfg 3
+        (symProgEntry canaryWideSwitch600Cfg [.scalar b])) =
+      some (601, 600, some 599) := rfl
 
 end Anneal.MirSymExec.ChunkedCallV2026
