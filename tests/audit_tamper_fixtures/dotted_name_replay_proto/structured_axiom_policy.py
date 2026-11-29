@@ -25,6 +25,7 @@ Here an auditor reports each reached axiom as an `axiomComponents` /
 
 from __future__ import annotations
 
+import json
 import re
 from typing import Any, Iterable
 
@@ -157,6 +158,53 @@ def structured_validator_accepts(
     try:
         structured_validator_check(
             lock_axioms, reported, allow_classical=allow_classical
+        )
+    except StructuredAxiomError:
+        return False
+    return True
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in obj:
+            raise StructuredAxiomError(f"duplicate JSON object key {k!r}")
+        obj[k] = v
+    return obj
+
+
+def _reject_nonfinite_json_constant(token: str) -> Any:
+    raise StructuredAxiomError(f"non-finite JSON numeric constant {token!r}")
+
+
+def parse_structured_axiom_report_json(raw: str) -> Any:
+    """Parse a raw JSON axiom report, failing closed on duplicate object keys
+    or non-finite numeric constants (`NaN`, `Infinity`)."""
+    if not isinstance(raw, str):
+        raise StructuredAxiomError("raw JSON report must be a string")
+    try:
+        return json.loads(
+            raw,
+            object_pairs_hook=_reject_duplicate_json_keys,
+            parse_constant=_reject_nonfinite_json_constant,
+        )
+    except StructuredAxiomError:
+        raise
+    except (ValueError, TypeError) as exc:
+        raise StructuredAxiomError(f"malformed JSON axiom report: {exc}") from exc
+
+
+def structured_validator_accepts_json(
+    lock_axioms: Iterable[Any],
+    raw: str,
+    *,
+    allow_classical: bool = True,
+) -> bool:
+    """Validate a raw JSON structured axiom report (rejecting duplicate keys)."""
+    try:
+        parsed = parse_structured_axiom_report_json(raw)
+        structured_validator_check(
+            lock_axioms, parsed, allow_classical=allow_classical
         )
     except StructuredAxiomError:
         return False

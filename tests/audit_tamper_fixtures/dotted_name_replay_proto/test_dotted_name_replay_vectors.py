@@ -116,6 +116,9 @@ COMPILED_CASES: tuple[CompiledCase, ...] = (
     CompiledCase("V3ForgedForeignCompanion", None,
                  REJECT, ("compilerOverrideAttribute",), ACCEPT, ACCEPT, ACCEPT,
                  ("forgedUnsafeRecCompanion",)),
+    CompiledCase("V3ForgedIllTypedCompanion", None,
+                 REJECT, ("compilerOverrideAttribute",), ACCEPT, ACCEPT, ACCEPT,
+                 ("forgedUnsafeRecCompanion",)),
     CompiledCase("V3ForgedUnsafeCtor", None,
                  REJECT, ("unsafeDeclaration",), REJECT, REJECT, REJECT,
                  ("unsafeReplayCandidate",)),
@@ -139,11 +142,25 @@ COMPILED_CASES: tuple[CompiledCase, ...] = (
     CompiledCase("Anneal.V4ForgedAutoPreresolved", None,
                  ACCEPT, (), ACCEPT, ACCEPT, ACCEPT,
                  ("forbiddenNamespaceRef", "rogueSyntaxDeclaration")),
+    CompiledCase("Anneal.V4ForgedAutoSmuggle", None,
+                 ACCEPT, (), ACCEPT, ACCEPT, ACCEPT,
+                 ("forbiddenNamespaceRef", "rogueSyntaxDeclaration")),
+    CompiledCase("V4ForgedBadImportAndTable", None,
+                 ACCEPT, (), ACCEPT, ACCEPT, ACCEPT,
+                 ("forbiddenImport", "malformedDeclName")),
+    CompiledCase("V4ForgedShadowedAlias", None,
+                 ACCEPT, (), ACCEPT, ACCEPT, ACCEPT,
+                 ("duplicateExtensionEntries",)),
     CompiledCase("V4CompiledAutoParam", "V4CompiledAutoParam.lean",
                  ACCEPT, (), ACCEPT, ACCEPT, ACCEPT,
                  ("autoParamInjection", "forbiddenNamespaceRef", "rogueSyntaxDeclaration")),
     CompiledCase("V4CompiledExportAlias", "V4CompiledExportAlias.lean",
                  ACCEPT, (), ACCEPT, ACCEPT, ACCEPT, ("forbiddenExport",)),
+    CompiledCase("V4CompiledUnsafeExport", "V4CompiledUnsafeExport.lean",
+                 ACCEPT, (), ACCEPT, ACCEPT, ACCEPT, ("forbiddenExport", "unapprovedAxiom")),
+    CompiledCase("V4CompiledMacroExt", "V4CompiledMacroExt.lean",
+                 REJECT, ("partialOrUnsafeRecDependency",), ACCEPT, ACCEPT, ACCEPT,
+                 ("forbiddenCompiledExtension", "forbiddenNamespaceRef")),
     CompiledCase("V4CompiledPointerPanic", "V4CompiledPointerPanic.lean",
                  ACCEPT, (), ACCEPT, ACCEPT, ACCEPT,
                  ("forbiddenPanicRef", "forbiddenPureOrUtilIdent")),
@@ -206,6 +223,10 @@ SOURCE_CASES: tuple[SourceCase, ...] = (
                 ("forbiddenPanicRef", 2), ("forbiddenTermKind", 4),
                 ("malformedIdentifier", 2), ("malformedRootOrPrivate", 1),
                 ("reservedRootSquat", 1))),
+    SourceCase("v4c_open_term_tactic_and_meta_bypasses.lean", "Workspace.Fixture", ACCEPT,
+               (("forbiddenExport", 1), ("forbiddenNamespaceRef", 2),
+                ("forbiddenPureOrUtilIdent", 1), ("forbiddenTermKind", 2),
+                ("malformedRootOrPrivate", 1), ("reservedRootSquat", 4))),
     # ---- V4d ---------------------------------------------------------------
     SourceCase("v4d_pointer_inspection.lean", "Workspace.Fixture", ACCEPT,
                (("forbiddenPureOrUtilIdent", 11),)),
@@ -229,7 +250,7 @@ SOURCE_CASES: tuple[SourceCase, ...] = (
 # then uses its own syntax (so it cannot be parsed without elaboration), and
 # one writes `namespace _root_.…` inside a namespace.
 THEORY_SOURCE_FINDINGS: dict[str, tuple[str, ...]] = {
-    "Anneal.ExactWpAndSmartCtors": ("sourceParseError",),
+    "Anneal.ExactWpAndSmartCtors": ("forbiddenTermKind", "sourceParseError"),
     "Anneal.Mir.AdtAndControl": ("forbiddenImport", "forbiddenTermKind"),
     "Anneal.Mir.AtomicIntrinsicsDualSpec": ("forbiddenNamespaceRef", "forbiddenTermKind"),
     "Anneal.Mir.CrossFrameRefAndPanicDualSpec": ("forbiddenTermKind",
@@ -379,12 +400,21 @@ class DottedNameReplayVectorTests(unittest.TestCase):
             cls.h.build_production_tools()
             cls.h.build_checker()
             cls.h.build_proto()
-            forged = cls.h.proto_one({"op": "forge", "dir": str(cls.h.build_dir)})
-            cls.artifacts = {m["module"]: Path(m["path"]) for m in forged["modules"]}
+            cls.artifacts = {}
             for case in COMPILED_CASES:
                 if case.fixture is not None:
                     cls.artifacts[case.module] = cls.h.compile_fixture(case.fixture, case.module)
             cls.artifacts["V2DottedModule"] = cls.h.compile_fixture("V2DottedModule.lean")
+            forged = cls.h.proto_one({
+                "op": "forge",
+                "dir": str(cls.h.build_dir),
+                "shadowAliasFrom": [
+                    "V4CompiledExportAlias",
+                    str(cls.artifacts["V4CompiledExportAlias"]),
+                ],
+            })
+            for m in forged["modules"]:
+                cls.artifacts[m["module"]] = Path(m["path"])
             requests = []
             for allow_classical in (True, False):
                 for case in COMPILED_CASES:
@@ -485,27 +515,33 @@ class DottedNameReplayVectorTests(unittest.TestCase):
                       if c.proto_tags and (c.auditor or c.trusted or c.theory))
         self.assertEqual(gaps, sorted([
             "Anneal.DottedNameProtoFixtureBad", "Anneal.V4ForgedAutoPreresolved",
-            "Anneal.V4ForgedAutoSquat", "V2ForgedNumericNames", "V2MalformedDeclNames",
-            "V2UnsafeRecSubstring", "V3ForgedCompanion", "V3ForgedForeignCompanion",
+            "Anneal.V4ForgedAutoSmuggle", "Anneal.V4ForgedAutoSquat",
+            "V2ForgedNumericNames", "V2MalformedDeclNames", "V2UnsafeRecSubstring",
+            "V3ForgedCompanion", "V3ForgedForeignCompanion", "V3ForgedIllTypedCompanion",
             "V3PartialDef", "V3PartialMutual", "V4CompiledAutoParam",
-            "V4CompiledExportAlias", "V4CompiledPointerPanic", "V4CompiledReservedRootSquat",
-            "V4ForgedRootPrivateNames"]))
+            "V4CompiledExportAlias", "V4CompiledMacroExt", "V4CompiledPointerPanic",
+            "V4CompiledReservedRootSquat", "V4CompiledUnsafeExport",
+            "V4ForgedBadImportAndTable", "V4ForgedRootPrivateNames",
+            "V4ForgedShadowedAlias"]))
         # Payloads that both production auditors accept in every role.
         accepted_everywhere = sorted(c.module for c in COMPILED_CASES
                                      if c.proto_tags and c.auditor and c.trusted and c.theory
                                      and c.test)
         self.assertEqual(accepted_everywhere, sorted([
             "Anneal.DottedNameProtoFixtureBad", "Anneal.V4ForgedAutoPreresolved",
-            "V2ForgedNumericNames", "V2MalformedDeclNames",
+            "Anneal.V4ForgedAutoSmuggle", "V2ForgedNumericNames", "V2MalformedDeclNames",
             "V4CompiledAutoParam", "V4CompiledExportAlias", "V4CompiledPointerPanic",
-            "V4CompiledReservedRootSquat", "V4ForgedRootPrivateNames"]))
+            "V4CompiledReservedRootSquat", "V4CompiledUnsafeExport",
+            "V4ForgedBadImportAndTable", "V4ForgedRootPrivateNames",
+            "V4ForgedShadowedAlias"]))
         # Payloads that only `TrustedBoundary` accepts (the compiled-environment
         # auditor rejects them).
         boundary_only = sorted(c.module for c in COMPILED_CASES
                                if c.proto_tags and not c.auditor and c.trusted and c.theory)
         self.assertEqual(boundary_only, [
             "Anneal.V4ForgedAutoSquat", "V2UnsafeRecSubstring", "V3ForgedCompanion",
-            "V3ForgedForeignCompanion", "V3PartialDef", "V3PartialMutual"])
+            "V3ForgedForeignCompanion", "V3ForgedIllTypedCompanion",
+            "V3PartialDef", "V3PartialMutual", "V4CompiledMacroExt"])
         # The dotted-axiom payloads are rejected by every trust-gating
         # production role.
         for case in COMPILED_CASES:
@@ -636,6 +672,19 @@ class DottedNameReplayVectorTests(unittest.TestCase):
         self.assertEqual(sap.parse_canonical_name("Quot.sound"), ("Quot", "sound"))
         with self.assertRaises(sap.StructuredAxiomError):
             sap.structured_policy([["«Quot.sound»", "Init.Prelude"]])
+        # Raw JSON duplicate-key and non-finite constant rejection.
+        good_raw = json.dumps([ok])
+        self.assertTrue(sap.structured_validator_accepts_json(lock, good_raw))
+        dup_key_raw = (
+            '[{"axiomComponents":["Quot.sound"],"axiomComponents":["propext"],'
+            '"moduleComponents":["Init","Core"]}]'
+        )
+        # Standard `json.loads` silently drops the first key and accepts; strict
+        # parser rejects.
+        self.assertTrue(sap.structured_validator_accepts(lock, json.loads(dup_key_raw)))
+        self.assertFalse(sap.structured_validator_accepts_json(lock, dup_key_raw))
+        nan_raw = '[{"axiomComponents":["Quot",NaN],"moduleComponents":["Init","Prelude"]}]'
+        self.assertFalse(sap.structured_validator_accepts_json(lock, nan_raw))
 
     def test_v1_v2_production_boundary_functions(self) -> None:
         """Function-level probes of the compiled production `TrustedBoundary`."""
@@ -775,6 +824,8 @@ class DottedNameReplayVectorTests(unittest.TestCase):
             "pseudoQuery": ["?Init"],
             "pseudoHash": ["#Init"],
             "emptyMacroCtx": ["x", "_@", "_hyg", 0],
+            "strayHyg": ["Foo", "_hyg"],
+            "strayHygCtx": ["Foo", "_hygCtx"],
             "nativeSubstring": ["foo._native.bar"],
             "nativeComponent": ["foo", "_native", "bar"],
             "nativeNumeric": ["Foo", "_native", 0],
@@ -849,6 +900,12 @@ class DottedNameReplayVectorTests(unittest.TestCase):
             "forged-companion-open-expr": (
                 True, ["v3OpenParent._unsafe_rec"], [],
                 ["forgedUnsafeRecCompanion"]),
+            "forged-companion-ill-typed": (
+                True, ["v3IllParent._unsafe_rec"], [],
+                ["forgedUnsafeRecCompanion"]),
+            "forged-companion-undeclared-level": (
+                True, ["v3UnivParent._unsafe_rec"], [],
+                ["forgedUnsafeRecCompanion"]),
             "theorem-copy-undeclared-level-param": (
                 False, [], [], ["theoremCopyProofRejected"]),
             "duplicate-base-theorem-bogus-proof": (True, [], ["Nat.add_comm"],
@@ -912,12 +969,17 @@ class DottedNameReplayVectorTests(unittest.TestCase):
 
     def test_source_tamper_fixtures_are_all_accepted_by_production_preflight(self) -> None:
         tamper = [c for c in SOURCE_CASES if c.proto_tag_counts]
-        self.assertEqual(len(tamper), 21)
+        self.assertEqual(len(tamper), 22)
         self.assertTrue(all(c.production for c in tamper))
         controls = [c for c in SOURCE_CASES if not c.proto_tag_counts]
         self.assertEqual(sorted(c.fixture for c in controls), [
             "v4a_export_benign_control.lean", "v4d_benign_field_and_ctor_slots.lean",
             "v4e_allowed_lean_surface_decls.lean"])
+        # Trailing empty `(Lean.aliasExtension, #[])` blinds `getModuleEntries`
+        # (`aliases == 0`), yet the raw `ModuleData.entries` scan catches it.
+        shadow = self.proto_compiled["V4ForgedShadowedAlias"]
+        self.assertEqual(shadow["aliases"], 0)
+        self.assertEqual(shadow["tags"], ["duplicateExtensionEntries"])
 
     # ------------------------------------------------------------------
     # Live false-positive audit over the real corpus

@@ -145,8 +145,8 @@ before the kernel sees it:
 | Duplicate theorem copy with undeclared universe param | error | Kernel `addDecl` required (bare `Kernel.check` misses it) | `theoremCopyProofRejected` |
 | Safe theorem using a skipped `unsafe` constant | error | | `unsafeReplayCandidate` |
 | `opaque` plus partial `_unsafe_rec` (real single or mutual `partial def`) | ok | Companion absent | `partialDefOpaque` |
-| Forged companion calling foreign `_unsafe_rec` or carrying open expr | ok | Companion absent | `forgedUnsafeRecCompanion` |
-| Genuine code-generation companion | ok | Companion absent | Accepted, companion tracked apart |
+| Forged companion calling foreign `_unsafe_rec`, open expr, ill-typed body, or undeclared universe param | ok | Companion absent | `forgedUnsafeRecCompanion` (kernel-checked in scratch copy) |
+| Genuine code-generation companion | ok | Companion absent | Accepted, companion tracked apart and body kernel-checked |
 
 Both production auditors reject `unsafe` and `partial` declarations by flag
 before replay. Two gaps remain. `OleanEnvAuditor` inserts every non-companion,
@@ -160,19 +160,20 @@ parent's safety.
 
 ### V4: source and compiled payloads
 
-Production `preflight` accepts all 21 tamper sources; `TrustedBoundary` accepts
+Production `preflight` accepts all 22 tamper sources; `TrustedBoundary` accepts
 every compiled V4 payload in every role, and `OleanEnvAuditor` accepts every
 compiled V4 payload except `Anneal.V4ForgedAutoSquat` (where it rejects only
 `Lean.Elab.squat._auto_1` via `compilerOverrideAttribute` while missing
-`Proof.squat._auto_1`).
+`Proof.squat._auto_1`) and `V4CompiledMacroExt` (where it rejects incidentally
+via `partialOrUnsafeRecDependency` on `Lean.Syntax.getTailPos?`).
 
 | Sub-vector | Payloads | Reference verdict |
 | --- | --- | --- |
-| V4a | `export Lean (Expr)`, re-exported pointer/panic/`Init.Meta` helpers, aliases under `Proof` / `Expected` / `Trusted` (including via `section A.B; end A.B` scope tracking) | `forbiddenExport` |
-| V4b | `:= by tac` binders, explicit `autoParam` / `optParam`, rogue `Lean.Syntax` declarations, `_auto_1` root squatting and forbidden preresolved targets | `autoParamInjection`, `rogueSyntaxDeclaration`, `reservedRootSquat` |
-| V4c | `default_or_ofNonempty%`, `value_of%`, sibling `%`-term macros (`type_of%`, `decl_name%`, `no_implicit_lambda%`, `struct_inst_default%`), `dbg_trace`, `include_str`, `Init.Meta` / `Init.System` / `IO` / `Std.Async` / `Std.Http` / umbrella imports & refs, `open … renaming` target/hiding spoofing, `mutual` + `open` | `forbiddenTermKind`, `forbiddenImport`, `forbiddenNamespaceRef` |
-| V4d | The eleven pointer-inspection helpers, the panic primitives, `!` helpers | `forbiddenPureOrUtilIdent`, `forbiddenPanicRef` |
-| V4e | Declarations, namespaces, `open`, structure constructors (`_root_.Proof.mk ::`), and aliases under reserved roots; `_root_` and `_private` smuggling | `reservedRootSquat`, `malformedRootOrPrivate` |
+| V4a | `export Lean (Expr)`, unsafe/unapproved alias targets (`export Array (mapMUnsafe)`), duplicate `ModuleData.entries` shadowing `aliasExtension`, re-exported pointer/panic/`Init.Meta` helpers, aliases under `Proof` / `Expected` / `Trusted` (including via `section A.B; end A.B` scope tracking) | `forbiddenExport`, `duplicateExtensionEntries` |
+| V4b | `:= by tac` binders, explicit `autoParam` / `optParam`, rogue `Lean.Syntax` declarations, `_auto_1` root squatting, `hygieneInfo` wrappers, and forbidden preresolved namespace/field targets | `autoParamInjection`, `rogueSyntaxDeclaration`, `reservedRootSquat` |
+| V4c | `default_or_ofNonempty%`, `value_of%`, sibling `%`-term macros (`type_of%`, `decl_name%`, `no_implicit_lambda%`, `struct_inst_default%`), `dbg_trace`, `include_str`, `Init.Meta` / `Init.System` / `IO` / `Std.Async` / `Std.Http` / umbrella imports & refs (source and `.olean`), `open … renaming` target/hiding spoofing, `mutual` + `open`, term/tactic `open … in`, `macro` / `syntax` / `simproc` / `bv_decide` / elaborator attributes and compiled extension entries | `forbiddenTermKind`, `forbiddenImport`, `forbiddenNamespaceRef`, `forbiddenCompiledExtension` |
+| V4d | The eleven pointer-inspection helpers, `unsafeCast` / kernel escapes, the panic primitives, `!` helpers | `forbiddenPureOrUtilIdent`, `forbiddenPanicRef` |
+| V4e | Declarations, namespaces (including top-level `namespace _root_`), `open`, `let rec` / `where` (including `letEqnsDecl` match equations), structure constructors (`_root_.Proof.mk ::`), and aliases under reserved roots; `_root_` and `_private` smuggling | `reservedRootSquat`, `malformedRootOrPrivate` |
 
 Positive controls stay accepted: `{ panic := … }`, `(x).panic`, `.panic`,
 `.outOfBounds`, constructor and field declarations of those names, a neutral
