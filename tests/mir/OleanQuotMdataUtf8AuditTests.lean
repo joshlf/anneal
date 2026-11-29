@@ -35,10 +35,17 @@ production `trusted/audit/OleanEnvAuditor.lean` and live production
   forged `.ir` `extraConstNames` foreign-ownership hijacking, duplicate/foreign
   `IR.Decl`, non-empty `.ir` `constNames`, and an honest 5-part `module`
   positive control.
-- `V-N6`: `exportedAxiomsExt` zeroing, part-0 deletion on a `module` file,
-  `binSearch`-poisoning order swap, live honest audit of `Anneal.NatBitwise`
-  and its axiom regimes, and `lean4#16831` `Nat.xor` `[propext]` demand-driven
-  second-kernel parity in both Lean and Python.
+- `V-N6`: `exportedAxiomsExt` zeroing, over-claiming, single-entry omission,
+  part-0 deletion on a `module` file, `binSearch`-poisoning order swap, live
+  honest audit of `Anneal.NatBitwise` and its axiom regimes, and `lean4#16831`
+  `Nat.xor` `[propext]` demand-driven second-kernel parity in both Lean and
+  Python (including an exhaustive Lean/Python decision-table comparison).
+
+Every negative case pins three things: the fail-closed protocol outcome (a
+`policy` verdict with exit code 1, enforced on every auditor invocation), the
+exact `tag=count` violation summary, and the reason text of the targeted
+tamper. Every tampered fixture base also has an untampered positive control,
+so no case can pass for an unrelated reason.
 -/
 
 private def pythonAuditScript : String :=
@@ -82,6 +89,14 @@ has_neg = ct.has_hardening_policy_tag("fail [unrelatedTag] details")
 print(f"PY_tags: exact={tags_ok} pos={has_pos} neg={has_neg}")
 print(f"PY_tags_extracted: {list(extracted)}")
 
+# Every recognized hardening tag is recognized individually and is a tag the
+# production Lean auditor source actually emits (no silent rename drift).
+auditor_text = (repo_root / "trusted/audit/OleanEnvAuditor.lean").read_text()
+all_tags = sorted(ct.OLEAN_HARDENING_TAGS)
+each_ok = sum(1 for t in all_tags if ct.has_hardening_policy_tag(f"policy: [{t}] detail"))
+emitted = sum(1 for t in all_tags if f'"{t}"' in auditor_text)
+print(f"PY_tags_each: recognized={each_ok}/{len(all_tags)} emittedByLean={emitted}/{len(all_tags)}")
+
 # Demand-driven Nat.xor primitiveTargets filtering (lean4#16831).
 f_drop = ct.filter_primitive_targets(["Nat.xor", "Nat.add", "Nat.xor"], {"Nat.add"})
 f_keep = ct.filter_primitive_targets(["Nat.xor", "Nat.add", "Nat.xor"], {"Nat.add", "Nat.xor"})
@@ -117,23 +132,99 @@ try:
 except ct.Failure as err:
     print(f"PY_parity_other: rc={err.code} {list(ct.extract_diagnostic_tags(str(err)))}")
 
+
+def parity_outcome(kernel, external, reachable):
+    """One-letter outcome of the production parity check (`?` if unexpected)."""
+    try:
+        res = ct.check_nat_xor_propext_parity(
+            "t", kernel, external, reachable, primitive_targets=["Nat.xor"]
+        )
+    except ct.Failure as err:
+        tags = ct.extract_diagnostic_tags(str(err))
+        if err.code != 1 or len(tags) != 1:
+            return "?"
+        return {"nanodaNatXorPropextMismatch": "X", "forgedExportedAxioms": "E"}.get(tags[0], "?")
+    regimes = {"axiom_free": "F", "propext_only": "P", "propext_and_quot_sound": "B", "unexpected": "U"}
+    return regimes.get(res["regime"], "?") if res["parityOk"] is True else "?"
+
+
+# A `propext` disagreement stays a mismatch even when `Nat.xor` IS reachable.
+reach_k = parity_outcome(["propext"], [], {"Nat.xor"})
+reach_e = parity_outcome([], ["propext"], {"Nat.xor"})
+print(f"PY_parity_reachable_xor: kernelOnly={reach_k} externalOnly={reach_e}")
+
+# Malformed inputs fail closed with the parity tag (never a silent pass).
+bad_inputs = [
+    lambda: ct.check_nat_xor_propext_parity("", [], [], set()),
+    lambda: ct.check_nat_xor_propext_parity("t", [""], [], set()),
+    lambda: ct.check_nat_xor_propext_parity("t", [], [7], set()),
+    lambda: ct.check_nat_xor_propext_parity("t", [], [], {""}),
+    lambda: ct.filter_primitive_targets([""], set()),
+    lambda: ct.filter_primitive_targets([None], set()),
+]
+bad_closed = 0
+for thunk in bad_inputs:
+    try:
+        thunk()
+    except ct.Failure as err:
+        if err.code == 1 and list(ct.extract_diagnostic_tags(str(err))) == ["nanodaNatXorPropextMismatch"]:
+            bad_closed += 1
+print(f"PY_parity_bad_inputs: n={len(bad_inputs)} failClosed={bad_closed}")
+
+# Exhaustive decision table over kernel/external axiom subsets and reachability,
+# compared cell-for-cell against the Lean `checkNatXorPropextParity` table.
+grid_axioms = ["propext", "Quot.sound", "Classical.choice"]
+grid_reach = [set(), {"Nat.xor"}, {"Nat.add"}]
+
+
+def pick(mask):
+    return [a for i, a in enumerate(grid_axioms) if (mask >> i) & 1]
+
+
+py_grid = "".join(
+    parity_outcome(pick(km), pick(em), reach)
+    for reach in grid_reach for km in range(8) for em in range(8)
+)
+grid_counts = " ".join(f"{c}={py_grid.count(c)}" for c in "FPBUXE")
+print(f"PY_parity_grid: n={len(py_grid)} {grid_counts}")
+print(f"PY_parity_grid_equals_lean: {py_grid == manifest['lean_parity_grid']}")
+
+
 # Live production _validate_olean_parts / _walk_region checks on real disk fixtures.
+def run_case(case):
+    """Return `(ok, rc, tags, why)` for one on-disk fixture; `why` echoes the
+    expected reason text only if the production failure message contains it."""
+    why = case.get("why", "")
+    try:
+        ct._validate_olean_parts(case["module"], case["oleans"], "ep2-test", ir_parts=case["irs"])
+    except ct.Failure as err:
+        text = str(err)
+        tags = sorted(set(ct.extract_diagnostic_tags(text)))
+        return False, err.code, tags, (why if why and why in text else f"MISSING<{why}>")
+    return True, 0, [], "-"
+
+
+groups = {}
 for case in manifest["olean_cases"]:
     label = case["label"]
-    mod = case["module"]
-    oleans = case["oleans"]
-    irs = case["irs"]
-    expect_ok = case["expect_ok"]
-    try:
-        ct._validate_olean_parts(mod, oleans, "ep2-test", ir_parts=irs)
-        if expect_ok:
-            print(f"PY_bin_{label}: ok=true")
-        else:
-            print(f"PY_bin_{label}: UNEXPECTED_PASS")
-    except ct.Failure as err:
-        tags = sorted(set(ct.extract_diagnostic_tags(str(err))))
-        print(f"PY_bin_{label}: ok=false rc={err.code}")
+    ok, rc, tags, why_text = run_case(case)
+    if case.get("group", ""):
+        groups.setdefault(case["group"], []).append((label, ok, rc, tags, why_text, case.get("why", "")))
+    elif ok:
+        print(f"PY_bin_{label}: " + ("ok=true" if case["expect_ok"] else "UNEXPECTED_PASS"))
+    else:
+        print(f"PY_bin_{label}: ok=false rc={rc}")
         print(f"  tags={tags}")
+        print(f"  why={why_text}")
+
+# Table-driven groups: every member must be rejected (exit code 1) for its own
+# pinned reason; any member that is not is listed by label.
+for group in sorted(groups):
+    rows = groups[group]
+    bad = [label for label, ok, rc, _, why_text, why in rows if ok or rc != 1 or not why or why_text != why]
+    tag_union = sorted({t for _, _, _, tags, _, _ in rows for t in tags})
+    print(f"PY_grp_{group}: n={len(rows)} rejected={len(rows) - len(bad)} bad={bad}")
+    print(f"  tags={tag_union}")
 "##
 
 private def harnessSource : String :=
@@ -145,8 +236,6 @@ import Lean.CoreM
 
 open Lean
 open OleanEnvAuditor
-
-set_option linter.unusedVariables false
 
 /-! ### ByteArray & Compacted-Region Patch Helpers (Zero Unsafe Casts) -/
 
@@ -283,6 +372,56 @@ def findMpzOff? (b : ByteArray) : Option Nat := Id.run do
       return some o
   return none
 
+/-- Offset of the first reachable `LeanString` whose text contains `needle`. -/
+def findStringContaining? (b : ByteArray) (needle : String) : Option Nat := Id.run do
+  for o in reachableOwnOffsets b do
+    if (b.get! (o + 7)).toNat == 249 then
+      let msz := rU64 b (o + 8)
+      if msz >= 1 && o + 32 + msz <= b.size then
+        if let some s := String.fromUTF8? (b.extract (o + 32) (o + 32 + msz - 1)) then
+          if (s.splitOn needle).length > 1 then
+            return some o
+  return none
+
+/-- Flip one bit of the little-endian `UInt64` stored at offset `off`. -/
+def flipBit (b : ByteArray) (off bit : Nat) : ByteArray :=
+  wU64 b off (rU64 b off ^^^ (1 <<< bit))
+
+/-- Offset of the `ConstantInfo` payload object (`AxiomVal`, `DefinitionVal`,
+`TheoremVal`, ...) of constant `n` in a single-part `.olean`. -/
+def findConstValOff? (b : ByteArray) (n : Name) : Option Nat := Id.run do
+  let base := baseAddrOf b
+  let cnPtrs := arrElemsOf b (rU64 b (rootOffOf b + 16))
+  let ciPtrs := arrElemsOf b (rU64 b (rootOffOf b + 24))
+  for h : idx in [0 : cnPtrs.size] do
+    if decodeNameAt b cnPtrs[idx] == some n then
+      if let some ciPtr := ciPtrs[idx]? then
+        return some (rU64 b (ciPtr - base + 8) - base)
+  return none
+
+/-- Clear `hasFVar` (bit 40 of `Expr.Data`) on every `app`, `lam`/`forallE`,
+and `fvar` node reachable from the `Expr` at `ptr` that carries it, returning
+the patched bytes and the number of nodes cleared. -/
+def clearHasFVar (b : ByteArray) (ptr : Nat) (fuel : Nat := 64) : ByteArray × Nat :=
+  match fuel with
+  | 0 => (b, 0)
+  | fuel' + 1 =>
+    if !isOwnPtr b ptr then (b, 0) else
+    let o := ptr - baseAddrOf b
+    let tag := (b.get! (o + 7)).toNat
+    let (dataOff, kids) : Nat × Array Nat :=
+      if tag == 5 then (o + 24, #[rU64 b (o + 8), rU64 b (o + 16)])
+      else if tag == 6 || tag == 7 then (o + 32, #[rU64 b (o + 16), rU64 b (o + 24)])
+      else if tag == 1 then (o + 16, #[])
+      else (0, #[])
+    if dataOff == 0 then (b, 0) else
+    let v := rU64 b dataOff
+    let start : ByteArray × Nat :=
+      if (v >>> 40) &&& 1 == 1 then (wU64 b dataOff (v ^^^ (1 <<< 40)), 1) else (b, 0)
+    kids.foldl (fun acc k =>
+      let (b', n) := clearHasFVar acc.1 k fuel'
+      (b', acc.2 + n)) start
+
 def patchStringBytes (b : ByteArray) (strOff : Nat) (payload : Array UInt8)
     (mLength : Nat) : ByteArray := Id.run do
   let mut out := wU64 (wU64 b (strOff + 8) (payload.size + 1)) (strOff + 24) mLength
@@ -295,7 +434,6 @@ def patchStringBytes (b : ByteArray) (strOff : Nat) (payload : Array UInt8)
 `rootPtr`, and every own-region pointer (including `LeanMPZ.dp`). -/
 def relocateSingleLayer (b : ByteArray) (delta : Nat) : ByteArray := Id.run do
   let oldBase := baseAddrOf b
-  let sz := b.size
   let offs := reachableOwnOffsets b
   let mut out := wU64 (wU64 b 80 (oldBase + delta)) 88 (rootPtrOf b + delta)
   for o in offs do
@@ -414,19 +552,17 @@ def appendModuleDataRoot (b : ByteArray)
 
 /-! ### Subprocess & Auditor Runners -/
 
-def extractTags (msg : String) : Array String := Id.run do
-  let mut out : Array String := #[]
-  let parts := msg.splitOn "["
-  for h : idx in [1 : parts.length] do
-    let prev := parts[idx - 1]!
-    if prev.endsWith "#" then continue
-    let p := parts[idx]
-    match p.splitOn "]" with
-    | t :: _ =>
-      if !t.isEmpty && t.front.isAlpha && t.all (fun c => c.isAlphanum || c == '_') && !out.contains t then
-        out := out.push t
-    | [] => pure ()
-  return out.qsort (· < ·)
+/-- Authoritative `tag=count` summary of an auditor rejection
+(`... rejected (N violation(s); t1=c1,t2=c2): ...`). Unlike scanning the
+rendered violations for bracketed tags, the summary stays complete when the
+rendered list is truncated and pins every violation count. -/
+def extractTags (msg : String) : String :=
+  match msg.splitOn "violation(s); " with
+  | _ :: rest :: _ =>
+    match rest.splitOn "): " with
+    | summary :: _ :: _ => summary
+    | _ => "UNPARSED_SUMMARY"
+  | _ => "NO_SUMMARY"
 
 def compileFixture (leanBin : String) (dir : System.FilePath) (modName : String)
     (src : String) (extraPath : String) : IO Unit := do
@@ -467,10 +603,14 @@ def runAuditorCLI (leanBin : String) (runnerPath : System.FilePath) (childPath :
     (roots modules : Array String)
     (axioms : Array (String × String) := #[("propext", "Init.Core"), ("Quot.sound", "Init.Prelude")])
     (allowClassicalChoice : Bool := false)
-    (constructiveModules : Array String := #[]) :
-    IO (UInt32 × Bool × String × Array String × Bool) := do
+    (constructiveModules : Array String := #[])
+    (toolchainRoots : Array String := #["Init", "Std"]) :
+    IO (UInt32 × Bool × String × String × Bool) := do
   let reqPath := workDir / s!"{label}.req.json"
   let resPath := workDir / s!"{label}.res.json"
+  -- A stale result of an earlier request can never stand in for this one.
+  if ← resPath.pathExists then
+    throw <| IO.userError s!"duplicate auditor request label {label}"
   let artsJson := Json.arr <| artifacts.map fun (m, ols, irs) =>
     Json.arr #[toJson m, Json.arr #[Json.arr (ols.map (toJson ·.toString)),
                                     Json.arr (irs.map (toJson ·.toString))]]
@@ -485,6 +625,7 @@ def runAuditorCLI (leanBin : String) (runnerPath : System.FilePath) (childPath :
     ("axioms", axsJson),
     ("allowClassicalChoice", toJson allowClassicalChoice),
     ("constructiveModules", toJson constructiveModules),
+    ("toolchainRoots", toJson toolchainRoots),
     ("scope", toJson label)
   ]
   IO.FS.writeFile reqPath req.compress
@@ -496,32 +637,84 @@ def runAuditorCLI (leanBin : String) (runnerPath : System.FilePath) (childPath :
   let resText ← IO.FS.readFile resPath
   let resJson ← IO.ofExcept (Json.parse resText)
   let ok := (resJson.getObjValAs? Bool "ok").toOption.getD false
+  -- Fail-closed protocol invariants, enforced on EVERY invocation: an accepted
+  -- audit exits 0, and a rejection is a `policy` verdict with exit code 1. An
+  -- operational failure (exit code 2), a crash, or a signal is never counted
+  -- as a detection.
   if ok then
+    unless out.exitCode == 0 do
+      throw <| IO.userError s!"{label}: accepted audit exited {out.exitCode}"
     let replay := match resJson.getObjVal? "result" with
       | .ok r => (r.getObjValAs? Bool "replay").toOption.getD false
       | .error _ => false
-    return (out.exitCode, true, "ok", #[], replay)
+    return (out.exitCode, true, "ok", "none", replay)
   else
     let cat := (resJson.getObjValAs? String "category").toOption.getD ""
     let msg := (resJson.getObjValAs? String "message").toOption.getD ""
+    unless out.exitCode == 1 && cat == "policy" do
+      throw <| IO.userError
+        s!"{label}: non-policy rejection rc={out.exitCode} cat={cat}: {msg}"
     return (out.exitCode, false, cat, extractTags msg, false)
+
+/-- `needle` if the auditor message recorded for request `label` contains it
+(pinning WHY a fixture was rejected, not merely its diagnostic tag). -/
+def cliWhy (workDir : System.FilePath) (label needle : String) : IO String := do
+  let resText ← IO.FS.readFile (workDir / s!"{label}.res.json")
+  let resJson ← IO.ofExcept (Json.parse resText)
+  let msg := (resJson.getObjValAs? String "message").toOption.getD ""
+  return if (msg.splitOn needle).length > 1 then needle else s!"MISSING<{needle}>"
 
 def binErrTag : Except Violation α → String
   | .ok _ => "OK"
   | .error v => v.tag
+
+/-- `tag/needle` for a rejection whose detail text contains `needle`. -/
+def binWhy (r : Except Violation α) (needle : String) : String :=
+  match r with
+  | .ok _ => "OK"
+  | .error v =>
+    if (v.detail.splitOn needle).length > 1 then s!"{v.tag}/{needle}"
+    else s!"{v.tag}/MISSING<{needle}>"
+
+/-- Exhaustive `checkNatXorPropextParity` decision table (one letter per cell)
+over all kernel/external subsets of three axioms and three reachability sets,
+in the same cell order as the Python `check_nat_xor_propext_parity` table. -/
+def leanParityGrid : String := Id.run do
+  let axs : Array Name := #[``propext, ``Quot.sound, ``Classical.choice]
+  let reach : Array NameSet :=
+    #[{}, NameSet.empty.insert ``Nat.xor, NameSet.empty.insert ``Nat.add]
+  let pick (mask : Nat) : Array Name :=
+    (Array.range 3).filterMap fun i => if (mask >>> i) &&& 1 == 1 then axs[i]? else none
+  let mut grid := ""
+  for r in reach do
+    for km in [0 : 8] do
+      for em in [0 : 8] do
+        let c := match checkNatXorPropextParity `t (pick km) (pick em) r #[``Nat.xor] with
+          | .ok .axiomFree => 'F'
+          | .ok .propextOnly => 'P'
+          | .ok .propextAndQuotSound => 'B'
+          | .ok .unexpected => 'U'
+          | .error v =>
+            if v.tag == "nanodaNatXorPropextMismatch" then 'X'
+            else if v.tag == "forgedExportedAxioms" then 'E' else '?'
+        grid := grid.push c
+  return grid
 
 def exceptOkEq [BEq α] (r : Except ε α) (want : α) : Bool :=
   match r with
   | .ok v => v == want
   | .error _ => false
 
-def mkPyCase (label modName : String) (ols irs : Array System.FilePath) (expectOk : Bool) : Json :=
+def mkPyCase (label modName : String) (ols irs : Array System.FilePath) (expectOk : Bool)
+    (why : String := "") (group : String := "") : Json :=
   Json.mkObj [
     ("label", toJson label),
     ("module", toJson modName),
     ("oleans", toJson (ols.map (·.toString))),
     ("irs", toJson (irs.map (·.toString))),
-    ("expect_ok", toJson expectOk)
+    ("expect_ok", toJson expectOk),
+    ("why", toJson why),
+    ("group", toJson group)
   ]
 
 structure HarnessCtx where
@@ -563,12 +756,23 @@ def runVQ1 (ctx : HarnessCtx) : CoreM (Array Json) := do
   let binQ1 := binErrTag (validateOleanBinaryChain `VQ1Fake #[fakeQuotBytes] #[] false)
   let (rcQ1, okQ1, catQ1, tagsQ1, _) ← runAuditorCLI leanBin runnerPath childPath sysroot
     reqDir "vq1_forged_quot" #[("VQ1Fake", #[vq1QuotPath], #[])] #["VQ1Fake"] #["VQ1Fake"]
+  let whyQ1 ← cliWhy reqDir "vq1_forged_quot"
+    "non-toolchain .quotInfo declaration fakeQuot rejected pre-importModules"
+  let binQ1Honest := binErrTag (validateOleanBinaryChain `VQ1Fake #[fakeOrig] #[])
+  IO.println s!"VQ1_untampered_bin: {binQ1Honest}"
   IO.println s!"VQ1_forged_quot: bin={binQ1} rc={rcQ1} ok={okQ1} cat={catQ1}"
   IO.println s!"  tags={tagsQ1}"
+  IO.println s!"  why={whyQ1}"
 
-  -- V-Q1a2: Out-of-range QuotKind = 9.
-  let binQ1Kind := binErrTag (validateOleanBinaryChain `VQ1Fake #[fakeQuotBadKind] #[] true)
+  -- V-Q1a2: Out-of-range QuotKind = 9, and a non-canonical `QuotVal` judged
+  -- under the `Init.Prelude` allowance (name/kind/levelParams schema).
+  let binQ1Kind := binWhy (validateOleanBinaryChain `VQ1Fake #[fakeQuotBadKind] #[] true)
+    "out-of-range QuotKind=9"
+  let binQ1NonCanon := binWhy (validateOleanBinaryChain `VQ1Fake #[fakeQuotBytes] #[] true)
+    "non-canonical .quotInfo declaration fakeQuot"
   IO.println s!"VQ1_forged_quot_bad_kind: bin={binQ1Kind}"
+  IO.println s!"VQ1_forged_quot_non_canonical:"
+  IO.println s!"  bin={binQ1NonCanon}"
 
   -- V-Q1a3: Load real mutated VQ1Fake.olean via importModules and check
   -- live loaded QuotVal with OleanEnvAuditor.validateQuotInfo.
@@ -616,11 +820,21 @@ def runVQ1 (ctx : HarnessCtx) : CoreM (Array Json) := do
   let (_, okDup, _, tagsDup, _) ← runAuditorCLI leanBin runnerPath childPath sysroot
     reqDir "vq1_alias_dup" #[("VQ1Alias", #[vq1DupPath], #[])] #["VQ1Alias"] #["VQ1Alias"]
 
-  let binShort := binErrTag (validateOleanBinaryChain `VQ1Alias #[aliasShort] #[] false)
+  let binShort := binWhy (validateOleanBinaryChain `VQ1Alias #[aliasShort] #[] false)
+    "constNames.size (1) != constants.size (2)"
+  let whySwap ← cliWhy reqDir "vq1_alias_swap"
+    "constNames[0]=beta aliases constants[0].name=alpha"
+  let whyDup ← cliWhy reqDir "vq1_alias_dup" "intra-part duplicate constant alpha"
+  let binAliasHonest := binErrTag (validateOleanBinaryChain `VQ1Alias #[aliasOrig] #[])
+  IO.println s!"VQ1_alias_untampered_bin: {binAliasHonest}"
   IO.println s!"VQ1_alias_swap: bin={binErrTag (validateOleanBinaryChain `VQ1Alias #[aliasSwapped] #[] false)} ok={okSwap}"
   IO.println s!"  tags={tagsSwap}"
-  IO.println s!"VQ1_dup_const: bin={binErrTag (validateOleanBinaryChain `VQ1Alias #[aliasDup] #[] false)} ok={okDup} short={binShort}"
+  IO.println s!"  why={whySwap}"
+  IO.println s!"VQ1_dup_const: bin={binErrTag (validateOleanBinaryChain `VQ1Alias #[aliasDup] #[] false)} ok={okDup}"
   IO.println s!"  tags={tagsDup}"
+  IO.println s!"  why={whyDup}"
+  IO.println s!"VQ1_short_const_names:"
+  IO.println s!"  bin={binShort}"
 
   -- V-Q1c: Honest canonical 4-primitive Init.Prelude Quot positive control.
   let mut canonAllOk := true
@@ -677,8 +891,28 @@ def runVM2 (ctx : HarnessCtx) : CoreM (Array Json) := do
   IO.FS.writeBinFile vm2ExprPath exprHasFVarFlip
   let (_, okEM, _, tagsEM, _) ← runAuditorCLI leanBin runnerPath childPath sysroot
     reqDir "vm2_expr_mdata" #[("VM2Base", #[vm2ExprPath], #[])] #["VM2Base"] #["VM2Base"]
+  let whyEM ← cliWhy reqDir "vm2_expr_mdata" "forged Expr.m_data (tag=7)"
+  pyCases := pyCases.push
+    (mkPyCase "vm2_untampered" "VM2Base" #[vm2Src / "VM2Base.olean"] #[] true)
+  let binVm2Honest := binErrTag (validateOleanBinaryChain `VM2Base #[vm2Orig] #[])
+  IO.println s!"VM2_untampered_bin: {binVm2Honest}"
   IO.println s!"VM2_expr_mdata: hash={binErrTag (validateOleanBinaryChain `VM2Base #[exprHashFlip] #[])} depth={binErrTag (validateOleanBinaryChain `VM2Base #[exprDepthFlip] #[])}"
   IO.println s!"  ok={okEM} tags={tagsEM}"
+  IO.println s!"  why={whyEM}"
+
+  -- Single-bit flips across every cached field class, each rejected for its
+  -- own reason. `Expr.Data`: hash, approxDepth, hasFVar, hasExprMVar,
+  -- hasLevelMVar, hasLevelParam, looseBVarRange (on the parent `forallE` and
+  -- on its child `sort` domain). `Level.Data`: hash, hasMVar, hasParam, depth.
+  let flipHits (off : Nat) (bits : Array Nat) (tag needle : String) : Nat :=
+    (bits.filter fun bit =>
+      binWhy (validateOleanBinaryChain `VM2Base #[flipBit vm2Orig off bit] #[]) needle
+        == s!"{tag}/{needle}").size
+  let exprBits := #[0, 32, 40, 41, 42, 43, 44]
+  let parentHits := flipHits (idTypeOff + 32) exprBits "forgedExprMData" "forged Expr.m_data (tag=7)"
+  let childHits := flipHits (idDomOff + 16) exprBits "forgedExprMData" "forged Expr.m_data (tag=3)"
+  let levelHits := flipHits (idLvlOff + 16) #[0, 32, 33, 40] "forgedLevelMData" "forged Level.m_data"
+  IO.println s!"VM2_data_bits: parent={parentHits}/7 child={childHits}/7 level={levelHits}/4"
 
   -- V-M2b: Flipped Level.Data, duplicate levelParams, unbound Level.param.
   let lvlFlip := wU64 vm2Orig (idLvlOff + 16) (rU64 vm2Orig (idLvlOff + 16) ^^^ 1)
@@ -690,8 +924,15 @@ def runVM2 (ctx : HarnessCtx) : CoreM (Array Json) := do
   IO.FS.writeBinFile vm2LvlPath lvlFlip
   let (_, okLM, _, tagsLM, _) ← runAuditorCLI leanBin runnerPath childPath sysroot
     reqDir "vm2_level_mdata" #[("VM2Base", #[vm2LvlPath], #[])] #["VM2Base"] #["VM2Base"]
+  let whyLM ← cliWhy reqDir "vm2_level_mdata" "forged Level.m_data"
+  let binDupLp := binWhy (validateOleanBinaryChain `VM2Base #[lpDupBytes] #[])
+    "duplicate level parameter u in vm2Id"
+  let binUnbLp := binWhy (validateOleanBinaryChain `VM2Base #[lpUnboundBytes] #[])
+    "unbound Level.param"
   IO.println s!"VM2_level_mdata: ok={okLM} tags={tagsLM}"
-  IO.println s!"  dupLp={binErrTag (validateOleanBinaryChain `VM2Base #[lpDupBytes] #[])} unbLp={binErrTag (validateOleanBinaryChain `VM2Base #[lpUnboundBytes] #[])}"
+  IO.println s!"  why={whyLM}"
+  IO.println s!"  dupLp={binDupLp}"
+  IO.println s!"  unbLp={binUnbLp}"
 
   -- V-M2c: Flipped Name.hash.
   let nameHashFlip := wU64 vm2Orig (idNameOff + 24) (rU64 vm2Orig (idNameOff + 24) ^^^ 1)
@@ -701,8 +942,19 @@ def runVM2 (ctx : HarnessCtx) : CoreM (Array Json) := do
   IO.FS.writeBinFile vm2NamePath nameHashFlip
   let (_, okNH, _, tagsNH, _) ← runAuditorCLI leanBin runnerPath childPath sysroot
     reqDir "vm2_name_hash" #[("VM2Base", #[vm2NamePath], #[])] #["VM2Base"] #["VM2Base"]
+  let whyNH ← cliWhy reqDir "vm2_name_hash" "forged Name.str hash on vm2Id"
+  -- `Name.hash` on a universe parameter name and on a binder name.
+  let lpNameOff := rU64 vm2Orig (idLpOff + 8) - vm2Base
+  let binderNameOff := rU64 vm2Orig (idTypeOff + 8) - vm2Base
+  let binLpName := binWhy (validateOleanBinaryChain `VM2Base
+    #[flipBit vm2Orig (lpNameOff + 24) 0] #[]) "forged Name.str hash on u"
+  let binBinderName := binWhy (validateOleanBinaryChain `VM2Base
+    #[flipBit vm2Orig (binderNameOff + 24) 0] #[]) "forged Name.str hash on α"
   IO.println s!"VM2_name_hash: bin={binErrTag (validateOleanBinaryChain `VM2Base #[nameHashFlip] #[])} ok={okNH}"
   IO.println s!"  tags={tagsNH}"
+  IO.println s!"  why={whyNH}"
+  IO.println s!"  levelParam={binLpName}"
+  IO.println s!"  binder={binBinderName}"
 
   -- V-M2d: Out-of-range DefinitionVal.safety = 7.
   let badSafety := vm2Orig.set! (idDefValOff + 40) 7
@@ -712,8 +964,31 @@ def runVM2 (ctx : HarnessCtx) : CoreM (Array Json) := do
   IO.FS.writeBinFile vm2SafePath badSafety
   let (_, okSF, _, tagsSF, _) ← runAuditorCLI leanBin runnerPath childPath sysroot
     reqDir "vm2_bad_safety" #[("VM2Base", #[vm2SafePath], #[])] #["VM2Base"] #["VM2Base"]
+  let whySF ← cliWhy reqDir "vm2_bad_safety" "out-of-range DefinitionVal.safety=7"
   IO.println s!"VM2_bad_safety: bin={binErrTag (validateOleanBinaryChain `VM2Base #[badSafety] #[])} ok={okSF}"
   IO.println s!"  tags={tagsSF}"
+  IO.println s!"  why={whySF}"
+
+  -- Other out-of-range scalars: `BinderInfo`, scalar `ReducibilityHints`,
+  -- the `ModuleData.isModule` byte, and an `Import` flag byte.
+  let impPtrs := arrElemsOf vm2Orig (rU64 vm2Orig (rootOffOf vm2Orig + 8))
+  let some imp0Ptr := impPtrs[0]? | throwError "VM2Base.olean has no imports"
+  let isModBytes := vm2Orig.set! (rootOffOf vm2Orig + 48) 2
+  let scalarRows : Array (String × ByteArray × String) := #[
+    ("binder_info", vm2Orig.set! (idTypeOff + 40) 9, "invalid BinderInfo scalar 9"),
+    ("reducibility_hints", wU64 vm2Orig (idDefValOff + 24) 11,
+      "invalid scalar ReducibilityHints 5"),
+    ("is_module", isModBytes, "invalid ModuleData.isModule Bool scalar byte"),
+    ("import_flag", vm2Orig.set! (imp0Ptr - vm2Base + 16) 2, "invalid Import header/Bool")]
+  let scalarBad := scalarRows.filterMap fun (label, bytes, needle) =>
+    if binWhy (validateOleanBinaryChain `VM2Base #[bytes] #[]) needle
+        == s!"malformedOleanRegion/{needle}" then none else some label
+  let isModDir := tmpDir / "vm2_is_module_byte"
+  IO.FS.createDirAll isModDir
+  IO.FS.writeBinFile (isModDir / "VM2Base.olean") isModBytes
+  pyCases := pyCases.push (mkPyCase "vm2_is_module_byte" "VM2Base"
+    #[isModDir / "VM2Base.olean"] #[] false "invalid isModule Bool scalar" "region_objects")
+  IO.println s!"VM2_scalar_ranges: n={scalarRows.size} bad={scalarBad}"
 
   -- V-M2e: Non-canonical LeanMPZ (zero top limb) & self-overlapping LeanMPZ.
   let some mpzOff := findMpzOff? vm2Orig | throwError "LeanMPZ not found in VM2Base.olean"
@@ -730,7 +1005,8 @@ def runVM2 (ctx : HarnessCtx) : CoreM (Array Json) := do
   IO.FS.writeBinFile vm2Mpz1Path mpzZeroTop
   let (_, okM1, _, tagsM1, _) ← runAuditorCLI leanBin runnerPath childPath sysroot
     reqDir "vm2_mpz_zerotop" #[("VM2Base", #[vm2Mpz1Path], #[])] #["VM2Base"] #["VM2Base"]
-  pyCases := pyCases.push (mkPyCase "vm2_mpz_zerotop" "VM2Base" #[vm2Mpz1Path] #[] false)
+  pyCases := pyCases.push (mkPyCase "vm2_mpz_zerotop" "VM2Base" #[vm2Mpz1Path] #[] false
+    "invalid object (tag 250)")
 
   let vm2Mpz2Dir := tmpDir / "vm2_mpz_overlap"
   IO.FS.createDirAll vm2Mpz2Dir
@@ -738,9 +1014,25 @@ def runVM2 (ctx : HarnessCtx) : CoreM (Array Json) := do
   IO.FS.writeBinFile vm2Mpz2Path mpzSelfOverlap
   let (_, okM2, _, tagsM2, _) ← runAuditorCLI leanBin runnerPath childPath sysroot
     reqDir "vm2_mpz_overlap" #[("VM2Base", #[vm2Mpz2Path], #[])] #["VM2Base"] #["VM2Base"]
-  pyCases := pyCases.push (mkPyCase "vm2_mpz_overlap" "VM2Base" #[vm2Mpz2Path] #[] false)
+  pyCases := pyCases.push (mkPyCase "vm2_mpz_overlap" "VM2Base" #[vm2Mpz2Path] #[] false
+    "invalid object (tag 250)")
+  let whyM1 ← cliWhy reqDir "vm2_mpz_zerotop" "invalid object (tag=250)"
+  let whyM2 ← cliWhy reqDir "vm2_mpz_overlap" "invalid object (tag=250)"
+  -- Typed `Nat` literal checks: a negative `LeanMPZ` and a boxed `LeanMPZ`
+  -- that fits a scalar are both non-canonical `Nat` encodings.
+  let binMpzNeg := binWhy (validateOleanBinaryChain `VM2Base
+    #[wU32 vm2Orig (mpzOff + 12) (4294967296 - mpzSize)] #[])
+    "non-canonical or negative Nat LeanMPZ"
+  let binMpzSmall := binWhy (validateOleanBinaryChain `VM2Base
+    #[wU32 vm2Orig (mpzOff + 12) 1] #[]) "non-canonical boxed Nat LeanMPZ below 2^63"
   IO.println s!"VM2_mpz_zeroTop: ok={okM1} tags={tagsM1}"
+  IO.println s!"  why={whyM1}"
   IO.println s!"VM2_mpz_overlap: ok={okM2} tags={tagsM2}"
+  IO.println s!"  why={whyM2}"
+  IO.println s!"VM2_mpz_negative_nat:"
+  IO.println s!"  bin={binMpzNeg}"
+  IO.println s!"VM2_mpz_boxed_small_nat:"
+  IO.println s!"  bin={binMpzSmall}"
 
   -- V-M2f: Twin forged child Expr.Data behind an Expr.equal twin,
   -- loaded from a real patched .olean (zero unsafe casts).
@@ -775,7 +1067,47 @@ def runVM2 (ctx : HarnessCtx) : CoreM (Array Json) := do
   let exprEq : Bool := Expr.equal honestLam badLam
   let keyEq : Bool := (StrictExprKey.mk honestLam) == (StrictExprKey.mk badLam)
   let pairRes := binErrTag (validateExprInMemory (.app honestLam badLam))
+  -- Controls: the loaded child really carries the forged bit, an all-honest
+  -- pair passes, and the forged twin is caught in either order, on its own,
+  -- by the pointer-linear scan, and by the pre-import binary validator.
+  let childForged : Bool :=
+    badLam.bindingDomain!.hasFVar && !honestLam.bindingDomain!.hasFVar
+  let honestPair := binErrTag (validateExprInMemory (.app honestLam honestLam))
+  let revRes := binErrTag (validateExprInMemory (.app badLam honestLam))
+  let aloneRes := binErrTag (validateExprInMemory badLam)
+  let scanRes := binErrTag (exprIntegrityScan (.app honestLam badLam))
+  let binTwinHonest := binErrTag (validateOleanBinaryChain `VM2Twin #[twinOrig] #[])
+  let binTwin := binWhy (validateOleanBinaryChain `VM2Twin #[twinPatched] #[])
+    "forged Expr.m_data (tag=4)"
   IO.println s!"VM2_twin_child: topEq={topDataEq} eq={exprEq} keyEq={keyEq} res={pairRes}"
+  IO.println s!"  childForged={childForged} honestPair={honestPair} untamperedBin={binTwinHonest}"
+  IO.println s!"  rev={revRes} alone={aloneRes}"
+  IO.println s!"  scan={scanRes}"
+  IO.println s!"  bin={binTwin}"
+
+  -- V-M2f2: In-range `DefinitionVal.safety` flips (`safe` -> `unsafe` on
+  -- `vm2Id`, `safe` -> `partial` on `twinFn`) are well-formed binaries that
+  -- the live audit still rejects after import.
+  let twinDefSafetyOff := twinDefValOff + 40
+  let safetyDir := tmpDir / "vm2_safety_in_range"
+  IO.FS.createDirAll safetyDir
+  let unsafeBytes := vm2Orig.set! (idDefValOff + 40) 0
+  let partialBytes := twinOrig.set! twinDefSafetyOff 2
+  IO.FS.writeBinFile (safetyDir / "VM2Base.olean") unsafeBytes
+  IO.FS.writeBinFile (safetyDir / "VM2Twin.olean") partialBytes
+  let binUnsafe := binErrTag (validateOleanBinaryChain `VM2Base #[unsafeBytes] #[])
+  let binPartial := binErrTag (validateOleanBinaryChain `VM2Twin #[partialBytes] #[])
+  let (_, okSR, _, tagsSR, _) ← runAuditorCLI leanBin runnerPath childPath sysroot
+    reqDir "vm2_safety_in_range"
+    #[("VM2Base", #[safetyDir / "VM2Base.olean"], #[]),
+      ("VM2Twin", #[safetyDir / "VM2Twin.olean"], #[])]
+    #["VM2Base", "VM2Twin"] #["VM2Base", "VM2Twin"]
+  let whyUnsafe ← cliWhy reqDir "vm2_safety_in_range" "vm2Id (VM2Base): unsafe declaration"
+  let whyPartial ← cliWhy reqDir "vm2_safety_in_range" "twinFn (VM2Twin): partial declaration"
+  IO.println s!"VM2_safety_in_range: bin={binUnsafe}/{binPartial} ok={okSR}"
+  IO.println s!"  tags={tagsSR}"
+  IO.println s!"  why={whyUnsafe}"
+  IO.println s!"  why={whyPartial}"
 
   -- V-M2g: In-memory duplicate levelParams & unbound Level.param.
   let ciDupLp : ConstantInfo := .axiomInfo {
@@ -797,14 +1129,20 @@ def runVM2 (ctx : HarnessCtx) : CoreM (Array Json) := do
     for _ in [0 : 40] do
       e := .app e e
     return e
-  let t0Dag ← IO.monoMsNow
   let dagExprOk := (validateExprInMemory dag40).isOk
   let dagFreshOk := match scanExprKernelFresh dag40 with | .ok none => true | _ => false
   let dagCi : ConstantInfo := .axiomInfo {
     name := `dag40Decl, levelParams := [], type := dag40, isUnsafe := false
   }
   let dagLpOk := (validateDeclLevelParams dagCi `TestMod).isOk
-  let dagFast : Bool := decide ((← IO.monoMsNow) - t0Dag < 2000)
+  -- Deterministic linearity evidence (no wall clock): the DAG has 41 distinct
+  -- nodes but 2^40 paths, so the fuel-charged passes must succeed within a
+  -- small fixed fuel budget, and fuel is really charged (a smaller budget
+  -- fails closed).
+  let dagLinear : Bool :=
+    (validateExprInMemoryCore dag40 none none true false 128).isOk &&
+    (validateDeclLevelParams dagCi `TestMod 64).isOk &&
+    binErrTag (validateExprInMemoryCore dag40 none none true false 100) == "auditFuelExhausted"
 
   let bigLvl : Level := Id.run do
     let mut l : Level := .zero
@@ -845,7 +1183,7 @@ def runVM2 (ctx : HarnessCtx) : CoreM (Array Json) := do
   let f0Lp := binErrTag (validateDeclLevelParams cleanCi `TestMod 0)
   let f0Fresh := binErrTag (scanExprKernelFresh (.sort .zero) 0)
   let f0Lctx := binErrTag (validateLocalContextCore (LocalContext.empty.mkLocalDecl ⟨`x⟩ `x (.const ``Nat [])) 0)
-  IO.println s!"VM2_dag40_linear: expr={dagExprOk} fresh={dagFreshOk} lp={dagLpOk} fast={dagFast}"
+  IO.println s!"VM2_dag40_linear: expr={dagExprOk} fresh={dagFreshOk} lp={dagLpOk} fuelBounded={dagLinear}"
   IO.println s!"VM2_caps_1: lvl={bigLvlRes} stx={bigStxRes}"
   IO.println s!"VM2_caps_2: mdStx={bigMdStxRes} mdEnt={bigMdEntRes}"
   IO.println s!"VM2_caps_3: name={bigNameRes} nameFresh={bigNameFreshRes}"
@@ -864,36 +1202,82 @@ def runVU3 (ctx : HarnessCtx) : CoreM (Array Json) := do
   compileFixture leanBin vu3Src "VU3Base"
     ("prelude\nimport Init.Prelude\n" ++
      "def vu3StrLit : String := \"ABCDEFGH\"\n" ++
-     "def vu3NameTarget : Nat := 1\n") childPath
+     "def vu3NameTarget : Nat := 1\n" ++
+     "/-- DOCSTRTOK -/\ndef vu3Doc : Nat := 2\n" ++
+     "def vu3Multi : String := \"h€😀é\"\n") childPath
   let vu3Orig ← IO.FS.readBinFile (vu3Src / "VU3Base.olean")
   pyCases := pyCases.push (mkPyCase "vu3_honest_control" "VU3Base" #[vu3Src / "VU3Base.olean"] #[] true)
+  let binVu3Honest := binErrTag (validateOleanBinaryChain `VU3Base #[vu3Orig] #[])
+  IO.println s!"VU3_untampered_bin: {binVu3Honest}"
 
   let some strLitOff := findStringOff? vu3Orig "ABCDEFGH"
     | throwError "ABCDEFGH string literal not found in VU3Base.olean"
   let some nameStrOff := findStringOff? vu3Orig "vu3NameTarget"
     | throwError "vu3NameTarget string not found in VU3Base.olean"
+  -- The docstring lives only in `ModuleData.entries` (no kernel constant).
+  let some docStrOff := findStringContaining? vu3Orig "DOCSTRTOK"
+    | throwError "DOCSTRTOK docstring not found in VU3Base.olean"
+  let strSize := rU64 vu3Orig (strLitOff + 8)
+  let strCap := rU64 vu3Orig (strLitOff + 16)
 
-  let utf8Vectors : Array (String × ByteArray) := #[
-    ("lone_surrogate", patchStringBytes vu3Orig strLitOff #[0xED, 0xA0, 0x80] 1),
-    ("trunc_3byte_e282", patchStringBytes vu3Orig strLitOff #[0xE2, 0x82] 1),
-    ("overlong_c0af", patchStringBytes vu3Orig strLitOff #[0xC0, 0xAF] 1),
-    ("invalid_lead_ff", patchStringBytes vu3Orig strLitOff #[0xFF] 1),
-    ("stray_cont_80", patchStringBytes vu3Orig strLitOff #[0x80] 1),
-    ("embedded_nul", patchStringBytes vu3Orig strLitOff #[0x41, 0x00, 0x42] 3),
-    ("mlength_mismatch", wU64 vu3Orig (strLitOff + 24) 99),
-    ("name_str_surrogate", patchStringBytes vu3Orig nameStrOff #[0xED, 0xA0, 0x80] 1)
+  -- (label, Lean reason, Python reason, tampered bytes, run the isolated CLI)
+  let surrL := "surrogate 3-byte UTF-8 sequence"
+  let surrP := "surrogate 3-byte UTF-8"
+  let shapeL := "invalid object (tag=249)"
+  let shapeP := "invalid object (tag 249)"
+  let utf8Vectors : Array (String × String × String × ByteArray × Bool) := #[
+    ("lone_surrogate", surrL, surrP,
+      patchStringBytes vu3Orig strLitOff #[0xED, 0xA0, 0x80] 1, true),
+    ("trunc_3byte_e282", "truncated 3-byte UTF-8 sequence", "truncated 3-byte UTF-8 sequence",
+      patchStringBytes vu3Orig strLitOff #[0xE2, 0x82] 1, true),
+    ("overlong_c0af", "stray continuation byte 192", "stray continuation byte 0xc0",
+      patchStringBytes vu3Orig strLitOff #[0xC0, 0xAF] 1, true),
+    ("invalid_lead_ff", "stray continuation byte 255", "stray continuation byte 0xff",
+      patchStringBytes vu3Orig strLitOff #[0xFF] 1, true),
+    ("stray_cont_80", "stray continuation byte 128", "stray continuation byte 0x80",
+      patchStringBytes vu3Orig strLitOff #[0x80] 1, true),
+    ("embedded_nul", "embedded NUL byte", "embedded NUL byte",
+      patchStringBytes vu3Orig strLitOff #[0x41, 0x00, 0x42] 3, true),
+    ("mlength_mismatch", "m_length=99 != UTF-8 scalar count 8",
+      "m_length 99 != UTF-8 scalar count 8", wU64 vu3Orig (strLitOff + 24) 99, true),
+    ("name_str_surrogate", surrL, surrP,
+      patchStringBytes vu3Orig nameStrOff #[0xED, 0xA0, 0x80] 1, true),
+    ("entries_docstring_surrogate", surrL, surrP,
+      patchStringBytes vu3Orig docStrOff #[0xED, 0xA0, 0x80] 1, true),
+    ("trunc_4byte_f09f98", "truncated 4-byte UTF-8 sequence", "truncated 4-byte UTF-8 sequence",
+      patchStringBytes vu3Orig strLitOff #[0xF0, 0x9F, 0x98] 1, false),
+    ("no_nul_terminator", shapeL, shapeP,
+      vu3Orig.set! (strLitOff + 32 + strSize - 1) 0x58, false),
+    ("size_gt_capacity", shapeL, shapeP,
+      wU64 vu3Orig (strLitOff + 8) (strCap + 1), false),
+    ("capacity_past_region", shapeL, shapeP,
+      wU64 vu3Orig (strLitOff + 16) (1 <<< 40), false)
   ]
-  for (vLabel, vBytes) in utf8Vectors do
+  for (vLabel, whyLean, whyPy, vBytes, runCli) in utf8Vectors do
     let cDir := tmpDir / s!"vu3_{vLabel}"
     IO.FS.createDirAll cDir
     let cPath := cDir / "VU3Base.olean"
     IO.FS.writeBinFile cPath vBytes
-    let binTag := binErrTag (validateOleanBinaryChain `VU3Base #[vBytes] #[])
-    let (rc, ok, cat, tags, _) ← runAuditorCLI leanBin runnerPath childPath sysroot
-      reqDir s!"vu3_{vLabel}" #[("VU3Base", #[cPath], #[])] #["VU3Base"] #["VU3Base"]
-    pyCases := pyCases.push (mkPyCase s!"vu3_{vLabel}" "VU3Base" #[cPath] #[] false)
-    IO.println s!"VU3_{vLabel}: bin={binTag} rc={rc} ok={ok} cat={cat}"
-    IO.println s!"  tags={tags}"
+    let binRes := binWhy (validateOleanBinaryChain `VU3Base #[vBytes] #[]) whyLean
+    pyCases := pyCases.push
+      (mkPyCase s!"vu3_{vLabel}" "VU3Base" #[cPath] #[] false whyPy "vu3_strings")
+    if runCli then
+      let (rc, ok, cat, tags, _) ← runAuditorCLI leanBin runnerPath childPath sysroot
+        reqDir s!"vu3_{vLabel}" #[("VU3Base", #[cPath], #[])] #["VU3Base"] #["VU3Base"]
+      let why ← cliWhy reqDir s!"vu3_{vLabel}" whyLean
+      IO.println s!"VU3_{vLabel}: rc={rc} ok={ok} cat={cat}"
+      IO.println s!"  bin={binRes}"
+      IO.println s!"  tags={tags} why={why == whyLean}"
+    else
+      IO.println s!"VU3_{vLabel}:"
+      IO.println s!"  bin={binRes}"
+
+  -- A VALID multi-byte UTF-8 replacement of the literal passes the string
+  -- checks but breaks the literal's hash binding in `Expr.Data`.
+  let swapBytes := patchStringBytes vu3Orig strLitOff #[0xE2, 0x82, 0xAC, 0xC3, 0xA9] 2
+  let binSwap := binWhy (validateOleanBinaryChain `VU3Base #[swapBytes] #[])
+    "forged Expr.m_data (tag=9)"
+  IO.println s!"VU3_valid_utf8_swap: bin={binSwap}"
 
   -- V-U3 MData.ofSyntax UTF-8 tamper on a real compiled .olean.
   compileFixture leanBin vu3Src "VU3MData"
@@ -916,9 +1300,12 @@ def runVU3 (ctx : HarnessCtx) : CoreM (Array Json) := do
   let binMdSurr := binErrTag (validateOleanBinaryChain `VU3MData #[vu3MdSurr] #[])
   let (rcMd, okMd, catMd, tagsMd, _) ← runAuditorCLI leanBin runnerPath childPath sysroot
     reqDir "vu3_mdata_ofsyntax" #[("VU3MData", #[vu3MdPath], #[])] #["VU3MData"] #["VU3MData"]
-  pyCases := pyCases.push (mkPyCase "vu3_mdata_ofsyntax" "VU3MData" #[vu3MdPath] #[] false)
+  let whyMd ← cliWhy reqDir "vu3_mdata_ofsyntax" "surrogate 3-byte UTF-8 sequence"
+  pyCases := pyCases.push (mkPyCase "vu3_mdata_ofsyntax" "VU3MData" #[vu3MdPath] #[] false
+    "surrogate 3-byte UTF-8")
   IO.println s!"VU3_mdata_surr: hon={binMdHon} bin={binMdSurr} rc={rcMd} ok={okMd} cat={catMd}"
   IO.println s!"  tags={tagsMd}"
+  IO.println s!"  why={whyMd}"
 
   -- V-U3 Runtime-only tag 245 (LeanClosure) inside ModuleData.entries (slot 4).
   let entPtrs := arrElemsOf vu3Orig (rU64 vu3Orig (rootOffOf vu3Orig + 40))
@@ -931,9 +1318,36 @@ def runVU3 (ctx : HarnessCtx) : CoreM (Array Json) := do
   let bin245 := binErrTag (validateOleanBinaryChain `VU3Base #[tag245Bytes] #[])
   let (rc245, ok245, cat245, tags245, _) ← runAuditorCLI leanBin runnerPath childPath sysroot
     reqDir "vu3_tag245_entries" #[("VU3Base", #[tag245Path], #[])] #["VU3Base"] #["VU3Base"]
-  pyCases := pyCases.push (mkPyCase "vu3_tag245_entries" "VU3Base" #[tag245Path] #[] false)
+  let why245 ← cliWhy reqDir "vu3_tag245_entries" "invalid object (tag=245)"
+  pyCases := pyCases.push (mkPyCase "vu3_tag245_entries" "VU3Base" #[tag245Path] #[] false
+    "invalid object (tag 245)")
   IO.println s!"VU3_tag245_entries: bin={bin245} rc={rc245} ok={ok245} cat={cat245}"
   IO.println s!"  tags={tags245}"
+  IO.println s!"  why={why245}"
+
+  -- Every runtime-only object tag (244, 245, 247, 251..255) and a non-zero
+  -- reference count are rejected on the same `ModuleData.entries` object.
+  let mut rtRejected := 0
+  for t in [244, 245, 247, 251, 252, 253, 254, 255] do
+    let tBytes := vu3Orig.set! (entPairOff + 7) t.toUInt8
+    let needle := s!"invalid object (tag={t})"
+    if binWhy (validateOleanBinaryChain `VU3Base #[tBytes] #[]) needle
+        == s!"malformedOleanRegion/{needle}" then
+      rtRejected := rtRejected + 1
+    let tDir := tmpDir / s!"vu3_rt_tag_{t}"
+    IO.FS.createDirAll tDir
+    IO.FS.writeBinFile (tDir / "VU3Base.olean") tBytes
+    pyCases := pyCases.push (mkPyCase s!"vu3_rt_tag_{t}" "VU3Base" #[tDir / "VU3Base.olean"]
+      #[] false s!"invalid object (tag {t})" "region_objects")
+  let rcBytes := wU32 vu3Orig entPairOff 1
+  let rcDir := tmpDir / "vu3_nonzero_rc"
+  IO.FS.createDirAll rcDir
+  IO.FS.writeBinFile (rcDir / "VU3Base.olean") rcBytes
+  pyCases := pyCases.push (mkPyCase "vu3_nonzero_rc" "VU3Base" #[rcDir / "VU3Base.olean"]
+    #[] false "invalid object (tag 0)" "region_objects")
+  let binRc := binWhy (validateOleanBinaryChain `VU3Base #[rcBytes] #[]) "invalid object (tag=0)"
+  IO.println s!"VU3_runtime_tags: rejected={rtRejected}/8"
+  IO.println s!"VU3_nonzero_rc: bin={binRc}"
 
   -- V-U3 direct validateUtf8Slice / validateStringUtf8 / validateMDataInMemory.
   let okU0 := exceptOkEq (validateUtf8Slice "".toUTF8 0 0) 0
@@ -976,15 +1390,79 @@ def runVF4 (ctx : HarnessCtx) : CoreM (Array Json) := do
   compileFixture leanBin vf4Src "VF4Level"
     "prelude\nimport Init.Prelude\ndef vf4Level.{_kernel_fresh_u} (α : Sort _kernel_fresh_u) (x : α) : α := x\n" childPath
 
-  for m in #["VF4Decl", "VF4Binder", "VF4Level"] do
+  for (m, needle) in #[
+      ("VF4Decl", "declaration name carries forbidden _kernel_fresh component"),
+      ("VF4Binder", "expression carries forbidden _kernel_fresh name _kernel_fresh_x"),
+      ("VF4Level", "level parameter _kernel_fresh_u carries forbidden _kernel_fresh")] do
     let (rc, ok, cat, tags, _) ← runAuditorCLI leanBin runnerPath childPath sysroot
       reqDir s!"vf4_{m}" #[(m, #[vf4Src / s!"{m}.olean"], #[])] #[m] #[m]
+    let why ← cliWhy reqDir s!"vf4_{m}" needle
     IO.println s!"VF4_live_{m}: rc={rc} ok={ok} cat={cat} tags={tags}"
+    IO.println s!"  why={why}"
+
+  -- V-F4 near misses: only the reserved `_kernel_fresh` prefix is banned.
+  -- `VF4Near` joins the untampered live batch as a false-positive control.
+  compileFixture leanBin vf4Src "VF4Near"
+    ("prelude\nimport Init.Prelude\n" ++
+     "def kernel_fresh (x_kernel_fresh : Nat) : Nat := x_kernel_fresh\n" ++
+     "def vf4Near.{kernel_fresh_u} (α : Sort kernel_fresh_u) (x : α) : α := x\n") childPath
+  let nearClean := [`kernel_fresh, `_kernel_fres, `x_kernel_fresh,
+    (Name.anonymous.str "_kernel").num 0].all (!hasKernelFreshComponent ·)
+  let nearHits := [`_kernel_fresh, (Name.anonymous.str "_kernel_fresh").num 0,
+    `Foo._kernel_fresh_x.bar].all hasKernelFreshComponent
+  let nearExprOk := (validateExprInMemory
+    (.lam `kernel_fresh_b (.const ``Nat []) (.bvar 0) .default)).isOk
+  IO.println s!"VF4_near_miss: clean={nearClean} hits={nearHits} expr={nearExprOk}"
+
+  -- V-F4 live `lean4#16767` payload: a stored theorem whose statement is
+  -- `(fun x : Bool => fvar _kernel_fresh.0) = (fun x => x)`, "proved" by
+  -- `Eq.refl` and admitted into the fixture without kernel type checking.
+  compileFixture leanBin vf4Src "VF4Payload"
+    ("import Lean.Elab.Command\nopen Lean\n" ++
+     "set_option debug.skipKernelTC true in\n" ++
+     "run_cmd Elab.Command.liftCoreM do\n" ++
+     "  let fv := Expr.fvar ⟨(Name.anonymous.str \"_kernel_fresh\").num 0⟩\n" ++
+     "  let bb := Expr.forallE `x (mkConst ``Bool) (mkConst ``Bool) .default\n" ++
+     "  let lhs := Expr.lam `x (mkConst ``Bool) fv .default\n" ++
+     "  let rhs := Expr.lam `x (mkConst ``Bool) (.bvar 0) .default\n" ++
+     "  let ty := mkApp3 (mkConst ``Eq [levelOne]) bb lhs rhs\n" ++
+     "  let pf := mkApp2 (mkConst ``Eq.refl [levelOne]) bb rhs\n" ++
+     "  addDecl (.thmDecl {\n" ++
+     "    name := `vf4Payload, levelParams := [], type := ty, value := pf })\n") childPath
+  let plOrig ← IO.FS.readBinFile (vf4Src / "VF4Payload.olean")
+  let binPl := binErrTag (validateOleanBinaryChain `VF4Payload #[plOrig] #[])
+  let (rcPl, okPl, catPl, tagsPl, _) ← runAuditorCLI leanBin runnerPath childPath sysroot
+    reqDir "vf4_payload" #[("VF4Payload", #[vf4Src / "VF4Payload.olean"], #[])]
+    #["VF4Payload"] #["VF4Payload"] (toolchainRoots := #["Init", "Std", "Lean"])
+  let whyPl ← cliWhy reqDir "vf4_payload"
+    "vf4Payload (VF4Payload): expression carries forbidden _kernel_fresh name"
+  let whyPlOpen ← cliWhy reqDir "vf4_payload" "open expression in stored declaration"
+  -- Hiding the free variable (clearing `hasFVar` consistently on the `fvar`
+  -- and on every ancestor in the statement) is caught before import.
+  let plBase := baseAddrOf plOrig
+  let some plThmValOff := findConstValOff? plOrig `vf4Payload
+    | throwError "vf4Payload not found in VF4Payload.olean"
+  let plCvOff := rU64 plOrig (plThmValOff + 8) - plBase
+  let (plHidden, plCleared) := clearHasFVar plOrig (rU64 plOrig (plCvOff + 24))
+  let binPlHidden := binWhy (validateOleanBinaryChain `VF4Payload #[plHidden] #[])
+    "forged Expr.m_data (tag=1)"
+  IO.println s!"VF4_payload_live: bin={binPl} rc={rcPl} ok={okPl} cat={catPl}"
+  IO.println s!"  tags={tagsPl}"
+  IO.println s!"  why={whyPl}"
+  IO.println s!"  why={whyPlOpen}"
+  IO.println s!"VF4_payload_hidden_fvar: cleared={plCleared}"
+  IO.println s!"  bin={binPlHidden}"
 
   -- V-F4 direct empty-LocalContext lean4#16767 exploit & syntactic positions.
   let kfLhs : Expr :=
     .lam `x (.const ``Bool []) (.fvar ⟨(Name.anonymous.str "_kernel_fresh").num 0⟩) .default
   let kfRhs : Expr := .lam `x (.const ``Bool []) (.bvar 0) .default
+  -- Exploit witness on the pinned toolchain: the UNGUARDED kernel accepts the
+  -- collision as a definitional equality; every guarded entry point refuses.
+  let rawDefEq := match Kernel.isDefEq env LocalContext.empty kfLhs kfRhs with
+    | .ok b => toString b
+    | .error _ => "error"
+  IO.println s!"VF4_empty_lctx_0: unguardedKernelIsDefEq={rawDefEq}"
   let kfQueryTag := binErrTag (validateKernelQuery LocalContext.empty #[kfLhs, kfRhs])
   let kfDefEqTag := binErrTag (safeKernelIsDefEq env LocalContext.empty kfLhs kfRhs)
   let kfCheckTag := binErrTag (safeKernelCheck env LocalContext.empty kfLhs)
@@ -1064,6 +1542,18 @@ def runVF4 (ctx : HarnessCtx) : CoreM (Array Json) := do
   IO.println s!"VF4_honest_control: lctx={hcValid} check={hcCheck} isDefEq={hcDefEq} whnf={hcWhnf}"
   return #[]
 
+/-- Positive control: every untampered single-part fixture base (plus the
+`_kernel_fresh` near-miss fixture) passes the full live audit in one request,
+so each negative case fails only because of its tamper. -/
+def runUntamperedBatch (ctx : HarnessCtx) : CoreM Unit := do
+  let { tmpDir, sysroot, childPath, leanBin, runnerPath, reqDir, .. } := ctx
+  let mods : Array (String × String) := #[("VQ1Alias", "vq1_src"), ("VM2Base", "vm2_src"),
+    ("VM2Twin", "vm2_src"), ("VU3Base", "vu3_src"), ("VF4Near", "vf4_src")]
+  let (rc, ok, _, tags, rep) ← runAuditorCLI leanBin runnerPath childPath sysroot reqDir
+    "untampered_batch" (mods.map fun (m, d) => (m, #[tmpDir / d / s!"{m}.olean"], #[]))
+    (mods.map (·.1)) (mods.map (·.1))
+  IO.println s!"UNTAMPERED_batch: n={mods.size} rc={rc} ok={ok} replay={rep} tags={tags}"
+
 def runVS5 (ctx : HarnessCtx) : CoreM (Array Json) := do
   let { tmpDir, sysroot, childPath, leanBin, runnerPath, reqDir, .. } := ctx
   let mut pyCases : Array Json := #[]
@@ -1077,14 +1567,32 @@ def runVS5 (ctx : HarnessCtx) : CoreM (Array Json) := do
     "prelude\nimport Init.Prelude\n@[export vs5_exp_sym] def vs5Exported (n : Nat) : Nat := n\n" vs5Path
   let (_, okExp, _, tagsExp, _) ← runAuditorCLI leanBin runnerPath childPath sysroot
     reqDir "vs5_export" #[("VS5Export", #[vs5Src / "VS5Export.olean"], #[])] #["VS5Export"] #["VS5Export"]
-  IO.println s!"VS5_export_attr: ok={okExp} tags={tagsExp}"
+  let whyExp ← cliWhy reqDir "vs5_export" "@[export vs5_exp_sym] is forbidden"
+  IO.println s!"VS5_export_attr: ok={okExp}"
+  IO.println s!"  tags={tagsExp}"
+  IO.println s!"  why={whyExp}"
+
+  -- V-S5a2: Live compiled `module`-system file with a real `@[export]`.
+  compileFixture leanBin vs5Src "VS5ModExport"
+    ("module\nprelude\npublic import Init.Prelude\n" ++
+     "@[export vs5_mod_exp_sym] public def vs5ModExported (n : Nat) : Nat := n\n") vs5Path
+  let (mexpOls, mexpIrs) ← copyModParts vs5Src (tmpDir / "vs5_mod_export") "VS5ModExport" true
+  let (_, okMExp, _, tagsMExp, _) ← runAuditorCLI leanBin runnerPath childPath sysroot
+    reqDir "vs5_mod_export" #[("VS5ModExport", mexpOls, mexpIrs)]
+    #["VS5ModExport"] #["VS5ModExport"]
+  let whyMExp ← cliWhy reqDir "vs5_mod_export" "@[export vs5_mod_exp_sym] is forbidden"
+  IO.println s!"VS5_module_export_attr: ok={okMExp}"
+  IO.println s!"  tags={tagsMExp}"
+  IO.println s!"  why={whyMExp}"
 
   -- V-S5b: Live compiled module declaring unannotated `main`.
   compileFixture leanBin vs5Src "VS5Main"
     "prelude\nimport Init.System.IO\ndef main : IO Unit := pure ()\n" vs5Path
   let (_, okMain, _, tagsMain, _) ← runAuditorCLI leanBin runnerPath childPath sysroot
     reqDir "vs5_main" #[("VS5Main", #[vs5Src / "VS5Main.olean"], #[])] #["VS5Main"] #["VS5Main"]
+  let whyMain ← cliWhy reqDir "vs5_main" "unannotated `main` declaration"
   IO.println s!"VS5_unannotated_main: ok={okMain} tags={tagsMain}"
+  IO.println s!"  why={whyMain}"
 
   -- V-S5c: Honest 5-part `module` positive control (recursive apply + lambda).
   compileFixture leanBin vs5Src "VS5ModClean"
@@ -1109,8 +1617,12 @@ def runVS5 (ctx : HarnessCtx) : CoreM (Array Json) := do
   IO.FS.writeBinFile fwdOls[0]! fwdPatched
   let (_, okFwd, _, tagsFwd, _) ← runAuditorCLI leanBin runnerPath childPath sysroot
     reqDir "vm2_fwd_ptr" #[("VS5ModClean", fwdOls, fwdIrs)] #["VS5ModClean"] #["VS5ModClean"]
-  pyCases := pyCases.push (mkPyCase "vm2_fwd_ptr" "VS5ModClean" fwdOls fwdIrs false)
-  IO.println s!"VM2_forward_layer_ptr: ok={okFwd} tags={tagsFwd}"
+  pyCases := pyCases.push (mkPyCase "vm2_fwd_ptr" "VS5ModClean" fwdOls fwdIrs false
+    "escapes the region")
+  let whyFwd ← cliWhy reqDir "vm2_fwd_ptr" "out-of-region pointer"
+  IO.println s!"VM2_forward_layer_ptr: ok={okFwd}"
+  IO.println s!"  tags={tagsFwd}"
+  IO.println s!"  why={whyFwd}"
 
   -- V-S5d: Forged `.ir` `Lean.exportAttr` on clean 5-part `module`.
   let (irExpOls, irExpIrs) ← copyModParts vs5Src (tmpDir / "vs5_ir_export") "VS5ModClean" true
@@ -1129,8 +1641,10 @@ def runVS5 (ctx : HarnessCtx) : CoreM (Array Json) := do
   IO.FS.writeBinFile irExpIrs[1]! irWithExport
   let (_, okIrExp, _, tagsIrExp, _) ← runAuditorCLI leanBin runnerPath childPath sysroot
     reqDir "vs5_ir_export" #[("VS5ModClean", irExpOls, irExpIrs)] #["VS5ModClean"] #["VS5ModClean"]
+  let whyIrExp ← cliWhy reqDir "vs5_ir_export" "@[export vs5_forged_ir_sym] is forbidden"
   IO.println s!"VS5_ir_exportAttr: ok={okIrExp}"
   IO.println s!"  tags={tagsIrExp}"
+  IO.println s!"  why={whyIrExp}"
 
   -- V-S5e: Non-empty `.ir` `constNames` (relocated .olean placed as .ir).
   let (nonEmpOls, nonEmpIrs) ← copyModParts vs5Src (tmpDir / "vs5_ir_nonempty_consts") "VS5ModClean" true
@@ -1147,7 +1661,11 @@ def runVS5 (ctx : HarnessCtx) : CoreM (Array Json) := do
   IO.FS.writeBinFile nonEmpIrs[1]! relocDonor
   let (_, okNonEmp, _, tagsNonEmp, _) ← runAuditorCLI leanBin runnerPath childPath sysroot
     reqDir "vs5_ir_nonempty_consts" #[("VS5ModClean", nonEmpOls, nonEmpIrs)] #["VS5ModClean"] #["VS5ModClean"]
-  IO.println s!"VS5_ir_nonempty_consts: ok={okNonEmp} tags={tagsNonEmp}"
+  let whyNonEmp ← cliWhy reqDir "vs5_ir_nonempty_consts"
+    "IR artifact part carries 2 unexpected kernel constant(s)"
+  IO.println s!"VS5_ir_nonempty_consts: ok={okNonEmp}"
+  IO.println s!"  tags={tagsNonEmp}"
+  IO.println s!"  why={whyNonEmp}"
 
   -- V-S5f: Cross-module `.ir` `extraConstNames` foreign hijack, duplicate
   -- `extraConstNames`, duplicate `IR.Decl`, and foreign `IR.Decl`.
@@ -1171,6 +1689,14 @@ def runVS5 (ctx : HarnessCtx) : CoreM (Array Json) := do
   let oldExtras := arrElemsOf hijackIrOrig (rU64 hijackIrOrig (rootOffOf hijackIrOrig + 32))
   if oldExtras.size < 2 then
     throwError s!"expected >=2 extraConstNames in VS5Hijack.ir, got {oldExtras.size}"
+
+  -- 0. Positive control: the untampered cross-module pair passes.
+  let (hj0Ols, hj0Irs) ← copyModParts vs5Src (tmpDir / "vs5_hj_untampered") "VS5Hijack" true
+  let (rcHj0, okHj0, _, tagsHj0, repHj0) ← runAuditorCLI leanBin runnerPath childPath sysroot
+    reqDir "vs5_hj_untampered"
+    #[("VS5Victim", vicOls, vicIrs), ("VS5Hijack", hj0Ols, hj0Irs)]
+    #["VS5Victim", "VS5Hijack"] #["VS5Victim", "VS5Hijack"]
+  IO.println s!"VS5_ir_pair_untampered: rc={rcHj0} ok={okHj0} replay={repHj0} tags={tagsHj0}"
 
   -- 1. Foreign extraConstNames hijack (append `vs5VictimFn` into .ir).
   let (hj1Ols, hj1Irs) ← copyModParts vs5Src (tmpDir / "vs5_hj_foreign_extra") "VS5Hijack" true
@@ -1233,12 +1759,39 @@ def runVS5 (ctx : HarnessCtx) : CoreM (Array Json) := do
     #[("VS5Victim", vicOls, vicIrs), ("VS5Hijack", hj4Ols, hj4Irs)]
     #["VS5Victim", "VS5Hijack"] #["VS5Victim", "VS5Hijack"]
 
+  -- 5. Forged `Name.hash` on the foreign callee inside an `.ir` function body
+  -- (an object the pre-import validator does not type): the well-formed
+  -- binary is admitted to import and the live audit then fails closed.
+  let (hj5Ols, hj5Irs) ← copyModParts vs5Src (tmpDir / "vs5_hj_callee_hash") "VS5Hijack" true
+  let calleeNameOff := victimNamePtr - baseAddrOf hijackIrOrig
+  IO.FS.writeBinFile hj5Irs[1]! (flipBit hijackIrOrig (calleeNameOff + 24) 0)
+  let hj5OlBytes ← hj5Ols.mapM fun p => (IO.FS.readBinFile p : IO ByteArray)
+  let hj5IrBytes ← hj5Irs.mapM fun p => (IO.FS.readBinFile p : IO ByteArray)
+  let binHj5 := binErrTag (validateOleanBinaryChain `VS5Hijack hj5OlBytes hj5IrBytes)
+  let (_, okHj5, _, tagsHj5, _) ← runAuditorCLI leanBin runnerPath childPath sysroot
+    reqDir "vs5_hj_callee_hash"
+    #[("VS5Victim", vicOls, vicIrs), ("VS5Hijack", hj5Ols, hj5Irs)]
+    #["VS5Victim", "VS5Hijack"] #["VS5Victim", "VS5Hijack"]
+
+  let whyHj1 ← cliWhy reqDir "vs5_hj_foreign_extra"
+    "cross-module extraConstNames ownership hijacking for vs5VictimFn"
+  let whyHj2 ← cliWhy reqDir "vs5_hj_dup_extra" "intra-part duplicate extraConstNames entry"
+  let whyHj3 ← cliWhy reqDir "vs5_hj_dup_irdecl" "duplicate IR declaration entry in IR table"
+  let whyHj4 ← cliWhy reqDir "vs5_hj_foreign_irdecl"
+    "vs5VictimFn (VS5Hijack): foreign IR declaration not owned by its module"
+  let whyHj5 ← cliWhy reqDir "vs5_hj_callee_hash" "vs5VictimFn (VS5Hijack): IR callee of"
   IO.println s!"VS5_ir_foreign_extra: ok={okHj1}"
   IO.println s!"  tags={tagsHj1}"
+  IO.println s!"  why={whyHj1}"
   IO.println s!"VS5_ir_dup_extra: ok={okHj2} tags={tagsHj2}"
+  IO.println s!"  why={whyHj2}"
   IO.println s!"VS5_ir_dup_decl: ok={okHj3} tags={tagsHj3}"
+  IO.println s!"  why={whyHj3}"
   IO.println s!"VS5_ir_foreign_decl: ok={okHj4}"
   IO.println s!"  tags={tagsHj4}"
+  IO.println s!"  why={whyHj4}"
+  IO.println s!"VS5_ir_callee_name_hash: bin={binHj5} ok={okHj5} tags={tagsHj5}"
+  IO.println s!"  why={whyHj5}"
   return pyCases
 
 def runVN6 (ctx : HarnessCtx) : CoreM (Array Json) := do
@@ -1280,6 +1833,22 @@ def runVN6 (ctx : HarnessCtx) : CoreM (Array Json) := do
   IO.FS.writeBinFile n6ZeroPath n6Zeroed
   let (_, okN6Zero, _, tagsN6Zero, _) ← runAuditorCLI leanBin runnerPath childPath sysroot
     reqDir "vn6_zeroed_ext" #[("VN6Propext", #[n6ZeroPath], #[])] #["VN6Propext"] #["VN6Propext"]
+
+  -- V-N6a2: Over-claim: repoint the axiom-free `vn6A` entry at the `[propext]`
+  -- axiom array of `vn6UsesPropext` (one pointer field).
+  let mut vn6AEntryOff? : Option Nat := none
+  for itemPtr in axItems do
+    let io := itemPtr - n6Base
+    if decodeNameAt n6Orig (rU64 n6Orig (io + 8)) == some `vn6A then
+      vn6AEntryOff? := some io
+  let some vn6AEntryOff := vn6AEntryOff? | throwError "vn6A entry not found"
+  let n6Over := wU64 n6Orig (vn6AEntryOff + 16) (n6Base + propextAxArrOff)
+  let n6OverDir := tmpDir / "vn6_overclaim_ext"
+  IO.FS.createDirAll n6OverDir
+  let n6OverPath := n6OverDir / "VN6Propext.olean"
+  IO.FS.writeBinFile n6OverPath n6Over
+  let (_, okN6Over, _, tagsN6Over, _) ← runAuditorCLI leanBin runnerPath childPath sysroot
+    reqDir "vn6_overclaim_ext" #[("VN6Propext", #[n6OverPath], #[])] #["VN6Propext"] #["VN6Propext"]
 
   -- V-N6b: Unsorted / binSearch-poisoned exportedAxiomsExt (swap 0 and 1).
   let axArrOff := axArrPtr - n6Base
@@ -1332,17 +1901,43 @@ def runVN6 (ctx : HarnessCtx) : CoreM (Array Json) := do
   let (_, okN6mDel, _, tagsN6mDel, _) ← runAuditorCLI leanBin runnerPath childPath sysroot
     reqDir "vn6_mod_del_ext" #[("VN6Mod", n6mDelOls, n6mDelIrs)] #["VN6Mod"] #["VN6Mod"]
 
-  -- Also omit `vn6ModPropext` inside part-0 exportedAxiomsExt (table kept).
+  -- Omit ONLY the `vn6ModPropext` entry of the part-0 exportedAxiomsExt table
+  -- (the table and its `vn6ModKeep` entry stay intact).
   let (n6mOmOls, n6mOmIrs) ← copyModParts vn6Src (tmpDir / "vn6_mod_omit_decl") "VN6Mod" true
-  let omAxArrOff := rU64 n6mP0 (axExtPairPtr - n6mBase + 16) - n6mBase
-  IO.FS.writeBinFile n6mOmOls[0]! (wU64 n6mP0 (omAxArrOff + 8) 0)
+  let omAxArrPtr := rU64 n6mP0 (axExtPairPtr - n6mBase + 16)
+  let omAxArrOff := omAxArrPtr - n6mBase
+  let omItems := arrElemsOf n6mP0 omAxArrPtr
+  let omKept := omItems.filter fun it =>
+    decodeNameAt n6mP0 (rU64 n6mP0 (it - n6mBase + 8)) != some `vn6ModPropext
+  if omKept.size + 1 != omItems.size then
+    throwError "expected exactly one vn6ModPropext exportedAxiomsExt entry"
+  let mut n6mOmitted := wU64 n6mP0 (omAxArrOff + 8) omKept.size
+  for h : idx in [0 : omKept.size] do
+    n6mOmitted := wU64 n6mOmitted (omAxArrOff + 24 + 8 * idx) omKept[idx]
+  IO.FS.writeBinFile n6mOmOls[0]! n6mOmitted
   let (_, okN6mOm, _, tagsN6mOm, _) ← runAuditorCLI leanBin runnerPath childPath sysroot
     reqDir "vn6_mod_omit_decl" #[("VN6Mod", n6mOmOls, n6mOmIrs)] #["VN6Mod"] #["VN6Mod"]
 
+  let whyN6Zero ← cliWhy reqDir "vn6_zeroed_ext"
+    "mismatch for vn6UsesPropext: claimed=#[], expected=#[propext]"
+  let whyN6Over ← cliWhy reqDir "vn6_overclaim_ext"
+    "mismatch for vn6A: claimed=#[propext], expected=#[]"
+  let whyN6Swap ← cliWhy reqDir "vn6_unsorted_ext"
+    "unsorted or duplicate exportedAxiomsExt entry vn6UsesPropext after vn6A"
+  let whyN6mDel ← cliWhy reqDir "vn6_mod_del_ext"
+    "part-0 exportedAxiomsExt table is missing on non-empty module VN6Mod"
+  let whyN6mOm ← cliWhy reqDir "vn6_mod_omit_decl"
+    "part-0 exportedAxiomsExt omits exported declaration vn6ModPropext"
   IO.println s!"VN6_ext_1: hon={okN6Hon}/{repN6Hon} zero={okN6Zero} {tagsN6Zero}"
+  IO.println s!"  why={whyN6Zero}"
   IO.println s!"VN6_ext_2: swap={okN6Swap} {tagsN6Swap} modHon={okN6mHon}/{repN6mHon}"
+  IO.println s!"  why={whyN6Swap}"
   IO.println s!"VN6_ext_3: modDel={okN6mDel} {tagsN6mDel}"
+  IO.println s!"  why={whyN6mDel}"
   IO.println s!"VN6_ext_4: modOm={okN6mOm} {tagsN6mOm}"
+  IO.println s!"  why={whyN6mOm}"
+  IO.println s!"VN6_ext_5: over={okN6Over} {tagsN6Over}"
+  IO.println s!"  why={whyN6Over}"
 
   -- V-N6d: Live honest audit of `Anneal.NatBitwise` through OleanEnvAuditor
   -- and live classification of public theorem axiom regimes.
@@ -1382,6 +1977,63 @@ def runVN6 (ctx : HarnessCtx) : CoreM (Array Json) := do
   IO.println s!"VN6_natbitwise_2: free={hasFree} prop={hasProp} both={hasBoth} unexp={cUnexp}"
   IO.println s!"VN6_natbitwise_3: samples=({rMatchFree},{rXorProp},{rXorCommBoth})"
 
+  -- V-N6d2: Live demand-driven sweep. For every public `Anneal.NatBitwise`
+  -- constant, walk its real kernel dependency closure and feed the live
+  -- reachable set and live kernel axioms to the production parity gate:
+  -- `Nat.xor` is kept exactly when reachable, every constant passes parity
+  -- against its own axioms, and injecting `propext` into any axiom-free
+  -- constant that cannot reach `Nat.xor` is the pinned mismatch.
+  let mut edgeCache : Std.HashMap Name (Array Name) := {}
+  let mut sweepFreeUnreach := 0
+  let mut sweepXorReach := 0
+  let mut sweepFilterOk := true
+  let mut sweepHonestOk := true
+  let mut sweepSpurious := 0
+  for n in nbConsts do
+    let mut seen : NameSet := NameSet.empty.insert n
+    let mut todo : Array Name := #[n]
+    let mut done := false
+    for _ in [0 : 400000] do
+      if todo.isEmpty then
+        done := true
+        break
+      let cur := todo.back!
+      todo := todo.pop
+      if cur == ``Nat.xor then
+        done := true
+        break
+      let deps : Array Name ←
+        match edgeCache[cur]? with
+        | some ds => pure ds
+        | none =>
+          let ds := match env.find? cur with
+            | some ci => ci.getUsedConstantsAsSet.toArray
+            | none => #[]
+          edgeCache := edgeCache.insert cur ds
+          pure ds
+      for d in deps do
+        unless seen.contains d do
+          seen := seen.insert d
+          todo := todo.push d
+    unless done do throwError s!"dependency closure of {n} exhausted its fuel"
+    let xorReach := seen.contains ``Nat.xor
+    let axs := (nbAxMap.getD n {}).toArray
+    let regime := classifyNatBitwiseAxioms axs
+    if xorReach then sweepXorReach := sweepXorReach + 1
+    let filtered := filterPrimitiveTargets #[``Nat.xor] seen
+    unless filtered == (if xorReach then #[``Nat.xor] else #[]) do sweepFilterOk := false
+    unless exceptOkEq (checkNatXorPropextParity n axs axs seen filtered) regime do
+      sweepHonestOk := false
+    if regime == .axiomFree && !xorReach then
+      sweepFreeUnreach := sweepFreeUnreach + 1
+      let needle := "via unreachable Nat.xor primitive target"
+      if binWhy (checkNatXorPropextParity n axs #[``propext] seen #[``Nat.xor]) needle
+          == s!"nanodaNatXorPropextMismatch/{needle}" then
+        sweepSpurious := sweepSpurious + 1
+  let sweepSpuriousAll : Bool := decide (sweepSpurious == sweepFreeUnreach)
+  IO.println s!"VN6_live_demand_1: freeUnreachable={decide (sweepFreeUnreach > 0)} xorReachable={decide (sweepXorReach > 0)}"
+  IO.println s!"VN6_live_demand_2: filterOk={sweepFilterOk} honestOk={sweepHonestOk} spuriousCaught={sweepSpuriousAll}"
+
   -- V-N6e: Live Lean `lean4#16831` Nat.xor [propext] parity checks.
   let lDrop := filterPrimitiveTargets #[``Nat.xor, ``Nat.add, ``Nat.xor] (NameSet.empty.insert ``Nat.add)
   let lKeep := filterPrimitiveTargets #[``Nat.xor, ``Nat.add, ``Nat.xor]
@@ -1394,8 +2046,17 @@ def runVN6 (ctx : HarnessCtx) : CoreM (Array Json) := do
   let lpOther := binErrTag (checkNatXorPropextParity `t_other #[] #[``Quot.sound] (NameSet.empty.insert ``Nat.add))
   IO.println s!"VN6_lean_parity_1: drop={lDrop} keep={lKeep}"
   IO.println s!"VN6_lean_parity_2: honest=({lpFree},{lpProp},{lpBoth})"
+  -- A `propext` disagreement stays a mismatch even when `Nat.xor` IS reachable.
+  let xorReach := NameSet.empty.insert ``Nat.xor
+  let lpReachK := binErrTag (checkNatXorPropextParity `t_k #[``propext] #[] xorReach)
+  let lpReachE := binErrTag (checkNatXorPropextParity `t_e #[] #[``propext] xorReach)
+  let grid := leanParityGrid
+  let gridCount (c : Char) : Nat := (grid.toList.filter (· == c)).length
   IO.println s!"VN6_lean_parity_3: spurious={lpSpurious}"
   IO.println s!"VN6_lean_parity_4: other={lpOther}"
+  IO.println s!"VN6_lean_parity_5: kernelOnly={lpReachK}"
+  IO.println s!"  externalOnly={lpReachE}"
+  IO.println s!"VN6_lean_parity_grid: n={grid.length} F={gridCount 'F'} P={gridCount 'P'} B={gridCount 'B'} U={gridCount 'U'} X={gridCount 'X'} E={gridCount 'E'}"
   return pyCases
 
 #eval show CoreM Unit from do
@@ -1420,9 +2081,12 @@ def runVN6 (ctx : HarnessCtx) : CoreM (Array Json) := do
   pyCases := pyCases ++ (← runVM2 ctx)
   pyCases := pyCases ++ (← runVU3 ctx)
   pyCases := pyCases ++ (← runVF4 ctx)
+  runUntamperedBatch ctx
   pyCases := pyCases ++ (← runVS5 ctx)
   pyCases := pyCases ++ (← runVN6 ctx)
-  let manifest := Json.mkObj [("olean_cases", Json.arr pyCases)]
+  let manifest := Json.mkObj [
+    ("olean_cases", Json.arr pyCases),
+    ("lean_parity_grid", toJson leanParityGrid)]
   IO.FS.writeFile (tmpDir / "py_manifest.json") manifest.compress
 "##
 
@@ -1456,12 +2120,13 @@ private def runLiveAuditSuite : IO Unit := do
     -- Write isolated CLI runner importing compiled production OleanEnvAuditor.
     IO.FS.writeFile (tmpDir / "RunAuditor.lean") "import OleanEnvAuditor\n"
 
-    -- Write & execute the live 6-vector Lean harness.
+    -- Write & execute the live 6-vector Lean harness (warnings are errors in
+    -- the nested harness too, and every stdout line is pinned below).
     let harnessPath := tmpDir / "Ep2AuditHarness.lean"
     IO.FS.writeFile harnessPath harnessSource
     let runOut ← IO.Process.output {
       cmd := leanBin
-      args := #[harnessPath.toString]
+      args := #["-DwarningAsError=true", harnessPath.toString]
       env := #[
         ("LEAN_PATH", some childPath),
         ("ANNEAL_EP2_TMPDIR", some tmpDir.toString),
@@ -1473,7 +2138,7 @@ private def runLiveAuditSuite : IO Unit := do
     if runOut.exitCode != 0 then
       throw <| IO.userError s!"Ep2AuditHarness failed ({runOut.exitCode}):\n{runOut.stdout}\n{runOut.stderr}"
     for line in runOut.stdout.splitOn "\n" do
-      if !line.isEmpty && !line.startsWith tmpDir.toString then
+      if !line.isEmpty then
         IO.println line
 
     -- Execute live production `trusted/audit/check_trusted.py` checks.
@@ -1494,30 +2159,63 @@ private def runLiveAuditSuite : IO Unit := do
   IO.println s!"tmp_clean={!stillExists}"
 
 /--
-info: VQ1_forged_quot: bin=forgedQuotInfo rc=1 ok=false cat=policy
-  tags=#[forgedQuotInfo, oleanBinaryInvalid]
-VQ1_forged_quot_bad_kind: bin=forgedQuotInfo
+info: VQ1_untampered_bin: OK
+VQ1_forged_quot: bin=forgedQuotInfo rc=1 ok=false cat=policy
+  tags=forgedQuotInfo=1,oleanBinaryInvalid=1
+  why=non-toolchain .quotInfo declaration fakeQuot rejected pre-importModules
+VQ1_forged_quot_bad_kind: bin=forgedQuotInfo/out-of-range QuotKind=9
+VQ1_forged_quot_non_canonical:
+  bin=forgedQuotInfo/non-canonical .quotInfo declaration fakeQuot
 VQ1_inmem_quot: nonTool=forgedQuotInfo fakePre=forgedQuotInfo
   badCanon=forgedQuotInfo isCanonLoaded=false
+VQ1_alias_untampered_bin: OK
 VQ1_alias_swap: bin=constNameAliasMismatch ok=false
-  tags=#[constNameAliasMismatch, inventoryMismatch, oleanBinaryInvalid]
-VQ1_dup_const: bin=constNameAliasMismatch ok=false short=constNameAliasMismatch
-  tags=#[constNameAliasMismatch, inventoryMismatch, oleanBinaryInvalid]
+  tags=constNameAliasMismatch=1,inventoryMismatch=1,oleanBinaryInvalid=1
+  why=constNames[0]=beta aliases constants[0].name=alpha
+VQ1_dup_const: bin=constNameAliasMismatch ok=false
+  tags=constNameAliasMismatch=1,inventoryMismatch=1,oleanBinaryInvalid=1
+  why=intra-part duplicate constant alpha
+VQ1_short_const_names:
+  bin=constNameAliasMismatch/constNames.size (1) != constants.size (2)
 VQ1_canonical_4_control: allOk=true nonPreludeRejected=true
+VM2_untampered_bin: OK
 VM2_expr_mdata: hash=forgedExprMData depth=forgedExprMData
-  ok=false tags=#[forgedExprMData, oleanBinaryInvalid]
-VM2_level_mdata: ok=false tags=#[forgedLevelMData, oleanBinaryInvalid]
-  dupLp=forgedLevelMData unbLp=forgedLevelMData
+  ok=false tags=forgedExprMData=1,oleanBinaryInvalid=1
+  why=forged Expr.m_data (tag=7)
+VM2_data_bits: parent=7/7 child=7/7 level=4/4
+VM2_level_mdata: ok=false tags=forgedLevelMData=1,oleanBinaryInvalid=1
+  why=forged Level.m_data
+  dupLp=forgedLevelMData/duplicate level parameter u in vm2Id
+  unbLp=forgedLevelMData/unbound Level.param
 VM2_name_hash: bin=forgedNameHash ok=false
-  tags=#[forgedNameHash, oleanBinaryInvalid]
+  tags=forgedNameHash=1,oleanBinaryInvalid=1
+  why=forged Name.str hash on vm2Id
+  levelParam=forgedNameHash/forged Name.str hash on u
+  binder=forgedNameHash/forged Name.str hash on α
 VM2_bad_safety: bin=malformedOleanRegion ok=false
-  tags=#[malformedOleanRegion, oleanBinaryInvalid]
-VM2_mpz_zeroTop: ok=false tags=#[malformedOleanRegion, oleanBinaryInvalid]
-VM2_mpz_overlap: ok=false tags=#[malformedOleanRegion, oleanBinaryInvalid]
+  tags=malformedOleanRegion=1,oleanBinaryInvalid=1
+  why=out-of-range DefinitionVal.safety=7
+VM2_scalar_ranges: n=4 bad=#[]
+VM2_mpz_zeroTop: ok=false tags=malformedOleanRegion=1,oleanBinaryInvalid=1
+  why=invalid object (tag=250)
+VM2_mpz_overlap: ok=false tags=malformedOleanRegion=1,oleanBinaryInvalid=1
+  why=invalid object (tag=250)
+VM2_mpz_negative_nat:
+  bin=malformedOleanRegion/non-canonical or negative Nat LeanMPZ
+VM2_mpz_boxed_small_nat:
+  bin=malformedOleanRegion/non-canonical boxed Nat LeanMPZ below 2^63
 VM2_twin_child: topEq=true eq=true keyEq=true res=forgedExprMData
+  childForged=true honestPair=OK untamperedBin=OK
+  rev=forgedExprMData alone=forgedExprMData
+  scan=forgedExprMData
+  bin=forgedExprMData/forged Expr.m_data (tag=4)
+VM2_safety_in_range: bin=OK/OK ok=false
+  tags=partialOrUnsafeRecDependency=1,unsafeDeclaration=1
+  why=vm2Id (VM2Base): unsafe declaration
+  why=twinFn (VM2Twin): partial declaration
 VM2_inmem_lp: dup=forgedLevelMData unbDecl=forgedLevelMData
   unbLvl=forgedLevelMData
-VM2_dag40_linear: expr=true fresh=true lp=true fast=true
+VM2_dag40_linear: expr=true fresh=true lp=true fuelBounded=true
 VM2_caps_1: lvl=auditFuelExhausted stx=auditFuelExhausted
 VM2_caps_2: mdStx=auditFuelExhausted mdEnt=auditFuelExhausted
 VM2_caps_3: name=auditFuelExhausted nameFresh=auditFuelExhausted
@@ -1526,30 +2224,66 @@ VM2_fuel0_1: name=auditFuelExhausted lvl=auditFuelExhausted
 VM2_fuel0_2: stx=auditFuelExhausted md=auditFuelExhausted
 VM2_fuel0_3: expr=auditFuelExhausted lp=auditFuelExhausted
 VM2_fuel0_4: fresh=auditFuelExhausted lctx=auditFuelExhausted
-VU3_lone_surrogate: bin=invalidUtf8Literal rc=1 ok=false cat=policy
-  tags=#[invalidUtf8Literal, oleanBinaryInvalid]
-VU3_trunc_3byte_e282: bin=invalidUtf8Literal rc=1 ok=false cat=policy
-  tags=#[invalidUtf8Literal, oleanBinaryInvalid]
-VU3_overlong_c0af: bin=invalidUtf8Literal rc=1 ok=false cat=policy
-  tags=#[invalidUtf8Literal, oleanBinaryInvalid]
-VU3_invalid_lead_ff: bin=invalidUtf8Literal rc=1 ok=false cat=policy
-  tags=#[invalidUtf8Literal, oleanBinaryInvalid]
-VU3_stray_cont_80: bin=invalidUtf8Literal rc=1 ok=false cat=policy
-  tags=#[invalidUtf8Literal, oleanBinaryInvalid]
-VU3_embedded_nul: bin=invalidUtf8Literal rc=1 ok=false cat=policy
-  tags=#[invalidUtf8Literal, oleanBinaryInvalid]
-VU3_mlength_mismatch: bin=invalidUtf8Literal rc=1 ok=false cat=policy
-  tags=#[invalidUtf8Literal, oleanBinaryInvalid]
-VU3_name_str_surrogate: bin=invalidUtf8Literal rc=1 ok=false cat=policy
-  tags=#[invalidUtf8Literal, oleanBinaryInvalid]
+VU3_untampered_bin: OK
+VU3_lone_surrogate: rc=1 ok=false cat=policy
+  bin=invalidUtf8Literal/surrogate 3-byte UTF-8 sequence
+  tags=invalidUtf8Literal=1,oleanBinaryInvalid=1 why=true
+VU3_trunc_3byte_e282: rc=1 ok=false cat=policy
+  bin=invalidUtf8Literal/truncated 3-byte UTF-8 sequence
+  tags=invalidUtf8Literal=1,oleanBinaryInvalid=1 why=true
+VU3_overlong_c0af: rc=1 ok=false cat=policy
+  bin=invalidUtf8Literal/stray continuation byte 192
+  tags=invalidUtf8Literal=1,oleanBinaryInvalid=1 why=true
+VU3_invalid_lead_ff: rc=1 ok=false cat=policy
+  bin=invalidUtf8Literal/stray continuation byte 255
+  tags=invalidUtf8Literal=1,oleanBinaryInvalid=1 why=true
+VU3_stray_cont_80: rc=1 ok=false cat=policy
+  bin=invalidUtf8Literal/stray continuation byte 128
+  tags=invalidUtf8Literal=1,oleanBinaryInvalid=1 why=true
+VU3_embedded_nul: rc=1 ok=false cat=policy
+  bin=invalidUtf8Literal/embedded NUL byte
+  tags=invalidUtf8Literal=1,oleanBinaryInvalid=1 why=true
+VU3_mlength_mismatch: rc=1 ok=false cat=policy
+  bin=invalidUtf8Literal/m_length=99 != UTF-8 scalar count 8
+  tags=invalidUtf8Literal=1,oleanBinaryInvalid=1 why=true
+VU3_name_str_surrogate: rc=1 ok=false cat=policy
+  bin=invalidUtf8Literal/surrogate 3-byte UTF-8 sequence
+  tags=invalidUtf8Literal=1,oleanBinaryInvalid=1 why=true
+VU3_entries_docstring_surrogate: rc=1 ok=false cat=policy
+  bin=invalidUtf8Literal/surrogate 3-byte UTF-8 sequence
+  tags=invalidUtf8Literal=1,oleanBinaryInvalid=1 why=true
+VU3_trunc_4byte_f09f98:
+  bin=invalidUtf8Literal/truncated 4-byte UTF-8 sequence
+VU3_no_nul_terminator:
+  bin=invalidUtf8Literal/invalid object (tag=249)
+VU3_size_gt_capacity:
+  bin=invalidUtf8Literal/invalid object (tag=249)
+VU3_capacity_past_region:
+  bin=invalidUtf8Literal/invalid object (tag=249)
+VU3_valid_utf8_swap: bin=forgedExprMData/forged Expr.m_data (tag=9)
 VU3_mdata_surr: hon=OK bin=invalidUtf8Literal rc=1 ok=false cat=policy
-  tags=#[invalidUtf8Literal, oleanBinaryInvalid]
+  tags=invalidUtf8Literal=1,oleanBinaryInvalid=1
+  why=surrogate 3-byte UTF-8 sequence
 VU3_tag245_entries: bin=malformedOleanRegion rc=1 ok=false cat=policy
-  tags=#[malformedOleanRegion, oleanBinaryInvalid]
+  tags=malformedOleanRegion=1,oleanBinaryInvalid=1
+  why=invalid object (tag=245)
+VU3_runtime_tags: rejected=8/8
+VU3_nonzero_rc: bin=malformedOleanRegion/invalid object (tag=0)
 VU3_direct_utf8_mdata: pos=true allNeg=true richMdOk=true
-VF4_live_VF4Decl: rc=1 ok=false cat=policy tags=#[kernelFreshCollision]
-VF4_live_VF4Binder: rc=1 ok=false cat=policy tags=#[kernelFreshCollision]
-VF4_live_VF4Level: rc=1 ok=false cat=policy tags=#[kernelFreshCollision]
+VF4_live_VF4Decl: rc=1 ok=false cat=policy tags=kernelFreshCollision=1
+  why=declaration name carries forbidden _kernel_fresh component
+VF4_live_VF4Binder: rc=1 ok=false cat=policy tags=kernelFreshCollision=1
+  why=expression carries forbidden _kernel_fresh name _kernel_fresh_x
+VF4_live_VF4Level: rc=1 ok=false cat=policy tags=kernelFreshCollision=1
+  why=level parameter _kernel_fresh_u carries forbidden _kernel_fresh
+VF4_near_miss: clean=true hits=true expr=true
+VF4_payload_live: bin=OK rc=1 ok=false cat=policy
+  tags=kernelFreshCollision=1,openExpression=1
+  why=vf4Payload (VF4Payload): expression carries forbidden _kernel_fresh name
+  why=open expression in stored declaration
+VF4_payload_hidden_fvar: cleared=4
+  bin=forgedExprMData/forged Expr.m_data (tag=1)
+VF4_empty_lctx_0: unguardedKernelIsDefEq=true
 VF4_empty_lctx_1: query=kernelFreshCollision isDefEq=kernelFreshCollision
 VF4_empty_lctx_2: check=kernelFreshCollision whnf=kernelFreshCollision
 VF4_pos_1: lp=kernelFreshCollision lm=kernelFreshCollision
@@ -1562,32 +2296,63 @@ VF4_bad_3: alias=malformedLocalContext idx=malformedLocalContext
 VF4_bad_4: nonTele=malformedLocalContext selfLet=malformedLocalContext
 VF4_bad_5: badAux=malformedLocalContext
 VF4_honest_control: lctx=true check=true isDefEq=true whnf=true
-VS5_export_attr: ok=false tags=#[compilerOverrideAttribute, forbiddenExportAttr]
-VS5_unannotated_main: ok=false tags=#[forbiddenExportAttr]
-VS5_honest_module: rc=0 ok=true replay=true tags=#[]
-VM2_forward_layer_ptr: ok=false tags=#[malformedOleanRegion, oleanBinaryInvalid]
+UNTAMPERED_batch: n=5 rc=0 ok=true replay=true tags=none
+VS5_export_attr: ok=false
+  tags=compilerOverrideAttribute=1,forbiddenExportAttr=1
+  why=@[export vs5_exp_sym] is forbidden
+VS5_module_export_attr: ok=false
+  tags=compilerOverrideAttribute=1,forbiddenExportAttr=1
+  why=@[export vs5_mod_exp_sym] is forbidden
+VS5_unannotated_main: ok=false tags=forbiddenExportAttr=1
+  why=unannotated `main` declaration
+VS5_honest_module: rc=0 ok=true replay=true tags=none
+VM2_forward_layer_ptr: ok=false
+  tags=malformedOleanRegion=1,oleanBinaryInvalid=1
+  why=out-of-region pointer
 VS5_ir_exportAttr: ok=false
-  tags=#[compilerOverrideAttribute, forbiddenExportAttr]
-VS5_ir_nonempty_consts: ok=false tags=#[forgedIrDecl, oleanBinaryInvalid]
+  tags=compilerOverrideAttribute=1,forbiddenExportAttr=1
+  why=@[export vs5_forged_ir_sym] is forbidden
+VS5_ir_nonempty_consts: ok=false
+  tags=forgedIrDecl=1,oleanBinaryInvalid=1
+  why=IR artifact part carries 2 unexpected kernel constant(s)
+VS5_ir_pair_untampered: rc=0 ok=true replay=true tags=none
 VS5_ir_foreign_extra: ok=false
-  tags=#[environmentLoadFailed, forgedIrDecl, shadowedConstant]
-VS5_ir_dup_extra: ok=false tags=#[forgedIrDecl, shadowedConstant]
-VS5_ir_dup_decl: ok=false tags=#[environmentLoadFailed, forgedIrDecl]
+  tags=environmentLoadFailed=1,forgedIrDecl=1,shadowedConstant=1
+  why=cross-module extraConstNames ownership hijacking for vs5VictimFn
+VS5_ir_dup_extra: ok=false tags=forgedIrDecl=1,shadowedConstant=1
+  why=intra-part duplicate extraConstNames entry
+VS5_ir_dup_decl: ok=false tags=environmentLoadFailed=2,forgedIrDecl=1
+  why=duplicate IR declaration entry in IR table
 VS5_ir_foreign_decl: ok=false
-  tags=#[environmentLoadFailed, forgedIrDecl, shadowedConstant]
-VN6_ext_1: hon=true/true zero=false #[forgedExportedAxioms]
-VN6_ext_2: swap=false #[forgedExportedAxioms] modHon=true/true
-VN6_ext_3: modDel=false #[forgedExportedAxioms]
-VN6_ext_4: modOm=false #[forgedExportedAxioms]
-VN6_natbitwise_1: ok=true replay=true tags=#[]
+  tags=environmentLoadFailed=2,forgedIrDecl=1,shadowedConstant=1
+  why=vs5VictimFn (VS5Hijack): foreign IR declaration not owned by its module
+VS5_ir_callee_name_hash: bin=OK ok=false tags=environmentLoadFailed=1
+  why=vs5VictimFn (VS5Hijack): IR callee of
+VN6_ext_1: hon=true/true zero=false forgedExportedAxioms=1
+  why=mismatch for vn6UsesPropext: claimed=#[], expected=#[propext]
+VN6_ext_2: swap=false forgedExportedAxioms=1 modHon=true/true
+  why=unsorted or duplicate exportedAxiomsExt entry vn6UsesPropext after vn6A
+VN6_ext_3: modDel=false forgedExportedAxioms=1
+  why=part-0 exportedAxiomsExt table is missing on non-empty module VN6Mod
+VN6_ext_4: modOm=false forgedExportedAxioms=1
+  why=part-0 exportedAxiomsExt omits exported declaration vn6ModPropext
+VN6_ext_5: over=false forgedExportedAxioms=1
+  why=mismatch for vn6A: claimed=#[propext], expected=#[]
+VN6_natbitwise_1: ok=true replay=true tags=none
 VN6_natbitwise_2: free=true prop=true both=true unexp=0
 VN6_natbitwise_3: samples=(true,true,true)
+VN6_live_demand_1: freeUnreachable=true xorReachable=true
+VN6_live_demand_2: filterOk=true honestOk=true spuriousCaught=true
 VN6_lean_parity_1: drop=#[Nat.add] keep=#[Nat.xor, Nat.add]
 VN6_lean_parity_2: honest=(true,true,true)
 VN6_lean_parity_3: spurious=nanodaNatXorPropextMismatch
 VN6_lean_parity_4: other=forgedExportedAxioms
+VN6_lean_parity_5: kernelOnly=nanodaNatXorPropextMismatch
+  externalOnly=nanodaNatXorPropextMismatch
+VN6_lean_parity_grid: n=192 F=3 P=3 B=3 U=15 X=96 E=72
 PY_tags: exact=True pos=True neg=False
 PY_tags_extracted: ['forgedQuotInfo', 'invalidUtf8Literal']
+PY_tags_each: recognized=16/16 emittedByLean=16/16
 PY_filter_targets: drop=['Nat.add'] keep=['Nat.xor', 'Nat.add']
 PY_classify_1: free=axiom_free prop=propext_only
 PY_classify_2: both=propext_and_quot_sound unexp=unexpected
@@ -1596,36 +2361,34 @@ PY_parity_honest_2: prop=propext_only/['Nat.xor']
 PY_parity_honest_3: both=propext_and_quot_sound/True
 PY_parity_spurious: rc=1 ['nanodaNatXorPropextMismatch']
 PY_parity_other: rc=1 ['forgedExportedAxioms']
+PY_parity_reachable_xor: kernelOnly=X externalOnly=X
+PY_parity_bad_inputs: n=6 failClosed=6
+PY_parity_grid: n=192 F=3 P=3 B=3 U=15 X=96 E=72
+PY_parity_grid_equals_lean: True
+PY_bin_vm2_untampered: ok=true
 PY_bin_vm2_mpz_zerotop: ok=false rc=1
   tags=['malformedOleanRegion', 'oleanBinaryInvalid']
+  why=invalid object (tag 250)
 PY_bin_vm2_mpz_overlap: ok=false rc=1
   tags=['malformedOleanRegion', 'oleanBinaryInvalid']
+  why=invalid object (tag 250)
 PY_bin_vu3_honest_control: ok=true
-PY_bin_vu3_lone_surrogate: ok=false rc=1
-  tags=['invalidUtf8Literal', 'oleanBinaryInvalid']
-PY_bin_vu3_trunc_3byte_e282: ok=false rc=1
-  tags=['invalidUtf8Literal', 'oleanBinaryInvalid']
-PY_bin_vu3_overlong_c0af: ok=false rc=1
-  tags=['invalidUtf8Literal', 'oleanBinaryInvalid']
-PY_bin_vu3_invalid_lead_ff: ok=false rc=1
-  tags=['invalidUtf8Literal', 'oleanBinaryInvalid']
-PY_bin_vu3_stray_cont_80: ok=false rc=1
-  tags=['invalidUtf8Literal', 'oleanBinaryInvalid']
-PY_bin_vu3_embedded_nul: ok=false rc=1
-  tags=['invalidUtf8Literal', 'oleanBinaryInvalid']
-PY_bin_vu3_mlength_mismatch: ok=false rc=1
-  tags=['invalidUtf8Literal', 'oleanBinaryInvalid']
-PY_bin_vu3_name_str_surrogate: ok=false rc=1
-  tags=['invalidUtf8Literal', 'oleanBinaryInvalid']
 PY_bin_vu3_mdata_honest: ok=true
 PY_bin_vu3_mdata_ofsyntax: ok=false rc=1
   tags=['invalidUtf8Literal', 'oleanBinaryInvalid']
+  why=surrogate 3-byte UTF-8
 PY_bin_vu3_tag245_entries: ok=false rc=1
   tags=['malformedOleanRegion', 'oleanBinaryInvalid']
+  why=invalid object (tag 245)
 PY_bin_vs5_mod_clean: ok=true
 PY_bin_vm2_fwd_ptr: ok=false rc=1
   tags=['malformedOleanRegion', 'oleanBinaryInvalid']
+  why=escapes the region
 PY_bin_vn6_natbitwise_live: ok=true
+PY_grp_region_objects: n=10 rejected=10 bad=[]
+  tags=['malformedOleanRegion', 'oleanBinaryInvalid']
+PY_grp_vu3_strings: n=13 rejected=13 bad=[]
+  tags=['invalidUtf8Literal', 'oleanBinaryInvalid']
 tmp_clean=true
 -/
 #guard_msgs in
