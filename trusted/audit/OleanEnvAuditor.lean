@@ -7380,6 +7380,8 @@ def forbiddenAutoSyntaxKinds : List Name := [
   `Lean.Parser.Term.unsafe, `Lean.byElab, `Lean.Parser.Tactic.runTac,
   `Lean.Parser.Tactic.nativeDecide, `Lean.Parser.Tactic.bvDecide, `Lean.Parser.Tactic.bvDecide',
   `Lean.Parser.Tactic.bvNormalize, `Lean.Parser.Tactic.bvCheck,
+  `Lean.Parser.Term.open, `Lean.Parser.Tactic.open,
+  `Lean.Parser.Term.set_option, `Lean.Parser.Tactic.set_option,
   `Lean.Parser.Term.defaultOrOfNonempty, `Lean.Parser.Term.valueOf, `Lean.Parser.Term.letMVar,
   `Lean.Parser.Term.waitIfTypeMVar, `Lean.Parser.Term.waitIfTypeContainsMVar,
   `Lean.Parser.Term.waitIfContainsMVar, `Lean.Parser.Term.waitForExpectedType,
@@ -7391,36 +7393,6 @@ def forbiddenAutoSyntaxKinds : List Name := [
   `Lean.Parser.Term.doDbgTrace, `Lean.Parser.Tactic.dbgTrace, `Lean.Parser.Term.panic,
   `Lean.Parser.Term.unreachable, `Lean.Parser.Term.assert, `Lean.Parser.Term.doIdbg]
 
-/-- Validate every node, identifier, and `Syntax.Preresolved` target inside a
-decoded `autoParam` tactic tree (pure/total). -/
-def validateAutoSyntax (env : Environment) : Nat → Syntax → Bool
-  | 0, _ => false
-  | fuel + 1, stx =>
-    match stx with
-    | .ident _ _ val prere =>
-      let valU := stripRootAndPrivate val
-      !isForbiddenCompiledTarget valU && valU != `autoParam && valU != `optParam &&
-      prere.all fun pr =>
-        let cand := match pr with | .namespace ns => ns | .decl d _ => d
-        let u := stripRootAndPrivate cand
-        !u.isAnonymous && !isForbiddenCompiledTarget u &&
-          (match env.find? cand with
-           | some tci => !(tci.isUnsafe || tci.isPartial)
-           | none => true)
-    | .node _ k args =>
-      !forbiddenAutoSyntaxKinds.contains k &&
-        args.all (validateAutoSyntax env fuel)
-    | .atom _ _ => true
-    | .missing => false
-
-/-- Does `e` mention `Lean.Syntax` / `Lean.TSyntax` outside `autoParam` tactic
-arguments? -/
-def hasAutoSyntaxType (e : Expr) : Bool :=
-  e.getUsedConstants.any fun n =>
-    let u := stripRootAndPrivate n
-    u == `Lean.Syntax || (`Lean.Syntax).isPrefixOf u ||
-      u == `Lean.TSyntax || (`Lean.TSyntax).isPrefixOf u
-
 /-- Is `ci` a partial definition in disguise (an `opaque` whose `_unsafe_rec`
 sibling is `partial`/`unsafe`), or itself `unsafe` / `partial` / a codegen
 companion? -/
@@ -7431,6 +7403,96 @@ def isUnsafeOrPartialTarget (env : Environment) (n : Name) (ci : ConstantInfo) :
       (match env.find? (n.str "_unsafe_rec") with
        | some sib => sib.isPartial || sib.isUnsafe
        | none => false))
+
+def isUnsafeOrPartialName (env : Environment) (n : Name) : Bool :=
+  (match n with | .str _ "_unsafe_rec" => true | _ => false) ||
+    match env.find? n with
+    | some ci => isUnsafeOrPartialTarget env n ci
+    | none => false
+
+/-- Extract the module name from a canonical leading `_private.<mod>.0` prefix
+(pure/total). -/
+def privatePrefixModule? (n : Name) : Option Name :=
+  match namePartsAcc n [] with
+  | .inl "_private" :: rest =>
+    let rec go (ms : List String) : List (String ⊕ Nat) → Option Name
+      | .inl s :: xs => go (s :: ms) xs
+      | .inr 0 :: _ => if ms.isEmpty then none else some (mkNameOfParts ms.reverse)
+      | _ => none
+    go [] rest
+  | _ => none
+
+/-- Check whether a `Syntax.Preresolved` target `(cand, fields)` inside a
+decoded `autoParam` tactic is safe: no malformed `_root_`/`_private`/macro
+scopes, no forbidden private-origin module, no forbidden/unsafe target, and no
+forbidden/unsafe field projection `cand ++ f1 ++ ...`. -/
+def preresolvedTargetOk (env : Environment) (cand : Name) (fields : List String) : Bool :=
+  let c0 := match namePartsAcc cand [] with
+    | .inl "_root_" :: rest => partsToName rest
+    | _ => cand
+  let u := stripRootAndPrivate c0
+  let privModBad :=
+    if c0.getRoot == `_private then
+      match privatePrefixModule? c0 with
+      | some pm =>
+        isForbiddenImport pm || pm.getRoot == `Lean || pm.getRoot == `Lake ||
+          pm == `Init.System || (`Init.System).isPrefixOf pm ||
+          forbiddenTargetRoots.contains pm.getRoot
+      | none => true
+    else false
+  let embeddedRoot := u.components.any (· == `_root_)
+  let fieldsOk :=
+    let rec go (cur : Name) : List String → Bool
+      | [] => true
+      | f :: fs =>
+        let next := cur.str f
+        !f.isEmpty && !f.contains '!' && f != "sliceOrPanic" && f != "_unsafe_rec" &&
+          !isForbiddenCompiledTarget next && !isUnsafeOrPartialName env next &&
+          go next fs
+    go u fields && go cand fields
+  !c0.isAnonymous && !c0.hasMacroScopes && !embeddedRoot && !privModBad &&
+    !u.isAnonymous && !isForbiddenCompiledTarget u && !isUnsafeOrPartialName env cand &&
+    !isUnsafeOrPartialName env u && fieldsOk
+
+/-- Validate every node, identifier, and `Syntax.Preresolved` target (including
+field projections and private-module origins) inside a decoded `autoParam`
+tactic tree (pure/total). -/
+def validateAutoSyntax (env : Environment) : Nat → Syntax → Bool
+  | 0, _ => false
+  | fuel + 1, stx =>
+    match stx with
+    | .ident _ _ val prere =>
+      let valU := stripRootAndPrivate val
+      !isForbiddenCompiledTarget valU && !isUnsafeOrPartialName env val &&
+        !isUnsafeOrPartialName env valU && valU != `autoParam && valU != `optParam &&
+      prere.all fun
+        | .namespace ns => preresolvedTargetOk env ns []
+        | .decl d fs => preresolvedTargetOk env d fs
+    | .node _ k args =>
+      let isCmdKind := (`Lean.Parser.Command).isPrefixOf k
+      let isNativeDecideNode :=
+        k == `Lean.Parser.Tactic.decide &&
+          args.any fun a => hasNativeToken fuel a
+      !isCmdKind && !isNativeDecideNode && !forbiddenAutoSyntaxKinds.contains k &&
+        args.all (validateAutoSyntax env fuel)
+    | .atom _ _ => true
+    | .missing => false
+where
+  hasNativeToken : Nat → Syntax → Bool
+    | 0, _ => true
+    | f + 1, s => match s with
+      | .atom _ v => v == "native"
+      | .ident _ _ v _ => v == `native
+      | .node _ _ cs => cs.any (hasNativeToken f)
+      | .missing => false
+
+/-- Does `e` mention `Lean.Syntax` / `Lean.TSyntax` outside `autoParam` tactic
+arguments? -/
+def hasAutoSyntaxType (e : Expr) : Bool :=
+  e.getUsedConstants.any fun n =>
+    let u := stripRootAndPrivate n
+    u == `Lean.Syntax || (`Lean.Syntax).isPrefixOf u ||
+      u == `Lean.TSyntax || (`Lean.TSyntax).isPrefixOf u
 
 /-- Audit the compiled surface of one non-toolchain module `m` (index `i`). -/
 def checkCompiledModuleSurface (L : Loaded) (i : Nat) (m : Name) (data : ModuleData)
@@ -7489,7 +7551,11 @@ def checkCompiledModuleSurface (L : Loaded) (i : Nat) (m : Name) (data : ModuleD
     isAutoParamHelperName tac &&
       (validatedAutos.contains tac ||
         match env.find? tac with
-        | some (.defnInfo dv) => dv.type == mkConst ``Lean.Syntax && dv.safety == .safe
+        | some (.defnInfo dv) =>
+          dv.type == mkConst ``Lean.Syntax && dv.safety == .safe &&
+            (match decodePureAutoSyntax? 4096 dv.value with
+             | some stx => validateAutoSyntax env 4096 stx
+             | none => false)
         | _ => false)
   let isForbiddenNs (u : Name) : Bool :=
     let r := u.getRoot
@@ -7601,6 +7667,11 @@ def checkCompiledModuleSurface (L : Loaded) (i : Nat) (m : Name) (data : ModuleD
   for e in Meta.instanceExtension.ext.getModuleEntries env i ++ Meta.instanceExtension.ext.getModuleIREntries env i do
     let ent := match e with | .global a => a | .scoped _ a => a
     if let some g := ent.globalName? then checkAttrTarget "instance" g
+  for d in Meta.defaultInstanceExtension.getModuleEntries env i ++ Meta.defaultInstanceExtension.getModuleIREntries env i do
+    -- Entries carrying `_kernel_fresh` are already rejected by the dedicated
+    -- `kernelFreshCollision` sweep; audit all other default-instance targets.
+    unless hasKernelFreshComponent d.instanceName || hasKernelFreshComponent d.className do
+      checkAttrTarget "default_instance" d.instanceName
 
 /-- Exact kernel equality between a replay candidate and the constant the kernel
 stored for it. -/

@@ -548,8 +548,8 @@ def PreflightState.aliasMatchesRoot (st : PreflightState) (val : Name) : Bool :=
     let vr := val.getRoot
     st.aliases.any fun (a, _) => a.getRoot == vr
 
-/-- Exact O(1) prefilter: if `false`, no candidate in `resolutionCandidates st
-val` can match `forbiddenPureIdentifierSet`, `isForbiddenNamespace`,
+/-- Exact O(1) prefilter: if `false`, no candidate in `resolutionCandidates` can
+match `forbiddenPureIdentifierSet`, `isForbiddenNamespace`,
 `idx.unsafeOrPartial`, or `isForbiddenRepoPanicRef`. -/
 def mayHitAnyForbidden (idx : PreflightIndex) (st : PreflightState) (val : Name) : Bool :=
   st.hasForbiddenRootScope ||
@@ -1393,24 +1393,77 @@ where
         decodeArr f arrE (acc.push elem)
       | _ => none
 
+/-- Extract the module name from a canonical leading `_private.<mod>.0` prefix.
+-/
+def privatePrefixModule? (n : Name) : Option Name :=
+  match namePartsOf n [] with
+  | .inl "_private" :: rest =>
+    let rec go (ms : List String) : List (String ⊕ Nat) → Option Name
+      | .inl s :: xs => go (s :: ms) xs
+      | .inr 0 :: _ => if ms.isEmpty then none else some (mkNameOfParts ms.reverse)
+      | _ => none
+    go [] rest
+  | _ => none
+
+/-- Validate a `Syntax.Preresolved` target `(cand, fields)` inside a decoded
+`autoParam` tactic: no malformed `_root_`/`_private`/macro scopes, no forbidden
+private-origin module, no forbidden/unsafe target, and no forbidden/unsafe field
+projection `cand ++ f1 ++ ...`. -/
+def preresolvedTargetOk (env : Environment) (cand : Name) (fields : List String) : Bool :=
+  let c0 := stripLeadingRoot cand
+  let u := stripRootAndPrivate c0
+  let privModBad :=
+    if c0.getRoot == `_private then
+      match privatePrefixModule? c0 with
+      | some pm => isForbiddenImport pm || isForbiddenNamespace pm
+      | none => true
+    else false
+  let embeddedRoot := hasRootComponent u
+  let fieldsOk :=
+    let rec go (cur : Name) : List String → Bool
+      | [] => true
+      | f :: fs =>
+        let next := cur.str f
+        !f.isEmpty && !f.contains '!' && f != "sliceOrPanic" && f != "_unsafe_rec" &&
+          !isForbiddenCompiledTarget next && !isUnsafeOrPartialConst env next &&
+          go next fs
+    go u fields && go cand fields
+  !c0.isAnonymous && !c0.hasMacroScopes && !embeddedRoot && !privModBad &&
+    !u.isAnonymous && !isForbiddenCompiledTarget u && !isUnsafeOrPartialConst env cand &&
+    !isUnsafeOrPartialConst env u && fieldsOk
+
 def validateAutoSyntax (env : Environment) : Nat → Syntax → Bool
   | 0, _ => false
   | fuel + 1, stx =>
     match stx with
     | .ident _ _ val prere =>
       let valU := stripRootAndPrivate val
-      !isForbiddenCompiledTarget valU && valU != `autoParam && valU != `optParam &&
-      prere.all fun pr =>
-        let cand := match pr with | .namespace ns => ns | .decl d _ => d
-        let u := stripRootAndPrivate cand
-        !u.isAnonymous && !isForbiddenCompiledTarget u && !isUnsafeOrPartialConst env cand
+      !isForbiddenCompiledTarget valU && !isUnsafeOrPartialConst env val &&
+        !isUnsafeOrPartialConst env valU && valU != `autoParam && valU != `optParam &&
+      prere.all fun
+        | .namespace ns => preresolvedTargetOk env ns []
+        | .decl d fs => preresolvedTargetOk env d fs
     | .node _ k args =>
-      ![``Parser.Term.unsafe, `Lean.byElab, `Lean.Parser.Tactic.runTac,
-        `Lean.Parser.Tactic.nativeDecide].contains k &&
+      let isCmdKind := (`Lean.Parser.Command).isPrefixOf k
+      let isNativeDecideNode :=
+        k == `Lean.Parser.Tactic.decide &&
+          args.any fun a => hasNativeToken fuel a
+      !isCmdKind && !isNativeDecideNode &&
+        ![``Parser.Term.unsafe, `Lean.byElab, `Lean.Parser.Tactic.runTac,
+          `Lean.Parser.Tactic.nativeDecide, ``Parser.Term.open, `Lean.Parser.Tactic.open,
+          ``Parser.Term.set_option, ``Parser.Tactic.set_option].contains k &&
         !forbiddenTermKinds.contains k &&
         args.all (validateAutoSyntax env fuel)
     | .atom _ _ => true
     | .missing => false
+where
+  hasNativeToken : Nat → Syntax → Bool
+    | 0, _ => true
+    | f + 1, s => match s with
+      | .atom _ v => v == "native"
+      | .ident _ _ v _ => v == `native
+      | .node _ _ cs => cs.any (hasNativeToken f)
+      | .missing => false
 
 /-- Verify a compiled expression: `autoParam` may appear only as a complete
 2-argument application `(autoParam dom tac)` targeting an authenticated
@@ -1424,7 +1477,11 @@ def checkCompiledExpr (env : Environment) (validatedAutos : NameSet) (m cName : 
     isAutoParamHelperName tac &&
       (validatedAutos.contains tac ||
         match env.find? tac with
-        | some (.defnInfo dv) => dv.type == mkConst ``Lean.Syntax && dv.safety == .safe
+        | some (.defnInfo dv) =>
+          dv.type == mkConst ``Lean.Syntax && dv.safety == .safe &&
+            (match decodePureAutoSyntax? 4096 dv.value with
+             | some stx => validateAutoSyntax env 4096 stx
+             | none => false)
         | _ => false)
   let checkConst (c : Name) : IO Unit := do
     if c == ``optParam then return
@@ -1571,6 +1628,8 @@ def checkCompiledModule (env : Environment) (i : Nat) (m : Name) (data : ModuleD
       | ScopedEnvExtension.Entry.global a => a
       | ScopedEnvExtension.Entry.scoped _ a => a
     if let some g := ent.globalName? then checkTarget "instance" g
+  for d in Meta.defaultInstanceExtension.getModuleEntries env i ++ Meta.defaultInstanceExtension.getModuleIREntries env i do
+    checkTarget "default_instance" d.instanceName
 
 /-- Every loaded module name must be well formed (no `Name.num`, embedded
 `.`/`/`/NUL, etc.). -/
