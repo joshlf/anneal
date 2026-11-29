@@ -3872,7 +3872,10 @@ def compilerReservedNames : NameSet := Id.run do
     ``lcUnreachable, ``lcProof, ``lcCast, ``lcErased, ``lcAny, ``lcVoid,
     ``Decidable, ``Decidable.isTrue, ``Decidable.isFalse, ``Decidable.decide,
     ``Bool, ``Bool.true, ``Bool.false,
-    ``Nat.zero, ``Nat.succ, ``Int.ofNat, ``Int.negSucc, ``Int.natAbs, ``Int.decLt,
+    ``Nat.zero, ``Nat.succ, ``Nat.add, ``Nat.sub, ``Nat.mul, ``Nat.pow, ``Nat.gcd,
+    ``Nat.mod, ``Nat.div, ``Nat.beq, ``Nat.ble, ``Nat.land, ``Nat.lor, ``Nat.xor,
+    ``Nat.shiftLeft, ``Nat.shiftRight, ``String.ofList,
+    ``Int.ofNat, ``Int.negSucc, ``Int.natAbs, ``Int.decLt,
     ``List, ``List.nil, ``List.cons,
     ``Array.mkEmpty, ``Array.push, ``Array.toList,
     ``Array.getInternal, ``Array.getInternalBorrowed,
@@ -7156,7 +7159,11 @@ def allowedCompiledExtensions : NameSet :=
 decision-procedure certificates) that compiled alias, `simp`, and `instance`
 targets may name. -/
 def isAllowedLeanHelperTarget (n : Name) : Bool :=
-  [`Lean.injEq_helper, `Lean.Arrow].contains n ||
+  [`Lean.opaqueId, `Lean.injEq_helper, `Lean.Arrow, `Lean.arrow_congr, `Lean.arrow_congr_left,
+   `Lean.arrow_congr_right, `Lean.arrow_true, `Lean.arrow_true_congr, `Lean.true_arrow,
+   `Lean.true_arrow_congr, `Lean.true_arrow_congr_left, `Lean.true_arrow_congr_right,
+   `Lean.false_arrow, `Lean.false_arrow_congr, `Lean.instForInLoopUnitOfMonad,
+   `Lean.instGetElemRArrayNatTrue].contains n ||
     [`Lean.Loop, `Lean.Order, `Lean.Grind, `Lean.Omega, `Lean.RArray, `Lean.Data.AC, `Lean.Sym].any
       fun pre => pre == n || pre.isPrefixOf n
 
@@ -7455,22 +7462,76 @@ def checkCompiledModuleSurface (L : Loaded) (i : Nat) (m : Name) (data : ModuleD
       unless validatedAutos.contains t do
         report "forbiddenCompiledExtension" t m
           s!"metaExt tag on {t} is not an authenticated local autoParam tactic helper"
-  -- Audit compiled constant bodies and types for forbidden `Init.Util` / debug
-  -- / cast / panic helpers (admitting `List.get!Internal` strictly inside
-  -- erased `.thmInfo` proof values).
+  -- Audit compiled constant bodies and types for `autoParam` shape, forbidden
+  -- namespaces, and forbidden `Init.Util` / debug / cast / panic helpers
+  -- (admitting `List.get!Internal` strictly inside erased `.thmInfo` proofs).
+  let isAllowedAutoTac (tac : Name) : Bool :=
+    isAutoParamHelperName tac &&
+      (validatedAutos.contains tac ||
+        match env.find? tac with
+        | some (.defnInfo dv) => dv.type == mkConst ``Lean.Syntax && dv.safety == .safe
+        | _ => false)
+  let isForbiddenNs (u : Name) : Bool :=
+    let r := u.getRoot
+    forbiddenTargetRoots.contains r || (r == `Lean && !isAllowedLeanHelperTarget u) ||
+      [`Init.Meta, `Init.System, `Std.Internal, `Std.Async, `Std.Http].any
+        (fun pre => pre == u || pre.isPrefixOf u)
   for ci in data.constants do
     if validatedAutos.contains ci.name then continue
+    let checkConstRef (c : Name) (inThmProof : Bool) : AuditM Unit := do
+      if c == ``optParam then return
+      let cu := stripRootAndPrivate c
+      if ci.name != `main && isForbiddenNs cu then
+        report "forbiddenNamespaceRef" ci.name m
+          s!"declaration {ci.name} references forbidden namespace constant {c}"
+      let fromTool := match origin? env c with
+        | some om => L.toolchainProv.contains om
+        | none => false
+      if fromTool && c != ``autoParam &&
+          (forbiddenPureIdentifiers.contains cu || isForbiddenRepoPanicRef cu) &&
+          !(inThmProof && c == ``List.get!Internal) then
+        report (if isForbiddenRepoPanicRef cu then "forbiddenPanicRef" else "forbiddenPureOrUtilIdent")
+          ci.name m s!"declaration {ci.name} references forbidden toolchain helper {c}"
     let checkExprRefs (e : Expr) (inThmProof : Bool) : AuditM Unit := do
-      for c in e.getUsedConstants do
-        let fromTool := match origin? env c with
-          | some om => L.toolchainProv.contains om
-          | none => false
-        if fromTool && c != ``autoParam && c != ``optParam then
-          let cu := stripRootAndPrivate c
-          if (forbiddenPureIdentifiers.contains cu || isForbiddenRepoPanicRef cu) &&
-              !(inThmProof && c == ``List.get!Internal) then
-            report (if isForbiddenRepoPanicRef cu then "forbiddenPanicRef" else "forbiddenPureOrUtilIdent")
-              ci.name m s!"declaration {ci.name} references forbidden toolchain helper {c}"
+      let used := e.getUsedConstants
+      let hasAuto := used.any fun n =>
+        n == ``autoParam || validatedAutos.contains n || isAutoParamHelperName n
+      if !hasAuto then
+        for c in used do checkConstRef c inThmProof
+        return
+      let mut seen : Std.HashSet Expr := {}
+      let mut stack : List Expr := [e]
+      let mut done := false
+      for _ in [0:500000] do
+        match stack with
+        | [] => done := true; break
+        | x :: rest =>
+          stack := rest
+          if seen.contains x then continue
+          seen := seen.insert x
+          match x with
+          | .app (.app (.const ``autoParam [_]) dom) (.const tacName []) =>
+            unless isAllowedAutoTac tacName do
+              report "autoParamInjection" ci.name m
+                s!"disallowed autoParam tactic {tacName} in {ci.name}"
+            stack := dom :: stack
+          | .const n _ =>
+            if n == ``autoParam then
+              report "autoParamInjection" ci.name m
+                s!"malformed autoParam application in {ci.name}"
+            else if validatedAutos.contains n || isAutoParamHelperName n then
+              report "autoParamInjection" ci.name m
+                s!"direct reference to autoParam helper {n} in {ci.name}"
+            else
+              checkConstRef n inThmProof
+          | .app a b | .forallE _ a b _ | .lam _ a b _ => stack := a :: b :: stack
+          | .letE _ t v b _ => stack := t :: v :: b :: stack
+          | .mdata _ b => stack := b :: stack
+          | .proj s _ b => checkConstRef s inThmProof; stack := b :: stack
+          | .bvar _ | .fvar _ | .mvar _ | .sort _ | .lit _ => pure ()
+      unless done do
+        report "autoParamInjection" ci.name m
+          s!"compiled expression audit fuel exhausted on {ci.name}"
     checkExprRefs ci.type false
     if let some v := ci.value? (allowOpaque := true) then
       checkExprRefs v (ci matches .thmInfo _)

@@ -294,20 +294,29 @@ def isNativeDecideAxiom (n : Name) : Bool :=
 theorem: either a builtin (`Lean.ofReduceBool` / `Lean.ofReduceNat`) from the
 standard library, or a generated `native_decide` axiom (exact `_native`
 component, final `ax_` component, no universe parameters, type exactly
-`@Eq.{1} Bool e Bool.true` for closed `e`) declared in a `Proof.*` workspace
-module. A `_native`-named axiom anywhere else is unapproved. -/
-def admissibleNativeAxiom (n modName : Name) (ci : ConstantInfo) : Bool :=
+`@Eq.{1} Bool e Bool.true` for closed non-`Bool.false` `e` over stdlib `Eq` /
+`Bool` / `Bool.true`) declared in a `Proof.*` workspace module. -/
+def admissibleNativeAxiom (env : Environment) (n modName : Name) (ci : ConstantInfo) : Bool :=
+  let stdlibOrigin (c : Name) : Bool :=
+    match env.getModuleIdxFor? c with
+    | some idx => match env.header.modules[idx]? with
+      | some m => isStdlibMod m.module
+      | none => false
+    | none => false
   ((n == ``Lean.ofReduceBool || n == ``Lean.ofReduceNat) && isStdlibMod modName) ||
   (hasModRoot `Proof modName && compiledDeclNameWellFormed n &&
     n.components.any (· == `_native) &&
     (match n with | .str _ last => last.startsWith "ax_" | _ => false) &&
     ci.levelParams.isEmpty &&
+    stdlibOrigin ``Eq && stdlibOrigin ``Bool && stdlibOrigin ``Bool.true &&
     (let ty := ci.type
      ty.isAppOfArity ``Eq 3 &&
        (match ty.getAppFn with | .const _ [lvl] => lvl == Level.one | _ => false) &&
        ty.getAppArgs[0]! == mkConst ``Bool && ty.getAppArgs[2]! == mkConst ``Bool.true &&
+       ty.getAppArgs[1]! != mkConst ``Bool.false &&
        !(ty.getAppArgs[1]!.hasFVar || ty.getAppArgs[1]!.hasMVar ||
-         ty.getAppArgs[1]!.hasLooseBVars || ty.getAppArgs[1]!.hasLevelParam)))
+         ty.getAppArgs[1]!.hasLooseBVars || ty.getAppArgs[1]!.hasLevelParam ||
+         ty.getAppArgs[1]!.hasLevelMVar)))
 
 /-! ## Source preflight surface (`google/zerocopy#4492`, `google/zerocopy#4703`) -/
 
@@ -392,7 +401,11 @@ def isForbiddenRepoPanicRef (n : Name) : Bool :=
 /-- Pure `Init.*` helper namespaces under the `Lean` root that surfaces may
 name. -/
 def isAllowedLeanHelperTarget (n : Name) : Bool :=
-  [`Lean.injEq_helper, `Lean.Arrow].contains n ||
+  [`Lean.opaqueId, `Lean.injEq_helper, `Lean.Arrow, `Lean.arrow_congr, `Lean.arrow_congr_left,
+   `Lean.arrow_congr_right, `Lean.arrow_true, `Lean.arrow_true_congr, `Lean.true_arrow,
+   `Lean.true_arrow_congr, `Lean.true_arrow_congr_left, `Lean.true_arrow_congr_right,
+   `Lean.false_arrow, `Lean.false_arrow_congr, `Lean.instForInLoopUnitOfMonad,
+   `Lean.instGetElemRArrayNatTrue].contains n ||
     [`Lean.Loop, `Lean.Order, `Lean.Grind, `Lean.Omega, `Lean.RArray, `Lean.Data.AC, `Lean.Sym].any
       fun pre => pre == n || pre.isPrefixOf n
 
@@ -507,14 +520,59 @@ def mayBePanicRef (c : Name) : Bool :=
       | _ => false
   | _ => true
 
-def checkIdentRef (env : Environment) (st : PreflightState) (val : Name)
+/-- Exact precomputed index of unsafe / partial constants in `parserEnv`
+(their full names and final components), built once per `parserEnv` so
+`checkIdentRef` avoids per-identifier `env.find?` lookups and candidate
+allocations. -/
+structure PreflightIndex where
+  unsafeOrPartial : NameSet := {}
+  unsafeLastComps : NameSet := {}
+
+def buildPreflightIndex (env : Environment) : PreflightIndex := Id.run do
+  let mut up : NameSet := {}
+  let mut last : NameSet := {}
+  for data in env.header.moduleData do
+    for ci in data.constants do
+      let n := ci.name
+      if isUnsafeOrPartialConst env n then
+        up := up.insert n
+        if let .str _ s := n then last := last.insert (Name.mkSimple s)
+  return { unsafeOrPartial := up, unsafeLastComps := last }
+
+def PreflightState.hasForbiddenRootScope (st : PreflightState) : Bool :=
+  forbiddenNamespaceRootCandidates.contains st.currNs.getRoot ||
+    st.opens.any fun o => forbiddenNamespaceRootCandidates.contains o.getRoot
+
+def PreflightState.aliasMatchesRoot (st : PreflightState) (val : Name) : Bool :=
+  !st.aliases.isEmpty &&
+    let vr := val.getRoot
+    st.aliases.any fun (a, _) => a.getRoot == vr
+
+/-- Exact O(1) prefilter: if `false`, no candidate in `resolutionCandidates st
+val` can match `forbiddenPureIdentifierSet`, `isForbiddenNamespace`,
+`idx.unsafeOrPartial`, or `isForbiddenRepoPanicRef`. -/
+def mayHitAnyForbidden (idx : PreflightIndex) (st : PreflightState) (val : Name) : Bool :=
+  st.hasForbiddenRootScope ||
+  forbiddenNamespaceRootCandidates.contains val.getRoot ||
+  st.aliasMatchesRoot val ||
+  match val with
+  | .str _ s =>
+    let mk := Name.mkSimple s
+    forbiddenLastComponents.contains mk || idx.unsafeLastComps.contains mk ||
+      val.components.any fun
+        | .str .anonymous seg => seg.contains '!' || seg == "sliceOrPanic"
+        | _ => false
+  | _ => true
+
+def checkIdentRef (idx : PreflightIndex) (st : PreflightState) (val : Name)
     (allowedFieldOrCtor? : Option Name) : IO Unit := do
+  unless mayHitAnyForbidden idx st val do return
   for cand in resolutionCandidates st val do
     if forbiddenPureIdentifierSet.contains cand then
       fail s!"[forbiddenPureOrUtilIdent] disallowed reference {val}"
     if forbiddenNamespaceRootCandidates.contains cand.getRoot && isForbiddenNamespace cand then
       fail s!"[forbiddenNamespaceRef] disallowed forbidden-namespace reference {val} ({cand})"
-    if isUnsafeOrPartialConst env cand then
+    if idx.unsafeOrPartial.contains cand then
       fail s!"[forbiddenNamespaceRef] disallowed unsafe/partial reference {val} ({cand})"
     if mayBePanicRef cand && isForbiddenRepoPanicRef cand &&
         allowedFieldOrCtor? != some (stripLeadingRoot val) &&
@@ -523,8 +581,9 @@ def checkIdentRef (env : Environment) (st : PreflightState) (val : Name)
 
 /-- Validate a declared (or nested `let rec` / `where` / constructor / alias)
 name: every segment is a valid identifier (no guillemets, embedded `.`/`/`/NUL,
-`✝`, or reserved internals), no embedded `_root_`, and no squatting of reserved
-target, stdlib, effectful, or kernel-accelerated names. -/
+`✝`, or reserved internals), no embedded `_root_` (outside the exact two-entry
+`Anneal.Scalars` carve-out), and no squatting of reserved target, stdlib,
+effectful, or kernel-accelerated names. -/
 def checkDeclaredName (moduleName currNs id : Name) (primary : Bool) : IO Unit := do
   let ps := namePartsOf id []
   let leadingRoot := ps.head? == some (.inl "_root_")
@@ -534,6 +593,8 @@ def checkDeclaredName (moduleName currNs id : Name) (primary : Bool) : IO Unit :
       | .inr _ => true) then
     fail s!"[malformedRootOrPrivate] malformed declaration name {id}"
   let effective := if leadingRoot then stripLeadingRoot id else if primary then currNs ++ id else id
+  if hasRootComponent (stripLeadingRoot effective) && !scalarsRootCarveOut moduleName effective then
+    fail s!"[malformedRootOrPrivate] declaration {effective} embeds forbidden _root_"
   let er := effective.getRoot
   if (leadingRoot || primary) &&
       (reservedRootSquat moduleName effective ||
@@ -610,7 +671,7 @@ forbidden-namespace / unsafe-const identifiers and panic helpers, admitting
 `{ panic := ... }`, `(x).panic`, and `.outOfBounds` slots), with term- and
 tactic-level `open ... in` validated and scoped (fuel-bounded by syntax depth).
 -/
-def checkIdentRefs (env : Environment) (moduleName : Name)
+def checkIdentRefs (env : Environment) (idx : PreflightIndex) (moduleName : Name)
     (cache? : Option (IO.Ref NameSet) := none) :
     Nat → PreflightState → Syntax → Option Name → IO Unit
   | 0, _, _, _ => fail "[malformedScope] syntax nesting exceeds the preflight fuel"
@@ -618,30 +679,30 @@ def checkIdentRefs (env : Environment) (moduleName : Name)
     match stx with
     | .ident _ _ val _ =>
       -- `cache?` memoizes identifiers already validated under the unchanged
-      -- command-level state `st` with no field/constructor exemption.
+      -- state `st` with no field/constructor exemption.
       match cache?, allowed? with
       | some cache, none =>
         unless (← cache.get).contains val do
-          checkIdentRef env st val none
+          checkIdentRef idx st val none
           cache.modify (·.insert val)
-      | _, _ => checkIdentRef env st val allowed?
+      | _, _ => checkIdentRef idx st val allowed?
     | .node _ k args =>
       if (k == ``Parser.Term.open || k == `Lean.Parser.Tactic.open) && args.size == 4 then
         let st' ← applyOpenDecl env moduleName st args[1]!
         -- The opened state differs from the cached one: validate uncached.
-        checkIdentRefs env moduleName none fuel st' args[3]! none
+        checkIdentRefs env idx moduleName none fuel st' args[3]! none
       else if k == ``Parser.Term.structInstLVal && args.size ≥ 1 then
-        checkIdentRefs env moduleName cache? fuel st args[0]! (some `panic)
-        for c in args.extract 1 args.size do checkIdentRefs env moduleName cache? fuel st c none
+        checkIdentRefs env idx moduleName cache? fuel st args[0]! (some `panic)
+        for c in args.extract 1 args.size do checkIdentRefs env idx moduleName cache? fuel st c none
       else if k == ``Parser.Term.proj && args.size == 3 then
-        checkIdentRefs env moduleName cache? fuel st args[0]! none
-        checkIdentRefs env moduleName cache? fuel st args[2]! (some `panic)
+        checkIdentRefs env idx moduleName cache? fuel st args[0]! none
+        checkIdentRefs env idx moduleName cache? fuel st args[2]! (some `panic)
       else if k == ``Parser.Term.dotIdent && args.size == 2 then
         let dotted := args[1]!.getId
         unless dotted == `outOfBounds || dotted == `panic do
-          checkIdentRefs env moduleName cache? fuel st args[1]! none
+          checkIdentRefs env idx moduleName cache? fuel st args[1]! none
       else
-        for c in args do checkIdentRefs env moduleName cache? fuel st c none
+        for c in args do checkIdentRefs env idx moduleName cache? fuel st c none
     | _ => pure ()
 
 /-- Identifier of the `declId` node directly under a declaration body (depth ≤
@@ -671,21 +732,22 @@ def preflightFuel : Nat := 100000
 state, enforcing structured scopes (`namespace _root_`, `section A.B; end A.B`,
 unbalanced / cross-kind `end`), validated `open` / `export` / `attribute`
 targets, and declared-name root checks. -/
-def applyPreflightCommand (env : Environment) (moduleName : Name) :
+def applyPreflightCommand (env : Environment) (idx : PreflightIndex) (moduleName : Name)
+    (identCache? : Option (IO.Ref NameSet) := none) :
     Nat → PreflightState → Syntax → IO PreflightState
   | 0, _, _ => fail "[malformedScope] command nesting exceeds the preflight fuel"
   | fuel + 1, st, stx => do
     let k := stx.getKind
     if k == ``Parser.Command.in then
-      let st1 ← applyPreflightCommand env moduleName fuel st stx[0]
-      let _ ← applyPreflightCommand env moduleName fuel st1 stx[2]
+      let st1 ← applyPreflightCommand env idx moduleName none fuel st stx[0]
+      let _ ← applyPreflightCommand env idx moduleName none fuel st1 stx[2]
       -- `cmd1 in cmd2` scopes `cmd1` strictly to `cmd2`; never leak `st1`
       -- (scopes, opens, or aliases) to subsequent commands.
       return st
     if k == ``Parser.Command.mutual then
       let mut st' := st
       for child in stx[1].getArgs do
-        st' ← applyPreflightCommand env moduleName fuel st' child
+        st' ← applyPreflightCommand env idx moduleName none fuel st' child
       -- `mutual ... end` scopes inner opens/declarations to the mutual block.
       return st
     -- Check identifier references inside commands (skipping `open` / `export` /
@@ -694,7 +756,8 @@ def applyPreflightCommand (env : Environment) (moduleName : Name) :
     if k == ``Parser.Command.declaration || k == ``Parser.Command.variable ||
         k == ``Parser.Command.universe || k == ``Parser.Command.deriving ||
         k == `Lean.Parser.Command.notation || k == `Lean.Parser.Command.mixfix then
-      checkIdentRefs env moduleName (some (← IO.mkRef {})) preflightFuel st stx none
+      let cache ← match identCache? with | some c => pure c | none => IO.mkRef {}
+      checkIdentRefs env idx moduleName (some cache) preflightFuel st stx none
     if k == ``Parser.Command.namespace then
       let id := stx[1].getId
       if hasRootComponent id && !(moduleName == scalarsModule && id == scalarsRootNamespace) then
@@ -703,7 +766,10 @@ def applyPreflightCommand (env : Environment) (moduleName : Name) :
       if comps.isEmpty || comps.any (fun | .inl s => s.isEmpty || (s != "_root_" && !identSegmentOk s true) | .inr _ => true) then
         fail s!"[malformedScope] malformed namespace {id}"
       let pushed := comps.filterMap fun | .inl s => some ({ isNamespace := true, header := s } : PreflightScope) | .inr _ => none
-      return { st with scopes := pushed.reverse ++ st.scopes }
+      let nextSt := { st with scopes := pushed.reverse ++ st.scopes }
+      if isForbiddenNamespace id || isForbiddenNamespace nextSt.currNs then
+        fail s!"[forbiddenNamespaceRef] cannot open forbidden namespace {id}"
+      return nextSt
     if k == ``Parser.Command.section then
       let ids := (collectIdentsOf stx).toList
       match ids with
@@ -782,7 +848,8 @@ def applyPreflightCommand (env : Environment) (moduleName : Name) :
         -- constants inside the current namespace: its root must be admissible.
         let r := st.currNs.getRoot
         if !st.currNs.isAnonymous &&
-            (reservedRootSquat moduleName st.currNs || r == `Init || r == `Std || r == `Lean ||
+            (hasRootComponent (stripLeadingRoot st.currNs) ||
+              reservedRootSquat moduleName st.currNs || r == `Init || r == `Std || r == `Lean ||
               forbiddenRootNamespaces.contains r) then
           fail s!"[reservedRootSquat] cannot generate declarations in reserved namespace {st.currNs}"
       for id in nestedDeclIdents preflightFuel decl #[] do
@@ -852,9 +919,11 @@ partial def collectIdents (s : Syntax) (acc : Array Name := #[]) : Array Name :=
   s.getArgs.foldl (fun a c => collectIdents c a) acc
 
 def inspectSource (parserEnv : Environment) (moduleName : Name) (path : System.FilePath)
-    (allowedAxiomModules : Array Name := #[]) (allowProvisionalNative : Bool := false) : IO Json := do
+    (allowedAxiomModules : Array Name := #[]) (allowProvisionalNative : Bool := false)
+    (idx? : Option PreflightIndex := none) : IO Json := do
   unless validModuleName moduleName do
     fail s!"[malformedModuleName] malformed source module name {moduleName}"
+  let pfIdx := idx?.getD (buildPreflightIndex parserEnv)
   let text ← IO.FS.readFile path
   let ctx := Parser.mkInputContext text path.toString
   let (header, initial, log) ← Parser.parseHeader ctx
@@ -880,6 +949,7 @@ def inspectSource (parserEnv : Environment) (moduleName : Name) (path : System.F
   let mut state := initial
   let mut messages := log
   let mut pst : PreflightState := {}
+  let identCache ← IO.mkRef ({} : NameSet)
   repeat
     let previous := state.pos
     let (stx, next, nextMessages) := Parser.parseCommand ctx {env := pEnv, options := {}} state messages
@@ -889,7 +959,10 @@ def inspectSource (parserEnv : Environment) (moduleName : Name) (path : System.F
     if stx.isOfKind ``Parser.Command.eoi then break
     if state.pos <= previous then throw <| IO.userError "parser made no progress"
     inspectCommand stx allowAxioms allowModProvisional
-    pst ← applyPreflightCommand parserEnv moduleName 64 pst stx
+    let prevKey := (pst.scopes.length, pst.opens.length, pst.aliases.length, pst.currNs)
+    pst ← applyPreflightCommand parserEnv pfIdx moduleName (some identCache) 64 pst stx
+    let nextKey := (pst.scopes.length, pst.opens.length, pst.aliases.length, pst.currNs)
+    if nextKey != prevKey then identCache.set {}
     if stx.isOfKind ``Parser.Command.open || stx.isOfKind ``Parser.Command.openScoped then
       for id in collectIdents stx do
         pEnv := Parser.parserExtension.activateScoped pEnv id
@@ -1339,6 +1412,67 @@ def validateAutoSyntax (env : Environment) : Nat → Syntax → Bool
     | .atom _ _ => true
     | .missing => false
 
+/-- Verify a compiled expression: `autoParam` may appear only as a complete
+2-argument application `(autoParam dom tac)` targeting an authenticated
+`_auto_*` / `_autoParam` helper, `validatedAutos` helpers may not be referenced
+directly outside `autoParam`, and no forbidden namespace, `Init.Util`/debug/cast
+identifier, or panic helper may be referenced (admitting `List.get!Internal`
+strictly inside erased `.thmInfo` proof values). -/
+def checkCompiledExpr (env : Environment) (validatedAutos : NameSet) (m cName : Name)
+    (rootExpr : Expr) (inThmProof : Bool) : IO Unit := do
+  let isAllowedAutoTac (tac : Name) : Bool :=
+    isAutoParamHelperName tac &&
+      (validatedAutos.contains tac ||
+        match env.find? tac with
+        | some (.defnInfo dv) => dv.type == mkConst ``Lean.Syntax && dv.safety == .safe
+        | _ => false)
+  let checkConst (c : Name) : IO Unit := do
+    if c == ``optParam then return
+    let cu := stripRootAndPrivate c
+    if isForbiddenNamespace cu then
+      fail s!"[forbiddenNamespaceRef] {cName} in {m} references forbidden namespace constant {c}"
+    let isToolchain := match origin? env c with
+      | some om => isStdlibMod om
+      | none => false
+    if isToolchain && c != ``autoParam &&
+        (isForbiddenRepoPanicRef c || forbiddenCompiledIdentifiers.contains c) &&
+        !(inThmProof && c == ``List.get!Internal) then
+      fail s!"[forbiddenPanicRef] {cName} in {m} references forbidden toolchain helper {c}"
+  let used := rootExpr.getUsedConstants
+  let hasAuto := used.any fun n =>
+    n == ``autoParam || validatedAutos.contains n || isAutoParamHelperName n
+  if !hasAuto then
+    for c in used do checkConst c
+    return
+  let mut seen : Std.HashSet Expr := {}
+  let mut stack : List Expr := [rootExpr]
+  let mut done := false
+  for _ in [0:500000] do
+    match stack with
+    | [] => done := true; break
+    | e :: rest =>
+      stack := rest
+      if seen.contains e then continue
+      seen := seen.insert e
+      match e with
+      | .app (.app (.const ``autoParam [_]) dom) (.const tacName []) =>
+        unless isAllowedAutoTac tacName do
+          fail s!"[autoParamInjection] disallowed autoParam tactic {tacName} in {cName} ({m})"
+        stack := dom :: stack
+      | .const n _ =>
+        if n == ``autoParam then
+          fail s!"[autoParamInjection] malformed autoParam application in {cName} ({m})"
+        if validatedAutos.contains n || isAutoParamHelperName n then
+          fail s!"[autoParamInjection] direct reference to autoParam helper {n} in {cName} ({m})"
+        checkConst n
+      | .app a b | .forallE _ a b _ | .lam _ a b _ => stack := a :: b :: stack
+      | .letE _ t v b _ => stack := t :: v :: b :: stack
+      | .mdata _ b => stack := b :: stack
+      | .proj s _ b => checkConst s; stack := b :: stack
+      | .bvar _ | .fvar _ | .mvar _ | .sort _ | .lit _ => pure ()
+  unless done do
+    fail s!"[autoParamInjection] compiled expression audit fuel exhausted on {cName} ({m})"
+
 def hasAutoSyntaxType (e : Expr) : Bool :=
   e.getUsedConstants.any fun n =>
     let u := stripRootAndPrivate n
@@ -1386,23 +1520,13 @@ def checkCompiledModule (env : Environment) (i : Nat) (m : Name) (data : ModuleD
       validatedAutos := validatedAutos.insert ci.name
       if Lean.isMarkedMeta env ci.name then
         localMarkedAuthCount := localMarkedAuthCount + 1
-    else
-      -- Resolved references to toolchain panic and forbidden helpers
-      -- (admitting `List.get!Internal` strictly inside theorem proof values,
-      -- where string-literal disequality proofs synthesize it).
-      let checkRefs (e : Expr) (inThmProof : Bool) : IO Unit := do
-        for c in e.getUsedConstants do
-          let isToolchain := match origin? env c with
-            | some om => isStdlibMod om
-            | none => false
-          if isToolchain && c != ``autoParam && c != ``optParam &&
-              (isForbiddenRepoPanicRef c || forbiddenCompiledIdentifiers.contains c) &&
-              !(inThmProof && c == ``List.get!Internal) then
-            fail s!"[forbiddenPanicRef] {ci.name} in {m} references forbidden toolchain helper {c}"
-      checkRefs ci.type false
-      if let some v := ci.value? (allowOpaque := true) then checkRefs v (ci matches .thmInfo _)
-      if let .recInfo rv := ci then
-        for r in rv.rules do checkRefs r.rhs false
+  for ci in data.constants do
+    if validatedAutos.contains ci.name then continue
+    checkCompiledExpr env validatedAutos m ci.name ci.type false
+    if let some v := ci.value? (allowOpaque := true) then
+      checkCompiledExpr env validatedAutos m ci.name v (ci matches .thmInfo _)
+    if let .recInfo rv := ci then
+      for r in rv.rules do checkCompiledExpr env validatedAutos m ci.name r.rhs false
   for n in data.extraConstNames do
     unless compiledDeclNameAdmitted m n (allowInnerUnsafeRec := true) do
       fail s!"[malformedDeclName] malformed compiled helper name {repr n} in {m}"
@@ -1738,8 +1862,9 @@ def verifyAudit (j : Json) : IO Json := do
     unsafe enableInitializersExecution
     let parserEnv ← importModules #[{ module := `Init }, { module := `Std }] {}
       (trustLevel := 0) (plugins := #[]) (loadExts := true) (level := .private)
+    let pfIdx := buildPreflightIndex parserEnv
     for (modStr, srcPath) in sources do
-      let _ ← inspectSource parserEnv (← parseModuleName modStr "source module") srcPath #[] allowProvisionalNative
+      let _ ← inspectSource parserEnv (← parseModuleName modStr "source module") srcPath #[] allowProvisionalNative (some pfIdx)
   let verifyModules ← names j "verifyModules"
   if verifyModules.isEmpty then fail "verifyModules must not be empty"
   let crateRollupMods ← match j.getObjValAs? (Array String) "crateRollupModules" with
@@ -1797,8 +1922,8 @@ def verifyAudit (j : Json) : IO Json := do
             if ci.name == `sorryAx then
               fail s!"incomplete proof (sorryAx) in {m.module}"
             else if isNativeDecideAxiom ci.name then
-              unless allowProvisionalNative && hasModRoot `Proof m.module do
-                fail s!"unapproved native_decide axiom {ci.name} in {m.module} (provisional native evaluation requires --provisional)"
+              unless allowProvisionalNative && admissibleNativeAxiom env ci.name m.module ci do
+                fail s!"unapproved native_decide axiom {ci.name} in {m.module} (provisional native evaluation requires --provisional and valid shape)"
             else unless isAssumptionsMod m.module do
               fail s!"unapproved axiom declaration {ci.name} in {m.module} (axioms are only permitted in Assumptions.*)"
           replayLocals := replayLocals.insert ci.name ci
@@ -1854,7 +1979,7 @@ def verifyAudit (j : Json) : IO Json := do
             if isNativeDecideAxiom n then
               unless allowProvisionalNative do
                 fail s!"{thmName} depends on provisional native_decide axiom {n} from {modName} (provisional native evaluation requires --provisional)"
-              unless admissibleNativeAxiom n modName depCi do
+              unless admissibleNativeAxiom env n modName depCi do
                 fail s!"{thmName} depends on malformed or spoofed native-evaluation axiom {n} from {modName}"
               reachedProvisional := reachedProvisional.insert n
             else if isAssumptionsMod modName then
@@ -1917,7 +2042,7 @@ def verifyAudit (j : Json) : IO Json := do
             if isNativeDecideAxiom n then
               unless allowProvisionalNative do
                 fail s!"{thmName} depends on provisional native_decide axiom {n} from {modName} (provisional native evaluation requires --provisional)"
-              unless admissibleNativeAxiom n modName depCi do
+              unless admissibleNativeAxiom env n modName depCi do
                 fail s!"{thmName} depends on malformed or spoofed native-evaluation axiom {n} from {modName}"
             else if isAssumptionsMod modName then
               unless allowAssumptions do
@@ -2014,8 +2139,9 @@ def run (j : Json) : IO Json := do
     let parserRoots := (if needsStd then #[`Init, `Std] else #[`Init]) ++
       foundation.filter (!isStdlibMod ·)
     let parserEnv ← importEnv j parserRoots true
+    let pfIdx := buildPreflightIndex parserEnv
     let headers ← sources.mapM fun (n, p) => do
-      inspectSource parserEnv (← parseModuleName n "source module") p allowedAxiomMods allowProvisionalNative
+      inspectSource parserEnv (← parseModuleName n "source module") p allowedAxiomMods allowProvisionalNative (some pfIdx)
     return Json.mkObj [("headers", .arr headers), ("graph", graphFor fEnv foundation)]
   if mode == "audit" then
     let trusted ← names j "trusted"
