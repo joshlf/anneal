@@ -10,3 +10,4 @@ prelude
 import Anneal.ElfX86.PrefixDecode
 import Anneal.ElfX86.RelocAndElf
 import Anneal.ElfX86.DeadFlagAndSfi
+import Anneal.ElfX86.ProgramHdrsAndCt
