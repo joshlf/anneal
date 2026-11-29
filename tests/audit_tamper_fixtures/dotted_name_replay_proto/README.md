@@ -242,6 +242,10 @@ by the real corpus:
   accepted by both production auditors in every role.
 - The harness turns SIGTERM / SIGHUP into an exception, so a run stopped by a
   wall-clock limit still removes its temporary directory.
+- Every `metaExt` entry of a compiled module must tag a local, authenticated
+  `autoParam` helper (this holds on all 15 corpus modules that carry such
+  entries). A count bound alone admits a theory-role module whose entries tag
+  foreign declarations.
 
 ## Limits
 

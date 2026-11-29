@@ -2665,9 +2665,19 @@ def auditCompiledModules (env : Environment) (targets : Array Name) (allowClassi
     let rep := validateCompiledModuleV4 t data.constants aliases externalAuto
       realizedTrustedHelper leanHelperOk aliasTargetViolation?
     let metaCnt := metaEntryCounts.getD t 0
-    if metaCnt > 0 && (moduleRoleOf t == .target || metaCnt > rep.autoTactics) then
+    -- Exact `metaExt` invariant (it holds on every corpus module): each entry
+    -- tags a local, authenticated `autoParam` helper. A count bound alone lets
+    -- a module with N authenticated helpers carry N entries that tag other,
+    -- possibly foreign, declarations.
+    let (localAuth, _) := moduleAuthenticatedAutos t data.constants
+    let taggedLocal := data.constants.filter fun ci => isMarkedMeta env ci.name
+    let taggedAuth := taggedLocal.filter fun ci => localAuth.contains ci.name
+    if metaCnt > 0 && (moduleRoleOf t == .target || metaCnt > rep.autoTactics ||
+        metaCnt != taggedAuth.size || taggedLocal.size != taggedAuth.size) then
       r := r.reject "forbiddenCompiledExtension" t
-        s!"{t}: disallowed metaExt entries ({metaCnt} > {rep.autoTactics} authenticated autoParams)"
+        (s!"{t}: disallowed metaExt entries ({metaCnt} entries, " ++
+          s!"{taggedAuth.size} tag local authenticated autoParam helpers, " ++
+          s!"{taggedLocal.size} tag local declarations)")
     r := { r with autoTactics := r.autoTactics + rep.autoTactics,
                   aliases := r.aliases + rep.aliases,
                   violations := r.violations ++ rep.violations.filter fun v =>
@@ -3076,6 +3086,32 @@ def opForge (j : Json) : IO Json := do
         ("path", Json.str unPath.toString),
         ("unlistedExtensions", Json.num (JsonNumber.fromNat unlisted.size)),
         ("declarations", Json.arr #[nameToComponentsJson `V4ForgedUnlistedExtension.benign])])
+      -- A3: forge `Anneal.V4ForgedMetaTagSmuggle`, a theory-role copy of a
+      -- compiled module with authenticated `autoParam` helpers whose own
+      -- `metaExt` entries are replaced by the donor's (which tag a foreign
+      -- declaration). The entry count stays within the helper count.
+      if let .ok host := j.getObjValAs? (String × String) "metaTagHost" then
+        let some hostMod := parseCanonicalName? host.1
+          | return errorResponse "malformedRequestName" "bad metaTagHost module"
+        let hostArts : NameMap ImportArtifacts :=
+          ({} : NameMap ImportArtifacts).insert hostMod
+            (.ofArrays #[#[System.FilePath.mk host.2], #[]])
+        let hostEnv ← loadModules #[hostMod] hostArts
+        if let some hIdx := hostEnv.getModuleIdx? hostMod then
+          let hostData := hostEnv.header.moduleData[hIdx.toNat]!
+          let donorMeta := srcData.entries.filter fun (en, arr) =>
+            en == metaExtName && !arr.isEmpty
+          let mtMod := `Anneal.V4ForgedMetaTagSmuggle
+          let mtPath := (System.FilePath.mk dir / "Anneal" / "V4ForgedMetaTagSmuggle").withExtension
+            "olean"
+          IO.FS.createDirAll (System.FilePath.mk dir / "Anneal")
+          let mtData : ModuleData := {
+            hostData with
+            entries := (hostData.entries.filter fun (en, _) => en != metaExtName) ++ donorMeta }
+          saveModuleData mtPath mtMod mtData
+          out := out.push (Json.mkObj [("module", Json.str mtMod.toString),
+            ("path", Json.str mtPath.toString),
+            ("declarations", Json.arr (hostData.constNames.map nameToComponentsJson))])
   return Json.mkObj [("ok", Json.bool true), ("modules", Json.arr out)]
 
 /-- `name-probe`: renderings and structured verdicts of explicitly forged names.

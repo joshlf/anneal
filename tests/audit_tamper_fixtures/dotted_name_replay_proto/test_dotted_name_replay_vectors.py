@@ -152,6 +152,11 @@ COMPILED_CASES: tuple[CompiledCase, ...] = (
     CompiledCase("V4ForgedShadowedAlias", None,
                  ACCEPT, (), ACCEPT, ACCEPT, ACCEPT,
                  ("duplicateExtensionEntries",)),
+    # A3: a theory-role module whose `metaExt` entry tags a foreign declaration
+    # while staying within its authenticated `autoParam` helper count.
+    CompiledCase("Anneal.V4ForgedMetaTagSmuggle", None,
+                 ACCEPT, (), ACCEPT, ACCEPT, ACCEPT,
+                 ("forbiddenCompiledExtension",)),
     # A2: a `simproc_decl` entry smuggled into an `Init.Core`-only module.
     CompiledCase("V4ForgedSmuggledExtensions", None,
                  ACCEPT, (), ACCEPT, ACCEPT, ACCEPT,
@@ -438,6 +443,10 @@ class DottedNameReplayVectorTests(unittest.TestCase):
                     "V4ExtensionDonor",
                     str(cls.h.compile_fixture("V4ExtensionDonor.lean")),
                 ],
+                "metaTagHost": [
+                    "Anneal.DottedNameProtoFixtureGood",
+                    str(cls.artifacts["Anneal.DottedNameProtoFixtureGood"]),
+                ],
             })
             cls.smuggled_extensions = {m["module"]: m.get("smuggledExtensions")
                                        for m in forged["modules"]}
@@ -528,6 +537,18 @@ class DottedNameReplayVectorTests(unittest.TestCase):
                                  json.dumps(proto["violations"])[:600])
                 self.assertEqual(proto["ok"], not case.proto_tags)
 
+    def test_meta_tag_on_foreign_declaration_is_detected(self) -> None:
+        """`metaExt` entries must tag exactly the local authenticated
+        `autoParam` helpers; a count bound alone admits a foreign tag."""
+        forged = self.proto_compiled["Anneal.V4ForgedMetaTagSmuggle"]
+        host = self.proto_compiled["Anneal.DottedNameProtoFixtureGood"]
+        self.assertEqual(forged["autoTactics"], host["autoTactics"])
+        self.assertGreater(forged["autoTactics"], 0)
+        self.assertTrue(host["ok"])
+        self.assertEqual(forged["tags"], ["forbiddenCompiledExtension"])
+        self.assertIn("0 tag local authenticated autoParam helpers",
+                      json.dumps(forged["violations"]))
+
     def test_smuggled_simproc_decl_entry_is_detected(self) -> None:
         """Forged modules importing only `Init.Core` but carrying real
         `simprocDeclExt` or unlisted `delabAttribute` + target-role `metaExt`
@@ -567,6 +588,7 @@ class DottedNameReplayVectorTests(unittest.TestCase):
             "V4CompiledReservedRootSquat", "V4CompiledUnsafeExport",
             "V4ForgedBadImportAndTable", "V4ForgedRootPrivateNames",
             "V4ForgedShadowedAlias", "V4ForgedSmuggledExtensions",
+            "Anneal.V4ForgedMetaTagSmuggle",
             "V4ForgedUnlistedExtension"]))
         # Payloads that both production auditors accept in every role.
         accepted_everywhere = sorted(c.module for c in COMPILED_CASES
@@ -579,6 +601,7 @@ class DottedNameReplayVectorTests(unittest.TestCase):
             "V4CompiledReservedRootSquat", "V4CompiledUnsafeExport",
             "V4ForgedBadImportAndTable", "V4ForgedRootPrivateNames",
             "V4ForgedShadowedAlias", "V4ForgedSmuggledExtensions",
+            "Anneal.V4ForgedMetaTagSmuggle",
             "V4ForgedUnlistedExtension"]))
         # Payloads that only `TrustedBoundary` accepts (the compiled-environment
         # auditor rejects them).
