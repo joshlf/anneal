@@ -1701,6 +1701,1308 @@ theorem mergeTraitCallMem_preserves_unprojected {mem1 mem2 : V2026ByteMem}
             | nil => exact hFind1'
             | cons _ _ => exact findV2026Alloc_append_left hFind1'
 
+/-! ## 6. General Soundness of `mergeTraitCallMem`: Read-Only Spans & Canonical Frame -/
+
+theorem eq_of_allocBytesBeqV2026 :
+    ∀ {xs ys : List AbstractByte}, allocBytesBeqV2026 xs ys = true → xs = ys
+  | [], [], _ => rfl
+  | [], _ :: _, h => by nomatch h
+  | _ :: _, [], h => by nomatch h
+  | b1 :: r1, b2 :: r2, h => by
+    change (allocByteBeqV2026 b1 b2 && allocBytesBeqV2026 r1 r2) = true at h
+    rw [eq_of_allocByteBeqV2026 (bool_and_left h),
+        eq_of_allocBytesBeqV2026 (bool_and_right h)]
+
+theorem remapChangedTraitAllocBytes_nil_right (tbl : List (AllocId × AllocId)) :
+    ∀ xs : List AbstractByte, remapChangedTraitAllocBytes tbl xs [] = xs
+  | [] => rfl
+  | b :: bs => congrArg (List.cons b) (remapChangedTraitAllocBytes_nil_right tbl bs)
+
+theorem remapChangedTraitAllocBytes_length (tbl : List (AllocId × AllocId)) :
+    ∀ (xs ys : List AbstractByte),
+      (remapChangedTraitAllocBytes tbl xs ys).length = xs.length
+  | [], _ => rfl
+  | b1 :: r1, [] => by
+    change (b1 :: remapChangedTraitAllocBytes tbl r1 []).length = (b1 :: r1).length
+    rw [remapChangedTraitAllocBytes_nil_right]
+  | _ :: r1, _ :: r2 =>
+    congrArg Nat.succ (remapChangedTraitAllocBytes_length tbl r1 r2)
+
+theorem take_drop_remapChangedTraitAllocBytes (tbl : List (AllocId × AllocId)) :
+    ∀ (off sz : Nat) (xs ys : List AbstractByte),
+      (xs.drop off).take sz = (ys.drop off).take sz →
+      ((remapChangedTraitAllocBytes tbl xs ys).drop off).take sz =
+        (xs.drop off).take sz
+  | 0, 0, _, _, _ => rfl
+  | 0, _ + 1, [], _, _ => rfl
+  | 0, sz + 1, b1 :: r1, [], _ => by
+    rw [remapChangedTraitAllocBytes_nil_right]
+  | 0, sz + 1, b1 :: r1, b2 :: r2, hEq => by
+    dsimp only [List.drop, List.take] at hEq
+    injection hEq with hB hRest
+    subst hB
+    change
+      ((if allocByteBeqV2026 b1 b1 then b1
+        else
+          match b1 with
+          | .uninit => .uninit
+          | .init byte none => .init byte none
+          | .init byte (some (aid, tag)) =>
+            .init byte (some (remapTraitAllocId tbl aid, tag))) ::
+        remapChangedTraitAllocBytes tbl r1 r2).take (sz + 1) =
+      b1 :: r1.take sz
+    rw [allocByteBeqV2026_refl b1]
+    exact congrArg (List.cons b1)
+      (take_drop_remapChangedTraitAllocBytes tbl 0 sz r1 r2 hRest)
+  | _ + 1, _, [], _, _ => rfl
+  | off + 1, sz, b1 :: r1, [], _ => by
+    rw [remapChangedTraitAllocBytes_nil_right]
+  | off + 1, sz, _ :: r1, _ :: r2, hEq => by
+    dsimp only [List.drop] at hEq
+    exact take_drop_remapChangedTraitAllocBytes tbl off sz r1 r2 hEq
+
+theorem sharedTraitSpansUnchanged_mem {callCm cm' : V2026CallerMem} :
+    ∀ {spans : List OpenTraitCallSpan},
+      sharedTraitSpansUnchanged callCm cm' spans = true →
+      ∀ sp, sp ∈ spans → sp.isWritable = false →
+        ∃ a a',
+          findV2026Alloc sp.allocId callCm.allocs = some a ∧
+          findV2026Alloc sp.allocId cm'.allocs = some a' ∧
+          a'.live = a.live ∧
+          (a'.bytes.drop sp.offset).take sp.size =
+            (a.bytes.drop sp.offset).take sp.size
+  | [], _, _, hMem, _ => by nomatch hMem
+  | hd :: tl, hUnch, sp, hMem, hRo => by
+    change ((if hd.isWritable then true else
+      match findV2026Alloc hd.allocId callCm.allocs,
+            findV2026Alloc hd.allocId cm'.allocs with
+      | some a, some a' =>
+        (a'.live == a.live) &&
+          allocBytesBeqV2026 ((a.bytes.drop hd.offset).take hd.size)
+            ((a'.bytes.drop hd.offset).take hd.size)
+      | _, _ => false) && sharedTraitSpansUnchanged callCm cm' tl) = true at hUnch
+    have hHead := bool_and_left hUnch
+    have hTail := bool_and_right hUnch
+    cases hMem with
+    | head _ =>
+      rw [hRo] at hHead
+      cases hF1 : findV2026Alloc hd.allocId callCm.allocs with
+      | none => rw [hF1] at hHead; nomatch hHead
+      | some a =>
+        rw [hF1] at hHead
+        cases hF2 : findV2026Alloc hd.allocId cm'.allocs with
+        | none => rw [hF2] at hHead; nomatch hHead
+        | some a' =>
+          rw [hF2] at hHead
+          have hLiveBool := bool_and_left hHead
+          have hBytesBool := bool_and_right hHead
+          have hLive : a'.live = a.live := by
+            cases ha' : a'.live <;> cases ha : a.live
+            · rfl
+            · rw [ha', ha] at hLiveBool; nomatch hLiveBool
+            · rw [ha', ha] at hLiveBool; nomatch hLiveBool
+            · rfl
+          exact ⟨a, a', rfl, rfl, hLive,
+                 (eq_of_allocBytesBeqV2026 hBytesBool).symm⟩
+    | tail _ hIn =>
+      exact sharedTraitSpansUnchanged_mem hTail sp hIn hRo
+
+private theorem findV2026Alloc_filter_some {pred : V2026ByteAlloc → Bool}
+    {aid : AllocId} :
+    ∀ {xs : List V2026ByteAlloc} {a : V2026ByteAlloc},
+      allocIdsValidV2026 [] xs = true →
+      findV2026Alloc aid (xs.filter pred) = some a →
+      findV2026Alloc aid xs = some a := by
+  intro xs a hVal hFind
+  have ⟨hId, hMemF⟩ := findV2026Alloc_some_mem hFind
+  have hMem : a ∈ xs := by
+    have hSub : ∀ (ys : List V2026ByteAlloc) (z : V2026ByteAlloc),
+        z ∈ ys.filter pred → z ∈ ys := by
+      intro ys z
+      induction ys with
+      | nil => intro hz; nomatch hz
+      | cons y yr ih =>
+        intro hz
+        dsimp only [List.filter] at hz
+        cases hP : pred y with
+        | false => rw [hP] at hz; exact .tail _ (ih hz)
+        | true =>
+          rw [hP] at hz
+          cases hz with
+          | head _ => exact .head _
+          | tail _ ht => exact .tail _ (ih ht)
+    exact hSub xs a hMemF
+  rw [← hId]
+  exact findV2026Alloc_self_of_allocIdsValid [] xs [] (fun _ h => by nomatch h) hVal a hMem
+
+private theorem collectProjectedOneUpdate_props {spans : List OpenTraitCallSpan}
+    {cm' : V2026CallerMem} {tbl : List (AllocId × AllocId)}
+    {a u : V2026ByteAlloc} {chg : Bool}
+    (h : collectProjectedOneUpdate spans cm' tbl a = some (some u, chg)) :
+    u.allocId = a.allocId ∧
+      u.alignBytes = a.alignBytes ∧
+      u.bytes.length = a.bytes.length ∧
+      (spans.any (fun sp => sp.isOwnedHeap && Nat.beq sp.allocId a.allocId) = false →
+        ∃ a',
+          findV2026Alloc a.allocId cm'.allocs = some a' ∧
+          u.live = a.live ∧
+          a'.bytes.length = a.bytes.length ∧
+          (u.bytes = a'.bytes ∨
+            u.bytes = remapChangedTraitAllocBytes tbl a.bytes a'.bytes)) := by
+  dsimp only [collectProjectedOneUpdate] at h
+  cases hF : findV2026Alloc a.allocId cm'.allocs with
+  | none =>
+    rw [hF] at h
+    cases hOwn :
+        spans.any (fun sp => sp.isOwnedHeap && Nat.beq sp.allocId a.allocId) with
+    | false => rw [hOwn] at h; nomatch h
+    | true =>
+      rw [hOwn] at h
+      injection h with hp
+      injection hp with hu _
+      injection hu with hu'
+      rw [← hu']
+      exact ⟨rfl, rfl, rfl, fun hF => by nomatch hF⟩
+  | some a' =>
+    rw [hF] at h
+    dsimp only at h
+    cases hDead' : (!a'.live) with
+    | true =>
+      rw [hDead'] at h
+      cases hOwn :
+          spans.any (fun sp => sp.isOwnedHeap && Nat.beq sp.allocId a.allocId) with
+      | true =>
+        rw [hOwn] at h
+        injection h with hp
+        injection hp with hu _
+        injection hu with hu'
+        rw [← hu']
+        exact ⟨rfl, rfl, rfl, fun hF => by nomatch hF⟩
+      | false =>
+        rw [hOwn] at h
+        cases hDeadA : (!a.live) with
+        | true => rw [hDeadA] at h; nomatch h
+        | false => rw [hDeadA] at h; nomatch h
+    | false =>
+      rw [hDead'] at h
+      cases hMeta :
+          (!a.live || !Nat.beq a'.alignBytes a.alignBytes ||
+            !mutabilityBeq a'.mutability a.mutability ||
+            !Nat.beq a'.bytes.length a.bytes.length) with
+      | true => rw [hMeta] at h; nomatch h
+      | false =>
+        rw [hMeta] at h
+        have ⟨_, hLenNotF⟩ := (bool_or_eq_false_iff _ _).mp hMeta
+        have hLenEq : a'.bytes.length = a.bytes.length :=
+          Nat.eq_of_beq_eq_true (bool_not_false_eq_true hLenNotF)
+        cases hBytes :
+            checkTraitAllocByteUpdates spans cm'.allocs a.allocId
+              (mutabilityBeq a.mutability .mut) 0 a.bytes a'.bytes with
+        | none => rw [hBytes] at h; nomatch h
+        | some chg' =>
+          rw [hBytes] at h
+          cases chg' with
+          | false => nomatch h
+          | true =>
+            injection h with hp
+            injection hp with hu _
+            injection hu with hu'
+            rw [← hu']
+            cases tbl with
+            | nil =>
+              exact ⟨rfl, rfl, hLenEq,
+                     fun _ => ⟨a', rfl, rfl, hLenEq, .inl rfl⟩⟩
+            | cons p ps =>
+              exact ⟨rfl, rfl,
+                     remapChangedTraitAllocBytes_length (p :: ps) a.bytes a'.bytes,
+                     fun _ => ⟨a', rfl, rfl, hLenEq, .inr rfl⟩⟩
+
+private theorem collectProjectedUpdates_unique_hit {spans : List OpenTraitCallSpan}
+    {cm' : V2026CallerMem} {tbl : List (AllocId × AllocId)} {aid : AllocId}
+    {a : V2026ByteAlloc} :
+    ∀ {seen : List AllocId} {xs upds muts allocs : List V2026ByteAlloc},
+      allocIdsValidV2026 seen xs = true →
+      collectProjectedTraitUpdates spans cm' tbl xs = some (upds, muts) →
+      findV2026Alloc aid xs = some a →
+      findV2026Alloc aid allocs = some a →
+      (findV2026Alloc aid (replaceTraitAllocationsList allocs upds) = some a) ∨
+        (∃ u chg,
+          collectProjectedOneUpdate spans cm' tbl a = some (some u, chg) ∧
+          findV2026Alloc aid (replaceTraitAllocationsList allocs upds) = some u)
+  | _, [], _, _, _, _, _, hFindXs, _ => by nomatch hFindXs
+  | seen, x :: xr, upds, muts, allocs, hVal, hCol, hFindXs, hFindA => by
+    have ⟨_, _, _, _, _, hValR⟩ := allocIdsValidV2026_head_props hVal
+    change (match collectProjectedOneUpdate spans cm' tbl x,
+                  collectProjectedTraitUpdates spans cm' tbl xr with
+      | some (none, _), some (upds, muts) => some (upds, muts)
+      | some (some u, false), some (upds, muts) => some (u :: upds, muts)
+      | some (some u, true), some (upds, muts) => some (u :: upds, u :: muts)
+      | _, _ => none) = some (upds, muts) at hCol
+    cases hOne : collectProjectedOneUpdate spans cm' tbl x with
+    | none => rw [hOne] at hCol; nomatch hCol
+    | some onePair =>
+      rw [hOne] at hCol
+      cases hTail : collectProjectedTraitUpdates spans cm' tbl xr with
+      | none =>
+        rw [hTail] at hCol
+        cases onePair with
+        | mk optU b => cases optU with | none => nomatch hCol | some _ => cases b <;> nomatch hCol
+      | some tailPair =>
+        rw [hTail] at hCol
+        cases onePair with
+        | mk optU b =>
+          cases tailPair with
+          | mk updsR mutsR =>
+            have hNoDupR : ∀ z, z ∈ xr → z.allocId ≠ x.allocId := by
+              intro z hz hEq
+              have hNotIn : ∀ (ys : List V2026ByteAlloc) (sn : List AllocId),
+                  allocIdsValidV2026 sn ys = true →
+                  ∀ w, w ∈ ys → ∀ s, s ∈ sn → w.allocId ≠ s := by
+                intro ys
+                induction ys with
+                | nil => intro _ _ _ hw; nomatch hw
+                | cons y yr ihy =>
+                  intro sn hV w hw s hs
+                  have ⟨_, hNot, _, _, _, hTV⟩ := allocIdsValidV2026_head_props hV
+                  cases hw with
+                  | head _ =>
+                    exact (natNotElem_iff_forall_ne y.allocId sn).mp hNot s hs
+                  | tail _ ht => exact ihy (y.allocId :: sn) hTV w ht s (.tail _ hs)
+              exact hNotIn xr (x.allocId :: seen) hValR z hz x.allocId (.head _) hEq
+            have hTailNeX : ∀ v, v ∈ updsR → x.allocId ≠ v.allocId := by
+              intro v hv hEq
+              have ⟨src, hSrcIn, hVId⟩ := collectProjectedUpdates_sub_ids hTail v hv
+              exact hNoDupR src hSrcIn (hVId.symm.trans hEq.symm)
+            change (if Nat.beq x.allocId aid then some x else findV2026Alloc aid xr) =
+              some a at hFindXs
+            cases hEqX : Nat.beq x.allocId aid with
+            | true =>
+              rw [hEqX] at hFindXs
+              injection hFindXs with hXA
+              subst hXA
+              have hAidEq : x.allocId = aid := Nat.eq_of_beq_eq_true hEqX
+              cases optU with
+              | none =>
+                injection hCol with hp
+                injection hp with hU _
+                rw [← hU]
+                left
+                rw [findV2026Alloc_replaceTraitAllocationsList_ne updsR allocs
+                      (by rw [← hAidEq]; exact hTailNeX)]
+                exact hFindA
+              | some u =>
+                have hUId : u.allocId = aid :=
+                  (collectProjectedOneUpdate_allocId hOne).trans hAidEq
+                have hUpdsEq : upds = u :: updsR := by
+                  cases b <;> (injection hCol with hp; injection hp with hU _; exact hU.symm)
+                rw [hUpdsEq]
+                right
+                refine ⟨u, b, hOne, ?_⟩
+                change findV2026Alloc aid
+                    (replaceTraitAllocationsList (replaceV2026Alloc u allocs) updsR) =
+                  some u
+                rw [findV2026Alloc_replaceTraitAllocationsList_ne updsR
+                      (replaceV2026Alloc u allocs)
+                      (by rw [← hAidEq]; exact hTailNeX),
+                    ← hUId]
+                exact findV2026Alloc_replaceV2026Alloc_self (by rw [hUId]; exact hFindA)
+            | false =>
+              rw [hEqX] at hFindXs
+              have hAidNeX : aid ≠ x.allocId := by
+                intro hEq; rw [hEq, nat_beq_refl] at hEqX; nomatch hEqX
+              cases optU with
+              | none =>
+                injection hCol with hp
+                injection hp with hU _
+                rw [← hU]
+                exact collectProjectedUpdates_unique_hit hValR hTail hFindXs hFindA
+              | some u =>
+                have hAidNeU : aid ≠ u.allocId := by
+                  rw [collectProjectedOneUpdate_allocId hOne]; exact hAidNeX
+                have hUpdsEq : upds = u :: updsR := by
+                  cases b <;> (injection hCol with hp; injection hp with hU _; exact hU.symm)
+                rw [hUpdsEq]
+                change (findV2026Alloc aid
+                    (replaceTraitAllocationsList (replaceV2026Alloc u allocs) updsR) = some a) ∨
+                  (∃ u' chg,
+                    collectProjectedOneUpdate spans cm' tbl a = some (some u', chg) ∧
+                    findV2026Alloc aid
+                      (replaceTraitAllocationsList (replaceV2026Alloc u allocs) updsR) = some u')
+                have hFindRepl : findV2026Alloc aid (replaceV2026Alloc u allocs) = some a := by
+                  rw [findV2026Alloc_replaceV2026Alloc_ne hAidNeU]; exact hFindA
+                exact collectProjectedUpdates_unique_hit hValR hTail hFindXs hFindRepl
+
+/-- Theorem 6b (Read-Only Span Immutability Soundness): Whenever
+`mergeTraitCallMem mem1 spans (projectTraitCallMem mem1 spans) cm' retVal`
+returns `some (mem2, cmRemapped, retVal')` from a canonical memory `mem1`,
+every non-writable span `sp ∈ spans` (`sp.isWritable = false`) whose allocation
+is not transferred as an owned heap buffer preserves both its liveness and its
+exact byte slice `(a.bytes.drop sp.offset).take sp.size` in `mem2` — even when
+disjoint mutable spans mutate sibling bytes of the same allocation and even when
+fresh callee allocations trigger id remapping (`tbl ≠ []`). -/
+theorem mergeTraitCallMem_preserves_readonly_spans {mem1 mem2 : V2026ByteMem}
+    {spans : List OpenTraitCallSpan} {cm' cmRemapped : V2026CallerMem}
+    {retVal retVal' : Value}
+    (hCan1 : CanonicalMemV2026 mem1)
+    (hMerge :
+      mergeTraitCallMem mem1 spans (projectTraitCallMem mem1 spans) cm' retVal =
+        some (mem2, cmRemapped, retVal')) :
+    ∀ sp, sp ∈ spans → sp.isWritable = false →
+      (∀ sp2, sp2 ∈ spans → sp2.allocId = sp.allocId → sp2.isOwnedHeap = false) →
+      ∃ a a2,
+        findV2026Alloc sp.allocId mem1.allocs = some a ∧
+        findV2026Alloc sp.allocId mem2.allocs = some a2 ∧
+        a2.live = a.live ∧
+        (a2.bytes.drop sp.offset).take sp.size =
+          (a.bytes.drop sp.offset).take sp.size := by
+  unfold mergeTraitCallMem at hMerge
+  cases hG :
+      (!validCallerMemV2026 cm' ||
+        !sharedTraitSpansUnchanged
+          (projectTraitCallMem mem1 spans) cm' spans) with
+  | true => rw [hG] at hMerge; nomatch hMerge
+  | false =>
+    rw [hG] at hMerge
+    dsimp only at hMerge
+    have ⟨_, hSharedNotF⟩ := (bool_or_eq_false_iff _ _).mp hG
+    have hShared :
+        sharedTraitSpansUnchanged (projectTraitCallMem mem1 spans) cm' spans = true :=
+      bool_not_false_eq_true hSharedNotF
+    cases hNew :
+        collectNewTraitAllocs (projectTraitCallMem mem1 spans) cm' _ _
+          cm'.allocs with
+    | none => rw [hNew] at hMerge; nomatch hMerge
+    | some newPair =>
+      cases newPair with
+      | mk newAllocs tbl =>
+        rw [hNew] at hMerge
+        dsimp only at hMerge
+        cases hUpd :
+            collectProjectedTraitUpdates spans cm' tbl
+              (projectTraitCallMem mem1 spans).allocs with
+        | none => rw [hUpd] at hMerge; nomatch hMerge
+        | some updPair =>
+          cases updPair with
+          | mk upds muts =>
+            rw [hUpd] at hMerge
+            injection hMerge with hTup
+            injection hTup with hMem2 _
+            rw [← hMem2]
+            intro sp hSpIn hSpRo hNoOwned
+            have ⟨a, a', hFindCm, hFindCm', _, hSliceEq⟩ :=
+              sharedTraitSpansUnchanged_mem hShared sp hSpIn hSpRo
+            have hFindM1 : findV2026Alloc sp.allocId mem1.allocs = some a :=
+              findV2026Alloc_filter_some hCan1.validAllocs hFindCm
+            have ⟨hAId, _⟩ := findV2026Alloc_some_mem hFindM1
+            have hValCm :
+                allocIdsValidV2026 [] (projectTraitCallMem mem1 spans).allocs = true :=
+              projectTraitCallMem_valid spans hCan1
+            have hLiftAppend :
+                ∀ a2,
+                  findV2026Alloc sp.allocId
+                    (replaceTraitAllocationsList mem1.allocs upds) = some a2 →
+                  findV2026Alloc sp.allocId
+                    (match remapNewTraitAllocs tbl newAllocs with
+                     | [] => replaceTraitAllocationsList mem1.allocs upds
+                     | _ =>
+                       replaceTraitAllocationsList mem1.allocs upds ++
+                         remapNewTraitAllocs tbl newAllocs) = some a2 := by
+              intro a2 hF
+              cases remapNewTraitAllocs tbl newAllocs with
+              | nil => exact hF
+              | cons _ _ => exact findV2026Alloc_append_left hF
+            cases collectProjectedUpdates_unique_hit hValCm hUpd hFindCm hFindM1 with
+            | inl hSame =>
+              exact ⟨a, a, hFindM1, hLiftAppend a hSame, rfl, rfl⟩
+            | inr hHit =>
+              have ⟨u, _, hOneU, hFindU⟩ := hHit
+              have hNoOwnedAny :
+                  spans.any (fun s => s.isOwnedHeap && Nat.beq s.allocId a.allocId) =
+                    false := by
+                have hWalk :
+                    ∀ ss : List OpenTraitCallSpan,
+                      (∀ s, s ∈ ss → s.allocId = sp.allocId → s.isOwnedHeap = false) →
+                      ss.any (fun s => s.isOwnedHeap && Nat.beq s.allocId a.allocId) =
+                        false := by
+                  intro ss
+                  induction ss with
+                  | nil => intro _; rfl
+                  | cons s sr ih =>
+                    intro hAll
+                    dsimp only [List.any]
+                    cases hIdS : Nat.beq s.allocId a.allocId with
+                    | false =>
+                      rw [Bool.and_false]
+                      exact ih (fun t ht => hAll t (.tail _ ht))
+                    | true =>
+                      have hSEq : s.allocId = sp.allocId :=
+                        (Nat.eq_of_beq_eq_true hIdS).trans hAId
+                      rw [hAll s (.head _) hSEq]
+                      exact ih (fun t ht => hAll t (.tail _ ht))
+                exact hWalk spans hNoOwned
+              have ⟨_, _, _, hOwnedProps⟩ := collectProjectedOneUpdate_props hOneU
+              have ⟨a'', hFindCm'', hULive, _, hUBytes⟩ := hOwnedProps hNoOwnedAny
+              rw [hAId, hFindCm'] at hFindCm''
+              injection hFindCm'' with hA''Eq
+              subst hA''Eq
+              have hUSlice :
+                  (u.bytes.drop sp.offset).take sp.size =
+                    (a.bytes.drop sp.offset).take sp.size := by
+                cases hUBytes with
+                | inl hEqB => rw [hEqB]; exact hSliceEq
+                | inr hRemapB =>
+                  rw [hRemapB]
+                  exact take_drop_remapChangedTraitAllocBytes tbl sp.offset sp.size
+                    a.bytes a'.bytes hSliceEq.symm
+              exact ⟨a, u, hFindM1, hLiftAppend u hFindU, hULive, hUSlice⟩
+
+private theorem collectProjectedUpdates_all_props {spans : List OpenTraitCallSpan}
+    {cm' : V2026CallerMem} {tbl : List (AllocId × AllocId)} :
+    ∀ {xs upds muts : List V2026ByteAlloc},
+      collectProjectedTraitUpdates spans cm' tbl xs = some (upds, muts) →
+      ∀ u, u ∈ upds →
+        ∃ a, a ∈ xs ∧ u.allocId = a.allocId ∧ u.alignBytes = a.alignBytes ∧
+          u.bytes.length = a.bytes.length
+  | [], _, _, h, _, hu => by
+    injection h with hp; injection hp with hU _; rw [← hU] at hu; nomatch hu
+  | a :: rest, upds, muts, h, v, hv => by
+    change (match collectProjectedOneUpdate spans cm' tbl a,
+                  collectProjectedTraitUpdates spans cm' tbl rest with
+      | some (none, _), some (upds, muts) => some (upds, muts)
+      | some (some u, false), some (upds, muts) => some (u :: upds, muts)
+      | some (some u, true), some (upds, muts) => some (u :: upds, u :: muts)
+      | _, _ => none) = some (upds, muts) at h
+    cases hOne : collectProjectedOneUpdate spans cm' tbl a with
+    | none => rw [hOne] at h; nomatch h
+    | some onePair =>
+      rw [hOne] at h
+      cases hTail : collectProjectedTraitUpdates spans cm' tbl rest with
+      | none =>
+        rw [hTail] at h
+        cases onePair with
+        | mk optU b => cases optU with | none => nomatch h | some _ => cases b <;> nomatch h
+      | some tailPair =>
+        rw [hTail] at h
+        cases onePair with
+        | mk optU b =>
+          cases tailPair with
+          | mk updsR mutsR =>
+            cases optU with
+            | none =>
+              injection h with hp; injection hp with hU _; rw [← hU] at hv
+              have ⟨src, hIn, hProps⟩ := collectProjectedUpdates_all_props hTail v hv
+              exact ⟨src, .tail _ hIn, hProps⟩
+            | some w =>
+              have hUpdsEq : upds = w :: updsR := by
+                cases b <;> (injection h with hp; injection hp with hU _; exact hU.symm)
+              rw [hUpdsEq] at hv
+              cases hv with
+              | head _ =>
+                have ⟨hId, hAl, hLen, _⟩ := collectProjectedOneUpdate_props hOne
+                exact ⟨a, .head _, hId, hAl, hLen⟩
+              | tail _ ht =>
+                have ⟨src, hIn, hProps⟩ := collectProjectedUpdates_all_props hTail v ht
+                exact ⟨src, .tail _ hIn, hProps⟩
+
+private theorem allocIdsValidV2026_replaceTraitAllocationsList :
+    ∀ (upds allocs : List V2026ByteAlloc),
+      allocIdsValidV2026 [] allocs = true →
+      (∀ u, u ∈ upds →
+        u.bytes.length < isizeMaxBytesV2026 ∧
+        1 ≤ u.alignBytes ∧ u.alignBytes ≤ maxAlignBytesV2026) →
+      allocIdsValidV2026 [] (replaceTraitAllocationsList allocs upds) = true
+  | [], _, hVal, _ => hVal
+  | u :: rest, allocs, hVal, hBounds => by
+    have ⟨hSz, hAlLo, hAlHi⟩ := hBounds u (.head _)
+    exact allocIdsValidV2026_replaceTraitAllocationsList rest (replaceV2026Alloc u allocs)
+      (allocIdsValidV2026_replaceV2026Alloc hSz hAlLo hAlHi [] allocs hVal)
+      (fun v hv => hBounds v (.tail _ hv))
+
+private theorem mem_replaceTraitAllocationsList_or :
+    ∀ (upds allocs : List V2026ByteAlloc) (b : V2026ByteAlloc),
+      b ∈ replaceTraitAllocationsList allocs upds → b ∈ upds ∨ b ∈ allocs
+  | [], _, _, hb => .inr hb
+  | u :: rest, allocs, b, hb => by
+    cases mem_replaceTraitAllocationsList_or rest (replaceV2026Alloc u allocs) b hb with
+    | inl hR => exact .inl (.tail _ hR)
+    | inr hA =>
+      cases mem_replaceV2026Alloc_or hA with
+      | inl hEq => rw [hEq]; exact .inl (.head _)
+      | inr hIn => exact .inr hIn
+
+private theorem nextAllocIdAfterAllocs_lt_of_mem :
+    ∀ (cur : AllocId) (xs : List V2026ByteAlloc) (a : V2026ByteAlloc),
+      a ∈ xs → a.allocId < nextAllocIdAfterAllocs cur xs
+  | _, [], _, ha => by nomatch ha
+  | cur, x :: rest, a, ha => by
+    cases ha with
+    | head _ =>
+      have h1 : x.allocId ≤ Nat.max x.allocId (maxByteProvAllocIdV2026 x.bytes) :=
+        nat_le_max_left_v2026 _ _
+      have h2 : x.allocId < Nat.max x.allocId (maxByteProvAllocIdV2026 x.bytes) + 1 :=
+        Nat.lt_succ_of_le h1
+      have h3 :
+          x.allocId <
+            Nat.max cur (Nat.max x.allocId (maxByteProvAllocIdV2026 x.bytes) + 1) :=
+        Nat.lt_of_lt_of_le h2 (nat_le_max_right_v2026 _ _)
+      exact Nat.lt_of_lt_of_le h3 (nextAllocIdAfterAllocs_ge _ rest)
+    | tail _ ht =>
+      exact nextAllocIdAfterAllocs_lt_of_mem _ rest a ht
+
+private theorem allocIdsValidV2026_append :
+    ∀ (seen : List AllocId) (xs ys : List V2026ByteAlloc),
+      allocIdsValidV2026 seen xs = true →
+      allocIdsValidV2026 (xs.foldl (fun acc a => a.allocId :: acc) seen) ys = true →
+      allocIdsValidV2026 seen (xs ++ ys) = true
+  | _, [], _, _, hYs => hYs
+  | seen, x :: xr, ys, hXs, hYs => by
+    have ⟨hNz, hNot, hSz, hAlLo, hAlHi, hTail⟩ := allocIdsValidV2026_head_props hXs
+    exact allocIdsValidV2026_mk_cons hNz hNot hSz hAlLo hAlHi
+      (allocIdsValidV2026_append (x.allocId :: seen) xr ys hTail hYs)
+
+private theorem foldl_cons_allocId_mem :
+    ∀ (xs : List V2026ByteAlloc) (seen : List AllocId) (s : AllocId),
+      s ∈ xs.foldl (fun acc a => a.allocId :: acc) seen →
+      s ∈ seen ∨ ∃ a, a ∈ xs ∧ s = a.allocId
+  | [], _, _, hs => .inl hs
+  | x :: xr, seen, s, hs => by
+    cases foldl_cons_allocId_mem xr (x.allocId :: seen) s hs with
+    | inl hIn =>
+      cases hIn with
+      | head _ => exact .inr ⟨x, .head _, rfl⟩
+      | tail _ ht => exact .inl ht
+    | inr hEx =>
+      have ⟨a, ha, hEq⟩ := hEx
+      exact .inr ⟨a, .tail _ ha, hEq⟩
+
+private theorem collectNewTraitAllocs_cons (callCm cm' : V2026CallerMem)
+    (freshMinId : AllocId) (nextRemap : Nat)
+    (a' : V2026ByteAlloc) (rest : List V2026ByteAlloc) :
+    collectNewTraitAllocs callCm cm' freshMinId nextRemap (a' :: rest) =
+      (match findV2026Alloc a'.allocId callCm.allocs with
+       | some _ => collectNewTraitAllocs callCm cm' freshMinId nextRemap rest
+       | none =>
+         if !mutabilityBeq a'.mutability .mut ||
+             allocsHaveTraitProvId a'.allocId callCm.allocs ||
+             !bytesProvInTraitAllocs cm'.allocs a'.bytes then
+           none
+         else if Nat.ble freshMinId a'.allocId then
+           match collectNewTraitAllocs callCm cm' freshMinId nextRemap rest with
+           | none => none
+           | some (news, tbl) => some (a' :: news, tbl)
+         else
+           match collectNewTraitAllocs callCm cm' freshMinId (nextRemap + 1) rest with
+           | none => none
+           | some (news, tbl) =>
+             some (a' :: news, (a'.allocId, nextRemap) :: tbl)) := rfl
+
+private theorem collectNewTraitAllocs_keys_and_vals {callCm cm' : V2026CallerMem}
+    {freshMinId : AllocId} :
+    ∀ {nextRemap : Nat} {xs news : List V2026ByteAlloc}
+      {tbl : List (AllocId × AllocId)},
+      collectNewTraitAllocs callCm cm' freshMinId nextRemap xs = some (news, tbl) →
+      (∀ a, a ∈ news → a ∈ xs) ∧
+      (∀ k r, (k, r) ∈ tbl →
+        (∃ a, a ∈ news ∧ a.allocId = k ∧ k < freshMinId) ∧ nextRemap ≤ r) ∧
+      (∀ a, a ∈ news → a.allocId < freshMinId →
+        ∃ r, (a.allocId, r) ∈ tbl ∧ nextRemap ≤ r) ∧
+      (∀ (k1 r1 k2 r2 : AllocId) (pre suf : List (AllocId × AllocId)),
+        tbl = pre ++ (k1, r1) :: suf → (k2, r2) ∈ suf → r1 < r2)
+  | _, [], _, _, h => by
+    injection h with hp; injection hp with hN hT; rw [← hN, ← hT]
+    exact ⟨(fun _ ha => by nomatch ha),
+           (fun _ _ hIn => by nomatch hIn),
+           (fun _ ha _ => by nomatch ha),
+           (fun _ _ _ _ pre _ hEq _ => by cases pre <;> nomatch hEq)⟩
+  | nextRemap, a' :: rest, news, tbl, h => by
+    rw [collectNewTraitAllocs_cons] at h
+    cases hFind : findV2026Alloc a'.allocId callCm.allocs with
+    | some _ =>
+      rw [hFind] at h
+      have ⟨hSub, hTbl, hMap, hInc⟩ := collectNewTraitAllocs_keys_and_vals h
+      exact ⟨fun b hb => .tail _ (hSub b hb), hTbl, hMap, hInc⟩
+    | none =>
+      rw [hFind] at h
+      cases hBad :
+          (!mutabilityBeq a'.mutability .mut ||
+            allocsHaveTraitProvId a'.allocId callCm.allocs ||
+            !bytesProvInTraitAllocs cm'.allocs a'.bytes) with
+      | true => rw [hBad] at h; nomatch h
+      | false =>
+        rw [hBad] at h
+        cases hGe : Nat.ble freshMinId a'.allocId with
+        | true =>
+          rw [hGe] at h
+          cases hRec : collectNewTraitAllocs callCm cm' freshMinId nextRemap rest with
+          | none => rw [hRec] at h; nomatch h
+          | some pair =>
+            cases pair with
+            | mk newsR tblR =>
+              rw [hRec] at h
+              injection h with hp; injection hp with hN hT; rw [← hN, ← hT]
+              have ⟨hSub, hTbl, hMap, hInc⟩ := collectNewTraitAllocs_keys_and_vals hRec
+              refine ⟨?_, ?_, ?_, hInc⟩
+              · intro b hb
+                cases hb with
+                | head _ => exact .head _
+                | tail _ ht => exact .tail _ (hSub b ht)
+              · intro k r hkr
+                have ⟨⟨a, ha, hId, hLt⟩, hGeR⟩ := hTbl k r hkr
+                exact ⟨⟨a, .tail _ ha, hId, hLt⟩, hGeR⟩
+              · intro b hb hLt
+                cases hb with
+                | head _ =>
+                  exact False.elim
+                    (Nat.not_lt_of_ge ((nat_ble_iff freshMinId a'.allocId).mp hGe) hLt)
+                | tail _ ht => exact hMap b ht hLt
+        | false =>
+          rw [hGe] at h
+          have hLtFresh : a'.allocId < freshMinId :=
+            (nat_ble_false_iff freshMinId a'.allocId).mp hGe
+          cases hRec :
+              collectNewTraitAllocs callCm cm' freshMinId (nextRemap + 1) rest with
+          | none => rw [hRec] at h; nomatch h
+          | some pair =>
+            cases pair with
+            | mk newsR tblR =>
+              rw [hRec] at h
+              injection h with hp; injection hp with hN hT; rw [← hN, ← hT]
+              have ⟨hSub, hTbl, hMap, hInc⟩ := collectNewTraitAllocs_keys_and_vals hRec
+              refine ⟨?_, ?_, ?_, ?_⟩
+              · intro b hb
+                cases hb with
+                | head _ => exact .head _
+                | tail _ ht => exact .tail _ (hSub b ht)
+              · intro k r hkr
+                cases hkr with
+                | head _ => exact ⟨⟨a', .head _, rfl, hLtFresh⟩, Nat.le_refl nextRemap⟩
+                | tail _ ht =>
+                  have ⟨⟨a, ha, hId, hLt⟩, hGeR⟩ := hTbl k r ht
+                  exact ⟨⟨a, .tail _ ha, hId, hLt⟩,
+                         Nat.le_trans (Nat.le_succ nextRemap) hGeR⟩
+              · intro b hb hLt
+                cases hb with
+                | head _ => exact ⟨nextRemap, .head _, Nat.le_refl nextRemap⟩
+                | tail _ ht =>
+                  have ⟨r, hIn, hGeR⟩ := hMap b ht hLt
+                  exact ⟨r, .tail _ hIn, Nat.le_trans (Nat.le_succ nextRemap) hGeR⟩
+              · intro k1 r1 k2 r2 pre suf hEq hSuf
+                cases pre with
+                | nil =>
+                  injection hEq with hHd hTl
+                  injection hHd with _ hR1
+                  subst hR1; subst hTl
+                  have ⟨_, hGeR2⟩ := hTbl k2 r2 hSuf
+                  exact Nat.lt_of_lt_of_le (Nat.lt_succ_self nextRemap) hGeR2
+                | cons p pr =>
+                  injection hEq with _ hTl
+                  exact hInc k1 r1 k2 r2 pr suf hTl hSuf
+
+private theorem remapTraitAllocId_not_mem {aid : AllocId} :
+    ∀ {tbl : List (AllocId × AllocId)},
+      (∀ k r, (k, r) ∈ tbl → k ≠ aid) →
+      remapTraitAllocId tbl aid = aid
+  | [], _ => rfl
+  | (k, r) :: rest, hNe => by
+    dsimp only [remapTraitAllocId, List.foldr]
+    rw [nat_beq_false_of_ne_v2026 (hNe k r (.head _))]
+    exact remapTraitAllocId_not_mem (fun k' r' h => hNe k' r' (.tail _ h))
+
+private theorem remapTraitAllocId_mem_of_nodup_keys {k r : AllocId} :
+    ∀ {tbl : List (AllocId × AllocId)},
+      (k, r) ∈ tbl →
+      (∀ k' r1 r2, (k', r1) ∈ tbl → (k', r2) ∈ tbl → r1 = r2) →
+      remapTraitAllocId tbl k = r
+  | [], hIn, _ => by nomatch hIn
+  | (k0, r0) :: rest, hIn, hUniq => by
+    dsimp only [remapTraitAllocId, List.foldr]
+    cases hEq : Nat.beq k0 k with
+    | true =>
+      have hk : k0 = k := Nat.eq_of_beq_eq_true hEq
+      subst hk
+      exact hUniq k0 r0 r (.head _) hIn
+    | false =>
+      cases hIn with
+      | head _ => rw [nat_beq_refl] at hEq; nomatch hEq
+      | tail _ ht =>
+        exact remapTraitAllocId_mem_of_nodup_keys ht
+          (fun k' r1 r2 h1 h2 => hUniq k' r1 r2 (.tail _ h1) (.tail _ h2))
+
+private theorem mem_list_split {α : Type} :
+    ∀ {xs : List α} {x : α}, x ∈ xs → ∃ pre suf, xs = pre ++ x :: suf
+  | [], _, h => by nomatch h
+  | y :: yr, x, h => by
+    cases h with
+    | head _ => exact ⟨[], yr, rfl⟩
+    | tail _ ht =>
+      have ⟨pre, suf, hEq⟩ := mem_list_split ht
+      exact ⟨y :: pre, suf, by rw [hEq]; rfl⟩
+
+private theorem list_nodup_allocIds_of_valid :
+    ∀ {seen : List AllocId} {xs : List V2026ByteAlloc},
+      allocIdsValidV2026 seen xs = true →
+      ∀ (a b : V2026ByteAlloc) (pre suf : List V2026ByteAlloc),
+        xs = pre ++ a :: suf → b ∈ suf → a.allocId ≠ b.allocId
+  | _, [], _, _, _, pre, _, hEq, _ => by cases pre <;> nomatch hEq
+  | seen, x :: xr, hVal, a, b, pre, suf, hEq, hb => by
+    have ⟨_, _, _, _, _, hValR⟩ := allocIdsValidV2026_head_props hVal
+    cases pre with
+    | nil =>
+      injection hEq with hXA hSuf
+      subst hXA; subst hSuf
+      have hWalk :
+          ∀ (ys : List V2026ByteAlloc) (sn : List AllocId),
+            allocIdsValidV2026 sn ys = true →
+            ∀ w, w ∈ ys → ∀ s, s ∈ sn → w.allocId ≠ s := by
+        intro ys
+        induction ys with
+        | nil => intro _ _ _ hw; nomatch hw
+        | cons y yr ih =>
+          intro sn hV w hw s hs
+          have ⟨_, hNot, _, _, _, hTV⟩ := allocIdsValidV2026_head_props hV
+          cases hw with
+          | head _ => exact (natNotElem_iff_forall_ne y.allocId sn).mp hNot s hs
+          | tail _ ht => exact ih (y.allocId :: sn) hTV w ht s (.tail _ hs)
+      exact fun hEqId => hWalk xr (x.allocId :: seen) hValR b hb x.allocId (.head _) hEqId.symm
+    | cons p pr =>
+      injection hEq with _ hTl
+      exact list_nodup_allocIds_of_valid hValR a b pr suf hTl hb
+
+private theorem collectNewTraitAllocs_sublist_nodup {callCm cm' : V2026CallerMem}
+    {freshMinId : AllocId} :
+    ∀ {seen : List AllocId} {nextRemap : Nat} {xs news : List V2026ByteAlloc}
+      {tbl : List (AllocId × AllocId)},
+      allocIdsValidV2026 seen xs = true →
+      collectNewTraitAllocs callCm cm' freshMinId nextRemap xs = some (news, tbl) →
+      (∀ (a b : V2026ByteAlloc) (pre suf : List V2026ByteAlloc),
+        news = pre ++ a :: suf → b ∈ suf → a.allocId ≠ b.allocId) ∧
+      (∀ k r1 r2, (k, r1) ∈ tbl → (k, r2) ∈ tbl → r1 = r2)
+  | _, _, [], _, _, _, h => by
+    injection h with hp; injection hp with hN hT; rw [← hN, ← hT]
+    exact ⟨(fun _ _ pre _ hEq _ => by cases pre <;> nomatch hEq),
+           (fun _ _ _ h1 => by nomatch h1)⟩
+  | seen, nextRemap, x :: xr, news, tbl, hVal, h => by
+    have ⟨_, _, _, _, _, hValR⟩ := allocIdsValidV2026_head_props hVal
+    have hNeX : ∀ y, y ∈ xr → x.allocId ≠ y.allocId :=
+      fun y hy => list_nodup_allocIds_of_valid hVal x y [] xr rfl hy
+    rw [collectNewTraitAllocs_cons] at h
+    cases hFind : findV2026Alloc x.allocId callCm.allocs with
+    | some _ =>
+      rw [hFind] at h
+      exact collectNewTraitAllocs_sublist_nodup hValR h
+    | none =>
+      rw [hFind] at h
+      cases hBad :
+          (!mutabilityBeq x.mutability .mut ||
+            allocsHaveTraitProvId x.allocId callCm.allocs ||
+            !bytesProvInTraitAllocs cm'.allocs x.bytes) with
+      | true => rw [hBad] at h; nomatch h
+      | false =>
+        rw [hBad] at h
+        cases hGe : Nat.ble freshMinId x.allocId with
+        | true =>
+          rw [hGe] at h
+          cases hRec : collectNewTraitAllocs callCm cm' freshMinId nextRemap xr with
+          | none => rw [hRec] at h; nomatch h
+          | some pair =>
+            cases pair with
+            | mk newsR tblR =>
+              rw [hRec] at h
+              injection h with hp; injection hp with hN hT; rw [← hN, ← hT]
+              have ⟨hNodupR, hUniqR⟩ := collectNewTraitAllocs_sublist_nodup hValR hRec
+              have ⟨hSubR, _, _, _⟩ := collectNewTraitAllocs_keys_and_vals hRec
+              refine ⟨?_, hUniqR⟩
+              intro a b pre suf hEq hb
+              cases pre with
+              | nil =>
+                injection hEq with hXA hSuf
+                subst hXA; subst hSuf
+                exact hNeX b (hSubR b hb)
+              | cons p pr =>
+                injection hEq with _ hTl
+                exact hNodupR a b pr suf hTl hb
+        | false =>
+          rw [hGe] at h
+          cases hRec :
+              collectNewTraitAllocs callCm cm' freshMinId (nextRemap + 1) xr with
+          | none => rw [hRec] at h; nomatch h
+          | some pair =>
+            cases pair with
+            | mk newsR tblR =>
+              rw [hRec] at h
+              injection h with hp; injection hp with hN hT; rw [← hN, ← hT]
+              have ⟨hNodupR, hUniqR⟩ := collectNewTraitAllocs_sublist_nodup hValR hRec
+              have ⟨hSubR, hTblR, _, _⟩ := collectNewTraitAllocs_keys_and_vals hRec
+              refine ⟨?_, ?_⟩
+              · intro a b pre suf hEq hb
+                cases pre with
+                | nil =>
+                  injection hEq with hXA hSuf
+                  subst hXA; subst hSuf
+                  exact hNeX b (hSubR b hb)
+                | cons p pr =>
+                  injection hEq with _ hTl
+                  exact hNodupR a b pr suf hTl hb
+              · intro k r1 r2 h1 h2
+                cases h1 with
+                | head _ =>
+                  cases h2 with
+                  | head _ => rfl
+                  | tail _ ht =>
+                    have ⟨⟨a, ha, hId, _⟩, _⟩ := hTblR x.allocId r2 ht
+                    exact False.elim (hNeX a (hSubR a ha) hId.symm)
+                | tail _ ht1 =>
+                  cases h2 with
+                  | head _ =>
+                    have ⟨⟨a, ha, hId, _⟩, _⟩ := hTblR x.allocId r1 ht1
+                    exact False.elim (hNeX a (hSubR a ha) hId.symm)
+                  | tail _ ht2 => exact hUniqR k r1 r2 ht1 ht2
+
+private theorem allocIdsValidV2026_of_nodup_and_bounds :
+    ∀ (seen : List AllocId) (xs : List V2026ByteAlloc),
+      (∀ a, a ∈ xs →
+        a.allocId ≠ 0 ∧
+        (∀ s, s ∈ seen → a.allocId ≠ s) ∧
+        a.bytes.length < isizeMaxBytesV2026 ∧
+        1 ≤ a.alignBytes ∧ a.alignBytes ≤ maxAlignBytesV2026) →
+      (∀ (a b : V2026ByteAlloc) (pre suf : List V2026ByteAlloc),
+        xs = pre ++ a :: suf → b ∈ suf → a.allocId ≠ b.allocId) →
+      allocIdsValidV2026 seen xs = true
+  | _, [], _, _ => rfl
+  | seen, x :: xr, hAll, hNodup => by
+    have ⟨hNz, hSeen, hSz, hAlLo, hAlHi⟩ := hAll x (.head _)
+    exact allocIdsValidV2026_mk_cons
+      (by rw [nat_beq_false_of_ne_v2026 hNz]; rfl)
+      ((natNotElem_iff_forall_ne x.allocId seen).mpr hSeen)
+      ((nat_blt_iff _ _).mpr hSz)
+      ((nat_ble_iff _ _).mpr hAlLo)
+      ((nat_ble_iff _ _).mpr hAlHi)
+      (allocIdsValidV2026_of_nodup_and_bounds (x.allocId :: seen) xr
+        (fun a ha => by
+          have ⟨h1, h2, h3, h4, h5⟩ := hAll a (.tail _ ha)
+          refine ⟨h1, fun s hs => ?_, h3, h4, h5⟩
+          cases hs with
+          | head _ => exact fun hEq => hNodup x a [] xr rfl ha hEq.symm
+          | tail _ ht => exact h2 s ht)
+        (fun a b pre suf hEq hb => hNodup a b (x :: pre) suf (by rw [hEq]; rfl) hb))
+
+private theorem list_map_split {α β : Type} (f : α → β) :
+    ∀ {xs : List α} {pre suf : List β} {y : β},
+      xs.map f = pre ++ y :: suf →
+      ∃ preA a sufA,
+        xs = preA ++ a :: sufA ∧ pre = preA.map f ∧ y = f a ∧ suf = sufA.map f
+  | [], pre, _, _, h => by cases pre <;> nomatch h
+  | x :: xr, [], suf, y, h => by
+    dsimp only [List.map, List.nil_append] at h
+    injection h with hY hSuf
+    exact ⟨[], x, xr, rfl, rfl, hY.symm, hSuf.symm⟩
+  | x :: xr, p :: pr, suf, y, h => by
+    dsimp only [List.map, List.cons_append] at h
+    injection h with hP hTl
+    have ⟨preA, a, sufA, hXs, hPr, hY, hSuf⟩ := list_map_split f hTl
+    exact ⟨x :: preA, a, sufA, (by rw [hXs]; rfl), (by rw [← hP, hPr]; rfl), hY, hSuf⟩
+
+private theorem mem_of_mem_map {α β : Type} {f : α → β} :
+    ∀ {xs : List α} {y : β}, y ∈ xs.map f → ∃ x, x ∈ xs ∧ y = f x
+  | [], _, h => by nomatch h
+  | x :: xr, y, h => by
+    cases h with
+    | head _ => exact ⟨x, .head _, rfl⟩
+    | tail _ ht =>
+      have ⟨x', hx', hEq⟩ := mem_of_mem_map ht
+      exact ⟨x', .tail _ hx', hEq⟩
+
+private theorem list_length_map_v2026 {α β : Type} (f : α → β) :
+    ∀ xs : List α, (xs.map f).length = xs.length
+  | [] => rfl
+  | _ :: xr => congrArg Nat.succ (list_length_map_v2026 f xr)
+
+/-- Theorem 6c (Canonical-Memory & Unprojected Kripke Frame Soundness): Every
+`some` outcome of `mergeTraitCallMem` from a canonical memory `mem1` produces a
+canonical post-call memory `mem2` (`CanonicalMemV2026 mem2`) and a full
+`MemFrameExtV2026` extension preserving every unprojected allocation. -/
+theorem mergeTraitCallMem_memFrameExt_unprojected {mem1 mem2 : V2026ByteMem}
+    {spans : List OpenTraitCallSpan} {cm' cmRemapped : V2026CallerMem}
+    {retVal retVal' : Value}
+    (hCan1 : CanonicalMemV2026 mem1)
+    (hMerge :
+      mergeTraitCallMem mem1 spans (projectTraitCallMem mem1 spans) cm' retVal =
+        some (mem2, cmRemapped, retVal')) :
+    CanonicalMemV2026 mem2 ∧
+      MemFrameExtV2026
+        (fun aid => !spans.any (fun sp => Nat.beq sp.allocId aid))
+        mem1 mem2 := by
+  have ⟨hNextLe, hPresUnproj⟩ := mergeTraitCallMem_preserves_unprojected hMerge
+  unfold mergeTraitCallMem at hMerge
+  cases hG :
+      (!validCallerMemV2026 cm' ||
+        !sharedTraitSpansUnchanged
+          (projectTraitCallMem mem1 spans) cm' spans) with
+  | true => rw [hG] at hMerge; nomatch hMerge
+  | false =>
+    rw [hG] at hMerge
+    dsimp only at hMerge
+    have ⟨hValidCm'NotF, _⟩ := (bool_or_eq_false_iff _ _).mp hG
+    have hValidCm' : allocIdsValidV2026 [] cm'.allocs = true :=
+      bool_not_false_eq_true hValidCm'NotF
+    let freshMinId :=
+      Nat.max (Nat.max 2 mem1.nextAllocId)
+        (maxAllocAndProvIdV2026 mem1.allocs + 1)
+    let remapBase :=
+      Nat.max freshMinId (maxAllocAndProvIdV2026 cm'.allocs + 1)
+    cases hNew :
+        collectNewTraitAllocs (projectTraitCallMem mem1 spans) cm' freshMinId
+          remapBase cm'.allocs with
+    | none => rw [hNew] at hMerge; nomatch hMerge
+    | some newPair =>
+      cases newPair with
+      | mk newAllocs tbl =>
+        rw [hNew] at hMerge
+        dsimp only at hMerge
+        cases hUpd :
+            collectProjectedTraitUpdates spans cm' tbl
+              (projectTraitCallMem mem1 spans).allocs with
+        | none => rw [hUpd] at hMerge; nomatch hMerge
+        | some updPair =>
+          cases updPair with
+          | mk upds muts =>
+            rw [hUpd] at hMerge
+            injection hMerge with hTup
+            injection hTup with hMem2 _
+            rw [← hMem2] at hNextLe hPresUnproj ⊢
+            let newAllocs' := remapNewTraitAllocs tbl newAllocs
+            let allocs1 := replaceTraitAllocationsList mem1.allocs upds
+            let nextId := nextAllocIdAfterAllocs mem1.nextAllocId (muts ++ newAllocs')
+            have hSubProj :
+                ∀ a, a ∈ (projectTraitCallMem mem1 spans).allocs → a ∈ mem1.allocs := by
+              intro a ha
+              have hWalk :
+                  ∀ (ys : List V2026ByteAlloc) (p : V2026ByteAlloc → Bool)
+                    (z : V2026ByteAlloc), z ∈ ys.filter p → z ∈ ys := by
+                intro ys p z
+                induction ys with
+                | nil => intro hz; nomatch hz
+                | cons y yr ih =>
+                  intro hz
+                  dsimp only [List.filter] at hz
+                  cases hPy : p y with
+                  | false => rw [hPy] at hz; exact .tail _ (ih hz)
+                  | true =>
+                    rw [hPy] at hz
+                    cases hz with
+                    | head _ => exact .head _
+                    | tail _ ht => exact .tail _ (ih ht)
+              exact hWalk mem1.allocs _ a ha
+            have hUpdBounds :
+                ∀ u, u ∈ upds →
+                  u.bytes.length < isizeMaxBytesV2026 ∧
+                  1 ≤ u.alignBytes ∧ u.alignBytes ≤ maxAlignBytesV2026 ∧
+                  u.allocId < mem1.nextAllocId := by
+              intro u hu
+              have ⟨a, hInProj, hIdEq, hAlEq, hLenEq⟩ :=
+                collectProjectedUpdates_all_props hUpd u hu
+              have hInM1 := hSubProj a hInProj
+              have ⟨hSz, hAlLo, hAlHi⟩ :=
+                allocIdsValidV2026_bounds_of_mem [] mem1.allocs a hCan1.validAllocs hInM1
+              rw [hLenEq, hAlEq, hIdEq]
+              exact ⟨hSz, hAlLo, hAlHi, hCan1.idsBelowNext a hInM1⟩
+            have hVal1 : allocIdsValidV2026 [] allocs1 = true :=
+              allocIdsValidV2026_replaceTraitAllocationsList upds mem1.allocs
+                hCan1.validAllocs
+                (fun u hu => let ⟨h1, h2, h3, _⟩ := hUpdBounds u hu; ⟨h1, h2, h3⟩)
+            have hBelow1 : ∀ b, b ∈ allocs1 → b.allocId < mem1.nextAllocId := by
+              intro b hb
+              cases mem_replaceTraitAllocationsList_or upds mem1.allocs b hb with
+              | inl hU => exact (hUpdBounds b hU).2.2.2
+              | inr hM => exact hCan1.idsBelowNext b hM
+            have hFreshGe2 : 2 ≤ freshMinId :=
+              Nat.le_trans (nat_le_max_left_v2026 2 mem1.nextAllocId)
+                (nat_le_max_left_v2026 _ _)
+            have hFreshGeNext1 : mem1.nextAllocId ≤ freshMinId :=
+              Nat.le_trans (nat_le_max_right_v2026 2 mem1.nextAllocId)
+                (nat_le_max_left_v2026 _ _)
+            have hRemapGtCm' :
+                ∀ a, a ∈ cm'.allocs → a.allocId < remapBase := by
+              intro a ha
+              have h1 := maxAllocIdV2026_le_of_mem cm'.allocs a ha
+              have h2 := nat_le_max_left_v2026 (maxAllocIdV2026 cm'.allocs)
+                (maxAllocBytesProvIdV2026 cm'.allocs)
+              have h3 : a.allocId < maxAllocAndProvIdV2026 cm'.allocs + 1 :=
+                Nat.lt_succ_of_le (Nat.le_trans h1 h2)
+              exact Nat.lt_of_lt_of_le h3 (nat_le_max_right_v2026 _ _)
+            have ⟨hNewsSub, hTblProps, hMapLow, hTblInc⟩ :=
+              collectNewTraitAllocs_keys_and_vals hNew
+            have ⟨hNewsNodup, hTblUniq⟩ :=
+              collectNewTraitAllocs_sublist_nodup hValidCm' hNew
+            have hRemapIdVal :
+                ∀ a, a ∈ newAllocs →
+                  (freshMinId ≤ a.allocId →
+                    remapTraitAllocId tbl a.allocId = a.allocId ∧
+                    a.allocId < remapBase) ∧
+                  (a.allocId < freshMinId →
+                    ∃ r, remapTraitAllocId tbl a.allocId = r ∧
+                      (a.allocId, r) ∈ tbl ∧ remapBase ≤ r) := by
+              intro a ha
+              constructor
+              · intro hGe
+                refine ⟨remapTraitAllocId_not_mem (fun k r hkr hEq => ?_),
+                        hRemapGtCm' a (hNewsSub a ha)⟩
+                have ⟨⟨_, _, _, hLt⟩, _⟩ := hTblProps k r hkr
+                rw [hEq] at hLt
+                exact Nat.not_lt_of_ge hGe hLt
+              · intro hLt
+                have ⟨r, hInT, hGeR⟩ := hMapLow a ha hLt
+                exact ⟨r, remapTraitAllocId_mem_of_nodup_keys hInT hTblUniq, hInT, hGeR⟩
+            have hNewAllocsValid :
+                allocIdsValidV2026
+                  (allocs1.foldl (fun acc a => a.allocId :: acc) []) newAllocs' = true := by
+              let seen1 := allocs1.foldl (fun acc a => a.allocId :: acc) []
+              have hSeenLtFresh : ∀ s, s ∈ seen1 → s < freshMinId := by
+                intro s hs
+                cases foldl_cons_allocId_mem allocs1 [] s hs with
+                | inl hN => nomatch hN
+                | inr hEx =>
+                  have ⟨b, hb, hEq⟩ := hEx
+                  rw [hEq]
+                  exact Nat.lt_of_lt_of_le (hBelow1 b hb) hFreshGeNext1
+              cases hTblCases : tbl with
+              | nil =>
+                have hNewEq : newAllocs' = newAllocs := by
+                  dsimp only [newAllocs', remapNewTraitAllocs]
+                  rw [hTblCases]
+                rw [hNewEq]
+                apply allocIdsValidV2026_of_nodup_and_bounds seen1 newAllocs
+                · intro a ha
+                  have hGe : freshMinId ≤ a.allocId := by
+                    cases Nat.lt_or_ge a.allocId freshMinId with
+                    | inl hLt =>
+                      have ⟨r, hInT, _⟩ := hMapLow a ha hLt
+                      rw [hTblCases] at hInT; nomatch hInT
+                    | inr hG => exact hG
+                  have ⟨hSz, hAlLo, hAlHi⟩ :=
+                    allocIdsValidV2026_bounds_of_mem [] cm'.allocs a hValidCm' (hNewsSub a ha)
+                  refine ⟨fun hZ => by
+                            rw [hZ] at hGe
+                            exact Nat.not_lt_of_ge (Nat.le_trans hFreshGe2 hGe) (by decide),
+                          fun s hs hEq => by
+                            rw [← hEq] at hs
+                            exact Nat.not_lt_of_ge hGe (hSeenLtFresh a.allocId hs),
+                          hSz, hAlLo, hAlHi⟩
+                · exact hNewsNodup
+              | cons t0 ts =>
+                let mapFn : V2026ByteAlloc → V2026ByteAlloc := fun a =>
+                  { a with
+                    allocId := remapTraitAllocId tbl a.allocId
+                    bytes := remapTraitAllocBytes tbl a.bytes }
+                have hNewEq : newAllocs' = newAllocs.map mapFn := by
+                  dsimp only [newAllocs', remapNewTraitAllocs, mapFn]
+                  rw [hTblCases]
+                rw [hNewEq]
+                apply allocIdsValidV2026_of_nodup_and_bounds seen1 (newAllocs.map mapFn)
+                · intro b hb
+                  have ⟨a, ha, hEqB⟩ := mem_of_mem_map hb
+                  subst hEqB
+                  have hGeFresh : freshMinId ≤ (mapFn a).allocId := by
+                    dsimp only [mapFn]
+                    cases Nat.lt_or_ge a.allocId freshMinId with
+                    | inl hLt =>
+                      have ⟨r, hEqR, _, hGeR⟩ := (hRemapIdVal a ha).2 hLt
+                      rw [hEqR]
+                      exact Nat.le_trans (nat_le_max_left_v2026 _ _) hGeR
+                    | inr hG =>
+                      rw [((hRemapIdVal a ha).1 hG).1]
+                      exact hG
+                  have ⟨hSz, hAlLo, hAlHi⟩ :=
+                    allocIdsValidV2026_bounds_of_mem [] cm'.allocs a hValidCm' (hNewsSub a ha)
+                  have hLenEq : (mapFn a).bytes.length = a.bytes.length := by
+                    dsimp only [mapFn, remapTraitAllocBytes]
+                    rw [hTblCases]
+                    exact list_length_map_v2026 _ a.bytes
+                  refine ⟨fun hZ => by
+                            rw [hZ] at hGeFresh
+                            exact Nat.not_lt_of_ge (Nat.le_trans hFreshGe2 hGeFresh) (by decide),
+                          fun s hs hEq => by
+                            rw [← hEq] at hs
+                            exact Nat.not_lt_of_ge hGeFresh (hSeenLtFresh _ hs),
+                          by rw [hLenEq]; exact hSz, hAlLo, hAlHi⟩
+                · intro b1 b2 pre suf hSplit hb2
+                  have ⟨preA, a1, sufA, hXs, _, hB1, hSuf⟩ := list_map_split mapFn hSplit
+                  rw [hSuf] at hb2
+                  have ⟨a2, ha2, hB2⟩ := mem_of_mem_map hb2
+                  subst hB1; subst hB2
+                  have ha1In : a1 ∈ newAllocs := by
+                    rw [hXs]
+                    have hInApp : ∀ (ps ss : List V2026ByteAlloc), a1 ∈ ps ++ a1 :: ss := by
+                      intro ps ss
+                      induction ps with
+                      | nil => exact .head _
+                      | cons _ pr ih => exact .tail _ ih
+                    exact hInApp preA sufA
+                  have ha2In : a2 ∈ newAllocs := by
+                    rw [hXs]
+                    have hInApp : ∀ (ps ss : List V2026ByteAlloc), a2 ∈ ss → a2 ∈ ps ++ a1 :: ss := by
+                      intro ps ss h
+                      induction ps with
+                      | nil => exact .tail _ h
+                      | cons _ pr ih => exact .tail _ ih
+                    exact hInApp preA sufA ha2
+                  have hNeOrig : a1.allocId ≠ a2.allocId :=
+                    hNewsNodup a1 a2 preA sufA hXs ha2
+                  dsimp only [mapFn]
+                  cases Nat.lt_or_ge a1.allocId freshMinId with
+                  | inl hLt1 =>
+                    have ⟨r1, hEq1, hIn1, hGe1⟩ := (hRemapIdVal a1 ha1In).2 hLt1
+                    rw [hEq1]
+                    cases Nat.lt_or_ge a2.allocId freshMinId with
+                    | inl hLt2 =>
+                      have ⟨r2, hEq2, hIn2, _⟩ := (hRemapIdVal a2 ha2In).2 hLt2
+                      rw [hEq2]
+                      have ⟨p1, s1, hSp1⟩ := mem_list_split hIn1
+                      have hWalkSplit :
+                          ∀ (ps ss : List (AllocId × AllocId)),
+                            tbl = ps ++ (a1.allocId, r1) :: ss →
+                            (a2.allocId, r2) ∈ tbl →
+                            (a2.allocId, r2) ∈ ps ∨ (a2.allocId, r2) ∈ ss := by
+                        intro ps ss hSp hIn
+                        rw [hSp] at hIn
+                        have hAppOr :
+                            ∀ (l1 l2 : List (AllocId × AllocId)) (e : AllocId × AllocId),
+                              e ∈ l1 ++ l2 → e ∈ l1 ∨ e ∈ l2 := by
+                          intro l1 l2 e
+                          induction l1 with
+                          | nil => intro h; exact .inr h
+                          | cons hd tl ih =>
+                            intro h
+                            cases h with
+                            | head _ => exact .inl (.head _)
+                            | tail _ ht =>
+                              cases ih ht with
+                              | inl hl => exact .inl (.tail _ hl)
+                              | inr hr => exact .inr hr
+                        cases hAppOr ps ((a1.allocId, r1) :: ss) (a2.allocId, r2) hIn with
+                        | inl hl => exact .inl hl
+                        | inr hr =>
+                          have hConsOr :
+                              ∀ {e1 e2 : AllocId × AllocId} {l : List (AllocId × AllocId)},
+                                e2 ∈ e1 :: l → e2 = e1 ∨ e2 ∈ l := by
+                            intro e1 e2 l hM
+                            cases hM with
+                            | head _ => exact .inl rfl
+                            | tail _ ht => exact .inr ht
+                          cases hConsOr hr with
+                          | inl hEqP =>
+                            exact False.elim (hNeOrig (congrArg Prod.fst hEqP).symm)
+                          | inr ht => exact .inr ht
+                      cases hWalkSplit p1 s1 hSp1 hIn2 with
+                      | inr hInS1 =>
+                        have hLt := hTblInc a1.allocId r1 a2.allocId r2 p1 s1 hSp1 hInS1
+                        exact Nat.ne_of_lt hLt
+                      | inl hInP1 =>
+                        have ⟨p2, s2, hSp2⟩ := mem_list_split hInP1
+                        have hSp1' :
+                            tbl = p2 ++ (a2.allocId, r2) :: (s2 ++ (a1.allocId, r1) :: s1) := by
+                          rw [hSp1, hSp2, List.append_assoc]; rfl
+                        have hInS2 : (a1.allocId, r1) ∈ s2 ++ (a1.allocId, r1) :: s1 := by
+                          have hMemMid :
+                              ∀ (ls rs : List (AllocId × AllocId)) (e : AllocId × AllocId),
+                                e ∈ ls ++ e :: rs := by
+                            intro ls rs e
+                            induction ls with
+                            | nil => exact .head _
+                            | cons _ lr ih => exact .tail _ ih
+                          exact hMemMid s2 s1 (a1.allocId, r1)
+                        have hLt :=
+                          hTblInc a2.allocId r2 a1.allocId r1 p2
+                            (s2 ++ (a1.allocId, r1) :: s1) hSp1' hInS2
+                        exact fun hEq => by
+                          rw [hEq] at hLt
+                          exact Nat.lt_irrefl r2 hLt
+                    | inr hGe2 =>
+                      have ⟨hEq2, hLt2⟩ := (hRemapIdVal a2 ha2In).1 hGe2
+                      rw [hEq2]
+                      exact fun hEq => by
+                        rw [← hEq] at hLt2
+                        exact Nat.not_lt_of_ge hGe1 hLt2
+                  | inr hGe1 =>
+                    have ⟨hEq1, hLt1⟩ := (hRemapIdVal a1 ha1In).1 hGe1
+                    rw [hEq1]
+                    cases Nat.lt_or_ge a2.allocId freshMinId with
+                    | inl hLt2 =>
+                      have ⟨r2, hEq2, _, hGe2⟩ := (hRemapIdVal a2 ha2In).2 hLt2
+                      rw [hEq2]
+                      exact fun hEq => by
+                        rw [hEq] at hLt1
+                        exact Nat.not_lt_of_ge hGe2 hLt1
+                    | inr hGe2 =>
+                      have ⟨hEq2, _⟩ := (hRemapIdVal a2 ha2In).1 hGe2
+                      rw [hEq2]
+                      exact hNeOrig
+            have hAppVal : allocIdsValidV2026 [] (allocs1 ++ newAllocs') = true :=
+              allocIdsValidV2026_append [] allocs1 newAllocs' hVal1 hNewAllocsValid
+            have hMatchVal :
+                ∀ xs : List V2026ByteAlloc,
+                  allocIdsValidV2026 [] (allocs1 ++ xs) = true →
+                  allocIdsValidV2026 []
+                    (match xs with
+                     | [] => allocs1
+                     | _ => allocs1 ++ xs) = true := by
+              intro xs hA
+              cases xs with
+              | nil => exact hVal1
+              | cons _ _ => exact hA
+            have hVal2 := hMatchVal newAllocs' hAppVal
+            have hBelow2 :
+                ∀ b,
+                  b ∈ (match newAllocs' with
+                       | [] => allocs1
+                       | _ => allocs1 ++ newAllocs') →
+                  b.allocId < nextId := by
+              intro b hb
+              have hMemAppRight :
+                  ∀ (l1 l2 : List V2026ByteAlloc), b ∈ l2 → b ∈ l1 ++ l2 := by
+                intro l1 l2 h
+                induction l1 with
+                | nil => exact h
+                | cons _ tl ih => exact .tail _ ih
+              cases hNA : newAllocs' with
+              | nil =>
+                rw [hNA] at hb
+                exact Nat.lt_of_lt_of_le (hBelow1 b hb) hNextLe
+              | cons x xr =>
+                rw [hNA] at hb
+                have hAppOr :
+                    ∀ (l1 l2 : List V2026ByteAlloc), b ∈ l1 ++ l2 → b ∈ l1 ∨ b ∈ l2 := by
+                  intro l1 l2
+                  induction l1 with
+                  | nil => intro h; exact .inr h
+                  | cons _ tl ih =>
+                    intro h
+                    cases h with
+                    | head _ => exact .inl (.head _)
+                    | tail _ ht =>
+                      cases ih ht with
+                      | inl hl => exact .inl (.tail _ hl)
+                      | inr hr => exact .inr hr
+                cases hAppOr allocs1 (x :: xr) hb with
+                | inl hIn1 => exact Nat.lt_of_lt_of_le (hBelow1 b hIn1) hNextLe
+                | inr hInNew =>
+                  have hInMutNew : b ∈ muts ++ newAllocs' := by
+                    rw [hNA]
+                    exact hMemAppRight muts (x :: xr) hInNew
+                  exact nextAllocIdAfterAllocs_lt_of_mem mem1.nextAllocId (muts ++ newAllocs')
+                    b hInMutNew
+            have hCan2 :
+                CanonicalMemV2026
+                  { nextAllocId := nextId
+                    allocs :=
+                      match newAllocs' with
+                      | [] => allocs1
+                      | _ => allocs1 ++ newAllocs' } :=
+              ⟨Nat.le_trans hCan1.nextAllocPos hNextLe, hVal2, hBelow2⟩
+            refine ⟨hCan2, ⟨hCan1, hCan2, hNextLe, ?_⟩⟩
+            intro aid a hKeep hFind1
+            exact hPresUnproj aid a (bool_not_true_eq_false hKeep) hFind1
+
 /-- Splice `newWindow` over `[off, off + newWindow.length)` inside `bs`. -/
 def spliceWindowBytes (bs : List AbstractByte) (off : Nat)
     (newWindow : List AbstractByte) : List AbstractByte :=

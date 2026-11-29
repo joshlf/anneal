@@ -619,11 +619,13 @@ def calleeFreshAlloc : V2026ByteAlloc :=
   , live := true }
 
 /-- Positive Canary 5: a `[&mut H]` callee that leaves `H` untouched but
-returns a pointer into a *fresh* callee allocation whose id `3` lies below the
-caller's `nextAllocId`. `mergeTraitCallMem` remaps the allocation to the fresh
-caller id `14 = m₀.nextAllocId`, rewrites the returned pointer to `⟨14, 0⟩`,
-leaves no allocation at the colliding id `3`, and appends it as a fresh
-`MemFrameExtV2026 keepAll` extension of the caller memory. -/
+returns a pointer (and an aggregate fat-slice value) into a *fresh* callee
+allocation whose id `3` lies below the caller's `nextAllocId`.
+`mergeTraitCallMem` remaps the allocation to the fresh caller id
+`14 = m₀.nextAllocId`, rewrites both thin pointers and nested aggregate
+pointers `⟨3, 0⟩ → ⟨14, 0⟩`, leaves no allocation at the colliding id `3`, and
+produces a canonical `MemFrameExtV2026 keepAll` extension (also verified via
+the general `mergeTraitCallMem_memFrameExt_unprojected` theorem). -/
 theorem canary_fresh_callee_alloc_remapped :
     let m₀ := entryMemWithCallerV2026 demoCallerMem
     let dsMut : List OpenCallArgDesc := [.mutParamRef 16 8 ptrMutH]
@@ -636,9 +638,13 @@ theorem canary_fresh_callee_alloc_remapped :
     m₀.nextAllocId = 14 ∧
       (∃ cm₂,
         mergeTraitCallMem m₀ spans callCm cm' (.ptr ⟨3, 0⟩ 4) =
-          some (m₂, cm₂, .ptr ⟨14, 0⟩ 4)) ∧
+          some (m₂, cm₂, .ptr ⟨14, 0⟩ 4) ∧
+        mergeTraitCallMem m₀ spans callCm cm'
+          (.aggregate 0 [.ptr ⟨3, 0⟩ 8, .scalar ⟨4, 8⟩]) =
+          some (m₂, cm₂, .aggregate 0 [.ptr ⟨14, 0⟩ 8, .scalar ⟨4, 8⟩])) ∧
       findV2026Alloc 14 m₂.allocs = some { calleeFreshAlloc with allocId := 14 } ∧
       findV2026Alloc 3 m₂.allocs = none ∧
+      CanonicalMemV2026 m₂ ∧
       MemFrameExtV2026 keepAll m₀ m₂ := by
   intro m₀ dsMut spans callCm cm' m₂
   have hCan₀ : CanonicalMemV2026 m₀ :=
@@ -647,7 +653,7 @@ theorem canary_fresh_callee_alloc_remapped :
     append_fresh_alloc_memFrameExt keepAll (alignBytes := 8)
       (mutability := .mut) (bs := sampleInitBytes 4 0x42) hCan₀
       ((nat_blt_iff _ _).mp rfl) (by decide) (by decide)
-  exact ⟨rfl, ⟨_, rfl⟩, hFind, rfl, hExt⟩
+  exact ⟨rfl, ⟨_, rfl, rfl⟩, hFind, rfl, hExt.canonRight, hExt⟩
 
 /-! ## 5. Negative Non-Vacuity Canaries (All 6 Guard Refutations) -/
 
