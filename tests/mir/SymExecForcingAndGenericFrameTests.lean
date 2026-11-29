@@ -717,6 +717,27 @@ private theorem subGuard_total (sz a b : Nat) (hsz : 0 < sz)
       exact ⟨fun _ => rfl, fun hLt => False.elim (Nat.not_lt_of_ge hLe hLt)⟩⟩
   exact UniformWpWithinFuel.insert_checked_block hGuard hDown
 
+set_option maxHeartbeats 5000 in
+/-- Exact two's-complement underflow law
+(`evalScalarBinOp_subWithOverflow_unsigned_underflow_eq`) at symbolic `u128`
+and `u8` operands, cross-checked against the closed-term `rfl` value
+`3 - 5 = 2^128 - 2` from `scalar_concrete_extreme_width_rfl_under_5000hb`. -/
+theorem generic_subWithOverflow_underflow_exact_check :
+    (∀ a b : Nat, a < b → b < scalarModulus 16 →
+      evalScalarBinOp .subWithOverflow ⟨a, 16⟩ ⟨b, 16⟩ [] emptyMemory false =
+        .ok (.aggregate 0 [.scalar ⟨scalarModulus 16 - (b - a), 16⟩, .scalar ⟨1, 1⟩])
+          [] emptyMemory) ∧
+    (∀ a b : Nat, a < b → b < scalarModulus 1 →
+      evalScalarBinOp .subWithOverflow ⟨a, 1⟩ ⟨b, 1⟩ [] emptyMemory false =
+        .ok (.aggregate 0 [.scalar ⟨scalarModulus 1 - (b - a), 1⟩, .scalar ⟨1, 1⟩])
+          [] emptyMemory) ∧
+    scalarModulus 16 - (5 - 3) = 340282366920938463463374607431768211454 :=
+  ⟨fun _ _ hLt hb =>
+     evalScalarBinOp_subWithOverflow_unsigned_underflow_eq (by decide) hLt hb [] emptyMemory,
+   fun _ _ hLt hb =>
+     evalScalarBinOp_subWithOverflow_unsigned_underflow_eq (by decide) hLt hb [] emptyMemory,
+   rfl⟩
+
 /-- Deterministic countdown evaluator for `StepWithinFuel` tests. -/
 private def evalDec : Nat → StepResult Nat Nat Unit := fun k =>
   match k with
@@ -1259,6 +1280,7 @@ theorem generic_all_six_negative_guard_refutations :
 #print axioms blockCfg_public_api_compat
 #print axioms blockCfg_while_and_handleFree_api_compat
 #print axioms generic_fuelCut_combinators_check
+#print axioms generic_subWithOverflow_underflow_exact_check
 #print axioms generic_fuelCut_call_bracket_and_bind_check
 #print axioms generic_memFrameExt_and_traitCallFrame_positive_suite
 #print axioms generic_readonly_descList_frame_check
@@ -1363,6 +1385,7 @@ def suiteTheorems : Array Lean.Name :=
     ``blockCfg_public_api_compat,
     ``blockCfg_while_and_handleFree_api_compat,
     ``generic_fuelCut_combinators_check,
+    ``generic_subWithOverflow_underflow_exact_check,
     ``generic_fuelCut_call_bracket_and_bind_check,
     ``generic_memFrameExt_and_traitCallFrame_positive_suite,
     ``generic_readonly_descList_frame_check,

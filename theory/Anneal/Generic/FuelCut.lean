@@ -44,6 +44,7 @@ combinators parameterized over `Anneal.Framework.StepWp.StepResult State Out Fau
 3. **V2026 Checked Unsigned `subWithOverflow` & Two-Step Guard Sequencing
    (`evalScalarBinOp_subWithOverflow_unsigned_ok`,
    `evalScalarBinOp_subWithOverflow_unsigned_underflow`,
+   `evalScalarBinOp_subWithOverflow_unsigned_underflow_eq`,
    `WpWithinFuel.step_subWithOverflow_assert`,
    `UniformWpWithinFuel.insert_checked_block`):** Proves exact
    `evalScalarBinOp .subWithOverflow` unsigned success and underflow laws
@@ -570,6 +571,41 @@ theorem evalScalarBinOp_subWithOverflow_unsigned_underflow {sz a b : Nat}
   dsimp only
   rw [(nat_ble_false_iff b a).mpr hLt]
   exact ⟨_, rfl, rfl⟩
+
+/-- Exact underflowing `evalScalarBinOp .subWithOverflow` evaluation on
+unsigned integers `a < b < scalarModulus sz` across all nonzero byte widths:
+the wrapped difference is exactly `scalarModulus sz - (b - a)` (two's-complement
+wrap-around) and the overflow flag is `⟨1, 1⟩`. -/
+theorem evalScalarBinOp_subWithOverflow_unsigned_underflow_eq {sz a b : Nat}
+    (hsz : 0 < sz) (hLt : a < b) (hb : b < scalarModulus sz)
+    (locals : List LocalSlot) (mem : Memory) :
+    evalScalarBinOp .subWithOverflow ⟨a, sz⟩ ⟨b, sz⟩ locals mem false =
+      .ok (.aggregate 0
+        [.scalar ⟨scalarModulus sz - (b - a), sz⟩, .scalar ⟨1, 1⟩]) locals mem := by
+  have hNe : sz ≠ 0 := Nat.ne_of_gt hsz
+  have ha : a < scalarModulus sz := Nat.lt_trans hLt hb
+  have ⟨d, hbd⟩ : ∃ d, b = d + a :=
+    ⟨b - a, (Nat.sub_add_cancel (Nat.le_of_lt hLt)).symm⟩
+  have hdPos : 0 < d := by
+    cases d with
+    | zero =>
+      rw [hbd, Nat.zero_add] at hLt
+      exact absurd hLt (Nat.lt_irrefl a)
+    | succ _ => exact Nat.zero_lt_succ _
+  have hDiff : scalarModulus sz + a - b = scalarModulus sz - (b - a) := by
+    rw [hbd, Nat.add_sub_cancel, Nat.add_sub_add_right]
+  have hWrapLt : scalarModulus sz - (b - a) < scalarModulus sz := by
+    rw [hbd, Nat.add_sub_cancel]
+    exact Nat.sub_lt (scalarModulus_pos sz) hdPos
+  unfold evalScalarBinOp
+  rw [nat_beq_zero_false_of_ne hNe, nat_beq_refl sz]
+  dsimp only
+  rw [(nat_ble_false_iff b a).mpr hLt, wrapScalarBits_of_lt ha,
+    wrapScalarBits_of_lt hb]
+  show RvalueEvalResult.ok (.aggregate 0
+      [.scalar ⟨wrapScalarBits (scalarModulus sz + a - b) (scalarModulus sz), sz⟩,
+       .scalar ⟨1, 1⟩]) locals mem = _
+  rw [hDiff, wrapScalarBits_of_lt hWrapLt]
 
 /-- Checked unsigned subtraction + `assert(!ovf)` two-step combinator over
 `Trusted.Rustc.V2026_06_01.MirSemantics.evalScalarBinOp`:
