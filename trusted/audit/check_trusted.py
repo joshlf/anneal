@@ -26,7 +26,8 @@ sys.dont_write_bytecode = True  # Public self-test imports must not write checko
 
 TOOLCHAIN = "leanprover/lean4:v4.34.1"
 PARTS = ("olean", "olean.server", "olean.private", "ir.sig", "ir")
-MAX_BYTES = 512 * 1024 * 1024
+MAX_BYTES = 1024 * 1024 * 1024
+MAX_TRUSTED_INPUT_BYTES = 64 * 1024 * 1024
 CHILD_TIMEOUT_SECS = 300  # The -j1 compile of Anneal.PureMirExec takes 165-197 s under load.
 AUDIT_LEAN_THREADS_ENV, DEFAULT_AUDIT_LEAN_THREADS, MAX_AUDIT_LEAN_THREADS = "ANNEAL_AUDIT_LEAN_THREADS", 2, 64  # Lean children's LEAN_NUM_THREADS.
 # The compiled-environment auditor re-checks every non-toolchain declaration in the kernel (the
@@ -61,12 +62,15 @@ ROOT_MANIFEST_REPO_REQUIRED = (
 )
 OLEAN_RESULT_KEYS = frozenset({
     "auditor", "schema", "scope", "modules", "loadedModules", "artifactPartsChecked",
+    "oleanFilesValidated", "privateNamesAudited", "moduleConstantsAxiomSwept", "opaqueTheoremReadinessFlags",
     "auditedDeclarations", "reachableDeclarations", "codegenCompanions", "irDeclarationsChecked",
     "intrinsicTagsChecked", "kernelTagConfirmations", "constructiveModulesChecked",
     "specStrengthChecksPassed", "axioms", "localTestAxioms",
     "kernelConfirmedNativeAxioms", "provisionalNativeAxioms", "replayedDeclarations", "replay",
     "importMicros", "elapsedMicros"})
-OLEAN_COUNT_KEYS = ("loadedModules", "artifactPartsChecked", "auditedDeclarations", "reachableDeclarations",
+OLEAN_COUNT_KEYS = ("loadedModules", "artifactPartsChecked", "oleanFilesValidated", "privateNamesAudited",
+                    "moduleConstantsAxiomSwept", "opaqueTheoremReadinessFlags",
+                    "auditedDeclarations", "reachableDeclarations",
                     "codegenCompanions", "irDeclarationsChecked", "intrinsicTagsChecked",
                     "kernelTagConfirmations", "constructiveModulesChecked", "specStrengthChecksPassed",
                     "localTestAxioms", "replayedDeclarations", "importMicros", "elapsedMicros")
@@ -397,9 +401,213 @@ def snapshot(root: Path) -> tuple[dict, dict[str, str]]:
                     raise Failure(1, "snapshot", f"unexpected file in locks/: {relative}")
     if "Trusted" not in modules:
         raise Failure(1, "snapshot", "missing Trusted.lean umbrella")
-    if sum(e.get("bytes", 0) for e in inventory.values()) > MAX_BYTES // 8:
+    if sum(e.get("bytes", 0) for e in inventory.values()) > MAX_TRUSTED_INPUT_BYTES:
         raise Failure(2, "snapshot", "Trusted input exceeds the small-check resource envelope")
     return inventory, dict(sorted(modules.items()))
+
+
+# lean4#16717: pre-replay inductive metadata invariants plus a two-sided post-replay sweep
+# of every target inductive/constructor/recursor against the kernel-regenerated environment.
+INDUCTIVE_REPLAY_SOURCE = r"""import Lean.Replay
+open Lean
+def fail (m : String) : IO α := throw <| IO.userError s!"policy:{m}"
+def field [FromJson α] (j : Json) (k : String) : IO α := IO.ofExcept <| j.getObjValAs? α k
+def importEnv (j : Json) (roots : Array Name) : IO Environment := do
+  let mut arts : NameMap ImportArtifacts := {}
+  for (n, ps) in (← field (α := Array (String × Array (Array String))) j "artifacts") do
+    arts := arts.insert n.toName (.ofArrays (ps.map (·.map System.FilePath.mk)))
+  return (← importModules (roots.map ({module := ·})) {} (trustLevel := 0) (plugins := #[])
+    (loadExts := false) (level := .private) (arts := arts)).setExporting false
+def nodup (l : List Name) : Bool := l.eraseDups.length == l.length
+def family : ConstantInfo → Bool | .inductInfo _ | .ctorInfo _ | .recInfo _ => true | _ => false
+def qk : QuotKind → Nat | .type => 0 | .ctor => 1 | .lift => 2 | .ind => 3
+def compat : ConstantInfo → ConstantInfo → Bool
+  | .axiomInfo a, .axiomInfo b => a.name == b.name && a.levelParams == b.levelParams && a.type == b.type && a.isUnsafe == b.isUnsafe
+  | .defnInfo a, .defnInfo b => a.name == b.name && a.levelParams == b.levelParams && a.type == b.type && a.value == b.value && a.safety == b.safety
+  | .thmInfo a, .thmInfo b => a.name == b.name && a.levelParams == b.levelParams && a.type == b.type
+  | .opaqueInfo a, .opaqueInfo b => a.name == b.name && a.levelParams == b.levelParams && a.type == b.type && a.value == b.value && a.isUnsafe == b.isUnsafe
+  | .quotInfo a, .quotInfo b => a.name == b.name && a.levelParams == b.levelParams && a.type == b.type && qk a.kind == qk b.kind
+  | _, _ => false
+def same : ConstantInfo → ConstantInfo → Bool
+  | .inductInfo a, .inductInfo b => a.name == b.name && a.levelParams == b.levelParams &&
+    a.type == b.type && a.numParams == b.numParams && a.numIndices == b.numIndices &&
+    a.all == b.all && a.ctors == b.ctors && a.numNested == b.numNested && a.isRec == b.isRec &&
+    a.isUnsafe == b.isUnsafe && a.isReflexive == b.isReflexive
+  | .ctorInfo a, .ctorInfo b => a == b
+  | .recInfo a, .recInfo b => a == b
+  | _, _ => false
+def run (j : Json) : IO Json := do
+  initSearchPath (← field (α := String) j "sysroot")
+  let targets := (← field (α := Array String) j "targets").map String.toName
+  let env ← try importEnv j ((← field (α := Array String) j "roots").map String.toName)
+    catch e =>
+      if (e.toString.splitOn "already contains").length > 1 then
+        fail s!"conflicting duplicate target constant: {e}"
+      else throw e
+  let mut st : Std.HashMap Name ConstantInfo := {}
+  let mut seenTargets : Std.HashSet Name := {}
+  for m in env.header.modules, d in env.header.moduleData do
+    if !targets.contains m.module then continue
+    seenTargets := seenTargets.insert m.module
+    unless d.constNames == d.constants.map (·.name) do fail s!"missing_constName_entry {m.module}"
+    let mut modSeen : Std.HashSet Name := {}
+    for ci in d.constants do
+      if modSeen.contains ci.name then fail s!"duplicate constant {ci.name} in {m.module}"
+      modSeen := modSeen.insert ci.name
+      let rhs := match ci with | .recInfo r => r.rules.map (·.rhs) | _ => []
+      unless (ci.type :: rhs ++ (ci.value? true).toList).all fun e =>
+          !(e.hasFVar || e.hasMVar || e.hasLooseBVars) do fail s!"open expression in {ci.name}"
+      if let some o := st[ci.name]? then  -- reserved auxiliaries realized by sibling modules
+        unless compat o ci do fail s!"conflicting duplicate target constant {ci.name}"
+      else st := st.insert ci.name ci
+  unless targets.all seenTargets.contains do fail "missing target module in imported environment"
+  for (_, ci) in st do
+    match ci with
+    | .inductInfo I =>
+      unless !I.isUnsafe && I.all.contains I.name && nodup I.all && nodup I.ctors do fail s!"malformed all/ctors of {I.name}"
+      for n in I.all do
+        let some (.inductInfo J) := st[n]? | fail s!"non-inductive {n} in all of {I.name}"
+        unless J.all == I.all && J.numParams == I.numParams && J.levelParams == I.levelParams &&
+          J.isRec == I.isRec && J.isUnsafe == I.isUnsafe do fail s!"mutual metadata mismatch {I.name}/{n}"
+      let mut i := 0
+      for c in I.ctors do
+        let some (.ctorInfo C) := st[c]? | fail s!"non-constructor {c} in ctors of {I.name}"
+        unless !C.isUnsafe && C.induct == I.name && C.cidx == i && C.numParams == I.numParams &&
+          C.levelParams == I.levelParams do fail s!"constructor metadata mismatch {c}"
+        i := i + 1
+    | .ctorInfo C =>
+      let some (.inductInfo I) := st[C.induct]? | fail s!"dangling constructor {C.name}"
+      unless !C.isUnsafe && I.ctors.contains C.name do fail s!"dangling constructor {C.name}"
+    | .recInfo R =>
+      unless !R.isUnsafe && !R.all.isEmpty && nodup R.all && R.all.all (fun n => match st[n]? with
+          | some (.inductInfo _) => true | _ => false) do fail s!"dangling recursor {R.name}"
+      for r in R.rules do
+        match st[r.ctor]?, env.find? r.ctor with
+        | some (.ctorInfo C), _ => unless R.all.contains C.induct do fail s!"foreign rule in {R.name}"
+        | none, some (.ctorInfo _) => pure ()
+        | _, _ => fail s!"dangling recursor rule {r.ctor} in {R.name}"
+    | _ => pure ()
+  let mut picked : Std.HashMap Name ConstantInfo := {}
+  let mut work : Array Name := st.fold (fun a n ci => if family ci then a.push n else a) #[]
+  while !work.isEmpty do
+    let n := work.back!
+    work := work.pop
+    let some ci := st[n]? | continue
+    if picked.contains n then continue
+    picked := picked.insert n ci
+    for d in ci.getUsedConstantsAsSet do work := work.push d
+    work := work ++ (match ci with
+      | .inductInfo I => I.all ++ I.ctors | .ctorInfo C => [C.induct] | .recInfo R => R.all | _ => []).toArray
+  let base ← importEnv j (env.header.modules.filterMap fun m =>
+    if targets.contains m.module then none else some m.module)
+  for (n, ci) in st do
+    if let some bc := base.find? n then
+      unless compat bc ci do fail s!"target constant {n} conflicts with base"
+  let k ← try base.toKernelEnv.replay picked
+    catch e => fail s!"kernel replay rejected target inductives: {e}"
+  let mut fam := 0
+  for (n, ci) in picked do
+    if !family ci then continue
+    fam := fam + 1
+    let some kc := k.constants.map₂.find? n | fail s!"kernel never regenerated {n}"
+    unless same ci kc do fail s!"post-replay metadata mismatch {n}"
+  for (g, gc) in k.constants.map₂ do
+    if !family gc then continue
+    let some sc := st[g]? | fail s!"kernel constant {g} dropped from module data"
+    unless same sc gc do fail s!"kernel constant {g} replaced in module data"
+  return Json.mkObj [("inductiveConstants", toJson fam), ("replayedConstants", toJson picked.size)]
+def main (args : List String) : IO UInt32 := do
+  let [req, out] := args | IO.eprintln "expected request and result files"; return 2
+  try
+    let r ← run (← IO.ofExcept <| Json.parse (← IO.FS.readFile req))
+    IO.FS.writeFile out (Json.mkObj [("ok", toJson true), ("result", r)]).pretty
+    return 0
+  catch e =>
+    let m := e.toString
+    let c := if m.startsWith "policy:" then "policy" else "operational"
+    IO.FS.writeFile out (Json.mkObj [("ok", toJson false), ("category", toJson c), ("message", toJson m)]).pretty
+    IO.eprintln m
+    return if c == "policy" then 1 else 2
+"""
+
+
+def resolve_exact_modules(spec: str, targets=None) -> list:
+    """`--exact-modules`: the named DOWNSTREAM_TARGETS entries plus their transitive downstream
+    imports, in DOWNSTREAM_TARGETS order (fail-closed on empty, malformed, duplicate, or unknown names)."""
+    targets = DOWNSTREAM_TARGETS if targets is None else targets
+    names = [n.strip() for n in spec.split(",")]
+    by_name = {t[0]: t for t in targets}
+    if not names or any(not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_']*(\.[A-Za-z_][A-Za-z0-9_']*)*", n) for n in names):
+        raise Failure(1, "exact-modules", f"empty or malformed --exact-modules: {spec!r}")
+    if len(set(names)) != len(names) or any(n not in by_name for n in names):
+        raise Failure(1, "exact-modules", f"duplicate or unknown module in --exact-modules: {spec!r}")
+    closure, pending = set(), list(names)
+    while pending:
+        if (name := pending.pop()) not in closure:
+            closure.add(name)
+            pending.extend(i for i in by_name[name][2] if i in by_name)
+    return [t for t in targets if t[0] in closure]
+
+
+def lake_modules(checkout: Path) -> dict[str, str]:
+    """Every on-disk `.lean` module under the `[[lean_lib]]` roots of `lakefile.toml`."""
+    try:
+        doc = tomllib.loads((checkout / "lakefile.toml").read_text())
+    except (OSError, ValueError) as error:
+        raise Failure(1, "orphan-check", f"unreadable lakefile.toml: {error}") from error
+    pkg_src = doc.get("srcDir", ".")
+    found: dict[str, str] = {}
+    for lib in doc.get("lean_lib", []):
+        src = checkout / lib.get("srcDir", pkg_src)
+        for root in lib.get("roots", [lib["name"]]):
+            base = src / root.replace(".", "/")
+            files = [base.with_suffix(".lean")] if base.with_suffix(".lean").exists() or base.with_suffix(".lean").is_symlink() else []
+            files += sorted(base.rglob("*.lean")) if base.is_dir() else []
+            for f in files:
+                regular(f, "orphan-check")
+                mod, rel = ".".join(f.relative_to(src).with_suffix("").parts), f.relative_to(checkout).as_posix()
+                if found.setdefault(mod, rel) != rel:
+                    raise Failure(1, "orphan-check", f"duplicate lakefile module {mod}: {found[mod]} vs {rel}")
+    return found
+
+
+def orphan_check(checkout: Path, manifest: Path | None = None, targets=None) -> dict:
+    """`--orphan-only`: pure-Python shard partition completeness and case-folding uniqueness."""
+    targets = DOWNSTREAM_TARGETS if targets is None else targets
+    phase = "orphan-check"
+    try:
+        spec = json.loads(manifest.read_text()) if manifest else {"shards": [{"name": "all", "modules": [t[0] for t in targets]}]}
+    except (OSError, ValueError) as error:
+        raise Failure(1, phase, f"unreadable shard manifest: {error}") from error
+    shards = spec.get("shards") if isinstance(spec, dict) else None
+    if not isinstance(shards, list) or not shards:
+        raise Failure(1, phase, "shard manifest has no shards")
+    lakefile_flag = spec.get("lakefile_check", False)
+    if not isinstance(lakefile_flag, bool):
+        raise Failure(1, phase, f"malformed lakefile_check flag: {lakefile_flag!r}")
+    universe = {t[0]: t[1] for t in targets}
+    if lakefile_flag:
+        for mod, rel in lake_modules(checkout).items():
+            if universe.setdefault(mod, rel) != rel:
+                raise Failure(1, phase, f"module path conflict for {mod}: {universe[mod]} vs {rel}")
+    missing = sorted(m for m, rel in universe.items() if not (checkout / rel).is_file())
+    folded: dict[str, str] = {}
+    for module in sorted(universe):
+        if folded.setdefault(module.casefold(), module) != module:
+            raise Failure(1, phase, f"case-folding module collision: {folded[module.casefold()]} / {module}")
+    covered: set[str] = set()
+    for shard in shards:
+        modules = shard.get("modules") if isinstance(shard, dict) else None
+        if not isinstance(modules, list) or not modules or not all(isinstance(m, str) for m in modules):
+            raise Failure(1, phase, f"empty or malformed shard: {shard!r}")
+        if len(set(modules)) != len(modules):
+            raise Failure(1, phase, f"duplicate module in shard {shard.get('name')}")
+        if unknown := sorted(set(modules) - set(universe)):
+            raise Failure(1, phase, f"unknown module(s) in shard {shard.get('name')}: {unknown[:5]}")
+        covered.update(modules)
+    if orphans := sorted(set(universe) - covered) + missing:
+        raise Failure(1, phase, f"{len(orphans)} orphaned/missing module(s): {orphans[:5]}")
+    return {"modules": len(universe), "shards": len(shards)}
 
 
 def _trusted_cache_file(path: Path) -> bool:
@@ -484,6 +692,130 @@ def _canonical_regular(path: Path) -> bool:
         return False
 
 
+def _canonical_dir(path: Path) -> bool:
+    if not path.is_absolute():
+        return False
+    try:
+        return stat.S_ISDIR(path.lstat().st_mode) and os.path.realpath(str(path)) == str(path)
+    except OSError:
+        return False
+
+
+def _path_within_root(root: Path, target: Path) -> bool:
+    r, t = os.path.realpath(str(root)), os.path.realpath(str(target))
+    try:
+        return os.path.commonpath([r, t]) == r
+    except ValueError:
+        return False
+
+
+_OLEAN_MAGIC, _OLEAN_LEAN_VER, _OLEAN_GITHASH, _OLEAN_MAX_BYTES = (
+    b"olean", b"4.34.1" + b"\x00" * 27, b"5045d0056413266e57c625dcd7c365b10e377c52", 256 * 1024 * 1024)
+
+
+def _check_no_toolchain_shadow(art_root: Path, phase: str) -> None:
+    for root_name in ("Init", "Std", "Lean"):
+        for ext in PARTS:
+            cand = art_root / f"{root_name}.{ext}"
+            if cand.exists() or cand.is_symlink():
+                raise Failure(1, phase, f"[moduleProvenanceSpoofed] artifact root shadows toolchain file: {cand}")
+        sub = art_root / root_name
+        if sub.is_symlink():
+            raise Failure(1, phase, f"[moduleProvenanceSpoofed] artifact root has symlinked toolchain dir: {sub}")
+        if sub.is_dir():
+            for directory, dirs, files in os.walk(sub, followlinks=False):
+                for name in sorted(dirs + files):
+                    p = Path(directory) / name
+                    if p.is_symlink() or any(name.endswith("." + ext) for ext in PARTS):
+                        raise Failure(1, phase, f"[moduleProvenanceSpoofed] artifact root shadows toolchain path: {p}")
+
+
+def _validate_olean_parts(module: str, olean_parts: list[str], phase: str, ir_parts=()) -> None:
+    if len(olean_parts) not in (1, 3) or len(ir_parts) not in (0, 2):
+        raise Failure(1, phase, f"[oleanBinaryInvalid] {module}: expected 1 or 3 olean and 0 or 2 IR parts")
+    _validate_layer_chain(module, ir_parts, phase, _validate_layer_chain(module, olean_parts, phase))
+
+
+def _walk_region(data: bytes, base: int, root: int, parents) -> set:
+    """Validate every own-region object reachable from `root` (m_rc 0, known kind, bounds, MPZ/String/ScalarArray)."""
+    size, seen, stack, mv = len(data), {root}, [root], memoryview(data)
+    u64 = lambda p: int.from_bytes(mv[p:p + 8], "little")
+    while stack:
+        o = stack.pop() - base
+        cs, oth, tag = data[o + 4] | (data[o + 5] << 8), data[o + 6], data[o + 7]
+        msz, cap = (u64(o + 8), u64(o + 16)) if o + 24 <= size else (1, 0)
+        if tag <= 243 and (cs == 0 or cs >= 8 + 8 * oth):
+            end, n, at = o + max(cs, 8 + 8 * oth), oth, o + 8
+        elif tag == 246 and msz <= cap:
+            end, n, at = o + 24 + 8 * cap, msz, o + 24
+        elif tag == 248 and oth > 0 and msz <= cap:
+            end, n, at = o + 24 + oth * cap, 0, o + 24
+        elif tag == 249 and 1 <= msz <= cap and o + 32 + cap <= size and data[o + 32 + msz - 1] == 0 and u64(o + 24) < msz:
+            end, n, at = o + 32 + cap, 0, o + 24
+        elif tag == 250 and o + 24 <= size and (cs == 0 or cs >= 24):
+            alloc, msz_i, dptr = int.from_bytes(mv[o + 8:o + 12], "little", signed=True), int.from_bytes(mv[o + 12:o + 16], "little", signed=True), u64(o + 16)
+            ok = alloc >= 0 and abs(msz_i) <= alloc and (alloc == 0 or ((dptr & 7) == 0 and base + 96 <= dptr and dptr + 8 * alloc <= base + size))
+            end, n, at = (o + max(cs, 24) if ok else size + 1), 0, o
+        else:
+            end, n, at = size + 1, 0, o
+        if mv[o:o + 4] != b"\x00\x00\x00\x00" or end > size:
+            raise ValueError(f"invalid object (tag {tag}) at offset {o}")
+        for p in range(at, at + 8 * n, 8):
+            c = u64(p)
+            if c & 7 == 0 and base + 96 <= c < base + o:  # Compaction is post-order: own fields point strictly down.
+                if c not in seen:
+                    seen.add(c)
+                    stack.append(c)
+            elif not (c & 1 or any(c in ps for ps in parents)):
+                raise ValueError(f"pointer {c:#x} at offset {o} escapes the region")
+    return seen
+
+
+def _validate_layer_chain(module: str, chain, phase: str, disjoint=()) -> list[tuple]:
+    parents: list[tuple] = []
+    for raw in chain:
+        p = Path(raw)
+        if not _canonical_regular(p):
+            raise Failure(1, phase, f"[moduleProvenanceSpoofed] {module}: non-canonical olean part {p}")
+        try:
+            with p.open("rb") as f:
+                size = os.fstat(f.fileno()).st_size
+                if size < 96 or size > _OLEAN_MAX_BYTES:
+                    raise Failure(1, phase, f"[oleanBinaryInvalid] {module}: {p} size {size} outside [96, 256 MiB]")
+                data = f.read()
+        except OSError as error:
+            raise Failure(1, phase, f"[oleanBinaryInvalid] {module}: cannot read {p}: {error}") from error
+        if len(data) != size or data[:5] != _OLEAN_MAGIC or data[5] != 2 or (data[6] & ~1) != 0:
+            raise Failure(1, phase, f"[oleanBinaryInvalid] {module}: invalid header magic/version/flags in {p}")
+        if data[7:40] != _OLEAN_LEAN_VER or data[40:80] != _OLEAN_GITHASH:
+            raise Failure(1, phase, f"[oleanBinaryInvalid] {module}: unpinned Lean version/githash in {p}")
+        base_addr, root_ptr = int.from_bytes(data[80:88], "little"), int.from_bytes(data[88:96], "little")
+        if base_addr == 0 or (base_addr & 7) != 0 or base_addr + size >= (1 << 64):
+            raise Failure(1, phase, f"[oleanBinaryInvalid] {module}: invalid/overflowing baseAddr in {p}")
+        if any(not (base_addr + size <= pb or pb + ps <= base_addr) for pb, ps, *_ in (*parents, *disjoint)):
+            raise Failure(1, phase, f"[oleanBinaryInvalid] {module}: overlapping compacted-region layer in {p}")
+        kids: tuple[int, ...] = ()
+        seen: set[int] = set()
+        if base_addr + 96 <= root_ptr <= base_addr + size - 8:
+            off = root_ptr - base_addr
+            # Pinned roots are `ModuleData`-shaped: tag 0, 5 object fields, 56 bytes.
+            if (root_ptr & 7) != 0 or off + 56 > size or data[off:off + 8] != b"\x00\x00\x00\x00\x38\x00\x05\x00":
+                raise Failure(1, phase, f"[oleanBinaryInvalid] {module}: invalid root object header in {p}")
+            kids = tuple(int.from_bytes(data[off + 8 + 8 * k:off + 16 + 8 * k], "little") for k in range(5))
+            for k, child in enumerate(kids):  # Own-region `Array` fields (bounds: `_walk_region`) or a parent's same slot.
+                own = (child & 7) == 0 and base_addr + 96 <= child <= base_addr + size - 8
+                if not (data[child - base_addr + 7] == 246 if own else any(len(pl[3]) == 5 and pl[3][k] == child for pl in parents)):
+                    raise Failure(1, phase, f"[oleanBinaryInvalid] {module}: invalid or out-of-bounds root child ptr in {p}")
+            try:  # Every reachable object, not just the root's first hops (`importModules` maps them all).
+                seen = _walk_region(data, base_addr, root_ptr, [pl[4] for pl in parents])
+            except ValueError as error:
+                raise Failure(1, phase, f"[oleanBinaryInvalid] {module}: {error} in {p}") from error
+        elif not parents or size != 96 or not any(root_ptr == pr for _, _, pr, *_ in parents):
+            raise Failure(1, phase, f"[oleanBinaryInvalid] {module}: invalid out-of-region rootPtr in {p}")
+        parents.append((base_addr, size, root_ptr, kids, seen))
+    return parents
+
+
 class Checker:
     def __init__(
         self,
@@ -504,7 +836,7 @@ class Checker:
         self.expected_tcb_drift = tuple(expected_tcb_drift)
         self.cache_dir: Path | None = None
         self.expected_lean_sha: str | None = None
-        self._compiled_inspector: Path | None = None
+        self._compiled_programs: dict[Path, Path] = {}
         self._compiled_olean_auditor: Path | None = None
         self.root_manifest: dict[str, str] | None = None
         if self.fast:
@@ -538,7 +870,7 @@ class Checker:
     def budget(self) -> None:
         size = sum(p.stat().st_size for p in self.stage.rglob("*") if p.is_file())
         if size > MAX_BYTES:
-            raise Failure(2, self.phase, "512 MiB retained-build envelope exceeded")
+            raise Failure(2, self.phase, "1024 MiB retained-build envelope exceeded")
 
     def process(self, label: str, arguments: list[str], *, executable: Path | None = None,
                 timeout: int = CHILD_TIMEOUT_SECS) -> str:
@@ -570,11 +902,13 @@ class Checker:
             raise Failure(2, label, f"Lean exited {code}; see {stem}.stdout/.stderr")
         return stdout.read_text(encoding="utf-8", errors="strict")
 
-    def _get_compiled_inspector(self) -> Path | None:
+    def _get_compiled_inspector(self, program: Path | None = None) -> Path | None:
+        program = program or self.inspector
         if not self.fast or self.cache_dir is None or self.expected_lean_sha is None:
             return None
-        if self._compiled_inspector is not None and _trusted_cache_tree(self.cache_dir, self._compiled_inspector):
-            return self._compiled_inspector
+        known = self._compiled_programs.get(program)
+        if known is not None and _trusted_cache_tree(self.cache_dir, known):
+            return known
         leanc = self.lean.parent / "leanc"
         if not leanc.is_file():
             return None
@@ -583,12 +917,12 @@ class Checker:
             "toolchain": TOOLCHAIN,
             "leanSha256": self.expected_lean_sha,
             "leancSha256": digest(leanc),
-            "inspectorSha256": getattr(self, "inspector_hash", None),
+            "inspectorSha256": digest(program),
         })
         bin_dir = self.cache_dir / "inspector-bin"
-        bin_path = bin_dir / f"TrustedBoundary-{bin_key}"
+        bin_path = bin_dir / f"{program.stem}-{bin_key}"
         if _trusted_cache_tree(self.cache_dir, bin_path) and os.access(bin_path, os.X_OK):
-            self._compiled_inspector = bin_path
+            self._compiled_programs[program] = bin_path
             return bin_path
         if not _ensure_trusted_cache_dir(self.cache_dir, bin_dir):
             return None
@@ -597,10 +931,10 @@ class Checker:
         except OSError:
             return None
         try:
-            c_path = tmp_dir / "TrustedBoundary.c"
-            tmp_bin = tmp_dir / "TrustedBoundary"
+            c_path = tmp_dir / f"{program.stem}.c"
+            tmp_bin = tmp_dir / program.stem
             res_c = subprocess.run(
-                [str(self.lean), "-c", str(c_path), str(self.inspector)],
+                [str(self.lean), "-c", str(c_path), str(program)],
                 cwd=self.stage,
                 env=self.environment,
                 stdout=subprocess.DEVNULL,
@@ -623,7 +957,7 @@ class Checker:
                 return None
             tmp_bin.chmod(0o755)
             os.replace(tmp_bin, bin_path)
-            self._compiled_inspector = bin_path
+            self._compiled_programs[program] = bin_path
             return bin_path
         except (OSError, subprocess.SubprocessError):
             return None
@@ -743,11 +1077,15 @@ class Checker:
                 "allowedAxiomModules": fields.get("allowedAxiomModules", []),
                 "sources": source_digests,
             })
-        if mode in ("audit", "downstream-audit", *OLEAN_AUDIT_MODES):
+        if mode in ("audit", "downstream-audit", *OLEAN_AUDIT_MODES) or mode.startswith("inductive-replay"):
             if mode in OLEAN_AUDIT_MODES:
                 # Never satisfy an OleanEnvAuditor audit from cache if any artifact or source path
                 # is non-canonical, splits base directories, mismatches its module path, swaps
                 # olean/IR groups, or omits an on-disk companion: let the auditor run and reject it.
+                approved_roots = [Path(r) for r in fields.get("approvedBuildRoots", [])]
+                if any(not _canonical_dir(r) for r in approved_roots):
+                    return None
+                checked_roots: set[str] = set()
                 for mod, groups in self.artifacts.items():
                     if not isinstance(groups, list) or len(groups) != 2:
                         return None
@@ -770,11 +1108,29 @@ class Checker:
                         cand = Path(f"{base}.{ext}")
                         if str(cand) not in listed and (cand.exists() or cand.is_symlink()):
                             return None
+                    try:
+                        _validate_olean_parts(mod, olean_parts, mode, ir_parts)
+                    except Failure:
+                        return None
+                    if mod not in self.foundation:
+                        art_root = Path(olean_parts[0][:-len(rel_suffix)] or "/")
+                        if not _canonical_dir(art_root):
+                            return None
+                        if approved_roots and any(not any(_path_within_root(r, Path(p)) for r in approved_roots)
+                                                  for p in olean_parts + ir_parts):
+                            return None
+                        if str(art_root) not in checked_roots:
+                            try:
+                                _check_no_toolchain_shadow(art_root, mode)
+                            except Failure:
+                                return None
+                            checked_roots.add(str(art_root))
                 for _, p in fields.get("sources", []):
                     if not _canonical_regular(Path(p)):
                         return None
-                # Staged source paths differ per run; key them by module and content instead.
-                fields = {**fields, "sources": [(m, digest(Path(p))) for m, p in fields.get("sources", [])]}
+                # Staged source/stage build-root paths differ per run; containment was just verified above.
+                fields = {**fields, "sources": [(m, digest(Path(p))) for m, p in fields.get("sources", [])],
+                          **({"approvedBuildRoots": bool(approved_roots)} if "approvedBuildRoots" in fields else {})}
                 inspector_sha = {"trustedBoundary": inspector_sha,
                                  "oleanEnvAuditor": getattr(self, "olean_auditor_hash", None)}
                 artifact_hashes = [
@@ -788,6 +1144,9 @@ class Checker:
                     for mod in sorted(self.artifacts)
                 ]
             else:
+                scope = set(fields.get("roots", self.artifacts)) if mode.startswith("inductive-replay") else set(self.artifacts)
+                if mode.startswith("inductive-replay"):
+                    inspector_sha = getattr(self, "replay_hash", None)
                 artifact_hashes = [
                     (
                         mod,
@@ -797,8 +1156,13 @@ class Checker:
                             for p in group
                         ],
                     )
-                    for mod in sorted(self.artifacts)
+                    for mod in sorted(self.artifacts) if mod in scope
                 ]
+            graph_key = (
+                {k: v for k, v in self.graph.items() if k in scope}
+                if mode.startswith("inductive-replay")
+                else (fields["graph"] if "graph" in fields else self.graph)
+            )
             return fingerprint({
                 "schema": 1,
                 "mode": mode,
@@ -806,7 +1170,7 @@ class Checker:
                 "leanSha256": self.expected_lean_sha,
                 "inspectorSha256": inspector_sha,
                 "lock": self.lock,
-                "graph": fields["graph"] if "graph" in fields else self.graph,
+                "graph": graph_key,
                 "artifactHashes": artifact_hashes,
                 "fields": fields,
             })
@@ -887,9 +1251,17 @@ class Checker:
                 return False
             available[part] = str(dest)
             self.expected_artifacts[str(dest)] = expected_sha
+        olean_parts = [available[p] for p in PARTS[:3] if p in available]
+        ir_parts = [available[p] for p in PARTS[3:] if p in available]
+        try:
+            if not _path_within_root(self.stage, output):
+                return False
+            _validate_olean_parts(module, olean_parts, "compile", ir_parts)
+        except Failure:
+            return False
         self.artifacts[module] = [
-            [available[p] for p in PARTS[:3] if p in available],
-            [available[p] for p in PARTS[3:] if p in available],
+            olean_parts,
+            ir_parts,
         ]
         return True
 
@@ -925,6 +1297,11 @@ class Checker:
 
     def inspect(self, mode: str, **fields) -> dict:
         self.phase = mode
+        if any(k.startswith(("LEAN_PATH", "LEAN_SYSROOT")) for k in self.environment):
+            raise Failure(2, mode, "hostile LEAN_PATH/LEAN_SYSROOT leaked into child environment")
+        if mode.startswith("inductive-replay") or mode in ("audit", "downstream-audit"):
+            for mod, groups in sorted(self.artifacts.items()):
+                _validate_olean_parts(mod, groups[0], mode, groups[1])
         cache_key = self._inspect_cache_key(mode, fields)
         if cache_key is not None and self.cache_dir is not None:
             cache_file = self.cache_dir / "inspect" / f"{mode}-{cache_key}.json"
@@ -947,7 +1324,8 @@ class Checker:
         request_path.write_text(json.dumps(request, sort_keys=True))
         self.last_status = None
         olean_mode = mode in OLEAN_AUDIT_MODES
-        compiled_inspector = self._get_compiled_olean_auditor() if olean_mode else self._get_compiled_inspector()
+        program = self.replay_inspector if mode.startswith("inductive-replay") else self.inspector
+        compiled_inspector = self._get_compiled_olean_auditor() if olean_mode else self._get_compiled_inspector(program)
         try:
             if compiled_inspector is not None:
                 self.process(mode, [str(request_path), str(result_path)], executable=compiled_inspector,
@@ -956,7 +1334,7 @@ class Checker:
                 self.process(mode, ["-j1", "--run", str(self.olean_auditor), str(request_path), str(result_path)],
                              timeout=OLEAN_CHILD_TIMEOUT_SECS)
             else:
-                self.process(mode, ["-j1", "-M2048", "--run", str(self.inspector), str(request_path), str(result_path)])
+                self.process(mode, ["-j1", "-M2048", "--run", str(program), str(request_path), str(result_path)])
         except Failure as failure:
             self.budget()
             if self.last_status and self.last_status["returncode"] == 1 and not self.last_status["timeout"] and result_path.is_file():
@@ -1050,6 +1428,8 @@ class Checker:
                     and result["replay"] is True
                     and result["modules"] == sorted(fields["modules"])
                     and all(type(result[k]) is int and result[k] >= 0 for k in OLEAN_COUNT_KEYS)
+                    and result["oleanFilesValidated"] >= len(fields["modules"])
+                    and (fields.get("checkOpaqueTheoremReadiness", False) or result["opaqueTheoremReadinessFlags"] == 0)
                     and result["auditedDeclarations"] >= result["replayedDeclarations"]
                     and result["constructiveModulesChecked"] == len(fields.get("constructiveModules", []))
                     and result["specStrengthChecksPassed"] == len(fields.get("specStrengthChecks", []))
@@ -1061,6 +1441,9 @@ class Checker:
                     and len(result["axioms"]) == len(set(result["axioms"]))
                     and (result["localTestAxioms"] == 0 or bool(fields.get("localAxiomModules"))),
                     mode, "invalid compiled-environment audit observation")
+        elif mode.startswith("inductive-replay"):
+            require(set(result) == {"inductiveConstants", "replayedConstants"}
+                    and all(type(v) is int and v >= 0 for v in result.values()), mode, "invalid inductive-replay observation")
         else:
             raise Failure(2, mode, "unknown inspector result mode")
 
@@ -1088,7 +1471,8 @@ class Checker:
         toolchain roots cannot be requested here."""
         allowed = {"roots", "modules", "artifacts", "graph", "localAxiomModules", "claimModules",
                    "statementForbidden", "statementUnfold", "sources", "scope",
-                   "allowClassicalChoice", "constructiveModules", "specStrengthChecks"}
+                   "allowClassicalChoice", "constructiveModules", "specStrengthChecks",
+                   "approvedBuildRoots", "checkOpaqueTheoremReadiness"}
         phase = "olean-audit"
         require(isinstance(request, dict) and set(request) <= allowed
                 and {"roots", "modules", "artifacts"} <= set(request), phase, "malformed --audit-olean request")
@@ -1099,6 +1483,15 @@ class Checker:
                     f"malformed --audit-olean field {key}")
         allow_classical = request.get("allowClassicalChoice", True)
         require(type(allow_classical) is bool, phase, "malformed --audit-olean field allowClassicalChoice")
+        check_opaque_thm = request.get("checkOpaqueTheoremReadiness", False)
+        require(type(check_opaque_thm) is bool, phase, "malformed --audit-olean field checkOpaqueTheoremReadiness")
+        raw_build_roots = request.get("approvedBuildRoots", [])
+        require(isinstance(raw_build_roots, list) and all(isinstance(r, str) and os.path.isabs(r) for r in raw_build_roots),
+                phase, "malformed --audit-olean field approvedBuildRoots")
+        approved_roots = [Path(r) for r in raw_build_roots]
+        for r in approved_roots:
+            if not _canonical_dir(r):
+                raise Failure(1, phase, f"[moduleProvenanceSpoofed] non-canonical approvedBuildRoots entry: {r}")
         constructive_mods = request.get("constructiveModules", [])
         require(len(constructive_mods) == len(set(constructive_mods)), phase,
                 "malformed --audit-olean field constructiveModules")
@@ -1204,23 +1597,45 @@ class Checker:
         saved_expected = dict(self.expected_artifacts)
         saved_graph = dict(self.graph)
         caller_hashes: dict[str, str] = {}
+        checked_roots: set[str] = set()
         try:
             for entry in artifacts:
                 require(isinstance(entry, list) and len(entry) == 2 and isinstance(entry[0], str) and bool(entry[0])
                         and entry[0] not in self.artifacts and isinstance(entry[1], list) and len(entry[1]) == 2
                         and all(isinstance(g, list) and all(isinstance(p, str) and os.path.isabs(p) for p in g)
                                 for g in entry[1]), phase, "malformed --audit-olean artifact entry")
+                mod, (olean_parts, ir_parts) = entry[0], entry[1]
                 for group in entry[1]:
                     for path in group:
                         regular(Path(path), phase)
                         if not _canonical_regular(Path(path)):
                             raise Failure(1, phase, f"[moduleProvenanceSpoofed] non-canonical artifact path: {path}")
+                        if approved_roots and not any(_path_within_root(r, Path(path)) for r in approved_roots):
+                            raise Failure(1, phase, f"[moduleProvenanceSpoofed] artifact path escapes approvedBuildRoots: {path}")
                         h = digest(Path(path))
                         self.expected_artifacts[path] = h
                         caller_hashes[path] = h
-                self.artifacts[entry[0]] = [list(entry[1][0]), list(entry[1][1])]
+                if olean_parts:
+                    rel_suffix = "/" + mod.replace(".", "/") + ".olean"
+                    if olean_parts[0].endswith(rel_suffix):
+                        art_root = Path(olean_parts[0][:-len(rel_suffix)] or "/")
+                        if not _canonical_dir(art_root):
+                            raise Failure(1, phase, f"[moduleProvenanceSpoofed] non-canonical artifact root: {art_root}")
+                        for p in olean_parts + ir_parts:
+                            if not _path_within_root(art_root, Path(p)):
+                                raise Failure(1, phase, f"[moduleProvenanceSpoofed] artifact parts are not canonical companions of root {art_root}: {p}")
+                        if str(art_root) not in checked_roots:
+                            _check_no_toolchain_shadow(art_root, phase)
+                            checked_roots.add(str(art_root))
+                    if len(olean_parts) in (1, 3) and len(ir_parts) in (0, 2):
+                        _validate_olean_parts(mod, olean_parts, phase, ir_parts)
+                self.artifacts[mod] = [list(olean_parts), list(ir_parts)]
             if merged_graph is not None:
                 self.graph = merged_graph
+            effective_build_roots = (
+                list(dict.fromkeys([*(str(r) for r in approved_roots), *(str(d) for d in (self.stage / "lib", self.stage / "downstream-lib") if d.is_dir())]))
+                if approved_roots else []
+            )
             verdict = self.olean_audit(
                 "olean-audit", scope=scope, roots=[*request["roots"], *compiled_own],
                 modules=[*request["modules"], *compiled_own],
@@ -1232,7 +1647,9 @@ class Checker:
                 claimModules=request.get("claimModules", []),
                 statementForbidden=request.get("statementForbidden", []),
                 statementUnfold=request.get("statementUnfold", []),
-                sources=[tuple(s) for s in sources])
+                sources=[tuple(s) for s in sources],
+                approvedBuildRoots=effective_build_roots,
+                checkOpaqueTheoremReadiness=check_opaque_thm)
             for path, expected in (*caller_hashes.items(), *source_hashes.items()):
                 regular(Path(path), "freshness")
                 if digest(Path(path)) != expected:
@@ -1261,6 +1678,10 @@ class Checker:
         # process can mutate them in place; freshness() still re-hashes them.
         make_read_only(self.inspector)
         self.inspector_hash = digest(self.inspector)
+        self.replay_inspector = self.stage / "InductiveReplayAudit.lean"
+        self.replay_inspector.write_text(INDUCTIVE_REPLAY_SOURCE)
+        make_read_only(self.replay_inspector)
+        self.replay_hash = digest(self.replay_inspector)
         # The compiled-environment auditor is required unconditionally: there is no code path
         # that skips it when the source is absent (`regular` above already failed closed).
         self.olean_auditor = self.stage / "OleanEnvAuditor.lean"
@@ -1317,8 +1738,8 @@ class Checker:
         self.expected_lean_sha = expected_lean_sha
         self.version = actual_version
         self.prefix = Path(self.process("prefix", ["--print-prefix"]).strip()).resolve()
-        if self.prefix != self.lean.parent.parent:
-            raise Failure(2, "toolchain", "compiler prefix differs from selected executable")
+        if self.prefix != self.lean.parent.parent or not _canonical_dir(self.prefix / "lib/lean"):
+            raise Failure(2, "toolchain", "compiler prefix/lib differs from selected executable")
         self.foundation = list(self.lock["modules"])
         if set(self.foundation) != set(self.lock["graph"]):
             raise Failure(2, "lock", "foundation module/DAG keys differ")
@@ -1345,11 +1766,15 @@ class Checker:
                         raise Failure(2, "foundation", f"unexpected companion part: {relative}")
                     continue
                 regular(installed, "foundation")
+                if not _canonical_regular(installed) or not _path_within_root(self.prefix / "lib/lean", installed):
+                    raise Failure(1, "foundation", f"[moduleProvenanceSpoofed] sysroot artifact escapes lib/lean: {installed}")
                 if digest(installed) != expected:
                     raise Failure(2, "foundation", f"artifact digest mismatch: {relative}")
                 copied = self.stage / "foundation" / relative
                 copied.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(installed, copied)
+                if not _path_within_root(self.stage / "foundation", copied):
+                    raise Failure(2, "foundation", f"staged foundation artifact escapes stage: {copied}")
                 if digest(copied) != expected:
                     raise Failure(2, "foundation", f"artifact changed while copying: {relative}")
                 available[part] = str(copied)
@@ -1358,6 +1783,7 @@ class Checker:
                                       [available[p] for p in PARTS[3:] if p in available]]
             if not self.artifacts[module][0]:
                 raise Failure(2, "foundation", f"missing olean for {module}")
+            _validate_olean_parts(module, self.artifacts[module][0], "foundation", self.artifacts[module][1])
         self.graph = dict(self.lock["graph"])
         if self.inspect("foundation").get("graph") != self.graph:
             raise Failure(1, "foundation", "locked compiled foundation DAG differs")
@@ -1378,7 +1804,7 @@ class Checker:
             raise Failure(2, "freshness", "staged Trusted root inventory/bytes changed during check")
         if any(digest(self.checkout / p) != h for p, h in self.tool_hashes.items()):
             raise Failure(2, "freshness", "checker/policy inputs changed during check")
-        if digest(self.inspector) != self.inspector_hash:
+        if digest(self.inspector) != self.inspector_hash or digest(self.replay_inspector) != self.replay_hash:
             raise Failure(2, "freshness", "staged inspector changed")
         if digest(self.olean_auditor) != self.olean_auditor_hash:
             raise Failure(2, "freshness", "staged OleanEnvAuditor changed")
@@ -1493,8 +1919,11 @@ class Checker:
                     self.expected_artifacts[str(artifact)] = digest(artifact)
             if "olean" not in available:
                 raise Failure(2, "compile", f"compiler omitted output for {module}")
+            if not _path_within_root(self.stage / "downstream-lib", output):
+                raise Failure(2, "compile", f"compiled output escapes downstream-lib: {output}")
             self.artifacts[module] = [[available[p] for p in PARTS[:3] if p in available],
                                       [available[p] for p in PARTS[3:] if p in available]]
+            _validate_olean_parts(module, self.artifacts[module][0], "compile", self.artifacts[module][1])
             self.graph[module] = edge_list
             self._store_cached_module(cache_key, available)
         if not self.fast:
@@ -1571,7 +2000,11 @@ class Checker:
             statementForbidden=[m for m, _, _, r in targets if r == "theory"],
             statementUnfold=[m for m, _, _, r in targets if r in ("claim", "examples", "test")],
             sources=[*((n, str(self.source_copy / p)) for n, p in self.modules.items()),
-                     *((m, str(copies[m])) for m in downstream_modules)])
+                     *((m, str(copies[m])) for m in downstream_modules)],
+            approvedBuildRoots=[str(d) for d in (self.stage / "lib", self.stage / "downstream-lib") if d.is_dir()])
+        result["inductiveReplay"] = self.inspect(
+            "inductive-replay-downstream", targets=downstream_modules,
+            roots=self.foundation + list(self.modules) + downstream_modules)
         result["waiverVacuityAudit"] = waiver_audit
         if has_spec_lib:
             self.spec_lib_owned = True
@@ -1587,7 +2020,7 @@ class Checker:
             raise Failure(2, "downstream-input", f"{SPEC_LIB_MODULE} must be a DOWNSTREAM_TARGETS entry importing only Trusted")
         return self.compile_and_audit_downstream(target)
 
-    def run(self, *, check_downstream: bool = False) -> dict:
+    def run(self, *, check_downstream: bool = False, targets=None) -> dict:
         base_hashes = (
             verify_base_snapshot(self.checkout, self.base_snapshot, self.expected_tcb_drift)
             if self.base_snapshot is not None
@@ -1658,8 +2091,11 @@ class Checker:
                     self.expected_artifacts[str(path)] = digest(path)
             if "olean" not in available:
                 raise Failure(2, "compile", f"compiler omitted output for {module}")
+            if not _path_within_root(self.stage / "lib", output):
+                raise Failure(2, "compile", f"compiled output escapes lib: {output}")
             self.artifacts[module] = [[available[p] for p in PARTS[:3] if p in available],
                                       [available[p] for p in PARTS[3:] if p in available]]
+            _validate_olean_parts(module, self.artifacts[module][0], "compile", self.artifacts[module][1])
             self._store_cached_module(cache_key, available)
         if not self.fast:
             self.freshness()
@@ -1668,9 +2104,13 @@ class Checker:
             raise Failure(2, "audit", "incomplete final audit evidence")
         report["oleanAudit"] = self.olean_audit(
             "olean-audit", scope="trusted", roots=list(self.modules), modules=list(self.modules),
-            sources=[(n, str(self.source_copy / p)) for n, p in self.modules.items()])
+            sources=[(n, str(self.source_copy / p)) for n, p in self.modules.items()],
+            approvedBuildRoots=[str(self.stage / "lib")] if (self.stage / "lib").is_dir() else [])
+        report["inductiveReplay"] = self.inspect(
+            "inductive-replay-trusted", targets=list(self.modules),
+            roots=self.foundation + list(self.modules))
         if check_downstream:
-            downstream = self.compile_and_audit_downstream()
+            downstream = self.compile_and_audit_downstream(targets)
             report["downstream"] = downstream
         self.freshness()
         report.update(sourceSha256=fingerprint(self.initial),
@@ -8563,6 +9003,10 @@ def _main() -> int:
     parser.add_argument("--audit-olean", type=Path, metavar="REQUEST",
                         help="audit the compiled modules named by a JSON request with OleanEnvAuditor "
                              "(trust-gating policy) and print its verdict")
+    parser.add_argument("--exact-modules", metavar="M1,M2,...",
+                        help="audit only these DOWNSTREAM_TARGETS modules and their transitive downstream imports")
+    parser.add_argument("--orphan-only", action="store_true", help="only check shard partition completeness (no Lean)")
+    parser.add_argument("--shard-manifest", type=Path, help="JSON shard manifest for --orphan-only")
     args = parser.parse_args()
     checkout = Path(__file__).resolve().parent.parent.parent
     if args.lean is not None and not args.lean.is_absolute():
@@ -8574,6 +9018,25 @@ def _main() -> int:
     base_snapshot = args.base_snapshot
     if base_snapshot is None and os.environ.get("ANNEAL_TRUSTED_BASE_SNAPSHOT"):
         base_snapshot = Path(os.environ["ANNEAL_TRUSTED_BASE_SNAPSHOT"])
+    if args.orphan_only or args.exact_modules is not None:
+        try:
+            if args.orphan_only and (args.exact_modules is not None or args.audit_vacuity or args.audit_olean is not None):
+                raise Failure(1, "orphan-check", "--orphan-only cannot combine with --exact-modules, --audit-vacuity, or --audit-olean")
+            if args.orphan_only:
+                verify_root_manifest(checkout)
+                if base_snapshot is not None:
+                    verify_base_snapshot(checkout, base_snapshot, tuple(args.expected_tcb_drift))
+                print(f"PASS: shard partition complete; {json.dumps(orphan_check(checkout, args.shard_manifest))}")
+                return 0
+            if args.audit_vacuity or args.audit_olean is not None:
+                raise Failure(1, "exact-modules", "--exact-modules cannot combine with --audit-vacuity or --audit-olean")
+            exact_targets = resolve_exact_modules(args.exact_modules)
+        except Failure as error:
+            print(f"Trusted check failed ({error.phase}): {error}", file=sys.stderr)
+            return error.code
+        except OSError as error:
+            print(f"Trusted check failed (orphan-check): {error}", file=sys.stderr)
+            return 2
     if args.audit_vacuity:
         try:
             verify_root_manifest(checkout)
@@ -8638,7 +9101,7 @@ def _main() -> int:
         print(f"Trusted check could not create its private temporary directory: {error}", file=sys.stderr)
         return 2
     try:
-        report = checker.run(check_downstream=True)
+        report = checker.run(check_downstream=True, targets=exact_targets if args.exact_modules is not None else None)
     except (Failure, OSError, ValueError, KeyError, TypeError) as error:
         code = error.code if isinstance(error, Failure) else 2
         phase = error.phase if isinstance(error, Failure) else checker.phase
@@ -8656,6 +9119,8 @@ def _main() -> int:
           f"{downstream.get('replayedDeclarations', 0)} total replayed declarations; "
           f"{downstream.get('claimTheoremsChecked', 0)} claim theorem statements origin-checked; "
           f"axioms={report['axioms']}\n"
+          f"{report['inductiveReplay']['inductiveConstants'] + downstream.get('inductiveReplay', {}).get('inductiveConstants', 0)} "
+          f"inductive/constructor/recursor constants replay-swept (lean4#16717)\n"
           f"OleanEnvAuditor: {report['oleanAudit']['auditedDeclarations']} Trusted / "
           f"{downstream.get('oleanAudit', {}).get('auditedDeclarations', 0)} downstream declarations audited from "
           f"compiled artifacts; {downstream.get('oleanAudit', {}).get('intrinsicTagsChecked', 0)} compiler-intrinsic tags, "
