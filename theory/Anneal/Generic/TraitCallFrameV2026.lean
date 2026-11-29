@@ -70,6 +70,13 @@ updates:
    For all-read-only signatures these combine into the callee-agnostic frame
    rule `mergeTraitCallMem_readOnly_descList_memFrameExt_keepAll`: every
    accepted callee post-state yields a `MemFrameExtV2026 keepAll` extension.
+   For any valid descriptor list `mergeTraitCallMem_preserves_descListValidInMem`
+   preserves post-call validity across arbitrary accepted callees, and for
+   mutable-head signatures `(.mutParamRef szH alH ptrH) :: dsRo`,
+   `mergeTraitCallMem_mut_head_descList_memFrameExt_keepExcept` yields
+   `MemFrameExtV2026 (keepExcept ptrH.allocId) mem1 mem2`, post-call signature
+   validity, and byte-level confinement of writes on `ptrH.allocId` to
+   `[ptrH.offsetBytes, ptrH.offsetBytes + szH)`.
 -/
 
 namespace Anneal.Generic
@@ -4227,5 +4234,272 @@ theorem mergeTraitCallMem_readOnly_descList_memFrameExt_keepAll
         subst hId hAl hMut hLive hBytes
         rfl
   rw [hF2, hEq]
+
+/-- Metadata-preserving lookup transfer preserves `SizedRefValidInMem` even when
+an allocation's byte contents change. -/
+private theorem sizedRefValidInMem_of_meta_preserved {m1 m2 : V2026ByteMem}
+    {reqMut : Bool} {size alignBytes : Nat} {v : Value}
+    (hMeta :
+      ∀ aid a,
+        findV2026Alloc aid m1.allocs = some a →
+        ∃ a2,
+          findV2026Alloc aid m2.allocs = some a2 ∧
+          a2.alignBytes = a.alignBytes ∧
+          a2.mutability = a.mutability ∧
+          a2.live = a.live ∧
+          a2.bytes.length = a.bytes.length)
+    (hValid : SizedRefValidInMem m1 reqMut size alignBytes v = true) :
+    SizedRefValidInMem m2 reqMut size alignBytes v = true := by
+  cases v with
+  | ptr p ptrSz =>
+    dsimp only [SizedRefValidInMem] at hValid
+    dsimp only [SizedRefValidInMem]
+    cases hLay :
+        (!Nat.blt size isizeMaxBytesV2026 ||
+          !Nat.ble 1 alignBytes || !Nat.ble alignBytes maxAlignBytesV2026) with
+    | true => rw [hLay] at hValid; nomatch hValid
+    | false =>
+      rw [hLay] at hValid
+      cases hW : (!Nat.beq ptrSz 8) with
+      | true => rw [hW] at hValid; nomatch hValid
+      | false =>
+        rw [hW] at hValid
+        cases hZero : Nat.beq p.allocId 0 with
+        | true => rw [hZero] at hValid; exact hValid
+        | false =>
+          rw [hZero] at hValid
+          cases hFind : findV2026Alloc p.allocId m1.allocs with
+          | none => rw [hFind] at hValid; nomatch hValid
+          | some a =>
+            rw [hFind] at hValid
+            have ⟨a2, hF2, hAl, hMut, hLive, hLen⟩ := hMeta p.allocId a hFind
+            rw [hF2]
+            dsimp only [v2026InBounds, v2026Aligned] at hValid ⊢
+            rw [hLive, hMut, hLen, hAl]
+            exact hValid
+  | unit | scalar _ | aggregate _ _ | uninit =>
+    dsimp only [SizedRefValidInMem] at hValid
+    cases hLay :
+        (!Nat.blt size isizeMaxBytesV2026 ||
+          !Nat.ble 1 alignBytes || !Nat.ble alignBytes maxAlignBytesV2026) with
+    | true => rw [hLay] at hValid; nomatch hValid
+    | false => rw [hLay] at hValid; nomatch hValid
+
+private theorem sliceFromRawPartsCheckV2026_isSome_of_meta_preserved
+    {m1 m2 : V2026ByteMem} {isMut : Bool} {eSz eAl : Nat}
+    {ptr : ProvenancePtr} {len : Nat}
+    (hMeta :
+      ∀ aid a,
+        findV2026Alloc aid m1.allocs = some a →
+        ∃ a2,
+          findV2026Alloc aid m2.allocs = some a2 ∧
+          a2.alignBytes = a.alignBytes ∧
+          a2.mutability = a.mutability ∧
+          a2.live = a.live ∧
+          a2.bytes.length = a.bytes.length)
+    (hValid : (sliceFromRawPartsCheckV2026 m1 isMut eSz eAl ptr len).isSome = true) :
+    (sliceFromRawPartsCheckV2026 m2 isMut eSz eAl ptr len).isSome = true := by
+  dsimp only [sliceFromRawPartsCheckV2026, sliceRefCheckV2026] at hValid ⊢
+  cases hLay :
+      (!Nat.blt (len * eSz) isizeMaxBytesV2026 ||
+        !Nat.ble 1 eAl || !Nat.ble eAl maxAlignBytesV2026) with
+  | true => rw [hLay] at hValid; nomatch hValid
+  | false =>
+    rw [hLay] at hValid
+    cases hZero : Nat.beq ptr.allocId 0 with
+    | true => rw [hZero] at hValid; exact hValid
+    | false =>
+      rw [hZero] at hValid
+      cases hFind : findV2026Alloc ptr.allocId m1.allocs with
+      | none => rw [hFind] at hValid; nomatch hValid
+      | some a =>
+        rw [hFind] at hValid
+        have ⟨a2, hF2, hAl, hMut, hLive, hLen⟩ := hMeta ptr.allocId a hFind
+        rw [hF2]
+        have hCond :
+            (a2.live && (!isMut || mutabilityBeq a2.mutability .mut) &&
+              v2026InBounds a2 ptr.offsetBytes (len * eSz) &&
+              v2026Aligned a2 ptr.offsetBytes eAl) =
+            (a.live && (!isMut || mutabilityBeq a.mutability .mut) &&
+              v2026InBounds a ptr.offsetBytes (len * eSz) &&
+              v2026Aligned a ptr.offsetBytes eAl) := by
+          dsimp only [v2026InBounds, v2026Aligned]
+          rw [hLive, hMut, hLen, hAl]
+        dsimp only at hValid ⊢
+        cases hC :
+            (a.live && (!isMut || mutabilityBeq a.mutability .mut) &&
+              v2026InBounds a ptr.offsetBytes (len * eSz) &&
+              v2026Aligned a ptr.offsetBytes eAl) with
+        | false => rw [hC] at hValid; nomatch hValid
+        | true =>
+          rw [hCond, hC]
+          rfl
+
+/-- Any successful `mergeTraitCallMem` from a canonical memory preserves
+`descListValidInMem` for EVERY argument in `ds` (both mutable and read-only),
+for ANY callee post-state `cm'`, because merge preserves `(alignBytes,
+mutability, live, bytes.length)` on all pre-existing caller allocations. -/
+theorem mergeTraitCallMem_preserves_descListValidInMem
+    {mem1 mem2 : V2026ByteMem} {ds : List OpenCallArgDesc}
+    {cm' cmRemapped : V2026CallerMem} {retVal retVal' : Value}
+    (hCan1 : CanonicalMemV2026 mem1)
+    (hValid : descListValidInMem mem1 ds = true)
+    (hMerge :
+      mergeTraitCallMem mem1 (descListSpans ds)
+          (projectTraitCallMem mem1 (descListSpans ds)) cm' retVal =
+        some (mem2, cmRemapped, retVal')) :
+    descListValidInMem mem2 ds = true := by
+  have hConf := mergeTraitCallMem_writes_confined_descList hCan1 hValid hMerge
+  have hMeta :
+      ∀ aid a,
+        findV2026Alloc aid mem1.allocs = some a →
+        ∃ a2,
+          findV2026Alloc aid mem2.allocs = some a2 ∧
+          a2.alignBytes = a.alignBytes ∧
+          a2.mutability = a.mutability ∧
+          a2.live = a.live ∧
+          a2.bytes.length = a.bytes.length := by
+    intro aid a hF
+    have ⟨a2, hF2, _, hAl, hMut, hLive, hLen, _⟩ := hConf aid a hF
+    exact ⟨a2, hF2, hAl, hMut, hLive, hLen⟩
+  have hWalk :
+      ∀ xs : List OpenCallArgDesc,
+        descListValidInMem mem1 xs = true → descListValidInMem mem2 xs = true := by
+    intro xs
+    induction xs with
+    | nil => intro _; rfl
+    | cons d rest ih =>
+      intro hV
+      change (d.validInMem mem1 && descListValidInMem mem1 rest) = true at hV
+      have hHead := bool_and_left hV
+      have hTail := bool_and_right hV
+      have hHead2 : d.validInMem mem2 = true := by
+        cases d with
+        | sharedParamRef _ _ _ _ =>
+          dsimp only [OpenCallArgDesc.validInMem] at hHead ⊢
+          exact sizedRefValidInMem_of_meta_preserved hMeta hHead
+        | mutParamRef _ _ _ =>
+          dsimp only [OpenCallArgDesc.validInMem] at hHead ⊢
+          exact sizedRefValidInMem_of_meta_preserved hMeta hHead
+        | closedSliceRef _ _ _ _ _ =>
+          dsimp only [OpenCallArgDesc.validInMem] at hHead ⊢
+          exact sliceFromRawPartsCheckV2026_isSome_of_meta_preserved hMeta hHead
+        | closedScalar _ _ => exact hHead
+      change (d.validInMem mem2 && descListValidInMem mem2 rest) = true
+      rw [hHead2, ih hTail]
+      rfl
+  exact hWalk ds hValid
+
+/-- Theorem 6h (Callee-Agnostic Mutable-Head Frame Rule): For ANY canonical
+memory `mem1`, ANY valid mutable-head signature `(.mutParamRef szH alH ptrH) :: dsRo`
+with a read-only tail `dsRo`, and ANY callee post-state `cm'` (including callees
+that mutate arbitrary subsets of the `&mut H` window and/or allocate colliding
+fresh buffers), a successful `mergeTraitCallMem` yields:
+1. `MemFrameExtV2026 (keepExcept ptrH.allocId) mem1 mem2` (every caller
+   allocation other than `ptrH.allocId` is returned byte-for-byte identical),
+2. `descListValidInMem mem2 ((.mutParamRef szH alH ptrH) :: dsRo) = true`, and
+3. Byte-level confinement on `ptrH.allocId`: if `findV2026Alloc ptrH.allocId mem1.allocs = some aH`,
+   then `ptrH.allocId` survives as `aH2` with identical metadata and every byte
+   outside `[ptrH.offsetBytes, ptrH.offsetBytes + szH)` preserved verbatim. -/
+theorem mergeTraitCallMem_mut_head_descList_memFrameExt_keepExcept
+    {mem1 mem2 : V2026ByteMem} {szH alH : Nat} {ptrH : ProvenancePtr}
+    {dsRo : List OpenCallArgDesc} {cm' cmRemapped : V2026CallerMem}
+    {retVal retVal' : Value}
+    (hCan1 : CanonicalMemV2026 mem1)
+    (hValid : descListValidInMem mem1 (.mutParamRef szH alH ptrH :: dsRo) = true)
+    (hRo : descListAllReadOnly dsRo = true)
+    (hMerge :
+      mergeTraitCallMem mem1 (descListSpans (.mutParamRef szH alH ptrH :: dsRo))
+          (projectTraitCallMem mem1
+            (descListSpans (.mutParamRef szH alH ptrH :: dsRo))) cm' retVal =
+        some (mem2, cmRemapped, retVal')) :
+    MemFrameExtV2026 (keepExcept ptrH.allocId) mem1 mem2 ∧
+      descListValidInMem mem2 (.mutParamRef szH alH ptrH :: dsRo) = true ∧
+      ∀ aH,
+        findV2026Alloc ptrH.allocId mem1.allocs = some aH →
+        ∃ aH2,
+          findV2026Alloc ptrH.allocId mem2.allocs = some aH2 ∧
+          aH2.alignBytes = aH.alignBytes ∧
+          aH2.mutability = aH.mutability ∧
+          aH2.live = aH.live ∧
+          aH2.bytes.length = aH.bytes.length ∧
+          ∀ i : Nat,
+            (i < ptrH.offsetBytes ∨ ptrH.offsetBytes + szH ≤ i) →
+            (aH2.bytes.drop i).head? = (aH.bytes.drop i).head? := by
+  have ⟨hCan2, hExtU⟩ := mergeTraitCallMem_memFrameExt_unprojected hCan1 hMerge
+  have hConf := mergeTraitCallMem_writes_confined_descList hCan1 hValid hMerge
+  have hValid2 := mergeTraitCallMem_preserves_descListValidInMem hCan1 hValid hMerge
+  have hWrHeadSplit :
+      ∀ aid i : Nat,
+        byteInWritableTraitSpan
+            (descListSpans (.mutParamRef szH alH ptrH :: dsRo)) aid i =
+          (if Nat.beq ptrH.allocId 0 then false
+           else
+             Nat.beq ptrH.allocId aid &&
+               Nat.ble ptrH.offsetBytes i &&
+               Nat.blt i (ptrH.offsetBytes + szH)) := by
+    intro aid i
+    have hTailF : byteInWritableTraitSpan (descListSpans dsRo) aid i = false :=
+      byteInWritableTraitSpan_false_of_allReadOnly hRo aid i
+    change
+      (((if Nat.beq ptrH.allocId 0 then ([] : List OpenTraitCallSpan)
+         else [{ isMut := true, isWritable := true, isOwnedHeap := false
+               , allocId := ptrH.allocId, offset := ptrH.offsetBytes, size := szH }]) ++
+        descListSpans dsRo).any
+        (fun sp =>
+          sp.isWritable && Nat.beq sp.allocId aid &&
+            Nat.ble sp.offset i && Nat.blt i (sp.offset + sp.size))) = _
+    cases hZ : Nat.beq ptrH.allocId 0 with
+    | true => exact hTailF
+    | false =>
+      change
+        ((true && Nat.beq ptrH.allocId aid &&
+            Nat.ble ptrH.offsetBytes i && Nat.blt i (ptrH.offsetBytes + szH)) ||
+          byteInWritableTraitSpan (descListSpans dsRo) aid i) = _
+      rw [hTailF, Bool.or_false, Bool.true_and]
+      rfl
+  refine ⟨⟨hCan1, hCan2, hExtU.nextLe, fun aid a hKeep hFind => ?_⟩, hValid2, ?_⟩
+  · have ⟨a2, hF2, hId, hAl, hMut, hLive, _, hB⟩ := hConf aid a hFind
+    have hNe : ptrH.allocId ≠ aid := by
+      dsimp only [keepExcept] at hKeep
+      intro hEq
+      rw [hEq, nat_beq_refl] at hKeep
+      nomatch hKeep
+    have hBytes : a2.bytes = a.bytes :=
+      list_eq_of_drop_head? _ _ (fun i => by
+        apply hB i (.inr ?_)
+        rw [hWrHeadSplit aid i]
+        cases Nat.beq ptrH.allocId 0 with
+        | true => rfl
+        | false => rw [nat_beq_false_of_ne_v2026 hNe]; rfl)
+    have hEq : a2 = a := by
+      cases a2 with
+      | mk id2 al2 mu2 bs2 lv2 =>
+        cases a with
+        | mk id1 al1 mu1 bs1 lv1 =>
+          dsimp only at hId hAl hMut hLive hBytes
+          subst hId hAl hMut hLive hBytes
+          rfl
+    rw [hF2, hEq]
+  · intro aH hFindH
+    have ⟨aH2, hF2, _, hAl, hMut, hLive, hLen, hB⟩ := hConf ptrH.allocId aH hFindH
+    refine ⟨aH2, hF2, hAl, hMut, hLive, hLen, fun i hOut => ?_⟩
+    apply hB i (.inr ?_)
+    rw [hWrHeadSplit ptrH.allocId i]
+    cases Nat.beq ptrH.allocId 0 with
+    | true => rfl
+    | false =>
+      cases hOut with
+      | inl hLt =>
+        rw [(nat_ble_false_iff ptrH.offsetBytes i).mpr hLt, Bool.and_false, Bool.false_and]
+        rfl
+      | inr hGe =>
+        have hBltF : Nat.blt i (ptrH.offsetBytes + szH) = false := by
+          cases hC : Nat.blt i (ptrH.offsetBytes + szH) with
+          | false => rfl
+          | true =>
+            exact False.elim (Nat.not_lt_of_ge hGe ((nat_blt_iff _ _).mp hC))
+        rw [hBltF, Bool.and_false]
+        rfl
 
 end Anneal.Generic

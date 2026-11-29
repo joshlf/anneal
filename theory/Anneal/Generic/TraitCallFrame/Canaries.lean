@@ -56,6 +56,11 @@ Positive and negative kernel-checked canaries (complete proofs, trust base
      callee post-state accepted by `mergeTraitCallMem`, caller memory is a
      `MemFrameExtV2026 keepAll` extension with an unchanged caller snapshot
      (`canary_callee_agnostic_readonly_trait_call`).
+   - Callee-agnostic mutable-head trait call: for `[&mut H, &[u8]]` and ANY
+     callee post-state accepted by `mergeTraitCallMem`, caller memory is a
+     `MemFrameExtV2026 (keepExcept 12)` extension, both arguments remain valid,
+     and allocation `12` preserves every byte outside `[8, 24)`
+     (`canary_callee_agnostic_mut_head_trait_call`).
    - Fresh callee allocation remapping: a callee allocation whose id collides
      with the caller namespace is relocated to `m₀.nextAllocId`, the returned
      pointer is rewritten, and the merge is a `MemFrameExtV2026 keepAll`
@@ -713,6 +718,45 @@ theorem canary_callee_agnostic_readonly_trait_call :
   exact ⟨hExt,
          (hExt.extractCallerMemoryV2026_eq hKeptDemo).trans hEq₀,
          descListValidInMem_mono_memFrameExt hExt (fun _ _ => rfl) hValid⟩
+
+/-- Positive Canary 7: callee-agnostic mutable-head trait call. For `[&mut H, &[u8]]`
+and ANY callee post-state `cm'` accepted by `mergeTraitCallMem` (via Theorem 6h
+`mergeTraitCallMem_mut_head_descList_memFrameExt_keepExcept`), caller memory is
+a `MemFrameExtV2026 (keepExcept 12)` extension, both arguments remain valid, and
+every byte of allocation `12` outside `[8, 24)` is preserved verbatim.
+Non-vacuity: both a window-mutating callee and a window-mutating callee that
+also allocates a colliding fresh buffer (`id = 3 → 14`) are accepted. -/
+theorem canary_callee_agnostic_mut_head_trait_call :
+    let m₀ := entryMemWithCallerV2026 demoCallerMem
+    let dsMut : List OpenCallArgDesc :=
+      [ .mutParamRef 16 8 ptrMutH
+      , .closedSliceRef false 1 1 ptrSliceB 16 ]
+    let spans := descListSpans dsMut
+    let callCm := projectTraitCallMem m₀ spans
+    let cmMut := updateCallerAllocWindow callCm 12 8 (sampleInitBytes 16 0x7E)
+    (∀ (cm' cm₂ : V2026CallerMem) (retVal ret₂ : Value) (m₂ : V2026ByteMem),
+      mergeTraitCallMem m₀ spans callCm cm' retVal = some (m₂, cm₂, ret₂) →
+      MemFrameExtV2026 (keepExcept 12) m₀ m₂ ∧
+        descListValidInMem m₂ dsMut = true ∧
+        ∃ aH2,
+          findV2026Alloc 12 m₂.allocs = some aH2 ∧
+          aH2.bytes.length = 24 ∧
+          ∀ i : Nat, (i < 8 ∨ 24 ≤ i) →
+            (aH2.bytes.drop i).head? = (callerHasherAlloc.bytes.drop i).head?) ∧
+      (∃ m₂ cm₂, mergeTraitCallMem m₀ spans callCm cmMut .unit =
+        some (m₂, cm₂, .unit)) ∧
+      (∃ m₂ cm₂, mergeTraitCallMem m₀ spans callCm
+          ⟨cmMut.allocs ++ [calleeFreshAlloc]⟩ (.ptr ⟨3, 0⟩ 8) =
+        some (m₂, cm₂, .ptr ⟨14, 0⟩ 8)) := by
+  intro m₀ dsMut spans callCm cmMut
+  have hCan₀ : CanonicalMemV2026 m₀ :=
+    canonicalMemV2026_entryMemWithCallerV2026 demoCallerMem_valid
+  have hValid : descListValidInMem m₀ dsMut = true := rfl
+  refine ⟨fun cm' cm₂ retVal ret₂ m₂ hM => ?_, ⟨_, _, rfl⟩, ⟨_, _, rfl⟩⟩
+  have ⟨hExt, hV2, hH⟩ :=
+    mergeTraitCallMem_mut_head_descList_memFrameExt_keepExcept hCan₀ hValid rfl hM
+  have ⟨aH2, hFH2, _, _, _, hLen, hOut⟩ := hH callerHasherAlloc rfl
+  exact ⟨hExt, hV2, aH2, hFH2, hLen.trans rfl, hOut⟩
 
 /-! ## 5. Negative Non-Vacuity Canaries (All 6 Guard Refutations) -/
 

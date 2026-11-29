@@ -1024,8 +1024,6 @@ theorem generic_write_confinement_check
       mergeTraitCallMem m₀ spans callCm cm' .unit = some (m₂, cm', .unit) ∧
       findV2026Alloc 12 m₂.allocs = some a12 ∧
       a12.bytes.length = 24 ∧
-      (a12.bytes.drop 0).head? = (callerHasherAlloc.bytes.drop 0).head? ∧
-      (a12.bytes.drop 7).head? = (callerHasherAlloc.bytes.drop 7).head? ∧
       (∀ i : Nat, i < 8 →
         (a12.bytes.drop i).head? = (callerHasherAlloc.bytes.drop i).head?) ∧
       findV2026Alloc 10 m₂.allocs = some a10 ∧
@@ -1039,8 +1037,7 @@ theorem generic_write_confinement_check
   have hConf := mergeTraitCallMem_writes_confined_descList hCan₀ hValid hM
   have ⟨a12, hF12, _, _, _, _, hLen12, hB12⟩ := hConf 12 callerHasherAlloc rfl
   have ⟨a10, hF10, _, _, _, _, _, hB10⟩ := hConf 10 callerParamAlloc rfl
-  refine ⟨m₂, a12, a10, hM, hF12, hLen12.trans rfl,
-          hB12 0 (.inr rfl), hB12 7 (.inr rfl), ?_,
+  refine ⟨m₂, a12, a10, hM, hF12, hLen12.trans rfl, ?_,
           hF10, fun i => hB10 i (.inl rfl)⟩
   intro i hi
   apply hB12 i (.inr ?_)
@@ -1076,7 +1073,7 @@ theorem generic_multi_fresh_alloc_prov_remap_and_forged_prov_check :
       , bytes := [.init 0x22 (some (12, 0))], live := true }
     (∃ m₂ cm₂,
       mergeTraitCallMem m₀ spans callCm ⟨callCm.allocs ++ [allocA, allocB]⟩
-          (.ptr ⟨5, 0⟩ 1) = some (m₂, cm₂, .ptr ⟨15, 0⟩ 1) ∧
+          (.ptr ⟨5, 0⟩ 8) = some (m₂, cm₂, .ptr ⟨15, 0⟩ 8) ∧
       findV2026Alloc 14 m₂.allocs = some { allocA with allocId := 14 } ∧
       findV2026Alloc 15 m₂.allocs =
         some { allocB with allocId := 15, bytes := [.init 0x22 (some (14, 7))] } ∧
@@ -1091,12 +1088,42 @@ theorem generic_multi_fresh_alloc_prov_remap_and_forged_prov_check :
   have hMergeAB :
       ∃ m₂ cm₂,
         mergeTraitCallMem m₀ spans callCm ⟨callCm.allocs ++ [allocA, allocB]⟩
-          (.ptr ⟨5, 0⟩ 1) = some (m₂, cm₂, .ptr ⟨15, 0⟩ 1) := ⟨_, _, rfl⟩
+          (.ptr ⟨5, 0⟩ 8) = some (m₂, cm₂, .ptr ⟨15, 0⟩ 8) := ⟨_, _, rfl⟩
   have ⟨m₂, cm₂, hM⟩ := hMergeAB
   have hCan₂ := (mergeTraitCallMem_memFrameExt_unprojected hCan₀ hM).1
   refine ⟨⟨m₂, cm₂, hM, ?_, ?_, hCan₂⟩, rfl, ⟨_, _, rfl⟩⟩
   · cases hM; rfl
   · cases hM; rfl
+
+/-- Callee-agnostic mutable-head frame rule
+(`mergeTraitCallMem_mut_head_descList_memFrameExt_keepExcept`, Theorem 6h) on
+`[&mut H, &[u8]]`: for ANY callee post-state accepted by `mergeTraitCallMem`,
+caller memory is a `MemFrameExtV2026 (keepExcept 12)` extension, both arguments
+stay valid, and allocation `12` preserves every byte outside `[8, 24)`, with
+non-vacuity witnesses for both window-mutating and fresh-allocating callees. -/
+theorem generic_callee_agnostic_mut_head_call_check :
+    let m₀ := entryMemWithCallerV2026 demoCallerMem
+    let dsMut : List OpenCallArgDesc :=
+      [ .mutParamRef 16 8 ptrMutH
+      , .closedSliceRef false 1 1 ptrSliceB 16 ]
+    let spans := descListSpans dsMut
+    let callCm := projectTraitCallMem m₀ spans
+    (∀ (cm' cm₂ : V2026CallerMem) (retVal ret₂ : Value) (m₂ : V2026ByteMem),
+      mergeTraitCallMem m₀ spans callCm cm' retVal = some (m₂, cm₂, ret₂) →
+      MemFrameExtV2026 (keepExcept 12) m₀ m₂ ∧
+        descListValidInMem m₂ dsMut = true ∧
+        ∃ aH2,
+          findV2026Alloc 12 m₂.allocs = some aH2 ∧
+          aH2.bytes.length = 24 ∧
+          ∀ i : Nat, (i < 8 ∨ 24 ≤ i) →
+            (aH2.bytes.drop i).head? = (callerHasherAlloc.bytes.drop i).head?) ∧
+      (∃ m₂ cm₂,
+        mergeTraitCallMem m₀ spans callCm
+          ⟨(updateCallerAllocWindow callCm 12 8 (sampleInitBytes 16 0x7E)).allocs ++
+            [calleeFreshAlloc]⟩ (.ptr ⟨3, 0⟩ 8) =
+          some (m₂, cm₂, .ptr ⟨14, 0⟩ 8)) :=
+  ⟨canary_callee_agnostic_mut_head_trait_call.1,
+   canary_callee_agnostic_mut_head_trait_call.2.2⟩
 
 /-- Callee-agnostic read-only trait-call frame rule
 (`mergeTraitCallMem_readOnly_descList_memFrameExt_keepAll`, Theorem 6g) on the
@@ -1238,6 +1265,7 @@ theorem generic_all_six_negative_guard_refutations :
 #print axioms generic_write_confinement_check
 #print axioms generic_multi_fresh_alloc_prov_remap_and_forged_prov_check
 #print axioms generic_callee_agnostic_readonly_call_check
+#print axioms generic_callee_agnostic_mut_head_call_check
 #print axioms generic_fresh_callee_alloc_remap_check
 #print axioms generic_all_six_negative_guard_refutations
 #print axioms canary_unary_shared_ref_frame_lifecycle
@@ -1247,6 +1275,7 @@ theorem generic_all_six_negative_guard_refutations :
 #print axioms canary_zerocopy_try_from_bytes_overflow_insertion_invariance
 #print axioms canary_fresh_callee_alloc_remapped
 #print axioms canary_callee_agnostic_readonly_trait_call
+#print axioms canary_callee_agnostic_mut_head_trait_call
 
 open Lean Elab Command in
 /-- Fails unless every constant in `names` depends only on `allowed` axioms. -/
@@ -1340,6 +1369,7 @@ def suiteTheorems : Array Lean.Name :=
     ``generic_write_confinement_check,
     ``generic_multi_fresh_alloc_prov_remap_and_forged_prov_check,
     ``generic_callee_agnostic_readonly_call_check,
+    ``generic_callee_agnostic_mut_head_call_check,
     ``generic_fresh_callee_alloc_remap_check,
     ``generic_all_six_negative_guard_refutations]
 
