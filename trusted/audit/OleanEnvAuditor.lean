@@ -27,6 +27,7 @@ import Lean.Meta.WHNF
 import Lean.Meta.ExprDefEq
 import Lean.Meta.SynthInstance
 import Lean.Meta.Instances
+import Lean.Meta.Tactic.Simp.Attr
 import Lean.Meta.CasesInfo
 import Lean.Meta.Match.MatcherInfo
 import Lean.Meta.Constructions.CasesOn
@@ -149,6 +150,9 @@ structure Request where
   modules : Array Name
   graph : Option Json
   axioms : Array (String × String)
+  /-- `axioms` parsed strictly with `parseCanonicalName?` (axiom name, declaring
+  module). -/
+  axiomPolicy : Array (Name × Name)
   allowClassicalChoice : Bool
   constructiveModules : Array Name
   specStrengthChecks : Array SpecStrengthCheckReq
@@ -187,14 +191,197 @@ def optField [FromJson α] (j : Json) (key : String) (default : α) : IO α :=
     | .ok r => pure r
     | .error e => fail s!"malformed olean-audit request field {key}: {e}"
 
+/-! ## Structured `Name` validation (`ammkrn/nanoda_lib#94`)
+
+Flattened `Name.toString` renderings are not injective: `Name.str .anonymous
+"Quot.sound"` and `` `Quot.sound `` render identically under `escape := false`
+(and under `escape := true` whenever a `✝`, `_hyg`, or `?`/`#` root disables
+escaping), `"«propext»".toName == ``propext`, and `Name.num` components
+(`Init.0`) satisfy every `toString.startsWith` prefix test. Every policy and
+request name is therefore parsed with `parseCanonicalName?` and every compiled
+name is matched component-wise. -/
+
+/-- Characters never admitted inside any name component: control characters,
+path separators, the component separator, guillemets, the inaccessible-name
+marker `✝`, whitespace, and Unicode invisible / bidirectional-control /
+variation-selector / tag code points. -/
+def isForbiddenNameChar (c : Char) : Bool :=
+  let v := c.val
+  v < 0x20 || v == 0x7f || (0x80 ≤ v && v ≤ 0xa0) || v == 0xad || v == 0x34f || v == 0x61c ||
+  v == 0x115f || v == 0x1160 || v == 0x17b4 || v == 0x17b5 || v == 0x180e ||
+  (0x2000 ≤ v && v ≤ 0x200f) || (0x2028 ≤ v && v ≤ 0x202f) || (0x205f ≤ v && v ≤ 0x206f) ||
+  v == 0x3000 || v == 0x3164 || (0xfe00 ≤ v && v ≤ 0xfe0f) || v == 0xfeff || v == 0xffa0 ||
+  (0xfff0 ≤ v && v ≤ 0xfffb) || (0xe0000 ≤ v && v ≤ 0xe0fff) ||
+  c == '.' || c == '/' || c == '\\' || c == '«' || c == '»' || c == '✝' || c == ' '
+
+/-- Lean-internal name components that a module, option, or user-written
+declaration name may never contain (they encode `_root_` escapes, private
+prefixes, macro scopes, or codegen companions). -/
+def reservedInternalSegments : List String :=
+  ["_root_", "_private", "_hyg", "_hygCtx", "_@", "_unsafe_rec", "_inaccessible", "_kernel_fresh"]
+
+def isIdentSegmentChar (c : Char) : Bool :=
+  c.isAlphanum || c == '_' || c == '\'' || (c.val ≥ 0x80 && !isForbiddenNameChar c)
+
+/-- A plain identifier component: non-empty, not starting with a digit or `'`,
+built from identifier characters (plus non-leading `!`/`?` when `allowBangQ`),
+and not a reserved internal component. -/
+def identSegmentOk (s : String) (allowBangQ : Bool) : Bool :=
+  !reservedInternalSegments.contains s &&
+  match s.toList with
+  | [] => false
+  | c :: rest =>
+    !c.isDigit && c != '\'' && isIdentSegmentChar c &&
+      rest.all fun d => isIdentSegmentChar d || (allowBangQ && (d == '!' || d == '?'))
+
+/-- Name tiers: `.module` (module and import names), `.option` (`set_option`
+names), and `.userDecl` (user-written declaration names such as axiom policy
+entries). -/
+inductive NameTier where
+  | module
+  | option
+  | userDecl
+  deriving BEq
+
+/-- Every component is a well-formed identifier `Name.str` (no `Name.num`, no
+anonymous name). -/
+def nameComponentsWellFormed (tier : NameTier) : Name → Bool
+  | .anonymous => false
+  | n => go n
+where
+  go : Name → Bool
+    | .anonymous => true
+    | .num _ _ => false
+    | .str p s => go p && identSegmentOk s (tier == .userDecl)
+
+/-- Strict canonical parse of a dotted request/policy string: split on `.` and
+require every component to be well-formed for `tier`. Guillemets, empty
+components, `Name.num`, and reserved internal components are rejected, so
+`"«propext»"`, `"Quot.«sound»"`, and `"Init.0"` never parse. -/
+def parseCanonicalName? (tier : NameTier) (s : String) : Option Name :=
+  if s.isEmpty then none
+  else
+    let n := (s.splitOn ".").foldl (fun acc seg => Name.str acc seg) Name.anonymous
+    if nameComponentsWellFormed tier n then some n else none
+
 def toNames (xs : Array String) : Array Name := xs.map String.toName
 
 def validModuleName (n : Name) : Bool :=
-  !n.isAnonymous && n.components.all fun c =>
-    match c with
-    | .str .anonymous s =>
-      !s.isEmpty && s != "." && s != ".." && !s.contains '/' && !s.contains '\\'
-    | _ => false
+  nameComponentsWellFormed .module n
+
+/-- Is `s` the macro-scope delimiter tail component `_hyg` / context marker
+`_hygCtx`? -/
+def isHygSegment (s : String) : Bool := s == "_hyg" || s == "_hygCtx"
+
+/-- A compiled (elaborator-generated) declaration component: non-empty, no
+forbidden characters, and not one of the internal markers handled structurally
+by `compiledDeclNameWellFormed`. -/
+def compiledSegmentOk (s : String) : Bool :=
+  !s.isEmpty && !s.any isForbiddenNameChar && s != "_root_" && s != "_private" &&
+    s != "_@" && !isHygSegment s
+
+/-- Well-formedness of a macro-scope suffix `_@.<ctx ...>._hyg.<n>+` (components
+after `_@`). -/
+def macroScopeTailOk (ps : List (String ⊕ Nat)) : Bool :=
+  let rev := ps.reverse
+  let rec dropNums : List (String ⊕ Nat) → Nat → List (String ⊕ Nat) × Nat
+    | .inr _ :: r, k => dropNums r (k + 1)
+    | r, k => (r, k)
+  let (restRev, nums) := dropNums rev 0
+  match restRev with
+  | .inl "_hyg" :: ctxRev =>
+    nums ≥ 1 && !ctxRev.isEmpty &&
+      ctxRev.all fun
+        | .inl s => s == "_hygCtx" || (!s.isEmpty && !s.any isForbiddenNameChar && s != "_@" &&
+            s != "_hyg" && s != "_root_" && s != "_private")
+        | .inr _ => true
+  | _ => false
+
+/-- Well-formedness of a compiled declaration name: at most one canonical
+`_private.<mod>.0` prefix, user components free of forbidden characters /
+`Name.num` / `_root_` / stray `_hyg`, `_unsafe_rec` only as the final component,
+an optional single macro-scope suffix `_@.<ctx>._hyg.<n>+`, and no `?`/`#`
+pseudo-syntax root. -/
+def compiledDeclNameWellFormed (n : Name) (allowInnerUnsafeRec : Bool := false) : Bool :=
+  let ps := namePartsAcc0 n []
+  let body? : Option (List (String ⊕ Nat)) :=
+    match ps with
+    | .inl "_private" :: rest =>
+      let rec splitMod (seen : Bool) : List (String ⊕ Nat) → Option (List (String ⊕ Nat))
+        | .inl s :: xs => if identSegmentOk s false then splitMod true xs else none
+        | .inr 0 :: xs => if seen && !xs.isEmpty then some xs else none
+        | _ => none
+      splitMod false rest
+    | _ => some ps
+  match body? with
+  | none => false
+  | some body =>
+    let (user, macroTail) := body.span fun | .inl "_@" => false | _ => true
+    let userOk := !user.isEmpty &&
+      (match user.head? with
+       | some (.inl s) => !(s.startsWith "?" || s.startsWith "#") && s != "_"
+       | _ => false) &&
+      user.all (fun | .inl s => compiledSegmentOk s | .inr _ => false) &&
+      (allowInnerUnsafeRec || user.dropLast.all fun | .inl s => s != "_unsafe_rec" | .inr _ => true) &&
+      (macroTail.isEmpty || user.getLast? != some (.inl "_unsafe_rec"))
+    let tailOk := match macroTail with
+      | [] => true
+      | _ :: rest => macroScopeTailOk rest
+    userOk && tailOk
+where
+  namePartsAcc0 : Name → List (String ⊕ Nat) → List (String ⊕ Nat)
+    | .anonymous, acc => acc
+    | .str p s, acc => namePartsAcc0 p (.inl s :: acc)
+    | .num p k, acc => namePartsAcc0 p (.inr k :: acc)
+
+/-- Build a `Name` from string components without any parsing (used for exact
+pinned names that contain a literal `_root_` component). -/
+def mkNameOfParts (parts : List String) : Name :=
+  parts.foldl Name.str .anonymous
+
+/-- The exact two `Anneal.Scalars` declarations produced by the legacy
+`namespace _root_.Trusted.Rustc.V2026_06_01.MirAst.ScalarInt` nested inside
+`namespace Anneal.Scalars`. No other embedded `_root_` component is admitted
+anywhere. -/
+def scalarsRootCarveOut (m n : Name) : Bool :=
+  m == mkNameOfParts ["Anneal", "Scalars"] &&
+    (n == mkNameOfParts ["Anneal", "Scalars", "_root_", "Trusted", "Rustc", "V2026_06_01", "MirAst",
+          "ScalarInt", "toBitVec"] ||
+     n == mkNameOfParts ["Anneal", "Scalars", "_root_", "Trusted", "Rustc", "V2026_06_01", "MirAst",
+          "ScalarInt", "ofBitVec"])
+
+/-- IR helpers (`_boxed`, `_redArg`, ...) of the two `scalarsRootCarveOut`
+declarations: an exact carve-out prefix followed only by plain compiled
+components. -/
+def scalarsRootHelperCarveOut (m n : Name) : Bool :=
+  let rec go : Name → List String → Bool
+    | .str p s, acc =>
+      (scalarsRootCarveOut m p && !(s :: acc).isEmpty && (s :: acc).all compiledSegmentOk) ||
+        go p (s :: acc)
+    | _, _ => false
+  go n []
+
+/-- Compiled declaration name check with the pinned `Anneal.Scalars` carve-out.
+-/
+def compiledDeclNameAdmitted (m n : Name) (allowInnerUnsafeRec : Bool := false) : Bool :=
+  compiledDeclNameWellFormed n allowInnerUnsafeRec || scalarsRootCarveOut m n ||
+    (allowInnerUnsafeRec && scalarsRootHelperCarveOut m n)
+
+/-- Structured JSON component list of a name (`Name.str` as strings, `Name.num`
+as numbers). -/
+def nameComponentsJson (n : Name) : Json :=
+  let rec go : Name → List Json → List Json
+    | .anonymous, acc => acc
+    | .str p s, acc => go p (Json.str s :: acc)
+    | .num p k, acc => go p ((Lean.toJson k) :: acc)
+  Json.arr (go n []).toArray
+
+/-- Strictly parse module-name strings (`parseCanonicalName? .module`), failing
+closed with `[malformedModuleName]` on any non-canonical entry. -/
+def parseModuleNames (xs : Array String) (label : String) : IO (Array Name) :=
+  xs.mapM fun s => match parseCanonicalName? .module s with
+    | some n => pure n
+    | none => fail s!"[malformedModuleName] invalid {label} {s.quote}"
 
 def parseRequest (j : Json) : IO Request := do
   let .ok obj := j.getObj? | fail "olean-audit request must be a JSON object"
@@ -206,22 +393,20 @@ def parseRequest (j : Json) : IO Request := do
   let rawArts ← reqField (α := Array (String × Array (Array String))) j "artifacts"
   let mut arts := #[]
   for (m, parts) in rawArts do
-    let mName := m.toName
-    unless validModuleName mName do fail s!"invalid artifact module name {m}"
+    let some mName := parseCanonicalName? .module m
+      | fail s!"[malformedModuleName] invalid artifact module name {m.quote}"
     unless parts.size == 2 do fail s!"artifact entry for {m} must have exactly olean and IR part lists"
     arts := arts.push (mName, parts[0]!.map System.FilePath.mk, parts[1]!.map System.FilePath.mk)
-  let roots := toNames (← reqField (α := Array String) j "roots")
+  let roots ← parseModuleNames (← reqField (α := Array String) j "roots") "root module name"
   if roots.isEmpty then fail "olean-audit request has no root modules"
-  for r in roots do
-    unless validModuleName r do fail s!"invalid root module name {r}"
-  let modules := toNames (← reqField (α := Array String) j "modules")
+  let modules ← parseModuleNames (← reqField (α := Array String) j "modules") "audited module name"
   if modules.isEmpty then fail "olean-audit request has no audited modules"
   let mut seenMods : NameSet := {}
   for m in modules do
-    unless validModuleName m do fail s!"invalid audited module name {m}"
     if seenMods.contains m then fail s!"duplicate audited module {m}"
     seenMods := seenMods.insert m
-  let toolchainRoots := toNames (← optField (α := Array String) j "toolchainRoots" #["Init", "Std"])
+  let toolchainRoots ← parseModuleNames
+    (← optField (α := Array String) j "toolchainRoots" #["Init", "Std"]) "toolchain root"
   if toolchainRoots.isEmpty then fail "olean-audit request has no toolchainRoots"
   let mut seenToolRoots : NameSet := {}
   for r in toolchainRoots do
@@ -232,29 +417,28 @@ def parseRequest (j : Json) : IO Request := do
   for m in modules do
     if toolchainRoots.contains m.getRoot then
       fail s!"[moduleProvenanceSpoofed] toolchain-named module {m} listed in audited modules"
-  let foundation := toNames (← optField (α := Array String) j "foundation" #[])
-  for f in foundation do
-    unless validModuleName f do fail s!"invalid foundation module name {f}"
-  let claimModules := toNames (← optField (α := Array String) j "claimModules" #[])
+  let foundation ← parseModuleNames (← optField (α := Array String) j "foundation" #[])
+    "foundation module name"
+  let claimModules ← parseModuleNames (← optField (α := Array String) j "claimModules" #[])
+    "claim module name"
   for cm in claimModules do
-    unless validModuleName cm && seenMods.contains cm do
+    unless seenMods.contains cm do
       fail s!"[missingDeclaration] claim module {cm} is not in the audited module set"
-  let localAxiomModules := toNames (← optField (α := Array String) j "localAxiomModules" #[])
+  let localAxiomModules ← parseModuleNames (← optField (α := Array String) j "localAxiomModules" #[])
+    "localAxiomModules entry"
   for lm in localAxiomModules do
-    unless validModuleName lm && seenMods.contains lm do
+    unless seenMods.contains lm do
       fail s!"invalid localAxiomModules entry {lm}"
-  let statementForbidden := toNames (← optField (α := Array String) j "statementForbidden" #[])
-  for sf in statementForbidden do
-    unless validModuleName sf do fail s!"invalid statementForbidden entry {sf}"
-  let statementUnfold := toNames (← optField (α := Array String) j "statementUnfold" #[])
-  for su in statementUnfold do
-    unless validModuleName su do fail s!"invalid statementUnfold entry {su}"
+  let statementForbidden ← parseModuleNames
+    (← optField (α := Array String) j "statementForbidden" #[]) "statementForbidden entry"
+  let statementUnfold ← parseModuleNames
+    (← optField (α := Array String) j "statementUnfold" #[]) "statementUnfold entry"
   let rawSources ← optField (α := Array (String × String)) j "sources" #[]
   let mut sources := #[]
   let mut seenSrcMods : NameSet := {}
   for (m, p) in rawSources do
-    let mName := m.toName
-    unless validModuleName mName do fail s!"invalid source module name {m}"
+    let some mName := parseCanonicalName? .module m
+      | fail s!"[malformedModuleName] invalid source module name {m.quote}"
     if seenSrcMods.contains mName then fail s!"duplicate source entry for module {m}"
     seenSrcMods := seenSrcMods.insert mName
     sources := sources.push (mName, System.FilePath.mk p)
@@ -267,10 +451,11 @@ def parseRequest (j : Json) : IO Request := do
   let nativeHeartbeats ← optField (α := Nat) j "nativeHeartbeats" 200
   if nativeHeartbeats == 0 then fail "malformed olean-audit request field nativeHeartbeats: must be positive"
   let allowClassicalChoice ← optField (α := Bool) j "allowClassicalChoice" true
-  let constructiveModules := toNames (← optField (α := Array String) j "constructiveModules" #[])
+  let constructiveModules ← parseModuleNames
+    (← optField (α := Array String) j "constructiveModules" #[]) "constructiveModules entry"
   let mut seenConstructive : NameSet := {}
   for cm in constructiveModules do
-    unless validModuleName cm && seenMods.contains cm do
+    unless seenMods.contains cm do
       fail s!"invalid constructiveModules entry {cm}"
     if seenConstructive.contains cm then
       fail s!"duplicate constructiveModules entry {cm}"
@@ -284,8 +469,8 @@ def parseRequest (j : Json) : IO Request := do
         fail s!"unknown specStrengthChecks entry field {ek}"
     let kindStr ← reqField (α := String) entry "kind"
     let certStr ← reqField (α := String) entry "cert"
-    let certName := certStr.toName
-    unless validModuleName certName do fail s!"invalid specStrengthChecks cert name {certStr}"
+    let some certName := parseCanonicalName? .userDecl certStr
+      | fail s!"[malformedDeclName] invalid specStrengthChecks cert name {certStr.quote}"
     let requiredCategories ← optField (α := Array String) entry "requiredCategories" #[]
     let requireDeterministic ← optField (α := Bool) entry "requireDeterministic" false
     let requireInputSensitive ← optField (α := Bool) entry "requireInputSensitive" false
@@ -294,8 +479,8 @@ def parseRequest (j : Json) : IO Request := do
         if (entry.getObjVal? "defId").isOk then
           fail "specStrengthChecks claim entry must not set defId"
         let claimStr ← reqField (α := String) entry "claim"
-        let thmName := claimStr.toName
-        unless validModuleName thmName do fail s!"invalid specStrengthChecks claim name {claimStr}"
+        let some thmName := parseCanonicalName? .userDecl claimStr
+          | fail s!"[malformedDeclName] invalid specStrengthChecks claim name {claimStr.quote}"
         pure (.claim thmName)
       | "itemSynth" | "statefulItemSynth" | "totalItemSynth" | "modularItemSynth" =>
         if (entry.getObjVal? "claim").isOk then
@@ -316,6 +501,16 @@ def parseRequest (j : Json) : IO Request := do
   for br in approvedBuildRoots do
     unless br.isAbsolute do fail s!"invalid approvedBuildRoots entry {br}"
   let checkOpaqueTheoremReadiness ← optField (α := Bool) j "checkOpaqueTheoremReadiness" false
+  let rawAxioms ← reqField (α := Array (String × String)) j "axioms"
+  let mut axiomPolicy : Array (Name × Name) := #[]
+  for (a, am) in rawAxioms do
+    let some an := parseCanonicalName? .userDecl a
+      | fail s!"[malformedDeclName] malformed olean-audit request field axioms: axiom name {a.quote}"
+    let some amn := parseCanonicalName? .module am
+      | fail s!"[malformedModuleName] malformed olean-audit request field axioms: module {am.quote}"
+    if axiomPolicy.contains (an, amn) then
+      fail s!"malformed olean-audit request field axioms: duplicate entry {a} from {am}"
+    axiomPolicy := axiomPolicy.push (an, amn)
   return {
     sysroot := ⟨← reqField (α := String) j "sysroot"⟩
     artifacts := arts
@@ -323,7 +518,8 @@ def parseRequest (j : Json) : IO Request := do
     roots
     modules
     graph
-    axioms := ← reqField (α := Array (String × String)) j "axioms"
+    axioms := rawAxioms
+    axiomPolicy
     allowClassicalChoice
     constructiveModules
     specStrengthChecks
@@ -348,8 +544,17 @@ def isToolchainName (roots : Array Name) (m : Name) : Bool :=
 
 def partNames : Array String := #["olean", "olean.server", "olean.private", "ir.sig", "ir"]
 
-def modRelPath (m : Name) : String :=
-  "/".intercalate (m.components.map (·.toString (escape := false)))
+/-- Relative artifact path of a module, defined only for well-formed module
+names (every component a plain identifier: no embedded `.`, `/`, `\\`, `..`,
+NUL, guillemets, or `Name.num`), so `Init.«a/b»` and `Foo.«..».Bar` can never
+collide with or escape another path. -/
+def safeModRelPath? (m : Name) : Option String :=
+  if validModuleName m then
+    let rec segs : Name → List String → List String
+      | .str p s, acc => segs p (s :: acc)
+      | _, acc => acc
+    some ("/".intercalate (segs m []))
+  else none
 
 def realPathOrEmpty (p : System.FilePath) : IO System.FilePath := do
   try IO.FS.realPath p catch _ => pure (System.FilePath.mk "")
@@ -524,6 +729,11 @@ def oleanGitBytes : ByteArray := "5045d0056413266e57c625dcd7c365b10e377c52".toUT
 def exportedAxiomsExtName : Name :=
   ((((((Name.anonymous.str "_private").str "Lean").str "Util").str "CollectAxioms").num 0).str "Lean").str "exportedAxiomsExt"
 
+/-- Extension name of Lean 4.34.1's private `metaExt` (`Lean.Compiler.MetaAttr`)
+in serialized `ModuleData.entries`. -/
+def metaExtName : Name :=
+  ((((((Name.anonymous.str "_private").str "Lean").str "Compiler").str "MetaAttr").num 0).str "Lean").str "metaExt"
+
 /-- One validated compacted-region layer (retaining a zero-copy handle to `bytes` so later layers
 in the same pointer-space chain can resolve parent pointers without forward references). -/
 public structure OleanLayer where
@@ -546,6 +756,9 @@ public structure BinModuleMeta where
   irExportedAxioms : Array (Bool × Std.HashMap Name (Array Name)) := #[]
   rawExportAttrDecls : Array (Name × Name) := #[]
   deferredViolations : Array Violation := #[]
+  /-- Raw binary `metaExt` tags (declaration names) across every `.olean*` part.
+  -/
+  metaTaggedNames : Array Name := #[]
 
 /-- Total O(N) reachable object walk over one compacted region (`leanprover/lean4#16737`, V-U3, V-M2).
 Validates every reachable object (including `ModuleData.entries`): `m_rc == 0`, strict tag set
@@ -1556,9 +1769,10 @@ def binValidateConstantInfo (visParts : Array OleanLayer) (ciPtr : Nat)
 `(constNames, extraConstNames, hasExportedAxiomsExt, exportedAxiomsMap, rawExportAttrPairs, deferredViolations)`. -/
 def binValidateModuleDataPart (modName : Name) (visParts : Array OleanLayer) (cur : OleanLayer)
     (allowCanonicalQuot : Bool) :
-    BinM (Array Name × Array Name × Bool × Std.HashMap Name (Array Name) × Array (Name × Name) × Array Violation) := do
+    BinM (Array Name × Array Name × Bool × Std.HashMap Name (Array Name) × Array (Name × Name) ×
+      Array Violation × Array Name) := do
   if cur.isEmptyDelta then
-    return (#[], #[], false, {}, #[], #[])
+    return (#[], #[], false, {}, #[], #[], #[])
   let mut deferred : Array Violation := #[]
   let (rb, _, ro) ← MonadExcept.ofExcept (binResolvePtr visParts cur.rootPtr)
   let (rc, cs, oth, tag) := binReadObjHdr rb ro
@@ -1609,12 +1823,22 @@ def binValidateModuleDataPart (modName : Name) (visParts : Array OleanLayer) (cu
   let mut hasAxExt := false
   let mut axMap : Std.HashMap Name (Array Name) := {}
   let mut rawExports : Array (Name × Name) := #[]
+  let mut seenExtNames : NameSet := {}
+  let mut rawMeta : Array Name := #[]
   for ep in entPtrs do
     let (pb, _, po) ← MonadExcept.ofExcept (binResolvePtr visParts ep)
     let (prc, pcs, poth, ptag) := binReadObjHdr pb po
     unless prc == 0 && ptag == 0 && poth == 2 && pcs == 24 && po + 24 <= pb.size do
       throw ("malformedOleanRegion", s!"invalid ModuleData.entries pair at offset {po}")
     let (extName, _) ← binValidateName visParts (binFld pb po 0)
+    -- `google/zerocopy#4492`: a repeated extension key (e.g. a trailing
+    -- `(Lean.aliasExtension, #[])`) overwrites the earlier entry array at
+    -- import time and blinds `getModuleEntries`. (`exportedAxiomsExt` repeats
+    -- are already reported as `forgedExportedAxioms` below.)
+    if seenExtNames.contains extName && extName != exportedAxiomsExtName then
+      deferred := deferred.push ⟨"duplicateExtensionEntries", extName, modName,
+        s!"duplicate ModuleData.entries extension key {extName} in a single artifact part"⟩
+    seenExtNames := seenExtNames.insert extName
     let arrPtr := binFld pb po 1
     let elems ← binDecodeArrayPtrs visParts arrPtr
     if extName == exportedAxiomsExtName then
@@ -1649,6 +1873,10 @@ def binValidateModuleDataPart (modName : Name) (visParts : Array OleanLayer) (cu
           deferred := deferred.push ⟨"forgedExportedAxioms", dn, modName,
             s!"duplicate exportedAxiomsExt entry for {dn}"⟩
         axMap := axMap.insert dn axs
+    else if extName == metaExtName then
+      for itemPtr in elems do
+        let (mn, _) ← binValidateName visParts itemPtr
+        rawMeta := rawMeta.push mn
     else if extName == `Lean.exportAttr then
       for itemPtr in elems do
         let (ib, _, io) ← MonadExcept.ofExcept (binResolvePtr visParts itemPtr)
@@ -1659,7 +1887,7 @@ def binValidateModuleDataPart (modName : Name) (visParts : Array OleanLayer) (cu
           rawExports := rawExports.push (dn, sym)
         else
           throw ("malformedOleanRegion", s!"malformed Lean.exportAttr entry at offset {io}")
-  return (constNames, extraNames, hasAxExt, axMap, rawExports, deferred)
+  return (constNames, extraNames, hasAxExt, axMap, rawExports, deferred, rawMeta)
 
 /-- Pure binary validator for an `.olean*` + `.ir*` chain (public entry point for production
 auditing and direct unit/adversarial testing without `importModules`). -/
@@ -1675,7 +1903,7 @@ public def validateOleanBinaryChain (modName : Name) (oleanBytes irBytes : Array
     let visParts := olLayers.push layer
     match (binValidateModuleDataPart modName visParts layer allowCanonicalQuot).run olDagSt with
     | .error (tag, msg) => throw { tag, decl := modName, module := modName, detail := msg }
-    | .ok ((cns, exs, hasAx, axMap, rawExps, defVs), st') =>
+    | .ok ((cns, exs, hasAx, axMap, rawExps, defVs, rawMeta), st') =>
       olDagSt := st'
       if idx == 0 then
         binMeta := { binMeta with part0ConstNames := cns.foldl (·.insert ·) {} }
@@ -1684,7 +1912,8 @@ public def validateOleanBinaryChain (modName : Name) (oleanBytes irBytes : Array
         oleanExtraConstNames := binMeta.oleanExtraConstNames.push exs
         oleanExportedAxioms := binMeta.oleanExportedAxioms.push (hasAx, axMap)
         rawExportAttrDecls := binMeta.rawExportAttrDecls ++ rawExps
-        deferredViolations := binMeta.deferredViolations ++ defVs }
+        deferredViolations := binMeta.deferredViolations ++ defVs
+        metaTaggedNames := binMeta.metaTaggedNames ++ rawMeta }
     olLayers := visParts
   let mut irLayers : Array OleanLayer := #[]
   let mut irDagSt : BinDagState := {}
@@ -1695,7 +1924,8 @@ public def validateOleanBinaryChain (modName : Name) (oleanBytes irBytes : Array
     let visParts := irLayers.push layer
     match (binValidateModuleDataPart modName visParts layer false).run irDagSt with
     | .error (tag, msg) => throw { tag, decl := modName, module := modName, detail := msg }
-    | .ok ((cns, exs, hasAx, axMap, rawExps, defVs), st') =>
+    | .ok ((cns, exs, hasAx, axMap, rawExps, defVs, rawMeta), st') =>
+      binMeta := { binMeta with metaTaggedNames := binMeta.metaTaggedNames ++ rawMeta }
       unless cns.isEmpty do
         throw { tag := "forgedIrDecl", decl := modName, module := modName,
                 detail := s!"IR artifact part carries {cns.size} unexpected kernel constant(s)" }
@@ -1741,8 +1971,9 @@ def validateOleanParts (m : Name) (oleanParts : Array System.FilePath) (disjoint
         | .error (tag, e) =>
           reportBinaryError m p tag e
           return (parents, binMeta)
-        | .ok ((cns, exs, hasAx, axMap, rawExps, defVs), st') =>
+        | .ok ((cns, exs, hasAx, axMap, rawExps, defVs, rawMeta), st') =>
           dagSt := st'
+          binMeta := { binMeta with metaTaggedNames := binMeta.metaTaggedNames ++ rawMeta }
           if !isIRGroup then
             if idx == 0 then
               binMeta := { binMeta with part0ConstNames := cns.foldl (·.insert ·) {} }
@@ -1838,7 +2069,9 @@ def entryExistsOnDisk (p : System.FilePath) : IO Bool := do
 
 /-- Existing-part list for a toolchain module resolved through the pinned library directory. -/
 def sysrootParts (libDir : System.FilePath) (m : Name) : IO (Array System.FilePath × Array System.FilePath) := do
-  let base := libDir / modRelPath m
+  let some rel := safeModRelPath? m
+    | fail s!"[unsafeModRelPath] toolchain module {m} has no well-formed artifact path"
+  let base := libDir / rel
   let mut olean := #[]
   for ext in #["olean", "olean.server", "olean.private"] do
     let p : System.FilePath := ⟨base.toString ++ "." ++ ext⟩
@@ -1893,7 +2126,9 @@ def preloadArtifactChecks (req : Request) (sysMods : Array Name) :
     let isTool := isToolchainName req.toolchainRoots m
     if isTool && !req.foundation.contains m then report "moduleProvenanceSpoofed" m m "toolchain-named module supplied as an untrusted artifact"; continue
     let some first := olean[0]? | report "missingPrivateArtifact" m m "no .olean part"; continue
-    let firstStr := first.toString; let relSuffix := "/" ++ modRelPath m ++ ".olean"
+    let some rel := safeModRelPath? m
+      | report "unsafeModRelPath" m m "artifact module name has no well-formed artifact path"; continue
+    let firstStr := first.toString; let relSuffix := "/" ++ rel ++ ".olean"
     unless firstStr.endsWith relSuffix do report "moduleProvenanceSpoofed" m m s!"artifact {firstStr} does not match the module name"; continue
     let base : String := (firstStr.dropEnd 6).toString
     let oleanExts : Array String := if olean.size == 3 then #["olean", "olean.server", "olean.private"] else if olean.size == 1 then #["olean"] else #[]
@@ -2012,9 +2247,14 @@ def listToolchainModules (libDir : System.FilePath) (roots : Array Name) : IO (A
         if md.type == .symlink then
           fail s!"[moduleProvenanceSpoofed] symlink inside toolchain library: {entry.path}"
         if md.type == .dir then
+          unless identSegmentOk entry.fileName false do
+            fail s!"[malformedModuleName] toolchain library directory {entry.path} is not a well-formed module component"
           pending := (entry.path, pre.str entry.fileName) :: pending
         else if entry.fileName.endsWith ".olean" then
-          result := result.push (pre.str (entry.fileName.dropEnd 6).toString)
+          let stem := (entry.fileName.dropEnd 6).toString
+          unless identSegmentOk stem false do
+            fail s!"[malformedModuleName] toolchain library artifact {entry.path} is not a well-formed module component"
+          result := result.push (pre.str stem)
   unless done do operational "toolchain module walk exhausted its fuel"
   return result
 
@@ -3880,9 +4120,17 @@ def forbiddenSourceIdentifier (tok : String) : Bool :=
 
 /-! ## The audit -/
 
+/-- Structural axiom-policy membership: `n` and `m` must be component-wise equal
+to a strictly parsed policy entry (never compared through `Name.toString`), and
+`n` must itself be a well-formed user declaration name (`ammkrn/nanoda_lib#94`).
+-/
+def structuredAxiomAllowed (policy : Array (Name × Name)) (n m : Name) : Bool :=
+  nameComponentsWellFormed .userDecl n && validModuleName m &&
+    policy.any fun (pn, pm) => pn == n && pm == m
+
 def toolchainAllowedAxiom (L : Loaded) (n m : Name)
     (allowClassical : Bool := L.req.allowClassicalChoice) : Bool :=
-  L.toolchainProv.contains m && L.req.axioms.contains (n.toString, m.toString) &&
+  L.toolchainProv.contains m && structuredAxiomAllowed L.req.axiomPolicy n m &&
     (allowClassical || n == ``propext || n == ``Quot.sound)
 
 /-- Well-formed native-evaluation axiom: generated name shape and type exactly
@@ -4058,6 +4306,21 @@ def genuineCompanion (L : Loaded) (ci : ConstantInfo) : Except String Unit := do
   if parentCi.isUnsafe || parentCi.isPartial then throw s!"companion parent {parent} is unsafe/partial"
   unless ci.type == parentCi.type && ci.levelParams == parentCi.levelParams do
     throw "companion type/universe parameters differ from its parent"
+  unless declIsClosed ci do throw "companion is not a closed declaration"
+  -- Mutual-block symmetry: the companion block is exactly the parent block with
+  -- every member suffixed by `_unsafe_rec`, and every member's parent is a safe
+  -- same-module definition.
+  let .defnInfo cv := ci | throw "companion is not a definition"
+  let .defnInfo pv := parentCi | throw s!"companion parent {parent} is not a definition"
+  unless cv.all.contains ci.name && cv.all == pv.all.map (·.str "_unsafe_rec") do
+    throw "companion mutual block is not the parent mutual block suffixed by _unsafe_rec"
+  let recMod0 := origin? L.env ci.name
+  for member in pv.all do
+    match L.env.find? member with
+    | some (.defnInfo mv) =>
+      unless mv.safety == .safe && origin? L.env member == recMod0 && mv.all == pv.all do
+        throw s!"companion mutual block member {member} is not a safe same-module definition"
+    | _ => throw s!"companion mutual block member {member} is not a definition"
   let recMod := origin? L.env ci.name
   unless recMod.isSome && origin? L.env parent == recMod do
     throw "companion and parent are declared in different modules"
@@ -4068,6 +4331,11 @@ def genuineCompanion (L : Loaded) (ci : ConstantInfo) : Except String Unit := do
       (match c with | .str _ "_unsafe_rec" => true | _ => false) &&
       origin? L.env c == recMod) do
     throw "companion body is not recursive through a same-module _unsafe_rec"
+  -- No foreign `_unsafe_rec`: every companion the body calls belongs to its own
+  -- mutual block.
+  for c in body.getUsedConstants do
+    if (match c with | .str _ "_unsafe_rec" => true | _ => false) && !cv.all.contains c then
+      throw s!"companion body calls foreign _unsafe_rec companion {c}"
   -- Every non-companion constant and literal in the companion's body must already occur in the
   -- parent's same-module transitive kernel closure (preventing forged companions on a parent
   -- that merely invokes a recursion combinator with a different RHS).
@@ -5713,7 +5981,10 @@ public def auditDeclsForSpec (env : Environment) (ctx : SpecAuditCtx) (roots : A
     let checkSpecAx (ci : ConstantInfo) (m : Name) : StateM (Array Violation × Std.HashSet (String × Name)) Unit := do
       let (n, isTool) := (ci.name, ctx.toolchainProv.contains m)
       if n == ``sorryAx then addV "sorryAxiomReached" n m "incomplete proof (sorryAx)"
-      else if isTool && ctx.allowedAxioms.contains (n.toString, m.toString) && (!constructive || n == ``propext || n == ``Quot.sound) then pure ()
+      else if isTool && structuredAxiomAllowed (ctx.allowedAxioms.filterMap fun (a, am) =>
+          match parseCanonicalName? .userDecl a, parseCanonicalName? .module am with
+          | some an, some amn => some (an, amn)
+          | _, _ => none) n m && (!constructive || n == ``propext || n == ``Quot.sound) then pure ()
       else if isFoundationalAxiomName n && !isTool then addV "unapprovedAxiom" n m "non-toolchain re-declaration of foundational axiom"
       else if n == ``Classical.choice && constructive then addV "unapprovedAxiom" n m "Classical.choice is forbidden under constructive policy"
       else if nativeBuiltinAxioms.contains n then addV (if isTool then "nativeDecideReached" else "unapprovedAxiom") n m "native evaluation axiom"
@@ -6814,6 +7085,230 @@ public def checkNatXorPropextParity (declName : Name) (kernelAxioms externalAxio
             detail := s!"second-kernel axiom parity mismatch for {declName}: kernel={(kSet.toArray.map Name.toString).qsort (· < ·)}, external={(eSet.toArray.map Name.toString).qsort (· < ·)}" }
   return classifyNatBitwiseAxioms kernelAxioms
 
+/-! ## Compiled module surface (`google/zerocopy#4492`, `google/zerocopy#4703`)
+
+`ModuleData.entries` is consumed key-by-key at import time, so a repeated key
+(for example a trailing `(Lean.aliasExtension, #[])`) silently replaces the
+earlier entry array and blinds every `getModuleEntries`-based check. Audited
+modules may only carry entries for the corpus-calibrated extensions below
+(compiler-override extensions are admitted here only because their every entry
+is already reported by `scanModuleEntries`), every `metaExt` tag must mark a
+local `autoParam` tactic helper, and alias / `simp` / `instance` targets and
+direct imports are audited structurally. -/
+
+def privateExtName (modParts : List String) (rest : List String) : Name :=
+  rest.foldl Name.str ((mkNameOfParts ("_private" :: modParts)).num 0)
+
+/-- Extensions whose non-empty `ModuleData.entries` an audited module may carry.
+-/
+def allowedCompiledExtensions : NameSet :=
+  let plain : List Name := [
+    `Lean.Compiler.LCNF.UnreachableBranches.functionSummariesExt, `Lean.Compiler.LCNF.baseExt,
+    `Lean.Compiler.LCNF.impureSigExt, `Lean.Compiler.LCNF.monoExt, `Lean.Compiler.LCNF.monoTypeExt,
+    `Lean.Compiler.LCNF.specExtension, `Lean.Compiler.inlineAttrs,
+    `Lean.Elab.PartialFixpoint.eqnInfoExt, `Lean.Elab.Structural.eqnInfoExt, `Lean.Elab.Term.elabAsElim,
+    `Lean.Elab.WF.eqnInfoExt, `Lean.IR.declMapExt, `Lean.Meta.Ext.extExtension, `Lean.Meta.Grind.grindExt,
+    `Lean.Meta.Match.Extension.extension, `Lean.Meta.Monotonicity.monotoneExt,
+    `Lean.Meta.completionBlackListExt, `Lean.Meta.congrKindsExt, `Lean.Meta.funIndInfoExt,
+    `Lean.Meta.instanceExtension, `Lean.Meta.defaultInstanceExtension, `Lean.Meta.matcherLikeExt,
+    `Lean.Meta.simpExtension, `Lean.aliasExtension, `Lean.auxRecExt, `Lean.backwardDefeqAttr,
+    `Lean.classExtension, `Lean.declRangeExt, `Lean.defeqAttr, `Lean.deprecatedModuleExt,
+    `Lean.docStringExt, `Lean.matchPatternAttr, `Lean.noConfusionExt, `Lean.noncomputableExt,
+    `Lean.projectionFnInfoExt, `Lean.protectedExt, `recExt, `reducibilityCore, `sineQueNon,
+    `symbolFrequency,
+    -- Compiler-override extensions: every entry is independently reported by
+    -- `scanModuleEntries`.
+    Compiler.CSimp.ext.ext.name, Compiler.LCNF.passManagerExt.name,
+    Compiler.LCNF.Simp.ConstantFold.folderExt.name, Compiler.implementedByAttr.ext.name,
+    externAttr.ext.name, exportAttr.ext.name, regularInitAttr.ext.name, builtinInitAttr.ext.name,
+    Compiler.LCNF.taggedReturnAttr.ext.name, IR.UnboxResult.unboxAttr.ext.name,
+    neverExtractAttr.ext.name, Compiler.LCNF.postponedCompileDeclsExt.name]
+  let priv : List Name := [
+    privateExtName ["Lean", "AuxRecursor"] ["Lean", "sparseCasesOnExt"],
+    privateExtName ["Lean", "Compiler", "LCNF", "MonoTypes"] ["Lean", "Compiler", "LCNF", "trivialStructureInfoExt"],
+    privateExtName ["Lean", "Compiler", "LCNF", "Specialize"] ["Lean", "Compiler", "LCNF", "Specialize", "specCacheExt"],
+    privateExtName ["Lean", "Compiler", "LCNF", "ToImpureType"] ["Lean", "Compiler", "LCNF", "ctorLayoutExt"],
+    privateExtName ["Lean", "Compiler", "LCNF", "ToImpureType"] ["Lean", "Compiler", "LCNF", "impureTrivialStructureInfoExt"],
+    privateExtName ["Lean", "Compiler", "LCNF", "ToImpureType"] ["Lean", "Compiler", "LCNF", "impureTypeExt"],
+    metaExtName,
+    privateExtName ["Lean", "Compiler", "ModPkgExt"] ["Lean", "modPkgExt"],
+    privateExtName ["Lean", "DocString", "Extension"] ["Lean", "moduleDocExt"],
+    privateExtName ["Lean", "ExtraModUses"] ["Lean", "extraModUses"],
+    privateExtName ["Lean", "Meta", "Constructions", "SparseCasesOn"] ["Lean", "Meta", "sparseCasesOnInfoExt"],
+    privateExtName ["Lean", "Meta", "MethodSpecs"] ["Lean", "methodSpecsAttr"],
+    privateExtName ["Lean", "Namespace"] ["Lean", "namespacesExt"],
+    privateExtName ["Lean", "OriginalConstKind"] ["Lean", "privateConstKindsExt"],
+    privateExtName ["Lean", "Structure"] ["Lean", "structureExt"],
+    exportedAxiomsExtName]
+  (plain ++ priv).foldl (·.insert ·) {}
+
+/-- Pure `Init.*` helper namespaces under the `Lean` root (loop / order /
+decision-procedure certificates) that compiled alias, `simp`, and `instance`
+targets may name. -/
+def isAllowedLeanHelperTarget (n : Name) : Bool :=
+  [`Lean.injEq_helper, `Lean.Arrow].contains n ||
+    [`Lean.Loop, `Lean.Order, `Lean.Grind, `Lean.Omega, `Lean.RArray, `Lean.Data.AC, `Lean.Sym].any
+      fun pre => pre == n || pre.isPrefixOf n
+
+/-- Debug, pointer-identity / reference-count inspection (`Init.Util`),
+unchecked-cast, and runtime panic identifiers that no audited compiled surface
+(alias, `simp`, `instance`) may target. -/
+def forbiddenPureIdentifiers : List Name := [
+  `dbgTrace, `dbgTraceVal, `dbgTraceIfShared, `dbgStackTrace, `dbgStackTraceIf, `dbgSleep,
+  `withPtrAddr, `withPtrEq, `withPtrEqDecEq, `ptrAddrUnsafe, `withPtrAddrUnsafe, `withPtrEqUnsafe,
+  `ptrEq, `ptrEqList, `isExclusiveUnsafe, `unsafeCast, `unsafeBaseIO, `unsafeEIO, `unsafeIO,
+  `lcProof, `lcUnreachable, `panic, `panicCore, `panicWithPos, `panicWithPosWithDecl,
+  `mkPanicMessage, `mkPanicMessageWithDecl, `outOfBounds, `includeStr]
+
+/-- Effectful / metaprogramming roots no compiled surface target may live under.
+-/
+def forbiddenTargetRoots : List Name := [`Lake, `IO, `BaseIO, `EIO, `EST, `ST, `Task, `System]
+
+def isForbiddenCompiledTarget (n : Name) : Bool :=
+  let r := n.getRoot
+  forbiddenTargetRoots.contains r || (r == `Lean && !isAllowedLeanHelperTarget n) ||
+    forbiddenPureIdentifiers.contains n || n == `Init.Meta || (`Init.Meta).isPrefixOf n ||
+    n == `Init.System || (`Init.System).isPrefixOf n
+
+/-- Target-root namespaces reserved for verification targets and the audit
+tooling itself; `Proof` is admitted only inside `Proof.*` modules and `Specs`
+only inside `Specs.*` modules (`google/zerocopy#4703`). -/
+def reservedRepoTargetDeclRoots : List Name :=
+  [`Expected, `Captured, `Proof, `IncorrectnessCheck, `IncorrectnessExpected, `Spec, `Specs,
+   `SpecPreflight, `TrustedBoundary]
+
+def reservedRootSquat (m n : Name) : Bool :=
+  let r := n.getRoot
+  reservedRepoTargetDeclRoots.contains r &&
+    !((r == `Proof && m.getRoot == `Proof) || (r == `Specs && m.getRoot == `Specs))
+
+/-- Directly forbidden imports of compiled audited modules (`Init.Meta*`,
+umbrella `Std`, `Std.Internal*`, `Std.Async*`, `Std.Http*`, `Lake*`), preserving
+`Std.Do` and `Std.Data.*`. `Lean*` modules are admitted only through an explicit
+`toolchainRoots` entry (otherwise they are already `foreignModule`s), and
+`Init.System*` (which declares `IO` itself) is enforced by `TrustedBoundary`
+source preflight and compiled audits rather than here. -/
+def isForbiddenImport (m : Name) : Bool :=
+  m.getRoot == `Lake ||
+    [`Init.Meta, `Std.Internal, `Std.Async, `Std.Http].any
+      (fun pre => pre == m || pre.isPrefixOf m) ||
+    m == `Std
+
+/-- Is `n` an `autoParam` tactic helper name (`_auto_<N>(_<M>)*` or `_autoParam`
+final component)? -/
+def isAutoParamHelperName (n : Name) : Bool :=
+  match n with
+  | .str _ "_autoParam" => true
+  | .str _ s =>
+    match s.dropPrefix? "_auto_" with
+    | some rest =>
+      let parts := rest.copy.splitOn "_"
+      !parts.isEmpty && parts.all fun seg => !seg.isEmpty && seg.all Char.isDigit
+    | none => false
+  | _ => false
+
+/-- Is `ci` a partial definition in disguise (an `opaque` whose `_unsafe_rec`
+sibling is `partial`/`unsafe`), or itself `unsafe` / `partial` / a codegen
+companion? -/
+def isUnsafeOrPartialTarget (env : Environment) (n : Name) (ci : ConstantInfo) : Bool :=
+  ci.isUnsafe || ci.isPartial ||
+    (match n with | .str _ "_unsafe_rec" => true | _ => false) ||
+    (ci matches .opaqueInfo _ &&
+      (match env.find? (n.str "_unsafe_rec") with
+       | some sib => sib.isPartial || sib.isUnsafe
+       | none => false))
+
+/-- Audit the compiled surface of one non-toolchain module `m` (index `i`). -/
+def checkCompiledModuleSurface (L : Loaded) (i : Nat) (m : Name) (data : ModuleData)
+    (bm? : Option BinModuleMeta) : AuditM Unit := do
+  let env := L.env
+  for imp in data.imports do
+    if isForbiddenImport imp.module then
+      report "forbiddenImport" imp.module m s!"direct import of {imp.module} is forbidden"
+  let mut seenExt : NameSet := {}
+  for (extName, ents) in data.entries do
+    if seenExt.contains extName && extName != exportedAxiomsExtName then
+      report "duplicateExtensionEntries" extName m
+        s!"duplicate ModuleData.entries extension key {extName}"
+    seenExt := seenExt.insert extName
+    if !ents.isEmpty && !allowedCompiledExtensions.contains extName then
+      report "forbiddenCompiledExtension" extName m
+        s!"{ents.size} entr(ies) for extension {extName} outside the allowed compiled-extension set"
+  -- `metaExt`: every tag must mark a local, `Lean.Syntax`-typed `autoParam`
+  -- tactic helper.
+  if let some bm := bm? then
+    for t in bm.metaTaggedNames do
+      let localHelper := origin? env t == some m && isAutoParamHelperName t &&
+        (match env.find? t with
+         | some (.defnInfo dv) => dv.type == mkConst ``Lean.Syntax && dv.safety == .safe
+         | _ => false)
+      unless localHelper do
+        report "forbiddenCompiledExtension" t m
+          s!"metaExt tag on {t} is not a local autoParam tactic helper"
+  -- `export` aliases.
+  let isTrustedMod := m.getRoot == `Trusted
+  for (a, t) in aliasExtension.getModuleEntries env i do
+    if !compiledDeclNameAdmitted m a then
+      report "forbiddenExport" a m s!"malformed export alias name {a}"
+    let ar := a.getRoot
+    if (!isTrustedMod && ar == `Trusted) || ar == `Init || ar == `Std || ar == `Lean ||
+        reservedRootSquat m a then
+      report "forbiddenExport" a m s!"export alias {a} squats reserved root {ar}"
+    match env.find? t with
+    | none => report "forbiddenExport" a m s!"export alias {a} targets unknown constant {t}"
+    | some tci =>
+      if isUnsafeOrPartialTarget env t tci then
+        report "forbiddenExport" a m s!"export alias {a} targets unsafe/partial constant {t}"
+      if isForbiddenCompiledTarget t || isForbiddenCompiledTarget a then
+        report "forbiddenExport" a m s!"export alias {a} targets forbidden constant {t}"
+  -- `simp` and `instance` attribute targets.
+  let checkAttrTarget (lbl : String) (t : Name) : AuditM Unit := do
+    match env.find? t with
+    | none => report "forbiddenAttributeTarget" t m s!"{lbl} entry targets unknown constant {t}"
+    | some tci =>
+      if isUnsafeOrPartialTarget env t tci then
+        report "forbiddenAttributeTarget" t m s!"{lbl} entry targets unsafe/partial constant {t}"
+      if isForbiddenCompiledTarget t then
+        report "forbiddenAttributeTarget" t m s!"{lbl} entry targets forbidden constant {t}"
+  for e in Meta.simpExtension.ext.getModuleEntries env i ++ Meta.simpExtension.ext.getModuleIREntries env i do
+    let ent : Meta.SimpEntry := match e with
+      | ScopedEnvExtension.Entry.global a => a
+      | ScopedEnvExtension.Entry.scoped _ a => a
+    match ent with
+    | .thm thm =>
+      match thm.origin with
+      | .decl d .. => checkAttrTarget "simp" d
+      | _ => pure ()
+    | .toUnfold d => checkAttrTarget "simp" d
+    | .toUnfoldThms d thms =>
+      checkAttrTarget "simp" d
+      for th in thms do checkAttrTarget "simp" th
+  for e in Meta.instanceExtension.ext.getModuleEntries env i ++ Meta.instanceExtension.ext.getModuleIREntries env i do
+    let ent := match e with | .global a => a | .scoped _ a => a
+    if let some g := ent.globalName? then checkAttrTarget "instance" g
+
+/-- Exact kernel equality between a replay candidate and the constant the kernel
+stored for it. -/
+def kernelConstExactEq : ConstantInfo → ConstantInfo → Bool
+  | .axiomInfo a, .axiomInfo b => a == b
+  | .defnInfo a, .defnInfo b => a == b
+  | .thmInfo a, .thmInfo b => a == b
+  | .opaqueInfo a, .opaqueInfo b => a == b
+  | .inductInfo a, .inductInfo b =>
+    a.toConstantVal == b.toConstantVal && a.numParams == b.numParams &&
+      a.numIndices == b.numIndices && a.all == b.all && a.ctors == b.ctors &&
+      a.numNested == b.numNested && a.isRec == b.isRec && a.isUnsafe == b.isUnsafe &&
+      a.isReflexive == b.isReflexive
+  | .ctorInfo a, .ctorInfo b => a == b
+  | .recInfo a, .recInfo b => a == b
+  | _, _ => false
+
+/-- Replay candidates must be safe, non-partial, non-`.quotInfo` declarations
+(`Lean.Kernel.Environment.replay` silently skips `unsafe` / `partial`
+constants). -/
+def replaySafeCandidate (ci : ConstantInfo) : Bool :=
+  !ci.isUnsafe && !ci.isPartial && !(ci matches .quotInfo _)
+
 /-- Provenance, inventory, policy and replay checks over one loaded environment. -/
 def auditCore (req : Request) (env : Environment) (libDir : System.FilePath)
     (artMap : Std.HashMap Name (Array System.FilePath × Array System.FilePath))
@@ -6828,7 +7323,9 @@ def auditCore (req : Request) (env : Environment) (libDir : System.FilePath)
     let mod := env.header.modules[idx].module
     let data := env.header.moduleData[idx]!
     let tool := isToolchainName req.toolchainRoots mod
-    let base := (libDir / modRelPath mod)
+    let some rel := safeModRelPath? mod
+      | report "malformedModuleName" mod mod "loaded module name is not a well-formed module name"; report "unsafeModRelPath" mod mod "loaded module name has no well-formed artifact path"; continue
+    let base := (libDir / rel)
     if tool then
       let found? ← (show IO (Option System.FilePath) from do try pure (some (← Lean.findOLean mod)) catch _ => pure none)
       match found? with
@@ -7081,7 +7578,10 @@ def auditCore (req : Request) (env : Environment) (libDir : System.FilePath)
         localRoots := localRoots.insert m ((localRoots.getD m #[]).push n)
       else
         strictRoots := strictRoots.push n
-      unless isCompanion do replayLocals := replayLocals.insert n ci
+      -- V3: `Lean.Kernel.Environment.replay` silently skips `unsafe` /
+      -- `partial` constants, so they (and `.quotInfo`) never enter
+      -- `replayLocals`; each is already reported above.
+      unless isCompanion || !replaySafeCandidate ci do replayLocals := replayLocals.insert n ci
     seenExtraOwners ← checkModuleIR L i m data toolchainImplByTargets toolchainNames binMetaMap[m]? seenExtraOwners
   -- V-N6: independent Tarjan-SCC axiom closure cross-check against raw binary `exportedAxiomsExt`.
   match independentAxiomClosuresDetailed env tarjanRoots with
@@ -7251,15 +7751,56 @@ def auditCore (req : Request) (env : Environment) (libDir : System.FilePath)
     -- still covered by the token scan, so an identifier is missed only if both layers miss it.
     if forbiddenSourceIdentifier (stripComments text) then
       report "sourceForbiddenIdentifier" m m "_unsafe_rec appears outside comments"
+  -- V2/V4: structured names and the compiled module surface of every audited
+  -- module (reported after every pre-existing check so their diagnostics keep
+  -- their established order).
+  for m in nonToolchain do
+    let some i := modIdx[m]? | continue
+    let data := env.header.moduleData[i]!
+    checkCompiledModuleSurface L i m data binMetaMap[m]?
+    for ci in data.constants do
+      unless compiledDeclNameAdmitted m ci.name do
+        report "malformedDeclName" ci.name m s!"malformed compiled declaration name {repr ci.name}"
+      if reservedRootSquat m ci.name then
+        report "reservedRootSquat" ci.name m
+          s!"declaration {ci.name} squats reserved target root {ci.name.getRoot}"
+    for n in data.extraConstNames do
+      unless compiledDeclNameAdmitted m n (allowInnerUnsafeRec := true) do
+        report "malformedDeclName" n m s!"malformed compiled helper name {repr n}"
   -- Kernel replay of every non-toolchain declaration on the toolchain-only environment.
   let baseRoots := env.header.modules.filterMap fun (m : EffectiveImport) =>
     if toolchainProv.contains m.module then some m.module else none
   let mut replayed := false
   if (← get).violations.isEmpty then
     let base ← loadEnvironment req baseRoots
-    match ← (EIO.toBaseIO (base.toKernelEnv.replay replayLocals)) with
-    | .ok _ => replayed := true
-    | .error e => report "kernelReplayFailed" .anonymous .anonymous s!"kernel replay failed: {e}"
+    -- V3 pre-replay gate: no `unsafe` / `partial` / `.quotInfo` candidate and
+    -- no re-submission of a base constant (a duplicate theorem is otherwise
+    -- silently ignored by `replay`).
+    for (n, ci) in replayLocals.toList do
+      unless replaySafeCandidate ci do
+        report (if ci.isPartial then "partialReplayCandidate" else "unsafeReplayCandidate") n
+          ((origin? env n).getD .anonymous) "unsafe/partial/quotient declaration reached the replay set"
+      if base.contains n then
+        report "replayShadowsBase" n ((origin? env n).getD .anonymous)
+          "replay candidate re-submits a constant of the toolchain base environment"
+    if (← get).violations.isEmpty then
+      match ← (EIO.toBaseIO (base.toKernelEnv.replay replayLocals)) with
+      | .ok kenv =>
+        -- V3 post-replay completeness: every candidate is in the replayed
+        -- kernel environment with exact kernel equality (type, value, universe
+        -- parameters, safety, hints, mutual metadata, `numNested`, constructors
+        -- and recursor rules).
+        let mut complete := true
+        for (n, ci) in replayLocals.toList do
+          let ok := match kenv.find? n with
+            | some kci => kernelConstExactEq ci kci
+            | none => false
+          unless ok do
+            complete := false
+            report "replayIncomplete" n ((origin? env n).getD .anonymous)
+              "replayed kernel environment lacks or differs from the replay candidate"
+        replayed := complete
+      | .error e => report "kernelReplayFailed" .anonymous .anonymous s!"kernel replay failed: {e}"
   return (L, partsChecked, audited, replayed, replayLocals.size)
 
 /-- Load, check provenance, and audit. -/
@@ -7311,6 +7852,11 @@ def audit (req : Request) : IO Json := do
     ("constructiveModulesChecked", Lean.toJson st.constructiveModulesChecked),
     ("specStrengthChecksPassed", Lean.toJson st.specStrengthChecksPassed),
     ("axioms", Lean.toJson (sortNames st.reachedAxioms)),
+    ("axiomComponents", Json.arr <|
+      ((st.reachedAxioms.toArray.map fun n => (n.toString, n)).qsort (fun a b => a.1 < b.1)).map
+        fun (_, n) => Json.mkObj [
+          ("axiom", nameComponentsJson n),
+          ("module", nameComponentsJson ((origin? env n).getD .anonymous))]),
     ("localTestAxioms", Lean.toJson st.localAxioms.size),
     ("kernelConfirmedNativeAxioms", Lean.toJson (sortNames st.kernelConfirmedNative)),
     ("provisionalNativeAxioms", Lean.toJson (sortNames st.provisionalNative)),

@@ -67,7 +67,7 @@ OLEAN_RESULT_KEYS = frozenset({
     "intrinsicTagsChecked", "kernelTagConfirmations", "constructiveModulesChecked",
     "specStrengthChecksPassed", "axioms", "localTestAxioms",
     "kernelConfirmedNativeAxioms", "provisionalNativeAxioms", "replayedDeclarations", "replay",
-    "importMicros", "elapsedMicros"})
+    "importMicros", "elapsedMicros", "axiomComponents"})
 OLEAN_COUNT_KEYS = ("loadedModules", "artifactPartsChecked", "oleanFilesValidated", "privateNamesAudited",
                     "moduleConstantsAxiomSwept", "opaqueTheoremReadinessFlags",
                     "auditedDeclarations", "reachableDeclarations",
@@ -93,6 +93,33 @@ OLEAN_HARDENING_TAGS = frozenset({
     "shadowedConstant",
     "forgedExportedAxioms",
     "nanodaNatXorPropextMismatch",
+})
+# Structured-name, compiled-surface, and strict-replay diagnostic tags emitted
+# by `OleanEnvAuditor` and `TrustedBoundary` (`ammkrn/nanoda_lib#94`,
+# `google/zerocopy#4492`, `google/zerocopy#4703`,
+# `Lean.Kernel.Environment.replay`). Kept separate from the pinned V-Q1..V-N6
+# set above; every tag in either set fails closed with exit code 1 (policy
+# violation).
+OLEAN_STRUCTURED_HARDENING_TAGS = frozenset({
+    "malformedModuleName",
+    "malformedDeclName",
+    "unsafeModRelPath",
+    "duplicateExtensionEntries",
+    "forbiddenCompiledExtension",
+    "forbiddenExport",
+    "forbiddenAttributeTarget",
+    "forbiddenImport",
+    "reservedRootSquat",
+    "unsafeReplayCandidate",
+    "partialReplayCandidate",
+    "replayShadowsBase",
+    "replayIncomplete",
+    "malformedScope",
+    "malformedRootOrPrivate",
+    "forbiddenNamespaceRef",
+    "forbiddenPureOrUtilIdent",
+    "forbiddenPanicRef",
+    "forbiddenTermKind",
 })
 _DIAGNOSTIC_TAG_RE = re.compile(r"\[([A-Za-z][A-Za-z0-9_]*)\]")
 SPEC_CHECK_ALLOWED_KEYS = frozenset({
@@ -939,8 +966,113 @@ def extract_diagnostic_tags(message: str) -> tuple[str, ...]:
 
 
 def has_hardening_policy_tag(message: str) -> bool:
-    """Whether `message` carries any recognized V-Q1..V-N6 hardening diagnostic tag."""
-    return any(tag in OLEAN_HARDENING_TAGS for tag in extract_diagnostic_tags(message))
+    """Whether `message` carries any recognized V-Q1..V-N6 or structured-name/surface/replay
+    hardening diagnostic tag."""
+    return any(tag in OLEAN_HARDENING_TAGS or tag in OLEAN_STRUCTURED_HARDENING_TAGS
+               for tag in extract_diagnostic_tags(message))
+
+
+def _reject_json_constant(token: str):
+    raise ValueError(f"non-finite JSON constant {token}")
+
+
+def _reject_duplicate_keys(pairs):
+    out = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON object key {key!r}")
+        out[key] = value
+    return out
+
+
+def strict_json_loads(text: str):
+    """Parse auditor JSON strictly: duplicate object keys and `NaN`/`Infinity` are rejected (a
+    later duplicate `"axioms"` key must never silently replace an earlier one)."""
+    return json.loads(text, object_pairs_hook=_reject_duplicate_keys, parse_constant=_reject_json_constant)
+
+
+# Characters never admitted in a structured name component (mirrors
+# `isForbiddenNameChar` in `OleanEnvAuditor.lean` / `TrustedBoundary.lean`).
+_FORBIDDEN_NAME_CHAR_RANGES = (
+    (0x00, 0x1F), (0x7F, 0xA0), (0xAD, 0xAD), (0x34F, 0x34F), (0x61C, 0x61C), (0x115F, 0x1160),
+    (0x17B4, 0x17B5), (0x180E, 0x180E), (0x2000, 0x200F), (0x2028, 0x202F), (0x205F, 0x206F),
+    (0x3000, 0x3000), (0x3164, 0x3164), (0xFE00, 0xFE0F), (0xFEFF, 0xFEFF), (0xFFA0, 0xFFA0),
+    (0xFFF0, 0xFFFB), (0xE0000, 0xE0FFF))
+_FORBIDDEN_NAME_CHARS = frozenset(".\\/«»✝ ")
+_RESERVED_NAME_SEGMENTS = frozenset({
+    "_root_", "_private", "_hyg", "_hygCtx", "_@", "_unsafe_rec", "_inaccessible", "_kernel_fresh"})
+
+
+def _forbidden_name_char(ch: str) -> bool:
+    cp = ord(ch)
+    return ch in _FORBIDDEN_NAME_CHARS or any(lo <= cp <= hi for lo, hi in _FORBIDDEN_NAME_CHAR_RANGES)
+
+
+def canonical_name_segment(seg) -> bool:
+    """A plain identifier name component: non-empty string, not starting with a digit or `'`, no
+    forbidden characters, and not a reserved internal component (`Name.num` is never a string)."""
+    if not isinstance(seg, str) or not seg or seg in _RESERVED_NAME_SEGMENTS:
+        return False
+    if seg[0].isdigit() or seg[0] in "'!?":
+        return False
+    for ch in seg:
+        if _forbidden_name_char(ch):
+            return False
+        if not (ch.isalnum() or ch in "_'!?" or ord(ch) >= 0x80):
+            return False
+    return True
+
+
+def parse_canonical_name(text) -> tuple[str, ...] | None:
+    """Strict structured parse of a dotted policy name (`"Quot.sound"` -> `("Quot", "sound")`);
+    `None` for guillemets, empty / numeric / reserved components, or forbidden characters."""
+    if not isinstance(text, str) or not text:
+        return None
+    parts = tuple(text.split("."))
+    return parts if all(canonical_name_segment(p) for p in parts) else None
+
+
+def structured_axiom_policy(lock_axioms) -> frozenset:
+    """`{(axiom components, module components)}` parsed strictly from the foundation lock."""
+    policy = set()
+    for entry in lock_axioms:
+        if not (isinstance(entry, list) and len(entry) == 2):
+            raise Failure(2, "lock", "malformed foundation lock axiom entry")
+        axiom, module = parse_canonical_name(entry[0]), parse_canonical_name(entry[1])
+        if axiom is None or module is None:
+            raise Failure(2, "lock", f"[malformedDeclName] non-canonical foundation lock axiom {entry!r}")
+        policy.add((axiom, module))
+    return frozenset(policy)
+
+
+def validate_axiom_components(result: dict, lock_axioms, phase: str) -> None:
+    """Verify the auditor's structured `"axiomComponents"` against the parsed lock policy and its
+    flat `"axioms"` list: exact `{"axiom": [...], "module": [...]}` objects of canonical string
+    components, every pair in the policy, no duplicates, sorted, and the same axiom set as
+    `"axioms"` (closing `ammkrn/nanoda_lib#94` single-component `Name.str .anonymous "Quot.sound"`
+    collisions that a flat-string comparison cannot see)."""
+    policy = structured_axiom_policy(lock_axioms)
+    comps = result.get("axiomComponents")
+    require(isinstance(comps, list), phase, "[malformedDeclName] missing structured axiomComponents")
+    seen = []
+    for item in comps:
+        require(isinstance(item, dict) and set(item) == {"axiom", "module"}
+                and isinstance(item["axiom"], list) and isinstance(item["module"], list)
+                and item["axiom"] and item["module"]
+                and all(canonical_name_segment(seg) for seg in item["axiom"])
+                and all(canonical_name_segment(seg) for seg in item["module"]),
+                phase, f"[malformedDeclName] malformed axiomComponents entry {item!r}")
+        pair = (tuple(item["axiom"]), tuple(item["module"]))
+        require(pair in policy, phase, f"[unapprovedAxiom] axiomComponents entry {item!r} outside the locked policy")
+        seen.append(pair)
+    axioms = result.get("axioms")
+    require(isinstance(axioms, list) and all(isinstance(a, str) for a in axioms), phase,
+            "[malformedDeclName] malformed axioms list")
+    names = [".".join(axiom) for axiom, _ in seen]
+    require(len(seen) == len(set(seen)) and len(names) == len(set(names))
+            and names == sorted(names) and sorted(names) == sorted(axioms)
+            and all(parse_canonical_name(a) is not None for a in axioms),
+            phase, "[malformedDeclName] axiomComponents disagree with the flat axioms list")
 
 
 def filter_primitive_targets(primitive_targets, reachable_consts) -> list[str]:
@@ -1521,7 +1653,7 @@ class Checker:
             cache_file = self.cache_dir / "inspect" / f"{mode}-{cache_key}.json"
             if _trusted_cache_tree(self.cache_dir, cache_file):
                 try:
-                    cached_result = json.loads(cache_file.read_text())
+                    cached_result = strict_json_loads(cache_file.read_text())
                     if isinstance(cached_result, dict):
                         self.validate_result(mode, cached_result, fields)
                         return cached_result
@@ -1553,7 +1685,7 @@ class Checker:
             self.budget()
             if self.last_status and self.last_status["returncode"] in (1, 2) and not self.last_status["timeout"] and result_path.is_file():
                 try:
-                    response = json.loads(result_path.read_text())
+                    response = strict_json_loads(result_path.read_text())
                 except (ValueError, OSError):
                     raise failure
                 if (isinstance(response, dict) and set(response) == {"ok", "category", "message"}
@@ -1566,7 +1698,7 @@ class Checker:
                 raise Failure(1, mode, str(failure)) from failure
             raise
         try:
-            response = json.loads(result_path.read_text())
+            response = strict_json_loads(result_path.read_text())
         except (ValueError, OSError) as error:
             raise Failure(2, mode, f"missing/malformed inspector result: {error}") from error
         if not isinstance(response, dict) or set(response) != {"ok", "result"} or response["ok"] is not True or not isinstance(response["result"], dict):
@@ -1606,7 +1738,7 @@ class Checker:
             require(result == {"graphTests": True}, mode, "invalid graph-test observation")
         elif mode == "audit":
             require(set(result) == {"graph", "declarations", "kernelDeclarations", "compilerOnlyNames",
-                                   "reachableDeclarations", "axioms", "replay"}
+                                   "reachableDeclarations", "axioms", "axiomComponents", "replay"}
                     and valid_graph(result["graph"]) and result["replay"] is True
                     and isinstance(result["declarations"], list)
                     and all(type(result[k]) is int and result[k] >= 0
@@ -1629,6 +1761,7 @@ class Checker:
                     and isinstance(result["axioms"], list)
                     and all(isinstance(n, str) and n in {a[0] for a in self.lock["axioms"]} for n in result["axioms"])
                     and len(result["axioms"]) == len(set(result["axioms"])), mode, "inconsistent audit counts/axioms")
+            validate_axiom_components(result, self.lock["axioms"], mode)
         elif mode == "downstream-audit":
             expected_downstream = (fields["theory"] + fields["examples"]
                                    + fields["claimModules"] + fields["testModules"])
@@ -1659,6 +1792,10 @@ class Checker:
                     and len(result["axioms"]) == len(set(result["axioms"]))
                     and (result["localTestAxioms"] == 0 or bool(fields.get("localAxiomModules"))),
                     mode, "invalid compiled-environment audit observation")
+            validate_axiom_components(result, self.lock["axioms"], mode)
+            require(fields.get("allowClassicalChoice", True)
+                    or all(item["axiom"] != ["Classical", "choice"] for item in result["axiomComponents"]),
+                    mode, "Classical.choice reached under constructive policy")
         elif mode.startswith("inductive-replay"):
             require(set(result) == {"inductiveConstants", "replayedConstants"}
                     and all(type(v) is int and v >= 0 for v in result.values()), mode, "invalid inductive-replay observation")
@@ -1943,6 +2080,7 @@ class Checker:
                 and isinstance(self.lock["axioms"], list)
                 and all(isinstance(a, list) and len(a) == 2 and all(isinstance(n, str) and n for n in a)
                         for a in self.lock["axioms"]), "lock", "malformed foundation lock")
+        structured_axiom_policy(self.lock["axioms"])
         if toolchain_text != TOOLCHAIN:
             raise Failure(1, "lock", "lean-toolchain differs from lock")
         regular(self.lean, "toolchain")
