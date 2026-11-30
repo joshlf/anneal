@@ -1785,6 +1785,459 @@ theorem lookupBorrow_invalidateDerefWriteBorrowsWithLayouts_disjoint
     dsimp only
     exact lookupBorrow_invalidateTreeBorrowsAtProj_disjoint hE' hDisj
 
+/-! ### `BorrowsDisjointFromDepthV2026` Preservation Across Deref & Proj Writes
+& Sibling-Field Borrow Preservation (`[adv Ep2-A3]`) -/
+
+private theorem applyTreeBorrowTransition_targetFrameDepth (entry : BorrowEntry)
+    (outcome : TreeBorrowTransition) :
+    (applyTreeBorrowTransition entry outcome).targetFrameDepth =
+      entry.targetFrameDepth := by
+  cases outcome <;> rfl
+
+private theorem applyTreeBorrowTransition_targetLocal (entry : BorrowEntry)
+    (outcome : TreeBorrowTransition) :
+    (applyTreeBorrowTransition entry outcome).targetLocal =
+      entry.targetLocal := by
+  cases outcome <;> rfl
+
+private theorem updateBorrowPerm_targetLocal (entry : BorrowEntry)
+    (loc : Local) (wTag : Option Nat) (depth : Nat) :
+    (updateBorrowPerm entry loc wTag depth).targetLocal =
+      entry.targetLocal := by
+  unfold updateBorrowPerm
+  cases Bool.and (Nat.beq entry.targetFrameDepth depth)
+      (Nat.beq entry.targetLocal loc) with
+  | false => rfl
+  | true => exact applyTreeBorrowTransition_targetLocal entry _
+
+private theorem updateBorrowPermAtProj_targetLocal (entry : BorrowEntry)
+    (loc : Local) (wTag : Option Nat) (wProj : List ProjectionElem)
+    (wOff wLen depth : Nat) :
+    (updateBorrowPermAtProj entry loc wTag wProj wOff wLen depth).targetLocal =
+      entry.targetLocal := by
+  unfold updateBorrowPermAtProj
+  cases Bool.and (Nat.beq entry.targetFrameDepth depth)
+      (Nat.beq entry.targetLocal loc) with
+  | false => rfl
+  | true =>
+    cases treeBorrowWriterRelatedness entry wTag with
+    | localAccess => exact applyTreeBorrowTransition_targetLocal entry _
+    | foreignAccess =>
+      cases borrowEntryOverlapsWrite entry wProj wOff wLen with
+      | false => rfl
+      | true => exact applyTreeBorrowTransition_targetLocal entry _
+
+private theorem updateBorrowPerm_targetFrameDepth (entry : BorrowEntry)
+    (loc : Local) (wTag : Option Nat) (depth : Nat) :
+    (updateBorrowPerm entry loc wTag depth).targetFrameDepth =
+      entry.targetFrameDepth := by
+  unfold updateBorrowPerm
+  cases Bool.and (Nat.beq entry.targetFrameDepth depth)
+      (Nat.beq entry.targetLocal loc) with
+  | false => rfl
+  | true => exact applyTreeBorrowTransition_targetFrameDepth entry _
+
+private theorem updateBorrowPermAtProj_targetFrameDepth (entry : BorrowEntry)
+    (loc : Local) (wTag : Option Nat) (wProj : List ProjectionElem)
+    (wOff wLen depth : Nat) :
+    (updateBorrowPermAtProj entry loc wTag wProj wOff wLen depth).targetFrameDepth =
+      entry.targetFrameDepth := by
+  unfold updateBorrowPermAtProj
+  cases Bool.and (Nat.beq entry.targetFrameDepth depth)
+      (Nat.beq entry.targetLocal loc) with
+  | false => rfl
+  | true =>
+    cases treeBorrowWriterRelatedness entry wTag with
+    | localAccess => exact applyTreeBorrowTransition_targetFrameDepth entry _
+    | foreignAccess =>
+      cases borrowEntryOverlapsWrite entry wProj wOff wLen with
+      | false => rfl
+      | true => exact applyTreeBorrowTransition_targetFrameDepth entry _
+
+/-- Every borrow entry in `bs` satisfies a target `(depth, local)` predicate
+`P` (`[adv Ep2-A3]`). Preserved across all borrow-invalidation and frame-pop
+transitions because those transitions modify only `BorrowEntry.perm`. -/
+def BorrowsTargetPredV2026 (P : Nat → Local → Prop)
+    (bs : List BorrowEntry) : Prop :=
+  ∀ e, e ∈ bs → P e.targetFrameDepth e.targetLocal
+
+theorem hasProtectedWriteConflict_eq_false_of_disjointTarget
+    {depth : Nat} {prots : List Nat} {loc : Local} {wTag : Option Nat}
+    {wProj : List ProjectionElem} {wOff wLen : Nat} :
+    ∀ {bs : List BorrowEntry},
+      BorrowsTargetPredV2026 (fun d l => d ≠ depth ∨ l ≠ loc) bs →
+      hasProtectedWriteConflict bs prots loc wTag wProj wOff wLen depth = false
+  | [], _ => rfl
+  | entry :: rest, hP => by
+    unfold hasProtectedWriteConflict
+    have hDisj : entry.targetFrameDepth ≠ depth ∨ entry.targetLocal ≠ loc :=
+      hP entry (.head _)
+    cases hDisj with
+    | inl hD =>
+      rw [nat_beq_false_of_ne_v2026 hD]
+      dsimp only [Bool.and]
+      exact hasProtectedWriteConflict_eq_false_of_disjointTarget
+        (fun e he => hP e (.tail _ he))
+    | inr hL =>
+      rw [nat_beq_false_of_ne_v2026 hL, Bool.and_false]
+      dsimp only [Bool.and]
+      exact hasProtectedWriteConflict_eq_false_of_disjointTarget
+        (fun e he => hP e (.tail _ he))
+
+theorem borrowsTargetPred_invalidateConflictingBorrows
+    {P : Nat → Local → Prop} {loc depth : Nat} {wTag : Option Nat} :
+    ∀ {bs : List BorrowEntry},
+      BorrowsTargetPredV2026 P bs →
+      BorrowsTargetPredV2026 P (invalidateConflictingBorrows bs loc wTag depth)
+  | [], _ => fun _ he => by cases he
+  | entry :: rest, hP => by
+    intro e he
+    unfold invalidateConflictingBorrows at he
+    cases he with
+    | head =>
+      rw [updateBorrowPerm_targetFrameDepth, updateBorrowPerm_targetLocal]
+      exact hP entry (.head _)
+    | tail _ he' =>
+      exact borrowsTargetPred_invalidateConflictingBorrows
+        (fun x hx => hP x (.tail _ hx)) e he'
+
+theorem borrowsTargetPred_invalidateConflictingBorrowsAtProj
+    {P : Nat → Local → Prop} {loc wOff wLen depth : Nat} {wTag : Option Nat}
+    {wProj : List ProjectionElem} :
+    ∀ {bs : List BorrowEntry},
+      BorrowsTargetPredV2026 P bs →
+      BorrowsTargetPredV2026 P
+        (invalidateConflictingBorrowsAtProj bs loc wTag wProj wOff wLen depth)
+  | [], _ => fun _ he => by cases he
+  | entry :: rest, hP => by
+    intro e he
+    unfold invalidateConflictingBorrowsAtProj at he
+    cases he with
+    | head =>
+      rw [updateBorrowPermAtProj_targetFrameDepth,
+        updateBorrowPermAtProj_targetLocal]
+      exact hP entry (.head _)
+    | tail _ he' =>
+      exact borrowsTargetPred_invalidateConflictingBorrowsAtProj
+        (fun x hx => hP x (.tail _ hx)) e he'
+
+theorem borrowsTargetPred_invalidateTreeBorrowsAtProj
+    {P : Nat → Local → Prop} {all : List BorrowEntry}
+    {loc wOff wLen depth : Nat} {wTag : Option Nat}
+    {wProj : List ProjectionElem} :
+    ∀ {bs : List BorrowEntry},
+      BorrowsTargetPredV2026 P bs →
+      BorrowsTargetPredV2026 P
+        (invalidateTreeBorrowsAtProj all bs loc wTag wProj wOff wLen depth)
+  | [], _ => fun _ he => by cases he
+  | entry :: rest, hP => by
+    intro e he
+    unfold invalidateTreeBorrowsAtProj at he
+    cases he with
+    | head =>
+      unfold updateBorrowPermTreeAtProj
+      rw [updateBorrowPermAtProj_targetFrameDepth,
+        updateBorrowPermAtProj_targetLocal]
+      exact hP entry (.head _)
+    | tail _ he' =>
+      exact borrowsTargetPred_invalidateTreeBorrowsAtProj
+        (fun x hx => hP x (.tail _ hx)) e he'
+
+theorem borrowsTargetPred_disableFrameBorrows
+    {P : Nat → Local → Prop} {depth nLocals : Nat} :
+    ∀ {bs : List BorrowEntry},
+      BorrowsTargetPredV2026 P bs →
+      BorrowsTargetPredV2026 P (disableFrameBorrows bs depth nLocals)
+  | [], _ => fun _ he => by cases he
+  | entry :: rest, hP => by
+    intro e he
+    unfold disableFrameBorrows at he
+    cases hC : Bool.and (Nat.beq entry.targetFrameDepth depth)
+        (Nat.blt entry.targetLocal nLocals) with
+    | true =>
+      rw [hC] at he
+      dsimp only at he
+      cases he with
+      | head => exact hP entry (.head _)
+      | tail _ he' =>
+        exact borrowsTargetPred_disableFrameBorrows
+          (fun x hx => hP x (.tail _ hx)) e he'
+    | false =>
+      rw [hC] at he
+      dsimp only at he
+      cases he with
+      | head => exact hP entry (.head _)
+      | tail _ he' =>
+        exact borrowsTargetPred_disableFrameBorrows
+          (fun x hx => hP x (.tail _ hx)) e he'
+
+theorem borrowsTargetPred_invalidateDerefWriteBorrows
+    {P : Nat → Local → Prop} {locals₁ : List LocalSlot}
+    {bs : List BorrowEntry} {dst : Place} {restProj : List ProjectionElem}
+    {callerLocals : List LocalSlot} {callStack : List SavedCallerFrame}
+    {ptrVal : ProvenancePtr} {ptrSz : Nat} {entry : BorrowEntry}
+    (hPtr : get? locals₁ dst.local_ = some (.init (.ptr ptrVal ptrSz)))
+    (hLook : lookupBorrow bs ptrVal.tag = some entry)
+    (hP : BorrowsTargetPredV2026 P bs) :
+    BorrowsTargetPredV2026 P
+      (invalidateDerefWriteBorrows locals₁ bs dst restProj callerLocals
+        callStack) := by
+  match bs, hLook, hP with
+  | [], h, _ => cases h
+  | [_], hL, hD =>
+    unfold invalidateDerefWriteBorrows
+    dsimp only
+    rw [hPtr]
+    dsimp only [extractDerefPtrVal?]
+    rw [hL]
+    dsimp only
+    cases resolveDerefWriteFullProj locals₁ locals₁ (.ptr ptrVal ptrSz) entry
+        restProj callerLocals callStack with
+    | nil =>
+      cases Nat.beq entry.rangeLen 0 with
+      | true => exact borrowsTargetPred_invalidateConflictingBorrows hD
+      | false => exact borrowsTargetPred_invalidateConflictingBorrowsAtProj hD
+    | cons _ _ =>
+      exact borrowsTargetPred_invalidateConflictingBorrowsAtProj hD
+  | _ :: _ :: _, hL, hD =>
+    unfold invalidateDerefWriteBorrows
+    dsimp only
+    rw [hPtr]
+    dsimp only [extractDerefPtrVal?]
+    rw [hL]
+    dsimp only
+    exact borrowsTargetPred_invalidateTreeBorrowsAtProj hD
+
+theorem borrowsTargetPred_invalidateDerefWriteBorrowsWithLayouts
+    {P : Nat → Local → Prop} {decls : List LocalDecl} {layouts : LayoutTable}
+    {locals₁ : List LocalSlot} {bs : List BorrowEntry} {dst : Place}
+    {restProj : List ProjectionElem} {callStack : List SavedCallerFrame}
+    {ptrVal : ProvenancePtr} {ptrSz : Nat} {entry : BorrowEntry}
+    (hPtr : get? locals₁ dst.local_ = some (.init (.ptr ptrVal ptrSz)))
+    (hLook : lookupBorrow bs ptrVal.tag = some entry)
+    (hP : BorrowsTargetPredV2026 P bs) :
+    BorrowsTargetPredV2026 P
+      (invalidateDerefWriteBorrowsWithLayouts decls layouts locals₁ bs dst
+        restProj callStack) := by
+  match bs, hLook, hP with
+  | [], h, _ => cases h
+  | [_], hL, hD =>
+    unfold invalidateDerefWriteBorrowsWithLayouts
+    dsimp only
+    rw [hPtr]
+    dsimp only [extractDerefPtrVal?]
+    rw [hL]
+    dsimp only
+    cases resolveDerefBorrowWriteFullProj decls layouts entry.targetLocal
+        (resolveDerefWriteFullProj locals₁ locals₁ (.ptr ptrVal ptrSz) entry
+          restProj .nil callStack) with
+    | nil =>
+      cases Nat.beq entry.rangeLen 0 with
+      | true => exact borrowsTargetPred_invalidateConflictingBorrows hD
+      | false => exact borrowsTargetPred_invalidateConflictingBorrowsAtProj hD
+    | cons _ _ =>
+      exact borrowsTargetPred_invalidateConflictingBorrowsAtProj hD
+  | _ :: _ :: _, hL, hD =>
+    unfold invalidateDerefWriteBorrowsWithLayouts
+    dsimp only
+    rw [hPtr]
+    dsimp only [extractDerefPtrVal?]
+    rw [hL]
+    dsimp only
+    exact borrowsTargetPred_invalidateTreeBorrowsAtProj hD
+
+theorem borrowsDisjointFromDepth_invalidateConflictingBorrows
+    {d loc depth : Nat} {wTag : Option Nat} :
+    ∀ {bs : List BorrowEntry},
+      BorrowsDisjointFromDepthV2026 d bs →
+      BorrowsDisjointFromDepthV2026 d
+        (invalidateConflictingBorrows bs loc wTag depth)
+  | [], _ => fun _ he => by cases he
+  | entry :: rest, hDisj => by
+    intro e he
+    unfold invalidateConflictingBorrows at he
+    cases he with
+    | head =>
+      rw [updateBorrowPerm_targetFrameDepth]
+      exact hDisj entry (.head _)
+    | tail _ he' =>
+      exact borrowsDisjointFromDepth_invalidateConflictingBorrows
+        (fun x hx => hDisj x (.tail _ hx)) e he'
+
+theorem borrowsDisjointFromDepth_invalidateConflictingBorrowsAtProj
+    {d loc wOff wLen depth : Nat} {wTag : Option Nat}
+    {wProj : List ProjectionElem} :
+    ∀ {bs : List BorrowEntry},
+      BorrowsDisjointFromDepthV2026 d bs →
+      BorrowsDisjointFromDepthV2026 d
+        (invalidateConflictingBorrowsAtProj bs loc wTag wProj wOff wLen depth)
+  | [], _ => fun _ he => by cases he
+  | entry :: rest, hDisj => by
+    intro e he
+    unfold invalidateConflictingBorrowsAtProj at he
+    cases he with
+    | head =>
+      rw [updateBorrowPermAtProj_targetFrameDepth]
+      exact hDisj entry (.head _)
+    | tail _ he' =>
+      exact borrowsDisjointFromDepth_invalidateConflictingBorrowsAtProj
+        (fun x hx => hDisj x (.tail _ hx)) e he'
+
+theorem borrowsDisjointFromDepth_invalidateTreeBorrowsAtProj
+    {all : List BorrowEntry} {d loc wOff wLen depth : Nat}
+    {wTag : Option Nat} {wProj : List ProjectionElem} :
+    ∀ {bs : List BorrowEntry},
+      BorrowsDisjointFromDepthV2026 d bs →
+      BorrowsDisjointFromDepthV2026 d
+        (invalidateTreeBorrowsAtProj all bs loc wTag wProj wOff wLen depth)
+  | [], _ => fun _ he => by cases he
+  | entry :: rest, hDisj => by
+    intro e he
+    unfold invalidateTreeBorrowsAtProj at he
+    cases he with
+    | head =>
+      unfold updateBorrowPermTreeAtProj
+      rw [updateBorrowPermAtProj_targetFrameDepth]
+      exact hDisj entry (.head _)
+    | tail _ he' =>
+      exact borrowsDisjointFromDepth_invalidateTreeBorrowsAtProj
+        (fun x hx => hDisj x (.tail _ hx)) e he'
+
+/-- `[adv Ep2-A3]` `invalidateDerefWriteBorrows` preserves
+`BorrowsDisjointFromDepthV2026 d`, enabling `&mut` callee proofs under
+ARBITRARY non-empty `activeProtectors`. -/
+theorem borrowsDisjointFromDepth_invalidateDerefWriteBorrows
+    {d : Nat} {locals₁ : List LocalSlot} {bs : List BorrowEntry} {dst : Place}
+    {restProj : List ProjectionElem} {callerLocals : List LocalSlot}
+    {callStack : List SavedCallerFrame} {ptrVal : ProvenancePtr} {ptrSz : Nat}
+    {entry : BorrowEntry}
+    (hPtr : get? locals₁ dst.local_ = some (.init (.ptr ptrVal ptrSz)))
+    (hLook : lookupBorrow bs ptrVal.tag = some entry)
+    (hDisj : BorrowsDisjointFromDepthV2026 d bs) :
+    BorrowsDisjointFromDepthV2026 d
+      (invalidateDerefWriteBorrows locals₁ bs dst restProj callerLocals
+        callStack) := by
+  match bs, hLook, hDisj with
+  | [], h, _ => cases h
+  | [_], hL, hD =>
+    unfold invalidateDerefWriteBorrows
+    dsimp only
+    rw [hPtr]
+    dsimp only [extractDerefPtrVal?]
+    rw [hL]
+    dsimp only
+    cases resolveDerefWriteFullProj locals₁ locals₁ (.ptr ptrVal ptrSz) entry
+        restProj callerLocals callStack with
+    | nil =>
+      cases Nat.beq entry.rangeLen 0 with
+      | true => exact borrowsDisjointFromDepth_invalidateConflictingBorrows hD
+      | false => exact borrowsDisjointFromDepth_invalidateConflictingBorrowsAtProj hD
+    | cons _ _ =>
+      exact borrowsDisjointFromDepth_invalidateConflictingBorrowsAtProj hD
+  | _ :: _ :: _, hL, hD =>
+    unfold invalidateDerefWriteBorrows
+    dsimp only
+    rw [hPtr]
+    dsimp only [extractDerefPtrVal?]
+    rw [hL]
+    dsimp only
+    exact borrowsDisjointFromDepth_invalidateTreeBorrowsAtProj hD
+
+/-- `[adv Ep2-A3]` Layout-aware variant of
+`borrowsDisjointFromDepth_invalidateDerefWriteBorrows`. -/
+theorem borrowsDisjointFromDepth_invalidateDerefWriteBorrowsWithLayouts
+    {d : Nat} {decls : List LocalDecl} {layouts : LayoutTable}
+    {locals₁ : List LocalSlot} {bs : List BorrowEntry} {dst : Place}
+    {restProj : List ProjectionElem} {callStack : List SavedCallerFrame}
+    {ptrVal : ProvenancePtr} {ptrSz : Nat} {entry : BorrowEntry}
+    (hPtr : get? locals₁ dst.local_ = some (.init (.ptr ptrVal ptrSz)))
+    (hLook : lookupBorrow bs ptrVal.tag = some entry)
+    (hDisj : BorrowsDisjointFromDepthV2026 d bs) :
+    BorrowsDisjointFromDepthV2026 d
+      (invalidateDerefWriteBorrowsWithLayouts decls layouts locals₁ bs dst
+        restProj callStack) := by
+  match bs, hLook, hDisj with
+  | [], h, _ => cases h
+  | [_], hL, hD =>
+    unfold invalidateDerefWriteBorrowsWithLayouts
+    dsimp only
+    rw [hPtr]
+    dsimp only [extractDerefPtrVal?]
+    rw [hL]
+    dsimp only
+    cases resolveDerefBorrowWriteFullProj decls layouts entry.targetLocal
+        (resolveDerefWriteFullProj locals₁ locals₁ (.ptr ptrVal ptrSz) entry
+          restProj .nil callStack) with
+    | nil =>
+      cases Nat.beq entry.rangeLen 0 with
+      | true => exact borrowsDisjointFromDepth_invalidateConflictingBorrows hD
+      | false => exact borrowsDisjointFromDepth_invalidateConflictingBorrowsAtProj hD
+    | cons _ _ =>
+      exact borrowsDisjointFromDepth_invalidateConflictingBorrowsAtProj hD
+  | _ :: _ :: _, hL, hD =>
+    unfold invalidateDerefWriteBorrowsWithLayouts
+    dsimp only
+    rw [hPtr]
+    dsimp only [extractDerefPtrVal?]
+    rw [hL]
+    dsimp only
+    exact borrowsDisjointFromDepth_invalidateTreeBorrowsAtProj hD
+
+/-- `[adv Ep2-A3]` `invalidateConflictingBorrowsAtProj` with `writerTag = .none`
+preserves lookup of ANY borrow whose projection/range does not overlap the write
+(`borrowEntryOverlapsWrite e wProj wOff wLen = false`), including borrows on a
+SIBLING FIELD of the very same aggregate local! -/
+theorem lookupBorrow_invalidateConflictingBorrowsAtProj_nonOverlap
+    {loc depth tag wOff wLen : Nat} {wProj : List ProjectionElem}
+    {e : BorrowEntry} :
+    ∀ {bs : List BorrowEntry},
+      lookupBorrow bs tag = some e →
+      borrowEntryOverlapsWrite e wProj wOff wLen = false →
+      lookupBorrow
+          (invalidateConflictingBorrowsAtProj bs loc .none wProj wOff wLen depth)
+          tag =
+        some e
+  | [], h, _ => by cases h
+  | entry :: rest, h, hNoOv => by
+    unfold lookupBorrow at h
+    unfold invalidateConflictingBorrowsAtProj
+    cases hTag : Nat.beq entry.tag tag with
+    | true =>
+      rw [hTag] at h
+      injection h with hE
+      subst hE
+      have hUpd : updateBorrowPermAtProj entry loc .none wProj wOff wLen depth =
+          entry := by
+        unfold updateBorrowPermAtProj
+        cases Bool.and (Nat.beq entry.targetFrameDepth depth)
+            (Nat.beq entry.targetLocal loc) with
+        | false => rfl
+        | true =>
+          dsimp only [treeBorrowWriterRelatedness]
+          rw [hNoOv]
+      unfold lookupBorrow
+      rw [hUpd, hTag]
+    | false =>
+      rw [hTag] at h
+      unfold lookupBorrow
+      rw [updateBorrowPermAtProj_tag, hTag]
+      exact lookupBorrow_invalidateConflictingBorrowsAtProj_nonOverlap h hNoOv
+
+/-- `[adv Ep2-A3]` Two distinct singleton field projections `.field otherIdx _`
+and `.field fIdx _` (`otherIdx ≠ fIdx`) do not overlap for an unranged write
+(`writeRangeLen = 0`). -/
+theorem borrowEntryOverlapsWrite_field_ne {e : BorrowEntry}
+    {otherIdx fIdx : FieldIdx} {otherTy fTy : Ty}
+    (hProj : e.targetProjection = [.field otherIdx otherTy])
+    (hNe : otherIdx ≠ fIdx) :
+    borrowEntryOverlapsWrite e [.field fIdx fTy] 0 0 = false := by
+  unfold borrowEntryOverlapsWrite
+  dsimp only [Nat.beq, Bool.not, Bool.and, projectionsOverlap]
+  rw [hProj]
+  dsimp only [stripTransparentProjections, normalizeSubsliceProjections,
+    projectionsOverlapAux]
+  rw [nat_beq_false_of_ne_v2026 hNe]
+
 /-- `writeReturnDestination` succeeds on a non-union projected field destination
 `⟨lid, [.field fIdx fTy]⟩` of an initialized aggregate local, updating ONLY
 field `fIdx` of local `lid` and leaving sibling fields and sibling locals
@@ -1864,6 +2317,14 @@ structure ReturnMemFieldV2026 (caller : SavedCallerFrame)
       (e.targetFrameDepth < length restStack ∨
         (e.targetFrameDepth = length restStack ∧
           e.targetLocal ≠ caller.destination.local_)) →
+      lookupBorrow memAfter.borrows tag = some e
+  siblingFieldBorrowsPreserved :
+    ∀ tag e otherIdx otherTy,
+      lookupBorrow memBefore.borrows tag = some e →
+      e.targetFrameDepth = length restStack →
+      e.targetLocal = caller.destination.local_ →
+      e.targetProjection = [.field otherIdx otherTy] →
+      otherIdx ≠ fIdx →
       lookupBorrow memAfter.borrows tag = some e
 
 /-- Direct callee-to-caller `.return_` step lemma + unguarded
@@ -1969,25 +2430,34 @@ theorem v2026Step_return_caller_proj_field_ok {rootBody calleeBody : CapturedMir
       seqGet?_set?_eq hSetField,
       fun k hk => seqGet?_set?_ne hSetField hk,
       fun j hNe => seqGet?_set?_ne hSetLocal hNe,
-      fun tag e hLook hDepth => ?_⟩
-    have hNotCalleeDepth : e.targetFrameDepth ≠ length (caller :: restStack) := by
-      have hLen : length (caller :: restStack) = length restStack + 1 := rfl
-      rw [hLen]
-      cases hDepth with
-      | inl hLt =>
-        exact Nat.ne_of_lt (Nat.lt_trans hLt (Nat.lt_succ_self _))
-      | inr hEq =>
-        rw [hEq.1]
+      fun tag e hLook hDepth => ?_,
+      fun tag e otherIdx otherTy hLook hDep _ hProj hNe => ?_⟩
+    · have hNotCalleeDepth : e.targetFrameDepth ≠ length (caller :: restStack) := by
+        have hLen : length (caller :: restStack) = length restStack + 1 := rfl
+        rw [hLen]
+        cases hDepth with
+        | inl hLt =>
+          exact Nat.ne_of_lt (Nat.lt_trans hLt (Nat.lt_succ_self _))
+        | inr hEq =>
+          rw [hEq.1]
+          exact Nat.ne_of_lt (Nat.lt_succ_self _)
+      have hAfterPop : lookupBorrow popMem.borrows tag = some e :=
+        lookupBorrow_disableFrameBorrows_other_depth hLook hNotCalleeDepth
+      have hDisj :
+          e.targetFrameDepth ≠ length restStack ∨
+            e.targetLocal ≠ caller.destination.local_ := by
+        cases hDepth with
+        | inl hLt => exact Or.inl (Nat.ne_of_lt hLt)
+        | inr hEq => exact Or.inr hEq.2
+      exact lookupBorrow_invalidateConflictingBorrowsAtProj_disjoint hAfterPop hDisj
+    · have hNotCalleeDepth : e.targetFrameDepth ≠ length (caller :: restStack) := by
+        have hLen : length (caller :: restStack) = length restStack + 1 := rfl
+        rw [hLen, hDep]
         exact Nat.ne_of_lt (Nat.lt_succ_self _)
-    have hAfterPop : lookupBorrow popMem.borrows tag = some e :=
-      lookupBorrow_disableFrameBorrows_other_depth hLook hNotCalleeDepth
-    have hDisj :
-        e.targetFrameDepth ≠ length restStack ∨
-          e.targetLocal ≠ caller.destination.local_ := by
-      cases hDepth with
-      | inl hLt => exact Or.inl (Nat.ne_of_lt hLt)
-      | inr hEq => exact Or.inr hEq.2
-    exact lookupBorrow_invalidateConflictingBorrowsAtProj_disjoint hAfterPop hDisj
+      have hAfterPop : lookupBorrow popMem.borrows tag = some e :=
+        lookupBorrow_disableFrameBorrows_other_depth hLook hNotCalleeDepth
+      exact lookupBorrow_invalidateConflictingBorrowsAtProj_nonOverlap hAfterPop
+        (borrowEntryOverlapsWrite_field_ne hProj hNe)
 
 /-! ### Foreign-Frame `&mut` Dereference Write Step Lemmas (`[adv Ep2-A2]`) -/
 

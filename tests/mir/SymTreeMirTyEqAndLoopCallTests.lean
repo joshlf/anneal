@@ -2415,8 +2415,10 @@ private def mutSymCallerBody : CapturedMir :=
     allocations := [] }
 
 /-- Caller-frame-quantified precondition for `setU8CalleeBody`: works for ANY
-`caller : SavedCallerFrame`, ANY `restStack`, ANY `callerMem`, ANY `targetLoc`,
-and ANY symbolic `v < 256` whose `&mut` pointer targets `(depth, targetLoc)`. -/
+`caller : SavedCallerFrame`, ANY `restStack`, ANY `callerMem` (including
+NON-EMPTY `activeProtectors`, `[adv Ep2-A3]`), ANY `targetLoc`, and ANY
+symbolic `v < 256` whose `&mut` pointer targets `(depth, targetLoc)` while all
+existing borrows are disjoint from the fresh callee frame depth. -/
 private def setU8Pre (targetLoc : Local) (args : List Value)
     (caller : SavedCallerFrame) (callerMem : Memory) : Prop :=
   ∃ (ptrVal : ProvenancePtr) (ptrSz : Nat) (entry : BorrowEntry) (v : Nat)
@@ -2429,19 +2431,20 @@ private def setU8Pre (targetLoc : Local) (args : List Value)
     get? caller.frame.locals targetLoc = some oldSlot ∧
     set? caller.frame.locals targetLoc (.init (.scalar ⟨v, 1⟩)) =
       some targetLocals' ∧
-    callerMem.activeProtectors = [] ∧
+    BorrowsDisjointFromDepthV2026 (length (caller :: callerMem.callStack))
+      callerMem.borrows ∧
     (let entryLocals : List LocalSlot :=
        [.uninit, .init (.ptr ptrVal ptrSz), .init (.scalar ⟨v, 1⟩)]
      let entryStk := caller :: callerMem.callStack
      let dst : Place := { local_ := 1, projection := [.deref] }
      evalCallerPlaceWrite entryLocals caller.frame.locals callerMem.borrows dst
-       (.scalar ⟨v, 1⟩) [] setU8CalleeBody.localDecls setU8CalleeBody.layouts
-       entryStk = .ok targetLocals' ∧
+       (.scalar ⟨v, 1⟩) callerMem.activeProtectors setU8CalleeBody.localDecls
+       setU8CalleeBody.layouts entryStk = .ok targetLocals' ∧
      derefWriteTreeUB entryLocals callerMem.borrows dst = false ∧
      (let dl := foreignFrameDeclsAndLayouts entryStk setU8CalleeBody.layouts
         (length callerMem.callStack) targetLoc
-      derefWriteUnionProtectorUB dl.1 dl.2 entryLocals callerMem.borrows []
-        dst [] entryStk = false))
+      derefWriteUnionProtectorUB dl.1 dl.2 entryLocals callerMem.borrows
+        callerMem.activeProtectors dst [] entryStk = false))
 
 /-- Caller-frame-quantified postcondition for `setU8CalleeBody`: ONLY caller
 local `targetLoc` may change (to `v`), `restStack` is unchanged, `retVal = ()`,
@@ -2471,7 +2474,10 @@ private def setU8Post (targetLoc : Local) (args : List Value)
       (e.targetFrameDepth < length callerMem.callStack ∨
         (e.targetFrameDepth = length callerMem.callStack ∧
           e.targetLocal ≠ targetLoc)) →
-      lookupBorrow memD.borrows tag = some e)
+      lookupBorrow memD.borrows tag = some e) ∧
+    (∀ P : Nat → Local → Prop,
+      BorrowsTargetPredV2026 P callerMem.borrows →
+      BorrowsTargetPredV2026 P memD.borrows)
 
 private theorem hasProtectedWriteConflict_nil_prots
     {loc : Local} {wTag : Option Nat} {wProj : List ProjectionElem}
@@ -2499,7 +2505,7 @@ private theorem setU8_callSummaryMutBounded (rootBody : CapturedMir)
       (fun _ _ _ => 2) := by
   intro args callerMem caller restStack hPre hDiv hStk
   obtain ⟨ptrVal, ptrSz, entry, v, oldSlot, targetLocals', hArgs, hv, hLook,
-    hDepth, hTLoc, hSlot, hSetT, hProts, hWrite, hTree, hUnion⟩ := hPre
+    hDepth, hTLoc, hSlot, hSetT, hDisjCallee, hWrite, hTree, hUnion⟩ := hPre
   subst hArgs
   subst hStk
   let entryLocals : List LocalSlot :=
@@ -2520,13 +2526,7 @@ private theorem setU8_callSummaryMutBounded (rootBody : CapturedMir)
           { local_ := 1, projection := [.deref] } (.scalar ⟨v, 1⟩)
           sEntry.memory.activeProtectors setU8CalleeBody.localDecls
           setU8CalleeBody.layouts entryStk =
-        .ok targetLocals' := by
-    change evalCallerPlaceWrite entryLocals caller.frame.locals callerMem.borrows
-      { local_ := 1, projection := [.deref] } (.scalar ⟨v, 1⟩)
-      callerMem.activeProtectors setU8CalleeBody.localDecls
-      setU8CalleeBody.layouts entryStk = .ok targetLocals'
-    rw [hProts]
-    exact hWrite
+        .ok targetLocals' := hWrite
   have hUnionE :
       let dl :=
         foreignFrameDeclsAndLayouts entryStk setU8CalleeBody.layouts
@@ -2541,7 +2541,8 @@ private theorem setU8_callSummaryMutBounded (rootBody : CapturedMir)
       derefWriteUnionProtectorUB dl.1 dl.2 entryLocals callerMem.borrows
         callerMem.activeProtectors { local_ := 1, projection := [.deref] }
         [] entryStk = false)
-    rw [hTLoc, hProts]
+    rw [hTLoc]
+    exact hUnion
   have ⟨hStep0, hFr0⟩ := v2026Step_assign_deref_caller_local_ok
     (rootBody := rootBody) (curBody := setU8CalleeBody)
     (s := sEntry) (ptrLoc := 1) (restProj := [])
@@ -2565,6 +2566,21 @@ private theorem setU8_callSummaryMutBounded (rootBody : CapturedMir)
     | _ :: _ =>
       invalidateDerefWriteBorrowsWithLayouts dl.1 dl.2 entryLocals
         callerMem.borrows { local_ := 1, projection := [.deref] } [] entryStk
+  have hPtrE : get? entryLocals ({ local_ := 1, projection := [.deref] } : Place).local_ =
+      some (.init (.ptr ptrVal ptrSz)) := rfl
+  have hDisj1 :
+      BorrowsDisjointFromDepthV2026 (length (caller' :: callerMem.callStack))
+        borrows1 := by
+    have hD0 :
+        BorrowsDisjointFromDepthV2026 (length (caller' :: callerMem.callStack))
+          callerMem.borrows := hDisjCallee
+    dsimp only [borrows1]
+    cases dl.1 with
+    | nil =>
+      exact borrowsDisjointFromDepth_invalidateDerefWriteBorrows hPtrE hLook hD0
+    | cons _ _ =>
+      exact borrowsDisjointFromDepth_invalidateDerefWriteBorrowsWithLayouts hPtrE
+        hLook hD0
   let mem1 : Memory :=
     { sEntry.memory with
       callStack := caller' :: callerMem.callStack
@@ -2578,7 +2594,6 @@ private theorem setU8_callSummaryMutBounded (rootBody : CapturedMir)
           { mem1 with
             borrows := invalidateConflictingBorrows mem1.borrows 0 .none
               (length (caller' :: callerMem.callStack)) }) := by
-    have hProts1 : mem1.activeProtectors = [] := hProts
     have hRv1 :
         evalRvalue s1.frame.locals
             (.use (.constant { ty := testUnitTy, val := .zeroSized }))
@@ -2586,9 +2601,8 @@ private theorem setU8_callSummaryMutBounded (rootBody : CapturedMir)
           .ok .unit entryLocals s1.memory := rfl
     have hNoProt1 :
         hasProtectedWriteConflict mem1.borrows mem1.activeProtectors 0 .none
-          .nil 0 0 (length mem1.callStack) = false := by
-      rw [hProts1]
-      exact hasProtectedWriteConflict_nil_prots _
+          .nil 0 0 (length mem1.callStack) = false :=
+      hasProtectedWriteConflict_eq_false_of_disjointDepth hDisj1
     exact v2026Step_assign_local (rootBody := rootBody)
       (curBody := setU8CalleeBody) rfl rfl rfl rfl rfl hRv1 rfl
       (fun h => by cases h) rfl hNoProt1
@@ -2597,14 +2611,15 @@ private theorem setU8_callSummaryMutBounded (rootBody : CapturedMir)
       { mem1 with
         borrows := invalidateConflictingBorrows mem1.borrows 0 .none
           (length (caller' :: callerMem.callStack)) }
+  have hDisj2 :
+      BorrowsDisjointFromDepthV2026 (length (caller' :: callerMem.callStack))
+        s2.memory.borrows :=
+    borrowsDisjointFromDepth_invalidateConflictingBorrows hDisj1
   have hDealloc :
       hasFrameDeallocProtectorConflict s2.memory.borrows
         s2.memory.activeProtectors (length (caller' :: callerMem.callStack))
-        (length s2.frame.locals) = false := by
-    change hasFrameDeallocProtectorConflict _ callerMem.activeProtectors _ _ = false
-    rw [hProts]
-    unfold hasFrameDeallocProtectorConflict
-    rfl
+        (length s2.frame.locals) = false :=
+    hasFrameDeallocProtectorConflict_eq_false_of_disjointDepth hDisj2
   have hSF : SavedFrameFramedV2026 (fun j => j = targetLoc) caller caller' :=
     SavedFrameFramedV2026.of_set? hSetT rfl
   have hFrEntry : FramedMemV2026 (fun _ => False) callerMem sEntry.memory :=
@@ -2624,36 +2639,45 @@ private theorem setU8_callSummaryMutBounded (rootBody : CapturedMir)
         s2 := by
     refine ⟨_, .unit, caller', callerMem.callStack, rfl, rfl, rfl, hDiv, rfl,
       rfl, rfl, rfl, rfl, hDealloc, rfl, ptrVal, ptrSz, v, rfl, hv, rfl, rfl,
-      hSF, seqGet?_set?_eq hSetT, hFrPop, ?_⟩
-    intro tag e hE hDep
-    have hNe : e.targetFrameDepth ≠ length (caller' :: callerMem.callStack) := by
-      have hLen : length (caller' :: callerMem.callStack) =
-          length callerMem.callStack + 1 := rfl
-      rw [hLen]
-      cases hDep with
-      | inl hLt => exact Nat.ne_of_lt (Nat.lt_trans hLt (Nat.lt_succ_self _))
-      | inr hEq => rw [hEq.1]; exact Nat.ne_of_lt (Nat.lt_succ_self _)
-    have hDisj : e.targetFrameDepth ≠ entry.targetFrameDepth ∨
-        e.targetLocal ≠ entry.targetLocal := by
-      rw [hDepth, hTLoc]
-      cases hDep with
-      | inl hLt => exact Or.inl (Nat.ne_of_lt hLt)
-      | inr hEq => exact Or.inr hEq.2
-    have hPtrE : get? entryLocals ({ local_ := 1, projection := [.deref] } : Place).local_ =
-        some (.init (.ptr ptrVal ptrSz)) := rfl
-    have hB1 : lookupBorrow borrows1 tag = some e := by
-      dsimp only [borrows1]
-      cases dl.1 with
-      | nil =>
-        exact lookupBorrow_invalidateDerefWriteBorrows_disjoint hPtrE hLook hE hDisj
-      | cons _ _ =>
-        exact lookupBorrow_invalidateDerefWriteBorrowsWithLayouts_disjoint hPtrE
-          hLook hE hDisj
-    have hB2 : lookupBorrow
-        (invalidateConflictingBorrows mem1.borrows 0 .none
-          (length (caller' :: callerMem.callStack))) tag = some e :=
-      lookupBorrow_invalidateConflictingBorrows_disjoint hB1 (Or.inl hNe)
-    exact lookupBorrow_disableFrameBorrows_other_depth hB2 hNe
+      hSF, seqGet?_set?_eq hSetT, hFrPop, ?_, ?_⟩
+    · intro tag e hE hDep
+      have hNe : e.targetFrameDepth ≠ length (caller' :: callerMem.callStack) := by
+        have hLen : length (caller' :: callerMem.callStack) =
+            length callerMem.callStack + 1 := rfl
+        rw [hLen]
+        cases hDep with
+        | inl hLt => exact Nat.ne_of_lt (Nat.lt_trans hLt (Nat.lt_succ_self _))
+        | inr hEq => rw [hEq.1]; exact Nat.ne_of_lt (Nat.lt_succ_self _)
+      have hDisj : e.targetFrameDepth ≠ entry.targetFrameDepth ∨
+          e.targetLocal ≠ entry.targetLocal := by
+        rw [hDepth, hTLoc]
+        cases hDep with
+        | inl hLt => exact Or.inl (Nat.ne_of_lt hLt)
+        | inr hEq => exact Or.inr hEq.2
+      have hB1 : lookupBorrow borrows1 tag = some e := by
+        dsimp only [borrows1]
+        cases dl.1 with
+        | nil =>
+          exact lookupBorrow_invalidateDerefWriteBorrows_disjoint hPtrE hLook hE hDisj
+        | cons _ _ =>
+          exact lookupBorrow_invalidateDerefWriteBorrowsWithLayouts_disjoint hPtrE
+            hLook hE hDisj
+      have hB2 : lookupBorrow
+          (invalidateConflictingBorrows mem1.borrows 0 .none
+            (length (caller' :: callerMem.callStack))) tag = some e :=
+        lookupBorrow_invalidateConflictingBorrows_disjoint hB1 (Or.inl hNe)
+      exact lookupBorrow_disableFrameBorrows_other_depth hB2 hNe
+    · intro P hP0
+      have hP1 : BorrowsTargetPredV2026 P borrows1 := by
+        dsimp only [borrows1]
+        cases dl.1 with
+        | nil => exact borrowsTargetPred_invalidateDerefWriteBorrows hPtrE hLook hP0
+        | cons _ _ =>
+          exact borrowsTargetPred_invalidateDerefWriteBorrowsWithLayouts hPtrE
+            hLook hP0
+      have hP2 : BorrowsTargetPredV2026 P s2.memory.borrows :=
+        borrowsTargetPred_invalidateConflictingBorrows hP1
+      exact borrowsTargetPred_disableFrameBorrows hP2
   exact wpUntilV2026_step_eq hStep0 (wpUntilV2026_step_eq hStep1
     (wpUntilV2026_stop hStop))
 
@@ -2774,7 +2798,12 @@ theorem callSummaryMut_generic_symbolic_setter_canary (v : Nat)
           .ok targetLocals' := rfl
   have hSetU8Pre : setU8Pre 2 args caller mRef :=
     ⟨ptrA, 8, entryA, v, .init (.scalar ⟨1, 1⟩), targetLocals', rfl, hv256,
-     rfl, rfl, rfl, rfl, hSetT, rfl, hEvalWrite, rfl, rfl⟩
+     rfl, rfl, rfl, rfl, hSetT,
+     (fun e he => by
+       cases he with
+       | head => change 0 ≠ 1; decide
+       | tail _ h => cases h),
+     hEvalWrite, rfl, rfl⟩
   let post : MirOutcome → Prop := mirNormalPost (fun r _ => r = .scalar ⟨v + 77, 1⟩)
   -- Continuation helper: steps from ANY returned `(locals2, mem2)` using ONLY
   -- `PoppedCallerMemV2026` + `get? locals2 2 = v` + `get? locals2 5 = 77`
@@ -3029,6 +3058,222 @@ theorem callSummaryMut_generic_symbolic_setter_canary (v : Nat)
         post 13 :=
     execWithinStepsV2026_of_wlp_and_safety hSafety hWlp
   exact ⟨hConj, hWlp⟩
+
+/-! ### `[adv Ep2-A3]` Live Protected Sibling Borrow Surviving `&mut` Callee
+(`activeProtectors := [1]` + dereferencing `*r_keep` after `set_u8(&mut a, v)`) -/
+
+private def testRefShrU8Ty : Ty := { kind := .ref .not (.uint .u8), layoutIdx := 3 }
+
+/-- `fn mut_prot_caller(v: u8) -> u8`: enters `set_u8(&mut a, v)` with a LIVE
+PROTECTED sibling borrow `r_keep = &keep` (`activeProtectors := [1]`) and
+after return dereferences `*r_keep` to return `a + *r_keep = v + 77`. -/
+private def mutProtCallerBody : CapturedMir :=
+  { defPath := "test::mut_prot_caller"
+    phase := .runtimePostCleanup
+    role := .subject
+    argCount := 1
+    localDecls :=
+      [ testDecl "_0", testDecl "v", testDecl "a", testDecl "r_a" testRefMutU8Ty
+      , testDecl "u" testUnitTy, testDecl "keep"
+      , testDecl "r_keep" testRefShrU8Ty ]
+    basicBlocks :=
+      [ { statements := []
+          terminator :=
+            testCallTerm "test::set_u8"
+              [.move (testPlace 3), .copy (testPlace 1)] 4 1
+          isCleanup := false }
+      , { statements :=
+            [ testStmt (.assign (testPlace 0)
+                (.binaryOp .addUnchecked (.copy (testPlace 2))
+                  (.copy { local_ := 6, projection := [.deref] }))) ]
+          terminator := testTerm .return_
+          isCleanup := false } ]
+    fnAbi := testFnAbi
+    layouts := mutLayouts
+    allocations := [] }
+
+/-- **`[adv Ep2-A3]` Protected sibling-borrow survival across a `&mut` callee**:
+calls the SAME generic `setU8_callSummaryMutBounded` with NON-EMPTY
+`activeProtectors := [1]` and TWO live borrows (`entryKeep` protected on sibling
+local `keep = 77` + `entryA` mutable on `a = 1`), exercises BOTH `setU8Post`'s
+genuine `lookupBorrow memD.borrows` conjunct AND `ReturnMemV2026.callerBorrowsPreserved`,
+and proves the caller actually dereferences `*r_keep` to return `v + 77` for
+ALL `v < 179`! -/
+theorem callSummaryMut_protected_sibling_borrow_canary (v : Nat)
+    (hv : v < 179) :
+    let ptrKeep : ProvenancePtr := { allocId := 1, offsetBytes := 0 }
+    let ptrA : ProvenancePtr := { allocId := 2, offsetBytes := 0 }
+    let entryKeep : BorrowEntry :=
+      { tag := 1, targetLocal := 5, targetProjection := [], perm := .frozen
+      , rangeOffset := 0, rangeLen := 0, protector := some 1, parentTag := none
+      , targetFrameDepth := 0 }
+    let entryA : BorrowEntry :=
+      { tag := 2, targetLocal := 2, targetProjection := []
+      , perm := .reservedFrz false, rangeOffset := 0, rangeLen := 0
+      , protector := none, parentTag := none, targetFrameDepth := 0 }
+    let baseMem :=
+      (initMachineStateWithCallees mutProtCallerBody [.scalar ⟨v, 1⟩]
+        [setU8CalleeBody]).memory
+    let mProt : Memory :=
+      { baseMem with
+        borrows := [entryA, entryKeep]
+        nextTag := 3
+        activeProtectors := [1]
+        nextProtector := 2 }
+    let sCall :=
+      stateV2026
+        (frameV2026 0 0
+          [ .uninit, .init (.scalar ⟨v, 1⟩), .init (.scalar ⟨1, 1⟩)
+          , .init (.ptr ptrA 8), .uninit, .init (.scalar ⟨77, 1⟩)
+          , .init (.ptr ptrKeep 8) ])
+        mProt
+    ∃ F, wpUntilOkV2026 mutProtCallerBody
+      (fun s =>
+        get? s.frame.locals 0 = some (.init (.scalar ⟨v + 77, 1⟩)) ∧
+        lookupBorrow s.memory.borrows 1 = some entryKeep ∧
+        s.memory.activeProtectors = [1])
+      (fun _ => False) F sCall := by
+  intro ptrKeep ptrA entryKeep entryA baseMem mProt sCall
+  have hv256 : v < 256 := Nat.lt_trans hv (by decide)
+  have hvAdd : v + 77 < 256 := Nat.add_lt_add_right hv 77
+  have hBleAdd : Nat.ble 256 (v + 77) = false := nat_ble_false_of_lt_test hvAdd
+  let caller : SavedCallerFrame :=
+    savedCallerV2026 mutProtCallerBody sCall.frame
+      [ .uninit, .init (.scalar ⟨v, 1⟩), .init (.scalar ⟨1, 1⟩), .uninit
+      , .uninit, .init (.scalar ⟨77, 1⟩), .init (.ptr ptrKeep 8) ]
+      (testPlace 4) 1 [1]
+  let args : List Value := [.ptr ptrA 8, .scalar ⟨v, 1⟩]
+  have hCall :
+      v2026Step mutProtCallerBody sCall =
+        .step (calleeEntryFromSavedV2026 setU8CalleeBody args caller [] mProt) :=
+    rfl
+  let targetLocals' : List LocalSlot :=
+    [ .uninit, .init (.scalar ⟨v, 1⟩), .init (.scalar ⟨v, 1⟩), .uninit
+    , .uninit, .init (.scalar ⟨77, 1⟩), .init (.ptr ptrKeep 8) ]
+  have hSetT :
+      set? caller.frame.locals 2 (.init (.scalar ⟨v, 1⟩)) =
+        some targetLocals' := rfl
+  have hDisjCallee :
+      BorrowsDisjointFromDepthV2026 (length (caller :: mProt.callStack))
+        mProt.borrows := by
+    intro e he
+    cases he with
+    | head => change 0 ≠ 1; decide
+    | tail _ he' =>
+      cases he' with
+      | head => change 0 ≠ 1; decide
+      | tail _ h => cases h
+  have hSetU8Pre : setU8Pre 2 args caller mProt :=
+    ⟨ptrA, 8, entryA, v, .init (.scalar ⟨1, 1⟩), targetLocals', rfl, hv256,
+     rfl, rfl, rfl, rfl, hSetT, hDisjCallee, rfl, rfl, rfl⟩
+  let stop : MachineState → Prop := fun s =>
+    get? s.frame.locals 0 = some (.init (.scalar ⟨v + 77, 1⟩)) ∧
+    lookupBorrow s.memory.borrows 1 = some entryKeep ∧
+    s.memory.activeProtectors = [1]
+  refine wpUntilV2026_call_of_summaryMut_framed (W := fun _ => False)
+    (WL := fun j => j = 2) (lid := 4) (oldSlot := .uninit)
+    (setU8_callSummaryMutBounded mutProtCallerBody 2 (fun _ => False)
+      (fun _ => False)).to_summary
+    hSetU8Pre rfl rfl hCall rfl rfl (fun h => by cases h) (by decide)
+    (fun c' r' _ memD hQ => ?_)
+    (fun c' _ _ memD locals2 mem2 hQ _ hMem2 _ _ hPop2 _ _ hGetNe hGetFr => ?_)
+  · obtain ⟨_, _, _, _, _, hr', _, hSF, _, hFr, hKeepD, hPredD⟩ := hQ
+    have hKeepLive : lookupBorrow memD.borrows 1 = some entryKeep :=
+      hKeepD 1 entryKeep rfl (Or.inr ⟨rfl, by decide⟩)
+    have _ := hKeepLive
+    have hDisj4 :
+        BorrowsTargetPredV2026 (fun d l => d ≠ 0 ∨ l ≠ 4) memD.borrows :=
+      hPredD (fun d l => d ≠ 0 ∨ l ≠ 4) (fun e he => by
+        cases he with
+        | head => exact Or.inr (by decide)
+        | tail _ he' =>
+          cases he' with
+          | head => exact Or.inr (by decide)
+          | tail _ h => cases h)
+    exact ⟨hr', hSF, hFr,
+      hasProtectedWriteConflict_eq_false_of_disjointTarget hDisj4⟩
+  · obtain ⟨_, _, v', hArgsEq, _, _, _, _, hGet2, _, hKeepD, hPredD⟩ := hQ
+    injection hArgsEq with _ hTl
+    injection hTl with hScV _
+    injection hScV with hScEq
+    injection hScEq with hvEq _
+    subst hvEq
+    -- 1. Live protected sibling borrow `entryKeep` survived BOTH `*x = v` AND
+    --    the return write into local 4!
+    have hKeepInD : lookupBorrow memD.borrows 1 = some entryKeep :=
+      hKeepD 1 entryKeep rfl (Or.inr ⟨rfl, by decide⟩)
+    have hKeepIn2 : lookupBorrow mem2.borrows 1 = some entryKeep := by
+      rw [hMem2]
+      exact lookupBorrow_invalidateConflictingBorrows_disjoint hKeepInD
+        (Or.inr (by decide))
+    -- 2. Dereference `*r_keep` (`local 6`) in block 1!
+    have hL0 : get? locals2 0 = some .uninit := hGetFr 0 (by decide) (by decide)
+    have hL2 : get? locals2 2 = some (.init (.scalar ⟨v, 1⟩)) :=
+      (hGetNe 2 (by decide)).trans hGet2
+    have hL5 : get? locals2 5 = some (.init (.scalar ⟨77, 1⟩)) :=
+      hGetFr 5 (by decide) (by decide)
+    have hL6 : get? locals2 6 = some (.init (.ptr ptrKeep 8)) :=
+      hGetFr 6 (by decide) (by decide)
+    obtain ⟨locals3, hSet3⟩ :=
+      seqSet?_some_of_get? (.init (.scalar ⟨v + 77, 1⟩)) hL0
+    have hRvAdd :
+        evalRvalue locals2
+            (.binaryOp .addUnchecked (.copy (testPlace 2))
+              (.copy { local_ := 6, projection := [.deref] }))
+            mem2 mutProtCallerBody.localDecls mutProtCallerBody.layouts =
+          .ok (.scalar ⟨v + 77, 1⟩) locals2 mem2 := by
+      unfold evalRvalue evalOperand
+      dsimp only [testPlace, mutProtCallerBody]
+      rw [hL2]
+      dsimp only [readProjectedValue]
+      rw [hL6]
+      dsimp only [ProvenancePtr.tag, ptrKeep]
+      rw [hKeepIn2, hPop2.1]
+      dsimp only [entryKeep, activeFrameSlot?]
+      rw [hL5]
+      change (match Nat.ble 256 (v + 77) with
+        | true => RvalueEvalResult.ub
+        | false => RvalueEvalResult.ok (.scalar ⟨v + 77, 1⟩) locals2 mem2) = _
+      rw [hBleAdd]
+    have hDisj0D :
+        BorrowsTargetPredV2026 (fun d l => d ≠ 0 ∨ l ≠ 0) memD.borrows :=
+      hPredD (fun d l => d ≠ 0 ∨ l ≠ 0) (fun e he => by
+        cases he with
+        | head => exact Or.inr (by decide)
+        | tail _ he' =>
+          cases he' with
+          | head => exact Or.inr (by decide)
+          | tail _ h => cases h)
+    have hDisj02 :
+        BorrowsTargetPredV2026 (fun d l => d ≠ 0 ∨ l ≠ 0) mem2.borrows := by
+      rw [hMem2]
+      exact borrowsTargetPred_invalidateConflictingBorrows hDisj0D
+    have hNoProt0 :
+        hasProtectedWriteConflict mem2.borrows mem2.activeProtectors 0 .none
+          .nil 0 0 (length mem2.callStack) = false := by
+      have hLen0 : length mem2.callStack = 0 := by rw [hPop2.1]; rfl
+      rw [hLen0]
+      exact hasProtectedWriteConflict_eq_false_of_disjointTarget hDisj02
+    have hCur2 :
+        activeBodyV2026 mutProtCallerBody
+            (stateV2026 (headFrameV2026 1 locals2) mem2) =
+          mutProtCallerBody := by
+      change mem2.activeCallee.getD mutProtCallerBody = mutProtCallerBody
+      rw [hPop2.2.1]
+      rfl
+    have hStepAdd := v2026Step_assign_local (rootBody := mutProtCallerBody)
+      (curBody := mutProtCallerBody)
+      (s := stateV2026 (headFrameV2026 1 locals2) mem2)
+      hCur2 rfl rfl rfl rfl hRvAdd hL0 (fun h => by cases h) hSet3 hNoProt0
+    have hKeepIn3 :
+        lookupBorrow
+            (invalidateConflictingBorrows mem2.borrows 0 .none
+              (length mem2.callStack)) 1 =
+          some entryKeep :=
+      lookupBorrow_invalidateConflictingBorrows_disjoint hKeepIn2
+        (Or.inr (by decide))
+    exact ⟨1, wpUntilV2026_step_eq hStepAdd
+      (wpUntilV2026_stop ⟨seqGet?_set?_eq hSet3, hKeepIn3, hPop2.2.2⟩)⟩
 
 /-! ## Section 4: `Anneal.MirWp.ReturnMemAndLeBytesV2026` Canaries -/
 
@@ -3843,6 +4088,69 @@ theorem returnMem_projected_field_destination_canary (n : Nat) (hn : n < 114) :
   exact ⟨4 + F, reachesDoneWithinV2026_of_stepsTo hPre
     (wpUntilOkV2026_false_iff_reachesDoneWithinV2026.mp hF)⟩
 
+/-- **`[adv Ep2-A3]` Sibling-field borrow preservation across projected-field
+return** (`ReturnMemFieldV2026.siblingFieldBorrowsPreserved`): calling `bump(n)`
+into `pair.0` (`[.field 0 u8]`) while a LIVE PROTECTED borrow `entrySnd`
+(`protector := some 1, perm := .frozen`) targets the SIBLING FIELD `pair.1` of
+the VERY SAME AGGREGATE succeeds without protector conflict and preserves
+`lookupBorrow memAfter.borrows 1 = some entrySnd`, `pair.0 = n + 1`, and
+`pair.1 = 99` for ALL `n < 255`! -/
+theorem returnMemField_sibling_field_borrow_preserved_canary (n : Nat)
+    (hn : n < 255) :
+    let entrySnd : BorrowEntry :=
+      { tag := 1, targetLocal := 2, targetProjection := [.field 1 testU8Ty]
+      , perm := .frozen, rangeOffset := 0, rangeLen := 0
+      , protector := some 1, parentTag := none, targetFrameDepth := 0 }
+    let baseMem :=
+      (initMachineStateWithCallees projFieldCallerBody [.scalar ⟨n, 1⟩]
+        [bumpCalleeBody]).memory
+    let mProt : Memory :=
+      { baseMem with
+        borrows := [entrySnd]
+        nextTag := 2
+        activeProtectors := [1]
+        nextProtector := 2 }
+    let pairInit : Value := .aggregate 0 [.scalar ⟨0, 1⟩, .scalar ⟨99, 1⟩]
+    let callerLocals : List LocalSlot :=
+      [ .uninit, .init (.scalar ⟨n, 1⟩), .init pairInit
+      , .init (.scalar ⟨42, 1⟩), .dead ]
+    let caller : SavedCallerFrame :=
+      savedCallerV2026 projFieldCallerBody (frameV2026 0 4 callerLocals)
+        callerLocals { local_ := 2, projection := [.field 0 testU8Ty] } 1 [1]
+    let sRet : MachineState :=
+      stateV2026
+        (frameV2026 0 1 [.init (.scalar ⟨n + 1, 1⟩), .init (.scalar ⟨n, 1⟩)])
+        { mProt with
+          callStack := [caller]
+          activeCallee := some bumpCalleeBody }
+    ∃ localsAfter memAfter newFields,
+      v2026Step projFieldCallerBody sRet =
+        .step (stateV2026 (headFrameV2026 1 localsAfter) memAfter) ∧
+      ReturnMemFieldV2026 caller [] 0 [.scalar ⟨0, 1⟩, .scalar ⟨99, 1⟩]
+        newFields 0 testU8Ty (.scalar ⟨n + 1, 1⟩) sRet.memory memAfter
+        localsAfter ∧
+      lookupBorrow memAfter.borrows 1 = some entrySnd ∧
+      get? newFields 0 = some (.scalar ⟨n + 1, 1⟩) ∧
+      get? newFields 1 = some (.scalar ⟨99, 1⟩) := by
+  intro entrySnd baseMem mProt pairInit callerLocals caller sRet
+  have _ := hn
+  let newFields : List Value := [.scalar ⟨n + 1, 1⟩, .scalar ⟨99, 1⟩]
+  let localsAfter : List LocalSlot :=
+    [ .uninit, .init (.scalar ⟨n, 1⟩), .init (.aggregate 0 newFields)
+    , .init (.scalar ⟨42, 1⟩), .dead ]
+  have ⟨hStep, hRetF⟩ := v2026Step_return_caller_proj_field_ok
+    (rootBody := projFieldCallerBody) (calleeBody := bumpCalleeBody)
+    (s := sRet) (caller := caller) (restStack := [])
+    (vIdx := 0) (oldFields := [.scalar ⟨0, 1⟩, .scalar ⟨99, 1⟩])
+    (newFields := newFields) (fIdx := 0) (fTy := testU8Ty)
+    (oldFieldVal := .scalar ⟨0, 1⟩) (retVal := .scalar ⟨n + 1, 1⟩)
+    (localsAfter := localsAfter)
+    rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl
+  exact ⟨localsAfter, _, newFields, hStep, hRetF,
+    hRetF.siblingFieldBorrowsPreserved 1 entrySnd 1 testU8Ty rfl rfl rfl rfl
+      (by decide),
+    hRetF.fieldWritten, hRetF.siblingFieldsPreserved 1 (by decide)⟩
+
 /-! ## Section 5: Exhaustive 4-Module + Test-Module `.olean` Meta-Audit
 
 `[adv Ep2-B1]` hardening of the trailing meta-audit:
@@ -4054,7 +4362,7 @@ def forbiddenToks : List String :=
 /-- Declaration-modifier scan catching `partial`/`unsafe` before any
 declaration keyword even across intermediate modifiers (`private`, `protected`,
 `nonrec`, `scoped`, `local`, `meta`) and Lean 4.35+ `public import` /
-`public section` (`[adv Ep2-A1]`). -/
+`public section` / `public <declKw>` (`[adv Ep2-A1]`, `[adv Ep2-A3]`). -/
 def forbiddenModifierDecls : List String → List String
   | [] => []
   | a :: rest =>
@@ -4068,19 +4376,33 @@ def forbiddenModifierDecls : List String → List String
         | kw :: _ => if declKw.contains kw then [s!"{a} ... {kw}"] else []
         | [] => []
       else if a == "pub" ++ "lic" then
-        match rest with
+        match restAfterMods with
         | "import" :: _ => ["public " ++ "import"]
         | "section" :: _ => ["public " ++ "section"]
-        | _ => []
+        | kw :: _ =>
+          if declKw.contains kw then ["public " ++ kw] else []
+        | [] => []
       else []
     here ++ forbiddenModifierDecls rest
 
-/-- Reject Lean 4.35+ `@[... expose ...]` attribute blocks (`[adv Ep2-A1]`). -/
-def hasExposeAttr (line : String) : Bool :=
-  let parts := line.splitOn "@["
-  (parts.drop 1).any (fun seg =>
-    let attrBody := (seg.splitOn "]").headD ""
-    (tokens attrBody).contains ("exp" ++ "ose"))
+/-- Reject Lean 4.35+ `@[... expose ...]` AND `attribute [... expose ...]`
+attribute blocks (`[adv Ep2-A1]`, `[adv Ep2-A3]`). -/
+def hasExposeAttr (src : String) : Bool :=
+  let checkDelims (parts : List String) : Bool :=
+    (parts.drop 1).any (fun seg =>
+      let attrBody := (seg.splitOn "]").headD ""
+      (tokens attrBody).contains ("exp" ++ "ose"))
+  checkDelims (src.splitOn "@[") || checkDelims (src.splitOn "attribute [")
+
+/-- Reject `maxRecDepth 0` (disables the recursion-depth limit, `[adv Ep2-A3]`). -/
+def recDepthViolations (rd : String) : List String → List String
+  | a :: b :: rest =>
+    if a == rd then
+      match b.toNat? with
+      | some 0 => s!"{rd} 0 disables the limit (unlimited)" :: recDepthViolations rd rest
+      | _ => recDepthViolations rd rest
+    else recDepthViolations rd (b :: rest)
+  | _ => []
 
 /-- `maxHeartbeats N` overrides must satisfy `1 <= N <= 5000` (`[adv Ep2-B3]`:
 `N = 0` means UNLIMITED in Lean and previously slipped through `N <= 5000`;
@@ -4127,6 +4449,7 @@ def textGateSrc (path : String) (src : String) (requirePrelude : Bool) :
       bad := s!"{path}:{ln}: {cols} cols > 100" :: bad
   let stripped := stripCode src
   let hb := "maxHeart" ++ "beats"
+  let rd := "maxRec" ++ "Depth"
   ln := 0
   let mut sawPrelude := false
   let mut sawCode := false
@@ -4148,16 +4471,18 @@ def textGateSrc (path : String) (src : String) (requirePrelude : Bool) :
     for t in ts do
       if forbiddenToks.contains t then
         bad := s!"{path}:{ln}: forbidden token `{t}`" :: bad
-    for v in forbiddenModifierDecls ts ++ heartbeatViolations hb ts do
+    for v in forbiddenModifierDecls ts ++ heartbeatViolations hb ts ++
+        recDepthViolations rd ts do
       bad := s!"{path}:{ln}: {v}" :: bad
   -- Whole-file flattened token-stream checks catch cross-line bypasses
-  -- (`partial\ndef`, `public\nimport`, `import\nInit`, `maxHeartbeats\n9000`,
-  -- `@[\n  expose\n]`).
+  -- (`partial\ndef`, `public\nimport`, `public\ndef`, `import\nInit`,
+  -- `maxHeartbeats\n9000`, `maxRecDepth\n0`, `@[\n  expose\n]`).
   if hasExposeAttr stripped then
     bad := s!"{path}: cross-line forbidden `@[expose]` attribute" :: bad
   if hasDirectImportInit (dottedWords stripped) then
     bad := s!"{path}: cross-line direct `import Init`" :: bad
-  for v in forbiddenModifierDecls allToks ++ heartbeatViolations hb allToks do
+  for v in forbiddenModifierDecls allToks ++ heartbeatViolations hb allToks ++
+      recDepthViolations rd allToks do
     bad := s!"{path}: cross-line {v}" :: bad
   if requirePrelude && !sawPrelude then
     bad := s!"{path}: first code token is not `prelude`" :: bad
@@ -4240,7 +4565,12 @@ run_cmd do
     , ("set_option " ++ "maxHeart" ++ "beats 0 in", "unlimited")
     , ("set_option synthInstance." ++ "maxHeart" ++ "beats 0 in", "unlimited")
     , ("@[" ++ "ext" ++ "ern \"c_f\"] def f := 1", "ext" ++ "ern")
-    , ("attribute [" ++ "cs" ++ "imp] foo_eq_fooTR", "cs" ++ "imp") ]
+    , ("attribute [" ++ "cs" ++ "imp] foo_eq_fooTR", "cs" ++ "imp")
+    , ("attribute [" ++ "exp" ++ "ose] foo", "expose")
+    , ("attribute [local, " ++ "exp" ++ "ose] foo", "expose")
+    , ("pub" ++ "lic def f := 1", "public def")
+    , ("pub" ++ "lic\ntheorem t : True := trivial", "public theorem")
+    , ("set_option " ++ "maxRec" ++ "Depth 0 in", "unlimited") ]
   for (snippet, needle) in cases435 do
     let vs := textGateSrc "sim" snippet false
     if !(vs.any (fun s => hasSubStr s needle)) then
@@ -4298,6 +4628,7 @@ run_cmd do
     , ``callSummary_mut_arg_callee_refutes_pinned_checkpoint
     , ``callSummary_mut_arg_callee_framed_canary
     , ``callSummaryMut_generic_symbolic_setter_canary
+    , ``callSummaryMut_protected_sibling_borrow_canary
     , ``returnMem_leBytes_u16_u32_u64_symbolic
     , ``returnMem_leBytes_edge_cases
     , ``returnMem_leBytes_wrap_and_width_edges
@@ -4309,7 +4640,8 @@ run_cmd do
     , ``returnMem_stepShield_and_framedMem_canaries
     , ``returnMem_framedMem_callerLocals_write_rejected
     , ``returnMem_framedMem_exposed_and_unwind_rejected
-    , ``returnMem_projected_field_destination_canary ]
+    , ``returnMem_projected_field_destination_canary
+    , ``returnMemField_sibling_field_borrow_preserved_canary ]
   let env ← getEnv
   for n in required do
     match env.find? n with
@@ -4343,7 +4675,21 @@ run_cmd do
     , `v2026Step_assign_deref_caller_local_ok
     , `lookupBorrow_invalidateTreeBorrowsAtProj_disjoint
     , `lookupBorrow_invalidateDerefWriteBorrows_disjoint
-    , `lookupBorrow_invalidateDerefWriteBorrowsWithLayouts_disjoint ].map (rm ++ ·) ++
+    , `lookupBorrow_invalidateDerefWriteBorrowsWithLayouts_disjoint
+    , `borrowsDisjointFromDepth_invalidateConflictingBorrows
+    , `borrowsDisjointFromDepth_invalidateConflictingBorrowsAtProj
+    , `borrowsDisjointFromDepth_invalidateTreeBorrowsAtProj
+    , `borrowsDisjointFromDepth_invalidateDerefWriteBorrows
+    , `borrowsDisjointFromDepth_invalidateDerefWriteBorrowsWithLayouts
+    , `BorrowsTargetPredV2026, `hasProtectedWriteConflict_eq_false_of_disjointTarget
+    , `borrowsTargetPred_invalidateConflictingBorrows
+    , `borrowsTargetPred_invalidateConflictingBorrowsAtProj
+    , `borrowsTargetPred_invalidateTreeBorrowsAtProj
+    , `borrowsTargetPred_disableFrameBorrows
+    , `borrowsTargetPred_invalidateDerefWriteBorrows
+    , `borrowsTargetPred_invalidateDerefWriteBorrowsWithLayouts
+    , `lookupBorrow_invalidateConflictingBorrowsAtProj_nonOverlap
+    , `borrowEntryOverlapsWrite_field_ne ].map (rm ++ ·) ++
     [ `encodeLittleEndianBytes_eq_map_toLeBytes
     , `decodeLittleEndianBytes_eq_fromLeBytes
     , `decodeLittleEndianBytes_mixed_prov, `decodeScalarBytes_signed_indep
