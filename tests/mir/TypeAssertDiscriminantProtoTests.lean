@@ -461,9 +461,22 @@ field at offset `0`. -/
 def tAllAbsent : PTyId := 117
 /-- `enum NeverWithByte { A(!), B(u8, !) }`: both variants uninhabited, but `B`
 has a non-zero-sized field, so it is not absent. rustc lays the enum out as
-the struct `B` (`Variants::Single { index: 1 }`, size `1`), like `Option<!>`
-is laid out as `None`. -/
+the struct `B` (`Variants::Single { index: 1 }`, size `1`, fields at `[0, 1]`),
+like `Option<!>` is laid out as `None`. -/
 def tNeverWithByte : PTyId := 118
+/-- `&!`: layout is `Scalar(Pointer, 1..=u64::MAX)` with `uninhabited = false`
+(so `assert_inhabited` and lax `assert_mem_uninitialized_valid` return in rustc),
+yet no valid value exists in Miri or MiniRust (`ValidityVisitor` rejects every
+bit pattern as "safe pointer to uninhabited type"). -/
+def tRefNever : PTyId := 119
+/-- `Box<!>`: same layout-vs-validity split as `&!`, with unconditional `Drop`. -/
+def tBoxNever : PTyId := 120
+/-- `*const !`: raw pointer to `!` IS inhabited and valid (null or non-null). -/
+def tConstPtrNever : PTyId := 121
+/-- `(u8, Guarded, u8)`: genuinely reordered by rustc to offsets `[4, 0, 5]`
+(`in_memory_order = [1, 0, 2]`, size `8`, align `4`), unlike `(u8, Guarded)`
+which rustc keeps at `[0, 4]`. -/
+def tReorderedTup : PTyId := 122
 /-- `&Option<u32>` and friends: one reference type per enum the discriminant
 fixtures point at. -/
 def tRefOf (pointee : PTyId) : PTyId := 1000 + pointee
@@ -486,11 +499,11 @@ def pPair (a b : Miri.ABI.Scalar) (bOffset : Nat) : BackendRepr :=
 def pUnionScalar (prim : Primitive) : Miri.ABI.Scalar := .Union (value := prim)
 
 /-- Types other than references to fixtures. Layouts follow rustc on a 64-bit
-little-endian target, with two omissions. `largestNiche` is never populated;
-nothing run here reads it. The per-variant records of an enum have the
-`Memory` ABI instead of the by-value ABI rustc copies into them; that only
-skips the validity visitor's by-value range check of a downcast variant, and
-every range that check covers is also checked on the enum or on the field.
+little-endian target (empirically verified against `rustc +nightly-2026-06-01`
+and `rustc_abi/src/layout.rs` at `8144389c`). Per-variant by-value ABIs are
+populated on every multi-variant enum (`layout.rs:623,1029-1043`) and audited
+by running vendored `ValidityVisitor.visit` with `debugAssertions := true`
+(`abiRanges`). `largestNiche` is not populated; nothing run here reads it.
 
 The `ScalarPair` ABI of a direct-tagged enum is (tag, payload scalar), where
 the payload scalar has the full range when every variant initializes it and
@@ -536,8 +549,9 @@ def pBaseTypes : List PTy := [
   ⟨tEmpty, pEnumAdt tIsize [], pLay .Primitive .Empty (.Memory (sized := true)) 0 1 true⟩,
   ⟨tOne, pEnumAdt tIsize [(0, [])], pZstLay⟩,
   ⟨tOptU32, pEnumAdt tIsize [(0, []), (1, [tU32])],
-    pEnumLay (pInit (pIntPrim 4 false) 0 1) .Direct [pVariant 4 [], pVariant 8 [4]] 8 4
-      (pPair (pInit (pIntPrim 4 false) 0 1) (pUnionScalar (pIntPrim 4 false)) 4)⟩,
+    let repr := pPair (pInit (pIntPrim 4 false) 0 1) (pUnionScalar (pIntPrim 4 false)) 4
+    pEnumLay (pInit (pIntPrim 4 false) 0 1) .Direct
+      [pVariant 4 [], pVariant 8 [4] false repr] 8 4 repr⟩,
   ⟨tOrdering, pEnumAdt tI8 [(255, []), (0, []), (1, [])],
     pEnumLay (pInit (pIntPrim 1 true) 255 1) .Direct [pVariant 1 [], pVariant 1 [], pVariant 1 []]
       1 1 (.Scalar (pInit (pIntPrim 1 true) 255 1))⟩,
@@ -554,11 +568,12 @@ def pBaseTypes : List PTy := [
   ⟨tArrGuardedx0, .array tGuarded 0, pArrayLay 4 0 0 4⟩,
   ⟨tPhantomGuarded, pStructAdt [], pZstLay⟩,
   ⟨tTupU8Guarded, .tuple [tU8, tGuarded],
-    pStructLay [4, 0] [1, 0] 8 4 false (pPair (pFull 4 false) (pFull 1 false) 4)⟩,
+    pStructLay [0, 4] [0, 1] 8 4 false (pPair (pFull 1 false) (pFull 4 false) 4)⟩,
   ⟨tArrGuardedx2, .array tGuarded 2, pArrayLay 4 2 8 4⟩,
   ⟨tEnumGuarded, pEnumAdt tIsize [(0, []), (1, [tGuarded])],
-    pEnumLay (pInit (pIntPrim 4 false) 0 1) .Direct [pVariant 4 [], pVariant 8 [4]] 8 4
-      (pPair (pInit (pIntPrim 4 false) 0 1) (pUnionScalar (pIntPrim 4 false)) 4)⟩,
+    let repr := pPair (pInit (pIntPrim 4 false) 0 1) (pUnionScalar (pIntPrim 4 false)) 4
+    pEnumLay (pInit (pIntPrim 4 false) 0 1) .Direct
+      [pVariant 4 [], pVariant 8 [4] false repr] 8 4 repr⟩,
   ⟨tOpaqueAdt, .adt { kind := .struct, variants := [(0, [tU32])], dropMeta := false },
     pStructLay [0] [0] 4 4 false (.Scalar (pFull 4 false))⟩,
   ⟨tManuallyDropGuarded,
@@ -571,16 +586,20 @@ def pBaseTypes : List PTy := [
   ⟨tNzU8, pStructAdt [tNzU8Inner],
     pStructLay [0] [0] 1 1 false (.Scalar (pInit (pIntPrim 1 false) 1 255))⟩,
   ⟨tOptNzU8, pEnumAdt tIsize [(0, []), (1, [tNzU8])],
-    pEnumLay (pFull 1 false) (.Niche 1 0 0 0) [pVariant 0 [], pVariant 1 [0]] 1 1
+    pEnumLay (pFull 1 false) (.Niche 1 0 0 0)
+      [pVariant 0 [], pVariant 1 [0] false (.Scalar (pInit (pIntPrim 1 false) 1 255))] 1 1
       (.Scalar (pFull 1 false))⟩,
   ⟨tOptBool, pEnumAdt tIsize [(0, []), (1, [tBool])],
-    pEnumLay (pInit (pIntPrim 1 false) 0 2) (.Niche 1 0 0 2) [pVariant 0 [], pVariant 1 [0]] 1 1
+    pEnumLay (pInit (pIntPrim 1 false) 0 2) (.Niche 1 0 0 2)
+      [pVariant 0 [], pVariant 1 [0] false (.Scalar (pInit (pIntPrim 1 false) 0 1))] 1 1
       (.Scalar (pInit (pIntPrim 1 false) 0 2))⟩,
   ⟨tOptRefU32, pEnumAdt tIsize [(0, []), (1, [tRefU32])],
-    pEnumLay (pInit pPtrPrim 0 (2 ^ 64 - 1)) (.Niche 1 0 0 0) [pVariant 0 [], pVariant 8 [0]] 8 8
+    pEnumLay (pInit pPtrPrim 0 (2 ^ 64 - 1)) (.Niche 1 0 0 0)
+      [pVariant 0 [], pVariant 8 [0] false (.Scalar (pInit pPtrPrim 1 (2 ^ 64 - 1)))] 8 8
       (.Scalar (pInit pPtrPrim 0 (2 ^ 64 - 1)))⟩,
   ⟨tOptNonNull, pEnumAdt tIsize [(0, []), (1, [tNonNull])],
-    pEnumLay (pInit pPtrPrim 0 (2 ^ 64 - 1)) (.Niche 1 0 0 0) [pVariant 0 [], pVariant 8 [0]] 8 8
+    pEnumLay (pInit pPtrPrim 0 (2 ^ 64 - 1)) (.Niche 1 0 0 0)
+      [pVariant 0 [], pVariant 8 [0] false (.Scalar (pInit pPtrPrim 1 (2 ^ 64 - 1)))] 8 8
       (.Scalar (pInit pPtrPrim 0 (2 ^ 64 - 1)))⟩,
   ⟨tOptNever, pEnumAdt tIsize [(0, []), (1, [tNever])], pZstLay⟩,
   ⟨tMuNever, pUnionAdt [tUnit, tManuallyDropNever],
@@ -602,8 +621,9 @@ def pBaseTypes : List PTy := [
     pEnumLay (pInit (pIntPrim 1 false) 1 2) .Direct [pVariant 1 [], pVariant 1 []] 1 1
       (.Scalar (pInit (pIntPrim 1 false) 1 2))⟩,
   ⟨tResNzNz, pEnumAdt tIsize [(0, [tNzU8]), (1, [tNzU8])],
-    pEnumLay (pInit (pIntPrim 1 false) 0 1) .Direct [pVariant 2 [1], pVariant 2 [1]] 2 1
-      (pPair (pInit (pIntPrim 1 false) 0 1) (pFull 1 false) 1)⟩,
+    let repr := pPair (pInit (pIntPrim 1 false) 0 1) (pFull 1 false) 1
+    pEnumLay (pInit (pIntPrim 1 false) 0 1) .Direct
+      [pVariant 2 [1] false repr, pVariant 2 [1] false repr] 2 1 repr⟩,
   ⟨tArrU8x0, .array tU8 0, pArrayLay 1 0 0 1⟩,
   ⟨tArrU8x1, .array tU8 1, pArrayLay 1 1 1 1⟩,
   ⟨tMuU8, pUnionAdt [tUnit, tU8],
@@ -638,28 +658,34 @@ def pBaseTypes : List PTy := [
       24 8 (.Memory (sized := true))⟩,
   ⟨tPatOrdering, .pattern tOrdering, pScalarLay (pIntPrim 1 true) 1 0 1⟩,
   ⟨tPartialEmpty, pEnumAdt tU8 [(0, [tU8]), (1, [tNever])],
-    pEnumLay (pInit (pIntPrim 1 false) 0 1) .Direct [pVariant 2 [1], pVariant 2 [1] true]
-      2 1 (pPair (pInit (pIntPrim 1 false) 0 1) (pUnionScalar (pIntPrim 1 false)) 1)⟩,
+    let repr := pPair (pInit (pIntPrim 1 false) 0 1) (pUnionScalar (pIntPrim 1 false)) 1
+    pEnumLay (pInit (pIntPrim 1 false) 0 1) .Direct
+      [pVariant 2 [1] false repr, pVariant 2 [1] true repr] 2 1 repr⟩,
   ⟨tTagAt4, pEnumAdt tU32 [(0, [tU32]), (1, [tU32])],
+    let repr := pPair (pFull 4 false) (pInit (pIntPrim 4 false) 0 1) 4
     pLay (.Arbitrary (pOffsets [4]) #[0])
-      (.Multiple (pInit (pIntPrim 4 false) 0 1) .Direct 0 [pVariant 8 [0], pVariant 8 [0]].toArray)
-      (pPair (pFull 4 false) (pInit (pIntPrim 4 false) 0 1) 4) 8 4⟩,
+      (.Multiple (pInit (pIntPrim 4 false) 0 1) .Direct 0
+        [pVariant 8 [0] false repr, pVariant 8 [0] false repr].toArray)
+      repr 8 4⟩,
   ⟨tArrOpaque0, .array tOpaqueAdt 0, pArrayLay 4 0 0 4⟩,
   ⟨tArrOpaque2, .array tOpaqueAdt 2, pArrayLay 4 2 8 4⟩,
   ⟨tTupU8Opaque, .tuple [tU8, tOpaqueAdt],
-    pStructLay [4, 0] [1, 0] 8 4 false (pPair (pFull 4 false) (pFull 1 false) 4)⟩,
+    pStructLay [0, 4] [0, 1] 8 4 false (pPair (pFull 1 false) (pFull 4 false) 4)⟩,
   ⟨tTupGuardedOpaque, .tuple [tGuarded, tOpaqueAdt],
     pStructLay [0, 4] [0, 1] 8 4 false (pPair (pFull 4 false) (pFull 4 false) 4)⟩,
   ⟨tMuOpaque, pUnionAdt [tUnit, tOpaqueAdt],
     pUnionLay 2 4 4 (.Scalar (pUnionScalar (pIntPrim 4 false)))⟩,
   ⟨tMutPtrOpaque, .rawPtr tOpaqueAdt, pPtrLay false⟩,
   ⟨tEnumOpaque, pEnumAdt tIsize [(0, []), (1, [tOpaqueAdt])],
-    pEnumLay (pInit (pIntPrim 4 false) 0 1) .Direct [pVariant 4 [], pVariant 8 [4]] 8 4
-      (pPair (pInit (pIntPrim 4 false) 0 1) (pUnionScalar (pIntPrim 4 false)) 4)⟩,
+    let repr := pPair (pInit (pIntPrim 4 false) 0 1) (pUnionScalar (pIntPrim 4 false)) 4
+    pEnumLay (pInit (pIntPrim 4 false) 0 1) .Direct
+      [pVariant 4 [], pVariant 8 [4] false repr] 8 4 repr⟩,
   ⟨tNestedPadded, pStructAdt [tU8, tPadded], pStructLay [0, 4] [0, 1] 12 4⟩,
   ⟨tOptTupU32Nz, pEnumAdt tIsize [(0, []), (1, [tTupU32Nz])],
+    let v1Repr := pPair (pFull 4 false) (pInit (pIntPrim 1 false) 1 255) 4
     pLay (.Arbitrary (pOffsets [4]) #[0])
-      (.Multiple (pFull 1 false) (.Niche 1 0 0 0) 0 [pVariant 0 [], pVariant 8 [0]].toArray)
+      (.Multiple (pFull 1 false) (.Niche 1 0 0 0) 0
+        [pVariant 0 [], pVariant 8 [0] false v1Repr].toArray)
       (pPair (pUnionScalar (pIntPrim 4 false)) (pFull 1 false) 4) 8 4⟩,
   ⟨tPresentNever, pEnumAdt tIsize [(0, [tU8]), (1, [tU32, tNever])],
     pEnumLay (pInit (pIntPrim 1 false) 0 0) .Direct
@@ -669,12 +695,17 @@ def pBaseTypes : List PTy := [
   ⟨tBoxUnit, .box tUnit, pPtrLay true⟩,
   ⟨tBoxAlign64Zst, .box tAlign64Zst, pPtrLay true⟩,
   ⟨tOptBoxU32, pEnumAdt tIsize [(0, []), (1, [tBoxU32])],
-    pEnumLay (pInit pPtrPrim 0 (2 ^ 64 - 1)) (.Niche 1 0 0 0) [pVariant 0 [], pVariant 8 [0]] 8 8
+    pEnumLay (pInit pPtrPrim 0 (2 ^ 64 - 1)) (.Niche 1 0 0 0)
+      [pVariant 0 [], pVariant 8 [0] false (.Scalar (pInit pPtrPrim 1 (2 ^ 64 - 1)))] 8 8
       (.Scalar (pInit pPtrPrim 0 (2 ^ 64 - 1)))⟩,
   ⟨tAllAbsent, pEnumAdt tIsize [(0, [tNever]), (1, [tUnit, tNever])],
     pLay .Primitive .Empty (.Memory (sized := true)) 0 1 true⟩,
   ⟨tNeverWithByte, pEnumAdt tIsize [(0, [tNever]), (1, [tU8, tNever])],
-    pLay (.Arbitrary (pOffsets [0, 1]) #[0, 1]) (.Single 1) (.Memory (sized := true)) 1 1 true⟩ ]
+    pLay (.Arbitrary (pOffsets [0, 1]) #[0, 1]) (.Single 1) (.Memory (sized := true)) 1 1 true⟩,
+  ⟨tRefNever, .ref false tNever, pPtrLay true⟩,
+  ⟨tBoxNever, .box tNever, pPtrLay true⟩,
+  ⟨tConstPtrNever, .rawPtr tNever, pPtrLay false⟩,
+  ⟨tReorderedTup, .tuple [tU8, tGuarded, tU8], pStructLay [4, 0, 5] [1, 0, 2] 8 4⟩ ]
 
 def pFindBase (ty : PTyId) : Option PTy := pBaseTypes.find? (fun t => t.id == ty)
 
@@ -1563,17 +1594,21 @@ def pOffsetOf (ty : PTyId) (variant field : Nat) : PObs :=
   pEval "offset_of" [ty] [pScalarOp tU32 variant, pScalarOp tU32 field] tUsize
 
 /-- Field offsets: the padded `#[repr(C)] struct Padded(u8, u32)`, the
-reordered tuple `(u8, Guarded)`, a zero-sized field, union fields (all at
-offset `0`), array elements, the payload of variant `1` of `Option<u32>`, and
-pruned uninhabited variants (`Option<!>::Some.0`, `AllAbsent::B.{0,1}`,
-`NeverWithByte::A.0`), for
-which pinned rustc `ty_and_layout_for_variant` reconstitutes
+default-order `(u8, Guarded)` (`[0, 4]`), the genuinely reordered
+`(u8, Guarded, u8)` (`[4, 0, 5]`), a zero-sized field, union fields (all at
+offset `0`), array elements, the payload of variant `1` of `Option<u32>`,
+`NeverWithByte::B` (`[0, 1]`), and pruned uninhabited variants
+(`Option<!>::Some.0`, `AllAbsent::B.{0,1}`, `NeverWithByte::A.0`), for which
+pinned rustc `ty_and_layout_for_variant` reconstitutes
 `LayoutData::uninhabited_variant` with offset `0`. -/
 theorem offset_of_fields :
     pOffsetOf tPadded 0 0 = .ok 0 ∧
     pOffsetOf tPadded 0 1 = .ok 4 ∧
-    pOffsetOf tTupU8Guarded 0 0 = .ok 4 ∧
-    pOffsetOf tTupU8Guarded 0 1 = .ok 0 ∧
+    pOffsetOf tTupU8Guarded 0 0 = .ok 0 ∧
+    pOffsetOf tTupU8Guarded 0 1 = .ok 4 ∧
+    pOffsetOf tReorderedTup 0 0 = .ok 4 ∧
+    pOffsetOf tReorderedTup 0 1 = .ok 0 ∧
+    pOffsetOf tReorderedTup 0 2 = .ok 5 ∧
     pOffsetOf tTupUnitU8 0 0 = .ok 0 ∧
     pOffsetOf tTupUnitU8 0 1 = .ok 0 ∧
     pOffsetOf tMuU32 0 0 = .ok 0 ∧
@@ -1588,7 +1623,8 @@ theorem offset_of_fields :
     pOffsetOf tAllAbsent 1 0 = .ok 0 ∧
     pOffsetOf tAllAbsent 1 1 = .ok 0 ∧
     pOffsetOf tNeverWithByte 0 0 = .ok 0 ∧
-    pOffsetOf tNeverWithByte 1 0 = .ok 0 := by
+    pOffsetOf tNeverWithByte 1 0 = .ok 0 ∧
+    pOffsetOf tNeverWithByte 1 1 = .ok 1 := by
   repeat' apply And.intro
   all_goals decide +kernel
 
@@ -1696,20 +1732,20 @@ glue; `MaybeUninit<Guarded>`, `MaybeUninit<OpaqueAdt>` and
 `PhantomData<Guarded>`; `str`, `extern type`, pattern types of non-drop bases,
 and slices of scalars. -/
 theorem needs_drop_false :
-    [tU8, tU32, tBool, tChar, tF32, tUnit, tNever, tRefU32, tRefMutU32, tFnPtr,
-      tConstPtrGuarded, tMutPtrGuarded, tMutPtrOpaque, tRefGuarded, tRefMutGuarded,
-      tMuGuarded, tMuOpaque, tManuallyDropGuarded, tArrGuardedx0, tArrOpaque0,
+    [tU8, tU32, tBool, tChar, tF32, tUnit, tNever, tRefU32, tRefMutU32, tRefNever,
+      tConstPtrNever, tFnPtr, tConstPtrGuarded, tMutPtrGuarded, tMutPtrOpaque, tRefGuarded,
+      tRefMutGuarded, tMuGuarded, tMuOpaque, tManuallyDropGuarded, tArrGuardedx0, tArrOpaque0,
       tPhantomGuarded, tStr, tForeign, tSliceU32, tOptU32, tPlain, tPatOrdering].all
       (fun ty => pEval "needs_drop" [ty] [] tBool == .ok 0) = true := by
   decide +kernel
 
 /-- Types with drop glue: `Guarded` itself, a tuple (even paired with an
 opaque ADT, since drop glue is existential), non-empty array or enum containing
-`Guarded`, `Box<T>` (unconditional `Drop`, even for `Box<u32>` and `Box<()>`),
-`Option<Box<u32>>`, and `dyn Trait`. -/
+`Guarded`, `Box<T>` (unconditional `Drop`, even for `Box<u32>`, `Box<()>`, and
+`Box<!>`), `Option<Box<u32>>`, and `dyn Trait`. -/
 theorem needs_drop_true :
-    [tGuarded, tTupU8Guarded, tTupGuardedOpaque, tArrGuardedx2, tEnumGuarded,
-      tBoxU32, tBoxUnit, tBoxAlign64Zst, tOptBoxU32, tDyn].all
+    [tGuarded, tTupU8Guarded, tReorderedTup, tTupGuardedOpaque, tArrGuardedx2, tEnumGuarded,
+      tBoxU32, tBoxUnit, tBoxAlign64Zst, tBoxNever, tOptBoxU32, tDyn].all
       (fun ty => pEval "needs_drop" [ty] [] tBool == .ok 1) = true := by
   decide +kernel
 
@@ -2380,10 +2416,39 @@ def pStrictValid (fill : PFill) (ty : PTyId) : PVerdict :=
       | .ok (ptr, mem) => run ptr mem
       | .error _ => .error
 
+/-- The same validity visitor with `debugAssertions := true`, enabling
+vendored `abiRanges` on every visited aggregate, `Box`, enum, and downcast
+variant to cross-check every `Scalar`/`ScalarPair` `backendRepr` in the table. -/
+def pValHooksDbg : ValidityVisitor.Hooks Provenance PState Unit Unit Unit Unit Unit :=
+  { pValHooks with debugAssertions := true }
+
+def pStrictValidDbg (fill : PFill) (ty : PTyId) : PVerdict :=
+  match pLayoutOf ty with
+  | .error _ => .error
+  | .ok layout =>
+    let size := pLayoutBytes layout.layout
+    let run (ptr : Pointer (Option Provenance)) (mem : LmState) : PVerdict :=
+      let session : ValidityVisitor.Session Provenance :=
+        { path := ⟨"T", #[]⟩, flags := ⟨false, false⟩, ctfeMode := none, refTracking := none
+          dataBytes := none }
+      match ValidityVisitor.visit pValHooksDbg () 16 session ⟨.memory ⟨ptr, .none, none⟩, layout⟩
+          { mem := mem } with
+      | .ok _ _ => .valid
+      | .error (.undefinedBehavior _) _ => .invalid
+      | .error _ _ => .error
+    if size == 0 then
+      run ⟨Size.ofBytes (UInt64.ofNat (pLayoutAlign layout.layout)), none⟩ (lmInit false)
+    else
+      match pAlloc (lmInit false) size (pLayoutAlign layout.layout) (pFillStores fill size) with
+      | .ok (ptr, mem) => run ptr mem
+      | .error _ => .error
+
 unroll_loops pReadBytesU := pReadBytes fuel 0 with lmAccessTargetU, lmTreeAccessU
 unroll_loops pValHooksU := pValHooks fuel 0
   with pReadImmediateU, pReadBytesU, pDiscrHooksOfU, getAllocInfoU
+unroll_loops pValHooksDbgU := pValHooksDbg fuel 0 with pValHooksU
 unroll_loops pStrictValidU := pStrictValid fuel 0 with pValHooksU, pAllocU
+unroll_loops pStrictValidDbgU := pStrictValidDbg fuel 0 with pValHooksDbgU, pAllocU
 
 local macro "strict_decide" : tactic => `(tactic| (rw [pStrictValidU.eq_src]; decide +kernel))
 
@@ -3028,15 +3093,15 @@ def pCtfePtr (offset : Nat) : Miri.Memory.Scalar AllocId :=
 
 /-- The fixtures the validity questions are asked of. -/
 def pValidityTypes : List PTyId := [
-  tU8, tU32, tI64, tF32, tF64, tBool, tChar, tConstPtrU32, tMutPtrU32, tUnit, tOptNonNull,
-  tOptBool, tMuNzU8, tMuRefU8, tMuNever, tMuGuarded, tArrNzx0, tArrNeverx0, tNzU8, tRefU32,
-  tRefMutU32, tRefUnit, tAlign64Zst, tRefAlign64Zst, tFnPtr, tNever, tTupU32Nz, tTupUnitNever,
-  tZstUninhabited, tArrNzx1, tNonZeroEnum, tResNzNz, tLargeZeroBad, tArrU8x0, tMuU8, tMuBool,
-  tPhantomU32, tTupUnitMuU8, tArrMuU8x4, tTupUnitU8, tArrU8x1, tOptNever, tEmpty, tTupU8Never,
-  tArrNeverx1, tZstWrapper, tOptNzU8, tOptRefU32, tOptU32, tOrdering, tNonNull, tPadded,
-  tArrU32x4, tMuU32, tGuarded, tRefU8, tNeg16, tOne, tPlain, tTupU8Guarded, tTag64,
-  tOptTupU32Nz, tPresentNever, tPartialEmpty, tTagAt4, tBoxU32, tBoxUnit, tBoxAlign64Zst,
-  tOptBoxU32, tAllAbsent]
+  tU8, tU32, tI64, tF32, tF64, tBool, tChar, tConstPtrU32, tMutPtrU32, tConstPtrNever, tUnit,
+  tOptNonNull, tOptBool, tMuNzU8, tMuRefU8, tMuNever, tMuGuarded, tArrNzx0, tArrNeverx0, tNzU8,
+  tRefU32, tRefMutU32, tRefUnit, tRefNever, tAlign64Zst, tRefAlign64Zst, tFnPtr, tNever,
+  tTupU32Nz, tTupUnitNever, tZstUninhabited, tArrNzx1, tNonZeroEnum, tResNzNz, tLargeZeroBad,
+  tArrU8x0, tMuU8, tMuBool, tPhantomU32, tTupUnitMuU8, tArrMuU8x4, tTupUnitU8, tArrU8x1,
+  tOptNever, tEmpty, tTupU8Never, tArrNeverx1, tZstWrapper, tOptNzU8, tOptRefU32, tOptU32,
+  tOrdering, tNonNull, tPadded, tArrU32x4, tMuU32, tGuarded, tRefU8, tNeg16, tOne, tPlain,
+  tTupU8Guarded, tReorderedTup, tTag64, tOptTupU32Nz, tPresentNever, tPartialEmpty, tTagAt4,
+  tBoxU32, tBoxUnit, tBoxAlign64Zst, tBoxNever, tOptBoxU32, tAllAbsent, tNeverWithByte]
 
 /-- All-zero bytes are a valid value of: the integers and floats; `bool`
 (`false`) and `char` (`'\0'`); raw pointers (null); `()`; `Option` of a
@@ -3275,6 +3340,48 @@ theorem lax_check_of_an_enum_sees_only_its_tag :
     pStrictValid .zero tLargeZeroBad = .invalid := by
   refine ⟨by decide +kernel, by decide +kernel, by decide +kernel, by decide +kernel,
     by decide +kernel, ?_, ?_⟩ <;> strict_decide
+
+/-- Running vendored `ValidityVisitor.visit` with `debugAssertions := true`
+(`abiRanges` active on every visited aggregate, `Box`, enum, and downcast
+variant) gives the exact same verdict as `debugAssertions := false` on all
+75 validity fixtures across all three fills, with zero `.error` outcomes
+(confirming that every `Scalar`/`ScalarPair` `backendRepr` and per-variant
+by-value ABI in the table agrees with the field-level validity walk). -/
+theorem strict_validity_agrees_with_debug_assertions_enabled :
+    pValidityTypes.all (fun ty =>
+      [PFill.zero, .uninit, .ones].all (fun fill =>
+        let v := pStrictValid fill ty
+        v != .error && pStrictValidDbg fill ty == v)) = true := by
+  rw [pStrictValidU.eq_src, pStrictValidDbgU.eq_src]
+  decide +kernel
+
+/-- Soundness trap: `&!` and `Box<!>` have `layout.isUninhabited = false`
+(matching pinned rustc `rustc_ty_utils/src/layout.rs:438-446`), so both
+`assert_inhabited` (even under `-Zstrict-init-checks`) and lax
+`assert_mem_uninitialized_valid` (`pointee.size == 0 && pointee.align == 1`)
+return in rustc — yet NO valid value exists in Miri (`ValidityVisitor` rejects
+every fill via `opsemInhabited` on `!`) or MiniRust (`PointeeInfo.inhabited =
+false`). By contrast `*const !` is valid when zeroed or `0x01`-filled, and
+`Trusted.decodeValueFromBytes` unsoundly accepts `0x01`-filled `&!` and
+`Box<!>` because it ignores pointee inhabitedness. -/
+theorem ref_and_box_to_never_split_layout_inhabited_from_validity :
+    [tRefNever, tBoxNever].all (fun ty =>
+      pAssert .inhabited ty == some .returns &&
+      pAssert .zero ty == some .aborts &&
+      pAssert .uninitMitigated ty == some .configurationDependent &&
+      [PFill.zero, .uninit, .ones].all (fun fill =>
+        pStrictValid fill ty == .invalid && pMrValid fill ty == some .invalid) &&
+      pTrustedValid .ones ty == some .valid) = true ∧
+    pStrictValid .zero tConstPtrNever = .valid ∧
+    pStrictValid .ones tConstPtrNever = .valid ∧
+    pStrictValid .uninit tConstPtrNever = .invalid ∧
+    pMrValid .ones tConstPtrNever = some .valid ∧
+    pTrustedValid .ones tConstPtrNever = some .valid := by
+  refine ⟨?_, ?_, ?_, ?_, by decide +kernel, by decide +kernel⟩
+  · rw [pAssertU.eq_src, pStrictValidU.eq_src]; decide +kernel
+  · strict_decide
+  · strict_decide
+  · strict_decide
 
 /-- The lax check never rejects a value the strict check accepts: on every
 fixture and for every requirement the outcome is one of the three classes, so
@@ -3733,6 +3840,8 @@ times stride), which `offset_of!` cannot name, and pinned rustc's
 both (`.unsupported`). -/
 theorem trusted_offset_of_agreement :
     [(tPadded, 0, 0), (tPadded, 0, 1), (tTupU8Guarded, 0, 0), (tTupU8Guarded, 0, 1),
+      (tReorderedTup, 0, 0), (tReorderedTup, 0, 1), (tReorderedTup, 0, 2),
+      (tNeverWithByte, 1, 0), (tNeverWithByte, 1, 1),
       (tMuU32, 0, 0), (tMuU32, 0, 1), (tMuU32, 0, 2), (tOptU32, 1, 0), (tResNzNz, 1, 0),
       (tPadded, 0, 2), (tPadded, 1, 0), (tOptU32, 0, 0), (tOptU32, 2, 0)].all
       (fun (ty, variant, field) =>
@@ -3743,7 +3852,9 @@ theorem trusted_offset_of_agreement :
     pOffsetOf tOptNever 1 0 = .ok 0 ∧
     tNullary (.offsetOf [(1, 0)]) tOptNever = .unsupported ∧
     pOffsetOf tAllAbsent 1 1 = .ok 0 ∧
-    tNullary (.offsetOf [(1, 1)]) tAllAbsent = .unsupported := by
+    tNullary (.offsetOf [(1, 1)]) tAllAbsent = .unsupported ∧
+    pOffsetOf tNeverWithByte 0 0 = .ok 0 ∧
+    tNullary (.offsetOf [(0, 0)]) tNeverWithByte = .unsupported := by
   repeat' apply And.intro
   all_goals decide +kernel
 
@@ -4325,13 +4436,15 @@ def pCoverage : List (String × List Name) := [
   ("assert_inhabited", [``assert_intrinsics_are_no_ops_in_the_dispatcher,
     ``assert_intrinsics_write_nothing, ``inhabited_types_validate,
     ``uninhabited_types_never_validate, ``layout_uninhabited_flags_are_structural,
-    ``inhabitedness_matrix_trusted_and_minirust, ``assert_inhabited_outcomes]),
+    ``inhabitedness_matrix_trusted_and_minirust, ``assert_inhabited_outcomes,
+    ``ref_and_box_to_never_split_layout_inhabited_from_validity]),
   ("assert_zero_valid", [``assert_intrinsics_are_no_ops_in_the_dispatcher, ``zero_valid,
     ``zero_invalid, ``assert_zero_valid_outcomes, ``lax_check_of_an_enum_sees_only_its_tag,
     ``bool_and_char_are_zero_valid,
     ``char_surrogate_rejected_by_visitor_not_scalar_range,
     ``minirust_validity_agreement, ``trusted_validity_agreement,
-    ``trusted_decode_uses_layout_slot_zero_for_elements, ``check_scalar_ranges]),
+    ``trusted_decode_uses_layout_slot_zero_for_elements, ``check_scalar_ranges,
+    ``strict_validity_agrees_with_debug_assertions_enabled]),
   ("assert_mem_uninitialized_valid", [``assert_intrinsics_are_no_ops_in_the_dispatcher,
     ``uninit_valid, ``uninit_invalid, ``ones_validity,
     ``assert_mem_uninitialized_valid_outcomes, ``raw_pointer_validity_three_way,

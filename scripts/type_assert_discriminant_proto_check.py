@@ -579,8 +579,9 @@ def check_dialects(repo: Path) -> dict[str, Any]:
         "entry point (`isAbortingPanicDefPath`) in both dialects."
     )
 
-    # Audit `trusted/rustc-capture` for the layout/MIR facts the 11 intrinsics rely on.
+    # Audit `trusted/rustc-capture` using comment/string-stripped Rust bodies.
     capture_root = repo / "trusted" / "rustc-capture" / "src"
+    capture_baseline: dict[str, Any] | None = None
     try:
         layout_lower = read_text(capture_root / "rustc_2026_06_01" / "layout_lower.rs")
         mir_lower = read_text(capture_root / "rustc_2026_06_01" / "mir_lower.rs")
@@ -588,29 +589,41 @@ def check_dialects(repo: Path) -> dict[str, Any]:
         lean_emit = read_text(capture_root / "lean_emit.rs")
     except OSError as exc:
         errors.append(f"rustc-capture sources not readable: {exc}")
-        layout_lower = mir_lower = driver = lean_emit = ""
-    capture_baseline = {
-        "captures_optimized_mir": "tcx.optimized_mir" in mir_lower and "tcx.optimized_mir" in driver,
-        "skips_intrinsics_in_non_local_callee_capture": "tcx.is_intrinsic(" in mir_lower,
-        "drops_tag_encoding_in_lower_variants_shape": bool(
-            re.search(
-                r"Variants::Multiple\s*\{\s*tag,\s*tag_field,\s*variants,\s*\.\.\s*\}",
-                layout_lower,
+    else:
+        variants_fn = rust_fn_body(layout_lower, "lower_variants_shape") or ""
+        query_fn = rust_fn_body(mir_lower, "query_post_cleanup_mir") or ""
+        callee_fn = rust_fn_body(mir_lower, "should_capture_non_local_callee") or ""
+        driver_code = mask(driver, lex_rust(driver), CODE)
+        emit_code = mask(lean_emit, lex_rust(lean_emit), CODE)
+        emit_strings = mask(lean_emit, lex_rust(lean_emit), STRING)
+        capture_baseline = {
+            "captures_optimized_mir": (
+                "tcx.optimized_mir(" in query_fn and "tcx.optimized_mir(" in driver_code
+            ),
+            "skips_intrinsics_in_non_local_callee_capture": (
+                "tcx.is_intrinsic(" in callee_fn
+            ),
+            "drops_tag_encoding_in_lower_variants_shape": bool(
+                re.search(
+                    r"Variants::Multiple\s*\{\s*tag,\s*tag_field,\s*variants,\s*\.\.\s*\}",
+                    variants_fn,
+                )
+            ),
+            "emits_variant_discriminants": (
+                "variantDiscriminants" in emit_code or "variantDiscriminants" in emit_strings
+            ),
+        }
+        expected_capture_baseline = {
+            "captures_optimized_mir": True,
+            "skips_intrinsics_in_non_local_callee_capture": True,
+            "drops_tag_encoding_in_lower_variants_shape": True,
+            "emits_variant_discriminants": False,
+        }
+        if capture_baseline != expected_capture_baseline:
+            errors.append(
+                f"rustc-capture baseline changed: got {capture_baseline}, "
+                f"expected {expected_capture_baseline}"
             )
-        ),
-        "emits_variant_discriminants": "variantDiscriminants" in lean_emit,
-    }
-    expected_capture_baseline = {
-        "captures_optimized_mir": True,
-        "skips_intrinsics_in_non_local_callee_capture": True,
-        "drops_tag_encoding_in_lower_variants_shape": True,
-        "emits_variant_discriminants": False,
-    }
-    if capture_baseline != expected_capture_baseline:
-        errors.append(
-            f"rustc-capture baseline changed: got {capture_baseline}, "
-            f"expected {expected_capture_baseline}"
-        )
 
     return {
         "ok": not errors,
@@ -972,6 +985,16 @@ def scan_item_end(code: str, start: int) -> tuple[int, bool]:
         else:
             i += 1
     return n, False
+
+
+def rust_fn_body(text: str, name: str) -> str | None:
+    """Return the comment/string-stripped source of `fn <name>(...) { ... }`."""
+    code = mask(text, lex_rust(text), CODE)
+    m = re.search(r"\bfn\s+" + re.escape(name) + r"\b", code)
+    if not m:
+        return None
+    end, _ = scan_item_end(code, m.start())
+    return code[m.start() : end]
 
 
 def test_regions(code: str) -> tuple[list[tuple[int, int]], list[str], bool]:
@@ -1338,6 +1361,15 @@ def lexer_self_test() -> list[str]:
                 f"{source!r} / {name}: expected {(shapes, test, comment, string)}, got {got}"
                 + (f", violations {violations}" if violations else "")
             )
+    # `rust_fn_body` must strip comments/strings and isolate only the named function.
+    fn_sample = (
+        "/// tcx.optimized_mir(fake)\n"
+        'fn other() { let _ = "tcx.optimized_mir(str)"; tcx.optimized_mir(x); }\n'
+        "pub fn target<'tcx>(a: &str) -> bool { /* tcx.optimized_mir(cmt) */ true }\n"
+    )
+    body = rust_fn_body(fn_sample, "target")
+    if body is None or "tcx.optimized_mir" in body or "true" not in body:
+        failures.append(f"rust_fn_body failed comment/string/item isolation: {body!r}")
     return failures
 
 
@@ -1570,14 +1602,15 @@ def render(result: dict[str, Any]) -> str:
         )
         for key, sides in d["drift"]["data_type_members_only_in"].items():
             out.append(f"    data type {key}: members only in {sides}")
-        cap = d["capture_baseline"]
-        out.append(
-            "    rustc-capture baseline: "
-            f"optimized_mir={cap['captures_optimized_mir']}, "
-            f"skips_intrinsics={cap['skips_intrinsics_in_non_local_callee_capture']}, "
-            f"drops_tag_encoding={cap['drops_tag_encoding_in_lower_variants_shape']}, "
-            f"emits_variant_discriminants={cap['emits_variant_discriminants']}"
-        )
+        cap = d.get("capture_baseline")
+        if cap is not None:
+            out.append(
+                "    rustc-capture baseline: "
+                f"optimized_mir={cap['captures_optimized_mir']}, "
+                f"skips_intrinsics={cap['skips_intrinsics_in_non_local_callee_capture']}, "
+                f"drops_tag_encoding={cap['drops_tag_encoding_in_lower_variants_shape']}, "
+                f"emits_variant_discriminants={cap['emits_variant_discriminants']}"
+            )
 
     header("vendored", "Vendored dispatcher anchors and isolation")
     v = checks["vendored"]
