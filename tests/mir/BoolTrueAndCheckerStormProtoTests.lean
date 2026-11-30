@@ -15,15 +15,20 @@ import Anneal.NatBitwise
 
 Self-contained, zero-TCB prototype guards and live regression tests covering:
 - **V1**: Pre-replay `Bool.true` provenance, kind, universe-level, and
-  canonical `Bool` inductive invariant (benign `Init.Prelude` + spoofs).
+  canonical `Bool` inductive invariant (benign `Init.Prelude` + spoofs),
+  including constructor type/safety, flattened dotted spellings, and
+  macro-scoped shadows.
 - **V2**: Nested inductive constructor prefix, collision, `_nested` namespace,
-  inductive/constructor table consistency, and `Expr.proj` integrity.
+  inductive/constructor/recursor table consistency, nested-container
+  prefixing, and `Expr.proj` integrity under bounded weak-head normalization.
 - **V4**: Syntactic canonical constructor return-type and recursive-occurrence
   universe-level checks plus live Lean 4.34.1 kernel replay verification.
 - **V5**: Live Lean 4.34.1 `Json.parse` surrogate collapse and `String.toNat?`
   underscore acceptance, paired with strict canonical literal validators.
 - **V6**: Explicit AST `collectUserDeclarations`, `resolveAuthoredSpecDefs`,
-  and `collectUnusedBindersExpr` replacing heuristic compiler-suffix skipping.
+  and `collectUnusedBindersExpr` replacing heuristic compiler-suffix skipping,
+  failing closed on unattributable commands, unresolved authored
+  declarations, and unaccounted compiler-suffix definitions.
 - **V7**: Live Lean 4.34.1 `partial_fixpoint Option` kernel-vs-compiler
   divergence and claim-cone guard separating computational `partial_fixpoint`
   (`Lean.Order.fix` / `CCPO`) from `Prop`-erased `coinductive_fixpoint`.
@@ -31,6 +36,10 @@ Self-contained, zero-TCB prototype guards and live regression tests covering:
 All traversals are total (structural or fuel-bounded, failing closed with
 `auditFuelExhausted`). Zero `sorry`, `admit`, `unsafe`, `partial`,
 `native_decide`, or `implemented_by` escape hatches are used.
+
+The file doubles as a CLI runner (`lean --run`): `--benchmark-json` re-runs
+every synthetic suite and the real-corpus audit, and `--probe-json` runs the
+guards on compiled fixture modules, so reports quote computed verdicts only.
 -/
 
 open Lean
@@ -117,6 +126,23 @@ def hasSubstr (s sub : String) : Bool :=
 def nameHasComponent (n : Name) (comp : Name) : Bool :=
   n.components.any (· == comp)
 
+/-- Flattened dot-separated string segments of `n`: every string component is
+split on `.` (so the escaped single component `«A.B»` and the structural name
+`A.B` flatten identically) and numeric components render in decimal. Catches
+string-level collisions that structural `Name` equality misses. -/
+def flattenedSegments (n : Name) : List String :=
+  let rec go : Name → List String → List String
+    | .anonymous, acc => acc
+    | .str p s, acc => go p (s.splitOn "." ++ acc)
+    | .num p k, acc => go p (toString k :: acc)
+  go n []
+
+/-- True if `n` uses the reserved `_nested` auxiliary namespace either as a
+structural component or inside an escaped dotted component such as
+`«_nested.Cov_1»`. -/
+def nameUsesReservedNested (n : Name) : Bool :=
+  nameHasComponent n `_nested || (flattenedSegments n).contains "_nested"
+
 /-- Peel leading `.mdata` wrappers with explicit fuel. -/
 def peelMData (e : Expr) (fuel : Nat := 1024) : Option Expr :=
   match fuel with
@@ -138,20 +164,31 @@ def peelAppSpine (e : Expr) (fuel : Nat := 4096) : Option (Expr × Array Expr) :
       | head => some (head, revArgs.toArray)
   go e [] fuel
 
-/-- Peel trivial identity let wrappers (`let x := v; x`) plus `.mdata` before
-inspecting a projection scrutinee head. -/
-def peelScrutinee (e : Expr) (fuel : Nat := 1024) : Option Expr :=
-  match fuel with
-  | 0 => none
-  | k + 1 =>
-    match e with
-    | .mdata _ inner => peelScrutinee inner k
-    | .letE _ _ val (.bvar 0) _ => peelScrutinee val k
-    | other => some other
+/-- Peel `n` outer `.forallE` binders (skipping `.mdata`), collecting binder
+types in order. Returns `none` on fuel exhaustion or `some (.error msg)` if
+fewer than `n` binders exist. -/
+def peelForallTelescope (e : Expr) (count : Nat) (fuel : Nat := 4096) :
+    Option (Except String (Array Expr × Expr)) :=
+  let rec go (cur : Expr) (rem : Nat) (tys : Array Expr) :
+      Nat → Option (Except String (Array Expr × Expr))
+    | 0 => none
+    | k + 1 =>
+      match cur with
+      | .mdata _ inner => go inner rem tys k
+      | other =>
+        match rem with
+        | 0 => some (.ok (tys, other))
+        | r + 1 =>
+          match other with
+          | .forallE _ ty body _ => go body r (tys.push ty) k
+          | _ => some (.error s!"expected {r + 1} more forallE binders")
+  go e count #[] fuel
 
 /-- Collect all referenced constants from a `ConstantInfo` (type, value,
 mutual siblings, constructors, parent inductive, recursor rules, and literal
-types). -/
+types). `Expr.getUsedConstants` also reports the structure name of every
+`Expr.proj` node, which the `v7_fixpoint_behind_proj_structure_name` suite
+pins. -/
 def collectDeclEdges (ci : ConstantInfo) : NameSet := Id.run do
   let addExpr (e : Expr) (acc : NameSet) : NameSet :=
     let acc := e.getUsedConstants.foldl (·.insert ·) acc
@@ -178,6 +215,73 @@ def collectDeclEdges (ci : ConstantInfo) : NameSet := Id.run do
   | _ => pure ()
   return acc
 
+/-- Bounded weak-head normalization used to expose the constructor head of a
+projection scrutinee: strips `.mdata`, zeta-reduces `let`, beta-reduces
+applied lambdas, delta-unfolds definitions and theorems found in `snap`, and
+reduces well-formed projections of constructor applications. Recursors,
+opaque constants, and axioms stay stuck. Total: every step consumes fuel and
+`none` means the fuel ran out (callers fail closed). -/
+def whnfLite (snap : EnvSnapshot) (e : Expr) (fuel : Nat := 512) :
+    Option Expr :=
+  match fuel with
+  | 0 => none
+  | k + 1 =>
+    let unfold? (c : Name) (us : List Level) : Option Expr :=
+      match snap.lookup c with
+      | some (.defnInfo dv) =>
+        if dv.levelParams.length == us.length then
+          some (dv.value.instantiateLevelParams dv.levelParams us)
+        else none
+      | some (.thmInfo tv) =>
+        if tv.levelParams.length == us.length then
+          some (tv.value.instantiateLevelParams tv.levelParams us)
+        else none
+      | _ => none
+    let projStep? (tyName : Name) (idx : Nat) (s : Expr) :
+        Option (Option Expr) :=
+      match whnfLite snap s k with
+      | none => none
+      | some s' =>
+        match s'.getAppFn with
+        | .const c _ =>
+          match snap.lookup c with
+          | some (.ctorInfo cv) =>
+            if cv.induct == tyName then
+              some (s'.getAppArgs[cv.numParams + idx]?)
+            else some none
+          | _ => some none
+        | _ => some none
+    match e with
+    | .mdata _ inner => whnfLite snap inner k
+    | .letE _ _ v b _ => whnfLite snap (b.instantiate1 v) k
+    | .const c us =>
+      match unfold? c us with
+      | some v => whnfLite snap v k
+      | none => some e
+    | .proj tyName idx s =>
+      match projStep? tyName idx s with
+      | none => none
+      | some (some field) => whnfLite snap field k
+      | some none => some e
+    | .app .. =>
+      let fn := e.getAppFn
+      let args := e.getAppArgs
+      match fn with
+      | .mdata _ inner => whnfLite snap (mkAppN inner args) k
+      | .lam .. => whnfLite snap (fn.beta args) k
+      | .letE _ _ v b _ => whnfLite snap (mkAppN (b.instantiate1 v) args) k
+      | .const c us =>
+        match unfold? c us with
+        | some v => whnfLite snap (mkAppN v args) k
+        | none => some e
+      | .proj tyName idx s =>
+        match projStep? tyName idx s with
+        | none => none
+        | some (some field) => whnfLite snap (mkAppN field args) k
+        | some none => some e
+      | _ => some e
+    | _ => some e
+
 /-! ## V1: Pre-Replay `Bool.true` Provenance, Kind, & Universe Invariant -/
 
 /-- True if any string component of `n` contains a literal embedded
@@ -195,6 +299,29 @@ def isNestedBoolTrueName (n : Name) : Bool :=
   match n with
   | .str (.str p "Bool") "true" => !p.isAnonymous
   | _ => false
+
+/-- True if the flattened dot-separated segments of `n` end in `Bool.true` or
+`Bool.false` although `n` is not structurally the canonical constructor nor a
+structural `NS.Bool.true` (for example `«A.Bool.true»`, `«A.Bool».true`,
+or `A.«Bool.true»`; `«Bool».«true»` is the canonical name itself). -/
+def isFlattenedBoolCtorCollision (n : Name) : Bool :=
+  if n == ``Bool.true || n == ``Bool.false then false
+  else
+    match (flattenedSegments n).reverse with
+    | "true" :: "Bool" :: _ => !isNestedBoolTrueName n
+    | "false" :: "Bool" :: _ =>
+      match n with
+      | .str (.str _ "Bool") "false" => false
+      | _ => true
+    | _ => false
+
+/-- True if `n` carries macro scopes that pretty-printers erase down to a
+name ending in `Bool.true` (rendered as `Bool.true✝`). -/
+def isMacroScopedBoolTrueShadow (n : Name) : Bool :=
+  n.hasMacroScopes &&
+    (let e := n.eraseMacroScopes
+     e == ``Bool.true || isNestedBoolTrueName e ||
+       hasDottedBoolComponent e || isFlattenedBoolCtorCollision e)
 
 /-- Validate canonical `Bool` / `Bool.false` / `Bool.true` inside one snapshot
 and check for any colliding/shadowing constants. If `isTargetReplay` is true,
@@ -223,6 +350,12 @@ def checkBoolTrueInSnapshot (snap : EnvSnapshot)
         out := pushV "v1BoolTrueBadCtorShape" ci.name
           s!"Bool.true ctor mismatch: induct={cv.induct} cidx={cv.cidx} \
             params={cv.numParams} fields={cv.numFields}" out
+      -- Metadata alone is forgeable: the constructor type itself must be
+      -- the closed constant `Bool`, and the constructor must be safe.
+      if cv.type != .const ``Bool [] || cv.isUnsafe then
+        out := pushV "v1BoolTrueBadCtorType" ci.name
+          s!"Bool.true ctor type/safety mismatch: type={cv.type} \
+            isUnsafe={cv.isUnsafe}" out
     | _ =>
       out := pushV "v1BoolTrueBadKind" ci.name
         "Bool.true is not a constructor (.ctorInfo)" out
@@ -235,10 +368,11 @@ def checkBoolTrueInSnapshot (snap : EnvSnapshot)
           s!"Bool originates from {bOrig} instead of Init.Prelude" out
       if !iv.levelParams.isEmpty || iv.numParams != 0 || iv.numIndices != 0 ||
           iv.ctors != [``Bool.false, ``Bool.true] || iv.isRec || iv.isNested ||
-          iv.type != .sort Level.one then
+          iv.type != .sort Level.one || iv.all != [``Bool] || iv.isUnsafe ||
+          iv.isReflexive then
         out := pushV "v1BoolInductiveMalformed" ``Bool
           s!"Bool inductive malformed: levels={iv.levelParams} \
-            ctors={iv.ctors}" out
+            ctors={iv.ctors} all={iv.all} isUnsafe={iv.isUnsafe}" out
     | _ =>
       out := pushV "v1BoolInductiveMissing" ``Bool
         "canonical Bool inductive missing when Bool.true is present" out
@@ -249,7 +383,8 @@ def checkBoolTrueInSnapshot (snap : EnvSnapshot)
         out := pushV "v1BoolFalseBadOrigin" ``Bool.false
           s!"Bool.false originates from {fOrig} instead of Init.Prelude" out
       if fv.induct != ``Bool || !fv.levelParams.isEmpty ||
-          fv.numParams != 0 || fv.numFields != 0 || fv.cidx != 0 then
+          fv.numParams != 0 || fv.numFields != 0 || fv.cidx != 0 ||
+          fv.type != .const ``Bool [] || fv.isUnsafe then
         out := pushV "v1BoolFalseBadCtorShape" ``Bool.false
           s!"Bool.false ctor mismatch: induct={fv.induct} cidx={fv.cidx}" out
     | _ =>
@@ -271,6 +406,12 @@ def checkBoolTrueInSnapshot (snap : EnvSnapshot)
     if hasDottedBoolComponent n then
       vs := pushV "v1BoolTrueDottedCollision" n
         s!"escaped dotted Bool.true/Bool.false component in {n}" vs
+    else if isFlattenedBoolCtorCollision (privateToUserName n) then
+      vs := pushV "v1BoolTrueDottedCollision" n
+        s!"flattened segments of {n} collide with Bool.true/Bool.false" vs
+    if isMacroScopedBoolTrueShadow n then
+      vs := pushV "v1BoolTrueMacroScopedShadow" n
+        s!"macro-scoped declaration {n} erases to a Bool.true shadow" vs
     if isPrivateName n then
       let u := privateToUserName n
       if u == ``Bool.true || isNestedBoolTrueName u || hasDottedBoolComponent u then
@@ -285,6 +426,8 @@ def checkBoolTrueInSnapshot (snap : EnvSnapshot)
     if (isTargetReplay || orig != some `Init.Prelude) &&
         (n == ``Bool.true || n == ``Bool || n == ``Bool.false ||
          hasDottedBoolComponent n ||
+         isFlattenedBoolCtorCollision (privateToUserName n) ||
+         isMacroScopedBoolTrueShadow n ||
          (isPrivateName n && privateToUserName n == ``Bool.true) ||
          isNestedBoolTrueName n) then
       vs := pushV "v1BoolTrueExtraNameShadow" n
@@ -332,7 +475,7 @@ def checkExprProjections (snap : EnvSnapshot) (declName : Name)
         if !seen.contains structExpr then
           seen := seen.insert structExpr
           stack := structExpr :: stack
-        if nameHasComponent tyName `_nested then
+        if nameUsesReservedNested tyName then
           vs := vs.push {
             vector := .v2NestedInductiveProj
             tag := "v2ReservedNestedName"
@@ -388,53 +531,47 @@ def checkExprProjections (snap : EnvSnapshot) (declName : Name)
             decl := declName
             detail := s!"Expr.proj target {tyName} is not an inductive"
           }
-        -- Inspect constructor head of scrutinee (peeling mdata / letE / app).
-        match peelScrutinee structExpr with
+        -- Expose the constructor head of the scrutinee through bounded
+        -- weak-head normalization (mdata / zeta / beta / delta / proj).
+        match whnfLite snap structExpr with
         | none =>
           vs := vs.push {
             vector := .v2NestedInductiveProj
             tag := "auditFuelExhausted"
             decl := declName
-            detail := "peelScrutinee exhausted fuel"
+            detail := "whnfLite exhausted fuel on projection scrutinee"
           }
         | some scrut =>
-          match peelAppSpine scrut with
-          | none =>
-            vs := vs.push {
-              vector := .v2NestedInductiveProj
-              tag := "auditFuelExhausted"
-              decl := declName
-              detail := "peelAppSpine exhausted fuel"
-            }
-          | some (headFn, args) =>
-            match headFn with
-            | .const c _ =>
-              if nameHasComponent c `_nested then
+          let headFn := scrut.getAppFn
+          let args := scrut.getAppArgs
+          match headFn with
+          | .const c _ =>
+            if nameUsesReservedNested c then
+              vs := vs.push {
+                vector := .v2NestedInductiveProj
+                tag := "v2ReservedNestedName"
+                decl := declName
+                detail := s!"Expr.proj scrutinee uses reserved _nested {c}"
+              }
+            if let some (.ctorInfo headCv) := snap.lookup c then
+              if headCv.induct != tyName then
                 vs := vs.push {
                   vector := .v2NestedInductiveProj
-                  tag := "v2ReservedNestedName"
+                  tag := "v2ProjCtorInductMismatch"
                   decl := declName
-                  detail := s!"Expr.proj scrutinee uses reserved _nested {c}"
+                  detail := s!"Expr.proj({tyName}, {idx}) applied to ctor \
+                    {c} of {headCv.induct}"
                 }
-              if let some (.ctorInfo headCv) := snap.lookup c then
-                if headCv.induct != tyName then
-                  vs := vs.push {
-                    vector := .v2NestedInductiveProj
-                    tag := "v2ProjCtorInductMismatch"
-                    decl := declName
-                    detail := s!"Expr.proj({tyName}, {idx}) applied to ctor \
-                      {c} of {headCv.induct}"
-                  }
-                if args.size != headCv.numParams + headCv.numFields then
-                  vs := vs.push {
-                    vector := .v2NestedInductiveProj
-                    tag := "v2ProjCtorArityMismatch"
-                    decl := declName
-                    detail := s!"Expr.proj({tyName}, {idx}) applied to {c} \
-                      with {args.size} args (expected \
-                      {headCv.numParams + headCv.numFields})"
-                  }
-            | _ => pure ()
+              if args.size != headCv.numParams + headCv.numFields then
+                vs := vs.push {
+                  vector := .v2NestedInductiveProj
+                  tag := "v2ProjCtorArityMismatch"
+                  decl := declName
+                  detail := s!"Expr.proj({tyName}, {idx}) applied to {c} \
+                    with {args.size} args (expected \
+                    {headCv.numParams + headCv.numFields})"
+                }
+          | _ => pure ()
       | .app f a =>
         if !seen.contains a then seen := seen.insert a; stack := a :: stack
         if !seen.contains f then seen := seen.insert f; stack := f :: stack
@@ -460,6 +597,29 @@ def checkExprProjections (snap : EnvSnapshot) (declName : Name)
     }
   return vs
 
+/-- Inductive types used as *nested containers* inside `fieldTy`: constants
+`C` outside the mutual block `allInds` that resolve to an inductive and are
+applied to at least one argument mentioning a type of the block. This is the
+occurrence shape for which checkers synthesize auxiliary `_nested.*` types.
+Total: `Expr.forEach'` visits each shared subterm once. -/
+def nestedContainersOf (snap : EnvSnapshot) (allInds : List Name)
+    (fieldTy : Expr) : NameSet :=
+  runST fun σ => do
+    let ref : ST.Ref σ NameSet ← ST.mkRef {}
+    fieldTy.forEach' (ω := σ) (m := ST σ) fun sub => do
+      if sub.isApp then
+        if let .const c _ := sub.getAppFn.consumeMData then
+          if !allInds.contains c then
+            if let some (.inductInfo _) := snap.lookup c then
+              let mentions := sub.getAppArgs.any fun a =>
+                (a.find? fun
+                  | .const d _ => allInds.contains d
+                  | _ => false).isSome
+              if mentions then
+                ref.modify (·.insert c)
+      pure true
+    ref.get
+
 /-- Check nested inductive constructor prefixing, `_nested` namespace bans,
 inductive/constructor table consistency, cross-inductive shadowing, and
 `Expr.proj` integrity across `snap`. -/
@@ -474,7 +634,7 @@ def checkNestedInductiveAndProjIntegrity (snap : EnvSnapshot)
   for (n, ci, _) in snap.targetDecls do
     match ci with
     | .inductInfo iv =>
-      if nameHasComponent iv.name `_nested then
+      if nameUsesReservedNested iv.name then
         vs := pushV "v2ReservedNestedName" iv.name
           s!"inductive uses reserved _nested namespace: {iv.name}" vs
       let mut localCtors : NameSet := {}
@@ -484,7 +644,7 @@ def checkNestedInductiveAndProjIntegrity (snap : EnvSnapshot)
           vs := pushV "v2DuplicateCtorInInductive" iv.name
             s!"duplicate constructor {ctorName} listed on {iv.name}" vs
         localCtors := localCtors.insert ctorName
-        if nameHasComponent ctorName `_nested then
+        if nameUsesReservedNested ctorName then
           vs := pushV "v2ReservedNestedName" ctorName
             s!"constructor uses reserved _nested namespace: {ctorName}" vs
         if !ctorHasParentPrefix iv.name ctorName then
@@ -508,7 +668,7 @@ def checkNestedInductiveAndProjIntegrity (snap : EnvSnapshot)
             s!"inductive {iv.name} lists {ctorName} which is not a ctorInfo" vs
         idx := idx + 1
     | .ctorInfo cv =>
-      if nameHasComponent cv.name `_nested || nameHasComponent cv.induct `_nested then
+      if nameUsesReservedNested cv.name || nameUsesReservedNested cv.induct then
         vs := pushV "v2ReservedNestedName" cv.name
           s!"constructor {cv.name} (induct {cv.induct}) uses _nested" vs
       if !ctorHasParentPrefix cv.induct cv.name then
@@ -534,6 +694,52 @@ def checkNestedInductiveAndProjIntegrity (snap : EnvSnapshot)
       | _ =>
         vs := pushV "v2CtorMissingParentInduct" cv.name
           s!"ctor {cv.name} parent {cv.induct} is not an inductInfo" vs
+      -- `numFields` must match the constructor type telescope exactly.
+      match peelForallTelescope cv.type (cv.numParams + cv.numFields) with
+      | none =>
+        vs := pushV "auditFuelExhausted" cv.name
+          "peelForallTelescope exhausted fuel on ctor field count" vs
+      | some (.error msg) =>
+        vs := pushV "v2CtorFieldCountMismatch" cv.name
+          s!"ctor {cv.name} declares more params+fields than binders: {msg}" vs
+      | some (.ok (argTys, ret)) =>
+        if ret.isForall then
+          vs := pushV "v2CtorFieldCountMismatch" cv.name
+            s!"ctor {cv.name} type has binders beyond numParams+numFields" vs
+        -- A container whose constructors are not strictly prefixed must
+        -- never be used as a nested container: that is the exact shape in
+        -- which prefix-rewriting auxiliary `_nested.*` generation leaves
+        -- the constructor name unchanged (no `_impl` exemption applies).
+        let allInds := match snap.lookup cv.induct with
+          | some (.inductInfo iv) => iv.all
+          | _ => [cv.induct]
+        for ty in argTys do
+          for c in nestedContainersOf snap allInds ty do
+            if let some (.inductInfo civ) := snap.lookup c then
+              for cn in civ.ctors do
+                let uInd := privateToUserName c
+                let uCtor := privateToUserName cn
+                unless uInd.isPrefixOf uCtor && uCtor != uInd do
+                  vs := pushV "v2NestedContainerNonPrefixedCtor" cn
+                    s!"nested container {c} (used by {cv.name}) has \
+                      non-prefixed constructor {cn}" vs
+    | .recInfo rv =>
+      if nameUsesReservedNested rv.name then
+        vs := pushV "v2ReservedNestedName" rv.name
+          s!"recursor uses reserved _nested namespace: {rv.name}" vs
+      for r in rv.rules do
+        if nameUsesReservedNested r.ctor then
+          vs := pushV "v2ReservedNestedName" rv.name
+            s!"recursor rule targets reserved _nested ctor {r.ctor}" vs
+        match snap.lookup r.ctor with
+        | some (.ctorInfo rcv) =>
+          if rcv.numFields != r.nfields then
+            vs := pushV "v2RecRuleCtorMismatch" rv.name
+              s!"rule for {r.ctor} has nfields={r.nfields} but the ctor \
+                has numFields={rcv.numFields}" vs
+        | _ =>
+          vs := pushV "v2RecRuleCtorMismatch" rv.name
+            s!"recursor rule constructor {r.ctor} is not a ctorInfo" vs
     | _ => pure ()
 
     -- Inspect all expressions for `Expr.proj` integrity.
@@ -547,12 +753,22 @@ def checkNestedInductiveAndProjIntegrity (snap : EnvSnapshot)
 
 /-! ## V4: Canonical Constructor Return-Type & Recursive Universe Levels -/
 
-/-- True if `l` contains any unnormalized `Level.imax .zero _` anywhere. -/
+/-- True if `l` is syntactically guaranteed to denote universe `0` without
+normalization: `0`, `max` of two such levels, or `imax _ z` with such a `z`.
+Lets the guard see through disguised zeros like `max 0 0`. -/
+def levelIsDefinitelyZero : Level → Bool
+  | .zero => true
+  | .max a b => levelIsDefinitelyZero a && levelIsDefinitelyZero b
+  | .imax _ b => levelIsDefinitelyZero b
+  | _ => false
+
+/-- True if `l` contains any unnormalized `Level.imax z _` anywhere, where
+`z` is `0` or a disguised zero such as `max 0 0` or `imax u 0`. -/
 def levelHasImaxZero : Level → Bool
-  | .imax .zero _ => true
   | .succ inner => levelHasImaxZero inner
   | .max a b => levelHasImaxZero a || levelHasImaxZero b
-  | .imax a b => levelHasImaxZero a || levelHasImaxZero b
+  | .imax a b =>
+    levelIsDefinitelyZero a || levelHasImaxZero a || levelHasImaxZero b
   | _ => false
 
 /-- Check whether any `Level` occurring inside `rootExpr` contains an
@@ -579,31 +795,12 @@ def exprHasImaxZero (rootExpr : Expr) (fuel : Nat := 50000) : Option Bool := Id.
       | _ => pure ()
   return none
 
-/-- Peel `n` outer `.forallE` binders (skipping `.mdata`), collecting binder
-types in order. Returns `none` on fuel exhaustion or `some (.error msg)` if
-fewer than `n` binders exist. -/
-def peelForallTelescope (e : Expr) (count : Nat) (fuel : Nat := 4096) :
-    Option (Except String (Array Expr × Expr)) :=
-  let rec go (cur : Expr) (rem : Nat) (tys : Array Expr) :
-      Nat → Option (Except String (Array Expr × Expr))
-    | 0 => none
-    | k + 1 =>
-      match cur with
-      | .mdata _ inner => go inner rem tys k
-      | other =>
-        match rem with
-        | 0 => some (.ok (tys, other))
-        | r + 1 =>
-          match other with
-          | .forallE _ ty body _ => go body r (tys.push ty) k
-          | _ => some (.error s!"expected {r + 1} more forallE binders")
-  go e count #[] fuel
-
 /-- Check every occurrence of any mutual inductive `c ∈ allInds` inside
 `argType` has exact syntactic universe levels `expectedUs` (total, fuel-bounded
 DAG walk). -/
 def checkArgInductiveLevels (declName : Name) (allInds : List Name)
-    (expectedUs : List Level) (argType : Expr) (fuel : Nat := 50000) :
+    (expectedUs : List Level) (argType : Expr) (fuel : Nat := 50000)
+    (tag : String := "v4CtorArgInductNonCanonicalLevels") :
     Array ProtoViolation := Id.run do
   let mut vs : Array ProtoViolation := #[]
   let mut seen : Std.HashSet Expr := {}
@@ -621,9 +818,9 @@ def checkArgInductiveLevels (declName : Name) (allInds : List Name)
         if allInds.contains c && us != expectedUs then
           vs := vs.push {
             vector := .v4CtorReturnLevels
-            tag := "v4CtorArgInductNonCanonicalLevels"
+            tag := tag
             decl := declName
-            detail := s!"inductive {c} in ctor arg uses {us}, expected \
+            detail := s!"inductive {c} in ctor type uses {us}, expected \
               {expectedUs}"
           }
       | .app f a => stack := f :: a :: stack
@@ -659,6 +856,13 @@ def checkCtorReturnLevels (snap : EnvSnapshot) (fuel : Nat := 50000) :
       let allInds := match snap.lookup cv.induct with
         | some (.inductInfo iv) => iv.all
         | _ => [cv.induct]
+      -- The constructor must be polymorphic over exactly the universe
+      -- parameter list its inductive declares (same names, same order).
+      if let some (.inductInfo iv) := snap.lookup cv.induct then
+        if iv.levelParams != cv.levelParams then
+          vs := pushV "v4CtorLevelParamsMismatch" cv.name
+            s!"ctor levelParams {cv.levelParams} differ from inductive \
+              {cv.induct} levelParams {iv.levelParams}" vs
       match peelForallTelescope cv.type (cv.numParams + cv.numFields) with
       | none =>
         vs := pushV "auditFuelExhausted" cv.name
@@ -672,7 +876,12 @@ def checkCtorReturnLevels (snap : EnvSnapshot) (fuel : Nat := 50000) :
         | none =>
           vs := pushV "auditFuelExhausted" cv.name
             "peelAppSpine exhausted fuel on ctor return type" vs
-        | some (headFn, _) =>
+        | some (headFn, retArgs) =>
+          -- Occurrences of the block inside return-type arguments (params
+          -- and indices) must use the canonical level list as well.
+          for ra in retArgs do
+            vs := vs ++ checkArgInductiveLevels cv.name allInds expectedUs ra
+              fuel (tag := "v4CtorReturnArgInductNonCanonicalLevels")
           match headFn with
           | .const headName us =>
             if headName != cv.induct then
@@ -821,37 +1030,72 @@ structure UserDeclEntry where
   isLocalHelper : Bool := false
   deriving BEq, Repr, DecidableEq
 
+/-- One open scope, mirroring Lean's own scope stack: `namespace A.B` opens
+one `.ns` scope per component and `section S` opens `.sec (some S)` (an
+anonymous `section` opens `.sec none`). The innermost scope comes first. -/
 inductive ScopeEntry where
-  | ns (added : List Name)
+  | ns (comp : Name)
   | sec (name? : Option Name)
   deriving BEq, Repr
 
+/-- Result of the AST pass: authored declarations plus every command kind
+that may introduce constants the AST cannot attribute (macros, custom
+commands, `run_cmd`, `initialize`, ...). -/
+structure UserDeclCollection where
+  decls : Array UserDeclEntry := #[]
+  opaqueCommands : Array Name := #[]
+  deriving Repr
+
+def nameOfComponents (comps : List Name) : Name :=
+  comps.foldl (· ++ ·) Name.anonymous
+
+/-- Namespace denoted by a scope stack (sections contribute nothing). -/
+def currentNamespace (stack : List ScopeEntry) : Name :=
+  stack.foldr (fun s acc =>
+    match s with
+    | .ns c => acc ++ c
+    | .sec _ => acc) Name.anonymous
+
 def stripRootPrefix (n : Name) : Bool × Name :=
   match n.components with
-  | `_root_ :: rest =>
-    let stripped := rest.foldl (fun acc c =>
-      match c with
-      | .str .anonymous s => acc.str s
-      | .num .anonymous k => acc.num k
-      | _ => acc) Name.anonymous
-    (true, stripped)
+  | `_root_ :: rest => (true, nameOfComponents rest)
   | _ => (false, n)
 
 def qualifyName (ns : Name) (raw : Name) : Name :=
   let (isRoot, cleaned) := stripRootPrefix raw
   if isRoot || ns.isAnonymous then cleaned else ns ++ cleaned
 
-def dropNameSuffix (ns : Name) (suffix : List Name) : Name :=
-  let comps := ns.components
-  if suffix.isEmpty || comps.length < suffix.length then
-    Name.anonymous
-  else
-    let kept := comps.take (comps.length - suffix.length)
-    kept.foldl (fun acc c =>
-      match c with
-      | .str .anonymous s => acc.str s
-      | .num .anonymous k => acc.num k
-      | _ => acc) Name.anonymous
+def scopeHeaderName (s : ScopeEntry) : Option Name :=
+  match s with
+  | .ns c => some c
+  | .sec n? => n?
+
+/-- Close scopes for `end` / `end X.Y` exactly as Lean does: an anonymous
+`end` closes one anonymous `section`; `end A.B` closes one scope per
+component, innermost first, and every scope header must match. A mismatch is
+an error (Lean itself rejects such a file) and never a best-effort pop, so
+namespace tracking cannot silently desynchronize. -/
+def closeScopes (stack : List ScopeEntry) (endName? : Option Name) :
+    Except String (List ScopeEntry) :=
+  match endName? with
+  | none =>
+    match stack with
+    | .sec none :: rest => .ok rest
+    | [] => .error "v6ScopeMismatch: `end` without an open scope"
+    | _ :: _ => .error "v6ScopeMismatch: anonymous `end` closes a named scope"
+  | some endId =>
+    let rec go (comps : List Name) (stk : List ScopeEntry) :
+        Except String (List ScopeEntry) :=
+      match comps with
+      | [] => .ok stk
+      | c :: more =>
+        match stk with
+        | s :: rest =>
+          if scopeHeaderName s == some c then go more rest
+          else .error s!"v6ScopeMismatch: `end {endId}` does not match the \
+            innermost open scope"
+        | [] => .error s!"v6ScopeMismatch: `end {endId}` without an open scope"
+    go endId.components.reverse stack
 
 /-- Check whether `declModifiers` syntax contains a `private` visibility
 modifier (total, fuel-bounded). -/
@@ -882,6 +1126,16 @@ def extractLetId? (s : Syntax) (fuel : Nat := 64) : Option Name :=
       if s.getArgs.size > 0 && s[0].isIdent then some s[0].getId else none
     else
       s.getArgs.findSome? (fun c => extractLetId? c k)
+
+/-- First identifier among the direct children of `stx` from index `start`
+on, looking through one level of optional (`null`) wrapper nodes. Used for
+`namespace X`, `section X` (whose identifier follows a `sectionHeader` node
+and the `section` keyword), and `end X`. -/
+def firstIdentFrom? (stx : Syntax) (start : Nat) : Option Name :=
+  (stx.getArgs.toList.drop start).findSome? fun a =>
+    if a.isIdent then some a.getId
+    else a.getArgs.toList.findSome? fun b =>
+      if b.isIdent then some b.getId else none
 
 /-- Collect local `where` / `let rec` helper declarations nested inside a
 declaration syntax tree (total, fuel-bounded). -/
@@ -931,123 +1185,125 @@ def declBodyKind? (declNode : Syntax) : Option String :=
   else if k == ``Parser.Command.axiom then some "axiom"
   else none
 
-/-- Process one parsed Lean command, updating `(curNs, scopeStack)` and
-collecting `UserDeclEntry` items (total, fuel-bounded). -/
+/-- Closed allowlist of command kinds that never introduce constants. Every
+other non-declaration command (macros, `syntax`, `notation`, `elab`,
+`run_cmd`, `initialize`, `deriving instance`, custom commands, ...) is
+recorded as unattributable so the audit fails closed instead of trusting an
+AST that cannot see the declarations such a command generates. -/
+def isConstantFreeCommandKind (k : Name) : Bool :=
+  k == ``Parser.Command.open || k == ``Parser.Command.universe ||
+  k == ``Parser.Command.variable || k == ``Parser.Command.set_option ||
+  k == ``Parser.Command.omit || k == ``Parser.Command.include ||
+  k == ``Parser.Command.check || k == ``Parser.Command.print ||
+  k == ``Parser.Command.printAxioms || k == ``Parser.Command.moduleDoc ||
+  k == ``Parser.Command.export || k == ``Parser.Command.attribute
+
+/-- Process one parsed Lean command, updating the scope stack and collecting
+`UserDeclEntry` items (total, fuel-bounded). `none` means fuel exhaustion;
+`some (.error _)` reports a scope mismatch. -/
 def collectFromCommand (modName : Name) (stx : Syntax)
-    (curNs : Name) (stack : List ScopeEntry) (fuel : Nat := 16384) :
-    Option (Name × List ScopeEntry × Array UserDeclEntry) :=
+    (stack : List ScopeEntry) (acc : UserDeclCollection)
+    (fuel : Nat := 16384) :
+    Option (Except String (List ScopeEntry × UserDeclCollection)) :=
   match fuel with
   | 0 => none
   | k + 1 =>
     let kind := stx.getKind
     if kind == ``Parser.Command.namespace then
-      let id := if stx.getArgs.size > 1 && stx[1].isIdent then
-        stx[1].getId else Name.anonymous
-      let added := id.components
-      let nextNs := if id.isAnonymous then curNs else curNs ++ id
-      some (nextNs, .ns added :: stack, #[])
+      match firstIdentFrom? stx 1 with
+      | some id =>
+        some (.ok ((id.components.reverse.map ScopeEntry.ns) ++ stack, acc))
+      | none => some (.error "v6ScopeMismatch: `namespace` without a name")
     else if kind == ``Parser.Command.section then
-      let optId :=
-        if stx.getArgs.size > 1 && !stx[1].isNone && stx[1].getArgs.size > 0 &&
-            stx[1][0].isIdent then
-          some stx[1][0].getId
-        else none
-      some (curNs, .sec optId :: stack, #[])
+      match firstIdentFrom? stx 1 with
+      | some id =>
+        some (.ok ((id.components.reverse.map
+          (fun c => ScopeEntry.sec (some c))) ++ stack, acc))
+      | none => some (.ok (.sec none :: stack, acc))
     else if kind == ``Parser.Command.end then
-      let optEndName :=
-        if stx.getArgs.size > 1 && !stx[1].isNone && stx[1].getArgs.size > 0 &&
-            stx[1][0].isIdent then
-          some stx[1][0].getId
-        else none
-      match optEndName with
-      | none =>
-        match stack with
-        | .ns added :: rest => some (dropNameSuffix curNs added, rest, #[])
-        | .sec _ :: rest => some (curNs, rest, #[])
-        | [] => some (Name.anonymous, [], #[])
-      | some endId =>
-        -- Pop matching scope(s) corresponding to `endId`.
-        let rec popScope (ns : Name) (stk : List ScopeEntry) (rem : Nat) :
-            Name × List ScopeEntry :=
-          match rem, stk with
-          | 0, s => (ns, s)
-          | _, [] => (ns, [])
-          | r + 1, .sec (some sName) :: rest =>
-            if sName == endId then (ns, rest) else popScope ns rest r
-          | r + 1, .sec none :: rest => popScope ns rest r
-          | r + 1, .ns added :: rest =>
-            let ns' := dropNameSuffix ns added
-            let endComps := endId.components
-            if added == endComps then (ns', rest)
-            else if endComps.length < added.length &&
-                added.drop (added.length - endComps.length) == endComps then
-              let remaining := added.take (added.length - endComps.length)
-              (dropNameSuffix ns endComps, .ns remaining :: rest)
-            else
-              popScope ns' rest r
-        let (ns', stk') := popScope curNs stack (stack.length + 1)
-        some (ns', stk', #[])
+      match closeScopes stack (firstIdentFrom? stx 1) with
+      | .ok stack' => some (.ok (stack', acc))
+      | .error msg => some (.error msg)
     else if kind == ``Parser.Command.in then
       if stx.getArgs.size < 3 then
-        some (curNs, stack, #[])
-      else do
-        let (tmpNs, tmpStack, d1) ←
-          collectFromCommand modName stx[0] curNs stack k
-        let (_, _, d2) ← collectFromCommand modName stx[2] tmpNs tmpStack k
-        return (curNs, stack, d1 ++ d2)
+        some (.ok (stack, acc))
+      else
+        let acc1 :=
+          if isConstantFreeCommandKind stx[0].getKind then acc
+          else { acc with opaqueCommands := acc.opaqueCommands.push stx[0].getKind }
+        match collectFromCommand modName stx[2] stack acc1 k with
+        | none => none
+        | some (.error msg) => some (.error msg)
+        | some (.ok (_, acc2)) => some (.ok (stack, acc2))
     else if kind == ``Parser.Command.mutual then
       if stx.getArgs.size < 2 then
-        some (curNs, stack, #[])
+        some (.ok (stack, acc))
       else
-        let rec goMutual (items : List Syntax) (ns : Name)
-            (stk : List ScopeEntry) (acc : Array UserDeclEntry) :
-            Nat → Option (Name × List ScopeEntry × Array UserDeclEntry)
+        let rec goMutual (items : List Syntax) (cur : UserDeclCollection) :
+            Nat → Option (Except String UserDeclCollection)
           | 0 => none
           | m + 1 =>
             match items with
-            | [] => some (ns, stk, acc)
-            | it :: rest => do
-              let (ns', stk', ds) ← collectFromCommand modName it ns stk k
-              goMutual rest ns' stk' (acc ++ ds) m
-        goMutual stx[1].getArgs.toList curNs stack #[] (stx[1].getArgs.size + 1)
+            | [] => some (.ok cur)
+            | it :: rest =>
+              match collectFromCommand modName it stack cur k with
+              | none => none
+              | some (.error msg) => some (.error msg)
+              | some (.ok (_, next)) => goMutual rest next m
+        match goMutual stx[1].getArgs.toList acc (stx[1].getArgs.size + 1) with
+        | none => none
+        | some (.error msg) => some (.error msg)
+        | some (.ok acc') => some (.ok (stack, acc'))
     else if kind == ``Parser.Command.declaration then
       if stx.getArgs.size < 2 then
-        some (curNs, stack, #[])
+        some (.ok (stack, acc))
       else
         let mods := stx[0]
         let body := stx[1]
         let isPriv := syntaxHasKind mods ``Parser.Command.private
         match declBodyKind? body, extractDeclId? body with
         | some dKind, some rawId =>
-          let fullName := qualifyName curNs rawId
+          let fullName := qualifyName (currentNamespace stack) rawId
           let topEntry : UserDeclEntry := {
             module := modName
             name := fullName
             kind := dKind
             isPrivate := isPriv
           }
-          let locals? := collectLocalRecDecls modName fullName isPriv body
-          match locals? with
+          match collectLocalRecDecls modName fullName isPriv body with
           | none => none
-          | some locals => some (curNs, stack, #[topEntry] ++ locals)
-        | _, _ => some (curNs, stack, #[])
+          | some locals =>
+            some (.ok (stack,
+              { acc with decls := (acc.decls.push topEntry) ++ locals }))
+        | some _, none =>
+          -- Anonymous `instance`: introduces a constant the AST cannot name.
+          some (.ok (stack,
+            { acc with opaqueCommands := acc.opaqueCommands.push body.getKind }))
+        | none, _ =>
+          if body.getKind == ``Parser.Command.example then
+            some (.ok (stack, acc))
+          else
+            some (.ok (stack,
+              { acc with opaqueCommands := acc.opaqueCommands.push body.getKind }))
+    else if isConstantFreeCommandKind kind then
+      some (.ok (stack, acc))
     else
-      some (curNs, stack, #[])
+      some (.ok (stack, { acc with opaqueCommands := acc.opaqueCommands.push kind }))
 
 /-- Parse Lean source text via `Lean.Parser.parseCommand` and return all
-explicit user-authored declarations (total, bounded command loop). -/
+explicit user-authored declarations plus unattributable command kinds
+(total, bounded command loop). -/
 def collectUserDeclarations (parserEnv : Environment) (modName : Name)
     (source : String) (maxCommands : Nat := 4096) :
-    IO (Except String (Array UserDeclEntry)) := do
+    IO (Except String UserDeclCollection) := do
   let ctx := Parser.mkInputContext source s!"<{modName}>"
   let (_, st0, log0) ← Parser.parseHeader ctx
   if log0.hasErrors || st0.recovering then
     return .error s!"header parse error in {modName}"
   let mut st := st0
   let mut log := log0
-  let mut curNs := Name.anonymous
   let mut stack : List ScopeEntry := []
-  let mut acc : Array UserDeclEntry := #[]
+  let mut acc : UserDeclCollection := {}
   let mut finished := false
   for _ in [0 : maxCommands] do
     let prevPos := st.pos
@@ -1062,12 +1318,12 @@ def collectUserDeclarations (parserEnv : Environment) (modName : Name)
       break
     if st.pos <= prevPos then
       return .error s!"parser made no progress in {modName}"
-    match collectFromCommand modName stx curNs stack with
+    match collectFromCommand modName stx stack acc with
     | none => return .error "auditFuelExhausted in collectFromCommand"
-    | some (ns', stk', ds) =>
-      curNs := ns'
-      stack := stk'
-      acc := acc ++ ds
+    | some (.error msg) => return .error msg
+    | some (.ok (stack', acc')) =>
+      stack := stack'
+      acc := acc'
   if !finished then
     return .error "auditFuelExhausted: maxCommands exceeded"
   return .ok acc
@@ -1075,78 +1331,138 @@ def collectUserDeclarations (parserEnv : Environment) (modName : Name)
 def isAuthoredSpecDefKind (k : String) : Bool :=
   k == "def" || k == "abbrev" || k == "theorem" || k == "letRec"
 
+/-- Authored spec declarations split into those resolved against the
+environment snapshot and those the snapshot cannot account for. -/
+structure ResolvedSpecDefs where
+  resolved : Array (UserDeclEntry × Name × ConstantInfo) := #[]
+  unresolved : Array UserDeclEntry := #[]
+
 /-- Resolve AST-parsed user spec declarations against an environment snapshot
 (exact name or matching private name). Genuine compiler-generated auxiliaries
 (`MyInd.noConfusion`, `MyInd.ctorIdx`, etc.) are never in `userDecls` as
 authored defs, so they are excluded with 0 false positives while authored
-spoofs like `Spoof.noConfusion` are always resolved. -/
+spoofs like `Spoof.noConfusion` are always resolved. Authored declarations
+that cannot be resolved are returned separately so the audit fails closed. -/
 def resolveAuthoredSpecDefs (snap : EnvSnapshot)
-    (userDecls : Array UserDeclEntry) : Array (UserDeclEntry × Name × ConstantInfo) := Id.run do
-  let mut out : Array (UserDeclEntry × Name × ConstantInfo) := #[]
+    (userDecls : Array UserDeclEntry) : ResolvedSpecDefs := Id.run do
+  let mut out : ResolvedSpecDefs := {}
   for ud in userDecls do
     if !isAuthoredSpecDefKind ud.kind then continue
     let mut matched := false
     if !ud.isPrivate then
       if let some ci := snap.lookup ud.name then
-        out := out.push (ud, ud.name, ci)
+        out := { out with resolved := out.resolved.push (ud, ud.name, ci) }
         matched := true
     if !matched then
       -- Match private / local-helper mangled names (`_private.<mod>.0.<name>`).
       for (n, ci, _) in snap.targetDecls do
         if isPrivateName n && privateToUserName n == ud.name then
-          out := out.push (ud, n, ci)
+          out := { out with resolved := out.resolved.push (ud, n, ci) }
           matched := true
           break
+    if !matched then
+      out := { out with unresolved := out.unresolved.push ud }
   return out
 
+/-- Remove every `.mdata` wrapper (structural recursion, total). -/
+def stripMData : Expr → Expr
+  | .mdata _ e => stripMData e
+  | .app f a => .app (stripMData f) (stripMData a)
+  | .lam n t b bi => .lam n (stripMData t) (stripMData b) bi
+  | .forallE n t b bi => .forallE n (stripMData t) (stripMData b) bi
+  | .letE n t v b nd => .letE n (stripMData t) (stripMData v) (stripMData b) nd
+  | .proj s i e => .proj s i (stripMData e)
+  | e => e
+
+/-- Does loose bound variable `idx` contribute to `e` once dead code is
+discarded? A use inside the value (or type) of a `let` whose variable is
+itself unused, or inside the argument of an applied lambda that ignores its
+parameter, does not count. Structural recursion on `e` (total, no fuel);
+expects `.mdata`-free input (`stripMData`). -/
+def bvarEssentiallyUsed : Expr → Nat → Bool
+  | .bvar i, idx => i == idx
+  | .app (.lam _ t b _) a, idx =>
+    bvarEssentiallyUsed t idx || bvarEssentiallyUsed b (idx + 1) ||
+      (bvarEssentiallyUsed b 0 && bvarEssentiallyUsed a idx)
+  | .app f a, idx => bvarEssentiallyUsed f idx || bvarEssentiallyUsed a idx
+  | .lam _ t b _, idx =>
+    bvarEssentiallyUsed t idx || bvarEssentiallyUsed b (idx + 1)
+  | .forallE _ t b _, idx =>
+    bvarEssentiallyUsed t idx || bvarEssentiallyUsed b (idx + 1)
+  | .letE _ t v b _, idx =>
+    bvarEssentiallyUsed b (idx + 1) ||
+      (bvarEssentiallyUsed b 0 &&
+        (bvarEssentiallyUsed v idx || bvarEssentiallyUsed t idx))
+  | .mdata _ e, idx => bvarEssentiallyUsed e idx
+  | .proj _ _ s, idx => bvarEssentiallyUsed s idx
+  | _, _ => false
+
 /-- Collect unused leading binder names from a definition value (`.lam`) or
-theorem statement (`.forallE`), plus dead `let` bindings that discard an
-argument. Total and fuel-bounded (`none` on fuel exhaustion). -/
+theorem statement (`.forallE`). A binder is unused when it is not
+essentially used (`bvarEssentiallyUsed`), which also catches dead `let` /
+`have` pass-throughs at any depth and arguments of constant lambdas. Total
+and fuel-bounded (`none` on fuel exhaustion). -/
 def collectUnusedBindersExpr (ci : ConstantInfo) (fuel : Nat := 1024) :
     Option (Array Name) :=
   let rec walkLam (e : Expr) (acc : Array Name) : Nat → Option (Array Name)
     | 0 => none
     | k + 1 =>
       match e with
-      | .mdata _ inner => walkLam inner acc k
       | .lam bName _ body bi =>
         let acc' :=
           if bi == .instImplicit then acc
-          else if !body.hasLooseBVar 0 then acc.push bName
-          else
-            -- Catch dead-let pass-through: `fun x => let _ := x; c` where `c`
-            -- does not mention either `x` (bvar 1) or the let-bound var (0).
-            match body with
-            | .letE _ _ (.bvar 0) letBody _ =>
-              if !letBody.hasLooseBVar 0 && !letBody.hasLooseBVar 1 then
-                acc.push bName
-              else acc
-            | _ => acc
+          else if !bvarEssentiallyUsed body 0 then acc.push bName
+          else acc
         walkLam body acc' k
       | _ => some acc
   let rec walkForall (e : Expr) (acc : Array Name) : Nat → Option (Array Name)
     | 0 => none
     | k + 1 =>
       match e with
-      | .mdata _ inner => walkForall inner acc k
       | .forallE bName _ body bi =>
         let acc' :=
           if bi == .instImplicit then acc
-          else if !body.hasLooseBVar 0 then acc.push bName
+          else if !bvarEssentiallyUsed body 0 then acc.push bName
           else acc
         walkForall body acc' k
       | _ => some acc
   match ci with
-  | .defnInfo dv => walkLam dv.value #[] fuel
-  | .thmInfo tv => walkForall tv.type #[] fuel
+  | .defnInfo dv => walkLam (stripMData dv.value) #[] fuel
+  | .thmInfo tv => walkForall (stripMData tv.type) #[] fuel
   | _ => some #[]
 
-/-- Run the V6 AST-origin anti-vacuity unused-binder audit on all authored spec
-definitions resolved from `userDecls`. -/
+/-- Run the V6 AST-origin anti-vacuity audit. Fails closed on every way the
+AST can lose track of a declaration: unattributable commands
+(`v6UnattributableCommand`), authored declarations missing from the
+environment (`v6AuthoredSpecUnresolved`), and compiler-suffix-named
+definitions of the target that no authored declaration accounts for
+(`v6UnaccountedCompilerSuffixDecl`). -/
 def auditAuthoredSpecDefsAntiVacuity (snap : EnvSnapshot)
-    (userDecls : Array UserDeclEntry) : Array ProtoViolation := Id.run do
+    (collection : UserDeclCollection) : Array ProtoViolation := Id.run do
   let mut vs : Array ProtoViolation := #[]
-  for (_, envName, ci) in resolveAuthoredSpecDefs snap userDecls do
+  let mut seenKinds : NameSet := {}
+  for k in collection.opaqueCommands do
+    unless seenKinds.contains k do
+      seenKinds := seenKinds.insert k
+      vs := vs.push {
+        vector := .v6AntiVacuityAst
+        tag := "v6UnattributableCommand"
+        decl := k
+        detail := s!"command kind {k} may introduce declarations the AST \
+          cannot attribute"
+      }
+  let res := resolveAuthoredSpecDefs snap collection.decls
+  for ud in res.unresolved do
+    vs := vs.push {
+      vector := .v6AntiVacuityAst
+      tag := "v6AuthoredSpecUnresolved"
+      decl := ud.name
+      detail := s!"authored {ud.kind} {ud.name} is missing from the audited \
+        environment"
+    }
+  let mut resolvedNames : NameSet := {}
+  for (_, envName, ci) in res.resolved do
+    resolvedNames := resolvedNames.insert envName
     match collectUnusedBindersExpr ci with
     | none =>
       vs := vs.push {
@@ -1163,13 +1479,65 @@ def auditAuthoredSpecDefsAntiVacuity (snap : EnvSnapshot)
           decl := envName
           detail := s!"authored spec declaration has unused binder(s): {unused}"
         }
+  -- Environment-side cross-check: a definition whose name the legacy
+  -- heuristic would skip must be authored itself or sit strictly below an
+  -- authored declaration (its inductive, structure, or parent definition).
+  for (n, ci, _) in snap.targetDecls do
+    let u := (privateToUserName n).eraseMacroScopes
+    if legacyHeuristicSkipCompilerSuffix u && !resolvedNames.contains n then
+      let isDefLike := match ci with
+        | .defnInfo _ | .thmInfo _ | .opaqueInfo _ | .axiomInfo _ => true
+        | _ => false
+      let parentAuthored := collection.decls.any fun ud =>
+        ud.name != u && ud.name.isPrefixOf u
+      if isDefLike && !parentAuthored then
+        vs := vs.push {
+          vector := .v6AntiVacuityAst
+          tag := "v6UnaccountedCompilerSuffixDecl"
+          decl := n
+          detail := s!"{n} has a compiler-auxiliary suffix but no authored \
+            declaration accounts for it"
+        }
   return vs
+
+/-- `v6_fixture name "src"` elaborates every command of `src`, so that its
+declarations really exist in the environment, and defines
+`name : String := src`. The AST input of the V6 guard and the elaborated
+fixtures therefore come from one source of truth and cannot drift apart. -/
+elab "v6_fixture " id:ident src:str : command => do
+  let source := src.getString
+  let ctx := Parser.mkInputContext source "<v6_fixture>"
+  let mut st : Parser.ModuleParserState := {}
+  let mut log : MessageLog := {}
+  let mut finished := false
+  for _ in [0 : 4096] do
+    let scope := (← get).scopes.head!
+    let pmctx : Parser.ParserModuleContext := {
+      env := ← getEnv
+      options := scope.opts
+      currNamespace := scope.currNamespace
+      openDecls := scope.openDecls
+    }
+    let (stx, st', log') := Parser.parseCommand ctx pmctx st log
+    st := st'
+    log := log'
+    if log.hasErrors then
+      throwError "v6_fixture: parse error in fixture source"
+    if stx.isOfKind ``Parser.Command.eoi then
+      finished := true
+      break
+    Elab.Command.elabCommand stx
+  unless finished do
+    throwError "v6_fixture: too many commands in fixture source"
+  Elab.Command.elabCommand
+    (← `(command| def $id : String := $src))
 
 /-! ## V7: `partial_fixpoint` & Native-Evaluation Claim-Cone Guard -/
 
 def isNativeEvalAxiomName (n : Name) : Bool :=
   n == ``Lean.ofReduceBool || n == ``Lean.ofReduceNat ||
-  n == ``Lean.trustCompiler || nameHasComponent n `_native
+  n == ``Lean.trustCompiler || n == ``Lean.reduceBool ||
+  n == ``Lean.reduceNat || nameHasComponent n `_native
 
 /-- Identify Lean's computational `partial_fixpoint` kernel combinators
 (`Lean.Order.fix`, `CCPO`, `FlatOrder`, `MonoBind`, `MonadTail`, `admissible`,
@@ -1276,44 +1644,56 @@ def lean434SurrogatesCollide : Bool :=
 #guard lean434SurrogatesCollide == true
 #guard "1_0".toNat? == some 10
 
--- V5 prototype canonical `natVal` tests.
-#guard validateNatLitCanonical "0" == true
-#guard validateNatLitCanonical "10" == true
-#guard validateNatLitCanonical "1234567890" == true
-#guard validateNatLitCanonical "1_0" == false
-#guard validateNatLitCanonical "_1" == false
-#guard validateNatLitCanonical "1_" == false
-#guard validateNatLitCanonical "010" == false
-#guard validateNatLitCanonical "+10" == false
-#guard validateNatLitCanonical "-1" == false
-#guard validateNatLitCanonical " 10" == false
-#guard validateNatLitCanonical "10 " == false
-#guard validateNatLitCanonical "" == false
-#guard validateNatLitCanonical "١٠" == false
+/-- V5 canonical `natVal` cases `(input, expectedAccept)`, checked at compile
+time (`#guard`) and re-evaluated at run time by the benchmark runner. -/
+def v5NatLitCases : Array (String × Bool) := #[
+  ("0", true), ("10", true), ("1234567890", true),
+  ("1_0", false), ("_1", false), ("1_", false), ("010", false), ("00", false),
+  ("+10", false), ("-1", false), (" 10", false), ("10 ", false), ("", false),
+  ("0x10", false), ("1e1", false), ("١٠", false), ("１０", false)
+]
 
--- V5 prototype JSON string-escape / surrogate tests.
-#guard (validateJsonStringEscapes "{\"strVal\":\"hello\"}").isOk == true
-#guard (validateJsonStringEscapes "{\"strVal\":\"\\uD83D\\uDE00\"}").isOk == true
-#guard (validateJsonStringEscapes "{\"strVal\":\"\\\\ud800\"}").isOk == true
-#guard (validateJsonStringEscapes "{\"strVal\":\"\\\\\\\\\\\\ud800\"}").isOk == true
-#guard (validateJsonStringEscapes "{\"strVal\":\"\\ud800\"}").isOk == false
-#guard (validateJsonStringEscapes "{\"strVal\":\"\\uD800\"}").isOk == false
-#guard (validateJsonStringEscapes "{\"strVal\":\"\\udc00\"}").isOk == false
-#guard (validateJsonStringEscapes "{\"strVal\":\"\\uDfFf\"}").isOk == false
-#guard (validateJsonStringEscapes "{\"strVal\":\"\\udc00\\ud800\"}").isOk == false
-#guard (validateJsonStringEscapes "{\"strVal\":\"\\ud800a\\udc00\"}").isOk == false
-#guard (validateJsonStringEscapes "{\"strVal\":\"\\ud800\\ud800\\udc00\"}").isOk == false
-#guard (validateJsonStringEscapes "{\"strVal\":\"\\\\\\\\\\ud800\"}").isOk == false
+/-- V5 JSON string-escape cases `(rawLine, expectedAccept)`. -/
+def v5EscapeCases : Array (String × Bool) := #[
+  ("{\"strVal\":\"hello\"}", true),
+  ("{\"strVal\":\"\\u00e9\"}", true),
+  ("{\"strVal\":\"\\uD83D\\uDE00\"}", true),
+  ("{\"strVal\":\"\\\\ud800\"}", true),
+  ("{\"strVal\":\"\\\\\\\\\\\\ud800\"}", true),
+  ("{\"strVal\":\"\\ud800\"}", false),
+  ("{\"strVal\":\"\\uD800\"}", false),
+  ("{\"strVal\":\"\\udc00\"}", false),
+  ("{\"strVal\":\"\\uDfFf\"}", false),
+  ("{\"strVal\":\"\\udc00\\ud800\"}", false),
+  ("{\"strVal\":\"\\ud800a\\udc00\"}", false),
+  ("{\"strVal\":\"\\ud800\\ud800\\udc00\"}", false),
+  ("{\"strVal\":\"\\ud800\\udc00\\udc00\"}", false),
+  ("{\"strVal\":\"\\ud800\\\\udc00\"}", false),
+  ("{\"strVal\":\"\\\\\\\\\\ud800\"}", false),
+  ("{\"\\ud800\":1}", false),
+  ("{\"strVal\":\"\\ud80\"}", false),
+  ("{\"strVal\":\"\\x41\"}", false),
+  ("{\"strVal\":\"unterminated}", false)
+]
 
-/-! ### V6 Live Spoof & Genuine Inductive Fixtures -/
+#guard v5NatLitCases.all fun (s, ok) => validateNatLitCanonical s == ok
+#guard v5EscapeCases.all fun (s, ok) => (validateJsonStringEscapes s).isOk == ok
 
-namespace V6Fixtures
-section
-set_option linter.unusedVariables false
+/-! ### V6 Live Spoof & Genuine Inductive Fixtures
 
+The fixture sources below are elaborated by `v6_fixture`, which also binds
+each source string to a constant, so the AST guard parses exactly the text
+that produced the environment declarations it audits. -/
+
+end Anneal.BoolTrueAndCheckerStormProto
+
+set_option linter.unusedVariables false in
+v6_fixture Anneal.BoolTrueAndCheckerStormProto.v6FixtureSource "
+namespace Anneal.BoolTrueAndCheckerStormProto.V6Fixtures
 inductive MyInd where
   | mk : Nat → MyInd
-
+structure MyStruct where
+  field : Nat
 def Spoof.noConfusion (unusedArg : Nat) : Prop := True
 def Spoof.noConfusionType (unusedArg : Nat) : Prop := True
 def Spoof.ctorIdx (unusedArg : Nat) : Prop := True
@@ -1325,20 +1705,65 @@ private def PrivSpoof.noConfusion (unusedArg : Nat) : Prop := True
 def DeadLet.noConfusion (unusedArg : Nat) : Prop :=
   let _ := unusedArg
   True
-
+def NestedDeadLet.noConfusion (unusedArg : Nat) : Prop :=
+  let a := unusedArg
+  let b := a
+  True
+def BetaDead.noConfusion (unusedArg : Nat) : Prop := (fun _ => True) unusedArg
+def HaveDead.noConfusion (unusedArg : Nat) : Prop :=
+  have _ := unusedArg
+  True
+theorem ThmSpoof.noConfusion (unusedArg : Nat) : True := True.intro
+def Quoted.«noConfusion» (unusedArg : Nat) : Prop := True
 def OuterWithWhere (y : Nat) : Prop :=
   noConfusion y
 where
   noConfusion (unusedArg : Nat) : Prop := True
-
 def OuterWithLetRec (y : Nat) : Prop :=
   let rec casesOn (unusedArg : Nat) : Prop := True
   casesOn y
-
-def GenuineUsedSpec (x : Nat) : Prop := x = x
-
+def TacticLetRec (y : Nat) : Prop := by
+  let rec injEq (unusedArg : Nat) : Prop := True
+  exact injEq y
+namespace NS.Inner
+def Spoof.noConfusion (unusedArg : Nat) : Prop := True
+def _root_.Anneal.BoolTrueAndCheckerStormProto.V6Fixtures.RootSpoof.casesOn
+    (unusedArg : Nat) : Prop := True
+end NS.Inner
+section NamedSec
+def SecSpoof.ctorIdx (unusedArg : Nat) : Prop := True
+end NamedSec
+def AfterNamedSec.noConfusion (unusedArg : Nat) : Prop := True
+noncomputable section
+def NcSpoof.rec (unusedArg : Nat) : Prop := True
 end
-end V6Fixtures
+mutual
+def MutA.noConfusion (unusedArg : Nat) : Prop := True
+def MutB.noConfusionType (unusedArg : Nat) : Prop := True
+end
+open Nat in
+def OpenIn.splitter (unusedArg : Nat) : Prop := True
+def GenuineUsedSpec (x : Nat) : Prop := x = x
+def GenuineDepUse (n : Nat) (v : Fin n) : Prop := v.val < n
+def GenuineLiveLet (x : Nat) : Prop :=
+  let y := x
+  y = 0
+end Anneal.BoolTrueAndCheckerStormProto.V6Fixtures
+"
+
+-- A macro-generated spoof: the AST only sees a `macro` definition and a
+-- custom command, never a `def`, yet the environment gains a
+-- compiler-suffix-named definition with an unused binder.
+set_option linter.unusedVariables false in
+v6_fixture Anneal.BoolTrueAndCheckerStormProto.v6MacroFixtureSource "
+namespace Anneal.BoolTrueAndCheckerStormProto.V6MacroFixtures
+macro \"mk_v6_macro_spoof\" : command =>
+  `(def $(Lean.mkIdent `MacroSpoof.noConfusion) (unusedArg : Nat) : Prop := True)
+mk_v6_macro_spoof
+end Anneal.BoolTrueAndCheckerStormProto.V6MacroFixtures
+"
+
+namespace Anneal.BoolTrueAndCheckerStormProto
 
 /-! ### V7 Live `partial_fixpoint Option` Kernel-vs-Compiler Divergence -/
 
@@ -1375,6 +1800,31 @@ theorem found_eq_false : found = false := by
 -- Helper wrapping `found` to test transitive cone detection.
 def indirectFound : Bool := found
 theorem indirect_claim : indirectFound = false := found_eq_false
+
+-- Evasion fixtures: the `partial_fixpoint` definition is hidden behind a
+-- structure field, an instance, and a mutual block.
+structure Wrap where
+  val : Option Nat
+
+def wrapped : Wrap := ⟨search 0⟩
+theorem wrapped_claim : wrapped.val.isSome = found := rfl
+
+instance instInhabitedViaSearch : Inhabited (Option Nat) := ⟨search 0⟩
+def viaInstance : Option Nat := @default _ instInhabitedViaSearch
+theorem via_instance_claim : viaInstance = search 0 := rfl
+
+mutual
+def evenSearch (n : Nat) : Option Nat :=
+  if n = 7 then some n else oddSearch (n + 1)
+partial_fixpoint
+def oddSearch (n : Nat) : Option Nat := evenSearch (n + 1)
+partial_fixpoint
+end
+
+def usesMutual : Option Nat := oddSearch 0
+
+-- Benign control: a claim whose cone has no fixpoint or native evaluation.
+theorem benign_claim : 1 + 1 = 2 := rfl
 
 end V7Fixture
 
@@ -1467,7 +1917,88 @@ def mkV1SyntheticSuites (env : Environment) :
   let targetPriv := EnvSnapshot.ofEntries #[(privName, privDef, some `SpoofMod)] (some env)
   let targetNs := EnvSnapshot.ofEntries #[(nsName, nsDef, some `SpoofMod)] (some env)
 
+  -- Round B1 evasions: forged constructor metadata with a wrong type or an
+  -- unsafe flag, a mutual/unsafe `Bool`, flattened dotted spellings, a
+  -- macro-scoped shadow, a private nested shadow, and an IR extra name.
+  let mkPropDef (nm : Name) : ConstantInfo := .defnInfo {
+    name := nm
+    levelParams := []
+    type := .sort .zero
+    value := .const ``True []
+    hints := .abbrev
+    safety := .safe
+  }
+  let badTypeCtor : ConstantInfo := .ctorInfo {
+    name := ``Bool.true
+    levelParams := []
+    type := .sort .zero
+    induct := ``Bool
+    cidx := 1
+    numParams := 0
+    numFields := 0
+    isUnsafe := false
+  }
+  let unsafeCtor : ConstantInfo := .ctorInfo {
+    name := ``Bool.true
+    levelParams := []
+    type := .const ``Bool []
+    induct := ``Bool
+    cidx := 1
+    numParams := 0
+    numFields := 0
+    isUnsafe := true
+  }
+  let mkBoolInd (all : List Name) (isUnsafe : Bool) : ConstantInfo := .inductInfo {
+    name := ``Bool
+    levelParams := []
+    type := .sort Level.one
+    numParams := 0
+    numIndices := 0
+    all := all
+    ctors := [``Bool.false, ``Bool.true]
+    numNested := 0
+    isRec := false
+    isUnsafe := isUnsafe
+    isReflexive := false
+  }
+  let flatSingle := Name.str .anonymous "A.Bool.true"
+  let flatSplit := Name.str (Name.str .anonymous "A.Bool") "true"
+  let flatTail := Name.str (Name.str .anonymous "A") "Bool.true"
+  let scopedName := addMacroScope `SpoofMod ``Bool.true 1
+  let privNested :=
+    Name.mkStr (Name.mkStr (Name.mkStr (Name.mkNum
+      (Name.mkStr (Name.mkStr .anonymous "_private") "SpoofMod") 0) "NS") "Bool") "true"
+  let mkTarget (nm : Name) : EnvSnapshot :=
+    EnvSnapshot.ofEntries #[(nm, mkPropDef nm, some `SpoofMod)] (some env)
+  let baseBadCtorType := EnvSnapshot.ofEntries
+    #[(``Bool.true, badTypeCtor, some `Init.Prelude)] (some env)
+  let baseUnsafeCtor := EnvSnapshot.ofEntries
+    #[(``Bool.true, unsafeCtor, some `Init.Prelude)] (some env)
+  let baseMutualBool := EnvSnapshot.ofEntries
+    #[(``Bool, mkBoolInd [``Bool, `Evil] false, some `Init.Prelude)] (some env)
+  let baseUnsafeBool := EnvSnapshot.ofEntries
+    #[(``Bool, mkBoolInd [``Bool] true, some `Init.Prelude)] (some env)
+  let targetExtraName := EnvSnapshot.ofEntries #[] (some env)
+    (extraNames := #[(``Bool.true, some `SpoofMod)])
+  -- Benign look-alikes that must stay unflagged (0 false positives).
+  let benignNames : Array Name :=
+    #[`MyBool.true, `Bool.trueish, `Boolean.true, `Foo.true, `NS.Bool.truth,
+      Name.str .anonymous "Bool_true", `NS.Bool.toNat]
+  let targetBenign := EnvSnapshot.ofEntries
+    (benignNames.map fun nm => (nm, mkPropDef nm, some `BenignMod)) (some env)
+
   return #[
+    ("v1_base_bad_ctor_type", checkBoolTrueInvariant baseBadCtorType emptyTarget, "v1BoolTrueBadCtorType"),
+    ("v1_base_unsafe_ctor", checkBoolTrueInvariant baseUnsafeCtor emptyTarget, "v1BoolTrueBadCtorType"),
+    ("v1_base_mutual_bool", checkBoolTrueInvariant baseMutualBool emptyTarget, "v1BoolInductiveMalformed"),
+    ("v1_base_unsafe_bool", checkBoolTrueInvariant baseUnsafeBool emptyTarget, "v1BoolInductiveMalformed"),
+    ("v1_target_flat_single", checkBoolTrueInvariant baseClean (mkTarget flatSingle), "v1BoolTrueDottedCollision"),
+    ("v1_target_flat_split", checkBoolTrueInvariant baseClean (mkTarget flatSplit), "v1BoolTrueDottedCollision"),
+    ("v1_target_flat_tail", checkBoolTrueInvariant baseClean (mkTarget flatTail), "v1BoolTrueDottedCollision"),
+    ("v1_target_macro_scoped", checkBoolTrueInvariant baseClean (mkTarget scopedName), "v1BoolTrueMacroScopedShadow"),
+    ("v1_target_private_nested", checkBoolTrueInvariant baseClean (mkTarget privNested), "v1BoolTruePrivateShadow"),
+    ("v1_target_extra_name", checkBoolTrueInvariant baseClean targetExtraName, "v1BoolTrueExtraNameShadow"),
+    ("v1_benign_lookalike_names", checkBoolTrueInvariant baseClean targetBenign, ""),
     ("v1_benign_init_prelude", checkBoolTrueInvariant baseClean emptyTarget, ""),
     ("v1_base_poly_def", checkBoolTrueInvariant basePoly emptyTarget, "v1BoolTrueNonEmptyLevelParams"),
     ("v1_base_bad_kind", checkBoolTrueInvariant baseBadKind emptyTarget, "v1BoolTrueBadKind"),
@@ -1638,13 +2169,224 @@ def mkV2SyntheticSuites (env : Environment) :
   let sMulti := EnvSnapshot.ofEntries #[
     (`Bool.badProj, multiCtorProjDef, some `V2)
   ] (some env)
-  let roseEntries :=
-    #[``RoseTree, ``RoseTree.leaf, ``RoseTree.node, ``roseCount].filterMap fun n =>
-      (env.find? n).map fun ci => (n, ci, originInEnv? env n)
-  let sBenignRose := EnvSnapshot.ofEntries roseEntries (some env)
+  -- Benign real nested inductive from `Init.Prelude` (`Lean.Syntax` nests
+  -- through `Array`). A missing fixture constant is itself a failure so the
+  -- control can never pass vacuously.
+  let realNestedNames : Array Name :=
+    #[``Lean.Syntax, ``Lean.Syntax.missing, ``Lean.Syntax.node,
+      ``Lean.Syntax.atom, ``Lean.Syntax.ident, ``Lean.Syntax.rec,
+      ``Array, ``Array.mk, ``List, ``List.nil, ``List.cons]
+  let realNestedEntries := realNestedNames.filterMap fun n =>
+    (env.find? n).map fun ci => (n, ci, originInEnv? env n)
+  let benignRealNested : Array ProtoViolation :=
+    if realNestedEntries.size != realNestedNames.size then
+      #[{ vector := .v2NestedInductiveProj, tag := "fixtureMissing",
+          decl := ``Lean.Syntax, detail := "real nested fixture incomplete" }]
+    else
+      checkNestedInductiveAndProjIntegrity
+        (EnvSnapshot.ofEntries realNestedEntries (some env))
+
+  -- Round B1 evasions against the projection scrutinee head check: the
+  -- mismatched constructor is hidden behind `let x := c; (mdata x)`, an
+  -- applied identity lambda, nested lets, a definitional alias, a let whose
+  -- body builds the constructor, and a projection of a pair constructor.
+  let bmk0 : Expr := .app (.const `BoxB.mk []) (.lit (.natVal 0))
+  let amk0 : Expr := .app (.const `BoxA.mk []) (.lit (.natVal 0))
+  let boxBTy : Expr := .const `BoxB []
+  let aliasDef : ConstantInfo := .defnInfo {
+    name := `Box.alias
+    levelParams := []
+    type := boxBTy
+    value := bmk0
+    hints := .abbrev
+    safety := .safe
+  }
+  let pairInd : ConstantInfo := .inductInfo {
+    name := `BoxPair
+    levelParams := []
+    type := .sort Level.one
+    numParams := 0
+    numIndices := 0
+    all := [`BoxPair]
+    ctors := [`BoxPair.mk]
+    numNested := 0
+    isRec := false
+    isUnsafe := false
+    isReflexive := false
+  }
+  let pairMk : ConstantInfo := .ctorInfo {
+    name := `BoxPair.mk
+    levelParams := []
+    type := .forallE `fst boxBTy (.forallE `snd (.const ``Nat [])
+      (.const `BoxPair []) .default) .default
+    induct := `BoxPair
+    cidx := 0
+    numParams := 0
+    numFields := 2
+    isUnsafe := false
+  }
+  let mkProbe (v : Expr) : EnvSnapshot :=
+    EnvSnapshot.ofEntries #[
+      (`BoxA, boxA, some `V2), (`BoxA.mk, boxAMk, some `V2),
+      (`BoxB, boxB, some `V2), (`BoxB.mk, boxBMk, some `V2),
+      (`BoxPair, pairInd, some `V2), (`BoxPair.mk, pairMk, some `V2),
+      (`Box.alias, aliasDef, some `V2),
+      (`Box.probe, .defnInfo {
+        name := `Box.probe
+        levelParams := []
+        type := .const ``Nat []
+        value := v
+        hints := .abbrev
+        safety := .safe }, some `V2)
+    ] (some env)
+  let evLetMdata := mkProbe (.proj `BoxA 0
+    (.letE `t boxBTy bmk0 (.mdata {} (.bvar 0)) false))
+  let evBetaId := mkProbe (.proj `BoxA 0
+    (.app (.lam `x boxBTy (.bvar 0) .default) bmk0))
+  let evNestedLet := mkProbe (.proj `BoxA 0
+    (.letE `t boxBTy bmk0 (.letE `s boxBTy (.bvar 0) (.bvar 0) false) false))
+  let evAlias := mkProbe (.proj `BoxA 0 (.const `Box.alias []))
+  let evLetBuild := mkProbe (.proj `BoxA 0
+    (.letE `t (.const ``Nat []) (.lit (.natVal 0))
+      (.app (.const `BoxB.mk []) (.bvar 0)) false))
+  let evProjOfProj := mkProbe (.proj `BoxA 0
+    (.proj `BoxPair 0 (mkApp2 (.const `BoxPair.mk []) bmk0 (.lit (.natVal 1)))))
+  -- Benign controls: well-formed projections through the same wrappers.
+  let okDirect := mkProbe (.proj `BoxA 0 amk0)
+  let okLet := mkProbe (.proj `BoxA 0
+    (.letE `t (.const `BoxA []) amk0 (.mdata {} (.bvar 0)) false))
+  let okBeta := mkProbe (.proj `BoxA 0
+    (.app (.lam `x (.const `BoxA []) (.bvar 0) .default) amk0))
+
+  -- Escaped dotted `«_nested.Cov_1»` single-component inductive name.
+  let dottedNestedName := Name.str .anonymous "_nested.Cov_1"
+  let dottedNestedInd : ConstantInfo := .inductInfo {
+    name := dottedNestedName
+    levelParams := []
+    type := .sort Level.one
+    numParams := 0
+    numIndices := 0
+    all := [dottedNestedName]
+    ctors := []
+    numNested := 0
+    isRec := false
+    isUnsafe := false
+    isReflexive := false
+  }
+  let sDottedNested := EnvSnapshot.ofEntries
+    #[(dottedNestedName, dottedNestedInd, some `V2)] (some env)
+
+  -- `_impl` companion exemption abuse: `Evil._impl` with constructor
+  -- `Evil.Mk._impl` passes the prefix exemption, so it must be rejected as
+  -- soon as another inductive uses it as a nested container.
+  let implInd : ConstantInfo := .inductInfo {
+    name := `Evil._impl
+    levelParams := []
+    type := .forallE `α (.sort Level.one) (.sort Level.one) .default
+    numParams := 1
+    numIndices := 0
+    all := [`Evil._impl]
+    ctors := [`Evil.Mk._impl]
+    numNested := 0
+    isRec := false
+    isUnsafe := false
+    isReflexive := false
+  }
+  let implCtor : ConstantInfo := .ctorInfo {
+    name := `Evil.Mk._impl
+    levelParams := []
+    type := .forallE `α (.sort Level.one)
+      (.app (.const `Evil._impl []) (.bvar 0)) .default
+    induct := `Evil._impl
+    cidx := 0
+    numParams := 1
+    numFields := 0
+    isUnsafe := false
+  }
+  let shadow2Ind : ConstantInfo := .inductInfo {
+    name := `Shadow2
+    levelParams := []
+    type := .sort Level.one
+    numParams := 0
+    numIndices := 0
+    all := [`Shadow2]
+    ctors := [`Shadow2.step]
+    numNested := 1
+    isRec := true
+    isUnsafe := false
+    isReflexive := false
+  }
+  let shadow2Step : ConstantInfo := .ctorInfo {
+    name := `Shadow2.step
+    levelParams := []
+    type := .forallE `c (.app (.const `Evil._impl []) (.const `Shadow2 []))
+      (.const `Shadow2 []) .default
+    induct := `Shadow2
+    cidx := 0
+    numParams := 0
+    numFields := 1
+    isUnsafe := false
+  }
+  let sImplNested := EnvSnapshot.ofEntries #[
+    (`Evil._impl, implInd, some `V2), (`Evil.Mk._impl, implCtor, some `V2),
+    (`Shadow2, shadow2Ind, some `V2), (`Shadow2.step, shadow2Step, some `V2)
+  ] (some env)
+  let sImplAlone := EnvSnapshot.ofEntries #[
+    (`Evil._impl, implInd, some `V2), (`Evil.Mk._impl, implCtor, some `V2)
+  ] (some env)
+
+  -- Forged `numFields` (over- and under-declared) and recursor rules.
+  let mkBoxACtor (numFields : Nat) : ConstantInfo := .ctorInfo {
+    name := `BoxA.mk
+    levelParams := []
+    type := .forallE `x (.const ``Nat []) (.const `BoxA []) .default
+    induct := `BoxA
+    cidx := 0
+    numParams := 0
+    numFields := numFields
+    isUnsafe := false
+  }
+  let sFieldsOver := EnvSnapshot.ofEntries #[
+    (`BoxA, boxA, some `V2), (`BoxA.mk, mkBoxACtor 2, some `V2)] (some env)
+  let sFieldsUnder := EnvSnapshot.ofEntries #[
+    (`BoxA, boxA, some `V2), (`BoxA.mk, mkBoxACtor 0, some `V2)] (some env)
+  let mkBoxARec (ruleCtor : Name) (nfields : Nat) : ConstantInfo := .recInfo {
+    name := `BoxA.rec
+    levelParams := [`u]
+    type := .sort .zero
+    all := [`BoxA]
+    numParams := 0
+    numIndices := 0
+    numMotives := 1
+    numMinors := 1
+    rules := [{ ctor := ruleCtor, nfields := nfields, rhs := .bvar 0 }]
+    k := false
+    isUnsafe := false
+  }
+  let mkRecSnap (ruleCtor : Name) (nfields : Nat) : EnvSnapshot :=
+    EnvSnapshot.ofEntries #[
+      (`BoxA, boxA, some `V2), (`BoxA.mk, boxAMk, some `V2),
+      (`BoxA.rec, mkBoxARec ruleCtor nfields, some `V2)] (some env)
 
   return #[
-    ("v2_benign_rosetree", checkNestedInductiveAndProjIntegrity sBenignRose, ""),
+    ("v2_benign_real_nested_syntax", benignRealNested, ""),
+    ("v2_benign_proj_direct", checkNestedInductiveAndProjIntegrity okDirect, ""),
+    ("v2_benign_proj_let_mdata", checkNestedInductiveAndProjIntegrity okLet, ""),
+    ("v2_benign_proj_beta", checkNestedInductiveAndProjIntegrity okBeta, ""),
+    ("v2_benign_impl_not_nested", checkNestedInductiveAndProjIntegrity sImplAlone, ""),
+    ("v2_benign_rec_rule", checkNestedInductiveAndProjIntegrity (mkRecSnap `BoxA.mk 1), ""),
+    ("v2_proj_mismatch_let_mdata_bvar", checkNestedInductiveAndProjIntegrity evLetMdata, "v2ProjCtorInductMismatch"),
+    ("v2_proj_mismatch_beta_identity", checkNestedInductiveAndProjIntegrity evBetaId, "v2ProjCtorInductMismatch"),
+    ("v2_proj_mismatch_nested_let", checkNestedInductiveAndProjIntegrity evNestedLet, "v2ProjCtorInductMismatch"),
+    ("v2_proj_mismatch_alias_def", checkNestedInductiveAndProjIntegrity evAlias, "v2ProjCtorInductMismatch"),
+    ("v2_proj_mismatch_let_builds_ctor", checkNestedInductiveAndProjIntegrity evLetBuild, "v2ProjCtorInductMismatch"),
+    ("v2_proj_mismatch_proj_of_proj", checkNestedInductiveAndProjIntegrity evProjOfProj, "v2ProjCtorInductMismatch"),
+    ("v2_dotted_nested_component", checkNestedInductiveAndProjIntegrity sDottedNested, "v2ReservedNestedName"),
+    ("v2_impl_exemption_nested_container", checkNestedInductiveAndProjIntegrity sImplNested, "v2NestedContainerNonPrefixedCtor"),
+    ("v2_ctor_fields_over_declared", checkNestedInductiveAndProjIntegrity sFieldsOver, "v2CtorFieldCountMismatch"),
+    ("v2_ctor_fields_under_declared", checkNestedInductiveAndProjIntegrity sFieldsUnder, "v2CtorFieldCountMismatch"),
+    ("v2_rec_rule_nfields_mismatch", checkNestedInductiveAndProjIntegrity (mkRecSnap `BoxA.mk 3), "v2RecRuleCtorMismatch"),
+    ("v2_rec_rule_not_a_ctor", checkNestedInductiveAndProjIntegrity (mkRecSnap `BoxA 1), "v2RecRuleCtorMismatch"),
     ("v2_nanoda97_nonprefixed", checkNestedInductiveAndProjIntegrity s97, "v2NonPrefixedCtor"),
     ("v2_nanoda97_nested_name", checkNestedInductiveAndProjIntegrity s97, "v2ReservedNestedName"),
     ("v2_nanoda97_shadow", checkNestedInductiveAndProjIntegrity s97, "v2CtorShadowCollision"),
@@ -1707,7 +2449,53 @@ def mkV4SyntheticSuites (env : Environment) :
     (mkFooInductive [u] (argRecLevels? := some [.imax .zero u])) (some env)
   let sSortImax := EnvSnapshot.ofEntries
     (mkFooInductive [u] (sortLvl := .imax .zero (.succ u))) (some env)
+  -- Round B1 evasions: disguised zeros (`max 0 0`, `imax u 0`) as the first
+  -- `imax` argument, a non-canonical occurrence hidden in a return-type
+  -- index argument, and a constructor quantifying over a different
+  -- universe parameter list than its inductive.
+  let sSortDisguisedMax := EnvSnapshot.ofEntries
+    (mkFooInductive [u] (sortLvl := .imax (.max .zero .zero) (.succ u)))
+    (some env)
+  let sSortDisguisedImax := EnvSnapshot.ofEntries
+    (mkFooInductive [u] (sortLvl := .imax (.imax u .zero) (.succ u)))
+    (some env)
+  let idxInd : ConstantInfo := .inductInfo {
+    name := `FooIdx
+    levelParams := [`u]
+    type := .forallE `i (.sort (.succ u)) (.sort (.succ u)) .default
+    numParams := 0
+    numIndices := 1
+    all := [`FooIdx]
+    ctors := [`FooIdx.mk]
+    numNested := 0
+    isRec := false
+    isUnsafe := false
+    isReflexive := false
+  }
+  let mkIdxCtor (innerUs : List Level) : ConstantInfo := .ctorInfo {
+    name := `FooIdx.mk
+    levelParams := [`u]
+    type := .app (.const `FooIdx [u])
+      (.app (.const `FooIdx innerUs) (.sort u))
+    induct := `FooIdx
+    cidx := 0
+    numParams := 0
+    numFields := 0
+    isUnsafe := false
+  }
+  let sRetArg := EnvSnapshot.ofEntries #[
+    (`FooIdx, idxInd, some `V4),
+    (`FooIdx.mk, mkIdxCtor [.max .zero u], some `V4)] (some env)
+  let lpEntries := mkFooInductive [v]
+  let sLevelParams := EnvSnapshot.ofEntries (lpEntries.map fun (n, ci, o) =>
+    match ci with
+    | .ctorInfo cv => (n, ConstantInfo.ctorInfo { cv with levelParams := [`v] }, o)
+    | _ => (n, ci, o)) (some env)
   return #[
+    ("v4_induct_sort_imax_disguised_max", checkCtorReturnLevels sSortDisguisedMax, "v4InductSortUnnormalizedImaxZero"),
+    ("v4_induct_sort_imax_disguised_imax", checkCtorReturnLevels sSortDisguisedImax, "v4InductSortUnnormalizedImaxZero"),
+    ("v4_return_arg_non_canonical", checkCtorReturnLevels sRetArg, "v4CtorReturnArgInductNonCanonicalLevels"),
+    ("v4_ctor_level_params_mismatch", checkCtorReturnLevels sLevelParams, "v4CtorLevelParamsMismatch"),
     ("v4_canonical_foo", checkCtorReturnLevels sCanon, ""),
     ("v4_imax_0_u", checkCtorReturnLevels sImax0, "v4CtorReturnNonCanonicalLevels"),
     ("v4_nested_imax_0", checkCtorReturnLevels sNestedImax, "v4CtorReturnNonCanonicalLevels"),
@@ -1745,10 +2533,129 @@ def testV4KernelLive (env : Environment) : IO (Bool × Bool) := do
     | .error _ => true
   return (canonOk, forgedRejected)
 
+/-- Live kernel baseline for V2: the Lean 4.34.1 kernel itself accepts an
+inductive whose constructor name does not carry the inductive's name as a
+prefix (`V2LiveCov` with constructor `V2LiveMk`). Name prefixing is an
+elaborator convention, not a kernel invariant, so only a dedicated guard
+keeps such declarations away from prefix-rewriting external checkers. -/
+def testV2KernelLive (env : Environment) : IO Bool := do
+  let decl : Declaration :=
+    .inductDecl [] 0 [{
+      name := `V2LiveCov
+      type := .sort Level.one
+      ctors := [{ name := `V2LiveMk, type := .const `V2LiveCov [] }]
+    }] false
+  let now ← IO.getNumHeartbeats
+  let threshold := (min (max (now + 500000) 1) (USize.size - 1)).toUSize
+  return match env.toKernelEnv.addDeclCore threshold 0 decl none with
+    | .ok _ => true
+    | .error _ => false
+
+/-- Synthetic V7 claim-cone suites that need no compiled fixture: a
+`_native` axiom component, the `Lean.reduceBool` opaque constant without its
+`trustCompiler` body, a fixpoint combinator reachable only through the
+structure name of an `Expr.proj`, a benign control, and fuel exhaustion. -/
+def mkV7SyntheticSuites : Array (String × Array ProtoViolation × String) :=
+  Id.run do
+  let boolTy : Expr := .const ``Bool []
+  let trueTy : Expr := .const ``True []
+  let fakeNativeAxName :=
+    ((`V7Synth.claim._native).str ("native" ++ "_decide")).str "ax_1_1"
+  let fakeNativeAx : ConstantInfo := .axiomInfo {
+    name := fakeNativeAxName
+    levelParams := []
+    type := mkApp3 (.const ``Eq [Level.one]) boolTy
+      (.const ``Bool.true []) (.const ``Bool.true [])
+    isUnsafe := false
+  }
+  let mkThm (nm : Name) (value : Expr) : ConstantInfo := .thmInfo {
+    name := nm
+    levelParams := []
+    type := trueTy
+    value := value
+  }
+  let sNative := EnvSnapshot.ofEntries #[
+    (fakeNativeAxName, fakeNativeAx, some `V7Synth),
+    (`V7Synth.claim, mkThm `V7Synth.claim (.const fakeNativeAxName []),
+      some `V7Synth)]
+  let reduceBoolOpaque : ConstantInfo := .opaqueInfo {
+    name := ``Lean.reduceBool
+    levelParams := []
+    type := .forallE `b boolTy boolTy .default
+    value := .lam `b boolTy (.bvar 0) .default
+    isUnsafe := false
+    all := [``Lean.reduceBool]
+  }
+  let sReduce := EnvSnapshot.ofEntries #[
+    (``Lean.reduceBool, reduceBoolOpaque, some `Base),
+    (`V7Synth.viaReduce, mkThm `V7Synth.viaReduce
+      (.app (.const ``Lean.reduceBool []) (.const ``Bool.true [])),
+      some `V7Synth)]
+  let wrapInd : ConstantInfo := .inductInfo {
+    name := `V7Synth.Wrap
+    levelParams := []
+    type := .sort Level.one
+    numParams := 0
+    numIndices := 0
+    all := [`V7Synth.Wrap]
+    ctors := [`V7Synth.Wrap.mk]
+    numNested := 0
+    isRec := false
+    isUnsafe := false
+    isReflexive := false
+  }
+  let wrapMk : ConstantInfo := .ctorInfo {
+    name := `V7Synth.Wrap.mk
+    levelParams := []
+    type := .forallE `f (.const `Lean.Order.fix []) (.const `V7Synth.Wrap [])
+      .default
+    induct := `V7Synth.Wrap
+    cidx := 0
+    numParams := 0
+    numFields := 1
+    isUnsafe := false
+  }
+  let sProjOnly := EnvSnapshot.ofEntries #[
+    (`V7Synth.Wrap, wrapInd, some `V7Synth),
+    (`V7Synth.Wrap.mk, wrapMk, some `V7Synth),
+    (`V7Synth.viaProj, mkThm `V7Synth.viaProj
+      (.lam `x (.sort .zero) (.proj `V7Synth.Wrap 0 (.bvar 0)) .default),
+      some `V7Synth)]
+  let sBenign := EnvSnapshot.ofEntries #[
+    (`V7Synth.benign, mkThm `V7Synth.benign (.const ``True.intro []),
+      some `V7Synth)]
+  return #[
+    ("v7_native_axiom_component",
+      checkPartialFixpointClaimCone sNative #[`V7Synth.claim],
+      "nativeDecideReached"),
+    ("v7_reduce_bool_opaque_without_trust_compiler",
+      checkPartialFixpointClaimCone sReduce #[`V7Synth.viaReduce],
+      "nativeDecideReached"),
+    ("v7_fixpoint_behind_proj_structure_name",
+      checkPartialFixpointClaimCone sProjOnly #[`V7Synth.viaProj],
+      "partialFixpointInClaimCone"),
+    ("v7_benign_synthetic_claim",
+      checkPartialFixpointClaimCone sBenign #[`V7Synth.benign], ""),
+    ("v7_fuel_exhausted",
+      checkPartialFixpointClaimCone sNative #[`V7Synth.claim] (fuel := 1),
+      "auditFuelExhausted")
+  ]
+
 /-! ### Live Compile-Time Verification (`run_cmd`) -/
 
 def hasViolationTag (vs : Array ProtoViolation) (tag : String) : Bool :=
   if tag.isEmpty then vs.isEmpty else vs.any (·.tag == tag)
+
+/-- One suite verdict row shared by the compile-time gate and the runner. -/
+def suiteRow (vector label expectedTag : String) (observed : Array String)
+    (pass : Bool) : Json :=
+  Json.mkObj [
+    ("vector", toJson vector),
+    ("label", toJson label),
+    ("expectedTag", toJson expectedTag),
+    ("observedTags", toJson observed),
+    ("pass", toJson pass)
+  ]
 
 /-- Run the complete real-corpus zero-false-positive audit over compiled
 `Init.Prelude`, `Trusted` (and `Trusted.*`), and `Anneal.NatBitwise`. -/
@@ -1806,117 +2713,166 @@ run_meta do
       forgedRejected={v4ForgedRejected}"
 
   -- 4. V6 AST-parsed `collectUserDeclarations` vs heuristic suffix filter.
-  let v6Source := "
+  -- Every verdict below becomes a row of `compileTimeSuitesJson`, which the
+  -- CLI runner re-emits, so reports quote computed results only.
+  let mut rows : Array Json := #[]
+  let collectV6 (modName : Name) (src : String) : MetaM UserDeclCollection := do
+    match ← collectUserDeclarations env modName src with
+    | .ok c => pure c
+    | .error err => throwError "V6 parse failed for {modName}: {err}"
+  let snapOfPrefix (pfx modName : Name) : EnvSnapshot := Id.run do
+    let mut entries : Array (Name × ConstantInfo × Option Name) := #[]
+    for (n, ci) in env.constants.map₂.toList do
+      if pfx.isPrefixOf (privateToUserName n) then
+        entries := entries.push (n, ci, some modName)
+    return EnvSnapshot.ofEntries entries (some env)
+  let pfx := `Anneal.BoolTrueAndCheckerStormProto.V6Fixtures
+  let v6Coll ← collectV6 `V6FixturesMod v6FixtureSource
+  rows := rows.push (suiteRow "V6" "v6_main_fixture_has_no_unattributable_command"
+    "accept" (v6Coll.opaqueCommands.map toString) v6Coll.opaqueCommands.isEmpty)
+  let v6Snap := snapOfPrefix pfx `V6FixturesMod
+  -- Spoofs whose final component is a compiler suffix: the legacy heuristic
+  -- skips every one of them (BEFORE), the AST guard must catch them (AFTER).
+  let suffixSpoofs : Array Name := #[
+    `Spoof.noConfusion, `Spoof.noConfusionType, `Spoof.ctorIdx,
+    `Spoof.splitter, `Spoof.injEq, `Spoof.rec, `Spoof.casesOn,
+    `PrivSpoof.noConfusion, `DeadLet.noConfusion, `NestedDeadLet.noConfusion,
+    `BetaDead.noConfusion, `HaveDead.noConfusion, `ThmSpoof.noConfusion,
+    `Quoted.noConfusion, `OuterWithWhere.noConfusion,
+    `OuterWithLetRec.casesOn, `TacticLetRec.injEq,
+    `NS.Inner.Spoof.noConfusion, `RootSpoof.casesOn, `SecSpoof.ctorIdx,
+    `AfterNamedSec.noConfusion, `NcSpoof.rec, `MutA.noConfusion,
+    `MutB.noConfusionType, `OpenIn.splitter
+  ]
+  let v6Violations := auditAuthoredSpecDefsAntiVacuity v6Snap v6Coll
+  let tagsOn (vs : Array ProtoViolation) (full : Name) : Array String :=
+    (vs.filter fun v => privateToUserName v.decl == full).map (·.tag)
+  for rel in suffixSpoofs do
+    let skipped := legacyHeuristicSkipCompilerSuffix (pfx ++ rel)
+    rows := rows.push (suiteRow "V6" s!"v6_legacy_heuristic_skips_{rel}"
+      "legacyHeuristicSkips"
+      (if skipped then #["legacyHeuristicSkips"] else #[]) skipped)
+    let tags := tagsOn v6Violations (pfx ++ rel)
+    rows := rows.push (suiteRow "V6" s!"v6_spoof_{rel}"
+      "v6AuthoredSpecUnusedBinder" tags
+      (tags == #["v6AuthoredSpecUnusedBinder"]))
+  -- Exactly the spoofs are flagged: genuine compiler-generated auxiliaries
+  -- and the used specifications are not (0 false positives).
+  rows := rows.push (suiteRow "V6" "v6_main_fixture_flags_exactly_the_spoofs"
+    "accept" (v6Violations.map fun v => s!"{v.tag}:{v.decl}")
+    (v6Violations.size == suffixSpoofs.size))
+  let mustExistUnflagged : Array Name := #[
+    `MyInd.noConfusion, `MyInd.noConfusionType, `MyInd.rec, `MyInd.casesOn,
+    `MyStruct.rec, `MyStruct.casesOn, `MyStruct.noConfusion,
+    `GenuineUsedSpec, `GenuineDepUse, `GenuineLiveLet
+  ]
+  for rel in mustExistUnflagged do
+    let tags := tagsOn v6Violations (pfx ++ rel)
+    rows := rows.push (suiteRow "V6" s!"v6_benign_{rel}" "accept" tags
+      ((v6Snap.lookup (pfx ++ rel)).isSome && tags.isEmpty))
+  -- Fail closed: an authored spec declaration the environment lacks.
+  let ghostColl ← collectV6 `GhostMod "
 namespace Anneal.BoolTrueAndCheckerStormProto.V6Fixtures
-inductive MyInd where
-  | mk : Nat → MyInd
-def Spoof.noConfusion (unusedArg : Nat) : Prop := True
-def Spoof.noConfusionType (unusedArg : Nat) : Prop := True
-def Spoof.ctorIdx (unusedArg : Nat) : Prop := True
-def Spoof.splitter (unusedArg : Nat) : Prop := True
-def Spoof.injEq (unusedArg : Nat) : Prop := True
-def Spoof.rec (unusedArg : Nat) : Prop := True
-def Spoof.casesOn (unusedArg : Nat) : Prop := True
-private def PrivSpoof.noConfusion (unusedArg : Nat) : Prop := True
-def DeadLet.noConfusion (unusedArg : Nat) : Prop :=
-  let _ := unusedArg
-  True
-def OuterWithWhere (y : Nat) : Prop :=
-  noConfusion y
-where
-  noConfusion (unusedArg : Nat) : Prop := True
-def OuterWithLetRec (y : Nat) : Prop :=
-  let rec casesOn (unusedArg : Nat) : Prop := True
-  casesOn y
-def GenuineUsedSpec (x : Nat) : Prop := x = x
+def Ghost.noConfusion (unusedArg : Nat) : Prop := True
 end Anneal.BoolTrueAndCheckerStormProto.V6Fixtures
 "
-  let userDecls ← match ← collectUserDeclarations env `V6FixturesMod v6Source with
-    | .ok ds => pure ds
-    | .error err => throwError "V6 parse failed: {err}"
-  -- Build a snapshot containing our live V6Fixtures constants + MyInd auxes.
-  let pfx := `Anneal.BoolTrueAndCheckerStormProto.V6Fixtures
-  let mut v6Entries : Array (Name × ConstantInfo × Option Name) := #[]
-  for (n, ci) in env.constants.map₂.toList do
-    let u := privateToUserName n
-    if pfx.isPrefixOf u then
-      v6Entries := v6Entries.push (n, ci, some `V6FixturesMod)
-  let v6Snap := EnvSnapshot.ofEntries v6Entries (some env)
-  -- Verify legacy heuristic WOULD skip every Spoof.* compiler-suffix name.
-  unless legacyHeuristicSkipCompilerSuffix (pfx ++ `Spoof.noConfusion) &&
-      legacyHeuristicSkipCompilerSuffix (pfx ++ `Spoof.noConfusionType) &&
-      legacyHeuristicSkipCompilerSuffix (pfx ++ `Spoof.ctorIdx) &&
-      legacyHeuristicSkipCompilerSuffix (pfx ++ `Spoof.splitter) &&
-      legacyHeuristicSkipCompilerSuffix (pfx ++ `Spoof.injEq) &&
-      legacyHeuristicSkipCompilerSuffix (pfx ++ `Spoof.rec) &&
-      legacyHeuristicSkipCompilerSuffix (pfx ++ `Spoof.casesOn) do
-    throwError "V6 legacy heuristic baseline check failed"
-  let v6Violations := auditAuthoredSpecDefsAntiVacuity v6Snap userDecls
-  let caughtNames := v6Violations.map (fun v => privateToUserName v.decl)
-  let mustCatch : Array Name := #[
-    pfx ++ `Spoof.noConfusion,
-    pfx ++ `Spoof.noConfusionType,
-    pfx ++ `Spoof.ctorIdx,
-    pfx ++ `Spoof.splitter,
-    pfx ++ `Spoof.injEq,
-    pfx ++ `Spoof.rec,
-    pfx ++ `Spoof.casesOn,
-    pfx ++ `PrivSpoof.noConfusion,
-    pfx ++ `DeadLet.noConfusion,
-    pfx ++ `OuterWithWhere.noConfusion,
-    pfx ++ `OuterWithLetRec.casesOn
-  ]
-  for req in mustCatch do
-    unless caughtNames.contains req do
-      throwError "V6 missed authored spoof {req}; caught={caughtNames}"
-  -- Genuine compiler auxiliaries and used spec must NOT be flagged (0 FP).
-  let mustNotCatch : Array Name := #[
-    pfx ++ `MyInd.noConfusion,
-    pfx ++ `MyInd.noConfusionType,
-    pfx ++ `MyInd.ctorIdx,
-    pfx ++ `MyInd.rec,
-    pfx ++ `MyInd.casesOn,
-    pfx ++ `GenuineUsedSpec
-  ]
-  for okN in mustNotCatch do
-    if caughtNames.contains okN then
-      throwError "V6 false positive on {okN}"
+  let ghostVs := auditAuthoredSpecDefsAntiVacuity v6Snap ghostColl
+  rows := rows.push (suiteRow "V6" "v6_unresolved_authored_decl"
+    "v6AuthoredSpecUnresolved" (ghostVs.map (·.tag))
+    (hasViolationTag ghostVs "v6AuthoredSpecUnresolved"))
+  -- A named `section ... end` must not pop the enclosing namespace: before
+  -- this fix every later spoof lost its namespace and silently evaded.
+  let secColl ← collectV6 `SecMod "
+namespace A.B
+section S
+end S
+def Spoof.noConfusion (x : Nat) : Prop := True
+end B
+def Mid.rec (x : Nat) : Prop := True
+end A
+def Top.casesOn (x : Nat) : Prop := True
+"
+  let secNames := secColl.decls.map (·.name)
+  rows := rows.push (suiteRow "V6" "v6_named_section_keeps_namespace"
+    "accept" (secNames.map toString)
+    (secNames == #[`A.B.Spoof.noConfusion, `A.Mid.rec, `Top.casesOn]))
+  -- Mismatched `end` commands are errors, never best-effort pops.
+  for (label, bad) in #[
+      ("end_name_mismatch", "namespace A\nend B\n"),
+      ("anonymous_end_closes_named_section", "section S\nend\n"),
+      ("end_without_scope", "end\n"),
+      ("named_end_closes_anonymous_section", "namespace A\nsection\nend A\n")] do
+    let msg ← match ← collectUserDeclarations env `BadScopeMod bad with
+      | .error msg => pure msg
+      | .ok _ => pure "accepted"
+    rows := rows.push (suiteRow "V6" s!"v6_scope_mismatch_{label}"
+      "v6ScopeMismatch" #[msg] (hasSubstr msg "v6ScopeMismatch"))
+  -- Macro-generated spoof: flagged through both the unattributable command
+  -- kinds and the environment-side compiler-suffix cross-check.
+  let macroPfx := `Anneal.BoolTrueAndCheckerStormProto.V6MacroFixtures
+  let macroColl ← collectV6 `V6MacroMod v6MacroFixtureSource
+  let macroSnap := snapOfPrefix macroPfx `V6MacroMod
+  let macroVs := auditAuthoredSpecDefsAntiVacuity macroSnap macroColl
+  rows := rows.push (suiteRow "V6" "v6_macro_fixture_generates_spoof_decl"
+    "accept" #[]
+    (macroSnap.lookup (macroPfx ++ `MacroSpoof.noConfusion)).isSome)
+  rows := rows.push (suiteRow "V6" "v6_macro_unattributable_command"
+    "v6UnattributableCommand" (macroVs.map (·.tag))
+    (hasViolationTag macroVs "v6UnattributableCommand"))
+  rows := rows.push (suiteRow "V6" "v6_macro_generated_spoof_unaccounted"
+    "v6UnaccountedCompilerSuffixDecl" (macroVs.map (·.tag))
+    (macroVs.any fun v => v.tag == "v6UnaccountedCompilerSuffixDecl" &&
+      v.decl == macroPfx ++ `MacroSpoof.noConfusion))
 
   -- 5. V7 claim-cone checks (live `partial_fixpoint` + synthetic `_native`).
   let v7Snap := EnvSnapshot.ofEntries #[] (some env)
-  let v7Direct := checkPartialFixpointClaimCone v7Snap #[``V7Fixture.found_eq_false]
-  unless hasViolationTag v7Direct "partialFixpointInClaimCone" do
-    throwError "V7 failed to catch live partial_fixpoint in found_eq_false"
-  let v7Indirect := checkPartialFixpointClaimCone v7Snap #[``V7Fixture.indirect_claim]
-  unless hasViolationTag v7Indirect "partialFixpointInClaimCone" do
-    throwError "V7 failed to catch transitive partial_fixpoint in indirect_claim"
-  -- Synthetic native-evaluation axiom reached in claim cone.
-  let fakeNativeAxName :=
-    ((`V7Synth.claim._native).str ("native" ++ "_decide")).str "ax_1_1"
-  let fakeNativeAx : ConstantInfo := .axiomInfo {
-    name := fakeNativeAxName
+  for root in #[``V7Fixture.found_eq_false, ``V7Fixture.indirect_claim,
+      ``V7Fixture.wrapped_claim, ``V7Fixture.via_instance_claim,
+      ``V7Fixture.usesMutual, ``V7Fixture.evenSearch] do
+    let vs := checkPartialFixpointClaimCone v7Snap #[root]
+    rows := rows.push (suiteRow "V7" s!"v7_live_cone_{root}"
+      "partialFixpointInClaimCone" (vs.map (·.tag)).toList.eraseDups.toArray
+      ((env.find? root).isSome &&
+        hasViolationTag vs "partialFixpointInClaimCone"))
+  let v7Benign := checkPartialFixpointClaimCone v7Snap #[``V7Fixture.benign_claim]
+  rows := rows.push (suiteRow "V7" "v7_live_benign_claim" "accept"
+    (v7Benign.map (·.tag)) v7Benign.isEmpty)
+  let v7Fuel := checkPartialFixpointClaimCone v7Snap
+    #[``V7Fixture.found_eq_false] (fuel := 1)
+  rows := rows.push (suiteRow "V7" "v7_live_fuel_exhaustion_fails_closed"
+    "auditFuelExhausted" (v7Fuel.map (·.tag))
+    (hasViolationTag v7Fuel "auditFuelExhausted"))
+  for (label, vs, expectedTag) in mkV7SyntheticSuites do
+    unless hasViolationTag vs expectedTag do
+      throwError "V7 check failed for {label}: expected={expectedTag}, got={repr vs}"
+
+  -- 5b. V2 benign compiled nested inductive (`RoseTree` through `List`).
+  let roseNames := #[``RoseTree, ``RoseTree.leaf, ``RoseTree.node,
+    ``RoseTree.rec, ``roseCount]
+  let roseEntries := roseNames.filterMap fun n =>
+    (env.find? n).map fun ci => (n, ci, originInEnv? env n)
+  let roseVs := checkNestedInductiveAndProjIntegrity
+    (EnvSnapshot.ofEntries roseEntries (some env))
+  rows := rows.push (suiteRow "V2" "v2_live_benign_rosetree" "accept"
+    (roseVs.map (·.tag))
+    (roseEntries.size == roseNames.size && roseVs.isEmpty))
+  let v2KernelAccepts ← testV2KernelLive env
+  unless v2KernelAccepts do
+    throwError "V2 live baseline changed: the kernel now rejects a \
+      non-prefixed constructor name"
+
+  -- Gate on every row, then freeze the rows into a constant for the runner.
+  for row in rows do
+    unless (row.getObjValAs? Bool "pass").toOption == some true do
+      throwError "compile-time fixture suite failed: {row.compress}"
+  addAndCompile <| .defnDecl {
+    name := `Anneal.BoolTrueAndCheckerStormProto.compileTimeSuitesJson
     levelParams := []
-    type := mkApp3 (.const ``Eq [Level.one]) (.const ``Bool [])
-      (.const ``Bool.true []) (.const ``Bool.true [])
-    isUnsafe := false
+    type := mkConst ``String
+    value := mkStrLit (Json.arr rows).compress
+    hints := .abbrev
+    safety := .safe
   }
-  let fakeNativeThm : ConstantInfo := .thmInfo {
-    name := `V7Synth.claim
-    levelParams := []
-    type := .const ``True []
-    value := .const fakeNativeAxName []
-  }
-  let sNative := EnvSnapshot.ofEntries #[
-    (fakeNativeAx.name, fakeNativeAx, some `V7Synth),
-    (fakeNativeThm.name, fakeNativeThm, some `V7Synth)
-  ] (some env)
-  let v7Nat := checkPartialFixpointClaimCone sNative #[`V7Synth.claim]
-  unless hasViolationTag v7Nat "nativeDecideReached" do
-    throwError "V7 failed to catch _native axiom in claim cone"
-  -- Fuel exhaustion fails closed.
-  let v7Fuel := checkPartialFixpointClaimCone v7Snap #[``V7Fixture.found_eq_false] (fuel := 1)
-  unless hasViolationTag v7Fuel "auditFuelExhausted" do
-    throwError "V7 failed to fail closed on fuel exhaustion"
 
   -- 6. Real-corpus 0-FP check on Init.Prelude, Trusted, Anneal.NatBitwise.
   let preludeSnap := EnvSnapshot.ofEnvironment env (· == `Init.Prelude)
@@ -1944,31 +2900,131 @@ end Anneal.BoolTrueAndCheckerStormProto.V6Fixtures
   unless trustedBroad.size > 0 do
     throwError "expected Trusted.ITree.Diverges coinductive_fixpoint diagnostic hit"
 
+/-- Render synthetic suite verdicts for the benchmark runner. Each verdict is
+recomputed at run time, so the report never repeats a hardcoded result. -/
+def suitesToJson (vector : String)
+    (suites : Array (String × Array ProtoViolation × String)) : Array Json :=
+  suites.map fun (label, vs, expectedTag) =>
+    suiteRow vector label expectedTag (vs.map (·.tag))
+      (hasViolationTag vs expectedTag)
+
+/-- Run-time V5 Lean validator verdicts (`kind`, `input`, expected, actual). -/
+def v5LeanSuiteJson : Array Json :=
+  (v5NatLitCases.map fun (s, ok) =>
+    let actual := validateNatLitCanonical s
+    Json.mkObj [("kind", toJson "natVal"), ("input", toJson s),
+      ("expectedAccept", toJson ok), ("actualAccept", toJson actual),
+      ("pass", toJson (actual == ok))]) ++
+  (v5EscapeCases.map fun (s, ok) =>
+    let actual := (validateJsonStringEscapes s).isOk
+    Json.mkObj [("kind", toJson "jsonStringEscapes"), ("input", toJson s),
+      ("expectedAccept", toJson ok), ("actualAccept", toJson actual),
+      ("pass", toJson (actual == ok))])
+
+/-- Live AFTER probe: import one compiled fixture module from `dirs` and run
+the prototype guard selected by `kind` on exactly the artifact that the
+production auditors judged in the BEFORE probe. Errors are reported in the
+result (`blocked = false`), never swallowed. -/
+def runProbe (sysroot : System.FilePath) (probe : Json) : IO Json := do
+  let id := (probe.getObjValAs? String "id").toOption.getD "?"
+  let kind := (probe.getObjValAs? String "kind").toOption.getD "?"
+  let body : IO Json := do
+    let modStr ← IO.ofExcept (probe.getObjValAs? String "module")
+    let dirs ← IO.ofExcept (probe.getObjValAs? (Array String) "dirs")
+    let modName := modStr.toName
+    initSearchPath sysroot (dirs.toList.map System.FilePath.mk)
+    let env ← importModules #[{ module := modName }] {}
+      (trustLevel := 0) (loadExts := false)
+    let target := EnvSnapshot.ofEnvironment env (· == modName)
+    let base := EnvSnapshot.ofEnvironment env (· != modName)
+    let vs ← match kind with
+      | "v1" => pure (checkBoolTrueInvariant base target)
+      | "v2" => pure (checkNestedInductiveAndProjIntegrity target)
+      | "v4" => pure (checkCtorReturnLevels target)
+      | "v6" => do
+        let srcPath ← IO.ofExcept (probe.getObjValAs? String "source")
+        let src ← IO.FS.readFile srcPath
+        match ← collectUserDeclarations env modName src with
+        | .ok coll => pure (auditAuthoredSpecDefsAntiVacuity target coll)
+        | .error err => throw (IO.userError s!"v6 source parse failed: {err}")
+      | "v7" =>
+        pure (checkPartialFixpointClaimCone target
+          (target.targetDecls.map (·.1)))
+      | other => throw (IO.userError s!"unknown probe kind {other}")
+    return Json.mkObj [
+      ("id", toJson id),
+      ("kind", toJson kind),
+      ("module", toJson modStr),
+      ("declarations", toJson target.targetDecls.size),
+      ("violationTags", toJson (vs.map (·.tag))),
+      ("violations", Json.arr ((vs.extract 0 64).map fun v =>
+        Json.mkObj [("tag", toJson v.tag), ("decl", toJson v.decl.toString)])),
+      ("blocked", toJson !vs.isEmpty),
+      ("error", Json.null)
+    ]
+  try body
+  catch e =>
+    return Json.mkObj [
+      ("id", toJson id),
+      ("kind", toJson kind),
+      ("violationTags", toJson (#[] : Array String)),
+      ("blocked", toJson false),
+      ("error", toJson (toString e))
+    ]
+
+def argValue? (flag : String) : List String → Option String
+  | a :: b :: rest => if a == flag then some b else argValue? flag (b :: rest)
+  | _ => none
+
 end Anneal.BoolTrueAndCheckerStormProto
 
-/-- Optional CLI benchmark runner used by the Python report harness. -/
+open Anneal.BoolTrueAndCheckerStormProto in
+/-- Optional CLI runner used by the Python report harness:
+`--benchmark-json` re-runs every synthetic suite and the real-corpus audit,
+`--probe-json <request.json>` runs live AFTER probes on compiled fixtures. -/
 public def main (args : List String) : IO UInt32 := do
-  if !args.contains "--benchmark-json" then
+  let probePath? := argValue? "--probe-json" args
+  let wantBench := args.contains "--benchmark-json"
+  if !wantBench && probePath?.isNone then
     IO.println "BoolTrueAndCheckerStormProtoTests: compile-time checks passed"
     return 0
-  Lean.initSearchPath (← Lean.findSysroot)
-  let env ← Lean.importModules
-    #[{ module := `Init.Prelude }, { module := `Trusted },
-      { module := `Anneal.NatBitwise }]
-    {} (trustLevel := 0) (loadExts := false)
-  let corpusJson ← Anneal.BoolTrueAndCheckerStormProto.runRealCorpusAudit env
-  let (v4CanonOk, v4ForgedRejected) ←
-    Anneal.BoolTrueAndCheckerStormProto.testV4KernelLive env
-  let out := Lean.Json.mkObj [
-    ("schema", Lean.toJson "lean-proto-benchmark/v1"),
-    ("v4LiveKernelCanonAccepted", Lean.toJson v4CanonOk),
-    ("v4LiveKernelForgedRejected", Lean.toJson v4ForgedRejected),
-    ("v5Lean434SurrogatesCollide",
-      Lean.toJson Anneal.BoolTrueAndCheckerStormProto.lean434SurrogatesCollide),
-    ("v5Lean434UnderscoreNat", Lean.toJson ("1_0".toNat? == some 10)),
-    ("v7Lean434EvalFoundContradictsKernel",
-      Lean.toJson Anneal.BoolTrueAndCheckerStormProto.V7Fixture.found),
-    ("realCorpusAudit", corpusJson)
-  ]
-  IO.println out.compress
+  let sysroot ← Lean.findSysroot
+  let mut fields : List (String × Lean.Json) :=
+    [("schema", Lean.toJson "lean-proto-benchmark/v2")]
+  if let some probePath := probePath? then
+    let req ← IO.ofExcept (Lean.Json.parse (← IO.FS.readFile probePath))
+    let probes ← IO.ofExcept (req.getObjValAs? (Array Lean.Json) "probes")
+    let mut results : Array Lean.Json := #[]
+    for pr in probes do
+      results := results.push (← runProbe sysroot pr)
+    fields := fields ++ [("probes", Lean.Json.arr results)]
+  if wantBench then
+    Lean.initSearchPath sysroot
+    let env ← Lean.importModules
+      #[{ module := `Init.Prelude }, { module := `Trusted },
+        { module := `Anneal.NatBitwise }]
+      {} (trustLevel := 0) (loadExts := false)
+    let corpusJson ← runRealCorpusAudit env
+    let (v4CanonOk, v4ForgedRejected) ← testV4KernelLive env
+    let v2KernelAccepts ← testV2KernelLive env
+    let suites :=
+      suitesToJson "V1" (mkV1SyntheticSuites env) ++
+      suitesToJson "V2" (mkV2SyntheticSuites env) ++
+      suitesToJson "V4" (mkV4SyntheticSuites env) ++
+      suitesToJson "V7" mkV7SyntheticSuites
+    fields := fields ++ [
+      ("v2LiveKernelAcceptsNonPrefixedCtor", Lean.toJson v2KernelAccepts),
+      ("v4LiveKernelCanonAccepted", Lean.toJson v4CanonOk),
+      ("v4LiveKernelForgedRejected", Lean.toJson v4ForgedRejected),
+      ("v5Lean434SurrogatesCollide", Lean.toJson lean434SurrogatesCollide),
+      ("v5Lean434UnderscoreNat", Lean.toJson ("1_0".toNat? == some 10)),
+      ("v5LeanSuites", Lean.Json.arr v5LeanSuiteJson),
+      ("v7Lean434EvalFoundContradictsKernel", Lean.toJson V7Fixture.found),
+      ("syntheticSuites", Lean.Json.arr suites),
+      ("compileTimeSuites",
+        (Lean.Json.parse compileTimeSuitesJson).toOption.getD
+          (Lean.Json.arr #[])),
+      ("realCorpusAudit", corpusJson)
+    ]
+  IO.println (Lean.Json.mkObj fields).compress
   return 0

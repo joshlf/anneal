@@ -19,6 +19,14 @@ Covers the 7 checker-soundness storm vectors (V1-V7) with zero edits to
 - V5: Raw-byte UTF-8, UTF-16 lone surrogate scanner, and canonical `natVal`.
 - V6: Explicit AST-origin user declarations vs. heuristic suffix skipping.
 - V7: Compiled `partial_fixpoint Option` divergence & claim-cone containment.
+
+The NDJSON validator follows the record schema of the reference reader
+(`LeanExport.Parse` in the Lean toolchain, export format 3.x): one `meta`
+header line, `in` / `il` / `ie` table records, single-declaration records
+(`axiom`, `def`, `thm`, `opaque`, `quot`), and bundled `inductive` records
+holding `types`, `ctors`, and `recs`. The flat `inductive` / `ctor` / `rec`
+record kinds are accepted as a second dialect with the same inner schemas,
+but a stream may not mix the two dialects.
 """
 
 from __future__ import annotations
@@ -31,23 +39,24 @@ import os
 from pathlib import Path
 import re
 import resource
-import shutil
 import subprocess
 import sys
 import tempfile
 import time
-from typing import Any
+from typing import Any, Callable
 
 sys.dont_write_bytecode = True
 
-SCHEMA_VERSION = "anneal-bool-true-checker-storm-proto/v1"
+SCHEMA_VERSION = "anneal-bool-true-checker-storm-proto/v2"
 REPO_ROOT = Path(__file__).resolve().parent.parent
+LEAN_TEST_FILE = "tests/mir/BoolTrueAndCheckerStormProtoTests.lean"
 CANONICAL_NAT_RE = re.compile(r"\A(?:0|[1-9][0-9]*)\Z", re.ASCII)
 HEX4_RE = re.compile(r"\A[0-9a-fA-F]{4}\Z", re.ASCII)
 
-DECL_RECORD_KEYS = frozenset({
-    "axiom", "def", "thm", "opaque", "quot", "inductive", "ctor", "rec",
-})
+SINGLE_DECL_KEYS = frozenset({"axiom", "def", "thm", "opaque", "quot"})
+FLAT_INDUCTIVE_KEYS = frozenset({"inductive", "ctor", "rec"})
+DECL_RECORD_KEYS = SINGLE_DECL_KEYS | FLAT_INDUCTIVE_KEYS
+BUNDLE_KEYS = frozenset({"types", "ctors", "recs"})
 NAME_PAYLOAD_KEYS = frozenset({"str", "num"})
 LEVEL_PAYLOAD_KEYS = frozenset({"succ", "max", "imax", "param"})
 EXPR_PAYLOAD_KEYS = frozenset({
@@ -57,36 +66,45 @@ EXPR_PAYLOAD_KEYS = frozenset({
 BINDER_INFOS = frozenset({
     "default", "implicit", "strictImplicit", "instImplicit",
 })
+DEF_SAFETIES = frozenset({"safe", "unsafe", "partial"})
+QUOT_KINDS = frozenset({"type", "ctor", "lift", "ind"})
 VALID_SIMPLE_ESCAPES = frozenset({'"', "\\", "/", "b", "f", "n", "r", "t"})
 
-# Closed inner schemas: (required_keys, optional_keys) per declaration kind.
+BOOL_NAME = ("Bool",)
+BOOL_TRUE_NAME = ("Bool", "true")
+BOOL_FALSE_NAME = ("Bool", "false")
+
+# Closed inner schemas: (required_keys, optional_keys) per declaration kind,
+# mirroring the fields the reference reader requires.
 DECL_INNER_SCHEMAS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
     "axiom": (
-        frozenset({"name", "levelParams", "type"}),
-        frozenset({"isUnsafe"}),
+        frozenset({"name", "levelParams", "type", "isUnsafe"}),
+        frozenset(),
     ),
     "def": (
-        frozenset({"name", "levelParams", "type", "value"}),
-        frozenset({"hints", "all", "safety"}),
+        frozenset({
+            "name", "levelParams", "type", "value", "hints", "safety", "all",
+        }),
+        frozenset(),
     ),
     "thm": (
-        frozenset({"name", "levelParams", "type", "value"}),
-        frozenset({"all"}),
+        frozenset({"name", "levelParams", "type", "value", "all"}),
+        frozenset(),
     ),
     "opaque": (
-        frozenset({"name", "levelParams", "type", "value"}),
-        frozenset({"all", "isUnsafe"}),
+        frozenset({"name", "levelParams", "type", "value", "all"}),
+        frozenset({"isUnsafe"}),
     ),
     "quot": (
-        frozenset({"name", "levelParams", "type"}),
-        frozenset({"kind"}),
+        frozenset({"name", "levelParams", "type", "kind"}),
+        frozenset(),
     ),
     "inductive": (
         frozenset({
             "name", "levelParams", "type", "numParams", "numIndices",
-            "all", "ctors", "isRec", "isUnsafe", "isReflexive", "isNested",
+            "all", "ctors", "isRec", "isUnsafe", "isReflexive",
         }),
-        frozenset({"numNested"}),
+        frozenset({"numNested", "isNested"}),
     ),
     "ctor": (
         frozenset({
@@ -105,12 +123,12 @@ DECL_INNER_SCHEMAS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
 }
 
 
-class _DuplicateKeyError(ValueError):
-    """Raised when a JSON object contains duplicate keys at any depth."""
+class _StrictJsonError(ValueError):
+    """Strict JSON parse failure carrying its violation tag."""
 
-
-class _NonFiniteConstantError(ValueError):
-    """Raised when a JSON payload uses NaN, Infinity, or -Infinity."""
+    def __init__(self, tag: str, message: str) -> None:
+        super().__init__(message)
+        self.tag = tag
 
 
 @dataclass(frozen=True)
@@ -158,14 +176,56 @@ def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
             dups.append(k)
         seen.add(k)
     if dups:
-        raise _DuplicateKeyError(
-            f"duplicate JSON key(s): {', '.join(sorted(set(dups)))}"
+        raise _StrictJsonError(
+            "v3_duplicate_json_key",
+            f"duplicate JSON key(s): {', '.join(sorted(set(dups)))}",
         )
     return dict(pairs)
 
 
 def _reject_non_finite(token: str) -> Any:
-    raise _NonFiniteConstantError(f"non-finite JSON constant: {token}")
+    raise _StrictJsonError(
+        "v3_non_finite_json_constant", f"non-finite JSON constant: {token}"
+    )
+
+
+def _reject_float(token: str) -> Any:
+    raise _StrictJsonError(
+        "v3_non_canonical_json_number",
+        f"non-integer JSON number: {token[:40]}",
+    )
+
+
+def _parse_canonical_int(token: str) -> int:
+    # Export records only hold natural numbers; `-0` parses to 0 in lenient
+    # readers and is rejected here together with every negative literal.
+    if token.startswith("-"):
+        raise _StrictJsonError(
+            "v3_non_canonical_json_number",
+            f"negative or signed JSON integer: {token[:40]}",
+        )
+    return int(token)
+
+
+def strict_json_loads(line: str) -> Any:
+    """Parse one JSON value, rejecting duplicate keys at any depth, `NaN` /
+    `Infinity`, non-integer or signed numbers, and pathological nesting."""
+    try:
+        return json.loads(
+            line,
+            object_pairs_hook=_reject_duplicate_keys,
+            parse_constant=_reject_non_finite,
+            parse_float=_reject_float,
+            parse_int=_parse_canonical_int,
+        )
+    except _StrictJsonError:
+        raise
+    except RecursionError:
+        raise _StrictJsonError(
+            "v3_nesting_too_deep", "JSON nesting exceeds the parser depth"
+        ) from None
+    except ValueError as exc:
+        raise _StrictJsonError("v3_malformed_json", str(exc)) from None
 
 
 def scan_json_string_escapes(line: str, lineno: int) -> list[NdjsonViolation]:
@@ -300,27 +360,11 @@ def _scan_all_natvals(
                     stack.append(item)
 
 
-def _format_name(
-    nid: int, names: dict[int, tuple[str, int, Any]], fuel: int = 512
-) -> list[str | int] | None:
-    """Resolve export name ID to list of components (None on cycle/missing)."""
-    comps: list[str | int] = []
-    cur = nid
-    for _ in range(fuel):
-        if cur == 0:
-            comps.reverse()
-            return comps
-        entry = names.get(cur)
-        if entry is None:
-            return None
-        kind, pre, val = entry
-        comps.append(val)
-        cur = pre
-    return None
+NameComps = tuple  # tuple[str | int, ...]
 
 
-def _unmangle_private(comps: list[str | int]) -> list[str | int]:
-    """Strip `_private.<mod>.<num>.` prefix if present."""
+def _unmangle_private(comps: NameComps) -> NameComps:
+    """Strip a `_private.<mod>.<num>.` prefix if present."""
     if len(comps) >= 3 and comps[0] == "_private":
         for idx in range(1, len(comps)):
             if isinstance(comps[idx], int):
@@ -328,244 +372,1187 @@ def _unmangle_private(comps: list[str | int]) -> list[str | int]:
     return comps
 
 
-def _ctor_has_parent_prefix(
-    ind_comps: list[str | int], ctor_comps: list[str | int]
-) -> bool:
-    u_ind = _unmangle_private(ind_comps)
-    u_ctor = _unmangle_private(ctor_comps)
-    if len(u_ctor) > len(u_ind) and u_ctor[: len(u_ind)] == u_ind:
+def _flattened_segments(comps: NameComps) -> tuple[str, ...]:
+    """Dot-separated string segments: every string component is split on `.`
+    so the escaped component `«A.B»` and the structural name `A.B` flatten
+    identically; numeric components render in decimal."""
+    out: list[str] = []
+    for c in comps:
+        if isinstance(c, int):
+            out.append(str(c))
+        else:
+            out.extend(c.split("."))
+    return tuple(out)
+
+
+def _uses_reserved_nested(comps: NameComps) -> bool:
+    return "_nested" in _flattened_segments(comps)
+
+
+def _ctor_has_strict_prefix(ind: NameComps, ctor: NameComps) -> bool:
+    u_ind = _unmangle_private(ind)
+    u_ctor = _unmangle_private(ctor)
+    return len(u_ctor) > len(u_ind) and u_ctor[: len(u_ind)] == u_ind
+
+
+def _ctor_has_parent_prefix(ind: NameComps, ctor: NameComps) -> bool:
+    """Strict prefix, or the compiler's computed-field companion shape
+    (`P._impl` with constructor `P.<ctor>._impl`)."""
+    if _ctor_has_strict_prefix(ind, ctor):
         return True
-    if (
+    u_ind = _unmangle_private(ind)
+    u_ctor = _unmangle_private(ctor)
+    return (
         len(u_ind) >= 2
         and u_ind[-1] == "_impl"
         and len(u_ctor) >= 3
         and u_ctor[-1] == "_impl"
         and u_ctor[:-2] == u_ind[:-1]
-    ):
-        return True
-    return False
+    )
 
 
-def _level_has_imax_zero(
-    lid: int, levels: dict[int, tuple[str, Any]], fuel: int = 2048
-) -> bool | None:
-    """True if level `lid` contains `imax 0 _`; None on fuel exhaustion."""
-    stack = [lid]
-    seen: set[int] = set()
-    steps = 0
-    while stack:
-        steps += 1
-        if steps > fuel:
+def _fmt_name(comps: NameComps | None) -> str:
+    if comps is None:
+        return "<undefined>"
+    return ".".join(str(c) for c in comps) if comps else "[anonymous]"
+
+
+class _ExportChecker:
+    """Single-pass strict reader plus V1/V2/V4 semantic checks over the
+    reconstructed tables. Every table lookup after the read phase is
+    define-before-use checked, so the semantic walkers never see a dangling
+    reference and never have to fail open on one."""
+
+    def __init__(self) -> None:
+        self.violations: list[NdjsonViolation] = []
+        # Name table: id -> canonical component tuple; alias ids are mapped
+        # to the first id that defined the same name.
+        self.names: dict[int, NameComps] = {0: ()}
+        self.name_ids: dict[NameComps, int] = {(): 0}
+        self.canon: dict[int, int] = {0: 0}
+        self.levels: dict[int, tuple[str, Any]] = {}
+        self.exprs: dict[int, tuple[str, Any, int]] = {}
+        self.decl_kinds: dict[int, tuple[str, int]] = {}
+        self.inductives: dict[int, tuple[dict[str, Any], int]] = {}
+        self.ctors: dict[int, tuple[dict[str, Any], int]] = {}
+        self.recs: dict[int, tuple[dict[str, Any], int]] = {}
+        self.values: dict[int, int] = {}
+        self.dialects: dict[str, int] = {}
+        self.records = 0
+
+    # ----- reporting helpers -----
+
+    def add(self, vector: str, tag: str, line: int, detail: str) -> None:
+        self.violations.append(NdjsonViolation(vector, tag, line, detail))
+
+    def comps(self, nid: int) -> NameComps:
+        return self.names.get(nid, ())
+
+    # ----- reference helpers (define-before-use) -----
+
+    def name_ref(self, nid: Any, lineno: int, what: str,
+                 *, allow_anonymous: bool = False) -> int | None:
+        if not _is_nonneg_int(nid):
+            self.add("V3", "v3_malformed_reference", lineno,
+                     f"{what}: name reference must be a non-negative int")
             return None
-        cur = stack.pop()
-        if cur == 0 or cur in seen:
-            continue
-        seen.add(cur)
-        entry = levels.get(cur)
-        if entry is None:
-            continue
-        kind, payload = entry
-        if kind == "imax":
-            a, b = payload
-            if a == 0:
+        if nid == 0 and not allow_anonymous:
+            self.add("V3", "v3_dangling_reference", lineno,
+                     f"{what}: anonymous name is not allowed here")
+            return None
+        if nid not in self.canon:
+            self.add("V3", "v3_dangling_reference", lineno,
+                     f"{what}: name id {nid} is not defined yet")
+            return None
+        return self.canon[nid]
+
+    def level_ref(self, lid: Any, lineno: int, what: str) -> int | None:
+        if not _is_nonneg_int(lid):
+            self.add("V3", "v3_malformed_reference", lineno,
+                     f"{what}: level reference must be a non-negative int")
+            return None
+        if lid != 0 and lid not in self.levels:
+            self.add("V3", "v3_dangling_reference", lineno,
+                     f"{what}: level id {lid} is not defined yet")
+            return None
+        return lid
+
+    def expr_ref(self, eid: Any, lineno: int, what: str) -> int | None:
+        if not _is_nonneg_int(eid):
+            self.add("V3", "v3_malformed_reference", lineno,
+                     f"{what}: expr reference must be a non-negative int")
+            return None
+        if eid not in self.exprs:
+            self.add("V3", "v3_dangling_reference", lineno,
+                     f"{what}: expr id {eid} is not defined yet")
+            return None
+        return eid
+
+    def name_list(self, vals: Any, lineno: int, what: str) -> list[int] | None:
+        if not isinstance(vals, list):
+            self.add("V3", "v3_malformed_decl_record", lineno,
+                     f"{what} must be a list of name ids")
+            return None
+        out: list[int] = []
+        for v in vals:
+            r = self.name_ref(v, lineno, what)
+            if r is None:
+                return None
+            out.append(r)
+        return out
+
+    # ----- table records -----
+
+    def read_name(self, obj: dict[str, Any], lineno: int) -> None:
+        rest = set(obj) - {"in"}
+        if len(rest) != 1 or not rest <= NAME_PAYLOAD_KEYS:
+            self.add("V3", "v3_multiple_or_unknown_name_keys", lineno,
+                     f"invalid name record keys: {sorted(obj)}")
+            return
+        nid = obj["in"]
+        if not _is_nonneg_int(nid) or nid == 0 or nid in self.canon:
+            self.add("V3", "v3_invalid_name_id", lineno,
+                     f"invalid or duplicate name id: {nid!r}")
+            return
+        kind = next(iter(rest))
+        pay = obj[kind]
+        val_key = "str" if kind == "str" else "i"
+        if (
+            not isinstance(pay, dict)
+            or set(pay) != {"pre", val_key}
+            or not _is_nonneg_int(pay["pre"])
+            or (kind == "str" and not isinstance(pay["str"], str))
+            or (kind == "num" and not _is_nonneg_int(pay["i"]))
+        ):
+            self.add("V3", "v3_malformed_name_record", lineno,
+                     f"invalid {kind} name payload")
+            return
+        pre = pay["pre"]
+        if pre not in self.canon:
+            self.add("V3", "v3_dangling_reference", lineno,
+                     f"name prefix id {pre} is not defined yet")
+            return
+        comps = self.names[self.canon[pre]] + (pay[val_key],)
+        first = self.name_ids.get(comps)
+        if first is not None:
+            # A second id for an existing name lets id-keyed checks compare
+            # unequal ids for one constant; canonicalize and reject.
+            self.canon[nid] = first
+            self.add("V3", "v3_duplicate_name_alias", lineno,
+                     f"name id {nid} re-defines {_fmt_name(comps)} "
+                     f"(already id {first})")
+            return
+        self.names[nid] = comps
+        self.name_ids[comps] = nid
+        self.canon[nid] = nid
+
+    def read_level(self, obj: dict[str, Any], lineno: int) -> None:
+        rest = set(obj) - {"il"}
+        if len(rest) != 1 or not rest <= LEVEL_PAYLOAD_KEYS:
+            self.add("V3", "v3_multiple_or_unknown_level_keys", lineno,
+                     f"invalid level record keys: {sorted(obj)}")
+            return
+        lid = obj["il"]
+        if not _is_nonneg_int(lid) or lid == 0 or lid in self.levels:
+            self.add("V3", "v3_invalid_level_id", lineno,
+                     f"invalid or duplicate level id: {lid!r}")
+            return
+        kind = next(iter(rest))
+        pay = obj[kind]
+        if kind == "succ":
+            if self.level_ref(pay, lineno, "level succ") is None:
+                return
+            self.levels[lid] = ("succ", pay)
+        elif kind == "param":
+            ref = self.name_ref(pay, lineno, "level param")
+            if ref is None:
+                return
+            self.levels[lid] = ("param", ref)
+        else:
+            if not isinstance(pay, list) or len(pay) != 2:
+                self.add("V3", "v3_malformed_level_record", lineno,
+                         f"level {kind} must be a 2-element list")
+                return
+            a = self.level_ref(pay[0], lineno, f"level {kind}")
+            b = self.level_ref(pay[1], lineno, f"level {kind}")
+            if a is None or b is None:
+                return
+            self.levels[lid] = (kind, (a, b))
+
+    def read_expr(self, obj: dict[str, Any], lineno: int) -> None:
+        rest = set(obj) - {"ie"}
+        if len(rest) != 1 or not rest <= EXPR_PAYLOAD_KEYS:
+            self.add("V3", "v3_multiple_or_unknown_expr_keys", lineno,
+                     f"invalid expr record keys: {sorted(obj)}")
+            return
+        eid = obj["ie"]
+        if not _is_nonneg_int(eid) or eid in self.exprs:
+            self.add("V3", "v3_invalid_expr_id", lineno,
+                     f"invalid or duplicate expr id: {eid!r}")
+            return
+        kind = next(iter(rest))
+        pay = obj[kind]
+        norm = self.check_expr_payload(kind, pay, lineno)
+        if norm is not None:
+            self.exprs[eid] = (kind, norm, lineno)
+
+    def check_expr_payload(self, kind: str, pay: Any, lineno: int) -> Any:
+        def bad(msg: str) -> None:
+            self.add("V3", "v3_malformed_expr_record", lineno, msg)
+
+        if kind == "bvar":
+            if not _is_nonneg_int(pay):
+                bad("expr bvar must be a non-negative int")
+                return None
+            return pay
+        if kind == "sort":
+            return self.level_ref(pay, lineno, "expr sort")
+        if kind == "natVal":
+            # Grammar is enforced by `_scan_all_natvals`; never register a
+            # literal that failed it.
+            if not isinstance(pay, str) or not CANONICAL_NAT_RE.fullmatch(pay):
+                return None
+            return pay
+        if kind == "strVal":
+            if not isinstance(pay, str):
+                bad("expr strVal must be a string")
+                return None
+            return pay
+        if not isinstance(pay, dict):
+            bad(f"expr {kind} payload must be a JSON object")
+            return None
+        keys = set(pay)
+        if kind == "const":
+            if keys != {"name", "us"} or not isinstance(pay["us"], list):
+                bad(f"invalid const expression schema: keys={sorted(keys)}")
+                return None
+            name = self.name_ref(pay["name"], lineno, "expr const")
+            us = [self.level_ref(u, lineno, "expr const") for u in pay["us"]]
+            if name is None or any(u is None for u in us):
+                return None
+            return {"name": name, "us": us}
+        if kind == "app":
+            if keys != {"fn", "arg"}:
+                bad(f"invalid app expression schema: keys={sorted(keys)}")
+                return None
+            fn = self.expr_ref(pay["fn"], lineno, "expr app")
+            arg = self.expr_ref(pay["arg"], lineno, "expr app")
+            if fn is None or arg is None:
+                return None
+            return {"fn": fn, "arg": arg}
+        if kind in ("lam", "forallE"):
+            if (
+                keys != {"name", "type", "body", "binderInfo"}
+                or pay["binderInfo"] not in BINDER_INFOS
+            ):
+                bad(f"invalid {kind} expression schema: keys={sorted(keys)}")
+                return None
+            name = self.name_ref(pay["name"], lineno, f"expr {kind}",
+                                 allow_anonymous=True)
+            ty = self.expr_ref(pay["type"], lineno, f"expr {kind}")
+            body = self.expr_ref(pay["body"], lineno, f"expr {kind}")
+            if name is None or ty is None or body is None:
+                return None
+            return {"name": name, "type": ty, "body": body,
+                    "binderInfo": pay["binderInfo"]}
+        if kind == "letE":
+            if (
+                keys != {"name", "type", "value", "body", "nondep"}
+                or type(pay["nondep"]) is not bool
+            ):
+                bad(f"invalid letE expression schema: keys={sorted(keys)}")
+                return None
+            name = self.name_ref(pay["name"], lineno, "expr letE",
+                                 allow_anonymous=True)
+            ty = self.expr_ref(pay["type"], lineno, "expr letE")
+            val = self.expr_ref(pay["value"], lineno, "expr letE")
+            body = self.expr_ref(pay["body"], lineno, "expr letE")
+            if name is None or ty is None or val is None or body is None:
+                return None
+            return {"name": name, "type": ty, "value": val, "body": body,
+                    "nondep": pay["nondep"]}
+        if kind == "proj":
+            if keys != {"typeName", "idx", "struct"} or not _is_nonneg_int(
+                pay["idx"]
+            ):
+                bad(f"invalid proj expression schema: keys={sorted(keys)}")
+                return None
+            ty_name = self.name_ref(pay["typeName"], lineno, "expr proj")
+            struct = self.expr_ref(pay["struct"], lineno, "expr proj")
+            if ty_name is None or struct is None:
+                return None
+            return {"typeName": ty_name, "idx": pay["idx"], "struct": struct}
+        if kind == "mdata":
+            if keys != {"expr", "data"} or not isinstance(pay["data"], dict):
+                bad(f"invalid mdata expression schema: keys={sorted(keys)}")
+                return None
+            inner = self.expr_ref(pay["expr"], lineno, "expr mdata")
+            if inner is None:
+                return None
+            return {"expr": inner}
+        bad(f"unknown expr kind {kind}")
+        return None
+
+    # ----- declaration records -----
+
+    def check_decl(self, kind: str, pay: Any, lineno: int) -> dict[str, Any] | None:
+        """Validate one declaration payload against the closed inner schema
+        and return it with canonical name ids (`None` if rejected)."""
+        def bad(tag: str, msg: str) -> None:
+            self.add("V3", tag, lineno, msg)
+
+        if not isinstance(pay, dict):
+            bad("v3_malformed_decl_record",
+                f"declaration {kind} payload must be a JSON object")
+            return None
+        req, opt = DECL_INNER_SCHEMAS[kind]
+        keys = set(pay)
+        missing = req - keys
+        extra = keys - (req | opt)
+        if missing or extra:
+            bad("v3_malformed_decl_schema",
+                f"declaration {kind} schema mismatch: "
+                f"missing={sorted(missing)} extra={sorted(extra)}")
+            return None
+        out: dict[str, Any] = dict(pay)
+        name = self.name_ref(pay["name"], lineno, f"{kind}.name")
+        lps = self.name_list(pay["levelParams"], lineno, f"{kind}.levelParams")
+        ty = self.expr_ref(pay["type"], lineno, f"{kind}.type")
+        if name is None or lps is None or ty is None:
+            return None
+        if len(set(lps)) != len(lps):
+            bad("v3_malformed_decl_record",
+                f"declaration {kind} repeats a universe parameter name")
+            return None
+        out.update(name=name, levelParams=lps, type=ty)
+        for bkey in ("isUnsafe", "isRec", "isReflexive", "isNested", "k"):
+            if bkey in pay and type(pay[bkey]) is not bool:
+                bad("v3_malformed_decl_record", f"{kind}.{bkey} must be bool")
+                return None
+        for nkey in ("numParams", "numIndices", "numNested", "numMotives",
+                     "numMinors", "cidx", "numFields"):
+            if nkey in pay and not _is_nonneg_int(pay[nkey]):
+                bad("v3_malformed_decl_record",
+                    f"{kind}.{nkey} must be a non-negative int")
+                return None
+        if "value" in req:
+            val = self.expr_ref(pay["value"], lineno, f"{kind}.value")
+            if val is None:
+                return None
+            out["value"] = val
+        if "all" in req:
+            all_ids = self.name_list(pay["all"], lineno, f"{kind}.all")
+            if all_ids is None:
+                return None
+            out["all"] = all_ids
+        if kind == "def":
+            hints = pay["hints"]
+            hints_ok = hints in ("opaque", "abbrev") or (
+                isinstance(hints, dict)
+                and set(hints) == {"regular"}
+                and _is_nonneg_int(hints["regular"])
+            )
+            if not hints_ok or pay["safety"] not in DEF_SAFETIES:
+                bad("v3_malformed_decl_record", "invalid def hints/safety")
+                return None
+        if kind == "quot" and pay["kind"] not in QUOT_KINDS:
+            bad("v3_malformed_decl_record", "invalid quot kind")
+            return None
+        if kind == "inductive":
+            ctors = self.name_list(pay["ctors"], lineno, "inductive.ctors")
+            if ctors is None:
+                return None
+            if "numNested" not in pay and "isNested" not in pay:
+                bad("v3_malformed_decl_schema",
+                    "inductive needs numNested (or legacy isNested)")
+                return None
+            out["ctors"] = ctors
+            out["nested"] = bool(pay.get("isNested", False)) or (
+                pay.get("numNested", 0) > 0
+            )
+        if kind == "ctor":
+            induct = self.name_ref(pay["induct"], lineno, "ctor.induct")
+            if induct is None:
+                return None
+            out["induct"] = induct
+        if kind == "rec":
+            rules = pay["rules"]
+            if not isinstance(rules, list):
+                bad("v3_malformed_decl_record", "rec.rules must be a list")
+                return None
+            norm_rules: list[dict[str, int]] = []
+            for r in rules:
+                if (
+                    not isinstance(r, dict)
+                    or set(r) != {"ctor", "nfields", "rhs"}
+                    or not _is_nonneg_int(r["nfields"])
+                ):
+                    bad("v3_malformed_decl_record", "invalid recursor rule")
+                    return None
+                rc = self.name_ref(r["ctor"], lineno, "rec.rules.ctor")
+                rhs = self.expr_ref(r["rhs"], lineno, "rec.rules.rhs")
+                if rc is None or rhs is None:
+                    return None
+                norm_rules.append(
+                    {"ctor": rc, "nfields": r["nfields"], "rhs": rhs}
+                )
+            out["rules"] = norm_rules
+        return out
+
+    def register_decl(self, kind: str, pay: Any, lineno: int) -> None:
+        norm = self.check_decl(kind, pay, lineno)
+        if norm is None:
+            return
+        name = norm["name"]
+        prev = self.decl_kinds.get(name)
+        if prev is not None:
+            self.add("V3", "v3_duplicate_declaration", lineno,
+                     f"{_fmt_name(self.comps(name))} is declared twice "
+                     f"({prev[0]} on line {prev[1]}, {kind} here)")
+            return
+        self.decl_kinds[name] = (kind, lineno)
+        if kind == "inductive":
+            self.inductives[name] = (norm, lineno)
+        elif kind == "ctor":
+            self.ctors[name] = (norm, lineno)
+        elif kind == "rec":
+            self.recs[name] = (norm, lineno)
+        elif kind in ("def", "thm"):
+            self.values[name] = norm["value"]
+
+    def read_declaration(self, obj: dict[str, Any], lineno: int) -> None:
+        top_keys = set(obj)
+        decl_hits = top_keys & DECL_RECORD_KEYS
+        if len(decl_hits) > 1:
+            self.add("V3", "v3_multiple_record_kinds", lineno,
+                     f"multiple declaration kinds in one record: "
+                     f"{sorted(decl_hits)}")
+            return
+        if len(decl_hits) == 1 and len(top_keys) > 1:
+            self.add("V3", "v3_unknown_top_level_key", lineno,
+                     f"extra top-level key(s) alongside {sorted(decl_hits)}: "
+                     f"{sorted(top_keys - decl_hits)}")
+            return
+        if not decl_hits:
+            self.add("V3", "v3_unknown_top_level_key", lineno,
+                     f"unrecognized top-level record keys: {sorted(top_keys)}")
+            return
+        kind = next(iter(decl_hits))
+        pay = obj[kind]
+        # A bundle has no `name`; a flat inductive payload always does (its
+        # own `ctors` key must not be mistaken for the bundle's).
+        if kind == "inductive" and isinstance(pay, dict) and "name" not in pay:
+            self.dialects.setdefault("bundled", lineno)
+            if set(pay) != BUNDLE_KEYS or not all(
+                isinstance(pay[k], list) for k in BUNDLE_KEYS
+            ):
+                self.add("V3", "v3_malformed_decl_schema", lineno,
+                         f"inductive bundle must hold exactly lists "
+                         f"{sorted(BUNDLE_KEYS)}; got {sorted(pay)}")
+                return
+            if not pay["types"]:
+                self.add("V3", "v3_malformed_decl_schema", lineno,
+                         "inductive bundle declares no types")
+                return
+            for sub_kind, key in (
+                ("inductive", "types"), ("ctor", "ctors"), ("rec", "recs")
+            ):
+                for item in pay[key]:
+                    self.register_decl(sub_kind, item, lineno)
+            return
+        if kind in FLAT_INDUCTIVE_KEYS:
+            self.dialects.setdefault("flat", lineno)
+        self.register_decl(kind, pay, lineno)
+
+    # ----- read phase -----
+
+    def read_line(self, lineno: int, raw_line: bytes) -> None:
+        if raw_line.endswith(b"\r"):
+            raw_line = raw_line[:-1]
+        if b"\x00" in raw_line:
+            self.add("V5", "v5_embedded_nul_byte", lineno,
+                     f"embedded NUL byte at offset {raw_line.index(bytes(1))}")
+            return
+        # V5: strict raw-byte UTF-8 check BEFORE decoding.
+        try:
+            line_str = raw_line.decode("utf-8", errors="strict")
+        except UnicodeDecodeError as exc:
+            self.add("V5", "v5_invalid_utf8", lineno,
+                     f"invalid UTF-8 at byte {exc.start}: {exc.reason}")
+            return
+        if not line_str.strip():
+            self.add("V3", "v3_blank_line", lineno,
+                     "blank or whitespace-only NDJSON line")
+            return
+        # V5: lexical JSON string-escape / surrogate scan BEFORE parsing.
+        esc_vs = scan_json_string_escapes(line_str, lineno)
+        if esc_vs:
+            self.violations.extend(esc_vs)
+            return
+        # V3: strict JSON parse.
+        try:
+            obj = strict_json_loads(line_str)
+        except _StrictJsonError as exc:
+            self.add("V3", exc.tag, lineno, str(exc))
+            return
+        if not isinstance(obj, dict):
+            self.add("V3", "v3_non_object_record", lineno,
+                     f"expected JSON object, got {type(obj).__name__}")
+            return
+        self.records += 1
+        # V5: check every `natVal` at any nesting depth.
+        _scan_all_natvals(obj, lineno, self.violations)
+        top_keys = set(obj)
+        if not top_keys:
+            self.add("V3", "v3_empty_object_record", lineno,
+                     "empty JSON object record")
+            return
+        # The reference reader skips line 1 without parsing it, so anything
+        # other than a `meta` header there is invisible to it; conversely a
+        # `meta` record anywhere else is not an export record.
+        if lineno == 1:
+            if top_keys == {"meta"} and isinstance(obj["meta"], dict):
+                return
+            self.add("V3", "v3_missing_meta_header", lineno,
+                     "line 1 must be a single `meta` header object")
+            if top_keys == {"meta"}:
+                return
+        elif "meta" in top_keys:
+            self.add("V3", "v3_misplaced_meta_record", lineno,
+                     "`meta` is only allowed as the first line")
+            return
+        if "in" in top_keys:
+            self.read_name(obj, lineno)
+        elif "il" in top_keys:
+            self.read_level(obj, lineno)
+        elif "ie" in top_keys:
+            self.read_expr(obj, lineno)
+        else:
+            self.read_declaration(obj, lineno)
+
+    # ----- expression helpers for the semantic phase -----
+
+    def peel_mdata(self, eid: int, fuel: int = 512) -> int | None:
+        cur = eid
+        for _ in range(fuel):
+            kind, pay, _ = self.exprs[cur]
+            if kind != "mdata":
+                return cur
+            cur = pay["expr"]
+        return None
+
+    def peel_app_spine(self, eid: int, fuel: int = 4096) -> tuple[int, list[int]] | None:
+        args_rev: list[int] = []
+        cur = eid
+        for _ in range(fuel):
+            kind, pay, _ = self.exprs[cur]
+            if kind == "mdata":
+                cur = pay["expr"]
+            elif kind == "app":
+                args_rev.append(pay["arg"])
+                cur = pay["fn"]
+            else:
+                args_rev.reverse()
+                return (cur, args_rev)
+        return None
+
+    def peel_foralls(self, eid: int, count: int, fuel: int = 4096) -> tuple[list[int], int] | str | None:
+        """Peel `count` leading binders. Returns `(arg types, rest)`, the
+        string `"short"` if fewer binders exist, or `None` on fuel
+        exhaustion."""
+        arg_tys: list[int] = []
+        cur = eid
+        rem = count
+        for _ in range(fuel):
+            peeled = self.peel_mdata(cur)
+            if peeled is None:
+                return None
+            cur = peeled
+            if rem == 0:
+                return (arg_tys, cur)
+            kind, pay, _ = self.exprs[cur]
+            if kind != "forallE":
+                return "short"
+            arg_tys.append(pay["type"])
+            cur = pay["body"]
+            rem -= 1
+        return None
+
+    def level_is_definitely_zero(self, lid: int, fuel: int = 2048) -> bool:
+        """`0`, `max` of zeros, or `imax _ z` with a zero `z`."""
+        stack = [lid]
+        steps = 0
+        while stack:
+            steps += 1
+            if steps > fuel:
+                return False
+            cur = stack.pop()
+            if cur == 0:
+                continue
+            kind, pay = self.levels[cur]
+            if kind == "max":
+                stack.extend(pay)
+            elif kind == "imax":
+                stack.append(pay[1])
+            else:
+                return False
+        return True
+
+    def level_has_imax_zero(self, lid: int, fuel: int = 4096) -> bool | None:
+        """True if the level contains `imax z _` for a (possibly disguised)
+        zero `z`; `None` on fuel exhaustion."""
+        stack = [lid]
+        seen: set[int] = set()
+        steps = 0
+        while stack:
+            steps += 1
+            if steps > fuel:
+                return None
+            cur = stack.pop()
+            if cur == 0 or cur in seen:
+                continue
+            seen.add(cur)
+            kind, pay = self.levels[cur]
+            if kind == "imax":
+                if self.level_is_definitely_zero(pay[0]):
+                    return True
+                stack.extend(pay)
+            elif kind == "max":
+                stack.extend(pay)
+            elif kind == "succ":
+                stack.append(pay)
+        return False
+
+    def walk_exprs(self, root: int, fuel: int = 200000):
+        """Yield every expression id reachable from `root` once; yields
+        `None` as the final item if the fuel runs out."""
+        stack = [root]
+        seen: set[int] = {root}
+        steps = 0
+        while stack:
+            steps += 1
+            if steps > fuel:
+                yield None
+                return
+            cur = stack.pop()
+            yield cur
+            kind, pay, _ = self.exprs[cur]
+            if kind == "app":
+                children = (pay["fn"], pay["arg"])
+            elif kind in ("lam", "forallE"):
+                children = (pay["type"], pay["body"])
+            elif kind == "letE":
+                children = (pay["type"], pay["value"], pay["body"])
+            elif kind == "mdata":
+                children = (pay["expr"],)
+            elif kind == "proj":
+                children = (pay["struct"],)
+            else:
+                children = ()
+            for child in children:
+                if child not in seen:
+                    seen.add(child)
+                    stack.append(child)
+
+    def levels_are_canonical(self, us: list[int], params: list[int]) -> bool:
+        if len(us) != len(params):
+            return False
+        for u_id, p_nid in zip(us, params):
+            if u_id == 0:
+                return False
+            kind, pay = self.levels[u_id]
+            if kind != "param" or pay != p_nid:
+                return False
+        return True
+
+    def head_ctor(self, eid: int, fuel: int = 2048) -> tuple[str, int, int] | None:
+        """Expose the head of a projection scrutinee with a small
+        environment machine (closures instead of substitution): strips
+        `mdata`, enters `let` bodies, applies lambdas to pending arguments,
+        resolves bound variables to their closures, unfolds `def` / `thm`
+        values, and reduces projections of constructor applications.
+        Returns `("ctor", name_id, arg_count)`, `("stuck", 0, 0)`, or `None`
+        when the fuel runs out (callers fail closed)."""
+        budget = [fuel]
+
+        def run(cur: int, env: Any, args: list[tuple[int, Any]],
+                depth: int = 0) -> tuple[str, int, list[tuple[int, Any]]] | None:
+            if depth > 64:
+                return None
+            while True:
+                budget[0] -= 1
+                if budget[0] <= 0:
+                    return None
+                kind, pay, _ = self.exprs[cur]
+                if kind == "mdata":
+                    cur = pay["expr"]
+                elif kind == "letE":
+                    env = ((pay["value"], env), env)
+                    cur = pay["body"]
+                elif kind == "app":
+                    args = [(pay["arg"], env)] + args
+                    cur = pay["fn"]
+                elif kind == "lam":
+                    if not args:
+                        return ("stuck", 0, [])
+                    env = (args[0], env)
+                    args = args[1:]
+                    cur = pay["body"]
+                elif kind == "bvar":
+                    node = env
+                    for _ in range(pay):
+                        if node is None:
+                            break
+                        node = node[1]
+                    if node is None:
+                        return ("stuck", 0, [])
+                    cur, env = node[0]
+                elif kind == "const":
+                    name = pay["name"]
+                    if name in self.ctors:
+                        return ("ctor", name, args)
+                    if name in self.values:
+                        cur = self.values[name]
+                        env = None
+                    else:
+                        return ("stuck", 0, [])
+                elif kind == "proj":
+                    inner = run(pay["struct"], env, [], depth + 1)
+                    if inner is None:
+                        return None
+                    if inner[0] != "ctor":
+                        return ("stuck", 0, [])
+                    c_obj = self.ctors[inner[1]][0]
+                    slot = c_obj["numParams"] + pay["idx"]
+                    if c_obj["induct"] != pay["typeName"] or slot >= len(inner[2]):
+                        return ("stuck", 0, [])
+                    cur, env = inner[2][slot]
+                else:
+                    return ("stuck", 0, [])
+
+        res = run(eid, None, [])
+        if res is None:
+            return None
+        return (res[0], res[1], len(res[2]))
+
+    # ----- semantic phase -----
+
+    def check_semantics(self) -> None:
+        if len(self.dialects) > 1:
+            self.add("V3", "v3_mixed_inductive_dialects",
+                     max(self.dialects.values()),
+                     "stream mixes bundled `inductive` records with flat "
+                     "`inductive` / `ctor` / `rec` records")
+        self.check_v1()
+        self.check_v2_tables()
+        self.check_v4()
+        self.check_v2_projections()
+
+    def expr_is_const(self, eid: int, name: NameComps, us_len: int = 0) -> bool:
+        kind, pay, _ = self.exprs[eid]
+        return (
+            kind == "const"
+            and self.comps(pay["name"]) == name
+            and len(pay["us"]) == us_len
+        )
+
+    def check_v1(self) -> None:
+        """V1 export sanity: any declaration named `Bool`, `Bool.true`, or
+        `Bool.false` must have the canonical shape (provenance cannot be
+        checked in an export, structure can), and no declared name may
+        flatten onto `Bool.true` / `Bool.false`."""
+        tag = "v1_export_bool_true_invariant"
+        for nid, (kind, line) in self.decl_kinds.items():
+            comps = self.comps(nid)
+            if comps == BOOL_NAME:
+                ok = kind == "inductive"
+                if ok:
+                    ind = self.inductives[nid][0]
+                    sort_kind, sort_pay, _ = self.exprs[ind["type"]]
+                    ok = (
+                        not ind["levelParams"]
+                        and ind["numParams"] == 0
+                        and ind["numIndices"] == 0
+                        and [self.comps(c) for c in ind["ctors"]]
+                        == [BOOL_FALSE_NAME, BOOL_TRUE_NAME]
+                        and ind["all"] == [nid]
+                        and not ind["isRec"]
+                        and not ind["isUnsafe"]
+                        and not ind["isReflexive"]
+                        and not ind["nested"]
+                        and sort_kind == "sort"
+                        and sort_pay != 0
+                        and self.levels[sort_pay] == ("succ", 0)
+                    )
+                if not ok:
+                    self.add("V1", tag, line,
+                             "export declares a non-canonical `Bool` "
+                             f"(kind={kind})")
+            elif comps in (BOOL_TRUE_NAME, BOOL_FALSE_NAME):
+                want_cidx = 1 if comps == BOOL_TRUE_NAME else 0
+                ok = kind == "ctor"
+                if ok:
+                    c = self.ctors[nid][0]
+                    ok = (
+                        not c["levelParams"]
+                        and self.comps(c["induct"]) == BOOL_NAME
+                        and c["cidx"] == want_cidx
+                        and c["numParams"] == 0
+                        and c["numFields"] == 0
+                        and not c["isUnsafe"]
+                        and self.expr_is_const(c["type"], BOOL_NAME)
+                        and self.decl_kinds.get(c["induct"], ("", 0))[0]
+                        == "inductive"
+                    )
+                if not ok:
+                    self.add("V1", tag, line,
+                             f"export declares a non-canonical "
+                             f"`{_fmt_name(comps)}` (kind={kind})")
+            else:
+                flat = _flattened_segments(_unmangle_private(comps))
+                if flat[-2:] in (BOOL_TRUE_NAME, BOOL_FALSE_NAME):
+                    self.add("V1", "v1_export_bool_true_shadow", line,
+                             f"declared name {_fmt_name(comps)} flattens "
+                             f"onto {'.'.join(flat[-2:])}")
+
+    def check_v2_tables(self) -> None:
+        ctor_owners: dict[int, int] = {}
+        for nid, (kind, line) in self.decl_kinds.items():
+            if _uses_reserved_nested(self.comps(nid)):
+                self.add("V2", "v2_reserved_nested_name", line,
+                         f"{kind} uses the reserved _nested namespace: "
+                         f"{_fmt_name(self.comps(nid))}")
+        for ind_nid, (ind, line) in self.inductives.items():
+            ind_comps = self.comps(ind_nid)
+            seen_local: set[int] = set()
+            for cidx, ctor_nid in enumerate(ind["ctors"]):
+                ctor_comps = self.comps(ctor_nid)
+                if ctor_nid in seen_local:
+                    self.add("V2", "v2_duplicate_ctor", line,
+                             f"duplicate ctor {_fmt_name(ctor_comps)} on "
+                             f"{_fmt_name(ind_comps)}")
+                seen_local.add(ctor_nid)
+                if _uses_reserved_nested(ctor_comps):
+                    self.add("V2", "v2_reserved_nested_name", line,
+                             f"ctor uses the reserved _nested namespace: "
+                             f"{_fmt_name(ctor_comps)}")
+                if not _ctor_has_parent_prefix(ind_comps, ctor_comps):
+                    self.add("V2", "v2_non_prefixed_ctor", line,
+                             f"constructor {_fmt_name(ctor_comps)} lacks "
+                             f"inductive prefix {_fmt_name(ind_comps)}")
+                prev = ctor_owners.get(ctor_nid)
+                if prev is not None and prev != ind_nid:
+                    self.add("V2", "v2_ctor_shadow_collision", line,
+                             f"constructor {_fmt_name(ctor_comps)} claimed "
+                             f"by multiple inductives")
+                ctor_owners[ctor_nid] = ind_nid
+                ctor_pair = self.ctors.get(ctor_nid)
+                if ctor_pair is None:
+                    self.add("V2", "v2_missing_ctor_or_induct", line,
+                             f"inductive {_fmt_name(ind_comps)} lists "
+                             f"undeclared ctor {_fmt_name(ctor_comps)}")
+                else:
+                    c = ctor_pair[0]
+                    if (
+                        c["induct"] != ind_nid
+                        or c["cidx"] != cidx
+                        or c["numParams"] != ind["numParams"]
+                        or c["levelParams"] != ind["levelParams"]
+                    ):
+                        self.add("V2", "v2_ctor_induct_table_mismatch", line,
+                                 f"ctor {_fmt_name(ctor_comps)} disagrees "
+                                 f"with inductive {_fmt_name(ind_comps)}")
+        for ctor_nid, (c, line) in self.ctors.items():
+            ctor_comps = self.comps(ctor_nid)
+            ind_nid = c["induct"]
+            ind_comps = self.comps(ind_nid)
+            if _uses_reserved_nested(ind_comps):
+                self.add("V2", "v2_reserved_nested_name", line,
+                         f"ctor {_fmt_name(ctor_comps)} belongs to reserved "
+                         f"{_fmt_name(ind_comps)}")
+            if not _ctor_has_parent_prefix(ind_comps, ctor_comps):
+                self.add("V2", "v2_non_prefixed_ctor", line,
+                         f"constructor {_fmt_name(ctor_comps)} lacks "
+                         f"inductive prefix {_fmt_name(ind_comps)}")
+            prev = ctor_owners.get(ctor_nid)
+            if prev is not None and prev != ind_nid:
+                self.add("V2", "v2_ctor_shadow_collision", line,
+                         f"constructor {_fmt_name(ctor_comps)} shadows "
+                         f"another inductive")
+            ctor_owners[ctor_nid] = ind_nid
+            ind_pair = self.inductives.get(ind_nid)
+            if ind_pair is None:
+                self.add("V2", "v2_missing_ctor_or_induct", line,
+                         f"ctor {_fmt_name(ctor_comps)} references "
+                         f"undeclared inductive {_fmt_name(ind_comps)}")
+            elif ctor_nid not in ind_pair[0]["ctors"]:
+                self.add("V2", "v2_ctor_induct_table_mismatch", line,
+                         f"inductive {_fmt_name(ind_comps)} does not list "
+                         f"ctor {_fmt_name(ctor_comps)}")
+            # `numFields` must match the constructor telescope exactly.
+            peeled = self.peel_foralls(
+                c["type"], c["numParams"] + c["numFields"]
+            )
+            if peeled is None:
+                self.add("V2", "audit_fuel_exhausted", line,
+                         f"telescope peel exhausted fuel on "
+                         f"{_fmt_name(ctor_comps)}")
+                continue
+            if peeled == "short":
+                self.add("V2", "v2_ctor_field_count_mismatch", line,
+                         f"ctor {_fmt_name(ctor_comps)} declares more "
+                         f"params+fields than its type has binders")
+                continue
+            arg_tys, ret_eid = peeled
+            if self.exprs[ret_eid][0] == "forallE":
+                self.add("V2", "v2_ctor_field_count_mismatch", line,
+                         f"ctor {_fmt_name(ctor_comps)} type has binders "
+                         f"beyond numParams+numFields")
+            # Nested containers must have strictly prefixed constructors.
+            block = set(ind_pair[0]["all"]) if ind_pair else {ind_nid}
+            for arg_eid in arg_tys:
+                self.check_nested_containers(arg_eid, block, ctor_comps, line)
+        for rec_nid, (r, line) in self.recs.items():
+            for rule in r["rules"]:
+                rc = rule["ctor"]
+                rc_comps = self.comps(rc)
+                if _uses_reserved_nested(rc_comps):
+                    self.add("V2", "v2_reserved_nested_name", line,
+                             f"recursor rule targets reserved "
+                             f"{_fmt_name(rc_comps)}")
+                c_pair = self.ctors.get(rc)
+                if c_pair is None or c_pair[0]["numFields"] != rule["nfields"]:
+                    self.add("V2", "v2_rec_rule_ctor_mismatch", line,
+                             f"recursor {_fmt_name(self.comps(rec_nid))} "
+                             f"rule for {_fmt_name(rc_comps)} does not match "
+                             f"a declared ctor with nfields="
+                             f"{rule['nfields']}")
+
+    def check_nested_containers(self, root: int, block: set[int],
+                                ctor_comps: NameComps, line: int) -> None:
+        """Flag inductives used as nested containers (applied to an argument
+        mentioning the block being declared) whose constructors are not
+        strictly prefixed; no `_impl` exemption applies here."""
+        for eid in self.walk_exprs(root):
+            if eid is None:
+                self.add("V2", "audit_fuel_exhausted", line,
+                         "nested container walk exhausted fuel")
+                return
+            if self.exprs[eid][0] != "app":
+                continue
+            spine = self.peel_app_spine(eid)
+            if spine is None:
+                self.add("V2", "audit_fuel_exhausted", line,
+                         "app spine peel exhausted fuel")
+                return
+            head, args = spine
+            hkind, hpay, _ = self.exprs[head]
+            if hkind != "const" or hpay["name"] in block:
+                continue
+            container = hpay["name"]
+            if container not in self.inductives:
+                continue
+            mentions = False
+            for arg in args:
+                for sub in self.walk_exprs(arg):
+                    if sub is None:
+                        mentions = True
+                        break
+                    skind, spay, _ = self.exprs[sub]
+                    if skind == "const" and spay["name"] in block:
+                        mentions = True
+                        break
+                if mentions:
+                    break
+            if not mentions:
+                continue
+            c_comps = self.comps(container)
+            for cn in self.inductives[container][0]["ctors"]:
+                if not _ctor_has_strict_prefix(c_comps, self.comps(cn)):
+                    self.add("V2", "v2_nested_container_non_prefixed_ctor",
+                             line,
+                             f"nested container {_fmt_name(c_comps)} (used "
+                             f"by {_fmt_name(ctor_comps)}) has non-prefixed "
+                             f"constructor {_fmt_name(self.comps(cn))}")
+
+    def check_arg_levels(self, root: int, block: set[int], params: list[int],
+                         ctor_comps: NameComps, line: int, tag: str) -> None:
+        for eid in self.walk_exprs(root):
+            if eid is None:
+                self.add("V4", "audit_fuel_exhausted", line,
+                         f"level walk exhausted fuel on "
+                         f"{_fmt_name(ctor_comps)}")
+                return
+            kind, pay, _ = self.exprs[eid]
+            if (
+                kind == "const"
+                and pay["name"] in block
+                and not self.levels_are_canonical(pay["us"], params)
+            ):
+                self.add("V4", tag, line,
+                         f"ctor {_fmt_name(ctor_comps)} mentions "
+                         f"{_fmt_name(self.comps(pay['name']))} with "
+                         f"non-canonical levels {pay['us']}")
+
+    def expr_has_imax_zero(self, root: int) -> bool:
+        """Fails closed (returns True) on fuel exhaustion."""
+        for eid in self.walk_exprs(root):
+            if eid is None:
                 return True
-            stack.append(a)
-            stack.append(b)
-        elif kind == "max":
-            a, b = payload
-            stack.append(a)
-            stack.append(b)
-        elif kind == "succ":
-            stack.append(payload)
-    return False
-
-
-def _validate_inner_expr(
-    kind: str, payload: Any, lineno: int, out: list[NdjsonViolation]
-) -> bool:
-    """Validate closed inner schema for an `ie` expression payload."""
-    if kind in ("bvar", "sort"):
-        if not _is_nonneg_int(payload):
-            out.append(NdjsonViolation(
-                "V3", "v3_malformed_expr_record", lineno,
-                f"expr {kind} must be non-negative int",
-            ))
-            return False
-        return True
-    if kind == "natVal":
-        return True  # Validated globally by `_scan_all_natvals`.
-    if kind == "strVal":
-        if not isinstance(payload, str):
-            out.append(NdjsonViolation(
-                "V3", "v3_malformed_expr_record", lineno,
-                "expr strVal must be string",
-            ))
-            return False
-        return True
-    if not isinstance(payload, dict):
-        out.append(NdjsonViolation(
-            "V3", "v3_malformed_expr_record", lineno,
-            f"expr {kind} payload must be JSON object",
-        ))
-        return False
-    keys = set(payload.keys())
-    if kind == "const":
-        ok = (
-            keys == {"name", "us"}
-            and _is_nonneg_int(payload["name"])
-            and isinstance(payload["us"], list)
-            and all(_is_nonneg_int(u) for u in payload["us"])
-        )
-    elif kind == "app":
-        ok = (
-            keys == {"fn", "arg"}
-            and _is_nonneg_int(payload["fn"])
-            and _is_nonneg_int(payload["arg"])
-        )
-    elif kind in ("lam", "forallE"):
-        ok = (
-            keys == {"name", "type", "body", "binderInfo"}
-            and _is_nonneg_int(payload["name"])
-            and _is_nonneg_int(payload["type"])
-            and _is_nonneg_int(payload["body"])
-            and payload["binderInfo"] in BINDER_INFOS
-        )
-    elif kind == "letE":
-        ok = (
-            {"name", "type", "value", "body"} <= keys
-            <= {"name", "type", "value", "body", "nondep"}
-            and _is_nonneg_int(payload["name"])
-            and _is_nonneg_int(payload["type"])
-            and _is_nonneg_int(payload["value"])
-            and _is_nonneg_int(payload["body"])
-            and ("nondep" not in payload or type(payload["nondep"]) is bool)
-        )
-    elif kind == "proj":
-        ok = (
-            keys == {"typeName", "idx", "struct"}
-            and _is_nonneg_int(payload["typeName"])
-            and _is_nonneg_int(payload["idx"])
-            and _is_nonneg_int(payload["struct"])
-        )
-    elif kind == "mdata":
-        ok = (
-            {"expr"} <= keys <= {"data", "expr"}
-            and _is_nonneg_int(payload["expr"])
-        )
-    else:
-        ok = False
-    if not ok:
-        out.append(NdjsonViolation(
-            "V3", "v3_malformed_expr_record", lineno,
-            f"invalid {kind} expression object schema: keys={sorted(keys)}",
-        ))
-    return ok
-
-
-def _validate_inner_decl(
-    kind: str, payload: Any, lineno: int, out: list[NdjsonViolation]
-) -> bool:
-    """Validate closed inner schema for a declaration record."""
-    if not isinstance(payload, dict):
-        out.append(NdjsonViolation(
-            "V3", "v3_malformed_decl_record", lineno,
-            f"declaration {kind} payload must be JSON object",
-        ))
-        return False
-    req, opt = DECL_INNER_SCHEMAS[kind]
-    keys = set(payload.keys())
-    missing = req - keys
-    extra = keys - (req | opt)
-    if missing or extra:
-        out.append(NdjsonViolation(
-            "V3", "v3_malformed_decl_schema", lineno,
-            f"declaration {kind} schema mismatch: missing={sorted(missing)} "
-            f"extra={sorted(extra)}",
-        ))
-        return False
-    if not _is_nonneg_int(payload["name"]):
-        out.append(NdjsonViolation(
-            "V3", "v3_malformed_decl_record", lineno,
-            f"declaration {kind}.name must be non-negative int",
-        ))
-        return False
-    lps = payload["levelParams"]
-    if not isinstance(lps, list) or not all(_is_nonneg_int(p) for p in lps):
-        out.append(NdjsonViolation(
-            "V3", "v3_malformed_decl_record", lineno,
-            f"declaration {kind}.levelParams must be list of non-negative ints",
-        ))
-        return False
-    if not _is_nonneg_int(payload["type"]):
-        out.append(NdjsonViolation(
-            "V3", "v3_malformed_decl_record", lineno,
-            f"declaration {kind}.type must be non-negative int",
-        ))
-        return False
-    if kind in ("def", "thm", "opaque") and not _is_nonneg_int(payload["value"]):
-        out.append(NdjsonViolation(
-            "V3", "v3_malformed_decl_record", lineno,
-            f"declaration {kind}.value must be non-negative int",
-        ))
-        return False
-    if kind == "inductive":
-        if not (
-            _is_nonneg_int(payload["numParams"])
-            and _is_nonneg_int(payload["numIndices"])
-            and isinstance(payload["all"], list)
-            and all(_is_nonneg_int(x) for x in payload["all"])
-            and isinstance(payload["ctors"], list)
-            and all(_is_nonneg_int(x) for x in payload["ctors"])
-            and all(
-                type(payload[b]) is bool
-                for b in ("isRec", "isUnsafe", "isReflexive", "isNested")
+            kind, pay, _ = self.exprs[eid]
+            lids = [pay] if kind == "sort" else (
+                pay["us"] if kind == "const" else []
             )
-        ):
-            out.append(NdjsonViolation(
-                "V3", "v3_malformed_decl_record", lineno,
-                "invalid inductive field types",
-            ))
-            return False
-    if kind == "ctor":
-        if not (
-            _is_nonneg_int(payload["induct"])
-            and _is_nonneg_int(payload["cidx"])
-            and _is_nonneg_int(payload["numParams"])
-            and _is_nonneg_int(payload["numFields"])
-            and type(payload["isUnsafe"]) is bool
-        ):
-            out.append(NdjsonViolation(
-                "V3", "v3_malformed_decl_record", lineno,
-                "invalid ctor field types",
-            ))
-            return False
-    if kind == "rec":
-        rules = payload["rules"]
-        if not (
-            isinstance(payload["all"], list)
-            and all(_is_nonneg_int(x) for x in payload["all"])
-            and all(
-                _is_nonneg_int(payload[k])
-                for k in ("numParams", "numIndices", "numMotives", "numMinors")
+            for lid in lids:
+                res = self.level_has_imax_zero(lid)
+                if res is None or res:
+                    return True
+        return False
+
+    def check_v4(self) -> None:
+        for ind_nid, (ind, line) in self.inductives.items():
+            ind_comps = self.comps(ind_nid)
+            peeled = self.peel_foralls(
+                ind["type"], ind["numParams"] + ind["numIndices"]
             )
-            and type(payload["k"]) is bool
-            and type(payload["isUnsafe"]) is bool
-            and isinstance(rules, list)
-            and all(
-                isinstance(r, dict)
-                and set(r.keys()) == {"ctor", "nfields", "rhs"}
-                and _is_nonneg_int(r["ctor"])
-                and _is_nonneg_int(r["nfields"])
-                and _is_nonneg_int(r["rhs"])
-                for r in rules
+            if peeled is None:
+                self.add("V4", "audit_fuel_exhausted", line,
+                         f"telescope peel exhausted fuel on "
+                         f"{_fmt_name(ind_comps)}")
+                continue
+            if peeled == "short":
+                self.add("V4", "v4_induct_telescope_short", line,
+                         f"inductive {_fmt_name(ind_comps)} type has fewer "
+                         f"binders than numParams+numIndices")
+                continue
+            sort_kind, sort_pay, _ = self.exprs[peeled[1]]
+            if sort_kind != "sort":
+                self.add("V4", "v4_induct_not_sort", line,
+                         f"inductive {_fmt_name(ind_comps)} does not end in "
+                         f"a Sort")
+                continue
+            has_im0 = self.level_has_imax_zero(sort_pay)
+            if has_im0 is None:
+                self.add("V4", "audit_fuel_exhausted", line,
+                         "level scan exhausted fuel on inductive sort")
+            elif has_im0:
+                self.add("V4", "v4_unnormalized_imax_zero", line,
+                         f"inductive {_fmt_name(ind_comps)} sort contains "
+                         f"imax 0 _")
+        for ctor_nid, (c, line) in self.ctors.items():
+            ctor_comps = self.comps(ctor_nid)
+            ind_nid = c["induct"]
+            ind_pair = self.inductives.get(ind_nid)
+            block = set(ind_pair[0]["all"]) if ind_pair else {ind_nid}
+            params: list[int] = c["levelParams"]
+            if ind_pair and ind_pair[0]["levelParams"] != params:
+                self.add("V4", "v4_ctor_level_params_mismatch", line,
+                         f"ctor {_fmt_name(ctor_comps)} universe parameters "
+                         f"differ from its inductive")
+            peeled = self.peel_foralls(
+                c["type"], c["numParams"] + c["numFields"]
             )
-        ):
-            out.append(NdjsonViolation(
-                "V3", "v3_malformed_decl_record", lineno,
-                "invalid rec field types",
-            ))
-            return False
-    return True
+            if peeled is None or peeled == "short":
+                self.add("V4", "v4_ctor_telescope_short", line,
+                         f"ctor {_fmt_name(ctor_comps)} type telescope is "
+                         f"shorter than numParams+numFields")
+                continue
+            arg_tys, ret_eid = peeled
+            for arg_eid in arg_tys:
+                self.check_arg_levels(
+                    arg_eid, block, params, ctor_comps, line,
+                    "v4_non_canonical_ctor_arg_level",
+                )
+            spine = self.peel_app_spine(ret_eid)
+            if spine is None:
+                self.add("V4", "audit_fuel_exhausted", line,
+                         f"app spine peel failed on ctor "
+                         f"{_fmt_name(ctor_comps)} return type")
+            else:
+                head_eid, ret_args = spine
+                for ra in ret_args:
+                    self.check_arg_levels(
+                        ra, block, params, ctor_comps, line,
+                        "v4_non_canonical_ctor_return_arg_level",
+                    )
+                hkind, hpay, _ = self.exprs[head_eid]
+                if hkind != "const":
+                    self.add("V4", "v4_ctor_return_not_const", line,
+                             f"ctor {_fmt_name(ctor_comps)} return head is "
+                             f"not a const")
+                else:
+                    if hpay["name"] != ind_nid:
+                        self.add("V4", "v4_ctor_return_head_mismatch", line,
+                                 f"ctor {_fmt_name(ctor_comps)} does not "
+                                 f"return its inductive")
+                    if not self.levels_are_canonical(hpay["us"], params):
+                        self.add("V4", "v4_non_canonical_ctor_return_level",
+                                 line,
+                                 f"ctor {_fmt_name(ctor_comps)} return "
+                                 f"levels {hpay['us']} do not syntactically "
+                                 f"match params {params}")
+            if self.expr_has_imax_zero(ret_eid):
+                self.add("V4", "v4_unnormalized_imax_zero", line,
+                         f"ctor {_fmt_name(ctor_comps)} return type "
+                         f"contains imax 0 _")
+
+    def check_v2_projections(self) -> None:
+        for eid, (kind, pay, line) in self.exprs.items():
+            if kind != "proj":
+                continue
+            ty_nid = pay["typeName"]
+            idx = pay["idx"]
+            ty_comps = self.comps(ty_nid)
+            if _uses_reserved_nested(ty_comps):
+                self.add("V2", "v2_reserved_nested_name", line,
+                         f"proj targets reserved type {_fmt_name(ty_comps)}")
+            ind_pair = self.inductives.get(ty_nid)
+            if ind_pair is None:
+                self.add("V2", "v2_proj_target_invalid", line,
+                         f"proj target {_fmt_name(ty_comps)} is not a "
+                         f"declared inductive")
+            else:
+                ind = ind_pair[0]
+                if (
+                    len(ind["ctors"]) != 1
+                    or ind["isRec"]
+                    or ind["numIndices"] != 0
+                ):
+                    self.add("V2", "v2_proj_target_invalid", line,
+                             f"proj target {_fmt_name(ty_comps)} must be a "
+                             f"single-ctor non-rec non-indexed inductive")
+                else:
+                    sole = self.ctors.get(ind["ctors"][0])
+                    if sole is None or idx >= sole[0]["numFields"]:
+                        self.add("V2", "v2_proj_index_oob", line,
+                                 f"proj index {idx} out of bounds for "
+                                 f"{_fmt_name(ty_comps)}")
+            head = self.head_ctor(pay["struct"])
+            if head is None:
+                self.add("V2", "audit_fuel_exhausted", line,
+                         f"proj scrutinee normalization exhausted fuel at "
+                         f"ie={eid}")
+                continue
+            if head[0] != "ctor":
+                continue
+            c_nid = head[1]
+            c_obj = self.ctors[c_nid][0]
+            c_comps = self.comps(c_nid)
+            if _uses_reserved_nested(c_comps):
+                self.add("V2", "v2_reserved_nested_name", line,
+                         f"proj scrutinee uses reserved "
+                         f"{_fmt_name(c_comps)}")
+            if c_obj["induct"] != ty_nid:
+                self.add("V2", "v2_proj_ctor_induct_mismatch", line,
+                         f"proj({_fmt_name(ty_comps)}, {idx}) applied to "
+                         f"ctor {_fmt_name(c_comps)} of a different "
+                         f"inductive")
+            expected_arity = c_obj["numParams"] + c_obj["numFields"]
+            if head[2] != expected_arity:
+                self.add("V2", "v2_proj_ctor_arity_mismatch", line,
+                         f"proj({_fmt_name(ty_comps)}, {idx}) applied to "
+                         f"{_fmt_name(c_comps)} with {head[2]} args "
+                         f"(expected {expected_arity})")
 
 
 def validate_export_ndjson_strict(
@@ -574,766 +1561,508 @@ def validate_export_ndjson_strict(
     """Strict fail-closed validator for Lean NDJSON export streams.
 
     Enforces V5 (raw-byte UTF-8, lexical UTF-16 surrogate scanner, canonical
-    ASCII `natVal`), V3 (no duplicate keys at any depth, no non-finite JSON
-    constants, closed single-kind top-level and inner record schemas), V2
-    (inductive/constructor prefix, `_nested` ban, table consistency, `proj`
-    integrity), V4 (canonical syntactic constructor return-type and recursive
-    argument universe levels, no unnormalized `imax 0 _`), and V1 (`Bool.true`
-    export sanity).
+    ASCII `natVal`), V3 (no duplicate keys at any depth, no non-finite or
+    non-canonical JSON numbers, a `meta` header on line 1 only, closed
+    single-kind top-level and inner record schemas, define-before-use for
+    every id, no aliased names, no duplicate declarations), V2
+    (inductive/constructor prefix, `_nested` ban, table consistency, nested
+    container prefixing, recursor rules, `proj` integrity), V4 (canonical
+    syntactic constructor return-type and recursive argument universe levels,
+    no unnormalized `imax 0 _`), and V1 (`Bool.true` export sanity).
     """
     data = raw.read_bytes() if isinstance(raw, Path) else raw
-    violations: list[NdjsonViolation] = []
     if not data:
-        violations.append(NdjsonViolation(
-            "V3", "v3_empty_export", 1, "empty NDJSON export stream",
-        ))
-        return NdjsonValidationResult(ok=False, violations=violations, stats={})
-
+        return NdjsonValidationResult(
+            ok=False,
+            violations=[NdjsonViolation(
+                "V3", "v3_empty_export", 1, "empty NDJSON export stream",
+            )],
+            stats={},
+        )
     # Split raw lines preserving 1-based line numbers; allow one trailing LF.
     raw_lines = data.split(b"\n")
     if raw_lines and raw_lines[-1] == b"":
         raw_lines = raw_lines[:-1]
+    checker = _ExportChecker()
     if not raw_lines:
-        violations.append(NdjsonViolation(
-            "V3", "v3_empty_export", 1, "NDJSON export has no records",
-        ))
-        return NdjsonValidationResult(ok=False, violations=violations, stats={})
-
-    names: dict[int, tuple[str, int, Any]] = {}
-    levels: dict[int, tuple[str, Any]] = {}
-    exprs: dict[int, tuple[str, Any, int]] = {}
-    inductives: dict[int, tuple[dict[str, Any], int]] = {}
-    ctors: dict[int, tuple[dict[str, Any], int]] = {}
-    decls_count = 0
-
+        checker.add("V3", "v3_blank_line", 1, "NDJSON export has no records")
+        raw_lines = []
     for lineno, raw_line in enumerate(raw_lines, 1):
-        if raw_line.endswith(b"\r"):
-            raw_line = raw_line[:-1]
-        if b"\x00" in raw_line:
-            nul_pos = raw_line.index(b"\x00")
-            violations.append(NdjsonViolation(
-                "V5", "v5_embedded_nul_byte", lineno,
-                f"embedded NUL byte at offset {nul_pos}",
-            ))
-            continue
-        # V5: strict raw-byte UTF-8 check BEFORE decoding.
-        try:
-            line_str = raw_line.decode("utf-8", errors="strict")
-        except UnicodeDecodeError as exc:
-            violations.append(NdjsonViolation(
-                "V5", "v5_invalid_utf8", lineno,
-                f"invalid UTF-8 at byte {exc.start}: {exc.reason}",
-            ))
-            continue
-
-        if not line_str.strip():
-            violations.append(NdjsonViolation(
-                "V3", "v3_blank_line", lineno,
-                "blank or whitespace-only NDJSON line",
-            ))
-            continue
-
-        # V5: lexical JSON string-escape / surrogate scan BEFORE json.loads.
-        esc_vs = scan_json_string_escapes(line_str, lineno)
-        if esc_vs:
-            violations.extend(esc_vs)
-            continue
-
-        # V3: strict JSON parse rejecting duplicate keys and NaN/Infinity.
-        try:
-            obj = json.loads(
-                line_str,
-                object_pairs_hook=_reject_duplicate_keys,
-                parse_constant=_reject_non_finite,
-            )
-        except _DuplicateKeyError as exc:
-            violations.append(NdjsonViolation(
-                "V3", "v3_duplicate_json_key", lineno, str(exc),
-            ))
-            continue
-        except _NonFiniteConstantError as exc:
-            violations.append(NdjsonViolation(
-                "V3", "v3_non_finite_json_constant", lineno, str(exc),
-            ))
-            continue
-        except ValueError as exc:
-            violations.append(NdjsonViolation(
-                "V3", "v3_malformed_json", lineno, str(exc),
-            ))
-            continue
-
-        if not isinstance(obj, dict):
-            violations.append(NdjsonViolation(
-                "V3", "v3_non_object_record", lineno,
-                f"expected JSON object, got {type(obj).__name__}",
-            ))
-            continue
-
-        # V5: check every `natVal` at any nesting depth.
-        _scan_all_natvals(obj, lineno, violations)
-
-        top_keys = set(obj.keys())
-        if not top_keys:
-            violations.append(NdjsonViolation(
-                "V3", "v3_empty_object_record", lineno,
-                "empty JSON object record",
-            ))
-            continue
-
-        # Closed top-level record dispatch (strictly single record kind).
-        if top_keys == {"meta"}:
-            if not isinstance(obj["meta"], dict):
-                violations.append(NdjsonViolation(
-                    "V3", "v3_malformed_meta_record", lineno,
-                    "meta payload must be JSON object",
-                ))
-            continue
-
-        if "in" in top_keys:
-            rest = top_keys - {"in"}
-            if len(rest) != 1 or not (rest <= NAME_PAYLOAD_KEYS):
-                violations.append(NdjsonViolation(
-                    "V3", "v3_multiple_or_unknown_name_keys", lineno,
-                    f"invalid name record keys: {sorted(top_keys)}",
-                ))
-                continue
-            nid = obj["in"]
-            if not _is_nonneg_int(nid) or nid == 0 or nid in names:
-                violations.append(NdjsonViolation(
-                    "V3", "v3_invalid_name_id", lineno,
-                    f"invalid or duplicate name id: {nid!r}",
-                ))
-                continue
-            nkind = next(iter(rest))
-            npay = obj[nkind]
-            if nkind == "str":
-                if (
-                    not isinstance(npay, dict)
-                    or set(npay.keys()) != {"pre", "str"}
-                    or not _is_nonneg_int(npay["pre"])
-                    or not isinstance(npay["str"], str)
-                ):
-                    violations.append(NdjsonViolation(
-                        "V3", "v3_malformed_name_record", lineno,
-                        "invalid str name payload",
-                    ))
-                    continue
-                names[nid] = ("str", npay["pre"], npay["str"])
-            else:
-                if (
-                    not isinstance(npay, dict)
-                    or set(npay.keys()) != {"pre", "num"}
-                    or not _is_nonneg_int(npay["pre"])
-                    or not (
-                        _is_nonneg_int(npay["num"])
-                        or (
-                            isinstance(npay["num"], str)
-                            and bool(CANONICAL_NAT_RE.fullmatch(npay["num"]))
-                        )
-                    )
-                ):
-                    violations.append(NdjsonViolation(
-                        "V3", "v3_malformed_name_record", lineno,
-                        "invalid num name payload",
-                    ))
-                    continue
-                num_val = (
-                    int(npay["num"])
-                    if isinstance(npay["num"], str)
-                    else npay["num"]
-                )
-                names[nid] = ("num", npay["pre"], num_val)
-            continue
-
-        if "il" in top_keys:
-            rest = top_keys - {"il"}
-            if len(rest) != 1 or not (rest <= LEVEL_PAYLOAD_KEYS):
-                violations.append(NdjsonViolation(
-                    "V3", "v3_multiple_or_unknown_level_keys", lineno,
-                    f"invalid level record keys: {sorted(top_keys)}",
-                ))
-                continue
-            lid = obj["il"]
-            if not _is_nonneg_int(lid) or lid == 0 or lid in levels:
-                violations.append(NdjsonViolation(
-                    "V3", "v3_invalid_level_id", lineno,
-                    f"invalid or duplicate level id: {lid!r}",
-                ))
-                continue
-            lkind = next(iter(rest))
-            lpay = obj[lkind]
-            if lkind in ("succ", "param"):
-                if not _is_nonneg_int(lpay):
-                    violations.append(NdjsonViolation(
-                        "V3", "v3_malformed_level_record", lineno,
-                        f"level {lkind} must be non-negative int",
-                    ))
-                    continue
-                levels[lid] = (lkind, lpay)
-            else:
-                if (
-                    not isinstance(lpay, list)
-                    or len(lpay) != 2
-                    or not all(_is_nonneg_int(x) for x in lpay)
-                ):
-                    violations.append(NdjsonViolation(
-                        "V3", "v3_malformed_level_record", lineno,
-                        f"level {lkind} must be 2-element list of ints",
-                    ))
-                    continue
-                levels[lid] = (lkind, (lpay[0], lpay[1]))
-            continue
-
-        if "ie" in top_keys:
-            rest = top_keys - {"ie"}
-            if len(rest) != 1 or not (rest <= EXPR_PAYLOAD_KEYS):
-                violations.append(NdjsonViolation(
-                    "V3", "v3_multiple_or_unknown_expr_keys", lineno,
-                    f"invalid expr record keys: {sorted(top_keys)}",
-                ))
-                continue
-            eid = obj["ie"]
-            if not _is_nonneg_int(eid) or eid in exprs:
-                violations.append(NdjsonViolation(
-                    "V3", "v3_invalid_expr_id", lineno,
-                    f"invalid or duplicate expr id: {eid!r}",
-                ))
-                continue
-            ekind = next(iter(rest))
-            epay = obj[ekind]
-            if _validate_inner_expr(ekind, epay, lineno, violations):
-                exprs[eid] = (ekind, epay, lineno)
-            continue
-
-        decl_hits = top_keys & DECL_RECORD_KEYS
-        if len(decl_hits) > 1:
-            violations.append(NdjsonViolation(
-                "V3", "v3_multiple_record_kinds", lineno,
-                f"multiple declaration kinds in one record: "
-                f"{sorted(decl_hits)}",
-            ))
-            continue
-        if len(decl_hits) == 1 and len(top_keys) == 1:
-            dkind = next(iter(decl_hits))
-            dpay = obj[dkind]
-            decls_count += 1
-            if not _validate_inner_decl(dkind, dpay, lineno, violations):
-                continue
-            # V1 defense-in-depth on export declarations naming Bool/Bool.true.
-            dcomps = _format_name(dpay["name"], names)
-            if dcomps == ["Bool", "true"]:
-                if dpay["levelParams"] or dkind != "ctor":
-                    violations.append(NdjsonViolation(
-                        "V1", "v1_export_bool_true_invariant", lineno,
-                        f"export declares invalid Bool.true (kind={dkind}, "
-                        f"levelParams={dpay['levelParams']})",
-                    ))
-            elif dcomps == ["Bool"] and dpay["levelParams"]:
-                violations.append(NdjsonViolation(
-                    "V1", "v1_export_bool_true_invariant", lineno,
-                    f"export declares universe-polymorphic Bool: "
-                    f"levelParams={dpay['levelParams']}",
-                ))
-            if dkind == "inductive":
-                inductives[dpay["name"]] = (dpay, lineno)
-            elif dkind == "ctor":
-                ctors[dpay["name"]] = (dpay, lineno)
-            continue
-
-        if len(decl_hits) == 1 and len(top_keys) > 1:
-            extra = sorted(top_keys - decl_hits)
-            violations.append(NdjsonViolation(
-                "V3", "v3_unknown_top_level_key", lineno,
-                f"extra top-level key(s) alongside {sorted(decl_hits)}: "
-                f"{extra}",
-            ))
-            continue
-
-        violations.append(NdjsonViolation(
-            "V3", "v3_unknown_top_level_key", lineno,
-            f"unrecognized top-level record keys: {sorted(top_keys)}",
-        ))
-
-    # --- V2 & V4 Semantic Table Checks over Reconstructed Export ---
-    ctor_owners: dict[int, int] = {}
-    for ind_nid, (ind_obj, ind_line) in inductives.items():
-        ind_comps = _format_name(ind_nid, names) or []
-        if "_nested" in ind_comps:
-            violations.append(NdjsonViolation(
-                "V2", "v2_reserved_nested_name", ind_line,
-                f"inductive uses reserved _nested namespace: {ind_comps}",
-            ))
-        seen_local: set[int] = set()
-        for cidx, ctor_nid in enumerate(ind_obj["ctors"]):
-            ctor_comps = _format_name(ctor_nid, names) or []
-            if ctor_nid in seen_local:
-                violations.append(NdjsonViolation(
-                    "V2", "v2_duplicate_ctor", ind_line,
-                    f"duplicate ctor {ctor_comps} on inductive {ind_comps}",
-                ))
-            seen_local.add(ctor_nid)
-            if "_nested" in ctor_comps:
-                violations.append(NdjsonViolation(
-                    "V2", "v2_reserved_nested_name", ind_line,
-                    f"ctor uses reserved _nested namespace: {ctor_comps}",
-                ))
-            if not _ctor_has_parent_prefix(ind_comps, ctor_comps):
-                violations.append(NdjsonViolation(
-                    "V2", "v2_non_prefixed_ctor", ind_line,
-                    f"constructor {ctor_comps} lacks inductive prefix "
-                    f"{ind_comps}",
-                ))
-            prev = ctor_owners.get(ctor_nid)
-            if prev is not None and prev != ind_nid:
-                violations.append(NdjsonViolation(
-                    "V2", "v2_ctor_shadow_collision", ind_line,
-                    f"constructor {ctor_comps} claimed by multiple inductives",
-                ))
-            ctor_owners[ctor_nid] = ind_nid
-            ctor_pair = ctors.get(ctor_nid)
-            if ctor_pair is None:
-                violations.append(NdjsonViolation(
-                    "V2", "v2_missing_ctor_or_induct", ind_line,
-                    f"inductive {ind_comps} lists missing ctor {ctor_comps}",
-                ))
-            else:
-                ctor_obj, _ = ctor_pair
-                if (
-                    ctor_obj["induct"] != ind_nid
-                    or ctor_obj["cidx"] != cidx
-                    or ctor_obj["numParams"] != ind_obj["numParams"]
-                    or ctor_obj["levelParams"] != ind_obj["levelParams"]
-                ):
-                    violations.append(NdjsonViolation(
-                        "V2", "v2_ctor_induct_table_mismatch", ind_line,
-                        f"ctor {ctor_comps} disagrees with inductive "
-                        f"{ind_comps}",
-                    ))
-
-        # V4: check inductive sort for unnormalized `imax 0 _`.
-        sort_eid = _peel_forall_n(
-            ind_obj["type"],
-            ind_obj["numParams"] + ind_obj["numIndices"],
-            exprs,
-        )
-        if sort_eid is not None and sort_eid in exprs:
-            ek, ep, _ = exprs[sort_eid]
-            if ek == "sort":
-                has_im0 = _level_has_imax_zero(ep, levels)
-                if has_im0 is None:
-                    violations.append(NdjsonViolation(
-                        "V4", "audit_fuel_exhausted", ind_line,
-                        "level scan exhausted fuel on inductive sort",
-                    ))
-                elif has_im0:
-                    violations.append(NdjsonViolation(
-                        "V4", "v4_unnormalized_imax_zero", ind_line,
-                        f"inductive {ind_comps} sort contains imax 0 _",
-                    ))
-
-    for ctor_nid, (ctor_obj, ctor_line) in ctors.items():
-        ctor_comps = _format_name(ctor_nid, names) or []
-        ind_nid = ctor_obj["induct"]
-        ind_comps = _format_name(ind_nid, names) or []
-        if "_nested" in ctor_comps or "_nested" in ind_comps:
-            violations.append(NdjsonViolation(
-                "V2", "v2_reserved_nested_name", ctor_line,
-                f"ctor {ctor_comps} / induct {ind_comps} uses _nested",
-            ))
-        if not _ctor_has_parent_prefix(ind_comps, ctor_comps):
-            violations.append(NdjsonViolation(
-                "V2", "v2_non_prefixed_ctor", ctor_line,
-                f"constructor {ctor_comps} lacks inductive prefix {ind_comps}",
-            ))
-        prev = ctor_owners.get(ctor_nid)
-        if prev is not None and prev != ind_nid:
-            violations.append(NdjsonViolation(
-                "V2", "v2_ctor_shadow_collision", ctor_line,
-                f"constructor {ctor_comps} shadows another inductive",
-            ))
-        ctor_owners[ctor_nid] = ind_nid
-        ind_pair = inductives.get(ind_nid)
-        if ind_pair is None:
-            violations.append(NdjsonViolation(
-                "V2", "v2_missing_ctor_or_induct", ctor_line,
-                f"ctor {ctor_comps} references missing inductive {ind_comps}",
-            ))
-            all_inds = {ind_nid}
-        else:
-            all_inds = set(ind_pair[0]["all"])
-
-        # V4: canonical syntactic ctor return levels & recursive arg checks.
-        expected_params: list[int] = ctor_obj["levelParams"]
-        peeled = _peel_forall_collect(
-            ctor_obj["type"],
-            ctor_obj["numParams"] + ctor_obj["numFields"],
-            exprs,
-        )
-        if peeled is None:
-            violations.append(NdjsonViolation(
-                "V4", "v4_ctor_telescope_short", ctor_line,
-                f"ctor {ctor_comps} type telescope shorter than "
-                f"numParams+numFields",
-            ))
-        else:
-            arg_tys, ret_eid = peeled
-            # Check recursive occurrences in argument types.
-            for arg_eid in arg_tys:
-                _check_arg_induct_levels(
-                    arg_eid, all_inds, expected_params, exprs, levels,
-                    ctor_comps, ctor_line, violations,
-                )
-            head_info = _peel_app_spine(ret_eid, exprs)
-            if head_info is None:
-                violations.append(NdjsonViolation(
-                    "V4", "audit_fuel_exhausted", ctor_line,
-                    f"app spine peel failed on ctor {ctor_comps} return type",
-                ))
-            else:
-                head_eid, _ = head_info
-                if head_eid not in exprs or exprs[head_eid][0] != "const":
-                    violations.append(NdjsonViolation(
-                        "V4", "v4_ctor_return_not_const", ctor_line,
-                        f"ctor {ctor_comps} return head is not a const",
-                    ))
-                else:
-                    cpay = exprs[head_eid][1]
-                    if cpay["name"] != ind_nid:
-                        violations.append(NdjsonViolation(
-                            "V4", "v4_ctor_return_head_mismatch", ctor_line,
-                            f"ctor {ctor_comps} return head != {ind_comps}",
-                        ))
-                    if not _levels_match_canonical_params(
-                        cpay["us"], expected_params, levels
-                    ):
-                        violations.append(NdjsonViolation(
-                            "V4", "v4_non_canonical_ctor_return_level",
-                            ctor_line,
-                            f"ctor {ctor_comps} return levels {cpay['us']} "
-                            f"do not syntactically match params "
-                            f"{expected_params}",
-                        ))
-            if _expr_has_imax_zero(ret_eid, exprs, levels):
-                violations.append(NdjsonViolation(
-                    "V4", "v4_unnormalized_imax_zero", ctor_line,
-                    f"ctor {ctor_comps} return type contains imax 0 _",
-                ))
-
-    # V2: inspect every `proj` expression in the export.
-    for eid, (ekind, epay, eline) in exprs.items():
-        if ekind != "proj":
-            continue
-        ty_nid = epay["typeName"]
-        idx = epay["idx"]
-        struct_eid = epay["struct"]
-        ty_comps = _format_name(ty_nid, names) or []
-        if "_nested" in ty_comps:
-            violations.append(NdjsonViolation(
-                "V2", "v2_reserved_nested_name", eline,
-                f"proj targets reserved _nested type {ty_comps}",
-            ))
-        ind_pair = inductives.get(ty_nid)
-        if ind_pair is None:
-            violations.append(NdjsonViolation(
-                "V2", "v2_proj_target_invalid", eline,
-                f"proj target {ty_comps} is not a declared inductive",
-            ))
-        else:
-            ind_obj, _ = ind_pair
-            if (
-                len(ind_obj["ctors"]) != 1
-                or ind_obj["isRec"]
-                or ind_obj["numIndices"] != 0
-            ):
-                violations.append(NdjsonViolation(
-                    "V2", "v2_proj_target_invalid", eline,
-                    f"proj target {ty_comps} must be single-ctor non-rec "
-                    f"non-indexed inductive",
-                ))
-            else:
-                sole_nid = ind_obj["ctors"][0]
-                sole_pair = ctors.get(sole_nid)
-                if sole_pair is None or idx >= sole_pair[0]["numFields"]:
-                    violations.append(NdjsonViolation(
-                        "V2", "v2_proj_index_oob", eline,
-                        f"proj index {idx} out of bounds for {ty_comps}",
-                    ))
-        scrut = _peel_scrutinee(struct_eid, exprs)
-        spine = _peel_app_spine(scrut, exprs) if scrut is not None else None
-        if spine is None:
-            violations.append(NdjsonViolation(
-                "V2", "audit_fuel_exhausted", eline,
-                f"proj scrutinee peel exhausted fuel at ie={eid}",
-            ))
-            continue
-        head_eid, args = spine
-        if head_eid in exprs and exprs[head_eid][0] == "const":
-            c_nid = exprs[head_eid][1]["name"]
-            c_comps = _format_name(c_nid, names) or []
-            if "_nested" in c_comps:
-                violations.append(NdjsonViolation(
-                    "V2", "v2_reserved_nested_name", eline,
-                    f"proj scrutinee uses reserved _nested const {c_comps}",
-                ))
-            ctor_pair = ctors.get(c_nid)
-            if ctor_pair is not None:
-                c_obj, _ = ctor_pair
-                if c_obj["induct"] != ty_nid:
-                    violations.append(NdjsonViolation(
-                        "V2", "v2_proj_ctor_induct_mismatch", eline,
-                        f"proj({ty_comps}, {idx}) applied to ctor {c_comps} "
-                        f"of different inductive",
-                    ))
-                expected_arity = c_obj["numParams"] + c_obj["numFields"]
-                if len(args) != expected_arity:
-                    violations.append(NdjsonViolation(
-                        "V2", "v2_proj_ctor_arity_mismatch", eline,
-                        f"proj({ty_comps}, {idx}) applied to {c_comps} with "
-                        f"{len(args)} args (expected {expected_arity})",
-                    ))
-
+        checker.read_line(lineno, raw_line)
+    checker.check_semantics()
     stats = {
         "lines": len(raw_lines),
-        "names": len(names),
-        "levels": len(levels),
-        "exprs": len(exprs),
-        "declarations": decls_count,
-        "inductives": len(inductives),
-        "ctors": len(ctors),
+        "names": len(checker.names) - 1,
+        "levels": len(checker.levels),
+        "exprs": len(checker.exprs),
+        "declarations": len(checker.decl_kinds),
+        "inductives": len(checker.inductives),
+        "ctors": len(checker.ctors),
+        "recs": len(checker.recs),
+        "dialect": "+".join(sorted(checker.dialects)) or "none",
     }
     return NdjsonValidationResult(
-        ok=not violations, violations=violations, stats=stats
+        ok=not checker.violations,
+        violations=checker.violations,
+        stats=stats,
     )
 
 
-def _peel_mdata(
-    eid: int, exprs: dict[int, tuple[str, Any, int]], fuel: int = 512
-) -> int | None:
-    cur = eid
-    for _ in range(fuel):
-        entry = exprs.get(cur)
-        if entry is None:
-            return None
-        if entry[0] == "mdata":
-            cur = entry[1]["expr"]
-        else:
-            return cur
-    return None
+# ---------------------------------------------------------------------------
+# NDJSON fixtures: verbatim reference-exporter output and the upstream
+# reproducer transformations
+# ---------------------------------------------------------------------------
+
+# Verbatim `leanexport Foo -- Foo` output (export format 3.1.0) for the
+# `nanoda_lib#95` reproducer source:
+#   universe u
+#   inductive Foo (α : Sort u) : Sort (max 1 u) where
+#   | mk : α → Foo α
+REAL_EXPORT_FOO_NDJSON = r'''
+{"meta":{"exporter":{"name":"lean4export","version":"3.1.0"},"format":{"version":"3.1.0"},"lean":{"githash":"611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9","version":"4.36.0"}}}
+{"in":1,"str":{"pre":0,"str":"Foo"}}
+{"in":2,"str":{"pre":0,"str":"u"}}
+{"il":1,"param":2}
+{"in":3,"str":{"pre":0,"str":"α"}}
+{"ie":0,"sort":1}
+{"il":2,"succ":0}
+{"il":3,"max":[2,1]}
+{"ie":1,"sort":3}
+{"forallE":{"binderInfo":"default","body":1,"name":3,"type":0},"ie":2}
+{"in":4,"str":{"pre":1,"str":"mk"}}
+{"in":5,"str":{"pre":0,"str":"a"}}
+{"in":6,"str":{"pre":5,"str":"_@"}}
+{"in":7,"str":{"pre":6,"str":"_internal"}}
+{"in":8,"str":{"pre":7,"str":"_hyg"}}
+{"in":9,"num":{"i":0,"pre":8}}
+{"bvar":0,"ie":3}
+{"const":{"name":1,"us":[1]},"ie":4}
+{"bvar":1,"ie":5}
+{"app":{"arg":5,"fn":4},"ie":6}
+{"forallE":{"binderInfo":"default","body":6,"name":9,"type":3},"ie":7}
+{"forallE":{"binderInfo":"implicit","body":7,"name":3,"type":0},"ie":8}
+{"in":10,"str":{"pre":1,"str":"rec"}}
+{"in":11,"str":{"pre":0,"str":"u_1"}}
+{"il":4,"param":11}
+{"in":12,"str":{"pre":0,"str":"motive"}}
+{"in":13,"str":{"pre":0,"str":"t"}}
+{"app":{"arg":3,"fn":4},"ie":9}
+{"ie":10,"sort":4}
+{"forallE":{"binderInfo":"default","body":10,"name":13,"type":9},"ie":11}
+{"in":14,"str":{"pre":0,"str":"mk"}}
+{"const":{"name":4,"us":[1]},"ie":12}
+{"bvar":2,"ie":13}
+{"app":{"arg":13,"fn":12},"ie":14}
+{"app":{"arg":3,"fn":14},"ie":15}
+{"app":{"arg":15,"fn":5},"ie":16}
+{"forallE":{"binderInfo":"default","body":16,"name":9,"type":5},"ie":17}
+{"app":{"arg":13,"fn":4},"ie":18}
+{"app":{"arg":3,"fn":13},"ie":19}
+{"forallE":{"binderInfo":"default","body":19,"name":13,"type":18},"ie":20}
+{"forallE":{"binderInfo":"default","body":20,"name":14,"type":17},"ie":21}
+{"forallE":{"binderInfo":"implicit","body":21,"name":12,"type":11},"ie":22}
+{"forallE":{"binderInfo":"implicit","body":22,"name":3,"type":0},"ie":23}
+{"app":{"arg":3,"fn":5},"ie":24}
+{"ie":25,"lam":{"binderInfo":"default","body":24,"name":9,"type":13}}
+{"ie":26,"lam":{"binderInfo":"default","body":25,"name":14,"type":17}}
+{"ie":27,"lam":{"binderInfo":"default","body":26,"name":12,"type":11}}
+{"ie":28,"lam":{"binderInfo":"default","body":27,"name":3,"type":0}}
+{"inductive":{"ctors":[{"cidx":0,"induct":1,"isUnsafe":false,"levelParams":[2],"name":4,"numFields":1,"numParams":1,"type":8}],"recs":[{"all":[1],"isUnsafe":false,"k":false,"levelParams":[11,2],"name":10,"numIndices":0,"numMinors":1,"numMotives":1,"numParams":1,"rules":[{"ctor":4,"nfields":1,"rhs":28}],"type":23}],"types":[{"all":[1],"ctors":[4],"isRec":false,"isReflexive":false,"isUnsafe":false,"levelParams":[2],"name":1,"numIndices":0,"numNested":0,"numParams":1,"type":2}]}}
+'''
+
+# Verbatim `leanexport Two -- two_eq` output (export format 3.1.0) for the
+# `nanoda_lib#96` reproducer source:
+#   def two : Nat := 2
+#   theorem two_eq : two = 2 := rfl
+REAL_EXPORT_TWO_NDJSON = r'''
+{"meta":{"exporter":{"name":"lean4export","version":"3.1.0"},"format":{"version":"3.1.0"},"lean":{"githash":"611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9","version":"4.36.0"}}}
+{"in":1,"str":{"pre":0,"str":"Eq"}}
+{"in":2,"str":{"pre":0,"str":"u_1"}}
+{"il":1,"param":2}
+{"in":3,"str":{"pre":0,"str":"α"}}
+{"ie":0,"sort":1}
+{"in":4,"str":{"pre":0,"str":"a"}}
+{"in":5,"str":{"pre":4,"str":"_@"}}
+{"in":6,"str":{"pre":5,"str":"_internal"}}
+{"in":7,"str":{"pre":6,"str":"_hyg"}}
+{"in":8,"num":{"i":0,"pre":7}}
+{"bvar":0,"ie":1}
+{"bvar":1,"ie":2}
+{"ie":3,"sort":0}
+{"forallE":{"binderInfo":"default","body":3,"name":8,"type":2},"ie":4}
+{"forallE":{"binderInfo":"default","body":4,"name":8,"type":1},"ie":5}
+{"forallE":{"binderInfo":"implicit","body":5,"name":3,"type":0},"ie":6}
+{"in":9,"str":{"pre":1,"str":"refl"}}
+{"const":{"name":1,"us":[1]},"ie":7}
+{"app":{"arg":2,"fn":7},"ie":8}
+{"app":{"arg":1,"fn":8},"ie":9}
+{"app":{"arg":1,"fn":9},"ie":10}
+{"forallE":{"binderInfo":"default","body":10,"name":4,"type":1},"ie":11}
+{"forallE":{"binderInfo":"implicit","body":11,"name":3,"type":0},"ie":12}
+{"in":10,"str":{"pre":1,"str":"rec"}}
+{"in":11,"str":{"pre":0,"str":"u"}}
+{"il":2,"param":11}
+{"in":12,"str":{"pre":0,"str":"motive"}}
+{"in":13,"str":{"pre":0,"str":"t"}}
+{"bvar":2,"ie":13}
+{"app":{"arg":13,"fn":7},"ie":14}
+{"app":{"arg":2,"fn":14},"ie":15}
+{"app":{"arg":1,"fn":15},"ie":16}
+{"ie":17,"sort":2}
+{"forallE":{"binderInfo":"default","body":17,"name":13,"type":16},"ie":18}
+{"forallE":{"binderInfo":"default","body":18,"name":8,"type":2},"ie":19}
+{"in":14,"str":{"pre":0,"str":"refl"}}
+{"app":{"arg":2,"fn":1},"ie":20}
+{"const":{"name":9,"us":[1]},"ie":21}
+{"app":{"arg":13,"fn":21},"ie":22}
+{"app":{"arg":2,"fn":22},"ie":23}
+{"app":{"arg":23,"fn":20},"ie":24}
+{"bvar":3,"ie":25}
+{"bvar":4,"ie":26}
+{"app":{"arg":26,"fn":7},"ie":27}
+{"app":{"arg":25,"fn":27},"ie":28}
+{"app":{"arg":1,"fn":28},"ie":29}
+{"app":{"arg":2,"fn":25},"ie":30}
+{"app":{"arg":1,"fn":30},"ie":31}
+{"forallE":{"binderInfo":"default","body":31,"name":13,"type":29},"ie":32}
+{"forallE":{"binderInfo":"implicit","body":32,"name":8,"type":25},"ie":33}
+{"forallE":{"binderInfo":"default","body":33,"name":14,"type":24},"ie":34}
+{"forallE":{"binderInfo":"implicit","body":34,"name":12,"type":19},"ie":35}
+{"forallE":{"binderInfo":"implicit","body":35,"name":8,"type":1},"ie":36}
+{"forallE":{"binderInfo":"implicit","body":36,"name":3,"type":0},"ie":37}
+{"ie":38,"lam":{"binderInfo":"default","body":1,"name":14,"type":24}}
+{"ie":39,"lam":{"binderInfo":"default","body":38,"name":12,"type":19}}
+{"ie":40,"lam":{"binderInfo":"default","body":39,"name":8,"type":1}}
+{"ie":41,"lam":{"binderInfo":"implicit","body":40,"name":3,"type":0}}
+{"inductive":{"ctors":[{"cidx":0,"induct":1,"isUnsafe":false,"levelParams":[2],"name":9,"numFields":0,"numParams":2,"type":12}],"recs":[{"all":[1],"isUnsafe":false,"k":true,"levelParams":[11,2],"name":10,"numIndices":1,"numMinors":1,"numMotives":1,"numParams":2,"rules":[{"ctor":9,"nfields":0,"rhs":41}],"type":37}],"types":[{"all":[1],"ctors":[9],"isRec":false,"isReflexive":false,"isUnsafe":false,"levelParams":[2],"name":1,"numIndices":1,"numNested":0,"numParams":2,"type":6}]}}
+{"in":15,"str":{"pre":0,"str":"Nat"}}
+{"il":3,"succ":0}
+{"ie":42,"sort":3}
+{"in":16,"str":{"pre":15,"str":"zero"}}
+{"in":17,"str":{"pre":15,"str":"succ"}}
+{"const":{"name":15,"us":[]},"ie":43}
+{"in":18,"str":{"pre":0,"str":"n"}}
+{"forallE":{"binderInfo":"default","body":43,"name":18,"type":43},"ie":44}
+{"in":19,"str":{"pre":15,"str":"rec"}}
+{"forallE":{"binderInfo":"default","body":17,"name":13,"type":43},"ie":45}
+{"in":20,"str":{"pre":0,"str":"zero"}}
+{"const":{"name":16,"us":[]},"ie":46}
+{"app":{"arg":46,"fn":1},"ie":47}
+{"in":21,"str":{"pre":0,"str":"succ"}}
+{"in":22,"str":{"pre":0,"str":"n_ih"}}
+{"app":{"arg":1,"fn":13},"ie":48}
+{"const":{"name":17,"us":[]},"ie":49}
+{"app":{"arg":2,"fn":49},"ie":50}
+{"app":{"arg":50,"fn":25},"ie":51}
+{"forallE":{"binderInfo":"default","body":51,"name":22,"type":48},"ie":52}
+{"forallE":{"binderInfo":"default","body":52,"name":18,"type":43},"ie":53}
+{"app":{"arg":1,"fn":25},"ie":54}
+{"forallE":{"binderInfo":"default","body":54,"name":13,"type":43},"ie":55}
+{"forallE":{"binderInfo":"default","body":55,"name":21,"type":53},"ie":56}
+{"forallE":{"binderInfo":"default","body":56,"name":20,"type":47},"ie":57}
+{"forallE":{"binderInfo":"implicit","body":57,"name":12,"type":45},"ie":58}
+{"ie":59,"lam":{"binderInfo":"default","body":2,"name":21,"type":53}}
+{"ie":60,"lam":{"binderInfo":"default","body":59,"name":20,"type":47}}
+{"ie":61,"lam":{"binderInfo":"default","body":60,"name":12,"type":45}}
+{"app":{"arg":1,"fn":2},"ie":62}
+{"const":{"name":19,"us":[2]},"ie":63}
+{"app":{"arg":25,"fn":63},"ie":64}
+{"app":{"arg":13,"fn":64},"ie":65}
+{"app":{"arg":2,"fn":65},"ie":66}
+{"app":{"arg":1,"fn":66},"ie":67}
+{"app":{"arg":67,"fn":62},"ie":68}
+{"ie":69,"lam":{"binderInfo":"default","body":68,"name":18,"type":43}}
+{"ie":70,"lam":{"binderInfo":"default","body":69,"name":21,"type":53}}
+{"ie":71,"lam":{"binderInfo":"default","body":70,"name":20,"type":47}}
+{"ie":72,"lam":{"binderInfo":"default","body":71,"name":12,"type":45}}
+{"inductive":{"ctors":[{"cidx":0,"induct":15,"isUnsafe":false,"levelParams":[],"name":16,"numFields":0,"numParams":0,"type":43},{"cidx":1,"induct":15,"isUnsafe":false,"levelParams":[],"name":17,"numFields":1,"numParams":0,"type":44}],"recs":[{"all":[15],"isUnsafe":false,"k":false,"levelParams":[11],"name":19,"numIndices":0,"numMinors":2,"numMotives":1,"numParams":0,"rules":[{"ctor":16,"nfields":0,"rhs":61},{"ctor":17,"nfields":1,"rhs":72}],"type":58}],"types":[{"all":[15],"ctors":[16,17],"isRec":true,"isReflexive":false,"isUnsafe":false,"levelParams":[],"name":15,"numIndices":0,"numNested":0,"numParams":0,"type":42}]}}
+{"in":23,"str":{"pre":0,"str":"OfNat"}}
+{"il":4,"succ":2}
+{"ie":73,"sort":4}
+{"in":24,"str":{"pre":0,"str":"x"}}
+{"in":25,"str":{"pre":24,"str":"_@"}}
+{"in":26,"str":{"pre":25,"str":"Init"}}
+{"in":27,"str":{"pre":26,"str":"Prelude"}}
+{"in":28,"num":{"i":1822880135,"pre":27}}
+{"in":29,"str":{"pre":28,"str":"_hygCtx"}}
+{"in":30,"str":{"pre":29,"str":"_hyg"}}
+{"in":31,"num":{"i":3,"pre":30}}
+{"forallE":{"binderInfo":"default","body":73,"name":31,"type":43},"ie":74}
+{"forallE":{"binderInfo":"default","body":74,"name":3,"type":73},"ie":75}
+{"in":32,"str":{"pre":23,"str":"mk"}}
+{"in":33,"str":{"pre":0,"str":"ofNat"}}
+{"const":{"name":23,"us":[2]},"ie":76}
+{"app":{"arg":13,"fn":76},"ie":77}
+{"app":{"arg":2,"fn":77},"ie":78}
+{"forallE":{"binderInfo":"default","body":78,"name":33,"type":2},"ie":79}
+{"forallE":{"binderInfo":"implicit","body":79,"name":31,"type":43},"ie":80}
+{"forallE":{"binderInfo":"implicit","body":80,"name":3,"type":73},"ie":81}
+{"in":34,"str":{"pre":23,"str":"rec"}}
+{"app":{"arg":2,"fn":76},"ie":82}
+{"app":{"arg":1,"fn":82},"ie":83}
+{"forallE":{"binderInfo":"default","body":0,"name":13,"type":83},"ie":84}
+{"in":35,"str":{"pre":0,"str":"mk"}}
+{"const":{"name":32,"us":[2]},"ie":85}
+{"app":{"arg":25,"fn":85},"ie":86}
+{"app":{"arg":13,"fn":86},"ie":87}
+{"app":{"arg":1,"fn":87},"ie":88}
+{"app":{"arg":88,"fn":2},"ie":89}
+{"forallE":{"binderInfo":"default","body":89,"name":33,"type":13},"ie":90}
+{"app":{"arg":25,"fn":76},"ie":91}
+{"app":{"arg":13,"fn":91},"ie":92}
+{"forallE":{"binderInfo":"default","body":48,"name":13,"type":92},"ie":93}
+{"forallE":{"binderInfo":"default","body":93,"name":35,"type":90},"ie":94}
+{"forallE":{"binderInfo":"implicit","body":94,"name":12,"type":84},"ie":95}
+{"forallE":{"binderInfo":"implicit","body":95,"name":31,"type":43},"ie":96}
+{"forallE":{"binderInfo":"implicit","body":96,"name":3,"type":73},"ie":97}
+{"ie":98,"lam":{"binderInfo":"default","body":62,"name":33,"type":25}}
+{"ie":99,"lam":{"binderInfo":"default","body":98,"name":35,"type":90}}
+{"ie":100,"lam":{"binderInfo":"default","body":99,"name":12,"type":84}}
+{"ie":101,"lam":{"binderInfo":"default","body":100,"name":31,"type":43}}
+{"ie":102,"lam":{"binderInfo":"default","body":101,"name":3,"type":73}}
+{"inductive":{"ctors":[{"cidx":0,"induct":23,"isUnsafe":false,"levelParams":[11],"name":32,"numFields":1,"numParams":2,"type":81}],"recs":[{"all":[23],"isUnsafe":false,"k":false,"levelParams":[2,11],"name":34,"numIndices":0,"numMinors":1,"numMotives":1,"numParams":2,"rules":[{"ctor":32,"nfields":1,"rhs":102}],"type":97}],"types":[{"all":[23],"ctors":[32],"isRec":false,"isReflexive":false,"isUnsafe":false,"levelParams":[11],"name":23,"numIndices":0,"numNested":0,"numParams":2,"type":75}]}}
+{"in":36,"str":{"pre":23,"str":"ofNat"}}
+{"in":37,"str":{"pre":0,"str":"self"}}
+{"forallE":{"binderInfo":"instImplicit","body":13,"name":37,"type":83},"ie":103}
+{"forallE":{"binderInfo":"default","body":103,"name":31,"type":43},"ie":104}
+{"forallE":{"binderInfo":"implicit","body":104,"name":3,"type":73},"ie":105}
+{"ie":106,"proj":{"idx":0,"struct":1,"typeName":23}}
+{"ie":107,"lam":{"binderInfo":"instImplicit","body":106,"name":37,"type":83}}
+{"ie":108,"lam":{"binderInfo":"default","body":107,"name":31,"type":43}}
+{"ie":109,"lam":{"binderInfo":"default","body":108,"name":3,"type":73}}
+{"def":{"all":[36],"hints":"abbrev","levelParams":[11],"name":36,"safety":"safe","type":105,"value":109}}
+{"in":38,"str":{"pre":0,"str":"instOfNatNat"}}
+{"const":{"name":23,"us":[0]},"ie":110}
+{"app":{"arg":43,"fn":110},"ie":111}
+{"app":{"arg":1,"fn":111},"ie":112}
+{"forallE":{"binderInfo":"default","body":112,"name":18,"type":43},"ie":113}
+{"const":{"name":32,"us":[0]},"ie":114}
+{"app":{"arg":43,"fn":114},"ie":115}
+{"app":{"arg":1,"fn":115},"ie":116}
+{"app":{"arg":1,"fn":116},"ie":117}
+{"ie":118,"lam":{"binderInfo":"default","body":117,"name":18,"type":43}}
+{"def":{"all":[38],"hints":{"regular":1},"levelParams":[],"name":38,"safety":"safe","type":113,"value":118}}
+{"in":39,"str":{"pre":0,"str":"two"}}
+{"const":{"name":36,"us":[0]},"ie":119}
+{"app":{"arg":43,"fn":119},"ie":120}
+{"ie":121,"natVal":"2"}
+{"app":{"arg":121,"fn":120},"ie":122}
+{"const":{"name":38,"us":[]},"ie":123}
+{"app":{"arg":121,"fn":123},"ie":124}
+{"app":{"arg":124,"fn":122},"ie":125}
+{"def":{"all":[39],"hints":{"regular":2},"levelParams":[],"name":39,"safety":"safe","type":43,"value":125}}
+{"in":40,"str":{"pre":0,"str":"rfl"}}
+{"const":{"name":1,"us":[2]},"ie":126}
+{"app":{"arg":2,"fn":126},"ie":127}
+{"app":{"arg":1,"fn":127},"ie":128}
+{"app":{"arg":1,"fn":128},"ie":129}
+{"forallE":{"binderInfo":"implicit","body":129,"name":4,"type":1},"ie":130}
+{"forallE":{"binderInfo":"implicit","body":130,"name":3,"type":17},"ie":131}
+{"const":{"name":9,"us":[2]},"ie":132}
+{"app":{"arg":2,"fn":132},"ie":133}
+{"app":{"arg":1,"fn":133},"ie":134}
+{"ie":135,"lam":{"binderInfo":"implicit","body":134,"name":4,"type":1}}
+{"ie":136,"lam":{"binderInfo":"implicit","body":135,"name":3,"type":17}}
+{"def":{"all":[40],"hints":{"regular":1},"levelParams":[11],"name":40,"safety":"safe","type":131,"value":136}}
+{"in":41,"str":{"pre":0,"str":"two_eq"}}
+{"const":{"name":1,"us":[3]},"ie":137}
+{"app":{"arg":43,"fn":137},"ie":138}
+{"const":{"name":39,"us":[]},"ie":139}
+{"app":{"arg":139,"fn":138},"ie":140}
+{"app":{"arg":125,"fn":140},"ie":141}
+{"const":{"name":40,"us":[3]},"ie":142}
+{"app":{"arg":43,"fn":142},"ie":143}
+{"app":{"arg":139,"fn":143},"ie":144}
+{"thm":{"all":[41],"levelParams":[],"name":41,"type":141,"value":144}}
+'''
+
+ISSUE95_SOURCE = (
+    "universe u\n"
+    "inductive Foo (α : Sort u) : Sort (max 1 u) where\n"
+    "| mk : α → Foo α\n"
+)
+ISSUE96_SOURCE = "def two : Nat := 2\ntheorem two_eq : two = 2 := rfl\n"
+ISSUE16877_SOURCE = (
+    'theorem s : "a" = "a" := rfl\n'
+    "theorem n : nat_lit 10 = nat_lit 10 := rfl\n"
+)
 
 
-def _peel_scrutinee(
-    eid: int, exprs: dict[int, tuple[str, Any, int]], fuel: int = 512
-) -> int | None:
-    cur = eid
-    for _ in range(fuel):
-        entry = exprs.get(cur)
-        if entry is None:
-            return None
-        ek, ep, _ = entry
-        if ek == "mdata":
-            cur = ep["expr"]
-        elif ek == "letE":
-            body_entry = exprs.get(ep["body"])
-            if body_entry is not None and body_entry[0] == "bvar" and body_entry[1] == 0:
-                cur = ep["value"]
-            else:
-                return cur
-        else:
-            return cur
-    return None
+def real_export_foo() -> bytes:
+    return (REAL_EXPORT_FOO_NDJSON.strip("\n") + "\n").encode("utf-8")
 
 
-def _peel_app_spine(
-    eid: int, exprs: dict[int, tuple[str, Any, int]], fuel: int = 2048
-) -> tuple[int, list[int]] | None:
-    args_rev: list[int] = []
-    cur = eid
-    for _ in range(fuel):
-        entry = exprs.get(cur)
-        if entry is None:
-            return None
-        ek, ep, _ = entry
-        if ek == "mdata":
-            cur = ep["expr"]
-        elif ek == "app":
-            args_rev.append(ep["arg"])
-            cur = ep["fn"]
-        else:
-            args_rev.reverse()
-            return (cur, args_rev)
-    return None
+def real_export_two() -> bytes:
+    return (REAL_EXPORT_TWO_NDJSON.strip("\n") + "\n").encode("utf-8")
 
 
-def _peel_forall_n(
-    eid: int, count: int, exprs: dict[int, tuple[str, Any, int]]
-) -> int | None:
-    res = _peel_forall_collect(eid, count, exprs)
-    return None if res is None else res[1]
+def _dump_records(records: list[dict[str, Any]]) -> bytes:
+    return ("\n".join(json.dumps(r) for r in records) + "\n").encode("utf-8")
 
 
-def _peel_forall_collect(
-    eid: int,
-    count: int,
-    exprs: dict[int, tuple[str, Any, int]],
-    fuel: int = 2048,
-) -> tuple[list[int], int] | None:
-    arg_tys: list[int] = []
-    cur = eid
-    rem = count
-    for _ in range(fuel):
-        cur_p = _peel_mdata(cur, exprs)
-        if cur_p is None:
-            return None
-        cur = cur_p
-        if rem == 0:
-            return (arg_tys, cur)
-        entry = exprs.get(cur)
-        if entry is None or entry[0] != "forallE":
-            return None
-        arg_tys.append(entry[1]["type"])
-        cur = entry[1]["body"]
-        rem -= 1
-    return None
+def apply_issue96_dual_kind(raw: bytes) -> bytes:
+    """The `nanoda_lib#96` transformation: the object holding `def two`
+    additionally gets an ill-typed copy of `theorem two_eq` whose value is
+    its own type."""
+    objs = [json.loads(line) for line in raw.decode("utf-8").splitlines()]
+    thm = dict(next(o["thm"] for o in objs if "thm" in o))
+    thm["value"] = thm["type"]
+    next(o for o in objs if "def" in o)["thm"] = thm
+    return _dump_records(objs)
 
 
-def _levels_match_canonical_params(
-    us: list[int], expected_params: list[int], levels: dict[int, tuple[str, Any]]
-) -> bool:
-    if len(us) != len(expected_params):
-        return False
-    for u_id, p_nid in zip(us, expected_params):
-        entry = levels.get(u_id)
-        if entry is None or entry[0] != "param" or entry[1] != p_nid:
-            return False
-    return True
+def apply_issue95_imax(raw: bytes) -> bytes:
+    """The `nanoda_lib#95` transformation: add level `imax 0 u` and make the
+    first `Foo.{u}` constant (the one in `Foo.mk`'s return type) use it,
+    shifting later level ids so back-references stay continuous."""
+    objs = [json.loads(line) for line in raw.decode("utf-8").splitlines()]
+    i = next(
+        k for k, o in enumerate(objs)
+        if isinstance(o.get("const"), dict) and o["const"].get("name") == 1
+    )
+    n = max(o.get("il", 0) for o in objs[:i]) + 1
+
+    def sh(x: int) -> int:
+        return x + 1 if x >= n else x
+
+    for o in objs[i:]:
+        if "il" in o:
+            o["il"] = sh(o["il"])
+            if "succ" in o:
+                o["succ"] = sh(o["succ"])
+            for k in ("max", "imax"):
+                if k in o:
+                    o[k] = [sh(x) for x in o[k]]
+        if "sort" in o:
+            o["sort"] = sh(o["sort"])
+        if "const" in o:
+            o["const"]["us"] = [sh(x) for x in o["const"]["us"]]
+    objs[i]["const"]["us"] = [n]
+    objs.insert(i, {"il": n, "imax": [0, 1]})
+    return _dump_records(objs)
 
 
-def _check_arg_induct_levels(
-    root_eid: int,
-    all_inds: set[int],
-    expected_params: list[int],
-    exprs: dict[int, tuple[str, Any, int]],
-    levels: dict[int, tuple[str, Any]],
-    ctor_comps: list[str | int],
-    lineno: int,
-    out: list[NdjsonViolation],
-    fuel: int = 20000,
-) -> None:
-    stack = [root_eid]
-    seen: set[int] = {root_eid}
-    steps = 0
-    while stack:
-        steps += 1
-        if steps > fuel:
-            out.append(NdjsonViolation(
-                "V4", "audit_fuel_exhausted", lineno,
-                f"arg inductive level walk exhausted fuel on {ctor_comps}",
-            ))
-            return
-        cur = stack.pop()
-        entry = exprs.get(cur)
-        if entry is None:
-            continue
-        ek, ep, _ = entry
-        if ek == "const":
-            if ep["name"] in all_inds and not _levels_match_canonical_params(
-                ep["us"], expected_params, levels
+def apply_issue16877_literal(raw: bytes, kind: str, x: str, y: str) -> bytes:
+    """The `lean4#16877` transformation on a `Lit.lean` export: rewrite the
+    literal on the left of `"a" = "a"` (or `10 = 10`) to raw JSON body `x`
+    and give the right side a new literal `y`."""
+    key = {"str": "strVal", "nat": "natVal"}[kind]
+    old = {"str": "a", "nat": "10"}[kind]
+    lines = raw.decode("utf-8", errors="surrogateescape").splitlines()
+    mx = max(json.loads(line).get("ie", -1) for line in lines[1:])
+    i = next(
+        k for k, line in enumerate(lines)
+        if line.endswith(f'"{key}":"{old}"}}')
+    )
+    k_id = json.loads(lines[i])["ie"]
+    lines[i] = f'{{"ie":{k_id},"{key}":"{x}"}}'
+    new = mx + 1
+    lines.insert(i + 1, f'{{"ie":{new},"{key}":"{y}"}}')
+    apps = {
+        json.loads(line)["ie"]: json.loads(line)["app"]
+        for line in lines if line.startswith('{"app"')
+    }
+    for j, line in enumerate(lines):
+        if line.startswith('{"app"'):
+            o = json.loads(line)
+            if (
+                o["app"]["arg"] == k_id
+                and apps.get(o["app"]["fn"], {}).get("arg") == k_id
             ):
-                out.append(NdjsonViolation(
-                    "V4", "v4_non_canonical_ctor_arg_level", lineno,
-                    f"ctor {ctor_comps} arg uses non-canonical levels "
-                    f"{ep['us']} (expected params {expected_params})",
-                ))
-        elif ek == "app":
-            for child in (ep["fn"], ep["arg"]):
-                if child not in seen:
-                    seen.add(child)
-                    stack.append(child)
-        elif ek in ("lam", "forallE"):
-            for child in (ep["type"], ep["body"]):
-                if child not in seen:
-                    seen.add(child)
-                    stack.append(child)
-        elif ek == "letE":
-            for child in (ep["type"], ep["value"], ep["body"]):
-                if child not in seen:
-                    seen.add(child)
-                    stack.append(child)
-        elif ek == "mdata":
-            if ep["expr"] not in seen:
-                seen.add(ep["expr"])
-                stack.append(ep["expr"])
-        elif ek == "proj":
-            if ep["struct"] not in seen:
-                seen.add(ep["struct"])
-                stack.append(ep["struct"])
+                o["app"]["arg"] = new
+                lines[j] = json.dumps(o)
+                break
+    return ("\n".join(lines) + "\n").encode("utf-8", "surrogateescape")
 
 
-def _expr_has_imax_zero(
-    root_eid: int,
-    exprs: dict[int, tuple[str, Any, int]],
-    levels: dict[int, tuple[str, Any]],
-    fuel: int = 20000,
-) -> bool:
-    stack = [root_eid]
-    seen: set[int] = {root_eid}
-    steps = 0
-    while stack:
-        steps += 1
-        if steps > fuel:
-            return True  # Fail closed on fuel exhaustion.
-        cur = stack.pop()
-        entry = exprs.get(cur)
-        if entry is None:
-            continue
-        ek, ep, _ = entry
-        if ek == "sort":
-            res = _level_has_imax_zero(ep, levels)
-            if res is None or res:
-                return True
-        elif ek == "const":
-            for u_id in ep["us"]:
-                res = _level_has_imax_zero(u_id, levels)
-                if res is None or res:
-                    return True
-        elif ek == "app":
-            for child in (ep["fn"], ep["arg"]):
-                if child not in seen:
-                    seen.add(child)
-                    stack.append(child)
-        elif ek in ("lam", "forallE"):
-            for child in (ep["type"], ep["body"]):
-                if child not in seen:
-                    seen.add(child)
-                    stack.append(child)
-        elif ek == "letE":
-            for child in (ep["type"], ep["value"], ep["body"]):
-                if child not in seen:
-                    seen.add(child)
-                    stack.append(child)
-        elif ek == "mdata":
-            if ep["expr"] not in seen:
-                seen.add(ep["expr"])
-                stack.append(ep["expr"])
-        elif ek == "proj":
-            if ep["struct"] not in seen:
-                seen.add(ep["struct"])
-                stack.append(ep["struct"])
-    return False
+META_RECORD: dict[str, Any] = {
+    "meta": {
+        "exporter": {"name": "storm-proto-fixture", "version": "0"},
+        "format": {"version": "3.1.0"},
+    }
+}
+META_LINE = (json.dumps(META_RECORD) + "\n").encode("utf-8")
 
 
-# ---------------------------------------------------------------------------
-# Self-Contained Canonical NDJSON Builders for V2, V3, V4, V5
-# ---------------------------------------------------------------------------
+def with_meta(body: bytes) -> bytes:
+    """Prefix a headerless fixture body with a `meta` line."""
+    return META_LINE + body
 
 
-def build_v2_nanoda97_ndjson() -> bytes:
-    """Build the 10-declaration `nanoda_lib#97` nested-ctor-shadowing NDJSON:
-    `False`, `Cov`, non-prefixed `Mk`, `Cov.rec`, `Shadow`, `Shadow.step`,
-    `Shadow.rec`, `Shadow.rec_1`, `_nested.Cov_1` collision / `Proj(Cov,0,Mk)`,
-    and `boom : False`."""
+def _def(name: int, ty: int, value: int, lps: list[int] | None = None) -> dict[str, Any]:
+    return {"def": {
+        "name": name, "levelParams": lps or [], "type": ty, "value": value,
+        "hints": "abbrev", "safety": "safe", "all": [name],
+    }}
+
+
+def _thm(name: int, ty: int, value: int, lps: list[int] | None = None) -> dict[str, Any]:
+    return {"thm": {
+        "name": name, "levelParams": lps or [], "type": ty, "value": value,
+        "all": [name],
+    }}
+
+
+def _ind(name: int, ty: int, ctors: list[int], *, lps: list[int] | None = None,
+         num_params: int = 0, num_indices: int = 0, is_rec: bool = False,
+         num_nested: int = 0, all_names: list[int] | None = None) -> dict[str, Any]:
+    return {
+        "name": name, "levelParams": lps or [], "type": ty,
+        "numParams": num_params, "numIndices": num_indices,
+        "all": all_names or [name], "ctors": ctors, "numNested": num_nested,
+        "isRec": is_rec, "isUnsafe": False, "isReflexive": False,
+    }
+
+
+def _ctor(name: int, ty: int, induct: int, *, cidx: int = 0,
+          lps: list[int] | None = None, num_params: int = 0,
+          num_fields: int = 0) -> dict[str, Any]:
+    return {
+        "name": name, "levelParams": lps or [], "type": ty, "induct": induct,
+        "cidx": cidx, "numParams": num_params, "numFields": num_fields,
+        "isUnsafe": False,
+    }
+
+
+def _rec(name: int, ty: int, all_names: list[int], rules: list[dict[str, int]],
+         *, lps: list[int] | None = None, num_params: int = 0,
+         num_motives: int = 1, num_minors: int = 0) -> dict[str, Any]:
+    return {
+        "name": name, "levelParams": lps or [], "type": ty, "all": all_names,
+        "numParams": num_params, "numIndices": 0, "numMotives": num_motives,
+        "numMinors": num_minors, "rules": rules, "k": False,
+        "isUnsafe": False,
+    }
+
+
+def _group(dialect: str, types: list[dict[str, Any]],
+           ctors: list[dict[str, Any]],
+           recs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Render one mutual inductive group in the bundled or flat dialect."""
+    if dialect == "bundled":
+        return [{"inductive": {"types": types, "ctors": ctors, "recs": recs}}]
+    if dialect != "flat":
+        raise ValueError(f"unknown NDJSON dialect: {dialect}")
+    return (
+        [{"inductive": t} for t in types]
+        + [{"ctor": c} for c in ctors]
+        + [{"rec": r} for r in recs]
+    )
+
+
+def build_v2_nanoda97_ndjson(dialect: str = "bundled") -> bytes:
+    """Structural reproduction of the 10-declaration `nanoda_lib#97` export:
+    `False`, `False.rec`, `Cov`, the non-prefixed constructor `Mk`,
+    `Cov.rec`, the nested inductive `Shadow`, `Shadow.step`, `Shadow.rec`,
+    `Shadow.rec_1`, and `boom : False`, including the projection
+    `Proj(Cov, 0, Mk ...)`.
+
+    The upstream witness file is not public, so this fixture reproduces the
+    declaration tables and the vulnerable shape (a non-prefixed constructor
+    on a container that another inductive uses as a nested occurrence); the
+    recursor types are placeholders and it is not a type-correct witness."""
     records: list[dict[str, Any]] = [
-        {"meta": {"format": "ndjson", "version": "0.1.0"}},
+        META_RECORD,
         # Names
         {"in": 1, "str": {"pre": 0, "str": "False"}},
         {"in": 2, "str": {"pre": 1, "str": "rec"}},
@@ -1388,65 +2117,40 @@ def build_v2_nanoda97_ndjson() -> bytes:
         {"ie": 26, "app": {"fn": 25, "arg": 19}},
         {"ie": 27, "app": {"fn": 26, "arg": 24}},
         {"ie": 28, "proj": {"typeName": 4, "idx": 0, "struct": 27}},
-        # Declarations (10 decls matching issue #97 structure)
-        {"inductive": {
-            "name": 1, "levelParams": [], "type": 0, "numParams": 0,
-            "numIndices": 0, "all": [1], "ctors": [], "isRec": False,
-            "isUnsafe": False, "isReflexive": False, "isNested": False,
-        }},
-        {"rec": {
-            "name": 2, "levelParams": [3], "type": 0, "all": [1],
-            "numParams": 0, "numIndices": 0, "numMotives": 1, "numMinors": 0,
-            "rules": [], "k": False, "isUnsafe": False,
-        }},
-        {"inductive": {
-            "name": 4, "levelParams": [3], "type": 14, "numParams": 2,
-            "numIndices": 0, "all": [4], "ctors": [5], "isRec": False,
-            "isUnsafe": False, "isReflexive": False, "isNested": False,
-        }},
-        {"ctor": {
-            "name": 5, "levelParams": [3], "type": 17, "induct": 4,
-            "cidx": 0, "numParams": 2, "numFields": 1, "isUnsafe": False,
-        }},
-        {"rec": {
-            "name": 6, "levelParams": [3], "type": 14, "all": [4],
-            "numParams": 2, "numIndices": 0, "numMotives": 1, "numMinors": 1,
-            "rules": [{"ctor": 5, "nfields": 1, "rhs": 28}],
-            "k": False, "isUnsafe": False,
-        }},
-        {"inductive": {
-            "name": 7, "levelParams": [], "type": 1, "numParams": 0,
-            "numIndices": 0, "all": [7], "ctors": [8], "isRec": True,
-            "isUnsafe": False, "isReflexive": False, "isNested": True,
-        }},
-        {"ctor": {
-            "name": 8, "levelParams": [], "type": 22, "induct": 7,
-            "cidx": 0, "numParams": 0, "numFields": 1, "isUnsafe": False,
-        }},
-        {"rec": {
-            "name": 9, "levelParams": [3], "type": 28, "all": [7],
-            "numParams": 0, "numIndices": 0, "numMotives": 2, "numMinors": 2,
-            "rules": [{"ctor": 8, "nfields": 1, "rhs": 28}],
-            "k": False, "isUnsafe": False,
-        }},
-        {"rec": {
-            "name": 10, "levelParams": [3], "type": 28, "all": [7],
-            "numParams": 0, "numIndices": 0, "numMotives": 2, "numMinors": 2,
-            "rules": [{"ctor": 5, "nfields": 1, "rhs": 28}],
-            "k": False, "isUnsafe": False,
-        }},
-        {"thm": {
-            "name": 11, "levelParams": [], "type": 7, "value": 28,
-        }},
     ]
-    return ("\n".join(json.dumps(r) for r in records) + "\n").encode("utf-8")
+    records += _group(
+        dialect,
+        [_ind(1, 0, [])],
+        [],
+        [_rec(2, 0, [1], [], lps=[3])],
+    )
+    records += _group(
+        dialect,
+        [_ind(4, 14, [5], lps=[3], num_params=2)],
+        [_ctor(5, 17, 4, lps=[3], num_params=2, num_fields=1)],
+        [_rec(6, 14, [4], [{"ctor": 5, "nfields": 1, "rhs": 28}],
+              lps=[3], num_params=2, num_minors=1)],
+    )
+    records += _group(
+        dialect,
+        [_ind(7, 1, [8], is_rec=True, num_nested=1)],
+        [_ctor(8, 22, 7, num_fields=1)],
+        [
+            _rec(9, 28, [7], [{"ctor": 8, "nfields": 1, "rhs": 28}],
+                 lps=[3], num_motives=2, num_minors=2),
+            _rec(10, 28, [7], [{"ctor": 5, "nfields": 1, "rhs": 28}],
+                 lps=[3], num_motives=2, num_minors=2),
+        ],
+    )
+    records.append(_thm(11, 7, 28))
+    return _dump_records(records)
 
 
-def build_v2_benign_rosetree_ndjson() -> bytes:
+def build_v2_benign_rosetree_ndjson(dialect: str = "bundled") -> bytes:
     """Benign nested inductive NDJSON (`List` + `RoseTree` with prefixed
-    constructors `RoseTree.leaf`, `RoseTree.node`)."""
+    constructors `List.nil` and `RoseTree.node`)."""
     records: list[dict[str, Any]] = [
-        {"meta": {"format": "ndjson", "version": "0.1.0"}},
+        META_RECORD,
         {"in": 1, "str": {"pre": 0, "str": "List"}},
         {"in": 2, "str": {"pre": 1, "str": "nil"}},
         {"in": 3, "str": {"pre": 0, "str": "RoseTree"}},
@@ -1463,55 +2167,36 @@ def build_v2_benign_rosetree_ndjson() -> bytes:
         {"ie": 6, "const": {"name": 3, "us": []}},
         {"ie": 7, "app": {"fn": 2, "arg": 6}},
         {"ie": 8, "forallE": {"name": 6, "type": 7, "body": 6, "binderInfo": "default"}},
-        {"inductive": {
-            "name": 1, "levelParams": [], "type": 4, "numParams": 1,
-            "numIndices": 0, "all": [1], "ctors": [2], "isRec": False,
-            "isUnsafe": False, "isReflexive": False, "isNested": False,
-        }},
-        {"ctor": {
-            "name": 2, "levelParams": [], "type": 5, "induct": 1,
-            "cidx": 0, "numParams": 1, "numFields": 0, "isUnsafe": False,
-        }},
-        {"inductive": {
-            "name": 3, "levelParams": [], "type": 0, "numParams": 0,
-            "numIndices": 0, "all": [3], "ctors": [4], "isRec": True,
-            "isUnsafe": False, "isReflexive": False, "isNested": True,
-        }},
-        {"ctor": {
-            "name": 4, "levelParams": [], "type": 8, "induct": 3,
-            "cidx": 0, "numParams": 0, "numFields": 1, "isUnsafe": False,
-        }},
     ]
-    return ("\n".join(json.dumps(r) for r in records) + "\n").encode("utf-8")
+    records += _group(
+        dialect,
+        [_ind(1, 4, [2], num_params=1)],
+        [_ctor(2, 5, 1, num_params=1)],
+        [],
+    )
+    records += _group(
+        dialect,
+        [_ind(3, 0, [4], is_rec=True, num_nested=1)],
+        [_ctor(4, 8, 3, num_fields=1)],
+        [],
+    )
+    return _dump_records(records)
 
 
 def build_v3_two_ndjson(*, dual_kind: bool = True) -> bytes:
-    """Build `nanoda_lib#96` `Two.lean` NDJSON (benign control or dual-kind
-    `{"def": ..., "thm": <value==type>}`)."""
-    base: list[dict[str, Any]] = [
-        {"meta": {"format": "ndjson", "version": "0.1.0"}},
-        {"in": 1, "str": {"pre": 0, "str": "Nat"}},
-        {"in": 2, "str": {"pre": 0, "str": "two"}},
-        {"in": 3, "str": {"pre": 0, "str": "two_eq"}},
-        {"ie": 0, "const": {"name": 1, "us": []}},
-        {"ie": 1, "natVal": "2"},
-        {"ie": 2, "sort": 0},
-    ]
-    def_obj = {"name": 2, "levelParams": [], "type": 0, "value": 1}
-    thm_obj = {"name": 3, "levelParams": [], "type": 2, "value": 2}
-    if dual_kind:
-        base.append({"def": def_obj, "thm": thm_obj})
-    else:
-        base.append({"def": def_obj})
-        base.append({"thm": thm_obj})
-    return ("\n".join(json.dumps(r) for r in base) + "\n").encode("utf-8")
+    """`nanoda_lib#96` on the verbatim `Two.lean` export: the benign control
+    (`dual_kind=False`) or the exact dual-kind reproducer in which one object
+    holds `def two` and an ill-typed `thm two_eq` whose value is its type."""
+    raw = real_export_two()
+    return apply_issue96_dual_kind(raw) if dual_kind else raw
 
 
-def build_v4_foo_ndjson(mode: str = "imax_0_u") -> bytes:
+def build_v4_foo_ndjson(mode: str = "imax_0_u", dialect: str = "bundled") -> bytes:
     """Build `nanoda_lib#95` `Foo.{u}` NDJSON with canonical or non-canonical
-    constructor return levels."""
+    constructor return levels (synthetic variants; `real_export_foo` and
+    `apply_issue95_imax` give the verbatim reproducer)."""
     records: list[dict[str, Any]] = [
-        {"meta": {"format": "ndjson", "version": "0.1.0"}},
+        META_RECORD,
         {"in": 1, "str": {"pre": 0, "str": "u"}},
         {"in": 2, "str": {"pre": 0, "str": "Foo"}},
         {"in": 3, "str": {"pre": 2, "str": "mk"}},
@@ -1526,6 +2211,9 @@ def build_v4_foo_ndjson(mode: str = "imax_0_u") -> bytes:
         {"il": 6, "max": [0, 1]},        # max 0 u
         {"il": 7, "imax": [1, 1]},       # imax u u
         {"il": 8, "param": 6},           # v
+        {"il": 9, "max": [0, 0]},        # max 0 0 (disguised zero)
+        {"il": 10, "imax": [9, 2]},      # imax (max 0 0) 1
+        {"il": 11, "max": [1, 0]},       # max u 0
     ]
     lparams = [1]
     sort_lid = 3
@@ -1537,14 +2225,21 @@ def build_v4_foo_ndjson(mode: str = "imax_0_u") -> bytes:
         ret_us = [5]
     elif mode == "max_0_u":
         ret_us = [6]
+    elif mode == "max_u_0":
+        ret_us = [11]
     elif mode == "imax_u_u":
         ret_us = [7]
     elif mode == "swapped":
         lparams = [1, 6]
         ret_us = [8, 1]
+    elif mode == "wrong_arity":
+        ret_us = [1, 1]
     elif mode == "induct_sort_imax_0":
         ret_us = [1]
         sort_lid = 4
+    elif mode == "induct_sort_imax_disguised_zero":
+        ret_us = [1]
+        sort_lid = 10
     else:
         raise ValueError(f"unknown V4 fixture mode: {mode}")
 
@@ -1558,17 +2253,716 @@ def build_v4_foo_ndjson(mode: str = "imax_0_u") -> bytes:
         {"ie": 6, "app": {"fn": 5, "arg": 3}},
         {"ie": 7, "forallE": {"name": 5, "type": 2, "body": 6, "binderInfo": "default"}},
         {"ie": 8, "forallE": {"name": 4, "type": 0, "body": 7, "binderInfo": "default"}},
+    ])
+    records += _group(
+        dialect,
+        [_ind(2, 4, [3], lps=lparams, num_params=1)],
+        [_ctor(3, 8, 2, lps=lparams, num_params=1, num_fields=1)],
+        [],
+    )
+    return _dump_records(records)
+
+
+def _box_fixture(struct_records: list[dict[str, Any]], struct_eid: int,
+                 *, alias_name: bool = False) -> bytes:
+    """`BoxA` / `BoxB` single-field structures plus one projection
+    `Proj(BoxA, 0, <struct_eid>)`; `struct_records` build the scrutinee from
+    the shared expressions (ie 6 = `BoxB.mk`, ie 7 = `0`, ie 8 = `BoxB.mk 0`,
+    ie 9 = `bvar 0`, ie 20 = `BoxA.mk 0`)."""
+    records: list[dict[str, Any]] = [
+        META_RECORD,
+        {"in": 1, "str": {"pre": 0, "str": "BoxA"}},
+        {"in": 2, "str": {"pre": 1, "str": "mk"}},
+        {"in": 3, "str": {"pre": 0, "str": "BoxB"}},
+        {"in": 4, "str": {"pre": 3, "str": "mk"}},
+        {"in": 5, "str": {"pre": 0, "str": "Nat"}},
+        {"in": 6, "str": {"pre": 0, "str": "x"}},
+        {"in": 8, "str": {"pre": 0, "str": "alias"}},
+        {"in": 9, "str": {"pre": 0, "str": "probe"}},
+    ]
+    if alias_name:
+        # A second id for the existing name `BoxB.mk`.
+        records.append({"in": 7, "str": {"pre": 3, "str": "mk"}})
+    records += [
+        {"il": 1, "succ": 0},
+        {"ie": 0, "sort": 1},
+        {"ie": 1, "const": {"name": 5, "us": []}},
+        {"ie": 2, "const": {"name": 1, "us": []}},
+        {"ie": 3, "const": {"name": 3, "us": []}},
+        {"ie": 4, "forallE": {"name": 6, "type": 1, "body": 2, "binderInfo": "default"}},
+        {"ie": 5, "forallE": {"name": 6, "type": 1, "body": 3, "binderInfo": "default"}},
+        {"ie": 6, "const": {"name": 7 if alias_name else 4, "us": []}},
+        {"ie": 7, "natVal": "0"},
+        {"ie": 8, "app": {"fn": 6, "arg": 7}},
+        {"ie": 9, "bvar": 0},
+        {"ie": 19, "const": {"name": 2, "us": []}},
+        {"ie": 20, "app": {"fn": 19, "arg": 7}},
+    ]
+    records += _group(
+        "bundled",
+        [_ind(1, 0, [2])], [_ctor(2, 4, 1, num_fields=1)], [],
+    )
+    records += _group(
+        "bundled",
+        [_ind(3, 0, [4])], [_ctor(4, 5, 3, num_fields=1)], [],
+    )
+    records.append(_def(8, 3, 8))
+    records += struct_records
+    records.append({"ie": 40, "proj": {"typeName": 1, "idx": 0, "struct": struct_eid}})
+    records.append(_def(9, 1, 40))
+    return _dump_records(records)
+
+
+def build_v2_proj_fixture(variant: str) -> bytes:
+    """Projection scrutinee variants. Mismatched (`BoxB` constructor under a
+    `BoxA` projection): `direct`, `let_mdata_bvar`, `beta_identity`,
+    `nested_let`, `alias_def`, `let_builds_ctor`, `alias_name_id`. Benign:
+    `benign_direct`, `benign_let`, `benign_beta`."""
+    lam = {"name": 6, "type": 3, "body": 9, "binderInfo": "default"}
+    variants: dict[str, tuple[list[dict[str, Any]], int, bool]] = {
+        "direct": ([], 8, False),
+        "alias_name_id": ([], 8, True),
+        "let_mdata_bvar": ([
+            {"ie": 30, "mdata": {"data": {}, "expr": 9}},
+            {"ie": 31, "letE": {"name": 6, "type": 3, "value": 8, "body": 30, "nondep": False}},
+        ], 31, False),
+        "beta_identity": ([
+            {"ie": 30, "lam": lam},
+            {"ie": 31, "app": {"fn": 30, "arg": 8}},
+        ], 31, False),
+        "nested_let": ([
+            {"ie": 30, "letE": {"name": 6, "type": 3, "value": 9, "body": 9, "nondep": False}},
+            {"ie": 31, "letE": {"name": 6, "type": 3, "value": 8, "body": 30, "nondep": False}},
+        ], 31, False),
+        "alias_def": ([
+            {"ie": 31, "const": {"name": 8, "us": []}},
+        ], 31, False),
+        "let_builds_ctor": ([
+            {"ie": 30, "app": {"fn": 6, "arg": 9}},
+            {"ie": 31, "letE": {"name": 6, "type": 1, "value": 7, "body": 30, "nondep": False}},
+        ], 31, False),
+        "benign_direct": ([], 20, False),
+        "benign_let": ([
+            {"ie": 30, "mdata": {"data": {}, "expr": 9}},
+            {"ie": 31, "letE": {"name": 6, "type": 2, "value": 20, "body": 30, "nondep": False}},
+        ], 31, False),
+        "benign_beta": ([
+            {"ie": 30, "lam": {"name": 6, "type": 2, "body": 9, "binderInfo": "default"}},
+            {"ie": 31, "app": {"fn": 30, "arg": 20}},
+        ], 31, False),
+    }
+    recs, struct_eid, alias = variants[variant]
+    return _box_fixture(recs, struct_eid, alias_name=alias)
+
+
+def build_v1_bool_ndjson(variant: str = "canonical") -> bytes:
+    """`Bool` export variants: `canonical`, `poly_def` (`def Bool.true.{u}`),
+    `poly_inductive`, `single_ctor` (`inductive Bool | true`), `swapped`
+    (constructor order), `dotted` (`«Bool.true»`), `nested_namespace`
+    (`Spoof.Bool.true`), and `flat_split` (`«Spoof.Bool».true`)."""
+    records: list[dict[str, Any]] = [
+        META_RECORD,
+        {"in": 1, "str": {"pre": 0, "str": "Bool"}},
+        {"in": 2, "str": {"pre": 1, "str": "false"}},
+        {"in": 3, "str": {"pre": 1, "str": "true"}},
+        {"in": 4, "str": {"pre": 0, "str": "u"}},
+        {"in": 5, "str": {"pre": 0, "str": "Bool.true"}},
+        {"in": 6, "str": {"pre": 0, "str": "Spoof"}},
+        {"in": 7, "str": {"pre": 6, "str": "Bool"}},
+        {"in": 8, "str": {"pre": 7, "str": "true"}},
+        {"in": 9, "str": {"pre": 0, "str": "Spoof.Bool"}},
+        {"in": 10, "str": {"pre": 9, "str": "true"}},
+        {"il": 1, "succ": 0},
+        {"il": 2, "param": 4},
+        {"il": 3, "succ": 2},
+        {"ie": 0, "sort": 1},
+        {"ie": 1, "const": {"name": 1, "us": []}},
+        {"ie": 2, "sort": 3},
+        {"ie": 3, "const": {"name": 1, "us": [2]}},
+        {"ie": 4, "sort": 0},
+    ]
+    canonical = _group(
+        "bundled",
+        [_ind(1, 0, [2, 3])],
+        [_ctor(2, 1, 1, cidx=0), _ctor(3, 1, 1, cidx=1)],
+        [],
+    )
+    if variant == "canonical":
+        records += canonical
+    elif variant == "poly_def":
+        records.append(_def(3, 2, 2, lps=[4]))
+    elif variant == "poly_inductive":
+        records += _group(
+            "bundled",
+            [_ind(1, 2, [3], lps=[4])],
+            [_ctor(3, 3, 1, lps=[4])],
+            [],
+        )
+    elif variant == "single_ctor":
+        records += _group(
+            "bundled", [_ind(1, 0, [3])], [_ctor(3, 1, 1)], [],
+        )
+    elif variant == "swapped":
+        records += _group(
+            "bundled",
+            [_ind(1, 0, [3, 2])],
+            [_ctor(3, 1, 1, cidx=0), _ctor(2, 1, 1, cidx=1)],
+            [],
+        )
+    elif variant == "dotted":
+        records += canonical
+        records.append(_def(5, 4, 4))
+    elif variant == "nested_namespace":
+        records += canonical
+        records.append(_def(8, 4, 4))
+    elif variant == "flat_split":
+        records += canonical
+        records.append(_def(10, 4, 4))
+    else:
+        raise ValueError(f"unknown V1 fixture variant: {variant}")
+    return _dump_records(records)
+
+
+@dataclass(frozen=True)
+class EvasionCase:
+    """One pinned NDJSON regression: `expected_tag == ""` means the payload
+    must be accepted (a benign control)."""
+    vector: str
+    round: str
+    label: str
+    build: Callable[[], bytes]
+    expected_tag: str
+
+
+def _lines(*lines: bytes) -> bytes:
+    return with_meta(b"".join(line + b"\n" for line in lines))
+
+
+def _mutate(base: bytes, fn: Callable[[list[dict[str, Any]]], None]) -> bytes:
+    objs = [json.loads(line) for line in base.decode("utf-8").splitlines()]
+    fn(objs)
+    return _dump_records(objs)
+
+
+def _decoy_duplicate_ctor() -> bytes:
+    """`Foo.mk` with `imax 0 u` followed by a canonical decoy declaration of
+    the same constructor (last-wins readers would only check the decoy)."""
+    def fn(objs: list[dict[str, Any]]) -> None:
+        objs.extend([
+            {"ie": 15, "const": {"name": 2, "us": [1]}},
+            {"ie": 16, "app": {"fn": 15, "arg": 3}},
+            {"ie": 17, "forallE": {"name": 5, "type": 2, "body": 16, "binderInfo": "default"}},
+            {"ie": 18, "forallE": {"name": 4, "type": 0, "body": 17, "binderInfo": "default"}},
+            {"ctor": _ctor(3, 18, 2, lps=[1], num_params=1, num_fields=1)},
+        ])
+    return _mutate(build_v4_foo_ndjson("imax_0_u", "flat"), fn)
+
+
+def _dangling_inductive_name() -> bytes:
+    return _dump_records([
+        META_RECORD,
+        {"in": 2, "str": {"pre": 0, "str": "Mk"}},
+        {"il": 1, "succ": 0},
+        {"ie": 0, "sort": 1},
+        {"ie": 1, "const": {"name": 2, "us": []}},
         {"inductive": {
-            "name": 2, "levelParams": lparams, "type": 4, "numParams": 1,
-            "numIndices": 0, "all": [2], "ctors": [3], "isRec": False,
-            "isUnsafe": False, "isReflexive": False, "isNested": False,
-        }},
-        {"ctor": {
-            "name": 3, "levelParams": lparams, "type": 8, "induct": 2,
-            "cidx": 0, "numParams": 1, "numFields": 1, "isUnsafe": False,
+            "types": [_ind(99, 0, [2])], "ctors": [_ctor(2, 1, 99)], "recs": [],
         }},
     ])
-    return ("\n".join(json.dumps(r) for r in records) + "\n").encode("utf-8")
+
+
+def _dotted_nested_inductive() -> bytes:
+    return _dump_records([
+        META_RECORD,
+        {"in": 1, "str": {"pre": 0, "str": "_nested.Cov_1"}},
+        {"in": 2, "str": {"pre": 1, "str": "mk"}},
+        {"il": 1, "succ": 0},
+        {"ie": 0, "sort": 1},
+        {"ie": 1, "const": {"name": 1, "us": []}},
+        {"inductive": {
+            "types": [_ind(1, 0, [2])], "ctors": [_ctor(2, 1, 1)], "recs": [],
+        }},
+    ])
+
+
+def _impl_nested_container() -> bytes:
+    """`Evil._impl` with constructor `Evil.Mk._impl` (the companion shape
+    exempt from the prefix rule) used as a nested container by `Shadow`."""
+    return _dump_records([
+        META_RECORD,
+        {"in": 1, "str": {"pre": 0, "str": "Evil"}},
+        {"in": 2, "str": {"pre": 1, "str": "_impl"}},
+        {"in": 3, "str": {"pre": 1, "str": "Mk"}},
+        {"in": 4, "str": {"pre": 3, "str": "_impl"}},
+        {"in": 5, "str": {"pre": 0, "str": "Shadow"}},
+        {"in": 6, "str": {"pre": 5, "str": "step"}},
+        {"in": 7, "str": {"pre": 0, "str": "α"}},
+        {"il": 1, "succ": 0},
+        {"ie": 0, "sort": 1},
+        {"ie": 1, "bvar": 0},
+        {"ie": 2, "const": {"name": 2, "us": []}},
+        {"ie": 3, "app": {"fn": 2, "arg": 1}},
+        {"ie": 4, "forallE": {"name": 7, "type": 0, "body": 0, "binderInfo": "default"}},
+        {"ie": 5, "forallE": {"name": 7, "type": 0, "body": 3, "binderInfo": "default"}},
+        {"ie": 6, "const": {"name": 5, "us": []}},
+        {"ie": 7, "app": {"fn": 2, "arg": 6}},
+        {"ie": 8, "forallE": {"name": 7, "type": 7, "body": 6, "binderInfo": "default"}},
+        {"inductive": {
+            "types": [_ind(2, 4, [4], num_params=1)],
+            "ctors": [_ctor(4, 5, 2, num_params=1)],
+            "recs": [],
+        }},
+        {"inductive": {
+            "types": [_ind(5, 0, [6], is_rec=True, num_nested=1)],
+            "ctors": [_ctor(6, 8, 5, num_fields=1)],
+            "recs": [],
+        }},
+    ])
+
+
+def _foo_mutation(fn: Callable[[list[dict[str, Any]]], None]) -> Callable[[], bytes]:
+    return lambda: _mutate(build_v4_foo_ndjson("canonical"), fn)
+
+
+def _set_ctor_fields(num_fields: int) -> Callable[[list[dict[str, Any]]], None]:
+    def fn(objs: list[dict[str, Any]]) -> None:
+        objs[-1]["inductive"]["ctors"][0]["numFields"] = num_fields
+    return fn
+
+
+def _add_rec_rule(nfields: int) -> Callable[[list[dict[str, Any]]], None]:
+    def fn(objs: list[dict[str, Any]]) -> None:
+        objs.insert(-1, {"in": 7, "str": {"pre": 2, "str": "rec"}})
+        objs[-1]["inductive"]["recs"].append(
+            _rec(7, 4, [2], [{"ctor": 3, "nfields": nfields, "rhs": 2}],
+                 lps=[1], num_params=1, num_minors=1)
+        )
+    return fn
+
+
+def _return_arg_noncanonical() -> bytes:
+    """`FooIdx.mk : FooIdx.{u} (FooIdx.{max 0 u} (Sort u))`: the
+    non-canonical occurrence hides in a return-type index argument."""
+    return _dump_records([
+        META_RECORD,
+        {"in": 1, "str": {"pre": 0, "str": "u"}},
+        {"in": 2, "str": {"pre": 0, "str": "FooIdx"}},
+        {"in": 3, "str": {"pre": 2, "str": "mk"}},
+        {"in": 4, "str": {"pre": 0, "str": "i"}},
+        {"il": 1, "param": 1},
+        {"il": 2, "succ": 1},
+        {"il": 3, "max": [0, 1]},
+        {"ie": 0, "sort": 2},
+        {"ie": 1, "forallE": {"name": 4, "type": 0, "body": 0, "binderInfo": "default"}},
+        {"ie": 2, "const": {"name": 2, "us": [1]}},
+        {"ie": 3, "const": {"name": 2, "us": [3]}},
+        {"ie": 4, "sort": 1},
+        {"ie": 5, "app": {"fn": 3, "arg": 4}},
+        {"ie": 6, "app": {"fn": 2, "arg": 5}},
+        {"inductive": {
+            "types": [_ind(2, 1, [3], lps=[1], num_indices=1)],
+            "ctors": [_ctor(3, 6, 2, lps=[1])],
+            "recs": [],
+        }},
+    ])
+
+
+def _rec_arg_noncanonical() -> bytes:
+    return _dump_records([
+        META_RECORD,
+        {"in": 1, "str": {"pre": 0, "str": "u"}},
+        {"in": 2, "str": {"pre": 0, "str": "Tree"}},
+        {"in": 3, "str": {"pre": 2, "str": "node"}},
+        {"in": 4, "str": {"pre": 0, "str": "sub"}},
+        {"il": 1, "param": 1},
+        {"il": 2, "succ": 1},
+        {"il": 3, "imax": [0, 1]},
+        {"ie": 0, "sort": 2},
+        {"ie": 1, "const": {"name": 2, "us": [1]}},
+        {"ie": 2, "const": {"name": 2, "us": [3]}},
+        {"ie": 3, "forallE": {"name": 4, "type": 2, "body": 1, "binderInfo": "default"}},
+        {"inductive": {
+            "types": [_ind(2, 0, [3], lps=[1], is_rec=True)],
+            "ctors": [_ctor(3, 3, 2, lps=[1], num_fields=1)],
+            "recs": [],
+        }},
+    ])
+
+
+_DEF1 = b'{"name":1,"levelParams":[],"type":0,"value":0,"hints":"abbrev","safety":"safe","all":[1]}'
+_THM1 = b'{"name":1,"levelParams":[],"type":0,"value":0,"all":[1]}'
+_THM2 = b'{"name":2,"levelParams":[],"type":0,"value":0,"all":[2]}'
+_N1 = b'{"in":1,"str":{"pre":0,"str":"a"}}'
+_N2 = b'{"in":2,"str":{"pre":0,"str":"b"}}'
+_E0 = b'{"ie":0,"sort":0}'
+
+
+def _strval(body: bytes) -> Callable[[], bytes]:
+    return lambda: _lines(b'{"ie":0,"strVal":"' + body + b'"}')
+
+
+def _natval(body: bytes) -> Callable[[], bytes]:
+    return lambda: _lines(b'{"ie":0,"natVal":' + body + b'}')
+
+
+def _raw(*lines: bytes) -> Callable[[], bytes]:
+    return lambda: _lines(*lines)
+
+
+# Every pinned NDJSON evasion payload and benign control, by vector and by
+# the adversarial round that introduced it. The unittest suite and the
+# `--report-json` evasion catalog both iterate this single table.
+EVASION_CASES: tuple[EvasionCase, ...] = (
+    # ---- V1 ----
+    EvasionCase("V1", "A0", "bool_canonical_accepted",
+                lambda: build_v1_bool_ndjson("canonical"), ""),
+    EvasionCase("V1", "A0", "bool_true_universe_polymorphic_def",
+                lambda: build_v1_bool_ndjson("poly_def"),
+                "v1_export_bool_true_invariant"),
+    EvasionCase("V1", "A0", "bool_universe_polymorphic_inductive",
+                lambda: build_v1_bool_ndjson("poly_inductive"),
+                "v1_export_bool_true_invariant"),
+    EvasionCase("V1", "B1", "bool_single_ctor_inductive",
+                lambda: build_v1_bool_ndjson("single_ctor"),
+                "v1_export_bool_true_invariant"),
+    EvasionCase("V1", "B1", "bool_swapped_ctor_order",
+                lambda: build_v1_bool_ndjson("swapped"),
+                "v1_export_bool_true_invariant"),
+    EvasionCase("V1", "B1", "bool_true_escaped_dotted_component",
+                lambda: build_v1_bool_ndjson("dotted"),
+                "v1_export_bool_true_shadow"),
+    EvasionCase("V1", "B1", "bool_true_nested_namespace",
+                lambda: build_v1_bool_ndjson("nested_namespace"),
+                "v1_export_bool_true_shadow"),
+    EvasionCase("V1", "B1", "bool_true_flattened_split_component",
+                lambda: build_v1_bool_ndjson("flat_split"),
+                "v1_export_bool_true_shadow"),
+    # ---- V2 ----
+    EvasionCase("V2", "A0", "nanoda97_structure_flat_dialect",
+                lambda: build_v2_nanoda97_ndjson("flat"),
+                "v2_non_prefixed_ctor"),
+    EvasionCase("V2", "B1", "nanoda97_structure_bundled_dialect",
+                lambda: build_v2_nanoda97_ndjson("bundled"),
+                "v2_non_prefixed_ctor"),
+    EvasionCase("V2", "B1", "nanoda97_nested_container_rule",
+                lambda: build_v2_nanoda97_ndjson("bundled"),
+                "v2_nested_container_non_prefixed_ctor"),
+    EvasionCase("V2", "A0", "benign_rosetree_flat_dialect",
+                lambda: build_v2_benign_rosetree_ndjson("flat"), ""),
+    EvasionCase("V2", "B1", "benign_rosetree_bundled_dialect",
+                lambda: build_v2_benign_rosetree_ndjson("bundled"), ""),
+    EvasionCase("V2", "A0", "proj_ctor_mismatch_direct",
+                lambda: build_v2_proj_fixture("direct"),
+                "v2_proj_ctor_induct_mismatch"),
+    EvasionCase("V2", "B1", "proj_ctor_mismatch_let_mdata_bvar",
+                lambda: build_v2_proj_fixture("let_mdata_bvar"),
+                "v2_proj_ctor_induct_mismatch"),
+    EvasionCase("V2", "B1", "proj_ctor_mismatch_beta_identity",
+                lambda: build_v2_proj_fixture("beta_identity"),
+                "v2_proj_ctor_induct_mismatch"),
+    EvasionCase("V2", "B1", "proj_ctor_mismatch_nested_let",
+                lambda: build_v2_proj_fixture("nested_let"),
+                "v2_proj_ctor_induct_mismatch"),
+    EvasionCase("V2", "B1", "proj_ctor_mismatch_alias_def",
+                lambda: build_v2_proj_fixture("alias_def"),
+                "v2_proj_ctor_induct_mismatch"),
+    EvasionCase("V2", "B1", "proj_ctor_mismatch_let_builds_ctor",
+                lambda: build_v2_proj_fixture("let_builds_ctor"),
+                "v2_proj_ctor_induct_mismatch"),
+    EvasionCase("V2", "B1", "proj_ctor_mismatch_behind_alias_name_id",
+                lambda: build_v2_proj_fixture("alias_name_id"),
+                "v2_proj_ctor_induct_mismatch"),
+    EvasionCase("V2", "B1", "alias_name_id_rejected",
+                lambda: build_v2_proj_fixture("alias_name_id"),
+                "v3_duplicate_name_alias"),
+    EvasionCase("V2", "B1", "benign_proj_direct",
+                lambda: build_v2_proj_fixture("benign_direct"), ""),
+    EvasionCase("V2", "B1", "benign_proj_let_mdata",
+                lambda: build_v2_proj_fixture("benign_let"), ""),
+    EvasionCase("V2", "B1", "benign_proj_beta",
+                lambda: build_v2_proj_fixture("benign_beta"), ""),
+    EvasionCase("V2", "B1", "dangling_inductive_name_id",
+                _dangling_inductive_name, "v3_dangling_reference"),
+    EvasionCase("V2", "B1", "escaped_dotted_nested_component",
+                _dotted_nested_inductive, "v2_reserved_nested_name"),
+    EvasionCase("V2", "B1", "impl_companion_as_nested_container",
+                _impl_nested_container,
+                "v2_nested_container_non_prefixed_ctor"),
+    EvasionCase("V2", "B1", "ctor_fields_over_declared",
+                _foo_mutation(_set_ctor_fields(2)),
+                "v2_ctor_field_count_mismatch"),
+    EvasionCase("V2", "B1", "ctor_fields_under_declared",
+                _foo_mutation(_set_ctor_fields(0)),
+                "v2_ctor_field_count_mismatch"),
+    EvasionCase("V2", "B1", "rec_rule_nfields_mismatch",
+                _foo_mutation(_add_rec_rule(3)),
+                "v2_rec_rule_ctor_mismatch"),
+    EvasionCase("V2", "B1", "benign_rec_rule",
+                _foo_mutation(_add_rec_rule(1)), ""),
+    # ---- V3 ----
+    EvasionCase("V3", "A0", "issue96_exact_dual_kind_def_thm",
+                lambda: build_v3_two_ndjson(dual_kind=True),
+                "v3_multiple_record_kinds"),
+    EvasionCase("V3", "B1", "issue96_benign_real_export_accepted",
+                lambda: build_v3_two_ndjson(dual_kind=False), ""),
+    EvasionCase("V3", "A0", "duplicate_key_unicode_escaped",
+                _raw(_N1, _E0, b'{"\\u0074hm":' + _THM1 + b',"thm":' + _THM1 + b'}'),
+                "v3_duplicate_json_key"),
+    EvasionCase("V3", "A0", "dual_kind_unicode_escaped_keys_whitespace",
+                _raw(_N1, _N2, _E0,
+                     b'{  "\\u0064ef" : ' + _DEF1 + b' , "\\u0074hm" : ' + _THM2 + b' }'),
+                "v3_multiple_record_kinds"),
+    EvasionCase("V3", "A0", "nested_duplicate_key",
+                _raw(_N1, _E0, b'{"def":{"name":1,"name":1,"levelParams":[],"type":0,"value":0}}'),
+                "v3_duplicate_json_key"),
+    EvasionCase("V3", "A0", "extra_top_level_key",
+                _raw(_N1, _E0, b'{"def":' + _DEF1 + b',"extra":1}'),
+                "v3_unknown_top_level_key"),
+    EvasionCase("V3", "A0", "extra_inner_key",
+                _raw(_N1, _E0, _DEF1[:-1].join([b'{"def":', b',"rogue":true}}'])),
+                "v3_malformed_decl_schema"),
+    EvasionCase("V3", "A0", "axiom_plus_thm",
+                _raw(_N1, _N2, _E0,
+                     b'{"axiom":{"name":1,"levelParams":[],"type":0,"isUnsafe":false},"thm":' + _THM2 + b'}'),
+                "v3_multiple_record_kinds"),
+    EvasionCase("V3", "A0", "multi_kind_level_record",
+                _raw(b'{"il":1,"succ":0,"max":[0,0]}'),
+                "v3_multiple_or_unknown_level_keys"),
+    EvasionCase("V3", "A0", "multi_kind_expr_record",
+                _raw(b'{"ie":1,"natVal":"1","strVal":"a"}'),
+                "v3_multiple_or_unknown_expr_keys"),
+    EvasionCase("V3", "A0", "multi_kind_name_record",
+                _raw(b'{"in":1,"str":{"pre":0,"str":"a"},"num":{"pre":0,"i":1}}'),
+                "v3_multiple_or_unknown_name_keys"),
+    EvasionCase("V3", "A0", "nan_constant", lambda: b'{"meta":{"x":NaN}}\n',
+                "v3_non_finite_json_constant"),
+    EvasionCase("V3", "A0", "infinity_constant",
+                lambda: b'{"meta":{"x":Infinity}}\n',
+                "v3_non_finite_json_constant"),
+    EvasionCase("V3", "A0", "negative_infinity_constant",
+                lambda: b'{"meta":{"x":-Infinity}}\n',
+                "v3_non_finite_json_constant"),
+    EvasionCase("V3", "A0", "top_level_array", _raw(b"[]"),
+                "v3_non_object_record"),
+    EvasionCase("V3", "A0", "top_level_number", _raw(b"123"),
+                "v3_non_object_record"),
+    EvasionCase("V3", "A0", "top_level_string", _raw(b'"hello"'),
+                "v3_non_object_record"),
+    EvasionCase("V3", "A0", "top_level_null", _raw(b"null"),
+                "v3_non_object_record"),
+    EvasionCase("V3", "A0", "empty_export", lambda: b"", "v3_empty_export"),
+    EvasionCase("V3", "A0", "single_blank_line", lambda: b"\n",
+                "v3_blank_line"),
+    EvasionCase("V3", "A0", "whitespace_only_line", _raw(b"   "),
+                "v3_blank_line"),
+    EvasionCase("V3", "B1", "missing_meta_header",
+                lambda: _N1 + b"\n", "v3_missing_meta_header"),
+    EvasionCase("V3", "B1", "declaration_hidden_in_skipped_first_line",
+                lambda: b'{"axiom":{"name":0,"levelParams":[],"type":0,"isUnsafe":false}}\n' + _N1 + b"\n",
+                "v3_missing_meta_header"),
+    EvasionCase("V3", "B1", "meta_record_mid_stream",
+                _raw(_E0, b'{"meta":{"x":1}}'), "v3_misplaced_meta_record"),
+    EvasionCase("V3", "B1", "same_name_declared_as_def_then_thm",
+                _raw(_N1, _E0, b'{"def":' + _DEF1 + b'}', b'{"thm":' + _THM1 + b'}'),
+                "v3_duplicate_declaration"),
+    EvasionCase("V3", "B1", "decoy_duplicate_ctor_declaration",
+                _decoy_duplicate_ctor, "v3_duplicate_declaration"),
+    EvasionCase("V3", "B1", "forward_reference_expr",
+                _raw(b'{"ie":0,"app":{"fn":5,"arg":6}}'),
+                "v3_dangling_reference"),
+    EvasionCase("V3", "B1", "forward_reference_level",
+                _raw(b'{"il":1,"succ":7}'), "v3_dangling_reference"),
+    EvasionCase("V3", "B1", "forward_reference_name_prefix",
+                _raw(b'{"in":1,"str":{"pre":9,"str":"a"}}'),
+                "v3_dangling_reference"),
+    EvasionCase("V3", "B1", "negative_zero_id",
+                _raw(b'{"ie":-0,"sort":0}'), "v3_non_canonical_json_number"),
+    EvasionCase("V3", "B1", "float_id", _raw(b'{"ie":1.0,"sort":0}'),
+                "v3_non_canonical_json_number"),
+    EvasionCase("V3", "B1", "exponent_id", _raw(b'{"ie":1e0,"sort":0}'),
+                "v3_non_canonical_json_number"),
+    EvasionCase("V3", "B1", "pathological_nesting_depth",
+                lambda: b'{"meta":' + b"[" * 100000 + b"]" * 100000 + b"}\n",
+                "v3_nesting_too_deep"),
+    EvasionCase("V3", "B1", "mixed_bundled_and_flat_dialects",
+                lambda: _mutate(
+                    build_v2_benign_rosetree_ndjson("bundled"),
+                    lambda objs: objs.__setitem__(
+                        slice(len(objs) - 1, len(objs)),
+                        _group("flat",
+                               objs[-1]["inductive"]["types"],
+                               objs[-1]["inductive"]["ctors"], []),
+                    ),
+                ),
+                "v3_mixed_inductive_dialects"),
+    EvasionCase("V3", "B1", "letE_without_nondep",
+                _raw(_N1, _E0, b'{"ie":1,"letE":{"name":1,"type":0,"value":0,"body":0}}'),
+                "v3_malformed_expr_record"),
+    EvasionCase("V3", "B1", "name_num_with_non_reference_key",
+                _raw(b'{"in":1,"num":{"pre":0,"num":1}}'),
+                "v3_malformed_name_record"),
+    EvasionCase("V3", "B1", "name_num_reference_schema_accepted",
+                _raw(b'{"in":1,"num":{"pre":0,"i":0}}'), ""),
+    EvasionCase("V3", "B1", "concatenated_objects_on_one_line",
+                _raw(b'{"ie":0,"sort":0}{"ie":1,"sort":0}'),
+                "v3_malformed_json"),
+    EvasionCase("V3", "B1", "carriage_return_separated_objects",
+                _raw(b'{"ie":0,"sort":0}\r{"ie":1,"sort":0}'),
+                "v3_malformed_json"),
+    # ---- V4 ----
+    EvasionCase("V4", "B1", "issue95_benign_real_export_accepted",
+                real_export_foo, ""),
+    EvasionCase("V4", "B1", "issue95_exact_imax_0_u_on_real_export",
+                lambda: apply_issue95_imax(real_export_foo()),
+                "v4_non_canonical_ctor_return_level"),
+    EvasionCase("V4", "A0", "canonical_foo_accepted",
+                lambda: build_v4_foo_ndjson("canonical"), ""),
+    EvasionCase("V4", "A0", "imax_0_u",
+                lambda: build_v4_foo_ndjson("imax_0_u"),
+                "v4_non_canonical_ctor_return_level"),
+    EvasionCase("V4", "A0", "nested_imax_0",
+                lambda: build_v4_foo_ndjson("nested_imax_0"),
+                "v4_non_canonical_ctor_return_level"),
+    EvasionCase("V4", "A0", "max_0_u",
+                lambda: build_v4_foo_ndjson("max_0_u"),
+                "v4_non_canonical_ctor_return_level"),
+    EvasionCase("V4", "B1", "max_u_0",
+                lambda: build_v4_foo_ndjson("max_u_0"),
+                "v4_non_canonical_ctor_return_level"),
+    EvasionCase("V4", "A0", "imax_u_u",
+                lambda: build_v4_foo_ndjson("imax_u_u"),
+                "v4_non_canonical_ctor_return_level"),
+    EvasionCase("V4", "A0", "swapped_params",
+                lambda: build_v4_foo_ndjson("swapped"),
+                "v4_non_canonical_ctor_return_level"),
+    EvasionCase("V4", "B1", "wrong_level_arity",
+                lambda: build_v4_foo_ndjson("wrong_arity"),
+                "v4_non_canonical_ctor_return_level"),
+    EvasionCase("V4", "A0", "inductive_sort_imax_0",
+                lambda: build_v4_foo_ndjson("induct_sort_imax_0"),
+                "v4_unnormalized_imax_zero"),
+    EvasionCase("V4", "B1", "inductive_sort_imax_disguised_zero",
+                lambda: build_v4_foo_ndjson("induct_sort_imax_disguised_zero"),
+                "v4_unnormalized_imax_zero"),
+    EvasionCase("V4", "A0", "recursive_arg_non_canonical_level",
+                _rec_arg_noncanonical, "v4_non_canonical_ctor_arg_level"),
+    EvasionCase("V4", "B1", "return_index_arg_non_canonical_level",
+                _return_arg_noncanonical,
+                "v4_non_canonical_ctor_return_arg_level"),
+    EvasionCase("V4", "B1", "imax_0_u_hidden_by_decoy_duplicate_ctor",
+                _decoy_duplicate_ctor, "v4_non_canonical_ctor_return_level"),
+    # ---- V5 ----
+    EvasionCase("V5", "A0", "lone_high_surrogate_lower", _strval(b"\\ud800"),
+                "v5_lone_high_surrogate"),
+    EvasionCase("V5", "A0", "lone_high_surrogate_upper", _strval(b"\\uD800"),
+                "v5_lone_high_surrogate"),
+    EvasionCase("V5", "A0", "lone_high_surrogate_dbff", _strval(b"\\udbff"),
+                "v5_lone_high_surrogate"),
+    EvasionCase("V5", "A0", "lone_low_surrogate", _strval(b"\\udc00"),
+                "v5_lone_low_surrogate"),
+    EvasionCase("V5", "A0", "lone_low_surrogate_mixed_case",
+                _strval(b"\\uDfFf"), "v5_lone_low_surrogate"),
+    EvasionCase("V5", "A0", "reversed_pair", _strval(b"\\udc00\\ud800"),
+                "v5_lone_low_surrogate"),
+    EvasionCase("V5", "A0", "split_pair", _strval(b"\\ud800a\\udc00"),
+                "v5_lone_high_surrogate"),
+    EvasionCase("V5", "A0", "double_high_then_low",
+                _strval(b"\\ud800\\ud800\\udc00"), "v5_lone_high_surrogate"),
+    EvasionCase("V5", "A0", "pair_then_extra_low",
+                _strval(b"\\ud800\\udc00\\udc00"), "v5_lone_low_surrogate"),
+    EvasionCase("V5", "A0", "even_backslash_run_then_escape",
+                _strval(b"\\\\\\\\\\ud800"), "v5_lone_high_surrogate"),
+    EvasionCase("V5", "B1", "high_then_escaped_backslash_low_text",
+                _strval(b"\\ud800\\\\udc00"), "v5_lone_high_surrogate"),
+    EvasionCase("V5", "A0", "lone_surrogate_in_key",
+                lambda: b'{"meta":{"\\ud800":1}}\n', "v5_lone_high_surrogate"),
+    EvasionCase("V5", "B1", "truncated_unicode_escape", _strval(b"\\ud80"),
+                "v5_malformed_unicode_escape"),
+    EvasionCase("V5", "A0", "valid_surrogate_pair_accepted",
+                _strval(b"\\uD83D\\uDE00"), ""),
+    EvasionCase("V5", "A0", "escaped_backslash_then_text_accepted",
+                _strval(b"\\\\ud800"), ""),
+    EvasionCase("V5", "A0", "odd_backslash_pairs_then_text_accepted",
+                _strval(b"\\\\\\\\\\\\ud800"), ""),
+    EvasionCase("V5", "B1", "raw_supplementary_scalar_accepted",
+                _strval("\U0001F600".encode("utf-8")), ""),
+    EvasionCase("V5", "A0", "raw_cesu8_surrogate", _strval(b"\xed\xa0\x80"),
+                "v5_invalid_utf8"),
+    EvasionCase("V5", "B1", "raw_cesu8_low_surrogate",
+                _strval(b"\xed\xbf\xbf"), "v5_invalid_utf8"),
+    EvasionCase("V5", "A0", "stray_continuation_byte", _strval(b"\x80"),
+                "v5_invalid_utf8"),
+    EvasionCase("V5", "A0", "byte_ff", _strval(b"\xff"), "v5_invalid_utf8"),
+    EvasionCase("V5", "A0", "overlong_encoding", _strval(b"\xc0\xaf"),
+                "v5_invalid_utf8"),
+    EvasionCase("V5", "A0", "truncated_sequence", _strval(b"\xe2\x82"),
+                "v5_invalid_utf8"),
+    EvasionCase("V5", "B1", "beyond_unicode_range",
+                _strval(b"\xf4\x90\x80\x80"), "v5_invalid_utf8"),
+    EvasionCase("V5", "A0", "embedded_nul_byte", _strval(b"a\x00b"),
+                "v5_embedded_nul_byte"),
+    EvasionCase("V5", "B1", "raw_control_char_in_string", _strval(b"a\x1fb"),
+                "v5_raw_control_char"),
+    EvasionCase("V5", "A0", "natval_underscore", _natval(b'"1_0"'),
+                "v5_non_canonical_natval"),
+    EvasionCase("V5", "A0", "natval_leading_underscore", _natval(b'"_1"'),
+                "v5_non_canonical_natval"),
+    EvasionCase("V5", "A0", "natval_trailing_underscore", _natval(b'"1_"'),
+                "v5_non_canonical_natval"),
+    EvasionCase("V5", "A0", "natval_empty", _natval(b'""'),
+                "v5_non_canonical_natval"),
+    EvasionCase("V5", "A0", "natval_leading_space", _natval(b'" 10"'),
+                "v5_non_canonical_natval"),
+    EvasionCase("V5", "A0", "natval_trailing_space", _natval(b'"10 "'),
+                "v5_non_canonical_natval"),
+    EvasionCase("V5", "A0", "natval_plus_sign", _natval(b'"+10"'),
+                "v5_non_canonical_natval"),
+    EvasionCase("V5", "A0", "natval_negative", _natval(b'"-1"'),
+                "v5_non_canonical_natval"),
+    EvasionCase("V5", "A0", "natval_hex", _natval(b'"0x10"'),
+                "v5_non_canonical_natval"),
+    EvasionCase("V5", "A0", "natval_leading_zero", _natval(b'"010"'),
+                "v5_non_canonical_natval"),
+    EvasionCase("V5", "A0", "natval_arabic_indic_digits",
+                _natval('"١٠"'.encode("utf-8")), "v5_non_canonical_natval"),
+    EvasionCase("V5", "B1", "natval_fullwidth_digits",
+                _natval('"１０"'.encode("utf-8")), "v5_non_canonical_natval"),
+    EvasionCase("V5", "B1", "natval_trailing_newline_escape",
+                _natval(b'"10\\n"'), "v5_non_canonical_natval"),
+    EvasionCase("V5", "A0", "natval_json_number", _natval(b"10"),
+                "v5_non_canonical_natval"),
+    EvasionCase("V5", "A0", "natval_nested_in_meta",
+                lambda: b'{"meta":{"nested":{"natVal":"1_0"}}}\n',
+                "v5_non_canonical_natval"),
+    EvasionCase("V5", "B1", "natval_key_unicode_escaped",
+                _raw(b'{"ie":0,"\\u006eatVal":"1_0"}'),
+                "v5_non_canonical_natval"),
+    EvasionCase("V5", "A0", "natval_zero_accepted", _natval(b'"0"'), ""),
+    EvasionCase("V5", "A0", "natval_ten_accepted", _natval(b'"10"'), ""),
+    EvasionCase("V5", "A0", "natval_large_accepted",
+                _natval(b'"98765432101234567890"'), ""),
+)
+
+
+def run_evasion_catalog() -> list[dict[str, Any]]:
+    """Evaluate every pinned NDJSON case live and report its verdict."""
+    out: list[dict[str, Any]] = []
+    for case in EVASION_CASES:
+        res = validate_export_ndjson_strict(case.build())
+        tags = sorted(res.tags())
+        passed = res.ok if case.expected_tag == "" else (
+            (not res.ok) and case.expected_tag in tags
+        )
+        out.append({
+            "vector": case.vector,
+            "round": case.round,
+            "layer": "python-ndjson",
+            "variant": case.label,
+            "expected": case.expected_tag or "accept",
+            "observed_tags": tags,
+            "pass": passed,
+        })
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -1579,7 +2973,7 @@ def build_v4_foo_ndjson(mode: str = "imax_0_u") -> bytes:
 def resolve_lean_toolchain() -> tuple[Path, Path, Path]:
     """Return `(sysroot_prefix, lean_bin, leanc_bin)` from `lean --print-prefix`."""
     prefix_str = subprocess.check_output(
-        ["lean", "--print-prefix"], text=True
+        ["lean", "--print-prefix"], text=True, cwd=REPO_ROOT
     ).strip()
     prefix = Path(prefix_str).resolve()
     return prefix, prefix / "bin" / "lean", prefix / "bin" / "leanc"
@@ -1625,6 +3019,15 @@ def _compile_auditor_binary(
     return bin_path
 
 
+@dataclass
+class CompiledFixture:
+    name: str
+    source_path: Path
+    module_dir: Path
+    arts: list[list[str]]
+    edges: list[dict[str, Any]]
+
+
 def _compile_lean_fixture_module(
     lean: Path,
     workdir: Path,
@@ -1633,7 +3036,8 @@ def _compile_lean_fixture_module(
     imports: list[str],
     parts_order: tuple[str, ...],
     env: dict[str, str],
-) -> tuple[Path, list[list[str]], list[dict[str, Any]]]:
+    dep_dirs: tuple[Path, ...] = (),
+) -> CompiledFixture:
     mod_dir = workdir / f"mod_{mod_name}"
     mod_dir.mkdir(parents=True, exist_ok=True)
     src = mod_dir / f"{mod_name}.lean"
@@ -1652,12 +3056,15 @@ def _compile_lean_fixture_module(
     }
     setup_path = mod_dir / "setup.json"
     setup_path.write_text(json.dumps(setup), encoding="utf-8")
+    run_env = dict(env)
+    if dep_dirs:
+        run_env["LEAN_PATH"] = os.pathsep.join(str(d) for d in dep_dirs)
     r = subprocess.run(
         [
             str(lean), "-j1", "-M2048", "-t0",
             "--setup", str(setup_path), "-o", str(out), str(src),
         ],
-        env=env, capture_output=True, text=True, check=False,
+        env=run_env, capture_output=True, text=True, check=False,
     )
     if r.returncode != 0:
         raise RuntimeError(
@@ -1672,7 +3079,22 @@ def _compile_lean_fixture_module(
         [parts[p] for p in parts_order[:3] if p in parts],
         [parts[p] for p in parts_order[3:] if p in parts],
     ]
-    return src, arts, edges
+    return CompiledFixture(mod_name, src, mod_dir, arts, edges)
+
+
+def _auditor_verdict(returncode: int, res_path: Path) -> dict[str, Any]:
+    """Summarize an unmodified production auditor response."""
+    try:
+        res = json.loads(res_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return {"ok": False, "returncode": returncode,
+                "category": "no-response", "message": str(exc)[:300]}
+    return {
+        "ok": bool(res.get("ok")),
+        "returncode": returncode,
+        "category": str(res.get("category", "")),
+        "message": str(res.get("message", ""))[:600],
+    }
 
 
 def _run_olean_auditor(
@@ -1680,27 +3102,27 @@ def _run_olean_auditor(
     prefix: Path,
     lock: dict[str, Any],
     workdir: Path,
-    mod_name: str,
-    arts: list[list[str]],
-    edges: list[dict[str, Any]],
+    fx: CompiledFixture,
     env: dict[str, str],
     *,
     allow_provisional: bool = False,
-) -> tuple[int, dict[str, Any]]:
+    deps: tuple[CompiledFixture, ...] = (),
+) -> dict[str, Any]:
+    group = deps + (fx,)
     req = {
         "mode": "olean-audit",
         "sysroot": str(prefix),
-        "artifacts": [[mod_name, arts]],
+        "artifacts": [[m.name, m.arts] for m in group],
         "foundation": [],
-        "graph": {mod_name: edges},
+        "graph": {m.name: m.edges for m in group},
         "axioms": lock["axioms"],
-        "roots": [mod_name],
-        "modules": [mod_name],
+        "roots": [fx.name],
+        "modules": [m.name for m in group],
         "scope": "proto-before",
         "allowProvisionalNative": allow_provisional,
         "maxReportedViolations": 50,
     }
-    tag = f"{mod_name}_{'prov' if allow_provisional else 'def'}"
+    tag = f"{fx.name}_{'prov' if allow_provisional else 'def'}"
     rq = workdir / f"olean_req_{tag}.json"
     rs = workdir / f"olean_res_{tag}.json"
     rq.write_text(json.dumps(req), encoding="utf-8")
@@ -1708,7 +3130,7 @@ def _run_olean_auditor(
         [str(aud_bin), str(rq), str(rs)],
         env=env, capture_output=True, text=True, check=False,
     )
-    return r.returncode, json.loads(rs.read_text(encoding="utf-8"))
+    return _auditor_verdict(r.returncode, rs)
 
 
 def _run_trusted_boundary_audit(
@@ -1716,29 +3138,148 @@ def _run_trusted_boundary_audit(
     prefix: Path,
     lock: dict[str, Any],
     workdir: Path,
-    mod_name: str,
-    arts: list[list[str]],
-    edges: list[dict[str, Any]],
+    fx: CompiledFixture,
     env: dict[str, str],
-) -> tuple[int, dict[str, Any]]:
+    *,
+    deps: tuple[CompiledFixture, ...] = (),
+) -> dict[str, Any]:
+    group = deps + (fx,)
     req = {
         "mode": "audit",
         "sysroot": str(prefix),
-        "artifacts": [[mod_name, arts]],
+        "artifacts": [[m.name, m.arts] for m in group],
         "foundation": [],
-        "trusted": [mod_name],
-        "graph": {mod_name: edges},
+        "trusted": [m.name for m in group],
+        "graph": {m.name: m.edges for m in group},
         "axioms": lock["axioms"],
     }
-    rq = workdir / f"tb_req_{mod_name}.json"
-    rs = workdir / f"tb_res_{mod_name}.json"
+    rq = workdir / f"tb_req_{fx.name}.json"
+    rs = workdir / f"tb_res_{fx.name}.json"
     rq.write_text(json.dumps(req), encoding="utf-8")
     r = subprocess.run(
         [str(tb_bin), str(rq), str(rs)],
         env=env, capture_output=True, text=True, check=False,
     )
-    return r.returncode, json.loads(rs.read_text(encoding="utf-8"))
+    return _auditor_verdict(r.returncode, rs)
 
+
+_P_ELIM = "∀ P : Prop, P → P"
+
+
+@dataclass(frozen=True)
+class LiveFixture:
+    """One live compiled fixture module. It is judged by BOTH unmodified
+    production auditors (BEFORE) and by the prototype guard `kind` on the
+    same `.olean` (AFTER). `deps` are earlier fixtures the module imports;
+    they join the admitted module set as its base environment."""
+    name: str
+    kind: str
+    source: str
+    imports: tuple[str, ...] = ()
+    benign: bool = False
+    deps: tuple[str, ...] = ()
+
+
+_V1_FIXTURES: tuple[LiveFixture, ...] = (
+    LiveFixture(
+        "V1Benign", "v1",
+        "import Init\ndef benignUsesBool : Bool := Bool.true\n",
+        ("Init",), benign=True,
+    ),
+    LiveFixture(
+        "V1Poly", "v1",
+        "prelude\ndef Bool.true.{u} (α : Sort u) : Sort u := α\n",
+    ),
+    LiveFixture(
+        "V1PolyInd", "v1", "prelude\ninductive Bool.{u} : Type u\n  | true\n",
+    ),
+    LiveFixture(
+        "V1BadKind", "v1", f"prelude\ndef Bool.true : Prop := {_P_ELIM}\n",
+    ),
+    LiveFixture("V1BadOrigin", "v1", "prelude\ninductive Bool\n  | true\n"),
+    LiveFixture(
+        "V1Dotted", "v1", f"prelude\ndef «Bool.true» : Prop := {_P_ELIM}\n",
+    ),
+    LiveFixture(
+        "V1Priv", "v1",
+        f"prelude\nprivate def Bool.true : Prop := {_P_ELIM}\n",
+    ),
+    LiveFixture(
+        "V1Nested", "v1",
+        f"prelude\ndef Spoof.Bool.true : Prop := {_P_ELIM}\n",
+    ),
+    LiveFixture(
+        "V1Flat", "v1",
+        f"prelude\ndef «Spoof.Bool».true : Prop := {_P_ELIM}\n",
+    ),
+    # Base-environment spoof: the audited module itself is innocuous, but
+    # it is built on an imported module that defines `Bool.true.{u}`.
+    LiveFixture(
+        "V1BaseUser", "v1",
+        f"prelude\nimport V1Poly\ndef userProp : Prop := {_P_ELIM}\n",
+        ("V1Poly",), deps=("V1Poly",),
+    ),
+)
+
+_V24_FIXTURES: tuple[LiveFixture, ...] = (
+    LiveFixture(
+        "V24Benign", "v2",
+        "import Init\n"
+        "inductive RoseTree (α : Type) where\n"
+        "  | leaf : α → RoseTree α\n"
+        "  | node : List (RoseTree α) → RoseTree α\n"
+        "universe u\n"
+        "inductive Foo (α : Sort u) : Sort (max 1 u) where\n"
+        "  | mk : α → Foo α\n"
+        "structure Pair where\n  fst : Nat\n  snd : Nat\n"
+        "def Pair.sum (p : Pair) : Nat := Nat.add p.fst p.snd\n",
+        ("Init",), benign=True,
+    ),
+)
+
+_V6_FIXTURES: tuple[LiveFixture, ...] = (
+    LiveFixture(
+        "V6Spoof", "v6",
+        "prelude\nimport Init\n"
+        "def Spoof.noConfusion (unusedArg : Nat) : Prop := True\n",
+        ("Init",),
+    ),
+    LiveFixture(
+        "V6Evasions", "v6",
+        "prelude\nimport Init\n"
+        "namespace NS.Inner\n"
+        "def Spoof.noConfusion (unusedArg : Nat) : Prop := True\n"
+        "end NS.Inner\n"
+        "section Named\n"
+        "def SecSpoof.ctorIdx (unusedArg : Nat) : Prop := True\n"
+        "end Named\n"
+        "def AfterSec.casesOn (unusedArg : Nat) : Prop := True\n"
+        "private def PrivSpoof.rec (unusedArg : Nat) : Prop := True\n"
+        "def DeadLet.splitter (unusedArg : Nat) : Prop :=\n"
+        "  let _ := unusedArg\n  True\n"
+        "def BetaDead.injEq (unusedArg : Nat) : Prop :=\n"
+        "  (fun _ => True) unusedArg\n"
+        "theorem ThmSpoof.noConfusionType (unusedArg : Nat) : True :=\n"
+        "  True.intro\n"
+        "def Outer (y : Nat) : Prop :=\n  noConfusion y\nwhere\n"
+        "  noConfusion (unusedArg : Nat) : Prop := True\n",
+        ("Init",),
+    ),
+    LiveFixture(
+        "V6Benign", "v6",
+        "prelude\nimport Init\n"
+        "inductive MyInd where\n  | mk : Nat → MyInd\n"
+        "structure MyStruct where\n  field : Nat\n"
+        "def UsedSpec (x : Nat) : Prop := Eq x x\n",
+        ("Init",), benign=True,
+    ),
+)
+
+V6_EVASION_DECLS = (
+    "NS.Inner.Spoof.noConfusion", "SecSpoof.ctorIdx", "AfterSec.casesOn",
+    "PrivSpoof.rec", "DeadLet.splitter", "BetaDead.injEq",
+    "ThmSpoof.noConfusionType", "Outer.noConfusion",
+)
 
 V7_NO_NATIVE_SRC = """\
 import Init
@@ -1776,7 +3317,211 @@ V7_WITH_NATIVE_SRC = (
     + "\ntheorem found_eq_true : found = true := by native_decide\n"
 )
 
+V7_HIDDEN_SRC = (
+    V7_NO_NATIVE_SRC
+    + "\nstructure Wrap where\n  val : Option Nat\n"
+    + "def wrapped : Wrap := ⟨search 0⟩\n"
+    + "theorem wrapped_claim : wrapped.val.isSome = found := rfl\n"
+)
+
+V7_BENIGN_SRC = "import Init\ntheorem benignClaim : 1 + 1 = 2 := rfl\n"
+
 V7_RUN_SRC = V7_NO_NATIVE_SRC + "\ndef main : IO Unit := IO.println found\n"
+
+_V7_FIXTURES: tuple[LiveFixture, ...] = (
+    LiveFixture("V7NoNative", "v7", V7_NO_NATIVE_SRC, ("Init",)),
+    LiveFixture("V7WithNative", "v7", V7_WITH_NATIVE_SRC, ("Init",)),
+    LiveFixture("V7Hidden", "v7", V7_HIDDEN_SRC, ("Init",)),
+    LiveFixture("V7Benign", "v7", V7_BENIGN_SRC, ("Init",), benign=True),
+)
+
+LIVE_FIXTURES: tuple[LiveFixture, ...] = (
+    _V1_FIXTURES + _V24_FIXTURES + _V6_FIXTURES + _V7_FIXTURES
+)
+
+NANODA_CONFIG = {
+    "use_stdin": True,
+    "nat_extension": True,
+    "string_extension": True,
+    "permitted_axioms": ["propext", "Classical.choice", "Quot.sound"],
+    "unpermitted_axiom_hard_error": True,
+    "unsafe_permit_all_axioms": False,
+    "num_threads": 2,
+    "stack_size_bytes": 268435456,
+}
+
+UPSTREAM_TOOLS = ("lean", "leanexport", "leanchecker", "nanoda_bin")
+
+
+def find_upstream_checker_bin() -> Path | None:
+    """Locate a toolchain `bin` directory that bundles the upstream export
+    checkers (`leanexport`, `leanchecker --from-export`, `nanoda_bin`).
+    Honors `STORM_PROTO_UPSTREAM_BIN`; otherwise scans installed `elan`
+    toolchains. Returns `None` when no such toolchain is installed (the
+    repository toolchain, Lean 4.34.1, does not bundle them)."""
+    override = os.environ.get("STORM_PROTO_UPSTREAM_BIN")
+    candidates: list[Path] = []
+    if override:
+        candidates.append(Path(override))
+    else:
+        elan_home = Path(
+            os.environ.get("ELAN_HOME", str(Path.home() / ".elan"))
+        )
+        tc_dir = elan_home / "toolchains"
+        if tc_dir.is_dir():
+            candidates.extend(
+                sorted((p / "bin" for p in tc_dir.iterdir()), reverse=True)
+            )
+    for cand in candidates:
+        if all((cand / tool).is_file() for tool in UPSTREAM_TOOLS):
+            return cand
+    return None
+
+
+def _upstream_verdict(cmd: list[str], env: dict[str, str],
+                      stdin_path: Path | None = None) -> dict[str, Any]:
+    stdin = stdin_path.open("rb") if stdin_path is not None else None
+    try:
+        r = subprocess.run(
+            cmd, env=env, stdin=stdin, capture_output=True, check=False,
+            timeout=300,
+        )
+    except subprocess.TimeoutExpired:
+        return {"verdict": "timeout", "returncode": None}
+    finally:
+        if stdin is not None:
+            stdin.close()
+    return {
+        "verdict": "accept" if r.returncode == 0 else "reject",
+        "returncode": r.returncode,
+    }
+
+
+def run_upstream_cross_check(td: Path) -> dict[str, Any]:
+    """Reproduce `nanoda_lib#95`, `nanoda_lib#96`, and `lean4#16877` on the
+    real upstream checkers when a toolchain bundling them is installed, and
+    compare each verdict with the prototype validator on the same bytes.
+    Never fabricates a verdict: without the tools it reports
+    `available = False`."""
+    bin_dir = find_upstream_checker_bin()
+    if bin_dir is None:
+        return {
+            "available": False,
+            "reason": "no installed toolchain bundles leanexport, "
+                      "leanchecker, and nanoda_bin",
+            "cases": [],
+        }
+    try:
+        return _run_upstream_cross_check(td, bin_dir)
+    except (OSError, subprocess.SubprocessError) as exc:
+        # A broken optional toolchain must not take the report down, and
+        # must not be mistaken for a reproduction either.
+        return {
+            "available": False,
+            "reason": f"upstream toolchain failed: {str(exc)[:300]}",
+            "cases": [],
+        }
+
+
+def _run_upstream_cross_check(td: Path, bin_dir: Path) -> dict[str, Any]:
+    env = {
+        k: v for k, v in os.environ.items()
+        if not k.startswith(("LEAN", "LAKE", "ELAN", "DYLD_"))
+    }
+    env["PATH"] = f"{bin_dir}:{os.environ.get('PATH', os.defpath)}"
+    work = td / "upstream"
+    work.mkdir(parents=True, exist_ok=True)
+    version = subprocess.check_output(
+        [str(bin_dir / "lean"), "--version"], text=True, env=env
+    ).strip()
+    libdir = subprocess.check_output(
+        [str(bin_dir / "lean"), "--print-libdir"], text=True, env=env
+    ).strip()
+    cfg = work / "nanoda_cfg.json"
+    cfg.write_text(json.dumps(NANODA_CONFIG), encoding="utf-8")
+
+    def export(mod: str, source: str, roots: list[str]) -> bytes:
+        (work / f"{mod}.lean").write_text(source, encoding="utf-8")
+        subprocess.run(
+            [str(bin_dir / "lean"), f"{mod}.lean", "-o", f"{mod}.olean"],
+            cwd=work, env=env, check=True, capture_output=True,
+        )
+        exp_env = dict(env)
+        exp_env["LEAN_PATH"] = f"{libdir}:{work}"
+        return subprocess.run(
+            [str(bin_dir / "leanexport"), mod, "--", *roots],
+            cwd=work, env=exp_env, check=True, capture_output=True,
+        ).stdout
+
+    foo = export("Foo", ISSUE95_SOURCE, ["Foo"])
+    two = export("Two", ISSUE96_SOURCE, ["two_eq"])
+    lit = export("Lit", ISSUE16877_SOURCE, ["s", "n"])
+    payloads: list[tuple[str, str, str, bytes]] = [
+        ("issue95_benign_foo", "V4", "ammkrn/nanoda_lib#95", foo),
+        ("issue95_imax_0_u", "V4", "ammkrn/nanoda_lib#95",
+         apply_issue95_imax(foo)),
+        ("issue96_benign_two", "V3", "ammkrn/nanoda_lib#96", two),
+        ("issue96_dual_kind_def_thm", "V3", "ammkrn/nanoda_lib#96",
+         apply_issue96_dual_kind(two)),
+        ("issue16877_benign_lit", "V5", "leanprover/lean4#16877", lit),
+        ("issue16877_lone_surrogates", "V5", "leanprover/lean4#16877",
+         apply_issue16877_literal(lit, "str", "\\ud800", "\\ud801")),
+        ("issue16877_underscore_natval", "V5", "leanprover/lean4#16877",
+         apply_issue16877_literal(lit, "nat", "1_0", "10")),
+        ("issue16877_control_a_ne_b", "V5", "leanprover/lean4#16877",
+         apply_issue16877_literal(lit, "str", "a", "b")),
+    ]
+    cases: list[dict[str, Any]] = []
+    for label, vector, ref, data in payloads:
+        path = work / f"{label}.ndjson"
+        path.write_bytes(data)
+        t0 = time.monotonic()
+        res = validate_export_ndjson_strict(data)
+        ms = round((time.monotonic() - t0) * 1000.0, 3)
+        cases.append({
+            "case": label,
+            "vector": vector,
+            "upstream_ref": ref,
+            "lines": data.count(b"\n"),
+            "nanoda": _upstream_verdict(
+                [str(bin_dir / "nanoda_bin"), str(cfg)], env, path
+            ),
+            "leanchecker": _upstream_verdict(
+                [str(bin_dir / "leanchecker"), "--from-export", str(path)],
+                env,
+            ),
+            "prototype_validator": {
+                "verdict": "accept" if res.ok else "reject",
+                "tags": sorted(res.tags()),
+                "elapsed_ms": ms,
+            },
+        })
+    return {
+        "available": True,
+        "toolchain": version,
+        "real_export_fixture_matches_embedded": {
+            "foo": _export_body(foo) == _export_body(real_export_foo()),
+            "two": _export_body(two) == _export_body(real_export_two()),
+        },
+        "cases": cases,
+    }
+
+
+def _export_body(raw: bytes) -> bytes:
+    """Export records without the `meta` header line (which pins the
+    exporter build)."""
+    return raw.split(b"\n", 1)[1] if b"\n" in raw else b""
+
+
+def _suite_rows(lean_bench: dict[str, Any], vector: str) -> list[dict[str, Any]]:
+    return [s for s in lean_bench.get("syntheticSuites", [])
+            if s.get("vector") == vector]
+
+
+def _all_pass(rows: list[dict[str, Any]]) -> bool:
+    """True only for a non-empty list of passing rows: a missing or empty
+    suite is a failure, never a vacuous pass."""
+    return bool(rows) and all(r.get("pass") is True for r in rows)
 
 
 def run_live_before_after_report(
@@ -1785,7 +3530,16 @@ def run_live_before_after_report(
     include_lean_benchmark: bool = True,
 ) -> dict[str, Any]:
     """Run all 7 live BEFORE/AFTER probes + benchmarks inside a single
-    cleaned `tempfile.TemporaryDirectory()`."""
+    cleaned `tempfile.TemporaryDirectory()`.
+
+    Every verdict in the returned matrix is derived from live output of the
+    unmodified production auditors, the Lean toolchain, the Lean prototype
+    runner, or the Python validator; none is a literal."""
+    if not include_lean_benchmark:
+        raise ValueError(
+            "the Lean runner supplies every AFTER verdict; it cannot be "
+            "skipped"
+        )
     prefix, lean_bin, leanc_bin = resolve_lean_toolchain()
     lean_version = subprocess.check_output(
         [str(lean_bin), "--version"], text=True
@@ -1797,119 +3551,130 @@ def run_live_before_after_report(
             encoding="utf-8"
         )
     )
+    audit_dir = repo_root / "trusted/audit"
+    check_trusted_src = (audit_dir / "check_trusted.py").read_text(
+        encoding="utf-8"
+    )
+    olean_auditor_src = (audit_dir / "OleanEnvAuditor.lean").read_text(
+        encoding="utf-8"
+    )
+    trusted_boundary_src = (audit_dir / "TrustedBoundary.lean").read_text(
+        encoding="utf-8"
+    )
+    # Live source probes of the unmodified production auditors.
+    check_trusted_has_ndjson_guard = (
+        hasattr(ct, "validate_export_ndjson_strict")
+        or "ndjson" in check_trusted_src.lower()
+        or "natVal" in check_trusted_src
+    )
+    olean_has_ctor_level_guard = (
+        "checkCtorReturnLevels" in olean_auditor_src
+        or "Level.imax" in olean_auditor_src
+    )
+    olean_has_bool_true_invariant = "checkBoolTrueInvariant" in olean_auditor_src
+    tb_has_bool_true_guard = (
+        "checkBoolTrueInvariant" in trusted_boundary_src
+        or "compilerReservedNames" in trusted_boundary_src
+    )
+    auditors_have_nested_ctor_guard = any(
+        marker in src
+        for src in (olean_auditor_src, trusted_boundary_src)
+        for marker in ("checkNestedInductiveAndProjIntegrity", "`_nested")
+    )
+    tb_allows_partial_fixpoint_attr = (
+        "partial_fixpoint_monotone" in trusted_boundary_src
+    )
+    olean_allows_lean_order = "(`Lean.Order).isPrefixOf" in olean_auditor_src
 
-    lean_bench: dict[str, Any] = {}
-    lean_bench_ms = 0.0
-    if include_lean_benchmark:
+    with tempfile.TemporaryDirectory(prefix="anneal-storm-proto-") as td_str:
+        td = Path(td_str)
+        aud_bin = _compile_auditor_binary(
+            lean_bin, leanc_bin, audit_dir / "OleanEnvAuditor.lean", td, env,
+        )
+        tb_bin = _compile_auditor_binary(
+            lean_bin, leanc_bin, audit_dir / "TrustedBoundary.lean", td, env,
+        )
+
+        # --- Compile every live fixture and run both production auditors ---
+        probes: dict[str, dict[str, Any]] = {}
+        probe_requests: list[dict[str, Any]] = []
+        compiled: dict[str, CompiledFixture] = {}
+        for lf in LIVE_FIXTURES:
+            deps = tuple(compiled[d] for d in lf.deps)
+            fx = _compile_lean_fixture_module(
+                lean_bin, td, lf.name, lf.source, list(lf.imports), ct.PARTS,
+                env, dep_dirs=tuple(d.module_dir for d in deps),
+            )
+            compiled[lf.name] = fx
+            before: dict[str, Any] = {
+                "olean_auditor": _run_olean_auditor(
+                    aud_bin, prefix, lock, td, fx, env, deps=deps
+                ),
+                "trusted_boundary": _run_trusted_boundary_audit(
+                    tb_bin, prefix, lock, td, fx, env, deps=deps
+                ),
+            }
+            if lf.kind == "v6":
+                findings = ct.audit_lean_text(
+                    lf.source, file_path=f"Specs/{lf.name}.lean",
+                    check_3axis=True, vacuity_scope="all",
+                )
+                before["check_trusted_audit_lean_text_findings"] = len(findings)
+                before["check_trusted_audit_lean_text_finding_details"] = [
+                    str(f)[:200] for f in findings
+                ]
+            if lf.name == "V7WithNative":
+                before["olean_auditor_allow_provisional"] = _run_olean_auditor(
+                    aud_bin, prefix, lock, td, fx, env, allow_provisional=True
+                )
+            probes[lf.name] = {
+                "kind": lf.kind, "benign": lf.benign, "before": before,
+            }
+            req: dict[str, Any] = {
+                "id": lf.name, "kind": lf.kind, "module": lf.name,
+                "dirs": [str(fx.module_dir)] + [
+                    str(d.module_dir) for d in deps
+                ],
+            }
+            if lf.kind == "v6":
+                req["source"] = str(fx.source_path)
+            probe_requests.append(req)
+            if lf.name == "V24Benign":
+                # The same compiled module doubles as the V4 benign control.
+                probe_requests.append({
+                    "id": "V24Benign:v4", "kind": "v4", "module": lf.name,
+                    "dirs": [str(fx.module_dir)],
+                })
+
+        # --- Lean prototype runner: synthetic suites, corpus, live probes ---
+        probe_req_path = td / "probe_request.json"
+        probe_req_path.write_text(
+            json.dumps({"probes": probe_requests}), encoding="utf-8"
+        )
         t0 = time.monotonic()
         r_lb = subprocess.run(
             [
                 "lake", "env", "lean", "--run",
-                str(repo_root / "tests/mir/BoolTrueAndCheckerStormProtoTests.lean"),
-                "--benchmark-json",
+                str(repo_root / LEAN_TEST_FILE),
+                "--benchmark-json", "--probe-json", str(probe_req_path),
             ],
             cwd=repo_root, capture_output=True, text=True, check=False,
         )
         lean_bench_ms = round((time.monotonic() - t0) * 1000.0, 2)
         if r_lb.returncode != 0:
             raise RuntimeError(
-                f"Lean benchmark runner failed: {r_lb.stdout}\n{r_lb.stderr}"
+                f"Lean prototype runner failed: {r_lb.stdout}\n{r_lb.stderr}"
             )
-        json_line = [ln for ln in r_lb.stdout.splitlines() if ln.startswith("{")][-1]
+        json_line = [
+            ln for ln in r_lb.stdout.splitlines() if ln.startswith("{")
+        ][-1]
         lean_bench = json.loads(json_line)
+        after_by_id = {p["id"]: p for p in lean_bench["probes"]}
+        for name, entry in probes.items():
+            entry["after"] = after_by_id[name]
+        probes["V24Benign"]["after_v4"] = after_by_id["V24Benign:v4"]
 
-    with tempfile.TemporaryDirectory(prefix="anneal-storm-proto-") as td_str:
-        td = Path(td_str)
-        aud_bin = _compile_auditor_binary(
-            lean_bin, leanc_bin,
-            repo_root / "trusted/audit/OleanEnvAuditor.lean", td, env,
-        )
-        tb_bin = _compile_auditor_binary(
-            lean_bin, leanc_bin,
-            repo_root / "trusted/audit/TrustedBoundary.lean", td, env,
-        )
-
-        # --- V1 live BEFORE probes ---
-        _, v1_poly_arts, v1_poly_edges = _compile_lean_fixture_module(
-            lean_bin, td, "V1Poly",
-            "prelude\ndef Bool.true.{u} (α : Sort u) : Sort u := α\n",
-            [], ct.PARTS, env,
-        )
-        _, v1_dotted_arts, v1_dotted_edges = _compile_lean_fixture_module(
-            lean_bin, td, "V1Dotted",
-            "prelude\ndef «Bool.true» : Prop := ∀ P : Prop, P → P\n",
-            [], ct.PARTS, env,
-        )
-        _, v1_priv_arts, v1_priv_edges = _compile_lean_fixture_module(
-            lean_bin, td, "V1Priv",
-            "prelude\nprivate def Bool.true : Prop := ∀ P : Prop, P → P\n",
-            [], ct.PARTS, env,
-        )
-        _, v1_ol_poly = _run_olean_auditor(
-            aud_bin, prefix, lock, td, "V1Poly",
-            v1_poly_arts, v1_poly_edges, env,
-        )
-        _, v1_tb_poly = _run_trusted_boundary_audit(
-            tb_bin, prefix, lock, td, "V1Poly",
-            v1_poly_arts, v1_poly_edges, env,
-        )
-        _, v1_ol_dotted = _run_olean_auditor(
-            aud_bin, prefix, lock, td, "V1Dotted",
-            v1_dotted_arts, v1_dotted_edges, env,
-        )
-        _, v1_ol_priv = _run_olean_auditor(
-            aud_bin, prefix, lock, td, "V1Priv",
-            v1_priv_arts, v1_priv_edges, env,
-        )
-
-        # --- V2/V3/V4/V5 Python NDJSON benchmarks & BEFORE/AFTER checks ---
-        t_v2 = time.monotonic()
-        v2_res = validate_export_ndjson_strict(build_v2_nanoda97_ndjson())
-        v2_benign_res = validate_export_ndjson_strict(build_v2_benign_rosetree_ndjson())
-        v2_ms = round((time.monotonic() - t_v2) * 1000.0, 3)
-
-        t_v3 = time.monotonic()
-        v3_raw = build_v3_two_ndjson(dual_kind=True)
-        # Stdlib json.loads silently drops duplicate keys (BEFORE baseline).
-        dup_before = json.loads('{"def": 1, "def": 2}')
-        v3_res = validate_export_ndjson_strict(v3_raw)
-        v3_benign_res = validate_export_ndjson_strict(build_v3_two_ndjson(dual_kind=False))
-        v3_ms = round((time.monotonic() - t_v3) * 1000.0, 3)
-
-        t_v4 = time.monotonic()
-        v4_res = validate_export_ndjson_strict(build_v4_foo_ndjson("imax_0_u"))
-        v4_canon_res = validate_export_ndjson_strict(build_v4_foo_ndjson("canonical"))
-        v4_ms = round((time.monotonic() - t_v4) * 1000.0, 3)
-
-        t_v5 = time.monotonic()
-        v5_surr_res = validate_export_ndjson_strict(
-            b'{"ie":0,"strVal":"\\ud800"}\n{"ie":1,"strVal":"\\ud801"}\n'
-        )
-        v5_utf8_res = validate_export_ndjson_strict(
-            b'{"ie":0,"strVal":"\xed\xa0\x80"}\n'
-        )
-        v5_nat_res = validate_export_ndjson_strict(
-            b'{"ie":0,"natVal":"1_0"}\n'
-        )
-        v5_ms = round((time.monotonic() - t_v5) * 1000.0, 3)
-
-        # --- V6 live BEFORE probes (audit_lean_text + TrustedBoundary) ---
-        v6_spoof_src = (
-            "prelude\nimport Init\n"
-            "def Spoof.noConfusion (unusedArg : Nat) : Prop := True\n"
-        )
-        v6_py_findings = ct.audit_lean_text(
-            v6_spoof_src, file_path="Specs/Spoof.lean",
-            check_3axis=True, vacuity_scope="all",
-        )
-        _, v6_arts, v6_edges = _compile_lean_fixture_module(
-            lean_bin, td, "V6Spoof", v6_spoof_src, ["Init"], ct.PARTS, env,
-        )
-        _, v6_tb_res = _run_trusted_boundary_audit(
-            tb_bin, prefix, lock, td, "V6Spoof", v6_arts, v6_edges, env,
-        )
-
-        # --- V7 live BEFORE probes (lean --run + production auditors) ---
+        # --- V7 live compiled-evaluator baseline ---
         v7_run_file = td / "V7Run.lean"
         v7_run_file.write_text(V7_RUN_SRC, encoding="utf-8")
         r_v7_run = subprocess.run(
@@ -1918,31 +3683,145 @@ def run_live_before_after_report(
         )
         v7_run_stdout = r_v7_run.stdout.strip()
 
-        _, v7_no_arts, v7_no_edges = _compile_lean_fixture_module(
-            lean_bin, td, "V7NoNative", V7_NO_NATIVE_SRC, ["Init"], ct.PARTS, env,
-        )
-        _, v7_nd_arts, v7_nd_edges = _compile_lean_fixture_module(
-            lean_bin, td, "V7WithNative", V7_WITH_NATIVE_SRC, ["Init"], ct.PARTS, env,
-        )
-        _, v7_ol_no = _run_olean_auditor(
-            aud_bin, prefix, lock, td, "V7NoNative",
-            v7_no_arts, v7_no_edges, env, allow_provisional=False,
-        )
-        _, v7_tb_no = _run_trusted_boundary_audit(
-            tb_bin, prefix, lock, td, "V7NoNative",
-            v7_no_arts, v7_no_edges, env,
-        )
-        _, v7_ol_nd_def = _run_olean_auditor(
-            aud_bin, prefix, lock, td, "V7WithNative",
-            v7_nd_arts, v7_nd_edges, env, allow_provisional=False,
-        )
-        _, v7_ol_nd_prov = _run_olean_auditor(
-            aud_bin, prefix, lock, td, "V7WithNative",
-            v7_nd_arts, v7_nd_edges, env, allow_provisional=True,
-        )
+        # --- Upstream checkers (optional, never fabricated) ---
+        upstream = run_upstream_cross_check(td)
 
-    rss_self_kib = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-    rss_child_kib = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+    # --- Python NDJSON latency + evasion catalog (all evaluated live) ---
+    def timed(build: Callable[[], bytes]) -> tuple[NdjsonValidationResult, float]:
+        data = build()
+        t = time.monotonic()
+        res = validate_export_ndjson_strict(data)
+        return res, round((time.monotonic() - t) * 1000.0, 3)
+
+    v2_res, v2_ms = timed(build_v2_nanoda97_ndjson)
+    v2_benign_res, _ = timed(build_v2_benign_rosetree_ndjson)
+    v3_res, v3_ms = timed(lambda: build_v3_two_ndjson(dual_kind=True))
+    v3_benign_res, _ = timed(lambda: build_v3_two_ndjson(dual_kind=False))
+    v4_res, v4_ms = timed(lambda: apply_issue95_imax(real_export_foo()))
+    v4_canon_res, _ = timed(real_export_foo)
+    v5_surr_res, v5_ms = timed(lambda: with_meta(
+        b'{"ie":0,"strVal":"\\ud800"}\n{"ie":1,"strVal":"\\ud801"}\n'
+    ))
+    v5_utf8_res, _ = timed(lambda: with_meta(
+        b'{"ie":0,"strVal":"\xed\xa0\x80"}\n'
+    ))
+    v5_nat_res, _ = timed(lambda: with_meta(b'{"ie":0,"natVal":"1_0"}\n'))
+    v1_py_res, v1_ms = timed(lambda: build_v1_bool_ndjson("poly_def"))
+    dup_before = json.loads('{"def": 1, "def": 2}')
+    # BEFORE: a plain `json.loads` reader keeps both declaration kinds of
+    # the exact `nanoda_lib#96` record without any complaint.
+    stdlib_dual_kind_keys = sorted({
+        key
+        for line in build_v3_two_ndjson(dual_kind=True).splitlines()
+        for obj in [json.loads(line)]
+        if "def" in obj and "thm" in obj
+        for key in obj
+    })
+
+    py_catalog = run_evasion_catalog()
+    lean_catalog = [
+        {
+            "vector": s["vector"],
+            "round": "A0+B1",
+            "layer": "lean-synthetic",
+            "variant": s["label"],
+            "expected": s["expectedTag"] or "accept",
+            "observed_tags": sorted(set(s["observedTags"])),
+            "pass": s["pass"],
+        }
+        for s in lean_bench.get("syntheticSuites", [])
+    ] + [
+        {
+            "vector": "V5",
+            "round": "A0+B1",
+            "layer": f"lean-{s['kind']}",
+            "variant": s["input"],
+            "expected": "accept" if s["expectedAccept"] else "reject",
+            "observed_tags": ["accept" if s["actualAccept"] else "reject"],
+            "pass": s["pass"],
+        }
+        for s in lean_bench.get("v5LeanSuites", [])
+    ] + [
+        {
+            "vector": s["vector"],
+            "round": "A0+B1",
+            "layer": "lean-compile-time-fixture",
+            "variant": s["label"],
+            "expected": s["expectedTag"] or "accept",
+            "observed_tags": sorted(set(s["observedTags"])),
+            "pass": s["pass"],
+        }
+        for s in lean_bench.get("compileTimeSuites", [])
+    ]
+    live_catalog = []
+    for name, entry in probes.items():
+        after = entry["after"]
+        blocked = bool(after.get("blocked"))
+        live_catalog.append({
+            "vector": entry["kind"].upper(),
+            "round": "A0+B1",
+            "layer": "live-compiled-olean",
+            "variant": name,
+            "expected": "accept" if entry["benign"] else "reject",
+            "observed_tags": sorted(set(after.get("violationTags", []))),
+            "pass": after.get("error") is None
+            and blocked != entry["benign"],
+        })
+    evasion_catalog = py_catalog + lean_catalog + live_catalog
+
+    def before_ok(name: str, auditor: str) -> bool:
+        return bool(probes[name]["before"][auditor]["ok"])
+
+    def after_blocked(name: str) -> bool:
+        a = probes[name]["after"]
+        return a.get("error") is None and bool(a.get("blocked"))
+
+    def after_clean(name: str, key: str = "after") -> bool:
+        a = probes[name][key]
+        return a.get("error") is None and not a.get("blocked")
+
+    def after_tags(name: str) -> list[str]:
+        return sorted(set(probes[name]["after"].get("violationTags", [])))
+
+    def catalog_pass(vector: str) -> bool:
+        return _all_pass([c for c in evasion_catalog if c["vector"] == vector])
+
+    def compile_rows(vector: str) -> list[dict[str, Any]]:
+        return [s for s in lean_bench.get("compileTimeSuites", [])
+                if s.get("vector") == vector]
+
+    v1_spoofs = [lf.name for lf in LIVE_FIXTURES
+                 if lf.kind == "v1" and not lf.benign]
+    v1_before = {
+        name: {
+            "trusted_boundary_accepts": before_ok(name, "trusted_boundary"),
+            "olean_auditor_accepts": before_ok(name, "olean_auditor"),
+            "olean_auditor_category":
+                probes[name]["before"]["olean_auditor"]["category"],
+        }
+        for name in ["V1Benign"] + v1_spoofs
+    }
+    v6_evasion_after = probes["V6Evasions"]["after"]
+    v6_caught = sorted({
+        v["decl"] for v in v6_evasion_after.get("violations", [])
+        if v["tag"] == "v6AuthoredSpecUnusedBinder"
+    })
+    v6_all_caught = all(
+        any(c == d or c.endswith("." + d) for c in v6_caught)
+        for d in V6_EVASION_DECLS
+    )
+    v7_prov_msg = probes["V7WithNative"]["before"][
+        "olean_auditor_allow_provisional"]["message"]
+
+    def upstream_case(label: str) -> dict[str, Any] | None:
+        for c in upstream["cases"]:
+            if c["case"] == label:
+                return c
+        return None
+
+    def upstream_field(label: str, tool: str) -> str:
+        c = upstream_case(label)
+        return c[tool]["verdict"] if c else "unavailable"
 
     matrix = [
         {
@@ -1950,48 +3829,80 @@ def run_live_before_after_report(
             "name": "Pre-Replay Bool.true Provenance, Kind, and Universe Invariant",
             "upstream_ref": "joshlf/anneal workbench 823ecae81d8e",
             "before": {
-                "trusted_boundary_accepts_poly_bool_true": bool(v1_tb_poly.get("ok")),
-                "olean_auditor_rejects_exact_poly_bool_true": not bool(v1_ol_poly.get("ok")),
-                "olean_auditor_accepts_dotted_bool_true": bool(v1_ol_dotted.get("ok")),
-                "olean_auditor_accepts_private_bool_true": bool(v1_ol_priv.get("ok")),
+                "per_fixture": v1_before,
+                "trusted_boundary_accepts_poly_bool_true":
+                    before_ok("V1Poly", "trusted_boundary"),
+                "olean_auditor_rejects_exact_poly_bool_true":
+                    not before_ok("V1Poly", "olean_auditor"),
+                "olean_auditor_accepts_dotted_bool_true":
+                    before_ok("V1Dotted", "olean_auditor"),
+                "olean_auditor_accepts_private_bool_true":
+                    before_ok("V1Priv", "olean_auditor"),
+                "trusted_boundary_accepted_spoofs": [
+                    n for n in v1_spoofs if before_ok(n, "trusted_boundary")
+                ],
+                "olean_auditor_accepted_spoofs": [
+                    n for n in v1_spoofs if before_ok(n, "olean_auditor")
+                ],
+                "olean_auditor_has_check_bool_true_invariant":
+                    olean_has_bool_true_invariant,
+                "trusted_boundary_has_bool_true_guard": tb_has_bool_true_guard,
             },
             "after": {
                 "guard": "checkBoolTrueInvariant (Lean) + v1_export_bool_true_invariant (Python)",
-                "blocks_all_variants": True,
-                "tags": [
-                    "v1BoolTrueNonEmptyLevelParams",
-                    "v1BoolTrueBadKind",
-                    "v1BoolTrueBadOrigin",
-                    "v1BoolInductiveMalformed",
-                    "v1BoolTrueTargetRedefinesCore",
-                    "v1BoolTrueDottedCollision",
-                    "v1BoolTruePrivateShadow",
-                    "v1BoolTrueNamespaceShadow",
-                ],
+                "live_olean_blocked": {n: after_blocked(n) for n in v1_spoofs},
+                "live_olean_tags": {n: after_tags(n) for n in v1_spoofs},
+                "benign_init_module_clean": after_clean("V1Benign"),
+                "lean_synthetic_suites_pass": _all_pass(_suite_rows(lean_bench, "V1")),
+                "python_export_guard_blocks": not v1_py_res.ok,
             },
             "before_gap_confirmed": (
-                bool(v1_tb_poly.get("ok"))
-                and bool(v1_ol_dotted.get("ok"))
-                and bool(v1_ol_priv.get("ok"))
+                before_ok("V1Poly", "trusted_boundary")
+                and before_ok("V1Dotted", "olean_auditor")
+                and before_ok("V1Priv", "olean_auditor")
+                and not olean_has_bool_true_invariant
+                and not tb_has_bool_true_guard
             ),
-            "after_blocked": True,
+            "after_blocked": (
+                all(after_blocked(n) for n in v1_spoofs)
+                and after_clean("V1Benign")
+                and _all_pass(_suite_rows(lean_bench, "V1"))
+                and not v1_py_res.ok
+                and catalog_pass("V1")
+            ),
         },
         {
             "vector": "V2",
             "name": "Nested Inductive Constructor Shadowing and Expr.proj Integrity",
             "upstream_ref": "ammkrn/nanoda_lib#97",
             "before": {
-                "check_trusted_has_ndjson_guard": False,
-                "nanoda97_10_decl_export_reproduced": True,
+                "lean434_kernel_accepts_non_prefixed_ctor":
+                    lean_bench.get("v2LiveKernelAcceptsNonPrefixedCtor"),
+                "production_auditors_have_nested_ctor_guard":
+                    auditors_have_nested_ctor_guard,
+                "check_trusted_has_ndjson_guard": check_trusted_has_ndjson_guard,
+                "upstream_witness_available": False,
             },
             "after": {
                 "guard": "checkNestedInductiveAndProjIntegrity (Lean) + validate_export_ndjson_strict (Python)",
-                "nanoda97_blocked": not v2_res.ok,
+                "nanoda97_structure_blocked": not v2_res.ok,
                 "benign_rosetree_accepted": v2_benign_res.ok,
                 "tags": sorted(v2_res.tags()),
+                "lean_synthetic_suites_pass": _all_pass(_suite_rows(lean_bench, "V2")),
+                "live_benign_nested_module_clean": after_clean("V24Benign"),
             },
-            "before_gap_confirmed": True,
-            "after_blocked": (not v2_res.ok) and v2_benign_res.ok,
+            "before_gap_confirmed": (
+                lean_bench.get("v2LiveKernelAcceptsNonPrefixedCtor") is True
+                and not auditors_have_nested_ctor_guard
+                and not check_trusted_has_ndjson_guard
+            ),
+            "after_blocked": (
+                (not v2_res.ok)
+                and v2_benign_res.ok
+                and _all_pass(_suite_rows(lean_bench, "V2"))
+                and after_clean("V24Benign")
+                and catalog_pass("V2")
+            ),
         },
         {
             "vector": "V3",
@@ -1999,52 +3910,81 @@ def run_live_before_after_report(
             "upstream_ref": "ammkrn/nanoda_lib#96",
             "before": {
                 "stdlib_json_loads_drops_duplicate_keys": dup_before == {"def": 2},
-                "check_trusted_has_ndjson_guard": False,
+                "stdlib_json_loads_keeps_dual_kind_keys": stdlib_dual_kind_keys,
+                "check_trusted_has_ndjson_guard": check_trusted_has_ndjson_guard,
+                "upstream_nanoda_on_dual_kind":
+                    upstream_field("issue96_dual_kind_def_thm", "nanoda"),
+                "upstream_leanchecker_on_dual_kind":
+                    upstream_field("issue96_dual_kind_def_thm", "leanchecker"),
             },
             "after": {
                 "guard": "validate_export_ndjson_strict (Python)",
                 "dual_kind_blocked": not v3_res.ok,
-                "benign_control_accepted": v3_benign_res.ok,
+                "benign_real_export_accepted": v3_benign_res.ok,
                 "tags": sorted(v3_res.tags()),
             },
-            "before_gap_confirmed": dup_before == {"def": 2},
-            "after_blocked": (not v3_res.ok) and v3_benign_res.ok,
+            "before_gap_confirmed": (
+                dup_before == {"def": 2}
+                and stdlib_dual_kind_keys == ["def", "thm"]
+                and not check_trusted_has_ndjson_guard
+            ),
+            "after_blocked": (
+                (not v3_res.ok) and v3_benign_res.ok and catalog_pass("V3")
+            ),
         },
         {
             "vector": "V4",
             "name": "Non-Canonical Constructor Return-Type Universe Levels (imax 0 u)",
             "upstream_ref": "ammkrn/nanoda_lib#95",
             "before": {
-                "lean434_kernel_accepts_canonical": bool(
-                    lean_bench.get("v4LiveKernelCanonAccepted", True)
-                ),
-                "lean434_kernel_rejects_imax_0_u": bool(
-                    lean_bench.get("v4LiveKernelForgedRejected", True)
-                ),
-                "olean_auditor_has_pre_replay_ctor_level_guard": False,
-                "check_trusted_has_ndjson_guard": False,
+                "lean434_kernel_accepts_canonical":
+                    lean_bench.get("v4LiveKernelCanonAccepted"),
+                "lean434_kernel_rejects_imax_0_u":
+                    lean_bench.get("v4LiveKernelForgedRejected"),
+                "olean_auditor_has_pre_replay_ctor_level_guard":
+                    olean_has_ctor_level_guard,
+                "check_trusted_has_ndjson_guard": check_trusted_has_ndjson_guard,
+                "upstream_nanoda_on_imax_0_u":
+                    upstream_field("issue95_imax_0_u", "nanoda"),
+                "upstream_leanchecker_on_imax_0_u":
+                    upstream_field("issue95_imax_0_u", "leanchecker"),
             },
             "after": {
                 "guard": "checkCtorReturnLevels (Lean) + validate_export_ndjson_strict (Python)",
-                "imax_0_u_blocked": not v4_res.ok,
-                "canonical_accepted": v4_canon_res.ok,
+                "imax_0_u_on_real_export_blocked": not v4_res.ok,
+                "benign_real_export_accepted": v4_canon_res.ok,
                 "tags": sorted(v4_res.tags()),
+                "lean_synthetic_suites_pass": _all_pass(_suite_rows(lean_bench, "V4")),
+                "live_benign_module_clean": after_clean("V24Benign", "after_v4"),
             },
-            "before_gap_confirmed": True,
-            "after_blocked": (not v4_res.ok) and v4_canon_res.ok,
+            "before_gap_confirmed": (
+                lean_bench.get("v4LiveKernelCanonAccepted") is True
+                and lean_bench.get("v4LiveKernelForgedRejected") is True
+                and not olean_has_ctor_level_guard
+                and not check_trusted_has_ndjson_guard
+            ),
+            "after_blocked": (
+                (not v4_res.ok)
+                and v4_canon_res.ok
+                and _all_pass(_suite_rows(lean_bench, "V4"))
+                and after_clean("V24Benign", "after_v4")
+                and catalog_pass("V4")
+            ),
         },
         {
             "vector": "V5",
             "name": "Export Literal Collisions (Lone UTF-16 Surrogates, Invalid UTF-8, Underscore natVal)",
             "upstream_ref": "leanprover/lean4#16877",
             "before": {
-                "lean434_json_parse_surrogates_collide": bool(
-                    lean_bench.get("v5Lean434SurrogatesCollide", True)
-                ),
-                "lean434_string_tonat_accepts_underscore": bool(
-                    lean_bench.get("v5Lean434UnderscoreNat", True)
-                ),
-                "check_trusted_has_ndjson_guard": False,
+                "lean434_json_parse_surrogates_collide":
+                    lean_bench.get("v5Lean434SurrogatesCollide"),
+                "lean434_string_tonat_accepts_underscore":
+                    lean_bench.get("v5Lean434UnderscoreNat"),
+                "check_trusted_has_ndjson_guard": check_trusted_has_ndjson_guard,
+                "upstream_leanchecker_on_lone_surrogates":
+                    upstream_field("issue16877_lone_surrogates", "leanchecker"),
+                "upstream_leanchecker_on_underscore_natval":
+                    upstream_field("issue16877_underscore_natval", "leanchecker"),
             },
             "after": {
                 "guard": "validate_export_ndjson_strict (Python) + validateJsonStringEscapes/validateNatLitCanonical (Lean)",
@@ -2054,12 +3994,20 @@ def run_live_before_after_report(
                 "tags": sorted(
                     v5_surr_res.tags() | v5_utf8_res.tags() | v5_nat_res.tags()
                 ),
+                "lean_validator_suites_pass":
+                    _all_pass(lean_bench.get("v5LeanSuites", [])),
             },
-            "before_gap_confirmed": True,
+            "before_gap_confirmed": (
+                lean_bench.get("v5Lean434SurrogatesCollide") is True
+                and lean_bench.get("v5Lean434UnderscoreNat") is True
+                and not check_trusted_has_ndjson_guard
+            ),
             "after_blocked": (
                 (not v5_surr_res.ok)
                 and (not v5_utf8_res.ok)
                 and (not v5_nat_res.ok)
+                and _all_pass(lean_bench.get("v5LeanSuites", []))
+                and catalog_pass("V5")
             ),
         },
         {
@@ -2067,54 +4015,122 @@ def run_live_before_after_report(
             "name": "Spoof.noConfusion Compiler-Suffix Evasion in Anti-Vacuity Checks",
             "upstream_ref": "google/zerocopy#4480",
             "before": {
-                "check_trusted_audit_lean_text_findings_on_spoof_def": len(v6_py_findings),
-                "trusted_boundary_accepts_spoof_def": bool(v6_tb_res.get("ok")),
-                "legacy_heuristic_skips_spoof_suffixes": True,
+                "check_trusted_audit_lean_text_findings_on_spoof_def":
+                    probes["V6Spoof"]["before"][
+                        "check_trusted_audit_lean_text_findings"],
+                "check_trusted_audit_lean_text_findings_on_evasions":
+                    probes["V6Evasions"]["before"][
+                        "check_trusted_audit_lean_text_findings"],
+                "trusted_boundary_accepts_spoof_def":
+                    before_ok("V6Spoof", "trusted_boundary"),
+                "trusted_boundary_accepts_evasions":
+                    before_ok("V6Evasions", "trusted_boundary"),
+                "legacy_heuristic_skips_spoof_suffixes": _all_pass([
+                    s for s in compile_rows("V6")
+                    if s["label"].startswith("v6_legacy_heuristic_skips_")
+                ]),
             },
             "after": {
                 "guard": "collectUserDeclarations + resolveAuthoredSpecDefs + collectUnusedBindersExpr (Lean)",
-                "catches_11_spoof_variants_0_fp_on_compiler_aux": True,
-                "tags": ["v6AuthoredSpecUnusedBinder"],
+                "live_spoof_module_blocked": after_blocked("V6Spoof"),
+                "live_evasion_module_decls_caught": v6_caught,
+                "live_evasion_module_all_caught": v6_all_caught,
+                "live_benign_module_clean": after_clean("V6Benign"),
+                "compile_time_fixture_suites_pass": _all_pass(compile_rows("V6")),
+                "tags": sorted(set(after_tags("V6Spoof") + after_tags("V6Evasions"))),
             },
             "before_gap_confirmed": (
-                len(v6_py_findings) == 0 and bool(v6_tb_res.get("ok"))
+                probes["V6Spoof"]["before"][
+                    "check_trusted_audit_lean_text_findings"] == 0
+                and before_ok("V6Spoof", "trusted_boundary")
             ),
-            "after_blocked": True,
+            "after_blocked": (
+                after_blocked("V6Spoof")
+                and v6_all_caught
+                and after_clean("V6Benign")
+                and _all_pass(compile_rows("V6"))
+            ),
         },
         {
             "vector": "V7",
             "name": "Compiled partial_fixpoint Option Divergence and Claim-Cone Containment",
             "upstream_ref": "leanprover/lean4#16887",
             "before": {
-                "lean434_run_found_outputs_true_contradicting_kernel": v7_run_stdout == "true",
-                "olean_auditor_default_rejects_native_decide": not bool(v7_ol_nd_def.get("ok")),
+                "lean434_run_found_outputs_true_contradicting_kernel":
+                    v7_run_stdout == "true",
+                "lean434_compiled_found_in_test_file":
+                    lean_bench.get("v7Lean434EvalFoundContradictsKernel"),
+                "olean_auditor_default_rejects_native_decide":
+                    not before_ok("V7WithNative", "olean_auditor"),
                 "olean_auditor_provisional_lands_in_provisional_not_opposite_polarity": (
-                    "provisionalNative" in str(v7_ol_nd_prov.get("message", ""))
-                    and "opposite polarity" not in str(v7_ol_nd_prov.get("message", ""))
+                    "provisionalNative" in v7_prov_msg
+                    and "opposite polarity" not in v7_prov_msg
                 ),
-                "olean_auditor_accepts_partial_fixpoint_without_native_decide": bool(v7_ol_no.get("ok")),
-                "trusted_boundary_accepts_partial_fixpoint_without_native_decide": bool(v7_tb_no.get("ok")),
+                "olean_auditor_accepts_partial_fixpoint_without_native_decide":
+                    before_ok("V7NoNative", "olean_auditor"),
+                "trusted_boundary_accepts_partial_fixpoint_without_native_decide":
+                    before_ok("V7NoNative", "trusted_boundary"),
+                "olean_auditor_accepts_partial_fixpoint_behind_structure":
+                    before_ok("V7Hidden", "olean_auditor"),
+                "trusted_boundary_allows_partial_fixpoint_monotone_attr":
+                    tb_allows_partial_fixpoint_attr,
+                "olean_auditor_allows_lean_order_prefix": olean_allows_lean_order,
             },
             "after": {
                 "guard": "checkPartialFixpointClaimCone (Lean)",
-                "blocks_native_and_computational_partial_fixpoint": True,
-                "distinguishes_prop_coinductive_fixpoint_0_fp_on_trusted": True,
-                "tags": ["nativeDecideReached", "partialFixpointInClaimCone"],
+                "live_tags": {
+                    lf.name: after_tags(lf.name) for lf in _V7_FIXTURES
+                },
+                "blocks_partial_fixpoint_without_native":
+                    "partialFixpointInClaimCone" in after_tags("V7NoNative"),
+                "blocks_native_decide":
+                    "nativeDecideReached" in after_tags("V7WithNative"),
+                "blocks_partial_fixpoint_behind_structure":
+                    "partialFixpointInClaimCone" in after_tags("V7Hidden"),
+                "live_benign_module_clean": after_clean("V7Benign"),
+                "lean_synthetic_suites_pass": _all_pass(_suite_rows(lean_bench, "V7")),
+                "compile_time_fixture_suites_pass": _all_pass(compile_rows("V7")),
             },
             "before_gap_confirmed": (
                 v7_run_stdout == "true"
-                and bool(v7_ol_no.get("ok"))
-                and bool(v7_tb_no.get("ok"))
+                and before_ok("V7NoNative", "olean_auditor")
+                and before_ok("V7NoNative", "trusted_boundary")
             ),
-            "after_blocked": True,
+            "after_blocked": (
+                "partialFixpointInClaimCone" in after_tags("V7NoNative")
+                and "nativeDecideReached" in after_tags("V7WithNative")
+                and "partialFixpointInClaimCone" in after_tags("V7WithNative")
+                and "partialFixpointInClaimCone" in after_tags("V7Hidden")
+                and after_clean("V7Benign")
+                and _all_pass(_suite_rows(lean_bench, "V7"))
+                and _all_pass(compile_rows("V7"))
+            ),
         },
     ]
 
+    rss_self_kib = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    rss_child_kib = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+    rounds: dict[str, int] = {}
+    for c in py_catalog:
+        rounds[c["round"]] = rounds.get(c["round"], 0) + 1
     return {
         "schema": SCHEMA_VERSION,
         "lean_toolchain": lean_version,
         "matrix": matrix,
+        "live_probes": probes,
+        "evasion_catalog": evasion_catalog,
+        "evasion_summary": {
+            "total": len(evasion_catalog),
+            "passing": sum(1 for c in evasion_catalog if c["pass"]),
+            "by_layer": {
+                layer: sum(1 for c in evasion_catalog if c["layer"] == layer)
+                for layer in sorted({c["layer"] for c in evasion_catalog})
+            },
+            "python_ndjson_cases_by_round": rounds,
+        },
+        "upstream_cross_check": upstream,
         "benchmarks": {
+            "python_ndjson_v1_ms": v1_ms,
             "python_ndjson_v2_ms": v2_ms,
             "python_ndjson_v3_ms": v3_ms,
             "python_ndjson_v4_ms": v4_ms,
@@ -2127,6 +4143,17 @@ def run_live_before_after_report(
         },
         "real_corpus_audit": lean_bench.get("realCorpusAudit", []),
     }
+
+
+def report_exit_code(report: dict[str, Any]) -> int:
+    """0 only if every matrix row confirmed its BEFORE gap and its AFTER
+    block and every catalogued evasion case passed."""
+    rows_ok = all(
+        row["before_gap_confirmed"] and row["after_blocked"]
+        for row in report["matrix"]
+    )
+    catalog_ok = all(c["pass"] for c in report["evasion_catalog"])
+    return 0 if rows_ok and catalog_ok and report["matrix"] else 1
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -2158,11 +4185,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.benchmark or args.report_json:
         report = run_live_before_after_report()
         print(json.dumps(report, indent=2, sort_keys=True))
-        all_ok = all(
-            row["before_gap_confirmed"] and row["after_blocked"]
-            for row in report["matrix"]
-        )
-        return 0 if all_ok else 1
+        return report_exit_code(report)
 
     parser.print_help()
     return 0
