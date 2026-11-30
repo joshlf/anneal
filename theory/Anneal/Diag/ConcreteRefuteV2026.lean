@@ -55,16 +55,23 @@ combinators for `Trusted.Rustc.V2026_06_01.MirSemantics` and
 5. **Fail-closed adequacy hardening**:
    - `v2026ConcreteExecModelWithUnsafe` / `v2026ConcreteExecModel` reject
      malformed `prog.callees`, duplicate or split-brain `defPath`s across
-     `prog.bodies ++ prog.callees`, and unresolved external calls; enforce
-     `retMatchesCalleeReturnTy` in `returnValid`; require per-item
+     `prog.bodies ++ prog.callees`, unlinked/uncovered callee static
+     allocations (`allCalleeStaticsCovered`), and unresolved external calls;
+     enforce `retMatchesCalleeReturnTy` in `returnValid`; require per-item
      `unsafeFnClassificationGapFor body.defPath` disclosure for `unsafe fn`
      items (blocking cross-body safe-to-unsafe laundering) and full `WithUnsafe`
      refutation parity; report only genuine `FailureKind.ub` of an existing body
      as `faultsUB`; and treat unwind/abort memories as unobservable;
-   - `RootEntryMemory` and `RootEntryMemoryFor body mem` forbid undeclared
-     callees, `rootUnwindCeiling = false` (preventing safe panics from turning
-     into fake UB), smuggled `fnPtrs`/`traitImpls`, colliding borrow tags,
-     pre-existing borrows of root locals, and colliding global allocation IDs;
+   - `RootEntryMemory`, `RootEntryMemoryFor body mem`, and
+     `RootEntryMemoryForProgram body callees mem` forbid undeclared callees,
+     `rootUnwindCeiling = false` (preventing safe panics from turning into fake
+     UB), smuggled `fnPtrs`/`traitImpls`/`exposedAllocIds`, zero
+     `nextTag`/`nextProtector`, colliding/zero borrow tags, phantom borrow
+     protectors (`b.protector ≠ none` colliding with future `nextProtector`),
+     self/future/dangling `parentTag`, pre-existing borrows of root locals,
+     colliding global allocation IDs, tampered immutable statics, corrupted
+     mutable-static metadata (`mutability`, `bytes.length`, `align`), and
+     tampered/missing linked-callee statics (`AllStaticsIntact`);
    - `ConcreteRefuteWitness` (including `.execDiverge`) with `.PostDiscriminatingAt`,
      `.MutantBacked`, `.GenuineFault`, and `DualPolarWitness.StronglyPostAdequate`
      closes the `.ambientFrame` same-body / ill-formed-body bypass and guarantees
@@ -83,7 +90,12 @@ combinators for `Trusted.Rustc.V2026_06_01.MirSemantics` and
      `TreeSafe`, `Productive` (observable cycles), `¬ Productive` (silent
      `.tau` cycles), vacuous `StatefulClaim` admission (`post := False`),
      `TotalClaim` refutation (`refute_totalClaim_of_silentDiverges`), and
-     `v2026ConcreteExecModelWithUnsafe` termination refutation.
+     `v2026ConcreteExecModelWithUnsafe` termination refutation;
+   - `execMirConcrete_handled_reachesRet` / `execMirConcrete_handled_not_treeSafe`
+     and `refute_modularClaim_of_execReturn` / `refute_modularClaim_of_execFault`
+     refute `ModularClaim` on arbitrary branching/looping (observable `MirObsE`)
+     and faulting bodies using only `elim_fold_unfold` + `ApproxCoalgebra`
+     (zero `funext`, zero `Classical.choice`).
 -/
 
 namespace Anneal.Diag.ConcreteRefuteV2026
@@ -2577,6 +2589,408 @@ theorem execMirConcrete_productive_of_obsCycle
   approx_productive_of_obsCycle (approxCoalgebra_cofix (stepMirState body))
     hStem hCycle hObs
 
+/-! ### 2e. General `ModularClaim` `ApproxEq` Interpreter Bridge (Branching/Observable & Faulting Bodies) -/
+
+/-- Project a concrete `MirEffect` observation trace into `MirClosedEffect`
+via `List.foldr` with exhaustive explicit matches (zero `._unsafe_rec`,
+zero `_sparseCasesOn`), mapping every `MirObsE` event `.inr (.inl reqObs)`
+to `.inr reqObs`. -/
+def closeMirObsTrace (tr : List (Event MirEffect)) :
+    List (Event MirClosedEffect) :=
+  tr.foldr
+    (fun ev rest =>
+      match ev.1 with
+      | .inl _ => rest
+      | .inr rhs =>
+        match rhs with
+        | .inl reqObs => ⟨.inr reqObs, PUnit.unit⟩ :: rest
+        | .inr _ => rest)
+    []
+
+/-- Pure `[propext]` interpreter bridge for arbitrary branching/looping concrete
+runs: if `execMirConcreteFromState` returns `(retVal, mem', tr)` (which emits
+only `.tau` and `MirObsE` events, never `MirCallE`), then ANY `ApproxCoalgebra`
+realization of `ITree.interpStep h` reaches `.normal (retVal, mem')` along
+`closeMirObsTrace tr` whenever `h` maps every `MirObsE` request to a visible
+closed-effect observation followed by `.ret PUnit.unit`. -/
+theorem approx_interp_reachesRet_of_execReturn
+    {body : CapturedMir}
+    {h : (i : MirEffect.I) → ITree MirClosedEffect (MirEffect.O i)}
+    {realize : MirExecState → ITree MirEffect MirOutcome}
+    {realizeI : ITree.InterpCarrier MirEffect MirClosedEffect MirOutcome →
+      ITree MirClosedEffect MirOutcome}
+    (hCoalg : ApproxCoalgebra (stepMirState body) realize)
+    (hCoalgI : ApproxCoalgebra (ITree.interpStep h) realizeI)
+    (hEmit : ∀ reqObs : MirObsE.I,
+      ∃ k₂ : PUnit → ITree MirClosedEffect PUnit,
+        (h (.inr (.inl reqObs))).observe = .vis (.inr reqObs) k₂ ∧
+        (k₂ PUnit.unit).observe = .ret PUnit.unit) :
+    ∀ {fuel : Nat} {st : MirExecState} {t : ITree MirEffect MirOutcome}
+      {retVal : Value} {mem' : Memory} {tr : List (Event MirEffect)},
+      ApproxEq t (realize st) →
+      execMirConcreteFromState fuel body st = .returned retVal mem' tr →
+      ReachesRet (realizeI (.inl t)) (closeMirObsTrace tr)
+        (.normal (retVal, mem'))
+  | 0, _, _, _, _, _, _, hExec => by cases hExec
+  | fuel' + 1, st, t, retVal, mem', tr, hEqT, hExec => by
+    change (match stepMirState body st with
+      | .ret out =>
+        match out with
+        | .normal p => ConcreteOutcome.returned p.1 p.2 []
+        | .panic => ConcreteOutcome.panicked []
+        | .abort => ConcreteOutcome.aborted []
+      | .tau st' => execMirConcreteFromState fuel' body st'
+      | .vis i kk =>
+        match i with
+        | .inl reqFail =>
+          match reqFail with
+          | .fail fk => ConcreteOutcome.faulted fk []
+        | .inr rhs =>
+          match rhs with
+          | .inl reqObs =>
+            ConcreteOutcome.prependEvent
+              (⟨.inr (.inl reqObs), PUnit.unit⟩ : Event MirEffect)
+              (execMirConcreteFromState fuel' body (kk PUnit.unit))
+          | .inr reqCall =>
+            match reqCall with
+            | .call req => ConcreteOutcome.externalCall req []) = .returned retVal mem' tr at hExec
+    have hC := hCoalg st
+    have hCI := hCoalgI (.inl t)
+    dsimp only [ITree.interpStep] at hCI
+    cases hStep : stepMirState body st with
+    | ret out =>
+      rw [hStep] at hExec hC
+      cases out with
+      | normal p =>
+        injection hExec with hV hM hTr
+        subst hV; subst hM; subst hTr
+        have hObsT : t.observe = .ret (.normal (p.1, p.2)) :=
+          observe_ret_of_approxEq hEqT.symm hC
+        rw [hObsT] at hCI
+        exact ⟨realizeI (.inl t), Reaches.refl _, hCI⟩
+      | panic => cases hExec
+      | abort => cases hExec
+    | tau st' =>
+      rw [hStep] at hExec hC
+      rcases hC with ⟨tR, hObsR, hEqR⟩
+      rcases observe_tau_of_approxEq hEqT.symm hObsR with ⟨t', hObsT, hEqT'⟩
+      rw [hObsT] at hCI
+      rcases hCI with ⟨uI, hObsI, hEqI⟩
+      have hSub :=
+        approx_interp_reachesRet_of_execReturn hCoalg hCoalgI hEmit
+          (hEqT'.symm.trans hEqR) hExec
+      rcases reachesRet_of_approxEq hEqI.symm hSub with ⟨w, hR, hW⟩
+      exact ⟨w, Reaches.tau hObsI hR, hW⟩
+    | vis i kk =>
+      rw [hStep] at hExec hC
+      cases i with
+      | inl reqFail =>
+        cases reqFail with
+        | fail _ => cases hExec
+      | inr rhs =>
+        cases rhs with
+        | inr reqCall =>
+          cases reqCall with
+          | call _ => cases hExec
+        | inl reqObs =>
+          dsimp only at hExec
+          rcases hC with ⟨kR, hObsR, hEqKR⟩
+          rcases observe_vis_of_approxEq hEqT.symm hObsR with ⟨kT, hObsT, hEqKT⟩
+          cases hSubExec : execMirConcreteFromState fuel' body (kk PUnit.unit) with
+          | returned rv' m' tr' =>
+            rw [hSubExec] at hExec
+            injection hExec with hV hM hTr
+            subst hV; subst hM; subst hTr
+            rcases hEmit reqObs with ⟨k₂, hObsH, hObsK2⟩
+            rw [hObsT] at hCI
+            dsimp only at hCI
+            rw [hObsH] at hCI
+            dsimp only at hCI
+            rcases hCI with ⟨kI, hObsI, hEqKI⟩
+            let reqI : MirEffect.I := Sum.inr (Sum.inl reqObs : (SumE MirObsE MirCallE).I)
+            have hCI2 := hCoalgI (.inr ⟨reqI, k₂ PUnit.unit, kT⟩)
+            dsimp only [ITree.interpStep] at hCI2
+            have hObsK2' :
+                @ITree.observe MirClosedEffect (MirEffect.O reqI) (k₂ PUnit.unit) =
+                  @ITreeF.ret MirClosedEffect (MirEffect.O reqI)
+                    (ITree MirClosedEffect (MirEffect.O reqI)) PUnit.unit := hObsK2
+            rw [hObsK2'] at hCI2
+            dsimp only at hCI2
+            rcases hCI2 with ⟨u2, hObs2, hEq2⟩
+            have hSub :=
+              approx_interp_reachesRet_of_execReturn hCoalg hCoalgI hEmit
+                ((hEqKT PUnit.unit).symm.trans (hEqKR PUnit.unit)) hSubExec
+            have hRetFrom2 : ReachesRet u2 (closeMirObsTrace tr')
+                (.normal (rv', m')) :=
+              reachesRet_of_approxEq hEq2.symm hSub
+            have hRetFromInr :
+                ReachesRet (realizeI (.inr ⟨reqI, k₂ PUnit.unit, kT⟩))
+                  (closeMirObsTrace tr') (.normal (rv', m')) := by
+              rcases hRetFrom2 with ⟨w, hRw, hW⟩
+              exact ⟨w, Reaches.tau hObs2 hRw, hW⟩
+            rcases reachesRet_of_approxEq (hEqKI PUnit.unit).symm hRetFromInr with
+              ⟨w', hRw', hW'⟩
+            exact ⟨w', Reaches.vis hObsI (fun hF => hF) PUnit.unit hRw', hW'⟩
+          | panicked _ => rw [hSubExec] at hExec; cases hExec
+          | aborted _ => rw [hSubExec] at hExec; cases hExec
+          | faulted _ _ => rw [hSubExec] at hExec; cases hExec
+          | externalCall _ _ => rw [hSubExec] at hExec; cases hExec
+          | outOfFuel => rw [hSubExec] at hExec; cases hExec
+
+/-- Pure `[propext]` interpreter bridge for operational faults: if
+`execMirConcreteFromState` faults with `.faulted fk tr`, then ANY
+`ApproxCoalgebra` realization of `ITree.interpStep h` reaches a `MirFailE`
+fault (hence `¬ TreeSafe`) whenever `h` preserves `MirObsE` and `MirFailE`. -/
+theorem approx_interp_not_treeSafe_of_execFault
+    {body : CapturedMir}
+    {h : (i : MirEffect.I) → ITree MirClosedEffect (MirEffect.O i)}
+    {realize : MirExecState → ITree MirEffect MirOutcome}
+    {realizeI : ITree.InterpCarrier MirEffect MirClosedEffect MirOutcome →
+      ITree MirClosedEffect MirOutcome}
+    (hCoalg : ApproxCoalgebra (stepMirState body) realize)
+    (hCoalgI : ApproxCoalgebra (ITree.interpStep h) realizeI)
+    (hFail : ∀ fk : FailureKind,
+      ∃ k₂ : PEmpty → ITree MirClosedEffect PEmpty,
+        (h (.inl (.fail fk))).observe = .vis (.inl (.fail fk)) k₂)
+    (hEmit : ∀ reqObs : MirObsE.I,
+      ∃ k₂ : PUnit → ITree MirClosedEffect PUnit,
+        (h (.inr (.inl reqObs))).observe = .vis (.inr reqObs) k₂ ∧
+        (k₂ PUnit.unit).observe = .ret PUnit.unit) :
+    ∀ {fuel : Nat} {st : MirExecState} {t : ITree MirEffect MirOutcome}
+      {fk : FailureKind} {tr : List (Event MirEffect)},
+      ApproxEq t (realize st) →
+      execMirConcreteFromState fuel body st = .faulted fk tr →
+      ¬ TreeSafe (realizeI (.inl t))
+  | 0, _, _, _, _, _, hExec => by cases hExec
+  | fuel' + 1, st, t, fk, tr, hEqT, hExec => by
+    change (match stepMirState body st with
+      | .ret out =>
+        match out with
+        | .normal p => ConcreteOutcome.returned p.1 p.2 []
+        | .panic => ConcreteOutcome.panicked []
+        | .abort => ConcreteOutcome.aborted []
+      | .tau st' => execMirConcreteFromState fuel' body st'
+      | .vis i kk =>
+        match i with
+        | .inl reqFail =>
+          match reqFail with
+          | .fail fk' => ConcreteOutcome.faulted fk' []
+        | .inr rhs =>
+          match rhs with
+          | .inl reqObs =>
+            ConcreteOutcome.prependEvent
+              (⟨.inr (.inl reqObs), PUnit.unit⟩ : Event MirEffect)
+              (execMirConcreteFromState fuel' body (kk PUnit.unit))
+          | .inr reqCall =>
+            match reqCall with
+            | .call req => ConcreteOutcome.externalCall req []) = .faulted fk tr at hExec
+    have hC := hCoalg st
+    have hCI := hCoalgI (.inl t)
+    dsimp only [ITree.interpStep] at hCI
+    cases hStep : stepMirState body st with
+    | ret out =>
+      rw [hStep] at hExec
+      cases out <;> cases hExec
+    | tau st' =>
+      rw [hStep] at hExec hC
+      rcases hC with ⟨tR, hObsR, hEqR⟩
+      rcases observe_tau_of_approxEq hEqT.symm hObsR with ⟨t', hObsT, hEqT'⟩
+      rw [hObsT] at hCI
+      rcases hCI with ⟨uI, hObsI, hEqI⟩
+      have hSub :=
+        approx_interp_not_treeSafe_of_execFault hCoalg hCoalgI hFail hEmit
+          (hEqT'.symm.trans hEqR) hExec
+      intro hSafe
+      apply hSub
+      refine treeSafe_of_approxEq hEqI ?_
+      intro tr' u' hR'
+      exact hSafe tr' u' (Reaches.tau hObsI hR')
+    | vis i kk =>
+      rw [hStep] at hExec hC
+      cases i with
+      | inl reqFail =>
+        cases reqFail with
+        | fail fk' =>
+          injection hExec with hFk _
+          subst hFk
+          rcases hC with ⟨_, hObsR, _⟩
+          rcases observe_vis_of_approxEq hEqT.symm hObsR with ⟨kT, hObsT, _⟩
+          rcases hFail fk' with ⟨k₂, hObsH⟩
+          rw [hObsT] at hCI
+          dsimp only at hCI
+          rw [hObsH] at hCI
+          dsimp only at hCI
+          rcases hCI with ⟨kI, hObsI, _⟩
+          intro hSafe
+          exact hSafe [] (realizeI (.inl t)) (Reaches.refl _)
+            ⟨realizeI (.inl t), .inl (.fail fk'), kI, TauStar.refl _, hObsI, True.intro⟩
+      | inr rhs =>
+        cases rhs with
+        | inr reqCall =>
+          cases reqCall with
+          | call _ => cases hExec
+        | inl reqObs =>
+          dsimp only at hExec
+          rcases hC with ⟨kR, hObsR, hEqKR⟩
+          rcases observe_vis_of_approxEq hEqT.symm hObsR with ⟨kT, hObsT, hEqKT⟩
+          cases hSubExec : execMirConcreteFromState fuel' body (kk PUnit.unit) with
+          | faulted fk' tr' =>
+            rw [hSubExec] at hExec
+            injection hExec with hFk _
+            subst hFk
+            rcases hEmit reqObs with ⟨k₂, hObsH, hObsK2⟩
+            rw [hObsT] at hCI
+            dsimp only at hCI
+            rw [hObsH] at hCI
+            dsimp only at hCI
+            rcases hCI with ⟨kI, hObsI, hEqKI⟩
+            let reqI : MirEffect.I := Sum.inr (Sum.inl reqObs : (SumE MirObsE MirCallE).I)
+            have hCI2 := hCoalgI (.inr ⟨reqI, k₂ PUnit.unit, kT⟩)
+            dsimp only [ITree.interpStep] at hCI2
+            have hObsK2' :
+                @ITree.observe MirClosedEffect (MirEffect.O reqI) (k₂ PUnit.unit) =
+                  @ITreeF.ret MirClosedEffect (MirEffect.O reqI)
+                    (ITree MirClosedEffect (MirEffect.O reqI)) PUnit.unit := hObsK2
+            rw [hObsK2'] at hCI2
+            dsimp only at hCI2
+            rcases hCI2 with ⟨u2, hObs2, hEq2⟩
+            have hSub :=
+              approx_interp_not_treeSafe_of_execFault hCoalg hCoalgI hFail hEmit
+                ((hEqKT PUnit.unit).symm.trans (hEqKR PUnit.unit)) hSubExec
+            intro hSafe
+            apply hSub
+            refine treeSafe_of_approxEq hEq2 ?_
+            intro tr' u' hR'
+            have hSafeInr : TreeSafe (realizeI (.inr ⟨reqI, k₂ PUnit.unit, kT⟩)) := by
+              refine treeSafe_of_approxEq (hEqKI PUnit.unit) ?_
+              intro tr'' u'' hR''
+              exact hSafe (⟨.inr reqObs, PUnit.unit⟩ :: tr'') u''
+                (Reaches.vis hObsI (fun hF => hF) PUnit.unit hR'')
+            exact hSafeInr tr' u' (Reaches.tau hObs2 hR')
+          | returned _ _ _ => rw [hSubExec] at hExec; cases hExec
+          | panicked _ => rw [hSubExec] at hExec; cases hExec
+          | aborted _ => rw [hSubExec] at hExec; cases hExec
+          | externalCall _ _ => rw [hSubExec] at hExec; cases hExec
+          | outOfFuel => rw [hSubExec] at hExec; cases hExec
+
+/-- Eliminator for one unfolded layer of `CoInd.fold` without calling
+`CoInd.unfold_fold`, `CoInd.approx_eq`, or `funext` (thin `CoInd.fold` wrapper
+parallel to `elim_cofix_unfold`). -/
+theorem elim_fold_unfold {E : Effect.{u}} {R : Type u}
+    {v : (ITreeP E R).Obj (ITree E R)}
+    (Q : ITree E R → Prop)
+    (h : ∀ (ch' : (ITreeP E R).B v.head → ITree E R),
+      (∀ b, ApproxEq (ch' b) (v.child b)) →
+      (CoInd.unfold (CoInd.fold v) : (ITreeP E R).Obj (ITree E R)) =
+        ⟨v.head, ch'⟩ →
+      Q (CoInd.fold v)) :
+    Q (CoInd.fold v) :=
+  h (CoInd.unfold (CoInd.fold v)).child
+    (fun _ n => match n with | 0 => rfl | _ + 1 => rfl)
+    rfl
+
+/-- Thin `mirHandledTreeWithCallees` wrapper (`mirTreeQuotAllowed` +
+`modularFoldOnly`): any concrete normal return (including branching/looping
+runs with non-empty `MirObsE` traces!) reaches `.normal (retVal, mem')` under
+EVERY `ExternalCallHandler h` (ZERO `funext`, ZERO `Classical.choice`). -/
+theorem execMirConcrete_handled_reachesRet
+    {fuel : Nat} {body : CapturedMir} {callees : List CapturedMir}
+    {args : List Value} {mem₀ : Memory} {retVal : Value} {mem' : Memory}
+    {tr : List (Event MirEffect)} (h : ExternalCallHandler)
+    (hExec : execMirConcreteWithCallees fuel body callees args mem₀ =
+      .returned retVal mem' tr) :
+    ReachesRet (mirHandledTreeWithCallees body args mem₀ callees h)
+      (closeMirObsTrace tr) (.normal (retVal, mem')) := by
+  have hEmit : ∀ reqObs : MirObsE.I,
+      ∃ k₂ : PUnit → ITree MirClosedEffect PUnit,
+        (handleMirExternalCalls h (.inr (.inl reqObs))).observe = .vis (.inr reqObs) k₂ ∧
+        (k₂ PUnit.unit).observe = .ret PUnit.unit := by
+    intro reqObs
+    cases reqObs with
+    | emit obs =>
+      dsimp only [handleMirExternalCalls, ITree.emit, ITree.triggerSub, ITree.vis, ITree.fold]
+      apply elim_fold_unfold (E := MirClosedEffect) (R := PUnit) (Q := fun t =>
+        ∃ k₂ : PUnit → ITree MirClosedEffect PUnit,
+          t.observe = .vis (Sum.inr (.emit obs)) k₂ ∧
+          (k₂ PUnit.unit).observe = .ret PUnit.unit)
+      intro ch' hCh hUnf
+      refine ⟨ch', ?_, ?_⟩
+      · dsimp only [ITree.observe]; rw [hUnf]; rfl
+      · exact observe_ret_of_approxEq (hCh PUnit.unit).symm rfl
+  exact approx_interp_reachesRet_of_execReturn
+    (approxCoalgebra_cofix (stepMirState body))
+    (approxCoalgebra_cofix (ITree.interpStep (handleMirExternalCalls h)))
+    hEmit (ApproxEq.refl _) hExec
+
+/-- Thin `mirHandledTreeWithCallees` wrapper (`mirTreeQuotAllowed` +
+`modularFoldOnly`): any concrete operational fault refutes `TreeSafe` of
+`mirHandledTreeWithCallees` under EVERY `ExternalCallHandler h` (ZERO `funext`,
+ZERO `Classical.choice`). -/
+theorem execMirConcrete_handled_not_treeSafe
+    {fuel : Nat} {body : CapturedMir} {callees : List CapturedMir}
+    {args : List Value} {mem₀ : Memory} {fk : FailureKind}
+    {tr : List (Event MirEffect)} (h : ExternalCallHandler)
+    (hExec : execMirConcreteWithCallees fuel body callees args mem₀ =
+      .faulted fk tr) :
+    ¬ TreeSafe (mirHandledTreeWithCallees body args mem₀ callees h) := by
+  have hEmit : ∀ reqObs : MirObsE.I,
+      ∃ k₂ : PUnit → ITree MirClosedEffect PUnit,
+        (handleMirExternalCalls h (.inr (.inl reqObs))).observe = .vis (.inr reqObs) k₂ ∧
+        (k₂ PUnit.unit).observe = .ret PUnit.unit := by
+    intro reqObs
+    cases reqObs with
+    | emit obs =>
+      dsimp only [handleMirExternalCalls, ITree.emit, ITree.triggerSub, ITree.vis, ITree.fold]
+      apply elim_fold_unfold (E := MirClosedEffect) (R := PUnit) (Q := fun t =>
+        ∃ k₂ : PUnit → ITree MirClosedEffect PUnit,
+          t.observe = .vis (Sum.inr (.emit obs)) k₂ ∧
+          (k₂ PUnit.unit).observe = .ret PUnit.unit)
+      intro ch' hCh hUnf
+      refine ⟨ch', ?_, ?_⟩
+      · dsimp only [ITree.observe]; rw [hUnf]; rfl
+      · exact observe_ret_of_approxEq (hCh PUnit.unit).symm rfl
+  have hFail : ∀ fk' : FailureKind,
+      ∃ k₂ : PEmpty → ITree MirClosedEffect PEmpty,
+        (handleMirExternalCalls h (.inl (.fail fk'))).observe = .vis (.inl (.fail fk')) k₂ := by
+    intro fk'
+    have hBindVis : ∀ {R S : Type} {t : ITree MirClosedEffect R}
+        {k : R → ITree MirClosedEffect S} {i : MirClosedEffect.I}
+        {c : MirClosedEffect.O i → ITree MirClosedEffect R},
+        t.observe = .vis i c →
+        ∃ k₂ : MirClosedEffect.O i → ITree MirClosedEffect S,
+          (ITree.bind t k).observe = .vis i k₂ := by
+      intro R S t k i c hObs
+      dsimp only [ITree.bind, ITree.cofix]
+      apply elim_cofix_unfold (E := MirClosedEffect) (R := S) (Q := fun u =>
+        ∃ k₂ : MirClosedEffect.O i → ITree MirClosedEffect S, u.observe = .vis i k₂)
+      intro ch' hCh hUnf
+      generalize hW : CoInd.cofix _ (Sum.inl t) = w at hUnf ⊢
+      dsimp only [ITree.observe]
+      rw [hUnf]
+      clear hW hUnf hCh
+      dsimp only at ch' ⊢
+      generalize hT : t.observe = ot at ch' hObs ⊢
+      subst hObs
+      exact ⟨ch', rfl⟩
+    let failReq : (FailE FailureKind).I := FailReq.fail fk'
+    have hTrig : ∃ kT : MirClosedEffect.O (.inl (.fail fk')) → ITree MirClosedEffect ((FailE FailureKind).O failReq),
+        (ITree.triggerSub (Sub := FailE FailureKind) (E := MirClosedEffect) failReq).observe =
+          .vis (.inl (.fail fk')) kT := by
+      dsimp only [ITree.triggerSub, ITree.vis, ITree.fold]
+      apply elim_fold_unfold (E := MirClosedEffect) (R := (FailE FailureKind).O failReq)
+        (Q := fun t =>
+          ∃ kT : MirClosedEffect.O (.inl (.fail fk')) → ITree MirClosedEffect ((FailE FailureKind).O failReq),
+            t.observe = .vis (Sum.inl (.fail fk')) kT)
+      intro ch' _ hUnf
+      exact ⟨ch', by dsimp only [ITree.observe]; rw [hUnf]; rfl⟩
+    rcases hTrig with ⟨kT, hObsTrig⟩
+    dsimp only [handleMirExternalCalls, ITree.fail, Bind.bind, Monad.toBind]
+    exact hBindVis hObsTrig
+  exact approx_interp_not_treeSafe_of_execFault
+    (approxCoalgebra_cofix (stepMirState body))
+    (approxCoalgebra_cofix (ITree.interpStep (handleMirExternalCalls h)))
+    hFail hEmit (ApproxEq.refl _) hExec
+
 /-! ## 3. Non-Vacuity & Dual-Polar Witness Combinators -/
 
 /-- Stateless precondition inhabitation (`PreInhabited`). -/
@@ -2672,16 +3086,42 @@ def allBodiesWellFormed (bs : List CapturedMir) : Bool :=
 def hasNat (target : Nat) (xs : List Nat) : Bool :=
   xs.foldr (fun x rest => Nat.beq x target || rest) false
 
+/-- Check whether `target` equals any `BorrowEntry.tag` in `borrows` via
+`List.foldr` (zero `._unsafe_rec`). -/
+def hasBorrowTag (target : Nat) (borrows : List BorrowEntry) : Bool :=
+  borrows.foldr (fun b rest => Nat.beq b.tag target || rest) false
+
+/-- Check whether `target` equals any `CapturedAllocation.allocId` in `globals`
+via `List.foldr` (zero `._unsafe_rec`). -/
+def hasGlobalAllocId (target : Nat) (globals : List CapturedAllocation) : Bool :=
+  globals.foldr (fun g rest => Nat.beq g.allocId target || rest) false
+
 /-- Root-entry Tree Borrows table consistency via `List.foldl` (zero
-`._unsafe_rec`): every entry has `tag < nextTag` (preventing fresh-tag
-collisions when the body creates references), sits at root frame depth `0`
-(since `callStack = []`), and carries a pairwise-distinct tag. -/
+`._unsafe_rec`): every entry has `0 < tag < nextTag` (preventing reserved-tag
+and fresh-tag collisions when the body creates references), sits at root frame
+depth `0` (since `callStack = []`), carries NO lingering `protector` (preventing
+phantom protectors from colliding with future `nextProtector` allocations when
+`RetagKind.fnEntry` activates protectors), has a valid non-self, non-future,
+existing `parentTag` (if any), and carries a pairwise-distinct tag. -/
 def borrowsWellFormed (borrows : List BorrowEntry) (nextTag : Nat) : Bool :=
   (borrows.foldl
     (fun (st : Bool × List Nat) (b : BorrowEntry) =>
+      let protOk :=
+        match b.protector with
+        | .none => true
+        | .some _ => false
+      let parentOk :=
+        match b.parentTag with
+        | .none => true
+        | .some p =>
+          Nat.blt 0 p && Nat.blt p nextTag &&
+          !(Nat.beq p b.tag) && hasBorrowTag p borrows
       let ok := st.1 &&
+        Nat.blt 0 b.tag &&
         Nat.blt b.tag nextTag &&
         Nat.beq b.targetFrameDepth 0 &&
+        protOk &&
+        parentOk &&
         !(hasNat b.tag st.2)
       (ok, b.tag :: st.2))
     (true, [])).1
@@ -2703,11 +3143,26 @@ def globalsWellFormed (globals : List CapturedAllocation) (nextAllocId : Nat) : 
       (ok, g.allocId :: st.2))
     (true, [])).1
 
+/-- Root-entry exposed-provenance consistency via `List.foldr` (zero
+`._unsafe_rec`): every pre-entry `id ∈ exposedAllocIds` must refer to a genuine
+existing caller borrow tag in `borrows` or a nonzero global allocation in
+`globals`, blocking smuggled/future IDs that would otherwise fabricate pointer
+provenance under `CastKind.pointerWithExposedProvenance`. -/
+def exposedAllocIdsWellFormed (exposed : List Nat)
+    (borrows : List BorrowEntry) (globals : List CapturedAllocation) : Bool :=
+  exposed.foldr
+    (fun id rest =>
+      (hasBorrowTag id borrows ||
+        (!(Nat.beq id 0) && hasGlobalAllocId id globals)) && rest)
+    true
+
 /-- Root-frame memory admissibility: prevents smuggling a foreign `activeCallee`,
 suspended `callStack`, unclosed `activeProtectors`, an undeclared `callees`
 table, a cleared `rootUnwindCeiling` (which turns defined root panics into
-spurious `.faulted .ub`!), pre-seeded `fnPtrs`, colliding `borrows`/`nextTag`,
-or colliding `globals`/`nextAllocId` into a root `CapturedMir` entry state. -/
+spurious `.faulted .ub`!), pre-seeded `fnPtrs`, zero `nextTag`/`nextProtector`,
+phantom-protector / self-or-future-parent / colliding `borrows`, colliding
+`globals`/`nextAllocId`, or fabricated `exposedAllocIds` into a root
+`CapturedMir` entry state. -/
 def RootEntryMemory (mem : Memory) : Prop :=
   mem.activeCallee = none ∧
   mem.callStack = [] ∧
@@ -2715,41 +3170,72 @@ def RootEntryMemory (mem : Memory) : Prop :=
   mem.callees = [] ∧
   mem.rootUnwindCeiling = true ∧
   mem.fnPtrs = [] ∧
+  Nat.blt 0 mem.nextTag = true ∧
+  Nat.blt 0 mem.nextProtector = true ∧
   borrowsWellFormed mem.borrows mem.nextTag = true ∧
-  globalsWellFormed mem.globals mem.nextAllocId = true
+  globalsWellFormed mem.globals mem.nextAllocId = true ∧
+  exposedAllocIdsWellFormed mem.exposedAllocIds mem.borrows mem.globals = true
 
 /-- Program static image intactness (`BMC-Agent` counterexample realism): every
 IMMUTABLE captured allocation of the body (`Mutability.not`: a `static` or
 promoted constant without interior mutability) is present in the entry
 `globals` byte-for-byte, and every MUTABLE one (`static mut`, or a `static`
-with interior mutability) is at least present. Structural via `@List.rec`
+with interior mutability) is present with intact `mutability = .mut`,
+allocation byte-length (`length g.bytes = length a.bytes`), and `align`
+(while allowing arbitrary mutated byte contents). Structural via `@List.rec`
 (zero `._unsafe_rec`), so it reduces to `True` for bodies without statics.
 
-`initMachineStateWithMemoryAndCallees` takes `globals` verbatim from the entry
-`Memory`, and `ConstValue.indirect` operands read them through
-`lookupGlobalAlloc`. Without this check an entry memory with a TAMPERED
-immutable static makes a CORRECT body return a wrong value: a spurious
-counterexample that refutes `BodySatisfiesEntry` of correct code and makes
-every body that reads a constant uncertifiable. Mutable statics stay
-unconstrained in content, so no legitimate ambient state is excluded. -/
+Without immutable-byte intactness, tampering a `static` makes a correct body
+return the wrong value; without mutable-static metadata intactness, flipping
+`.mut` to `.not` or truncating `bytes` makes a correct body holding `&mut STAT`
+fault with `.faulted .ub` on `StatementKind.retag` or place dereference. -/
 noncomputable def StaticsIntact (allocs globals : List CapturedAllocation) : Prop :=
   @List.rec CapturedAllocation (fun _ => Prop) True
     (fun a _ rest =>
       (match a.mutability with
        | .not => lookupGlobalAlloc globals a.allocId = some a
-       | .mut => (lookupGlobalAlloc globals a.allocId).isSome = true) ∧ rest)
+       | .mut =>
+         match lookupGlobalAlloc globals a.allocId with
+         | none => False
+         | some g =>
+           g.mutability = .mut ∧
+           Trusted.Sequence.length g.bytes = Trusted.Sequence.length a.bytes ∧
+           g.align = a.align) ∧ rest)
     allocs
+
+/-- Interprocedural static image intactness across a list of `CapturedMir`
+bodies (`@List.rec`, zero `._unsafe_rec`): every body's static allocations
+satisfy `StaticsIntact` in `globals`. Reduces to `True` when `bodies = []`. -/
+noncomputable def AllStaticsIntact (bodies : List CapturedMir)
+    (globals : List CapturedAllocation) : Prop :=
+  @List.rec CapturedMir (fun _ => Prop) True
+    (fun b _ rest => StaticsIntact b.allocations globals ∧ rest)
+    bodies
 
 /-- Body-relative root-frame memory admissibility: extends `RootEntryMemory`
 with exact `traitImpls` matching `body.traitImpls` (preventing smuggled trait
-impls when `callees = []`) and caller-local disjointness
-(`targetLocal ≥ body.localDecls.length`). -/
+impls when `callees = []`), caller-local disjointness
+(`targetLocal ≥ body.localDecls.length`), and `StaticsIntact body.allocations`. -/
 def RootEntryMemoryFor (body : CapturedMir) (mem : Memory) : Prop :=
   RootEntryMemory mem ∧
   mem.traitImpls = body.traitImpls ∧
   borrowsDisjointFromRootLocals mem.borrows
     (Trusted.Sequence.length body.localDecls) = true ∧
   StaticsIntact body.allocations mem.globals
+
+/-- Program-relative root-frame memory admissibility: extends
+`RootEntryMemoryFor body mem` with `AllStaticsIntact callees mem.globals`,
+preventing an entry memory from omitting or tampering a linked callee's static
+allocations. Reduces to `RootEntryMemoryFor body mem ∧ True` when `callees = []`. -/
+def RootEntryMemoryForProgram (body : CapturedMir) (callees : List CapturedMir)
+    (mem : Memory) : Prop :=
+  RootEntryMemoryFor body mem ∧ AllStaticsIntact callees mem.globals
+
+/-- Lift `RootEntryMemoryFor body mem` to `RootEntryMemoryForProgram body [] mem`. -/
+theorem rootEntryMemoryForProgram_nil {body : CapturedMir} {mem : Memory}
+    (h : RootEntryMemoryFor body mem) :
+    RootEntryMemoryForProgram body [] mem :=
+  ⟨h, True.intro⟩
 
 /-- Under `RootEntryMemory`, the callee code table of the initial machine state
 is exactly the declared `callees` list. -/
@@ -2774,14 +3260,15 @@ theorem rootEntryMemoryFor_effective_traitImpls
   | cons _ _ => rfl
 
 /-- `initMemoryOfBody body` satisfies `RootEntryMemoryFor body` whenever
-`body.allocations` has well-formed unique `allocId`s below its length. -/
+`body.allocations` has well-formed unique `allocId`s below its length and
+intact static entries. -/
 theorem rootEntryMemoryFor_initMemoryOfBody
     {body : CapturedMir}
     (hGlobals : globalsWellFormed body.allocations
       (Trusted.Sequence.length body.allocations) = true)
     (hStatics : StaticsIntact body.allocations body.allocations) :
     RootEntryMemoryFor body (initMemoryOfBody body) :=
-  ⟨⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, hGlobals⟩, rfl, rfl, hStatics⟩
+  ⟨⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, hGlobals, rfl⟩, rfl, rfl, hStatics⟩
 
 /-- An entry memory whose immutable static image differs from the body's
 captured allocation is NOT a valid root entry for that body. -/
@@ -2798,11 +3285,55 @@ theorem not_rootEntryMemoryFor_of_tampered_static
   rw [hImm] at hHead
   exact hTampered hHead
 
+/-- An entry memory that corrupts a mutable static's mutability, byte-length,
+or alignment (or omits it) is NOT a valid root entry for that body. -/
+theorem not_rootEntryMemoryFor_of_corrupt_mut_static
+    {body : CapturedMir} {mem : Memory} {a : CapturedAllocation}
+    {rest : List CapturedAllocation}
+    (hAllocs : body.allocations = a :: rest)
+    (hMut : a.mutability = .mut)
+    (hCorrupt :
+      match lookupGlobalAlloc mem.globals a.allocId with
+      | none => True
+      | some g =>
+        ¬ (g.mutability = .mut ∧
+           Trusted.Sequence.length g.bytes = Trusted.Sequence.length a.bytes ∧
+           g.align = a.align)) :
+    ¬ RootEntryMemoryFor body mem := by
+  intro hRoot
+  have hS : StaticsIntact (a :: rest) mem.globals := hAllocs ▸ hRoot.2.2.2
+  have hHead := hS.1
+  rw [hMut] at hHead
+  cases hLk : lookupGlobalAlloc mem.globals a.allocId with
+  | none =>
+    rw [hLk] at hHead
+    exact hHead
+  | some g =>
+    rw [hLk] at hHead hCorrupt
+    exact hCorrupt hHead
+
+/-- An entry memory whose globals omit or tamper a linked callee's immutable
+static is NOT a valid program root entry for `(body, callees)`. -/
+theorem not_rootEntryMemoryForProgram_of_tampered_callee_static
+    {body c : CapturedMir} {callees restCallees : List CapturedMir}
+    {mem : Memory} {a : CapturedAllocation} {restAllocs : List CapturedAllocation}
+    (hCallees : callees = c :: restCallees)
+    (hAllocs : c.allocations = a :: restAllocs)
+    (hImm : a.mutability = .not)
+    (hTampered : lookupGlobalAlloc mem.globals a.allocId ≠ some a) :
+    ¬ RootEntryMemoryForProgram body callees mem := by
+  intro hRootP
+  have hAll : AllStaticsIntact (c :: restCallees) mem.globals := hCallees ▸ hRootP.2
+  have hS : StaticsIntact (a :: restAllocs) mem.globals := hAllocs ▸ hAll.1
+  have hHead := hS.1
+  rw [hImm] at hHead
+  exact hTampered hHead
+
 /-- `Coins`-style positive concrete specification instantiation witness:
 concrete structurally valid `(args, mem₀)` satisfies `pre` (with well-formed
-`body` and `callees`, body-admissible root frame, and type-valid arguments),
-real `V2026_06_01` execution reaches normal return `(retVal, mem₁)` along
-`trace`, and `post` accepts `(args, mem₀, retVal, mem₁)`. -/
+`body` and `callees`, program-admissible root frame including linked-callee
+statics, and type-valid arguments), real `V2026_06_01` execution reaches normal
+return `(retVal, mem₁)` along `trace`, and `post` accepts `(args, mem₀, retVal, mem₁)`. -/
 structure ConcreteAdmitWitness
     (body : CapturedMir) (callees : List CapturedMir)
     (pre : List Value → Memory → Prop)
@@ -2817,7 +3348,7 @@ structure ConcreteAdmitWitness
   h_callees_wf : allBodiesWellFormed callees = true
   h_arity : Trusted.Sequence.length args = body.argCount
   h_args_ty : argsMatchCalleeParamTys body args
-  h_root : RootEntryMemoryFor body mem₀
+  h_root : RootEntryMemoryForProgram body callees mem₀
   h_pre : pre args mem₀
   h_exec : execMirConcreteWithCallees fuel body callees args mem₀ =
     .returned retVal mem₁ trace
@@ -2839,7 +3370,8 @@ def ConcreteAdmitWitness.ofStateless
     (h_exec : execMirConcreteStatelessWithCallees fuel body callees args =
       .returned retVal mem₁ trace)
     (h_post : post args retVal)
-    (h_statics : StaticsIntact body.allocations body.allocations) :
+    (h_statics : StaticsIntact body.allocations body.allocations)
+    (h_callee_statics : AllStaticsIntact callees body.allocations) :
     ConcreteAdmitWitness body callees
       (fun a _ => pre a) (fun a _ r _ => post a r) where
   fuel := fuel
@@ -2852,7 +3384,7 @@ def ConcreteAdmitWitness.ofStateless
   h_callees_wf := h_callees_wf
   h_arity := h_arity
   h_args_ty := h_args_ty
-  h_root := rootEntryMemoryFor_initMemoryOfBody h_globals_wf h_statics
+  h_root := ⟨rootEntryMemoryFor_initMemoryOfBody h_globals_wf h_statics, h_callee_statics⟩
   h_pre := h_pre
   h_exec := (execMirConcreteStatelessWithCallees_eq_withCallees fuel body callees args).symm.trans h_exec
   h_post := h_post
@@ -2919,7 +3451,7 @@ def AmbientFrameRefuteWitness.ofMutantBodies
   retVal := wGood.retVal
   mem₁ := wGood.mem₁
   mem₁' := mem₁'
-  h_root := wGood.h_root.1
+  h_root := wGood.h_root.1.1
   h_pre := wGood.h_pre
   h_ok := wGood.h_post
   h_mem_ne := fun hEq => hBad (hEq ▸ wGood.h_post)
@@ -2943,7 +3475,7 @@ structure ConcreteDivergeWitness
   h_callees_wf : allBodiesWellFormed callees = true
   h_arity : Trusted.Sequence.length args = body.argCount
   h_args_ty : argsMatchCalleeParamTys body args
-  h_root : RootEntryMemoryFor body mem₀
+  h_root : RootEntryMemoryForProgram body callees mem₀
   h_pre : pre args mem₀
   h_stem : execMirConcreteRunSteps stemSteps body
     (.running (initMachineStateWithMemoryAndCallees body args mem₀ callees)) =
@@ -2988,7 +3520,7 @@ structure ConcreteSilentDivergeWitness
   h_callees_wf : allBodiesWellFormed callees = true
   h_arity : Trusted.Sequence.length args = body.argCount
   h_args_ty : argsMatchCalleeParamTys body args
-  h_root : RootEntryMemoryFor body mem₀
+  h_root : RootEntryMemoryForProgram body callees mem₀
   h_pre : pre args mem₀
   h_stem : execMirConcreteRunSteps stemSteps body
     (.running (initMachineStateWithMemoryAndCallees body args mem₀ callees)) =
@@ -3048,7 +3580,7 @@ inductive ConcreteRefuteWitness
       (h_callees_wf : allBodiesWellFormed callees = true)
       (h_arity : Trusted.Sequence.length args = bodyMut.argCount)
       (h_args_ty : argsMatchCalleeParamTys bodyMut args)
-      (h_root : RootEntryMemoryFor bodyMut mem₀)
+      (h_root : RootEntryMemoryForProgram bodyMut callees mem₀)
       (h_pre : pre args mem₀)
       (h_exec : execMirConcreteWithCallees fuel bodyMut callees args mem₀ =
         .returned retVal' mem₁' trace)
@@ -3061,7 +3593,7 @@ inductive ConcreteRefuteWitness
       (h_callees_wf : allBodiesWellFormed callees = true)
       (h_arity : Trusted.Sequence.length args = bodyMut.argCount)
       (h_args_ty : argsMatchCalleeParamTys bodyMut args)
-      (h_root : RootEntryMemoryFor bodyMut mem₀)
+      (h_root : RootEntryMemoryForProgram bodyMut callees mem₀)
       (h_pre : pre args mem₀)
       (h_exec : execMirConcreteWithCallees fuel bodyMut callees args mem₀ =
         .faulted fk trace)
@@ -3073,7 +3605,7 @@ inductive ConcreteRefuteWitness
       (h_callees_wf : allBodiesWellFormed callees = true)
       (h_arity : Trusted.Sequence.length args = bodyMut.argCount)
       (h_args_ty : argsMatchCalleeParamTys bodyMut args)
-      (h_root : RootEntryMemoryFor bodyMut mem₀)
+      (h_root : RootEntryMemoryForProgram bodyMut callees mem₀)
       (h_pre : pre args mem₀)
       (h_exec : execMirConcreteWithCallees fuel bodyMut callees args mem₀ =
         .panicked trace)
@@ -3085,7 +3617,7 @@ inductive ConcreteRefuteWitness
       (h_callees_wf : allBodiesWellFormed callees = true)
       (h_arity : Trusted.Sequence.length args = bodyMut.argCount)
       (h_args_ty : argsMatchCalleeParamTys bodyMut args)
-      (h_root : RootEntryMemoryFor bodyMut mem₀)
+      (h_root : RootEntryMemoryForProgram bodyMut callees mem₀)
       (h_pre : pre args mem₀)
       (h_exec : execMirConcreteWithCallees fuel bodyMut callees args mem₀ =
         .aborted trace)
@@ -3115,7 +3647,7 @@ def ConcreteRefuteWitness.ofAmbientMutant
     (hBad : ¬ post wGood.args wGood.mem₀ wGood.retVal mem₁') :
     ConcreteRefuteWitness bodyMut callees pre post :=
   .execReturn fuelMut wGood.args wGood.mem₀ wGood.retVal mem₁' trMut
-    hWfMut wGood.h_callees_wf hArityMut hArgsTyMut hRootMut wGood.h_pre
+    hWfMut wGood.h_callees_wf hArityMut hArgsTyMut ⟨hRootMut, wGood.h_root.2⟩ wGood.h_pre
     hExecMut hBad
 
 /-- Dual-polar specification adequacy bundle pairing a positive `Coins` baseline
@@ -3500,6 +4032,42 @@ private theorem tauStar_of_reaches_nil
   | tau hObs _ ih => exact TauStar.step hObs (ih hNil)
   | vis _ _ _ _ _ => cases hNil
 
+/-- Refute `c : ModularClaim` when `c.envAssumed` is inhabited and ANY concrete
+execution (including branching/looping bodies emitting `MirObsE` events!)
+returns a violating `(retVal, mem')`. -/
+theorem refute_modularClaim_of_execReturn {c : ModularClaim} {fuel : Nat}
+    {args : List Value} {mem₀ : Memory} {retVal : Value} {mem' : Memory}
+    {tr : List (Event MirEffect)}
+    (hEnv : ModularClaimEnvSatisfiable c)
+    (hPre : c.pre args mem₀)
+    (hExec : execMirConcreteWithCallees fuel c.body c.callees args mem₀ =
+      .returned retVal mem' tr)
+    (hBad : ¬ c.post args mem₀ retVal mem') :
+    ¬ c.holds := by
+  intro hHolds
+  rcases hEnv with ⟨h, hAssumed⟩
+  rcases hHolds h hAssumed args mem₀ hPre with ⟨_, hSub⟩
+  have hRetClosed :
+      ReachesRet (mirHandledTreeWithCallees c.body args mem₀ c.callees h)
+        (closeMirObsTrace tr) (.normal (retVal, mem')) :=
+    execMirConcrete_handled_reachesRet h hExec
+  exact hBad (hSub (closeMirObsTrace tr, .normal (retVal, mem')) hRetClosed hPre retVal mem' rfl)
+
+/-- Refute `c : ModularClaim` when `c.envAssumed` is inhabited and a concrete
+execution hits an operational fault (`FailureKind.ub` / `.unsupported`). -/
+theorem refute_modularClaim_of_execFault {c : ModularClaim} {fuel : Nat}
+    {args : List Value} {mem₀ : Memory} {fk : FailureKind}
+    {tr : List (Event MirEffect)}
+    (hEnv : ModularClaimEnvSatisfiable c)
+    (hPre : c.pre args mem₀)
+    (hExec : execMirConcreteWithCallees fuel c.body c.callees args mem₀ =
+      .faulted fk tr) :
+    ¬ c.holds := by
+  intro hHolds
+  rcases hEnv with ⟨h, hAssumed⟩
+  rcases hHolds h hAssumed args mem₀ hPre with ⟨hSafe, _⟩
+  exact execMirConcrete_handled_not_treeSafe h hExec hSafe
+
 /-- Refute `c : ModularClaim` when `c.envAssumed` is inhabited and a silent
 concrete execution (`tr = []`) returns a violating `(retVal, mem')`. -/
 theorem refute_modularClaim_of_silentExecReturn {c : ModularClaim} {fuel : Nat}
@@ -3509,18 +4077,8 @@ theorem refute_modularClaim_of_silentExecReturn {c : ModularClaim} {fuel : Nat}
     (hExec : execMirConcreteWithCallees fuel c.body c.callees args mem₀ =
       .returned retVal mem' [])
     (hBad : ¬ c.post args mem₀ retVal mem') :
-    ¬ c.holds := by
-  intro hHolds
-  rcases hEnv with ⟨h, hAssumed⟩
-  rcases hHolds h hAssumed args mem₀ hPre with ⟨_, hSub⟩
-  rcases execMirConcrete_reachesRet hExec with ⟨u, hR, hObs⟩
-  have hTau : TauStar (mirStatefulTreeWithCallees c.body args mem₀ c.callees) u :=
-    tauStar_of_reaches_nil hR rfl
-  have hRetClosed :
-      ReachesRet (mirHandledTreeWithCallees c.body args mem₀ c.callees h)
-        [] (.normal (retVal, mem')) :=
-    interp_reachesRet_of_tauStar_ret (handleMirExternalCalls h) hTau hObs
-  exact hBad (hSub ([], .normal (retVal, mem')) hRetClosed hPre retVal mem' rfl)
+    ¬ c.holds :=
+  refute_modularClaim_of_execReturn hEnv hPre hExec hBad
 
 /-- Partial-correctness vacuity bridge (`mirTreeQuotAllowed`): ANY diverging
 body (`ConcreteDivergeWitness`) VACUOUSLY satisfies `StatefulClaim.holds` for
@@ -3698,6 +4256,311 @@ def uniqueBodyPaths (bs : List CapturedMir) : Bool :=
       (ok, b.defPath :: st.2))
     (true, [])).1
 
+/-- Structural `Bool` equality on `Option UInt8` (zero `._unsafe_rec`, zero axioms). -/
+def optionUInt8Eq (a b : Option UInt8) : Bool :=
+  match a with
+  | none =>
+    match b with
+    | none => true
+    | some _ => false
+  | some x =>
+    match b with
+    | none => false
+    | some y => Nat.beq x.toNat y.toNat
+
+/-- Structural `Bool` equality on `List (Option UInt8)` via `List.foldr`
+(computable, zero `._unsafe_rec`). -/
+def listOptionUInt8Eq (xs ys : List (Option UInt8)) : Bool :=
+  xs.foldr
+    (fun x rest ys' =>
+      match ys' with
+      | [] => false
+      | y :: ys'' => optionUInt8Eq x y && rest ys'')
+    (fun ys' => match ys' with | [] => true | _ :: _ => false)
+    ys
+
+/-- Structural `Bool` equality on `ProvenancePtr` (zero `._unsafe_rec`). -/
+def provenancePtrEq (a b : ProvenancePtr) : Bool :=
+  Nat.beq a.allocId b.allocId && Nat.beq a.offsetBytes b.offsetBytes
+
+/-- Structural `Bool` equality on relocation tables via `List.foldr`
+(computable, zero `._unsafe_rec`). -/
+def relocListEq (xs ys : List (Nat × ProvenancePtr)) : Bool :=
+  xs.foldr
+    (fun p rest ys' =>
+      match ys' with
+      | [] => false
+      | q :: ys'' =>
+        Nat.beq p.1 q.1 && provenancePtrEq p.2 q.2 && rest ys'')
+    (fun ys' => match ys' with | [] => true | _ :: _ => false)
+    ys
+
+/-- Structural `Bool` equality on `Mutability` (zero `._unsafe_rec`, zero axioms). -/
+def mutabilityBoolEq (a b : Mutability) : Bool :=
+  match a with
+  | .not =>
+    match b with
+    | .not => true
+    | .mut => false
+  | .mut =>
+    match b with
+    | .not => false
+    | .mut => true
+
+/-- Structural `Bool` equality on `CapturedAllocation` (zero `._unsafe_rec`). -/
+def capturedAllocationEq (a b : CapturedAllocation) : Bool :=
+  Nat.beq a.allocId b.allocId &&
+  listOptionUInt8Eq a.bytes b.bytes &&
+  relocListEq a.relocations b.relocations &&
+  Nat.beq a.align.bytes b.align.bytes &&
+  mutabilityBoolEq a.mutability b.mutability
+
+/-- Check that a callee static allocation `a` is covered by a root body's
+`bodyAllocs` table (exact equality for immutable `.not` statics; matching
+`.mut`, byte-length, and alignment for mutable `.mut` statics). -/
+def staticAllocCoveredBy (a : CapturedAllocation)
+    (bodyAllocs : List CapturedAllocation) : Bool :=
+  match lookupGlobalAlloc bodyAllocs a.allocId with
+  | none => false
+  | some b =>
+    match a.mutability with
+    | .not =>
+      match b.mutability with
+      | .not => capturedAllocationEq a b
+      | .mut => false
+    | .mut =>
+      match b.mutability with
+      | .not => false
+      | .mut =>
+        Nat.beq (Trusted.Sequence.length b.bytes) (Trusted.Sequence.length a.bytes) &&
+        Nat.beq b.align.bytes a.align.bytes
+
+/-- Check that every allocation in `calleeAllocs` is covered by `bodyAllocs`. -/
+def allocsCoveredBy (calleeAllocs bodyAllocs : List CapturedAllocation) : Bool :=
+  calleeAllocs.foldr (fun a rest => staticAllocCoveredBy a bodyAllocs && rest) true
+
+/-- Check that every callee in `callees` has its static allocations covered by
+`body.allocations`. -/
+def calleesStaticsCoveredByBody (callees : List CapturedMir)
+    (body : CapturedMir) : Bool :=
+  callees.foldr (fun c rest => allocsCoveredBy c.allocations body.allocations && rest) true
+
+/-- Check that every root body in `bodies` covers every linked callee's static
+allocations (so `entryDom body q` automatically guarantees
+`AllStaticsIntact prog.callees q.2.globals` for every admitted program). -/
+def allCalleeStaticsCovered (bodies callees : List CapturedMir) : Bool :=
+  bodies.foldr (fun b rest => calleesStaticsCoveredByBody callees b && rest) true
+
+private theorem bool_and_eq_true {a b : Bool} (h : (a && b) = true) :
+    a = true ∧ b = true := by
+  cases a with
+  | false => cases h
+  | true =>
+    cases b with
+    | false => cases h
+    | true => exact ⟨rfl, rfl⟩
+
+private theorem uint8_eq_of_toNat_eq {a b : UInt8} (h : a.toNat = b.toNat) : a = b := by
+  cases a with
+  | ofBitVec av =>
+    cases b with
+    | ofBitVec bv =>
+      cases av with
+      | ofFin af =>
+        cases bv with
+        | ofFin bf =>
+          cases af with
+          | mk an aLt =>
+            cases bf with
+            | mk bn bLt =>
+              have hN : an = bn := h
+              subst hN
+              rfl
+
+private theorem optionUInt8Eq_sound {a b : Option UInt8}
+    (h : optionUInt8Eq a b = true) : a = b := by
+  cases a with
+  | none => cases b with | none => rfl | some _ => cases h
+  | some x =>
+    cases b with
+    | none => cases h
+    | some y => exact congrArg some (uint8_eq_of_toNat_eq (Nat.eq_of_beq_eq_true h))
+
+private theorem listOptionUInt8Eq_sound :
+    ∀ {xs ys : List (Option UInt8)}, listOptionUInt8Eq xs ys = true → xs = ys
+  | [], [], _ => rfl
+  | [], _ :: _, h => by cases h
+  | _ :: _, [], h => by cases h
+  | x :: xs, y :: ys, h => by
+    have hPair := bool_and_eq_true h
+    rw [optionUInt8Eq_sound hPair.1, listOptionUInt8Eq_sound hPair.2]
+
+private theorem provenancePtrEq_sound {a b : ProvenancePtr}
+    (h : provenancePtrEq a b = true) : a = b := by
+  cases a with
+  | mk id1 off1 =>
+    cases b with
+    | mk id2 off2 =>
+      dsimp only [provenancePtrEq] at h
+      have hPair := bool_and_eq_true h
+      rw [Nat.eq_of_beq_eq_true hPair.1, Nat.eq_of_beq_eq_true hPair.2]
+
+private theorem relocListEq_sound :
+    ∀ {xs ys : List (Nat × ProvenancePtr)}, relocListEq xs ys = true → xs = ys
+  | [], [], _ => rfl
+  | [], _ :: _, h => by cases h
+  | _ :: _, [], h => by cases h
+  | (o₁, p₁) :: xs, (o₂, p₂) :: ys, h => by
+    dsimp only [relocListEq] at h
+    have h1 := bool_and_eq_true h
+    have h2 := bool_and_eq_true h1.1
+    dsimp only at h2
+    rw [Nat.eq_of_beq_eq_true h2.1, provenancePtrEq_sound h2.2, relocListEq_sound h1.2]
+
+private theorem mutabilityBoolEq_sound {a b : Mutability}
+    (h : mutabilityBoolEq a b = true) : a = b := by
+  cases a <;> cases b <;> first | rfl | cases h
+
+theorem capturedAllocationEq_sound {a b : CapturedAllocation}
+    (h : capturedAllocationEq a b = true) : a = b := by
+  cases a with
+  | mk id1 bs1 rs1 al1 m1 =>
+    cases b with
+    | mk id2 bs2 rs2 al2 m2 =>
+      cases al1 with
+      | mk al1b =>
+        cases al2 with
+        | mk al2b =>
+          dsimp only [capturedAllocationEq] at h
+          have h1 := bool_and_eq_true h
+          have h2 := bool_and_eq_true h1.1
+          have h3 := bool_and_eq_true h2.1
+          have h4 := bool_and_eq_true h3.1
+          rw [Nat.eq_of_beq_eq_true h4.1, listOptionUInt8Eq_sound h4.2,
+            relocListEq_sound h3.2, Nat.eq_of_beq_eq_true h2.2,
+            mutabilityBoolEq_sound h1.2]
+
+private theorem lookupGlobalAlloc_mem :
+    ∀ {xs : List CapturedAllocation} {id : AllocId} {b : CapturedAllocation},
+      lookupGlobalAlloc xs id = some b → b ∈ xs ∧ b.allocId = id
+  | [], _, _, h => by cases h
+  | x :: rest, id, b, h => by
+    change (match Nat.beq x.allocId id with
+      | true => some x
+      | false => lookupGlobalAlloc rest id) = some b at h
+    cases hEq : Nat.beq x.allocId id with
+    | true =>
+      rw [hEq] at h
+      injection h with hXb
+      subst hXb
+      exact ⟨List.Mem.head _, Nat.eq_of_beq_eq_true hEq⟩
+    | false =>
+      rw [hEq] at h
+      rcases lookupGlobalAlloc_mem h with ⟨hMem, hId⟩
+      exact ⟨List.Mem.tail _ hMem, hId⟩
+
+private theorem staticsIntact_of_mem :
+    ∀ {allocs globals : List CapturedAllocation} {b : CapturedAllocation},
+      StaticsIntact allocs globals → b ∈ allocs →
+      match b.mutability with
+      | .not => lookupGlobalAlloc globals b.allocId = some b
+      | .mut =>
+        match lookupGlobalAlloc globals b.allocId with
+        | none => False
+        | some g =>
+          g.mutability = .mut ∧
+          Trusted.Sequence.length g.bytes = Trusted.Sequence.length b.bytes ∧
+          g.align = b.align
+  | [], _, _, _, hMem => by cases hMem
+  | a :: rest, globals, b, hIntact, hMem => by
+    cases hMem with
+    | head _ => exact hIntact.1
+    | tail _ hTl => exact staticsIntact_of_mem hIntact.2 hTl
+
+private theorem staticsIntact_of_allocsCoveredBy :
+    ∀ {calleeAllocs bodyAllocs globals : List CapturedAllocation},
+      allocsCoveredBy calleeAllocs bodyAllocs = true →
+      StaticsIntact bodyAllocs globals →
+      StaticsIntact calleeAllocs globals
+  | [], _, _, _, _ => True.intro
+  | a :: rest, bodyAllocs, globals, hCov, hBody => by
+    have hPair := bool_and_eq_true hCov
+    refine ⟨?_, staticsIntact_of_allocsCoveredBy hPair.2 hBody⟩
+    have hA := hPair.1
+    dsimp only [staticAllocCoveredBy] at hA
+    cases hLk : lookupGlobalAlloc bodyAllocs a.allocId with
+    | none => rw [hLk] at hA; cases hA
+    | some b =>
+      rw [hLk] at hA
+      dsimp only at hA
+      rcases lookupGlobalAlloc_mem hLk with ⟨hMemB, hIdB⟩
+      have hIntactB := staticsIntact_of_mem hBody hMemB
+      cases hMa : a.mutability with
+      | not =>
+        dsimp only
+        cases hMb : b.mutability with
+        | «mut» => rw [hMa, hMb] at hA; cases hA
+        | not =>
+          rw [hMa, hMb] at hA
+          rw [hMb] at hIntactB
+          dsimp only at hA hIntactB
+          have hEqAB : a = b := capturedAllocationEq_sound hA
+          rw [hEqAB]
+          exact hIntactB
+      | «mut» =>
+        dsimp only
+        cases hMb : b.mutability with
+        | not => rw [hMa, hMb] at hA; cases hA
+        | «mut» =>
+          rw [hMa, hMb] at hA
+          rw [hMb] at hIntactB
+          dsimp only at hA hIntactB
+          have hLenAl := bool_and_eq_true hA
+          rw [hIdB] at hIntactB
+          cases hLg : lookupGlobalAlloc globals a.allocId with
+          | none => rw [hLg] at hIntactB; exact hIntactB
+          | some g =>
+            rw [hLg] at hIntactB
+            refine ⟨hIntactB.1,
+              hIntactB.2.1.trans (Nat.eq_of_beq_eq_true hLenAl.1), ?_⟩
+            have hAlEq : b.align = a.align := by
+              cases hBa : b.align with
+              | mk bb =>
+                cases hAa : a.align with
+                | mk ab =>
+                  have hB := hLenAl.2
+                  rw [hBa, hAa] at hB
+                  have hEqN := Nat.eq_of_beq_eq_true hB
+                  subst hEqN
+                  rfl
+            exact hIntactB.2.2.trans hAlEq
+
+private theorem allStaticsIntact_of_calleesStaticsCoveredByBody :
+    ∀ {callees : List CapturedMir} {body : CapturedMir}
+      {globals : List CapturedAllocation},
+      calleesStaticsCoveredByBody callees body = true →
+      StaticsIntact body.allocations globals →
+      AllStaticsIntact callees globals
+  | [], _, _, _, _ => True.intro
+  | c :: rest, body, globals, hCov, hBody => by
+    have hPair := bool_and_eq_true hCov
+    exact ⟨staticsIntact_of_allocsCoveredBy hPair.1 hBody,
+      allStaticsIntact_of_calleesStaticsCoveredByBody hPair.2 hBody⟩
+
+/-- Project `allCalleeStaticsCovered` to any indexed body in `bodies`. -/
+theorem calleesStaticsCoveredByBody_of_get? :
+    ∀ {bodies callees : List CapturedMir} {idx : Nat} {body : CapturedMir},
+      allCalleeStaticsCovered bodies callees = true →
+      Trusted.Sequence.get? bodies idx = some body →
+      calleesStaticsCoveredByBody callees body = true
+  | [], _, _, _, _, hGet => by cases hGet
+  | b :: rest, callees, 0, body, hCov, hGet => by
+    injection hGet with hEq
+    subst hEq
+    exact (bool_and_eq_true hCov).1
+  | _ :: rest, callees, idx + 1, body, hCov, hGet =>
+    calleesStaticsCoveredByBody_of_get? (bool_and_eq_true hCov).2 hGet
+
 /-- Per-item disclosed gap required whenever body `defPath` is CLASSIFIED
 `unsafe`. `CapturedMir` records no `unsafe fn` qualifier, so `isUnsafe` is an
 unverified, specification-supplied assumption. Scoping the gap to `defPath`
@@ -3718,16 +4581,19 @@ reporting caller misuse as UB or rejecting sound `unsafe fn` contracts.
 
 Fail-closed modeling choices (each closes a vacuous-certification hole):
 
-- **Program admission checks BOTH `prog.bodies` AND `prog.callees`, AND
-  requires `uniqueBodyPaths (prog.bodies ++ prog.callees)`** (forbidding
-  duplicate/empty `defPath`s in `prog.callees` and split-brain callee spoofing
-  where `prog.callees` shadows a `defPath` in `prog.bodies` with a different
-  implementation).
+- **Program admission checks BOTH `prog.bodies` AND `prog.callees`, requires
+  `uniqueBodyPaths (prog.bodies ++ prog.callees)`** (forbidding duplicate/empty
+  `defPath`s and split-brain callee spoofing), **AND requires
+  `allCalleeStaticsCovered prog.bodies prog.callees`** (so `entryDom body q`
+  automatically enforces `AllStaticsIntact prog.callees q.2.globals` for every
+  admitted program while preserving `Body = CapturedMir` and `ModelTotal`).
 - **Per-item `unsafe fn` classification disclosure** (`unsafeFnClassificationGapFor
   body.defPath`) prevents one `unsafe fn` gap from laundering other safe items.
 - **Entry domain enforces `RootEntryMemoryFor body q.2`** (blocking cleared
-  `rootUnwindCeiling`, smuggled `callees`/`traitImpls`/`fnPtrs`, colliding
-  borrow/global IDs, and root-local borrow overlap).
+  `rootUnwindCeiling`, smuggled `callees`/`traitImpls`/`fnPtrs`/`exposedAllocIds`,
+  phantom borrow protectors, invalid `parentTag`, zero `nextTag`/`nextProtector`,
+  colliding borrow/global IDs, root-local borrow overlap, tampered immutable
+  statics, and corrupted mutable-static metadata).
 - **Return validity enforces `retMatchesCalleeReturnTy body retVal`** in
   addition to `valueContainsUninit retVal = false`.
 - **Unresolved external calls are not well-formed.**
@@ -3745,7 +4611,8 @@ def v2026ConcreteExecModelWithUnsafe (isUnsafe : CapturedMir → Bool) :
     | _ :: _ =>
       allBodiesWellFormed prog.bodies &&
       allBodiesWellFormed prog.callees &&
-      uniqueBodyPaths (prog.bodies ++ prog.callees)
+      uniqueBodyPaths (prog.bodies ++ prog.callees) &&
+      allCalleeStaticsCovered prog.bodies prog.callees
   bodyAdmitted _ body := body.wellFormed
   isPartialScope prog := prog.isPartial
   bodyAt prog idx := Trusted.Sequence.get? prog.bodies idx
@@ -3809,6 +4676,39 @@ def v2026ConcreteExecModel :
     ExecutionModel ConcreteMirProgram CapturedMir Nat
       (List Value × Memory) Value Memory :=
   v2026ConcreteExecModelWithUnsafe (fun _ => false)
+
+/-- Interprocedural static-intactness bridge for `v2026ConcreteExecModelWithUnsafe`:
+for EVERY admitted `ConcreteMirProgram`, any valid entry state `q` of any body
+`body` in `prog.bodies` (`entryDom body q`) automatically satisfies
+`RootEntryMemoryForProgram body prog.callees q.2` (so NO admitted program can
+suffer spurious counterexamples from tampered or omitted linked-callee statics). -/
+theorem allStaticsIntact_of_programAdmitted_and_entryDom
+    {isUnsafe : CapturedMir → Bool}
+    {prog : ConcreteMirProgram} {defId : Nat} {body : CapturedMir}
+    {q : List Value × Memory}
+    (hAdm : (v2026ConcreteExecModelWithUnsafe isUnsafe).programAdmitted prog = true)
+    (hGet : Trusted.Sequence.get? prog.bodies defId = some body)
+    (hDom : (v2026ConcreteExecModelWithUnsafe isUnsafe).entryDom body q) :
+    RootEntryMemoryForProgram body prog.callees q.2 := by
+  cases hBs : prog.bodies with
+  | nil =>
+    rw [hBs] at hGet
+    cases hGet
+  | cons b0 rest =>
+    have hAdm' :
+        (allBodiesWellFormed (b0 :: rest) &&
+          allBodiesWellFormed prog.callees &&
+          uniqueBodyPaths ((b0 :: rest) ++ prog.callees) &&
+          allCalleeStaticsCovered (b0 :: rest) prog.callees) = true := by
+      dsimp only [v2026ConcreteExecModelWithUnsafe] at hAdm
+      rw [hBs] at hAdm
+      exact hAdm
+    have hAllCov : allCalleeStaticsCovered prog.bodies prog.callees = true := by
+      rw [hBs]
+      exact (bool_and_eq_true hAdm').2
+    have hBodyCov := calleesStaticsCoveredByBody_of_get? hAllCov hGet
+    exact ⟨hDom.2.2.2,
+      allStaticsIntact_of_calleesStaticsCoveredByBody hBodyCov hDom.2.2.2.2.2.2⟩
 
 /-- Concrete genuine-UB (`.faulted .ub`) execution establishes `BodyRefutesUB`
 on `v2026ConcreteExecModelWithUnsafe isUnsafe` whenever `safetyPre` holds for
@@ -4542,7 +5442,7 @@ theorem no_vacuous_precondition_v2026
     {post : List Value → Memory → Value → Memory → Prop}
     (w : ConcreteAdmitWitness body callees pre post) :
     NonVacuousEntry v2026ConcreteExecModel body (fun q => pre q.1 q.2) :=
-  no_vacuous_precondition_entry w ⟨w.h_wf, w.h_arity, w.h_args_ty, w.h_root⟩
+  no_vacuous_precondition_entry w ⟨w.h_wf, w.h_arity, w.h_args_ty, w.h_root.1⟩
 
 /-! ### 6b. `spec_distinguishes_mutant` -/
 
@@ -5097,13 +5997,13 @@ def kani5238_dropped_clause_admit_and_refute
      h_callees_wf := wGood.h_callees_wf
      h_arity := hArityMut
      h_args_ty := hArgsTyMut
-     h_root := hRootMut
+     h_root := ⟨hRootMut, wGood.h_root.2⟩
      h_pre := wGood.h_pre
      h_exec := hExecMut
      h_post := hLoweredOk },
    ConcreteRefuteWitness.execReturn
      fuelMut wGood.args wGood.mem₀ retVal' mem₁' trMut
-     hWfMut wGood.h_callees_wf hArityMut hArgsTyMut hRootMut wGood.h_pre hExecMut
+     hWfMut wGood.h_callees_wf hArityMut hArgsTyMut ⟨hRootMut, wGood.h_root.2⟩ wGood.h_pre hExecMut
      (fun hDecl => hDroppedBad (conjoinClauses_mem hDroppedMem hDecl)))
 
 /-- Propositional certification of the `kani#5238` dropped-clause soundness gap
@@ -5706,7 +6606,7 @@ def LoopInvNonVacuouslyMaintained
   allBodiesWellFormed callees = true ∧
   Trusted.Sequence.length args = body.argCount ∧
   argsMatchCalleeParamTys body args ∧
-  RootEntryMemoryFor body mem₀ ∧
+  RootEntryMemoryForProgram body callees mem₀ ∧
   (∃ fuel retVal mem₁ tr,
     execMirConcreteWithCallees fuel body callees args mem₀ =
       .returned retVal mem₁ tr) ∧
@@ -5835,7 +6735,7 @@ structure LoopInvViolation (body : CapturedMir) (callees : List CapturedMir)
   h_callees_wf : allBodiesWellFormed callees = true
   h_arity : Trusted.Sequence.length args = body.argCount
   h_args_ty : argsMatchCalleeParamTys body args
-  h_root : RootEntryMemoryFor body mem₀
+  h_root : RootEntryMemoryForProgram body callees mem₀
   h_reach : ConcreteRun body
     (.running (initMachineStateWithMemoryAndCallees body args mem₀ callees))
     (.running state)
@@ -6016,7 +6916,7 @@ theorem refute_bodySatisfiesEntry_of_diverges_withUnsafe
   have hEffPre : e.contract.effectiveBehaviorPre (isUnsafe body) (w.args, w.mem₀) :=
     ⟨hSafePre, hBehPre⟩
   have hNoDiv := (hSat.2.2.2.2.2.1 (w.args, w.mem₀)
-    ⟨w.h_wf, w.h_arity, w.h_args_ty, w.h_root⟩ hEffPre).1 hTerm
+    ⟨w.h_wf, w.h_arity, w.h_args_ty, w.h_root.1⟩ hEffPre).1 hTerm
   apply hNoDiv
   dsimp only [v2026ConcreteExecModelWithUnsafe]
   rw [hGet]
