@@ -1635,16 +1635,1668 @@ theorem symCalleeContract_of_callSummaryBoundedV2026 {cfg : SymConfig}
   symDepCalleeContract_of_callSummaryBoundedV2026 hBor hProt hSummary hPre hPost
     hBound
 
-/-! ### `MarkerCrateV2026` Bodies as Modular Callees (`[adv Ep2-B1]`) -/
+/-! ### Forward Bridge: `SymTreeV2026` / `symProgRunSteps` → `CallSummaryV2026` (`[adv Ep2-A1]`)
 
-/-- `[adv Ep2-B1]` Every body accepted by `isCanonicalZeroArgUnitBodyV2026`
-(e.g. `zerocopy` `KnownLayout` / `Immutable` / `FromBytes` / `IntoBytes`
-marker impls) has a 1-step modular `CallSummaryBoundedV2026` above ANY caller
-body `rootBody`, ANY non-diverging saved caller frame, and ANY rest stack: it
-returns `()` and leaves the borrow-free caller memory untouched
-(`FramedMemV2026 (fun _ => False)`, and every field other than the call-stack
-metadata restored by `popCalleeFrameV2026` is verbatim). This closes the
-root-only gap of `ZeroArgUnitStepMemPreservingV2026` (`callStack = []`). -/
+An opaque `SymDepCalleeContract` cannot in general satisfy `CallSummaryV2026`
+because `SymDepCalleeContract` permits a `.tailCall` to a distinct body
+`tailTarget ≠ calleeBody`, violating `CalleeReturnsV2026 calleeBody`'s
+`activeCallee = some calleeBody` invariant (proven by the negative canary
+`symDepCalleeContract_tailCall_not_calleeReturns`). However, every straight-line
+`symProgRunSteps` and branching `symProgExecTree` callee executes solely within
+the tail-call-free symbolic fragment whose statement, terminator, and intrinsic
+soundness theorems are parametric in an arbitrary concrete caller stack `below`,
+lifting directly into `CallSummaryBoundedV2026` / `CallSummaryV2026` with
+`FramedMemV2026 (fun _ => False)`. -/
+
+/-- Caller-memory compatibility for lifting `SymTreeV2026` / `symProgRunSteps`
+callees into `CallSummaryV2026` above arbitrary caller stacks (`callerMem` may
+have non-empty `callStack` and any `activeCallee`). -/
+def SymCallMemCompatV2026 (cfg : SymConfig) (m : Memory) : Prop :=
+  m.globals = cfg.body.allocations ∧
+    m.borrows = [] ∧
+    m.activeProtectors = [] ∧
+    m.callees = cfg.callees ∧
+    m.traitImpls = cfg.body.traitImpls
+
+/-- Denotation of a symbolic program `p` mounted above an arbitrary concrete
+caller stack `below : List SavedCallerFrame` over `base : Memory`. -/
+def symProgStateAboveV2026 (base : Memory) (below : List SavedCallerFrame)
+    (env : SymEnv) (p : SymProg) : MachineState :=
+  { frame := p.frame.eval env
+    memory :=
+      { base with
+        callStack := symStackEval env p.stack ++ below
+        activeCallee := p.active } }
+
+/-- Bottommost MIR body in `p`'s symbolic call stack (`List.foldr`, zero
+`._unsafe_rec`): invariant across inline calls and returns inside a callee. -/
+def symBottomBodyV2026 (p : SymProg) : Option CapturedMir :=
+  match p.stack.foldr
+      (fun sf ih => match ih with | some b => some b | none => some sf.callerBody)
+      none with
+  | some b => some b
+  | none => p.active
+
+private theorem symStack_foldr_callerBody_cons (sf : SymSaved)
+    (rest : List SymSaved) :
+    ∃ b, (sf :: rest).foldr
+      (fun s ih => match ih with | some x => some x | none => some s.callerBody)
+      none = some b := by
+  induction rest generalizing sf with
+  | nil => exact ⟨sf.callerBody, rfl⟩
+  | cons s' tl ih =>
+    obtain ⟨b, hb⟩ := ih s'
+    exact ⟨b, by change (match (s' :: tl).foldr _ none with
+      | some x => some x | none => some sf.callerBody) = some b; rw [hb]⟩
+
+private theorem symBottomBodyV2026_frame (p : SymProg) (f' : SymFrame) :
+    symBottomBodyV2026 { p with frame := f' } = symBottomBodyV2026 p := rfl
+
+private theorem symBottomBodyV2026_push {f₁ f₂ : SymFrame} {sf : SymSaved}
+    {stk : List SymSaved} {act₁ act₂ : Option CapturedMir}
+    (hNil : stk = [] → act₁ = some sf.callerBody) :
+    symBottomBodyV2026 ⟨f₂, sf :: stk, act₂⟩ =
+      symBottomBodyV2026 ⟨f₁, stk, act₁⟩ := by
+  unfold symBottomBodyV2026
+  cases stk with
+  | nil => exact (hNil rfl).symm
+  | cons s0 tl =>
+    obtain ⟨b, hb⟩ := symStack_foldr_callerBody_cons s0 tl
+    change (match (match (s0 :: tl).foldr _ none with
+        | some x => some x | none => some sf.callerBody) with
+      | some b => some b | none => act₂) =
+      (match (s0 :: tl).foldr _ none with | some b => some b | none => act₁)
+    rw [hb]
+
+private theorem symStmt_assign_sound_above_stack {cfg : SymConfig} {base : Memory}
+    (hMem : SymCallMemCompatV2026 cfg base) (below : List SavedCallerFrame)
+    {p : SymProg} {body : CapturedMir} {dst : Place} {rv : Rvalue} {span : String}
+    {f' : SymFrame} {cs : List SymCond}
+    (h : symStmt cfg.body.allocations body p.frame
+      { kind := .assign dst rv, span := span } = some (f', cs))
+    (env : SymEnv) (hc : condsHold env cs) :
+    evalStmt (symProgStateAboveV2026 base below env p)
+        { kind := .assign dst rv, span := span } body.localDecls body.layouts =
+      MirStepNode.step
+        (symProgStateAboveV2026 base below env { p with frame := f' }) := by
+  obtain ⟨hGl, hBor, hProt, _, _⟩ := hMem
+  cases base with
+  | mk na gl bo nt ca ti cs0 ac ap np cl fp ex ru =>
+    dsimp only at hGl hBor hProt
+    subst hGl; subst hBor; subst hProt
+    obtain ⟨dloc, dproj⟩ := dst
+    cases dproj with
+    | cons _ _ => nomatch h
+    | nil =>
+      unfold symStmt at h; dsimp only at h
+      cases hr : symRvalue cfg.body.allocations body.layouts body.localDecls
+          p.frame.locals rv with
+      | none => rw [hr] at h; nomatch h
+      | some r =>
+        obtain ⟨v, locals₁, cs'⟩ := r
+        rw [hr] at h; dsimp only at h; rw [symGet?_eq] at h
+        cases hg : get? locals₁ dloc with
+        | none => rw [hg] at h; nomatch h
+        | some sl =>
+          rw [hg] at h
+          cases sl with
+          | dead => nomatch h
+          | uninit =>
+            dsimp only at h; rw [symSet?_eq] at h
+            cases hs : set? locals₁ dloc (.init v) with
+            | none => rw [hs] at h; nomatch h
+            | some l₂ =>
+              rw [hs] at h; injection h with h; injection h with h1 hcs
+              subst h1; subst hcs
+              let m0 : Memory :=
+                ⟨na, cfg.body.allocations, [], nt, ca, ti,
+                  symStackEval env p.stack ++ below, p.active, [], np, cl, fp, ex, ru⟩
+              have hEval := symRvalue_sound hr env hc m0 rfl rfl
+              unfold evalStmt
+              dsimp only [symProgStateAboveV2026, SymFrame.eval]
+              change (match evalRvalue (symSlotsEval env p.frame.locals) rv m0
+                  body.localDecls body.layouts with
+                | .ok val locals' mem' => _ | .ub => _ | .unsupported => _) = _
+              rw [hEval]; dsimp only
+              rw [get?_symSlotsEval, hg]
+              dsimp only [Option.map, SymSlot.eval]
+              rw [set?_symSlotsEval_init, hs]
+              rfl
+          | init _ =>
+            dsimp only at h; rw [symSet?_eq] at h
+            cases hs : set? locals₁ dloc (.init v) with
+            | none => rw [hs] at h; nomatch h
+            | some l₂ =>
+              rw [hs] at h; injection h with h; injection h with h1 hcs
+              subst h1; subst hcs
+              let m0 : Memory :=
+                ⟨na, cfg.body.allocations, [], nt, ca, ti,
+                  symStackEval env p.stack ++ below, p.active, [], np, cl, fp, ex, ru⟩
+              have hEval := symRvalue_sound hr env hc m0 rfl rfl
+              unfold evalStmt
+              dsimp only [symProgStateAboveV2026, SymFrame.eval]
+              change (match evalRvalue (symSlotsEval env p.frame.locals) rv m0
+                  body.localDecls body.layouts with
+                | .ok val locals' mem' => _ | .ub => _ | .unsupported => _) = _
+              rw [hEval]; dsimp only
+              rw [get?_symSlotsEval, hg]
+              dsimp only [Option.map, SymSlot.eval]
+              rw [set?_symSlotsEval_init, hs]
+              rfl
+
+private theorem symStmt_deinit_sound_above_stack {cfg : SymConfig} {base : Memory}
+    (hMem : SymCallMemCompatV2026 cfg base) (below : List SavedCallerFrame)
+    {p : SymProg} {body : CapturedMir} {dst : Place} {span : String}
+    {f' : SymFrame} {cs : List SymCond}
+    (h : symStmt cfg.body.allocations body p.frame
+      { kind := .deinit dst, span := span } = some (f', cs))
+    (env : SymEnv) :
+    evalStmt (symProgStateAboveV2026 base below env p)
+        { kind := .deinit dst, span := span } body.localDecls body.layouts =
+      MirStepNode.step
+        (symProgStateAboveV2026 base below env { p with frame := f' }) := by
+  obtain ⟨hGl, hBor, hProt, _, _⟩ := hMem
+  cases base with
+  | mk na gl bo nt ca ti cs0 ac ap np cl fp ex ru =>
+    dsimp only at hGl hBor hProt
+    subst hGl; subst hBor; subst hProt
+    obtain ⟨dloc, dproj⟩ := dst
+    cases dproj with
+    | cons _ _ => nomatch h
+    | nil =>
+      unfold symStmt at h; dsimp only at h; rw [symGet?_eq] at h
+      unfold evalStmt
+      dsimp only [symProgStateAboveV2026, SymFrame.eval]
+      rw [get?_symSlotsEval]
+      cases hg : get? p.frame.locals dloc with
+      | none => rw [hg] at h; nomatch h
+      | some sl =>
+        rw [hg] at h
+        cases sl with
+        | dead => nomatch h
+        | uninit =>
+          dsimp only at h; dsimp only [Option.map, SymSlot.eval]
+          rw [set?_symSlotsEval_uninit]; rw [symSet?_eq] at h
+          cases hs : set? p.frame.locals dloc .uninit with
+          | none => rw [hs] at h; nomatch h
+          | some l' =>
+            rw [hs] at h; injection h with h; injection h with h1 _; subst h1; rfl
+        | init _ =>
+          dsimp only at h; dsimp only [Option.map, SymSlot.eval]
+          rw [set?_symSlotsEval_uninit]; rw [symSet?_eq] at h
+          cases hs : set? p.frame.locals dloc .uninit with
+          | none => rw [hs] at h; nomatch h
+          | some l' =>
+            rw [hs] at h; injection h with h; injection h with h1 _; subst h1; rfl
+
+private theorem symStmt_sound_above_stack {cfg : SymConfig} {base : Memory}
+    (hMem : SymCallMemCompatV2026 cfg base) (below : List SavedCallerFrame)
+    {p : SymProg} {body : CapturedMir} {stmt : Statement} {f' : SymFrame}
+    {cs : List SymCond}
+    (h : symStmt cfg.body.allocations body p.frame stmt = some (f', cs))
+    (env : SymEnv) (hc : condsHold env cs) :
+    evalStmt (symProgStateAboveV2026 base below env p) stmt
+        body.localDecls body.layouts =
+      MirStepNode.step
+        (symProgStateAboveV2026 base below env { p with frame := f' }) := by
+  obtain ⟨kind, span⟩ := stmt
+  cases kind with
+  | assign dst rv => exact symStmt_assign_sound_above_stack hMem below h env hc
+  | nop =>
+    unfold symStmt at h; dsimp only at h
+    injection h with h; injection h with h1 _; subst h1; rfl
+  | coverage =>
+    unfold symStmt at h; dsimp only at h
+    injection h with h; injection h with h1 _; subst h1; rfl
+  | constEvalCounter =>
+    unfold symStmt at h; dsimp only at h
+    injection h with h; injection h with h1 _; subst h1; rfl
+  | backwardIncompatibleDropHint _ =>
+    unfold symStmt at h; dsimp only at h
+    injection h with h; injection h with h1 _; subst h1; rfl
+  | storageLive loc =>
+    obtain ⟨hGl, hBor, hProt, _, _⟩ := hMem
+    cases base with
+    | mk na gl bo nt ca ti cs0 ac ap np cl fp ex ru =>
+      dsimp only at hGl hBor hProt
+      subst hGl; subst hBor; subst hProt
+      unfold symStmt at h; dsimp only at h; rw [symGet?_eq] at h
+      unfold evalStmt
+      dsimp only [symProgStateAboveV2026, SymFrame.eval]
+      rw [get?_symSlotsEval]
+      cases hg : get? p.frame.locals loc with
+      | none => rw [hg] at h; nomatch h
+      | some sl =>
+        rw [hg] at h; dsimp only at h; dsimp only [Option.map]
+        rw [set?_symSlotsEval_uninit]; rw [symSet?_eq] at h
+        cases hs : set? p.frame.locals loc .uninit with
+        | none => rw [hs] at h; nomatch h
+        | some l' =>
+          rw [hs] at h; injection h with h; injection h with h1 _; subst h1; rfl
+  | storageDead loc =>
+    obtain ⟨hGl, hBor, hProt, _, _⟩ := hMem
+    cases base with
+    | mk na gl bo nt ca ti cs0 ac ap np cl fp ex ru =>
+      dsimp only at hGl hBor hProt
+      subst hGl; subst hBor; subst hProt
+      unfold symStmt at h; dsimp only at h; rw [symGet?_eq] at h
+      unfold evalStmt
+      dsimp only [symProgStateAboveV2026, SymFrame.eval]
+      rw [get?_symSlotsEval]
+      cases hg : get? p.frame.locals loc with
+      | none => rw [hg] at h; nomatch h
+      | some sl =>
+        rw [hg] at h; dsimp only at h; dsimp only [Option.map]
+        rw [set?_symSlotsEval_dead]; rw [symSet?_eq] at h
+        cases hs : set? p.frame.locals loc .dead with
+        | none => rw [hs] at h; nomatch h
+        | some l' =>
+          rw [hs] at h; injection h with h; injection h with h1 _; subst h1; rfl
+  | deinit dst => exact symStmt_deinit_sound_above_stack hMem below h env
+  | setDiscriminant _ _ => nomatch h
+  | retag _ _ => nomatch h
+  | placeMention _ => nomatch h
+  | intrinsic _ => nomatch h
+
+private theorem symTerm_return_step_above_stack {cfg : SymConfig} {base : Memory}
+    (hMem : SymCallMemCompatV2026 cfg base) (below : List SavedCallerFrame)
+    {p : SymProg} {body : CapturedMir} {span : String} {p' : SymProg}
+    {cs : List SymCond}
+    (h : symTerm cfg p body { kind := .return_, span := span } = .step p' cs)
+    (env : SymEnv) :
+    symBottomBodyV2026 p' = symBottomBodyV2026 p ∧
+    ∃ obs, evalTerminator (symProgStateAboveV2026 base below env p)
+        { kind := .return_, span := span } (some body) =
+      MirStepNode.emitStep obs (symProgStateAboveV2026 base below env p') := by
+  obtain ⟨hGl, hBor, hProt, hCal, hTr⟩ := hMem
+  cases base with
+  | mk na gl bo nt ca ti cs0 ac ap np cl fp ex ru =>
+    dsimp only at hGl hBor hProt hCal hTr
+    subst hGl; subst hBor; subst hProt; subst hCal; subst hTr
+    unfold symTerm at h; dsimp only at h; rw [symGet?_eq] at h
+    cases hg : get? p.frame.locals 0 with
+    | none => rw [hg] at h; nomatch h
+    | some sl =>
+      rw [hg] at h
+      cases sl with
+      | dead => nomatch h
+      | uninit => nomatch h
+      | init v =>
+        dsimp only at h
+        cases hu : v.containsUninit with
+        | true => rw [hu] at h; nomatch h
+        | false =>
+          rw [hu] at h; dsimp only at h
+          cases hs : p.stack with
+          | nil => rw [hs] at h; nomatch h
+          | cons caller rest =>
+            rw [hs] at h
+            obtain ⟨cb, cf, ⟨dloc, dproj⟩, rt, ru2⟩ := caller
+            cases dproj with
+            | cons _ _ => nomatch h
+            | nil =>
+              dsimp only at h; rw [symGet?_eq] at h
+              cases hg2 : get? cf.locals dloc with
+              | none => rw [hg2] at h; nomatch h
+              | some sl2 =>
+                rw [hg2] at h
+                have hBody :
+                    (match sl2 with | .dead => false | .uninit => true | .init _ => true) =
+                      true →
+                    (match symSet? cf.locals dloc (.init v) with
+                      | some l' => SymStepRes.step
+                          { frame := ⟨rt, 0, l'⟩, stack := rest, active := some cb } []
+                      | none => .stuck) = .step p' cs →
+                    symBottomBodyV2026 p' = symBottomBodyV2026 p ∧
+                    ∃ obs, evalTerminator
+                        (symProgStateAboveV2026
+                          ⟨na, cfg.body.allocations, [], nt, cfg.callees,
+                            cfg.body.traitImpls, cs0, ac, [], np, cl, fp, ex, ru⟩
+                          below env p)
+                        { kind := .return_, span := span } (some body) =
+                      MirStepNode.emitStep obs
+                        (symProgStateAboveV2026
+                          ⟨na, cfg.body.allocations, [], nt, cfg.callees,
+                            cfg.body.traitImpls, cs0, ac, [], np, cl, fp, ex, ru⟩
+                          below env p') := by
+                  intro hLive hSw
+                  rw [symSet?_eq] at hSw
+                  cases hw : set? cf.locals dloc (.init v) with
+                  | none => rw [hw] at hSw; nomatch hSw
+                  | some l' =>
+                    rw [hw] at hSw; injection hSw with h1 _; subst h1
+                    have hBot : symBottomBodyV2026
+                        { frame := ⟨rt, 0, l'⟩, stack := rest, active := some cb } =
+                        symBottomBodyV2026 p := by
+                      cases p with
+                      | mk pf pstk pact =>
+                        dsimp only at hs; subst hs
+                        exact (symBottomBodyV2026_push (f₁ := ⟨rt, 0, l'⟩)
+                          (f₂ := pf)
+                          (sf := ⟨cb, cf, ⟨dloc, []⟩, rt, ru2⟩)
+                          (stk := rest) (act₁ := some cb) (act₂ := pact)
+                          (fun _ => rfl)).symm
+                    refine ⟨hBot, .silent, ?_⟩
+                    unfold evalTerminator
+                    dsimp only [symProgStateAboveV2026, SymFrame.eval]
+                    rw [get?_symSlotsEval, hg]
+                    dsimp only [Option.map, SymSlot.eval]
+                    rw [hs, symStackEval_cons, List.cons_append]
+                    dsimp only [SymSaved.eval, hasFrameDeallocProtectorConflict,
+                      disableFrameBorrows, restoreCallerProtectors]
+                    rw [valueContainsUninit_symVal, hu]
+                    dsimp only
+                    unfold writeReturnDestination
+                    dsimp only [stripLeadingOpaqueCast, SymFrame.eval]
+                    rw [get?_symSlotsEval, hg2]
+                    dsimp only [Option.map, SymSlot.eval]
+                    cases sl2 with
+                    | dead => cases hLive
+                    | uninit =>
+                      dsimp only [hasProtectedWriteConflict]
+                      rw [set?_symSlotsEval_init, hw]
+                      rfl
+                    | init _ =>
+                      dsimp only [hasProtectedWriteConflict]
+                      rw [set?_symSlotsEval_init, hw]
+                      rfl
+                cases sl2 with
+                | dead => nomatch h
+                | uninit => exact hBody rfl h
+                | init _ => exact hBody rfl h
+
+private theorem symTerm_call_intrinsic_above_stack {cfg : SymConfig}
+    {base : Memory} (hMem : SymCallMemCompatV2026 cfg base)
+    (below : List SavedCallerFrame) {p : SymProg} {body : CapturedMir}
+    {func : Operand} {argOps : List Operand} {dloc : Local}
+    {targetBb : BasicBlockIdx} {unwind : UnwindAction} {span : String}
+    {defPath : DefPath} {args : List SymVal} {locals' l₂ : List SymSlot}
+    {kind : RustIntrinsicKind} {res : SymScalar} {cs' : List SymCond}
+    {sl : SymSlot} (env : SymEnv) (hc : condsHold env cs')
+    (hf : extractCalleeDefPath? func = some defPath)
+    (ho : symOperands cfg.body.allocations body.layouts body.localDecls
+      p.frame.locals argOps = some (args, locals'))
+    (hl : lookupCallee cfg.callees body.layouts defPath
+      (extractCalleeTypeArgs func) cfg.body.traitImpls = none)
+    (hx : isDirectExactDivTarget
+      { defPath := defPath, typeArgs := extractCalleeTypeArgs func
+        fnSig := none, isIndirect := false } = false)
+    (hk : classifyRustIntrinsic? defPath = some kind)
+    (hi : symIntrinsic kind
+      { defPath := defPath, typeArgs := extractCalleeTypeArgs func
+        fnSig := none, isIndirect := false }
+      body.localDecls body.layouts argOps args = some (res, cs'))
+    (hg : get? locals' dloc = some sl) (hLive : sl ≠ .dead)
+    (hw : set? locals' dloc (.init (.scalar res)) = some l₂) :
+    evalTerminator (symProgStateAboveV2026 base below env p)
+        { kind := .call func argOps { local_ := dloc, projection := [] }
+            (some targetBb) unwind
+          span := span } (some body) =
+      MirStepNode.emitStep .silent
+        (symProgStateAboveV2026 base below env (p.jump targetBb l₂)) := by
+  obtain ⟨hGl, hBor, hProt, hCal, hTr⟩ := hMem
+  cases base with
+  | mk na gl bo nt ca ti cs0 ac ap np cl fp ex ru =>
+    dsimp only at hGl hBor hProt hCal hTr
+    subst hGl; subst hBor; subst hProt; subst hCal; subst hTr
+    unfold evalTerminator
+    dsimp only [symProgStateAboveV2026, SymFrame.eval, bodyLocalDeclsOf]
+    unfold resolveCallTarget
+    dsimp only
+    rw [hf]
+    dsimp only
+    rw [symOperands_sound env _ _ _ ho]
+    dsimp only
+    rw [hl]
+    dsimp only
+    rw [hx]
+    dsimp only
+    rw [evalDirectRustIntrinsic?_of_sym hk hi]
+    dsimp only
+    rw [symIntrinsic_sound hi env hc]
+    unfold writeIntrinsicReturn writePlaceValue
+    dsimp only [stripLeadingOpaqueCast]
+    rw [get?_symSlotsEval, hg]
+    dsimp only [Option.map, SymSlot.eval]
+    cases sl with
+    | dead => exact False.elim (hLive rfl)
+    | uninit =>
+      dsimp only
+      rw [show LocalSlot.init (Value.scalar (res.eval env)) =
+        SymSlot.eval env (.init (.scalar res)) from rfl,
+        set?_symSlotsEval, hw]
+      rfl
+    | init _ =>
+      dsimp only
+      rw [show LocalSlot.init (Value.scalar (res.eval env)) =
+        SymSlot.eval env (.init (.scalar res)) from rfl,
+        set?_symSlotsEval, hw]
+      rfl
+
+private theorem symTerm_call_step_above_stack {cfg : SymConfig} {base : Memory}
+    (hMem : SymCallMemCompatV2026 cfg base) (below : List SavedCallerFrame)
+    {p : SymProg} {body : CapturedMir} {func : Operand}
+    {argOps : List Operand} {destination : Place}
+    {target : Option BasicBlockIdx} {unwind : UnwindAction} {span : String}
+    {p' : SymProg} {cs : List SymCond}
+    (h : symTerm cfg p body
+      { kind := .call func argOps destination target unwind, span := span } =
+      .step p' cs) (env : SymEnv) (hc : condsHold env cs)
+    (hScope : p.active = some body ∨ p.stack ≠ []) :
+    symBottomBodyV2026 p' = symBottomBodyV2026 p ∧
+    ∃ obs, evalTerminator (symProgStateAboveV2026 base below env p)
+        { kind := .call func argOps destination target unwind, span := span }
+        (some body) =
+      MirStepNode.emitStep obs (symProgStateAboveV2026 base below env p') := by
+  cases target with
+  | none => nomatch h
+  | some targetBb =>
+    unfold symTerm at h; dsimp only at h
+    cases hf : extractCalleeDefPath? func with
+    | none => rw [hf] at h; nomatch h
+    | some defPath =>
+      rw [hf] at h; dsimp only at h
+      cases ho : symOperands cfg.body.allocations body.layouts
+          body.localDecls p.frame.locals argOps with
+      | none => rw [ho] at h; nomatch h
+      | some r =>
+        obtain ⟨args, locals'⟩ := r; rw [ho] at h; dsimp only at h
+        cases hl : lookupCallee cfg.callees body.layouts defPath
+            (extractCalleeTypeArgs func) cfg.body.traitImpls with
+        | some calleeBody =>
+          rw [hl] at h; injection h with h1 _; subst h1
+          have hBot : symBottomBodyV2026
+              { frame := ⟨0, 0, symInitLocalsAux 0 calleeBody.localDecls args⟩
+                stack :=
+                  { callerBody := body
+                    frame := { p.frame with locals := locals' }
+                    destination := destination
+                    returnTarget := targetBb
+                    returnUnwind := unwind } :: p.stack
+                active := some calleeBody } = symBottomBodyV2026 p := by
+            cases p with
+            | mk pf pstk pact =>
+              exact symBottomBodyV2026_push
+                (f₁ := pf)
+                (f₂ := ⟨0, 0, symInitLocalsAux 0 calleeBody.localDecls args⟩)
+                (sf := ⟨body, { pf with locals := locals' }, destination,
+                  targetBb, unwind⟩)
+                (stk := pstk) (act₁ := pact) (act₂ := some calleeBody)
+                (fun hNil => by
+                  cases hScope with
+                  | inl hEq => exact hEq
+                  | inr hNe => exact False.elim (hNe hNil))
+          refine ⟨hBot, .silent, ?_⟩
+          obtain ⟨hGl, hBor, hProt, hCal, hTr⟩ := hMem
+          cases base with
+          | mk na gl bo nt ca ti cs0 ac ap np cl fp ex ru =>
+            dsimp only at hGl hBor hProt hCal hTr
+            subst hGl; subst hBor; subst hProt; subst hCal; subst hTr
+            unfold evalTerminator
+            dsimp only [symProgStateAboveV2026, SymFrame.eval, bodyLocalDeclsOf]
+            unfold resolveCallTarget
+            dsimp only
+            rw [hf]
+            dsimp only
+            rw [symOperands_sound env _ _ _ ho]
+            dsimp only
+            rw [hl]
+            dsimp only
+            rw [checkCalleeTargetCompatible_direct]
+            dsimp only [pushCalleeFrame, initLocals]
+            rw [← symSlotsEval_symInitLocalsAux]
+            cases p with | mk f stk act => cases f; rfl
+        | none =>
+          rw [hl] at h; dsimp only at h
+          cases hx : isDirectExactDivTarget
+              { defPath := defPath, typeArgs := extractCalleeTypeArgs func
+                fnSig := none, isIndirect := false } with
+          | true => rw [hx] at h; nomatch h
+          | false =>
+            rw [hx] at h; dsimp only at h
+            cases hk : classifyRustIntrinsic? defPath with
+            | none => rw [hk] at h; nomatch h
+            | some kind =>
+              rw [hk] at h; dsimp only at h
+              cases hi : symIntrinsic kind
+                  { defPath := defPath, typeArgs := extractCalleeTypeArgs func
+                    fnSig := none, isIndirect := false }
+                  body.localDecls body.layouts argOps args with
+              | none => rw [hi] at h; nomatch h
+              | some rr =>
+                obtain ⟨res, cs'⟩ := rr; rw [hi] at h; dsimp only at h
+                obtain ⟨dloc, dproj⟩ := destination
+                cases dproj with
+                | cons _ _ => nomatch h
+                | nil =>
+                  dsimp only at h; rw [symGet?_eq] at h
+                  cases hg : get? locals' dloc with
+                  | none => rw [hg] at h; nomatch h
+                  | some sl =>
+                    rw [hg] at h
+                    cases sl with
+                    | dead => nomatch h
+                    | uninit =>
+                      dsimp only at h; rw [symSet?_eq] at h
+                      cases hw : set? locals' dloc (.init (.scalar res)) with
+                      | none => rw [hw] at h; nomatch h
+                      | some l₂ =>
+                        rw [hw] at h; injection h with h1 h2; subst h1; subst h2
+                        exact ⟨rfl, .silent, symTerm_call_intrinsic_above_stack
+                          hMem below env hc hf ho hl hx hk hi hg
+                          (fun h => by cases h) hw⟩
+                    | init _ =>
+                      dsimp only at h; rw [symSet?_eq] at h
+                      cases hw : set? locals' dloc (.init (.scalar res)) with
+                      | none => rw [hw] at h; nomatch h
+                      | some l₂ =>
+                        rw [hw] at h; injection h with h1 h2; subst h1; subst h2
+                        exact ⟨rfl, .silent, symTerm_call_intrinsic_above_stack
+                          hMem below env hc hf ho hl hx hk hi hg
+                          (fun h => by cases h) hw⟩
+
+private theorem symTerm_step_sound_above_stack {cfg : SymConfig} {base : Memory}
+    (hMem : SymCallMemCompatV2026 cfg base) (below : List SavedCallerFrame)
+    {p : SymProg} {body : CapturedMir} {term : Terminator} {p' : SymProg}
+    {cs : List SymCond} (_hAct : p.active.getD cfg.body = body)
+    (h : symTerm cfg p body term = .step p' cs) (env : SymEnv)
+    (hc : condsHold env cs) :
+    (p.active = some body ∨ p.stack ≠ []) →
+    symBottomBodyV2026 p' = symBottomBodyV2026 p ∧
+    ∃ obs, evalTerminator (symProgStateAboveV2026 base below env p) term
+        (some body) =
+      MirStepNode.emitStep obs (symProgStateAboveV2026 base below env p') := by
+  intro hScope
+  obtain ⟨kind, span⟩ := term
+  cases kind with
+  | return_ => exact symTerm_return_step_above_stack hMem below h env
+  | call func argOps destination target unwind =>
+    exact symTerm_call_step_above_stack hMem below h env hc hScope
+  | goto t =>
+    unfold symTerm at h; dsimp only at h; injection h with h1 _; subst h1
+    cases p with | mk f stk act => cases f; exact ⟨rfl, .silent, rfl⟩
+  | switchInt discr targets =>
+    obtain ⟨hGl, hBor, hProt, hCal, hTr⟩ := hMem
+    cases base with
+    | mk na gl bo nt ca ti cs0 ac ap np cl fp ex ru =>
+      dsimp only at hGl hBor hProt hCal hTr
+      subst hGl; subst hBor; subst hProt; subst hCal; subst hTr
+      unfold symTerm at h; dsimp only at h
+      cases ho : symOperand cfg.body.allocations body.layouts body.localDecls
+          p.frame.locals discr with
+      | none => rw [ho] at h; nomatch h
+      | some r =>
+        obtain ⟨v, locals'⟩ := r; rw [ho] at h; dsimp only at h
+        cases ha : v.asScalar? with
+        | none => rw [ha] at h; nomatch h
+        | some a =>
+          rw [ha] at h; dsimp only at h
+          cases hk : a.asConst? with
+          | none => rw [hk] at h; nomatch h
+          | some sc =>
+            rw [hk] at h; injection h with h1 _; subst h1
+            refine ⟨rfl, .event (a.eval env).bits, ?_⟩
+            unfold evalTerminator
+            dsimp only [symProgStateAboveV2026, SymFrame.eval, bodyLocalDeclsOf]
+            rw [symOperand_bodyCast_sound ho env, symVal_eval_of_asScalar ha env,
+              symScalar_eval_of_asConst hk env, symLookupSwitchTarget_eq]
+            rfl
+  | assert cond expected target unwind =>
+    obtain ⟨hGl, hBor, hProt, hCal, hTr⟩ := hMem
+    cases base with
+    | mk na gl bo nt ca ti cs0 ac ap np cl fp ex ru =>
+      dsimp only at hGl hBor hProt hCal hTr
+      subst hGl; subst hBor; subst hProt; subst hCal; subst hTr
+      unfold symTerm at h; dsimp only at h
+      cases ho : symOperand cfg.body.allocations body.layouts body.localDecls
+          p.frame.locals cond with
+      | none => rw [ho] at h; nomatch h
+      | some r =>
+        obtain ⟨v, locals'⟩ := r; rw [ho] at h; dsimp only at h
+        cases ha : v.asScalar? with
+        | none => rw [ha] at h; nomatch h
+        | some c =>
+          rw [ha] at h; injection h with h1 h2; subst h1; subst h2
+          refine ⟨rfl, .silent, ?_⟩
+          unfold evalTerminator
+          dsimp only [symProgStateAboveV2026, SymFrame.eval, bodyLocalDeclsOf]
+          rw [symOperand_bodyCast_sound ho env, symVal_eval_of_asScalar ha env]
+          cases expected with
+          | true =>
+            have h1 : (c.eval env).bits = 1 := hc.1
+            dsimp only; rw [nat_beq_true_of_eq h1]; rfl
+          | false =>
+            have h1 : (c.eval env).bits = 0 := hc.1
+            dsimp only; rw [nat_beq_true_of_eq h1]; rfl
+  | drop place target unwind =>
+    obtain ⟨hGl, hBor, hProt, hCal, hTr⟩ := hMem
+    cases base with
+    | mk na gl bo nt ca ti cs0 ac ap np cl fp ex ru =>
+      dsimp only at hGl hBor hProt hCal hTr
+      subst hGl; subst hBor; subst hProt; subst hCal; subst hTr
+      obtain ⟨dloc, dproj⟩ := place
+      cases dproj with
+      | cons _ _ => nomatch h
+      | nil =>
+        unfold symTerm at h; dsimp only at h; rw [symGet?_eq] at h
+        cases hg : get? p.frame.locals dloc with
+        | none => rw [hg] at h; nomatch h
+        | some sl =>
+          rw [hg] at h
+          cases sl with
+          | dead => nomatch h
+          | uninit =>
+            dsimp only at h; rw [symSet?_eq] at h
+            cases hw : set? p.frame.locals dloc .uninit with
+            | none => rw [hw] at h; nomatch h
+            | some l' =>
+              rw [hw] at h; injection h with h1 _; subst h1
+              refine ⟨rfl, .silent, ?_⟩
+              unfold evalTerminator
+              dsimp only [symProgStateAboveV2026, SymFrame.eval]
+              rw [get?_symSlotsEval, hg]
+              dsimp only [Option.map, SymSlot.eval]
+              rw [set?_symSlotsEval_uninit, hw]
+              rfl
+          | init _ =>
+            dsimp only at h; rw [symSet?_eq] at h
+            cases hw : set? p.frame.locals dloc .uninit with
+            | none => rw [hw] at h; nomatch h
+            | some l' =>
+              rw [hw] at h; injection h with h1 _; subst h1
+              refine ⟨rfl, .silent, ?_⟩
+              unfold evalTerminator
+              dsimp only [symProgStateAboveV2026, SymFrame.eval]
+              rw [get?_symSlotsEval, hg]
+              dsimp only [Option.map, SymSlot.eval]
+              rw [set?_symSlotsEval_uninit, hw]
+              rfl
+  | unwindResume => nomatch h
+  | unwindTerminate => nomatch h
+  | unreachable => nomatch h
+  | tailCall _ _ => nomatch h
+  | inlineAsm _ _ _ => nomatch h
+
+private theorem symTerm_branch_sound_above_stack {cfg : SymConfig}
+    {base : Memory} (hMem : SymCallMemCompatV2026 cfg base)
+    (below : List SavedCallerFrame) {p : SymProg} {body : CapturedMir}
+    {term : Terminator} {alts : List (SymCond × SymProg)} {cs : List SymCond}
+    (h : symTerm cfg p body term = .branch alts cs) (env : SymEnv) :
+    cs = [] ∧ ∀ c q, (c, q) ∈ alts → c.holds env →
+      symBottomBodyV2026 q = symBottomBodyV2026 p ∧
+      ∃ obs, evalTerminator (symProgStateAboveV2026 base below env p) term
+          (some body) =
+        MirStepNode.emitStep obs (symProgStateAboveV2026 base below env q) := by
+  obtain ⟨hGl, hBor, hProt, hCal, hTr⟩ := hMem
+  cases base with
+  | mk na gl bo nt ca ti cs0 ac ap np cl fp ex ru =>
+    dsimp only at hGl hBor hProt hCal hTr
+    subst hGl; subst hBor; subst hProt; subst hCal; subst hTr
+    obtain ⟨kind, span⟩ := term
+    cases kind with
+    | switchInt discr targets =>
+      unfold symTerm at h; dsimp only at h
+      cases ho : symOperand cfg.body.allocations body.layouts body.localDecls
+          p.frame.locals discr with
+      | none => rw [ho] at h; nomatch h
+      | some r =>
+        obtain ⟨v, locals'⟩ := r; rw [ho] at h; dsimp only at h
+        cases ha : v.asScalar? with
+        | none => rw [ha] at h; nomatch h
+        | some a =>
+          rw [ha] at h; dsimp only at h
+          cases hk : a.asConst? with
+          | some sc => rw [hk] at h; nomatch h
+          | none =>
+            rw [hk] at h; injection h with h1 h2; subst h1; subst h2
+            refine ⟨rfl, fun c q hm hh => ?_⟩
+            obtain ⟨_, hq⟩ :=
+              symSwitchAlts_sound p a locals' targets.otherwise env [] _ c q hm hh
+            subst hq
+            refine ⟨rfl, .event (a.eval env).bits, ?_⟩
+            unfold evalTerminator
+            dsimp only [symProgStateAboveV2026, SymFrame.eval, bodyLocalDeclsOf]
+            rw [symOperand_bodyCast_sound ho env, symVal_eval_of_asScalar ha env]
+            rfl
+    | goto _ => nomatch h
+    | return_ =>
+      unfold symTerm at h; dsimp only at h
+      cases h1 : symGet? p.frame.locals 0 with
+      | none => rw [h1] at h; cases h
+      | some sl =>
+        rw [h1] at h
+        cases sl with
+        | dead => cases h
+        | uninit => cases h
+        | init w =>
+          dsimp only at h
+          cases h2 : w.containsUninit with
+          | true => rw [h2] at h; cases h
+          | false =>
+            rw [h2] at h; dsimp only at h
+            cases h3 : p.stack with
+            | nil => rw [h3] at h; cases h
+            | cons c r =>
+              rw [h3] at h; dsimp only at h
+              cases h4 : c.destination.projection with
+              | cons _ _ => rw [h4] at h; cases h
+              | nil =>
+                rw [h4] at h; dsimp only at h
+                cases h5 : symGet? c.frame.locals c.destination.local_ with
+                | none => rw [h5] at h; cases h
+                | some sl2 =>
+                  rw [h5] at h
+                  cases sl2 with
+                  | dead => cases h
+                  | uninit =>
+                    dsimp only at h
+                    cases h6 : symSet? c.frame.locals c.destination.local_ (.init w) with
+                    | none => rw [h6] at h; cases h
+                    | some _ => rw [h6] at h; cases h
+                  | init _ =>
+                    dsimp only at h
+                    cases h6 : symSet? c.frame.locals c.destination.local_ (.init w) with
+                    | none => rw [h6] at h; cases h
+                    | some _ => rw [h6] at h; cases h
+    | assert cond _ _ _ =>
+      unfold symTerm at h; dsimp only at h
+      cases h1 : symOperand cfg.body.allocations body.layouts body.localDecls
+          p.frame.locals cond with
+      | none => rw [h1] at h; cases h
+      | some r =>
+        rw [h1] at h; dsimp only at h
+        cases h2 : r.1.asScalar? with
+        | none => rw [h2] at h; cases h
+        | some _ => rw [h2] at h; cases h
+    | drop place _ _ =>
+      obtain ⟨dloc, dproj⟩ := place
+      cases dproj with
+      | cons _ _ => nomatch h
+      | nil =>
+        unfold symTerm at h; dsimp only at h
+        cases h1 : symGet? p.frame.locals dloc with
+        | none => rw [h1] at h; cases h
+        | some sl =>
+          rw [h1] at h
+          cases sl with
+          | dead => cases h
+          | uninit =>
+            dsimp only at h
+            cases h2 : symSet? p.frame.locals dloc .uninit with
+            | none => rw [h2] at h; cases h
+            | some _ => rw [h2] at h; cases h
+          | init _ =>
+            dsimp only at h
+            cases h2 : symSet? p.frame.locals dloc .uninit with
+            | none => rw [h2] at h; cases h
+            | some _ => rw [h2] at h; cases h
+    | call func argOps dst target _ =>
+      cases target with
+      | none => nomatch h
+      | some _ =>
+        unfold symTerm at h; dsimp only at h
+        cases h1 : extractCalleeDefPath? func with
+        | none => rw [h1] at h; cases h
+        | some dp =>
+          rw [h1] at h; dsimp only at h
+          cases h2 : symOperands cfg.body.allocations body.layouts body.localDecls
+              p.frame.locals argOps with
+          | none => rw [h2] at h; cases h
+          | some r =>
+            rw [h2] at h; dsimp only at h
+            cases h3 : lookupCallee cfg.callees body.layouts dp
+                (extractCalleeTypeArgs func) cfg.body.traitImpls with
+            | some _ => rw [h3] at h; cases h
+            | none =>
+              rw [h3] at h; dsimp only at h
+              cases h4 : isDirectExactDivTarget
+                  { defPath := dp, typeArgs := extractCalleeTypeArgs func
+                    fnSig := none, isIndirect := false } with
+              | true => rw [h4] at h; cases h
+              | false =>
+                rw [h4] at h; dsimp only at h
+                cases h5 : classifyRustIntrinsic? dp with
+                | none => rw [h5] at h; cases h
+                | some k =>
+                  rw [h5] at h; dsimp only at h
+                  cases h6 : symIntrinsic k
+                      { defPath := dp, typeArgs := extractCalleeTypeArgs func
+                        fnSig := none, isIndirect := false }
+                      body.localDecls body.layouts argOps r.1 with
+                  | none => rw [h6] at h; cases h
+                  | some rr =>
+                    rw [h6] at h; dsimp only at h
+                    obtain ⟨dloc, dproj⟩ := dst
+                    cases dproj with
+                    | cons _ _ => cases h
+                    | nil =>
+                      dsimp only at h
+                      cases h7 : symGet? r.2 dloc with
+                      | none => rw [h7] at h; cases h
+                      | some sl =>
+                        rw [h7] at h
+                        cases sl with
+                        | dead => cases h
+                        | uninit =>
+                          dsimp only at h
+                          cases h8 : symSet? r.2 dloc (.init (.scalar rr.1)) with
+                          | none => rw [h8] at h; cases h
+                          | some _ => rw [h8] at h; cases h
+                        | init _ =>
+                          dsimp only at h
+                          cases h8 : symSet? r.2 dloc (.init (.scalar rr.1)) with
+                          | none => rw [h8] at h; cases h
+                          | some _ => rw [h8] at h; cases h
+    | unwindResume => nomatch h
+    | unwindTerminate => nomatch h
+    | unreachable => nomatch h
+    | tailCall _ _ => nomatch h
+    | inlineAsm _ _ _ => nomatch h
+
+private theorem symTerm_ret_info {cfg : SymConfig} {p : SymProg}
+    {body : CapturedMir} {term : Terminator} {v : SymVal} {fin : SymProg}
+    {cs : List SymCond} (h : symTerm cfg p body term = .ret v fin cs) :
+    fin = p ∧ cs = [] ∧ term.kind = .return_ ∧ p.stack = [] ∧
+      get? p.frame.locals 0 = some (.init v) ∧ v.containsUninit = false := by
+  obtain ⟨kind, span⟩ := term
+  cases kind with
+  | return_ =>
+    unfold symTerm at h; dsimp only at h; rw [symGet?_eq] at h
+    cases hg : get? p.frame.locals 0 with
+    | none => rw [hg] at h; nomatch h
+    | some sl =>
+      rw [hg] at h
+      cases sl with
+      | dead => nomatch h
+      | uninit => nomatch h
+      | init w =>
+        dsimp only at h
+        cases hu : w.containsUninit with
+        | true => rw [hu] at h; nomatch h
+        | false =>
+          rw [hu] at h; dsimp only at h
+          cases hs : p.stack with
+          | nil =>
+            rw [hs] at h; injection h with h1 h2 h3; subst h1; subst h2; subst h3
+            exact ⟨rfl, rfl, rfl, rfl, rfl, hu⟩
+          | cons c r =>
+            rw [hs] at h; dsimp only at h
+            cases h4 : c.destination.projection with
+            | cons _ _ => rw [h4] at h; cases h
+            | nil =>
+              rw [h4] at h; dsimp only at h
+              cases h5 : symGet? c.frame.locals c.destination.local_ with
+              | none => rw [h5] at h; cases h
+              | some sl2 =>
+                rw [h5] at h
+                cases sl2 with
+                | dead => cases h
+                | uninit =>
+                  dsimp only at h
+                  cases h6 : symSet? c.frame.locals c.destination.local_ (.init w) with
+                  | none => rw [h6] at h; cases h
+                  | some _ => rw [h6] at h; cases h
+                | init _ =>
+                  dsimp only at h
+                  cases h6 : symSet? c.frame.locals c.destination.local_ (.init w) with
+                  | none => rw [h6] at h; cases h
+                  | some _ => rw [h6] at h; cases h
+  | goto _ => nomatch h
+  | switchInt discr _ =>
+    unfold symTerm at h; dsimp only at h
+    cases h1 : symOperand cfg.body.allocations body.layouts body.localDecls
+        p.frame.locals discr with
+    | none => rw [h1] at h; cases h
+    | some r =>
+      rw [h1] at h; dsimp only at h
+      cases h2 : r.1.asScalar? with
+      | none => rw [h2] at h; cases h
+      | some a =>
+        rw [h2] at h; dsimp only at h
+        cases h3 : a.asConst? with
+        | none => rw [h3] at h; cases h
+        | some _ => rw [h3] at h; cases h
+  | assert cond _ _ _ =>
+    unfold symTerm at h; dsimp only at h
+    cases h1 : symOperand cfg.body.allocations body.layouts body.localDecls
+        p.frame.locals cond with
+    | none => rw [h1] at h; cases h
+    | some r =>
+      rw [h1] at h; dsimp only at h
+      cases h2 : r.1.asScalar? with
+      | none => rw [h2] at h; cases h
+      | some _ => rw [h2] at h; cases h
+  | drop place _ _ =>
+    obtain ⟨dloc, dproj⟩ := place
+    cases dproj with
+    | cons _ _ => nomatch h
+    | nil =>
+      unfold symTerm at h; dsimp only at h
+      cases h1 : symGet? p.frame.locals dloc with
+      | none => rw [h1] at h; cases h
+      | some sl =>
+        rw [h1] at h
+        cases sl with
+        | dead => cases h
+        | uninit =>
+          dsimp only at h
+          cases h2 : symSet? p.frame.locals dloc .uninit with
+          | none => rw [h2] at h; cases h
+          | some _ => rw [h2] at h; cases h
+        | init _ =>
+          dsimp only at h
+          cases h2 : symSet? p.frame.locals dloc .uninit with
+          | none => rw [h2] at h; cases h
+          | some _ => rw [h2] at h; cases h
+  | call func argOps dst target _ =>
+    cases target with
+    | none => nomatch h
+    | some _ =>
+      unfold symTerm at h; dsimp only at h
+      cases h1 : extractCalleeDefPath? func with
+      | none => rw [h1] at h; cases h
+      | some dp =>
+        rw [h1] at h; dsimp only at h
+        cases h2 : symOperands cfg.body.allocations body.layouts body.localDecls
+            p.frame.locals argOps with
+        | none => rw [h2] at h; cases h
+        | some r =>
+          rw [h2] at h; dsimp only at h
+          cases h3 : lookupCallee cfg.callees body.layouts dp
+              (extractCalleeTypeArgs func) cfg.body.traitImpls with
+          | some _ => rw [h3] at h; cases h
+          | none =>
+            rw [h3] at h; dsimp only at h
+            cases h4 : isDirectExactDivTarget
+                { defPath := dp, typeArgs := extractCalleeTypeArgs func
+                  fnSig := none, isIndirect := false } with
+            | true => rw [h4] at h; cases h
+            | false =>
+              rw [h4] at h; dsimp only at h
+              cases h5 : classifyRustIntrinsic? dp with
+              | none => rw [h5] at h; cases h
+              | some k =>
+                rw [h5] at h; dsimp only at h
+                cases h6 : symIntrinsic k
+                    { defPath := dp, typeArgs := extractCalleeTypeArgs func
+                      fnSig := none, isIndirect := false }
+                    body.localDecls body.layouts argOps r.1 with
+                | none => rw [h6] at h; cases h
+                | some rr =>
+                  rw [h6] at h; dsimp only at h
+                  obtain ⟨dloc, dproj⟩ := dst
+                  cases dproj with
+                  | cons _ _ => cases h
+                  | nil =>
+                    dsimp only at h
+                    cases h7 : symGet? r.2 dloc with
+                    | none => rw [h7] at h; cases h
+                    | some sl =>
+                      rw [h7] at h
+                      cases sl with
+                      | dead => cases h
+                      | uninit =>
+                        dsimp only at h
+                        cases h8 : symSet? r.2 dloc (.init (.scalar rr.1)) with
+                        | none => rw [h8] at h; cases h
+                        | some _ => rw [h8] at h; cases h
+                      | init _ =>
+                        dsimp only at h
+                        cases h8 : symSet? r.2 dloc (.init (.scalar rr.1)) with
+                        | none => rw [h8] at h; cases h
+                        | some _ => rw [h8] at h; cases h
+  | unwindResume => nomatch h
+  | unwindTerminate => nomatch h
+  | unreachable => nomatch h
+  | tailCall _ _ => nomatch h
+  | inlineAsm _ _ _ => nomatch h
+
+private theorem symProgStep_dispatch_above_stack {cfg : SymConfig}
+    (base : Memory) (below : List SavedCallerFrame) {p : SymProg}
+    {r : SymStepRes} (h : symProgStep cfg p = r) (hr : r ≠ .stuck)
+    (env : SymEnv) :
+    ∃ bb, isSupportedPhaseV2026 (p.active.getD cfg.body).phase = true ∧
+      get? (p.active.getD cfg.body).basicBlocks p.frame.blockIdx = some bb ∧
+      ((∃ stmt f' cs, get? bb.statements p.frame.stmtIdx = some stmt ∧
+          symStmt cfg.body.allocations (p.active.getD cfg.body) p.frame stmt =
+            some (f', cs) ∧
+          r = .step { p with frame := f' } cs ∧
+          stepMirFn cfg.body (symProgStateAboveV2026 base below env p) =
+            evalStmt (symProgStateAboveV2026 base below env p) stmt
+              (p.active.getD cfg.body).localDecls
+              (p.active.getD cfg.body).layouts) ∨
+        (get? bb.statements p.frame.stmtIdx = none ∧
+          Nat.beq p.frame.stmtIdx (length bb.statements) = true ∧
+          symTerm cfg p (p.active.getD cfg.body) bb.terminator = r ∧
+          stepMirFn cfg.body (symProgStateAboveV2026 base below env p) =
+            evalTerminator (symProgStateAboveV2026 base below env p)
+              bb.terminator (some (p.active.getD cfg.body)))) := by
+  have hStepEq : symProgStep cfg p =
+      match (p.active.getD cfg.body).phase with
+      | .other _ => .stuck
+      | .runtimePostCleanup =>
+        match get? (p.active.getD cfg.body).basicBlocks p.frame.blockIdx with
+        | none => .stuck
+        | some bb =>
+          match get? bb.statements p.frame.stmtIdx with
+          | some stmt =>
+            match symStmt cfg.body.allocations (p.active.getD cfg.body) p.frame stmt with
+            | some (f', cs) => .step { p with frame := f' } cs
+            | none => .stuck
+          | none =>
+            if p.frame.stmtIdx == forceLength bb.statements then
+              symTerm cfg p (p.active.getD cfg.body) bb.terminator
+            else .stuck
+      | .runtimeOptimized =>
+        match get? (p.active.getD cfg.body).basicBlocks p.frame.blockIdx with
+        | none => .stuck
+        | some bb =>
+          match get? bb.statements p.frame.stmtIdx with
+          | some stmt =>
+            match symStmt cfg.body.allocations (p.active.getD cfg.body) p.frame stmt with
+            | some (f', cs) => .step { p with frame := f' } cs
+            | none => .stuck
+          | none =>
+            if p.frame.stmtIdx == forceLength bb.statements then
+              symTerm cfg p (p.active.getD cfg.body) bb.terminator
+            else .stuck := by
+    unfold symProgStep symProgStepWith
+    cases p with
+    | mk fr stk act =>
+      cases act with
+      | none =>
+        dsimp only [Option.getD]; rw [forceNatHead_eq, symGet?_eq]
+        cases cfg.body.phase with
+        | other _ => rfl
+        | runtimePostCleanup =>
+          cases get? cfg.body.basicBlocks fr.blockIdx with
+          | none => rfl
+          | some bb => dsimp only; rw [forceNatHead_eq, symGet?_eq]; rfl
+        | runtimeOptimized =>
+          cases get? cfg.body.basicBlocks fr.blockIdx with
+          | none => rfl
+          | some bb => dsimp only; rw [forceNatHead_eq, symGet?_eq]; rfl
+      | some ab =>
+        dsimp only [Option.getD]; rw [forceNatHead_eq, symGet?_eq]
+        cases ab.phase with
+        | other _ => rfl
+        | runtimePostCleanup =>
+          cases get? ab.basicBlocks fr.blockIdx with
+          | none => rfl
+          | some bb => dsimp only; rw [forceNatHead_eq, symGet?_eq]; rfl
+        | runtimeOptimized =>
+          cases get? ab.basicBlocks fr.blockIdx with
+          | none => rfl
+          | some bb => dsimp only; rw [forceNatHead_eq, symGet?_eq]; rfl
+  rw [hStepEq] at h
+  cases hph : (p.active.getD cfg.body).phase with
+  | other _ => rw [hph] at h; exact absurd h.symm hr
+  | runtimePostCleanup =>
+    rw [hph] at h; dsimp only at h
+    have hSup : isSupportedPhaseV2026 (p.active.getD cfg.body).phase = true := by
+      rw [hph]; rfl
+    cases hb : get? (p.active.getD cfg.body).basicBlocks p.frame.blockIdx with
+    | none => rw [hb] at h; exact absurd h.symm hr
+    | some bb =>
+      rw [hb] at h; dsimp only at h
+      refine ⟨bb, rfl, rfl, ?_⟩
+      cases hs : get? bb.statements p.frame.stmtIdx with
+      | some stmt =>
+        rw [hs] at h; dsimp only at h
+        cases hst : symStmt cfg.body.allocations (p.active.getD cfg.body) p.frame stmt with
+        | none => rw [hst] at h; exact absurd h.symm hr
+        | some fc =>
+          obtain ⟨f', cs⟩ := fc; rw [hst] at h
+          exact Or.inl ⟨stmt, f', cs, rfl, hst, h.symm,
+            stepMirFn_stmt rfl hSup hb hs⟩
+      | none =>
+        rw [hs] at h; dsimp only at h; rw [forceLength_eq] at h
+        revert h
+        refine Anneal.Firewall.ite_eq_elim_imp (fun hLen hTerm => ?_)
+          (fun _ hStuck => absurd hStuck.symm hr)
+        have hEnd : Nat.beq p.frame.stmtIdx (length bb.statements) = true := by
+          have hEq : p.frame.stmtIdx = length bb.statements :=
+            of_decide_eq_true hLen
+          exact nat_beq_true_of_eq hEq
+        exact Or.inr ⟨rfl, hEnd, hTerm, stepMirFn_term rfl hSup hb hs hEnd⟩
+  | runtimeOptimized =>
+    rw [hph] at h; dsimp only at h
+    have hSup : isSupportedPhaseV2026 (p.active.getD cfg.body).phase = true := by
+      rw [hph]; rfl
+    cases hb : get? (p.active.getD cfg.body).basicBlocks p.frame.blockIdx with
+    | none => rw [hb] at h; exact absurd h.symm hr
+    | some bb =>
+      rw [hb] at h; dsimp only at h
+      refine ⟨bb, rfl, rfl, ?_⟩
+      cases hs : get? bb.statements p.frame.stmtIdx with
+      | some stmt =>
+        rw [hs] at h; dsimp only at h
+        cases hst : symStmt cfg.body.allocations (p.active.getD cfg.body) p.frame stmt with
+        | none => rw [hst] at h; exact absurd h.symm hr
+        | some fc =>
+          obtain ⟨f', cs⟩ := fc; rw [hst] at h
+          exact Or.inl ⟨stmt, f', cs, rfl, hst, h.symm,
+            stepMirFn_stmt rfl hSup hb hs⟩
+      | none =>
+        rw [hs] at h; dsimp only at h; rw [forceLength_eq] at h
+        revert h
+        refine Anneal.Firewall.ite_eq_elim_imp (fun hLen hTerm => ?_)
+          (fun _ hStuck => absurd hStuck.symm hr)
+        have hEnd : Nat.beq p.frame.stmtIdx (length bb.statements) = true := by
+          have hEq : p.frame.stmtIdx = length bb.statements :=
+            of_decide_eq_true hLen
+          exact nat_beq_true_of_eq hEq
+        exact Or.inr ⟨rfl, hEnd, hTerm, stepMirFn_term rfl hSup hb hs hEnd⟩
+
+/-- Single-step soundness of `symProgStep` above any concrete caller stack
+`below`, preserving `symBottomBodyV2026`. -/
+theorem symProgStep_v2026_sound_above_stack {cfg : SymConfig} {base : Memory}
+    (hMem : SymCallMemCompatV2026 cfg base) (below : List SavedCallerFrame)
+    {calleeBody : CapturedMir} {p p' : SymProg} {cs : List SymCond}
+    (hBot : symBottomBodyV2026 p = some calleeBody)
+    (h : symProgStep cfg p = .step p' cs) (env : SymEnv)
+    (hc : condsHold env cs) :
+    symBottomBodyV2026 p' = some calleeBody ∧
+    v2026Step cfg.body (symProgStateAboveV2026 base below env p) =
+      .step (symProgStateAboveV2026 base below env p') := by
+  obtain ⟨bb, _, _, hcase⟩ := symProgStep_dispatch_above_stack base below h
+    (fun h' => SymStepRes.noConfusion h') env
+  rcases hcase with ⟨stmt, f', cs', _, hst, hr, hstep⟩ | ⟨_, _, ht, hstep⟩
+  · injection hr with h1 h2; subst h1; subst h2
+    refine ⟨hBot, ?_⟩
+    unfold v2026Step; rw [hstep, symStmt_sound_above_stack hMem below hst env hc]
+    rfl
+  · have hScope : p.active = some (p.active.getD cfg.body) ∨ p.stack ≠ [] := by
+      cases hStk : p.stack with
+      | cons _ _ => exact Or.inr (fun hNil => by cases hNil)
+      | nil =>
+        refine Or.inl ?_
+        unfold symBottomBodyV2026 at hBot
+        rw [hStk] at hBot
+        dsimp only [List.foldr] at hBot
+        rw [hBot]; rfl
+    obtain ⟨hBot', obs, hEv⟩ :=
+      symTerm_step_sound_above_stack hMem below rfl ht env hc hScope
+    refine ⟨hBot'.trans hBot, ?_⟩
+    unfold v2026Step; rw [hstep, hEv]
+    exact ofV2026MirStepNode_emitStep obs _
+
+/-- Branching step soundness of `symProgStep` above any concrete caller stack
+`below`, preserving `symBottomBodyV2026`. -/
+theorem symProgStep_branch_sound_above_stack {cfg : SymConfig} {base : Memory}
+    (hMem : SymCallMemCompatV2026 cfg base) (below : List SavedCallerFrame)
+    {calleeBody : CapturedMir} {p : SymProg} {alts : List (SymCond × SymProg)}
+    {cs : List SymCond} (hBot : symBottomBodyV2026 p = some calleeBody)
+    (h : symProgStep cfg p = .branch alts cs) (env : SymEnv) :
+    cs = [] ∧ ∀ c q, (c, q) ∈ alts → c.holds env →
+      symBottomBodyV2026 q = some calleeBody ∧
+      v2026Step cfg.body (symProgStateAboveV2026 base below env p) =
+        .step (symProgStateAboveV2026 base below env q) := by
+  obtain ⟨bb, _, _, hcase⟩ := symProgStep_dispatch_above_stack base below h
+    (fun h' => SymStepRes.noConfusion h') env
+  rcases hcase with ⟨_, _, _, _, _, hr, _⟩ | ⟨_, _, ht, hstep⟩
+  · nomatch hr
+  · obtain ⟨hcs, halts⟩ := symTerm_branch_sound_above_stack hMem below ht env
+    refine ⟨hcs, fun c q hm hh => ?_⟩
+    obtain ⟨hBot', obs, hEv⟩ := halts c q hm hh
+    refine ⟨hBot'.trans hBot, ?_⟩
+    unfold v2026Step; rw [hstep, hEv]
+    exact ofV2026MirStepNode_emitStep obs _
+
+/-- Symbolic `.ret` leaf mounted above `(caller :: restStack)` establishes
+`CalleeReturnsV2026 calleeBody caller restStack` with `FramedMemV2026 (fun _ => False)`. -/
+theorem symProgStep_calleeReturns_above_stack {cfg : SymConfig}
+    {callerMem : Memory} (hMem : SymCallMemCompatV2026 cfg callerMem)
+    {calleeBody : CapturedMir} {caller : SavedCallerFrame}
+    {restStack : List SavedCallerFrame} {p fin : SymProg} {v : SymVal}
+    {cs : List SymCond} (hDiv : caller.isDiverging = false)
+    (hBot : symBottomBodyV2026 p = some calleeBody)
+    (h : symProgStep cfg p = .ret v fin cs) (env : SymEnv) :
+    fin = p ∧ cs = [] ∧
+      CalleeReturnsV2026 calleeBody caller restStack
+        (fun r memD =>
+          r = v.eval env ∧ FramedMemV2026 (fun _ => False) callerMem memD ∧
+          memD.borrows = [] ∧
+          memD = { callerMem with
+            callStack := memD.callStack
+            activeCallee := memD.activeCallee
+            activeProtectors := memD.activeProtectors })
+        (symProgStateAboveV2026 callerMem (caller :: restStack) env p) := by
+  obtain ⟨bb, hSup, hBB, hcase⟩ :=
+    symProgStep_dispatch_above_stack callerMem (caller :: restStack) h
+      (fun h' => SymStepRes.noConfusion h') env
+  rcases hcase with ⟨_, _, _, _, _, hr, _⟩ | ⟨hSt, hEnd, ht, _⟩
+  · nomatch hr
+  · obtain ⟨hFin, hCs, hTerm, hStk, hRet, hUninit⟩ := symTerm_ret_info ht
+    have hAct : p.active = some calleeBody := by
+      unfold symBottomBodyV2026 at hBot
+      rw [hStk] at hBot
+      exact hBot
+    have hCurEq : p.active.getD cfg.body = calleeBody := by rw [hAct]; rfl
+    rw [hCurEq] at hSup hBB
+    have hBor : callerMem.borrows = [] := hMem.2.1
+    have hProt : callerMem.activeProtectors = [] := hMem.2.2.1
+    refine ⟨hFin, hCs, bb, v.eval env, hAct, hSup, ?_, hDiv, hBB, hSt, hEnd,
+      hTerm, ?_, ?_, ?_, ?_⟩
+    · dsimp only [symProgStateAboveV2026]; rw [hStk]; rfl
+    · dsimp only [symProgStateAboveV2026, SymFrame.eval]
+      rw [get?_symSlotsEval, hRet]; rfl
+    · dsimp only [symProgStateAboveV2026]; rw [hBor, hProt]; rfl
+    · exact (valueContainsUninit_symVal env v).trans hUninit
+    · have hBorPop :
+          disableFrameBorrows callerMem.borrows (length (caller :: restStack))
+            (length (symSlotsEval env p.frame.locals)) = [] := by
+        rw [hBor]; rfl
+      refine ⟨rfl,
+        FramedMemV2026.of_stack_update (fun _ => False) callerMem _ restStack
+          (some caller.callerBody) (restoreCallerProtectors caller),
+        hBorPop, ?_⟩
+      dsimp only [popCalleeFrameV2026, symProgStateAboveV2026]
+      rw [hBor]; rfl
+
+private theorem wpUntilOkV2026_of_symProgRunSteps_calleeReturns
+    {cfg : SymConfig} {callerMem : Memory}
+    (hMem : SymCallMemCompatV2026 cfg callerMem)
+    {calleeBody : CapturedMir} {caller : SavedCallerFrame}
+    {restStack : List SavedCallerFrame} (hDiv : caller.isDiverging = false)
+    (env : SymEnv) :
+    ∀ (k : Nat) {p : SymProg} {v : SymVal} {fin : SymProg} {cs : List SymCond},
+      symBottomBodyV2026 p = some calleeBody →
+      symProgRunSteps cfg k p = .ret v fin cs →
+      condsHold env cs →
+      wpUntilOkV2026 cfg.body
+        (CalleeReturnsV2026 calleeBody caller restStack
+          (fun r memD =>
+            r = v.eval env ∧ FramedMemV2026 (fun _ => False) callerMem memD ∧
+            memD.borrows = [] ∧
+            memD = { callerMem with
+              callStack := memD.callStack
+              activeCallee := memD.activeCallee
+              activeProtectors := memD.activeProtectors }))
+        (fun _ => False) k
+        (symProgStateAboveV2026 callerMem (caller :: restStack) env p)
+  | 0, _, _, _, _, _, hRun, _ => by rw [symProgRunSteps_zero] at hRun; nomatch hRun
+  | k + 1, p, v, fin, cs, hBot, hRun, hc => by
+    rw [symProgRunSteps_succ] at hRun
+    cases hs : symProgStep cfg p with
+    | step p₁ cs₁ =>
+      rw [hs] at hRun
+      obtain ⟨cs₂, h₂, hcs⟩ := addConds_eq_ret hRun
+      subst hcs
+      have hc' := (condsHold_append env cs₁ cs₂).mp hc
+      obtain ⟨hBot₁, hStep⟩ := symProgStep_v2026_sound_above_stack hMem
+        (caller :: restStack) hBot hs env hc'.1
+      exact wpUntilV2026_step_eq hStep
+        (wpUntilOkV2026_of_symProgRunSteps_calleeReturns hMem hDiv env k hBot₁ h₂
+          hc'.2)
+    | ret v' fin' cs' =>
+      rw [hs] at hRun
+      injection hRun with h1 h2 h3; subst h1; subst h2; subst h3
+      obtain ⟨_, _, hRet⟩ := symProgStep_calleeReturns_above_stack hMem hDiv hBot
+        hs env
+      exact wpUntilV2026_stop hRet
+    | branch _ _ => rw [hs] at hRun; nomatch hRun
+    | stuck => rw [hs] at hRun; nomatch hRun
+
+/-- **Forward bridge (straight-line `symProgRunSteps` → `CallSummaryBoundedV2026`)**:
+lifts any straight-line symbolic callee execution (`symProgRunSteps cfg k
+(symCalleeEntry calleeBody symArgs []) = .ret retVal fin cs`) directly into a
+full `CallSummaryBoundedV2026` above EVERY concrete caller frame and rest stack,
+with `FramedMemV2026 (fun _ => False)` (`[adv Ep2-A1]`). -/
+theorem callSummaryBounded_of_symProgRunStepsV2026 {cfg : SymConfig}
+    {calleeBody : CapturedMir} {symArgs : List SymVal} {k : Nat}
+    {retVal : SymVal} {fin : SymProg} {cs : List SymCond}
+    (hRun : symProgRunSteps cfg k (symCalleeEntry calleeBody symArgs []) =
+      .ret retVal fin cs) :
+    CallSummaryBoundedV2026 cfg.body calleeBody
+      (fun args m =>
+        SymCallMemCompatV2026 cfg m ∧
+        ∃ env : SymEnv, args = symValsEval env symArgs ∧ condsHold env cs)
+      (fun args m r memD =>
+        (∀ env, args = symValsEval env symArgs → condsHold env cs →
+          ∃ env', args = symValsEval env' symArgs ∧ r = retVal.eval env') ∧
+        FramedMemV2026 (fun _ => False) m memD ∧
+        memD.borrows = [] ∧
+        memD = { m with
+          callStack := memD.callStack
+          activeCallee := memD.activeCallee
+          activeProtectors := memD.activeProtectors })
+      (fun _ => False) (fun _ => False) (fun _ _ => k) := by
+  intro args callerMem caller restStack ⟨hMem, env, hArgs, hc⟩ hDiv _
+  subst hArgs
+  have hEntry :
+      calleeEntryFromSavedV2026 calleeBody (symValsEval env symArgs) caller
+        restStack callerMem =
+      symProgStateAboveV2026 callerMem (caller :: restStack) env
+        (symCalleeEntry calleeBody symArgs []) := by
+    unfold calleeEntryFromSavedV2026 calleeFrameV2026 stateV2026 frameV2026
+      initLocals symProgStateAboveV2026 symCalleeEntry SymFrame.eval
+    rw [symStackEval_nil, List.nil_append,
+      symSlotsEval_symInitLocalsAux env 0 calleeBody.localDecls symArgs]
+  rw [hEntry]
+  have hWp := wpUntilOkV2026_of_symProgRunSteps_calleeReturns
+    (restStack := restStack) hMem hDiv env k rfl hRun hc
+  exact wpUntilV2026_mono
+    (fun _ hs => hs.mono (fun r memD ⟨hR, hFr, hB, hEq⟩ =>
+      ⟨fun _ _ _ => ⟨env, rfl, hR⟩, hFr, hB, hEq⟩))
+    (fun _ h => h) (fun _ h => h) hWp
+
+/-- Forward bridge (straight-line `symProgRunSteps` → `CallSummaryV2026`,
+custom relational postcondition `Qret env r`). -/
+theorem callSummary_of_symProgRunStepsV2026 {cfg : SymConfig}
+    {calleeBody : CapturedMir} {symArgs : List SymVal} {k : Nat}
+    {retVal : SymVal} {fin : SymProg} {cs : List SymCond}
+    {Pargs : List Value → SymEnv → Prop} {Qret : List Value → Value → Prop}
+    (hRun : symProgRunSteps cfg k (symCalleeEntry calleeBody symArgs []) =
+      .ret retVal fin cs)
+    (hQ : ∀ args env, Pargs args env → args = symValsEval env symArgs →
+      condsHold env cs → Qret args (retVal.eval env)) :
+    CallSummaryV2026 cfg.body calleeBody
+      (fun args m =>
+        SymCallMemCompatV2026 cfg m ∧
+        ∃ env : SymEnv, Pargs args env ∧ args = symValsEval env symArgs ∧
+          condsHold env cs)
+      (fun args m r memD =>
+        Qret args r ∧ FramedMemV2026 (fun _ => False) m memD ∧
+        memD.borrows = [] ∧
+        memD = { m with
+          callStack := memD.callStack
+          activeCallee := memD.activeCallee
+          activeProtectors := memD.activeProtectors })
+      (fun _ => False) (fun _ => False) := by
+  intro args callerMem caller restStack ⟨hMem, env, hP, hArgs, hc⟩ hDiv _
+  subst hArgs
+  have hEntry :
+      calleeEntryFromSavedV2026 calleeBody (symValsEval env symArgs) caller
+        restStack callerMem =
+      symProgStateAboveV2026 callerMem (caller :: restStack) env
+        (symCalleeEntry calleeBody symArgs []) := by
+    unfold calleeEntryFromSavedV2026 calleeFrameV2026 stateV2026 frameV2026
+      initLocals symProgStateAboveV2026 symCalleeEntry SymFrame.eval
+    rw [symStackEval_nil, List.nil_append,
+      symSlotsEval_symInitLocalsAux env 0 calleeBody.localDecls symArgs]
+  rw [hEntry]
+  have hWp := wpUntilOkV2026_of_symProgRunSteps_calleeReturns
+    (restStack := restStack) hMem hDiv env k rfl hRun hc
+  exact ⟨k, wpUntilV2026_mono
+    (fun _ hs => hs.mono (fun r memD ⟨hR, hFr, hB, hEq⟩ =>
+      ⟨hR ▸ hQ _ env hP rfl hc, hFr, hB, hEq⟩))
+    (fun _ h => h) (fun _ h => h) hWp⟩
+
+/-- Stage-B discharge predicate for lifting a cut-free branching `SymPathTree`
+callee (produced by `symProgExecTree cfg [] fuel`) into `CallSummaryV2026`
+(`ret` leaves discharge `Qret`; `branch` nodes discharge every enabled edge,
+allowing infeasible edges to be pruned via `False.elim`). -/
+inductive SymPathTreeRetHoldsV2026 (env : SymEnv) (Qret : Value → Prop) :
+    SymPathTree → Prop where
+  | ret {v : SymVal} {fin : SymProg} {cs : List SymCond} :
+      condsHold env cs → Qret (v.eval env) →
+      SymPathTreeRetHoldsV2026 env Qret (.ret v fin cs)
+  | branch {alts : List (SymCond × SymPathTree)} {cs : List SymCond} :
+      condsHold env cs →
+      (∀ c t, (c, t) ∈ alts → c.holds env → SymPathTreeRetHoldsV2026 env Qret t) →
+      SymPathTreeRetHoldsV2026 env Qret (.branch alts cs)
+
+theorem SymPathTreeRetHoldsV2026.of_false {env : SymEnv}
+    {Qret : Value → Prop} {t : SymPathTree} (h : False) :
+    SymPathTreeRetHoldsV2026 env Qret t :=
+  False.elim h
+
+private theorem symCallCutOracle_nil (cfg : SymConfig)
+    (rootLook : Nat → Option BasicBlockData) (p q : SymProg) :
+    symCallCutOracle cfg rootLook [] p q = none := rfl
+
+private theorem symTreeCore_retHolds_pre {cfg : SymConfig} {env : SymEnv}
+    {Qret : Value → Prop} :
+    ∀ (fuel : Nat) (acc : List SymCond → List SymCond)
+      (pre : List SymCond) (p : SymProg),
+      (∀ tl, acc tl = pre ++ tl) →
+      SymPathTreeRetHoldsV2026 env Qret
+        (symTreeCore (symProgStep cfg)
+          (symCallCutOracle cfg (symRootLook cfg) []) symNoStop fuel acc p) →
+      condsHold env pre
+  | 0, _, _, _, _, hHold => by rw [symTreeCore_zero] at hHold; cases hHold
+  | fuel + 1, acc, pre, p, hAcc, hHold => by
+    rw [symTreeCore_succ] at hHold
+    cases hs : symProgStep cfg p with
+    | step q cs =>
+      rw [hs] at hHold
+      dsimp only at hHold
+      rw [symCallCutOracle_nil] at hHold
+      dsimp only [symNoStop] at hHold
+      have hPreCs := symTreeCore_retHolds_pre fuel (fun tl => acc (cs ++ tl))
+        (pre ++ cs) q
+        (fun tl => (hAcc (cs ++ tl)).trans (List.append_assoc pre cs tl).symm)
+        hHold
+      exact ((condsHold_append env pre cs).mp hPreCs).1
+    | ret v fin cs =>
+      rw [hs] at hHold
+      dsimp only at hHold
+      cases hHold with
+      | ret hAccCs _ =>
+        rw [hAcc cs] at hAccCs
+        exact ((condsHold_append env pre cs).mp hAccCs).1
+    | branch alts cs =>
+      rw [hs] at hHold
+      dsimp only at hHold
+      cases hHold with
+      | branch hAccCs _ =>
+        rw [hAcc cs] at hAccCs
+        exact ((condsHold_append env pre cs).mp hAccCs).1
+    | stuck => rw [hs] at hHold; dsimp only at hHold; cases hHold
+
+private theorem wpUntilOkV2026_of_symTreeCore_calleeReturns
+    {cfg : SymConfig} {callerMem : Memory}
+    (hMem : SymCallMemCompatV2026 cfg callerMem)
+    {calleeBody : CapturedMir} {caller : SavedCallerFrame}
+    {restStack : List SavedCallerFrame} (hDiv : caller.isDiverging = false)
+    (env : SymEnv) {Qret : Value → Prop} :
+    ∀ (fuel : Nat) (acc : List SymCond → List SymCond)
+      (pre : List SymCond) (p : SymProg),
+      (∀ tl, acc tl = pre ++ tl) →
+      symBottomBodyV2026 p = some calleeBody →
+      SymPathTreeRetHoldsV2026 env Qret
+        (symTreeCore (symProgStep cfg)
+          (symCallCutOracle cfg (symRootLook cfg) []) symNoStop fuel acc p) →
+      wpUntilOkV2026 cfg.body
+        (CalleeReturnsV2026 calleeBody caller restStack
+          (fun r memD =>
+            Qret r ∧ FramedMemV2026 (fun _ => False) callerMem memD ∧
+            memD.borrows = [] ∧
+            memD = { callerMem with
+              callStack := memD.callStack
+              activeCallee := memD.activeCallee
+              activeProtectors := memD.activeProtectors }))
+        (fun _ => False) fuel
+        (symProgStateAboveV2026 callerMem (caller :: restStack) env p)
+  | 0, _, _, _, _, _, hHold => by
+    rw [symTreeCore_zero] at hHold
+    cases hHold
+  | fuel + 1, acc, pre, p, hAcc, hBot, hHold => by
+    rw [symTreeCore_succ] at hHold
+    cases hs : symProgStep cfg p with
+    | step q cs =>
+      rw [hs] at hHold
+      dsimp only at hHold
+      rw [symCallCutOracle_nil] at hHold
+      dsimp only [symNoStop] at hHold
+      have hPreCs := symTreeCore_retHolds_pre fuel (fun tl => acc (cs ++ tl))
+        (pre ++ cs) q
+        (fun tl => (hAcc (cs ++ tl)).trans (List.append_assoc pre cs tl).symm)
+        hHold
+      have hc : condsHold env cs := ((condsHold_append env pre cs).mp hPreCs).2
+      obtain ⟨hBotQ, hStepQ⟩ := symProgStep_v2026_sound_above_stack hMem
+        (caller :: restStack) hBot hs env hc
+      exact wpUntilV2026_step_eq hStepQ
+        (wpUntilOkV2026_of_symTreeCore_calleeReturns hMem hDiv env fuel
+          (fun tl => acc (cs ++ tl)) (pre ++ cs) q
+          (fun tl => (hAcc (cs ++ tl)).trans (List.append_assoc pre cs tl).symm)
+          hBotQ hHold)
+    | ret v fin cs =>
+      rw [hs] at hHold
+      dsimp only at hHold
+      cases hHold with
+      | ret _ hQ =>
+        obtain ⟨_, _, hRet⟩ := symProgStep_calleeReturns_above_stack hMem hDiv
+          hBot hs env
+        exact wpUntilV2026_stop (hRet.mono (fun r memD ⟨hR, hFr, hB, hEq⟩ =>
+          ⟨hR ▸ hQ, hFr, hB, hEq⟩))
+    | branch alts cs =>
+      rw [hs] at hHold
+      dsimp only at hHold
+      cases hHold with
+      | branch _ hAlts =>
+        obtain ⟨c, q, hMemAlt, hc⟩ := symProgStep_branch_exhaustive hs env
+        obtain ⟨_, hBr⟩ := symProgStep_branch_sound_above_stack hMem
+          (caller :: restStack) hBot hs env
+        obtain ⟨hBotQ, hStepQ⟩ := hBr c q hMemAlt hc
+        have hInTree :
+            (c, symTreeResume symNoStop
+              (symTreeCore (symProgStep cfg)
+                (symCallCutOracle cfg (symRootLook cfg) []) symNoStop fuel
+                (fun tl => tl)) q) ∈
+              symTreeAlts (symTreeResume symNoStop
+                (symTreeCore (symProgStep cfg)
+                  (symCallCutOracle cfg (symRootLook cfg) []) symNoStop fuel
+                  (fun tl => tl))) alts :=
+          symTreeAlts_mem _ hMemAlt
+        have hHoldQ := hAlts c _ hInTree hc
+        dsimp only [symTreeResume, symNoStop] at hHoldQ
+        exact wpUntilV2026_step_eq hStepQ
+          (wpUntilOkV2026_of_symTreeCore_calleeReturns hMem hDiv env fuel
+            (fun tl => tl) [] q (fun _ => rfl) hBotQ hHoldQ)
+    | stuck =>
+      rw [hs] at hHold
+      dsimp only at hHold
+      cases hHold
+
+/-- **Forward bridge (branching `SymTreeV2026` → `CallSummaryBoundedV2026`)**:
+lifts ANY cut-free branching `SymPathTree` callee built by
+`symProgExecTree cfg [] fuel (symCalleeEntry calleeBody symArgs [])` and
+discharged by `SymPathTreeRetHoldsV2026` directly into a full
+`CallSummaryBoundedV2026` above EVERY concrete caller frame and rest stack,
+with `FramedMemV2026 (fun _ => False)` (`[adv Ep2-A1]`). -/
+theorem callSummaryBounded_of_symPathTreeV2026 {cfg : SymConfig}
+    {calleeBody : CapturedMir} {symArgs : List SymVal} {fuel : Nat}
+    {Pargs : List Value → SymEnv → Prop} {Qret : List Value → Value → Prop}
+    (hTree : ∀ args env, Pargs args env → args = symValsEval env symArgs →
+      SymPathTreeRetHoldsV2026 env (Qret args)
+        (symProgExecTree cfg [] fuel (symCalleeEntry calleeBody symArgs []))) :
+    CallSummaryBoundedV2026 cfg.body calleeBody
+      (fun args m =>
+        SymCallMemCompatV2026 cfg m ∧
+        ∃ env : SymEnv, Pargs args env ∧ args = symValsEval env symArgs)
+      (fun args m r memD =>
+        Qret args r ∧ FramedMemV2026 (fun _ => False) m memD ∧
+        memD.borrows = [] ∧
+        memD = { m with
+          callStack := memD.callStack
+          activeCallee := memD.activeCallee
+          activeProtectors := memD.activeProtectors })
+      (fun _ => False) (fun _ => False) (fun _ _ => fuel) := by
+  intro args callerMem caller restStack ⟨hMem, env, hP, hArgs⟩ hDiv _
+  subst hArgs
+  have hEntry :
+      calleeEntryFromSavedV2026 calleeBody (symValsEval env symArgs) caller
+        restStack callerMem =
+      symProgStateAboveV2026 callerMem (caller :: restStack) env
+        (symCalleeEntry calleeBody symArgs []) := by
+    unfold calleeEntryFromSavedV2026 calleeFrameV2026 stateV2026 frameV2026
+      initLocals symProgStateAboveV2026 symCalleeEntry SymFrame.eval
+    rw [symStackEval_nil, List.nil_append,
+      symSlotsEval_symInitLocalsAux env 0 calleeBody.localDecls symArgs]
+  rw [hEntry]
+  exact wpUntilOkV2026_of_symTreeCore_calleeReturns hMem hDiv env fuel
+    (fun tl => tl) [] (symCalleeEntry calleeBody symArgs []) (fun _ => rfl) rfl
+    (hTree _ env hP rfl)
+
+/-- Forward bridge (branching `SymTreeV2026` → `CallSummaryV2026`). -/
+theorem callSummary_of_symPathTreeV2026 {cfg : SymConfig}
+    {calleeBody : CapturedMir} {symArgs : List SymVal} {fuel : Nat}
+    {Pargs : List Value → SymEnv → Prop} {Qret : List Value → Value → Prop}
+    (hTree : ∀ args env, Pargs args env → args = symValsEval env symArgs →
+      SymPathTreeRetHoldsV2026 env (Qret args)
+        (symProgExecTree cfg [] fuel (symCalleeEntry calleeBody symArgs []))) :
+    CallSummaryV2026 cfg.body calleeBody
+      (fun args m =>
+        SymCallMemCompatV2026 cfg m ∧
+        ∃ env : SymEnv, Pargs args env ∧ args = symValsEval env symArgs)
+      (fun args m r memD =>
+        Qret args r ∧ FramedMemV2026 (fun _ => False) m memD ∧
+        memD.borrows = [] ∧
+        memD = { m with
+          callStack := memD.callStack
+          activeCallee := memD.activeCallee
+          activeProtectors := memD.activeProtectors })
+      (fun _ => False) (fun _ => False) :=
+  (callSummaryBounded_of_symPathTreeV2026 hTree).to_summary
+
+/-! ### `MarkerCrateV2026` Bodies as Modular Callees (`[adv Ep2-B1]` / `[adv Ep2-A1]`) -/
+
+/-- `[adv Ep2-A1]` Live-borrow & live-protector modular summary for any body
+accepted by `isCanonicalZeroArgUnitBodyV2026`: works above ANY caller holding
+arbitrary live protected borrows at depths disjoint from the callee's frame
+depth `length m.callStack + 1` (e.g., all caller depths `≤ length m.callStack`)
+and ANY `activeProtectors`, preserving `m.borrows` verbatim and establishing
+`FramedMemV2026 (fun _ => False)`. -/
+theorem callSummaryBounded_of_canonicalUnitMarker_with_borrowsV2026
+    (rootBody : CapturedMir) {body : CapturedMir} {expectedPath : DefPath}
+    {expectedCanUnwind : Bool}
+    (hChk : MarkerCrateV2026.isCanonicalZeroArgUnitBodyV2026 body expectedPath
+      expectedCanUnwind = true) :
+    CallSummaryBoundedV2026 rootBody body
+      (fun args m =>
+        args = [] ∧
+        BorrowsDisjointFromDepthV2026 (length m.callStack + 1) m.borrows)
+      (fun _ m r memD =>
+        r = .unit ∧ FramedMemV2026 (fun _ => False) m memD ∧
+        memD.borrows = m.borrows ∧
+        memD = { m with
+          callStack := memD.callStack
+          activeCallee := memD.activeCallee
+          activeProtectors := memD.activeProtectors })
+      (fun _ => False) (fun _ => False) (fun _ _ => 1) := by
+  intro args callerMem caller restStack ⟨hArgs, hBor⟩ hDiv hStk
+  subst hArgs
+  obtain ⟨_, bb₀, _, _, hLocs, hBBsEq, hStsEq, _, _, hTerm, hPhEq⟩ :=
+    MarkerCrateV2026.canonicalZeroArgUnit_shape_v2026 hChk
+  let memE : Memory :=
+    { callerMem with
+      callStack := caller :: restStack
+      activeCallee := some body }
+  have hDepthEq : length memE.callStack = length callerMem.callStack + 1 := by
+    dsimp only [memE]
+    rw [hStk]
+    rfl
+  have hBorE : BorrowsDisjointFromDepthV2026 (length memE.callStack) memE.borrows := by
+    rw [hDepthEq]
+    exact hBor
+  have hEntry : calleeEntryFromSavedV2026 body [] caller restStack callerMem =
+      stateV2026 (frameV2026 0 0 [.uninit]) memE := by
+    show stateV2026 (frameV2026 0 0 (initLocalsAux 0 body.localDecls [])) memE = _
+    rw [hLocs]
+    rfl
+  have hStep0 :=
+    MarkerCrateV2026.canonical_zeroArgUnit_assign_step_with_borrows_v2026
+      (rootBody := rootBody) hChk memE rfl hBorE
+  rw [hEntry]
+  refine wpUntilV2026_step_eq hStep0 (wpUntilV2026_stop ?_)
+  have hBorPop :
+      disableFrameBorrows callerMem.borrows (length (caller :: restStack))
+        (length ([.init .unit] : List LocalSlot)) = callerMem.borrows :=
+    disableFrameBorrows_eq_of_disjointDepth hBorE
+  refine ⟨bb₀, .unit, rfl, by rw [hPhEq]; rfl, rfl, hDiv, by rw [hBBsEq]; rfl,
+    by rw [hStsEq]; rfl, by rw [hStsEq]; rfl, hTerm, rfl,
+    hasFrameDeallocProtectorConflict_eq_false_of_disjointDepth hBorE, rfl, ?_⟩
+  refine ⟨rfl,
+    FramedMemV2026.of_stack_update (fun _ => False) callerMem _ restStack
+      (some caller.callerBody) (restoreCallerProtectors caller),
+    hBorPop, ?_⟩
+  dsimp only [popCalleeFrameV2026, stateV2026]
+  rw [hBorPop]
+
+/-- `[adv Ep2-B1]` Borrow-free specialization of
+`callSummaryBounded_of_canonicalUnitMarker_with_borrowsV2026`. -/
 theorem callSummaryBounded_of_canonicalUnitMarkerV2026 (rootBody : CapturedMir)
     {body : CapturedMir} {expectedPath : DefPath} {expectedCanUnwind : Bool}
     (hChk : MarkerCrateV2026.isCanonicalZeroArgUnitBodyV2026 body expectedPath
@@ -1659,39 +3311,14 @@ theorem callSummaryBounded_of_canonicalUnitMarkerV2026 (rootBody : CapturedMir)
           activeCallee := memD.activeCallee
           activeProtectors := memD.activeProtectors })
       (fun _ => False) (fun _ => False) (fun _ _ => 1) := by
-  intro args callerMem caller restStack ⟨hArgs, hBor, hProt⟩ hDiv _
-  subst hArgs
-  obtain ⟨_, bb₀, _, _, hLocs, hBBsEq, hStsEq, _, _, hTerm, hPhEq⟩ :=
-    MarkerCrateV2026.canonicalZeroArgUnit_shape_v2026 hChk
-  let memE : Memory :=
-    { callerMem with
-      callStack := caller :: restStack
-      activeCallee := some body }
-  have hEntry : calleeEntryFromSavedV2026 body [] caller restStack callerMem =
-      stateV2026 (frameV2026 0 0 [.uninit]) memE := by
-    show stateV2026 (frameV2026 0 0 (initLocalsAux 0 body.localDecls [])) memE = _
-    rw [hLocs]
-    rfl
-  have hStep0 :=
-    MarkerCrateV2026.canonical_zeroArgUnit_assign_step_v2026
-      (rootBody := rootBody) hChk memE rfl hBor
-  rw [hEntry]
-  refine wpUntilV2026_step_eq hStep0 (wpUntilV2026_stop ?_)
-  have hBorPop :
-      disableFrameBorrows callerMem.borrows (length (caller :: restStack))
-        (length ([.init .unit] : List LocalSlot)) = callerMem.borrows := by
-    rw [hBor]; rfl
-  refine ⟨bb₀, .unit, rfl, by rw [hPhEq]; rfl, rfl, hDiv, by rw [hBBsEq]; rfl,
-    by rw [hStsEq]; rfl, by rw [hStsEq]; rfl, hTerm, rfl, ?_, rfl, ?_⟩
-  · show hasFrameDeallocProtectorConflict callerMem.borrows
-      callerMem.activeProtectors _ _ = false
-    rw [hBor, hProt]; rfl
-  · refine ⟨rfl,
-      FramedMemV2026.of_stack_update (fun _ => False) callerMem _ restStack
-        (some caller.callerBody) (restoreCallerProtectors caller),
-      by rw [← hBor]; exact hBorPop, ?_⟩
-    dsimp only [popCalleeFrameV2026, stateV2026]
-    rw [hBorPop]
+  intro args callerMem caller restStack ⟨hArgs, hBor, _⟩ hDiv hStk
+  have h := callSummaryBounded_of_canonicalUnitMarker_with_borrowsV2026
+    rootBody hChk args callerMem caller restStack
+    ⟨hArgs, fun _ he => by rw [hBor] at he; cases he⟩ hDiv hStk
+  exact wpUntilV2026_mono
+    (fun _ hs => hs.mono (fun r memD ⟨hR, hFr, hB, hEq⟩ =>
+      ⟨hR, hFr, hB.trans hBor, hEq⟩))
+    (fun _ h => h) (fun _ h => h) h
 
 /-! ## Part III: Partial-Correctness `WlpV2026` & Conjunctive WLP+Safety (`#4742` `WlpStepV2`) -/
 
@@ -2572,7 +4199,10 @@ theorem WlpV2026.assert {rootBody curBody : CapturedMir}
           | faulted _ => exact fun _ => True.intro
 
 /-- Inversion rule for root-frame `.return_` (`s.memory.callStack = []`):
-dealloc-conflict and uninit-value faults satisfy `WlpV2026` outright. -/
+dealloc-conflict and uninit-value faults satisfy `WlpV2026` outright, while the
+normal return exposes the EXACT returned memory with root-frame borrows
+disabled (`[adv Ep2-A1]`, enabling stateful `post` predicates on globals,
+`callerLocals`, and preserved root referent borrows). -/
 theorem WlpV2026.return_top {rootBody curBody : CapturedMir}
     {bb : BasicBlockData} {s : MachineState} {retVal : Value}
     {stop : MachineState → Prop} {post : MirOutcome → Prop}
@@ -2584,7 +4214,10 @@ theorem WlpV2026.return_top {rootBody curBody : CapturedMir}
     (hTerm : bb.terminator.kind = .return_)
     (hStack : s.memory.callStack = [])
     (hRet : get? s.frame.locals 0 = some (.init retVal))
-    (hPost : ∀ rm, post (.normal (retVal, rm))) :
+    (hPost : post (.normal (retVal,
+      { s.memory with
+        borrows := disableFrameBorrows s.memory.borrows 0
+          (length s.frame.locals) }))) :
     WlpV2026 rootBody stop post s := by
   refine WlpV2026.of_step ?_
   rw [v2026Step_term hCur hPhase hBB hStmt hEnd]
@@ -2602,7 +4235,35 @@ theorem WlpV2026.return_top {rootBody curBody : CapturedMir}
   | false =>
     cases valueContainsUninit retVal with
     | true => exact True.intro
-    | false => exact hPost _
+    | false =>
+      dsimp only [ofV2026MirStepNode, MirStepNode.retNormal]
+      have hMemEq :
+          ({ nextAllocId := s.memory.nextAllocId
+             globals := s.memory.globals
+             borrows := disableFrameBorrows s.memory.borrows
+               (length ([] : List SavedCallerFrame)) (length s.frame.locals)
+             nextTag := s.memory.nextTag
+             callees := s.memory.callees
+             traitImpls := s.memory.traitImpls
+             callStack := []
+             activeCallee := s.memory.activeCallee
+             activeProtectors := s.memory.activeProtectors
+             nextProtector := s.memory.nextProtector
+             callerLocals := s.memory.callerLocals
+             fnPtrs := s.memory.fnPtrs
+             exposedAllocIds := s.memory.exposedAllocIds
+             rootUnwindCeiling := s.memory.rootUnwindCeiling } : Memory) =
+          { s.memory with
+            borrows := disableFrameBorrows s.memory.borrows 0
+              (length s.frame.locals) } := by
+        cases hM : s.memory with
+        | mk na gl bo nt ca ti cs ac ap np cl fp ex ru =>
+          rw [hM] at hStack
+          dsimp only at hStack ⊢
+          subst hStack
+          rfl
+      rw [hMemEq]
+      exact hPost
 
 /-- Inversion rule for a linked `.call` terminator: every failing resolution,
 argument evaluation, or compatibility check faults and satisfies `WlpV2026`
@@ -2905,6 +4566,52 @@ theorem WlpV2026.call_of_summaryAt {rootBody calleeBody : CapturedMir}
   WlpV2026.step_eq hCall
     (WlpV2026.returnToAt (hSummary argVals callerMem caller restStack hPre hStk)
       hCont)
+
+/-- Prepend an exact `StepsToV2026` trace to a `WlpV2026` proof (`[adv Ep2-A1]`). -/
+theorem WlpV2026.of_stepsTo {body : CapturedMir} {stop : MachineState → Prop}
+    {post : MirOutcome → Prop} {k : Nat} {s s' : MachineState}
+    (hSteps : StepsToV2026 body k s s') (h : WlpV2026 body stop post s') :
+    WlpV2026 body stop post s := by
+  induction hSteps with
+  | refl _ => exact h
+  | step hStep _ ih => exact WlpV2026.step_eq hStep (ih h)
+
+/-- Use a `SymTreeV2026.SymDepCalleeContract` directly inside a partial-correctness
+`WlpV2026` caller proof (`[adv Ep2-A1]`). -/
+theorem WlpV2026.call_of_symDepCalleeContract {cfg : SymConfig}
+    {base : Memory} {calleeBody : CapturedMir} {args : List SymVal}
+    {semPre : SymEnv → Prop} {ret : SymVal} {steps : SymEnv → Nat}
+    {env : SymEnv} {caller : SymSaved} {rest : List SymSaved}
+    {cont : SymProg} {s : MachineState} {stop : MachineState → Prop}
+    {post : MirOutcome → Prop}
+    (hContract : SymDepCalleeContract cfg base calleeBody args semPre ret steps)
+    (hPre : semPre env)
+    (hInto : symReturnInto ret caller rest = .step cont [])
+    (hCall : v2026Step cfg.body s =
+      .step ((symCalleeEntry calleeBody args (caller :: rest)).toMachineStateOver
+        base env))
+    (hCont : WlpV2026 cfg.body stop post (cont.toMachineStateOver base env)) :
+    WlpV2026 cfg.body stop post s := by
+  obtain ⟨_, _, hSteps⟩ := hContract env caller rest cont hPre hInto
+  exact WlpV2026.step_eq hCall (WlpV2026.of_stepsTo hSteps hCont)
+
+/-- Use a `SymTreeV2026.SymCalleeContract` directly inside a partial-correctness
+`WlpV2026` caller proof (`[adv Ep2-A1]`). -/
+theorem WlpV2026.call_of_symCalleeContract {cfg : SymConfig}
+    {base : Memory} {calleeBody : CapturedMir} {args : List SymVal}
+    {pre : List SymCond} {ret : SymVal} {steps : Nat} {env : SymEnv}
+    {caller : SymSaved} {rest : List SymSaved} {cont : SymProg}
+    {s : MachineState} {stop : MachineState → Prop} {post : MirOutcome → Prop}
+    (hContract : SymCalleeContract cfg base calleeBody args pre ret steps)
+    (hPre : condsHold env pre)
+    (hInto : symReturnInto ret caller rest = .step cont [])
+    (hCall : v2026Step cfg.body s =
+      .step ((symCalleeEntry calleeBody args (caller :: rest)).toMachineStateOver
+        base env))
+    (hCont : WlpV2026 cfg.body stop post (cont.toMachineStateOver base env)) :
+    WlpV2026 cfg.body stop post s :=
+  WlpV2026.call_of_symDepCalleeContract hContract.to_depContract hPre hInto
+    hCall hCont
 
 /-! ### Conjunctive `WlpV2026 + Safety -> Total WP` Lifting -/
 

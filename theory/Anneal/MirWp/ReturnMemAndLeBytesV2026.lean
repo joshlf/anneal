@@ -894,12 +894,13 @@ theorem lookupGlobalAlloc_append_fresh {xs : List CapturedAllocation}
 `V2026_06_01` `Memory`: every global allocation in `m` outside the writable
 set `W` resolves to the exact same `CapturedAllocation` in `m'`, fresh id
 counters advance monotonically, static program tables (`callees`,
-`traitImpls`, `fnPtrs`) are preserved, and the root caller-owned referent
+`traitImpls`, `fnPtrs`) are preserved, the root caller-owned referent
 slots (`callerLocals`, backing incoming `&T`/`&mut T`/raw-pointer arguments
 of the root frame, which are NOT addressed by any `AllocId` and hence can
-never be named by `W`) are preserved verbatim. Without `callerLocalsEq`, a
-callee writing through an incoming `&mut` argument into `callerLocals` would
-satisfy `FramedMemV2026 (fun _ => False)` (`[adv Ep2-B1]`). -/
+never be named by `W`) are preserved verbatim (`[adv Ep2-B1]`), exposed
+provenance (`exposedAllocIds`) grows monotonically (never un-exposing caller
+provenance), and `rootUnwindCeiling` is preserved verbatim (`[adv Ep2-A1]`).
+Together with `ReturnMemV2026`, all 14 fields of `Memory` are governed. -/
 structure FramedMemV2026 (W : AllocId → Prop) (m m' : Memory) : Prop where
   globalsFrame :
     ∀ aid a, lookupGlobalAlloc m.globals aid = some a → ¬ W aid →
@@ -911,10 +912,15 @@ structure FramedMemV2026 (W : AllocId → Prop) (m m' : Memory) : Prop where
   traitImplsEq : m'.traitImpls = m.traitImpls
   fnPtrsEq : m'.fnPtrs = m.fnPtrs
   callerLocalsEq : m'.callerLocals = m.callerLocals
+  exposedMono :
+    ∀ aid, isExposedAllocId m.exposedAllocIds aid = true →
+      isExposedAllocId m'.exposedAllocIds aid = true
+  rootUnwindCeilingEq : m'.rootUnwindCeiling = m.rootUnwindCeiling
 
 theorem FramedMemV2026.refl (W : AllocId → Prop) (m : Memory) :
     FramedMemV2026 W m m :=
-  ⟨fun _ _ h _ => h, Nat.le_refl _, Nat.le_refl _, Nat.le_refl _, rfl, rfl, rfl, rfl⟩
+  ⟨fun _ _ h _ => h, Nat.le_refl _, Nat.le_refl _, Nat.le_refl _, rfl, rfl,
+   rfl, rfl, fun _ h => h, rfl⟩
 
 theorem FramedMemV2026.trans {W : AllocId → Prop} {m₁ m₂ m₃ : Memory}
     (h₁₂ : FramedMemV2026 W m₁ m₂) (h₂₃ : FramedMemV2026 W m₂ m₃) :
@@ -926,19 +932,23 @@ theorem FramedMemV2026.trans {W : AllocId → Prop} {m₁ m₂ m₃ : Memory}
    h₂₃.calleesEq.trans h₁₂.calleesEq,
    h₂₃.traitImplsEq.trans h₁₂.traitImplsEq,
    h₂₃.fnPtrsEq.trans h₁₂.fnPtrsEq,
-   h₂₃.callerLocalsEq.trans h₁₂.callerLocalsEq⟩
+   h₂₃.callerLocalsEq.trans h₁₂.callerLocalsEq,
+   fun aid h => h₂₃.exposedMono aid (h₁₂.exposedMono aid h),
+   h₂₃.rootUnwindCeilingEq.trans h₁₂.rootUnwindCeilingEq⟩
 
 theorem FramedMemV2026.weaken {W₁ W₂ : AllocId → Prop} {m m' : Memory}
     (hSub : ∀ aid, W₁ aid → W₂ aid) (h : FramedMemV2026 W₁ m m') :
     FramedMemV2026 W₂ m m' :=
   ⟨fun aid a hL hNot2 => h.globalsFrame aid a hL (fun h1 => hNot2 (hSub aid h1)),
    h.nextAllocLe, h.nextTagLe, h.nextProtectorLe,
-   h.calleesEq, h.traitImplsEq, h.fnPtrsEq, h.callerLocalsEq⟩
+   h.calleesEq, h.traitImplsEq, h.fnPtrsEq, h.callerLocalsEq,
+   h.exposedMono, h.rootUnwindCeilingEq⟩
 
 theorem FramedMemV2026.of_borrows_update (W : AllocId → Prop) (m : Memory)
     (bs : List BorrowEntry) :
     FramedMemV2026 W m { m with borrows := bs } :=
-  ⟨fun _ _ h _ => h, Nat.le_refl _, Nat.le_refl _, Nat.le_refl _, rfl, rfl, rfl, rfl⟩
+  ⟨fun _ _ h _ => h, Nat.le_refl _, Nat.le_refl _, Nat.le_refl _, rfl, rfl,
+   rfl, rfl, fun _ h => h, rfl⟩
 
 theorem FramedMemV2026.of_stack_update (W : AllocId → Prop) (m : Memory)
     (bs : List BorrowEntry) (stk : List SavedCallerFrame)
@@ -949,7 +959,8 @@ theorem FramedMemV2026.of_stack_update (W : AllocId → Prop) (m : Memory)
         callStack := stk
         activeCallee := act
         activeProtectors := prots } :=
-  ⟨fun _ _ h _ => h, Nat.le_refl _, Nat.le_refl _, Nat.le_refl _, rfl, rfl, rfl, rfl⟩
+  ⟨fun _ _ h _ => h, Nat.le_refl _, Nat.le_refl _, Nat.le_refl _, rfl, rfl,
+   rfl, rfl, fun _ h => h, rfl⟩
 
 /-- Disjoint write preservation: updating a global allocation whose `allocId`
 belongs to `W` satisfies `FramedMemV2026 W`. -/
@@ -961,7 +972,8 @@ theorem FramedMemV2026.of_replaceGlobalAlloc {W : AllocId → Prop} (m : Memory)
     have hNe : a'.allocId ≠ aid := fun hEq => hNotW (hEq ▸ hW)
     rw [lookupGlobalAlloc_replace_ne hNe]
     exact hL,
-   Nat.le_refl _, Nat.le_refl _, Nat.le_refl _, rfl, rfl, rfl, rfl⟩
+   Nat.le_refl _, Nat.le_refl _, Nat.le_refl _, rfl, rfl, rfl, rfl,
+   fun _ h => h, rfl⟩
 
 /-- Appending a fresh global allocation preserves `FramedMemV2026 W` for every
 writable set `W` (even `W := fun _ => False`). -/
@@ -972,7 +984,33 @@ theorem FramedMemV2026.of_appendGlobalAlloc (W : AllocId → Prop) (m : Memory)
         nextAllocId := m.nextAllocId + 1
         globals := m.globals ++ [a] } :=
   ⟨fun _ _ hL _ => lookupGlobalAlloc_append_left hL,
-   Nat.le_succ _, Nat.le_refl _, Nat.le_refl _, rfl, rfl, rfl, rfl⟩
+   Nat.le_succ _, Nat.le_refl _, Nat.le_refl _, rfl, rfl, rfl, rfl,
+   fun _ h => h, rfl⟩
+
+/-- `recordExposedAllocId` preserves every previously exposed allocation id. -/
+theorem isExposedAllocId_recordExposedAllocId (exposed : List Nat)
+    (newAid aid : Nat) (h : isExposedAllocId exposed aid = true) :
+    isExposedAllocId (recordExposedAllocId exposed newAid) aid = true := by
+  unfold recordExposedAllocId
+  cases Nat.beq newAid 0 with
+  | true => exact h
+  | false =>
+    cases isExposedAllocId exposed newAid with
+    | true => exact h
+    | false =>
+      unfold isExposedAllocId
+      cases Nat.beq newAid aid with
+      | true => rfl
+      | false => exact h
+
+/-- Exposing provenance via `recordExposedAllocId` preserves `FramedMemV2026 W`
+for every writable set `W` (even `W := fun _ => False`). -/
+theorem FramedMemV2026.of_recordExposedAllocId (W : AllocId → Prop) (m : Memory)
+    (aid : Nat) :
+    FramedMemV2026 W m
+      { m with exposedAllocIds := recordExposedAllocId m.exposedAllocIds aid } :=
+  ⟨fun _ _ h _ => h, Nat.le_refl _, Nat.le_refl _, Nat.le_refl _, rfl, rfl,
+   rfl, rfl, fun k hk => isExposedAllocId_recordExposedAllocId _ aid k hk, rfl⟩
 
 /-- Any byte slice read from an untouched global allocation (`¬ W aid`) is
 preserved verbatim across `FramedMemV2026 W m m'`. -/
@@ -1237,6 +1275,79 @@ theorem lookupBorrow_invalidateConflictingBorrows_disjoint
       unfold lookupBorrow
       rw [updateBorrowPerm_tag, hTag]
       exact lookupBorrow_invalidateConflictingBorrows_disjoint h hDisj
+
+/-- Every borrow entry in `bs` targets a frame depth distinct from `depth`.
+Used to certify that a callee frame at depth `depth` cannot conflict with or
+disable any live protected caller borrows at shallower depths (`[adv Ep2-A1]`). -/
+def BorrowsDisjointFromDepthV2026 (depth : Nat) (bs : List BorrowEntry) :
+    Prop :=
+  ∀ e, e ∈ bs → e.targetFrameDepth ≠ depth
+
+theorem borrowsDisjointFromDepth_of_lt {depth : Nat} {bs : List BorrowEntry}
+    (h : ∀ e, e ∈ bs → e.targetFrameDepth < depth) :
+    BorrowsDisjointFromDepthV2026 depth bs :=
+  fun e he => Nat.ne_of_lt (h e he)
+
+theorem hasProtectedWriteConflict_eq_false_of_disjointDepth
+    {depth : Nat} {prots : List Nat} {loc : Local} {wTag : Option Nat}
+    {wProj : List ProjectionElem} {wOff wLen : Nat} :
+    ∀ {bs : List BorrowEntry},
+      BorrowsDisjointFromDepthV2026 depth bs →
+      hasProtectedWriteConflict bs prots loc wTag wProj wOff wLen depth = false
+  | [], _ => rfl
+  | entry :: rest, hDisj => by
+    unfold hasProtectedWriteConflict
+    have hNe : entry.targetFrameDepth ≠ depth := hDisj entry (.head _)
+    rw [nat_beq_false_of_ne_v2026 hNe]
+    dsimp only [Bool.and]
+    exact hasProtectedWriteConflict_eq_false_of_disjointDepth
+      (fun e he => hDisj e (.tail _ he))
+
+theorem invalidateConflictingBorrows_eq_of_disjointDepth
+    {depth : Nat} {loc : Local} {wTag : Option Nat} :
+    ∀ {bs : List BorrowEntry},
+      BorrowsDisjointFromDepthV2026 depth bs →
+      invalidateConflictingBorrows bs loc wTag depth = bs
+  | [], _ => rfl
+  | entry :: rest, hDisj => by
+    unfold invalidateConflictingBorrows
+    have hUpd : updateBorrowPerm entry loc wTag depth = entry := by
+      unfold updateBorrowPerm
+      rw [nat_beq_false_of_ne_v2026 (hDisj entry (.head _))]
+      rfl
+    rw [hUpd, invalidateConflictingBorrows_eq_of_disjointDepth
+      (fun e he => hDisj e (.tail _ he))]
+
+theorem hasFrameDeallocProtectorConflict_eq_false_of_disjointDepth
+    {depth nLocals : Nat} {prots : List Nat} :
+    ∀ {bs : List BorrowEntry},
+      BorrowsDisjointFromDepthV2026 depth bs →
+      hasFrameDeallocProtectorConflict bs prots depth nLocals = false
+  | [], _ => by cases prots <;> rfl
+  | entry :: rest, hDisj => by
+    cases prots with
+    | nil => rfl
+    | cons ph pt =>
+      unfold hasFrameDeallocProtectorConflict
+      dsimp only
+      have hNe : entry.targetFrameDepth ≠ depth := hDisj entry (.head _)
+      rw [nat_beq_false_of_ne_v2026 hNe]
+      dsimp only [Bool.and]
+      exact hasFrameDeallocProtectorConflict_eq_false_of_disjointDepth
+        (fun e he => hDisj e (.tail _ he))
+
+theorem disableFrameBorrows_eq_of_disjointDepth {depth nLocals : Nat} :
+    ∀ {bs : List BorrowEntry},
+      BorrowsDisjointFromDepthV2026 depth bs →
+      disableFrameBorrows bs depth nLocals = bs
+  | [], _ => rfl
+  | entry :: rest, hDisj => by
+    unfold disableFrameBorrows
+    have hNe : entry.targetFrameDepth ≠ depth := hDisj entry (.head _)
+    rw [nat_beq_false_of_ne_v2026 hNe]
+    dsimp only [Bool.and]
+    rw [disableFrameBorrows_eq_of_disjointDepth
+      (fun e he => hDisj e (.tail _ he))]
 
 /-- Intermediate memory produced by popping a returning callee frame before
 `writeReturnDestination` writes the return value into the caller. -/
@@ -1645,17 +1756,40 @@ theorem encodeLittleEndianBytes_allInit (n v : Nat)
     allBytesInitialized (encodeLittleEndianBytes v n prov) = true :=
   allBytesInitialized_encodeLittleEndianBytes prov n v
 
-/-- Direct bridge: `decodeLittleEndianBytes` on any initialized byte list
-agrees with `Anneal.LeBytes.fromLeBytes`. -/
-theorem decodeLittleEndianBytes_eq_fromLeBytes :
+/-- Exact provenance returned by `decodeLittleEndianBytes` on an initialized
+byte list: the first non-`none` `(allocId, tag)` pair in little-endian byte
+order (`List.foldr`, zero `._unsafe_rec`, `[adv Ep2-A1]`). -/
+def firstPresentProvenanceV2026 (bs : List AbstractByte) :
+    Option (Nat × Nat) :=
+  bs.foldr
+    (fun b acc =>
+      match b with
+      | .uninit => acc
+      | .init _ p =>
+        match p with
+        | some pr => some pr
+        | none => acc)
+    none
+
+private theorem mergeByteProvenance_eq_first (p₁ p₂ : Option (Nat × Nat)) :
+    mergeByteProvenance p₁ p₂ =
+      match p₁ with
+      | some pr => some pr
+      | none => p₂ := by
+  cases p₁ <;> cases p₂ <;> rfl
+
+/-- Exact mixed-provenance bridge: `decodeLittleEndianBytes` on any initialized
+`AbstractByte` list (including heterogeneously-tagged bytes) equals
+`some (fromLeBytes raw, firstPresentProvenanceV2026 bs)` (`[adv Ep2-A1]`). -/
+theorem decodeLittleEndianBytes_mixed_prov :
     ∀ {bs : List AbstractByte} {raw : List (BitVec 8)},
       abstractBytesToBitVec8s? bs = some raw →
-      ∃ prov : Option (Nat × Nat),
-        decodeLittleEndianBytes bs = some (fromLeBytes raw, prov)
+      decodeLittleEndianBytes bs =
+        some (fromLeBytes raw, firstPresentProvenanceV2026 bs)
   | [], _, h => by
     injection h with hEq
     subst hEq
-    exact ⟨none, rfl⟩
+    rfl
   | .uninit :: _, _, h => by cases h
   | .init u p :: rest, raw, h => by
     rw [abstractBytesToBitVec8s?_init] at h
@@ -1665,11 +1799,20 @@ theorem decodeLittleEndianBytes_eq_fromLeBytes :
       rw [hR] at h
       injection h with hEq
       subst hEq
-      have ⟨restProv, hDec⟩ := decodeLittleEndianBytes_eq_fromLeBytes hR
-      refine ⟨mergeByteProvenance p restProv, ?_⟩
+      have hDec := decodeLittleEndianBytes_mixed_prov hR
       unfold decodeLittleEndianBytes
       rw [hDec]
+      dsimp only
+      rw [mergeByteProvenance_eq_first]
       rfl
+
+/-- Direct bridge: `decodeLittleEndianBytes` on any initialized byte list
+agrees with `Anneal.LeBytes.fromLeBytes`. -/
+theorem decodeLittleEndianBytes_eq_fromLeBytes {bs : List AbstractByte}
+    {raw : List (BitVec 8)} (h : abstractBytesToBitVec8s? bs = some raw) :
+    ∃ prov : Option (Nat × Nat),
+      decodeLittleEndianBytes bs = some (fromLeBytes raw, prov) :=
+  ⟨firstPresentProvenanceV2026 bs, decodeLittleEndianBytes_mixed_prov h⟩
 
 /-- Exact `decodeLittleEndianBytes` on uniformly-tagged `bitVec8ToAbstractByte`
 bytes equals `Anneal.LeBytes.fromLeBytes`. -/
@@ -2018,6 +2161,76 @@ theorem u64_leBytes_scalar_roundtrip (x : BitVec 64)
   injection hEnc' with hBsEq
   subst hBsEq
   exact ⟨hEnc, hLen, hDec', u64FromLeBytes_u64ToLeBytes x⟩
+
+/-- `decodeScalarBytes` returns the exact same two's-complement bit pattern and
+provenance regardless of `signed : Bool` (`[adv Ep2-A1]`). -/
+theorem decodeScalarBytes_signed_indep (bs : List AbstractByte)
+    (s₁ s₂ : Bool) :
+    decodeScalarBytes bs s₁ = decodeScalarBytes bs s₂ :=
+  rfl
+
+/-- Closed-form `u16` (2-byte) big-endian bridge between `Anneal.LeBytes` and
+`Trusted.Rustc.V2026_06_01.MirSemantics.Bytes` (`[adv Ep2-A1]`). -/
+theorem u16_beBytes_scalar_roundtrip (x : BitVec 16)
+    (prov : Option (Nat × Nat) := none) (signed : Bool := false) :
+    let beBs := (toBeBytes 2 x).map (bitVec8ToAbstractByte prov)
+    encodeScalarBytes ⟨x.toNat, 2⟩ prov = some beBs.reverse ∧
+      beBs.length = 2 ∧
+      decodeScalarBytes beBs.reverse signed = some (⟨x.toNat, 2⟩, prov) ∧
+      fromBeBytes (toBeBytes 2 x) = x.toNat := by
+  have hRev :
+      ((toBeBytes 2 x).map (bitVec8ToAbstractByte prov)).reverse =
+        (u16ToLeBytes x).map (bitVec8ToAbstractByte prov) := by
+    rw [← list_map_reverse]
+    unfold toBeBytes u16ToLeBytes
+    rw [list_reverse_reverse]
+  have hLen : ((toBeBytes 2 x).map (bitVec8ToAbstractByte prov)).length = 2 := by
+    rw [list_length_map, toBeBytes_length]
+  have ⟨hEnc, _, hDec, _⟩ := u16_leBytes_scalar_roundtrip x prov signed
+  rw [← hRev] at hEnc hDec
+  exact ⟨hEnc, hLen, hDec, fromBeBytes_toBeBytes 2 x⟩
+
+/-- Closed-form `u32` (4-byte) big-endian bridge between `Anneal.LeBytes` and
+`Trusted.Rustc.V2026_06_01.MirSemantics.Bytes` (`[adv Ep2-A1]`). -/
+theorem u32_beBytes_scalar_roundtrip (x : BitVec 32)
+    (prov : Option (Nat × Nat) := none) (signed : Bool := false) :
+    let beBs := (toBeBytes 4 x).map (bitVec8ToAbstractByte prov)
+    encodeScalarBytes ⟨x.toNat, 4⟩ prov = some beBs.reverse ∧
+      beBs.length = 4 ∧
+      decodeScalarBytes beBs.reverse signed = some (⟨x.toNat, 4⟩, prov) ∧
+      fromBeBytes (toBeBytes 4 x) = x.toNat := by
+  have hRev :
+      ((toBeBytes 4 x).map (bitVec8ToAbstractByte prov)).reverse =
+        (u32ToLeBytes x).map (bitVec8ToAbstractByte prov) := by
+    rw [← list_map_reverse]
+    unfold toBeBytes u32ToLeBytes
+    rw [list_reverse_reverse]
+  have hLen : ((toBeBytes 4 x).map (bitVec8ToAbstractByte prov)).length = 4 := by
+    rw [list_length_map, toBeBytes_length]
+  have ⟨hEnc, _, hDec, _⟩ := u32_leBytes_scalar_roundtrip x prov signed
+  rw [← hRev] at hEnc hDec
+  exact ⟨hEnc, hLen, hDec, fromBeBytes_toBeBytes 4 x⟩
+
+/-- Closed-form `u64` (8-byte) big-endian bridge between `Anneal.LeBytes` and
+`Trusted.Rustc.V2026_06_01.MirSemantics.Bytes` (`[adv Ep2-A1]`). -/
+theorem u64_beBytes_scalar_roundtrip (x : BitVec 64)
+    (prov : Option (Nat × Nat) := none) (signed : Bool := false) :
+    let beBs := (toBeBytes 8 x).map (bitVec8ToAbstractByte prov)
+    encodeScalarBytes ⟨x.toNat, 8⟩ prov = some beBs.reverse ∧
+      beBs.length = 8 ∧
+      decodeScalarBytes beBs.reverse signed = some (⟨x.toNat, 8⟩, prov) ∧
+      fromBeBytes (toBeBytes 8 x) = x.toNat := by
+  have hRev :
+      ((toBeBytes 8 x).map (bitVec8ToAbstractByte prov)).reverse =
+        (u64ToLeBytes x).map (bitVec8ToAbstractByte prov) := by
+    rw [← list_map_reverse]
+    unfold toBeBytes u64ToLeBytes
+    rw [list_reverse_reverse]
+  have hLen : ((toBeBytes 8 x).map (bitVec8ToAbstractByte prov)).length = 8 := by
+    rw [list_length_map, toBeBytes_length]
+  have ⟨hEnc, _, hDec, _⟩ := u64_leBytes_scalar_roundtrip x prov signed
+  rw [← hRev] at hEnc hDec
+  exact ⟨hEnc, hLen, hDec, fromBeBytes_toBeBytes 8 x⟩
 
 /-- Byte-slice-to-scalar decoder theorem for any `n`-byte initialized
 `AbstractByte` slice (`0 < n`), connecting `decodeScalarBytes` directly to
@@ -2509,17 +2722,19 @@ theorem canonicalZeroArgUnit_shape_v2026 {body : CapturedMir}
   exact ⟨d₀, bb₀, st₀, c, hLocsEq, hBBsEq, hStsEq, hStKind, hCVal,
     eq_return_of_check hTerm, eq_postCleanup_of_check hPh⟩
 
-/-- `[adv Ep2-B1]` Stack-generic first step of a canonical zero-arg unit body:
-from locals `[.uninit]` at `bb0[0]` above ANY call stack (root frame OR a
-nested callee frame under arbitrary saved callers) on borrow-free memory,
-`_0 := ()` is assigned in one step leaving memory verbatim. Unlike
-`ZeroArgUnitStepMemPreservingV2026` this does NOT require `callStack = []`. -/
-theorem canonical_zeroArgUnit_assign_step_v2026 {rootBody body : CapturedMir}
-    {expectedPath : DefPath} {expectedCanUnwind : Bool}
+/-- `[adv Ep2-A1]` Stack- and borrow-generic first step of a canonical zero-arg
+unit body: from locals `[.uninit]` at `bb0[0]` above ANY call stack and ANY
+active borrows/protectors targeting OTHER frame depths
+(`BorrowsDisjointFromDepthV2026 (length mem.callStack) mem.borrows`), `_0 := ()`
+executes in one step leaving `mem` verbatim (preserving every live protected
+caller borrow). -/
+theorem canonical_zeroArgUnit_assign_step_with_borrows_v2026
+    {rootBody body : CapturedMir} {expectedPath : DefPath}
+    {expectedCanUnwind : Bool}
     (hChk : isCanonicalZeroArgUnitBodyV2026 body expectedPath
       expectedCanUnwind = true)
     (mem : Memory) (hCur : mem.activeCallee.getD rootBody = body)
-    (hBor : mem.borrows = []) :
+    (hBor : BorrowsDisjointFromDepthV2026 (length mem.callStack) mem.borrows) :
     v2026Step rootBody (stateV2026 (frameV2026 0 0 [.uninit]) mem) =
       .step (stateV2026 (frameV2026 0 1 [.init .unit]) mem) := by
   obtain ⟨_, bb₀, st₀, c, _, hBBsEq, hStsEq, hStKind, hCVal, _, hPhEq⟩ :=
@@ -2543,11 +2758,11 @@ theorem canonical_zeroArgUnit_assign_step_v2026 {rootBody body : CapturedMir}
     (lid := 0) (rv := .use (.constant c)) (val := .unit) (slot := .uninit)
     (locals₁ := [.uninit]) (locals₂ := [.init .unit]) (mem₁ := mem)
     hCur hSup hBB0 hStmt0 hStKind hRv rfl (fun h => by cases h) rfl
-    (by rw [hBor]; rfl)
+    (hasProtectedWriteConflict_eq_false_of_disjointDepth hBor)
   have hBorEq :
       invalidateConflictingBorrows mem.borrows 0 .none (length mem.callStack) =
-        mem.borrows := by
-    rw [hBor]; rfl
+        mem.borrows :=
+    invalidateConflictingBorrows_eq_of_disjointDepth hBor
   have hMemEq :
       ({ mem with
           borrows :=
@@ -2557,6 +2772,21 @@ theorem canonical_zeroArgUnit_assign_step_v2026 {rootBody body : CapturedMir}
   dsimp only [advanceStmt] at h ⊢
   rw [hMemEq] at h
   exact h
+
+/-- `[adv Ep2-B1]` Stack-generic first step of a canonical zero-arg unit body:
+from locals `[.uninit]` at `bb0[0]` above ANY call stack (root frame OR a
+nested callee frame under arbitrary saved callers) on borrow-free memory,
+`_0 := ()` is assigned in one step leaving memory verbatim. -/
+theorem canonical_zeroArgUnit_assign_step_v2026 {rootBody body : CapturedMir}
+    {expectedPath : DefPath} {expectedCanUnwind : Bool}
+    (hChk : isCanonicalZeroArgUnitBodyV2026 body expectedPath
+      expectedCanUnwind = true)
+    (mem : Memory) (hCur : mem.activeCallee.getD rootBody = body)
+    (hBor : mem.borrows = []) :
+    v2026Step rootBody (stateV2026 (frameV2026 0 0 [.uninit]) mem) =
+      .step (stateV2026 (frameV2026 0 1 [.init .unit]) mem) :=
+  canonical_zeroArgUnit_assign_step_with_borrows_v2026 hChk mem hCur
+    (fun _ h => by rw [hBor] at h; cases h)
 
 /-- Single-body total discharge (`ExecWithinStepsV2026`, `MirWpConverges`,
 `ZeroArgUnitBodyAtV2026`) strictly within `[propext]`. -/
