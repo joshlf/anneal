@@ -1440,10 +1440,23 @@ def checkAxiom (L : Loaded) (ci : ConstantInfo) (m : Name) (localOk : Name → B
     return
   report "unapprovedAxiom" n m "axiom outside the locked toolchain policy"
 
-/-- Does `c` name a recursion/fixpoint combinator emitted by Lean's equation compiler? -/
+/-- Does `c` name a recursion/fixpoint combinator emitted by Lean's equation
+compiler? Excludes computational `partial_fixpoint` combinators in `Lean.Order`
+(`fix`, `CCPO`, `MonadTail`, `MonoBind`, `FlatOrder`, `csup`, `chain`,
+`iterates`, `admissible`). -/
 def isRecursionCombinator (env : Environment) (c : Name) : Bool :=
   c == ``WellFounded.fix || c == ``WellFounded.Nat.fix || c == ``WellFounded.fixF ||
-  c == ``Acc.rec || (`Lean.Order).isPrefixOf c ||
+  c == ``Acc.rec ||
+  ((`Lean.Order).isPrefixOf c && !(c.components.any fun p =>
+    match p with
+    | .str _ s =>
+      s == "fix" || s.startsWith "fix_" || (s.splitOn "CCPO").length > 1 ||
+        (s.splitOn "MonoBind").length > 1 || (s.splitOn "MonadTail").length > 1 ||
+        (s.splitOn "FlatOrder").length > 1 || (s.splitOn "flatOrder").length > 1 ||
+        (s.splitOn "csup").length > 1 || s == "iterates" || s == "chain" ||
+        s.startsWith "chain_" || s == "empty_chain" || s == "admissible" ||
+        s.startsWith "admissible_"
+    | _ => false)) ||
   (match c with
    | .str p s =>
      -- Structural recursion is encoded through the inductive type's `brecOn`/`binductionOn`; a
@@ -3683,16 +3696,41 @@ public def stormRawSegments (n : Name) : List String :=
     | .num _ k => toString k :: acc
     | .anonymous => acc
 
+def stripAfterLastDigit (segs : List String) : Option (List String) :=
+  let rec go : List String → Option (List String) → Option (List String)
+    | [], best => best
+    | s :: rest, best =>
+      let best' := if isDigitSegment s && !rest.isEmpty then some rest else best
+      go rest best'
+  go segs none
+
 def stripPrivateSegments : List String → Nat → List String
   | segs, 0 => segs
-  | "_private" :: rest, k + 1 => stripPrivateSegments ((rest.dropWhile (!isDigitSegment ·)).drop 1) k
+  | "_private" :: rest, k + 1 =>
+    match stripAfterLastDigit rest with
+    | some after => stripPrivateSegments after k
+    | none => stripPrivateSegments rest k
   | segs, _ + 1 => segs
+
+/-- Strip flattened macro-hygiene suffixes (`_@.<mod>._hyg.<n>`) while never
+letting a leading or forged `_@` segment erase the real name. -/
+def stripMacroSegments (segs : List String) : List String :=
+  let rec go (prefixRev : List String) : List String → List String
+    | [] => prefixRev.reverse
+    | "_@" :: rest =>
+      if !prefixRev.isEmpty && prefixRev != ["_private"] &&
+          (rest.contains "_hyg" || rest.contains "_hygCtx") then
+        prefixRev.reverse
+      else
+        go prefixRev rest
+    | s :: rest => go (s :: prefixRev) rest
+  go [] segs
 
 /-- Canonical user-facing segments of a name: flattened (`stormRawSegments`),
 macro scopes erased (structurally and as a flattened `_@` suffix) and
 `_private.<module>.<n>` prefixes stripped. -/
 public def stormCanonSegments (n : Name) : List String :=
-  let segs := (stormRawSegments n.eraseMacroScopes).takeWhile (· != "_@")
+  let segs := stripMacroSegments (stormRawSegments n.eraseMacroScopes)
   stripPrivateSegments segs 8
 
 def boolCanonNames : List (List String) := [["Bool"], ["Bool", "true"], ["Bool", "false"]]
@@ -3821,29 +3859,94 @@ def sameMacroScopes (a b : Name) : Bool :=
      let mb := extractMacroScopes b
      ma.ctx == mb.ctx && ma.imported == mb.imported && ma.scopes == mb.scopes)
 
-/-- Constructor naming accepted from genuine Lean output: a strict prefix, also
-after private-name erasure (`structure S where private mk ::`) or after erasing
-identical macro scopes (macro-generated `S._@.M._hyg.1` / `S.mk._@.M._hyg.1`),
-or the computed-field implementation pattern `X._impl` / `X.c._impl` for a
-constructor `X.c` of the inductive `X`. -/
+/-- Constructor naming accepted from genuine Lean output: a strict prefix, a
+same-module private constructor (`structure S where private mk ::`), identical
+macro scopes (`S._@.M._hyg.1` / `S.mk._@.M._hyg.1`), or the same-module
+computed-field implementation pattern `X._impl` / `X.c._impl` for a constructor
+`X.c` of the inductive `X`. -/
 def ctorNameOk (env : Environment) (ind ctor : Name) : Bool :=
   ctorNamePrefixed ind ctor ||
-  ctorNamePrefixed (privateToUserName ind) (privateToUserName ctor) ||
+  (!isPrivateName ind && isPrivateName ctor &&
+    match origin? env ind, origin? env ctor with
+    | some mi, some mc =>
+      mi == mc && ctor == mkPrivateNameCore mi (privateToUserName ctor) &&
+        ctorNamePrefixed ind (privateToUserName ctor)
+    | _, _ => false) ||
   (sameMacroScopes ind ctor &&
-    ctorNamePrefixed (privateToUserName ind.eraseMacroScopes) (privateToUserName ctor.eraseMacroScopes)) ||
+    (ctorNamePrefixed ind.eraseMacroScopes ctor.eraseMacroScopes ||
+      (!isPrivateName ind.eraseMacroScopes && isPrivateName ctor.eraseMacroScopes &&
+        match origin? env ind, origin? env ctor with
+        | some mi, some mc =>
+          mi == mc && ctorNamePrefixed ind.eraseMacroScopes (privateToUserName ctor.eraseMacroScopes)
+        | _, _ => false))) ||
   (match ind, ctor with
    | .str x "_impl", .str c "_impl" =>
-     ctorNamePrefixed x c && (match env.find? x with
-       | some (.inductInfo xv) => xv.ctors.contains c
-       | _ => false)
+     ctorNamePrefixed x c && origin? env x == origin? env ind &&
+       (match env.find? x with
+        | some (.inductInfo xv) => xv.ctors.contains c
+        | _ => false)
    | _, _ => false)
 
 /-- Constructor names of the inductive `c` that do not carry `c` as a strict
 name prefix. -/
-def unprefixedCtors (env : Environment) (c : Name) : List Name :=
-  match env.find? c with
-  | some (.inductInfo iv) => iv.ctors.filter (!ctorNamePrefixed c ·)
+def unprefixedCtors (env : Environment) (targetInds : Std.HashMap Name InductiveVal) (c : Name) : List Name :=
+  match targetInds[c]? <|> (match env.find? c with | some (.inductInfo iv) => some iv | _ => none) with
+  | some iv => iv.ctors.filter (!ctorNamePrefixed c ·)
+  | none => []
+
+/-- Peel `.app` and `.mdata` wrappers to reach the true application head. -/
+def getAppFnConsumeMData : Expr → Expr
+  | .mdata _ b => getAppFnConsumeMData b
+  | .app f _ => getAppFnConsumeMData f
+  | e => e
+
+/-- Collect application arguments while looking through `.mdata` wrappers. -/
+def getAppArgsConsumeMData : Expr → List Expr
+  | .mdata _ b => getAppArgsConsumeMData b
+  | .app f a => a :: getAppArgsConsumeMData f
   | _ => []
+
+/-- Lightweight bounded reduction of an `Expr.proj` scrutinee: peels `mdata`,
+substitutes local `letE`, and performs head-beta. -/
+def whnfProjScrut : Nat → Expr → Expr
+  | 0, e => e
+  | fuel + 1, e =>
+    match e with
+    | .mdata _ b => whnfProjScrut fuel b
+    | .letE _ _ v b _ => whnfProjScrut fuel (b.instantiate1 v)
+    | .app f a =>
+      match whnfProjScrut fuel f with
+      | .lam _ _ b _ => whnfProjScrut fuel (b.instantiate1 a)
+      | f' => .app f' a
+    | _ => e
+
+/-- Check whether `b` (body of `let x := sv ...; b`) projects `x` (`bvar depth`)
+with an inductive other than `sv.induct`, bounded by `fuel`. -/
+def checkLetBoundCtorProj (sv : ConstructorVal) (ctorName : Name) : Nat → Nat → Expr → Array String → Array String
+  | 0, _, _, acc => acc
+  | fuel + 1, depth, e, acc =>
+    match e with
+    | .proj s _ scrut =>
+      let acc :=
+        match whnfProjScrut 16 scrut with
+        | .bvar k =>
+          if k == depth && sv.induct != s then
+            acc.push s!"projection of {s} applied to let-bound constructor {ctorName} of {sv.induct}"
+          else acc
+        | _ => acc
+      checkLetBoundCtorProj sv ctorName fuel depth scrut acc
+    | .mdata _ b => checkLetBoundCtorProj sv ctorName fuel depth b acc
+    | .app f a =>
+      let acc := checkLetBoundCtorProj sv ctorName fuel depth f acc
+      checkLetBoundCtorProj sv ctorName fuel depth a acc
+    | .lam _ t b _ | .forallE _ t b _ =>
+      let acc := checkLetBoundCtorProj sv ctorName fuel depth t acc
+      checkLetBoundCtorProj sv ctorName fuel (depth + 1) b acc
+    | .letE _ t v b _ =>
+      let acc := checkLetBoundCtorProj sv ctorName fuel depth t acc
+      let acc := checkLetBoundCtorProj sv ctorName fuel depth v acc
+      checkLetBoundCtorProj sv ctorName fuel (depth + 1) b acc
+    | _ => acc
 
 /-- Strip `n` leading `∀` binders (looking through `mdata`); `none` if there are
 fewer. -/
@@ -3854,16 +3957,23 @@ def peelForalls : Expr → Nat → Option Expr
     | .forallE _ _ b _ => peelForalls b n
     | _ => none
 
-/-- Is `ci` a local type former (its type ends in a `Sort` after its binders)?
-Only such definitions are unfolded by the alias walks. -/
-def isTypeFormerDef (dv : DefinitionVal) : Bool :=
+/-- Is `dv` a type former (its type ends in a `Sort` after binders, `letE`, and
+bounded unfolding of type aliases)? -/
+def isTypeFormerDef (env : Environment) (targetDefs : Std.HashMap Name DefinitionVal) (dv : DefinitionVal) : Bool :=
   let rec go : Nat → Expr → Bool
     | 0, _ => false
     | n + 1, e => match e.consumeMData with
       | .forallE _ _ b _ => go n b
+      | .letE _ _ _ b _ => go n b
       | .sort _ => true
-      | _ => false
-  go 256 dv.type
+      | e' =>
+        match getAppFnConsumeMData e' with
+        | .const c _ =>
+          match targetDefs[c]? <|> (match env.find? c with | some (.defnInfo d) => some d | _ => none) with
+          | some d => if d.name == dv.name then false else go n d.value
+          | none => false
+        | _ => false
+  go 64 dv.type
 
 /-- The `∀` binder domains of the first `n` binders of `e` (looking through
 `mdata`). -/
@@ -3899,6 +4009,8 @@ public def checkNestedInductiveAndProjIntegrity (env : Environment)
         | none => ctorOwner := ctorOwner.insert c iv.name
   let targetDefs : NameSet := targets.foldl (init := {}) fun s (_, ci) =>
     match ci with | .defnInfo _ => s.insert ci.name | _ => s
+  let targetInds : Std.HashMap Name InductiveVal := targets.foldl (init := {}) fun s (_, ci) =>
+    match ci with | .inductInfo iv => s.insert ci.name iv | _ => s
   let targetCtors : Std.HashMap Name ConstructorVal := targets.foldl (init := {}) fun s (_, ci) =>
     match ci with | .ctorInfo cv => s.insert ci.name cv | _ => s
   let targetDefVals : Std.HashMap Name DefinitionVal := targets.foldl (init := {}) fun s (_, ci) =>
@@ -3909,7 +4021,7 @@ public def checkNestedInductiveAndProjIntegrity (env : Environment)
       unless iv.all.contains iv.name do
         vs := vs.push (preReplayViolation "v2InductiveMetadataMismatch" iv.name m "inductive missing from its own `all` list")
       for j in iv.all do
-        match env.find? j with
+        match targetInds[j]?.map ConstantInfo.inductInfo <|> env.find? j with
         | some (.inductInfo jv) =>
           unless jv.all == iv.all && jv.numParams == iv.numParams && jv.levelParams == iv.levelParams do
             vs := vs.push (preReplayViolation "v2InductiveMetadataMismatch" iv.name m
@@ -3918,7 +4030,7 @@ public def checkNestedInductiveAndProjIntegrity (env : Environment)
           vs := vs.push (preReplayViolation "v2InductiveMetadataMismatch" iv.name m s!"mutual block member {j} is not an inductive")
       let mut idx := 0
       for c in iv.ctors do
-        match env.find? c with
+        match targetCtors[c]?.map ConstantInfo.ctorInfo <|> env.find? c with
         | some (.ctorInfo cv) =>
           unless cv.induct == iv.name && cv.cidx == idx && cv.numParams == iv.numParams &&
               cv.levelParams == iv.levelParams do
@@ -3927,12 +4039,10 @@ public def checkNestedInductiveAndProjIntegrity (env : Environment)
         | _ =>
           vs := vs.push (preReplayViolation "v2InductiveMetadataMismatch" c m s!"listed constructor of {iv.name} is not a constructor")
         idx := idx + 1
-      -- Nested containers: every inductive mentioned by a constructor field
-      -- (through local definitions, fuel-bounded) must have properly prefixed
-      -- constructors. Nested containers: an inductive applied to arguments that
-      -- mention a member of the block (directly, or anywhere inside a local
-      -- definition so applied, fuel-bounded) must have constructors carrying
-      -- its exact name as a strict prefix.
+      -- Nested containers: an inductive applied to arguments that mention a
+      -- member of the block (directly, under `mdata`/lambda/`letE`, or inside
+      -- a local type-former alias, fuel-bounded) must have constructors
+      -- carrying its exact name as a strict prefix.
       let mentionsBlock (e : Expr) : Bool := (e.find? fun x => match x with
         | .const c _ => iv.all.contains c
         | _ => false).isSome
@@ -3951,24 +4061,25 @@ public def checkNestedInductiveAndProjIntegrity (env : Environment)
         | (e, inAlias) :: rest =>
           pending := rest
           let heads? := foldSubterms [e] fuel (#[] : Array Name) fun acc x =>
-            match x.getAppFn with
+            let x' := whnfProjScrut 32 x
+            match getAppFnConsumeMData x' with
             | .const c _ =>
               if iv.all.contains c then acc
-              else if inAlias || x.getAppArgs.any mentionsBlock then acc.push c
+              else if inAlias || (getAppArgsConsumeMData x').any mentionsBlock then acc.push c
               else acc
             | _ => acc
           let some heads := heads? | exhausted := true; break
           for c in heads do
             if reported.contains c then continue
-            match targetDefVals[c]?.map ConstantInfo.defnInfo <|> env.find? c with
+            match targetInds[c]?.map ConstantInfo.inductInfo <|> targetDefVals[c]?.map ConstantInfo.defnInfo <|> env.find? c with
             | some (.inductInfo _) =>
-              let bad := unprefixedCtors env c
+              let bad := unprefixedCtors env targetInds c
               unless bad.isEmpty do
                 reported := reported.insert c
                 vs := vs.push (preReplayViolation "v2NestedContainerNonPrefixedCtor" iv.name m
                   s!"nested container {c} has constructors {bad} that lack the {c} prefix")
             | some (.defnInfo dv) =>
-              if targetDefs.contains c && !seenDefs.contains c && isTypeFormerDef dv then
+              if targetDefs.contains c && !seenDefs.contains c && isTypeFormerDef env targetDefVals dv then
                 seenDefs := seenDefs.insert c
                 pending := (dv.value, true) :: pending
             | _ => pure ()
@@ -3978,7 +4089,7 @@ public def checkNestedInductiveAndProjIntegrity (env : Environment)
       unless ctorNameOk env cv.induct cv.name do
         vs := vs.push (preReplayViolation "v2NonPrefixedCtor" cv.name m
           s!"constructor name does not carry its inductive {cv.induct} as a strict prefix")
-      match env.find? cv.induct with
+      match targetInds[cv.induct]?.map ConstantInfo.inductInfo <|> env.find? cv.induct with
       | some (.inductInfo iv) =>
         unless iv.ctors[cv.cidx]? == some cv.name do
           vs := vs.push (preReplayViolation "v2InductiveMetadataMismatch" cv.name m
@@ -3996,19 +4107,21 @@ public def checkNestedInductiveAndProjIntegrity (env : Environment)
         | _ => none
       let ruleCtors := rv.rules.map (·.ctor)
       let owner? : Option Name := match ruleCtors.head? with
-        | some c => match env.find? c with
-          | some (.ctorInfo cv) => some cv.induct
-          | _ => none
+        | some c => match targetCtors[c]? <|> (match env.find? c with | some (.ctorInfo cv) => some cv | _ => none) with
+          | some cv => some cv.induct
+          | none => none
         | none => major?
-      let expected : Option (List Name) := match major? <|> owner? with
-        | some ind => match env.find? ind with
-          | some (.inductInfo iv) => some iv.ctors
-          | _ => none
+      let majorInd? : Option InductiveVal := match major? <|> owner? with
+        | some ind => targetInds[ind]? <|> (match env.find? ind with | some (.inductInfo iv) => some iv | _ => none)
         | none => none
-      let headParams := match rv.all.head? >>= env.find? with
-        | some (.inductInfo iv) => some iv.numParams
-        | _ => none
-      let mut ok := expected == some ruleCtors && headParams == some rv.numParams
+      let expected : Option (List Name) := majorInd?.map (·.ctors)
+      let headParams := match rv.all.head? with
+        | some h => (targetInds[h]? <|> (match env.find? h with | some (.inductInfo iv) => some iv | _ => none)).map (·.numParams)
+        | none => none
+      let mut ok := expected == some ruleCtors && headParams == some rv.numParams &&
+        rv.numMotives ≥ rv.all.length && rv.numMotives > 0 && rv.numMinors ≥ rv.rules.length
+      if let some miv := majorInd? then
+        ok := ok && rv.numIndices == miv.numIndices
       if let (some ind, some own) := (major?, owner?) then
         ok := ok && ind == own
       if major?.isNone then
@@ -4016,14 +4129,14 @@ public def checkNestedInductiveAndProjIntegrity (env : Environment)
         -- `all`.
         ok := ok && (match owner? with | some own => !rv.all.contains own | none => false)
       for r in rv.rules do
-        match env.find? r.ctor with
-        | some (.ctorInfo cv) => ok := ok && r.nfields == cv.numFields
-        | _ => ok := false
+        match targetCtors[r.ctor]? <|> (match env.find? r.ctor with | some (.ctorInfo cv) => some cv | _ => none) with
+        | some cv => ok := ok && r.nfields == cv.numFields
+        | none => ok := false
       unless ok do
         vs := vs.push (preReplayViolation "v2MalformedRecRules" rv.name m
           s!"recursor rules {ruleCtors} / numParams {rv.numParams} do not match the constructors of its major inductive")
     | _ => pure ()
-  -- `Expr.proj` targets.
+  -- `Expr.proj` targets (including `mdata`, `letE`, and head-beta scrutinees).
   for (m, ci) in targets do
     let r := foldSubterms (storedExprs ci) fuel (#[] : Array String) fun acc e =>
       match e with
@@ -4033,22 +4146,29 @@ public def checkNestedInductiveAndProjIntegrity (env : Environment)
         | some cv =>
           if idx ≥ cv.numFields then acc.push s!"projection .{idx} of {s} is out of range ({cv.numFields} fields)"
           else
-            match scrut.consumeMData.getAppFn with
+            match getAppFnConsumeMData (whnfProjScrut 32 scrut) with
             | .const c _ =>
-              match env.find? c with
-              | some (.ctorInfo sv) =>
+              match targetCtors[c]? <|> (match env.find? c with | some (.ctorInfo sv) => some sv | _ => none) with
+              | some sv =>
                 if sv.induct != s then acc.push s!"projection of {s} applied to constructor {c} of {sv.induct}" else acc
-              | _ => acc
+              | none => acc
             | _ => acc
+      | .letE _ _ v b _ =>
+        match getAppFnConsumeMData (whnfProjScrut 32 v) with
+        | .const c _ =>
+          match targetCtors[c]? <|> (match env.find? c with | some (.ctorInfo sv) => some sv | _ => none) with
+          | some sv => checkLetBoundCtorProj sv c 256 0 b acc
+          | none => acc
+        | _ => acc
       | _ => acc
     match r with
     | none => vs := vs.push (preReplayViolation "auditFuelExhausted" ci.name m "projection walk exhausted its fuel")
     | some issues =>
-      for d in issues do vs := vs.push (preReplayViolation "v2ProjIntegrity" ci.name m d)
+      for d in issues.toList.eraseDups do vs := vs.push (preReplayViolation "v2ProjIntegrity" ci.name m d)
   return vs
 
-/-- A universe level that is syntactically zero in every assignment (`0`, `max 0
-0`, `imax _ 0`). -/
+/-- A universe level that is syntactically zero in every assignment
+(`0`, `max 0 0`, `imax _ 0`). -/
 def levelDefZero : Level → Bool
   | .zero => true
   | .max a b => levelDefZero a && levelDefZero b
@@ -4061,6 +4181,12 @@ public def levelHasUnnormalizedImax : Level → Bool
   | .imax a b => levelDefZero a || levelDefZero b || levelHasUnnormalizedImax a || levelHasUnnormalizedImax b
   | .max a b => levelHasUnnormalizedImax a || levelHasUnnormalizedImax b
   | .succ a => levelHasUnnormalizedImax a
+  | _ => false
+
+def levelHasMVar : Level → Bool
+  | .mvar _ => true
+  | .succ a => levelHasMVar a
+  | .max a b | .imax a b => levelHasMVar a || levelHasMVar b
   | _ => false
 
 def levelParamNames : Level → List Name → List Name
@@ -4092,31 +4218,91 @@ public def checkCtorReturnLevels (env : Environment) (targets : Array (Name × C
   let mut vs : Array Violation := #[]
   let targetDefs : Std.HashMap Name DefinitionVal := targets.foldl (init := {}) fun s (_, ci) =>
     match ci with | .defnInfo dv => s.insert ci.name dv | _ => s
+  let targetInds : Std.HashMap Name InductiveVal := targets.foldl (init := {}) fun s (_, ci) =>
+    match ci with | .inductInfo iv => s.insert ci.name iv | _ => s
   for (m, ci) in targets do
     let lps := ci.levelParams
     if lps.eraseDups.length != lps.length then
       vs := vs.push (preReplayViolation "v4DuplicateLevelParam" ci.name m s!"duplicate universe parameters {lps}")
-    let r := foldSubterms (storedExprs ci) fuel ((false, ([] : List Name))) fun (imax0, undeclared) e =>
-      (exprLevels e).foldl (init := (imax0, undeclared)) fun (imax0, undeclared) l =>
-        (imax0 || levelHasUnnormalizedImax l,
-         (levelParamNames l []).foldl (init := undeclared) fun u p =>
-           if lps.contains p || u.contains p then u else p :: u)
+    let r := foldSubterms (storedExprs ci) fuel ((false, false, ([] : List Name), ([] : List (Name × Expr × List (Name × Level)))))
+      fun (imax0, hasMVar, undeclared, zeroAliasApps) e =>
+        let (imax0, hasMVar, undeclared) := (exprLevels e).foldl (init := (imax0, hasMVar, undeclared)) fun (imax0, hasMVar, undeclared) l =>
+          (imax0 || levelHasUnnormalizedImax l,
+           hasMVar || levelHasMVar l,
+           (levelParamNames l []).foldl (init := undeclared) fun u p =>
+             if lps.contains p || u.contains p then u else p :: u)
+        let zeroAliasApps := match e with
+          | .const c us =>
+            match targetDefs[c]? with
+            | some dv =>
+              if !dv.levelParams.isEmpty && (us.length != dv.levelParams.length || us.any levelDefZero) &&
+                  isTypeFormerDef env targetDefs dv then
+                (c, dv.value, dv.levelParams.zip us) :: zeroAliasApps
+              else zeroAliasApps
+            | none => zeroAliasApps
+          | _ => zeroAliasApps
+        (imax0, hasMVar, undeclared, zeroAliasApps)
     match r with
     | none => vs := vs.push (preReplayViolation "auditFuelExhausted" ci.name m "universe-level walk exhausted its fuel")
-    | some (imax0, undeclared) =>
+    | some (imax0, hasMVar, undeclared, zeroAliasApps) =>
       if imax0 then
         vs := vs.push (preReplayViolation "v4UnnormalizedImaxZero" ci.name m
           "unnormalized `imax` with a syntactically zero argument")
+      if hasMVar then
+        vs := vs.push (preReplayViolation "v4UndeclaredLevelParam" ci.name m
+          "universe level metavariable in stored declaration")
       unless undeclared.isEmpty do
         vs := vs.push (preReplayViolation "v4UndeclaredLevelParam" ci.name m
           s!"universe parameters {undeclared.reverse} are not declared in {lps}")
+      -- Check alias-hidden `Sort (imax a b)` instantiated with a zero level
+      -- across all target declarations (not only constructor fields).
+      unless zeroAliasApps.isEmpty do
+        let mut apending : List (Name × Expr × List (Name × Level)) := zeroAliasApps
+        let mut aseen : Std.HashSet (Name × List Level) := {}
+        let mut asteps := 0
+        let mut aexhausted := false
+        let mut abad : Array String := #[]
+        while asteps < 4096 do
+          asteps := asteps + 1
+          match apending with
+          | [] => break
+          | (aname, ae, aσ) :: rest =>
+            apending := rest
+            if aseen.contains (aname, aσ.map (·.2)) then continue
+            aseen := aseen.insert (aname, aσ.map (·.2))
+            let ar := foldSubterms [ae] fuel (abad, ([] : List (Name × Expr × List (Name × Level)))) fun (abad, more) x =>
+              let abad := (exprLevels x).foldl (init := abad) fun abad l =>
+                if levelHasUnnormalizedImax (substLevelSyntactic aσ l) then
+                  abad.push s!"local alias {aname} instantiates to unnormalized level {substLevelSyntactic aσ l}"
+                else abad
+              match x with
+              | .const c us =>
+                let us' := us.map (substLevelSyntactic aσ)
+                match targetDefs[c]? with
+                | some dv =>
+                  if !dv.levelParams.isEmpty && isTypeFormerDef env targetDefs dv then
+                    (abad, (c, dv.value, dv.levelParams.zip us') :: more)
+                  else (abad, more)
+                | none => (abad, more)
+              | _ => (abad, more)
+            match ar with
+            | none => aexhausted := true; break
+            | some (b, more) =>
+              abad := b
+              apending := more ++ apending
+        if aexhausted || !apending.isEmpty then
+          vs := vs.push (preReplayViolation "auditFuelExhausted" ci.name m "alias level walk exhausted its fuel")
+        for d in abad.toList.eraseDups do
+          vs := vs.push (preReplayViolation "v4UnnormalizedImaxZero" ci.name m d)
     let .ctorInfo cv := ci | continue
     let canon : List Level := cv.levelParams.map Level.param
-    let all : List Name := match env.find? cv.induct with
-      | some (.inductInfo iv) => iv.all
-      | _ => [cv.induct]
+    let all : List Name := match targetInds[cv.induct]? <|> (match env.find? cv.induct with | some (.inductInfo iv) => some iv | _ => none) with
+      | some iv => iv.all
+      | none => [cv.induct]
+    let mut retArgs : List Expr := []
     match peelForalls cv.type (cv.numParams + cv.numFields) with
     | some ret =>
+      retArgs := getAppArgsConsumeMData ret
       match ret.getAppFn with
       | .const h us =>
         unless h == cv.induct && us == canon do
@@ -4127,12 +4313,14 @@ public def checkCtorReturnLevels (env : Environment) (targets : Array (Name × C
     | none =>
       vs := vs.push (preReplayViolation "v4NonCanonicalCtorReturnLevel" cv.name m
         s!"constructor type has fewer than {cv.numParams + cv.numFields} binders")
-    -- Recursive occurrences in fields, also through local definitions
-    -- instantiated with a non-normalizing level substitution.
+    -- Recursive occurrences in fields and return index arguments, also through
+    -- local type-former definitions instantiated with a non-normalizing level
+    -- substitution.
     let mut pending : List (Expr × List (Name × Level)) :=
-      (forallDomains cv.type (cv.numParams + cv.numFields)).map (·, [])
+      ((forallDomains cv.type (cv.numParams + cv.numFields)) ++ retArgs).map (·, [])
     let mut steps := 0
-    let mut bad : Array String := #[]
+    let mut badRec : Array String := #[]
+    let mut badImax : Array String := #[]
     let mut exhausted := false
     let mut seenAlias : Std.HashSet (Name × List Level) := {}
     while steps < 4096 do
@@ -4141,33 +4329,42 @@ public def checkCtorReturnLevels (env : Environment) (targets : Array (Name × C
       | [] => break
       | (e, σ) :: rest =>
         pending := rest
-        let r := foldSubterms [e] fuel (bad, ([] : List (Name × Expr × List (Name × Level)))) fun (bad, more) x =>
-          let bad := (exprLevels x).foldl (init := bad) fun bad l =>
+        let r := foldSubterms [e] fuel ((badRec, badImax), ([] : List (Name × Expr × List (Name × Level)))) fun ((badRec, badImax), more) x =>
+          let badImax := (exprLevels x).foldl (init := badImax) fun badImax l =>
             if !σ.isEmpty && levelHasUnnormalizedImax (substLevelSyntactic σ l) then
-              bad.push s!"local alias instantiates to unnormalized level {substLevelSyntactic σ l}"
-            else bad
+              badImax.push s!"local alias instantiates to unnormalized level {substLevelSyntactic σ l}"
+            else badImax
           match x with
           | .const c us =>
             let us' := us.map (substLevelSyntactic σ)
-            let bad := if all.contains c && us' != canon then
-                bad.push s!"recursive occurrence {c}.{us'} in a field, expected {c}.{canon}"
-              else bad
+            let badRec := if all.contains c && us' != canon then
+                badRec.push s!"recursive occurrence {c}.{us'} in constructor signature, expected {c}.{canon}"
+              else badRec
             match targetDefs[c]? with
-            | some dv => if isTypeFormerDef dv then (bad, (c, dv.value, dv.levelParams.zip us') :: more) else (bad, more)
-            | none => (bad, more)
-          | _ => (bad, more)
+            | some dv =>
+              let badRec := if us'.length != dv.levelParams.length then
+                  badRec.push s!"alias {c} instantiated with {us'.length} level(s), expected {dv.levelParams.length}"
+                else badRec
+              if isTypeFormerDef env targetDefs dv then
+                ((badRec, badImax), (c, dv.value, dv.levelParams.zip us') :: more)
+              else ((badRec, badImax), more)
+            | none => ((badRec, badImax), more)
+          | _ => ((badRec, badImax), more)
         match r with
         | none => exhausted := true; break
-        | some (b, more) =>
-          bad := b
+        | some ((br, bi), more) =>
+          badRec := br
+          badImax := bi
           for (aliasName, v, σ') in more do
             unless seenAlias.contains (aliasName, σ'.map (·.2)) do
               seenAlias := seenAlias.insert (aliasName, σ'.map (·.2))
               pending := (v, σ') :: pending
     if exhausted || !pending.isEmpty then
       vs := vs.push (preReplayViolation "auditFuelExhausted" cv.name m "constructor field level walk exhausted its fuel")
-    for d in bad.toList.eraseDups do
+    for d in badRec.toList.eraseDups do
       vs := vs.push (preReplayViolation "v4NonCanonicalCtorReturnLevel" cv.name m d)
+    for d in badImax.toList.eraseDups do
+      vs := vs.push (preReplayViolation "v4UnnormalizedImaxZero" cv.name m d)
   return vs
 
 def nativeEvalCanonNames : List (List String) :=
@@ -4183,24 +4380,30 @@ public def isNativeEvalName (n : Name) : Bool :=
 def segmentHas (s sub : String) : Bool := (s.splitOn sub).length > 1
 
 /-- Computational `partial_fixpoint` machinery in `Lean.Order` (chain-complete
-partial orders, the `fix` combinator, flat orders and monotone binds), by
-canonicalized name. The lattice-theoretic `inductive_fixpoint` /
-`coinductive_fixpoint` machinery (`CompleteLattice`, `lfp`, `ImplicationOrder`,
-`ReverseImplicationOrder`, `PartialOrder`, `monotone`) is `Prop`-valued and not
-matched. -/
+partial orders, the `fix` combinator, tail-recursive `MonadTail`, flat orders,
+chains, admissibility, and monotone binds), by canonicalized name. The
+lattice-theoretic `inductive_fixpoint` / `coinductive_fixpoint` machinery
+(`CompleteLattice`, `lfp`, `ImplicationOrder`, `ReverseImplicationOrder`,
+`PartialOrder`, `monotone`) is `Prop`-valued and not matched. -/
 public def isComputationalFixpointName (n : Name) : Bool :=
   match stormCanonSegments n with
   | "Lean" :: "Order" :: rest =>
     rest.any fun s =>
       s == "fix" || s.startsWith "fix_" || segmentHas s "CCPO" || segmentHas s "MonoBind" ||
-        segmentHas s "FlatOrder" || segmentHas s "flatOrder" || segmentHas s "csup" ||
-        s == "iterates" || s == "chain_iterates"
+        segmentHas s "MonadTail" || segmentHas s "FlatOrder" || segmentHas s "flatOrder" ||
+        segmentHas s "csup" || s == "iterates" || s == "chain" || s.startsWith "chain_" ||
+        s == "empty_chain" || s == "admissible" || s.startsWith "admissible_" ||
+        s == "bot" || s == "bot'" || s == "bot_le" ||
+        s.startsWith "instPartialOrderOption" || s.startsWith "instPartialOrderExcept" ||
+        s.startsWith "instPartialOrderReader" || s.startsWith "instPartialOrderState"
   | _ => false
 
 /-- Native evaluation and computational `partial_fixpoint` in the dependency
 closure of `roots` (`leanprover/lean4#16887`). Under `allowProvisionalNative`
-the exact toolchain native axioms are left to the axiom policy (which keeps them
-provisional); canonicalized spoofs are always rejected. -/
+only the exact provisional `native_decide` axioms (`Lean.ofReduceBool`,
+`Lean.ofReduceNat`, and exact `_native` auxiliaries) are left to the axiom
+policy; `Lean.trustCompiler`, `Lean.reduceBool`, `Lean.reduceNat`, and all
+canonicalized spoofs are always rejected. -/
 public def checkPartialFixpointClaimCone (env : Environment) (roots : Array Name) (fuel : Nat)
     (allowProvisionalNative : Bool := false) : Array Violation := Id.run do
   let mut vs : Array Violation := #[]
@@ -4218,9 +4421,9 @@ public def checkPartialFixpointClaimCone (env : Environment) (roots : Array Name
       pending := rest
       let m := (origin? env n).getD .anonymous
       if isNativeEvalName n then
-        let exact := nativeBuiltinAxioms.contains n || kernelNativeEvaluators.contains n ||
+        let provisionalAllowed := n == ``Lean.ofReduceBool || n == ``Lean.ofReduceNat ||
           hasNativeComponent n
-        unless allowProvisionalNative && exact do
+        unless allowProvisionalNative && provisionalAllowed do
           vs := vs.push (preReplayViolation "nativeDecideReached" n m
             "native-evaluation constant (canonicalized name) in the audited dependency closure")
       if isComputationalFixpointName n then
@@ -4235,11 +4438,13 @@ public def checkPartialFixpointClaimCone (env : Environment) (roots : Array Name
     vs := vs.push (preReplayViolation "auditFuelExhausted" `claimCone .anonymous "claim-cone walk exhausted its fuel")
   return vs
 
-/-- Run all non-base pre-replay guards on the audited environment. -/
+/-- Run all non-base pre-replay guards on the audited environment (`env` Bool
+invariant already ran before any in-process kernel/`MetaM` evaluation). -/
 def runPreReplayGuards (L : Loaded) (roots : Array Name) (fuel : Nat) : AuditM Unit := do
   let env := L.env
   let mut targets : Array (Name × ConstantInfo) := #[]
   let mut names : Array (Name × Name) := #[]
+  let mut extraRoots : Array Name := #[]
   for m in L.nonToolchain do
     let some i := L.modIdx[m]? | continue
     let data := env.header.moduleData[i]!
@@ -4248,11 +4453,11 @@ def runPreReplayGuards (L : Loaded) (roots : Array Name) (fuel : Nat) : AuditM U
       names := names.push (ci.name, m)
     for n in data.extraConstNames do
       names := names.push (n, m)
-  let vs := checkBoolTrueInvariant "env" env (L.toolchainProv.contains ·) ++
-    checkBoolShadowNames names ++
+      extraRoots := extraRoots.push n
+  let vs := checkBoolShadowNames names ++
     checkNestedInductiveAndProjIntegrity env targets names ++
     checkCtorReturnLevels env targets ++
-    checkPartialFixpointClaimCone env roots fuel L.req.allowProvisionalNative
+    checkPartialFixpointClaimCone env (roots ++ extraRoots) (fuel + extraRoots.size) L.req.allowProvisionalNative
   for v in vs do report v.tag v.decl v.module v.detail
 
 /-- Provenance, inventory, policy and replay checks over one loaded environment. -/
@@ -4326,8 +4531,14 @@ def auditCore (req : Request) (env : Environment) (libDir : System.FilePath)
   if nativeReach then
     report "nativeDecideReached" ``Lean.reduceBool ((origin? env ``Lean.reduceBool).getD .anonymous)
       "kernel-native evaluator (Lean.reduceBool / Lean.reduceNat) reachable from an audited declaration: evaluating it would run audited code inside the auditor, so no kernel or MetaM evaluation is performed"
+  -- Verify `Bool` / `Bool.true` / `Bool.false` before ANY in-process kernel or
+  -- `MetaM` evaluation touches `env`.
+  let boolEnvVs := checkBoolTrueInvariant "env" env (toolchainProv.contains ·)
+  for v in boolEnvVs do
+    report v.tag v.decl v.module v.detail
   let L : Loaded := {
-    env, req, libDir, artMap, modIdx, toolchainProv, nonToolchain, dynamicOk := !nativeReach }
+    env, req, libDir, artMap, modIdx, toolchainProv, nonToolchain,
+    dynamicOk := !nativeReach && boolEnvVs.isEmpty }
   -- Admitted import DAG.
   if let some expected := req.graph then
     let tracked := env.header.modules.filterMap fun (m : EffectiveImport) =>
