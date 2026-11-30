@@ -50,6 +50,13 @@ sys.dont_write_bytecode = True
 SCHEMA_VERSION = "anneal-bool-true-checker-storm-proto/v2"
 REPO_ROOT = Path(__file__).resolve().parent.parent
 LEAN_TEST_FILE = "tests/mir/BoolTrueAndCheckerStormProtoTests.lean"
+# Lean suites, compile-time rows, and live probes carry no per-round
+# attribution (they accumulate across every round), unlike the Python
+# NDJSON cases, which record the round that introduced them.
+LEAN_CATALOG_ROUND = "cumulative"
+# The Lean runner is executed by `lean --run`, i.e. interpreted; compiled
+# auditor binaries would run the same guards substantially faster.
+LEAN_EXECUTION_MODE = "interpreted (lean --run)"
 CANONICAL_NAT_RE = re.compile(r"\A(?:0|[1-9][0-9]*)\Z", re.ASCII)
 HEX4_RE = re.compile(r"\A[0-9a-fA-F]{4}\Z", re.ASCII)
 
@@ -5099,7 +5106,9 @@ _V6_FIXTURES: tuple[LiveFixture, ...] = (
         "  Decidable.byCases (p := Eq unusedArg 0)\n"
         "    (fun _ => True) (fun _ => True)\n"
         "def FalseImpDead.noConfusion (unusedArg : Nat) : Prop :=\n"
-        "  False → Eq unusedArg 0\n",
+        "  False → Eq unusedArg 0\n"
+        "def MapDead.noConfusion (unusedArg : Nat) : Prop :=\n"
+        "  Prod.snd (Prod.map id (fun _ => True) (Prod.mk unusedArg unusedArg))\n",
         ("Init",),
     ),
     LiveFixture(
@@ -5132,6 +5141,7 @@ V6_EVASION_DECLS = (
     "IteKnownFalseDead.noConfusion", "OptionGetDDead.noConfusion",
     "SumElimDead.noConfusion", "ProdSwapDead.noConfusion",
     "ByCasesDead.noConfusion", "FalseImpDead.noConfusion",
+    "MapDead.noConfusion",
 )
 
 V7_NO_NATIVE_SRC = """\
@@ -5677,7 +5687,7 @@ def run_live_before_after_report(
     lean_catalog = [
         {
             "vector": s["vector"],
-            "round": "A0+B1+A1+B2+A2+B3+A3",
+            "round": LEAN_CATALOG_ROUND,
             "layer": "lean-synthetic",
             "variant": s["label"],
             "expected": s["expectedTag"] or "accept",
@@ -5688,7 +5698,7 @@ def run_live_before_after_report(
     ] + [
         {
             "vector": "V5",
-            "round": "A0+B1+A1+B2+A2+B3+A3",
+            "round": LEAN_CATALOG_ROUND,
             "layer": f"lean-{s['kind']}",
             "variant": s["input"],
             "expected": "accept" if s["expectedAccept"] else "reject",
@@ -5699,7 +5709,7 @@ def run_live_before_after_report(
     ] + [
         {
             "vector": s["vector"],
-            "round": "A0+B1+A1+B2+A2+B3+A3",
+            "round": LEAN_CATALOG_ROUND,
             "layer": "lean-compile-time-fixture",
             "variant": s["label"],
             "expected": s["expectedTag"] or "accept",
@@ -5714,7 +5724,7 @@ def run_live_before_after_report(
         blocked = bool(after.get("blocked"))
         live_catalog.append({
             "vector": entry["kind"].upper(),
-            "round": "A0+B1+A1+B2+A2+B3+A3",
+            "round": LEAN_CATALOG_ROUND,
             "layer": "live-compiled-olean",
             "variant": name,
             "expected": "accept" if entry["benign"] else "reject",
@@ -6096,6 +6106,7 @@ def run_live_before_after_report(
             "python_ndjson_v4_ms": v4_ms,
             "python_ndjson_v5_ms": v5_ms,
             "lean_proto_full_corpus_cli_ms": lean_bench_ms,
+            "lean_execution_mode": LEAN_EXECUTION_MODE,
             "peak_rss_self_kib": rss_self_kib,
             "peak_rss_self_mib": round(rss_self_kib / 1024.0, 2),
             "peak_rss_children_kib": rss_child_kib,

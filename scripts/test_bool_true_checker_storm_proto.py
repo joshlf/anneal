@@ -615,7 +615,8 @@ class TestLiveBeforeAfterMatrixAndBenchmarks(unittest.TestCase):
                 )
                 self.assertGreater(entry["elapsedMs"], 0.0)
                 self.assertEqual(
-                    set(entry["guardMs"]), {"v1", "v2", "v4", "v7"}
+                    set(entry["guardMs"]),
+                    {"v1", "v2", "v2TablesOnly", "v4", "v7"},
                 )
                 for ms in entry["guardMs"].values():
                     self.assertGreaterEqual(ms, 0.0)

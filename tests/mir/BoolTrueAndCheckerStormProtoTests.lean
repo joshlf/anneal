@@ -1114,7 +1114,8 @@ def nestedContainersOf (snap : EnvSnapshot) (allInds : List Name)
 inductive/constructor/recursor table consistency, mutual-block `all` integrity,
 cross-inductive shadowing, and `Expr.proj` integrity across `snap`. -/
 def checkNestedInductiveAndProjIntegrity (snap : EnvSnapshot)
-    (exprFuel : Nat := 2000000) : Array ProtoViolation := Id.run do
+    (exprFuel : Nat := 2000000) (probeProjections : Bool := true) :
+    Array ProtoViolation := Id.run do
   let mut vs : Array ProtoViolation := #[]
   let mut ctorOwners : Std.HashMap Name Name := {}
   let pushV (tag : String) (decl : Name) (detail : String)
@@ -1376,12 +1377,13 @@ def checkNestedInductiveAndProjIntegrity (snap : EnvSnapshot)
     | _ => pure ()
 
     -- Inspect all expressions for `Expr.proj` integrity.
-    vs := vs ++ checkExprProjections snap n ci.type exprFuel projDefs ctorAliasDefs
-    if let some v := ci.value? (allowOpaque := true) then
-      vs := vs ++ checkExprProjections snap n v exprFuel projDefs ctorAliasDefs
-    if let .recInfo rv := ci then
-      for r in rv.rules do
-        vs := vs ++ checkExprProjections snap n r.rhs exprFuel projDefs ctorAliasDefs
+    if probeProjections then
+      vs := vs ++ checkExprProjections snap n ci.type exprFuel projDefs ctorAliasDefs
+      if let some v := ci.value? (allowOpaque := true) then
+        vs := vs ++ checkExprProjections snap n v exprFuel projDefs ctorAliasDefs
+      if let .recInfo rv := ci then
+        for r in rv.rules do
+          vs := vs ++ checkExprProjections snap n r.rhs exprFuel projDefs ctorAliasDefs
   return vs
 
 /-! ## V4: Canonical Constructor Return-Type & Recursive Universe Levels -/
@@ -2376,6 +2378,29 @@ def elimLayout? (snap : EnvSnapshot) (c : Name) : Option ElimLayout := do
       arity := p + 1 + q + 1 + iv.ctors.length
     }
 
+/-- True if `c` is a safe, non-opaque definition whose value is not
+recursive: it mentions neither `c` itself nor a recursion combinator
+(`WellFounded.fix`, a structural `brecOn` / `binductionOn`, or the
+`partial_fixpoint` combinator `Lean.Order.fix`). Unfolding such a definition
+cannot loop, so `reduceForVacuity` unfolds it without an allowlist: any
+library combinator (`Prod.map`, `Option.map`, ...) that drops an argument is
+seen through. -/
+def isNonRecursiveDef (snap : EnvSnapshot) (c : Name) : Bool :=
+  match snap.lookup c with
+  | some (.defnInfo dv) =>
+    dv.hints != .opaque && dv.safety == .safe &&
+      !(dv.value.getUsedConstants.any fun d =>
+        d == c || d == ``WellFounded.fix || d == `Lean.Order.fix ||
+          match d with
+          | .str _ last => last == "brecOn" || last == "binductionOn"
+          | _ => false)
+  | _ => false
+
+/-- Heads that `reduceForVacuity` simplifies with dedicated rules (branch
+collapse and identity transports) and must therefore not unfold first. -/
+def vacuityRuleHeads : List Name :=
+  [``ite, ``dite, ``cond, ``Eq.mp, ``Eq.mpr, ``cast]
+
 /-- Simplify an authored spec body so that vacuous uses of a binder disappear
 before the unused-binder check: beta and zeta reduction (including inlining
 `let` values into bodies so projections/applications simplify), projections of
@@ -2391,11 +2416,13 @@ combinators (`Function.const`, `id`, `Function.comp`, `flip`, `letFun`,
 `Function.uncurry`, `Option.getD`, `Sum.elim`, `Prod.swap`,
 `Decidable.byCases`, `instDecidableTrue`, `instDecidableFalse`), structure
 projection functions, `abbrev` definitions (applied and 0-ary), compiler
-`*.match_*` helpers, and local target definitions. Total and fuel-bounded
-(`none` on fuel exhaustion; callers fail closed). -/
+`*.match_*` helpers, local target definitions, and every other non-recursive
+definition (`isNonRecursiveDef`). Total and fuel-bounded (`none` on fuel
+exhaustion; callers fail closed). -/
 def reduceForVacuity (snap : EnvSnapshot) (targetNames : NameSet)
     (e : Expr) (fuel : Nat := 128) : Option Expr :=
   let canUnfold (c : Name) : Bool :=
+    (!vacuityRuleHeads.contains c && isNonRecursiveDef snap c) ||
     c == ``Function.const || c == ``id || c == ``Function.comp ||
       c == ``flip || c == ``letFun || c == ``Function.uncurry ||
       c == ``Option.getD || c == ``Sum.elim || c == ``Prod.swap ||
@@ -3207,6 +3234,13 @@ instance SpoofInst.noConfusion (unusedArg : Nat) :
     V6AlwaysTrue (Function.const Nat True unusedArg) := ⟨trivial⟩
 def GenuineOptionGetD (o : Option Prop) (x : Nat) : Prop :=
   o.getD (x = 0)
+def MapDead.noConfusion (unusedArg : Nat) : Prop :=
+  (Prod.map id (fun _ => True) (unusedArg, unusedArg)).2
+def OptMapDead.noConfusion (unusedArg : Nat) : Prop :=
+  ((some unusedArg).map (fun _ => True)).getD True
+def GenuineMap (x : Nat) : Prop := (Prod.map id id (x, x)).2 = 0
+def GenuineAdd (x : Nat) : Prop := x + 1 = 2
+def GenuineDecide (x : Nat) : Prop := decide (x = 0) = true
 end Anneal.BoolTrueAndCheckerStormProto.V6Fixtures
 "
 
@@ -4811,6 +4845,9 @@ def auditCorpus (env : Environment) (label : String) (pred : Name → Bool) :
   let (v1, v1Ms) ← timeGuard fun _ =>
     checkBoolTrueInSnapshot snap (isTargetReplay := false)
   let (v2, v2Ms) ← timeGuard fun _ => checkNestedInductiveAndProjIntegrity snap
+  -- The table/name half of V2 alone, to separate it from projection probing.
+  let (_, v2TablesMs) ← timeGuard fun _ =>
+    checkNestedInductiveAndProjIntegrity snap (probeProjections := false)
   let (v4, v4Ms) ← timeGuard fun _ => checkCtorReturnLevels snap
   let (v7Comp, v7Ms) ← timeGuard fun _ =>
     checkPartialFixpointClaimCone snap roots
@@ -4831,7 +4868,8 @@ def auditCorpus (env : Environment) (label : String) (pred : Name → Bool) :
     ("v7AllLeanOrderDiagnosticHits", toJson v7AllOrder.size),
     ("v7AllLeanOrderDiagnosticConsts", toJson (orderDecls.take 12)),
     ("guardMs", Json.mkObj [
-      ("v1", toJson v1Ms), ("v2", toJson v2Ms), ("v4", toJson v4Ms),
+      ("v1", toJson v1Ms), ("v2", toJson v2Ms),
+      ("v2TablesOnly", toJson v2TablesMs), ("v4", toJson v4Ms),
       ("v7", toJson v7Ms)]),
     ("elapsedMs", toJson elapsedMs)
   ]
@@ -4929,7 +4967,10 @@ run_meta do
     `IteKnownFalseDead.noConfusion, `OptionGetDDead.noConfusion,
     `SumElimDead.noConfusion, `ProdSwapDead.noConfusion,
     `ByCasesDead.noConfusion, `FalseImpDead.noConfusion,
-    `SpoofInst.noConfusion
+    `SpoofInst.noConfusion,
+    -- Round B4: library combinators outside the unfold allowlist, now seen
+    -- through by unfolding any non-recursive definition.
+    `MapDead.noConfusion, `OptMapDead.noConfusion
   ]
   let v6Violations := auditAuthoredSpecDefsAntiVacuity v6Snap v6Coll
   let tagsOn (vs : Array ProtoViolation) (full : Name) : Array String :=
@@ -4964,7 +5005,8 @@ run_meta do
     `SafeCondHelper, `GenuineUsedSpec, `GenuineDepUse, `GenuineLiveLet,
     `GenuineMatchUse, `GenuineIteUse, `GenuineProj, `GenuineRec, `GenuineThm,
     `GenuineLetPair, `GenuineImp, `GenuineCast, `GenuineEqNdrec,
-    `GenuineOverAppRec, `GenuineOptionGetD
+    `GenuineOverAppRec, `GenuineOptionGetD, `GenuineMap, `GenuineAdd,
+    `GenuineDecide
   ]
   for rel in mustExistUnflagged do
     let tags := tagsOn v6Violations (pfx ++ rel)
