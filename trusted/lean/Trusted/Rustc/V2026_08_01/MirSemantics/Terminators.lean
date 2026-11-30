@@ -5107,21 +5107,24 @@ def intrinsicFloatToIntTypes?
     Option (RigidTy × RigidTy) :=
   match target.typeArgs with
   | srcTy :: dstTy :: .nil => .some (srcTy, dstTy)
-  | _ =>
+  | .nil =>
     match argOps, placeTyResolved bodyLocalDecls bodyLayouts destination with
     | srcOp :: .nil, .some dstTy =>
       match operandTy bodyLocalDecls bodyLayouts srcOp with
       | .some srcTy => .some (srcTy.kind, dstTy.kind)
       | .none => .none
     | _, _ => .none
+  | _ => .none
 
 /--
 Evaluate `float_to_int_unchecked::<F, I>(value)`: exactly one scalar argument
 (any other argument list is undefined behavior: calling with ABI-incompatible
 arguments); `F` must be `f32` or `f64` and `I` an integer type
 (`ieeeFormatOfTy?`, `floatIntTargetOfTy?`; `f16`, `f128`, non-float sources, and
-non-integer targets step to `MirStepNode.unsupported`); a scalar whose width is
-not `F`'s width is undefined behavior; the value is converted by
+non-integer targets step to `MirStepNode.unsupported`); if the argument operand
+type or destination place type resolves and disagrees with `F` or `I`, or the
+scalar width is not `F`'s width, execution faults with undefined behavior
+(ABI-incompatible call); otherwise the value is converted by
 `evalFloatToIntUncheckedScalar?` (`.none` is undefined behavior).
 
 Reference (`f32::to_int_unchecked`, `library/core/src/num/f32.rs` at commit
@@ -5162,7 +5165,18 @@ def evalFloatToIntUncheckedStep
         floatIntTargetOfTy? { kind := dstTy, layoutIdx := 0 }
       with
       | .some fmt, .some tgt =>
-        match Nat.beq sc.sizeBytes fmt.byteWidth with
+        let srcOpOk : Bool :=
+          match argOps with
+          | srcOp :: .nil =>
+            match operandTy bodyLocalDecls bodyLayouts srcOp with
+            | .some opTy => rigidTyEq opTy.kind srcTy
+            | .none => true
+          | _ => true
+        let dstPlaceOk : Bool :=
+          match placeTyResolved bodyLocalDecls bodyLayouts destination with
+          | .some destPlaceTy => rigidTyEq destPlaceTy.kind dstTy
+          | .none => true
+        match Bool.and (Nat.beq sc.sizeBytes fmt.byteWidth) (Bool.and srcOpOk dstPlaceOk) with
         | false => MirStepNode.fail .ub
         | true =>
           writeIntrinsicScalarResult s locals' destination targetBb
@@ -5925,138 +5939,347 @@ def evalMultiVariantDiscriminantValue
                   s pointeeTy tagBytes destBytes signed validRange variantShapes table?
                   tagSc.bits bodyLocalDecls bodyLayouts locals' destination targetBb
         | .some entry =>
-          match
-            hasTreeReadUB
-              s.memory.borrows
-              s.memory.borrows
-              s.memory.activeProtectors
-              entry.targetLocal
-              (.some ptrVal.tag)
-              entry.targetProjection
-              entry.rangeOffset
-              entry.rangeLen
-              entry.targetFrameDepth
-          with
+          let entryDeadOrDisabled : Bool :=
+            Bool.or entry.allocDead
+              (match entry.perm with
+               | .disabled => true
+               | _ => false)
+          match entryDeadOrDisabled with
           | true => MirStepNode.fail .ub
           | false =>
-            let borrows' :=
-              freezeTreeBorrowsOnReadAtProj
+            match
+              hasTreeReadUB
                 s.memory.borrows
                 s.memory.borrows
+                s.memory.activeProtectors
                 entry.targetLocal
                 (.some ptrVal.tag)
                 entry.targetProjection
                 entry.rangeOffset
                 entry.rangeLen
-                s.memory.activeProtectors
                 entry.targetFrameDepth
-            let slotAndDecls : Option (Value × List LocalDecl × LayoutTable) :=
-              match
-                activeFrameSlot?
-                  s.frame.locals s.memory.callStack entry.targetFrameDepth entry.targetLocal
-              with
-              | .some (.init targetRootVal) => .some (targetRootVal, bodyLocalDecls, bodyLayouts)
-              | .some _ => .none
-              | .none =>
+            with
+            | true => MirStepNode.fail .ub
+            | false =>
+              let borrows' :=
+                freezeTreeBorrowsOnReadAtProj
+                  s.memory.borrows
+                  s.memory.borrows
+                  entry.targetLocal
+                  (.some ptrVal.tag)
+                  entry.targetProjection
+                  entry.rangeOffset
+                  entry.rangeLen
+                  s.memory.activeProtectors
+                  entry.targetFrameDepth
+              let slotAndDecls : Option (Value × List LocalSlot × List LocalDecl × LayoutTable) :=
                 match
-                  foreignFrameSlot?
-                    s.memory.callStack s.memory.callerLocals entry.targetFrameDepth entry.targetLocal
+                  activeFrameSlot?
+                    locals' s.memory.callStack entry.targetFrameDepth entry.targetLocal
                 with
                 | .some (.init targetRootVal) =>
-                  let (tDecls, tLayouts) :=
-                    foreignFrameDeclsAndLayouts
-                      s.memory.callStack bodyLayouts entry.targetFrameDepth entry.targetLocal
-                  .some (targetRootVal, tDecls, tLayouts)
-                | _ => .none
-            match slotAndDecls with
-            | .none => MirStepNode.fail .ub
-            | .some (targetRootVal, targetDecls, targetLayouts) =>
-              match
-                checkDiscriminantStackAlign
-                  l tagOff tagBytes targetDecls targetLayouts entry ptrVal targetRootVal
-              with
-              | false => MirStepNode.fail .ub
-              | true =>
-                let loadedValRes : ProjReadResult :=
-                  match Nat.beq ptrVal.offsetBytes 0 with
-                  | true =>
+                  .some (targetRootVal, locals', bodyLocalDecls, bodyLayouts)
+                | .some _ => .none
+                | .none =>
+                  match
+                    foreignFrameSlot?
+                      s.memory.callStack s.memory.callerLocals entry.targetFrameDepth entry.targetLocal
+                  with
+                  | .some (.init targetRootVal) =>
+                    let foreignLocals : List LocalSlot :=
+                      match s.memory.callStack with
+                      | .nil => s.memory.callerLocals
+                      | _ :: _ =>
+                        match savedFrameAtDepth? s.memory.callStack entry.targetFrameDepth with
+                        | .some sf => sf.frame.locals
+                        | .none => s.memory.callerLocals
+                    let (tDecls, tLayouts) :=
+                      foreignFrameDeclsAndLayouts
+                        s.memory.callStack bodyLayouts entry.targetFrameDepth entry.targetLocal
+                    .some (targetRootVal, foreignLocals, tDecls, tLayouts)
+                  | _ => .none
+              match slotAndDecls with
+              | .none => MirStepNode.fail .ub
+              | .some (targetRootVal, targetLocals, targetDecls, targetLayouts) =>
+                match
+                  checkDiscriminantStackAlign
+                    l tagOff tagBytes targetDecls targetLayouts entry ptrVal targetRootVal
+                with
+                | false => MirStepNode.fail .ub
+                | true =>
+                  let loadedValRes : ProjReadResult :=
                     -- The structural read is only meaningful when the borrowed place
-                    -- has type `T` itself (a pointer cast to `*const T` from a place
-                    -- of another type would reinterpret an unrelated `Value`).
+                    -- has type `T` itself (at offset 0) or is an array `[T; N]` indexed
+                    -- at an exact element stride (`offsetBytes > 0`). Never call
+                    -- `evalStackThinPtrTypedDerefRead`, which rejects uninit payload
+                    -- fields and reinterprets type-confused aggregates.
                     match
                       placeTyResolved
                         targetDecls
                         targetLayouts
                         { local_ := entry.targetLocal, projection := entry.targetProjection }
                     with
-                    | .some targetTy =>
-                      match rigidTyEq targetTy.kind pointeeTy with
-                      | true => readProjectedValueRaw s.frame.locals targetRootVal entry.targetProjection
-                      | false => .unsupported
                     | .none => .unsupported
-                  | false =>
-                    let ptTy : Ty := { kind := pointeeTy, layoutIdx := 0 }
-                    match
-                      evalStackThinPtrTypedDerefRead
-                        s.frame.locals
-                        targetRootVal
-                        entry
-                        ptrVal
-                        .nil
-                        bodyLocalDecls
-                        bodyLayouts
-                        (.some ptTy)
-                        (.some ptTy)
-                        (placeTyResolved
-                          targetDecls
-                          targetLayouts
-                          { local_ := entry.targetLocal, projection := entry.targetProjection })
-                        targetDecls
-                        targetLayouts
-                    with
-                    | .ok v _ => .ok v
-                    | .ub => .ub
-                    | .unsupported => .unsupported
-                match loadedValRes with
-                | .ub => MirStepNode.fail .ub
-                | .unsupported => MirStepNode.unsupported
-                | .ok v =>
-                  match readDirectDiscriminantTag l tagBytes variantShapes table? v with
+                    | .some targetTy =>
+                      match Nat.beq ptrVal.offsetBytes 0 with
+                      | true =>
+                        match rigidTyEq targetTy.kind pointeeTy with
+                        | true => readProjectedValueRaw targetLocals targetRootVal entry.targetProjection
+                        | false => .unsupported
+                      | false =>
+                        match targetTy.kind with
+                        | .array elemTy count =>
+                          match
+                            Bool.and (rigidTyEq elemTy pointeeTy)
+                              (Bool.and (Nat.blt 0 l.size.bytes)
+                                (Nat.beq (Nat.mod ptrVal.offsetBytes l.size.bytes) 0))
+                          with
+                          | false => .unsupported
+                          | true =>
+                            let elemIdx := Nat.div ptrVal.offsetBytes l.size.bytes
+                            match Nat.blt elemIdx count with
+                            | true =>
+                              readProjectedValueRaw targetLocals targetRootVal
+                                (appendProjections entry.targetProjection
+                                  (.constantIndex elemIdx (Nat.add elemIdx 1) false :: .nil))
+                            | false =>
+                              match entry.targetProjection with
+                              | .nil => .ub
+                              | _ => .unsupported
+                        | _ => .unsupported
+                  match loadedValRes with
                   | .ub => MirStepNode.fail .ub
                   | .unsupported => MirStepNode.unsupported
-                  | .tag tagBits =>
-                    finishDirectDiscriminantTag
-                      { s with memory := { s.memory with borrows := borrows' } }
-                      pointeeTy tagBytes destBytes signed validRange variantShapes table?
-                      tagBits bodyLocalDecls bodyLayouts locals' destination targetBb
+                  | .ok v =>
+                    match readDirectDiscriminantTag l tagBytes variantShapes table? v with
+                    | .ub => MirStepNode.fail .ub
+                    | .unsupported => MirStepNode.unsupported
+                    | .tag tagBits =>
+                      finishDirectDiscriminantTag
+                        { s with memory := { s.memory with borrows := borrows' } }
+                        pointeeTy tagBytes destBytes signed validRange variantShapes table?
+                        tagBits bodyLocalDecls bodyLayouts locals' destination targetBb
+
+/--
+Outcome of checking the reference-pointer preconditions of `discriminant_value::<T>(v: &T)`
+(`deref_pointer`) for types that do not read a memory tag (single-variant ADTs
+and non-ADTs): `.valid` (non-null, aligned, and dereferenceable for
+`size_of::<T>()` bytes without reading the pointee's bytes), `.ub` (null,
+dangling, dead/disabled borrow, or misaligned), or `.unsupported` (insufficient
+layout/alignment facts).
+
+Reference (`compiler/rustc_const_eval/src/interpret/intrinsics.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_const_eval/src/interpret/intrinsics.rs#L363-L368>
+
+> "sym::discriminant_value => {
+>     let place = self.deref_pointer(&args[0])?;
+>     let variant = self.read_discriminant(&place)?;"
+-/
+inductive DiscriminantPtrCheck : Type where
+  /-- Pointer satisfies non-null, alignment, and dereferenceability for `T`. -/
+  | valid : DiscriminantPtrCheck
+  /-- Dereferencing the `&T` argument is undefined behavior. -/
+  | ub : DiscriminantPtrCheck
+  /-- The model cannot verify pointer validity from the supplied facts. -/
+  | unsupported : DiscriminantPtrCheck
+
+/--
+Validate the `&T` reference argument `argVal` of `discriminant_value::<T>(v: &T)`
+(`self.deref_pointer(&args[0])?`) without reading the pointee's bytes (so a live,
+aligned reference to uninitialized `u32` bytes or a non-null aligned dangling
+pointer to a ZST such as `Option<!>` is `.valid`, while null, misaligned,
+dead/disabled stack borrows, and dangling non-ZST pointers are `.ub`).
+
+Reference (The Rust Reference, "Invalid values"):
+<https://doc.rust-lang.org/1.98.0/reference/behavior-considered-undefined.html#invalid-values>
+
+> "* A reference or `Box<T>` that is dangling, misaligned, or points to an invalid
+>   value (in case of dynamically sized types, using the actual dynamic type of
+>   the pointee as determined by the metadata)."
+
+Reference (`library/core/src/ptr/mod.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/ptr/mod.rs#L19-L25>
+
+> "//! * For memory accesses of [size zero][zst], *every* non-null pointer is valid for reads/writes."
+-/
+def checkDiscriminantRefPtr
+    (s : MachineState)
+    (pointeeTy : RigidTy)
+    (argVal : Value)
+    (bodyLocalDecls : List LocalDecl)
+    (bodyLayouts : LayoutTable)
+    (locals' : List LocalSlot) :
+    DiscriminantPtrCheck :=
+  let ptrBytes := layoutPointerBytes bodyLayouts
+  match argVal with
+  | .scalar sc =>
+    match Nat.beq sc.sizeBytes ptrBytes with
+    | false => .ub
+    | true =>
+      match Nat.beq sc.bits 0 with
+      | true => .ub
+      | false =>
+        match
+          intrinsicRigidTyByteSize bodyLocalDecls bodyLayouts pointeeTy,
+          intrinsicRigidTyAlign bodyLocalDecls bodyLayouts pointeeTy
+        with
+        | .some 0, .some align =>
+          match Nat.blt 0 align with
+          | false => .unsupported
+          | true =>
+            match Nat.beq (Nat.mod sc.bits align) 0 with
+            | true => .valid
+            | false => .ub
+        | .some (.succ _), .some _ => .ub
+        | _, _ => .unsupported
+  | .ptr ptrVal ptrSz =>
+    match Nat.beq ptrSz ptrBytes with
+    | false => .ub
+    | true =>
+      match
+        intrinsicRigidTyByteSize bodyLocalDecls bodyLayouts pointeeTy,
+        intrinsicRigidTyAlign bodyLocalDecls bodyLayouts pointeeTy
+      with
+      | .some sz, .some align =>
+        match Nat.blt 0 align with
+        | false => .unsupported
+        | true =>
+          match lookupBorrow s.memory.borrows ptrVal.tag with
+          | .some entry =>
+            let deadOrDisabled : Bool :=
+              Bool.or entry.allocDead
+                (match entry.perm with
+                 | .disabled => true
+                 | _ => false)
+            match deadOrDisabled with
+            | true => .ub
+            | false =>
+              let slotInfo : Option (LocalSlot × List LocalDecl × LayoutTable) :=
+                match
+                  activeFrameSlot?
+                    locals' s.memory.callStack entry.targetFrameDepth entry.targetLocal
+                with
+                | .some slot => .some (slot, bodyLocalDecls, bodyLayouts)
+                | .none =>
+                  match
+                    foreignFrameSlot?
+                      s.memory.callStack s.memory.callerLocals entry.targetFrameDepth entry.targetLocal
+                  with
+                  | .some slot =>
+                    let (tDecls, tLayouts) :=
+                      foreignFrameDeclsAndLayouts
+                        s.memory.callStack bodyLayouts entry.targetFrameDepth entry.targetLocal
+                    .some (slot, tDecls, tLayouts)
+                  | .none => .none
+              match slotInfo with
+              | .none => .ub
+              | .some (.dead, _, _) => .ub
+              | .some (slot, targetDecls, targetLayouts) =>
+                let rootValOpt : Option Value :=
+                  match slot with
+                  | .init v => .some v
+                  | _ => .none
+                let offOk : Bool :=
+                  match Nat.ble align 1 with
+                  | true => true
+                  | false => Nat.beq (Nat.mod ptrVal.offsetBytes align) 0
+                let targetAlignOk : Bool :=
+                  match Nat.ble align 1, get? targetDecls entry.targetLocal with
+                  | true, _ => true
+                  | false, .some decl =>
+                    checkTargetPlaceAlignWalk
+                      targetDecls targetLayouts align ptrVal.offsetBytes
+                      (.some decl.ty) rootValOpt .none entry.targetProjection
+                  | false, .none => true
+                match Bool.and offOk targetAlignOk with
+                | false => .ub
+                | true =>
+                  match Nat.beq sz 0 with
+                  | true => .valid
+                  | false =>
+                    match Nat.beq ptrVal.offsetBytes 0 with
+                    | false => .unsupported
+                    | true =>
+                      match
+                        placeTyResolved
+                          targetDecls targetLayouts
+                          { local_ := entry.targetLocal, projection := entry.targetProjection }
+                      with
+                      | .none => .unsupported
+                      | .some targetTy =>
+                        match intrinsicRigidTyByteSize targetDecls targetLayouts targetTy.kind with
+                        | .none => .unsupported
+                        | .some targetSz =>
+                          match Nat.ble sz targetSz with
+                          | true => .valid
+                          | false => .ub
+          | .none =>
+            match lookupGlobalAlloc s.memory.globals ptrVal.allocId with
+            | .some alloc =>
+              let alignOk : Bool :=
+                match Nat.ble align 1 with
+                | true => true
+                | false =>
+                  let allocAlignOk : Bool :=
+                    match Nat.ble 1 alloc.align.bytes with
+                    | false => true
+                    | true => Nat.ble align alloc.align.bytes
+                  Bool.and allocAlignOk (Nat.beq (Nat.mod ptrVal.offsetBytes align) 0)
+              match Bool.and alignOk (Nat.ble (Nat.add ptrVal.offsetBytes sz) (length alloc.bytes)) with
+              | true => .valid
+              | false => .ub
+            | .none =>
+              match Bool.and (Nat.beq ptrVal.allocId 0) (Nat.beq ptrVal.offsetBytes 0) with
+              | true => .ub
+              | false =>
+                match Nat.beq sz 0 with
+                | false => .ub
+                | true =>
+                  match Nat.ble align 1 with
+                  | true => .valid
+                  | false =>
+                    match Nat.beq ptrVal.offsetBytes 0 with
+                    | true => .unsupported
+                    | false =>
+                      match Nat.beq (Nat.mod ptrVal.offsetBytes align) 0 with
+                      | true => .valid
+                      | false => .ub
+      | _, _ => .unsupported
+  | _ => .ub
 
 /--
 Evaluate `discriminant_value::<T>(v: &T)`.
-- The argument must be one thin pointer of the target's pointer width
-  (undefined behavior otherwise); `T` is resolved by
+- The argument must be one thin pointer (or pointer-width integer address for a
+  non-null aligned ZST reference such as `NonNull::dangling()`) of the target's
+  pointer width (undefined behavior otherwise); `T` is resolved by
   `resolveIntrinsicPointeeTy?` (`intrinsicMissingPointeeStep` when absent).
-- Inhabitedness is checked *before* any memory access: an uninhabited `T`
+- Inhabitedness is checked *before* any memory read: an uninhabited `T`
   (`!`, a layout with `isUninhabited` or `variants = .empty`, or an
   uninhabited compound) is undefined behavior.
 - A monomorphic sized type without discriminants (scalars, pointers,
-  references, function items and pointers, tuples, arrays, closures) returns
-  `0u8` (`.scalar ⟨0, 1⟩`) without reading memory, so even a dangling or null
-  argument succeeds.
-- An ADT with a single-variant layout (`Variants::Single { index }`) reads no
-  memory:
+  references, function items and pointers, tuples, arrays, closures) validates
+  the `&T` reference (`checkDiscriminantRefPtr` — non-null, aligned,
+  dereferenceable for `size_of::<T>()` bytes without reading the pointee's
+  bytes), verifies destination type `u8`, and returns `0u8` (`.scalar ⟨0, 1⟩`).
+- An ADT with a single-variant layout (`Variants::Single { index }`) validates
+  the `&T` reference (`checkDiscriminantRefPtr`) without reading the pointee's
+  bytes:
   - a declared tag table (`layoutDeclaredTagTable`) is never consulted for a
     single-variant layout: there is no tag whose width and signedness would fix
     how a recorded bit pattern extends to the `isize` discriminant (a negative
     explicit discriminant masked to a narrower width would be misread);
   - if `pointeeTy` is `core::option::Option<_>` with `index = 0` (`Option<!>`)
-    and `destBytes` is known, returns `0` at `destBytes` (`0isize`);
-  - if `index = 0` and the destination is
-    `u8` (structs and unions; note `#[repr(u8)]` enums get `Variants::Multiple`
-    from `rustc`, while `#[repr(Rust)]` enums have `isize` discriminants),
-    returns `0u8`;
+    or `core::result::Result<_, _>` with `index ∈ {0, 1}` and `destBytes` is
+    known, returns `index` at `destBytes`;
+  - if `index = 0` and the destination is `u8` (structs and unions; note
+    `#[repr(u8)]` enums get `Variants::Multiple` from `rustc`, while
+    `#[repr(Rust)]` enums have `isize` discriminants), returns `0u8`;
   - otherwise fails closed (`.unsupported`).
 - An ADT with a multi-variant layout reads only its tag
-  (`evalMultiVariantDiscriminantValue`).
+  (`evalMultiVariantDiscriminantValue` for `.ptr`; `.scalar` faults with `.ub`
+  when null or `l.size > 0`).
 - Unsized, generic, alias, and unrecognized `T`, and ADTs without a layout,
   fail closed.
 
@@ -6119,9 +6342,15 @@ def evalDiscriminantValueCall
     (destination : Place)
     (targetBb : BasicBlockIdx) :
     MirStepNode :=
+  let ptrBytes := layoutPointerBytes bodyLayouts
   match argVals with
-  | .ptr ptrVal ptrSz :: .nil =>
-    match Nat.beq ptrSz (layoutPointerBytes bodyLayouts) with
+  | argVal :: .nil =>
+    let argWidthOk : Bool :=
+      match argVal with
+      | .ptr _ ptrSz => Nat.beq ptrSz ptrBytes
+      | .scalar sc => Nat.beq sc.sizeBytes ptrBytes
+      | _ => false
+    match argWidthOk with
     | false => MirStepNode.fail .ub
     | true =>
       match resolveIntrinsicPointeeTy? target bodyLocalDecls bodyLayouts argOps with
@@ -6139,30 +6368,55 @@ def evalDiscriminantValueCall
               | true, _ => MirStepNode.fail .ub
               | false, .empty => MirStepNode.fail .ub
               | false, .single index =>
-                match
-                  Bool.and (Nat.beq index 0) (stringEq defPath "core::option::Option"),
-                  intrinsicDiscriminantDestTy? bodyLocalDecls bodyLayouts destination
-                with
-                | true, .some destTy =>
-                  match intCastTargetBytes destTy with
-                  | .some destBytes =>
-                    writeIntrinsicReturn s locals' destination targetBb (.scalar ⟨0, destBytes⟩)
-                  | .none => MirStepNode.unsupported
-                | false, .some (.uint .u8) =>
-                  match Nat.beq index 0 with
-                  | true =>
-                    writeIntrinsicReturn s locals' destination targetBb (.scalar ⟨0, 1⟩)
-                  | false => MirStepNode.unsupported
-                | _, _ => MirStepNode.unsupported
+                match checkDiscriminantRefPtr s pointeeTy argVal bodyLocalDecls bodyLayouts locals' with
+                | .ub => MirStepNode.fail .ub
+                | .unsupported => MirStepNode.unsupported
+                | .valid =>
+                  let knownStdEnumDiscr : Bool :=
+                    Bool.or
+                      (Bool.and (Nat.beq index 0) (stringEq defPath "core::option::Option"))
+                      (Bool.and (Bool.or (Nat.beq index 0) (Nat.beq index 1))
+                        (stringEq defPath "core::result::Result"))
+                  match
+                    knownStdEnumDiscr,
+                    intrinsicDiscriminantDestTy? bodyLocalDecls bodyLayouts destination
+                  with
+                  | true, .some destTy =>
+                    match intCastTargetBytes destTy with
+                    | .some destBytes =>
+                      writeIntrinsicReturn s locals' destination targetBb (.scalar ⟨index, destBytes⟩)
+                    | .none => MirStepNode.unsupported
+                  | false, .some (.uint .u8) =>
+                    match Nat.beq index 0 with
+                    | true =>
+                      writeIntrinsicReturn s locals' destination targetBb (.scalar ⟨0, 1⟩)
+                    | false => MirStepNode.unsupported
+                  | _, _ => MirStepNode.unsupported
               | false, .multiple tag tagField variantShapes =>
-                evalMultiVariantDiscriminantValue
-                  s pointeeTy l tag tagField variantShapes
-                  bodyLocalDecls bodyLayouts ptrVal locals' destination targetBb
+                match argVal with
+                | .ptr ptrVal _ =>
+                  evalMultiVariantDiscriminantValue
+                    s pointeeTy l tag tagField variantShapes
+                    bodyLocalDecls bodyLayouts ptrVal locals' destination targetBb
+                | .scalar sc =>
+                  match Bool.or (Nat.beq sc.bits 0) (Nat.blt 0 l.size.bytes) with
+                  | true => MirStepNode.fail .ub
+                  | false => MirStepNode.unsupported
+                | _ => MirStepNode.fail .ub
           | _ =>
             match intrinsicLayoutInhabited? 16 bodyLocalDecls bodyLayouts pointeeTy with
-            | .some true => writeIntrinsicReturn s locals' destination targetBb (.scalar ⟨0, 1⟩)
             | .some false => MirStepNode.fail .ub
             | .none => MirStepNode.unsupported
+            | .some true =>
+              match checkDiscriminantRefPtr s pointeeTy argVal bodyLocalDecls bodyLayouts locals' with
+              | .ub => MirStepNode.fail .ub
+              | .unsupported => MirStepNode.unsupported
+              | .valid =>
+                match intrinsicDiscriminantDestTy? bodyLocalDecls bodyLayouts destination with
+                | .some (.uint .u8) =>
+                  writeIntrinsicReturn s locals' destination targetBb (.scalar ⟨0, 1⟩)
+                | .some _ => MirStepNode.fail .ub
+                | .none => MirStepNode.unsupported
   | _ => MirStepNode.fail .ub
 
 /--

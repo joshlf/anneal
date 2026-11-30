@@ -28,7 +28,7 @@ and (in lockstep) `Trusted.Rustc.V2026_08_01.MirSemantics.Terminators`:
   or an abort), `TadObs` (verdicts), `TadObsRep`, and the constructive
   `tadCodec : CodecLaws TadNormalObs TadObsRep` with tight `ValidRep` and
   malformed-wire rejection.
-* **§2–§3 Fixtures**: `106` shared `CapturedMir` fixtures, written once
+* **§2–§3 Fixtures**: `112` shared `CapturedMir` fixtures, written once
   and instantiated verbatim in both dialects (`TadV06`, `TadV08`).
 * **§4 Trusted runner**: `tadTrustedObserve` / `tadTrustedV08Observe` execute
   the *unmodified* `stepMirFn` of each dialect in `basic` mode (every `retag`
@@ -183,7 +183,7 @@ def TadRaw.verdict : TadRaw → TadObs
 def tadFuel : Nat := 24
 
 /-- Number of canonical cases. -/
-def tadCaseCount : Nat := 106
+def tadCaseCount : Nat := 112
 
 /-! ## §3. Shared fixtures -/
 
@@ -818,9 +818,12 @@ def case63 : CapturedMir :=
          (fLoc 0) (some 1) .continue_),
      fBb [] .return_]
 
-/-- Case 64 (`discriminantValue`): `discriminant_value::<!>` is UB (uninhabited, before any read). -/
+/-- Case 64 (`discriminantValue`): `discriminant_value::<!>` on a live aligned `&!` is UB (uninhabited). -/
 def case64 : CapturedMir :=
-  fDiscr "tad::c64" tyU8 tyU32 (.use (fConst tyU32 9 4)) .never
+  let alloc : CapturedAllocation :=
+    { allocId := 1005, bytes := [some 0], relocations := [], align := ⟨1⟩, mutability := .not }
+  fCallRetAllocs "tad::c64" tyU8 [alloc]
+    "core::intrinsics::discriminant_value" [.never] [fPtrConst .never 1005 0]
 
 /-- Case 65 (`discriminantValue`): `discriminant_value(&Some(7u32)) = 1isize` (`V2026_06_01` tag table). -/
 def case65 : CapturedMir :=
@@ -978,12 +981,12 @@ def case99 : CapturedMir :=
   fCallRetAllocs "tad::c99" tyIsize [alloc]
     "core::intrinsics::discriminant_value" [rTagAt4] [fPtrConst rTagAt4 1003 0]
 
-/-- Case 100 (`discriminantValue`): `discriminant_value::<u32>(null)` returns `0u8` without reading memory (F7). -/
+/-- Case 100 (`discriminantValue`): `discriminant_value::<u32>(null)` is UB (`deref_pointer` rejects null `&u32`). -/
 def case100 : CapturedMir :=
   fCallRet "tad::c100" tyU8 [] []
     "core::intrinsics::discriminant_value" [.uint .u32] [fPtrConst (.uint .u32) 0 0]
 
-/-- Case 101 (`discriminantValue`): `discriminant_value::<Option<!>>(null)` returns `0isize` without reading memory (F7). -/
+/-- Case 101 (`discriminantValue`): `discriminant_value::<Option<!>>(null)` is UB (`deref_pointer` rejects null `&Option<!>`). -/
 def case101 : CapturedMir :=
   fCallRet "tad::c101" tyIsize [] []
     "core::intrinsics::discriminant_value" [rOptionNever] [fPtrConst rOptionNever 0 0]
@@ -1019,6 +1022,68 @@ def case105 : CapturedMir :=
      .assign (fLoc (wl 0)) (.aggregate .tuple [fConst tyU8 0 1, fConst tyU8 0 1]),
      .assign (fLoc (wl 1)) (.rawPtr .not (fLoc (wl 0)))]
     "core::intrinsics::discriminant_value" [rOrdering] [.copy (fLoc (wl 1))]
+
+/-- Case 106 (`discriminantValue`): `discriminant_value::<Option<!>>(NonNull::dangling())`
+(`1usize` integer ZST reference, `align = 1`) returns `0isize` without reading memory. -/
+def case106 : CapturedMir :=
+  fCallRet "tad::c106" tyIsize [] []
+    "core::intrinsics::discriminant_value" [rOptionNever]
+    [.constant { ty := tyRefOf rOptionNever, val := .scalar (.int ⟨1, 8⟩) }]
+
+/-- Case 107 (`discriminantValue`): `discriminant_value::<u32>` on a live aligned global
+allocation of 4 uninitialized bytes returns `0u8` without reading the uninitialized bytes. -/
+def case107 : CapturedMir :=
+  let alloc : CapturedAllocation :=
+    { allocId := 1007, bytes := [none, none, none, none], relocations := [],
+      align := ⟨4⟩, mutability := .not }
+  fCallRetAllocs "tad::c107" tyU8 [alloc]
+    "core::intrinsics::discriminant_value" [.uint .u32] [fPtrConst (.uint .u32) 1007 0]
+
+/-- Case 108 (`discriminantValue`): misaligned ZST integer reference (`1usize` as `&Align64Zst`,
+`align = 64`) is UB. -/
+def case108 : CapturedMir :=
+  fCallRet "tad::c108" tyU8 [] []
+    "core::intrinsics::discriminant_value" [rAlign64Zst]
+    [.constant { ty := tyRefOf rAlign64Zst, val := .scalar (.int ⟨1, 8⟩) }]
+
+/-- Case 109 (`discriminantValue`): non-zero stack offset pointer (`arith_offset::<u8>(ptr, 4)`
+into a `(u32, (u8, u8))` local, cast to `*const Ordering`) fails closed rather than
+reinterpreting the nested `(u8, u8)` aggregate as `Ordering::Less`. -/
+def case109 : CapturedMir :=
+  let innerTy : Ty := { kind := .tuple [.uint .u8, .uint .u8], layoutIdx := 10 }
+  let outerTy : Ty := { kind := .tuple [.uint .u32, innerTy.kind], layoutIdx := 10 }
+  fBody "tad::c109" tyI8
+    [outerTy,
+     { kind := .rawPtr .not (.uint .u8), layoutIdx := 3 },
+     { kind := .rawPtr .not rOrdering, layoutIdx := 3 },
+     innerTy]
+    [fBb
+       [.storageLive (wl 0), .storageLive (wl 1), .storageLive (wl 2), .storageLive (wl 3),
+        .assign (fLoc (wl 3)) (.aggregate .tuple [fConst tyU8 0 1, fConst tyU8 0 1]),
+        .assign (fLoc (wl 0)) (.aggregate .tuple [fConst tyU32 0 4, .copy (fLoc (wl 3))]),
+        .assign (fLoc (wl 1)) (.rawPtr .not (fLoc (wl 0)))]
+       (.call (fFnOp "core::intrinsics::arith_offset" [.uint .u8])
+         [.copy (fLoc (wl 1)), fConst tyIsize 4 8] (fLoc (wl 2)) (some 1) .continue_),
+     fBb []
+       (.call (fFnOp "core::intrinsics::discriminant_value" [rOrdering])
+         [.copy (fLoc (wl 2))] (fLoc 0) (some 2) .continue_),
+     fBb [] .return_]
+
+/-- Case 110 (`floatToIntUnchecked`): `float_to_int_unchecked::<f32, u8>` with a mismatched
+`u32` destination place is UB (ABI return-type mismatch). -/
+def case110 : CapturedMir :=
+  fCallRet "tad::c110" tyU32 [] [] pFloatToInt [.float .f32, .uint .u8]
+    [fConst tyF32 0x3F800000 4]
+
+/-- Case 111 (`discriminantValue`): `discriminant_value::<u32>` through a stack `&u32`
+dangling after `StorageDead` is UB (`entry.allocDead` / disabled borrow). -/
+def case111 : CapturedMir :=
+  fCallRet "tad::c111" tyU8 [tyU32, tyRefOf (.uint .u32)]
+    [.storageLive (wl 0), .storageLive (wl 1),
+     .assign (fLoc (wl 0)) (.use (fConst tyU32 9 4)),
+     .assign (fLoc (wl 1)) (.ref .shared (fLoc (wl 0))),
+     .storageDead (wl 0)]
+    "core::intrinsics::discriminant_value" [.uint .u32] [.copy (fLoc (wl 1))]
 
 /-- Canonical fixture of each case (`none` outside `0 .. tadCaseCount - 1`). -/
 def fixture? : Nat → Option CapturedMir
@@ -1128,6 +1193,12 @@ def fixture? : Nat → Option CapturedMir
   | 103 => some case103
   | 104 => some case104
   | 105 => some case105
+  | 106 => some case106
+  | 107 => some case107
+  | 108 => some case108
+  | 109 => some case109
+  | 110 => some case110
+  | 111 => some case111
   | _ => none
 
 /-- Callee of the Tree Borrows case `63`: `fn(x: &mut Ordering, raw: *mut Ordering) -> i8` with
@@ -1784,9 +1855,12 @@ def case63 : CapturedMir :=
          (fLoc 0) (some 1) .continue_),
      fBb [] .return_]
 
-/-- Case 64 (`discriminantValue`): `discriminant_value::<!>` is UB (uninhabited, before any read). -/
+/-- Case 64 (`discriminantValue`): `discriminant_value::<!>` on a live aligned `&!` is UB (uninhabited). -/
 def case64 : CapturedMir :=
-  fDiscr "tad::c64" tyU8 tyU32 (.use (fConst tyU32 9 4)) .never
+  let alloc : CapturedAllocation :=
+    { allocId := 1005, bytes := [some 0], relocations := [], align := ⟨1⟩, mutability := .not }
+  fCallRetAllocs "tad::c64" tyU8 [alloc]
+    "core::intrinsics::discriminant_value" [.never] [fPtrConst .never 1005 0]
 
 /-- Case 65 (`discriminantValue`): `discriminant_value(&Some(7u32)) = 1isize` (`V2026_06_01` tag table). -/
 def case65 : CapturedMir :=
@@ -1944,12 +2018,12 @@ def case99 : CapturedMir :=
   fCallRetAllocs "tad::c99" tyIsize [alloc]
     "core::intrinsics::discriminant_value" [rTagAt4] [fPtrConst rTagAt4 1003 0]
 
-/-- Case 100 (`discriminantValue`): `discriminant_value::<u32>(null)` returns `0u8` without reading memory (F7). -/
+/-- Case 100 (`discriminantValue`): `discriminant_value::<u32>(null)` is UB (`deref_pointer` rejects null `&u32`). -/
 def case100 : CapturedMir :=
   fCallRet "tad::c100" tyU8 [] []
     "core::intrinsics::discriminant_value" [.uint .u32] [fPtrConst (.uint .u32) 0 0]
 
-/-- Case 101 (`discriminantValue`): `discriminant_value::<Option<!>>(null)` returns `0isize` without reading memory (F7). -/
+/-- Case 101 (`discriminantValue`): `discriminant_value::<Option<!>>(null)` is UB (`deref_pointer` rejects null `&Option<!>`). -/
 def case101 : CapturedMir :=
   fCallRet "tad::c101" tyIsize [] []
     "core::intrinsics::discriminant_value" [rOptionNever] [fPtrConst rOptionNever 0 0]
@@ -1985,6 +2059,68 @@ def case105 : CapturedMir :=
      .assign (fLoc (wl 0)) (.aggregate .tuple [fConst tyU8 0 1, fConst tyU8 0 1]),
      .assign (fLoc (wl 1)) (.rawPtr .not (fLoc (wl 0)))]
     "core::intrinsics::discriminant_value" [rOrdering] [.copy (fLoc (wl 1))]
+
+/-- Case 106 (`discriminantValue`): `discriminant_value::<Option<!>>(NonNull::dangling())`
+(`1usize` integer ZST reference, `align = 1`) returns `0isize` without reading memory. -/
+def case106 : CapturedMir :=
+  fCallRet "tad::c106" tyIsize [] []
+    "core::intrinsics::discriminant_value" [rOptionNever]
+    [.constant { ty := tyRefOf rOptionNever, val := .scalar (.int ⟨1, 8⟩) }]
+
+/-- Case 107 (`discriminantValue`): `discriminant_value::<u32>` on a live aligned global
+allocation of 4 uninitialized bytes returns `0u8` without reading the uninitialized bytes. -/
+def case107 : CapturedMir :=
+  let alloc : CapturedAllocation :=
+    { allocId := 1007, bytes := [none, none, none, none], relocations := [],
+      align := ⟨4⟩, mutability := .not }
+  fCallRetAllocs "tad::c107" tyU8 [alloc]
+    "core::intrinsics::discriminant_value" [.uint .u32] [fPtrConst (.uint .u32) 1007 0]
+
+/-- Case 108 (`discriminantValue`): misaligned ZST integer reference (`1usize` as `&Align64Zst`,
+`align = 64`) is UB. -/
+def case108 : CapturedMir :=
+  fCallRet "tad::c108" tyU8 [] []
+    "core::intrinsics::discriminant_value" [rAlign64Zst]
+    [.constant { ty := tyRefOf rAlign64Zst, val := .scalar (.int ⟨1, 8⟩) }]
+
+/-- Case 109 (`discriminantValue`): non-zero stack offset pointer (`arith_offset::<u8>(ptr, 4)`
+into a `(u32, (u8, u8))` local, cast to `*const Ordering`) fails closed rather than
+reinterpreting the nested `(u8, u8)` aggregate as `Ordering::Less`. -/
+def case109 : CapturedMir :=
+  let innerTy : Ty := { kind := .tuple [.uint .u8, .uint .u8], layoutIdx := 10 }
+  let outerTy : Ty := { kind := .tuple [.uint .u32, innerTy.kind], layoutIdx := 10 }
+  fBody "tad::c109" tyI8
+    [outerTy,
+     { kind := .rawPtr .not (.uint .u8), layoutIdx := 3 },
+     { kind := .rawPtr .not rOrdering, layoutIdx := 3 },
+     innerTy]
+    [fBb
+       [.storageLive (wl 0), .storageLive (wl 1), .storageLive (wl 2), .storageLive (wl 3),
+        .assign (fLoc (wl 3)) (.aggregate .tuple [fConst tyU8 0 1, fConst tyU8 0 1]),
+        .assign (fLoc (wl 0)) (.aggregate .tuple [fConst tyU32 0 4, .copy (fLoc (wl 3))]),
+        .assign (fLoc (wl 1)) (.rawPtr .not (fLoc (wl 0)))]
+       (.call (fFnOp "core::intrinsics::arith_offset" [.uint .u8])
+         [.copy (fLoc (wl 1)), fConst tyIsize 4 8] (fLoc (wl 2)) (some 1) .continue_),
+     fBb []
+       (.call (fFnOp "core::intrinsics::discriminant_value" [rOrdering])
+         [.copy (fLoc (wl 2))] (fLoc 0) (some 2) .continue_),
+     fBb [] .return_]
+
+/-- Case 110 (`floatToIntUnchecked`): `float_to_int_unchecked::<f32, u8>` with a mismatched
+`u32` destination place is UB (ABI return-type mismatch). -/
+def case110 : CapturedMir :=
+  fCallRet "tad::c110" tyU32 [] [] pFloatToInt [.float .f32, .uint .u8]
+    [fConst tyF32 0x3F800000 4]
+
+/-- Case 111 (`discriminantValue`): `discriminant_value::<u32>` through a stack `&u32`
+dangling after `StorageDead` is UB (`entry.allocDead` / disabled borrow). -/
+def case111 : CapturedMir :=
+  fCallRet "tad::c111" tyU8 [tyU32, tyRefOf (.uint .u32)]
+    [.storageLive (wl 0), .storageLive (wl 1),
+     .assign (fLoc (wl 0)) (.use (fConst tyU32 9 4)),
+     .assign (fLoc (wl 1)) (.ref .shared (fLoc (wl 0))),
+     .storageDead (wl 0)]
+    "core::intrinsics::discriminant_value" [.uint .u32] [.copy (fLoc (wl 1))]
 
 /-- Canonical fixture of each case (`none` outside `0 .. tadCaseCount - 1`). -/
 def fixture? : Nat → Option CapturedMir
@@ -2094,6 +2230,12 @@ def fixture? : Nat → Option CapturedMir
   | 103 => some case103
   | 104 => some case104
   | 105 => some case105
+  | 106 => some case106
+  | 107 => some case107
+  | 108 => some case108
+  | 109 => some case109
+  | 110 => some case110
+  | 111 => some case111
   | _ => none
 
 /-- Callee of the Tree Borrows case `63`: `fn(x: &mut Ordering, raw: *mut Ordering) -> i8` with
@@ -2371,12 +2513,18 @@ def tadExpectedV06Basic : List TadRaw :=
     .ret (.scalar 1 8),
     .ub,
     .ret (.scalar 1 8),
-    .ret (.scalar 0 1),
-    .ret (.scalar 0 8),
+    .ub,
+    .ub,
     .unsupported,
     .ub,
     .ub,
-    .unsupported ]
+    .unsupported,
+    .ret (.scalar 0 8),
+    .ret (.scalar 0 1),
+    .ub,
+    .unsupported,
+    .ub,
+    .ub ]
 
 /-- Frozen `V2026_06_01` raw table, `treeBorrows` mode (only case `63` differs). -/
 def tadExpectedV06Tb : List TadRaw :=
@@ -2480,12 +2628,18 @@ def tadExpectedV06Tb : List TadRaw :=
     .ret (.scalar 1 8),
     .ub,
     .ret (.scalar 1 8),
-    .ret (.scalar 0 1),
-    .ret (.scalar 0 8),
+    .ub,
+    .ub,
     .unsupported,
     .ub,
     .ub,
-    .unsupported ]
+    .unsupported,
+    .ret (.scalar 0 8),
+    .ret (.scalar 0 1),
+    .ub,
+    .unsupported,
+    .ub,
+    .ub ]
 
 /-- Frozen `V2026_08_01` raw table, `basic` mode. -/
 def tadExpectedV08Basic : List TadRaw :=
@@ -2589,12 +2743,18 @@ def tadExpectedV08Basic : List TadRaw :=
     .unsupported,
     .ub,
     .ret (.scalar 1 8),
-    .ret (.scalar 0 1),
-    .ret (.scalar 0 8),
+    .ub,
+    .ub,
     .unsupported,
     .ub,
     .ub,
-    .unsupported ]
+    .unsupported,
+    .ret (.scalar 0 8),
+    .ret (.scalar 0 1),
+    .ub,
+    .unsupported,
+    .ub,
+    .ub ]
 
 /-- Frozen `V2026_08_01` raw table, `treeBorrows` mode. -/
 def tadExpectedV08Tb : List TadRaw :=
@@ -2698,12 +2858,18 @@ def tadExpectedV08Tb : List TadRaw :=
     .unsupported,
     .ub,
     .ret (.scalar 1 8),
-    .ret (.scalar 0 1),
-    .ret (.scalar 0 8),
+    .ub,
+    .ub,
     .unsupported,
     .ub,
     .ub,
-    .unsupported ]
+    .unsupported,
+    .ret (.scalar 0 8),
+    .ret (.scalar 0 1),
+    .ub,
+    .unsupported,
+    .ub,
+    .ub ]
 
 
 /-- **Kernel-checked raw tables (`V2026_06_01`, both modes)**: every cell runs
@@ -3540,7 +3706,7 @@ theorem allTadIntrinsics_complete (i : TadIntrinsic) : i ∈ allTadIntrinsics :=
 
 /-- Intrinsic exercised by each case. -/
 def tadIntrinsicTable : List TadIntrinsic :=
-  [.sizeOf, .sizeOf, .sizeOf, .sizeOf, .sizeOf, .alignOf, .alignOf, .alignOf, .alignOf, .offsetOf, .offsetOf, .offsetOf, .offsetOf, .offsetOf, .offsetOf, .variantCount, .variantCount, .variantCount, .needsDrop, .needsDrop, .needsDrop, .needsDrop, .needsDrop, .needsDrop, .needsDrop, .assertInhabited, .assertInhabited, .assertInhabited, .assertInhabited, .assertInhabited, .assertInhabited, .assertInhabited, .assertZeroValid, .assertZeroValid, .assertZeroValid, .assertZeroValid, .assertZeroValid, .assertZeroValid, .assertZeroValid, .assertZeroValid, .assertZeroValid, .assertZeroValid, .assertZeroValid, .assertZeroValid, .assertZeroValid, .assertZeroValid, .assertMemUninitializedValid, .assertMemUninitializedValid, .assertMemUninitializedValid, .assertMemUninitializedValid, .assertMemUninitializedValid, .assertMemUninitializedValid, .assertMemUninitializedValid, .assertMemUninitializedValid, .assertMemUninitializedValid, .assertMemUninitializedValid, .assertMemUninitializedValid, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .abortImmediate, .abortImmediate, .abortImmediate, .abortImmediate, .abortImmediate, .floatToIntUnchecked, .floatToIntUnchecked, .floatToIntUnchecked, .floatToIntUnchecked, .floatToIntUnchecked, .floatToIntUnchecked, .floatToIntUnchecked, .floatToIntUnchecked, .floatToIntUnchecked, .floatToIntUnchecked, .floatToIntUnchecked, .floatToIntUnchecked, .floatToIntUnchecked, .floatToIntUnchecked, .floatToIntUnchecked, .offsetOf, .assertZeroValid, .assertZeroValid, .assertMemUninitializedValid, .assertMemUninitializedValid, .assertMemUninitializedValid, .assertMemUninitializedValid, .assertInhabited, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue]
+  [.sizeOf, .sizeOf, .sizeOf, .sizeOf, .sizeOf, .alignOf, .alignOf, .alignOf, .alignOf, .offsetOf, .offsetOf, .offsetOf, .offsetOf, .offsetOf, .offsetOf, .variantCount, .variantCount, .variantCount, .needsDrop, .needsDrop, .needsDrop, .needsDrop, .needsDrop, .needsDrop, .needsDrop, .assertInhabited, .assertInhabited, .assertInhabited, .assertInhabited, .assertInhabited, .assertInhabited, .assertInhabited, .assertZeroValid, .assertZeroValid, .assertZeroValid, .assertZeroValid, .assertZeroValid, .assertZeroValid, .assertZeroValid, .assertZeroValid, .assertZeroValid, .assertZeroValid, .assertZeroValid, .assertZeroValid, .assertZeroValid, .assertZeroValid, .assertMemUninitializedValid, .assertMemUninitializedValid, .assertMemUninitializedValid, .assertMemUninitializedValid, .assertMemUninitializedValid, .assertMemUninitializedValid, .assertMemUninitializedValid, .assertMemUninitializedValid, .assertMemUninitializedValid, .assertMemUninitializedValid, .assertMemUninitializedValid, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .abortImmediate, .abortImmediate, .abortImmediate, .abortImmediate, .abortImmediate, .floatToIntUnchecked, .floatToIntUnchecked, .floatToIntUnchecked, .floatToIntUnchecked, .floatToIntUnchecked, .floatToIntUnchecked, .floatToIntUnchecked, .floatToIntUnchecked, .floatToIntUnchecked, .floatToIntUnchecked, .floatToIntUnchecked, .floatToIntUnchecked, .floatToIntUnchecked, .floatToIntUnchecked, .floatToIntUnchecked, .offsetOf, .assertZeroValid, .assertZeroValid, .assertMemUninitializedValid, .assertMemUninitializedValid, .assertMemUninitializedValid, .assertMemUninitializedValid, .assertInhabited, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .floatToIntUnchecked, .discriminantValue]
 
 /-- Intrinsic exercised by case `idx`. -/
 def tadIntrinsicOf (idx : Nat) : Option TadIntrinsic :=
@@ -3591,7 +3757,8 @@ def tadClassTable : List TadCaseClass :=
    .trustedLm, .trustedLm, .trustedLm, .trustedLm, .trustedLm, .honestUnsupported, .trustedLm, .trustedLm,
    .trustedLm,
    .honestUnsupported, .trustedOnly, .assertSplit, .assertSplit, .assertSplit, .honestUnsupported, .trustedLm,
-   .threeWay, .threeWay, .threeWay, .trustedLm, .trustedLm, .honestUnsupported, .threeWay, .threeWay, .honestUnsupported]
+   .threeWay, .threeWay, .threeWay, .trustedLm, .trustedLm, .honestUnsupported, .threeWay, .threeWay, .honestUnsupported,
+   .trustedLm, .trustedLm, .trustedLm, .honestUnsupported, .trustedOnly, .trustedLm]
 
 /-- Classification of case `idx` (`.outOfRange` outside the catalog). -/
 def tadClassOf (idx : Nat) : TadCaseClass :=
@@ -4125,9 +4292,9 @@ theorem allTbModes_complete (b : Bool) : b ∈ allTbModes := by
   · exact List.Mem.tail _ (List.Mem.head _)
 
 /-- The canonical cases. -/
-abbrev TadCase : Type := Fin 106
+abbrev TadCase : Type := Fin 112
 
-def allTadCases : List TadCase := List.finRange 106
+def allTadCases : List TadCase := List.finRange 112
 
 theorem allTadCases_complete (i : TadCase) : i ∈ allTadCases :=
   List.mem_finRange i
@@ -4141,15 +4308,16 @@ inductive TadDomain : Type where
   | typeQuery
   /-- `25 .. 56`, `90 .. 96`: `assert_inhabited`, `assert_zero_valid`, `assert_mem_uninitialized_valid`. -/
   | assertion
-  /-- `57 .. 68`, `97 .. 105`: `discriminant_value` (including the Tree Borrows flip `63`). -/
+  /-- `57 .. 68`, `97 .. 109`, `111`: `discriminant_value` (including the Tree Borrows flip `63`). -/
   | discriminant
-  /-- `69 .. 88`: `abort_immediate`, `core::intrinsics::abort`, `float_to_int_unchecked`. -/
+  /-- `69 .. 88`, `110`: `abort_immediate`, `core::intrinsics::abort`, `float_to_int_unchecked`. -/
   | abortAndFloat
   deriving DecidableEq, Repr
 
 def tadDomainOf (idx : Nat) : TadDomain :=
   if idx < 25 || idx == 89 then .typeQuery
   else if idx < 57 || (90 ≤ idx && idx ≤ 96) then .assertion
+  else if idx == 110 then .abortAndFloat
   else if idx < 69 || 97 ≤ idx then .discriminant
   else .abortAndFloat
 
@@ -4544,7 +4712,7 @@ def tadFrozenBundle : TadBundle :=
 
 /-- Capstone: the frozen interface is internally consistent and non-vacuous. -/
 theorem tad_episode1_interface_capstone :
-    tadCaseCount = 106 ∧
+    tadCaseCount = 112 ∧
     (∀ tb idx, tadCaseCount ≤ idx →
       tadTrustedObserve tb idx = .unsupported ∧ tadTrustedV08Observe tb idx = .unsupported) ∧
     tadCodec.TightValidRep ∧
@@ -4621,6 +4789,7 @@ run_cmd do
       ``Trusted.Rustc.V2026_06_01.MirSemantics.readProjectedValueRaw,
       ``Trusted.Rustc.V2026_06_01.MirSemantics.finishDirectDiscriminantTag,
       ``Trusted.Rustc.V2026_06_01.MirSemantics.evalMultiVariantDiscriminantValue,
+      ``Trusted.Rustc.V2026_06_01.MirSemantics.checkDiscriminantRefPtr,
       ``Trusted.Rustc.V2026_06_01.MirSemantics.evalDiscriminantValueCall,
       ``Trusted.Rustc.V2026_08_01.MirSemantics.laxRejectsValidityFillLayout,
       ``Trusted.Rustc.V2026_08_01.MirSemantics.strictAcceptsValidityFillLayout,
@@ -4635,6 +4804,7 @@ run_cmd do
       ``Trusted.Rustc.V2026_08_01.MirSemantics.readProjectedValueRaw,
       ``Trusted.Rustc.V2026_08_01.MirSemantics.finishDirectDiscriminantTag,
       ``Trusted.Rustc.V2026_08_01.MirSemantics.evalMultiVariantDiscriminantValue,
+      ``Trusted.Rustc.V2026_08_01.MirSemantics.checkDiscriminantRefPtr,
       ``Trusted.Rustc.V2026_08_01.MirSemantics.evalDiscriminantValueCall,
       ``Trusted.Rustc.V2026_08_01.MirSemantics.evalNullaryOp,
       ``Trusted.Rustc.V2026_08_01.MirSemantics.resolveOffsetOfPath] do
