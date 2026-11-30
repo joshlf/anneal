@@ -1,0 +1,1425 @@
+-- Copyright 2026 The Fuchsia Authors
+--
+-- Licensed under a BSD-style license <LICENSE-BSD>, Apache License, Version 2.0
+-- <LICENSE-APACHE or https://www.apache.org/licenses/LICENSE-2.0>, or the MIT
+-- license <LICENSE-MIT or https://opensource.org/licenses/MIT>, at your option.
+-- This file may not be copied, modified, or distributed except according to
+-- those terms.
+
+prelude
+import Init.Core
+import Init.NotationExtra
+import Init.SimpLemmas
+import Init.Data.Nat.Basic
+import Init.Data.List.Basic
+import Trusted.Rustc.V2026_06_01.MirAst.Types
+
+/-!
+# Computable Depth-Bounded `RigidTy` / `Ty` Equality over `V2026_06_01`
+(`Anneal.MirTyEqV2026`)
+
+Converges `google/zerocopy#4851` (`Anneal.MirTyEq`) onto the unmodified
+`Trusted.Rustc.V2026_06_01.MirAst.Types` syntax (`UintTy`, `IntTy`, `FloatTy`,
+`Mutability`, `Safety`, `Layout.CallConv`, `RigidTy`, `Ty`, `List RigidTy`).
+
+`Trusted.Rustc.V2026_06_01` deliberately ships no `DecidableEq` / `BEq`
+instances for `RigidTy` (a nested inductive through `List RigidTy`), so
+downstream computable evaluators and symbolic executors
+(`Anneal.MirSymExec.SymTreeV2026`'s call-cut matching on monomorphized callee
+type arguments) need one shared, kernel-reducible, proven-exact comparator:
+
+1. **Primitive & metadata comparators** (`boolBeq`, `natBeq`, `stringBeq`,
+   `uintTyBeq`, `intTyBeq`, `floatTyBeq`, `mutabilityBeq`, `safetyBeq`,
+   `callConvBeq`), each proven sound, reflexive, and exact (`iff`).
+   `stringBeq` is `decide (a = b)` over the kernel-pure `String.decEq`, so no
+   `Quot.sound` / `Classical.choice` leaks through `String.toList`.
+2. **Constructor view (`RigidTyView`, `rigidTyView`)**: one explicit
+   21-arm match (no wildcard arms, hence no `_sparseCasesOn` auxiliaries)
+   exposing each `RigidTy` as a constructor tag, its non-recursive payload, an
+   optional recursive child, and a list of recursive children, proven injective
+   (`rigidTyView_inj`). Every comparator below is defined once, generically,
+   over views.
+3. **Depth-bounded equality (`rigidTyBeqAt`, `rigidTyEqExact`, `tyBeqAt`,
+   `tyEqExact`, and the `List RigidTy` lifts)**, by `@Nat.rec` on the depth
+   bound (zero `._unsafe_rec`):
+   - `rigidTyBeqAt fuel a b : Bool` fails closed to `false` when `fuel` is
+     exhausted; a `true` result is unconditionally sound
+     (`rigidTyBeqAt_true_sound`), and the result is exact whenever
+     `rigidTyDepth a ≤ fuel` (`rigidTyBeqAt_iff_of_depth`).
+   - `rigidTyEqExact fuel a b : Option Bool` returns `none` only when `fuel`
+     is exhausted below two structurally matching constructors, `some r` only
+     when `r = true ↔ a = b` holds unconditionally (`rigidTyEqExact_sound`),
+     and always `some _` when `rigidTyDepth a ≤ fuel`
+     (`rigidTyEqExact_complete`).
+4. **Reflection canaries** (`rfl`) over all 21 `RigidTy` constructors
+   (pairwise distinctness), every primitive enum constructor, `Ty`
+   `layoutIdx` mismatch, and depth exhaustion.
+
+Every declaration is computable and depends on at most `propext`.
+-/
+
+namespace Anneal.MirTyEqV2026
+
+open Trusted.Rustc.V2026_06_01.Layout
+open Trusted.Rustc.V2026_06_01.MirAst
+
+/-! ## 1. Boolean Plumbing -/
+
+theorem band_true_left {a b : Bool} (h : (a && b) = true) : a = true := by
+  cases a with
+  | false => exact h
+  | true => rfl
+
+theorem band_true_right {a b : Bool} (h : (a && b) = true) : b = true := by
+  cases a with
+  | false => cases h
+  | true => exact h
+
+theorem band_true_intro {a b : Bool} (ha : a = true) (hb : b = true) :
+    (a && b) = true := by
+  subst ha
+  subst hb
+  rfl
+
+theorem bool_eq_false_of_ne_true {a : Bool} (h : a = true → False) : a = false := by
+  cases a with
+  | false => rfl
+  | true => exact False.elim (h rfl)
+
+/-! ## 2. Primitive and Metadata Comparators -/
+
+/-- Computable equality on `Bool`. -/
+def boolBeq : Bool → Bool → Bool
+  | true, true => true
+  | true, false => false
+  | false, true => false
+  | false, false => true
+
+theorem boolBeq_sound {a b : Bool} (h : boolBeq a b = true) : a = b := by
+  cases a <;> cases b <;> first | rfl | cases h
+
+theorem boolBeq_refl (a : Bool) : boolBeq a a = true := by
+  cases a <;> rfl
+
+theorem boolBeq_iff {a b : Bool} : boolBeq a b = true ↔ a = b :=
+  ⟨boolBeq_sound, fun h => h ▸ boolBeq_refl a⟩
+
+/-- Computable equality on `Nat` (`Nat.beq`, kernel-accelerated on literals). -/
+def natBeq (a b : Nat) : Bool := Nat.beq a b
+
+theorem natBeq_sound {a b : Nat} (h : natBeq a b = true) : a = b :=
+  Nat.eq_of_beq_eq_true h
+
+theorem natBeq_refl : ∀ a : Nat, natBeq a a = true
+  | 0 => rfl
+  | n + 1 => natBeq_refl n
+
+theorem natBeq_iff {a b : Nat} : natBeq a b = true ↔ a = b :=
+  ⟨natBeq_sound, fun h => h ▸ natBeq_refl a⟩
+
+/-- Computable equality on `String` (`DefPath`, parameter names, rendered
+types, ABI names) through the kernel-pure `String.decEq` (byte-list
+comparison; never `String.toList`, whose lemmas depend on `Quot.sound` and
+`Classical.choice`). -/
+def stringBeq (a b : String) : Bool := decide (a = b)
+
+theorem stringBeq_sound {a b : String} (h : stringBeq a b = true) : a = b :=
+  of_decide_eq_true h
+
+theorem stringBeq_refl (a : String) : stringBeq a a = true :=
+  decide_eq_true rfl
+
+theorem stringBeq_iff {a b : String} : stringBeq a b = true ↔ a = b :=
+  ⟨stringBeq_sound, fun h => h ▸ stringBeq_refl a⟩
+
+/-- Constructor index of `UintTy`. -/
+def uintTyTag : UintTy → Nat
+  | .u8 => 0
+  | .u16 => 1
+  | .u32 => 2
+  | .u64 => 3
+  | .u128 => 4
+  | .usize => 5
+
+/-- Computable equality on `UintTy`. -/
+def uintTyBeq (a b : UintTy) : Bool := Nat.beq (uintTyTag a) (uintTyTag b)
+
+theorem uintTyBeq_sound {a b : UintTy} (h : uintTyBeq a b = true) : a = b := by
+  cases a <;> cases b <;> first | rfl | cases h
+
+theorem uintTyBeq_refl (a : UintTy) : uintTyBeq a a = true := by
+  cases a <;> rfl
+
+theorem uintTyBeq_iff {a b : UintTy} : uintTyBeq a b = true ↔ a = b :=
+  ⟨uintTyBeq_sound, fun h => h ▸ uintTyBeq_refl a⟩
+
+/-- Constructor index of `IntTy`. -/
+def intTyTag : IntTy → Nat
+  | .i8 => 0
+  | .i16 => 1
+  | .i32 => 2
+  | .i64 => 3
+  | .i128 => 4
+  | .isize => 5
+
+/-- Computable equality on `IntTy`. -/
+def intTyBeq (a b : IntTy) : Bool := Nat.beq (intTyTag a) (intTyTag b)
+
+theorem intTyBeq_sound {a b : IntTy} (h : intTyBeq a b = true) : a = b := by
+  cases a <;> cases b <;> first | rfl | cases h
+
+theorem intTyBeq_refl (a : IntTy) : intTyBeq a a = true := by
+  cases a <;> rfl
+
+theorem intTyBeq_iff {a b : IntTy} : intTyBeq a b = true ↔ a = b :=
+  ⟨intTyBeq_sound, fun h => h ▸ intTyBeq_refl a⟩
+
+/-- Constructor index of `FloatTy`. -/
+def floatTyTag : FloatTy → Nat
+  | .f16 => 0
+  | .f32 => 1
+  | .f64 => 2
+  | .f128 => 3
+
+/-- Computable equality on `FloatTy`. -/
+def floatTyBeq (a b : FloatTy) : Bool := Nat.beq (floatTyTag a) (floatTyTag b)
+
+theorem floatTyBeq_sound {a b : FloatTy} (h : floatTyBeq a b = true) : a = b := by
+  cases a <;> cases b <;> first | rfl | cases h
+
+theorem floatTyBeq_refl (a : FloatTy) : floatTyBeq a a = true := by
+  cases a <;> rfl
+
+theorem floatTyBeq_iff {a b : FloatTy} : floatTyBeq a b = true ↔ a = b :=
+  ⟨floatTyBeq_sound, fun h => h ▸ floatTyBeq_refl a⟩
+
+/-- Computable equality on `Mutability`. -/
+def mutabilityBeq : Mutability → Mutability → Bool
+  | .not, .not => true
+  | .not, .mut => false
+  | .mut, .not => false
+  | .mut, .mut => true
+
+theorem mutabilityBeq_sound {a b : Mutability} (h : mutabilityBeq a b = true) : a = b := by
+  cases a <;> cases b <;> first | rfl | cases h
+
+theorem mutabilityBeq_refl (a : Mutability) : mutabilityBeq a a = true := by
+  cases a <;> rfl
+
+theorem mutabilityBeq_iff {a b : Mutability} : mutabilityBeq a b = true ↔ a = b :=
+  ⟨mutabilityBeq_sound, fun h => h ▸ mutabilityBeq_refl a⟩
+
+/-- Computable equality on `Safety`. -/
+def safetyBeq : Safety → Safety → Bool
+  | .safe, .safe => true
+  | .safe, .unsafe_ => false
+  | .unsafe_, .safe => false
+  | .unsafe_, .unsafe_ => true
+
+theorem safetyBeq_sound {a b : Safety} (h : safetyBeq a b = true) : a = b := by
+  cases a <;> cases b <;> first | rfl | cases h
+
+theorem safetyBeq_refl (a : Safety) : safetyBeq a a = true := by
+  cases a <;> rfl
+
+theorem safetyBeq_iff {a b : Safety} : safetyBeq a b = true ↔ a = b :=
+  ⟨safetyBeq_sound, fun h => h ▸ safetyBeq_refl a⟩
+
+/-- Computable equality on `Layout.CallConv` (all 16 constructor pairs
+explicit; `.other` names compared with `stringBeq`). -/
+def callConvBeq : CallConv → CallConv → Bool
+  | .rust, .rust => true
+  | .rust, .c => false
+  | .rust, .rustIntrinsic => false
+  | .rust, .other _ => false
+  | .c, .rust => false
+  | .c, .c => true
+  | .c, .rustIntrinsic => false
+  | .c, .other _ => false
+  | .rustIntrinsic, .rust => false
+  | .rustIntrinsic, .c => false
+  | .rustIntrinsic, .rustIntrinsic => true
+  | .rustIntrinsic, .other _ => false
+  | .other _, .rust => false
+  | .other _, .c => false
+  | .other _, .rustIntrinsic => false
+  | .other n, .other m => stringBeq n m
+
+theorem callConvBeq_sound {a b : CallConv} (h : callConvBeq a b = true) : a = b := by
+  cases a <;> cases b <;> first
+    | rfl
+    | cases h
+    | exact congrArg CallConv.other (stringBeq_sound h)
+
+theorem callConvBeq_refl (a : CallConv) : callConvBeq a a = true := by
+  cases a with
+  | rust => rfl
+  | c => rfl
+  | rustIntrinsic => rfl
+  | other n => exact stringBeq_refl n
+
+theorem callConvBeq_iff {a b : CallConv} : callConvBeq a b = true ↔ a = b :=
+  ⟨callConvBeq_sound, fun h => h ▸ callConvBeq_refl a⟩
+
+/-! ## 3. Constructor View -/
+
+/-- Flat view of one `RigidTy` constructor: its index `tag`, every
+non-recursive payload field (unused fields hold fixed defaults), at most one
+recursive `child`, and a list of recursive children `kids`. -/
+structure RigidTyView : Type where
+  /-- Constructor index (`0`..`20`, in declaration order). -/
+  tag : Nat
+  /-- `param` index / `array` length. -/
+  num : Nat
+  /-- `param` name / `DefPath` / rendered type. -/
+  str : String
+  /-- `int` width. -/
+  intW : IntTy
+  /-- `uint` width. -/
+  uintW : UintTy
+  /-- `float` width. -/
+  floatW : FloatTy
+  /-- `ref` / `rawPtr` mutability. -/
+  mutbl : Mutability
+  /-- `fnPtr` safety. -/
+  safety : Safety
+  /-- `fnPtr` ABI. -/
+  abi : CallConv
+  /-- `array` / `slice` element, `ref` / `rawPtr` pointee, `fnPtr` output. -/
+  child : Option RigidTy
+  /-- `alias` / `adt` / `fnDef` arguments, `tuple` fields, `fnPtr` inputs,
+  `closure` upvars. -/
+  kids : List RigidTy
+
+/-- View with every payload at its default. -/
+def rigidTyViewLeaf (tag : Nat) : RigidTyView :=
+  { tag := tag, num := 0, str := "", intW := .i8, uintW := .u8, floatW := .f16
+    mutbl := .not, safety := .safe, abi := .rust, child := none, kids := [] }
+
+/-- The constructor view of a `RigidTy` (one explicit arm per constructor). -/
+def rigidTyView : RigidTy → RigidTyView
+  | .param idx name => { rigidTyViewLeaf 0 with num := idx, str := name }
+  | .alias defPath args => { rigidTyViewLeaf 1 with str := defPath, kids := args }
+  | .bool => rigidTyViewLeaf 2
+  | .char => rigidTyViewLeaf 3
+  | .int w => { rigidTyViewLeaf 4 with intW := w }
+  | .uint w => { rigidTyViewLeaf 5 with uintW := w }
+  | .float w => { rigidTyViewLeaf 6 with floatW := w }
+  | .never => rigidTyViewLeaf 7
+  | .str => rigidTyViewLeaf 8
+  | .tuple fields => { rigidTyViewLeaf 9 with kids := fields }
+  | .array elem len => { rigidTyViewLeaf 10 with num := len, child := some elem }
+  | .slice elem => { rigidTyViewLeaf 11 with child := some elem }
+  | .ref m pointee => { rigidTyViewLeaf 12 with mutbl := m, child := some pointee }
+  | .rawPtr m pointee => { rigidTyViewLeaf 13 with mutbl := m, child := some pointee }
+  | .adt defPath args => { rigidTyViewLeaf 14 with str := defPath, kids := args }
+  | .fnDef defPath args => { rigidTyViewLeaf 15 with str := defPath, kids := args }
+  | .fnPtr inputs output safety abi =>
+    { rigidTyViewLeaf 16 with
+      safety := safety, abi := abi, child := some output, kids := inputs }
+  | .closure defPath upvars => { rigidTyViewLeaf 17 with str := defPath, kids := upvars }
+  | .dynamic traitPath => { rigidTyViewLeaf 18 with str := traitPath }
+  | .foreign defPath => { rigidTyViewLeaf 19 with str := defPath }
+  | .other rendered => { rigidTyViewLeaf 20 with str := rendered }
+
+/-- Constructor index of a `RigidTy` (`0`..`20`). -/
+def rigidTyTag (a : RigidTy) : Nat := (rigidTyView a).tag
+
+/-- The view determines the type: `rigidTyView` is injective across all
+`21 × 21` constructor pairs. -/
+theorem rigidTyView_inj {a b : RigidTy} (h : rigidTyView a = rigidTyView b) : a = b := by
+  cases a <;> cases b <;> first
+    | rfl
+    | (injection h with hTag; exact absurd hTag (by decide))
+    | (injection h with _ h1 h2 h3 h4 h5 h6 h7 h8 h9 h10
+       first
+         | (subst h1; subst h2; rfl)
+         | (subst h2; subst h10; rfl)
+         | (subst h3; rfl)
+         | (subst h4; rfl)
+         | (subst h5; rfl)
+         | (subst h10; rfl)
+         | (subst h1; injection h9 with h9; subst h9; rfl)
+         | (injection h9 with h9; subst h9; rfl)
+         | (subst h6; injection h9 with h9; subst h9; rfl)
+         | (subst h7; subst h8; subst h10; injection h9 with h9; subst h9; rfl)
+         | (subst h2; rfl))
+
+/-- Equality of every non-recursive view field (tag and payload). -/
+def rigidTyViewScalarsBeq (va vb : RigidTyView) : Bool :=
+  Nat.beq va.tag vb.tag && (Nat.beq va.num vb.num && (stringBeq va.str vb.str &&
+    (intTyBeq va.intW vb.intW && (uintTyBeq va.uintW vb.uintW &&
+      (floatTyBeq va.floatW vb.floatW && (mutabilityBeq va.mutbl vb.mutbl &&
+        (safetyBeq va.safety vb.safety && callConvBeq va.abi vb.abi)))))))
+
+theorem rigidTyViewScalarsBeq_refl (va : RigidTyView) : rigidTyViewScalarsBeq va va = true :=
+  band_true_intro (natBeq_refl va.tag) (band_true_intro (natBeq_refl va.num)
+    (band_true_intro (stringBeq_refl va.str) (band_true_intro (intTyBeq_refl va.intW)
+      (band_true_intro (uintTyBeq_refl va.uintW) (band_true_intro (floatTyBeq_refl va.floatW)
+        (band_true_intro (mutabilityBeq_refl va.mutbl)
+          (band_true_intro (safetyBeq_refl va.safety) (callConvBeq_refl va.abi))))))))
+
+/-- Views with equal scalars, child, and children are equal. -/
+theorem rigidTyView_eq_of_scalars {va vb : RigidTyView}
+    (hS : rigidTyViewScalarsBeq va vb = true) (hC : va.child = vb.child)
+    (hK : va.kids = vb.kids) : va = vb := by
+  cases va with
+  | mk t1 n1 s1 i1 u1 f1 m1 sf1 ab1 c1 k1 =>
+    cases vb with
+    | mk t2 n2 s2 i2 u2 f2 m2 sf2 ab2 c2 k2 =>
+      have h1 := natBeq_sound (band_true_left hS)
+      have r1 := band_true_right hS
+      have h2 := natBeq_sound (band_true_left r1)
+      have r2 := band_true_right r1
+      have h3 := stringBeq_sound (band_true_left r2)
+      have r3 := band_true_right r2
+      have h4 := intTyBeq_sound (band_true_left r3)
+      have r4 := band_true_right r3
+      have h5 := uintTyBeq_sound (band_true_left r4)
+      have r5 := band_true_right r4
+      have h6 := floatTyBeq_sound (band_true_left r5)
+      have r6 := band_true_right r5
+      have h7 := mutabilityBeq_sound (band_true_left r6)
+      have r7 := band_true_right r6
+      have h8 := safetyBeq_sound (band_true_left r7)
+      have h9 := callConvBeq_sound (band_true_right r7)
+      dsimp only at h1 h2 h3 h4 h5 h6 h7 h8 h9 hC hK
+      subst h1; subst h2; subst h3; subst h4; subst h5; subst h6; subst h7; subst h8
+      subst h9; subst hC; subst hK
+      rfl
+
+/-! ## 4. Nesting Depth -/
+
+/-- Larger of two `Nat`s (`Nat.ble`-based; no `Nat.max` lemma dependencies). -/
+def natMax (a b : Nat) : Nat :=
+  match Nat.ble a b with
+  | true => b
+  | false => a
+
+theorem natMax_le_left {a b c : Nat} (h : natMax a b ≤ c) : a ≤ c := by
+  unfold natMax at h
+  cases hLe : Nat.ble a b with
+  | true =>
+    rw [hLe] at h
+    exact Nat.le_trans (Nat.le_of_ble_eq_true hLe) h
+  | false =>
+    rw [hLe] at h
+    exact h
+
+theorem natMax_le_right {a b c : Nat} (h : natMax a b ≤ c) : b ≤ c := by
+  unfold natMax at h
+  cases hLe : Nat.ble a b with
+  | true =>
+    rw [hLe] at h
+    exact h
+  | false =>
+    rw [hLe] at h
+    have hLt : b < a := Nat.lt_of_not_le (fun hab => by
+      have hT : Nat.ble a b = true := Nat.ble_eq_true_of_le hab
+      rw [hT] at hLe
+      cases hLe)
+    exact Nat.le_trans (Nat.le_of_lt hLt) h
+
+theorem le_natMax_left (a b : Nat) : a ≤ natMax a b := by
+  unfold natMax
+  cases hLe : Nat.ble a b with
+  | true => exact Nat.le_of_ble_eq_true hLe
+  | false => exact Nat.le_refl a
+
+theorem le_natMax_right (a b : Nat) : b ≤ natMax a b := by
+  unfold natMax
+  cases hLe : Nat.ble a b with
+  | true => exact Nat.le_refl b
+  | false =>
+    exact Nat.le_of_lt (Nat.lt_of_not_le (fun hab => by
+      have hT : Nat.ble a b = true := Nat.ble_eq_true_of_le hab
+      rw [hT] at hLe
+      cases hLe))
+
+/-! `Trusted.Rustc.V2026_06_01.MirAst.RigidTy` is a nested inductive (through
+`List RigidTy`). Equation-compiler recursion over it would emit `._unsafe_rec`
+auxiliaries, and the code generator does not support `RigidTy.rec`, so the
+depth metric is *defined* by the kernel-reducible nested recursors
+(`RigidTy.rec` / `RigidTy.rec_1`, every constructor an explicit minor premise)
+and *executed* through the fuel-searching `rigidTyDepthImpl` /
+`rigidTyListDepthImpl` (`@Nat.rec` and `List.foldr` only), which are proved to
+compute exactly the recursor definitions for every type of nesting depth below
+`rigidTyDepthSearchBound` (`rigidTyDepthImpl_eq`, `rigidTyListDepthImpl_eq`).
+`implemented_by` only swaps compiled code (`#eval`); proofs, `rfl`, `decide`,
+and the kernel only ever see the recursor definitions, and no theorem of this
+module depends on the executable implementations. The comparators themselves
+(`rigidTyBeqAt`, `rigidTyEqExact`, ...) never call the depth metric. -/
+
+/-- Depth-search bound of the executable depth implementations (compiled
+`Nat.rec` is strict in its inductive hypothesis, so the bound is also the
+native recursion depth of one executable depth query). -/
+def rigidTyDepthSearchBound : Nat := 4096
+
+/-- Least `d` in `[start, start + bound)` with `p d = true` (else
+`start + bound`), by `@Nat.rec` on `bound`. -/
+def rigidTyDepthSearch (p : Nat → Bool) (bound : Nat) : Nat → Nat :=
+  @Nat.rec (fun _ => Nat → Nat)
+    (fun d => d)
+    (fun _ ih d =>
+      match p d with
+      | true => d
+      | false => ih (d + 1))
+    bound
+
+/-- `p` holds for an optional recursive child (`true` when absent). -/
+def rigidTyOptAll (p : RigidTy → Bool) : Option RigidTy → Bool
+  | none => true
+  | some c => p c
+
+/-- `p` holds for every element (`List.foldr`, zero `._unsafe_rec`). -/
+def rigidTyListAll (p : RigidTy → Bool) (xs : List RigidTy) : Bool :=
+  List.foldr (fun x acc => p x && acc) true xs
+
+/-- Computable depth-bound test by `@Nat.rec`: `rigidTyFitsAt d a = true`
+exactly when `rigidTyDepth a ≤ d` (`rigidTyFitsAt_iff`). -/
+def rigidTyFitsAt (fuel : Nat) : RigidTy → Bool :=
+  @Nat.rec (fun _ => RigidTy → Bool)
+    (fun _ => false)
+    (fun _ ih a =>
+      rigidTyOptAll ih (rigidTyView a).child && rigidTyListAll ih (rigidTyView a).kids)
+    fuel
+
+/-- Executable implementation of `rigidTyDepth`: the least `d` with
+`rigidTyFitsAt d a = true` (exact below `rigidTyDepthSearchBound`,
+`rigidTyDepthImpl_eq`). -/
+def rigidTyDepthImpl (a : RigidTy) : Nat :=
+  rigidTyDepthSearch (fun d => rigidTyFitsAt d a) rigidTyDepthSearchBound 0
+
+/-- Executable implementation of `rigidTyListDepth`: the least `d` with
+`rigidTyFitsAt d` on every element (exact below `rigidTyDepthSearchBound`,
+`rigidTyListDepthImpl_eq`). -/
+def rigidTyListDepthImpl (xs : List RigidTy) : Nat :=
+  rigidTyDepthSearch (fun d => rigidTyListAll (rigidTyFitsAt d) xs) rigidTyDepthSearchBound 0
+
+/-- Logical nesting depth of a `RigidTy` (leaf constructors have depth `1`; a
+compound constructor has depth `1 +` the maximum depth of its recursive
+children). `rigidTyBeqAt fuel a b` and `rigidTyEqExact fuel a b` are exact
+whenever `rigidTyDepth a ≤ fuel`. Defined by the nested recursor with one
+explicit minor premise per constructor (in declaration order: `param`,
+`alias`, `bool`, `char`, `int`, `uint`, `float`, `never`, `str`, `tuple`,
+`array`, `slice`, `ref`, `rawPtr`, `adt`, `fnDef`, `fnPtr`, `closure`,
+`dynamic`, `foreign`, `other`, then `List.nil` / `List.cons`). -/
+@[implemented_by rigidTyDepthImpl]
+def rigidTyDepth : RigidTy → Nat :=
+  @RigidTy.rec (fun _ => Nat) (fun _ => Nat)
+    (fun _ _ => 1)
+    (fun _ _ ihArgs => ihArgs + 1)
+    1
+    1
+    (fun _ => 1)
+    (fun _ => 1)
+    (fun _ => 1)
+    1
+    1
+    (fun _ ihFields => ihFields + 1)
+    (fun _ _ ihElem => ihElem + 1)
+    (fun _ ihElem => ihElem + 1)
+    (fun _ _ ihPointee => ihPointee + 1)
+    (fun _ _ ihPointee => ihPointee + 1)
+    (fun _ _ ihArgs => ihArgs + 1)
+    (fun _ _ ihArgs => ihArgs + 1)
+    (fun _ _ _ _ ihInputs ihOutput => natMax ihOutput ihInputs + 1)
+    (fun _ _ ihUpvars => ihUpvars + 1)
+    (fun _ => 1)
+    (fun _ => 1)
+    (fun _ => 1)
+    0
+    (fun _ _ ihHead ihTail => natMax ihHead ihTail)
+
+/-- Maximum nesting depth across a list of `RigidTy`s (`0` for `[]`), by the
+list component of the same nested recursor as `rigidTyDepth`. -/
+@[implemented_by rigidTyListDepthImpl]
+def rigidTyListDepth : List RigidTy → Nat :=
+  @RigidTy.rec_1 (fun _ => Nat) (fun _ => Nat)
+    (fun _ _ => 1)
+    (fun _ _ ihArgs => ihArgs + 1)
+    1
+    1
+    (fun _ => 1)
+    (fun _ => 1)
+    (fun _ => 1)
+    1
+    1
+    (fun _ ihFields => ihFields + 1)
+    (fun _ _ ihElem => ihElem + 1)
+    (fun _ ihElem => ihElem + 1)
+    (fun _ _ ihPointee => ihPointee + 1)
+    (fun _ _ ihPointee => ihPointee + 1)
+    (fun _ _ ihArgs => ihArgs + 1)
+    (fun _ _ ihArgs => ihArgs + 1)
+    (fun _ _ _ _ ihInputs ihOutput => natMax ihOutput ihInputs + 1)
+    (fun _ _ ihUpvars => ihUpvars + 1)
+    (fun _ => 1)
+    (fun _ => 1)
+    (fun _ => 1)
+    0
+    (fun _ _ ihHead ihTail => natMax ihHead ihTail)
+
+/-- Defining equations of `rigidTyDepth`, one per constructor. -/
+theorem rigidTyDepth_eqns :
+    (∀ i n, rigidTyDepth (.param i n) = 1) ∧
+    (∀ p as, rigidTyDepth (.alias p as) = rigidTyListDepth as + 1) ∧
+    rigidTyDepth .bool = 1 ∧
+    rigidTyDepth .char = 1 ∧
+    (∀ w, rigidTyDepth (.int w) = 1) ∧
+    (∀ w, rigidTyDepth (.uint w) = 1) ∧
+    (∀ w, rigidTyDepth (.float w) = 1) ∧
+    rigidTyDepth .never = 1 ∧
+    rigidTyDepth .str = 1 ∧
+    (∀ fs, rigidTyDepth (.tuple fs) = rigidTyListDepth fs + 1) ∧
+    (∀ e n, rigidTyDepth (.array e n) = rigidTyDepth e + 1) ∧
+    (∀ e, rigidTyDepth (.slice e) = rigidTyDepth e + 1) ∧
+    (∀ m t, rigidTyDepth (.ref m t) = rigidTyDepth t + 1) ∧
+    (∀ m t, rigidTyDepth (.rawPtr m t) = rigidTyDepth t + 1) ∧
+    (∀ p as, rigidTyDepth (.adt p as) = rigidTyListDepth as + 1) ∧
+    (∀ p as, rigidTyDepth (.fnDef p as) = rigidTyListDepth as + 1) ∧
+    (∀ ins out sf abi, rigidTyDepth (.fnPtr ins out sf abi) =
+      natMax (rigidTyDepth out) (rigidTyListDepth ins) + 1) ∧
+    (∀ p us, rigidTyDepth (.closure p us) = rigidTyListDepth us + 1) ∧
+    (∀ p, rigidTyDepth (.dynamic p) = 1) ∧
+    (∀ p, rigidTyDepth (.foreign p) = 1) ∧
+    (∀ r, rigidTyDepth (.other r) = 1) :=
+  ⟨fun _ _ => rfl, fun _ _ => rfl, rfl, rfl, fun _ => rfl, fun _ => rfl, fun _ => rfl, rfl, rfl,
+   fun _ => rfl, fun _ _ => rfl, fun _ => rfl, fun _ _ => rfl, fun _ _ => rfl, fun _ _ => rfl,
+   fun _ _ => rfl, fun _ _ _ _ => rfl, fun _ _ => rfl, fun _ => rfl, fun _ => rfl, fun _ => rfl⟩
+
+/-- Every `RigidTy` has depth at least `1` (all 21 constructors). -/
+theorem rigidTyDepth_pos (a : RigidTy) : 1 ≤ rigidTyDepth a := by
+  cases a <;> first
+    | exact Nat.le_refl 1
+    | exact Nat.succ_le_succ (Nat.zero_le _)
+
+theorem rigidTyListDepth_nil : rigidTyListDepth [] = 0 := rfl
+
+theorem rigidTyListDepth_cons (x : RigidTy) (xs : List RigidTy) :
+    rigidTyListDepth (x :: xs) = natMax (rigidTyDepth x) (rigidTyListDepth xs) := rfl
+
+/-- Depth of an optional recursive child (`0` when absent). -/
+def rigidTyOptDepth : Option RigidTy → Nat
+  | none => 0
+  | some c => rigidTyDepth c
+
+/-- The view's children are strictly shallower than the type. -/
+theorem rigidTyDepth_child_lt {a c : RigidTy} (h : (rigidTyView a).child = some c) :
+    rigidTyDepth c + 1 ≤ rigidTyDepth a := by
+  cases a <;> first
+    | (injection h with h; subst h; exact Nat.le_refl _)
+    | (injection h with h; subst h; exact Nat.succ_le_succ (le_natMax_left _ _))
+    | cases h
+
+theorem rigidTyDepth_kids_lt (a : RigidTy) :
+    rigidTyListDepth (rigidTyView a).kids + 1 ≤ rigidTyDepth a := by
+  cases a <;> first
+    | exact Nat.le_refl _
+    | exact Nat.succ_le_succ (le_natMax_right _ _)
+    | exact Nat.succ_le_succ (Nat.zero_le _)
+
+theorem rigidTyOptDepth_child_lt (a : RigidTy) :
+    rigidTyOptDepth (rigidTyView a).child + 1 ≤ rigidTyDepth a := by
+  cases hC : (rigidTyView a).child with
+  | none => exact rigidTyDepth_pos a
+  | some c => exact rigidTyDepth_child_lt hC
+
+theorem natMax_le {a b c : Nat} (ha : a ≤ c) (hb : b ≤ c) : natMax a b ≤ c := by
+  unfold natMax
+  cases Nat.ble a b with
+  | true => exact hb
+  | false => exact ha
+
+/-- The type is at most one level deeper than its view's children. -/
+theorem rigidTyDepth_le_view (a : RigidTy) :
+    rigidTyDepth a ≤
+      natMax (rigidTyOptDepth (rigidTyView a).child)
+        (rigidTyListDepth (rigidTyView a).kids) + 1 := by
+  cases a <;> first
+    | exact Nat.le_refl 1
+    | exact Nat.succ_le_succ (le_natMax_left _ _)
+    | exact Nat.succ_le_succ (le_natMax_right _ _)
+    | exact Nat.le_refl _
+
+/-! ### Executable depth: `rigidTyFitsAt` and the `implemented_by` agreement -/
+
+theorem rigidTyListAll_fits_iff {d : Nat}
+    (hElem : ∀ a, rigidTyFitsAt d a = true ↔ rigidTyDepth a ≤ d) :
+    ∀ xs : List RigidTy,
+      rigidTyListAll (rigidTyFitsAt d) xs = true ↔ rigidTyListDepth xs ≤ d
+  | [] => ⟨fun _ => Nat.zero_le d, fun _ => rfl⟩
+  | x :: xs => by
+    have ih := rigidTyListAll_fits_iff hElem xs
+    refine ⟨fun h => ?_, fun h => ?_⟩
+    · have h' : (rigidTyFitsAt d x && rigidTyListAll (rigidTyFitsAt d) xs) = true := h
+      exact natMax_le ((hElem x).mp (band_true_left h')) (ih.mp (band_true_right h'))
+    · show (rigidTyFitsAt d x && rigidTyListAll (rigidTyFitsAt d) xs) = true
+      exact band_true_intro ((hElem x).mpr (natMax_le_left h)) (ih.mpr (natMax_le_right h))
+
+theorem rigidTyOptAll_fits_iff {d : Nat}
+    (hElem : ∀ a, rigidTyFitsAt d a = true ↔ rigidTyDepth a ≤ d) :
+    ∀ c : Option RigidTy,
+      rigidTyOptAll (rigidTyFitsAt d) c = true ↔ rigidTyOptDepth c ≤ d
+  | none => ⟨fun _ => Nat.zero_le d, fun _ => rfl⟩
+  | some c => hElem c
+
+/-- `rigidTyFitsAt` decides the depth bound, for every type and every bound. -/
+theorem rigidTyFitsAt_iff :
+    ∀ (d : Nat) (a : RigidTy), rigidTyFitsAt d a = true ↔ rigidTyDepth a ≤ d
+  | 0, a => by
+    refine ⟨fun h => ?_, fun h => ?_⟩
+    · cases h
+    · exact False.elim (Nat.not_succ_le_zero 0 (Nat.le_trans (rigidTyDepth_pos a) h))
+  | d + 1, a => by
+    have hElem := rigidTyFitsAt_iff d
+    have hC := rigidTyOptAll_fits_iff hElem (rigidTyView a).child
+    have hK := rigidTyListAll_fits_iff hElem (rigidTyView a).kids
+    refine ⟨fun h => ?_, fun h => ?_⟩
+    · have h' : (rigidTyOptAll (rigidTyFitsAt d) (rigidTyView a).child &&
+          rigidTyListAll (rigidTyFitsAt d) (rigidTyView a).kids) = true := h
+      exact Nat.le_trans (rigidTyDepth_le_view a)
+        (Nat.succ_le_succ (natMax_le (hC.mp (band_true_left h')) (hK.mp (band_true_right h'))))
+    · show (rigidTyOptAll (rigidTyFitsAt d) (rigidTyView a).child &&
+          rigidTyListAll (rigidTyFitsAt d) (rigidTyView a).kids) = true
+      exact band_true_intro
+        (hC.mpr (Nat.le_of_succ_le_succ (Nat.le_trans (rigidTyOptDepth_child_lt a) h)))
+        (hK.mpr (Nat.le_of_succ_le_succ (Nat.le_trans (rigidTyDepth_kids_lt a) h)))
+
+/-- `rigidTyDepthSearch` returns the least accepted candidate in range. -/
+theorem rigidTyDepthSearch_eq {p : Nat → Bool} :
+    ∀ (bound d m : Nat), d ≤ m → m < d + bound →
+      (∀ k, d ≤ k → k < m → p k = false) → p m = true →
+      rigidTyDepthSearch p bound d = m
+  | 0, d, _, hdm, hlt, _, _ =>
+    False.elim (Nat.lt_irrefl d (Nat.lt_of_le_of_lt hdm hlt))
+  | bound + 1, d, m, hdm, hlt, hlow, hm => by
+    show (match p d with
+      | true => d
+      | false => rigidTyDepthSearch p bound (d + 1)) = m
+    cases hpd : p d with
+    | true =>
+      cases Nat.lt_or_eq_of_le hdm with
+      | inl hlt' =>
+        rw [hlow d (Nat.le_refl d) hlt'] at hpd
+        cases hpd
+      | inr heq => exact heq
+    | false =>
+      have hne : d < m := Nat.lt_of_le_of_ne hdm (fun heq => by
+        subst heq
+        rw [hm] at hpd
+        cases hpd)
+      have hlt' : m < d + 1 + bound := by
+        rw [Nat.add_right_comm]
+        exact hlt
+      exact rigidTyDepthSearch_eq bound (d + 1) m hne hlt'
+        (fun k hk hkm => hlow k (Nat.le_of_succ_le hk) hkm) hm
+
+/-- The executable `rigidTyDepthImpl` (the `implemented_by` target of
+`rigidTyDepth`) computes exactly `rigidTyDepth` below the search bound. -/
+theorem rigidTyDepthImpl_eq {a : RigidTy} (h : rigidTyDepth a < rigidTyDepthSearchBound) :
+    rigidTyDepthImpl a = rigidTyDepth a :=
+  rigidTyDepthSearch_eq (p := fun d => rigidTyFitsAt d a) rigidTyDepthSearchBound 0
+    (rigidTyDepth a) (Nat.zero_le _)
+    (by rw [Nat.zero_add]; exact h)
+    (fun k _ hk => bool_eq_false_of_ne_true (fun hT =>
+      Nat.lt_irrefl _ (Nat.lt_of_le_of_lt ((rigidTyFitsAt_iff k a).mp hT) hk)))
+    ((rigidTyFitsAt_iff _ a).mpr (Nat.le_refl _))
+
+/-- The executable `rigidTyListDepthImpl` (the `implemented_by` target of
+`rigidTyListDepth`) computes exactly `rigidTyListDepth` below the search
+bound. -/
+theorem rigidTyListDepthImpl_eq {xs : List RigidTy}
+    (h : rigidTyListDepth xs < rigidTyDepthSearchBound) :
+    rigidTyListDepthImpl xs = rigidTyListDepth xs :=
+  rigidTyDepthSearch_eq (p := fun d => rigidTyListAll (rigidTyFitsAt d) xs)
+    rigidTyDepthSearchBound 0 (rigidTyListDepth xs) (Nat.zero_le _)
+    (by rw [Nat.zero_add]; exact h)
+    (fun k _ hk => bool_eq_false_of_ne_true (fun hT =>
+      Nat.lt_irrefl _ (Nat.lt_of_le_of_lt
+        ((rigidTyListAll_fits_iff (rigidTyFitsAt_iff k) xs).mp hT) hk)))
+    ((rigidTyListAll_fits_iff (rigidTyFitsAt_iff _) xs).mpr (Nat.le_refl _))
+
+/-! ## 5. List and Optional-Child Comparators -/
+
+/-- Elementwise boolean list equality using `elemEq` (`List.foldr`, zero
+`._unsafe_rec`; both list shapes matched with explicit arms). -/
+def rigidTyListBeqWith (elemEq : RigidTy → RigidTy → Bool)
+    (xs ys : List RigidTy) : Bool :=
+  List.foldr
+    (fun (x : RigidTy) (ih : List RigidTy → Bool) (zs : List RigidTy) =>
+      match zs with
+      | [] => false
+      | z :: tl => elemEq x z && ih tl)
+    (fun zs =>
+      match zs with
+      | [] => true
+      | _ :: _ => false)
+    xs ys
+
+/-- Elementwise exact `Option Bool` list equality using `elemEq`
+(`List.foldr`): `none` only if `elemEq` returns `none` on a pair whose
+preceding elements all matched. -/
+def rigidTyListEqExactWith (elemEq : RigidTy → RigidTy → Option Bool)
+    (xs ys : List RigidTy) : Option Bool :=
+  List.foldr
+    (fun (x : RigidTy) (ih : List RigidTy → Option Bool) (zs : List RigidTy) =>
+      match zs with
+      | [] => some false
+      | z :: tl =>
+        match elemEq x z with
+        | none => none
+        | some false => some false
+        | some true => ih tl)
+    (fun zs =>
+      match zs with
+      | [] => some true
+      | _ :: _ => some false)
+    xs ys
+
+/-- Boolean equality of optional recursive children using `elemEq`. -/
+def rigidTyOptBeqWith (elemEq : RigidTy → RigidTy → Bool) :
+    Option RigidTy → Option RigidTy → Bool
+  | none, none => true
+  | none, some _ => false
+  | some _, none => false
+  | some x, some y => elemEq x y
+
+/-- Exact equality of optional recursive children using `elemEq`. -/
+def rigidTyOptEqExactWith (elemEq : RigidTy → RigidTy → Option Bool) :
+    Option RigidTy → Option RigidTy → Option Bool
+  | none, none => some true
+  | none, some _ => some false
+  | some _, none => some false
+  | some x, some y => elemEq x y
+
+theorem rigidTyListBeqWith_true_sound {elemEq : RigidTy → RigidTy → Bool}
+    (hElem : ∀ a b, elemEq a b = true → a = b) :
+    ∀ (xs ys : List RigidTy), rigidTyListBeqWith elemEq xs ys = true → xs = ys
+  | [], [], _ => rfl
+  | [], _ :: _, h => by cases h
+  | _ :: _, [], h => by cases h
+  | x :: xs, y :: ys, h => by
+    have h' : (elemEq x y && rigidTyListBeqWith elemEq xs ys) = true := h
+    have hx : x = y := hElem x y (band_true_left h')
+    have hxs : xs = ys :=
+      rigidTyListBeqWith_true_sound hElem xs ys (band_true_right h')
+    subst hx
+    subst hxs
+    rfl
+
+theorem rigidTyListBeqWith_refl {elemEq : RigidTy → RigidTy → Bool} {fuel : Nat}
+    (hElem : ∀ a, rigidTyDepth a ≤ fuel → elemEq a a = true) :
+    ∀ (xs : List RigidTy), rigidTyListDepth xs ≤ fuel →
+      rigidTyListBeqWith elemEq xs xs = true
+  | [], _ => rfl
+  | x :: xs, hDepth => by
+    show (elemEq x x && rigidTyListBeqWith elemEq xs xs) = true
+    exact band_true_intro (hElem x (natMax_le_left hDepth))
+      (rigidTyListBeqWith_refl hElem xs (natMax_le_right hDepth))
+
+theorem rigidTyOptBeqWith_true_sound {elemEq : RigidTy → RigidTy → Bool}
+    (hElem : ∀ a b, elemEq a b = true → a = b) :
+    ∀ (x y : Option RigidTy), rigidTyOptBeqWith elemEq x y = true → x = y
+  | none, none, _ => rfl
+  | none, some _, h => by cases h
+  | some _, none, h => by cases h
+  | some x, some y, h => congrArg some (hElem x y h)
+
+theorem rigidTyOptBeqWith_refl {elemEq : RigidTy → RigidTy → Bool} {fuel : Nat}
+    (hElem : ∀ a, rigidTyDepth a ≤ fuel → elemEq a a = true) :
+    ∀ (x : Option RigidTy), rigidTyOptDepth x ≤ fuel → rigidTyOptBeqWith elemEq x x = true
+  | none, _ => rfl
+  | some x, hDepth => hElem x hDepth
+
+/-- Exactness of `rigidTyListEqExactWith` from exactness of `elemEq`. -/
+theorem rigidTyListEqExactWith_sound {elemEq : RigidTy → RigidTy → Option Bool}
+    (hElem : ∀ a b r, elemEq a b = some r → (r = true ↔ a = b)) :
+    ∀ (xs ys : List RigidTy) (r : Bool),
+      rigidTyListEqExactWith elemEq xs ys = some r → (r = true ↔ xs = ys)
+  | [], [], r, h => by
+    cases h
+    exact ⟨fun _ => rfl, fun _ => rfl⟩
+  | [], _ :: _, r, h => by
+    cases h
+    exact ⟨(fun hf => nomatch hf), (fun hf => nomatch hf)⟩
+  | _ :: _, [], r, h => by
+    cases h
+    exact ⟨(fun hf => nomatch hf), (fun hf => nomatch hf)⟩
+  | x :: xs, y :: ys, r, h => by
+    have h' : (match elemEq x y with
+      | none => none
+      | some false => some false
+      | some true => rigidTyListEqExactWith elemEq xs ys) = some r := h
+    cases hE : elemEq x y with
+    | none => rw [hE] at h'; cases h'
+    | some e =>
+      have hx := hElem x y e hE
+      cases e with
+      | false =>
+        rw [hE] at h'
+        cases h'
+        exact ⟨(fun hf => nomatch hf), fun hEq => by
+          injection hEq with h1 _
+          exact hx.mpr h1⟩
+      | true =>
+        rw [hE] at h'
+        have hx' : x = y := hx.mp rfl
+        have hTail := rigidTyListEqExactWith_sound hElem xs ys r h'
+        exact ⟨fun hr => by rw [hx', hTail.mp hr], fun hEq => by
+          injection hEq with _ h2
+          exact hTail.mpr h2⟩
+
+/-- `rigidTyListEqExactWith` succeeds whenever `elemEq` succeeds on every
+element of the left list. -/
+theorem rigidTyListEqExactWith_isSome {elemEq : RigidTy → RigidTy → Option Bool} {fuel : Nat}
+    (hElem : ∀ a b, rigidTyDepth a ≤ fuel → ∃ r, elemEq a b = some r) :
+    ∀ (xs ys : List RigidTy), rigidTyListDepth xs ≤ fuel →
+      ∃ r, rigidTyListEqExactWith elemEq xs ys = some r
+  | [], [], _ => ⟨true, rfl⟩
+  | [], _ :: _, _ => ⟨false, rfl⟩
+  | _ :: _, [], _ => ⟨false, rfl⟩
+  | x :: xs, y :: ys, hDepth => by
+    show ∃ r, (match elemEq x y with
+      | none => none
+      | some false => some false
+      | some true => rigidTyListEqExactWith elemEq xs ys) = some r
+    obtain ⟨e, hE⟩ := hElem x y (natMax_le_left hDepth)
+    rw [hE]
+    cases e with
+    | false => exact ⟨false, rfl⟩
+    | true => exact rigidTyListEqExactWith_isSome hElem xs ys (natMax_le_right hDepth)
+
+theorem rigidTyOptEqExactWith_sound {elemEq : RigidTy → RigidTy → Option Bool}
+    (hElem : ∀ a b r, elemEq a b = some r → (r = true ↔ a = b)) :
+    ∀ (x y : Option RigidTy) (r : Bool),
+      rigidTyOptEqExactWith elemEq x y = some r → (r = true ↔ x = y)
+  | none, none, r, h => by
+    cases h
+    exact ⟨fun _ => rfl, fun _ => rfl⟩
+  | none, some _, r, h => by
+    cases h
+    exact ⟨(fun hf => nomatch hf), (fun hf => nomatch hf)⟩
+  | some _, none, r, h => by
+    cases h
+    exact ⟨(fun hf => nomatch hf), (fun hf => nomatch hf)⟩
+  | some x, some y, r, h =>
+    ⟨fun hr => congrArg some ((hElem x y r h).mp hr), fun hEq => by
+      injection hEq with h1
+      exact (hElem x y r h).mpr h1⟩
+
+theorem rigidTyOptEqExactWith_isSome {elemEq : RigidTy → RigidTy → Option Bool} {fuel : Nat}
+    (hElem : ∀ a b, rigidTyDepth a ≤ fuel → ∃ r, elemEq a b = some r) :
+    ∀ (x y : Option RigidTy), rigidTyOptDepth x ≤ fuel →
+      ∃ r, rigidTyOptEqExactWith elemEq x y = some r
+  | none, none, _ => ⟨true, rfl⟩
+  | none, some _, _ => ⟨false, rfl⟩
+  | some _, none, _ => ⟨false, rfl⟩
+  | some x, some y, hDepth => hElem x y hDepth
+
+/-! ## 6. Depth-Bounded Computable `RigidTy` / `Ty` Equality -/
+
+/-- Single recursive step of `rigidTyBeqAt`: compare the non-recursive view
+fields, then the optional child and the children with `ih`. -/
+def rigidTyBeqStep (ih : RigidTy → RigidTy → Bool) (a b : RigidTy) : Bool :=
+  rigidTyViewScalarsBeq (rigidTyView a) (rigidTyView b) &&
+    (rigidTyOptBeqWith ih (rigidTyView a).child (rigidTyView b).child &&
+      rigidTyListBeqWith ih (rigidTyView a).kids (rigidTyView b).kids)
+
+/-- Depth-bounded computable structural equality on `RigidTy` (`@Nat.rec` on
+`fuel`, zero `._unsafe_rec`). Returns `false` conservatively when `fuel = 0`
+or when `fuel` is exhausted before reaching the leaves, so a `false` result
+alone does not imply `a ≠ b` unless `rigidTyDepth a ≤ fuel`
+(`rigidTyBeqAt_iff_of_depth`); use `rigidTyEqExact` when a sound `false` is
+needed without a depth bound. -/
+def rigidTyBeqAt (fuel : Nat) : RigidTy → RigidTy → Bool :=
+  @Nat.rec (fun _ => RigidTy → RigidTy → Bool)
+    (fun _ _ => false)
+    (fun _ ih => rigidTyBeqStep ih)
+    fuel
+
+theorem rigidTyBeqAt_zero (a b : RigidTy) : rigidTyBeqAt 0 a b = false := rfl
+
+theorem rigidTyBeqAt_succ (fuel : Nat) (a b : RigidTy) :
+    rigidTyBeqAt (fuel + 1) a b = rigidTyBeqStep (rigidTyBeqAt fuel) a b := rfl
+
+/-- Single recursive step of `rigidTyEqExact`: a mismatch in any non-recursive
+view field (including the constructor tag) is a definite `some false`;
+otherwise defer to `ih` on the optional child, then on the children. -/
+def rigidTyEqExactStep (ih : RigidTy → RigidTy → Option Bool) (a b : RigidTy) :
+    Option Bool :=
+  match rigidTyViewScalarsBeq (rigidTyView a) (rigidTyView b) with
+  | false => some false
+  | true =>
+    match rigidTyOptEqExactWith ih (rigidTyView a).child (rigidTyView b).child with
+    | none => none
+    | some false => some false
+    | some true => rigidTyListEqExactWith ih (rigidTyView a).kids (rigidTyView b).kids
+
+/-- Depth-bounded computable exact structural equality on `RigidTy`
+(`@Nat.rec` on `fuel`, zero `._unsafe_rec`). Returns `some r` only when
+`r = true ↔ a = b` holds unconditionally (`rigidTyEqExact_sound`), and `none`
+exactly when `fuel` is exhausted below two constructors that agree on every
+non-recursive field. Leaf constructors and mismatched constructors are
+decided at `fuel = 0`. -/
+def rigidTyEqExact (fuel : Nat) : RigidTy → RigidTy → Option Bool :=
+  @Nat.rec (fun _ => RigidTy → RigidTy → Option Bool)
+    (rigidTyEqExactStep (fun _ _ => none))
+    (fun _ ih => rigidTyEqExactStep ih)
+    fuel
+
+theorem rigidTyEqExact_zero (a b : RigidTy) :
+    rigidTyEqExact 0 a b = rigidTyEqExactStep (fun _ _ => none) a b := rfl
+
+theorem rigidTyEqExact_succ (fuel : Nat) (a b : RigidTy) :
+    rigidTyEqExact (fuel + 1) a b = rigidTyEqExactStep (rigidTyEqExact fuel) a b := rfl
+
+/-- Depth-bounded equality on `List RigidTy` (e.g. monomorphized callee type
+arguments). -/
+def rigidTyListBeqAt (fuel : Nat) : List RigidTy → List RigidTy → Bool :=
+  rigidTyListBeqWith (rigidTyBeqAt fuel)
+
+/-- Depth-bounded exact equality on `List RigidTy`. -/
+def rigidTyListEqExact (fuel : Nat) : List RigidTy → List RigidTy → Option Bool :=
+  rigidTyListEqExactWith (rigidTyEqExact fuel)
+
+/-- Depth-bounded computable equality on `Ty` (`kind` and `layoutIdx`). -/
+def tyBeqAt (fuel : Nat) (a b : Ty) : Bool :=
+  Nat.beq a.layoutIdx b.layoutIdx && rigidTyBeqAt fuel a.kind b.kind
+
+/-- Depth-bounded computable exact equality on `Ty`: a `layoutIdx` mismatch is
+a definite `some false` at any `fuel`. -/
+def tyEqExact (fuel : Nat) (a b : Ty) : Option Bool :=
+  match Nat.beq a.layoutIdx b.layoutIdx with
+  | false => some false
+  | true => rigidTyEqExact fuel a.kind b.kind
+
+/-! ## 7. Soundness, Reflexivity, and Exactness -/
+
+theorem rigidTyBeqStep_true_sound {ih : RigidTy → RigidTy → Bool}
+    (hIh : ∀ x y, ih x y = true → x = y) {a b : RigidTy}
+    (h : rigidTyBeqStep ih a b = true) : a = b := by
+  unfold rigidTyBeqStep at h
+  have hS := band_true_left h
+  have hR := band_true_right h
+  exact rigidTyView_inj (rigidTyView_eq_of_scalars hS
+    (rigidTyOptBeqWith_true_sound hIh _ _ (band_true_left hR))
+    (rigidTyListBeqWith_true_sound hIh _ _ (band_true_right hR)))
+
+/-- **Unconditional positive soundness** of `rigidTyBeqAt`: a `true` result
+implies `a = b` at any nesting depth and any `fuel`. -/
+theorem rigidTyBeqAt_true_sound :
+    ∀ {fuel : Nat} {a b : RigidTy}, rigidTyBeqAt fuel a b = true → a = b
+  | 0, _, _, h => by cases h
+  | fuel + 1, _, _, h =>
+    rigidTyBeqStep_true_sound (fun _ _ hx => rigidTyBeqAt_true_sound (fuel := fuel) hx) h
+
+/-- **Reflexivity within the depth bound.** -/
+theorem rigidTyBeqAt_refl_of_depth :
+    ∀ {fuel : Nat} {a : RigidTy}, rigidTyDepth a ≤ fuel → rigidTyBeqAt fuel a a = true
+  | 0, a, hDepth =>
+    False.elim (Nat.not_succ_le_zero 0 (Nat.le_trans (rigidTyDepth_pos a) hDepth))
+  | fuel + 1, a, hDepth => by
+    rw [rigidTyBeqAt_succ]
+    unfold rigidTyBeqStep
+    have ih : ∀ x, rigidTyDepth x ≤ fuel → rigidTyBeqAt fuel x x = true :=
+      fun x hx => rigidTyBeqAt_refl_of_depth hx
+    exact band_true_intro (rigidTyViewScalarsBeq_refl _)
+      (band_true_intro
+        (rigidTyOptBeqWith_refl ih _
+          (Nat.le_of_succ_le_succ (Nat.le_trans (rigidTyOptDepth_child_lt a) hDepth)))
+        (rigidTyListBeqWith_refl ih _
+          (Nat.le_of_succ_le_succ (Nat.le_trans (rigidTyDepth_kids_lt a) hDepth))))
+
+/-- **Exactness within the depth bound**: no silent `false` collisions once
+`rigidTyDepth a ≤ fuel`. -/
+theorem rigidTyBeqAt_iff_of_depth {fuel : Nat} {a b : RigidTy}
+    (hDepth : rigidTyDepth a ≤ fuel) : rigidTyBeqAt fuel a b = true ↔ a = b :=
+  ⟨rigidTyBeqAt_true_sound, fun h => h ▸ rigidTyBeqAt_refl_of_depth hDepth⟩
+
+/-- Within the depth bound, a `false` result is a proof of disequality. -/
+theorem rigidTyBeqAt_false_ne_of_depth {fuel : Nat} {a b : RigidTy}
+    (hDepth : rigidTyDepth a ≤ fuel) (h : rigidTyBeqAt fuel a b = false) : a ≠ b :=
+  fun hEq => by
+    rw [(rigidTyBeqAt_iff_of_depth hDepth).mpr hEq] at h
+    cases h
+
+theorem rigidTyEqExactStep_sound {ih : RigidTy → RigidTy → Option Bool}
+    (hIh : ∀ x y r, ih x y = some r → (r = true ↔ x = y)) {a b : RigidTy} {r : Bool}
+    (h : rigidTyEqExactStep ih a b = some r) : r = true ↔ a = b := by
+  unfold rigidTyEqExactStep at h
+  cases hS : rigidTyViewScalarsBeq (rigidTyView a) (rigidTyView b) with
+  | false =>
+    rw [hS] at h
+    cases h
+    exact ⟨(fun hf => nomatch hf), fun hEq => by
+      subst hEq
+      rw [rigidTyViewScalarsBeq_refl] at hS
+      cases hS⟩
+  | true =>
+    rw [hS] at h
+    dsimp only at h
+    cases hC : rigidTyOptEqExactWith ih (rigidTyView a).child (rigidTyView b).child with
+    | none => rw [hC] at h; cases h
+    | some c =>
+      have hChild := rigidTyOptEqExactWith_sound hIh _ _ c hC
+      cases c with
+      | false =>
+        rw [hC] at h
+        cases h
+        exact ⟨(fun hf => nomatch hf), fun hEq => by
+          subst hEq
+          exact hChild.mpr rfl⟩
+      | true =>
+        rw [hC] at h
+        have hKids := rigidTyListEqExactWith_sound hIh _ _ r h
+        exact ⟨fun hr => rigidTyView_inj
+            (rigidTyView_eq_of_scalars hS (hChild.mp rfl) (hKids.mp hr)),
+          fun hEq => by
+            subst hEq
+            exact hKids.mpr rfl⟩
+
+/-- Exactness of `rigidTyEqExact` in `iff` form: whenever it answers, the
+answer decides `a = b`, at any nesting depth and any `fuel`. -/
+theorem rigidTyEqExact_some_iff :
+    ∀ {fuel : Nat} {a b : RigidTy} {r : Bool},
+      rigidTyEqExact fuel a b = some r → (r = true ↔ a = b)
+  | 0, _, _, _, h =>
+    rigidTyEqExactStep_sound (fun _ _ _ hx => by cases hx) h
+  | fuel + 1, _, _, _, h =>
+    rigidTyEqExactStep_sound
+      (fun _ _ _ hx => rigidTyEqExact_some_iff (fuel := fuel) hx) h
+
+/-- **Unconditional soundness** of `rigidTyEqExact`: `some true` proves
+equality and `some false` proves disequality, at any depth and any `fuel`. -/
+theorem rigidTyEqExact_sound {fuel : Nat} {a b : RigidTy} :
+    (rigidTyEqExact fuel a b = some true → a = b) ∧
+      (rigidTyEqExact fuel a b = some false → a ≠ b) :=
+  ⟨fun h => (rigidTyEqExact_some_iff h).mp rfl,
+   fun h hEq => by
+    have hT : false = true := (rigidTyEqExact_some_iff h).mpr hEq
+    cases hT⟩
+
+theorem rigidTyEqExactStep_isSome {ih : RigidTy → RigidTy → Option Bool} {fuel : Nat}
+    (hIh : ∀ x y, rigidTyDepth x ≤ fuel → ∃ r, ih x y = some r) {a : RigidTy}
+    (b : RigidTy) (hDepth : rigidTyDepth a ≤ fuel + 1) :
+    ∃ r, rigidTyEqExactStep ih a b = some r := by
+  unfold rigidTyEqExactStep
+  cases rigidTyViewScalarsBeq (rigidTyView a) (rigidTyView b) with
+  | false => exact ⟨false, rfl⟩
+  | true =>
+    dsimp only
+    obtain ⟨c, hC⟩ := rigidTyOptEqExactWith_isSome hIh (rigidTyView a).child
+      (rigidTyView b).child
+      (Nat.le_of_succ_le_succ (Nat.le_trans (rigidTyOptDepth_child_lt a) hDepth))
+    rw [hC]
+    cases c with
+    | false => exact ⟨false, rfl⟩
+    | true =>
+      exact rigidTyListEqExactWith_isSome hIh _ _
+        (Nat.le_of_succ_le_succ (Nat.le_trans (rigidTyDepth_kids_lt a) hDepth))
+
+theorem rigidTyEqExact_isSome_of_depth :
+    ∀ {fuel : Nat} {a : RigidTy} (b : RigidTy), rigidTyDepth a ≤ fuel →
+      ∃ r, rigidTyEqExact fuel a b = some r
+  | 0, a, _, hDepth =>
+    False.elim (Nat.not_succ_le_zero 0 (Nat.le_trans (rigidTyDepth_pos a) hDepth))
+  | fuel + 1, _, b, hDepth =>
+    rigidTyEqExactStep_isSome
+      (fun _ y hx => rigidTyEqExact_isSome_of_depth (fuel := fuel) y hx) b hDepth
+
+/-- **Completeness** of `rigidTyEqExact`: within the depth bound it always
+answers, and the answer decides `a = b` (exact `none` only on depth
+exhaustion). -/
+theorem rigidTyEqExact_complete {fuel : Nat} {a b : RigidTy}
+    (hDepth : rigidTyDepth a ≤ fuel) :
+    ∃ r, rigidTyEqExact fuel a b = some r ∧ (r = true ↔ a = b) := by
+  obtain ⟨r, hr⟩ := rigidTyEqExact_isSome_of_depth b hDepth
+  exact ⟨r, hr, rigidTyEqExact_some_iff hr⟩
+
+/-- Agreement of the two comparators within the depth bound. -/
+theorem rigidTyEqExact_eq_beqAt_of_depth {fuel : Nat} {a b : RigidTy}
+    (hDepth : rigidTyDepth a ≤ fuel) :
+    rigidTyEqExact fuel a b = some (rigidTyBeqAt fuel a b) := by
+  obtain ⟨r, hr, hIff⟩ := rigidTyEqExact_complete (b := b) hDepth
+  rw [hr]
+  cases r with
+  | true => rw [(rigidTyBeqAt_iff_of_depth hDepth).mpr (hIff.mp rfl)]
+  | false =>
+    have hB : rigidTyBeqAt fuel a b = false :=
+      bool_eq_false_of_ne_true (fun hT => by
+        have hF : false = true := hIff.mpr (rigidTyBeqAt_true_sound hT)
+        cases hF)
+    rw [hB]
+
+/-! ### `List RigidTy` -/
+
+theorem rigidTyListBeqAt_true_sound {fuel : Nat} {xs ys : List RigidTy}
+    (h : rigidTyListBeqAt fuel xs ys = true) : xs = ys :=
+  rigidTyListBeqWith_true_sound (fun _ _ hx => rigidTyBeqAt_true_sound hx) xs ys h
+
+theorem rigidTyListBeqAt_refl_of_depth {fuel : Nat} {xs : List RigidTy}
+    (hDepth : rigidTyListDepth xs ≤ fuel) : rigidTyListBeqAt fuel xs xs = true :=
+  rigidTyListBeqWith_refl (fun _ hx => rigidTyBeqAt_refl_of_depth hx) xs hDepth
+
+theorem rigidTyListBeqAt_iff_of_depth {fuel : Nat} {xs ys : List RigidTy}
+    (hDepth : rigidTyListDepth xs ≤ fuel) : rigidTyListBeqAt fuel xs ys = true ↔ xs = ys :=
+  ⟨rigidTyListBeqAt_true_sound, fun h => h ▸ rigidTyListBeqAt_refl_of_depth hDepth⟩
+
+theorem rigidTyListEqExact_some_iff {fuel : Nat} {xs ys : List RigidTy} {r : Bool}
+    (h : rigidTyListEqExact fuel xs ys = some r) : r = true ↔ xs = ys :=
+  rigidTyListEqExactWith_sound (fun _ _ _ hx => rigidTyEqExact_some_iff hx) xs ys r h
+
+theorem rigidTyListEqExact_complete {fuel : Nat} {xs ys : List RigidTy}
+    (hDepth : rigidTyListDepth xs ≤ fuel) :
+    ∃ r, rigidTyListEqExact fuel xs ys = some r ∧ (r = true ↔ xs = ys) := by
+  obtain ⟨r, hr⟩ := rigidTyListEqExactWith_isSome
+    (fun _ y hx => rigidTyEqExact_isSome_of_depth (fuel := fuel) y hx) xs ys hDepth
+  exact ⟨r, hr, rigidTyListEqExact_some_iff hr⟩
+
+/-! ### `Ty` -/
+
+/-- **Unconditional positive soundness** of `tyBeqAt` (`kind` and
+`layoutIdx`). -/
+theorem tyBeqAt_true_sound {fuel : Nat} {a b : Ty} (h : tyBeqAt fuel a b = true) : a = b := by
+  cases a with
+  | mk ka la =>
+    cases b with
+    | mk kb lb =>
+      unfold tyBeqAt at h
+      have hL : la = lb := natBeq_sound (band_true_left h)
+      have hK : ka = kb := rigidTyBeqAt_true_sound (band_true_right h)
+      subst hL
+      subst hK
+      rfl
+
+theorem tyBeqAt_refl_of_depth {fuel : Nat} {a : Ty} (hDepth : rigidTyDepth a.kind ≤ fuel) :
+    tyBeqAt fuel a a = true :=
+  band_true_intro (natBeq_refl a.layoutIdx) (rigidTyBeqAt_refl_of_depth hDepth)
+
+theorem tyBeqAt_iff_of_depth {fuel : Nat} {a b : Ty} (hDepth : rigidTyDepth a.kind ≤ fuel) :
+    tyBeqAt fuel a b = true ↔ a = b :=
+  ⟨tyBeqAt_true_sound, fun h => h ▸ tyBeqAt_refl_of_depth hDepth⟩
+
+/-- Exactness of `tyEqExact` in `iff` form. -/
+theorem tyEqExact_some_iff {fuel : Nat} {a b : Ty} {r : Bool}
+    (h : tyEqExact fuel a b = some r) : r = true ↔ a = b := by
+  cases a with
+  | mk ka la =>
+    cases b with
+    | mk kb lb =>
+      unfold tyEqExact at h
+      dsimp only at h
+      cases hL : Nat.beq la lb with
+      | false =>
+        rw [hL] at h
+        cases h
+        exact ⟨(fun hf => nomatch hf), fun hEq => by
+          injection hEq with _ h2
+          subst h2
+          rw [show Nat.beq la la = true from natBeq_refl la] at hL
+          cases hL⟩
+      | true =>
+        rw [hL] at h
+        have hLe : la = lb := natBeq_sound hL
+        have hK := rigidTyEqExact_some_iff h
+        subst hLe
+        exact ⟨fun hr => by rw [hK.mp hr], fun hEq => by
+          injection hEq with h1 _
+          exact hK.mpr h1⟩
+
+/-- **Unconditional soundness** of `tyEqExact`. -/
+theorem tyEqExact_sound {fuel : Nat} {a b : Ty} :
+    (tyEqExact fuel a b = some true → a = b) ∧
+      (tyEqExact fuel a b = some false → a ≠ b) :=
+  ⟨fun h => (tyEqExact_some_iff h).mp rfl,
+   fun h hEq => by
+    have hT : false = true := (tyEqExact_some_iff h).mpr hEq
+    cases hT⟩
+
+/-- **Completeness** of `tyEqExact` within the depth bound of `a.kind`. -/
+theorem tyEqExact_complete {fuel : Nat} {a b : Ty} (hDepth : rigidTyDepth a.kind ≤ fuel) :
+    ∃ r, tyEqExact fuel a b = some r ∧ (r = true ↔ a = b) := by
+  have hSome : ∃ r, tyEqExact fuel a b = some r := by
+    unfold tyEqExact
+    cases Nat.beq a.layoutIdx b.layoutIdx with
+    | false => exact ⟨false, rfl⟩
+    | true => exact rigidTyEqExact_isSome_of_depth b.kind hDepth
+  obtain ⟨r, hr⟩ := hSome
+  exact ⟨r, hr, tyEqExact_some_iff hr⟩
+
+/-! ## 8. Reflection Canaries (All 21 `RigidTy` Constructors) -/
+
+/-- One representative of every `RigidTy` constructor, in declaration order,
+plus payload-, child-, and children-distinguished variants of the same
+constructor, so computable reflection checks cover the full AST surface. -/
+def sampleRigidTys : List RigidTy :=
+  [ .param 0 "T"
+  , .alias "core::iter::Iterator::Item" [.param 0 "T"]
+  , .bool
+  , .char
+  , .int .i32
+  , .uint .u8
+  , .float .f64
+  , .never
+  , .str
+  , .tuple [.bool, .uint .u16]
+  , .array (.uint .u8) 4
+  , .slice (.uint .u8)
+  , .ref .not (.slice (.uint .u8))
+  , .rawPtr .mut (.int .i64)
+  , .adt "core::option::Option" [.uint .u32]
+  , .fnDef "canary::bump" []
+  , .fnPtr [.uint .u8, .bool] (.uint .u8) .safe .rust
+  , .closure "canary::main::{closure#0}" [.ref .mut (.uint .u8)]
+  , .dynamic "core::fmt::Debug"
+  , .foreign "canary::Opaque"
+  , .other "{type error}"
+  -- Same-constructor variants differing in exactly one payload / child field.
+  , .param 1 "T"
+  , .param 0 "U"
+  , .alias "core::iter::Iterator::Item" [.param 0 "U"]
+  , .int .i64
+  , .uint .usize
+  , .float .f32
+  , .tuple [.bool]
+  , .array (.uint .u8) 5
+  , .array (.uint .u16) 4
+  , .ref .mut (.slice (.uint .u8))
+  , .rawPtr .not (.int .i64)
+  , .adt "core::option::Option" [.uint .u64]
+  , .adt "core::result::Result" [.uint .u32]
+  , .fnDef "canary::bump" [.bool]
+  , .fnPtr [.uint .u8, .bool] (.uint .u8) .unsafe_ .rust
+  , .fnPtr [.uint .u8, .bool] (.uint .u8) .safe .c
+  , .fnPtr [.uint .u8, .bool] (.uint .u8) .safe (.other "vectorcall")
+  , .fnPtr [.uint .u8, .bool] (.uint .u8) .safe (.other "stdcall")
+  , .fnPtr [.uint .u8, .bool] (.uint .u8) .safe .rustIntrinsic
+  , .fnPtr [.uint .u8] (.uint .u8) .safe .rust
+  , .fnPtr [.uint .u8, .bool] .bool .safe .rust
+  , .dynamic "core::fmt::Display"
+  , .foreign "canary::Opaque2"
+  , .other "{closure}" ]
+
+/-- Pairwise check: element `i` equals element `j` exactly when `i = j`, under
+both `rigidTyBeqAt fuel` and `rigidTyEqExact fuel` (in both argument orders,
+through the outer and the inner index). -/
+def checkPairwiseMatrix (fuel : Nat) (tys : List RigidTy) : Bool :=
+  let indexed := tys.zip (List.range tys.length)
+  indexed.all (fun ti =>
+    indexed.all (fun tj =>
+      let expect := Nat.beq ti.2 tj.2
+      boolBeq (rigidTyBeqAt fuel ti.1 tj.1) expect &&
+        (match rigidTyEqExact fuel ti.1 tj.1 with
+         | some r => boolBeq r expect
+         | none => false)))
+
+/-- Constructor tags of the first 21 samples are `0, 1, ..., 20`: every
+constructor of `RigidTy` is represented, in declaration order. -/
+theorem canary_sampleRigidTys_cover_all_constructors :
+    (sampleRigidTys.take 21).map rigidTyTag =
+      [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20] := rfl
+
+/-- All `45 × 45` sample pairs (all 21 constructors, pairwise distinct, plus
+single-field variants) are decided exactly by both `rigidTyBeqAt 3` and
+`rigidTyEqExact 3`, by kernel reduction. -/
+theorem canary_sampleRigidTys_pairwise : checkPairwiseMatrix 3 sampleRigidTys = true := rfl
+
+/-- Every sample fits in depth `3` (so `rigidTyBeqAt_iff_of_depth` and
+`rigidTyEqExact_complete` apply to it at `fuel = 3`), and the deepest has depth
+exactly `3`. -/
+theorem canary_sampleRigidTys_depth :
+    sampleRigidTys.all (fun t => Nat.ble (rigidTyDepth t) 3) = true ∧
+      rigidTyDepth (.ref .not (.slice (.uint .u8))) = 3 := ⟨rfl, rfl⟩
+
+/-- The executable depth implementations (`implemented_by` targets) agree with
+the recursor definitions on every sample, by kernel reduction through the
+bounded search. -/
+theorem canary_depthImpl_agrees :
+    rigidTyDepthImpl (.ref .not (.slice (.uint .u8))) = 3 ∧
+    rigidTyListDepthImpl [.bool, .slice .bool] = 2 ∧
+    rigidTyListDepthImpl [] = 0 ∧
+    sampleRigidTys.all (fun t => Nat.beq (rigidTyDepthImpl t) (rigidTyDepth t)) = true ∧
+    Nat.beq (rigidTyListDepthImpl sampleRigidTys) (rigidTyListDepth sampleRigidTys) = true :=
+  ⟨rfl, rfl, rfl, rfl, rfl⟩
+
+/-- Every constructor of every primitive enum is distinguished from every
+other, and equal to itself. -/
+theorem canary_primitive_enums :
+    (let us : List UintTy := [.u8, .u16, .u32, .u64, .u128, .usize]
+     (us.zip (List.range 6)).all (fun a => (us.zip (List.range 6)).all (fun b =>
+       boolBeq (uintTyBeq a.1 b.1) (Nat.beq a.2 b.2)))) = true ∧
+    (let is : List IntTy := [.i8, .i16, .i32, .i64, .i128, .isize]
+     (is.zip (List.range 6)).all (fun a => (is.zip (List.range 6)).all (fun b =>
+       boolBeq (intTyBeq a.1 b.1) (Nat.beq a.2 b.2)))) = true ∧
+    (let fs : List FloatTy := [.f16, .f32, .f64, .f128]
+     (fs.zip (List.range 4)).all (fun a => (fs.zip (List.range 4)).all (fun b =>
+       boolBeq (floatTyBeq a.1 b.1) (Nat.beq a.2 b.2)))) = true ∧
+    (let ms : List Mutability := [.not, .mut]
+     (ms.zip (List.range 2)).all (fun a => (ms.zip (List.range 2)).all (fun b =>
+       boolBeq (mutabilityBeq a.1 b.1) (Nat.beq a.2 b.2)))) = true ∧
+    (let ss : List Safety := [.safe, .unsafe_]
+     (ss.zip (List.range 2)).all (fun a => (ss.zip (List.range 2)).all (fun b =>
+       boolBeq (safetyBeq a.1 b.1) (Nat.beq a.2 b.2)))) = true ∧
+    (let cs : List CallConv := [.rust, .c, .rustIntrinsic, .other "vectorcall", .other "stdcall"]
+     (cs.zip (List.range 5)).all (fun a => (cs.zip (List.range 5)).all (fun b =>
+       boolBeq (callConvBeq a.1 b.1) (Nat.beq a.2 b.2)))) = true ∧
+    stringBeq "canary::bump" "canary::bump" = true ∧
+    stringBeq "canary::bump" "canary::bumq" = false ∧
+    stringBeq "" "a" = false :=
+  ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+/-- Depth exhaustion: `rigidTyBeqAt` fails closed to `false`, `rigidTyEqExact`
+answers `none` exactly when `fuel` runs out below matching constructors, and
+still decides leaf types, mismatched constructors, and mismatched payloads at
+`fuel = 0`. -/
+theorem canary_depth_exhaustion :
+    rigidTyBeqAt 0 .bool .bool = false ∧
+    rigidTyBeqAt 0 (.slice .bool) (.slice .bool) = false ∧
+    rigidTyBeqAt 1 (.slice .bool) (.slice .bool) = false ∧
+    rigidTyBeqAt 2 (.slice .bool) (.slice .bool) = true ∧
+    rigidTyBeqAt 2 (.slice (.slice .bool)) (.slice (.slice .bool)) = false ∧
+    rigidTyBeqAt 3 (.slice (.slice .bool)) (.slice (.slice .bool)) = true ∧
+    rigidTyEqExact 0 (.slice .bool) (.slice .bool) = none ∧
+    rigidTyEqExact 0 (.tuple [.bool]) (.tuple [.bool]) = none ∧
+    rigidTyEqExact 0 (.fnPtr [] .bool .safe .rust) (.fnPtr [] .bool .safe .rust) = none ∧
+    rigidTyEqExact 1 (.slice (.slice .bool)) (.slice (.slice .bool)) = none ∧
+    rigidTyEqExact 2 (.slice (.slice .bool)) (.slice (.slice .bool)) = some true ∧
+    rigidTyEqExact 2 (.slice (.slice .bool)) (.slice (.slice .char)) = some false ∧
+    rigidTyEqExact 0 .bool .bool = some true ∧
+    rigidTyEqExact 0 (.slice .bool) .bool = some false ∧
+    rigidTyEqExact 0 (.array .bool 3) (.array .bool 4) = some false ∧
+    rigidTyEqExact 0 (.ref .not .bool) (.ref .mut .bool) = some false ∧
+    rigidTyEqExact 0 (.tuple []) (.tuple []) = some true ∧
+    rigidTyEqExact 0 (.tuple []) (.tuple [.bool]) = some false :=
+  ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+/-- `Ty` equality compares both `kind` and `layoutIdx`: a `layoutIdx` mismatch
+is a definite disequality at any `fuel` (even `0`), a `kind` mismatch is
+decided within the depth bound, and depth exhaustion yields `false` / `none`. -/
+theorem canary_ty_layoutIdx_and_kind :
+    tyBeqAt 2 ⟨.slice (.uint .u8), 3⟩ ⟨.slice (.uint .u8), 3⟩ = true ∧
+    tyBeqAt 2 ⟨.slice (.uint .u8), 3⟩ ⟨.slice (.uint .u8), 4⟩ = false ∧
+    tyBeqAt 2 ⟨.slice (.uint .u8), 3⟩ ⟨.slice (.uint .u16), 3⟩ = false ∧
+    tyBeqAt 1 ⟨.slice (.uint .u8), 3⟩ ⟨.slice (.uint .u8), 3⟩ = false ∧
+    tyEqExact 2 ⟨.slice (.uint .u8), 3⟩ ⟨.slice (.uint .u8), 3⟩ = some true ∧
+    tyEqExact 0 ⟨.slice (.uint .u8), 3⟩ ⟨.slice (.uint .u8), 4⟩ = some false ∧
+    tyEqExact 2 ⟨.slice (.uint .u8), 3⟩ ⟨.slice (.uint .u16), 3⟩ = some false ∧
+    tyEqExact 0 ⟨.slice (.uint .u8), 3⟩ ⟨.slice (.uint .u8), 3⟩ = none ∧
+    rigidTyListBeqAt 2 [.uint .u8, .slice .bool] [.uint .u8, .slice .bool] = true ∧
+    rigidTyListBeqAt 2 [.uint .u8, .slice .bool] [.uint .u8] = false ∧
+    rigidTyListEqExact 0 [.uint .u8, .slice .bool] [.uint .u8, .slice .bool] = none ∧
+    rigidTyListEqExact 1 [.uint .u8, .slice .bool] [.uint .u16, .slice .bool] = some false :=
+  ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+/-- The exactness theorems applied end to end: a kernel-evaluated `true` /
+`some false` yields a propositional (dis)equality of types. -/
+theorem canary_exactness_applied :
+    (RigidTy.ref .not (.slice (.uint .u8)) = .ref .not (.slice (.uint .u8))) ∧
+    (RigidTy.ref .not (.slice (.uint .u8)) ≠ .ref .mut (.slice (.uint .u8))) ∧
+    ((⟨.uint .u8, 0⟩ : Ty) ≠ ⟨.uint .u8, 1⟩) :=
+  ⟨rigidTyBeqAt_true_sound (fuel := 3) rfl,
+   (rigidTyEqExact_sound (fuel := 3)).2 rfl,
+   (tyEqExact_sound (fuel := 0)).2 rfl⟩
+
+end Anneal.MirTyEqV2026
