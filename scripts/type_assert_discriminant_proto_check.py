@@ -165,6 +165,16 @@ BASELINE_ANCHORS = [
         344,
     ),
     ("lean-miri/vendor/Miri/Memory/Validity.lean", r"^def checkScalar ", 1227),
+    (
+        "lean-miri/vendor/Miri/Interpreter/MemoryOperand.lean",
+        r"^def readImmediate ",
+        359,
+    ),
+    (
+        "lean-miri/vendor/Miri/Memory/AllocationAccess.lean",
+        r"^def getPtrAlloc ",
+        128,
+    ),
 ]
 ISOLATED_DIRS = ["trusted/", "lean-miri/vendor/", "minirust/"]
 
@@ -759,10 +769,30 @@ def split_top(text: str) -> list[str]:
 ATTR = re.compile(r"#\s*(!?)\s*\[")
 
 
+def scan_item_end(code: str, start: int) -> tuple[int, bool]:
+    """Advance past balanced `(...)` and `[...]` from `start` to find an item's
+    top-level `{...}` block or terminating `;`."""
+    i = start
+    n = len(code)
+    while i < n:
+        ch = code[i]
+        if ch == "(":
+            i = match_delim(code, i, "(", ")")
+        elif ch == "[":
+            i = match_delim(code, i, "[", "]")
+        elif ch == "{":
+            return match_delim(code, i, "{", "}"), False
+        elif ch == ";":
+            return i + 1, True
+        else:
+            i += 1
+    return n, False
+
+
 def test_regions(code: str) -> tuple[list[tuple[int, int]], list[str], bool]:
-    """Character ranges of test-only items, the modules declared test-only
-    out of line (`#[cfg(test)] mod name;`), and whether the whole file is
-    gated by an inner `#![cfg(test)]`."""
+    """Character ranges of test-only items (and test-only `cfg_attr` payloads),
+    the modules declared test-only out of line (`#[cfg(test)] mod name;`), and
+    whether the whole file is gated by an inner `#![cfg(test)]`."""
     regions: list[tuple[int, int]] = []
     out_of_line: list[str] = []
     whole_file = False
@@ -774,6 +804,14 @@ def test_regions(code: str) -> tuple[list[tuple[int, int]], list[str], bool]:
         attr_end = match_delim(code, m.end() - 1, "[", "]")
         body = code[m.end() : attr_end - 1].strip()
         pos = attr_end
+        cfg_attr = re.fullmatch(r"cfg_attr\s*\((.*)\)", body, re.S)
+        if cfg_attr:
+            parts = split_top(cfg_attr.group(1))
+            if parts and cfg_is_test_only(parts[0]):
+                # Only the conditional attribute payload (e.g. a Kani contract)
+                # is test/verification-only; the attached item remains live.
+                regions.append((m.start(), attr_end))
+            continue
         gated = False
         cfg = re.fullmatch(r"cfg\s*\((.*)\)", body, re.S)
         if cfg and cfg_is_test_only(cfg.group(1)):
@@ -793,17 +831,11 @@ def test_regions(code: str) -> tuple[list[tuple[int, int]], list[str], bool]:
                 break
             item = match_delim(code, more.end() - 1, "[", "]")
         item = skip_ws(code, item)
-        brace = code.find("{", item)
-        semi = code.find(";", item)
-        if brace >= 0 and (semi < 0 or brace < semi):
-            end = match_delim(code, brace, "{", "}")
-        elif semi >= 0:
-            end = semi + 1
+        end, ended_with_semi = scan_item_end(code, item)
+        if ended_with_semi:
             decl = re.match(r"(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+(\w+)\s*;", code[item:end])
             if decl:
                 out_of_line.append(decl.group(1))
-        else:
-            end = len(code)
         regions.append((m.start(), end))
         pos = max(pos, end)
     return regions, out_of_line, whole_file
@@ -1037,6 +1069,30 @@ LEXER_SELF_TESTS: list[tuple[str, str, dict[str, int], int, int, int]] = [
     ("offset_of!(T, field); size_of_val(&x);", "offset_of", {"call": 1}, 0, 0, 0),
     ("offset_of!(T, field); size_of_val(&x);", "size_of", {}, 0, 0, 0),
     ("core::intrinsics::abort(); // abort", "abort", {"call": 1}, 0, 1, 0),
+    (
+        "#[cfg_attr(kani, kani::ensures(|r| r == size_of::<T>()))]\nfn p() { size_of::<u8>(); }",
+        "size_of",
+        {"call": 1},
+        1,
+        0,
+        0,
+    ),
+    (
+        "#[test]\nfn t(_x: [u8; 4]) { size_of::<u32>(); }\nfn p() { size_of::<u8>(); }",
+        "size_of",
+        {"call": 1},
+        1,
+        0,
+        0,
+    ),
+    (
+        "#[cfg(test)]\nconst C: [usize; 2] = [size_of::<u8>(), size_of::<u16>()];",
+        "size_of",
+        {},
+        2,
+        0,
+        0,
+    ),
 ]
 
 

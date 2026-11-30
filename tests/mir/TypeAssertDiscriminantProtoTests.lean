@@ -15,6 +15,7 @@ import Miri.Interpreter.Discriminant
 import Miri.Interpreter.IntrinsicFloat
 import Miri.Interpreter.ValidityVisitor
 import Miri.Interpreter.DynamicLayout
+import Miri.Interpreter.MemoryOperand
 import Miri.Interpreter.Math.Dispatch
 import Miri.Memory.Validity
 import MiniRustSpec.Interp
@@ -46,9 +47,10 @@ The harness only supplies what the vendored interface leaves to the machine:
 
 * compiler facts (layouts, field types, discriminants, drop glue, variant
   counts) from one explicit type table `pTypes`, and
-* memory accesses, which run on the vendored `MemoryState` / Tree Borrows
-  harness of `LeanMiriSpec.HeapAllocAndWidePtrLM` (`getPtrAccess`,
-  `MachineMemoryHooks.beforeMemoryRead`, `Allocation.readScalar`).
+* memory accesses, which run through unmodified vendored
+  `Miri.Interpreter.readImmediate` and `Miri.Memory.AllocationAccess.getPtrAlloc`
+  over the `MemoryState` / Tree Borrows harness of
+  `LeanMiriSpec.HeapAllocAndWidePtrLM`.
 
 Sections:
 
@@ -192,7 +194,9 @@ def pIntLay (bytes : Nat) (signed : Bool) : LayoutData :=
   pScalarLay (pIntPrim bytes signed) bytes 0 (2 ^ (8 * bytes) - 1)
 
 def pFloatLay (bytes : Nat) : LayoutData :=
-  pScalarLay (.Float (if bytes == 4 then .F32 else .F64)) bytes 0 (2 ^ (8 * bytes) - 1)
+  let prim : Miri.ABI.Float :=
+    match bytes with | 2 => .F16 | 4 => .F32 | 8 => .F64 | _ => .F128
+  pScalarLay (.Float prim) bytes 0 (2 ^ (8 * bytes) - 1)
 
 def pPtrLay (nonNull : Bool) : LayoutData :=
   pScalarLay pPtrPrim 8 (if nonNull then 1 else 0) (2 ^ 64 - 1)
@@ -383,6 +387,44 @@ def tTag64 : PTyId := 90
 def tNonNullInner : PTyId := 91
 /-- A layout whose alignment exponent is `64` (`2^64` bytes does not fit `u64`). -/
 def tBadAlign : PTyId := 92
+/-- `f16` (`binary16`) -/
+def tF16 : PTyId := 93
+/-- `f128` (`binary128`) -/
+def tF128 : PTyId := 94
+/-- `struct ZstUninhabited((), !)` -/
+def tZstUninhabited : PTyId := 95
+/-- `&()` (ZST reference with `size == 0`, `align == 1`) -/
+def tRefUnit : PTyId := 96
+/-- `#[repr(align(64))] struct Align64Zst;` (ZST with `align == 64 > 1`) -/
+def tAlign64Zst : PTyId := 97
+/-- `&Align64Zst` (ZST reference with `size == 0`, `align == 64 > 1`) -/
+def tRefAlign64Zst : PTyId := 98
+/-- `enum LargeZeroBad { A(NonZero<u8>, u64, u64), B(u8) }` (`Memory` ABI,
+tag `0` leads to `NonZero<u8>`) -/
+def tLargeZeroBad : PTyId := 99
+/-- Pattern type `Ordering is Equal..=Greater` (same variant count as `Ordering`). -/
+def tPatOrdering : PTyId := 100
+/-- `enum PartialEmpty { A(u8), B(!) }` with explicit 2-variant layout whose
+variant `1` is uninhabited (exercises `Discriminant.readDiscriminant` L155). -/
+def tPartialEmpty : PTyId := 101
+/-- Multi-variant enum with direct tag at non-zero byte offset `4` (`size = 8`). -/
+def tTagAt4 : PTyId := 102
+/-- `[OpaqueAdt; 0]` (zero-length array of an ADT lacking drop-glue facts). -/
+def tArrOpaque0 : PTyId := 103
+/-- `[OpaqueAdt; 2]` -/
+def tArrOpaque2 : PTyId := 104
+/-- `(u8, OpaqueAdt)` -/
+def tTupU8Opaque : PTyId := 105
+/-- `(Guarded, OpaqueAdt)` -/
+def tTupGuardedOpaque : PTyId := 106
+/-- `MaybeUninit<OpaqueAdt>` -/
+def tMuOpaque : PTyId := 107
+/-- `*mut OpaqueAdt` -/
+def tMutPtrOpaque : PTyId := 108
+/-- `enum WithOpaque { A, B(OpaqueAdt) }` -/
+def tEnumOpaque : PTyId := 109
+/-- `struct NestedPadded(u8, Padded)` for multi-hop `resolveOffsetOfPath` cross-checks. -/
+def tNestedPadded : PTyId := 110
 /-- `&Option<u32>` and friends: one reference type per enum the discriminant
 fixtures point at. -/
 def tRefOf (pointee : PTyId) : PTyId := 1000 + pointee
@@ -536,7 +578,38 @@ def pBaseTypes : List PTy := [
   ⟨tTag64, pEnumAdt tU64 [(0, []), (1, [])],
     pEnumLay (pInit (pIntPrim 8 false) 0 1) .Direct [pVariant 8 [], pVariant 8 []] 8 8
       (.Scalar (pInit (pIntPrim 8 false) 0 1))⟩,
-  ⟨tBadAlign, .int .u8, { pIntLay 1 false with align := ⟨⟨64⟩⟩ }⟩ ]
+  ⟨tBadAlign, .int .u8, { pIntLay 1 false with align := ⟨⟨64⟩⟩ }⟩,
+  ⟨tF16, .float .binary16, pFloatLay 2⟩,
+  ⟨tF128, .float .binary128, pFloatLay 16⟩,
+  ⟨tZstUninhabited, pStructAdt [tUnit, tNever], pStructLay [0, 0] [0, 1] 0 1 true⟩,
+  ⟨tRefUnit, .ref false tUnit, pPtrLay true⟩,
+  ⟨tAlign64Zst, pStructAdt [],
+    { pStructLay [] [] 0 64 with maxReprAlign := some (pAl 64) }⟩,
+  ⟨tRefAlign64Zst, .ref false tAlign64Zst, pPtrLay true⟩,
+  ⟨tLargeZeroBad, pEnumAdt tU8 [(0, [tNzU8, tU64, tU64]), (1, [tU8])],
+    pEnumLay (pInit (pIntPrim 1 false) 0 1) .Direct [pVariant 24 [1, 8, 16], pVariant 24 [1]]
+      24 8 (.Memory (sized := true))⟩,
+  ⟨tPatOrdering, .pattern tOrdering, pScalarLay (pIntPrim 1 true) 1 0 1⟩,
+  ⟨tPartialEmpty, pEnumAdt tU8 [(0, [tU8]), (1, [tNever])],
+    pEnumLay (pInit (pIntPrim 1 false) 0 1) .Direct [pVariant 2 [1], pVariant 2 [1] true]
+      2 1 (pPair (pInit (pIntPrim 1 false) 0 1) (pFull 1 false) 1)⟩,
+  ⟨tTagAt4, pEnumAdt tU32 [(0, [tU32]), (1, [tU32])],
+    pLay (.Arbitrary (pOffsets [4]) #[0])
+      (.Multiple (pInit (pIntPrim 4 false) 0 1) .Direct 0 [pVariant 8 [0], pVariant 8 [0]].toArray)
+      (pPair (pFull 4 false) (pInit (pIntPrim 4 false) 0 1) 4) 8 4⟩,
+  ⟨tArrOpaque0, .array tOpaqueAdt 0, pArrayLay 4 0 0 4⟩,
+  ⟨tArrOpaque2, .array tOpaqueAdt 2, pArrayLay 4 2 8 4⟩,
+  ⟨tTupU8Opaque, .tuple [tU8, tOpaqueAdt],
+    pStructLay [4, 0] [1, 0] 8 4 false (pPair (pFull 4 false) (pFull 1 false) 4)⟩,
+  ⟨tTupGuardedOpaque, .tuple [tGuarded, tOpaqueAdt],
+    pStructLay [0, 4] [0, 1] 8 4 false (pPair (pFull 4 false) (pFull 4 false) 4)⟩,
+  ⟨tMuOpaque, pUnionAdt [tUnit, tOpaqueAdt],
+    pUnionLay 2 4 4 (.Scalar (pUnionScalar (pIntPrim 4 false)))⟩,
+  ⟨tMutPtrOpaque, .rawPtr tOpaqueAdt, pPtrLay false⟩,
+  ⟨tEnumOpaque, pEnumAdt tIsize [(0, []), (1, [tOpaqueAdt])],
+    pEnumLay (pInit (pIntPrim 4 false) 0 1) .Direct [pVariant 4 [], pVariant 8 [4]] 8 4
+      (pPair (pInit (pIntPrim 4 false) 0 1) (pUnionScalar (pIntPrim 4 false)) 4)⟩,
+  ⟨tNestedPadded, pStructAdt [tU8, tPadded], pStructLay [0, 4] [0, 1] 12 4⟩ ]
 
 def pFindBase (ty : PTyId) : Option PTy := pBaseTypes.find? (fun t => t.id == ty)
 
@@ -593,19 +666,26 @@ def pEnsureMonomorphic (ty : PTyId) : Except StepError Unit :=
   | some _ => .ok ()
   | none => .error (.unsupported "proto: unknown type")
 
+/-- Three-valued (Kleene) disjunction: `some true` dominates `none` (an
+aggregate with one known `Drop` component or one known uninhabited field is
+already decided), while `some false` combined with `none` stays `none`. -/
 def pAnyOpt {α : Type} (f : α → Option Bool) : List α → Option Bool
   | [] => some false
   | a :: rest =>
     match f a, pAnyOpt f rest with
-    | some x, some y => some (x || y)
+    | some true, _ | _, some true => some true
+    | some false, some false => some false
     | _, _ => none
 
-/-- `Ty::needs_drop` (rustc `needs_drop_components` and `adt_drop_tys`):
-scalars, references, raw pointers and function pointers never need drop; a
-zero-length array never does; `ManuallyDrop` suppresses drop glue; an ADT with
-a `Drop` impl always needs drop; a union otherwise never does; other
-aggregates need drop when a component does. `none` when the facts are missing
-(unknown type, generic parameter, ADT without drop-glue information). -/
+/-- `Ty::needs_drop` (pinned rustc `rustc_middle/src/ty/util.rs`
+`needs_drop_components_with_async` and `rustc_ty_utils/src/needs_drop.rs`):
+scalars, references, raw pointers, function pointers, `str`, and `extern type`
+never need drop; `dyn Trait` always does; `ty::Pat(base, _)` and `[T]` recurse
+into their inner type; a zero-length array `[T; 0]` never needs drop even when
+`T`'s drop glue is unknown; `ManuallyDrop` and unions suppress drop glue; an
+ADT with a `Drop` impl always needs drop; other aggregates need drop when any
+component does. `none` when the facts are missing (unknown type, generic
+parameter, ADT without drop-glue information). -/
 def pNeedsDrop : Nat → PTyId → Option Bool
   | 0, _ => none
   | gas + 1, ty =>
@@ -614,14 +694,12 @@ def pNeedsDrop : Nat → PTyId → Option Bool
     | some t =>
       match t.kind with
       | .int _ | .bool | .char | .float _ | .never | .rawPtr _ | .ref _ _ | .fnPtr | .str
-      | .foreign | .pattern _ => some false
+      | .foreign => some false
       | .dyn => some true
       | .param => none
+      | .pattern base => pNeedsDrop gas base
       | .slice elem => pNeedsDrop gas elem
-      | .array elem len =>
-        match pNeedsDrop gas elem with
-        | some true => some (len != 0)
-        | other => other
+      | .array elem len => if len == 0 then some false else pNeedsDrop gas elem
       | .tuple fields => pAnyOpt (pNeedsDrop gas) fields
       | .adt info =>
         if !info.dropMeta then none
@@ -630,14 +708,21 @@ def pNeedsDrop : Nat → PTyId → Option Bool
         else if info.kind == .union then some false
         else pAnyOpt (fun variant => pAnyOpt (pNeedsDrop gas) variant.2) info.variants
 
-/-- rustc `variant_count`: the number of variants of an ADT (one for structs
-and unions), `0` for every other monomorphic type, `TooGeneric` otherwise. -/
-def pVariantCount (ty : PTyId) : Except StepError Nat :=
-  match pFind ty with
-  | some ⟨_, .adt info, _⟩ => .ok info.variants.length
-  | some ⟨_, .param, _⟩ => .error (.invalidProgram "TooGeneric")
-  | some _ => .ok 0
-  | none => .error (.unsupported "proto: unknown type")
+/-- Pinned rustc `variant_count` (`rustc_const_eval/src/interpret/intrinsics.rs`):
+unwrap pattern types (`ty::Pat(base, _)`), then return the declared variant
+count of any ADT (one for structs and unions), `TooGeneric` for type
+parameters, and `0` for every other monomorphic type. -/
+def pVariantCountGo : Nat → PTyId → Except StepError Nat
+  | 0, _ => .error (.unsupported "proto: variant_count recursion limit")
+  | gas + 1, ty =>
+    match pFind ty with
+    | some ⟨_, .pattern base, _⟩ => pVariantCountGo gas base
+    | some ⟨_, .adt info, _⟩ => .ok info.variants.length
+    | some ⟨_, .param, _⟩ => .error (.invalidProgram "TooGeneric")
+    | some _ => .ok 0
+    | none => .error (.unsupported "proto: unknown type")
+
+def pVariantCount (ty : PTyId) : Except StepError Nat := pVariantCountGo 8 ty
 
 /-- `TyAndLayout::for_variant`: the layout itself for the single variant of a
 `Variants::Single` type, the per-variant record of a `Variants::Multiple`
@@ -780,35 +865,74 @@ def pDeref (st : LmState) (ptr : Pointer (Option Provenance)) (pointee : LocalLa
   | .ok misaligned => .ok ⟨ptr, .none, misaligned⟩
   | .error e => .error (.access e)
 
-/-- `read_scalar` of a memory place in `get_place_alloc` order: vendored
-`getPtrAccess` (provenance, liveness, bounds), the Tree Borrows read hook, the
-cached misalignment, then `Allocation::read_scalar`. -/
-def pLoadScalar (st : LmState) (place : MemPlace Provenance) (size : Size)
-    (readProvenance : Bool) : Except LmFailure (Miri.Memory.Scalar Provenance × LmState) := do
-  let (id, offset, provenance, allocation) ← lmAccessTarget st place.ptr size.bytes
-  let range : AllocRange := ⟨offset, size⟩
-  let st ← lmTreeAccess st false allocation place.ptr id provenance range
-  match place.misaligned with
-  | some bad => .error (.access (.alignmentCheckFailed bad))
-  | none =>
-    match allocation.readScalar lmLayout range readProvenance with
-    | .error e => .error (.allocation e)
-    | .ok value => .ok (value, st)
+/-- Global allocation hooks for vendored `Miri.Memory.AllocationAccess.getPtrAlloc`:
+the prototype runs only stack/heap allocations in `MemoryState.live`, so any
+missing allocation reports `.notFound` (which `MemoryErrors.global` classifies
+as `PointerUseAfterFree`). -/
+def pGlobalAllocHooks : GlobalAllocationHooks Provenance BorrowTree MiriMemoryKind LmCtx where
+  synchronizeMemory := fun _ ctx => ctx
+  evaluateStaticInitializer := fun mem ctx _ => ⟨mem, ctx, .error "proto: no statics"⟩
+  beforeAccessGlobal := fun mem ctx _ _ _ _ => ⟨mem, ctx, .ok ()⟩
+  adjustGlobalAllocation := fun mem ctx _ _ => ⟨mem, ctx, .error "proto: no globals"⟩
 
-/-- `read_immediate`: an immediate operand as is; a memory operand of
-initialized scalar ABI through `pLoadScalar`, reading provenance exactly when
-the scalar is a pointer (`read_immediate_from_mplace_raw`). -/
-def pReadImmediate (op : OpTy Provenance) : RvalueM PState (RvalueImmTy Provenance) :=
-  match op.op with
-  | .immediate imm => pure ⟨imm, op.layout⟩
-  | .indirect place =>
-    match op.layout.layout.backendRepr with
-    | .Scalar (.Initialized (value := prim) ..) => fun st =>
-      match pLoadScalar st.mem place op.layout.layout.size
-          (match prim with | .Pointer _ => true | _ => false) with
-      | .ok (scalar, mem) => .ok ⟨.scalar scalar, op.layout⟩ { st with mem := mem }
-      | .error f => pFail f st
-    | _ => throw (.unsupported "proto: memory read of a non-scalar operand")
+/-- Allocation access hooks for vendored `Miri.Memory.AllocationAccess.getPtrAlloc`:
+pointer resolution via `lmResolvePure`, and Tree Borrows read checks via
+vendored `BorrowTree.performBorrowAccessRange` (recording the exact
+`BorrowTreeAccessStatus` in `ctx.pending` on failure while `getPtrAlloc` commits
+the updated `BorrowTree` back into `MemoryState.live`). -/
+def pAccessHooks :
+    AllocationAccessHooks Provenance BorrowTree MiriMemoryKind LmCtx ProvenanceExtra where
+  resolvePointer := fun _ ctx ptr signedSize => ⟨ctx, .ok (lmResolvePure ptr signedSize)⟩
+  beforeAllocationAccess := fun ctx _ => ⟨ctx, .ok ()⟩
+  beforeMemoryRead := fun ctx extra _ _ prov range =>
+    if ctx.treeBorrows then
+      let access := extra.performBorrowAccessRange prov range.start range.size .Read
+        ctx.global.protectedTags .VisitChildrenOfAccessed
+      match access.status with
+      | .Completed => ⟨ctx, access.tree, .ok ()⟩
+      | status =>
+        ⟨{ ctx with pending := some (.treeAccess status) }, access.tree,
+          .error s!"Tree Borrows read failed: {reprStr status}"⟩
+    else ⟨ctx, extra, .ok ()⟩
+  beforeMemoryWrite := fun ctx extra _ _ _ _ =>
+    ⟨ctx, extra, .error "proto: unexpected write in readImmediate"⟩
+
+def pDynResolver : DynamicLayoutResolver Provenance BorrowTree MiriMemoryKind LmCtx :=
+  fun mem ctx _ => ⟨mem, ctx, .ok none⟩
+
+def pMemLayout (layout : LocalLayout) : MemoryOperandLayout :=
+  ⟨layout.layout.size, layout.layout.align.abi, layout.layout.backendRepr, some layout.ty⟩
+
+/-- `read_immediate` directly through unmodified vendored
+`Miri.Interpreter.readImmediate` (`MemoryOperand.lean` → `getPlaceAlloc` →
+`AllocationAccess.getPtrAlloc` → `readPlan` → `Allocation.readScalar`): handles
+both `.Scalar` and `.ScalarPair` ABIs, runs Tree Borrows read hooks and cached
+misalignment checks in source order, and rejects `.immediate .uninit` as
+`InvalidUninitBytes` UB rather than forwarding uninitialized immediates to
+scalar operators. -/
+def pReadImmediate (op : OpTy Provenance) : RvalueM PState (RvalueImmTy Provenance) := fun st =>
+  let res := Miri.Interpreter.readImmediate st.mem.mem { st.mem.ctx with pending := none }
+    op.op (pMemLayout op.layout) pRuntime false (some .global)
+    pGlobalAllocHooks pAccessHooks pDynResolver
+  let mem' : LmState := { mem := res.memory, ctx := res.hooks }
+  match res.outcome with
+  | .ok immVal => .ok ⟨immVal.value, op.layout⟩ { st with mem := mem' }
+  | .error err =>
+    match res.hooks.pending with
+    | some f => pFail f { st with mem := mem' }
+    | none =>
+      let failure : LmFailure :=
+        match err with
+        | .pointerAccess (.access e) => .access e
+        | .pointerAccess (.rawAccess (.globalAccess (.notFound id))) =>
+          if st.mem.mem.dead.any (fun d => d.allocId == id) then
+            .access (.allocationLookup (.deadAllocation id))
+          else
+            .step (MemoryErrors.operand err)
+        | .allocation e => .allocation e
+        | .invalidUninitBytes => .allocation (.invalidUninitBytes none)
+        | other => .step (MemoryErrors.operand other)
+      pFail failure { st with mem := mem' }
 
 /-- `project_field` of a memory operand onto the tag of a multi-variant enum:
 the vendored field offset, the tag scalar's own layout, the base place's
@@ -1343,8 +1467,8 @@ def pOffsetOf (ty : PTyId) (variant field : Nat) : PObs :=
   pEval "offset_of" [ty] [pScalarOp tU32 variant, pScalarOp tU32 field] tUsize
 
 /-- Field offsets: the padded `#[repr(C)] struct Padded(u8, u32)`, the
-reordered tuple `(u8, Guarded)`, a zero-sized field, array elements, and the
-payload of variant `1` of `Option<u32>`. -/
+reordered tuple `(u8, Guarded)`, a zero-sized field, union fields (all at
+offset `0`), array elements, and the payload of variant `1` of `Option<u32>`. -/
 theorem offset_of_fields :
     pOffsetOf tPadded 0 0 = .ok 0 ∧
     pOffsetOf tPadded 0 1 = .ok 4 ∧
@@ -1352,6 +1476,8 @@ theorem offset_of_fields :
     pOffsetOf tTupU8Guarded 0 1 = .ok 0 ∧
     pOffsetOf tTupUnitU8 0 0 = .ok 0 ∧
     pOffsetOf tTupUnitU8 0 1 = .ok 0 ∧
+    pOffsetOf tMuU32 0 0 = .ok 0 ∧
+    pOffsetOf tMuU32 0 1 = .ok 0 ∧
     pOffsetOf tArrU32x4 0 0 = .ok 0 ∧
     pOffsetOf tArrU32x4 0 2 = .ok 8 ∧
     pOffsetOf tOptU32 1 0 = .ok 4 ∧
@@ -1361,12 +1487,13 @@ theorem offset_of_fields :
   all_goals decide +kernel
 
 /-- Out-of-range field or variant indices, a missing type argument, missing
-operands, an uninitialized operand and an operand that is not a `u32` are all
-rejected as ill-formed programs; none of them is undefined behavior and none
-produces an offset. -/
+operands and a non-`u32` operand are rejected as ill-formed programs; reading
+an uninitialized operand is caught by vendored `MemoryOperand.readImmediate`
+as `InvalidUninitBytes` undefined behavior. -/
 theorem offset_of_rejected :
     (pOffsetOf tPadded 0 2).isInvalid = true ∧
     (pOffsetOf tPadded 1 0).isInvalid = true ∧
+    (pOffsetOf tMuU32 0 2).isInvalid = true ∧
     (pOffsetOf tOptU32 0 0).isInvalid = true ∧
     (pOffsetOf tOptU32 2 0).isInvalid = true ∧
     (pOffsetOf tU32 0 0).isInvalid = true ∧
@@ -1377,7 +1504,8 @@ theorem offset_of_rejected :
       = .invalidProgram "intrinsic argument count mismatch" ∧
     pEval "offset_of" [tPadded] [pScalarOp tU32 0] tUsize
       = .invalidProgram "intrinsic argument count mismatch" ∧
-    (pEval "offset_of" [tPadded] [pUninitOp tU32, pScalarOp tU32 0] tUsize).isInvalid = true ∧
+    pEval "offset_of" [tPadded] [pUninitOp tU32, pScalarOp tU32 0] tUsize
+      = .memUb (.allocation (.invalidUninitBytes none)) ∧
     (pEval "offset_of" [tPadded] [pScalarOp tU64 0, pScalarOp tU32 0] tUsize).isInvalid
       = true := by
   repeat' apply And.intro
@@ -1400,10 +1528,12 @@ theorem variant_count_table :
     pEval "variant_count" [tOne] [] tUsize = .ok 1 ∧
     pEval "variant_count" [tOptU32] [] tUsize = .ok 2 ∧
     pEval "variant_count" [tOrdering] [] tUsize = .ok 3 ∧
+    pEval "variant_count" [tPatOrdering] [] tUsize = .ok 3 ∧
     pEval "variant_count" [tOptNever] [] tUsize = .ok 2 ∧
     pEval "variant_count" [tPlain] [] tUsize = .ok 1 ∧
     pEval "variant_count" [tMuU32] [] tUsize = .ok 1 ∧
     pEval "variant_count" [tU32] [] tUsize = .ok 0 ∧
+    pEval "variant_count" [tNzU8Inner] [] tUsize = .ok 0 ∧
     pEval "variant_count" [tUnit] [] tUsize = .ok 0 ∧
     pEval "variant_count" [tNever] [] tUsize = .ok 0 ∧
     pEval "variant_count" [tArrU32x4] [] tUsize = .ok 0 ∧
@@ -1445,46 +1575,63 @@ theorem variant_count_matches_layout :
 /-! ## §4. `needs_drop` -/
 
 /-- Types without drop glue: scalars, `()`, `!`, references, function
-pointers; raw pointers to a type that implements `Drop`; `MaybeUninit<Guarded>`
-and `ManuallyDrop<Guarded>`; the zero-length array `[Guarded; 0]`;
-`PhantomData<Guarded>`; `str` and slices of scalars. -/
+pointers; raw pointers to a type that implements `Drop` or has unknown drop
+glue; `MaybeUninit<Guarded>`, `MaybeUninit<OpaqueAdt>` and
+`ManuallyDrop<Guarded>`; zero-length arrays `[Guarded; 0]` and `[OpaqueAdt; 0]`;
+`PhantomData<Guarded>`; `str`, `extern type`, pattern types of non-drop bases,
+and slices of scalars. -/
 theorem needs_drop_false :
     [tU8, tU32, tBool, tChar, tF32, tUnit, tNever, tRefU32, tRefMutU32, tFnPtr,
-      tConstPtrGuarded, tMutPtrGuarded, tRefGuarded, tRefMutGuarded, tMuGuarded,
-      tManuallyDropGuarded, tArrGuardedx0, tPhantomGuarded, tStr, tSliceU32, tOptU32,
-      tPlain].all (fun ty => pEval "needs_drop" [ty] [] tBool == .ok 0) = true := by
+      tConstPtrGuarded, tMutPtrGuarded, tMutPtrOpaque, tRefGuarded, tRefMutGuarded,
+      tMuGuarded, tMuOpaque, tManuallyDropGuarded, tArrGuardedx0, tArrOpaque0,
+      tPhantomGuarded, tStr, tForeign, tSliceU32, tOptU32, tPlain, tPatOrdering].all
+      (fun ty => pEval "needs_drop" [ty] [] tBool == .ok 0) = true := by
   decide +kernel
 
-/-- Types with drop glue: `Guarded` itself, a tuple, non-empty array or enum
-containing it, and `dyn Trait`. -/
+/-- Types with drop glue: `Guarded` itself, a tuple (even paired with an
+opaque ADT, since drop glue is existential), non-empty array or enum containing
+`Guarded`, and `dyn Trait`. -/
 theorem needs_drop_true :
-    [tGuarded, tTupU8Guarded, tArrGuardedx2, tEnumGuarded, tDyn].all
+    [tGuarded, tTupU8Guarded, tTupGuardedOpaque, tArrGuardedx2, tEnumGuarded, tDyn].all
       (fun ty => pEval "needs_drop" [ty] [] tBool == .ok 1) = true := by
   decide +kernel
 
 /-- `needs_drop` requires a monomorphic type (checked before the drop-glue
-query), and an ADT whose drop-glue facts are missing is not answered: the
-query fails instead of defaulting to `false`. -/
+query), and any ADT or non-empty aggregate whose drop-glue facts are missing
+fails closed to `.unsupported` rather than defaulting to `false`. -/
 theorem needs_drop_rejected :
     pEval "needs_drop" [] [] tBool = .invalidProgram "intrinsic requires type argument" ∧
     pEval "needs_drop" [tParam] [] tBool = .invalidProgram "TooGeneric" ∧
     pEval "needs_drop" [tOpaqueAdt] [] tBool
       = .unsupported "needs_drop: drop glue of the type is unknown" ∧
+    pEval "needs_drop" [tTupU8Opaque] [] tBool
+      = .unsupported "needs_drop: drop glue of the type is unknown" ∧
+    pEval "needs_drop" [tArrOpaque2] [] tBool
+      = .unsupported "needs_drop: drop glue of the type is unknown" ∧
+    pEval "needs_drop" [tEnumOpaque] [] tBool
+      = .unsupported "needs_drop: drop glue of the type is unknown" ∧
     pNeedsDrop 8 tOpaqueAdt = none ∧
+    pNeedsDrop 8 tTupU8Opaque = none ∧
+    pNeedsDrop 8 tArrOpaque2 = none ∧
+    pNeedsDrop 8 tEnumOpaque = none ∧
     pNeedsDrop 8 tParam = none := by
   repeat' apply And.intro
   all_goals decide +kernel
 
-/-- The structural rule on its own: a `Drop` impl forces `true`; a union or
-`ManuallyDrop` forces `false` whatever it contains; a zero-length array is
-`false` and a non-empty one inherits its element. -/
+/-- The structural rule on its own: a `Drop` impl forces `true` (and dominates
+unknown siblings in an aggregate); a union, `ManuallyDrop`, raw pointer, or
+zero-length array forces `false` even around an opaque ADT. -/
 theorem needs_drop_rule :
     pNeedsDrop 8 tGuarded = some true ∧
+    pNeedsDrop 8 tTupGuardedOpaque = some true ∧
     pNeedsDrop 8 tMuGuarded = some false ∧
+    pNeedsDrop 8 tMuOpaque = some false ∧
     pNeedsDrop 8 tManuallyDropGuarded = some false ∧
     pNeedsDrop 8 tArrGuardedx0 = some false ∧
+    pNeedsDrop 8 tArrOpaque0 = some false ∧
     pNeedsDrop 8 tArrGuardedx2 = some true ∧
     pNeedsDrop 8 tMutPtrGuarded = some false ∧
+    pNeedsDrop 8 tMutPtrOpaque = some false ∧
     pNeedsDrop 8 tPhantomGuarded = some false := by
   repeat' apply And.intro
   all_goals decide +kernel
@@ -1593,8 +1740,19 @@ definition below, a twin in which those are unrolled, with a kernel-checked
 proof `T.eq_src` that the twin equals the original. Statements are about the
 originals; the twins only tell the kernel how to evaluate them. -/
 
-unroll_loops pLoadScalarU := pLoadScalar fuel 0 with lmAccessTargetU, lmTreeAccessU
-unroll_loops pReadImmediateU := pReadImmediate fuel 0 with pLoadScalarU
+unroll_loops getGlobalAllocU := Miri.Memory.MemoryLifecycle.getGlobalAlloc fuel 0 with findGlobalU
+unroll_loops getAllocRawU := Miri.Memory.MemoryLifecycle.getAllocRaw fuel 0 with getGlobalAllocU
+unroll_loops getPtrAllocationU := Miri.Memory.AllocationAccess.getPtrAllocation fuel 0
+  with getAllocRawU
+unroll_loops getPtrAllocU := Miri.Memory.AllocationAccess.getPtrAlloc fuel 0 with getPtrAllocationU
+unroll_loops getPlaceAllocU := Miri.Interpreter.getPlaceAlloc fuel 0 with getPtrAllocU
+unroll_loops readImmediateFromMplaceRawU := Miri.Interpreter.readImmediateFromMplaceRaw fuel 0
+  with getPlaceAllocU
+unroll_loops readImmediateRawU := Miri.Interpreter.readImmediateRaw fuel 0
+  with readImmediateFromMplaceRawU
+unroll_loops readImmediateU := Miri.Interpreter.readImmediate fuel 0 with readImmediateRawU
+unroll_loops pAccessHooksU := pAccessHooks fuel 0 with performBorrowAccessRangeU
+unroll_loops pReadImmediateU := pReadImmediate fuel 0 with readImmediateU, pAccessHooksU
 unroll_loops pDerefU := pDeref fuel 0 with getAllocInfoU
 unroll_loops pDerefPointerU := pDerefPointer fuel 0 with pReadImmediateU, pDerefU
 unroll_loops pDiscrHooksOfU := pDiscrHooksOf fuel 0 with pReadImmediateU
@@ -1608,6 +1766,28 @@ unroll_loops pDiscrScenarioU := pDiscrScenario fuel 0
   with pAllocU, pDiscrInU, lmAllocateU, lmStoreU, lmRetagU, lmDeallocateU,
     LeanMiriSpec.Stage1ExtraIntrinsicsLM.lmS1StorePtrU
 unroll_loops pDiscrObsU := pDiscrObs fuel 0 with pDiscrScenarioU
+
+/-- Direct probe of vendored `Miri.Interpreter.readImmediate` on a `ScalarPair`
+memory place (`Padded(u8, u32)` with fields at offsets `0` and `4` and
+uninitialized padding at bytes `1..3`): returns both scalar components without
+touching the uninitialized padding. -/
+def pReadPaddedPair : Option (Nat × Nat) :=
+  match pAlloc (lmInit false) 8 4 [(0, 1, 0x2A), (4, 4, 0x12345678)], pLayoutOf tPadded with
+  | .ok (ptr, mem), .ok layout =>
+    match pReadImmediate ⟨.indirect ⟨ptr, .none, none⟩, layout⟩ { mem := mem } with
+    | .ok ⟨.scalarPair a b, _⟩ _ =>
+      match a.toBits (pSz 1), b.toBits (pSz 4) with
+      | .ok ba, .ok bb => some (ba.toNat, bb.toNat)
+      | _, _ => none
+    | _ => none
+  | _, _ => none
+
+unroll_loops pReadPaddedPairU := pReadPaddedPair fuel 0 with pAllocU, pReadImmediateU
+
+theorem vendored_read_immediate_reads_scalar_pair_skipping_padding :
+    pReadPaddedPair = some (0x2A, 0x12345678) := by
+  rw [pReadPaddedPairU.eq_src]
+  decide +kernel
 
 /-- Close a goal about `pDiscrObs` by kernel evaluation of its twin. -/
 local macro "discr_decide" : tactic => `(tactic| (rw [pDiscrObsU.eq_src]; decide +kernel))
@@ -1647,14 +1827,22 @@ theorem discriminant_niche :
       pDiscrObs tb .ptrSome == .ok 1) = true := by
   discr_decide
 
-/-- Only the tag is read: `Option<u32>::Some` with an uninitialized payload
-has discriminant `1`, and an initialized payload does not help an
-uninitialized tag. -/
+/-- Only the tag is read, including when the tag lies at a non-zero offset
+(`tTagAt4`, tag at offset `4`, payload at offset `0`): an uninitialized payload
+still yields the discriminant, and an initialized payload does not rescue an
+uninitialized tag (which fails with `AllocError.invalidUninitBytes`). -/
 theorem discriminant_reads_only_the_tag :
     pBothModes (fun tb =>
       pDiscrObs tb (.bytes tOptU32 8 4 [(0, 4, 1)]) == .ok 1 &&
       pDiscrObs tb (.bytes tOptU32 8 4 [(0, 4, 0)]) == .ok 0 &&
-      (pDiscrObs tb (.bytes tOptU32 8 4 [(4, 4, 77)])).isUb) = true := by
+      (match pDiscrObs tb (.bytes tOptU32 8 4 [(4, 4, 77)]) with
+       | .memUb (.allocation (.invalidUninitBytes _)) => true
+       | _ => false) &&
+      pDiscrObs tb (.bytes tTagAt4 8 4 [(4, 4, 1)]) == .ok 1 &&
+      pDiscrObs tb (.bytes tTagAt4 8 4 [(0, 4, 0xDEADBEEF), (4, 4, 0)]) == .ok 0 &&
+      (match pDiscrObs tb (.bytes tTagAt4 8 4 [(0, 4, 1)]) with
+       | .memUb (.allocation (.invalidUninitBytes _)) => true
+       | _ => false)) = true := by
   discr_decide
 
 /-- A type without discriminants has discriminant `0` (of type `u8`), and
@@ -1683,17 +1871,28 @@ theorem discriminant_invalid_pointer :
       (pDiscrObs tb (.bytes tOptU32 2 4 [(0, 2, 1)])).isUb) = true := by
   discr_decide
 
-/-- The zero-variant enum and `!` have no discriminant to read. -/
+/-- Uninhabited discriminant reads across all three `Discriminant.readDiscriminant`
+branches: `Variants::Empty` (`Empty`, `!`) reports `UninhabitedEnumVariantRead(None)`,
+uninhabited `Variants::Single` (`ZstWrapper(!)`, `ZstUninhabited((), !)`) reports
+`UninhabitedEnumVariantRead(0)`, and a multi-variant enum reading an uninhabited
+variant (`PartialEmpty::B(!)` at tag `1`) reports `UninhabitedEnumVariantRead(1)`
+while its inhabited variant `0` succeeds. -/
 theorem discriminant_uninhabited :
     pBothModes (fun tb =>
       pDiscrObs tb (.bytes tEmpty 1 1 []) == .ub "UninhabitedEnumVariantRead(None)" &&
       pDiscrObs tb (.bytes tNever 1 1 []) == .ub "UninhabitedEnumVariantRead(None)" &&
-      pDiscrObs tb (.null tEmpty) == .ub "UninhabitedEnumVariantRead(None)") = true := by
+      pDiscrObs tb (.null tEmpty) == .ub "UninhabitedEnumVariantRead(None)" &&
+      pDiscrObs tb (.bytes tZstWrapper 1 1 []) == .ub "UninhabitedEnumVariantRead(0)" &&
+      pDiscrObs tb (.bytes tZstUninhabited 1 1 []) == .ub "UninhabitedEnumVariantRead(0)" &&
+      pDiscrObs tb (.bytes tPartialEmpty 2 1 [(0, 1, 0)]) == .ok 0 &&
+      pDiscrObs tb (.bytes tPartialEmpty 2 1 [(0, 1, 1)])
+        == .ub "UninhabitedEnumVariantRead(1)") = true := by
   discr_decide
 
 /-- Invalid tags: outside the tag's valid range, inside it but not a declared
-discriminant, uninitialized, and a pointer stored in an integer tag (on the
-machine its address is read as the integer). -/
+discriminant, uninitialized (pinned to `AllocError.invalidUninitBytes`), and a
+pointer stored in an integer tag (on the machine its address is read as the
+integer). -/
 theorem discriminant_invalid_tag :
     pBothModes (fun tb =>
       pDiscrObs tb (.bytes tOrdering 1 1 [(0, 1, 2)]) == .ub "InvalidTag(outside valid range)" &&
@@ -1703,7 +1902,9 @@ theorem discriminant_invalid_tag :
       pDiscrObs tb (.bytes tNeg16 2 2 [(0, 2, 5)])
         == .ub "InvalidTag(no declared discriminant)" &&
       pDiscrObs tb (.bytes tOptBool 1 1 [(0, 1, 3)]) == .ub "InvalidTag(outside valid range)" &&
-      (pDiscrObs tb (.bytes tOrdering 1 1 [])).isUb &&
+      (match pDiscrObs tb (.bytes tOrdering 1 1 []) with
+       | .memUb (.allocation (.invalidUninitBytes _)) => true
+       | _ => false) &&
       pDiscrObs tb .ptrInIntTag == .ub "InvalidTag(outside valid range)") = true := by
   discr_decide
 
@@ -2335,8 +2536,10 @@ def tPrimKind : Primitive → Layout.PrimitiveKind
   | .Int .I32 signed => .int 32 signed
   | .Int .I64 signed => .int 64 signed
   | .Int .I128 signed => .int 128 signed
+  | .Float .F16 => .float 16
   | .Float .F32 => .float 32
   | .Float .F64 => .float 64
+  | .Float .F128 => .float 128
   | .Float _ => .float 0
   | .Pointer _ => .pointer 0
 
@@ -2420,9 +2623,10 @@ def tKind : Nat → PTyId → Option MirAst.RigidTy
       | .int .usize => some (.uint .usize)
       | .bool => some .bool
       | .char => some .char
+      | .float .binary16 => some (.float .f16)
       | .float .binary32 => some (.float .f32)
       | .float .binary64 => some (.float .f64)
-      | .float _ => none
+      | .float .binary128 => some (.float .f128)
       | .never => some .never
       | .rawPtr pointee => (tKind gas pointee).map fun kind => .rawPtr .not kind
       | .ref mutable pointee =>
@@ -2620,30 +2824,33 @@ def pCtfePtr (offset : Nat) : Miri.Memory.Scalar AllocId :=
 /-- The fixtures the validity questions are asked of. -/
 def pValidityTypes : List PTyId := [
   tU8, tU32, tI64, tF32, tF64, tBool, tChar, tConstPtrU32, tMutPtrU32, tUnit, tOptNonNull,
-  tOptBool, tMuNzU8, tMuRefU8, tMuNever, tArrNzx0, tArrNeverx0, tNzU8, tRefU32, tRefMutU32,
-  tFnPtr, tNever, tTupU32Nz, tTupUnitNever, tArrNzx1, tNonZeroEnum, tResNzNz, tArrU8x0, tMuU8,
-  tMuBool, tPhantomU32, tTupUnitMuU8, tArrMuU8x4, tTupUnitU8, tArrU8x1, tOptNever, tEmpty,
-  tTupU8Never, tArrNeverx1, tZstWrapper, tOptNzU8, tOptRefU32, tOptU32, tOrdering, tNonNull,
-  tPadded, tArrU32x4, tMuU32, tGuarded, tRefU8, tNeg16, tOne, tPlain, tTupU8Guarded, tTag64]
+  tOptBool, tMuNzU8, tMuRefU8, tMuNever, tMuGuarded, tArrNzx0, tArrNeverx0, tNzU8, tRefU32,
+  tRefMutU32, tRefUnit, tAlign64Zst, tRefAlign64Zst, tFnPtr, tNever, tTupU32Nz, tTupUnitNever,
+  tZstUninhabited, tArrNzx1, tNonZeroEnum, tResNzNz, tLargeZeroBad, tArrU8x0, tMuU8, tMuBool,
+  tPhantomU32, tTupUnitMuU8, tArrMuU8x4, tTupUnitU8, tArrU8x1, tOptNever, tEmpty, tTupU8Never,
+  tArrNeverx1, tZstWrapper, tOptNzU8, tOptRefU32, tOptU32, tOrdering, tNonNull, tPadded,
+  tArrU32x4, tMuU32, tGuarded, tRefU8, tNeg16, tOne, tPlain, tTupU8Guarded, tTag64]
 
 /-- All-zero bytes are a valid value of: the integers and floats; `bool`
 (`false`) and `char` (`'\0'`); raw pointers (null); `()`; `Option` of a
 non-null pointer, of `bool` and of `NonZero<u8>` (all `None` or
-`Some(false)`); `MaybeUninit` of anything; zero-length arrays. -/
+`Some(false)`); `MaybeUninit` of anything (including `MaybeUninit<Guarded>`);
+zero-length arrays. -/
 theorem zero_valid :
-    [tU8, tU32, tI64, tF32, tF64, tBool, tChar, tConstPtrU32, tMutPtrU32, tUnit, tOptNonNull,
-      tOptBool, tOptNzU8, tOptRefU32, tOptU32, tMuNzU8, tMuRefU8, tMuNever, tArrNzx0,
-      tArrNeverx0, tArrU8x0, tOrdering, tPadded, tOptNever, tTag64].all
+    [tU8, tU32, tI64, tF32, tF64, tBool, tChar, tConstPtrU32, tMutPtrU32, tUnit, tAlign64Zst,
+      tOptNonNull, tOptBool, tOptNzU8, tOptRefU32, tOptU32, tMuNzU8, tMuRefU8, tMuNever,
+      tMuGuarded, tArrNzx0, tArrNeverx0, tArrU8x0, tOrdering, tPadded, tOptNever, tTag64].all
       (fun ty => pStrictValid .zero ty == .valid) = true := by
   strict_decide
 
 /-- All-zero bytes are not a valid value of: `NonZero<u8>` and `NonNull`;
-references and function pointers; `!`; aggregates and non-empty arrays
-containing one of those; an enum none of whose discriminants is zero or whose
-variant `0` holds an invalid payload. -/
+references (including `&()` and `&Align64Zst`) and function pointers; `!`;
+aggregates and non-empty arrays containing one of those; an enum none of whose
+discriminants is zero or whose variant `0` holds an invalid payload. -/
 theorem zero_invalid :
-    [tNzU8, tNonNull, tRefU32, tRefMutU32, tRefU8, tFnPtr, tNever, tTupU32Nz, tTupUnitNever,
-      tArrNzx1, tNonZeroEnum, tResNzNz, tNeg16, tEmpty, tZstWrapper].all
+    [tNzU8, tNonNull, tRefU32, tRefMutU32, tRefU8, tRefUnit, tRefAlign64Zst, tFnPtr, tNever,
+      tTupU32Nz, tTupUnitNever, tZstUninhabited, tArrNzx1, tNonZeroEnum, tResNzNz,
+      tLargeZeroBad, tNeg16, tEmpty, tZstWrapper].all
       (fun ty => pStrictValid .zero ty == .invalid) = true := by
   strict_decide
 
@@ -2651,8 +2858,8 @@ theorem zero_invalid :
 must be initialized: zero-sized inhabited types, `MaybeUninit` of anything and
 aggregates of those. -/
 theorem uninit_valid :
-    [tUnit, tArrU8x0, tArrNeverx0, tArrNzx0, tMuU8, tMuBool, tMuNzU8, tMuNever, tMuU32,
-      tMuRefU8, tPhantomU32, tTupUnitMuU8, tArrMuU8x4, tOptNever, tOne].all
+    [tUnit, tAlign64Zst, tArrU8x0, tArrNeverx0, tArrNzx0, tMuU8, tMuBool, tMuNzU8, tMuNever,
+      tMuU32, tMuRefU8, tMuGuarded, tPhantomU32, tTupUnitMuU8, tArrMuU8x4, tOptNever, tOne].all
       (fun ty => pStrictValid .uninit ty == .valid) = true := by
   strict_decide
 
@@ -2661,8 +2868,9 @@ integers, `bool`, `char`, floats, references, raw pointers and function
 pointers, `NonZero<u8>`, and aggregates, arrays and enums built from them; nor
 of an uninhabited type. -/
 theorem uninit_invalid :
-    [tU8, tU32, tBool, tChar, tF32, tRefU32, tNzU8, tNever, tTupUnitU8, tTupUnitNever, tArrU8x1,
-      tConstPtrU32, tMutPtrU32, tFnPtr, tOptU32, tOptNzU8, tOptBool, tOrdering, tPadded].all
+    [tU8, tU32, tBool, tChar, tF32, tRefU32, tRefUnit, tRefAlign64Zst, tNzU8, tNever, tTupUnitU8,
+      tTupUnitNever, tZstUninhabited, tArrU8x1, tConstPtrU32, tMutPtrU32, tFnPtr, tOptU32,
+      tOptNzU8, tOptBool, tOptRefU32, tOrdering, tPadded, tLargeZeroBad].all
       (fun ty => pStrictValid .uninit ty == .invalid) = true := by
   strict_decide
 
@@ -2670,30 +2878,33 @@ theorem uninit_invalid :
 and `[!; 0]`) validate under every fill when zero-sized, and `u8` validates
 when zeroed. -/
 theorem inhabited_types_validate :
-    [tUnit, tOptNever, tMuNever, tArrNeverx0].all (fun ty =>
+    [tUnit, tAlign64Zst, tOptNever, tMuNever, tArrNeverx0].all (fun ty =>
       pInhabited 8 ty == some true &&
       [PFill.zero, .uninit, .ones].all (fun fill => pStrictValid fill ty == .valid)) = true ∧
     pInhabited 8 tU8 = some true ∧ pStrictValid .zero tU8 = .valid := by
   refine ⟨?_, by decide +kernel, ?_⟩ <;> strict_decide
 
-/-- Uninhabited types (`!`, `enum Empty {}`, `(u8, !)`, `((), !)`, `[!; 1]`,
-`struct ZstWrapper(!)`) have no valid value whatever the bytes are, and their
-layouts are flagged uninhabited. -/
+/-- Uninhabited types (`!`, `enum Empty {}`, `(u8, !)`, `((), !)`,
+`struct ZstUninhabited((), !)`, `[!; 1]`, `struct ZstWrapper(!)`) have no valid
+value whatever the bytes are, and their layouts are flagged uninhabited. -/
 theorem uninhabited_types_never_validate :
-    [tNever, tEmpty, tTupU8Never, tTupUnitNever, tArrNeverx1, tZstWrapper].all (fun ty =>
-      pInhabited 8 ty == some false &&
-      (match pLayoutOf ty with | .ok layout => layout.layout.isUninhabited | .error _ => false) &&
-      [PFill.zero, .uninit, .ones].all (fun fill => pStrictValid fill ty == .invalid)) = true := by
+    [tNever, tEmpty, tTupU8Never, tTupUnitNever, tZstUninhabited, tArrNeverx1, tZstWrapper].all
+      (fun ty =>
+        pInhabited 8 ty == some false &&
+        (match pLayoutOf ty with | .ok layout => layout.layout.isUninhabited | .error _ => false) &&
+        [PFill.zero, .uninit, .ones].all (fun fill => pStrictValid fill ty == .invalid)) = true := by
   strict_decide
 
 /-- `0x01` bytes (what `mem::uninitialized` leaves behind outside Miri) are a
-valid `u8`, `bool` (`true`), `NonZero<u8>` and function pointer, but not a
-valid `char` (`0x01010101` exceeds `char::MAX`), reference (the address is not
-dereferenceable) or `Option<u32>` (the tag is neither `0` nor `1`). -/
+valid `u8`, `bool` (`true`), `NonZero<u8>`, function pointer, and `&()`
+(zero-sized pointee of align `1`: `0x0101…01` is non-null and aligned!), but
+not a valid `char` (`0x01010101` exceeds `char::MAX`), `&u32`/`&u8` (not
+dereferenceable), `&Align64Zst` (misaligned for align `64`), or `Option<u32>` /
+`Option<&u32>`. -/
 theorem ones_validity :
-    [tU8, tU32, tBool, tNzU8, tFnPtr, tConstPtrU32, tNonZeroEnum].all
+    [tU8, tU32, tBool, tNzU8, tFnPtr, tConstPtrU32, tNonZeroEnum, tRefUnit, tLargeZeroBad].all
       (fun ty => pStrictValid .ones ty == .valid) = true ∧
-    [tChar, tRefU32, tRefU8, tOptU32, tOptRefU32, tNever, tTag64].all
+    [tChar, tRefU32, tRefU8, tRefAlign64Zst, tOptU32, tOptRefU32, tNever, tTag64].all
       (fun ty => pStrictValid .ones ty == .invalid) = true := by
   constructor <;> strict_decide
 
@@ -2727,6 +2938,36 @@ theorem check_scalar_ranges :
   repeat' apply And.intro
   all_goals decide +kernel
 
+/-- Validate a `char` with arbitrary 32-bit pattern `bits` via vendored
+`ValidityVisitor.visit`. -/
+def pStrictCharBits (bits : Nat) : PVerdict :=
+  match pLayoutOf tChar, pAlloc (lmInit false) 4 4 [(0, 4, bits)] with
+  | .ok layout, .ok (ptr, mem) =>
+    let session : ValidityVisitor.Session Provenance :=
+      { path := ⟨"char", #[]⟩, flags := ⟨false, false⟩, ctfeMode := none, refTracking := none
+        dataBytes := none }
+    match ValidityVisitor.visit pValHooks () 8 session ⟨.memory ⟨ptr, .none, none⟩, layout⟩
+        { mem := mem } with
+    | .ok _ _ => .valid
+    | .error (.undefinedBehavior _) _ => .invalid
+    | .error _ _ => .error
+  | _, _ => .error
+
+unroll_loops pStrictCharBitsU := pStrictCharBits fuel 0 with pValHooksU, pAllocU
+
+/-- UTF-16 surrogates (`0xD800..=0xDFFF`) lie inside `char`'s scalar ABI range
+`0..=0x10FFFF` (so `Validity.checkScalar` alone accepts them), while vendored
+`ValidityVisitor.visit` rejects them via `Scalar.toChar`. -/
+theorem char_surrogate_rejected_by_visitor_not_scalar_range :
+    pCheckScalar 4 0 0x10FFFF 0xD800 = some true ∧
+    pCheckScalar 4 0 0x10FFFF 0xDFFF = some true ∧
+    pStrictCharBits 0xD7FF = .valid ∧
+    pStrictCharBits 0xD800 = .invalid ∧
+    pStrictCharBits 0xDFFF = .invalid ∧
+    pStrictCharBits 0xE000 = .valid := by
+  refine ⟨by decide +kernel, by decide +kernel, ?_, ?_, ?_, ?_⟩
+  all_goals (rw [pStrictCharBitsU.eq_src]; decide +kernel)
+
 /-- An uninitialized read at raw-pointer type is classified by the vendored
 validity code as a validity failure (`Uninit`), like at every other scalar
 type: raw pointers are not exempt from initialization. -/
@@ -2744,38 +2985,47 @@ local macro "assert_decide" : tactic => `(tactic| (rw [pAssertU.eq_src]; decide 
 /-- `assert_inhabited` is exact and configuration-independent: it returns for
 inhabited types and aborts for uninhabited ones. -/
 theorem assert_inhabited_outcomes :
-    [tU8, tUnit, tOptNever, tMuNever, tArrNeverx0, tRefU32, tNzU8].all
+    [tU8, tUnit, tAlign64Zst, tOptNever, tMuNever, tArrNeverx0, tRefU32, tNzU8].all
       (fun ty => pAssert .inhabited ty == some .returns) = true ∧
-    [tNever, tEmpty, tTupU8Never, tTupUnitNever, tArrNeverx1, tZstWrapper].all
+    [tNever, tEmpty, tTupU8Never, tTupUnitNever, tZstUninhabited, tArrNeverx1, tZstWrapper].all
       (fun ty => pAssert .inhabited ty == some .aborts) = true := by
   constructor <;> assert_decide
 
 /-- `assert_zero_valid`: returns for the zero-valid types; aborts where a
 scalar ABI range excludes zero or the type is uninhabited; and for
-`[NonZero<u8>; 1]` and `Neg16` returns by default although zero is not a valid
-value, because the lax check never looks inside arrays or at which tag values
-are declared. -/
+`[NonZero<u8>; 1]`, `Neg16`, and the `Memory`-ABI enum `LargeZeroBad` returns
+by default although zero is not a valid value (contrasting with
+`Result<NonZero<u8>, NonZero<u8>>`, which aborts only because it fits in
+`ScalarPair` ABI). -/
 theorem assert_zero_valid_outcomes :
     [tU8, tU32, tI64, tF32, tF64, tBool, tChar, tConstPtrU32, tMutPtrU32, tUnit, tOptNonNull,
-      tOptBool, tMuNzU8, tMuRefU8, tMuNever, tArrNzx0, tArrNeverx0].all
+      tOptBool, tMuNzU8, tMuRefU8, tMuNever, tMuGuarded, tArrNzx0, tArrNeverx0].all
       (fun ty => pAssert .zero ty == some .returns) = true ∧
-    [tNzU8, tRefU32, tRefMutU32, tFnPtr, tNever, tTupU32Nz, tTupUnitNever, tNonZeroEnum,
-      tResNzNz, tNonNull].all (fun ty => pAssert .zero ty == some .aborts) = true ∧
-    [tArrNzx1, tNeg16].all
+    [tNzU8, tRefU32, tRefMutU32, tRefUnit, tRefAlign64Zst, tFnPtr, tNever, tTupU32Nz,
+      tTupUnitNever, tZstUninhabited, tNonZeroEnum, tResNzNz, tNonNull].all
+      (fun ty => pAssert .zero ty == some .aborts) = true ∧
+    [tArrNzx1, tNeg16, tLargeZeroBad].all
       (fun ty => pAssert .zero ty == some .configurationDependent) = true := by
   refine ⟨?_, ?_, ?_⟩ <;> assert_decide
 
 /-- `assert_mem_uninitialized_valid`: returns for the uninit-valid types;
-aborts for `char`, references to sized data, `Option<u32>` and uninhabited
-types; and for `u8`, `u32`, `bool`, `f32`, raw pointers, `NonZero<u8>`, function
-pointers, `((), u8)` and `[u8; 1]` returns by default (the `0x01` pattern is in
-range) although an uninitialized value of those types is invalid. -/
+aborts for `char`, references whose pointee has `size > 0` (`&u8`, `&u32`) OR
+`align > 1` (`&Align64Zst`), `Option<u32>`, and uninhabited types; and returns
+by default (`configurationDependent`) for `&()` (`size == 0 && align == 1` —
+passes both lax check and `0x01`-fill strict check, fails uninit!),
+`Option<&u32>` (passes lax because tag range `0..=u64::MAX` contains
+`0x0101…01`, fails BOTH `0x01`-fill and uninit!), and scalar-range-compatible
+types (`u8`, `u32`, `bool`, `f32`, raw pointers, `NonZero<u8>`, `fn()`,
+`((), u8)`, `[u8; 1]`). -/
 theorem assert_mem_uninitialized_valid_outcomes :
-    [tUnit, tArrU8x0, tArrNeverx0, tMuU8, tMuBool, tMuNzU8, tMuNever, tPhantomU32, tTupUnitMuU8,
-      tArrMuU8x4].all (fun ty => pAssert .uninitMitigated ty == some .returns) = true ∧
-    [tChar, tRefU32, tRefMutU32, tRefU8, tNever, tTupUnitNever, tEmpty, tOptU32, tTag64].all
+    [tUnit, tAlign64Zst, tArrU8x0, tArrNeverx0, tMuU8, tMuBool, tMuNzU8, tMuNever, tMuGuarded,
+      tPhantomU32, tTupUnitMuU8, tArrMuU8x4].all
+      (fun ty => pAssert .uninitMitigated ty == some .returns) = true ∧
+    [tChar, tRefU32, tRefMutU32, tRefU8, tRefAlign64Zst, tNever, tTupUnitNever, tZstUninhabited,
+      tEmpty, tOptU32, tTag64].all
       (fun ty => pAssert .uninitMitigated ty == some .aborts) = true ∧
-    [tU8, tU32, tBool, tF32, tConstPtrU32, tMutPtrU32, tNzU8, tFnPtr, tTupUnitU8, tArrU8x1].all
+    [tU8, tU32, tBool, tF32, tConstPtrU32, tMutPtrU32, tNzU8, tFnPtr, tRefUnit, tOptRefU32,
+      tTupUnitU8, tArrU8x1, tLargeZeroBad].all
       (fun ty => pAssert .uninitMitigated ty == some .configurationDependent) = true := by
   refine ⟨?_, ?_, ?_⟩ <;> assert_decide
 
@@ -2816,14 +3066,14 @@ def pTrustedDivergences : List (PTyId × PFill × PVerdict) := [
   -- range is lost and a zero `NonZero<u8>` is accepted.
   (tTupU32Nz, .zero, .valid), (tArrNzx1, .zero, .valid),
   -- Enum payloads are decoded as untyped byte spans.
-  (tResNzNz, .zero, .valid),
+  (tResNzNz, .zero, .valid), (tLargeZeroBad, .zero, .valid),
   -- A union nested in a tuple or array loses its layout and is decoded as a
   -- scalar, so its uninitialized bytes are rejected.
   (tTupUnitMuU8, .uninit, .invalid), (tArrMuU8x4, .uninit, .invalid)]
 
 /-- `Trusted.decodeValueFromBytes` gives the strict verdict on zeroed and
-uninitialized bytes for every fixture except the nine listed divergences,
-three of which accept an invalid value. -/
+uninitialized bytes for every fixture except the ten listed divergences,
+four of which accept an invalid value. -/
 theorem trusted_validity_agreement :
     pValidityTypes.all (fun ty =>
       [PFill.zero, .uninit].all (fun fill =>
@@ -2865,10 +3115,11 @@ theorem inhabitedness_matrix_trusted_and_minirust :
     [tU8, tUnit, tOptNever, tMuNever, tArrNeverx0].all (fun ty =>
       pTrustedValid .zero ty == some .valid && pMrValid .zero ty == some .valid &&
       (pFindBase ty).map (fun t => (tLayout t).isUninhabited) == some false) = true ∧
-    [tNever, tEmpty, tTupU8Never, tTupUnitNever, tArrNeverx1, tZstWrapper].all (fun ty =>
-      [PFill.zero, .uninit, .ones].all (fun fill =>
-        pTrustedValid fill ty == some .invalid && pMrValid fill ty == some .invalid) &&
-      (pFindBase ty).map (fun t => (tLayout t).isUninhabited) == some true) = true := by
+    [tNever, tEmpty, tTupU8Never, tTupUnitNever, tZstUninhabited, tArrNeverx1, tZstWrapper].all
+      (fun ty =>
+        [PFill.zero, .uninit, .ones].all (fun fill =>
+          pTrustedValid fill ty == some .invalid && pMrValid fill ty == some .invalid) &&
+        (pFindBase ty).map (fun t => (tLayout t).isUninhabited) == some true) = true := by
   constructor <;> decide +kernel
 
 /-- Raw pointers under all three authorities: null is valid, uninitialized is
@@ -3052,8 +3303,9 @@ theorem f32_literal_below_i32_min_rounds_into_range :
   repeat' apply And.intro
   all_goals decide +kernel
 
-/-- A wrong operand count is undefined behavior; a non-float operand or a
-non-integer return type is an ill-formed program. -/
+/-- A wrong operand count or an uninitialized operand (caught by vendored
+`MemoryOperand.readImmediate` as `InvalidUninitBytes`) is undefined behavior;
+a non-float operand or a non-integer return type is an ill-formed program. -/
 theorem float_to_int_rejected :
     pEval "float_to_int_unchecked" [tF32, tI32] [] tI32
       = .ub "intrinsic argument count mismatch" ∧
@@ -3061,7 +3313,28 @@ theorem float_to_int_rejected :
       = .ub "intrinsic argument count mismatch" ∧
     (pEval "float_to_int_unchecked" [tU32, tI32] [pScalarOp tU32 0] tI32).isInvalid = true ∧
     (pEval "float_to_int_unchecked" [tF32, tF32] [pScalarOp tF32 0] tF32).isInvalid = true ∧
-    (pEval "float_to_int_unchecked" [tF32, tI32] [pUninitOp tF32] tI32).isInvalid = true := by
+    pEval "float_to_int_unchecked" [tF32, tI32] [pUninitOp tF32] tI32
+      = .memUb (.allocation (.invalidUninitBytes none)) := by
+  repeat' apply And.intro
+  all_goals decide +kernel
+
+/-- Vendored `Intrinsics.eval "float_to_int_unchecked"` supports IEEE `f16`
+(`binary16`) and `f128` (`binary128`), whereas `Trusted.evalFloatCast` fails
+closed (`none` / `.unsupported`) on both formats in both dialects. -/
+theorem float_to_int_f16_and_f128 :
+    pF2I tF16 tI32 0x4300 = .ok 3 ∧
+    pF2I tF16 tU8 0xB800 = .ok 0 ∧
+    pF2I tF16 tU32 0x5C00 = .ok 256 ∧
+    pF2I tF16 tU8 0x5C00 = pF2IUb ∧
+    pF2I tF16 tU8 0x7E00 = pF2IUb ∧
+    pF2I tF16 tU8 0x7C00 = pF2IUb ∧
+    pF2I tF128 tI32 0x4000C000000000000000000000000000 = .ok 3 ∧
+    pF2I tF128 tU8 0xBFFE0000000000000000000000000000 = .ok 0 ∧
+    pF2I tF128 tU128 0x407F0000000000000000000000000000 = pF2IUb ∧
+    pF2I tF128 tU8 0x7FFF8000000000000000000000000000 = pF2IUb ∧
+    pF2I tF128 tU8 0x7FFF0000000000000000000000000000 = pF2IUb ∧
+    tFloatToInt tF16 tI32 0x4300 = .unsupported ∧
+    tFloatToInt tF128 tI32 0x4000C000000000000000000000000000 = .unsupported := by
   repeat' apply And.intro
   all_goals decide +kernel
 
@@ -3202,18 +3475,54 @@ theorem trusted_nullary_rejects_oversized_and_malformed_layouts :
 end TrustedNullaryContrast
 
 /-- `Trusted.evalNullaryOp (.offsetOf [(variant, field)])` and the two-operand
-intrinsic agree on every in-range hop and both refuse out-of-range ones. The
-one difference: the dispatcher computes an offset for an array "field"
-(index times stride), which `offset_of!` cannot name; `Trusted` refuses. -/
+intrinsic agree on every in-range hop (structs, tuples, unions, multi-variant
+enums) and both refuse out-of-range ones. The one difference: the dispatcher
+computes an offset for an array "field" (index times stride), which
+`offset_of!` cannot name; `Trusted` refuses. -/
 theorem trusted_offset_of_agreement :
     [(tPadded, 0, 0), (tPadded, 0, 1), (tTupU8Guarded, 0, 0), (tTupU8Guarded, 0, 1),
-      (tOptU32, 1, 0), (tResNzNz, 1, 0), (tPadded, 0, 2), (tPadded, 1, 0), (tOptU32, 0, 0),
-      (tOptU32, 2, 0)].all (fun (ty, variant, field) =>
+      (tMuU32, 0, 0), (tMuU32, 0, 1), (tMuU32, 0, 2), (tOptU32, 1, 0), (tResNzNz, 1, 0),
+      (tPadded, 0, 2), (tPadded, 1, 0), (tOptU32, 0, 0), (tOptU32, 2, 0)].all
+      (fun (ty, variant, field) =>
         tNullary (.offsetOf [(variant, field)]) ty == pUsize (pOffsetOf ty variant field))
       = true ∧
     pOffsetOf tArrU32x4 0 2 = .ok 8 ∧
     tNullary (.offsetOf [(0, 2)]) tArrU32x4 = .unsupported := by
   refine ⟨?_, ?_, ?_⟩ <;> decide +kernel
+
+section TrustedResolveOffsetOf
+open Trusted.Rustc.V2026_06_01
+
+/-- Direct cross-check against `Trusted.MirSemantics.resolveOffsetOfPath`:
+single-hop paths match `core::intrinsics::offset_of`, while multi-hop paths
+(`NestedPadded.1.1 = 4 + 4 = 8`) sum per-hop offsets across `fieldLayouts`
+(legacy `NullOp.offsetOf` behavior that Track A must restrict to 1 hop for the
+2-argument `offset_of` intrinsic). -/
+theorem trusted_resolve_offset_of_path_multi_hop :
+    (match pFindBase tNestedPadded, pFindBase tPadded with
+     | some outer, some inner =>
+       let resolve (path : List (Nat × Nat)) :=
+         MirSemantics.resolveOffsetOfPath tLayouts
+           (MirSemantics.intrinsicRigidTyByteSize [] tLayouts)
+           (MirSemantics.intrinsicRigidTyAlign [] tLayouts)
+           (fun _ => none) none (some (tLayout outer)) path
+       let resolveInner (path : List (Nat × Nat)) :=
+         MirSemantics.resolveOffsetOfPath tLayouts
+           (MirSemantics.intrinsicRigidTyByteSize [] tLayouts)
+           (MirSemantics.intrinsicRigidTyAlign [] tLayouts)
+           (fun _ => none) none (some (tLayout inner)) path
+       resolve [(0, 0)] == some 0 &&
+       resolve [(0, 1)] == some 4 &&
+       resolve [(0, 1), (0, 0)] == some 4 &&
+       resolve [(0, 1), (0, 1)] == some 8 &&
+       resolve [(0, 1), (0, 2)] == none &&
+       resolveInner [(0, 1)] == some 4
+     | _, _ => false) = true ∧
+    pOffsetOf tNestedPadded 0 1 = .ok 4 ∧
+    pOffsetOf tPadded 0 1 = .ok 4 := by
+  refine ⟨?_, ?_, ?_⟩ <;> decide +kernel
+
+end TrustedResolveOffsetOf
 
 section TrustedDiscriminant
 open Trusted.Rustc.V2026_06_01.MirSemantics
@@ -3222,15 +3531,24 @@ open Trusted.Rustc.V2026_06_01.MirSemantics
 
 Agreement: `Ordering` (special-cased by its definition path) yields the
 declared `i8` discriminant; `Option<u32>` yields the variant index, which is
-its discriminant, at 8 bytes like `isize`; uninhabited types, an out-of-range
-`Ordering` scalar, an uninitialized value and an out-of-range variant index
-are undefined behavior; a direct-tagged enum with an uninitialized payload
-still has a discriminant and a niche-encoded one does not.
+its discriminant, at 8 bytes like `isize`; uninhabited aggregates, an
+out-of-range `Ordering` scalar, an uninitialized value and an out-of-range
+variant index are undefined behavior; a direct-tagged enum with an
+uninitialized payload still has a discriminant and a niche-encoded one does
+not.
 
-Divergence: for every other enum the result is the variant index, not the
-declared discriminant (`Neg16::A` is `0`, not `-2`; `NonZeroEnum::A` is `0`,
-not `1`), and the width is always 8 bytes, whatever the discriminant type
-(`i16`, `u8`, and `u8` for non-enums). -/
+Divergences and silent bugs in `evalPlaceDiscriminant`:
+1. For every enum other than `Ordering`, `.aggregate` returns the variant index
+   at 8 bytes, not the declared discriminant at `<T as DiscriminantKind>::Discriminant`
+   width (`Neg16::A` is `0` at 8 bytes, not `65534` at 2 bytes; `NonZeroEnum::A`
+   is `0` at 8 bytes, not `1` at 1 byte).
+2. Non-enums return `0` at 8 bytes instead of `u8` (1 byte).
+3. Silent bug on `.unit`: `| .unit => .ok (.scalar ⟨0, 8⟩)` ignores the place's
+   type, so `tDiscr tNever .unit` returns `.scalar 0 8` instead of `.ub`.
+4. Silent bug on `.scalar` C-like enums with discriminant gaps: `ScalarInt.inRange`
+   checks only the wrapping `validRange`, not `variantDiscriminants`, so the
+   undeclared gap value `5` in `Neg16` (`-2, 300, 7`) is accepted as `.scalar 5 2`
+   instead of `.ub`. -/
 theorem trusted_discriminant_agreement_and_divergence :
     tDiscr tOrdering (.aggregate 0 []) = .scalar 255 1 ∧
     tDiscr tOrdering (.aggregate 1 []) = .scalar 0 1 ∧
@@ -3242,9 +3560,10 @@ theorem trusted_discriminant_agreement_and_divergence :
     tDiscr tOrdering (.scalar ⟨2, 1⟩) = .ub ∧
     tDiscr tOptU32 .uninit = .ub ∧
     tDiscr tOptU32 (.aggregate 5 []) = .ub ∧
-    -- divergences
+    -- divergences & silent bugs
     tDiscr tNeg16 (.aggregate 0 []) = .scalar 0 8 ∧
     tDiscr tNeg16 (.aggregate 1 []) = .scalar 1 8 ∧
+    tDiscr tNeg16 (.scalar ⟨5, 2⟩) = .scalar 5 2 ∧
     tDiscr tNonZeroEnum (.aggregate 0 []) = .scalar 0 8 ∧
     tDiscr tU32 (.scalar ⟨7, 4⟩) = .scalar 0 8 ∧
     tDiscr tPlain (.aggregate 0 [.scalar ⟨7, 4⟩]) = .scalar 0 8 ∧
@@ -3299,16 +3618,135 @@ theorem trusted_validate_loaded_value_checks_bool_and_char_only :
   repeat' apply And.intro
   all_goals decide +kernel
 
+section TrustedRigidProtos
+open Trusted.Rustc.V2026_06_01.MirAst
+
+/-- Prototype `ensure_monomorphic_enough` check over `Trusted`'s `RigidTy`:
+returns `false` on type parameters, associated aliases, and opaque `.other`
+renderings so Track A fails closed before evaluating `needs_drop` or
+`variant_count`. -/
+def tIsMonomorphicProto : Nat → RigidTy → Bool
+  | 0, _ => false
+  | _, .param _ _ | _, .alias _ _ | _, .other _ => false
+  | _, .bool | _, .char | _, .int _ | _, .uint _ | _, .float _ | _, .never | _, .str
+  | _, .dynamic _ | _, .foreign _ => true
+  | gas + 1, .tuple fields => fields.all (tIsMonomorphicProto gas)
+  | gas + 1, .array elem _ | gas + 1, .slice elem | gas + 1, .ref _ elem
+  | gas + 1, .rawPtr _ elem => tIsMonomorphicProto gas elem
+  | gas + 1, .adt _ args | gas + 1, .fnDef _ args | gas + 1, .closure _ args =>
+    args.all (tIsMonomorphicProto gas)
+  | gas + 1, .fnPtr inputs output _ _ =>
+    inputs.all (tIsMonomorphicProto gas) && tIsMonomorphicProto gas output
+
+/-- Prototype `needs_drop` evaluator over `Trusted`'s `RigidTy` without ADT
+drop-glue capture metadata: answers exact `false` for primitives, references,
+raw pointers (even `*mut Adt`), `fn()`, `str`, `extern type`, and zero-length
+arrays (even `[Adt; 0]`); answers exact `true` for `dyn Trait` (and tuples
+containing `dyn Trait`); and fails closed (`none` → `.unsupported`) on any ADT,
+generic parameter, alias, or `.other` type rather than unsoundly defaulting to
+`false`. -/
+def tNeedsDropProto : Nat → RigidTy → Option Bool
+  | 0, _ => none
+  | gas + 1, k =>
+    if !tIsMonomorphicProto (gas + 1) k then none
+    else
+      match k with
+      | .bool | .char | .int _ | .uint _ | .float _ | .never | .str | .foreign _
+      | .fnDef _ _ | .fnPtr _ _ _ _ | .ref _ _ | .rawPtr _ _ => some false
+      | .dynamic _ => some true
+      | .array elem len => if len == 0 then some false else tNeedsDropProto gas elem
+      | .slice elem => tNeedsDropProto gas elem
+      | .tuple fields | .closure _ fields => pAnyOpt (tNeedsDropProto gas) fields
+      | .adt _ _ | .param _ _ | .alias _ _ | .other _ => none
+
+/-- Prototype `variant_count` evaluator over `Trusted`'s `RigidTy` without
+declared-variant-count capture metadata: returns `some 0` for non-ADT
+monomorphic types (matching pinned rustc `interpret/intrinsics.rs:273-295`),
+and fails closed (`none` → `.unsupported`) for ADTs (where `TypeLayout`
+cannot distinguish `Option<!>` from `enum One { A }` or `struct Plain`),
+type parameters, aliases, and `.other` (which may wrap `ty::Pat`). -/
+def tVariantCountProto : RigidTy → Option Nat
+  | .bool | .char | .int _ | .uint _ | .float _ | .never | .str | .tuple _ | .array _ _
+  | .slice _ | .ref _ _ | .rawPtr _ _ | .fnDef _ _ | .fnPtr _ _ _ _ | .closure _ _
+  | .dynamic _ | .foreign _ => some 0
+  | .adt _ _ | .param _ _ | .alias _ _ | .other _ => none
+
+/-- Track A blueprint verification directly on `Trusted.MirAst.RigidTy`: exact
+answers where `RigidTy` suffices (`*mut Adt`, `[Adt; 0]`, primitives, `dyn`,
+non-ADT `variant_count = 0`) and strict fail-closed `none` on ADTs lacking
+capture metadata (`Guarded`, `Plain`, `Option<!>`, `Ordering`, `(u8, Adt)`,
+`[Adt; 2]`) and generic parameters. -/
+theorem trusted_rigid_ty_needs_drop_and_variant_count_proto :
+    tNeedsDropProto 8 (.uint .u32) = some false ∧
+    tNeedsDropProto 8 (.rawPtr .mut (.adt "proto::Guarded" [])) = some false ∧
+    tNeedsDropProto 8 (.array (.adt "proto::Guarded" []) 0) = some false ∧
+    tNeedsDropProto 8 (.foreign "Opaque") = some false ∧
+    tNeedsDropProto 8 (.dynamic "Trait") = some true ∧
+    tNeedsDropProto 8 (.tuple [.dynamic "Trait", .adt "proto::Opaque" []]) = some true ∧
+    tNeedsDropProto 8 (.adt "proto::Guarded" []) = none ∧
+    tNeedsDropProto 8 (.adt "proto::Plain" []) = none ∧
+    tNeedsDropProto 8 (.tuple [.uint .u8, .adt "proto::Opaque" []]) = none ∧
+    tNeedsDropProto 8 (.array (.adt "proto::Guarded" []) 2) = none ∧
+    tNeedsDropProto 8 (.rawPtr .mut (.param 0 "T")) = none ∧
+    tNeedsDropProto 8 (.array (.param 0 "T") 0) = none ∧
+    tVariantCountProto (.uint .u32) = some 0 ∧
+    tVariantCountProto (.tuple []) = some 0 ∧
+    tVariantCountProto (.never) = some 0 ∧
+    tVariantCountProto (.array (.uint .u32) 4) = some 0 ∧
+    tVariantCountProto (.adt "core::option::Option" [.never]) = none ∧
+    tVariantCountProto (.adt "core::cmp::Ordering" []) = none ∧
+    tVariantCountProto (.param 0 "T") = none ∧
+    tVariantCountProto (.other "pat") = none := by
+  repeat' apply And.intro
+  all_goals decide +kernel
+
+end TrustedRigidProtos
+
 section LaterDialect
 open Trusted.Rustc.V2026_08_01
 
+/-- Minimal `V2026_08_01` layouts pinning the two helpers whose definitions
+diverge from `V2026_06_01`: `Option<NonZero<u8>>` (niche, tag at offset `0`
+overlapping payload at offset `0`), `Ordering` (`255, 0, 1`), and
+`NonZeroEnum` (`1, 2`). -/
+def v08Layouts : Layout.LayoutTable :=
+  { pointerBits := 64, isLittleEndian := true
+    entries := [
+      -- 0: Option<NonZero<u8>>
+      { size := ⟨1⟩, align := ⟨1⟩
+        backendRepr := .scalar (.initialized (.int 8 false) ⟨0, 255⟩)
+        fields := .arbitrary [⟨0⟩] [0]
+        variants := .multiple (.initialized (.int 8 false) ⟨0, 255⟩) 0
+          [.arbitrary [] [], .arbitrary [⟨0⟩] [0]]
+        isUninhabited := false },
+      -- 1: Ordering (i8, Less=255, Equal=0, Greater=1)
+      { size := ⟨1⟩, align := ⟨1⟩
+        backendRepr := .scalar (.initialized (.int 8 true) ⟨255, 1⟩)
+        fields := .arbitrary [⟨0⟩] [0]
+        variants := .multiple (.initialized (.int 8 true) ⟨255, 1⟩) 0
+          [.arbitrary [] [], .arbitrary [] [], .arbitrary [] []]
+        isUninhabited := false },
+      -- 2: NonZeroEnum (u8, A=1, B=2)
+      { size := ⟨1⟩, align := ⟨1⟩
+        backendRepr := .scalar (.initialized (.int 8 false) ⟨1, 2⟩)
+        fields := .arbitrary [⟨0⟩] [0]
+        variants := .multiple (.initialized (.int 8 false) ⟨1, 2⟩) 0
+          [.arbitrary [] [], .arbitrary [] []]
+        isUninhabited := false } ] }
+
 /-- The later dialect's copies of the shared helpers behave the same on
-primitives: the float cast saturates, `bool` is zero-valid and not
-uninit-valid, and floats are not decodable at all. -/
+primitives: the float cast saturates on `f32` and rejects `f16`/`f128`, `bool`
+is zero-valid and not uninit-valid, and floats are not decodable at all. -/
 theorem later_dialect_helpers_on_primitives :
     (MirSemantics.evalFloatCast .floatToInt (some { kind := .float .f32, layoutIdx := 0 })
         { kind := .int .i32, layoutIdx := 0 } MirSemantics.emptyLayoutTable
         (.scalar ⟨0x4F000000, 4⟩)).isSome = true ∧
+    (MirSemantics.evalFloatCast .floatToInt (some { kind := .float .f16, layoutIdx := 0 })
+        { kind := .int .i32, layoutIdx := 0 } MirSemantics.emptyLayoutTable
+        (.scalar ⟨0x4300, 2⟩)).isNone = true ∧
+    (MirSemantics.evalFloatCast .floatToInt (some { kind := .float .f128, layoutIdx := 0 })
+        { kind := .int .i32, layoutIdx := 0 } MirSemantics.emptyLayoutTable
+        (.scalar ⟨0x4000C000000000000000000000000000, 16⟩)).isNone = true ∧
     (MirSemantics.decodeValueFromBytes 4 MirSemantics.emptyLayoutTable
         { kind := .bool, layoutIdx := 0 } [.init 0 none]).isSome = true ∧
     (MirSemantics.decodeValueFromBytes 4 MirSemantics.emptyLayoutTable
@@ -3318,6 +3756,56 @@ theorem later_dialect_helpers_on_primitives :
     (MirSemantics.decodeValueFromBytes 4 MirSemantics.emptyLayoutTable
         { kind := .float .f32, layoutIdx := 0 }
         [.init 0 none, .init 0 none, .init 0 none, .init 0 none]).isSome = false := by
+  repeat' apply And.intro
+  all_goals decide +kernel
+
+/-- Concrete Lean proof of the behavioral divergences between `V2026_08_01`
+and `V2026_06_01` flagged by the parity audit:
+1. `V2026_08_01.decodeValueFromBytes` indexes `variantShapes` directly by
+   `tagSc.bits` (no `variantDiscriminants`), so `Ordering::Less` (`255`) fails
+   to decode, `NonZeroEnum::A` (`1`) misdecodes as variant `1` instead of `0`,
+   and `NonZeroEnum::B` (`2`) fails to decode (whereas `V2026_06_01` decodes
+   all three via `variantDiscriminants`).
+2. `V2026_08_01.MirSemantics.Value` has no `.uninit` constructor (so
+   `evalPlaceDiscriminant` cannot represent or guard an uninitialized payload
+   behind a disjoint tag), and `V2026_08_01.evalPlaceDiscriminant` shares the
+   same 8-byte variant-index divergence on `NonZeroEnum` and the silent `.unit`
+   bug on `.never`. -/
+theorem later_dialect_divergences_on_discriminant_and_decode :
+    (MirSemantics.decodeValueFromBytes 4 v08Layouts
+      { kind := .adt "core::cmp::Ordering" [], layoutIdx := 1 } [.init 255 none]).isNone = true ∧
+    (match MirSemantics.decodeValueFromBytes 4 v08Layouts
+        { kind := .adt "proto::NonZeroEnum" [], layoutIdx := 2 } [.init 1 none] with
+     | some (.aggregate 1 []) => true
+     | _ => false) = true ∧
+    (MirSemantics.decodeValueFromBytes 4 v08Layouts
+      { kind := .adt "proto::NonZeroEnum" [], layoutIdx := 2 } [.init 2 none]).isNone = true ∧
+    (match MirSemantics.evalPlaceDiscriminant (.aggregate 0 []) [] MirSemantics.emptyMemory
+        ⟨0, []⟩ [{ mutability := .not, ty := { kind := .adt "proto::NonZeroEnum" [], layoutIdx := 2 }
+                   debugName := none }] v08Layouts with
+     | .ok (.scalar ⟨0, 8⟩) _ _ => true
+     | _ => false) = true ∧
+    (match MirSemantics.evalPlaceDiscriminant .unit [] MirSemantics.emptyMemory
+        ⟨0, []⟩ [{ mutability := .not, ty := { kind := .never, layoutIdx := 0 }
+                   debugName := none }] v08Layouts with
+     | .ok (.scalar ⟨0, 8⟩) _ _ => true
+     | _ => false) = true ∧
+    (match tTy tOrdering with
+     | some tty =>
+       match Trusted.Rustc.V2026_06_01.MirSemantics.decodeValueFromBytes 4 tLayouts tty
+           [.init 255 none] with
+       | some (.aggregate 0 []) => true
+       | _ => false
+     | none => false) = true ∧
+    (match tTy tNonZeroEnum with
+     | some tty =>
+       match Trusted.Rustc.V2026_06_01.MirSemantics.decodeValueFromBytes 4 tLayouts tty
+           [.init 1 none],
+         Trusted.Rustc.V2026_06_01.MirSemantics.decodeValueFromBytes 4 tLayouts tty
+           [.init 2 none] with
+       | some (.aggregate 0 []), some (.aggregate 1 []) => true
+       | _, _ => false
+     | none => false) = true := by
   repeat' apply And.intro
   all_goals decide +kernel
 
@@ -3485,16 +3973,19 @@ def pCoverage : List (String × List Name) := [
   ("align_of", [``align_of_sized, ``align_of_rejected, ``trusted_nullary_size_align_agreement,
     ``trusted_nullary_rejects_oversized_and_malformed_layouts]),
   ("offset_of", [``offset_of_fields, ``offset_of_rejected, ``offset_of_reads_operands_first,
-    ``trusted_offset_of_agreement]),
+    ``trusted_offset_of_agreement, ``trusted_resolve_offset_of_path_multi_hop]),
   ("variant_count", [``variant_count_table, ``variant_count_rejected,
-    ``variant_count_is_not_layout_derivable, ``variant_count_matches_layout]),
+    ``variant_count_is_not_layout_derivable, ``variant_count_matches_layout,
+    ``trusted_rigid_ty_needs_drop_and_variant_count_proto]),
   ("needs_drop", [``needs_drop_false, ``needs_drop_true, ``needs_drop_rejected,
-    ``needs_drop_rule]),
+    ``needs_drop_rule, ``trusted_rigid_ty_needs_drop_and_variant_count_proto]),
   ("discriminant_value", [``discriminant_c_like, ``discriminant_niche,
     ``discriminant_reads_only_the_tag, ``discriminant_non_enum, ``discriminant_invalid_pointer,
     ``discriminant_uninhabited, ``discriminant_invalid_tag, ``discriminant_tree_borrows,
     ``discriminant_tree_borrows_failure_is_tree_access, ``discriminant_ctfe_pointer_niche,
-    ``trusted_discriminant_agreement_and_divergence, ``minirust_discriminant_agreement,
+    ``vendored_read_immediate_reads_scalar_pair_skipping_padding,
+    ``trusted_discriminant_agreement_and_divergence,
+    ``later_dialect_divergences_on_discriminant_and_decode, ``minirust_discriminant_agreement,
     ``minirust_discriminant_niche_out_of_range_divergence]),
   ("assert_inhabited", [``assert_intrinsics_are_no_ops_in_the_dispatcher,
     ``assert_intrinsics_write_nothing, ``inhabited_types_validate,
@@ -3502,6 +3993,7 @@ def pCoverage : List (String × List Name) := [
     ``inhabitedness_matrix_trusted_and_minirust, ``assert_inhabited_outcomes]),
   ("assert_zero_valid", [``assert_intrinsics_are_no_ops_in_the_dispatcher, ``zero_valid,
     ``zero_invalid, ``assert_zero_valid_outcomes, ``bool_and_char_are_zero_valid,
+    ``char_surrogate_rejected_by_visitor_not_scalar_range,
     ``minirust_validity_agreement, ``trusted_validity_agreement,
     ``trusted_decode_uses_layout_slot_zero_for_elements, ``check_scalar_ranges]),
   ("assert_mem_uninitialized_valid", [``assert_intrinsics_are_no_ops_in_the_dispatcher,
@@ -3516,9 +4008,10 @@ def pCoverage : List (String × List Name) := [
   ("float_to_int_unchecked", [``float_to_int_truncates, ``float_to_int_zero_and_small,
     ``float_to_int_boundaries_in_range, ``float_to_int_nan_and_infinity_are_ub,
     ``float_to_int_out_of_range_is_ub, ``f32_literal_below_i32_min_rounds_into_range,
-    ``float_to_int_rejected, ``float_to_int_is_to_integer_checked,
-    ``float_to_int_math_dispatch_agrees,
-    ``trusted_float_cast_saturates_where_the_intrinsic_is_ub, ``minirust_has_no_float_or_char])]
+    ``float_to_int_rejected, ``float_to_int_f16_and_f128,
+    ``float_to_int_is_to_integer_checked, ``float_to_int_math_dispatch_agrees,
+    ``trusted_float_cast_saturates_where_the_intrinsic_is_ub,
+    ``later_dialect_helpers_on_primitives, ``minirust_has_no_float_or_char])]
 
 /-! The audit below fails the build unless: every constant of this file is a
 safe declaration that depends on no axiom beyond `propext`, `Quot.sound` and
