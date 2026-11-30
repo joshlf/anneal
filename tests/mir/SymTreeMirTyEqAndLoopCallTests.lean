@@ -3275,6 +3275,206 @@ theorem callSummaryMut_protected_sibling_borrow_canary (v : Nat)
     exact ⟨1, wpUntilV2026_step_eq hStepAdd
       (wpUntilV2026_stop ⟨seqGet?_set?_eq hSet3, hKeepIn3, hPop2.2.2⟩)⟩
 
+/-! ### `[adv Ep2-B4]` Grandparent-Frame `&mut` Write: Whole-Stack Framing -/
+
+/-- `fn gp_mid(x: &mut u8) { let k = 9; set5(x) }`: forwards a `&mut` it
+received from ITS caller down to `set5`. -/
+private def gpMidBody : CapturedMir :=
+  { defPath := "test::gp_mid"
+    phase := .runtimePostCleanup
+    role := .subject
+    argCount := 1
+    localDecls := [testDecl "_0" testUnitTy, testDecl "x" testRefMutU8Ty, testDecl "k"]
+    basicBlocks :=
+      [ { statements :=
+            [ testStmt (.storageLive 2)
+            , testStmt (.assign (testPlace 2) (.use (testConstU8 9))) ]
+          terminator := testCallTerm "test::set5" [.move (testPlace 1)] 0 1
+          isCleanup := false }
+      , { statements := []
+          terminator := testTerm .return_
+          isCleanup := false } ]
+    fnAbi := testFnAbi
+    layouts := mutLayouts
+    allocations := [] }
+
+/-- `fn gp_root() -> u8 { let mut a = 1; gp_mid(&mut a); a }`. -/
+private def gpRootBody : CapturedMir :=
+  { defPath := "test::gp_root"
+    phase := .runtimePostCleanup
+    role := .subject
+    argCount := 0
+    localDecls :=
+      [ testDecl "_0", testDecl "a", testDecl "r" testRefMutU8Ty
+      , testDecl "u" testUnitTy ]
+    basicBlocks :=
+      [ { statements :=
+            [ testStmt (.storageLive 1)
+            , testStmt (.assign (testPlace 1) (.use (testConstU8 1)))
+            , testStmt (.storageLive 2)
+            , testStmt (.assign (testPlace 2) (.ref (.mut false) (testPlace 1)))
+            , testStmt (.storageLive 3) ]
+          terminator := testCallTerm "test::gp_mid" [.move (testPlace 2)] 3 1
+          isCleanup := false }
+      , { statements := [testStmt (.assign (testPlace 0) (.use (.copy (testPlace 1))))]
+          terminator := testTerm .return_
+          isCleanup := false } ]
+    fnAbi := testFnAbi
+    layouts := mutLayouts
+    allocations := [] }
+
+private def gpStep (s : MachineState) : MachineState :=
+  match v2026Step gpRootBody s with
+  | .step s' => s'
+  | .done _ => s
+  | .fault _ => s
+
+private def gpS0 : MachineState :=
+  initMachineStateWithCallees gpRootBody [] [gpMidBody, set5CalleeBody]
+
+/-- Inside `gp_mid`, at its `.call set5` terminator (8 steps). -/
+private def gpSCall : MachineState :=
+  gpStep (gpStep (gpStep (gpStep (gpStep (gpStep (gpStep (gpStep gpS0)))))))
+
+private def gpEntry : MachineState := gpStep gpSCall
+private def gpS1 : MachineState := gpStep gpEntry
+private def gpS2 : MachineState := gpStep gpS1
+
+private def gpFallback : SavedCallerFrame :=
+  savedCallerV2026 gpMidBody gpSCall.frame [] (testPlace 0) 1 []
+
+/-- `gp_mid`'s saved frame at the call / at `set5`'s `.return_`. -/
+private def gpMidCaller : SavedCallerFrame :=
+  match gpEntry.memory.callStack with
+  | c :: _ => c
+  | [] => gpFallback
+
+private def gpMidCallerRet : SavedCallerFrame :=
+  match gpS2.memory.callStack with
+  | c :: _ => c
+  | [] => gpFallback
+
+/-- Rest stack below `gp_mid` (the root's saved frame) at the call / at return. -/
+private def gpRest : List SavedCallerFrame :=
+  match gpEntry.memory.callStack with
+  | _ :: r => r
+  | [] => []
+
+private def gpRestRet : List SavedCallerFrame :=
+  match gpS2.memory.callStack with
+  | _ :: r => r
+  | [] => []
+
+private def gpArgs : List Value :=
+  match get? gpEntry.frame.locals 1 with
+  | some (.init v) => [v]
+  | some .uninit => []
+  | some .dead => []
+  | none => []
+
+private def gpPopMem : Memory := popCalleeFrameV2026 gpS2 gpMidCallerRet gpRestRet
+
+private def gpWS (d : Nat) (j : Local) : Prop := d = 0 ∧ j = 1
+
+private theorem gp_stepsTo_cons {s t : MachineState} {k : Nat}
+    (h : v2026Step gpRootBody s = .step (gpStep s))
+    (hk : StepsToV2026 gpRootBody k (gpStep s) t) :
+    StepsToV2026 gpRootBody (k + 1) s t :=
+  .step h hk
+
+/-- Root frame with `a := 5` (the grandchild-written value). -/
+private def gpRootL5 : List SavedCallerFrame → List LocalSlot
+  | c :: _ =>
+    match set? c.frame.locals 1 (.init (.scalar ⟨5, 1⟩)) with
+    | some l => l
+    | none => []
+  | [] => []
+
+/-- **`[adv Ep2-B4]` Grandparent `&mut` write canary**: `gp_root` passes
+`&mut a` to `gp_mid`, which forwards it to `set5`; `set5` writes `*x = 5` into
+the ROOT frame two levels up (`rest' ≠ restStack`, so the immediate-caller rule
+`wpUntilV2026_call_mut_framed` is inapplicable). `wpUntilV2026_call_mut_stack_framed`
+with `WS = {(0, a)}` composes the call at `gp_mid`, and the root returns `a = 5`. -/
+theorem callSummary_mut_grandparent_write_stack_framed_canary :
+    gpRestRet ≠ gpRest ∧
+    ∃ bound, ExecWithinStepsV2026 gpRootBody [] [gpMidBody, set5CalleeBody]
+      (mirNormalPost (fun r _ => r = .scalar ⟨5, 1⟩)) bound := by
+  refine ⟨fun h => ?_, ?_⟩
+  · have hA := congrArg (fun rs => match rs with
+      | c :: _ => get? c.frame.locals 1
+      | [] => none) h
+    change some (LocalSlot.init (Value.scalar ⟨5, 1⟩)) =
+      some (LocalSlot.init (Value.scalar ⟨1, 1⟩)) at hA
+    injection hA with hS
+    injection hS with hV
+    injection hV with hB
+    cases hB
+  have hPre : StepsToV2026 gpRootBody 8 gpS0 gpSCall :=
+    gp_stepsTo_cons rfl (gp_stepsTo_cons rfl (gp_stepsTo_cons rfl
+      (gp_stepsTo_cons rfl (gp_stepsTo_cons rfl (gp_stepsTo_cons rfl
+        (gp_stepsTo_cons rfl (gp_stepsTo_cons rfl (.refl _))))))))
+  let post : MirOutcome → Prop := mirNormalPost (fun r _ => r = .scalar ⟨5, 1⟩)
+  let R : SavedCallerFrame → List SavedCallerFrame → Value → Memory → Prop :=
+    fun c' r' v m => c' = gpMidCallerRet ∧ r' = gpRestRet ∧ v = .unit ∧ m = gpPopMem
+  have hCall : v2026Step gpRootBody gpSCall =
+      .step (calleeEntryFromSavedV2026 set5CalleeBody gpArgs gpMidCaller gpRest
+        gpSCall.memory) := rfl
+  have hEntryEq : calleeEntryFromSavedV2026 set5CalleeBody gpArgs gpMidCaller gpRest
+      gpSCall.memory = gpEntry := rfl
+  have hSum : ∃ f, wpUntilV2026 gpRootBody (CalleeReturnsMutV2026 set5CalleeBody R)
+      post (fun _ => False) f
+      (calleeEntryFromSavedV2026 set5CalleeBody gpArgs gpMidCaller gpRest
+        gpSCall.memory) := by
+    rw [hEntryEq]
+    refine ⟨2, wpUntilV2026_step_eq (rfl : v2026Step _ gpEntry = .step gpS1)
+      (wpUntilV2026_step_eq (rfl : v2026Step _ gpS1 = .step gpS2)
+        (wpUntilV2026_stop ?_))⟩
+    exact ⟨_, .unit, gpMidCallerRet, gpRestRet, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
+      rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  have hRootSF : SavedFrameFramedV2026 (gpWS 0) (match gpRest with
+      | c :: _ => c
+      | [] => gpFallback) (match gpRestRet with
+      | c :: _ => c
+      | [] => gpFallback) := by
+    refine ⟨rfl, rfl, fun j hj => ?_⟩
+    have hSet : set? (match gpRest with
+        | c :: _ => c
+        | [] => gpFallback).frame.locals 1 (.init (.scalar ⟨5, 1⟩)) =
+        some (gpRootL5 gpRest) := rfl
+    have hRetL : (match gpRestRet with
+        | c :: _ => c
+        | [] => gpFallback).frame.locals = gpRootL5 gpRest := rfl
+    rw [hRetL]
+    exact seqGet?_set?_ne hSet (fun h => hj ⟨rfl, h⟩)
+  have hStkF : StackFramedV2026 gpWS gpRest gpRestRet := ⟨hRootSF, trivial⟩
+  have hWp : ∃ F, wpUntilOkV2026 gpRootBody (fun _ => False) post F gpSCall := by
+    refine wpUntilV2026_call_mut_stack_framed (W := fun _ => False)
+      (WL := fun _ => False) (WS := gpWS) (lid := 0) (oldSlot := .uninit)
+      hCall rfl rfl (fun h => by cases h) (fun h => h) hSum
+      (fun c' r' v m hR => ?_) (fun c' r' v _ memD locals2 mem2 hR _ _ hMem2 _ _ _
+        hSet _ _ _ => ?_)
+    · obtain ⟨hc, hr, _, hm⟩ := hR
+      subst hc hr hm
+      exact ⟨hStkF, SavedFrameFramedV2026.refl _ _,
+        FramedMemV2026.of_stack_update (fun _ => False) gpSCall.memory
+          gpPopMem.borrows gpRestRet gpPopMem.activeCallee gpPopMem.activeProtectors,
+        rfl⟩
+    · obtain ⟨hc, hr, hv, hm⟩ := hR
+      subst hc hr hv hm
+      have h6 : set? gpMidCallerRet.frame.locals 0 (.init .unit) =
+          some (match set? gpMidCallerRet.frame.locals 0 (.init .unit) with
+            | some l => l
+            | none => []) := rfl
+      rw [h6] at hSet
+      injection hSet with hL
+      subst hL
+      subst hMem2
+      exact ⟨3, wpUntilV2026_step_eq rfl (wpUntilV2026_step_eq rfl
+        (wpUntilV2026_done_eq rfl rfl))⟩
+  obtain ⟨F, hF⟩ := hWp
+  exact ⟨8 + F, reachesDoneWithinV2026_of_stepsTo hPre
+    (wpUntilOkV2026_false_iff_reachesDoneWithinV2026.mp hF)⟩
+
 /-! ## Section 4: `Anneal.MirWp.ReturnMemAndLeBytesV2026` Canaries -/
 
 /-- Symbolic `u16`, `u32`, and `u64` little-endian byte-slice-to-scalar
@@ -4258,16 +4458,35 @@ def auditModuleStrict (modName : Name) (quotAllow : List Name)
     bad := constViolations env n ci axs quotAllow ++ bad
   reportOrPass s!"{modName} quotAllow={quotAllow.length}" bad count minCount
 
+/-- `[adv Ep2-B4]` A constant under `exclPrefix` is exempt from the strict
+audit ONLY if it is a non-`Prop` meta helper (a `CommandElabM` program or its
+auxiliary matcher/data): any theorem, or any declaration whose type is a
+proposition, under the meta-audit namespace is still audited strictly, so a
+suite "theorem" cannot dodge the audit by being placed in `MetaAudit`. -/
+def isAuditExempt (exclPrefix : Name) (n : Name) (ci : ConstantInfo) :
+    CommandElabM Bool := do
+  let user := (Lean.privateToUserName? n).getD n
+  if !exclPrefix.isPrefixOf user then return false
+  match ci with
+  | .thmInfo _ => return false
+  | _ =>
+    let isPropTy ← liftTermElabM <| Lean.Meta.isProp ci.type
+    return !isPropTy
+
 /-- Strict audit of EVERY constant defined in the current (test) module,
-except the meta-audit helpers under `exclPrefix`. -/
+except the non-`Prop` meta-audit helpers under `exclPrefix`. -/
 def auditCurrentModule (exclPrefix : Name) (minCount : Nat) :
     CommandElabM Unit := do
   let env ← getEnv
   let mut bad : List String := []
   let mut count : Nat := 0
   for (n, ci) in env.constants.map₂.toList do
-    let user := (Lean.privateToUserName? n).getD n
-    if exclPrefix.isPrefixOf user then continue
+    if ← isAuditExempt exclPrefix n ci then
+      -- Even exempt meta helpers must never depend on `sorryAx`.
+      let axs ← liftCoreM <| Lean.collectAxioms n
+      if axs.contains ``sorryAx then
+        bad := s!"exempt meta helper uses sorryAx: {n}" :: bad
+      continue
     count := count + 1
     let axs ← liftCoreM <| Lean.collectAxioms n
     bad := constViolations env n ci axs [] ++ bad
@@ -4357,7 +4576,11 @@ def forbiddenToks : List String :=
   [ "so" ++ "rry", "ad" ++ "mit", "native" ++ "_decide", "decide" ++ "!"
   , "om" ++ "ega", "bv" ++ "_decide", "by" ++ "_cases", "gr" ++ "ind"
   , "ax" ++ "iom", "non" ++ "computable", "implemented" ++ "_by"
-  , "ext" ++ "ern", "cs" ++ "imp" ]
+  , "ext" ++ "ern", "cs" ++ "imp"
+  -- `[adv Ep2-B4]` `set_option debug.skipKernelTC true` admits declarations
+  -- WITHOUT kernel typechecking (no trace in the `.olean`, so only a source
+  -- gate can see it).
+  , "skipKernel" ++ "TC" ]
 
 /-- Declaration-modifier scan catching `partial`/`unsafe` before any
 declaration keyword even across intermediate modifiers (`private`, `protected`,
@@ -4484,6 +4707,10 @@ def textGateSrc (path : String) (src : String) (requirePrelude : Bool) :
   for v in forbiddenModifierDecls allToks ++ heartbeatViolations hb allToks ++
       recDepthViolations rd allToks do
     bad := s!"{path}: cross-line {v}" :: bad
+  -- `[adv Ep2-B4]` `#exit` silently drops every later declaration (and, in
+  -- the test file, the trailing audit itself) while the file still compiles.
+  if hasSubStr stripped ("#ex" ++ "it") then
+    bad := s!"{path}: forbidden `#exit` (silent truncation)" :: bad
   if requirePrelude && !sawPrelude then
     bad := s!"{path}: first code token is not `prelude`" :: bad
   return bad
@@ -4570,12 +4797,24 @@ run_cmd do
     , ("attribute [local, " ++ "exp" ++ "ose] foo", "expose")
     , ("pub" ++ "lic def f := 1", "public def")
     , ("pub" ++ "lic\ntheorem t : True := trivial", "public theorem")
-    , ("set_option " ++ "maxRec" ++ "Depth 0 in", "unlimited") ]
+    , ("set_option " ++ "maxRec" ++ "Depth 0 in", "unlimited")
+    , ("set_option debug." ++ "skipKernel" ++ "TC true in", "skipKernel" ++ "TC")
+    , ("theorem t : True := trivial\n" ++ "#ex" ++ "it\n", "#ex" ++ "it") ]
   for (snippet, needle) in cases435 do
     let vs := textGateSrc "sim" snippet false
     if !(vs.any (fun s => hasSubStr s needle)) then
       throwError m!"[self-test] textGateSrc failed to flag `{snippet}`: {vs}"
-  logInfo m!"[self-test] PASS: 15 constant classes + stripCode/textGateSrc self-tests"
+  -- `[adv Ep2-B4]` audit-exemption self-test: theorems and Prop-typed
+  -- constants under the excluded prefix are NOT exempt; Type-valued helpers are.
+  if ← isAuditExempt `Nat ``Nat.succ_le_succ
+      ((← getEnv).find? ``Nat.succ_le_succ).get! then
+    throwError m!"[self-test] theorem under the excluded prefix was exempted"
+  if !(← isAuditExempt `Nat ``Nat.add ((← getEnv).find? ``Nat.add).get!) then
+    throwError m!"[self-test] Type-valued helper under the prefix not exempted"
+  if ← isAuditExempt `Nat ``Nat.lt_irrefl ((← getEnv).find? ``Nat.lt_irrefl).get! then
+    throwError m!"[self-test] Prop-typed constant under the prefix was exempted"
+  logInfo m!"[self-test] PASS: 15 constant classes + stripCode/textGateSrc + \
+    audit-exemption self-tests"
 
 open Lean Elab Command MetaAudit in
 -- Exhaustive audit across ALL FOUR converged modules (including acyclic layering):
@@ -4627,6 +4866,7 @@ run_cmd do
     , ``loopInv_negative_diverging_and_forged_summary_refuted
     , ``callSummary_mut_arg_callee_refutes_pinned_checkpoint
     , ``callSummary_mut_arg_callee_framed_canary
+    , ``callSummary_mut_grandparent_write_stack_framed_canary
     , ``callSummaryMut_generic_symbolic_setter_canary
     , ``callSummaryMut_protected_sibling_borrow_canary
     , ``returnMem_leBytes_u16_u32_u64_symbolic
@@ -4738,6 +4978,8 @@ run_cmd do
     , `CallSummaryMutBoundedV2026, `CallSummaryV2026.to_mut
     , `wpUntilV2026_call_mut, `wpUntilV2026_call_of_summaryMut
     , `wpUntilV2026_call_mut_framed, `wpUntilV2026_call_of_summaryMut_framed
+    , `StackFramedV2026, `StackFramedV2026.refl, `StackFramedV2026.length_eq
+    , `StackFramedV2026.eq_of_empty, `wpUntilV2026_call_mut_stack_framed
     , `wpUntilV2026_call_framed_field
     , `CalleeAtReturnMutV2026, `CalleeAtReturnV2026.to_mut
     , `CallSummaryWlpMutV2026, `CallSummaryAtMutV2026
