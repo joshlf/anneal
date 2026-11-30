@@ -50,8 +50,20 @@ Exercises `Anneal.Diag.ConcreteRefuteV2026` over genuine `V2026_06_01`
      `EnvelopeTheorem` (honest `.unbridged` disclosure + `noPinnedBoundaryRef`),
      positive `BodyRefutesUB`, and refutations of `BodySatisfiesEntry` /
      `EnvelopeTheorem` on all mutant families.
-5. **Self-Tested Trailing `run_cmd` Axiom, Hygiene & Transitive-Source Gate**:
-   - Self-tests 11 independent detectors with exact diagnostic fragments.
+5. **Adversarial Vacuity, Realism & Adequacy Regressions**:
+   - Fail-closed `v2026ConcreteExecModel`: unresolved external calls,
+     `FailureKind.unsupported` semantic gaps, missing bodies, and fabricated
+     unwind/abort memories can neither be vacuously certified nor reported as UB.
+   - `RootEntryMemory` rejects an undeclared callee table smuggled inside `mem₀`.
+   - `DualPolarWitness.PostAdequate` / `.Realistic` reject bundles against
+     tautological or output-blind postconditions and semantic-gap faults.
+   - `veil#226`: a slot-only ambient-frame predicate admits a second
+     ambient-corrupting mutant; `AmbientFrameExactOn` kills every such mutant.
+   - `kani#5238`: a genuinely dropped LOOP-HEAD invariant, violated at a
+     reachable intermediate state by a mutant whose final outcome and trace are
+     identical to the baseline's.
+6. **Self-Tested Trailing `run_cmd` Axiom, Hygiene & Transitive-Source Gate**:
+   - Self-tests 17 independent detectors with exact diagnostic fragments.
    - Audits every constant of `Anneal.Diag.ConcreteRefuteV2026` and this test
      module for counts, axioms, pinned `Trusted.*`-inheritance allowlists,
      zero `._unsafe_rec`, zero `_sparseCasesOn`, zero `Lean`-module constants
@@ -356,7 +368,7 @@ def clampAddAdmitNormal :
   h_wf := rfl
   h_arity := rfl
   h_args_ty := ⟨u32Val_valid rfl, u32Val_valid rfl, True.intro⟩
-  h_root := ⟨rfl, rfl, rfl⟩
+  h_root := ⟨rfl, rfl, rfl, rfl⟩
   h_pre := ⟨10, 32, Nat.le_of_ble_eq_true rfl, Nat.le_of_ble_eq_true rfl, rfl⟩
   h_exec := rfl
   h_post := ⟨rfl, fun x y hArgs => by
@@ -383,7 +395,7 @@ def clampAddAdmitOverflow :
   h_wf := rfl
   h_arity := rfl
   h_args_ty := ⟨u32Val_valid rfl, u32Val_valid rfl, True.intro⟩
-  h_root := ⟨rfl, rfl, rfl⟩
+  h_root := ⟨rfl, rfl, rfl, rfl⟩
   h_pre := ⟨u32MaxBits, 5, Nat.le_of_ble_eq_true rfl, Nat.le_of_ble_eq_true rfl, rfl⟩
   h_exec := rfl
   h_post := ⟨rfl, fun x y hArgs => by
@@ -407,7 +419,7 @@ def clampAddDualPolarWrongRet :
       (initMemoryOfBody clampAddGood) (u32Val 43) (initMemoryOfBody clampAddGood)
       [⟨.inr (.inl (.emit (.event 0))), PUnit.unit⟩]
       rfl rfl ⟨u32Val_valid rfl, u32Val_valid rfl, True.intro⟩
-      ⟨rfl, rfl, rfl⟩ clampAddAdmitNormal.h_pre rfl
+      ⟨rfl, rfl, rfl, rfl⟩ clampAddAdmitNormal.h_pre rfl
       (fun hPost => u32Val_ne_of_beq_false (a := 43) (b := 42) rfl
         (hPost.2 10 32 rfl))
 
@@ -961,7 +973,7 @@ def loopAccumAdmitDeclared :
   h_wf := rfl
   h_arity := rfl
   h_args_ty := ⟨u32Val_valid rfl, True.intro⟩
-  h_root := ⟨rfl, rfl, rfl⟩
+  h_root := ⟨rfl, rfl, rfl, rfl⟩
   h_pre := rfl
   h_exec := loopAccumGood_exec
   h_post := ⟨⟨u32Val 6, rfl⟩, ⟨u32Val 3, rfl⟩, True.intro⟩
@@ -1017,6 +1029,11 @@ theorem test_kani5238_dropped_loop_invariant_pure :
           [.unbridgedSemantics "v2026_06_01_concrete_mir"]) := by
   have hDroppedMem : clLoopInvTriangularSum ∈ loopDeclaredClauses :=
     List.Mem.tail _ (List.Mem.head _)
+  have hLoweredSub : ∀ cl, cl ∈ loopLoweredClauses → cl ∈ loopDeclaredClauses := by
+    intro cl hCl
+    cases hCl with
+    | head _ => exact List.Mem.head _
+    | tail _ hTl => cases hTl
   have hLoweredOk :
       ConjoinClauses loopLoweredClauses [u32Val 3] (initMemoryOfBody loopAccumGood)
         (.aggregate 0 [u32Val 3, u32Val 3]) (initMemoryOfBody loopAccumGood) :=
@@ -1029,14 +1046,14 @@ theorem test_kani5238_dropped_loop_invariant_pure :
     injection hFields with hHead _
     exact u32Val_ne_of_beq_false (a := 3) (b := 6) rfl hHead
   let pair := kani5238_dropped_clause_admit_and_refute
-    loopAccumAdmitDeclared hDroppedMem
+    loopAccumAdmitDeclared hDroppedMem hLoweredSub
     (bodyMut := loopAccumMutDroppedInv) (fuelMut := 40)
     (retVal' := .aggregate 0 [u32Val 3, u32Val 3])
     (mem₁' := initMemoryOfBody loopAccumGood) (trMut := loopTrace3)
     rfl rfl ⟨u32Val_valid rfl, True.intro⟩ loopAccumMutDroppedInv_exec
     hLoweredOk hDroppedBad
   have hGap := kani5238_dropped_clause_adequacy_gap
-    loopAccumAdmitDeclared hDroppedMem
+    loopAccumAdmitDeclared hDroppedMem hLoweredSub
     (bodyMut := loopAccumMutDroppedInv) (fuelMut := 40)
     (retVal' := .aggregate 0 [u32Val 3, u32Val 3])
     (mem₁' := initMemoryOfBody loopAccumGood) (trMut := loopTrace3)
@@ -1057,11 +1074,11 @@ theorem test_kani5238_dropped_loop_invariant_pure :
             [] [] [.forallSafety, .termination]
             [.unbridgedSemantics "v2026_06_01_concrete_mir"]) :=
     refute_singleBody_envelopeTheorem (List.Mem.head _)
-      (hGap.2.2.2 { bodies := [loopAccumMutDroppedInv], callees := [] } 0
+      (hGap.2.2.2.2.2.2.2 { bodies := [loopAccumMutDroppedInv], callees := [] } 0
         [.unbridgedSemantics "v2026_06_01_concrete_mir"] _ rfl rfl
         (fun _ h => h) (fun _ _ _ h => h))
-  exact ⟨loopAccumGood_exec, loopAccumMutDroppedInv_exec, ⟨pair.1⟩, ⟨pair.2⟩,
-    hGap.1, hGap.2.1, hGap.2.2.1, hNotEnv⟩
+  exact ⟨loopAccumGood_exec, loopAccumMutDroppedInv_exec, ⟨pair.2.1⟩, ⟨pair.2.2⟩,
+    hGap.1, hGap.2.1, hGap.2.2.2.1, hNotEnv⟩
 
 /-- Test 6: `kani#5238` thin `StatefulClaim` refutation of the buggy looping
 mutant under the full declared spec (`testQuotAllowed`). -/
@@ -1161,7 +1178,7 @@ def readRefCleanAdmitFrame :
   h_wf := rfl
   h_arity := rfl
   h_args_ty := ⟨mutRefU32_valid _, mutRefU32_valid _, True.intro⟩
-  h_root := ⟨rfl, rfl, rfl⟩
+  h_root := ⟨rfl, rfl, rfl, rfl⟩
   h_pre := ⟨rfl, rfl⟩
   h_exec := rfl
   h_post := ⟨rfl, rfl⟩
@@ -1178,7 +1195,7 @@ def readRefMutAdmitWeak :
   h_wf := rfl
   h_arity := rfl
   h_args_ty := ⟨mutRefU32_valid _, mutRefU32_valid _, True.intro⟩
-  h_root := ⟨rfl, rfl, rfl⟩
+  h_root := ⟨rfl, rfl, rfl, rfl⟩
   h_pre := ⟨rfl, rfl⟩
   h_exec := rfl
   h_post := rfl
@@ -1297,7 +1314,7 @@ def addOneAdmitWitness :
   h_wf := rfl
   h_arity := rfl
   h_args_ty := ⟨u32Val_valid rfl, True.intro⟩
-  h_root := ⟨rfl, rfl, rfl⟩
+  h_root := ⟨rfl, rfl, rfl, rfl⟩
   h_pre := ⟨rfl, rfl⟩
   h_exec := rfl
   h_post := ⟨rfl, rfl⟩
@@ -1325,7 +1342,7 @@ private theorem addOneGoodSilent_exec_all (bits : Nat) (mem : Memory)
   | mk nextAllocId globals borrows nextTag callees traitImpls callStack
        activeCallee activeProtectors nextProtector callerLocals fnPtrs
        exposedAllocIds rootUnwindCeiling =>
-    rcases hRoot with ⟨hAc, hCs, hAp⟩
+    rcases hRoot with ⟨hAc, hCs, hAp, _⟩
     dsimp only at hAc hCs hAp
     subst hAc
     subst hCs
@@ -1456,16 +1473,19 @@ theorem test_assuranceConservation_v2026_live_bridges :
       | [v] =>
         rcases hArgsTy with ⟨⟨bits, _, rfl⟩, _⟩
         have hExec4 := addOneGoodSilent_exec_all bits mem hRoot
-        intro ⟨fuel, fk, tr, hFault⟩
-        have hEq := execMirConcreteFromState_det_across_fuel
-          (body := addOneGoodSilent)
-          (st := .running (initMachineStateWithMemoryAndCallees addOneGoodSilent
-            [u32Val bits] mem []))
-          (fuel₁ := 4) (fuel₂ := fuel)
-          (fun h => ConcreteOutcome.noConfusion h)
-          (fun h => ConcreteOutcome.noConfusion h)
-          hExec4 hFault
-        cases hEq
+        refine ⟨?_, ?_⟩
+        · intro ⟨fuel, fk, tr, hFault⟩
+          have hEq := execMirConcreteWithCallees_det
+            (fun h => ConcreteOutcome.noConfusion h)
+            (fun h => ConcreteOutcome.noConfusion h)
+            hExec4 hFault
+          cases hEq
+        · intro ⟨fuel, req, tr, hExt⟩
+          have hEq := execMirConcreteWithCallees_det
+            (fun h => ConcreteOutcome.noConfusion h)
+            (fun h => ConcreteOutcome.noConfusion h)
+            hExec4 hExt
+          cases hEq
     · intro ⟨args, mem⟩ ⟨_, hLen, hArgsTy, hRoot⟩ ⟨_, ⟨x, _, hArgsEq, hBorNil⟩⟩
       subst hArgsEq
       have hExec4 := addOneGoodSilent_exec_all x mem hRoot
@@ -1500,7 +1520,7 @@ theorem test_assuranceConservation_v2026_live_bridges :
         injection hSc with hBits _
         subst hBits
         rfl
-      · intro m ⟨_, fuel, tr, hPan⟩
+      · intro m ⟨fuel, tr, hPan⟩
         have hEq := execMirConcreteFromState_det_across_fuel
           (body := addOneGoodSilent)
           (st := .running (initMachineStateWithMemoryAndCallees addOneGoodSilent
@@ -1510,7 +1530,7 @@ theorem test_assuranceConservation_v2026_live_bridges :
           (fun h => ConcreteOutcome.noConfusion h)
           hPan hExec4
         cases hEq
-      · intro m ⟨_, fuel, tr, hAb⟩
+      · intro m ⟨fuel, tr, hAb⟩
         have hEq := execMirConcreteFromState_det_across_fuel
           (body := addOneGoodSilent)
           (st := .running (initMachineStateWithMemoryAndCallees addOneGoodSilent
@@ -1521,7 +1541,7 @@ theorem test_assuranceConservation_v2026_live_bridges :
           hAb hExec4
         cases hEq
     · exact Or.inl ⟨([u32Val 41], initMemoryOfBody addOneGoodSilent),
-        ⟨rfl, rfl, ⟨u32Val_valid rfl, True.intro⟩, ⟨rfl, rfl, rfl⟩⟩,
+        ⟨rfl, rfl, ⟨u32Val_valid rfl, True.intro⟩, ⟨rfl, rfl, rfl, rfl⟩⟩,
         ⟨fun h => Bool.noConfusion h,
           ⟨41, Nat.le_of_ble_eq_true rfl, rfl, rfl⟩⟩⟩
   have hAddOneEnv :
@@ -1585,8 +1605,8 @@ theorem test_assuranceConservation_v2026_live_bridges :
         { bodies := [clampAddMutUb], callees := [] } 0 gaps
         clampAddMutUb ubRefEntry :=
     bodyRefutesUB_of_execFault (fuel := 8) (args := [u32Val u32MaxBits, u32Val 1])
-      (mem₀ := initMemoryOfBody clampAddMutUb) (fk := .ub) (tr := [])
-      rfl rfl rfl rfl rfl hArgsOvfTy ⟨rfl, rfl, rfl⟩ hPreOvf rfl
+      (mem₀ := initMemoryOfBody clampAddMutUb) (tr := [])
+      rfl rfl rfl rfl rfl hArgsOvfTy ⟨rfl, rfl, rfl, rfl⟩ hPreOvf rfl
   have hNotSatWrong :
       ¬ BodySatisfiesEntry v2026ConcreteExecModel
           { bodies := [clampAddMutWrongRet], callees := [] } 0 gaps
@@ -1596,7 +1616,7 @@ theorem test_assuranceConservation_v2026_live_bridges :
       (retVal' := u32Val 43) (mem₁' := initMemoryOfBody clampAddGood)
       (tr := [⟨.inr (.inl (.emit (.event 0))), PUnit.unit⟩])
       rfl rfl rfl ⟨u32Val_valid rfl, u32Val_valid rfl, True.intro⟩
-      ⟨rfl, rfl, rfl⟩ clampAddAdmitNormal.h_pre rfl hBad43
+      ⟨rfl, rfl, rfl, rfl⟩ clampAddAdmitNormal.h_pre rfl hBad43
   have hNotSatUb :
       ¬ BodySatisfiesEntry v2026ConcreteExecModel
           { bodies := [clampAddMutUb], callees := [] } 0 gaps
@@ -1604,7 +1624,7 @@ theorem test_assuranceConservation_v2026_live_bridges :
     refute_bodySatisfiesEntry_of_execFault (fuel := 8)
       (args := [u32Val u32MaxBits, u32Val 1]) (mem₀ := initMemoryOfBody clampAddMutUb)
       (fk := .ub) (tr := [])
-      rfl rfl rfl hArgsOvfTy ⟨rfl, rfl, rfl⟩ rfl
+      rfl rfl rfl hArgsOvfTy ⟨rfl, rfl, rfl, rfl⟩ rfl
   have hNotSatPanic :
       ¬ BodySatisfiesEntry v2026ConcreteExecModel
           { bodies := [clampAddMutPanic], callees := [] } 0 gaps
@@ -1612,7 +1632,7 @@ theorem test_assuranceConservation_v2026_live_bridges :
     refute_bodySatisfiesEntry_of_execPanic (fuel := 16)
       (args := [u32Val u32MaxBits, u32Val 1]) (mem₀ := initMemoryOfBody clampAddMutPanic)
       (tr := [])
-      rfl rfl rfl hArgsOvfTyPanic ⟨rfl, rfl, rfl⟩ hPreOvf rfl rfl
+      rfl rfl rfl hArgsOvfTyPanic ⟨rfl, rfl, rfl, rfl⟩ hPreOvf rfl rfl
   have hNotSatAbort :
       ¬ BodySatisfiesEntry v2026ConcreteExecModel
           { bodies := [clampAddMutAbort], callees := [] } 0 gaps
@@ -1620,7 +1640,7 @@ theorem test_assuranceConservation_v2026_live_bridges :
     refute_bodySatisfiesEntry_of_execAbort (fuel := 16)
       (args := [u32Val u32MaxBits, u32Val 1]) (mem₀ := initMemoryOfBody clampAddMutAbort)
       (tr := [])
-      rfl rfl rfl hArgsOvfTyAbort ⟨rfl, rfl, rfl⟩ hPreOvf rfl rfl
+      rfl rfl rfl hArgsOvfTyAbort ⟨rfl, rfl, rfl, rfl⟩ hPreOvf rfl rfl
   have hNotEnvWrong :
       ¬ EnvelopeTheorem
           (mkEnvelope v2026ConcreteExecModel
@@ -1655,16 +1675,777 @@ theorem test_assuranceConservation_v2026_live_bridges :
     hUbRef, hNotSatWrong, hNotSatUb, hNotSatPanic, hNotSatAbort,
     hNotEnvWrong, hNotEnvUb⟩
 
-/-! ## 5. Self-Tested Trailing `run_cmd` Axiom, Hygiene & Transitive-Source Gate
+/-! ## 5. Adversarial Vacuity, Realism & Adequacy Regressions
 
-Self-tests 11 independent detectors with exact diagnostic fragments (`Classical.choice`,
-`sorryAx`, unsafe-rec companion name, sparse-cases body reference, `Quot.sound` under
-`propextOnly`, `unsafe`, `opaque`/`partial`, `axiom`, unauthorized `Quot.sound`
-transitive source, unauthorized `Classical.choice` transitive source, and
-`Lean`-module transitive leak), then audits EVERY declaration of
+Each test below pins an attack that an under-constrained concrete-refutation
+library would let through:
+
+- **5a** unresolved external calls, semantic-gap faults, missing bodies, and
+  fabricated unwind/abort memories on `v2026ConcreteExecModel`;
+- **5b** an undeclared callee table smuggled inside the root entry `Memory`;
+- **5c** `DualPolarWitness` bundles against tautological or output-blind
+  postconditions (including the baseline body reused as its own "mutant");
+- **5d** a subtly weakened ambient-frame predicate (`veil#226`) that pins one
+  ambient slot and forgets the rest;
+- **5e** a genuinely dropped LOOP-HEAD invariant (`kani#5238`) violated by a
+  mutant whose final outcome and trace are identical to the baseline's;
+- **5f** the pinned `V2026_06_01` dialect of every executed step. -/
+
+/-! ### 5a. Fail-Closed `v2026ConcreteExecModel` -/
+
+/-- Zero-argument body whose only action is an unresolved call to `ext::oracle`. -/
+def extCallOnly : CapturedMir :=
+  let extFnTy : Ty := { kind := .fnDef "ext::oracle" [], layoutIdx := 0 }
+  let extFnOp : Operand := .constant { ty := extFnTy, val := .zeroSized }
+  mkBody "crate::ext::call_only" 0
+    [ mkDecl tyU32 (some "ret") ]
+    [ mkBb [] (.call extFnOp [] (loc 0) (some 1) .continue_),
+      mkBb [] .return_ ]
+
+/-- Body hitting an unmodeled construct (`InlineAsm`), which the trusted
+semantics rejects with `FailureKind.unsupported` (a semantic gap, not UB). -/
+def unsupportedAsmBody : CapturedMir :=
+  mkBody "crate::asm::unsupported" 0
+    [ mkDecl tyU32 (some "ret") ]
+    [ mkBb [] (.inlineAsm "nop" [] .continue_) ]
+
+/-- `extCallOnly` stops at the unresolved `ext::oracle` call from EVERY root
+entry memory (`RootEntryMemory` rules out a hidden callee table). -/
+private theorem extCallOnly_exec_all (mem : Memory) (hRoot : RootEntryMemory mem) :
+    ∃ req, execMirConcreteWithCallees 1 extCallOnly [] [] mem =
+      .externalCall req [] := by
+  cases mem with
+  | mk nextAllocId globals borrows nextTag callees traitImpls callStack
+       activeCallee activeProtectors nextProtector callerLocals fnPtrs
+       exposedAllocIds rootUnwindCeiling =>
+    rcases hRoot with ⟨hAc, hCs, hAp, hCl⟩
+    dsimp only at hAc hCs hAp hCl
+    subst hAc
+    subst hCs
+    subst hAp
+    subst hCl
+    exact ⟨_, rfl⟩
+
+/-- Test 10: `v2026ConcreteExecModel` is fail-closed (pure `[propext]`):
+- an unresolved-external-call body can be certified against NO entry, neither a
+  `postReturn := False` + `terminates := true` entry (which a fault-only
+  `wellFormed` would accept vacuously) nor the weakest possible entry;
+- an unresolved external call and a `FailureKind.unsupported` fault are NOT
+  undefined behavior (`¬ faultsUB`), yet both still block certification;
+- a body missing from the program can never back `BodyRefutesUB`;
+- a panicking / aborting body cannot certify a "memory unchanged on unwind /
+  abort" frame, even with `noUnwind = false` / `noAbort = false`. -/
+theorem test_execModel_failClosed_extCall_semanticGap_and_unwindFrame :
+    let extProg : ConcreteMirProgram := { bodies := [extCallOnly] }
+    let asmProg : ConcreteMirProgram := { bodies := [unsupportedAsmBody] }
+    let gaps : List DisclosedGap := [.unbridgedSemantics "v2026_06_01_concrete_mir"]
+    let falseEntry : VerifiedEntry Nat (List Value × Memory) Value Memory :=
+      { identity := "crate::ext::call_only"
+        sig := 0
+        contract :=
+          { postReturn := fun _ _ _ => False
+            effects := { terminates := true, noUnwind := true, noAbort := true } } }
+    let weakestEntry : VerifiedEntry Nat (List Value × Memory) Value Memory :=
+      { identity := "crate::ext::call_only"
+        sig := 0
+        contract :=
+          { effects := { terminates := false, noUnwind := false, noAbort := false } } }
+    let asmEntry : VerifiedEntry Nat (List Value × Memory) Value Memory :=
+      { identity := "crate::asm::unsupported"
+        sig := 0
+        contract :=
+          { effects := { terminates := false, noUnwind := false, noAbort := false } } }
+    let unwindFrameEntry : VerifiedEntry Nat (List Value × Memory) Value Memory :=
+      { identity := "crate::arith::clamp_add"
+        sig := 2
+        contract :=
+          { behaviorPre := fun q => clampAddPre q.1 q.2
+            postUnwind := fun q m => m = q.2
+            effects := { terminates := true, noUnwind := false, noAbort := true } } }
+    let abortFrameEntry : VerifiedEntry Nat (List Value × Memory) Value Memory :=
+      { identity := "crate::arith::clamp_add"
+        sig := 2
+        contract :=
+          { behaviorPre := fun q => clampAddPre q.1 q.2
+            postAbort := fun q m => m = q.2
+            effects := { terminates := true, noUnwind := true, noAbort := false } } }
+    (∀ mem, RootEntryMemory mem →
+      ∃ req, execMirConcreteWithCallees 1 extCallOnly [] [] mem =
+        .externalCall req []) ∧
+    ¬ BodySatisfiesEntry v2026ConcreteExecModel extProg 0 gaps extCallOnly falseEntry ∧
+    ¬ BodySatisfiesEntry v2026ConcreteExecModel extProg 0 gaps extCallOnly weakestEntry ∧
+    ¬ EnvelopeTheorem
+        (mkEnvelope v2026ConcreteExecModel extProg [falseEntry] [] []
+          [.forallSafety, .termination] gaps) ∧
+    (∀ mem, RootEntryMemory mem →
+      ¬ v2026ConcreteExecModel.faultsUB
+          (v2026ConcreteExecModel.execForBody extProg 0) ([], mem)) ∧
+    ¬ BodySatisfiesEntry v2026ConcreteExecModel
+        { bodies := [clampAddExtCall] } 0 gaps clampAddExtCall
+        { identity := "crate::arith::clamp_add_ext", sig := 2,
+          contract :=
+            { postReturn := fun _ _ _ => False
+              effects := { terminates := true, noUnwind := true, noAbort := true } } } ∧
+    execMirConcreteWithCallees 4 unsupportedAsmBody [] [] emptyMemory =
+      .faulted .unsupported [] ∧
+    ¬ BodySatisfiesEntry v2026ConcreteExecModel asmProg 0 gaps unsupportedAsmBody asmEntry ∧
+    ¬ v2026ConcreteExecModel.faultsUB
+        (v2026ConcreteExecModel.execForBody asmProg 0) ([], emptyMemory) ∧
+    (∀ r : RefutationEntry Nat (List Value × Memory),
+      ¬ BodyRefutesUB v2026ConcreteExecModel { bodies := [] } 7 [] addOneGoodSilent r) ∧
+    ¬ BodySatisfiesEntry v2026ConcreteExecModel
+        { bodies := [clampAddMutPanic] } 0 gaps clampAddMutPanic unwindFrameEntry ∧
+    ¬ BodySatisfiesEntry v2026ConcreteExecModel
+        { bodies := [clampAddMutAbort] } 0 gaps clampAddMutAbort abortFrameEntry := by
+  intro extProg asmProg gaps falseEntry weakestEntry asmEntry unwindFrameEntry abortFrameEntry
+  have hRootEmpty : RootEntryMemory emptyMemory := ⟨rfl, rfl, rfl, rfl⟩
+  have hExtEmpty := extCallOnly_exec_all emptyMemory hRootEmpty
+  have hNotFalse :
+      ¬ BodySatisfiesEntry v2026ConcreteExecModel extProg 0 gaps extCallOnly falseEntry := by
+    rcases hExtEmpty with ⟨req, hExec⟩
+    exact refute_bodySatisfiesEntry_of_execExternalCall (prog := extProg)
+      rfl rfl rfl True.intro hRootEmpty hExec
+  have hNotWeakest :
+      ¬ BodySatisfiesEntry v2026ConcreteExecModel extProg 0 gaps extCallOnly weakestEntry := by
+    rcases hExtEmpty with ⟨req, hExec⟩
+    exact refute_bodySatisfiesEntry_of_execExternalCall (prog := extProg)
+      rfl rfl rfl True.intro hRootEmpty hExec
+  have hPreOvf : clampAddPre [u32Val u32MaxBits, u32Val 1]
+      (initMemoryOfBody clampAddMutPanic) :=
+    ⟨u32MaxBits, 1, Nat.le_of_ble_eq_true rfl, Nat.le_of_ble_eq_true rfl, rfl⟩
+  have hMemNe : ¬ (ambientInitMem = initMemoryOfBody clampAddMutPanic) :=
+    fun h => Nat.ne_of_beq_eq_false (n := 3) (m := 1) rfl (congrArg (fun m : Memory => m.nextTag) h)
+  exact ⟨extCallOnly_exec_all, hNotFalse, hNotWeakest,
+    refute_singleBody_envelopeTheorem (List.Mem.head _) hNotFalse,
+    (fun mem hRoot => by
+      rcases extCallOnly_exec_all mem hRoot with ⟨req, hExec⟩
+      exact not_faultsUB_of_exec (prog := extProg) (defId := 0) rfl hExec
+        (fun h => ConcreteOutcome.noConfusion h)
+        (fun _ h => ConcreteOutcome.noConfusion h)),
+    refute_bodySatisfiesEntry_of_execExternalCall
+      (prog := { bodies := [clampAddExtCall] }) (fuel := 8)
+      (args := [u32Val 10, u32Val 32]) (mem₀ := initMemoryOfBody clampAddExtCall)
+      (tr := [])
+      rfl rfl rfl ⟨u32Val_valid rfl, u32Val_valid rfl, True.intro⟩
+      ⟨rfl, rfl, rfl, rfl⟩ rfl,
+    rfl,
+    refute_bodySatisfiesEntry_of_execFault (prog := asmProg) (fuel := 4)
+      (args := []) (mem₀ := emptyMemory) (fk := .unsupported) (tr := [])
+      rfl rfl rfl True.intro hRootEmpty rfl,
+    not_faultsUB_of_exec (prog := asmProg) (defId := 0) (fuel := 4)
+      (args := []) (mem₀ := emptyMemory) (out := .faulted .unsupported [])
+      rfl rfl
+      (fun h => ConcreteOutcome.noConfusion h)
+      (fun _ h => by
+        injection h with hFk _
+        cases hFk),
+    (fun r hRef => by
+      rcases hRef with ⟨_, _, _, _, q, _, _, _, hUb⟩
+      exact not_faultsUB_of_missing_body (prog := { bodies := [] }) (defId := 7)
+        (q := q) rfl hUb),
+    refute_bodySatisfiesEntry_of_execPanic_postUnwind
+      (prog := { bodies := [clampAddMutPanic] }) (fuel := 16)
+      (args := [u32Val u32MaxBits, u32Val 1])
+      (mem₀ := initMemoryOfBody clampAddMutPanic) (mBad := ambientInitMem) (tr := [])
+      rfl rfl rfl ⟨u32Val_valid rfl, u32Val_valid rfl, True.intro⟩
+      ⟨rfl, rfl, rfl, rfl⟩ hPreOvf rfl hMemNe,
+    refute_bodySatisfiesEntry_of_execAbort_postAbort
+      (prog := { bodies := [clampAddMutAbort] }) (fuel := 16)
+      (args := [u32Val u32MaxBits, u32Val 1])
+      (mem₀ := initMemoryOfBody clampAddMutAbort) (mBad := ambientInitMem) (tr := [])
+      rfl rfl rfl ⟨u32Val_valid rfl, u32Val_valid rfl, True.intro⟩
+      ⟨rfl, rfl, rfl, rfl⟩ hPreOvf rfl hMemNe⟩
+
+/-! ### 5b. Undeclared Callee Table Smuggled Through Root `Memory` -/
+
+/-- Callee body an adversary hides inside `mem₀.callees` under the same
+`defPath` as the unresolved `ext::oracle` call. -/
+def oracleSeven : CapturedMir :=
+  mkBody "ext::oracle" 0
+    [ mkDecl tyU32 (some "ret") ]
+    [ mkBb [ mkStmt (.assign (loc 0) (.use (u32ConstOp 7))) ] .return_ ]
+
+/-- Root memory carrying an undeclared callee code table. -/
+def smuggledCalleeMem : Memory :=
+  { emptyMemory with callees := [oracleSeven] }
+
+/-- Test 11: with DECLARED `callees := []`, a clean root memory stops at the
+unresolved `ext::oracle` call, while `smuggledCalleeMem` silently resolves the
+same call through the hidden table and returns normally. `RootEntryMemory`
+rejects the smuggled memory, so no `ConcreteAdmitWitness` (hence no spurious
+admission or counterexample) can be built on it, and under `RootEntryMemory`
+the effective callee table is exactly the declared one (pure `[propext]`). -/
+theorem test_rootEntryMemory_rejects_smuggled_callee_table :
+    (∃ req, execMirConcreteWithCallees 16 extCallOnly [] [] emptyMemory =
+      .externalCall req []) ∧
+    (∃ r m tr, execMirConcreteWithCallees 16 extCallOnly [] [] smuggledCalleeMem =
+      .returned r m tr) ∧
+    ¬ RootEntryMemory smuggledCalleeMem ∧
+    (∀ (pre : List Value → Memory → Prop)
+       (post : List Value → Memory → Value → Memory → Prop)
+       (w : ConcreteAdmitWitness extCallOnly [] pre post),
+      w.mem₀ ≠ smuggledCalleeMem) ∧
+    (∀ (callees : List CapturedMir) (mem : Memory), RootEntryMemory mem →
+      (initMachineStateWithMemoryAndCallees extCallOnly [] mem callees).memory.callees =
+        callees) := by
+  have hNot : ¬ RootEntryMemory smuggledCalleeMem := by
+    intro h
+    have h' : ([oracleSeven] : List CapturedMir) = [] := h.2.2.2
+    cases h'
+  exact ⟨⟨_, rfl⟩, ⟨_, _, _, rfl⟩, hNot,
+    (fun _ _ w hEq => hNot (hEq ▸ w.h_root)),
+    (fun _ _ hRoot => rootEntryMemory_effective_callees hRoot)⟩
+
+/-! ### 5c. Post-Adequacy & Realism of `DualPolarWitness` Bundles -/
+
+/-- Output-blind postcondition: it only inspects the INPUT arguments. -/
+def outputBlindPost (args : List Value) (_mem₀ : Memory) (_retVal : Value)
+    (_mem₁ : Memory) : Prop :=
+  args = [u32Val 10, u32Val 32]
+
+/-- A `DualPolarWitness` against `outputBlindPost` whose "mutant" is the
+baseline body `clampAddGood` itself, refuted on a different input. The bare
+bundle is inhabited; `DualPolarWitness.PostAdequate` is what rejects it. -/
+def dualPolarOutputBlindSameBody :
+    DualPolarWitness clampAddGood clampAddGood [] clampAddPre outputBlindPost where
+  admitWitness :=
+    { fuel := 16
+      args := [u32Val 10, u32Val 32]
+      mem₀ := initMemoryOfBody clampAddGood
+      retVal := u32Val 42
+      mem₁ := initMemoryOfBody clampAddGood
+      trace := [⟨.inr (.inl (.emit (.event 0))), PUnit.unit⟩]
+      h_wf := rfl
+      h_arity := rfl
+      h_args_ty := ⟨u32Val_valid rfl, u32Val_valid rfl, True.intro⟩
+      h_root := ⟨rfl, rfl, rfl, rfl⟩
+      h_pre := clampAddAdmitNormal.h_pre
+      h_exec := rfl
+      h_post := rfl }
+  refuteWitness :=
+    ConcreteRefuteWitness.execReturn 16 [u32Val u32MaxBits, u32Val 5]
+      (initMemoryOfBody clampAddGood) (u32Val u32MaxBits) (initMemoryOfBody clampAddGood)
+      [⟨.inr (.inl (.emit (.event 1))), PUnit.unit⟩]
+      rfl rfl ⟨u32Val_valid rfl, u32Val_valid rfl, True.intro⟩
+      ⟨rfl, rfl, rfl, rfl⟩ clampAddAdmitOverflow.h_pre rfl
+      (fun hEq => by
+        injection hEq with hHd _
+        exact u32Val_ne_of_beq_false (a := u32MaxBits) (b := 10) rfl hHd)
+
+/-- A `DualPolarWitness` against the tautological postcondition `True`, built
+from a genuine-UB mutant. -/
+def dualPolarTrivialPostUbMutant :
+    DualPolarWitness clampAddGood clampAddMutUb [] clampAddPre (fun _ _ _ _ => True) where
+  admitWitness := clampAddAdmitNormal.weakenPost (fun _ _ _ _ _ _ => True.intro)
+  refuteWitness :=
+    ConcreteRefuteWitness.execFault 8 [u32Val u32MaxBits, u32Val 1]
+      (initMemoryOfBody clampAddMutUb) .ub []
+      rfl rfl ⟨u32Val_valid rfl, u32Val_valid rfl, True.intro⟩
+      ⟨rfl, rfl, rfl, rfl⟩
+      ⟨u32MaxBits, 1, Nat.le_of_ble_eq_true rfl, Nat.le_of_ble_eq_true rfl, rfl⟩ rfl
+
+/-- A fault refutation backed only by an unmodeled construct. -/
+def unsupportedRefuteWitness :
+    ConcreteRefuteWitness unsupportedAsmBody [] (fun _ _ => True) (fun _ _ _ _ => True) :=
+  ConcreteRefuteWitness.execFault 4 [] emptyMemory .unsupported []
+    rfl rfl True.intro ⟨rfl, rfl, rfl, rfl⟩ True.intro rfl
+
+/-- Test 12: post-adequacy and counterexample realism of dual-polar bundles
+(pure `[propext]`):
+- the wrong-return bundle is `PostAdequate` + `Realistic` and yields
+  `PostconditionDichotomy`;
+- the output-blind / same-body bundle and EVERY bundle against `outputBlindPost`
+  or the tautological `True` postcondition are NOT `PostAdequate`;
+- a genuine-UB bundle is `Realistic` but not `PostAdequate`;
+- an `unsupported`-fault refutation is not a `GenuineFault`;
+- violating / faulting mutants are provably different bodies than the baseline. -/
+theorem test_dualPolar_postAdequacy_and_realism :
+    clampAddDualPolarWrongRet.PostAdequate ∧
+    clampAddDualPolarWrongRet.Realistic ∧
+    Anneal.SpecRealizability.PostconditionDichotomy
+      (fun p : List Value × Memory => clampAddPre p.1 p.2)
+      (fun (p : List Value × Memory) (q : Value × Memory) =>
+        clampAddPost p.1 p.2 q.1 q.2) ∧
+    ¬ dualPolarOutputBlindSameBody.PostAdequate ∧
+    (∀ (bodyGood bodyMut : CapturedMir)
+       (w : DualPolarWitness bodyGood bodyMut [] clampAddPre outputBlindPost),
+      ¬ w.PostAdequate) ∧
+    (∀ (bodyGood bodyMut : CapturedMir)
+       (w : DualPolarWitness bodyGood bodyMut [] clampAddPre (fun _ _ _ _ => True)),
+      ¬ w.PostAdequate) ∧
+    ¬ dualPolarTrivialPostUbMutant.PostAdequate ∧
+    dualPolarTrivialPostUbMutant.Realistic ∧
+    ¬ unsupportedRefuteWitness.GenuineFault ∧
+    clampAddMutWrongRet ≠ clampAddGood ∧
+    clampAddMutUb ≠ clampAddGood := by
+  have hAdequate : clampAddDualPolarWrongRet.PostAdequate :=
+    show ([u32Val 10, u32Val 32], initMemoryOfBody clampAddGood) =
+      (clampAddAdmitNormal.args, clampAddAdmitNormal.mem₀) from rfl
+  have hBlind : ForwardOutputInsensitive
+      (fun p : List Value × Memory => clampAddPre p.1 p.2)
+      (fun (p : List Value × Memory) (q : Value × Memory) =>
+        outputBlindPost p.1 p.2 q.1 q.2) :=
+    fun _ _ _ _ h => h
+  have hTriv : ForwardOutputInsensitive
+      (fun p : List Value × Memory => clampAddPre p.1 p.2)
+      (fun (_ : List Value × Memory) (_ : Value × Memory) => True) :=
+    fun _ _ _ _ h => h
+  have hBad43 : ¬ clampAddPost [u32Val 10, u32Val 32] (initMemoryOfBody clampAddGood)
+      (u32Val 43) (initMemoryOfBody clampAddGood) :=
+    fun hP => u32Val_ne_of_beq_false (a := 43) (b := 42) rfl (hP.2 10 32 rfl)
+  exact ⟨hAdequate, True.intro,
+    clampAddDualPolarWrongRet.postconditionDichotomy_of_postAdequate hAdequate,
+    DualPolarWitness.not_postAdequate_of_forwardOutputInsensitive hBlind _,
+    (fun _ _ w => DualPolarWitness.not_postAdequate_of_forwardOutputInsensitive hBlind w),
+    (fun _ _ w => DualPolarWitness.not_postAdequate_of_forwardOutputInsensitive hTriv w),
+    DualPolarWitness.not_postAdequate_of_forwardOutputInsensitive hTriv _,
+    (show FailureKind.ub = FailureKind.ub from rfl),
+    (fun h => by
+      have h' : FailureKind.unsupported = FailureKind.ub := h
+      cases h'),
+    spec_distinguishes_mutant_bodies_ne clampAddAdmitNormal
+      (bodyMut := clampAddMutWrongRet) (fuelMut := 16)
+      (retVal' := u32Val 43) (mem₁' := initMemoryOfBody clampAddGood)
+      (trMut := [⟨.inr (.inl (.emit (.event 0))), PUnit.unit⟩])
+      rfl hBad43,
+    bodyMut_ne_bodyGood_of_outcome_ne (fuel₁ := 16) (fuel₂ := 8)
+      (bodyGood := clampAddGood) (bodyMut := clampAddMutUb) (callees := [])
+      (args := [u32Val u32MaxBits, u32Val 1]) (mem := initMemoryOfBody clampAddGood)
+      (out₁ := .returned (u32Val u32MaxBits) (initMemoryOfBody clampAddGood)
+        [⟨.inr (.inl (.emit (.event 1))), PUnit.unit⟩])
+      (out₂ := .faulted .ub [])
+      (fun h => ConcreteOutcome.noConfusion h)
+      (fun h => ConcreteOutcome.noConfusion h)
+      rfl rfl (fun h => ConcreteOutcome.noConfusion h)⟩
+
+/-! ### 5d. `veil#226`: Subtly Weakened Ambient-Frame Predicate -/
+
+/-- Second ambient-corrupting mutant: returns the EXACT SAME `*p = 42`, then
+overwrites `*p = 7` (caller slot `3`), leaving the slot-`4` ambient cell that
+`ambientFramePost` inspects untouched. -/
+def readRefCorruptTargetMut : CapturedMir :=
+  mkBody "crate::state::read_target" 2
+    [ mkDecl tyU32 (some "ret"),
+      mkDecl tyMutRefU32 (some "p"),
+      mkDecl tyMutRefU32 (some "ambient") ]
+    [ mkBb
+        [ mkStmt (.assign (loc 0) (.use (.copy (derefLoc 1)))),
+          mkStmt (.assign (derefLoc 1) (.use (u32ConstOp 7))) ]
+        .return_ ]
+
+def targetCorruptedMem : Memory :=
+  { ambientInitMem with
+    callerLocals := [
+      .dead, .dead, .dead,
+      .init (u32Val 7),
+      .init (u32Val 99) ] }
+
+/-- Exact ambient frame: return value AND the entire caller-local frame. -/
+def ambientExactFramePost (_args : List Value) (mem₀ : Memory) (retVal : Value)
+    (mem₁ : Memory) : Prop :=
+  retVal = u32Val 42 ∧ mem₁.callerLocals = mem₀.callerLocals
+
+/-- The slot-`4`-only frame postcondition ADMITS the slot-`3` corrupting mutant. -/
+def readRefTargetMutAdmitSlot4Frame :
+    ConcreteAdmitWitness readRefCorruptTargetMut [] ambientPre ambientFramePost where
+  fuel := 8
+  args := ambientArgs
+  mem₀ := ambientInitMem
+  retVal := u32Val 42
+  mem₁ := targetCorruptedMem
+  trace := []
+  h_wf := rfl
+  h_arity := rfl
+  h_args_ty := ⟨mutRefU32_valid _, mutRefU32_valid _, True.intro⟩
+  h_root := ⟨rfl, rfl, rfl, rfl⟩
+  h_pre := ⟨rfl, rfl⟩
+  h_exec := rfl
+  h_post := ⟨rfl, rfl⟩
+
+/-- The exact frame postcondition admits the clean baseline. -/
+def readRefCleanAdmitExactFrame :
+    ConcreteAdmitWitness readRefClean [] ambientPre ambientExactFramePost where
+  fuel := 8
+  args := ambientArgs
+  mem₀ := ambientInitMem
+  retVal := u32Val 42
+  mem₁ := ambientInitMem
+  trace := []
+  h_wf := rfl
+  h_arity := rfl
+  h_args_ty := ⟨mutRefU32_valid _, mutRefU32_valid _, True.intro⟩
+  h_root := ⟨rfl, rfl, rfl, rfl⟩
+  h_pre := ⟨rfl, rfl⟩
+  h_exec := rfl
+  h_post := ⟨rfl, rfl⟩
+
+private theorem localSlots_ne_of_get?_ne {l₁ l₂ : List LocalSlot} (i : Nat)
+    (h : Trusted.Sequence.get? l₁ i ≠ Trusted.Sequence.get? l₂ i) : l₁ ≠ l₂ :=
+  fun hEq => h (congrArg (fun l => Trusted.Sequence.get? l i) hEq)
+
+/-- Test 13: `veil#226` subtly weakened ambient-frame predicate (pure `[propext]`):
+- the slot-`4`-only `ambientFramePost` passes `ambient_frame_non_vacuity`
+  (`¬ AmbientMemoryInsensitive`) yet ADMITS `readRefCorruptTargetMut`, so it is
+  NOT `AmbientFrameExactOn` the caller-local frame;
+- `ambientExactFramePost` IS `AmbientFrameExactOn` the caller-local frame,
+  admits the clean baseline, admits NEITHER mutant, and
+  `ambient_frame_exact_kills_mutant` refutes BOTH mutants (body separation,
+  `¬ EnvelopeTheorem`) with no per-mutant postcondition reasoning;
+- the ambient-blind `ambientWeakPost` is not frame-exact either. -/
+theorem test_veil226_subtly_weakened_frame_predicate :
+    execMirConcreteWithCallees 8 readRefCorruptTargetMut [] ambientArgs ambientInitMem =
+      .returned (u32Val 42) targetCorruptedMem [] ∧
+    Nonempty (ConcreteAdmitWitness readRefCorruptTargetMut [] ambientPre ambientFramePost) ∧
+    ¬ AmbientMemoryInsensitive ambientPre ambientFramePost ∧
+    ¬ AmbientFrameExactOn (fun m : Memory => m.callerLocals) ambientPre ambientFramePost ∧
+    ¬ AmbientFrameExactOn (fun m : Memory => m.callerLocals) ambientPre ambientWeakPost ∧
+    AmbientFrameExactOn (fun m : Memory => m.callerLocals) ambientPre ambientExactFramePost ∧
+    (∀ _ : ConcreteAdmitWitness readRefCorruptTargetMut [] ambientPre ambientExactFramePost,
+      False) ∧
+    (∀ _ : ConcreteAdmitWitness readRefCorruptAmbientMut [] ambientPre ambientExactFramePost,
+      False) ∧
+    readRefCorruptTargetMut ≠ readRefClean ∧
+    readRefCorruptAmbientMut ≠ readRefClean ∧
+    ¬ EnvelopeTheorem
+        (mkEnvelope v2026ConcreteExecModel
+          { bodies := [readRefCorruptTargetMut], callees := [] }
+          [{ identity := "crate::state::read_target"
+             sig := 2
+             contract :=
+               { behaviorPre := fun q => ambientPre q.1 q.2
+                 postReturn := fun q r m => ambientExactFramePost q.1 q.2 r m
+                 effects :=
+                   { terminates := true, noUnwind := true, noAbort := true } } }]
+          [] [] [.forallSafety, .termination]
+          [.unbridgedSemantics "v2026_06_01_concrete_mir"]) := by
+  have hTargetNe : targetCorruptedMem.callerLocals ≠ ambientInitMem.callerLocals :=
+    localSlots_ne_of_get?_ne 3 (fun h => by
+      change (some (.init (u32Val 7)) : Option LocalSlot) = some (.init (u32Val 42)) at h
+      injection h with hSlot
+      injection hSlot with hVal
+      exact u32Val_ne_of_beq_false (a := 7) (b := 42) rfl hVal)
+  have hAmbientNe : ambientCorruptedMem.callerLocals ≠ ambientInitMem.callerLocals :=
+    localSlots_ne_of_get?_ne 4 (fun h => by
+      change (some (.init (u32Val 0)) : Option LocalSlot) = some (.init (u32Val 99)) at h
+      injection h with hSlot
+      injection hSlot with hVal
+      exact u32Val_ne_of_beq_false (a := 0) (b := 99) rfl hVal)
+  have hExact : AmbientFrameExactOn (fun m : Memory => m.callerLocals)
+      ambientPre ambientExactFramePost :=
+    fun _ _ _ _ _ _ h₁ h₂ => h₂.2.trans h₁.2.symm
+  have hFrameBad : ¬ ambientFramePost ambientArgs ambientInitMem (u32Val 42) ambientCorruptedMem := by
+    rintro ⟨_, hSlotEq⟩
+    change (some (.init (u32Val 0)) : Option LocalSlot) = some (.init (u32Val 99)) at hSlotEq
+    injection hSlotEq with hSlot
+    injection hSlot with hVal
+    exact u32Val_ne_of_beq_false (a := 0) (b := 99) rfl hVal
+  have hSlot4NonVac := ambient_frame_non_vacuity_of_mutant readRefCleanAdmitFrame
+    (bodyMut := readRefCorruptAmbientMut) (fuelMut := 8)
+    (mem₁' := ambientCorruptedMem) (trMut := [])
+    rfl rfl ⟨mutRefU32_valid _, mutRefU32_valid _, True.intro⟩ rfl hFrameBad
+  have hKillTarget := ambient_frame_exact_kills_mutant hExact readRefCleanAdmitExactFrame
+    (bodyMut := readRefCorruptTargetMut) (fuelMut := 8)
+    (mem₁' := targetCorruptedMem) (trMut := [])
+    rfl rfl ⟨mutRefU32_valid _, mutRefU32_valid _, True.intro⟩ rfl hTargetNe
+  have hKillAmbient := ambient_frame_exact_kills_mutant hExact readRefCleanAdmitExactFrame
+    (bodyMut := readRefCorruptAmbientMut) (fuelMut := 8)
+    (mem₁' := ambientCorruptedMem) (trMut := [])
+    rfl rfl ⟨mutRefU32_valid _, mutRefU32_valid _, True.intro⟩ rfl hAmbientNe
+  have hNoAdmitTarget :
+      ∀ _ : ConcreteAdmitWitness readRefCorruptTargetMut [] ambientPre ambientExactFramePost,
+        False := by
+    intro w
+    rcases w with ⟨fuel, args, mem₀, retVal, mem₁, trace, _, _, _, _, hPre, hExec, hPost⟩
+    rcases hPre with ⟨hA, hM⟩
+    subst hA
+    subst hM
+    have hDet := execMirConcreteWithCallees_det
+      (fun h => ConcreteOutcome.noConfusion h)
+      (fun h => ConcreteOutcome.noConfusion h)
+      hExec readRefTargetMutAdmitSlot4Frame.h_exec
+    injection hDet with _ hMem _
+    subst hMem
+    exact hTargetNe hPost.2
+  have hNoAdmitAmbient :
+      ∀ _ : ConcreteAdmitWitness readRefCorruptAmbientMut [] ambientPre ambientExactFramePost,
+        False := by
+    intro w
+    rcases w with ⟨fuel, args, mem₀, retVal, mem₁, trace, _, _, _, _, hPre, hExec, hPost⟩
+    rcases hPre with ⟨hA, hM⟩
+    subst hA
+    subst hM
+    have hDet := execMirConcreteWithCallees_det
+      (fun h => ConcreteOutcome.noConfusion h)
+      (fun h => ConcreteOutcome.noConfusion h)
+      hExec readRefMutAdmitWeak.h_exec
+    injection hDet with _ hMem _
+    subst hMem
+    exact hAmbientNe hPost.2
+  exact ⟨rfl, ⟨readRefTargetMutAdmitSlot4Frame⟩, hSlot4NonVac.2.2.1,
+    not_ambientFrameExactOn_of_admits_both readRefCleanAdmitFrame
+      readRefTargetMutAdmitSlot4Frame rfl rfl rfl hTargetNe,
+    not_ambientFrameExactOn_of_ambientMemoryInsensitive
+      (fun _ _ _ _ _ _ hOk => hOk)
+      (readRefCleanAdmitFrame.weakenPost (fun _ _ _ _ _ h => h.1))
+      (mem₁' := ambientCorruptedMem) hAmbientNe,
+    hExact, hNoAdmitTarget, hNoAdmitAmbient,
+    hKillTarget.2.2.2.1, hKillAmbient.2.2.2.1,
+    refute_singleBody_envelopeTheorem (List.Mem.head _)
+      (hKillTarget.2.2.2.2 { bodies := [readRefCorruptTargetMut], callees := [] } 0
+        [.unbridgedSemantics "v2026_06_01_concrete_mir"] _ rfl rfl
+        (fun _ h => h) (fun _ _ _ h => h))⟩
+
+/-! ### 5e. `kani#5238`: Genuinely Dropped LOOP-HEAD Invariant -/
+
+/-- Looping mutant whose loop body accumulates `n + 1 - i` instead of `i`
+(`3 + 2 + 1` instead of `1 + 2 + 3` at `n = 3`): it returns the EXACT SAME final
+`(6, 3)` along the EXACT SAME trace as `loopAccumGood`, but its accumulator
+breaks the triangular-sum loop invariant at intermediate loop-head visits
+(`acc = 3` at `i = 1`, `acc = 5` at `i = 2`). No final-state clause can see it. -/
+def loopAccumMutBrokenInv : CapturedMir :=
+  mkBody "crate::loops::sum_to_n" 1
+    [ mkDecl tyTupleU32U32 (some "ret"),
+      mkDecl tyU32 (some "n"),
+      mkDecl tyU32 (some "acc"),
+      mkDecl tyU32 (some "i"),
+      mkDecl tyBool (some "cond"),
+      mkDecl tyU32 (some "tmp") ]
+    [ mkBb
+        [ mkStmt (.storageLive 2),
+          mkStmt (.assign (loc 2) (.use (u32ConstOp 0))),
+          mkStmt (.storageLive 3),
+          mkStmt (.assign (loc 3) (.use (u32ConstOp 0))),
+          mkStmt (.storageLive 4),
+          mkStmt (.storageLive 5) ]
+        (.goto 1),
+      mkBb
+        [ mkStmt (.assign (loc 4) (.binaryOp .lt (.copy (loc 3)) (.copy (loc 1)))) ]
+        (.switchInt (.copy (loc 4)) { branches := [(0, 3)], otherwise := 2 }),
+      mkBb
+        [ mkStmt (.assign (loc 3) (.binaryOp .add (.copy (loc 3)) (u32ConstOp 1))),
+          mkStmt (.assign (loc 5) (.binaryOp .sub (u32ConstOp 4) (.copy (loc 3)))),
+          mkStmt (.assign (loc 2) (.binaryOp .add (.copy (loc 2)) (.copy (loc 5)))) ]
+        (.goto 1),
+      mkBb
+        [ mkStmt (.assign (loc 0) (.aggregate .tuple [.copy (loc 2), .copy (loc 3)])),
+          mkStmt (.storageDead 5),
+          mkStmt (.storageDead 4),
+          mkStmt (.storageDead 3),
+          mkStmt (.storageDead 2) ]
+        .return_ ]
+    tupleU32U32Layout
+
+private def loopMsB (acc i : Nat) (condSlot tmpSlot : LocalSlot) (bb stmt : Nat) :
+    MachineState :=
+  { frame :=
+      { locals := [.uninit, .init (u32Val 3), .init (u32Val acc), .init (u32Val i),
+                   condSlot, tmpSlot]
+        blockIdx := bb
+        stmtIdx := stmt }
+    memory := initMemoryOfBody loopAccumGood }
+
+private def loopStB (acc i : Nat) (condSlot tmpSlot : LocalSlot) (bb stmt : Nat) :
+    MirExecState :=
+  .running (loopMsB acc i condSlot tmpSlot bb stmt)
+
+private def loopInitB : MirExecState :=
+  .running (initMachineStateWithMemoryAndCallees loopAccumMutBrokenInv [u32Val 3]
+    (initMemoryOfBody loopAccumGood) [])
+
+private def loopInitG : MirExecState :=
+  .running (initMachineStateWithMemoryAndCallees loopAccumGood [u32Val 3]
+    (initMemoryOfBody loopAccumGood) [])
+
+private def loopEv1 : Event MirEffect := ⟨.inr (.inl (.emit (.event 1))), PUnit.unit⟩
+
+/-- `loopAccumMutBrokenInv` executes 3 real loop iterations to the SAME `(6, 3)`
+along the SAME trace, checked in linear kernel time with one
+`execMirConcreteRunSteps` checkpoint per whole loop iteration. -/
+private theorem loopAccumMutBrokenInv_exec :
+    execMirConcreteWithCallees 42 loopAccumMutBrokenInv [] [u32Val 3]
+      (initMemoryOfBody loopAccumGood) =
+      .returned (.aggregate 0 [u32Val 6, u32Val 3])
+        (initMemoryOfBody loopAccumGood) loopTrace3 := by
+  have h0 : execMirConcreteRunSteps 7 loopAccumMutBrokenInv loopInitB =
+      some (loopStB 0 0 .uninit .uninit 1 0, []) := rfl
+  have h1 : execMirConcreteRunSteps 6 loopAccumMutBrokenInv
+      (loopStB 0 0 .uninit .uninit 1 0) =
+      some (loopStB 3 1 (.init (.scalar ⟨1, 1⟩)) (.init (u32Val 3)) 1 0, [loopEv1]) := rfl
+  have h2 : execMirConcreteRunSteps 6 loopAccumMutBrokenInv
+      (loopStB 3 1 (.init (.scalar ⟨1, 1⟩)) (.init (u32Val 3)) 1 0) =
+      some (loopStB 5 2 (.init (.scalar ⟨1, 1⟩)) (.init (u32Val 2)) 1 0, [loopEv1]) := rfl
+  have h3 : execMirConcreteRunSteps 6 loopAccumMutBrokenInv
+      (loopStB 5 2 (.init (.scalar ⟨1, 1⟩)) (.init (u32Val 2)) 1 0) =
+      some (loopStB 6 3 (.init (.scalar ⟨1, 1⟩)) (.init (u32Val 1)) 1 0, [loopEv1]) := rfl
+  have h4 : execMirConcreteFromState 17 loopAccumMutBrokenInv
+      (loopStB 6 3 (.init (.scalar ⟨1, 1⟩)) (.init (u32Val 1)) 1 0) =
+      .returned (.aggregate 0 [u32Val 6, u32Val 3]) (initMemoryOfBody loopAccumGood)
+        [⟨.inr (.inl (.emit (.event 0))), PUnit.unit⟩] := rfl
+  change execMirConcreteFromState 42 loopAccumMutBrokenInv loopInitB = _
+  rw [show (42 : Nat) = 7 + 35 from rfl, execMirConcreteFromState_of_runSteps h0]
+  rw [show (35 : Nat) = 6 + 29 from rfl, execMirConcreteFromState_of_runSteps h1]
+  rw [show (29 : Nat) = 6 + 23 from rfl, execMirConcreteFromState_of_runSteps h2]
+  rw [show (23 : Nat) = 6 + 17 from rfl, execMirConcreteFromState_of_runSteps h3]
+  rw [h4]
+  rfl
+
+/-- The broken-invariant mutant satisfies EVERY declared final-state clause. -/
+def loopAccumMutBrokenInvAdmitDeclared :
+    ConcreteAdmitWitness loopAccumMutBrokenInv [] loopAccumPre
+      (ConjoinClauses loopDeclaredClauses) where
+  fuel := 42
+  args := [u32Val 3]
+  mem₀ := initMemoryOfBody loopAccumGood
+  retVal := .aggregate 0 [u32Val 6, u32Val 3]
+  mem₁ := initMemoryOfBody loopAccumGood
+  trace := loopTrace3
+  h_wf := rfl
+  h_arity := rfl
+  h_args_ty := ⟨u32Val_valid rfl, True.intro⟩
+  h_root := ⟨rfl, rfl, rfl, rfl⟩
+  h_pre := rfl
+  h_exec := loopAccumMutBrokenInv_exec
+  h_post := ⟨⟨u32Val 6, rfl⟩, ⟨u32Val 3, rfl⟩, True.intro⟩
+
+/-- Declared loop invariant at loop head `bb1`: `acc = i * (i + 1) / 2`, stated
+over the INTERMEDIATE machine state (locals `_2 = acc`, `_3 = i`). -/
+def clLoopHeadTriangular : LoopInvClause where
+  name := "loop_head_triangular_sum"
+  headBlock := 1
+  inv := fun s =>
+    ∃ i : Nat,
+      Trusted.Sequence.get? s.frame.locals 3 = some (.init (u32Val i)) ∧
+      Trusted.Sequence.get? s.frame.locals 2 =
+        some (.init (u32Val (i * (i + 1) / 2)))
+
+/-- `loopAccumGood` maintains the loop-head invariant at ALL four loop-head
+visits `(acc, i) = (0, 0), (1, 1), (3, 2), (6, 3)` of its concrete run. -/
+private theorem loopAccumGood_maintains_loopInv :
+    LoopInvMaintained loopAccumGood [] clLoopHeadTriangular [u32Val 3]
+      (initMemoryOfBody loopAccumGood) := by
+  have g0 : collectHeadsSteps 6 loopAccumGood (isLoopHead 1) loopInitG =
+      some (loopSt 0 0 .uninit 1 0, []) := rfl
+  have g1 : collectHeadsSteps 5 loopAccumGood (isLoopHead 1) (loopSt 0 0 .uninit 1 0) =
+      some (loopSt 1 1 (.init (.scalar ⟨1, 1⟩)) 1 0, [loopSt 0 0 .uninit 1 0]) := rfl
+  have g2 : collectHeadsSteps 5 loopAccumGood (isLoopHead 1)
+      (loopSt 1 1 (.init (.scalar ⟨1, 1⟩)) 1 0) =
+      some (loopSt 3 2 (.init (.scalar ⟨1, 1⟩)) 1 0,
+        [loopSt 1 1 (.init (.scalar ⟨1, 1⟩)) 1 0]) := rfl
+  have g3 : collectHeadsSteps 5 loopAccumGood (isLoopHead 1)
+      (loopSt 3 2 (.init (.scalar ⟨1, 1⟩)) 1 0) =
+      some (loopSt 6 3 (.init (.scalar ⟨1, 1⟩)) 1 0,
+        [loopSt 3 2 (.init (.scalar ⟨1, 1⟩)) 1 0]) := rfl
+  have gEnd : collectHeadsToEnd 12 loopAccumGood (isLoopHead 1)
+      (loopSt 6 3 (.init (.scalar ⟨1, 1⟩)) 1 0) =
+      some [loopSt 6 3 (.init (.scalar ⟨1, 1⟩)) 1 0] := rfl
+  show HeadInvOnRun loopAccumGood (isLoopHead 1) clLoopHeadTriangular.onState loopInitG
+  exact headInvOnRun_of_collectHeadsSteps g0 True.intro
+    (headInvOnRun_of_collectHeadsSteps g1 ⟨⟨0, rfl, rfl⟩, True.intro⟩
+      (headInvOnRun_of_collectHeadsSteps g2 ⟨⟨1, rfl, rfl⟩, True.intro⟩
+        (headInvOnRun_of_collectHeadsSteps g3 ⟨⟨2, rfl, rfl⟩, True.intro⟩
+          (headInvOnRun_of_collectHeadsToEnd gEnd ⟨⟨3, rfl, rfl⟩, True.intro⟩))))
+
+/-- Concrete loop-invariant violation of `loopAccumMutBrokenInv`: the loop-head
+state after ONE iteration has `(acc, i) = (3, 1)`, but the invariant demands
+`acc = 1`. -/
+def loopAccumMutBrokenInvViolation :
+    LoopInvViolation loopAccumMutBrokenInv [] clLoopHeadTriangular [u32Val 3]
+      (initMemoryOfBody loopAccumGood) where
+  state := loopMsB 3 1 (.init (.scalar ⟨1, 1⟩)) (.init (u32Val 3)) 1 0
+  h_reach :=
+    ConcreteRun.trans
+      (concreteRun_of_collectHeadsSteps
+        (show collectHeadsSteps 7 loopAccumMutBrokenInv (isLoopHead 1) loopInitB =
+          some (loopStB 0 0 .uninit .uninit 1 0, []) from rfl))
+      (concreteRun_of_collectHeadsSteps
+        (show collectHeadsSteps 6 loopAccumMutBrokenInv (isLoopHead 1)
+            (loopStB 0 0 .uninit .uninit 1 0) =
+          some (loopStB 3 1 (.init (.scalar ⟨1, 1⟩)) (.init (u32Val 3)) 1 0,
+            [loopStB 0 0 .uninit .uninit 1 0]) from rfl))
+  h_head := rfl
+  h_bad := by
+    rintro ⟨i, hI, hA⟩
+    change (some (.init (u32Val 1)) : Option LocalSlot) = some (.init (u32Val i)) at hI
+    injection hI with hSlot
+    injection hSlot with hVal
+    injection hVal with hSc
+    injection hSc with hBits _
+    subst hBits
+    change (some (.init (u32Val 3)) : Option LocalSlot) =
+      some (.init (u32Val (1 * (1 + 1) / 2))) at hA
+    injection hA with hSlotA
+    injection hSlotA with hValA
+    exact u32Val_ne_of_beq_false (a := 3) (b := 1 * (1 + 1) / 2) rfl hValA
+
+/-- Test 14: `kani#5238` genuinely dropped LOOP-HEAD invariant (pure `[propext]`):
+- `loopAccumGood` and `loopAccumMutBrokenInv` return the IDENTICAL `(retVal,
+  mem₁, trace)`, so every final-state contract (in particular the full
+  `ConjoinClauses loopDeclaredClauses`) admits BOTH;
+- the declared loop-head invariant is maintained by `loopAccumGood` at all four
+  loop-head visits and violated by the mutant at a reachable loop-head state;
+- dropping the loop invariant therefore silently certifies a body whose
+  invariant claim is false, and the mutant is a genuinely different body. -/
+theorem test_kani5238_dropped_loop_head_invariant_pure :
+    (loopAccumMutBrokenInvAdmitDeclared.retVal,
+      loopAccumMutBrokenInvAdmitDeclared.mem₁,
+      loopAccumMutBrokenInvAdmitDeclared.trace) =
+      (loopAccumAdmitDeclared.retVal, loopAccumAdmitDeclared.mem₁,
+        loopAccumAdmitDeclared.trace) ∧
+    Nonempty (ConcreteAdmitWitness loopAccumMutBrokenInv [] loopAccumPre
+      (ConjoinClauses loopDeclaredClauses)) ∧
+    (∀ post : List Value → Memory → Value → Memory → Prop,
+      post [u32Val 3] (initMemoryOfBody loopAccumGood)
+        loopAccumAdmitDeclared.retVal loopAccumAdmitDeclared.mem₁ →
+      post [u32Val 3] (initMemoryOfBody loopAccumGood)
+        loopAccumMutBrokenInvAdmitDeclared.retVal
+        loopAccumMutBrokenInvAdmitDeclared.mem₁) ∧
+    LoopInvMaintained loopAccumGood [] clLoopHeadTriangular [u32Val 3]
+      (initMemoryOfBody loopAccumGood) ∧
+    ¬ LoopInvMaintained loopAccumMutBrokenInv [] clLoopHeadTriangular [u32Val 3]
+      (initMemoryOfBody loopAccumGood) ∧
+    Nonempty (LoopInvViolation loopAccumMutBrokenInv [] clLoopHeadTriangular
+      [u32Val 3] (initMemoryOfBody loopAccumGood)) ∧
+    loopAccumMutBrokenInv ≠ loopAccumGood := by
+  have hGap := kani5238_dropped_loop_invariant_gap loopAccumAdmitDeclared
+    loopAccumGood_maintains_loopInv loopAccumMutBrokenInvAdmitDeclared rfl rfl
+    loopAccumMutBrokenInvViolation
+  exact ⟨rfl, ⟨loopAccumMutBrokenInvAdmitDeclared⟩, (fun _ h => h),
+    hGap.2.1, hGap.2.2.1, ⟨loopAccumMutBrokenInvViolation⟩, hGap.2.2.2⟩
+
+/-- Test 15: thin `mirTree` wrapper (`testQuotAllowed`): the violating loop-head
+state of `loopAccumMutBrokenInv` is genuinely reachable in the trusted
+interaction tree. -/
+theorem test_kani5238_loop_head_violation_reaches_mirTree :
+    ∃ tr u,
+      Reaches (mirStatefulTreeWithCallees loopAccumMutBrokenInv [u32Val 3]
+        (initMemoryOfBody loopAccumGood) []) tr u ∧
+      ApproxEq u (mirTree loopAccumMutBrokenInv loopAccumMutBrokenInvViolation.state) :=
+  loopInvViolation_reaches_mirTree loopAccumMutBrokenInvViolation
+
+/-! ### 5f. Pinned `V2026_06_01` Dialect -/
+
+/-- Test 16: every step executed by `execMirConcrete*` is the pinned
+`Trusted.Rustc.V2026_06_01.MirSemantics.stepMirState` / `stepMirFn` (the trailing
+gate additionally proves no other dialect module is reachable). -/
+theorem test_dialect_pin_v2026_06_01 :
+    @stepMirState = @Trusted.Rustc.V2026_06_01.MirSemantics.stepMirState ∧
+    @stepMirFn = @Trusted.Rustc.V2026_06_01.MirSemantics.stepMirFn :=
+  ⟨rfl, rfl⟩
+
+/-! ## 6. Self-Tested Trailing `run_cmd` Axiom, Hygiene & Transitive-Source Gate
+
+Self-tests 17 independent detectors with exact diagnostic fragments (`Classical.choice`,
+`sorryAx`, `Lean.ofReduceNat`, unsafe-rec companion name, sparse-cases body
+reference, `Quot.sound` under `propextOnly`, `unsafe`, `opaque`/`partial`, `axiom`,
+unauthorized `Quot.sound` transitive source, unauthorized `Classical.choice`
+transitive source, `Lean`-module transitive leak, unpinned `Lean`-prefixed
+constants (`Lean.reduceBool`, and `Lean.Order.*` outside `Trusted.ITree.Diverges`),
+foreign-dialect modules, non-thin allowlist entries, and the strict
+generated-theorem classifier), then audits EVERY declaration of
 `Anneal.Diag.ConcreteRefuteV2026` AND this test module, including O(V+E)
-`allowOpaque := true` transitive-source isolation and exact user-theorem coverage
-bijections. -/
+`allowOpaque := true` transitive-source isolation, statement-level inheritance of
+every allowlisted non-`propext` axiom, the pinned `V2026_06_01` dialect, and exact
+user-theorem coverage bijections. -/
 
 open Lean Elab Command in
 run_cmd do
@@ -1688,7 +2469,42 @@ run_cmd do
   let constructive : List Name := [``propext, ``Quot.sound]
   let totalAllowed : List Name := [``propext, ``Classical.choice, ``Quot.sound]
   let hardForbidden : List Name :=
-    [``sorryAx, ``Lean.ofReduceBool, ``Lean.trustCompiler]
+    [``sorryAx, ``Lean.ofReduceBool, ``Lean.ofReduceNat, ``Lean.trustCompiler]
+  -- Strict generated-theorem classifier. ONLY compiler-generated theorem names
+  -- of an exact shape under the right kind of parent are exempt from the
+  -- coverage bijection, so a helper theorem cannot be hidden from the pin
+  -- tables by naming it `Foo.eq_helper`, `Foo._helper`, or `someThm.inj`.
+  let isNumSuffix (pfx s : String) : Bool :=
+    let cs := s.toList
+    let ps := pfx.toList
+    s.startsWith pfx && cs.length > ps.length && (cs.drop ps.length).all Char.isDigit
+  let isGeneratedThm (c : Name) : Bool :=
+    env.isProjectionFn c ||
+    (match c with
+     | .str p s =>
+       match env.find? p with
+       | none => false
+       | some pci =>
+         let isCtor : Bool := match pci with
+           | .ctorInfo _ => true
+           | _ => false
+         let isInd : Bool := match pci with
+           | .inductInfo _ => true
+           | _ => false
+         (isCtor && (s == "inj" || s == "injEq" || s == "sizeOf_spec")) ||
+         (isInd && (s == "brecOn" || s == "binductionOn")) ||
+         s == "eq_def" || isNumSuffix "eq_" s || isNumSuffix "congr_eq_" s ||
+         isNumSuffix "_proof_" s
+     | _ => false)
+  -- Dialect pin: every `Trusted.Rustc.<dialect>.*` module reachable from the
+  -- audited constants must be the pinned `V2026_06_01` dialect.
+  let isForeignDialect (mname : Name) : Bool :=
+    let comps := mname.components
+    comps.length ≥ 3 && comps[0]! == `Trusted && comps[1]! == `Rustc &&
+      comps[2]! != `V2026_06_01
+  -- The only `Lean`-prefixed constant allowed outside `Trusted.ITree.Diverges`
+  -- (the `injEq` helper used by compiler-generated `injEq` theorems).
+  let leanPrefixAllowed : List Name := [`Lean.injEq_helper]
   let checkAxiomList (loc : String) (allowed : List Name) (c : Name)
       (axs : List Name) : CommandElabM Unit := do
     for a in axs do
@@ -1744,8 +2560,12 @@ run_cmd do
       (stops : NameSet) (target : Name) : CommandElabM Unit := do
     if let some _ := findSourceLeak roots stops target then
       throwError "audit: unauthorized {label} source in {loc}"
-  let checkNoLeanModule (loc : String) (roots : Array Name) :
-      CommandElabM (Nat × List Name) := do
+  -- Transitive `Lean`-module / `Lean`-prefix / foreign-dialect audit. `stops`
+  -- prunes the BFS; `allowOrder` additionally admits `Lean.Order.*` constants of
+  -- `Init.Internal.Order.Basic` (reachable ONLY through the `coinductive_fixpoint`
+  -- inside `Trusted.ITree.Diverges`).
+  let checkNoLeanModule (loc : String) (roots : Array Name) (stops : NameSet)
+      (allowOrder : Bool) : CommandElabM (Nat × List Name) := do
     let mut vis : NameSet := {}
     let mut q : Array Name := roots
     let mut i : Nat := 0
@@ -1753,24 +2573,40 @@ run_cmd do
     while i < q.size do
       let cur := q[i]!
       i := i + 1
-      if vis.contains cur then continue
+      if vis.contains cur || stops.contains cur then continue
       vis := vis.insert cur
       if hasUnsafeRec cur then transUnsafe := cur :: transUnsafe
       if let some midx := env.getModuleIdxFor? cur then
         let mname := env.header.moduleNames[midx.toNat]!
         if mname.getRoot == `Lean then
           throwError "audit: Lean-module dependency {cur} (from {mname}) in {loc}"
-        if cur.getRoot == `Lean &&
-            mname != `Init.Core && mname != `Init.Internal.Order.Basic then
-          throwError "audit: non-Init Lean-prefixed dependency {cur} (from {mname}) in {loc}"
+        if isForeignDialect mname then
+          throwError "audit: foreign-dialect dependency {cur} (from {mname}) in {loc}"
+        if cur.getRoot == `Lean && !leanPrefixAllowed.contains cur then
+          let isOrder : Bool :=
+            allowOrder && mname == `Init.Internal.Order.Basic &&
+              (`Lean.Order).isPrefixOf cur
+          unless isOrder do
+            throwError "audit: unpinned Lean-prefixed dependency {cur} (from {mname}) in {loc}"
       if let some ci := env.find? cur then
         let deps := ci.type.getUsedConstants ++
           match ci.value? (allowOpaque := true) with
           | some v => v.getUsedConstants
           | none => #[]
         for d in deps do
-          if !vis.contains d then q := q.push d
+          if !vis.contains d && !stops.contains d then q := q.push d
     return (vis.size, transUnsafe)
+  -- Statement-level inheritance: an allowlisted constant may only carry a
+  -- non-`propext` axiom if its STATEMENT TYPE already depends on one of the
+  -- pinned immutable `Trusted.*` sources (a "thin wrapper"), never merely its
+  -- proof.
+  let checkThinWrapper (loc label : String) (c : Name) (sources : List Name) :
+      CommandElabM Unit := do
+    let some ci := env.find? c
+      | throwError "audit: allowlisted {c} not found in {loc}"
+    let tyRoots := ci.type.getUsedConstants
+    unless sources.any (fun src => (findSourceLeak tyRoots {} src).isSome) do
+      throwError "audit: non-thin {label} allowlist entry {c} in {loc}"
   -- Pinned `Trusted.*` transitive stops:
   -- - `Quot.sound` only from `CoInd.cofix` (+ `CoInd.fold` strictly for
   --   `ModularClaim`'s `handleMirExternalCalls`) and `ITree.Diverges`.
@@ -1785,8 +2621,10 @@ run_cmd do
   let cStopsAll : NameSet := NameSet.empty
     |>.insert ``Trusted.ITree.Diverges
   -- Self-test harness: every detector must throw the EXACT diagnostic fragment.
+  let selfTestCount ← IO.mkRef (0 : Nat)
   let expectThrow (label expectedFrag : String) (act : CommandElabM Unit) :
       CommandElabM Unit := do
+    selfTestCount.modify (· + 1)
     let matched ← try
         act
         pure (some "did not throw")
@@ -1805,7 +2643,7 @@ run_cmd do
     expectThrow label expectedFrag do
       let _ ← auditConst "self-test" allowed c ci
       pure ()
-  -- 11 detector self-tests:
+  -- 17 detector self-tests:
   selfTestConst "Classical.choice" "depends on forbidden axiom Classical.choice"
     constructive ``Classical.em
   expectThrow "sorryAx" "depends on forbidden axiom sorryAx"
@@ -1829,8 +2667,58 @@ run_cmd do
     (checkTransitiveSource "self-test" "Classical.choice"
       #[``Classical.em] cStopsAll ``Classical.choice)
   expectThrow "Lean-module dependency" "Lean-module dependency" do
-    let _ ← checkNoLeanModule "self-test" #[``Lean.Elab.Command.elabCommand]
+    let _ ← checkNoLeanModule "self-test" #[``Lean.Elab.Command.elabCommand] {} true
     pure ()
+  expectThrow "Lean.ofReduceNat" "depends on forbidden axiom Lean.ofReduceNat"
+    (checkAxiomList "self-test" totalAllowed `syntheticReduceNat [``Lean.ofReduceNat])
+  expectThrow "unpinned Lean-prefixed constant (Lean.reduceBool)"
+      "unpinned Lean-prefixed dependency" do
+    let _ ← checkNoLeanModule "self-test" #[``Lean.reduceBool] {} true
+    pure ()
+  expectThrow "Lean.Order outside Trusted.ITree.Diverges"
+      "unpinned Lean-prefixed dependency" do
+    let _ ← checkNoLeanModule "self-test" #[``Trusted.ITree.Diverges] {} false
+    pure ()
+  expectThrow "foreign-dialect module" "foreign-dialect module" do
+    unless isForeignDialect `Trusted.Rustc.V2026_08_01.MirSemantics.Machine do
+      throwError "foreign-dialect module was not flagged"
+    if isForeignDialect `Trusted.Rustc.V2026_06_01.MirSemantics.Machine ||
+        isForeignDialect `Trusted.MirSemantics ||
+        isForeignDialect `Anneal.Diag.ConcreteRefuteV2026 then
+      throwError "pinned dialect module was flagged"
+    throwError "foreign-dialect module predicate verified"
+  expectThrow "non-thin allowlist entry" "non-thin Quot.sound allowlist entry"
+    (checkThinWrapper "self-test" "Quot.sound" ``Trusted.CoInd.CoInd.approx_eq
+      [``Trusted.CoInd.CoInd.cofix, ``Trusted.CoInd.CoInd.fold])
+  expectThrow "generated-theorem classifier" "generated-theorem classifier verified" do
+    let expectClass (label : String) (c : Name) (expected : Bool) :
+        CommandElabM Unit := do
+      unless isGeneratedThm c == expected do
+        throwError "classifier mismatch on {label} ({c})"
+    expectClass "constructor injEq"
+      ``Anneal.Diag.ConcreteRefuteV2026.ConcreteOutcome.returned.injEq true
+    expectClass "structure projection"
+      ``Anneal.Diag.ConcreteRefuteV2026.ConcreteAdmitWitness.h_post true
+    expectClass "numbered proof auxiliary"
+      (Name.str ``Anneal.Diag.ConcreteRefuteV2026.ConcreteAdmitWitness.ofStateless
+        "_proof_1") true
+    expectClass "inductive brecOn"
+      (Name.str ``Anneal.Diag.ConcreteRefuteV2026.ConcreteRun "brecOn") true
+    expectClass "user theorem"
+      ``Anneal.Diag.ConcreteRefuteV2026.spec_distinguishes_mutant false
+    expectClass "eq_-prefixed hidden helper"
+      (Name.str ``Anneal.Diag.ConcreteRefuteV2026.ConcreteAdmitWitness "eq_hidden") false
+    expectClass "underscore-prefixed hidden helper"
+      (Name.str ``Anneal.Diag.ConcreteRefuteV2026.spec_distinguishes_mutant
+        "_hidden") false
+    expectClass "inj under a non-constructor"
+      (Name.str ``Anneal.Diag.ConcreteRefuteV2026.spec_distinguishes_mutant "inj") false
+    expectClass "non-numeric _proof_ suffix"
+      (Name.str ``Anneal.Diag.ConcreteRefuteV2026.ConcreteAdmitWitness.ofStateless
+        "_proof_x") false
+    throwError "generated-theorem classifier verified"
+  if (← selfTestCount.get) != 17 then
+    throwError "audit self-test: expected 17 detector self-tests, ran {← selfTestCount.get}"
   -- Exact allowlists for `Anneal.Diag.ConcreteRefuteV2026`:
   let mirTreeQuotAllowed : List Name :=
     [ ``Anneal.Diag.ConcreteRefuteV2026.elim_cofix_unfold,
@@ -1857,7 +2745,8 @@ run_cmd do
       ``Anneal.Diag.ConcreteRefuteV2026.refute_modularVerificationResult_of_not_holds,
       ``Anneal.Diag.ConcreteRefuteV2026.interp_reachesRet_of_tauStar_ret,
       ``Anneal.Diag.ConcreteRefuteV2026.refute_modularClaim_of_silentExecReturn,
-      ``Anneal.Diag.ConcreteRefuteV2026.spec_distinguishes_mutant_refutes_statefulClaim ]
+      ``Anneal.Diag.ConcreteRefuteV2026.spec_distinguishes_mutant_refutes_statefulClaim,
+      ``Anneal.Diag.ConcreteRefuteV2026.loopInvViolation_reaches_mirTree ]
   let totalClaimClassicalAllowed : List Name :=
     [ ``Anneal.Diag.ConcreteRefuteV2026.refute_totalClaim_of_execReturn,
       ``Anneal.Diag.ConcreteRefuteV2026.refute_totalClaim_of_execFault,
@@ -1888,6 +2777,7 @@ run_cmd do
       ``Anneal.Diag.ConcreteRefuteV2026.preInhabited_iff_nonVacuousPre,
       ``Anneal.Diag.ConcreteRefuteV2026.statefulPreInhabited_of_witness,
       ``Anneal.Diag.ConcreteRefuteV2026.statefulPreInhabited_iff_nonVacuousStatefulPre,
+      ``Anneal.Diag.ConcreteRefuteV2026.rootEntryMemory_effective_callees,
       ``Anneal.Diag.ConcreteRefuteV2026.refute_allCrateItemsHold_head,
       ``Anneal.Diag.ConcreteRefuteV2026.refute_allCrateItemsHold_tail,
       ``Anneal.Diag.ConcreteRefuteV2026.refute_crateClaim_of_empty,
@@ -1905,8 +2795,11 @@ run_cmd do
       ``Anneal.Diag.ConcreteRefuteV2026.execMirConcreteFromState_step_tau,
       ``Anneal.Diag.ConcreteRefuteV2026.execMirConcreteFromState_step_obs,
       ``Anneal.Diag.ConcreteRefuteV2026.execMirConcreteFromState_of_tauSteps,
+      ``Anneal.Diag.ConcreteRefuteV2026.execMirConcreteFromState_of_runSteps,
       ``Anneal.Diag.ConcreteRefuteV2026.execMirConcreteFromState_fuel_mono,
       ``Anneal.Diag.ConcreteRefuteV2026.execMirConcreteFromState_det_across_fuel,
+      ``Anneal.Diag.ConcreteRefuteV2026.execMirConcreteWithCallees_det,
+      ``Anneal.Diag.ConcreteRefuteV2026.bodyMut_ne_bodyGood_of_outcome_ne,
       ``Anneal.Diag.ConcreteRefuteV2026.execMirConcreteFromState_approx_sound,
       ``Anneal.Diag.ConcreteRefuteV2026.execMirConcreteFromState_approx_reachesRet,
       ``Anneal.Diag.ConcreteRefuteV2026.execMirConcreteFromState_approx_reachesPanic,
@@ -1916,13 +2809,23 @@ run_cmd do
       ``Anneal.Diag.ConcreteRefuteV2026.execMirConcreteFromState_approx_reachesRet_unique,
       ``Anneal.Diag.ConcreteRefuteV2026.forall_get?_of_allItemsAt,
       ``Anneal.Diag.ConcreteRefuteV2026.forall_get?_of_allBodiesAt,
+      ``Anneal.Diag.ConcreteRefuteV2026.ConcreteRefuteWitness.input_pre,
+      ``Anneal.Diag.ConcreteRefuteV2026.ConcreteRefuteWitness.postconditionDichotomy_of_postDiscriminatingAt,
+      ``Anneal.Diag.ConcreteRefuteV2026.ConcreteRefuteWitness.not_postDiscriminatingAt_of_forwardOutputInsensitive,
+      ``Anneal.Diag.ConcreteRefuteV2026.DualPolarWitness.postconditionDichotomy_of_postAdequate,
+      ``Anneal.Diag.ConcreteRefuteV2026.DualPolarWitness.not_postAdequate_of_forwardOutputInsensitive,
       ``Anneal.Diag.ConcreteRefuteV2026.refute_allCrateItemsHold_of_get?,
       ``Anneal.Diag.ConcreteRefuteV2026.refute_crateClaim_of_not_item,
       ``Anneal.Diag.ConcreteRefuteV2026.bodyRefutesUB_of_execFault,
+      ``Anneal.Diag.ConcreteRefuteV2026.not_faultsUB_of_exec,
+      ``Anneal.Diag.ConcreteRefuteV2026.not_faultsUB_of_missing_body,
       ``Anneal.Diag.ConcreteRefuteV2026.refute_bodySatisfiesEntry_of_execReturn,
       ``Anneal.Diag.ConcreteRefuteV2026.refute_bodySatisfiesEntry_of_execFault,
+      ``Anneal.Diag.ConcreteRefuteV2026.refute_bodySatisfiesEntry_of_execExternalCall,
       ``Anneal.Diag.ConcreteRefuteV2026.refute_bodySatisfiesEntry_of_execPanic,
+      ``Anneal.Diag.ConcreteRefuteV2026.refute_bodySatisfiesEntry_of_execPanic_postUnwind,
       ``Anneal.Diag.ConcreteRefuteV2026.refute_bodySatisfiesEntry_of_execAbort,
+      ``Anneal.Diag.ConcreteRefuteV2026.refute_bodySatisfiesEntry_of_execAbort_postAbort,
       ``Anneal.Diag.ConcreteRefuteV2026.refute_envelopeTheorem_of_no_bodySatisfiesEntry,
       ``Anneal.Diag.ConcreteRefuteV2026.refute_singleBody_envelopeTheorem,
       ``Anneal.Diag.ConcreteRefuteV2026.no_vacuous_precondition,
@@ -1934,9 +2837,22 @@ run_cmd do
       ``Anneal.Diag.ConcreteRefuteV2026.no_vacuous_precondition_v2026,
       ``Anneal.Diag.ConcreteRefuteV2026.spec_distinguishes_mutant,
       ``Anneal.Diag.ConcreteRefuteV2026.spec_distinguishes_mutant_returnDichotomy,
+      ``Anneal.Diag.ConcreteRefuteV2026.spec_distinguishes_mutant_bodies_ne,
       ``Anneal.Diag.ConcreteRefuteV2026.spec_distinguishes_mutant_not_envelope,
       ``Anneal.Diag.ConcreteRefuteV2026.ambient_frame_non_vacuity_of_mutant,
+      ``Anneal.Diag.ConcreteRefuteV2026.ambientFrameExactOn_rejects_corruption,
+      ``Anneal.Diag.ConcreteRefuteV2026.not_ambientFrameExactOn_of_admits_both,
+      ``Anneal.Diag.ConcreteRefuteV2026.not_ambientFrameExactOn_of_ambientMemoryInsensitive,
+      ``Anneal.Diag.ConcreteRefuteV2026.ambient_frame_exact_kills_mutant,
       ``Anneal.Diag.ConcreteRefuteV2026.kani5238_dropped_clause_adequacy_gap,
+      ``Anneal.Diag.ConcreteRefuteV2026.concreteNextState_some_inv,
+      ``Anneal.Diag.ConcreteRefuteV2026.ConcreteRun.trans,
+      ``Anneal.Diag.ConcreteRefuteV2026.concreteRun_approx_reaches,
+      ``Anneal.Diag.ConcreteRefuteV2026.headInvOnRun_of_collectHeadsSteps,
+      ``Anneal.Diag.ConcreteRefuteV2026.headInvOnRun_of_collectHeadsToEnd,
+      ``Anneal.Diag.ConcreteRefuteV2026.concreteRun_of_collectHeadsSteps,
+      ``Anneal.Diag.ConcreteRefuteV2026.not_loopInvMaintained_of_violation,
+      ``Anneal.Diag.ConcreteRefuteV2026.kani5238_dropped_loop_invariant_gap,
       ``Anneal.Diag.ConcreteRefuteV2026.not_concreteAdmitWitness_of_unsat_pre,
       ``Anneal.Diag.ConcreteRefuteV2026.not_concreteAdmitWitness_of_unsat_post,
       ``Anneal.Diag.ConcreteRefuteV2026.not_execReturn_refute_of_trivial_post ]
@@ -1974,17 +2890,7 @@ run_cmd do
       tQuotActual := c :: tQuotActual
     if kind == 1 then
       tThm := tThm + 1
-      let userName : Name := (Lean.privateToUserName? c).getD c
-      let isUserThm : Bool :=
-        match userName with
-        | .str p s =>
-          let parentIsConst : Bool := env.contains p || env.contains (Lean.mkPrivateName env p)
-          let isGenSuffix : Bool :=
-            s == "eq_def" || s.startsWith "eq_" || s == "inj" || s == "injEq" ||
-            s == "sizeOf_spec" || s.startsWith "_"
-          !(parentIsConst && isGenSuffix) && !s.startsWith "_" && !env.isProjectionFn c
-        | _ => false
-      if isUserThm then
+      if !isGeneratedThm c then
         if isPrivateName c then
           unless axs.isEmpty do
             throwError "audit: private ConcreteRefuteV2026 theorem {c} uses axioms {axs} (expected [])"
@@ -2009,12 +2915,28 @@ run_cmd do
       throwError "audit: stale totalClaimClassicalAllowed entry {cl}"
   if tPubUserPinned != theoryAllPublicPins.length then
     throwError "audit: ConcreteRefuteV2026 public theorem pin drift: {tPubUserPinned} != {theoryAllPublicPins.length}"
-  if tThm != 182 || tDef != 176 || tAux != 30 || tPrivZero != 20 then
+  if tThm != 221 || tDef != 234 || tAux != 44 || tPrivZero != 21 then
     throwError "audit: ConcreteRefuteV2026 count drift: thms={tThm}, defs={tDef}, aux={tAux}, privZero={tPrivZero}"
   -- Transitive audits over `Anneal.Diag.ConcreteRefuteV2026`:
-  let (theoryVisited, transUnsafe) ← checkNoLeanModule "Anneal.Diag.ConcreteRefuteV2026" theoryConsts
+  let (theoryVisited, transUnsafe) ←
+    checkNoLeanModule "Anneal.Diag.ConcreteRefuteV2026" theoryConsts {} true
   unless transUnsafe.isEmpty do
     throwError "audit: ConcreteRefuteV2026 transitive unsafe_rec leak: {transUnsafe}"
+  -- With `Trusted.ITree.Diverges` pruned, ZERO `Lean.Order.*` constants remain.
+  let (theoryVisitedNoDiverges, _) ←
+    checkNoLeanModule "Anneal.Diag.ConcreteRefuteV2026 (Diverges pruned)"
+      theoryConsts cStopsAll false
+  -- Dialect pin: the concrete executor genuinely steps the `V2026_06_01` machine.
+  if (findSourceLeak #[``Anneal.Diag.ConcreteRefuteV2026.execMirConcreteFromState] {}
+      ``Trusted.Rustc.V2026_06_01.MirSemantics.stepMirFn).isNone then
+    throwError "audit: execMirConcreteFromState does not step V2026_06_01 stepMirFn"
+  -- Statement-level inheritance of every allowlisted non-`propext` axiom.
+  for q in mirTreeQuotAllowed do
+    checkThinWrapper "Anneal.Diag.ConcreteRefuteV2026" "Quot.sound" q
+      [``Trusted.CoInd.CoInd.cofix, ``Trusted.CoInd.CoInd.fold]
+  for cl in totalClaimClassicalAllowed do
+    checkThinWrapper "Anneal.Diag.ConcreteRefuteV2026" "Classical.choice" cl
+      [``Trusted.ITree.Diverges]
   checkTransitiveSource "Anneal.Diag.ConcreteRefuteV2026" "Quot.sound"
     theoryConsts qStopsAll ``Quot.sound
   checkTransitiveSource "Anneal.Diag.ConcreteRefuteV2026 (non-ModularClaim)" "Quot.sound"
@@ -2025,7 +2947,8 @@ run_cmd do
   let testQuotAllowed : List Name :=
     [ ``test_clampAdd_claims_and_extCall_bridges,
       ``test_kani5238_statefulClaim_refutes_mutant,
-      ``test_veil226_statefulClaim_refutes_ambient_mutant ]
+      ``test_veil226_statefulClaim_refutes_ambient_mutant,
+      ``test_kani5238_loop_head_violation_reaches_mirTree ]
   let testClassicalAllowed : List Name :=
     [ ``test_clampAdd_totalClaim_and_crateClaim_refutations ]
   let testZeroPins : List Name :=
@@ -2041,7 +2964,17 @@ run_cmd do
       ``test_kani5238_dropped_loop_invariant_pure,
       ``test_veil226_ambient_frame_non_vacuity_pure,
       ``addOneGoodSilent_exec_all,
-      ``test_assuranceConservation_v2026_live_bridges ]
+      ``test_assuranceConservation_v2026_live_bridges,
+      ``extCallOnly_exec_all,
+      ``test_execModel_failClosed_extCall_semanticGap_and_unwindFrame,
+      ``test_rootEntryMemory_rejects_smuggled_callee_table,
+      ``test_dualPolar_postAdequacy_and_realism,
+      ``localSlots_ne_of_get?_ne,
+      ``test_veil226_subtly_weakened_frame_predicate,
+      ``loopAccumMutBrokenInv_exec,
+      ``loopAccumGood_maintains_loopInv,
+      ``test_kani5238_dropped_loop_head_invariant_pure,
+      ``test_dialect_pin_v2026_06_01 ]
   let testAllPins :=
     testZeroPins ++ testPropextPins ++ testQuotAllowed ++ testClassicalAllowed
   checkNoDup "testAllPins" testAllPins
@@ -2070,17 +3003,7 @@ run_cmd do
       testQuotActual := c :: testQuotActual
     if kind == 1 then
       testThms := testThms + 1
-      let userName : Name := (Lean.privateToUserName? c).getD c
-      let isUserThm : Bool :=
-        match userName with
-        | .str p s =>
-          let parentIsConst : Bool := env.contains p || env.contains (Lean.mkPrivateName env p)
-          let isGenSuffix : Bool :=
-            s == "eq_def" || s.startsWith "eq_" || s == "inj" || s == "injEq" ||
-            s == "sizeOf_spec" || s.startsWith "_"
-          !(parentIsConst && isGenSuffix) && !s.startsWith "_" && !env.isProjectionFn c
-        | _ => false
-      if isUserThm then
+      if !isGeneratedThm c then
         unless testAllPins.contains c do
           throwError "audit: test user theorem {c} missing from pin table (axs={axs})"
         if testZeroPins.contains c then
@@ -2106,14 +3029,24 @@ run_cmd do
       throwError "audit: stale testClassicalAllowed entry {cl}"
   if testUserPinned != testAllPins.length then
     throwError "audit: test user theorem pin drift: {testUserPinned} != {testAllPins.length}"
-  if testThms != 59 || testDefs != 68 || testAux != 0 then
+  if testThms != 93 || testDefs != 91 || testAux != 0 then
     throwError "audit: test count drift: thms={testThms}, defs={testDefs}, aux={testAux}"
+  for q in testQuotAllowed do
+    checkThinWrapper "ConcreteRefuteAndSpecAdequacyTests" "Quot.sound" q
+      [``Trusted.CoInd.CoInd.cofix, ``Trusted.CoInd.CoInd.fold]
+  for cl in testClassicalAllowed do
+    checkThinWrapper "ConcreteRefuteAndSpecAdequacyTests" "Classical.choice" cl
+      [``Trusted.ITree.Diverges]
+  let (testVisited, testTransUnsafe) ←
+    checkNoLeanModule "ConcreteRefuteAndSpecAdequacyTests" testRoots {} true
+  unless testTransUnsafe.isEmpty do
+    throwError "audit: test transitive unsafe_rec leak: {testTransUnsafe}"
   checkTransitiveSource "ConcreteRefuteAndSpecAdequacyTests" "Quot.sound"
     testRoots qStopsAll ``Quot.sound
   checkTransitiveSource "ConcreteRefuteAndSpecAdequacyTests (non-ModularClaim)" "Quot.sound"
     testNoFoldRoots qStopsNoFold ``Quot.sound
   checkTransitiveSource "ConcreteRefuteAndSpecAdequacyTests" "Classical.choice"
     testRoots cStopsAll ``Classical.choice
-  logInfo m!"CONCRETE REFUTE V2026 AXIOM & HYGIENE GATE PASSED: selfTests=11, ConcreteRefuteV2026(thms={tThm}, defs={tDef}, aux={tAux}, pubPinned={tPubUserPinned}, privZero={tPrivZero}, mirTreeQuot={mirTreeQuotAllowed.length}, totalClass={totalClaimClassicalAllowed.length}, transitiveVisited={theoryVisited}, transUnsafeRec=0, leanModLeaks=0, qSourceLeaks=0, cSourceLeaks=0), Tests(thms={testThms}, defs={testDefs}, aux={testAux}, userPinned={testUserPinned}, testQuot={testQuotAllowed.length}, testClass={testClassicalAllowed.length}, qSourceLeaks=0, cSourceLeaks=0)"
+  logInfo m!"CONCRETE REFUTE V2026 AXIOM & HYGIENE GATE PASSED: selfTests={← selfTestCount.get}, ConcreteRefuteV2026(thms={tThm}, defs={tDef}, aux={tAux}, pubPinned={tPubUserPinned}, privZero={tPrivZero}, mirTreeQuot={mirTreeQuotAllowed.length}, totalClass={totalClaimClassicalAllowed.length}, transitiveVisited={theoryVisited}, divergesPrunedVisited={theoryVisitedNoDiverges}, transUnsafeRec=0, leanModLeaks=0, unpinnedLeanPrefix=0, foreignDialect=0, nonThinAllowlist=0, qSourceLeaks=0, cSourceLeaks=0), Tests(thms={testThms}, defs={testDefs}, aux={testAux}, userPinned={testUserPinned}, testQuot={testQuotAllowed.length}, testClass={testClassicalAllowed.length}, transitiveVisited={testVisited}, transUnsafeRec=0, leanModLeaks=0, foreignDialect=0, nonThinAllowlist=0, qSourceLeaks=0, cSourceLeaks=0)"
 
 end Anneal.Mir.ConcreteRefuteAndSpecAdequacyTests
