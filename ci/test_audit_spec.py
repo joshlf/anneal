@@ -2002,6 +2002,291 @@ class DroppedContractsAdversarialTests(unittest.TestCase):
             )
 
 
+class DroppedContractsA1AdversarialTests(unittest.TestCase):
+    """A1 adversarial `kani#5238` / `veil#226` bypasses that B1 accepted."""
+
+    CLEAN_LEAN = DroppedContractsAuditTests.CLEAN_LEAN
+    _clean_metadata = DroppedContractsAuditTests._clean_metadata
+    _write_case = DroppedContractsAuditTests._write_case
+    LOOP_INV = DroppedContractsAdversarialTests.LOOP_INV
+    POST = DroppedContractsAdversarialTests.POST
+    CLAIM_BODY = DroppedContractsAdversarialTests.CLAIM_BODY
+
+    def _check(
+        self, lean: str, meta: dict[str, Any] | None = None
+    ) -> audit_spec.DroppedContractsReport:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._write_case(
+                Path(tmp), meta or self._clean_metadata(), lean_text=lean
+            )
+            return audit_spec.check_dropped_contracts(path)
+
+    def _assert_code(
+        self,
+        lean: str,
+        code: str,
+        label: str,
+        meta: dict[str, Any] | None = None,
+    ) -> None:
+        res = self._check(lean, meta)
+        self.assertFalse(res.passed, label)
+        self.assertFalse(res.infrastructure_error, (label, res.detail))
+        self.assertTrue(
+            any(f.code == code for f in res.findings), (label, res.findings)
+        )
+
+    def test_a1_veil226_structural_blindness_bypasses_fail_closed(self) -> None:
+        attacks = {
+            # Disjunctive bypass: left arm unconstrained on `mem1`.
+            "disj": (
+                "def post_accum (args : List Value) (mem0 : Memory) "
+                "(ret : Value) (mem1 : Memory) : Prop :=\n"
+                "  ret = args.headD ret ∨ mem1.callerLocals = mem0.callerLocals"
+            ),
+            # Premise-only use of `mem1` imposes zero constraint on `mem1`.
+            "premise": (
+                "def post_accum (args : List Value) (mem0 : Memory) "
+                "(ret : Value) (mem1 : Memory) : Prop :=\n"
+                "  ret = args.headD ret ∧ "
+                "(mem1.callerLocals = [] → ret = args.headD ret)"
+            ),
+            # Local helper drops its `mem1` argument.
+            "helper_drop": (
+                "def ret_only (a : List Value) (r : Value) (_m : Memory) : Prop :=\n"
+                "  r = a.headD r\n"
+                "def post_accum (args : List Value) (_mem0 : Memory) "
+                "(ret : Value) (mem1 : Memory) : Prop :=\n"
+                "  ret_only args ret mem1"
+            ),
+            # Inner `∀ mem1` binder shadows outer `mem1`.
+            "inner_shadow_forall": (
+                "def post_accum (args : List Value) (mem0 : Memory) "
+                "(ret : Value) (mem1 : Memory) : Prop :=\n"
+                "  ret = args.headD ret ∧ "
+                "(∀ mem1 : Memory, mem1.callerLocals = mem0.callerLocals → "
+                "ret = args.headD ret)"
+            ),
+            # `let mem1 := emptyMemory` shadows outer `mem1`.
+            "inner_shadow_let": (
+                "def post_accum (args : List Value) (mem0 : Memory) "
+                "(ret : Value) (mem1 : Memory) : Prop :=\n"
+                "  let mem1 := emptyMemory;\n"
+                "  mem1.callerLocals = mem0.callerLocals ∧ ret = args.headD ret"
+            ),
+            # 2-param post mentioning `callerLocals` on a constant memory.
+            "two_param_mem_word": (
+                "def post_accum (args : List Value) (ret : Value) : Prop :=\n"
+                "  ret = args.headD ret ∧ emptyMemory.callerLocals = []"
+            ),
+            # `if` branch where one arm drops `mem1`.
+            "if_one_arm": (
+                "def post_accum (args : List Value) (mem0 : Memory) "
+                "(ret : Value) (mem1 : Memory) : Prop :=\n"
+                "  if args.isEmpty then ret = args.headD ret "
+                "else mem1.callerLocals = mem0.callerLocals"
+            ),
+        }
+        for label, bad_post in attacks.items():
+            self._assert_code(
+                self.CLEAN_LEAN.replace(self.POST, bad_post),
+                "veil226_ambient_memory_ignored",
+                label,
+            )
+
+        # Positive controls: real helper forwarding `mem1`, `let` alias of
+        # `mem1`, and negated projection of `mem1` all pass.
+        good_posts = {
+            "helper_forwards_mem1": (
+                "def real_helper (a : List Value) (m0 : Memory) "
+                "(r : Value) (m1 : Memory) : Prop :=\n"
+                "  m1.callerLocals = m0.callerLocals ∧ r = a.headD r\n"
+                "def post_accum (args : List Value) (mem0 : Memory) "
+                "(ret : Value) (mem1 : Memory) : Prop :=\n"
+                "  real_helper args mem0 ret mem1"
+            ),
+            "let_alias_mem1": (
+                "def post_accum (args : List Value) (mem0 : Memory) "
+                "(ret : Value) (mem1 : Memory) : Prop :=\n"
+                "  let locs := mem1.callerLocals;\n"
+                "  locs = mem0.callerLocals ∧ ret = args.headD ret"
+            ),
+            "negated_mem1_projection": (
+                "def post_accum (args : List Value) (_mem0 : Memory) "
+                "(ret : Value) (mem1 : Memory) : Prop :=\n"
+                "  mem1.callerLocals ≠ [] ∧ ret = args.headD ret"
+            ),
+        }
+        for label, ok_post in good_posts.items():
+            res = self._check(self.CLEAN_LEAN.replace(self.POST, ok_post))
+            self.assertTrue(res.passed, (label, res.findings))
+
+    def test_a1_veil226_negated_and_disjunctive_frame_anchor_rejected(
+        self,
+    ) -> None:
+        meta = self._clean_metadata()
+        for key in ("declared_clauses", "lowered_clauses"):
+            meta["items"][0][key] = [
+                c for c in meta["items"][0][key] if c["kind"] != "ambient_frame"
+            ]
+        base = self.CLEAN_LEAN.replace(
+            "def frame_caller_locals (_args : List Value) (mem0 : Memory) "
+            "(_ret : Value) (mem1 : Memory) : Prop :=\n"
+            "  mem1.callerLocals = mem0.callerLocals\n\n",
+            "",
+        )
+        bad_anchors = {
+            "negated_anchor": (
+                "    post_accum args mem0 ret mem1 ∧\n"
+                "    ¬ AmbientFrameExactOn obs pre_nonneg post_accum"
+            ),
+            "implication_to_false": (
+                "    post_accum args mem0 ret mem1 ∧\n"
+                "    (AmbientFrameExactOn obs pre_nonneg post_accum → False)"
+            ),
+            "disjunctive_anchor": (
+                "    (post_accum args mem0 ret mem1 ∨\n"
+                "     AmbientFrameExactOn obs pre_nonneg post_accum) ∧\n"
+                "    post_accum args mem0 ret mem1"
+            ),
+            "premise_anchor": (
+                "    (AmbientFrameExactOn obs pre_nonneg post_accum →\n"
+                "     post_accum args mem0 ret mem1)"
+            ),
+        }
+        old_tail = (
+            "    post_accum args mem0 ret mem1 ∧\n"
+            "    frame_caller_locals args mem0 ret mem1"
+        )
+        for label, repl in bad_anchors.items():
+            self._assert_code(
+                base.replace(old_tail, repl),
+                "veil226_missing_ambient_frame",
+                label,
+                meta=meta,
+            )
+
+        # Positive control: positively conjuncted frame anchor passes.
+        ok_lean = base.replace(
+            old_tail,
+            "    post_accum args mem0 ret mem1 ∧\n"
+            "    AmbientFrameNonVacuousExactOn obs pre_nonneg post_accum",
+        )
+        res = self._check(ok_lean, meta)
+        self.assertTrue(res.passed, res.findings)
+
+    def test_a1_kani5238_obligation_polarity_bypasses_fail_closed(self) -> None:
+        claim_hdr = (
+            "theorem item_claim (args : List Value) (mem0 : Memory) "
+            "(ret : Value) (mem1 : Memory) : Prop :=\n"
+        )
+        attacks = {
+            "loop_inv_as_premise": (
+                claim_hdr
+                + "  pre_nonneg args mem0 →\n"
+                + "    (∀ i acc, loop_inv_sum i acc) →\n"
+                + "      post_accum args mem0 ret mem1 ∧\n"
+                + "      frame_caller_locals args mem0 ret mem1"
+            ),
+            "loop_inv_negated": (
+                claim_hdr
+                + "  pre_nonneg args mem0 →\n"
+                + "    ¬ (∀ i acc, loop_inv_sum i acc) ∧\n"
+                + "    post_accum args mem0 ret mem1 ∧\n"
+                + "    frame_caller_locals args mem0 ret mem1"
+            ),
+            "loop_inv_in_one_disjunct": (
+                claim_hdr
+                + "  pre_nonneg args mem0 →\n"
+                + "    (post_accum args mem0 ret mem1 ∨ loop_inv_sum 0 0) ∧\n"
+                + "    post_accum args mem0 ret mem1 ∧\n"
+                + "    frame_caller_locals args mem0 ret mem1"
+            ),
+            "helper_drops_loop_inv": (
+                "def drop_inv (_inv rest : Prop) : Prop := rest\n\n"
+                + claim_hdr
+                + "  pre_nonneg args mem0 →\n"
+                + "    drop_inv (∀ i acc, loop_inv_sum i acc) "
+                + "(post_accum args mem0 ret mem1 ∧ "
+                + "frame_caller_locals args mem0 ret mem1)"
+            ),
+        }
+        for label, bad_claim in attacks.items():
+            self._assert_code(
+                self.CLEAN_LEAN.replace(claim_hdr + self.CLAIM_BODY, bad_claim),
+                "kani5238_clause_not_asserted",
+                label,
+            )
+
+    def test_a1_layout_abs_root_and_meta_guillemets_fail_closed(self) -> None:
+        # `attribute [simp] ... lemma ...` on one line must not skip layout.
+        self._assert_code(
+            self.CLEAN_LEAN.replace(
+                self.LOOP_INV,
+                self.LOOP_INV
+                + "\nattribute [simp] pre_nonneg "
+                "lemma loop_inv_sum : True := trivial",
+            ),
+            "ambiguous_command_layout",
+            "attribute_plus_lemma",
+        )
+        # `open ... in def ...` must not slip past declaration extraction.
+        self._assert_code(
+            self.CLEAN_LEAN.replace(
+                self.LOOP_INV,
+                "open Foo in def loop_inv_sum (_i _acc : Nat) : Prop := True",
+            ),
+            "ambiguous_command_layout",
+            "open_in_def",
+        )
+        # Absolute `obligation_root` (even via a symlink parent) is rejected.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            real_sub = root / "real_dir"
+            (real_sub / "obligations").mkdir(parents=True)
+            (real_sub / "obligations/loop.lean").write_text(
+                self.CLEAN_LEAN, encoding="utf-8"
+            )
+            sym_parent = root / "sym_parent"
+            sym_parent.symlink_to(real_sub)
+            meta = self._clean_metadata()
+            meta["obligation_root"] = str(sym_parent)
+            meta_path = root / "contracts.json"
+            meta_path.write_text(json.dumps(meta), encoding="utf-8")
+            res = audit_spec.check_dropped_contracts(meta_path)
+            self.assertFalse(res.passed)
+            self.assertTrue(res.infrastructure_error)
+            self.assertTrue(
+                any(f.code == "invalid_obligation_root" for f in res.findings),
+                res.findings,
+            )
+        # Metadata `expr` and `postcondition_expr` normalize `«True»` and
+        # reject forbidden tokens like `sorry`.
+        meta_g = self._clean_metadata()
+        meta_g["items"][0]["declared_clauses"][1]["expr"] = "fun _ _ => «True»"
+        self._assert_code(
+            self.CLEAN_LEAN,
+            "kani5238_trivial_clause",
+            "meta_expr_guillemet_true",
+            meta=meta_g,
+        )
+        meta_p = self._clean_metadata()
+        meta_p["items"][0]["postcondition_expr"] = "fun _ _ _ _ => «True»"
+        self._assert_code(
+            self.CLEAN_LEAN,
+            "kani5238_trivial_clause",
+            "meta_post_guillemet_true",
+            meta=meta_p,
+        )
+        meta_sorry = self._clean_metadata()
+        meta_sorry["items"][0]["lowered_clauses"][1]["expr"] = "fun _ _ => sorry"
+        self._assert_code(
+            self.CLEAN_LEAN,
+            "malformed_clause_expr",
+            "meta_expr_sorry",
+            meta=meta_sorry,
+        )
+
+
 class JsonOutAndCliArgumentSafetyTests(unittest.TestCase):
     """B1: `--json-out` must never clobber inputs; numeric CLI flags and suite
     case keys are validated fail-closed."""
@@ -2116,6 +2401,148 @@ class JsonOutAndCliArgumentSafetyTests(unittest.TestCase):
                         ]
                     )
                 self.assertEqual(rc, 2, suite)
+
+    def test_a1_symlink_ancestors_duplicate_cases_and_spec_flags_rejected(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            meta, _ = self._dc_case(root)
+            real_out = root / "real_out"
+            (real_out / "sub").mkdir(parents=True)
+            sym_parent = root / "sym_parent"
+            sym_parent.symlink_to(real_out)
+            # `--json-out` traversing a symlink ancestor fails with exit 2.
+            with mock.patch("sys.stderr"):
+                rc = audit_spec.main(
+                    [
+                        "--check-dropped-contracts",
+                        str(meta),
+                        "--json-out",
+                        str(sym_parent / "sub/report.json"),
+                    ]
+                )
+            self.assertEqual(rc, 2)
+            self.assertFalse((real_out / "sub/report.json").exists())
+
+            # `--spec-pre` malformed or without witness mode fails with exit 2.
+            for extra in (
+                ["--spec-pre", "NoAtSign"],
+                ["--spec-pre", "Spec.pre@Spec"],
+            ):
+                with mock.patch("sys.stderr"):
+                    rc = audit_spec.main(
+                        ["--check-dropped-contracts", str(meta), *extra]
+                    )
+                self.assertEqual(rc, 2, extra)
+
+            # Symlinked `--artifacts-dir`, duplicate suite case names, and bad
+            # suite `schema_version` / `description` all fail with exit 2.
+            base_args = [
+                "--cli",
+                str(root / "cli"),
+                "--capture",
+                str(root / "capture"),
+                "--sysroot",
+                str(root),
+                "--lean",
+                str(root / "lean"),
+            ]
+            suite_file = root / "suite.json"
+            bad_suites = (
+                {
+                    "schema_version": 2,
+                    "cases": [
+                        {
+                            "name": "c1",
+                            "baseline_request": "b.json",
+                            "mutant_request": "m.json",
+                            "pole_b": "p.lean",
+                            "nonvacuity": "n.lean",
+                        }
+                    ],
+                },
+                {
+                    "schema_version": True,
+                    "cases": [
+                        {
+                            "name": "c1",
+                            "baseline_request": "b.json",
+                            "mutant_request": "m.json",
+                            "pole_b": "p.lean",
+                            "nonvacuity": "n.lean",
+                        }
+                    ],
+                },
+                {
+                    "description": 123,
+                    "cases": [
+                        {
+                            "name": "c1",
+                            "baseline_request": "b.json",
+                            "mutant_request": "m.json",
+                            "pole_b": "p.lean",
+                            "nonvacuity": "n.lean",
+                        }
+                    ],
+                },
+                {
+                    "cases": [
+                        {
+                            "name": "dup",
+                            "baseline_request": "b.json",
+                            "mutant_request": "m.json",
+                            "pole_b": "p.lean",
+                            "nonvacuity": "n.lean",
+                        },
+                        {
+                            "name": "dup",
+                            "baseline_request": "b.json",
+                            "mutant_request": "m.json",
+                            "pole_b": "p.lean",
+                            "nonvacuity": "n.lean",
+                        },
+                    ]
+                },
+            )
+            for suite in bad_suites:
+                suite_file.write_text(json.dumps(suite), encoding="utf-8")
+                with mock.patch("sys.stderr"):
+                    rc = audit_spec.main(
+                        ["--suite", str(suite_file), *base_args]
+                    )
+                self.assertEqual(rc, 2, suite)
+
+            good_suite = {
+                "schema_version": 1,
+                "cases": [
+                    {
+                        "name": "c1",
+                        "baseline_request": "b.json",
+                        "mutant_request": "m.json",
+                        "pole_b": "p.lean",
+                        "nonvacuity": "n.lean",
+                    }
+                ],
+            }
+            suite_file.write_text(json.dumps(good_suite), encoding="utf-8")
+            with mock.patch("sys.stderr"):
+                rc = audit_spec.main(
+                    [
+                        "--suite",
+                        str(suite_file),
+                        "--artifacts-dir",
+                        str(sym_parent / "arts"),
+                        *base_args,
+                    ]
+                )
+            self.assertEqual(rc, 2)
+
+            # `--extra-lean-lib` shadowing a reserved namespace fails closed.
+            bad_extra = root / "bad_extra"
+            (bad_extra / "Anneal").mkdir(parents=True)
+            with self.assertRaises(audit_spec.StageError):
+                audit_spec._validate_extra_lean_lib_dir(bad_extra)
 
 
 # ---------------------------------------------------------------------------
@@ -2871,6 +3298,340 @@ def NegativeRefute.r_{tag} :
                 self.assertFalse(res.passed, tag)
                 self.assertFalse(res.infrastructure_error, (tag, res.detail))
                 self.assertIn("trivially-True", res.detail, tag)
+
+
+class LiveA1KernelReductionAndSpecBindingTests(unittest.TestCase):
+    """A1: live real Lean + `bwrap` tests for kernel-reduction vacuity checks,
+    output-blindness detection, and `--spec-pre`/`--spec-post`/`--spec-body`
+    origin binding across dual-polar witnesses."""
+
+    A1_BYPASS_POSTS = {
+        "match_bool_true": (
+            "fun _ _ _ m => match m.callees.isEmpty with "
+            "| true => True | false => True",
+            "trivially-True",
+        ),
+        "func_const_true": (
+            "fun _ _ _ m => Function.const Memory True m",
+            "trivially-True",
+        ),
+        "false_conj_imp": (
+            "fun _ _ r _ => (False ∧ r = u32Val 0) → r = u32Val 1",
+            "trivially-True",
+        ),
+        "ne_self_imp": (
+            "fun _ _ r _ => r ≠ r → r = u32Val 1",
+            "trivially-True",
+        ),
+        "nat_le_refl": (
+            "fun _ _ _ _ => (0 : Nat) ≤ 0",
+            "trivially-True",
+        ),
+        "nat_arith_rfl": (
+            "fun _ _ _ _ => (1 + 1 : Nat) = 2",
+            "trivially-True",
+        ),
+        "proj_true": (
+            "fun _ _ _ _ => (Prod.mk True False).1",
+            "trivially-True",
+        ),
+        "unsat_false": (
+            "fun _ _ _ _ => False",
+            "trivially-False",
+        ),
+        "unsat_zero_eq_one": (
+            "fun _ _ _ _ => (0 : Nat) = 1",
+            "trivially-False",
+        ),
+        "output_blind": (
+            "fun a _ _ _ => a = [u32Val 4294967295]",
+            "output-blind",
+        ),
+        "output_blind_disj": (
+            "fun a _ r _ => a = [u32Val 4294967295] ∨ r = u32Val 42",
+            "output-blind",
+        ),
+        "output_blind_refl_conj": (
+            "fun a _ r _ => a = [u32Val 4294967295] ∧ r = r",
+            "output-blind",
+        ),
+    }
+
+    A1_VALID_POSTS = {
+        "valid_ne_ret": "fun _ _ r _ => r ≠ u32Val 0",
+        "valid_match_ret": (
+            "fun _ _ r _ => match r with "
+            "| .scalar s => s.bits = 42 | _ => False"
+        ),
+    }
+
+    def test_live_a1_kernel_reduction_and_output_blind_posts(self) -> None:
+        sandbox = _require_bwrap(self)
+        lean_bin = _require_real_lean(self)
+        lean_lib = _require_prebuilt_lean_lib(self)
+        src = _V2026_SHARED_PREAMBLE
+        all_posts: dict[str, str] = {
+            **{k: v[0] for k, v in self.A1_BYPASS_POSTS.items()},
+            **self.A1_VALID_POSTS,
+        }
+        for tag, post in all_posts.items():
+            src += f"""
+def post_{tag} : List Value → Memory → Value → Memory → Prop := {post}
+def NegativeRefute.r_{tag} :
+    ConcreteRefuteWitness addOneMutUb [] addOnePreOvf post_{tag} :=
+  .execFault 8 [u32Val 4294967295] (initMemoryOfBody addOneMutUb) .ub []
+    rfl rfl rfl ⟨⟨4294967295, Nat.le_of_ble_eq_true rfl, rfl⟩, True.intro⟩
+    (rootEntryMemoryForProgram_nil
+      (rootEntryMemoryFor_initMemoryOfBody (body := addOneMutUb) rfl True.intro))
+    rfl rfl
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Compile once into a real `bwrap` stage and inspect every case.
+            stage = audit_spec._LeanStage(
+                sandbox=sandbox,
+                lean_bin=lean_bin,
+                stage_dir=root / "stage",
+                lean_memory_mb=None,
+                timeout=300.0,
+                extra_ro_libs=(lean_lib,),
+            )
+            stage.lib_dir.mkdir(parents=True)
+            src_dir = stage.stage_dir / "src"
+            src_dir.mkdir()
+            neg_src = src_dir / "NegativeRefute.lean"
+            neg_src.write_text(src, encoding="utf-8")
+            self.assertIsNone(
+                audit_spec.lint_user_module(src, frozenset()),
+                "test witness module must pass lint",
+            )
+            c_err, _ = stage.compile_classified(
+                module="NegativeRefute",
+                src=neg_src,
+                root=src_dir,
+                overwrite=False,
+            )
+            self.assertIsNone(c_err, c_err)
+
+            for tag, (_, want_sub) in self.A1_BYPASS_POSTS.items():
+                parsed, err, is_sem = audit_spec._run_witness_inspector(
+                    stage=stage,
+                    module_name="NegativeRefute",
+                    decl=f"NegativeRefute.r_{tag}",
+                    inspector_spec=("negative_refute", "refute"),
+                    user_module="NegativeRefute",
+                    allow_transitive_lean=True,
+                )
+                self.assertIsNone(parsed, tag)
+                self.assertTrue(is_sem, (tag, err))
+                self.assertIn(want_sub, err, tag)
+
+            for tag in self.A1_VALID_POSTS:
+                parsed, err, is_sem = audit_spec._run_witness_inspector(
+                    stage=stage,
+                    module_name="NegativeRefute",
+                    decl=f"NegativeRefute.r_{tag}",
+                    inspector_spec=("negative_refute", "refute"),
+                    user_module="NegativeRefute",
+                    allow_transitive_lean=True,
+                )
+                self.assertIsNotNone(parsed, (tag, err))
+                self.assertFalse(is_sem, tag)
+
+            # End-to-end `audit_negative_refute` on one representative of each
+            # category plus a valid control.
+            for tag, want_sub in (
+                ("nat_arith_rfl", "trivially-True"),
+                ("unsat_false", "trivially-False"),
+                ("output_blind", "output-blind"),
+            ):
+                res = audit_spec.audit_negative_refute(
+                    refute_path=neg_src,
+                    decl=f"NegativeRefute.r_{tag}",
+                    kind="refute",
+                    lean_lib=lean_lib,
+                    lean_bin=lean_bin,
+                    sandbox=sandbox,
+                    timeout=300.0,
+                )
+                self.assertFalse(res.passed, tag)
+                self.assertFalse(res.infrastructure_error, (tag, res.detail))
+                self.assertIn(want_sub, res.detail, tag)
+
+            ok_res = audit_spec.audit_negative_refute(
+                refute_path=neg_src,
+                decl="NegativeRefute.r_valid_ne_ret",
+                kind="refute",
+                lean_lib=lean_lib,
+                lean_bin=lean_bin,
+                sandbox=sandbox,
+                timeout=300.0,
+            )
+            self.assertTrue(ok_res.passed, ok_res.detail)
+            self.assertTrue(ok_res.kernel_replayed)
+
+    def test_live_a1_spec_origin_locking_prevents_mixed_spec_dual_polar(
+        self,
+    ) -> None:
+        sandbox = _require_bwrap(self)
+        lean_bin = _require_real_lean(self)
+        lean_lib = _require_prebuilt_lean_lib(self)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Compile a shared spec module into an `--extra-lean-lib` dir.
+            spec_stage = audit_spec._LeanStage(
+                sandbox=sandbox,
+                lean_bin=lean_bin,
+                stage_dir=root / "spec_stage",
+                lean_memory_mb=None,
+                timeout=300.0,
+                extra_ro_libs=(lean_lib,),
+            )
+            spec_stage.lib_dir.mkdir(parents=True)
+            spec_src_dir = spec_stage.stage_dir / "src"
+            spec_src_dir.mkdir()
+            spec_file = spec_src_dir / "SharedSpec.lean"
+            spec_file.write_text(
+                _V2026_SHARED_PREAMBLE
+                + """
+namespace SharedSpec
+abbrev goodBody := addOneGood
+abbrev mutBody := addOneMutWrong
+abbrev pre := addOnePre
+abbrev post := addOnePost
+end SharedSpec
+""",
+                encoding="utf-8",
+            )
+            c_err = spec_stage.compile(
+                module="SharedSpec",
+                src=spec_file,
+                root=spec_src_dir,
+                overwrite=False,
+            )
+            self.assertIsNone(c_err, c_err)
+            extra_lib = spec_stage.lib_dir
+
+            pos_good = root / "pos_good.lean"
+            pos_good.write_text(
+                "prelude\n"
+                "import Anneal.Diag.ConcreteRefuteV2026\n"
+                "import SharedSpec\n"
+                "open Anneal.Diag.ConcreteRefuteV2026\n"
+                "def PositiveWitness.witness :\n"
+                "    ConcreteAdmitWitness SharedSpec.goodBody [] "
+                "SharedSpec.pre SharedSpec.post :=\n"
+                "  goodAdmit\n",
+                encoding="utf-8",
+            )
+            neg_good = root / "neg_good.lean"
+            neg_good.write_text(
+                "prelude\n"
+                "import Anneal.Diag.ConcreteRefuteV2026\n"
+                "import SharedSpec\n"
+                "open Trusted.MirSemantics\n"
+                "open Anneal.Diag.ConcreteRefuteV2026\n"
+                "def NegativeRefute.refute :\n"
+                "    ConcreteRefuteWitness SharedSpec.mutBody [] "
+                "SharedSpec.pre SharedSpec.post :=\n"
+                "  .execReturn 8 [u32Val 41] (initMemoryOfBody addOneGood)\n"
+                "    (u32Val 43) (initMemoryOfBody addOneGood) []\n"
+                "    rfl rfl rfl ⟨⟨41, Nat.le_of_ble_eq_true rfl, rfl⟩, "
+                "True.intro⟩\n"
+                "    (rootEntryMemoryForProgram_nil\n"
+                "      (rootEntryMemoryFor_initMemoryOfBody "
+                "(body := addOneMutWrong) rfl True.intro))\n"
+                "    rfl rfl\n"
+                "    (fun hPost => u32Val_ne_of_beq_false (a := 43) (b := 42) "
+                "rfl hPost.2)\n",
+                encoding="utf-8",
+            )
+            # Locked combined CLI run succeeds when both legs use `SharedSpec`.
+            common_flags = [
+                sys.executable,
+                "-I",
+                str(_CI_DIR / "audit_spec.py"),
+                "--lean",
+                str(lean_bin),
+                "--lean-lib",
+                str(lean_lib),
+                "--extra-lean-lib",
+                str(extra_lib),
+                "--allow-import",
+                "SharedSpec",
+                "--spec-pre",
+                "SharedSpec.pre@SharedSpec",
+                "--spec-post",
+                "SharedSpec.post@SharedSpec",
+                "--spec-body",
+                "SharedSpec.goodBody@SharedSpec",
+                "--json",
+            ]
+            proc_ok = subprocess.run(
+                [
+                    *common_flags,
+                    "--positive-witness",
+                    str(pos_good),
+                    "--negative-refute",
+                    str(neg_good),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=240,
+                check=False,
+            )
+            self.assertEqual(proc_ok.returncode, 0, proc_ok.stderr + proc_ok.stdout)
+            rep_ok = audit_spec.loads_strict_json(proc_ok.stdout)
+            self.assertTrue(rep_ok["ok"])
+            self.assertTrue(rep_ok["kernel_replayed"])
+
+            # Swapping `--negative-refute` to a DIFFERENT local `altPost` fails
+            # closed under `--spec-post SharedSpec.post@SharedSpec`.
+            neg_mixed = root / "neg_mixed.lean"
+            neg_mixed.write_text(
+                "prelude\n"
+                "import Anneal.Diag.ConcreteRefuteV2026\n"
+                "import SharedSpec\n"
+                "open Trusted.MirSemantics\n"
+                "open Anneal.Diag.ConcreteRefuteV2026\n"
+                "def altPost (_ : List Value) (m0 : Memory) (r : Value) "
+                "(m1 : Memory) : Prop :=\n"
+                "  m1.callerLocals = m0.callerLocals ∧ r = u32Val 42\n"
+                "def NegativeRefute.refute :\n"
+                "    ConcreteRefuteWitness SharedSpec.mutBody [] "
+                "SharedSpec.pre altPost :=\n"
+                "  .execReturn 8 [u32Val 41] (initMemoryOfBody addOneGood)\n"
+                "    (u32Val 43) (initMemoryOfBody addOneGood) []\n"
+                "    rfl rfl rfl ⟨⟨41, Nat.le_of_ble_eq_true rfl, rfl⟩, "
+                "True.intro⟩\n"
+                "    (rootEntryMemoryForProgram_nil\n"
+                "      (rootEntryMemoryFor_initMemoryOfBody "
+                "(body := addOneMutWrong) rfl True.intro))\n"
+                "    rfl rfl\n"
+                "    (fun hPost => u32Val_ne_of_beq_false (a := 43) (b := 42) "
+                "rfl hPost.2)\n",
+                encoding="utf-8",
+            )
+            proc_bad = subprocess.run(
+                [
+                    *common_flags,
+                    "--positive-witness",
+                    str(pos_good),
+                    "--negative-refute",
+                    str(neg_mixed),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=240,
+                check=False,
+            )
+            self.assertEqual(proc_bad.returncode, 1, proc_bad.stdout)
+            rep_bad = audit_spec.loads_strict_json(proc_bad.stdout)
+            self.assertFalse(rep_bad["ok"])
+            self.assertIn(
+                "does not match expected SharedSpec.post@SharedSpec",
+                rep_bad["gates"]["negative_refute"]["detail"],
+            )
 
 
 if __name__ == "__main__":
