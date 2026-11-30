@@ -1838,6 +1838,53 @@ for _ in range(299):
 x.defn('ok300', ty, val)
 expect('b4_well_typed_300_binders', x.raw())
 
+# ---------------- A4: let/alias decl types and eta-reduced tails ---------
+# C1: letE between lambdas in an opaque returning a mismatched struct.
+x, nat, s1, s2, mk2 = b4_base(); mk1 = x.app(x.c('S1.mk'), x.c('Nat.zero'))
+opq3(x, 'lieRet2', x.pi(nat, x.pi(s1, s1)),
+     x.lam(nat, x.let(nat, x.c('Nat.zero'), x.lam(s1, mk2))))
+x.defn('boom', nat, x.proj('S1', 0, x.app(x.c('lieRet2'), x.c('Nat.zero'), mk1)))
+expect('a4_let_between_lams', x.raw(), 'v2_proj_integrity')
+# C2: dependent letE in the declared type (`let T := S1; T -> Nat`).
+x, nat, s1, s2, _ = b4_base(); ax3(x, 'ax1', s1); t1 = x.sort(x.succ(0))
+x.defn('lie', x.let(t1, s1, x.pi(x.bv(0), nat)), x.lam(s2, x.proj('S2', 0, x.bv(0))))
+x.defn('boom', nat, x.app(x.c('lie'), x.c('ax1')))
+expect('a4_let_in_decl_type', x.raw(), 'v2_proj_integrity')
+# C3: applied type alias `IdTy (S1 -> Nat)`.
+x, nat, s1, s2, _ = b4_base(); ax3(x, 'ax1', s1); t1 = x.sort(x.succ(0))
+x.defn('IdTy', x.pi(t1, t1), x.lam(t1, x.bv(0)))
+x.defn('lie', x.app(x.c('IdTy'), x.pi(s1, nat)), x.lam(s2, x.proj('S2', 0, x.bv(0))))
+x.defn('boom', nat, x.app(x.c('lie'), x.c('ax1')))
+expect('a4_applied_type_alias', x.raw(), 'v2_proj_integrity')
+# C4a/C4b: eta-reduced value lying about its 2nd parameter or return type.
+x, nat, s1, s2, _ = b4_base(); ax3(x, 'ax1', s1)
+x.defn('badH', x.pi(nat, x.pi(s2, nat)), x.lam(nat, x.lam(s2, x.proj('S2', 0, x.bv(0)))))
+x.defn('lieEta', x.pi(nat, x.pi(s1, nat)), x.c('badH'))
+x.defn('boom', nat, x.app(x.c('lieEta'), x.c('Nat.zero'), x.c('ax1')))
+expect('a4_eta_second_param_lie', x.raw(), 'v2_proj_integrity')
+x, nat, s1, s2, mk2 = b4_base()
+x.defn('badS2Fn', x.pi(nat, s2), x.lam(nat, mk2))
+opq3(x, 'lieEtaRet', x.pi(nat, s1), x.c('badS2Fn'))
+x.defn('boom', nat, x.proj('S1', 0, x.app(x.c('lieEtaRet'), x.c('Nat.zero'))))
+expect('a4_eta_return_lie', x.raw(), 'v2_proj_integrity')
+# C5: non-safe def type alias hiding a mismatched function parameter.
+x, nat, s1, s2, _ = b4_base(); ax3(x, 'ax1', s1); t1 = x.sort(x.succ(0))
+x.recs.append({'def': {'name': x.name('FnTy'), 'levelParams': [], 'type': t1,
+                       'value': x.pi(s1, nat), 'hints': 'abbrev',
+                       'safety': 'par' + 'tial', 'all': [x.name('FnTy')]}})
+x.defn('lie', x.c('FnTy'), x.lam(s2, x.proj('S2', 0, x.bv(0))))
+x.defn('boom', nat, x.app(x.c('lie'), x.c('ax1')))
+expect('a4_nonsafe_type_alias', x.raw(), 'v2_proj_integrity')
+# Positive control: well-typed eta alias, applied type alias, and let-lam.
+x, nat, s1, _, _ = b4_base(); mk1 = x.app(x.c('S1.mk'), x.c('Nat.zero')); t1 = x.sort(x.succ(0))
+x.defn('IdTy', x.pi(t1, t1), x.lam(t1, x.bv(0)))
+x.defn('okH', x.pi(nat, x.pi(s1, nat)), x.lam(nat, x.lam(s1, x.proj('S1', 0, x.bv(0)))))
+x.defn('okEta', x.pi(nat, x.pi(s1, nat)), x.c('okH'))
+x.defn('okAppAlias', x.app(x.c('IdTy'), x.pi(s1, nat)), x.lam(s1, x.proj('S1', 0, x.bv(0))))
+opq3(x, 'okRet2', x.pi(nat, x.pi(s1, s1)),
+     x.lam(nat, x.let(nat, x.c('Nat.zero'), x.lam(s1, mk1))))
+expect('a4_well_typed_controls', x.raw())
+
 # ---------------- Real lean4export prefix: 0 findings, low latency --------
 real = open(sys.argv[1], 'rb').read()
 best = min((lambda t: (ct.validate_export_ndjson_strict(real), time.monotonic() - t)[1])(time.monotonic()) for _ in range(3))

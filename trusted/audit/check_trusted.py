@@ -10777,11 +10777,11 @@ def validate_export_ndjson_strict(
                         fuel += idx
                         bound = cur_env[0]  # type: ignore[index]
                         if bound is None:
-                            res = ("other",)
+                            res = ("no_pi",) if domain else ("other",)
                             break
                         term, env = bound  # type: ignore[misc]
                         continue
-                    res = ("other",)
+                    res = ("no_pi",) if domain else ("other",)
                     break
                 if k == "const":
                     cex = names[node[1]]
@@ -10797,12 +10797,12 @@ def validate_export_ndjson_strict(
                             term = dent[1]["value"]
                             env = None
                             continue
-                    if remaining == 0 and cex in inductives:
+                    if not domain and remaining == 0 and cex in inductives:
                         res = ("ind", cex)
                         break
-                    res = ("other",)
+                    res = ("no_pi",) if domain else ("other",)
                     break
-                res = ("other",)
+                res = ("no_pi",) if domain else ("other",)
                 break
             if not charge(fuel + 1):
                 res = ("exhausted",)
@@ -10920,13 +10920,13 @@ def validate_export_ndjson_strict(
             hnode = exprs.get(head_eid)
             if hnode is not None and hnode[0] == "const" and len(head_args) < 4096:
                 res = peel_pi_type(decl_type_root.get(names[hnode[1]]), len(head_args), domain=True)
-                if res[0] != "other":
+                if res[0] in ("ind", "exhausted"):
                     return res
             elif hnode is not None and hnode[0] == "bvar" and len(head_args) < 4096:
                 binder = ctx_prefix(cid, hnode[1] + 1)
                 if len(binder) == hnode[1] + 1:
                     res = peel_pi_type(binder[-1], len(head_args), domain=True)
-                    if res[0] != "other":
+                    if res[0] in ("ind", "exhausted"):
                         return res
             red = reduce_head(fn_eid)
             if red[0] == "exhausted":
@@ -10952,9 +10952,10 @@ def validate_export_ndjson_strict(
             cur_ty = ty_eid
             cur_val = val_eid
             cur_cid = cid
-            # Every iteration either peels a binder pair (strictly smaller
-            # subterms) or unfolds a type alias; the step cap only guards
-            # against cyclic aliases and is a finding, never a silent pass.
+            ty_offset = 0
+            seen_ty_non_safe: set[tuple[tuple[str, str | int], ...]] = set()
+            # Every iteration peels a binder/let or unfolds a type alias; the
+            # step cap only guards against cyclic aliases and fails closed.
             peel_steps = 0
             while True:
                 peel_steps += 1
@@ -10972,13 +10973,23 @@ def validate_export_ndjson_strict(
                 vn = exprs.get(cur_val)
                 if tn is None or vn is None:
                     return
-                if tn[0] == "const" and vn[0] == "lam":
+                if vn[0] == "letE":
+                    cur_cid = ctx_push(vn[2], cur_cid)
+                    cur_val = vn[4]
+                    continue
+                if ty_offset == 0 and tn[0] == "const":
                     tex = names[tn[1]]
                     dent = defs.get(tex)
-                    if dent is not None and dent[1].get("safety", "safe") == "safe":
-                        cur_ty = dent[1]["value"]
-                        continue
-                if tn[0] == "forallE" and vn[0] == "lam":
+                    if dent is not None:
+                        safety = dent[1].get("safety", "safe")
+                        if safety == "safe":
+                            cur_ty = dent[1]["value"]
+                            continue
+                        if tex not in seen_ty_non_safe:
+                            seen_ty_non_safe.add(tex)
+                            cur_ty = dent[1]["value"]
+                            continue
+                if ty_offset == 0 and tn[0] == "forallE" and vn[0] == "lam":
                     td = peel_pi_type(tn[2], 0)
                     vd = peel_pi_type(vn[2], 0)
                     if td[0] == "exhausted" or vd[0] == "exhausted":
@@ -10998,31 +11009,44 @@ def validate_export_ndjson_strict(
                     cur_ty = tn[3]
                     cur_val = vn[3]
                     continue
-                if tn[0] == "forallE" and vn[0] != "lam":
-                    td = peel_pi_type(tn[2], 0)
-                    if td[0] == "ind":
-                        vdom = app_domain_inductive(cur_val, cur_cid)
-                        if vdom[0] == "exhausted":
-                            add_finding(
-                                "v2_proj_integrity", lineno,
-                                f"{label} value domain check exhausted fuel",
-                            )
-                            return
-                        if vdom[0] == "ind" and vdom[1] != td[1]:
-                            add_finding(
-                                "v2_proj_integrity", lineno,
-                                f"{label} declares parameter {_export_name_str(td[1])} "
-                                f"but value takes {_export_name_str(vdom[1])}",
-                            )
-                            return
+                if vn[0] == "lam":
+                    # Type side is a let/applied alias: peel via Krivine.
+                    td = peel_pi_type(cur_ty, ty_offset, domain=True)
+                    if td[0] == "exhausted":
+                        add_finding(
+                            "v2_proj_integrity", lineno,
+                            f"{label} binder domain check exhausted fuel",
+                        )
+                        return
+                    if td[0] == "no_pi":
+                        break
+                    vd = peel_pi_type(vn[2], 0)
+                    if vd[0] == "exhausted":
+                        add_finding(
+                            "v2_proj_integrity", lineno,
+                            f"{label} binder domain check exhausted fuel",
+                        )
+                        return
+                    if td[0] == "ind" and vd[0] == "ind" and td[1] != vd[1]:
+                        add_finding(
+                            "v2_proj_integrity", lineno,
+                            f"{label} declares parameter {_export_name_str(td[1])} "
+                            f"but lambda binds {_export_name_str(vd[1])}",
+                        )
+                        return
+                    cur_cid = ctx_push(vn[2], cur_cid)
+                    cur_val = vn[3]
+                    ty_offset += 1
+                    continue
                 break
-            dty_res = peel_pi_type(cur_ty, 0)
+            dty_res = peel_pi_type(cur_ty, ty_offset)
             if dty_res[0] == "exhausted":
                 add_finding(
                     "v2_proj_integrity", lineno,
                     f"{label} type check exhausted fuel",
                 )
-            elif dty_res[0] == "ind":
+                return
+            if dty_res[0] == "ind":
                 dval_res = infer_scrut_inductive(cur_val, cur_cid)
                 if dval_res[0] == "exhausted":
                     add_finding(
@@ -11043,6 +11067,121 @@ def validate_export_ndjson_strict(
                         f"{label} declares {_export_name_str(dty_res[1])} "
                         f"but value has type {_export_name_str(dval_res[1])}",
                     )
+                return
+            # Remaining Pi binders on an eta-reduced value: compare each domain
+            # and the eventual inductive return type against the value's type.
+            v_ty_root: int | None = None
+            v_skip = 0
+            head_eid, head_args = get_app_spine(cur_val)
+            hnode = exprs.get(head_eid)
+            if hnode is not None and hnode[0] == "const" and len(head_args) < 4096:
+                v_ty_root = decl_type_root.get(names[hnode[1]])
+                v_skip = len(head_args)
+            elif hnode is not None and hnode[0] == "bvar" and len(head_args) < 4096:
+                binder = ctx_prefix(cur_cid, hnode[1] + 1)
+                if len(binder) == hnode[1] + 1:
+                    v_ty_root = binder[-1]
+                    v_skip = len(head_args)
+            if v_ty_root is None:
+                td0 = peel_pi_type(cur_ty, ty_offset, domain=True)
+                if td0[0] == "ind":
+                    vdom = app_domain_inductive(cur_val, cur_cid)
+                    if vdom[0] == "exhausted":
+                        add_finding(
+                            "v2_proj_integrity", lineno,
+                            f"{label} value domain check exhausted fuel",
+                        )
+                    elif vdom[0] == "ind" and vdom[1] != td0[1]:
+                        add_finding(
+                            "v2_proj_integrity", lineno,
+                            f"{label} declares parameter {_export_name_str(td0[1])} "
+                            f"but value takes {_export_name_str(vdom[1])}",
+                        )
+                return
+            eta_k = 0
+            eta_ty = cur_ty
+            eta_vty = v_ty_root
+            while True:
+                eta_k += 1
+                if eta_k > _CHECK_TYPED_VALUE_FUEL:
+                    add_finding(
+                        "v2_proj_integrity", lineno,
+                        f"{label} eta-type comparison exhausted fuel",
+                    )
+                    return
+                if not charge(1):
+                    return
+                if ty_offset == 0 and v_skip == 0:
+                    eta_ty = unwrap_mdata(eta_ty)
+                    eta_vty = unwrap_mdata(eta_vty)
+                    etn = exprs.get(eta_ty)
+                    evn = exprs.get(eta_vty)
+                    if etn is not None and evn is not None and etn[0] == "forallE" and evn[0] == "forallE":
+                        td = peel_pi_type(etn[2], 0)
+                        vd = peel_pi_type(evn[2], 0)
+                        if td[0] == "exhausted" or vd[0] == "exhausted":
+                            add_finding(
+                                "v2_proj_integrity", lineno,
+                                f"{label} value domain check exhausted fuel",
+                            )
+                            return
+                        if td[0] == "ind" and vd[0] == "ind" and td[1] != vd[1]:
+                            add_finding(
+                                "v2_proj_integrity", lineno,
+                                f"{label} declares parameter {_export_name_str(td[1])} "
+                                f"but value takes {_export_name_str(vd[1])}",
+                            )
+                            return
+                        eta_ty = etn[3]
+                        eta_vty = evn[3]
+                        continue
+                td = peel_pi_type(eta_ty, ty_offset, domain=True)
+                if td[0] == "exhausted":
+                    add_finding(
+                        "v2_proj_integrity", lineno,
+                        f"{label} value domain check exhausted fuel",
+                    )
+                    return
+                if td[0] == "no_pi":
+                    ret_t = peel_pi_type(eta_ty, ty_offset)
+                    if ret_t[0] == "exhausted":
+                        add_finding(
+                            "v2_proj_integrity", lineno,
+                            f"{label} return type check exhausted fuel",
+                        )
+                        return
+                    if ret_t[0] == "ind":
+                        ret_v = peel_pi_type(eta_vty, v_skip)
+                        if ret_v[0] == "exhausted":
+                            add_finding(
+                                "v2_proj_integrity", lineno,
+                                f"{label} value return type check exhausted fuel",
+                            )
+                        elif ret_v[0] == "ind" and ret_v[1] != ret_t[1]:
+                            add_finding(
+                                "v2_proj_integrity", lineno,
+                                f"{label} declares return {_export_name_str(ret_t[1])} "
+                                f"but value returns {_export_name_str(ret_v[1])}",
+                            )
+                    return
+                vd = peel_pi_type(eta_vty, v_skip, domain=True)
+                if vd[0] == "exhausted":
+                    add_finding(
+                        "v2_proj_integrity", lineno,
+                        f"{label} value domain check exhausted fuel",
+                    )
+                    return
+                if vd[0] == "no_pi":
+                    return
+                if td[0] == "ind" and vd[0] == "ind" and td[1] != vd[1]:
+                    add_finding(
+                        "v2_proj_integrity", lineno,
+                        f"{label} declares parameter {_export_name_str(td[1])} "
+                        f"but value takes {_export_name_str(vd[1])}",
+                    )
+                    return
+                ty_offset += 1
+                v_skip += 1
 
         proj_seen: set[tuple[int, tuple[int, ...]]] = set()
         type_walk_ok = True
