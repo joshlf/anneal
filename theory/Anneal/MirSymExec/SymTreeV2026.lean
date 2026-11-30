@@ -135,6 +135,9 @@ semantics: every theorem below is about `v2026Step` / `stepMirFn` on
   `symTreeHolds_sound_resume`, `symProgExecTree_sound`,
   `symProgExecTree_reachesDone`, `symProgExecTreeUntil_done_or_boundedReach`,
   `symProgExecTreeUntil_execUntil`, `symProgExecTreeAt_sound`,
+  caller-level loop rules `reachesOrCut_loop_nat_bounded` /
+  `symProgExecTreeUntil_loop` (per-iteration checkpointed trees with cuts ⇒
+  `ReachesDoneWithinV2026` within `(rank s + 1) * B`),
   `symProgStep_branch_exhaustive`, and the
   entry bridges `symProgExecTree_entry_execWithinSteps`,
   `_entry_execWithinSteps_of_le`, `_entry_execStatefulWithinSteps`,
@@ -4163,7 +4166,8 @@ theorem symProgExecTreeUntil_onto_until {cfg : SymConfig} {base : Memory}
     BoundedReachV2026 cfg.body (SymReturnState base caller rest retPost)
         (fuel + tree.maxCutSteps) ((symProgOnto (caller :: rest) p).toMachineStateOver base env) ∨
     BoundedReachV2026 cfg.body Q
-        (fuel + tree.maxCutSteps) ((symProgOnto (caller :: rest) p).toMachineStateOver base env) := by
+        (fuel + tree.maxCutSteps)
+        ((symProgOnto (caller :: rest) p).toMachineStateOver base env) := by
   subst hTree
   exact (symTreeCore_onto_until hMem (symCallCutOracle cfg (symRootLook cfg) cuts) stop
     caller rest hRetOk fuel (fun tl => tl) [] p env (fun _ => rfl) hHolds).2
@@ -4180,7 +4184,8 @@ theorem symProgExecTreeAt_onto_until {cfg : SymConfig} {base : Memory}
     BoundedReachV2026 cfg.body (SymReturnState base caller rest retPost)
         (fuel + tree.maxCutSteps) ((symProgOnto (caller :: rest) p).toMachineStateOver base env) ∨
     BoundedReachV2026 cfg.body Q
-        (fuel + tree.maxCutSteps) ((symProgOnto (caller :: rest) p).toMachineStateOver base env) := by
+        (fuel + tree.maxCutSteps)
+        ((symProgOnto (caller :: rest) p).toMachineStateOver base env) := by
   subst hTree
   exact (symTreeCore_onto_until hMem (symCallCutOracleAt cfg (symRootLook cfg) cutsAt) stop
     caller rest hRetOk fuel (fun tl => tl) [] p env (fun _ => rfl) hHolds).2
@@ -4657,6 +4662,54 @@ theorem symTreeHolds_sound_resume {cfg : SymConfig} {base : Memory}
 
 /-! ## Part IX: Entry-Level Bridges -/
 
+/-! ### Caller-level loop rule (Episode-2 `LoopInvAndCallSummaryV2026`) -/
+
+/-- **Loop rule for checkpointed reachability**: if every invariant state `s`
+either returns (satisfying `post`) or reaches an invariant state of strictly
+smaller `rank` within `B` trusted steps, then every invariant state returns
+within `(rank s + 1) * B` steps. Composes directly with `symTreeHolds_sound`
+(checkpoint predicate `fun s' => Inv s' ∧ rank s' < rank s`). -/
+theorem reachesOrCut_loop_nat_bounded {body : CapturedMir} {post : MirOutcome → Prop}
+    (Inv : MachineState → Prop) (rank : MachineState → Nat) (B : Nat)
+    (hStep : ∀ s, Inv s →
+      ReachesOrCutWithinV2026 body post (fun s' => Inv s' ∧ rank s' < rank s) B s) :
+    ∀ s, Inv s → ReachesDoneWithinV2026 body post ((rank s + 1) * B) s := by
+  have aux : ∀ (k : Nat) (s : MachineState), rank s < k → Inv s →
+      ReachesDoneWithinV2026 body post ((rank s + 1) * B) s := by
+    intro k
+    induction k with
+    | zero => exact fun _ hLt _ => False.elim (Nat.not_lt_zero _ hLt)
+    | succ k ih =>
+      intro s hLt hInv
+      have h := reachesDoneWithin_of_reachesOrCut (m := rank s * B) (hStep s hInv)
+        (fun s' hs' => ReachesDoneWithinV2026.mono (Nat.mul_le_mul_right B hs'.2)
+          (ih s' (Nat.lt_of_lt_of_le hs'.2 (Nat.le_of_lt_succ hLt)) hs'.1))
+      rw [Nat.succ_mul, Nat.add_comm]
+      exact h
+  exact fun s hInv => aux (rank s + 1) s (Nat.lt_succ_self _) hInv
+
+/-- **Caller-level loop rule from per-iteration Stage-A trees**: if every
+invariant state is denoted by some symbolic loop-header state `p` whose
+checkpointed tree (`symProgExecTreeUntil`, typically `stop` = the loop
+header; call cuts allowed inside the body) fits in `B` trusted steps and is
+discharged by `SymTreeHolds` with checkpoint predicate "invariant and smaller
+rank", then the real machine returns satisfying `post` from every invariant
+state within `(rank s + 1) * B` steps. -/
+theorem symProgExecTreeUntil_loop {cfg : SymConfig} {base : Memory}
+    (hMem : SymMemCompat cfg base) {cuts : List SymCallCut} {stop : SymProg → Bool}
+    {fuel B : Nat} {post : MirOutcome → Prop}
+    (Inv : MachineState → Prop) (rank : MachineState → Nat)
+    (hIter : ∀ s, Inv s → ∃ (p : SymProg) (env : SymEnv),
+      s = p.toMachineStateOver base env ∧
+      fuel + (symProgExecTreeUntil cfg cuts stop fuel p).maxCutSteps ≤ B ∧
+      SymTreeHolds cfg base post (fun s' => Inv s' ∧ rank s' < rank s) env
+        (symProgExecTreeUntil cfg cuts stop fuel p)) :
+    ∀ s, Inv s → ReachesDoneWithinV2026 cfg.body post ((rank s + 1) * B) s := by
+  refine reachesOrCut_loop_nat_bounded Inv rank B (fun s hInv => ?_)
+  obtain ⟨p, env, hs, hB, hH⟩ := hIter s hInv
+  subst hs
+  exact ReachesOrCutWithinV2026.mono hB (symTreeHolds_sound hMem rfl hH)
+
 /-- **Oracle-generic entry bridge**: any proof that the symbolic entry state
 reaches `.done` within `n` steps (for instance from `symTreeCore_sound` with a
 custom cut oracle, or `symProgExecTreeAt_sound`) is an `ExecWithinStepsV2026`
@@ -4850,7 +4903,15 @@ The canaries check, by kernel reduction and against the real trusted machine:
    relational contract (`canaryBump2_relContract_fresh`), which discharges a
    root-level fresh-variable cut end to end against the trusted machine
    (`canary_dispatch_fresh_execWithinSteps`); path conditions are framed
-   across fresh bindings (`canary_cond_frame`). -/
+   across fresh bindings (`canary_cond_frame`).
+8. Looped callees (B2): `count_down` is contracted once with an `env`-dependent
+   step budget (`canaryCountDown_depContract`) and cut in O(1) caller fuel
+   (`canary_callCountDown_execWithinSteps`); clashing fresh ids are refuted
+   (`canary_clashing_freshId_refuted`, `canary_framed_clashing_freshId_refuted`).
+9. Caller-level loop whose body is a cut call: each iteration of `loop_call`
+   is one checkpointed Stage-A tree cutting `dec`; `symProgExecTreeUntil_loop`
+   closes the loop end to end for every `u8` input
+   (`canary_loopCall_execWithinSteps`). -/
 
 /-- `u8` layout. -/
 def canaryU8Layout : TypeLayout :=
@@ -6134,7 +6195,7 @@ def canaryBranchCutMask : SymPathTree → List Bool
   | .callCut _ _ _ => []
   | .stuck _ => []
 
-set_option maxHeartbeats 12000 in
+set_option maxHeartbeats 5000 in
 /-- **Non-empty `typeArgs` discrimination canary**: `MirTyEqV2026` matches
 `&u8` (arm 0 becomes `.callCut`) and rejects `&mut u8` (arm 1 inlines
 `poly_id` directly to a `.ret` leaf). -/
@@ -6265,7 +6326,7 @@ def canaryCleanRetAlts : SymPathTree → Nat
   | .callCut _ _ _ => 0
   | .stuck _ => 0
 
-set_option maxHeartbeats 8000 in
+set_option maxHeartbeats 5000 in
 /-- **Scaling canary**: Stage A explores all 49 paths of a 48-way symbolic
 `SwitchInt` (each child run to its return leaf) for an arbitrary symbolic
 input variable in one `rfl`, with no intermediate condition simplification. -/
@@ -6673,5 +6734,205 @@ theorem canary_callCountDown_execWithinSteps (n : Nat) (hLt : n < 256) :
   exact SymTreeHolds.callCut_of_depContract
     (canaryCountDown_depContract (symMemCompat_entry canaryCountDownCfg))
     (Nat.le_refl _) rfl rfl trivial trivial hLt (.ret trivial rfl)
+
+/-! ### Caller loop whose body is a cut call (`symProgExecTreeUntil_loop`) -/
+
+/-- `fn dec(x: u8) -> u8 { sub_unchecked(x, 1) }`. -/
+def canaryDecBody : CapturedMir :=
+  { defPath := "canary::dec"
+    phase := .runtimePostCleanup
+    role := .subject
+    argCount := 1
+    localDecls := [canaryDecl "_0", canaryDecl "x"]
+    basicBlocks :=
+      [ { statements :=
+            [ canaryStmt (.assign (canaryLocalPlace 0)
+                (.binaryOp .subUnchecked (.copy (canaryLocalPlace 1)) (canaryConstU8 1))) ]
+          terminator := canaryTerm .return_
+          isCleanup := false } ]
+    fnAbi := canaryFnAbi
+    layouts := canaryLayouts
+    allocations := [] }
+
+/-- `fn loop_call(mut x: u8) -> u8 { loop { if x == 0 { return 0; } x = dec(x); } }`
+(`bb0` header switch, `bb1` return `0`, `bb2` call `dec` back to `bb0`). -/
+def canaryLoopCallBody : CapturedMir :=
+  { defPath := "canary::loop_call"
+    phase := .runtimePostCleanup
+    role := .subject
+    argCount := 1
+    localDecls := [canaryDecl "_0", canaryDecl "x"]
+    basicBlocks :=
+      [ { statements := []
+          terminator := canaryTerm (.switchInt (.copy (canaryLocalPlace 1))
+            { branches := [(0, 1)], otherwise := 2 })
+          isCleanup := false }
+      , { statements := [canaryStmt (.assign (canaryLocalPlace 0) (.use (canaryConstU8 0)))]
+          terminator := canaryTerm .return_
+          isCleanup := false }
+      , { statements := []
+          terminator := canaryCall "canary::dec" (.copy (canaryLocalPlace 1)) 1 0
+          isCleanup := false } ]
+    fnAbi := canaryFnAbi
+    layouts := canaryLayouts
+    allocations := [] }
+
+def canaryLoopCallCfg : SymConfig :=
+  { body := canaryLoopCallBody, callees := [canaryDecBody] }
+
+def canaryDecPre (x : SymScalar) : List SymCond :=
+  [.binNoOverflowSub false x (.const ⟨1, 1⟩)]
+
+/-- Cut for `dec` (never inlined). -/
+def canaryDecCut : SymCallCut :=
+  { callee := "canary::dec"
+    typeArgs := some []
+    tyFuel := 1
+    arity := 1
+    summary := fun args =>
+      match canaryOneScalarArg args with
+      | some x => some { ret := .scalar (canaryCountDownDec x), pre := canaryDecPre x, steps := 2 }
+      | none => none }
+
+/-- Root loop header; `act` is `none` on entry and `some loop_call` once a
+call has returned into the root frame (the trusted machine records the
+restored caller body). -/
+def canaryLoopHdr (act : Option CapturedMir) (x : SymScalar) : SymProg :=
+  { frame := { blockIdx := 0, stmtIdx := 0, locals := [.uninit, .init (.scalar x)] }
+    stack := []
+    active := act }
+
+def canaryLoopSaved (x : SymScalar) : SymSaved :=
+  { callerBody := canaryLoopCallBody
+    frame := { blockIdx := 2, stmtIdx := 0, locals := [.uninit, .init (.scalar x)] }
+    destination := canaryLocalPlace 1
+    returnTarget := 0
+    returnUnwind := .continue_ }
+
+/-- One loop iteration: exit leaf, or the cut `x := dec(x)` back to the header. -/
+def canaryLoopIterTree (act : Option CapturedMir) (x : SymScalar) : SymPathTree :=
+  .branch
+    [ (.switchBranchEq x 0 [],
+        .ret (.concrete (.scalar ⟨0, 1⟩))
+          { frame := { blockIdx := 1, stmtIdx := 1
+                       locals := [.init (.concrete (.scalar ⟨0, 1⟩)), .init (.scalar x)] }
+            stack := []
+            active := act }
+          [])
+    , (.switchBranchOtherwise x [0],
+        .callCut
+          { callee := "canary::dec", args := [.scalar x], ret := .scalar (canaryCountDownDec x)
+            pre := canaryDecPre x, steps := 2
+            entry := symCalleeEntry canaryDecBody [.scalar x] [canaryLoopSaved x]
+            cont := canaryLoopHdr (some canaryLoopCallBody) (canaryCountDownDec x) }
+          []
+          (.cont (canaryLoopHdr (some canaryLoopCallBody) (canaryCountDownDec x)) [])) ]
+    []
+
+set_option maxHeartbeats 4000 in
+theorem canaryLoop_entry_eq (x : SymScalar) :
+    symProgEntry canaryLoopCallCfg [.scalar x] = canaryLoopHdr none x := rfl
+
+set_option maxHeartbeats 4000 in
+/-- Stage A of one iteration from the entry header (`dec` is cut, not inlined). -/
+theorem canaryLoop_iter_tree_none (i : Nat) :
+    symProgExecTreeUntil canaryLoopCallCfg [canaryDecCut] canaryCountDownStop 3
+        (canaryLoopHdr none (canaryIn i)) =
+      canaryLoopIterTree none (canaryIn i) := rfl
+
+set_option maxHeartbeats 4000 in
+/-- Stage A of one iteration from a header reached by a return. -/
+theorem canaryLoop_iter_tree_some (i : Nat) :
+    symProgExecTreeUntil canaryLoopCallCfg [canaryDecCut] canaryCountDownStop 3
+        (canaryLoopHdr (some canaryLoopCallBody) (canaryIn i)) =
+      canaryLoopIterTree (some canaryLoopCallBody) (canaryIn i) := rfl
+
+theorem canaryDec_contract {base : Memory} (hMem : SymMemCompat canaryLoopCallCfg base)
+    (x : SymScalar) :
+    SymCalleeContract canaryLoopCallCfg base canaryDecBody [.scalar x] (canaryDecPre x)
+      (.scalar (canaryCountDownDec x)) 2 :=
+  symCalleeContract_of_run hMem (rfl : symProgRunSteps canaryLoopCallCfg 2
+    (symCalleeEntry canaryDecBody [.scalar x] []) =
+    .ret (.scalar (canaryCountDownDec x))
+      { frame := { blockIdx := 0, stmtIdx := 1
+                   locals := [.init (.scalar (canaryCountDownDec x)), .init (.scalar x)] }
+        stack := []
+        active := some canaryDecBody }
+      (canaryDecPre x))
+
+/-- Loop invariant: a header state (either `active` form) with `x = k < 256`. -/
+def canaryLoopInv (st : MachineState) : Prop :=
+  ∃ (k : Nat) (act : Option CapturedMir), k < 256 ∧
+    (act = none ∨ act = some canaryLoopCallBody) ∧
+    st = (canaryLoopHdr act (canaryIn 0)).toMachineStateOver
+      (symEntryMemory canaryLoopCallCfg) (fun _ => k)
+
+set_option maxHeartbeats 5000 in
+/-- **End-to-end caller loop with a modular cut in its body**: for every `u8`
+input `n`, the unmodified trusted machine runs `loop_call` (which calls `dec`
+on every iteration) to a normal return of `0_u8` within `(n + 1) * 5` steps.
+Each iteration's Stage-A tree cuts `dec` (discharged from its separately
+proved contract) and ends at the loop header; `symProgExecTreeUntil_loop`
+closes the loop with rank `x`. -/
+theorem canary_loopCall_execWithinSteps (n : Nat) (hLt : n < 256) :
+    ExecWithinStepsV2026 canaryLoopCallBody [.scalar ⟨n, 1⟩] [canaryDecBody]
+      (mirNormalPost (fun v _ => v = .scalar ⟨0, 1⟩)) ((n + 1) * 5) := by
+  have hMem := symMemCompat_entry canaryLoopCallCfg
+  have hLoop := symProgExecTreeUntil_loop (cfg := canaryLoopCallCfg) hMem
+    (cuts := [canaryDecCut]) (stop := canaryCountDownStop) (fuel := 3) (B := 5)
+    (post := mirNormalPost (fun v _ => v = .scalar ⟨0, 1⟩))
+    canaryLoopInv canaryCountDownRank (fun s hInv => ?_)
+  · have hEntry : canaryLoopInv
+        ((symProgEntry canaryLoopCallCfg [.scalar (canaryIn 0)]).toMachineStateOver
+          (symEntryMemory canaryLoopCallCfg) (fun _ => n)) :=
+      ⟨n, none, hLt, Or.inl rfl, by rw [canaryLoop_entry_eq]⟩
+    have hRes := hLoop _ hEntry
+    rw [canaryLoop_entry_eq] at hRes
+    exact symProgEntry_execWithinSteps_of_reachesDone (cfg := canaryLoopCallCfg)
+      (args := [.scalar (canaryIn 0)]) (env := fun _ => n)
+      (by rw [canaryLoop_entry_eq]; exact hRes)
+  · obtain ⟨k, act, hkLt, hAct, hs⟩ := hInv
+    have hTree : symProgExecTreeUntil canaryLoopCallCfg [canaryDecCut] canaryCountDownStop 3
+        (canaryLoopHdr act (canaryIn 0)) = canaryLoopIterTree act (canaryIn 0) := by
+      cases hAct with
+      | inl h => subst h; exact canaryLoop_iter_tree_none 0
+      | inr h => subst h; exact canaryLoop_iter_tree_some 0
+    refine ⟨canaryLoopHdr act (canaryIn 0), fun _ => k, hs, ?_, ?_⟩
+    · rw [hTree]
+      exact Nat.le_refl 5
+    · rw [hTree]
+      refine .branch trivial (symAltsHold_cons ?_ (symAltsHold_cons ?_ symAltsHold_nil))
+      · intro _
+        exact .ret trivial rfl
+      · intro hNe
+        cases k with
+        | zero => exact False.elim (hNe 0 (List.Mem.head _) rfl)
+        | succ m =>
+          have hmLt : m < 256 := Nat.lt_trans (Nat.lt_succ_self m) hkLt
+          have hPre : condsHold (fun _ => m + 1) (canaryDecPre (canaryIn 0)) := by
+            refine ⟨⟨⟨(by decide : (1 : Nat) ≠ 0), rfl⟩, ?_, ?_⟩, trivial⟩
+            · exact Nat.succ_le_succ (Nat.zero_le m)
+            · show Nat.sub (m + 1) 1 < scalarModulus 1
+              exact hmLt
+          refine SymTreeHolds.callCut_of_contract (canaryDec_contract hMem (canaryIn 0)) rfl rfl
+            trivial hPre (.cont trivial ⟨⟨m, some canaryLoopCallBody, hmLt, Or.inr rfl, ?_⟩, ?_⟩)
+          · unfold SymProg.toMachineStateOver SymProg.toMemoryOver SymFrame.eval symSlotsEval
+              canaryLoopHdr
+            dsimp only [List.map, SymSlot.eval, SymVal.eval]
+            rw [canaryCountDownDec_eval_succ (fun _ => m + 1) rfl hmLt]
+            rfl
+          · subst hs
+            show canaryCountDownRank
+                ((canaryLoopHdr (some canaryLoopCallBody)
+                  (canaryCountDownDec (canaryIn 0))).toMachineStateOver
+                  (symEntryMemory canaryLoopCallCfg) (fun _ => m + 1)) <
+              canaryCountDownRank
+                ((canaryLoopHdr act (canaryIn 0)).toMachineStateOver
+                  (symEntryMemory canaryLoopCallCfg) (fun _ => m + 1))
+            unfold canaryCountDownRank SymProg.toMachineStateOver SymFrame.eval symSlotsEval
+              canaryLoopHdr
+            dsimp only [List.map, SymSlot.eval, SymVal.eval, get?]
+            rw [canaryCountDownDec_eval_succ (fun _ => m + 1) rfl hmLt]
+            exact Nat.lt_succ_self m
 
 end Anneal.MirSymExec.SymTreeV2026
