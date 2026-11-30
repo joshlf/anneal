@@ -3943,6 +3943,23 @@ def whnfProjScrut (targetDefs : Std.HashMap Name DefinitionVal := {})
 -/
 def letProjBudget : Nat := 4000000
 
+/-- If `f` is a lambda spine `(fun x_0 ... x_k => b)` applied to `k` arguments
+(peeling `mdata`), return `b` so that the next argument `a` in `.app f a`
+corresponds to `.bvar 0` inside `b`. -/
+def peelLamAtApp (f : Expr) : Option Expr :=
+  let rec spine (e : Expr) (k : Nat) : Expr × Nat :=
+    match e with
+    | .mdata _ b => spine b k
+    | .app g _ => spine g (k + 1)
+    | _ => (e, k)
+  let rec dropLams : Expr → Nat → Option Expr
+    | .mdata _ b, k => dropLams b k
+    | .lam _ _ b _, 0 => some b
+    | .lam _ _ b _, k + 1 => dropLams b k
+    | _, _ => none
+  let (h, k) := spine f 0
+  dropLams h k
+
 /-- Projections of the `let`-bound or lambda-bound variable (`bvar` at the
 binder depth) inside `body` whose structure differs from the bound constructor's
 inductive. Memoized on (subterm, depth), pruned by the cached loose-bvar range,
@@ -3971,7 +3988,7 @@ def letBoundCtorProjIssues (targetDefs : Std.HashMap Name DefinitionVal)
         stack := (scrut, depth) :: stack
       | .mdata _ b => stack := (b, depth) :: stack
       | .app f a =>
-        if let .lam _ _ b _ := f.consumeMData then
+        if let some b := peelLamAtApp f then
           if let .bvar k := whnfProjScrut targetDefs {} 16 a then
             if k == depth then stack := (b, 0) :: stack
         stack := (f, depth) :: (a, depth) :: stack
@@ -4231,8 +4248,8 @@ public def checkNestedInductiveAndProjIntegrity (env : Environment)
           | none => (acc, budget?)
         | _, _ => (acc, budget?)
       | .app f a =>
-        match f.consumeMData, budget? with
-        | .lam _ _ b _, some budget =>
+        match peelLamAtApp f, budget? with
+        | some b, some budget =>
           match getAppFnConsumeMData (whnfProjScrut targetDefVals {} 32 a) with
           | .const c _ =>
             match ctorOf? c with
@@ -4663,15 +4680,16 @@ public def checkPartialFixpointClaimCone (env : Environment) (roots : Array Name
     vs := vs.push (preReplayViolation "auditFuelExhausted" `claimCone .anonymous "claim-cone walk exhausted its fuel")
   return vs
 
-/-- Run all non-base pre-replay guards on the audited environment (`env` Bool
-invariant already ran before any in-process kernel/`MetaM` evaluation). -/
-def runPreReplayGuards (L : Loaded) (roots : Array Name) (fuel : Nat) : AuditM Unit := do
-  let env := L.env
+/-- Run structural pre-replay guards (`Bool` shadowing, nested-inductive and
+`Expr.proj` integrity, universe-level and `imax` checks) on all non-toolchain
+modules before any in-process kernel or `MetaM` evaluation touches `env`. -/
+def collectNonToolchainTargets (env : Environment) (modIdx : Std.HashMap Name Nat)
+    (nonToolchain : Array Name) : Array (Name × ConstantInfo) × Array (Name × Name) × Array Name := Id.run do
   let mut targets : Array (Name × ConstantInfo) := #[]
   let mut names : Array (Name × Name) := #[]
   let mut extraRoots : Array Name := #[]
-  for m in L.nonToolchain do
-    let some i := L.modIdx[m]? | continue
+  for m in nonToolchain do
+    let some i := modIdx[m]? | continue
     let data := env.header.moduleData[i]!
     for ci in data.constants do
       targets := targets.push (m, ci)
@@ -4679,10 +4697,13 @@ def runPreReplayGuards (L : Loaded) (roots : Array Name) (fuel : Nat) : AuditM U
     for n in data.extraConstNames do
       names := names.push (n, m)
       extraRoots := extraRoots.push n
-  let vs := checkBoolShadowNames names ++
-    checkNestedInductiveAndProjIntegrity env targets names ++
-    checkCtorReturnLevels env targets ++
-    checkPartialFixpointClaimCone env (roots ++ extraRoots) (fuel + extraRoots.size) L.req.allowProvisionalNative
+  return (targets, names, extraRoots)
+
+/-- Run the claim-cone `partial_fixpoint` and canonicalized native-evaluation
+pre-replay guard before kernel replay. -/
+def runPreReplayClaimConeGuard (L : Loaded) (roots : Array Name) (fuel : Nat) : AuditM Unit := do
+  let (_, _, extraRoots) := collectNonToolchainTargets L.env L.modIdx L.nonToolchain
+  let vs := checkPartialFixpointClaimCone L.env (roots ++ extraRoots) (fuel + extraRoots.size) L.req.allowProvisionalNative
   for v in vs do report v.tag v.decl v.module v.detail
 
 /-- Provenance, inventory, policy and replay checks over one loaded environment. -/
@@ -4756,14 +4777,19 @@ def auditCore (req : Request) (env : Environment) (libDir : System.FilePath)
   if nativeReach then
     report "nativeDecideReached" ``Lean.reduceBool ((origin? env ``Lean.reduceBool).getD .anonymous)
       "kernel-native evaluator (Lean.reduceBool / Lean.reduceNat) reachable from an audited declaration: evaluating it would run audited code inside the auditor, so no kernel or MetaM evaluation is performed"
-  -- Verify `Bool` / `Bool.true` / `Bool.false` before ANY in-process kernel or
-  -- `MetaM` evaluation touches `env`.
+  -- Verify `Bool` / `Bool.true` / `Bool.false`, name shadowing, nested
+  -- inductives / `Expr.proj` integrity, and universe `imax` / return levels
+  -- before ANY in-process kernel or `MetaM` evaluation touches `env`.
   let boolEnvVs := checkBoolTrueInvariant "env" env (toolchainProv.contains ·)
-  for v in boolEnvVs do
+  let (preTargets, preNames, _) := collectNonToolchainTargets env modIdx nonToolchain
+  let preStructVs := checkBoolShadowNames preNames ++
+    checkNestedInductiveAndProjIntegrity env preTargets preNames ++
+    checkCtorReturnLevels env preTargets
+  for v in boolEnvVs ++ preStructVs do
     report v.tag v.decl v.module v.detail
   let L : Loaded := {
     env, req, libDir, artMap, modIdx, toolchainProv, nonToolchain,
-    dynamicOk := !nativeReach && boolEnvVs.isEmpty }
+    dynamicOk := !nativeReach && boolEnvVs.isEmpty && preStructVs.isEmpty }
   -- Admitted import DAG.
   if let some expected := req.graph then
     let tracked := env.header.modules.filterMap fun (m : EffectiveImport) =>
@@ -5000,10 +5026,10 @@ def auditCore (req : Request) (env : Environment) (libDir : System.FilePath)
   let baseRoots := env.header.modules.filterMap fun (m : EffectiveImport) =>
     if toolchainProv.contains m.module then some m.module else none
   let mut replayed := false
-  -- Checker soundness storm pre-replay guards (`stage=pre_replay`): run
-  -- unconditionally, and on the replay base as soon as it is loaded; any
-  -- violation skips the replay.
-  runPreReplayGuards L (allNames.toArray ++ nativeRoots ++ (extraEdges.foldl (fun acc (_, es) => acc ++ es.toArray) #[])) (fuel + nativeRoots.size)
+  -- Checker soundness storm claim-cone pre-replay guard (`stage=pre_replay`):
+  -- runs unconditionally, and the `base` `Bool` guard runs as soon as the
+  -- replay base is loaded; any violation skips the replay.
+  runPreReplayClaimConeGuard L (allNames.toArray ++ nativeRoots ++ (extraEdges.foldl (fun acc (_, es) => acc ++ es.toArray) #[])) (fuel + nativeRoots.size)
   if (← get).violations.isEmpty then
     let base ← loadEnvironment req baseRoots
     for v in checkBoolTrueInvariant "base" base (toolchainProv.contains ·) do

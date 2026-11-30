@@ -624,6 +624,23 @@ def whnfProjScrut (targetDefs : Std.HashMap Name DefinitionVal := {})
 -/
 def letProjBudget : Nat := 4000000
 
+/-- If `f` is a lambda spine `(fun x_0 ... x_k => b)` applied to `k` arguments
+(peeling `mdata`), return `b` so that the next argument `a` in `.app f a`
+corresponds to `.bvar 0` inside `b`. -/
+def peelLamAtApp (f : Expr) : Option Expr :=
+  let rec spine (e : Expr) (k : Nat) : Expr × Nat :=
+    match e with
+    | .mdata _ b => spine b k
+    | .app g _ => spine g (k + 1)
+    | _ => (e, k)
+  let rec dropLams : Expr → Nat → Option Expr
+    | .mdata _ b, k => dropLams b k
+    | .lam _ _ b _, 0 => some b
+    | .lam _ _ b _, k + 1 => dropLams b k
+    | _, _ => none
+  let (h, k) := spine f 0
+  dropLams h k
+
 /-- Projections of the `let`-bound or lambda-bound variable (`bvar` at the
 binder depth) inside `body` whose structure differs from the bound constructor's
 inductive. Memoized on (subterm, depth), pruned by the cached loose-bvar range,
@@ -652,7 +669,7 @@ def letBoundCtorProjIssues (targetDefs : Std.HashMap Name DefinitionVal)
         stack := (scrut, depth) :: stack
       | .mdata _ b => stack := (b, depth) :: stack
       | .app f a =>
-        if let .lam _ _ b _ := f.consumeMData then
+        if let some b := peelLamAtApp f then
           if let .bvar k := whnfProjScrut targetDefs {} 16 a then
             if k == depth then stack := (b, 0) :: stack
         stack := (f, depth) :: (a, depth) :: stack
@@ -888,8 +905,8 @@ def checkNestedInductiveAndProjIntegrity (env : Environment)
           | none => (acc, budget?)
         | _, _ => (acc, budget?)
       | .app f a =>
-        match f.consumeMData, budget? with
-        | .lam _ _ b _, some budget =>
+        match peelLamAtApp f, budget? with
+        | some b, some budget =>
           match getAppFnConsumeMData (whnfProjScrut targetDefVals {} 32 a) with
           | .const c _ =>
             match ctorOf? c with
@@ -1227,39 +1244,71 @@ def checkCtorReturnLevels (env : Environment) (targets : Array (Name × Constant
       vs := vs.push (renderIssue "v4NonCanonicalCtorReturnLevel" cv.name m d)
   return vs
 
-def preludePartNames : List String :=
-  ["Prelude.olean", "Prelude.olean.server", "Prelude.olean.private",
-   "Prelude.ir", "Prelude.ir.sig"]
+def stdlibPartExts : List String :=
+  ["olean", "olean.server", "olean.private", "ir.sig", "ir"]
 
-/-- Provenance predicate for the `Bool` invariant: a standard-library module
-counts as toolchain unless it is audited. `Init.Prelude` additionally must be
-the pinned sysroot file: either resolved from `sysroot` itself, or supplied as
-an admitted foundation artifact whose parts are strictly `Prelude.*` files
-byte-identical to the corresponding sysroot parts (including `Prelude.olean`).
--/
-def mkToolchainModPred (sysroot : System.FilePath) (arts : NameMap ImportArtifacts)
-    (auditedMods : Array Name) : IO (Name → Bool) := do
-  let libDir := (← IO.FS.realPath sysroot) / "lib" / "lean"
+/-- Verify that a single standard-library module `m` resolves to the pinned
+sysroot: if supplied in `arts`, its parts must be the exact companion set of
+`m` in `libDir` and byte-identical to the sysroot files (with `.olean`
+present); otherwise `Lean.findOLean m` must resolve to `libDir`. -/
+def verifyStdlibModule (libDir : System.FilePath) (arts : NameMap ImportArtifacts)
+    (m : Name) : IO Bool := do
   let sameBytes (a b : System.FilePath) : IO Bool := do
     try pure ((← IO.FS.readBinFile a) == (← IO.FS.readBinFile b)) catch _ => pure false
-  let preludeOk ← match arts.find? `Init.Prelude with
-    | some a =>
-      let parts := a.toArrays.foldl (· ++ ·) #[]
-      if parts.isEmpty || !parts.any (fun p => p.fileName == some "Prelude.olean") then
-        pure false
-      else parts.allM fun p => do
-        match p.fileName with
-        | some f =>
-          if preludePartNames.contains f then sameBytes p (libDir / "Init" / f)
-          else pure false
-        | none => pure false
-    | none =>
-      try
-        let rp ← IO.FS.realPath (← Lean.findOLean `Init.Prelude)
-        pure (rp == (← IO.FS.realPath (libDir / "Init" / "Prelude.olean")))
-      catch _ => pure false
+  let sysOlean := Lean.modToFilePath libDir m "olean"
+  let sysOleanStr := sysOlean.toString
+  if !sysOleanStr.endsWith ".olean" then return false
+  let base := (sysOleanStr.dropEnd 6).toString
+  let some oleanName := sysOlean.fileName | return false
+  if !oleanName.endsWith ".olean" then return false
+  let stem := (oleanName.dropEnd 6).toString
+  match arts.find? m with
+  | some a =>
+    let parts := a.toArrays.foldl (· ++ ·) #[]
+    if parts.isEmpty || !parts.any (fun p => p.fileName == some oleanName) then
+      return false
+    let mut suppliedExts : List String := []
+    for p in parts do
+      match p.fileName with
+      | some f =>
+        let matched := stdlibPartExts.find? fun ext => f == stem ++ "." ++ ext
+        match matched with
+        | some ext =>
+          if suppliedExts.contains ext then return false
+          unless ← sameBytes p ⟨base ++ "." ++ ext⟩ do return false
+          suppliedExts := ext :: suppliedExts
+        | none => return false
+      | none => return false
+    for ext in stdlibPartExts do
+      let sysP : System.FilePath := ⟨base ++ "." ++ ext⟩
+      if (← sysP.pathExists) && !suppliedExts.contains ext then
+        return false
+    return true
+  | none =>
+    try
+      let rp ← IO.FS.realPath (← Lean.findOLean m)
+      pure (rp == (← IO.FS.realPath sysOlean))
+    catch _ => pure false
+
+/-- Provenance predicate for the `Bool` and standard-library invariants: every
+standard-library module in `loadedMods`, `arts`, or `Init.Prelude` must be
+verified against the pinned sysroot (byte-identical companion parts when staged
+in `arts`, or resolved directly from `sysroot`). -/
+def mkToolchainModPred (sysroot : System.FilePath) (arts : NameMap ImportArtifacts)
+    (auditedMods : Array Name) (loadedMods : Array Name := #[`Init.Prelude]) :
+    IO (Name → Bool) := do
+  let libDir := (← IO.FS.realPath sysroot) / "lib" / "lean"
+  let mut toCheck : NameSet := ({} : NameSet).insert `Init.Prelude
+  for m in loadedMods do
+    if isStdlibMod m then toCheck := toCheck.insert m
+  for (m, _) in arts.toList do
+    if isStdlibMod m then toCheck := toCheck.insert m
+  let mut badStdlib : NameSet := {}
+  for m in toCheck do
+    unless ← verifyStdlibModule libDir arts m do
+      badStdlib := badStdlib.insert m
   return fun m =>
-    isStdlibMod m && !auditedMods.contains m && (m != `Init.Prelude || preludeOk)
+    isStdlibMod m && !auditedMods.contains m && !badStdlib.contains m
 
 /-- All pre-replay guards; fails closed with `stage=pre_replay` before `replay`
 is reached. `targets` are the declarations about to be audited/replayed
@@ -1267,7 +1316,13 @@ is reached. `targets` are the declarations about to be audited/replayed
 (`(name, module)`). -/
 def preReplayGuards (base env : Environment) (targets : Array (Name × ConstantInfo))
     (names : Array (Name × Name)) (isToolchainMod : Name → Bool := isStdlibMod) : IO Unit := do
-  let issues := checkBoolTrueInvariant "base" base isToolchainMod ++
+  let mut stdlibIssues : Array String := #[]
+  for (label, e) in [("base", base), ("env", env)] do
+    for m in e.header.modules do
+      if isStdlibMod m.module && m.module != `Init.Prelude && !isToolchainMod m.module then
+        stdlibIssues := stdlibIssues.push (renderIssue "v1StdlibProvenanceSpoofed" m.module m.module
+          s!"{label}: standard-library module does not match pinned sysroot")
+  let issues := stdlibIssues ++ checkBoolTrueInvariant "base" base isToolchainMod ++
     checkBoolTrueInvariant "env" env isToolchainMod ++ checkBoolShadowNames names ++
     checkNestedInductiveAndProjIntegrity env targets names ++ checkCtorReturnLevels env targets
   unless issues.isEmpty do
@@ -1487,11 +1542,28 @@ def isVacuityOpaqueAux (c : Name) : Bool :=
 /-- Heads the reducer simplifies by rule after their arguments, instead of
 unfolding. -/
 def vacuityRuleHeads : List Name :=
-  [``ite, ``dite, ``cond, ``cast, ``Eq.mpr, ``Eq.mp, ``Eq.ndrec, ``Not]
+  [``ite, ``dite, ``cond, ``Decidable.decide, ``cast, ``Eq.mpr, ``Eq.mp, ``Eq.ndrec, ``Not]
 
 def natLitToCtorExpr : Expr → Option Expr
   | .lit (.natVal 0) => some (mkConst ``Nat.zero)
   | .lit (.natVal (n + 1)) => some (mkApp (mkConst ``Nat.succ) (mkRawNatLit n))
+  | _ => none
+
+/-- Decode a ground `Nat` literal or unary `Nat.zero` / `Nat.succ` chain
+(bounded by `fuel`). -/
+def natLitVal? : Expr → Nat → Option Nat
+  | _, 0 => none
+  | e, fuel + 1 => match e.consumeMData with
+    | .lit (.natVal n) => some n
+    | .const ``Nat.zero _ => some 0
+    | .app f a =>
+      if f.consumeMData.isConstOf ``Nat.succ then (natLitVal? a fuel).map (· + 1) else none
+    | _ => none
+
+def boolLitVal? (e : Expr) : Option Bool :=
+  match e.consumeMData with
+  | .const ``Bool.true _ => some true
+  | .const ``Bool.false _ => some false
   | _ => none
 
 /-- Number of leading `∀` binders of `e` (looking through `mdata`), at most
@@ -1533,11 +1605,24 @@ def vacuityRule (env : Environment) (e : Expr) : Expr := Id.run do
   let rest (n : Nat) := args.extract n args.size
   if c == ``id && args.size ≥ 2 then return mkAppN args[1]! (rest 2)
   if c == ``Function.const && args.size ≥ 4 then return mkAppN args[2]! (rest 4)
+  if c == ``Function.comp && args.size ≥ 6 then
+    return mkAppN (mkApp args[3]! (mkApp args[4]! args[5]!)) (rest 6)
   if c == ``flip && args.size ≥ 6 then return mkAppN (mkApp2 args[3]! args[5]! args[4]!) (rest 6)
+  if c == ``Decidable.decide && args.size ≥ 2 then
+    if args[0]!.isConstOf ``True || args[1]!.consumeMData.isAppOfArity ``Decidable.isTrue 2 then
+      return mkAppN (mkConst ``Bool.true) (rest 2)
+    if args[0]!.isConstOf ``False || args[1]!.consumeMData.isAppOfArity ``Decidable.isFalse 2 then
+      return mkAppN (mkConst ``Bool.false) (rest 2)
+  if c == ``Nat.beq && args.size ≥ 2 then
+    if let (some a, some b) := (natLitVal? args[0]! 64, natLitVal? args[1]! 64) then
+      return mkAppN (mkConst (if a == b then ``Bool.true else ``Bool.false)) (rest 2)
+  if c == ``Nat.ble && args.size ≥ 2 then
+    if let (some a, some b) := (natLitVal? args[0]! 64, natLitVal? args[1]! 64) then
+      return mkAppN (mkConst (if a ≤ b then ``Bool.true else ``Bool.false)) (rest 2)
   if c == ``ite && args.size ≥ 5 then
-    if args[1]!.isConstOf ``True || args[2]!.consumeMData.getAppFn.isConstOf ``Decidable.isTrue then
+    if args[1]!.isConstOf ``True || args[2]!.consumeMData.isAppOfArity ``Decidable.isTrue 2 then
       return mkAppN args[3]! (rest 5)
-    if args[1]!.isConstOf ``False || args[2]!.consumeMData.getAppFn.isConstOf ``Decidable.isFalse then
+    if args[1]!.isConstOf ``False || args[2]!.consumeMData.isAppOfArity ``Decidable.isFalse 2 then
       return mkAppN args[4]! (rest 5)
     if args[3]! == args[4]! then return mkAppN args[3]! (rest 5)
   if c == ``cond && args.size ≥ 4 then
@@ -1545,22 +1630,42 @@ def vacuityRule (env : Environment) (e : Expr) : Expr := Id.run do
     if args[1]!.isConstOf ``Bool.false then return mkAppN args[3]! (rest 4)
     if args[2]! == args[3]! then return mkAppN args[2]! (rest 4)
   if c == ``dite && args.size ≥ 5 then
-    let isT := args[1]!.isConstOf ``True || args[2]!.consumeMData.getAppFn.isConstOf ``Decidable.isTrue
-    let isF := args[1]!.isConstOf ``False || args[2]!.consumeMData.getAppFn.isConstOf ``Decidable.isFalse
+    let inst := args[2]!.consumeMData
+    let isT := args[1]!.isConstOf ``True || inst.isAppOfArity ``Decidable.isTrue 2
+    let isF := args[1]!.isConstOf ``False || inst.isAppOfArity ``Decidable.isFalse 2
     if isT then
       if let .lam _ _ t _ := args[3]!.consumeMData then
         if !t.hasLooseBVar 0 then return mkAppN (t.lowerLooseBVars 1 1) (rest 5)
+      if inst.isAppOfArity ``Decidable.isTrue 2 then
+        return mkAppN (mkApp args[3]! inst.appArg!) (rest 5)
       if args[1]!.isConstOf ``True then return mkAppN (mkApp args[3]! (mkConst ``True.intro)) (rest 5)
     if isF then
       if let .lam _ _ el _ := args[4]!.consumeMData then
         if !el.hasLooseBVar 0 then return mkAppN (el.lowerLooseBVars 1 1) (rest 5)
+      if inst.isAppOfArity ``Decidable.isFalse 2 then
+        return mkAppN (mkApp args[4]! inst.appArg!) (rest 5)
+      if args[1]!.isConstOf ``False then
+        return mkAppN (mkApp args[4]! (.lam `h (mkConst ``False) (.bvar 0) .default)) (rest 5)
     if let (.lam _ _ t _, .lam _ _ el _) := (args[3]!.consumeMData, args[4]!.consumeMData) then
       if !t.hasLooseBVar 0 && !el.hasLooseBVar 0 && t.lowerLooseBVars 1 1 == el.lowerLooseBVars 1 1 then
         return mkAppN (t.lowerLooseBVars 1 1) (rest 5)
   if (c == ``cast || c == ``Eq.mpr || c == ``Eq.mp) && args.size ≥ 4 then return mkAppN args[3]! (rest 4)
   if c == ``Eq.ndrec && args.size ≥ 6 then return mkAppN args[3]! (rest 6)
   if c == ``Eq.rec && args.size ≥ 6 then return mkAppN args[3]! (rest 6)
-  if c == ``Eq && args.size == 3 && args[1]! == args[2]! then return tru
+  if c == ``Eq && args.size == 3 then
+    if args[1]! == args[2]! then return tru
+    if let (some a, some b) := (natLitVal? args[1]! 64, natLitVal? args[2]! 64) then
+      if a != b then return fls
+    if let (some a, some b) := (boolLitVal? args[1]!, boolLitVal? args[2]!) then
+      if a != b then return fls
+    match args[1]!.consumeMData.getAppFn, args[2]!.consumeMData.getAppFn with
+    | .const c1 _, .const c2 _ =>
+      if c1 != c2 then
+        match env.find? c1, env.find? c2 with
+        | some (.ctorInfo v1), some (.ctorInfo v2) =>
+          if v1.induct == v2.induct then return fls
+        | _, _ => pure ()
+    | _, _ => pure ()
   if c == ``Iff && args.size == 2 then
     let (a, b) := (args[0]!, args[1]!)
     if a == b then return tru
@@ -1653,6 +1758,18 @@ def vacuityHead (env : Environment) (modName : Name) : Nat → Expr → StateM V
         if let .mdata _ f' := f then return ← vacuityHead env modName fuel (mkAppN f' e.getAppArgs)
       let .const c ls := f | return e
       let args := e.getAppArgs
+      -- Standard transparent combinators cost only reducer steps (never library
+      -- unfold budget), so chaining them cannot starve `libUnfold`.
+      if c == ``id && args.size ≥ 2 then
+        return ← vacuityHead env modName fuel (mkAppN args[1]! (args.extract 2 args.size)).headBeta
+      if c == ``Function.const && args.size ≥ 4 then
+        return ← vacuityHead env modName fuel (mkAppN args[2]! (args.extract 4 args.size)).headBeta
+      if c == ``Function.comp && args.size ≥ 6 then
+        return ← vacuityHead env modName fuel
+          (mkAppN (mkApp args[3]! (mkApp args[4]! args[5]!)) (args.extract 6 args.size)).headBeta
+      if c == ``flip && args.size ≥ 6 then
+        return ← vacuityHead env modName fuel
+          (mkAppN (mkApp2 args[3]! args[5]! args[4]!) (args.extract 6 args.size)).headBeta
       match env.find? c with
       | some (.recInfo rv) =>
         let majorIdx := rv.numParams + rv.numMotives + rv.numMinors + rv.numIndices
@@ -1959,7 +2076,9 @@ def audit (j : Json) (env : Environment) : IO Json := do
     if foundation.contains m.module || isStdlibMod m.module then some m.module else none
   let base ← importEnv j baseRoots
   let arts ← artifacts j
-  let isTool ← mkToolchainModPred (← field (α := String) j "sysroot") arts (trusted ++ foundation.filter (!isStdlibMod ·))
+  let loadedMods := env.header.modules.map (·.module) ++ base.header.modules.map (·.module)
+  let isTool ← mkToolchainModPred (← field (α := String) j "sysroot") arts
+    (trusted ++ foundation.filter (!isStdlibMod ·)) loadedMods
   let (auditTargets, auditNames) := moduleTargets env fun m =>
     trusted.contains m || (foundation.contains m && !isStdlibMod m)
   preReplayGuards base env auditTargets auditNames isTool
@@ -2057,7 +2176,9 @@ def downstreamAudit (j : Json) (env : Environment) : IO Json := do
     if foundation.contains m.module || isStdlibMod m.module then some m.module else none
   let base ← importEnv j baseRoots
   let arts ← artifacts j
-  let isTool ← mkToolchainModPred (← field (α := String) j "sysroot") arts (trusted ++ allDownstream ++ foundation.filter (!isStdlibMod ·))
+  let loadedMods := env.header.modules.map (·.module) ++ base.header.modules.map (·.module)
+  let isTool ← mkToolchainModPred (← field (α := String) j "sysroot") arts
+    (trusted ++ allDownstream ++ foundation.filter (!isStdlibMod ·)) loadedMods
   let (dsTargets, dsNames) := moduleTargets env fun m =>
     trusted.contains m || allDownstream.contains m || (foundation.contains m && !isStdlibMod m)
   preReplayGuards base env dsTargets dsNames isTool
@@ -2346,7 +2467,8 @@ def verifyAudit (j : Json) : IO Json := do
     cleanNonWorkspace := cleanNonWorkspace ++ visitedNonWorkspace
   let baseEnv ← importModules (baseMods.map fun n => { module := n }) {}
     (trustLevel := 0) (plugins := #[]) (loadExts := false) (level := .private)
-  let isTool ← mkToolchainModPred (← field (α := String) j "sysroot") {} workspaceMods
+  let loadedMods := env.header.modules.map (·.module) ++ baseEnv.header.modules.map (·.module)
+  let isTool ← mkToolchainModPred (← field (α := String) j "sysroot") {} workspaceMods loadedMods
   let (vTargets, vNames) := moduleTargets env isWorkspaceMod
   preReplayGuards baseEnv env vTargets vNames isTool
   let _ ← baseEnv.toKernelEnv.replay replayLocals
