@@ -362,6 +362,18 @@ def tb_case(label, arts, mods, needle=None, roles=("audit", "theory", "test"), o
     return line
 
 
+def oea_lone_module_part():
+    """A `module`-system file shipped as a lone part-0 `.olean` with no
+    companion parts on disk: preload sees no omitted companion, and import
+    fails closed before any audit (never an accepted partial view)."""
+    lone = TMP / "lone_part" / "Proof"
+    lone.mkdir(parents=True, exist_ok=True)
+    src = FX / "v4_mod_honest" / "Proof" / "ModHonest.olean"
+    shutil.copyfile(src, lone / "ModHonest.olean")
+    return oea_case("v4_mod_lone_part0", [["Proof.ModHonest", [[str(lone / "ModHonest.olean")], []]]],
+                    ["Proof.ModHonest"], "importModules failed: missing data file for module Proof.ModHonest")
+
+
 def oea_source_case(label, text, needle=None, ok=False):
     """`olean-audit` of the honest base with one `sources` entry holding
     `text` (the source-level `_unsafe_rec` scan)."""
@@ -663,6 +675,7 @@ def build_jobs():
                          extra={"axiomz": []}))
     add(lambda: oea_case("req_toolchain_module", single("honest_base")[0], ["Proof.HonestBase", "Init.Fake"],
                          "[moduleProvenanceSpoofed] toolchain-named module Init.Fake listed in audited modules"))
+    add(lambda: oea_lone_module_part())
     add(lambda: oea_case("v4_mod_missing_parts", [["Proof.ModHonest", [[fx_art("v4_mod_honest")[1][0][0]], []]]],
                          ["Proof.ModHonest"], "exists but was omitted from the artifacts"))
     # `olean-audit` source scan (`_unsafe_rec` identifiers and the
@@ -2119,6 +2132,8 @@ OEA req_unknown_key: rc=1 policy req:-
 OEA req_toolchain_module: rc=1 policy req:moduleProvenanceSpoofed
   why=[moduleProvenanceSpoofed] toolchain-named module Init.Fake listed in
       audited modules
+OEA v4_mod_lone_part0: rc=1 policy req:environmentLoadFailed
+  why=importModules failed: missing data file for module Proof.ModHonest
 OEA v4_mod_missing_parts: rc=1 policy missingPrivateArtifact=1
   why=exists but was omitted from the artifacts
 OEA v3_decl_unsafe_rec_substr: rc=1 policy sourceForbiddenIdentifier=1
@@ -2616,7 +2631,7 @@ PF pos_trusted_export: OK
 PF pos_proof_ns: OK
 PF pos_specs_ns: OK
 PF pos_deriving: OK
-PY_cases: n=391 unexpected=0
+PY_cases: n=392 unexpected=0
 PY_parse_parity: n=52 oea=True tb=True
 PY_strict_json: ['OK', 'ValueError', 'ValueError', 'ValueError', 'ValueError',
     'ValueError', 'OK']
