@@ -1459,7 +1459,7 @@ theorem symTree_to_callSummary_and_branching_lift_canaries (n : Nat)
         (fun _ memD hR => ⟨hR.2.1, by rw [hR.2.2.1]; rfl⟩)
         (fun retVal _ _ locals2 mem2 hR hMem2Eq hFr2 hRetMem _ hGet0 _ => by
           obtain ⟨hRetAll, _, hBorD, _⟩ := hR
-          obtain ⟨env', hArgsEq, hRetEq⟩ := hRetAll env rfl hCond
+          obtain ⟨env', hArgsEq, _, hRetEq⟩ := hRetAll
           injection hArgsEq with hV _
           injection hV with hSc
           injection hSc with hEnvEq _
@@ -2057,6 +2057,315 @@ theorem loopInv_negative_diverging_and_forged_summary_refuted :
                   rw [hS2] at hStep2
                   exact hStep2
     exact hRefuteS0 f hf
+
+/-! ### `[adv Ep2-B2]` `&mut`-Argument Callee: Pinned-Checkpoint Refutation &
+`CallSummaryMutV2026` Framed Composition -/
+
+private def testPtrLayout : TypeLayout :=
+  { size := { bytes := 8 }
+    align := { bytes := 8 }
+    backendRepr :=
+      .scalar (.initialized (.pointer 0) { start := 1, end_ := 18446744073709551615 })
+    fields := .primitive
+    variants := .single 0
+    isUninhabited := false }
+
+private def mutLayouts : LayoutTable :=
+  { pointerBits := 64
+    isLittleEndian := true
+    entries := [testU8Layout, testUnitLayout, testU32Layout, testPtrLayout] }
+
+private def testRefMutU8Ty : Ty := { kind := .ref .mut (.uint .u8), layoutIdx := 3 }
+
+/-- `fn set5(x: &mut u8) { *x = 5 }`: writes THROUGH its `&mut` argument into
+the caller's stack local (committed into `Memory.callStack[idx]`). -/
+private def set5CalleeBody : CapturedMir :=
+  { defPath := "test::set5"
+    phase := .runtimePostCleanup
+    role := .subject
+    argCount := 1
+    localDecls := [testDecl "_0" testUnitTy, testDecl "x" testRefMutU8Ty]
+    basicBlocks :=
+      [ { statements :=
+            [ testStmt (.assign { local_ := 1, projection := [.deref] }
+                (.use (testConstU8 5)))
+            , testStmt (.assign (testPlace 0)
+                (.use (.constant { ty := testUnitTy, val := .zeroSized }))) ]
+          terminator := testTerm .return_
+          isCleanup := false } ]
+    fnAbi := testFnAbi
+    layouts := mutLayouts
+    allocations := [] }
+
+/-- `fn mut_caller() -> u8 { let mut a = 1; let keep = 77; set5(&mut a); a + keep }`. -/
+private def mutArgCallerBody : CapturedMir :=
+  { defPath := "test::mut_caller"
+    phase := .runtimePostCleanup
+    role := .subject
+    argCount := 0
+    localDecls :=
+      [ testDecl "_0", testDecl "a", testDecl "r" testRefMutU8Ty
+      , testDecl "u" testUnitTy, testDecl "keep" ]
+    basicBlocks :=
+      [ { statements :=
+            [ testStmt (.storageLive 1)
+            , testStmt (.assign (testPlace 1) (.use (testConstU8 1)))
+            , testStmt (.storageLive 4)
+            , testStmt (.assign (testPlace 4) (.use (testConstU8 77)))
+            , testStmt (.storageLive 2)
+            , testStmt (.assign (testPlace 2) (.ref (.mut false) (testPlace 1)))
+            , testStmt (.storageLive 3) ]
+          terminator := testCallTerm "test::set5" [.move (testPlace 2)] 3 1
+          isCleanup := false }
+      , { statements :=
+            [ testStmt (.assign (testPlace 0)
+                (.binaryOp .addUnchecked (.copy (testPlace 1))
+                  (.copy (testPlace 4)))) ]
+          terminator := testTerm .return_
+          isCleanup := false } ]
+    fnAbi := testFnAbi
+    layouts := mutLayouts
+    allocations := [] }
+
+/-- Exhaustive single-step successor (zero `_sparseCasesOn`). -/
+private def mutStep (s : MachineState) : MachineState :=
+  match v2026Step mutArgCallerBody s with
+  | .step s' => s'
+  | .done _ => s
+  | .fault _ => s
+
+private def mutS0 : MachineState :=
+  initMachineStateWithCallees mutArgCallerBody [] [set5CalleeBody]
+
+/-- Caller state at the `.call` terminator (after 7 statements). -/
+private def mutSCall : MachineState :=
+  mutStep (mutStep (mutStep (mutStep (mutStep (mutStep (mutStep mutS0))))))
+
+private def mutEntry : MachineState := mutStep mutSCall
+private def mutS1 : MachineState := mutStep mutEntry
+/-- Callee state at its `.return_` terminator. -/
+private def mutS2 : MachineState := mutStep mutS1
+
+private def mutFallbackCaller : SavedCallerFrame :=
+  savedCallerV2026 mutArgCallerBody mutSCall.frame [] (testPlace 3) 1 []
+
+/-- Saved caller frame pushed by the call (call-time snapshot). -/
+private def mutCaller : SavedCallerFrame :=
+  match mutEntry.memory.callStack with
+  | c :: _ => c
+  | [] => mutFallbackCaller
+
+/-- Saved caller frame at the callee's `.return_` (after `*x = 5`). -/
+private def mutCallerRet : SavedCallerFrame :=
+  match mutS2.memory.callStack with
+  | c :: _ => c
+  | [] => mutFallbackCaller
+
+/-- Evaluated call argument (the `&mut a` pointer value). -/
+private def mutArgs : List Value :=
+  match get? mutEntry.frame.locals 1 with
+  | some (.init v) => [v]
+  | some .uninit => []
+  | some .dead => []
+  | none => []
+
+private theorem mut_call_step :
+    v2026Step mutArgCallerBody mutSCall =
+      .step (calleeEntryFromSavedV2026 set5CalleeBody mutArgs mutCaller []
+        mutSCall.memory) := rfl
+
+private theorem mut_entry_eq :
+    calleeEntryFromSavedV2026 set5CalleeBody mutArgs mutCaller [] mutSCall.memory =
+      mutEntry := rfl
+
+private def mutS3 : MachineState := mutStep mutS2
+private def mutS4 : MachineState := mutStep mutS3
+
+private theorem mut_not_wp_of_step {stop : MachineState → Prop}
+    {onDone : MirOutcome → Prop} {onFault : V2026StepFault → Prop}
+    {s s' : MachineState} (hNot : ¬ stop s)
+    (hStep : v2026Step mutArgCallerBody s = .step s')
+    (hRest : ∀ f, ¬ wpUntilV2026 mutArgCallerBody stop onDone onFault f s') :
+    ∀ f, ¬ wpUntilV2026 mutArgCallerBody stop onDone onFault f s
+  | 0, h => hNot (wpUntilV2026_zero_iff.mp h)
+  | f + 1, h => by
+    rw [wpUntilV2026_succ_iff] at h
+    cases h with
+    | inl hs => exact hNot hs
+    | inr hr =>
+      rw [hStep] at hr
+      exact hRest f hr
+
+private theorem mut_not_wp_of_done {stop : MachineState → Prop}
+    {onFault : V2026StepFault → Prop} {s : MachineState} {o : MirOutcome}
+    (hNot : ¬ stop s) (hDone : v2026Step mutArgCallerBody s = .done o) :
+    ∀ f, ¬ wpUntilV2026 mutArgCallerBody stop (fun _ => False) onFault f s
+  | 0, h => hNot (wpUntilV2026_zero_iff.mp h)
+  | f + 1, h => by
+    rw [wpUntilV2026_succ_iff] at h
+    cases h with
+    | inl hs => exact hNot hs
+    | inr hr =>
+      rw [hDone] at hr
+      exact hr
+
+/-- **`[adv Ep2-B2]` Pinned-checkpoint refutation on a REAL `&mut` callee**:
+`set5` writes `*x = 5` into the caller's local `a`, which `V2026_06_01`
+commits into the saved caller frame on `Memory.callStack`. Therefore the
+pinned checkpoint `CalleeReturnsV2026 set5CalleeBody mutCaller [] R` is NEVER
+reached along the whole execution (callee entry, after the write, at the
+callee's `.return_`, and in the resumed caller until it terminates), so NO
+`CallSummaryV2026` (with `onDone`/`onFault := False`) can exist for `set5`
+under ANY precondition admitting this call and ANY result relation `Q`. -/
+theorem callSummary_mut_arg_callee_refutes_pinned_checkpoint :
+    ∀ (P : List Value → Memory → Prop)
+      (Q : List Value → Memory → Value → Memory → Prop),
+      P mutArgs mutSCall.memory →
+      ¬ CallSummaryV2026 mutArgCallerBody set5CalleeBody P Q
+        (fun _ => False) (fun _ => False) := by
+  intro P Q hP hSum
+  obtain ⟨f, hf⟩ := hSum mutArgs mutSCall.memory mutCaller [] hP rfl rfl
+  rw [mut_entry_eq] at hf
+  let stop := CalleeReturnsV2026 set5CalleeBody mutCaller []
+    (Q mutArgs mutSCall.memory)
+  -- At callee statements (`stmtIdx` 0 and 1) the checkpoint fails.
+  have hNotE : ¬ stop mutEntry := fun h => by
+    obtain ⟨bb, _, _, _, _, _, hBB, hSt, _⟩ := h
+    injection hBB with hEq; subst hEq; cases hSt
+  have hNot1 : ¬ stop mutS1 := fun h => by
+    obtain ⟨bb, _, _, _, _, _, hBB, hSt, _⟩ := h
+    injection hBB with hEq; subst hEq; cases hSt
+  -- At the callee `.return_`, the saved frame was mutated (`a = 5`, not `1`).
+  have hNot2 : ¬ stop mutS2 := fun h => by
+    obtain ⟨_, _, _, _, hStk, _⟩ := h
+    have hC : mutCallerRet = mutCaller := by
+      injection hStk with hC _
+    have hSlot := congrArg (fun c : SavedCallerFrame => get? c.frame.locals 1) hC
+    change some (LocalSlot.init (Value.scalar ⟨5, 1⟩)) =
+      some (LocalSlot.init (Value.scalar ⟨1, 1⟩)) at hSlot
+    injection hSlot with hS
+    injection hS with hV
+    injection hV with hB
+    cases hB
+  -- In the resumed caller, `set5CalleeBody` has no block at index `1`.
+  have hNot3 : ¬ stop mutS3 := fun h => by
+    obtain ⟨_, _, _, _, _, _, hBB, _⟩ := h
+    cases hBB
+  have hNot4 : ¬ stop mutS4 := fun h => by
+    obtain ⟨_, _, _, _, _, _, hBB, _⟩ := h
+    cases hBB
+  have h4 := mut_not_wp_of_done (onFault := fun _ => False) (s := mutS4)
+    hNot4 rfl
+  have h3 := mut_not_wp_of_step hNot3 rfl h4
+  have h2 := mut_not_wp_of_step hNot2 rfl h3
+  have h1 := mut_not_wp_of_step hNot1 rfl h2
+  exact mut_not_wp_of_step hNotE rfl h1 f hf
+
+/-- Call-time caller locals with `a := 5` (the callee-written value). -/
+private def mutL5 : List LocalSlot :=
+  match set? mutCaller.frame.locals 1 (.init (.scalar ⟨5, 1⟩)) with
+  | some l => l
+  | none => []
+
+private theorem mutL5_set :
+    set? mutCaller.frame.locals 1 (.init (.scalar ⟨5, 1⟩)) = some mutL5 := rfl
+
+/-- `mutL5` with the call destination `_3 := ()`. -/
+private def mutL6 : List LocalSlot :=
+  match set? mutL5 3 (.init .unit) with
+  | some l => l
+  | none => []
+
+private def mutPopMem : Memory := popCalleeFrameV2026 mutS2 mutCallerRet []
+
+/-- `&mut`-aware result relation for `set5` at this call: the ONLY caller local
+it may write is `a` (`WL = {1}`), which ends up holding `5`. -/
+private def mutR (c' : SavedCallerFrame) (r' : List SavedCallerFrame) (v : Value)
+    (m : Memory) : Prop :=
+  r' = [] ∧ v = .unit ∧ SavedFrameFramedV2026 (fun j => j = 1) mutCaller c' ∧
+    get? c'.frame.locals 1 = some (.init (.scalar ⟨5, 1⟩)) ∧ m = mutPopMem
+
+private theorem list_eq_of_seqGet?_eq {α : Type} :
+    ∀ {xs ys : List α}, (∀ j, get? xs j = get? ys j) → xs = ys
+  | [], [], _ => rfl
+  | [], _ :: _, h => absurd (h 0) (fun h' => by cases h')
+  | _ :: _, [], h => absurd (h 0) (fun h' => by cases h')
+  | x :: xs, y :: ys, h => by
+    have h0 : some x = some y := h 0
+    injection h0 with hxy
+    subst hxy
+    rw [list_eq_of_seqGet?_eq (fun j => h (j + 1))]
+
+private theorem mut_stepsTo_cons {s t : MachineState} {k : Nat}
+    (h : v2026Step mutArgCallerBody s = .step (mutStep s))
+    (hk : StepsToV2026 mutArgCallerBody k (mutStep s) t) :
+    StepsToV2026 mutArgCallerBody (k + 1) s t :=
+  .step h hk
+
+/-- **`[adv Ep2-B2]` `CallSummaryMutV2026`-style framed composition on the REAL
+`&mut` callee** (`wpUntilV2026_call_mut_framed`, `W = ∅`, `WL = {a}`): the
+callee's checkpoint relation only says `set5` may write caller local `a`
+(which ends up `5`); the framing rule alone then recovers the ENTIRE caller
+frame (every local outside `WL ∪ {dst}` is its call-time value, e.g.
+`keep = 77`), and the caller returns `a + keep = 82`. -/
+theorem callSummary_mut_arg_callee_framed_canary :
+    ∃ bound, ExecWithinStepsV2026 mutArgCallerBody [] [set5CalleeBody]
+      (mirNormalPost (fun r _ => r = .scalar ⟨82, 1⟩)) bound := by
+  have hPre : StepsToV2026 mutArgCallerBody 7 mutS0 mutSCall :=
+    mut_stepsTo_cons rfl (mut_stepsTo_cons rfl (mut_stepsTo_cons rfl
+      (mut_stepsTo_cons rfl (mut_stepsTo_cons rfl (mut_stepsTo_cons rfl
+        (mut_stepsTo_cons rfl (.refl _)))))))
+  have hSF : SavedFrameFramedV2026 (fun j => j = 1) mutCaller mutCallerRet := by
+    refine ⟨rfl, rfl, fun j hj => ?_⟩
+    have hRet : mutCallerRet.frame.locals = mutL5 := rfl
+    rw [hRet]
+    exact seqGet?_set?_ne mutL5_set hj
+  have hSum : ∃ f, wpUntilV2026 mutArgCallerBody
+      (CalleeReturnsMutV2026 set5CalleeBody mutR)
+      (mirNormalPost (fun r _ => r = .scalar ⟨82, 1⟩)) (fun _ => False) f
+      (calleeEntryFromSavedV2026 set5CalleeBody mutArgs mutCaller []
+        mutSCall.memory) := by
+    rw [mut_entry_eq]
+    refine ⟨2, wpUntilV2026_step_eq (rfl : v2026Step _ mutEntry = .step mutS1)
+      (wpUntilV2026_step_eq (rfl : v2026Step _ mutS1 = .step mutS2)
+        (wpUntilV2026_stop ?_))⟩
+    exact ⟨_, .unit, mutCallerRet, [], rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
+      rfl, rfl, rfl, rfl, rfl, hSF, rfl, rfl⟩
+  have hWp : ∃ F, wpUntilOkV2026 mutArgCallerBody (fun _ => False)
+      (mirNormalPost (fun r _ => r = .scalar ⟨82, 1⟩)) F mutSCall := by
+    refine wpUntilV2026_call_mut_framed (W := fun _ => False)
+      (WL := fun j => j = 1) (lid := 3) (oldSlot := .uninit)
+      mut_call_step rfl rfl (fun h => by cases h) (by decide) hSum
+      (fun c' r' v m hR => ?_) (fun c' v memD locals2 mem2 hR hSF' hMem2 _ _
+        hSet _ _ _ => ?_)
+    · obtain ⟨hr, _, hSF', _, hm⟩ := hR
+      subst hm
+      exact ⟨hr, hSF',
+        FramedMemV2026.of_stack_update (fun _ => False) mutSCall.memory
+          mutPopMem.borrows [] mutPopMem.activeCallee mutPopMem.activeProtectors,
+        rfl⟩
+    · obtain ⟨_, hv, _, h1, hm⟩ := hR
+      subst hv
+      subst hm
+      have hLoc : c'.frame.locals = mutL5 := list_eq_of_seqGet?_eq (fun j => by
+        cases Nat.decEq j 1 with
+        | isTrue h =>
+          subst h
+          rw [h1]
+          exact (seqGet?_set?_eq mutL5_set).symm
+        | isFalse h =>
+          rw [hSF'.2.2 j h]
+          exact (seqGet?_set?_ne mutL5_set h).symm)
+      rw [hLoc] at hSet
+      have h6 : set? mutL5 3 (.init .unit) = some mutL6 := rfl
+      rw [h6] at hSet
+      injection hSet with hL
+      subst hL
+      subst hMem2
+      exact ⟨2, wpUntilV2026_step_eq rfl (wpUntilV2026_done_eq rfl rfl)⟩
+  obtain ⟨F, hF⟩ := hWp
+  exact ⟨7 + F, reachesDoneWithinV2026_of_stepsTo hPre
+    (wpUntilOkV2026_false_iff_reachesDoneWithinV2026.mp hF)⟩
 
 /-! ## Section 4: `Anneal.MirWp.ReturnMemAndLeBytesV2026` Canaries -/
 
@@ -3011,6 +3320,8 @@ run_cmd do
     , ``symTree_to_callSummary_and_branching_lift_canaries
     , ``symDepCalleeContract_tailCall_not_calleeReturns
     , ``loopInv_negative_diverging_and_forged_summary_refuted
+    , ``callSummary_mut_arg_callee_refutes_pinned_checkpoint
+    , ``callSummary_mut_arg_callee_framed_canary
     , ``returnMem_leBytes_u16_u32_u64_symbolic
     , ``returnMem_leBytes_edge_cases
     , ``returnMem_leBytes_wrap_and_width_edges
@@ -3087,6 +3398,9 @@ run_cmd do
     , `execWithinStepsV2026_of_wlp_and_safety
     , `mirWpConverges_of_wlp_and_safety
     , `callSummaryBounded_of_canonicalUnitMarkerV2026
+    , `CalleeReturnsMutV2026, `CalleeReturnsV2026.to_mut, `SavedFrameFramedV2026
+    , `CallSummaryMutV2026, `CallSummaryV2026.to_mut, `wpUntilV2026_call_mut
+    , `wpUntilV2026_call_of_summaryMut, `wpUntilV2026_call_mut_framed
     , `callSummaryBounded_of_canonicalUnitMarker_with_borrowsV2026 ].map (li ++ ·)
   let env ← getEnv
   let missing := required.filter (fun n => !env.contains n)
