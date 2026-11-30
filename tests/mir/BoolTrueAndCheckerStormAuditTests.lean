@@ -1588,6 +1588,55 @@ x.ind('IndIm', x.sort(im), [], lps=('a', 'b'))
 x.defn('UseInd', x.sort(x.succ(lu)), x.c('IndIm', [0, lu]), lps=('u',))
 expect('a1_ind_sort_imax', x.raw(), 'v4_unnormalized_imax_zero')
 
+# ---------------- B2: type-directed projection checks ----------------
+def ax(x, n, ty):
+    x.recs.append({'axiom': {'name': x.name(n), 'levelParams': [], 'type': ty, 'isUnsafe': False}})
+# A variable whose binder type is S2, projected as S1 (no constructor anywhere).
+x, nat, mk2 = nat_s1_s2(); s2 = x.c('S2')
+x.defn('bad', x.pi(s2, nat), x.lam(s2, x.proj('S1', 0, x.bv(0))))
+expect('b2_proj_var_typed_s2', x.raw(), 'v2_proj_integrity')
+x, nat, mk2 = nat_s1_s2(); s2 = x.c('S2')
+x.defn('bad', x.pi(nat, nat), x.lam(nat, x.lam(s2, x.lam(nat, x.proj('S1', 0, x.bv(1))))))
+expect('b2_proj_outer_var_typed_s2', x.raw(), 'v2_proj_integrity')
+# Higher-order flow: apply (fun y : S2 => y.1 as S1) (S2.mk 0).
+x, nat, mk2 = nat_s1_s2(); s2 = x.c('S2'); fty = x.pi(s2, nat)
+x.defn('apply', x.pi(fty, x.pi(s2, nat)), x.lam(fty, x.lam(s2, x.app(x.bv(1), x.bv(0)))))
+x.defn('bad', nat, x.app(x.c('apply'), x.lam(s2, x.proj('S1', 0, x.bv(0))), mk2))
+expect('b2_proj_higher_order', x.raw(), 'v2_proj_integrity')
+# Scrutinee is an axiom (or axiom function) whose declared type is S2.
+x, nat, mk2 = nat_s1_s2(); s2 = x.c('S2'); ax(x, 'ax', s2)
+x.defn('bad', nat, x.proj('S1', 0, x.c('ax')))
+expect('b2_proj_axiom_typed_s2', x.raw(), 'v2_proj_integrity')
+x, nat, mk2 = nat_s1_s2(); s2 = x.c('S2'); ax(x, 'mkAx', x.pi(nat, s2))
+x.defn('bad', nat, x.proj('S1', 0, x.app(x.c('mkAx'), x.c('Nat.zero'))))
+expect('b2_proj_axiom_fn_returning_s2', x.raw(), 'v2_proj_integrity')
+# Let-bound constructor reaching applyProj through a 5000-def chain: lambda
+# peeling runs out of fuel and must fail closed.
+x, nat, mk2 = nat_s1_s2(); s1 = x.c('S1')
+x.defn('w0', x.pi(s1, nat), x.lam(s1, x.proj('S1', 0, x.bv(0))))
+for i in range(1, 5001):
+    x.defn(f'w{i}', x.pi(s1, nat), x.c(f'w{i - 1}'))
+x.defn('bad', nat, x.let(s1, mk2, x.app(x.c('w5000'), x.bv(0))))
+expect('b2_peel_5000_def_chain', x.raw(), 'v2_proj_integrity')
+# False-positive controls: binder typed through an alias of S1, and an
+# axiom-typed S1 scrutinee.
+x, nat, mk2 = nat_s1_s2(); s1 = x.c('S1'); x.defn('S1a', x.sort(x.succ(0)), s1)
+x.defn('ok', x.pi(x.c('S1a'), nat), x.lam(x.c('S1a'), x.proj('S1', 0, x.bv(0))))
+ax(x, 'axS1', s1); x.defn('ok2', nat, x.proj('S1', 0, x.c('axS1')))
+expect('b2_proj_alias_typed_benign', x.raw())
+# Context-explosion DoS: a 30-level DAG whose shared projection sees 2^30
+# distinct binder contexts must fail closed quickly.
+x, nat, mk2 = nat_s1_s2(); s1 = x.c('S1'); x.defn('S1a', x.sort(x.succ(0)), s1); alt = x.c('S1a')
+mterm = x.proj('S1', 0, x.bv(0))
+for _ in range(30):
+    mterm = x.app(x.app(x.lam(s1, mterm), x.lam(alt, mterm)), x.bv(45))
+for _ in range(50):
+    mterm = x.lam(nat, mterm)
+x.defn('boom', nat, mterm)
+t0 = time.monotonic(); got = codes(x.raw()); dt = time.monotonic() - t0
+if 'v3_analysis_budget_exceeded' not in got or dt > 10.0:
+    FAILS.append(f'b2_context_explosion_dos: {got} in {dt:.2f}s')
+
 # ---------------- Real lean4export prefix: 0 findings, low latency --------
 real = open(sys.argv[1], 'rb').read()
 best = min((lambda t: (ct.validate_export_ndjson_strict(real), time.monotonic() - t)[1])(time.monotonic()) for _ in range(3))

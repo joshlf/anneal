@@ -10314,7 +10314,12 @@ def validate_export_ndjson_strict(
         ex: len(lps) for _, _, ex, lps, _ in all_decl_entries
     }
 
+    _PEEL_EXHAUSTED = -1
+
     def peel_lam_at_app(fn_eid: int) -> int | None:
+        """Body of the lambda that the last argument of an application with
+        function part `fn_eid` binds, `None` if no such lambda is exposed, or
+        `_PEEL_EXHAUSTED` when fuel runs out (callers must fail closed)."""
         k = 0
         cur = fn_eid
         steps = 0
@@ -10324,7 +10329,7 @@ def validate_export_ndjson_strict(
         while True:
             steps += 1
             if steps > 4096 or not charge(1):
-                return None
+                return _PEEL_EXHAUSTED
             cur = unwrap_mdata(cur)
             node = exprs.get(cur)
             if node is None:
@@ -10344,7 +10349,7 @@ def validate_export_ndjson_strict(
             while True:
                 steps += 1
                 if steps > 4096 or not charge(1):
-                    return None
+                    return _PEEL_EXHAUSTED
                 cur = unwrap_mdata(cur)
                 node = exprs.get(cur)
                 if node is None:
@@ -10362,7 +10367,7 @@ def validate_export_ndjson_strict(
         while True:
             steps += 1
             if steps > 4096 or not charge(1):
-                return None
+                return _PEEL_EXHAUSTED
             cur = unwrap_mdata(cur)
             node = exprs.get(cur)
             if node is None:
@@ -10416,7 +10421,9 @@ def validate_export_ndjson_strict(
                 stack_bd.append((node[1], depth))
             elif nk == "app":
                 lam_body = peel_lam_at_app(node[1])
-                if lam_body is not None:
+                if lam_body == _PEEL_EXHAUSTED:
+                    issues.append("bound-constructor lambda peeling exhausted fuel")
+                elif lam_body is not None:
                     red = reduce_head(node[2])
                     if red[0] == "loose" and red[1] == depth and red[2] == 0:
                         stack_bd.append((lam_body, 0))
@@ -10571,6 +10578,9 @@ def validate_export_ndjson_strict(
                     bound_e, body_e = snode[3], snode[4]
                 else:
                     lam_b = peel_lam_at_app(snode[1])
+                    if lam_b == _PEEL_EXHAUSTED:
+                        add_finding("v2_proj_integrity", lineno, "applied-lambda peeling exhausted fuel")
+                        lam_b = None
                     bound_e, body_e = (snode[2], lam_b) if lam_b is not None else (None, None)
                 if bound_e is not None and body_e is not None and expr_may_proj.get(body_e, False):
                     bred = reduce_head(bound_e)
@@ -10618,6 +10628,132 @@ def validate_export_ndjson_strict(
                         dparams, droots = imax_decls[cn]
                         if len(dparams) == len(inst_vals) and any(v[0] for v in inst_vals):
                             zero_alias_apps.append((cn, droots, dict(zip(dparams, inst_vals))))
+
+    # Type-directed projection check.  `proj I i s` is only well typed when
+    # the type of `s` has weak-head normal form `I ...`.  For every projection
+    # (walked with its binder context) whose scrutinee reduces to a variable
+    # or to a non-constructor constant applied to `n` arguments, peel `n`
+    # binders off that variable's declared binder type (or the constant's
+    # declared type) and reduce the result: if it is headed by a different
+    # inductive, the projection is ill typed.  Two distinct inductives are
+    # never definitionally equal, so this cannot reject a well-typed term; an
+    # undetermined head (dependent or stuck types) is left alone.  Analysis
+    # memoizes on (node, types of the node's free variables), so shared
+    # closed subterms are visited once; cost is charged to the work budget.
+    if expr_projs and not budget_reported:
+        decl_type_root: dict[tuple[tuple[str, str | int], ...], int] = {
+            ex: roots[0] for _, _, ex, _, roots in all_decl_entries if roots
+        }
+        loose_range: dict[int, int] = {}
+        for eid, node in exprs.items():
+            nk = node[0]
+            if nk == "bvar":
+                loose_range[eid] = node[1] + 1
+            elif nk == "app":
+                loose_range[eid] = max(loose_range[node[1]], loose_range[node[2]])
+            elif nk in ("lam", "forallE"):
+                loose_range[eid] = max(loose_range[node[2]], loose_range[node[3]] - 1)
+            elif nk == "letE":
+                loose_range[eid] = max(loose_range[node[2]], loose_range[node[3]], loose_range[node[4]] - 1)
+            elif nk == "proj":
+                loose_range[eid] = loose_range[node[3]]
+            elif nk == "mdata":
+                loose_range[eid] = loose_range[node[1]]
+            else:
+                loose_range[eid] = 0
+
+        def type_head_inductive(ty_eid: int | None, nargs: int) -> tuple[tuple[str, str | int], ...] | None:
+            if ty_eid is None:
+                return None
+            cur = ty_eid
+            for _ in range(nargs):
+                node = exprs.get(unwrap_mdata(cur))
+                if node is None or node[0] != "forallE":
+                    return None
+                cur = node[3]
+            red = reduce_head(cur)
+            if red[0] == "const" and red[1] in inductives:
+                return red[1]  # type: ignore[return-value]
+            return None
+
+        # Binder contexts are interned linked lists: id -> (type, parent id).
+        ctx_nodes: list[tuple[int, int]] = []
+        ctx_ids: dict[tuple[int, int], int] = {}
+
+        def ctx_push(ty_eid: int, parent: int) -> int:
+            key = (ty_eid, parent)
+            cid = ctx_ids.get(key)
+            if cid is None:
+                cid = len(ctx_nodes)
+                ctx_nodes.append(key)
+                ctx_ids[key] = cid
+            return cid
+
+        def ctx_prefix(cid: int, count: int) -> tuple[int, ...]:
+            out: list[int] = []
+            cur = cid
+            while len(out) < count and cur >= 0:
+                ty_eid, cur = ctx_nodes[cur]
+                out.append(ty_eid)
+            return tuple(out)
+
+        proj_seen: set[tuple[int, tuple[int, ...]]] = set()
+        type_walk_ok = True
+        for _, lineno, decl_ex, _, root_eids in all_decl_entries:
+            if not type_walk_ok:
+                break
+            tstack: list[tuple[int, int]] = [(r, -1) for r in root_eids]
+            steps = 0
+            while tstack:
+                cur_e, cid = tstack.pop()
+                if not expr_has_proj.get(cur_e, False):
+                    continue
+                key = (cur_e, ctx_prefix(cid, loose_range[cur_e]))
+                if key in proj_seen:
+                    continue
+                proj_seen.add(key)
+                steps += 1 + len(key[1])
+                if steps >= 4096:
+                    if not charge(steps):
+                        type_walk_ok = False
+                        break
+                    steps = 0
+                node = exprs[cur_e]
+                nk = node[0]
+                if nk == "proj":
+                    ty_ex = names[node[1]]
+                    if ty_ex in inductives:
+                        red = reduce_head(node[3])
+                        found: tuple[tuple[str, str | int], ...] | None = None
+                        if red[0] == "const" and red[1] not in ctors:
+                            found = type_head_inductive(decl_type_root.get(red[1]), red[2])  # type: ignore[arg-type]
+                        elif red[0] == "loose":
+                            binder = ctx_prefix(cid, red[1] + 1)  # type: ignore[operator]
+                            if len(binder) == red[1] + 1:  # type: ignore[operator]
+                                found = type_head_inductive(binder[-1], red[2])  # type: ignore[arg-type]
+                        if found is not None and found != ty_ex:
+                            add_finding(
+                                "v2_proj_integrity", lineno,
+                                f"projection of {_export_name_str(ty_ex)} in {_export_name_str(decl_ex)} "
+                                f"applied to a term of type {_export_name_str(found)}",
+                            )
+                    tstack.append((node[3], cid))
+                elif nk == "app":
+                    tstack.append((node[1], cid))
+                    tstack.append((node[2], cid))
+                elif nk == "mdata":
+                    tstack.append((node[1], cid))
+                elif nk in ("lam", "forallE"):
+                    tstack.append((node[2], cid))
+                    tstack.append((node[3], ctx_push(node[2], cid)))
+                elif nk == "letE":
+                    tstack.append((node[2], cid))
+                    tstack.append((node[3], cid))
+                    tstack.append((node[4], ctx_push(node[2], cid)))
+            if type_walk_ok and not charge(steps):
+                type_walk_ok = False
+        if not type_walk_ok:
+            add_finding("v2_proj_integrity", 0, "type-directed projection walk exceeded the work budget")
 
     return findings
 
