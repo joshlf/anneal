@@ -4032,7 +4032,13 @@ _V6_FIXTURES: tuple[LiveFixture, ...] = (
         "  ite (Eq unusedArg 0) True True\n"
         "def VacuousCond.noConfusion (unusedArg : Bool) : Prop :=\n"
         "  cond unusedArg True True\n"
-        "opaque OpaqueSpoof.noConfusion (unusedArg : Nat) : Prop := True\n",
+        "opaque OpaqueSpoof.noConfusion (unusedArg : Nat) : Prop := True\n"
+        "theorem ThmConst.noConfusion (unusedArg : Nat) :\n"
+        "    Function.const Nat True unusedArg := trivial\n"
+        "def RecDead.noConfusion (unusedArg : Nat) : Prop :=\n"
+        "  Nat.rec (motive := fun _ => Prop) True (fun _ _ => True) unusedArg\n"
+        "def SndDead.noConfusion (unusedArg : Nat) : Prop :=\n"
+        "  Prod.snd (Prod.mk unusedArg True)\n",
         ("Init",),
     ),
     LiveFixture(
@@ -4053,7 +4059,8 @@ V6_EVASION_DECLS = (
     "ThmSpoof.noConfusionType", "Outer", "Outer.noConfusion",
     "PointFreeConst.noConfusion", "VacuousMatchCtor.noConfusion",
     "VacuousIte.noConfusion", "VacuousCond.noConfusion",
-    "OpaqueSpoof.noConfusion",
+    "OpaqueSpoof.noConfusion", "ThmConst.noConfusion", "RecDead.noConfusion",
+    "SndDead.noConfusion",
 )
 
 V7_NO_NATIVE_SRC = """\

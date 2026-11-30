@@ -1862,16 +1862,76 @@ def stripUnusedLams (e : Expr) (fuel : Nat := 64) : Option Expr :=
       else some e
     | _ => some e
 
-/-- Simplify vacuous `ite`/`dite`/`cond` and vacuous `*.casesOn` splits (where
-every constructor branch ignores its fields and yields the exact same constant
-expression) and unfold helper definitions (`Function.const`, `id`,
-`Function.comp`, compiler `*.match_*`, and local target defs) so point-free
-and vacuous-match spoofs expose their unused binders (total, fuel-bounded). -/
+/-- Recursor-like eliminator applications that `reduceForVacuity` may collapse:
+`I.rec`, `I.recOn`, and `I.casesOn`, described by the argument positions of
+their motives and minor premises (taken from the recursor `I.rec`). -/
+structure ElimLayout where
+  motives : Array Nat
+  minors : Array Nat
+  arity : Nat
+
+/-- Argument layout of `c` if it is `I.rec`, `I.recOn`, or `I.casesOn` for an
+inductive `I` whose recursor is in `snap`. `rec` takes params, motives,
+minors, indices, major; `recOn` and `casesOn` (single-motive only) take
+params, motive, indices, major, minors (`casesOn` has one minor per
+constructor, `recOn` the recursor's minors). -/
+def elimLayout? (snap : EnvSnapshot) (c : Name) : Option ElimLayout := do
+  let .str indName suf := c | none
+  guard (suf == "rec" || suf == "recOn" || suf == "casesOn")
+  let .recInfo rv ← snap.lookup (indName.str "rec") | none
+  let p := rv.numParams
+  let m := rv.numMotives
+  let q := rv.numIndices
+  if suf == "rec" then
+    let n := rv.numMinors
+    return {
+      motives := (List.range m).toArray.map (p + ·)
+      minors := (List.range n).toArray.map (p + m + ·)
+      arity := p + m + n + q + 1
+    }
+  guard (m == 1)
+  let n ← if suf == "recOn" then pure rv.numMinors else
+    match snap.lookup indName with
+    | some (.inductInfo iv) => pure iv.ctors.length
+    | _ => none
+  return {
+    motives := #[p]
+    minors := (List.range n).toArray.map (p + 1 + q + 1 + ·)
+    arity := p + 1 + q + 1 + n
+  }
+
+/-- True if `c` is a structure projection function: a definition whose body,
+under its leading lambdas, is a primitive `Expr.proj`. -/
+def isProjectionFn (snap : EnvSnapshot) (c : Name) : Bool :=
+  match snap.lookup c with
+  | some (.defnInfo dv) =>
+    let rec body : Expr → Nat → Bool
+      | .lam _ _ b _, k + 1 => body b k
+      | .mdata _ b, k + 1 => body b k
+      | .proj .., _ => true
+      | _, _ => false
+    body dv.value 64
+  | _ => false
+
+/-- Simplify an authored spec body so that vacuous uses of a binder disappear
+before the unused-binder check: beta and zeta reduction, projections of
+constructor applications, vacuous `ite`/`dite`/`cond`, eliminators
+(`rec`/`recOn`/`casesOn`) whose motives are constant and whose minor premises
+all reduce to one field-independent body, and unfolding of combinators
+(`Function.const`, `id`, `Function.comp`, `flip`, `letFun`), structure
+projection functions, `abbrev` definitions, compiler `*.match_*` helpers, and
+local target definitions. Every rewrite preserves
+definitional equality, so a binder that disappears was never needed. Total
+and fuel-bounded (`none` on fuel exhaustion; callers fail closed). -/
 def reduceForVacuity (snap : EnvSnapshot) (targetNames : NameSet)
     (e : Expr) (fuel : Nat := 128) : Option Expr :=
   let canUnfold (c : Name) : Bool :=
     c == ``Function.const || c == ``id || c == ``Function.comp ||
-      targetNames.contains c ||
+      c == ``flip || c == ``letFun ||
+      targetNames.contains c || isProjectionFn snap c ||
+      (match snap.lookup c with
+       | some (.defnInfo dv) => dv.hints == .abbrev
+       | _ => false) ||
       match c with
       | .str _ last => last.startsWith "match_"
       | _ => false
@@ -1887,6 +1947,19 @@ def reduceForVacuity (snap : EnvSnapshot) (targetNames : NameSet)
         else
           let v' ← go v k
           return .letE n t v' b' nd
+      | .proj s i inner => do
+        let inner' ← go inner k
+        match inner'.getAppFn with
+        | .const c _ =>
+          match snap.lookup c with
+          | some (.ctorInfo cv) =>
+            if cv.induct == s then
+              match inner'.getAppArgs[cv.numParams + i]? with
+              | some field => go field k
+              | none => return .proj s i inner'
+            else return .proj s i inner'
+          | _ => return .proj s i inner'
+        | _ => return .proj s i inner'
       | .app .. => do
         let fn := cur.getAppFn.consumeMData
         let rawArgs := cur.getAppArgs
@@ -1923,32 +1996,24 @@ def reduceForVacuity (snap : EnvSnapshot) (targetNames : NameSet)
                     tb == eb then
                   return tb.instantiate1 (.const ``Unit.unit [])
               | _, _ => pure ()
-            -- Collapse vacuous `T.casesOn` whose motive is constant and all
-            -- minor branches reduce to the exact same field-independent body.
-            match c with
-            | .str indName "casesOn" =>
-              if let some (.inductInfo iv) := snap.lookup indName then
-                let minorStart := iv.numParams + 1 + iv.numIndices + 1
-                if iv.ctors.length > 0 &&
-                    normArgs.size == minorStart + iv.ctors.length then
-                  let motive := normArgs[iv.numParams]!
-                  let motiveBody ← stripUnusedLams motive
-                  let motiveIsConst :=
-                    match motiveBody with
-                    | .lam .. => false
-                    | _ => true
-                  if motiveIsConst then
-                    let firstMinor := normArgs[minorStart]!
-                    let common ← stripUnusedLams firstMinor
-                    let mut allSame := true
-                    for j in [1 : iv.ctors.length] do
-                      let mj ← stripUnusedLams normArgs[minorStart + j]!
-                      if mj != common then
-                        allSame := false
-                        break
-                    if allSame then
-                      return common
-            | _ => pure ()
+            -- Collapse an eliminator whose motives are constant and whose
+            -- minor premises all reduce to one field- and IH-independent body.
+            if let some lay := elimLayout? snap c then
+              if normArgs.size == lay.arity && !lay.minors.isEmpty then
+                let mut motivesConst := true
+                for mi in lay.motives do
+                  let mb ← stripUnusedLams normArgs[mi]!
+                  if mb.isLambda then
+                    motivesConst := false
+                if motivesConst then
+                  let common ← stripUnusedLams normArgs[lay.minors[0]!]!
+                  let mut allSame := true
+                  for mi in lay.minors do
+                    let mj ← stripUnusedLams normArgs[mi]!
+                    if mj != common then
+                      allSame := false
+                  if allSame then
+                    return common
             return mkAppN fn normArgs
         | _ => do
           let fn' ← go fn k
@@ -1960,47 +2025,74 @@ def reduceForVacuity (snap : EnvSnapshot) (targetNames : NameSet)
           | .lam .. => go (fn'.beta normArgs) k
           | _ => return mkAppN fn' normArgs
       | .lam n t b bi => do
+        let t' ← go t k
         let b' ← go b k
-        return .lam n t b' bi
+        return .lam n t' b' bi
+      | .forallE n t b bi => do
+        let t' ← go t k
+        let b' ← go b k
+        return .forallE n t' b' bi
       | _ => pure cur
   go (stripMData e) fuel
 
-/-- Collect unused leading binder names from a definition/opaque value (`.lam`,
-eta-expanded against `ci.type`'s leading `.forallE` binders so point-free
-definitions such as `Function.const Nat True` cannot evade) or theorem
-statement (`.forallE`). Total and fuel-bounded (`none` on fuel exhaustion). -/
+/-- Names of the non-instance binders of a telescope that are not essentially
+used, after `reduceForVacuity`, in the body or in the type of any later
+binder (dependent arguments such as `(n : Nat) (v : Fin n)` count as uses).
+`binders[i]` holds the name, binder info, and type of binder `i`, whose type
+lives under binders `0 .. i-1`; in `body`, binder `i` is loose `bvar (n-1-i)`.
+Instance-implicit binders carry no data a spec could ignore and are skipped.
+`none` on fuel exhaustion. -/
+def unusedTelescopeBinders (snap : EnvSnapshot) (targetNames : NameSet)
+    (binders : Array (Name × BinderInfo × Expr)) (body : Expr) :
+    Option (Array Name) := do
+  let normBody ← reduceForVacuity snap targetNames body
+  let mut normTys : Array Expr := #[]
+  for (_, _, t) in binders do
+    normTys := normTys.push (← reduceForVacuity snap targetNames t)
+  let n := binders.size
+  let mut unused : Array Name := #[]
+  for h : i in [0 : n] do
+    let (bName, bi, _) := binders[i]
+    if bi != .instImplicit then
+      let mut used := bvarEssentiallyUsed normBody (n - 1 - i)
+      for j in [i + 1 : n] do
+        if !used then
+          if let some tj := normTys[j]? then
+            if bvarEssentiallyUsed tj (j - 1 - i) then
+              used := true
+      if !used then
+        unused := unused.push bName
+  return unused
+
+/-- Split `e` into its leading binders (`.lam` if `lam`, else `.forallE`) and
+the remaining body, looking through `.mdata` (fuel-bounded). -/
+def peelBinders (lam : Bool) (e : Expr) (fuel : Nat := 1024) :
+    Option (Array (Name × BinderInfo × Expr) × Expr) :=
+  let rec go (cur : Expr) (acc : Array (Name × BinderInfo × Expr)) :
+      Nat → Option (Array (Name × BinderInfo × Expr) × Expr)
+    | 0 => none
+    | k + 1 =>
+      match cur, lam with
+      | .mdata _ inner, _ => go inner acc k
+      | .lam n t b bi, true => go b (acc.push (n, bi, t)) k
+      | .forallE n t b bi, false => go b (acc.push (n, bi, t)) k
+      | other, _ => some (acc, other)
+  go e #[] fuel
+
+/-- Collect unused binder names of an authored spec declaration. Definitions
+and opaques are checked on their value, eta-expanded against the leading
+binders of their type so point-free bodies such as `Function.const Nat True`
+cannot hide a binder; theorems are checked on their statement. Both paths
+run the same `reduceForVacuity` simplification, so a combinator or
+eliminator that hides a binder in a definition hides nothing in a theorem
+statement either. Total and fuel-bounded (`none` on fuel exhaustion). -/
 def collectUnusedBindersExpr (snap : EnvSnapshot) (targetNames : NameSet)
     (ci : ConstantInfo) (fuel : Nat := 1024) :
     Option (Array Name) :=
-  let rec peelTypeBinders (e : Expr) (acc : Array (Name × BinderInfo)) :
-      Nat → Option (Array (Name × BinderInfo))
-    | 0 => none
-    | k + 1 =>
-      match e with
-      | .forallE bName _ body bi => peelTypeBinders body (acc.push (bName, bi)) k
-      | _ => some acc
-  let rec peelLamBinders (e : Expr) (acc : Array (Name × BinderInfo)) :
-      Nat → Option (Array (Name × BinderInfo) × Expr)
-    | 0 => none
-    | k + 1 =>
-      match e with
-      | .lam bName _ body bi => peelLamBinders body (acc.push (bName, bi)) k
-      | other => some (acc, other)
-  let rec walkForall (e : Expr) (acc : Array Name) : Nat → Option (Array Name)
-    | 0 => none
-    | k + 1 =>
-      match e with
-      | .forallE bName _ body bi =>
-        let acc' :=
-          if bi == .instImplicit then acc
-          else if !bvarEssentiallyUsed body 0 then acc.push bName
-          else acc
-        walkForall body acc' k
-      | _ => some acc
   let checkValueBinders (ty val : Expr) : Option (Array Name) := do
-    let tyBinders ← peelTypeBinders (stripMData ty) #[] fuel
-    let (lamBinders, rawBody) ← peelLamBinders (stripMData val) #[] fuel
-    let (allBinders, body0) :=
+    let (tyBinders, _) ← peelBinders false ty fuel
+    let (lamBinders, rawBody) ← peelBinders true val fuel
+    let (allBinders, body) :=
       if lamBinders.size < tyBinders.size then
         let extra := tyBinders.extract lamBinders.size tyBinders.size
         let k := extra.size
@@ -2008,44 +2100,13 @@ def collectUnusedBindersExpr (snap : EnvSnapshot) (targetNames : NameSet)
         (lamBinders ++ extra, mkAppN (rawBody.liftLooseBVars 0 k) args)
       else
         (lamBinders, rawBody)
-    let normBody ← reduceForVacuity snap targetNames body0
-    let n := allBinders.size
-    let mut unused : Array Name := #[]
-    for h : i in [0 : n] do
-      let (bName, bi) := allBinders[i]
-      if bi != .instImplicit then
-        -- Binder `i` (0 = outermost) corresponds to loose `bvar (n - 1 - i)`
-        -- in `normBody`, and may also appear in types of later binders.
-        let bvarIdx := n - 1 - i
-        if !bvarEssentiallyUsed normBody bvarIdx then
-          -- Also check if used in a later binder's type inside `ci.type`
-          -- (dependent arguments like `(n : Nat) (v : Fin n)`).
-          let mut depUsed := false
-          let mut tCur := stripMData ty
-          for _ in [0 : i + 1] do
-            match tCur with
-            | .forallE _ _ next _ => tCur := next
-            | _ => break
-          let mut rem := n - 1 - i
-          for _ in [0 : rem] do
-            match tCur with
-            | .forallE _ laterTy next _ =>
-              -- Distance from binder `i` to this later binder type is
-              -- `(n - 1 - i) - rem`.
-              let d := (n - 1 - i) - rem
-              if bvarEssentiallyUsed laterTy d then
-                depUsed := true
-                break
-              tCur := next
-              rem := rem - 1
-            | _ => break
-          if !depUsed then
-            unused := unused.push bName
-    return unused
+    unusedTelescopeBinders snap targetNames allBinders body
   match ci with
   | .defnInfo dv => checkValueBinders dv.type dv.value
   | .opaqueInfo ov => checkValueBinders ov.type ov.value
-  | .thmInfo tv => walkForall (stripMData tv.type) #[] fuel
+  | .thmInfo tv => do
+    let (binders, body) ← peelBinders false tv.type fuel
+    unusedTelescopeBinders snap targetNames binders body
   | _ => some #[]
 
 /-- True if environment declaration `u` (unmangled, macro-erased) is a
@@ -2447,6 +2508,24 @@ def GenuineMatchUse (x : Nat) : Prop :=
   | _ + 1 => False
 def GenuineIteUse (x : Nat) : Prop :=
   if x = 0 then True else False
+theorem ThmConst.noConfusion (unusedArg : Nat) :
+    Function.const Nat True unusedArg := trivial
+theorem ThmFlip.noConfusion (unusedArg : Nat) :
+    flip (fun (_ : Nat) (_ : Nat) => True) unusedArg 0 := trivial
+def ProjDead.noConfusion (unusedArg : Nat) : Prop := (unusedArg, True).2
+def SndDead.noConfusion (unusedArg : Nat) : Prop := Prod.snd (unusedArg, True)
+def StructDead.noConfusion (unusedArg : Nat) : Prop :=
+  ({ fst := unusedArg, snd := True } : Nat × Prop).snd
+def RecDead.noConfusion (unusedArg : Nat) : Prop :=
+  Nat.rec (motive := fun _ => Prop) True (fun _ _ => True) unusedArg
+def RecOnDead.noConfusion (unusedArg : Nat) : Prop :=
+  Nat.recOn (motive := fun _ => Prop) unusedArg True (fun _ _ => True)
+def FlipDead.noConfusion (unusedArg : Nat) : Prop :=
+  flip (fun (_ : Nat) (_ : Nat) => True) unusedArg 0
+def GenuineProj (p : Nat × Nat) : Prop := p.2 = 0
+def GenuineRec (x : Nat) : Prop :=
+  Nat.rec (motive := fun _ => Prop) True (fun _ _ => False) x
+theorem GenuineThm (x : Nat) : Function.const Nat (x = x) 0 := rfl
 end Anneal.BoolTrueAndCheckerStormProto.V6Fixtures
 "
 
@@ -3691,7 +3770,12 @@ run_meta do
     `PointFreeConst.noConfusion, `PointFreeAlias.noConfusion,
     `VacuousMatchWild.noConfusion, `VacuousMatchCtor.noConfusion,
     `VacuousIte.noConfusion, `VacuousCond.noConfusion,
-    `OpaqueSpoof.noConfusion
+    `OpaqueSpoof.noConfusion,
+    -- Round B2: binders hidden behind combinators, projections, and
+    -- eliminators, in definitions and in theorem statements.
+    `ThmConst.noConfusion, `ThmFlip.noConfusion, `ProjDead.noConfusion,
+    `SndDead.noConfusion, `StructDead.noConfusion, `RecDead.noConfusion,
+    `RecOnDead.noConfusion, `FlipDead.noConfusion
   ]
   let v6Violations := auditAuthoredSpecDefsAntiVacuity v6Snap v6Coll
   let tagsOn (vs : Array ProtoViolation) (full : Name) : Array String :=
@@ -3724,7 +3808,7 @@ run_meta do
     `MyInd.noConfusion, `MyInd.noConfusionType, `MyInd.rec, `MyInd.casesOn,
     `MyStruct.rec, `MyStruct.casesOn, `MyStruct.noConfusion,
     `SafeCondHelper, `GenuineUsedSpec, `GenuineDepUse, `GenuineLiveLet,
-    `GenuineMatchUse, `GenuineIteUse
+    `GenuineMatchUse, `GenuineIteUse, `GenuineProj, `GenuineRec, `GenuineThm
   ]
   for rel in mustExistUnflagged do
     let tags := tagsOn v6Violations (pfx ++ rel)
