@@ -1785,8 +1785,32 @@ def vacuityHead (env : Environment) (modName : Name) : Nat → Expr → StateM V
         let rhs := mkAppN rhs (margs.extract (margs.size - rule.nfields) margs.size)
         vacuityHead env modName fuel (mkAppN rhs (args.extract (majorIdx + 1) args.size)).headBeta
       | some (.defnInfo dv) =>
-        if vacuityRuleHeads.contains c || isVacuityOpaqueAux c || dv.value.getUsedConstants.contains c then
+        if vacuityRuleHeads.contains c || dv.value.getUsedConstants.contains c then
           return e
+        if isVacuityOpaqueAux c then
+          -- Structural recursion (`T.brecOn` / `T.binductionOn`) stays opaque
+          -- unless its major premise is a constructor application (or a small
+          -- `Nat` literal), where unfolding just runs the recursion on
+          -- concrete data, e.g. `[x].length`.
+          let concreteMajor : Bool ← match c with
+            | .str p s =>
+              if s == "brecOn" || s == "binductionOn" then
+                match env.find? (p.str "rec") with
+                | some (.recInfo rv) =>
+                  match args[rv.numParams + rv.numMotives + rv.numIndices]? with
+                  | some major =>
+                    let major ← vacuityHead env modName fuel major
+                    match major with
+                    | .lit (.natVal n) => pure (n ≤ 64)
+                    | _ =>
+                      match major.getAppFn with
+                      | .const mc _ => pure (match env.find? mc with | some (.ctorInfo _) => true | _ => false)
+                      | _ => pure false
+                  | none => pure false
+                | _ => pure false
+              else pure false
+            | _ => pure false
+          unless concreteMajor do return e
         let st ← get
         -- User code (the specification module and any other non-library
         -- module, so helpers cannot be split across modules to starve the
