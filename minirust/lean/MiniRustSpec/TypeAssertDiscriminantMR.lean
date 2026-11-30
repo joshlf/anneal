@@ -774,6 +774,21 @@ theorem mrTadAuthority_failClosed : TadMrFailClosed mrTadAuthority := by
   unfold mrTadObserve mrTadExec
   rw [h1, h2]; rfl
 
+/-- **Honest fail-closed boundary INSIDE the catalog (§3.1)**: on EVERY cell that is not MR-gated
+— floats, `char`, all type-introspection queries (`size_of`/`align_of`/`offset_of`/
+`variant_count`/`needs_drop`), non-enum discriminants, F16 null `fn()`, F18 `&!`/`Box<!>`,
+`trustedOnly` and `honestUnsupported` cells — and in BOTH `Mach` and `MachTB`, the real observer
+reports `.unsupported`; MiniRust never asserts an uncertified verdict. -/
+theorem mrTad_ungated_failClosed :
+    ∀ tb idx, idx < tadCaseCount → mrGateIdx idx = false → mrTadObserve tb idx = .unsupported := by
+  have hT : (allTbModes.all fun tb => (List.range tadCaseCount).all fun idx =>
+      mrGateIdx idx || decide (mrTadObserve tb idx = .unsupported)) = true := by kernel_rfl
+  intro tb idx hi hg
+  have h2 := List.all_eq_true.mp (List.all_eq_true.mp hT tb (allTbModes_complete tb)) idx
+    (List.mem_range.mpr hi)
+  rw [hg, Bool.false_or] at h2
+  exact of_decide_eq_true h2
+
 /-- **Tree Borrows mode-sensitivity witness on case `63`**:
 - `basic` (`Mach`, `tb = false`) returns `Ordering::Less` (`255`, 1B);
 - `treeBorrows` (`MachTB`, `tb = true`) faults with genuine `TreeBorrowsMemory` UB! -/

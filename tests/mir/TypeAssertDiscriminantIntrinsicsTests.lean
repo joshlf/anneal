@@ -559,6 +559,30 @@ theorem tad_lifted_companions :
    lmTad_align_checkPtrAlign_structured,
    lmTadObserve_rawErr_same_exec⟩
 
+/-- **Full 116 × 2 gate partition for BOTH real authorities**: on every catalog cell and mode, each
+authority either matches the frozen Trusted verdict (gated) or honestly reports `.unsupported`
+(ungated) — there is NO cell on which either authority asserts an uncertified verdict. -/
+theorem tad_full_gate_partition (tb : Bool) (idx : Nat) (hi : idx < tadCaseCount) :
+    (if mrGateIdx idx then mrTadAuthority.verdict tb idx = some (tadTrustedObserve tb idx)
+     else mrTadAuthority.verdict tb idx = some .unsupported) ∧
+    (if lmGateIdx idx then lmTadAuthority.verdict tb idx = some (tadTrustedObserve tb idx)
+     else lmTadAuthority.verdict tb idx = some .unsupported) := by
+  constructor
+  · cases hg : mrGateIdx idx
+    · simp only [Bool.false_eq_true, ↓reduceIte]
+      show mrTadToVerdict (mrTadObserve tb idx) = _
+      rw [mrTad_ungated_failClosed tb idx hi hg]; rfl
+    · simp only [↓reduceIte]
+      rw [tadTrustedObserve_cell tb idx hi]
+      exact mrTableCheckOf_sound mrTadAuthority mrTadAuthority_tableCheck tb idx hi hg
+  · cases hg : lmGateIdx idx
+    · simp only [Bool.false_eq_true, ↓reduceIte]
+      show lmTadToVerdict (lmTadObserve tb idx) = _
+      rw [lmTad_ungated_failClosed tb idx hi hg]; rfl
+    · simp only [↓reduceIte]
+      rw [tadTrustedObserve_cell tb idx hi]
+      exact lmTableCheckOf_sound lmTadAuthority lmTadAuthority_tableCheck tb idx hi hg
+
 /-- **Every UB verdict on every gated cell is reason-locked in BOTH modes**: for each mode and each
 cell where Trusted reports UB, if the cell is MR-gated then MiniRust stops with the exact expected
 reason (and the real MR observer agrees), and if it is LM-gated then vendored Miri raises the
@@ -730,6 +754,8 @@ run_cmd do
   let lmUbCell103 ← elabT (← `(lmUbCellOkU false 103))
   let lmUbCell108 ← elabT (← `(lmUbCellOkU true 108))
   let lmUbCell111 ← elabT (← `(lmUbCellOkU true 111))
+  let lmUngated26 ← elabT (← `(lmTadObserveU true 26))
+  let mrUngated74 ← elabT (← `(mrTadObserve false 74))
   let lmRealObs (tb : Bool) (i : Nat) : Expr :=
     mkApp2 (mkConst (lmNs ++ `lmTadObserve)) (toExpr tb) (mkNatLit i)
   let assertBundleMrPosVal ← liftTermElabM <| MetaM.run' <| do
@@ -802,7 +828,14 @@ run_cmd do
       eqCtl "LM UB cell 108 (vendored checkPtrAlign misaligned &Align64Zst) forged as false"
         `lmUbCell108Tb boolTy lmUbCell108 (toExpr false) (toExpr true),
       eqCtl "LM UB cell 111 (treeBorrows UAF reason + observer consistency) forged as false"
-        `lmUbCell111Tb boolTy lmUbCell111 (toExpr false) (toExpr true) ]
+        `lmUbCell111Tb boolTy lmUbCell111 (toExpr false) (toExpr true),
+      eqCtl "LM ungated assertSplit case 26 forged as the Miri NOP okUnit instead of unsupported"
+        `lmUngated26Tb lmObsTy lmUngated26 (mkConst (lmNs ++ `LmTadObs.okUnit))
+        (mkConst (lmNs ++ `LmTadObs.unsupported)),
+      eqCtl "MR ungated float case 74 forged as okScalar 0 1 instead of unsupported"
+        `mrUngated74 mrObsTy mrUngated74
+        (mkApp2 (mkConst (mrNs ++ `MrTadObs.okScalar)) (mkNatLit 0) (mkNatLit 1))
+        (mkConst (mrNs ++ `MrTadObs.unsupported)) ]
 
   let savedEnv ← getEnv
   let tryKernelAdd (d : Declaration) : CoreM (Option String) := do
@@ -837,7 +870,7 @@ run_cmd do
     | none => honestCount := honestCount + 1
     | some msg =>
       throwError "anti-forgery FAILURE: kernel rejected honest twin for {label}: {msg}"
-  unless rejectedCount ≥ 40 && rejectedCount == honestCount do
+  unless rejectedCount ≥ 42 && rejectedCount == honestCount do
     throwError "anti-forgery audit vacuous: rejected={rejectedCount}, honest={honestCount}"
 
   -- 2. MUTUAL 3-WAY IMPORT ISOLATION across Bundle, MR, and LM — over the full TRANSITIVE

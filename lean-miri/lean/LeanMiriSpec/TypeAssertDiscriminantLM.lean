@@ -1296,7 +1296,10 @@ def tadEvalIntrinsicRaw (st0 : TadLmState) (name : String) (types : Array Miri.M
     (args : Array (OpTy Provenance)) (destLay : LocalLayout)
     (ret : Option Miri.MIR.BasicBlockId) (expectUnit : Bool := false) : LmTadExecResult :=
   match Intrinsics.eval tadIntrinsicHooks () name types args (tadDestOp destLay) ret st0 with
-  | .ok true st1 => { obs := if expectUnit then .okUnit else tadDecodeWritten destLay st1 }
+  -- A unit-returning intrinsic (`assert_*`) must not have written a destination value: a hook that
+  -- wrote anything would be a harness/vendored mismatch, reported as `invalidProgram`, never `()`.
+  | .ok true st1 => { obs := if expectUnit then (if st1.written.isNone then .okUnit else .invalidProgram)
+                             else tadDecodeWritten destLay st1 }
   | .ok false _ => { obs := .unsupported }
   | .error err _ => { obs := tadObsOfStepError err, err? := some err }
 
@@ -1999,6 +2002,21 @@ theorem lmTadAuthority_failClosed : TadLmFailClosed lmTadAuthority := by
   change lmTadToVerdict (lmTadObserve tb idx) = some .unsupported
   unfold lmTadObserve lmTadExec
   split <;> first | rfl | omega
+
+/-- **Honest fail-closed boundary INSIDE the catalog**: on EVERY cell that is not LM-gated
+(`assertSplit`, `trustedOnly`, `honestUnsupported`) and in BOTH modes, the real observer reports
+`.unsupported` — LeanMiri never asserts an uncertified verdict (e.g. it does NOT report the
+`assertSplit` NOP `()` as if it matched Trusted's abort). -/
+theorem lmTad_ungated_failClosed :
+    ∀ tb idx, idx < tadCaseCount → lmGateIdx idx = false → lmTadObserve tb idx = .unsupported := by
+  rw [lmTadObserveU.eq_src]
+  have hT : (allTbModes.all fun tb => (List.range tadCaseCount).all fun idx =>
+      lmGateIdx idx || decide (lmTadObserveU tb idx = .unsupported)) = true := by kernel_rfl
+  intro tb idx hi hg
+  have h2 := List.all_eq_true.mp (List.all_eq_true.mp hT tb (allTbModes_complete tb)) idx
+    (List.mem_range.mpr hi)
+  rw [hg, Bool.false_or] at h2
+  exact of_decide_eq_true h2
 
 /-- **LeanMiri `typeQuery` domain side check** (via `lmTypeQuerySide_check`). -/
 theorem lmTad_typeQuery_sideCheck :
