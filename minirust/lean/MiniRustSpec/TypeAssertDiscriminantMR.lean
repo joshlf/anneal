@@ -36,7 +36,10 @@ across the frozen 116-case (`0..115`) × 2-mode catalog in
     vs one-past-the-end OOB (`114` → UB),
   - the unique **Tree Borrows mode-sensitivity flip on case `63`**: `FnEntry`-protected active
     `&mut Ordering` vs foreign `GetDiscriminant(raw)` returns `255` (`Ordering::Less`) on `Mach`
-    and faults with genuine `TreeBorrowsMemory` UB on `MachTB`!
+    and faults with genuine `TreeBorrowsMemory` UB on `MachTB`! Causality is pinned by
+    `mrTad_case63_tree_borrows_causality`: exact reason `"Tree Borrows: foreign read of protected
+    Unique reference"`, while the one-bit controls (child read; unprotected foreign read) return
+    `255` on BOTH `Mach` and `MachTB`.
 * **Abort (`abort_immediate` & `core::intrinsics::abort`, 4 MR-gated cells `69..72`)**: genuine
   MiniRust `Terminator.Intrinsic .Abort` (`evalIntrinsicM ... .Abort` → `Stop.abort`) across both
   diverging (`nextBlock = none`) and non-diverging (`nextBlock = some`) call sites.
@@ -790,6 +793,60 @@ theorem mrTad_ub_and_abort_reason_locks :
   refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;>
     kernel_rfl
 
+/-- Case `63` program family: `mrProg63With readThroughChild protect` is `mrProg63` with the final
+`GetDiscriminant` reading through the child `r : &mut Ordering` (local `1`) instead of the parent
+`raw` (local `2`) when `readThroughChild = true`, and with a plain (non-`FnEntry`) `.Validate`
+retag when `protect = false`. Used ONLY as causal controls for the Tree Borrows flip (never by
+`mrTadObserve`). -/
+def mrProg63With (readThroughChild : Bool) (protect : Bool) : Program :=
+  let empty1 : «Type» := .Tuple [] ⟨⟨1⟩, ⟨1⟩, none⟩ none
+  let lessVal : ValueExpr := .Variant (-1) (.Tuple [] empty1) mrOrderingTy
+  let callee := mkFn
+    [(locId 0, tadI8Ty), (locId 1, mrMutRefOrderingTy), (locId 2, rawThinTy)]
+    [locId 1, locId 2] (locId 0)
+    [(bbId 0, ⟨[.Validate (tadLoc 1) protect,
+        .Assign (.Deref (tadLd 1) mrOrderingTy) lessVal,
+        .Assign (tadLoc 0)
+          (.GetDiscriminant (.Deref (tadLd (if readThroughChild then 1 else 2)) mrOrderingTy))],
+      .Return, .Regular⟩)]
+  let main := mkFn
+    [(locId 0, u32Ty), (locId 1, tadU64Ty), (locId 2, tadI8Ty), (locId 3, tadU64Ty), (locId 4, unitType),
+     (locId 5, mrOrderingTy), (locId 6, rawThinTy), (locId 7, mrMutRefOrderingTy), (locId 8, tadI8Ty)]
+    [] (locId 0)
+    [(bbId 0, ⟨[.StorageLive (locId 1), .StorageLive (locId 2), .StorageLive (locId 3),
+        .StorageLive (locId 4), .StorageLive (locId 5), .StorageLive (locId 6),
+        .StorageLive (locId 7), .StorageLive (locId 8),
+        .Assign (tadLoc 5) lessVal,
+        .Assign (tadLoc 6) (.AddrOf (tadLoc 5) (.Raw .None)),
+        .Assign (tadLoc 7) (.AddrOf (.Deref (tadLd 6) mrOrderingTy) mrMutRefOrderingPtrTy)],
+      .Call (cFn 1) .Rust [.ByValue (tadLd 7), .ByValue (tadLd 6)] (tadLoc 8) (some (bbId 1)) none,
+      .Regular⟩),
+     (bbId 1, ⟨tadFinishScalar (tadLd 8) 1, .Intrinsic .Exit [] (tadLoc 4) none, .Regular⟩)]
+  mkProg [(fnId 0, main), (fnId 1, callee)]
+
+/-- The control family is anchored on the real case-`63` program: `mrProg63` IS
+`mrProg63With false true` (definitionally), so each control differs from it in exactly one bit. -/
+theorem mrProg63With_canonical : mrProg63With false true = mrProg63 := rfl
+
+/-- **Case `63` Tree Borrows causality (anti-fake-out)**: the `MachTB` UB on case `63` is caused
+SPECIFICALLY by the foreign read of the `FnEntry`-protected `Unique` (active) child:
+1. exact `TreeBorrowsMemory` reason `"Tree Borrows: foreign read of protected Unique reference"`;
+2. reading through the child `r` instead (a local access) returns `255` on BOTH `Mach` and `MachTB`;
+3. the same foreign read WITHOUT the `FnEntry` protector returns `255` on BOTH `Mach` and `MachTB`.
+No `if tb then .ub` shortcut can satisfy (2)/(3) while producing the case-`63` flip. Also pins the
+exact MiniRust reasons for the null (`104`) and one-past-the-end (`114`) pointer UB cells. -/
+theorem mrTad_case63_tree_borrows_causality :
+    mrRawStop true mrProg63 = some (.ub "Tree Borrows: foreign read of protected Unique reference") ∧
+    mrRun false (mrProg63With true true) = .okScalar 255 1 ∧
+    mrRun true (mrProg63With true true) = .okScalar 255 1 ∧
+    mrRun false (mrProg63With false false) = .okScalar 255 1 ∧
+    mrRun true (mrProg63With false false) = .okScalar 255 1 ∧
+    mrRawStop false mrProg104 = some (.ub "dereferencing pointer without provenance") ∧
+    mrRawStop true mrProg104 = some (.ub "dereferencing pointer without provenance") ∧
+    mrRawStop false mrProg114 = some (.ub "dereferencing pointer outside the bounds of its allocation") ∧
+    mrRawStop true mrProg114 = some (.ub "dereferencing pointer outside the bounds of its allocation") := by
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;> kernel_rfl
+
 /-- **F16 Companion 1 — Null `fn()` pointer difference (`case 37`)**:
 In pinned MiniRust `d821c6e3`, `Type.decodeM (.Ptr .FnPtr)` decodes 8 zero bytes to a null function
 pointer AND `checkValueM` accepts it (`checkPtrM` constrains only safe pointers `Ref`/`Box`),
@@ -918,9 +975,16 @@ run_cmd do
       `Anneal.Mir.TypeAssertDiscriminantBundle.tadClassOf,
       `Anneal.Mir.TypeAssertDiscriminantBundle.mrGateIdx,
       `Trusted.Rustc.V2026_06_01.MirSemantics.stepMirFn,
-      `Trusted.Rustc.V2026_08_01.MirSemantics.stepMirFn] do
+      `Trusted.Rustc.V2026_08_01.MirSemantics.stepMirFn,
+      -- Causal controls are evidence only and must never feed the observer.
+      ns ++ `mrProg63With] do
     if mrReach.contains forbidden then
       throwError "anti-contamination violation: mrTadObserve references forbidden {forbidden}"
+  -- Every TAD fixture program on the observation path must be reached (no silent bypass).
+  for req in [ns ++ `mrProg63, ns ++ `mrProg57, ns ++ `mrProg114, ns ++ `mrAbortDivProg,
+      ns ++ `mrAbortRetProg, ns ++ `mrCheckValidityM, ns ++ `mrDivergingPassProg] do
+    unless mrReach.contains req do
+      throwError "execution-path reachability failure: mrTadObserve does not reach {req}"
   -- Walker self-test: `mrTadToVerdict` does NOT reach `stepM`.
   if (defReachFrom (ns ++ `mrTadToVerdict)).contains `MiniRustSpec.Interp.stepM then
     throwError "reachability self-test failed: mrTadToVerdict reaches stepM"

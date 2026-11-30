@@ -40,6 +40,11 @@ rustc `8144389c895da997dbdecaa635e41d6a50be6ffd`):
 * `Miri.Interpreter.ValidityVisitor.visit` & `Miri.Memory.Validity.checkScalar`
 * `Miri.Interpreter.FloatOps.readBits` & `Miri.Interpreter.IntrinsicFloat.toIntegerChecked`
 
+Anti-fake-out evidence: `lmTad_case63_tree_borrows_causality` pins the case-`63` Tree Borrows UB
+to the vendored `ProtectedDisabled Unique` transition and shows that the one-bit controls (child
+read; unprotected foreign read) return `255` in BOTH modes; `lmTad_f2_assert_split_nonvacuity`
+pins the exact `ValidityVisitor.visit` rejection reason on every `assertSplit` cell and shows the
+same layouts are accepted under valid fills.
 ## Vendored Upstream Source Anchors (`lean-miri/UPSTREAM_PIN.json`)
 
 ```lean
@@ -1562,6 +1567,79 @@ def lmCheckAssertSplitCell (tb : Bool) (idx : Nat) : Bool :=
       | _ => false
     miriNop && validityRejects
 
+/-! ### Causal Controls (evidence only — never reached from `lmTadObserve`) -/
+
+/-- **Case `63` one-bit control family**: identical to `tadSetupCase63` except that the
+`discriminant_value` operand is the child `&mut Ordering` (local access) when
+`readThroughChild = true`, and the reborrow uses retag `mode` (`.FnEntry` = protected,
+`.Default` = unprotected). `tadSetupCase63Control false .FnEntry` IS `tadSetupCase63`
+(`tadSetupCase63Control_canonical`). -/
+def tadSetupCase63Control (readThroughChild : Bool) (mode : RetagPolicy.RetagMode)
+    (st0 : LmState) : Except LmFailure (Array (OpTy Provenance) × LmState) := do
+  let (raw, st) ← lmAllocate st0 1 1
+  let st ← lmStore st raw 1 255
+  let (mutRef, st) ← lmRetag st raw .reference lmFrozenFacts .Mutable mode true
+  let st ← lmStore st mutRef 1 255
+  match tadPtrOp
+      (if readThroughChild then mkRefLay tyRefOrdering else mkRawPtrLay tyRawConstOrdering)
+      (if readThroughChild then mutRef else raw) with
+  | .ok op => pure (#[op], st)
+  | .error e => .error (.step e)
+
+theorem tadSetupCase63Control_canonical : tadSetupCase63Control false .FnEntry = tadSetupCase63 :=
+  rfl
+
+/-- Structural Tree Borrows failure classifier for case `63`: runs unmodified
+`Intrinsics.eval "discriminant_value"` and returns `true` iff it faults with UB AND the vendored
+`BorrowTree` access status recorded by `tadBeforeMemoryRead` is
+`AccessFailure _ (TransitionError _ (ProtectedDisabled Unique))` (a protected active `&mut` being
+disabled by a foreign read). -/
+def tadCase63ProtectedDisabled (setup : LmState → Except LmFailure (Array (OpTy Provenance) × LmState))
+    (tb : Bool) : Bool :=
+  match setup (lmInit tb) with
+  | .ok (args, lm1) =>
+    match Intrinsics.eval tadIntrinsicHooks () "discriminant_value" #[tyOrdering] args
+        (tadDestOp layI8) (some 1) ⟨lm1, none⟩ with
+    | .error (.undefinedBehavior _) st1 =>
+      match st1.lm.ctx.pending with
+      | some (.treeAccess (.AccessFailure _ (.TransitionError _ (.ProtectedDisabled .Unique)))) => true
+      | _ => false
+    | _ => false
+  | .error _ => false
+
+/-- Expected `ValidityVisitor.visit` rejection reason for each `assertSplit` cell: exact message
+for `!`-typed fields (`never value` at the exact field path) and null references; field-path prefix
+for the `NonZero<u8>` niche failures; and `InvalidUninitBytes` (vendored `readImmediate`) for
+every uninit-fill cell. -/
+def lmAssertSplitReasonOk (r : Except StepError Unit) : Nat → Bool
+  | 26 => r == .error (.undefinedBehavior "validation: never value")
+  | 28 | 31 => r == .error (.undefinedBehavior "validation.1: never value")
+  | 36 | 43 => r == .error (.undefinedBehavior "validation: encountered a null reference")
+  | 35 => match r with | .error (.undefinedBehavior s) => s.startsWith "validation.0: " | _ => false
+  | 38 => match r with | .error (.undefinedBehavior s) => s.startsWith "validation.1.0: " | _ => false
+  | 48 | 53 | 56 | 92 | 93 | 94 =>
+    match r with | .error (.undefinedBehavior s) => s.startsWith "InvalidUninitBytes" | _ => false
+  | _ => false
+
+/-- Valid-fill control for each inhabited `assertSplit` layout whose validity is decidable from a
+uniform byte fill (`0x01` for the `NonZero<u8>` cells; `0x00` for the tag-at-zero enums): the SAME
+layout, under a valid fill, MUST be accepted by `ValidityVisitor.visit`. -/
+def lmAssertSplitValidControl? : Nat → Option LmFillMode
+  | 35 | 38 => some .oneByte
+  | 53 | 92 | 93 => some .zeroByte
+  | _ => none
+
+/-- Per-cell F2 non-vacuity: the split fill is rejected for the EXPECTED reason, and (where a
+uniform valid fill exists) the same layout under the valid fill is accepted. -/
+def lmAssertSplitNonVacuous (tb : Bool) (idx : Nat) : Bool :=
+  match lmAssertSplitSpec idx with
+  | none => false
+  | some (_, lay, fill) =>
+    lmAssertSplitReasonOk (lmTadValidateFill tb lay fill) idx &&
+    (match lmAssertSplitValidControl? idx with
+     | some f => lmTadValidateFill tb lay f == .ok ()
+     | none => true)
+
 /-! ## §6. Kernel-Checked `unroll_loops` Twins (`eq_src` Back to Unmodified Vendored Miri) -/
 
 unroll_loops tadGetAllocRawU := Miri.Memory.MemoryLifecycle.getAllocRaw fuel 0 with findGlobalU
@@ -1607,6 +1685,9 @@ unroll_loops lmTadValidateFillU := lmTadValidateFill fuel 0
   with lmAllocateU, lmStoreU, tadValidityHooksU
 unroll_loops lmCheckAssertSplitCellU := lmCheckAssertSplitCell fuel 0
   with tadEvalIntrinsicU, lmTadValidateFillU
+unroll_loops tadSetupCase63ControlU := tadSetupCase63Control fuel 0 with lmAllocateU, lmStoreU, lmRetagU
+unroll_loops tadCase63ProtectedDisabledU := tadCase63ProtectedDisabled fuel 0 with tadIntrinsicHooksU
+unroll_loops lmAssertSplitNonVacuousU := lmAssertSplitNonVacuous fuel 0 with lmTadValidateFillU
 
 /-! ## §7. Correspondence Theorems, Side Checks, Mode Sensitivity, & F1/F2/F10/F18 Companions -/
 
@@ -1757,6 +1838,48 @@ theorem lmTad_f2_assert_split_witness :
     exact h2
   all_goals kernel_rfl
 
+/-- **F2 split non-vacuity across ALL 13 `assertSplit` cells, BOTH modes**: unmodified
+`ValidityVisitor.visit` rejects each split fill for the EXPECTED reason
+(`lmAssertSplitReasonOk`: `never value` at the exact `!` field path for `26/28/31`, null reference
+for `36/43`, `NonZero<u8>` field path for `35/38`, vendored `readImmediate` `InvalidUninitBytes`
+for `48/53/56/92/93/94`), and for every inhabited layout with a uniform valid fill
+(`35, 38, 53, 92, 93`) the SAME layout under the valid fill is ACCEPTED — so the rejection is
+caused by the fill, not by a broken layout or harness. -/
+theorem lmTad_f2_assert_split_nonvacuity :
+    ∀ tb idx, idx < tadCaseCount → tadClassOf idx = .assertSplit →
+      lmAssertSplitNonVacuous tb idx = true := by
+  rw [lmAssertSplitNonVacuousU.eq_src]
+  have hTable :
+      (allTbModes.all fun tb => (List.range tadCaseCount).all fun idx =>
+        !(tadClassOf idx == .assertSplit) || lmAssertSplitNonVacuousU tb idx) = true := by
+    kernel_rfl
+  intro tb idx hi hc
+  have h1 := List.all_eq_true.mp hTable tb (allTbModes_complete tb)
+  have h2 := List.all_eq_true.mp h1 idx (List.mem_range.mpr hi)
+  rw [hc] at h2
+  exact h2
+
+/-- **Case `63` Tree Borrows causality (anti-fake-out)**: the `treeBorrows` UB on case `63` is
+caused SPECIFICALLY by vendored `BorrowTree` rejecting a foreign read of the `FnEntry`-protected
+`Unique` child:
+1. the recorded vendored access status is `TransitionError _ (ProtectedDisabled Unique)`;
+2. reading through the child `&mut` instead returns `255` in BOTH modes;
+3. the same foreign read with an UNPROTECTED (`.Default`) reborrow returns `255` in BOTH modes.
+A boolean `if tb then .ub` shortcut cannot satisfy (2)/(3). -/
+theorem lmTad_case63_tree_borrows_causality :
+    tadCase63ProtectedDisabled tadSetupCase63 true = true ∧
+    tadRunWithSetup true (tadSetupCase63Control true .FnEntry) "discriminant_value" #[tyOrdering] layI8 =
+      .okScalar 255 1 ∧
+    tadRunWithSetup false (tadSetupCase63Control true .FnEntry) "discriminant_value" #[tyOrdering] layI8 =
+      .okScalar 255 1 ∧
+    tadRunWithSetup true (tadSetupCase63Control false .Default) "discriminant_value" #[tyOrdering] layI8 =
+      .okScalar 255 1 ∧
+    tadRunWithSetup false (tadSetupCase63Control false .Default) "discriminant_value" #[tyOrdering] layI8 =
+      .okScalar 255 1 := by
+  rw [tadCase63ProtectedDisabledU.eq_src, tadSetupCase63U.eq_src, tadRunWithSetupU.eq_src,
+    tadSetupCase63ControlU.eq_src]
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩ <;> kernel_rfl
+
 /-- **F18 Companion — `&!` and `Box<!>` layout-inhabitedness vs `ValidityVisitor.visit`**:
 1. Unmodified `Intrinsics.eval "assert_inhabited"` succeeds on `&!` (`27`) and `Box<!>` (`96`)
    (`uninhabited = false`),
@@ -1865,6 +1988,17 @@ run_cmd do
       throwError "anti-contamination violation: lmTadObserve references forbidden {forbidden}"
     if valReach.contains forbidden then
       throwError "anti-contamination violation: lmTadValidateFill references forbidden {forbidden}"
+  -- Causal controls / expected-reason tables are evidence only and must never feed the observer.
+  for forbidden in [ns ++ `tadSetupCase63Control, ns ++ `tadCase63ProtectedDisabled,
+      ns ++ `lmAssertSplitReasonOk, ns ++ `lmAssertSplitValidControl?, ns ++ `lmAssertSplitNonVacuous,
+      ns ++ `lmCheckAssertSplitCell, ns ++ `lmAssertSplitSpec] do
+    if lmReach.contains forbidden then
+      throwError "anti-contamination violation: lmTadObserve references evidence-only {forbidden}"
+  -- Every LM fixture setup on the observation path must be reached (no silent bypass).
+  for req in [ns ++ `tadSetupCase63, ns ++ `tadRunArrOrdering, ns ++ `tadDerefPointer,
+      ns ++ `tadBeforeMemoryRead, ns ++ `tadIntrinsicHooks] do
+    unless lmReach.contains req do
+      throwError "execution-path reachability failure: lmTadObserve does not reach {req}"
   -- Walker self-test: `lmTadToVerdict` does NOT reach `Intrinsics.eval`.
   if (defReachFrom (ns ++ `lmTadToVerdict)).contains `Miri.Interpreter.Intrinsics.eval then
     throwError "reachability self-test failed: lmTadToVerdict reaches Intrinsics.eval"

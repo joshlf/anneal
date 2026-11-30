@@ -216,6 +216,42 @@ theorem tad_three_authority_mode_sensitivity_case63 :
     · rw [mrTad_mode_sensitivity_exact idx hi]; unfold tadCaseModeSensitive; simp
     · rw [lmTad_mode_sensitivity_exact idx hi]; unfold tadCaseModeSensitive; simp
 
+/-- **Cross-authority case-`63` causality**: in BOTH real authorities the Tree Borrows UB is the
+protector violation of a foreign read (MiniRust exact reason; vendored `BorrowTree`
+`ProtectedDisabled Unique`), and the SAME one-bit controls — reading through the child `&mut`, or
+dropping the `FnEntry` protector — return `Ordering::Less` (`255`) under Tree Borrows in both
+`MachTB` and vendored `BorrowTree`. Together with the frozen Trusted flip this rules out any
+`if tb then .ub` fake-out on any of the three sides of the case-`63` correspondence. -/
+theorem tad_case63_causality_both_authorities :
+    mrRawStop true mrProg63 =
+      some (.ub "Tree Borrows: foreign read of protected Unique reference") ∧
+    mrRun true (mrProg63With true true) = .okScalar 255 1 ∧
+    mrRun true (mrProg63With false false) = .okScalar 255 1 ∧
+    tadCase63ProtectedDisabled tadSetupCase63 true = true ∧
+    tadRunWithSetup true (tadSetupCase63Control true .FnEntry) "discriminant_value" #[tyOrdering] layI8 =
+      .okScalar 255 1 ∧
+    tadRunWithSetup true (tadSetupCase63Control false .Default) "discriminant_value" #[tyOrdering] layI8 =
+      .okScalar 255 1 ∧
+    mrProg63With false true = mrProg63 ∧
+    tadSetupCase63Control false .FnEntry = tadSetupCase63 :=
+  ⟨mrTad_case63_tree_borrows_causality.1, mrTad_case63_tree_borrows_causality.2.2.1,
+   mrTad_case63_tree_borrows_causality.2.2.2.2.1,
+   lmTad_case63_tree_borrows_causality.1, lmTad_case63_tree_borrows_causality.2.1,
+   lmTad_case63_tree_borrows_causality.2.2.2.1,
+   mrProg63With_canonical, tadSetupCase63Control_canonical⟩
+
+/-- **F2 split closure with non-vacuity**: on every `assertSplit` cell (both modes), Trusted and
+MiniRust abort, LeanMiri's dispatcher is a NOP while `ValidityVisitor.visit` rejects the fill, the
+rejection carries the EXPECTED reason, and (where a uniform valid fill exists) the same layout under
+the valid fill is accepted. -/
+theorem tad_assertSplit_nonvacuous_closure (tb : Bool) (idx : Nat) (hi : idx < tadCaseCount)
+    (hc : tadClassOf idx = .assertSplit) :
+    mrTadAuthority.verdict tb idx = some (.returns .abort) ∧
+    lmCheckAssertSplitCell tb idx = true ∧
+    lmAssertSplitNonVacuous tb idx = true := by
+  have h := tad_assertSplit_full_closure tb idx hi hc
+  exact ⟨h.1.trans (congrArg some h.2.1), h.2.2, lmTad_f2_assert_split_nonvacuity tb idx hi hc⟩
+
 /-! ## §2. First-Customer `zerocopy` Test Theorems (All 11 Intrinsics) -/
 
 /-- **First-customer `zerocopy` `byteorder` / `DstLayout` tests**:
@@ -486,7 +522,10 @@ theorem tad_lifted_companions :
     type_of% @tadBeforeMemoryRead_agrees_with_vendored_beforeMemoryRead ∧
     type_of% lmTad_f2_assert_split_witness ∧
     type_of% lmTad_f18_ref_and_box_never_split ∧
-    type_of% lmTad_f1_abort_and_f10_f16_companions :=
+    type_of% lmTad_f1_abort_and_f10_f16_companions ∧
+    type_of% mrTad_case63_tree_borrows_causality ∧
+    type_of% lmTad_case63_tree_borrows_causality ∧
+    type_of% lmTad_f2_assert_split_nonvacuity :=
   ⟨mrTad_ub_and_abort_reason_locks,
    mrTad_f16_null_fnPtr_and_nonZero_companion,
    mrTad_f16_decodeDiscriminant_vs_typeDecode_companion,
@@ -494,7 +533,10 @@ theorem tad_lifted_companions :
    @tadBeforeMemoryRead_agrees_with_vendored_beforeMemoryRead,
    lmTad_f2_assert_split_witness,
    lmTad_f18_ref_and_box_never_split,
-   lmTad_f1_abort_and_f10_f16_companions⟩
+   lmTad_f1_abort_and_f10_f16_companions,
+   mrTad_case63_tree_borrows_causality,
+   lmTad_case63_tree_borrows_causality,
+   lmTad_f2_assert_split_nonvacuity⟩
 
 /-! ## §3. Comprehensive `run_cmd` Anti-Forgery, Mutual Isolation, Reachability, & Axiom Audit -/
 
@@ -634,6 +676,20 @@ run_cmd do
     let pos ← mkAppM ``DualCorrespondenceBundle.mrPositive #[mkConst (tNs ++ `tadUnifiedDualBundle)]
     let p ← mkAppM ``PositiveWitness.p #[pos]
     mkAppM ``Fin.val #[p]
+  let elabT (stx : Term) : CommandElabM Expr := liftTermElabM do
+    let e ← Term.elabTerm stx none
+    Term.synthesizeSyntheticMVarsNoPostponing
+    instantiateMVars e
+  let mrChildTb ← elabT (← `(mrRun true (mrProg63With true true)))
+  let mrUnprotTb ← elabT (← `(mrRun true (mrProg63With false false)))
+  let lmChildTb ← elabT (← `(tadRunWithSetupU true (tadSetupCase63ControlU true .FnEntry)
+    "discriminant_value" #[tyOrdering] layI8))
+  let lmUnprotTb ← elabT (← `(tadRunWithSetupU true (tadSetupCase63ControlU false .Default)
+    "discriminant_value" #[tyOrdering] layI8))
+  let lmProtDisabled ← elabT (← `(tadCase63ProtectedDisabledU tadSetupCase63U true))
+  let lmNonVac53 ← elabT (← `(lmAssertSplitNonVacuousU true 53))
+  let mrOk255 : Expr := mkApp2 (mkConst (mrNs ++ `MrTadObs.okScalar)) (mkNatLit 255) (mkNatLit 1)
+  let lmOk255 : Expr := mkApp2 (mkConst (lmNs ++ `LmTadObs.okScalar)) (mkNatLit 255) (mkNatLit 1)
   let controls := controls ++
     [ eqCtl "Dual bundle mrPositive.p.val forged as 0 instead of 57"
         `bundleMrPosVal natTy bundleMrPosVal (mkNatLit 0) (mkNatLit 57),
@@ -644,7 +700,20 @@ run_cmd do
       eqCtl "LM verdict case 25 forged as some .returns .abort instead of some (.returns .unit)"
         `lmVerdict25 optTadObsTy
         (mkApp (mkConst (lmNs ++ `lmTadToVerdict)) (lmObsU false 25))
-        (someObs obsAbort) (someObs obsUnit) ]
+        (someObs obsAbort) (someObs obsUnit),
+      -- Case-63 causality: a `tb`-keyed fake-out would make these one-bit controls UB too.
+      eqCtl "MR case-63 child-read control under MachTB forged as UB instead of 255"
+        `mrCase63ChildTb mrObsTy mrChildTb (mkConst (mrNs ++ `MrTadObs.ub)) mrOk255,
+      eqCtl "MR case-63 unprotected foreign-read control under MachTB forged as UB instead of 255"
+        `mrCase63UnprotTb mrObsTy mrUnprotTb (mkConst (mrNs ++ `MrTadObs.ub)) mrOk255,
+      eqCtl "LM case-63 child-read control under BorrowTree forged as UB instead of 255"
+        `lmCase63ChildTb lmObsTy lmChildTb (mkConst (lmNs ++ `LmTadObs.ub)) lmOk255,
+      eqCtl "LM case-63 unprotected foreign-read control under BorrowTree forged as UB instead of 255"
+        `lmCase63UnprotTb lmObsTy lmUnprotTb (mkConst (lmNs ++ `LmTadObs.ub)) lmOk255,
+      eqCtl "LM case-63 vendored ProtectedDisabled(Unique) status forged as absent"
+        `lmCase63ProtDisabled boolTy lmProtDisabled (toExpr false) (toExpr true),
+      eqCtl "LM F2 case 53 non-vacuity (reason + valid-fill control) forged as false"
+        `lmF2NonVac53 boolTy lmNonVac53 (toExpr false) (toExpr true) ]
 
   let savedEnv ← getEnv
   let tryKernelAdd (d : Declaration) : CoreM (Option String) := do
@@ -679,21 +748,45 @@ run_cmd do
     | none => honestCount := honestCount + 1
     | some msg =>
       throwError "anti-forgery FAILURE: kernel rejected honest twin for {label}: {msg}"
-  unless rejectedCount ≥ 20 && rejectedCount == honestCount do
+  unless rejectedCount ≥ 26 && rejectedCount == honestCount do
     throwError "anti-forgery audit vacuous: rejected={rejectedCount}, honest={honestCount}"
 
-  -- 2. MUTUAL 3-WAY IMPORT ISOLATION across Bundle, MR, and LM!
-  let checkModuleImports (modName : Name) (forbiddenPrefixes : List Name) : CommandElabM Unit := do
-    let some idx := env.getModuleIdx? modName
-      | throwError "missing module {modName} in environment"
-    let mdata := env.header.moduleData[idx.toNat]!
-    for imp in mdata.imports do
+  -- 2. MUTUAL 3-WAY IMPORT ISOLATION across Bundle, MR, and LM — over the full TRANSITIVE
+  --    import closure of each module (a forbidden module smuggled in through an intermediate
+  --    import is caught), with walker self-tests.
+  let importClosure (root : Name) : CommandElabM (Array Name) := do
+    let mut seen : NameSet := {}
+    let mut order : Array Name := #[]
+    let mut todo : Array Name := #[root]
+    while !todo.isEmpty do
+      let m := todo.back!
+      todo := todo.pop
+      if seen.contains m then continue
+      seen := seen.insert m
+      order := order.push m
+      let some idx := env.getModuleIdx? m
+        | throwError "missing module {m} in environment"
+      for imp in env.header.moduleData[idx.toNat]!.imports do
+        unless seen.contains imp.module do todo := todo.push imp.module
+    return order
+  let checkModuleImports (modName : Name) (forbiddenPrefixes : List Name) : CommandElabM (Array Name) := do
+    let closure ← importClosure modName
+    for m in closure do
       for pref in forbiddenPrefixes do
-        if pref.isPrefixOf imp.module then
-          throwError "mutual import-isolation violation: {modName} imports forbidden {imp.module}"
-  checkModuleImports bNs [`MiniRustSpec, `Miri, `LeanMiriSpec]
-  checkModuleImports mrNs [`Miri, `LeanMiriSpec]
-  checkModuleImports lmNs [`MiniRustSpec]
+        if pref.isPrefixOf m then
+          throwError "mutual import-isolation violation: {modName} transitively imports forbidden {m}"
+    return closure
+  let bClosure ← checkModuleImports bNs [`MiniRustSpec, `Miri, `LeanMiriSpec]
+  let mrClosure ← checkModuleImports mrNs [`Miri, `LeanMiriSpec]
+  let lmClosure ← checkModuleImports lmNs [`MiniRustSpec]
+  -- Walker self-tests: the closures are genuinely transitive and non-vacuous.
+  unless mrClosure.contains `MiniRustSpec.Interp && mrClosure.contains bNs && mrClosure.contains `Trusted do
+    throwError "import-closure self-test failed: MR closure misses MiniRustSpec.Interp / Bundle / Trusted"
+  unless lmClosure.contains `Miri.Interpreter.Intrinsics && lmClosure.contains `Miri.Interpreter.ValidityVisitor &&
+      lmClosure.contains bNs do
+    throwError "import-closure self-test failed: LM closure misses vendored Miri / Bundle"
+  unless bClosure.contains `Trusted && !(bClosure.contains mrNs) && !(bClosure.contains lmNs) do
+    throwError "import-closure self-test failed: Bundle closure malformed"
 
   -- 3. DEFINITION-ONLY EXECUTION-PATH REACHABILITY & ANTI-CONTAMINATION across all 3 authorities!
   let defReachFrom (root : Name) : NameSet := Id.run do
