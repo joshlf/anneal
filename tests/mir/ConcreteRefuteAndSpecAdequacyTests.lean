@@ -100,7 +100,10 @@ Exercises `Anneal.Diag.ConcreteRefuteV2026` over genuine `V2026_06_01`
      zero shadowed base constants, zero dropped entries, and post-replay
      presence in the returned `Kernel.Environment`, so a declaration admitted
      under `set_option debug.skipKernelTC true` cannot pass.
-   - Self-tests 22 independent detectors (including real `withoutModifyingEnv`
+   - Rejects ANY command placed after this trailing gate (source-position
+     check: the gate summary marker occurs exactly once and only the closing
+     `end` follows it), so no declaration can escape the audit.
+   - Self-tests 24 independent detectors (including real `withoutModifyingEnv`
      + `addDecl` + `auditConst` probes for `sorryAx`, `Lean.ofReduceNat`,
      `Lean.ofReduceBool`, `Lean.trustCompiler`, real `V2026_08_01`
      `checkNoLeanModule` probe, `replayConstMapInto` ill-typed and shadowed-base
@@ -4150,7 +4153,7 @@ theorem test_modularClaim_refutes_branching_return_and_fault :
 Kernel-replays EVERY constant of BOTH `Anneal.Diag.ConcreteRefuteV2026` AND this
 test module into fresh import environments via `Lean.Kernel.Environment.replay`
 (checking zero shadowed base constants, zero dropped entries, and post-replay
-presence in the returned `Kernel.Environment`), self-tests 22 independent
+presence in the returned `Kernel.Environment`), self-tests 24 independent
 detectors with exact diagnostic fragments (`Classical.choice`, real
 `withoutModifyingEnv`+`addDecl`+`auditConst` probes for `sorryAx`,
 `Lean.ofReduceNat`, `Lean.ofReduceBool`, and `Lean.trustCompiler`, unsafe-rec
@@ -4631,8 +4634,36 @@ run_cmd do
       | throwError "audit self-test: Trusted.ITree.Diverges missing"
     let _ ← replayConstMapInto "self-test" theoryBase #[(``Trusted.ITree.Diverges, divCi)]
     pure ()
-  if (← selfTestCount.get) != 22 then
-    throwError "audit self-test: expected 22 detector self-tests, ran {← selfTestCount.get}"
+  -- Trailing-position check: this gate only audits constants that exist when
+  -- it runs, so ANY command placed after it (a theorem proved with
+  -- `Classical.em`, a `debug.skipKernelTC` theorem, ...) would escape every
+  -- check above. The gate summary marker must occur exactly once in the source
+  -- and be followed only by the closing `end` of the namespace. The marker is
+  -- assembled from pieces so this check's own code does not contain it.
+  let gateMarker : String := "GATE " ++ "PASSED: " ++ "selfTests="
+  let closingEnd : String := "end " ++ "Anneal.Mir.ConcreteRefuteAndSpecAdequacyTests"
+  let checkNothingAfterGate (src : String) : CommandElabM Unit := do
+    let parts := src.splitOn gateMarker
+    if parts.length != 2 then
+      throwError "audit: gate summary marker must occur exactly once (found {parts.length - 1})"
+    let afterMarker := parts.getLast!
+    let afterLine := (afterMarker.splitOn "\n").drop 1
+    let rest := "\n".intercalate afterLine
+    unless rest.trimAscii.toString == closingEnd do
+      throwError "audit: commands after the trailing gate escape the audit"
+  expectThrow "declaration after the trailing gate" "escape the audit"
+    (checkNothingAfterGate
+      ("run_cmd do\n  logInfo m!\"" ++ gateMarker ++ "1\"\n\n" ++
+        "theorem afterGate : (2 : Nat) + 2 = 5 := by decide +kernel\n\n" ++
+        closingEnd ++ "\n"))
+  expectThrow "duplicated gate summary marker" "must occur exactly once"
+    (checkNothingAfterGate
+      ("run_cmd do\n  logInfo m!\"" ++ gateMarker ++ "1\"\n" ++
+        "theorem afterGate : True := trivial\n" ++
+        "run_cmd Lean.logInfo m!\"" ++ gateMarker ++ "2\"\n" ++ closingEnd ++ "\n"))
+  checkNothingAfterGate (← getFileMap).source
+  if (← selfTestCount.get) != 24 then
+    throwError "audit self-test: expected 24 detector self-tests, ran {← selfTestCount.get}"
   -- Exact allowlists for `Anneal.Diag.ConcreteRefuteV2026`:
   let mirTreeQuotAllowed : List Name :=
     [ ``Anneal.Diag.ConcreteRefuteV2026.elim_cofix_unfold,
