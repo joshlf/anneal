@@ -1691,6 +1691,40 @@ expect('a2_proj_of_proj_binder', x.raw(), 'v2_proj_integrity')
 # V3: float overflow `1e1000` -> inf rejected by parse_float
 expect('a2_float_overflow_inf', b'{"meta":{"x":1e1000}}\n', 'v3_non_canonical_int')
 
+# ---------------- B3: application argument types ----------------
+def ax3(x, n, ty):
+    x.recs.append({'axiom': {'name': x.name(n), 'levelParams': [], 'type': ty, 'isUnsafe': False}})
+def b3_base():
+    x, nat, mk2 = nat_s1_s2()
+    return x, nat, x.c('S1'), x.c('S2'), mk2
+# Beta application whose lambda binder lies about the argument's type.
+x, nat, s1, s2, mk2 = b3_base()
+x.defn('bad', x.pi(s2, nat), x.lam(s2, x.app(x.lam(s1, x.proj('S1', 0, x.bv(0))), x.bv(0))))
+expect('b3_beta_binder_lie', x.raw(), 'v2_proj_integrity')
+# A definition taking S1 called with an axiom of type S2.
+x, nat, s1, s2, mk2 = b3_base(); ax3(x, 'ax', s2)
+x.defn('f', x.pi(s1, nat), x.lam(s1, x.proj('S1', 0, x.bv(0))))
+x.defn('bad', nat, x.app(x.c('f'), x.c('ax')))
+expect('b3_def_call_axiom_s2', x.raw(), 'v2_proj_integrity')
+# Higher-order helper `apply : (S1 -> Nat) -> S1 -> Nat` given an S2 axiom.
+x, nat, s1, s2, mk2 = b3_base(); ax3(x, 'ax', s2); fty = x.pi(s1, nat)
+x.defn('apply', x.pi(fty, x.pi(s1, nat)), x.lam(fty, x.lam(s1, x.app(x.bv(1), x.bv(0)))))
+x.defn('bad', nat, x.app(x.c('apply'), x.lam(s1, x.proj('S1', 0, x.bv(0))), x.c('ax')))
+expect('b3_higher_order_axiom_s2', x.raw(), 'v2_proj_integrity')
+# A definition whose value is stuck but whose declared type is S2.
+x, nat, s1, s2, mk2 = b3_base(); ax3(x, 'choice', x.pi(x.sort(x.succ(0)), x.bv(0)))
+x.defn('d2', s2, x.app(x.c('choice'), s2))
+x.defn('f', x.pi(s1, nat), x.lam(s1, x.proj('S1', 0, x.bv(0))))
+x.defn('bad', nat, x.app(x.c('f'), x.c('d2')))
+expect('b3_stuck_def_typed_s2_arg', x.raw(), 'v2_proj_integrity')
+# False-positive controls: well-typed calls, beta redex, and a call through
+# an alias-typed parameter.
+x, nat, s1, s2, mk2 = b3_base(); ax3(x, 'axS1', s1); x.defn('S1a', x.sort(x.succ(0)), s1)
+x.defn('f', x.pi(x.c('S1a'), nat), x.lam(x.c('S1a'), x.proj('S1', 0, x.bv(0))))
+x.defn('ok', nat, x.app(x.c('f'), x.c('axS1')))
+x.defn('ok2', nat, x.app(x.lam(s1, x.proj('S1', 0, x.bv(0))), x.app(x.c('S1.mk'), x.c('Nat.zero'))))
+expect('b3_well_typed_calls', x.raw())
+
 # ---------------- Real lean4export prefix: 0 findings, low latency --------
 real = open(sys.argv[1], 'rb').read()
 best = min((lambda t: (ct.validate_export_ndjson_strict(real), time.monotonic() - t)[1])(time.monotonic()) for _ in range(3))

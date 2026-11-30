@@ -10683,15 +10683,17 @@ def validate_export_ndjson_strict(
 
         pi_memo: dict[tuple[int, int], tuple[object, ...]] = {}
 
-        def peel_pi_type(ty_eid: int | None, nargs: int) -> tuple[object, ...]:
+        def peel_pi_type(ty_eid: int | None, nargs: int, domain: bool = False) -> tuple[object, ...]:
             """Weak-head reduce `ty_eid`, peeling `nargs` `forallE` binders
-            through `mdata`, `letE`, beta, and `def` aliases.
+            through `mdata`, `letE`, beta, and `def` aliases.  With `domain`,
+            the head of the next binder's domain is reported instead of the
+            codomain's head.
 
             Returns `("ind", name)`, `("exhausted",)`, or `("other",)`.
             """
             if ty_eid is None:
                 return ("other",)
-            mkey = (ty_eid, nargs)
+            mkey = (ty_eid, nargs * 2 + (1 if domain else 0))
             hit = pi_memo.get(mkey)
             if hit is not None:
                 return hit
@@ -10722,6 +10724,11 @@ def validate_export_ndjson_strict(
                 if k == "letE":
                     env = ((node[3], env), env, (env[2] if env is not None else 0) + 1)
                     term = node[4]
+                    continue
+                if k == "forallE" and not stack and remaining == 0 and domain:
+                    # Continue reducing the binder domain in the same env.
+                    domain = False
+                    term = node[2]
                     continue
                 if k == "forallE" and not stack and remaining > 0:
                     remaining -= 1
@@ -10816,6 +10823,20 @@ def validate_export_ndjson_strict(
             return fty
 
         def infer_scrut_inductive(scrut_eid: int, cid: int) -> tuple[object, ...]:
+            """Inductive head of the type of `scrut_eid` in binder context
+            `cid`: from its reduct, else from its syntactic head's declared
+            type (a definition's declared type is kernel-checked)."""
+            res = _infer_reduct_inductive(scrut_eid, cid)
+            if res[0] != "other":
+                return res
+            head_eid, head_args = get_app_spine(scrut_eid)
+            hnode = exprs.get(head_eid)
+            if (hnode is not None and hnode[0] == "const" and len(head_args) < 4096
+                    and names[hnode[1]] not in ctors):
+                return peel_pi_type(decl_type_root.get(names[hnode[1]]), len(head_args))
+            return res
+
+        def _infer_reduct_inductive(scrut_eid: int, cid: int) -> tuple[object, ...]:
             red = reduce_head(scrut_eid)
             if red[0] == "exhausted":
                 return ("exhausted",)
@@ -10841,6 +10862,40 @@ def validate_export_ndjson_strict(
                     return peel_pi_type(fty, 0)
             return ("other",)
 
+        structure_inds: set[tuple[tuple[str, str | int], ...]] = {
+            ex for ex, (_, iv) in inductives.items() if len(iv["ctors"]) == 1 and iv["numIndices"] == 0
+        }
+
+        def app_domain_inductive(fn_eid: int, cid: int) -> tuple[object, ...]:
+            """Inductive head of the domain that the argument of an
+            application with function part `fn_eid` is checked against."""
+            fnode = exprs.get(unwrap_mdata(fn_eid))
+            if fnode is None:
+                return ("other",)
+            if fnode[0] == "lam":
+                return peel_pi_type(fnode[2], 0)
+            # Prefer the declared type of a syntactic head (a definition's
+            # declared type is what its callers are checked against).
+            head_eid, head_args = get_app_spine(fn_eid)
+            hnode = exprs.get(head_eid)
+            if hnode is not None and hnode[0] == "const" and len(head_args) < 4096:
+                return peel_pi_type(decl_type_root.get(names[hnode[1]]), len(head_args), domain=True)
+            if hnode is not None and hnode[0] == "bvar" and len(head_args) < 4096:
+                binder = ctx_prefix(cid, hnode[1] + 1)
+                if len(binder) == hnode[1] + 1:
+                    return peel_pi_type(binder[-1], len(head_args), domain=True)
+                return ("other",)
+            red = reduce_head(fn_eid)
+            if red[0] == "exhausted":
+                return ("exhausted",)
+            if red[0] == "const":
+                return peel_pi_type(decl_type_root.get(red[1]), red[2], domain=True)  # type: ignore[arg-type]
+            if red[0] == "loose":
+                binder = ctx_prefix(cid, red[1] + 1)  # type: ignore[operator]
+                if len(binder) == red[1] + 1:  # type: ignore[operator]
+                    return peel_pi_type(binder[-1], red[2], domain=True)  # type: ignore[arg-type]
+            return ("other",)
+
         proj_seen: set[tuple[int, tuple[int, ...]]] = set()
         type_walk_ok = True
         for _, lineno, decl_ex, _, root_eids in all_decl_entries:
@@ -10850,8 +10905,6 @@ def validate_export_ndjson_strict(
             steps = 0
             while tstack:
                 cur_e, cid = tstack.pop()
-                if not expr_has_proj.get(cur_e, False):
-                    continue
                 key = (cur_e, ctx_prefix(cid, loose_range[cur_e]))
                 if key in proj_seen:
                     continue
@@ -10884,6 +10937,31 @@ def validate_export_ndjson_strict(
                             )
                     tstack.append((node[3], cid))
                 elif nk == "app":
+                    # Application arguments: a binder declared with a
+                    # structure type must not receive a value of a different
+                    # inductive type (otherwise a later projection of that
+                    # binder is ill typed while looking locally well typed).
+                    dom_res = app_domain_inductive(node[1], cid)
+                    if dom_res[0] == "exhausted":
+                        add_finding(
+                            "v2_proj_integrity", lineno,
+                            f"application type check in {_export_name_str(decl_ex)} exhausted fuel",
+                        )
+                    elif dom_res[0] == "ind" and dom_res[1] in structure_inds:
+                        arg_res = infer_scrut_inductive(node[2], cid)
+                        if arg_res[0] == "exhausted":
+                            add_finding(
+                                "v2_proj_integrity", lineno,
+                                f"application argument type check in {_export_name_str(decl_ex)} exhausted fuel",
+                            )
+                        elif arg_res[0] == "mismatch":
+                            add_finding("v2_proj_integrity", lineno, str(arg_res[1]))
+                        elif arg_res[0] == "ind" and arg_res[1] != dom_res[1]:
+                            add_finding(
+                                "v2_proj_integrity", lineno,
+                                f"application in {_export_name_str(decl_ex)} passes a "
+                                f"{_export_name_str(arg_res[1])} where {_export_name_str(dom_res[1])} is expected",
+                            )
                     tstack.append((node[1], cid))
                     tstack.append((node[2], cid))
                 elif nk == "mdata":
