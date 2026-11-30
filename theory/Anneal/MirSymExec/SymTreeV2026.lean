@@ -137,6 +137,8 @@ semantics: every theorem below is about `v2026Step` / `stepMirFn` on
   `symProgExecTreeUntil_execUntil`, `symProgExecTreeAt_sound`,
   caller-level loop rules `reachesOrCut_loop_nat_bounded`,
   `reachesOrCut_loop_nat_split`, `reachesOrCut_loop_acc`,
+  `reachesOrCut_loop_nat_var` / `symProgExecTreeUntil_loop_var` (explicit
+  rank-dependent budgets: bound `natSumBelow B (k + 1)` = `B 0 + … + B k`),
   `reachesDoneWithin_of_reachesOrCut_exists`, `symProgExecTreeCore_loop`,
   `symProgExecTreeUntil_loop`, `symProgExecTreeAt_loop`,
   `symProgExecTreeWith_loop`, `symProgExecTreeAtWith_loop`,
@@ -4825,6 +4827,64 @@ theorem reachesDoneWithin_of_reachesOrCut_exists {body : CapturedMir} {post : Mi
     exact ⟨k + m, reachesOrCut_false_iff.mp
       (reachesOrCut_of_stepsTo hSteps (reachesOrCut_false_iff.mpr hDone'))⟩
 
+/-- Sum of the per-rank budgets `B 0 + … + B (r - 1)` (`@Nat.rec`). -/
+def natSumBelow (B : Nat → Nat) (r : Nat) : Nat :=
+  @Nat.rec (fun _ => Nat) 0 (fun k acc => acc + B k) r
+
+theorem natSumBelow_succ (B : Nat → Nat) (r : Nat) :
+    natSumBelow B (r + 1) = natSumBelow B r + B r := rfl
+
+theorem natSumBelow_mono (B : Nat → Nat) {a b : Nat} (h : a ≤ b) :
+    natSumBelow B a ≤ natSumBelow B b := by
+  induction h with
+  | refl => exact Nat.le_refl _
+  | step _ ih => exact Nat.le_trans ih (Nat.le_add_right _ _)
+
+/-- **Rank-indexed loop rule with EXPLICIT variable per-iteration budgets**:
+if every invariant state of rank `k` returns or reaches an invariant state of
+strictly smaller rank within `B k` steps (e.g. a loop body cutting a looped
+callee whose step count depends on `k`), then every invariant state of rank
+`k` returns within `B 0 + … + B k` (`natSumBelow B (k + 1)`) steps. Unlike the
+`Acc` rules, the step bound is kept. -/
+theorem reachesOrCut_loop_nat_var {body : CapturedMir} {post : MirOutcome → Prop}
+    (Inv : Nat → MachineState → Prop) (B : Nat → Nat)
+    (hStep : ∀ k s, Inv k s →
+      ReachesOrCutWithinV2026 body post (fun s' => ∃ k', k' < k ∧ Inv k' s') (B k) s) :
+    ∀ k s, Inv k s → ReachesDoneWithinV2026 body post (natSumBelow B (k + 1)) s := by
+  have aux : ∀ (n k : Nat) (s : MachineState), k < n → Inv k s →
+      ReachesDoneWithinV2026 body post (natSumBelow B (k + 1)) s := by
+    intro n
+    induction n with
+    | zero => exact fun _ _ hLt _ => False.elim (Nat.not_lt_zero _ hLt)
+    | succ n ih =>
+      intro k s hLt hInv
+      have h := reachesDoneWithin_of_reachesOrCut (m := natSumBelow B k) (hStep k s hInv)
+        (fun s' hs' => match hs' with
+          | ⟨k', hk', hInv'⟩ =>
+            ReachesDoneWithinV2026.mono (natSumBelow_mono B hk')
+              (ih k' s' (Nat.lt_of_lt_of_le hk' (Nat.le_of_lt_succ hLt)) hInv'))
+      rw [natSumBelow_succ, Nat.add_comm]
+      exact h
+  exact fun k s hInv => aux (k + 1) k s (Nat.lt_succ_self k) hInv
+
+/-- `reachesOrCut_loop_nat_var` fed by per-iteration checkpointed Stage-A trees
+(cut lists may depend on the rank, e.g. a cut carrying the budget of a looped
+callee at that rank). -/
+theorem symProgExecTreeUntil_loop_var {cfg : SymConfig} {base : Memory}
+    (hMem : SymMemCompat cfg base) (stop : SymProg → Bool) {post : MirOutcome → Prop}
+    (Inv : Nat → MachineState → Prop) (B : Nat → Nat)
+    (hIter : ∀ k s, Inv k s →
+      ∃ (cuts : List SymCallCut) (fuel : Nat) (p : SymProg) (env : SymEnv),
+        s = p.toMachineStateOver base env ∧
+        fuel + (symProgExecTreeUntil cfg cuts stop fuel p).maxCutSteps ≤ B k ∧
+        SymTreeHolds cfg base post (fun s' => ∃ k', k' < k ∧ Inv k' s') env
+          (symProgExecTreeUntil cfg cuts stop fuel p)) :
+    ∀ k s, Inv k s → ReachesDoneWithinV2026 cfg.body post (natSumBelow B (k + 1)) s := by
+  refine reachesOrCut_loop_nat_var Inv B (fun k s hInv => ?_)
+  obtain ⟨cuts, fuel, p, env, hs, hB, hH⟩ := hIter k s hInv
+  subst hs
+  exact ReachesOrCutWithinV2026.mono hB (symTreeHolds_sound hMem rfl hH)
+
 /-- **General accessible-order caller loop rule (`ReachesOrCutWithinV2026`)**:
 constructive `@Acc.rec` loop rule for ANY accessible relation `R : α → α → Prop`
 (e.g. `Lex2Lt` nested loops, `CnfOrd`, or `Nat`) AND variable per-state step
@@ -5199,7 +5259,11 @@ The canaries check, by kernel reduction and against the real trusted machine:
 9. Caller-level loop whose body is a cut call: each iteration of `loop_call`
    is one checkpointed Stage-A tree cutting `dec`; `symProgExecTreeUntil_loop`
    closes the loop end to end for every `u8` input
-   (`canary_loopCall_execWithinSteps`). -/
+   (`canary_loopCall_execWithinSteps`).
+10. Quadratic nested loop cutting a looped callee with a rank-dependent budget
+    (B3): `canary_loopCountDown_execWithinSteps` (`Acc`, `∃ N`) and, with the
+    bound kept, `canary_loopCountDown_execWithinSteps_bound`
+    (`Σ_{k ≤ n} (5 + (k * 3 + 3))` steps via `symProgExecTreeUntil_loop_var`). -/
 
 /-- `u8` layout. -/
 def canaryU8Layout : TypeLayout :=
@@ -7343,6 +7407,78 @@ def canaryLoopCDInv (k : Nat) (st : MachineState) : Prop :=
         (.init (.scalar (.const ⟨0, 1⟩)))).toMachineStateOver
         (symEntryMemory canaryLoopCountDownCfg) (fun _ => k))
 
+private theorem canaryLoopCD_iterMax_le (act : Option CapturedMir) (tmp : SymSlot) (k : Nat) :
+    5 + (canaryLoopCDIterTree act (canaryIn 0) tmp (k * 3 + 3)).maxCutSteps ≤ 5 + (k * 3 + 3) := by
+  show 5 + natMax 0 (natMax ((k * 3 + 3) + 0) 0) ≤ 5 + (k * 3 + 3)
+  exact Nat.add_le_add_left (natMax_le (Nat.zero_le _)
+    (natMax_le (Nat.le_of_eq (Nat.add_zero _)) (Nat.zero_le _))) 5
+
+set_option maxHeartbeats 5000 in
+/-- One iteration of `loop_countdown` at rank `k`: a checkpointed Stage-A tree
+(cutting `count_down(k)` with budget `k * 3 + 3`) fitting in `5 + (k * 3 + 3)`
+steps and discharged with checkpoint "invariant at a smaller rank". -/
+theorem canaryLoopCD_iter (k : Nat) (s : MachineState) (hInv : canaryLoopCDInv k s) :
+    ∃ (cuts : List SymCallCut) (fuel : Nat) (p : SymProg) (env : SymEnv),
+      s = p.toMachineStateOver (symEntryMemory canaryLoopCountDownCfg) env ∧
+      fuel + (symProgExecTreeUntil canaryLoopCountDownCfg cuts canaryCountDownStop fuel
+        p).maxCutSteps ≤ 5 + (k * 3 + 3) ∧
+      SymTreeHolds canaryLoopCountDownCfg (symEntryMemory canaryLoopCountDownCfg)
+        (mirNormalPost (fun v _ => v = .scalar ⟨0, 1⟩))
+        (fun s' => ∃ k', k' < k ∧ canaryLoopCDInv k' s') env
+        (symProgExecTreeUntil canaryLoopCountDownCfg cuts canaryCountDownStop fuel p) := by
+  have hMem := symMemCompat_entry canaryLoopCountDownCfg
+  have hCD := canaryCountDown_depContract_for canaryLoopCountDownBody hMem
+  obtain ⟨hkLt, hForm⟩ := hInv
+  cases hForm with
+  | inl hs =>
+    refine ⟨[canaryCountDownCut (k * 3 + 3)], 5, canaryLoopCDHdr none (canaryIn 0) .dead,
+      fun _ => k, hs, ?_, ?_⟩
+    · rw [canaryLoopCD_iter_none 0 (k * 3 + 3)]
+      exact canaryLoopCD_iterMax_le none .dead k
+    rw [canaryLoopCD_iter_none 0 (k * 3 + 3)]
+    refine .branch trivial (symAltsHold_cons ?_ (symAltsHold_cons ?_ symAltsHold_nil))
+    · intro _
+      exact .ret trivial rfl
+    · intro hNe
+      cases k with
+      | zero => exact False.elim (hNe 0 (List.Mem.head _) rfl)
+      | succ m =>
+        have hmLt : m < 256 := Nat.lt_trans (Nat.lt_succ_self m) hkLt
+        have hPre : condsHold (fun _ => m + 1) (canaryDecPre (canaryIn 0)) :=
+          ⟨⟨⟨(by decide : (1 : Nat) ≠ 0), rfl⟩, Nat.succ_le_succ (Nat.zero_le m), hmLt⟩, trivial⟩
+        refine SymTreeHolds.callCut_of_depContract hCD (Nat.le_refl _) rfl rfl trivial trivial
+          hkLt (.cont hPre ⟨m, Nat.lt_succ_self m, hmLt, Or.inr ?_⟩)
+        unfold SymProg.toMachineStateOver SymProg.toMemoryOver SymFrame.eval symSlotsEval
+          canaryLoopCDHdr
+        dsimp only [List.map, SymSlot.eval, SymVal.eval]
+        rw [canaryCountDownDec_eval_succ (fun _ => m + 1) rfl hmLt]
+        rfl
+  | inr hs =>
+    refine ⟨[canaryCountDownCut (k * 3 + 3)], 5,
+      canaryLoopCDHdr (some canaryLoopCountDownBody) (canaryIn 0)
+        (.init (.scalar (.const ⟨0, 1⟩))),
+      fun _ => k, hs, ?_, ?_⟩
+    · rw [canaryLoopCD_iter_some 0 (k * 3 + 3)]
+      exact canaryLoopCD_iterMax_le _ _ k
+    rw [canaryLoopCD_iter_some 0 (k * 3 + 3)]
+    refine .branch trivial (symAltsHold_cons ?_ (symAltsHold_cons ?_ symAltsHold_nil))
+    · intro _
+      exact .ret trivial rfl
+    · intro hNe
+      cases k with
+      | zero => exact False.elim (hNe 0 (List.Mem.head _) rfl)
+      | succ m =>
+        have hmLt : m < 256 := Nat.lt_trans (Nat.lt_succ_self m) hkLt
+        have hPre : condsHold (fun _ => m + 1) (canaryDecPre (canaryIn 0)) :=
+          ⟨⟨⟨(by decide : (1 : Nat) ≠ 0), rfl⟩, Nat.succ_le_succ (Nat.zero_le m), hmLt⟩, trivial⟩
+        refine SymTreeHolds.callCut_of_depContract hCD (Nat.le_refl _) rfl rfl trivial trivial
+          hkLt (.cont hPre ⟨m, Nat.lt_succ_self m, hmLt, Or.inr ?_⟩)
+        unfold SymProg.toMachineStateOver SymProg.toMemoryOver SymFrame.eval symSlotsEval
+          canaryLoopCDHdr
+        dsimp only [List.map, SymSlot.eval, SymVal.eval]
+        rw [canaryCountDownDec_eval_succ (fun _ => m + 1) rfl hmLt]
+        rfl
+
 set_option maxHeartbeats 5000 in
 /-- **Modular quadratic nested-loop canary (`symProgExecTreeUntil_loop_acc` +
 `SymDepCalleeContract`)**: outer loop `loop_countdown(n)` cuts the looped
@@ -7356,64 +7492,42 @@ theorem canary_loopCountDown_execWithinSteps (n : Nat) (hLt : n < 256) :
       (initMachineStateWithCallees canaryLoopCountDownBody [.scalar ⟨n, 1⟩] [canaryCountDownBody])
       (mirNormalPost (fun v _ => v = .scalar ⟨0, 1⟩)) := by
   have hMem := symMemCompat_entry canaryLoopCountDownCfg
-  have hCD := canaryCountDown_depContract_for canaryLoopCountDownBody hMem
   have hLoop := symProgExecTreeUntil_loop_acc (R := fun a b : Nat => a < b)
     (cfg := canaryLoopCountDownCfg) hMem canaryCountDownStop
     (post := mirNormalPost (fun v _ => v = .scalar ⟨0, 1⟩))
-    canaryLoopCDInv (fun k s hInv => ?_)
-  · have hEntry : canaryLoopCDInv n
-        ((symProgEntry canaryLoopCountDownCfg [.scalar (canaryIn 0)]).toMachineStateOver
-          (symEntryMemory canaryLoopCountDownCfg) (fun _ => n)) :=
-      ⟨hLt, Or.inl (by rw [canaryLoopCD_entry_eq])⟩
-    obtain ⟨N, hDone⟩ := hLoop n (natLt_acc n) _ hEntry
-    have hExec := symProgEntry_execWithinSteps_of_reachesDone hDone
-    exact ⟨⟨N, hExec⟩, mirWpConverges_of_reachesDoneWithinV2026 hExec⟩
-  · obtain ⟨hkLt, hForm⟩ := hInv
-    cases hForm with
-    | inl hs =>
-      refine ⟨[canaryCountDownCut (k * 3 + 3)], 5, canaryLoopCDHdr none (canaryIn 0) .dead,
-        fun _ => k, hs, ?_⟩
-      rw [canaryLoopCD_iter_none 0 (k * 3 + 3)]
-      refine .branch trivial (symAltsHold_cons ?_ (symAltsHold_cons ?_ symAltsHold_nil))
-      · intro _
-        exact .ret trivial rfl
-      · intro hNe
-        cases k with
-        | zero => exact False.elim (hNe 0 (List.Mem.head _) rfl)
-        | succ m =>
-          have hmLt : m < 256 := Nat.lt_trans (Nat.lt_succ_self m) hkLt
-          have hPre : condsHold (fun _ => m + 1) (canaryDecPre (canaryIn 0)) :=
-            ⟨⟨⟨(by decide : (1 : Nat) ≠ 0), rfl⟩, Nat.succ_le_succ (Nat.zero_le m), hmLt⟩, trivial⟩
-          refine SymTreeHolds.callCut_of_depContract hCD (Nat.le_refl _) rfl rfl trivial trivial
-            hkLt (.cont hPre ⟨m, Nat.lt_succ_self m, hmLt, Or.inr ?_⟩)
-          unfold SymProg.toMachineStateOver SymProg.toMemoryOver SymFrame.eval symSlotsEval
-            canaryLoopCDHdr
-          dsimp only [List.map, SymSlot.eval, SymVal.eval]
-          rw [canaryCountDownDec_eval_succ (fun _ => m + 1) rfl hmLt]
-          rfl
-    | inr hs =>
-      refine ⟨[canaryCountDownCut (k * 3 + 3)], 5,
-        canaryLoopCDHdr (some canaryLoopCountDownBody) (canaryIn 0)
-          (.init (.scalar (.const ⟨0, 1⟩))),
-        fun _ => k, hs, ?_⟩
-      rw [canaryLoopCD_iter_some 0 (k * 3 + 3)]
-      refine .branch trivial (symAltsHold_cons ?_ (symAltsHold_cons ?_ symAltsHold_nil))
-      · intro _
-        exact .ret trivial rfl
-      · intro hNe
-        cases k with
-        | zero => exact False.elim (hNe 0 (List.Mem.head _) rfl)
-        | succ m =>
-          have hmLt : m < 256 := Nat.lt_trans (Nat.lt_succ_self m) hkLt
-          have hPre : condsHold (fun _ => m + 1) (canaryDecPre (canaryIn 0)) :=
-            ⟨⟨⟨(by decide : (1 : Nat) ≠ 0), rfl⟩, Nat.succ_le_succ (Nat.zero_le m), hmLt⟩, trivial⟩
-          refine SymTreeHolds.callCut_of_depContract hCD (Nat.le_refl _) rfl rfl trivial trivial
-            hkLt (.cont hPre ⟨m, Nat.lt_succ_self m, hmLt, Or.inr ?_⟩)
-          unfold SymProg.toMachineStateOver SymProg.toMemoryOver SymFrame.eval symSlotsEval
-            canaryLoopCDHdr
-          dsimp only [List.map, SymSlot.eval, SymVal.eval]
-          rw [canaryCountDownDec_eval_succ (fun _ => m + 1) rfl hmLt]
-          rfl
+    canaryLoopCDInv (fun k s hInv =>
+      match canaryLoopCD_iter k s hInv with
+      | ⟨cuts, fuel, p, env, hs, _, hH⟩ => ⟨cuts, fuel, p, env, hs, hH⟩)
+  have hEntry : canaryLoopCDInv n
+      ((symProgEntry canaryLoopCountDownCfg [.scalar (canaryIn 0)]).toMachineStateOver
+        (symEntryMemory canaryLoopCountDownCfg) (fun _ => n)) :=
+    ⟨hLt, Or.inl (by rw [canaryLoopCD_entry_eq])⟩
+  obtain ⟨N, hDone⟩ := hLoop n (natLt_acc n) _ hEntry
+  have hExec := symProgEntry_execWithinSteps_of_reachesDone hDone
+  exact ⟨⟨N, hExec⟩, mirWpConverges_of_reachesDoneWithinV2026 hExec⟩
+
+set_option maxHeartbeats 5000 in
+/-- **Explicit quadratic bound** for the same nested loop
+(`symProgExecTreeUntil_loop_var`): `loop_countdown(n)` returns `0_u8` within
+`Σ_{k ≤ n} (5 + (k * 3 + 3))` trusted steps — the variable per-iteration
+budget of the cut looped callee is kept, not existentially discarded. -/
+theorem canary_loopCountDown_execWithinSteps_bound (n : Nat) (hLt : n < 256) :
+    ExecWithinStepsV2026 canaryLoopCountDownBody [.scalar ⟨n, 1⟩] [canaryCountDownBody]
+      (mirNormalPost (fun v _ => v = .scalar ⟨0, 1⟩))
+      (natSumBelow (fun k => 5 + (k * 3 + 3)) (n + 1)) := by
+  have hLoop := symProgExecTreeUntil_loop_var (cfg := canaryLoopCountDownCfg)
+    (symMemCompat_entry canaryLoopCountDownCfg) canaryCountDownStop
+    (post := mirNormalPost (fun v _ => v = .scalar ⟨0, 1⟩))
+    canaryLoopCDInv (fun k => 5 + (k * 3 + 3)) canaryLoopCD_iter
+  have hEntry : canaryLoopCDInv n
+      ((symProgEntry canaryLoopCountDownCfg [.scalar (canaryIn 0)]).toMachineStateOver
+        (symEntryMemory canaryLoopCountDownCfg) (fun _ => n)) :=
+    ⟨hLt, Or.inl (by rw [canaryLoopCD_entry_eq])⟩
+  exact symProgEntry_execWithinSteps_of_reachesDone (hLoop n _ hEntry)
+
+/-- The explicit bound evaluates (e.g. `n = 3`: `8 + 11 + 14 + 17 = 50` steps). -/
+theorem canary_loopCountDown_bound_3 :
+    natSumBelow (fun k => 5 + (k * 3 + 3)) (3 + 1) = 50 := rfl
 
 /-! ### Setup prefix + site-aware fresh-variable loop (`symProgExecTreeAt_loop`) -/
 
