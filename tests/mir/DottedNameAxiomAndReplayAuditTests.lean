@@ -152,6 +152,15 @@ FIXTURES = [
      "public theorem pubT : True := trivial\n@[simp] public theorem pubS : pubF = pubF := rfl\n", []),
     ("v4_auto", "Proof.Auto", "def fa (x : Nat := by exact 1) : Nat := x\n", []),
     ("v4_auto_missing", "Proof.AutoMissing", "def missAuto : Type := autoParam Nat Lean.Syntax.missing\n", []),
+    ("claim_def", "Anneal.ClaimDef", "def secret : Nat := 1\n", []),
+    ("claim_stmt", "Proof.ClaimStmt", "import Anneal.ClaimDef\ntheorem leak : secret = 1 := rfl\n", ["claim_def"]),
+    ("claim_ok", "Proof.ClaimOk", "import Anneal.ClaimDef\ntheorem okc : (1 : Nat) = 1 := (fun _ => rfl) secret\n", ["claim_def"]),
+    ("test_ax_a", "Proof.TestAxA", "axiom tA : True\ntheorem selfA : True := tA\n", []),
+    ("test_ax_b", "TestMod.AxB", "import Proof.TestAxA\ntheorem useA : True := tA\n", ["test_ax_a"]),
+    ("asm_ax", "Assumptions.Ax", "axiom asm : True\n", []),
+    ("vf_assume", "Verify.Assume", "import Trusted.VerificationResult\nimport Assumptions.Ax\n"
+     "theorem Verify.Assume.verified : Trusted.VerificationResult.VerificationResult := (fun _ => .ok) asm\n",
+     ["vf_stub", "asm_ax"]),
     ("vf_stub", "Trusted.VerificationResult", "namespace Trusted.VerificationResult\ninductive VerificationResult : Prop where | ok\nend Trusted.VerificationResult\n", []),
     ("vf_spoof_quot", "Verify.SpoofQuot", "import Proof.SpoofQuot\ntheorem Verify.SpoofQuot.verified : True := trivial\n", ["v1_spoof_quot"]),
     ("vf_spoof_choice", "Verify.SpoofChoice", "import Proof.SpoofChoice\ntheorem Verify.SpoofChoice.verified : True := trivial\n", ["v1_spoof_choice"]),
@@ -350,15 +359,24 @@ def tb_down_fields(label, arts, fields, needle=None):
     return line + (" UNEXPECTED_FAIL" if needle is None else "")
 
 
-def tb_verify(label, vf_label, needle=None, provisional=False, ok=False, extra_paths=None):
+def tb_verify(label, vf_label, needle=None, provisional=False, ok=False, extra_paths=None,
+              allow_assumptions=False, sources=None):
     mod, _, deps = FIX[vf_label]
     sp = list(extra_paths) if extra_paths is not None else [str(FX / vf_label)] + [str(FX / d) for d in deps]
     req = {"mode": "verify-audit", "sysroot": str(SYS),
            "searchPath": sp,
-           "verifyModules": [mod], "allowAssumptions": False, "allowProvisionalNative": provisional}
+           "verifyModules": [mod], "allowAssumptions": allow_assumptions, "allowProvisionalNative": provisional}
+    if sources is not None:
+        PF.mkdir(mode=0o700, exist_ok=True)
+        req["sources"] = []
+        for smod, stext in sources:
+            spath = PF / f"vf_{label}_{smod}.lean"
+            spath.write_text(stext)
+            req["sources"].append([smod, str(spath)])
     rc, res = run_binary("TrustedBoundary", label, req)
     if res.get("ok"):
-        return f"TBV {label}: rc=0 ok" + ("" if ok else " UNEXPECTED_PASS")
+        items = [(i["item"], i["status"], i["assumptions"]) for i in res["result"]["items"]]
+        return f"TBV {label}: rc=0 ok items={items}" + ("" if ok else " UNEXPECTED_PASS")
     msg = res["message"]
     return f"TBV {label}: rc={rc} policy tag={tb_tag(msg)}\n  why={needle_in(msg, needle)}" + (" UNEXPECTED_FAIL" if ok else "")
 
@@ -497,6 +515,31 @@ def build_jobs():
         r_arts = [fx_art("v3_res_base"), fx_art("v3_res_a"), forge_art(f"v3_res_{vtag}", "ResB.Mod")]
         add(lambda vtag=vtag, r_arts=r_arts, oneedle=oneedle: oea_case(f"v3_res_{vtag}", r_arts, res_mods, oneedle))
         add(lambda vtag=vtag, r_arts=r_arts: tb_case(f"v3_res_{vtag}", r_arts, res_mods, "stored declaration differs from inventory rf.eq_1", roles=("theory",)))
+    # Claim-module statement/proof origin separation, file-local test axioms,
+    # and `verify-audit` assumption gating and source preflight.
+    add(lambda: tb_down_fields("v3_claim_stmt_theory", [fx_art("claim_def"), fx_art("claim_stmt")],
+                               {"theory": ["Anneal.ClaimDef"], "claimModules": ["Proof.ClaimStmt"]},
+                               "theorem statement of leak depends on untrusted theory declaration secret from Anneal.ClaimDef"))
+    add(lambda: tb_down_fields("pos_claim_proof_only", [fx_art("claim_def"), fx_art("claim_ok")],
+                               {"theory": ["Anneal.ClaimDef"], "claimModules": ["Proof.ClaimOk"]}))
+    add(lambda: tb_down_fields("v3_test_foreign_axiom", [fx_art("test_ax_a"), fx_art("test_ax_b")],
+                               {"testModules": ["Proof.TestAxA", "TestMod.AxB"]},
+                               "useA in TestMod.AxB depends on foreign axiom tA from Proof.TestAxA"))
+    add(lambda: tb_down_fields("pos_test_local_axiom", [fx_art("test_ax_a")], {"testModules": ["Proof.TestAxA"]}))
+    add(lambda: tb_verify("vf_assume_denied", "vf_assume",
+                          "depends on assumption axiom asm from Assumptions.Ax (conditional verification requires allow_assumptions)"))
+    add(lambda: tb_verify("vf_assume_allowed", "vf_assume", ok=True, allow_assumptions=True))
+    add(lambda: tb_verify("vf_sources_eval", "vf_honest_cert", "unsupported command Lean.Parser.Command.eval",
+                          sources=[("Proof.SrcEval", "#eval 1\n")]))
+    add(lambda: tb_verify("vf_sources_dotted", "vf_honest_cert", "[malformedModuleName] invalid source module",
+                          sources=[("Proof.«a.b»", "theorem t : True := trivial\n")]))
+    add(lambda: tb_verify("vf_sources_ok", "vf_honest_cert", ok=True, sources=[("Proof.SrcOk", "theorem t : True := trivial\n")]))
+    add(lambda: oea_case("req_unknown_key", *single("honest_base"), "unknown olean-audit request field axiomz",
+                         extra={"axiomz": []}))
+    add(lambda: oea_case("req_toolchain_module", single("honest_base")[0], ["Proof.HonestBase", "Init.Fake"],
+                         "[moduleProvenanceSpoofed] toolchain-named module Init.Fake listed in audited modules"))
+    add(lambda: oea_case("v4_mod_missing_parts", [["Proof.ModHonest", [[fx_art("v4_mod_honest")[1][0][0]], []]]],
+                         ["Proof.ModHonest"], "exists but was omitted from the artifacts"))
     # Sibling scope of an identical reserved-theorem copy: a strict `theory`
     # module may only share `rf.eq_1` with strict siblings (never with a
     # `trusted` first writer), while a `test` module may share it with any
@@ -1576,7 +1619,7 @@ private def runLiveSuite : IO Unit := do
   IO.println s!"tmp_clean={!stillExists}"
 
 /--
-info: PY_fixtures: compiled=68 clean=true
+info: PY_fixtures: compiled=75 clean=true
 OEA_parse_grid: n=52 B=11 U=3 M=0 rejected=38
 OEA_v1_structured: spoofNe=true sameRender=true spoofWellFormed=false
 OEA_admission: n=26 bad=#[]
@@ -1767,7 +1810,7 @@ OEA v2_at_kernel: rc=1 policy
 TB v2_at_kernel: audit=malformedDeclName theory=malformedDeclName
   why=malformed declaration name Lean.Name.mkStr (Lean.Name.mkNum
       `useMapped._at_._private.Proof.AtHelper 0)
-TBV vf_honest_cert: rc=0 ok
+TBV vf_honest_cert: rc=0 ok items=[('HonestCert', 'VerifiedUnconditional', [])]
 TBV vf_dotted_mod_imp: rc=1 policy tag=malformedModuleName
   why=malformed loaded module name
 OEA pos_scalars: rc=0 ok replay=True axioms=[] companions=0
@@ -1830,6 +1873,30 @@ OEA v3_res_circ: rc=1 policy inventoryMismatch=1
   why=kernel environment differs from the module inventory
 TB v3_res_circ: theory=-
   why=stored declaration differs from inventory rf.eq_1
+TBD v3_claim_stmt_theory: rc=1 policy tag=-
+  why=theorem statement of leak depends on untrusted theory declaration secret
+      from Anneal.ClaimDef
+TBD pos_claim_proof_only: rc=0 ok
+TBD v3_test_foreign_axiom: rc=1 policy tag=-
+  why=useA in TestMod.AxB depends on foreign axiom tA from Proof.TestAxA
+TBD pos_test_local_axiom: rc=0 ok
+TBV vf_assume_denied: rc=1 policy tag=-
+  why=depends on assumption axiom asm from Assumptions.Ax (conditional
+      verification requires allow_assumptions)
+TBV vf_assume_allowed: rc=0 ok items=[('Assume', 'VerifiedConditional',
+    ['asm'])]
+TBV vf_sources_eval: rc=1 policy tag=-
+  why=unsupported command Lean.Parser.Command.eval
+TBV vf_sources_dotted: rc=1 policy tag=malformedModuleName
+  why=[malformedModuleName] invalid source module
+TBV vf_sources_ok: rc=0 ok items=[('HonestCert', 'VerifiedUnconditional', [])]
+OEA req_unknown_key: rc=1 policy req:-
+  why=unknown olean-audit request field axiomz
+OEA req_toolchain_module: rc=1 policy req:moduleProvenanceSpoofed
+  why=[moduleProvenanceSpoofed] toolchain-named module Init.Fake listed in
+      audited modules
+OEA v4_mod_missing_parts: rc=1 policy missingPrivateArtifact=1
+  why=exists but was omitted from the artifacts
 TBD v3_res_sibling_trusted: rc=1 policy tag=-
   why=inventory origin mismatch rf.eq_1
 TBD pos_res_sibling_test: rc=0 ok
@@ -2293,7 +2360,7 @@ PF pos_trusted_export: OK
 PF pos_proof_ns: OK
 PF pos_specs_ns: OK
 PF pos_deriving: OK
-PY_cases: n=334 unexpected=0
+PY_cases: n=346 unexpected=0
 PY_parse_parity: n=52 oea=True tb=True
 PY_strict_json: ['OK', 'ValueError', 'ValueError', 'ValueError', 'ValueError',
     'ValueError', 'OK']
