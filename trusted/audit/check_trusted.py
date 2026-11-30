@@ -154,10 +154,40 @@ DOWNSTREAM_TARGETS = [
 ]
 
 
+EXPORT_NDJSON_PHASE = "export_ndjson"
+AUDIT_STAGES = frozenset({"pre_replay", "claim_cone", "spec_vacuity", "export_ndjson"})
+_STAGE_TAG_RE = re.compile(r"\bstage=(pre_replay|claim_cone|spec_vacuity|export_ndjson)\b")
+
+
+def extract_failure_stage(message: str, phase: str = "") -> str | None:
+    """Extract a machine-readable audit stage from a failure message or phase."""
+    if isinstance(message, str):
+        match = _STAGE_TAG_RE.search(message)
+        if match is not None:
+            return match.group(1)
+        if "[nativeDecideReached]" in message or "[partialFixpointInClaimCone]" in message:
+            return "claim_cone"
+    if phase == EXPORT_NDJSON_PHASE:
+        return "export_ndjson"
+    if phase == "vacuity-audit":
+        return "spec_vacuity"
+    return None
+
+
 class Failure(Exception):
-    def __init__(self, code: int, phase: str, message: str):
+    def __init__(self, code: int, phase: str, message: str, *, stage: str | None = None):
         super().__init__(message)
         self.code, self.phase = code, phase
+        self.stage = stage if stage in AUDIT_STAGES else extract_failure_stage(message, phase)
+
+    def to_diagnostic(self) -> dict[str, object]:
+        return {
+            "ok": False,
+            "code": self.code,
+            "phase": self.phase,
+            "stage": self.stage,
+            "message": str(self),
+        }
 
 
 def resolve_audit_lean_threads(env=None) -> str:
@@ -967,7 +997,8 @@ class Checker:
                 if (isinstance(response, dict) and set(response) == {"ok", "category", "message"}
                         and response["ok"] is False and response["category"] == "policy"
                         and isinstance(response["message"], str) and response["message"]):
-                    raise Failure(1, mode, response["message"]) from failure
+                    stage = extract_failure_stage(response["message"], mode)
+                    raise Failure(1, mode, response["message"], stage=stage) from failure
             raise
         try:
             response = json.loads(result_path.read_text())
@@ -8540,6 +8571,1727 @@ def waiver_vacuity_gate(checkout: Path) -> dict[str, dict[str, int]]:
     return {"trusted": trusted, "rustcCapture": rust, "downstream": downstream}
 
 
+# ---------------------------------------------------------------------------
+# Strict NDJSON export validator (V1-V5)
+# ---------------------------------------------------------------------------
+
+_EXPORT_NATVAL_RE = re.compile(r"(?:0|[1-9][0-9]*)", re.ASCII)
+_EXPORT_HEX4_RE = re.compile(r"[0-9a-fA-F]{4}", re.ASCII)
+_EXPORT_LINE_SEPS = ("\u0085", "\u2028", "\u2029")
+_EXPORT_BINDER_INFOS = frozenset({"default", "implicit", "strictImplicit", "instImplicit"})
+_EXPORT_QUOT_KINDS = frozenset({"type", "ctor", "lift", "ind"})
+_EXPORT_SAFETIES = frozenset({"safe", "unsafe", "partial"})
+_EXPORT_EXPR_KINDS = frozenset({
+    "bvar", "sort", "const", "app", "lam", "forallE",
+    "letE", "proj", "natVal", "strVal", "mdata",
+})
+_EXPORT_LEVEL_KINDS = frozenset({"succ", "max", "imax", "param"})
+_EXPORT_NAME_KINDS = frozenset({"str", "num"})
+_EXPORT_COMMON_DECL_KINDS = frozenset({"axiom", "def", "thm", "opaque", "quot", "inductive"})
+_EXPORT_FLAT_ONLY_DECL_KINDS = frozenset({"ctor", "rec"})
+_EXPORT_ALL_DECL_KINDS = _EXPORT_COMMON_DECL_KINDS | _EXPORT_FLAT_ONLY_DECL_KINDS
+_EXPORT_BOOL_EXACT = (("str", "Bool"),)
+_EXPORT_BOOL_FALSE_EXACT = (("str", "Bool"), ("str", "false"))
+_EXPORT_BOOL_TRUE_EXACT = (("str", "Bool"), ("str", "true"))
+_EXPORT_BOOL_CANON = (["Bool"], ["Bool", "true"], ["Bool", "false"])
+_EXPORT_MAX_FINDINGS = 256
+
+
+class _NonCanonicalJsonNumber(Exception):
+    pass
+
+
+def _export_finding(code: str, line: int, detail: str) -> dict[str, object]:
+    return {
+        "code": code,
+        "line": line,
+        "detail": detail,
+        "stage": EXPORT_NDJSON_PHASE,
+    }
+
+
+def _export_is_nonneg_int(value: object) -> bool:
+    return type(value) is int and value >= 0
+
+
+def _export_raw_segments(exact_name: tuple[tuple[str, str | int], ...]) -> list[str]:
+    out: list[str] = []
+    for kind, val in exact_name:
+        if kind == "str":
+            for seg in str(val).split("."):
+                if seg:
+                    out.append(seg)
+        else:
+            out.append(str(val))
+    return out
+
+
+def _export_strip_macro_segments(segs: list[str]) -> list[str]:
+    prefix: list[str] = []
+    n = len(segs)
+    for idx, seg in enumerate(segs):
+        if seg == "_@":
+            rest = segs[idx + 1:]
+            if prefix and prefix != ["_private"] and ("_hyg" in rest or "_hygCtx" in rest):
+                return prefix
+            continue
+        prefix.append(seg)
+    return prefix
+
+
+def _export_strip_private_segments(segs: list[str]) -> list[str]:
+    cur = list(segs)
+    for _ in range(8):
+        if not cur or cur[0] != "_private":
+            break
+        rest = cur[1:]
+        best: list[str] | None = None
+        for idx, seg in enumerate(rest):
+            if seg and seg.isascii() and seg.isdigit() and idx + 1 < len(rest):
+                best = rest[idx + 1:]
+        cur = best if best is not None else rest
+    return cur
+
+
+def _export_canon_segments(exact_name: tuple[tuple[str, str | int], ...]) -> list[str]:
+    return _export_strip_private_segments(_export_strip_macro_segments(_export_raw_segments(exact_name)))
+
+
+def _export_name_str(exact_name: tuple[tuple[str, str | int], ...]) -> str:
+    if not exact_name:
+        return "[anonymous]"
+    return ".".join(str(v) for _, v in exact_name)
+
+
+def _export_ctor_prefixed(
+    ind_exact: tuple[tuple[str, str | int], ...],
+    ctor_exact: tuple[tuple[str, str | int], ...],
+) -> bool:
+    if len(ctor_exact) > len(ind_exact) and ctor_exact[:len(ind_exact)] == ind_exact:
+        return True
+    # Allow the computed-field `X._impl` / `X.c._impl` naming pattern.
+    if (ind_exact and ctor_exact and ind_exact[-1] == ("str", "_impl")
+            and ctor_exact[-1] == ("str", "_impl")):
+        base_ind = ind_exact[:-1]
+        base_ctor = ctor_exact[:-1]
+        if len(base_ctor) > len(base_ind) and base_ctor[:len(base_ind)] == base_ind:
+            return True
+    # Allow private constructor names (`_private.<mod>.<n>.<ind>.<ctor>`).
+    if ctor_exact and ctor_exact[0] == ("str", "_private") and (
+            not ind_exact or ind_exact[0] != ("str", "_private")):
+        ind_canon = _export_canon_segments(ind_exact)
+        ctor_canon = _export_canon_segments(ctor_exact)
+        if len(ctor_canon) > len(ind_canon) and ctor_canon[:len(ind_canon)] == ind_canon:
+            return True
+    return False
+
+
+def _scan_json_line_lexical(line: str, lineno: int, max_depth: int) -> list[dict[str, object]]:
+    """Lexical pre-scan of one JSON line for surrogates, `-0`, and depth bombs.
+
+    Uses exact left-to-right escape consumption so backslash parity is handled
+    faithfully for both object keys and string values.
+    """
+    # Sound fast path: if there is no `\u`, no `-0`, and total open brackets do
+    # not exceed `max_depth`, none of the lexical traps can occur on this line.
+    if ("\\u" not in line and "-0" not in line
+            and (line.count("{") + line.count("[")) <= max_depth):
+        return []
+    out: list[dict[str, object]] = []
+    i = 0
+    n = len(line)
+    depth = 0
+    while i < n:
+        ch = line[i]
+        if ch == '"':
+            i += 1
+            while i < n:
+                sc = line[i]
+                if sc == '"':
+                    i += 1
+                    break
+                if sc == "\\":
+                    if i + 1 >= n:
+                        out.append(_export_finding("v3_malformed_decl_schema", lineno, "truncated escape in JSON string"))
+                        return out
+                    nxt = line[i + 1]
+                    if nxt == "u":
+                        if i + 6 > n or _EXPORT_HEX4_RE.fullmatch(line[i + 2:i + 6]) is None:
+                            out.append(_export_finding("v3_malformed_decl_schema", lineno, "malformed \\u escape in JSON string"))
+                            i += 2
+                            continue
+                        cp = int(line[i + 2:i + 6], 16)
+                        if 0xD800 <= cp <= 0xDBFF:
+                            if (i + 12 <= n and line[i + 6:i + 8] == "\\u"
+                                    and _EXPORT_HEX4_RE.fullmatch(line[i + 8:i + 12]) is not None):
+                                cp2 = int(line[i + 8:i + 12], 16)
+                                if 0xDC00 <= cp2 <= 0xDFFF:
+                                    i += 12
+                                    continue
+                            out.append(_export_finding(
+                                "v5_lone_high_surrogate", lineno,
+                                f"lone high UTF-16 surrogate escape \\u{line[i + 2:i + 6]}",
+                            ))
+                            i += 6
+                            continue
+                        if 0xDC00 <= cp <= 0xDFFF:
+                            out.append(_export_finding(
+                                "v5_lone_low_surrogate", lineno,
+                                f"lone low UTF-16 surrogate escape \\u{line[i + 2:i + 6]}",
+                            ))
+                            i += 6
+                            continue
+                        i += 6
+                        continue
+                    i += 2
+                    continue
+                if 0xD800 <= ord(sc) <= 0xDFFF:
+                    out.append(_export_finding("v5_invalid_utf8", lineno, "raw surrogate code point in JSON string"))
+                i += 1
+            continue
+        if ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                out.append(_export_finding(
+                    "v3_nesting_depth_exceeded", lineno,
+                    f"JSON nesting depth exceeds maximum {max_depth}",
+                ))
+                return out
+            i += 1
+            continue
+        if ch in "}]":
+            depth -= 1
+            i += 1
+            continue
+        if ch == "-":
+            if i + 1 < n and line[i + 1] == "0":
+                if i + 2 == n or line[i + 2] not in "0123456789":
+                    out.append(_export_finding("v3_non_canonical_int", lineno, "non-canonical negative zero `-0`"))
+            i += 1
+            continue
+        i += 1
+    return out
+
+
+def validate_export_ndjson_strict(
+    raw_bytes: bytes, *, max_depth: int = 128
+) -> list[dict[str, object]]:
+    """Strictly validate a Lean NDJSON export stream against V1-V5 soundness checks.
+
+    Requires raw `bytes` (not `str`) so UTF-8, BOM, and raw line-separator checks
+    cannot be bypassed. Supports both the Lean 3.1.0 reference export schema and
+    the flat export dialect, rejecting mixed dialects within a single stream.
+    Returns a list of structured finding dicts (`code`, `line`, `detail`, `stage`);
+    an empty list means the stream passed all checks.
+    """
+    if not isinstance(raw_bytes, (bytes, bytearray)):
+        raise TypeError("validate_export_ndjson_strict requires raw bytes, not str")
+    raw = bytes(raw_bytes)
+    findings: list[dict[str, object]] = []
+
+    def add_finding(code: str, line: int, detail: str) -> None:
+        if len(findings) < _EXPORT_MAX_FINDINGS:
+            findings.append(_export_finding(code, line, detail))
+
+    if raw.startswith(b"\xef\xbb\xbf"):
+        add_finding("v5_invalid_utf8", 1, "UTF-8 BOM is forbidden in NDJSON exports")
+        raw = raw[3:]
+    try:
+        text = raw.decode("utf-8", errors="strict")
+    except UnicodeDecodeError as error:
+        add_finding("v5_invalid_utf8", 1, f"invalid UTF-8 byte sequence: {error}")
+        return findings
+
+    if not text:
+        add_finding("v3_malformed_decl_schema", 1, "empty NDJSON export stream (missing line-1 meta)")
+        return findings
+
+    # Reject raw Unicode line separators anywhere in the stream (inside or
+    # outside strings).
+    if any(sep in text for sep in _EXPORT_LINE_SEPS):
+        cur_line = 1
+        for ch in text:
+            if ch == "\n":
+                cur_line += 1
+            elif ch in _EXPORT_LINE_SEPS:
+                add_finding(
+                    "v5_raw_unicode_line_separator", cur_line,
+                    f"forbidden raw Unicode line separator U+{ord(ch):04X}",
+                )
+
+    raw_lines = text.split("\n")
+    if raw_lines and raw_lines[-1] == "":
+        raw_lines.pop()
+    if not raw_lines:
+        add_finding("v3_malformed_decl_schema", 1, "empty NDJSON export stream (missing line-1 meta)")
+        return findings
+
+    # Tables populated strictly define-before-use.
+    names: dict[int, tuple[tuple[str, str | int], ...]] = {0: ()}
+    levels: dict[int, tuple[object, ...]] = {0: ("zero",)}
+    level_def_zero: dict[int, bool] = {0: True}
+    level_has_unnorm_imax: dict[int, bool] = {0: False}
+    level_has_left_zero_imax: dict[int, bool] = {0: False}
+    level_has_any_imax: dict[int, bool] = {0: False}
+    level_params_used: dict[int, frozenset[tuple[tuple[str, str | int], ...]]] = {0: frozenset()}
+
+    exprs: dict[int, tuple[object, ...]] = {}
+    expr_has_unnorm_imax: dict[int, bool] = {}
+    expr_has_any_imax: dict[int, bool] = {}
+    expr_level_params: dict[int, frozenset[tuple[tuple[str, str | int], ...]]] = {}
+    expr_const_refs: dict[int, list[tuple[tuple[tuple[str, str | int], ...], list[int]]]] = {}
+    expr_projs: dict[int, list[tuple[tuple[tuple[str, str | int], ...], int, int]]] = {}
+
+    dialect: str | None = None
+    declared_decls: dict[tuple[tuple[str, str | int], ...], tuple[str, int, dict[str, object]]] = {}
+    inductives: dict[tuple[tuple[str, str | int], ...], tuple[int, dict[str, object]]] = {}
+    ctors: dict[tuple[tuple[str, str | int], ...], tuple[int, dict[str, object]]] = {}
+    recs: list[tuple[int, dict[str, object]]] = []
+    defs: dict[tuple[tuple[str, str | int], ...], tuple[int, dict[str, object]]] = {}
+    all_decl_entries: list[tuple[str, int, tuple[tuple[str, str | int], ...], list[tuple[tuple[str, str | int], ...]], list[int]]] = []
+    ctor_owners: dict[tuple[tuple[str, str | int], ...], tuple[tuple[str, str | int], ...]] = {}
+    bool_records: dict[tuple[tuple[str, str | int], ...], tuple[str, int, dict[str, object]]] = {}
+
+    def lock_dialect(wanted: str, lineno: int) -> None:
+        nonlocal dialect
+        if dialect is None:
+            dialect = wanted
+        elif dialect != wanted:
+            add_finding(
+                "v3_malformed_decl_schema", lineno,
+                f"mixed export dialects in one stream ({dialect} vs {wanted})",
+            )
+
+    def check_name_ref(val: object, lineno: int, field: str) -> int | None:
+        if not _export_is_nonneg_int(val):
+            add_finding("v3_non_canonical_int", lineno, f"{field} must be a non-negative integer")
+            return None
+        if val not in names:
+            add_finding("v3_dangling_reference", lineno, f"dangling name reference {val} in {field}")
+            return None
+        return val
+
+    def check_level_ref(val: object, lineno: int, field: str) -> int | None:
+        if not _export_is_nonneg_int(val):
+            add_finding("v3_non_canonical_int", lineno, f"{field} must be a non-negative integer")
+            return None
+        if val not in levels:
+            add_finding("v3_dangling_reference", lineno, f"dangling level reference {val} in {field}")
+            return None
+        return val
+
+    def check_expr_ref(val: object, lineno: int, field: str) -> int | None:
+        if not _export_is_nonneg_int(val):
+            add_finding("v3_non_canonical_int", lineno, f"{field} must be a non-negative integer")
+            return None
+        if val not in exprs:
+            add_finding("v3_dangling_reference", lineno, f"dangling expr reference {val} in {field}")
+            return None
+        return val
+
+    def check_name_list(val: object, lineno: int, field: str) -> list[int] | None:
+        if not isinstance(val, list):
+            add_finding("v3_malformed_decl_schema", lineno, f"{field} must be a list of name indices")
+            return None
+        out: list[int] = []
+        for idx, item in enumerate(val):
+            ref = check_name_ref(item, lineno, f"{field}[{idx}]")
+            if ref is None:
+                return None
+            out.append(ref)
+        return out
+
+    def check_level_list(val: object, lineno: int, field: str) -> list[int] | None:
+        if not isinstance(val, list):
+            add_finding("v3_malformed_decl_schema", lineno, f"{field} must be a list of level indices")
+            return None
+        out: list[int] = []
+        for idx, item in enumerate(val):
+            ref = check_level_ref(item, lineno, f"{field}[{idx}]")
+            if ref is None:
+                return None
+            out.append(ref)
+        return out
+
+    def check_level_params(val: object, lineno: int, decl_label: str) -> list[tuple[tuple[str, str | int], ...]] | None:
+        nids = check_name_list(val, lineno, f"{decl_label}.levelParams")
+        if nids is None:
+            return None
+        params: list[tuple[tuple[str, str | int], ...]] = []
+        seen: set[tuple[tuple[str, str | int], ...]] = set()
+        for nid in nids:
+            if nid == 0:
+                add_finding("v3_malformed_decl_schema", lineno, f"{decl_label}.levelParams contains anonymous name 0")
+                return None
+            ex = names[nid]
+            if ex in seen:
+                add_finding("v4_duplicate_level_param", lineno, f"duplicate level parameter {_export_name_str(ex)} in {decl_label}")
+            seen.add(ex)
+            params.append(ex)
+        return params
+
+    def check_bool_name_guard(
+        kind: str, lineno: int, exact_name: tuple[tuple[str, str | int], ...], record: dict[str, object]
+    ) -> None:
+        canon = _export_canon_segments(exact_name)
+        tail2 = canon[-2:] if len(canon) >= 2 else []
+        is_bool_like = canon in _EXPORT_BOOL_CANON or tail2 in (["Bool", "true"], ["Bool", "false"])
+        if not is_bool_like:
+            return
+        if exact_name not in (_EXPORT_BOOL_EXACT, _EXPORT_BOOL_FALSE_EXACT, _EXPORT_BOOL_TRUE_EXACT):
+            add_finding(
+                "v1_export_bool_true_invariant", lineno,
+                f"declaration {_export_name_str(exact_name)} shadows Bool/Bool.true/Bool.false",
+            )
+            return
+        bool_records[exact_name] = (kind, lineno, record)
+        if exact_name == _EXPORT_BOOL_EXACT:
+            ok_shape = (
+                kind == "inductive"
+                and record.get("levelParams") == []
+                and record.get("isUnsafe", False) is False
+                and record.get("isRec", False) is False
+                and record.get("isReflexive", False) is False
+                and record.get("numParams") == 0
+                and record.get("numIndices") == 0
+                and record.get("numNested", 0) == 0
+                and [names[n] for n in record.get("all", [])] == [_EXPORT_BOOL_EXACT]
+                and [names[n] for n in record.get("ctors", [])] == [_EXPORT_BOOL_FALSE_EXACT, _EXPORT_BOOL_TRUE_EXACT]
+            )
+            ty_eid = record.get("type")
+            if ok_shape and isinstance(ty_eid, int) and ty_eid in exprs:
+                ty_unwrapped = unwrap_mdata(ty_eid)
+                node = exprs[ty_unwrapped]
+                ok_shape = (
+                    node[0] == "sort"
+                    and levels.get(node[1]) == ("succ", 0)
+                )
+            else:
+                ok_shape = False
+            if not ok_shape:
+                add_finding(
+                    "v1_export_bool_true_invariant", lineno,
+                    "Bool must be the universe-monomorphic safe inductive `Bool : Type` with ctors [Bool.false, Bool.true]",
+                )
+        else:
+            expected_cidx = 0 if exact_name == _EXPORT_BOOL_FALSE_EXACT else 1
+            ok_shape = (
+                kind == "ctor"
+                and record.get("levelParams") == []
+                and record.get("isUnsafe", False) is False
+                and names.get(record.get("induct", -1)) == _EXPORT_BOOL_EXACT
+                and record.get("cidx") == expected_cidx
+                and record.get("numParams") == 0
+                and record.get("numFields") == 0
+            )
+            ty_eid = record.get("type")
+            if ok_shape and isinstance(ty_eid, int) and ty_eid in exprs:
+                ty_unwrapped = unwrap_mdata(ty_eid)
+                node = exprs[ty_unwrapped]
+                ok_shape = (
+                    node[0] == "const"
+                    and names.get(node[1]) == _EXPORT_BOOL_EXACT
+                    and node[2] == []
+                )
+            else:
+                ok_shape = False
+            if not ok_shape:
+                add_finding(
+                    "v1_export_bool_true_invariant", lineno,
+                    f"{_export_name_str(exact_name)} must be monomorphic constructor #{expected_cidx} of Bool with type Bool",
+                )
+
+    def unwrap_mdata(eid: int, limit: int = 128) -> int:
+        cur = eid
+        for _ in range(limit):
+            node = exprs.get(cur)
+            if node is not None and node[0] == "mdata":
+                cur = node[1]
+            else:
+                break
+        return cur
+
+    def register_decl(
+        kind: str,
+        lineno: int,
+        exact_name: tuple[tuple[str, str | int], ...],
+        record: dict[str, object],
+        lparams: list[tuple[tuple[str, str | int], ...]],
+        root_exprs: list[int],
+    ) -> None:
+        if exact_name in declared_decls:
+            prev_kind, prev_line, _ = declared_decls[exact_name]
+            code = "v2_ctor_collision" if kind == "ctor" or prev_kind == "ctor" else (
+                "v1_export_bool_true_invariant"
+                if exact_name in (_EXPORT_BOOL_EXACT, _EXPORT_BOOL_FALSE_EXACT, _EXPORT_BOOL_TRUE_EXACT)
+                else "v3_malformed_decl_schema"
+            )
+            add_finding(
+                code, lineno,
+                f"duplicate declaration of {_export_name_str(exact_name)} (previously {prev_kind} on line {prev_line})",
+            )
+        else:
+            declared_decls[exact_name] = (kind, lineno, record)
+        raw_segs = _export_raw_segments(exact_name)
+        canon_segs = _export_canon_segments(exact_name)
+        if any(s.startswith("_nested") for s in raw_segs) or any(s.startswith("_nested") for s in canon_segs):
+            add_finding(
+                "v2_nested_name_collision", lineno,
+                f"declaration {_export_name_str(exact_name)} uses reserved `_nested` prefix",
+            )
+        check_bool_name_guard(kind, lineno, exact_name, record)
+        all_decl_entries.append((kind, lineno, exact_name, lparams, root_exprs))
+
+    def validate_ind_type(payload: object, lineno: int) -> None:
+        if not isinstance(payload, dict):
+            add_finding("v3_malformed_decl_schema", lineno, "inductive type entry must be an object")
+            return
+        req = {"name", "levelParams", "type", "numParams", "numIndices", "all", "ctors"}
+        opt = {"numNested", "isRec", "isUnsafe", "isReflexive", "isNested"}
+        keys = set(payload)
+        if not req.issubset(keys) or not keys.issubset(req | opt):
+            add_finding("v3_malformed_decl_schema", lineno, f"malformed inductive type keys: {sorted(keys)}")
+            return
+        nid = check_name_ref(payload["name"], lineno, "inductive.name")
+        ty = check_expr_ref(payload["type"], lineno, "inductive.type")
+        lparams = check_level_params(payload["levelParams"], lineno, "inductive")
+        all_nids = check_name_list(payload["all"], lineno, "inductive.all")
+        ctor_nids = check_name_list(payload["ctors"], lineno, "inductive.ctors")
+        for int_k in ("numParams", "numIndices"):
+            if not _export_is_nonneg_int(payload[int_k]):
+                add_finding("v3_non_canonical_int", lineno, f"inductive.{int_k} must be a non-negative integer")
+                return
+        if "numNested" in payload and not _export_is_nonneg_int(payload["numNested"]):
+            add_finding("v3_non_canonical_int", lineno, "inductive.numNested must be a non-negative integer")
+            return
+        for bool_k in ("isRec", "isUnsafe", "isReflexive", "isNested"):
+            if bool_k in payload and type(payload[bool_k]) is not bool:
+                add_finding("v3_malformed_decl_schema", lineno, f"inductive.{bool_k} must be a boolean")
+                return
+        if "isNested" in payload and "numNested" in payload:
+            is_n = payload["isNested"]
+            num_n = payload["numNested"]
+            if (is_n is False and num_n > 0) or (is_n is True and num_n == 0):
+                add_finding(
+                    "v3_contradictory_nested_fields", lineno,
+                    f"contradictory inductive nested metadata: isNested={is_n}, numNested={num_n}",
+                )
+        if nid is None or ty is None or lparams is None or all_nids is None or ctor_nids is None:
+            return
+        if nid == 0 or not all_nids:
+            add_finding("v3_malformed_decl_schema", lineno, "inductive name must be non-anonymous and all non-empty")
+            return
+        exact_name = names[nid]
+        inductives[exact_name] = (lineno, payload)
+        register_decl("inductive", lineno, exact_name, payload, lparams, [ty])
+        for cid in ctor_nids:
+            cex = names[cid]
+            if cex in ctor_owners:
+                add_finding(
+                    "v2_ctor_collision", lineno,
+                    f"constructor {_export_name_str(cex)} listed by both {_export_name_str(ctor_owners[cex])} and {_export_name_str(exact_name)}",
+                )
+            else:
+                ctor_owners[cex] = exact_name
+
+    def validate_ctor(payload: object, lineno: int) -> None:
+        if not isinstance(payload, dict):
+            add_finding("v3_malformed_decl_schema", lineno, "ctor entry must be an object")
+            return
+        req = {"name", "levelParams", "type", "induct", "cidx", "numParams", "numFields"}
+        opt = {"isUnsafe"}
+        keys = set(payload)
+        if not req.issubset(keys) or not keys.issubset(req | opt):
+            add_finding("v3_malformed_decl_schema", lineno, f"malformed ctor keys: {sorted(keys)}")
+            return
+        nid = check_name_ref(payload["name"], lineno, "ctor.name")
+        ind_nid = check_name_ref(payload["induct"], lineno, "ctor.induct")
+        ty = check_expr_ref(payload["type"], lineno, "ctor.type")
+        lparams = check_level_params(payload["levelParams"], lineno, "ctor")
+        for int_k in ("cidx", "numParams", "numFields"):
+            if not _export_is_nonneg_int(payload[int_k]):
+                add_finding("v3_non_canonical_int", lineno, f"ctor.{int_k} must be a non-negative integer")
+                return
+        if "isUnsafe" in payload and type(payload["isUnsafe"]) is not bool:
+            add_finding("v3_malformed_decl_schema", lineno, "ctor.isUnsafe must be a boolean")
+            return
+        if nid is None or ind_nid is None or ty is None or lparams is None:
+            return
+        if nid == 0 or ind_nid == 0:
+            add_finding("v3_malformed_decl_schema", lineno, "ctor.name and ctor.induct must be non-anonymous")
+            return
+        exact_name = names[nid]
+        ctors[exact_name] = (lineno, payload)
+        register_decl("ctor", lineno, exact_name, payload, lparams, [ty])
+
+    def validate_rec(payload: object, lineno: int) -> None:
+        if not isinstance(payload, dict):
+            add_finding("v3_malformed_decl_schema", lineno, "rec entry must be an object")
+            return
+        req = {"name", "levelParams", "type", "all", "numParams", "numIndices", "numMotives", "numMinors", "rules", "k"}
+        opt = {"isUnsafe"}
+        keys = set(payload)
+        if not req.issubset(keys) or not keys.issubset(req | opt):
+            add_finding("v3_malformed_decl_schema", lineno, f"malformed rec keys: {sorted(keys)}")
+            return
+        nid = check_name_ref(payload["name"], lineno, "rec.name")
+        ty = check_expr_ref(payload["type"], lineno, "rec.type")
+        lparams = check_level_params(payload["levelParams"], lineno, "rec")
+        all_nids = check_name_list(payload["all"], lineno, "rec.all")
+        for int_k in ("numParams", "numIndices", "numMotives", "numMinors"):
+            if not _export_is_nonneg_int(payload[int_k]):
+                add_finding("v3_non_canonical_int", lineno, f"rec.{int_k} must be a non-negative integer")
+                return
+        if type(payload["k"]) is not bool:
+            add_finding("v3_malformed_decl_schema", lineno, "rec.k must be a boolean")
+            return
+        if "isUnsafe" in payload and type(payload["isUnsafe"]) is not bool:
+            add_finding("v3_malformed_decl_schema", lineno, "rec.isUnsafe must be a boolean")
+            return
+        rules = payload["rules"]
+        if not isinstance(rules, list):
+            add_finding("v3_malformed_decl_schema", lineno, "rec.rules must be a list")
+            return
+        rule_rhs: list[int] = []
+        for idx, rule in enumerate(rules):
+            if not isinstance(rule, dict) or set(rule) != {"ctor", "nfields", "rhs"}:
+                add_finding("v3_malformed_decl_schema", lineno, f"malformed rec.rules[{idx}]")
+                return
+            if check_name_ref(rule["ctor"], lineno, f"rec.rules[{idx}].ctor") is None:
+                return
+            if not _export_is_nonneg_int(rule["nfields"]):
+                add_finding("v3_non_canonical_int", lineno, f"rec.rules[{idx}].nfields must be a non-negative integer")
+                return
+            rhs = check_expr_ref(rule["rhs"], lineno, f"rec.rules[{idx}].rhs")
+            if rhs is None:
+                return
+            rule_rhs.append(rhs)
+        if nid is None or ty is None or lparams is None or all_nids is None:
+            return
+        if nid == 0 or not all_nids:
+            add_finding("v3_malformed_decl_schema", lineno, "rec.name must be non-anonymous and all non-empty")
+            return
+        exact_name = names[nid]
+        recs.append((lineno, payload))
+        register_decl("rec", lineno, exact_name, payload, lparams, [ty, *rule_rhs])
+
+    def _reject_const(token: str) -> object:
+        raise _NonCanonicalJsonNumber(token)
+
+    for lineno, raw_line in enumerate(raw_lines, 1):
+        line = raw_line[:-1] if raw_line.endswith("\r") else raw_line
+        if "\r" in line:
+            add_finding("v3_embedded_cr", lineno, "embedded bare CR (`\\r`) inside NDJSON line")
+            line = line.replace("\r", "")
+        if not line or not line.strip():
+            add_finding("v3_malformed_decl_schema", lineno, "empty or whitespace-only line in NDJSON export")
+            continue
+
+        lex_hits = _scan_json_line_lexical(line, lineno, max_depth)
+        for hit in lex_hits:
+            if len(findings) < _EXPORT_MAX_FINDINGS:
+                findings.append(hit)
+        if any(h["code"] == "v3_nesting_depth_exceeded" for h in lex_hits):
+            continue
+
+        dup_keys: list[str] = []
+
+        def _pairs_hook(pairs: list[tuple[str, object]]) -> dict[str, object]:
+            out: dict[str, object] = {}
+            for k, v in pairs:
+                if k in out:
+                    dup_keys.append(k)
+                out[k] = v
+            return out
+
+        try:
+            obj = json.loads(line, object_pairs_hook=_pairs_hook, parse_constant=_reject_const)
+        except _NonCanonicalJsonNumber as err:
+            add_finding("v3_non_canonical_int", lineno, f"non-canonical JSON numeric constant: {err}")
+            continue
+        except (ValueError, RecursionError) as err:
+            code = "v3_nesting_depth_exceeded" if isinstance(err, RecursionError) else "v3_malformed_decl_schema"
+            add_finding(code, lineno, f"JSON parse error: {err}")
+            continue
+
+        for dk in dup_keys:
+            add_finding("v3_duplicate_json_key", lineno, f"duplicate JSON object key {dk!r}")
+
+        if not isinstance(obj, dict) or not obj:
+            add_finding("v3_malformed_decl_schema", lineno, "NDJSON line must be a non-empty JSON object")
+            continue
+
+        keys = set(obj)
+        if lineno == 1:
+            if keys != {"meta"} or not isinstance(obj["meta"], dict):
+                code = "v3_multiple_record_kinds" if ("meta" in keys and len(keys) > 1) else "v3_malformed_decl_schema"
+                add_finding(code, 1, "line 1 must be a single-key `meta` object")
+            continue
+
+        if "meta" in keys:
+            add_finding("v3_malformed_decl_schema", lineno, "`meta` record is only permitted on line 1")
+            continue
+
+        # Classify record kind strictly (rejecting dual-kind and unknown keys).
+        if "in" in keys:
+            payload_keys = keys - {"in"}
+            if len(payload_keys) != 1 or not payload_keys.issubset(_EXPORT_NAME_KINDS):
+                code = "v3_multiple_record_kinds" if len(payload_keys) > 1 else "v3_malformed_decl_schema"
+                add_finding(code, lineno, f"malformed name record keys: {sorted(keys)}")
+                continue
+            nid = obj["in"]
+            if not _export_is_nonneg_int(nid) or nid == 0:
+                add_finding("v3_non_canonical_int", lineno, "name index `in` must be a positive integer")
+                continue
+            if nid in names:
+                add_finding("v3_malformed_decl_schema", lineno, f"duplicate name index {nid}")
+                continue
+            if "str" in obj:
+                p = obj["str"]
+                if not isinstance(p, dict) or set(p) != {"pre", "str"} or not isinstance(p["str"], str):
+                    add_finding("v3_malformed_decl_schema", lineno, "malformed `str` name payload")
+                    continue
+                pre = check_name_ref(p["pre"], lineno, "str.pre")
+                if pre is None:
+                    continue
+                names[nid] = names[pre] + (("str", p["str"]),)
+            else:
+                p = obj["num"]
+                if not isinstance(p, dict):
+                    add_finding("v3_malformed_decl_schema", lineno, "malformed `num` name payload")
+                    continue
+                pkeys = set(p)
+                if pkeys == {"pre", "i"}:
+                    lock_dialect("reference_3_1_0", lineno)
+                    num_val = p["i"]
+                elif pkeys == {"pre", "num"}:
+                    lock_dialect("flat", lineno)
+                    num_val = p["num"]
+                else:
+                    add_finding("v3_malformed_decl_schema", lineno, f"malformed `num` name keys: {sorted(pkeys)}")
+                    continue
+                pre = check_name_ref(p["pre"], lineno, "num.pre")
+                if not _export_is_nonneg_int(num_val):
+                    add_finding("v3_non_canonical_int", lineno, "num name index value must be a non-negative integer")
+                    continue
+                if pre is None:
+                    continue
+                names[nid] = names[pre] + (("num", num_val),)
+            continue
+
+        if "il" in keys:
+            payload_keys = keys - {"il"}
+            if len(payload_keys) != 1 or not payload_keys.issubset(_EXPORT_LEVEL_KINDS):
+                code = "v3_multiple_record_kinds" if len(payload_keys) > 1 else "v3_malformed_decl_schema"
+                add_finding(code, lineno, f"malformed level record keys: {sorted(keys)}")
+                continue
+            lid = obj["il"]
+            if not _export_is_nonneg_int(lid) or lid == 0:
+                add_finding("v3_non_canonical_int", lineno, "level index `il` must be a positive integer")
+                continue
+            if lid in levels:
+                add_finding("v3_malformed_decl_schema", lineno, f"duplicate level index {lid}")
+                continue
+            kind = next(iter(payload_keys))
+            val = obj[kind]
+            if kind == "succ":
+                sub = check_level_ref(val, lineno, "succ")
+                if sub is None:
+                    continue
+                levels[lid] = ("succ", sub)
+                level_def_zero[lid] = False
+                level_has_unnorm_imax[lid] = level_has_unnorm_imax[sub]
+                level_has_left_zero_imax[lid] = level_has_left_zero_imax[sub]
+                level_has_any_imax[lid] = level_has_any_imax[sub]
+                level_params_used[lid] = level_params_used[sub]
+            elif kind in ("max", "imax"):
+                if not isinstance(val, list) or len(val) != 2:
+                    add_finding("v3_malformed_decl_schema", lineno, f"`{kind}` level payload must be a 2-element list")
+                    continue
+                la = check_level_ref(val[0], lineno, f"{kind}[0]")
+                lb = check_level_ref(val[1], lineno, f"{kind}[1]")
+                if la is None or lb is None:
+                    continue
+                levels[lid] = (kind, la, lb)
+                za, zb = level_def_zero[la], level_def_zero[lb]
+                if kind == "max":
+                    level_def_zero[lid] = za and zb
+                    level_has_unnorm_imax[lid] = level_has_unnorm_imax[la] or level_has_unnorm_imax[lb]
+                    level_has_left_zero_imax[lid] = level_has_left_zero_imax[la] or level_has_left_zero_imax[lb]
+                    level_has_any_imax[lid] = level_has_any_imax[la] or level_has_any_imax[lb]
+                else:
+                    level_def_zero[lid] = zb
+                    level_has_unnorm_imax[lid] = za or zb or level_has_unnorm_imax[la] or level_has_unnorm_imax[lb]
+                    level_has_left_zero_imax[lid] = (
+                        (za and not zb) or level_has_left_zero_imax[la] or level_has_left_zero_imax[lb]
+                    )
+                    level_has_any_imax[lid] = True
+                level_params_used[lid] = level_params_used[la] | level_params_used[lb]
+            else:  # param
+                pnid = check_name_ref(val, lineno, "param")
+                if pnid is None:
+                    continue
+                if pnid == 0:
+                    add_finding("v3_malformed_decl_schema", lineno, "level param cannot be anonymous name 0")
+                    continue
+                pex = names[pnid]
+                levels[lid] = ("param", pex)
+                level_def_zero[lid] = False
+                level_has_unnorm_imax[lid] = False
+                level_has_left_zero_imax[lid] = False
+                level_has_any_imax[lid] = False
+                level_params_used[lid] = frozenset({pex})
+            continue
+
+        if "ie" in keys:
+            payload_keys = keys - {"ie"}
+            if len(payload_keys) != 1 or not payload_keys.issubset(_EXPORT_EXPR_KINDS):
+                code = "v3_multiple_record_kinds" if len(payload_keys) > 1 else "v3_malformed_decl_schema"
+                add_finding(code, lineno, f"malformed expr record keys: {sorted(keys)}")
+                continue
+            eid = obj["ie"]
+            if not _export_is_nonneg_int(eid):
+                add_finding("v3_non_canonical_int", lineno, "expr index `ie` must be a non-negative integer")
+                continue
+            if eid in exprs:
+                add_finding("v3_malformed_decl_schema", lineno, f"duplicate expr index {eid}")
+                continue
+            kind = next(iter(payload_keys))
+            val = obj[kind]
+            if kind == "bvar":
+                if not _export_is_nonneg_int(val):
+                    add_finding("v3_non_canonical_int", lineno, "bvar index must be a non-negative integer")
+                    continue
+                exprs[eid] = ("bvar", val)
+                expr_has_unnorm_imax[eid] = False
+                expr_has_any_imax[eid] = False
+                expr_level_params[eid] = frozenset()
+            elif kind == "sort":
+                lid = check_level_ref(val, lineno, "sort")
+                if lid is None:
+                    continue
+                exprs[eid] = ("sort", lid)
+                expr_has_unnorm_imax[eid] = level_has_unnorm_imax[lid]
+                expr_has_any_imax[eid] = level_has_any_imax[lid]
+                expr_level_params[eid] = level_params_used[lid]
+            elif kind == "const":
+                if not isinstance(val, dict) or set(val) != {"name", "us"}:
+                    add_finding("v3_malformed_decl_schema", lineno, "malformed `const` expr payload")
+                    continue
+                cnid = check_name_ref(val["name"], lineno, "const.name")
+                us = check_level_list(val["us"], lineno, "const.us")
+                if cnid is None or us is None:
+                    continue
+                exprs[eid] = ("const", cnid, us)
+                expr_has_unnorm_imax[eid] = any(level_has_unnorm_imax[u] for u in us)
+                expr_has_any_imax[eid] = any(level_has_any_imax[u] for u in us)
+                ps: set[tuple[tuple[str, str | int], ...]] = set()
+                for u in us:
+                    ps.update(level_params_used[u])
+                expr_level_params[eid] = frozenset(ps)
+                expr_const_refs[eid] = [(names[cnid], us)]
+            elif kind == "app":
+                if not isinstance(val, dict) or set(val) != {"fn", "arg"}:
+                    add_finding("v3_malformed_decl_schema", lineno, "malformed `app` expr payload")
+                    continue
+                fn_id = check_expr_ref(val["fn"], lineno, "app.fn")
+                arg_id = check_expr_ref(val["arg"], lineno, "app.arg")
+                if fn_id is None or arg_id is None:
+                    continue
+                exprs[eid] = ("app", fn_id, arg_id)
+                expr_has_unnorm_imax[eid] = expr_has_unnorm_imax[fn_id] or expr_has_unnorm_imax[arg_id]
+                expr_has_any_imax[eid] = expr_has_any_imax[fn_id] or expr_has_any_imax[arg_id]
+                expr_level_params[eid] = expr_level_params[fn_id] | expr_level_params[arg_id]
+            elif kind in ("lam", "forallE"):
+                if not isinstance(val, dict) or set(val) != {"name", "type", "body", "binderInfo"}:
+                    add_finding("v3_malformed_decl_schema", lineno, f"malformed `{kind}` expr payload")
+                    continue
+                bnid = check_name_ref(val["name"], lineno, f"{kind}.name")
+                ty_id = check_expr_ref(val["type"], lineno, f"{kind}.type")
+                body_id = check_expr_ref(val["body"], lineno, f"{kind}.body")
+                if val["binderInfo"] not in _EXPORT_BINDER_INFOS:
+                    add_finding("v3_malformed_decl_schema", lineno, f"invalid binderInfo {val['binderInfo']!r}")
+                    continue
+                if bnid is None or ty_id is None or body_id is None:
+                    continue
+                exprs[eid] = (kind, bnid, ty_id, body_id)
+                expr_has_unnorm_imax[eid] = expr_has_unnorm_imax[ty_id] or expr_has_unnorm_imax[body_id]
+                expr_has_any_imax[eid] = expr_has_any_imax[ty_id] or expr_has_any_imax[body_id]
+                expr_level_params[eid] = expr_level_params[ty_id] | expr_level_params[body_id]
+            elif kind == "letE":
+                if not isinstance(val, dict) or set(val) != {"name", "type", "value", "body", "nondep"}:
+                    add_finding("v3_malformed_decl_schema", lineno, "malformed `letE` expr payload")
+                    continue
+                bnid = check_name_ref(val["name"], lineno, "letE.name")
+                ty_id = check_expr_ref(val["type"], lineno, "letE.type")
+                val_id = check_expr_ref(val["value"], lineno, "letE.value")
+                body_id = check_expr_ref(val["body"], lineno, "letE.body")
+                if type(val["nondep"]) is not bool:
+                    add_finding("v3_malformed_decl_schema", lineno, "letE.nondep must be a boolean")
+                    continue
+                if bnid is None or ty_id is None or val_id is None or body_id is None:
+                    continue
+                exprs[eid] = ("letE", bnid, ty_id, val_id, body_id)
+                expr_has_unnorm_imax[eid] = (
+                    expr_has_unnorm_imax[ty_id] or expr_has_unnorm_imax[val_id] or expr_has_unnorm_imax[body_id]
+                )
+                expr_has_any_imax[eid] = (
+                    expr_has_any_imax[ty_id] or expr_has_any_imax[val_id] or expr_has_any_imax[body_id]
+                )
+                expr_level_params[eid] = (
+                    expr_level_params[ty_id] | expr_level_params[val_id] | expr_level_params[body_id]
+                )
+            elif kind == "proj":
+                if not isinstance(val, dict) or set(val) != {"typeName", "idx", "struct"}:
+                    add_finding("v3_malformed_decl_schema", lineno, "malformed `proj` expr payload")
+                    continue
+                tnid = check_name_ref(val["typeName"], lineno, "proj.typeName")
+                if not _export_is_nonneg_int(val["idx"]):
+                    add_finding("v3_non_canonical_int", lineno, "proj.idx must be a non-negative integer")
+                    continue
+                sid = check_expr_ref(val["struct"], lineno, "proj.struct")
+                if tnid is None or sid is None:
+                    continue
+                exprs[eid] = ("proj", tnid, val["idx"], sid)
+                expr_has_unnorm_imax[eid] = expr_has_unnorm_imax[sid]
+                expr_has_any_imax[eid] = expr_has_any_imax[sid]
+                expr_level_params[eid] = expr_level_params[sid]
+                expr_projs[eid] = [(names[tnid], val["idx"], sid)]
+            elif kind == "natVal":
+                if not isinstance(val, str) or not val.isascii() or _EXPORT_NATVAL_RE.fullmatch(val) is None:
+                    add_finding("v5_non_canonical_natval", lineno, f"non-canonical natVal literal {val!r}")
+                    continue
+                exprs[eid] = ("natVal", val)
+                expr_has_unnorm_imax[eid] = False
+                expr_has_any_imax[eid] = False
+                expr_level_params[eid] = frozenset()
+            elif kind == "strVal":
+                if not isinstance(val, str):
+                    add_finding("v3_malformed_decl_schema", lineno, "strVal payload must be a string")
+                    continue
+                exprs[eid] = ("strVal", val)
+                expr_has_unnorm_imax[eid] = False
+                expr_has_any_imax[eid] = False
+                expr_level_params[eid] = frozenset()
+            else:  # mdata
+                if not isinstance(val, dict) or set(val) != {"data", "expr"}:
+                    add_finding("v3_malformed_decl_schema", lineno, "malformed `mdata` expr payload")
+                    continue
+                inner = check_expr_ref(val["expr"], lineno, "mdata.expr")
+                if inner is None:
+                    continue
+                exprs[eid] = ("mdata", inner)
+                expr_has_unnorm_imax[eid] = expr_has_unnorm_imax[inner]
+                expr_has_any_imax[eid] = expr_has_any_imax[inner]
+                expr_level_params[eid] = expr_level_params[inner]
+            continue
+
+        # Declaration records must carry exactly one top-level kind key.
+        if len(keys) != 1:
+            if len(keys & _EXPORT_ALL_DECL_KINDS) >= 1:
+                add_finding("v3_multiple_record_kinds", lineno, f"record carries multiple top-level keys: {sorted(keys)}")
+            else:
+                add_finding("v3_malformed_decl_schema", lineno, f"unknown or multi-key record: {sorted(keys)}")
+            continue
+
+        decl_kind = next(iter(keys))
+        if decl_kind not in _EXPORT_ALL_DECL_KINDS:
+            add_finding("v3_malformed_decl_schema", lineno, f"unknown record kind {decl_kind!r}")
+            continue
+        payload = obj[decl_kind]
+        if not isinstance(payload, dict):
+            add_finding("v3_malformed_decl_schema", lineno, f"`{decl_kind}` payload must be an object")
+            continue
+
+        if decl_kind == "inductive":
+            pkeys = set(payload)
+            if pkeys == {"types", "ctors", "recs"}:
+                lock_dialect("reference_3_1_0", lineno)
+                ts, cs, rs = payload["types"], payload["ctors"], payload["recs"]
+                if not (isinstance(ts, list) and ts and isinstance(cs, list) and isinstance(rs, list)):
+                    add_finding("v3_malformed_decl_schema", lineno, "reference inductive block requires non-empty types and list ctors/recs")
+                    continue
+                for entry in ts:
+                    validate_ind_type(entry, lineno)
+                for entry in cs:
+                    validate_ctor(entry, lineno)
+                for entry in rs:
+                    validate_rec(entry, lineno)
+            elif "name" in pkeys and not (pkeys & {"types", "ctors", "recs"}):
+                lock_dialect("flat", lineno)
+                validate_ind_type(payload, lineno)
+            else:
+                add_finding("v3_malformed_decl_schema", lineno, f"malformed `inductive` keys: {sorted(pkeys)}")
+            continue
+
+        if decl_kind == "ctor":
+            lock_dialect("flat", lineno)
+            validate_ctor(payload, lineno)
+            continue
+
+        if decl_kind == "rec":
+            lock_dialect("flat", lineno)
+            validate_rec(payload, lineno)
+            continue
+
+        if decl_kind == "axiom":
+            pkeys = set(payload)
+            if not {"name", "levelParams", "type"}.issubset(pkeys) or not pkeys.issubset({"name", "levelParams", "type", "isUnsafe"}):
+                add_finding("v3_malformed_decl_schema", lineno, f"malformed `axiom` keys: {sorted(pkeys)}")
+                continue
+            if "isUnsafe" in payload and type(payload["isUnsafe"]) is not bool:
+                add_finding("v3_malformed_decl_schema", lineno, "axiom.isUnsafe must be a boolean")
+                continue
+            nid = check_name_ref(payload["name"], lineno, "axiom.name")
+            ty = check_expr_ref(payload["type"], lineno, "axiom.type")
+            lparams = check_level_params(payload["levelParams"], lineno, "axiom")
+            if nid is None or ty is None or lparams is None or nid == 0:
+                if nid == 0:
+                    add_finding("v3_malformed_decl_schema", lineno, "axiom.name cannot be anonymous")
+                continue
+            register_decl("axiom", lineno, names[nid], payload, lparams, [ty])
+            continue
+
+        if decl_kind in ("def", "thm", "opaque"):
+            req = {"name", "levelParams", "type", "value"}
+            opt = {"all", "hints", "safety"} if decl_kind == "def" else ({"all"} if decl_kind == "thm" else {"all", "isUnsafe"})
+            pkeys = set(payload)
+            if not req.issubset(pkeys) or not pkeys.issubset(req | opt):
+                add_finding("v3_malformed_decl_schema", lineno, f"malformed `{decl_kind}` keys: {sorted(pkeys)}")
+                continue
+            nid = check_name_ref(payload["name"], lineno, f"{decl_kind}.name")
+            ty = check_expr_ref(payload["type"], lineno, f"{decl_kind}.type")
+            val_id = check_expr_ref(payload["value"], lineno, f"{decl_kind}.value")
+            lparams = check_level_params(payload["levelParams"], lineno, decl_kind)
+            if "all" in payload:
+                all_nids = check_name_list(payload["all"], lineno, f"{decl_kind}.all")
+                if all_nids is None:
+                    continue
+                if not all_nids or (nid is not None and names[nid] not in [names[x] for x in all_nids]):
+                    add_finding("v3_malformed_decl_schema", lineno, f"{decl_kind}.all must be non-empty and include {decl_kind}.name")
+                    continue
+            if "hints" in payload:
+                h = payload["hints"]
+                valid_hint = (
+                    h in ("opaque", "abbrev")
+                    or (isinstance(h, dict) and set(h) == {"regular"} and _export_is_nonneg_int(h["regular"]))
+                )
+                if not valid_hint:
+                    add_finding("v3_malformed_decl_schema", lineno, f"invalid def.hints {h!r}")
+                    continue
+            if "safety" in payload and payload["safety"] not in _EXPORT_SAFETIES:
+                add_finding("v3_malformed_decl_schema", lineno, f"invalid def.safety {payload['safety']!r}")
+                continue
+            if "isUnsafe" in payload and type(payload["isUnsafe"]) is not bool:
+                add_finding("v3_malformed_decl_schema", lineno, "opaque.isUnsafe must be a boolean")
+                continue
+            if nid is None or ty is None or val_id is None or lparams is None or nid == 0:
+                if nid == 0:
+                    add_finding("v3_malformed_decl_schema", lineno, f"{decl_kind}.name cannot be anonymous")
+                continue
+            ex = names[nid]
+            if decl_kind == "def":
+                defs[ex] = (lineno, payload)
+            register_decl(decl_kind, lineno, ex, payload, lparams, [ty, val_id])
+            continue
+
+        if decl_kind == "quot":
+            pkeys = set(payload)
+            if not {"name", "levelParams", "type"}.issubset(pkeys) or not pkeys.issubset({"name", "levelParams", "type", "kind"}):
+                add_finding("v3_malformed_decl_schema", lineno, f"malformed `quot` keys: {sorted(pkeys)}")
+                continue
+            if "kind" in payload and payload["kind"] not in _EXPORT_QUOT_KINDS:
+                add_finding("v3_malformed_decl_schema", lineno, f"invalid quot.kind {payload['kind']!r}")
+                continue
+            nid = check_name_ref(payload["name"], lineno, "quot.name")
+            ty = check_expr_ref(payload["type"], lineno, "quot.type")
+            lparams = check_level_params(payload["levelParams"], lineno, "quot")
+            if nid is None or ty is None or lparams is None or nid == 0:
+                if nid == 0:
+                    add_finding("v3_malformed_decl_schema", lineno, "quot.name cannot be anonymous")
+                continue
+            register_decl("quot", lineno, names[nid], payload, lparams, [ty])
+            continue
+
+    # V1 completeness: if any of Bool / Bool.false / Bool.true is present, all
+    # three must be declared cleanly.
+    if bool_records:
+        for req_bool in (_EXPORT_BOOL_EXACT, _EXPORT_BOOL_FALSE_EXACT, _EXPORT_BOOL_TRUE_EXACT):
+            if req_bool not in bool_records:
+                any_line = next(iter(bool_records.values()))[1]
+                add_finding(
+                    "v1_export_bool_true_invariant", any_line,
+                    f"export defines partial Bool family without {_export_name_str(req_bool)}",
+                )
+
+    # Helper walks over the parsed expression DAG (strictly iterative/memoized).
+    def peel_foralls(eid: int, count: int) -> tuple[int | None, list[int]]:
+        cur = eid
+        domains: list[int] = []
+        for _ in range(count):
+            cur = unwrap_mdata(cur)
+            node = exprs.get(cur)
+            if node is None or node[0] != "forallE":
+                return None, domains
+            domains.append(node[2])
+            cur = node[3]
+        return unwrap_mdata(cur), domains
+
+    def get_app_spine(eid: int) -> tuple[int, list[int]]:
+        args: list[int] = []
+        cur = eid
+        for _ in range(4096):
+            cur = unwrap_mdata(cur)
+            node = exprs.get(cur)
+            if node is not None and node[0] == "app":
+                args.append(node[2])
+                cur = node[1]
+            else:
+                break
+        args.reverse()
+        return cur, args
+
+    def whnf_head(eid: int, unfold_defs: bool = True, limit: int = 32) -> int:
+        cur = eid
+        seen_defs: set[tuple[tuple[str, str | int], ...]] = set()
+        for _ in range(limit):
+            cur = unwrap_mdata(cur)
+            node = exprs.get(cur)
+            if node is None:
+                return cur
+            if node[0] == "letE":
+                cur = node[4]
+                continue
+            if node[0] == "const" and unfold_defs:
+                cex = names[node[1]]
+                if cex not in seen_defs and cex in defs:
+                    seen_defs.add(cex)
+                    cur = defs[cex][1]["value"]
+                    continue
+                return cur
+            if node[0] == "app":
+                fn_id, _ = get_app_spine(cur)
+                fnode = exprs.get(fn_id)
+                if fnode is not None and fnode[0] == "const" and unfold_defs:
+                    cex = names[fnode[1]]
+                    if cex not in seen_defs and cex in defs:
+                        seen_defs.add(cex)
+                        cur = defs[cex][1]["value"]
+                        continue
+                return cur
+            return cur
+        return cur
+
+    def collect_expr_subterms(roots: list[int], budget: int = 200000) -> set[int] | None:
+        visited: set[int] = set()
+        stack = list(roots)
+        steps = 0
+        while stack:
+            if steps >= budget:
+                return None
+            steps += 1
+            cur = stack.pop()
+            if cur in visited:
+                continue
+            visited.add(cur)
+            node = exprs.get(cur)
+            if node is None:
+                continue
+            k = node[0]
+            if k == "app":
+                stack.append(node[1])
+                stack.append(node[2])
+            elif k in ("lam", "forallE"):
+                stack.append(node[2])
+                stack.append(node[3])
+            elif k == "letE":
+                stack.append(node[2])
+                stack.append(node[3])
+                stack.append(node[4])
+            elif k == "proj":
+                stack.append(node[3])
+            elif k == "mdata":
+                stack.append(node[1])
+        return visited
+
+    def is_type_former_def(ex: tuple[tuple[str, str | int], ...]) -> bool:
+        entry = defs.get(ex)
+        if entry is None:
+            return False
+        cur = entry[1]["type"]
+        seen: set[tuple[tuple[str, str | int], ...]] = {ex}
+        for _ in range(64):
+            cur = unwrap_mdata(cur)
+            node = exprs.get(cur)
+            if node is None:
+                return False
+            if node[0] in ("forallE", "letE"):
+                cur = node[3] if node[0] == "forallE" else node[4]
+                continue
+            if node[0] == "sort":
+                return True
+            fn_id, _ = get_app_spine(cur)
+            fnode = exprs.get(fn_id)
+            if fnode is not None and fnode[0] == "const":
+                cex = names[fnode[1]]
+                if cex in seen or cex not in defs:
+                    return False
+                seen.add(cex)
+                cur = defs[cex][1]["value"]
+                continue
+            return False
+        return False
+
+    type_former_defs: set[tuple[tuple[str, str | int], ...]] = {
+        ex for ex in defs if is_type_former_def(ex)
+    }
+
+    # Build transitive set of polymorphic defs whose type/value mentions imax.
+    imax_defs: set[tuple[tuple[str, str | int], ...]] = set()
+    def_callers: dict[tuple[tuple[str, str | int], ...], list[tuple[tuple[str, str | int], ...]]] = {}
+    for dex, (_, dpay) in defs.items():
+        if not dpay["levelParams"]:
+            continue
+        ty_id, val_id = dpay["type"], dpay["value"]
+        if expr_has_any_imax.get(ty_id, False) or expr_has_any_imax.get(val_id, False):
+            imax_defs.add(dex)
+        subs = collect_expr_subterms([ty_id, val_id])
+        if subs is not None:
+            for sid in subs:
+                for cname, _ in expr_const_refs.get(sid, ()):
+                    if cname in defs:
+                        def_callers.setdefault(cname, []).append(dex)
+    work = list(imax_defs)
+    while work:
+        cur_d = work.pop()
+        for caller in def_callers.get(cur_d, ()):
+            if caller not in imax_defs:
+                imax_defs.add(caller)
+                work.append(caller)
+
+    def subst_level_inspect(
+        lid: int,
+        sigma: dict[tuple[tuple[str, str | int], ...], tuple[bool, bool, bool]],
+        memo: dict[int, tuple[bool, bool, bool]],
+    ) -> tuple[bool, bool, bool]:
+        """Non-normalizing memoized level analysis under `sigma`.
+
+        Returns `(def_zero, has_unnorm_imax, has_left_zero_imax)`.
+        """
+        if lid in memo:
+            return memo[lid]
+        stack: list[tuple[int, bool]] = [(lid, False)]
+        steps = 0
+        while stack:
+            steps += 1
+            if steps > 100000:
+                return (False, True, True)
+            cur, ready = stack.pop()
+            if cur in memo:
+                continue
+            node = levels[cur]
+            kind = node[0]
+            if kind == "zero":
+                memo[cur] = (True, False, False)
+            elif kind == "param":
+                memo[cur] = sigma.get(node[1], (False, False, False))
+            elif kind == "succ":
+                sub = node[1]
+                if ready:
+                    _, im, lzim = memo[sub]
+                    memo[cur] = (False, im, lzim)
+                else:
+                    stack.append((cur, True))
+                    stack.append((sub, False))
+            else:
+                la, lb = node[1], node[2]
+                if ready:
+                    za, ima, lzima = memo[la]
+                    zb, imb, lzimb = memo[lb]
+                    if kind == "max":
+                        memo[cur] = (za and zb, ima or imb, lzima or lzimb)
+                    else:
+                        memo[cur] = (zb, za or zb or ima or imb, (za and not zb) or lzima or lzimb)
+                else:
+                    stack.append((cur, True))
+                    stack.append((lb, False))
+                    stack.append((la, False))
+        return memo[lid]
+
+    def level_exact_param(lid: int) -> tuple[tuple[str, str | int], ...] | None:
+        node = levels.get(lid)
+        if node is not None and node[0] == "param":
+            return node[1]
+        return None
+
+    def subst_level_exact_param(
+        lid: int,
+        param_map: dict[tuple[tuple[str, str | int], ...], int],
+    ) -> tuple[tuple[str, str | int], ...] | None:
+        node = levels.get(lid)
+        if node is None or node[0] != "param":
+            return None
+        mapped = param_map.get(node[1])
+        if mapped is None:
+            return node[1]
+        return level_exact_param(mapped)
+
+    # V2: inductive, constructor, nested-container, and recursor integrity.
+    for ind_ex, (lineno, iv) in inductives.items():
+        all_ex = [names[x] for x in iv["all"]]
+        if ind_ex not in all_ex:
+            add_finding("v2_inductive_metadata_mismatch", lineno, f"inductive {_export_name_str(ind_ex)} missing from `all`")
+        for j_ex in all_ex:
+            if j_ex not in inductives:
+                add_finding("v2_inductive_metadata_mismatch", lineno, f"mutual block member {_export_name_str(j_ex)} is not declared")
+            else:
+                _, jv = inductives[j_ex]
+                if ([names[x] for x in jv["all"]] != all_ex
+                        or jv["numParams"] != iv["numParams"]
+                        or [names[x] for x in jv["levelParams"]] != [names[x] for x in iv["levelParams"]]):
+                    add_finding(
+                        "v2_inductive_metadata_mismatch", lineno,
+                        f"mutual block member {_export_name_str(j_ex)} disagrees on all/numParams/levelParams",
+                    )
+        for idx, cid in enumerate(iv["ctors"]):
+            c_ex = names[cid]
+            if c_ex not in ctors:
+                add_finding("v2_inductive_metadata_mismatch", lineno, f"listed ctor {_export_name_str(c_ex)} is not declared")
+            else:
+                _, cv = ctors[c_ex]
+                if (names[cv["induct"]] != ind_ex
+                        or cv["cidx"] != idx
+                        or cv["numParams"] != iv["numParams"]
+                        or [names[x] for x in cv["levelParams"]] != [names[x] for x in iv["levelParams"]]):
+                    add_finding(
+                        "v2_inductive_metadata_mismatch", lineno,
+                        f"ctor {_export_name_str(c_ex)} metadata disagrees with {_export_name_str(ind_ex)}",
+                    )
+
+        # Nested container check: walk ctor field domains, following local
+        # type-former def aliases (memoized & fuel-bounded).
+        all_set = set(all_ex)
+        pending_nested: list[tuple[int, bool]] = []
+        for cid in iv["ctors"]:
+            c_ex = names[cid]
+            if c_ex in ctors:
+                _, cv = ctors[c_ex]
+                _, doms = peel_foralls(cv["type"], cv["numParams"] + cv["numFields"])
+                for dom in doms:
+                    pending_nested.append((dom, False))
+        seen_alias_defs: set[tuple[tuple[str, str | int], ...]] = set()
+        reported_containers: set[tuple[tuple[str, str | int], ...]] = set()
+        nested_steps = 0
+        while pending_nested and nested_steps < 1024:
+            nested_steps += 1
+            cur_eid, in_alias = pending_nested.pop()
+            subs = collect_expr_subterms([cur_eid])
+            if subs is None:
+                add_finding("v2_nested_container_non_prefixed_ctor", lineno, "nested-container walk exhausted fuel")
+                break
+            for sid in subs:
+                head_eid = whnf_head(sid, unfold_defs=False, limit=16)
+                fn_id, args = get_app_spine(head_eid)
+                fnode = exprs.get(fn_id)
+                if fnode is None or fnode[0] != "const":
+                    continue
+                cex = names[fnode[1]]
+                if cex in all_set or cex in reported_containers:
+                    continue
+                if not in_alias:
+                    arg_subs = collect_expr_subterms(args)
+                    if arg_subs is None:
+                        continue
+                    mentions_block = any(
+                        cn in all_set
+                        for asid in arg_subs
+                        for cn, _ in expr_const_refs.get(asid, ())
+                    )
+                    if not mentions_block:
+                        continue
+                if cex in inductives:
+                    _, civ = inductives[cex]
+                    bad_ctors = [
+                        _export_name_str(names[cc])
+                        for cc in civ["ctors"]
+                        if not _export_ctor_prefixed(cex, names[cc])
+                    ]
+                    if bad_ctors:
+                        reported_containers.add(cex)
+                        add_finding(
+                            "v2_nested_container_non_prefixed_ctor", lineno,
+                            f"nested container {_export_name_str(cex)} has non-prefixed constructors {bad_ctors}",
+                        )
+                elif cex in defs and cex not in seen_alias_defs and cex in type_former_defs:
+                    seen_alias_defs.add(cex)
+                    pending_nested.append((defs[cex][1]["value"], True))
+
+    for c_ex, (lineno, cv) in ctors.items():
+        ind_ex = names[cv["induct"]]
+        if not _export_ctor_prefixed(ind_ex, c_ex):
+            add_finding(
+                "v2_non_prefixed_ctor", lineno,
+                f"constructor {_export_name_str(c_ex)} does not carry inductive {_export_name_str(ind_ex)} as prefix",
+            )
+        if ind_ex not in inductives:
+            add_finding("v2_inductive_metadata_mismatch", lineno, f"ctor {_export_name_str(c_ex)} parent {_export_name_str(ind_ex)} not declared")
+        else:
+            _, iv = inductives[ind_ex]
+            iv_ctors = [names[x] for x in iv["ctors"]]
+            if cv["cidx"] >= len(iv_ctors) or iv_ctors[cv["cidx"]] != c_ex:
+                add_finding(
+                    "v2_inductive_metadata_mismatch", lineno,
+                    f"ctor {_export_name_str(c_ex)} is not entry #{cv['cidx']} of {_export_name_str(ind_ex)}.ctors",
+                )
+        # V4: exact syntactic constructor return levels and recursive refs.
+        canon_params = [names[p] for p in cv["levelParams"]]
+        ret_eid, doms = peel_foralls(cv["type"], cv["numParams"] + cv["numFields"])
+        if ret_eid is None:
+            add_finding(
+                "v4_non_canonical_ctor_return_level", lineno,
+                f"ctor {_export_name_str(c_ex)} has fewer than {cv['numParams'] + cv['numFields']} binders",
+            )
+        else:
+            fn_id, ret_args = get_app_spine(ret_eid)
+            fnode = exprs.get(fn_id)
+            if fnode is None or fnode[0] != "const":
+                add_finding("v4_non_canonical_ctor_return_level", lineno, f"ctor {_export_name_str(c_ex)} return head is not a const")
+            else:
+                h_ex = names[fnode[1]]
+                ret_us = [level_exact_param(u) for u in fnode[2]]
+                if h_ex != ind_ex or ret_us != canon_params:
+                    add_finding(
+                        "v4_non_canonical_ctor_return_level", lineno,
+                        f"ctor {_export_name_str(c_ex)} returns {_export_name_str(h_ex)} with non-canonical universe arguments",
+                    )
+            block_all = (
+                set(names[x] for x in inductives[ind_ex][1]["all"])
+                if ind_ex in inductives
+                else {ind_ex}
+            )
+            rec_pending: list[tuple[int, dict[tuple[tuple[str, str | int], ...], int]]] = [
+                (e, {}) for e in (*doms, *ret_args)
+            ]
+            rec_seen: set[tuple[tuple[tuple[str, str | int], ...], tuple[int, ...]]] = set()
+            rec_steps = 0
+            while rec_pending and rec_steps < 1024:
+                rec_steps += 1
+                cur_e, pmap = rec_pending.pop()
+                subs = collect_expr_subterms([cur_e])
+                if subs is None:
+                    add_finding("v4_non_canonical_ctor_return_level", lineno, "ctor field walk exhausted fuel")
+                    break
+                for sid in subs:
+                    for cn, us in expr_const_refs.get(sid, ()):
+                        if cn in block_all:
+                            eff_us = [subst_level_exact_param(u, pmap) for u in us]
+                            if eff_us != canon_params:
+                                add_finding(
+                                    "v4_non_canonical_ctor_return_level", lineno,
+                                    f"recursive occurrence {_export_name_str(cn)} in ctor {_export_name_str(c_ex)} has non-canonical levels",
+                                )
+                        elif cn in defs and cn in type_former_defs:
+                            dpay = defs[cn][1]
+                            dparams = [names[p] for p in dpay["levelParams"]]
+                            if len(dparams) == len(us):
+                                mapped_us = tuple(
+                                    pmap.get(levels[u][1], u) if levels[u][0] == "param" else u
+                                    for u in us
+                                )
+                                key = (cn, mapped_us)
+                                if key not in rec_seen:
+                                    rec_seen.add(key)
+                                    rec_pending.append((dpay["value"], dict(zip(dparams, mapped_us))))
+
+    for lineno, rv in recs:
+        rec_ex = names[rv["name"]]
+        all_ex = [names[x] for x in rv["all"]]
+        rule_ctors = [names[r["ctor"]] for r in rv["rules"]]
+        major_ex: tuple[tuple[str, str | int], ...] | None = None
+        if rec_ex and rec_ex[-1] == ("str", "rec") and rec_ex[:-1] in all_ex:
+            major_ex = rec_ex[:-1]
+        owner_ex: tuple[tuple[str, str | int], ...] | None = None
+        if rule_ctors:
+            if rule_ctors[0] in ctors:
+                owner_ex = names[ctors[rule_ctors[0]][1]["induct"]]
+        else:
+            owner_ex = major_ex
+        target_ind = major_ex if major_ex is not None else owner_ex
+        major_iv = inductives[target_ind][1] if target_ind in inductives else None
+        expected_ctors = [names[c] for c in major_iv["ctors"]] if major_iv is not None else None
+        head_params = inductives[all_ex[0]][1]["numParams"] if all_ex and all_ex[0] in inductives else None
+        ok = (
+            expected_ctors == rule_ctors
+            and head_params == rv["numParams"]
+            and rv["numMotives"] >= len(all_ex)
+            and rv["numMotives"] > 0
+            and rv["numMinors"] >= len(rv["rules"])
+            and len(set(all_ex)) == len(all_ex)
+        )
+        for j_ex in all_ex:
+            if j_ex not in inductives:
+                ok = False
+            else:
+                jv = inductives[j_ex][1]
+                ok = ok and [names[x] for x in jv["all"]] == all_ex and jv["numParams"] == rv["numParams"]
+        if major_iv is not None:
+            ok = ok and rv["numIndices"] == major_iv["numIndices"]
+        if major_ex is not None and owner_ex is not None:
+            ok = ok and major_ex == owner_ex
+        if major_ex is None:
+            ok = ok and owner_ex is not None and owner_ex not in all_ex
+        for r in rv["rules"]:
+            rc_ex = names[r["ctor"]]
+            if rc_ex in ctors:
+                ok = ok and r["nfields"] == ctors[rc_ex][1]["numFields"]
+            else:
+                ok = False
+        if not ok:
+            add_finding(
+                "v2_malformed_rec_rules", lineno,
+                f"recursor {_export_name_str(rec_ex)} rules/metadata do not match its inductive",
+            )
+
+    # Per-declaration V2 (`proj`) and V4 (`imax`, undeclared params, arity,
+    # alias-hidden `Sort (imax a b)`) checks.
+    decl_level_arity: dict[tuple[tuple[str, str | int], ...], int] = {
+        ex: len(lps) for _, _, ex, lps, _ in all_decl_entries
+    }
+    checked_proj_eids: set[int] = set()
+    checked_bound_proj_eids: set[int] = set()
+    checked_arity_eids: set[int] = set()
+
+    def peel_lam_at_app(fn_eid: int) -> int | None:
+        k = 0
+        cur = fn_eid
+        for _ in range(256):
+            cur = unwrap_mdata(cur)
+            node = exprs.get(cur)
+            if node is not None and node[0] == "app":
+                cur = node[1]
+                k += 1
+            else:
+                break
+        for _ in range(k):
+            cur = unwrap_mdata(cur)
+            node = exprs.get(cur)
+            if node is not None and node[0] == "lam":
+                cur = node[3]
+            else:
+                return None
+        cur = unwrap_mdata(cur)
+        node = exprs.get(cur)
+        if node is not None and node[0] == "lam":
+            return node[3]
+        return None
+
+    def bound_ctor_proj_issues(
+        ctor_ex: tuple[tuple[str, str | int], ...],
+        ctor_ind: tuple[tuple[str, str | int], ...],
+        body_eid: int,
+        budget: int = 8192,
+    ) -> list[str]:
+        issues: list[str] = []
+        seen_bd: set[tuple[int, int]] = set()
+        stack_bd: list[tuple[int, int]] = [(body_eid, 0)]
+        steps = 0
+        while stack_bd and steps < budget:
+            steps += 1
+            cur_e, depth = stack_bd.pop()
+            if (cur_e, depth) in seen_bd:
+                continue
+            seen_bd.add((cur_e, depth))
+            node = exprs.get(cur_e)
+            if node is None:
+                continue
+            nk = node[0]
+            if nk == "proj":
+                ty_ex = names[node[1]]
+                scrut = whnf_head(node[3], unfold_defs=True, limit=16)
+                snode = exprs.get(scrut)
+                if snode is not None and snode[0] == "bvar" and snode[1] == depth and ctor_ind != ty_ex:
+                    issues.append(
+                        f"projection of {_export_name_str(ty_ex)} applied to bound constructor {_export_name_str(ctor_ex)}"
+                    )
+                stack_bd.append((node[3], depth))
+            elif nk == "mdata":
+                stack_bd.append((node[1], depth))
+            elif nk == "app":
+                lam_body = peel_lam_at_app(node[1])
+                if lam_body is not None:
+                    arg_h = whnf_head(node[2], unfold_defs=True, limit=16)
+                    anode = exprs.get(arg_h)
+                    if anode is not None and anode[0] == "bvar" and anode[1] == depth:
+                        stack_bd.append((lam_body, 0))
+                stack_bd.append((node[1], depth))
+                stack_bd.append((node[2], depth))
+            elif nk in ("lam", "forallE"):
+                stack_bd.append((node[2], depth))
+                stack_bd.append((node[3], depth + 1))
+            elif nk == "letE":
+                val_h = whnf_head(node[3], unfold_defs=True, limit=16)
+                vnode = exprs.get(val_h)
+                if vnode is not None and vnode[0] == "bvar" and vnode[1] == depth:
+                    stack_bd.append((node[4], 0))
+                stack_bd.append((node[2], depth))
+                stack_bd.append((node[3], depth))
+                stack_bd.append((node[4], depth + 1))
+        return issues
+
+    for kind, lineno, decl_ex, lparams, root_eids in all_decl_entries:
+        lp_set = frozenset(lparams)
+        if any(expr_has_unnorm_imax.get(eid, False) for eid in root_eids):
+            add_finding(
+                "v4_unnormalized_imax_zero", lineno,
+                f"{kind} {_export_name_str(decl_ex)} contains unnormalized `imax` with a syntactically zero argument",
+            )
+        used_params: set[tuple[tuple[str, str | int], ...]] = set()
+        for eid in root_eids:
+            used_params.update(expr_level_params.get(eid, ()))
+        undecl = sorted(_export_name_str(p) for p in used_params if p not in lp_set)
+        if undecl:
+            add_finding(
+                "v4_undeclared_level_param", lineno,
+                f"{kind} {_export_name_str(decl_ex)} references undeclared level parameter(s): {undecl}",
+            )
+
+        subs = collect_expr_subterms(root_eids)
+        if subs is None:
+            add_finding("v3_malformed_decl_schema", lineno, f"{kind} {_export_name_str(decl_ex)} expression walk exhausted fuel")
+            continue
+
+        zero_alias_apps: list[tuple[tuple[tuple[str, str | int], ...], list[int], dict[tuple[tuple[str, str | int], ...], tuple[bool, bool, bool]]]] = []
+        for sid in subs:
+            if sid not in checked_arity_eids:
+                checked_arity_eids.add(sid)
+                for cn, us in expr_const_refs.get(sid, ()):
+                    exp = decl_level_arity.get(cn)
+                    if exp is not None and len(us) != exp:
+                        add_finding(
+                            "v4_undeclared_level_param", lineno,
+                            f"constant {_export_name_str(cn)} instantiated with {len(us)} level(s), expected {exp}",
+                        )
+            for cn, us in expr_const_refs.get(sid, ()):
+                if cn in imax_defs and cn in defs:
+                    dpay = defs[cn][1]
+                    dparams = [names[p] for p in dpay["levelParams"]]
+                    if len(dparams) == len(us) and any(level_def_zero[u] for u in us):
+                        sigma = {
+                            dp: (level_def_zero[u], level_has_unnorm_imax[u], level_has_left_zero_imax[u])
+                            for dp, u in zip(dparams, us)
+                        }
+                        zero_alias_apps.append((cn, [dpay["type"], dpay["value"]], sigma))
+            if sid not in checked_proj_eids and sid in expr_projs:
+                checked_proj_eids.add(sid)
+                for ty_ex, pidx, scrut_id in expr_projs[sid]:
+                    if ty_ex not in inductives:
+                        add_finding(
+                            "v2_proj_integrity", lineno,
+                            f"projection .{pidx} targets undeclared inductive {_export_name_str(ty_ex)}",
+                        )
+                        continue
+                    _, iv = inductives[ty_ex]
+                    if len(iv["ctors"]) != 1 or iv["numIndices"] != 0:
+                        add_finding(
+                            "v2_proj_integrity", lineno,
+                            f"projection .{pidx} targets non-structure inductive {_export_name_str(ty_ex)}",
+                        )
+                        continue
+                    only_ctor = names[iv["ctors"][0]]
+                    if only_ctor not in ctors or pidx >= ctors[only_ctor][1]["numFields"]:
+                        add_finding(
+                            "v2_proj_integrity", lineno,
+                            f"projection .{pidx} of {_export_name_str(ty_ex)} is out of range",
+                        )
+                        continue
+                    head_e = whnf_head(scrut_id, unfold_defs=True, limit=32)
+                    fn_id, _ = get_app_spine(head_e)
+                    fnode = exprs.get(fn_id)
+                    if fnode is not None and fnode[0] == "const":
+                        sc_ex = names[fnode[1]]
+                        if sc_ex in ctors and names[ctors[sc_ex][1]["induct"]] != ty_ex:
+                            add_finding(
+                                "v2_proj_integrity", lineno,
+                                f"projection of {_export_name_str(ty_ex)} applied to constructor {_export_name_str(sc_ex)}",
+                            )
+            if sid not in checked_bound_proj_eids:
+                snode = exprs.get(sid)
+                if snode is not None and snode[0] in ("letE", "app"):
+                    checked_bound_proj_eids.add(sid)
+                    if snode[0] == "letE":
+                        bound_e, body_e = snode[3], snode[4]
+                    else:
+                        lam_b = peel_lam_at_app(snode[1])
+                        bound_e, body_e = (snode[2], lam_b) if lam_b is not None else (None, None)
+                    if bound_e is not None and body_e is not None:
+                        bh = whnf_head(bound_e, unfold_defs=True, limit=16)
+                        bfn, _ = get_app_spine(bh)
+                        bfnode = exprs.get(bfn)
+                        if bfnode is not None and bfnode[0] == "const":
+                            bcex = names[bfnode[1]]
+                            if bcex in ctors:
+                                bind_ex = names[ctors[bcex][1]["induct"]]
+                                for detail in bound_ctor_proj_issues(bcex, bind_ex, body_e):
+                                    add_finding("v2_proj_integrity", lineno, detail)
+
+        # Alias-hidden `Sort (imax a b)` instantiated with a zero level.
+        if zero_alias_apps:
+            aseen: set[tuple[tuple[tuple[str, str | int], ...], tuple[tuple[bool, bool, bool], ...]]] = set()
+            asteps = 0
+            while zero_alias_apps and asteps < 512:
+                asteps += 1
+                aname, aroots, asigma = zero_alias_apps.pop()
+                akey = (aname, tuple(asigma.values()))
+                if akey in aseen:
+                    continue
+                aseen.add(akey)
+                asubs = collect_expr_subterms(aroots)
+                if asubs is None:
+                    add_finding("v4_unnormalized_imax_zero", lineno, "alias level walk exhausted fuel")
+                    break
+                lmemo: dict[int, tuple[bool, bool, bool]] = {}
+                for asid in asubs:
+                    anode = exprs[asid]
+                    if anode[0] == "sort":
+                        _, _, lzim = subst_level_inspect(anode[1], asigma, lmemo)
+                        if lzim:
+                            add_finding(
+                                "v4_unnormalized_imax_zero", lineno,
+                                f"alias {_export_name_str(aname)} instantiates to unnormalized `imax 0 u`",
+                            )
+                    elif anode[0] == "const":
+                        cn = names[anode[1]]
+                        us = anode[2]
+                        inst_vals = [subst_level_inspect(u, asigma, lmemo) for u in us]
+                        if any(v[2] for v in inst_vals):
+                            add_finding(
+                                "v4_unnormalized_imax_zero", lineno,
+                                f"alias {_export_name_str(aname)} instantiates {_export_name_str(cn)} with unnormalized `imax 0 u`",
+                            )
+                        if cn in imax_defs and cn in defs:
+                            dpay = defs[cn][1]
+                            dparams = [names[p] for p in dpay["levelParams"]]
+                            if len(dparams) == len(inst_vals) and any(v[0] for v in inst_vals):
+                                zero_alias_apps.append((cn, [dpay["type"], dpay["value"]], dict(zip(dparams, inst_vals))))
+
+    return findings
+
+
+def validate_export_ndjson_file(path: Path, *, max_depth: int = 128) -> dict[str, object]:
+    """Read an NDJSON export file as raw bytes and validate it strictly."""
+    regular(path, EXPORT_NDJSON_PHASE)
+    try:
+        raw_bytes = path.read_bytes()
+    except OSError as error:
+        raise Failure(2, EXPORT_NDJSON_PHASE, f"cannot read export {path}: {error}", stage="export_ndjson") from error
+    findings = validate_export_ndjson_strict(raw_bytes, max_depth=max_depth)
+    return {
+        "ok": len(findings) == 0,
+        "stage": EXPORT_NDJSON_PHASE,
+        "findings": findings,
+    }
+
+
 def main() -> int:
     try:
         return _main()
@@ -8563,6 +10315,10 @@ def _main() -> int:
     parser.add_argument("--audit-olean", type=Path, metavar="REQUEST",
                         help="audit the compiled modules named by a JSON request with OleanEnvAuditor "
                              "(trust-gating policy) and print its verdict")
+    parser.add_argument("--validate-export-ndjson", type=Path, metavar="EXPORT",
+                        help="strictly validate a Lean NDJSON export file against V1-V5 soundness checks")
+    parser.add_argument("--json", action="store_true",
+                        help="emit machine-readable JSON output (with --validate-export-ndjson)")
     args = parser.parse_args()
     checkout = Path(__file__).resolve().parent.parent.parent
     if args.lean is not None and not args.lean.is_absolute():
@@ -8571,6 +10327,43 @@ def _main() -> int:
         sys.path.insert(0, str(checkout / "tests/trusted-boundary"))
         from test_boundary import self_test
         return self_test(checkout, args.lean)
+    if args.validate_export_ndjson is not None:
+        try:
+            verdict = validate_export_ndjson_file(args.validate_export_ndjson)
+        except Failure as error:
+            if args.json:
+                print(json.dumps({
+                    "ok": False,
+                    "stage": EXPORT_NDJSON_PHASE,
+                    "findings": [_export_finding("v3_io_error", 0, str(error))],
+                }, sort_keys=True))
+            else:
+                print(f"Trusted check failed ({EXPORT_NDJSON_PHASE}): {error}", file=sys.stderr)
+            return error.code
+        except OSError as error:
+            if args.json:
+                print(json.dumps({
+                    "ok": False,
+                    "stage": EXPORT_NDJSON_PHASE,
+                    "findings": [_export_finding("v3_io_error", 0, str(error))],
+                }, sort_keys=True))
+            else:
+                print(f"Trusted check failed ({EXPORT_NDJSON_PHASE}): {error}", file=sys.stderr)
+            return 2
+        if verdict["ok"]:
+            if args.json:
+                print(json.dumps(verdict, sort_keys=True))
+            else:
+                print("PASS: export_ndjson validation succeeded (0 findings)")
+            return 0
+        if args.json:
+            print(json.dumps(verdict, sort_keys=True))
+        else:
+            hits = verdict["findings"]
+            shown = "; ".join(f"line {f['line']}: [{f['code']}] {f['detail']}" for f in hits[:_MAX_REPORTED_FINDINGS])
+            more = f" (+{len(hits) - _MAX_REPORTED_FINDINGS} more)" if len(hits) > _MAX_REPORTED_FINDINGS else ""
+            print(f"Trusted check failed ({EXPORT_NDJSON_PHASE}): {len(hits)} finding(s): {shown}{more}", file=sys.stderr)
+        return 1
     base_snapshot = args.base_snapshot
     if base_snapshot is None and os.environ.get("ANNEAL_TRUSTED_BASE_SNAPSHOT"):
         base_snapshot = Path(os.environ["ANNEAL_TRUSTED_BASE_SNAPSHOT"])
