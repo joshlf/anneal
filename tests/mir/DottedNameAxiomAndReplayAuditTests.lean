@@ -161,6 +161,7 @@ FIXTURES = [
     ("vf_assume", "Verify.Assume", "import Trusted.VerificationResult\nimport Assumptions.Ax\n"
      "theorem Verify.Assume.verified : Trusted.VerificationResult.VerificationResult := (fun _ => .ok) asm\n",
      ["vf_stub", "asm_ax"]),
+    ("v3_unsafe_rec_substr", "Proof.UnsafeRecSubstr", "def g_unsafe_rec : Nat := 1\n", []),
     ("vf_stub", "Trusted.VerificationResult",
      "namespace Trusted.VerificationResult\ninductive VerificationResult : Prop where | ok\n"
      "inductive UbExceptionVerificationResult : Prop where | ok\n"
@@ -359,6 +360,32 @@ def tb_case(label, arts, mods, needle=None, roles=("audit", "theory", "test"), o
             hits = all(needle and needle in m for _, m in seen_msgs)
             line += f"\n  why={needle if hits else 'MISSING<' + str(needle) + '>'}"
     return line
+
+
+def oea_source_case(label, text, needle=None, ok=False):
+    """`olean-audit` of the honest base with one `sources` entry holding
+    `text` (the source-level `_unsafe_rec` scan)."""
+    src_dir = TMP / "src_cases"
+    src_dir.mkdir(mode=0o700, exist_ok=True)
+    path = src_dir / f"{label}.lean"
+    path.write_text(text)
+    arts, mods = single("honest_base")
+    return oea_case(label, arts, mods, needle, ok=ok, extra={"sources": [[mods[0], str(path)]]})
+
+
+def tb_verify_cli(label, vf_label, flags, needle=None, ok=False):
+    """The `TrustedBoundary verify-audit --...` command-line entry point
+    (flag parsing, `LEAN_PATH` search path, exit code, stdout item lines)."""
+    mod, _, deps = FIX[vf_label]
+    search = ":".join([str(FX / vf_label)] + [str(FX / d) for d in deps])
+    out = subprocess.run([str(TMP / "TrustedBoundary"), "verify-audit", f"--verify-modules={mod}"] + flags,
+                         env={**CHILD_ENV, "LEAN_PATH": search}, capture_output=True, text=True)
+    if out.returncode == 0:
+        items = [l.split("\t")[1:] for l in out.stdout.splitlines() if l.startswith("VERIFY_AUDIT_ITEM")]
+        return f"TBC {label}: rc=0 items={items}" + ("" if ok else " UNEXPECTED_PASS")
+    if out.returncode != 1 or not out.stderr.startswith("policy:"):
+        raise ProtocolError(f"{label}: non-policy verify-audit CLI failure rc={out.returncode}: {out.stderr[:400]}")
+    return f"TBC {label}: rc=1 policy\n  why={needle_in(out.stderr, needle)}" + (" UNEXPECTED_FAIL" if ok else "")
 
 
 def tb_down_fields(label, arts, fields, needle=None):
@@ -603,6 +630,33 @@ def build_jobs():
                          "[moduleProvenanceSpoofed] toolchain-named module Init.Fake listed in audited modules"))
     add(lambda: oea_case("v4_mod_missing_parts", [["Proof.ModHonest", [[fx_art("v4_mod_honest")[1][0][0]], []]]],
                          ["Proof.ModHonest"], "exists but was omitted from the artifacts"))
+    # `olean-audit` source scan (`_unsafe_rec` identifiers and the
+    # string-unaware comment-stripped layer), artifact provenance roots, and
+    # request-shape gates.
+    honest_src = (FX / "honest_base" / "Proof" / "HonestBase.lean").read_text()
+    add(lambda: oea_case("v3_decl_unsafe_rec_substr", *single("v3_unsafe_rec_substr"),
+                         "non-companion declaration name mentions _unsafe_rec"))
+    add(lambda: oea_source_case("pos_src_honest", honest_src, ok=True))
+    add(lambda: oea_source_case("pos_src_comment_only", "-- g_unsafe_rec in a comment\n/- and _unsafe_rec here -/\n" + honest_src, ok=True))
+    add(lambda: oea_source_case("v3_src_ident", "def g_unsafe_rec : Nat := 1\n", "user identifiers must not mention _unsafe_rec"))
+    add(lambda: oea_source_case("v3_src_string", "def s : String := \"g_unsafe_rec\"\n", "_unsafe_rec appears outside comments"))
+    add(lambda: oea_source_case("v3_src_unbalanced", "def s : String := \"unterminated\n", "source scan ended with unclosed string"))
+    add(lambda: oea_case("pos_build_root", *single("honest_base"), ok=True,
+                         extra={"approvedBuildRoots": [str(FX / "honest_base")]}))
+    add(lambda: oea_case("v4_build_root_escape", *single("honest_base"), "escapes approvedBuildRoots",
+                         extra={"approvedBuildRoots": [str(FX / "ax_all")]}))
+    add(lambda: oea_case("v4_build_root_missing", *single("honest_base"), "is not a canonical directory",
+                         extra={"approvedBuildRoots": [str(FX / "honest_base"), str(FX / "no_such_root")]}))
+    add(lambda: oea_case("req_dup_module", single("honest_base")[0], ["Proof.HonestBase", "Proof.HonestBase"],
+                         "duplicate audited module Proof.HonestBase"))
+    add(lambda: oea_case("req_zero_heartbeats", *single("honest_base"), "nativeHeartbeats: must be positive",
+                         extra={"nativeHeartbeats": 0}))
+    add(lambda: oea_case("v4_dup_artifact", single("honest_base")[0] * 2, ["Proof.HonestBase"], "duplicate artifact entry"))
+    add(lambda: tb_verify_cli("vfc_assume_denied", "vf_assume", [],
+                              "depends on assumption axiom asm from Assumptions.Ax"))
+    add(lambda: tb_verify_cli("vfc_assume_allowed", "vf_assume", ["--allow-assumptions=true"], ok=True))
+    add(lambda: tb_verify_cli("vfc_assume_reset", "vf_assume", ["--allow-assumptions=true", "--allow-assumptions=false"],
+                              "depends on assumption axiom asm from Assumptions.Ax"))
     # Sibling scope of an identical reserved-theorem copy: a strict `theory`
     # module may only share `rf.eq_1` with strict siblings (never with a
     # `trusted` first writer), while a `test` module may share it with any
@@ -1702,7 +1756,7 @@ private def runLiveSuite : IO Unit := do
   IO.println s!"tmp_clean={!stillExists}"
 
 /--
-info: PY_fixtures: compiled=80 clean=true
+info: PY_fixtures: compiled=81 clean=true
 OEA_parse_grid: n=52 B=11 U=3 M=0 rejected=38
 OEA_v1_structured: spoofNe=true sameRender=true spoofWellFormed=false
 OEA_admission: n=26 bad=#[]
@@ -2009,6 +2063,33 @@ OEA req_toolchain_module: rc=1 policy req:moduleProvenanceSpoofed
       audited modules
 OEA v4_mod_missing_parts: rc=1 policy missingPrivateArtifact=1
   why=exists but was omitted from the artifacts
+OEA v3_decl_unsafe_rec_substr: rc=1 policy sourceForbiddenIdentifier=1
+  why=non-companion declaration name mentions _unsafe_rec
+OEA pos_src_honest: rc=0 ok replay=True axioms=[] companions=0
+OEA pos_src_comment_only: rc=0 ok replay=True axioms=[] companions=0
+OEA v3_src_ident: rc=1 policy sourceForbiddenIdentifier=2
+  why=user identifiers must not mention _unsafe_rec
+OEA v3_src_string: rc=1 policy sourceForbiddenIdentifier=1
+  why=_unsafe_rec appears outside comments
+OEA v3_src_unbalanced: rc=1 policy sourceForbiddenIdentifier=1
+  why=source scan ended with unclosed string
+OEA pos_build_root: rc=0 ok replay=True axioms=[] companions=0
+OEA v4_build_root_escape: rc=1 policy moduleProvenanceSpoofed=1
+  why=escapes approvedBuildRoots
+OEA v4_build_root_missing: rc=1 policy moduleProvenanceSpoofed=1
+  why=is not a canonical directory
+OEA req_dup_module: rc=1 policy req:-
+  why=duplicate audited module Proof.HonestBase
+OEA req_zero_heartbeats: rc=1 policy req:-
+  why=nativeHeartbeats: must be positive
+OEA v4_dup_artifact: rc=1 policy moduleProvenanceSpoofed=1
+  why=duplicate artifact entry
+TBC vfc_assume_denied: rc=1 policy
+  why=depends on assumption axiom asm from Assumptions.Ax
+TBC vfc_assume_allowed: rc=0 items=[['Verify.Assume', 'VerifiedConditional',
+    'asm']]
+TBC vfc_assume_reset: rc=1 policy
+  why=depends on assumption axiom asm from Assumptions.Ax
 TBD v3_res_sibling_trusted: rc=1 policy tag=-
   why=inventory origin mismatch rf.eq_1
 TBD pos_res_sibling_test: rc=0 ok
@@ -2477,7 +2558,7 @@ PF pos_trusted_export: OK
 PF pos_proof_ns: OK
 PF pos_specs_ns: OK
 PF pos_deriving: OK
-PY_cases: n=363 unexpected=0
+PY_cases: n=378 unexpected=0
 PY_parse_parity: n=52 oea=True tb=True
 PY_strict_json: ['OK', 'ValueError', 'ValueError', 'ValueError', 'ValueError',
     'ValueError', 'OK']
