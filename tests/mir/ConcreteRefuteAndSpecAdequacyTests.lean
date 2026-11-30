@@ -50,36 +50,49 @@ Exercises `Anneal.Diag.ConcreteRefuteV2026` over genuine `V2026_06_01`
      `EnvelopeTheorem` (honest `.unbridged` disclosure + `noPinnedBoundaryRef`),
      positive `BodyRefutesUB`, and refutations of `BodySatisfiesEntry` /
      `EnvelopeTheorem` on all mutant families.
-5. **Adversarial Vacuity, Realism, `unsafe fn`, Interprocedural & Adequacy Regressions**:
+5. **Adversarial Vacuity, Realism, `unsafe fn`, Divergence, Interprocedural & Adequacy Regressions**:
    - Fail-closed `v2026ConcreteExecModel` / `v2026ConcreteExecModelWithUnsafe`:
-     rejects malformed `prog.callees`, unresolved external calls,
+     rejects malformed `prog.callees`, duplicate or split-brain `defPath`s
+     across `prog.bodies ++ prog.callees`, unresolved external calls,
      `FailureKind.unsupported` semantic gaps, missing bodies, fabricated
-     unwind/abort memories, and caller misuse outside `unsafe fn` `safetyPre`
-     while certifying genuine UB inside `safetyPre` and positive `unsafe fn`
-     `EnvelopeTheorem`s.
+     unwind/abort memories, cross-body `unsafe fn` laundering (via per-item
+     `unsafeFnClassificationGapFor body.defPath`), and caller misuse outside
+     `unsafe fn` `safetyPre`, with full `WithUnsafe` refutation parity.
    - `RootEntryMemory` / `RootEntryMemoryFor`: rejects undeclared callee tables,
      `rootUnwindCeiling = false` (blocking fake UB on safe panics), smuggled
      `traitImpls`/`fnPtrs`, colliding `borrows`/`nextTag`, borrows of root
      locals, and colliding `globals`/`nextAllocId`.
    - `DualPolarWitness.PostAdequate` / `.MutantBacked` / `.StronglyPostAdequate`
-     / `.Realistic`: closes the `.ambientFrame` ill-formed-body / same-body /
-     input-mismatch bypass and guarantees `bodyMut.wellFormed = true ∧ bodyMut ≠ bodyGood`.
+     / `.Realistic` (including `.execDiverge`): closes the `.ambientFrame`
+     ill-formed-body / same-body / input-mismatch bypass and guarantees
+     `bodyMut.wellFormed = true ∧ bodyMut ≠ bodyGood`.
    - `veil#226`: `AmbientFrameExactOn` and `AmbientFrameNonVacuousExactOn` kill
      weakened slot-only frame predicates AND reject vacuous `pre := False`,
      `post := False`, constant `obs`, and return-value-blind frame specs.
    - `kani#5238`: `LoopInvNonVacuouslyMaintained`, `LoopHeadVisited`,
      `LoopHeadVisitedTwice`, and `ConjoinLoopInvs` reject vacuous `inv := False`
-     on UB/external-call/dead-head bodies while certifying multi-clause dropped
-     loop-head invariants.
+     on UB/external-call/dead-head/diverging bodies while certifying
+     multi-clause dropped loop-head invariants.
+   - Out-of-fuel vs genuine divergence & 3-tier termination hierarchy:
+     distinguishes insufficient fuel from kernel-checked lassos
+     (`ConcreteDivergeWitness`, `ConcreteSilentDivergeWitness`), proves vacuous
+     `StatefulClaim` admission (`post := False`) on any diverging loop,
+     separates observable-event `Productive` loops (`loopAccumMutStuck`) from
+     silent `.tau`-cycle loops (`loopSilentSpin`), and refutes `TotalClaim`
+     (`¬ Productive`, zero `Classical.choice` in proof) and
+     `v2026ConcreteExecModelWithUnsafe` (`effects.terminates = true`).
    - Interprocedural linked callee execution (`callees ≠ []`): exercises real
      `TerminatorKind.call` frame push/pop, root-frame `isLoopHead` isolation
-     from callee blocks, and callee-mutant `EnvelopeTheorem` refutation.
+     from callee blocks, split-brain callee-spoofing rejection, and
+     callee-mutant `EnvelopeTheorem` refutation.
 6. **Self-Tested Trailing `run_cmd` Axiom, Hygiene & Transitive-Source Gate**:
    - Self-tests 20 independent detectors (including real `withoutModifyingEnv`
      + `addDecl` + `auditConst` probes for `sorryAx`, `Lean.ofReduceNat`,
      `Lean.ofReduceBool`, `Lean.trustCompiler`, real `V2026_08_01`
-     `checkNoLeanModule` probe, and strict `isDefn`-gated `isGeneratedThm`)
-     with exact diagnostic fragments.
+     `checkNoLeanModule` probe, and AST-type-checked `isGeneratedThm` tested
+     against real `addDecl` spoof theorems `.eq_1`, `.eq_def`, `.congr_eq_1`,
+     `Prop`-ctor `.injEq`/`.sizeOf_spec`, 0-ary ctor `.injEq`, fake `.brecOn`,
+     and unreferenced `._proof_99`) with exact diagnostic fragments.
    - Audits every constant of `Anneal.Diag.ConcreteRefuteV2026` and this test
      module (including `Diverges`-pruned `Lean.Order.*` checks on BOTH modules),
      for counts, axioms, pinned `Trusted.*`-inheritance allowlists, zero
@@ -2837,7 +2850,8 @@ well-formedness and genuine `unsafe fn` `safetyPre` gating (pure `[propext]`):
   `safetyPre`, establishing genuine `BodyRefutesUB`. -/
 theorem test_unsafe_fn_safetyPre_and_malformed_callees :
     let gaps : List DisclosedGap :=
-      [.unbridgedSemantics "v2026_06_01_concrete_mir", unsafeFnClassificationGap]
+      [.unbridgedSemantics "v2026_06_01_concrete_mir",
+       unsafeFnClassificationGapFor "crate::arith::add_unchecked"]
     let safePre : (List Value × Memory) → Prop :=
       fun q => ∃ x y : Nat, Nat.add x y < scalarModulus 4 ∧
         q.1 = [u32Val x, u32Val y] ∧ q.2.borrows = []
@@ -2886,7 +2900,7 @@ theorem test_unsafe_fn_safetyPre_and_malformed_callees :
         addUncheckedSafeBody unsafeAddEntry := by
     refine ⟨rfl, rfl, rfl,
       (fun g hg => by
-        have hg' : g ∈ [unsafeFnClassificationGap] := hg
+        have hg' : g ∈ [unsafeFnClassificationGapFor "crate::arith::add_unchecked"] := hg
         cases hg' with
         | head _ => exact List.Mem.tail _ (List.Mem.head _)
         | tail _ hTl => cases hTl),
@@ -3352,7 +3366,7 @@ theorem test_interprocedural_linked_callee_admit_refute_and_loopHead_isolation :
   exact ⟨rfl, rfl, rfl, rfl, hNV, ⟨hRefMut⟩,
     refute_singleBody_envelopeTheorem (List.Mem.head _) hNotSat⟩
 
-/-! ### 5g. Out-of-Fuel vs Genuine Divergence, and Undisclosed `unsafe` Classification -/
+/-! ### 5l. Out-of-Fuel vs Genuine Divergence, and Per-Item `unsafe` Disclosure -/
 
 /-- Stuck-loop mutant (`kani#5238`-style): the loop body forgets to advance
 `i`, so `i < n` holds forever and the loop never exits. Every
@@ -3439,12 +3453,20 @@ theorem test_outOfFuel_vs_lasso_divergence_pure :
        (fun h => ConcreteOutcome.noConfusion h) w
        (congrArg Prod.fst hEq) (congrArg Prod.snd hEq))⟩
 
-/-- Test 23: an `unsafe` classification must be disclosed (pure `[propext]`).
-`CapturedMir` carries no `unsafe fn` qualifier, so classifying the SAFE-function
-UB mutant `clampAddMutUb` as `unsafe` (to hide its overflow UB behind a
-`safetyPre`) certifies and refutes NOTHING unless `unsafeFnClassificationGap` is
-disclosed; the safe model requires no such gap. -/
+/-- Test 23: per-item `unsafe` classification disclosure prevents cross-body
+laundering (pure `[propext]`):
+- classifying the SAFE-function UB mutant `clampAddMutUb` as `unsafe` certifies
+  and refutes NOTHING when no `unsafe` gap is disclosed;
+- EVEN in a multi-body crate where a legitimate `unsafe fn`
+  (`crate::arith::add_unchecked`) HAS disclosed
+  `unsafeFnClassificationGapFor "crate::arith::add_unchecked"`, laundering
+  `clampAddMutUb` (`"crate::arith::clamp_add"`) in the SAME `gaps` list STILL
+  fails (`¬ BodySatisfiesEntry`, `¬ BodyRefutesUB`, `¬ EnvelopeTheorem`);
+- the safe model requires no such gap. -/
 theorem test_unsafe_classification_must_be_disclosed :
+    let gapsOnlyOther : List DisclosedGap :=
+      [.unbridgedSemantics "v2026_06_01_concrete_mir",
+       unsafeFnClassificationGapFor "crate::arith::add_unchecked"]
     (∀ (e : VerifiedEntry Nat (List Value × Memory) Value Memory),
       ¬ BodySatisfiesEntry (v2026ConcreteExecModelWithUnsafe (fun _ => true))
           { bodies := [clampAddMutUb] } 0
@@ -3453,16 +3475,241 @@ theorem test_unsafe_classification_must_be_disclosed :
       ¬ BodyRefutesUB (v2026ConcreteExecModelWithUnsafe (fun _ => true))
           { bodies := [clampAddMutUb] } 0
           [.unbridgedSemantics "v2026_06_01_concrete_mir"] clampAddMutUb r) ∧
+    (∀ (e : VerifiedEntry Nat (List Value × Memory) Value Memory),
+      ¬ BodySatisfiesEntry (v2026ConcreteExecModelWithUnsafe (fun _ => true))
+          { bodies := [addUncheckedSafeBody, clampAddMutUb] } 1
+          gapsOnlyOther clampAddMutUb e) ∧
+    (∀ (e : VerifiedEntry Nat (List Value × Memory) Value Memory),
+      ¬ BodySatisfiesEntry (v2026ConcreteExecModelWithUnsafe (fun _ => true))
+          { bodies := [clampAddMutUb] } 0 gapsOnlyOther clampAddMutUb e) ∧
+    (∀ (r : RefutationEntry Nat (List Value × Memory)),
+      ¬ BodyRefutesUB (v2026ConcreteExecModelWithUnsafe (fun _ => true))
+          { bodies := [clampAddMutUb] } 0 gapsOnlyOther clampAddMutUb r) ∧
+    (∀ (e : VerifiedEntry Nat (List Value × Memory) Value Memory),
+      ¬ EnvelopeTheorem
+          (mkEnvelope (v2026ConcreteExecModelWithUnsafe (fun _ => true))
+            { bodies := [clampAddMutUb] } [e] [] [] [.forallSafety] gapsOnlyOther)) ∧
     v2026ConcreteExecModel.requiredGaps clampAddMutUb = [] := by
-  have hNotMem : ¬ unsafeFnClassificationGap ∈
+  intro gapsOnlyOther
+  have hNotMemEmpty : ¬ unsafeFnClassificationGapFor clampAddMutUb.defPath ∈
       [DisclosedGap.unbridgedSemantics "v2026_06_01_concrete_mir"] := by
     intro h
-    have h' : DisclosedGap.unverifiedDownstream "unsafe_fn_classification" ∈
+    have h' : DisclosedGap.unverifiedDownstream
+        "unsafe_fn_classification:crate::arith::clamp_add" ∈
         [DisclosedGap.unbridgedSemantics "v2026_06_01_concrete_mir"] := h
     cases h' with
     | tail _ hTl => cases hTl
-  exact ⟨fun _ => not_bodySatisfiesEntry_of_undisclosed_unsafe rfl hNotMem,
-    fun _ => not_bodyRefutesUB_of_undisclosed_unsafe rfl hNotMem, rfl⟩
+  have hNotMemOther : ¬ unsafeFnClassificationGapFor clampAddMutUb.defPath ∈
+      gapsOnlyOther := by
+    intro h
+    cases List.mem_cons.mp h with
+    | inl h1 => cases h1
+    | inr h2 =>
+      cases List.mem_cons.mp h2 with
+      | inl h3 =>
+        have hs := DisclosedGap.unverifiedDownstream.inj h3
+        have hEq :
+            (("unsafe_fn_classification:" ++ clampAddMutUb.defPath) ==
+             ("unsafe_fn_classification:" ++ addUncheckedSafeBody.defPath)) = true := by
+          rw [hs]; rfl
+        cases hEq
+      | inr h4 => cases h4
+  exact ⟨fun _ => not_bodySatisfiesEntry_of_undisclosed_unsafe rfl hNotMemEmpty,
+    fun _ => not_bodyRefutesUB_of_undisclosed_unsafe rfl hNotMemEmpty,
+    fun _ => not_bodySatisfiesEntry_of_undisclosed_unsafe rfl hNotMemOther,
+    fun _ => not_bodySatisfiesEntry_of_undisclosed_unsafe rfl hNotMemOther,
+    fun _ => not_bodyRefutesUB_of_undisclosed_unsafe rfl hNotMemOther,
+    fun e => refute_singleBody_envelopeTheorem_withUnsafe (List.Mem.head _)
+      (not_bodySatisfiesEntry_of_undisclosed_unsafe rfl hNotMemOther),
+    rfl⟩
+
+/-! ### 5m. Split-Brain Callee Spoofing, `WithUnsafe` Refutation Parity & 3-Tier ITree Divergence Hierarchy -/
+
+/-- Genuine SILENT (`.tau`-only) infinite loop `V2026_06_01` `CapturedMir` body
+(`bb0: goto bb0`, zero `MirObsE` events). -/
+def loopSilentSpin : CapturedMir :=
+  mkBody "crate::loops::silent_spin" 1
+    [ mkDecl tyTupleU32U32 (some "ret"),
+      mkDecl tyU32 (some "n") ]
+    [ mkBb [] (.goto 0) ]
+    tupleU32U32Layout
+
+/-- Kernel-checked SILENT lasso witness for `loopSilentSpin` (0-step stem,
+1-step pure `.tau` cycle). -/
+def loopSilentSpinDiverges :
+    ConcreteSilentDivergeWitness loopSilentSpin [] loopAccumPre where
+  args := [u32Val 3]
+  mem₀ := initMemoryOfBody loopSilentSpin
+  stemSteps := 0
+  cycleSteps := 0
+  loopState := .running
+    (initMachineStateWithMemoryAndCallees loopSilentSpin [u32Val 3]
+      (initMemoryOfBody loopSilentSpin) [])
+  stemTrace := []
+  h_wf := rfl
+  h_callees_wf := rfl
+  h_arity := rfl
+  h_args_ty := ⟨u32Val_valid rfl, True.intro⟩
+  h_root := rootEntryMemoryFor_initMemoryOfBody rfl
+  h_pre := rfl
+  h_stem := rfl
+  h_cycle := rfl
+
+/-- `DualPolarWitness` pairing terminating `loopAccumGood` with diverging
+`loopAccumMutStuck` via `ConcreteRefuteWitness.execDiverge`. -/
+def dualPolarLoopStuck :
+    DualPolarWitness loopAccumGood loopAccumMutStuck [] loopAccumPre
+      (ConjoinClauses loopDeclaredClauses) where
+  admitWitness := loopAccumAdmitDeclared
+  refuteWitness := .execDiverge loopAccumMutStuckDiverges
+
+/-- Test 24: Split-brain callee spoofing, duplicate callee `defPath`s, full
+`WithUnsafe` refutation parity, `.execDiverge` inside `DualPolarWitness`, and
+`¬ LoopInvNonVacuouslyMaintained` on diverging loops (pure `[propext]`). -/
+theorem test_splitBrain_callee_spoofing_and_withUnsafe_refutation_parity :
+    let gaps : List DisclosedGap := [.unbridgedSemantics "v2026_06_01_concrete_mir"]
+    let gapsSpin : List DisclosedGap :=
+      [.unbridgedSemantics "v2026_06_01_concrete_mir",
+       unsafeFnClassificationGapFor "crate::loops::silent_spin"]
+    let gapsUnsafeAdd : List DisclosedGap :=
+      [.unbridgedSemantics "v2026_06_01_concrete_mir",
+       unsafeFnClassificationGapFor "crate::arith::add_unchecked"]
+    let splitBrainProg : ConcreteMirProgram :=
+      { bodies := [callerCallHelper, helperStepMut], callees := [helperStepGood] }
+    let dupCalleeProg : ConcreteMirProgram :=
+      { bodies := [callerCallHelper], callees := [helperStepGood, helperStepMut] }
+    let spinEntry : VerifiedEntry Nat (List Value × Memory) Value Memory :=
+      { identity := "crate::loops::silent_spin"
+        sig := 1
+        contract :=
+          { safetyPre := fun q => loopAccumPre q.1 q.2
+            behaviorPre := fun _ => True
+            effects := { terminates := true, noUnwind := true, noAbort := true } } }
+    let safeAddPre : (List Value × Memory) → Prop :=
+      fun q => ∃ x y : Nat, Nat.add x y < scalarModulus 4 ∧
+        q.1 = [u32Val x, u32Val y] ∧ q.2.borrows = []
+    let unsafeAddEntry : VerifiedEntry Nat (List Value × Memory) Value Memory :=
+      { identity := "crate::arith::add_unchecked"
+        sig := 2
+        contract :=
+          { safetyPre := safeAddPre
+            behaviorPre := fun _ => True
+            effects := { terminates := true, noUnwind := true, noAbort := true } } }
+    let stuckEntry : VerifiedEntry Nat (List Value × Memory) Value Memory :=
+      { identity := "crate::loops::sum_to_n"
+        sig := 1
+        contract :=
+          { behaviorPre := fun q => loopAccumPre q.1 q.2
+            effects := { terminates := true, noUnwind := true, noAbort := true } } }
+    v2026ConcreteExecModel.programAdmitted splitBrainProg = false ∧
+    (∀ entries stubs refs shapes,
+      ¬ EnvelopeTheorem
+          (mkEnvelope v2026ConcreteExecModel splitBrainProg entries stubs refs shapes gaps)) ∧
+    v2026ConcreteExecModel.programAdmitted dupCalleeProg = false ∧
+    (∀ entries stubs refs shapes,
+      ¬ EnvelopeTheorem
+          (mkEnvelope v2026ConcreteExecModel dupCalleeProg entries stubs refs shapes gaps)) ∧
+    ¬ EnvelopeTheorem
+        (mkEnvelope (v2026ConcreteExecModelWithUnsafe (fun b => b.defPath == "crate::loops::silent_spin"))
+          { bodies := [loopSilentSpin], callees := [] }
+          [spinEntry] [] [] [.forallSafety, .termination] gapsSpin) ∧
+    ¬ EnvelopeTheorem
+        (mkEnvelope unsafeAddExecModel
+          { bodies := [addUncheckedBuggyBody], callees := [] }
+          [unsafeAddEntry] [] [] [.forallSafety, .termination] gapsUnsafeAdd) ∧
+    dualPolarLoopStuck.MutantBacked ∧
+    dualPolarLoopStuck.Realistic ∧
+    ¬ dualPolarLoopStuck.PostAdequate ∧
+    loopAccumMutStuck ≠ loopAccumGood ∧
+    ¬ LoopInvNonVacuouslyMaintained loopAccumMutStuck []
+        { name := "true_bb1", headBlock := 1, inv := fun _ => True }
+        [u32Val 3] (initMemoryOfBody loopAccumMutStuck) ∧
+    ¬ EnvelopeTheorem
+        (mkEnvelope v2026ConcreteExecModel
+          { bodies := [loopAccumMutStuck], callees := [] }
+          [stuckEntry] [] [] [.forallSafety, .termination] gaps) := by
+  intro gaps gapsSpin gapsUnsafeAdd splitBrainProg dupCalleeProg
+    spinEntry safeAddPre unsafeAddEntry stuckEntry
+  exact ⟨rfl,
+    (fun _ _ _ _ => not_envelopeTheorem_of_programAdmitted_false
+      (isUnsafe := fun _ => false) rfl),
+    rfl,
+    (fun _ _ _ _ => not_envelopeTheorem_of_programAdmitted_false
+      (isUnsafe := fun _ => false) rfl),
+    refute_singleBody_envelopeTheorem_of_diverges_withUnsafe
+      (isUnsafe := fun b => b.defPath == "crate::loops::silent_spin")
+      loopSilentSpinDiverges.toDivergeWitness (List.Mem.head _)
+      (fun _ => rfl) True.intro rfl,
+    refute_singleBody_envelopeTheorem_withUnsafe (List.Mem.head _)
+      (refute_bodySatisfiesEntry_of_execFault_withUnsafe
+        (isUnsafe := isUnsafeAddUnchecked) (fuel := 12)
+        (args := [u32Val u32MaxBits, u32Val 0])
+        (mem₀ := initMemoryOfBody addUncheckedBuggyBody) (fk := .ub) (tr := [])
+        rfl rfl rfl ⟨u32Val_valid rfl, u32Val_valid rfl, True.intro⟩
+        (rootEntryMemoryFor_initMemoryOfBody rfl)
+        (fun _ => ⟨u32MaxBits, 0, Nat.le_of_ble_eq_true rfl, rfl, rfl⟩)
+        rfl),
+    True.intro, True.intro, (fun h => h),
+    bodyMut_ne_bodyGood_of_diverges loopAccumAdmitDeclared loopAccumMutStuckDiverges rfl rfl,
+    not_loopInvNonVacuouslyMaintained_of_diverges loopAccumMutStuckDiverges,
+    refute_singleBody_envelopeTheorem_of_diverges loopAccumMutStuckDiverges
+      (List.Mem.head _) rfl rfl⟩
+
+/-- Test 25: ITree divergence hierarchy (`testQuotAllowed`, ZERO `Classical.choice`):
+- BOTH silent (`loopSilentSpin`) and observable (`loopAccumMutStuck`) diverging
+  bodies satisfy `TreeSafe`, `∀ tr out, ¬ ReachesRet`, AND vacuously satisfy
+  `StatefulClaim.holds` even for `post := fun _ _ _ _ => False`!
+- `loopAccumMutStuck` (emitting a `SwitchInt` observation every cycle) STILL
+  satisfies `Productive` (separating reactive productivity from finite
+  termination), whereas `loopSilentSpin` constructively refutes `Productive`. -/
+theorem test_itree_divergence_hierarchy_partial_vs_productive :
+    let pinStuck : List Value → Memory → Prop :=
+      fun a m => a = [u32Val 3] ∧ m = initMemoryOfBody loopAccumMutStuck
+    let pinSpin : List Value → Memory → Prop :=
+      fun a m => a = [u32Val 3] ∧ m = initMemoryOfBody loopSilentSpin
+    (∀ tr out, ¬ ReachesRet
+      (mirStatefulTreeWithCallees loopAccumMutStuck [u32Val 3]
+        (initMemoryOfBody loopAccumMutStuck) []) tr out) ∧
+    (∀ tr out, ¬ ReachesRet
+      (mirStatefulTreeWithCallees loopSilentSpin [u32Val 3]
+        (initMemoryOfBody loopSilentSpin) []) tr out) ∧
+    ({ body := loopAccumMutStuck, pre := pinStuck,
+       post := fun _ _ _ _ => False } : StatefulClaim).holds ∧
+    ({ body := loopSilentSpin, pre := pinSpin,
+       post := fun _ _ _ _ => False } : StatefulClaim).holds ∧
+    Productive
+      (mirStatefulTreeWithCallees loopAccumMutStuck [u32Val 3]
+        (initMemoryOfBody loopAccumMutStuck) []) ∧
+    ¬ Productive
+        (mirStatefulTreeWithCallees loopSilentSpin [u32Val 3]
+          (initMemoryOfBody loopSilentSpin) []) := by
+  intro pinStuck pinSpin
+  let wStuckPin : ConcreteDivergeWitness loopAccumMutStuck [] pinStuck :=
+    { loopAccumMutStuckDiverges with h_pre := ⟨rfl, rfl⟩ }
+  let wSpinPin : ConcreteDivergeWitness loopSilentSpin [] pinSpin :=
+    { loopSilentSpinDiverges.toDivergeWitness with h_pre := ⟨rfl, rfl⟩ }
+  exact ⟨execMirConcrete_not_reachesRet_of_all_outOfFuel loopAccumMutStuckDiverges.outOfFuel,
+    execMirConcrete_not_reachesRet_of_all_outOfFuel
+      loopSilentSpinDiverges.toDivergeWitness.outOfFuel,
+    statefulClaim_holds_vacuously_of_diverges wStuckPin (fun _ _ h => h),
+    statefulClaim_holds_vacuously_of_diverges wSpinPin (fun _ _ h => h),
+    execMirConcrete_productive_of_obsCycle loopAccumMutStuckDiverges.h_stem
+      loopAccumMutStuckDiverges.h_cycle (fun h => by cases h),
+    execMirConcrete_not_productive_of_tauCycle loopSilentSpinDiverges.h_stem
+      loopSilentSpinDiverges.h_cycle⟩
+
+/-- Test 26: Thin `TotalClaim` refutation of silent lasso divergence
+(`testClassicalAllowed`; zero `Classical.choice` in proof — derived strictly
+from `¬ Productive` via `refute_totalClaim_of_silentDiverges`). -/
+theorem test_totalClaim_refutes_silent_lasso_divergence :
+    let tcSpin : TotalClaim :=
+      { body := loopSilentSpin, pre := loopAccumPre, post := fun _ _ _ _ => True }
+    ¬ tcSpin.holds ∧
+    ¬ TotalVerificationResult tcSpin := by
+  intro tcSpin
+  have hNot : ¬ tcSpin.holds :=
+    refute_totalClaim_of_silentDiverges (c := tcSpin) loopSilentSpinDiverges
+  exact ⟨hNot, refute_totalVerificationResult_of_not_holds hNot⟩
 
 /-! ## 6. Self-Tested Trailing `run_cmd` Axiom, Hygiene & Transitive-Source Gate
 
@@ -3475,8 +3722,8 @@ source, unauthorized `Classical.choice` transitive source, `Lean`-module
 transitive leak, unpinned `Lean`-prefixed constants (`Lean.reduceBool`, and
 `Lean.Order.*` outside `Trusted.ITree.Diverges`), direct `checkNoLeanModule`
 foreign-dialect probe (`Trusted.Rustc.V2026_08_01.MirSemantics.stepMirFn`),
-non-thin allowlist entries, and the strict `isDefn`-gated generated-theorem
-classifier), then audits EVERY declaration of `Anneal.Diag.ConcreteRefuteV2026`
+non-thin allowlist entries, and the strict AST-type-checked generated-theorem
+classifier with real `addDecl` spoof probes), then audits EVERY declaration of `Anneal.Diag.ConcreteRefuteV2026`
 AND this test module (including `Diverges`-pruned `Lean.Order.*` checks on BOTH
 modules), O(V+E) `allowOpaque := true` transitive-source isolation,
 statement-level inheritance of every allowlisted non-`propext` axiom, the pinned
@@ -3505,43 +3752,86 @@ run_cmd do
   let totalAllowed : List Name := [``propext, ``Classical.choice, ``Quot.sound]
   let hardForbidden : List Name :=
     [``sorryAx, ``Lean.ofReduceBool, ``Lean.ofReduceNat, ``Lean.trustCompiler]
-  -- Strict generated-theorem classifier. ONLY compiler-generated theorem names
-  -- of an exact shape under the right kind of parent (`ctorInfo`, `inductInfo`,
-  -- or `defnInfo` — NEVER `thmInfo`) are exempt from the coverage bijection, so
-  -- a helper theorem cannot be hidden by naming it `someThm.eq_1`,
-  -- `someThm._proof_1`, `Foo.eq_helper`, or `someThm.inj`.
+  -- Strict AST-type-checked generated-theorem classifier. ONLY genuine
+  -- compiler-generated theorems matching both their exact name/parent kind AND
+  -- their exact compiler-generated statement shape are exempt from the coverage
+  -- bijection, closing spoofs like `clampAddGood.eq_1 : True`,
+  -- `clampAddGood.eq_def : True`, `ConcreteRun.refl.injEq : True`,
+  -- `ConcreteOutcome.outOfFuel.injEq : True`, `ConcreteOutcome.brecOn : True`,
+  -- and unreferenced `foo._proof_99 : True`.
   let isNumSuffix (pfx s : String) : Bool :=
     let cs := s.toList
     let ps := pfx.toList
     s.startsWith pfx && cs.length > ps.length && (cs.drop ps.length).all Char.isDigit
-  let isGeneratedThm (c : Name) : Bool :=
-    env.isProjectionFn c ||
+  let rec stripForall (e : Expr) : Expr :=
+    match e with
+    | .forallE _ _ b _ => stripForall b
+    | _ => e
+  let isPropSort (ty : Expr) : Bool :=
+    match stripForall ty with
+    | .sort .zero => true
+    | _ => false
+  let hasEqOfCtor (p : Name) (e : Expr) : Bool :=
+    let rec go (e : Expr) : Bool :=
+      match e with
+      | .forallE _ dom b _ =>
+        let domFn := dom.getAppFn.constName?
+        let domArgs := dom.getAppArgs
+        let isEqCtor :=
+          domFn == some ``Eq && domArgs.size == 3 &&
+          domArgs[1]!.getAppFn.constName? == some p &&
+          domArgs[2]!.getAppFn.constName? == some p
+        isEqCtor || go b
+      | _ => false
+    go e
+  let isGeneratedThmIn (e : Environment) (c : Name) (ci : ConstantInfo) : Bool :=
+    e.isProjectionFn c ||
     (match c with
      | .str p s =>
-       match env.find? p with
+       match e.find? p with
        | none => false
        | some pci =>
-         let isCtor : Bool := match pci with
-           | .ctorInfo _ => true
-           | _ => false
-         let isInd : Bool := match pci with
-           | .inductInfo _ => true
-           | _ => false
-         let isDefn : Bool := match pci with
-           | .defnInfo _ => true
-           | _ => false
-         (isCtor && (s == "inj" || s == "injEq" || s == "sizeOf_spec")) ||
-         (isInd && (s == "brecOn" || s == "binductionOn")) ||
-         -- A genuine `foo._proof_<n>` auxiliary is referenced by `foo` itself;
-         -- a user theorem merely NAMED `foo._proof_<n>` is not, and must be pinned.
-         let parentRefs : Bool :=
-           pci.type.getUsedConstants.contains c ||
-           (match pci.value? (allowOpaque := true) with
-            | some v => v.getUsedConstants.contains c
-            | none => false)
-         (isDefn && (s == "eq_def" || isNumSuffix "eq_" s ||
-           isNumSuffix "congr_eq_" s || (isNumSuffix "_proof_" s && parentRefs)))
+         let body := stripForall ci.type
+         let head := body.getAppFn.constName?
+         let args := body.getAppArgs
+         match pci with
+         | .ctorInfo cti =>
+           let nonProp :=
+             match e.find? cti.induct with
+             | some (.inductInfo ii) => !isPropSort ii.type
+             | _ => false
+           if !nonProp then false
+           else if s == "sizeOf_spec" then
+             head == some ``Eq && args.size == 3 &&
+               args[1]!.getAppFn.constName? == some ``SizeOf.sizeOf &&
+               ci.type.getUsedConstants.contains p
+           else if s == "injEq" then
+             cti.numFields > 0 && head == some ``Eq && args.size == 3 &&
+               args[1]!.getAppFn.constName? == some ``Eq &&
+               args[1]!.getAppArgs.size == 3 &&
+               args[1]!.getAppArgs[1]!.getAppFn.constName? == some p &&
+               args[1]!.getAppArgs[2]!.getAppFn.constName? == some p
+           else if s == "inj" then
+             cti.numFields > 0 && hasEqOfCtor p ci.type
+           else false
+         | .inductInfo _ =>
+           (s == "brecOn" || s == "binductionOn") &&
+             ci.type.getUsedConstants.contains (Name.str p "below")
+         | .defnInfo _ =>
+           let parentRefs : Bool :=
+             pci.type.getUsedConstants.contains c ||
+             (match pci.value? (allowOpaque := true) with
+              | some v => v.getUsedConstants.contains c
+              | none => false)
+           if isNumSuffix "_proof_" s then parentRefs
+           else if s == "eq_def" || isNumSuffix "eq_" s || isNumSuffix "congr_eq_" s then
+             head == some ``Eq && args.size == 3 &&
+               args[1]!.getAppFn.constName? == some p
+           else false
+         | _ => false
      | _ => false)
+  let isGeneratedThm (c : Name) (ci : ConstantInfo) : Bool :=
+    isGeneratedThmIn env c ci
   -- Dialect pin: every `Trusted.Rustc.<dialect>.*` module reachable from the
   -- audited constants must be the pinned `V2026_06_01` dialect.
   let isForeignDialect (mname : Name) : Bool :=
@@ -3772,42 +4062,70 @@ run_cmd do
     (checkThinWrapper "self-test" "Quot.sound" ``Trusted.CoInd.CoInd.approx_eq
       [``Trusted.CoInd.CoInd.cofix, ``Trusted.CoInd.CoInd.fold])
   expectThrow "generated-theorem classifier" "generated-theorem classifier verified" do
-    let expectClass (label : String) (c : Name) (expected : Bool) :
+    let expectClassExisting (label : String) (c : Name) (expected : Bool) :
         CommandElabM Unit := do
-      unless isGeneratedThm c == expected do
+      let some ci := env.find? c
+        | throwError "classifier sample missing for {label} ({c})"
+      unless isGeneratedThm c ci == expected do
         throwError "classifier mismatch on {label} ({c})"
-    expectClass "constructor injEq"
+    let expectSpoofRejected (label : String) (c : Name) :
+        CommandElabM Unit := do
+      withoutModifyingEnv do
+        liftCoreM <| addDecl <| .thmDecl {
+          name := c
+          levelParams := []
+          type := mkConst ``True
+          value := mkConst ``True.intro
+        }
+        let env' ← getEnv
+        let some ci := env'.find? c
+          | throwError "classifier spoof missing for {label} ({c})"
+        if isGeneratedThmIn env' c ci then
+          throwError "classifier accepted spoof {label} ({c})"
+    expectClassExisting "constructor injEq"
       ``Anneal.Diag.ConcreteRefuteV2026.ConcreteOutcome.returned.injEq true
-    expectClass "structure projection"
+    expectClassExisting "structure projection"
       ``Anneal.Diag.ConcreteRefuteV2026.ConcreteAdmitWitness.h_post true
-    expectClass "defn numbered proof auxiliary"
+    expectClassExisting "defn numbered proof auxiliary"
       (Name.str ``Anneal.Diag.ConcreteRefuteV2026.ConcreteAdmitWitness.ofStateless
         "_proof_1") true
-    expectClass "inductive brecOn"
+    expectClassExisting "inductive brecOn"
       (Name.str ``Anneal.Diag.ConcreteRefuteV2026.ConcreteRun "brecOn") true
-    expectClass "user theorem"
+    expectClassExisting "user theorem"
       ``Anneal.Diag.ConcreteRefuteV2026.spec_distinguishes_mutant false
-    expectClass "eq_-prefixed hidden helper"
-      (Name.str ``Anneal.Diag.ConcreteRefuteV2026.ConcreteAdmitWitness "eq_hidden") false
-    expectClass "underscore-prefixed hidden helper"
-      (Name.str ``Anneal.Diag.ConcreteRefuteV2026.spec_distinguishes_mutant
-        "_hidden") false
-    expectClass "inj under a non-constructor"
-      (Name.str ``Anneal.Diag.ConcreteRefuteV2026.spec_distinguishes_mutant "inj") false
-    expectClass "non-numeric _proof_ suffix"
-      (Name.str ``Anneal.Diag.ConcreteRefuteV2026.ConcreteAdmitWitness.ofStateless
-        "_proof_x") false
-    expectClass "unreferenced numbered _proof_ helper"
-      (Name.str ``Anneal.Diag.ConcreteRefuteV2026.ConcreteAdmitWitness.ofStateless
-        "_proof_99") false
-    expectClass "thmInfo eq_1 spoof"
-      (Name.str ``Anneal.Diag.ConcreteRefuteV2026.spec_distinguishes_mutant "eq_1") false
-    expectClass "thmInfo eq_def spoof"
-      (Name.str ``Anneal.Diag.ConcreteRefuteV2026.spec_distinguishes_mutant "eq_def") false
-    expectClass "thmInfo congr_eq_1 spoof"
-      (Name.str ``Anneal.Diag.ConcreteRefuteV2026.spec_distinguishes_mutant "congr_eq_1") false
-    expectClass "thmInfo _proof_1 spoof"
-      (Name.str ``Anneal.Diag.ConcreteRefuteV2026.spec_distinguishes_mutant "_proof_1") false
+    -- Real `addDecl` spoof theorems that MUST all be rejected (`false`):
+    expectSpoofRejected "eq_-prefixed hidden helper"
+      (Name.str ``Anneal.Diag.ConcreteRefuteV2026.ConcreteAdmitWitness "eq_hidden")
+    expectSpoofRejected "underscore-prefixed hidden helper"
+      (Name.str ``Anneal.Diag.ConcreteRefuteV2026.spec_distinguishes_mutant "_hidden")
+    expectSpoofRejected "inj under a non-constructor"
+      (Name.str ``Anneal.Diag.ConcreteRefuteV2026.spec_distinguishes_mutant "inj")
+    expectSpoofRejected "non-numeric _proof_ suffix"
+      (Name.str ``Anneal.Diag.ConcreteRefuteV2026.ConcreteAdmitWitness.ofStateless "_proof_x")
+    expectSpoofRejected "unreferenced numbered _proof_ helper"
+      (Name.str ``Anneal.Diag.ConcreteRefuteV2026.ConcreteAdmitWitness.ofStateless "_proof_99")
+    expectSpoofRejected "thmInfo eq_1 spoof"
+      (Name.str ``Anneal.Diag.ConcreteRefuteV2026.spec_distinguishes_mutant "eq_1")
+    expectSpoofRejected "thmInfo eq_def spoof"
+      (Name.str ``Anneal.Diag.ConcreteRefuteV2026.spec_distinguishes_mutant "eq_def")
+    expectSpoofRejected "thmInfo congr_eq_1 spoof"
+      (Name.str ``Anneal.Diag.ConcreteRefuteV2026.spec_distinguishes_mutant "congr_eq_1")
+    expectSpoofRejected "thmInfo _proof_1 spoof"
+      (Name.str ``Anneal.Diag.ConcreteRefuteV2026.spec_distinguishes_mutant "_proof_1")
+    expectSpoofRejected "defn eq_1 spoof (: True)"
+      (Name.str ``clampAddGood "eq_1")
+    expectSpoofRejected "defn eq_def spoof (: True)"
+      (Name.str ``clampAddGood "eq_def")
+    expectSpoofRejected "defn congr_eq_1 spoof (: True)"
+      (Name.str ``clampAddGood "congr_eq_1")
+    expectSpoofRejected "Prop-ctor injEq spoof (: True)"
+      (Name.str ``Anneal.Diag.ConcreteRefuteV2026.ConcreteRun.refl "injEq")
+    expectSpoofRejected "Prop-ctor sizeOf_spec spoof (: True)"
+      (Name.str ``Anneal.Diag.ConcreteRefuteV2026.ConcreteRun.refl "sizeOf_spec")
+    expectSpoofRejected "0-ary ctor injEq spoof (: True)"
+      (Name.str ``Anneal.Diag.ConcreteRefuteV2026.ConcreteOutcome.outOfFuel "injEq")
+    expectSpoofRejected "fake brecOn spoof (: True)"
+      (Name.str ``Anneal.Diag.ConcreteRefuteV2026.ConcreteOutcome "brecOn")
     throwError "generated-theorem classifier verified"
   if (← selfTestCount.get) != 20 then
     throwError "audit self-test: expected 20 detector self-tests, ran {← selfTestCount.get}"
@@ -3828,6 +4146,10 @@ run_cmd do
       ``Anneal.Diag.ConcreteRefuteV2026.reachesRet_unique_of_execMirConcrete_abort,
       ``Anneal.Diag.ConcreteRefuteV2026.execMirConcrete_mirCallTree_reachesRet,
       ``Anneal.Diag.ConcreteRefuteV2026.execMirConcrete_mirStatefulTreeWithCallees_reachesRet,
+      ``Anneal.Diag.ConcreteRefuteV2026.execMirConcrete_not_reachesRet_of_all_outOfFuel,
+      ``Anneal.Diag.ConcreteRefuteV2026.execMirConcrete_treeSafe_of_all_outOfFuel,
+      ``Anneal.Diag.ConcreteRefuteV2026.execMirConcrete_not_productive_of_tauCycle,
+      ``Anneal.Diag.ConcreteRefuteV2026.execMirConcrete_productive_of_obsCycle,
       ``Anneal.Diag.ConcreteRefuteV2026.refute_claim_of_execReturn,
       ``Anneal.Diag.ConcreteRefuteV2026.refute_claim_of_execFault,
       ``Anneal.Diag.ConcreteRefuteV2026.refute_statefulClaim_of_execReturn,
@@ -3837,6 +4159,7 @@ run_cmd do
       ``Anneal.Diag.ConcreteRefuteV2026.refute_modularVerificationResult_of_not_holds,
       ``Anneal.Diag.ConcreteRefuteV2026.interp_reachesRet_of_tauStar_ret,
       ``Anneal.Diag.ConcreteRefuteV2026.refute_modularClaim_of_silentExecReturn,
+      ``Anneal.Diag.ConcreteRefuteV2026.statefulClaim_holds_vacuously_of_diverges,
       ``Anneal.Diag.ConcreteRefuteV2026.spec_distinguishes_mutant_refutes_statefulClaim,
       ``Anneal.Diag.ConcreteRefuteV2026.loopInvViolation_reaches_mirTree ]
   let totalClaimClassicalAllowed : List Name :=
@@ -3844,6 +4167,7 @@ run_cmd do
       ``Anneal.Diag.ConcreteRefuteV2026.refute_totalClaim_of_execFault,
       ``Anneal.Diag.ConcreteRefuteV2026.refute_totalClaim_of_execPanic,
       ``Anneal.Diag.ConcreteRefuteV2026.refute_totalClaim_of_execAbort,
+      ``Anneal.Diag.ConcreteRefuteV2026.refute_totalClaim_of_silentDiverges,
       ``Anneal.Diag.ConcreteRefuteV2026.refute_totalVerificationResult_of_not_holds,
       ``Anneal.Diag.ConcreteRefuteV2026.spec_distinguishes_mutant_refutes_totalClaim ]
   let modularFoldOnly : List Name :=
@@ -3854,6 +4178,7 @@ run_cmd do
   -- Exact user-theorem coverage pins for `Anneal.Diag.ConcreteRefuteV2026`:
   let theoryZeroPublicPins : List Name :=
     [ ``Anneal.Diag.ConcreteRefuteV2026.ConcreteOutcome.prependTrace_outOfFuel,
+      ``Anneal.Diag.ConcreteRefuteV2026.ConcreteOutcome.prependEvent_eq_outOfFuel_inv,
       ``Anneal.Diag.ConcreteRefuteV2026.initMachineStateWithCallees_eq_withMemory,
       ``Anneal.Diag.ConcreteRefuteV2026.ApproxEq.refl,
       ``Anneal.Diag.ConcreteRefuteV2026.ApproxEq.symm,
@@ -3892,11 +4217,31 @@ run_cmd do
   let theoryPropextPublicPins : List Name :=
     [ ``Anneal.Diag.ConcreteRefuteV2026.execMirConcreteFromState_outOfFuel_of_runSteps,
       ``Anneal.Diag.ConcreteRefuteV2026.execMirConcreteFromState_outOfFuel_of_cycle,
+      ``Anneal.Diag.ConcreteRefuteV2026.execMirConcreteRunSteps_add,
+      ``Anneal.Diag.ConcreteRefuteV2026.execMirConcreteRunSteps_split,
+      ``Anneal.Diag.ConcreteRefuteV2026.execMirConcreteTauSteps_add,
+      ``Anneal.Diag.ConcreteRefuteV2026.execMirConcreteTauSteps_prefix,
+      ``Anneal.Diag.ConcreteRefuteV2026.execMirConcreteTauSteps_to_runSteps,
+      ``Anneal.Diag.ConcreteRefuteV2026.execMirConcreteTauSteps_all_of_cycle,
+      ``Anneal.Diag.ConcreteRefuteV2026.execMirConcreteFromState_outOfFuel_of_tauCycle,
+      ``Anneal.Diag.ConcreteRefuteV2026.execMirConcreteRunSteps_approx_reaches,
+      ``Anneal.Diag.ConcreteRefuteV2026.approx_reaches_steps_of_all_outOfFuel,
+      ``Anneal.Diag.ConcreteRefuteV2026.approx_not_reachesRet_of_all_outOfFuel,
+      ``Anneal.Diag.ConcreteRefuteV2026.approx_treeSafe_of_all_outOfFuel,
+      ``Anneal.Diag.ConcreteRefuteV2026.approx_tauStar_preserves_infTau,
+      ``Anneal.Diag.ConcreteRefuteV2026.approx_not_productive_of_tauCycle,
+      ``Anneal.Diag.ConcreteRefuteV2026.approx_tauStar_stabilizes_of_runSteps_nonEmpty,
+      ``Anneal.Diag.ConcreteRefuteV2026.approx_productive_of_obsCycle,
+      ``Anneal.Diag.ConcreteRefuteV2026.bodyMut_ne_bodyGood_of_diverges,
       ``Anneal.Diag.ConcreteRefuteV2026.not_bodySatisfiesEntry_of_undisclosed_unsafe,
       ``Anneal.Diag.ConcreteRefuteV2026.not_bodyRefutesUB_of_undisclosed_unsafe,
       ``Anneal.Diag.ConcreteRefuteV2026.ConcreteDivergeWitness.outOfFuel,
+      ``Anneal.Diag.ConcreteRefuteV2026.not_loopInvNonVacuouslyMaintained_of_diverges,
       ``Anneal.Diag.ConcreteRefuteV2026.not_concreteAdmitWitness_of_diverges,
+      ``Anneal.Diag.ConcreteRefuteV2026.refute_bodySatisfiesEntry_of_diverges_withUnsafe,
       ``Anneal.Diag.ConcreteRefuteV2026.refute_bodySatisfiesEntry_of_diverges,
+      ``Anneal.Diag.ConcreteRefuteV2026.refute_singleBody_envelopeTheorem_of_diverges_withUnsafe,
+      ``Anneal.Diag.ConcreteRefuteV2026.refute_singleBody_envelopeTheorem_of_diverges,
       ``Anneal.Diag.ConcreteRefuteV2026.not_concreteDivergeWitness_of_terminal,
       ``Anneal.Diag.ConcreteRefuteV2026.execMirConcreteStatelessWithCallees_eq_withCallees,
       ``Anneal.Diag.ConcreteRefuteV2026.execMirConcreteFromState_zero,
@@ -3932,14 +4277,24 @@ run_cmd do
       ``Anneal.Diag.ConcreteRefuteV2026.not_faultsUB_of_exec_withUnsafe,
       ``Anneal.Diag.ConcreteRefuteV2026.not_faultsUB_of_exec,
       ``Anneal.Diag.ConcreteRefuteV2026.not_faultsUB_of_missing_body,
+      ``Anneal.Diag.ConcreteRefuteV2026.refute_bodySatisfiesEntry_of_execReturn_withUnsafe,
       ``Anneal.Diag.ConcreteRefuteV2026.refute_bodySatisfiesEntry_of_execReturn,
+      ``Anneal.Diag.ConcreteRefuteV2026.refute_bodySatisfiesEntry_of_execFault_withUnsafe,
       ``Anneal.Diag.ConcreteRefuteV2026.refute_bodySatisfiesEntry_of_execFault,
+      ``Anneal.Diag.ConcreteRefuteV2026.refute_bodySatisfiesEntry_of_execExternalCall_withUnsafe,
       ``Anneal.Diag.ConcreteRefuteV2026.refute_bodySatisfiesEntry_of_execExternalCall,
+      ``Anneal.Diag.ConcreteRefuteV2026.refute_bodySatisfiesEntry_of_execPanic_withUnsafe,
       ``Anneal.Diag.ConcreteRefuteV2026.refute_bodySatisfiesEntry_of_execPanic,
+      ``Anneal.Diag.ConcreteRefuteV2026.refute_bodySatisfiesEntry_of_execPanic_postUnwind_withUnsafe,
       ``Anneal.Diag.ConcreteRefuteV2026.refute_bodySatisfiesEntry_of_execPanic_postUnwind,
+      ``Anneal.Diag.ConcreteRefuteV2026.refute_bodySatisfiesEntry_of_execAbort_withUnsafe,
       ``Anneal.Diag.ConcreteRefuteV2026.refute_bodySatisfiesEntry_of_execAbort,
+      ``Anneal.Diag.ConcreteRefuteV2026.refute_bodySatisfiesEntry_of_execAbort_postAbort_withUnsafe,
       ``Anneal.Diag.ConcreteRefuteV2026.refute_bodySatisfiesEntry_of_execAbort_postAbort,
+      ``Anneal.Diag.ConcreteRefuteV2026.not_envelopeTheorem_of_programAdmitted_false,
+      ``Anneal.Diag.ConcreteRefuteV2026.refute_envelopeTheorem_of_no_bodySatisfiesEntry_withUnsafe,
       ``Anneal.Diag.ConcreteRefuteV2026.refute_envelopeTheorem_of_no_bodySatisfiesEntry,
+      ``Anneal.Diag.ConcreteRefuteV2026.refute_singleBody_envelopeTheorem_withUnsafe,
       ``Anneal.Diag.ConcreteRefuteV2026.refute_singleBody_envelopeTheorem,
       ``Anneal.Diag.ConcreteRefuteV2026.no_vacuous_precondition,
       ``Anneal.Diag.ConcreteRefuteV2026.no_vacuous_precondition_statefulClaim,
@@ -4014,7 +4369,7 @@ run_cmd do
       tQuotActual := c :: tQuotActual
     if kind == 1 then
       tThm := tThm + 1
-      if !isGeneratedThm c then
+      if !isGeneratedThm c ci then
         if isPrivateName c then
           unless axs.isEmpty do
             throwError "audit: private ConcreteRefuteV2026 theorem {c} uses axioms {axs} (expected [])"
@@ -4039,7 +4394,7 @@ run_cmd do
       throwError "audit: stale totalClaimClassicalAllowed entry {cl}"
   if tPubUserPinned != theoryAllPublicPins.length then
     throwError "audit: ConcreteRefuteV2026 public theorem pin drift: {tPubUserPinned} != {theoryAllPublicPins.length}"
-  if tThm != 271 || tDef != 280 || tAux != 47 || tPrivZero != 21 then
+  if tThm != 324 || tDef != 315 || tAux != 51 || tPrivZero != 22 then
     throwError "audit: ConcreteRefuteV2026 count drift: thms={tThm}, defs={tDef}, aux={tAux}, privZero={tPrivZero}"
   -- Transitive audits over `Anneal.Diag.ConcreteRefuteV2026`:
   let (theoryVisited, transUnsafe) ←
@@ -4072,9 +4427,11 @@ run_cmd do
     [ ``test_clampAdd_claims_and_extCall_bridges,
       ``test_kani5238_statefulClaim_refutes_mutant,
       ``test_veil226_statefulClaim_refutes_ambient_mutant,
-      ``test_kani5238_loop_head_violation_reaches_mirTree ]
+      ``test_kani5238_loop_head_violation_reaches_mirTree,
+      ``test_itree_divergence_hierarchy_partial_vs_productive ]
   let testClassicalAllowed : List Name :=
-    [ ``test_clampAdd_totalClaim_and_crateClaim_refutations ]
+    [ ``test_clampAdd_totalClaim_and_crateClaim_refutations,
+      ``test_totalClaim_refutes_silent_lasso_divergence ]
   let testZeroPins : List Name :=
     [ ``str_nonEmpty_of_beq_false,
       ``ble_eq_false_of_lt,
@@ -4083,6 +4440,7 @@ run_cmd do
   let testPropextPins : List Name :=
     [ ``test_outOfFuel_vs_lasso_divergence_pure,
       ``test_unsafe_classification_must_be_disclosed,
+      ``test_splitBrain_callee_spoofing_and_withUnsafe_refutation_parity,
       ``u32Val_ne_of_beq_false,
       ``u32Val_valid,
       ``mutRefU32_valid,
@@ -4141,7 +4499,7 @@ run_cmd do
       testQuotActual := c :: testQuotActual
     if kind == 1 then
       testThms := testThms + 1
-      if !isGeneratedThm c then
+      if !isGeneratedThm c ci then
         unless testAllPins.contains c do
           throwError "audit: test user theorem {c} missing from pin table (axs={axs})"
         if testZeroPins.contains c then
@@ -4167,7 +4525,7 @@ run_cmd do
       throwError "audit: stale testClassicalAllowed entry {cl}"
   if testUserPinned != testAllPins.length then
     throwError "audit: test user theorem pin drift: {testUserPinned} != {testAllPins.length}"
-  if testThms != 134 || testDefs != 127 || testAux != 0 then
+  if testThms != 142 || testDefs != 130 || testAux != 0 then
     throwError "audit: test count drift: thms={testThms}, defs={testDefs}, aux={testAux}"
   for q in testQuotAllowed do
     checkThinWrapper "ConcreteRefuteAndSpecAdequacyTests" "Quot.sound" q

@@ -54,18 +54,20 @@ combinators for `Trusted.Rustc.V2026_06_01.MirSemantics` and
    controls.
 5. **Fail-closed adequacy hardening**:
    - `v2026ConcreteExecModelWithUnsafe` / `v2026ConcreteExecModel` reject
-     malformed `prog.callees` and unresolved external calls, enforce
-     `retMatchesCalleeReturnTy` in `returnValid`, model `unsafe fn` `safetyPre`
-     gating on `BodyRefutesUB` (distinguishing caller misuse from genuine UB),
-     report only genuine `FailureKind.ub` of an existing body as `faultsUB`, and
-     treat unwind/abort memories as unobservable;
+     malformed `prog.callees`, duplicate or split-brain `defPath`s across
+     `prog.bodies ++ prog.callees`, and unresolved external calls; enforce
+     `retMatchesCalleeReturnTy` in `returnValid`; require per-item
+     `unsafeFnClassificationGapFor body.defPath` disclosure for `unsafe fn`
+     items (blocking cross-body safe-to-unsafe laundering) and full `WithUnsafe`
+     refutation parity; report only genuine `FailureKind.ub` of an existing body
+     as `faultsUB`; and treat unwind/abort memories as unobservable;
    - `RootEntryMemory` and `RootEntryMemoryFor body mem` forbid undeclared
      callees, `rootUnwindCeiling = false` (preventing safe panics from turning
      into fake UB), smuggled `fnPtrs`/`traitImpls`, colliding borrow tags,
      pre-existing borrows of root locals, and colliding global allocation IDs;
-   - `ConcreteRefuteWitness.PostDiscriminatingAt`, `.MutantBacked`,
-     `.GenuineFault`, and `DualPolarWitness.StronglyPostAdequate` close the
-     `.ambientFrame` same-body / ill-formed-body bypass and guarantee
+   - `ConcreteRefuteWitness` (including `.execDiverge`) with `.PostDiscriminatingAt`,
+     `.MutantBacked`, `.GenuineFault`, and `DualPolarWitness.StronglyPostAdequate`
+     closes the `.ambientFrame` same-body / ill-formed-body bypass and guarantees
      `bodyMut.wellFormed = true ∧ bodyMut ≠ bodyGood`;
    - `AmbientFrameExactOn` and `AmbientFrameNonVacuousExactOn` certify
      universal observable-frame exactness while blocking vacuous `pre := False`,
@@ -75,7 +77,13 @@ combinators for `Trusted.Rustc.V2026_06_01.MirSemantics` and
      `LoopHeadVisited`, `LoopHeadVisitedTwice`, `LoopInvMaintained`,
      `LoopInvNonVacuouslyMaintained`, `ConjoinLoopInvs`, and `LoopInvViolation`
      model genuine, non-vacuous loop-head invariants over reachable
-     intermediate root-frame machine states (`kani#5238`).
+     intermediate root-frame machine states (`kani#5238`);
+   - `ConcreteDivergeWitness` & `ConcreteSilentDivergeWitness` bridge lasso
+     non-termination directly to pure-`ApproxEq` ITree `¬ ReachesRet`,
+     `TreeSafe`, `Productive` (observable cycles), `¬ Productive` (silent
+     `.tau` cycles), vacuous `StatefulClaim` admission (`post := False`),
+     `TotalClaim` refutation (`refute_totalClaim_of_silentDiverges`), and
+     `v2026ConcreteExecModelWithUnsafe` termination refutation.
 -/
 
 namespace Anneal.Diag.ConcreteRefuteV2026
@@ -499,6 +507,321 @@ theorem execMirConcreteFromState_outOfFuel_of_cycle
     rw [Nat.mul_succ]
     exact Nat.le_add_left _ _
   exact hRounds fuel fuel (Nat.lt_of_lt_of_le (Nat.lt_succ_self fuel) hBound)
+
+/-- Inversion of `ConcreteOutcome.prependEvent` yielding `.outOfFuel`. -/
+theorem ConcreteOutcome.prependEvent_eq_outOfFuel_inv
+    {ev : Event MirEffect} {out : ConcreteOutcome}
+    (h : ConcreteOutcome.prependEvent ev out = .outOfFuel) :
+    out = .outOfFuel := by
+  cases out with
+  | returned _ _ _ => cases h
+  | panicked _ => cases h
+  | aborted _ => cases h
+  | faulted _ _ => cases h
+  | externalCall _ _ => cases h
+  | outOfFuel => rfl
+
+/-- Composition of consecutive `execMirConcreteRunSteps` segments. -/
+theorem execMirConcreteRunSteps_add :
+    ∀ {a b : Nat} {body : CapturedMir} {s s₁ s₂ : MirExecState}
+      {tr₁ tr₂ : List (Event MirEffect)},
+      execMirConcreteRunSteps a body s = some (s₁, tr₁) →
+      execMirConcreteRunSteps b body s₁ = some (s₂, tr₂) →
+      execMirConcreteRunSteps (a + b) body s = some (s₂, tr₁ ++ tr₂)
+  | 0, _, _, _, _, _, _, _, h₁, h₂ => by
+    injection h₁ with hEq
+    injection hEq with hS hTr
+    subst hS
+    subst hTr
+    rw [Nat.zero_add]
+    exact h₂
+  | a + 1, b, body, s, s₁, s₂, tr₁, tr₂, h₁, h₂ => by
+    rw [Nat.succ_add]
+    change (match stepMirState body s with
+      | .ret _ => none
+      | .tau st' => execMirConcreteRunSteps a body st'
+      | .vis i kk =>
+        match i with
+        | .inl _ => none
+        | .inr rhs =>
+          match rhs with
+          | .inl reqObs =>
+            match execMirConcreteRunSteps a body (kk PUnit.unit) with
+            | none => none
+            | some r => some (r.1, ⟨.inr (.inl reqObs), PUnit.unit⟩ :: r.2)
+          | .inr _ => none) = some (s₁, tr₁) at h₁
+    change (match stepMirState body s with
+      | .ret _ => none
+      | .tau st' => execMirConcreteRunSteps (a + b) body st'
+      | .vis i kk =>
+        match i with
+        | .inl _ => none
+        | .inr rhs =>
+          match rhs with
+          | .inl reqObs =>
+            match execMirConcreteRunSteps (a + b) body (kk PUnit.unit) with
+            | none => none
+            | some r => some (r.1, ⟨.inr (.inl reqObs), PUnit.unit⟩ :: r.2)
+          | .inr _ => none) = some (s₂, tr₁ ++ tr₂)
+    cases hS : stepMirState body s with
+    | ret _ => rw [hS] at h₁; cases h₁
+    | tau st' =>
+      rw [hS] at h₁
+      exact execMirConcreteRunSteps_add h₁ h₂
+    | vis i kk =>
+      rw [hS] at h₁
+      cases i with
+      | inl _ => cases h₁
+      | inr rhs =>
+        cases rhs with
+        | inr _ => cases h₁
+        | inl reqObs =>
+          have h₁' : (match execMirConcreteRunSteps a body (kk PUnit.unit) with
+            | none => none
+            | some r => some (r.1, ⟨.inr (.inl reqObs), PUnit.unit⟩ :: r.2)) =
+              some (s₁, tr₁) := h₁
+          cases hSub : execMirConcreteRunSteps a body (kk PUnit.unit) with
+          | none => rw [hSub] at h₁'; cases h₁'
+          | some r =>
+            rw [hSub] at h₁'
+            cases r with
+            | mk sE trE =>
+              injection h₁' with hEq
+              injection hEq with hSE hTrE
+              subst hSE
+              subst hTrE
+              change (match execMirConcreteRunSteps (a + b) body (kk PUnit.unit) with
+                | none => none
+                | some r => some (r.1, (⟨.inr (.inl reqObs), PUnit.unit⟩ : Event MirEffect) :: r.2)) = _
+              rw [execMirConcreteRunSteps_add hSub h₂]
+              rfl
+
+/-- Split an `(a + b)`-step `execMirConcreteRunSteps` segment into prefix `a`
+and suffix `b`. -/
+theorem execMirConcreteRunSteps_split :
+    ∀ {a b : Nat} {body : CapturedMir} {s s₂ : MirExecState}
+      {tr : List (Event MirEffect)},
+      execMirConcreteRunSteps (a + b) body s = some (s₂, tr) →
+      ∃ s₁ tr₁ tr₂,
+        execMirConcreteRunSteps a body s = some (s₁, tr₁) ∧
+        execMirConcreteRunSteps b body s₁ = some (s₂, tr₂) ∧
+        tr = tr₁ ++ tr₂
+  | 0, _, _, s, s₂, tr, h => by
+    rw [Nat.zero_add] at h
+    exact ⟨s, [], tr, rfl, h, rfl⟩
+  | a + 1, b, body, s, s₂, tr, h => by
+    rw [Nat.succ_add] at h
+    change (match stepMirState body s with
+      | .ret _ => none
+      | .tau st' => execMirConcreteRunSteps (a + b) body st'
+      | .vis i kk =>
+        match i with
+        | .inl _ => none
+        | .inr rhs =>
+          match rhs with
+          | .inl reqObs =>
+            match execMirConcreteRunSteps (a + b) body (kk PUnit.unit) with
+            | none => none
+            | some r => some (r.1, ⟨.inr (.inl reqObs), PUnit.unit⟩ :: r.2)
+          | .inr _ => none) = some (s₂, tr) at h
+    cases hS : stepMirState body s with
+    | ret _ => rw [hS] at h; cases h
+    | tau st' =>
+      rw [hS] at h
+      rcases execMirConcreteRunSteps_split h with ⟨s₁, tr₁, tr₂, hA, hB, hTr⟩
+      refine ⟨s₁, tr₁, tr₂, ?_, hB, hTr⟩
+      change (match stepMirState body s with
+        | .ret _ => none
+        | .tau st' => execMirConcreteRunSteps a body st'
+        | .vis i kk =>
+          match i with
+          | .inl _ => none
+          | .inr rhs =>
+            match rhs with
+            | .inl reqObs =>
+              match execMirConcreteRunSteps a body (kk PUnit.unit) with
+              | none => none
+              | some r => some (r.1, ⟨.inr (.inl reqObs), PUnit.unit⟩ :: r.2)
+            | .inr _ => none) = some (s₁, tr₁)
+      rw [hS]
+      exact hA
+    | vis i kk =>
+      rw [hS] at h
+      cases i with
+      | inl _ => cases h
+      | inr rhs =>
+        cases rhs with
+        | inr _ => cases h
+        | inl reqObs =>
+          have h' : (match execMirConcreteRunSteps (a + b) body (kk PUnit.unit) with
+            | none => none
+            | some r => some (r.1, ⟨.inr (.inl reqObs), PUnit.unit⟩ :: r.2)) =
+              some (s₂, tr) := h
+          cases hSub : execMirConcreteRunSteps (a + b) body (kk PUnit.unit) with
+          | none => rw [hSub] at h'; cases h'
+          | some r =>
+            rw [hSub] at h'
+            cases r with
+            | mk sE trE =>
+              injection h' with hEq
+              injection hEq with hSE hTrE
+              subst hSE
+              subst hTrE
+              rcases execMirConcreteRunSteps_split hSub with ⟨s₁, tr₁, tr₂, hA, hB, hTr⟩
+              refine ⟨s₁, (⟨.inr (.inl reqObs), PUnit.unit⟩ : Event MirEffect) :: tr₁, tr₂, ?_, hB, ?_⟩
+              · change (match stepMirState body s with
+                  | .ret _ => none
+                  | .tau st' => execMirConcreteRunSteps a body st'
+                  | .vis i kk =>
+                    match i with
+                    | .inl _ => none
+                    | .inr rhs =>
+                      match rhs with
+                      | .inl reqObs =>
+                        match execMirConcreteRunSteps a body (kk PUnit.unit) with
+                        | none => none
+                        | some r => some (r.1, (⟨.inr (.inl reqObs), PUnit.unit⟩ : Event MirEffect) :: r.2)
+                      | .inr _ => none) =
+                    some (s₁, (⟨.inr (.inl reqObs), PUnit.unit⟩ : Event MirEffect) :: tr₁)
+                rw [hS]
+                change (match execMirConcreteRunSteps a body (kk PUnit.unit) with
+                  | none => none
+                  | some r => some (r.1, (⟨.inr (.inl reqObs), PUnit.unit⟩ : Event MirEffect) :: r.2)) = _
+                rw [hA]
+              · rw [hTr]
+                rfl
+
+/-- Composition of silent `execMirConcreteTauSteps` segments. -/
+theorem execMirConcreteTauSteps_add :
+    ∀ {a b : Nat} {body : CapturedMir} {s s₁ s₂ : MirExecState},
+      execMirConcreteTauSteps a body s = some s₁ →
+      execMirConcreteTauSteps b body s₁ = some s₂ →
+      execMirConcreteTauSteps (a + b) body s = some s₂
+  | 0, _, _, _, _, _, h₁, h₂ => by
+    injection h₁ with hEq
+    subst hEq
+    rw [Nat.zero_add]
+    exact h₂
+  | a + 1, b, body, s, s₁, s₂, h₁, h₂ => by
+    rw [Nat.succ_add]
+    change (match stepMirState body s with
+      | .tau st' => execMirConcreteTauSteps a body st'
+      | .ret _ => none
+      | .vis _ _ => none) = some s₁ at h₁
+    change (match stepMirState body s with
+      | .tau st' => execMirConcreteTauSteps (a + b) body st'
+      | .ret _ => none
+      | .vis _ _ => none) = some s₂
+    cases hS : stepMirState body s with
+    | ret _ => rw [hS] at h₁; cases h₁
+    | vis _ _ => rw [hS] at h₁; cases h₁
+    | tau st' =>
+      rw [hS] at h₁
+      exact execMirConcreteTauSteps_add h₁ h₂
+
+/-- Prefix extraction out of `execMirConcreteTauSteps (a + b)`. -/
+theorem execMirConcreteTauSteps_prefix :
+    ∀ {a b : Nat} {body : CapturedMir} {s s' : MirExecState},
+      execMirConcreteTauSteps (a + b) body s = some s' →
+      ∃ sm, execMirConcreteTauSteps a body s = some sm
+  | 0, _, _, s, _, _ => ⟨s, rfl⟩
+  | a + 1, b, body, s, s', h => by
+    rw [Nat.succ_add] at h
+    change (match stepMirState body s with
+      | .tau st' => execMirConcreteTauSteps (a + b) body st'
+      | .ret _ => none
+      | .vis _ _ => none) = some s' at h
+    cases hS : stepMirState body s with
+    | ret _ => rw [hS] at h; cases h
+    | vis _ _ => rw [hS] at h; cases h
+    | tau st' =>
+      rw [hS] at h
+      rcases execMirConcreteTauSteps_prefix h with ⟨sm, hSm⟩
+      refine ⟨sm, ?_⟩
+      change (match stepMirState body s with
+        | .tau st' => execMirConcreteTauSteps a body st'
+        | .ret _ => none
+        | .vis _ _ => none) = some sm
+      rw [hS]
+      exact hSm
+
+/-- Every silent `execMirConcreteTauSteps` segment is a zero-trace
+`execMirConcreteRunSteps` segment. -/
+theorem execMirConcreteTauSteps_to_runSteps :
+    ∀ {n : Nat} {body : CapturedMir} {s s' : MirExecState},
+      execMirConcreteTauSteps n body s = some s' →
+      execMirConcreteRunSteps n body s = some (s', [])
+  | 0, _, _, _, h => by
+    injection h with hEq
+    subst hEq
+    rfl
+  | n + 1, body, s, s', h => by
+    change (match stepMirState body s with
+      | .tau st' => execMirConcreteTauSteps n body st'
+      | .ret _ => none
+      | .vis _ _ => none) = some s' at h
+    change (match stepMirState body s with
+      | .ret _ => none
+      | .tau st' => execMirConcreteRunSteps n body st'
+      | .vis i kk =>
+        match i with
+        | .inl _ => none
+        | .inr rhs =>
+          match rhs with
+          | .inl reqObs =>
+            match execMirConcreteRunSteps n body (kk PUnit.unit) with
+            | none => none
+            | some r => some (r.1, ⟨.inr (.inl reqObs), PUnit.unit⟩ :: r.2)
+          | .inr _ => none) = some (s', [])
+    cases hS : stepMirState body s with
+    | ret _ => rw [hS] at h; cases h
+    | vis _ _ => rw [hS] at h; cases h
+    | tau st' =>
+      rw [hS] at h
+      exact execMirConcreteTauSteps_to_runSteps h
+
+/-- A silent `.tau` cycle of length `k + 1` supports arbitrarily many silent
+`.tau` steps from `s`. -/
+theorem execMirConcreteTauSteps_all_of_cycle
+    {k : Nat} {body : CapturedMir} {s : MirExecState}
+    (hCycle : execMirConcreteTauSteps (k + 1) body s = some s) :
+    ∀ n, ∃ s', execMirConcreteTauSteps n body s = some s' := by
+  have hRounds : ∀ m n, n < (m + 1) * (k + 1) →
+      ∃ s', execMirConcreteTauSteps n body s = some s' := by
+    intro m
+    induction m with
+    | zero =>
+      intro n hLt
+      rw [Nat.zero_add, Nat.one_mul] at hLt
+      rcases Nat.exists_eq_add_of_le (Nat.le_of_lt hLt) with ⟨d, hEq⟩
+      exact execMirConcreteTauSteps_prefix (hEq ▸ hCycle)
+    | succ m ih =>
+      intro n hLt
+      cases Nat.lt_or_ge n (k + 1) with
+      | inl hSmall =>
+        rcases Nat.exists_eq_add_of_le (Nat.le_of_lt hSmall) with ⟨d, hEq⟩
+        exact execMirConcreteTauSteps_prefix (hEq ▸ hCycle)
+      | inr hBig =>
+        rcases Nat.exists_eq_add_of_le hBig with ⟨n', hEq⟩
+        subst hEq
+        have hE : (m + 1 + 1) * (k + 1) = (k + 1) + (m + 1) * (k + 1) :=
+          (Nat.succ_mul (m + 1) (k + 1)).trans (Nat.add_comm _ _)
+        rw [hE] at hLt
+        rcases ih n' (Nat.lt_of_add_lt_add_left hLt) with ⟨sm, hSm⟩
+        exact ⟨sm, execMirConcreteTauSteps_add hCycle hSm⟩
+  intro n
+  have hBound : n + 1 ≤ (n + 1) * (k + 1) := by
+    rw [Nat.mul_succ]
+    exact Nat.le_add_left _ _
+  exact hRounds n n (Nat.lt_of_lt_of_le (Nat.lt_succ_self n) hBound)
+
+/-- A silent `.tau` cycle exhausts EVERY fuel. -/
+theorem execMirConcreteFromState_outOfFuel_of_tauCycle
+    {k : Nat} {body : CapturedMir} {s : MirExecState}
+    (hCycle : execMirConcreteTauSteps (k + 1) body s = some s) :
+    ∀ fuel, execMirConcreteFromState fuel body s = .outOfFuel :=
+  execMirConcreteFromState_outOfFuel_of_cycle
+    (execMirConcreteTauSteps_to_runSteps hCycle)
 
 /-- Any non-`outOfFuel` concrete outcome is preserved under adding extra fuel. -/
 theorem execMirConcreteFromState_fuel_mono :
@@ -1665,6 +1988,595 @@ theorem execMirConcrete_mirStatefulTreeWithCallees_reachesRet
       (.normal (retVal, mem')) :=
   execMirConcrete_reachesRet hExec
 
+/-! ### 2c. Pure `ApproxEq` ITree Divergence, Safety & Productivity Engine (`[propext]`) -/
+
+/-- Pure `[propext]` bridge: every `execMirConcreteRunSteps` segment corresponds
+to a genuine `Trusted.ITree.Reaches` derivation up to `ApproxEq`. -/
+theorem execMirConcreteRunSteps_approx_reaches :
+    ∀ {n : Nat} {body : CapturedMir}
+      {realize : MirExecState → ITree MirEffect MirOutcome}
+      (_hCoalg : ApproxCoalgebra (stepMirState body) realize)
+      {s s' : MirExecState} {tr : List (Event MirEffect)},
+      execMirConcreteRunSteps n body s = some (s', tr) →
+      ∃ u, Reaches (realize s) tr u ∧ ApproxEq u (realize s')
+  | 0, _, realize, _, s, _, _, h => by
+    injection h with hEq
+    injection hEq with hS hTr
+    subst hS
+    subst hTr
+    exact ⟨realize s, Reaches.refl _, ApproxEq.refl _⟩
+  | n + 1, body, realize, hCoalg, s, s', tr, h => by
+    change (match stepMirState body s with
+      | .ret _ => none
+      | .tau st' => execMirConcreteRunSteps n body st'
+      | .vis i kk =>
+        match i with
+        | .inl _ => none
+        | .inr rhs =>
+          match rhs with
+          | .inl reqObs =>
+            match execMirConcreteRunSteps n body (kk PUnit.unit) with
+            | none => none
+            | some r => some (r.1, ⟨.inr (.inl reqObs), PUnit.unit⟩ :: r.2)
+          | .inr _ => none) = some (s', tr) at h
+    have hC := hCoalg s
+    cases hS : stepMirState body s with
+    | ret _ => rw [hS] at h; cases h
+    | tau st' =>
+      rw [hS] at h hC
+      rcases hC with ⟨t', hObs, hEq⟩
+      rcases execMirConcreteRunSteps_approx_reaches hCoalg h with ⟨u, hR, hEqU⟩
+      rcases reaches_of_approxEq hR hEq.symm with ⟨u₂, hR₂, hEqU₂⟩
+      exact ⟨u₂, Reaches.tau hObs hR₂, hEqU₂.symm.trans hEqU⟩
+    | vis i kk =>
+      rw [hS] at h hC
+      cases i with
+      | inl _ => cases h
+      | inr rhs =>
+        cases rhs with
+        | inr _ => cases h
+        | inl reqObs =>
+          have h' : (match execMirConcreteRunSteps n body (kk PUnit.unit) with
+            | none => none
+            | some r => some (r.1, ⟨.inr (.inl reqObs), PUnit.unit⟩ :: r.2)) =
+              some (s', tr) := h
+          cases hSub : execMirConcreteRunSteps n body (kk PUnit.unit) with
+          | none => rw [hSub] at h'; cases h'
+          | some r =>
+            rw [hSub] at h'
+            cases r with
+            | mk sE trE =>
+              injection h' with hEqP
+              injection hEqP with hSE hTrE
+              subst hSE
+              subst hTrE
+              rcases hC with ⟨k', hObs, hEqK⟩
+              rcases execMirConcreteRunSteps_approx_reaches hCoalg hSub with ⟨u, hR, hEqU⟩
+              rcases reaches_of_approxEq hR (hEqK PUnit.unit).symm with ⟨u₂, hR₂, hEqU₂⟩
+              exact ⟨u₂,
+                Reaches.vis hObs
+                  (show ¬ FaultEffect.isFault (E := MirEffect) (.inr (.inl reqObs)) from
+                    False.elim)
+                  PUnit.unit hR₂,
+                hEqU₂.symm.trans hEqU⟩
+
+/-- Pure `[propext]` helper: along any run that exhausts every fuel, every
+`Reaches` residual `v` corresponds to an exact finite `execMirConcreteRunSteps`
+prefix whose remaining run still exhausts every fuel. -/
+theorem approx_reaches_steps_of_all_outOfFuel
+    {body : CapturedMir}
+    {realize : MirExecState → ITree MirEffect MirOutcome}
+    (hCoalg : ApproxCoalgebra (stepMirState body) realize)
+    {u v : ITree MirEffect MirOutcome} {tr : List (Event MirEffect)}
+    (hR : Reaches u tr v) :
+    ∀ {s : MirExecState},
+      ApproxEq u (realize s) →
+      (∀ fuel, execMirConcreteFromState fuel body s = .outOfFuel) →
+      ∃ m s_v,
+        execMirConcreteRunSteps m body s = some (s_v, tr) ∧
+        ApproxEq v (realize s_v) ∧
+        (∀ fuel, execMirConcreteFromState fuel body s_v = .outOfFuel) := by
+  induction hR with
+  | refl u₀ =>
+    intro s hEq hAll
+    exact ⟨0, s, rfl, hEq, hAll⟩
+  | @tau u₀ u₁ v₀ tr₀ hObs _ ih =>
+    intro s hEq hAll
+    have hC := hCoalg s
+    rcases observe_tau_of_approxEq hEq hObs with ⟨t', hObsR, hEqT⟩
+    cases hS : stepMirState body s with
+    | ret _ => rw [hS] at hC; rw [hObsR] at hC; cases hC
+    | vis _ _ =>
+      rw [hS] at hC
+      rcases hC with ⟨_, hObsV, _⟩
+      rw [hObsR] at hObsV
+      cases hObsV
+    | tau s₁ =>
+      rw [hS] at hC
+      rcases hC with ⟨t₁, hObs₁, hEq₁⟩
+      rw [hObsR] at hObs₁
+      injection hObs₁ with hEqT1
+      subst hEqT1
+      have hAll₁ : ∀ fuel, execMirConcreteFromState fuel body s₁ = .outOfFuel := by
+        intro fuel
+        have hF := hAll (fuel + 1)
+        rw [execMirConcreteFromState_step_tau hS] at hF
+        exact hF
+      rcases ih (hEqT.trans hEq₁) hAll₁ with ⟨m, s_v, hSteps, hEqV, hAllV⟩
+      refine ⟨m + 1, s_v, ?_, hEqV, hAllV⟩
+      change (match stepMirState body s with
+        | .ret _ => none
+        | .tau st' => execMirConcreteRunSteps m body st'
+        | .vis i kk =>
+          match i with
+          | .inl _ => none
+          | .inr rhs =>
+            match rhs with
+            | .inl reqObs =>
+              match execMirConcreteRunSteps m body (kk PUnit.unit) with
+              | none => none
+              | some r => some (r.1, ⟨.inr (.inl reqObs), PUnit.unit⟩ :: r.2)
+            | .inr _ => none) = some (s_v, tr₀)
+      rw [hS]
+      exact hSteps
+  | @vis u₀ v₀ i k tr₀ hObs hNotFault o _ ih =>
+    intro s hEq hAll
+    have hC := hCoalg s
+    rcases observe_vis_of_approxEq hEq hObs with ⟨k', hObsR, hEqK⟩
+    cases hS : stepMirState body s with
+    | ret _ => rw [hS] at hC; rw [hObsR] at hC; cases hC
+    | tau _ =>
+      rw [hS] at hC
+      rcases hC with ⟨_, hObsT, _⟩
+      rw [hObsR] at hObsT
+      cases hObsT
+    | vis i₂ kk =>
+      rw [hS] at hC
+      rcases hC with ⟨k₂, hObs₂, hEq₂⟩
+      rw [hObsR] at hObs₂
+      injection hObs₂ with hIEq hKEq
+      subst hIEq
+      cases i with
+      | inl reqFail => exact False.elim (hNotFault True.intro)
+      | inr rhs =>
+        cases rhs with
+        | inr reqCall =>
+          have h1 := hAll 1
+          change (match stepMirState body s with
+            | .ret r =>
+              match r with
+              | .normal p => ConcreteOutcome.returned p.1 p.2 []
+              | .panic => ConcreteOutcome.panicked []
+              | .abort => ConcreteOutcome.aborted []
+            | .tau st' => execMirConcreteFromState 0 body st'
+            | .vis j k_ =>
+              match j with
+              | .inl reqFail =>
+                match reqFail with
+                | .fail fk => ConcreteOutcome.faulted fk []
+              | .inr rhs_ =>
+                match rhs_ with
+                | .inl reqObs =>
+                  ConcreteOutcome.prependEvent ⟨.inr (.inl reqObs), PUnit.unit⟩
+                    (execMirConcreteFromState 0 body (k_ PUnit.unit))
+                | .inr reqCall_ =>
+                  match reqCall_ with
+                  | .call req => ConcreteOutcome.externalCall req []) = .outOfFuel at h1
+          rw [hS] at h1
+          cases reqCall with
+          | call _ => cases h1
+        | inl reqObs =>
+          cases o
+          have hEqSub : ApproxEq (k PUnit.unit) (realize (kk PUnit.unit)) := by
+            have hK1 := hEqK PUnit.unit
+            have hK2 := hEq₂ PUnit.unit
+            have hCast : k' PUnit.unit = k₂ PUnit.unit := by
+              have hF : k' = k₂ := eq_of_heq hKEq
+              rw [hF]
+            rw [hCast] at hK1
+            exact hK1.trans hK2
+          have hAll₁ : ∀ fuel, execMirConcreteFromState fuel body (kk PUnit.unit) = .outOfFuel := by
+            intro fuel
+            have hF := hAll (fuel + 1)
+            rw [execMirConcreteFromState_step_obs hS] at hF
+            exact ConcreteOutcome.prependEvent_eq_outOfFuel_inv hF
+          rcases ih hEqSub hAll₁ with ⟨m, s_v, hSteps, hEqV, hAllV⟩
+          refine ⟨m + 1, s_v, ?_, hEqV, hAllV⟩
+          change (match stepMirState body s with
+            | .ret _ => none
+            | .tau st' => execMirConcreteRunSteps m body st'
+            | .vis i_ kk_ =>
+              match i_ with
+              | .inl _ => none
+              | .inr rhs_ =>
+                match rhs_ with
+                | .inl reqObs_ =>
+                  match execMirConcreteRunSteps m body (kk_ PUnit.unit) with
+                  | none => none
+                  | some r => some (r.1, ⟨.inr (.inl reqObs_), PUnit.unit⟩ :: r.2)
+                | .inr _ => none) =
+              some (s_v, (⟨.inr (.inl reqObs), PUnit.unit⟩ : Event MirEffect) :: tr₀)
+          rw [hS]
+          change (match execMirConcreteRunSteps m body (kk PUnit.unit) with
+            | none => none
+            | some r => some (r.1, (⟨.inr (.inl reqObs), PUnit.unit⟩ : Event MirEffect) :: r.2)) = _
+          rw [hSteps]
+
+/-- Pure `[propext]` ITree non-termination theorem: if concrete execution
+exhausts every fuel (`∀ fuel, .outOfFuel`), NO `ReachesRet` outcome is ever
+reachable in any `ApproxCoalgebra` realization. -/
+theorem approx_not_reachesRet_of_all_outOfFuel
+    {body : CapturedMir}
+    {realize : MirExecState → ITree MirEffect MirOutcome}
+    (hCoalg : ApproxCoalgebra (stepMirState body) realize)
+    {s : MirExecState}
+    (hAll : ∀ fuel, execMirConcreteFromState fuel body s = .outOfFuel) :
+    ∀ tr out, ¬ ReachesRet (realize s) tr out := by
+  intro tr out ⟨v, hR, hRet⟩
+  rcases approx_reaches_steps_of_all_outOfFuel hCoalg hR (ApproxEq.refl _) hAll with
+    ⟨_, s_v, _, hEqV, hAllV⟩
+  have hObsR := observe_ret_of_approxEq hEqV hRet
+  have hC := hCoalg s_v
+  cases hS : stepMirState body s_v with
+  | tau _ =>
+    rw [hS] at hC
+    rcases hC with ⟨_, hObsT, _⟩
+    rw [hObsR] at hObsT
+    cases hObsT
+  | vis _ _ =>
+    rw [hS] at hC
+    rcases hC with ⟨_, hObsV, _⟩
+    rw [hObsR] at hObsV
+    cases hObsV
+  | ret r =>
+    have h1 := hAllV 1
+    change (match stepMirState body s_v with
+      | .ret r_ =>
+        match r_ with
+        | .normal p => ConcreteOutcome.returned p.1 p.2 []
+        | .panic => ConcreteOutcome.panicked []
+        | .abort => ConcreteOutcome.aborted []
+      | .tau st' => execMirConcreteFromState 0 body st'
+      | .vis j k_ =>
+        match j with
+        | .inl reqFail =>
+          match reqFail with
+          | .fail fk => ConcreteOutcome.faulted fk []
+        | .inr rhs_ =>
+          match rhs_ with
+          | .inl reqObs =>
+            ConcreteOutcome.prependEvent ⟨.inr (.inl reqObs), PUnit.unit⟩
+              (execMirConcreteFromState 0 body (k_ PUnit.unit))
+          | .inr reqCall_ =>
+            match reqCall_ with
+            | .call req => ConcreteOutcome.externalCall req []) = .outOfFuel at h1
+    rw [hS] at h1
+    cases r with
+    | normal _ => cases h1
+    | panic => cases h1
+    | abort => cases h1
+
+/-- Pure `[propext]` ITree safety theorem: if concrete execution exhausts every
+fuel (`∀ fuel, .outOfFuel`), no reachable residual ever faults (`TreeSafe`). -/
+theorem approx_treeSafe_of_all_outOfFuel
+    {body : CapturedMir}
+    {realize : MirExecState → ITree MirEffect MirOutcome}
+    (hCoalg : ApproxCoalgebra (stepMirState body) realize)
+    {s : MirExecState}
+    (hAll : ∀ fuel, execMirConcreteFromState fuel body s = .outOfFuel) :
+    TreeSafe (realize s) := by
+  have hNoFaultNow : ∀ {u : ITree MirEffect MirOutcome} {st : MirExecState},
+      ApproxEq u (realize st) →
+      (∀ fuel, execMirConcreteFromState fuel body st = .outOfFuel) →
+      ¬ FaultNow u := by
+    intro u st hEq hAllSt ⟨u', i, k, hTau, hObsF, hIsFault⟩
+    have hTauReach : ∀ {a b : ITree MirEffect MirOutcome},
+        TauStar a b → Reaches a [] b := by
+      intro a b hT
+      induction hT with
+      | refl _ => exact Reaches.refl _
+      | step hO _ ih => exact Reaches.tau hO ih
+    rcases approx_reaches_steps_of_all_outOfFuel hCoalg (hTauReach hTau) hEq hAllSt with
+      ⟨_, s_f, _, hEqF, hAllF⟩
+    rcases observe_vis_of_approxEq hEqF hObsF with ⟨_, hObsR, _⟩
+    have hC := hCoalg s_f
+    cases hS : stepMirState body s_f with
+    | ret _ => rw [hS] at hC; rw [hObsR] at hC; cases hC
+    | tau _ =>
+      rw [hS] at hC
+      rcases hC with ⟨_, hObsT, _⟩
+      rw [hObsR] at hObsT
+      cases hObsT
+    | vis i₂ _ =>
+      rw [hS] at hC
+      rcases hC with ⟨_, hObs₂, _⟩
+      rw [hObsR] at hObs₂
+      injection hObs₂ with hIEq _
+      subst hIEq
+      cases i with
+      | inr rhs =>
+        cases rhs with
+        | inl _ => exact hIsFault
+        | inr _ => exact hIsFault
+      | inl reqFail =>
+        have h1 := hAllF 1
+        change (match stepMirState body s_f with
+          | .ret r_ =>
+            match r_ with
+            | .normal p => ConcreteOutcome.returned p.1 p.2 []
+            | .panic => ConcreteOutcome.panicked []
+            | .abort => ConcreteOutcome.aborted []
+          | .tau st' => execMirConcreteFromState 0 body st'
+          | .vis j k_ =>
+            match j with
+            | .inl reqFail_ =>
+              match reqFail_ with
+              | .fail fk => ConcreteOutcome.faulted fk []
+            | .inr rhs_ =>
+              match rhs_ with
+              | .inl reqObs =>
+                ConcreteOutcome.prependEvent ⟨.inr (.inl reqObs), PUnit.unit⟩
+                  (execMirConcreteFromState 0 body (k_ PUnit.unit))
+              | .inr reqCall_ =>
+                match reqCall_ with
+                | .call req => ConcreteOutcome.externalCall req []) = .outOfFuel at h1
+        rw [hS] at h1
+        cases reqFail with
+        | fail _ => cases h1
+  intro tr u hR
+  rcases approx_reaches_steps_of_all_outOfFuel hCoalg hR (ApproxEq.refl _) hAll with
+    ⟨_, s_u, _, hEqU, hAllU⟩
+  exact hNoFaultNow hEqU hAllU
+
+/-- Pure `[propext]` helper: along any `TauStar` chain starting from a state
+that can take arbitrarily many silent `.tau` steps, the target state still can. -/
+theorem approx_tauStar_preserves_infTau
+    {body : CapturedMir}
+    {realize : MirExecState → ITree MirEffect MirOutcome}
+    (hCoalg : ApproxCoalgebra (stepMirState body) realize)
+    {u v : ITree MirEffect MirOutcome} (hTau : TauStar u v) :
+    ∀ {s : MirExecState},
+      ApproxEq u (realize s) →
+      (∀ n, ∃ s', execMirConcreteTauSteps n body s = some s') →
+      ∃ s_v, ApproxEq v (realize s_v) ∧
+        (∀ n, ∃ s', execMirConcreteTauSteps n body s_v = some s') := by
+  induction hTau with
+  | refl _ =>
+    intro s hEq hInf
+    exact ⟨s, hEq, hInf⟩
+  | @step u₀ u₁ v₀ hObs _ ih =>
+    intro s hEq hInf
+    rcases hInf 1 with ⟨s₁, hOne⟩
+    change (match stepMirState body s with
+      | .tau st' => some st'
+      | .ret _ => none
+      | .vis _ _ => none) = some s₁ at hOne
+    cases hS : stepMirState body s with
+    | ret _ => rw [hS] at hOne; cases hOne
+    | vis _ _ => rw [hS] at hOne; cases hOne
+    | tau st' =>
+      rw [hS] at hOne
+      injection hOne with hEqS
+      subst hEqS
+      have hC := hCoalg s
+      rw [hS] at hC
+      rcases hC with ⟨t', hObsR, hEqR⟩
+      rcases observe_tau_of_approxEq hEq hObs with ⟨t₁, hObsR₁, hEqT₁⟩
+      rw [hObsR] at hObsR₁
+      injection hObsR₁ with hTEq
+      subst hTEq
+      have hInf₁ : ∀ n, ∃ s', execMirConcreteTauSteps n body st' = some s' := by
+        intro n
+        rcases hInf (n + 1) with ⟨sm, hN⟩
+        change (match stepMirState body s with
+          | .tau st' => execMirConcreteTauSteps n body st'
+          | .ret _ => none
+          | .vis _ _ => none) = some sm at hN
+        rw [hS] at hN
+        exact ⟨sm, hN⟩
+      exact ih (hEqT₁.trans hEqR) hInf₁
+
+/-- Pure `[propext]` ITree non-productivity theorem (ZERO `Classical.choice`!):
+a silent `.tau` lasso (`execMirConcreteRunSteps` stem followed by a non-empty
+`execMirConcreteTauSteps` cycle) constructively refutes `Productive (realize s₀)`. -/
+theorem approx_not_productive_of_tauCycle
+    {body : CapturedMir}
+    {realize : MirExecState → ITree MirEffect MirOutcome}
+    (hCoalg : ApproxCoalgebra (stepMirState body) realize)
+    {stemSteps k : Nat} {s₀ sLoop : MirExecState}
+    {stemTr : List (Event MirEffect)}
+    (hStem : execMirConcreteRunSteps stemSteps body s₀ = some (sLoop, stemTr))
+    (hCycle : execMirConcreteTauSteps (k + 1) body sLoop = some sLoop) :
+    ¬ Productive (realize s₀) := by
+  intro hProd
+  rcases execMirConcreteRunSteps_approx_reaches hCoalg hStem with ⟨uLoop, hRLoop, hEqLoop⟩
+  rcases hProd stemTr uLoop hRLoop with ⟨u', hTau, hNoTau⟩
+  rcases approx_tauStar_preserves_infTau hCoalg hTau hEqLoop
+      (execMirConcreteTauSteps_all_of_cycle hCycle) with ⟨s', hEq', hInf'⟩
+  rcases hInf' 1 with ⟨s₁, hOne⟩
+  change (match stepMirState body s' with
+    | .tau st' => some st'
+    | .ret _ => none
+    | .vis _ _ => none) = some s₁ at hOne
+  cases hS : stepMirState body s' with
+  | ret _ => rw [hS] at hOne; cases hOne
+  | vis _ _ => rw [hS] at hOne; cases hOne
+  | tau st' =>
+    have hC := hCoalg s'
+    rw [hS] at hC
+    rcases hC with ⟨t', hObsR, _⟩
+    rcases observe_tau_of_approxEq hEq'.symm hObsR with ⟨w, hObsU, _⟩
+    exact hNoTau w hObsU
+
+/-- Pure `[propext]` helper: any `execMirConcreteRunSteps` segment emitting a
+non-empty trace reaches a `.vis` node via `TauStar`. -/
+theorem approx_tauStar_stabilizes_of_runSteps_nonEmpty :
+    ∀ {n : Nat} {body : CapturedMir}
+      {realize : MirExecState → ITree MirEffect MirOutcome}
+      (_hCoalg : ApproxCoalgebra (stepMirState body) realize)
+      {u : ITree MirEffect MirOutcome} {s s' : MirExecState}
+      {tr : List (Event MirEffect)},
+      ApproxEq u (realize s) →
+      execMirConcreteRunSteps n body s = some (s', tr) →
+      tr ≠ [] →
+      ∃ u', TauStar u u' ∧ ∀ w, u'.observe ≠ .tau w
+  | 0, _, _, _, _, _, _, _, _, h, hNe => by
+    injection h with hEq
+    injection hEq with _ hTr
+    exact False.elim (hNe hTr.symm)
+  | n + 1, body, realize, hCoalg, u, s, s', tr, hEq, h, hNe => by
+    change (match stepMirState body s with
+      | .ret _ => none
+      | .tau st' => execMirConcreteRunSteps n body st'
+      | .vis i kk =>
+        match i with
+        | .inl _ => none
+        | .inr rhs =>
+          match rhs with
+          | .inl reqObs =>
+            match execMirConcreteRunSteps n body (kk PUnit.unit) with
+            | none => none
+            | some r => some (r.1, ⟨.inr (.inl reqObs), PUnit.unit⟩ :: r.2)
+          | .inr _ => none) = some (s', tr) at h
+    have hC := hCoalg s
+    cases hS : stepMirState body s with
+    | ret _ => rw [hS] at h; cases h
+    | tau st' =>
+      rw [hS] at h hC
+      rcases hC with ⟨t', hObsR, hEqR⟩
+      rcases observe_tau_of_approxEq hEq.symm hObsR with ⟨u₁, hObsU, hEqU⟩
+      rcases approx_tauStar_stabilizes_of_runSteps_nonEmpty hCoalg
+          (hEqU.symm.trans hEqR) h hNe with ⟨u', hTau, hStab⟩
+      exact ⟨u', TauStar.step hObsU hTau, hStab⟩
+    | vis i kk =>
+      rw [hS] at h hC
+      cases i with
+      | inl _ => cases h
+      | inr rhs =>
+        cases rhs with
+        | inr _ => cases h
+        | inl reqObs =>
+          rcases hC with ⟨k', hObsR, _⟩
+          rcases observe_vis_of_approxEq hEq.symm hObsR with ⟨kU, hObsU, _⟩
+          exact ⟨u, TauStar.refl u, fun _ hT => by rw [hObsU] at hT; cases hT⟩
+
+private theorem list_append_ne_nil_of_right {α : Type} {xs ys : List α}
+    (h : ys ≠ []) : xs ++ ys ≠ [] := by
+  cases xs with
+  | nil => exact h
+  | cons _ _ => intro hEq; cases hEq
+
+/-- Pure `[propext]` reactive-productivity theorem: an OBSERVABLE lasso whose
+cycle emits at least one `MirObsE` event (`cycleTr ≠ []`) IS `Productive` in
+every `ApproxCoalgebra` realization (formally separating reactive productivity
+from finite termination). -/
+theorem approx_productive_of_obsCycle
+    {body : CapturedMir}
+    {realize : MirExecState → ITree MirEffect MirOutcome}
+    (hCoalg : ApproxCoalgebra (stepMirState body) realize)
+    {stemSteps k : Nat} {s₀ sLoop : MirExecState}
+    {stemTr cycleTr : List (Event MirEffect)}
+    (hStem : execMirConcreteRunSteps stemSteps body s₀ = some (sLoop, stemTr))
+    (hCycle : execMirConcreteRunSteps (k + 1) body sLoop = some (sLoop, cycleTr))
+    (hObs : cycleTr ≠ []) :
+    Productive (realize s₀) := by
+  have hAllOut : ∀ fuel, execMirConcreteFromState fuel body s₀ = .outOfFuel := by
+    intro fuel
+    cases Nat.lt_or_ge fuel stemSteps with
+    | inl hSmall => exact execMirConcreteFromState_outOfFuel_of_runSteps hStem fuel hSmall
+    | inr hBig =>
+      rcases Nat.exists_eq_add_of_le hBig with ⟨f', hEq⟩
+      subst hEq
+      rw [execMirConcreteFromState_of_runSteps hStem,
+        execMirConcreteFromState_outOfFuel_of_cycle hCycle f']
+      exact ConcreteOutcome.prependTrace_outOfFuel _
+  have hIter : ∀ r : Nat, ∃ trR,
+      execMirConcreteRunSteps (r * (k + 1)) body sLoop = some (sLoop, trR) := by
+    intro r
+    induction r with
+    | zero =>
+      rw [Nat.zero_mul]
+      exact ⟨[], rfl⟩
+    | succ r ih =>
+      rcases ih with ⟨trR, hR⟩
+      have hMul : (r + 1) * (k + 1) = r * (k + 1) + (k + 1) := Nat.succ_mul r (k + 1)
+      rw [hMul]
+      exact ⟨trR ++ cycleTr, execMirConcreteRunSteps_add hR hCycle⟩
+  intro tr u hReach
+  rcases approx_reaches_steps_of_all_outOfFuel hCoalg hReach (ApproxEq.refl _) hAllOut with
+    ⟨m, s_u, hPref, hEqU, _⟩
+  rcases hIter m with ⟨trM, hM⟩
+  have hTotal : execMirConcreteRunSteps (stemSteps + m * (k + 1)) body s₀ =
+      some (sLoop, stemTr ++ trM) :=
+    execMirConcreteRunSteps_add hStem hM
+  have hLe : m ≤ stemSteps + m * (k + 1) := by
+    have hMLe : m ≤ m * (k + 1) := by
+      rw [Nat.mul_succ]
+      exact Nat.le_add_left _ _
+    exact Nat.le_trans hMLe (Nat.le_add_left _ _)
+  rcases Nat.exists_eq_add_of_le hLe with ⟨d, hEqN⟩
+  rw [hEqN] at hTotal
+  rcases execMirConcreteRunSteps_split hTotal with ⟨s₁, tr₁, tr₂, hM₁, hD, _⟩
+  rw [hPref] at hM₁
+  injection hM₁ with hPair
+  injection hPair with hS1 _
+  subst hS1
+  have hNext : execMirConcreteRunSteps (d + (k + 1)) body s_u =
+      some (sLoop, tr₂ ++ cycleTr) :=
+    execMirConcreteRunSteps_add hD hCycle
+  exact approx_tauStar_stabilizes_of_runSteps_nonEmpty hCoalg hEqU hNext
+    (list_append_ne_nil_of_right hObs)
+
+/-! ### 2d. Thin `mirTree` Divergence Wrappers (`mirTreeQuotAllowed`) -/
+
+/-- Thin `mirTree` wrapper (`mirTreeQuotAllowed`): any run that exhausts every
+fuel never reaches `.ret` in `mirStatefulTreeWithCallees`. -/
+theorem execMirConcrete_not_reachesRet_of_all_outOfFuel
+    {body : CapturedMir} {callees : List CapturedMir}
+    {args : List Value} {mem₀ : Memory}
+    (hAll : ∀ fuel, execMirConcreteWithCallees fuel body callees args mem₀ = .outOfFuel) :
+    ∀ tr out, ¬ ReachesRet (mirStatefulTreeWithCallees body args mem₀ callees) tr out :=
+  approx_not_reachesRet_of_all_outOfFuel (approxCoalgebra_cofix (stepMirState body)) hAll
+
+/-- Thin `mirTree` wrapper (`mirTreeQuotAllowed`): any run that exhausts every
+fuel is `TreeSafe` in `mirStatefulTreeWithCallees`. -/
+theorem execMirConcrete_treeSafe_of_all_outOfFuel
+    {body : CapturedMir} {callees : List CapturedMir}
+    {args : List Value} {mem₀ : Memory}
+    (hAll : ∀ fuel, execMirConcreteWithCallees fuel body callees args mem₀ = .outOfFuel) :
+    TreeSafe (mirStatefulTreeWithCallees body args mem₀ callees) :=
+  approx_treeSafe_of_all_outOfFuel (approxCoalgebra_cofix (stepMirState body)) hAll
+
+/-- Thin `mirTree` wrapper (`mirTreeQuotAllowed`): a silent `.tau` lasso
+refutes `Productive (mirStatefulTreeWithCallees ...)` (ZERO `Classical.choice`). -/
+theorem execMirConcrete_not_productive_of_tauCycle
+    {body : CapturedMir} {callees : List CapturedMir}
+    {args : List Value} {mem₀ : Memory}
+    {stemSteps k : Nat} {sLoop : MirExecState}
+    {stemTr : List (Event MirEffect)}
+    (hStem : execMirConcreteRunSteps stemSteps body
+      (.running (initMachineStateWithMemoryAndCallees body args mem₀ callees)) =
+      some (sLoop, stemTr))
+    (hCycle : execMirConcreteTauSteps (k + 1) body sLoop = some sLoop) :
+    ¬ Productive (mirStatefulTreeWithCallees body args mem₀ callees) :=
+  approx_not_productive_of_tauCycle (approxCoalgebra_cofix (stepMirState body)) hStem hCycle
+
+/-- Thin `mirTree` wrapper (`mirTreeQuotAllowed`): an observable lasso emitting
+at least one `MirObsE` event per cycle IS `Productive`. -/
+theorem execMirConcrete_productive_of_obsCycle
+    {body : CapturedMir} {callees : List CapturedMir}
+    {args : List Value} {mem₀ : Memory}
+    {stemSteps k : Nat} {sLoop : MirExecState}
+    {stemTr cycleTr : List (Event MirEffect)}
+    (hStem : execMirConcreteRunSteps stemSteps body
+      (.running (initMachineStateWithMemoryAndCallees body args mem₀ callees)) =
+      some (sLoop, stemTr))
+    (hCycle : execMirConcreteRunSteps (k + 1) body sLoop = some (sLoop, cycleTr))
+    (hObs : cycleTr ≠ []) :
+    Productive (mirStatefulTreeWithCallees body args mem₀ callees) :=
+  approx_productive_of_obsCycle (approxCoalgebra_cofix (stepMirState body))
+    hStem hCycle hObs
+
 /-! ## 3. Non-Vacuity & Dual-Polar Witness Combinators -/
 
 /-- Stateless precondition inhabitation (`PreInhabited`). -/
@@ -1973,9 +2885,117 @@ def AmbientFrameRefuteWitness.ofMutantBodies
   h_mem_ne := fun hEq => hBad (hEq ▸ wGood.h_post)
   h_bad := hBad
 
+/-- Concrete lasso divergence witness: from a valid `(args, mem₀)` satisfying
+`pre`, `stemSteps` non-terminal steps reach `loopState`, which returns to ITSELF
+after `cycleSteps + 1` further non-terminal steps (possibly emitting `MirObsE`
+observations along `cycleTrace`). -/
+structure ConcreteDivergeWitness
+    (body : CapturedMir) (callees : List CapturedMir)
+    (pre : List Value → Memory → Prop) : Type where
+  args : List Value
+  mem₀ : Memory
+  stemSteps : Nat
+  cycleSteps : Nat
+  loopState : MirExecState
+  stemTrace : List (Event MirEffect)
+  cycleTrace : List (Event MirEffect)
+  h_wf : body.wellFormed = true
+  h_callees_wf : allBodiesWellFormed callees = true
+  h_arity : Trusted.Sequence.length args = body.argCount
+  h_args_ty : argsMatchCalleeParamTys body args
+  h_root : RootEntryMemoryFor body mem₀
+  h_pre : pre args mem₀
+  h_stem : execMirConcreteRunSteps stemSteps body
+    (.running (initMachineStateWithMemoryAndCallees body args mem₀ callees)) =
+      some (loopState, stemTrace)
+  h_cycle : execMirConcreteRunSteps (cycleSteps + 1) body loopState =
+    some (loopState, cycleTrace)
+
+/-- A lasso exhausts EVERY fuel: the execution genuinely diverges. -/
+theorem ConcreteDivergeWitness.outOfFuel
+    {body : CapturedMir} {callees : List CapturedMir}
+    {pre : List Value → Memory → Prop}
+    (w : ConcreteDivergeWitness body callees pre) :
+    ∀ fuel, execMirConcreteWithCallees fuel body callees w.args w.mem₀ =
+      .outOfFuel := by
+  intro fuel
+  cases Nat.lt_or_ge fuel w.stemSteps with
+  | inl hSmall =>
+    exact execMirConcreteFromState_outOfFuel_of_runSteps w.h_stem fuel hSmall
+  | inr hBig =>
+    rcases Nat.exists_eq_add_of_le hBig with ⟨f', hEq⟩
+    subst hEq
+    change execMirConcreteFromState (w.stemSteps + f') body
+      (.running (initMachineStateWithMemoryAndCallees body w.args w.mem₀ callees)) = _
+    rw [execMirConcreteFromState_of_runSteps w.h_stem,
+      execMirConcreteFromState_outOfFuel_of_cycle w.h_cycle f']
+    exact ConcreteOutcome.prependTrace_outOfFuel _
+
+/-- Concrete SILENT (`.tau`-only) lasso divergence witness: `cycleSteps + 1`
+pure `.tau` steps return `loopState` to itself with zero visible events.
+Unlike observable-event infinite loops (which remain `Productive`), a silent
+lasso constructively refutes `Productive` and `TotalClaim.holds`. -/
+structure ConcreteSilentDivergeWitness
+    (body : CapturedMir) (callees : List CapturedMir)
+    (pre : List Value → Memory → Prop) : Type where
+  args : List Value
+  mem₀ : Memory
+  stemSteps : Nat
+  cycleSteps : Nat
+  loopState : MirExecState
+  stemTrace : List (Event MirEffect)
+  h_wf : body.wellFormed = true
+  h_callees_wf : allBodiesWellFormed callees = true
+  h_arity : Trusted.Sequence.length args = body.argCount
+  h_args_ty : argsMatchCalleeParamTys body args
+  h_root : RootEntryMemoryFor body mem₀
+  h_pre : pre args mem₀
+  h_stem : execMirConcreteRunSteps stemSteps body
+    (.running (initMachineStateWithMemoryAndCallees body args mem₀ callees)) =
+      some (loopState, stemTrace)
+  h_cycle : execMirConcreteTauSteps (cycleSteps + 1) body loopState = some loopState
+
+/-- Forget silence to obtain a general `ConcreteDivergeWitness`. -/
+def ConcreteSilentDivergeWitness.toDivergeWitness
+    {body : CapturedMir} {callees : List CapturedMir}
+    {pre : List Value → Memory → Prop}
+    (w : ConcreteSilentDivergeWitness body callees pre) :
+    ConcreteDivergeWitness body callees pre where
+  args := w.args
+  mem₀ := w.mem₀
+  stemSteps := w.stemSteps
+  cycleSteps := w.cycleSteps
+  loopState := w.loopState
+  stemTrace := w.stemTrace
+  cycleTrace := []
+  h_wf := w.h_wf
+  h_callees_wf := w.h_callees_wf
+  h_arity := w.h_arity
+  h_args_ty := w.h_args_ty
+  h_root := w.h_root
+  h_pre := w.h_pre
+  h_stem := w.h_stem
+  h_cycle := execMirConcreteTauSteps_to_runSteps w.h_cycle
+
+/-- A terminating baseline (`ConcreteAdmitWitness`) and a diverging mutant
+(`ConcreteDivergeWitness`) on the same entry input are genuinely distinct bodies. -/
+theorem bodyMut_ne_bodyGood_of_diverges
+    {bodyGood bodyMut : CapturedMir} {callees : List CapturedMir}
+    {pre pre' : List Value → Memory → Prop}
+    {post : List Value → Memory → Value → Memory → Prop}
+    (wGood : ConcreteAdmitWitness bodyGood callees pre post)
+    (wDiv : ConcreteDivergeWitness bodyMut callees pre')
+    (hArgs : wDiv.args = wGood.args) (hMem : wDiv.mem₀ = wGood.mem₀) :
+    bodyMut ≠ bodyGood := by
+  intro hEq
+  subst hEq
+  have hOut := wDiv.outOfFuel wGood.fuel
+  rw [hArgs, hMem, wGood.h_exec] at hOut
+  cases hOut
+
 /-- `BMC-Agent`-style negative concrete counterexample witness against a locked
-contract `(pre, post)` over a well-formed mutated/faulty `V2026_06_01` body or
-an abstract ambient-memory perturbation. -/
+contract `(pre, post)` over a well-formed mutated/faulty/diverging `V2026_06_01`
+body or an abstract ambient-memory perturbation. -/
 inductive ConcreteRefuteWitness
     (bodyMut : CapturedMir) (callees : List CapturedMir)
     (pre : List Value → Memory → Prop)
@@ -2029,6 +3049,10 @@ inductive ConcreteRefuteWitness
       (h_pre : pre args mem₀)
       (h_exec : execMirConcreteWithCallees fuel bodyMut callees args mem₀ =
         .aborted trace)
+  /-- Mutant concretely diverges via a kernel-checked lasso (violating
+  termination `effects.terminates = true`, and silent lassos violating
+  `TotalClaim`). -/
+  | execDiverge (w : ConcreteDivergeWitness bodyMut callees pre)
   /-- Abstract ambient-state perturbation witness holding `retVal` fixed
   (not backed by a `bodyMut` MIR run; see `ConcreteRefuteWitness.MutantBacked`). -/
   | ambientFrame (w : AmbientFrameRefuteWitness pre post)
@@ -2095,6 +3119,7 @@ def ConcreteRefuteWitness.input
   | .execFault _ args mem₀ _ _ _ _ _ _ _ _ _ => (args, mem₀)
   | .execPanic _ args mem₀ _ _ _ _ _ _ _ _ => (args, mem₀)
   | .execAbort _ args mem₀ _ _ _ _ _ _ _ _ => (args, mem₀)
+  | .execDiverge w => (w.args, w.mem₀)
   | .ambientFrame w => (w.args, w.mem₀)
 
 /-- Every `ConcreteRefuteWitness` refutes on an input satisfying `pre`. -/
@@ -2108,12 +3133,13 @@ theorem ConcreteRefuteWitness.input_pre
   | .execFault _ _ _ _ _ _ _ _ _ _ hPre _ => hPre
   | .execPanic _ _ _ _ _ _ _ _ _ hPre _ => hPre
   | .execAbort _ _ _ _ _ _ _ _ _ hPre _ => hPre
+  | .execDiverge w => w.h_pre
   | .ambientFrame w => w.h_pre
 
 /-- The refutation discriminates on the POSTCONDITION at entry input `x`: it is
 either a violating return on `x` or an ambient-frame perturbation on `x`.
-Fault, panic, and abort refutations never mention `post` and are therefore not
-post-discriminating. -/
+Fault, panic, abort, and divergence refutations never mention `post` and are
+therefore not post-discriminating. -/
 def ConcreteRefuteWitness.PostDiscriminatingAt
     {bodyMut : CapturedMir} {callees : List CapturedMir}
     {pre : List Value → Memory → Prop}
@@ -2124,6 +3150,7 @@ def ConcreteRefuteWitness.PostDiscriminatingAt
   | .execFault _ _ _ _ _ _ _ _ _ _ _ _ => False
   | .execPanic _ _ _ _ _ _ _ _ _ _ _ => False
   | .execAbort _ _ _ _ _ _ _ _ _ _ _ => False
+  | .execDiverge _ => False
   | .ambientFrame w => (w.args, w.mem₀) = x
 
 /-- Whether the refutation is backed by a concrete well-formed `V2026_06_01`
@@ -2138,6 +3165,7 @@ def ConcreteRefuteWitness.MutantBacked
   | .execFault _ _ _ _ _ _ _ _ _ _ _ _ => True
   | .execPanic _ _ _ _ _ _ _ _ _ _ _ => True
   | .execAbort _ _ _ _ _ _ _ _ _ _ _ => True
+  | .execDiverge _ => True
   | .ambientFrame _ => False
 
 /-- Every mutant-backed refutation carries a well-formed `bodyMut` and
@@ -2153,12 +3181,13 @@ theorem ConcreteRefuteWitness.wellFormed_of_mutantBacked
   | .execFault _ _ _ _ _ hWf hCWf _ _ _ _ _, _ => ⟨hWf, hCWf⟩
   | .execPanic _ _ _ _ hWf hCWf _ _ _ _ _, _ => ⟨hWf, hCWf⟩
   | .execAbort _ _ _ _ hWf hCWf _ _ _ _ _, _ => ⟨hWf, hCWf⟩
+  | .execDiverge w, _ => ⟨w.h_wf, w.h_callees_wf⟩
   | .ambientFrame _, hM => False.elim hM
 
 /-- A fault-backed refutation is genuine undefined behavior (`FailureKind.ub`),
 not a semantic gap (`FailureKind.unsupported`: unmodeled construct;
 `FailureKind.outOfFuel`: bounded sub-evaluation budget). Non-fault refutations
-are trivially genuine. -/
+(including concrete lasso divergence) are trivially genuine. -/
 def ConcreteRefuteWitness.GenuineFault
     {bodyMut : CapturedMir} {callees : List CapturedMir}
     {pre : List Value → Memory → Prop}
@@ -2168,6 +3197,7 @@ def ConcreteRefuteWitness.GenuineFault
   | .execFault _ _ _ fk _ _ _ _ _ _ _ _ => fk = .ub
   | .execPanic _ _ _ _ _ _ _ _ _ _ _ => True
   | .execAbort _ _ _ _ _ _ _ _ _ _ _ => True
+  | .execDiverge _ => True
   | .ambientFrame _ => True
 
 /-- A post-discriminating refutation at an admitted input `(args, mem₀)`
@@ -2193,6 +3223,7 @@ theorem ConcreteRefuteWitness.postconditionDichotomy_of_postDiscriminatingAt
   | .execFault _ _ _ _ _ _ _ _ _ _ _ _, hAt => False.elim hAt
   | .execPanic _ _ _ _ _ _ _ _ _ _ _, hAt => False.elim hAt
   | .execAbort _ _ _ _ _ _ _ _ _ _ _, hAt => False.elim hAt
+  | .execDiverge _, hAt => False.elim hAt
   | .ambientFrame w, _ =>
     ⟨(w.args, w.mem₀), w.h_pre, ⟨(w.retVal, w.mem₁), w.h_ok⟩,
       ⟨(w.retVal, w.mem₁'), w.h_bad⟩⟩
@@ -2287,6 +3318,7 @@ theorem DualPolarWitness.bodies_ne_and_wf_of_stronglyPostAdequate
   | execFault _ _ _ _ _ _ _ _ _ _ _ _ => rw [hRef] at hPostAd; exact False.elim hPostAd
   | execPanic _ _ _ _ _ _ _ _ _ _ _ => rw [hRef] at hPostAd; exact False.elim hPostAd
   | execAbort _ _ _ _ _ _ _ _ _ _ _ => rw [hRef] at hPostAd; exact False.elim hPostAd
+  | execDiverge _ => rw [hRef] at hPostAd; exact False.elim hPostAd
   | ambientFrame _ => rw [hRef] at hBacked; exact False.elim hBacked
 
 /-- A post-adequate `DualPolarWitness` constructively proves
@@ -2450,6 +3482,27 @@ theorem refute_modularClaim_of_silentExecReturn {c : ModularClaim} {fuel : Nat}
     interp_reachesRet_of_tauStar_ret (handleMirExternalCalls h) hTau hObs
   exact hBad (hSub ([], .normal (retVal, mem')) hRetClosed hPre retVal mem' rfl)
 
+/-- Partial-correctness vacuity bridge (`mirTreeQuotAllowed`): ANY diverging
+body (`ConcreteDivergeWitness`) VACUOUSLY satisfies `StatefulClaim.holds` for
+ANY postcondition (even `post := fun _ _ _ _ => False`!) on inputs pinned to
+`(w.args, w.mem₀)`, because a diverging lasso is `TreeSafe` and never reaches
+`.ret` (`¬ ReachesRet`). -/
+theorem statefulClaim_holds_vacuously_of_diverges
+    {body : CapturedMir} {callees : List CapturedMir}
+    {pre : List Value → Memory → Prop}
+    {post : List Value → Memory → Value → Memory → Prop}
+    (w : ConcreteDivergeWitness body callees pre)
+    (hPin : ∀ args mem, pre args mem → args = w.args ∧ mem = w.mem₀) :
+    ({ body := body, pre := pre, post := post, callees := callees } :
+      StatefulClaim).holds := by
+  intro args mem hPre
+  rcases hPin args mem hPre with ⟨hA, hM⟩
+  subst hA
+  subst hM
+  refine ⟨execMirConcrete_treeSafe_of_all_outOfFuel w.outOfFuel, ?_⟩
+  intro ⟨tr, out⟩ hRet
+  exact False.elim (execMirConcrete_not_reachesRet_of_all_outOfFuel w.outOfFuel tr out hRet)
+
 /-! ### 4b. `TotalClaim` Refuters (`totalClaimClassicalAllowed`) -/
 
 /-- Refute `c : TotalClaim` when concrete execution returns a violating
@@ -2512,6 +3565,17 @@ theorem refute_totalClaim_of_execAbort {c : TotalClaim} {fuel : Nat}
     execMirConcrete_reachesAbort hExec
   rcases (hHolds args mem₀ hPre).2.2.2 tr .abort hAbort with ⟨_, _, hEq, _⟩
   cases hEq
+
+/-- Refute `c : TotalClaim` when a concrete SILENT (`.tau`-only) lasso
+diverges on an input satisfying `c.pre`. Proved constructively via
+`¬ Productive` (zero `Classical.choice` in the proof; `Classical.choice` is
+inherited strictly from `TotalClaim.holds`'s statement type). -/
+theorem refute_totalClaim_of_silentDiverges {c : TotalClaim}
+    (w : ConcreteSilentDivergeWitness c.body c.callees c.pre) :
+    ¬ c.holds := by
+  intro hHolds
+  exact execMirConcrete_not_productive_of_tauCycle w.h_stem w.h_cycle
+    (hHolds w.args w.mem₀ w.h_pre).2.1
 
 /-- Refute `TotalVerificationResult c` from `¬ c.holds`. -/
 theorem refute_totalVerificationResult_of_not_holds {c : TotalClaim}
@@ -2594,13 +3658,14 @@ def uniqueBodyPaths (bs : List CapturedMir) : Bool :=
       (ok, b.defPath :: st.2))
     (true, [])).1
 
-/-- Disclosed gap required whenever a body is CLASSIFIED `unsafe`.
-`CapturedMir` records no `unsafe fn` qualifier, so `isUnsafe` is an unverified,
-specification-supplied assumption. Without disclosure, a SAFE function with
-undefined behavior could be laundered through the envelope by declaring it
-`unsafe` and choosing a `safetyPre` that excludes exactly its UB inputs. -/
-def unsafeFnClassificationGap : DisclosedGap :=
-  .unverifiedDownstream "unsafe_fn_classification"
+/-- Per-item disclosed gap required whenever body `defPath` is CLASSIFIED
+`unsafe`. `CapturedMir` records no `unsafe fn` qualifier, so `isUnsafe` is an
+unverified, specification-supplied assumption. Scoping the gap to `defPath`
+prevents cross-body laundering: disclosing one legitimate `unsafe fn` in a
+crate NEVER authorizes classifying any other safe function in the same crate
+as `unsafe` to hide its UB behind a `safetyPre`. -/
+def unsafeFnClassificationGapFor (defPath : DefPath) : DisclosedGap :=
+  .unverifiedDownstream ("unsafe_fn_classification:" ++ defPath)
 
 /-- Parameterized honest, unbridged `Anneal.Hybrid.ExecutionModel` backed
 directly by `execMirConcreteWithCallees` (`Trusted.Rustc.V2026_06_01.MirSemantics.stepMirState`),
@@ -2613,7 +3678,13 @@ reporting caller misuse as UB or rejecting sound `unsafe fn` contracts.
 
 Fail-closed modeling choices (each closes a vacuous-certification hole):
 
-- **Program admission checks BOTH `prog.bodies` AND `prog.callees`.**
+- **Program admission checks BOTH `prog.bodies` AND `prog.callees`, AND
+  requires `uniqueBodyPaths (prog.bodies ++ prog.callees)`** (forbidding
+  duplicate/empty `defPath`s in `prog.callees` and split-brain callee spoofing
+  where `prog.callees` shadows a `defPath` in `prog.bodies` with a different
+  implementation).
+- **Per-item `unsafe fn` classification disclosure** (`unsafeFnClassificationGapFor
+  body.defPath`) prevents one `unsafe fn` gap from laundering other safe items.
 - **Entry domain enforces `RootEntryMemoryFor body q.2`** (blocking cleared
   `rootUnwindCeiling`, smuggled `callees`/`traitImpls`/`fnPtrs`, colliding
   borrow/global IDs, and root-local borrow overlap).
@@ -2631,11 +3702,14 @@ def v2026ConcreteExecModelWithUnsafe (isUnsafe : CapturedMir → Bool) :
   programAdmitted prog :=
     match prog.bodies with
     | [] => false
-    | _ :: _ => allBodiesWellFormed prog.bodies && allBodiesWellFormed prog.callees
+    | _ :: _ =>
+      allBodiesWellFormed prog.bodies &&
+      allBodiesWellFormed prog.callees &&
+      uniqueBodyPaths (prog.bodies ++ prog.callees)
   bodyAdmitted _ body := body.wellFormed
   isPartialScope prog := prog.isPartial
   bodyAt prog idx := Trusted.Sequence.get? prog.bodies idx
-  uniqueIdentities prog := uniqueBodyPaths prog.bodies
+  uniqueIdentities prog := uniqueBodyPaths (prog.bodies ++ prog.callees)
   bodyIdentity body := body.defPath
   bodyIsUnsafe := isUnsafe
   bodyIsExternal _ := false
@@ -2643,7 +3717,7 @@ def v2026ConcreteExecModelWithUnsafe (isUnsafe : CapturedMir → Bool) :
   modelGaps := [.unbridgedSemantics "v2026_06_01_concrete_mir"]
   requiredGaps body :=
     match isUnsafe body with
-    | true => [unsafeFnClassificationGap]
+    | true => [unsafeFnClassificationGapFor body.defPath]
     | false => []
   claimShapeGaps _ := []
   entryDom body q :=
@@ -2712,7 +3786,7 @@ theorem bodyRefutesUB_of_execFault_withUnsafe
     (hArity : Trusted.Sequence.length args = body.argCount)
     (hArgsTy : argsMatchCalleeParamTys body args)
     (hRoot : RootEntryMemoryFor body mem₀)
-    (hDisclosed : isUnsafe body = true → unsafeFnClassificationGap ∈ gaps)
+    (hDisclosed : isUnsafe body = true → unsafeFnClassificationGapFor body.defPath ∈ gaps)
     (hSafetyPre : isUnsafe body = true → r.safetyPre (args, mem₀))
     (hWitnessPre : r.witnessPre (args, mem₀))
     (hExec : execMirConcreteWithCallees fuel body prog.callees args mem₀ =
@@ -2729,7 +3803,7 @@ theorem bodyRefutesUB_of_execFault_withUnsafe
       cases hg'
     | true =>
       rw [hU] at hg
-      have hg' : g ∈ [unsafeFnClassificationGap] := hg
+      have hg' : g ∈ [unsafeFnClassificationGapFor body.defPath] := hg
       cases hg' with
       | head _ => exact hDisclosed hU
       | tail _ hTl => cases hTl
@@ -2762,37 +3836,39 @@ theorem bodyRefutesUB_of_execFault
     (fun hU => Bool.noConfusion hU)
     (fun hU => Bool.noConfusion hU) hWitnessPre hExec
 
-/-- An `unsafe` classification that is NOT disclosed in `gaps` certifies nothing:
-no `VerifiedEntry` can be satisfied for a body classified `unsafe`. -/
+/-- An `unsafe` classification for `body.defPath` that is NOT disclosed in
+`gaps` certifies nothing: no `VerifiedEntry` can be satisfied for `body`, even
+if some OTHER item's `unsafe` gap is present in `gaps`. -/
 theorem not_bodySatisfiesEntry_of_undisclosed_unsafe
     {isUnsafe : CapturedMir → Bool}
     {prog : ConcreteMirProgram} {defId : Nat} {gaps : List DisclosedGap}
     {body : CapturedMir}
     {e : VerifiedEntry Nat (List Value × Memory) Value Memory}
     (hUnsafe : isUnsafe body = true)
-    (hUndisclosed : ¬ unsafeFnClassificationGap ∈ gaps) :
+    (hUndisclosed : ¬ unsafeFnClassificationGapFor body.defPath ∈ gaps) :
     ¬ BodySatisfiesEntry (v2026ConcreteExecModelWithUnsafe isUnsafe)
         prog defId gaps body e := by
   intro hSat
   have hReq := hSat.2.2.2.1
   dsimp only [v2026ConcreteExecModelWithUnsafe] at hReq
   rw [hUnsafe] at hReq
-  exact hUndisclosed (hReq unsafeFnClassificationGap (List.Mem.head _))
+  exact hUndisclosed (hReq (unsafeFnClassificationGapFor body.defPath) (List.Mem.head _))
 
-/-- An undisclosed `unsafe` classification cannot back `BodyRefutesUB` either. -/
+/-- An undisclosed per-item `unsafe` classification cannot back `BodyRefutesUB`
+either. -/
 theorem not_bodyRefutesUB_of_undisclosed_unsafe
     {isUnsafe : CapturedMir → Bool}
     {prog : ConcreteMirProgram} {defId : Nat} {gaps : List DisclosedGap}
     {body : CapturedMir} {r : RefutationEntry Nat (List Value × Memory)}
     (hUnsafe : isUnsafe body = true)
-    (hUndisclosed : ¬ unsafeFnClassificationGap ∈ gaps) :
+    (hUndisclosed : ¬ unsafeFnClassificationGapFor body.defPath ∈ gaps) :
     ¬ BodyRefutesUB (v2026ConcreteExecModelWithUnsafe isUnsafe)
         prog defId gaps body r := by
   intro hRef
   have hReq := hRef.2.2.2.1
   dsimp only [v2026ConcreteExecModelWithUnsafe] at hReq
   rw [hUnsafe] at hReq
-  exact hUndisclosed (hReq unsafeFnClassificationGap (List.Mem.head _))
+  exact hUndisclosed (hReq (unsafeFnClassificationGapFor body.defPath) (List.Mem.head _))
 
 /-- When `isUnsafe body = true`, caller misuse violating `r.safetyPre` can
 NEVER establish `BodyRefutesUB`: if every `entryDom` input satisfying
@@ -2859,6 +3935,40 @@ theorem not_faultsUB_of_missing_body
   exact hUb
 
 /-- Concrete violating return refutes `BodySatisfiesEntry` on
+`v2026ConcreteExecModelWithUnsafe isUnsafe`. -/
+theorem refute_bodySatisfiesEntry_of_execReturn_withUnsafe
+    {isUnsafe : CapturedMir → Bool}
+    {prog : ConcreteMirProgram} {defId : Nat} {gaps : List DisclosedGap}
+    {body : CapturedMir}
+    {e : VerifiedEntry Nat (List Value × Memory) Value Memory}
+    {fuel : Nat} {args : List Value} {mem₀ : Memory}
+    {retVal' : Value} {mem₁' : Memory} {tr : List (Event MirEffect)}
+    (hGet : Trusted.Sequence.get? prog.bodies defId = some body)
+    (hWf : body.wellFormed = true)
+    (hArity : Trusted.Sequence.length args = body.argCount)
+    (hArgsTy : argsMatchCalleeParamTys body args)
+    (hRoot : RootEntryMemoryFor body mem₀)
+    (hSafePre : isUnsafe body = true → e.contract.safetyPre (args, mem₀))
+    (hBehPre : e.contract.behaviorPre (args, mem₀))
+    (hExec : execMirConcreteWithCallees fuel body prog.callees args mem₀ =
+      .returned retVal' mem₁' tr)
+    (hBad : ¬ e.contract.postReturn (args, mem₀) retVal' mem₁') :
+    ¬ BodySatisfiesEntry (v2026ConcreteExecModelWithUnsafe isUnsafe)
+        prog defId gaps body e := by
+  intro hSat
+  have hEffPre : e.contract.effectiveBehaviorPre (isUnsafe body) (args, mem₀) :=
+    ⟨hSafePre, hBehPre⟩
+  have hProd :
+      (v2026ConcreteExecModelWithUnsafe isUnsafe).produces
+        ((v2026ConcreteExecModelWithUnsafe isUnsafe).execForBody prog defId)
+        (args, mem₀) (.returned retVal' mem₁') := by
+    dsimp only [v2026ConcreteExecModelWithUnsafe]
+    rw [hGet]
+    exact ⟨fuel, tr, hExec⟩
+  exact hBad ((hSat.2.2.2.2.2.1 (args, mem₀) ⟨hWf, hArity, hArgsTy, hRoot⟩ hEffPre).2.1
+    retVal' mem₁' hProd).2
+
+/-- Concrete violating return refutes `BodySatisfiesEntry` on
 `v2026ConcreteExecModel`. -/
 theorem refute_bodySatisfiesEntry_of_execReturn
     {prog : ConcreteMirProgram} {defId : Nat} {gaps : List DisclosedGap}
@@ -2875,19 +3985,38 @@ theorem refute_bodySatisfiesEntry_of_execReturn
     (hExec : execMirConcreteWithCallees fuel body prog.callees args mem₀ =
       .returned retVal' mem₁' tr)
     (hBad : ¬ e.contract.postReturn (args, mem₀) retVal' mem₁') :
-    ¬ BodySatisfiesEntry v2026ConcreteExecModel prog defId gaps body e := by
+    ¬ BodySatisfiesEntry v2026ConcreteExecModel prog defId gaps body e :=
+  refute_bodySatisfiesEntry_of_execReturn_withUnsafe (isUnsafe := fun _ => false)
+    hGet hWf hArity hArgsTy hRoot (fun h => Bool.noConfusion h) hBehPre hExec hBad
+
+/-- Concrete `.faulted` execution inside `safetyPre` refutes
+`BodySatisfiesEntry` on `v2026ConcreteExecModelWithUnsafe isUnsafe`. -/
+theorem refute_bodySatisfiesEntry_of_execFault_withUnsafe
+    {isUnsafe : CapturedMir → Bool}
+    {prog : ConcreteMirProgram} {defId : Nat} {gaps : List DisclosedGap}
+    {body : CapturedMir}
+    {e : VerifiedEntry Nat (List Value × Memory) Value Memory}
+    {fuel : Nat} {args : List Value} {mem₀ : Memory}
+    {fk : FailureKind} {tr : List (Event MirEffect)}
+    (hGet : Trusted.Sequence.get? prog.bodies defId = some body)
+    (hWf : body.wellFormed = true)
+    (hArity : Trusted.Sequence.length args = body.argCount)
+    (hArgsTy : argsMatchCalleeParamTys body args)
+    (hRoot : RootEntryMemoryFor body mem₀)
+    (hSafePre : isUnsafe body = true → e.contract.safetyPre (args, mem₀))
+    (hExec : execMirConcreteWithCallees fuel body prog.callees args mem₀ =
+      .faulted fk tr) :
+    ¬ BodySatisfiesEntry (v2026ConcreteExecModelWithUnsafe isUnsafe)
+        prog defId gaps body e := by
   intro hSat
-  have hEffPre : e.contract.effectiveBehaviorPre false (args, mem₀) :=
-    ⟨fun h => Bool.noConfusion h, hBehPre⟩
-  have hProd :
-      v2026ConcreteExecModel.produces
-        (v2026ConcreteExecModel.execForBody prog defId)
-        (args, mem₀) (.returned retVal' mem₁') := by
-    dsimp only [v2026ConcreteExecModel, v2026ConcreteExecModelWithUnsafe]
-    rw [hGet]
-    exact ⟨fuel, tr, hExec⟩
-  exact hBad ((hSat.2.2.2.2.2.1 (args, mem₀) ⟨hWf, hArity, hArgsTy, hRoot⟩ hEffPre).2.1
-    retVal' mem₁' hProd).2
+  have hSafe :
+      (v2026ConcreteExecModelWithUnsafe isUnsafe).wellFormed
+        ((v2026ConcreteExecModelWithUnsafe isUnsafe).execForBody prog defId)
+        (args, mem₀) :=
+    hSat.2.2.2.2.1 (args, mem₀) ⟨hWf, hArity, hArgsTy, hRoot⟩ hSafePre
+  dsimp only [v2026ConcreteExecModelWithUnsafe] at hSafe
+  rw [hGet] at hSafe
+  exact hSafe.1 ⟨fuel, fk, tr, hExec⟩
 
 /-- Concrete `.faulted` execution refutes `BodySatisfiesEntry` on
 `v2026ConcreteExecModel`. -/
@@ -2904,15 +4033,38 @@ theorem refute_bodySatisfiesEntry_of_execFault
     (hRoot : RootEntryMemoryFor body mem₀)
     (hExec : execMirConcreteWithCallees fuel body prog.callees args mem₀ =
       .faulted fk tr) :
-    ¬ BodySatisfiesEntry v2026ConcreteExecModel prog defId gaps body e := by
+    ¬ BodySatisfiesEntry v2026ConcreteExecModel prog defId gaps body e :=
+  refute_bodySatisfiesEntry_of_execFault_withUnsafe (isUnsafe := fun _ => false)
+    hGet hWf hArity hArgsTy hRoot (fun h => Bool.noConfusion h) hExec
+
+/-- A concrete run stopping at an unresolved external call inside `safetyPre`
+refutes `BodySatisfiesEntry` on `v2026ConcreteExecModelWithUnsafe isUnsafe`. -/
+theorem refute_bodySatisfiesEntry_of_execExternalCall_withUnsafe
+    {isUnsafe : CapturedMir → Bool}
+    {prog : ConcreteMirProgram} {defId : Nat} {gaps : List DisclosedGap}
+    {body : CapturedMir}
+    {e : VerifiedEntry Nat (List Value × Memory) Value Memory}
+    {fuel : Nat} {args : List Value} {mem₀ : Memory}
+    {req : MirCallReq} {tr : List (Event MirEffect)}
+    (hGet : Trusted.Sequence.get? prog.bodies defId = some body)
+    (hWf : body.wellFormed = true)
+    (hArity : Trusted.Sequence.length args = body.argCount)
+    (hArgsTy : argsMatchCalleeParamTys body args)
+    (hRoot : RootEntryMemoryFor body mem₀)
+    (hSafePre : isUnsafe body = true → e.contract.safetyPre (args, mem₀))
+    (hExec : execMirConcreteWithCallees fuel body prog.callees args mem₀ =
+      .externalCall req tr) :
+    ¬ BodySatisfiesEntry (v2026ConcreteExecModelWithUnsafe isUnsafe)
+        prog defId gaps body e := by
   intro hSat
   have hSafe :
-      v2026ConcreteExecModel.wellFormed
-        (v2026ConcreteExecModel.execForBody prog defId) (args, mem₀) :=
-    hSat.2.2.2.2.1 (args, mem₀) ⟨hWf, hArity, hArgsTy, hRoot⟩ (fun h => Bool.noConfusion h)
-  dsimp only [v2026ConcreteExecModel, v2026ConcreteExecModelWithUnsafe] at hSafe
+      (v2026ConcreteExecModelWithUnsafe isUnsafe).wellFormed
+        ((v2026ConcreteExecModelWithUnsafe isUnsafe).execForBody prog defId)
+        (args, mem₀) :=
+    hSat.2.2.2.2.1 (args, mem₀) ⟨hWf, hArity, hArgsTy, hRoot⟩ hSafePre
+  dsimp only [v2026ConcreteExecModelWithUnsafe] at hSafe
   rw [hGet] at hSafe
-  exact hSafe.1 ⟨fuel, fk, tr, hExec⟩
+  exact hSafe.2 ⟨fuel, req, tr, hExec⟩
 
 /-- A concrete run stopping at an unresolved external call refutes
 `BodySatisfiesEntry` on `v2026ConcreteExecModel` (fail-closed: an unlinked
@@ -2930,15 +4082,45 @@ theorem refute_bodySatisfiesEntry_of_execExternalCall
     (hRoot : RootEntryMemoryFor body mem₀)
     (hExec : execMirConcreteWithCallees fuel body prog.callees args mem₀ =
       .externalCall req tr) :
-    ¬ BodySatisfiesEntry v2026ConcreteExecModel prog defId gaps body e := by
+    ¬ BodySatisfiesEntry v2026ConcreteExecModel prog defId gaps body e :=
+  refute_bodySatisfiesEntry_of_execExternalCall_withUnsafe (isUnsafe := fun _ => false)
+    hGet hWf hArity hArgsTy hRoot (fun h => Bool.noConfusion h) hExec
+
+/-- Concrete `.panicked` execution refutes `BodySatisfiesEntry` on
+`v2026ConcreteExecModelWithUnsafe isUnsafe` when `noUnwind = true`. -/
+theorem refute_bodySatisfiesEntry_of_execPanic_withUnsafe
+    {isUnsafe : CapturedMir → Bool}
+    {prog : ConcreteMirProgram} {defId : Nat} {gaps : List DisclosedGap}
+    {body : CapturedMir}
+    {e : VerifiedEntry Nat (List Value × Memory) Value Memory}
+    {fuel : Nat} {args : List Value} {mem₀ : Memory}
+    {tr : List (Event MirEffect)}
+    (hGet : Trusted.Sequence.get? prog.bodies defId = some body)
+    (hWf : body.wellFormed = true)
+    (hArity : Trusted.Sequence.length args = body.argCount)
+    (hArgsTy : argsMatchCalleeParamTys body args)
+    (hRoot : RootEntryMemoryFor body mem₀)
+    (hSafePre : isUnsafe body = true → e.contract.safetyPre (args, mem₀))
+    (hBehPre : e.contract.behaviorPre (args, mem₀))
+    (hNoUnwind : e.contract.effects.noUnwind = true)
+    (hExec : execMirConcreteWithCallees fuel body prog.callees args mem₀ =
+      .panicked tr) :
+    ¬ BodySatisfiesEntry (v2026ConcreteExecModelWithUnsafe isUnsafe)
+        prog defId gaps body e := by
   intro hSat
-  have hSafe :
-      v2026ConcreteExecModel.wellFormed
-        (v2026ConcreteExecModel.execForBody prog defId) (args, mem₀) :=
-    hSat.2.2.2.2.1 (args, mem₀) ⟨hWf, hArity, hArgsTy, hRoot⟩ (fun h => Bool.noConfusion h)
-  dsimp only [v2026ConcreteExecModel, v2026ConcreteExecModelWithUnsafe] at hSafe
-  rw [hGet] at hSafe
-  exact hSafe.2 ⟨fuel, req, tr, hExec⟩
+  have hEffPre : e.contract.effectiveBehaviorPre (isUnsafe body) (args, mem₀) :=
+    ⟨hSafePre, hBehPre⟩
+  have hProd :
+      (v2026ConcreteExecModelWithUnsafe isUnsafe).produces
+        ((v2026ConcreteExecModelWithUnsafe isUnsafe).execForBody prog defId)
+        (args, mem₀) (.unwound mem₀) := by
+    dsimp only [v2026ConcreteExecModelWithUnsafe]
+    rw [hGet]
+    exact ⟨fuel, tr, hExec⟩
+  have hUnw := (hSat.2.2.2.2.2.1 (args, mem₀) ⟨hWf, hArity, hArgsTy, hRoot⟩ hEffPre).2.2.1
+    mem₀ hProd
+  rw [hNoUnwind] at hUnw
+  cases hUnw.2.1
 
 /-- Concrete `.panicked` execution refutes `BodySatisfiesEntry` when
 `e.contract.effects.noUnwind = true`. -/
@@ -2957,21 +4139,44 @@ theorem refute_bodySatisfiesEntry_of_execPanic
     (hNoUnwind : e.contract.effects.noUnwind = true)
     (hExec : execMirConcreteWithCallees fuel body prog.callees args mem₀ =
       .panicked tr) :
-    ¬ BodySatisfiesEntry v2026ConcreteExecModel prog defId gaps body e := by
+    ¬ BodySatisfiesEntry v2026ConcreteExecModel prog defId gaps body e :=
+  refute_bodySatisfiesEntry_of_execPanic_withUnsafe (isUnsafe := fun _ => false)
+    hGet hWf hArity hArgsTy hRoot (fun h => Bool.noConfusion h) hBehPre hNoUnwind hExec
+
+/-- Concrete `.panicked` execution refutes `BodySatisfiesEntry` on
+`v2026ConcreteExecModelWithUnsafe isUnsafe` whenever `postUnwind` rejects SOME
+memory `mBad`, even with `noUnwind = false`. -/
+theorem refute_bodySatisfiesEntry_of_execPanic_postUnwind_withUnsafe
+    {isUnsafe : CapturedMir → Bool}
+    {prog : ConcreteMirProgram} {defId : Nat} {gaps : List DisclosedGap}
+    {body : CapturedMir}
+    {e : VerifiedEntry Nat (List Value × Memory) Value Memory}
+    {fuel : Nat} {args : List Value} {mem₀ mBad : Memory}
+    {tr : List (Event MirEffect)}
+    (hGet : Trusted.Sequence.get? prog.bodies defId = some body)
+    (hWf : body.wellFormed = true)
+    (hArity : Trusted.Sequence.length args = body.argCount)
+    (hArgsTy : argsMatchCalleeParamTys body args)
+    (hRoot : RootEntryMemoryFor body mem₀)
+    (hSafePre : isUnsafe body = true → e.contract.safetyPre (args, mem₀))
+    (hBehPre : e.contract.behaviorPre (args, mem₀))
+    (hExec : execMirConcreteWithCallees fuel body prog.callees args mem₀ =
+      .panicked tr)
+    (hBad : ¬ e.contract.postUnwind (args, mem₀) mBad) :
+    ¬ BodySatisfiesEntry (v2026ConcreteExecModelWithUnsafe isUnsafe)
+        prog defId gaps body e := by
   intro hSat
-  have hEffPre : e.contract.effectiveBehaviorPre false (args, mem₀) :=
-    ⟨fun h => Bool.noConfusion h, hBehPre⟩
+  have hEffPre : e.contract.effectiveBehaviorPre (isUnsafe body) (args, mem₀) :=
+    ⟨hSafePre, hBehPre⟩
   have hProd :
-      v2026ConcreteExecModel.produces
-        (v2026ConcreteExecModel.execForBody prog defId)
-        (args, mem₀) (.unwound mem₀) := by
-    dsimp only [v2026ConcreteExecModel, v2026ConcreteExecModelWithUnsafe]
+      (v2026ConcreteExecModelWithUnsafe isUnsafe).produces
+        ((v2026ConcreteExecModelWithUnsafe isUnsafe).execForBody prog defId)
+        (args, mem₀) (.unwound mBad) := by
+    dsimp only [v2026ConcreteExecModelWithUnsafe]
     rw [hGet]
     exact ⟨fuel, tr, hExec⟩
-  have hUnw := (hSat.2.2.2.2.2.1 (args, mem₀) ⟨hWf, hArity, hArgsTy, hRoot⟩ hEffPre).2.2.1
-    mem₀ hProd
-  rw [hNoUnwind] at hUnw
-  cases hUnw.2.1
+  exact hBad ((hSat.2.2.2.2.2.1 (args, mem₀) ⟨hWf, hArity, hArgsTy, hRoot⟩ hEffPre).2.2.1
+    mBad hProd).2.2
 
 /-- Concrete `.panicked` execution refutes `BodySatisfiesEntry` whenever the
 entry's `postUnwind` rejects SOME memory `mBad`, even with `noUnwind = false`. -/
@@ -2990,19 +4195,45 @@ theorem refute_bodySatisfiesEntry_of_execPanic_postUnwind
     (hExec : execMirConcreteWithCallees fuel body prog.callees args mem₀ =
       .panicked tr)
     (hBad : ¬ e.contract.postUnwind (args, mem₀) mBad) :
-    ¬ BodySatisfiesEntry v2026ConcreteExecModel prog defId gaps body e := by
+    ¬ BodySatisfiesEntry v2026ConcreteExecModel prog defId gaps body e :=
+  refute_bodySatisfiesEntry_of_execPanic_postUnwind_withUnsafe (isUnsafe := fun _ => false)
+    hGet hWf hArity hArgsTy hRoot (fun h => Bool.noConfusion h) hBehPre hExec hBad
+
+/-- Concrete `.aborted` execution refutes `BodySatisfiesEntry` on
+`v2026ConcreteExecModelWithUnsafe isUnsafe` when `noAbort = true`. -/
+theorem refute_bodySatisfiesEntry_of_execAbort_withUnsafe
+    {isUnsafe : CapturedMir → Bool}
+    {prog : ConcreteMirProgram} {defId : Nat} {gaps : List DisclosedGap}
+    {body : CapturedMir}
+    {e : VerifiedEntry Nat (List Value × Memory) Value Memory}
+    {fuel : Nat} {args : List Value} {mem₀ : Memory}
+    {tr : List (Event MirEffect)}
+    (hGet : Trusted.Sequence.get? prog.bodies defId = some body)
+    (hWf : body.wellFormed = true)
+    (hArity : Trusted.Sequence.length args = body.argCount)
+    (hArgsTy : argsMatchCalleeParamTys body args)
+    (hRoot : RootEntryMemoryFor body mem₀)
+    (hSafePre : isUnsafe body = true → e.contract.safetyPre (args, mem₀))
+    (hBehPre : e.contract.behaviorPre (args, mem₀))
+    (hNoAbort : e.contract.effects.noAbort = true)
+    (hExec : execMirConcreteWithCallees fuel body prog.callees args mem₀ =
+      .aborted tr) :
+    ¬ BodySatisfiesEntry (v2026ConcreteExecModelWithUnsafe isUnsafe)
+        prog defId gaps body e := by
   intro hSat
-  have hEffPre : e.contract.effectiveBehaviorPre false (args, mem₀) :=
-    ⟨fun h => Bool.noConfusion h, hBehPre⟩
+  have hEffPre : e.contract.effectiveBehaviorPre (isUnsafe body) (args, mem₀) :=
+    ⟨hSafePre, hBehPre⟩
   have hProd :
-      v2026ConcreteExecModel.produces
-        (v2026ConcreteExecModel.execForBody prog defId)
-        (args, mem₀) (.unwound mBad) := by
-    dsimp only [v2026ConcreteExecModel, v2026ConcreteExecModelWithUnsafe]
+      (v2026ConcreteExecModelWithUnsafe isUnsafe).produces
+        ((v2026ConcreteExecModelWithUnsafe isUnsafe).execForBody prog defId)
+        (args, mem₀) (.aborted mem₀) := by
+    dsimp only [v2026ConcreteExecModelWithUnsafe]
     rw [hGet]
     exact ⟨fuel, tr, hExec⟩
-  exact hBad ((hSat.2.2.2.2.2.1 (args, mem₀) ⟨hWf, hArity, hArgsTy, hRoot⟩ hEffPre).2.2.1
-    mBad hProd).2.2
+  have hAb := (hSat.2.2.2.2.2.1 (args, mem₀) ⟨hWf, hArity, hArgsTy, hRoot⟩ hEffPre).2.2.2
+    mem₀ hProd
+  rw [hNoAbort] at hAb
+  cases hAb.2.1
 
 /-- Concrete `.aborted` execution refutes `BodySatisfiesEntry` when
 `e.contract.effects.noAbort = true`. -/
@@ -3021,21 +4252,44 @@ theorem refute_bodySatisfiesEntry_of_execAbort
     (hNoAbort : e.contract.effects.noAbort = true)
     (hExec : execMirConcreteWithCallees fuel body prog.callees args mem₀ =
       .aborted tr) :
-    ¬ BodySatisfiesEntry v2026ConcreteExecModel prog defId gaps body e := by
+    ¬ BodySatisfiesEntry v2026ConcreteExecModel prog defId gaps body e :=
+  refute_bodySatisfiesEntry_of_execAbort_withUnsafe (isUnsafe := fun _ => false)
+    hGet hWf hArity hArgsTy hRoot (fun h => Bool.noConfusion h) hBehPre hNoAbort hExec
+
+/-- Concrete `.aborted` execution refutes `BodySatisfiesEntry` on
+`v2026ConcreteExecModelWithUnsafe isUnsafe` whenever `postAbort` rejects SOME
+memory `mBad`, even with `noAbort = false`. -/
+theorem refute_bodySatisfiesEntry_of_execAbort_postAbort_withUnsafe
+    {isUnsafe : CapturedMir → Bool}
+    {prog : ConcreteMirProgram} {defId : Nat} {gaps : List DisclosedGap}
+    {body : CapturedMir}
+    {e : VerifiedEntry Nat (List Value × Memory) Value Memory}
+    {fuel : Nat} {args : List Value} {mem₀ mBad : Memory}
+    {tr : List (Event MirEffect)}
+    (hGet : Trusted.Sequence.get? prog.bodies defId = some body)
+    (hWf : body.wellFormed = true)
+    (hArity : Trusted.Sequence.length args = body.argCount)
+    (hArgsTy : argsMatchCalleeParamTys body args)
+    (hRoot : RootEntryMemoryFor body mem₀)
+    (hSafePre : isUnsafe body = true → e.contract.safetyPre (args, mem₀))
+    (hBehPre : e.contract.behaviorPre (args, mem₀))
+    (hExec : execMirConcreteWithCallees fuel body prog.callees args mem₀ =
+      .aborted tr)
+    (hBad : ¬ e.contract.postAbort (args, mem₀) mBad) :
+    ¬ BodySatisfiesEntry (v2026ConcreteExecModelWithUnsafe isUnsafe)
+        prog defId gaps body e := by
   intro hSat
-  have hEffPre : e.contract.effectiveBehaviorPre false (args, mem₀) :=
-    ⟨fun h => Bool.noConfusion h, hBehPre⟩
+  have hEffPre : e.contract.effectiveBehaviorPre (isUnsafe body) (args, mem₀) :=
+    ⟨hSafePre, hBehPre⟩
   have hProd :
-      v2026ConcreteExecModel.produces
-        (v2026ConcreteExecModel.execForBody prog defId)
-        (args, mem₀) (.aborted mem₀) := by
-    dsimp only [v2026ConcreteExecModel, v2026ConcreteExecModelWithUnsafe]
+      (v2026ConcreteExecModelWithUnsafe isUnsafe).produces
+        ((v2026ConcreteExecModelWithUnsafe isUnsafe).execForBody prog defId)
+        (args, mem₀) (.aborted mBad) := by
+    dsimp only [v2026ConcreteExecModelWithUnsafe]
     rw [hGet]
     exact ⟨fuel, tr, hExec⟩
-  have hAb := (hSat.2.2.2.2.2.1 (args, mem₀) ⟨hWf, hArity, hArgsTy, hRoot⟩ hEffPre).2.2.2
-    mem₀ hProd
-  rw [hNoAbort] at hAb
-  cases hAb.2.1
+  exact hBad ((hSat.2.2.2.2.2.1 (args, mem₀) ⟨hWf, hArity, hArgsTy, hRoot⟩ hEffPre).2.2.2
+    mBad hProd).2.2
 
 /-- Concrete `.aborted` execution refutes `BodySatisfiesEntry` whenever the
 entry's `postAbort` rejects SOME memory `mBad`, even with `noAbort = false`. -/
@@ -3054,19 +4308,53 @@ theorem refute_bodySatisfiesEntry_of_execAbort_postAbort
     (hExec : execMirConcreteWithCallees fuel body prog.callees args mem₀ =
       .aborted tr)
     (hBad : ¬ e.contract.postAbort (args, mem₀) mBad) :
-    ¬ BodySatisfiesEntry v2026ConcreteExecModel prog defId gaps body e := by
-  intro hSat
-  have hEffPre : e.contract.effectiveBehaviorPre false (args, mem₀) :=
-    ⟨fun h => Bool.noConfusion h, hBehPre⟩
-  have hProd :
-      v2026ConcreteExecModel.produces
-        (v2026ConcreteExecModel.execForBody prog defId)
-        (args, mem₀) (.aborted mBad) := by
-    dsimp only [v2026ConcreteExecModel, v2026ConcreteExecModelWithUnsafe]
-    rw [hGet]
-    exact ⟨fuel, tr, hExec⟩
-  exact hBad ((hSat.2.2.2.2.2.1 (args, mem₀) ⟨hWf, hArity, hArgsTy, hRoot⟩ hEffPre).2.2.2
-    mBad hProd).2.2
+    ¬ BodySatisfiesEntry v2026ConcreteExecModel prog defId gaps body e :=
+  refute_bodySatisfiesEntry_of_execAbort_postAbort_withUnsafe (isUnsafe := fun _ => false)
+    hGet hWf hArity hArgsTy hRoot (fun h => Bool.noConfusion h) hBehPre hExec hBad
+
+/-- A program rejected by `programAdmitted` (e.g. malformed callees, duplicate
+callee `defPath`s, or split-brain callee spoofing where `prog.callees` shadows
+a `defPath` in `prog.bodies`) can NEVER satisfy `EnvelopeTheorem`. -/
+theorem not_envelopeTheorem_of_programAdmitted_false
+    {isUnsafe : CapturedMir → Bool}
+    {prog : ConcreteMirProgram}
+    {entries : List (VerifiedEntry Nat (List Value × Memory) Value Memory)}
+    {stubs : List (AssumedStub Nat (List Value × Memory) Value Memory)}
+    {refs : List (RefutationEntry Nat (List Value × Memory))}
+    {shapes : List ClaimShape} {gaps : List DisclosedGap}
+    (hNotAdm : (v2026ConcreteExecModelWithUnsafe isUnsafe).programAdmitted prog = false) :
+    ¬ EnvelopeTheorem
+        (mkEnvelope (v2026ConcreteExecModelWithUnsafe isUnsafe)
+          prog entries stubs refs shapes gaps) := by
+  intro hEnv
+  have hAdm : (v2026ConcreteExecModelWithUnsafe isUnsafe).programAdmitted prog = true :=
+    hEnv.1.2.1
+  rw [hNotAdm] at hAdm
+  cases hAdm
+
+/-- Refute a structured `EnvelopeTheorem` on
+`v2026ConcreteExecModelWithUnsafe isUnsafe` whenever some declared entry
+`e ∈ entries` cannot be satisfied by any body in `prog`. -/
+theorem refute_envelopeTheorem_of_no_bodySatisfiesEntry_withUnsafe
+    {isUnsafe : CapturedMir → Bool}
+    {prog : ConcreteMirProgram}
+    {entries : List (VerifiedEntry Nat (List Value × Memory) Value Memory)}
+    {stubs : List (AssumedStub Nat (List Value × Memory) Value Memory)}
+    {refs : List (RefutationEntry Nat (List Value × Memory))}
+    {shapes : List ClaimShape} {gaps : List DisclosedGap}
+    {e : VerifiedEntry Nat (List Value × Memory) Value Memory}
+    (hMem : e ∈ entries)
+    (hAllFail : AllBodiesAt
+      (fun idx body =>
+        ¬ BodySatisfiesEntry (v2026ConcreteExecModelWithUnsafe isUnsafe)
+            prog idx gaps body e)
+      prog.bodies) :
+    ¬ EnvelopeTheorem
+        (mkEnvelope (v2026ConcreteExecModelWithUnsafe isUnsafe)
+          prog entries stubs refs shapes gaps) := by
+  intro hEnv
+  rcases hEnv.2.2.2.1 e hMem with ⟨defId, body, hAt, hSat⟩
+  exact forall_get?_of_allBodiesAt prog.bodies _ defId body hAllFail hAt hSat
 
 /-- Refute a structured `EnvelopeTheorem` on `v2026ConcreteExecModel` whenever
 some declared entry `e ∈ entries` cannot be satisfied by any body in `prog`. -/
@@ -3083,10 +4371,28 @@ theorem refute_envelopeTheorem_of_no_bodySatisfiesEntry
         ¬ BodySatisfiesEntry v2026ConcreteExecModel prog idx gaps body e)
       prog.bodies) :
     ¬ EnvelopeTheorem
-        (mkEnvelope v2026ConcreteExecModel prog entries stubs refs shapes gaps) := by
-  intro hEnv
-  rcases hEnv.2.2.2.1 e hMem with ⟨defId, body, hAt, hSat⟩
-  exact forall_get?_of_allBodiesAt prog.bodies _ defId body hAllFail hAt hSat
+        (mkEnvelope v2026ConcreteExecModel prog entries stubs refs shapes gaps) :=
+  refute_envelopeTheorem_of_no_bodySatisfiesEntry_withUnsafe
+    (isUnsafe := fun _ => false) hMem hAllFail
+
+/-- Specialized single-body `EnvelopeTheorem` refutation on
+`v2026ConcreteExecModelWithUnsafe isUnsafe`. -/
+theorem refute_singleBody_envelopeTheorem_withUnsafe
+    {isUnsafe : CapturedMir → Bool}
+    {body : CapturedMir} {callees : List CapturedMir}
+    {entries : List (VerifiedEntry Nat (List Value × Memory) Value Memory)}
+    {stubs : List (AssumedStub Nat (List Value × Memory) Value Memory)}
+    {refs : List (RefutationEntry Nat (List Value × Memory))}
+    {shapes : List ClaimShape} {gaps : List DisclosedGap}
+    {e : VerifiedEntry Nat (List Value × Memory) Value Memory}
+    (hMem : e ∈ entries)
+    (hNotSat : ¬ BodySatisfiesEntry (v2026ConcreteExecModelWithUnsafe isUnsafe)
+      { bodies := [body], callees := callees } 0 gaps body e) :
+    ¬ EnvelopeTheorem
+        (mkEnvelope (v2026ConcreteExecModelWithUnsafe isUnsafe)
+          { bodies := [body], callees := callees }
+          entries stubs refs shapes gaps) :=
+  refute_envelopeTheorem_of_no_bodySatisfiesEntry_withUnsafe hMem ⟨hNotSat, True.intro⟩
 
 /-- Specialized single-body `EnvelopeTheorem` refutation on
 `v2026ConcreteExecModel`. -/
@@ -3104,7 +4410,7 @@ theorem refute_singleBody_envelopeTheorem
         (mkEnvelope v2026ConcreteExecModel
           { bodies := [body], callees := callees }
           entries stubs refs shapes gaps) :=
-  refute_envelopeTheorem_of_no_bodySatisfiesEntry hMem ⟨hNotSat, True.intro⟩
+  refute_singleBody_envelopeTheorem_withUnsafe (isUnsafe := fun _ => false) hMem hNotSat
 
 /-! ## 6. Mandatory `SpecRealizability` & `AssuranceConservation` Bridges -/
 
@@ -4616,58 +5922,26 @@ theorem kani5238_dropped_loop_invariant_list_gap
   subst hEq
   exact hNotDropped hGoodDropped
 
-/-! ### 6d-ter. Concrete Divergence (Lasso) Witnesses
+/-! ### 6d-ter. Concrete Divergence (Lasso) Bridges & Negative Controls
 
 `.outOfFuel` at one fuel value says nothing: the run may simply need more
 fuel. A non-terminating mutant, however, is admitted vacuously by every
-partial-correctness contract (even `ensures False`). A lasso (a finite stem
-followed by a state that returns to itself) is kernel-checkable evidence of
-genuine divergence. -/
+partial-correctness contract (even `ensures False`). `ConcreteDivergeWitness`
+and `ConcreteSilentDivergeWitness` (defined in Section 3) provide
+kernel-checkable lasso evidence of genuine divergence. -/
 
-/-- Concrete lasso divergence witness: from a valid `(args, mem₀)` satisfying
-`pre`, `stemSteps` non-terminal steps reach `loopState`, which returns to ITSELF
-after `cycleSteps + 1` further non-terminal steps. -/
-structure ConcreteDivergeWitness
-    (body : CapturedMir) (callees : List CapturedMir)
-    (pre : List Value → Memory → Prop) : Type where
-  args : List Value
-  mem₀ : Memory
-  stemSteps : Nat
-  cycleSteps : Nat
-  loopState : MirExecState
-  stemTrace : List (Event MirEffect)
-  cycleTrace : List (Event MirEffect)
-  h_wf : body.wellFormed = true
-  h_callees_wf : allBodiesWellFormed callees = true
-  h_arity : Trusted.Sequence.length args = body.argCount
-  h_args_ty : argsMatchCalleeParamTys body args
-  h_root : RootEntryMemoryFor body mem₀
-  h_pre : pre args mem₀
-  h_stem : execMirConcreteRunSteps stemSteps body
-    (.running (initMachineStateWithMemoryAndCallees body args mem₀ callees)) =
-      some (loopState, stemTrace)
-  h_cycle : execMirConcreteRunSteps (cycleSteps + 1) body loopState =
-    some (loopState, cycleTrace)
-
-/-- A lasso exhausts EVERY fuel: the execution genuinely diverges. -/
-theorem ConcreteDivergeWitness.outOfFuel
+/-- Negative control: a diverging body (`ConcreteDivergeWitness`) NEVER
+satisfies `LoopInvNonVacuouslyMaintained` (even for `inv := True` and even
+when `headBlock` is visited infinitely often). -/
+theorem not_loopInvNonVacuouslyMaintained_of_diverges
     {body : CapturedMir} {callees : List CapturedMir}
-    {pre : List Value → Memory → Prop}
+    {pre : List Value → Memory → Prop} {cl : LoopInvClause}
     (w : ConcreteDivergeWitness body callees pre) :
-    ∀ fuel, execMirConcreteWithCallees fuel body callees w.args w.mem₀ =
-      .outOfFuel := by
-  intro fuel
-  cases Nat.lt_or_ge fuel w.stemSteps with
-  | inl hSmall =>
-    exact execMirConcreteFromState_outOfFuel_of_runSteps w.h_stem fuel hSmall
-  | inr hBig =>
-    rcases Nat.exists_eq_add_of_le hBig with ⟨f', hEq⟩
-    subst hEq
-    change execMirConcreteFromState (w.stemSteps + f') body
-      (.running (initMachineStateWithMemoryAndCallees body w.args w.mem₀ callees)) = _
-    rw [execMirConcreteFromState_of_runSteps w.h_stem,
-      execMirConcreteFromState_outOfFuel_of_cycle w.h_cycle f']
-    exact ConcreteOutcome.prependTrace_outOfFuel _
+    ¬ LoopInvNonVacuouslyMaintained body callees cl w.args w.mem₀ := by
+  rintro ⟨_, _, _, _, _, ⟨fuelR, retVal, mem₁, trR, hRet⟩, _, _⟩
+  have hOut := w.outOfFuel fuelR
+  rw [hRet] at hOut
+  cases hOut
 
 /-- No positive `ConcreteAdmitWitness` exists on a diverging input, for ANY
 postcondition: a diverging mutant can never be passed off as "tested". -/
@@ -4683,6 +5957,32 @@ theorem not_concreteAdmitWitness_of_diverges
   cases hExec
 
 /-- A lasso refutes every termination-claiming entry on
+`v2026ConcreteExecModelWithUnsafe isUnsafe` (`effects.terminates = true`),
+whatever its postconditions say. -/
+theorem refute_bodySatisfiesEntry_of_diverges_withUnsafe
+    {isUnsafe : CapturedMir → Bool}
+    {prog : ConcreteMirProgram} {defId : Nat} {gaps : List DisclosedGap}
+    {body : CapturedMir}
+    {pre : List Value → Memory → Prop}
+    {e : VerifiedEntry Nat (List Value × Memory) Value Memory}
+    (w : ConcreteDivergeWitness body prog.callees pre)
+    (hGet : Trusted.Sequence.get? prog.bodies defId = some body)
+    (hSafePre : isUnsafe body = true → e.contract.safetyPre (w.args, w.mem₀))
+    (hBehPre : e.contract.behaviorPre (w.args, w.mem₀))
+    (hTerm : e.contract.effects.terminates = true) :
+    ¬ BodySatisfiesEntry (v2026ConcreteExecModelWithUnsafe isUnsafe)
+        prog defId gaps body e := by
+  intro hSat
+  have hEffPre : e.contract.effectiveBehaviorPre (isUnsafe body) (w.args, w.mem₀) :=
+    ⟨hSafePre, hBehPre⟩
+  have hNoDiv := (hSat.2.2.2.2.2.1 (w.args, w.mem₀)
+    ⟨w.h_wf, w.h_arity, w.h_args_ty, w.h_root⟩ hEffPre).1 hTerm
+  apply hNoDiv
+  dsimp only [v2026ConcreteExecModelWithUnsafe]
+  rw [hGet]
+  exact w.outOfFuel
+
+/-- A lasso refutes every termination-claiming entry on
 `v2026ConcreteExecModel` (`effects.terminates = true`), whatever its
 postconditions say. -/
 theorem refute_bodySatisfiesEntry_of_diverges
@@ -4694,16 +5994,55 @@ theorem refute_bodySatisfiesEntry_of_diverges
     (hGet : Trusted.Sequence.get? prog.bodies defId = some body)
     (hBehPre : e.contract.behaviorPre (w.args, w.mem₀))
     (hTerm : e.contract.effects.terminates = true) :
-    ¬ BodySatisfiesEntry v2026ConcreteExecModel prog defId gaps body e := by
-  intro hSat
-  have hEffPre : e.contract.effectiveBehaviorPre false (w.args, w.mem₀) :=
-    ⟨fun h => Bool.noConfusion h, hBehPre⟩
-  have hNoDiv := (hSat.2.2.2.2.2.1 (w.args, w.mem₀)
-    ⟨w.h_wf, w.h_arity, w.h_args_ty, w.h_root⟩ hEffPre).1 hTerm
-  apply hNoDiv
-  dsimp only [v2026ConcreteExecModel, v2026ConcreteExecModelWithUnsafe]
-  rw [hGet]
-  exact w.outOfFuel
+    ¬ BodySatisfiesEntry v2026ConcreteExecModel prog defId gaps body e :=
+  refute_bodySatisfiesEntry_of_diverges_withUnsafe (isUnsafe := fun _ => false)
+    w hGet (fun h => Bool.noConfusion h) hBehPre hTerm
+
+/-- Single-body `EnvelopeTheorem` refutation on
+`v2026ConcreteExecModelWithUnsafe isUnsafe` from a concrete lasso. -/
+theorem refute_singleBody_envelopeTheorem_of_diverges_withUnsafe
+    {isUnsafe : CapturedMir → Bool}
+    {body : CapturedMir} {callees : List CapturedMir}
+    {pre : List Value → Memory → Prop}
+    {entries : List (VerifiedEntry Nat (List Value × Memory) Value Memory)}
+    {stubs : List (AssumedStub Nat (List Value × Memory) Value Memory)}
+    {refs : List (RefutationEntry Nat (List Value × Memory))}
+    {shapes : List ClaimShape} {gaps : List DisclosedGap}
+    {e : VerifiedEntry Nat (List Value × Memory) Value Memory}
+    (w : ConcreteDivergeWitness body callees pre)
+    (hMem : e ∈ entries)
+    (hSafePre : isUnsafe body = true → e.contract.safetyPre (w.args, w.mem₀))
+    (hBehPre : e.contract.behaviorPre (w.args, w.mem₀))
+    (hTerm : e.contract.effects.terminates = true) :
+    ¬ EnvelopeTheorem
+        (mkEnvelope (v2026ConcreteExecModelWithUnsafe isUnsafe)
+          { bodies := [body], callees := callees }
+          entries stubs refs shapes gaps) :=
+  refute_singleBody_envelopeTheorem_withUnsafe hMem
+    (refute_bodySatisfiesEntry_of_diverges_withUnsafe
+      (prog := { bodies := [body], callees := callees })
+      w rfl hSafePre hBehPre hTerm)
+
+/-- Single-body `EnvelopeTheorem` refutation on `v2026ConcreteExecModel` from a
+concrete lasso. -/
+theorem refute_singleBody_envelopeTheorem_of_diverges
+    {body : CapturedMir} {callees : List CapturedMir}
+    {pre : List Value → Memory → Prop}
+    {entries : List (VerifiedEntry Nat (List Value × Memory) Value Memory)}
+    {stubs : List (AssumedStub Nat (List Value × Memory) Value Memory)}
+    {refs : List (RefutationEntry Nat (List Value × Memory))}
+    {shapes : List ClaimShape} {gaps : List DisclosedGap}
+    {e : VerifiedEntry Nat (List Value × Memory) Value Memory}
+    (w : ConcreteDivergeWitness body callees pre)
+    (hMem : e ∈ entries)
+    (hBehPre : e.contract.behaviorPre (w.args, w.mem₀))
+    (hTerm : e.contract.effects.terminates = true) :
+    ¬ EnvelopeTheorem
+        (mkEnvelope v2026ConcreteExecModel
+          { bodies := [body], callees := callees }
+          entries stubs refs shapes gaps) :=
+  refute_singleBody_envelopeTheorem_of_diverges_withUnsafe
+    (isUnsafe := fun _ => false) w hMem (fun h => Bool.noConfusion h) hBehPre hTerm
 
 /-- `.outOfFuel` at a single fuel is NOT divergence: any input with a terminal
 (non-`outOfFuel`) outcome at some fuel admits no `ConcreteDivergeWitness`. -/
