@@ -519,20 +519,136 @@ def auditNatLit? (env : Environment) (lctx : LocalContext) :
       else none
     | _ => none
 
-def auditIsTrivialInhabitedType (env : Environment) (lctx : LocalContext)
-    (ty : Expr) : Bool :=
-  let w := auditWhnf env lctx ty
-  match auditStripMData w.getAppFn with
-  | .const n _ =>
-    n == ``Unit || n == ``PUnit || n == ``Nat || n == ``Bool || n == ``Int ||
-    n == ``String || n == ``List || n == ``Option || n == ``True ||
-    n == ``Array
-  | _ => false
-
 def auditFreshFVar (lctx : LocalContext) (n : Name) (ty : Expr)
     (bi : BinderInfo) : FVarId × LocalContext :=
   let fv : FVarId := { name := .num `audit_fv lctx.size }
   (fv, lctx.mkLocalDecl fv n ty bi)
+
+def auditNatBaseOffset (env : Environment) (lctx : LocalContext) :
+    Nat → Expr → Expr × Nat
+  | 0, e => (auditWhnf env lctx e, 0)
+  | fuel + 1, e =>
+    let e0 := auditStripMData e
+    let fn0 := auditStripMData e0.getAppFn
+    let args0 := e0.getAppArgs
+    let addArgs? : Option (Expr × Expr) :=
+      match fn0 with
+      | .const n _ =>
+        if n == ``HAdd.hAdd && args0.size == 6 then
+          some (args0[4]!, args0[5]!)
+        else if n == ``Add.add && args0.size == 4 then
+          some (args0[2]!, args0[3]!)
+        else if n == ``Nat.add && args0.size == 2 then
+          some (args0[0]!, args0[1]!)
+        else none
+      | _ => none
+    match addArgs? with
+    | some (a, b) =>
+      match auditNatLit? env lctx 32 b with
+      | some k =>
+        let (base, k0) := auditNatBaseOffset env lctx fuel a
+        (base, k0 + k)
+      | none =>
+        match auditNatLit? env lctx 32 a with
+        | some k =>
+          let (base, k0) := auditNatBaseOffset env lctx fuel b
+          (base, k0 + k)
+        | none => (auditWhnf env lctx e, 0)
+    | none =>
+      let w := auditWhnf env lctx e
+      if w.isAppOfArity ``Nat.succ 1 then
+        let (b, k) := auditNatBaseOffset env lctx fuel (w.getArg! 0)
+        (b, k + 1)
+      else if w.isAppOfArity ``Nat.add 2 then
+        match auditNatLit? env lctx 32 (w.getArg! 1) with
+        | some k =>
+          let (b, k0) := auditNatBaseOffset env lctx fuel (w.getArg! 0)
+          (b, k0 + k)
+        | none =>
+          match auditNatLit? env lctx 32 (w.getArg! 0) with
+          | some k =>
+            let (b, k0) := auditNatBaseOffset env lctx fuel (w.getArg! 1)
+            (b, k0 + k)
+          | none => (w, 0)
+      else (w, 0)
+
+def auditNormalizeEqSide (env : Environment) (lctx : LocalContext) :
+    Nat → Expr → Expr
+  | 0, e => auditWhnf env lctx e
+  | fuel + 1, e =>
+    let e0 := auditStripMData e
+    let fn0 := auditStripMData e0.getAppFn
+    let args0 := e0.getAppArgs
+    -- Inspect `++` / `+` / `*` BEFORE `whnf` unfolds `List.append` into `List.rec`.
+    match fn0 with
+    | .const n _ =>
+      if (n == ``HAppend.hAppend && args0.size == 6) ||
+         (n == ``Append.append && args0.size == 4) ||
+         (n == ``List.append && args0.size == 3) then
+        let aIdx := args0.size - 2
+        let bIdx := args0.size - 1
+        let a := auditNormalizeEqSide env lctx fuel args0[aIdx]!
+        let b := auditNormalizeEqSide env lctx fuel args0[bIdx]!
+        if (auditWhnf env lctx a).isAppOfArity ``List.nil 1 then b
+        else if (auditWhnf env lctx b).isAppOfArity ``List.nil 1 then a
+        else auditWhnf env lctx e0
+      else if (n == ``HAdd.hAdd && args0.size == 6) ||
+              (n == ``Add.add && args0.size == 4) ||
+              (n == ``Nat.add && args0.size == 2) then
+        let a := auditNormalizeEqSide env lctx fuel args0[args0.size - 2]!
+        let b := auditNormalizeEqSide env lctx fuel args0[args0.size - 1]!
+        match auditNatLit? env lctx 32 a, auditNatLit? env lctx 32 b with
+        | some 0, _ => b
+        | _, some 0 => a
+        | _, _ => auditWhnf env lctx e0
+      else if (n == ``HMul.hMul && args0.size == 6) ||
+              (n == ``Mul.mul && args0.size == 4) ||
+              (n == ``Nat.mul && args0.size == 2) then
+        let a := auditNormalizeEqSide env lctx fuel args0[args0.size - 2]!
+        let b := auditNormalizeEqSide env lctx fuel args0[args0.size - 1]!
+        match auditNatLit? env lctx 32 a, auditNatLit? env lctx 32 b with
+        | some 1, _ => b
+        | _, some 1 => a
+        | _, _ => auditWhnf env lctx e0
+      else if n == ``Bool.not && args0.size == 1 then
+        let a := auditNormalizeEqSide env lctx fuel args0[0]!
+        if a.isAppOfArity ``Bool.not 1 then a.getArg! 0
+        else auditWhnf env lctx e0
+      else auditWhnf env lctx e0
+    | _ => auditWhnf env lctx e0
+
+def auditListMemSelf (env : Environment) (lctx : LocalContext)
+    (elem : Expr) : Nat → Expr → Bool
+  | 0, _ => false
+  | fuel + 1, xs =>
+    let w := auditWhnf env lctx xs
+    if w.isAppOfArity ``List.cons 3 then
+      auditDefEq env lctx elem (w.getArg! 1) ||
+      auditListMemSelf env lctx elem fuel (w.getArg! 2)
+    else false
+
+def auditBoolEqTarget (env : Environment) (lctx : LocalContext)
+    (e : Expr) (wantTrue : Bool) : Option Expr :=
+  let w := auditWhnf env lctx e
+  if w.isAppOfArity ``Eq 3 then
+    let lhs := auditWhnf env lctx (w.getArg! 1)
+    let rhs := auditWhnf env lctx (w.getArg! 2)
+    let lit := mkConst (if wantTrue then ``Bool.true else ``Bool.false)
+    if lhs == lit then some rhs
+    else if rhs == lit then some lhs
+    else none
+  else none
+
+def auditIsBoolEM (env : Environment) (lctx : LocalContext)
+    (a b : Expr) : Bool :=
+  (match auditBoolEqTarget env lctx a true,
+         auditBoolEqTarget env lctx b false with
+   | some x, some y => auditDefEq env lctx x y
+   | _, _ => false) ||
+  (match auditBoolEqTarget env lctx a false,
+         auditBoolEqTarget env lctx b true with
+   | some x, some y => auditDefEq env lctx x y
+   | _, _ => false)
 
 def auditFlattenAnd (env : Environment) (lctx : LocalContext) :
     Nat → Expr → Array Expr
@@ -544,12 +660,120 @@ def auditFlattenAnd (env : Environment) (lctx : LocalContext) :
         auditFlattenAnd env lctx fuel (w.getArg! 1)
     else #[w]
 
--- Kernel-reduction (`Lean.Kernel.whnf` / `Lean.Kernel.isDefEq`) detection of
--- trivially-true and trivially-false propositions: unfolds non-sysroot defs,
--- `Function.const`/`id`/`flip`, projections, recursor/`match`/`ite` arms,
--- arithmetic `isDefEq` (`1 + 1 = 2`), reflexive/zero `Nat.le`, `False`/absurd
--- premises (`r ≠ r → P`), excluded middle, and `∃ x, x = e`.
+-- One-point elimination for `∃ x, x = e ∧ P x` (returns `some (P e)`).
+def auditElimExistsEq (env : Environment) (lctx : LocalContext)
+    (fv : FVarId) (body : Expr) : Option Expr :=
+  let conjs := auditFlattenAnd env lctx 8 body
+  Id.run do
+    let mut found : Option (Nat × Expr) := none
+    for i in [:conjs.size] do
+      let c := auditWhnf env lctx conjs[i]!
+      if c.isAppOfArity ``Eq 3 then
+        let l := auditWhnf env lctx (c.getArg! 1)
+        let r := auditWhnf env lctx (c.getArg! 2)
+        if l == .fvar fv && !r.containsFVar fv then
+          found := some (i, r)
+          break
+        else if r == .fvar fv && !l.containsFVar fv then
+          found := some (i, l)
+          break
+    match found with
+    | none => return none
+    | some (idx, wit) =>
+      let mut rem : Array Expr := #[]
+      for i in [:conjs.size] do
+        if i != idx then
+          rem := rem.push (conjs[i]!.replaceFVarId fv wit)
+      if rem.isEmpty then
+        return some (mkConst ``True)
+      else
+        let mut acc := rem[rem.size - 1]!
+        for j in [1:rem.size] do
+          acc := mkApp2 (mkConst ``And) rem[rem.size - 1 - j]! acc
+        return some acc
+
 mutual
+def auditIsTrivialInhabitedType (env : Environment) (lctx : LocalContext) :
+    Nat → Expr → Bool
+  | 0, _ => false
+  | fuel + 1, ty =>
+    let w := auditWhnf env lctx ty
+    let fn := auditStripMData w.getAppFn
+    let args := w.getAppArgs
+    match fn with
+    | .const n _ =>
+      if n == ``Unit || n == ``PUnit || n == ``Nat || n == ``Bool ||
+         n == ``Int || n == ``String || n == ``List || n == ``Option ||
+         n == ``True || n == ``Array then
+        true
+      else if n == ``PLift && args.size == 1 then
+        auditExprTriviallyTrue env lctx #[] fuel args[0]! ||
+        auditIsTrivialInhabitedType env lctx fuel args[0]!
+      else if n == ``ULift && args.size == 1 then
+        auditIsTrivialInhabitedType env lctx fuel args[0]!
+      else if n == ``Prod && args.size == 2 then
+        auditIsTrivialInhabitedType env lctx fuel args[0]! &&
+        auditIsTrivialInhabitedType env lctx fuel args[1]!
+      else if n == ``Fin && args.size == 1 then
+        match auditNatLit? env lctx 32 args[0]! with
+        | some k => k > 0
+        | none => false
+      else if n == ``Subtype && args.size == 2 then
+        auditExistsPredTriviallyTrue env lctx #[] fuel args[1]!
+      else if (n == ``Sigma || n == ``PSigma) && args.size == 2 then
+        auditIsTrivialInhabitedType env lctx fuel args[0]! &&
+        (match auditWhnf env lctx args[1]! with
+         | .lam xn xty xb xbi =>
+           let (fv, lctx') := auditFreshFVar lctx xn xty xbi
+           auditIsTrivialInhabitedType env lctx' fuel
+             (xb.instantiate1 (.fvar fv))
+         | _ => false)
+      else false
+    | _ => false
+
+def auditExistsPredTriviallyTrue (env : Environment) (lctx : LocalContext)
+    (hyps : Array Expr) : Nat → Expr → Bool
+  | 0, _ => false
+  | fuel + 1, pred =>
+    match auditWhnf env lctx pred with
+    | .lam xn xty xb xbi =>
+      let (fv, lctx') := auditFreshFVar lctx xn xty xbi
+      let xb' := xb.instantiate1 (.fvar fv)
+      auditExprTriviallyTrue env lctx' hyps fuel xb' ||
+      (match auditElimExistsEq env lctx' fv xb' with
+       | some simp => auditExprTriviallyTrue env lctx' hyps fuel simp
+       | none => false)
+    | _ => false
+
+def auditIsBoolReflTrue (env : Environment) (lctx : LocalContext)
+    (hyps : Array Expr) : Nat → Expr → Bool
+  | 0, _ => false
+  | fuel + 1, e =>
+    let w := auditWhnf env lctx e
+    let fn := auditStripMData w.getAppFn
+    let args := w.getAppArgs
+    match fn with
+    | .const n _ =>
+      if n == ``Nat.beq && args.size == 2 then
+        auditDefEq env lctx args[0]! args[1]!
+      else if n == ``Nat.ble && args.size == 2 then
+        let (ba, oa) := auditNatBaseOffset env lctx 12 args[0]!
+        let (bb, ob) := auditNatBaseOffset env lctx 12 args[1]!
+        auditDefEq env lctx args[0]! args[1]! ||
+        (auditDefEq env lctx ba bb && oa <= ob) ||
+        auditNatLit? env lctx 32 args[0]! == some 0
+      else if n == ``Decidable.rec && args.size >= 5 then
+        let trueArm :=
+          match auditWhnf env lctx args[3]! with
+          | .lam tn tty tb tbi =>
+            let (fv, lctx') := auditFreshFVar lctx tn tty tbi
+            auditWhnf env lctx' (tb.instantiate1 (.fvar fv))
+          | arm => arm
+        trueArm == mkConst ``Bool.true &&
+        auditExprTriviallyTrue env lctx hyps fuel args[0]!
+      else false
+    | _ => false
+
 def auditExprTriviallyTrue (env : Environment) (lctx : LocalContext)
     (hyps : Array Expr) : Nat → Expr → Bool
   | 0, _ => false
@@ -590,11 +814,21 @@ def auditExprTriviallyTrue (env : Environment) (lctx : LocalContext)
             auditExprTriviallyTrue env lctx hyps fuel a ||
             auditExprTriviallyTrue env lctx hyps fuel b ||
             auditIsNegPair env lctx a b ||
-            auditIsNegPair env lctx b a
+            auditIsNegPair env lctx b a ||
+            auditIsBoolEM env lctx a b
           else if n == ``Not && args.size == 1 then
             auditExprTriviallyFalse env lctx fuel args[0]!
           else if n == ``Eq && args.size == 3 then
-            auditDefEq env lctx args[1]! args[2]!
+            let lhs := args[1]!
+            let rhs := args[2]!
+            auditDefEq env lctx lhs rhs ||
+            auditDefEq env lctx
+              (auditNormalizeEqSide env lctx 8 lhs)
+              (auditNormalizeEqSide env lctx 8 rhs) ||
+            (auditWhnf env lctx rhs == mkConst ``Bool.true &&
+             auditIsBoolReflTrue env lctx hyps fuel lhs) ||
+            (auditWhnf env lctx lhs == mkConst ``Bool.true &&
+             auditIsBoolReflTrue env lctx hyps fuel rhs)
           else if n == ``HEq && args.size == 4 then
             auditDefEq env lctx args[1]! args[3]!
           else if n == ``Iff && args.size == 2 then
@@ -604,28 +838,22 @@ def auditExprTriviallyTrue (env : Environment) (lctx : LocalContext)
             (auditExprTriviallyFalse env lctx fuel args[0]! &&
              auditExprTriviallyFalse env lctx fuel args[1]!)
           else if n == ``Nat.le && args.size == 2 then
+            let (ba, oa) := auditNatBaseOffset env lctx 12 args[0]!
+            let (bb, ob) := auditNatBaseOffset env lctx 12 args[1]!
             auditDefEq env lctx args[0]! args[1]! ||
+            (auditDefEq env lctx ba bb && oa <= ob) ||
             (match auditNatLit? env lctx 64 args[0]!,
                    auditNatLit? env lctx 64 args[1]! with
              | some 0, _ => true
              | some a, some b => a <= b
              | _, _ => false)
+          else if n == ``List.Mem && args.size == 3 then
+            auditListMemSelf env lctx args[1]! 16 args[2]!
           else if n == ``Nonempty && args.size == 1 then
-            auditIsTrivialInhabitedType env lctx args[0]! ||
+            auditIsTrivialInhabitedType env lctx fuel args[0]! ||
             auditExprTriviallyTrue env lctx hyps fuel args[0]!
           else if n == ``Exists && args.size == 2 then
-            match auditWhnf env lctx args[1]! with
-            | .lam xn xty xb xbi =>
-              let (fv, lctx') := auditFreshFVar lctx xn xty xbi
-              let xb' := auditWhnf env lctx' (xb.instantiate1 (.fvar fv))
-              auditExprTriviallyTrue env lctx' hyps fuel xb' ||
-              (if xb'.isAppOfArity ``Eq 3 then
-                let l := auditWhnf env lctx' (xb'.getArg! 1)
-                let r := auditWhnf env lctx' (xb'.getArg! 2)
-                (l == .fvar fv && !r.containsFVar fv) ||
-                (r == .fvar fv && !l.containsFVar fv)
-              else false)
-            | _ => false
+            auditExistsPredTriviallyTrue env lctx hyps fuel args[1]!
           else
             match env.find? n with
             | some (.recInfo rval) =>
@@ -806,7 +1034,17 @@ def auditPropConstrainsAnyFVar (env : Environment) (lctx : LocalContext)
               auditPropConstrainsAnyFVar env lctx fv1 fv2 fuel args[0]! ||
               auditPropConstrainsAnyFVar env lctx fv1 fv2 fuel args[1]!
             else if n == ``Exists && args.size == 2 then
-              auditPropConstrainsAnyFVar env lctx fv1 fv2 fuel args[1]!
+              match auditWhnf env lctx args[1]! with
+              | .lam xn xty xb xbi =>
+                let (fv, lctx') := auditFreshFVar lctx xn xty xbi
+                let xb' := xb.instantiate1 (.fvar fv)
+                match auditElimExistsEq env lctx' fv xb' with
+                | some simp =>
+                  auditPropConstrainsAnyFVar env lctx' fv1 fv2 fuel simp
+                | none =>
+                  auditPropConstrainsAnyFVar env lctx' fv1 fv2 fuel xb'
+              | _ =>
+                auditPropConstrainsAnyFVar env lctx fv1 fv2 fuel args[1]!
             else
               match env.find? n with
               | some (.recInfo rval) =>
@@ -883,6 +1121,7 @@ structure AuditWitnessBindings where
   postExpr : Option Expr := none
   bodyGoodExpr : Option Expr := none
   bodyMutExpr : Option Expr := none
+  calleesExpr : Option Expr := none
 
 def auditCheckConstHead (env : Environment) (e : Expr)
     (expectedConst expectedMod : Name) (expectedArity : Nat) : Bool :=
@@ -965,6 +1204,7 @@ def auditMatchPositive (env : Environment) (sysrootMods : NameSet)
       kind := "admit"
       head := "Anneal.Diag.ConcreteRefuteV2026.ConcreteAdmitWitness"
       bodyGoodExpr := some args[0]!
+      calleesExpr := some args[1]!
       preExpr := some args[2]!
       postExpr := some args[3]!
     }
@@ -1009,6 +1249,7 @@ def auditMatchNegative (env : Environment) (sysrootMods : NameSet)
       kind := "refute"
       head := "Anneal.Diag.ConcreteRefuteV2026.ConcreteRefuteWitness"
       bodyMutExpr := some args[0]!
+      calleesExpr := some args[1]!
       preExpr := some args[2]!
       postExpr := some args[3]!
     }
@@ -1023,6 +1264,7 @@ def auditMatchNegative (env : Environment) (sysrootMods : NameSet)
       head := "Anneal.Diag.ConcreteRefuteV2026.DualPolarWitness.StronglyPostAdequate"
       bodyGoodExpr := some args[0]!
       bodyMutExpr := some args[1]!
+      calleesExpr := some args[2]!
       preExpr := some args[3]!
       postExpr := some args[4]!
     }
@@ -1097,6 +1339,7 @@ structure AuditFlags where
   expectPre : Option String := none
   expectPost : Option String := none
   expectBody : Option String := none
+  expectCallees : Option String := none
 
 def parseAuditFlags : List String → AuditFlags → (AuditFlags × List String)
   | "--extra-lib" :: p :: tl, f =>
@@ -1113,6 +1356,8 @@ def parseAuditFlags : List String → AuditFlags → (AuditFlags × List String)
     parseAuditFlags tl { f with expectPost := some s }
   | "--expect-body" :: s :: tl, f =>
     parseAuditFlags tl { f with expectBody := some s }
+  | "--expect-callees" :: s :: tl, f =>
+    parseAuditFlags tl { f with expectCallees := some s }
   | rest, f => (f, rest)
 
 def auditVerifyExpectedBindings (env : Environment) (flags : AuditFlags)
@@ -1147,6 +1392,14 @@ def auditVerifyExpectedBindings (env : Environment) (flags : AuditFlags)
         auditFail s!"refutation mutant body {actualMut} must differ from baseline {specBody}"
     | none, none =>
       auditFail s!"witness kind {b.kind} does not expose a target body for --expect-body {specBody}"
+  if let some specCallees := flags.expectCallees then
+    let expectedCallees ← auditCheckOrigin env specCallees
+    match b.calleesExpr with
+    | some actualCallees =>
+      unless auditStripMData actualCallees == mkConst expectedCallees do
+        auditFail s!"witness callees {actualCallees} do not match expected {specCallees}"
+    | none =>
+      auditFail s!"witness kind {b.kind} does not expose callees for --expect-callees {specCallees}"
 
 def main (rawArgs : List String) : IO Unit := do
   let (flags, args) := parseAuditFlags rawArgs {}
@@ -3383,6 +3636,7 @@ def _run_witness_inspector(
     expect_pre: str | None = None,
     expect_post: str | None = None,
     expect_body: str | None = None,
+    expect_callees: str | None = None,
 ) -> tuple[tuple[tuple[str, ...], str, str] | None, str, bool]:
     """Run inspector for standalone witness modes.
 
@@ -3407,6 +3661,8 @@ def _run_witness_inspector(
         flags.extend(["--expect-post", expect_post])
     if expect_body is not None:
         flags.extend(["--expect-body", expect_body])
+    if expect_callees is not None:
+        flags.extend(["--expect-callees", expect_callees])
     proc = stage.run(
         [
             *mem,
@@ -3744,6 +4000,7 @@ def audit_positive_witness(
     spec_pre: str | None = None,
     spec_post: str | None = None,
     spec_body: str | None = None,
+    spec_callees: str | None = None,
 ) -> LeanRefuteCheck:
     """Kernel-check a `Coins`-style positive witness against `ConcreteRefuteV2026`."""
     if kind not in POSITIVE_KINDS:
@@ -3758,6 +4015,7 @@ def audit_positive_witness(
         ("spec_pre", spec_pre),
         ("spec_post", spec_post),
         ("spec_body", spec_body),
+        ("spec_callees", spec_callees),
     ):
         if opt_val is not None and not _is_valid_origin_spec(opt_val):
             return _fail_check(
@@ -3831,6 +4089,7 @@ def audit_positive_witness(
                 expect_pre=spec_pre,
                 expect_post=spec_post,
                 expect_body=spec_body,
+                expect_callees=spec_callees,
             )
         except subprocess.TimeoutExpired:
             parsed, inspect_err, is_sem = (
@@ -3887,6 +4146,7 @@ def audit_negative_refute(
     spec_pre: str | None = None,
     spec_post: str | None = None,
     spec_body: str | None = None,
+    spec_callees: str | None = None,
 ) -> LeanRefuteCheck:
     """Kernel-check a `BMC-Agent`-style negative refutation + realism gate."""
     if kind not in NEGATIVE_KINDS:
@@ -3901,6 +4161,7 @@ def audit_negative_refute(
         ("spec_pre", spec_pre),
         ("spec_post", spec_post),
         ("spec_body", spec_body),
+        ("spec_callees", spec_callees),
     ):
         if opt_val is not None and not _is_valid_origin_spec(opt_val):
             return _fail_check(
@@ -3974,6 +4235,7 @@ def audit_negative_refute(
                 expect_pre=spec_pre,
                 expect_post=spec_post,
                 expect_body=spec_body,
+                expect_callees=spec_callees,
             )
         except subprocess.TimeoutExpired:
             parsed, inspect_err, is_sem = (
@@ -4454,15 +4716,24 @@ _PIPE_BINDER_START_RE = re.compile(
 )
 
 
+def _has_top_level_logical_op(expr: str) -> bool:
+    """Whether `expr` contains a top-level `→`, `↔`, `∧`, or `∨` connective."""
+    for op in ("→", "->", "↔", "∧", "/\\", "∨", "\\/"):
+        if len(_split_top_level_op(expr, op)) > 1:
+            return True
+    return False
+
+
 def _desugar_pipelines(expr: str) -> str:
     """Rewrite top-level `x |> f`, `f <| x`, `f $ x`, `x |>.g` as plain
     applications so `mem1 |> fun _ => True` cannot hide a dropped argument.
 
-    Leading binders (`fun x => a |> f`) scope over the pipeline, so they are
-    left for the binder-aware callers to strip first.
+    Leading binders (`fun x => a |> f`) and lower-precedence logical
+    connectives (`p ∨ mem1 |> f`) scope over the pipeline, so they are left
+    for callers to split first.
     """
     s = _strip_outer_parens(expr)
-    if _PIPE_BINDER_START_RE.match(s):
+    if _PIPE_BINDER_START_RE.match(s) or _has_top_level_logical_op(s):
         return s
     pos = _top_level_pipe_positions(s)
     if not pos:
@@ -4480,9 +4751,9 @@ def _desugar_pipelines(expr: str) -> str:
             parts.append(s[last:i])
             last = i + len(op)
         parts.append(s[last:])
-        res = wrap(parts[-1])
+        res = wrap(_desugar_pipelines(parts[-1]))
         for f in reversed(parts[:-1]):
-            res = f"{wrap(f)} {wrap(res)}"
+            res = f"{wrap(_desugar_pipelines(f))} {wrap(res)}"
         return res
     res = ""
     last = 0
@@ -4669,6 +4940,112 @@ def _is_trivially_false_lean_expr(
     return False
 
 
+def _split_pair_literal(expr: str) -> tuple[str, str] | None:
+    """Split `(a, b)`, `⟨a, b⟩`, or `Prod.mk a b` into `(a, b)`."""
+    s = expr.strip()
+    if len(s) >= 2 and (
+        (s[0] == "(" and s[-1] == ")") or (s[0] == "⟨" and s[-1] == "⟩")
+    ):
+        # Verify the opening bracket matches the final character.
+        depth = 0
+        wraps = True
+        for i, ch in enumerate(s):
+            if ch in "([{⟨⦃":
+                depth += 1
+            elif ch in ")]}⟩⦄":
+                depth -= 1
+                if depth == 0 and i != len(s) - 1:
+                    wraps = False
+                    break
+        if wraps and depth == 0:
+            inner = s[1:-1].strip()
+            parts = _split_top_level_op(inner, ",")
+            if len(parts) == 2:
+                return parts[0], parts[1]
+    u = _strip_outer_parens(s)
+    args = _split_top_level_args(u)
+    if args and args[0].removeprefix("_root_.").removeprefix("@") == "Prod.mk":
+        if len(args) >= 3:
+            return args[-2], args[-1]
+    return None
+
+
+def _extract_proj_pair(expr: str) -> tuple[bool, str | None]:
+    """Recognize `Prod.fst p`/`p.1`/`Prod.snd p`/`p.2`.
+
+    Returns `(is_proj, projected_elem)` where `projected_elem` is `None` when
+    the projection target is not a literal pair (callers fail closed).
+    """
+    s = _strip_outer_parens(expr)
+    for suf, idx in ((".1", 0), (".fst", 0), (".2", 1), (".snd", 1)):
+        if s.endswith(suf) and len(s) > len(suf):
+            base = s[: -len(suf)].strip()
+            pair = _split_pair_literal(base)
+            if pair is not None:
+                return True, pair[idx]
+    args = _split_top_level_args(s)
+    if args:
+        head = args[0].removeprefix("_root_.").removeprefix("@")
+        if head in ("Prod.fst", "Prod.snd") and len(args) >= 2:
+            idx = 0 if head == "Prod.fst" else 1
+            pair = _split_pair_literal(args[-1])
+            return True, (pair[idx] if pair is not None else None)
+    return False, None
+
+
+def _elim_exists_one_point(bound: set[str], body: str) -> str | None:
+    """Apply one-point rule `(∃ x, x = e ∧ P x) ↔ P e` on `body`."""
+    conjs = _split_top_level_op(_strip_outer_parens(body), "∧")
+    if len(conjs) == 1:
+        conjs = _split_top_level_op(_strip_outer_parens(body), "/\\")
+    for idx, c in enumerate(conjs):
+        eq_parts = _split_top_level_op(_strip_outer_parens(c), "=")
+        if len(eq_parts) != 2:
+            continue
+        lhs = _normalize_ws(eq_parts[0])
+        rhs = _normalize_ws(eq_parts[1])
+        for var, wit in ((lhs, rhs), (rhs, lhs)):
+            if var in bound and not re.search(
+                rf"{_LEAN_NB}{re.escape(var)}{_LEAN_NA}", wit
+            ):
+                rem = [
+                    re.sub(
+                        rf"{_LEAN_NB}{re.escape(var)}{_LEAN_NA}",
+                        lambda _m, w=wit: f"({w})",
+                        other,
+                    )
+                    for j, other in enumerate(conjs)
+                    if j != idx
+                ]
+                return " ∧ ".join(rem) if rem else "True"
+    return None
+
+
+def _is_bool_em_pair(a: str, b: str) -> bool:
+    """Whether `a` and `b` are `x = true` and `x = false` (in either order)."""
+
+    def extract(e: str) -> tuple[str, str] | None:
+        parts = _split_top_level_op(_strip_outer_parens(e), "=")
+        if len(parts) != 2:
+            return None
+        l, r = _normalize_ws(parts[0]), _normalize_ws(parts[1])
+        for val, other in ((l, r), (r, l)):
+            if val in ("true", "Bool.true", "_root_.Bool.true"):
+                return other, "true"
+            if val in ("false", "Bool.false", "_root_.Bool.false"):
+                return other, "false"
+        return None
+
+    ea = extract(a)
+    eb = extract(b)
+    return (
+        ea is not None
+        and eb is not None
+        and ea[0] == eb[0]
+        and ea[1] != eb[1]
+    )
+
+
 def _is_trivial_lean_expr(
     expr: str,
     decl_bodies: dict[str, str],
@@ -4682,7 +5059,8 @@ def _is_trivial_lean_expr(
     common `kani#5238` disguises: `True`, `∀ _, True`, `let _ := m; True`,
     `x = x`, `Eq x x`, `HEq x x`, `P ↔ P`, `(True : Prop)`, `id True`,
     `(fun _ => True) x`, `¬ False`, `¬¬True`, `P → P`, `False → P`,
-    `(False ∧ Q) → P`, `x ≠ x → P`, `P ∨ ¬ P`, `∃ x, x = e`,
+    `(False ∧ Q) → P`, `x ≠ x → P`, `P ∨ ¬ P`, `b = true ∨ b = false`,
+    `x ∈ [x]`, `∃ x, x = e ∧ ...`, `Prod.fst (True, _)`, `flip Function.const`,
     `if c then True else True`, `match` with all-`True` arms, and local
     aliases of any of these.
     """
@@ -4696,7 +5074,10 @@ def _is_trivial_lean_expr(
         return False
     if s in ("True", "_root_.True", "True.intro", "trivial"):
         return True
-    # `∃ x, x = e` / `∃ x, e = x` / `∃ x, True`.
+    is_proj, proj_elem = _extract_proj_pair(s)
+    if is_proj and proj_elem is not None:
+        return rec(proj_elem)
+    # `∃ x, x = e` / `∃ x, x = e ∧ True` / `∃ x, True`.
     ex_m = re.match(r"^(?:∃!?|exists(?![A-Za-z0-9_']))", s)
     if ex_m:
         comma = _find_top_level_token(s, ",")
@@ -4705,15 +5086,9 @@ def _is_trivial_lean_expr(
             body = s[comma + 1 :].strip()
             if rec(body):
                 return True
-            eq_parts = _split_top_level_op(_strip_outer_parens(body), "=")
-            if len(eq_parts) == 2:
-                lhs = _normalize_ws(eq_parts[0])
-                rhs = _normalize_ws(eq_parts[1])
-                for var, other in ((lhs, rhs), (rhs, lhs)):
-                    if var in bound and not re.search(
-                        rf"{_LEAN_NB}{re.escape(var)}{_LEAN_NA}", other
-                    ):
-                        return True
+            simp = _elim_exists_one_point(bound, body)
+            if simp is not None and rec(simp):
+                return True
         return False
     # Type ascription `(e : T)`.
     colon = _top_level_colon(s)
@@ -4764,17 +5139,33 @@ def _is_trivial_lean_expr(
     if len(conj_parts) > 1:
         return all(rec(p) for p in conj_parts)
     # Disjunction `P ∨ Q`: trivial if any disjunct is trivial or the
-    # disjunction contains an excluded-middle pair `P ∨ ¬ P`.
+    # disjunction contains an excluded-middle pair `P ∨ ¬ P` or
+    # `b = true ∨ b = false`.
     disj_parts = _split_top_level_op(s, "∨")
     if len(disj_parts) == 1:
         disj_parts = _split_top_level_op(s, "\\/")
     if len(disj_parts) > 1:
         normed = {_normalize_ws(p) for p in disj_parts}
-        for p in disj_parts:
+        for i_p, p in enumerate(disj_parts):
             inner = _negation_inner(p)
             if inner is not None and _normalize_ws(inner) in normed:
                 return True
+            for q in disj_parts[i_p + 1 :]:
+                if _is_bool_em_pair(p, q):
+                    return True
         return any(rec(p) for p in disj_parts)
+    # List membership tautology `x ∈ [..., x, ...]`.
+    mem_parts = _split_top_level_op(s, "∈")
+    if len(mem_parts) == 2:
+        lhs = _normalize_ws(mem_parts[0])
+        rhs = _strip_outer_parens(mem_parts[1])
+        if rhs.startswith("[") and rhs.endswith("]"):
+            elems = [
+                _normalize_ws(el)
+                for el in _split_top_level_op(rhs[1:-1], ",")
+            ]
+            if lhs in elems:
+                return True
     # Negation: `¬ False`, `¬ ¬ P` with `P` trivial.
     inner = _negation_inner(s)
     if inner is not None:
@@ -4782,7 +5173,8 @@ def _is_trivial_lean_expr(
             return True
         inner2 = _negation_inner(inner)
         return inner2 is not None and rec(inner2)
-    # Reflexive relations `x = x`, `x ≤ x`, `x ≥ x`, `x ≍ x`.
+    # Reflexive relations `x = x`, `x ≤ x`, `x ≥ x`, `x ≍ x`, and Nat
+    # `.length ≤ .length + k` / `Nat.succ`.
     for op in ("=", "≤", "≥", "≍"):
         rel_parts = _split_top_level_op(s, op)
         if len(rel_parts) == 2:
@@ -4790,6 +5182,16 @@ def _is_trivial_lean_expr(
             rhs = _normalize_ws(rel_parts[1])
             if lhs and lhs == rhs:
                 return True
+            if op in ("≤", "≥"):
+                lo, hi = (lhs, rhs) if op == "≤" else (rhs, lhs)
+                if hi == f"Nat.succ {lo}" or (
+                    ".length" in lo
+                    and (
+                        re.fullmatch(rf"{re.escape(lo)}\s*\+\s*\d+", hi)
+                        or re.fullmatch(rf"\d+\s*\+\s*{re.escape(lo)}", hi)
+                    )
+                ):
+                    return True
             # Propositional equality of two trivially-true sides
             # (`(inv → True) = True`).
             if op == "=" and rec(rel_parts[0]) and rec(rel_parts[1]):
@@ -4802,7 +5204,8 @@ def _is_trivial_lean_expr(
         ):
             return rec(args[0])
     # Prefix forms `Eq a a`, `HEq a a`, `Iff P Q`, `And P Q`, `Or P Q`,
-    # `Not P`, `id P`, `Function.const _ P x`.
+    # `Not P`, `id P`, `Function.const _ P x`, `flip Function.const x P`,
+    # `ite c P Q`, `Nonempty P`.
     args = _split_top_level_args(s)
     if args:
         head = args[0].removeprefix("_root_.").removeprefix("@")
@@ -4824,6 +5227,17 @@ def _is_trivial_lean_expr(
             return rec(rest[0])
         if head == "Function.const" and len(rest) >= 2:
             return rec(rest[1])
+        if (
+            head == "flip"
+            and len(rest) >= 3
+            and rest[0].removeprefix("_root_.").removeprefix("@")
+            == "Function.const"
+        ):
+            return rec(rest[2])
+        if head in ("ite", "dite") and len(rest) >= 3:
+            return rec(rest[-2]) and rec(rest[-1])
+        if head == "Nonempty" and len(rest) == 1:
+            return rec(rest[0])
     # Follow local alias definitions (e.g., `def triv := True`).
     head_m = re.match(_LEAN_NAME, s)
     if head_m:
@@ -5043,16 +5457,23 @@ def _expr_constrains_var(
                 return False
             return rec(var, s[idx + alen :])
 
-    # Leading `∀`/`forall`/`∃`/`exists` binder: check shadowing.
+    # Leading `∀`/`forall`/`∃`/`exists` binder: check shadowing and one-point
+    # elimination for `∃ x, x = var ∧ P`.
     q_m = re.match(
         r"^(?:forall\b|exists\b|∀(?![A-Za-z0-9_'])|∃!?(?![A-Za-z0-9_']))", s
     )
     if q_m:
         comma = _find_top_level_token(s, ",")
         if comma != -1:
-            if var in _binder_names(s[q_m.end() : comma]):
+            bound = _binder_names(s[q_m.end() : comma])
+            if var in bound:
                 return False
-            return rec(var, s[comma + 1 :])
+            q_body = s[comma + 1 :]
+            if q_m.group(0).startswith(("∃", "exists")):
+                simp = _elim_exists_one_point(bound, q_body)
+                if simp is not None:
+                    return rec(var, simp)
+            return rec(var, q_body)
 
     # `if c then A else B`: both branches must constrain `var`.
     if re.match(r"^if(?![A-Za-z0-9_'])", s):
@@ -5154,6 +5575,11 @@ def _expr_constrains_var(
     if not var_re.search(s):
         return False
 
+    # Pair projection (`Prod.fst (a, b)`, `(a, b).1`) drops the other component.
+    is_proj, proj_elem = _extract_proj_pair(s)
+    if is_proj:
+        return proj_elem is not None and rec(var, proj_elem)
+
     # Prefix forms, beta redexes, and local helper argument-drop detection.
     args = _split_top_level_args(s)
     if args:
@@ -5184,6 +5610,20 @@ def _expr_constrains_var(
             return rec(var, rest[0])
         if head == "Function.const" and len(rest) >= 2:
             return rec(var, rest[1])
+        if (
+            head == "flip"
+            and len(rest) >= 3
+            and rest[0].removeprefix("_root_.").removeprefix("@")
+            == "Function.const"
+        ):
+            return rec(var, rest[2])
+        if head in ("ite", "dite") and len(rest) >= 3:
+            cond = _normalize_ws(rest[0])
+            if cond in ("true", "Bool.true", "_root_.Bool.true"):
+                return rec(var, rest[-2])
+            if cond in ("false", "Bool.false", "_root_.Bool.false"):
+                return rec(var, rest[-1])
+            return rec(var, rest[-2]) and rec(var, rest[-1])
         hd = _lookup_local_decl(head, infos)
         if hd is not None and hd.name not in seen_helpers:
             next_seen = seen_helpers | {hd.name}
@@ -5698,12 +6138,19 @@ def _asserted_symbols_in_expr(
             local_bodies.setdefault(d.short_name, d.body)
     if _is_trivial_lean_expr(s, local_bodies):
         return set()
-    # `X = True` / `True = X` asserts exactly `X`.
+    # Pair projections (`Prod.fst (a, b)`, `(a, b).1`) assert only the
+    # projected element.
+    is_proj, proj_elem = _extract_proj_pair(s)
+    if is_proj:
+        return rec(proj_elem) if proj_elem is not None else set()
+    # `X = True` / `True = X` asserts `X`; any other equality (`X = False`,
+    # `List.length [X] = 1`) does NOT positively assert a contract clause.
     eq_parts = _split_top_level_op(s, "=")
     if len(eq_parts) == 2:
         for a, b in ((eq_parts[0], eq_parts[1]), (eq_parts[1], eq_parts[0])):
             if _normalize_ws(b) in ("True", "_root_.True"):
                 return rec(a)
+        return set()
     # Beta redex `(fun x => body) arg`: substitute and re-analyze, so a
     # binder that discards its argument (`(fun _ => True) inv`) drops it.
     redex_args = _split_top_level_args(s)
@@ -5796,10 +6243,32 @@ def _asserted_symbols_in_expr(
             return rec(rest[0]) & rec(rest[1])
         if head == "Not" and len(rest) == 1:
             return set()
+        if head in ("Eq", "HEq") and len(rest) >= 2:
+            if head == "Eq":
+                for a, b in ((rest[-2], rest[-1]), (rest[-1], rest[-2])):
+                    if _normalize_ws(b) in ("True", "_root_.True"):
+                        return rec(a)
+            return set()
+        if head == "Nonempty":
+            return set()
         if head in ("id", "Function.id") and len(rest) == 1:
             return rec(rest[0])
         if head == "Function.const" and len(rest) >= 2:
             return rec(rest[1])
+        if (
+            head == "flip"
+            and len(rest) >= 3
+            and rest[0].removeprefix("_root_.").removeprefix("@")
+            == "Function.const"
+        ):
+            return rec(rest[2])
+        if head in ("ite", "dite") and len(rest) >= 3:
+            cond = _normalize_ws(rest[0])
+            if cond in ("true", "Bool.true", "_root_.Bool.true"):
+                return rec(rest[-2])
+            if cond in ("false", "Bool.false", "_root_.Bool.false"):
+                return rec(rest[-1])
+            return rec(rest[-2]) & rec(rest[-1])
         head_matches = _resolve_token_to_decls(head, by_full, by_last)
         if head_matches:
             out_h: set[str] = set(head_matches)
@@ -7183,6 +7652,7 @@ def _run_standalone_cli(args: argparse.Namespace, anneal_root: Path) -> int:
         ("--spec-pre", args.spec_pre),
         ("--spec-post", args.spec_post),
         ("--spec-body", args.spec_body),
+        ("--spec-callees", args.spec_callees),
     ):
         if opt_val is not None and not _is_valid_origin_spec(opt_val):
             print(
@@ -7214,12 +7684,17 @@ def _run_standalone_cli(args: argparse.Namespace, anneal_root: Path) -> int:
         not needs_lean
         and any(
             x is not None
-            for x in (args.spec_pre, args.spec_post, args.spec_body)
+            for x in (
+                args.spec_pre,
+                args.spec_post,
+                args.spec_body,
+                args.spec_callees,
+            )
         )
     ):
         print(
-            "audit_spec: error: --spec-pre/--spec-post/--spec-body require "
-            "--positive-witness or --negative-refute",
+            "audit_spec: error: --spec-pre/--spec-post/--spec-body/"
+            "--spec-callees require --positive-witness or --negative-refute",
             file=sys.stderr,
         )
         return 2
@@ -7296,6 +7771,7 @@ def _run_standalone_cli(args: argparse.Namespace, anneal_root: Path) -> int:
             spec_pre=args.spec_pre,
             spec_post=args.spec_post,
             spec_body=args.spec_body,
+            spec_callees=args.spec_callees,
         )
         pos_cls = (
             "adequate"
@@ -7343,6 +7819,7 @@ def _run_standalone_cli(args: argparse.Namespace, anneal_root: Path) -> int:
             spec_pre=args.spec_pre,
             spec_post=args.spec_post,
             spec_body=args.spec_body,
+            spec_callees=args.spec_callees,
         )
         neg_cls = (
             "adequate"
@@ -7528,6 +8005,10 @@ def main(argv: list[str] | None = None) -> int:
         "--spec-body",
         help="lock baseline target body origin (`<Decl>@<Module>`)",
     )
+    parser.add_argument(
+        "--spec-callees",
+        help="lock witness callee list origin (`<Decl>@<Module>`)",
+    )
     parser.add_argument("--cli", type=Path, help="path to cargo-anneal binary")
     parser.add_argument(
         "--capture", type=Path, help="path to anneal-rustc-capture"
@@ -7609,11 +8090,18 @@ def main(argv: list[str] | None = None) -> int:
         return _run_standalone_cli(args, anneal_root)
 
     if any(
-        x is not None for x in (args.spec_pre, args.spec_post, args.spec_body)
+        x is not None
+        for x in (
+            args.spec_pre,
+            args.spec_post,
+            args.spec_body,
+            args.spec_callees,
+        )
     ):
         print(
-            "audit_spec: error: --spec-pre/--spec-post/--spec-body are only "
-            "valid with --positive-witness / --negative-refute",
+            "audit_spec: error: --spec-pre/--spec-post/--spec-body/"
+            "--spec-callees are only valid with --positive-witness / "
+            "--negative-refute",
             file=sys.stderr,
         )
         return 2

@@ -3872,5 +3872,370 @@ class LiveB2SpecBindingAliasTests(unittest.TestCase):
             self.assertIn("must differ from baseline", alias.detail)
 
 
+class DroppedContractsA2AdversarialTests(unittest.TestCase):
+    """A2 adversarial `kani#5238` / `veil#226` bypasses that B2 accepted."""
+
+    CLEAN_LEAN = DroppedContractsAuditTests.CLEAN_LEAN
+    _clean_metadata = DroppedContractsAuditTests._clean_metadata
+    _write_case = DroppedContractsAuditTests._write_case
+    POST = DroppedContractsAdversarialTests.POST
+    CLAIM_BODY = DroppedContractsAdversarialTests.CLAIM_BODY
+    CLAIM_HDR = (
+        "theorem item_claim (args : List Value) (mem0 : Memory) "
+        "(ret : Value) (mem1 : Memory) : Prop :=\n"
+    )
+
+    def _check(self, lean: str) -> audit_spec.DroppedContractsReport:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = self._write_case(
+                Path(tmp), self._clean_metadata(), lean_text=lean
+            )
+            return audit_spec.check_dropped_contracts(p)
+
+    def _assert_code(self, lean: str, code: str, label: str) -> None:
+        res = self._check(lean)
+        self.assertFalse(res.passed, label)
+        self.assertFalse(res.infrastructure_error, (label, res.detail))
+        self.assertTrue(
+            any(f.code == code for f in res.findings), (label, res.findings)
+        )
+
+    def test_a2_kani5238_equality_proj_combinator_and_nonempty_bypasses(
+        self,
+    ) -> None:
+        attacks = {
+            "eq_false": self.CLEAN_LEAN.replace(
+                "(∀ i acc, loop_inv_sum i acc) ∧",
+                "(loop_inv_sum 0 0 = False) ∧",
+            ),
+            "false_eq": self.CLEAN_LEAN.replace(
+                "(∀ i acc, loop_inv_sum i acc) ∧",
+                "(False = loop_inv_sum 0 0) ∧",
+            ),
+            "eq_prefix_false": self.CLEAN_LEAN.replace(
+                "(∀ i acc, loop_inv_sum i acc) ∧",
+                "(Eq (loop_inv_sum 0 0) False) ∧",
+            ),
+            "prod_fst_drop": self.CLEAN_LEAN.replace(
+                self.CLAIM_HDR + self.CLAIM_BODY,
+                self.CLAIM_HDR
+                + "  pre_nonneg args mem0 →\n"
+                + "    Prod.fst (post_accum args mem0 ret mem1, "
+                + "loop_inv_sum 0 0) ∧\n"
+                + "    frame_caller_locals args mem0 ret mem1",
+            ),
+            "tuple_proj1_drop": self.CLEAN_LEAN.replace(
+                self.CLAIM_HDR + self.CLAIM_BODY,
+                self.CLAIM_HDR
+                + "  pre_nonneg args mem0 →\n"
+                + "    (post_accum args mem0 ret mem1, "
+                + "loop_inv_sum 0 0).1 ∧\n"
+                + "    frame_caller_locals args mem0 ret mem1",
+            ),
+            "list_len_mention": self.CLEAN_LEAN.replace(
+                "(∀ i acc, loop_inv_sum i acc) ∧",
+                "(List.length [loop_inv_sum 0 0] = 1) ∧",
+            ),
+            "flip_const_drop": self.CLEAN_LEAN.replace(
+                self.CLAIM_HDR + self.CLAIM_BODY,
+                self.CLAIM_HDR
+                + "  pre_nonneg args mem0 →\n"
+                + "    flip Function.const (loop_inv_sum 0 0) "
+                + "(post_accum args mem0 ret mem1) ∧\n"
+                + "    frame_caller_locals args mem0 ret mem1",
+            ),
+            "ite_true_drop": self.CLEAN_LEAN.replace(
+                self.CLAIM_HDR + self.CLAIM_BODY,
+                self.CLAIM_HDR
+                + "  pre_nonneg args mem0 →\n"
+                + "    ite true (post_accum args mem0 ret mem1) "
+                + "(loop_inv_sum 0 0) ∧\n"
+                + "    frame_caller_locals args mem0 ret mem1",
+            ),
+            "nonempty_imp": self.CLEAN_LEAN.replace(
+                "(∀ i acc, loop_inv_sum i acc) ∧",
+                "Nonempty (loop_inv_sum 0 0 → loop_inv_sum 0 0) ∧",
+            ),
+        }
+        for label, lean in attacks.items():
+            self._assert_code(lean, "kani5238_clause_not_asserted", label)
+
+    def test_a2_veil226_proj_flip_exists_em_mem_le_and_pipe_precedence(
+        self,
+    ) -> None:
+        attacks = {
+            "prod_fst_drop_m1": (
+                "def post_accum (args : List Value) (mem0 : Memory) "
+                "(ret : Value) (mem1 : Memory) : Prop :=\n"
+                "  Prod.fst (ret = args.headD ret, "
+                "mem1.callerLocals = mem0.callerLocals)"
+            ),
+            "tuple_proj1_drop_m1": (
+                "def post_accum (args : List Value) (mem0 : Memory) "
+                "(ret : Value) (mem1 : Memory) : Prop :=\n"
+                "  (ret = args.headD ret, "
+                "mem1.callerLocals = mem0.callerLocals).1"
+            ),
+            "flip_const_drop_m1": (
+                "def post_accum (args : List Value) (_mem0 : Memory) "
+                "(ret : Value) (mem1 : Memory) : Prop :=\n"
+                "  flip Function.const mem1 (ret = args.headD ret)"
+            ),
+            "exists_alias_blind": (
+                "def post_accum (args : List Value) (_mem0 : Memory) "
+                "(ret : Value) (mem1 : Memory) : Prop :=\n"
+                "  ∃ x : Memory, x = mem1 ∧ ret = args.headD ret"
+            ),
+            "bool_em": (
+                "def post_accum (args : List Value) (_mem0 : Memory) "
+                "(ret : Value) (mem1 : Memory) : Prop :=\n"
+                "  ret = args.headD ret ∧ "
+                "(mem1.callees.isEmpty = true ∨ mem1.callees.isEmpty = false)"
+            ),
+            "list_mem_self": (
+                "def post_accum (args : List Value) (_mem0 : Memory) "
+                "(ret : Value) (mem1 : Memory) : Prop :=\n"
+                "  ret = args.headD ret ∧ mem1 ∈ [mem1]"
+            ),
+            "nat_le_succ": (
+                "def post_accum (args : List Value) (_mem0 : Memory) "
+                "(ret : Value) (mem1 : Memory) : Prop :=\n"
+                "  ret = args.headD ret ∧ "
+                "mem1.callerLocals.length ≤ mem1.callerLocals.length + 1"
+            ),
+            # Unparenthesized `|>` binds tighter than `∨`: left arm is blind.
+            "disj_unparen_pipe": (
+                "def check_mem (m : Memory) : Prop := m.callerLocals = []\n"
+                "def post_accum (args : List Value) (_mem0 : Memory) "
+                "(ret : Value) (mem1 : Memory) : Prop :=\n"
+                "  ret = args.headD ret ∨ mem1 |> check_mem"
+            ),
+        }
+        for label, bad_post in attacks.items():
+            self._assert_code(
+                self.CLEAN_LEAN.replace(self.POST, bad_post),
+                "veil226_ambient_memory_ignored",
+                label,
+            )
+
+        # Positive controls: `∧` + unparenthesized `|>`, real `∃` constraint,
+        # and `.1` selecting the `mem1`-constraining element all pass.
+        good_posts = {
+            "conj_unparen_pipe": (
+                "def check_mem (m : Memory) : Prop := m.callerLocals = []\n"
+                "def post_accum (args : List Value) (_mem0 : Memory) "
+                "(ret : Value) (mem1 : Memory) : Prop :=\n"
+                "  ret = args.headD ret ∧ mem1 |> check_mem"
+            ),
+            "exists_real_mem1": (
+                "def post_accum (args : List Value) (mem0 : Memory) "
+                "(ret : Value) (mem1 : Memory) : Prop :=\n"
+                "  ∃ x : Memory, x = mem1 ∧ "
+                "x.callerLocals = mem0.callerLocals ∧ ret = args.headD ret"
+            ),
+            "tuple_proj1_real_mem1": (
+                "def post_accum (args : List Value) (mem0 : Memory) "
+                "(ret : Value) (mem1 : Memory) : Prop :=\n"
+                "  (mem1.callerLocals = mem0.callerLocals, "
+                "ret = args.headD ret).1"
+            ),
+        }
+        for label, ok_post in good_posts.items():
+            res = self._check(self.CLEAN_LEAN.replace(self.POST, ok_post))
+            self.assertTrue(res.passed, (label, res.findings))
+
+
+class LiveA2KernelAlgebraAndCalleesLockTests(unittest.TestCase):
+    """A2: live Lean + `bwrap` tests for algebraic/Bool-EM/one-point-`∃`/
+    `Nonempty Subtype` vacuity checks and `--spec-callees` origin locking."""
+
+    A2_BYPASS_POSTS = {
+        "bool_em": (
+            "fun _ _ _ m => m.callees.isEmpty = true ∨ "
+            "m.callees.isEmpty = false",
+            "trivially-True",
+        ),
+        "list_mem_self": (
+            "fun _ _ r _ => r ∈ [r]",
+            "trivially-True",
+        ),
+        "append_nil": (
+            "fun _ _ _ m => m.callerLocals ++ [] = m.callerLocals",
+            "trivially-True",
+        ),
+        "nat_le_add": (
+            "fun _ _ _ m => m.callerLocals.length ≤ "
+            "m.callerLocals.length + 1",
+            "trivially-True",
+        ),
+        "nonempty_subtype": (
+            "fun _ _ r _ => Nonempty { x : Value // x = r }",
+            "trivially-True",
+        ),
+        "exists_eq_and_true": (
+            "fun _ _ r _ => ∃ x : Value, x = r ∧ True",
+            "trivially-True",
+        ),
+        "beq_refl": (
+            "fun _ _ _ m => (m.callees.isEmpty == m.callees.isEmpty) = true",
+            "trivially-True",
+        ),
+        "exists_blind": (
+            "fun a _ r _ => ∃ x : Value, x = r ∧ a = [u32Val 4294967295]",
+            "output-blind",
+        ),
+    }
+
+    def test_live_a2_algebraic_bool_em_exists_and_nonempty_rejected(
+        self,
+    ) -> None:
+        sandbox = _require_bwrap(self)
+        lean_bin = _require_real_lean(self)
+        lean_lib = _require_prebuilt_lean_lib(self)
+        all_posts = {
+            **{k: v[0] for k, v in self.A2_BYPASS_POSTS.items()},
+            "valid_exists_real": (
+                "fun _ _ r _ => ∃ x : Value, x = r ∧ x = u32Val 42"
+            ),
+        }
+        src = _V2026_SHARED_PREAMBLE
+        for tag, post in all_posts.items():
+            src += f"""
+def post_{tag} : List Value → Memory → Value → Memory → Prop := {post}
+def NegativeRefute.r_{tag} :
+    ConcreteRefuteWitness addOneMutUb [] addOnePreOvf post_{tag} :=
+  .execFault 8 [u32Val 4294967295] (initMemoryOfBody addOneMutUb) .ub []
+    rfl rfl rfl ⟨⟨4294967295, Nat.le_of_ble_eq_true rfl, rfl⟩, True.intro⟩
+    (rootEntryMemoryForProgram_nil
+      (rootEntryMemoryFor_initMemoryOfBody (body := addOneMutUb) rfl True.intro))
+    rfl rfl
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            stage = audit_spec._LeanStage(
+                sandbox=sandbox,
+                lean_bin=lean_bin,
+                stage_dir=Path(tmp) / "stage",
+                lean_memory_mb=None,
+                timeout=300.0,
+                extra_ro_libs=(lean_lib,),
+            )
+            stage.lib_dir.mkdir(parents=True)
+            sdir = stage.stage_dir / "src"
+            sdir.mkdir()
+            neg_src = sdir / "NegativeRefute.lean"
+            neg_src.write_text(src, encoding="utf-8")
+            c_err, _ = stage.compile_classified(
+                module="NegativeRefute",
+                src=neg_src,
+                root=sdir,
+                overwrite=False,
+            )
+            self.assertIsNone(c_err, c_err)
+
+            for tag, (_, want_sub) in self.A2_BYPASS_POSTS.items():
+                parsed, err, is_sem = audit_spec._run_witness_inspector(
+                    stage=stage,
+                    module_name="NegativeRefute",
+                    decl=f"NegativeRefute.r_{tag}",
+                    inspector_spec=("negative_refute", "refute"),
+                    user_module="NegativeRefute",
+                    allow_transitive_lean=True,
+                )
+                self.assertIsNone(parsed, tag)
+                self.assertTrue(is_sem, (tag, err))
+                self.assertIn(want_sub, err, tag)
+
+            parsed_ok, err_ok, is_sem_ok = audit_spec._run_witness_inspector(
+                stage=stage,
+                module_name="NegativeRefute",
+                decl="NegativeRefute.r_valid_exists_real",
+                inspector_spec=("negative_refute", "refute"),
+                user_module="NegativeRefute",
+                allow_transitive_lean=True,
+            )
+            self.assertIsNotNone(parsed_ok, err_ok)
+            self.assertFalse(is_sem_ok)
+
+    def test_live_a2_spec_callees_origin_locking(self) -> None:
+        sandbox = _require_bwrap(self)
+        lean_bin = _require_real_lean(self)
+        lean_lib = _require_prebuilt_lean_lib(self)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            spec_lib = _compile_shared_spec_lib(
+                root / "spec_stage",
+                sandbox,
+                lean_bin,
+                lean_lib,
+                extra_src=(
+                    "\ndef sharedCallees : List CapturedMir := []\n"
+                    "def otherCallees : List CapturedMir := []\n"
+                ),
+            )
+            neg_ok = root / "neg_ok.lean"
+            neg_bad = root / "neg_bad.lean"
+            tmpl = (
+                "prelude\nimport Anneal.Diag.ConcreteRefuteV2026\n"
+                "import SharedSpec\n"
+                "open Trusted.MirSemantics\n"
+                "open Anneal.Diag.ConcreteRefuteV2026\n"
+                "def NegativeRefute.refute :\n"
+                "    ConcreteRefuteWitness addOneMutWrong {callees} "
+                "addOnePre addOnePost :=\n"
+                "  .execReturn 8 [u32Val 41] (initMemoryOfBody addOneGood)\n"
+                "    (u32Val 43) (initMemoryOfBody addOneGood) []\n"
+                "    rfl rfl rfl ⟨⟨41, Nat.le_of_ble_eq_true rfl, rfl⟩, "
+                "True.intro⟩\n"
+                "    (rootEntryMemoryForProgram_nil\n"
+                "      (rootEntryMemoryFor_initMemoryOfBody "
+                "(body := addOneMutWrong) rfl True.intro))\n"
+                "    rfl rfl\n"
+                "    (fun hPost => u32Val_ne_of_beq_false (a := 43) (b := 42) "
+                "rfl hPost.2)\n"
+            )
+            neg_ok.write_text(
+                tmpl.format(callees="sharedCallees"),
+                encoding="utf-8",
+            )
+            neg_bad.write_text(
+                tmpl.format(callees="otherCallees"),
+                encoding="utf-8",
+            )
+            res_ok = audit_spec.audit_negative_refute(
+                refute_path=neg_ok,
+                decl="NegativeRefute.refute",
+                kind="refute",
+                lean_lib=lean_lib,
+                extra_lean_libs=(spec_lib,),
+                lean_bin=lean_bin,
+                sandbox=sandbox,
+                allowed_user_imports=frozenset({"SharedSpec"}),
+                timeout=300.0,
+                spec_pre="addOnePre@SharedSpec",
+                spec_post="addOnePost@SharedSpec",
+                spec_body="addOneGood@SharedSpec",
+                spec_callees="sharedCallees@SharedSpec",
+            )
+            self.assertTrue(res_ok.passed, res_ok.detail)
+            res_bad = audit_spec.audit_negative_refute(
+                refute_path=neg_bad,
+                decl="NegativeRefute.refute",
+                kind="refute",
+                lean_lib=lean_lib,
+                extra_lean_libs=(spec_lib,),
+                lean_bin=lean_bin,
+                sandbox=sandbox,
+                allowed_user_imports=frozenset({"SharedSpec"}),
+                timeout=300.0,
+                spec_pre="addOnePre@SharedSpec",
+                spec_post="addOnePost@SharedSpec",
+                spec_body="addOneGood@SharedSpec",
+                spec_callees="sharedCallees@SharedSpec",
+            )
+            self.assertFalse(res_bad.passed, res_bad.detail)
+            self.assertTrue(res_bad.infrastructure_error, res_bad.detail)
+            self.assertIn("do not match expected sharedCallees@SharedSpec", res_bad.detail)
+
+
 if __name__ == "__main__":
     unittest.main()
