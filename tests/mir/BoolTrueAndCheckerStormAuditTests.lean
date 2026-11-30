@@ -1637,6 +1637,60 @@ t0 = time.monotonic(); got = codes(x.raw()); dt = time.monotonic() - t0
 if 'v3_analysis_budget_exceeded' not in got or dt > 10.0:
     FAILS.append(f'b2_context_explosion_dos: {got} in {dt:.2f}s')
 
+# ---------------- A2 hardening regressions ----------------
+# V2: function type alias & let-before-forall in axiom type
+x, nat, _ = nat_s1_s2(); t1 = x.sort(x.succ(0))
+x.defn('FnAlias', t1, x.pi(nat, x.c('S2'))); ax(x, 'mkAx', x.c('FnAlias'))
+x.defn('bad', nat, x.proj('S1', 0, x.app(x.c('mkAx'), x.c('Nat.zero'))))
+expect('a2_fn_type_alias', x.raw(), 'v2_proj_integrity')
+x, nat, _ = nat_s1_s2(); t1 = x.sort(x.succ(0))
+ax(x, 'mkAx', x.let(t1, nat, x.pi(x.bv(0), x.c('S2'))))
+x.defn('bad', nat, x.proj('S1', 0, x.app(x.c('mkAx'), x.c('Nat.zero'))))
+expect('a2_let_before_forall_type', x.raw(), 'v2_proj_integrity')
+# V2: 4200-hop binder type alias fails closed on exhaustion
+x, nat, _ = nat_s1_s2(); t1 = x.sort(x.succ(0))
+x.defn('T0', t1, x.c('S2'))
+for i in range(1, 4200):
+    x.defn(f'T{i}', t1, x.c(f'T{i - 1}'))
+x.defn('bad', x.pi(x.c('T4199'), nat), x.lam(x.c('T4199'), x.proj('S1', 0, x.bv(0))))
+expect('a2_4200hop_type_alias_exhausted', x.raw(), 'v2_proj_integrity')
+# V2: 150-layer mdata in axiom type & 260-layer mdata in applied lambda
+x, nat, _ = nat_s1_s2(); ty = x.pi(nat, x.c('S2'))
+for _ in range(150):
+    ty = x.mdata(ty)
+ax(x, 'mkAx', ty)
+x.defn('bad', nat, x.proj('S1', 0, x.app(x.c('mkAx'), x.c('Nat.zero'))))
+expect('a2_150_mdata_axiom_type', x.raw(), 'v2_proj_integrity')
+x, nat, mk2 = nat_s1_s2(); fn = x.lam(x.c('S1'), x.proj('S1', 0, x.bv(0)))
+for _ in range(260):
+    fn = x.mdata(fn)
+x.defn('bad', nat, x.app(fn, mk2))
+expect('a2_260_mdata_peel_lam', x.raw(), 'v2_proj_integrity')
+# V2: direct proj on natVal, strVal, lam, and sort
+for lbl, mk_sc in (
+    ('nat', lambda x, nat: x.e('natVal', '0')),
+    ('str', lambda x, nat: x.e('strVal', 'hi')),
+    ('lam', lambda x, nat: x.lam(nat, x.bv(0))),
+    ('sort', lambda x, nat: x.sort(x.succ(0))),
+):
+    x, nat, _ = nat_s1_s2()
+    x.defn('bad', nat, x.proj('S1', 0, mk_sc(x, nat)))
+    expect('a2_proj_non_ind_' + lbl, x.raw(), 'v2_proj_integrity')
+# V2: lie-typed letE aliasing an S2 binder or S2 axiom as S1
+x, nat, _ = nat_s1_s2()
+x.defn('bad', x.pi(x.c('S2'), nat), x.lam(x.c('S2'), x.let(x.c('S1'), x.bv(0), x.proj('S1', 0, x.bv(0)))))
+expect('a2_lie_typed_let_binder', x.raw(), 'v2_proj_integrity')
+x, nat, _ = nat_s1_s2(); ax(x, 'axS2', x.c('S2'))
+x.defn('bad', nat, x.let(x.c('S1'), x.c('axS2'), x.proj('S1', 0, x.bv(0))))
+expect('a2_lie_typed_let_axiom', x.raw(), 'v2_proj_integrity')
+# V2: projection of a projection on a binder (`S3.mk : S2 -> S3`)
+x, nat, _ = nat_s1_s2(); t1 = x.sort(x.succ(0))
+x.ind('S3', t1, [('S3.mk', x.pi(x.c('S2'), x.c('S3')), 1)])
+x.defn('bad', x.pi(x.c('S3'), nat), x.lam(x.c('S3'), x.proj('S1', 0, x.proj('S3', 0, x.bv(0)))))
+expect('a2_proj_of_proj_binder', x.raw(), 'v2_proj_integrity')
+# V3: float overflow `1e1000` -> inf rejected by parse_float
+expect('a2_float_overflow_inf', b'{"meta":{"x":1e1000}}\n', 'v3_non_canonical_int')
+
 # ---------------- Real lean4export prefix: 0 findings, low latency --------
 real = open(sys.argv[1], 'rb').read()
 best = min((lambda t: (ct.validate_export_ndjson_strict(real), time.monotonic() - t)[1])(time.monotonic()) for _ in range(3))

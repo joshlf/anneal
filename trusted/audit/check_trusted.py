@@ -8855,6 +8855,7 @@ def validate_export_ndjson_strict(
     level_params_used: dict[int, frozenset[tuple[tuple[str, str | int], ...]]] = {0: frozenset()}
 
     exprs: dict[int, tuple[object, ...]] = {}
+    mdata_target: dict[int, int] = {}
     expr_has_unnorm_imax: dict[int, bool] = {}
     expr_has_any_imax: dict[int, bool] = {}
     expr_has_proj: dict[int, bool] = {}
@@ -9023,15 +9024,8 @@ def validate_export_ndjson_strict(
                     f"{_export_name_str(exact_name)} must be monomorphic constructor #{expected_cidx} of Bool with type Bool",
                 )
 
-    def unwrap_mdata(eid: int, limit: int = 128) -> int:
-        cur = eid
-        for _ in range(limit):
-            node = exprs.get(cur)
-            if node is not None and node[0] == "mdata":
-                cur = node[1]
-            else:
-                break
-        return cur
+    def unwrap_mdata(eid: int) -> int:
+        return mdata_target.get(eid, eid)
 
     def register_decl(
         kind: str,
@@ -9200,6 +9194,12 @@ def validate_export_ndjson_strict(
     def _reject_const(token: str) -> object:
         raise _NonCanonicalJsonNumber(token)
 
+    def _strict_parse_float(token: str) -> float:
+        val = float(token)
+        if val != val or val in (float("inf"), float("-inf")):
+            raise _NonCanonicalJsonNumber(token)
+        return val
+
     stream_lf_terminated = text.endswith("\n")
     for lineno, raw_line in enumerate(raw_lines, 1):
         # Only a CR immediately followed by LF is a line terminator; a CR at
@@ -9231,7 +9231,12 @@ def validate_export_ndjson_strict(
             return out
 
         try:
-            obj = json.loads(line, object_pairs_hook=_pairs_hook, parse_constant=_reject_const)
+            obj = json.loads(
+                line,
+                object_pairs_hook=_pairs_hook,
+                parse_constant=_reject_const,
+                parse_float=_strict_parse_float,
+            )
         except _NonCanonicalJsonNumber as err:
             add_finding("v3_non_canonical_int", lineno, f"non-canonical JSON numeric constant: {err}")
             continue
@@ -9531,6 +9536,7 @@ def validate_export_ndjson_strict(
                 if inner is None:
                     continue
                 exprs[eid] = ("mdata", inner)
+                mdata_target[eid] = mdata_target.get(inner, inner)
                 expr_has_unnorm_imax[eid] = expr_has_unnorm_imax[inner]
                 expr_has_any_imax[eid] = expr_has_any_imax[inner]
                 expr_has_proj[eid] = expr_has_proj[inner]
@@ -9918,8 +9924,14 @@ def validate_export_ndjson_strict(
                 term, env = stack[len(stack) - 1 - pos]  # type: ignore[assignment]
                 stack = saved
                 continue
-            if frames and (k == "natVal" or (k == "strVal" and frames[-1][0] != (("str", "String"),))):
-                result = ("mismatch", f"projection of {_export_name_str(frames[-1][0])} applied to a {k} literal")
+            if frames and (
+                k in ("natVal", "lam", "forallE", "sort")
+                or (k == "strVal" and frames[-1][0] != (("str", "String"),))
+            ):
+                result = ("mismatch", f"projection of {_export_name_str(frames[-1][0])} applied to a non-inductive {k}")
+                break
+            if not frames and k in ("natVal", "strVal", "lam", "forallE", "sort"):
+                result = ("whnf_kind", k)
                 break
             result = ("other",)
             break
@@ -10565,6 +10577,13 @@ def validate_export_ndjson_strict(
                         )
                     elif red[0] == "mismatch":
                         add_finding("v2_proj_integrity", lineno, str(red[1]))
+                    elif red[0] == "whnf_kind":
+                        wk = red[1]
+                        if wk != "strVal" or ty_ex != (("str", "String"),):
+                            add_finding(
+                                "v2_proj_integrity", lineno,
+                                f"projection of {_export_name_str(ty_ex)} applied to non-inductive {wk}",
+                            )
                     elif red[0] == "const":
                         sc_ex = red[1]
                         if sc_ex in ctors and names[ctors[sc_ex][1]["induct"]] != ty_ex:
@@ -10662,19 +10681,94 @@ def validate_export_ndjson_strict(
             else:
                 loose_range[eid] = 0
 
-        def type_head_inductive(ty_eid: int | None, nargs: int) -> tuple[tuple[str, str | int], ...] | None:
+        pi_memo: dict[tuple[int, int], tuple[object, ...]] = {}
+
+        def peel_pi_type(ty_eid: int | None, nargs: int) -> tuple[object, ...]:
+            """Weak-head reduce `ty_eid`, peeling `nargs` `forallE` binders
+            through `mdata`, `letE`, beta, and `def` aliases.
+
+            Returns `("ind", name)`, `("exhausted",)`, or `("other",)`.
+            """
             if ty_eid is None:
-                return None
-            cur = ty_eid
-            for _ in range(nargs):
-                node = exprs.get(unwrap_mdata(cur))
-                if node is None or node[0] != "forallE":
-                    return None
-                cur = node[3]
-            red = reduce_head(cur)
-            if red[0] == "const" and red[1] in inductives:
-                return red[1]  # type: ignore[return-value]
-            return None
+                return ("other",)
+            mkey = (ty_eid, nargs)
+            hit = pi_memo.get(mkey)
+            if hit is not None:
+                return hit
+            term = ty_eid
+            env: tuple[object, ...] | None = None
+            stack: list[tuple[int, object]] = []
+            seen_non_safe: set[tuple[tuple[str, str | int], ...]] = set()
+            remaining = nargs
+            fuel = 0
+            fuel_cap = min(_REDUCE_FUEL, max(0, work_limit - work_used))
+            res: tuple[object, ...] = ("exhausted",)
+            while fuel < fuel_cap:
+                fuel += 1
+                term = unwrap_mdata(term)
+                node = exprs.get(term)
+                if node is None:
+                    res = ("other",)
+                    break
+                k = node[0]
+                if k == "app":
+                    stack.append((node[2], env))
+                    term = node[1]
+                    continue
+                if k == "lam" and stack:
+                    env = (stack.pop(), env, (env[2] if env is not None else 0) + 1)
+                    term = node[3]
+                    continue
+                if k == "letE":
+                    env = ((node[3], env), env, (env[2] if env is not None else 0) + 1)
+                    term = node[4]
+                    continue
+                if k == "forallE" and not stack and remaining > 0:
+                    remaining -= 1
+                    env = (None, env, (env[2] if env is not None else 0) + 1)
+                    term = node[3]
+                    continue
+                if k == "bvar":
+                    idx = node[1]
+                    depth = env[2] if env is not None else 0
+                    if idx < depth:
+                        cur_env = env
+                        for _ in range(idx):
+                            cur_env = cur_env[1]  # type: ignore[index]
+                        fuel += idx
+                        bound = cur_env[0]  # type: ignore[index]
+                        if bound is None:
+                            res = ("other",)
+                            break
+                        term, env = bound  # type: ignore[misc]
+                        continue
+                    res = ("other",)
+                    break
+                if k == "const":
+                    cex = names[node[1]]
+                    dent = defs.get(cex)
+                    if dent is not None:
+                        safety = dent[1].get("safety", "safe")
+                        if safety == "safe":
+                            term = dent[1]["value"]
+                            env = None
+                            continue
+                        if cex not in seen_non_safe:
+                            seen_non_safe.add(cex)
+                            term = dent[1]["value"]
+                            env = None
+                            continue
+                    if remaining == 0 and cex in inductives:
+                        res = ("ind", cex)
+                        break
+                    res = ("other",)
+                    break
+                res = ("other",)
+                break
+            if not charge(fuel + 1):
+                res = ("exhausted",)
+            pi_memo[mkey] = res
+            return res
 
         # Binder contexts are interned linked lists: id -> (type, parent id).
         ctx_nodes: list[tuple[int, int]] = []
@@ -10696,6 +10790,56 @@ def validate_export_ndjson_strict(
                 ty_eid, cur = ctx_nodes[cur]
                 out.append(ty_eid)
             return tuple(out)
+
+        def struct_field_type(ind_ex: tuple[tuple[str, str | int], ...], fidx: int) -> int | None:
+            """Closed declared type of field `fidx` of a structure inductive,
+            or `None` when the field type depends on parameters/earlier fields."""
+            iv_entry = inductives.get(ind_ex)
+            if iv_entry is None:
+                return None
+            iv = iv_entry[1]
+            if len(iv["ctors"]) != 1 or iv["numIndices"] != 0:
+                return None
+            c_ex = names[iv["ctors"][0]]
+            cv_entry = ctors.get(c_ex)
+            if cv_entry is None:
+                return None
+            cv = cv_entry[1]
+            if fidx >= cv["numFields"]:
+                return None
+            _, doms = peel_foralls(cv["type"], cv["numParams"] + fidx + 1)
+            if len(doms) != cv["numParams"] + fidx + 1:
+                return None
+            fty = doms[-1]
+            if loose_range.get(fty, 1) != 0:
+                return None
+            return fty
+
+        def infer_scrut_inductive(scrut_eid: int, cid: int) -> tuple[object, ...]:
+            red = reduce_head(scrut_eid)
+            if red[0] == "exhausted":
+                return ("exhausted",)
+            if red[0] == "mismatch":
+                return red
+            if red[0] == "const":
+                cex = red[1]
+                if cex in ctors:
+                    return ("ind", names[ctors[cex][1]["induct"]])  # type: ignore[index]
+                return peel_pi_type(decl_type_root.get(cex), red[2])  # type: ignore[arg-type]
+            if red[0] == "loose":
+                binder = ctx_prefix(cid, red[1] + 1)  # type: ignore[operator]
+                if len(binder) == red[1] + 1:  # type: ignore[operator]
+                    return peel_pi_type(binder[-1], red[2])  # type: ignore[arg-type]
+                return ("other",)
+            # Stuck projection of a binder/axiom: inspect the structure's
+            # declared non-dependent field type.
+            unwrapped = unwrap_mdata(scrut_eid)
+            snode = exprs.get(unwrapped)
+            if snode is not None and snode[0] == "proj":
+                fty = struct_field_type(names[snode[1]], snode[2])
+                if fty is not None:
+                    return peel_pi_type(fty, 0)
+            return ("other",)
 
         proj_seen: set[tuple[int, tuple[int, ...]]] = set()
         type_walk_ok = True
@@ -10723,19 +10867,20 @@ def validate_export_ndjson_strict(
                 if nk == "proj":
                     ty_ex = names[node[1]]
                     if ty_ex in inductives:
-                        red = reduce_head(node[3])
-                        found: tuple[tuple[str, str | int], ...] | None = None
-                        if red[0] == "const" and red[1] not in ctors:
-                            found = type_head_inductive(decl_type_root.get(red[1]), red[2])  # type: ignore[arg-type]
-                        elif red[0] == "loose":
-                            binder = ctx_prefix(cid, red[1] + 1)  # type: ignore[operator]
-                            if len(binder) == red[1] + 1:  # type: ignore[operator]
-                                found = type_head_inductive(binder[-1], red[2])  # type: ignore[arg-type]
-                        if found is not None and found != ty_ex:
+                        res = infer_scrut_inductive(node[3], cid)
+                        if res[0] == "exhausted":
+                            add_finding(
+                                "v2_proj_integrity", lineno,
+                                f"projection type check of {_export_name_str(ty_ex)} in "
+                                f"{_export_name_str(decl_ex)} exhausted fuel",
+                            )
+                        elif res[0] == "mismatch":
+                            add_finding("v2_proj_integrity", lineno, str(res[1]))
+                        elif res[0] == "ind" and res[1] != ty_ex:
                             add_finding(
                                 "v2_proj_integrity", lineno,
                                 f"projection of {_export_name_str(ty_ex)} in {_export_name_str(decl_ex)} "
-                                f"applied to a term of type {_export_name_str(found)}",
+                                f"applied to a term of type {_export_name_str(res[1])}",
                             )
                     tstack.append((node[3], cid))
                 elif nk == "app":
@@ -10747,9 +10892,33 @@ def validate_export_ndjson_strict(
                     tstack.append((node[2], cid))
                     tstack.append((node[3], ctx_push(node[2], cid)))
                 elif nk == "letE":
+                    ty_res = peel_pi_type(node[2], 0)
+                    val_res = infer_scrut_inductive(node[3], cid)
+                    if ty_res[0] == "exhausted" or val_res[0] == "exhausted":
+                        add_finding(
+                            "v2_proj_integrity", lineno,
+                            f"let-binding type check in {_export_name_str(decl_ex)} exhausted fuel",
+                        )
+                    elif val_res[0] == "mismatch":
+                        add_finding("v2_proj_integrity", lineno, str(val_res[1]))
+                    elif ty_res[0] == "ind" and val_res[0] == "ind" and ty_res[1] != val_res[1]:
+                        add_finding(
+                            "v2_proj_integrity", lineno,
+                            f"let binding in {_export_name_str(decl_ex)} declares "
+                            f"{_export_name_str(ty_res[1])} but value has type {_export_name_str(val_res[1])}",
+                        )
+                    pushed_ty = node[2]
+                    if ty_res[0] != "ind":
+                        vred = reduce_head(node[3])
+                        if vred[0] == "loose" and vred[2] == 0:
+                            vbind = ctx_prefix(cid, vred[1] + 1)  # type: ignore[operator]
+                            if len(vbind) == vred[1] + 1:  # type: ignore[operator]
+                                pushed_ty = vbind[-1]
+                        elif vred[0] == "const" and vred[2] == 0 and vred[1] not in ctors:
+                            pushed_ty = decl_type_root.get(vred[1], node[2])  # type: ignore[arg-type]
                     tstack.append((node[2], cid))
                     tstack.append((node[3], cid))
-                    tstack.append((node[4], ctx_push(node[2], cid)))
+                    tstack.append((node[4], ctx_push(pushed_ty, cid)))
             if type_walk_ok and not charge(steps):
                 type_walk_ok = False
         if not type_walk_ok:
