@@ -2002,10 +2002,96 @@ theorem canary_sampleRigidTys_cover_all_constructors :
     (sampleRigidTys.take 21).map rigidTyTag =
       [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20] := rfl
 
+/-- Upper-triangular check of a binary boolean predicate over a list
+(diagonal + pairs `(i, j)` with `i < j`; `List.foldr`, zero `._unsafe_rec`). -/
+def checkUpperByAux {α : Type} (p : α → α → Bool) (xs : List α) : Bool × List α :=
+  List.foldr
+    (fun x (acc : Bool × List α) =>
+      (p x x && (acc.2.all (fun y => p x y) && acc.1), x :: acc.2))
+    (true, []) xs
+
+def checkUpperBy {α : Type} (p : α → α → Bool) (xs : List α) : Bool :=
+  (checkUpperByAux p xs).1
+
+private theorem checkUpperByAux_snd {α : Type} (p : α → α → Bool) :
+    ∀ xs : List α, (checkUpperByAux p xs).2 = xs
+  | [] => rfl
+  | x :: rest => congrArg (List.cons x) (checkUpperByAux_snd p rest)
+
+private theorem list_all_iff {α : Type} (f : α → Bool) :
+    ∀ xs : List α, xs.all f = true ↔ ∀ x, x ∈ xs → f x = true
+  | [] => ⟨(fun _ _ h => nomatch h), (fun _ => rfl)⟩
+  | x :: xs => by
+    have ih := list_all_iff f xs
+    refine ⟨fun h y hy => ?_, fun h => ?_⟩
+    · have h' : (f x && xs.all f) = true := h
+      cases hy with
+      | head => exact band_true_left h'
+      | tail _ hy' => exact ih.mp (band_true_right h') y hy'
+    · show (f x && xs.all f) = true
+      exact band_true_intro (h x (List.Mem.head _)) (ih.mpr (fun y hy => h y (List.Mem.tail _ hy)))
+
+private theorem checkUpperBy_sound {α : Type} {p : α → α → Bool}
+    (hSymm : ∀ x y, p x y = p y x) :
+    ∀ {xs : List α}, checkUpperBy p xs = true → ∀ x y, x ∈ xs → y ∈ xs → p x y = true
+  | [], _, _, _, hx, _ => nomatch hx
+  | a :: rest, h, x, y, hx, hy => by
+    have h' : (p a a && ((checkUpperByAux p rest).2.all (fun z => p a z) &&
+        checkUpperBy p rest)) = true := h
+    rw [checkUpperByAux_snd p rest] at h'
+    have hDiag := band_true_left h'
+    have hRest := band_true_right h'
+    have hRow := (list_all_iff (fun z => p a z) rest).mp (band_true_left hRest)
+    have hSub := checkUpperBy_sound hSymm (band_true_right hRest)
+    cases hx with
+    | head =>
+      cases hy with
+      | head => exact hDiag
+      | tail _ hy' => exact hRow y hy'
+    | tail _ hx' =>
+      cases hy with
+      | head => rw [hSymm x a]; exact hRow x hx'
+      | tail _ hy' => exact hSub x y hx' hy'
+
+/-- Upper-triangular reflection check for `rigidTyBeqAt 3` across all 45 sample
+types (`1035` pairs, `rfl` within 5000 heartbeats). -/
+theorem canary_sampleRigidTys_upper_beq :
+    checkUpperBy (fun ti tj => boolBeq (rigidTyBeqAt 3 ti.1 tj.1) (Nat.beq ti.2 tj.2))
+      (sampleRigidTys.zip (List.range sampleRigidTys.length)) = true := rfl
+
+/-- Upper-triangular reflection check for `rigidTyEqExact 3` across all 45
+sample types (`1035` pairs, `rfl` within 5000 heartbeats). -/
+theorem canary_sampleRigidTys_upper_exact :
+    checkUpperBy
+      (fun ti tj =>
+        match rigidTyEqExact 3 ti.1 tj.1 with
+        | some r => boolBeq r (Nat.beq ti.2 tj.2)
+        | none => false)
+      (sampleRigidTys.zip (List.range sampleRigidTys.length)) = true := rfl
+
 /-- All `45 × 45` sample pairs (all 21 constructors, pairwise distinct, plus
 single-field variants) are decided exactly by both `rigidTyBeqAt 3` and
-`rigidTyEqExact 3`, by kernel reduction. -/
-theorem canary_sampleRigidTys_pairwise : checkPairwiseMatrix 3 sampleRigidTys = true := rfl
+`rigidTyEqExact 3`, in BOTH argument orders (combining the two upper-triangular
+kernel reflection checks with `rigidTyBeqAt_symm` and `rigidTyEqExact_symm`). -/
+theorem canary_sampleRigidTys_pairwise : checkPairwiseMatrix 3 sampleRigidTys = true := by
+  unfold checkPairwiseMatrix
+  have hBeq := checkUpperBy_sound
+    (p := fun ti tj : RigidTy × Nat => boolBeq (rigidTyBeqAt 3 ti.1 tj.1) (Nat.beq ti.2 tj.2))
+    (fun x y => by
+      rw [rigidTyBeqAt_symm 3 x.1 y.1,
+        show Nat.beq x.2 y.2 = Nat.beq y.2 x.2 from natBeq_symm x.2 y.2])
+    canary_sampleRigidTys_upper_beq
+  have hExact := checkUpperBy_sound
+    (p := fun ti tj : RigidTy × Nat =>
+      match rigidTyEqExact 3 ti.1 tj.1 with
+      | some r => boolBeq r (Nat.beq ti.2 tj.2)
+      | none => false)
+    (fun x y => by
+      rw [rigidTyEqExact_symm 3 x.1 y.1,
+        show Nat.beq x.2 y.2 = Nat.beq y.2 x.2 from natBeq_symm x.2 y.2])
+    canary_sampleRigidTys_upper_exact
+  exact (list_all_iff _ _).mpr (fun ti hti => (list_all_iff _ _).mpr (fun tj htj =>
+    band_true_intro (hBeq ti tj hti htj) (hExact ti tj hti htj)))
 
 /-- Every sample fits in depth `3` (so `rigidTyBeqAt_iff_of_depth` and
 `rigidTyEqExact_complete` apply to it at `fuel = 3`), and the deepest has depth
