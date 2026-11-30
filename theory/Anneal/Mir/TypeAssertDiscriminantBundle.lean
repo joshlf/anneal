@@ -3653,6 +3653,52 @@ theorem tad_v06_scalar_field0_wider_fails_closed :
     readProjectedValueRaw [] (.scalar ⟨256, 4⟩)
       [.field 0 { kind := TadV06.rOrdering, layoutIdx := 0 }] = .unsupported := rfl
 
+/-- **V06 high-alignment ZST borrow of foreign slot with missing decls fails closed**:
+a `&Align64Zst` (`size = 0`, `align = 64`) pointing into `callerLocals` when
+`callStack = []` (so the target local's declaration and base alignment are unknown)
+must fail closed (`.unsupported`), never return `.valid`. -/
+theorem tad_v06_foreign_missing_decls_zst_align_fails_closed :
+    let body := TadV06.case58
+    let ptrVal : ProvenancePtr := { allocId := 1, offsetBytes := 0 }
+    let entry : BorrowEntry :=
+      { tag := 1, targetLocal := 0, targetProjection := .nil,
+        perm := .frozen, parentTag := .none, protector := .none,
+        rangeOffset := 0, rangeLen := 0, targetFrameDepth := 0 }
+    let initS := initMachineState body []
+    let s : MachineState :=
+      { frame := { initS.frame with locals := [] },
+        memory :=
+          { initS.memory with
+            borrows := [entry],
+            callerLocals := [.init (.scalar ⟨0, 1⟩)] } }
+    checkDiscriminantRefPtr s TadV06.rAlign64Zst (.ptr ptrVal 8)
+      body.localDecls body.layouts [] = .unsupported := rfl
+
+/-- **V06 `Option<!>` discriminant rejects non-`isize` destination as ABI UB**:
+`<Option<!> as DiscriminantKind>::Discriminant` is always `isize`, so a call with
+a `u8` destination faults with `.ub` (whereas the same call with an `isize`
+destination returns `0isize`). -/
+theorem tad_v06_option_never_dest_ty_abi_check :
+    let target : ResolvedCallTarget :=
+      { defPath := "core::intrinsics::discriminant_value", typeArgs := [TadV06.rOptionNever],
+        isIndirect := false }
+    let bodyBad := TadV06.case58
+    let initBad := initMachineState bodyBad []
+    let nodeBad := evalDiscriminantValueCall initBad target bodyBad.localDecls bodyBad.layouts
+      [] [.scalar ⟨1, 8⟩] initBad.frame.locals (TadV06.fLoc 0) 2
+    let bodyOk := TadV06.case101
+    let initOk := initMachineState bodyOk []
+    let nodeOk := evalDiscriminantValueCall initOk target bodyOk.localDecls bodyOk.layouts
+      [] [.scalar ⟨1, 8⟩] initOk.frame.locals (TadV06.fLoc 0) 2
+    ((match nodeBad with | .vis (.inl (.fail .ub)) _ => true | _ => false) = true ∧
+     (match nodeOk with
+      | .tau (.running s') =>
+        match Trusted.Sequence.get? s'.frame.locals 0 with
+        | .some (.init (.scalar ⟨0, 8⟩)) => true
+        | _ => false
+      | _ => false) = true) := by
+  decide +kernel
+
 end UniversalDisjointV06
 
 section UniversalDisjointV08
@@ -5056,6 +5102,7 @@ run_cmd do
       ``Trusted.Rustc.V2026_06_01.MirSemantics.discriminantVariantInhabited?,
       ``Trusted.Rustc.V2026_06_01.MirSemantics.readProjectedValueRaw,
       ``Trusted.Rustc.V2026_06_01.MirSemantics.finishDirectDiscriminantTag,
+      ``Trusted.Rustc.V2026_06_01.MirSemantics.globalRelocationsOverlap,
       ``Trusted.Rustc.V2026_06_01.MirSemantics.evalMultiVariantDiscriminantValue,
       ``Trusted.Rustc.V2026_06_01.MirSemantics.checkDiscriminantRefPtr,
       ``Trusted.Rustc.V2026_06_01.MirSemantics.evalDiscriminantValueCall,
@@ -5071,6 +5118,7 @@ run_cmd do
       ``Trusted.Rustc.V2026_08_01.MirSemantics.discriminantVariantInhabited?,
       ``Trusted.Rustc.V2026_08_01.MirSemantics.readProjectedValueRaw,
       ``Trusted.Rustc.V2026_08_01.MirSemantics.finishDirectDiscriminantTag,
+      ``Trusted.Rustc.V2026_08_01.MirSemantics.globalRelocationsOverlap,
       ``Trusted.Rustc.V2026_08_01.MirSemantics.evalMultiVariantDiscriminantValue,
       ``Trusted.Rustc.V2026_08_01.MirSemantics.checkDiscriminantRefPtr,
       ``Trusted.Rustc.V2026_08_01.MirSemantics.evalDiscriminantValueCall,

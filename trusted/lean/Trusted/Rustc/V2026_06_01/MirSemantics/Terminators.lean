@@ -4958,12 +4958,14 @@ def finishDirectDiscriminantTag
 Extract the raw tag bit pattern from a loaded direct-tagged enum value `v`:
 - `Value.scalar sc` of a scalar-ABI enum (`l.backendRepr = .scalar _` and
   `l.size = tagBytes`): returns `sc.bits` when `sc.sizeBytes = tagBytes` (width
-  mismatch is `.ub`);
+  mismatch or non-scalar ABI fails closed with `.unsupported`);
 - `Value.aggregate varIdx _`: checks `varIdx < length variantShapes` (`.ub`
   otherwise) and maps `varIdx` through `table?` (`.unsupported` without a
   table); payload fields are completely ignored so uninitialized payloads do
   not fault;
-- any other value (including an uninitialized value) is `.ub`.
+- `Value.uninit` faults with `.ub`;
+- `Value.ptr` and `Value.unit` fail closed with `.unsupported` (consistent with
+  `globalRelocationsOverlap` on global allocations).
 
 Reference (`compiler/rustc_const_eval/src/interpret/discriminant.rs` at commit
 `14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
@@ -5081,15 +5083,21 @@ handled uniformly):
      and read **only** the `tagBytes` at `ptrVal.offsetBytes + tagOff` via
      `readGlobalScalar` (uninitialized tag bytes -> `.ub`; payload bytes are
      never touched, even at non-zero `tagOff` such as `TagAt4`!);
-   - **Stack borrow (`.some entry`)**: run full Tree Borrows read UB check
+   - **Stack borrow (`.some entry`)**: reject dead or disabled borrow entries
+     (`.ub`); load the active or foreign frame slot (dead / uninitialized ->
+     `.ub`); verify alignment (`checkDiscriminantStackAlign`) and absolute
+     sub-range window bounds (`[entry.rangeOffset, entry.rangeOffset +
+     entry.rangeLen)` when `entry.rangeLen > 0`, `.ub` on OOB); resolve the
+     effective accessed projection (`entry.targetProjection` when
+     `ptrVal.offsetBytes = 0` and the borrowed place has type `T`, or
+     `[..., .constantIndex k]` for an exact-stride `[T; N]` element when
+     `ptrVal.offsetBytes > 0`, failing with `.ub` on OOB array index at root
+     and `.unsupported` otherwise); run full Tree Borrows read UB check
      (`hasTreeReadUB` over every entry in `s.memory.borrows`, including single
-     entries) and transition (`freezeTreeBorrowsOnReadAtProj`); load the active
-     or foreign frame slot (dead / uninitialized -> `.ub`); verify alignment
-     (`checkDiscriminantStackAlign`); project without rejecting uninitialized
-     payload fields (`readProjectedValueRaw` when `ptrVal.offsetBytes = 0` and the
-     borrowed place has type `T` itself, failing closed on any other place type, or
-     `evalStackThinPtrTypedDerefRead` for non-zero element offsets); extract
-     the tag (`readDirectDiscriminantTag`);
+     entries) and transition (`freezeTreeBorrowsOnReadAtProj`) at that
+     effective projection and sub-range; project without rejecting
+     uninitialized payload fields (`readProjectedValueRaw`); extract the tag
+     (`readDirectDiscriminantTag`);
 4. validate range FIRST, declared variant, and sound variant inhabitedness via
    `finishDirectDiscriminantTag`, then cast to `destBytes`.
 
@@ -5436,17 +5444,20 @@ def checkDiscriminantRefPtr
                   match Nat.ble align 1 with
                   | true => true
                   | false => Nat.beq (Nat.mod ptrVal.offsetBytes align) 0
-                let targetAlignOk : Bool :=
+                let targetAlignCheck : Option Bool :=
                   match Nat.ble align 1, get? targetDecls entry.targetLocal with
-                  | true, _ => true
+                  | true, _ => .some true
                   | false, .some decl =>
-                    checkTargetPlaceAlignWalk
-                      targetDecls targetLayouts align ptrVal.offsetBytes
-                      (.some decl.ty) rootValOpt .none entry.targetProjection
-                  | false, .none => true
-                match Bool.and offOk targetAlignOk with
-                | false => .ub
-                | true =>
+                    .some
+                      (checkTargetPlaceAlignWalk
+                        targetDecls targetLayouts align ptrVal.offsetBytes
+                        (.some decl.ty) rootValOpt .none entry.targetProjection)
+                  | false, .none => .none
+                match offOk, targetAlignCheck with
+                | false, _ => .ub
+                | true, .some false => .ub
+                | true, .none => .unsupported
+                | true, .some true =>
                   match Nat.beq sz 0 with
                   | true => .valid
                   | false =>
@@ -5536,8 +5547,11 @@ Evaluate `discriminant_value::<T>(v: &T)`.
     how a recorded bit pattern extends to the `isize` discriminant (a negative
     explicit discriminant masked to a narrower width would be misread);
   - if `pointeeTy` is `core::option::Option<_>` with `index = 0` (`Option<!>`)
-    or `core::result::Result<_, _>` with `index ∈ {0, 1}` and `destBytes` is
-    known, returns `index` at `destBytes`;
+    or `core::result::Result<_, _>` with `index ∈ {0, 1}`, their discriminant
+    type is always `isize` (`#[repr(Rust)]`): returns `index` at pointer width
+    when destination is `isize`, faults with `.ub` on any other integer
+    destination type (ABI mismatch), and fails closed (`.unsupported`) when the
+    destination type is unknown;
   - if `index = 0` and the destination is `u8` (structs and unions; note
     `#[repr(u8)]` enums get `Variants::Multiple` from `rustc`, while
     `#[repr(Rust)]` enums have `isize` discriminants), returns `0u8`;
@@ -5646,11 +5660,9 @@ def evalDiscriminantValueCall
                     knownStdEnumDiscr,
                     intrinsicDiscriminantDestTy? bodyLocalDecls bodyLayouts destination
                   with
-                  | true, .some destTy =>
-                    match intCastTargetBytes destTy with
-                    | .some destBytes =>
-                      writeIntrinsicReturn s locals' destination targetBb (.scalar ⟨index, destBytes⟩)
-                    | .none => MirStepNode.unsupported
+                  | true, .some (.int .isize) =>
+                    writeIntrinsicReturn s locals' destination targetBb (.scalar ⟨index, ptrBytes⟩)
+                  | true, .some _ => MirStepNode.fail .ub
                   | false, .some (.uint .u8) =>
                     match Nat.beq index 0 with
                     | true =>
