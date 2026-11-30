@@ -1653,6 +1653,471 @@ end LoopAccum
             self.assertTrue(res.infrastructure_error)
 
 
+class StrictJsonAndLockTypeConfusionTests(unittest.TestCase):
+    """B1: overflowing floats, lone surrogates, and nested bool/int/float
+    confusion in the baseline/mutant spec lock."""
+
+    def test_overflowing_numbers_and_lone_surrogates_rejected(self) -> None:
+        for bad in (
+            '{"x": 1e400}',
+            '{"x": -1e999}',
+            '{"nested": [1, {"y": 1E309}]}',
+            '{"x": "\\ud800"}',
+            '{"\\udfff": 1}',
+            '["ok", ["\\udc00"]]',
+        ):
+            with self.assertRaises(ValueError, msg=bad):
+                audit_spec.loads_strict_json(bad)
+        self.assertEqual(
+            audit_spec.loads_strict_json('{"a": 1.5, "b": 1e10, "c": "\\u00e9"}'),
+            {"a": 1.5, "b": 1e10, "c": "\u00e9"},
+        )
+
+    def test_strict_json_equal_is_type_exact_at_depth(self) -> None:
+        eq = audit_spec.strict_json_equal
+        self.assertTrue(eq({"a": [1, {"b": False}]}, {"a": [1, {"b": False}]}))
+        self.assertFalse(eq(True, 1))
+        self.assertFalse(eq(1, 1.0))
+        self.assertFalse(eq({"a": {"b": True}}, {"a": {"b": 1}}))
+        self.assertFalse(eq({"a": [0]}, {"a": [False]}))
+        self.assertFalse(eq({"a": 1}, {"a": 1, "b": None}))
+
+    def test_nested_bool_int_confusion_unlocks_spec(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def write(sub: str, req: dict[str, Any]) -> Path:
+                d = root / sub
+                d.mkdir()
+                (d / "Spec.lean").write_text("def specs := 1\n", encoding="utf-8")
+                (d / "Proof.lean").write_text(
+                    "theorem verify := ()\n", encoding="utf-8"
+                )
+                (d / "request.json").write_text(json.dumps(req), encoding="utf-8")
+                return d / "request.json"
+
+            base_req = _request()
+            base_req["compilation"]["overflow_checks"] = False
+            base_req["compilation"]["env"] = {"K": "V"}
+            base_req["scope"]["deep"] = {"flag": True, "n": 1}
+            base = write("base", base_req)
+            self.assertTrue(
+                audit_spec.verify_spec_lock(base, write("same", base_req))[0]
+            )
+            for i, mutate in enumerate(
+                (
+                    lambda r: r["compilation"].__setitem__("overflow_checks", 0),
+                    lambda r: r["scope"]["deep"].__setitem__("flag", 1),
+                    lambda r: r["scope"]["deep"].__setitem__("n", 1.0),
+                    lambda r: r["scope"]["deep"].__setitem__("n", True),
+                )
+            ):
+                req = json.loads(json.dumps(base_req))
+                mutate(req)
+                locked, msg = audit_spec.verify_spec_lock(
+                    base, write(f"conf{i}", req)
+                )
+                self.assertFalse(locked, (i, msg))
+                self.assertIn("mismatch", msg)
+
+
+class DroppedContractsAdversarialTests(unittest.TestCase):
+    """B1 adversarial `kani#5238` / `veil#226` bypasses that A0 accepted."""
+
+    CLEAN_LEAN = DroppedContractsAuditTests.CLEAN_LEAN
+    _clean_metadata = DroppedContractsAuditTests._clean_metadata
+    _write_case = DroppedContractsAuditTests._write_case
+    LOOP_INV = "def loop_inv_sum (i acc : Nat) : Prop :=\n  acc = i * 2"
+    POST = (
+        "def post_accum (args : List Value) (mem0 : Memory) (ret : Value) "
+        "(mem1 : Memory) : Prop :=\n"
+        "  mem1.callerLocals = mem0.callerLocals ∧ ret = args.headD ret"
+    )
+    CLAIM_BODY = (
+        "  pre_nonneg args mem0 →\n"
+        "    (∀ i acc, loop_inv_sum i acc) ∧\n"
+        "    post_accum args mem0 ret mem1 ∧\n"
+        "    frame_caller_locals args mem0 ret mem1"
+    )
+
+    def _check(
+        self, lean: str, meta: dict[str, Any] | None = None
+    ) -> audit_spec.DroppedContractsReport:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._write_case(
+                Path(tmp), meta or self._clean_metadata(), lean_text=lean
+            )
+            return audit_spec.check_dropped_contracts(path)
+
+    def _assert_code(self, lean: str, code: str, label: str) -> None:
+        res = self._check(lean)
+        self.assertFalse(res.passed, label)
+        self.assertFalse(res.infrastructure_error, (label, res.detail))
+        self.assertTrue(
+            any(f.code == code for f in res.findings), (label, res.findings)
+        )
+
+    def test_positive_controls_still_pass(self) -> None:
+        variants = {
+            "clean": self.CLEAN_LEAN,
+            "subscript_names": self.CLEAN_LEAN.replace(
+                self.POST,
+                "def post_accum (args : List Value) (mem₀ : Memory) "
+                "(ret : Value) (mem₁ : Memory) : Prop :=\n"
+                "  mem₁.callerLocals = mem₀.callerLocals ∧ ret = args.headD ret",
+            ),
+            "theorem_typed_claim": self.CLEAN_LEAN.replace(
+                "theorem item_claim (args : List Value) (mem0 : Memory) "
+                "(ret : Value) (mem1 : Memory) : Prop :=\n" + self.CLAIM_BODY,
+                "theorem item_claim (args : List Value) (mem0 : Memory) "
+                "(ret : Value) (mem1 : Memory) :\n"
+                + self.CLAIM_BODY
+                + " := by\n  exact proof_term",
+            ),
+            "guillemet_quoted_def": self.CLEAN_LEAN.replace(
+                "def loop_inv_sum ", "def «loop_inv_sum» "
+            ),
+        }
+        for label, lean in variants.items():
+            self.assertNotEqual(lean, self.CLEAN_LEAN if label != "clean" else "")
+            res = self._check(lean)
+            self.assertTrue(res.passed, (label, res.findings))
+
+    def test_namespace_and_binder_shadowing_fail_closed(self) -> None:
+        claim_hdr = (
+            "theorem item_claim (args : List Value) (mem0 : Memory) "
+            "(ret : Value) (mem1 : Memory) : Prop :=\n"
+        )
+        attacks = {
+            # The real `loop_inv_sum` lives at the root (an exact match for
+            # the symbol), while the claim inside `LoopAccum` resolves to a
+            # shadowing `LoopAccum.loop_inv_sum := True`.
+            "namespace": self.LOOP_INV
+            + "\n"
+            + self.CLEAN_LEAN.replace(
+                self.LOOP_INV,
+                "def loop_inv_sum (_i _acc : Nat) : Prop := True ∨ False",
+            ),
+            "forall_binder": self.CLEAN_LEAN.replace(
+                claim_hdr + self.CLAIM_BODY,
+                claim_hdr
+                + "  ∀ (loop_inv_sum : Nat → Nat → Prop),\n"
+                + self.CLAIM_BODY,
+            ),
+            "fun_binder": self.CLEAN_LEAN.replace(
+                claim_hdr + self.CLAIM_BODY,
+                claim_hdr
+                + "  (fun loop_inv_sum : Nat → Nat → Prop =>\n"
+                + self.CLAIM_BODY
+                + ") (fun _ _ => True)",
+            ),
+            "let_binder": self.CLEAN_LEAN.replace(
+                claim_hdr + self.CLAIM_BODY,
+                claim_hdr
+                + "  let loop_inv_sum : Nat → Nat → Prop := fun _ _ => True;\n"
+                + self.CLAIM_BODY,
+            ),
+            "where_local": self.CLEAN_LEAN.replace(
+                claim_hdr + self.CLAIM_BODY,
+                claim_hdr
+                + self.CLAIM_BODY
+                + "\n  where loop_inv_sum (_ _ : Nat) : Prop := True",
+            ),
+            "match_arm": self.CLEAN_LEAN.replace(
+                claim_hdr + self.CLAIM_BODY,
+                claim_hdr
+                + "  match (fun (_ _ : Nat) => True) with\n"
+                + "  | loop_inv_sum =>\n"
+                + self.CLAIM_BODY,
+            ),
+        }
+        for label, lean in attacks.items():
+            self.assertNotEqual(lean, self.CLEAN_LEAN, label)
+            res = self._check(lean)
+            self.assertFalse(res.passed, label)
+            self.assertTrue(
+                any(f.code == "shadowed_lean_decl" for f in res.findings),
+                (label, res.findings),
+            )
+
+    def test_claim_statement_and_reachability_attacks_fail_closed(self) -> None:
+        claim_hdr = (
+            "theorem item_claim (args : List Value) (mem0 : Memory) "
+            "(ret : Value) (mem1 : Memory) : Prop :=\n"
+        )
+        # Every clause is mentioned, but only as a premise of `→ True`.
+        self._assert_code(
+            self.CLEAN_LEAN.replace(
+                claim_hdr + self.CLAIM_BODY,
+                claim_hdr
+                + "  (∀ i acc, loop_inv_sum i acc) → post_accum args mem0 ret "
+                "mem1 →\n    frame_caller_locals args mem0 ret mem1 → "
+                "pre_nonneg args mem0 → True",
+            ),
+            "kani5238_trivial_claim",
+            "trivial claim",
+        )
+        # The loop invariant is mentioned only inside the PROOF of a theorem
+        # whose statement drops it.
+        self._assert_code(
+            self.CLEAN_LEAN.replace(
+                claim_hdr + self.CLAIM_BODY,
+                "theorem item_claim (args : List Value) (mem0 : Memory) "
+                "(ret : Value) (mem1 : Memory) :\n"
+                "    pre_nonneg args mem0 → post_accum args mem0 ret mem1 ∧\n"
+                "      frame_caller_locals args mem0 ret mem1 := by\n"
+                "  have _h := loop_inv_sum\n  exact proof_term",
+            ),
+            "kani5238_dead_clause",
+            "proof-only reference",
+        )
+        # A trailing `example` must not be merged into the claim's text.
+        self._assert_code(
+            self.CLEAN_LEAN.replace(
+                "    (∀ i acc, loop_inv_sum i acc) ∧\n", ""
+            ).replace(
+                "end LoopAccum", "example : loop_inv_sum 0 0 := rfl\nend LoopAccum"
+            ),
+            "kani5238_dead_clause",
+            "example merge",
+        )
+        # A clause symbol that is never declared cannot be audited.
+        self._assert_code(
+            self.CLEAN_LEAN.replace(self.LOOP_INV + "\n", ""),
+            "kani5238_unresolved_clause",
+            "undeclared clause",
+        )
+        # Missing `claim_decl` would make every public helper a root.
+        meta = self._clean_metadata()
+        del meta["items"][0]["claim_decl"]
+        res = self._check(self.CLEAN_LEAN, meta)
+        self.assertFalse(res.passed)
+        self.assertTrue(res.infrastructure_error, res.detail)
+        self.assertIn("claim_decl is required", res.detail)
+
+    def test_layout_and_metaprogramming_spoofs_fail_closed(self) -> None:
+        self._assert_code(
+            self.CLEAN_LEAN.replace(
+                self.LOOP_INV,
+                self.LOOP_INV
+                + "\ndef helper : Nat := 0 namespace Sneaky "
+                "def loop_inv_sum (_i _acc : Nat) : Prop := True",
+            ).replace("end LoopAccum", "end Sneaky\nend LoopAccum"),
+            "ambiguous_command_layout",
+            "same-line namespace",
+        )
+        for label, extra in {
+            "notation": 'local notation "loop_inv_sum" => fun (_ _ : Nat) => True',
+            "macro": 'macro "loop_inv_sum" : term => `(fun (_ _ : Nat) => True)',
+            "renaming": "open Triv renaming triv → loop_inv_sum",
+            "export": "export Triv (loop_inv_sum)",
+        }.items():
+            self._assert_code(
+                self.CLEAN_LEAN.replace(
+                    self.LOOP_INV, self.LOOP_INV + "\n" + extra
+                ),
+                "forbidden_obligation_token",
+                label,
+            )
+
+    def test_disguised_trivial_clause_bodies_fail_closed(self) -> None:
+        weak = (
+            "def loop_inv_sum (i acc : Nat) : Prop := Eq acc acc",
+            "def loop_inv_sum (_i _acc : Nat) : Prop := (True : Prop)",
+            "def loop_inv_sum (_i _acc : Nat) : Prop := True ↔ True",
+            "def loop_inv_sum (i _acc : Nat) : Prop := (fun _ => True) i",
+            "def loop_inv_sum (_i _acc : Nat) : Prop := id True",
+            "def loop_inv_sum (i acc : Nat) : Prop := acc = i → acc = i",
+            "def loop_inv_sum (i acc : Nat) : Prop := acc = i ∨ ¬ acc = i",
+            "def loop_inv_sum (i acc : Nat) : Prop := acc = i ∨ acc ≠ i",
+            "def loop_inv_sum (i acc : Nat) : Prop := ∃ k, k = acc + i",
+            "def loop_inv_sum (i acc : Nat) : Prop := HEq acc acc",
+            "def loop_inv_sum (i acc : Nat) : Prop := ¬¬True",
+            "def loop_inv_sum (i acc : Nat) : Prop := False → acc = i",
+            "def loop_inv_sum (i acc : Nat) : Prop := acc ≤ acc",
+            "def loop_inv_sum (i acc : Nat) : Prop :=\n"
+            "  if acc = i then True else True",
+            "def loop_inv_sum (i acc : Nat) : Prop :=\n"
+            "  match acc with\n  | 0 => True\n  | _ => True",
+            "def loop_inv_sum : Nat → Nat → Prop\n  | _, _ => True",
+            "theorem loop_inv_sum : True := by exact complicated_proof",
+            "inductive loop_inv_sum : Nat → Nat → Prop\n"
+            "  | intro {i acc : Nat} : loop_inv_sum i acc",
+            "inductive loop_inv_sum (i acc : Nat) : Prop\n  | intro",
+            "structure loop_inv_sum (i acc : Nat) : Prop",
+        )
+        for bad in weak:
+            self._assert_code(
+                self.CLEAN_LEAN.replace(self.LOOP_INV, bad),
+                "kani5238_trivial_clause",
+                bad,
+            )
+        # A genuinely index-constrained inductive invariant is not trivial.
+        res = self._check(
+            self.CLEAN_LEAN.replace(
+                self.LOOP_INV,
+                "inductive loop_inv_sum : Nat → Nat → Prop\n"
+                "  | intro {i : Nat} : loop_inv_sum i (i * 2)",
+            )
+        )
+        self.assertTrue(res.passed, res.findings)
+
+    def test_veil226_positional_and_disguised_blindness_fail_closed(self) -> None:
+        blind = (
+            # Unicode-subscript parameter names were silently dropped.
+            "def post_accum (args : List Value) (mem₀ : Memory) "
+            "(ret : Value) (mem₁ : Memory) : Prop :=\n"
+            "  ret = args.headD ret ∧ mem₀.callerLocals.length = 1",
+            # The last *annotated* `Memory` is the pre-memory; the real
+            # post-memory is the ignored lambda binder.
+            "def post_accum (args : List Value) (mem0 : Memory) : "
+            "Value → Memory → Prop :=\n"
+            "  fun ret _ => ret = args.headD ret ∧ mem0.callerLocals.length = 1",
+            # Point-free trailing post-memory.
+            "def post_accum (args : List Value) (mem0 : Memory) : "
+            "Value → Memory → Prop :=\n  fun ret => fun _ => ret = args.headD ret",
+            "def post_accum (args : List Value) (mem0 : Memory) "
+            "(ret : Value) (mem1 : Memory) : Prop :=\n"
+            "  ret = args.headD ret ∧ (mem1 = mem0 ∨ mem1 ≠ mem0)",
+            "def post_accum (args : List Value) (mem0 : Memory) "
+            "(ret : Value) (mem1 : Memory) : Prop :=\n"
+            "  ret = args.headD ret ∧ Eq mem1 mem1",
+            "def post_accum (args : List Value) (mem0 : Memory) "
+            "(ret : Value) (mem1 : Memory) : Prop :=\n"
+            "  ret = args.headD ret ∧ HEq mem1 mem1",
+            "def post_accum (args : List Value) (mem0 : Memory) "
+            "(ret : Value) (mem1 : Memory) : Prop :=\n"
+            "  ret = args.headD mem0.nextTag ∨ mem1 = mem1",
+            # Mentioning an ambient-frame anchor under `∨` is not a frame.
+            "def post_accum (args : List Value) (mem0 : Memory) "
+            "(ret : Value) (_mem1 : Memory) : Prop :=\n"
+            "  ret = args.headD ret ∨ AmbientFrameExactOn id "
+            "(fun _ _ => True) (fun _ _ _ _ => True)",
+        )
+        for bad in blind:
+            self._assert_code(
+                self.CLEAN_LEAN.replace(self.POST, bad),
+                "veil226_ambient_memory_ignored",
+                bad,
+            )
+
+
+class JsonOutAndCliArgumentSafetyTests(unittest.TestCase):
+    """B1: `--json-out` must never clobber inputs; numeric CLI flags and suite
+    case keys are validated fail-closed."""
+
+    def _dc_case(self, root: Path) -> tuple[Path, Path]:
+        DroppedContractsAuditTests._write_case(
+            DroppedContractsAuditTests(),
+            root,
+            DroppedContractsAuditTests._clean_metadata(
+                DroppedContractsAuditTests()
+            ),
+        )
+        return root / "contracts.json", root / "obligations/loop.lean"
+
+    def test_json_out_refuses_to_clobber_inputs_and_non_reports(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            meta, ob = self._dc_case(root)
+            meta_before = meta.read_bytes()
+            ob_before = ob.read_bytes()
+            for target in (meta, ob):
+                rc = audit_spec.main(
+                    [
+                        "--check-dropped-contracts",
+                        str(meta),
+                        "--json-out",
+                        str(target),
+                    ]
+                )
+                self.assertEqual(rc, 2, target)
+            self.assertEqual(meta.read_bytes(), meta_before)
+            self.assertEqual(ob.read_bytes(), ob_before)
+
+            # Symlinked output onto the metadata is rejected too.
+            link = root / "report-link.json"
+            link.symlink_to(meta)
+            self.assertEqual(
+                audit_spec.main(
+                    ["--check-dropped-contracts", str(meta), "--json-out", str(link)]
+                ),
+                2,
+            )
+            self.assertEqual(meta.read_bytes(), meta_before)
+
+            # Existing unrelated file is not replaced; a prior report is.
+            other = root / "notes.txt"
+            other.write_text("keep me\n", encoding="utf-8")
+            self.assertEqual(
+                audit_spec.main(
+                    ["--check-dropped-contracts", str(meta), "--json-out", str(other)]
+                ),
+                2,
+            )
+            self.assertEqual(other.read_text(encoding="utf-8"), "keep me\n")
+            report = root / "report.json"
+            with mock.patch("sys.stdout"):
+                for _ in range(2):
+                    self.assertEqual(
+                        audit_spec.main(
+                            [
+                                "--check-dropped-contracts",
+                                str(meta),
+                                "--json-out",
+                                str(report),
+                            ]
+                        ),
+                        0,
+                    )
+            self.assertTrue(
+                audit_spec.load_strict_json_object(report, "report")["ok"]
+            )
+
+    def test_non_finite_timeout_memory_and_unknown_suite_keys_rejected(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            meta, _ = self._dc_case(root)
+            for flag, val in (
+                ("--timeout", "nan"),
+                ("--timeout", "inf"),
+                ("--timeout", "0"),
+                ("--timeout", "-5"),
+                ("--lean-memory-mb", "0"),
+                ("--lean-memory-mb", "-1"),
+            ):
+                with mock.patch("sys.stderr"):
+                    rc = audit_spec.main(
+                        ["--check-dropped-contracts", str(meta), flag, val]
+                    )
+                self.assertEqual(rc, 2, (flag, val))
+            for suite in (
+                {"cases": [{"name": "c", "mutant_request": "m.json",
+                            "pole_b": "p.lean", "expect_adequte": False}]},
+                {"cases": [], "extra_root": 1},
+            ):
+                suite_file = root / "suite.json"
+                suite_file.write_text(json.dumps(suite), encoding="utf-8")
+                with mock.patch("sys.stderr"):
+                    rc = audit_spec.main(
+                        [
+                            "--suite",
+                            str(suite_file),
+                            "--cli",
+                            str(root / "cli"),
+                            "--capture",
+                            str(root / "capture"),
+                            "--sysroot",
+                            str(root),
+                            "--lean",
+                            str(root / "lean"),
+                        ]
+                    )
+                self.assertEqual(rc, 2, suite)
+
+
 # ---------------------------------------------------------------------------
 # Live real Lean v4.34.1 + real `bwrap` + `Anneal.Diag.ConcreteRefuteV2026`
 # ---------------------------------------------------------------------------
@@ -2357,6 +2822,55 @@ def NegativeRefute.bareDual :
             self.assertIsNone(parsed)
             self.assertFalse(is_sem)
             self.assertIn("directly imports disallowed Lean", insp_err)
+
+
+class LiveDisguisedVacuousPostTests(unittest.TestCase):
+    """B1: live real Lean + `bwrap` inspector rejects disguised trivially-True
+    `ConcreteRefuteWitness` postconditions that A0's detector accepted."""
+
+    POSTS = {
+        "not_not_true": "fun _ _ _ _ => ¬¬True",
+        "iff_true": "fun _ _ _ _ => True ↔ True",
+        "heq_refl": "fun _ _ _ m => HEq m m",
+        "beta_redex": "fun _ _ _ _ => (fun (_ : Nat) => True) 0",
+        "exists_eq": "fun _ _ _ _ => ∃ x : Nat, x = 0",
+        "excluded_middle": "fun _ _ r _ => r = r ∨ ¬ r = r",
+        "let_alias": "fun _ _ _ _ => let t := True; t",
+        "self_implication": "fun _ _ r _ => r = u32Val 0 → r = u32Val 0",
+    }
+
+    def test_live_disguised_true_posts_rejected_semantically(self) -> None:
+        sandbox = _require_bwrap(self)
+        lean_bin = _require_real_lean(self)
+        lean_lib = _require_prebuilt_lean_lib(self)
+        src = _V2026_SHARED_PREAMBLE
+        for tag, post in self.POSTS.items():
+            src += f"""
+def post_{tag} : List Value → Memory → Value → Memory → Prop := {post}
+def NegativeRefute.r_{tag} :
+    ConcreteRefuteWitness addOneMutUb [] addOnePreOvf post_{tag} :=
+  .execFault 8 [u32Val 4294967295] (initMemoryOfBody addOneMutUb) .ub []
+    rfl rfl rfl ⟨⟨4294967295, Nat.le_of_ble_eq_true rfl, rfl⟩, True.intro⟩
+    (rootEntryMemoryForProgram_nil
+      (rootEntryMemoryFor_initMemoryOfBody (body := addOneMutUb) rfl True.intro))
+    rfl rfl
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            f = Path(tmp) / "disguised.lean"
+            f.write_text(src, encoding="utf-8")
+            for tag in self.POSTS:
+                res = audit_spec.audit_negative_refute(
+                    refute_path=f,
+                    decl=f"NegativeRefute.r_{tag}",
+                    kind="refute",
+                    lean_lib=lean_lib,
+                    lean_bin=lean_bin,
+                    sandbox=sandbox,
+                    timeout=300.0,
+                )
+                self.assertFalse(res.passed, tag)
+                self.assertFalse(res.infrastructure_error, (tag, res.detail))
+                self.assertIn("trivially-True", res.detail, tag)
 
 
 if __name__ == "__main__":

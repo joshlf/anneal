@@ -49,6 +49,7 @@ import argparse
 from dataclasses import asdict, dataclass
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -238,6 +239,20 @@ SEMANTIC_INADEQUATE = frozenset(
     {"vacuous_spec_false_kill", "pre_vacuous", "mutant_verified"}
 )
 ARTIFACT_MARKER = ".audit-spec-case"
+SUITE_ROOT_KEYS = frozenset({"cases", "schema_version", "description"})
+SUITE_CASE_KEYS = frozenset(
+    {
+        "name",
+        "baseline_request",
+        "mutant_request",
+        "pole_b",
+        "pole_b_decl",
+        "nonvacuity",
+        "nonvacuity_decl",
+        "expect_adequate",
+        "description",
+    }
+)
 
 # `compilation` keys locating the (possibly mutated) program. Every other key
 # changes semantics and must match the baseline.
@@ -473,26 +488,57 @@ def auditStripMData : Expr → Expr
   | .mdata _ e => auditStripMData e
   | e => e
 
+def auditNotInner (e : Expr) : Option Expr :=
+  let e' := auditStripMData e
+  match e' with
+  | .forallE _ d b _ =>
+    if !b.hasLooseBVar 0 && auditStripMData b == mkConst ``False then
+      some (auditStripMData d)
+    else none
+  | _ =>
+    if e'.isAppOfArity ``Not 1 then some (auditStripMData e'.appArg!) else none
+
+def auditIsNegOf (neg pos : Expr) : Bool :=
+  match auditNotInner neg with
+  | some inner => inner == auditStripMData pos
+  | none => false
+
+-- `x = e` / `e = x` where `x` is the innermost bound variable and `e` does
+-- not mention it (so `∃ x, x = e` is trivially true).
+def auditIsEqWithBVar0 (b : Expr) : Bool :=
+  let b' := auditStripMData b
+  if b'.isAppOfArity ``Eq 3 then
+    let l := auditStripMData (b'.getArg! 1)
+    let r := auditStripMData (b'.getArg! 2)
+    (l == .bvar 0 && !r.hasLooseBVar 0) || (r == .bvar 0 && !l.hasLooseBVar 0)
+  else false
+
+-- Syntactic detection of trivially-true propositions after head-beta,
+-- `let`-instantiation, and unfolding of non-sysroot definitions: `True`,
+-- `x = x`, `HEq x x`, `P ↔ P`, `¬ False`, `¬¬True`, `False → P`, `P → P`,
+-- `P ∨ ¬ P`, `∃ x, x = e`, `ite c True True`, `id True`, and closures of
+-- these under `∧`, `∨`, `∀`, `fun`.
 def auditExprTriviallyTrue (env : Environment) (sysrootMods : NameSet) :
     Nat → Expr → Bool
   | 0, _ => false
   | fuel + 1, raw =>
-    let e := auditStripMData raw
+    let e := (auditStripMData raw).headBeta
+    let recur := auditExprTriviallyTrue env sysrootMods fuel
     match e with
-    | .lam _ _ b _ => auditExprTriviallyTrue env sysrootMods fuel b
-    | .forallE _ _ b _ =>
-      if b.hasLooseBVars then
-        auditExprTriviallyTrue env sysrootMods fuel b
-      else
-        auditExprTriviallyTrue env sysrootMods fuel b
-    | .letE _ _ _ b _ => auditExprTriviallyTrue env sysrootMods fuel b
+    | .lam _ _ b _ => recur b
+    | .forallE _ d b _ =>
+      let d' := auditStripMData d
+      d' == mkConst ``False ||
+      (!b.hasLooseBVar 0 && d' == auditStripMData (b.lowerLooseBVars 1 1)) ||
+      recur b
+    | .letE _ _ v b _ => recur (b.instantiate1 v)
     | .const n [] =>
       if n == ``True then true
       else
         match auditModuleOf env n, env.find? n with
         | some mod, some (.defnInfo dv) =>
           if sysrootMods.contains mod then false
-          else auditExprTriviallyTrue env sysrootMods fuel dv.value
+          else recur dv.value
         | _, _ => false
     | .app _ _ =>
       let fn := auditStripMData e.getAppFn
@@ -500,22 +546,37 @@ def auditExprTriviallyTrue (env : Environment) (sysrootMods : NameSet) :
       match fn with
       | .const n _ =>
         if n == ``And && args.size == 2 then
-          auditExprTriviallyTrue env sysrootMods fuel args[0]! &&
-          auditExprTriviallyTrue env sysrootMods fuel args[1]!
+          recur args[0]! && recur args[1]!
         else if n == ``Or && args.size == 2 then
-          auditExprTriviallyTrue env sysrootMods fuel args[0]! ||
-          auditExprTriviallyTrue env sysrootMods fuel args[1]!
+          recur args[0]! || recur args[1]! ||
+          auditIsNegOf args[0]! args[1]! || auditIsNegOf args[1]! args[0]!
         else if n == ``Not && args.size == 1 then
-          auditStripMData args[0]! == mkConst ``False
+          auditStripMData args[0]! == mkConst ``False ||
+          (match auditNotInner args[0]! with
+           | some inner => recur inner
+           | none => false)
         else if n == ``Eq && args.size == 3 then
           auditStripMData args[1]! == auditStripMData args[2]!
+        else if n == ``HEq && args.size == 4 then
+          auditStripMData args[1]! == auditStripMData args[3]!
+        else if n == ``Iff && args.size == 2 then
+          auditStripMData args[0]! == auditStripMData args[1]! ||
+          (recur args[0]! && recur args[1]!)
+        else if (n == ``ite || n == ``dite) && args.size == 5 then
+          recur args[3]! && recur args[4]!
+        else if n == ``id && args.size == 2 then
+          recur args[1]!
+        else if n == ``Exists && args.size == 2 then
+          match auditStripMData args[1]! with
+          | .lam _ _ b _ => recur b || auditIsEqWithBVar0 b
+          | _ => false
         else
           match auditModuleOf env n, env.find? n with
           | some mod, some (.defnInfo dv) =>
             if sysrootMods.contains mod then false
             else
               let beta := dv.value.beta args
-              auditExprTriviallyTrue env sysrootMods fuel beta
+              recur beta
           | _, _ => false
       | _ => false
     | _ => false
@@ -1009,13 +1070,66 @@ def reject_json_constant(token: str) -> Any:
     raise ValueError(f"non-standard JSON constant {token!r} is not allowed")
 
 
+def reject_nonfinite_json_float(token: str) -> float:
+    """JSON `parse_float` hook rejecting overflowing literals such as `1e400`.
+
+    `parse_constant` only sees the literal `NaN` / `Infinity` tokens, while
+    `float("1e400")` silently becomes `inf`.
+    """
+    val = float(token)
+    if val != val or val in (float("inf"), float("-inf")):
+        raise ValueError(f"non-finite JSON number {token!r} is not allowed")
+    return val
+
+
+def _reject_lone_surrogates(val: Any) -> None:
+    """Reject strings (keys or values) that are not encodable as UTF-8."""
+    stack = [val]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, str):
+            try:
+                cur.encode("utf-8")
+            except UnicodeEncodeError as exc:
+                raise ValueError(
+                    f"JSON string contains a lone surrogate: {exc}"
+                ) from exc
+        elif isinstance(cur, dict):
+            stack.extend(cur.keys())
+            stack.extend(cur.values())
+        elif isinstance(cur, list):
+            stack.extend(cur)
+
+
 def loads_strict_json(text: str) -> Any:
-    """Parse JSON strictly, rejecting duplicate keys and NaN/Infinity."""
-    return json.loads(
+    """Parse JSON strictly.
+
+    Rejects duplicate keys (at any depth), `NaN` / `Infinity` / `-Infinity`,
+    overflowing non-finite numbers (`1e400`), and lone UTF-16 surrogates.
+    """
+    data = json.loads(
         text,
         object_pairs_hook=reject_duplicate_json_keys,
         parse_constant=reject_json_constant,
+        parse_float=reject_nonfinite_json_float,
     )
+    _reject_lone_surrogates(data)
+    return data
+
+
+def strict_json_equal(a: Any, b: Any) -> bool:
+    """Type-exact deep JSON equality (`True != 1`, `1 != 1.0`, at any depth)."""
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(
+            strict_json_equal(a[k], b[k]) for k in a
+        )
+    if isinstance(a, list):
+        return len(a) == len(b) and all(
+            strict_json_equal(x, y) for x, y in zip(a, b)
+        )
+    return a == b
 
 
 def _read_regular_bytes_nofollow(
@@ -1674,6 +1788,8 @@ class DroppedContractsReport:
     clauses_checked: int
     findings: tuple[DroppedContractFinding, ...]
     detail: str
+    # Obligation files read (so `--json-out` can refuse to clobber them).
+    inputs: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1943,7 +2059,7 @@ def lock_requests(
         ),
         ("proof.theorem_module", base.theorem_module, mut.theorem_module),
     ):
-        if b_val != m_val or type(b_val) is not type(m_val):
+        if not strict_json_equal(b_val, m_val):
             return (
                 None,
                 f"{label} mismatch between baseline and mutant requests",
@@ -2206,7 +2322,7 @@ def _scan_lean_raw_string(text: str, pos: int) -> int | None:
 
 
 def _strip_lean_comments(
-    text: str, *, allow_strings: bool = False
+    text: str, *, allow_strings: bool = False, keep_guillemets: bool = False
 ) -> tuple[str | None, str]:
     """Strip Lean comments, keeping `«...»` names opaque and spaced.
 
@@ -2298,7 +2414,7 @@ def _strip_lean_comments(
                         None,
                         f"`{m_kw.group(1)}` is not allowed in user modules",
                     )
-            out.append(" _q_ ")
+            out.append(f"«{inner}»" if keep_guillemets else " _q_ ")
             i = end + 1
             continue
         out.append(ch)
@@ -3497,32 +3613,134 @@ class _LeanDeclInfo:
     full_text: str
 
 
+_LEAN_ID_START = r"[A-Za-z_\u03b1-\u03ba\u03bc-\u03c9\u0391-\u039f\u03a1\u03a4-\u03a9\u1f00-\u1ffe\u2100-\u214f]"
+_LEAN_ID_REST = (
+    r"[A-Za-z0-9_'\u03b1-\u03ba\u03bc-\u03c9\u0391-\u039f\u03a1\u03a4-\u03a9"
+    r"\u1f00-\u1ffe\u2100-\u214f\u2080-\u2089\u2090-\u209c\u1d62-\u1d6a\u2c7c]"
+)
+# One (possibly dotted) Lean identifier, including Greek letters and the
+# subscript characters Lean accepts (`mem₀`, `mem₁`), but not the binder
+# keywords `λ`, `Π`, `Σ`.
+_LEAN_ATOM = rf"{_LEAN_ID_START}{_LEAN_ID_REST}*"
+_LEAN_NAME = rf"{_LEAN_ATOM}(?:\.{_LEAN_ATOM})*"
+_LEAN_NB = rf"(?<!{_LEAN_ID_REST})(?<!\.)"
+_LEAN_NA = rf"(?!{_LEAN_ID_REST})"
+
+_DECL_MODIFIERS = (
+    r"(?:(?:private|protected|public|noncomputable|partial|unsafe|nonrec|"
+    r"scoped|local|class|deriving)[ \t]+)*"
+)
+_ATTR_PREFIX = r"(?:@\[[^\]\n]*\][ \t]*)*"
 _DECL_HEADER_RE = re.compile(
-    r"(?:^|\n)[ \t]*"
-    r"(?:@\[[^\]]*\]\s*)*"
-    r"(?P<vis>private|protected)?[ \t]*"
-    r"(?P<noncomp>noncomputable)?[ \t]*"
-    r"(?P<kind>theorem|lemma|def|abbrev|structure|inductive)[ \t]+"
-    r"(?P<name>[A-Za-z_][A-Za-z0-9_']*(?:\.[A-Za-z_][A-Za-z0-9_']*)*)"
-    r"(?![A-Za-z0-9_'])"
+    r"(?m)^[ \t]*"
+    rf"{_ATTR_PREFIX}"
+    r"(?P<mods>(?:(?:private|protected|public|noncomputable)[ \t]+)*)"
+    r"(?P<kind>theorem|lemma|def|abbrev|structure|inductive|instance|"
+    r"class|example)"
+    rf"(?:[ \t]+(?P<name>{_LEAN_NAME}))?"
+    rf"{_LEAN_NA}"
 )
 _NS_OPEN_RE = re.compile(
-    r"(?:^|\n)[ \t]*namespace[ \t]+"
-    r"(?P<name>[A-Za-z_][A-Za-z0-9_']*(?:\.[A-Za-z_][A-Za-z0-9_']*)*)"
+    rf"(?m)^[ \t]*namespace[ \t]+(?P<name>{_LEAN_NAME})"
 )
 _SECTION_OPEN_RE = re.compile(
-    r"(?:^|\n)[ \t]*(?:public[ \t]+)?section(?:\b[ \t]*"
-    r"(?P<name>[A-Za-z_][A-Za-z0-9_']*(?:\.[A-Za-z_][A-Za-z0-9_']*)*))?"
+    r"(?m)^[ \t]*(?:(?:public|noncomputable)[ \t]+)*section"
+    rf"(?:[ \t]+(?P<name>{_LEAN_NAME}))?{_LEAN_NA}"
 )
 _END_RE = re.compile(
-    r"(?:^|\n)[ \t]*end(?:\b[ \t]*"
-    r"(?P<name>[A-Za-z_][A-Za-z0-9_']*(?:\.[A-Za-z_][A-Za-z0-9_']*)*))?"
-    r"(?=[ \t]*(?:\n|$))"
+    rf"(?m)^[ \t]*end(?:[ \t]+(?P<name>{_LEAN_NAME}))?(?=[ \t]*$)"
 )
-_IDENT_TOKEN_RE = re.compile(
-    r"(?<![A-Za-z0-9_'])[A-Za-z_][A-Za-z0-9_']*"
-    r"(?:\.[A-Za-z_][A-Za-z0-9_']*)*(?![A-Za-z0-9_'])"
+# Any line that starts a new top-level command ends the previous
+# declaration's text, so trailing `example`/`instance`/`open`/... commands
+# are never attributed to (and never make clauses "reachable" from) the
+# preceding declaration.
+_COMMAND_START_RE = re.compile(
+    r"(?m)^[ \t]*(?:@\[|#|"
+    r"(?:private|protected|public|noncomputable|partial|unsafe|nonrec|"
+    r"scoped|local|theorem|lemma|def|abbrev|structure|inductive|class|"
+    r"instance|example|opaque|axiom|namespace|section|end|variable|universe|"
+    r"set_option|attribute|mutual|deriving|export|notation|macro|"
+    r"macro_rules|syntax|elab|initialize|open)"
+    rf"{_LEAN_NA})"
 )
+# Command keywords that must only ever start a line (after attributes and
+# modifiers). A mid-line occurrence (`def a := 0 namespace X def b := ...`)
+# would desynchronize namespace/declaration tracking.
+_LAYOUT_KEYWORD_RE = re.compile(
+    rf"{_LEAN_NB}(theorem|def|abbrev|structure|inductive|class|instance|"
+    rf"example|opaque|axiom|namespace|section|end|mutual){_LEAN_NA}"
+)
+_LAYOUT_ALLOWED_PREFIX_RE = re.compile(
+    r"^[ \t]*"
+    rf"{_ATTR_PREFIX}"
+    r"(?:open[^\n]*?[ \t]in[ \t]+)?"
+    rf"{_DECL_MODIFIERS}$"
+)
+_IDENT_TOKEN_RE = re.compile(rf"{_LEAN_NB}{_LEAN_NAME}{_LEAN_NA}")
+# Metaprogramming / aliasing commands are never legitimate in a lowered
+# obligation file: they can silently redefine what a clause symbol means
+# (`notation "loop_inv" => True`, `open X renaming t → loop_inv`).
+OBLIGATION_META_TOKENS_RE = re.compile(
+    rf"{_LEAN_NB}(notation|infix|infixl|infixr|prefix|postfix|macro|"
+    r"macro_rules|syntax|declare_syntax_cat|elab|elab_rules|implemented_by|"
+    r"extern|csimp|renaming|export|run_cmd|run_elab|run_meta|run_tac|"
+    rf"initialize|builtin_initialize|by_elab){_LEAN_NA}"
+)
+LEAN_RESERVED_WORDS = frozenset(
+    {
+        "theorem", "lemma", "def", "abbrev", "structure", "inductive",
+        "class", "instance", "example", "opaque", "axiom", "namespace",
+        "section", "end", "mutual", "fun", "let", "have", "show", "from",
+        "match", "with", "if", "then", "else", "do", "by", "at", "in",
+        "where", "open", "import", "deriving", "forall", "exists",
+    }
+)
+
+
+def _normalize_guillemets(code: str) -> str:
+    """Rewrite `«x»` as `x` (Lean treats them identically) when `x` is a plain
+    non-keyword identifier; otherwise as an opaque placeholder identifier."""
+    out: list[str] = []
+    i = 0
+    counter = 0
+    while True:
+        j = code.find("\u00ab", i)
+        if j == -1:
+            out.append(code[i:])
+            break
+        k = code.find("\u00bb", j + 1)
+        if k == -1:
+            out.append(code[i:])
+            break
+        inner = code[j + 1 : k]
+        out.append(code[i:j])
+        if (
+            re.fullmatch(_LEAN_ATOM, inner)
+            and inner not in LEAN_RESERVED_WORDS
+        ):
+            out.append(inner)
+        else:
+            counter += 1
+            out.append(f"_audit_guillemet_{counter}")
+        i = k + 1
+    return "".join(out)
+
+
+def _layout_violations(code: str) -> list[str]:
+    """Return command keywords that do not start their own line."""
+    bad: list[str] = []
+    for line in code.split("\n"):
+        stripped = line.lstrip()
+        if stripped.startswith("attribute") and re.match(
+            rf"attribute{_LEAN_NA}", stripped
+        ):
+            continue
+        scan = re.sub(r"@\[[^\]\n]*\]", lambda m: " " * len(m.group(0)), line)
+        for m in _LAYOUT_KEYWORD_RE.finditer(scan):
+            prefix = scan[: m.start()]
+            if not _LAYOUT_ALLOWED_PREFIX_RE.match(prefix):
+                bad.append(f"{m.group(1)!r} in line {line.strip()[:80]!r}")
+    return bad
 
 
 def _split_top_level_assign(decl_text: str) -> tuple[str, str]:
@@ -3546,24 +3764,32 @@ def _extract_lean_declarations(
     stripped_code: str,
 ) -> tuple[list[_LeanDeclInfo], list[str]]:
     """Extract top-level declarations and detect duplicate names in scope."""
-    events: list[tuple[int, int, str, re.Match[str]]] = []
+    events: list[tuple[int, int, str, re.Match[str] | None]] = []
+    decl_starts: set[int] = set()
     for m in _DECL_HEADER_RE.finditer(stripped_code):
         events.append((m.start(), m.end(), "decl", m))
+        decl_starts.add(m.start())
     for m in _NS_OPEN_RE.finditer(stripped_code):
         events.append((m.start(), m.end(), "ns", m))
     for m in _SECTION_OPEN_RE.finditer(stripped_code):
         events.append((m.start(), m.end(), "sec", m))
     for m in _END_RE.finditer(stripped_code):
         events.append((m.start(), m.end(), "end", m))
-    events.sort(key=lambda e: e[0])
+    taken = {e[0] for e in events}
+    for m in _COMMAND_START_RE.finditer(stripped_code):
+        if m.start() not in taken:
+            events.append((m.start(), m.end(), "other", None))
+    events.sort(key=lambda e: (e[0], e[2] == "other"))
 
-    # Scope stack entries: ("ns", [parts...]) or ("sec", name_or_empty).
     scope_stack: list[tuple[str, str]] = []
     decls: list[_LeanDeclInfo] = []
     seen_full: set[str] = set()
     dups: list[str] = []
+    anon = 0
 
     for idx, (start, end, ev_kind, m) in enumerate(events):
+        if ev_kind == "other" or m is None:
+            continue
         if ev_kind == "ns":
             scope_stack.append(("ns", m.group("name")))
             continue
@@ -3576,7 +3802,6 @@ def _extract_lean_declarations(
                 if not end_name:
                     scope_stack.pop()
                 else:
-                    # Pop matching namespace/section if present.
                     for rev in range(len(scope_stack) - 1, -1, -1):
                         if scope_stack[rev][1] == end_name:
                             scope_stack = scope_stack[:rev]
@@ -3585,11 +3810,16 @@ def _extract_lean_declarations(
                         scope_stack.pop()
             continue
 
-        next_start = (
-            events[idx + 1][0] if idx + 1 < len(events) else len(stripped_code)
-        )
+        next_start = len(stripped_code)
+        for later in events[idx + 1 :]:
+            if later[0] > start:
+                next_start = later[0]
+                break
         raw_chunk = stripped_code[start:next_start].strip()
         short = m.group("name")
+        if short is None:
+            anon += 1
+            short = f"_audit_anonymous_{m.group('kind')}_{anon}"
         ns_prefix = ".".join(val for k, val in scope_stack if k == "ns" and val)
         if short.startswith("_root_."):
             full = short[len("_root_.") :]
@@ -3607,7 +3837,7 @@ def _extract_lean_declarations(
                 name=full,
                 short_name=short,
                 kind=m.group("kind"),
-                is_private=(m.group("vis") == "private"),
+                is_private="private" in (m.group("mods") or "").split(),
                 signature=sig,
                 body=body,
                 full_text=raw_chunk,
@@ -3732,6 +3962,56 @@ def _normalize_ws(expr: str) -> str:
     return re.sub(r"\s+", " ", _strip_outer_parens(expr)).strip()
 
 
+def _split_top_level_args(expr: str) -> list[str]:
+    """Split a prefix application `f a (b c) d` into top-level atoms."""
+    parts: list[str] = []
+    depth = 0
+    cur: list[str] = []
+    for ch in expr:
+        if ch in "([{⟨⦃":
+            depth += 1
+        elif ch in ")]}⟩⦄" and depth > 0:
+            depth -= 1
+        if depth == 0 and ch.isspace():
+            if cur:
+                parts.append("".join(cur))
+                cur = []
+            continue
+        cur.append(ch)
+    if cur:
+        parts.append("".join(cur))
+    return parts
+
+
+def _negation_inner(expr: str) -> str | None:
+    """Return `P` for `¬ P` / `Not P`, else `None`."""
+    s = _strip_outer_parens(expr)
+    m = re.match(r"^(?:¬|Not(?![A-Za-z0-9_']))\s*", s)
+    if not m:
+        ne = _split_top_level_op(s, "≠")
+        if len(ne) == 2:
+            return f"{_normalize_ws(ne[0])} = {_normalize_ws(ne[1])}"
+        return None
+    return _strip_outer_parens(s[m.end() :])
+
+
+def _top_level_colon(expr: str) -> int:
+    depth = 0
+    for i, ch in enumerate(expr):
+        if ch in "([{⟨⦃":
+            depth += 1
+        elif ch in ")]}⟩⦄" and depth > 0:
+            depth -= 1
+        elif (
+            depth == 0
+            and ch == ":"
+            and not expr.startswith(":=", i)
+            and not (i > 0 and expr[i - 1] == ":")
+        ):
+            return i
+    return -1
+
+
 def _is_trivial_lean_expr(
     expr: str,
     decl_bodies: dict[str, str],
@@ -3739,58 +4019,146 @@ def _is_trivial_lean_expr(
     depth: int = 0,
     seen: frozenset[str] = frozenset(),
 ) -> bool:
-    """Return True if Lean expression is trivially `True` / tautological."""
-    if depth > 12:
+    """Return True if Lean expression is trivially `True` / tautological.
+
+    Syntactic (deliberately conservative toward flagging) detection of the
+    common `kani#5238` disguises: `True`, `∀ _, True`, `let _ := m; True`,
+    `x = x`, `Eq x x`, `HEq x x`, `P ↔ P`, `(True : Prop)`, `id True`,
+    `(fun _ => True) x`, `¬ False`, `¬¬True`, `P → P`, `False → P`,
+    `P ∨ ¬ P`, `∃ x, x = e`, `if c then True else True`, `match` with
+    all-`True` arms, and local aliases of any of these.
+    """
+    if depth > 16:
         return False
+    rec = lambda e: _is_trivial_lean_expr(  # noqa: E731
+        e, decl_bodies, depth=depth + 1, seen=seen
+    )
     s = _strip_binders_and_lets(expr)
     if not s:
         return False
     if s in ("True", "_root_.True", "True.intro", "trivial"):
         return True
-    # Implication chains `P → Q`: trivial if `P` is `False` or `Q` is trivial.
+    # `∃ x, x = e` / `∃ x, e = x` / `∃ x, True`.
+    ex_m = re.match(r"^(?:∃!?|exists(?![A-Za-z0-9_']))", s)
+    if ex_m:
+        comma = _find_top_level_token(s, ",")
+        if comma != -1:
+            bound = _binder_names(s[ex_m.end() : comma])
+            body = s[comma + 1 :].strip()
+            if rec(body):
+                return True
+            eq_parts = _split_top_level_op(_strip_outer_parens(body), "=")
+            if len(eq_parts) == 2:
+                lhs = _normalize_ws(eq_parts[0])
+                rhs = _normalize_ws(eq_parts[1])
+                for var, other in ((lhs, rhs), (rhs, lhs)):
+                    if var in bound and not re.search(
+                        rf"{_LEAN_NB}{re.escape(var)}{_LEAN_NA}", other
+                    ):
+                        return True
+        return False
+    # Type ascription `(e : T)`.
+    colon = _top_level_colon(s)
+    if colon != -1:
+        return rec(s[:colon])
+    # `if c then A else B` with both branches trivial.
+    if re.match(r"^if(?![A-Za-z0-9_'])", s):
+        then_i = _find_top_level_token(s, " then ")
+        else_i = _find_top_level_token(s, " else ")
+        if then_i != -1 and else_i > then_i:
+            return rec(s[then_i + 6 : else_i]) and rec(s[else_i + 6 :])
+        return False
+    # `match ... with | p => A | q => B` with every arm trivial.
+    if re.match(r"^match(?![A-Za-z0-9_'])", s):
+        with_i = _find_top_level_token(s, " with")
+        if with_i != -1:
+            rhss = _equation_rhss(s[with_i + 5 :])
+            if rhss:
+                return all(rec(r) for r in rhss)
+        return False
+    # Implication chains `P → Q`: trivial if some premise is `False`, the
+    # conclusion is trivial, or some premise equals the conclusion.
     imp_parts = _split_top_level_op(s, "→")
     if len(imp_parts) == 1:
         imp_parts = _split_top_level_op(s, "->")
     if len(imp_parts) > 1:
-        if any(
-            _normalize_ws(p) in ("False", "_root_.False")
-            for p in imp_parts[:-1]
-        ):
+        concl = _normalize_ws(imp_parts[-1])
+        for p in imp_parts[:-1]:
+            np_ = _normalize_ws(p)
+            if np_ in ("False", "_root_.False") or np_ == concl:
+                return True
+        return rec(imp_parts[-1])
+    # `P ↔ Q`: trivial if syntactically equal or both sides trivial.
+    iff_parts = _split_top_level_op(s, "↔")
+    if len(iff_parts) == 2:
+        if _normalize_ws(iff_parts[0]) == _normalize_ws(iff_parts[1]):
             return True
-        if _is_trivial_lean_expr(
-            imp_parts[-1], decl_bodies, depth=depth + 1, seen=seen
-        ):
-            return True
+        return rec(iff_parts[0]) and rec(iff_parts[1])
     # Conjunction `P ∧ Q`: trivial if every conjunct is trivial.
     conj_parts = _split_top_level_op(s, "∧")
     if len(conj_parts) == 1:
         conj_parts = _split_top_level_op(s, "/\\")
     if len(conj_parts) > 1:
-        return all(
-            _is_trivial_lean_expr(p, decl_bodies, depth=depth + 1, seen=seen)
-            for p in conj_parts
-        )
-    # Disjunction `P ∨ Q`: trivial if any disjunct is trivial.
+        return all(rec(p) for p in conj_parts)
+    # Disjunction `P ∨ Q`: trivial if any disjunct is trivial or the
+    # disjunction contains an excluded-middle pair `P ∨ ¬ P`.
     disj_parts = _split_top_level_op(s, "∨")
     if len(disj_parts) == 1:
         disj_parts = _split_top_level_op(s, "\\/")
     if len(disj_parts) > 1:
-        return any(
-            _is_trivial_lean_expr(p, decl_bodies, depth=depth + 1, seen=seen)
-            for p in disj_parts
-        )
-    # Negation of `False`: `¬ False` / `Not False`.
-    if re.fullmatch(r"(?:¬|Not)\s*\(?\s*(?:_root_\.)?False\s*\)?", s):
-        return True
-    # Reflexive self-equality tautology `x = x` (e.g. `m' = m'`, `0 = 0`).
-    eq_parts = _split_top_level_op(s, "=")
-    if len(eq_parts) == 2:
-        lhs = _normalize_ws(eq_parts[0])
-        rhs = _normalize_ws(eq_parts[1])
-        if lhs and lhs == rhs:
+        normed = {_normalize_ws(p) for p in disj_parts}
+        for p in disj_parts:
+            inner = _negation_inner(p)
+            if inner is not None and _normalize_ws(inner) in normed:
+                return True
+        return any(rec(p) for p in disj_parts)
+    # Negation: `¬ False`, `¬ ¬ P` with `P` trivial.
+    inner = _negation_inner(s)
+    if inner is not None:
+        if _normalize_ws(inner) in ("False", "_root_.False"):
             return True
+        inner2 = _negation_inner(inner)
+        return inner2 is not None and rec(inner2)
+    # Reflexive relations `x = x`, `x ≤ x`, `x ≥ x`, `x ≍ x`.
+    for op in ("=", "≤", "≥", "≍"):
+        rel_parts = _split_top_level_op(s, op)
+        if len(rel_parts) == 2:
+            lhs = _normalize_ws(rel_parts[0])
+            rhs = _normalize_ws(rel_parts[1])
+            if lhs and lhs == rhs:
+                return True
+    # Beta redex `(fun x => body) arg` with trivial body.
+    if s.startswith("("):
+        args = _split_top_level_args(s)
+        if len(args) >= 2 and re.match(
+            r"^\(\s*(?:fun(?![A-Za-z0-9_'])|λ)", args[0]
+        ):
+            return rec(args[0])
+    # Prefix forms `Eq a a`, `HEq a a`, `Iff P Q`, `And P Q`, `Or P Q`,
+    # `Not P`, `id P`, `Function.const _ P x`.
+    args = _split_top_level_args(s)
+    if args:
+        head = args[0].removeprefix("_root_.").removeprefix("@")
+        rest = args[1:]
+        if head in ("Eq", "HEq") and len(rest) >= 2:
+            if _normalize_ws(rest[-2]) == _normalize_ws(rest[-1]):
+                return True
+        if head in ("Eq.refl", "rfl", "HEq.refl", "Iff.rfl"):
+            return True
+        if head == "Iff" and len(rest) == 2:
+            return _normalize_ws(rest[0]) == _normalize_ws(rest[1]) or (
+                rec(rest[0]) and rec(rest[1])
+            )
+        if head == "And" and len(rest) == 2:
+            return rec(rest[0]) and rec(rest[1])
+        if head == "Or" and len(rest) == 2:
+            return rec(rest[0]) or rec(rest[1])
+        if head in ("id", "Function.id") and len(rest) == 1:
+            return rec(rest[0])
+        if head == "Function.const" and len(rest) >= 2:
+            return rec(rest[1])
     # Follow local alias definitions (e.g., `def triv := True`).
-    head_m = LEAN_IDENT_RE.match(s)
+    head_m = re.match(_LEAN_NAME, s)
     if head_m:
         head = head_m.group(0)
         if head.startswith("_root_."):
@@ -3823,10 +4191,10 @@ def _extract_param_names_from_sig(sig: str) -> list[tuple[str, str]]:
     i = 0
     n = len(param_region)
     while i < n:
-        if param_region[i] in "({[":
+        if param_region[i] in "({[⦃":
             open_ch = param_region[i]
-            close_ch = {")": "(", "}": "{", "]": "["}
-            matching = {"(": ")", "{": "}", "[": "]"}[open_ch]
+            close_ch = {")": "(", "}": "{", "]": "[", "⦄": "⦃"}
+            matching = {"(": ")", "{": "}", "[": "]", "⦃": "⦄"}[open_ch]
             depth = 1
             j = i + 1
             while j < n and depth > 0:
@@ -3840,11 +4208,11 @@ def _extract_param_names_from_sig(sig: str) -> list[tuple[str, str]]:
                 names_part, ty_part = inner.split(":", 1)
                 ty_clean = ty_part.strip()
                 for nm in names_part.split():
-                    if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_']*", nm):
+                    if re.fullmatch(_LEAN_ATOM, nm):
                         params.append((nm, ty_clean))
             else:
                 for nm in inner.split():
-                    if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_']*", nm):
+                    if re.fullmatch(_LEAN_ATOM, nm):
                         params.append((nm, ""))
             i = j
             _ = close_ch
@@ -3902,7 +4270,7 @@ def _strip_dead_lets_for_var(body: str, var: str) -> str:
                 sep_len = 1
         hdr = s[3:semi].strip()
         cont = s[semi + sep_len :].strip()
-        bind_m = re.match(r"^([A-Za-z_][A-Za-z0-9_']*)\b", hdr)
+        bind_m = re.match(rf"^({_LEAN_ATOM}){_LEAN_NA}", hdr)
         if not bind_m:
             break
         bname = bind_m.group(1)
@@ -3911,7 +4279,7 @@ def _strip_dead_lets_for_var(body: str, var: str) -> str:
             continue
         # If the let-bound name is never referenced in continuation, drop it.
         if not re.search(
-            rf"(?<![A-Za-z0-9_']){re.escape(bname)}(?![A-Za-z0-9_'])", cont
+            rf"{_LEAN_NB}{re.escape(bname)}{_LEAN_NA}", cont
         ):
             s = cont
             continue
@@ -3920,15 +4288,39 @@ def _strip_dead_lets_for_var(body: str, var: str) -> str:
     return s
 
 
+def _formula_atoms(expr: str, depth: int = 0) -> list[str]:
+    """Split a formula into atoms at top-level `∧ ∨ → ↔ ¬` connectives."""
+    s = _strip_binders_and_lets(expr)
+    if depth > 24 or not s:
+        return [s] if s else []
+    for op_pair in (("∧", "/\\"), ("∨", "\\/"), ("↔", None), ("→", "->")):
+        parts = _split_top_level_op(s, op_pair[0])
+        if len(parts) == 1 and op_pair[1] is not None:
+            parts = _split_top_level_op(s, op_pair[1])
+        if len(parts) > 1:
+            out: list[str] = []
+            for p in parts:
+                out.extend(_formula_atoms(p, depth + 1))
+            return out
+    m = re.match(r"^(?:¬|Not(?![A-Za-z0-9_']))\s*", s)
+    if m:
+        return _formula_atoms(s[m.end() :], depth + 1)
+    return [s]
+
+
 def _var_used_meaningfully(var: str, body: str, decl_bodies: dict[str, str]) -> bool:
-    """Return True if `var` is used non-trivially in `body` (not `v = v`)."""
+    """Return True if `var` is used non-trivially in `body` (not `v = v`).
+
+    The conjunct mentioning `var` must be non-trivial AND some atomic
+    subformula mentioning `var` must be non-trivial, so `ret = r ∨ m' = m'`
+    or `ret = r ∧ (HEq m' m' ∨ False)` never count as using `m'`.
+    """
     if var == "_" or var.startswith("_"):
         return False
     cleaned = _strip_dead_lets_for_var(body, var)
-    var_re = re.compile(rf"(?<![A-Za-z0-9_']){re.escape(var)}(?![A-Za-z0-9_'])")
+    var_re = re.compile(rf"{_LEAN_NB}{re.escape(var)}{_LEAN_NA}")
     if not var_re.search(cleaned):
         return False
-    # Check conjuncts: at least one non-trivial conjunct must reference `var`.
     conj_parts = _split_top_level_op(_strip_binders_and_lets(cleaned), "∧")
     if len(conj_parts) == 1:
         conj_parts = _split_top_level_op(_strip_binders_and_lets(cleaned), "/\\")
@@ -3937,7 +4329,24 @@ def _var_used_meaningfully(var: str, body: str, decl_bodies: dict[str, str]) -> 
             continue
         if _is_trivial_lean_expr(part, decl_bodies):
             continue
-        return True
+        for atom in _formula_atoms(part):
+            if var_re.search(atom) and not _is_trivial_lean_expr(
+                atom, decl_bodies
+            ):
+                return True
+    return False
+
+
+def _has_top_level_frame_anchor(body: str) -> bool:
+    """Whether some top-level conjunct of `body` IS an ambient-frame anchor
+    application (not merely a mention under `∨` / `→` / `¬`)."""
+    s = _strip_binders_and_lets(body)
+    conj = _split_top_level_op(s, "∧")
+    for part in conj:
+        p = _strip_outer_parens(part)
+        m = AMBIENT_FRAME_ANCHOR_RE.match(p.removeprefix("_root_."))
+        if m and len(_split_top_level_args(p)) > 1:
+            return True
     return False
 
 
@@ -3945,10 +4354,24 @@ def _postcondition_ignores_ambient_memory(
     params: list[tuple[str, str]],
     body: str,
     decl_bodies: dict[str, str],
+    *,
+    unbound_arity: int = 0,
 ) -> tuple[bool, str]:
-    """Detect `veil#226` ambient-memory blindness in a stateful postcondition."""
-    if AMBIENT_FRAME_ANCHOR_RE.search(body):
+    """Detect `veil#226` ambient-memory blindness in a stateful postcondition.
+
+    The post-memory is the LAST parameter (the post type ends in
+    `Memory → Prop`), never merely the last `Memory`-annotated one: in
+    `def post (a) (m₀ : Memory) : Value → Memory → Prop := fun r _ => ...`
+    the ignored `_` is the post-memory, not `m₀`.
+    """
+    if _has_top_level_frame_anchor(body):
         return False, ""
+    if unbound_arity > 0:
+        return (
+            True,
+            f"stateful postcondition leaves {unbound_arity} trailing "
+            "parameter(s) point-free, so its post-memory use cannot be audited",
+        )
     if not params:
         # Point-free alias: follow local def if it's a single identifier.
         norm = _normalize_ws(body)
@@ -3969,51 +4392,256 @@ def _postcondition_ignores_ambient_memory(
             "stateful postcondition has no memory parameters and references no "
             "ambient memory projection",
         )
-    # Identify explicit `Memory`-typed parameters if annotated.
-    mem_params = [
-        (idx, name)
-        for idx, (name, ty) in enumerate(params)
-        if re.search(r"\bMemory\b", ty)
-    ]
-    if mem_params:
-        # Post-memory is the last `Memory` parameter.
-        _, post_mem_name = mem_params[-1]
-        if not _var_used_meaningfully(post_mem_name, body, decl_bodies):
-            return (
-                True,
-                f"stateful postcondition ignores post-memory parameter "
-                f"`{post_mem_name}`",
-            )
-        return False, ""
-    # Unannotated lambda / def: standard stateful postcondition has 4 params
-    # `(args, mem₀, retVal, mem₁)` (or 2 params `(retVal, mem₁)`).
-    if len(params) >= 4:
-        post_mem_name = params[-1][0]
-        if not _var_used_meaningfully(post_mem_name, body, decl_bodies):
-            return (
-                True,
-                f"stateful postcondition ignores post-memory parameter "
-                f"`{post_mem_name}`",
-            )
-        return False, ""
-    # Fewer than 4 params with no `Memory` annotation: return-value-only!
-    if MEMORY_PROJECTION_RE.search(body):
-        return False, ""
-    return (
-        True,
-        f"stateful postcondition has return-value-only arity ({len(params)} "
-        f"params, no `Memory` parameter)",
-    )
+    has_mem_type = any(re.search(r"\bMemory\b", ty) for _, ty in params)
+    if len(params) < 4 and not has_mem_type:
+        # Fewer than 4 params with no `Memory` annotation: return-value-only!
+        if MEMORY_PROJECTION_RE.search(body):
+            return False, ""
+        return (
+            True,
+            f"stateful postcondition has return-value-only arity ({len(params)} "
+            f"params, no `Memory` parameter)",
+        )
+    post_mem_name, post_mem_ty = params[-1]
+    if post_mem_ty and not re.search(r"\bMemory\b", post_mem_ty):
+        return (
+            True,
+            f"stateful postcondition's last parameter `{post_mem_name}` has "
+            f"type `{post_mem_ty}`, not the post-`Memory`",
+        )
+    if not _var_used_meaningfully(post_mem_name, body, decl_bodies):
+        return (
+            True,
+            f"stateful postcondition ignores post-memory parameter "
+            f"`{post_mem_name}`",
+        )
+    return False, ""
+
+
+def _arrow_arity(sig_type: str) -> int:
+    """Number of top-level `→` binders remaining in a declaration type."""
+    t = _equation_head(sig_type)
+    parts = _split_top_level_op(t, "→")
+    if len(parts) == 1:
+        parts = _split_top_level_op(t, "->")
+    return len(parts) - 1
+
+
+def _signature_type(sig: str) -> str:
+    """Return the text after the first depth-0 `:` of a signature, or ``."""
+    depth = 0
+    for i, ch in enumerate(sig):
+        if ch in "([{⟨⦃":
+            depth += 1
+        elif ch in ")]}⟩⦄" and depth > 0:
+            depth -= 1
+        elif depth == 0 and ch == ":" and not sig.startswith(":=", i):
+            return sig[i + 1 :].strip()
+    return ""
+
+
+def _is_theorem_like(d: _LeanDeclInfo) -> bool:
+    """Theorems whose statement is their type (not `theorem t : Prop := s`)."""
+    if d.kind not in ("theorem", "lemma"):
+        return False
+    return _normalize_ws(_equation_head(_signature_type(d.signature))) != "Prop"
+
+
+def _equation_head(sig_type: str) -> str:
+    """Strip equation-compiler alternatives (`| pats => rhs`) from a type."""
+    idx = _find_top_level_token(sig_type, "|")
+    return sig_type if idx == -1 else sig_type[:idx]
+
+
+def _equation_rhss(sig: str) -> list[str] | None:
+    """Return the right-hand sides of `def f : T | pats => rhs | ...`."""
+    idx = _find_top_level_token(sig, "|")
+    if idx == -1:
+        return None
+    alts = _split_top_level_op(sig[idx + 1 :], "|")
+    rhss: list[str] = []
+    for alt in alts:
+        arrow = _find_top_level_token(alt, "=>")
+        if arrow == -1:
+            return None
+        rhss.append(alt[arrow + 2 :].strip())
+    return rhss
+
+
+def _decl_statement(d: _LeanDeclInfo) -> str | None:
+    """The proposition a declaration denotes (type for theorems, else body)."""
+    if _is_theorem_like(d):
+        return _signature_type(d.signature)
+    return d.body or None
+
+
+def _decl_dependency_text(d: _LeanDeclInfo) -> str:
+    """Text whose identifiers a declaration's meaning depends on.
+
+    A theorem's meaning is its statement only: clause symbols mentioned only
+    inside its proof are dropped from the obligation it states.
+    """
+    if _is_theorem_like(d):
+        return d.signature
+    return d.signature + " " + d.body
+
+
+def _inductive_ctor_trivial(ctor: str) -> bool:
+    """Whether an inductive-predicate constructor proves its predicate at
+    every index without premises (`| intro`, `| intro {i a} : P i a`)."""
+    c = ctor.strip()
+    if not c:
+        return False
+    colon = _top_level_colon(c)
+    head = c if colon == -1 else c[:colon]
+    if re.search(r"[(\[⦃]", head):
+        return False
+    if colon == -1:
+        return True
+    ty = c[colon + 1 :].strip()
+    if re.search(r"→|->|∀|forall", ty):
+        return False
+    implicit: set[str] = set()
+    for grp in re.findall(r"\{([^{}]*)\}", head):
+        implicit |= _binder_names(grp)
+    args = _split_top_level_args(ty)[1:]
+    seen: set[str] = set()
+    for arg in args:
+        if arg == "_":
+            continue
+        if arg not in implicit or arg in seen:
+            return False
+        seen.add(arg)
+    return True
+
+
+def _clause_decl_trivial(
+    d: _LeanDeclInfo, decl_bodies: dict[str, str]
+) -> tuple[bool, str]:
+    """Return `(trivial, why)` for a clause declaration, failing closed."""
+    if _is_theorem_like(d):
+        stmt = _signature_type(d.signature)
+        if not stmt:
+            return True, "theorem clause has no statement"
+        return _is_trivial_lean_expr(stmt, decl_bodies), "statement"
+    if d.kind in ("def", "abbrev", "theorem", "lemma", "instance"):
+        if d.body:
+            return _is_trivial_lean_expr(d.body, decl_bodies), "body"
+        rhss = _equation_rhss(d.signature)
+        if rhss is None:
+            return True, "clause has no inspectable `:=` body or equations"
+        return (
+            bool(rhss)
+            and all(_is_trivial_lean_expr(r, decl_bodies) for r in rhss),
+            "equations",
+        )
+    if d.kind == "inductive":
+        idx = _find_top_level_token(d.signature, "|")
+        if idx == -1:
+            # No constructors: uninhabited (False-like), which is not a
+            # trivially-true weakening.
+            return False, "inductive"
+        for ctor in _split_top_level_op(d.signature[idx + 1 :], "|"):
+            if _inductive_ctor_trivial(ctor):
+                return True, "premise-free, index-unconstrained constructor"
+        return False, "inductive"
+    if d.kind == "structure":
+        rest = d.signature
+        where_m = re.search(rf"{_LEAN_NB}where{_LEAN_NA}", rest)
+        fields = rest[where_m.end() :].strip() if where_m else ""
+        if not fields or re.fullmatch(rf"{_LEAN_ATOM}\s*::", fields):
+            return True, "field-free structure"
+        return False, "structure"
+    return True, f"unsupported clause declaration kind {d.kind!r}"
+
+
+_BINDER_CUT_RE = re.compile(r"[∈∉⊆⊂<>≤≥≠]")
+
+
+def _binder_names(region: str) -> set[str]:
+    """Binder names introduced by a binder region (`(x y : T) z ⟨a, b⟩`)."""
+    cut = _BINDER_CUT_RE.search(region)
+    if cut:
+        region = region[: cut.start()]
+    names: set[str] = set()
+    for name, _ty in _extract_param_names_from_sig(region):
+        names.add(name)
+    return names
+
+
+_FUN_BINDER_RE = re.compile(
+    rf"{_LEAN_NB}(?:fun|λ){_LEAN_NA}((?:(?!=>|↦).)*?)(?:=>|↦)", re.S
+)
+_QUANT_BINDER_RE = re.compile(
+    rf"(?:{_LEAN_NB}(?:forall|exists){_LEAN_NA}|∀|∃!?|Σ'?|Π|∏|∑)([^,]*?),", re.S
+)
+_LET_BINDER_RE = re.compile(
+    rf"{_LEAN_NB}(?:let(?:[ \t]+rec)?|have|obtain|show){_LEAN_NA}"
+    r"((?:(?!:=|\n).)*)"
+)
+_MATCH_ARM_RE = re.compile(r"\|([^|\n]*?)(?:=>|↦)")
+_BRACKET_BINDER_RE = re.compile(
+    rf"[(\{{⦃\[]\s*((?:{_LEAN_ATOM}\s+)*{_LEAN_ATOM})\s*:(?!=)"
+)
+_WHERE_RE = re.compile(rf"{_LEAN_NB}where{_LEAN_NA}")
+
+
+def _binder_shadow_hits(code: str, names: set[str]) -> set[str]:
+    """Return which `names` are (re)bound as local binders anywhere in `code`.
+
+    A local `∀ (loop_inv : Prop)`, `fun loop_inv => ...`, `let loop_inv :=
+    True`, match-arm pattern, or `where loop_inv := True` makes a clause
+    symbol token refer to a local instead of the checked clause declaration.
+    """
+    if not names:
+        return set()
+    hits: set[str] = set()
+    for m in _FUN_BINDER_RE.finditer(code):
+        hits |= _binder_names(m.group(1)) & names
+    for m in _QUANT_BINDER_RE.finditer(code):
+        hits |= _binder_names(m.group(1)) & names
+    for m in _LET_BINDER_RE.finditer(code):
+        region = m.group(1)
+        colon = -1
+        depth = 0
+        for i, ch in enumerate(region):
+            if ch in "([{⟨⦃":
+                depth += 1
+            elif ch in ")]}⟩⦄" and depth > 0:
+                depth -= 1
+            elif depth == 0 and ch == ":":
+                colon = i
+                break
+        hits |= _binder_names(region if colon == -1 else region[:colon]) & names
+    for m in _MATCH_ARM_RE.finditer(code):
+        hits |= _binder_names(m.group(1)) & names
+    for m in _BRACKET_BINDER_RE.finditer(code):
+        hits |= set(m.group(1).split()) & names
+    for m in _WHERE_RE.finditer(code):
+        tail = code[m.end() :]
+        nxt = _COMMAND_START_RE.search(tail)
+        block = tail[: nxt.start()] if nxt else tail
+        for line in block.split("\n"):
+            lm = re.match(rf"\s*({_LEAN_ATOM})", line)
+            if lm and lm.group(1) in names:
+                hits.add(lm.group(1))
+    return hits
 
 
 def _compute_decl_reachability(
     decls: list[_LeanDeclInfo], root_names: Sequence[str]
 ) -> set[str]:
-    """Compute transitive set of declaration names referenced from roots."""
+    """Compute transitive set of declaration names referenced from roots.
+
+    Only the text a declaration's meaning depends on is followed (a theorem's
+    statement, not its proof), and an identifier resolves to EVERY
+    declaration it could name (exact, namespace-relative, or same final
+    component), so reachability over-approximates Lean name resolution.
+    """
     by_full: dict[str, _LeanDeclInfo] = {d.name: d for d in decls}
-    by_short: dict[str, list[str]] = {}
+    by_last: dict[str, list[str]] = {}
     for d in decls:
-        by_short.setdefault(d.short_name, []).append(d.name)
+        by_last.setdefault(d.name.rsplit(".", 1)[-1], []).append(d.name)
 
     visited: set[str] = set()
     stack: list[str] = [r for r in root_names if r in by_full]
@@ -4023,34 +4651,39 @@ def _compute_decl_reachability(
             continue
         visited.add(cur)
         info = by_full[cur]
-        tokens = set(_IDENT_TOKEN_RE.findall(info.signature + " " + info.body))
+        tokens = set(_IDENT_TOKEN_RE.findall(_decl_dependency_text(info)))
         for tok in tokens:
             clean = tok[len("_root_.") :] if tok.startswith("_root_.") else tok
-            if clean in by_full and clean not in visited:
-                stack.append(clean)
-            elif clean in by_short:
-                for cand in by_short[clean]:
-                    if cand not in visited:
-                        stack.append(cand)
+            if "." in clean:
+                # Qualified name (or `x.field` projection): only declarations
+                # whose full name ends with the whole dotted token.
+                cands = [
+                    n for n in by_full if n == clean or n.endswith("." + clean)
+                ]
             else:
-                # Also match suffix relative to current namespace.
-                if "." in cur:
-                    ns = cur.rsplit(".", 1)[0]
-                    qual = f"{ns}.{clean}"
-                    if qual in by_full and qual not in visited:
-                        stack.append(qual)
+                cands = by_last.get(clean, [])
+            for cand in cands:
+                if cand not in visited:
+                    stack.append(cand)
     return visited
 
 
 def _resolve_decl_for_symbol(
     sym: str, decls: list[_LeanDeclInfo]
 ) -> list[_LeanDeclInfo]:
-    """Match a Lean clause symbol against extracted declarations."""
-    exact = [d for d in decls if d.name == sym]
-    if exact:
-        return exact
+    """Return EVERY declaration a Lean symbol could resolve to.
+
+    Exact matches are not preferred: `LoopAccum.inv` and a shadowing
+    `LoopAccum.Inner.inv` (or any other declaration sharing the final name
+    component) are all returned, so callers fail closed on ambiguity.
+    """
+    last = sym.rsplit(".", 1)[-1]
     return [
-        d for d in decls if d.short_name == sym or d.name.endswith("." + sym)
+        d
+        for d in decls
+        if d.name == sym
+        or d.name.endswith("." + sym)
+        or d.name.rsplit(".", 1)[-1] == last
     ]
 
 
@@ -4152,6 +4785,7 @@ def check_dropped_contracts(metadata_path: Path) -> DroppedContractsReport:
 
     findings: list[DroppedContractFinding] = []
     seen_items: set[str] = set()
+    input_files: list[str] = []
     items_checked = 0
     clauses_checked = 0
 
@@ -4205,7 +4839,16 @@ def check_dropped_contracts(metadata_path: Path) -> DroppedContractsReport:
         needs_ambient = is_stateful or mutates_memory
 
         claim_decl = raw_item.get("claim_decl")
-        if claim_decl is not None and not is_lean_ident(claim_decl):
+        if claim_decl is None:
+            # Without an explicit exported claim, every public declaration
+            # would be a reachability root, so a dead public helper could keep
+            # a dropped clause "reachable".
+            return infra_fail(
+                "invalid_metadata",
+                f"item {item_name!r}: claim_decl is required",
+                item=item_name,
+            )
+        if not is_lean_ident(claim_decl):
             return infra_fail(
                 "invalid_metadata",
                 f"item {item_name!r}: invalid claim_decl {claim_decl!r}",
@@ -4258,7 +4901,7 @@ def check_dropped_contracts(metadata_path: Path) -> DroppedContractsReport:
             )
 
         stripped_lean, strip_err = _strip_lean_comments(
-            lean_raw, allow_strings=True
+            lean_raw, allow_strings=True, keep_guillemets=True
         )
         if stripped_lean is None:
             return infra_fail(
@@ -4266,6 +4909,8 @@ def check_dropped_contracts(metadata_path: Path) -> DroppedContractsReport:
                 f"item {item_name!r}: cannot parse {ob_rel}: {strip_err}",
                 item=item_name,
             )
+        stripped_lean = _normalize_guillemets(stripped_lean)
+        input_files.append(str(ob_real))
 
         raw_declared = raw_item["declared_clauses"]
         raw_lowered = raw_item["lowered_clauses"]
@@ -4418,33 +5063,47 @@ def check_dropped_contracts(metadata_path: Path) -> DroppedContractsReport:
 
         items_checked += 1
 
+        def add(code: str, detail: str, clause_id: str | None = None) -> None:
+            findings.append(
+                DroppedContractFinding(
+                    code=code,
+                    item=item_name,
+                    clause_id=clause_id,
+                    detail=detail,
+                )
+            )
+
         # Reject forbidden soundness-weakening tokens in the Lean obligation.
         bad_tok = OBLIGATION_FORBIDDEN_TOKENS_RE.search(stripped_lean)
         if bad_tok:
-            findings.append(
-                DroppedContractFinding(
-                    code="forbidden_obligation_token",
-                    item=item_name,
-                    clause_id=None,
-                    detail=(
-                        f"obligation file {ob_rel} contains forbidden token "
-                        f"`{bad_tok.group(1)}`"
-                    ),
-                )
+            add(
+                "forbidden_obligation_token",
+                f"obligation file {ob_rel} contains forbidden token "
+                f"`{bad_tok.group(1)}`",
+            )
+        # Reject metaprogramming / aliasing commands that can redefine what a
+        # clause symbol token means (`notation`, `macro`, `renaming`, ...).
+        meta_tok = OBLIGATION_META_TOKENS_RE.search(stripped_lean)
+        if meta_tok:
+            add(
+                "forbidden_obligation_token",
+                f"obligation file {ob_rel} contains metaprogramming/aliasing "
+                f"command `{meta_tok.group(1)}`",
+            )
+        # Every declaration/namespace command must start its own line, or the
+        # namespace and declaration tracking below would be desynchronized.
+        for violation in _layout_violations(stripped_lean):
+            add(
+                "ambiguous_command_layout",
+                f"command keyword {violation} in {ob_rel} does not start "
+                "its own line",
             )
 
         decls, dup_decls = _extract_lean_declarations(stripped_lean)
         for dup in dup_decls:
-            findings.append(
-                DroppedContractFinding(
-                    code="shadowed_lean_decl",
-                    item=item_name,
-                    clause_id=None,
-                    detail=(
-                        f"duplicate/shadowed Lean declaration `{dup}` in "
-                        f"{ob_rel}"
-                    ),
-                )
+            add(
+                "shadowed_lean_decl",
+                f"duplicate/shadowed Lean declaration `{dup}` in {ob_rel}",
             )
         decl_bodies: dict[str, str] = {}
         for d in decls:
@@ -4460,49 +5119,55 @@ def check_dropped_contracts(metadata_path: Path) -> DroppedContractsReport:
             if t.startswith("_root_.")
         }
 
-        # Determine exported root claim declarations for reachability audit.
-        clause_syms = {c["lean_symbol"] for c in declared_map.values()}
+        # Local binders named like a clause symbol make the symbol token
+        # refer to the local, not the checked clause declaration.
+        clause_last_names = {
+            c["lean_symbol"].rsplit(".", 1)[-1] for c in declared_map.values()
+        }
+        for shadow in sorted(_binder_shadow_hits(stripped_lean, clause_last_names)):
+            add(
+                "shadowed_lean_decl",
+                f"clause symbol `{shadow}` is rebound as a local binder in "
+                f"{ob_rel}",
+            )
+
+        # Resolve the exported root claim declaration.
         root_decls: list[_LeanDeclInfo] = []
-        if claim_decl is not None:
-            matched_roots = _resolve_decl_for_symbol(claim_decl, decls)
-            if not matched_roots:
-                findings.append(
-                    DroppedContractFinding(
-                        code="missing_claim_decl",
-                        item=item_name,
-                        clause_id=None,
-                        detail=(
-                            f"declared claim_decl `{claim_decl}` not found in "
-                            f"{ob_rel}"
-                        ),
-                    )
+        matched_roots = _resolve_decl_for_symbol(claim_decl, decls)
+        if not matched_roots:
+            add(
+                "missing_claim_decl",
+                f"declared claim_decl `{claim_decl}` not found in {ob_rel}",
+            )
+        elif len(matched_roots) > 1:
+            add(
+                "shadowed_lean_decl",
+                f"claim_decl `{claim_decl}` resolves ambiguously to "
+                f"{[d.name for d in matched_roots]}",
+            )
+        else:
+            rd = matched_roots[0]
+            if rd.is_private:
+                add(
+                    "private_claim_decl",
+                    f"claim_decl `{rd.name}` must not be private",
+                )
+            elif rd.kind not in ("theorem", "lemma", "def", "abbrev"):
+                add(
+                    "missing_claim_decl",
+                    f"claim_decl `{rd.name}` is a {rd.kind}, not a "
+                    "theorem/definition",
                 )
             else:
-                for rd in matched_roots:
-                    if rd.is_private:
-                        findings.append(
-                            DroppedContractFinding(
-                                code="private_claim_decl",
-                                item=item_name,
-                                clause_id=None,
-                                detail=(
-                                    f"claim_decl `{rd.name}` must not be "
-                                    "private"
-                                ),
-                            )
-                        )
-                    else:
-                        root_decls.append(rd)
-        else:
-            # Infer exported root claim declarations (non-private theorems/defs
-            # outside the individual clause helper definitions).
-            exported = [d for d in decls if not d.is_private]
-            non_clause_exported = [
-                d
-                for d in exported
-                if d.name not in clause_syms and d.short_name not in clause_syms
-            ]
-            root_decls = non_clause_exported if non_clause_exported else exported
+                root_decls.append(rd)
+                stmt = _decl_statement(rd)
+                if stmt is None or _is_trivial_lean_expr(stmt, decl_bodies):
+                    add(
+                        "kani5238_trivial_claim",
+                        f"claim_decl `{rd.name}` states a trivially-true "
+                        "(or empty) obligation, so every clause it mentions "
+                        "is dropped",
+                    )
 
         reachable = _compute_decl_reachability(
             decls, [rd.name for rd in root_decls]
@@ -4636,43 +5301,22 @@ def check_dropped_contracts(metadata_path: Path) -> DroppedContractsReport:
                 clause_ok = False
             elif len(matched_decls) == 1:
                 md = matched_decls[0]
-                if md.is_private and md.name not in reachable:
-                    findings.append(
-                        DroppedContractFinding(
-                            code="kani5238_dead_clause",
-                            item=item_name,
-                            clause_id=cid,
-                            detail=(
-                                f"private {ckind} declaration `{md.name}` is "
-                                "not referenced by any exported claim"
-                            ),
-                        )
+                if md.name not in reachable:
+                    vis = "private " if md.is_private else ""
+                    add(
+                        "kani5238_dead_clause",
+                        f"{vis}{ckind} declaration `{md.name}` is not "
+                        "reachable from the exported claim's statement",
+                        cid,
                     )
                     clause_ok = False
-                elif root_decls and md.name not in reachable:
-                    findings.append(
-                        DroppedContractFinding(
-                            code="kani5238_dead_clause",
-                            item=item_name,
-                            clause_id=cid,
-                            detail=(
-                                f"{ckind} declaration `{md.name}` is not "
-                                "reachable from exported claim declaration(s)"
-                            ),
-                        )
-                    )
-                    clause_ok = False
-                if md.body and _is_trivial_lean_expr(md.body, decl_bodies):
-                    findings.append(
-                        DroppedContractFinding(
-                            code="kani5238_trivial_clause",
-                            item=item_name,
-                            clause_id=cid,
-                            detail=(
-                                f"Lean definition `{md.name}` for {ckind} "
-                                f"clause `{cid}` collapses to True/tautology"
-                            ),
-                        )
+                trivial, why = _clause_decl_trivial(md, decl_bodies)
+                if trivial:
+                    add(
+                        "kani5238_trivial_clause",
+                        f"Lean declaration `{md.name}` for {ckind} clause "
+                        f"`{cid}` collapses to True/tautology ({why})",
+                        cid,
                     )
                     clause_ok = False
                 # Stateful `veil#226` check on postcondition / ambient_frame.
@@ -4683,40 +5327,40 @@ def check_dropped_contracts(metadata_path: Path) -> DroppedContractsReport:
                     )
                     all_params = [*sig_params, *lam_params]
                     check_body = lam_body if lam_params else md.body
-                    blind, blind_msg = _postcondition_ignores_ambient_memory(
-                        all_params, check_body, decl_bodies
+                    unbound = max(
+                        0,
+                        _arrow_arity(_signature_type(md.signature))
+                        - len(lam_params),
                     )
+                    if not md.body:
+                        blind, blind_msg = (
+                            True,
+                            "stateful clause has no inspectable `:=` body",
+                        )
+                    else:
+                        blind, blind_msg = _postcondition_ignores_ambient_memory(
+                            all_params,
+                            check_body,
+                            decl_bodies,
+                            unbound_arity=unbound,
+                        )
                     if blind:
-                        findings.append(
-                            DroppedContractFinding(
-                                code="veil226_ambient_memory_ignored",
-                                item=item_name,
-                                clause_id=cid,
-                                detail=f"clause `{cid}` (`{md.name}`): {blind_msg}",
-                            )
+                        add(
+                            "veil226_ambient_memory_ignored",
+                            f"clause `{cid}` (`{md.name}`): {blind_msg}",
+                            cid,
                         )
                         clause_ok = False
             else:
-                # Referenced as a token (not a standalone def) — verify it is
-                # actually used inside a reachable exported claim declaration.
-                in_reachable = any(
-                    lsym in _IDENT_TOKEN_RE.findall(d.signature + " " + d.body)
-                    for d in decls
-                    if d.name in reachable
+                # Anchored only as a token, never as a declaration in this
+                # obligation file: its meaning cannot be audited.
+                add(
+                    "kani5238_unresolved_clause",
+                    f"{ckind} clause `{cid}` symbol `{lsym}` is not declared "
+                    f"in {ob_rel}, so it cannot be checked for weakening",
+                    cid,
                 )
-                if root_decls and not in_reachable:
-                    findings.append(
-                        DroppedContractFinding(
-                            code="kani5238_dead_clause",
-                            item=item_name,
-                            clause_id=cid,
-                            detail=(
-                                f"clause symbol `{lsym}` does not appear in "
-                                "any reachable exported declaration"
-                            ),
-                        )
-                    )
-                    clause_ok = False
+                clause_ok = False
 
             # Also check metadata `expr` for ambient-memory blindness on
             # stateful postcondition / ambient_frame clauses.
@@ -4834,6 +5478,7 @@ def check_dropped_contracts(metadata_path: Path) -> DroppedContractsReport:
                 f"{len(findings)} dropped-contract/ambient-frame violation(s): "
                 f"{findings[0].code}: {findings[0].detail}"
             ),
+            inputs=tuple(input_files),
         )
     return DroppedContractsReport(
         passed=True,
@@ -4846,6 +5491,7 @@ def check_dropped_contracts(metadata_path: Path) -> DroppedContractsReport:
             f"all {clauses_checked} contract clause(s) across "
             f"{items_checked} item(s) verified anchored and non-vacuous"
         ),
+        inputs=tuple(input_files),
     )
 
 
@@ -4863,6 +5509,38 @@ def _baseline_failures(
     return validate_receipt_v3_envelope(
         receipt, returncode=proc.returncode, expected_status=expected
     )
+
+
+def _check_json_out(json_out: Path, inputs: Sequence[Path]) -> None:
+    """Refuse a `--json-out` path that would clobber an input or a non-report.
+
+    Mirrors `_check_artifacts_dir`: the report must not overwrite (or be
+    written through a symlink onto) any witness, metadata, obligation,
+    request, suite, or Lean library input, and an existing file is only
+    replaced if it already is a strict-JSON audit report.
+    """
+    if json_out.is_symlink():
+        raise ValueError(f"--json-out must not be a symlink: {json_out}")
+    out_real = Path(os.path.realpath(json_out))
+    for raw in inputs:
+        inp = Path(os.path.realpath(raw))
+        if out_real == inp or out_real.is_relative_to(inp) and inp.is_dir():
+            raise ValueError(f"--json-out {json_out} would overwrite input {raw}")
+    if json_out.exists():
+        if not json_out.is_file():
+            raise ValueError(f"--json-out is not a regular file: {json_out}")
+        try:
+            prev = load_strict_json_object(json_out, "existing --json-out")
+        except RuntimeError as exc:
+            raise ValueError(
+                f"refusing to replace non-report file {json_out}: {exc}"
+            ) from exc
+        if not is_exact_int(prev.get("schema_version"), SCHEMA_VERSION) or not (
+            "gates" in prev or "cases" in prev
+        ):
+            raise ValueError(
+                f"refusing to replace existing non-audit-report file {json_out}"
+            )
 
 
 def _check_artifacts_dir(case_art: Path, inputs: Sequence[Path]) -> None:
@@ -5407,8 +6085,10 @@ def _run_standalone_cli(args: argparse.Namespace, anneal_root: Path) -> int:
                 }
             )
 
+    dc_inputs: tuple[str, ...] = ()
     if args.check_dropped_contracts is not None:
         dc_res = check_dropped_contracts(_abs_path(args.check_dropped_contracts))
+        dc_inputs = dc_res.inputs
         dc_dict = {
             "passed": dc_res.passed,
             "infrastructure_error": dc_res.infrastructure_error,
@@ -5445,7 +6125,22 @@ def _run_standalone_cli(args: argparse.Namespace, anneal_root: Path) -> int:
     }
     report_json = json.dumps(report, indent=2, sort_keys=True, allow_nan=False)
     if args.json_out is not None:
+        out_inputs: list[Path] = [
+            _abs_path(p)
+            for p in (
+                args.positive_witness,
+                args.negative_refute,
+                args.check_dropped_contracts,
+            )
+            if p is not None
+        ]
+        out_inputs.extend(Path(p) for p in dc_inputs)
+        if lean_lib is not None:
+            out_inputs.append(lean_lib)
+        if lean_bin is not None:
+            out_inputs.append(lean_bin.parent.parent)
         try:
+            _check_json_out(_abs_path(args.json_out), out_inputs)
             atomic_write_text(_abs_path(args.json_out), report_json + "\n")
         except (OSError, ValueError) as exc:
             print(
@@ -5574,6 +6269,20 @@ def main(argv: list[str] | None = None) -> int:
         "--json-out", type=Path, help="write JSON report to path"
     )
     args = parser.parse_args(argv)
+    if not (math.isfinite(args.timeout) and args.timeout > 0):
+        print(
+            f"audit_spec: error: --timeout must be a finite positive number, "
+            f"got {args.timeout!r}",
+            file=sys.stderr,
+        )
+        return 2
+    if args.lean_memory_mb is not None and args.lean_memory_mb <= 0:
+        print(
+            f"audit_spec: error: --lean-memory-mb must be positive, got "
+            f"{args.lean_memory_mb!r}",
+            file=sys.stderr,
+        )
+        return 2
 
     anneal_root = default_anneal_root(__file__)
     standalone_mode = any(
@@ -5626,6 +6335,13 @@ def main(argv: list[str] | None = None) -> int:
             print(f"audit_spec: error: {exc}", file=sys.stderr)
             return 2
         suite_base = _abs_path(args.suite).parent
+        unknown_root = set(suite_data) - SUITE_ROOT_KEYS
+        if unknown_root:
+            print(
+                f"audit_spec: error: unknown suite keys {sorted(unknown_root)}",
+                file=sys.stderr,
+            )
+            return 2
         raw_cases = suite_data.get("cases")
         if not isinstance(raw_cases, list) or not raw_cases:
             print(
@@ -5637,6 +6353,16 @@ def main(argv: list[str] | None = None) -> int:
             if not isinstance(entry, dict):
                 print(
                     "audit_spec: error: malformed suite case", file=sys.stderr
+                )
+                return 2
+            unknown_case = set(entry) - SUITE_CASE_KEYS
+            if unknown_case:
+                # A typo such as `expect_adequte` must not silently fall back
+                # to a default expectation or declaration name.
+                print(
+                    f"audit_spec: error: unknown suite case keys "
+                    f"{sorted(unknown_case)}",
+                    file=sys.stderr,
                 )
                 return 2
             raw_name = entry.get("name")
@@ -5789,7 +6515,15 @@ def main(argv: list[str] | None = None) -> int:
     }
     report_json = json.dumps(report, indent=2, sort_keys=True, allow_nan=False)
     if args.json_out is not None:
+        suite_inputs: list[Path] = []
+        if args.suite is not None:
+            suite_inputs.append(_abs_path(args.suite))
+        for item in cases_spec:
+            for key in ("baseline_request", "mutant_request", "pole_b", "nonvacuity"):
+                if item.get(key) is not None:
+                    suite_inputs.append(item[key])
         try:
+            _check_json_out(_abs_path(args.json_out), suite_inputs)
             atomic_write_text(_abs_path(args.json_out), report_json + "\n")
         except (OSError, ValueError) as exc:
             print(
