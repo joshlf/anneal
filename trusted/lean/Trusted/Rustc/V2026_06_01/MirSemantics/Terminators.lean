@@ -5028,6 +5028,43 @@ def readDirectDiscriminantTag
   | _ => .ub
 
 /--
+Whether some pointer relocation of a global allocation (a pointer stored at
+byte offset `r`, occupying `[r, r + ptrBytes)`) overlaps the byte range
+`[off, off + len)`. A direct tag is read as an integer; when the tag bytes hold
+(part of) a pointer with provenance, the integer value of those bytes is the
+pointer's address, which the model does not know (`CapturedAllocation.bytes`
+records `rustc`'s allocation bytes, not a runtime address), so the read fails
+closed (`.unsupported`) instead of returning a value computed from the stored
+bytes. (Compile-time evaluation rejects such a tag outright.)
+
+Reference (`compiler/rustc_const_eval/src/interpret/discriminant.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_const_eval/src/interpret/discriminant.rs#L107-L113>
+
+> "// Generate a specific error if `tag_val` is not an integer.
+> // (`tag_bits` itself is only used for error messages below.)
+> let tag_bits = tag_val
+>     .to_scalar()
+>     .try_to_scalar_int()
+>     .map_err(|dbg_val| err_ub!(InvalidTag(dbg_val)))?
+>     .to_bits(tag_layout.size);"
+
+Modeling choice: pointer bytes read at integer type are not given a value
+(their runtime address is unmodeled), so the overlap test fails closed.
+-/
+@[reducible]
+def globalRelocationsOverlap
+    (relocs : List (Nat × ProvenancePtr))
+    (off len ptrBytes : Nat) :
+    Bool :=
+  match relocs with
+  | .nil => false
+  | (r, _) :: rest =>
+    match Bool.and (Nat.blt r (Nat.add off len)) (Nat.blt off (Nat.add r ptrBytes)) with
+    | true => true
+    | false => globalRelocationsOverlap rest off len ptrBytes
+
+/--
 `discriminant_value` on a multi-variant ADT layout `l` (`Variants::Multiple`),
 operating directly on the evaluated pointer `ptrVal` (so plain locals,
 projected pointer operands, global constants, and `const_eval_select` are all
@@ -5039,6 +5076,8 @@ handled uniformly):
    - **Global allocation (`.none`)**: look up `ptrVal.allocId` in
      `s.memory.globals` (null / dangling -> `.ub`), verify alignment
      (`checkDiscriminantGlobalAlign`) and bounds (`offset + l.size <= len`),
+     fail closed on tag bytes overlapping a pointer relocation
+     (`globalRelocationsOverlap`: the address value is unmodeled),
      and read **only** the `tagBytes` at `ptrVal.offsetBytes + tagOff` via
      `readGlobalScalar` (uninitialized tag bytes -> `.ub`; payload bytes are
      never touched, even at non-zero `tagOff` such as `TagAt4`!);
@@ -5116,12 +5155,18 @@ def evalMultiVariantDiscriminantValue
             with
             | false => MirStepNode.fail .ub
             | true =>
-              match readGlobalScalar alloc (Nat.add ptrVal.offsetBytes tagOff) tagBytes with
-              | .none => MirStepNode.fail .ub
-              | .some tagSc =>
-                finishDirectDiscriminantTag
-                  s pointeeTy tagBytes destBytes signed validRange variantShapes table?
-                  tagSc.bits bodyLocalDecls bodyLayouts locals' destination targetBb
+              match
+                globalRelocationsOverlap alloc.relocations (Nat.add ptrVal.offsetBytes tagOff) tagBytes
+                  (layoutPointerBytes bodyLayouts)
+              with
+              | true => MirStepNode.unsupported
+              | false =>
+                match readGlobalScalar alloc (Nat.add ptrVal.offsetBytes tagOff) tagBytes with
+                | .none => MirStepNode.fail .ub
+                | .some tagSc =>
+                  finishDirectDiscriminantTag
+                    s pointeeTy tagBytes destBytes signed validRange variantShapes table?
+                    tagSc.bits bodyLocalDecls bodyLayouts locals' destination targetBb
         | .some entry =>
           let entryDeadOrDisabled : Bool :=
             Bool.or entry.allocDead
@@ -5424,12 +5469,15 @@ def checkDiscriminantRefPtr
                   match Nat.ble align 1 with
                   | true => .valid
                   | false =>
-                    match Nat.beq ptrVal.offsetBytes 0 with
-                    | true => .unsupported
-                    | false =>
+                    -- Only a provenance-free pointer (`allocId = 0`) has a known
+                    -- absolute address (`offsetBytes`); the base address of any
+                    -- other unknown allocation, and hence its alignment, is unknown.
+                    match Nat.beq ptrVal.allocId 0, Nat.beq ptrVal.offsetBytes 0 with
+                    | true, false =>
                       match Nat.beq (Nat.mod ptrVal.offsetBytes align) 0 with
                       | true => .valid
                       | false => .ub
+                    | _, _ => .unsupported
       | _, _ => .unsupported
   | _ => .ub
 

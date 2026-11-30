@@ -28,7 +28,7 @@ and (in lockstep) `Trusted.Rustc.V2026_08_01.MirSemantics.Terminators`:
   or an abort), `TadObs` (verdicts), `TadObsRep`, and the constructive
   `tadCodec : CodecLaws TadNormalObs TadObsRep` with tight `ValidRep` and
   malformed-wire rejection.
-* **§2–§3 Fixtures**: `112` shared `CapturedMir` fixtures, written once
+* **§2–§3 Fixtures**: `113` shared `CapturedMir` fixtures, written once
   and instantiated verbatim in both dialects (`TadV06`, `TadV08`).
 * **§4 Trusted runner**: `tadTrustedObserve` / `tadTrustedV08Observe` execute
   the *unmodified* `stepMirFn` of each dialect in `basic` mode (every `retag`
@@ -183,7 +183,7 @@ def TadRaw.verdict : TadRaw → TadObs
 def tadFuel : Nat := 24
 
 /-- Number of canonical cases. -/
-def tadCaseCount : Nat := 112
+def tadCaseCount : Nat := 113
 
 /-! ## §3. Shared fixtures -/
 
@@ -1085,6 +1085,18 @@ def case111 : CapturedMir :=
      .storageDead (wl 0)]
     "core::intrinsics::discriminant_value" [.uint .u32] [.copy (fLoc (wl 1))]
 
+/-- Case 112 (`discriminantValue`): global `Option<u32>` whose tag bytes hold a pointer
+relocation fails closed (the pointer's address is unmodeled), never an integer
+read of the stored relocation bytes (which would give `None = 0`). -/
+def case112 : CapturedMir :=
+  let alloc : CapturedAllocation :=
+    { allocId := 1012,
+      bytes := [some 0, some 0, some 0, some 0, some 0, some 0, some 0, some 0],
+      relocations := [(0, { allocId := 1001, offsetBytes := 0 })], align := ⟨8⟩,
+      mutability := .not }
+  fCallRetAllocs "tad::c112" tyIsize [alloc]
+    "core::intrinsics::discriminant_value" [rOptionU32] [fPtrConst rOptionU32 1012 0]
+
 /-- Canonical fixture of each case (`none` outside `0 .. tadCaseCount - 1`). -/
 def fixture? : Nat → Option CapturedMir
   | 0 => some case0
@@ -1199,6 +1211,7 @@ def fixture? : Nat → Option CapturedMir
   | 109 => some case109
   | 110 => some case110
   | 111 => some case111
+  | 112 => some case112
   | _ => none
 
 /-- Callee of the Tree Borrows case `63`: `fn(x: &mut Ordering, raw: *mut Ordering) -> i8` with
@@ -2122,6 +2135,18 @@ def case111 : CapturedMir :=
      .storageDead (wl 0)]
     "core::intrinsics::discriminant_value" [.uint .u32] [.copy (fLoc (wl 1))]
 
+/-- Case 112 (`discriminantValue`): global `Option<u32>` whose tag bytes hold a pointer
+relocation fails closed (the pointer's address is unmodeled), never an integer
+read of the stored relocation bytes (which would give `None = 0`). -/
+def case112 : CapturedMir :=
+  let alloc : CapturedAllocation :=
+    { allocId := 1012,
+      bytes := [some 0, some 0, some 0, some 0, some 0, some 0, some 0, some 0],
+      relocations := [(0, { allocId := 1001, offsetBytes := 0 })], align := ⟨8⟩,
+      mutability := .not }
+  fCallRetAllocs "tad::c112" tyIsize [alloc]
+    "core::intrinsics::discriminant_value" [rOptionU32] [fPtrConst rOptionU32 1012 0]
+
 /-- Canonical fixture of each case (`none` outside `0 .. tadCaseCount - 1`). -/
 def fixture? : Nat → Option CapturedMir
   | 0 => some case0
@@ -2236,6 +2261,7 @@ def fixture? : Nat → Option CapturedMir
   | 109 => some case109
   | 110 => some case110
   | 111 => some case111
+  | 112 => some case112
   | _ => none
 
 /-- Callee of the Tree Borrows case `63`: `fn(x: &mut Ordering, raw: *mut Ordering) -> i8` with
@@ -2524,7 +2550,8 @@ def tadExpectedV06Basic : List TadRaw :=
     .ub,
     .unsupported,
     .ub,
-    .ub ]
+    .ub,
+    .unsupported ]
 
 /-- Frozen `V2026_06_01` raw table, `treeBorrows` mode (only case `63` differs). -/
 def tadExpectedV06Tb : List TadRaw :=
@@ -2639,7 +2666,8 @@ def tadExpectedV06Tb : List TadRaw :=
     .ub,
     .unsupported,
     .ub,
-    .ub ]
+    .ub,
+    .unsupported ]
 
 /-- Frozen `V2026_08_01` raw table, `basic` mode. -/
 def tadExpectedV08Basic : List TadRaw :=
@@ -2754,7 +2782,8 @@ def tadExpectedV08Basic : List TadRaw :=
     .ub,
     .unsupported,
     .ub,
-    .ub ]
+    .ub,
+    .unsupported ]
 
 /-- Frozen `V2026_08_01` raw table, `treeBorrows` mode. -/
 def tadExpectedV08Tb : List TadRaw :=
@@ -2869,7 +2898,8 @@ def tadExpectedV08Tb : List TadRaw :=
     .ub,
     .unsupported,
     .ub,
-    .ub ]
+    .ub,
+    .unsupported ]
 
 
 /-- **Kernel-checked raw tables (`V2026_06_01`, both modes)**: every cell runs
@@ -3706,7 +3736,7 @@ theorem allTadIntrinsics_complete (i : TadIntrinsic) : i ∈ allTadIntrinsics :=
 
 /-- Intrinsic exercised by each case. -/
 def tadIntrinsicTable : List TadIntrinsic :=
-  [.sizeOf, .sizeOf, .sizeOf, .sizeOf, .sizeOf, .alignOf, .alignOf, .alignOf, .alignOf, .offsetOf, .offsetOf, .offsetOf, .offsetOf, .offsetOf, .offsetOf, .variantCount, .variantCount, .variantCount, .needsDrop, .needsDrop, .needsDrop, .needsDrop, .needsDrop, .needsDrop, .needsDrop, .assertInhabited, .assertInhabited, .assertInhabited, .assertInhabited, .assertInhabited, .assertInhabited, .assertInhabited, .assertZeroValid, .assertZeroValid, .assertZeroValid, .assertZeroValid, .assertZeroValid, .assertZeroValid, .assertZeroValid, .assertZeroValid, .assertZeroValid, .assertZeroValid, .assertZeroValid, .assertZeroValid, .assertZeroValid, .assertZeroValid, .assertMemUninitializedValid, .assertMemUninitializedValid, .assertMemUninitializedValid, .assertMemUninitializedValid, .assertMemUninitializedValid, .assertMemUninitializedValid, .assertMemUninitializedValid, .assertMemUninitializedValid, .assertMemUninitializedValid, .assertMemUninitializedValid, .assertMemUninitializedValid, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .abortImmediate, .abortImmediate, .abortImmediate, .abortImmediate, .abortImmediate, .floatToIntUnchecked, .floatToIntUnchecked, .floatToIntUnchecked, .floatToIntUnchecked, .floatToIntUnchecked, .floatToIntUnchecked, .floatToIntUnchecked, .floatToIntUnchecked, .floatToIntUnchecked, .floatToIntUnchecked, .floatToIntUnchecked, .floatToIntUnchecked, .floatToIntUnchecked, .floatToIntUnchecked, .floatToIntUnchecked, .offsetOf, .assertZeroValid, .assertZeroValid, .assertMemUninitializedValid, .assertMemUninitializedValid, .assertMemUninitializedValid, .assertMemUninitializedValid, .assertInhabited, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .floatToIntUnchecked, .discriminantValue]
+  [.sizeOf, .sizeOf, .sizeOf, .sizeOf, .sizeOf, .alignOf, .alignOf, .alignOf, .alignOf, .offsetOf, .offsetOf, .offsetOf, .offsetOf, .offsetOf, .offsetOf, .variantCount, .variantCount, .variantCount, .needsDrop, .needsDrop, .needsDrop, .needsDrop, .needsDrop, .needsDrop, .needsDrop, .assertInhabited, .assertInhabited, .assertInhabited, .assertInhabited, .assertInhabited, .assertInhabited, .assertInhabited, .assertZeroValid, .assertZeroValid, .assertZeroValid, .assertZeroValid, .assertZeroValid, .assertZeroValid, .assertZeroValid, .assertZeroValid, .assertZeroValid, .assertZeroValid, .assertZeroValid, .assertZeroValid, .assertZeroValid, .assertZeroValid, .assertMemUninitializedValid, .assertMemUninitializedValid, .assertMemUninitializedValid, .assertMemUninitializedValid, .assertMemUninitializedValid, .assertMemUninitializedValid, .assertMemUninitializedValid, .assertMemUninitializedValid, .assertMemUninitializedValid, .assertMemUninitializedValid, .assertMemUninitializedValid, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .abortImmediate, .abortImmediate, .abortImmediate, .abortImmediate, .abortImmediate, .floatToIntUnchecked, .floatToIntUnchecked, .floatToIntUnchecked, .floatToIntUnchecked, .floatToIntUnchecked, .floatToIntUnchecked, .floatToIntUnchecked, .floatToIntUnchecked, .floatToIntUnchecked, .floatToIntUnchecked, .floatToIntUnchecked, .floatToIntUnchecked, .floatToIntUnchecked, .floatToIntUnchecked, .floatToIntUnchecked, .offsetOf, .assertZeroValid, .assertZeroValid, .assertMemUninitializedValid, .assertMemUninitializedValid, .assertMemUninitializedValid, .assertMemUninitializedValid, .assertInhabited, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .floatToIntUnchecked, .discriminantValue, .discriminantValue]
 
 /-- Intrinsic exercised by case `idx`. -/
 def tadIntrinsicOf (idx : Nat) : Option TadIntrinsic :=
@@ -3758,7 +3788,7 @@ def tadClassTable : List TadCaseClass :=
    .trustedLm,
    .honestUnsupported, .trustedOnly, .assertSplit, .assertSplit, .assertSplit, .honestUnsupported, .trustedLm,
    .threeWay, .threeWay, .threeWay, .trustedLm, .trustedLm, .honestUnsupported, .threeWay, .threeWay, .honestUnsupported,
-   .trustedLm, .trustedLm, .trustedLm, .honestUnsupported, .trustedOnly, .trustedLm]
+   .trustedLm, .trustedLm, .trustedLm, .honestUnsupported, .trustedOnly, .trustedLm, .honestUnsupported]
 
 /-- Classification of case `idx` (`.outOfRange` outside the catalog). -/
 def tadClassOf (idx : Nat) : TadCaseClass :=
@@ -4292,9 +4322,9 @@ theorem allTbModes_complete (b : Bool) : b ∈ allTbModes := by
   · exact List.Mem.tail _ (List.Mem.head _)
 
 /-- The canonical cases. -/
-abbrev TadCase : Type := Fin 112
+abbrev TadCase : Type := Fin 113
 
-def allTadCases : List TadCase := List.finRange 112
+def allTadCases : List TadCase := List.finRange 113
 
 theorem allTadCases_complete (i : TadCase) : i ∈ allTadCases :=
   List.mem_finRange i
@@ -4308,7 +4338,7 @@ inductive TadDomain : Type where
   | typeQuery
   /-- `25 .. 56`, `90 .. 96`: `assert_inhabited`, `assert_zero_valid`, `assert_mem_uninitialized_valid`. -/
   | assertion
-  /-- `57 .. 68`, `97 .. 109`, `111`: `discriminant_value` (including the Tree Borrows flip `63`). -/
+  /-- `57 .. 68`, `97 .. 109`, `111 .. 112`: `discriminant_value` (including the Tree Borrows flip `63`). -/
   | discriminant
   /-- `69 .. 88`, `110`: `abort_immediate`, `core::intrinsics::abort`, `float_to_int_unchecked`. -/
   | abortAndFloat
@@ -4712,7 +4742,7 @@ def tadFrozenBundle : TadBundle :=
 
 /-- Capstone: the frozen interface is internally consistent and non-vacuous. -/
 theorem tad_episode1_interface_capstone :
-    tadCaseCount = 112 ∧
+    tadCaseCount = 113 ∧
     (∀ tb idx, tadCaseCount ≤ idx →
       tadTrustedObserve tb idx = .unsupported ∧ tadTrustedV08Observe tb idx = .unsupported) ∧
     tadCodec.TightValidRep ∧
