@@ -72,6 +72,17 @@ same layouts are accepted under valid fills.
     h.ensureMonomorphic choice ty
     writeScalar h choice (.fromBool (← h.needsDrop choice ty)) dest
 
+-- @source-anchor lean-miri/vendor/Miri/Interpreter/Intrinsics.lean#430-438
+  | "arith_offset" =>
+    let ptr ← pointer h choice (← arg args 0)
+    let count ← isize h choice (← arg args 1)
+    let layout ← h.layoutOf choice (← typeArg types)
+    if layout.layout.size.bytes.toNat >= 2^63 then invalid "pointee size exceeds i64"
+    let offset := Int64.ofInt (count.toInt * Int.ofNat layout.layout.size.bytes.toNat)
+    let result ← liftResult (ptr.wrappingSignedOffset offset ⟨Size.fromBits h.target.pointerWidth.bits⟩
+      |>.mapError fun e => .invalidProgram s!"{repr e}")
+    h.writePointer choice result dest
+
 -- @source-anchor lean-miri/vendor/Miri/Interpreter/Intrinsics.lean#456-461
   | "discriminant_value" =>
     let place ← h.derefPointer choice (← arg args 0)
@@ -718,9 +729,10 @@ def tadProjectRead (op : OpTy Provenance) (fieldIdx : Nat) : RvalueM TadLmState 
     pure ⟨.indirect mp', fieldLay⟩
   | .immediate _ => throw (.invalidProgram "projectRead on immediate")
 
-/-- `derefPointer` for `discriminant_value` (checking nullness on references, alignment, and
-liveness/bounds via unmodified vendored `Miri.Memory.getPtrAccess`, WITHOUT reading pointee bytes
-so `Option<u32>::Some(<uninit>)` and `&u32` uninit only check pointer validity). -/
+/-- `derefPointer` for `discriminant_value` (checking nullness on references, alignment via
+unmodified vendored `Miri.Memory.checkPtrAlign`, and liveness/bounds via unmodified vendored
+`Miri.Memory.getPtrAccess`, WITHOUT reading pointee bytes so `Option<u32>::Some(<uninit>)` and
+`&u32` uninit only check pointer validity). -/
 def tadDerefPointer (argOp : OpTy Provenance) : RvalueM TadLmState (OpTy Provenance) := do
   let ptrImm ← tadReadImmediate argOp
   let (sc, metaVal) ← tadLift (ptrImm.imm.toScalarAndMeta.mapError ScalarOps.immediateError)
@@ -728,10 +740,11 @@ def tadDerefPointer (argOp : OpTy Provenance) : RvalueM TadLmState (OpTy Provena
   let pointee ← tadLift (tadPointeeOf ptrImm.layout.ty)
   if tadIsSafeRefTy ptrImm.layout.ty && ptr.offset.bytes == 0 && ptr.provenance.isNone then
     throw (.undefinedBehavior "DanglingIntPointer (null reference)")
-  let alBytes ← tadLift (pointee.layout.align.abi.bytes |>.mapError fun e => .invalidProgram (toString e))
-  if ptr.offset.bytes % alBytes != 0 then
-    throw (.undefinedBehavior "AlignmentCheckFailed")
   let st ← get
+  match checkPtrAlign ptr pointee.layout.align.abi true lmResolvePure
+      st.lm.mem.getAllocInfo (fun _ _ _ _ _ => none) with
+  | .error err => throw (Miri.Interpreter.MemoryErrors.access err)
+  | .ok () => pure ()
   match getPtrAccess lmPtrArith ptr pointee.layout.size .memoryAccess
       lmResolvePure st.lm.mem.getAllocInfo with
   | .error err => throw (Miri.Interpreter.MemoryErrors.access err)
@@ -1212,12 +1225,16 @@ def tadValidityHooks :
     | .ok _ => pure (.ok ())
     | .error err => pure (.error err)
   checkPointerAlign := fun _ ptr al => do
-    let alBytes ← tadLift (al.bytes |>.mapError fun e => .invalidProgram (toString e))
-    if ptr.offset.bytes % alBytes != 0 then throw (.undefinedBehavior "AlignmentCheckFailed")
+    let st ← get
+    match checkPtrAlign ptr al true lmResolvePure st.lm.mem.getAllocInfo (fun _ _ _ _ _ => none) with
+    | .ok () => pure ()
+    | .error err => throw (Miri.Interpreter.MemoryErrors.access err)
   checkPointerAlignResult := fun _ ptr al => do
-    let alBytes ← tadLift (al.bytes |>.mapError fun e => .invalidProgram (toString e))
-    if ptr.offset.bytes % alBytes == 0 then pure (.ok ())
-    else pure (.error ⟨al, Align.ONE⟩)
+    let st ← get
+    match isPtrMisaligned ptr al true lmResolvePure st.lm.mem.getAllocInfo (fun _ _ _ _ _ => none) with
+    | .ok none => pure (.ok ())
+    | .ok (some m) => pure (.error m)
+    | .error err => throw (Miri.Interpreter.MemoryErrors.access err)
   scalarMayBeNull := fun _ sc => do
     let ptr ← tadLift (sc.toPointer lmLayout |>.mapError ScalarOps.scalarError)
     pure (ptr.offset.bytes == 0 && ptr.provenance.isNone)
@@ -1265,27 +1282,55 @@ def tadObsOfStepError : StepError → LmTadObs
 def tadDestOp (destLay : LocalLayout) : OpTy Provenance :=
   ⟨.immediate .uninit, destLay⟩
 
+/-- Unified execution result carrying BOTH the classified observation `obs` and the raw vendored
+`StepError` (if any) from the exact same `Miri.Interpreter.Intrinsics.eval` invocation, making
+fixture drift between `lmTadObserve` and `lmTadRawErr` impossible by construction. -/
+structure LmTadExecResult where
+  obs : LmTadObs
+  err? : Option StepError := none
+  deriving DecidableEq, Repr
+
+/-- Execute unmodified vendored `Miri.Interpreter.Intrinsics.eval` on a `TadLmState` and capture
+BOTH the observation and any raw `StepError`. -/
+def tadEvalIntrinsicRaw (st0 : TadLmState) (name : String) (types : Array Miri.MIR.TyId)
+    (args : Array (OpTy Provenance)) (destLay : LocalLayout)
+    (ret : Option Miri.MIR.BasicBlockId) (expectUnit : Bool := false) : LmTadExecResult :=
+  match Intrinsics.eval tadIntrinsicHooks () name types args (tadDestOp destLay) ret st0 with
+  | .ok true st1 => { obs := if expectUnit then .okUnit else tadDecodeWritten destLay st1 }
+  | .ok false _ => { obs := .unsupported }
+  | .error err _ => { obs := tadObsOfStepError err, err? := some err }
+
 /-- Execute unmodified vendored `Miri.Interpreter.Intrinsics.eval` on a `TadLmState` and decode the
 resulting observation. -/
 def tadEvalIntrinsic (st0 : TadLmState) (name : String) (types : Array Miri.MIR.TyId)
     (args : Array (OpTy Provenance)) (destLay : LocalLayout)
     (ret : Option Miri.MIR.BasicBlockId) (expectUnit : Bool := false) : LmTadObs :=
-  match Intrinsics.eval tadIntrinsicHooks () name types args (tadDestOp destLay) ret st0 with
-  | .ok true st1 => if expectUnit then .okUnit else tadDecodeWritten destLay st1
-  | .ok false _ => .unsupported
-  | .error err _ => tadObsOfStepError err
+  (tadEvalIntrinsicRaw st0 name types args destLay ret expectUnit).obs
+
+/-- Execute a `TadLmState` setup returning `(args, st)` followed by unmodified `Intrinsics.eval`,
+capturing BOTH the observation and any raw `StepError`. -/
+def tadRunWithSetupRaw (tb : Bool)
+    (setup : LmState → Except LmFailure (Array (OpTy Provenance) × LmState))
+    (name : String) (types : Array Miri.MIR.TyId) (destLay : LocalLayout)
+    (ret : Option Miri.MIR.BasicBlockId := some 1) (expectUnit : Bool := false) : LmTadExecResult :=
+  match setup (lmInit tb) with
+  | .error (.step e) => { obs := tadObsOfStepError e, err? := some e }
+  | .error (.treeAccess status) =>
+    { obs := .ub, err? := some (.undefinedBehavior s!"Tree Borrows read failed: {reprStr status}") }
+  | .error (.access e) =>
+    let se := Miri.Interpreter.MemoryErrors.access e
+    { obs := tadObsOfStepError se, err? := some se }
+  | .error (.allocation e) =>
+    let se := Miri.Interpreter.MemoryErrors.allocation e
+    { obs := tadObsOfStepError se, err? := some se }
+  | .error _ => { obs := .invalidProgram }
+  | .ok (args, lm1) => tadEvalIntrinsicRaw ⟨lm1, none⟩ name types args destLay ret expectUnit
 
 /-- Execute a `TadLmState` setup returning `(args, st)` followed by unmodified `Intrinsics.eval`. -/
 def tadRunWithSetup (tb : Bool) (setup : LmState → Except LmFailure (Array (OpTy Provenance) × LmState))
     (name : String) (types : Array Miri.MIR.TyId) (destLay : LocalLayout)
     (ret : Option Miri.MIR.BasicBlockId := some 1) (expectUnit : Bool := false) : LmTadObs :=
-  match setup (lmInit tb) with
-  | .error (.step e) => tadObsOfStepError e
-  | .error (.treeAccess _) => .ub
-  | .error (.access e) => tadObsOfStepError (Miri.Interpreter.MemoryErrors.access e)
-  | .error (.allocation e) => tadObsOfStepError (Miri.Interpreter.MemoryErrors.allocation e)
-  | .error _ => .invalidProgram
-  | .ok (args, lm1) => tadEvalIntrinsic ⟨lm1, none⟩ name types args destLay ret expectUnit
+  (tadRunWithSetupRaw tb setup name types destLay ret expectUnit).obs
 
 /-- Allocate `sz` bytes (`align`), store optional byte-chunks `(offset, size, val)`, and return
 `&T` pointing at `base + ptrOff`. -/
@@ -1322,13 +1367,13 @@ def tadSetupCase63 (st0 : LmState) : Except LmFailure (Array (OpTy Provenance) �
 Allocates `[Ordering::Less (255), Ordering::Greater (1)]`, computes the offset pointer via
 unmodified `Miri.Interpreter.Intrinsics.eval "arith_offset"`, and then passes the resulting
 pointer to unmodified `Miri.Interpreter.Intrinsics.eval "discriminant_value"`. -/
-def tadRunArrOrdering (tb : Bool) (count : Nat) : LmTadObs :=
+def tadRunArrOrderingRaw (tb : Bool) (count : Nat) : LmTadExecResult :=
   match (do
       let (base, st) ← lmAllocate (lmInit tb) 2 1
       let st ← lmStore st base 1 255
       let st ← lmStore st { base with offset := Size.ofBytes (base.offset.bytes + 1) } 1 1
       pure (base, st)) with
-  | .error _ => .invalidProgram
+  | .error _ => { obs := .invalidProgram }
   | .ok (base, st) =>
     match tadPtrOp (mkRawPtrLay tyRawConstOrdering) base, tadScalarOp layIsize count with
     | .ok baseOp, .ok cntOp =>
@@ -1338,121 +1383,135 @@ def tadRunArrOrdering (tb : Bool) (count : Nat) : LmTadObs :=
         match st1.written with
         | some imm =>
           let ptrOp : OpTy Provenance := ⟨.immediate imm, mkRawPtrLay tyRawConstOrdering⟩
-          tadEvalIntrinsic { st1 with written := none } "discriminant_value" #[tyOrdering]
+          tadEvalIntrinsicRaw { st1 with written := none } "discriminant_value" #[tyOrdering]
             #[ptrOp] layI8 (some 1)
-        | none => .invalidProgram
-      | .ok false _ => .unsupported
-      | .error err _ => tadObsOfStepError err
-    | _, _ => .invalidProgram
+        | none => { obs := .invalidProgram }
+      | .ok false _ => { obs := .unsupported }
+      | .error err _ => { obs := tadObsOfStepError err, err? := some err }
+    | _, _ => { obs := .invalidProgram }
+
+def tadRunArrOrdering (tb : Bool) (count : Nat) : LmTadObs :=
+  (tadRunArrOrderingRaw tb count).obs
 
 /-- Helper for `offset_of::<T>(variant, field)` with scalar constant operands. -/
-def tadRunOffsetOf (tb : Bool) (ty : Miri.MIR.TyId) (variant field : Nat) : LmTadObs :=
+def tadRunOffsetOfRaw (tb : Bool) (ty : Miri.MIR.TyId) (variant field : Nat) : LmTadExecResult :=
   match tadScalarOp layU32 variant, tadScalarOp layU32 field with
   | .ok vOp, .ok fOp =>
-    tadEvalIntrinsic ⟨lmInit tb, none⟩ "offset_of" #[ty] #[vOp, fOp] layUsize (some 1)
-  | _, _ => .invalidProgram
+    tadEvalIntrinsicRaw ⟨lmInit tb, none⟩ "offset_of" #[ty] #[vOp, fOp] layUsize (some 1)
+  | _, _ => { obs := .invalidProgram }
+
+def tadRunOffsetOf (tb : Bool) (ty : Miri.MIR.TyId) (variant field : Nat) : LmTadObs :=
+  (tadRunOffsetOfRaw tb ty variant field).obs
 
 /-- Helper for `float_to_int_unchecked::<F, I>(bits)` through unmodified `Intrinsics.eval`. -/
-def tadRunFloatToInt (tb : Bool) (fLay iLay : LocalLayout) (bits : Nat) : LmTadObs :=
+def tadRunFloatToIntRaw (tb : Bool) (fLay iLay : LocalLayout) (bits : Nat) : LmTadExecResult :=
   match tadScalarOp fLay bits with
   | .ok fOp =>
-    tadEvalIntrinsic ⟨lmInit tb, none⟩ "float_to_int_unchecked" #[fLay.ty, iLay.ty] #[fOp] iLay (some 1)
-  | .error e => tadObsOfStepError e
+    tadEvalIntrinsicRaw ⟨lmInit tb, none⟩ "float_to_int_unchecked" #[fLay.ty, iLay.ty] #[fOp] iLay (some 1)
+  | .error e => { obs := tadObsOfStepError e, err? := some e }
+
+def tadRunFloatToInt (tb : Bool) (fLay iLay : LocalLayout) (bits : Nat) : LmTadObs :=
+  (tadRunFloatToIntRaw tb fLay iLay bits).obs
 
 /-- Helper for `discriminant_value` on an integer pointer address (null or `1usize`). -/
-def tadRunDiscrIntPtr (tb : Bool) (tTy : Miri.MIR.TyId) (ptrLay destLay : LocalLayout)
-    (addr : UInt64) : LmTadObs :=
+def tadRunDiscrIntPtrRaw (tb : Bool) (tTy : Miri.MIR.TyId) (ptrLay destLay : LocalLayout)
+    (addr : UInt64) : LmTadExecResult :=
   match tadPtrOp ptrLay (lmAddr addr) with
   | .ok op =>
-    tadEvalIntrinsic ⟨lmInit tb, none⟩ "discriminant_value" #[tTy] #[op] destLay (some 1)
-  | .error e => tadObsOfStepError e
+    tadEvalIntrinsicRaw ⟨lmInit tb, none⟩ "discriminant_value" #[tTy] #[op] destLay (some 1)
+  | .error e => { obs := tadObsOfStepError e, err? := some e }
 
-/-- **Real 116-case LeanMiri observer** executing unmodified vendored
-`Miri.Interpreter.Intrinsics.eval` (and its vendored `readImmediate`, `Discriminant`,
-`IntrinsicFloat`, and `BorrowTree` engines) on every `lmGateIdx` cell across both modes, and
-failing closed with `.unsupported` on non-LM-gated and out-of-range cases. -/
-def lmTadObserve (tb : Bool) : Nat → LmTadObs
+def tadRunDiscrIntPtr (tb : Bool) (tTy : Miri.MIR.TyId) (ptrLay destLay : LocalLayout)
+    (addr : UInt64) : LmTadObs :=
+  (tadRunDiscrIntPtrRaw tb tTy ptrLay destLay addr).obs
+
+/-- **Single-source-of-truth 116-case LeanMiri executor** running unmodified vendored
+`Miri.Interpreter.Intrinsics.eval` (and its vendored `readImmediate`, `checkPtrAlign`,
+`Discriminant`, `IntrinsicFloat`, and `BorrowTree` engines) on every `lmGateIdx` cell across both
+modes, and failing closed with `.unsupported` on non-LM-gated and out-of-range cases. Both
+`lmTadObserve` and `lmTadRawErr` project from this exact same definition. -/
+def lmTadExec (tb : Bool) : Nat → LmTadExecResult
   -- Type queries (`size_of`, `align_of`, `offset_of`, `variant_count`, `needs_drop`)
-  | 0 => tadEvalIntrinsic ⟨lmInit tb, none⟩ "size_of" #[tyU32] #[] layUsize (some 1)
-  | 1 => tadEvalIntrinsic ⟨lmInit tb, none⟩ "size_of" #[tyPairU8U32] #[] layUsize (some 1)
-  | 2 => tadEvalIntrinsic ⟨lmInit tb, none⟩ "size_of" #[tyAlign64Zst] #[] layUsize (some 1)
-  | 5 => tadEvalIntrinsic ⟨lmInit tb, none⟩ "align_of" #[tyU64] #[] layUsize (some 1)
-  | 6 => tadEvalIntrinsic ⟨lmInit tb, none⟩ "align_of" #[tyAlign64Zst] #[] layUsize (some 1)
-  | 7 => tadEvalIntrinsic ⟨lmInit tb, none⟩ "align_of" #[tyPairU8U32] #[] layUsize (some 1)
-  | 9 => tadRunOffsetOf tb tyReorderedTup 0 2
-  | 10 => tadRunOffsetOf tb tyPairU8U32 0 0
-  | 11 => tadRunOffsetOf tb tyMaybeUninitU32 0 1
-  | 14 => tadRunOffsetOf tb tyOptionU32 1 0
-  | 15 => tadEvalIntrinsic ⟨lmInit tb, none⟩ "variant_count" #[tyU32] #[] layUsize (some 1)
-  | 18 => tadEvalIntrinsic ⟨lmInit tb, none⟩ "needs_drop" #[tyU32] #[] layBool (some 1)
-  | 19 => tadEvalIntrinsic ⟨lmInit tb, none⟩ "needs_drop" #[tyDynTrait] #[] layBool (some 1)
-  | 20 => tadEvalIntrinsic ⟨lmInit tb, none⟩ "needs_drop" #[tyPairOpaqueDyn] #[] layBool (some 1)
-  | 21 => tadEvalIntrinsic ⟨lmInit tb, none⟩ "needs_drop" #[tyArrOpaque0] #[] layBool (some 1)
-  | 24 => tadEvalIntrinsic ⟨lmInit tb, none⟩ "needs_drop" #[tyRawMutOpaque] #[] layBool (some 1)
+  | 0 => tadEvalIntrinsicRaw ⟨lmInit tb, none⟩ "size_of" #[tyU32] #[] layUsize (some 1)
+  | 1 => tadEvalIntrinsicRaw ⟨lmInit tb, none⟩ "size_of" #[tyPairU8U32] #[] layUsize (some 1)
+  | 2 => tadEvalIntrinsicRaw ⟨lmInit tb, none⟩ "size_of" #[tyAlign64Zst] #[] layUsize (some 1)
+  | 5 => tadEvalIntrinsicRaw ⟨lmInit tb, none⟩ "align_of" #[tyU64] #[] layUsize (some 1)
+  | 6 => tadEvalIntrinsicRaw ⟨lmInit tb, none⟩ "align_of" #[tyAlign64Zst] #[] layUsize (some 1)
+  | 7 => tadEvalIntrinsicRaw ⟨lmInit tb, none⟩ "align_of" #[tyPairU8U32] #[] layUsize (some 1)
+  | 9 => tadRunOffsetOfRaw tb tyReorderedTup 0 2
+  | 10 => tadRunOffsetOfRaw tb tyPairU8U32 0 0
+  | 11 => tadRunOffsetOfRaw tb tyMaybeUninitU32 0 1
+  | 14 => tadRunOffsetOfRaw tb tyOptionU32 1 0
+  | 15 => tadEvalIntrinsicRaw ⟨lmInit tb, none⟩ "variant_count" #[tyU32] #[] layUsize (some 1)
+  | 18 => tadEvalIntrinsicRaw ⟨lmInit tb, none⟩ "needs_drop" #[tyU32] #[] layBool (some 1)
+  | 19 => tadEvalIntrinsicRaw ⟨lmInit tb, none⟩ "needs_drop" #[tyDynTrait] #[] layBool (some 1)
+  | 20 => tadEvalIntrinsicRaw ⟨lmInit tb, none⟩ "needs_drop" #[tyPairOpaqueDyn] #[] layBool (some 1)
+  | 21 => tadEvalIntrinsicRaw ⟨lmInit tb, none⟩ "needs_drop" #[tyArrOpaque0] #[] layBool (some 1)
+  | 24 => tadEvalIntrinsicRaw ⟨lmInit tb, none⟩ "needs_drop" #[tyRawMutOpaque] #[] layBool (some 1)
   -- Passing assertions & diverging passing assertion (case 29)
-  | 25 => tadEvalIntrinsic ⟨lmInit tb, none⟩ "assert_inhabited" #[tyU8] #[] layUnit (some 1) true
-  | 27 => tadEvalIntrinsic ⟨lmInit tb, none⟩ "assert_inhabited" #[tyRefNever] #[] layUnit (some 1) true
-  | 29 => tadEvalIntrinsic ⟨lmInit tb, none⟩ "assert_inhabited" #[tyU8] #[] layUnit none true
-  | 32 => tadEvalIntrinsic ⟨lmInit tb, none⟩ "assert_zero_valid" #[tyU32] #[] layUnit (some 1) true
-  | 33 => tadEvalIntrinsic ⟨lmInit tb, none⟩ "assert_zero_valid" #[tyBool] #[] layUnit (some 1) true
-  | 34 => tadEvalIntrinsic ⟨lmInit tb, none⟩ "assert_zero_valid" #[tyChar] #[] layUnit (some 1) true
-  | 41 => tadEvalIntrinsic ⟨lmInit tb, none⟩ "assert_zero_valid" #[tyMaybeUninitU32] #[] layUnit (some 1) true
-  | 42 => tadEvalIntrinsic ⟨lmInit tb, none⟩ "assert_zero_valid" #[tyAlign64Zst] #[] layUnit (some 1) true
-  | 44 => tadEvalIntrinsic ⟨lmInit tb, none⟩ "assert_zero_valid" #[tyRawConstU8] #[] layUnit (some 1) true
-  | 45 => tadEvalIntrinsic ⟨lmInit tb, none⟩ "assert_zero_valid" #[tyF32] #[] layUnit (some 1) true
-  | 51 => tadEvalIntrinsic ⟨lmInit tb, none⟩ "assert_mem_uninitialized_valid" #[tyMaybeUninitU8] #[] layUnit (some 1) true
-  | 52 => tadEvalIntrinsic ⟨lmInit tb, none⟩ "assert_mem_uninitialized_valid" #[tyUnitMaybeUninitU8] #[] layUnit (some 1) true
-  | 54 => tadEvalIntrinsic ⟨lmInit tb, none⟩ "assert_mem_uninitialized_valid" #[tyArrMaybeUninitU8x4] #[] layUnit (some 1) true
-  | 96 => tadEvalIntrinsic ⟨lmInit tb, none⟩ "assert_inhabited" #[tyBoxNever] #[] layUnit (some 1) true
+  | 25 => tadEvalIntrinsicRaw ⟨lmInit tb, none⟩ "assert_inhabited" #[tyU8] #[] layUnit (some 1) true
+  | 27 => tadEvalIntrinsicRaw ⟨lmInit tb, none⟩ "assert_inhabited" #[tyRefNever] #[] layUnit (some 1) true
+  | 29 => tadEvalIntrinsicRaw ⟨lmInit tb, none⟩ "assert_inhabited" #[tyU8] #[] layUnit none true
+  | 32 => tadEvalIntrinsicRaw ⟨lmInit tb, none⟩ "assert_zero_valid" #[tyU32] #[] layUnit (some 1) true
+  | 33 => tadEvalIntrinsicRaw ⟨lmInit tb, none⟩ "assert_zero_valid" #[tyBool] #[] layUnit (some 1) true
+  | 34 => tadEvalIntrinsicRaw ⟨lmInit tb, none⟩ "assert_zero_valid" #[tyChar] #[] layUnit (some 1) true
+  | 41 => tadEvalIntrinsicRaw ⟨lmInit tb, none⟩ "assert_zero_valid" #[tyMaybeUninitU32] #[] layUnit (some 1) true
+  | 42 => tadEvalIntrinsicRaw ⟨lmInit tb, none⟩ "assert_zero_valid" #[tyAlign64Zst] #[] layUnit (some 1) true
+  | 44 => tadEvalIntrinsicRaw ⟨lmInit tb, none⟩ "assert_zero_valid" #[tyRawConstU8] #[] layUnit (some 1) true
+  | 45 => tadEvalIntrinsicRaw ⟨lmInit tb, none⟩ "assert_zero_valid" #[tyF32] #[] layUnit (some 1) true
+  | 51 => tadEvalIntrinsicRaw ⟨lmInit tb, none⟩ "assert_mem_uninitialized_valid" #[tyMaybeUninitU8] #[] layUnit (some 1) true
+  | 52 => tadEvalIntrinsicRaw ⟨lmInit tb, none⟩ "assert_mem_uninitialized_valid" #[tyUnitMaybeUninitU8] #[] layUnit (some 1) true
+  | 54 => tadEvalIntrinsicRaw ⟨lmInit tb, none⟩ "assert_mem_uninitialized_valid" #[tyArrMaybeUninitU8x4] #[] layUnit (some 1) true
+  | 96 => tadEvalIntrinsicRaw ⟨lmInit tb, none⟩ "assert_inhabited" #[tyBoxNever] #[] layUnit (some 1) true
   -- `discriminant_value`
-  | 57 => tadRunWithSetup tb (tadSetupAllocPtr 1 1 [(0, 1, 255)] 0 (mkRefLay tyRefOrdering))
+  | 57 => tadRunWithSetupRaw tb (tadSetupAllocPtr 1 1 [(0, 1, 255)] 0 (mkRefLay tyRefOrdering))
             "discriminant_value" #[tyOrdering] layI8
-  | 58 => tadRunWithSetup tb (tadSetupAllocPtr 4 4 [(0, 4, 9)] 0 (mkRefLay tyRefU32))
+  | 58 => tadRunWithSetupRaw tb (tadSetupAllocPtr 4 4 [(0, 4, 9)] 0 (mkRefLay tyRefU32))
             "discriminant_value" #[tyU32] layU8
-  | 59 => tadRunWithSetup tb (tadSetupAllocPtr 1 1 [(0, 1, 1)] 0 (mkRefLay tyRefNonZeroEnum))
+  | 59 => tadRunWithSetupRaw tb (tadSetupAllocPtr 1 1 [(0, 1, 1)] 0 (mkRefLay tyRefNonZeroEnum))
             "discriminant_value" #[tyNonZeroEnum] layU8
-  | 60 => tadRunWithSetup tb (tadSetupAllocPtr 2 2 [(0, 2, 300)] 0 (mkRefLay tyRefNeg16))
+  | 60 => tadRunWithSetupRaw tb (tadSetupAllocPtr 2 2 [(0, 2, 300)] 0 (mkRefLay tyRefNeg16))
             "discriminant_value" #[tyNeg16] layI16
-  | 61 => tadRunWithSetup tb (tadSetupAllocPtr 2 2 [(0, 2, 5)] 0 (mkRefLay tyRefNeg16))
+  | 61 => tadRunWithSetupRaw tb (tadSetupAllocPtr 2 2 [(0, 2, 5)] 0 (mkRefLay tyRefNeg16))
             "discriminant_value" #[tyNeg16] layI16
-  | 62 => tadRunWithSetup tb (tadSetupAllocPtr 1 1 [(0, 1, 2)] 0 (mkRefLay tyRefOrdering))
+  | 62 => tadRunWithSetupRaw tb (tadSetupAllocPtr 1 1 [(0, 1, 2)] 0 (mkRefLay tyRefOrdering))
             "discriminant_value" #[tyOrdering] layI8
-  | 63 => tadRunWithSetup tb tadSetupCase63 "discriminant_value" #[tyOrdering] layI8
-  | 64 => tadRunWithSetup tb (tadSetupAllocPtr 1 1 [(0, 1, 0)] 0 (mkRefLay tyRefNever))
+  | 63 => tadRunWithSetupRaw tb tadSetupCase63 "discriminant_value" #[tyOrdering] layI8
+  | 64 => tadRunWithSetupRaw tb (tadSetupAllocPtr 1 1 [(0, 1, 0)] 0 (mkRefLay tyRefNever))
             "discriminant_value" #[tyNever] layU8
-  | 65 => tadRunWithSetup tb (tadSetupAllocPtr 8 4 [(0, 4, 1), (4, 4, 7)] 0 (mkRefLay tyRefOptionU32))
+  | 65 => tadRunWithSetupRaw tb (tadSetupAllocPtr 8 4 [(0, 4, 1), (4, 4, 7)] 0 (mkRefLay tyRefOptionU32))
             "discriminant_value" #[tyOptionU32] layIsize
-  | 66 => tadRunWithSetup tb (tadSetupAllocPtr 4 4 [(0, 4, 5)] 0 (mkRefLay tyRefGuarded))
+  | 66 => tadRunWithSetupRaw tb (tadSetupAllocPtr 4 4 [(0, 4, 5)] 0 (mkRefLay tyRefGuarded))
             "discriminant_value" #[tyGuarded] layU8
-  | 68 => tadRunWithSetup tb (tadSetupAllocPtr 8 4 [(0, 1, 1), (4, 4, 7)] 0 (mkRefLay tyRefPresentNever))
+  | 68 => tadRunWithSetupRaw tb (tadSetupAllocPtr 8 4 [(0, 1, 1), (4, 4, 7)] 0 (mkRefLay tyRefPresentNever))
             "discriminant_value" #[tyPresentNever] layIsize
   -- `abort_immediate` (and F1-mapped `core::intrinsics::abort`)
-  | 69 => tadEvalIntrinsic ⟨lmInit tb, none⟩ "abort_immediate" #[] #[] layUnit none true
-  | 70 => tadEvalIntrinsic ⟨lmInit tb, none⟩ "abort_immediate" #[] #[] layUnit (some 1) true
-  | 71 => tadEvalIntrinsic ⟨lmInit tb, none⟩ "abort_immediate" #[] #[] layUnit (some 1) true
-  | 72 => tadEvalIntrinsic ⟨lmInit tb, none⟩ "abort_immediate" #[] #[] layUnit none true
+  | 69 => tadEvalIntrinsicRaw ⟨lmInit tb, none⟩ "abort_immediate" #[] #[] layUnit none true
+  | 70 => tadEvalIntrinsicRaw ⟨lmInit tb, none⟩ "abort_immediate" #[] #[] layUnit (some 1) true
+  | 71 => tadEvalIntrinsicRaw ⟨lmInit tb, none⟩ "abort_immediate" #[] #[] layUnit (some 1) true
+  | 72 => tadEvalIntrinsicRaw ⟨lmInit tb, none⟩ "abort_immediate" #[] #[] layUnit none true
   -- `float_to_int_unchecked`
-  | 74 => tadRunFloatToInt tb layF32 layU8 0xBF666666
-  | 75 => tadRunFloatToInt tb layF32 layU8 0x437FFD71
-  | 76 => tadRunFloatToInt tb layF32 layI8 0xC300FD71
-  | 77 => tadRunFloatToInt tb layF32 layI32 0xCF000000
-  | 78 => tadRunFloatToInt tb layF32 layI32 0xCF000001
-  | 79 => tadRunFloatToInt tb layF32 layU8 0x43800000
-  | 80 => tadRunFloatToInt tb layF32 layU8 0xBF800000
-  | 81 => tadRunFloatToInt tb layF32 layU8 0x7FC00000
-  | 82 => tadRunFloatToInt tb layF32 layU8 0x7F800000
-  | 83 => tadRunFloatToInt tb layF64 layI128 0xC7E0000000000000
-  | 84 => tadRunFloatToInt tb layF64 layI128 0x47E0000000000000
-  | 85 => tadRunFloatToInt tb layF64 layU128 0x47E0000000000000
+  | 74 => tadRunFloatToIntRaw tb layF32 layU8 0xBF666666
+  | 75 => tadRunFloatToIntRaw tb layF32 layU8 0x437FFD71
+  | 76 => tadRunFloatToIntRaw tb layF32 layI8 0xC300FD71
+  | 77 => tadRunFloatToIntRaw tb layF32 layI32 0xCF000000
+  | 78 => tadRunFloatToIntRaw tb layF32 layI32 0xCF000001
+  | 79 => tadRunFloatToIntRaw tb layF32 layU8 0x43800000
+  | 80 => tadRunFloatToIntRaw tb layF32 layU8 0xBF800000
+  | 81 => tadRunFloatToIntRaw tb layF32 layU8 0x7FC00000
+  | 82 => tadRunFloatToIntRaw tb layF32 layU8 0x7F800000
+  | 83 => tadRunFloatToIntRaw tb layF64 layI128 0xC7E0000000000000
+  | 84 => tadRunFloatToIntRaw tb layF64 layI128 0x47E0000000000000
+  | 85 => tadRunFloatToIntRaw tb layF64 layU128 0x47E0000000000000
   | 87 =>
     match tadScalarOp layF32 0x3F800000 with
     | .ok fOp =>
-      tadEvalIntrinsic ⟨lmInit tb, none⟩ "float_to_int_unchecked" #[tyF32, tyU8] #[fOp, fOp] layU8 (some 1)
-    | .error e => tadObsOfStepError e
-  | 88 => tadRunFloatToInt tb layF64 layI64 0x8000000000000000
+      tadEvalIntrinsicRaw ⟨lmInit tb, none⟩ "float_to_int_unchecked" #[tyF32, tyU8] #[fOp, fOp] layU8 (some 1)
+    | .error e => { obs := tadObsOfStepError e, err? := some e }
+  | 88 => tadRunFloatToIntRaw tb layF64 layI64 0x8000000000000000
   -- Case 89: `offset_of` with uninitialized `u32` variant operand read via `Miri.Interpreter.readImmediate`
   | 89 =>
-    tadRunWithSetup tb (fun st0 => do
+    tadRunWithSetupRaw tb (fun st0 => do
         let (ptr, st) ← lmAllocate st0 4 4
         let uninitOp : OpTy Provenance := ⟨.indirect ⟨ptr, .none, none⟩, layU32⟩
         match tadScalarOp layU32 0 with
@@ -1460,23 +1519,23 @@ def lmTadObserve (tb : Bool) : Nat → LmTadObs
         | .error e => .error (.step e))
       "offset_of" #[tyPairU8U32] layUsize
   -- Remaining `discriminant_value` cases (`97..101, 103, 104, 106..108, 111, 113, 114`)
-  | 97 => tadRunWithSetup tb (tadSetupAllocPtr 8 4 [(0, 4, 1)] 0 (mkRefLay tyRefOptionU32))
+  | 97 => tadRunWithSetupRaw tb (tadSetupAllocPtr 8 4 [(0, 4, 1)] 0 (mkRefLay tyRefOptionU32))
             "discriminant_value" #[tyOptionU32] layIsize
-  | 98 => tadRunWithSetup tb (tadSetupAllocPtr 8 4 [(4, 4, 7)] 0 (mkRefLay tyRefOptionU32))
+  | 98 => tadRunWithSetupRaw tb (tadSetupAllocPtr 8 4 [(4, 4, 7)] 0 (mkRefLay tyRefOptionU32))
             "discriminant_value" #[tyOptionU32] layIsize
-  | 99 => tadRunWithSetup tb (tadSetupAllocPtr 8 4 [(4, 4, 1)] 0 (mkRefLay tyRefTagAt4))
+  | 99 => tadRunWithSetupRaw tb (tadSetupAllocPtr 8 4 [(4, 4, 1)] 0 (mkRefLay tyRefTagAt4))
             "discriminant_value" #[tyTagAt4] layIsize
-  | 100 => tadRunDiscrIntPtr tb tyU32 (mkRefLay tyRefU32) layU8 0
-  | 101 => tadRunDiscrIntPtr tb tyOptionNever (mkRefLay tyRefOptionNever) layIsize 0
-  | 103 => tadRunWithSetup tb (tadSetupAllocPtr 12 4 [(0, 4, 0), (4, 4, 0)] 1 (mkRefLay tyRefOptionU32))
+  | 100 => tadRunDiscrIntPtrRaw tb tyU32 (mkRefLay tyRefU32) layU8 0
+  | 101 => tadRunDiscrIntPtrRaw tb tyOptionNever (mkRefLay tyRefOptionNever) layIsize 0
+  | 103 => tadRunWithSetupRaw tb (tadSetupAllocPtr 12 4 [(0, 4, 0), (4, 4, 0)] 1 (mkRefLay tyRefOptionU32))
              "discriminant_value" #[tyOptionU32] layIsize
-  | 104 => tadRunDiscrIntPtr tb tyOrdering (mkRefLay tyRefOrdering) layI8 0
-  | 106 => tadRunDiscrIntPtr tb tyOptionNever (mkRefLay tyRefOptionNever) layIsize 1
-  | 107 => tadRunWithSetup tb (tadSetupAllocPtr 4 4 [] 0 (mkRefLay tyRefU32))
+  | 104 => tadRunDiscrIntPtrRaw tb tyOrdering (mkRefLay tyRefOrdering) layI8 0
+  | 106 => tadRunDiscrIntPtrRaw tb tyOptionNever (mkRefLay tyRefOptionNever) layIsize 1
+  | 107 => tadRunWithSetupRaw tb (tadSetupAllocPtr 4 4 [] 0 (mkRefLay tyRefU32))
              "discriminant_value" #[tyU32] layU8
-  | 108 => tadRunDiscrIntPtr tb tyAlign64Zst (mkRefLay tyRefAlign64Zst) layU8 1
+  | 108 => tadRunDiscrIntPtrRaw tb tyAlign64Zst (mkRefLay tyRefAlign64Zst) layU8 1
   | 111 =>
-    tadRunWithSetup tb (fun st0 => do
+    tadRunWithSetupRaw tb (fun st0 => do
         let (ptr, st) ← lmAllocate st0 4 4
         let st ← lmStore st ptr 4 9
         let st ← lmDeallocate st ptr 4 4
@@ -1484,9 +1543,13 @@ def lmTadObserve (tb : Bool) : Nat → LmTadObs
         | .ok op => pure (#[op], st)
         | .error e => .error (.step e))
       "discriminant_value" #[tyU32] layU8
-  | 113 => tadRunArrOrdering tb 1
-  | 114 => tadRunArrOrdering tb 2
-  | _ => .unsupported
+  | 113 => tadRunArrOrderingRaw tb 1
+  | 114 => tadRunArrOrderingRaw tb 2
+  | _ => { obs := .unsupported }
+
+/-- **Real 116-case LeanMiri observer** projecting `.obs` from the unified `lmTadExec` engine. -/
+def lmTadObserve (tb : Bool) (idx : Nat) : LmTadObs :=
+  (lmTadExec tb idx).obs
 
 /-- The real LeanMiri `TadLmAuthority` for Episode 2. -/
 def lmTadAuthority : TadLmAuthority where
@@ -1696,113 +1759,25 @@ def lmAssertSplitNonVacuous (tb : Bool) (idx : Nat) : Bool :=
      | some (.livePtr pSz pAl) => lmTadValidateLivePtr tb pSz pAl lay == .ok ()
      | none => true)
 
-/-- Evidence-only raw `StepError` extractor for LM UB-reason locks (never reached from
+/-- Evidence-only raw `StepError` projection from `tadEvalIntrinsicRaw` (never reached from
 `lmTadObserve`, verified by the trailing audit). -/
 def tadEvalIntrinsicRawErr (st0 : TadLmState) (name : String) (types : Array Miri.MIR.TyId)
     (args : Array (OpTy Provenance)) (destLay : LocalLayout)
     (ret : Option Miri.MIR.BasicBlockId) : Option StepError :=
-  match Intrinsics.eval tadIntrinsicHooks () name types args (tadDestOp destLay) ret st0 with
-  | .error err _ => some err
-  | _ => none
+  (tadEvalIntrinsicRaw st0 name types args destLay ret).err?
 
-def tadRunWithSetupRawErr (tb : Bool)
-    (setup : LmState → Except LmFailure (Array (OpTy Provenance) × LmState))
-    (name : String) (types : Array Miri.MIR.TyId) (destLay : LocalLayout)
-    (ret : Option Miri.MIR.BasicBlockId := some 1) : Option StepError :=
-  match setup (lmInit tb) with
-  | .ok (args, lm1) => tadEvalIntrinsicRawErr ⟨lm1, none⟩ name types args destLay ret
-  | .error (.step e) => some e
-  | .error (.access e) => some (Miri.Interpreter.MemoryErrors.access e)
-  | .error (.allocation e) => some (Miri.Interpreter.MemoryErrors.allocation e)
-  | _ => none
+/-- Evidence-only raw `StepError` projection from the SINGLE unified executor `lmTadExec`:
+`lmTadObserve tb idx` and `lmTadRawErr tb idx` provably inspect the EXACT same `Intrinsics.eval`
+execution (`lmTadObserve_rawErr_same_exec`), making fixture drift impossible by construction. -/
+def lmTadRawErr (tb : Bool) (idx : Nat) : Option StepError :=
+  (lmTadExec tb idx).err?
 
-def tadRunArrOrderingRawErr (tb : Bool) (count : Nat) : Option StepError :=
-  match (do
-      let (base, st) ← lmAllocate (lmInit tb) 2 1
-      let st ← lmStore st base 1 255
-      let st ← lmStore st { base with offset := Size.ofBytes (base.offset.bytes + 1) } 1 1
-      pure (base, st)) with
-  | .error _ => none
-  | .ok (base, st) =>
-    match tadPtrOp (mkRawPtrLay tyRawConstOrdering) base, tadScalarOp layIsize count with
-    | .ok baseOp, .ok cntOp =>
-      match Intrinsics.eval tadIntrinsicHooks () "arith_offset" #[tyOrdering]
-          #[baseOp, cntOp] (tadDestOp (mkRawPtrLay tyRawConstOrdering)) (some 1) ⟨st, none⟩ with
-      | .ok true st1 =>
-        match st1.written with
-        | some imm =>
-          let ptrOp : OpTy Provenance := ⟨.immediate imm, mkRawPtrLay tyRawConstOrdering⟩
-          tadEvalIntrinsicRawErr { st1 with written := none } "discriminant_value" #[tyOrdering]
-            #[ptrOp] layI8 (some 1)
-        | none => none
-      | .error err _ => some err
-      | _ => none
-    | _, _ => none
-
-def tadRunFloatToIntRawErr (tb : Bool) (fLay iLay : LocalLayout) (bits : Nat) : Option StepError :=
-  match tadScalarOp fLay bits with
-  | .ok fOp =>
-    tadEvalIntrinsicRawErr ⟨lmInit tb, none⟩ "float_to_int_unchecked" #[fLay.ty, iLay.ty] #[fOp] iLay (some 1)
-  | .error e => some e
-
-def tadRunDiscrIntPtrRawErr (tb : Bool) (tTy : Miri.MIR.TyId) (ptrLay destLay : LocalLayout)
-    (addr : UInt64) : Option StepError :=
-  match tadPtrOp ptrLay (lmAddr addr) with
-  | .ok op =>
-    tadEvalIntrinsicRawErr ⟨lmInit tb, none⟩ "discriminant_value" #[tTy] #[op] destLay (some 1)
-  | .error e => some e
-
-/-- Evidence-only raw `StepError` of every LM UB cell (`29, 61, 62, 63, 64, 68, 78..82, 84, 87, 89,
-98, 100, 101, 103, 104, 108, 111, 114`). -/
-def lmTadRawErr (tb : Bool) : Nat → Option StepError
-  | 29 => tadEvalIntrinsicRawErr ⟨lmInit tb, none⟩ "assert_inhabited" #[tyU8] #[] layUnit none
-  | 61 => tadRunWithSetupRawErr tb (tadSetupAllocPtr 2 2 [(0, 2, 5)] 0 (mkRefLay tyRefNeg16))
-            "discriminant_value" #[tyNeg16] layI16
-  | 62 => tadRunWithSetupRawErr tb (tadSetupAllocPtr 1 1 [(0, 1, 2)] 0 (mkRefLay tyRefOrdering))
-            "discriminant_value" #[tyOrdering] layI8
-  | 63 => tadRunWithSetupRawErr tb tadSetupCase63 "discriminant_value" #[tyOrdering] layI8
-  | 64 => tadRunWithSetupRawErr tb (tadSetupAllocPtr 1 1 [(0, 1, 0)] 0 (mkRefLay tyRefNever))
-            "discriminant_value" #[tyNever] layU8
-  | 68 => tadRunWithSetupRawErr tb (tadSetupAllocPtr 8 4 [(0, 1, 1), (4, 4, 7)] 0 (mkRefLay tyRefPresentNever))
-            "discriminant_value" #[tyPresentNever] layIsize
-  | 78 => tadRunFloatToIntRawErr tb layF32 layI32 0xCF000001
-  | 79 => tadRunFloatToIntRawErr tb layF32 layU8 0x43800000
-  | 80 => tadRunFloatToIntRawErr tb layF32 layU8 0xBF800000
-  | 81 => tadRunFloatToIntRawErr tb layF32 layU8 0x7FC00000
-  | 82 => tadRunFloatToIntRawErr tb layF32 layU8 0x7F800000
-  | 84 => tadRunFloatToIntRawErr tb layF64 layI128 0x47E0000000000000
-  | 87 =>
-    match tadScalarOp layF32 0x3F800000 with
-    | .ok fOp =>
-      tadEvalIntrinsicRawErr ⟨lmInit tb, none⟩ "float_to_int_unchecked" #[tyF32, tyU8] #[fOp, fOp] layU8 (some 1)
-    | .error e => some e
-  | 89 =>
-    tadRunWithSetupRawErr tb (fun st0 => do
-        let (ptr, st) ← lmAllocate st0 4 4
-        let uninitOp : OpTy Provenance := ⟨.indirect ⟨ptr, .none, none⟩, layU32⟩
-        match tadScalarOp layU32 0 with
-        | .ok fOp => pure (#[uninitOp, fOp], st)
-        | .error e => .error (.step e))
-      "offset_of" #[tyPairU8U32] layUsize
-  | 98 => tadRunWithSetupRawErr tb (tadSetupAllocPtr 8 4 [(4, 4, 7)] 0 (mkRefLay tyRefOptionU32))
-            "discriminant_value" #[tyOptionU32] layIsize
-  | 100 => tadRunDiscrIntPtrRawErr tb tyU32 (mkRefLay tyRefU32) layU8 0
-  | 101 => tadRunDiscrIntPtrRawErr tb tyOptionNever (mkRefLay tyRefOptionNever) layIsize 0
-  | 103 => tadRunWithSetupRawErr tb (tadSetupAllocPtr 12 4 [(0, 4, 0), (4, 4, 0)] 1 (mkRefLay tyRefOptionU32))
-             "discriminant_value" #[tyOptionU32] layIsize
-  | 104 => tadRunDiscrIntPtrRawErr tb tyOrdering (mkRefLay tyRefOrdering) layI8 0
-  | 108 => tadRunDiscrIntPtrRawErr tb tyAlign64Zst (mkRefLay tyRefAlign64Zst) layU8 1
-  | 111 =>
-    tadRunWithSetupRawErr tb (fun st0 => do
-        let (ptr, st) ← lmAllocate st0 4 4
-        let st ← lmStore st ptr 4 9
-        let st ← lmDeallocate st ptr 4 4
-        match tadPtrOp (mkRefLay tyRefU32) ptr with
-        | .ok op => pure (#[op], st)
-        | .error e => .error (.step e))
-      "discriminant_value" #[tyU32] layU8
-  | 114 => tadRunArrOrderingRawErr tb 2
-  | _ => none
+/-- Definitional proof that `lmTadObserve` and `lmTadRawErr` read from the EXACT SAME `lmTadExec`
+execution on every `(tb, idx)`. -/
+theorem lmTadObserve_rawErr_same_exec (tb : Bool) (idx : Nat) :
+    lmTadObserve tb idx = (lmTadExec tb idx).obs ∧
+    lmTadRawErr tb idx = (lmTadExec tb idx).err? :=
+  ⟨rfl, rfl⟩
 
 /-- Every LM-gated cell whose frozen verdict is UB in some mode (computed, not assumed: see
 `lmTad_ub_reason_locks_complete`). -/
@@ -1810,8 +1785,9 @@ def lmUbCells : List Nat :=
   [29, 61, 62, 63, 64, 68, 78, 79, 80, 81, 82, 84, 87, 89, 98, 100, 101, 103, 104, 108, 111, 114]
 
 /-- Expected vendored UB reason per LM UB cell, in EITHER mode (exact message where the message is
-a literal; a fixed prefix where the vendored message embeds a `reprStr` payload; `63` basic is not
-UB and has no error). -/
+a literal; a fixed prefix where the vendored `MemoryErrors` message embeds a `reprStr` payload —
+with structured `checkPtrAlign` misalignment also pinned directly by
+`lmTad_align_checkPtrAlign_structured`; `63` basic is not UB and has no error). -/
 def lmUbReasonOk (tb : Bool) (idx : Nat) (r : Option StepError) : Bool :=
   let exact (msg : String) : Bool := match r with | some (.undefinedBehavior s) => s == msg | _ => false
   let pre (p : String) : Bool := match r with | some (.undefinedBehavior s) => s.startsWith p | _ => false
@@ -1825,19 +1801,20 @@ def lmUbReasonOk (tb : Bool) (idx : Nat) (r : Option StepError) : Bool :=
   | 87 => exact "intrinsic argument count mismatch"
   | 89 | 98 => pre "InvalidUninitBytes: "
   | 100 | 101 | 104 => exact "DanglingIntPointer (null reference)"
-  | 103 | 108 => exact "AlignmentCheckFailed"
+  | 103 | 108 => pre "AlignmentCheckFailed: "
   | 111 => pre "PointerUseAfterFree: "
   | 114 => pre "PointerOutOfBounds: "
   | _ => false
 
-/-- Per-cell check: expected reason, AND the evidence-only raw-error fixture is CONSISTENT with the
-REAL observer (`tadObsOfStepError err = lmTadObserve tb idx` when an error is raised; otherwise the
-observer is not UB) — so `lmTadRawErr` cannot silently drift from `lmTadObserve`'s fixtures. -/
+/-- Per-cell check directly on the SINGLE unified execution `lmTadExec tb idx`: verifies the
+expected vendored UB reason AND that `obs` classifies `err?` identically (`tadObsOfStepError`),
+with zero fixture duplication between `lmTadObserve` and `lmTadRawErr`. -/
 def lmUbCellOk (tb : Bool) (idx : Nat) : Bool :=
-  lmUbReasonOk tb idx (lmTadRawErr tb idx) &&
-  (match lmTadRawErr tb idx with
-   | some e => tadObsOfStepError e == lmTadObserve tb idx
-   | none => lmTadObserve tb idx != .ub)
+  let r := lmTadExec tb idx
+  lmUbReasonOk tb idx r.err? &&
+  (match r.err? with
+   | some e => tadObsOfStepError e == r.obs
+   | none => r.obs != .ub)
 
 /-! ## §6. Kernel-Checked `unroll_loops` Twins (`eq_src` Back to Unmodified Vendored Miri) -/
 
@@ -1913,20 +1890,26 @@ unroll_loops tadCastHooksStubU := tadCastHooksStub fuel 0 with tadReadImmediateU
 unroll_loops tadSimdHooksStubU := tadSimdHooksStub fuel 0 with tadCastHooksStubU
 unroll_loops tadIntrinsicHooksU := tadIntrinsicHooks fuel 0
   with tadSimdHooksStubU, tadReadImmediateU, tadDerefPointerU, tadDiscriminantHooksU
-unroll_loops tadEvalIntrinsicU := tadEvalIntrinsic fuel 0 with tadIntrinsicHooksU
-unroll_loops tadRunWithSetupU := tadRunWithSetup fuel 0 with tadEvalIntrinsicU
+unroll_loops tadEvalIntrinsicRawU := tadEvalIntrinsicRaw fuel 0 with tadIntrinsicHooksU
+unroll_loops tadEvalIntrinsicU := tadEvalIntrinsic fuel 0 with tadEvalIntrinsicRawU
+unroll_loops tadRunWithSetupRawU := tadRunWithSetupRaw fuel 0 with tadEvalIntrinsicRawU
+unroll_loops tadRunWithSetupU := tadRunWithSetup fuel 0 with tadRunWithSetupRawU
 unroll_loops tadSetupAllocPtrU := tadSetupAllocPtr fuel 0 with lmAllocateU, lmStoreU
 unroll_loops tadSetupCase63U := tadSetupCase63 fuel 0 with lmAllocateU, lmStoreU, lmRetagU
-unroll_loops tadRunArrOrderingU := tadRunArrOrdering fuel 0
-  with lmAllocateU, lmStoreU, tadIntrinsicHooksU, tadEvalIntrinsicU
-unroll_loops tadRunOffsetOfU := tadRunOffsetOf fuel 0 with tadEvalIntrinsicU
-unroll_loops tadRunFloatToIntU := tadRunFloatToInt fuel 0 with tadEvalIntrinsicU
-unroll_loops tadRunDiscrIntPtrU := tadRunDiscrIntPtr fuel 0 with tadEvalIntrinsicU
+unroll_loops tadRunArrOrderingRawU := tadRunArrOrderingRaw fuel 0
+  with lmAllocateU, lmStoreU, tadIntrinsicHooksU, tadEvalIntrinsicRawU
+unroll_loops tadRunOffsetOfRawU := tadRunOffsetOfRaw fuel 0 with tadEvalIntrinsicRawU
+unroll_loops tadRunFloatToIntRawU := tadRunFloatToIntRaw fuel 0 with tadEvalIntrinsicRawU
+unroll_loops tadRunFloatToIntU := tadRunFloatToInt fuel 0 with tadRunFloatToIntRawU
+unroll_loops tadRunDiscrIntPtrRawU := tadRunDiscrIntPtrRaw fuel 0 with tadEvalIntrinsicRawU
 
-unroll_loops lmTadObserveU := lmTadObserve fuel 0
-  with tadEvalIntrinsicU, tadRunWithSetupU, tadSetupAllocPtrU, tadSetupCase63U,
-    tadRunArrOrderingU, tadRunOffsetOfU, tadRunFloatToIntU, tadRunDiscrIntPtrU,
+unroll_loops lmTadExecU := lmTadExec fuel 0
+  with tadEvalIntrinsicRawU, tadRunWithSetupRawU, tadSetupAllocPtrU, tadSetupCase63U,
+    tadRunArrOrderingRawU, tadRunOffsetOfRawU, tadRunFloatToIntRawU, tadRunDiscrIntPtrRawU,
     lmAllocateU, lmStoreU, lmDeallocateU
+unroll_loops lmTadObserveU := lmTadObserve fuel 0 with lmTadExecU
+unroll_loops lmTadRawErrU := lmTadRawErr fuel 0 with lmTadExecU
+unroll_loops tadEvalIntrinsicRawErrU := tadEvalIntrinsicRawErr fuel 0 with tadEvalIntrinsicRawU
 
 unroll_loops tadValidityHooksU := tadValidityHooks fuel 0
   with tadDiscriminantHooksU, tadReadImmediateU, getAllocInfoU
@@ -1940,17 +1923,7 @@ unroll_loops tadSetupCase63ControlU := tadSetupCase63Control fuel 0 with lmAlloc
 unroll_loops tadCase63ProtectedDisabledU := tadCase63ProtectedDisabled fuel 0 with tadIntrinsicHooksU
 unroll_loops lmAssertSplitNonVacuousU := lmAssertSplitNonVacuous fuel 0
   with lmTadValidateFillU, lmTadValidateLivePtrU
-unroll_loops tadEvalIntrinsicRawErrU := tadEvalIntrinsicRawErr fuel 0 with tadIntrinsicHooksU
-unroll_loops tadRunWithSetupRawErrU := tadRunWithSetupRawErr fuel 0 with tadEvalIntrinsicRawErrU
-unroll_loops tadRunArrOrderingRawErrU := tadRunArrOrderingRawErr fuel 0
-  with lmAllocateU, lmStoreU, tadIntrinsicHooksU, tadEvalIntrinsicRawErrU
-unroll_loops tadRunFloatToIntRawErrU := tadRunFloatToIntRawErr fuel 0 with tadEvalIntrinsicRawErrU
-unroll_loops tadRunDiscrIntPtrRawErrU := tadRunDiscrIntPtrRawErr fuel 0 with tadEvalIntrinsicRawErrU
-unroll_loops lmTadRawErrU := lmTadRawErr fuel 0
-  with tadEvalIntrinsicRawErrU, tadRunWithSetupRawErrU, tadSetupAllocPtrU, tadSetupCase63U,
-    tadRunArrOrderingRawErrU, tadRunFloatToIntRawErrU, tadRunDiscrIntPtrRawErrU,
-    lmAllocateU, lmStoreU, lmDeallocateU
-unroll_loops lmUbCellOkU := lmUbCellOk fuel 0 with lmTadRawErrU, lmTadObserveU
+unroll_loops lmUbCellOkU := lmUbCellOk fuel 0 with lmTadExecU
 
 /-! ## §7. Correspondence Theorems, Side Checks, Mode Sensitivity, & F1/F2/F10/F18 Companions -/
 
@@ -2024,7 +1997,7 @@ theorem lmTadAuthority_failClosed : TadLmFailClosed lmTadAuthority := by
   intro tb idx hge
   unfold tadCaseCount at hge
   change lmTadToVerdict (lmTadObserve tb idx) = some .unsupported
-  unfold lmTadObserve
+  unfold lmTadObserve lmTadExec
   split <;> first | rfl | omega
 
 /-- **LeanMiri `typeQuery` domain side check** (via `lmTypeQuerySide_check`). -/
@@ -2205,9 +2178,13 @@ theorem lmTad_ub_reason_locks :
      | _ => false) = true ∧
     lmTadRawErr false 100 = some (.undefinedBehavior "DanglingIntPointer (null reference)") ∧
     lmTadRawErr false 101 = some (.undefinedBehavior "DanglingIntPointer (null reference)") ∧
-    lmTadRawErr false 103 = some (.undefinedBehavior "AlignmentCheckFailed") ∧
+    (match lmTadRawErr false 103 with
+     | some (.undefinedBehavior s) => s.startsWith "AlignmentCheckFailed: "
+     | _ => false) = true ∧
     lmTadRawErr false 104 = some (.undefinedBehavior "DanglingIntPointer (null reference)") ∧
-    lmTadRawErr false 108 = some (.undefinedBehavior "AlignmentCheckFailed") ∧
+    (match lmTadRawErr false 108 with
+     | some (.undefinedBehavior s) => s.startsWith "AlignmentCheckFailed: "
+     | _ => false) = true ∧
     (match lmTadRawErr false 111 with
      | some (.undefinedBehavior s) => s.startsWith "PointerUseAfterFree: "
      | _ => false) = true ∧
@@ -2256,6 +2233,43 @@ theorem lmTad_nonzero_checkScalar_structured :
        Miri.Memory.Validity.checkScalar lay s1 cb () = .ok () ()
      | _, _ => False) := by
   refine ⟨?_, ?_⟩ <;> kernel_rfl
+
+/-- **Exact structured `Miri.Memory.checkPtrAlign` witness for cases `103` and `108`**:
+Directly invokes unmodified vendored `Miri.Memory.checkPtrAlign`, proving:
+1. Case `108` (`&Align64Zst` at integer address `1`) returns the exact structured
+   `AccessError.alignmentCheckFailed ⟨Align.ONE, tadAlign64⟩` (while aligned address `64` succeeds);
+2. Case `103` (`&Option<u32>` at offset `1` in a live align-4 allocation) returns the exact
+   structured `AccessError.alignmentCheckFailed ⟨Align.ONE, tadAlign4⟩` (while offset `0` succeeds). -/
+theorem lmTad_align_checkPtrAlign_structured :
+    let emptyLookup : AllocId → Except AllocationLookupError AllocationInfo :=
+      fun id => .error (.unavailable id)
+    let noMach : AllocId → Align → AllocationKind → Size → Align → Option Misalignment :=
+      fun _ _ _ _ _ => none
+    checkPtrAlign (lmAddr 1) tadAlign64 true lmResolvePure emptyLookup noMach =
+      .error (.alignmentCheckFailed ⟨Align.ONE, tadAlign64⟩) ∧
+    checkPtrAlign (lmAddr 64) tadAlign64 true lmResolvePure emptyLookup noMach = .ok () ∧
+    (match lmAllocate (lmInit false) 12 4 with
+     | .ok (base, st) =>
+       let misPtr : Pointer (Option Provenance) := { base with offset := Size.ofBytes (base.offset.bytes + 1) }
+       checkPtrAlign misPtr tadAlign4 true lmResolvePure st.mem.getAllocInfo noMach =
+         .error (.alignmentCheckFailed ⟨Align.ONE, tadAlign4⟩) ∧
+       checkPtrAlign base tadAlign4 true lmResolvePure st.mem.getAllocInfo noMach = .ok ()
+     | .error _ => False) := by
+  rw [lmAllocateU.eq_src, getAllocInfoU.eq_src]
+  refine ⟨by kernel_rfl, by kernel_rfl, ?_⟩
+  have h1 : (match lmAllocateU (lmInit false) 12 4 with
+    | .ok (base, st) =>
+      let misPtr : Pointer (Option Provenance) := { base with offset := Size.ofBytes (base.offset.bytes + 1) }
+      (checkPtrAlign misPtr tadAlign4 true lmResolvePure (getAllocInfoU st.mem) (fun _ _ _ _ _ => none) ==
+          .error (.alignmentCheckFailed ⟨Align.ONE, tadAlign4⟩)) &&
+      (checkPtrAlign base tadAlign4 true lmResolvePure (getAllocInfoU st.mem) (fun _ _ _ _ _ => none) == .ok ())
+    | .error _ => false) = true := by kernel_rfl
+  cases h : lmAllocateU (lmInit false) 12 4 with
+  | error e => rw [h] at h1; cases h1
+  | ok p =>
+    rw [h] at h1
+    rcases Bool.and_eq_true _ _ |>.mp h1 with ⟨ha, hb⟩
+    exact ⟨beq_iff_eq.mp ha, beq_iff_eq.mp hb⟩
 
 /-- **Honest unsized / OOB-field / monomorphism / opaque-ADT companions** executed directly through
 unmodified vendored `Miri.Interpreter.Intrinsics.eval` (plus exact structured `LayoutError.fieldOutOfBounds`
@@ -2321,6 +2335,7 @@ run_cmd do
       `Miri.Interpreter.getPlaceAlloc,
       `Miri.Memory.AllocationAccess.getPtrAlloc,
       `Miri.Memory.getPtrAccess,
+      `Miri.Memory.checkPtrAlign,
       `Miri.TreeBorrows.BorrowTree.performBorrowAccessRange,
       `Miri.TreeBorrows.RetagPipeline.retagPointerValue,
       `Miri.Interpreter.Discriminant.readDiscriminant,
@@ -2334,6 +2349,8 @@ run_cmd do
   for req in [
       `Miri.Interpreter.ValidityVisitor.visit,
       `Miri.Memory.Validity.checkScalar,
+      `Miri.Memory.checkPtrAlign,
+      `Miri.Memory.isPtrMisaligned,
       `Miri.Interpreter.Discriminant.readDiscriminant,
       `Miri.Interpreter.readImmediate] do
     unless valReach.contains req do
@@ -2362,15 +2379,16 @@ run_cmd do
       ns ++ `lmCheckAssertSplitCell, ns ++ `lmAssertSplitSpec] do
     if lmReach.contains forbidden then
       throwError "anti-contamination violation: lmTadObserve references evidence-only {forbidden}"
-  -- Every LM fixture setup on the observation path must be reached (no silent bypass).
-  for req in [ns ++ `tadSetupCase63, ns ++ `tadRunArrOrdering, ns ++ `tadDerefPointer,
+  -- Every LM fixture setup and unified executor on the observation path must be reached (no silent bypass).
+  for req in [ns ++ `lmTadExec, ns ++ `tadSetupCase63, ns ++ `tadRunArrOrderingRaw, ns ++ `tadDerefPointer,
       ns ++ `tadBeforeMemoryRead, ns ++ `tadIntrinsicHooks] do
     unless lmReach.contains req do
       throwError "execution-path reachability failure: lmTadObserve does not reach {req}"
   -- Walker self-test: `lmTadToVerdict` does NOT reach `Intrinsics.eval`.
   if (defReachFrom (ns ++ `lmTadToVerdict)).contains `Miri.Interpreter.Intrinsics.eval then
     throwError "reachability self-test failed: lmTadToVerdict reaches Intrinsics.eval"
-  -- 4. Certify EVERY local `*U` unrolled twin carries a genuine kernel-checked `.eq_src` theorem!
+  -- 4. Certify EVERY local `*U` unrolled twin carries a genuine kernel-checked `.eq_src` theorem
+  --    whose type is a non-trivial equality `src = twin` with `src ≠ twin`!
   let mut certifiedTwins : Nat := 0
   for (c, info) in env.constants.map₂.toList do
     if ns.isPrefixOf c && !c.isInternal then
@@ -2378,7 +2396,18 @@ run_cmd do
         if c.toString.endsWith "U" then
           let eqName := c ++ `eq_src
           match env.find? eqName with
-          | some (.thmInfo _) => certifiedTwins := certifiedTwins + 1
+          | some (.thmInfo tv) =>
+            match tv.type.eq? with
+            | some (_, lhs, rhs) =>
+              match lhs.getAppFn, rhs.getAppFn with
+              | .const src _, .const dst _ =>
+                unless dst == c && src != c do
+                  throwError "bogus eq_src theorem {eqName}: expected `src = {c}` with src ≠ {c}, got {lhs} = {rhs}"
+                certifiedTwins := certifiedTwins + 1
+              | _, _ =>
+                throwError "bogus eq_src theorem {eqName}: endpoints are not constants ({lhs} = {rhs})"
+            | none =>
+              throwError "bogus eq_src theorem {eqName}: type is not an Eq ({tv.type})"
           | _ => throwError "uncertified unrolled twin {c}: missing theorem {eqName}"
   if certifiedTwins < 25 then
     throwError "twin certification audit vacuous: only {certifiedTwins} twins checked"

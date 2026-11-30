@@ -240,17 +240,20 @@ theorem tad_case63_causality_both_authorities :
    lmTad_case63_tree_borrows_causality.2.2.2.1,
    mrProg63With_canonical, tadSetupCase63Control_canonical⟩
 
-/-- **F2 split closure with non-vacuity**: on every `assertSplit` cell (both modes), Trusted and
-MiniRust abort, LeanMiri's dispatcher is a NOP while `ValidityVisitor.visit` rejects the fill, the
-rejection carries the EXPECTED reason, and (where a uniform valid fill exists) the same layout under
-the valid fill is accepted. -/
+/-- **F2 split closure with non-vacuity and exact rejection-stage locks**: on every `assertSplit`
+cell (both modes), Trusted and MiniRust abort, MiniRust records the EXACT `Type.decodeM` or
+`checkValueM` rejection stage (`mrAssertSplitReasonOk`), LeanMiri's dispatcher is a NOP while
+`ValidityVisitor.visit` rejects the fill for the expected reason, and on every inhabited layout
+the SAME layout under a valid representation (byte fill or live provenance pointer) is accepted. -/
 theorem tad_assertSplit_nonvacuous_closure (tb : Bool) (idx : Nat) (hi : idx < tadCaseCount)
     (hc : tadClassOf idx = .assertSplit) :
     mrTadAuthority.verdict tb idx = some (.returns .abort) ∧
+    mrAssertSplitReasonOk tb idx = true ∧
     lmCheckAssertSplitCell tb idx = true ∧
     lmAssertSplitNonVacuous tb idx = true := by
   have h := tad_assertSplit_full_closure tb idx hi hc
-  exact ⟨h.1.trans (congrArg some h.2.1), h.2.2, lmTad_f2_assert_split_nonvacuity tb idx hi hc⟩
+  exact ⟨h.1.trans (congrArg some h.2.1), mrTad_assertSplit_reason_locks tb idx hi hc,
+    h.2.2, lmTad_f2_assert_split_nonvacuity tb idx hi hc⟩
 
 /-! ## §2. First-Customer `zerocopy` Test Theorems (All 11 Intrinsics) -/
 
@@ -531,7 +534,10 @@ theorem tad_lifted_companions :
     type_of% lmTad_case63_tree_borrows_causality ∧
     type_of% lmTad_f2_assert_split_nonvacuity ∧
     type_of% mrTad_ub_reason_locks_complete ∧
-    type_of% lmTad_ub_reason_locks_complete :=
+    type_of% mrTad_assertSplit_reason_locks ∧
+    type_of% lmTad_ub_reason_locks_complete ∧
+    type_of% lmTad_align_checkPtrAlign_structured ∧
+    type_of% lmTadObserve_rawErr_same_exec :=
   ⟨mrTad_ub_and_abort_reason_locks,
    mrTad_f16_null_fnPtr_and_nonZero_companion,
    mrTad_f16_decodeDiscriminant_vs_typeDecode_companion,
@@ -548,7 +554,10 @@ theorem tad_lifted_companions :
    lmTad_case63_tree_borrows_causality,
    lmTad_f2_assert_split_nonvacuity,
    mrTad_ub_reason_locks_complete,
-   lmTad_ub_reason_locks_complete⟩
+   mrTad_assertSplit_reason_locks,
+   lmTad_ub_reason_locks_complete,
+   lmTad_align_checkPtrAlign_structured,
+   lmTadObserve_rawErr_same_exec⟩
 
 /-- **Every UB verdict on every gated cell is reason-locked in BOTH modes**: for each mode and each
 cell where Trusted reports UB, if the cell is MR-gated then MiniRust stops with the exact expected
@@ -716,6 +725,10 @@ run_cmd do
   let lmNonVac53 ← elabT (← `(lmAssertSplitNonVacuousU true 53))
   let lmNonVac94 ← elabT (← `(lmAssertSplitNonVacuousU false 94))
   let mrUbCell63 ← elabT (← `(mrUbCellOk true 63))
+  let mrAssert36 ← elabT (← `(mrAssertSplitReasonOk false 36))
+  let mrAssert94 ← elabT (← `(mrAssertSplitReasonOk true 94))
+  let lmUbCell103 ← elabT (← `(lmUbCellOkU false 103))
+  let lmUbCell108 ← elabT (← `(lmUbCellOkU true 108))
   let lmUbCell111 ← elabT (← `(lmUbCellOkU true 111))
   let lmRealObs (tb : Bool) (i : Nat) : Expr :=
     mkApp2 (mkConst (lmNs ++ `lmTadObserve)) (toExpr tb) (mkNatLit i)
@@ -780,6 +793,14 @@ run_cmd do
         `lmF2NonVac94 boolTy lmNonVac94 (toExpr false) (toExpr true),
       eqCtl "MR UB cell 63 (MachTB exact reason + observer consistency) forged as false"
         `mrUbCell63Tb boolTy mrUbCell63 (toExpr false) (toExpr true),
+      eqCtl "MR assertSplit cell 36 (&u32 null safe pointer exact checkValueUb stage) forged as false"
+        `mrAssertSplit36 boolTy mrAssert36 (toExpr false) (toExpr true),
+      eqCtl "MR assertSplit cell 94 (Box<u32> uninit exact decodeRejected stage) forged as false"
+        `mrAssertSplit94 boolTy mrAssert94 (toExpr false) (toExpr true),
+      eqCtl "LM UB cell 103 (vendored checkPtrAlign misaligned Option<u32>) forged as false"
+        `lmUbCell103Basic boolTy lmUbCell103 (toExpr false) (toExpr true),
+      eqCtl "LM UB cell 108 (vendored checkPtrAlign misaligned &Align64Zst) forged as false"
+        `lmUbCell108Tb boolTy lmUbCell108 (toExpr false) (toExpr true),
       eqCtl "LM UB cell 111 (treeBorrows UAF reason + observer consistency) forged as false"
         `lmUbCell111Tb boolTy lmUbCell111 (toExpr false) (toExpr true) ]
 
@@ -816,7 +837,7 @@ run_cmd do
     | none => honestCount := honestCount + 1
     | some msg =>
       throwError "anti-forgery FAILURE: kernel rejected honest twin for {label}: {msg}"
-  unless rejectedCount ≥ 36 && rejectedCount == honestCount do
+  unless rejectedCount ≥ 40 && rejectedCount == honestCount do
     throwError "anti-forgery audit vacuous: rejected={rejectedCount}, honest={honestCount}"
 
   -- 2. MUTUAL 3-WAY IMPORT ISOLATION across Bundle, MR, and LM — over the full TRANSITIVE
@@ -887,10 +908,12 @@ run_cmd do
          `MiniRustSpec.Interp.TBM, `MiniRustSpec.Interp.BM]),
       ("LM", lmReach,
         [`Miri.Interpreter.Intrinsics.eval, `Miri.Interpreter.readImmediate,
-         `Miri.Memory.AllocationAccess.getPtrAlloc, `Miri.TreeBorrows.BorrowTree.performBorrowAccessRange,
+         `Miri.Memory.AllocationAccess.getPtrAlloc, `Miri.Memory.checkPtrAlign,
+         `Miri.TreeBorrows.BorrowTree.performBorrowAccessRange,
          `Miri.Interpreter.Discriminant.readDiscriminant, `Miri.Interpreter.IntrinsicFloat.toIntegerChecked]),
       ("LM Validity", valReach,
-        [`Miri.Interpreter.ValidityVisitor.visit, `Miri.Memory.Validity.checkScalar]),
+        [`Miri.Interpreter.ValidityVisitor.visit, `Miri.Memory.Validity.checkScalar,
+         `Miri.Memory.checkPtrAlign, `Miri.Memory.isPtrMisaligned]),
       ("Unified Bundle", bundleReach,
         [bNs ++ `mkTadDualBundle, mrNs ++ `mrTadAuthority, lmNs ++ `lmTadAuthority]),
       ("Assertion Bundle", assertBundleReach,
@@ -965,9 +988,32 @@ run_cmd do
             throwError "module {modName}: {c} depends on non-standard axiom {a}"
       count := count + 1
     return count
-  let bCnt ← checkModuleAxioms bNs true false
+  let bCnt ← checkModuleAxioms bNs true true
   let mrCnt ← checkModuleAxioms mrNs false true
   let lmCnt ← checkModuleAxioms lmNs false true
+  -- Cross-module certification of ALL LM `*U` unrolled twins (`src = twin`, `src ≠ twin`).
+  let some lmModIdx := env.getModuleIdx? lmNs
+    | throwError "missing LM module for twin certification"
+  let mut lmTwins : Nat := 0
+  for c in env.header.moduleData[lmModIdx.toNat]!.constNames do
+    if lmNs.isPrefixOf c && !c.isInternal then
+      if let some (.defnInfo _) := env.find? c then
+        if c.toString.endsWith "U" then
+          let eqName := c ++ `eq_src
+          match env.find? eqName with
+          | some (.thmInfo tv) =>
+            match tv.type.eq? with
+            | some (_, lhs, rhs) =>
+              match lhs.getAppFn, rhs.getAppFn with
+              | .const src _, .const dst _ =>
+                unless dst == c && src != c do
+                  throwError "LM twin audit: {eqName} must equate distinct src = {c}"
+                lmTwins := lmTwins + 1
+              | _, _ => throwError "LM twin audit: {eqName} endpoints not constants"
+            | none => throwError "LM twin audit: {eqName} is not an Eq"
+          | _ => throwError "LM twin audit: missing {eqName}"
+  if lmTwins < 25 then
+    throwError "LM twin certification audit vacuous: only {lmTwins} twins checked"
   -- Also audit ALL local declarations in this test file (no namespace filter, catching `_private.*`!).
   let mut tCnt : Nat := 0
   let mut tThms : Nat := 0
@@ -1000,8 +1046,19 @@ run_cmd do
   let forallEq := Expr.forallE `x natTy (mkEqExpr natTy (.bvar 0) (.bvar 0)) .default
   let implSelf := Expr.forallE `h eq12 eq12 .default
   let falseImpl := Expr.forallE `h (mkConst ``False) eq12 .default
+  let trivAnd := mkApp2 (mkConst ``And) trivEq (mkConst ``True)
+  let nonTrivAnd := mkApp2 (mkConst ``And) eq12 trivEq
+  let trivOr := mkApp2 (mkConst ``Or) eq12 trivEq
+  let nonTrivOr := mkApp2 (mkConst ``Or) eq12 eq12
+  let trivIff := mkApp2 (mkConst ``Iff) eq12 eq12
+  let nonTrivIff := mkApp2 (mkConst ``Iff) eq12 trivEq
+  let trivHEq := mkApp4 (mkConst ``HEq [1]) natTy (mkNatLit 1) natTy (mkNatLit 1)
+  let nonTrivHEq := mkApp4 (mkConst ``HEq [1]) natTy (mkNatLit 1) natTy (mkNatLit 2)
   unless isTrivialProp (mkConst ``True) && isTrivialProp trivEq && isTrivialProp forallEq &&
-      isTrivialProp implSelf && isTrivialProp falseImpl && !isTrivialProp eq12 do
+      isTrivialProp implSelf && isTrivialProp falseImpl &&
+      isTrivialProp trivAnd && isTrivialProp trivOr && isTrivialProp trivIff && isTrivialProp trivHEq &&
+      !isTrivialProp eq12 && !isTrivialProp nonTrivAnd && !isTrivialProp nonTrivOr &&
+      !isTrivialProp nonTrivIff && !isTrivialProp nonTrivHEq do
     throwError "auditor self-test failed: isTrivialProp detector broken"
 
 end ComprehensiveAudit

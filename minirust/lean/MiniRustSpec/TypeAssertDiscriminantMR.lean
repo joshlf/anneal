@@ -525,15 +525,38 @@ def mrDecodeObsM {M : Type} [Memory M] [MemoryOps M] (m : Machine M) : MrTadObs 
     | _, _ => .unsupported
   | _ => .unsupported
 
-def mrRunM {M : Type} [Memory M] [MemoryOps M] (params : Memory.Params M)
-    (prog : Program) (fuel : Nat := 120) : MrTadObs :=
+/-- Exact stage recorded by `mrCheckValidityRawM` when evaluating a validity-assertion cell,
+pinning whether MiniRust rejected bytes during `Type.decodeM` (`none`), rejected a decoded value
+in `checkValueM` with a specific UB string, accepted the value, or hit an unexpected stop. -/
+inductive MrValidityStage : Type where
+  | decodeRejected
+  | checkValueUb (msg : String)
+  | accepted
+  | otherStop (s : Stop)
+  deriving DecidableEq
+
+/-- Unified MiniRust execution result carrying BOTH the observation `obs` and the raw `Stop` /
+validity-check stage from the exact same `MiniRustSpec.Interp` execution (preventing fixture drift
+between `mrTadObserve` and reason-lock audits by construction). -/
+structure MrTadExecResult where
+  obs : MrTadObs
+  stop? : Option Stop := none
+  validityStage? : Option MrValidityStage := none
+  deriving DecidableEq
+
+def mrRunRawM {M : Type} [Memory M] [MemoryOps M] (params : Memory.Params M)
+    (prog : Program) (fuel : Nat := 120) : MrTadExecResult :=
   match bootProgramM (M := M) params prog with
-  | .error s => mrObsOfStop s
+  | .error s => { obs := mrObsOfStop s, stop? := some s }
   | .ok m0 =>
     match runToStopM fuel m0 with
-    | .error (.machineStop, mF) => mrDecodeObsM mF
-    | .error (s, _) => mrObsOfStop s
-    | .ok _ => .unsupported
+    | .error (.machineStop, mF) => { obs := mrDecodeObsM mF, stop? := some .machineStop }
+    | .error (s, _) => { obs := mrObsOfStop s, stop? := some s }
+    | .ok _ => { obs := .unsupported, stop? := none }
+
+def mrRunM {M : Type} [Memory M] [MemoryOps M] (params : Memory.Params M)
+    (prog : Program) (fuel : Nat := 120) : MrTadObs :=
+  (mrRunRawM (M := M) params prog fuel).obs
 
 def mrRun (tb : Bool) (prog : Program) : MrTadObs :=
   if tb then mrRunM (M := TBM) ({ implicit_writes := true } : TreeBorrowsParams) prog
@@ -541,12 +564,7 @@ def mrRun (tb : Bool) (prog : Program) : MrTadObs :=
 
 def mrRawStopM {M : Type} [Memory M] [MemoryOps M] (params : Memory.Params M)
     (prog : Program) (fuel : Nat := 120) : Option Stop :=
-  match bootProgramM (M := M) params prog with
-  | .error s => some s
-  | .ok m0 =>
-    match runToStopM fuel m0 with
-    | .error (s, _) => some s
-    | .ok _ => none
+  (mrRunRawM (M := M) params prog fuel).stop?
 
 def mrRawStop (tb : Bool) (prog : Program) : Option Stop :=
   if tb then mrRawStopM (M := TBM) ({ implicit_writes := true } : TreeBorrowsParams) prog
@@ -563,17 +581,18 @@ inductive MrFillKind : Type where
   | uninit
   deriving DecidableEq, Repr
 
-/-- Genuine MiniRust byte-validity check: boots `Machine M` (`Mach` or `MachTB`), fills a byte
-buffer of `Type.layout ty` size with `0x01`, `0x00`, or `.Uninit`, runs unmodified `Type.decodeM`
-and `checkValueM`, and then executes the corresponding MiniRust outcome program (`mrUnitReturnProg`,
-`mrDivergingPassProg`, `mrAbortRetProg`, or `mrAbortDivProg`). -/
-def mrCheckValidityM {M : Type} [Memory M] [MemoryOps M] (params : Memory.Params M)
-    (ty : «Type») (fill : MrFillKind) (diverging : Bool) : MrTadObs :=
+/-- Genuine MiniRust byte-validity check returning the full `MrTadExecResult`: boots `Machine M`
+(`Mach` or `MachTB`), fills a byte buffer of `Type.layout ty` size with `0x01`, `0x00`, or
+`.Uninit`, runs unmodified `Type.decodeM` and `checkValueM`, records the exact `MrValidityStage`,
+and executes the corresponding MiniRust outcome program (`mrUnitReturnProg`, `mrDivergingPassProg`,
+`mrAbortRetProg`, or `mrAbortDivProg`). -/
+def mrCheckValidityRawM {M : Type} [Memory M] [MemoryOps M] (params : Memory.Params M)
+    (ty : «Type») (fill : MrFillKind) (diverging : Bool) : MrTadExecResult :=
   match bootProgramM (M := M) params mrUnitReturnProg with
-  | .error s => mrObsOfStop s
+  | .error s => { obs := mrObsOfStop s, stop? := some s, validityStage? := some (.otherStop s) }
   | .ok m0 =>
     match Type.layout ty >>= fun l => LayoutStrategy.expect_size l "validity type sized" with
-    | .error s => mrObsOfStop s
+    | .error s => { obs := mrObsOfStop s, stop? := some s, validityStage? := some (.otherStop s) }
     | .ok sz =>
       let bytes : List (AbstractByte (Memory.Provenance M)) :=
         match fill with
@@ -581,21 +600,33 @@ def mrCheckValidityM {M : Type} [Memory M] [MemoryOps M] (params : Memory.Params
         | .zero => List.replicate sz.bytes (.Init 0 none)
         | .uninit => List.replicate sz.bytes .Uninit
       match Type.decodeM (M := M) ty bytes with
-      | .error s => mrObsOfStop s
+      | .error s => { obs := mrObsOfStop s, stop? := some s, validityStage? := some (.otherStop s) }
       | .ok none =>
-        mrRunM (M := M) params (if diverging then mrAbortDivProg else mrAbortRetProg)
+        let r := mrRunRawM (M := M) params (if diverging then mrAbortDivProg else mrAbortRetProg)
+        { r with validityStage? := some .decodeRejected }
       | .ok (some v) =>
         match checkValueM v ty (some m0) with
         | .ok () =>
-          if diverging then mrRunM (M := M) params mrDivergingPassProg
-          else mrRunM (M := M) params mrUnitReturnProg
-        | .error (.ub _) =>
-          mrRunM (M := M) params (if diverging then mrAbortDivProg else mrAbortRetProg)
-        | .error s => mrObsOfStop s
+          let r :=
+            if diverging then mrRunRawM (M := M) params mrDivergingPassProg
+            else mrRunRawM (M := M) params mrUnitReturnProg
+          { r with validityStage? := some .accepted }
+        | .error (.ub msg) =>
+          let r := mrRunRawM (M := M) params (if diverging then mrAbortDivProg else mrAbortRetProg)
+          { r with validityStage? := some (.checkValueUb msg) }
+        | .error s => { obs := mrObsOfStop s, stop? := some s, validityStage? := some (.otherStop s) }
+
+def mrCheckValidityRaw (tb : Bool) (ty : «Type») (fill : MrFillKind) (diverging : Bool) :
+    MrTadExecResult :=
+  if tb then mrCheckValidityRawM (M := TBM) ({ implicit_writes := true } : TreeBorrowsParams) ty fill diverging
+  else mrCheckValidityRawM (M := BM) () ty fill diverging
+
+def mrCheckValidityM {M : Type} [Memory M] [MemoryOps M] (params : Memory.Params M)
+    (ty : «Type») (fill : MrFillKind) (diverging : Bool) : MrTadObs :=
+  (mrCheckValidityRawM (M := M) params ty fill diverging).obs
 
 def mrCheckValidity (tb : Bool) (ty : «Type») (fill : MrFillKind) (diverging : Bool) : MrTadObs :=
-  if tb then mrCheckValidityM (M := TBM) ({ implicit_writes := true } : TreeBorrowsParams) ty fill diverging
-  else mrCheckValidityM (M := BM) () ty fill diverging
+  (mrCheckValidityRaw tb ty fill diverging).obs
 
 /-- MiniRust validity-query specification for each MR-gated assertion cell (`none` outside). -/
 def mrValidityQuery? : Nat → Option («Type» × MrFillKind × Bool)
@@ -647,18 +678,27 @@ def mrTadProg? : Nat → Option Program
   | 114 => some mrProg114
   | _ => none
 
+/-- Unified single-source-of-truth MiniRust execution over unmodified `MiniRustSpec.Interp`
+(`Mach` when `tb = false`, `MachTB` when `tb = true`). Both `mrTadObserve` and the reason-lock
+audits (`mrUbCellOk`, `mrAssertSplitReasonOk`) project from this exact same execution result,
+making fixture drift impossible by construction. -/
+def mrTadExec (tb : Bool) (idx : Nat) : MrTadExecResult :=
+  match mrValidityQuery? idx with
+  | some (ty, fill, diverging) => mrCheckValidityRaw tb ty fill diverging
+  | none =>
+    match mrTadProg? idx with
+    | some p =>
+      if tb then mrRunRawM (M := TBM) ({ implicit_writes := true } : TreeBorrowsParams) p
+      else mrRunRawM (M := BM) () p
+    | none => { obs := .unsupported, stop? := none, validityStage? := none }
+
 /-- **Real MiniRust observer** over unmodified `MiniRustSpec.Interp` (`Mach` when `tb = false`,
 `MachTB` when `tb = true`). Honestly returns `.unsupported` on floats, `char`, type-introspection
 queries (`size_of`/`align_of`/`offset_of`/`variant_count`/`needs_drop`), non-enum discriminants,
 F16 null `fn()`, F18 `&!`/`Box<!>` layout-inhabitedness, `honestUnsupported` boundaries, and all
 out-of-range indices `idx ≥ 116`. -/
 def mrTadObserve (tb : Bool) (idx : Nat) : MrTadObs :=
-  match mrValidityQuery? idx with
-  | some (ty, fill, diverging) => mrCheckValidity tb ty fill diverging
-  | none =>
-    match mrTadProg? idx with
-    | some p => mrRun tb p
-    | none => .unsupported
+  (mrTadExec tb idx).obs
 
 /-- Real MiniRust authority plugged into `Anneal.Mir.TypeAssertDiscriminantBundle`. -/
 def mrTadAuthority : TadMrAuthority where
@@ -731,7 +771,7 @@ theorem mrTadAuthority_failClosed : TadMrFailClosed mrTadAuthority := by
   have h2 : mrTadProg? idx = none := by
     unfold tadCaseCount at hge; unfold mrTadProg?; split <;> first | rfl | omega
   change mrTadToVerdict (mrTadObserve tb idx) = some .unsupported
-  unfold mrTadObserve
+  unfold mrTadObserve mrTadExec
   rw [h1, h2]; rfl
 
 /-- **Tree Borrows mode-sensitivity witness on case `63`**:
@@ -785,17 +825,17 @@ theorem mrTad_ub_and_abort_reason_locks :
     mrRawStop false mrProg62 = some (.ub "ValueExpr::GetDiscriminant encountered invalid discriminant.") ∧
     mrRawStop true mrProg62 = some (.ub "ValueExpr::GetDiscriminant encountered invalid discriminant.") ∧
     mrRawStop false mrProg63 = some .machineStop ∧
-    (match mrRawStop true mrProg63 with | some (.ub _) => true | _ => false) = true ∧
+    mrRawStop true mrProg63 = some (.ub "Tree Borrows: foreign read of protected Unique reference") ∧
     mrRawStop false mrProg68 = some (.ub "ValueExpr::GetDiscriminant encountered invalid discriminant.") ∧
     mrRawStop true mrProg68 = some (.ub "ValueExpr::GetDiscriminant encountered invalid discriminant.") ∧
     mrRawStop false mrProg98 = some (.ub "ValueExpr::GetDiscriminant encountered invalid discriminant.") ∧
     mrRawStop true mrProg98 = some (.ub "ValueExpr::GetDiscriminant encountered invalid discriminant.") ∧
     mrRawStop false mrProg103 = some (.ub "Getting the discriminant of a place based on a misaligned pointer.") ∧
     mrRawStop true mrProg103 = some (.ub "Getting the discriminant of a place based on a misaligned pointer.") ∧
-    (match mrRawStop false mrProg104 with | some (.ub _) => true | _ => false) = true ∧
-    (match mrRawStop true mrProg104 with | some (.ub _) => true | _ => false) = true ∧
-    (match mrRawStop false mrProg114 with | some (.ub _) => true | _ => false) = true ∧
-    (match mrRawStop true mrProg114 with | some (.ub _) => true | _ => false) = true := by
+    mrRawStop false mrProg104 = some (.ub "dereferencing pointer without provenance") ∧
+    mrRawStop true mrProg104 = some (.ub "dereferencing pointer without provenance") ∧
+    mrRawStop false mrProg114 = some (.ub "dereferencing pointer outside the bounds of its allocation") ∧
+    mrRawStop true mrProg114 = some (.ub "dereferencing pointer outside the bounds of its allocation") := by
   refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;>
     kernel_rfl
 
@@ -857,12 +897,6 @@ theorem mrTad_case63_tree_borrows_causality :
 `mrTad_ub_reason_locks_complete`). -/
 def mrUbCells : List Nat := [29, 61, 62, 63, 68, 98, 103, 104, 114]
 
-/-- The MiniRust program whose raw `Stop` carries the UB of each MR UB cell: the fixture program
-itself for discriminant cells, and the post-check `mrDivergingPassProg` that `mrCheckValidityM`
-executes for the accepted diverging assertion (`29`). Evidence only. -/
-def mrUbProg? (idx : Nat) : Option Program :=
-  if idx == 29 then some mrDivergingPassProg else mrTadProg? idx
-
 /-- Exact expected MiniRust UB reason per MR UB cell and mode (`63` basic is NOT UB). -/
 def mrUbReasonOk (tb : Bool) (idx : Nat) (s : Option Stop) : Bool :=
   let exact (msg : String) : Bool := match s with | some (.ub m) => m == msg | _ => false
@@ -877,22 +911,22 @@ def mrUbReasonOk (tb : Bool) (idx : Nat) (s : Option Stop) : Bool :=
   | 114 => exact "dereferencing pointer outside the bounds of its allocation"
   | _ => false
 
-/-- Per-cell check: exact reason, AND the raw `Stop` is consistent with the REAL observer
-(`mrTadObserve tb idx = .ub` exactly when the raw stop is UB). -/
+/-- Per-cell check directly on the SINGLE unified execution `mrTadExec tb idx` (zero bypass on
+case `29` — case `29` runs the actual `mrCheckValidityRaw` path and confirms BOTH
+`validityStage? = some .accepted` AND the diverging-return UB stop; `mrTadObserve tb idx` is
+definitionally `r.obs`). -/
 def mrUbCellOk (tb : Bool) (idx : Nat) : Bool :=
-  match mrUbProg? idx with
-  | none => false
-  | some p =>
-    let s := mrRawStop tb p
-    mrUbReasonOk tb idx s &&
-    (match s with
-     | some (.ub _) => mrTadObserve tb idx == .ub
-     | _ => mrTadObserve tb idx != .ub)
+  let r := mrTadExec tb idx
+  let stageOk := if idx == 29 then r.validityStage? == some .accepted else true
+  mrUbReasonOk tb idx r.stop? && stageOk &&
+  (match r.stop? with
+   | some (.ub _) => r.obs == .ub
+   | _ => r.obs != .ub)
 
 /-- **Complete MiniRust UB reason locks (both modes)**: (1) every MR-gated cell whose frozen
 verdict is UB in either mode is in `mrUbCells` (no UB cell escapes a reason lock); (2) on every such
-cell, in BOTH `Mach` and `MachTB`, unmodified `MiniRustSpec.Interp` stops with the EXACT expected
-reason and the real observer agrees with the raw stop. -/
+cell, in BOTH `Mach` and `MachTB`, the exact same `mrTadExec` run that feeds `mrTadObserve` stops
+with the EXACT expected MiniRust reason (including `validityStage? = some .accepted` on case `29`). -/
 theorem mrTad_ub_reason_locks_complete :
     (∀ tb idx, idx < tadCaseCount → mrGateIdx idx = true →
       cellOf (tadExpectedV06 tb) idx = .undefinedBehavior → idx ∈ mrUbCells) ∧
@@ -908,6 +942,40 @@ theorem mrTad_ub_reason_locks_complete :
     simp only [hg, hu, decide_true, Bool.and_self, Bool.not_true, Bool.false_or] at h2
     exact of_decide_eq_true h2
   · exact List.all_eq_true.mp (List.all_eq_true.mp hR tb (allTbModes_complete tb)) idx hm
+
+/-- Per-cell exact MiniRust rejection-stage lock for EVERY `assertSplit` cell (`26, 28, 31, 35, 36,
+38, 43, 48, 53, 56, 92, 93, 94`):
+- `26, 28, 31, 35, 38, 48, 53, 56, 92, 93, 94`: unmodified `Type.decodeM` returns `.ok none`
+  (`validityStage? = some .decodeRejected`);
+- `36, 43` (`&u32` zero fill): `Type.decodeM` decodes the 8 zero bytes and unmodified `checkValueM`
+  rejects with the EXACT UB `"Value::Ptr: null safe pointer"` (zero wildcard `.ub _` masking!),
+AND in every case MiniRust executes `Terminator.Intrinsic .Abort` (`stop? = some .abort`,
+`obs = .okAbort`). -/
+def mrAssertSplitReasonOk (tb : Bool) (idx : Nat) : Bool :=
+  let r := mrTadExec tb idx
+  let expectedStage : Option MrValidityStage :=
+    match idx with
+    | 26 | 28 | 31 | 35 | 38 | 48 | 53 | 56 | 92 | 93 | 94 => some .decodeRejected
+    | 36 | 43 => some (.checkValueUb "Value::Ptr: null safe pointer")
+    | _ => none
+  r.obs == .okAbort && r.stop? == some .abort &&
+  expectedStage.isSome && r.validityStage? == expectedStage
+
+/-- **Complete MiniRust `assertSplit` exact rejection-stage locks (ALL 13 cells × BOTH modes)**:
+every MR-aborting validity assertion aborts for the exact expected `Type.decodeM` or `checkValueM`
+reason on the exact same `mrTadExec` path that feeds `mrTadObserve`. -/
+theorem mrTad_assertSplit_reason_locks :
+    ∀ tb idx, idx < tadCaseCount → tadClassOf idx = .assertSplit →
+      mrAssertSplitReasonOk tb idx = true := by
+  have hTable :
+      (allTbModes.all fun tb => (List.range tadCaseCount).all fun idx =>
+        !(tadClassOf idx == .assertSplit) || mrAssertSplitReasonOk tb idx) = true := by
+    kernel_rfl
+  intro tb idx hi hc
+  have h1 := List.all_eq_true.mp hTable tb (allTbModes_complete tb)
+  have h2 := List.all_eq_true.mp h1 idx (List.mem_range.mpr hi)
+  rw [hc] at h2
+  exact h2
 
 /-- **F16 Companion 1 — Null `fn()` pointer difference (`case 37`)**:
 In pinned MiniRust `d821c6e3`, `Type.decodeM (.Ptr .FnPtr)` decodes 8 zero bytes to a null function
@@ -1084,18 +1152,18 @@ run_cmd do
       `Anneal.Mir.TypeAssertDiscriminantBundle.mrGateIdx,
       `Trusted.Rustc.V2026_06_01.MirSemantics.stepMirFn,
       `Trusted.Rustc.V2026_08_01.MirSemantics.stepMirFn,
-      -- Causal controls are evidence only and must never feed the observer.
-      ns ++ `mrProg63With, ns ++ `mrUbProg?, ns ++ `mrUbReasonOk, ns ++ `mrUbCellOk,
-      ns ++ `mrUbCells] do
+      -- Causal controls and reason-lock predicates are evidence only and must never feed the observer.
+      ns ++ `mrProg63With, ns ++ `mrUbReasonOk, ns ++ `mrUbCellOk,
+      ns ++ `mrUbCells, ns ++ `mrAssertSplitReasonOk] do
     if mrReach.contains forbidden then
       throwError "anti-contamination violation: mrTadObserve references forbidden {forbidden}"
-  -- Every TAD fixture program on the observation path must be reached (all 19, no silent bypass).
+  -- Every TAD fixture program and unified execution core on the observation path must be reached (all 19, no silent bypass).
   for req in [ns ++ `mrProg57, ns ++ `mrProg59, ns ++ `mrProg60, ns ++ `mrProg61,
       ns ++ `mrProg62, ns ++ `mrProg63, ns ++ `mrProg65, ns ++ `mrProg68,
       ns ++ `mrProg97, ns ++ `mrProg98, ns ++ `mrProg99, ns ++ `mrProg103,
       ns ++ `mrProg104, ns ++ `mrProg113, ns ++ `mrProg114,
       ns ++ `mrAbortDivProg, ns ++ `mrAbortRetProg, ns ++ `mrDivergingPassProg,
-      ns ++ `mrUnitReturnProg, ns ++ `mrCheckValidityM] do
+      ns ++ `mrUnitReturnProg, ns ++ `mrTadExec, ns ++ `mrCheckValidityRawM, ns ++ `mrRunRawM] do
     unless mrReach.contains req do
       throwError "execution-path reachability failure: mrTadObserve does not reach {req}"
   -- Walker self-test: `mrTadToVerdict` does NOT reach `stepM`.
