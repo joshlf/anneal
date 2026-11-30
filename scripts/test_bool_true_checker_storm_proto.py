@@ -76,6 +76,7 @@ class TestStrictNdjsonGuards(unittest.TestCase):
                 self.assertTrue(any(c.round == "A1" for c in cases))
                 self.assertTrue(any(c.round == "A2" for c in cases))
         self.assertTrue(any(c.round == "B3" for c in proto.EVASION_CASES))
+        self.assertTrue(any(c.round == "A3" for c in proto.EVASION_CASES))
         rows = proto.run_evasion_catalog()
         self.assertEqual(len(rows), len(proto.EVASION_CASES))
         self.assertTrue(all(r["pass"] for r in rows))
@@ -355,6 +356,31 @@ class TestStrictNdjsonGuards(unittest.TestCase):
     def test_report_refuses_to_skip_the_lean_runner(self) -> None:
         with self.assertRaises(ValueError):
             proto.run_live_before_after_report(include_lean_benchmark=False)
+
+    def test_v7_census_handles_inline_nested_comments_and_compound_attrs(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory(prefix="anneal-v7-census-") as td:
+            root = Path(td)
+            mod_dir = root / "theory" / "Anneal"
+            mod_dir.mkdir(parents=True)
+            (mod_dir / "Sample.lean").write_text(
+                '/- outer /- inner -/ partial_fixpoint -/\n'
+                '-- partial_fixpoint\n'
+                'def msg : String := "partial_fixpoint @[partial_fixpoint_monotone]"\n'
+                'def inlineLoop (n : Nat) : Option Nat := inlineLoop n partial_fixpoint\n'
+                '@[simp, partial_fixpoint_monotone] theorem m1 : True := trivial\n'
+                '@[local partial_fixpoint_monotone] theorem m2 : True := trivial\n',
+                encoding="utf-8",
+            )
+            res = proto.census_anneal_fixpoint_sources(root)
+            self.assertEqual(res["files_scanned"], 1)
+            self.assertEqual(res["definition_terminators"]["partial_fixpoint"], 1)
+            self.assertEqual(
+                res["computational_partial_fixpoint_files"],
+                ["theory/Anneal/Sample.lean"],
+            )
+            self.assertEqual(res["partial_fixpoint_monotone_attribute_uses"], 2)
 
 
 class TestLiveBeforeAfterMatrixAndBenchmarks(unittest.TestCase):
