@@ -3567,11 +3567,11 @@ def strictBackendAcceptsFill (fill : IntrinsicValidityFill) : BackendRepr → Bo
 
 Reference (`compiler/rustc_abi/src/lib.rs` at commit
 `14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
-<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_abi/src/lib.rs#L1643-L1679>
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_abi/src/lib.rs#L1656-L1660>
 
 > "/// Struct-like placement, with precomputed offsets.
 > ///
-> /// Fields are guaranteed to not overlap, though note that gaps
+> /// Fields are guaranteed to not overlap, but note that gaps
 > /// before, between and after all the fields are NOT always
 > /// padding, and as such their contents may not be discarded."
 -/
@@ -3592,11 +3592,11 @@ def layoutIdxListAnyB (layouts : LayoutTable) (pred : TypeLayout → Bool) : Lis
 
 Reference (`compiler/rustc_abi/src/lib.rs` at commit
 `14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
-<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_abi/src/lib.rs#L1643-L1679>
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_abi/src/lib.rs#L1656-L1660>
 
 > "/// Struct-like placement, with precomputed offsets.
 > ///
-> /// Fields are guaranteed to not overlap, though note that gaps
+> /// Fields are guaranteed to not overlap, but note that gaps
 > /// before, between and after all the fields are NOT always
 > /// padding, and as such their contents may not be discarded."
 -/
@@ -4372,11 +4372,11 @@ emit the field), never "default discriminants".
 
 Reference (`compiler/rustc_abi/src/lib.rs` at commit
 `14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
-<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_abi/src/lib.rs#L1937-L1959>
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_abi/src/lib.rs#L1947-L1951>
 
 > "/// Enum-likes with more than one variant: each variant comes with
 > /// a *discriminant* (usually the same as the variant index but the user can
-> /// assign explicit discriminant values). That discriminant gets encoded
+> /// assign explicit discriminant values). That discriminant is encoded
 > /// as a *tag* on the machine."
 
 Supplied compiler fact: the table, when present, is the compiler's per-variant
@@ -4692,17 +4692,30 @@ Reference (`compiler/rustc_const_eval/src/interpret/discriminant.rs` at commit
 
 Reference (`library/core/src/option.rs` and `library/core/src/result.rs` at
 commit `14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
-<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/option.rs#L597-L607>
-<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/result.rs#L549-L558>
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/option.rs#L597-L606>
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/result.rs#L557-L567>
 
 > "pub enum Option<T> {
+>     /// No value.
+>     #[lang = \"None\"]
+>     #[stable(feature = \"rust1\", since = \"1.0.0\")]
 >     None,
->     Some(T),
+>     /// Some value of type `T`.
+>     #[lang = \"Some\"]
+>     #[stable(feature = \"rust1\", since = \"1.0.0\")]
+>     Some(#[stable(feature = \"rust1\", since = \"1.0.0\")] T),
 > }"
 
 > "pub enum Result<T, E> {
->     Ok(T),
->     Err(E),
+>     /// Contains the success value
+>     #[lang = \"Ok\"]
+>     #[stable(feature = \"rust1\", since = \"1.0.0\")]
+>     Ok(#[stable(feature = \"rust1\", since = \"1.0.0\")] T),
+>
+>     /// Contains the error value
+>     #[lang = \"Err\"]
+>     #[stable(feature = \"rust1\", since = \"1.0.0\")]
+>     Err(#[stable(feature = \"rust1\", since = \"1.0.0\")] E),
 > }"
 -/
 @[reducible]
@@ -5106,14 +5119,17 @@ Reference (`compiler/rustc_const_eval/src/interpret/discriminant.rs` at commit
 <https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_const_eval/src/interpret/discriminant.rs#L105-L123>
 
 > "TagEncoding::Direct => {
+> ...
 >     let tag_bits = tag_val
 >         .to_scalar()
 >         .try_to_scalar_int()
 >         .map_err(|dbg_val| err_ub!(InvalidTag(dbg_val)))?
 >         .to_bits(tag_layout.size);
+> ...
 >     if !tag_scalar_layout.valid_range(self).contains(tag_bits) {
 >         throw_ub!(InvalidTag(Scalar::from_uint(tag_bits, tag_layout.size)))
 >     }
+> ...
 >     let discr_val = self.int_to_int_or_float(&tag_val, discr_layout).unwrap();"
 
 Reference (`compiler/rustc_const_eval/src/interpret/intrinsics.rs` at commit
@@ -5816,9 +5832,11 @@ Reference (`library/core/src/intrinsics/mod.rs` at commit
 <https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/intrinsics/mod.rs#L505-L526>
 <https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/intrinsics/mod.rs#L2231>
 
-> "pub const fn assert_inhabited<T>();
-> pub const fn assert_zero_valid<T>();
-> pub const fn assert_mem_uninitialized_valid<T>();"
+> "pub const fn assert_inhabited<T>();"
+
+> "pub const fn assert_zero_valid<T>();"
+
+> "pub const fn assert_mem_uninitialized_valid<T>();"
 
 > "pub const fn discriminant_value<T>(v: &T) -> <T as DiscriminantKind>::Discriminant;"
 
