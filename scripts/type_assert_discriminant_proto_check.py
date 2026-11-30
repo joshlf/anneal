@@ -578,6 +578,36 @@ def check_dialects(repo: Path) -> dict[str, Any]:
         f"`{ABORT_DEF_PATH}` is not a RustIntrinsicKind but is already an aborting panic "
         "entry point (`isAbortingPanicDefPath`) in both dialects."
     )
+
+    # Audit `trusted/rustc-capture` for the layout/MIR facts the 11 intrinsics rely on.
+    capture_root = repo / "trusted" / "rustc-capture" / "src"
+    layout_lower = read_text(capture_root / "rustc_2026_06_01" / "layout_lower.rs")
+    mir_lower = read_text(capture_root / "rustc_2026_06_01" / "mir_lower.rs")
+    driver = read_text(capture_root / "rustc_2026_06_01" / "driver.rs")
+    lean_emit = read_text(capture_root / "lean_emit.rs")
+    capture_baseline = {
+        "captures_optimized_mir": "tcx.optimized_mir" in mir_lower and "tcx.optimized_mir" in driver,
+        "skips_intrinsics_in_non_local_callee_capture": "tcx.is_intrinsic(" in mir_lower,
+        "drops_tag_encoding_in_lower_variants_shape": bool(
+            re.search(
+                r"Variants::Multiple\s*\{\s*tag,\s*tag_field,\s*variants,\s*\.\.\s*\}",
+                layout_lower,
+            )
+        ),
+        "emits_variant_discriminants": "variantDiscriminants" in lean_emit,
+    }
+    expected_capture_baseline = {
+        "captures_optimized_mir": True,
+        "skips_intrinsics_in_non_local_callee_capture": True,
+        "drops_tag_encoding_in_lower_variants_shape": True,
+        "emits_variant_discriminants": False,
+    }
+    if capture_baseline != expected_capture_baseline:
+        errors.append(
+            f"rustc-capture baseline changed: got {capture_baseline}, "
+            f"expected {expected_capture_baseline}"
+        )
+
     return {
         "ok": not errors,
         "errors": errors,
@@ -587,6 +617,7 @@ def check_dialects(repo: Path) -> dict[str, Any]:
         "data_type_count": {d: len(declarations[d]) for d in DIALECTS},
         "drift": drift,
         "helpers": helpers,
+        "capture_baseline": capture_baseline,
     }
 
 
@@ -863,13 +894,50 @@ def split_top(text: str) -> list[str]:
 ATTR = re.compile(r"#\s*(!?)\s*\[")
 
 
+def match_angle(code: str, start: int) -> int:
+    """Index just past the `>` that closes the `<` at `start`.
+
+    Skips balanced `(...)`, `[...]`, `{...}` and ignores operators `<<`, `<=`,
+    `<-`, `->`, `=>`, `>=` so turbofish types like `::<fn() -> Option<u8>>()`
+    do not close early on `->`.
+    """
+    depth = 0
+    i = start
+    n = len(code)
+    while i < n:
+        ch = code[i]
+        if ch == "(":
+            i = match_delim(code, i, "(", ")")
+        elif ch == "[":
+            i = match_delim(code, i, "[", "]")
+        elif ch == "{":
+            i = match_delim(code, i, "{", "}")
+        elif ch == "<":
+            if code[i + 1 : i + 2] in ("<", "=", "-"):
+                i += 2
+            else:
+                depth += 1
+                i += 1
+        elif ch == ">":
+            if code[i - 1 : i] in ("-", "=") or code[i + 1 : i + 2] == "=":
+                i += 1
+            else:
+                depth -= 1
+                i += 1
+                if depth == 0:
+                    return i
+        else:
+            i += 1
+    return n
+
+
 def scan_item_end(code: str, start: int) -> tuple[int, bool]:
     """The end of the item that starts at `start`: just past its body block, or
     just past its terminating `;` (then the flag is set).
 
     Balanced `(...)` and `[...]` are skipped, and so is a `{...}` inside
     generic angle brackets: `Foo<{ N }>` is a const generic argument, not the
-    body. `<<`, `<=`, `<-`, `->` and `=>` are operators, not brackets.
+    body. `<<`, `<=`, `<-`, `->`, `=>` and `>=` are operators, not brackets.
     """
     i = start
     n = len(code)
@@ -894,7 +962,7 @@ def scan_item_end(code: str, start: int) -> tuple[int, bool]:
                 angle += 1
                 i += 1
         elif ch == ">":
-            if angle > 0 and code[i - 1 : i] not in ("-", "="):
+            if angle > 0 and code[i - 1 : i] not in ("-", "=") and code[i + 1 : i + 2] != "=":
                 angle -= 1
             i += 1
         else:
@@ -1024,7 +1092,7 @@ def occurrence_shape(code: str, start: int, end: int) -> str:
     if code.startswith("::", i):
         i = skip_ws(code, i + 2)
         if i < len(code) and code[i] == "<":
-            i = skip_ws(code, match_delim(code, i, "<", ">"))
+            i = skip_ws(code, match_angle(code, i))
     if i < len(code) and code[i] == "!":
         i = skip_ws(code, i + 1)
     if i < len(code) and code[i] == "(":
@@ -1231,6 +1299,17 @@ LEXER_SELF_TESTS: list[tuple[str, str, dict[str, int], int, int, int]] = [
         0,
         0,
     ),
+    ("let n = size_of::<fn() -> u8>();", "size_of", {"call": 1}, 0, 0, 0),
+    ("let n = size_of::<fn() -> Option<u8>>();", "size_of", {"call": 1}, 0, 0, 0),
+    ("let n = align_of::<[u8; { 1 + 1 }]>();", "align_of", {"call": 1}, 0, 0, 0),
+    (
+        "#[cfg(test)]\nconst B: bool = 1 < 2 && size_of::<u8>() >= 1;\nfn p() { size_of::<u8>(); }",
+        "size_of",
+        {"call": 1},
+        1,
+        0,
+        0,
+    ),
 ]
 
 
@@ -1411,10 +1490,19 @@ def check_proto(repo: Path) -> dict[str, Any]:
     if not re.search(r"^run_cmd\b", code, re.M) or "collectAxioms" not in code:
         errors.append(f"{PROTO_TEST}: no `run_cmd` axiom audit")
     audit = code[code.rfind("\nrun_cmd") :]
-    if "``Miri.Interpreter.Intrinsics.eval" not in audit or "pCoverage" not in audit:
+    required_audit_refs = [
+        "``Miri.Interpreter.Intrinsics.eval",
+        "``Miri.Interpreter.readImmediate",
+        "``Miri.Interpreter.Discriminant.readDiscriminant",
+        "``Miri.Interpreter.ValidityVisitor.visit",
+        "``Miri.Interpreter.IntrinsicFloat.toIntegerChecked",
+        "``MiniRustSpec.Interp.evalIntrinsic",
+        "pCoverage",
+    ]
+    missing_audit = [ref for ref in required_audit_refs if ref not in audit]
+    if missing_audit:
         errors.append(
-            f"{PROTO_TEST}: the `run_cmd` audit does not check that covering theorems "
-            "reach the vendored dispatcher"
+            f"{PROTO_TEST}: the `run_cmd` audit is missing engine-reach checks for {missing_audit}"
         )
     if "Intrinsics.eval" not in code:
         errors.append(f"{PROTO_TEST}: never calls `Intrinsics.eval`")
@@ -1478,6 +1566,14 @@ def render(result: dict[str, Any]) -> str:
         )
         for key, sides in d["drift"]["data_type_members_only_in"].items():
             out.append(f"    data type {key}: members only in {sides}")
+        cap = d["capture_baseline"]
+        out.append(
+            "    rustc-capture baseline: "
+            f"optimized_mir={cap['captures_optimized_mir']}, "
+            f"skips_intrinsics={cap['skips_intrinsics_in_non_local_callee_capture']}, "
+            f"drops_tag_encoding={cap['drops_tag_encoding_in_lower_variants_shape']}, "
+            f"emits_variant_discriminants={cap['emits_variant_discriminants']}"
+        )
 
     header("vendored", "Vendored dispatcher anchors and isolation")
     v = checks["vendored"]

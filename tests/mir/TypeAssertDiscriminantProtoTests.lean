@@ -142,6 +142,8 @@ inductive PKind where
   | never
   | rawPtr (pointee : PTyId)
   | ref (mutable : Bool) (pointee : PTyId)
+  /-- `alloc::boxed::Box<T>` (lang item: `builtin_deref(false)` + unconditional `Drop`). -/
+  | box (pointee : PTyId)
   | fnPtr
   /-- A pattern type `base is lo..=hi` (the field of `NonZero<T>`). -/
   | pattern (base : PTyId)
@@ -443,6 +445,18 @@ def tOptTupU32Nz : PTyId := 111
 not zero-sized, so the layout keeps it; rustc leaves its tag `1` out of the
 tag's valid range `0..=0`. -/
 def tPresentNever : PTyId := 112
+/-- `Box<u32>` (dereferenceable non-null pointer with unconditional `Drop`). -/
+def tBoxU32 : PTyId := 113
+/-- `Box<()>` (ZST pointee with `align == 1`; passes lax `0x01` check, still needs drop). -/
+def tBoxUnit : PTyId := 114
+/-- `Box<Align64Zst>` (ZST pointee with `align == 64 > 1`; rejected by lax `0x01` check). -/
+def tBoxAlign64Zst : PTyId := 115
+/-- `Option<Box<u32>>` (null pointer niche `0`, unconditional drop glue). -/
+def tOptBoxU32 : PTyId := 116
+/-- `enum AllNever { A(!), B(u8, !) }`: two declared variants, all uninhabited,
+so `Variants::Empty` in layout yet `for_variant` still reconstitutes pruned
+uninhabited variant layouts with offset `0`. -/
+def tAllNever : PTyId := 117
 /-- `&Option<u32>` and friends: one reference type per enum the discriminant
 fixtures point at. -/
 def tRefOf (pointee : PTyId) : PTyId := 1000 + pointee
@@ -643,7 +657,15 @@ def pBaseTypes : List PTy := [
   ⟨tPresentNever, pEnumAdt tIsize [(0, [tU8]), (1, [tU32, tNever])],
     pEnumLay (pInit (pIntPrim 1 false) 0 0) .Direct
       [pVariant 2 [1], { pVariant 8 [4, 1] true with fieldsInMemoryOrder := #[1, 0] }]
-      8 4 (.Memory (sized := true))⟩ ]
+      8 4 (.Memory (sized := true))⟩,
+  ⟨tBoxU32, .box tU32, pPtrLay true⟩,
+  ⟨tBoxUnit, .box tUnit, pPtrLay true⟩,
+  ⟨tBoxAlign64Zst, .box tAlign64Zst, pPtrLay true⟩,
+  ⟨tOptBoxU32, pEnumAdt tIsize [(0, []), (1, [tBoxU32])],
+    pEnumLay (pInit pPtrPrim 0 (2 ^ 64 - 1)) (.Niche 1 0 0 0) [pVariant 0 [], pVariant 8 [0]] 8 8
+      (.Scalar (pInit pPtrPrim 0 (2 ^ 64 - 1)))⟩,
+  ⟨tAllNever, pEnumAdt tIsize [(0, [tNever]), (1, [tU8, tNever])],
+    pLay .Primitive .Empty (.Memory (sized := true)) 0 1 true⟩ ]
 
 def pFindBase (ty : PTyId) : Option PTy := pBaseTypes.find? (fun t => t.id == ty)
 
@@ -674,10 +696,11 @@ def pKindOf (ty : PTyId) : Except StepError PKind :=
   | some t => .ok t.kind
   | none => .error (.unsupported "proto: unknown type")
 
-/-- `Ty::builtin_deref`: the pointee of a reference or raw pointer. -/
+/-- `Ty::builtin_deref`: the pointee of a reference, `Box<T>`, or raw pointer. -/
 def pPointeeOf (ty : PTyId) : Except StepError PTyId :=
   match pFind ty with
-  | some ⟨_, .ref _ pointee, _⟩ | some ⟨_, .rawPtr pointee, _⟩ => .ok pointee
+  | some ⟨_, .ref _ pointee, _⟩ | some ⟨_, .box pointee, _⟩ | some ⟨_, .rawPtr pointee, _⟩ =>
+    .ok pointee
   | some _ => .error (.invalidProgram "proto: not a pointer type")
   | none => .error (.unsupported "proto: unknown type")
 
@@ -729,7 +752,7 @@ def pNeedsDrop : Nat → PTyId → Option Bool
       match t.kind with
       | .int _ | .bool | .char | .float _ | .never | .rawPtr _ | .ref _ _ | .fnPtr | .str
       | .foreign => some false
-      | .dyn => some true
+      | .dyn | .box _ => some true
       | .param => none
       | .pattern base => pNeedsDrop gas base
       | .slice elem => pNeedsDrop gas elem
@@ -744,13 +767,14 @@ def pNeedsDrop : Nat → PTyId → Option Bool
 
 /-- Pinned rustc `variant_count` (`rustc_const_eval/src/interpret/intrinsics.rs`):
 replace a pattern type `ty::Pat(base, _)` by its base, once; then return the
-declared variant count of an ADT (one for structs and unions), `TooGeneric`
-for a type parameter, and `0` for every other monomorphic type. A pattern type
-whose base is again a pattern type is `unreachable!()` upstream. -/
+declared variant count of an ADT (one for structs, unions, and `Box<T>`),
+`TooGeneric` for a type parameter, and `0` for every other monomorphic type. A
+pattern type whose base is again a pattern type is `unreachable!()` upstream. -/
 def pVariantCount (ty : PTyId) : Except StepError Nat :=
   let count (ty : PTyId) : Except StepError Nat :=
     match pFind ty with
     | some ⟨_, .adt info, _⟩ => .ok info.variants.length
+    | some ⟨_, .box _, _⟩ => .ok 1
     | some ⟨_, .param, _⟩ => .error (.invalidProgram "TooGeneric")
     | some ⟨_, .pattern _, _⟩ => .error (.invalidProgram "variant_count: nested pattern type")
     | some _ => .ok 0
@@ -759,15 +783,41 @@ def pVariantCount (ty : PTyId) : Except StepError Nat :=
   | some ⟨_, .pattern base, _⟩ => count base
   | _ => count ty
 
-/-- `TyAndLayout::for_variant`: the layout itself for the single variant of a
-`Variants::Single` type, the per-variant record of a `Variants::Multiple`
-type. Any other variant index is a compiler bug upstream. -/
+/-- `LayoutData::uninhabited_variant` (`rustc_abi/src/layout/simple.rs:132-155`):
+reconstitutes a zero-sized, align-1, uninhabited layout for a pruned variant
+with `fieldCount` fields (`FieldsShape::Union(fieldCount)` when non-empty, so
+every field offset is `0`). -/
+def pUninhabitedVariantLay (variant fieldCount : Nat) : LayoutData :=
+  let fields := if fieldCount == 0 then .Arbitrary #[] #[] else .Union fieldCount
+  pLay fields (.Single variant) (.Memory (sized := true)) 0 1 true
+
+/-- `TyAndLayout::for_variant` (`rustc_middle/src/ty/layout.rs:803-845`):
+returns the layout itself for the single active variant of `Variants::Single`,
+the per-variant record of `Variants::Multiple`, and
+`LayoutData::uninhabited_variant` when `Variants::Single` or `Variants::Empty`
+belongs to a non-empty ADT and `variant` names a pruned uninhabited variant.
+Any other variant index (or a zero-variant enum like `Empty`) is a compiler
+bug upstream. -/
 def pVariantLayout (layout : LocalLayout) (variant : Nat) : Except StepError LocalLayout :=
   match layout.layout.variants with
   | .Single index =>
     if variant == index then .ok layout
-    else .error (.invalidProgram "for_variant: variant index out of range")
-  | .Empty => .error (.invalidProgram "for_variant: zero-variant enum")
+    else
+      match pFind layout.ty with
+      | some ⟨_, .adt info, _⟩ =>
+        match info.variants[variant]? with
+        | some (_, fields) => .ok ⟨layout.ty, pUninhabitedVariantLay variant fields.length⟩
+        | none => .error (.invalidProgram "for_variant: variant index out of range")
+      | _ => .error (.invalidProgram "for_variant: variant index out of range")
+  | .Empty =>
+    match pFind layout.ty with
+    | some ⟨_, .adt info, _⟩ =>
+      if info.variants.isEmpty then .error (.invalidProgram "for_variant: zero-variant enum")
+      else
+        match info.variants[variant]? with
+        | some (_, fields) => .ok ⟨layout.ty, pUninhabitedVariantLay variant fields.length⟩
+        | none => .error (.invalidProgram "for_variant: variant index out of range")
+    | _ => .error (.invalidProgram "for_variant: zero-variant enum")
   | .Multiple _ _ _ variants =>
     match variants[variant]? with
     | some v =>
@@ -1503,7 +1553,10 @@ def pOffsetOf (ty : PTyId) (variant field : Nat) : PObs :=
 
 /-- Field offsets: the padded `#[repr(C)] struct Padded(u8, u32)`, the
 reordered tuple `(u8, Guarded)`, a zero-sized field, union fields (all at
-offset `0`), array elements, and the payload of variant `1` of `Option<u32>`. -/
+offset `0`), array elements, the payload of variant `1` of `Option<u32>`, and
+pruned uninhabited variants (`Option<!>::Some.0`, `AllNever::B.{0,1}`), for
+which pinned rustc `ty_and_layout_for_variant` reconstitutes
+`LayoutData::uninhabited_variant` with offset `0`. -/
 theorem offset_of_fields :
     pOffsetOf tPadded 0 0 = .ok 0 ∧
     pOffsetOf tPadded 0 1 = .ok 4 ∧
@@ -1517,7 +1570,11 @@ theorem offset_of_fields :
     pOffsetOf tArrU32x4 0 2 = .ok 8 ∧
     pOffsetOf tOptU32 1 0 = .ok 4 ∧
     pOffsetOf tResNzNz 0 0 = .ok 1 ∧
-    pOffsetOf tResNzNz 1 0 = .ok 1 := by
+    pOffsetOf tResNzNz 1 0 = .ok 1 ∧
+    pOffsetOf tOptNever 1 0 = .ok 0 ∧
+    pOffsetOf tAllNever 0 0 = .ok 0 ∧
+    pOffsetOf tAllNever 1 0 = .ok 0 ∧
+    pOffsetOf tAllNever 1 1 = .ok 0 := by
   repeat' apply And.intro
   all_goals decide +kernel
 
@@ -1531,6 +1588,10 @@ theorem offset_of_rejected :
     (pOffsetOf tMuU32 0 2).isInvalid = true ∧
     (pOffsetOf tOptU32 0 0).isInvalid = true ∧
     (pOffsetOf tOptU32 2 0).isInvalid = true ∧
+    (pOffsetOf tOptNever 1 1).isInvalid = true ∧
+    (pOffsetOf tOptNever 2 0).isInvalid = true ∧
+    (pOffsetOf tAllNever 1 2).isInvalid = true ∧
+    (pOffsetOf tAllNever 2 0).isInvalid = true ∧
     (pOffsetOf tU32 0 0).isInvalid = true ∧
     (pOffsetOf tEmpty 0 0).isInvalid = true ∧
     pEval "offset_of" [] [pScalarOp tU32 0, pScalarOp tU32 0] tUsize
@@ -1565,8 +1626,11 @@ theorem variant_count_table :
     pEval "variant_count" [tOrdering] [] tUsize = .ok 3 ∧
     pEval "variant_count" [tPatOrdering] [] tUsize = .ok 3 ∧
     pEval "variant_count" [tOptNever] [] tUsize = .ok 2 ∧
+    pEval "variant_count" [tAllNever] [] tUsize = .ok 2 ∧
     pEval "variant_count" [tPartialEmpty] [] tUsize = .ok 2 ∧
     pEval "variant_count" [tPresentNever] [] tUsize = .ok 2 ∧
+    pEval "variant_count" [tBoxU32] [] tUsize = .ok 1 ∧
+    pEval "variant_count" [tOptBoxU32] [] tUsize = .ok 2 ∧
     pEval "variant_count" [tPlain] [] tUsize = .ok 1 ∧
     pEval "variant_count" [tMuU32] [] tUsize = .ok 1 ∧
     pEval "variant_count" [tU32] [] tUsize = .ok 0 ∧
@@ -1627,9 +1691,11 @@ theorem needs_drop_false :
 
 /-- Types with drop glue: `Guarded` itself, a tuple (even paired with an
 opaque ADT, since drop glue is existential), non-empty array or enum containing
-`Guarded`, and `dyn Trait`. -/
+`Guarded`, `Box<T>` (unconditional `Drop`, even for `Box<u32>` and `Box<()>`),
+`Option<Box<u32>>`, and `dyn Trait`. -/
 theorem needs_drop_true :
-    [tGuarded, tTupU8Guarded, tTupGuardedOpaque, tArrGuardedx2, tEnumGuarded, tDyn].all
+    [tGuarded, tTupU8Guarded, tTupGuardedOpaque, tArrGuardedx2, tEnumGuarded,
+      tBoxU32, tBoxUnit, tBoxAlign64Zst, tOptBoxU32, tDyn].all
       (fun ty => pEval "needs_drop" [ty] [] tBool == .ok 1) = true := by
   decide +kernel
 
@@ -2131,6 +2197,7 @@ def pValClassify (ty : PTyId) : Except StepError ValidityVisitor.TypeKind :=
       | .ok layout => .ok (.rawPointer pointee layout.layout.isSized)
       | .error e => .error e
     | .ref mutable _ => .ok (.reference mutable)
+    | .box _ => .ok .box
     | .str => .ok .string
     | .array elem _ | .slice elem => .ok (.sequence elem)
     | .dyn => .ok (.dynamic 0)
@@ -2222,7 +2289,11 @@ def pValHooks : ValidityVisitor.Hooks Provenance PState Unit Unit Unit Unit Unit
   isFreeze := fun _ _ => pure true
   fieldPath := fun _ _ index _ => pure (.tupleElem index)
   variantPath := fun _ _ _ => pure (.variant "variant")
-  projectBox := fun _ _ => pUnused
+  projectBox := fun _ place => do
+    let unitLayout ← pLift (pLayoutOf tUnit)
+    let allocPlace : RuntimePlace Provenance :=
+      ⟨.memory ⟨⟨Size.ofBytes 1, none⟩, .none, none⟩, unitLayout⟩
+    pure (place, allocPlace)
   toOp := fun _ place => pValToOp place
   readImmediate := fun _ place _ => do pReadImmediate (← pValToOp place)
   clearProvenance := fun _ _ => pUnused
@@ -2318,8 +2389,8 @@ rustc decides the three assertions with `check_validity_requirement`
 
 `pLaxValid` transcribes the lax check over the vendored `LayoutData`. It is a
 model of rustc, not vendored code: nothing in the vendored interpreter
-implements it. Upstream applies the reference rule to `Box` as well
-(`builtin_deref`); the table has no `Box`. -/
+implements it. Upstream applies the reference rule to `Box<T>` as well
+(`builtin_deref(false)`); both references and `Box<T>` fixtures follow it here. -/
 
 inductive PReq where
   /-- `assert_inhabited` -/
@@ -2372,7 +2443,7 @@ def pLaxValid (req : PReq) : Nat → LocalLayout → Option Bool
         | _ => none
       let pointee : Option Bool :=
         match pFind layout.ty with
-        | some ⟨_, .ref _ target, _⟩ =>
+        | some ⟨_, .ref _ target, _⟩ | some ⟨_, .box target, _⟩ =>
           match pLayoutOf target with
           | .ok p => some (pLayoutAlign p.layout ≤ 1 && pLayoutBytes p.layout == 0)
           | .error _ => none
@@ -2517,6 +2588,13 @@ def pMrType : Nat → PTyId → Option MiniRustSpec.Gen.Type
             ⟨.Sized ⟨pLayoutBytes p.layout⟩ ⟨pLayoutAlign p.layout⟩, inhabited, .Sized [], true,
               true⟩))
         | _, _ => none
+      | .box pointee =>
+        match pFind pointee, pInhabited 8 pointee with
+        | some p, some inhabited =>
+          some (.Ptr (.Box
+            ⟨.Sized ⟨pLayoutBytes p.layout⟩ ⟨pLayoutAlign p.layout⟩, inhabited, .Sized [], true,
+              true⟩))
+        | _, _ => none
       | .pattern base =>
         match pMrType gas base, t.layout.backendRepr with
         | some baseTy, .Scalar tag =>
@@ -2558,20 +2636,24 @@ def pMrType : Nat → PTyId → Option MiniRustSpec.Gen.Type
                   .Enum ⟨[(discrOf bits, ⟨mTuple fs size align, ⟨[]⟩⟩)]⟩ discrInt
                     (.Known (discrOf bits)) ⟨size⟩ ⟨align⟩
               | none => none
-            | .Multiple tag encoding _ variantLayouts =>
-              match mTagInt tag with
-              | none => none
-              | some tagInt =>
+            | .Multiple tag encoding tagField variantLayouts =>
+              match mTagInt tag, (pOffsetsOf t.layout.fields)[tagField]? with
+              | some tagInt, some tagOff =>
                 let tagValue (bits : Nat) : Int :=
                   pSignedOf tagInt.size.bytes (tagInt.signed == .Signed) bits
-                -- The tag a variant writes: its discriminant for a direct tag, its
-                -- niche value for a niche variant, nothing for the untagged variant.
+                let tagRange : Option WrappingRange :=
+                  match tag with
+                  | .Initialized (validRange := r) .. => some r
+                  | _ => none
+                -- The tag a variant writes at `tagOff`: its discriminant for a direct tag,
+                -- its niche value for a niche variant, nothing for the untagged variant.
                 let taggerOf (index bits : Nat) : Map Offset (IntType × Int) :=
                   match encoding with
-                  | .Direct => ⟨[(⟨0⟩, (tagInt, tagValue (bits % 2 ^ (8 * tagInt.size.bytes))))]⟩
+                  | .Direct =>
+                    ⟨[(⟨tagOff⟩, (tagInt, tagValue (bits % 2 ^ (8 * tagInt.size.bytes))))]⟩
                   | .Niche untagged start last nicheStart =>
                     if index != untagged && start ≤ index && index ≤ last then
-                      ⟨[(⟨0⟩, (tagInt, ((nicheStart.toNat + (index - start) : Nat) : Int)))]⟩
+                      ⟨[(⟨tagOff⟩, (tagInt, ((nicheStart.toNat + (index - start) : Nat) : Int)))]⟩
                     else ⟨[]⟩
                 let variantTys : Option (List (Int × Variant)) :=
                   pMapOpt (fun (v : Nat × (Nat × List PTyId) × VariantLayout) =>
@@ -2583,14 +2665,21 @@ def pMrType : Nat → PTyId → Option MiniRustSpec.Gen.Type
                 let discriminator : Option Discriminator :=
                   match encoding with
                   | .Direct =>
-                    some (.Branch ⟨0⟩ tagInt .Invalid
-                      ⟨info.variants.map fun v =>
-                        let value := tagValue (v.1 % 2 ^ (8 * tagInt.size.bytes))
-                        ((value, value + 1), .Known (discrOf v.1))⟩)
+                    some (.Branch ⟨tagOff⟩ tagInt .Invalid
+                      ⟨info.variants.filterMap fun v =>
+                        let rawBits := v.1 % 2 ^ (8 * tagInt.size.bytes)
+                        let inRange :=
+                          match tagRange with
+                          | some r => r.contains (BitVec.ofNat 128 rawBits)
+                          | none => true
+                        if inRange then
+                          let value := tagValue rawBits
+                          some ((value, value + 1), .Known (discrOf v.1))
+                        else none⟩)
                   | .Niche untagged start last nicheStart =>
                     match info.variants[untagged]? with
                     | some (untaggedBits, _) =>
-                      some (.Branch ⟨0⟩ tagInt (.Known (discrOf untaggedBits))
+                      some (.Branch ⟨tagOff⟩ tagInt (.Known (discrOf untaggedBits))
                         ⟨(List.range (last - start + 1)).filterMap fun i =>
                           match info.variants[start + i]? with
                           | some (bits, _) =>
@@ -2601,6 +2690,7 @@ def pMrType : Nat → PTyId → Option MiniRustSpec.Gen.Type
                 match variantTys, discriminator with
                 | some vs, some d => some (.Enum ⟨vs⟩ discrInt d ⟨size⟩ ⟨align⟩)
                 | _, _ => none
+              | _, _ => none
           | _ => none
 
 def mBytes (fill : PFill) (size : Nat) : List MiniRustSpec.Interp.Byte :=
@@ -2728,6 +2818,8 @@ def tKind : Nat → PTyId → Option MirAst.RigidTy
       | .rawPtr pointee => (tKind gas pointee).map fun kind => .rawPtr .not kind
       | .ref mutable pointee =>
         (tKind gas pointee).map fun kind => .ref (if mutable then .mut else .not) kind
+      | .box pointee =>
+        (tKind gas pointee).map fun kind => .adt "alloc::boxed::Box" [kind]
       | .fnPtr => some (.fnPtr [] (.tuple []) .safe .rust)
       | .pattern _ => some (.adt "pattern" [])
       | .tuple fields => (pMapOpt (tKind gas) fields).map fun kinds => .tuple kinds
@@ -2926,28 +3018,34 @@ def pValidityTypes : List PTyId := [
   tZstUninhabited, tArrNzx1, tNonZeroEnum, tResNzNz, tLargeZeroBad, tArrU8x0, tMuU8, tMuBool,
   tPhantomU32, tTupUnitMuU8, tArrMuU8x4, tTupUnitU8, tArrU8x1, tOptNever, tEmpty, tTupU8Never,
   tArrNeverx1, tZstWrapper, tOptNzU8, tOptRefU32, tOptU32, tOrdering, tNonNull, tPadded,
-  tArrU32x4, tMuU32, tGuarded, tRefU8, tNeg16, tOne, tPlain, tTupU8Guarded, tTag64]
+  tArrU32x4, tMuU32, tGuarded, tRefU8, tNeg16, tOne, tPlain, tTupU8Guarded, tTag64,
+  tOptTupU32Nz, tPresentNever, tPartialEmpty, tTagAt4, tBoxU32, tBoxUnit, tBoxAlign64Zst,
+  tOptBoxU32, tAllNever]
 
 /-- All-zero bytes are a valid value of: the integers and floats; `bool`
 (`false`) and `char` (`'\0'`); raw pointers (null); `()`; `Option` of a
-non-null pointer, of `bool` and of `NonZero<u8>` (all `None` or
-`Some(false)`); `MaybeUninit` of anything (including `MaybeUninit<Guarded>`);
-zero-length arrays. -/
+non-null pointer, of `Box<u32>`, of `bool`, of `NonZero<u8>` and of
+`(u32, NonZero<u8>)` (all `None` or `Some(false)`); `MaybeUninit` of anything
+(including `MaybeUninit<Guarded>`); zero-length arrays; and enums whose variant
+`0` is zero-valid (`PresentNever`, `PartialEmpty`, `TagAt4`). -/
 theorem zero_valid :
     [tU8, tU32, tI64, tF32, tF64, tBool, tChar, tConstPtrU32, tMutPtrU32, tUnit, tAlign64Zst,
-      tOptNonNull, tOptBool, tOptNzU8, tOptRefU32, tOptU32, tMuNzU8, tMuRefU8, tMuNever,
-      tMuGuarded, tArrNzx0, tArrNeverx0, tArrU8x0, tOrdering, tPadded, tOptNever, tTag64].all
+      tOptNonNull, tOptBool, tOptNzU8, tOptRefU32, tOptBoxU32, tOptU32, tOptTupU32Nz,
+      tPresentNever, tPartialEmpty, tTagAt4, tMuNzU8, tMuRefU8, tMuNever, tMuGuarded,
+      tArrNzx0, tArrNeverx0, tArrU8x0, tOrdering, tPadded, tOptNever, tTag64].all
       (fun ty => pStrictValid .zero ty == .valid) = true := by
   strict_decide
 
 /-- All-zero bytes are not a valid value of: `NonZero<u8>` and `NonNull`;
-references (including `&()` and `&Align64Zst`) and function pointers; `!`;
-aggregates and non-empty arrays containing one of those; an enum none of whose
-discriminants is zero or whose variant `0` holds an invalid payload. -/
+references and `Box<T>` (including `&()`, `Box<()>`, `&Align64Zst`,
+`Box<Align64Zst>`) and function pointers; `!` and `AllNever`; aggregates and
+non-empty arrays containing one of those; an enum none of whose discriminants
+is zero or whose variant `0` holds an invalid payload. -/
 theorem zero_invalid :
-    [tNzU8, tNonNull, tRefU32, tRefMutU32, tRefU8, tRefUnit, tRefAlign64Zst, tFnPtr, tNever,
-      tTupU32Nz, tTupUnitNever, tZstUninhabited, tArrNzx1, tNonZeroEnum, tResNzNz,
-      tLargeZeroBad, tNeg16, tEmpty, tZstWrapper].all
+    [tNzU8, tNonNull, tRefU32, tRefMutU32, tRefU8, tRefUnit, tRefAlign64Zst,
+      tBoxU32, tBoxUnit, tBoxAlign64Zst, tFnPtr, tNever, tAllNever, tTupU32Nz, tTupUnitNever,
+      tZstUninhabited, tArrNzx1, tNonZeroEnum, tResNzNz, tLargeZeroBad, tNeg16, tEmpty,
+      tZstWrapper].all
       (fun ty => pStrictValid .zero ty == .invalid) = true := by
   strict_decide
 
@@ -2961,13 +3059,15 @@ theorem uninit_valid :
   strict_decide
 
 /-- Uninitialized bytes are not a valid value of any type with a scalar:
-integers, `bool`, `char`, floats, references, raw pointers and function
-pointers, `NonZero<u8>`, and aggregates, arrays and enums built from them; nor
-of an uninhabited type. -/
+integers, `bool`, `char`, floats, references, `Box<T>`, raw pointers and
+function pointers, `NonZero<u8>`, and aggregates, arrays and enums built from
+them; nor of an uninhabited type. -/
 theorem uninit_invalid :
-    [tU8, tU32, tBool, tChar, tF32, tRefU32, tRefUnit, tRefAlign64Zst, tNzU8, tNever, tTupUnitU8,
+    [tU8, tU32, tBool, tChar, tF32, tRefU32, tRefUnit, tRefAlign64Zst,
+      tBoxU32, tBoxUnit, tBoxAlign64Zst, tOptBoxU32, tNzU8, tNever, tAllNever, tTupUnitU8,
       tTupUnitNever, tZstUninhabited, tArrU8x1, tConstPtrU32, tMutPtrU32, tFnPtr, tOptU32,
-      tOptNzU8, tOptBool, tOptRefU32, tOrdering, tPadded, tLargeZeroBad].all
+      tOptNzU8, tOptBool, tOptRefU32, tOptTupU32Nz, tPresentNever, tPartialEmpty, tTagAt4,
+      tOrdering, tPadded, tLargeZeroBad].all
       (fun ty => pStrictValid .uninit ty == .invalid) = true := by
   strict_decide
 
@@ -2981,11 +3081,12 @@ theorem inhabited_types_validate :
     pInhabited 8 tU8 = some true ∧ pStrictValid .zero tU8 = .valid := by
   refine ⟨?_, by decide +kernel, ?_⟩ <;> strict_decide
 
-/-- Uninhabited types (`!`, `enum Empty {}`, `(u8, !)`, `((), !)`,
+/-- Uninhabited types (`!`, `enum Empty {}`, `AllNever`, `(u8, !)`, `((), !)`,
 `struct ZstUninhabited((), !)`, `[!; 1]`, `struct ZstWrapper(!)`) have no valid
 value whatever the bytes are, and their layouts are flagged uninhabited. -/
 theorem uninhabited_types_never_validate :
-    [tNever, tEmpty, tTupU8Never, tTupUnitNever, tZstUninhabited, tArrNeverx1, tZstWrapper].all
+    [tNever, tEmpty, tAllNever, tTupU8Never, tTupUnitNever, tZstUninhabited, tArrNeverx1,
+      tZstWrapper].all
       (fun ty =>
         pInhabited 8 ty == some false &&
         (match pLayoutOf ty with
@@ -2996,15 +3097,20 @@ theorem uninhabited_types_never_validate :
   strict_decide
 
 /-- `0x01` bytes (what `mem::uninitialized` leaves behind outside Miri) are a
-valid `u8`, `bool` (`true`), `NonZero<u8>`, function pointer, and `&()`
-(zero-sized pointee of align `1`: `0x0101…01` is non-null and aligned!), but
-not a valid `char` (`0x01010101` exceeds `char::MAX`), `&u32`/`&u8` (not
-dereferenceable), `&Align64Zst` (misaligned for align `64`), or `Option<u32>` /
-`Option<&u32>`. -/
+valid `u8`, `bool` (`true`), `NonZero<u8>`, function pointer, `&()`, `Box<()>`
+(zero-sized pointee of align `1`: `0x0101…01` is non-null and aligned!), and
+`Option<(u32, NonZero<u8>)>` (tag byte `1` at offset 4 selects `Some`), but not
+a valid `char` (`0x01010101` exceeds `char::MAX`), `&u32`/`&u8`/`Box<u32>` (not
+dereferenceable), `&Align64Zst`/`Box<Align64Zst>` (misaligned for align `64`),
+`PartialEmpty` (tag `1` selects uninhabited `B(!)`), `PresentNever` (tag `1`
+outside `0..=0`), `TagAt4` (`0x01010101` > 1), or `Option<u32>` /
+`Option<&u32>` / `Option<Box<u32>>`. -/
 theorem ones_validity :
-    [tU8, tU32, tBool, tNzU8, tFnPtr, tConstPtrU32, tNonZeroEnum, tRefUnit, tLargeZeroBad].all
+    [tU8, tU32, tBool, tNzU8, tFnPtr, tConstPtrU32, tNonZeroEnum, tRefUnit, tBoxUnit,
+      tOptTupU32Nz, tLargeZeroBad].all
       (fun ty => pStrictValid .ones ty == .valid) = true ∧
-    [tChar, tRefU32, tRefU8, tRefAlign64Zst, tOptU32, tOptRefU32, tNever, tTag64].all
+    [tChar, tRefU32, tRefU8, tRefAlign64Zst, tBoxU32, tBoxAlign64Zst, tOptU32, tOptRefU32,
+      tOptBoxU32, tPresentNever, tPartialEmpty, tTagAt4, tNever, tAllNever, tTag64].all
       (fun ty => pStrictValid .ones ty == .invalid) = true := by
   constructor <;> strict_decide
 
@@ -3085,9 +3191,10 @@ local macro "assert_decide" : tactic => `(tactic| (rw [pAssertU.eq_src]; decide 
 /-- `assert_inhabited` is exact and configuration-independent: it returns for
 inhabited types and aborts for uninhabited ones. -/
 theorem assert_inhabited_outcomes :
-    [tU8, tUnit, tAlign64Zst, tOptNever, tMuNever, tArrNeverx0, tRefU32, tNzU8].all
+    [tU8, tUnit, tAlign64Zst, tOptNever, tMuNever, tArrNeverx0, tRefU32, tBoxU32, tNzU8].all
       (fun ty => pAssert .inhabited ty == some .returns) = true ∧
-    [tNever, tEmpty, tTupU8Never, tTupUnitNever, tZstUninhabited, tArrNeverx1, tZstWrapper].all
+    [tNever, tEmpty, tAllNever, tTupU8Never, tTupUnitNever, tZstUninhabited, tArrNeverx1,
+      tZstWrapper].all
       (fun ty => pAssert .inhabited ty == some .aborts) = true := by
   constructor <;> assert_decide
 
@@ -3099,33 +3206,40 @@ the default check does not look inside arrays, at which tag values are
 declared, or at the payload of an enum. -/
 theorem assert_zero_valid_outcomes :
     [tU8, tU32, tI64, tF32, tF64, tBool, tChar, tConstPtrU32, tMutPtrU32, tUnit, tOptNonNull,
-      tOptBool, tMuNzU8, tMuRefU8, tMuNever, tMuGuarded, tArrNzx0, tArrNeverx0].all
+      tOptBool, tOptBoxU32, tOptTupU32Nz, tPresentNever, tPartialEmpty, tTagAt4,
+      tMuNzU8, tMuRefU8, tMuNever, tMuGuarded, tArrNzx0, tArrNeverx0].all
       (fun ty => pAssert .zero ty == some .returns) = true ∧
-    [tNzU8, tRefU32, tRefMutU32, tRefUnit, tRefAlign64Zst, tFnPtr, tNever, tTupU32Nz,
-      tTupUnitNever, tZstUninhabited, tNonZeroEnum, tNonNull].all
+    [tNzU8, tRefU32, tRefMutU32, tRefUnit, tRefAlign64Zst, tBoxU32, tBoxUnit, tBoxAlign64Zst,
+      tFnPtr, tNever, tAllNever, tTupU32Nz, tTupUnitNever, tZstUninhabited, tNonZeroEnum,
+      tNonNull].all
       (fun ty => pAssert .zero ty == some .aborts) = true ∧
     [tArrNzx1, tNeg16, tResNzNz, tLargeZeroBad].all
       (fun ty => pAssert .zero ty == some .configurationDependent) = true := by
   refine ⟨?_, ?_, ?_⟩ <;> assert_decide
 
 /-- `assert_mem_uninitialized_valid`: returns for the uninit-valid types;
-aborts for `char`, references whose pointee has `size > 0` (`&u8`, `&u32`) OR
-`align > 1` (`&Align64Zst`), `Option<u32>`, and uninhabited types; and returns
-by default (`configurationDependent`) for `&()` (`size == 0 && align == 1` —
-passes both lax check and `0x01`-fill strict check, fails uninit!),
-`Option<&u32>` (passes lax because tag range `0..=u64::MAX` contains
-`0x0101…01`, fails BOTH `0x01`-fill and uninit!), and scalar-range-compatible
-types (`u8`, `u32`, `bool`, `f32`, raw pointers, `NonZero<u8>`, `fn()`,
-`((), u8)`, `[u8; 1]`). -/
+aborts for `char`, references and `Box<T>` whose pointee has `size > 0`
+(`&u8`, `&u32`, `Box<u32>`) OR `align > 1` (`&Align64Zst`, `Box<Align64Zst>`),
+`Option<u32>`, `PresentNever` (tag range `0..=0` excludes `0x01`), `TagAt4`,
+and uninhabited types; and returns by default (`configurationDependent`) for
+`&()` and `Box<()>` (`size == 0 && align == 1` — pass both lax check and
+`0x01`-fill strict check, fail uninit!), `Option<&u32>` and `Option<Box<u32>>`
+(pass lax because outer type is not `builtin_deref` and tag range contains
+`0x0101…01`, fail BOTH `0x01`-fill and uninit!), `PartialEmpty` (`#[repr(C, u8)]`
+tag range `0..=1` admits `0x01` even though variant `1` is uninhabited),
+`Option<(u32, NonZero<u8>)>`, and scalar-range-compatible types (`u8`, `u32`,
+`bool`, `f32`, raw pointers, `NonZero<u8>`, `fn()`, `((), u8)`, `[u8; 1]`). -/
 theorem assert_mem_uninitialized_valid_outcomes :
     [tUnit, tAlign64Zst, tArrU8x0, tArrNeverx0, tMuU8, tMuBool, tMuNzU8, tMuNever, tMuGuarded,
       tPhantomU32, tTupUnitMuU8, tArrMuU8x4].all
       (fun ty => pAssert .uninitMitigated ty == some .returns) = true ∧
-    [tChar, tRefU32, tRefMutU32, tRefU8, tRefAlign64Zst, tNever, tTupUnitNever, tZstUninhabited,
-      tEmpty, tOptU32, tTag64].all
+    [tChar, tRefU32, tRefMutU32, tRefU8, tRefAlign64Zst, tBoxU32, tBoxAlign64Zst, tNever,
+      tAllNever, tTupUnitNever, tZstUninhabited, tEmpty, tOptU32, tPresentNever, tTagAt4,
+      tTag64].all
       (fun ty => pAssert .uninitMitigated ty == some .aborts) = true ∧
-    [tU8, tU32, tBool, tF32, tConstPtrU32, tMutPtrU32, tNzU8, tFnPtr, tRefUnit, tOptRefU32,
-      tTupUnitU8, tArrU8x1, tResNzNz, tLargeZeroBad].all
+    [tU8, tU32, tBool, tF32, tConstPtrU32, tMutPtrU32, tNzU8, tFnPtr, tRefUnit, tBoxUnit,
+      tOptRefU32, tOptBoxU32, tOptTupU32Nz, tPartialEmpty, tTupUnitU8, tArrU8x1, tResNzNz,
+      tLargeZeroBad].all
       (fun ty => pAssert .uninitMitigated ty == some .configurationDependent) = true := by
   refine ⟨?_, ?_, ?_⟩ <;> assert_decide
 
@@ -3179,6 +3293,7 @@ def pTrustedDivergences : List (PTyId × PFill × PVerdict) := [
   (tF32, .zero, .invalid), (tF64, .zero, .invalid),
   -- No niche encoding: the null pointer niche does not decode as `None`.
   (tOptNonNull, .zero, .invalid), (tOptRefU32, .zero, .invalid),
+  (tOptBoxU32, .zero, .invalid),
   -- Field and element types are decoded at layout index `0`: the `NonZero`
   -- range is lost and a zero `NonZero<u8>` is accepted.
   (tTupU32Nz, .zero, .valid), (tArrNzx1, .zero, .valid),
@@ -3232,7 +3347,8 @@ theorem inhabitedness_matrix_trusted_and_minirust :
     [tU8, tUnit, tOptNever, tMuNever, tArrNeverx0].all (fun ty =>
       pTrustedValid .zero ty == some .valid && pMrValid .zero ty == some .valid &&
       (pFindBase ty).map (fun t => (tLayout t).isUninhabited) == some false) = true ∧
-    [tNever, tEmpty, tTupU8Never, tTupUnitNever, tZstUninhabited, tArrNeverx1, tZstWrapper].all
+    [tNever, tEmpty, tAllNever, tTupU8Never, tTupUnitNever, tZstUninhabited, tArrNeverx1,
+      tZstWrapper].all
       (fun ty =>
         [PFill.zero, .uninit, .ones].all (fun fill =>
           pTrustedValid fill ty == some .invalid && pMrValid fill ty == some .invalid) &&
@@ -3592,10 +3708,13 @@ theorem trusted_nullary_rejects_oversized_and_malformed_layouts :
 end TrustedNullaryContrast
 
 /-- `Trusted.evalNullaryOp (.offsetOf [(variant, field)])` and the two-operand
-intrinsic agree on every in-range hop (structs, tuples, unions, multi-variant
-enums) and both refuse out-of-range ones. The one difference: the dispatcher
-computes an offset for an array "field" (index times stride), which
-`offset_of!` cannot name; `Trusted` refuses. -/
+intrinsic agree on every in-range hop of inhabited variants (structs, tuples,
+unions, multi-variant enums) and both refuse out-of-range ones. Two
+differences: the dispatcher computes an offset for an array "field" (index
+times stride), which `offset_of!` cannot name, and pinned rustc's
+`ty_and_layout_for_variant` reconstitutes pruned uninhabited variants
+(`Option<!>::Some.0`, `AllNever::B.1`) with offset `0`; `Trusted` refuses
+both (`.unsupported`). -/
 theorem trusted_offset_of_agreement :
     [(tPadded, 0, 0), (tPadded, 0, 1), (tTupU8Guarded, 0, 0), (tTupU8Guarded, 0, 1),
       (tMuU32, 0, 0), (tMuU32, 0, 1), (tMuU32, 0, 2), (tOptU32, 1, 0), (tResNzNz, 1, 0),
@@ -3604,8 +3723,13 @@ theorem trusted_offset_of_agreement :
         tNullary (.offsetOf [(variant, field)]) ty == pUsize (pOffsetOf ty variant field))
       = true ∧
     pOffsetOf tArrU32x4 0 2 = .ok 8 ∧
-    tNullary (.offsetOf [(0, 2)]) tArrU32x4 = .unsupported := by
-  refine ⟨?_, ?_, ?_⟩ <;> decide +kernel
+    tNullary (.offsetOf [(0, 2)]) tArrU32x4 = .unsupported ∧
+    pOffsetOf tOptNever 1 0 = .ok 0 ∧
+    tNullary (.offsetOf [(1, 0)]) tOptNever = .unsupported ∧
+    pOffsetOf tAllNever 1 1 = .ok 0 ∧
+    tNullary (.offsetOf [(1, 1)]) tAllNever = .unsupported := by
+  repeat' apply And.intro
+  all_goals decide +kernel
 
 section TrustedResolveOffsetOf
 open Trusted.Rustc.V2026_06_01
@@ -3686,6 +3810,55 @@ theorem trusted_discriminant_agreement_and_divergence :
     tDiscr tU32 (.scalar ⟨7, 4⟩) = .scalar 0 8 ∧
     tDiscr tPlain (.aggregate 0 [.scalar ⟨7, 4⟩]) = .scalar 0 8 ∧
     tDiscr tNever .unit = .scalar 0 8 := by
+  repeat' apply And.intro
+  all_goals decide +kernel
+
+/-- Layout table with `variantDiscriminants` cleared (what `rustc-capture`
+currently emits: `lean_emit.rs` never populates `variantDiscriminants`). -/
+def tLayoutsNoVariantDiscrs : Trusted.Rustc.V2026_06_01.Layout.LayoutTable :=
+  { tLayouts with entries := tLayouts.entries.map fun l => { l with variantDiscriminants := [] } }
+
+/-- Reachability of `evalPlaceDiscriminant`'s `.scalar` and `.unit` arms and
+the effect of `rustc-capture` omitting `variantDiscriminants`:
+1. `rustc-capture` lowers C-like enum constants (`ConstValue::Scalar`) as
+   `ConstValue.scalar`, which `evalConstValue` turns into `Value.scalar`.
+   For the exact same `Neg16::B`, `evalPlaceDiscriminant` therefore returns
+   `.scalar 300 2` (2-byte declared discriminant) when loaded from a constant,
+   contradicting `.scalar 1 8` (8-byte variant index) when constructed as
+   `Value.aggregate 1 []`!
+2. `evalByteCast` (`transmute::<i16, Neg16>(5)`) goes through
+   `decodeTypedValueFromBytes` and returns `.ub` (it does not reach the gap
+   `.scalar`), whereas an unvalidated `ConstValue.scalar (.int ⟨5, 2⟩)` or
+   `ConstValue.zeroSized` directly reaches the `.scalar` gap and `.unit` arms.
+3. Because `rustc-capture` currently omits `variantDiscriminants`, real
+   captured `V2026_06_01` layouts fall back to `variantDiscriminants = []`,
+   failing on `Ordering::Less` (`255`) and misdecoding `NonZeroEnum::A` (`1`)
+   as variant `1` just like `V2026_08_01`. -/
+theorem trusted_discriminant_const_value_reachability_and_missing_capture_metadata :
+    (match evalConstValue (.scalar (.int ⟨300, 2⟩)) with
+     | some v => tDiscr tNeg16 v == .scalar 300 2
+     | none => false) = true ∧
+    tDiscr tNeg16 (.aggregate 1 []) = .scalar 1 8 ∧
+    (match evalConstValue (.scalar (.int ⟨5, 2⟩)) with
+     | some v => tDiscr tNeg16 v == .scalar 5 2
+     | none => false) = true ∧
+    (match evalConstValue .zeroSized with
+     | some v => tDiscr tNever v == .scalar 0 8
+     | none => false) = true ∧
+    (match tTy tI16, tTy tNeg16 with
+     | some i16Ty, some neg16Ty =>
+       let decls : List Trusted.Rustc.V2026_06_01.MirAst.LocalDecl :=
+         [{ mutability := .not, ty := i16Ty, debugName := none }]
+       let locals : List LocalSlot := [.init (.scalar ⟨5, 2⟩)]
+       tObs (evalByteCast locals (.copy ⟨0, []⟩) neg16Ty emptyMemory decls tLayouts) == .ub
+     | _, _ => false) = true ∧
+    (match tTy tOrdering, tTy tNonZeroEnum with
+     | some ordTy, some nzTy =>
+       (decodeValueFromBytes 4 tLayoutsNoVariantDiscrs ordTy [.init 255 none]).isNone &&
+       (match decodeValueFromBytes 4 tLayoutsNoVariantDiscrs nzTy [.init 1 none] with
+        | some (.aggregate 1 []) => true
+        | _ => false)
+     | _, _ => false) = true := by
   repeat' apply And.intro
   all_goals decide +kernel
 
@@ -3981,26 +4154,45 @@ theorem minirust_discriminant_agreement :
     pMrDiscr tOptBool [1] = some (some 1) ∧
     pMrDiscr tOptRefU32 [0, 0, 0, 0, 0, 0, 0, 0] = some (some 0) ∧
     pMrDiscr tOptRefU32 [0, 16, 0, 0, 0, 0, 0, 0] = some (some 1) ∧
+    pMrDiscr tOptBoxU32 [0, 0, 0, 0, 0, 0, 0, 0] = some (some 0) ∧
+    pMrDiscr tOptBoxU32 [0, 16, 0, 0, 0, 0, 0, 0] = some (some 1) ∧
+    pMrDiscr tOptTupU32Nz [0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0] = some (some 0) ∧
+    pMrDiscr tOptTupU32Nz [0, 0, 0, 0, 7, 0, 0, 0] = some (some 1) ∧
+    pMrDiscr tTagAt4 [0xFF, 0xFF, 0xFF, 0xFF, 1, 0, 0, 0] = some (some 1) ∧
+    pMrDiscr tTagAt4 [1, 0, 0, 0, 2, 0, 0, 0] = some none ∧
+    pMrDiscr tPresentNever [0, 9, 0, 0, 0, 0, 0, 0] = some (some 0) ∧
+    pMrDiscr tPresentNever [1, 0, 0, 0, 9, 0, 0, 0] = some none ∧
+    pMrDiscr tPartialEmpty [0, 9] = some (some 0) ∧
     pMrDiscr tOptU32 [1, 0, 0, 0] = some (some 1) ∧
     pMrDiscr tNonZeroEnum [0] = some none ∧
     pMrDiscr tNonZeroEnum [2] = some (some 2) ∧
-    pMrDiscr tEmpty [] = some none := by
+    pMrDiscr tEmpty [] = some none ∧
+    pMrDiscr tAllNever [] = some none := by
   repeat' apply And.intro
   all_goals decide +kernel
 
-/-- One divergence: a niche tag outside the tag's valid range. For
-`Option<bool>` holding the byte `3`, the dispatcher reports an invalid tag;
-MiniRust's discriminator falls back to the untagged variant (`Some`) and the
-invalidity only shows when the payload is decoded as a `bool`. -/
+/-- Two divergences where MiniRust's discriminator defers rejection to payload
+decoding: (1) a niche tag outside the tag's valid range (`Option<bool>` byte
+`3`), and (2) an inhabited-range tag selecting an uninhabited `repr(C)`
+variant (`PartialEmpty` byte `1`). In both cases Miri's `readDiscriminant`
+rejects immediately (`InvalidTag` / `UninhabitedEnumVariantRead`), whereas
+MiniRust's `decodeDiscriminant` returns variant `1` and `Type::decode` fails
+when decoding the payload. -/
 theorem minirust_discriminant_niche_out_of_range_divergence :
     pMrDiscr tOptBool [3] = some (some 1) ∧
     pDiscrObs false (.bytes tOptBool 1 1 [(0, 1, 3)]) = .ub "InvalidTag(outside valid range)" ∧
     (pMrType 8 tOptBool).map (fun ty =>
       match Type.decode ty [.Init 3 none] with
       | .ok none => true
+      | _ => false) = some true ∧
+    pMrDiscr tPartialEmpty [1, 0] = some (some 1) ∧
+    pDiscrObs false (.bytes tPartialEmpty 2 1 [(0, 1, 1)]) = .ub "UninhabitedEnumVariantRead(1)" ∧
+    (pMrType 8 tPartialEmpty).map (fun ty =>
+      match Type.decode ty [.Init 1 none, .Init 0 none] with
+      | .ok none => true
       | _ => false) = some true := by
-  refine ⟨by decide +kernel, ?_, by decide +kernel⟩
-  discr_decide
+  refine ⟨by decide +kernel, ?_, by decide +kernel, by decide +kernel, ?_, by decide +kernel⟩ <;>
+    discr_decide
 
 /-- `encode` then `decode` returns the value. -/
 def pMrRoundTrip (ty : PTyId) (value : Val) : Bool :=
@@ -4043,17 +4235,23 @@ theorem minirust_encode_decode :
       = some 7 ∧
     pMrRoundTrip tOptBool (.Variant 0 (.Tuple [])) = true ∧
     pMrFirstByte tOptBool (.Variant 0 (.Tuple [])) = some 2 ∧
+    pMrRoundTrip tOptTupU32Nz (.Variant 0 (.Tuple [])) = true ∧
+    pMrRoundTrip tOptTupU32Nz
+      (.Variant 1 (.Tuple [.Tuple [.Int 42, .Tuple [.Variant 0 (.Tuple [.Int 7])]]])) = true ∧
+    pMrRoundTrip tTagAt4 (.Variant 1 (.Tuple [.Int 99])) = true ∧
+    pMrRoundTrip tPresentNever (.Variant 0 (.Tuple [.Int 9])) = true ∧
     pMrRoundTrip tNzU8 (.Tuple [.Variant 0 (.Tuple [.Int 0])]) = false := by
   repeat' apply And.intro
   all_goals decide +kernel
 
 /-- MiniRust has no float type and no `char`: those fixtures have no MiniRust
 encoding, so a float-to-int conversion has no MiniRust counterpart and
-correspondence for it must fail closed. Every other scalar has one. -/
+correspondence for it must fail closed. Every other scalar and `Box<T>` has one. -/
 theorem minirust_has_no_float_or_char :
     (pMrType 8 tF32).isNone = true ∧ (pMrType 8 tF64).isNone = true ∧
     (pMrType 8 tChar).isNone = true ∧
-    [tU8, tI32, tU128, tBool, tConstPtrU32, tRefU32, tFnPtr, tUnit, tNever].all
+    [tU8, tI32, tU128, tBool, tConstPtrU32, tRefU32, tBoxU32, tBoxUnit, tOptTupU32Nz,
+      tFnPtr, tUnit, tNever].all
       (fun ty => (pMrType 8 ty).isSome) = true := by
   repeat' apply And.intro
   all_goals decide +kernel
@@ -4105,6 +4303,7 @@ def pCoverage : List (String × List Name) := [
     ``vendored_read_immediate_reads_scalar_pair_skipping_padding,
     ``read_hook_agrees_with_the_vendored_machine_hook,
     ``trusted_discriminant_agreement_and_divergence,
+    ``trusted_discriminant_const_value_reachability_and_missing_capture_metadata,
     ``later_dialect_divergences_on_discriminant_and_decode, ``minirust_discriminant_agreement,
     ``minirust_discriminant_niche_out_of_range_divergence]),
   ("assert_inhabited", [``assert_intrinsics_are_no_ops_in_the_dispatcher,
@@ -4245,12 +4444,55 @@ run_cmd do
     if reaching == 0 then
       throwError "audit: no theorem listed for {intrinsic} runs the vendored dispatcher on it"
     reach := reach ++ [s!"{intrinsic} {reaching}/{names.length}"]
-  -- The walk must tell a dispatcher theorem from a table-only one, and one
-  -- intrinsic's name from another's.
+  -- Also verify that every core vendored/MiniRust engine is genuinely reached
+  -- by the relevant covering theorems through the definitions of this file.
+  let reaches (start target : Name) : Option Bool := Id.run do
+    let mut seen : NameSet := NameSet.empty.insert start
+    let mut todo : List Name := [start]
+    let mut hit := false
+    for _ in [0:1000000] do
+      match todo with
+      | [] => break
+      | c :: rest =>
+        todo := rest
+        if c == target then hit := true
+        if let some (consts, _) := mentions[c]? then
+          for d in consts do
+            unless seen.contains d do
+              seen := seen.insert d
+              todo := d :: todo
+    if todo.isEmpty then some hit else none
+  let requiredEngines : List (String × Name) := [
+    ("discriminant_value", ``Miri.Interpreter.readImmediate),
+    ("discriminant_value", ``Miri.Interpreter.Discriminant.readDiscriminant),
+    ("discriminant_value", ``MiniRustSpec.Interp.decodeDiscriminant),
+    ("assert_inhabited", ``Miri.Interpreter.ValidityVisitor.visit),
+    ("assert_zero_valid", ``Miri.Interpreter.ValidityVisitor.visit),
+    ("assert_zero_valid", ``Miri.Memory.Validity.checkScalar),
+    ("assert_mem_uninitialized_valid", ``Miri.Interpreter.ValidityVisitor.visit),
+    ("abort_immediate", ``MiniRustSpec.Interp.evalIntrinsic),
+    ("float_to_int_unchecked", ``Miri.Interpreter.IntrinsicFloat.toIntegerChecked),
+    ("float_to_int_unchecked", ``Miri.Interpreter.Math.evalIntrinsic)]
+  for (intrinsic, engine) in requiredEngines do
+    let names := (pCoverage.find? (fun entry => entry.1 == intrinsic)).map (·.2) |>.getD []
+    let mut hits : Nat := 0
+    for name in names do
+      match reaches name engine with
+      | some true => hits := hits + 1
+      | some false => pure ()
+      | none => throwError "audit: engine-reach walk of {name} did not finish"
+    if hits == 0 then
+      throwError "audit: no theorem listed for {intrinsic} reaches {engine}"
+  -- The walks must tell a dispatcher theorem from a table-only one, one
+  -- intrinsic's name from another's, and a validity-visitor theorem from a
+  -- size-query theorem.
   unless walk ``size_of_sized "size_of" == some (true, true)
       && walk ``size_of_sized "align_of" == some (true, false)
-      && walk ``layout_uninhabited_flags_are_structural "size_of" == some (false, false) do
-    throwError "audit self-test: the dispatcher-reach walk is wrong"
+      && walk ``layout_uninhabited_flags_are_structural "size_of" == some (false, false)
+      && reaches ``zero_valid ``Miri.Interpreter.ValidityVisitor.visit == some true
+      && reaches ``size_of_sized ``Miri.Interpreter.ValidityVisitor.visit == some false
+      && reaches ``discriminant_c_like ``Miri.Interpreter.readImmediate == some true do
+    throwError "audit self-test: the dispatcher/engine reach walk is wrong"
   -- The auditor must notice a forbidden axiom and a compiler auxiliary when
   -- there is one.
   let forbidden : List Name := [
