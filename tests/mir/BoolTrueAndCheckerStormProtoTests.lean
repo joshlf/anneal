@@ -1082,26 +1082,34 @@ def checkNestedInductiveAndProjIntegrity (snap : EnvSnapshot)
       (arr : Array ProtoViolation) : Array ProtoViolation :=
     arr.push { vector := .v2NestedInductiveProj, tag, decl, detail }
 
-  -- Precompute target definitions whose bodies contain `Expr.proj` (and up to
-  -- 6-hop transitive wrappers within `targetDecls`) using compiled
-  -- `Expr.find?` and `Expr.getUsedConstants` so multi-hop helper projections
-  -- inside lambdas are probed without slowing down unrelated proofs.
+  -- Precompute target definitions whose bodies contain `Expr.proj` or that
+  -- transitively call such a definition, so helper projections inside
+  -- lambdas are probed without slowing down unrelated proofs. The closure is
+  -- a worklist over the reverse call graph: it does not depend on
+  -- declaration order and has no hop limit (each definition is enqueued at
+  -- most once, so the loop is bounded by the number of definitions).
   let hasProjFast (e : Expr) : Bool :=
     (e.find? fun | .proj .. => true | _ => false).isSome
   let mut projDefs : NameSet := {}
-  let mut defValues : Array (Name × Expr) := #[]
+  let mut callers : Std.HashMap Name (Array Name) := {}
+  let mut work : Array Name := #[]
   for (n, ci, _) in snap.targetDecls do
     if let .defnInfo dv := ci then
-      defValues := defValues.push (n, dv.value)
-      if hasProjFast dv.value then projDefs := projDefs.insert n
-  for _ in [0 : 6] do
-    let mut changed := false
-    for (n, val) in defValues do
-      if !projDefs.contains n &&
-          val.getUsedConstants.any (projDefs.contains ·) then
+      for c in dv.value.getUsedConstants do
+        callers := callers.insert c ((callers.getD c #[]).push n)
+      if hasProjFast dv.value then
         projDefs := projDefs.insert n
-        changed := true
-    if !changed then break
+        work := work.push n
+  let mut cursor := 0
+  for _ in [0 : snap.targetDecls.size + 1] do
+    match work[cursor]? with
+    | none => break
+    | some d =>
+      cursor := cursor + 1
+      for caller in callers.getD d #[] do
+        unless projDefs.contains caller do
+          projDefs := projDefs.insert caller
+          work := work.push caller
 
   for (n, ci, _) in snap.targetDecls do
     match ci with
@@ -3710,6 +3718,44 @@ def mkV2SyntheticSuites (env : Environment) :
   let idFnLam : Expr :=
     .lam `f (.forallE `x (.const `BoxA []) (.const ``Nat []) .default)
       (.bvar 0) .default
+  -- Round B3 evasion: the helper call sits in an argument position
+  -- (`opaqueSucc (wrap7 (BoxB.mk n))`) behind 8 wrapper definitions listed
+  -- in reverse dependency order, which outran a fixed 6-pass closure.
+  let natArrow : Expr := .forallE `x (.const ``Nat []) (.const ``Nat []) .default
+  let boxAArrow : Expr := .forallE `x (.const `BoxA []) (.const ``Nat []) .default
+  let opaqueSuccAx : ConstantInfo := .axiomInfo {
+    name := `Box.opaqueSucc, levelParams := [], type := natArrow, isUnsafe := false }
+  let wrapName (k : Nat) : Name := (`Box).str s!"wrap{k}"
+  let chainHops := 8
+  let wrapperEntries : Array (Name × ConstantInfo × Option Name) :=
+    (List.range chainHops).toArray.map fun k =>
+      let callee := if k == 0 then `Box.projHelper else wrapName (k - 1)
+      (wrapName k, .defnInfo {
+        name := wrapName k
+        levelParams := []
+        type := boxAArrow
+        value := .lam `x (.const `BoxA []) (.app (.const callee []) (.bvar 0)) .default
+        hints := .abbrev
+        safety := .safe }, some `V2)
+  let mkChainSnap (wrappers : Array (Name × ConstantInfo × Option Name)) :
+      EnvSnapshot :=
+    EnvSnapshot.ofEntries (#[
+      (`BoxA, boxA, some `V2), (`BoxA.mk, boxAMk, some `V2),
+      (`BoxB, boxB, some `V2), (`BoxB.mk, boxBMk, some `V2),
+      (`Box.opaqueSucc, opaqueSuccAx, some `V2),
+      (`Box.badChain, .defnInfo {
+        name := `Box.badChain
+        levelParams := []
+        type := natArrow
+        value := .lam `n (.const ``Nat [])
+          (.app (.const `Box.opaqueSucc [])
+            (.app (.const (wrapName (chainHops - 1)) [])
+              (.app (.const `BoxB.mk []) (.bvar 0)))) .default
+        hints := .abbrev
+        safety := .safe }, some `V2)] ++ wrappers ++
+      #[(`Box.projHelper, projHelperDef, some `V2)]) (some env)
+  let sChainReversed := mkChainSnap wrapperEntries.reverse
+  let sChainForward := mkChainSnap wrapperEntries
   let sLamOverAppBeta := mkLamHelperSnap `Box.badLamOverApp
     (.app (.app idFnLam (.const `Box.projHelper []))
       (.app (.const `BoxB.mk []) (.bvar 0)))
@@ -3734,6 +3780,8 @@ def mkV2SyntheticSuites (env : Environment) :
   return #[
     ("v2_proj_mismatch_lam_let_helper", checkNestedInductiveAndProjIntegrity sLamLetHelper, "v2ProjCtorInductMismatch"),
     ("v2_proj_mismatch_lam_two_hop_helper", checkNestedInductiveAndProjIntegrity sLamTwoHop, "v2ProjCtorInductMismatch"),
+    ("v2_proj_mismatch_reversed_8_hop_chain", checkNestedInductiveAndProjIntegrity sChainReversed, "v2ProjCtorInductMismatch"),
+    ("v2_proj_mismatch_forward_8_hop_chain", checkNestedInductiveAndProjIntegrity sChainForward, "v2ProjCtorInductMismatch"),
     ("v2_proj_mismatch_lam_alias_arg_helper", checkNestedInductiveAndProjIntegrity sLamAliasArg, "v2ProjCtorInductMismatch"),
     ("v2_proj_mismatch_lam_overapp_beta_helper", checkNestedInductiveAndProjIntegrity sLamOverAppBeta, "v2ProjCtorInductMismatch"),
     ("v2_impl_nested_behind_let_container", checkNestedInductiveAndProjIntegrity sImplLetNested, "v2NestedContainerNonPrefixedCtor"),
@@ -4266,32 +4314,58 @@ def suiteRow (vector label expectedTag : String) (observed : Array String)
     ("pass", toJson pass)
   ]
 
+/-- Run one guard and measure its wall-clock time in milliseconds. The
+result size feeds an `IO` branch before the second clock read, so the pure
+guard cannot be scheduled after the measurement. -/
+def timeGuard (f : Unit → Array ProtoViolation) :
+    IO (Array ProtoViolation × Float) := do
+  let t0 ← IO.monoNanosNow
+  let vs := f ()
+  if vs.size > 1000000000 then
+    IO.eprintln s!"timeGuard: implausible violation count {vs.size}"
+  let t1 ← IO.monoNanosNow
+  return (vs, (t1 - t0).toFloat / 1000000.0)
+
+/-- Audit the modules selected by `pred` with every Lean prototype guard and
+report per-guard violation counts and per-guard latency. -/
+def auditCorpus (env : Environment) (label : String) (pred : Name → Bool) :
+    IO Json := do
+  let t0 ← IO.monoNanosNow
+  let snap := EnvSnapshot.ofEnvironment env pred
+  let roots := snap.targetDecls.map (·.1)
+  let (v1, v1Ms) ← timeGuard fun _ =>
+    checkBoolTrueInSnapshot snap (isTargetReplay := false)
+  let (v2, v2Ms) ← timeGuard fun _ => checkNestedInductiveAndProjIntegrity snap
+  let (v4, v4Ms) ← timeGuard fun _ => checkCtorReturnLevels snap
+  let (v7Comp, v7Ms) ← timeGuard fun _ =>
+    checkPartialFixpointClaimCone snap roots
+      (includePropLatticeFixpoints := false)
+  let (v7AllOrder, _) ← timeGuard fun _ =>
+    checkPartialFixpointClaimCone snap roots
+      (includePropLatticeFixpoints := true)
+  let t1 ← IO.monoNanosNow
+  let elapsedMs := (t1 - t0).toFloat / 1000000.0
+  let orderDecls := (v7AllOrder.map (·.decl.toString)).toList.eraseDups
+  return Json.mkObj [
+    ("corpus", toJson label),
+    ("declarations", toJson snap.targetDecls.size),
+    ("v1Violations", toJson v1.size),
+    ("v2Violations", toJson v2.size),
+    ("v4Violations", toJson v4.size),
+    ("v7ComputationalPartialFixpointViolations", toJson v7Comp.size),
+    ("v7AllLeanOrderDiagnosticHits", toJson v7AllOrder.size),
+    ("v7AllLeanOrderDiagnosticConsts", toJson (orderDecls.take 12)),
+    ("guardMs", Json.mkObj [
+      ("v1", toJson v1Ms), ("v2", toJson v2Ms), ("v4", toJson v4Ms),
+      ("v7", toJson v7Ms)]),
+    ("elapsedMs", toJson elapsedMs)
+  ]
+
 /-- Run the complete real-corpus zero-false-positive audit over compiled
 `Init.Prelude`, `Trusted` (and `Trusted.*`), and `Anneal.NatBitwise`. -/
 def runRealCorpusAudit (env : Environment) : IO Json := do
-  let checkMod (label : String) (pred : Name → Bool) : IO Json := do
-    let t0 ← IO.monoNanosNow
-    let snap := EnvSnapshot.ofEnvironment env pred
-    let v1 := checkBoolTrueInSnapshot snap (isTargetReplay := false)
-    let v2 := checkNestedInductiveAndProjIntegrity snap
-    let v4 := checkCtorReturnLevels snap
-    let roots := snap.targetDecls.map (·.1)
-    let v7Comp := checkPartialFixpointClaimCone snap roots
-      (includePropLatticeFixpoints := false)
-    let v7AllOrder := checkPartialFixpointClaimCone snap roots
-      (includePropLatticeFixpoints := true)
-    let t1 ← IO.monoNanosNow
-    let elapsedMs := (t1 - t0).toFloat / 1000000.0
-    return Json.mkObj [
-      ("corpus", toJson label),
-      ("declarations", toJson snap.targetDecls.size),
-      ("v1Violations", toJson v1.size),
-      ("v2Violations", toJson v2.size),
-      ("v4Violations", toJson v4.size),
-      ("v7ComputationalPartialFixpointViolations", toJson v7Comp.size),
-      ("v7AllLeanOrderDiagnosticHits", toJson v7AllOrder.size),
-      ("elapsedMs", toJson elapsedMs)
-    ]
+  let checkMod (label : String) (pred : Name → Bool) : IO Json :=
+    auditCorpus env label pred
   let preludeJ ← checkMod "Init.Prelude" (· == `Init.Prelude)
   let trustedJ ← checkMod "Trusted" (fun m =>
     m == `Trusted || m.toString.startsWith "Trusted.")
@@ -4706,6 +4780,22 @@ public def main (args : List String) : IO UInt32 := do
         { module := `Anneal.NatBitwise }]
       {} (trustLevel := 0) (loadExts := false)
     let corpusJson ← runRealCorpusAudit env
+    -- The brief asks whether any `theory/Anneal` module uses
+    -- `partial_fixpoint`. The modules that use Lean's fixpoint machinery
+    -- (via `@[partial_fixpoint_monotone]`) are audited with the V7 guard; an
+    -- import failure is reported, never replaced by a verdict.
+    let annealFixpointMods : List Name :=
+      [`Anneal.EffectWP, `Anneal.ITree, `Anneal.Pass]
+    let annealCensus ← try
+        let aEnv ← Lean.importModules
+          (annealFixpointMods.toArray.map fun m => { module := m })
+          {} (trustLevel := 0) (loadExts := false)
+        let j ← auditCorpus aEnv "Anneal.{EffectWP,ITree,Pass}"
+          (annealFixpointMods.contains ·)
+        pure (Lean.Json.mkObj [("audit", j), ("error", Lean.Json.null)])
+      catch e =>
+        pure (Lean.Json.mkObj [("audit", Lean.Json.null),
+          ("error", Lean.toJson (toString e))])
     let (v4CanonOk, v4ForgedRejected) ← testV4KernelLive env
     let v2KernelAccepts ← testV2KernelLive env
     let suites :=
@@ -4725,7 +4815,8 @@ public def main (args : List String) : IO UInt32 := do
       ("compileTimeSuites",
         (Lean.Json.parse compileTimeSuitesJson).toOption.getD
           (Lean.Json.arr #[])),
-      ("realCorpusAudit", corpusJson)
+      ("realCorpusAudit", corpusJson),
+      ("annealFixpointModulesAudit", annealCensus)
     ]
   IO.println (Lean.Json.mkObj fields).compress
   return 0

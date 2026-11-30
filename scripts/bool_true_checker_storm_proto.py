@@ -2123,28 +2123,30 @@ class _ExportChecker:
                                       check_static=True)
         # 2. Precompute definitions/theorems whose values contain `proj` (or
         #    transitively call one) so helper calls inside lambdas are probed.
+        #    The closure runs a worklist over the reverse call graph, so it
+        #    neither depends on declaration order (an export may list a
+        #    wrapper before its helper) nor stops after a fixed hop count.
         proj_defs: set[int] = set()
+        callers: dict[int, set[int]] = {}
         for name, val_eid in self.values.items():
             for sub in self.walk_exprs(val_eid, fuel=50000):
-                if sub is None or self.exprs[sub][0] == "proj":
+                if sub is None:
+                    # Fail closed: an unwalkable value is treated as
+                    # `proj`-carrying.
                     proj_defs.add(name)
                     break
-        for _ in range(6):
-            added = set(proj_defs)
-            for name, val_eid in self.values.items():
-                if name in added:
-                    continue
-                for sub in self.walk_exprs(val_eid, fuel=50000):
-                    if sub is None:
-                        added.add(name)
-                        break
-                    sk, sp, _ = self.exprs[sub]
-                    if sk == "const" and sp["name"] in added:
-                        added.add(name)
-                        break
-            if len(added) == len(proj_defs):
-                break
-            proj_defs = added
+                sk, sp, _ = self.exprs[sub]
+                if sk == "proj":
+                    proj_defs.add(name)
+                elif sk == "const":
+                    callers.setdefault(sp["name"], set()).add(name)
+        work = list(proj_defs)
+        while work:
+            callee = work.pop()
+            for caller in callers.get(callee, ()):
+                if caller not in proj_defs:
+                    proj_defs.add(caller)
+                    work.append(caller)
         # 3. Walk from every declaration root carrying closure environments for
         #    outer `let` bindings and applied `lam` beta redexes, and probe
         #    declaration values (peeling leading lambdas) / `proj`-carrying
@@ -3688,6 +3690,78 @@ def _v2_lam_helper_evasion(mode: str) -> bytes:
     return _dump_records(records)
 
 
+def _v2_reversed_wrapper_chain(hops: int = 8, *, benign: bool = False) -> bytes:
+    """A mismatched `Expr.proj` reached inside a lambda through a chain of
+    `hops` wrapper definitions `w_k := fun x => w_(k-1) x` (with
+    `w_0 := fun x => projHelper x`), declared in reverse dependency order,
+    with the call in an argument position (`opaqueSucc (w_k (BoxB.mk n))`).
+    `benign=True` passes `BoxA.mk n` instead (a well-formed projection).
+    The reference reader accepts any declaration order, so a closure over
+    the call graph must not depend on it."""
+    records: list[dict[str, Any]] = [
+        META_RECORD,
+        {"in": 1, "str": {"pre": 0, "str": "Nat"}},
+        {"in": 2, "str": {"pre": 0, "str": "BoxA"}},
+        {"in": 3, "str": {"pre": 2, "str": "mk"}},
+        {"in": 4, "str": {"pre": 0, "str": "BoxB"}},
+        {"in": 5, "str": {"pre": 4, "str": "mk"}},
+        {"in": 6, "str": {"pre": 0, "str": "bad"}},
+        {"in": 7, "str": {"pre": 0, "str": "x"}},
+        {"in": 8, "str": {"pre": 0, "str": "projHelper"}},
+        {"in": 9, "str": {"pre": 0, "str": "opaqueSucc"}},
+    ]
+    wrapper_names = [100 + k for k in range(hops)]
+    for k, nid in enumerate(wrapper_names):
+        records.append({"in": nid, "str": {"pre": 0, "str": f"wrap{k}"}})
+    records += [
+        {"il": 1, "succ": 0},
+        {"ie": 1, "sort": 1},
+        {"ie": 2, "const": {"name": 1, "us": []}},
+        {"ie": 3, "const": {"name": 2, "us": []}},
+        {"ie": 4, "const": {"name": 4, "us": []}},
+        {"ie": 5, "forallE": {"name": 7, "type": 2, "body": 3, "binderInfo": "default"}},
+        {"ie": 6, "forallE": {"name": 7, "type": 2, "body": 4, "binderInfo": "default"}},
+        {"ie": 7, "bvar": 0},
+        {"ie": 8, "proj": {"typeName": 2, "idx": 0, "struct": 7}},
+        {"ie": 9, "lam": {"name": 7, "type": 3, "body": 8, "binderInfo": "default"}},
+        {"ie": 10, "forallE": {"name": 7, "type": 3, "body": 2, "binderInfo": "default"}},
+        {"ie": 11, "const": {"name": 8, "us": []}},
+        {"ie": 12, "const": {"name": 5, "us": []}},
+        {"ie": 13, "app": {"fn": 12, "arg": 7}},
+        {"ie": 14, "forallE": {"name": 7, "type": 2, "body": 2, "binderInfo": "default"}},
+        {"ie": 15, "const": {"name": 3, "us": []}},
+        {"ie": 16, "app": {"fn": 15, "arg": 7}},
+    ]
+    scrutinee = 16 if benign else 13
+    # Wrapper k: fun x => (w_(k-1) or projHelper) x
+    wrapper_vals: list[int] = []
+    eid = 20
+    callee = 11
+    for nid in wrapper_names:
+        records.append({"ie": eid, "app": {"fn": callee, "arg": 7}})
+        records.append({"ie": eid + 1, "lam": {"name": 7, "type": 3, "body": eid, "binderInfo": "default"}})
+        records.append({"ie": eid + 2, "const": {"name": nid, "us": []}})
+        wrapper_vals.append(eid + 1)
+        callee = eid + 2
+        eid += 3
+    # bad := fun n => opaqueSucc (w_last (BoxB.mk n)): the helper call sits
+    # in an argument position, so only the helper closure exposes it.
+    records.append({"ie": eid, "app": {"fn": callee, "arg": scrutinee}})
+    records.append({"ie": eid + 1, "const": {"name": 9, "us": []}})
+    records.append({"ie": eid + 2, "app": {"fn": eid + 1, "arg": eid}})
+    records.append({"ie": eid + 3, "lam": {"name": 7, "type": 2, "body": eid + 2, "binderInfo": "default"}})
+    bad_val = eid + 3
+    records.append({"axiom": {"name": 1, "levelParams": [], "type": 1, "isUnsafe": False}})
+    records.append({"axiom": {"name": 9, "levelParams": [], "type": 14, "isUnsafe": False}})
+    records += _group("bundled", [_ind(2, 1, [3])], [_ctor(3, 5, 2, num_fields=1)], [])
+    records += _group("bundled", [_ind(4, 1, [5])], [_ctor(5, 6, 4, num_fields=1)], [])
+    records.append(_def(6, 14, bad_val))
+    for nid, val in reversed(list(zip(wrapper_names, wrapper_vals))):
+        records.append(_def(nid, 10, val))
+    records.append(_def(8, 10, 9))
+    return _dump_records(records)
+
+
 def _v2_impl_nested_via_let() -> bytes:
     """`Evil._impl` nested container bound via `let C := Evil._impl; C Shadow`."""
     return _dump_records([
@@ -3960,6 +4034,14 @@ EVASION_CASES: tuple[EvasionCase, ...] = (
     EvasionCase("V2", "A2", "impl_nested_container_behind_let",
                 _v2_impl_nested_via_let,
                 "v2_nested_container_non_prefixed_ctor"),
+    EvasionCase("V2", "B3", "proj_mismatch_reversed_8_hop_wrapper_chain",
+                lambda: _v2_reversed_wrapper_chain(8),
+                "v2_proj_ctor_induct_mismatch"),
+    EvasionCase("V2", "B3", "proj_mismatch_reversed_32_hop_wrapper_chain",
+                lambda: _v2_reversed_wrapper_chain(32),
+                "v2_proj_ctor_induct_mismatch"),
+    EvasionCase("V2", "B3", "benign_reversed_8_hop_wrapper_chain",
+                lambda: _v2_reversed_wrapper_chain(8, benign=True), ""),
     # ---- V3 ----
     EvasionCase("V3", "A0", "issue96_exact_dual_kind_def_thm",
                 lambda: build_v3_two_ndjson(dual_kind=True),
@@ -4890,6 +4972,47 @@ def _all_pass(rows: list[dict[str, Any]]) -> bool:
     return bool(rows) and all(r.get("pass") is True for r in rows)
 
 
+_FIXPOINT_TERMINATOR_RE = re.compile(
+    r"^[ \t]*(partial_fixpoint|coinductive_fixpoint|inductive_fixpoint)\b",
+    re.MULTILINE,
+)
+_FIXPOINT_MONOTONE_ATTR_RE = re.compile(r"@\[\s*partial_fixpoint_monotone\s*\]")
+
+
+def census_anneal_fixpoint_sources(repo_root: Path = REPO_ROOT) -> dict[str, Any]:
+    """Count, in the `theory/Anneal` sources (comments stripped), the
+    definitions terminated by `partial_fixpoint` (computational, the V7
+    hazard), by `coinductive_fixpoint` / `inductive_fixpoint` (`Prop`-valued),
+    and the `@[partial_fixpoint_monotone]` attribute uses."""
+    root = repo_root / "theory" / "Anneal"
+    counts = {"partial_fixpoint": 0, "coinductive_fixpoint": 0,
+              "inductive_fixpoint": 0}
+    partial_files: list[str] = []
+    attr_files: list[str] = []
+    attr_uses = 0
+    files = sorted(root.rglob("*.lean"))
+    for path in files:
+        text = path.read_text(encoding="utf-8")
+        text = re.sub(r"/-.*?-/", "", text, flags=re.S)
+        text = re.sub(r"--[^\n]*", "", text)
+        rel = path.relative_to(repo_root).as_posix()
+        for m in _FIXPOINT_TERMINATOR_RE.finditer(text):
+            counts[m.group(1)] += 1
+            if m.group(1) == "partial_fixpoint" and rel not in partial_files:
+                partial_files.append(rel)
+        n_attr = len(_FIXPOINT_MONOTONE_ATTR_RE.findall(text))
+        if n_attr:
+            attr_uses += n_attr
+            attr_files.append(rel)
+    return {
+        "files_scanned": len(files),
+        "definition_terminators": counts,
+        "computational_partial_fixpoint_files": partial_files,
+        "partial_fixpoint_monotone_attribute_uses": attr_uses,
+        "partial_fixpoint_monotone_attribute_files": attr_files,
+    }
+
+
 def run_live_before_after_report(
     repo_root: Path = REPO_ROOT,
     *,
@@ -5460,6 +5583,11 @@ def run_live_before_after_report(
                 "live_benign_module_clean": after_clean("V7Benign"),
                 "lean_synthetic_suites_pass": _all_pass(_suite_rows(lean_bench, "V7")),
                 "compile_time_fixture_suites_pass": _all_pass(compile_rows("V7")),
+                "anneal_theory_census": {
+                    "source": census_anneal_fixpoint_sources(repo_root),
+                    "compiled_fixpoint_modules":
+                        lean_bench.get("annealFixpointModulesAudit"),
+                },
             },
             "before_gap_confirmed": (
                 v7_run_stdout == "true"

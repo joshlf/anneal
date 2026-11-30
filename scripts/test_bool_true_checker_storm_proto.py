@@ -75,6 +75,7 @@ class TestStrictNdjsonGuards(unittest.TestCase):
                 self.assertTrue(any(c.round == "B1" for c in cases))
                 self.assertTrue(any(c.round == "A1" for c in cases))
                 self.assertTrue(any(c.round == "A2" for c in cases))
+        self.assertTrue(any(c.round == "B3" for c in proto.EVASION_CASES))
         rows = proto.run_evasion_catalog()
         self.assertEqual(len(rows), len(proto.EVASION_CASES))
         self.assertTrue(all(r["pass"] for r in rows))
@@ -545,6 +546,31 @@ class TestLiveBeforeAfterMatrixAndBenchmarks(unittest.TestCase):
         self.assertEqual(a["live_tags"]["V7Benign"], [])
         self.assertNotIn("nativeDecideReached", a["live_tags"]["V7NoNative"])
 
+
+    def test_v7_anneal_theory_has_no_computational_partial_fixpoint(self) -> None:
+        census = self.row("V7")["after"]["anneal_theory_census"]
+        src = census["source"]
+        self.assertGreater(src["files_scanned"], 100)
+        # `theory/Anneal` uses Lean's fixpoint machinery only for
+        # `Prop`-valued `coinductive_fixpoint` / `inductive_fixpoint`
+        # definitions (with `@[partial_fixpoint_monotone]` lemmas), never
+        # for a computational `partial_fixpoint` definition.
+        self.assertEqual(src["definition_terminators"]["partial_fixpoint"], 0)
+        self.assertEqual(src["computational_partial_fixpoint_files"], [])
+        self.assertGreater(
+            src["definition_terminators"]["coinductive_fixpoint"], 0
+        )
+        self.assertGreater(src["partial_fixpoint_monotone_attribute_uses"], 0)
+        compiled = census["compiled_fixpoint_modules"]
+        self.assertIsNone(compiled["error"], compiled)
+        audit = compiled["audit"]
+        self.assertGreater(audit["declarations"], 0)
+        self.assertEqual(audit["v7ComputationalPartialFixpointViolations"], 0)
+        # The compiled modules do reach `Lean.Order.*` through their
+        # `Prop`-level fixpoints, which the default guard deliberately
+        # separates from computational `partial_fixpoint`.
+        self.assertGreater(audit["v7AllLeanOrderDiagnosticHits"], 0)
+
     def test_real_corpus_zero_false_positives_and_metrics(self) -> None:
         corpora = {c["corpus"]: c for c in self.report["real_corpus_audit"]}
         self.assertEqual(
@@ -562,6 +588,11 @@ class TestLiveBeforeAfterMatrixAndBenchmarks(unittest.TestCase):
                     entry["v7ComputationalPartialFixpointViolations"], 0
                 )
                 self.assertGreater(entry["elapsedMs"], 0.0)
+                self.assertEqual(
+                    set(entry["guardMs"]), {"v1", "v2", "v4", "v7"}
+                )
+                for ms in entry["guardMs"].values():
+                    self.assertGreaterEqual(ms, 0.0)
         # Confirm `Trusted.ITree.Diverges` coinductive_fixpoint is explicitly
         # separated from computational `partial_fixpoint`.
         self.assertGreater(
