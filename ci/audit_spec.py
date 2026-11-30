@@ -5398,6 +5398,93 @@ def _lookup_local_decl(
     return matches[0] if len(matches) == 1 else None
 
 
+_CONTRACT_PREDICATE_HEAD_RE = re.compile(
+    r"^(?:_root_\.)?(?:(?:Trusted|Anneal)\.[A-Za-z0-9_.']+|"
+    r"(?:[A-Za-z0-9_']+\.)*(?:Claim\.holds|StatefulClaim\.holds|"
+    r"TotalClaim\.holds|CrateClaim\.holds|ModularClaim\.holds|"
+    r"AmbientFrameExactOn|AmbientFrameNonVacuousExactOn|"
+    r"AmbientFrameRefuteWitness|BodySatisfiesEntry|EnvelopeTheorem))$"
+)
+
+
+def _is_contract_predicate_head(head: str) -> bool:
+    """Whether `head` is a known Anneal/Trusted contract predicate."""
+    return _CONTRACT_PREDICATE_HEAD_RE.match(head.removeprefix("@")) is not None
+
+
+_RELATION_OPS = ("≤", "≥", "∈", "∉", "⊆", "≍", "<=", ">=", "==", "=", "<", ">")
+
+
+def _split_top_level_relation(expr: str) -> tuple[str, str, str] | None:
+    """Split `expr` at its single top-level binary relation, or `None`."""
+    depth = 0
+    n = len(expr)
+    i = 0
+    while i < n:
+        ch = expr[i]
+        if ch in "([{⟨⦃":
+            depth += 1
+        elif ch in ")]}⟩⦄" and depth > 0:
+            depth -= 1
+        elif depth == 0:
+            for op in _RELATION_OPS:
+                if not expr.startswith(op, i):
+                    continue
+                prev = expr[i - 1] if i > 0 else " "
+                nxt = expr[i + len(op)] if i + len(op) < n else " "
+                if op == "=" and (prev in ":!<>=≠" or nxt in "=>"):
+                    continue
+                if op == "<" and (nxt in "|=;-" or prev == "<"):
+                    continue
+                if op == ">" and (prev in "|=-<>" or nxt == "="):
+                    continue
+                return expr[:i].strip(), op, expr[i + len(op) :].strip()
+        i += 1
+    return None
+
+
+def _mask_opaque_regions(expr: str) -> str:
+    """Blank out `[...]`, `#[...]`, `⟨...⟩` literals and `fun … => …` lambdas
+    (to the end of their enclosing group), where a variable occurrence does
+    not constrain it."""
+    out = list(expr)
+    stack: list[tuple[str, int]] = []
+    for i, ch in enumerate(expr):
+        if ch in "([{⟨":
+            stack.append((ch, i))
+        elif ch in ")]}⟩" and stack:
+            op, start = stack.pop()
+            if op in "[⟨":
+                for k in range(start + 1, i):
+                    out[k] = " "
+    masked = "".join(out)
+    m = re.search(rf"{_LEAN_NB}(?:fun|λ){_LEAN_NA}", masked)
+    while m:
+        depth = 0
+        end = len(masked)
+        for k in range(m.start(), len(masked)):
+            c = masked[k]
+            if c in "([{⟨":
+                depth += 1
+            elif c in ")]}⟩":
+                if depth == 0:
+                    end = k
+                    break
+                depth -= 1
+        masked = masked[: m.start()] + " " * (end - m.start()) + masked[end:]
+        m = re.search(rf"{_LEAN_NB}(?:fun|λ){_LEAN_NA}", masked)
+    return masked
+
+
+def _var_visible(var: str, expr: str) -> bool:
+    return (
+        re.search(
+            rf"{_LEAN_NB}{re.escape(var)}{_LEAN_NA}", _mask_opaque_regions(expr)
+        )
+        is not None
+    )
+
+
 def _expr_constrains_var(
     var: str,
     expr: str,
@@ -5580,6 +5667,24 @@ def _expr_constrains_var(
     if is_proj:
         return proj_elem is not None and rec(var, proj_elem)
 
+    # Relational atom (`mem1.x = mem0.x`, `mem1.n ≤ k`, `v ∈ mem1.xs`): it
+    # constrains `var` only if `var` is visible on EXACTLY one side outside
+    # list/anonymous-constructor literals and lambdas. `0 + m.n = m.n`,
+    # `[m].length = 1`, and `List.Forall (fun _ => True) [m]` do not.
+    rel = _split_top_level_relation(s)
+    if rel is not None:
+        lhs, _op, rhs = rel
+        for side, other in ((lhs, rhs), (rhs, lhs)):
+            if _normalize_ws(other) in ("true", "Bool.true", "_root_.Bool.true"):
+                dm = re.match(
+                    r"^(?:_root_\.)?(?:Decidable\.)?decide\s+(.+)$",
+                    _strip_outer_parens(side),
+                    re.S,
+                )
+                if dm:
+                    return rec(var, dm.group(1))
+        return _var_visible(var, lhs) != _var_visible(var, rhs)
+
     # Prefix forms, beta redexes, and local helper argument-drop detection.
     args = _split_top_level_args(s)
     if args:
@@ -5660,7 +5765,15 @@ def _expr_constrains_var(
                     return False
             elif _clause_decl_trivial(hd, decl_bodies)[0]:
                 return False
-    return True
+            return True
+        # Unknown prefix head: only Anneal/Trusted contract predicates are
+        # trusted to constrain their arguments. Init combinators (`cast`,
+        # `@id Prop`, `cond`, `Function.comp`, `PProd.fst`, `List.Forall`,
+        # `show … from`, ...) can discard them, so fail closed.
+        return _is_contract_predicate_head(head) and any(
+            _var_visible(var, a) for a in rest
+        )
+    return False
 
 
 def _has_positive_frame_anchor(
@@ -6317,8 +6430,16 @@ def _asserted_symbols_in_expr(
                                 out_h |= rec(arg, next_seen)
             return out_h
 
-    # External positive predicate/combinator (e.g., `StatefulClaim.holds ...`):
-    # collect all local decls referenced directly inside this atomic obligation.
+    # External atom: only a known Anneal/Trusted contract predicate
+    # (`StatefulClaim.holds ⟨pre, post⟩`, `AmbientFrameExactOn …`) asserts the
+    # local declarations it mentions. Any other external head (`@id Prop`,
+    # `cast`, `cond`, `Function.comp`, `PProd.fst`, `List.Forall`, …) may
+    # discard its arguments, so nothing is counted as asserted (fail closed).
+    atom_args = _split_top_level_args(s)
+    if not atom_args or not _is_contract_predicate_head(
+        atom_args[0].removeprefix("_root_.")
+    ):
+        return set()
     out_atom: set[str] = set()
     for tok in set(_IDENT_TOKEN_RE.findall(s)):
         for cand in _resolve_token_to_decls(tok, by_full, by_last):

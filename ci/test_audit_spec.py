@@ -2638,6 +2638,88 @@ class DroppedContractsB2AdversarialTests(unittest.TestCase):
                 self.assertIn("--spec-pre and --spec-post", written)
 
 
+class DroppedContractsB3StructuralFallbackTests(unittest.TestCase):
+    """B3: A2's analyses fell back to "mentioned ⇒ asserted/constrained" for
+    any unknown head. Unknown Init combinators (`@id Prop`, `cast`, `cond`,
+    `Function.comp`, `PProd.fst`, `List.Forall`, `show … from`) can discard
+    their arguments, so the fallbacks are now fail-closed: only relational
+    atoms (var on exactly one side, outside literals/lambdas) and known
+    Anneal/Trusted contract predicates count."""
+
+    CLEAN_LEAN = DroppedContractsAuditTests.CLEAN_LEAN
+    _clean_metadata = DroppedContractsAuditTests._clean_metadata
+    _write_case = DroppedContractsAuditTests._write_case
+    _check = DroppedContractsAdversarialTests._check
+    _assert_code = DroppedContractsAdversarialTests._assert_code
+    POST_BODY = DroppedContractsB2AdversarialTests.POST_BODY
+    INV_CONJ = DroppedContractsB2AdversarialTests.INV_CONJ
+    INV = "(∀ i acc, loop_inv_sum i acc)"
+
+    def test_kani5238_unknown_head_atoms_do_not_assert(self) -> None:
+        for conj in (
+            f"@id Prop ({self.INV} → True)",
+            f"cast rfl ({self.INV} → True)",
+            f"cond true True {self.INV}",
+            f"(Function.comp (fun _ => True) id) {self.INV}",
+            f"List.Forall (fun _ => {self.INV} → True) [0]",
+            f"(PProd.fst (⟨True, {self.INV}⟩ : PProd Prop Prop))",
+        ):
+            lean = self.CLEAN_LEAN.replace(self.INV_CONJ, f"    {conj} ∧\n")
+            self.assertNotEqual(lean, self.CLEAN_LEAN)
+            self._assert_code(lean, "kani5238_clause_not_asserted", conj)
+        # Positive control: a known contract predicate wrapping the
+        # invariant still asserts it.
+        lean = self.CLEAN_LEAN.replace(
+            self.INV_CONJ,
+            f"    Trusted.VerificationResult.LoopInvariantHolds {self.INV} ∧\n",
+        )
+        res = self._check(lean)
+        self.assertTrue(res.passed, res.findings)
+
+    def test_veil226_unknown_heads_and_two_sided_relations_fail_closed(
+        self,
+    ) -> None:
+        for body in (
+            "  ret = args.headD ret ∧ @id Prop (mem1 = mem1 → True)",
+            "  ret = args.headD ret ∧ cast rfl (mem1 = mem1)",
+            "  ret = args.headD ret ∧ cond true True (mem1 = mem0)",
+            "  ret = args.headD ret ∧ (Function.comp (fun _ => True) id) mem1",
+            "  ret = args.headD ret ∧ [mem1].length = 1",
+            "  ret = args.headD ret ∧ 0 + mem1.nextTag = mem1.nextTag",
+            "  ret = args.headD ret ∧ List.Forall (fun _ => True) [mem1]",
+            "  ret = args.headD ret ∧ "
+            "(PProd.fst (⟨True, mem1 = mem0⟩ : PProd Prop Prop))",
+            "  ret = args.headD ret ∧ decide (mem1 = mem1) = true",
+            "  ret = args.headD ret ∧ "
+            "(show Prop from mem1.callerLocals = mem1.callerLocals)",
+        ):
+            lean = self.CLEAN_LEAN.replace(self.POST_BODY, body)
+            self.assertNotEqual(lean, self.CLEAN_LEAN)
+            self._assert_code(lean, "veil226_ambient_memory_ignored", body)
+        # Positive controls: one-sided relations and contract predicates.
+        for body in (
+            "  ret = args.headD ret ∧ mem1.nextTag ≤ mem0.nextTag + 1",
+            "  ret = args.headD ret ∧ args.headD ret ∈ mem1.callerLocals.map id",
+            "  ret = args.headD ret ∧ Trusted.MirSemantics.wellFormed mem1",
+            "  ret = args.headD ret ∧ decide (mem1.nextTag = mem0.nextTag) = true",
+        ):
+            lean = self.CLEAN_LEAN.replace(self.POST_BODY, body)
+            res = self._check(lean)
+            self.assertTrue(res.passed, (body, res.findings))
+
+    def test_relation_splitting_helpers(self) -> None:
+        rel = audit_spec._split_top_level_relation
+        self.assertEqual(rel("a.x = b.x"), ("a.x", "=", "b.x"))
+        self.assertEqual(rel("f (a = b) ≤ c"), ("f (a = b)", "≤", "c"))
+        self.assertIsNone(rel("f <| x"))
+        self.assertIsNone(rel("fun x => x"))
+        vis = audit_spec._var_visible
+        self.assertTrue(vis("m", "m.callerLocals"))
+        self.assertFalse(vis("m", "[m].length"))
+        self.assertFalse(vis("m", "List.Forall (fun _ => m = m) xs"))
+        self.assertFalse(vis("m", "(⟨m, 0⟩ : Prod Memory Nat).2"))
+
+
 # ---------------------------------------------------------------------------
 # Live real Lean v4.34.1 + real `bwrap` + `Anneal.Diag.ConcreteRefuteV2026`
 # ---------------------------------------------------------------------------
