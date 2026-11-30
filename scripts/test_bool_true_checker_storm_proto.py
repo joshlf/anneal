@@ -73,6 +73,7 @@ class TestStrictNdjsonGuards(unittest.TestCase):
                 self.assertTrue(any(c.expected_tag for c in cases))
                 self.assertTrue(any(not c.expected_tag for c in cases))
                 self.assertTrue(any(c.round == "B1" for c in cases))
+                self.assertTrue(any(c.round == "A1" for c in cases))
         rows = proto.run_evasion_catalog()
         self.assertEqual(len(rows), len(proto.EVASION_CASES))
         self.assertTrue(all(r["pass"] for r in rows))
@@ -226,6 +227,37 @@ class TestStrictNdjsonGuards(unittest.TestCase):
         self.assertEqual(res.tags(), {
             "v4_non_canonical_ctor_return_level", "v4_unnormalized_imax_zero",
         })
+
+    def test_v4_level_zero_fuel_exhaustion_fails_closed(self) -> None:
+        # A 2500-deep chain of `max 0 prev` inside `imax _ u` exceeds
+        # `level_is_definitely_zero`'s default fuel (2048) and must fail
+        # closed with `audit_fuel_exhausted` rather than returning False.
+        records: list[dict] = [
+            proto.META_RECORD,
+            {"in": 1, "str": {"pre": 0, "str": "u"}},
+            {"in": 2, "str": {"pre": 0, "str": "DeepZero"}},
+            {"in": 3, "str": {"pre": 2, "str": "mk"}},
+            {"il": 1, "param": 1},
+        ]
+        prev = 0
+        lid = 2
+        for _ in range(2500):
+            records.append({"il": lid, "max": [0, prev]})
+            prev = lid
+            lid += 1
+        records.append({"il": lid, "imax": [prev, 1]})
+        records.extend([
+            {"ie": 1, "sort": lid},
+            {"ie": 2, "const": {"name": 2, "us": [1]}},
+            {"inductive": {
+                "types": [proto._ind(2, 1, [3], lps=[1])],
+                "ctors": [proto._ctor(3, 2, 2, lps=[1])],
+                "recs": [],
+            }},
+        ])
+        res = proto.validate_export_ndjson_strict(proto._dump_records(records))
+        self.assertFalse(res.ok)
+        self.assertIn("audit_fuel_exhausted", res.tags())
 
     # --- V5: lean4#16877 surrogates, invalid UTF-8, and natVal ---
 
@@ -402,7 +434,9 @@ class TestLiveBeforeAfterMatrixAndBenchmarks(unittest.TestCase):
             "V1BadOrigin": "v1BoolTrueBadOrigin",
             "V1Dotted": "v1BoolTrueDottedCollision",
             "V1Priv": "v1BoolTruePrivateShadow",
+            "V1PrivBool": "v1BoolTruePrivateShadow",
             "V1Nested": "v1BoolTrueNamespaceShadow",
+            "V1NestedFalse": "v1BoolTrueNamespaceShadow",
             "V1Flat": "v1BoolTrueDottedCollision",
             "V1BaseUser": "v1BoolTrueBadOrigin",
         }
@@ -429,7 +463,8 @@ class TestLiveBeforeAfterMatrixAndBenchmarks(unittest.TestCase):
         # escaped, private, nested, or flattened spelling.
         self.assertEqual(
             sorted(b["olean_auditor_accepted_spoofs"]),
-            ["V1Dotted", "V1Flat", "V1Nested", "V1Priv"],
+            ["V1Dotted", "V1Flat", "V1Nested", "V1NestedFalse", "V1Priv",
+             "V1PrivBool"],
         )
 
     def test_v2_live_kernel_baseline_and_benign_module(self) -> None:
