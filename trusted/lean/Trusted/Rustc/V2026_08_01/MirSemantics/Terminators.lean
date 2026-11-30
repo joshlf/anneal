@@ -5574,11 +5574,8 @@ def readProjectedValueRaw
   | .aggregate _ fields, .field idx _ :: rest =>
     match get? fields idx with
     | .some fieldVal => readProjectedValueRaw locals fieldVal rest
-    | .none => .ub
-  | .scalar sc, .field .zero _ :: rest => readProjectedValueRaw locals (.scalar sc) rest
-  | .ptr p sz, .field .zero _ :: rest => readProjectedValueRaw locals (.ptr p sz) rest
-  | .unit, .field .zero _ :: rest => readProjectedValueRaw locals .unit rest
-  | _, .field _ _ :: _ => .ub
+    | .none => .unsupported
+  | _, .field _ _ :: _ => .unsupported
   | .aggregate actualVariant fields, .downcast _ variantIdx :: rest =>
     match Nat.beq actualVariant variantIdx with
     | true => readProjectedValueRaw locals (.aggregate actualVariant fields) rest
@@ -5829,7 +5826,7 @@ def readDirectDiscriminantTag
     | .scalar _, true =>
       match Nat.beq sc.sizeBytes tagBytes with
       | true => .tag sc.bits
-      | false => .ub
+      | false => .unsupported
     | _, _ => .unsupported
   | .aggregate varIdx _ =>
     match get? variantShapes varIdx with
@@ -5841,7 +5838,8 @@ def readDirectDiscriminantTag
         match get? table varIdx with
         | .none => .unsupported
         | .some bits => .tag bits
-  | _ => .ub
+  | .ptr _ _ => .unsupported
+  | .unit => .unsupported
 
 /--
 Whether some pointer relocation of a global allocation (a pointer stored at
@@ -5992,85 +5990,67 @@ def evalMultiVariantDiscriminantValue
           match entryDeadOrDisabled with
           | true => MirStepNode.fail .ub
           | false =>
-            match
-              hasTreeReadUB
-                s.memory.borrows
-                s.memory.borrows
-                s.memory.activeProtectors
-                entry.targetLocal
-                (.some ptrVal.tag)
-                entry.targetProjection
-                entry.rangeOffset
-                entry.rangeLen
-                entry.targetFrameDepth
-            with
-            | true => MirStepNode.fail .ub
-            | false =>
-              let borrows' :=
-                freezeTreeBorrowsOnReadAtProj
-                  s.memory.borrows
-                  s.memory.borrows
-                  entry.targetLocal
-                  (.some ptrVal.tag)
-                  entry.targetProjection
-                  entry.rangeOffset
-                  entry.rangeLen
-                  s.memory.activeProtectors
-                  entry.targetFrameDepth
-              let slotAndDecls : Option (Value × List LocalSlot × List LocalDecl × LayoutTable) :=
+            let slotAndDecls : Option (Value × List LocalSlot × List LocalDecl × LayoutTable) :=
+              match
+                activeFrameSlot?
+                  locals' s.memory.callStack entry.targetFrameDepth entry.targetLocal
+              with
+              | .some (.init targetRootVal) =>
+                .some (targetRootVal, locals', bodyLocalDecls, bodyLayouts)
+              | .some _ => .none
+              | .none =>
                 match
-                  activeFrameSlot?
-                    locals' s.memory.callStack entry.targetFrameDepth entry.targetLocal
+                  foreignFrameSlot?
+                    s.memory.callStack s.memory.callerLocals entry.targetFrameDepth entry.targetLocal
                 with
                 | .some (.init targetRootVal) =>
-                  .some (targetRootVal, locals', bodyLocalDecls, bodyLayouts)
-                | .some _ => .none
-                | .none =>
-                  match
-                    foreignFrameSlot?
-                      s.memory.callStack s.memory.callerLocals entry.targetFrameDepth entry.targetLocal
-                  with
-                  | .some (.init targetRootVal) =>
-                    let foreignLocals : List LocalSlot :=
-                      match s.memory.callStack with
-                      | .nil => s.memory.callerLocals
-                      | _ :: _ =>
-                        match savedFrameAtDepth? s.memory.callStack entry.targetFrameDepth with
-                        | .some sf => sf.frame.locals
-                        | .none => s.memory.callerLocals
-                    let (tDecls, tLayouts) :=
-                      foreignFrameDeclsAndLayouts
-                        s.memory.callStack bodyLayouts entry.targetFrameDepth entry.targetLocal
-                    .some (targetRootVal, foreignLocals, tDecls, tLayouts)
-                  | _ => .none
-              match slotAndDecls with
-              | .none => MirStepNode.fail .ub
-              | .some (targetRootVal, targetLocals, targetDecls, targetLayouts) =>
-                match
-                  checkDiscriminantStackAlign
-                    l tagOff tagBytes targetDecls targetLayouts entry ptrVal targetRootVal
-                with
+                  let foreignLocals : List LocalSlot :=
+                    match s.memory.callStack with
+                    | .nil => s.memory.callerLocals
+                    | _ :: _ =>
+                      match savedFrameAtDepth? s.memory.callStack entry.targetFrameDepth with
+                      | .some sf => sf.frame.locals
+                      | .none => s.memory.callerLocals
+                  let (tDecls, tLayouts) :=
+                    foreignFrameDeclsAndLayouts
+                      s.memory.callStack bodyLayouts entry.targetFrameDepth entry.targetLocal
+                  .some (targetRootVal, foreignLocals, tDecls, tLayouts)
+                | _ => .none
+            match slotAndDecls with
+            | .none => MirStepNode.fail .ub
+            | .some (targetRootVal, targetLocals, targetDecls, targetLayouts) =>
+              match
+                checkDiscriminantStackAlign
+                  l tagOff tagBytes targetDecls targetLayouts entry ptrVal targetRootVal
+              with
+              | false => MirStepNode.fail .ub
+              | true =>
+                let subRangeOk : Bool :=
+                  match Nat.beq entry.rangeLen 0 with
+                  | true => true
+                  | false => Nat.ble (Nat.add ptrVal.offsetBytes l.size.bytes) entry.rangeLen
+                match subRangeOk with
                 | false => MirStepNode.fail .ub
                 | true =>
-                  let loadedValRes : ProjReadResult :=
-                    -- The structural read is only meaningful when the borrowed place
-                    -- has type `T` itself (at offset 0) or is an array `[T; N]` indexed
-                    -- at an exact element stride (`offsetBytes > 0`). Never call
-                    -- `evalStackThinPtrTypedDerefRead`, which rejects uninit payload
-                    -- fields and reinterprets type-confused aggregates.
+                  -- Resolve the effective accessed projection BEFORE running Tree Borrows
+                  -- so that an exact-stride array element read (`arr.as_ptr().add(k)`)
+                  -- checks Tree Borrows at `[..., constantIndex k]` rather than over the
+                  -- whole array (avoiding false TB conflicts with disjoint elements), and
+                  -- never calls `evalStackThinPtrTypedDerefRead`.
+                  let resolvedProj? : Option (Option (List ProjectionElem)) :=
                     match
                       placeTyResolved
                         targetDecls
                         targetLayouts
                         { local_ := entry.targetLocal, projection := entry.targetProjection }
                     with
-                    | .none => .unsupported
+                    | .none => .none
                     | .some targetTy =>
                       match Nat.beq ptrVal.offsetBytes 0 with
                       | true =>
                         match rigidTyEq targetTy.kind pointeeTy with
-                        | true => readProjectedValueRaw targetLocals targetRootVal entry.targetProjection
-                        | false => .unsupported
+                        | true => .some (.some entry.targetProjection)
+                        | false => .none
                       | false =>
                         match targetTy.kind with
                         | .array elemTy count =>
@@ -6079,31 +6059,63 @@ def evalMultiVariantDiscriminantValue
                               (Bool.and (Nat.blt 0 l.size.bytes)
                                 (Nat.beq (Nat.mod ptrVal.offsetBytes l.size.bytes) 0))
                           with
-                          | false => .unsupported
+                          | false => .none
                           | true =>
                             let elemIdx := Nat.div ptrVal.offsetBytes l.size.bytes
                             match Nat.blt elemIdx count with
                             | true =>
-                              readProjectedValueRaw targetLocals targetRootVal
-                                (appendProjections entry.targetProjection
-                                  (.constantIndex elemIdx (Nat.add elemIdx 1) false :: .nil))
+                              .some (.some (appendProjections entry.targetProjection
+                                (.constantIndex elemIdx (Nat.add elemIdx 1) false :: .nil)))
                             | false =>
                               match entry.targetProjection with
-                              | .nil => .ub
-                              | _ => .unsupported
-                        | _ => .unsupported
-                  match loadedValRes with
-                  | .ub => MirStepNode.fail .ub
-                  | .unsupported => MirStepNode.unsupported
-                  | .ok v =>
-                    match readDirectDiscriminantTag l tagBytes variantShapes table? v with
-                    | .ub => MirStepNode.fail .ub
-                    | .unsupported => MirStepNode.unsupported
-                    | .tag tagBits =>
-                      finishDirectDiscriminantTag
-                        { s with memory := { s.memory with borrows := borrows' } }
-                        pointeeTy tagBytes destBytes signed validRange variantShapes table?
-                        tagBits bodyLocalDecls bodyLayouts locals' destination targetBb
+                              | .nil => .some .none
+                              | _ => .none
+                        | _ => .none
+                  match resolvedProj? with
+                  | .none => MirStepNode.unsupported
+                  | .some .none => MirStepNode.fail .ub
+                  | .some (.some effectiveReadProj) =>
+                    let (tbRangeOff, tbRangeLen) :=
+                      match Nat.beq entry.rangeLen 0 with
+                      | true => (0, 0)
+                      | false => (Nat.add entry.rangeOffset ptrVal.offsetBytes, l.size.bytes)
+                    match
+                      hasTreeReadUB
+                        s.memory.borrows
+                        s.memory.borrows
+                        s.memory.activeProtectors
+                        entry.targetLocal
+                        (.some ptrVal.tag)
+                        effectiveReadProj
+                        tbRangeOff
+                        tbRangeLen
+                        entry.targetFrameDepth
+                    with
+                    | true => MirStepNode.fail .ub
+                    | false =>
+                      let borrows' :=
+                        freezeTreeBorrowsOnReadAtProj
+                          s.memory.borrows
+                          s.memory.borrows
+                          entry.targetLocal
+                          (.some ptrVal.tag)
+                          effectiveReadProj
+                          tbRangeOff
+                          tbRangeLen
+                          s.memory.activeProtectors
+                          entry.targetFrameDepth
+                      match readProjectedValueRaw targetLocals targetRootVal effectiveReadProj with
+                      | .ub => MirStepNode.fail .ub
+                      | .unsupported => MirStepNode.unsupported
+                      | .ok v =>
+                        match readDirectDiscriminantTag l tagBytes variantShapes table? v with
+                        | .ub => MirStepNode.fail .ub
+                        | .unsupported => MirStepNode.unsupported
+                        | .tag tagBits =>
+                          finishDirectDiscriminantTag
+                            { s with memory := { s.memory with borrows := borrows' } }
+                            pointeeTy tagBytes destBytes signed validRange variantShapes table?
+                            tagBits bodyLocalDecls bodyLayouts locals' destination targetBb
 
 /--
 Outcome of checking the reference-pointer preconditions of `discriminant_value::<T>(v: &T)`
@@ -6244,22 +6256,33 @@ def checkDiscriminantRefPtr
                   match Nat.beq sz 0 with
                   | true => .valid
                   | false =>
-                    match Nat.beq ptrVal.offsetBytes 0 with
-                    | false => .unsupported
+                    let rangeOk : Bool :=
+                      match Nat.beq entry.rangeLen 0 with
+                      | true => true
+                      | false => Nat.ble (Nat.add ptrVal.offsetBytes sz) entry.rangeLen
+                    match rangeOk with
+                    | false => .ub
                     | true =>
-                      match
-                        placeTyResolved
-                          targetDecls targetLayouts
-                          { local_ := entry.targetLocal, projection := entry.targetProjection }
-                      with
-                      | .none => .unsupported
-                      | .some targetTy =>
-                        match intrinsicRigidTyByteSize targetDecls targetLayouts targetTy.kind with
+                      match Nat.beq ptrVal.offsetBytes 0 with
+                      | false => .unsupported
+                      | true =>
+                        match
+                          placeTyResolved
+                            targetDecls targetLayouts
+                            { local_ := entry.targetLocal, projection := entry.targetProjection }
+                        with
                         | .none => .unsupported
-                        | .some targetSz =>
-                          match Nat.ble sz targetSz with
-                          | true => .valid
-                          | false => .ub
+                        | .some targetTy =>
+                          match intrinsicRigidTyByteSize targetDecls targetLayouts targetTy.kind with
+                          | .none => .unsupported
+                          | .some targetSz =>
+                            let reqEnd :=
+                              match Nat.beq entry.rangeLen 0 with
+                              | true => sz
+                              | false => Nat.add entry.rangeOffset sz
+                            match Nat.ble reqEnd targetSz with
+                            | true => .valid
+                            | false => .ub
           | .none =>
             match lookupGlobalAlloc s.memory.globals ptrVal.allocId with
             | .some alloc =>
