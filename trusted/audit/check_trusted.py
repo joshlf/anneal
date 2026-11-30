@@ -9930,7 +9930,25 @@ def validate_export_ndjson_strict(
             ):
                 result = ("mismatch", f"projection of {_export_name_str(frames[-1][0])} applied to a non-inductive {k}")
                 break
-            if not frames and k in ("natVal", "strVal", "lam", "forallE", "sort"):
+            if not frames and k == "lam":
+                lam_ty = node[2]
+                if env is not None:
+                    unw_ty = unwrap_mdata(lam_ty)
+                    tnode = exprs.get(unw_ty)
+                    if tnode is not None and tnode[0] == "bvar":
+                        tidx = tnode[1]
+                        tdepth = env[2]
+                        if tidx < tdepth:
+                            cur_env = env
+                            for _ in range(tidx):
+                                cur_env = cur_env[1]  # type: ignore[index]
+                            fuel += tidx
+                            bound_t, bound_e = cur_env[0]  # type: ignore[index]
+                            if bound_e is None:
+                                lam_ty = bound_t
+                result = ("whnf_kind", "lam", lam_ty)
+                break
+            if not frames and k in ("natVal", "strVal", "forallE", "sort"):
                 result = ("whnf_kind", k)
                 break
             result = ("other",)
@@ -10017,7 +10035,7 @@ def validate_export_ndjson_strict(
         steps = 0
         while stack:
             steps += 1
-            if steps > 100000:
+            if steps > 100000 or not charge(1):
                 return (False, True, True)
             cur, ready = stack.pop()
             if cur in memo:
@@ -10304,6 +10322,16 @@ def validate_export_ndjson_strict(
                 ok = ok and [names[x] for x in jv["all"]] == all_ex and jv["numParams"] == rv["numParams"]
         if major_iv is not None:
             ok = ok and rv["numIndices"] == major_iv["numIndices"]
+            if rv["k"]:
+                # K-like reduction is only valid on a single-constructor
+                # inductive whose sole constructor takes zero fields.
+                if len(major_iv["ctors"]) != 1:
+                    ok = False
+                else:
+                    sole_c = names[major_iv["ctors"][0]]
+                    ok = ok and sole_c in ctors and ctors[sole_c][1]["numFields"] == 0
+        if major_ex == _EXPORT_BOOL_EXACT and rv.get("isUnsafe", False) is True:
+            ok = False
         if major_ex is not None and owner_ex is not None:
             ok = ok and major_ex == owner_ex
         if major_ex is None:
@@ -10842,6 +10870,13 @@ def validate_export_ndjson_strict(
                 return ("exhausted",)
             if red[0] == "mismatch":
                 return red
+            if red[0] == "whnf_kind":
+                wk = red[1]
+                if wk == "natVal":
+                    return ("ind", (("str", "Nat"),))
+                if wk == "strVal":
+                    return ("ind", (("str", "String"),))
+                return ("non_ind", wk)
             if red[0] == "const":
                 cex = red[1]
                 if cex in ctors:
@@ -10875,19 +10910,28 @@ def validate_export_ndjson_strict(
             if fnode[0] == "lam":
                 return peel_pi_type(fnode[2], 0)
             # Prefer the declared type of a syntactic head (a definition's
-            # declared type is what its callers are checked against).
+            # declared type is what its callers are checked against), falling
+            # through to weak-head reduction when polymorphic/indeterminate.
             head_eid, head_args = get_app_spine(fn_eid)
             hnode = exprs.get(head_eid)
             if hnode is not None and hnode[0] == "const" and len(head_args) < 4096:
-                return peel_pi_type(decl_type_root.get(names[hnode[1]]), len(head_args), domain=True)
-            if hnode is not None and hnode[0] == "bvar" and len(head_args) < 4096:
+                res = peel_pi_type(decl_type_root.get(names[hnode[1]]), len(head_args), domain=True)
+                if res[0] != "other":
+                    return res
+            elif hnode is not None and hnode[0] == "bvar" and len(head_args) < 4096:
                 binder = ctx_prefix(cid, hnode[1] + 1)
                 if len(binder) == hnode[1] + 1:
-                    return peel_pi_type(binder[-1], len(head_args), domain=True)
-                return ("other",)
+                    res = peel_pi_type(binder[-1], len(head_args), domain=True)
+                    if res[0] != "other":
+                        return res
             red = reduce_head(fn_eid)
             if red[0] == "exhausted":
                 return ("exhausted",)
+            if red[0] == "whnf_kind" and red[1] == "lam" and len(red) >= 3:
+                lam_ty = red[2]
+                if isinstance(lam_ty, int) and loose_range.get(lam_ty, 1) == 0:
+                    return peel_pi_type(lam_ty, 0)
+                return ("other",)
             if red[0] == "const":
                 return peel_pi_type(decl_type_root.get(red[1]), red[2], domain=True)  # type: ignore[arg-type]
             if red[0] == "loose":
@@ -10896,11 +10940,103 @@ def validate_export_ndjson_strict(
                     return peel_pi_type(binder[-1], red[2], domain=True)  # type: ignore[arg-type]
             return ("other",)
 
+        def check_typed_value(
+            ty_eid: int, val_eid: int, cid: int, label: str, lineno: int,
+        ) -> None:
+            cur_ty = ty_eid
+            cur_val = val_eid
+            cur_cid = cid
+            for _ in range(256):
+                if not charge(1):
+                    return
+                cur_ty = unwrap_mdata(cur_ty)
+                cur_val = unwrap_mdata(cur_val)
+                tn = exprs.get(cur_ty)
+                vn = exprs.get(cur_val)
+                if tn is None or vn is None:
+                    return
+                if tn[0] == "const" and vn[0] == "lam":
+                    tex = names[tn[1]]
+                    dent = defs.get(tex)
+                    if dent is not None and dent[1].get("safety", "safe") == "safe":
+                        cur_ty = dent[1]["value"]
+                        continue
+                if tn[0] == "forallE" and vn[0] == "lam":
+                    td = peel_pi_type(tn[2], 0)
+                    vd = peel_pi_type(vn[2], 0)
+                    if td[0] == "exhausted" or vd[0] == "exhausted":
+                        add_finding(
+                            "v2_proj_integrity", lineno,
+                            f"{label} binder domain check exhausted fuel",
+                        )
+                        return
+                    if td[0] == "ind" and vd[0] == "ind" and td[1] != vd[1]:
+                        add_finding(
+                            "v2_proj_integrity", lineno,
+                            f"{label} declares parameter {_export_name_str(td[1])} "
+                            f"but lambda binds {_export_name_str(vd[1])}",
+                        )
+                        return
+                    cur_cid = ctx_push(vn[2], cur_cid)
+                    cur_ty = tn[3]
+                    cur_val = vn[3]
+                    continue
+                if tn[0] == "forallE" and vn[0] != "lam":
+                    td = peel_pi_type(tn[2], 0)
+                    if td[0] == "ind":
+                        vdom = app_domain_inductive(cur_val, cur_cid)
+                        if vdom[0] == "exhausted":
+                            add_finding(
+                                "v2_proj_integrity", lineno,
+                                f"{label} value domain check exhausted fuel",
+                            )
+                            return
+                        if vdom[0] == "ind" and vdom[1] != td[1]:
+                            add_finding(
+                                "v2_proj_integrity", lineno,
+                                f"{label} declares parameter {_export_name_str(td[1])} "
+                                f"but value takes {_export_name_str(vdom[1])}",
+                            )
+                            return
+                break
+            dty_res = peel_pi_type(cur_ty, 0)
+            if dty_res[0] == "exhausted":
+                add_finding(
+                    "v2_proj_integrity", lineno,
+                    f"{label} type check exhausted fuel",
+                )
+            elif dty_res[0] == "ind":
+                dval_res = infer_scrut_inductive(cur_val, cur_cid)
+                if dval_res[0] == "exhausted":
+                    add_finding(
+                        "v2_proj_integrity", lineno,
+                        f"{label} value type check exhausted fuel",
+                    )
+                elif dval_res[0] == "mismatch":
+                    add_finding("v2_proj_integrity", lineno, str(dval_res[1]))
+                elif dval_res[0] == "non_ind":
+                    add_finding(
+                        "v2_proj_integrity", lineno,
+                        f"{label} declares {_export_name_str(dty_res[1])} "
+                        f"but value is non-inductive {dval_res[1]}",
+                    )
+                elif dval_res[0] == "ind" and dval_res[1] != dty_res[1]:
+                    add_finding(
+                        "v2_proj_integrity", lineno,
+                        f"{label} declares {_export_name_str(dty_res[1])} "
+                        f"but value has type {_export_name_str(dval_res[1])}",
+                    )
+
         proj_seen: set[tuple[int, tuple[int, ...]]] = set()
         type_walk_ok = True
-        for _, lineno, decl_ex, _, root_eids in all_decl_entries:
+        for dkind, lineno, decl_ex, _, root_eids in all_decl_entries:
             if not type_walk_ok:
                 break
+            if dkind in ("def", "thm", "opaque") and len(root_eids) == 2:
+                check_typed_value(
+                    root_eids[0], root_eids[1], -1,
+                    f"{dkind} {_export_name_str(decl_ex)}", lineno,
+                )
             tstack: list[tuple[int, int]] = [(r, -1) for r in root_eids]
             steps = 0
             while tstack:
@@ -10929,6 +11065,12 @@ def validate_export_ndjson_strict(
                             )
                         elif res[0] == "mismatch":
                             add_finding("v2_proj_integrity", lineno, str(res[1]))
+                        elif res[0] == "non_ind":
+                            add_finding(
+                                "v2_proj_integrity", lineno,
+                                f"projection of {_export_name_str(ty_ex)} in {_export_name_str(decl_ex)} "
+                                f"applied to non-inductive {res[1]}",
+                            )
                         elif res[0] == "ind" and res[1] != ty_ex:
                             add_finding(
                                 "v2_proj_integrity", lineno,
@@ -10956,6 +11098,12 @@ def validate_export_ndjson_strict(
                             )
                         elif arg_res[0] == "mismatch":
                             add_finding("v2_proj_integrity", lineno, str(arg_res[1]))
+                        elif arg_res[0] == "non_ind":
+                            add_finding(
+                                "v2_proj_integrity", lineno,
+                                f"application in {_export_name_str(decl_ex)} passes non-inductive "
+                                f"{arg_res[1]} where {_export_name_str(dom_res[1])} is expected",
+                            )
                         elif arg_res[0] == "ind" and arg_res[1] != dom_res[1]:
                             add_finding(
                                 "v2_proj_integrity", lineno,
@@ -10970,21 +11118,11 @@ def validate_export_ndjson_strict(
                     tstack.append((node[2], cid))
                     tstack.append((node[3], ctx_push(node[2], cid)))
                 elif nk == "letE":
+                    check_typed_value(
+                        node[2], node[3], cid,
+                        f"let binding in {_export_name_str(decl_ex)}", lineno,
+                    )
                     ty_res = peel_pi_type(node[2], 0)
-                    val_res = infer_scrut_inductive(node[3], cid)
-                    if ty_res[0] == "exhausted" or val_res[0] == "exhausted":
-                        add_finding(
-                            "v2_proj_integrity", lineno,
-                            f"let-binding type check in {_export_name_str(decl_ex)} exhausted fuel",
-                        )
-                    elif val_res[0] == "mismatch":
-                        add_finding("v2_proj_integrity", lineno, str(val_res[1]))
-                    elif ty_res[0] == "ind" and val_res[0] == "ind" and ty_res[1] != val_res[1]:
-                        add_finding(
-                            "v2_proj_integrity", lineno,
-                            f"let binding in {_export_name_str(decl_ex)} declares "
-                            f"{_export_name_str(ty_res[1])} but value has type {_export_name_str(val_res[1])}",
-                        )
                     pushed_ty = node[2]
                     if ty_res[0] != "ind":
                         vred = reduce_head(node[3])

@@ -1725,6 +1725,93 @@ x.defn('ok', nat, x.app(x.c('f'), x.c('axS1')))
 x.defn('ok2', nat, x.app(x.lam(s1, x.proj('S1', 0, x.bv(0))), x.app(x.c('S1.mk'), x.c('Nat.zero'))))
 expect('b3_well_typed_calls', x.raw())
 
+# ---------------- A3: reduced-lambda, decl/let parity, K-rec ----
+def opq3(x, n, ty, val):
+    x.recs.append({'opaque': {'name': x.name(n), 'levelParams': [], 'type': ty, 'value': val,
+                              'isUnsafe': False, 'all': [x.name(n)]}})
+# 1A: 2-arg curried lambda reduced before the S1 argument.
+x, nat, s1, s2, _ = b3_base(); ax3(x, 'ax', s2)
+x.defn('bad', nat, x.app(x.app(x.lam(nat, x.lam(s1, x.proj('S1', 0, x.bv(0)))), x.c('Nat.zero')), x.c('ax')))
+expect('a3_2arg_lam_s2', x.raw(), 'v2_proj_integrity')
+# 1B: let-wrapped lambda returning an S1-expecting function.
+x, nat, s1, s2, _ = b3_base(); ax3(x, 'ax', s2)
+x.defn('bad', nat, x.app(x.let(nat, x.c('Nat.zero'), x.lam(s1, x.proj('S1', 0, x.bv(0)))), x.c('ax')))
+expect('a3_let_lam_s2', x.raw(), 'v2_proj_integrity')
+# 1C: polymorphic identity wrapping an S1-expecting lambda.
+x, nat, s1, s2, _ = b3_base(); ax3(x, 'ax', s2); t1 = x.sort(x.succ(0))
+x.defn('polyId', x.pi(t1, x.pi(x.bv(0), x.bv(1))), x.lam(t1, x.lam(x.bv(0), x.bv(0))))
+x.defn('bad', nat, x.app(x.app(x.app(x.c('polyId'), x.pi(s1, nat)), x.lam(s1, x.proj('S1', 0, x.bv(0)))), x.c('ax')))
+expect('a3_poly_id_lam_s2', x.raw(), 'v2_proj_integrity')
+# 1D: dependent lambda `(fun (T : Type) (z : T) => proj S1 0 z) S1 ax`.
+x, nat, s1, s2, _ = b3_base(); ax3(x, 'ax', s2); t1 = x.sort(x.succ(0))
+x.defn('bad', nat, x.app(x.app(x.lam(t1, x.lam(x.bv(0), x.proj('S1', 0, x.bv(0)))), s1), x.c('ax')))
+expect('a3_dep_lam_s2', x.raw(), 'v2_proj_integrity')
+# 2A/2B: opaque declaring S1 whose value is an S2 axiom or S2 ctor.
+x, nat, s1, s2, _ = b3_base(); ax3(x, 'ax', s2)
+opq3(x, 'lieOp', s1, x.c('ax'))
+x.defn('bad', nat, x.proj('S1', 0, x.c('lieOp')))
+expect('a3_lie_opaque_ax', x.raw(), 'v2_proj_integrity')
+x, nat, s1, s2, mk2 = b3_base()
+opq3(x, 'lieOp', s1, mk2)
+x.defn('bad', nat, x.proj('S1', 0, x.c('lieOp')))
+expect('a3_lie_opaque_ctor', x.raw(), 'v2_proj_integrity')
+# 2C/2D/2E/2F/2G: function-typed decl/opaque/let domain and return lies.
+x, nat, s1, s2, _ = b3_base(); mk1 = x.app(x.c('S1.mk'), x.c('Nat.zero'))
+x.defn('lieFn', x.pi(s1, nat), x.lam(s2, x.proj('S2', 0, x.bv(0))))
+x.defn('bad', nat, x.app(x.c('lieFn'), mk1))
+expect('a3_def_fn_domain_lie', x.raw(), 'v2_proj_integrity')
+x, nat, s1, s2, mk2 = b3_base()
+opq3(x, 'lieRet', x.pi(nat, s1), x.lam(nat, mk2))
+x.defn('bad', nat, x.proj('S1', 0, x.app(x.c('lieRet'), x.c('Nat.zero'))))
+expect('a3_opaque_fn_ret_lie', x.raw(), 'v2_proj_integrity')
+x, nat, s1, s2, _ = b3_base(); mk1 = x.app(x.c('S1.mk'), x.c('Nat.zero'))
+x.defn('bad', nat, x.let(x.pi(s1, nat), x.lam(s2, x.proj('S2', 0, x.bv(0))), x.app(x.bv(0), mk1)))
+expect('a3_let_fn_domain_lie', x.raw(), 'v2_proj_integrity')
+x, nat, s1, s2, _ = b3_base(); mk1 = x.app(x.c('S1.mk'), x.c('Nat.zero'))
+x.defn('fS2', x.pi(s2, nat), x.lam(s2, x.proj('S2', 0, x.bv(0))))
+x.defn('lieAlias', x.pi(s1, nat), x.c('fS2'))
+x.defn('bad', nat, x.app(x.c('lieAlias'), mk1))
+expect('a3_def_fn_alias_lie', x.raw(), 'v2_proj_integrity')
+x, nat, s1, s2, _ = b3_base(); mk1 = x.app(x.c('S1.mk'), x.c('Nat.zero')); t1 = x.sort(x.succ(0))
+x.defn('FnTy', t1, x.pi(s1, nat))
+x.defn('lieFn', x.c('FnTy'), x.lam(s2, x.proj('S2', 0, x.bv(0))))
+x.defn('bad', nat, x.app(x.c('lieFn'), mk1))
+expect('a3_def_fn_tyalias_lie', x.raw(), 'v2_proj_integrity')
+# 3A/3B: literals, lambdas, and sorts passed to S1 param or let-bound as S1.
+for lbl, mkv in (
+    ('nat', lambda x, nat: x.e('natVal', '0')),
+    ('str', lambda x, nat: x.e('strVal', 'hi')),
+    ('lam', lambda x, nat: x.lam(nat, x.bv(0))),
+    ('sort', lambda x, nat: x.sort(x.succ(0))),
+):
+    x, nat, s1, _, _ = b3_base()
+    x.defn('f', x.pi(s1, nat), x.lam(s1, x.proj('S1', 0, x.bv(0))))
+    x.defn('bad', nat, x.app(x.c('f'), mkv(x, nat)))
+    expect('a3_app_non_ind_' + lbl, x.raw(), 'v2_proj_integrity')
+    x, nat, s1, _, _ = b3_base()
+    x.defn('bad', nat, x.let(s1, mkv(x, nat), x.proj('S1', 0, x.bv(0))))
+    expect('a3_let_non_ind_' + lbl, x.raw(), 'v2_proj_integrity')
+# 6: Bool.rec with illegal K-like reduction or flagged recursor.
+for lbl, kflag, uflag in (('k_true', True, False), ('flagged', False, True)):
+    x = Exp(); t1 = x.sort(x.succ(0)); b = x.c('Bool')
+    bf, bt = x.name('Bool.false'), x.name('Bool.true')
+    x.ind('Bool', t1, [('Bool.false', b, 0), ('Bool.true', b, 0)], rec=[{
+        'name': x.name('Bool.rec'), 'levelParams': [], 'type': t1, 'all': [x.name('Bool')],
+        'numParams': 0, 'numIndices': 0, 'numMotives': 1, 'numMinors': 2,
+        'rules': [{'ctor': bf, 'nfields': 0, 'rhs': x.c('Bool.false')},
+                  {'ctor': bt, 'nfields': 0, 'rhs': x.c('Bool.true')}],
+        'k': kflag, 'isUnsafe': uflag,
+    }])
+    expect('a3_bool_rec_' + lbl, x.raw(), 'v2_malformed_rec_rules')
+# Positive control: well-typed function defs, opaques, and let-functions.
+x, nat, s1, _, _ = b3_base(); mk1 = x.app(x.c('S1.mk'), x.c('Nat.zero')); t1 = x.sort(x.succ(0))
+x.defn('FnTy', t1, x.pi(s1, nat))
+x.defn('okFn', x.c('FnTy'), x.lam(s1, x.proj('S1', 0, x.bv(0))))
+opq3(x, 'okRet', x.pi(nat, s1), x.lam(nat, mk1))
+x.defn('okLet', nat, x.let(x.pi(s1, nat), x.lam(s1, x.proj('S1', 0, x.bv(0))),
+                           x.app(x.bv(0), x.app(x.c('okRet'), x.c('Nat.zero')))))
+expect('a3_well_typed_controls', x.raw())
+
 # ---------------- Real lean4export prefix: 0 findings, low latency --------
 real = open(sys.argv[1], 'rb').read()
 best = min((lambda t: (ct.validate_export_ndjson_strict(real), time.monotonic() - t)[1])(time.monotonic()) for _ in range(3))
@@ -1756,6 +1843,8 @@ private def runNdjsonAndStageTests (tmpDir : System.FilePath) : IO Unit := do
     "{\"in\":11,\"str\":{\"pre\":0,\"str\":\"lit0\"}}",
     "{\"in\":12,\"str\":{\"pre\":0,\"str\":\"str0\"}}",
     "{\"in\":13,\"num\":{\"pre\":10,\"i\":1}}",
+    "{\"in\":14,\"str\":{\"pre\":0,\"str\":\"Nat\"}}",
+    "{\"in\":15,\"str\":{\"pre\":0,\"str\":\"String\"}}",
     "{\"il\":1,\"succ\":0}",
     "{\"il\":2,\"param\":5}",
     "{\"il\":3,\"succ\":2}",
@@ -1770,11 +1859,15 @@ private def runNdjsonAndStageTests (tmpDir : System.FilePath) : IO Unit := do
     "{\"ie\":8,\"natVal\":\"0\"}",
     "{\"ie\":9,\"natVal\":\"10\"}",
     "{\"ie\":10,\"strVal\":\"\\\\ud800 \\uD83D\\uDE00 \\\\\\\\ud800\"}",
+    "{\"ie\":11,\"const\":{\"name\":14,\"us\":[]}}",
+    "{\"ie\":12,\"const\":{\"name\":15,\"us\":[]}}",
     "{\"inductive\":{\"types\":[{\"name\":1,\"levelParams\":[],\"type\":0,\"numParams\":0,\"numIndices\":0,\"all\":[1],\"ctors\":[2,3],\"numNested\":0,\"isRec\":false,\"isUnsafe\":false,\"isReflexive\":false}],\"ctors\":[{\"name\":2,\"levelParams\":[],\"type\":1,\"induct\":1,\"cidx\":0,\"numParams\":0,\"numFields\":0,\"isUnsafe\":false},{\"name\":3,\"levelParams\":[],\"type\":1,\"induct\":1,\"cidx\":1,\"numParams\":0,\"numFields\":0,\"isUnsafe\":false}],\"recs\":[{\"name\":4,\"levelParams\":[],\"type\":0,\"all\":[1],\"numParams\":0,\"numIndices\":0,\"numMotives\":1,\"numMinors\":2,\"rules\":[{\"ctor\":2,\"nfields\":0,\"rhs\":1},{\"ctor\":3,\"nfields\":0,\"rhs\":1}],\"k\":false,\"isUnsafe\":false}]}}",
     "{\"inductive\":{\"types\":[{\"name\":6,\"levelParams\":[],\"type\":0,\"numParams\":0,\"numIndices\":0,\"all\":[6],\"ctors\":[7],\"numNested\":0,\"isRec\":false,\"isUnsafe\":false,\"isReflexive\":false}],\"ctors\":[{\"name\":7,\"levelParams\":[],\"type\":4,\"induct\":6,\"cidx\":0,\"numParams\":0,\"numFields\":1,\"isUnsafe\":false}],\"recs\":[{\"name\":8,\"levelParams\":[],\"type\":0,\"all\":[6],\"numParams\":0,\"numIndices\":0,\"numMotives\":1,\"numMinors\":1,\"rules\":[{\"ctor\":7,\"nfields\":1,\"rhs\":2}],\"k\":false,\"isUnsafe\":false}]}}",
+    "{\"axiom\":{\"name\":14,\"levelParams\":[],\"type\":0,\"isUnsafe\":false}}",
+    "{\"axiom\":{\"name\":15,\"levelParams\":[],\"type\":0,\"isUnsafe\":false}}",
     "{\"def\":{\"name\":10,\"levelParams\":[],\"type\":5,\"value\":7,\"hints\":\"abbrev\",\"safety\":\"safe\",\"all\":[10]}}",
-    "{\"def\":{\"name\":11,\"levelParams\":[],\"type\":1,\"value\":8,\"hints\":{\"regular\":1},\"all\":[11]}}",
-    "{\"thm\":{\"name\":12,\"levelParams\":[],\"type\":1,\"value\":10,\"all\":[12]}}"
+    "{\"def\":{\"name\":11,\"levelParams\":[],\"type\":11,\"value\":8,\"hints\":{\"regular\":1},\"all\":[11]}}",
+    "{\"thm\":{\"name\":12,\"levelParams\":[],\"type\":12,\"value\":10,\"all\":[12]}}"
   ]
   assertNdjsonPass tmpDir "v3_v5_benign_ref" benignRef
 
