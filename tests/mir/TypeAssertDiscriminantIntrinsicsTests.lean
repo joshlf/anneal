@@ -529,7 +529,9 @@ theorem tad_lifted_companions :
     type_of% lmTad_honest_unsupported_hook_companions ∧
     type_of% mrTad_case63_tree_borrows_causality ∧
     type_of% lmTad_case63_tree_borrows_causality ∧
-    type_of% lmTad_f2_assert_split_nonvacuity :=
+    type_of% lmTad_f2_assert_split_nonvacuity ∧
+    type_of% mrTad_ub_reason_locks_complete ∧
+    type_of% lmTad_ub_reason_locks_complete :=
   ⟨mrTad_ub_and_abort_reason_locks,
    mrTad_f16_null_fnPtr_and_nonZero_companion,
    mrTad_f16_decodeDiscriminant_vs_typeDecode_companion,
@@ -544,7 +546,23 @@ theorem tad_lifted_companions :
    lmTad_honest_unsupported_hook_companions,
    mrTad_case63_tree_borrows_causality,
    lmTad_case63_tree_borrows_causality,
-   lmTad_f2_assert_split_nonvacuity⟩
+   lmTad_f2_assert_split_nonvacuity,
+   mrTad_ub_reason_locks_complete,
+   lmTad_ub_reason_locks_complete⟩
+
+/-- **Every UB verdict on every gated cell is reason-locked in BOTH modes**: for each mode and each
+cell where Trusted reports UB, if the cell is MR-gated then MiniRust stops with the exact expected
+reason (and the real MR observer agrees), and if it is LM-gated then vendored Miri raises the
+expected reason (and the real LM observer agrees). -/
+theorem tad_all_gated_ub_cells_reason_locked (tb : Bool) (idx : Nat) (hi : idx < tadCaseCount)
+    (hu : tadTrustedObserve tb idx = .undefinedBehavior) :
+    (mrGateIdx idx = true → mrUbCellOk tb idx = true) ∧
+    (lmGateIdx idx = true → lmUbCellOk tb idx = true) := by
+  rw [tadTrustedObserve_cell tb idx hi] at hu
+  exact ⟨fun hg => mrTad_ub_reason_locks_complete.2 tb idx
+      (mrTad_ub_reason_locks_complete.1 tb idx hi hg hu),
+    fun hg => lmTad_ub_reason_locks_complete.2 tb idx
+      (lmTad_ub_reason_locks_complete.1 tb idx hi hg hu)⟩
 
 /-! ## §3. Comprehensive `run_cmd` Anti-Forgery, Mutual Isolation, Reachability, & Axiom Audit -/
 
@@ -697,6 +715,8 @@ run_cmd do
   let lmProtDisabled ← elabT (← `(tadCase63ProtectedDisabledU tadSetupCase63U true))
   let lmNonVac53 ← elabT (← `(lmAssertSplitNonVacuousU true 53))
   let lmNonVac94 ← elabT (← `(lmAssertSplitNonVacuousU false 94))
+  let mrUbCell63 ← elabT (← `(mrUbCellOk true 63))
+  let lmUbCell111 ← elabT (← `(lmUbCellOkU true 111))
   let lmRealObs (tb : Bool) (i : Nat) : Expr :=
     mkApp2 (mkConst (lmNs ++ `lmTadObserve)) (toExpr tb) (mkNatLit i)
   let assertBundleMrPosVal ← liftTermElabM <| MetaM.run' <| do
@@ -757,7 +777,11 @@ run_cmd do
       eqCtl "LM F2 case 53 non-vacuity (reason + valid-fill control) forged as false"
         `lmF2NonVac53 boolTy lmNonVac53 (toExpr false) (toExpr true),
       eqCtl "LM F2 case 94 Box<u32> non-vacuity (uninit UB + live-ptr valid control) forged as false"
-        `lmF2NonVac94 boolTy lmNonVac94 (toExpr false) (toExpr true) ]
+        `lmF2NonVac94 boolTy lmNonVac94 (toExpr false) (toExpr true),
+      eqCtl "MR UB cell 63 (MachTB exact reason + observer consistency) forged as false"
+        `mrUbCell63Tb boolTy mrUbCell63 (toExpr false) (toExpr true),
+      eqCtl "LM UB cell 111 (treeBorrows UAF reason + observer consistency) forged as false"
+        `lmUbCell111Tb boolTy lmUbCell111 (toExpr false) (toExpr true) ]
 
   let savedEnv ← getEnv
   let tryKernelAdd (d : Declaration) : CoreM (Option String) := do
@@ -792,7 +816,7 @@ run_cmd do
     | none => honestCount := honestCount + 1
     | some msg =>
       throwError "anti-forgery FAILURE: kernel rejected honest twin for {label}: {msg}"
-  unless rejectedCount ≥ 34 && rejectedCount == honestCount do
+  unless rejectedCount ≥ 36 && rejectedCount == honestCount do
     throwError "anti-forgery audit vacuous: rejected={rejectedCount}, honest={honestCount}"
 
   -- 2. MUTUAL 3-WAY IMPORT ISOLATION across Bundle, MR, and LM — over the full TRANSITIVE

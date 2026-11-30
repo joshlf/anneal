@@ -853,6 +853,62 @@ theorem mrTad_case63_tree_borrows_causality :
     mrRawStop true mrProg114 = some (.ub "dereferencing pointer outside the bounds of its allocation") := by
   refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;> kernel_rfl
 
+/-- Every MR-gated cell whose frozen verdict is UB in some mode (computed, not assumed: see
+`mrTad_ub_reason_locks_complete`). -/
+def mrUbCells : List Nat := [29, 61, 62, 63, 68, 98, 103, 104, 114]
+
+/-- The MiniRust program whose raw `Stop` carries the UB of each MR UB cell: the fixture program
+itself for discriminant cells, and the post-check `mrDivergingPassProg` that `mrCheckValidityM`
+executes for the accepted diverging assertion (`29`). Evidence only. -/
+def mrUbProg? (idx : Nat) : Option Program :=
+  if idx == 29 then some mrDivergingPassProg else mrTadProg? idx
+
+/-- Exact expected MiniRust UB reason per MR UB cell and mode (`63` basic is NOT UB). -/
+def mrUbReasonOk (tb : Bool) (idx : Nat) (s : Option Stop) : Bool :=
+  let exact (msg : String) : Bool := match s with | some (.ub m) => m == msg | _ => false
+  match idx with
+  | 29 => exact "return from an intrinsic where caller did not specify next block"
+  | 61 | 62 | 68 | 98 => exact "ValueExpr::GetDiscriminant encountered invalid discriminant."
+  | 63 =>
+    if tb then exact "Tree Borrows: foreign read of protected Unique reference"
+    else match s with | some .machineStop => true | _ => false
+  | 103 => exact "Getting the discriminant of a place based on a misaligned pointer."
+  | 104 => exact "dereferencing pointer without provenance"
+  | 114 => exact "dereferencing pointer outside the bounds of its allocation"
+  | _ => false
+
+/-- Per-cell check: exact reason, AND the raw `Stop` is consistent with the REAL observer
+(`mrTadObserve tb idx = .ub` exactly when the raw stop is UB). -/
+def mrUbCellOk (tb : Bool) (idx : Nat) : Bool :=
+  match mrUbProg? idx with
+  | none => false
+  | some p =>
+    let s := mrRawStop tb p
+    mrUbReasonOk tb idx s &&
+    (match s with
+     | some (.ub _) => mrTadObserve tb idx == .ub
+     | _ => mrTadObserve tb idx != .ub)
+
+/-- **Complete MiniRust UB reason locks (both modes)**: (1) every MR-gated cell whose frozen
+verdict is UB in either mode is in `mrUbCells` (no UB cell escapes a reason lock); (2) on every such
+cell, in BOTH `Mach` and `MachTB`, unmodified `MiniRustSpec.Interp` stops with the EXACT expected
+reason and the real observer agrees with the raw stop. -/
+theorem mrTad_ub_reason_locks_complete :
+    (∀ tb idx, idx < tadCaseCount → mrGateIdx idx = true →
+      cellOf (tadExpectedV06 tb) idx = .undefinedBehavior → idx ∈ mrUbCells) ∧
+    (∀ tb idx, idx ∈ mrUbCells → mrUbCellOk tb idx = true) := by
+  have hC : (allTbModes.all fun tb => (List.range tadCaseCount).all fun idx =>
+      !(mrGateIdx idx && decide (cellOf (tadExpectedV06 tb) idx = .undefinedBehavior)) ||
+        decide (idx ∈ mrUbCells)) = true := by decide +kernel
+  have hR : (allTbModes.all fun tb => mrUbCells.all fun idx => mrUbCellOk tb idx) = true := by
+    kernel_rfl
+  refine ⟨fun tb idx hi hg hu => ?_, fun tb idx hm => ?_⟩
+  · have h1 := List.all_eq_true.mp hC tb (allTbModes_complete tb)
+    have h2 := List.all_eq_true.mp h1 idx (List.mem_range.mpr hi)
+    simp only [hg, hu, decide_true, Bool.and_self, Bool.not_true, Bool.false_or] at h2
+    exact of_decide_eq_true h2
+  · exact List.all_eq_true.mp (List.all_eq_true.mp hR tb (allTbModes_complete tb)) idx hm
+
 /-- **F16 Companion 1 — Null `fn()` pointer difference (`case 37`)**:
 In pinned MiniRust `d821c6e3`, `Type.decodeM (.Ptr .FnPtr)` decodes 8 zero bytes to a null function
 pointer AND `checkValueM` accepts it (`checkPtrM` constrains only safe pointers `Ref`/`Box`),
@@ -1029,7 +1085,8 @@ run_cmd do
       `Trusted.Rustc.V2026_06_01.MirSemantics.stepMirFn,
       `Trusted.Rustc.V2026_08_01.MirSemantics.stepMirFn,
       -- Causal controls are evidence only and must never feed the observer.
-      ns ++ `mrProg63With] do
+      ns ++ `mrProg63With, ns ++ `mrUbProg?, ns ++ `mrUbReasonOk, ns ++ `mrUbCellOk,
+      ns ++ `mrUbCells] do
     if mrReach.contains forbidden then
       throwError "anti-contamination violation: mrTadObserve references forbidden {forbidden}"
   -- Every TAD fixture program on the observation path must be reached (all 19, no silent bypass).

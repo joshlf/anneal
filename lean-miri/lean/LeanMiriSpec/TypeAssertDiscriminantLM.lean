@@ -1610,12 +1610,15 @@ def tadCase63ProtectedDisabled (setup : LmState → Except LmFailure (Array (OpT
   | .error _ => false
 
 /-- Expected `ValidityVisitor.visit` rejection reason for each `assertSplit` cell:
-- exact `never value` at the exact `!` field path for `26/28/31`;
-- exact `encountered a null reference` for `36/43`;
-- exact `Validity.checkScalar` `invalidScalarBits` error on `0` vs `1..=255` at the exact field path
-  for `35` (`NonZero<u8>`) and `38` (`(u32, NonZero<u8>)`) — no loose prefix matching!;
-- exact `InvalidUninitBytes` (`AllocError.invalidUninitBytes`) from vendored `readImmediate` for
-  every uninit-fill cell (`48/53/56/92/93/94`). -/
+- exact `never value` message at the exact `!` field path for `26/28/31`;
+- exact `encountered a null reference` message for `36/43`;
+- the exact `NonZero<u8>` FIELD PATH prefix (`validation.0: ` for `35`, `validation.1.0: ` for
+  `38`). NOTE: the remainder of these messages is a `reprStr` of the structured
+  `ValidityError.failure (.invalidScalarBits 0 …)` that the kernel cannot normalize, so it is a
+  PREFIX check here; the structured `Validity.checkScalar` result itself is pinned separately (on a
+  synthetic scalar) by `lmTad_nonzero_checkScalar_structured`;
+- the `InvalidUninitBytes: ` PREFIX (vendored `readImmediate` uninit failure) for every uninit-fill
+  cell (`48/53/56/92/93/94`), again because the `AllocError` payload is a `reprStr`. -/
 def lmAssertSplitReasonOk (r : Except StepError Unit) : Nat → Bool
   | 26 => r == .error (.undefinedBehavior "validation: never value")
   | 28 | 31 => r == .error (.undefinedBehavior "validation.1: never value")
@@ -1801,6 +1804,41 @@ def lmTadRawErr (tb : Bool) : Nat → Option StepError
   | 114 => tadRunArrOrderingRawErr tb 2
   | _ => none
 
+/-- Every LM-gated cell whose frozen verdict is UB in some mode (computed, not assumed: see
+`lmTad_ub_reason_locks_complete`). -/
+def lmUbCells : List Nat :=
+  [29, 61, 62, 63, 64, 68, 78, 79, 80, 81, 82, 84, 87, 89, 98, 100, 101, 103, 104, 108, 111, 114]
+
+/-- Expected vendored UB reason per LM UB cell, in EITHER mode (exact message where the message is
+a literal; a fixed prefix where the vendored message embeds a `reprStr` payload; `63` basic is not
+UB and has no error). -/
+def lmUbReasonOk (tb : Bool) (idx : Nat) (r : Option StepError) : Bool :=
+  let exact (msg : String) : Bool := match r with | some (.undefinedBehavior s) => s == msg | _ => false
+  let pre (p : String) : Bool := match r with | some (.undefinedBehavior s) => s.startsWith p | _ => false
+  match idx with
+  | 29 => exact "entering unreachable code after diverging intrinsic returned"
+  | 61 => exact "InvalidTag(no declared discriminant)"
+  | 62 | 68 => exact "InvalidTag(outside valid range)"
+  | 63 => if tb then pre "Tree Borrows read failed: " else r.isNone
+  | 64 => exact "UninhabitedEnumVariantRead(None)"
+  | 78 | 79 | 80 | 81 | 82 | 84 => exact "float_to_int_unchecked value cannot be represented in target type"
+  | 87 => exact "intrinsic argument count mismatch"
+  | 89 | 98 => pre "InvalidUninitBytes: "
+  | 100 | 101 | 104 => exact "DanglingIntPointer (null reference)"
+  | 103 | 108 => exact "AlignmentCheckFailed"
+  | 111 => pre "PointerUseAfterFree: "
+  | 114 => pre "PointerOutOfBounds: "
+  | _ => false
+
+/-- Per-cell check: expected reason, AND the evidence-only raw-error fixture is CONSISTENT with the
+REAL observer (`tadObsOfStepError err = lmTadObserve tb idx` when an error is raised; otherwise the
+observer is not UB) — so `lmTadRawErr` cannot silently drift from `lmTadObserve`'s fixtures. -/
+def lmUbCellOk (tb : Bool) (idx : Nat) : Bool :=
+  lmUbReasonOk tb idx (lmTadRawErr tb idx) &&
+  (match lmTadRawErr tb idx with
+   | some e => tadObsOfStepError e == lmTadObserve tb idx
+   | none => lmTadObserve tb idx != .ub)
+
 /-! ## §6. Kernel-Checked `unroll_loops` Twins (`eq_src` Back to Unmodified Vendored Miri) -/
 
 /-- Construct a singleton `ProvenanceMap` directly via `constructor`, matching the RHS of
@@ -1912,6 +1950,7 @@ unroll_loops lmTadRawErrU := lmTadRawErr fuel 0
   with tadEvalIntrinsicRawErrU, tadRunWithSetupRawErrU, tadSetupAllocPtrU, tadSetupCase63U,
     tadRunArrOrderingRawErrU, tadRunFloatToIntRawErrU, tadRunDiscrIntPtrRawErrU,
     lmAllocateU, lmStoreU, lmDeallocateU
+unroll_loops lmUbCellOkU := lmUbCellOk fuel 0 with lmTadRawErrU, lmTadObserveU
 
 /-! ## §7. Correspondence Theorems, Side Checks, Mode Sensitivity, & F1/F2/F10/F18 Companions -/
 
@@ -2179,6 +2218,28 @@ theorem lmTad_ub_reason_locks :
   refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   all_goals kernel_rfl
 
+/-- **Complete LeanMiri UB reason locks (BOTH modes) with observer consistency**:
+(1) every LM-gated cell whose frozen verdict is UB in either mode is in `lmUbCells`;
+(2) on every such cell, in BOTH `basic` and `treeBorrows`, unmodified vendored Miri raises the
+expected UB reason (`lmUbReasonOk`), and the evidence-only raw-error fixture classifies exactly as
+the REAL observer `lmTadObserve` (no fixture drift between the reason locks and the authority). -/
+theorem lmTad_ub_reason_locks_complete :
+    (∀ tb idx, idx < tadCaseCount → lmGateIdx idx = true →
+      cellOf (tadExpectedV06 tb) idx = .undefinedBehavior → idx ∈ lmUbCells) ∧
+    (∀ tb idx, idx ∈ lmUbCells → lmUbCellOk tb idx = true) := by
+  have hC : (allTbModes.all fun tb => (List.range tadCaseCount).all fun idx =>
+      !(lmGateIdx idx && decide (cellOf (tadExpectedV06 tb) idx = .undefinedBehavior)) ||
+        decide (idx ∈ lmUbCells)) = true := by decide +kernel
+  rw [lmUbCellOkU.eq_src]
+  have hR : (allTbModes.all fun tb => lmUbCells.all fun idx => lmUbCellOkU tb idx) = true := by
+    kernel_rfl
+  refine ⟨fun tb idx hi hg hu => ?_, fun tb idx hm => ?_⟩
+  · have h1 := List.all_eq_true.mp hC tb (allTbModes_complete tb)
+    have h2 := List.all_eq_true.mp h1 idx (List.mem_range.mpr hi)
+    simp only [hg, hu, decide_true, Bool.and_self, Bool.not_true, Bool.false_or] at h2
+    exact of_decide_eq_true h2
+  · exact List.all_eq_true.mp (List.all_eq_true.mp hR tb (allTbModes_complete tb)) idx hm
+
 /-- **Exact structured `Validity.checkScalar` witness for `NonZero<u8>` (`35`/`38`)**:
 Directly executes unmodified vendored `Miri.Memory.Validity.checkScalar` on `0` vs `1` against
 `1..=255`, proving `0` produces the exact structured `ValidityError.failure (.invalidScalarBits 0 …)`
@@ -2297,6 +2358,7 @@ run_cmd do
   for forbidden in [ns ++ `tadSetupCase63Control, ns ++ `tadCase63ProtectedDisabled,
       ns ++ `lmAssertSplitReasonOk, ns ++ `lmAssertSplitValidControl?, ns ++ `lmAssertSplitNonVacuous,
       ns ++ `lmTadValidateLivePtr, ns ++ `lmTadRawErr, ns ++ `tadEvalIntrinsicRawErr,
+      ns ++ `lmUbReasonOk, ns ++ `lmUbCellOk, ns ++ `lmUbCells,
       ns ++ `lmCheckAssertSplitCell, ns ++ `lmAssertSplitSpec] do
     if lmReach.contains forbidden then
       throwError "anti-contamination violation: lmTadObserve references evidence-only {forbidden}"
