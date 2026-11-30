@@ -8,6 +8,7 @@
 
 import Lean.Elab.Command
 import Lean.Util.CollectAxioms
+import Lean.Replay
 import Anneal.Diag.ConcreteRefuteV2026
 
 /-!
@@ -86,7 +87,10 @@ Exercises `Anneal.Diag.ConcreteRefuteV2026` over genuine `V2026_06_01`
      from callee blocks, split-brain callee-spoofing rejection, and
      callee-mutant `EnvelopeTheorem` refutation.
 6. **Self-Tested Trailing `run_cmd` Axiom, Hygiene & Transitive-Source Gate**:
-   - Self-tests 20 independent detectors (including real `withoutModifyingEnv`
+   - Kernel-replays every constant of BOTH modules in a fresh environment built
+     from each module's own imports (`Lean.Kernel.Environment.replay`), so a
+     declaration admitted under `set_option debug.skipKernelTC true` cannot pass.
+   - Self-tests 21 independent detectors (including real `withoutModifyingEnv`
      + `addDecl` + `auditConst` probes for `sorryAx`, `Lean.ofReduceNat`,
      `Lean.ofReduceBool`, `Lean.trustCompiler`, real `V2026_08_01`
      `checkNoLeanModule` probe, and AST-type-checked `isGeneratedThm` tested
@@ -419,7 +423,7 @@ def clampAddAdmitNormal :
   h_callees_wf := rfl
   h_arity := rfl
   h_args_ty := ⟨u32Val_valid rfl, u32Val_valid rfl, True.intro⟩
-  h_root := rootEntryMemoryFor_initMemoryOfBody rfl
+  h_root := rootEntryMemoryFor_initMemoryOfBody rfl True.intro
   h_pre := ⟨10, 32, Nat.le_of_ble_eq_true rfl, Nat.le_of_ble_eq_true rfl, rfl⟩
   h_exec := rfl
   h_post := ⟨rfl, fun x y hArgs => by
@@ -447,7 +451,7 @@ def clampAddAdmitOverflow :
   h_callees_wf := rfl
   h_arity := rfl
   h_args_ty := ⟨u32Val_valid rfl, u32Val_valid rfl, True.intro⟩
-  h_root := rootEntryMemoryFor_initMemoryOfBody rfl
+  h_root := rootEntryMemoryFor_initMemoryOfBody rfl True.intro
   h_pre := ⟨u32MaxBits, 5, Nat.le_of_ble_eq_true rfl, Nat.le_of_ble_eq_true rfl, rfl⟩
   h_exec := rfl
   h_post := ⟨rfl, fun x y hArgs => by
@@ -471,7 +475,7 @@ def clampAddDualPolarWrongRet :
       (initMemoryOfBody clampAddGood) (u32Val 43) (initMemoryOfBody clampAddGood)
       [⟨.inr (.inl (.emit (.event 0))), PUnit.unit⟩]
       rfl rfl rfl ⟨u32Val_valid rfl, u32Val_valid rfl, True.intro⟩
-      (rootEntryMemoryFor_initMemoryOfBody (body := clampAddMutWrongRet) rfl)
+      (rootEntryMemoryFor_initMemoryOfBody (body := clampAddMutWrongRet) rfl True.intro)
       clampAddAdmitNormal.h_pre rfl
       (fun hPost => u32Val_ne_of_beq_false (a := 43) (b := 42) rfl
         (hPost.2 10 32 rfl))
@@ -532,7 +536,7 @@ theorem test_clampAdd_dualPolar_pure :
     (retVal' := u32Val 43) (mem₁' := initMemoryOfBody clampAddGood)
     (trMut := [⟨.inr (.inl (.emit (.event 0))), PUnit.unit⟩])
     rfl rfl ⟨u32Val_valid rfl, u32Val_valid rfl, True.intro⟩
-    (rootEntryMemoryFor_initMemoryOfBody (body := clampAddMutWrongRet) rfl)
+    (rootEntryMemoryFor_initMemoryOfBody (body := clampAddMutWrongRet) rfl True.intro)
     rfl hBad
   have hRetDich := spec_distinguishes_mutant_returnDichotomy clampAddAdmitNormal
     (bodyMut := clampAddMutWrongRet) (fuelMut := 16)
@@ -1029,7 +1033,7 @@ def loopAccumAdmitDeclared :
   h_callees_wf := rfl
   h_arity := rfl
   h_args_ty := ⟨u32Val_valid rfl, True.intro⟩
-  h_root := rootEntryMemoryFor_initMemoryOfBody rfl
+  h_root := rootEntryMemoryFor_initMemoryOfBody rfl True.intro
   h_pre := rfl
   h_exec := loopAccumGood_exec
   h_post := ⟨⟨u32Val 6, rfl⟩, ⟨u32Val 3, rfl⟩, True.intro⟩
@@ -1107,7 +1111,7 @@ theorem test_kani5238_dropped_loop_invariant_pure :
     (retVal' := .aggregate 0 [u32Val 3, u32Val 3])
     (mem₁' := initMemoryOfBody loopAccumGood) (trMut := loopTrace3)
     rfl rfl ⟨u32Val_valid rfl, True.intro⟩
-    (rootEntryMemoryFor_initMemoryOfBody (body := loopAccumMutDroppedInv) rfl)
+    (rootEntryMemoryFor_initMemoryOfBody (body := loopAccumMutDroppedInv) rfl True.intro)
     loopAccumMutDroppedInv_exec hLoweredOk hDroppedBad
   have hGap := kani5238_dropped_clause_adequacy_gap
     loopAccumAdmitDeclared hDroppedMem hLoweredSub
@@ -1115,7 +1119,7 @@ theorem test_kani5238_dropped_loop_invariant_pure :
     (retVal' := .aggregate 0 [u32Val 3, u32Val 3])
     (mem₁' := initMemoryOfBody loopAccumGood) (trMut := loopTrace3)
     rfl rfl ⟨u32Val_valid rfl, True.intro⟩
-    (rootEntryMemoryFor_initMemoryOfBody (body := loopAccumMutDroppedInv) rfl)
+    (rootEntryMemoryFor_initMemoryOfBody (body := loopAccumMutDroppedInv) rfl True.intro)
     loopAccumMutDroppedInv_exec hLoweredOk hDroppedBad
   have hNotEnv :
       ¬ EnvelopeTheorem
@@ -1237,7 +1241,7 @@ def readRefCleanAdmitFrame :
   h_callees_wf := rfl
   h_arity := rfl
   h_args_ty := ⟨mutRefU32_valid _, mutRefU32_valid _, True.intro⟩
-  h_root := ⟨⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩, rfl, rfl⟩
+  h_root := ⟨⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩, rfl, rfl, True.intro⟩
   h_pre := ⟨rfl, rfl⟩
   h_exec := rfl
   h_post := ⟨rfl, rfl⟩
@@ -1255,7 +1259,7 @@ def readRefMutAdmitWeak :
   h_callees_wf := rfl
   h_arity := rfl
   h_args_ty := ⟨mutRefU32_valid _, mutRefU32_valid _, True.intro⟩
-  h_root := ⟨⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩, rfl, rfl⟩
+  h_root := ⟨⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩, rfl, rfl, True.intro⟩
   h_pre := ⟨rfl, rfl⟩
   h_exec := rfl
   h_post := rfl
@@ -1318,7 +1322,7 @@ theorem test_veil226_ambient_frame_non_vacuity_pure :
     (bodyMut := readRefCorruptAmbientMut) (fuelMut := 8)
     (mem₁' := ambientCorruptedMem) (trMut := [])
     rfl rfl ⟨mutRefU32_valid _, mutRefU32_valid _, True.intro⟩
-    ⟨⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩, rfl, rfl⟩ rfl hFrameBad
+    ⟨⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩, rfl, rfl, True.intro⟩ rfl hFrameBad
   have hNotEnv :
       ¬ EnvelopeTheorem
           (mkEnvelope v2026ConcreteExecModel
@@ -1376,7 +1380,7 @@ def addOneAdmitWitness :
   h_callees_wf := rfl
   h_arity := rfl
   h_args_ty := ⟨u32Val_valid rfl, True.intro⟩
-  h_root := rootEntryMemoryFor_initMemoryOfBody rfl
+  h_root := rootEntryMemoryFor_initMemoryOfBody rfl True.intro
   h_pre := ⟨rfl, rfl⟩
   h_exec := rfl
   h_post := ⟨rfl, rfl⟩
@@ -1388,7 +1392,7 @@ def addOneStatelessAdmitWitness :
       (fun _ _ r _ => r = u32Val 42) :=
   ConcreteAdmitWitness.ofStateless 8 [u32Val 41] (u32Val 42)
     (initMemoryOfBody addOneGoodSilent) []
-    rfl rfl rfl rfl ⟨u32Val_valid rfl, True.intro⟩ rfl rfl rfl
+    rfl rfl rfl rfl ⟨u32Val_valid rfl, True.intro⟩ rfl rfl rfl True.intro
 
 private def addOnePostBorrows (bs : List BorrowEntry) : List BorrowEntry :=
   disableFrameBorrows (invalidateConflictingBorrows bs 0 .none 0) 0 2
@@ -1604,7 +1608,7 @@ theorem test_assuranceConservation_v2026_live_bridges :
           hAb hExec4
         cases hEq
     · exact Or.inl ⟨([u32Val 41], initMemoryOfBody addOneGoodSilent),
-        ⟨rfl, rfl, ⟨u32Val_valid rfl, True.intro⟩, rootEntryMemoryFor_initMemoryOfBody rfl⟩,
+        ⟨rfl, rfl, ⟨u32Val_valid rfl, True.intro⟩, rootEntryMemoryFor_initMemoryOfBody rfl True.intro⟩,
         ⟨fun h => Bool.noConfusion h,
           ⟨41, Nat.le_of_ble_eq_true rfl, rfl, rfl⟩⟩⟩
   have hAddOneEnv :
@@ -1669,7 +1673,7 @@ theorem test_assuranceConservation_v2026_live_bridges :
         clampAddMutUb ubRefEntry :=
     bodyRefutesUB_of_execFault (fuel := 8) (args := [u32Val u32MaxBits, u32Val 1])
       (mem₀ := initMemoryOfBody clampAddMutUb) (tr := [])
-      rfl rfl rfl rfl rfl hArgsOvfTy (rootEntryMemoryFor_initMemoryOfBody rfl) hPreOvf rfl
+      rfl rfl rfl rfl rfl hArgsOvfTy (rootEntryMemoryFor_initMemoryOfBody rfl True.intro) hPreOvf rfl
   have hNotSatWrong :
       ¬ BodySatisfiesEntry v2026ConcreteExecModel
           { bodies := [clampAddMutWrongRet], callees := [] } 0 gaps
@@ -1679,7 +1683,7 @@ theorem test_assuranceConservation_v2026_live_bridges :
       (retVal' := u32Val 43) (mem₁' := initMemoryOfBody clampAddGood)
       (tr := [⟨.inr (.inl (.emit (.event 0))), PUnit.unit⟩])
       rfl rfl rfl ⟨u32Val_valid rfl, u32Val_valid rfl, True.intro⟩
-      (rootEntryMemoryFor_initMemoryOfBody (body := clampAddMutWrongRet) rfl)
+      (rootEntryMemoryFor_initMemoryOfBody (body := clampAddMutWrongRet) rfl True.intro)
       clampAddAdmitNormal.h_pre rfl hBad43
   have hNotSatUb :
       ¬ BodySatisfiesEntry v2026ConcreteExecModel
@@ -1688,7 +1692,7 @@ theorem test_assuranceConservation_v2026_live_bridges :
     refute_bodySatisfiesEntry_of_execFault (fuel := 8)
       (args := [u32Val u32MaxBits, u32Val 1]) (mem₀ := initMemoryOfBody clampAddMutUb)
       (fk := .ub) (tr := [])
-      rfl rfl rfl hArgsOvfTy (rootEntryMemoryFor_initMemoryOfBody rfl) rfl
+      rfl rfl rfl hArgsOvfTy (rootEntryMemoryFor_initMemoryOfBody rfl True.intro) rfl
   have hNotSatPanic :
       ¬ BodySatisfiesEntry v2026ConcreteExecModel
           { bodies := [clampAddMutPanic], callees := [] } 0 gaps
@@ -1696,7 +1700,7 @@ theorem test_assuranceConservation_v2026_live_bridges :
     refute_bodySatisfiesEntry_of_execPanic (fuel := 16)
       (args := [u32Val u32MaxBits, u32Val 1]) (mem₀ := initMemoryOfBody clampAddMutPanic)
       (tr := [])
-      rfl rfl rfl hArgsOvfTyPanic (rootEntryMemoryFor_initMemoryOfBody rfl) hPreOvf rfl rfl
+      rfl rfl rfl hArgsOvfTyPanic (rootEntryMemoryFor_initMemoryOfBody rfl True.intro) hPreOvf rfl rfl
   have hNotSatAbort :
       ¬ BodySatisfiesEntry v2026ConcreteExecModel
           { bodies := [clampAddMutAbort], callees := [] } 0 gaps
@@ -1704,7 +1708,7 @@ theorem test_assuranceConservation_v2026_live_bridges :
     refute_bodySatisfiesEntry_of_execAbort (fuel := 16)
       (args := [u32Val u32MaxBits, u32Val 1]) (mem₀ := initMemoryOfBody clampAddMutAbort)
       (tr := [])
-      rfl rfl rfl hArgsOvfTyAbort (rootEntryMemoryFor_initMemoryOfBody rfl) hPreOvf rfl rfl
+      rfl rfl rfl hArgsOvfTyAbort (rootEntryMemoryFor_initMemoryOfBody rfl True.intro) hPreOvf rfl rfl
   have hNotEnvWrong :
       ¬ EnvelopeTheorem
           (mkEnvelope v2026ConcreteExecModel
@@ -1715,7 +1719,7 @@ theorem test_assuranceConservation_v2026_live_bridges :
       (retVal' := u32Val 43) (mem₁' := initMemoryOfBody clampAddGood)
       (trMut := [⟨.inr (.inl (.emit (.event 0))), PUnit.unit⟩])
       rfl rfl ⟨u32Val_valid rfl, u32Val_valid rfl, True.intro⟩
-      (rootEntryMemoryFor_initMemoryOfBody (body := clampAddMutWrongRet) rfl)
+      (rootEntryMemoryFor_initMemoryOfBody (body := clampAddMutWrongRet) rfl True.intro)
       rfl hBad43 (List.Mem.head _) (fun _ h => h) (fun _ _ _ h => h)
   have hNotEnvUb :
       ¬ EnvelopeTheorem
@@ -1863,8 +1867,8 @@ theorem test_execModel_failClosed_extCall_semanticGap_and_unwindFrame :
     ¬ BodySatisfiesEntry v2026ConcreteExecModel
         { bodies := [clampAddMutAbort] } 0 gaps clampAddMutAbort abortFrameEntry := by
   intro extProg asmProg gaps falseEntry weakestEntry asmEntry unwindFrameEntry abortFrameEntry
-  have hRootExt : RootEntryMemoryFor extCallOnly emptyMemory := ⟨rootMem_empty, rfl, rfl⟩
-  have hRootAsm : RootEntryMemoryFor unsupportedAsmBody emptyMemory := ⟨rootMem_empty, rfl, rfl⟩
+  have hRootExt : RootEntryMemoryFor extCallOnly emptyMemory := ⟨rootMem_empty, rfl, rfl, True.intro⟩
+  have hRootAsm : RootEntryMemoryFor unsupportedAsmBody emptyMemory := ⟨rootMem_empty, rfl, rfl, True.intro⟩
   have hExtEmpty := extCallOnly_exec_all emptyMemory rootMem_empty
   have hNotFalse :
       ¬ BodySatisfiesEntry v2026ConcreteExecModel extProg 0 gaps extCallOnly falseEntry := by
@@ -1893,7 +1897,7 @@ theorem test_execModel_failClosed_extCall_semanticGap_and_unwindFrame :
       (args := [u32Val 10, u32Val 32]) (mem₀ := initMemoryOfBody clampAddExtCall)
       (tr := [])
       rfl rfl rfl ⟨u32Val_valid rfl, u32Val_valid rfl, True.intro⟩
-      (rootEntryMemoryFor_initMemoryOfBody rfl) rfl,
+      (rootEntryMemoryFor_initMemoryOfBody rfl True.intro) rfl,
     rfl,
     refute_bodySatisfiesEntry_of_execFault (prog := asmProg) (fuel := 4)
       (args := []) (mem₀ := emptyMemory) (fk := .unsupported) (tr := [])
@@ -1914,13 +1918,13 @@ theorem test_execModel_failClosed_extCall_semanticGap_and_unwindFrame :
       (args := [u32Val u32MaxBits, u32Val 1])
       (mem₀ := initMemoryOfBody clampAddMutPanic) (mBad := ambientInitMem) (tr := [])
       rfl rfl rfl ⟨u32Val_valid rfl, u32Val_valid rfl, True.intro⟩
-      (rootEntryMemoryFor_initMemoryOfBody rfl) hPreOvf rfl hMemNe,
+      (rootEntryMemoryFor_initMemoryOfBody rfl True.intro) hPreOvf rfl hMemNe,
     refute_bodySatisfiesEntry_of_execAbort_postAbort
       (prog := { bodies := [clampAddMutAbort] }) (fuel := 16)
       (args := [u32Val u32MaxBits, u32Val 1])
       (mem₀ := initMemoryOfBody clampAddMutAbort) (mBad := ambientInitMem) (tr := [])
       rfl rfl rfl ⟨u32Val_valid rfl, u32Val_valid rfl, True.intro⟩
-      (rootEntryMemoryFor_initMemoryOfBody rfl) hPreOvf rfl hMemNe⟩
+      (rootEntryMemoryFor_initMemoryOfBody rfl True.intro) hPreOvf rfl hMemNe⟩
 
 /-! ### 5b. Undeclared Callee Table Smuggled Through Root `Memory` -/
 
@@ -1985,7 +1989,7 @@ def dualPolarOutputBlindSameBody :
       h_callees_wf := rfl
       h_arity := rfl
       h_args_ty := ⟨u32Val_valid rfl, u32Val_valid rfl, True.intro⟩
-      h_root := rootEntryMemoryFor_initMemoryOfBody rfl
+      h_root := rootEntryMemoryFor_initMemoryOfBody rfl True.intro
       h_pre := clampAddAdmitNormal.h_pre
       h_exec := rfl
       h_post := rfl }
@@ -1994,7 +1998,7 @@ def dualPolarOutputBlindSameBody :
       (initMemoryOfBody clampAddGood) (u32Val u32MaxBits) (initMemoryOfBody clampAddGood)
       [⟨.inr (.inl (.emit (.event 1))), PUnit.unit⟩]
       rfl rfl rfl ⟨u32Val_valid rfl, u32Val_valid rfl, True.intro⟩
-      (rootEntryMemoryFor_initMemoryOfBody rfl) clampAddAdmitOverflow.h_pre rfl
+      (rootEntryMemoryFor_initMemoryOfBody rfl True.intro) clampAddAdmitOverflow.h_pre rfl
       (fun hEq => by
         injection hEq with hHd _
         exact u32Val_ne_of_beq_false (a := u32MaxBits) (b := 10) rfl hHd)
@@ -2008,14 +2012,14 @@ def dualPolarTrivialPostUbMutant :
     ConcreteRefuteWitness.execFault 8 [u32Val u32MaxBits, u32Val 1]
       (initMemoryOfBody clampAddMutUb) .ub []
       rfl rfl rfl ⟨u32Val_valid rfl, u32Val_valid rfl, True.intro⟩
-      (rootEntryMemoryFor_initMemoryOfBody rfl)
+      (rootEntryMemoryFor_initMemoryOfBody rfl True.intro)
       ⟨u32MaxBits, 1, Nat.le_of_ble_eq_true rfl, Nat.le_of_ble_eq_true rfl, rfl⟩ rfl
 
 /-- A fault refutation backed only by an unmodeled construct. -/
 def unsupportedRefuteWitness :
     ConcreteRefuteWitness unsupportedAsmBody [] (fun _ _ => True) (fun _ _ _ _ => True) :=
   ConcreteRefuteWitness.execFault 4 [] emptyMemory .unsupported []
-    rfl rfl rfl True.intro ⟨rootMem_empty, rfl, rfl⟩ True.intro rfl
+    rfl rfl rfl True.intro ⟨rootMem_empty, rfl, rfl, True.intro⟩ True.intro rfl
 
 /-- Test 12: post-adequacy and counterexample realism of dual-polar bundles
 (pure `[propext]`):
@@ -2125,7 +2129,7 @@ def readRefTargetMutAdmitSlot4Frame :
   h_callees_wf := rfl
   h_arity := rfl
   h_args_ty := ⟨mutRefU32_valid _, mutRefU32_valid _, True.intro⟩
-  h_root := ⟨⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩, rfl, rfl⟩
+  h_root := ⟨⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩, rfl, rfl, True.intro⟩
   h_pre := ⟨rfl, rfl⟩
   h_exec := rfl
   h_post := ⟨rfl, rfl⟩
@@ -2143,7 +2147,7 @@ def readRefCleanAdmitExactFrame :
   h_callees_wf := rfl
   h_arity := rfl
   h_args_ty := ⟨mutRefU32_valid _, mutRefU32_valid _, True.intro⟩
-  h_root := ⟨⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩, rfl, rfl⟩
+  h_root := ⟨⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩, rfl, rfl, True.intro⟩
   h_pre := ⟨rfl, rfl⟩
   h_exec := rfl
   h_post := ⟨rfl, rfl⟩
@@ -2212,17 +2216,17 @@ theorem test_veil226_subtly_weakened_frame_predicate :
     (bodyMut := readRefCorruptAmbientMut) (fuelMut := 8)
     (mem₁' := ambientCorruptedMem) (trMut := [])
     rfl rfl ⟨mutRefU32_valid _, mutRefU32_valid _, True.intro⟩
-    ⟨⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩, rfl, rfl⟩ rfl hFrameBad
+    ⟨⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩, rfl, rfl, True.intro⟩ rfl hFrameBad
   have hKillTarget := ambient_frame_exact_kills_mutant hExact readRefCleanAdmitExactFrame
     (bodyMut := readRefCorruptTargetMut) (fuelMut := 8)
     (mem₁' := targetCorruptedMem) (trMut := [])
     rfl rfl ⟨mutRefU32_valid _, mutRefU32_valid _, True.intro⟩
-    ⟨⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩, rfl, rfl⟩ rfl hTargetNe
+    ⟨⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩, rfl, rfl, True.intro⟩ rfl hTargetNe
   have hKillAmbient := ambient_frame_exact_kills_mutant hExact readRefCleanAdmitExactFrame
     (bodyMut := readRefCorruptAmbientMut) (fuelMut := 8)
     (mem₁' := ambientCorruptedMem) (trMut := [])
     rfl rfl ⟨mutRefU32_valid _, mutRefU32_valid _, True.intro⟩
-    ⟨⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩, rfl, rfl⟩ rfl hAmbientNe
+    ⟨⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩, rfl, rfl, True.intro⟩ rfl hAmbientNe
   have hNoAdmitTarget :
       ∀ _ : ConcreteAdmitWitness readRefCorruptTargetMut [] ambientPre ambientExactFramePost,
         False := by
@@ -2375,7 +2379,7 @@ def loopAccumMutBrokenInvAdmitDeclared :
   h_callees_wf := rfl
   h_arity := rfl
   h_args_ty := ⟨u32Val_valid rfl, True.intro⟩
-  h_root := rootEntryMemoryFor_initMemoryOfBody (body := loopAccumMutBrokenInv) rfl
+  h_root := rootEntryMemoryFor_initMemoryOfBody (body := loopAccumMutBrokenInv) rfl True.intro
   h_pre := rfl
   h_exec := loopAccumMutBrokenInv_exec
   h_post := ⟨⟨u32Val 6, rfl⟩, ⟨u32Val 3, rfl⟩, True.intro⟩
@@ -2443,7 +2447,7 @@ def loopAccumMutBrokenInvViolation :
   h_callees_wf := rfl
   h_arity := rfl
   h_args_ty := ⟨u32Val_valid rfl, True.intro⟩
-  h_root := rootEntryMemoryFor_initMemoryOfBody (body := loopAccumMutBrokenInv) rfl
+  h_root := rootEntryMemoryFor_initMemoryOfBody (body := loopAccumMutBrokenInv) rfl True.intro
   h_reach :=
     ConcreteRun.trans
       (concreteRun_of_collectHeadsSteps
@@ -2617,7 +2621,7 @@ theorem test_rootEntryMemory_blocks_unwindCeiling_and_metadata_smuggling :
     ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
   have hRootLocForBad : ¬ RootEntryMemoryFor readRefClean rootLocalBorrowMem := by
     intro h
-    have h' : false = true := h.2.2
+    have h' : false = true := h.2.2.1
     cases h'
   have hSmugTrait : ¬ RootEntryMemoryFor readRefClean smuggledTraitImplMem := by
     intro h
@@ -2691,7 +2695,7 @@ def dualPolarAmbientWrongInput :
       retVal := u32Val u32MaxBits
       mem₁ := initMemoryOfBody clampAddGood
       mem₁' := ambientCorruptedMem
-      h_root := (rootEntryMemoryFor_initMemoryOfBody (body := clampAddGood) rfl).1
+      h_root := (rootEntryMemoryFor_initMemoryOfBody (body := clampAddGood) rfl True.intro).1
       h_pre := clampAddAdmitOverflow.h_pre
       h_ok := clampAddAdmitOverflow.h_post
       h_mem_ne := fun hEq => by
@@ -2710,7 +2714,7 @@ def dualPolarAmbientMutantBacked :
     (bodyMut := readRefCorruptAmbientMut) (fuelMut := 8)
     (mem₁' := ambientCorruptedMem) (trMut := [])
     rfl rfl ⟨mutRefU32_valid _, mutRefU32_valid _, True.intro⟩
-    ⟨⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩, rfl, rfl⟩ rfl
+    ⟨⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩, rfl, rfl, True.intro⟩ rfl
     unbackedAmbientRefute.h_bad
 
 /-- Test 18: `PostDiscriminatingAt`, `MutantBacked`, and `StronglyPostAdequate`
@@ -2964,7 +2968,7 @@ theorem test_unsafe_fn_safetyPre_and_malformed_callees :
         cases hEq
     · exact Or.inl ⟨([u32Val 10, u32Val 32], initMemoryOfBody addUncheckedSafeBody),
         ⟨rfl, rfl, ⟨u32Val_valid rfl, u32Val_valid rfl, True.intro⟩,
-          rootEntryMemoryFor_initMemoryOfBody rfl⟩,
+          rootEntryMemoryFor_initMemoryOfBody rfl True.intro⟩,
         ⟨fun _ => ⟨10, 32, Nat.le_of_ble_eq_true rfl, rfl, rfl⟩, True.intro⟩⟩
   have hSafeEnv :
       EnvelopeTheorem
@@ -3039,7 +3043,7 @@ theorem test_unsafe_fn_safetyPre_and_malformed_callees :
       (args := [u32Val u32MaxBits, u32Val 0])
       (mem₀ := initMemoryOfBody addUncheckedBuggyBody) (tr := [])
       rfl rfl rfl rfl rfl ⟨u32Val_valid rfl, u32Val_valid rfl, True.intro⟩
-      (rootEntryMemoryFor_initMemoryOfBody rfl)
+      (rootEntryMemoryFor_initMemoryOfBody rfl True.intro)
       (fun _ => List.Mem.tail _ (List.Mem.head _))
       (fun _ => ⟨u32MaxBits, 0, Nat.le_of_ble_eq_true rfl, rfl, rfl⟩)
       ⟨rfl, rfl⟩ rfl
@@ -3269,7 +3273,7 @@ def callerCallHelperAdmit :
   h_callees_wf := rfl
   h_arity := rfl
   h_args_ty := ⟨u32Val_valid rfl, True.intro⟩
-  h_root := rootEntryMemoryFor_initMemoryOfBody rfl
+  h_root := rootEntryMemoryFor_initMemoryOfBody rfl True.intro
   h_pre := ⟨rfl, rfl⟩
   h_exec := rfl
   h_post := rfl
@@ -3335,7 +3339,7 @@ theorem test_interprocedural_linked_callee_admit_refute_and_loopHead_isolation :
       LoopInvNonVacuouslyMaintained callerCallHelper [helperStepGood] clRootBb1
         [u32Val 41] (initMemoryOfBody callerCallHelper) :=
     ⟨rfl, rfl, rfl, ⟨u32Val_valid rfl, True.intro⟩,
-     rootEntryMemoryFor_initMemoryOfBody rfl,
+     rootEntryMemoryFor_initMemoryOfBody rfl True.intro,
      ⟨16, u32Val 42,
        { initMemoryOfBody callerCallHelper with
          callees := [helperStepGood], activeCallee := some callerCallHelper },
@@ -3351,7 +3355,7 @@ theorem test_interprocedural_linked_callee_admit_refute_and_loopHead_isolation :
       (u32Val 43) { initMemoryOfBody callerCallHelper with
                     callees := [helperStepMut], activeCallee := some callerCallHelper } []
       rfl rfl rfl ⟨u32Val_valid rfl, True.intro⟩
-      (rootEntryMemoryFor_initMemoryOfBody rfl) ⟨rfl, rfl⟩ rfl hBad43
+      (rootEntryMemoryFor_initMemoryOfBody rfl True.intro) ⟨rfl, rfl⟩ rfl hBad43
   have hNotSat :
       ¬ BodySatisfiesEntry v2026ConcreteExecModel
           { bodies := [callerCallHelper], callees := [helperStepMut] } 0 gaps
@@ -3362,7 +3366,7 @@ theorem test_interprocedural_linked_callee_admit_refute_and_loopHead_isolation :
       (mem₁' := { initMemoryOfBody callerCallHelper with
                   callees := [helperStepMut], activeCallee := some callerCallHelper })
       (tr := []) rfl rfl rfl ⟨u32Val_valid rfl, True.intro⟩
-      (rootEntryMemoryFor_initMemoryOfBody rfl) ⟨rfl, rfl⟩ rfl hBad43
+      (rootEntryMemoryFor_initMemoryOfBody rfl True.intro) ⟨rfl, rfl⟩ rfl hBad43
   exact ⟨rfl, rfl, rfl, rfl, hNV, ⟨hRefMut⟩,
     refute_singleBody_envelopeTheorem (List.Mem.head _) hNotSat⟩
 
@@ -3413,7 +3417,7 @@ def loopAccumMutStuckDiverges :
   h_callees_wf := rfl
   h_arity := rfl
   h_args_ty := ⟨u32Val_valid rfl, True.intro⟩
-  h_root := rootEntryMemoryFor_initMemoryOfBody rfl
+  h_root := rootEntryMemoryFor_initMemoryOfBody rfl True.intro
   h_pre := rfl
   h_stem := rfl
   h_cycle := rfl
@@ -3550,7 +3554,7 @@ def loopSilentSpinDiverges :
   h_callees_wf := rfl
   h_arity := rfl
   h_args_ty := ⟨u32Val_valid rfl, True.intro⟩
-  h_root := rootEntryMemoryFor_initMemoryOfBody rfl
+  h_root := rootEntryMemoryFor_initMemoryOfBody rfl True.intro
   h_pre := rfl
   h_stem := rfl
   h_cycle := rfl
@@ -3646,7 +3650,7 @@ theorem test_splitBrain_callee_spoofing_and_withUnsafe_refutation_parity :
         (args := [u32Val u32MaxBits, u32Val 0])
         (mem₀ := initMemoryOfBody addUncheckedBuggyBody) (fk := .ub) (tr := [])
         rfl rfl rfl ⟨u32Val_valid rfl, u32Val_valid rfl, True.intro⟩
-        (rootEntryMemoryFor_initMemoryOfBody rfl)
+        (rootEntryMemoryFor_initMemoryOfBody rfl True.intro)
         (fun _ => ⟨u32MaxBits, 0, Nat.le_of_ble_eq_true rfl, rfl, rfl⟩)
         rfl),
     True.intro, True.intro, (fun h => h),
@@ -3710,6 +3714,74 @@ theorem test_totalClaim_refutes_silent_lasso_divergence :
   have hNot : ¬ tcSpin.holds :=
     refute_totalClaim_of_silentDiverges (c := tcSpin) loopSilentSpinDiverges
   exact ⟨hNot, refute_totalVerificationResult_of_not_holds hNot⟩
+
+/-! ### 5n. Counterexample Realism: Tampered Immutable Static Image -/
+
+/-- Immutable `static ANSWER: u32 = 42` captured as allocation `0`. -/
+def staticAnswerAlloc : CapturedAllocation :=
+  { allocId := 0
+    bytes := [some 42, some 0, some 0, some 0]
+    relocations := []
+    align := { bytes := 4 }
+    mutability := .not }
+
+/-- The same allocation with its bytes tampered to `7`. -/
+def staticAnswerTampered : CapturedAllocation :=
+  { staticAnswerAlloc with bytes := [some 7, some 0, some 0, some 0] }
+
+/-- CORRECT body `fn answer() -> u32 { ANSWER }`: reads the immutable static
+through a `ConstValue.indirect` operand. -/
+def readStaticAnswer : CapturedMir :=
+  { mkBody "crate::statics::answer" 0
+      [ mkDecl tyU32 (some "ret") ]
+      [ mkBb
+          [ mkStmt (.assign (loc 0)
+              (.use (.constant { ty := tyU32, val := .indirect 0 0 }))) ]
+          .return_ ]
+    with allocations := [staticAnswerAlloc] }
+
+/-- Entry memory identical to the body's own image except for the tampered
+immutable static. -/
+def tamperedStaticMem : Memory :=
+  { initMemoryOfBody readStaticAnswer with globals := [staticAnswerTampered] }
+
+/-- Test 27: counterexample realism for program statics (pure `[propext]`):
+- the CORRECT body returns `42` from its own static image, but `7` from
+  `tamperedStaticMem`;
+- `tamperedStaticMem` passes every conjunct of the pre-B3 root-entry check
+  (`RootEntryMemory`, matching `traitImpls`, borrow disjointness), so it used to
+  be a valid entry: a spurious counterexample refuting correct code;
+- `RootEntryMemoryFor` now rejects it (`StaticsIntact`), so no
+  `ConcreteRefuteWitness` / `BodySatisfiesEntry` refutation can be built on it,
+  while the genuine image is still admitted. -/
+theorem test_tampered_immutable_static_is_not_a_valid_entry :
+    execMirConcreteWithCallees 8 readStaticAnswer [] [] (initMemoryOfBody readStaticAnswer) =
+      .returned (u32Val 42) (initMemoryOfBody readStaticAnswer) [] ∧
+    execMirConcreteWithCallees 8 readStaticAnswer [] [] tamperedStaticMem =
+      .returned (u32Val 7) tamperedStaticMem [] ∧
+    (RootEntryMemory tamperedStaticMem ∧
+      tamperedStaticMem.traitImpls = readStaticAnswer.traitImpls ∧
+      borrowsDisjointFromRootLocals tamperedStaticMem.borrows
+        (Trusted.Sequence.length readStaticAnswer.localDecls) = true) ∧
+    ¬ RootEntryMemoryFor readStaticAnswer tamperedStaticMem ∧
+    RootEntryMemoryFor readStaticAnswer (initMemoryOfBody readStaticAnswer) ∧
+    (∀ (pre : List Value → Memory → Prop)
+       (post : List Value → Memory → Value → Memory → Prop)
+       (w : ConcreteAdmitWitness readStaticAnswer [] pre post),
+      w.mem₀ ≠ tamperedStaticMem) := by
+  have hNot : ¬ RootEntryMemoryFor readStaticAnswer tamperedStaticMem := by
+    refine not_rootEntryMemoryFor_of_tampered_static (a := staticAnswerAlloc)
+      (rest := []) rfl rfl ?_
+    intro hEq
+    change some staticAnswerTampered = some staticAnswerAlloc at hEq
+    injection hEq with hA
+    have hB := congrArg (fun a : CapturedAllocation => a.bytes) hA
+    injection hB with hHd _
+    injection hHd with hByte
+    exact Nat.ne_of_beq_eq_false (n := 7) (m := 42) rfl (congrArg UInt8.toNat hByte)
+  exact ⟨rfl, rfl, ⟨⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩, rfl, rfl⟩, hNot,
+    rootEntryMemoryFor_initMemoryOfBody rfl ⟨rfl, True.intro⟩,
+    (fun _ _ w hEq => hNot (hEq ▸ w.h_root))⟩
 
 /-! ## 6. Self-Tested Trailing `run_cmd` Axiom, Hygiene & Transitive-Source Gate
 
@@ -3957,6 +4029,27 @@ run_cmd do
   let cStopsAll : NameSet := NameSet.empty
     |>.insert ``Trusted.ITree.Diverges
   -- Self-test harness: every detector must throw the EXACT diagnostic fragment.
+  -- Kernel replay: re-check every constant with the kernel in a FRESH
+  -- environment built from the module's own imports. `collectAxioms` trusts the
+  -- environment as given, so a declaration admitted under
+  -- `set_option debug.skipKernelTC true` (or a stale / tampered `.olean`) would
+  -- otherwise pass with zero axioms even when its statement is false.
+  let replayInto (label : String) (base : Environment) (names : Array Name) :
+      CommandElabM Nat := do
+    let mut consts : Std.HashMap Name ConstantInfo := {}
+    for c in names do
+      let some ci := env.find? c
+        | throwError "audit: kernel replay: {c} not found in {label}"
+      consts := consts.insert c ci
+    let r : Except IO.Error Kernel.Environment ←
+      ((base.toKernelEnv.replay consts).toBaseIO : BaseIO _)
+    match r with
+    | Except.ok _ => pure consts.size
+    | Except.error e => throwError "audit: kernel replay rejected {label}: {e.toString}"
+  let some theoryModIdx := env.getModuleIdx? `Anneal.Diag.ConcreteRefuteV2026
+    | throwError "audit: Anneal.Diag.ConcreteRefuteV2026 is not imported"
+  let theoryBase ←
+    importModules env.header.moduleData[theoryModIdx.toNat]!.imports {} (loadExts := false)
   let selfTestCount ← IO.mkRef (0 : Nat)
   let expectThrow (label expectedFrag : String) (act : CommandElabM Unit) :
       CommandElabM Unit := do
@@ -4127,8 +4220,19 @@ run_cmd do
     expectSpoofRejected "fake brecOn spoof (: True)"
       (Name.str ``Anneal.Diag.ConcreteRefuteV2026.ConcreteOutcome "brecOn")
     throwError "generated-theorem classifier verified"
-  if (← selfTestCount.get) != 20 then
-    throwError "audit self-test: expected 20 detector self-tests, ran {← selfTestCount.get}"
+  expectThrow "kernel replay of an ill-typed theorem" "kernel replay rejected" do
+    let bogus : ConstantInfo := .thmInfo
+      { name := `auditReplaySelfTestBogus, levelParams := []
+        type := mkConst ``False, value := mkConst ``True.intro }
+    let r : Except IO.Error Kernel.Environment ←
+      ((theoryBase.toKernelEnv.replay
+        (({} : Std.HashMap Name ConstantInfo).insert `auditReplaySelfTestBogus bogus)).toBaseIO :
+        BaseIO _)
+    match r with
+    | Except.ok _ => pure ()
+    | Except.error e => throwError "audit: kernel replay rejected self-test: {e.toString}"
+  if (← selfTestCount.get) != 21 then
+    throwError "audit self-test: expected 21 detector self-tests, ran {← selfTestCount.get}"
   -- Exact allowlists for `Anneal.Diag.ConcreteRefuteV2026`:
   let mirTreeQuotAllowed : List Name :=
     [ ``Anneal.Diag.ConcreteRefuteV2026.elim_cofix_unfold,
@@ -4177,7 +4281,8 @@ run_cmd do
   checkNoDup "totalClaimClassicalAllowed" totalClaimClassicalAllowed
   -- Exact user-theorem coverage pins for `Anneal.Diag.ConcreteRefuteV2026`:
   let theoryZeroPublicPins : List Name :=
-    [ ``Anneal.Diag.ConcreteRefuteV2026.ConcreteOutcome.prependTrace_outOfFuel,
+    [ ``Anneal.Diag.ConcreteRefuteV2026.not_rootEntryMemoryFor_of_tampered_static,
+      ``Anneal.Diag.ConcreteRefuteV2026.ConcreteOutcome.prependTrace_outOfFuel,
       ``Anneal.Diag.ConcreteRefuteV2026.ConcreteOutcome.prependEvent_eq_outOfFuel_inv,
       ``Anneal.Diag.ConcreteRefuteV2026.initMachineStateWithCallees_eq_withMemory,
       ``Anneal.Diag.ConcreteRefuteV2026.ApproxEq.refl,
@@ -4343,6 +4448,7 @@ run_cmd do
   let some modIdx := env.getModuleIdx? `Anneal.Diag.ConcreteRefuteV2026
     | throwError "audit: Anneal.Diag.ConcreteRefuteV2026 is not imported"
   let theoryConsts := env.header.moduleData[modIdx.toNat]!.constNames
+  let theoryReplayed ← replayInto "Anneal.Diag.ConcreteRefuteV2026" theoryBase theoryConsts
   let mut tThm : Nat := 0
   let mut tDef : Nat := 0
   let mut tAux : Nat := 0
@@ -4394,7 +4500,7 @@ run_cmd do
       throwError "audit: stale totalClaimClassicalAllowed entry {cl}"
   if tPubUserPinned != theoryAllPublicPins.length then
     throwError "audit: ConcreteRefuteV2026 public theorem pin drift: {tPubUserPinned} != {theoryAllPublicPins.length}"
-  if tThm != 324 || tDef != 315 || tAux != 51 || tPrivZero != 22 then
+  if tThm != 325 || tDef != 317 || tAux != 51 || tPrivZero != 22 then
     throwError "audit: ConcreteRefuteV2026 count drift: thms={tThm}, defs={tDef}, aux={tAux}, privZero={tPrivZero}"
   -- Transitive audits over `Anneal.Diag.ConcreteRefuteV2026`:
   let (theoryVisited, transUnsafe) ←
@@ -4438,7 +4544,8 @@ run_cmd do
       ``wrapScalarBits_lt,
       ``rootMem_empty ]
   let testPropextPins : List Name :=
-    [ ``test_outOfFuel_vs_lasso_divergence_pure,
+    [ ``test_tampered_immutable_static_is_not_a_valid_entry,
+      ``test_outOfFuel_vs_lasso_divergence_pure,
       ``test_unsafe_classification_must_be_disclosed,
       ``test_splitBrain_callee_spoofing_and_withUnsafe_refutation_parity,
       ``u32Val_ne_of_beq_false,
@@ -4525,7 +4632,7 @@ run_cmd do
       throwError "audit: stale testClassicalAllowed entry {cl}"
   if testUserPinned != testAllPins.length then
     throwError "audit: test user theorem pin drift: {testUserPinned} != {testAllPins.length}"
-  if testThms != 142 || testDefs != 130 || testAux != 0 then
+  if testThms != 143 || testDefs != 134 || testAux != 0 then
     throwError "audit: test count drift: thms={testThms}, defs={testDefs}, aux={testAux}"
   for q in testQuotAllowed do
     checkThinWrapper "ConcreteRefuteAndSpecAdequacyTests" "Quot.sound" q
@@ -4548,6 +4655,10 @@ run_cmd do
     testNoFoldRoots qStopsNoFold ``Quot.sound
   checkTransitiveSource "ConcreteRefuteAndSpecAdequacyTests" "Classical.choice"
     testRoots cStopsAll ``Classical.choice
-  logInfo m!"CONCRETE REFUTE V2026 AXIOM & HYGIENE GATE PASSED: selfTests={← selfTestCount.get}, ConcreteRefuteV2026(thms={tThm}, defs={tDef}, aux={tAux}, pubPinned={tPubUserPinned}, privZero={tPrivZero}, mirTreeQuot={mirTreeQuotAllowed.length}, totalClass={totalClaimClassicalAllowed.length}, transitiveVisited={theoryVisited}, divergesPrunedVisited={theoryVisitedNoDiverges}, transUnsafeRec=0, leanModLeaks=0, unpinnedLeanPrefix=0, foreignDialect=0, nonThinAllowlist=0, qSourceLeaks=0, cSourceLeaks=0), Tests(thms={testThms}, defs={testDefs}, aux={testAux}, userPinned={testUserPinned}, testQuot={testQuotAllowed.length}, testClass={testClassicalAllowed.length}, transitiveVisited={testVisited}, divergesPrunedVisited={testVisitedNoDiverges}, transUnsafeRec=0, leanModLeaks=0, unpinnedLeanPrefix=0, foreignDialect=0, nonThinAllowlist=0, qSourceLeaks=0, cSourceLeaks=0)"
+  -- Kernel replay of EVERY constant of this test module, in a fresh environment
+  -- built from this file's own imports.
+  let testBase ← importModules env.imports {} (loadExts := false)
+  let testReplayed ← replayInto "ConcreteRefuteAndSpecAdequacyTests" testBase testRoots
+  logInfo m!"CONCRETE REFUTE V2026 AXIOM & HYGIENE GATE PASSED: selfTests={← selfTestCount.get}, ConcreteRefuteV2026(thms={tThm}, defs={tDef}, aux={tAux}, kernelReplayed={theoryReplayed}, pubPinned={tPubUserPinned}, privZero={tPrivZero}, mirTreeQuot={mirTreeQuotAllowed.length}, totalClass={totalClaimClassicalAllowed.length}, transitiveVisited={theoryVisited}, divergesPrunedVisited={theoryVisitedNoDiverges}, transUnsafeRec=0, leanModLeaks=0, unpinnedLeanPrefix=0, foreignDialect=0, nonThinAllowlist=0, qSourceLeaks=0, cSourceLeaks=0), Tests(thms={testThms}, defs={testDefs}, aux={testAux}, kernelReplayed={testReplayed}, userPinned={testUserPinned}, testQuot={testQuotAllowed.length}, testClass={testClassicalAllowed.length}, transitiveVisited={testVisited}, divergesPrunedVisited={testVisitedNoDiverges}, transUnsafeRec=0, leanModLeaks=0, unpinnedLeanPrefix=0, foreignDialect=0, nonThinAllowlist=0, qSourceLeaks=0, cSourceLeaks=0)"
 
 end Anneal.Mir.ConcreteRefuteAndSpecAdequacyTests

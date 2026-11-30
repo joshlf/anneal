@@ -2718,6 +2718,28 @@ def RootEntryMemory (mem : Memory) : Prop :=
   borrowsWellFormed mem.borrows mem.nextTag = true ∧
   globalsWellFormed mem.globals mem.nextAllocId = true
 
+/-- Program static image intactness (`BMC-Agent` counterexample realism): every
+IMMUTABLE captured allocation of the body (`Mutability.not`: a `static` or
+promoted constant without interior mutability) is present in the entry
+`globals` byte-for-byte, and every MUTABLE one (`static mut`, or a `static`
+with interior mutability) is at least present. Structural via `@List.rec`
+(zero `._unsafe_rec`), so it reduces to `True` for bodies without statics.
+
+`initMachineStateWithMemoryAndCallees` takes `globals` verbatim from the entry
+`Memory`, and `ConstValue.indirect` operands read them through
+`lookupGlobalAlloc`. Without this check an entry memory with a TAMPERED
+immutable static makes a CORRECT body return a wrong value: a spurious
+counterexample that refutes `BodySatisfiesEntry` of correct code and makes
+every body that reads a constant uncertifiable. Mutable statics stay
+unconstrained in content, so no legitimate ambient state is excluded. -/
+noncomputable def StaticsIntact (allocs globals : List CapturedAllocation) : Prop :=
+  @List.rec CapturedAllocation (fun _ => Prop) True
+    (fun a _ rest =>
+      (match a.mutability with
+       | .not => lookupGlobalAlloc globals a.allocId = some a
+       | .mut => (lookupGlobalAlloc globals a.allocId).isSome = true) ∧ rest)
+    allocs
+
 /-- Body-relative root-frame memory admissibility: extends `RootEntryMemory`
 with exact `traitImpls` matching `body.traitImpls` (preventing smuggled trait
 impls when `callees = []`) and caller-local disjointness
@@ -2726,7 +2748,8 @@ def RootEntryMemoryFor (body : CapturedMir) (mem : Memory) : Prop :=
   RootEntryMemory mem ∧
   mem.traitImpls = body.traitImpls ∧
   borrowsDisjointFromRootLocals mem.borrows
-    (Trusted.Sequence.length body.localDecls) = true
+    (Trusted.Sequence.length body.localDecls) = true ∧
+  StaticsIntact body.allocations mem.globals
 
 /-- Under `RootEntryMemory`, the callee code table of the initial machine state
 is exactly the declared `callees` list. -/
@@ -2755,9 +2778,25 @@ theorem rootEntryMemoryFor_effective_traitImpls
 theorem rootEntryMemoryFor_initMemoryOfBody
     {body : CapturedMir}
     (hGlobals : globalsWellFormed body.allocations
-      (Trusted.Sequence.length body.allocations) = true) :
+      (Trusted.Sequence.length body.allocations) = true)
+    (hStatics : StaticsIntact body.allocations body.allocations) :
     RootEntryMemoryFor body (initMemoryOfBody body) :=
-  ⟨⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, hGlobals⟩, rfl, rfl⟩
+  ⟨⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, hGlobals⟩, rfl, rfl, hStatics⟩
+
+/-- An entry memory whose immutable static image differs from the body's
+captured allocation is NOT a valid root entry for that body. -/
+theorem not_rootEntryMemoryFor_of_tampered_static
+    {body : CapturedMir} {mem : Memory} {a : CapturedAllocation}
+    {rest : List CapturedAllocation}
+    (hAllocs : body.allocations = a :: rest)
+    (hImm : a.mutability = .not)
+    (hTampered : lookupGlobalAlloc mem.globals a.allocId ≠ some a) :
+    ¬ RootEntryMemoryFor body mem := by
+  intro hRoot
+  have hS : StaticsIntact (a :: rest) mem.globals := hAllocs ▸ hRoot.2.2.2
+  have hHead := hS.1
+  rw [hImm] at hHead
+  exact hTampered hHead
 
 /-- `Coins`-style positive concrete specification instantiation witness:
 concrete structurally valid `(args, mem₀)` satisfies `pre` (with well-formed
@@ -2799,7 +2838,8 @@ def ConcreteAdmitWitness.ofStateless
     (h_pre : pre args)
     (h_exec : execMirConcreteStatelessWithCallees fuel body callees args =
       .returned retVal mem₁ trace)
-    (h_post : post args retVal) :
+    (h_post : post args retVal)
+    (h_statics : StaticsIntact body.allocations body.allocations) :
     ConcreteAdmitWitness body callees
       (fun a _ => pre a) (fun a _ r _ => post a r) where
   fuel := fuel
@@ -2812,7 +2852,7 @@ def ConcreteAdmitWitness.ofStateless
   h_callees_wf := h_callees_wf
   h_arity := h_arity
   h_args_ty := h_args_ty
-  h_root := rootEntryMemoryFor_initMemoryOfBody h_globals_wf
+  h_root := rootEntryMemoryFor_initMemoryOfBody h_globals_wf h_statics
   h_pre := h_pre
   h_exec := (execMirConcreteStatelessWithCallees_eq_withCallees fuel body callees args).symm.trans h_exec
   h_post := h_post
