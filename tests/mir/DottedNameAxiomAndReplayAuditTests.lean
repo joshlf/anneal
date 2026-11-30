@@ -333,6 +333,19 @@ def tb_case(label, arts, mods, needle=None, roles=("audit", "theory", "test"), o
     return line
 
 
+def tb_down_fields(label, arts, fields, needle=None):
+    """One `downstream-audit` request with explicit role fields."""
+    req = {"mode": "downstream-audit", "sysroot": str(SYS), "foundation": [], "trusted": [], "theory": [],
+           "examples": [], "claimModules": [], "testModules": [], "artifacts": arts, "axioms": AXIOMS}
+    req.update(fields)
+    rc, res = run_binary("TrustedBoundary", label, req)
+    if res.get("ok"):
+        return f"TBD {label}: rc=0 ok" + ("" if needle is None else " UNEXPECTED_PASS")
+    msg = res["message"]
+    line = f"TBD {label}: rc={rc} policy tag={tb_tag(msg)}\n  why={needle_in(msg, needle)}"
+    return line + (" UNEXPECTED_FAIL" if needle is None else "")
+
+
 def tb_verify(label, vf_label, needle=None, provisional=False, ok=False, extra_paths=None):
     mod, _, deps = FIX[vf_label]
     sp = list(extra_paths) if extra_paths is not None else [str(FX / vf_label)] + [str(FX / d) for d in deps]
@@ -480,6 +493,15 @@ def build_jobs():
         r_arts = [fx_art("v3_res_base"), fx_art("v3_res_a"), forge_art(f"v3_res_{vtag}", "ResB.Mod")]
         add(lambda vtag=vtag, r_arts=r_arts, oneedle=oneedle: oea_case(f"v3_res_{vtag}", r_arts, res_mods, oneedle))
         add(lambda vtag=vtag, r_arts=r_arts: tb_case(f"v3_res_{vtag}", r_arts, res_mods, "stored declaration differs from inventory rf.eq_1", roles=("theory",)))
+    # Sibling scope of an identical reserved-theorem copy: a strict `theory`
+    # module may only share `rf.eq_1` with strict siblings (never with a
+    # `trusted` first writer), while a `test` module may share it with any
+    # downstream module.
+    add(lambda: tb_down_fields("v3_res_sibling_trusted", res_pos_arts,
+                               {"trusted": ["ResBase.Mod", "ResA.Mod"], "theory": ["ResB.Mod"]},
+                               "inventory origin mismatch rf.eq_1"))
+    add(lambda: tb_down_fields("pos_res_sibling_test", res_pos_arts,
+                               {"trusted": ["ResBase.Mod"], "theory": ["ResB.Mod"], "testModules": ["ResA.Mod"]}))
     # Forged copy in the FIRST module (`ResA`), honest copy in the SECOND (`ResB`):
     # `const2ModIdx` keeps `ResA` while `env.constants` keeps `ResB` (honest!).
     res_first_arts = [fx_art("v3_res_base"), forge_art("v3_res_bogus_first", "ResA.Mod"), fx_art("v3_res_b")]
@@ -750,6 +772,25 @@ def tb_audit_components(ct, lock):
     forged["axiomComponents"] = [{"axiom": ["Quot.sound"], "module": ["Init", "Prelude"]}] + [
         c for c in result["axiomComponents"] if c["axiom"] != ["Quot", "sound"]]
     print(f"PY_tb_audit_forged_component: {outcome(lambda: ct.validate_axiom_components(forged, lock, 'audit'), ct)}")
+    # The production `Checker.validate_result` olean-audit schema gate, applied
+    # directly to this run's honest `OleanEnvAuditor` verdict (a bare
+    # `Checker` shell carrying only the pinned axiom lock, so the gate is
+    # pinned independently of the slower end-to-end pipeline).
+    shell = object.__new__(ct.Checker)
+    shell.lock = {"axioms": lock}
+    verdict = json.loads((REQ / "pos_ax_all_ac1.OleanEnvAuditor.res.json").read_text())["result"]
+    fields = {"scope": "pos_ax_all_ac1", "modules": ["Proof.AxAll"], "allowClassicalChoice": True,
+              "constructiveModules": []}
+
+    def gate(result, fl=fields):
+        return outcome(lambda: ct.Checker.validate_result(shell, "olean-audit", result, fl), ct)
+    single_q = dict(verdict, axiomComponents=[{"axiom": ["Quot.sound"], "module": ["Init", "Prelude"]}] + [
+        c for c in verdict["axiomComponents"] if c["axiom"] != ["Quot", "sound"]])
+    wrong_mod = dict(verdict, axiomComponents=[
+        dict(c, module=["Init", "Core"]) if c["axiom"] == ["Classical", "choice"] else c
+        for c in verdict["axiomComponents"]])
+    print(f"PY_schema_gate: honest={gate(verdict)} singleQuot={gate(single_q)}")
+    print(f"  wrongModule={gate(wrong_mod)} constructive={gate(verdict, dict(fields, allowClassicalChoice=False))}")
 
 
 def checker_e2e(ct):
@@ -1742,6 +1783,9 @@ OEA v3_res_circ: rc=1 policy inventoryMismatch=1
   why=kernel environment differs from the module inventory
 TB v3_res_circ: theory=-
   why=stored declaration differs from inventory rf.eq_1
+TBD v3_res_sibling_trusted: rc=1 policy tag=-
+  why=inventory origin mismatch rf.eq_1
+TBD pos_res_sibling_test: rc=0 ok
 OEA v3_res_bogus_first: rc=1 policy inventoryMismatch=1
   why=kernel environment differs from the module inventory
 TB v3_res_bogus_first: theory=-
@@ -2143,7 +2187,7 @@ PF pos_trusted_export: OK
 PF pos_proof_ns: OK
 PF pos_specs_ns: OK
 PF pos_deriving: OK
-PY_cases: n=309 unexpected=0
+PY_cases: n=311 unexpected=0
 PY_parse_parity: n=52 oea=True tb=True
 PY_strict_json: ['OK', 'ValueError', 'ValueError', 'ValueError', 'ValueError',
     'ValueError', 'OK']
@@ -2167,6 +2211,8 @@ PY_tb_audit_components: validate=OK axioms=['Classical.choice', 'Quot.sound',
   comps=[('Classical.choice', 'Init.Prelude'), ('Quot.sound', 'Init.Prelude'),
       ('propext', 'Init.Core')]
 PY_tb_audit_forged_component: F2:malformedDeclName
+PY_schema_gate: honest=OK singleQuot=F2:malformedDeclName
+  wrongModule=F2:unapprovedAxiom constructive=F2:-
 PY_checker_lock: axioms=['Classical.choice', 'Quot.sound', 'propext']
 PY_e2e_ax_all_classical: ok axioms=['Classical.choice', 'Quot.sound', 'propext']
   comps=['Classical.choice@Init.Prelude', 'Quot.sound@Init.Prelude',
