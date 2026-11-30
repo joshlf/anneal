@@ -3553,10 +3553,12 @@ theorem float_to_int_truncates :
     pF2I tF32 tI8 0x4079999A = .ok 3 ∧
     pF2I tF32 tI8 0xC079999A = .ok 253 ∧
     pF2I tF32 tI64 0xC079999A = .ok 18446744073709551613 ∧
+    pF2I tF32 tIsize 0xC079999A = .ok 18446744073709551613 ∧
     pF2I tF32 tI128 0xC079999A = .ok (2 ^ 128 - 3) ∧
     pF2I tF32 tU8 0x4079999A = .ok 3 ∧
     pF2I tF32 tU32 0x4079999A = .ok 3 ∧
     pF2I tF32 tU64 0x4079999A = .ok 3 ∧
+    pF2I tF32 tUsize 0x4079999A = .ok 3 ∧
     pF2I tF32 tU128 0x4079999A = .ok 3 ∧
     pF2I tF64 tI64 0x400F333333333333 = .ok 3 ∧
     pF2I tF64 tI64 0xC00F333333333333 = .ok 18446744073709551613 ∧
@@ -3607,6 +3609,8 @@ theorem float_to_int_boundaries_in_range :
     pF2I tF32 tU128 0x7F7FFFFF = .ok 340282346638528859811704183484516925440 ∧
     pF2I tF32 tU128 0x7F000000 = .ok (2 ^ 127) ∧
     pF2I tF32 tI128 0xFF000000 = .ok (2 ^ 127) ∧
+    pF2I tF64 tU128 0x47E0000000000000 = .ok (2 ^ 127) ∧
+    pF2I tF64 tI128 0xC7E0000000000000 = .ok (2 ^ 127) ∧
     pF2I tF64 tI128 0x46293E5939A08CEA = .ok 1000000000000000019884624838656 := by
   repeat' apply And.intro
   all_goals decide +kernel
@@ -3642,7 +3646,9 @@ theorem float_to_int_out_of_range_is_ub :
     pF2I tF64 tI64 0xC3E0000000000001 = pF2IUb ∧
     pF2I tF64 tU64 0x43F0000000000000 = pF2IUb ∧
     pF2I tF32 tI128 0x7F7FFFFF = pF2IUb ∧
-    pF2I tF32 tI128 0x7F000000 = pF2IUb := by
+    pF2I tF32 tI128 0x7F000000 = pF2IUb ∧
+    pF2I tF64 tI128 0x47E0000000000000 = pF2IUb ∧
+    pF2I tF64 tU128 0x47F0000000000000 = pF2IUb := by
   repeat' apply And.intro
   all_goals decide +kernel
 

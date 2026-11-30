@@ -1475,34 +1475,78 @@ def check_zerocopy(repo: Path, override: str | None, rev: str, skip: bool) -> di
 # Optional empirical probe against the pinned rustc
 # --------------------------------------------------------------------------
 
-# Each case runs in its own process: a failing assertion is `panic_nounwind`,
-# which aborts. (case, Rust statement, outcome by default, outcome under
-# `-Zstrict-init-checks`). The expected outcomes are the classes the Lean test
-# derives (`assert_*_outcomes`, `lax_check_of_an_enum_sees_only_its_tag`).
-RUSTC_ASSERT_CASES: list[tuple[str, str, str, str]] = [
-    ("zeroed Result<NonZero<u8>, NonZero<u8>>", "zeroed::<Result<NonZeroU8, NonZeroU8>>()",
-     "returns", "aborts"),
-    ("zeroed LargeZeroBad", "zeroed::<LargeZeroBad>()", "returns", "aborts"),
-    ("zeroed (u32, NonZero<u8>)", "zeroed::<(u32, NonZeroU8)>()", "aborts", "aborts"),
-    ("zeroed [NonZero<u8>; 1]", "zeroed::<[NonZeroU8; 1]>()", "returns", "aborts"),
-    ("zeroed NonZeroEnum", "zeroed::<NonZeroEnum>()", "aborts", "aborts"),
-    ("zeroed Neg16", "zeroed::<Neg16>()", "returns", "aborts"),
-    ("zeroed bool", "zeroed::<bool>()", "returns", "returns"),
-    ("zeroed char", "zeroed::<char>()", "returns", "returns"),
-    ("zeroed Option<NonNull<u32>>", "zeroed::<Option<NonNull<u32>>>()", "returns", "returns"),
-    ("zeroed &()", "zeroed::<&()>()", "aborts", "aborts"),
-    ("uninitialized Option<&u32>", "uninitialized::<Option<&u32>>()", "returns", "aborts"),
-    ("uninitialized &()", "uninitialized::<&()>()", "returns", "aborts"),
-    ("uninitialized &Align64Zst", "uninitialized::<&Align64Zst>()", "aborts", "aborts"),
-    ("uninitialized u8", "uninitialized::<u8>()", "returns", "aborts"),
-    ("uninitialized MaybeUninit<u8>", "uninitialized::<MaybeUninit<u8>>()", "returns", "returns"),
-    ("uninitialized char", "uninitialized::<char>()", "aborts", "aborts"),
-    ("uninitialized Result<NonZero<u8>, NonZero<u8>>",
-     "uninitialized::<Result<NonZeroU8, NonZeroU8>>()", "returns", "aborts"),
-    ("assume_init &!", "MaybeUninit::<&!>::uninit().assume_init()", "returns", "returns"),
-    ("assume_init (u8, !)", "MaybeUninit::<(u8, !)>::uninit().assume_init()", "aborts", "aborts"),
+# Each case runs in its own process: a failing assertion is `panic_nounwind`
+# (non-zero exit with `"attempted to "` on stderr) and `abort()` traps with a
+# signal. Calling `core::intrinsics::assert_*` directly avoids materializing
+# invalid runtime values or triggering `Box::drop` UB on non-dereferenceable
+# pointers, so `Box<T>` and `&!` can be probed cleanly too.
+# (case, Rust statement, kind ["assert"|"abort"], default outcome, strict outcome).
+RUSTC_ASSERT_CASES: list[tuple[str, str, str, str, str]] = [
+    ("assert_zero_valid Result<NonZero<u8>, NonZero<u8>>",
+     "assert_zero_valid::<Result<NonZeroU8, NonZeroU8>>()", "assert", "returns", "aborts"),
+    ("assert_zero_valid LargeZeroBad",
+     "assert_zero_valid::<LargeZeroBad>()", "assert", "returns", "aborts"),
+    ("assert_zero_valid (u32, NonZero<u8>)",
+     "assert_zero_valid::<(u32, NonZeroU8)>()", "assert", "aborts", "aborts"),
+    ("assert_zero_valid [NonZero<u8>; 1]",
+     "assert_zero_valid::<[NonZeroU8; 1]>()", "assert", "returns", "aborts"),
+    ("assert_zero_valid NonZeroEnum",
+     "assert_zero_valid::<NonZeroEnum>()", "assert", "aborts", "aborts"),
+    ("assert_zero_valid Neg16",
+     "assert_zero_valid::<Neg16>()", "assert", "returns", "aborts"),
+    ("assert_zero_valid bool",
+     "assert_zero_valid::<bool>()", "assert", "returns", "returns"),
+    ("assert_zero_valid char",
+     "assert_zero_valid::<char>()", "assert", "returns", "returns"),
+    ("assert_zero_valid Option<NonNull<u32>>",
+     "assert_zero_valid::<Option<NonNull<u32>>>()", "assert", "returns", "returns"),
+    ("assert_zero_valid &()",
+     "assert_zero_valid::<&()>()", "assert", "aborts", "aborts"),
+    ("assert_zero_valid Box<()>",
+     "assert_zero_valid::<Box<()>>()", "assert", "aborts", "aborts"),
+    ("assert_mem_uninitialized_valid Option<&u32>",
+     "assert_mem_uninitialized_valid::<Option<&u32>>()", "assert", "returns", "aborts"),
+    ("assert_mem_uninitialized_valid Option<Box<u32>>",
+     "assert_mem_uninitialized_valid::<Option<Box<u32>>>()", "assert", "returns", "aborts"),
+    ("assert_mem_uninitialized_valid &()",
+     "assert_mem_uninitialized_valid::<&()>()", "assert", "returns", "aborts"),
+    ("assert_mem_uninitialized_valid Box<()>",
+     "assert_mem_uninitialized_valid::<Box<()>>()", "assert", "returns", "aborts"),
+    ("assert_mem_uninitialized_valid Box<u32>",
+     "assert_mem_uninitialized_valid::<Box<u32>>()", "assert", "aborts", "aborts"),
+    ("assert_mem_uninitialized_valid &Align64Zst",
+     "assert_mem_uninitialized_valid::<&Align64Zst>()", "assert", "aborts", "aborts"),
+    ("assert_mem_uninitialized_valid Box<Align64Zst>",
+     "assert_mem_uninitialized_valid::<Box<Align64Zst>>()", "assert", "aborts", "aborts"),
+    ("assert_mem_uninitialized_valid &!",
+     "assert_mem_uninitialized_valid::<&!>()", "assert", "returns", "aborts"),
+    ("assert_mem_uninitialized_valid Box<!>",
+     "assert_mem_uninitialized_valid::<Box<!>>()", "assert", "returns", "aborts"),
+    ("assert_mem_uninitialized_valid PartialEmpty",
+     "assert_mem_uninitialized_valid::<PartialEmpty>()", "assert", "returns", "aborts"),
+    ("assert_mem_uninitialized_valid PresentNever",
+     "assert_mem_uninitialized_valid::<PresentNever>()", "assert", "aborts", "aborts"),
+    ("assert_mem_uninitialized_valid u8",
+     "assert_mem_uninitialized_valid::<u8>()", "assert", "returns", "aborts"),
+    ("assert_mem_uninitialized_valid MaybeUninit<u8>",
+     "assert_mem_uninitialized_valid::<MaybeUninit<u8>>()", "assert", "returns", "returns"),
+    ("assert_mem_uninitialized_valid char",
+     "assert_mem_uninitialized_valid::<char>()", "assert", "aborts", "aborts"),
+    ("assert_mem_uninitialized_valid Result<NonZero<u8>, NonZero<u8>>",
+     "assert_mem_uninitialized_valid::<Result<NonZeroU8, NonZeroU8>>()",
+     "assert", "returns", "aborts"),
+    ("assert_inhabited &!",
+     "assert_inhabited::<&!>()", "assert", "returns", "returns"),
+    ("assert_inhabited Box<!>",
+     "assert_inhabited::<Box<!>>()", "assert", "returns", "returns"),
+    ("assert_inhabited NeverWithByte",
+     "assert_inhabited::<NeverWithByte>()", "assert", "aborts", "aborts"),
+    ("assert_inhabited (u8, !)",
+     "assert_inhabited::<(u8, !)>()", "assert", "aborts", "aborts"),
+    ("abort()",
+     "abort()", "abort", "traps", "traps"),
 ]
-# (expression printed by the probe, value in the prototype's type table).
+# (expression printed by the probe, value in the prototype's Lean tests).
 RUSTC_LAYOUT_FACTS: list[tuple[str, int]] = [
     ("offset_of!((u8, Guarded), 0)", 0),
     ("offset_of!((u8, Guarded), 1)", 4),
@@ -1510,24 +1554,54 @@ RUSTC_LAYOUT_FACTS: list[tuple[str, int]] = [
     ("offset_of!((u8, Guarded, u8), 1)", 0),
     ("offset_of!((u8, Guarded, u8), 2)", 5),
     ("size_of::<NeverWithByte>()", 1),
+    ("offset_of!(NeverWithByte, A.0)", 0),
     ("offset_of!(NeverWithByte, B.1)", 1),
     ("size_of::<AllAbsent>()", 0),
+    ("offset_of!(AllAbsent, B.1)", 0),
+    ("offset_of!(Option<!>, Some.0)", 0),
+    ("size_of::<PartialEmpty>()", 2),
+    ("offset_of!(PartialEmpty, B.0)", 1),
+    ("size_of::<PresentNever>()", 8),
+    ("offset_of!(PresentNever, B.0)", 4),
+    ("offset_of!(PresentNever, B.1)", 1),
     ("size_of::<LargeZeroBad>()", 24),
     ("offset_of!(LargeZeroBad, A.0)", 1),
     ("size_of::<Option<(u32, NonZeroU8)>>()", 8),
+    ("align_of::<Align64Zst>()", 64),
     ("variant_count::<Option<!>>()", 2),
+    ("variant_count::<Box<u32>>()", 1),
     ("needs_drop::<Box<()>>() as usize", 1),
+    ("needs_drop::<Box<!>>() as usize", 1),
     ("needs_drop::<[Guarded; 0]>() as usize", 0),
+    ("needs_drop::<*mut Guarded>() as usize", 0),
+    ("discriminant_value(&Ordering::Less) as u8 as usize", 255),
+    ("discriminant_value(&Neg16::A) as u16 as usize", 65534),
+    ("discriminant_value(&Neg16::B) as u16 as usize", 300),
+    ("discriminant_value(&Some((42u32, NonZeroU8::new(7).unwrap()))) as usize", 1),
+    ("discriminant_value(&42u32) as usize", 0),
+    ("float_to_int_unchecked::<f32, u8>(-0.9_f32) as usize", 0),
+    ("float_to_int_unchecked::<f32, u8>(-0.0_f32) as usize", 0),
+    ("float_to_int_unchecked::<f32, u8>(255.99_f32) as usize", 255),
+    ("float_to_int_unchecked::<f32, i32>(-2147483776.0_f32) as u32 as usize", 2147483648),
+    ("float_to_int_unchecked::<f32, i32>(f32::from_bits(0x4EFFFFFF)) as usize", 2147483520),
 ]
-RUSTC_PROBE_PRELUDE = """#![feature(never_type, offset_of_enum, variant_count)]
-#![allow(dead_code, deprecated, invalid_value, unused_must_use)]
-use std::mem::{needs_drop, offset_of, size_of, uninitialized, variant_count, zeroed, MaybeUninit};
+RUSTC_PROBE_PRELUDE = """#![feature(never_type, core_intrinsics, offset_of_enum, variant_count)]
+#![allow(dead_code, deprecated, invalid_value, unused_must_use,
+         internal_features, enum_intrinsics_non_enums)]
+use core::cmp::Ordering;
+use core::intrinsics::{
+    abort, assert_inhabited, assert_mem_uninitialized_valid, assert_zero_valid,
+    discriminant_value, float_to_int_unchecked,
+};
+use std::mem::{align_of, needs_drop, offset_of, size_of, variant_count, MaybeUninit};
 use std::num::NonZeroU8;
 use std::ptr::NonNull;
 struct Guarded(u32);
 impl Drop for Guarded { fn drop(&mut self) {} }
 enum NeverWithByte { A(!), B(u8, !) }
 enum AllAbsent { A(!), B((), !) }
+#[repr(C, u8)] enum PartialEmpty { A(u8), B(!) }
+enum PresentNever { A(u8), B(u32, !) }
 enum LargeZeroBad { A(NonZeroU8, u64, u64), B(u8) }
 #[repr(u8)] enum NonZeroEnum { A = 1, B = 2 }
 #[repr(i16)] enum Neg16 { A = -2, B = 300, C = 7 }
@@ -1536,15 +1610,17 @@ enum LargeZeroBad { A(NonZeroU8, u64, u64), B(u8) }
 
 
 def check_rustc_probe(toolchain: str) -> dict[str, Any]:
-    """Compile and run probes with `rustc +<toolchain>`: the outcome of each
-    validity assertion under the default and the strict check, and layout
-    facts the type table relies on."""
+    """Compile and run UB-free probes with `rustc +<toolchain>`: the outcome of
+    each validity assertion and `abort()` under the default and strict checks,
+    plus layout/intrinsic facts the prototype relies on."""
     errors: list[str] = []
     cases = "\n".join(
-        f"        {i} => {{ let _ = {stmt}; }}"
-        for i, (_, stmt, _, _) in enumerate(RUSTC_ASSERT_CASES)
+        f"        {i} => {{ {stmt}; }}"
+        for i, (_, stmt, _, _, _) in enumerate(RUSTC_ASSERT_CASES)
     )
-    facts = "\n".join(f'    println!("{{}}", {expr});' for expr, _ in RUSTC_LAYOUT_FACTS)
+    facts = "\n".join(
+        f'    println!("{{}}", unsafe {{ {expr} }});' for expr, _ in RUSTC_LAYOUT_FACTS
+    )
     source = (
         RUSTC_PROBE_PRELUDE
         + "fn main() {\n"
@@ -1576,16 +1652,34 @@ def check_rustc_probe(toolchain: str) -> dict[str, Any]:
                 return {"ok": False, "errors": [f"probe does not compile ({mode}): {tail}"]}
             binaries[mode] = exe
 
-        def run(exe: Path, arg: str) -> str:
-            proc = subprocess.run(
-                [str(exe), arg], stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
-                timeout=60,
+        def run(exe: Path, arg: str) -> tuple[int | None, str, str]:
+            try:
+                proc = subprocess.run(
+                    [str(exe), arg], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    check=False, timeout=60,
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                return None, "", repr(exc)
+            return (
+                proc.returncode,
+                proc.stdout.decode("utf-8", errors="replace"),
+                proc.stderr.decode("utf-8", errors="replace"),
             )
-            return proc.stdout.decode("utf-8", errors="replace")
 
-        for i, (name, _, want_default, want_strict) in enumerate(RUSTC_ASSERT_CASES):
+        def classify(kind: str, rc: int | None, out: str, err: str) -> str:
+            if rc is None:
+                return f"error({err})"
+            if rc == 0 and out.strip() == "returned":
+                return "returns"
+            if kind == "assert" and rc != 0 and "attempted to " in err:
+                return "aborts"
+            if kind == "abort" and rc < 0 and not out.strip():
+                return "traps"
+            return f"unexpected(rc={rc})"
+
+        for i, (name, _, kind, want_default, want_strict) in enumerate(RUSTC_ASSERT_CASES):
             got = {
-                mode: ("returns" if "returned" in run(exe, str(i)) else "aborts")
+                mode: classify(kind, *run(exe, str(i)))
                 for mode, exe in binaries.items()
             }
             outcomes.append({"case": name, **got})
@@ -1594,12 +1688,16 @@ def check_rustc_probe(toolchain: str) -> dict[str, Any]:
                     f"{name}: rustc gives default={got['default']} strict={got['strict']}, "
                     f"the prototype expects default={want_default} strict={want_strict}"
                 )
-        values = run(binaries["default"], "layout").split()
-        padded = values + [""] * len(RUSTC_LAYOUT_FACTS)
-        for (expr, want), got_text in zip(RUSTC_LAYOUT_FACTS, padded):
-            layout.append({"expr": expr, "rustc": got_text, "table": want})
-            if got_text != str(want):
-                errors.append(f"{expr}: rustc gives {got_text!r}, the type table has {want}")
+        rc, out, err = run(binaries["default"], "layout")
+        if rc != 0:
+            errors.append(f"layout probe failed: rc={rc} stderr={err.strip()!r}")
+        else:
+            values = out.split()
+            padded = values + [""] * len(RUSTC_LAYOUT_FACTS)
+            for (expr, want), got_text in zip(RUSTC_LAYOUT_FACTS, padded):
+                layout.append({"expr": expr, "rustc": got_text, "table": want})
+                if got_text != str(want):
+                    errors.append(f"{expr}: rustc gives {got_text!r}, the type table has {want}")
     return {
         "ok": not errors, "errors": errors, "notes": [], "toolchain": toolchain,
         "assertions": outcomes, "layout": layout,
@@ -1873,9 +1971,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.rustc_probe:
         toolchain = args.rustc_toolchain
         if toolchain is None:
-            pinned = re.search(
-                r'^channel\s*=\s*"([^"]+)"', read_text(repo / "rust-toolchain.toml"), re.M
-            )
+            try:
+                tc_text = read_text(repo / "rust-toolchain.toml")
+            except OSError:
+                tc_text = ""
+            pinned = re.search(r'^channel\s*=\s*"([^"]+)"', tc_text, re.M)
             toolchain = pinned.group(1) if pinned else "nightly"
         checks["rustc_probe"] = check_rustc_probe(toolchain)
     result = {
