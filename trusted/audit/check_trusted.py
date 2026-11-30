@@ -10687,6 +10687,10 @@ def validate_export_ndjson_strict(
     # undetermined head (dependent or stuck types) is left alone.  Analysis
     # memoizes on (node, types of the node's free variables), so shared
     # closed subterms are visited once; cost is charged to the work budget.
+    # The same walk checks application arguments, let values, and
+    # declaration values against their declared types; those checks exist to
+    # keep binder types trustworthy for projections, so a projection-free
+    # export skips the pass.
     if expr_projs and not budget_reported:
         decl_type_root: dict[tuple[tuple[str, str | int], ...], int] = {
             ex: roots[0] for _, _, ex, _, roots in all_decl_entries if roots
@@ -10940,13 +10944,26 @@ def validate_export_ndjson_strict(
                     return peel_pi_type(binder[-1], red[2], domain=True)  # type: ignore[arg-type]
             return ("other",)
 
+        _CHECK_TYPED_VALUE_FUEL = 1 << 16
+
         def check_typed_value(
             ty_eid: int, val_eid: int, cid: int, label: str, lineno: int,
         ) -> None:
             cur_ty = ty_eid
             cur_val = val_eid
             cur_cid = cid
-            for _ in range(256):
+            # Every iteration either peels a binder pair (strictly smaller
+            # subterms) or unfolds a type alias; the step cap only guards
+            # against cyclic aliases and is a finding, never a silent pass.
+            peel_steps = 0
+            while True:
+                peel_steps += 1
+                if peel_steps > _CHECK_TYPED_VALUE_FUEL:
+                    add_finding(
+                        "v2_proj_integrity", lineno,
+                        f"{label} binder/type peeling exhausted fuel",
+                    )
+                    return
                 if not charge(1):
                     return
                 cur_ty = unwrap_mdata(cur_ty)

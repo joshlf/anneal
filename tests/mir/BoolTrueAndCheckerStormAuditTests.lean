@@ -1812,6 +1812,32 @@ x.defn('okLet', nat, x.let(x.pi(s1, nat), x.lam(s1, x.proj('S1', 0, x.bv(0))),
                            x.app(x.bv(0), x.app(x.c('okRet'), x.c('Nat.zero')))))
 expect('a3_well_typed_controls', x.raw())
 
+# ---------------- B4: declaration value checks past 256 binders ----------
+def b4_base():
+    x, nat, mk2 = nat_s1_s2(); s1 = x.c('S1')
+    x.defn('useProj', x.pi(s1, nat), x.lam(s1, x.proj('S1', 0, x.bv(0))))
+    return x, nat, s1, x.c('S2'), mk2
+# Parameter 300 declared S1 while the lambda binds S2.
+x, nat, s1, s2, mk2 = b4_base()
+ty, val = x.pi(s1, nat), x.lam(s2, x.proj('S2', 0, x.bv(0)))
+for _ in range(299):
+    ty, val = x.pi(nat, ty), x.lam(nat, val)
+x.defn('lie300', ty, val)
+expect('b4_param_lie_after_299_binders', x.raw(), 'v2_proj_integrity')
+# Result declared S1 while the body after 300 binders is an S2 constructor.
+x, nat, s1, s2, mk2 = b4_base(); ty, val = s1, mk2
+for _ in range(300):
+    ty, val = x.pi(nat, ty), x.lam(nat, val)
+x.defn('ret300', ty, val)
+expect('b4_result_lie_after_300_binders', x.raw(), 'v2_proj_integrity')
+# Control: a well-typed 300-binder definition.
+x, nat, s1, s2, mk2 = b4_base(); ty, val = nat, x.proj('S1', 0, x.bv(0))
+ty, val = x.pi(s1, ty), x.lam(s1, val)
+for _ in range(299):
+    ty, val = x.pi(nat, ty), x.lam(nat, val)
+x.defn('ok300', ty, val)
+expect('b4_well_typed_300_binders', x.raw())
+
 # ---------------- Real lean4export prefix: 0 findings, low latency --------
 real = open(sys.argv[1], 'rb').read()
 best = min((lambda t: (ct.validate_export_ndjson_strict(real), time.monotonic() - t)[1])(time.monotonic()) for _ in range(3))
