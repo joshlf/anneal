@@ -1635,6 +1635,64 @@ theorem symCalleeContract_of_callSummaryBoundedV2026 {cfg : SymConfig}
   symDepCalleeContract_of_callSummaryBoundedV2026 hBor hProt hSummary hPre hPost
     hBound
 
+/-! ### `MarkerCrateV2026` Bodies as Modular Callees (`[adv Ep2-B1]`) -/
+
+/-- `[adv Ep2-B1]` Every body accepted by `isCanonicalZeroArgUnitBodyV2026`
+(e.g. `zerocopy` `KnownLayout` / `Immutable` / `FromBytes` / `IntoBytes`
+marker impls) has a 1-step modular `CallSummaryBoundedV2026` above ANY caller
+body `rootBody`, ANY non-diverging saved caller frame, and ANY rest stack: it
+returns `()` and leaves the borrow-free caller memory untouched
+(`FramedMemV2026 (fun _ => False)`, and every field other than the call-stack
+metadata restored by `popCalleeFrameV2026` is verbatim). This closes the
+root-only gap of `ZeroArgUnitStepMemPreservingV2026` (`callStack = []`). -/
+theorem callSummaryBounded_of_canonicalUnitMarkerV2026 (rootBody : CapturedMir)
+    {body : CapturedMir} {expectedPath : DefPath} {expectedCanUnwind : Bool}
+    (hChk : MarkerCrateV2026.isCanonicalZeroArgUnitBodyV2026 body expectedPath
+      expectedCanUnwind = true) :
+    CallSummaryBoundedV2026 rootBody body
+      (fun args m => args = [] ∧ m.borrows = [] ∧ m.activeProtectors = [])
+      (fun _ m r memD =>
+        r = .unit ∧ FramedMemV2026 (fun _ => False) m memD ∧
+        memD.borrows = [] ∧
+        memD = { m with
+          callStack := memD.callStack
+          activeCallee := memD.activeCallee
+          activeProtectors := memD.activeProtectors })
+      (fun _ => False) (fun _ => False) (fun _ _ => 1) := by
+  intro args callerMem caller restStack ⟨hArgs, hBor, hProt⟩ hDiv _
+  subst hArgs
+  obtain ⟨_, bb₀, _, _, hLocs, hBBsEq, hStsEq, _, _, hTerm, hPhEq⟩ :=
+    MarkerCrateV2026.canonicalZeroArgUnit_shape_v2026 hChk
+  let memE : Memory :=
+    { callerMem with
+      callStack := caller :: restStack
+      activeCallee := some body }
+  have hEntry : calleeEntryFromSavedV2026 body [] caller restStack callerMem =
+      stateV2026 (frameV2026 0 0 [.uninit]) memE := by
+    show stateV2026 (frameV2026 0 0 (initLocalsAux 0 body.localDecls [])) memE = _
+    rw [hLocs]
+    rfl
+  have hStep0 :=
+    MarkerCrateV2026.canonical_zeroArgUnit_assign_step_v2026
+      (rootBody := rootBody) hChk memE rfl hBor
+  rw [hEntry]
+  refine wpUntilV2026_step_eq hStep0 (wpUntilV2026_stop ?_)
+  have hBorPop :
+      disableFrameBorrows callerMem.borrows (length (caller :: restStack))
+        (length ([.init .unit] : List LocalSlot)) = callerMem.borrows := by
+    rw [hBor]; rfl
+  refine ⟨bb₀, .unit, rfl, by rw [hPhEq]; rfl, rfl, hDiv, by rw [hBBsEq]; rfl,
+    by rw [hStsEq]; rfl, by rw [hStsEq]; rfl, hTerm, rfl, ?_, rfl, ?_⟩
+  · show hasFrameDeallocProtectorConflict callerMem.borrows
+      callerMem.activeProtectors _ _ = false
+    rw [hBor, hProt]; rfl
+  · refine ⟨rfl,
+      FramedMemV2026.of_stack_update (fun _ => False) callerMem _ restStack
+        (some caller.callerBody) (restoreCallerProtectors caller),
+      by rw [← hBor]; exact hBorPop, ?_⟩
+    dsimp only [popCalleeFrameV2026, stateV2026]
+    rw [hBorPop]
+
 /-! ## Part III: Partial-Correctness `WlpV2026` & Conjunctive WLP+Safety (`#4742` `WlpStepV2`) -/
 
 /-- Fuel-bounded weakest liberal precondition up to a checkpoint `stop` over

@@ -353,11 +353,21 @@ private def bumpCallCut : SymCallCut :=
     typeArgs := some []
     tyFuel := 1
     arity := 1
+    -- Exhaustive nested matches (zero `_sparseCasesOn`, `[adv Ep2-B1]`).
     summary := fun args =>
       match args with
-      | [.scalar x] =>
-        some { ret := .scalar (bumpRetExpr x), pre := bumpPreConds x, steps := 2 }
-      | _ => none }
+      | [] => none
+      | a :: rest =>
+        match rest with
+        | _ :: _ => none
+        | [] =>
+          match a with
+          | .scalar x =>
+            some { ret := .scalar (bumpRetExpr x), pre := bumpPreConds x, steps := 2 }
+          | .unit => none
+          | .aggregate _ _ => none
+          | .uninit => none
+          | .concrete _ => none }
 
 set_option maxHeartbeats 5000 in
 /-- **`BumpCanary` Stage-A callee-body blindness theorem**: for ANY arbitrary
@@ -1547,6 +1557,32 @@ theorem returnMem_leBytes_edge_cases :
     decodeLittleEndianBytes_uninit_mem_none (.tail _ (.head _)),
     decodeScalarBytes_uninit_mem_none false (.tail _ (.head _))⟩
 
+/-- `[adv Ep2-B1]` extra `LeBytesBridgeV2026` width/overflow edges: exactly
+`2^16` and `2^64` wrap to `0`, out-of-range encodings COLLIDE (so the
+`< 2^(8n)` hypothesis of `encodeLittleEndianBytes_injective_of_lt` is
+necessary, not decorative), width-0 scalar encode/decode are rejected, and a
+width-0 little-endian decode drops provenance. -/
+theorem returnMem_leBytes_wrap_and_width_edges :
+    decodeLittleEndianBytes (encodeLittleEndianBytes 65536 2 none) =
+      some (0, none) ∧
+    decodeLittleEndianBytes
+      (encodeLittleEndianBytes 18446744073709551616 8 (some (3, 4))) =
+      some (0, some (3, 4)) ∧
+    encodeLittleEndianBytes 65536 2 none = encodeLittleEndianBytes 0 2 none ∧
+    (¬ ∀ a b : Nat, encodeLittleEndianBytes a 2 none =
+      encodeLittleEndianBytes b 2 none → a = b) ∧
+    encodeScalarBytes ⟨255, 0⟩ none = none ∧
+    decodeScalarBytes [] true = none ∧
+    decodeLittleEndianBytes (encodeLittleEndianBytes 7 0 (some (1, 2))) =
+      some (0, none) := by
+  have hColl : encodeLittleEndianBytes 65536 2 none =
+      encodeLittleEndianBytes 0 2 none := rfl
+  refine ⟨?_, ?_, hColl, fun hInj => ?_, rfl, rfl, ?_⟩
+  · rw [decodeLittleEndianBytes_encodeLittleEndianBytes_mod]
+  · rw [decodeLittleEndianBytes_encodeLittleEndianBytes_mod]
+  · exact absurd (hInj 65536 0 hColl) (by decide)
+  · rw [decodeLittleEndianBytes_encodeLittleEndianBytes_mod]
+
 /-- `zerocopy`-shaped `KnownLayout`/`Immutable`/`FromBytes`/`IntoBytes`
 zero-arg unit marker bodies and reflective batch discharge via
 `MarkerCrateV2026`. -/
@@ -1592,6 +1628,108 @@ theorem returnMem_markerCrate_batch_discharge :
         UnitMarkerAtV2026 b id [] :=
   unitMarkers_of_allCanonicalUnitMarkersV2026 (bodies := zcMarkerBodies)
     (ids := zcMarkerPaths) [] rfl
+
+/-- `[adv Ep2-B1]` Caller
+`fn marker_caller() -> u8 { let r = 77; let _u = known_layout_marker(); r }`
+holding global allocations `allocWritable`/`allocUntouched`. -/
+private def markerCallerBody : CapturedMir :=
+  { defPath := "test::marker_caller"
+    phase := .runtimePostCleanup
+    role := .subject
+    argCount := 0
+    localDecls := [testDecl "_0", testDecl "_u" testUnitTy]
+    basicBlocks :=
+      [ { statements :=
+            [ testStmt (.storageLive 1)
+            , testStmt (.assign (testPlace 0) (.use (testConstU8 77))) ]
+          terminator := testCallTerm
+            "zerocopy::KnownLayout::only_derive_is_allowed_to_implement_this_trait"
+            [] 1 1
+          isCleanup := false }
+      , { statements := []
+          terminator := testTerm .return_
+          isCleanup := false } ]
+    fnAbi := testFnAbi
+    layouts := testLayouts
+    allocations := [allocWritable, allocUntouched] }
+
+/-- `[adv Ep2-B1]` **`MarkerCrateV2026` + `CallSummaryV2026` +
+`ReturnMemV2026` caller-frame canary**: a real caller invokes the `zerocopy`
+`KnownLayout` marker body as an inline NESTED callee (not a root body), using
+the stack-generic `callSummaryBounded_of_canonicalUnitMarkerV2026` (derived
+from the reflective recognizer alone) and `wpUntilV2026_call_framed` with the
+EMPTY writable set: the caller's already-initialized return slot `_0 = 77`
+(a sibling of the call destination `_1`) survives the call and is returned,
+and untouched global `allocId = 2` is preserved verbatim. -/
+theorem markerCrate_nested_callee_preserves_caller_frame :
+    ∃ bound, ExecWithinStepsV2026 markerCallerBody [] [zcKnownLayoutBody]
+      (mirNormalPost (fun r m =>
+        r = .scalar ⟨77, 1⟩ ∧
+        lookupGlobalAlloc m.globals 2 = some allocUntouched)) bound := by
+  let s₀ := initMachineStateWithCallees markerCallerBody [] [zcKnownLayoutBody]
+  let sCall : MachineState :=
+    stateV2026 (frameV2026 0 2 [.init (.scalar ⟨77, 1⟩), .uninit]) s₀.memory
+  have hPreSteps : StepsToV2026 markerCallerBody 2 s₀ sCall :=
+    .step rfl (.step rfl (.refl _))
+  let caller : SavedCallerFrame :=
+    savedCallerV2026 markerCallerBody sCall.frame sCall.frame.locals
+      (testPlace 1) 1 sCall.memory.activeProtectors .continue_
+  have hCallStep :
+      v2026Step markerCallerBody sCall =
+        .step (calleeEntryFromSavedV2026 zcKnownLayoutBody [] caller []
+          sCall.memory) := rfl
+  let post : MirOutcome → Prop :=
+    mirNormalPost (fun r m =>
+      r = .scalar ⟨77, 1⟩ ∧
+      lookupGlobalAlloc m.globals 2 = some allocUntouched)
+  have hChk : isCanonicalZeroArgUnitBodyV2026 zcKnownLayoutBody
+      "zerocopy::KnownLayout::only_derive_is_allowed_to_implement_this_trait"
+      false = true := rfl
+  have hSum :=
+    ((callSummaryBounded_of_canonicalUnitMarkerV2026 markerCallerBody hChk
+      ).to_summary.mono
+      (onDone₂ := post) (onFault₂ := fun _ => False)
+      (fun _ _ h => h) (fun _ _ _ _ _ h => h) (fun _ h => False.elim h)
+      (fun _ h => h))
+      [] sCall.memory caller [] ⟨rfl, rfl, rfl⟩ rfl rfl
+  have hAfterCall :
+      ∃ F, wpUntilOkV2026 markerCallerBody (fun _ => False) post F sCall := by
+    refine wpUntilV2026_call_framed (W := fun _ => False)
+      (lid := 1) (oldSlot := .uninit)
+      hCallStep rfl rfl (fun hc => by cases hc) hSum
+      (fun retVal memD hR => by
+        obtain ⟨_, hFr, hBorD, _⟩ := hR
+        exact ⟨hFr, by rw [hBorD]; rfl⟩)
+      (fun retVal _ _ locals2 mem2 hR hMem2Eq hFr2 hRetMem _ _ hGetNe => by
+        obtain ⟨hRetEq, _, hBorD, _⟩ := hR
+        subst hRetEq
+        have hKeep0 : get? locals2 0 = some (.init (.scalar ⟨77, 1⟩)) :=
+          hGetNe 0 (by decide)
+        have hAlloc2 : lookupGlobalAlloc mem2.globals 2 = some allocUntouched :=
+          hFr2.globalsFrame 2 allocUntouched rfl (fun h => h)
+        have hBor2 : mem2.borrows = [] := by
+          rw [hMem2Eq]
+          change invalidateConflictingBorrows _ _ _ _ = []
+          rw [hBorD]; rfl
+        have hProt2 : mem2.activeProtectors = [] := hRetMem.protectorsRestored
+        have hRetDone :
+            v2026Step markerCallerBody
+              (stateV2026 (headFrameV2026 1 locals2) mem2) =
+              .done (.normal (.scalar ⟨77, 1⟩,
+                { mem2 with
+                  borrows := disableFrameBorrows mem2.borrows 0
+                    (length locals2) })) :=
+          v2026Step_return_ok (rootBody := markerCallerBody)
+            (curBody := markerCallerBody)
+            (by change mem2.activeCallee.getD markerCallerBody = markerCallerBody
+                rw [hRetMem.activeRestored]; rfl)
+            rfl rfl rfl rfl rfl hRetMem.stackRestored hKeep0
+            (by dsimp only [stateV2026]; rw [hBor2, hProt2]; rfl) rfl
+        exact ⟨1, wpUntilV2026_done_eq hRetDone ⟨rfl, hAlloc2⟩⟩)
+  obtain ⟨F, hF⟩ := hAfterCall
+  exact ⟨2 + F,
+    reachesDoneWithinV2026_of_stepsTo hPreSteps
+      (wpUntilOkV2026_false_iff_reachesDoneWithinV2026.mp hF)⟩
 
 /-- Negative non-canonical marker rejections: malformed path, empty path,
 non-zero `argCount`, `canUnwind = true`, `isCleanup = true`, wrong statement
@@ -1726,71 +1864,311 @@ theorem returnMem_stepShield_and_framedMem_canaries :
     cases hEq
   exact ⟨hFr, hExt, hNotBad⟩
 
-/-! ## Section 5: Exhaustive 4-Module `.olean` + Suite-Theorem Meta-Audit -/
+/-- `[adv Ep2-B1]` caller-owned referent-slot framing: a write into the root
+frame's `callerLocals` (the slots backing incoming `&T` / `&mut T` / raw-pointer
+arguments, addressed by NO `AllocId`) is NOT authorized by ANY writable set `W`
+(even `W := fun _ => True`), so `FramedMemV2026` can no longer certify a callee
+that scribbles through an incoming `&mut` argument as "frame-preserving";
+`ReturnMemV2026.globalsFramed` and `FramedMemV2026.trans` expose the
+preservation to downstream callers. -/
+theorem returnMem_framedMem_callerLocals_write_rejected :
+    (∀ (W : AllocId → Prop) (m : Memory),
+      m.callerLocals = [.init (.scalar ⟨1, 1⟩)] →
+      ¬ FramedMemV2026 W m
+        { m with callerLocals := [.init (.scalar ⟨2, 1⟩)] }) ∧
+    (∀ (W : AllocId → Prop) (m₁ m₂ m₃ : Memory),
+      FramedMemV2026 W m₁ m₂ → FramedMemV2026 W m₂ m₃ →
+      m₃.callerLocals = m₁.callerLocals) ∧
+    (∀ (caller : SavedCallerFrame) (rest : List SavedCallerFrame)
+      (retVal : Value) (mB mA : Memory) (locals : List LocalSlot),
+      ReturnMemV2026 caller rest retVal mB mA locals →
+      mA.callerLocals = mB.callerLocals) := by
+  refine ⟨fun W m hCL hFr => ?_, fun _ _ _ _ h₁ h₂ => (h₁.trans h₂).callerLocalsEq,
+    fun _ _ _ _ _ _ h => h.globalsFramed.callerLocalsEq⟩
+  have h := hFr.callerLocalsEq
+  rw [hCL] at h
+  injection h with hHd _
+  injection hHd with hV
+  injection hV with hS
+  injection hS with hBits _
+  cases hBits
 
-open Lean Elab Command in
-private def hasSubStr (s pat : String) : Bool :=
+/-! ## Section 5: Exhaustive 4-Module + Test-Module `.olean` Meta-Audit
+
+`[adv Ep2-B1]` hardening of the trailing meta-audit:
+1. ONE pure per-constant policy (`MetaAudit.constViolations`) is shared by every
+   module audit and by an injected-violation self-test, which proves the
+   checker actually flags `Classical.choice`, axiom declarations,
+   `Lean.ofReduceBool`, unallow-listed `Quot.sound`, `noncomputable`,
+   `@[implemented_by]`, `Array.push`, `sorryAx`, `._unsafe_rec`,
+   `_sparseCasesOn`, and unsafe/partial definitions (and accepts a clean one).
+2. Every `quotAllow` entry must live in the audited module AND genuinely carry
+   `Quot.sound` (no stale or over-broad allow-list entries).
+3. EVERY constant of THIS test module (all suite theorems, private helpers,
+   canary MIR bodies, auxiliary matchers/equation lemmas) is audited strictly
+   (`⊆ [propext]`, empty allow-list), except the meta-audit's own
+   `CommandElabM` helpers in `MetaAudit`.
+4. Brief Section 3A/3B export presence check for both Episode 2 modules.
+5. Source text gates over the three Episode 2 files: comment/string-aware
+   forbidden-token scan, `prelude` + zero `import Init`, `<= 100` columns, and
+   `maxHeartbeats` overrides clamped to `<= 5000`. -/
+
+namespace MetaAudit
+
+open Lean Elab Command
+
+def hasSubStr (s pat : String) : Bool :=
   (s.splitOn pat).length > 1
 
-open Lean Elab Command in
-private def auditModuleStrict (modName : Name) (quotAllow : List Name) :
+/-- Pure per-constant hygiene policy; `axs` is `Lean.collectAxioms n`. -/
+def constViolations (env : Environment) (n : Name) (ci : ConstantInfo)
+    (axs : Array Name) (quotAllow : List Name) : List String := Id.run do
+  let s := n.toString
+  let mut bad : List String := []
+  if hasSubStr s ("_unsafe" ++ "_rec") then
+    bad := s!"_unsafe_rec: {s}" :: bad
+  if hasSubStr s "sparseCasesOn" then
+    bad := s!"_sparseCasesOn: {s}" :: bad
+  if Lean.isNoncomputable env n then
+    bad := s!"noncomputable: {s}" :: bad
+  if ci.isUnsafe then
+    bad := s!"unsafe decl: {s}" :: bad
+  match ci with
+  | .axiomInfo _ => bad := s!"axiom decl: {s}" :: bad
+  | .defnInfo v =>
+    if v.safety != .safe then bad := s!"non-safe def: {s}" :: bad
+  | _ => pure ()
+  if let some impl := Lean.Compiler.getImplementedBy? env n then
+    bad := s!"implemented_by override: {s} -> {impl}" :: bad
+  for u in ci.getUsedConstantsAsSet.toList do
+    let us := u.toString
+    if u == ``Array.ofFn || u == ``Array.push then
+      bad := s!"Array.ofFn/push used by {s}" :: bad
+    if u == ``sorryAx then
+      bad := s!"sorryAx used by {s}" :: bad
+    if hasSubStr us "sparseCasesOn" then
+      bad := s!"references {us}: {s}" :: bad
+    if hasSubStr us ("_unsafe" ++ "_rec") then
+      bad := s!"references {us}: {s}" :: bad
+  for a in axs do
+    if a == ``propext then pure ()
+    else if a == ``Quot.sound && quotAllow.contains n then pure ()
+    else bad := s!"disallowed axiom {a}: {s}" :: bad
+  return bad
+
+def reportOrPass (label : String) (bad : List String) (count minCount : Nat) :
     CommandElabM Unit := do
+  let bad := if count < minCount then
+      s!"only {count} constants audited (< {minCount}): vacuous audit" :: bad
+    else bad
+  if !bad.isEmpty then
+    for b in bad.take 100 do logError m!"{b}"
+    throwError m!"[{label}] AUDIT FAIL: {bad.length} violations"
+  logInfo m!"[{label}] AUDIT PASS ({count} constants)"
+
+def auditModuleStrict (modName : Name) (quotAllow : List Name)
+    (minCount : Nat := 100) : CommandElabM Unit := do
   let env ← getEnv
   let some modIdx := env.getModuleIdx? modName
     | throwError m!"module {modName} not imported"
-  let mut bad : Array String := #[]
+  let mut bad : List String := []
   let mut count : Nat := 0
   for imp in env.header.moduleData[modIdx.toNat]!.imports do
     if imp.module == `Init then
-      bad := bad.push s!"direct `import Init` in {modName}"
+      bad := s!"direct `import Init` in {modName}" :: bad
+  for q in quotAllow do
+    if env.getModuleIdxFor? q != some modIdx then
+      bad := s!"stale quotAllow entry (not in {modName}): {q}" :: bad
+    else
+      let axs ← liftCoreM <| Lean.collectAxioms q
+      if !axs.contains ``Quot.sound then
+        bad := s!"over-broad quotAllow entry (no Quot.sound): {q}" :: bad
   for (n, ci) in env.constants.map₁.toList do
     if env.getModuleIdxFor? n != some modIdx then continue
     count := count + 1
-    let s := n.toString
-    if hasSubStr s ("_unsafe" ++ "_rec") then
-      bad := bad.push s!"_unsafe_rec: {s}"
-    if hasSubStr s "sparseCasesOn" then
-      bad := bad.push s!"_sparseCasesOn: {s}"
-    if Lean.isNoncomputable env n then
-      bad := bad.push s!"noncomputable: {s}"
-    match ci with
-    | .axiomInfo _ => bad := bad.push s!"axiom decl: {s}"
-    | .opaqueInfo v =>
-      if v.isUnsafe then bad := bad.push s!"unsafe opaque: {s}"
-    | .defnInfo v =>
-      if v.safety != .safe then
-        bad := bad.push s!"non-safe def ({repr v.safety}): {s}"
-    | _ => pure ()
-    if let some impl := Lean.Compiler.getImplementedBy? env n then
-      bad := bad.push s!"implemented_by override forbidden: {s} -> {impl}"
-    for u in ci.getUsedConstantsAsSet.toList do
-      let us := u.toString
-      if u == ``Array.ofFn || u == ``Array.push then
-        bad := bad.push s!"Array.ofFn/push used by {s}"
-      if u == ``sorryAx then
-        bad := bad.push s!"sorryAx used by {s}"
-      if hasSubStr us "sparseCasesOn" then
-        bad := bad.push s!"references {us}: {s}"
-      if hasSubStr us ("_unsafe" ++ "_rec") then
-        bad := bad.push s!"references {us}: {s}"
     let axs ← liftCoreM <| Lean.collectAxioms n
-    for a in axs do
-      if a == ``propext then pure ()
-      else if a == ``Quot.sound && quotAllow.contains n then pure ()
-      else bad := bad.push s!"disallowed axiom {a}: {s}"
-  if !bad.isEmpty then
-    for b in bad.toList.take 100 do logError m!"{b}"
-    throwError m!"[{modName}] AUDIT FAIL: {bad.size} violations"
-  logInfo m!"[{modName}] AUDIT PASS ({count} constants, quotAllow={quotAllow.length})"
+    bad := constViolations env n ci axs quotAllow ++ bad
+  reportOrPass s!"{modName} quotAllow={quotAllow.length}" bad count minCount
 
-open Lean Elab Command in
-private def auditSuiteTheorems (names : List Name) : CommandElabM Unit := do
-  for n in names do
+/-- Strict audit of EVERY constant defined in the current (test) module,
+except the meta-audit helpers under `exclPrefix`. -/
+def auditCurrentModule (exclPrefix : Name) (minCount : Nat) :
+    CommandElabM Unit := do
+  let env ← getEnv
+  let mut bad : List String := []
+  let mut count : Nat := 0
+  for (n, ci) in env.constants.map₂.toList do
+    let user := (Lean.privateToUserName? n).getD n
+    if exclPrefix.isPrefixOf user then continue
+    count := count + 1
     let axs ← liftCoreM <| Lean.collectAxioms n
-    for a in axs do
-      if a != ``propext then
-        throwError m!"suite theorem {n} uses disallowed axiom {a}"
+    bad := constViolations env n ci axs [] ++ bad
+  reportOrPass "test module (all local constants)" bad count minCount
 
+/-- Self-test helper: the policy MUST flag `ci` with a message containing
+`needle`. -/
+def expectFlag (label : String) (n : Name) (ci : ConstantInfo)
+    (axs : Array Name) (needle : String) (quotAllow : List Name := []) :
+    CommandElabM Unit := do
+  let v := constViolations (← getEnv) n ci axs quotAllow
+  if !(v.any (fun b => hasSubStr b needle)) then
+    throwError m!"[self-test] audit failed to flag injected {label} ({n}): {v}"
+
+def expectFlagLib (label : String) (n : Name) (needle : String) :
+    CommandElabM Unit := do
+  let some ci := (← getEnv).find? n
+    | throwError m!"[self-test] library constant {n} missing"
+  let axs ← liftCoreM <| Lean.collectAxioms n
+  expectFlag label n ci axs needle
+
+def expectCleanLib (n : Name) (quotAllow : List Name := []) :
+    CommandElabM Unit := do
+  let some ci := (← getEnv).find? n
+    | throwError m!"[self-test] library constant {n} missing"
+  let axs ← liftCoreM <| Lean.collectAxioms n
+  let v := constViolations (← getEnv) n ci axs quotAllow
+  if !v.isEmpty then
+    throwError m!"[self-test] audit spuriously flagged clean {n}: {v}"
+
+def synthDefn (nm : Name) (val : Expr) (safety : DefinitionSafety) :
+    ConstantInfo :=
+  .defnInfo
+    { name := nm, levelParams := [], type := mkConst ``Bool, value := val,
+      hints := .opaque, safety := safety, all := [nm] }
+
+/-! ### Comment/string-aware source text gates -/
+
+/-- Strip `--` line comments, nested `/- ... -/` block comments, string
+literals, and char literals (structural recursion on the character list). -/
+def stripAux : List Char → Nat → Bool → Bool → List Char → List Char
+  | [], _, _, _, acc => acc.reverse
+  | '\n' :: rest, d, _, s, acc => stripAux rest d false s ('\n' :: acc)
+  | _ :: rest, d, true, s, acc => stripAux rest d true s acc
+  | '\\' :: _ :: rest, d, false, true, acc => stripAux rest d false true acc
+  | '"' :: rest, d, false, true, acc => stripAux rest d false false (' ' :: acc)
+  | _ :: rest, d, false, true, acc => stripAux rest d false true acc
+  | '/' :: '-' :: rest, d + 1, false, false, acc =>
+    stripAux rest (d + 2) false false acc
+  | '-' :: '/' :: rest, d + 1, false, false, acc =>
+    stripAux rest d false false (' ' :: acc)
+  | _ :: rest, d + 1, false, false, acc => stripAux rest (d + 1) false false acc
+  | '/' :: '-' :: rest, 0, false, false, acc =>
+    stripAux rest 1 false false (' ' :: acc)
+  | '-' :: '-' :: rest, 0, false, false, acc => stripAux rest 0 true false acc
+  | '\'' :: '\\' :: _ :: '\'' :: rest, 0, false, false, acc =>
+    stripAux rest 0 false false (' ' :: acc)
+  | '\'' :: _ :: '\'' :: rest, 0, false, false, acc =>
+    stripAux rest 0 false false (' ' :: acc)
+  | '"' :: rest, 0, false, false, acc => stripAux rest 0 false true (' ' :: acc)
+  | c :: rest, 0, false, false, acc => stripAux rest 0 false false (c :: acc)
+
+def stripCode (src : String) : String :=
+  (stripAux src.toList 0 false false []).foldl String.push ""
+
+def isTokChar (c : Char) : Bool :=
+  c.isAlphanum || c == '_' || c == '!'
+
+def tokens (line : String) : List String :=
+  (line.splitToList (fun c => !isTokChar c)).filter (fun t => !t.isEmpty)
+
+def forbiddenToks : List String :=
+  [ "so" ++ "rry", "ad" ++ "mit", "native" ++ "_decide", "decide" ++ "!"
+  , "om" ++ "ega", "bv" ++ "_decide", "by" ++ "_cases", "gr" ++ "ind"
+  , "ax" ++ "iom", "non" ++ "computable", "implemented" ++ "_by" ]
+
+/-- Declaration-modifier pairs (`partial def`, `unsafe def`, ...). -/
+def forbiddenPairs : List String → List String
+  | a :: b :: rest =>
+    let declKw := ["def", "theorem", "inductive", "structure", "instance",
+      "abbrev", "opaque"]
+    if (a == "par" ++ "tial" || a == "unsa" ++ "fe") && declKw.contains b then
+      s!"{a} {b}" :: forbiddenPairs (b :: rest)
+    else forbiddenPairs (b :: rest)
+  | _ => []
+
+/-- `maxHeartbeats N` overrides must satisfy `N <= 5000`. -/
+def heartbeatViolations (hb : String) : List String → List String
+  | a :: b :: rest =>
+    if a == hb then
+      match b.toNat? with
+      | some k =>
+        if k ≤ 5000 then heartbeatViolations hb rest
+        else s!"{hb} {k} > 5000" :: heartbeatViolations hb rest
+      | none => s!"unparsable {hb} `{b}`" :: heartbeatViolations hb rest
+    else heartbeatViolations hb (b :: rest)
+  | [a] => if a == hb then [s!"dangling {hb}"] else []
+  | [] => []
+
+def textGateFile (path : String) (requirePrelude : Bool) :
+    CommandElabM (List String) := do
+  unless (← System.FilePath.pathExists path) do
+    throwError m!"[text-gate] {path} not found (run from the worktree root)"
+  let src ← IO.FS.readFile path
+  let mut bad : List String := []
+  let mut ln := 0
+  for l in src.splitOn "\n" do
+    ln := ln + 1
+    let cols := (l.toList.filter (· != '\r')).length
+    if cols > 100 then
+      bad := s!"{path}:{ln}: {cols} cols > 100" :: bad
+  let hb := "maxHeart" ++ "beats"
+  ln := 0
+  let mut sawPrelude := false
+  let mut sawCode := false
+  for l in (stripCode src).splitOn "\n" do
+    ln := ln + 1
+    let ts := tokens l
+    if !sawCode && !ts.isEmpty then
+      sawCode := true
+      sawPrelude := ts == ["prelude"]
+    if ts == ["import", "In" ++ "it"] then
+      bad := s!"{path}:{ln}: direct `import Init`" :: bad
+    for t in ts do
+      if forbiddenToks.contains t then
+        bad := s!"{path}:{ln}: forbidden token `{t}`" :: bad
+    for v in forbiddenPairs ts ++ heartbeatViolations hb ts do
+      bad := s!"{path}:{ln}: {v}" :: bad
+  if requirePrelude && !sawPrelude then
+    bad := s!"{path}: first code token is not `prelude`" :: bad
+  return bad
+
+end MetaAudit
+
+open Lean Elab Command MetaAudit in
+-- Injected-violation self-test: the shared policy MUST flag every class of
+-- violation (and accept clean constants), so a PASS below is meaningful.
+run_cmd do
+  expectFlagLib "Classical.choice use" ``Classical.em
+    "disallowed axiom Classical.choice"
+  expectFlagLib "axiom declaration" ``Classical.choice "axiom decl"
+  expectFlagLib "Lean.ofReduceBool" ``Lean.ofReduceBool
+    "disallowed axiom Lean.ofReduceBool"
+  expectFlagLib "unallow-listed Quot.sound" ``funext
+    "disallowed axiom Quot.sound"
+  expectFlagLib "noncomputable" ``Classical.epsilon "noncomputable"
+  expectFlagLib "implemented_by" ``Array.foldlM "implemented_by"
+  expectFlagLib "Array.push" ``Array.filter "Array.ofFn/push"
+  expectFlagLib "Array.ofFn" ``Array.range "Array.ofFn/push"
+  expectFlag "sorryAx" `Injected.usesSorry
+    (synthDefn `Injected.usesSorry
+      (mkApp2 (mkConst ``sorryAx [Level.one]) (mkConst ``Bool)
+        (mkConst ``Bool.false)) .safe)
+    #[``sorryAx] "sorryAx used"
+  expectFlag "_unsafe_rec" (`Injected.loop ++ Name.mkSimple ("_unsafe" ++ "_rec"))
+    (synthDefn `Injected.loop (mkConst ``Bool.true) .unsafe) #[] "_unsafe_rec"
+  expectFlag "_sparseCasesOn" `Injected.foo._sparseCasesOn_1
+    (synthDefn `Injected.foo._sparseCasesOn_1 (mkConst ``Bool.true) .safe)
+    #[] "_sparseCasesOn"
+  expectFlag "partial def" `Injected.part
+    (synthDefn `Injected.part (mkConst ``Bool.true) .partial) #[] "non-safe def"
+  expectFlag "unsafe def" `Injected.uns
+    (synthDefn `Injected.uns (mkConst ``Bool.true) .unsafe) #[] "unsafe decl"
+  -- Positive controls: clean constants, and a precisely allow-listed bridge.
+  expectCleanLib ``Nat.succ_le_succ
+  expectCleanLib ``funext [``funext]
+  logInfo m!"[self-test] PASS: audit policy flags all 13 injected violation classes"
+
+open Lean Elab Command MetaAudit in
 -- Exhaustive audit across ALL FOUR converged modules:
 run_cmd do
   auditModuleStrict `Anneal.MirTyEqV2026 []
@@ -1809,9 +2187,12 @@ run_cmd do
     , `Anneal.LoopInvAndCallSummaryV2026.verifyStatefulMirNoPanic_of_wpUntilOkV2026
     , `Anneal.LoopInvAndCallSummaryV2026.verifyMirNoPanic_of_wlp_and_safety ]
 
--- Audit every theorem in this test suite (strictly ⊆ [propext]):
+open Lean Elab Command MetaAudit in
+-- Audit EVERY constant of this test module (strictly ⊆ [propext], no
+-- allow-list), not just a hand-picked list of suite theorems:
 run_cmd do
-  auditSuiteTheorems
+  auditCurrentModule `Anneal.Tests.SymTreeMirTyEqAndLoopCall.MetaAudit 24
+  let required : List Name :=
     [ ``mirTyEq_all21_rigidTy_and_callConv
     , ``mirTyEq_layoutIdx_discrimination
     , ``mirTyEq_fuel_exhaustion_and_monotonicity
@@ -1832,18 +2213,95 @@ run_cmd do
     , ``loopInv_negative_diverging_and_forged_summary_refuted
     , ``returnMem_leBytes_u16_u32_u64_symbolic
     , ``returnMem_leBytes_edge_cases
+    , ``returnMem_leBytes_wrap_and_width_edges
     , ``returnMem_markerCrate_batch_discharge
     , ``returnMem_markerCrate_negative_rejections
-    , ``returnMem_stepShield_and_framedMem_canaries ]
+    , ``markerCrate_nested_callee_preserves_caller_frame
+    , ``returnMem_stepShield_and_framedMem_canaries
+    , ``returnMem_framedMem_callerLocals_write_rejected ]
+  let env ← getEnv
+  for n in required do
+    match env.find? n with
+    | some (.thmInfo _) => pure ()
+    | _ => throwError m!"suite theorem {n} missing or not a theorem"
+  logInfo m!"[suite] {required.length} suite theorems present"
+
+open Lean Elab Command in
+-- Brief Section 3A/3B export presence check for both Episode 2 modules:
+run_cmd do
+  let rm := `Anneal.MirWp
+  let lb := `Anneal.MirWp.LeBytesBridgeV2026
+  let mc := `Anneal.MirWp.MarkerCrateV2026
+  let li := `Anneal.LoopInvAndCallSummaryV2026
+  let required : List Name :=
+    [ `frameV2026, `stateV2026, `stackStateV2026, `StepShieldV2026, `RunsV2026
+    , `v2026Step_stmt, `v2026Step_term, `v2026Step_assign_local
+    , `v2026Step_storageLive, `v2026Step_storageDead, `v2026Step_nop
+    , `v2026Step_goto, `v2026Step_switchInt, `v2026Step_assert
+    , `v2026Step_return_ok, `FramedMemV2026, `FramedMemV2026.refl
+    , `FramedMemV2026.trans, `FramedMemV2026.to_memFrameExtV2026
+    , `ReturnMemV2026 ].map (rm ++ ·) ++
+    [ `encodeLittleEndianBytes_eq_map_toLeBytes
+    , `decodeLittleEndianBytes_eq_fromLeBytes
+    , `encodeLittleEndianBytes_length_eq, `decodeLittleEndianBytes_lt_two_pow
+    , `decodeScalarBytes_encodeScalarBytes_mod
+    , `decodeScalarBytes_encodeScalarBytes_exact
+    , `encodeLittleEndianBytes_injective_of_lt
+    , `decodeScalarBytes_uninit_mem_none, `u16_leBytes_scalar_roundtrip
+    , `u32_leBytes_scalar_roundtrip, `u64_leBytes_scalar_roundtrip
+    ].map (lb ++ ·) ++
+    [ `isCanonicalZeroArgUnitBodyV2026, `canonicalUnitMarkerBodyV2026
+    , `unit0_safe_verified_v2026, `marker_safe_and_at_v2026
+    , `allCanonicalZeroArgBodiesV2026, `allCanonicalUnitMarkersV2026
+    , `canonicalZeroArgUnit_shape_v2026, `canonical_zeroArgUnit_assign_step_v2026
+    ].map (mc ++ ·) ++
+    [ `wpUntilV2026, `execUntilV2026, `wpUntilOkV2026, `wpReachV2026
+    , `LoopHeadV2026, `wpUntilV2026_zero_iff, `wpUntilV2026_step
+    , `wpUntilV2026_stop, `wpUntilV2026_mono, `wpUntilV2026_fuel_mono
+    , `wpUntilV2026_bind, `wpUntilV2026_bind_exists, `wpLoopV2026_nat
+    , `wpLoopV2026_nat_exists, `wpLoopV2026_nat_var, `wpLoopV2026_countdown
+    , `wpLoopV2026_list, `wpLoopV2026_list_split, `wpLoopV2026_acc
+    , `calleeFrameV2026, `stepMirFn_call_ok, `stepMirFn_returnToCaller_ok
+    , `CalleeReturnsV2026, `CallSummaryV2026, `wpUntilV2026_call
+    , `wpUntilV2026_call_of_summary, `wpUntilV2026_call_framed
+    , `wpUntilOkV2026_of_symProgExecTreeUntil
+    , `WlpV2026, `wlpUntilV2026, `execWlpUntilV2026, `CalleeAtReturnV2026
+    , `CallSummaryAtV2026, `WlpV2026.of_step, `WlpV2026.assign
+    , `WlpV2026.assign_local, `WlpV2026.storageLive, `WlpV2026.storageDead
+    , `WlpV2026.nop, `WlpV2026.goto, `WlpV2026.switchInt, `WlpV2026.assert
+    , `WlpV2026.return_top, `WlpV2026.call, `WlpV2026.callTerm
+    , `WlpV2026.returnTo, `execWithinStepsV2026_of_wlp_and_safety
+    , `mirWpConverges_of_wlp_and_safety
+    , `callSummaryBounded_of_canonicalUnitMarkerV2026 ].map (li ++ ·)
+  let env ← getEnv
+  let missing := required.filter (fun n => !env.contains n)
+  if !missing.isEmpty then
+    throwError m!"[brief-exports] FAIL: missing {missing}"
+  logInfo m!"[brief-exports] PASS: all {required.length} Episode 2 exports present"
+
+open Lean Elab Command MetaAudit in
+-- Source text gates over the three Episode 2 files:
+run_cmd do
+  let bad :=
+    (← textGateFile "theory/Anneal/MirWp/ReturnMemAndLeBytesV2026.lean" true) ++
+    (← textGateFile "theory/Anneal/LoopInvAndCallSummaryV2026.lean" true) ++
+    (← textGateFile "tests/mir/SymTreeMirTyEqAndLoopCallTests.lean" false)
+  if !bad.isEmpty then
+    for b in bad.take 100 do logError m!"{b}"
+    throwError m!"[text-gate] FAIL: {bad.length} violations"
+  logInfo m!"[text-gate] PASS: 0 forbidden tokens, 0 lines > 100 cols, prelude, \
+    0 `import Init`, {"maxHeart" ++ "beats"} <= 5000"
 
 -- Runtime depth-5001 (> 4096) exactness check for `Anneal.MirTyEqV2026`:
 run_cmd do
   let d := Anneal.MirTyEqV2026.rigidTyDepth (mkDeepTestTy 5000)
   if d != 5001 then
     throwError m!"rigidTyDepth runtime mismatch at depth 5001: got {d}"
-  if Anneal.MirTyEqV2026.rigidTyBeqAt 5000 (mkDeepTestTy 5000) (mkDeepTestTy 5000) != false then
+  if Anneal.MirTyEqV2026.rigidTyBeqAt 5000 (mkDeepTestTy 5000) (mkDeepTestTy 5000)
+      != false then
     throwError m!"rigidTyBeqAt 5000 should exhaust on depth 5001"
-  if Anneal.MirTyEqV2026.rigidTyBeqAt 5001 (mkDeepTestTy 5000) (mkDeepTestTy 5000) != true then
+  if Anneal.MirTyEqV2026.rigidTyBeqAt 5001 (mkDeepTestTy 5000) (mkDeepTestTy 5000)
+      != true then
     throwError m!"rigidTyBeqAt 5001 should accept depth 5001"
   Lean.logInfo m!"[runtime-parity] rigidTyDepth (mkDeepTestTy 5000) = {d} (EXACT)"
 

@@ -893,8 +893,13 @@ theorem lookupGlobalAlloc_append_fresh {xs : List CapturedAllocation}
 /-- Writable-allocation-set memory framing predicate over unmodified
 `V2026_06_01` `Memory`: every global allocation in `m` outside the writable
 set `W` resolves to the exact same `CapturedAllocation` in `m'`, fresh id
-counters advance monotonically, and static program tables (`callees`,
-`traitImpls`, `fnPtrs`) are preserved. -/
+counters advance monotonically, static program tables (`callees`,
+`traitImpls`, `fnPtrs`) are preserved, and the root caller-owned referent
+slots (`callerLocals`, backing incoming `&T`/`&mut T`/raw-pointer arguments
+of the root frame, which are NOT addressed by any `AllocId` and hence can
+never be named by `W`) are preserved verbatim. Without `callerLocalsEq`, a
+callee writing through an incoming `&mut` argument into `callerLocals` would
+satisfy `FramedMemV2026 (fun _ => False)` (`[adv Ep2-B1]`). -/
 structure FramedMemV2026 (W : AllocId → Prop) (m m' : Memory) : Prop where
   globalsFrame :
     ∀ aid a, lookupGlobalAlloc m.globals aid = some a → ¬ W aid →
@@ -905,10 +910,11 @@ structure FramedMemV2026 (W : AllocId → Prop) (m m' : Memory) : Prop where
   calleesEq : m'.callees = m.callees
   traitImplsEq : m'.traitImpls = m.traitImpls
   fnPtrsEq : m'.fnPtrs = m.fnPtrs
+  callerLocalsEq : m'.callerLocals = m.callerLocals
 
 theorem FramedMemV2026.refl (W : AllocId → Prop) (m : Memory) :
     FramedMemV2026 W m m :=
-  ⟨fun _ _ h _ => h, Nat.le_refl _, Nat.le_refl _, Nat.le_refl _, rfl, rfl, rfl⟩
+  ⟨fun _ _ h _ => h, Nat.le_refl _, Nat.le_refl _, Nat.le_refl _, rfl, rfl, rfl, rfl⟩
 
 theorem FramedMemV2026.trans {W : AllocId → Prop} {m₁ m₂ m₃ : Memory}
     (h₁₂ : FramedMemV2026 W m₁ m₂) (h₂₃ : FramedMemV2026 W m₂ m₃) :
@@ -919,19 +925,20 @@ theorem FramedMemV2026.trans {W : AllocId → Prop} {m₁ m₂ m₃ : Memory}
    Nat.le_trans h₁₂.nextProtectorLe h₂₃.nextProtectorLe,
    h₂₃.calleesEq.trans h₁₂.calleesEq,
    h₂₃.traitImplsEq.trans h₁₂.traitImplsEq,
-   h₂₃.fnPtrsEq.trans h₁₂.fnPtrsEq⟩
+   h₂₃.fnPtrsEq.trans h₁₂.fnPtrsEq,
+   h₂₃.callerLocalsEq.trans h₁₂.callerLocalsEq⟩
 
 theorem FramedMemV2026.weaken {W₁ W₂ : AllocId → Prop} {m m' : Memory}
     (hSub : ∀ aid, W₁ aid → W₂ aid) (h : FramedMemV2026 W₁ m m') :
     FramedMemV2026 W₂ m m' :=
   ⟨fun aid a hL hNot2 => h.globalsFrame aid a hL (fun h1 => hNot2 (hSub aid h1)),
    h.nextAllocLe, h.nextTagLe, h.nextProtectorLe,
-   h.calleesEq, h.traitImplsEq, h.fnPtrsEq⟩
+   h.calleesEq, h.traitImplsEq, h.fnPtrsEq, h.callerLocalsEq⟩
 
 theorem FramedMemV2026.of_borrows_update (W : AllocId → Prop) (m : Memory)
     (bs : List BorrowEntry) :
     FramedMemV2026 W m { m with borrows := bs } :=
-  ⟨fun _ _ h _ => h, Nat.le_refl _, Nat.le_refl _, Nat.le_refl _, rfl, rfl, rfl⟩
+  ⟨fun _ _ h _ => h, Nat.le_refl _, Nat.le_refl _, Nat.le_refl _, rfl, rfl, rfl, rfl⟩
 
 theorem FramedMemV2026.of_stack_update (W : AllocId → Prop) (m : Memory)
     (bs : List BorrowEntry) (stk : List SavedCallerFrame)
@@ -942,7 +949,7 @@ theorem FramedMemV2026.of_stack_update (W : AllocId → Prop) (m : Memory)
         callStack := stk
         activeCallee := act
         activeProtectors := prots } :=
-  ⟨fun _ _ h _ => h, Nat.le_refl _, Nat.le_refl _, Nat.le_refl _, rfl, rfl, rfl⟩
+  ⟨fun _ _ h _ => h, Nat.le_refl _, Nat.le_refl _, Nat.le_refl _, rfl, rfl, rfl, rfl⟩
 
 /-- Disjoint write preservation: updating a global allocation whose `allocId`
 belongs to `W` satisfies `FramedMemV2026 W`. -/
@@ -954,7 +961,7 @@ theorem FramedMemV2026.of_replaceGlobalAlloc {W : AllocId → Prop} (m : Memory)
     have hNe : a'.allocId ≠ aid := fun hEq => hNotW (hEq ▸ hW)
     rw [lookupGlobalAlloc_replace_ne hNe]
     exact hL,
-   Nat.le_refl _, Nat.le_refl _, Nat.le_refl _, rfl, rfl, rfl⟩
+   Nat.le_refl _, Nat.le_refl _, Nat.le_refl _, rfl, rfl, rfl, rfl⟩
 
 /-- Appending a fresh global allocation preserves `FramedMemV2026 W` for every
 writable set `W` (even `W := fun _ => False`). -/
@@ -965,7 +972,7 @@ theorem FramedMemV2026.of_appendGlobalAlloc (W : AllocId → Prop) (m : Memory)
         nextAllocId := m.nextAllocId + 1
         globals := m.globals ++ [a] } :=
   ⟨fun _ _ hL _ => lookupGlobalAlloc_append_left hL,
-   Nat.le_succ _, Nat.le_refl _, Nat.le_refl _, rfl, rfl, rfl⟩
+   Nat.le_succ _, Nat.le_refl _, Nat.le_refl _, rfl, rfl, rfl, rfl⟩
 
 /-- Any byte slice read from an untouched global allocation (`¬ W aid`) is
 preserved verbatim across `FramedMemV2026 W m m'`. -/
@@ -2469,6 +2476,87 @@ theorem canonical_zeroArgUnit_two_steps_v2026 {body : CapturedMir}
     rw [hMemEq] at h
     exact h
   exact ⟨s₁, hStep0, rfl, hStep1⟩
+
+/-- `[adv Ep2-B1]` Public structural inversion of
+`isCanonicalZeroArgUnitBodyV2026` (single unit local, single block
+`[_0 = const ()]; return`, `runtimePostCleanup` phase). -/
+theorem canonicalZeroArgUnit_shape_v2026 {body : CapturedMir}
+    {expectedPath : DefPath} {expectedCanUnwind : Bool}
+    (hChk : isCanonicalZeroArgUnitBodyV2026 body expectedPath
+      expectedCanUnwind = true) :
+    ∃ (d₀ : LocalDecl) (bb₀ : BasicBlockData) (st₀ : Statement)
+      (c : ConstOperand),
+      body.localDecls = [d₀] ∧ body.basicBlocks = [bb₀] ∧
+      bb₀.statements = [st₀] ∧
+      st₀.kind =
+        .assign { local_ := 0, projection := [] } (.use (.constant c)) ∧
+      c.val = .zeroSized ∧ bb₀.terminator.kind = .return_ ∧
+      body.phase = .runtimePostCleanup := by
+  unfold isCanonicalZeroArgUnitBodyV2026 at hChk
+  have ⟨h1, hBBs⟩ := bool_and_split hChk
+  have ⟨h2, hLocs⟩ := bool_and_split h1
+  have ⟨h3, _⟩ := bool_and_split h2
+  have ⟨h4, _⟩ := bool_and_split h3
+  have ⟨h5, _⟩ := bool_and_split h4
+  have ⟨hPh, _⟩ := bool_and_split h5
+  have ⟨d₀, hLocsEq, _⟩ := singleton_elim hLocs
+  have ⟨bb₀, hBBsEq, hBBChk⟩ := singleton_elim hBBs
+  unfold isCanonicalZeroArgUnitBlockV2026 at hBBChk
+  have ⟨hStTerm, _⟩ := bool_and_split hBBChk
+  have ⟨hSts, hTerm⟩ := bool_and_split hStTerm
+  have ⟨st₀, hStsEq, hStChk⟩ := singleton_elim hSts
+  have ⟨c, hStKind, hCVal⟩ := eq_canonical_stmt_of_check hStChk
+  exact ⟨d₀, bb₀, st₀, c, hLocsEq, hBBsEq, hStsEq, hStKind, hCVal,
+    eq_return_of_check hTerm, eq_postCleanup_of_check hPh⟩
+
+/-- `[adv Ep2-B1]` Stack-generic first step of a canonical zero-arg unit body:
+from locals `[.uninit]` at `bb0[0]` above ANY call stack (root frame OR a
+nested callee frame under arbitrary saved callers) on borrow-free memory,
+`_0 := ()` is assigned in one step leaving memory verbatim. Unlike
+`ZeroArgUnitStepMemPreservingV2026` this does NOT require `callStack = []`. -/
+theorem canonical_zeroArgUnit_assign_step_v2026 {rootBody body : CapturedMir}
+    {expectedPath : DefPath} {expectedCanUnwind : Bool}
+    (hChk : isCanonicalZeroArgUnitBodyV2026 body expectedPath
+      expectedCanUnwind = true)
+    (mem : Memory) (hCur : mem.activeCallee.getD rootBody = body)
+    (hBor : mem.borrows = []) :
+    v2026Step rootBody (stateV2026 (frameV2026 0 0 [.uninit]) mem) =
+      .step (stateV2026 (frameV2026 0 1 [.init .unit]) mem) := by
+  obtain ⟨_, bb₀, st₀, c, _, hBBsEq, hStsEq, hStKind, hCVal, _, hPhEq⟩ :=
+    canonicalZeroArgUnit_shape_v2026 hChk
+  have hSup : isSupportedPhaseV2026 body.phase = true := by rw [hPhEq]; rfl
+  have hBB0 : get? body.basicBlocks 0 = some bb₀ := by rw [hBBsEq]; rfl
+  have hStmt0 : get? bb₀.statements 0 = some st₀ := by rw [hStsEq]; rfl
+  have hRv : evalRvalue [.uninit] (.use (.constant c)) mem body.localDecls
+      body.layouts = .ok .unit [.uninit] mem := by
+    change (match evalOperand [.uninit] (.constant c) mem.borrows mem.globals
+        body.layouts mem.callerLocals body.localDecls mem.callStack with
+      | .ok v l' => RvalueEvalResult.ok v l' mem
+      | .ub => RvalueEvalResult.ub
+      | .unsupported => RvalueEvalResult.unsupported) = _
+    unfold evalOperand
+    dsimp only
+    rw [hCVal]
+    rfl
+  have h := v2026Step_assign_local (rootBody := rootBody) (curBody := body)
+    (bb := bb₀) (s := stateV2026 (frameV2026 0 0 [.uninit]) mem) (stmt := st₀)
+    (lid := 0) (rv := .use (.constant c)) (val := .unit) (slot := .uninit)
+    (locals₁ := [.uninit]) (locals₂ := [.init .unit]) (mem₁ := mem)
+    hCur hSup hBB0 hStmt0 hStKind hRv rfl (fun h => by cases h) rfl
+    (by rw [hBor]; rfl)
+  have hBorEq :
+      invalidateConflictingBorrows mem.borrows 0 .none (length mem.callStack) =
+        mem.borrows := by
+    rw [hBor]; rfl
+  have hMemEq :
+      ({ mem with
+          borrows :=
+            invalidateConflictingBorrows mem.borrows 0 .none
+              (length mem.callStack) } : Memory) = mem := by
+    rw [hBorEq]
+  dsimp only [advanceStmt] at h ⊢
+  rw [hMemEq] at h
+  exact h
 
 /-- Single-body total discharge (`ExecWithinStepsV2026`, `MirWpConverges`,
 `ZeroArgUnitBodyAtV2026`) strictly within `[propext]`. -/
