@@ -1,0 +1,1381 @@
+#!/usr/bin/env python3
+# Copyright 2026 The Fuchsia Authors
+#
+# Licensed under a BSD-style license <LICENSE-BSD>, Apache License, Version 2.0
+# <LICENSE-APACHE or https://www.apache.org/licenses/LICENSE-2.0>, or the MIT
+# license <LICENSE-MIT or https://opensource.org/licenses/MIT>, at your option.
+# This file may not be copied, modified, or distributed except according to
+# those terms.
+
+"""Checks for the type/assert/discriminant/abort intrinsic prototype.
+
+Four independent checks, each reported and all required for exit status 0:
+
+1. `dialects`: parse `RustIntrinsicKind` and `classifyRustIntrinsic?` of both
+   Trusted MIR dialects, confirm none of the 11 target intrinsics is modeled,
+   and compare the dialects. Differences between the dialects are reported in
+   full; the check passes only when they are exactly the recorded baseline, so
+   a new difference (or a repaired one) is never silent.
+2. `vendored`: the vendored Miri dispatcher has an arm for each target
+   intrinsic at the recorded line, its bytes match the vendoring manifest, and
+   `trusted/`, `lean-miri/vendor/` and `minirust/` do not differ from the base
+   ref.
+3. `zerocopy`: a census of the target intrinsics and of the standard-library
+   wrappers that expand to them in the `zerocopy` crate sources, split into
+   production code, test-only code and comments.
+4. `proto`: the prototype Lean test has no `sorry`, `admit`, `native_decide`
+   or `axiom`, and its coverage table names at least one theorem for each of
+   the 11 intrinsics.
+
+Run from anywhere:
+
+    python3 -B scripts/type_assert_discriminant_proto_check.py [--json]
+
+The `zerocopy` repository is found next to this repository (or one level
+further up); `--zerocopy-repo` or the `ZEROCOPY_REPO` environment variable
+overrides that.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+TARGET_INTRINSICS = [
+    "size_of",
+    "align_of",
+    "offset_of",
+    "variant_count",
+    "needs_drop",
+    "discriminant_value",
+    "assert_inhabited",
+    "assert_zero_valid",
+    "assert_mem_uninitialized_valid",
+    "abort_immediate",
+    "float_to_int_unchecked",
+]
+
+DIALECTS = ["V2026_06_01", "V2026_08_01"]
+
+# `RustIntrinsicKind` constructor a model of each target intrinsic would use,
+# and every `core::intrinsics` path that reaches it. The vendored dispatcher
+# spells the abort intrinsic `abort_immediate`; the pinned standard library
+# spells it `core::intrinsics::abort`. Both are checked.
+TARGET_KIND_NAMES = {
+    "size_of": ["sizeOf"],
+    "align_of": ["alignOf"],
+    "offset_of": ["offsetOf"],
+    "variant_count": ["variantCount"],
+    "needs_drop": ["needsDrop"],
+    "discriminant_value": ["discriminantValue"],
+    "assert_inhabited": ["assertInhabited"],
+    "assert_zero_valid": ["assertZeroValid"],
+    "assert_mem_uninitialized_valid": ["assertMemUninitializedValid"],
+    "abort_immediate": ["abortImmediate", "abort"],
+    "float_to_int_unchecked": ["floatToIntUnchecked"],
+}
+TARGET_PATHS = {
+    name: ["core::intrinsics::" + name] for name in TARGET_INTRINSICS
+}
+TARGET_PATHS["abort_immediate"].append("core::intrinsics::abort")
+
+# Recorded differences between the two dialects. A change in either direction
+# fails the check until this baseline is updated deliberately.
+BASELINE_KIND_COUNT = {"V2026_06_01": 27, "V2026_08_01": 25}
+BASELINE_KINDS_ONLY_IN = {
+    "V2026_06_01": ["copyNonOverlapping", "writeBytes"],
+    "V2026_08_01": [],
+}
+HELPERS = [
+    "evalNullaryOp",
+    "evalPlaceDiscriminant",
+    "evalFloatCast",
+    "decodeValueFromBytes",
+    "validateLoadedValue",
+    "intrinsicRigidTyByteSize",
+    "intrinsicRigidTyAlign",
+    "resolveOffsetOfPath",
+]
+# Helpers the later dialect does not define.
+BASELINE_HELPERS_MISSING = {
+    "V2026_06_01": [],
+    "V2026_08_01": ["evalNullaryOp", "resolveOffsetOfPath"],
+}
+# Helpers defined in both dialects whose definitions differ after renaming the
+# dialect namespace.
+BASELINE_HELPER_BODIES_DIFFER: list[str] = [
+    "decodeValueFromBytes",
+    "evalPlaceDiscriminant",
+]
+# `isAbortingPanicDefPath` already routes this path to an abort in both
+# dialects, outside `RustIntrinsicKind`.
+ABORT_DEF_PATH = "core::intrinsics::abort"
+
+VENDORED_INTRINSICS = "lean-miri/vendor/Miri/Interpreter/Intrinsics.lean"
+VENDORED_PIN = "lean-miri/UPSTREAM_PIN.json"
+# 1-based line of the dispatch arm of each target intrinsic in
+# `Intrinsics.eval`.
+BASELINE_ARM_LINE = {
+    "size_of": 353,
+    "align_of": 353,
+    "offset_of": 359,
+    "variant_count": 366,
+    "needs_drop": 371,
+    "discriminant_value": 456,
+    "abort_immediate": 498,
+    "assert_inhabited": 512,
+    "assert_zero_valid": 512,
+    "assert_mem_uninitialized_valid": 512,
+    "float_to_int_unchecked": 513,
+}
+# Other vendored anchors the prototype relies on: (file, regex, 1-based line).
+BASELINE_ANCHORS = [
+    (VENDORED_INTRINSICS, r"^def eval \[PointerProvenance P\]", 332),
+    (VENDORED_INTRINSICS, r'^\s*\| "breakpoint" => arity args 0;', 499),
+    (
+        "lean-miri/vendor/Miri/Interpreter/IntrinsicFloat.lean",
+        r"^def toIntegerChecked ",
+        83,
+    ),
+    (
+        "lean-miri/vendor/Miri/Interpreter/Math/Dispatch.lean",
+        r'^\s*else if name == "float_to_int_unchecked" then',
+        109,
+    ),
+    (
+        "lean-miri/vendor/Miri/Interpreter/Discriminant.lean",
+        r"^def discriminantForVariant ",
+        49,
+    ),
+    (
+        "lean-miri/vendor/Miri/Interpreter/Discriminant.lean",
+        r"^def readDiscriminant ",
+        94,
+    ),
+    (
+        "lean-miri/vendor/Miri/Interpreter/ValidityVisitor.lean",
+        r"^def visit ",
+        344,
+    ),
+    ("lean-miri/vendor/Miri/Memory/Validity.lean", r"^def checkScalar ", 1227),
+]
+ISOLATED_DIRS = ["trusted/", "lean-miri/vendor/", "minirust/"]
+
+PROTO_TEST = "tests/mir/TypeAssertDiscriminantProtoTests.lean"
+PROTO_FORBIDDEN = [
+    r"\bsorry\b",
+    r"\badmit\b",
+    r"\bnative_decide\b",
+    r"\baxiom\b",
+    r"\bofReduceBool\b",
+    r"\btrustCompiler\b",
+    r"_unsafe_rec\b",
+    r"\bunsafe\b",
+    r"\bimplemented_by\b",
+    r"\bextern\b",
+    r"\bpartial\b",
+    r"\bopaque\b",
+]
+
+# Words of a `cfg` predicate that mark an item as test-only.
+TEST_CFG_WORDS = ("test", "kani")
+ZEROCOPY_REQUIRED_FILES = ["byteorder.rs", "error.rs", "impls.rs"]
+
+
+def read_text(path: Path) -> str:
+    return path.read_text(encoding="utf-8")
+
+
+def run_git(repo: Path, *args: str) -> tuple[int, str]:
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo), *args],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+    except OSError:
+        return 127, ""
+    return proc.returncode, proc.stdout.decode("utf-8", errors="replace")
+
+
+# --------------------------------------------------------------------------
+# Lean source helpers
+# --------------------------------------------------------------------------
+
+
+def strip_lean(text: str, *, keep_strings: bool) -> str:
+    """Blank out Lean comments (and optionally string literals).
+
+    Line structure is preserved: every removed character other than a newline
+    becomes a space. Block comments nest. Character literals are left alone
+    (the audited sources contain none that hold a quote or a dash).
+    """
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    depth = 0
+    in_string = False
+    in_line_comment = False
+    while i < n:
+        c = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if in_line_comment:
+            if c == "\n":
+                in_line_comment = False
+                out.append(c)
+            else:
+                out.append(" ")
+            i += 1
+        elif depth > 0:
+            if c == "/" and nxt == "-":
+                depth += 1
+                out.append("  ")
+                i += 2
+            elif c == "-" and nxt == "/":
+                depth -= 1
+                out.append("  ")
+                i += 2
+            else:
+                out.append(c if c == "\n" else " ")
+                i += 1
+        elif in_string:
+            if c == "\\" and nxt:
+                out.append(text[i : i + 2] if keep_strings else "  ")
+                i += 2
+            elif c == '"':
+                in_string = False
+                out.append(c)
+                i += 1
+            else:
+                out.append(c if keep_strings or c == "\n" else " ")
+                i += 1
+        elif c == "-" and nxt == "-":
+            in_line_comment = True
+            out.append("  ")
+            i += 2
+        elif c == "/" and nxt == "-":
+            depth = 1
+            out.append("  ")
+            i += 2
+        elif c == '"':
+            in_string = True
+            out.append(c)
+            i += 1
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
+TOP_LEVEL = re.compile(
+    r"^(?:/--|/-!|@\[|def |theorem |inductive |structure |abbrev |instance "
+    r"|mutual\b|end\b|namespace |section\b|open |private |protected |noncomputable "
+    r"|set_option |unroll_loops |local |run_cmd\b|example\b|#)"
+)
+
+
+def lean_def_block(text: str, name: str) -> tuple[int, str] | None:
+    """The source of top-level `def name` (1-based line, text up to the next
+    top-level item), or `None`."""
+    lines = text.split("\n")
+    pattern = re.compile(r"^def " + re.escape(name) + r"(?![\w?'.!])")
+    for index, line in enumerate(lines):
+        if pattern.match(line):
+            end = index + 1
+            while end < len(lines) and not TOP_LEVEL.match(lines[end]):
+                end += 1
+            block = "\n".join(lines[index:end]).rstrip()
+            return index + 1, block
+    return None
+
+
+def find_helper(trusted_root: Path, dialect: str, name: str) -> dict[str, Any] | None:
+    root = trusted_root / dialect
+    for path in sorted(root.rglob("*.lean")):
+        found = lean_def_block(strip_lean(read_text(path), keep_strings=True), name)
+        if found is not None:
+            line, block = found
+            normalized = re.sub(r"V\d{4}_\d{2}_\d{2}", "DIALECT", block)
+            normalized = re.sub(r"[ \t]+", " ", normalized)
+            return {
+                "file": path.relative_to(root).as_posix(),
+                "line": line,
+                "sha256": hashlib.sha256(normalized.encode("utf-8")).hexdigest(),
+            }
+    return None
+
+
+def parse_dialect(trusted_root: Path, dialect: str) -> dict[str, Any]:
+    path = trusted_root / dialect / "MirSemantics" / "Terminators.lean"
+    code = strip_lean(read_text(path), keep_strings=True)
+    lines = code.split("\n")
+
+    kinds: list[str] = []
+    start = next(
+        (i for i, l in enumerate(lines) if re.match(r"^inductive RustIntrinsicKind\b", l)),
+        None,
+    )
+    if start is None:
+        raise ValueError(f"{path}: `inductive RustIntrinsicKind` not found")
+    i = start + 1
+    while i < len(lines) and not TOP_LEVEL.match(lines[i]):
+        m = re.match(r"^\s*\|\s*(\w+)\s*:\s*RustIntrinsicKind\s*$", lines[i])
+        if m:
+            kinds.append(m.group(1))
+        elif lines[i].strip():
+            raise ValueError(f"{path}:{i + 1}: unexpected line in RustIntrinsicKind")
+        i += 1
+
+    found = lean_def_block(code, "classifyRustIntrinsic?")
+    if found is None:
+        raise ValueError(f"{path}: `def classifyRustIntrinsic?` not found")
+    classify_line, block = found
+    paths = re.findall(
+        r'stringEq\s+defPath\s+"([^"]+)"\s+with\s*\|\s*true\s*=>\s*\.some\s+\.(\w+)',
+        block,
+    )
+    string_count = len(re.findall(r'"[^"]*"', block))
+
+    abort_block = lean_def_block(code, "isAbortingPanicDefPath")
+    return {
+        "file": path.as_posix(),
+        "kinds": kinds,
+        "classify_line": classify_line,
+        "classify_paths": [{"path": p, "kind": k} for p, k in paths],
+        "classify_string_literals": string_count,
+        "aborting_def_paths": (
+            re.findall(r'"([^"]+)"', abort_block[1]) if abort_block else None
+        ),
+    }
+
+
+def check_dialects(repo: Path) -> dict[str, Any]:
+    trusted_root = repo / "trusted" / "lean" / "Trusted" / "Rustc"
+    errors: list[str] = []
+    notes: list[str] = []
+    parsed: dict[str, Any] = {}
+    for dialect in DIALECTS:
+        try:
+            parsed[dialect] = parse_dialect(trusted_root, dialect)
+        except (OSError, ValueError) as exc:
+            errors.append(str(exc))
+    if errors:
+        return {"ok": False, "errors": errors}
+
+    summary: dict[str, Any] = {}
+    for dialect in DIALECTS:
+        info = parsed[dialect]
+        kinds = info["kinds"]
+        mapped = [entry["kind"] for entry in info["classify_paths"]]
+        paths = [entry["path"] for entry in info["classify_paths"]]
+        if len(set(kinds)) != len(kinds):
+            errors.append(f"{dialect}: duplicate RustIntrinsicKind constructor")
+        if len(set(paths)) != len(paths):
+            errors.append(f"{dialect}: duplicate classifyRustIntrinsic? path")
+        if sorted(mapped) != sorted(kinds):
+            errors.append(
+                f"{dialect}: constructors and classified kinds differ: "
+                f"unclassified={sorted(set(kinds) - set(mapped))} "
+                f"unknown={sorted(set(mapped) - set(kinds))}"
+            )
+        if info["classify_string_literals"] != len(paths):
+            errors.append(
+                f"{dialect}: classifyRustIntrinsic? has {info['classify_string_literals']} "
+                f"string literals but {len(paths)} parsed paths"
+            )
+        if len(kinds) != BASELINE_KIND_COUNT[dialect]:
+            errors.append(
+                f"{dialect}: {len(kinds)} RustIntrinsicKind constructors, "
+                f"baseline records {BASELINE_KIND_COUNT[dialect]}"
+            )
+        modeled = []
+        for name in TARGET_INTRINSICS:
+            hit_kinds = [k for k in TARGET_KIND_NAMES[name] if k in kinds]
+            hit_paths = [p for p in TARGET_PATHS[name] if p in paths]
+            if hit_kinds or hit_paths:
+                modeled.append({"intrinsic": name, "kinds": hit_kinds, "paths": hit_paths})
+        if modeled:
+            errors.append(f"{dialect}: target intrinsics already modeled: {modeled}")
+        aborting = info["aborting_def_paths"]
+        if aborting is None:
+            errors.append(f"{dialect}: `def isAbortingPanicDefPath` not found")
+        elif ABORT_DEF_PATH not in aborting:
+            errors.append(f"{dialect}: isAbortingPanicDefPath no longer lists {ABORT_DEF_PATH}")
+        summary[dialect] = {
+            "kind_count": len(kinds),
+            "kinds": kinds,
+            "classify_line": info["classify_line"],
+            "paths": paths,
+            "target_intrinsics_modeled": modeled,
+            "abort_def_path_is_aborting_panic": bool(aborting and ABORT_DEF_PATH in aborting),
+        }
+
+    first, second = DIALECTS
+    only_in = {
+        first: sorted(set(parsed[first]["kinds"]) - set(parsed[second]["kinds"])),
+        second: sorted(set(parsed[second]["kinds"]) - set(parsed[first]["kinds"])),
+    }
+    for dialect in DIALECTS:
+        if only_in[dialect] != sorted(BASELINE_KINDS_ONLY_IN[dialect]):
+            errors.append(
+                f"kinds only in {dialect}: {only_in[dialect]}, baseline records "
+                f"{sorted(BASELINE_KINDS_ONLY_IN[dialect])}"
+            )
+    shared = [k for k in parsed[first]["kinds"] if k in parsed[second]["kinds"]]
+    path_of = {
+        d: {e["kind"]: e["path"] for e in parsed[d]["classify_paths"]} for d in DIALECTS
+    }
+    path_mismatch = sorted(
+        k for k in shared if path_of[first].get(k) != path_of[second].get(k)
+    )
+    if path_mismatch:
+        errors.append(f"shared kinds classified from different paths: {path_mismatch}")
+    order_first = [k for k in parsed[first]["kinds"] if k in shared]
+    order_second = [k for k in parsed[second]["kinds"] if k in shared]
+    if order_first != order_second:
+        errors.append("shared RustIntrinsicKind constructors are declared in different orders")
+
+    helpers: dict[str, Any] = {}
+    missing: dict[str, list[str]] = {d: [] for d in DIALECTS}
+    bodies_differ: list[str] = []
+    files_differ: list[str] = []
+    for name in HELPERS:
+        found = {d: find_helper(trusted_root, d, name) for d in DIALECTS}
+        for dialect in DIALECTS:
+            if found[dialect] is None:
+                missing[dialect].append(name)
+        entry: dict[str, Any] = {d: found[d] for d in DIALECTS}
+        if all(found[d] is not None for d in DIALECTS):
+            same_body = found[first]["sha256"] == found[second]["sha256"]
+            same_file = found[first]["file"] == found[second]["file"]
+            entry["same_definition"] = same_body
+            entry["same_file"] = same_file
+            if not same_body:
+                bodies_differ.append(name)
+            if not same_file:
+                files_differ.append(name)
+        helpers[name] = entry
+    for dialect in DIALECTS:
+        if sorted(missing[dialect]) != sorted(BASELINE_HELPERS_MISSING[dialect]):
+            errors.append(
+                f"helpers missing in {dialect}: {sorted(missing[dialect])}, baseline records "
+                f"{sorted(BASELINE_HELPERS_MISSING[dialect])}"
+            )
+    if sorted(bodies_differ) != sorted(BASELINE_HELPER_BODIES_DIFFER):
+        errors.append(
+            f"helpers whose definitions differ between dialects: {sorted(bodies_differ)}, "
+            f"baseline records {sorted(BASELINE_HELPER_BODIES_DIFFER)}"
+        )
+
+    drift = {
+        "kinds_only_in": only_in,
+        "helpers_missing": {d: sorted(missing[d]) for d in DIALECTS},
+        "helpers_with_different_definitions": sorted(bodies_differ),
+        "helpers_in_different_files": sorted(files_differ),
+    }
+    notes.append(
+        "KNOWN DRIFT (matches the recorded baseline, not masked): "
+        + json.dumps(drift, sort_keys=True)
+    )
+    notes.append(
+        f"`{ABORT_DEF_PATH}` is not a RustIntrinsicKind but is already an aborting panic "
+        "entry point (`isAbortingPanicDefPath`) in both dialects."
+    )
+    return {
+        "ok": not errors,
+        "errors": errors,
+        "notes": notes,
+        "dialects": summary,
+        "shared_kind_count": len(shared),
+        "drift": drift,
+        "helpers": helpers,
+    }
+
+
+# --------------------------------------------------------------------------
+# Vendored dispatcher anchors and isolation
+# --------------------------------------------------------------------------
+
+
+def check_vendored(repo: Path, base_ref: str) -> dict[str, Any]:
+    errors: list[str] = []
+    notes: list[str] = []
+    path = repo / VENDORED_INTRINSICS
+    try:
+        raw = path.read_bytes()
+    except OSError as exc:
+        return {"ok": False, "errors": [str(exc)]}
+    lines = raw.decode("utf-8").split("\n")
+
+    arms: dict[str, Any] = {}
+    for name in TARGET_INTRINSICS:
+        pattern = re.compile(r'^\s*\|.*"' + re.escape(name) + r'".*=>')
+        hits = [i + 1 for i, line in enumerate(lines) if pattern.match(line)]
+        arms[name] = {"lines": hits, "text": lines[hits[0] - 1].strip() if hits else None}
+        if hits != [BASELINE_ARM_LINE[name]]:
+            errors.append(
+                f"{VENDORED_INTRINSICS}: arm of \"{name}\" at lines {hits}, "
+                f"baseline records [{BASELINE_ARM_LINE[name]}]"
+            )
+    # The standard-library spelling of the abort intrinsic has no arm.
+    abort_arm = [
+        i + 1 for i, line in enumerate(lines) if re.match(r'^\s*\|.*"abort".*=>', line)
+    ]
+    if abort_arm:
+        errors.append(f'{VENDORED_INTRINSICS}: unexpected arm for "abort" at {abort_arm}')
+
+    anchors = []
+    for rel, regex, expected in BASELINE_ANCHORS:
+        try:
+            anchor_lines = read_text(repo / rel).split("\n")
+        except OSError as exc:
+            errors.append(str(exc))
+            continue
+        hits = [i + 1 for i, line in enumerate(anchor_lines) if re.search(regex, line)]
+        anchors.append({"file": rel, "pattern": regex, "lines": hits})
+        if hits != [expected]:
+            errors.append(f"{rel}: /{regex}/ at lines {hits}, baseline records [{expected}]")
+
+    digest = hashlib.sha256(raw).hexdigest()
+    manifest_digest = None
+    try:
+        pin = json.loads(read_text(repo / VENDORED_PIN))
+        rel = Path(VENDORED_INTRINSICS).relative_to("lean-miri/vendor").as_posix()
+        for entry in pin["vendor_tree"]["files"]:
+            if entry["path"] == rel:
+                manifest_digest = entry["sha256"]
+    except (OSError, KeyError, ValueError) as exc:
+        errors.append(f"{VENDORED_PIN}: {exc}")
+    if manifest_digest is None:
+        errors.append(f"{VENDORED_PIN}: no manifest entry for the dispatcher")
+    elif manifest_digest != digest:
+        errors.append(
+            f"{VENDORED_INTRINSICS}: sha256 {digest} differs from the vendoring manifest"
+        )
+
+    isolation: dict[str, Any] = {"base_ref": base_ref}
+    code, _ = run_git(repo, "rev-parse", "--verify", "--quiet", base_ref + "^{commit}")
+    if code != 0:
+        errors.append(
+            f"cannot resolve base ref `{base_ref}` (pass --base-ref); isolation not checked"
+        )
+        isolation["checked"] = False
+    else:
+        isolation["checked"] = True
+        code, out = run_git(repo, "diff", "--name-only", base_ref, "--", *ISOLATED_DIRS)
+        changed = sorted(l for l in out.split("\n") if l)
+        code2, out2 = run_git(repo, "status", "--porcelain", "--", *ISOLATED_DIRS)
+        dirty = sorted(l for l in out2.split("\n") if l)
+        isolation["changed_vs_base"] = changed
+        isolation["uncommitted"] = dirty
+        if code != 0 or code2 != 0:
+            errors.append("git diff/status failed")
+        if changed:
+            errors.append(f"files under {ISOLATED_DIRS} differ from {base_ref}: {changed}")
+        if dirty:
+            errors.append(f"uncommitted changes under {ISOLATED_DIRS}: {dirty}")
+    notes.append(
+        'the pinned standard library names the abort intrinsic `core::intrinsics::abort`; '
+        'the vendored dispatcher only has an arm for "abort_immediate"'
+    )
+    return {
+        "ok": not errors,
+        "errors": errors,
+        "notes": notes,
+        "arms": arms,
+        "anchors": anchors,
+        "dispatcher_sha256": digest,
+        "matches_vendoring_manifest": manifest_digest == digest,
+        "isolation": isolation,
+    }
+
+
+# --------------------------------------------------------------------------
+# Rust lexing for the zerocopy census
+# --------------------------------------------------------------------------
+
+CODE, COMMENT, STRING = "c", "m", "s"
+
+
+def lex_rust(text: str) -> str:
+    """Classify every character of Rust source as code, comment or string.
+
+    Handles line comments, nested block comments, string and byte-string
+    literals with escapes, raw strings with any number of hashes, character
+    and byte literals, and lifetimes (which are code, not characters).
+    """
+    n = len(text)
+    kinds = [CODE] * n
+    i = 0
+
+    def is_ident(ch: str) -> bool:
+        return ch.isalnum() or ch == "_"
+
+    while i < n:
+        c = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if c == "/" and nxt == "/":
+            j = text.find("\n", i)
+            j = n if j < 0 else j
+            for k in range(i, j):
+                kinds[k] = COMMENT
+            i = j
+        elif c == "/" and nxt == "*":
+            depth = 1
+            j = i + 2
+            while j < n and depth > 0:
+                if text.startswith("/*", j):
+                    depth += 1
+                    j += 2
+                elif text.startswith("*/", j):
+                    depth -= 1
+                    j += 2
+                else:
+                    j += 1
+            for k in range(i, j):
+                kinds[k] = COMMENT
+            i = j
+        elif c == '"' or (
+            c in "bc" and nxt == '"' and (i == 0 or not is_ident(text[i - 1]))
+        ):
+            j = i + (1 if c == '"' else 2)
+            while j < n and text[j] != '"':
+                j += 2 if text[j] == "\\" else 1
+            j = min(j + 1, n)
+            for k in range(i, j):
+                kinds[k] = STRING
+            i = j
+        elif (c == "r" or (c in "bc" and nxt == "r")) and (
+            i == 0 or not is_ident(text[i - 1])
+        ):
+            j = i + (1 if c == "r" else 2)
+            hashes = 0
+            while j < n and text[j] == "#":
+                hashes += 1
+                j += 1
+            if j < n and text[j] == '"':
+                close = '"' + "#" * hashes
+                end = text.find(close, j + 1)
+                end = n if end < 0 else end + len(close)
+                for k in range(i, end):
+                    kinds[k] = STRING
+                i = end
+            else:
+                i += 1
+        elif c == "'" or (c == "b" and nxt == "'" and (i == 0 or not is_ident(text[i - 1]))):
+            j = i + (1 if c == "'" else 2)
+            if j < n and text[j] == "\\":
+                end = text.find("'", j + 2)
+                end = n if end < 0 else end + 1
+                for k in range(i, end):
+                    kinds[k] = STRING
+                i = end
+            elif j + 1 < n and text[j + 1] == "'" and text[j] != "'":
+                for k in range(i, j + 2):
+                    kinds[k] = STRING
+                i = j + 2
+            else:
+                # A lifetime or a loop label.
+                i = j
+        else:
+            i += 1
+    return "".join(kinds)
+
+
+def mask(text: str, kinds: str, keep: str) -> str:
+    return "".join(
+        ch if (kind == keep or ch == "\n") else " " for ch, kind in zip(text, kinds)
+    )
+
+
+def match_delim(code: str, start: int, open_ch: str, close_ch: str) -> int:
+    """Index just past the delimiter that closes the one at `start`."""
+    depth = 0
+    i = start
+    while i < len(code):
+        if code[i] == open_ch:
+            depth += 1
+        elif code[i] == close_ch:
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return len(code)
+
+
+def cfg_is_test_only(predicate: str) -> bool:
+    """Whether a `cfg(...)` predicate can only hold in a test build.
+
+    `test` (or `kani`) must appear outside every `not(...)`; a predicate such
+    as `any(test, feature = "x")` is not test-only and is treated as
+    production code.
+    """
+    predicate = re.sub(r"\s+", "", predicate)
+
+    def test_only(p: str) -> bool:
+        if p in TEST_CFG_WORDS:
+            return True
+        m = re.fullmatch(r"(all|any|not)\((.*)\)", p)
+        if not m:
+            return False
+        parts = split_top(m.group(2))
+        if m.group(1) == "all":
+            return any(test_only(q) for q in parts)
+        if m.group(1) == "any":
+            return bool(parts) and all(test_only(q) for q in parts)
+        return False
+
+    return test_only(predicate)
+
+
+def split_top(text: str) -> list[str]:
+    parts: list[str] = []
+    depth = 0
+    cur = ""
+    for ch in text:
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        if ch == "," and depth == 0:
+            if cur:
+                parts.append(cur)
+            cur = ""
+        else:
+            cur += ch
+    if cur:
+        parts.append(cur)
+    return parts
+
+
+ATTR = re.compile(r"#\s*(!?)\s*\[")
+
+
+def test_regions(code: str) -> tuple[list[tuple[int, int]], list[str], bool]:
+    """Character ranges of test-only items, the modules declared test-only
+    out of line (`#[cfg(test)] mod name;`), and whether the whole file is
+    gated by an inner `#![cfg(test)]`."""
+    regions: list[tuple[int, int]] = []
+    out_of_line: list[str] = []
+    whole_file = False
+    pos = 0
+    while True:
+        m = ATTR.search(code, pos)
+        if not m:
+            break
+        attr_end = match_delim(code, m.end() - 1, "[", "]")
+        body = code[m.end() : attr_end - 1].strip()
+        pos = attr_end
+        gated = False
+        cfg = re.fullmatch(r"cfg\s*\((.*)\)", body, re.S)
+        if cfg and cfg_is_test_only(cfg.group(1)):
+            gated = True
+        elif re.fullmatch(r"(?:\w+\s*::\s*)*test", body) or body.startswith("kani::proof"):
+            gated = True
+        if not gated:
+            continue
+        if m.group(1) == "!":
+            whole_file = True
+            continue
+        # Skip the item's remaining attributes, then find its extent.
+        item = attr_end
+        while True:
+            more = ATTR.match(code, skip_ws(code, item))
+            if not more:
+                break
+            item = match_delim(code, more.end() - 1, "[", "]")
+        item = skip_ws(code, item)
+        brace = code.find("{", item)
+        semi = code.find(";", item)
+        if brace >= 0 and (semi < 0 or brace < semi):
+            end = match_delim(code, brace, "{", "}")
+        elif semi >= 0:
+            end = semi + 1
+            decl = re.match(r"(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+(\w+)\s*;", code[item:end])
+            if decl:
+                out_of_line.append(decl.group(1))
+        else:
+            end = len(code)
+        regions.append((m.start(), end))
+        pos = max(pos, end)
+    return regions, out_of_line, whole_file
+
+
+def skip_ws(code: str, i: int) -> int:
+    while i < len(code) and code[i].isspace():
+        i += 1
+    return i
+
+
+# (name, regex on code-only text, the target intrinsics a use reaches).
+#
+# Per the pinned `library/core`: `mem::zeroed` calls `assert_zero_valid` and
+# then `MaybeUninit::zeroed().assume_init()`; `mem::uninitialized` calls
+# `assert_mem_uninitialized_valid` and then `assume_init`; every
+# `MaybeUninit::assume_init*` calls `assert_inhabited`. `MaybeUninit::zeroed`
+# and `MaybeUninit::uninit` only produce the bytes and assert nothing.
+#
+# The census is textual: a receiver such as `CoreMaybeUninit` (an alias of
+# `core::mem::MaybeUninit`) and the crate's own `MaybeUninit` wrapper both match
+# the `MaybeUninit::*` patterns, and a method named `assume_init` matches
+# whatever type defines it.
+CENSUS_PATTERNS: list[tuple[str, str, list[str]]] = [
+    ("size_of", r"\bsize_of\b", ["size_of"]),
+    ("align_of", r"\balign_of\b", ["align_of"]),
+    ("offset_of", r"\boffset_of\b", ["offset_of"]),
+    ("variant_count", r"\bvariant_count\b", ["variant_count"]),
+    ("needs_drop", r"\bneeds_drop\b", ["needs_drop"]),
+    ("discriminant", r"\bdiscriminant(?:_value)?\b", ["discriminant_value"]),
+    ("abort", r"\babort(?:_immediate)?\b", ["abort_immediate"]),
+    ("to_int_unchecked", r"\b(?:float_)?to_int_unchecked\b", ["float_to_int_unchecked"]),
+    ("assert_inhabited", r"\bassert_inhabited\b", ["assert_inhabited"]),
+    ("assert_zero_valid", r"\bassert_zero_valid\b", ["assert_zero_valid"]),
+    (
+        "assert_mem_uninitialized_valid",
+        r"\bassert_mem_uninitialized_valid\b",
+        ["assert_mem_uninitialized_valid"],
+    ),
+    ("mem::zeroed", r"\bmem\s*::\s*zeroed\b", ["assert_zero_valid", "assert_inhabited"]),
+    (
+        "mem::uninitialized",
+        r"\bmem\s*::\s*uninitialized\b",
+        ["assert_mem_uninitialized_valid", "assert_inhabited"],
+    ),
+    ("assume_init", r"\bassume_init(?:_ref|_mut|_read|_drop)?\b", ["assert_inhabited"]),
+    (
+        "MaybeUninit::zeroed",
+        r"\b\w*MaybeUninit\b\s*(?:::\s*<[^;{}]*?>\s*)?::\s*zeroed\b",
+        [],
+    ),
+    (
+        "MaybeUninit::uninit",
+        r"\b\w*MaybeUninit\b\s*(?:::\s*<[^;{}]*?>\s*)?::\s*uninit\b",
+        [],
+    ),
+]
+
+def occurrence_shape(code: str, start: int, end: int) -> str:
+    """`call` (a call or macro invocation), `import` (inside a `use` item),
+    `definition` (the name being defined) or `path` (any other mention)."""
+    before = code[max(0, start - 600) : start]
+    # Inside a `use` tree: since the last `;`, a `use` keyword followed only by
+    # path syntax (identifiers, `::`, braces, commas, `*`, `as`).
+    statement = before.rsplit(";", 1)[-1]
+    if re.search(r"\buse\s+[\w:{},*\s]*$", statement):
+        return "import"
+    if re.search(r"\b(?:fn|macro_rules!|const|static|mod|type)\s+$", before):
+        return "definition"
+    i = end
+    while i < len(code) and code[i].isspace():
+        i += 1
+    if code.startswith("::", i):
+        i = skip_ws(code, i + 2)
+        if i < len(code) and code[i] == "<":
+            i = skip_ws(code, match_delim(code, i, "<", ">"))
+    if i < len(code) and code[i] == "!":
+        i = skip_ws(code, i + 1)
+    if i < len(code) and code[i] == "(":
+        return "call"
+    return "path"
+
+
+def zerocopy_sources(
+    repo: Path, rev: str
+) -> tuple[dict[str, str], dict[str, Any]] | None:
+    """The crate's `.rs` sources (relative path -> text) and where they came
+    from: `rev` in git when it resolves, the working tree otherwise."""
+    for src_dir in ("zerocopy/src", "src"):
+        code, out = run_git(repo, "rev-parse", "--verify", "--quiet", rev + "^{commit}")
+        if code == 0:
+            commit = out.strip()
+            code, listing = run_git(repo, "ls-tree", "-r", "--name-only", commit, "--", src_dir)
+            files = sorted(p for p in listing.split("\n") if p.endswith(".rs"))
+            if code == 0 and files:
+                sources = {}
+                for path in files:
+                    code, text = run_git(repo, "show", f"{commit}:{path}")
+                    if code != 0:
+                        return None
+                    sources[Path(path).relative_to(src_dir).as_posix()] = text
+                return sources, {"source": "git", "rev": rev, "commit": commit, "dir": src_dir}
+    for src_dir in ("zerocopy/src", "src"):
+        root = repo / src_dir
+        if root.is_dir():
+            sources = {
+                p.relative_to(root).as_posix(): read_text(p) for p in sorted(root.rglob("*.rs"))
+            }
+            if sources:
+                return sources, {"source": "working-tree", "dir": src_dir}
+    return None
+
+
+def locate_zerocopy(repo: Path, override: str | None) -> tuple[Path | None, list[str]]:
+    tried: list[str] = []
+    candidates: list[Path] = []
+    if override:
+        candidates.append(Path(override))
+    elif os.environ.get("ZEROCOPY_REPO"):
+        candidates.append(Path(os.environ["ZEROCOPY_REPO"]))
+    else:
+        candidates += [repo.parent / "zerocopy", repo.parent.parent / "zerocopy"]
+    for cand in candidates:
+        tried.append(describe(cand, repo))
+        has_crate = (cand / "zerocopy" / "src").is_dir() or (cand / "src").is_dir()
+        if has_crate or (cand / ".git").exists():
+            return cand, tried
+    return None, tried
+
+
+def describe(path: Path, repo: Path) -> str:
+    """A path for reports, relative to this repository when possible."""
+    try:
+        return os.path.relpath(path, repo)
+    except ValueError:
+        return path.name
+
+
+def census_file(text: str, whole_file_test: bool) -> tuple[dict[str, Any], list[str]]:
+    """Count every pattern in one file by where it occurs.
+
+    Returns the counts and a list of partition violations: the code, comment
+    and string views partition the text, so the three counts must add up to
+    the count on the raw text.
+    """
+    kinds = lex_rust(text)
+    code = mask(text, kinds, CODE)
+    comments = mask(text, kinds, COMMENT)
+    strings = mask(text, kinds, STRING)
+    regions, _, inner = test_regions(code)
+    whole = whole_file_test or inner
+
+    def in_test(pos: int) -> bool:
+        return whole or any(a <= pos < b for a, b in regions)
+
+    counts: dict[str, Any] = {}
+    violations: list[str] = []
+    for name, regex, _ in CENSUS_PATTERNS:
+        pattern = re.compile(regex)
+        entry: dict[str, Any] = {
+            "production": {"call": 0, "import": 0, "definition": 0, "path": 0},
+            "test": 0,
+            "comment": 0,
+            "string": 0,
+            "production_call_lines": [],
+        }
+        code_hits = 0
+        for m in pattern.finditer(code):
+            code_hits += 1
+            if in_test(m.start()):
+                entry["test"] += 1
+            else:
+                shape = occurrence_shape(code, m.start(), m.end())
+                entry["production"][shape] += 1
+                if shape == "call":
+                    entry["production_call_lines"].append(text.count("\n", 0, m.start()) + 1)
+        entry["comment"] = len(pattern.findall(comments))
+        entry["string"] = len(pattern.findall(strings))
+        raw = len(pattern.findall(text))
+        if code_hits + entry["comment"] + entry["string"] != raw:
+            violations.append(
+                f"{name}: {raw} raw occurrences but {code_hits} code + {entry['comment']} "
+                f"comment + {entry['string']} string"
+            )
+        if raw > 0:
+            counts[name] = entry
+    return counts, violations
+
+
+# (source, pattern name, expected production shapes, test, comment, string).
+LEXER_SELF_TESTS: list[tuple[str, str, dict[str, int], int, int, int]] = [
+    ('let s = "size_of // text"; // size_of\n', "size_of", {}, 0, 1, 1),
+    ('let s = r#"size_of " quote"#; size_of::<u8>();', "size_of", {"call": 1}, 0, 0, 1),
+    ("let c = '\"'; let d = '\\''; size_of::<u8>();", "size_of", {"call": 1}, 0, 0, 0),
+    ("fn f<'a>(x: &'a str) -> usize { align_of::<&'a u8>() }", "align_of", {"call": 1}, 0, 0, 0),
+    ("/* a /* size_of */ size_of */ size_of::<T>()", "size_of", {"call": 1}, 0, 2, 0),
+    ("/// docs mention size_of\nfn g() { let f = size_of::<u8>; }", "size_of",
+     {"path": 1}, 0, 1, 0),
+    ("use core::mem::{align_of, size_of};", "size_of", {"import": 1}, 0, 0, 0),
+    ("pub const fn size_of<T>() -> usize { 0 }", "size_of", {"definition": 1}, 0, 0, 0),
+    (
+        "#[cfg(test)]\nmod tests { fn t() { size_of::<u8>(); } }\nfn p() { size_of::<u8>(); }",
+        "size_of",
+        {"call": 1},
+        1,
+        0,
+        0,
+    ),
+    (
+        '#[cfg(any(feature = "alloc", test))]\nfn p() { size_of::<u8>(); }',
+        "size_of",
+        {"call": 1},
+        0,
+        0,
+        0,
+    ),
+    ("#[cfg(not(test))]\nfn p() { align_of::<u8>(); }", "align_of", {"call": 1}, 0, 0, 0),
+    ("#[cfg(any(test, kani))]\nfn h() { align_of::<u8>(); }", "align_of", {}, 1, 0, 0),
+    ("#[test]\n#[should_panic]\nfn t() { align_of::<u8>(); }", "align_of", {}, 1, 0, 0),
+    (
+        "#![cfg(test)]\nfn t() { size_of::<u8>(); }",
+        "size_of",
+        {},
+        1,
+        0,
+        0,
+    ),
+    ("let x = CoreMaybeUninit::<T>::uninit();", "MaybeUninit::uninit", {"call": 1}, 0, 0, 0),
+    ("unsafe { mem::zeroed() }", "mem::zeroed", {"call": 1}, 0, 0, 0),
+    ("unsafe { c.assume_initialized() }", "assume_init", {}, 0, 0, 0),
+    ("offset_of!(T, field); size_of_val(&x);", "offset_of", {"call": 1}, 0, 0, 0),
+    ("offset_of!(T, field); size_of_val(&x);", "size_of", {}, 0, 0, 0),
+    ("core::intrinsics::abort(); // abort", "abort", {"call": 1}, 0, 1, 0),
+]
+
+
+def lexer_self_test() -> list[str]:
+    """Failures of the census lexer on fixed snippets (empty when sound)."""
+    failures: list[str] = []
+    for source, name, shapes, test, comment, string in LEXER_SELF_TESTS:
+        counts, violations = census_file(source, False)
+        entry = counts.get(name)
+        got = (
+            (
+                {k: v for k, v in entry["production"].items() if v},
+                entry["test"],
+                entry["comment"],
+                entry["string"],
+            )
+            if entry
+            else ({}, 0, 0, 0)
+        )
+        if got != (shapes, test, comment, string) or violations:
+            failures.append(
+                f"{source!r} / {name}: expected {(shapes, test, comment, string)}, got {got}"
+                + (f", violations {violations}" if violations else "")
+            )
+    return failures
+
+
+def check_zerocopy(repo: Path, override: str | None, rev: str, skip: bool) -> dict[str, Any]:
+    if skip:
+        return {"ok": True, "skipped": True, "errors": [], "notes": ["skipped on request"]}
+    errors: list[str] = []
+    notes: list[str] = []
+    zc, tried = locate_zerocopy(repo, override)
+    if zc is None:
+        return {
+            "ok": False,
+            "errors": [
+                f"zerocopy repository not found (tried {tried}); pass --zerocopy-repo "
+                "or set ZEROCOPY_REPO"
+            ],
+        }
+    loaded = zerocopy_sources(zc, rev)
+    if loaded is None:
+        return {"ok": False, "errors": [f"no Rust sources found in {describe(zc, repo)}"]}
+    sources, origin = loaded
+    origin["repo"] = describe(zc, repo)
+    if origin["source"] != "git":
+        notes.append(f"`{rev}` does not resolve; the census reads the working tree")
+
+    # First pass: which files are test-only because of `#[cfg(test)] mod x;`.
+    test_files: set[str] = set()
+    for rel, text in sources.items():
+        kinds = lex_rust(text)
+        _, out_of_line, _ = test_regions(mask(text, kinds, CODE))
+        base = Path(rel).parent
+        if Path(rel).name not in ("lib.rs", "mod.rs", "main.rs"):
+            base = base / Path(rel).stem
+        for name in out_of_line:
+            test_files.add((base / f"{name}.rs").as_posix())
+            prefix = (base / name).as_posix() + "/"
+            test_files.update(p for p in sources if p.startswith(prefix))
+
+    for failure in lexer_self_test():
+        errors.append(f"census lexer self-test failed: {failure}")
+
+    per_file: dict[str, Any] = {}
+    totals: dict[str, Any] = {}
+    for rel in sorted(sources):
+        counts, violations = census_file(sources[rel], rel in test_files)
+        for violation in violations:
+            errors.append(f"{rel}: census partition violated: {violation}")
+        per_file[rel] = counts
+        for name, entry in counts.items():
+            total = totals.setdefault(
+                name,
+                {
+                    "production": {"call": 0, "import": 0, "definition": 0, "path": 0},
+                    "test": 0,
+                    "comment": 0,
+                    "string": 0,
+                },
+            )
+            for shape, value in entry["production"].items():
+                total["production"][shape] += value
+            total["test"] += entry["test"]
+            total["comment"] += entry["comment"]
+            total["string"] += entry["string"]
+
+    for required in ZEROCOPY_REQUIRED_FILES:
+        if required not in sources:
+            errors.append(f"expected source file `{required}` is missing")
+
+    by_intrinsic: dict[str, Any] = {
+        name: {"production_calls": 0, "production_other": 0, "test": 0, "comment": 0, "string": 0}
+        for name in TARGET_INTRINSICS
+    }
+    for name, _, reaches in CENSUS_PATTERNS:
+        if name not in totals:
+            continue
+        for intrinsic in reaches:
+            agg = by_intrinsic[intrinsic]
+            agg["production_calls"] += totals[name]["production"]["call"]
+            agg["production_other"] += sum(
+                v for k, v in totals[name]["production"].items() if k != "call"
+            )
+            agg["test"] += totals[name]["test"]
+            agg["comment"] += totals[name]["comment"]
+            agg["string"] += totals[name]["string"]
+
+    return {
+        "ok": not errors,
+        "errors": errors,
+        "notes": notes,
+        "origin": origin,
+        "file_count": len(sources),
+        "lexer_self_tests": len(LEXER_SELF_TESTS),
+        "test_only_files": sorted(test_files),
+        "totals": {name: totals[name] for name, _, _ in CENSUS_PATTERNS if name in totals},
+        "by_intrinsic": by_intrinsic,
+        "required_files": {name: per_file.get(name, {}) for name in ZEROCOPY_REQUIRED_FILES},
+        "per_file": per_file,
+    }
+
+
+# --------------------------------------------------------------------------
+# Prototype test audit
+# --------------------------------------------------------------------------
+
+
+def check_proto(repo: Path) -> dict[str, Any]:
+    errors: list[str] = []
+    path = repo / PROTO_TEST
+    try:
+        text = read_text(path)
+    except OSError as exc:
+        return {"ok": False, "errors": [str(exc)]}
+    code = strip_lean(text, keep_strings=False)
+    code_with_strings = strip_lean(text, keep_strings=True)
+
+    forbidden: dict[str, list[int]] = {}
+    for regex in PROTO_FORBIDDEN:
+        lines = sorted(
+            {code.count("\n", 0, m.start()) + 1 for m in re.finditer(regex, code)}
+        )
+        if lines:
+            forbidden[regex] = lines
+            errors.append(f"{PROTO_TEST}: forbidden token /{regex}/ at lines {lines}")
+
+    if re.search(r"^import Miri\s*$", code, re.M):
+        errors.append(f"{PROTO_TEST}: imports the umbrella `Miri` module")
+
+    theorems = re.findall(r"^theorem\s+([\w.']+)", code, re.M)
+    if len(set(theorems)) != len(theorems):
+        errors.append(f"{PROTO_TEST}: duplicate theorem names")
+
+    coverage: dict[str, list[str]] = {}
+    block = lean_def_block(code_with_strings, "pCoverage")
+    if block is None:
+        errors.append(f"{PROTO_TEST}: coverage table `def pCoverage` not found")
+    else:
+        for m in re.finditer(r'\(\s*"([^"]+)"\s*,\s*\[([^\]]*)\]\s*\)', block[1]):
+            coverage[m.group(1)] = re.findall(r"``([\w.']+)", m.group(2))
+        if sorted(coverage) != sorted(TARGET_INTRINSICS):
+            errors.append(
+                f"{PROTO_TEST}: coverage table lists {sorted(coverage)}, "
+                f"expected exactly {sorted(TARGET_INTRINSICS)}"
+            )
+    for name in TARGET_INTRINSICS:
+        listed = coverage.get(name, [])
+        if not listed:
+            errors.append(f"{PROTO_TEST}: no theorem covers `{name}`")
+        unknown = [t for t in listed if t not in theorems]
+        if unknown:
+            errors.append(f"{PROTO_TEST}: coverage of `{name}` names unknown theorems {unknown}")
+        if f'"{name}"' not in code_with_strings:
+            errors.append(f"{PROTO_TEST}: `\"{name}\"` is never passed to the dispatcher")
+
+    if not re.search(r"^run_cmd\b", code, re.M) or "collectAxioms" not in code:
+        errors.append(f"{PROTO_TEST}: no `run_cmd` axiom audit")
+    if "Intrinsics.eval" not in code:
+        errors.append(f"{PROTO_TEST}: never calls `Intrinsics.eval`")
+
+    return {
+        "ok": not errors,
+        "errors": errors,
+        "notes": [],
+        "theorem_count": len(theorems),
+        "forbidden_tokens": forbidden,
+        "coverage": {name: coverage.get(name, []) for name in TARGET_INTRINSICS},
+        "covered": sum(1 for name in TARGET_INTRINSICS if coverage.get(name)),
+        "kernel_decide_count": len(re.findall(r"decide \+kernel", code)),
+    }
+
+
+# --------------------------------------------------------------------------
+# Reporting
+# --------------------------------------------------------------------------
+
+
+def render(result: dict[str, Any]) -> str:
+    out: list[str] = []
+    checks = result["checks"]
+
+    def header(name: str, title: str) -> None:
+        check = checks[name]
+        status = "SKIPPED" if check.get("skipped") else ("PASS" if check["ok"] else "FAIL")
+        out.append(f"[{status}] {title}")
+        for error in check.get("errors", []):
+            out.append(f"    error: {error}")
+        for note in check.get("notes", []):
+            out.append(f"    note: {note}")
+
+    header("dialects", "Trusted dialect parity and target intrinsics unmodeled")
+    d = checks["dialects"]
+    if "dialects" in d:
+        for dialect in DIALECTS:
+            info = d["dialects"][dialect]
+            out.append(
+                f"    {dialect}: {info['kind_count']} RustIntrinsicKind constructors, "
+                f"{len(info['paths'])} classified paths, "
+                f"{len(info['target_intrinsics_modeled'])}/11 target intrinsics modeled"
+            )
+        for name in HELPERS:
+            entry = d["helpers"][name]
+            cells = []
+            for dialect in DIALECTS:
+                found = entry[dialect]
+                cells.append(
+                    f"{dialect}={found['file']}:{found['line']}" if found else f"{dialect}=MISSING"
+                )
+            same = entry.get("same_definition")
+            suffix = "" if same is None else (" same" if same else " DIFFERENT definition")
+            out.append(f"    helper {name}: {', '.join(cells)}{suffix}")
+
+    header("vendored", "Vendored dispatcher anchors and isolation")
+    v = checks["vendored"]
+    if "arms" in v:
+        for name in TARGET_INTRINSICS:
+            out.append(f"    \"{name}\": line {v['arms'][name]['lines']}")
+        iso = v["isolation"]
+        out.append(
+            f"    isolation vs {iso['base_ref']}: changed={iso.get('changed_vs_base')} "
+            f"uncommitted={iso.get('uncommitted')}"
+        )
+        out.append(f"    dispatcher sha256 matches manifest: {v['matches_vendoring_manifest']}")
+
+    header("zerocopy", "zerocopy first-customer census")
+    z = checks["zerocopy"]
+    if "totals" in z:
+        origin = z["origin"]
+        where = origin.get("commit", "working tree")
+        out.append(
+            f"    sources: {origin['repo']}/{origin['dir']} @ {where} "
+            f"({z['file_count']} files)"
+        )
+        out.append(f"    lexer self-tests: {z['lexer_self_tests']} passed")
+        out.append(
+            "    pattern: production call/import/definition/path | test | comment | string"
+        )
+        for name, total in z["totals"].items():
+            p = total["production"]
+            out.append(
+                f"    {name}: {p['call']}/{p['import']}/{p['definition']}/{p['path']} | "
+                f"{total['test']} | {total['comment']} | {total['string']}"
+            )
+        out.append(
+            "    per intrinsic: production calls / other production / test / comment / string"
+        )
+        for name in TARGET_INTRINSICS:
+            agg = z["by_intrinsic"][name]
+            out.append(
+                f"    {name}: {agg['production_calls']} / {agg['production_other']} / "
+                f"{agg['test']} / {agg['comment']} / {agg['string']}"
+            )
+        for required in ZEROCOPY_REQUIRED_FILES:
+            entry = z["required_files"][required]
+            cells = [
+                f"{name}={e['production']['call']}c+"
+                f"{sum(v for k, v in e['production'].items() if k != 'call')}o/"
+                f"{e['test']}t/{e['comment']}m/{e['string']}s"
+                for name, e in entry.items()
+            ]
+            out.append(f"    {required}: {', '.join(cells) if cells else 'no occurrences'}")
+
+    header("proto", "Prototype Lean test audit")
+    p = checks["proto"]
+    if "theorem_count" in p:
+        out.append(
+            f"    {p['theorem_count']} theorems, {p['kernel_decide_count']} kernel `decide`, "
+            f"{p['covered']}/11 intrinsics covered, "
+            f"forbidden tokens: {p['forbidden_tokens'] or 'none'}"
+        )
+
+    out.append("OK: all checks passed" if result["ok"] else "FAILED")
+    return "\n".join(out)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser.add_argument("--json", action="store_true", help="print machine-readable JSON")
+    parser.add_argument(
+        "--repo-root",
+        default=None,
+        help="repository root (default: the parent of this script's directory)",
+    )
+    parser.add_argument(
+        "--zerocopy-repo",
+        default=None,
+        help="path of the zerocopy repository (default: $ZEROCOPY_REPO, then a sibling)",
+    )
+    parser.add_argument(
+        "--zerocopy-rev", default="origin/main", help="revision to read (default: origin/main)"
+    )
+    parser.add_argument(
+        "--skip-zerocopy", action="store_true", help="skip the zerocopy census"
+    )
+    parser.add_argument(
+        "--base-ref", default="origin/unstable", help="ref the isolated directories must match"
+    )
+    args = parser.parse_args(argv)
+
+    repo = Path(args.repo_root) if args.repo_root else Path(__file__).resolve().parent.parent
+    checks = {
+        "dialects": check_dialects(repo),
+        "vendored": check_vendored(repo, args.base_ref),
+        "zerocopy": check_zerocopy(repo, args.zerocopy_repo, args.zerocopy_rev, args.skip_zerocopy),
+        "proto": check_proto(repo),
+    }
+    result = {
+        "ok": all(check["ok"] for check in checks.values()),
+        "target_intrinsics": TARGET_INTRINSICS,
+        "checks": checks,
+    }
+    if args.json:
+        print(json.dumps(result, indent=2, sort_keys=True))
+    else:
+        print(render(result))
+    return 0 if result["ok"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
