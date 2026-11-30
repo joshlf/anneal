@@ -581,10 +581,14 @@ def check_dialects(repo: Path) -> dict[str, Any]:
 
     # Audit `trusted/rustc-capture` for the layout/MIR facts the 11 intrinsics rely on.
     capture_root = repo / "trusted" / "rustc-capture" / "src"
-    layout_lower = read_text(capture_root / "rustc_2026_06_01" / "layout_lower.rs")
-    mir_lower = read_text(capture_root / "rustc_2026_06_01" / "mir_lower.rs")
-    driver = read_text(capture_root / "rustc_2026_06_01" / "driver.rs")
-    lean_emit = read_text(capture_root / "lean_emit.rs")
+    try:
+        layout_lower = read_text(capture_root / "rustc_2026_06_01" / "layout_lower.rs")
+        mir_lower = read_text(capture_root / "rustc_2026_06_01" / "mir_lower.rs")
+        driver = read_text(capture_root / "rustc_2026_06_01" / "driver.rs")
+        lean_emit = read_text(capture_root / "lean_emit.rs")
+    except OSError as exc:
+        errors.append(f"rustc-capture sources not readable: {exc}")
+        layout_lower = mir_lower = driver = lean_emit = ""
     capture_baseline = {
         "captures_optimized_mir": "tcx.optimized_mir" in mir_lower and "tcx.optimized_mir" in driver,
         "skips_intrinsics_in_non_local_callee_capture": "tcx.is_intrinsic(" in mir_lower,

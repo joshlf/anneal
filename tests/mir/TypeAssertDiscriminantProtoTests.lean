@@ -453,10 +453,17 @@ def tBoxUnit : PTyId := 114
 def tBoxAlign64Zst : PTyId := 115
 /-- `Option<Box<u32>>` (null pointer niche `0`, unconditional drop glue). -/
 def tOptBoxU32 : PTyId := 116
-/-- `enum AllNever { A(!), B(u8, !) }`: two declared variants, all uninhabited,
-so `Variants::Empty` in layout yet `for_variant` still reconstitutes pruned
-uninhabited variant layouts with offset `0`. -/
-def tAllNever : PTyId := 117
+/-- `enum AllAbsent { A(!), B((), !) }`: two declared variants, both absent
+(uninhabited with only 1-ZST fields, `rustc_abi/src/layout.rs:85–100`), so
+rustc gives the enum the `Variants::Empty` layout of `!`; `for_variant` still
+reconstitutes each variant as `LayoutData::uninhabited_variant`, with every
+field at offset `0`. -/
+def tAllAbsent : PTyId := 117
+/-- `enum NeverWithByte { A(!), B(u8, !) }`: both variants uninhabited, but `B`
+has a non-zero-sized field, so it is not absent. rustc lays the enum out as
+the struct `B` (`Variants::Single { index: 1 }`, size `1`), like `Option<!>`
+is laid out as `None`. -/
+def tNeverWithByte : PTyId := 118
 /-- `&Option<u32>` and friends: one reference type per enum the discriminant
 fixtures point at. -/
 def tRefOf (pointee : PTyId) : PTyId := 1000 + pointee
@@ -664,8 +671,10 @@ def pBaseTypes : List PTy := [
   ⟨tOptBoxU32, pEnumAdt tIsize [(0, []), (1, [tBoxU32])],
     pEnumLay (pInit pPtrPrim 0 (2 ^ 64 - 1)) (.Niche 1 0 0 0) [pVariant 0 [], pVariant 8 [0]] 8 8
       (.Scalar (pInit pPtrPrim 0 (2 ^ 64 - 1)))⟩,
-  ⟨tAllNever, pEnumAdt tIsize [(0, [tNever]), (1, [tU8, tNever])],
-    pLay .Primitive .Empty (.Memory (sized := true)) 0 1 true⟩ ]
+  ⟨tAllAbsent, pEnumAdt tIsize [(0, [tNever]), (1, [tUnit, tNever])],
+    pLay .Primitive .Empty (.Memory (sized := true)) 0 1 true⟩,
+  ⟨tNeverWithByte, pEnumAdt tIsize [(0, [tNever]), (1, [tU8, tNever])],
+    pLay (.Arbitrary (pOffsets [0, 1]) #[0, 1]) (.Single 1) (.Memory (sized := true)) 1 1 true⟩ ]
 
 def pFindBase (ty : PTyId) : Option PTy := pBaseTypes.find? (fun t => t.id == ty)
 
@@ -1471,7 +1480,9 @@ theorem size_of_sized :
     pEval "size_of" [tArrU32x4] [] tUsize = .ok 16 ∧
     pEval "size_of" [tMutPtrU32] [] tUsize = .ok 8 ∧
     pEval "size_of" [tMuU32] [] tUsize = .ok 4 ∧
-    pEval "size_of" [tAlign64] [] tUsize = .ok 64 := by
+    pEval "size_of" [tAlign64] [] tUsize = .ok 64 ∧
+    pEval "size_of" [tAllAbsent] [] tUsize = .ok 0 ∧
+    pEval "size_of" [tNeverWithByte] [] tUsize = .ok 1 := by
   repeat' apply And.intro
   all_goals decide +kernel
 
@@ -1554,7 +1565,8 @@ def pOffsetOf (ty : PTyId) (variant field : Nat) : PObs :=
 /-- Field offsets: the padded `#[repr(C)] struct Padded(u8, u32)`, the
 reordered tuple `(u8, Guarded)`, a zero-sized field, union fields (all at
 offset `0`), array elements, the payload of variant `1` of `Option<u32>`, and
-pruned uninhabited variants (`Option<!>::Some.0`, `AllNever::B.{0,1}`), for
+pruned uninhabited variants (`Option<!>::Some.0`, `AllAbsent::B.{0,1}`,
+`NeverWithByte::A.0`), for
 which pinned rustc `ty_and_layout_for_variant` reconstitutes
 `LayoutData::uninhabited_variant` with offset `0`. -/
 theorem offset_of_fields :
@@ -1572,9 +1584,11 @@ theorem offset_of_fields :
     pOffsetOf tResNzNz 0 0 = .ok 1 ∧
     pOffsetOf tResNzNz 1 0 = .ok 1 ∧
     pOffsetOf tOptNever 1 0 = .ok 0 ∧
-    pOffsetOf tAllNever 0 0 = .ok 0 ∧
-    pOffsetOf tAllNever 1 0 = .ok 0 ∧
-    pOffsetOf tAllNever 1 1 = .ok 0 := by
+    pOffsetOf tAllAbsent 0 0 = .ok 0 ∧
+    pOffsetOf tAllAbsent 1 0 = .ok 0 ∧
+    pOffsetOf tAllAbsent 1 1 = .ok 0 ∧
+    pOffsetOf tNeverWithByte 0 0 = .ok 0 ∧
+    pOffsetOf tNeverWithByte 1 0 = .ok 0 := by
   repeat' apply And.intro
   all_goals decide +kernel
 
@@ -1590,8 +1604,8 @@ theorem offset_of_rejected :
     (pOffsetOf tOptU32 2 0).isInvalid = true ∧
     (pOffsetOf tOptNever 1 1).isInvalid = true ∧
     (pOffsetOf tOptNever 2 0).isInvalid = true ∧
-    (pOffsetOf tAllNever 1 2).isInvalid = true ∧
-    (pOffsetOf tAllNever 2 0).isInvalid = true ∧
+    (pOffsetOf tAllAbsent 1 2).isInvalid = true ∧
+    (pOffsetOf tAllAbsent 2 0).isInvalid = true ∧
     (pOffsetOf tU32 0 0).isInvalid = true ∧
     (pOffsetOf tEmpty 0 0).isInvalid = true ∧
     pEval "offset_of" [] [pScalarOp tU32 0, pScalarOp tU32 0] tUsize
@@ -1626,7 +1640,7 @@ theorem variant_count_table :
     pEval "variant_count" [tOrdering] [] tUsize = .ok 3 ∧
     pEval "variant_count" [tPatOrdering] [] tUsize = .ok 3 ∧
     pEval "variant_count" [tOptNever] [] tUsize = .ok 2 ∧
-    pEval "variant_count" [tAllNever] [] tUsize = .ok 2 ∧
+    pEval "variant_count" [tAllAbsent] [] tUsize = .ok 2 ∧
     pEval "variant_count" [tPartialEmpty] [] tUsize = .ok 2 ∧
     pEval "variant_count" [tPresentNever] [] tUsize = .ok 2 ∧
     pEval "variant_count" [tBoxU32] [] tUsize = .ok 1 ∧
@@ -2041,6 +2055,8 @@ theorem discriminant_uninhabited :
       pDiscrObs tb (.null tEmpty) == .ub "UninhabitedEnumVariantRead(None)" &&
       pDiscrObs tb (.bytes tZstWrapper 1 1 []) == .ub "UninhabitedEnumVariantRead(0)" &&
       pDiscrObs tb (.bytes tZstUninhabited 1 1 []) == .ub "UninhabitedEnumVariantRead(0)" &&
+      pDiscrObs tb (.bytes tAllAbsent 1 1 []) == .ub "UninhabitedEnumVariantRead(None)" &&
+      pDiscrObs tb (.bytes tNeverWithByte 1 1 [(0, 1, 7)]) == .ub "UninhabitedEnumVariantRead(1)" &&
       pDiscrObs tb (.bytes tPartialEmpty 2 1 [(0, 1, 0)]) == .ok 0 &&
       pDiscrObs tb (.bytes tPartialEmpty 2 1 [(0, 1, 1)])
         == .ub "UninhabitedEnumVariantRead(1)") = true := by
@@ -3020,7 +3036,7 @@ def pValidityTypes : List PTyId := [
   tArrNeverx1, tZstWrapper, tOptNzU8, tOptRefU32, tOptU32, tOrdering, tNonNull, tPadded,
   tArrU32x4, tMuU32, tGuarded, tRefU8, tNeg16, tOne, tPlain, tTupU8Guarded, tTag64,
   tOptTupU32Nz, tPresentNever, tPartialEmpty, tTagAt4, tBoxU32, tBoxUnit, tBoxAlign64Zst,
-  tOptBoxU32, tAllNever]
+  tOptBoxU32, tAllAbsent]
 
 /-- All-zero bytes are a valid value of: the integers and floats; `bool`
 (`false`) and `char` (`'\0'`); raw pointers (null); `()`; `Option` of a
@@ -3038,12 +3054,12 @@ theorem zero_valid :
 
 /-- All-zero bytes are not a valid value of: `NonZero<u8>` and `NonNull`;
 references and `Box<T>` (including `&()`, `Box<()>`, `&Align64Zst`,
-`Box<Align64Zst>`) and function pointers; `!` and `AllNever`; aggregates and
+`Box<Align64Zst>`) and function pointers; `!` and `AllAbsent`; aggregates and
 non-empty arrays containing one of those; an enum none of whose discriminants
 is zero or whose variant `0` holds an invalid payload. -/
 theorem zero_invalid :
     [tNzU8, tNonNull, tRefU32, tRefMutU32, tRefU8, tRefUnit, tRefAlign64Zst,
-      tBoxU32, tBoxUnit, tBoxAlign64Zst, tFnPtr, tNever, tAllNever, tTupU32Nz, tTupUnitNever,
+      tBoxU32, tBoxUnit, tBoxAlign64Zst, tFnPtr, tNever, tAllAbsent, tTupU32Nz, tTupUnitNever,
       tZstUninhabited, tArrNzx1, tNonZeroEnum, tResNzNz, tLargeZeroBad, tNeg16, tEmpty,
       tZstWrapper].all
       (fun ty => pStrictValid .zero ty == .invalid) = true := by
@@ -3064,7 +3080,7 @@ function pointers, `NonZero<u8>`, and aggregates, arrays and enums built from
 them; nor of an uninhabited type. -/
 theorem uninit_invalid :
     [tU8, tU32, tBool, tChar, tF32, tRefU32, tRefUnit, tRefAlign64Zst,
-      tBoxU32, tBoxUnit, tBoxAlign64Zst, tOptBoxU32, tNzU8, tNever, tAllNever, tTupUnitU8,
+      tBoxU32, tBoxUnit, tBoxAlign64Zst, tOptBoxU32, tNzU8, tNever, tAllAbsent, tTupUnitU8,
       tTupUnitNever, tZstUninhabited, tArrU8x1, tConstPtrU32, tMutPtrU32, tFnPtr, tOptU32,
       tOptNzU8, tOptBool, tOptRefU32, tOptTupU32Nz, tPresentNever, tPartialEmpty, tTagAt4,
       tOrdering, tPadded, tLargeZeroBad].all
@@ -3081,11 +3097,11 @@ theorem inhabited_types_validate :
     pInhabited 8 tU8 = some true ∧ pStrictValid .zero tU8 = .valid := by
   refine ⟨?_, by decide +kernel, ?_⟩ <;> strict_decide
 
-/-- Uninhabited types (`!`, `enum Empty {}`, `AllNever`, `(u8, !)`, `((), !)`,
+/-- Uninhabited types (`!`, `enum Empty {}`, `AllAbsent`, `(u8, !)`, `((), !)`,
 `struct ZstUninhabited((), !)`, `[!; 1]`, `struct ZstWrapper(!)`) have no valid
 value whatever the bytes are, and their layouts are flagged uninhabited. -/
 theorem uninhabited_types_never_validate :
-    [tNever, tEmpty, tAllNever, tTupU8Never, tTupUnitNever, tZstUninhabited, tArrNeverx1,
+    [tNever, tEmpty, tAllAbsent, tTupU8Never, tTupUnitNever, tZstUninhabited, tArrNeverx1,
       tZstWrapper].all
       (fun ty =>
         pInhabited 8 ty == some false &&
@@ -3110,7 +3126,7 @@ theorem ones_validity :
       tOptTupU32Nz, tLargeZeroBad].all
       (fun ty => pStrictValid .ones ty == .valid) = true ∧
     [tChar, tRefU32, tRefU8, tRefAlign64Zst, tBoxU32, tBoxAlign64Zst, tOptU32, tOptRefU32,
-      tOptBoxU32, tPresentNever, tPartialEmpty, tTagAt4, tNever, tAllNever, tTag64].all
+      tOptBoxU32, tPresentNever, tPartialEmpty, tTagAt4, tNever, tAllAbsent, tTag64].all
       (fun ty => pStrictValid .ones ty == .invalid) = true := by
   constructor <;> strict_decide
 
@@ -3193,7 +3209,7 @@ inhabited types and aborts for uninhabited ones. -/
 theorem assert_inhabited_outcomes :
     [tU8, tUnit, tAlign64Zst, tOptNever, tMuNever, tArrNeverx0, tRefU32, tBoxU32, tNzU8].all
       (fun ty => pAssert .inhabited ty == some .returns) = true ∧
-    [tNever, tEmpty, tAllNever, tTupU8Never, tTupUnitNever, tZstUninhabited, tArrNeverx1,
+    [tNever, tEmpty, tAllAbsent, tTupU8Never, tTupUnitNever, tZstUninhabited, tArrNeverx1,
       tZstWrapper].all
       (fun ty => pAssert .inhabited ty == some .aborts) = true := by
   constructor <;> assert_decide
@@ -3210,7 +3226,7 @@ theorem assert_zero_valid_outcomes :
       tMuNzU8, tMuRefU8, tMuNever, tMuGuarded, tArrNzx0, tArrNeverx0].all
       (fun ty => pAssert .zero ty == some .returns) = true ∧
     [tNzU8, tRefU32, tRefMutU32, tRefUnit, tRefAlign64Zst, tBoxU32, tBoxUnit, tBoxAlign64Zst,
-      tFnPtr, tNever, tAllNever, tTupU32Nz, tTupUnitNever, tZstUninhabited, tNonZeroEnum,
+      tFnPtr, tNever, tAllAbsent, tTupU32Nz, tTupUnitNever, tZstUninhabited, tNonZeroEnum,
       tNonNull].all
       (fun ty => pAssert .zero ty == some .aborts) = true ∧
     [tArrNzx1, tNeg16, tResNzNz, tLargeZeroBad].all
@@ -3234,7 +3250,7 @@ theorem assert_mem_uninitialized_valid_outcomes :
       tPhantomU32, tTupUnitMuU8, tArrMuU8x4].all
       (fun ty => pAssert .uninitMitigated ty == some .returns) = true ∧
     [tChar, tRefU32, tRefMutU32, tRefU8, tRefAlign64Zst, tBoxU32, tBoxAlign64Zst, tNever,
-      tAllNever, tTupUnitNever, tZstUninhabited, tEmpty, tOptU32, tPresentNever, tTagAt4,
+      tAllAbsent, tTupUnitNever, tZstUninhabited, tEmpty, tOptU32, tPresentNever, tTagAt4,
       tTag64].all
       (fun ty => pAssert .uninitMitigated ty == some .aborts) = true ∧
     [tU8, tU32, tBool, tF32, tConstPtrU32, tMutPtrU32, tNzU8, tFnPtr, tRefUnit, tBoxUnit,
@@ -3347,7 +3363,7 @@ theorem inhabitedness_matrix_trusted_and_minirust :
     [tU8, tUnit, tOptNever, tMuNever, tArrNeverx0].all (fun ty =>
       pTrustedValid .zero ty == some .valid && pMrValid .zero ty == some .valid &&
       (pFindBase ty).map (fun t => (tLayout t).isUninhabited) == some false) = true ∧
-    [tNever, tEmpty, tAllNever, tTupU8Never, tTupUnitNever, tZstUninhabited, tArrNeverx1,
+    [tNever, tEmpty, tAllAbsent, tTupU8Never, tTupUnitNever, tZstUninhabited, tArrNeverx1,
       tZstWrapper].all
       (fun ty =>
         [PFill.zero, .uninit, .ones].all (fun fill =>
@@ -3713,7 +3729,7 @@ unions, multi-variant enums) and both refuse out-of-range ones. Two
 differences: the dispatcher computes an offset for an array "field" (index
 times stride), which `offset_of!` cannot name, and pinned rustc's
 `ty_and_layout_for_variant` reconstitutes pruned uninhabited variants
-(`Option<!>::Some.0`, `AllNever::B.1`) with offset `0`; `Trusted` refuses
+(`Option<!>::Some.0`, `AllAbsent::B.1`) with offset `0`; `Trusted` refuses
 both (`.unsupported`). -/
 theorem trusted_offset_of_agreement :
     [(tPadded, 0, 0), (tPadded, 0, 1), (tTupU8Guarded, 0, 0), (tTupU8Guarded, 0, 1),
@@ -3726,8 +3742,8 @@ theorem trusted_offset_of_agreement :
     tNullary (.offsetOf [(0, 2)]) tArrU32x4 = .unsupported ∧
     pOffsetOf tOptNever 1 0 = .ok 0 ∧
     tNullary (.offsetOf [(1, 0)]) tOptNever = .unsupported ∧
-    pOffsetOf tAllNever 1 1 = .ok 0 ∧
-    tNullary (.offsetOf [(1, 1)]) tAllNever = .unsupported := by
+    pOffsetOf tAllAbsent 1 1 = .ok 0 ∧
+    tNullary (.offsetOf [(1, 1)]) tAllAbsent = .unsupported := by
   repeat' apply And.intro
   all_goals decide +kernel
 
@@ -4167,7 +4183,7 @@ theorem minirust_discriminant_agreement :
     pMrDiscr tNonZeroEnum [0] = some none ∧
     pMrDiscr tNonZeroEnum [2] = some (some 2) ∧
     pMrDiscr tEmpty [] = some none ∧
-    pMrDiscr tAllNever [] = some none := by
+    pMrDiscr tAllAbsent [] = some none := by
   repeat' apply And.intro
   all_goals decide +kernel
 
