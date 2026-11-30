@@ -2030,6 +2030,149 @@ inductive RustIntrinsicKind : Type where
   /-- `core::intrinsics::write_bytes` call form: set the bytes of `count`
   elements to a byte value (`evalWriteBytesCall`). -/
   | writeBytes : RustIntrinsicKind
+  /-- `core::intrinsics::size_of` static type size query (`evalNullaryOp .sizeOf`). -/
+  | sizeOf : RustIntrinsicKind
+  /-- `core::intrinsics::align_of` static ABI alignment query (`evalNullaryOp .alignOf`). -/
+  | alignOf : RustIntrinsicKind
+  /-- `core::intrinsics::offset_of` single-hop field offset query
+  (`evalNullaryOp (.offsetOf [(variant, field)])`). -/
+  | offsetOf : RustIntrinsicKind
+  /-- `core::intrinsics::variant_count` declared-variant count query
+  (`intrinsicVariantCount?`). -/
+  | variantCount : RustIntrinsicKind
+  /-- `core::intrinsics::needs_drop` drop-glue query (`rigidTyNeedsDrop?`). -/
+  | needsDrop : RustIntrinsicKind
+  /-- `core::intrinsics::assert_inhabited` layout-inhabitedness guard
+  (`intrinsicAssertVerdict?`). -/
+  | assertInhabited : RustIntrinsicKind
+  /-- `core::intrinsics::assert_zero_valid` zero-initialization guard
+  (`intrinsicAssertVerdict?`). -/
+  | assertZeroValid : RustIntrinsicKind
+  /-- `core::intrinsics::assert_mem_uninitialized_valid` `mem::uninitialized`
+  guard (`intrinsicAssertVerdict?`). -/
+  | assertMemUninitializedValid : RustIntrinsicKind
+  /-- `core::intrinsics::discriminant_value` user-visible discriminant read
+  (`evalDiscriminantValueCall`). -/
+  | discriminantValue : RustIntrinsicKind
+  /-- `core::intrinsics::abort_immediate` process abort
+  (`MirStepNode.retOutcome .abort`). -/
+  | abortImmediate : RustIntrinsicKind
+  /-- `core::intrinsics::float_to_int_unchecked` checked truncating
+  float-to-integer conversion (`evalFloatToIntUncheckedScalar?`). -/
+  | floatToIntUnchecked : RustIntrinsicKind
+
+/--
+Classify the canonical paths of the eleven type-query, validity-assertion,
+discriminant, abort, and float-to-integer compiler intrinsics
+(`core::intrinsics::size_of`, `align_of`, `offset_of`, `variant_count`,
+`needs_drop`, `assert_inhabited`, `assert_zero_valid`,
+`assert_mem_uninitialized_valid`, `discriminant_value`, `abort_immediate`,
+`float_to_int_unchecked`), in that order, plus `core::intrinsics::abort`, the
+pinned toolchain's name of the abort intrinsic, which is classified as the same
+`.abortImmediate` kind. `classifyRustIntrinsic?` consults this
+helper only after every other `core::intrinsics::*` path has been rejected, so
+the classification of all previously recognized paths is unchanged.
+
+Scope: only the canonical `core::intrinsics::*` paths are recognized; the stable
+wrappers (`core::mem::size_of`, `core::mem::discriminant`,
+`f32::to_int_unchecked`, ...) are ordinary functions with their own MIR bodies.
+`core::intrinsics::abort` is the name of the abort intrinsic at the pinned
+`nightly-2026-06-01` commit `14210df0`, and `core::intrinsics::abort_immediate`
+is the name of the same intrinsic at the later commit `8144389c` (pinned by
+`lean-miri`); both are classified as `.abortImmediate`, so a call with a return
+target aborts. `core::intrinsics::abort` also stays an aborting-panic path
+(`isAbortingPanicDefPath`), which diverging calls reach first, with the same
+`MirStepNode.retOutcome .abort` outcome.
+
+Reference (`library/core/src/intrinsics/mod.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/intrinsics/mod.rs#L2781>
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/intrinsics/mod.rs#L2800>
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/intrinsics/mod.rs#L2820>
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/intrinsics/mod.rs#L2848>
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/intrinsics/mod.rs#L875>
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/intrinsics/mod.rs#L505-L526>
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/intrinsics/mod.rs#L2231>
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/intrinsics/mod.rs#L1618-L1619>
+
+> "pub const fn size_of<T>() -> usize;"
+
+> "pub const fn align_of<T>() -> usize;"
+
+> "pub const fn offset_of<T: PointeeSized>(variant: u32, field: u32) -> usize;"
+
+> "pub const fn variant_count<T>() -> usize;"
+
+> "pub const fn needs_drop<T: ?Sized>() -> bool;"
+
+> "pub const fn assert_inhabited<T>();"
+
+> "pub const fn assert_zero_valid<T>();"
+
+> "pub const fn assert_mem_uninitialized_valid<T>();"
+
+> "pub const fn discriminant_value<T>(v: &T) -> <T as DiscriminantKind>::Discriminant;"
+
+> "pub unsafe fn float_to_int_unchecked<Float: bounds::FloatPrimitive, Int: Copy>(value: Float)
+> -> Int;"
+
+Reference (`library/core/src/intrinsics/mod.rs` at commit
+`8144389c895da997dbdecaa635e41d6a50be6ffd`):
+<https://github.com/rust-lang/rust/blob/8144389c895da997dbdecaa635e41d6a50be6ffd/library/core/src/intrinsics/mod.rs#L611-L627>
+
+> "/// Ungracefully aborts the execution of the process.
+> ...
+> pub const fn abort_immediate() -> !;"
+
+Reference (`library/core/src/intrinsics/mod.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/intrinsics/mod.rs#L352-L371>
+
+> "/// Aborts the execution of the process.
+> ...
+> /// The current implementation of `intrinsics::abort` is to invoke an invalid instruction,
+> /// on most platforms.
+> ...
+> pub fn abort() -> !;"
+-/
+@[reducible]
+def classifyTypeAssertDiscriminantIntrinsic? (defPath : DefPath) : Option RustIntrinsicKind :=
+  match stringEq defPath "core::intrinsics::size_of" with
+  | true => .some .sizeOf
+  | false =>
+    match stringEq defPath "core::intrinsics::align_of" with
+    | true => .some .alignOf
+    | false =>
+      match stringEq defPath "core::intrinsics::offset_of" with
+      | true => .some .offsetOf
+      | false =>
+        match stringEq defPath "core::intrinsics::variant_count" with
+        | true => .some .variantCount
+        | false =>
+          match stringEq defPath "core::intrinsics::needs_drop" with
+          | true => .some .needsDrop
+          | false =>
+            match stringEq defPath "core::intrinsics::assert_inhabited" with
+            | true => .some .assertInhabited
+            | false =>
+              match stringEq defPath "core::intrinsics::assert_zero_valid" with
+              | true => .some .assertZeroValid
+              | false =>
+                match stringEq defPath "core::intrinsics::assert_mem_uninitialized_valid" with
+                | true => .some .assertMemUninitializedValid
+                | false =>
+                  match stringEq defPath "core::intrinsics::discriminant_value" with
+                  | true => .some .discriminantValue
+                  | false =>
+                    match stringEq defPath "core::intrinsics::abort_immediate" with
+                    | true => .some .abortImmediate
+                    | false =>
+                      match stringEq defPath "core::intrinsics::abort" with
+                      | true => .some .abortImmediate
+                      | false =>
+                        match stringEq defPath "core::intrinsics::float_to_int_unchecked" with
+                        | true => .some .floatToIntUnchecked
+                        | false => .none
 
 /--
 Classify a canonical `DefPath` into a `RustIntrinsicKind` when it names one of
@@ -2134,7 +2277,7 @@ def classifyRustIntrinsic? (defPath : DefPath) : Option RustIntrinsicKind :=
                                                     | false =>
                                                       match stringEq defPath "core::intrinsics::write_bytes" with
                                                       | true => .some .writeBytes
-                                                      | false => .none
+                                                      | false => classifyTypeAssertDiscriminantIntrinsic? defPath
 
 /--
 Return `.some true` for signed integer `RigidTy.int _`, `.some false` for
@@ -2848,6 +2991,2195 @@ def writeIntrinsicScalarResult
   | .some sc => writeIntrinsicReturn s locals' destination targetBb (.scalar sc)
   | .none => MirStepNode.fail .ub
 
+/-! ### Type-query, validity-assertion, discriminant, abort, and float-to-integer intrinsics
+
+Ground semantics of the eleven `core::intrinsics::*` calls classified by
+`classifyTypeAssertDiscriminantIntrinsic?`. Every helper in this section is
+defined identically in `Trusted.Rustc.V2026_06_01.MirSemantics.Terminators` and
+`Trusted.Rustc.V2026_08_01.MirSemantics.Terminators`, except
+`layoutDeclaredTagTable` and `discriminantPayloadFullyInit`, which read the
+`V2026_06_01`-only `TypeLayout.variantDiscriminants` field and `Value.uninit`
+constructor (the later dialect's `Layout.lean` and `State.lean` omit both, so
+its versions answer "no table" / "no uninitialized constructor").
+
+Scope (all helpers): the 64-bit `x86_64-unknown-linux-gnu` target that
+`rustc-capture` records (`layoutPointerBytes`), `optimized_mir` /
+`mir_for_ctfe` bodies at the pinned `rustc` commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`, and compiler layout facts supplied
+by `rustc-capture` in `CapturedMir.layouts`. Every query whose answer the
+supplied facts do not determine fails closed with `MirStepNode.unsupported`.
+-/
+
+/--
+The single monomorphized type argument `T` of a nullary type-parameterized
+intrinsic (`size_of::<T>`, `align_of::<T>`, `offset_of::<T>`,
+`variant_count::<T>`, `needs_drop::<T>`, `assert_*::<T>`), or `.none` when the
+call does not carry exactly one type argument (callers step to
+`MirStepNode.unsupported`, since the queried type is then unknown).
+
+Reference (`library/core/src/intrinsics/mod.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/intrinsics/mod.rs#L2781>
+
+> "pub const fn size_of<T>() -> usize;"
+-/
+@[reducible]
+def intrinsicSingleTypeArg? (target : ResolvedCallTarget) : Option RigidTy :=
+  match target.typeArgs with
+  | ty :: .nil => .some ty
+  | _ => .none
+
+/--
+Evaluate the layout query `op` (`NullOp.sizeOf`, `NullOp.alignOf`, or
+`NullOp.offsetOf [(variant, field)]`) at type `ty` with `evalNullaryOp`, the
+shared layout source of `Rvalue.nullaryOp`, and write the resulting `usize` to
+`destination`. `evalNullaryOp` computes every answer from compiler layout facts
+(`findDeclLayoutForRigidTy`) or primitive layouts, requires
+`size <= isize::MAX`, a power-of-two alignment `< 2^(8 * ptrBytes)`, and
+`offset <= size`, and returns `.unsupported` for every unresolved, unsized, or
+out-of-range query; those step to `MirStepNode.unsupported`.
+
+The intrinsic is evaluated exactly like its `Rvalue.nullaryOp` counterpart: the
+pinned compile-time interpreter computes `layout.size.bytes()`,
+`layout.align.bytes()`, and `layout.for_variant(variant).fields.offset(field)`.
+
+Reference (`compiler/rustc_const_eval/src/interpret/intrinsics.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_const_eval/src/interpret/intrinsics.rs#L212-L243>
+
+> "sym::size_of => {
+>     let tp_ty = instance.args.type_at(0);
+>     let layout = self.layout_of(tp_ty)?;
+>     if !layout.is_sized() {
+>         span_bug!(self.cur_span(), \"unsized type for `size_of`\");
+>     }
+>     let val = layout.size.bytes();"
+
+> "let layout = layout.for_variant(&cx, VariantIdx::from_u32(variant));
+> let offset = layout.fields.offset(field).bytes();"
+
+Reference (`library/core/src/intrinsics/mod.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/intrinsics/mod.rs#L2761-L2781>
+
+> "/// The size of a type in bytes.
+> ...
+> /// More specifically, this is the offset in bytes between successive
+> /// items of the same type, including alignment padding."
+-/
+@[reducible]
+def intrinsicNullaryQueryStep
+    (s : MachineState)
+    (bodyLocalDecls : List LocalDecl)
+    (bodyLayouts : LayoutTable)
+    (locals' : List LocalSlot)
+    (destination : Place)
+    (targetBb : BasicBlockIdx)
+    (op : NullOp)
+    (ty : RigidTy) :
+    MirStepNode :=
+  match evalNullaryOp locals' op { kind := ty, layoutIdx := 0 } s.memory bodyLocalDecls bodyLayouts with
+  | .ok (.scalar sc) _ _ => writeIntrinsicReturn s locals' destination targetBb (.scalar sc)
+  | .ok _ _ _ => MirStepNode.unsupported
+  | .ub => MirStepNode.fail .ub
+  | .unsupported => MirStepNode.unsupported
+
+/--
+`true` when `pred` holds for every element of `ks`.
+
+Reference (The Rust Reference, "Tuple types"):
+<https://doc.rust-lang.org/1.98.0/reference/types/tuple.html>
+
+> "Tuple types are a family of structural types for heterogeneous lists of
+> other types."
+-/
+@[reducible]
+def rigidTyListAllB (pred : RigidTy → Bool) : List RigidTy → Bool
+  | .nil => true
+  | k :: rest =>
+    match pred k with
+    | true => rigidTyListAllB pred rest
+    | false => false
+
+/--
+`true` when `pred` holds for some element of `ks`.
+
+Reference (The Rust Reference, "Tuple types"):
+<https://doc.rust-lang.org/1.98.0/reference/types/tuple.html>
+
+> "Tuple types are a family of structural types for heterogeneous lists of
+> other types."
+-/
+@[reducible]
+def rigidTyListAnyB (pred : RigidTy → Bool) : List RigidTy → Bool
+  | .nil => false
+  | k :: rest =>
+    match pred k with
+    | true => true
+    | false => rigidTyListAnyB pred rest
+
+/--
+Fuel-bounded check that `ty` is fully monomorphic: no `RigidTy.param`,
+`RigidTy.alias`, or unrecognized `RigidTy.other` occurs anywhere inside it
+(including ADT, function-item, and closure arguments, pointees, array and slice
+elements, tuple fields, and function-pointer signatures). Exhausting `fuel`
+answers `false`, so callers fail closed.
+
+`rustc-capture` emits one uninstantiated generic body per non-local callee, so a
+captured body can call `needs_drop::<T>()` with `T` still a parameter; the
+pinned compile-time interpreter refuses such calls (`ensure_monomorphic_enough`)
+before computing anything, even for `[T; 0]`, whose answer would not depend on
+`T`. `RigidTy.dynamic` records only the trait path, so generic arguments of a
+trait object are not visible here (modeling limitation).
+
+Reference (`compiler/rustc_const_eval/src/interpret/intrinsics.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_const_eval/src/interpret/intrinsics.rs#L195-L201>
+
+> "sym::needs_drop => {
+>     let tp_ty = instance.args.type_at(0);
+>     ensure_monomorphic_enough(tcx, tp_ty)?;"
+-/
+@[reducible]
+def rigidTyIsMonomorphic : Nat → RigidTy → Bool
+  | .zero, _ => false
+  | .succ fuel', ty =>
+    match ty with
+    | .param _ _ => false
+    | .alias _ _ => false
+    | .other _ => false
+    | .tuple ks => rigidTyListAllB (rigidTyIsMonomorphic fuel') ks
+    | .adt _ args => rigidTyListAllB (rigidTyIsMonomorphic fuel') args
+    | .fnDef _ args => rigidTyListAllB (rigidTyIsMonomorphic fuel') args
+    | .closure _ upvars => rigidTyListAllB (rigidTyIsMonomorphic fuel') upvars
+    | .array elemTy _ => rigidTyIsMonomorphic fuel' elemTy
+    | .slice elemTy => rigidTyIsMonomorphic fuel' elemTy
+    | .ref _ pointeeTy => rigidTyIsMonomorphic fuel' pointeeTy
+    | .rawPtr _ pointeeTy => rigidTyIsMonomorphic fuel' pointeeTy
+    | .fnPtr inputs output _ _ =>
+      Bool.and (rigidTyListAllB (rigidTyIsMonomorphic fuel') inputs) (rigidTyIsMonomorphic fuel' output)
+    | _ => true
+
+/--
+`variant_count::<T>()`: `.some 0` for every sized type `T` that is not an ADT
+and not generic at the top level, and `.none` (fail closed) otherwise.
+
+The pinned compile-time interpreter returns `adt.variants().len()` for an ADT
+and `0` for every other monomorphic kind, and refuses `Alias` / `Param` types.
+`RigidTy.adt` does not record the declared variants, and the count is *not*
+derivable from the layout (`Option<!>` has two declared variants but a
+single-variant layout, and the documentation counts uninhabited variants), so
+every ADT fails closed rather than returning a layout-derived guess. Unsized
+`T` (`[T]`, `str`, `dyn Trait`, extern types) is ill-formed for the implicitly
+`Sized` parameter and fails closed, as do `RigidTy.param`, `RigidTy.alias`, and
+`RigidTy.other`. The `0` answer is the documented result for types without
+variants; it does not depend on any generic argument nested inside `T`.
+
+Reference (`library/core/src/intrinsics/mod.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/intrinsics/mod.rs#L2836-L2848>
+
+> "/// Returns the number of variants of the type `T` cast to a `usize`;
+> /// if `T` has no variants, returns `0`. Uninhabited variants will be counted."
+
+Reference (`compiler/rustc_const_eval/src/interpret/intrinsics.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_const_eval/src/interpret/intrinsics.rs#L244-L262>
+
+> "ty::Adt(adt, _) => {
+>     ConstValue::from_target_usize(adt.variants().len() as u64, &tcx)
+> }
+> ty::Alias(..) | ty::Param(_) | ty::Placeholder(_) | ty::Infer(_) => {
+>     throw_inval!(TooGeneric)
+> }"
+-/
+@[reducible]
+def intrinsicVariantCount? (ty : RigidTy) : Option Nat :=
+  match ty with
+  | .adt _ _ => .none
+  | .param _ _ => .none
+  | .alias _ _ => .none
+  | .other _ => .none
+  | _ =>
+    match isUnsizedRigidTy 8 ty with
+    | true => .none
+    | false => .some 0
+
+/--
+Fold a drop-glue query over tuple fields with existential disjunction:
+`.some true` when any field certainly needs drop, `.some false` when every
+field certainly does not, and `.none` otherwise.
+
+Reference (`compiler/rustc_middle/src/ty/util.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_middle/src/ty/util.rs#L1541-L1545>
+
+> "// If any field needs drop, then the whole tuple does.
+> ty::Tuple(fields) => fields.iter().try_fold(SmallVec::new(), move |mut acc, elem| {
+>     acc.extend(needs_drop_components_with_async(tcx, elem, asyncness)?);
+>     Ok(acc)
+> }),"
+-/
+@[reducible]
+def needsDropListFold (f : RigidTy → Option Bool) : List RigidTy → Option Bool
+  | .nil => .some false
+  | k :: rest =>
+    match f k with
+    | .some true => .some true
+    | .some false => needsDropListFold f rest
+    | .none =>
+      match needsDropListFold f rest with
+      | .some true => .some true
+      | _ => .none
+
+/--
+Fuel-bounded structural drop-glue query for a monomorphic `ty` (rustc's
+`needs_drop_components`): scalars, `!`, `str`, references, raw pointers
+(`verus#3633`), function items and pointers, and extern types never need drop;
+`dyn Trait` always does; slices and non-empty arrays recurse into the element;
+a zero-length array never needs drop, even when its element type does; tuples
+use existential disjunction (`needsDropListFold`). ADTs and closures answer
+`.none`: `Trusted` has no drop-glue facts (whether an ADT implements `Drop`, or
+which fields it has), so the query fails closed rather than ever answering
+`false` for an ADT that may need drop. Exhausting `fuel` answers `.none`.
+
+Reference (`compiler/rustc_middle/src/ty/util.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_middle/src/ty/util.rs#L1498-L1553>
+
+> "ty::Infer(ty::FreshIntTy(_))
+> | ty::Infer(ty::FreshFloatTy(_))
+> | ty::Bool
+> | ty::Int(_)
+> | ty::Uint(_)
+> | ty::Float(_)
+> | ty::Never
+> | ty::FnDef(..)
+> | ty::FnPtr(..)
+> | ty::Char
+> | ty::RawPtr(_, _)
+> | ty::Ref(..)
+> | ty::Str => Ok(SmallVec::new()),
+>
+> // Foreign types can never have destructors.
+> ty::Foreign(..) => Ok(SmallVec::new()),"
+
+> "ty::Pat(ty, _) | ty::Slice(ty) => needs_drop_components_with_async(tcx, ty, asyncness),
+> ty::Array(elem_ty, size) => {
+>     match needs_drop_components_with_async(tcx, elem_ty, asyncness) {
+>         Ok(v) if v.is_empty() => Ok(v),
+>         res => match size.try_to_target_usize(tcx) {
+>             // Arrays of size zero don't need drop, even if their element
+>             // type does.
+>             Some(0) => Ok(SmallVec::new()),"
+
+> "// These require checking for `Copy` bounds or `Adt` destructors.
+> ty::Adt(..)"
+
+Reference (`library/core/src/intrinsics/mod.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/intrinsics/mod.rs#L859-L864>
+
+> "/// Returns `true` if the actual type given as `T` requires drop
+> /// glue; returns `false` if the actual type provided for `T`
+> /// implements `Copy`.
+> ///
+> /// If the actual type neither requires drop glue nor implements
+> /// `Copy`, then the return value of this function is unspecified."
+
+Modeling choice: the result follows the compiler's `needs_drop_components`
+rule, which the documented contract permits (a type without drop glue may
+return either answer, and every type answered `false` here is `Copy` or has no
+drop glue).
+-/
+@[reducible]
+def rigidTyNeedsDrop? : Nat → RigidTy → Option Bool
+  | .zero, _ => .none
+  | .succ fuel', ty =>
+    match ty with
+    | .bool => .some false
+    | .char => .some false
+    | .int _ => .some false
+    | .uint _ => .some false
+    | .float _ => .some false
+    | .never => .some false
+    | .str => .some false
+    | .ref _ _ => .some false
+    | .rawPtr _ _ => .some false
+    | .fnDef _ _ => .some false
+    | .fnPtr _ _ _ _ => .some false
+    | .foreign _ => .some false
+    | .dynamic _ => .some true
+    | .slice elemTy => rigidTyNeedsDrop? fuel' elemTy
+    | .array _ 0 => .some false
+    | .array elemTy (.succ _) => rigidTyNeedsDrop? fuel' elemTy
+    | .tuple ks => needsDropListFold (rigidTyNeedsDrop? fuel') ks
+    | _ => .none
+
+/--
+`needs_drop::<T>()`: the monomorphization check comes first
+(`rigidTyIsMonomorphic`, failing closed for any generic component), then the
+structural drop-glue query `rigidTyNeedsDrop?`.
+
+Reference (`compiler/rustc_const_eval/src/interpret/intrinsics.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_const_eval/src/interpret/intrinsics.rs#L195-L201>
+
+> "sym::needs_drop => {
+>     let tp_ty = instance.args.type_at(0);
+>     ensure_monomorphic_enough(tcx, tp_ty)?;
+>     let val = ConstValue::from_bool(tp_ty.needs_drop(tcx, self.typing_env));"
+-/
+@[reducible]
+def intrinsicNeedsDrop? (ty : RigidTy) : Option Bool :=
+  match rigidTyIsMonomorphic 16 ty with
+  | false => .none
+  | true => rigidTyNeedsDrop? 16 ty
+
+/--
+Fold layout-inhabitedness over tuple fields: `.some false` when any field is
+certainly uninhabited, `.some true` when every field is certainly inhabited,
+and `.none` otherwise.
+
+Reference (`compiler/rustc_abi/src/layout.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_abi/src/layout.rs#L1405>
+
+> "let uninhabited = fields.iter().any(|f| f.is_uninhabited());"
+-/
+@[reducible]
+def inhabitedListFold (f : RigidTy → Option Bool) : List RigidTy → Option Bool
+  | .nil => .some true
+  | k :: rest =>
+    match f k with
+    | .some false => .some false
+    | .some true => inhabitedListFold f rest
+    | .none =>
+      match inhabitedListFold f rest with
+      | .some false => .some false
+      | _ => .none
+
+/--
+Fuel-bounded *layout* inhabitedness of `ty` (`!layout.is_uninhabited()`):
+`.some true` when the compiler layout of `ty` is inhabited, `.some false` when
+it is uninhabited, and `.none` (fail closed) when the supplied facts do not
+determine it.
+- Scalars, references, raw pointers, function items, and function pointers are
+  layout-inhabited. This includes `&!` and `*const !`: `layout_of(&!)` is a
+  non-null pointer scalar with `uninhabited = false`, even though no valid
+  value of `&!` exists (layout inhabitedness is weaker than value validity).
+- `!` is uninhabited.
+- A tuple is uninhabited iff some field is (`inhabitedListFold`); a
+  zero-length array is inhabited; a non-empty array has the inhabitedness of
+  its element.
+- An ADT or closure uses its compiler `TypeLayout`
+  (`findDeclLayoutForRigidTy`): uninhabited iff `isUninhabited` or
+  `variants = .empty`; without a layout the answer is `.none`.
+- Unsized, generic, alias, and unrecognized types answer `.none`.
+
+Reference (`compiler/rustc_abi/src/layout.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_abi/src/layout.rs#L1405>
+
+> "let uninhabited = fields.iter().any(|f| f.is_uninhabited());"
+
+Reference (`compiler/rustc_abi/src/lib.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_abi/src/lib.rs#L1937-L1940>
+
+> "pub enum Variants<FieldIdx: Idx, VariantIdx: Idx> {
+>     /// A type with no valid variants. Must be uninhabited.
+>     Empty,"
+-/
+@[reducible]
+def intrinsicLayoutInhabited? : Nat → List LocalDecl → LayoutTable → RigidTy → Option Bool
+  | .zero, _, _, _ => .none
+  | .succ fuel', localDecls, layouts, ty =>
+    match ty with
+    | .bool => .some true
+    | .char => .some true
+    | .int _ => .some true
+    | .uint _ => .some true
+    | .float _ => .some true
+    | .ref _ _ => .some true
+    | .rawPtr _ _ => .some true
+    | .fnDef _ _ => .some true
+    | .fnPtr _ _ _ _ => .some true
+    | .never => .some false
+    | .tuple ks => inhabitedListFold (intrinsicLayoutInhabited? fuel' localDecls layouts) ks
+    | .array _ 0 => .some true
+    | .array elemTy (.succ _) => intrinsicLayoutInhabited? fuel' localDecls layouts elemTy
+    | .adt _ _ =>
+      match findDeclLayoutForRigidTy localDecls layouts ty with
+      | .some l =>
+        match l.isUninhabited, l.variants with
+        | true, _ => .some false
+        | false, .empty => .some false
+        | false, _ => .some true
+      | .none => .none
+    | .closure _ _ =>
+      match findDeclLayoutForRigidTy localDecls layouts ty with
+      | .some l =>
+        match l.isUninhabited, l.variants with
+        | true, _ => .some false
+        | false, .empty => .some false
+        | false, _ => .some true
+      | .none => .none
+    | _ => .none
+
+/--
+The two byte fills of `check_validity_requirement`: all-zero bytes
+(`ValidityRequirement::Zero`, `assert_zero_valid`) and uninitialized bytes
+(`ValidityRequirement::UninitMitigated0x01Fill`,
+`assert_mem_uninitialized_valid`, which the default lax check approximates by
+`0x01`-filled bytes).
+
+Reference (`compiler/rustc_middle/src/ty/layout.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_middle/src/ty/layout.rs#L203-L210>
+
+> "pub fn from_intrinsic(intrinsic: Symbol) -> Option<Self> {
+>     match intrinsic {
+>         sym::assert_inhabited => Some(Self::Inhabited),
+>         sym::assert_zero_valid => Some(Self::Zero),
+>         sym::assert_mem_uninitialized_valid => Some(Self::UninitMitigated0x01Fill),
+>         _ => None,
+>     }
+> }"
+-/
+inductive IntrinsicValidityFill : Type where
+  /-- All-zero bytes (`ValidityRequirement::Zero`). -/
+  | zero : IntrinsicValidityFill
+  /-- Uninitialized bytes (`ValidityRequirement::UninitMitigated0x01Fill`). -/
+  | uninit : IntrinsicValidityFill
+
+/--
+The `0x01`-repeated bit pattern of an `n`-byte scalar (`0x01`, `0x0101`, ...),
+the value the default lax check substitutes for uninitialized memory.
+
+Reference (`compiler/rustc_const_eval/src/util/check_validity_requirement.rs`
+at commit `14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_const_eval/src/util/check_validity_requirement.rs#L105-L113>
+
+> "ValidityRequirement::UninitMitigated0x01Fill => {
+>     // The range must include an 0x01-filled buffer.
+>     let mut val: u128 = 0x01;
+>     for _ in 1..s.size(cx).bytes() {
+>         // For sizes >1, repeat the 0x01.
+>         val = (val << 8) | 0x01;
+>     }
+>     s.valid_range(cx).contains(val)
+> }"
+-/
+@[reducible]
+def repeatedOnesBytePattern : Nat → Nat
+  | .zero => 0
+  | .succ n => Nat.add (Nat.mul (repeatedOnesBytePattern n) 256) 1
+
+/--
+`scalar_allows_raw_init` of the default lax check: an `.initialized` scalar
+allows zero-fill iff `0` is in its valid range, and allows the uninit fill iff
+its `0x01`-repeated pattern is; a `.union` scalar has no valid range and allows
+both.
+
+Reference (`compiler/rustc_const_eval/src/util/check_validity_requirement.rs`
+at commit `14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_const_eval/src/util/check_validity_requirement.rs#L101-L104>
+
+> "ValidityRequirement::Zero => {
+>     // The range must contain 0.
+>     s.valid_range(cx).contains(0)
+> }"
+-/
+@[reducible]
+def laxScalarAllowsFill (fill : IntrinsicValidityFill) (sl : ScalarLayout) : Bool :=
+  match sl with
+  | .initialized _ validRange =>
+    match fill with
+    | .zero => ScalarInt.inRange ⟨0, tagScalarByteWidth sl⟩ validRange
+    | .uninit =>
+      ScalarInt.inRange
+        ⟨repeatedOnesBytePattern (tagScalarByteWidth sl), tagScalarByteWidth sl⟩
+        validRange
+  | .union _ => true
+
+/--
+ABI check of the default lax check (`BackendRepr::Scalar`, `ScalarPair`, and
+`Memory`; SIMD representations are recorded as `.memory` and never reach a
+scalar range check here, which only makes the check weaker).
+
+Reference (`compiler/rustc_const_eval/src/util/check_validity_requirement.rs`
+at commit `14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_const_eval/src/util/check_validity_requirement.rs#L120-L130>
+
+> "let valid = !this.is_uninhabited() // definitely UB if uninhabited
+>     && match this.backend_repr {
+>         BackendRepr::Scalar(s) => scalar_allows_raw_init(s),
+>         BackendRepr::ScalarPair(s1, s2) => {
+>             scalar_allows_raw_init(s1) && scalar_allows_raw_init(s2)
+>         }
+>         BackendRepr::SimdVector { element: s, count } => count == 0 || scalar_allows_raw_init(s),
+>         BackendRepr::Memory { .. } => true, // Fields are checked below."
+-/
+@[reducible]
+def laxBackendAllowsFill (fill : IntrinsicValidityFill) : BackendRepr → Bool
+  | .scalar sl => laxScalarAllowsFill fill sl
+  | .scalarPair a b => Bool.and (laxScalarAllowsFill fill a) (laxScalarAllowsFill fill b)
+  | .memory => true
+
+/--
+Strict (`-Zstrict-init-checks`, full Rust validity) acceptance of a filled
+scalar: zero bytes are a valid `.initialized` scalar iff `0` is in its valid
+range; uninitialized bytes are never a valid `.initialized` scalar; a `.union`
+scalar accepts every byte content.
+
+Reference (The Rust Reference, "Behavior considered undefined"):
+<https://doc.rust-lang.org/1.98.0/reference/behavior-considered-undefined.html#invalid-values>
+
+> "Uninitialized memory is also implicitly invalid for any type that has a
+> restricted set of valid values. In other words, the only cases in which
+> reading uninitialized memory is permitted are inside `union`s and in
+> \"padding\" (the gaps between the fields of a type)."
+-/
+@[reducible]
+def strictScalarAcceptsFill (fill : IntrinsicValidityFill) (sl : ScalarLayout) : Bool :=
+  match sl with
+  | .initialized _ validRange =>
+    match fill with
+    | .zero => ScalarInt.inRange ⟨0, tagScalarByteWidth sl⟩ validRange
+    | .uninit => false
+  | .union _ => true
+
+/--
+`strictScalarAcceptsFill` over a `BackendRepr` (`.memory` imposes no scalar
+constraint by itself; fields are checked separately).
+
+Reference (The Rust Reference, "Behavior considered undefined"):
+<https://doc.rust-lang.org/1.98.0/reference/behavior-considered-undefined.html#invalid-values>
+
+> "Uninitialized memory is also implicitly invalid for any type that has a
+> restricted set of valid values."
+-/
+@[reducible]
+def strictBackendAcceptsFill (fill : IntrinsicValidityFill) : BackendRepr → Bool
+  | .scalar sl => strictScalarAcceptsFill fill sl
+  | .scalarPair a b => Bool.and (strictScalarAcceptsFill fill a) (strictScalarAcceptsFill fill b)
+  | .memory => true
+
+/--
+`true` when `pred` holds for the `LayoutTable` entry of some index in `idxs`
+(indices without an entry are skipped).
+
+Reference (`compiler/rustc_abi/src/lib.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_abi/src/lib.rs#L1643-L1679>
+
+> "/// Struct-like placement, with precomputed offsets.
+> ///
+> /// Fields are guaranteed to not overlap, though note that gaps
+> /// before, between and after all the fields are NOT always
+> /// padding, and as such their contents may not be discarded."
+-/
+@[reducible]
+def layoutIdxListAnyB (layouts : LayoutTable) (pred : TypeLayout → Bool) : List Nat → Bool
+  | .nil => false
+  | idx :: rest =>
+    match LayoutTable.lookup layouts idx with
+    | .some fl =>
+      match pred fl with
+      | true => true
+      | false => layoutIdxListAnyB layouts pred rest
+    | .none => layoutIdxListAnyB layouts pred rest
+
+/--
+`true` when every index in `idxs` has a `LayoutTable` entry satisfying `pred`
+(a missing entry answers `false`).
+
+Reference (`compiler/rustc_abi/src/lib.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_abi/src/lib.rs#L1643-L1679>
+
+> "/// Struct-like placement, with precomputed offsets.
+> ///
+> /// Fields are guaranteed to not overlap, though note that gaps
+> /// before, between and after all the fields are NOT always
+> /// padding, and as such their contents may not be discarded."
+-/
+@[reducible]
+def layoutIdxListAllB (layouts : LayoutTable) (pred : TypeLayout → Bool) : List Nat → Bool
+  | .nil => true
+  | idx :: rest =>
+    match LayoutTable.lookup layouts idx with
+    | .some fl =>
+      match pred fl with
+      | true => layoutIdxListAllB layouts pred rest
+      | false => false
+    | .none => false
+
+/--
+Fuel-bounded default lax check (`check_validity_requirement_lax`) on a compiler
+`TypeLayout` `l`, answering `true` only when the lax check certainly *rejects*
+`fill`: `l` is uninhabited, its ABI scalars reject the fill, a field of a
+single-variant `FieldsShape.arbitrary` layout is rejected (only when
+`fieldLayouts` records every field: `length fieldLayouts = length offsets`, so
+the field at index `i` is never confused with another entry), or
+`variants = .empty`. Arrays, unions, and the payloads of `Variants::Multiple`
+are never descended, exactly like rustc. The `builtin_deref` pointer check needs
+the field's *type*, which layouts do not record, so it is applied only at the
+`RigidTy` level (`laxRejectsValidityFillAux`); omitting it here can only turn a
+rejection into "not rejected" (fail-closed direction). Exhausting `fuel`
+answers `false`.
+
+Reference (`compiler/rustc_const_eval/src/util/check_validity_requirement.rs`
+at commit `14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_const_eval/src/util/check_validity_requirement.rs#L150-L180>
+
+> "// If we have not found an error yet, we need to recursively descend into fields.
+> match &this.fields {
+>     FieldsShape::Primitive | FieldsShape::Union { .. } => {}
+>     FieldsShape::Array { .. } => {
+>         // Arrays never have scalar layout in LLVM, so if the array is not actually
+>         // accessed, there is no LLVM UB -- therefore we can skip this.
+>     }
+>     FieldsShape::Arbitrary { offsets, .. } => {
+>         for idx in 0..offsets.len() {
+>             if !check_validity_requirement_lax(this.field(cx, idx), cx, init_kind)? {
+>                 // We found a field that is unhappy with this kind of initialization.
+>                 return Ok(false);
+>             }
+>         }
+>     }
+> }
+>
+> match &this.variants {
+>     Variants::Empty => return Ok(false),"
+-/
+def laxRejectsValidityFillLayout :
+    Nat → LayoutTable → IntrinsicValidityFill → TypeLayout → Bool
+  | .zero, _, _, _ => false
+  | .succ fuel', layouts, fill, l =>
+    let fieldRejects : Bool :=
+      match l.fields, l.variants with
+      | .arbitrary offsets _, .single _ =>
+        match Nat.beq (length l.fieldLayouts) (length offsets) with
+        | true =>
+          layoutIdxListAnyB layouts (laxRejectsValidityFillLayout fuel' layouts fill) l.fieldLayouts
+        | false => false
+      | _, _ => false
+    let variantsReject : Bool :=
+      match l.variants with
+      | .empty => true
+      | _ => false
+    Bool.or l.isUninhabited
+      (Bool.or (Bool.not (laxBackendAllowsFill fill l.backendRepr))
+        (Bool.or fieldRejects variantsReject))
+
+/--
+Fuel-bounded strict acceptance of `fill` by a compiler `TypeLayout` `l`:
+`true` only when all-zero (respectively uninitialized) bytes are certainly a
+valid value of the laid-out type.
+- `l` must be inhabited, single-variant (`Variants::Multiple` layouts lack
+  per-variant validity facts and fail closed), and its ABI scalars must accept
+  the fill (`strictBackendAcceptsFill`).
+- An inhabited zero-sized layout accepts every fill (it has no bytes).
+- A union accepts every fill (unions have no validity constraint on their
+  bytes).
+- A `FieldsShape.array` accepts iff it is empty or its element layout
+  (`fieldLayouts[0]`) accepts.
+- A `FieldsShape.arbitrary` layout accepts iff `fieldLayouts` records every
+  field (never falling back to an unrelated table entry) and every field
+  layout accepts.
+- `FieldsShape.primitive` layouts accept when their scalar ABI accepts.
+Exhausting `fuel` answers `false`.
+
+Reference (The Rust Reference, "Behavior considered undefined"):
+<https://doc.rust-lang.org/1.98.0/reference/behavior-considered-undefined.html#invalid-values>
+
+> "Uninitialized memory is also implicitly invalid for any type that has a
+> restricted set of valid values. In other words, the only cases in which
+> reading uninitialized memory is permitted are inside `union`s and in
+> \"padding\" (the gaps between the fields of a type)."
+
+Reference (`compiler/rustc_const_eval/src/util/check_validity_requirement.rs`
+at commit `14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_const_eval/src/util/check_validity_requirement.rs#L60-L86>
+
+> "if kind == ValidityRequirement::Zero {
+>     cx.write_bytes_ptr(
+>         allocated.ptr(),
+>         std::iter::repeat_n(0_u8, ty.layout.size().bytes_usize()),
+>     )
+>     .expect(\"failed to write bytes for zero valid check\");
+> }"
+-/
+def strictAcceptsValidityFillLayout :
+    Nat → LayoutTable → IntrinsicValidityFill → TypeLayout → Bool
+  | .zero, _, _, _ => false
+  | .succ fuel', layouts, fill, l =>
+    match l.isUninhabited, l.variants with
+    | false, .single _ =>
+      match strictBackendAcceptsFill fill l.backendRepr with
+      | false => false
+      | true =>
+        match Nat.beq l.size.bytes 0 with
+        | true => true
+        | false =>
+          match l.fields with
+          | .union _ => true
+          | .primitive =>
+            match l.backendRepr with
+            | .memory => false
+            | _ => true
+          | .array _ count =>
+            match Nat.beq count 0 with
+            | true => true
+            | false =>
+              match l.fieldLayouts with
+              | elemIdx :: _ =>
+                layoutIdxListAllB layouts (strictAcceptsValidityFillLayout fuel' layouts fill)
+                  (elemIdx :: .nil)
+              | .nil => false
+          | .arbitrary offsets _ =>
+            match Nat.beq (length l.fieldLayouts) (length offsets) with
+            | true =>
+              layoutIdxListAllB layouts (strictAcceptsValidityFillLayout fuel' layouts fill)
+                l.fieldLayouts
+            | false => false
+    | _, _ => false
+
+/--
+Whether a raw pointer to `pointeeTy` is certainly valid when all its bytes are
+zero: thin raw pointers (statically sized pointees) are valid when null, and
+slice / `str` raw pointers are valid with a null data pointer and length `0`.
+Raw pointers whose metadata may be a vtable (`dyn Trait`, or a tail the model
+cannot rule out: ADTs, generic, and unrecognized types) answer `false`, because
+a null vtable is not valid metadata.
+
+Reference (The Rust Reference, "Behavior considered undefined"):
+<https://doc.rust-lang.org/1.98.0/reference/behavior-considered-undefined.html#invalid-values>
+
+> "* Invalid metadata in a wide reference, `Box<T>`, or raw pointer:
+>     * `dyn Trait` metadata is invalid if it is not a pointer to a vtable for
+>       `Trait` that matches the actual dynamic trait the pointer or reference
+>       points to."
+-/
+@[reducible]
+def rawPtrPointeeZeroValid (pointeeTy : RigidTy) : Bool :=
+  match pointeeTy with
+  | .slice _ => true
+  | .str => true
+  | _ => Bool.not (intrinsicTailMayBeUnsized 8 pointeeTy)
+
+/--
+Fuel-bounded default lax check at the `RigidTy` level, answering `true` only
+when rustc's lax check certainly rejects `fill` for `ty`:
+- `!` (uninhabited);
+- `char` under the uninit fill (`0x01010101 > 0x10FFFF`);
+- function pointers and references under zero fill (`0` is outside their
+  non-null valid range);
+- references under the uninit fill when the pointee's size is `> 0` or its
+  alignment is `> 1` (the `builtin_deref` check), e.g. `&u8`, `&u32`,
+  `&Align64Zst`; `&()` and `&!` (size `0`, alignment `1`) are *not* rejected;
+  an unresolved pointee layout gives no rejection;
+- tuples with some rejected field (rustc descends `FieldsShape::Arbitrary`);
+- non-empty arrays of a layout-uninhabited element (arrays are never descended
+  otherwise, so `[NonZero<u8>; 1]` is not rejected);
+- ADTs and closures through their compiler layout
+  (`laxRejectsValidityFillLayout`).
+Every other type (including all unresolved ones) answers `false`.
+Exhausting `fuel` answers `false`.
+
+Reference (`compiler/rustc_const_eval/src/util/check_validity_requirement.rs`
+at commit `14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_const_eval/src/util/check_validity_requirement.rs#L136-L148>
+
+> "// Special magic check for references and boxes (i.e., special pointer types).
+> if let Some(pointee) = this.ty.builtin_deref(false) {
+>     let pointee = cx.layout_of(pointee)?;
+>     // We need to ensure that the LLVM attributes `aligned` and `dereferenceable(size)` are satisfied.
+>     if pointee.align.bytes() > 1 {
+>         // 0x01-filling is not aligned.
+>         return Ok(false);
+>     }
+>     if pointee.size.bytes() > 0 {
+>         // A 'fake' integer pointer is not sufficiently dereferenceable.
+>         return Ok(false);
+>     }
+> }"
+-/
+def laxRejectsValidityFillAux :
+    Nat → List LocalDecl → LayoutTable → IntrinsicValidityFill → RigidTy → Bool
+  | .zero, _, _, _, _ => false
+  | .succ fuel', localDecls, layouts, fill, ty =>
+    match ty with
+    | .never => true
+    | .char =>
+      match fill with
+      | .zero => false
+      | .uninit => true
+    | .fnPtr _ _ _ _ =>
+      match fill with
+      | .zero => true
+      | .uninit => false
+    | .ref _ pointeeTy =>
+      match fill with
+      | .zero => true
+      | .uninit =>
+        match
+          intrinsicRigidTyByteSize localDecls layouts pointeeTy,
+          intrinsicRigidTyAlign localDecls layouts pointeeTy
+        with
+        | .some sz, .some align => Bool.or (Nat.blt 1 align) (Nat.blt 0 sz)
+        | _, _ => false
+    | .tuple ks => rigidTyListAnyB (laxRejectsValidityFillAux fuel' localDecls layouts fill) ks
+    | .array _ 0 => false
+    | .array elemTy (.succ _) =>
+      match intrinsicLayoutInhabited? 16 localDecls layouts elemTy with
+      | .some false => true
+      | _ => false
+    | .adt _ _ =>
+      match findDeclLayoutForRigidTy localDecls layouts ty with
+      | .some l => laxRejectsValidityFillLayout 16 layouts fill l
+      | .none => false
+    | .closure _ _ =>
+      match findDeclLayoutForRigidTy localDecls layouts ty with
+      | .some l => laxRejectsValidityFillLayout 16 layouts fill l
+      | .none => false
+    | _ => false
+
+/--
+Default lax rejection `laxRejectsValidityFillAux` with fuel `16`.
+
+Reference (`compiler/rustc_const_eval/src/util/check_validity_requirement.rs`
+at commit `14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_const_eval/src/util/check_validity_requirement.rs#L13-L24>
+
+> "/// Determines if this type permits \"raw\" initialization by just transmuting some memory into an
+> /// instance of `T`.
+> ///
+> /// `init_kind` indicates if the memory is zero-initialized or left uninitialized. We assume
+> /// uninitialized memory is mitigated by filling it with 0x01, which reduces the chance of causing
+> /// LLVM UB."
+-/
+@[reducible]
+def laxRejectsValidityFill
+    (fill : IntrinsicValidityFill)
+    (localDecls : List LocalDecl)
+    (layouts : LayoutTable)
+    (ty : RigidTy) :
+    Bool :=
+  laxRejectsValidityFillAux 16 localDecls layouts fill ty
+
+/--
+Fuel-bounded strict acceptance at the `RigidTy` level: `true` only when
+all-zero (respectively uninitialized) bytes are certainly a valid `ty`.
+- Zero fill: `bool` (`false`), `char` (`'\0'`), integers, floats (`0.0`), raw
+  pointers whose zero metadata is valid (`rawPtrPointeeZeroValid`).
+- Both fills: function items (zero-sized), `()` and tuples whose fields all
+  accept, empty arrays (even `[!; 0]`), non-empty arrays whose element accepts,
+  and ADTs / closures through their compiler layout
+  (`strictAcceptsValidityFillLayout`).
+- Never: `!`, references, function pointers (null is invalid; uninitialized
+  bytes are invalid for every non-union scalar), and every unresolved type.
+Exhausting `fuel` answers `false`.
+
+Reference (The Rust Reference, "Behavior considered undefined"):
+<https://doc.rust-lang.org/1.98.0/reference/behavior-considered-undefined.html#invalid-values>
+
+> "* A null `fn` pointer.
+> * A value in a `char` which is a surrogate or above `char::MAX`.
+> * A `!` (all values are invalid for this type).
+> * An integer (`i*`/`u*`), floating point value (`f*`), or raw pointer read from
+>   uninitialized memory, or uninitialized memory in a `str`."
+
+> "* A reference or `Box<T>` that is dangling, misaligned, or points to an invalid
+>   value (in case of dynamically sized types, using the actual dynamic type of
+>   the pointee as determined by the metadata)."
+-/
+def strictAcceptsValidityFillAux :
+    Nat → List LocalDecl → LayoutTable → IntrinsicValidityFill → RigidTy → Bool
+  | .zero, _, _, _, _ => false
+  | .succ fuel', localDecls, layouts, fill, ty =>
+    match ty with
+    | .bool =>
+      match fill with
+      | .zero => true
+      | .uninit => false
+    | .char =>
+      match fill with
+      | .zero => true
+      | .uninit => false
+    | .int _ =>
+      match fill with
+      | .zero => true
+      | .uninit => false
+    | .uint _ =>
+      match fill with
+      | .zero => true
+      | .uninit => false
+    | .float _ =>
+      match fill with
+      | .zero => true
+      | .uninit => false
+    | .rawPtr _ pointeeTy =>
+      match fill with
+      | .zero => rawPtrPointeeZeroValid pointeeTy
+      | .uninit => false
+    | .fnDef _ _ => true
+    | .tuple ks => rigidTyListAllB (strictAcceptsValidityFillAux fuel' localDecls layouts fill) ks
+    | .array _ 0 => true
+    | .array elemTy (.succ _) => strictAcceptsValidityFillAux fuel' localDecls layouts fill elemTy
+    | .adt _ _ =>
+      match findDeclLayoutForRigidTy localDecls layouts ty with
+      | .some l => strictAcceptsValidityFillLayout 16 layouts fill l
+      | .none => false
+    | .closure _ _ =>
+      match findDeclLayoutForRigidTy localDecls layouts ty with
+      | .some l => strictAcceptsValidityFillLayout 16 layouts fill l
+      | .none => false
+    | _ => false
+
+/--
+Strict acceptance `strictAcceptsValidityFillAux` with fuel `16`.
+
+Reference (`compiler/rustc_const_eval/src/util/check_validity_requirement.rs`
+at commit `14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_const_eval/src/util/check_validity_requirement.rs#L20-L24>
+
+> "/// By default we check whether that operation would cause *LLVM UB*, i.e., whether the LLVM IR we
+> /// generate has UB or not. This is a mitigation strategy, which is why we are okay with accepting
+> /// Rust UB as long as there is no risk of miscompilations. The `strict_init_checks` can be set to
+> /// do a full check against Rust UB instead (in which case we will also ignore the 0x01-filling and
+> /// to the full uninit check)."
+-/
+@[reducible]
+def strictAcceptsValidityFill
+    (fill : IntrinsicValidityFill)
+    (localDecls : List LocalDecl)
+    (layouts : LayoutTable)
+    (ty : RigidTy) :
+    Bool :=
+  strictAcceptsValidityFillAux 16 localDecls layouts fill ty
+
+/--
+Three-class verdict of `assert_zero_valid::<T>()` (`fill = .zero`) and
+`assert_mem_uninitialized_valid::<T>()` (`fill = .uninit`):
+- `.some false` (abort) iff `laxRejectsValidityFill`: the default lax check
+  rejects, and since `-Zstrict-init-checks` rejects every value the lax check
+  rejects, the call aborts under every `rustc` configuration;
+- `.some true` (return) iff not lax-rejected and `strictAcceptsValidityFill`:
+  both the default lax check and the strict check accept, so the call returns
+  under every configuration;
+- `.none` (fail closed, `MirStepNode.unsupported`) otherwise: the outcome
+  depends on the `-Zstrict-init-checks` configuration (for example
+  `assert_mem_uninitialized_valid::<u8>()` returns by default but aborts under
+  strict checks) or on facts the model lacks.
+The two predicates are mutually exclusive by construction: every lax rejection
+reason (uninhabited, a scalar range excluding the fill, a rejected field,
+`Variants::Empty`) is also a strict rejection reason. The verdict never encodes
+the compiler flag.
+
+Reference (`compiler/rustc_const_eval/src/util/check_validity_requirement.rs`
+at commit `14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_const_eval/src/util/check_validity_requirement.rs#L25-L43>
+
+> "pub fn check_validity_requirement<'tcx>(
+>     tcx: TyCtxt<'tcx>,
+>     kind: ValidityRequirement,
+>     input: PseudoCanonicalInput<'tcx, Ty<'tcx>>,
+> ) -> Result<bool, &'tcx LayoutError<'tcx>> {
+>     let layout = tcx.layout_of(input)?;
+>
+>     // There is nothing strict or lax about inhabitedness.
+>     if kind == ValidityRequirement::Inhabited {
+>         return Ok(!layout.is_uninhabited());
+>     }
+>
+>     let layout_cx = LayoutCx::new(tcx, input.typing_env);
+>     if kind == ValidityRequirement::Uninit || tcx.sess.opts.unstable_opts.strict_init_checks {
+>         Ok(check_validity_requirement_strict(layout, &layout_cx, kind))
+>     } else {
+>         check_validity_requirement_lax(layout, &layout_cx, kind)
+>     }
+> }"
+-/
+@[reducible]
+def intrinsicValidityVerdict?
+    (fill : IntrinsicValidityFill)
+    (localDecls : List LocalDecl)
+    (layouts : LayoutTable)
+    (ty : RigidTy) :
+    Option Bool :=
+  match laxRejectsValidityFill fill localDecls layouts ty with
+  | true => .some false
+  | false =>
+    match strictAcceptsValidityFill fill localDecls layouts ty with
+    | true => .some true
+    | false => .none
+
+/--
+Verdict of an `assert_*::<T>()` call: `.some true` when the assertion passes
+(the call returns `()`), `.some false` when it fails (the call aborts through
+`panic_nounwind`), and `.none` when the model cannot decide (fail closed). The
+type argument must be exactly one type (`intrinsicSingleTypeArg?`).
+- `assert_inhabited`: exact layout inhabitedness
+  (`intrinsicLayoutInhabited?`, `check_validity_requirement`'s
+  `!layout.is_uninhabited()`), so `assert_inhabited::<&!>()` returns.
+- `assert_zero_valid` / `assert_mem_uninitialized_valid`:
+  `intrinsicValidityVerdict?`.
+
+`MirStepNode.retOutcome .abort` models the failing branch of compiled code and
+of compile-time evaluation, which call `panic_nounwind` (a non-unwinding panic,
+i.e. an abort). Miri instead treats the three intrinsics as no-ops; that
+deliberate interpreter divergence is not the semantics of compiled Rust.
+
+Reference (`library/core/src/intrinsics/mod.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/intrinsics/mod.rs#L497-L526>
+
+> "/// A guard for unsafe functions that cannot ever be executed if `T` is uninhabited:
+> /// This will statically either panic, or do nothing. It does not *guarantee* to ever panic,
+> /// and should only be called if an assertion failure will imply language UB in the following code."
+
+> "/// A guard for unsafe functions that cannot ever be executed if `T` does not permit
+> /// zero-initialization: This will statically either panic, or do nothing. It does not *guarantee*
+> /// to ever panic, and should only be called if an assertion failure will imply language UB in the
+> /// following code."
+
+> "/// A guard for `std::mem::uninitialized`. This will statically either panic, or do nothing. It does
+> /// not *guarantee* to ever panic, and should only be called if an assertion failure will imply
+> /// language UB in the following code."
+
+Reference (`compiler/rustc_codegen_ssa/src/mir/block.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_codegen_ssa/src/mir/block.rs#L837-L855>
+
+> "// Emit a panic or a no-op for `assert_*` intrinsics.
+> // These are intrinsics that compile to panics so that we can get a message
+> // which mentions the offending type, even from a const context.
+> let Some(requirement) = ValidityRequirement::from_intrinsic(intrinsic.name) else {
+>     return None;
+> };
+>
+> let ty = instance.args.type_at(0);
+>
+> let is_valid = bx
+>     .tcx()
+>     .check_validity_requirement((requirement, bx.typing_env().as_query_input(ty)))
+>     .expect(\"expect to have layout during codegen\");
+>
+> if is_valid {
+>     // a NOP
+>     let target = target.unwrap();"
+-/
+@[reducible]
+def intrinsicAssertVerdict?
+    (kind : RustIntrinsicKind)
+    (target : ResolvedCallTarget)
+    (localDecls : List LocalDecl)
+    (layouts : LayoutTable) :
+    Option Bool :=
+  match intrinsicSingleTypeArg? target with
+  | .none => .none
+  | .some ty =>
+    match kind with
+    | .assertInhabited => intrinsicLayoutInhabited? 16 localDecls layouts ty
+    | .assertZeroValid => intrinsicValidityVerdict? .zero localDecls layouts ty
+    | .assertMemUninitializedValid => intrinsicValidityVerdict? .uninit localDecls layouts ty
+    | _ => .none
+
+/--
+Step of an `assert_*` call from its verdict: a passing assertion continues
+with `passStep` (writing `()` and jumping to the return target, or `.fail .ub`
+for a diverging call whose MIR has no return target), a failing assertion
+aborts (`MirStepNode.retOutcome .abort`), and an undecided one is
+`MirStepNode.unsupported`.
+
+Reference (`compiler/rustc_codegen_ssa/src/mir/block.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_codegen_ssa/src/mir/block.rs#L851-L855>
+
+> "if is_valid {
+>     // a NOP
+>     let target = target.unwrap();
+>     return Some(helper.funclet_br(self, bx, target, mergeable_succ));
+> }"
+
+Modeling choice: a passing assertion in a diverging call (`target = None`) has
+no successor in compiled code (codegen would `unwrap` a missing target); the
+MIR claims the call never returns, so returning from it is modeled as
+undefined behavior (reaching code the MIR declares unreachable).
+-/
+@[reducible]
+def intrinsicAssertStep (verdict : Option Bool) (passStep : MirStepNode) : MirStepNode :=
+  match verdict with
+  | .some true => passStep
+  | .some false => MirStepNode.retOutcome .abort
+  | .none => MirStepNode.unsupported
+
+/--
+Exact checked truncating conversion of `float_to_int_unchecked`: decode the
+`fmt`-format bit pattern exactly (`decodeBits`); NaN and infinities are
+undefined behavior (`.none`); signed zeros convert to `0`; a finite value is
+truncated toward zero (`truncRatio`) and is undefined behavior unless the
+truncated value lies in the target's `[minValue, maxValue]`, in which case it is
+encoded in two's complement at the target width. For example `-0.9_f32 -> u8`
+is `0`, `255.99_f32 -> u8` is `255`, `-2147483904.0_f32 -> i32` is undefined
+behavior, and `-2147483776.0_f32` (which *is* `-2^31`) converts to `i32::MIN`.
+
+Reference (`f32::to_int_unchecked`, `library/core/src/num/f32.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/num/f32.rs#L1187-L1206>
+
+> "/// Rounds toward zero and converts to any primitive integer type,
+> /// assuming that the value is finite and fits in that type.
+> ...
+> /// # Safety
+> ///
+> /// The value must:
+> ///
+> /// * Not be `NaN`
+> /// * Not be infinite
+> /// * Be representable in the return type `Int`, after truncating off its fractional part"
+
+Reference (`library/core/src/intrinsics/mod.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/intrinsics/mod.rs#L1612-L1619>
+
+> "/// Converts with LLVM’s fptoui/fptosi, which may return undef for values out of range
+> /// (<https://github.com/rust-lang/rust/issues/10184>)
+> ///
+> /// Stabilized as [`f32::to_int_unchecked`] and [`f64::to_int_unchecked`]."
+-/
+@[reducible]
+def evalFloatToIntUncheckedScalar?
+    (fmt : IeeeFormat)
+    (bits : Nat)
+    (tgt : FloatIntTarget)
+    (pw : FloatPtrWidth) :
+    Option ScalarInt :=
+  let w := tgt.bitWidth pw
+  match decodeBits fmt bits with
+  | .nan _ _ _ => .none
+  | .inf _ => .none
+  | .zero _ => .some ⟨0, Nat.div w 8⟩
+  | .finite neg n d =>
+    let v := truncRatio neg n d
+    match decide (tgt.minValue pw ≤ v), decide (v ≤ tgt.maxValue pw) with
+    | true, true => .some ⟨encodeTwosComplement w v, Nat.div w 8⟩
+    | _, _ => .none
+
+/--
+Source float type `F` and target integer type `I` of
+`float_to_int_unchecked::<F, I>`: the two monomorphized type arguments when
+the call carries exactly two, otherwise the static type of the single argument
+operand and of the destination place.
+
+Reference (`library/core/src/intrinsics/mod.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/intrinsics/mod.rs#L1618-L1619>
+
+> "pub unsafe fn float_to_int_unchecked<Float: bounds::FloatPrimitive, Int: Copy>(value: Float)
+> -> Int;"
+-/
+@[reducible]
+def intrinsicFloatToIntTypes?
+    (target : ResolvedCallTarget)
+    (bodyLocalDecls : List LocalDecl)
+    (bodyLayouts : LayoutTable)
+    (argOps : List Operand)
+    (destination : Place) :
+    Option (RigidTy × RigidTy) :=
+  match target.typeArgs with
+  | srcTy :: dstTy :: .nil => .some (srcTy, dstTy)
+  | _ =>
+    match argOps, placeTyResolved bodyLocalDecls bodyLayouts destination with
+    | srcOp :: .nil, .some dstTy =>
+      match operandTy bodyLocalDecls bodyLayouts srcOp with
+      | .some srcTy => .some (srcTy.kind, dstTy.kind)
+      | .none => .none
+    | _, _ => .none
+
+/--
+Evaluate `float_to_int_unchecked::<F, I>(value)`: exactly one scalar argument
+(any other argument list is undefined behavior: calling with ABI-incompatible
+arguments); `F` must be `f32` or `f64` and `I` an integer type
+(`ieeeFormatOfTy?`, `floatIntTargetOfTy?`; `f16`, `f128`, non-float sources, and
+non-integer targets step to `MirStepNode.unsupported`); a scalar whose width is
+not `F`'s width is undefined behavior; the value is converted by
+`evalFloatToIntUncheckedScalar?` (`.none` is undefined behavior).
+
+Reference (`f32::to_int_unchecked`, `library/core/src/num/f32.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/num/f32.rs#L1200-L1206>
+
+> "/// # Safety
+> ///
+> /// The value must:
+> ///
+> /// * Not be `NaN`
+> /// * Not be infinite
+> /// * Be representable in the return type `Int`, after truncating off its fractional part"
+
+Modeling choice: `f16` and `f128` have no modeled IEEE format in `Trusted`
+(`ieeeFormatOfTy?`), so their conversions fail closed instead of being
+evaluated.
+-/
+@[reducible]
+def evalFloatToIntUncheckedStep
+    (s : MachineState)
+    (target : ResolvedCallTarget)
+    (bodyLocalDecls : List LocalDecl)
+    (bodyLayouts : LayoutTable)
+    (argOps : List Operand)
+    (argVals : List Value)
+    (locals' : List LocalSlot)
+    (destination : Place)
+    (targetBb : BasicBlockIdx) :
+    MirStepNode :=
+  match argVals with
+  | .scalar sc :: .nil =>
+    match intrinsicFloatToIntTypes? target bodyLocalDecls bodyLayouts argOps destination with
+    | .none => MirStepNode.unsupported
+    | .some (srcTy, dstTy) =>
+      match
+        ieeeFormatOfTy? { kind := srcTy, layoutIdx := 0 },
+        floatIntTargetOfTy? { kind := dstTy, layoutIdx := 0 }
+      with
+      | .some fmt, .some tgt =>
+        match Nat.beq sc.sizeBytes fmt.byteWidth with
+        | false => MirStepNode.fail .ub
+        | true =>
+          writeIntrinsicScalarResult s locals' destination targetBb
+            (evalFloatToIntUncheckedScalar? fmt sc.bits tgt (floatPtrWidthOfLayouts bodyLayouts))
+      | _, _ => MirStepNode.unsupported
+  | _ => MirStepNode.fail .ub
+
+/--
+Explicit per-variant tag table recorded by a `V2026_06_01` layout
+(`TypeLayout.variantDiscriminants`: unsigned tag bit patterns in variant-index
+order). An empty list means the table was not captured (`rustc-capture` does not
+emit the field), never "default discriminants".
+
+Reference (`compiler/rustc_abi/src/lib.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_abi/src/lib.rs#L1937-L1959>
+
+> "/// Enum-likes with more than one variant: each variant comes with
+> /// a *discriminant* (usually the same as the variant index but the user can
+> /// assign explicit discriminant values). That discriminant gets encoded
+> /// as a *tag* on the machine."
+
+Supplied compiler fact: the table, when present, is the compiler's per-variant
+discriminant list masked to the tag width. The `V2026_08_01` dialect's
+`TypeLayout` has no such field, and its `layoutDeclaredTagTable` is always empty.
+-/
+@[reducible]
+def layoutDeclaredTagTable (l : TypeLayout) : List Nat :=
+  l.variantDiscriminants
+
+/--
+Explicit per-variant tag table (bit patterns masked to `tagBytes`, in
+variant-index order) of a multi-variant enum with `variantCount` variants, or
+`.none` when the supplied facts do not record one:
+- the layout's declared table (`layoutDeclaredTagTable`) when it records
+  exactly `variantCount` entries;
+- `core::cmp::Ordering`, whose discriminants `Less = -1`, `Equal = 0`,
+  `Greater = 1` with `#[repr(i8)]` are fixed by its definition (tags `255`,
+  `0`, `1`).
+An empty `variantDiscriminants` list means "not captured", never "default
+discriminants": `rustc-capture` does not emit the field, so treating it as
+`0 .. n - 1` would misread every enum with explicit discriminants.
+
+Reference (`library/core/src/cmp.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/cmp.rs#L402-L415>
+
+> "// `Less`/`Equal`/`Greater` remain `-1_i8`/`0_i8`/`+1_i8` respectively.
+> #[lang = \"Ordering\"]
+> #[repr(i8)]
+> pub enum Ordering {
+>     /// An ordering where a compared value is less than another.
+>     #[stable(feature = \"rust1\", since = \"1.0.0\")]
+>     Less = -1,
+>     /// An ordering where a compared value is equal to another.
+>     #[stable(feature = \"rust1\", since = \"1.0.0\")]
+>     Equal = 0,
+>     /// An ordering where a compared value is greater than another.
+>     #[stable(feature = \"rust1\", since = \"1.0.0\")]
+>     Greater = 1,
+> }"
+-/
+@[reducible]
+def discriminantTagTable?
+    (pointeeTy : RigidTy)
+    (l : TypeLayout)
+    (tagBytes : Nat)
+    (variantCount : Nat) :
+    Option (List Nat) :=
+  let table := layoutDeclaredTagTable l
+  match Bool.and (Nat.beq (length table) variantCount) (Nat.blt 0 variantCount) with
+  | true => .some (maskTagTable (scalarModulus tagBytes) table)
+  | false =>
+    match pointeeTy with
+    | .adt defPath .nil =>
+      match
+        Bool.and (stringEq defPath "core::cmp::Ordering")
+          (Bool.and (Nat.beq variantCount 3) (Nat.beq tagBytes 1))
+      with
+      | true => .some (255 :: 0 :: 1 :: .nil)
+      | false => .none
+    | _ => .none
+where
+  /-- Reduce every table entry modulo the tag modulus. -/
+  maskTagTable (modulus : Nat) : List Nat → List Nat
+    | .nil => .nil
+    | t :: rest => Nat.mod t modulus :: maskTagTable modulus rest
+
+/--
+Index of the first variant whose tag bit pattern in `table` equals `tagBits`.
+
+Reference (`compiler/rustc_const_eval/src/interpret/discriminant.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_const_eval/src/interpret/discriminant.rs#L124-L137>
+
+> "// Convert discriminant to variant index. The tag may pass the layout range
+> // check above but still not match any actual variant discriminant (e.g.,
+> // non-contiguous discriminants with a wrapping valid_range).
+> let index = match *ty.kind() {
+>     ty::Adt(adt, _) => {
+>         adt.discriminants(*self.tcx).find(|(_, var)| var.val == discr_bits)
+>     }"
+-/
+@[reducible]
+def findTagVariantIdx? (tagBits : Nat) : Nat → List Nat → Option Nat
+  | _, .nil => .none
+  | idx, t :: rest =>
+    match Nat.beq t tagBits with
+    | true => .some idx
+    | false => findTagVariantIdx? tagBits (Nat.succ idx) rest
+
+/--
+Whether variant shape `vs` has no fields (`FieldsShape.arbitrary [] _`): a
+fieldless variant is inhabited.
+
+Reference (The Rust Reference, "Enumerations"):
+<https://doc.rust-lang.org/1.98.0/reference/items/enumerations.html>
+
+> "An enumeration, also referred to as an *enum*, is a simultaneous definition
+> of a nominal enumerated type as well as a set of *constructors*, that can be
+> used to create or pattern-match values of the corresponding enumerated type."
+-/
+@[reducible]
+def variantShapeFieldless : FieldsShape → Bool
+  | .arbitrary .nil _ => true
+  | _ => false
+
+/--
+Whether every variant shape in `shapes` is fieldless (`variantShapeFieldless`).
+
+Reference (The Rust Reference, "Enumerations"):
+<https://doc.rust-lang.org/1.98.0/reference/items/enumerations.html>
+
+> "An enumeration, also referred to as an *enum*, is a simultaneous definition
+> of a nominal enumerated type as well as a set of *constructors*"
+-/
+@[reducible]
+def allVariantShapesFieldless : List FieldsShape → Bool
+  | .nil => true
+  | vs :: rest => Bool.and (variantShapeFieldless vs) (allVariantShapesFieldless rest)
+
+/--
+Whether every field offset of every variant shape in `shapes` is at least
+`minOff` (and every shape is `FieldsShape.arbitrary`).
+
+Reference (`compiler/rustc_abi/src/layout.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_abi/src/layout.rs#L905-L913>
+
+> "// Patch up the variants' first few fields.
+> let old_ity_size = min_ity.size();
+> let new_ity_size = ity.size();
+> for variant in &mut layout_variants {
+>     for i in &mut variant.field_offsets {
+>         if *i <= old_ity_size {
+>             assert_eq!(*i, old_ity_size);
+>             *i = new_ity_size;
+>         }
+>     }"
+-/
+@[reducible]
+def variantShapesAfterTag (minOff : Nat) : List FieldsShape → Bool
+  | .nil => true
+  | .arbitrary offsets _ :: rest =>
+    Bool.and (offsetsAtLeast minOff offsets) (variantShapesAfterTag minOff rest)
+  | _ :: _ => false
+where
+  /-- Every offset is at least `minOff`. -/
+  offsetsAtLeast (minOff : Nat) : List Size → Bool
+    | .nil => true
+    | off :: rest => Bool.and (Nat.ble minOff off.bytes) (offsetsAtLeast minOff rest)
+
+/--
+Recognize a *direct* integer tag of a multi-variant layout and return
+`(tagBytes, signed, validRange)`, or `.none` (fail closed) when the tag may be
+niche-encoded or is not an integer.
+
+`rustc-capture` drops `TagEncoding`, so direct encoding is established from the
+layout itself: the tag is an `.initialized` integer scalar located by `tagField`
+in the outer `FieldsShape.arbitrary`, and every field of every variant starts
+at or after the end of the tag. rustc lays out the variants of a direct-tagged
+enum after a tag prefix (patching every field offset to at least the tag size),
+whereas a niche tag always lies inside a field of the untagged variant (that
+field starts at or before the tag), so a niche layout never passes this check.
+
+Reference (`compiler/rustc_abi/src/layout.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_abi/src/layout.rs#L1052-L1062>
+
+> "let tagged_layout = LayoutData {
+>     variants: Variants::Multiple {
+>         tag,
+>         tag_encoding: TagEncoding::Direct,
+>         tag_field: FieldIdx::new(0),
+>         variants: layout_variants,
+>     },
+>     fields: FieldsShape::Arbitrary {
+>         offsets: [Size::ZERO].into(),
+>         in_memory_order: [FieldIdx::new(0)].into(),
+>     },"
+
+Reference (`compiler/rustc_abi/src/layout.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_abi/src/layout.rs#L644-L646>
+
+> "// Use the largest niche in the largest variant.
+> let niche = variant_layouts[largest_variant_index].largest_niche?;
+> let (niche_start, niche_scalar) = niche.reserve(dl, count)?;
+> let niche_offset = niche.offset;"
+-/
+@[reducible]
+def intrinsicDirectTag?
+    (l : TypeLayout)
+    (tag : ScalarLayout)
+    (tagField : Nat)
+    (variantShapes : List FieldsShape) :
+    Option (Nat × Bool × WrappingRange) :=
+  match tag, l.fields with
+  | .initialized (.int bits signed) validRange, .arbitrary offsets _ =>
+    match get? offsets tagField with
+    | .some tagOff =>
+      let tagBytes := tagScalarByteWidth tag
+      match
+        Bool.and (Nat.beq (Nat.mul tagBytes 8) bits)
+          (variantShapesAfterTag (Nat.add tagOff.bytes tagBytes) variantShapes)
+      with
+      | true => .some (tagBytes, signed, validRange)
+      | false => .none
+    | .none => .none
+  | _, _ => .none
+
+/--
+Number of bit patterns in the inclusive wrap-around range `r` of a
+`tagBytes`-byte tag.
+
+Reference (`compiler/rustc_abi/src/lib.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_abi/src/lib.rs#L1539-L1559>
+
+> "/// Inclusive wrap-around range of valid values, that is, if
+> /// start > end, it represents `start..=MAX`, followed by `0..=end`."
+-/
+@[reducible]
+def tagRangeSize (r : WrappingRange) (tagBytes : Nat) : Nat :=
+  match Nat.ble r.start r.end_ with
+  | true => Nat.add (Nat.sub r.end_ r.start) 1
+  | false => Nat.add (Nat.add (Nat.sub (scalarModulus tagBytes) r.start) r.end_) 1
+
+/--
+Cast the `tagBytes`-byte tag bit pattern `tagBits` (signed when `signed`) to the
+`destBytes`-byte discriminant type: sign-extend a negative signed tag, then
+truncate (two's complement) to the destination width.
+
+Reference (`compiler/rustc_const_eval/src/interpret/discriminant.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_const_eval/src/interpret/discriminant.rs#L119-L123>
+
+> "// Cast bits from tag layout to discriminant layout.
+> // After the checks we did above, this cannot fail, as
+> // discriminants are int-like.
+> let discr_val = self.int_to_int_or_float(&tag_val, discr_layout).unwrap();"
+-/
+@[reducible]
+def castTagBitsToDiscr (signed : Bool) (tagBytes destBytes tagBits : Nat) : Nat :=
+  let tagVal : Int :=
+    match Bool.and signed (Nat.ble (signedHalfModulus tagBytes) tagBits) with
+    | true => Int.sub (Int.ofNat tagBits) (Int.ofNat (scalarModulus tagBytes))
+    | false => Int.ofNat tagBits
+  encodeTwosComplement (Nat.mul destBytes 8) tagVal
+
+/--
+Byte width of the destination's integer type: the width of
+`<T as DiscriminantKind>::Discriminant` in well-typed MIR, or `.none` when the
+destination's type is unknown or not an integer.
+
+Reference (`compiler/rustc_const_eval/src/interpret/discriminant.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_const_eval/src/interpret/discriminant.rs#L58-L60>
+
+> "// Get type and layout of the discriminant.
+> let discr_layout = self.layout_of(ty.discriminant_ty(*self.tcx))?;"
+-/
+@[reducible]
+def intrinsicDiscriminantDestTy?
+    (bodyLocalDecls : List LocalDecl)
+    (bodyLayouts : LayoutTable)
+    (destination : Place) :
+    Option RigidTy :=
+  match placeTyResolved bodyLocalDecls bodyLayouts destination with
+  | .some destTy =>
+    match destTy.kind with
+    | .int w => .some (.int w)
+    | .uint w => .some (.uint w)
+    | _ => .none
+  | .none => .none
+
+/--
+Outcome of reading the tag of a direct-tagged enum value for
+`discriminant_value`: the tag bit pattern with a flag recording whether the
+selected variant is known to be inhabited, undefined behavior, or a value the
+model cannot interpret.
+
+Reference (`compiler/rustc_const_eval/src/interpret/discriminant.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_const_eval/src/interpret/discriminant.rs#L209-L214>
+
+> "// Reading the discriminant of an uninhabited variant is UB. This is the basis for the
+> // `uninhabited_enum_branching` MIR pass. It also ensures consistency with
+> // `write_discriminant`.
+> if op.layout().for_variant(self, index).is_uninhabited() {
+>     throw_ub!(UninhabitedEnumVariantRead(Some(index)))
+> }"
+-/
+inductive DiscriminantTagRead : Type where
+  /-- Tag bit pattern `bits`; `inhabited` records whether the selected variant
+  is known to be inhabited. -/
+  | tag (bits : Nat) (inhabited : Bool) : DiscriminantTagRead
+  /-- Reading the tag is undefined behavior. -/
+  | ub : DiscriminantTagRead
+  /-- The model cannot interpret the loaded value. -/
+  | unsupported : DiscriminantTagRead
+
+/--
+Whether the payload `fieldVals` of a `Value.aggregate` holds an initialized
+value for each of the `fieldCount > 0` fields of the selected variant (no field
+is `Value.uninit` or contains one, `valueContainsUninit`). Used only as
+evidence that the selected variant is inhabited; it never rejects a value.
+
+Reference (The Rust Reference, "Behavior considered undefined"):
+<https://doc.rust-lang.org/1.98.0/reference/behavior-considered-undefined.html#invalid-values>
+
+> "* A `!` (all values are invalid for this type)."
+
+Modeling choice: a value of every field of the variant exists in the model's
+memory, so no field type is uninhabited.
+-/
+@[reducible]
+def discriminantPayloadFullyInit (fieldCount : Nat) (fieldVals : List Value) : Bool :=
+  Bool.and (Nat.blt 0 fieldCount)
+    (Bool.and (Nat.beq (length fieldVals) fieldCount) (Bool.not (valueListContainsUninit fieldVals)))
+
+/--
+Read the direct tag of the loaded enum value `v` (layout `l`, `tagBytes`-byte
+tag, per-variant shapes `variantShapes`, optional explicit tag table `table?`):
+- `Value.scalar sc` of a scalar-ABI enum (`l.backendRepr = .scalar _` and
+  `l.size = tagBytes`, so the enum is entirely its own tag): the tag is `sc.bits` (a width other than
+  `tagBytes` is undefined behavior); the selected variant is known inhabited
+  when the table maps the tag to a fieldless variant, or (without a table) when
+  every variant is fieldless and the valid range has exactly as many values as
+  there are variants (then the range is exactly the set of declared
+  discriminants); a tag missing from an explicit table is undefined behavior
+  (an undeclared discriminant);
+- `Value.aggregate varIdx fields`: the value-level model records the variant
+  index, not the tag, so the tag is `table[varIdx]` (without a table the
+  discriminant of `varIdx` is unknown and the read fails closed; an index past
+  the last variant is undefined behavior); the variant is known inhabited when
+  it is fieldless or its payload is fully initialized
+  (`discriminantPayloadFullyInit`);
+- any other value (including an uninitialized one) is undefined behavior: the
+  tag must be an initialized integer.
+Payload fields are never validated: only the tag is read.
+
+Reference (`compiler/rustc_const_eval/src/interpret/discriminant.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_const_eval/src/interpret/discriminant.rs#L98-L113>
+
+> "// Read tag and sanity-check `tag_layout`.
+> let tag_val = self.read_immediate(&self.project_field(op, tag_field)?)?;
+> ...
+> // Generate a specific error if `tag_val` is not an integer.
+> // (`tag_bits` itself is only used for error messages below.)
+> let tag_bits = tag_val
+>     .to_scalar()
+>     .try_to_scalar_int()
+>     .map_err(|dbg_val| err_ub!(InvalidTag(dbg_val)))?
+>     .to_bits(tag_layout.size);"
+
+Modeling choice (inhabitedness evidence): `rustc-capture` records neither
+per-variant inhabitedness nor variant field types, so a variant with fields is
+treated as inhabited only when the model holds a fully initialized value of
+that variant (a value of every field exists); otherwise the read fails closed.
+-/
+@[reducible]
+def readDirectDiscriminantTag
+    (l : TypeLayout)
+    (tagBytes : Nat)
+    (validRange : WrappingRange)
+    (variantShapes : List FieldsShape)
+    (table? : Option (List Nat))
+    (v : Value) :
+    DiscriminantTagRead :=
+  match v with
+  | .scalar sc =>
+    match l.backendRepr, Nat.beq l.size.bytes tagBytes with
+    | .scalar _, true =>
+      match Nat.beq sc.sizeBytes tagBytes with
+      | false => .ub
+      | true =>
+        match table? with
+        | .some table =>
+          match findTagVariantIdx? sc.bits 0 table with
+          | .some varIdx =>
+            match get? variantShapes varIdx with
+            | .some vs => .tag sc.bits (variantShapeFieldless vs)
+            | .none => .unsupported
+          | .none => .ub
+        | .none =>
+          .tag sc.bits
+            (Bool.and (allVariantShapesFieldless variantShapes)
+              (Nat.beq (tagRangeSize validRange tagBytes) (length variantShapes)))
+    | _, _ => .unsupported
+  | .aggregate varIdx fieldVals =>
+    match get? variantShapes varIdx with
+    | .none => .ub
+    | .some vs =>
+      match table? with
+      | .none => .unsupported
+      | .some table =>
+        match get? table varIdx with
+        | .none => .unsupported
+        | .some bits =>
+          let fieldCount :=
+            match vs with
+            | .arbitrary offsets _ => length offsets
+            | _ => 0
+          .tag bits
+            (Bool.or (variantShapeFieldless vs)
+              (discriminantPayloadFullyInit fieldCount fieldVals))
+  | _ => .ub
+
+/--
+Tree Borrows read access for a tag read through the pointer local `ptrLoc`
+(`(*ptrLoc)` with no further projection), mirroring `Rvalue.use` of a
+dereferencing operand (`evalUseRvalue`): with two or more borrow entries, a read
+that is undefined behavior in the Tree Borrows hierarchy (`derefReadTreeUB`, for
+example through a pointer disabled by a write through its parent) returns
+`.none`; otherwise the foreign-read transition (`freezeDerefReadBorrowsAt`) is
+applied.
+
+Reference (The Rust Reference, "Behavior considered undefined"):
+<https://doc.rust-lang.org/1.98.0/reference/behavior-considered-undefined.html>
+
+> "Breaking the pointer aliasing rules. The exact aliasing rules are not
+> determined yet, but here is an outline of the general principles"
+
+Modeling choice: the aliasing model is Tree Borrows as implemented by
+`derefReadTreeUB` / `freezeDerefReadBorrowsAt` (shared with `evalUseRvalue`).
+-/
+@[reducible]
+def intrinsicDerefReadBorrows?
+    (locals : List LocalSlot)
+    (ptrLoc : Local)
+    (borrows : List BorrowEntry)
+    (activeProtectors : List Nat) :
+    Option (List BorrowEntry) :=
+  match borrows with
+  | b₁ :: b₂ :: restBorrows =>
+    match derefReadTreeUB locals ptrLoc .nil (b₁ :: b₂ :: restBorrows) activeProtectors with
+    | true => .none
+    | false =>
+      .some (freezeDerefReadBorrowsAt locals ptrLoc .nil (b₁ :: b₂ :: restBorrows) activeProtectors)
+  | _ => .some borrows
+
+/--
+`discriminant_value` on a multi-variant ADT layout `l` (`Variants::Multiple`):
+1. the tag must be direct (`intrinsicDirectTag?`, failing closed on possible
+   niche encodings, which `rustc-capture` cannot distinguish without
+   `TagEncoding`);
+2. the destination's integer width must be known
+   (`intrinsicDiscriminantDestTy?`);
+3. the pointer operand must be a plain pointer local `ptrLoc` (`copy`/`move` of
+   `ptrLoc` with no projection; anything else fails closed);
+4. the read is a Tree Borrows read through `(*ptrLoc)`
+   (`intrinsicDerefReadBorrows?`, undefined behavior through a disabled
+   pointer), and the pointee is loaded with `evalOperand` (which faults on
+   dangling, dead, or out-of-bounds pointers and uninitialized locals);
+5. the tag is read (`readDirectDiscriminantTag`) and must lie in the tag's
+   valid range *before* it is mapped to a variant (undefined behavior
+   otherwise: this is what makes the tag of a kept uninhabited variant, such as
+   `PresentNever::B`, an invalid tag);
+6. a variant not known to be inhabited fails closed;
+7. the result is the tag cast to the discriminant type
+   (`castTagBitsToDiscr`) at the destination width, e.g. `255u8` for
+   `Ordering::Less`, `65534u16`-pattern `-2i16` for `Neg16::A`, never the
+   variant index at a fixed width.
+
+Reference (`compiler/rustc_const_eval/src/interpret/discriminant.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_const_eval/src/interpret/discriminant.rs#L105-L123>
+
+> "TagEncoding::Direct => {
+>     // Generate a specific error if `tag_val` is not an integer.
+>     // (`tag_bits` itself is only used for error messages below.)
+>     let tag_bits = tag_val
+>         .to_scalar()
+>         .try_to_scalar_int()
+>         .map_err(|dbg_val| err_ub!(InvalidTag(dbg_val)))?
+>         .to_bits(tag_layout.size);
+>     // Ensure the tag is in its layout range. Codegen adds range metadata on the
+>     // discriminant load so we really have to make this UB.
+>     if !tag_scalar_layout.valid_range(self).contains(tag_bits) {
+>         throw_ub!(InvalidTag(Scalar::from_uint(tag_bits, tag_layout.size)))
+>     }
+>     // Cast bits from tag layout to discriminant layout.
+>     // After the checks we did above, this cannot fail, as
+>     // discriminants are int-like.
+>     let discr_val = self.int_to_int_or_float(&tag_val, discr_layout).unwrap();"
+
+Reference (`compiler/rustc_const_eval/src/interpret/intrinsics.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_const_eval/src/interpret/intrinsics.rs#L363-L368>
+
+> "sym::discriminant_value => {
+>     let place = self.deref_pointer(&args[0])?;
+>     let variant = self.read_discriminant(&place)?;
+>     let discr = self.discriminant_for_variant(place.layout.ty, variant)?;
+>     self.write_immediate(*discr, dest)?;
+> }"
+-/
+def evalMultiVariantDiscriminantValue
+    (s : MachineState)
+    (pointeeTy : RigidTy)
+    (l : TypeLayout)
+    (tag : ScalarLayout)
+    (tagField : Nat)
+    (variantShapes : List FieldsShape)
+    (bodyLocalDecls : List LocalDecl)
+    (bodyLayouts : LayoutTable)
+    (argOps : List Operand)
+    (locals' : List LocalSlot)
+    (destination : Place)
+    (targetBb : BasicBlockIdx) :
+    MirStepNode :=
+  match intrinsicDirectTag? l tag tagField variantShapes with
+  | .none => MirStepNode.unsupported
+  | .some (tagBytes, signed, validRange) =>
+    match intrinsicDiscriminantDestTy? bodyLocalDecls bodyLayouts destination with
+    | .none => MirStepNode.unsupported
+    | .some destTy =>
+      match intCastTargetBytes destTy with
+      | .none => MirStepNode.unsupported
+      | .some destBytes =>
+        let ptrLocOpt : Option Local :=
+          match argOps with
+          | .copy { local_ := ptrLoc, projection := .nil } :: .nil => .some ptrLoc
+          | .move { local_ := ptrLoc, projection := .nil } :: .nil => .some ptrLoc
+          | _ => .none
+        match ptrLocOpt with
+        | .none => MirStepNode.unsupported
+        | .some ptrLoc =>
+          match
+            intrinsicDerefReadBorrows?
+              s.frame.locals ptrLoc s.memory.borrows s.memory.activeProtectors
+          with
+          | .none => MirStepNode.fail .ub
+          | .some borrows' =>
+            match
+              evalOperand
+                s.frame.locals
+                (.copy { local_ := ptrLoc, projection := .deref :: .nil })
+                s.memory.borrows
+                s.memory.globals
+                bodyLayouts
+                s.memory.callerLocals
+                bodyLocalDecls
+                s.memory.callStack
+            with
+            | .ub => MirStepNode.fail .ub
+            | .unsupported => MirStepNode.unsupported
+            | .ok v _ =>
+              let table? := discriminantTagTable? pointeeTy l tagBytes (length variantShapes)
+              match readDirectDiscriminantTag l tagBytes validRange variantShapes table? v with
+              | .ub => MirStepNode.fail .ub
+              | .unsupported => MirStepNode.unsupported
+              | .tag tagBits inhabited =>
+                match ScalarInt.inRange ⟨tagBits, tagBytes⟩ validRange with
+                | false => MirStepNode.fail .ub
+                | true =>
+                  match inhabited with
+                  | false => MirStepNode.unsupported
+                  | true =>
+                    writeIntrinsicReturn
+                      { s with memory := { s.memory with borrows := borrows' } }
+                      locals'
+                      destination
+                      targetBb
+                      (.scalar ⟨castTagBitsToDiscr signed tagBytes destBytes tagBits, destBytes⟩)
+
+/--
+Evaluate `discriminant_value::<T>(v: &T)`.
+- The argument must be one thin pointer of the target's pointer width
+  (undefined behavior otherwise); `T` is resolved by
+  `resolveIntrinsicPointeeTy?` (`intrinsicMissingPointeeStep` when absent).
+- Inhabitedness is checked *before* any memory access: an uninhabited `T`
+  (`!`, a layout with `isUninhabited` or `variants = .empty`, or an
+  uninhabited compound) is undefined behavior.
+- A type without discriminants (scalars, pointers, references, function items
+  and pointers, tuples, arrays, closures) returns `0u8` (`.scalar ⟨0, 1⟩`)
+  without reading memory, so even a dangling or null argument succeeds.
+- An ADT with a single-variant layout (`Variants::Single { index }`) reads no
+  memory. A struct or union has discriminant type `u8` and value `0`; a
+  single-variant-layout *enum* (only possible with the default representation)
+  has discriminant type `isize` and may carry an explicit discriminant the
+  layout does not record. So the call returns `0u8` exactly when `index = 0`
+  and the destination is a `u8` (which rules out an enum), and fails closed
+  otherwise.
+- An ADT with a multi-variant layout reads only its tag
+  (`evalMultiVariantDiscriminantValue`).
+- Unsized, generic, alias, and unrecognized `T`, and ADTs without a layout,
+  fail closed.
+
+This evaluator is deliberately independent of `evalPlaceDiscriminant`, which
+returns the variant index as an 8-byte scalar and operates on an already loaded
+value.
+
+Reference (`library/core/src/intrinsics/mod.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/intrinsics/mod.rs#L2219-L2231>
+
+> "/// Returns the value of the discriminant for the variant in 'v';
+> /// if `T` has no discriminant, returns `0`.
+> ///
+> /// Note that, unlike most intrinsics, this is safe to call;
+> /// it does not require an `unsafe` block.
+> /// Therefore, implementations must not require the user to uphold
+> /// any safety invariants."
+
+Reference (`compiler/rustc_const_eval/src/interpret/discriminant.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_const_eval/src/interpret/discriminant.rs#L67-L80>
+
+> "let (tag_scalar_layout, tag_encoding, tag_field) = match op.layout().variants {
+>     Variants::Empty => {
+>         throw_ub!(UninhabitedEnumVariantRead(None));
+>     }
+>     Variants::Single { index } => {
+>         if op.layout().is_uninhabited() {
+>             // For consistency with `write_discriminant`, and to make sure that
+>             // `project_downcast` cannot fail due to strange layouts, we declare immediate UB
+>             // for uninhabited enums.
+>             throw_ub!(UninhabitedEnumVariantRead(Some(index)));
+>         }
+>         // Since the type is inhabited, there must be an index.
+>         return interp_ok(index);
+>     }"
+
+Reference (`compiler/rustc_const_eval/src/interpret/discriminant.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_const_eval/src/interpret/discriminant.rs#L219-L237>
+
+> "/// Read discriminant, return the user-visible discriminant.
+> /// Can also legally be called on non-enums (e.g. through the discriminant_value intrinsic)!
+> ...
+>     None => {
+>         // On a type without actual discriminants, variant is 0.
+>         assert_eq!(variant.as_u32(), 0);
+>         Scalar::from_uint(variant.as_u32(), discr_layout.size)
+>     }"
+-/
+def evalDiscriminantValueCall
+    (s : MachineState)
+    (target : ResolvedCallTarget)
+    (bodyLocalDecls : List LocalDecl)
+    (bodyLayouts : LayoutTable)
+    (argOps : List Operand)
+    (argVals : List Value)
+    (locals' : List LocalSlot)
+    (destination : Place)
+    (targetBb : BasicBlockIdx) :
+    MirStepNode :=
+  match argVals with
+  | .ptr _ ptrSz :: .nil =>
+    match Nat.beq ptrSz (layoutPointerBytes bodyLayouts) with
+    | false => MirStepNode.fail .ub
+    | true =>
+      match resolveIntrinsicPointeeTy? target bodyLocalDecls bodyLayouts argOps with
+      | .none => intrinsicMissingPointeeStep bodyLocalDecls bodyLayouts argOps
+      | .some pointeeTy =>
+        match pointeeTy with
+        | .adt _ _ =>
+          match findDeclLayoutForRigidTy bodyLocalDecls bodyLayouts pointeeTy with
+          | .none => MirStepNode.unsupported
+          | .some l =>
+            match l.isUninhabited, l.variants with
+            | true, _ => MirStepNode.fail .ub
+            | false, .empty => MirStepNode.fail .ub
+            | false, .single index =>
+              match Nat.beq index 0, intrinsicDiscriminantDestTy? bodyLocalDecls bodyLayouts destination with
+              | true, .some (.uint .u8) =>
+                writeIntrinsicReturn s locals' destination targetBb (.scalar ⟨0, 1⟩)
+              | _, _ => MirStepNode.unsupported
+            | false, .multiple tag tagField variantShapes =>
+              evalMultiVariantDiscriminantValue
+                s pointeeTy l tag tagField variantShapes
+                bodyLocalDecls bodyLayouts argOps locals' destination targetBb
+        | .param _ _ => MirStepNode.unsupported
+        | .alias _ _ => MirStepNode.unsupported
+        | .other _ => MirStepNode.unsupported
+        | .slice _ => MirStepNode.unsupported
+        | .str => MirStepNode.unsupported
+        | .dynamic _ => MirStepNode.unsupported
+        | .foreign _ => MirStepNode.unsupported
+        | _ =>
+          match intrinsicLayoutInhabited? 16 bodyLocalDecls bodyLayouts pointeeTy with
+          | .some true => writeIntrinsicReturn s locals' destination targetBb (.scalar ⟨0, 1⟩)
+          | .some false => MirStepNode.fail .ub
+          | .none => MirStepNode.unsupported
+  | _ => MirStepNode.fail .ub
+
+/--
+Step of a non-diverging call to one of the eleven type-query,
+validity-assertion, discriminant, abort, and float-to-integer intrinsics
+(`.none` for every other kind):
+- `size_of`, `align_of`: no arguments (otherwise undefined behavior), exactly
+  one type argument (otherwise `MirStepNode.unsupported`), then
+  `intrinsicNullaryQueryStep`.
+- `offset_of`: the operands are checked first: exactly two `u32` scalars
+  (otherwise undefined behavior), then exactly one type argument, then the
+  single hop `[(variant, field)]` (`intrinsicNullaryQueryStep`).
+- `variant_count`: `intrinsicVariantCount?` as a `usize`.
+- `needs_drop`: `intrinsicNeedsDrop?` as a `bool` (`⟨1, 1⟩` / `⟨0, 1⟩`).
+- `assert_*`: no arguments, then `intrinsicAssertStep` with the passing step
+  writing `()` and jumping to `targetBb`.
+- `discriminant_value`: `evalDiscriminantValueCall`.
+- `abort_immediate`: no arguments, then `MirStepNode.retOutcome .abort`.
+- `float_to_int_unchecked`: `evalFloatToIntUncheckedStep`.
+
+Reference (`library/core/src/intrinsics/mod.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/intrinsics/mod.rs#L2802-L2820>
+
+> "/// The offset of a field inside a type.
+> ///
+> /// Note that, unlike most intrinsics, this is safe to call;
+> /// it does not require an `unsafe` block.
+> /// Therefore, implementations must not require the user to uphold
+> /// any safety invariants.
+> ///
+> /// This intrinsic can only be evaluated at compile-time, and should only appear in
+> /// constants or inline const blocks."
+
+Reference (`library/core/src/intrinsics/mod.rs` at commit
+`8144389c895da997dbdecaa635e41d6a50be6ffd`):
+<https://github.com/rust-lang/rust/blob/8144389c895da997dbdecaa635e41d6a50be6ffd/library/core/src/intrinsics/mod.rs#L611-L627>
+
+> "/// Ungracefully aborts the execution of the process.
+> ///
+> /// This is the intrinsic for directly implementing [`core::process::abort_immediate`] which, on
+> /// most platforms, will invoke an invalid instruction. On Unix, the process will probably
+> /// terminate with a signal like `SIGABRT`, `SIGILL`, `SIGTRAP`, `SIGSEGV` or `SIGBUS`. The
+> /// precise behavior is not guaranteed and not stable."
+
+Modeling choice: the abort is the model's `MirOutcome.abort` (process
+termination without unwinding); the platform-specific signal is not modeled.
+-/
+@[reducible]
+def evalTypeAssertDiscriminantIntrinsic?
+    (kind : RustIntrinsicKind)
+    (s : MachineState)
+    (target : ResolvedCallTarget)
+    (bodyLocalDecls : List LocalDecl)
+    (bodyLayouts : LayoutTable)
+    (argOps : List Operand)
+    (argVals : List Value)
+    (locals' : List LocalSlot)
+    (destination : Place)
+    (targetBb : BasicBlockIdx) :
+    Option MirStepNode :=
+  match kind with
+  | .sizeOf =>
+    .some
+      (match argVals with
+       | .nil =>
+         match intrinsicSingleTypeArg? target with
+         | .some ty =>
+           intrinsicNullaryQueryStep s bodyLocalDecls bodyLayouts locals' destination targetBb .sizeOf ty
+         | .none => MirStepNode.unsupported
+       | _ => MirStepNode.fail .ub)
+  | .alignOf =>
+    .some
+      (match argVals with
+       | .nil =>
+         match intrinsicSingleTypeArg? target with
+         | .some ty =>
+           intrinsicNullaryQueryStep s bodyLocalDecls bodyLayouts locals' destination targetBb .alignOf ty
+         | .none => MirStepNode.unsupported
+       | _ => MirStepNode.fail .ub)
+  | .offsetOf =>
+    .some
+      (match argVals with
+       | .scalar varSc :: .scalar fldSc :: .nil =>
+         match Bool.and (Nat.beq varSc.sizeBytes 4) (Nat.beq fldSc.sizeBytes 4) with
+         | false => MirStepNode.fail .ub
+         | true =>
+           match intrinsicSingleTypeArg? target with
+           | .some ty =>
+             intrinsicNullaryQueryStep s bodyLocalDecls bodyLayouts locals' destination targetBb
+               (.offsetOf ((varSc.bits, fldSc.bits) :: .nil)) ty
+           | .none => MirStepNode.unsupported
+       | _ => MirStepNode.fail .ub)
+  | .variantCount =>
+    .some
+      (match argVals with
+       | .nil =>
+         match intrinsicSingleTypeArg? target with
+         | .some ty =>
+           match intrinsicVariantCount? ty with
+           | .some n =>
+             writeIntrinsicReturn s locals' destination targetBb
+               (.scalar ⟨n, layoutPointerBytes bodyLayouts⟩)
+           | .none => MirStepNode.unsupported
+         | .none => MirStepNode.unsupported
+       | _ => MirStepNode.fail .ub)
+  | .needsDrop =>
+    .some
+      (match argVals with
+       | .nil =>
+         match intrinsicSingleTypeArg? target with
+         | .some ty =>
+           match intrinsicNeedsDrop? ty with
+           | .some b => writeIntrinsicReturn s locals' destination targetBb (.scalar (boolToScalar b))
+           | .none => MirStepNode.unsupported
+         | .none => MirStepNode.unsupported
+       | _ => MirStepNode.fail .ub)
+  | .assertInhabited =>
+    .some
+      (match argVals with
+       | .nil =>
+         intrinsicAssertStep
+           (intrinsicAssertVerdict? kind target bodyLocalDecls bodyLayouts)
+           (writeIntrinsicReturn s locals' destination targetBb .unit)
+       | _ => MirStepNode.fail .ub)
+  | .assertZeroValid =>
+    .some
+      (match argVals with
+       | .nil =>
+         intrinsicAssertStep
+           (intrinsicAssertVerdict? kind target bodyLocalDecls bodyLayouts)
+           (writeIntrinsicReturn s locals' destination targetBb .unit)
+       | _ => MirStepNode.fail .ub)
+  | .assertMemUninitializedValid =>
+    .some
+      (match argVals with
+       | .nil =>
+         intrinsicAssertStep
+           (intrinsicAssertVerdict? kind target bodyLocalDecls bodyLayouts)
+           (writeIntrinsicReturn s locals' destination targetBb .unit)
+       | _ => MirStepNode.fail .ub)
+  | .discriminantValue =>
+    .some
+      (evalDiscriminantValueCall
+        s target bodyLocalDecls bodyLayouts argOps argVals locals' destination targetBb)
+  | .abortImmediate =>
+    .some
+      (match argVals with
+       | .nil => MirStepNode.retOutcome .abort
+       | _ => MirStepNode.fail .ub)
+  | .floatToIntUnchecked =>
+    .some
+      (evalFloatToIntUncheckedStep
+        s target bodyLocalDecls bodyLayouts argOps argVals locals' destination targetBb)
+  | _ => .none
+
+/--
+Step of a *diverging* direct call (`TerminatorKind::Call` with `target = None`)
+to `abort_immediate` or an `assert_*` intrinsic, or `.none` for every other
+callee (which `evalTerminator` handles as before).
+- `abort_immediate() -> !` is where the abort intrinsic actually lands in MIR:
+  no arguments, then `MirStepNode.retOutcome .abort`.
+- `assert_*`: `InstSimplify` removes the return target of an assertion it
+  proves to fail, so the call survives as a diverging call; the verdict is
+  computed exactly as for a non-diverging call (`intrinsicAssertVerdict?`), a
+  failing assertion aborts, and a passing one is undefined behavior (the MIR
+  declares the call never returns).
+
+Reference (`library/core/src/intrinsics/mod.rs` at commit
+`8144389c895da997dbdecaa635e41d6a50be6ffd`):
+<https://github.com/rust-lang/rust/blob/8144389c895da997dbdecaa635e41d6a50be6ffd/library/core/src/intrinsics/mod.rs#L611-L627>
+
+> "/// Ungracefully aborts the execution of the process.
+> ...
+> pub const fn abort_immediate() -> !;"
+
+Reference (`compiler/rustc_codegen_ssa/src/mir/block.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_codegen_ssa/src/mir/block.rs#L851-L855>
+
+> "if is_valid {
+>     // a NOP
+>     let target = target.unwrap();
+>     return Some(helper.funclet_br(self, bx, target, mergeable_succ));
+> }"
+-/
+@[reducible]
+def evalDivergingRustIntrinsic?
+    (target : ResolvedCallTarget)
+    (bodyLocalDecls : List LocalDecl)
+    (bodyLayouts : LayoutTable)
+    (argVals : List Value) :
+    Option MirStepNode :=
+  match classifyRustIntrinsic? target.defPath with
+  | .some .abortImmediate =>
+    .some
+      (match argVals with
+       | .nil => MirStepNode.retOutcome .abort
+       | _ => MirStepNode.fail .ub)
+  | .some .assertInhabited =>
+    .some
+      (match argVals with
+       | .nil =>
+         intrinsicAssertStep
+           (intrinsicAssertVerdict? .assertInhabited target bodyLocalDecls bodyLayouts)
+           (MirStepNode.fail .ub)
+       | _ => MirStepNode.fail .ub)
+  | .some .assertZeroValid =>
+    .some
+      (match argVals with
+       | .nil =>
+         intrinsicAssertStep
+           (intrinsicAssertVerdict? .assertZeroValid target bodyLocalDecls bodyLayouts)
+           (MirStepNode.fail .ub)
+       | _ => MirStepNode.fail .ub)
+  | .some .assertMemUninitializedValid =>
+    .some
+      (match argVals with
+       | .nil =>
+         intrinsicAssertStep
+           (intrinsicAssertVerdict? .assertMemUninitializedValid target bodyLocalDecls bodyLayouts)
+           (MirStepNode.fail .ub)
+       | _ => MirStepNode.fail .ub)
+  | _ => .none
+
 /--
 Evaluate a value-returning `RustIntrinsicKind` (all variants except
 `.constEvalSelect`, `.copyNonOverlapping`, and `.writeBytes`) from evaluated
@@ -3181,6 +5513,15 @@ def evalNonSelectIntrinsicCall
   | .copyNonOverlapping => MirStepNode.unsupported
   | .writeBytes => MirStepNode.unsupported
   | .constEvalSelect => MirStepNode.fail .ub
+  | .sizeOf | .alignOf | .offsetOf | .variantCount | .needsDrop | .assertInhabited
+  | .assertZeroValid | .assertMemUninitializedValid | .discriminantValue | .abortImmediate
+  | .floatToIntUnchecked =>
+    match
+      evalTypeAssertDiscriminantIntrinsic?
+        kind s target bodyLocalDecls bodyLayouts argOps argVals locals' destination targetBb
+    with
+    | .some node => node
+    | .none => MirStepNode.unsupported
 
 /--
 Test whether `kind` is parameterized by the pointee type `T` of its first
@@ -3198,6 +5539,7 @@ def isPtrPointeeIntrinsicKind : RustIntrinsicKind → Bool
   | .arithOffset => true
   | .sizeOfVal => true
   | .alignOfVal => true
+  | .discriminantValue => true
   | _ => false
 
 /--
@@ -5161,9 +7503,14 @@ def evalTerminator
                   | .halted out => MirStepNode.retOutcome out
                   | .faulted fk => MirStepNode.fail fk
                 | false =>
-                  MirStepNode.extCall
-                    { defPath := target.defPath, typeArgs := target.typeArgs, args := argVals, memory := s.memory }
-                    (resumeExternalDivergingCall s locals' unwind)
+                  -- `abort_immediate` and failing `assert_*` intrinsics land here
+                  -- (their MIR call has no return target): `evalDivergingRustIntrinsic?`.
+                  match evalDivergingRustIntrinsic? target bodyLocalDecls bodyLayouts argVals with
+                  | .some stepNode => stepNode
+                  | .none =>
+                    MirStepNode.extCall
+                      { defPath := target.defPath, typeArgs := target.typeArgs, args := argVals, memory := s.memory }
+                      (resumeExternalDivergingCall s locals' unwind)
           | true =>
             MirStepNode.extCall
               { defPath := target.defPath, typeArgs := target.typeArgs, args := argVals, memory := s.memory }
