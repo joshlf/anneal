@@ -636,9 +636,16 @@ def letBoundCtorProjIssues (sv : ConstructorVal) (ctorName : Name) (body : Expr)
             acc := acc.push s!"projection of {s} applied to let-bound constructor {ctorName} of {sv.induct}"
         stack := (scrut, depth) :: stack
       | .mdata _ b => stack := (b, depth) :: stack
-      | .app f a => stack := (f, depth) :: (a, depth) :: stack
+      | .app f a =>
+        if let .lam _ _ b _ := f.consumeMData then
+          if let .bvar k := whnfProjScrut 16 a then
+            if k == depth then stack := (b, 0) :: stack
+        stack := (f, depth) :: (a, depth) :: stack
       | .lam _ t b _ | .forallE _ t b _ => stack := (t, depth) :: (b, depth + 1) :: stack
-      | .letE _ t v b _ => stack := (t, depth) :: (v, depth) :: (b, depth + 1) :: stack
+      | .letE _ t v b _ =>
+        if let .bvar k := whnfProjScrut 16 v then
+          if k == depth then stack := (b, 0) :: stack
+        stack := (t, depth) :: (v, depth) :: (b, depth + 1) :: stack
       | _ => pure ()
   if stack.isEmpty then some (acc, left) else none
 
@@ -650,22 +657,37 @@ def peelForalls : Expr → Nat → Option Expr
     | _ => none
 
 /-- Is `dv` a type former (its type ends in a `Sort` after binders, `letE`, and
-bounded unfolding of type aliases)? -/
-def isTypeFormerDef (env : Environment) (targetDefs : Std.HashMap Name DefinitionVal) (dv : DefinitionVal) : Bool :=
-  let rec go : Nat → Expr → Bool
-    | 0, _ => false
-    | n + 1, e => match e.consumeMData with
-      | .forallE _ _ b _ => go n b
-      | .letE _ _ _ b _ => go n b
-      | .sort _ => true
-      | e' =>
-        match getAppFnConsumeMData e' with
-        | .const c _ =>
-          match targetDefs[c]? <|> (match env.find? c with | some (.defnInfo d) => some d | _ => none) with
-          | some d => if d.name == dv.name then false else go n d.value
-          | none => false
-        | _ => false
-  go 64 dv.type
+bounded unfolding of type aliases)? Returns `none` on fuel exhaustion so callers
+fail closed. -/
+def isTypeFormerDefFuel (env : Environment) (targetDefs : Std.HashMap Name DefinitionVal)
+    (dv : DefinitionVal) (fuel : Nat := 128) : Option Bool := Id.run do
+  let mut cur := dv.type
+  let mut seen : NameSet := ({} : NameSet).insert dv.name
+  for _ in [0:fuel] do
+    match cur.consumeMData with
+    | .forallE _ _ b _ => cur := b
+    | .letE _ _ _ b _ => cur := b
+    | .sort _ => return some true
+    | e' =>
+      match getAppFnConsumeMData e' with
+      | .const c _ =>
+        if seen.contains c then return some false
+        seen := seen.insert c
+        match targetDefs[c]? <|> (match env.find? c with | some (.defnInfo d) => some d | _ => none) with
+        | some d => cur := d.value
+        | none => return some false
+      | _ => return some false
+  return none
+
+def buildTypeFormerMap (env : Environment) (targetDefs : Std.HashMap Name DefinitionVal) :
+    Std.HashMap Name Bool × Array Name := Id.run do
+  let mut m : Std.HashMap Name Bool := {}
+  let mut exh : Array Name := #[]
+  for (n, dv) in targetDefs.toList do
+    match isTypeFormerDefFuel env targetDefs dv with
+    | some b => m := m.insert n b
+    | none => exh := exh.push n
+  return (m, exh)
 
 def forallDomains : Expr → Nat → List Expr
   | _, 0 => []
@@ -705,6 +727,10 @@ def checkNestedInductiveAndProjIntegrity (env : Environment)
     match ci with | .ctorInfo cv => s.insert ci.name cv | _ => s
   let targetDefVals : Std.HashMap Name DefinitionVal := targets.foldl (init := {}) fun s (_, ci) =>
     match ci with | .defnInfo dv => s.insert ci.name dv | _ => s
+  let (typeFormerMap, tfExhausted) := buildTypeFormerMap env targetDefVals
+  for n in tfExhausted do
+    vs := vs.push (renderIssue "auditFuelExhausted" n ((originOf? env n).getD .anonymous)
+      "type-former alias chain exceeded its fuel")
   for (m, ci) in targets do
     match ci with
     | .inductInfo iv =>
@@ -760,7 +786,7 @@ def checkNestedInductiveAndProjIntegrity (env : Environment)
                 vs := vs.push (renderIssue "v2NestedContainerNonPrefixedCtor" iv.name m
                   s!"nested container {c} has constructors {bad} that lack the {c} prefix")
             | some (.defnInfo dv) =>
-              if targetDefs.contains c && !seenDefs.contains c && isTypeFormerDef env targetDefVals dv then
+              if targetDefs.contains c && !seenDefs.contains c && typeFormerMap.getD c false then
                 seenDefs := seenDefs.insert c
                 pending := (dv.value, true) :: pending
             | _ => pure ()
@@ -848,43 +874,150 @@ def checkNestedInductiveAndProjIntegrity (env : Environment)
       for d in issues.toList.eraseDups do vs := vs.push (renderIssue "v2ProjIntegrity" ci.name m d)
   return vs
 
-def levelDefZero : Level → Bool
-  | .zero => true
-  | .max a b => levelDefZero a && levelDefZero b
-  | .imax _ b => levelDefZero b
-  | _ => false
+def stormLevelFuel : Nat := 1000000
 
-def levelHasUnnormalizedImax : Level → Bool
-  | .imax a b => levelDefZero a || levelDefZero b || levelHasUnnormalizedImax a || levelHasUnnormalizedImax b
-  | .max a b => levelHasUnnormalizedImax a || levelHasUnnormalizedImax b
-  | .succ a => levelHasUnnormalizedImax a
-  | _ => false
+/-- Memoized, fuel-bounded post-order analysis of a `Level` DAG:
+`(defZero, hasUnnormalizedImax, hasLeftZeroImax, hasMVar, hasAnyImax, undeclared)`,
+or `none` on fuel exhaustion so callers fail closed. -/
+def inspectLevelDag (l : Level) (lps : List Name) (fuel : Nat := stormLevelFuel) :
+    Option (Bool × Bool × Bool × Bool × Bool × List Name) := Id.run do
+  match l with
+  | .zero => return some (true, false, false, false, false, [])
+  | .param p => return some (false, false, false, false, false, if lps.contains p then [] else [p])
+  | .mvar _ => return some (false, false, false, true, false, [])
+  | .succ .zero => return some (false, false, false, false, false, [])
+  | .succ (.param p) => return some (false, false, false, false, false, if lps.contains p then [] else [p])
+  | _ => pure ()
+  let mut res : Std.HashMap Level (Bool × Bool × Bool × Bool × Bool) := {}
+  let mut undeclared : List Name := []
+  let mut seenUndecl : NameSet := {}
+  let mut stack : List (Level × Bool) := [(l, false)]
+  let mut left := fuel
+  while left > 0 do
+    match stack with
+    | [] => break
+    | (cur, ready) :: rest =>
+      stack := rest
+      left := left - 1
+      if res.contains cur then continue
+      match cur with
+      | .zero => res := res.insert cur (true, false, false, false, false)
+      | .param p =>
+        if !lps.contains p && !seenUndecl.contains p then
+          seenUndecl := seenUndecl.insert p
+          undeclared := p :: undeclared
+        res := res.insert cur (false, false, false, false, false)
+      | .mvar _ => res := res.insert cur (false, false, false, true, false)
+      | .succ a =>
+        if ready then
+          let (_, im, lzim, mv, anyIm) := res.getD a (false, true, true, true, true)
+          res := res.insert cur (false, im, lzim, mv, anyIm)
+        else
+          stack := (a, false) :: (cur, true) :: stack
+      | .max a b =>
+        if ready then
+          let (za, ima, lzima, mva, anyA) := res.getD a (false, true, true, true, true)
+          let (zb, imb, lzimb, mvb, anyB) := res.getD b (false, true, true, true, true)
+          res := res.insert cur (za && zb, ima || imb, lzima || lzimb, mva || mvb, anyA || anyB)
+        else
+          stack := (a, false) :: (b, false) :: (cur, true) :: stack
+      | .imax a b =>
+        if ready then
+          let (za, ima, lzima, mva, _) := res.getD a (false, true, true, true, true)
+          let (zb, imb, lzimb, mvb, _) := res.getD b (false, true, true, true, true)
+          res := res.insert cur (zb, za || zb || ima || imb, (za && !zb) || lzima || lzimb, mva || mvb, true)
+        else
+          stack := (a, false) :: (b, false) :: (cur, true) :: stack
+  if !stack.isEmpty then return none
+  let some (dz, im, lzim, mv, anyIm) := res[l]? | return none
+  return some (dz, im, lzim, mv, anyIm, undeclared)
 
-def levelHasMVar : Level → Bool
-  | .mvar _ => true
-  | .succ a => levelHasMVar a
-  | .max a b | .imax a b => levelHasMVar a || levelHasMVar b
-  | _ => false
+def substLevelSyntacticFuel (σ : List (Name × Level)) (l : Level) (fuel : Nat := stormLevelFuel) :
+    Option Level := Id.run do
+  if σ.isEmpty then return some l
+  match l with
+  | .zero | .mvar _ => return some l
+  | .param p => return some ((σ.lookup p).getD (.param p))
+  | _ => pure ()
+  let mut res : Std.HashMap Level Level := {}
+  let mut stack : List (Level × Bool) := [(l, false)]
+  let mut left := fuel
+  while left > 0 do
+    match stack with
+    | [] => break
+    | (cur, ready) :: rest =>
+      stack := rest
+      left := left - 1
+      if res.contains cur then continue
+      match cur with
+      | .zero | .mvar _ => res := res.insert cur cur
+      | .param p => res := res.insert cur ((σ.lookup p).getD (.param p))
+      | .succ a =>
+        if ready then res := res.insert cur (.succ (res.getD a a))
+        else stack := (a, false) :: (cur, true) :: stack
+      | .max a b =>
+        if ready then res := res.insert cur (.max (res.getD a a) (res.getD b b))
+        else stack := (a, false) :: (b, false) :: (cur, true) :: stack
+      | .imax a b =>
+        if ready then res := res.insert cur (.imax (res.getD a a) (res.getD b b))
+        else stack := (a, false) :: (b, false) :: (cur, true) :: stack
+  if !stack.isEmpty then return none
+  return res[l]?
 
-def levelParamNames : Level → List Name → List Name
-  | .param p, acc => p :: acc
-  | .succ a, acc => levelParamNames a acc
-  | .max a b, acc | .imax a b, acc => levelParamNames a (levelParamNames b acc)
-  | _, acc => acc
+def levelDefZeroFuel (l : Level) : Option Bool :=
+  (inspectLevelDag l []).map (·.1)
+
+def levelHasUnnormalizedImax (l : Level) : Bool :=
+  match inspectLevelDag l [] with
+  | some (_, im, _, _, _, _) => im
+  | none => true
 
 /-- Non-normalizing universe substitution (`imax 0 u` stays `imax 0 u`). -/
-def substLevelSyntactic (σ : List (Name × Level)) : Level → Level
-  | .param p => (σ.lookup p).getD (.param p)
-  | .succ a => .succ (substLevelSyntactic σ a)
-  | .max a b => .max (substLevelSyntactic σ a) (substLevelSyntactic σ b)
-  | .imax a b => .imax (substLevelSyntactic σ a) (substLevelSyntactic σ b)
-  | l => l
+def substLevelSyntactic (σ : List (Name × Level)) (l : Level) : Level :=
+  (substLevelSyntacticFuel σ l).getD l
 
 def exprLevels (e : Expr) : List Level :=
   match e with
   | .sort l => [l]
   | .const _ ls => ls
   | _ => []
+
+def buildImaxDefSet (targetDefs : Std.HashMap Name DefinitionVal) (fuel : Nat) :
+    NameSet × Array Name := Id.run do
+  let mut direct : NameSet := {}
+  let mut callers : Std.HashMap Name (Array Name) := {}
+  let mut exh : Array Name := #[]
+  for (n, dv) in targetDefs.toList do
+    if dv.levelParams.isEmpty then continue
+    let r := foldSubterms [dv.value] fuel (false, false, (#[] : Array Name)) fun (hasIm, lExh, deps) x =>
+      let (hasIm, lExh) := (exprLevels x).foldl (init := (hasIm, lExh)) fun (hi, le) l =>
+        if hi || le then (hi, le)
+        else match inspectLevelDag l dv.levelParams with
+          | some (_, _, _, _, anyIm, _) => (hi || anyIm, le)
+          | none => (hi, true)
+      let deps := match x with
+        | .const c _ => if targetDefs.contains c then deps.push c else deps
+        | _ => deps
+      (hasIm, lExh, deps)
+    match r with
+    | none => exh := exh.push n
+    | some (hasIm, lExh, deps) =>
+      if lExh then exh := exh.push n
+      if hasIm then direct := direct.insert n
+      for d in deps do
+        callers := callers.insert d ((callers.getD d #[]).push n)
+  let mut reach := direct
+  let mut work := direct.toList
+  for _ in [0:targetDefs.size + 1] do
+    match work with
+    | [] => break
+    | cur :: rest =>
+      work := rest
+      for p in callers.getD cur #[] do
+        unless reach.contains p do
+          reach := reach.insert p
+          work := p :: work
+  return (reach, exh)
 
 /-- Universe-level integrity (`ammkrn/nanoda_lib#95`). -/
 def checkCtorReturnLevels (env : Environment) (targets : Array (Name × ConstantInfo))
@@ -894,37 +1027,66 @@ def checkCtorReturnLevels (env : Environment) (targets : Array (Name × Constant
     match ci with | .defnInfo dv => s.insert ci.name dv | _ => s
   let targetInds : Std.HashMap Name InductiveVal := targets.foldl (init := {}) fun s (_, ci) =>
     match ci with | .inductInfo iv => s.insert ci.name iv | _ => s
+  let targetConsts : Std.HashMap Name Nat := targets.foldl (init := {}) fun s (_, ci) =>
+    s.insert ci.name ci.levelParams.length
+  let (typeFormerMap, tfExh) := buildTypeFormerMap env targetDefs
+  for n in tfExh do
+    vs := vs.push (renderIssue "auditFuelExhausted" n ((originOf? env n).getD .anonymous)
+      "type-former alias chain exceeded its fuel")
+  let (imaxDefs, imExh) := buildImaxDefSet targetDefs fuel
+  for n in imExh do
+    vs := vs.push (renderIssue "auditFuelExhausted" n ((originOf? env n).getD .anonymous)
+      "universe-level pre-scan exhausted its fuel")
   for (m, ci) in targets do
     let lps := ci.levelParams
     if lps.eraseDups.length != lps.length then
       vs := vs.push (renderIssue "v4DuplicateLevelParam" ci.name m s!"duplicate universe parameters {lps}")
-    let r := foldSubterms (storedExprs ci) fuel ((false, false, ([] : List Name), ([] : List (Name × Expr × List (Name × Level)))))
-      fun (imax0, hasMVar, undeclared, zeroAliasApps) e =>
-        let (imax0, hasMVar, undeclared) := (exprLevels e).foldl (init := (imax0, hasMVar, undeclared)) fun (imax0, hasMVar, undeclared) l =>
-          (imax0 || levelHasUnnormalizedImax l,
-           hasMVar || levelHasMVar l,
-           (levelParamNames l []).foldl (init := undeclared) fun u p =>
-             if lps.contains p || u.contains p then u else p :: u)
-        let zeroAliasApps := match e with
+    let r := foldSubterms (storedExprs ci) fuel
+      (false, false, false, ([] : List Name), (#[] : Array String), ([] : List (Name × Expr × List (Name × Level))))
+      fun (imax0, hasMVar, lvlExh, undeclared, arityBad, zeroAliasApps) e =>
+        let (imax0, hasMVar, lvlExh, undeclared) :=
+          (exprLevels e).foldl (init := (imax0, hasMVar, lvlExh, undeclared)) fun (imax0, hasMVar, lvlExh, undeclared) l =>
+            match inspectLevelDag l lps with
+            | none => (imax0, hasMVar, true, undeclared)
+            | some (_, im, _, mv, _, und) =>
+              let undeclared := und.foldl (init := undeclared) fun u p =>
+                if u.contains p then u else p :: u
+              (imax0 || im, hasMVar || mv, lvlExh, undeclared)
+        let (arityBad, lvlExh, zeroAliasApps) := match e with
           | .const c us =>
+            let expected? := targetConsts[c]? <|> (env.find? c).map (·.levelParams.length)
+            let arityBad := match expected? with
+              | some exp =>
+                if us.length != exp then
+                  arityBad.push s!"constant {c} instantiated with {us.length} level(s), expected {exp}"
+                else arityBad
+              | none => arityBad
             match targetDefs[c]? with
             | some dv =>
-              if !dv.levelParams.isEmpty && (us.length != dv.levelParams.length || us.any levelDefZero) &&
-                  isTypeFormerDef env targetDefs dv then
-                (c, dv.value, dv.levelParams.zip us) :: zeroAliasApps
-              else zeroAliasApps
-            | none => zeroAliasApps
-          | _ => zeroAliasApps
-        (imax0, hasMVar, undeclared, zeroAliasApps)
+              if !dv.levelParams.isEmpty && (imaxDefs.contains c || typeFormerMap.getD c false) then
+                let (hasZero, zExh) := us.foldl (init := (false, false)) fun (hz, ze) u =>
+                  match levelDefZeroFuel u with
+                  | some b => (hz || b, ze)
+                  | none => (hz, true)
+                let zeroAliasApps := if hasZero then (c, dv.value, dv.levelParams.zip us) :: zeroAliasApps else zeroAliasApps
+                (arityBad, lvlExh || zExh, zeroAliasApps)
+              else (arityBad, lvlExh, zeroAliasApps)
+            | none => (arityBad, lvlExh, zeroAliasApps)
+          | _ => (arityBad, lvlExh, zeroAliasApps)
+        (imax0, hasMVar, lvlExh, undeclared, arityBad, zeroAliasApps)
     match r with
     | none => vs := vs.push (renderIssue "auditFuelExhausted" ci.name m "universe-level walk exhausted its fuel")
-    | some (imax0, hasMVar, undeclared, zeroAliasApps) =>
+    | some (imax0, hasMVar, lvlExh, undeclared, arityBad, zeroAliasApps) =>
+      if lvlExh then
+        vs := vs.push (renderIssue "auditFuelExhausted" ci.name m "universe-level DAG walk exhausted its fuel")
       if imax0 then
         vs := vs.push (renderIssue "v4UnnormalizedImaxZero" ci.name m "unnormalized `imax` with a syntactically zero argument")
       if hasMVar then
         vs := vs.push (renderIssue "v4UndeclaredLevelParam" ci.name m "universe level metavariable in stored declaration")
       unless undeclared.isEmpty do
         vs := vs.push (renderIssue "v4UndeclaredLevelParam" ci.name m s!"universe parameters {undeclared.reverse} are not declared in {lps}")
+      for d in arityBad.toList.eraseDups do
+        vs := vs.push (renderIssue "v4UndeclaredLevelParam" ci.name m d)
       unless zeroAliasApps.isEmpty do
         let mut apending : List (Name × Expr × List (Name × Level)) := zeroAliasApps
         let mut aseen : Std.HashSet (Name × List Level) := {}
@@ -939,25 +1101,34 @@ def checkCtorReturnLevels (env : Environment) (targets : Array (Name × Constant
             apending := rest
             if aseen.contains (aname, aσ.map (·.2)) then continue
             aseen := aseen.insert (aname, aσ.map (·.2))
-            let ar := foldSubterms [ae] fuel (abad, ([] : List (Name × Expr × List (Name × Level)))) fun (abad, more) x =>
-              let abad := (exprLevels x).foldl (init := abad) fun abad l =>
-                if levelHasUnnormalizedImax (substLevelSyntactic aσ l) then
-                  abad.push s!"local alias {aname} instantiates to unnormalized level {substLevelSyntactic aσ l}"
-                else abad
-              match x with
-              | .const c us =>
-                let us' := us.map (substLevelSyntactic aσ)
-                match targetDefs[c]? with
-                | some dv =>
-                  if !dv.levelParams.isEmpty && isTypeFormerDef env targetDefs dv then
-                    (abad, (c, dv.value, dv.levelParams.zip us') :: more)
-                  else (abad, more)
-                | none => (abad, more)
-              | _ => (abad, more)
+            let ar := foldSubterms [ae] fuel (abad, false, ([] : List (Name × Expr × List (Name × Level))))
+              fun (abad, lex, more) x =>
+                let (abad, lex) := (exprLevels x).foldl (init := (abad, lex)) fun (abad, lex) l =>
+                  match substLevelSyntacticFuel aσ l with
+                  | none => (abad, true)
+                  | some l' =>
+                    match inspectLevelDag l' [] with
+                    | none => (abad, true)
+                    | some (_, _, lzim, _, _, _) =>
+                      if lzim then (abad.push s!"local alias {aname} instantiates to unnormalized level {l'}", lex)
+                      else (abad, lex)
+                match x with
+                | .const c us =>
+                  match us.mapM (substLevelSyntacticFuel aσ) with
+                  | none => (abad, true, more)
+                  | some us' =>
+                    match targetDefs[c]? with
+                    | some dv =>
+                      if !dv.levelParams.isEmpty && (imaxDefs.contains c || typeFormerMap.getD c false) then
+                        (abad, lex, (c, dv.value, dv.levelParams.zip us') :: more)
+                      else (abad, lex, more)
+                    | none => (abad, lex, more)
+                | _ => (abad, lex, more)
             match ar with
             | none => aexhausted := true; break
-            | some (b, more) =>
+            | some (b, lex, more) =>
               abad := b
+              if lex then aexhausted := true; break
               apending := more ++ apending
         if aexhausted || !apending.isEmpty then
           vs := vs.push (renderIssue "auditFuelExhausted" ci.name m "alias level walk exhausted its fuel")
@@ -982,7 +1153,6 @@ def checkCtorReturnLevels (env : Environment) (targets : Array (Name × Constant
       ((forallDomains cv.type (cv.numParams + cv.numFields)) ++ retArgs).map (·, [])
     let mut steps := 0
     let mut badRec : Array String := #[]
-    let mut badImax : Array String := #[]
     let mut exhausted := false
     let mut seenAlias : Std.HashSet (Name × List Level) := {}
     while steps < 4096 do
@@ -991,32 +1161,28 @@ def checkCtorReturnLevels (env : Environment) (targets : Array (Name × Constant
       | [] => break
       | (e, σ) :: rest =>
         pending := rest
-        let r := foldSubterms [e] fuel ((badRec, badImax), ([] : List (Name × Expr × List (Name × Level)))) fun ((badRec, badImax), more) x =>
-          let badImax := (exprLevels x).foldl (init := badImax) fun badImax l =>
-            if !σ.isEmpty && levelHasUnnormalizedImax (substLevelSyntactic σ l) then
-              badImax.push s!"local alias instantiates to unnormalized level {substLevelSyntactic σ l}"
-            else badImax
-          match x with
-          | .const c us =>
-            let us' := us.map (substLevelSyntactic σ)
-            let badRec := if all.contains c && us' != canon then
-                badRec.push s!"recursive occurrence {c}.{us'} in constructor signature, expected {c}.{canon}"
-              else badRec
-            match targetDefs[c]? with
-            | some dv =>
-              let badRec := if us'.length != dv.levelParams.length then
-                  badRec.push s!"alias {c} instantiated with {us'.length} level(s), expected {dv.levelParams.length}"
-                else badRec
-              if isTypeFormerDef env targetDefs dv then
-                ((badRec, badImax), (c, dv.value, dv.levelParams.zip us') :: more)
-              else ((badRec, badImax), more)
-            | none => ((badRec, badImax), more)
-          | _ => ((badRec, badImax), more)
+        let r := foldSubterms [e] fuel (badRec, false, ([] : List (Name × Expr × List (Name × Level))))
+          fun (badRec, lex, more) x =>
+            match x with
+            | .const c us =>
+              match us.mapM (substLevelSyntacticFuel σ) with
+              | none => (badRec, true, more)
+              | some us' =>
+                let badRec := if all.contains c && us' != canon then
+                    badRec.push s!"recursive occurrence {c}.{us'} in constructor signature, expected {c}.{canon}"
+                  else badRec
+                match targetDefs[c]? with
+                | some dv =>
+                  if typeFormerMap.getD c false then
+                    (badRec, lex, (c, dv.value, dv.levelParams.zip us') :: more)
+                  else (badRec, lex, more)
+                | none => (badRec, lex, more)
+            | _ => (badRec, lex, more)
         match r with
         | none => exhausted := true; break
-        | some ((br, bi), more) =>
+        | some (br, lex, more) =>
           badRec := br
-          badImax := bi
+          if lex then exhausted := true; break
           for (aliasName, v, σ') in more do
             unless seenAlias.contains (aliasName, σ'.map (·.2)) do
               seenAlias := seenAlias.insert (aliasName, σ'.map (·.2))
@@ -1025,15 +1191,18 @@ def checkCtorReturnLevels (env : Environment) (targets : Array (Name × Constant
       vs := vs.push (renderIssue "auditFuelExhausted" cv.name m "constructor field level walk exhausted its fuel")
     for d in badRec.toList.eraseDups do
       vs := vs.push (renderIssue "v4NonCanonicalCtorReturnLevel" cv.name m d)
-    for d in badImax.toList.eraseDups do
-      vs := vs.push (renderIssue "v4UnnormalizedImaxZero" cv.name m d)
   return vs
+
+def preludePartNames : List String :=
+  ["Prelude.olean", "Prelude.olean.server", "Prelude.olean.private",
+   "Prelude.ir", "Prelude.ir.sig"]
 
 /-- Provenance predicate for the `Bool` invariant: a standard-library module
 counts as toolchain unless it is audited. `Init.Prelude` additionally must be
 the pinned sysroot file: either resolved from `sysroot` itself, or supplied as
-an admitted foundation artifact whose every part is byte-identical to the
-corresponding sysroot part (the checker stages such verified copies). -/
+an admitted foundation artifact whose parts are strictly `Prelude.*` files
+byte-identical to the corresponding sysroot parts (including `Prelude.olean`).
+-/
 def mkToolchainModPred (sysroot : System.FilePath) (arts : NameMap ImportArtifacts)
     (auditedMods : Array Name) : IO (Name → Bool) := do
   let libDir := (← IO.FS.realPath sysroot) / "lib" / "lean"
@@ -1042,10 +1211,13 @@ def mkToolchainModPred (sysroot : System.FilePath) (arts : NameMap ImportArtifac
   let preludeOk ← match arts.find? `Init.Prelude with
     | some a =>
       let parts := a.toArrays.foldl (· ++ ·) #[]
-      if parts.isEmpty then pure false
+      if parts.isEmpty || !parts.any (fun p => p.fileName == some "Prelude.olean") then
+        pure false
       else parts.allM fun p => do
         match p.fileName with
-        | some f => sameBytes p (libDir / "Init" / f)
+        | some f =>
+          if preludePartNames.contains f then sameBytes p (libDir / "Init" / f)
+          else pure false
         | none => pure false
     | none =>
       try
@@ -1234,8 +1406,9 @@ def collectUserDeclarations (parserEnv : Environment) (moduleName : Name) (path 
         pEnv := Parser.parserExtension.activateScoped pEnv id
   fail s!"command parser did not terminate in {moduleName}"
 
-/-- Kinds whose authored declarations are audited for specification vacuity. -/
-def authoredSpecKinds : List String := ["def", "abbrev", "letRec", "opaque", "theorem"]
+/-- Kinds whose authored declarations are specification definitions (aligned
+with `google/zerocopy#4480`: lemmas/`theorem`s are proofs, not specs). -/
+def authoredSpecKinds : List String := ["def", "abbrev", "letRec", "opaque"]
 
 /-- Map authored specification declarations to stored constants of their own
 module, respecting `isPrivate` so a private helper can never shadow an authored
@@ -1264,11 +1437,16 @@ def resolveAuthoredSpecDefs (env : Environment) (decls : Array UserDecl) :
           s!"authored {d.kind} has no stored declaration in its module")
   return (resolved, issues)
 
-/-- Compiler-generated wrappers the vacuity reducer never unfolds. -/
+/-- Compiler-generated wrappers and recursion combinators the vacuity reducer
+never unfolds. -/
 def isVacuityOpaqueAux (c : Name) : Bool :=
-  match c with
-  | .str _ s => s == "_unary" || s == "_mutual" || s == "_unsafe_rec" || s.startsWith "proof_"
-  | _ => false
+  c == ``WellFounded.fix || c == ``WellFounded.Nat.fix || c == ``WellFounded.fixF ||
+    c == ``Acc.rec ||
+    match c with
+    | .str _ s =>
+      s == "_unary" || s == "_mutual" || s == "_unsafe_rec" || s.startsWith "proof_" ||
+        s == "brecOn" || s.startsWith "brecOn_" || s == "binductionOn"
+    | _ => false
 
 /-- Heads the reducer simplifies by rule after their arguments, instead of
 unfolding. -/
@@ -1389,9 +1567,9 @@ def vacTick : StateM VacState Bool := do
 
 /-- Weak-head steps: `mdata`, `let`, beta, projections and recursors on
 constructors, and non-recursive definition unfolding (bounded by the shared
-unfold budget in the state). -/
+unfold budget in the state). Fails closed on fuel exhaustion. -/
 def vacuityHead (env : Environment) : Nat → Expr → StateM VacState Expr
-  | 0, e => pure e
+  | 0, e => do modify fun st => { st with exhausted := true }; pure e
   | fuel + 1, e => do
     unless (← vacTick) do return e
     match e with
@@ -1407,8 +1585,9 @@ def vacuityHead (env : Environment) : Nat → Expr → StateM VacState Expr
       | _ => return e
     | _ =>
       let f := e.getAppFn
-      if f.isLambda then return ← vacuityHead env fuel e.headBeta
-      if let .mdata _ f' := f then return ← vacuityHead env fuel (mkAppN f' e.getAppArgs)
+      if e.isApp && f.isLambda then return ← vacuityHead env fuel e.headBeta
+      if e.isApp then
+        if let .mdata _ f' := f then return ← vacuityHead env fuel (mkAppN f' e.getAppArgs)
       let .const c ls := f | return e
       let args := e.getAppArgs
       match env.find? c with
@@ -1435,12 +1614,13 @@ def vacuityHead (env : Environment) : Nat → Expr → StateM VacState Expr
       | _ => return e
 
 /-- Bounded bottom-up vacuity reducer: head steps, then children, then local
-rules. -/
+rules. Fails closed on depth or step exhaustion. -/
 def vacuityReduce (env : Environment) : Nat → Expr → StateM VacState Expr
-  | 0, e => pure e
+  | 0, e => do modify fun st => { st with exhausted := true }; pure e
   | fuel + 1, e => do
     unless (← vacTick) do return e
-    let e ← vacuityHead env 64 e
+    let e ← vacuityHead env 256 e
+    if (← get).exhausted then return e
     let e ← match e with
       | .app .. =>
         let args ← e.getAppArgs.mapM (vacuityReduce env fuel)
@@ -1451,44 +1631,76 @@ def vacuityReduce (env : Environment) : Nat → Expr → StateM VacState Expr
       | .forallE n t b bi => pure (.forallE n (← vacuityReduce env fuel t) (← vacuityReduce env fuel b) bi)
       | .proj s i b => pure (.proj s i (← vacuityReduce env fuel b))
       | e => pure e
+    if (← get).exhausted then return e
     let e1 := vacuityRule env e
-    let e2 ← vacuityHead env 64 e1
+    let e2 ← vacuityHead env 256 e1
     if e2 != e1 then pure (vacuityRule env e2) else pure e2
 
 /-- Unfold non-recursive type aliases (`abbrev MyProp := Prop`,
-`abbrev MyPred := Nat → Prop`) at the head of a specification type. -/
-def whnfSpecType (env : Environment) : Nat → Expr → Expr
-  | 0, e => e
+`abbrev MyPred := Nat → Prop`) at the head of a specification type; returns
+`none` on fuel exhaustion so callers fail closed. -/
+def whnfSpecType (env : Environment) : Nat → Expr → Option Expr
+  | 0, _ => none
   | fuel + 1, e =>
     match e.consumeMData with
     | .letE _ _ v b _ => whnfSpecType env fuel (b.instantiate1 v)
     | e' =>
       let f := e'.getAppFn
-      if f.isLambda then whnfSpecType env fuel e'.headBeta
+      if e'.isApp && f.isLambda then whnfSpecType env fuel e'.headBeta
       else match f with
         | .const c ls =>
           match env.find? c with
           | some (.defnInfo dv) =>
-            if isVacuityOpaqueAux c || dv.value.getUsedConstants.contains c then e'
+            if isVacuityOpaqueAux c || dv.value.getUsedConstants.contains c then some e'
             else whnfSpecType env fuel (mkAppN (dv.value.instantiateLevelParams dv.levelParams ls) e'.getAppArgs).headBeta
-          | _ => e'
-        | _ => e'
+          | _ => some e'
+        | _ => some e'
 
-/-- Is `ty` syntactically a proposition (a proof binder carries no specification
-content)? -/
-def isPropSyntactic (env : Environment) (ty : Expr) : Bool :=
-  let rec peel : Nat → Expr → Expr
-    | 0, e => e
-    | n + 1, e => match whnfSpecType env 16 e with
-      | .forallE _ _ b _ => peel n b
-      | e => e
-  match (peel 256 ty).getAppFn with
-  | .const c _ =>
-    match env.find? c with
-    | some ci => (peel 256 ci.type).isProp
-    | none => false
-  | .sort .zero => false
-  | _ => false
+/-- Check whether `ty` ends in `Prop` after peeling `∀` binders (checking the
+raw constant head before unfolding, so typeclass projections like `LT.lt` /
+`LE.le` are recognized as propositions, and recognizing `bvar` binders whose
+declared type is `Prop`). -/
+def isPropSyntactic (env : Environment) (binders : Array (Name × Expr × BinderInfo))
+    (binderIdx : Nat) (ty : Expr) : Bool :=
+  let rec rawEndsInProp : Nat → Expr → Bool
+    | 0, _ => false
+    | n + 1, e =>
+      match e.consumeMData with
+      | .forallE _ _ b _ => rawEndsInProp n b
+      | .sort .zero => true
+      | e' =>
+        match whnfSpecType env 16 e' with
+        | some (.forallE _ _ b _) => rawEndsInProp n b
+        | some (.sort .zero) => true
+        | _ => false
+  let rec peelTy : Nat → Nat → Expr → Bool
+    | 0, _, _ => false
+    | n + 1, depth, e =>
+      match e.consumeMData with
+      | .forallE _ _ b _ => peelTy n (depth + 1) b
+      | .sort .zero => false
+      | e' =>
+        match e'.getAppFn with
+        | .const c _ =>
+          match env.find? c with
+          | some ci =>
+            if rawEndsInProp 64 ci.type then true
+            else match whnfSpecType env 16 e' with
+              | some e'' => if e'' != e' then peelTy n depth e'' else false
+              | none => false
+          | none => false
+        | .bvar k =>
+          if k ≥ depth && binderIdx > (k - depth) then
+            let targetIdx := binderIdx - 1 - (k - depth)
+            match binders[targetIdx]? with
+            | some (_, bt, _) => rawEndsInProp 16 bt
+            | none => false
+          else false
+        | _ =>
+          match whnfSpecType env 16 e' with
+          | some e'' => if e'' != e' then peelTy n depth e'' else false
+          | none => false
+  peelTy 64 0 ty
 
 def isUserNamedBinder (n : Name) (bi : BinderInfo) : Bool :=
   !n.isAnonymous && !n.hasMacroScopes && !n.isInaccessibleUserName && !bi.isInstImplicit &&
@@ -1500,63 +1712,60 @@ def vacuityUnfoldBudget : Nat := 24
 def vacuityFuel : Nat := 256
 def vacuitySteps : Nat := 200000
 
-/-- Vacuity findings for authored `Prop`-valued specification definitions and
-authored theorem statements. -/
+/-- Vacuity findings for authored `Prop`-valued specification definitions. -/
 def inspectAuthoredSpecVacuity (env : Environment) (resolved : Array (UserDecl × ConstantInfo)) :
     Array Json := Id.run do
   let mut findings := #[]
   for (d, ci) in resolved do
+    let some value := ci.value? (allowOpaque := true) | continue
+    -- Binder telescope of the declared type (unfolding Prop/Pred aliases);
+    -- only `Prop`-valued specifications are audited.
     let mut binders : Array (Name × Expr × BinderInfo) := #[]
-    let mut body : Expr := mkConst ``True
-    match ci with
-    | .thmInfo _ =>
-      -- Theorem statement: peel leading ∀ binders from `ci.type`; the body is
-      -- the proposition being asserted.
-      let mut ty := whnfSpecType env 32 ci.type
-      for _ in [0:256] do
-        match ty with
-        | .forallE n t b bi => binders := binders.push (n, t, bi); ty := whnfSpecType env 32 b
-        | _ => break
-      body := ty
-    | _ =>
-      let some value := ci.value? (allowOpaque := true) | continue
-      -- Binder telescope of the declared type (unfolding Prop/Pred aliases);
-      -- only `Prop`-valued specifications are audited.
-      let mut ty := whnfSpecType env 32 ci.type
-      for _ in [0:256] do
-        match ty with
-        | .forallE n t b bi => binders := binders.push (n, t, bi); ty := whnfSpecType env 32 b
-        | _ => break
-      unless ty.isProp do continue
-      -- Peel the value's lambdas, taking user binder names when the type
-      -- telescope used an anonymous/inaccessible name, and eta-expanding any
-      -- point-free remainder.
-      body := value
-      let mut k := 0
-      for i in [0:binders.size] do
-        match body.consumeMData with
-        | .lam ln _ b _ =>
-          let (bn, bt, bi) := binders[i]!
-          if !isUserNamedBinder bn bi && isUserNamedBinder ln bi then
-            binders := binders.set! i (ln, bt, bi)
-          body := b; k := k + 1
-        | _ => break
-      if k < binders.size then
-        let extra := binders.size - k
-        body := mkAppN (body.liftLooseBVars 0 extra) ((List.range extra).reverse.map mkBVar).toArray
+    let mut tyOpt := whnfSpecType env 32 ci.type
+    let mut tyExhausted := tyOpt.isNone
+    for _ in [0:256] do
+      match tyOpt with
+      | none => tyExhausted := true; break
+      | some (.forallE n t b bi) =>
+        binders := binders.push (n, t, bi)
+        tyOpt := whnfSpecType env 32 b
+      | some _ => break
+    if tyExhausted then
+      findings := findings.push (Json.mkObj [("tag", toJson "auditFuelExhausted"),
+        ("declaration", toJson ci.name.toString), ("module", toJson d.module.toString),
+        ("detail", toJson "specification type alias unfolding exhausted its fuel")])
+      continue
+    let some ty := tyOpt | continue
+    unless ty.isProp do continue
+    -- Peel the value's lambdas, taking user binder names when the type
+    -- telescope used an anonymous/inaccessible name, and eta-expanding any
+    -- point-free remainder.
+    let mut body := value
+    let mut k := 0
+    for i in [0:binders.size] do
+      match body.consumeMData with
+      | .lam ln _ b _ =>
+        let (bn, bt, bi) := binders[i]!
+        if !isUserNamedBinder bn bi && isUserNamedBinder ln bi then
+          binders := binders.set! i (ln, bt, bi)
+        body := b; k := k + 1
+      | _ => break
+    if k < binders.size then
+      let extra := binders.size - k
+      body := mkAppN (body.liftLooseBVars 0 extra) ((List.range extra).reverse.map mkBVar).toArray
     let (reduced, vst) :=
       (vacuityReduce env vacuityFuel body).run { unfold := vacuityUnfoldBudget, steps := vacuitySteps }
     if vst.exhausted then
       findings := findings.push (Json.mkObj [("tag", toJson "auditFuelExhausted"),
         ("declaration", toJson ci.name.toString), ("module", toJson d.module.toString),
-        ("detail", toJson "vacuity reducer exhausted its step budget")])
+        ("detail", toJson "vacuity reducer exhausted its step or depth budget")])
       continue
     let n := binders.size
     let mut emittedUnused := false
     for i in [0:n] do
       let (bn, bt, bi) := binders[i]!
       unless isUserNamedBinder bn bi do continue
-      if isPropSyntactic env bt then continue
+      if isPropSyntactic env binders i bt then continue
       -- Later binder types that mention this binder count as uses.
       let usedInTypes := (List.range n).any fun j =>
         j > i && (binders[j]!.2.1).hasLooseBVar (j - i - 1)
