@@ -444,11 +444,14 @@ def tb_preflight(label, mod, src, needle=None, ok=False):
     return f"PF {label}: tag={tb_tag(msg)} why={needle_in(msg, needle)}" + (" UNEXPECTED_FAIL" if ok else "")
 
 
-def tb_request_case(label, req, needle):
+def tb_request_case(label, req, needle=None, ok=False):
     rc, res = run_binary("TrustedBoundary", label, {"sysroot": str(SYS), **req})
     if res.get("ok"):
-        return f"TBR {label}: UNEXPECTED_PASS"
-    return f"TBR {label}: tag={tb_tag(res['message'])} why={needle_in(res['message'], needle)}"
+        extra = ""
+        if isinstance(res.get("result"), dict) and "graphTests" in res["result"]:
+            extra = f" graphTests={res['result']['graphTests']}"
+        return f"TBR {label}: rc=0 ok{extra}" + ("" if ok else " UNEXPECTED_PASS")
+    return f"TBR {label}: tag={tb_tag(res['message'])} why={needle_in(res['message'], needle)}" + (" UNEXPECTED_FAIL" if ok else "")
 
 
 def forge_art(label, mod, module_sys=False):
@@ -511,6 +514,38 @@ def build_jobs():
                                                           "imports": [{"module": "Init.«x/y»", "importAll": False, "isExported": True, "isMeta": False}],
                                                           "artifacts": []}, "malformed setup import"))
     add(lambda: tb_request_case("tbreq_setup_module", {"mode": "setup", "module": "Proof.«a.b»", "imports": [], "artifacts": []}, "invalid setup module"))
+    add(lambda: tb_request_case("tbreq_setup_ok", {"mode": "setup", "module": "Proof.Setup",
+                                                   "imports": [{"module": "Init.Core", "importAll": False, "isExported": True, "isMeta": False}],
+                                                   "artifacts": []}, ok=True))
+    add(lambda: tb_request_case("tbreq_graph_tests", {"mode": "graph-tests"}, ok=True))
+    add(lambda: tb_request_case("tbreq_audit_bad_graph", {"mode": "audit", "foundation": [], "trusted": honest_mods,
+                                                          "artifacts": honest_arts, "graph": {}, "axioms": AXIOMS},
+                                "compiled module/import DAG differs from admitted DAG"))
+    add(lambda: tb_request_case("tbreq_preflight_bad_graph", {"mode": "preflight", "foundation": honest_mods,
+                                                              "artifacts": honest_arts, "graph": {}, "sources": []},
+                                "compiled module/import DAG differs from admitted DAG"))
+    add(lambda: tb_request_case("tbreq_dup_artifact", {"mode": "downstream-audit", "foundation": [], "trusted": [],
+                                                       "theory": honest_mods, "examples": [], "claimModules": [],
+                                                       "testModules": [], "artifacts": honest_arts + honest_arts,
+                                                       "axioms": AXIOMS}, "duplicate artifact module Proof.HonestBase"))
+    add(lambda: tb_request_case("tbreq_pf_bad_allowed_ax", {"mode": "preflight", "foundation": [], "artifacts": [],
+                                                            "graph": {}, "sources": [],
+                                                            "allowedAxiomModules": ["Assumptions.0"]},
+                                "invalid allowed axiom module"))
+    add(lambda: oea_case("req_toolchain_root_bad", honest_arts, honest_mods, "unsupported toolchain root Foo",
+                         extra={"toolchainRoots": ["Foo"]}))
+    add(lambda: oea_case("req_toolchain_root_dup", honest_arts, honest_mods, "duplicate toolchain root Init",
+                         extra={"toolchainRoots": ["Init", "Init"]}))
+    add(lambda: oea_case("req_toolchain_root_empty", honest_arts, honest_mods, "olean-audit request has no toolchainRoots",
+                         extra={"toolchainRoots": []}))
+    add(lambda: oea_case("req_dup_axiom", honest_arts, honest_mods, "duplicate entry propext from Init.Core",
+                         axioms=AXIOMS + [AXIOMS[0]]))
+    add(lambda: oea_case("req_bad_foundation", honest_arts, honest_mods, "invalid foundation module name",
+                         extra={"foundation": ["Init.0"]}))
+    add(lambda: oea_case("req_empty_roots", honest_arts, honest_mods, "olean-audit request has no root modules",
+                         extra={"roots": []}))
+    add(lambda: oea_case("req_empty_modules", honest_arts, honest_mods, "olean-audit request has no audited modules",
+                         extra={"modules": []}))
     add(lambda: tb_verify("vf_req_module", "vf_honest", "statement must be a Trusted.VerificationResult certificate type"))
     # ---------------- V2: compiled declaration names
     for lbl in ("v2_decl_dot", "v2_decl_slash", "v2_decl_zwsp", "v2_decl_ogham", "v2_decl_bom", "v2_decl_dagger",
@@ -1886,6 +1921,29 @@ OEA req_mod_nul: rc=1 policy req:malformedModuleName
 TBR tbreq_mod_nul: tag=malformedModuleName why=invalid testModules
 TBR tbreq_setup_import_num: tag=malformedModuleName why=malformed setup import
 TBR tbreq_setup_module: tag=malformedModuleName why=invalid setup module
+TBR tbreq_setup_ok: rc=0 ok
+TBR tbreq_graph_tests: rc=0 ok graphTests=True
+TBR tbreq_audit_bad_graph: tag=- why=compiled module/import DAG differs from
+    admitted DAG
+TBR tbreq_preflight_bad_graph: tag=- why=compiled module/import DAG differs from
+    admitted DAG
+TBR tbreq_dup_artifact: tag=- why=duplicate artifact module Proof.HonestBase
+TBR tbreq_pf_bad_allowed_ax: tag=malformedModuleName why=invalid allowed axiom
+    module
+OEA req_toolchain_root_bad: rc=1 policy req:-
+  why=unsupported toolchain root Foo
+OEA req_toolchain_root_dup: rc=1 policy req:-
+  why=duplicate toolchain root Init
+OEA req_toolchain_root_empty: rc=1 policy req:-
+  why=olean-audit request has no toolchainRoots
+OEA req_dup_axiom: rc=1 policy req:-
+  why=duplicate entry propext from Init.Core
+OEA req_bad_foundation: rc=1 policy req:malformedModuleName
+  why=invalid foundation module name
+OEA req_empty_roots: rc=1 policy req:-
+  why=olean-audit request has no root modules
+OEA req_empty_modules: rc=1 policy req:-
+  why=olean-audit request has no audited modules
 TBV vf_req_module: rc=1 policy tag=-
   why=statement must be a Trusted.VerificationResult certificate type
 OEA v2_decl_dot: rc=1 policy malformedDeclName=1
@@ -2558,7 +2616,7 @@ PF pos_trusted_export: OK
 PF pos_proof_ns: OK
 PF pos_specs_ns: OK
 PF pos_deriving: OK
-PY_cases: n=378 unexpected=0
+PY_cases: n=391 unexpected=0
 PY_parse_parity: n=52 oea=True tb=True
 PY_strict_json: ['OK', 'ValueError', 'ValueError', 'ValueError', 'ValueError',
     'ValueError', 'OK']
