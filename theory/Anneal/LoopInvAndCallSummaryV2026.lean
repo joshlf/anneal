@@ -1731,6 +1731,37 @@ theorem StackFramedV2026.eq_of_empty {WS : Nat → Local → Prop}
       rw [h.1.1, hLoc]
     rw [hc, StackFramedV2026.eq_of_empty hNone h.2]
 
+theorem StackFramedV2026.weaken {WS₁ WS₂ : Nat → Local → Prop}
+    (hSub : ∀ d j, WS₁ d j → WS₂ d j) :
+    ∀ {rest rest' : List SavedCallerFrame},
+      StackFramedV2026 WS₁ rest rest' → StackFramedV2026 WS₂ rest rest'
+  | [], [], _ => trivial
+  | [], _ :: _, h => False.elim h
+  | _ :: _, [], h => False.elim h
+  | _ :: cs, _ :: _, h =>
+    ⟨h.1.weaken (hSub (length cs)), StackFramedV2026.weaken hSub h.2⟩
+
+theorem StackFramedV2026.trans {WS : Nat → Local → Prop} :
+    ∀ {r₁ r₂ r₃ : List SavedCallerFrame},
+      StackFramedV2026 WS r₁ r₂ → StackFramedV2026 WS r₂ r₃ →
+      StackFramedV2026 WS r₁ r₃
+  | [], r₂, r₃, h12, h23 => by
+    cases r₂ with
+    | cons _ _ => exact False.elim h12
+    | nil =>
+      cases r₃ with
+      | cons _ _ => exact False.elim h23
+      | nil => exact trivial
+  | _ :: cs₁, r₂, r₃, h12, h23 => by
+    cases r₂ with
+    | nil => exact False.elim h12
+    | cons _ cs₂ =>
+      cases r₃ with
+      | nil => exact False.elim h23
+      | cons _ _ =>
+        have hLen : length cs₂ = length cs₁ := StackFramedV2026.length_eq h12.2
+        exact ⟨h12.1.trans (hLen ▸ h23.1), StackFramedV2026.trans h12.2 h23.2⟩
+
 /-- **Whole-stack framed `&mut`-aware call composition**: like
 `wpUntilV2026_call_mut_framed`, but the callee may ALSO write caller locals
 of deeper frames (named by `WS depth`) through `&mut` pointers passed down
@@ -1835,6 +1866,68 @@ theorem wpUntilV2026_call_mut_stack_framed {rootBody calleeBody : CapturedMir}
     rw [← hRT] at hf
     exact ⟨f + 1, wpUntilV2026_step_eq hStepRet hf⟩)
   exact ⟨F + 1, wpUntilV2026_step_eq hCall hF⟩
+
+/-- Whole-stack framed `&mut`-aware call composition directly from a reusable
+`CallSummaryMutV2026`, also supplying `PoppedCallerMemV2026 caller r' mem2`
+(`[adv Ep2-A4]`). -/
+theorem wpUntilV2026_call_of_summaryMut_stack_framed
+    {rootBody calleeBody : CapturedMir} {s : MachineState}
+    {caller : SavedCallerFrame} {restStack : List SavedCallerFrame}
+    {callerMem : Memory} {argVals : List Value} {lid : Local}
+    {oldSlot : LocalSlot} {W : AllocId → Prop} {WL : Local → Prop}
+    {WS : Nat → Local → Prop}
+    {P : List Value → SavedCallerFrame → Memory → Prop}
+    {Q : List Value → SavedCallerFrame → Memory →
+      SavedCallerFrame → List SavedCallerFrame → Value → Memory → Prop}
+    {stop : MachineState → Prop} {onDone : MirOutcome → Prop}
+    {onFault : V2026StepFault → Prop}
+    (hSummary : CallSummaryMutV2026 rootBody calleeBody P Q onDone onFault)
+    (hPre : P argVals caller callerMem)
+    (hNonDiv : caller.isDiverging = false)
+    (hStk : callerMem.callStack = restStack)
+    (hCall : v2026Step rootBody s =
+      .step (calleeEntryFromSavedV2026 calleeBody argVals caller restStack
+        callerMem))
+    (hDst : caller.destination = { local_ := lid, projection := [] })
+    (hDstSlot : get? caller.frame.locals lid = some oldSlot)
+    (hDstLive : oldSlot ≠ .dead)
+    (hDstNotWL : ¬ WL lid)
+    (hFramed : ∀ c' r' retVal memD, Q argVals caller callerMem c' r' retVal memD →
+      StackFramedV2026 WS restStack r' ∧ SavedFrameFramedV2026 WL caller c' ∧
+      FramedMemV2026 W callerMem memD ∧
+      hasProtectedWriteConflict memD.borrows (restoreCallerProtectors caller)
+        lid .none .nil 0 0 (length restStack) = false)
+    (hCont : ∀ c' r' retVal memBefore memD locals2 mem2,
+      Q argVals caller callerMem c' r' retVal memD →
+      StackFramedV2026 WS restStack r' →
+      SavedFrameFramedV2026 WL caller c' →
+      mem2 = { memD with
+        borrows := invalidateConflictingBorrows memD.borrows lid .none
+          (length restStack) } →
+      FramedMemV2026 W callerMem mem2 →
+      ReturnMemV2026 c' r' retVal memBefore mem2 locals2 →
+      PoppedCallerMemV2026 caller r' mem2 →
+      set? c'.frame.locals lid (.init retVal) = some locals2 →
+      get? locals2 lid = some (.init retVal) →
+      (∀ j, j ≠ lid → get? locals2 j = get? c'.frame.locals j) →
+      (∀ j, j ≠ lid → ¬ WL j → get? locals2 j = get? caller.frame.locals j) →
+      ∃ f, wpUntilV2026 rootBody stop onDone onFault f
+        (stateV2026 (headFrameV2026 caller.returnTarget locals2) mem2)) :
+    ∃ F, wpUntilV2026 rootBody stop onDone onFault F s :=
+  wpUntilV2026_call_mut_stack_framed hCall hDst hDstSlot hDstLive hDstNotWL
+    (hSummary argVals callerMem caller restStack hPre hNonDiv hStk) hFramed
+    (fun c' r' retVal memBefore memD locals2 mem2 hQ hStkF hSF hMem2 hFr2 hRetMem
+        _ hSet hGetEq hGetNe hGetFr =>
+      have hBodyC : c'.callerBody = caller.callerBody := by
+        have h := congrArg SavedCallerFrame.callerBody hSF.1; exact h
+      have hRP : restoreCallerProtectors c' = restoreCallerProtectors caller := by
+        rw [hSF.1]; rfl
+      have hPop2 : PoppedCallerMemV2026 caller r' mem2 :=
+        ⟨hRetMem.stackRestored,
+         hRetMem.activeRestored.trans (congrArg some hBodyC),
+         hRetMem.protectorsRestored.trans hRP⟩
+      hCont c' r' retVal memBefore memD locals2 mem2 hQ hStkF hSF hMem2 hFr2
+        hRetMem hPop2 hSet hGetEq hGetNe hGetFr)
 
 /-- Framed `&mut`-aware call composition directly from a reusable
 `CallSummaryMutV2026` (`[adv Ep2-A2]`). -/
@@ -5489,6 +5582,156 @@ theorem WlpV2026.call_of_summaryAtMut {rootBody calleeBody : CapturedMir}
   WlpV2026.step_eq hCall
     (WlpV2026.returnToAtMut
       (hSummary argVals callerMem caller restStack hPre hStk) hCont)
+
+/-- **Whole-stack framed partial-correctness `&mut` call composition**
+(`WlpV2026.call_mut_stack_framed`, `[adv Ep2-A4]`): partial-correctness
+counterpart to `wpUntilV2026_call_mut_stack_framed` (faulting destination
+writes or protector conflicts satisfy `WlpV2026` outright). -/
+theorem WlpV2026.call_mut_stack_framed {rootBody calleeBody : CapturedMir}
+    {s : MachineState} {caller : SavedCallerFrame}
+    {restStack : List SavedCallerFrame} {callerMem : Memory}
+    {argVals : List Value} {lid : Local} {oldSlot : LocalSlot}
+    {W : AllocId → Prop} {WL : Local → Prop} {WS : Nat → Local → Prop}
+    {R : SavedCallerFrame → List SavedCallerFrame → Value → Memory → Prop}
+    {stop : MachineState → Prop} {post : MirOutcome → Prop}
+    (hCall : v2026Step rootBody s =
+      .step (calleeEntryFromSavedV2026 calleeBody argVals caller restStack
+        callerMem))
+    (hDst : caller.destination = { local_ := lid, projection := [] })
+    (hDstSlot : get? caller.frame.locals lid = some oldSlot)
+    (hDstLive : oldSlot ≠ .dead)
+    (hDstNotWL : ¬ WL lid)
+    (hSum : WlpV2026 rootBody (CalleeAtReturnMutV2026 calleeBody R) post
+      (calleeEntryFromSavedV2026 calleeBody argVals caller restStack callerMem))
+    (hFramed : ∀ c' r' retVal memD, R c' r' retVal memD →
+      StackFramedV2026 WS restStack r' ∧ SavedFrameFramedV2026 WL caller c' ∧
+      FramedMemV2026 W callerMem memD)
+    (hCont : ∀ c' r' retVal memD locals2 mem2,
+      R c' r' retVal memD →
+      StackFramedV2026 WS restStack r' →
+      SavedFrameFramedV2026 WL caller c' →
+      mem2 = { memD with
+        borrows := invalidateConflictingBorrows memD.borrows lid .none
+          (length restStack) } →
+      FramedMemV2026 W callerMem mem2 →
+      PoppedCallerMemV2026 caller r' mem2 →
+      set? c'.frame.locals lid (.init retVal) = some locals2 →
+      get? locals2 lid = some (.init retVal) →
+      (∀ j, j ≠ lid → get? locals2 j = get? c'.frame.locals j) →
+      (∀ j, j ≠ lid → ¬ WL j → get? locals2 j = get? caller.frame.locals j) →
+      WlpV2026 rootBody stop post
+        (stateV2026 (headFrameV2026 caller.returnTarget locals2) mem2)) :
+    WlpV2026 rootBody stop post s := by
+  refine WlpV2026.step_eq hCall (WlpV2026.returnToAtMut hSum
+    (fun c' r' retVal memD locals2 mem2 hR hPopD hW => ?_))
+  obtain ⟨hStkF, hSF, hFrD⟩ := hFramed c' r' retVal memD hR
+  have hLenR : length r' = length restStack := hStkF.length_eq
+  have hDstC : c'.destination = { local_ := lid, projection := [] } := by
+    have h := congrArg SavedCallerFrame.destination hSF.1
+    exact h.trans hDst
+  have hRT : c'.returnTarget = caller.returnTarget := by
+    have h := congrArg SavedCallerFrame.returnTarget hSF.1; exact h
+  have hBodyC : c'.callerBody = caller.callerBody := by
+    have h := congrArg SavedCallerFrame.callerBody hSF.1; exact h
+  have hRP : restoreCallerProtectors c' = restoreCallerProtectors caller := by
+    rw [hSF.1]; rfl
+  have hSlotC : get? c'.frame.locals lid = some oldSlot := by
+    rw [hSF.2.2 lid hDstNotWL]; exact hDstSlot
+  obtain ⟨locExp, hSet⟩ := seqSet?_some_of_get? (.init retVal) hSlotC
+  rw [hDstC] at hW
+  unfold writeReturnDestination at hW
+  dsimp only [stripLeadingOpaqueCast] at hW
+  rw [hSlotC] at hW
+  cases oldSlot with
+  | dead => exact False.elim (hDstLive rfl)
+  | uninit | init _ =>
+    dsimp only at hW
+    cases hConf : hasProtectedWriteConflict memD.borrows memD.activeProtectors
+        lid .none .nil 0 0 (length memD.callStack) with
+    | true =>
+      rw [hConf] at hW
+      cases hW
+    | false =>
+      rw [hConf] at hW
+      dsimp only at hW
+      rw [hSet] at hW
+      injection hW with hLocEq hMemEq
+      subst hLocEq
+      subst hMemEq
+      have hLenMem : length memD.callStack = length restStack := by
+        rw [hPopD.1, hLenR]
+      have hMem2Eq :
+          ({ memD with
+              borrows := invalidateConflictingBorrows memD.borrows lid .none
+                (length memD.callStack) } : Memory) =
+            { memD with
+              borrows := invalidateConflictingBorrows memD.borrows lid .none
+                (length restStack) } := by
+        rw [hLenMem]
+      have hFr2 : FramedMemV2026 W callerMem
+          { memD with
+            borrows := invalidateConflictingBorrows memD.borrows lid .none
+              (length memD.callStack) } :=
+        hFrD.trans (FramedMemV2026.of_borrows_update W memD _)
+      have hPop2 : PoppedCallerMemV2026 caller r'
+          { memD with
+            borrows := invalidateConflictingBorrows memD.borrows lid .none
+              (length memD.callStack) } :=
+        ⟨hPopD.1, hPopD.2.1.trans (congrArg some hBodyC),
+         hPopD.2.2.trans hRP⟩
+      have hGetEq : get? locExp lid = some (.init retVal) := seqGet?_set?_eq hSet
+      have hGetNe : ∀ j, j ≠ lid → get? locExp j = get? c'.frame.locals j :=
+        fun j hNe => seqGet?_set?_ne hSet hNe
+      have hGetFr : ∀ j, j ≠ lid → ¬ WL j →
+          get? locExp j = get? caller.frame.locals j :=
+        fun j hNe hNW => (hGetNe j hNe).trans (hSF.2.2 j hNW)
+      rw [hRT]
+      exact hCont c' r' retVal memD locExp _ hR hStkF hSF hMem2Eq hFr2 hPop2
+        hSet hGetEq hGetNe hGetFr
+
+/-- Whole-stack framed partial-correctness `&mut` call composition from a
+reusable `CallSummaryAtMutV2026` (`[adv Ep2-A4]`). -/
+theorem WlpV2026.call_of_summaryAtMut_stack_framed
+    {rootBody calleeBody : CapturedMir} {s : MachineState}
+    {caller : SavedCallerFrame} {restStack : List SavedCallerFrame}
+    {callerMem : Memory} {argVals : List Value} {lid : Local}
+    {oldSlot : LocalSlot} {W : AllocId → Prop} {WL : Local → Prop}
+    {WS : Nat → Local → Prop}
+    {P : List Value → SavedCallerFrame → Memory → Prop}
+    {Q : List Value → SavedCallerFrame → Memory →
+      SavedCallerFrame → List SavedCallerFrame → Value → Memory → Prop}
+    {stop : MachineState → Prop} {post : MirOutcome → Prop}
+    (hSummary : CallSummaryAtMutV2026 rootBody calleeBody P Q post)
+    (hPre : P argVals caller callerMem)
+    (hStk : callerMem.callStack = restStack)
+    (hCall : v2026Step rootBody s =
+      .step (calleeEntryFromSavedV2026 calleeBody argVals caller restStack
+        callerMem))
+    (hDst : caller.destination = { local_ := lid, projection := [] })
+    (hDstSlot : get? caller.frame.locals lid = some oldSlot)
+    (hDstLive : oldSlot ≠ .dead)
+    (hDstNotWL : ¬ WL lid)
+    (hFramed : ∀ c' r' retVal memD, Q argVals caller callerMem c' r' retVal memD →
+      StackFramedV2026 WS restStack r' ∧ SavedFrameFramedV2026 WL caller c' ∧
+      FramedMemV2026 W callerMem memD)
+    (hCont : ∀ c' r' retVal memD locals2 mem2,
+      Q argVals caller callerMem c' r' retVal memD →
+      StackFramedV2026 WS restStack r' →
+      SavedFrameFramedV2026 WL caller c' →
+      mem2 = { memD with
+        borrows := invalidateConflictingBorrows memD.borrows lid .none
+          (length restStack) } →
+      FramedMemV2026 W callerMem mem2 →
+      PoppedCallerMemV2026 caller r' mem2 →
+      set? c'.frame.locals lid (.init retVal) = some locals2 →
+      get? locals2 lid = some (.init retVal) →
+      (∀ j, j ≠ lid → get? locals2 j = get? c'.frame.locals j) →
+      (∀ j, j ≠ lid → ¬ WL j → get? locals2 j = get? caller.frame.locals j) →
+      WlpV2026 rootBody stop post
+        (stateV2026 (headFrameV2026 caller.returnTarget locals2) mem2)) :
+    WlpV2026 rootBody stop post s :=
+  WlpV2026.call_mut_stack_framed hCall hDst hDstSlot hDstLive hDstNotWL
+    (hSummary argVals callerMem caller restStack hPre hStk) hFramed hCont
 
 /-- Prepend an exact `StepsToV2026` trace to a `WlpV2026` proof (`[adv Ep2-A1]`). -/
 theorem WlpV2026.of_stepsTo {body : CapturedMir} {stop : MachineState → Prop}

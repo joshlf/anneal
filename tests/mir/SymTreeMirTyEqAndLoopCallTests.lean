@@ -3475,6 +3475,88 @@ theorem callSummary_mut_grandparent_write_stack_framed_canary :
   exact ⟨8 + F, reachesDoneWithinV2026_of_stepsTo hPre
     (wpUntilOkV2026_false_iff_reachesDoneWithinV2026.mp hF)⟩
 
+/-- **`[adv Ep2-A4]` Partial-correctness whole-stack `&mut` grandparent-write
+canary** (`WlpV2026.call_mut_stack_framed` + `StackFramedV2026.{weaken,trans}` +
+conjunctive `execWithinStepsV2026_of_wlp_and_safety`) on the real 3-frame
+`gp_root -> gp_mid -> set5` execution! -/
+theorem wlpStep_mut_grandparent_write_stack_framed_canary :
+    WlpV2026 gpRootBody (fun _ => False)
+      (mirNormalPost (fun r _ => r = .scalar ⟨5, 1⟩)) gpS0 ∧
+    (∃ bound, ExecWithinStepsV2026 gpRootBody [] [gpMidBody, set5CalleeBody]
+      (mirNormalPost (fun r _ => r = .scalar ⟨5, 1⟩)) bound) := by
+  have hPre : StepsToV2026 gpRootBody 8 gpS0 gpSCall :=
+    gp_stepsTo_cons rfl (gp_stepsTo_cons rfl (gp_stepsTo_cons rfl
+      (gp_stepsTo_cons rfl (gp_stepsTo_cons rfl (gp_stepsTo_cons rfl
+        (gp_stepsTo_cons rfl (gp_stepsTo_cons rfl (.refl _))))))))
+  let post : MirOutcome → Prop := mirNormalPost (fun r _ => r = .scalar ⟨5, 1⟩)
+  let R : SavedCallerFrame → List SavedCallerFrame → Value → Memory → Prop :=
+    fun c' r' v m => c' = gpMidCallerRet ∧ r' = gpRestRet ∧ v = .unit ∧ m = gpPopMem
+  have hCall : v2026Step gpRootBody gpSCall =
+      .step (calleeEntryFromSavedV2026 set5CalleeBody gpArgs gpMidCaller gpRest
+        gpSCall.memory) := rfl
+  have hEntryEq : calleeEntryFromSavedV2026 set5CalleeBody gpArgs gpMidCaller gpRest
+      gpSCall.memory = gpEntry := rfl
+  have hSumWlp : WlpV2026 gpRootBody (CalleeAtReturnMutV2026 set5CalleeBody R) post
+      (calleeEntryFromSavedV2026 set5CalleeBody gpArgs gpMidCaller gpRest
+        gpSCall.memory) := by
+    rw [hEntryEq]
+    refine WlpV2026.step_eq (rfl : v2026Step _ gpEntry = .step gpS1)
+      (WlpV2026.step_eq (rfl : v2026Step _ gpS1 = .step gpS2)
+        (WlpV2026.stop ?_))
+    exact ⟨_, .unit, gpMidCallerRet, gpRestRet, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
+      rfl, fun _ _ _ => ⟨rfl, rfl, rfl, rfl⟩⟩
+  have hRootSF : SavedFrameFramedV2026 (gpWS 0) (match gpRest with
+      | c :: _ => c
+      | [] => gpFallback) (match gpRestRet with
+      | c :: _ => c
+      | [] => gpFallback) := by
+    refine ⟨rfl, rfl, fun j hj => ?_⟩
+    have hSet : set? (match gpRest with
+        | c :: _ => c
+        | [] => gpFallback).frame.locals 1 (.init (.scalar ⟨5, 1⟩)) =
+        some (gpRootL5 gpRest) := rfl
+    have hRetL : (match gpRestRet with
+        | c :: _ => c
+        | [] => gpFallback).frame.locals = gpRootL5 gpRest := rfl
+    rw [hRetL]
+    exact seqGet?_set?_ne hSet (fun h => hj ⟨rfl, h⟩)
+  have hStkF : StackFramedV2026 gpWS gpRest gpRestRet := ⟨hRootSF, trivial⟩
+  -- Exercise `StackFramedV2026.trans` and `StackFramedV2026.weaken`!
+  have hStkW : StackFramedV2026 (fun d j => d = 0 ∧ (j = 1 ∨ j = 2)) gpRest gpRestRet :=
+    (hStkF.trans (StackFramedV2026.refl gpWS gpRestRet)).weaken
+      (fun _ _ ⟨hd, hj⟩ => ⟨hd, Or.inl hj⟩)
+  have hWlp : WlpV2026 gpRootBody (fun _ => False) post gpS0 := by
+    refine WlpV2026.of_stepsTo hPre ?_
+    refine WlpV2026.call_mut_stack_framed (W := fun _ => False)
+      (WL := fun _ => False) (WS := fun d j => d = 0 ∧ (j = 1 ∨ j = 2))
+      (lid := 0) (oldSlot := .uninit)
+      hCall rfl rfl (fun h => by cases h) (fun h => h) hSumWlp
+      (fun c' r' v m hR => ?_)
+      (fun c' r' v memD locals2 mem2 hR _ _ hMem2 _ _ hSet _ _ _ => ?_)
+    · obtain ⟨hc, hr, _, hm⟩ := hR
+      subst hc hr hm
+      exact ⟨hStkW, SavedFrameFramedV2026.refl _ _,
+        FramedMemV2026.of_stack_update (fun _ => False) gpSCall.memory
+          gpPopMem.borrows gpRestRet gpPopMem.activeCallee gpPopMem.activeProtectors⟩
+    · obtain ⟨hc, hr, hv, hm⟩ := hR
+      subst hc hr hv hm
+      have h6 : set? gpMidCallerRet.frame.locals 0 (.init .unit) =
+          some (match set? gpMidCallerRet.frame.locals 0 (.init .unit) with
+            | some l => l
+            | none => []) := rfl
+      rw [h6] at hSet
+      injection hSet with hL
+      subst hL
+      subst hMem2
+      exact WlpV2026.step_eq rfl (WlpV2026.step_eq rfl (WlpV2026.done_eq rfl rfl))
+  obtain ⟨bound, hTotal⟩ := callSummary_mut_grandparent_write_stack_framed_canary.2
+  have hSafe : ExecWithinStepsV2026 gpRootBody [] [gpMidBody, set5CalleeBody]
+      (fun _ => True) bound :=
+    wpUntilOkV2026_false_iff_reachesDoneWithinV2026.mp
+      (wpUntilV2026_mono (fun _ h => h) (fun _ _ => True.intro) (fun _ h => h)
+        (wpUntilOkV2026_false_iff_reachesDoneWithinV2026.mpr hTotal))
+  exact ⟨hWlp, bound, execWithinStepsV2026_of_wlp_and_safety hSafe hWlp⟩
+
 /-! ## Section 4: `Anneal.MirWp.ReturnMemAndLeBytesV2026` Canaries -/
 
 /-- Symbolic `u16`, `u32`, and `u64` little-endian byte-slice-to-scalar
@@ -4577,10 +4659,9 @@ def forbiddenToks : List String :=
   , "om" ++ "ega", "bv" ++ "_decide", "by" ++ "_cases", "gr" ++ "ind"
   , "ax" ++ "iom", "non" ++ "computable", "implemented" ++ "_by"
   , "ext" ++ "ern", "cs" ++ "imp"
-  -- `[adv Ep2-B4]` `set_option debug.skipKernelTC true` admits declarations
-  -- WITHOUT kernel typechecking (no trace in the `.olean`, so only a source
-  -- gate can see it).
-  , "skipKernel" ++ "TC" ]
+  -- `[adv Ep2-B4]`/`[adv Ep2-A4]` `debug.skipKernelTC` and `debug.proofAsSorry`
+  -- bypass kernel checking / proof obligations.
+  , "skipKernel" ++ "TC", "proofAs" ++ "Sorry" ]
 
 /-- Declaration-modifier scan catching `partial`/`unsafe` before any
 declaration keyword even across intermediate modifiers (`private`, `protected`,
@@ -4608,14 +4689,24 @@ def forbiddenModifierDecls : List String → List String
       else []
     here ++ forbiddenModifierDecls rest
 
-/-- Reject Lean 4.35+ `@[... expose ...]` AND `attribute [... expose ...]`
-attribute blocks (`[adv Ep2-A1]`, `[adv Ep2-A3]`). -/
+/-- Reject Lean 4.35+ `@[... expose ...]` AND whitespace/newline-agnostic
+`attribute ... [... expose ...]` attribute blocks (`[adv Ep2-A1]`, `[adv Ep2-A3]`,
+`[adv Ep2-A4]`). -/
 def hasExposeAttr (src : String) : Bool :=
   let checkDelims (parts : List String) : Bool :=
     (parts.drop 1).any (fun seg =>
       let attrBody := (seg.splitOn "]").headD ""
       (tokens attrBody).contains ("exp" ++ "ose"))
-  checkDelims (src.splitOn "@[") || checkDelims (src.splitOn "attribute [")
+  let attrBlockExpose :=
+    ((src.splitOn "attribute").drop 1).any (fun seg =>
+      let trimmed := (seg.toList.dropWhile (fun c =>
+        c == ' ' || c == '\t' || c == '\n' || c == '\r'))
+      match trimmed with
+      | '[' :: rest =>
+        let body := (rest.takeWhile (· != ']')).foldl String.push ""
+        (tokens body).contains ("exp" ++ "ose")
+      | _ => false)
+  checkDelims (src.splitOn "@[") || attrBlockExpose
 
 /-- Reject `maxRecDepth 0` (disables the recursion-depth limit, `[adv Ep2-A3]`). -/
 def recDepthViolations (rd : String) : List String → List String
@@ -4795,6 +4886,8 @@ run_cmd do
     , ("attribute [" ++ "cs" ++ "imp] foo_eq_fooTR", "cs" ++ "imp")
     , ("attribute [" ++ "exp" ++ "ose] foo", "expose")
     , ("attribute [local, " ++ "exp" ++ "ose] foo", "expose")
+    , ("attribute\n  [" ++ "exp" ++ "ose] foo", "expose")
+    , ("set_option debug." ++ "proofAs" ++ "Sorry true", "proofAs" ++ "Sorry")
     , ("pub" ++ "lic def f := 1", "public def")
     , ("pub" ++ "lic\ntheorem t : True := trivial", "public theorem")
     , ("set_option " ++ "maxRec" ++ "Depth 0 in", "unlimited")
@@ -4867,6 +4960,7 @@ run_cmd do
     , ``callSummary_mut_arg_callee_refutes_pinned_checkpoint
     , ``callSummary_mut_arg_callee_framed_canary
     , ``callSummary_mut_grandparent_write_stack_framed_canary
+    , ``wlpStep_mut_grandparent_write_stack_framed_canary
     , ``callSummaryMut_generic_symbolic_setter_canary
     , ``callSummaryMut_protected_sibling_borrow_canary
     , ``returnMem_leBytes_u16_u32_u64_symbolic
@@ -4979,13 +5073,16 @@ run_cmd do
     , `wpUntilV2026_call_mut, `wpUntilV2026_call_of_summaryMut
     , `wpUntilV2026_call_mut_framed, `wpUntilV2026_call_of_summaryMut_framed
     , `StackFramedV2026, `StackFramedV2026.refl, `StackFramedV2026.length_eq
-    , `StackFramedV2026.eq_of_empty, `wpUntilV2026_call_mut_stack_framed
+    , `StackFramedV2026.eq_of_empty, `StackFramedV2026.weaken
+    , `StackFramedV2026.trans, `wpUntilV2026_call_mut_stack_framed
+    , `wpUntilV2026_call_of_summaryMut_stack_framed
     , `wpUntilV2026_call_framed_field
     , `CalleeAtReturnMutV2026, `CalleeAtReturnV2026.to_mut
     , `CallSummaryWlpMutV2026, `CallSummaryAtMutV2026
     , `CallSummaryAtV2026.to_mut, `WlpV2026.returnToMut
     , `WlpV2026.returnToAtMut, `WlpV2026.call_mut
     , `WlpV2026.call_of_summaryMut, `WlpV2026.call_of_summaryAtMut
+    , `WlpV2026.call_mut_stack_framed, `WlpV2026.call_of_summaryAtMut_stack_framed
     , `callSummaryBounded_of_canonicalUnitMarker_with_borrowsV2026 ].map (li ++ ·)
   let env ← getEnv
   let missing := required.filter (fun n => !env.contains n)
