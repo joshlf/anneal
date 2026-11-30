@@ -1671,11 +1671,18 @@ def vacuityHead (env : Environment) (modName : Name) : Nat → Expr → StateM V
         if vacuityRuleHeads.contains c || isVacuityOpaqueAux c || dv.value.getUsedConstants.contains c then
           return e
         let st ← get
-        let isLocal := originOf? env c == some modName
-        if isLocal then
+        -- User code (the specification module and any other non-library
+        -- module, so helpers cannot be split across modules to starve the
+        -- budget) draws on `localUnfold`; library code on `libUnfold`, except
+        -- `abbrev`-hinted library definitions, which are transparent aliases
+        -- and cost only reducer steps.
+        let isLibrary := match originOf? env c with
+          | some m => isStdlibMod m || m.getRoot == `Lean
+          | none => true
+        if !isLibrary then
           if st.localUnfold == 0 then return e
           set { st with localUnfold := st.localUnfold - 1 }
-        else
+        else if !(dv.hints matches .abbrev) then
           if st.libUnfold == 0 then return e
           set { st with libUnfold := st.libUnfold - 1 }
         vacuityHead env modName fuel (mkAppN (dv.value.instantiateLevelParams dv.levelParams ls) args).headBeta
