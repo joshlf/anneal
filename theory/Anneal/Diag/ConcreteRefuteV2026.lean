@@ -56,22 +56,27 @@ combinators for `Trusted.Rustc.V2026_06_01.MirSemantics` and
    - `v2026ConcreteExecModelWithUnsafe` / `v2026ConcreteExecModel` reject
      malformed `prog.callees`, duplicate or split-brain `defPath`s across
      `prog.bodies ++ prog.callees`, unlinked/uncovered callee static
-     allocations (`allCalleeStaticsCovered`), and unresolved external calls;
-     enforce `retMatchesCalleeReturnTy` in `returnValid`; require per-item
-     `unsafeFnClassificationGapFor body.defPath` disclosure for `unsafe fn`
-     items (blocking cross-body safe-to-unsafe laundering) and full `WithUnsafe`
-     refutation parity; report only genuine `FailureKind.ub` of an existing body
-     as `faultsUB`; and treat unwind/abort memories as unobservable;
+     allocations (`allCalleeStaticsCovered prog.bodies prog.effectiveCallees`),
+     and unresolved external calls (while supporting self-recursive and
+     mutually-linked verified crates via `linkCrateBodies := true` /
+     `prog.effectiveCallees`); enforce `retMatchesCalleeReturnTy` in
+     `returnValid`; require per-item `unsafeFnClassificationGapFor body.defPath`
+     disclosure for `unsafe fn` items (blocking cross-body safe-to-unsafe
+     laundering) and full `WithUnsafe` refutation parity; report only genuine
+     `FailureKind.ub` of an existing body as `faultsUB`; and treat unwind/abort
+     memories as unobservable;
    - `RootEntryMemory`, `RootEntryMemoryFor body mem`, and
      `RootEntryMemoryForProgram body callees mem` forbid undeclared callees,
      `rootUnwindCeiling = false` (preventing safe panics from turning into fake
      UB), smuggled `fnPtrs`/`traitImpls`/`exposedAllocIds`, zero
-     `nextTag`/`nextProtector`, colliding/zero borrow tags, phantom borrow
-     protectors (`b.protector ≠ none` colliding with future `nextProtector`),
-     self/future/dangling `parentTag`, pre-existing borrows of root locals,
-     colliding global allocation IDs, tampered immutable statics, corrupted
-     mutable-static metadata (`mutability`, `bytes.length`, `align`), and
-     tampered/missing linked-callee statics (`AllStaticsIntact`);
+     `nextTag`/`nextProtector`, colliding/zero borrow tags, phantom future
+     borrow protectors (`p = 0` or `p ≥ nextProtector`, while admitting
+     historical returned-call protectors `0 < p < nextProtector`), cyclic/future/
+     dangling `parentTag` (enforcing strict creation-order DAG `0 < p < b.tag`),
+     pre-existing borrows of root locals, colliding global allocation IDs,
+     tampered immutable statics, corrupted mutable-static metadata
+     (`mutability`, `bytes.length`, `align`), and tampered/missing linked-callee
+     statics (`AllStaticsIntact`);
    - `ConcreteRefuteWitness` (including `.execDiverge`) with `.PostDiscriminatingAt`,
      `.MutantBacked`, `.GenuineFault`, and `DualPolarWitness.StronglyPostAdequate`
      closes the `.ambientFrame` same-body / ill-formed-body bypass and guarantees
@@ -3099,23 +3104,26 @@ def hasGlobalAllocId (target : Nat) (globals : List CapturedAllocation) : Bool :
 /-- Root-entry Tree Borrows table consistency via `List.foldl` (zero
 `._unsafe_rec`): every entry has `0 < tag < nextTag` (preventing reserved-tag
 and fresh-tag collisions when the body creates references), sits at root frame
-depth `0` (since `callStack = []`), carries NO lingering `protector` (preventing
-phantom protectors from colliding with future `nextProtector` allocations when
-`RetagKind.fnEntry` activates protectors), has a valid non-self, non-future,
-existing `parentTag` (if any), and carries a pairwise-distinct tag. -/
-def borrowsWellFormed (borrows : List BorrowEntry) (nextTag : Nat) : Bool :=
+depth `0` (since `callStack = []`), carries only historical returned-call
+protectors `0 < p < nextProtector` if any (preventing phantom protectors
+`p ≥ nextProtector` from colliding with future `RetagKind.fnEntry` allocations
+without over-restricting historical returned-call borrows), obeys the strict
+creation-order DAG invariant `0 < parentTag < tag` pointing to an existing
+entry in `borrows` (ruling out self-loops, multi-node cycles, future parents,
+and dangling parents), and carries a pairwise-distinct tag. -/
+def borrowsWellFormed (borrows : List BorrowEntry)
+    (nextTag nextProtector : Nat) : Bool :=
   (borrows.foldl
     (fun (st : Bool × List Nat) (b : BorrowEntry) =>
       let protOk :=
         match b.protector with
         | .none => true
-        | .some _ => false
+        | .some p => Nat.blt 0 p && Nat.blt p nextProtector
       let parentOk :=
         match b.parentTag with
         | .none => true
         | .some p =>
-          Nat.blt 0 p && Nat.blt p nextTag &&
-          !(Nat.beq p b.tag) && hasBorrowTag p borrows
+          Nat.blt 0 p && Nat.blt p b.tag && hasBorrowTag p borrows
       let ok := st.1 &&
         Nat.blt 0 b.tag &&
         Nat.blt b.tag nextTag &&
@@ -3145,24 +3153,26 @@ def globalsWellFormed (globals : List CapturedAllocation) (nextAllocId : Nat) : 
 
 /-- Root-entry exposed-provenance consistency via `List.foldr` (zero
 `._unsafe_rec`): every pre-entry `id ∈ exposedAllocIds` must refer to a genuine
-existing caller borrow tag in `borrows` or a nonzero global allocation in
-`globals`, blocking smuggled/future IDs that would otherwise fabricate pointer
-provenance under `CastKind.pointerWithExposedProvenance`. -/
+existing caller borrow tag in `borrows` or an existing global allocation in
+`globals` (including `allocId = 0` when present in `globals`), blocking
+smuggled/future IDs that would otherwise fabricate pointer provenance under
+`CastKind.pointerWithExposedProvenance`. -/
 def exposedAllocIdsWellFormed (exposed : List Nat)
     (borrows : List BorrowEntry) (globals : List CapturedAllocation) : Bool :=
   exposed.foldr
     (fun id rest =>
-      (hasBorrowTag id borrows ||
-        (!(Nat.beq id 0) && hasGlobalAllocId id globals)) && rest)
+      (hasBorrowTag id borrows || hasGlobalAllocId id globals) && rest)
     true
 
 /-- Root-frame memory admissibility: prevents smuggling a foreign `activeCallee`,
 suspended `callStack`, unclosed `activeProtectors`, an undeclared `callees`
 table, a cleared `rootUnwindCeiling` (which turns defined root panics into
 spurious `.faulted .ub`!), pre-seeded `fnPtrs`, zero `nextTag`/`nextProtector`,
-phantom-protector / self-or-future-parent / colliding `borrows`, colliding
+phantom-protector / cyclic-or-future-parent / colliding `borrows`, colliding
 `globals`/`nextAllocId`, or fabricated `exposedAllocIds` into a root
-`CapturedMir` entry state. -/
+`CapturedMir` entry state, while preserving every operationally reachable
+root-call state (including historical returned-call protectors `0 < p < nextProtector`
+and legitimately exposed global `allocId = 0`). -/
 def RootEntryMemory (mem : Memory) : Prop :=
   mem.activeCallee = none ∧
   mem.callStack = [] ∧
@@ -3172,7 +3182,7 @@ def RootEntryMemory (mem : Memory) : Prop :=
   mem.fnPtrs = [] ∧
   Nat.blt 0 mem.nextTag = true ∧
   Nat.blt 0 mem.nextProtector = true ∧
-  borrowsWellFormed mem.borrows mem.nextTag = true ∧
+  borrowsWellFormed mem.borrows mem.nextTag mem.nextProtector = true ∧
   globalsWellFormed mem.globals mem.nextAllocId = true ∧
   exposedAllocIdsWellFormed mem.exposedAllocIds mem.borrows mem.globals = true
 
@@ -4232,12 +4242,30 @@ theorem refute_crateVerificationResult_of_not_holds {c : CrateClaim}
 /-! ## 5. `V2026_06_01` Concrete `ExecutionModel` & `AssuranceConservation` Bridges -/
 
 /-- Multi-body concrete `V2026_06_01` program carrier for
-`v2026ConcreteExecModel` / `v2026ConcreteExecModelWithUnsafe`. -/
+`v2026ConcreteExecModel` / `v2026ConcreteExecModelWithUnsafe`.
+
+Setting `linkCrateBodies := true` exposes `prog.bodies ++ prog.callees` as the
+inline callee table (`prog.effectiveCallees`), enabling self-recursive functions
+and mutually-linked multi-body verified crates without duplicating bodies into
+`prog.callees` and while preserving `uniqueBodyPaths (prog.bodies ++ prog.callees)`
+anti-spoofing. When `linkCrateBodies := false` (default), `effectiveCallees`
+reduces definitionally to `prog.callees`. -/
 structure ConcreteMirProgram : Type where
   bodies : List CapturedMir
   callees : List CapturedMir := []
   entryIdx : Nat := 0
   isPartial : Bool := false
+  linkCrateBodies : Bool := false
+
+/-- Effective inline callee table of `prog`: `prog.bodies ++ prog.callees` when
+`linkCrateBodies = true` (supporting self-recursion and multi-body crate calls
+with zero split-brain duplication), or `prog.callees` otherwise. -/
+@[reducible]
+def ConcreteMirProgram.effectiveCallees (prog : ConcreteMirProgram) :
+    List CapturedMir :=
+  match prog.linkCrateBodies with
+  | true => prog.bodies ++ prog.callees
+  | false => prog.callees
 
 /-- Check whether `target` equals any `defPath` in `bs` via `List.foldr`. -/
 def hasDefPath (target : String) (bs : List CapturedMir) : Bool :=
@@ -4612,7 +4640,7 @@ def v2026ConcreteExecModelWithUnsafe (isUnsafe : CapturedMir → Bool) :
       allBodiesWellFormed prog.bodies &&
       allBodiesWellFormed prog.callees &&
       uniqueBodyPaths (prog.bodies ++ prog.callees) &&
-      allCalleeStaticsCovered prog.bodies prog.callees
+      allCalleeStaticsCovered prog.bodies prog.effectiveCallees
   bodyAdmitted _ body := body.wellFormed
   isPartialScope prog := prog.isPartial
   bodyAt prog idx := Trusted.Sequence.get? prog.bodies idx
@@ -4641,9 +4669,9 @@ def v2026ConcreteExecModelWithUnsafe (isUnsafe : CapturedMir → Bool) :
     | none => False
     | some body =>
       (¬ ∃ fuel fk tr,
-          execMirConcreteWithCallees fuel body prog.callees q.1 q.2 = .faulted fk tr) ∧
+          execMirConcreteWithCallees fuel body prog.effectiveCallees q.1 q.2 = .faulted fk tr) ∧
       (¬ ∃ fuel req tr,
-          execMirConcreteWithCallees fuel body prog.callees q.1 q.2 =
+          execMirConcreteWithCallees fuel body prog.effectiveCallees q.1 q.2 =
             .externalCall req tr)
   produces prog q out :=
     match Trusted.Sequence.get? prog.bodies prog.entryIdx with
@@ -4652,24 +4680,24 @@ def v2026ConcreteExecModelWithUnsafe (isUnsafe : CapturedMir → Bool) :
       match out with
       | .returned r m =>
         ∃ fuel tr,
-          execMirConcreteWithCallees fuel body prog.callees q.1 q.2 = .returned r m tr
+          execMirConcreteWithCallees fuel body prog.effectiveCallees q.1 q.2 = .returned r m tr
       | .unwound _ =>
         ∃ fuel tr,
-          execMirConcreteWithCallees fuel body prog.callees q.1 q.2 = .panicked tr
+          execMirConcreteWithCallees fuel body prog.effectiveCallees q.1 q.2 = .panicked tr
       | .aborted _ =>
         ∃ fuel tr,
-          execMirConcreteWithCallees fuel body prog.callees q.1 q.2 = .aborted tr
+          execMirConcreteWithCallees fuel body prog.effectiveCallees q.1 q.2 = .aborted tr
   diverges prog q :=
     match Trusted.Sequence.get? prog.bodies prog.entryIdx with
     | none => False
     | some body =>
-      ∀ fuel, execMirConcreteWithCallees fuel body prog.callees q.1 q.2 = .outOfFuel
+      ∀ fuel, execMirConcreteWithCallees fuel body prog.effectiveCallees q.1 q.2 = .outOfFuel
   faultsUB prog q :=
     match Trusted.Sequence.get? prog.bodies prog.entryIdx with
     | none => False
     | some body =>
       ∃ fuel tr,
-        execMirConcreteWithCallees fuel body prog.callees q.1 q.2 = .faulted .ub tr
+        execMirConcreteWithCallees fuel body prog.effectiveCallees q.1 q.2 = .faulted .ub tr
 
 /-- Default all-safe instantiation of `v2026ConcreteExecModelWithUnsafe`. -/
 def v2026ConcreteExecModel :
@@ -4678,10 +4706,12 @@ def v2026ConcreteExecModel :
   v2026ConcreteExecModelWithUnsafe (fun _ => false)
 
 /-- Interprocedural static-intactness bridge for `v2026ConcreteExecModelWithUnsafe`:
-for EVERY admitted `ConcreteMirProgram`, any valid entry state `q` of any body
-`body` in `prog.bodies` (`entryDom body q`) automatically satisfies
-`RootEntryMemoryForProgram body prog.callees q.2` (so NO admitted program can
-suffer spurious counterexamples from tampered or omitted linked-callee statics). -/
+for EVERY admitted `ConcreteMirProgram` (whether `linkCrateBodies` is `false` or
+`true`), any valid entry state `q` of any body `body` in `prog.bodies`
+(`entryDom body q`) automatically satisfies
+`RootEntryMemoryForProgram body prog.effectiveCallees q.2` (so NO admitted
+program can suffer spurious counterexamples from tampered or omitted
+linked-callee statics). -/
 theorem allStaticsIntact_of_programAdmitted_and_entryDom
     {isUnsafe : CapturedMir → Bool}
     {prog : ConcreteMirProgram} {defId : Nat} {body : CapturedMir}
@@ -4689,7 +4719,7 @@ theorem allStaticsIntact_of_programAdmitted_and_entryDom
     (hAdm : (v2026ConcreteExecModelWithUnsafe isUnsafe).programAdmitted prog = true)
     (hGet : Trusted.Sequence.get? prog.bodies defId = some body)
     (hDom : (v2026ConcreteExecModelWithUnsafe isUnsafe).entryDom body q) :
-    RootEntryMemoryForProgram body prog.callees q.2 := by
+    RootEntryMemoryForProgram body prog.effectiveCallees q.2 := by
   cases hBs : prog.bodies with
   | nil =>
     rw [hBs] at hGet
@@ -4699,11 +4729,11 @@ theorem allStaticsIntact_of_programAdmitted_and_entryDom
         (allBodiesWellFormed (b0 :: rest) &&
           allBodiesWellFormed prog.callees &&
           uniqueBodyPaths ((b0 :: rest) ++ prog.callees) &&
-          allCalleeStaticsCovered (b0 :: rest) prog.callees) = true := by
+          allCalleeStaticsCovered (b0 :: rest) prog.effectiveCallees) = true := by
       dsimp only [v2026ConcreteExecModelWithUnsafe] at hAdm
       rw [hBs] at hAdm
       exact hAdm
-    have hAllCov : allCalleeStaticsCovered prog.bodies prog.callees = true := by
+    have hAllCov : allCalleeStaticsCovered prog.bodies prog.effectiveCallees = true := by
       rw [hBs]
       exact (bool_and_eq_true hAdm').2
     have hBodyCov := calleesStaticsCoveredByBody_of_get? hAllCov hGet
@@ -4729,7 +4759,7 @@ theorem bodyRefutesUB_of_execFault_withUnsafe
     (hDisclosed : isUnsafe body = true → unsafeFnClassificationGapFor body.defPath ∈ gaps)
     (hSafetyPre : isUnsafe body = true → r.safetyPre (args, mem₀))
     (hWitnessPre : r.witnessPre (args, mem₀))
-    (hExec : execMirConcreteWithCallees fuel body prog.callees args mem₀ =
+    (hExec : execMirConcreteWithCallees fuel body prog.effectiveCallees args mem₀ =
       .faulted .ub tr) :
     BodyRefutesUB (v2026ConcreteExecModelWithUnsafe isUnsafe) prog defId gaps body r := by
   have hReq : ∀ g,
@@ -4768,7 +4798,7 @@ theorem bodyRefutesUB_of_execFault
     (hArgsTy : argsMatchCalleeParamTys body args)
     (hRoot : RootEntryMemoryFor body mem₀)
     (hWitnessPre : r.witnessPre (args, mem₀))
-    (hExec : execMirConcreteWithCallees fuel body prog.callees args mem₀ =
+    (hExec : execMirConcreteWithCallees fuel body prog.effectiveCallees args mem₀ =
       .faulted .ub tr) :
     BodyRefutesUB v2026ConcreteExecModel prog defId gaps body r :=
   bodyRefutesUB_of_execFault_withUnsafe (isUnsafe := fun _ => false)
@@ -4836,7 +4866,7 @@ theorem not_faultsUB_of_exec_withUnsafe
     {prog : ConcreteMirProgram} {defId : Nat} {body : CapturedMir}
     {fuel : Nat} {args : List Value} {mem₀ : Memory} {out : ConcreteOutcome}
     (hGet : Trusted.Sequence.get? prog.bodies defId = some body)
-    (hExec : execMirConcreteWithCallees fuel body prog.callees args mem₀ = out)
+    (hExec : execMirConcreteWithCallees fuel body prog.effectiveCallees args mem₀ = out)
     (hNe : out ≠ .outOfFuel)
     (hNotUb : ∀ tr, out ≠ .faulted .ub tr) :
     ¬ (v2026ConcreteExecModelWithUnsafe isUnsafe).faultsUB
@@ -4855,7 +4885,7 @@ theorem not_faultsUB_of_exec
     {prog : ConcreteMirProgram} {defId : Nat} {body : CapturedMir}
     {fuel : Nat} {args : List Value} {mem₀ : Memory} {out : ConcreteOutcome}
     (hGet : Trusted.Sequence.get? prog.bodies defId = some body)
-    (hExec : execMirConcreteWithCallees fuel body prog.callees args mem₀ = out)
+    (hExec : execMirConcreteWithCallees fuel body prog.effectiveCallees args mem₀ = out)
     (hNe : out ≠ .outOfFuel)
     (hNotUb : ∀ tr, out ≠ .faulted .ub tr) :
     ¬ v2026ConcreteExecModel.faultsUB
@@ -4890,7 +4920,7 @@ theorem refute_bodySatisfiesEntry_of_execReturn_withUnsafe
     (hRoot : RootEntryMemoryFor body mem₀)
     (hSafePre : isUnsafe body = true → e.contract.safetyPre (args, mem₀))
     (hBehPre : e.contract.behaviorPre (args, mem₀))
-    (hExec : execMirConcreteWithCallees fuel body prog.callees args mem₀ =
+    (hExec : execMirConcreteWithCallees fuel body prog.effectiveCallees args mem₀ =
       .returned retVal' mem₁' tr)
     (hBad : ¬ e.contract.postReturn (args, mem₀) retVal' mem₁') :
     ¬ BodySatisfiesEntry (v2026ConcreteExecModelWithUnsafe isUnsafe)
@@ -4922,7 +4952,7 @@ theorem refute_bodySatisfiesEntry_of_execReturn
     (hArgsTy : argsMatchCalleeParamTys body args)
     (hRoot : RootEntryMemoryFor body mem₀)
     (hBehPre : e.contract.behaviorPre (args, mem₀))
-    (hExec : execMirConcreteWithCallees fuel body prog.callees args mem₀ =
+    (hExec : execMirConcreteWithCallees fuel body prog.effectiveCallees args mem₀ =
       .returned retVal' mem₁' tr)
     (hBad : ¬ e.contract.postReturn (args, mem₀) retVal' mem₁') :
     ¬ BodySatisfiesEntry v2026ConcreteExecModel prog defId gaps body e :=
@@ -4944,7 +4974,7 @@ theorem refute_bodySatisfiesEntry_of_execFault_withUnsafe
     (hArgsTy : argsMatchCalleeParamTys body args)
     (hRoot : RootEntryMemoryFor body mem₀)
     (hSafePre : isUnsafe body = true → e.contract.safetyPre (args, mem₀))
-    (hExec : execMirConcreteWithCallees fuel body prog.callees args mem₀ =
+    (hExec : execMirConcreteWithCallees fuel body prog.effectiveCallees args mem₀ =
       .faulted fk tr) :
     ¬ BodySatisfiesEntry (v2026ConcreteExecModelWithUnsafe isUnsafe)
         prog defId gaps body e := by
@@ -4971,7 +5001,7 @@ theorem refute_bodySatisfiesEntry_of_execFault
     (hArity : Trusted.Sequence.length args = body.argCount)
     (hArgsTy : argsMatchCalleeParamTys body args)
     (hRoot : RootEntryMemoryFor body mem₀)
-    (hExec : execMirConcreteWithCallees fuel body prog.callees args mem₀ =
+    (hExec : execMirConcreteWithCallees fuel body prog.effectiveCallees args mem₀ =
       .faulted fk tr) :
     ¬ BodySatisfiesEntry v2026ConcreteExecModel prog defId gaps body e :=
   refute_bodySatisfiesEntry_of_execFault_withUnsafe (isUnsafe := fun _ => false)
@@ -4992,7 +5022,7 @@ theorem refute_bodySatisfiesEntry_of_execExternalCall_withUnsafe
     (hArgsTy : argsMatchCalleeParamTys body args)
     (hRoot : RootEntryMemoryFor body mem₀)
     (hSafePre : isUnsafe body = true → e.contract.safetyPre (args, mem₀))
-    (hExec : execMirConcreteWithCallees fuel body prog.callees args mem₀ =
+    (hExec : execMirConcreteWithCallees fuel body prog.effectiveCallees args mem₀ =
       .externalCall req tr) :
     ¬ BodySatisfiesEntry (v2026ConcreteExecModelWithUnsafe isUnsafe)
         prog defId gaps body e := by
@@ -5020,7 +5050,7 @@ theorem refute_bodySatisfiesEntry_of_execExternalCall
     (hArity : Trusted.Sequence.length args = body.argCount)
     (hArgsTy : argsMatchCalleeParamTys body args)
     (hRoot : RootEntryMemoryFor body mem₀)
-    (hExec : execMirConcreteWithCallees fuel body prog.callees args mem₀ =
+    (hExec : execMirConcreteWithCallees fuel body prog.effectiveCallees args mem₀ =
       .externalCall req tr) :
     ¬ BodySatisfiesEntry v2026ConcreteExecModel prog defId gaps body e :=
   refute_bodySatisfiesEntry_of_execExternalCall_withUnsafe (isUnsafe := fun _ => false)
@@ -5043,7 +5073,7 @@ theorem refute_bodySatisfiesEntry_of_execPanic_withUnsafe
     (hSafePre : isUnsafe body = true → e.contract.safetyPre (args, mem₀))
     (hBehPre : e.contract.behaviorPre (args, mem₀))
     (hNoUnwind : e.contract.effects.noUnwind = true)
-    (hExec : execMirConcreteWithCallees fuel body prog.callees args mem₀ =
+    (hExec : execMirConcreteWithCallees fuel body prog.effectiveCallees args mem₀ =
       .panicked tr) :
     ¬ BodySatisfiesEntry (v2026ConcreteExecModelWithUnsafe isUnsafe)
         prog defId gaps body e := by
@@ -5077,7 +5107,7 @@ theorem refute_bodySatisfiesEntry_of_execPanic
     (hRoot : RootEntryMemoryFor body mem₀)
     (hBehPre : e.contract.behaviorPre (args, mem₀))
     (hNoUnwind : e.contract.effects.noUnwind = true)
-    (hExec : execMirConcreteWithCallees fuel body prog.callees args mem₀ =
+    (hExec : execMirConcreteWithCallees fuel body prog.effectiveCallees args mem₀ =
       .panicked tr) :
     ¬ BodySatisfiesEntry v2026ConcreteExecModel prog defId gaps body e :=
   refute_bodySatisfiesEntry_of_execPanic_withUnsafe (isUnsafe := fun _ => false)
@@ -5100,7 +5130,7 @@ theorem refute_bodySatisfiesEntry_of_execPanic_postUnwind_withUnsafe
     (hRoot : RootEntryMemoryFor body mem₀)
     (hSafePre : isUnsafe body = true → e.contract.safetyPre (args, mem₀))
     (hBehPre : e.contract.behaviorPre (args, mem₀))
-    (hExec : execMirConcreteWithCallees fuel body prog.callees args mem₀ =
+    (hExec : execMirConcreteWithCallees fuel body prog.effectiveCallees args mem₀ =
       .panicked tr)
     (hBad : ¬ e.contract.postUnwind (args, mem₀) mBad) :
     ¬ BodySatisfiesEntry (v2026ConcreteExecModelWithUnsafe isUnsafe)
@@ -5132,7 +5162,7 @@ theorem refute_bodySatisfiesEntry_of_execPanic_postUnwind
     (hArgsTy : argsMatchCalleeParamTys body args)
     (hRoot : RootEntryMemoryFor body mem₀)
     (hBehPre : e.contract.behaviorPre (args, mem₀))
-    (hExec : execMirConcreteWithCallees fuel body prog.callees args mem₀ =
+    (hExec : execMirConcreteWithCallees fuel body prog.effectiveCallees args mem₀ =
       .panicked tr)
     (hBad : ¬ e.contract.postUnwind (args, mem₀) mBad) :
     ¬ BodySatisfiesEntry v2026ConcreteExecModel prog defId gaps body e :=
@@ -5156,7 +5186,7 @@ theorem refute_bodySatisfiesEntry_of_execAbort_withUnsafe
     (hSafePre : isUnsafe body = true → e.contract.safetyPre (args, mem₀))
     (hBehPre : e.contract.behaviorPre (args, mem₀))
     (hNoAbort : e.contract.effects.noAbort = true)
-    (hExec : execMirConcreteWithCallees fuel body prog.callees args mem₀ =
+    (hExec : execMirConcreteWithCallees fuel body prog.effectiveCallees args mem₀ =
       .aborted tr) :
     ¬ BodySatisfiesEntry (v2026ConcreteExecModelWithUnsafe isUnsafe)
         prog defId gaps body e := by
@@ -5190,7 +5220,7 @@ theorem refute_bodySatisfiesEntry_of_execAbort
     (hRoot : RootEntryMemoryFor body mem₀)
     (hBehPre : e.contract.behaviorPre (args, mem₀))
     (hNoAbort : e.contract.effects.noAbort = true)
-    (hExec : execMirConcreteWithCallees fuel body prog.callees args mem₀ =
+    (hExec : execMirConcreteWithCallees fuel body prog.effectiveCallees args mem₀ =
       .aborted tr) :
     ¬ BodySatisfiesEntry v2026ConcreteExecModel prog defId gaps body e :=
   refute_bodySatisfiesEntry_of_execAbort_withUnsafe (isUnsafe := fun _ => false)
@@ -5213,7 +5243,7 @@ theorem refute_bodySatisfiesEntry_of_execAbort_postAbort_withUnsafe
     (hRoot : RootEntryMemoryFor body mem₀)
     (hSafePre : isUnsafe body = true → e.contract.safetyPre (args, mem₀))
     (hBehPre : e.contract.behaviorPre (args, mem₀))
-    (hExec : execMirConcreteWithCallees fuel body prog.callees args mem₀ =
+    (hExec : execMirConcreteWithCallees fuel body prog.effectiveCallees args mem₀ =
       .aborted tr)
     (hBad : ¬ e.contract.postAbort (args, mem₀) mBad) :
     ¬ BodySatisfiesEntry (v2026ConcreteExecModelWithUnsafe isUnsafe)
@@ -5245,7 +5275,7 @@ theorem refute_bodySatisfiesEntry_of_execAbort_postAbort
     (hArgsTy : argsMatchCalleeParamTys body args)
     (hRoot : RootEntryMemoryFor body mem₀)
     (hBehPre : e.contract.behaviorPre (args, mem₀))
-    (hExec : execMirConcreteWithCallees fuel body prog.callees args mem₀ =
+    (hExec : execMirConcreteWithCallees fuel body prog.effectiveCallees args mem₀ =
       .aborted tr)
     (hBad : ¬ e.contract.postAbort (args, mem₀) mBad) :
     ¬ BodySatisfiesEntry v2026ConcreteExecModel prog defId gaps body e :=
@@ -5480,7 +5510,7 @@ theorem spec_distinguishes_mutant
     (retVal', mem₁') ≠ (wGood.retVal, wGood.mem₁) ∧
     (∀ (prog : ConcreteMirProgram) (defId : Nat) (gaps : List DisclosedGap)
        (e : VerifiedEntry Nat (List Value × Memory) Value Memory),
-      prog.callees = callees →
+      prog.effectiveCallees = callees →
       Trusted.Sequence.get? prog.bodies defId = some bodyMut →
       (∀ q, pre q.1 q.2 → e.contract.behaviorPre q) →
       (∀ q r m, e.contract.postReturn q r m → post q.1 q.2 r m) →
@@ -5501,7 +5531,7 @@ theorem spec_distinguishes_mutant
     hNe, ?_⟩
   intro prog defId gaps e hCallees hGet hPreImp hPostImp
   have hExecProg :
-      execMirConcreteWithCallees fuelMut bodyMut prog.callees
+      execMirConcreteWithCallees fuelMut bodyMut prog.effectiveCallees
         wGood.args wGood.mem₀ = .returned retVal' mem₁' trMut := by
     rw [hCallees]
     exact hExecMut
@@ -5694,7 +5724,7 @@ theorem ambient_frame_non_vacuity_of_mutant
     ¬ AmbientMemoryInsensitive pre post ∧
     (∀ (prog : ConcreteMirProgram) (defId : Nat) (gaps : List DisclosedGap)
        (e : VerifiedEntry Nat (List Value × Memory) Value Memory),
-      prog.callees = callees →
+      prog.effectiveCallees = callees →
       Trusted.Sequence.get? prog.bodies defId = some bodyMut →
       (∀ q, pre q.1 q.2 → e.contract.behaviorPre q) →
       (∀ q r m, e.contract.postReturn q r m → post q.1 q.2 r m) →
@@ -5805,7 +5835,7 @@ theorem ambient_frame_exact_kills_mutant {α : Type}
     bodyMut ≠ bodyGood ∧
     (∀ (prog : ConcreteMirProgram) (defId : Nat) (gaps : List DisclosedGap)
        (e : VerifiedEntry Nat (List Value × Memory) Value Memory),
-      prog.callees = callees →
+      prog.effectiveCallees = callees →
       Trusted.Sequence.get? prog.bodies defId = some bodyMut →
       (∀ q, pre q.1 q.2 → e.contract.behaviorPre q) →
       (∀ q r m, e.contract.postReturn q r m → post q.1 q.2 r m) →
@@ -6057,7 +6087,7 @@ theorem kani5238_dropped_clause_adequacy_gap
     bodyMut ≠ bodyGood ∧
     (∀ (prog : ConcreteMirProgram) (defId : Nat) (gaps : List DisclosedGap)
        (e : VerifiedEntry Nat (List Value × Memory) Value Memory),
-      prog.callees = callees →
+      prog.effectiveCallees = callees →
       Trusted.Sequence.get? prog.bodies defId = some bodyMut →
       (∀ q, pre q.1 q.2 → e.contract.behaviorPre q) →
       (∀ q r m, e.contract.postReturn q r m →
@@ -6905,7 +6935,7 @@ theorem refute_bodySatisfiesEntry_of_diverges_withUnsafe
     {body : CapturedMir}
     {pre : List Value → Memory → Prop}
     {e : VerifiedEntry Nat (List Value × Memory) Value Memory}
-    (w : ConcreteDivergeWitness body prog.callees pre)
+    (w : ConcreteDivergeWitness body prog.effectiveCallees pre)
     (hGet : Trusted.Sequence.get? prog.bodies defId = some body)
     (hSafePre : isUnsafe body = true → e.contract.safetyPre (w.args, w.mem₀))
     (hBehPre : e.contract.behaviorPre (w.args, w.mem₀))
@@ -6930,7 +6960,7 @@ theorem refute_bodySatisfiesEntry_of_diverges
     {body : CapturedMir}
     {pre : List Value → Memory → Prop}
     {e : VerifiedEntry Nat (List Value × Memory) Value Memory}
-    (w : ConcreteDivergeWitness body prog.callees pre)
+    (w : ConcreteDivergeWitness body prog.effectiveCallees pre)
     (hGet : Trusted.Sequence.get? prog.bodies defId = some body)
     (hBehPre : e.contract.behaviorPre (w.args, w.mem₀))
     (hTerm : e.contract.effects.terminates = true) :

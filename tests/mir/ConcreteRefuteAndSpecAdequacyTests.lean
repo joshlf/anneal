@@ -88,29 +88,34 @@ Exercises `Anneal.Diag.ConcreteRefuteV2026` over genuine `V2026_06_01`
      callee-mutant `EnvelopeTheorem` refutation.
    - Counterexample realism & memory hygiene: proves tampered immutable statics,
      corrupted mutable-static metadata (flipped `mutability`, truncated `bytes`,
-     altered `align`), tampered/missing linked-callee statics, phantom borrow
-     protectors colliding with `RetagKind.fnEntry`, future/self `parentTag`,
-     zero `nextTag`/`nextProtector`, and smuggled `exposedAllocIds` are all
-     rejected, while legitimate mutable-static byte updates are admitted; plus
-     general `ModularClaim` refutation on branching (`MirObsE`) and faulting
-     bodies.
+     altered `align`), tampered/missing linked-callee statics, phantom future
+     borrow protectors colliding with `RetagKind.fnEntry`, cyclic/future
+     `parentTag` (enforcing strict creation-order DAG `0 < p < b.tag`), zero
+     `nextTag`/`nextProtector`, and fabricated `exposedAllocIds` are all
+     rejected, while legitimate mutable-static byte updates, historical
+     returned-call protectors (`0 < p < nextProtector`), legitimately exposed
+     global `allocId = 0`, self-recursive crates, and mutually-linked multi-body
+     crates (`linkCrateBodies := true`) are admitted; plus general `ModularClaim`
+     refutation on branching (`MirObsE`) and faulting bodies.
 6. **Self-Tested Trailing `run_cmd` Axiom, Hygiene & Transitive-Source Gate**:
    - Kernel-replays every constant of BOTH modules in a fresh environment built
      from each module's own imports (`Lean.Kernel.Environment.replay`), verifying
      zero shadowed base constants, zero dropped entries, and post-replay
      presence in the returned `Kernel.Environment`, so a declaration admitted
      under `set_option debug.skipKernelTC true` cannot pass.
-   - Rejects ANY command placed after this trailing gate (source-position
-     check: the gate summary marker occurs exactly once and only the closing
-     `end` follows it), so no declaration can escape the audit.
-   - Self-tests 24 independent detectors (including real `withoutModifyingEnv`
+   - Rejects ANY command or same-line statement placed after this trailing gate
+     (source-position check: the gate summary marker occurs exactly once on an
+     uncommented line with nothing after its closing quote and only the closing
+     `end` following it), so no declaration or `; liftCoreM <| addDecl ...` can
+     escape the audit.
+   - Self-tests 27 independent detectors (including real `withoutModifyingEnv`
      + `addDecl` + `auditConst` probes for `sorryAx`, `Lean.ofReduceNat`,
      `Lean.ofReduceBool`, `Lean.trustCompiler`, real `V2026_08_01`
-     `checkNoLeanModule` probe, `replayConstMapInto` ill-typed and shadowed-base
-     probes, and strict AST-type-checked `isGeneratedThmIn` tested against real
-     `addDecl` spoof theorems including `clampAddGood.eq_1 : clampAddGood = clampAddGood`,
-     `.eq_def`, `.congr_eq_1`, `Prop`-ctor `.injEq`/`.sizeOf_spec`, 0-ary ctor
-     `.injEq`, fake `.brecOn`, and unreferenced `._proof_99`) with exact
+     `checkNoLeanModule` probe, strict zero-`Lean.*` non-`injEq` probe,
+     `replayConstMapInto` ill-typed and shadowed-base probes, trailing-gate
+     same-line / after-gate / commented-marker / duplicate-marker probes, and
+     strict AST-type-checked `isGeneratedThmIn` rejecting both `: True` and
+     `clampAddGood.eq_1 : clampAddGood = clampAddGood` spoofs) with exact
      diagnostic fragments.
    - Audits every constant of `Anneal.Diag.ConcreteRefuteV2026` and this test
      module (including `Diverges`-pruned `Lean.Order.*` checks on BOTH modules),
@@ -4049,27 +4054,53 @@ def castForgedExposedAddr : CapturedMir :=
 def smuggledExposedMem : Memory :=
   { emptyMemory with exposedAllocIds := [1] }
 
+/-- Legitimate post-prior-call memory: tag `3` retains an inactive historical
+protector `some 1` while `nextProtector := 2` (`0 < 1 < 2`) and
+`activeProtectors := []`. Must be ADMITTED (not over-restricted!). -/
+def historicalProtectorMem : Memory :=
+  { phantomProtectorMem with nextProtector := 2 }
+
+/-- Legitimate memory where global `allocId = 0` (`static ANSWER`) was exposed
+before entry (`0 ∈ globals`). Must be ADMITTED (not over-restricted!). -/
+def exposedGlobalZeroMem : Memory :=
+  { initMemoryOfBody readStaticAnswer with exposedAllocIds := [0] }
+
 def futureParentTagMem : Memory :=
   { cleanSiblingBorrowMem with
     borrows := [
       { tag := 1, targetLocal := 3, targetProjection := [], perm := .unique,
         protector := none, parentTag := some 4, targetFrameDepth := 0, allocDead := false } ] }
 
+/-- 2-node `parentTag` cycle (`tag 1 -> parentTag := some 2`,
+`tag 2 -> parentTag := some 1`): violates strict creation-order DAG `0 < p < tag`. -/
+def cyclicParentTagMem : Memory :=
+  { cleanSiblingBorrowMem with
+    borrows := [
+      { tag := 1, targetLocal := 3, targetProjection := [], perm := .unique,
+        protector := none, parentTag := some 2, targetFrameDepth := 0, allocDead := false },
+      { tag := 2, targetLocal := 4, targetProjection := [], perm := .unique,
+        protector := none, parentTag := some 1, targetFrameDepth := 0, allocDead := false } ] }
+
 def zeroNextTagMem : Memory := { emptyMemory with nextTag := 0 }
 def zeroNextProtMem : Memory := { emptyMemory with nextProtector := 0 }
 
-/-- Test 30: hardened `RootEntryMemory` closes phantom borrow protectors,
-smuggled `exposedAllocIds`, future/self `parentTag`, and zero
-`nextTag`/`nextProtector` (pure `[propext]`):
-- on `cleanSiblingBorrowMem`, `retagOtherThenReadTarget` legally freezes
-  unprotected tag `3` and returns `42`, and passes `RootEntryMemoryFor`;
-- on `phantomProtectorMem`, `RetagKind.fnEntry` on unrelated `_2` allocates
-  `protId = 1`, activating tag `3`'s phantom protector and turning the legal
-  read into `.faulted .ub []`; hardened `RootEntryMemory` rejects it;
+/-- Test 30: exact operational `RootEntryMemory` invariants — rejects phantom
+future borrow protectors, fabricated `exposedAllocIds`, future/cyclic `parentTag`
+(including 2-cycles), and zero `nextTag`/`nextProtector`, WITHOUT over-restricting
+legitimate historical returned-call protectors (`0 < p < nextProtector`) or
+legitimately exposed global `allocId = 0` (pure `[propext]`):
+- on `cleanSiblingBorrowMem` AND `historicalProtectorMem` (`protector = some 1`,
+  `nextProtector = 2`), `retagOtherThenReadTarget` returns `42` and BOTH pass
+  `RootEntryMemoryFor`;
+- on `phantomProtectorMem` (`protector = some 1`, `nextProtector = 1`),
+  `RetagKind.fnEntry` allocates `protId = 1`, retroactively activating tag `3`'s
+  phantom protector and turning the legal read into `.faulted .ub []`;
+  `RootEntryMemory` rejects it;
 - `castForgedExposedAddr` returns provenance-less `.scalar ⟨65536, 8⟩` on
   `emptyMemory`, but fabricates `.ptr { allocId := 1, offsetBytes := 0 } 8` on
-  `smuggledExposedMem`; hardened `RootEntryMemory` rejects `smuggledExposedMem`,
-  `futureParentTagMem`, `zeroNextTagMem`, and `zeroNextProtMem`. -/
+  `smuggledExposedMem`; `RootEntryMemory` rejects `smuggledExposedMem`,
+  `futureParentTagMem`, `cyclicParentTagMem`, `zeroNextTagMem`, and
+  `zeroNextProtMem`, while admitting `exposedGlobalZeroMem`. -/
 theorem test_phantom_borrow_protector_future_parentTag_and_exposedAllocIds_blocked :
     let retagArgs : List Value :=
       [.ptr { allocId := 1, offsetBytes := 0 } 8,
@@ -4077,6 +4108,9 @@ theorem test_phantom_borrow_protector_future_parentTag_and_exposedAllocIds_block
     (∃ m₁, execMirConcreteWithCallees 8 retagOtherThenReadTarget [] retagArgs
         cleanSiblingBorrowMem = .returned (u32Val 42) m₁ []) ∧
     RootEntryMemoryFor retagOtherThenReadTarget cleanSiblingBorrowMem ∧
+    (∃ m₁, execMirConcreteWithCallees 8 retagOtherThenReadTarget [] retagArgs
+        historicalProtectorMem = .returned (u32Val 42) m₁ []) ∧
+    RootEntryMemoryFor retagOtherThenReadTarget historicalProtectorMem ∧
     execMirConcreteWithCallees 8 retagOtherThenReadTarget [] retagArgs
         phantomProtectorMem = .faulted .ub [] ∧
     ¬ RootEntryMemory phantomProtectorMem ∧
@@ -4084,8 +4118,10 @@ theorem test_phantom_borrow_protector_future_parentTag_and_exposedAllocIds_block
       .returned (.scalar { bits := 65536, sizeBytes := 8 }) emptyMemory [] ∧
     execMirConcreteWithCallees 8 castForgedExposedAddr [] [] smuggledExposedMem =
       .returned (.ptr { allocId := 1, offsetBytes := 0 } 8) smuggledExposedMem [] ∧
+    RootEntryMemory exposedGlobalZeroMem ∧
     ¬ RootEntryMemory smuggledExposedMem ∧
     ¬ RootEntryMemory futureParentTagMem ∧
+    ¬ RootEntryMemory cyclicParentTagMem ∧
     ¬ RootEntryMemory zeroNextTagMem ∧
     ¬ RootEntryMemory zeroNextProtMem := by
   have hCleanRet : ∃ m₁, execMirConcreteWithCallees 8 retagOtherThenReadTarget []
@@ -4093,11 +4129,18 @@ theorem test_phantom_borrow_protector_future_parentTag_and_exposedAllocIds_block
        .ptr { allocId := 2, offsetBytes := 0 } 8]
       cleanSiblingBorrowMem = .returned (u32Val 42) m₁ [] :=
     ⟨_, rfl⟩
+  have hHistRet : ∃ m₁, execMirConcreteWithCallees 8 retagOtherThenReadTarget []
+      [.ptr { allocId := 1, offsetBytes := 0 } 8,
+       .ptr { allocId := 2, offsetBytes := 0 } 8]
+      historicalProtectorMem = .returned (u32Val 42) m₁ [] :=
+    ⟨_, rfl⟩
   have hNotPhantom : ¬ RootEntryMemory phantomProtectorMem := by
     intro h; have h' : false = true := h.2.2.2.2.2.2.2.2.1; cases h'
   have hNotExposed : ¬ RootEntryMemory smuggledExposedMem := by
     intro h; have h' : false = true := h.2.2.2.2.2.2.2.2.2.2; cases h'
   have hNotFutureParent : ¬ RootEntryMemory futureParentTagMem := by
+    intro h; have h' : false = true := h.2.2.2.2.2.2.2.2.1; cases h'
+  have hNotCyclicParent : ¬ RootEntryMemory cyclicParentTagMem := by
     intro h; have h' : false = true := h.2.2.2.2.2.2.2.2.1; cases h'
   have hNotZeroTag : ¬ RootEntryMemory zeroNextTagMem := by
     intro h; have h' : false = true := h.2.2.2.2.2.2.1; cases h'
@@ -4105,7 +4148,11 @@ theorem test_phantom_borrow_protector_future_parentTag_and_exposedAllocIds_block
     intro h; have h' : false = true := h.2.2.2.2.2.2.2.1; cases h'
   exact ⟨hCleanRet,
     ⟨⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩, rfl, rfl, True.intro⟩,
-    rfl, hNotPhantom, rfl, rfl, hNotExposed, hNotFutureParent, hNotZeroTag, hNotZeroProt⟩
+    hHistRet,
+    ⟨⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩, rfl, rfl, True.intro⟩,
+    rfl, hNotPhantom, rfl, rfl,
+    ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩,
+    hNotExposed, hNotFutureParent, hNotCyclicParent, hNotZeroTag, hNotZeroProt⟩
 
 /-- Test 31: general `ModularClaim` refutation on branching observable (`MirObsE`)
 returns and UB-faulting bodies (`testQuotAllowed`, ZERO `Classical.choice`, ZERO
@@ -4148,29 +4195,195 @@ theorem test_modularClaim_refutes_branching_return_and_fault :
   exact ⟨hNotWrong, refute_modularVerificationResult_of_not_holds hNotWrong,
     hNotUb, refute_modularVerificationResult_of_not_holds hNotUb⟩
 
+/-! ### 5p. Self-Recursive & Mutually-Linked Multi-Body Crates (`linkCrateBodies := true`) -/
+
+/-- Genuine self-recursive `V2026_06_01` `CapturedMir` body:
+`fn sum_rec(n: u32) -> u32 { if n == 0 { 0 } else { n + sum_rec(n - 1) } }`. -/
+def countdownSumRec : CapturedMir :=
+  let recFnTy : Ty := { kind := .fnDef "crate::rec::sum_rec" [], layoutIdx := 0 }
+  let recFnOp : Operand := .constant { ty := recFnTy, val := .zeroSized }
+  mkBody "crate::rec::sum_rec" 1
+    [ mkDecl tyU32 (some "ret"),
+      mkDecl tyU32 (some "n"),
+      mkDecl tyU32 (some "n_minus_1"),
+      mkDecl tyU32 (some "sub") ]
+    [ mkBb []
+        (.switchInt (.copy (loc 1)) { branches := [(0, 1)], otherwise := 2 }),
+      mkBb [ mkStmt (.assign (loc 0) (.use (u32ConstOp 0))) ]
+        .return_,
+      mkBb [ mkStmt (.storageLive 2),
+             mkStmt (.assign (loc 2) (.binaryOp .sub (.copy (loc 1)) (u32ConstOp 1))),
+             mkStmt (.storageLive 3) ]
+        (.call recFnOp [.copy (loc 2)] (loc 3) (some 3) .continue_),
+      mkBb [ mkStmt (.assign (loc 0) (.binaryOp .add (.copy (loc 1)) (.copy (loc 3)))),
+             mkStmt (.storageDead 3),
+             mkStmt (.storageDead 2) ]
+        .return_ ]
+
+/-- Buggy self-recursive mutant: adds `n + 1 + sum_rec(n - 1)` instead of
+`n + sum_rec(n - 1)` (returns `5` instead of `3` on `n = 2`). -/
+def countdownSumRecMut : CapturedMir :=
+  let recFnTy : Ty := { kind := .fnDef "crate::rec::sum_rec" [], layoutIdx := 0 }
+  let recFnOp : Operand := .constant { ty := recFnTy, val := .zeroSized }
+  mkBody "crate::rec::sum_rec" 1
+    [ mkDecl tyU32 (some "ret"),
+      mkDecl tyU32 (some "n"),
+      mkDecl tyU32 (some "n_minus_1"),
+      mkDecl tyU32 (some "sub"),
+      mkDecl tyU32 (some "tmp") ]
+    [ mkBb []
+        (.switchInt (.copy (loc 1)) { branches := [(0, 1)], otherwise := 2 }),
+      mkBb [ mkStmt (.assign (loc 0) (.use (u32ConstOp 0))) ]
+        .return_,
+      mkBb [ mkStmt (.storageLive 2),
+             mkStmt (.assign (loc 2) (.binaryOp .sub (.copy (loc 1)) (u32ConstOp 1))),
+             mkStmt (.storageLive 3) ]
+        (.call recFnOp [.copy (loc 2)] (loc 3) (some 3) .continue_),
+      mkBb [ mkStmt (.storageLive 4),
+             mkStmt (.assign (loc 4) (.binaryOp .add (.copy (loc 1)) (u32ConstOp 1))),
+             mkStmt (.assign (loc 0) (.binaryOp .add (.copy (loc 4)) (.copy (loc 3)))),
+             mkStmt (.storageDead 4),
+             mkStmt (.storageDead 3),
+             mkStmt (.storageDead 2) ]
+        .return_ ]
+
+private theorem countdownSumRec_exec :
+    execMirConcreteWithCallees 32 countdownSumRec [countdownSumRec]
+      [u32Val 2] (initMemoryOfBody countdownSumRec) =
+    .returned (u32Val 3)
+      { initMemoryOfBody countdownSumRec with
+        callees := [countdownSumRec], activeCallee := some countdownSumRec }
+      [⟨.inr (.inl (.emit (.event 2))), PUnit.unit⟩,
+       ⟨.inr (.inl (.emit (.event 1))), PUnit.unit⟩,
+       ⟨.inr (.inl (.emit (.event 0))), PUnit.unit⟩] := rfl
+
+private theorem countdownSumRecMut_exec :
+    execMirConcreteWithCallees 32 countdownSumRecMut [countdownSumRecMut]
+      [u32Val 2] (initMemoryOfBody countdownSumRecMut) =
+    .returned (u32Val 5)
+      { initMemoryOfBody countdownSumRecMut with
+        callees := [countdownSumRecMut], activeCallee := some countdownSumRecMut }
+      [⟨.inr (.inl (.emit (.event 2))), PUnit.unit⟩,
+       ⟨.inr (.inl (.emit (.event 1))), PUnit.unit⟩,
+       ⟨.inr (.inl (.emit (.event 0))), PUnit.unit⟩] := rfl
+
+/-- Test 32: `ConcreteMirProgram.linkCrateBodies := true` closes the
+self-recursion & mutually-linked multi-body crate completeness gap WITHOUT
+reopening split-brain callee spoofing (pure `[propext]`):
+- self-recursive `countdownSumRec` in `{ bodies := [countdownSumRec], linkCrateBodies := true }`
+  has `programAdmitted = true`, executes inline across 3 recursive call frames
+  (`n = 2 -> 1 -> 0`) to return `3`, and constructs a `ConcreteAdmitWitness` +
+  `NonVacuousEntry`;
+- buggy self-recursive `countdownSumRecMut` returns `5` and refutes
+  `BodySatisfiesEntry` + `EnvelopeTheorem` on `v2026ConcreteExecModel`;
+- mutually-linked 2-body crate `{ bodies := [callerCallHelper, helperStepGood], linkCrateBodies := true }`
+  has `programAdmitted = true` and resolves `helperStepGood` inline via
+  `effectiveCallees` with zero duplication in `callees`;
+- split-brain spoofing `{ bodies := [callerCallHelper, helperStepMut], callees := [helperStepGood], linkCrateBodies := true }`
+  STILL fails `programAdmitted = false` (`¬ EnvelopeTheorem`). -/
+theorem test_self_recursive_and_mutually_linked_crate_programs :
+    let gaps : List DisclosedGap := [.unbridgedSemantics "v2026_06_01_concrete_mir"]
+    let recProgGood : ConcreteMirProgram :=
+      { bodies := [countdownSumRec], callees := [], linkCrateBodies := true }
+    let recProgMut : ConcreteMirProgram :=
+      { bodies := [countdownSumRecMut], callees := [], linkCrateBodies := true }
+    let mutualProg : ConcreteMirProgram :=
+      { bodies := [callerCallHelper, helperStepGood], callees := [], linkCrateBodies := true }
+    let splitProg : ConcreteMirProgram :=
+      { bodies := [callerCallHelper, helperStepMut], callees := [helperStepGood], linkCrateBodies := true }
+    let recPre : List Value → Memory → Prop :=
+      fun a m => a = [u32Val 2] ∧ m = initMemoryOfBody countdownSumRec
+    let recPost : List Value → Memory → Value → Memory → Prop :=
+      fun _ _ r _ => r = u32Val 3
+    let recEntry : VerifiedEntry Nat (List Value × Memory) Value Memory :=
+      { identity := "crate::rec::sum_rec"
+        sig := 1
+        contract :=
+          { behaviorPre := fun q => recPre q.1 q.2
+            postReturn := fun q r m => recPost q.1 q.2 r m
+            effects := { terminates := true, noUnwind := true, noAbort := true } } }
+    v2026ConcreteExecModel.programAdmitted recProgGood = true ∧
+    (∃ m₁ tr, execMirConcreteWithCallees 32 countdownSumRec recProgGood.effectiveCallees
+        [u32Val 2] (initMemoryOfBody countdownSumRec) = .returned (u32Val 3) m₁ tr) ∧
+    NonVacuousEntry v2026ConcreteExecModel countdownSumRec (fun q => recPre q.1 q.2) ∧
+    (∃ m₁ tr, execMirConcreteWithCallees 32 countdownSumRecMut recProgMut.effectiveCallees
+        [u32Val 2] (initMemoryOfBody countdownSumRecMut) = .returned (u32Val 5) m₁ tr) ∧
+    ¬ EnvelopeTheorem (mkEnvelope v2026ConcreteExecModel recProgMut
+        [recEntry] [] [] [.forallSafety, .termination] gaps) ∧
+    v2026ConcreteExecModel.programAdmitted mutualProg = true ∧
+    (∃ m₁, execMirConcreteWithCallees 16 callerCallHelper mutualProg.effectiveCallees
+        [u32Val 41] (initMemoryOfBody callerCallHelper) = .returned (u32Val 42) m₁ []) ∧
+    v2026ConcreteExecModel.programAdmitted splitProg = false ∧
+    (∀ entries stubs refs shapes gaps',
+      ¬ EnvelopeTheorem (mkEnvelope v2026ConcreteExecModel splitProg entries stubs refs shapes gaps')) := by
+  intro gaps recProgGood recProgMut mutualProg splitProg recPre recPost recEntry
+  let wGood : ConcreteAdmitWitness countdownSumRec [countdownSumRec] recPre recPost :=
+    { fuel := 32
+      args := [u32Val 2]
+      mem₀ := initMemoryOfBody countdownSumRec
+      retVal := u32Val 3
+      mem₁ := { initMemoryOfBody countdownSumRec with
+                callees := [countdownSumRec], activeCallee := some countdownSumRec }
+      trace := [⟨.inr (.inl (.emit (.event 2))), PUnit.unit⟩,
+                ⟨.inr (.inl (.emit (.event 1))), PUnit.unit⟩,
+                ⟨.inr (.inl (.emit (.event 0))), PUnit.unit⟩]
+      h_wf := rfl
+      h_callees_wf := rfl
+      h_arity := rfl
+      h_args_ty := ⟨u32Val_valid rfl, True.intro⟩
+      h_root := ⟨rootEntryMemoryFor_initMemoryOfBody rfl True.intro, ⟨True.intro, True.intro⟩⟩
+      h_pre := ⟨rfl, rfl⟩
+      h_exec := countdownSumRec_exec
+      h_post := rfl }
+  have hNotSatMut :
+      ¬ BodySatisfiesEntry v2026ConcreteExecModel recProgMut 0 gaps
+          countdownSumRecMut recEntry :=
+    refute_bodySatisfiesEntry_of_execReturn (prog := recProgMut) (defId := 0) (fuel := 32)
+      (args := [u32Val 2]) (mem₀ := initMemoryOfBody countdownSumRecMut)
+      (retVal' := u32Val 5)
+      (mem₁' := { initMemoryOfBody countdownSumRecMut with
+                  callees := [countdownSumRecMut], activeCallee := some countdownSumRecMut })
+      (tr := [⟨.inr (.inl (.emit (.event 2))), PUnit.unit⟩,
+              ⟨.inr (.inl (.emit (.event 1))), PUnit.unit⟩,
+              ⟨.inr (.inl (.emit (.event 0))), PUnit.unit⟩])
+      rfl rfl rfl ⟨u32Val_valid rfl, True.intro⟩
+      (rootEntryMemoryFor_initMemoryOfBody rfl True.intro) ⟨rfl, rfl⟩ countdownSumRecMut_exec
+      (fun hEq => u32Val_ne_of_beq_false (a := 5) (b := 3) rfl hEq)
+  have hNotEnvMut :
+      ¬ EnvelopeTheorem (mkEnvelope v2026ConcreteExecModel recProgMut
+          [recEntry] [] [] [.forallSafety, .termination] gaps) :=
+    refute_envelopeTheorem_of_no_bodySatisfiesEntry (List.Mem.head _) ⟨hNotSatMut, True.intro⟩
+  exact ⟨rfl, ⟨_, _, countdownSumRec_exec⟩, no_vacuous_precondition_v2026 wGood,
+    ⟨_, _, countdownSumRecMut_exec⟩, hNotEnvMut, rfl, ⟨_, rfl⟩, rfl,
+    (fun _ _ _ _ _ => not_envelopeTheorem_of_programAdmitted_false rfl)⟩
+
 /-! ## 6. Self-Tested Trailing `run_cmd` Axiom, Hygiene & Transitive-Source Gate
 
 Kernel-replays EVERY constant of BOTH `Anneal.Diag.ConcreteRefuteV2026` AND this
 test module into fresh import environments via `Lean.Kernel.Environment.replay`
 (checking zero shadowed base constants, zero dropped entries, and post-replay
-presence in the returned `Kernel.Environment`), self-tests 24 independent
-detectors with exact diagnostic fragments (`Classical.choice`, real
-`withoutModifyingEnv`+`addDecl`+`auditConst` probes for `sorryAx`,
-`Lean.ofReduceNat`, `Lean.ofReduceBool`, and `Lean.trustCompiler`, unsafe-rec
-companion name, sparse-cases body reference, `Quot.sound` under `propextOnly`,
-`unsafe`, `opaque`/`partial`, `axiom`, unauthorized `Quot.sound` transitive
-source, unauthorized `Classical.choice` transitive source, `Lean`-module
-transitive leak, unpinned `Lean`-prefixed constants (`Lean.reduceBool`, and
-`Lean.Order.*` outside `Trusted.ITree.Diverges`), direct `checkNoLeanModule`
-foreign-dialect probe (`Trusted.Rustc.V2026_08_01.MirSemantics.stepMirFn`),
+presence in the returned `Kernel.Environment`), enforces trailing-gate integrity
+(exact single uncommented gate summary marker, zero trailing tokens on the
+marker's line after its closing quote, and strictly the closing `end` afterward),
+self-tests 27 independent detectors with exact diagnostic fragments
+(`Classical.choice`, real `withoutModifyingEnv`+`addDecl`+`auditConst` probes
+for `sorryAx`, `Lean.ofReduceNat`, `Lean.ofReduceBool`, and `Lean.trustCompiler`,
+unsafe-rec companion name, sparse-cases body reference, `Quot.sound` under
+`propextOnly`, `unsafe`, `opaque`/`partial`, `axiom`, unauthorized `Quot.sound`
+transitive source, unauthorized `Classical.choice` transitive source,
+`Lean`-module transitive leak, unpinned `Lean`-prefixed constants
+(`Lean.reduceBool`, `Lean.Order.*` outside `Trusted.ITree.Diverges`, and
+`Lean.injEq_helper` outside compiler-generated `*.injEq` theorems), direct
+`checkNoLeanModule` foreign-dialect probe (`Trusted.Rustc.V2026_08_01.MirSemantics.stepMirFn`),
 non-thin allowlist entries, strict AST-type-checked generated-theorem classifier
 with real `addDecl` spoof probes including `clampAddGood.eq_1 : clampAddGood = clampAddGood`,
-and `replayConstMapInto` ill-typed + shadowed-base probes), then audits EVERY
-declaration of `Anneal.Diag.ConcreteRefuteV2026` AND this test module (including
-`Diverges`-pruned `Lean.Order.*` checks on BOTH modules), O(V+E)
-`allowOpaque := true` transitive-source isolation, statement-level inheritance
-of every allowlisted non-`propext` axiom, the pinned `V2026_06_01` dialect, and
-exact user-theorem coverage bijections. -/
+`replayConstMapInto` ill-typed + shadowed-base probes, and trailing-gate
+after-gate / duplicate-marker / same-line-code / commented-marker probes), then
+audits EVERY declaration of `Anneal.Diag.ConcreteRefuteV2026` AND this test
+module (including strict zero-`Lean.*` non-`injEq` `Diverges`-pruned checks on
+BOTH modules), O(V+E) `allowOpaque := true` transitive-source isolation,
+statement-level inheritance of every allowlisted non-`propext` axiom, the pinned
+`V2026_06_01` dialect, and exact user-theorem coverage bijections. -/
 
 open Lean Elab Command in
 run_cmd do
@@ -4338,9 +4551,13 @@ run_cmd do
   -- Transitive `Lean`-module / `Lean`-prefix / foreign-dialect audit. `stops`
   -- prunes the BFS; `allowOrder` additionally admits `Lean.Order.*` constants of
   -- `Init.Internal.Order.Basic` (reachable ONLY through the `coinductive_fixpoint`
-  -- inside `Trusted.ITree.Diverges`).
+  -- inside `Trusted.ITree.Diverges`); `allowInjEq` additionally admits
+  -- `Init.Core`'s `Lean.injEq_helper` (reachable ONLY through compiler-generated
+  -- `*.injEq` theorems). With `allowOrder := false` and `allowInjEq := false`,
+  -- strictly ZERO `Lean`-prefixed constants of any kind are permitted.
   let checkNoLeanModule (loc : String) (roots : Array Name) (stops : NameSet)
-      (allowOrder : Bool) : CommandElabM (Nat × List Name) := do
+      (allowOrder : Bool) (allowInjEq : Bool := true) :
+      CommandElabM (Nat × List Name) := do
     let mut vis : NameSet := {}
     let mut q : Array Name := roots
     let mut i : Nat := 0
@@ -4357,11 +4574,12 @@ run_cmd do
           throwError "audit: Lean-module dependency {cur} (from {mname}) in {loc}"
         if isForeignDialect mname then
           throwError "audit: foreign-dialect dependency {cur} (from {mname}) in {loc}"
-        if cur.getRoot == `Lean && !leanPrefixAllowed.contains cur then
+        if cur.getRoot == `Lean then
+          let isInj : Bool := allowInjEq && leanPrefixAllowed.contains cur
           let isOrder : Bool :=
             allowOrder && mname == `Init.Internal.Order.Basic &&
               (`Lean.Order).isPrefixOf cur
-          unless isOrder do
+          unless isInj || isOrder do
             throwError "audit: unpinned Lean-prefixed dependency {cur} (from {mname}) in {loc}"
       if let some ci := env.find? cur then
         let deps := ci.type.getUsedConstants ++
@@ -4635,20 +4853,29 @@ run_cmd do
     let _ ← replayConstMapInto "self-test" theoryBase #[(``Trusted.ITree.Diverges, divCi)]
     pure ()
   -- Trailing-position check: this gate only audits constants that exist when
-  -- it runs, so ANY command placed after it (a theorem proved with
-  -- `Classical.em`, a `debug.skipKernelTC` theorem, ...) would escape every
+  -- it runs, so ANY command placed after it (or ANY same-line `; ...` statement
+  -- appended after the `logInfo` call on the marker line!) would escape every
   -- check above. The gate summary marker must occur exactly once in the source
-  -- and be followed only by the closing `end` of the namespace. The marker is
-  -- assembled from pieces so this check's own code does not contain it.
+  -- on an uncommented line, with zero trailing tokens after its closing quote
+  -- on that line, and followed ONLY by the closing `end` of the namespace.
   let gateMarker : String := "GATE " ++ "PASSED: " ++ "selfTests="
   let closingEnd : String := "end " ++ "Anneal.Mir.ConcreteRefuteAndSpecAdequacyTests"
   let checkNothingAfterGate (src : String) : CommandElabM Unit := do
     let parts := src.splitOn gateMarker
     if parts.length != 2 then
       throwError "audit: gate summary marker must occur exactly once (found {parts.length - 1})"
+    let beforeMarker := parts.head!
+    let markerLinePrefix := (beforeMarker.splitOn "\n").getLast!
+    let trimmedPrefix := markerLinePrefix.trimAscii.toString
+    if !trimmedPrefix.startsWith "logInfo m!\"" || (trimmedPrefix.splitOn "\"").length != 2 then
+      throwError "audit: malformed or commented-out gate summary line"
     let afterMarker := parts.getLast!
-    let afterLine := (afterMarker.splitOn "\n").drop 1
-    let rest := "\n".intercalate afterLine
+    let afterLines := afterMarker.splitOn "\n"
+    let markerLineTail := afterLines.head!
+    let quoteParts := markerLineTail.splitOn "\""
+    if quoteParts.length != 2 || quoteParts.getLast!.trimAscii.toString != "" then
+      throwError "audit: trailing tokens on gate summary line escape the audit"
+    let rest := "\n".intercalate (afterLines.drop 1)
     unless rest.trimAscii.toString == closingEnd do
       throwError "audit: commands after the trailing gate escape the audit"
   expectThrow "declaration after the trailing gate" "escape the audit"
@@ -4661,9 +4888,20 @@ run_cmd do
       ("run_cmd do\n  logInfo m!\"" ++ gateMarker ++ "1\"\n" ++
         "theorem afterGate : True := trivial\n" ++
         "run_cmd Lean.logInfo m!\"" ++ gateMarker ++ "2\"\n" ++ closingEnd ++ "\n"))
+  expectThrow "same-line statement after gate logInfo" "trailing tokens on gate summary line"
+    (checkNothingAfterGate
+      ("run_cmd do\n  logInfo m!\"" ++ gateMarker ++ "1\"; liftCoreM (pure ())\n\n" ++
+        closingEnd ++ "\n"))
+  expectThrow "commented-out gate summary line" "commented-out gate summary line"
+    (checkNothingAfterGate
+      ("run_cmd do\n  -- logInfo m!\"" ++ gateMarker ++ "1\"\n\n" ++
+        closingEnd ++ "\n"))
+  expectThrow "Lean.injEq_helper outside *.injEq" "unpinned Lean-prefixed dependency" do
+    let _ ← checkNoLeanModule "self-test" #[`Lean.injEq_helper] {} false false
+    pure ()
   checkNothingAfterGate (← getFileMap).source
-  if (← selfTestCount.get) != 24 then
-    throwError "audit self-test: expected 24 detector self-tests, ran {← selfTestCount.get}"
+  if (← selfTestCount.get) != 27 then
+    throwError "audit self-test: expected 27 detector self-tests, ran {← selfTestCount.get}"
   -- Exact allowlists for `Anneal.Diag.ConcreteRefuteV2026`:
   let mirTreeQuotAllowed : List Name :=
     [ ``Anneal.Diag.ConcreteRefuteV2026.elim_cofix_unfold,
@@ -4949,17 +5187,24 @@ run_cmd do
       throwError "audit: stale totalClaimClassicalAllowed entry {cl}"
   if tPubUserPinned != theoryAllPublicPins.length then
     throwError "audit: ConcreteRefuteV2026 public theorem pin drift: {tPubUserPinned} != {theoryAllPublicPins.length}"
-  if tThm != 352 || tDef != 360 || tAux != 51 || tPrivZero != 33 then
+  if tThm != 352 || tDef != 362 || tAux != 51 || tPrivZero != 33 then
     throwError "audit: ConcreteRefuteV2026 count drift: thms={tThm}, defs={tDef}, aux={tAux}, privZero={tPrivZero}"
   -- Transitive audits over `Anneal.Diag.ConcreteRefuteV2026`:
   let (theoryVisited, transUnsafe) ←
     checkNoLeanModule "Anneal.Diag.ConcreteRefuteV2026" theoryConsts {} true
   unless transUnsafe.isEmpty do
     throwError "audit: ConcreteRefuteV2026 transitive unsafe_rec leak: {transUnsafe}"
-  -- With `Trusted.ITree.Diverges` pruned, ZERO `Lean.Order.*` constants remain.
+  -- With `Trusted.ITree.Diverges` pruned, ZERO `Lean.Order.*` constants remain;
+  -- and across ALL non-`*.injEq` constants, strictly ZERO `Lean`-prefixed
+  -- constants of any kind (including `Lean.injEq_helper`) exist.
   let (theoryVisitedNoDiverges, _) ←
     checkNoLeanModule "Anneal.Diag.ConcreteRefuteV2026 (Diverges pruned)"
-      theoryConsts cStopsAll false
+      theoryConsts cStopsAll false true
+  let theoryNonInj := theoryConsts.filter fun c =>
+    match c with | .str _ "injEq" => false | _ => true
+  let _ ←
+    checkNoLeanModule "Anneal.Diag.ConcreteRefuteV2026 (non-injEq, Diverges pruned)"
+      theoryNonInj cStopsAll false false
   -- Dialect pin: the concrete executor genuinely steps the `V2026_06_01` machine.
   if (findSourceLeak #[``Anneal.Diag.ConcreteRefuteV2026.execMirConcreteFromState] {}
       ``Trusted.Rustc.V2026_06_01.MirSemantics.stepMirFn).isNone then
@@ -4994,7 +5239,10 @@ run_cmd do
       ``wrapScalarBits_lt,
       ``rootMem_empty ]
   let testPropextPins : List Name :=
-    [ ``test_corrupt_mutable_static_spurious_ub_blocked,
+    [ ``countdownSumRec_exec,
+      ``countdownSumRecMut_exec,
+      ``test_self_recursive_and_mutually_linked_crate_programs,
+      ``test_corrupt_mutable_static_spurious_ub_blocked,
       ``test_interprocedural_callee_static_integrity_and_execModel_bridge,
       ``test_phantom_borrow_protector_future_parentTag_and_exposedAllocIds_blocked,
       ``test_tampered_immutable_static_is_not_a_valid_entry,
@@ -5086,7 +5334,7 @@ run_cmd do
       throwError "audit: stale testClassicalAllowed entry {cl}"
   if testUserPinned != testAllPins.length then
     throwError "audit: test user theorem pin drift: {testUserPinned} != {testAllPins.length}"
-  if testThms != 148 || testDefs != 157 || testAux != 0 then
+  if testThms != 151 || testDefs != 162 || testAux != 0 then
     throwError "audit: test count drift: thms={testThms}, defs={testDefs}, aux={testAux}"
   for q in testQuotAllowed do
     checkThinWrapper "ConcreteRefuteAndSpecAdequacyTests" "Quot.sound" q
@@ -5098,11 +5346,12 @@ run_cmd do
     checkNoLeanModule "ConcreteRefuteAndSpecAdequacyTests" testRoots {} true
   unless testTransUnsafe.isEmpty do
     throwError "audit: test transitive unsafe_rec leak: {testTransUnsafe}"
-  -- With `Trusted.ITree.Diverges` pruned, ZERO `Lean.Order.*` constants remain
-  -- in the test module either.
+  -- With `Trusted.ITree.Diverges` pruned, strictly ZERO `Lean`-prefixed
+  -- constants of any kind (neither `Lean.Order.*` nor `Lean.injEq_helper`)
+  -- remain in the test module either.
   let (testVisitedNoDiverges, _) ←
-    checkNoLeanModule "ConcreteRefuteAndSpecAdequacyTests (Diverges pruned)"
-      testRoots cStopsAll false
+    checkNoLeanModule "ConcreteRefuteAndSpecAdequacyTests (Diverges pruned, zero Lean.*)"
+      testRoots cStopsAll false false
   checkTransitiveSource "ConcreteRefuteAndSpecAdequacyTests" "Quot.sound"
     testRoots qStopsAll ``Quot.sound
   checkTransitiveSource "ConcreteRefuteAndSpecAdequacyTests (non-ModularClaim)" "Quot.sound"
