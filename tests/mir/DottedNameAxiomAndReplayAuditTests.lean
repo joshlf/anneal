@@ -101,6 +101,7 @@ FIXTURES = [
     ("v2_decl_prooffake", "Proof.DeclProofFake", "def «Proof.Fake» : Nat := 1\n", []),
     ("v2_at_helper", "Proof.AtHelper", "private def mapped (xs : List Nat) : List Nat := xs.map (· + 1)\n"
      "def useMapped (xs : List Nat) : List Nat := mapped xs\n", []),
+    ("v2_at_kern_plain", "Proof.AtKernPlain", "def Foo._at_.bar : Nat := 1\n", []),
     ("v2_scalars", "Anneal.Scalars", f"namespace Anneal.Scalars\nnamespace {SCALARS_NS}\n"
      "def toBitVec (n : Nat) : Nat := n\ndef ofBitVec (n : Nat) : Nat := n\n"
      f"end {SCALARS_NS}\nend Anneal.Scalars\n", []),
@@ -116,6 +117,9 @@ FIXTURES = [
     ("v3_field_partial", "Proof.FieldPartial", "def digits (n : Nat) : List Char := n.toSubDigitsAux []\n", []),
     ("v3_honest_rec", "Proof.HonestRec", "def g4 : Nat → Nat\n  | 0 => 0\n  | n + 1 => g4 n + 1\n"
      "def g5 : Nat → Nat\n  | 0 => 1\n  | n + 1 => g5 n + 2\n", []),
+    ("v3_res_base", "ResBase.Mod", "def rf (n : Nat) : Nat := n + 1\n", []),
+    ("v3_res_a", "ResA.Mod", "import ResBase.Mod\ntheorem ta (n : Nat) : rf n = n + 1 := rf.eq_1 n\n", ["v3_res_base"]),
+    ("v3_res_b", "ResB.Mod", "import ResBase.Mod\ntheorem tb (n : Nat) : rf n = n + 1 := rf.eq_1 n\n", ["v3_res_base"]),
     ("v3_native", "Proof.Native", "axiom Proof.Native._native.ax_0 : false = true\n"
      "theorem nat0 : false = true := Proof.Native._native.ax_0\n", []),
     ("v3_native_mir", "Mir.Native", "axiom Mir.Native._native.ax_1 : true = true\n"
@@ -126,6 +130,9 @@ FIXTURES = [
     ("v4_mod_export", "Proof.ModExport", "module\npublic section\nexport Array (mapMUnsafe)\nend\n", []),
     ("v4_simp_spec", "Proof.SimpSpec", "attribute [simp] Lean.Syntax.atom.sizeOf_spec\n", []),
     ("v4_mod_simp", "Proof.ModSimp", "module\npublic section\nattribute [simp] Lean.Syntax.atom.sizeOf_spec\nend\n", []),
+    ("v4_inst_src", "Proof.InstSrc", "class MyCls (α : Type) where\n  val : Nat\n@[default_instance] instance instCls : MyCls Nat := ⟨0⟩\n", []),
+    ("v4_imp_std", "Proof.ImpStd", "import Std\ntheorem impStdT : True := trivial\n", []),
+    ("v4_imp_init_meta", "Proof.ImpInitMeta", "import Init.Meta\ntheorem impMetaT : True := trivial\n", []),
     ("v4_ptraddr", "Proof.PtrAddr", "def pa (x : Nat) : Nat := withPtrAddr x (fun _ => 0) (fun _ _ => rfl)\n", []),
     ("v4_dbg", "Proof.Dbg", "def dt (x : Nat) : Nat := dbgTrace \"hi\" fun _ => x\n", []),
     ("v4_println", "Proof.Println", "def io : IO Unit := IO.println \"x\"\n", []),
@@ -140,16 +147,22 @@ FIXTURES = [
     ("v4_mod_honest", "Proof.ModHonest", "module\npublic def pubF : Nat := 1\ndef privF : Nat := 2\n"
      "public theorem pubT : True := trivial\n@[simp] public theorem pubS : pubF = pubF := rfl\n", []),
     ("v4_auto", "Proof.Auto", "def fa (x : Nat := by exact 1) : Nat := x\n", []),
+    ("v4_auto_missing", "Proof.AutoMissing", "def missAuto : Type := autoParam Nat Lean.Syntax.missing\n", []),
+    ("vf_stub", "Trusted.VerificationResult", "namespace Trusted.VerificationResult\ninductive VerificationResult : Prop where | ok\nend Trusted.VerificationResult\n", []),
     ("vf_spoof_quot", "Verify.SpoofQuot", "import Proof.SpoofQuot\ntheorem Verify.SpoofQuot.verified : True := trivial\n", ["v1_spoof_quot"]),
     ("vf_spoof_choice", "Verify.SpoofChoice", "import Proof.SpoofChoice\ntheorem Verify.SpoofChoice.verified : True := trivial\n", ["v1_spoof_choice"]),
     ("vf_partial", "Verify.Part", "import Proof.Part\ntheorem Verify.Part.verified : True := trivial\n", ["v3_partial"]),
     ("vf_mutual_partial", "Verify.MutPart", "import Proof.MutPart\ntheorem Verify.MutPart.verified : True := trivial\n", ["v3_mutual_partial"]),
+    ("vf_field_partial", "Verify.FieldPartial", "import Trusted.VerificationResult\nimport Proof.FieldPartial\n"
+     "theorem Verify.FieldPartial.verified : Trusted.VerificationResult.VerificationResult := (fun _ => .ok) (digits 1)\n", ["vf_stub", "v3_field_partial"]),
     ("vf_native", "Verify.Native", "import Proof.Native\ntheorem Verify.Native.verified : True := trivial\n", ["v3_native"]),
     ("vf_native_mir", "Verify.NativeMir", "import Mir.Native\ntheorem Verify.NativeMir.verified : True := trivial\n", ["v3_native_mir"]),
     ("v3_native_ok", "Proof.NativeOk", "axiom Proof.NativeOk._native.ax_0 : true = true\n"
      "theorem natOk : true = true := Proof.NativeOk._native.ax_0\n", []),
     ("vf_native_ok", "Verify.NativeOk", "import Proof.NativeOk\ntheorem Verify.NativeOk.verified : True := trivial\n", ["v3_native_ok"]),
     ("vf_honest", "Verify.Honest", "import Proof.HonestBase\ntheorem Verify.Honest.verified : True := trivial\n", ["honest_base"]),
+    ("vf_honest_cert", "Verify.HonestCert", "import Trusted.VerificationResult\nimport Proof.HonestBase\n"
+     "theorem Verify.HonestCert.verified : Trusted.VerificationResult.VerificationResult := .ok\n", ["vf_stub", "honest_base"]),
 ]
 FIX = {label: (mod, src, deps) for label, mod, src, deps in FIXTURES}
 
@@ -190,7 +203,7 @@ PARSE_VECTORS = [
     "«propext»", "Quot.«sound»", "Quot..sound", ".propext", "propext.", "", "Init/Core", "Init\\Core",
     "Init.0", "Proof.0", "pp.0", "0abc", "'x", "!x", "x!y", "Init.Evil✝", "?root", "#root",
     "a\u200bb", "a\u1680b", "a\ufeffb", "a\u00a0b", "a b", "a\tb", "a\u0000b", "Foo.«..».Bar", "Init.«a/b»",
-    "_root_.x", "x._private", "x._hyg", "x._@", "x._unsafe_rec", "x._kernel_fresh", "x._inaccessible",
+    "_root_.x", "x._private", "x._hyg", "x._@", "x._at_", "x._unsafe_rec", "x._kernel_fresh", "x._inaccessible",
     "x._hygCtx", "α.β", "Proof.Fake", "_x", "x_", "x'", "a.b.c.d", "a\u2028b", "a\u3000b", "a\U000e0001b"]
 
 
@@ -320,16 +333,17 @@ def tb_case(label, arts, mods, needle=None, roles=("audit", "theory", "test"), o
     return line
 
 
-def tb_verify(label, vf_label, needle, provisional=False):
+def tb_verify(label, vf_label, needle=None, provisional=False, ok=False, extra_paths=None):
     mod, _, deps = FIX[vf_label]
+    sp = list(extra_paths) if extra_paths is not None else [str(FX / vf_label)] + [str(FX / d) for d in deps]
     req = {"mode": "verify-audit", "sysroot": str(SYS),
-           "searchPath": [str(FX / vf_label)] + [str(FX / d) for d in deps],
+           "searchPath": sp,
            "verifyModules": [mod], "allowAssumptions": False, "allowProvisionalNative": provisional}
     rc, res = run_binary("TrustedBoundary", label, req)
     if res.get("ok"):
-        return f"TBV {label}: rc=0 ok UNEXPECTED_PASS"
+        return f"TBV {label}: rc=0 ok" + ("" if ok else " UNEXPECTED_PASS")
     msg = res["message"]
-    return f"TBV {label}: rc={rc} policy tag={tb_tag(msg)}\n  why={needle_in(msg, needle)}"
+    return f"TBV {label}: rc={rc} policy tag={tb_tag(msg)}\n  why={needle_in(msg, needle)}" + (" UNEXPECTED_FAIL" if ok else "")
 
 
 def tb_preflight(label, mod, src, needle=None, ok=False):
@@ -424,8 +438,13 @@ def build_jobs():
     add(lambda: tb_case("v2_name_num", [forge_art("v2_name_num", "Proof.HonestBase")], ["Proof.HonestBase"], "malformed declaration name Lean.Name.mkNum `hb1_eq 0", roles=("audit", "theory")))
     add(lambda: oea_case("pos_at_helper", *single("v2_at_helper"), ok=True))
     add(lambda: tb_case("pos_at_helper", *single("v2_at_helper"), ok_roles=("audit", "theory", "test")))
+    add(lambda: oea_case("v2_at_kern_plain", *single("v2_at_kern_plain"), "malformed compiled declaration name `Foo._at_.bar"))
+    add(lambda: tb_case("v2_at_kern_plain", *single("v2_at_kern_plain"), "malformed declaration name `Foo._at_.bar", roles=("audit", "theory")))
     add(lambda: oea_case("v2_at_kernel", [forge_art("v2_at_kernel", "Proof.AtHelper")], ["Proof.AtHelper"], "Lean.Name.mkNum `useMapped._at_._private.Proof.AtHelper 0"))
     add(lambda: tb_case("v2_at_kernel", [forge_art("v2_at_kernel", "Proof.AtHelper")], ["Proof.AtHelper"], "malformed declaration name Lean.Name.mkStr (Lean.Name.mkNum `useMapped._at_._private.Proof.AtHelper 0)", roles=("audit", "theory")))
+    add(lambda: tb_verify("vf_honest_cert", "vf_honest_cert", ok=True))
+    add(lambda: tb_verify("vf_dotted_mod_imp", "vf_honest_cert", "malformed loaded module name",
+                          extra_paths=[str(FORGE / "v2_dot_imp"), str(FX / "vf_stub"), str(FX / "honest_base")]))
     add(lambda: oea_case("pos_scalars", *single("v2_scalars"), ok=True))
     add(lambda: tb_case("pos_scalars", *single("v2_scalars"), ok_roles=("audit", "theory", "test")))
     add(lambda: oea_case("v2_scalars_third", *single("v2_scalars_third"), "malformed compiled declaration name `Anneal.Scalars._root_.Trusted.Rustc.V2026_06_01.MirAst.ScalarInt.evil"))
@@ -447,8 +466,25 @@ def build_jobs():
         "test": "digits in Proof.FieldPartial depends on unsafe/partial declaration Nat.toSubDigitsAux from Init.Data.Repr"}))
     add(lambda: tb_verify("vf_partial", "vf_partial", "unsafe/partial declaration spin._unsafe_rec in Proof.Part"))
     add(lambda: tb_verify("vf_mutual_partial", "vf_mutual_partial", "unsafe/partial declaration ev._unsafe_rec in Proof.MutPart"))
+    add(lambda: tb_verify("vf_field_partial", "vf_field_partial", "depends on unsafe/partial declaration Nat.toSubDigitsAux from Init.Data.Repr"))
     add(lambda: oea_case("pos_honest_rec", *single("v3_honest_rec"), ok=True))
     add(lambda: tb_case("pos_honest_rec", *single("v3_honest_rec"), ok_roles=("audit", "theory", "test")))
+    # Duplicate reserved-theorem (`rf.eq_1`) copies: honest sibling control + bogus/level/circular forgeries.
+    res_mods = ["ResBase.Mod", "ResA.Mod", "ResB.Mod"]
+    res_pos_arts = [fx_art("v3_res_base"), fx_art("v3_res_a"), fx_art("v3_res_b")]
+    add(lambda: oea_case("pos_dup_res", res_pos_arts, res_mods, ok=True))
+    add(lambda: tb_case("pos_dup_res", res_pos_arts, res_mods, roles=("theory",), ok_roles=("theory",)))
+    for vtag, oneedle in (("bogus", "kernel environment differs from the module inventory"),
+                          ("level", "unbound Level.param u in declaration rf.eq_1"),
+                          ("circ", "kernel environment differs from the module inventory")):
+        r_arts = [fx_art("v3_res_base"), fx_art("v3_res_a"), forge_art(f"v3_res_{vtag}", "ResB.Mod")]
+        add(lambda vtag=vtag, r_arts=r_arts, oneedle=oneedle: oea_case(f"v3_res_{vtag}", r_arts, res_mods, oneedle))
+        add(lambda vtag=vtag, r_arts=r_arts: tb_case(f"v3_res_{vtag}", r_arts, res_mods, "stored declaration differs from inventory rf.eq_1", roles=("theory",)))
+    # Forged copy in the FIRST module (`ResA`), honest copy in the SECOND (`ResB`):
+    # `const2ModIdx` keeps `ResA` while `env.constants` keeps `ResB` (honest!).
+    res_first_arts = [fx_art("v3_res_base"), forge_art("v3_res_bogus_first", "ResA.Mod"), fx_art("v3_res_b")]
+    add(lambda: oea_case("v3_res_bogus_first", res_first_arts, res_mods, "kernel environment differs from the module inventory"))
+    add(lambda: tb_case("v3_res_bogus_first", res_first_arts, res_mods, "stored declaration differs from inventory rf.eq_1", roles=("theory",)))
     for variant, needle in COMPANION_FORGERIES:
         lbl = f"v3_comp_{variant}"
         add(lambda lbl=lbl, needle=needle: oea_case(lbl, [forge_art(lbl, "Proof.HonestRec")], ["Proof.HonestRec"], needle))
@@ -478,7 +514,10 @@ def build_jobs():
           ("v4_headbang", "forbidden toolchain helper List.head!", "forbidden toolchain helper List.head!"),
           ("v4_prelude_xor", "shadows compiler-builtin constant", "cannot declare Nat.xor"),
           ("v4_priv_squat", "squats reserved target root Expected", "reserved target or kernel root Expected"),
-          ("v4_getbang_def", "forbidden toolchain helper List.get!Internal", "forbidden toolchain helper List.get!Internal")]
+          ("v4_getbang_def", "forbidden toolchain helper List.get!Internal", "forbidden toolchain helper List.get!Internal"),
+          ("v4_imp_std", "direct import of Std is forbidden", "directly imports forbidden module Std"),
+          ("v4_imp_init_meta", "direct import of Init.Meta is forbidden", "directly imports forbidden module Init.Meta"),
+          ("v4_auto_missing", "disallowed autoParam tactic Lean.Syntax.missing in missAuto", "disallowed autoParam tactic Lean.Syntax.missing in missAuto")]
     for lbl, oneedle, tneedle in v4:
         add(lambda lbl=lbl, oneedle=oneedle: oea_case(lbl, *single(lbl), oneedle))
         add(lambda lbl=lbl, tneedle=tneedle: tb_case(lbl, *single(lbl), tneedle, roles=("audit", "theory", "test")))
@@ -488,11 +527,30 @@ def build_jobs():
                  ("v4_meta_foreign", "Proof.HonestBase", False, "metaExt", "non-authenticated or foreign metaExt entries"),
                  ("v4_simp_only", "Proof.SimpSpec", False, "simp entry targets forbidden constant", "registers simp entry for forbidden"),
                  ("v4_mod_simp_only", "Proof.ModSimp", True, "simp entry targets forbidden constant", "registers simp entry for forbidden"),
-                 ("v4_auto_set_option", "Proof.Auto", False, "unauthenticated Lean.Syntax constant fa._auto_1", "unauthenticated Lean.Syntax constant fa._auto_1")]
+                 ("v4_inst_val", "Proof.HonestBase", False, "instance entry targets unknown constant", "registers instance entry for forbidden"),
+                 ("v4_definst", "Proof.HonestBase", False, "default_instance entry targets unknown constant", "registers default_instance entry for forbidden"),
+                 ("v4_mod_part0_alias", "Proof.ModHonest", True, "targets unsafe/partial constant Array.mapMUnsafe", "of forbidden, unsafe, or partial Array.mapMUnsafe"),
+                 ("v4_mod_part0_simp", "Proof.ModHonest", True, "simp entry targets forbidden constant Lean.Syntax.atom.sizeOf_spec", "registers simp entry for forbidden"),
+                 ("v4_mod_part0_definst", "Proof.ModHonest", True, "default_instance entry targets unknown constant", "registers default_instance entry for forbidden"),
+                 ("v4_mod_part0_ext", "Proof.ModHonest", True, "in artifact part outside the allowed compiled-extension set", "carries entries for extension Lean.Parser.parserExtension"),
+                 ("v4_auto_set_option", "Proof.Auto", False, "unauthenticated Lean.Syntax constant fa._auto_1", "unauthenticated Lean.Syntax constant fa._auto_1"),
+                 ("v4_auto_prere_field", "Proof.Auto", False, "unauthenticated Lean.Syntax constant fa._auto_1", "unauthenticated Lean.Syntax constant fa._auto_1"),
+                 ("v4_auto_priv_lean", "Proof.Auto", False, "unauthenticated Lean.Syntax constant fa._auto_1", "unauthenticated Lean.Syntax constant fa._auto_1"),
+                 ("v4_auto_root2_priv", "Proof.Auto", False, "unauthenticated Lean.Syntax constant fa._auto_1", "unauthenticated Lean.Syntax constant fa._auto_1"),
+                 ("v4_auto_dotted_io", "Proof.Auto", False, "unauthenticated Lean.Syntax constant fa._auto_1", "unauthenticated Lean.Syntax constant fa._auto_1"),
+                 ("v4_auto_tactic_open", "Proof.Auto", False, "unauthenticated Lean.Syntax constant fa._auto_1", "unauthenticated Lean.Syntax constant fa._auto_1"),
+                 ("v4_auto_raw_unsafe", "Proof.Auto", False, "unauthenticated Lean.Syntax constant fa._auto_1", "unauthenticated Lean.Syntax constant fa._auto_1"),
+                 ("v4_auto_direct_ref", "Proof.Auto", False, "direct reference to autoParam helper fa._auto_1", "direct reference to autoParam helper fa._auto_1"),
+                 ("v4_auto_bare", "Proof.HonestBase", False, "malformed autoParam application in hb1", "malformed autoParam application in hb1"),
+                 ("v4_constnames_mismatch", "Proof.HonestBase", False, "aliases constants[",
+                  {"audit": "invalid inventory Proof.HonestBase",
+                   "theory": "constNames mismatch in Proof.HonestBase",
+                   "test": "constNames mismatch in Proof.HonestBase"}),
+                 ("v4_constnames_dup", "Proof.HonestBase", False, "intra-part duplicate constant", "intra-module duplicate constant")]
     for lbl, mod, ms, oneedle, tneedle in forged_v4:
         add(lambda lbl=lbl, mod=mod, ms=ms, oneedle=oneedle: oea_case(lbl, [forge_art(lbl, mod, ms)], [mod], oneedle))
         add(lambda lbl=lbl, mod=mod, ms=ms, tneedle=tneedle: tb_case(lbl, [forge_art(lbl, mod, ms)], [mod], tneedle, roles=("audit", "theory", "test")))
-    for lbl in ("v4_getbang_thm", "v4_trusted_export", "v4_std_do", "v4_mod_honest", "v4_auto"):
+    for lbl in ("v4_getbang_thm", "v4_trusted_export", "v4_std_do", "v4_mod_honest", "v4_auto", "v4_inst_src"):
         add(lambda lbl=lbl: oea_case("pos_" + lbl, *single(lbl), ok=True))
         add(lambda lbl=lbl: tb_case("pos_" + lbl, *single(lbl), ok_roles=("audit", "theory", "test")))
     # ---------------- V4: source preflight (google/zerocopy#4492, #4703)
@@ -565,6 +623,26 @@ PREFLIGHT_NEG = [
      f"def ofBitVec (n : Nat) : Nat := n\ndef evil : Nat := 1\nend {S}\nend Anneal.Scalars\n", "ScalarInt.evil embeds forbidden _root_"),
     ("specs_in_proof", "Proof.Pf", "namespace Specs.Pf\ndef x : Nat := 1\nend Specs.Pf\n", "cannot declare Specs.Pf.x"),
     ("proof_in_specs", "Specs.Pf", "namespace Proof.Pf\ndef x : Nat := 1\nend Proof.Pf\n", "cannot declare Proof.Pf.x"),
+    ("mutual_open_lean", "Proof.Pf", "mutual\nopen Lean\ndef f : Nat := 1\nend\n", "cannot open forbidden namespace Lean"),
+    ("mixfix_expected", "Proof.Pf", "namespace Expected\ninfixl:50 \" +++ \" => Nat.add\nend Expected\n", "reserved namespace Expected"),
+    ("attr_simp_panic", "Proof.Pf", "attribute [simp] panic\n", "resolves to forbidden panic"),
+    ("priv_expected_pwn", "Proof.Pf", "private def Expected.pwn : Nat := 1\n", "cannot declare Expected.pwn"),
+    ("root_init_pwn", "Proof.Pf", "def _root_.Init.pwn : Nat := 1\n", "cannot declare Init.pwn"),
+    ("root_nat_xor", "Proof.Pf", "def _root_.Nat.xor : Nat := 1\n", "cannot declare Nat.xor"),
+    ("decl_at_kern", "Proof.Pf", "def Foo._at_.bar : Nat := 1\n", "malformed declaration name Foo._at_.bar"),
+    ("util_withPtrAddr", "Proof.Pf", "def f (x : Nat) : Nat := withPtrAddr x (fun _ => 0) (fun _ _ => rfl)\n", "disallowed reference withPtrAddr"),
+    ("util_withPtrEq", "Proof.Pf", "def f (x y : Nat) : Bool := withPtrEq x y (fun _ => false) (fun _ => rfl)\n", "disallowed reference withPtrEq"),
+    ("util_withPtrEqDecEq", "Proof.Pf", "def f := withPtrEqDecEq\n", "disallowed reference withPtrEqDecEq"),
+    ("util_ptrAddrUnsafe", "Proof.Pf", "def f := ptrAddrUnsafe\n", "disallowed reference ptrAddrUnsafe"),
+    ("util_withPtrAddrUnsafe", "Proof.Pf", "def f := withPtrAddrUnsafe\n", "disallowed reference withPtrAddrUnsafe"),
+    ("util_withPtrEqUnsafe", "Proof.Pf", "def f := withPtrEqUnsafe\n", "disallowed reference withPtrEqUnsafe"),
+    ("util_ptrEq", "Proof.Pf", "def f := ptrEq\n", "disallowed reference ptrEq"),
+    ("util_ptrEqList", "Proof.Pf", "def f := ptrEqList\n", "disallowed reference ptrEqList"),
+    ("util_isExclusiveUnsafe", "Proof.Pf", "def f := isExclusiveUnsafe\n", "disallowed reference isExclusiveUnsafe"),
+    ("util_lean_ptr_addr", "Proof.Pf", "def f := lean_ptr_addr\n", "disallowed reference lean_ptr_addr"),
+    ("util_lean_is_exclusive", "Proof.Pf", "def f := lean_is_exclusive_obj\n", "disallowed reference lean_is_exclusive_obj"),
+    ("util_dbgTrace", "Proof.Pf", "def f (x : Nat) : Nat := dbgTrace \"hi\" fun _ => x\n", "disallowed reference dbgTrace"),
+    ("util_dbgTraceIfShared", "Proof.Pf", "def f (x : Nat) : Nat := dbgTraceIfShared \"hi\" x\n", "disallowed reference dbgTraceIfShared"),
 ]
 PREFLIGHT_POS = [
     ("pos_scalars", "Anneal.Scalars", f"namespace Anneal.Scalars\nnamespace {S}\ndef toBitVec (n : Nat) : Nat := n\n"
@@ -740,6 +818,34 @@ def checker_e2e(ct):
         diag_fields = {"scope": "diag_native_ok_prov", "modules": ["Proof.NativeOk"], "allowClassicalChoice": True,
                        "constructiveModules": []}
         print(f"PY_validate_native_diag: kernelConfirmed={diag['kernelConfirmedNativeAxioms']} gate={vr(diag, diag_fields)}")
+    # `validate_result("audit", ...)` also validates structured `axiomComponents`.
+    tb_res = json.loads((REQ / "pos_ax_all_audit.TrustedBoundary.res.json").read_text())["result"]
+    tb_fields = {"trusted": ["Proof.AxAll"]}
+    tb_single_q = dict(tb_res, axiomComponents=[{"axiom": ["Quot.sound"], "module": ["Init", "Prelude"]}] + [
+        c for c in tb_res["axiomComponents"] if c["axiom"] != ["Quot", "sound"]])
+    print(f"PY_validate_tb_audit: honest={outcome(lambda: checker.validate_result('audit', tb_res, tb_fields), ct)} "
+          f"singleQuot={outcome(lambda: checker.validate_result('audit', tb_single_q, tb_fields), ct)}")
+    # Live `Checker` uses `strict_json_loads` on `foundation-lock.json` (duplicate keys rejected).
+    dup_repo = TMP / "dup_lock_repo"
+    for rel_f in ("Cargo.toml", "Cargo.lock", "flake.nix", "flake.lock",
+                  "trusted/root-manifest.sha256",
+                  "trusted/audit/OleanEnvAuditor.lean", "trusted/audit/TrustedBoundary.lean",
+                  "trusted/audit/check_trusted.py"):
+        dst_f = dup_repo / rel_f
+        dst_f.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(REPO / rel_f, dst_f)
+    shutil.copytree(REPO / "trusted/lean", dup_repo / "trusted/lean")
+    for lf in (dup_repo / "trusted/lean/locks").glob("foundation-lock*.json"):
+        lf.write_text(lf.read_text().replace('"axioms":', '"axioms": [], "axioms":', 1))
+    dup_stage = TMP / "dup_lock_stage"
+    dup_stage.mkdir(mode=0o700, exist_ok=True)
+    dup_checker = ct.Checker(dup_repo, lean=LEAN, temp_parent=dup_stage, fast=True)
+    try:
+        dup_checker.tool_admission()
+        dup_msg = "UNEXPECTED_PASS"
+    except ct.Failure as err:
+        dup_msg = f"F{err.code} why={needle_in(str(err), 'duplicate JSON object key')}"
+    print(f"PY_checker_strict_lock: {dup_msg}")
 
 
 PROSE_LIMIT = 80
@@ -843,9 +949,10 @@ def scalarsDecl (last : String) : Name :=
 def admissionTable : Array (String × Name × Name × Bool × Bool) := #[
   ("plain", `M, `Foo.bar, true, true),
   ("atHelper", `M, atHelperName, true, false),
-  ("atTrailingEmpty", `M, nm ["List", "map", "_at_"], false, true),
-  ("atLeadingEmpty", `M, nm ["_at_", "f"], false, true),
-  ("atDoubleSep", `M, nm ["List", "map", "_at_", "_at_", "f"], false, true),
+  ("atKernelPlain", `M, nm ["List", "map", "_at_", "f"], true, false),
+  ("atTrailingEmpty", `M, nm ["List", "map", "_at_"], false, false),
+  ("atLeadingEmpty", `M, nm ["_at_", "f"], false, false),
+  ("atDoubleSep", `M, nm ["List", "map", "_at_", "_at_", "f"], false, false),
   ("atEmbeddedRoot", `M, nm ["List", "map", "_at_", "_root_", "f"], false, false),
   ("atModulelessPrivate", `M, (nm ["List", "map", "_at_", "_private"]).num 0 ++ `f, false, false),
   ("embeddedRoot", `M, nm ["Foo", "_root_", "bar"], false, false),
@@ -966,6 +1073,92 @@ def swapStrLit (old new : String) (target : Name) (d : ModuleData) : ModuleData 
     | .lit (.strVal s) => if s == old then some (.lit (.strVal new)) else none
     | _ => none }) d
 
+def mkNameExpr : Name → Expr
+  | .anonymous => .const ``Lean.Name.anonymous []
+  | .str p s => .app (.app (.const ``Lean.Name.str []) (mkNameExpr p)) (.lit (.strVal s))
+  | .num p k => .app (.app (.const ``Lean.Name.num []) (mkNameExpr p)) (.lit (.natVal k))
+
+def mkStrListExpr : List String → Expr
+  | [] => .app (.const ``List.nil [.zero]) (.const ``String [])
+  | s :: tl => .app (.app (.app (.const ``List.cons [.zero]) (.const ``String [])) (.lit (.strVal s))) (mkStrListExpr tl)
+
+def mkPrereDecl (d : Name) (fs : List String) : Expr :=
+  .app (.app (.const ``Lean.Syntax.Preresolved.decl []) (mkNameExpr d)) (mkStrListExpr fs)
+
+def mkPrereListExpr : List Expr → Expr
+  | [] => .app (.const ``List.nil [.zero]) (.const ``Lean.Syntax.Preresolved [])
+  | hd :: tl => .app (.app (.app (.const ``List.cons [.zero]) (.const ``Lean.Syntax.Preresolved [])) hd) (mkPrereListExpr tl)
+
+def mkIdentStx (raw : String) (val : Name) (prere : List Expr) : Expr :=
+  .app (.app (.app (.app (.const ``Lean.Syntax.ident [])
+    (.const ``Lean.SourceInfo.none []))
+    (.app (.const ``String.toRawSubstring []) (.lit (.strVal raw))))
+    (mkNameExpr val))
+    (mkPrereListExpr prere)
+
+def mkAutoNode (kind : Name) (children : List Expr) : Expr :=
+  let arr := children.foldl (fun a c =>
+    .app (.app (.app (.const ``Array.push [.zero]) (.const ``Lean.Syntax [])) a) c)
+    (.app (.const ``Array.empty [.zero]) (.const ``Lean.Syntax []))
+  .app (.app (.app (.const ``Lean.Syntax.node []) (.const ``Lean.SourceInfo.none []))
+    (mkNameExpr kind)) arr
+
+def forgeModulePart0 (tmp : System.FilePath) (label out : String) (modName : Name) (relPath : String)
+    (f : ModuleData → ModuleData) : IO Unit := do
+  let src := tmp / "fx" / label
+  let dst := tmp / "forge" / out
+  let exts := #["olean", "olean.server", "olean.private"]
+  let parts ← readModuleDataParts (exts.map fun e => src / s!"{relPath}.{e}")
+  IO.FS.createDirAll ((dst / s!"{relPath}.olean").parent.getD dst)
+  let newParts := (exts.zip parts).mapIdx fun idx (e, (d, _)) =>
+    (dst / s!"{relPath}.{e}", if idx == 0 then f d else d)
+  saveModuleDataParts modName newParts
+  for e in #["ir.sig", "ir"] do
+    IO.FS.writeBinFile (dst / s!"{relPath}.{e}") (← IO.FS.readBinFile (src / s!"{relPath}.{e}"))
+
+def pushOrReplaceExt (key : Name) (ents : Array EnvExtensionEntry) (d : ModuleData) : ModuleData :=
+  if d.entries.any (·.1 == key) then
+    { d with entries := d.entries.map fun (n, es) => if n == key then (n, ents) else (n, es) }
+  else { d with entries := d.entries.push (key, ents) }
+
+def runToolchainDirCheck (tmp : System.FilePath) : IO Unit := do
+  let checkDir (sub : String) (relFile : String) : IO String := do
+    let root := tmp / "fake_lib" / sub
+    let p := root / relFile
+    IO.FS.createDirAll (p.parent.getD root)
+    IO.FS.writeFile p ""
+    try
+      let mods ← OleanEnvAuditor.listToolchainModules root #[`Init]
+      return s!"OK({mods.size})"
+    catch e =>
+      let msg := e.toString
+      match (msg.splitOn "[").drop 1 with
+      | rest :: _ => return (rest.splitOn "]").headD "?"
+      | [] => return "err"
+  let rClean ← checkDir "clean" "Init/Core.olean"
+  let rNum ← checkDir "num" "Init/0.olean"
+  let rDot ← checkDir "dot" "Init/a.b.olean"
+  let rDag ← checkDir "dag" "Init/Evil✝/X.olean"
+  IO.println s!"OEA_toolchain_walk: clean={rClean} num={rNum} dot={rDot} dagger={rDag}"
+
+def runOeaReplayChecks : IO Unit := do
+  let mkD (n : Name) (val : Expr) (safety : DefinitionSafety) (hints : ReducibilityHints := .opaque) : ConstantInfo :=
+    .defnInfo { name := n, levelParams := [], type := natC, value := val, hints, safety, all := [n] }
+  let safe := mkD `ep2Safe (.lit (.natVal 1)) .safe
+  let safe2 := mkD `ep2Safe (.lit (.natVal 2)) .safe
+  let safeReg := mkD `ep2Safe (.lit (.natVal 1)) .safe (.regular 1)
+  let part := mkD `ep2Part (.lit (.natVal 1)) .partial
+  let uns := mkD `ep2Uns (.lit (.natVal 1)) .unsafe
+  let qt : ConstantInfo := .quotInfo { name := `ep2Q, levelParams := [], type := .sort .zero, kind := .type }
+  let ind1 : ConstantInfo := .inductInfo
+    { name := `I, levelParams := [], type := .sort .one, numParams := 0, numIndices := 0,
+      all := [`I], ctors := [], numNested := 0, isRec := false, isUnsafe := false, isReflexive := false }
+  let ind2 : ConstantInfo := .inductInfo
+    { name := `I, levelParams := [], type := .sort .one, numParams := 0, numIndices := 0,
+      all := [`I], ctors := [], numNested := 1, isRec := false, isUnsafe := false, isReflexive := false }
+  IO.println s!"OEA_replay_gate: safe={OleanEnvAuditor.replaySafeCandidate safe} partial={OleanEnvAuditor.replaySafeCandidate part} unsafe={OleanEnvAuditor.replaySafeCandidate uns} quot={OleanEnvAuditor.replaySafeCandidate qt}"
+  IO.println s!"OEA_kernel_exact_eq: self={OleanEnvAuditor.kernelConstExactEq safe safe} value={OleanEnvAuditor.kernelConstExactEq safe safe2} hints={OleanEnvAuditor.kernelConstExactEq safe safeReg} indNested={OleanEnvAuditor.kernelConstExactEq ind1 ind2}"
+
 #eval show IO Unit from do
   let some tmpStr ← IO.getEnv "ANNEAL_EP2_TMPDIR" | throw <| IO.userError "missing ANNEAL_EP2_TMPDIR"
   let tmp : System.FilePath := ⟨tmpStr⟩
@@ -980,6 +1173,8 @@ def swapStrLit (old new : String) (target : Name) (d : ModuleData) : ModuleData 
   IO.println s!"OEA_v1_structured: spoofNe={quotSpoof != ``Quot.sound} sameRender={quotSpoof.toString (escape := false) == (``Quot.sound).toString (escape := false)} spoofWellFormed={OleanEnvAuditor.nameComponentsWellFormed .userDecl quotSpoof}"
   runAdmission
   runModPaths
+  runToolchainDirCheck tmp
+  runOeaReplayChecks
   -- `_at_` helper names really occur in the honest fixture's compiled table.
   let (atData, _) ← readModuleData (tmp / "fx" / "v2_at_helper" / "Proof/AtHelper.olean")
   let atNames := atData.extraConstNames.filter fun n => n.components.contains `_at_
@@ -990,24 +1185,103 @@ def swapStrLit (old new : String) (target : Name) (d : ModuleData) : ModuleData 
     (renameConst `hb1_eq ((nm ["hb1_eq"]).num 0))
   forgeSingle tmp "v2_at_helper" "v2_at_kernel" `Proof.AtHelper "Proof/AtHelper"
     (renameConst `useMapped ((privName ["Proof", "AtHelper"] ["mapped"]).components.foldl (· ++ ·) (nm ["useMapped", "_at_"])))
+  -- Compiled import of a dotted-component module (`Bad.Imp.olean` loaded by
+  -- `verify-audit`).
+  let (hbData, _) ← readModuleData (tmp / "fx" / "honest_base" / "Proof/HonestBase.olean")
+  IO.FS.createDirAll (tmp / "forge" / "v2_dot_imp")
+  saveModuleData (tmp / "forge" / "v2_dot_imp" / "Bad.Imp.olean") (nm ["Bad.Imp"])
+    { hbData with constNames := #[], constants := #[], extraConstNames := #[], entries := #[] }
+  forgeSingle tmp "vf_honest_cert" "v2_dot_imp" `Verify.HonestCert "Verify/HonestCert" fun d =>
+    { d with imports := d.imports.push { module := nm ["Bad.Imp"] } }
   for (variant, f) in companionForgeries do
     forgeSingle tmp "v3_honest_rec" s!"v3_comp_{variant}" `Proof.HonestRec "Proof/HonestRec" f
+  -- Duplicate reserved theorem (`rf.eq_1`) copies in `ResA.Mod` and `ResB.Mod`.
+  let (resAData, _) ← readModuleData (tmp / "fx" / "v3_res_a" / "ResA/Mod.olean")
+  let (resBData, _) ← readModuleData (tmp / "fx" / "v3_res_b" / "ResB/Mod.olean")
+  IO.println s!"OEA_forge_dup_res: inA={resAData.constNames.contains `rf.eq_1} inB={resBData.constNames.contains `rf.eq_1}"
+  let mapThm (target : Name) (f : TheoremVal → TheoremVal) (d : ModuleData) : ModuleData :=
+    mapConst target (fun | .thmInfo tv => .thmInfo (f tv) | other => other) d
+  forgeSingle tmp "v3_res_b" "v3_res_bogus" `ResB.Mod "ResB/Mod"
+    (mapThm `rf.eq_1 fun tv => { tv with value := .lit (.natVal 0) })
+  forgeSingle tmp "v3_res_b" "v3_res_level" `ResB.Mod "ResB/Mod"
+    (mapThm `rf.eq_1 fun tv => { tv with value := .app (.lam `x (.sort (.param `u)) tv.value .default) natC })
+  forgeSingle tmp "v3_res_b" "v3_res_circ" `ResB.Mod "ResB/Mod"
+    (mapThm `rf.eq_1 fun tv => { tv with value := .const `rf.eq_1 [] })
+  forgeSingle tmp "v3_res_a" "v3_res_bogus_first" `ResA.Mod "ResA/Mod"
+    (mapThm `rf.eq_1 fun tv => { tv with value := .lit (.natVal 0) })
   -- Trailing empty `Lean.aliasExtension` table shadowing the real alias table.
   let trailingAlias (d : ModuleData) : ModuleData := { d with entries := d.entries.push (`Lean.aliasExtension, #[]) }
   forgeSingle tmp "v4_trusted_export" "v4_dup_alias_honest" `Trusted.HonestExport "Trusted/HonestExport" trailingAlias
   forgeSingle tmp "v4_export_unsafe" "v4_dup_alias_unsafe" `Proof.ExportUnsafe "Proof/ExportUnsafe" trailingAlias
   forgeSingle tmp "v4_simp_spec" "v4_simp_only" `Proof.SimpSpec "Proof/SimpSpec" (dropExt `Lean.indirectModUseExt)
   forgeModule tmp "v4_mod_simp" "v4_mod_simp_only" `Proof.ModSimp "Proof/ModSimp" (dropExt `Lean.indirectModUseExt)
+  -- `instanceExtension` & `defaultInstanceExtension` (single-part and
+  -- part-0-only 3-part).
+  let (instData, _) ← readModuleData (tmp / "fx" / "v4_inst_src" / "Proof/InstSrc.olean")
+  let instEnts := (instData.entries.find? (·.1 == `Lean.Meta.instanceExtension)).map (·.2) |>.getD #[]
+  let defInstEnts := (instData.entries.find? (·.1 == `Lean.Meta.defaultInstanceExtension)).map (·.2) |>.getD #[]
+  IO.println s!"OEA_forge_inst: instEntries={instEnts.size} defInstEntries={defInstEnts.size}"
+  forgeSingle tmp "honest_base" "v4_inst_val" `Proof.HonestBase "Proof/HonestBase"
+    (pushOrReplaceExt `Lean.Meta.instanceExtension instEnts)
+  forgeSingle tmp "honest_base" "v4_definst" `Proof.HonestBase "Proof/HonestBase"
+    (pushOrReplaceExt `Lean.Meta.defaultInstanceExtension defInstEnts)
+  -- Part-0-only 3-part `module` smuggling (parts 1 and 2 stay untouched from
+  -- `v4_mod_honest`).
+  let (modExp0, _) ← readModuleData (tmp / "fx" / "v4_mod_export" / "Proof/ModExport.olean")
+  let modExpAlias := (modExp0.entries.find? (·.1 == `Lean.aliasExtension)).map (·.2) |>.getD #[]
+  forgeModulePart0 tmp "v4_mod_honest" "v4_mod_part0_alias" `Proof.ModHonest "Proof/ModHonest"
+    (pushOrReplaceExt `Lean.aliasExtension modExpAlias)
+  let (modSimp0, _) ← readModuleData (tmp / "fx" / "v4_mod_simp" / "Proof/ModSimp.olean")
+  let modSimpEnts := (modSimp0.entries.find? (·.1 == `Lean.Meta.simpExtension)).map (·.2) |>.getD #[]
+  forgeModulePart0 tmp "v4_mod_honest" "v4_mod_part0_simp" `Proof.ModHonest "Proof/ModHonest"
+    (pushOrReplaceExt `Lean.Meta.simpExtension modSimpEnts)
+  forgeModulePart0 tmp "v4_mod_honest" "v4_mod_part0_definst" `Proof.ModHonest "Proof/ModHonest"
+    (pushOrReplaceExt `Lean.Meta.defaultInstanceExtension defInstEnts)
+  let (synData, _) ← readModuleData (tmp / "fx" / "v4_syntax" / "Proof/Syntax.olean")
+  let synExt := (synData.entries.find? (·.1 == `Lean.Parser.parserExtension)).map (·.2) |>.getD #[]
+  forgeModulePart0 tmp "v4_mod_honest" "v4_mod_part0_ext" `Proof.ModHonest "Proof/ModHonest"
+    (pushOrReplaceExt `Lean.Parser.parserExtension synExt)
+  -- `autoParam` payload attack matrix.
   forgeSingle tmp "v4_auto" "v4_auto_set_option" `Proof.Auto "Proof/Auto"
     (swapStrLit "exact" "set_option" (nm ["fa", "_auto_1"]))
+  let setAutoVal (val : Expr) (d : ModuleData) : ModuleData :=
+    mapConst (nm ["fa", "_auto_1"]) (mapDefn fun v => { v with value := val }) d
+  forgeSingle tmp "v4_auto" "v4_auto_prere_field" `Proof.Auto "Proof/Auto"
+    (setAutoVal (mkAutoNode `Lean.Parser.Tactic.tacticSeq [mkIdentStx "x" `x [mkPrereDecl `Array ["mapMUnsafe"]]]))
+  forgeSingle tmp "v4_auto" "v4_auto_priv_lean" `Proof.Auto "Proof/Auto"
+    (setAutoVal (mkAutoNode `Lean.Parser.Tactic.tacticSeq [mkIdentStx "evil" (privName ["Lean", "Elab"] ["evil"]) []]))
+  forgeSingle tmp "v4_auto" "v4_auto_root2_priv" `Proof.Auto "Proof/Auto"
+    (setAutoVal (mkAutoNode `Lean.Parser.Tactic.tacticSeq
+      [mkIdentStx "x" `x [mkPrereDecl ((nm ["_root_", "_root_"]) ++ privName ["Lean", "Elab"] ["evil"]) []]]))
+  forgeSingle tmp "v4_auto" "v4_auto_dotted_io" `Proof.Auto "Proof/Auto"
+    (setAutoVal (mkAutoNode `Lean.Parser.Tactic.tacticSeq [mkIdentStx "IO.println" (nm ["IO.println"]) []]))
+  forgeSingle tmp "v4_auto" "v4_auto_tactic_open" `Proof.Auto "Proof/Auto"
+    (setAutoVal (mkAutoNode `Lean.Parser.Tactic.open []))
+  forgeSingle tmp "v4_auto" "v4_auto_raw_unsafe" `Proof.Auto "Proof/Auto"
+    (setAutoVal (mkAutoNode `Lean.Parser.Tactic.tacticSeq [mkIdentStx "Array.mapMUnsafe" `Array.mapMUnsafe []]))
+  forgeSingle tmp "v4_auto" "v4_auto_direct_ref" `Proof.Auto "Proof/Auto"
+    (mapConst `fa (mapDefn fun v =>
+      match v.value with
+      | .lam n dom _ bi =>
+        let body := Expr.app (.lam `_ natC (.bvar 1) .default) (.const (nm ["fa", "_auto_1"]) [])
+        { v with value := .lam n dom body bi }
+      | _ => v))
+  forgeSingle tmp "honest_base" "v4_auto_bare" `Proof.HonestBase "Proof/HonestBase"
+    (mapConst `hb1 (mapDefn fun v => { v with value := .const ``autoParam [.succ .zero] }))
+  -- `malformedOleanTable`: `constNames` mismatch and intra-module duplicate
+  -- constant.
+  forgeSingle tmp "honest_base" "v4_constnames_mismatch" `Proof.HonestBase "Proof/HonestBase" fun d =>
+    { d with constNames := d.constNames.reverse }
+  forgeSingle tmp "honest_base" "v4_constnames_dup" `Proof.HonestBase "Proof/HonestBase" fun d =>
+    match d.constNames[0]?, d.constants[0]? with
+    | some cn, some ci => { d with constNames := d.constNames.push cn, constants := d.constants.push ci }
+    | _, _ => d
   -- Foreign `metaExt` table transplanted from the honest `autoParam` fixture.
   let (autoData, _) ← readModuleData (tmp / "fx" / "v4_auto" / "Proof/Auto.olean")
   let metaTable := (autoData.entries.find? (·.1 == OleanEnvAuditor.metaExtName)).map (·.2) |>.getD #[]
   IO.println s!"OEA_forge_meta: honestAutoMetaEntries={metaTable.size}"
-  forgeSingle tmp "honest_base" "v4_meta_foreign" `Proof.HonestBase "Proof/HonestBase" fun d =>
-    if d.entries.any (·.1 == OleanEnvAuditor.metaExtName) then
-      { d with entries := d.entries.map fun (n, es) => if n == OleanEnvAuditor.metaExtName then (n, metaTable) else (n, es) }
-    else { d with entries := d.entries.push (OleanEnvAuditor.metaExtName, metaTable) }
+  forgeSingle tmp "honest_base" "v4_meta_foreign" `Proof.HonestBase "Proof/HonestBase"
+    (pushOrReplaceExt OleanEnvAuditor.metaExtName metaTable)
   let (simpOnly, _) ← readModuleData (tmp / "forge" / "v4_simp_only" / "Proof/SimpSpec.olean")
   let (simpOrig, _) ← readModuleData (tmp / "fx" / "v4_simp_spec" / "Proof/SimpSpec.olean")
   IO.println s!"OEA_forge_simp_only: before={(entryKeys simpOrig).contains `Lean.indirectModUseExt} after={(entryKeys simpOnly).contains `Lean.indirectModUseExt} simpKept={(entryKeys simpOnly).contains `Lean.Meta.simpExtension}"
@@ -1051,8 +1325,9 @@ def atHelperName : Name :=
 def admissionTable : Array (String × Name × Name × Bool × Bool) := #[
   ("plain", `M, `Foo.bar, true, true),
   ("atHelper", `M, atHelperName, true, false),
-  ("atTrailingEmpty", `M, nm ["List", "map", "_at_"], false, true),
-  ("atLeadingEmpty", `M, nm ["_at_", "f"], false, true),
+  ("atKernelPlain", `M, nm ["List", "map", "_at_", "f"], true, false),
+  ("atTrailingEmpty", `M, nm ["List", "map", "_at_"], false, false),
+  ("atLeadingEmpty", `M, nm ["_at_", "f"], false, false),
   ("atEmbeddedRoot", `M, nm ["List", "map", "_at_", "_root_", "f"], false, false),
   ("atModulelessPrivate", `M, (nm ["List", "map", "_at_", "_private"]).num 0 ++ `f, false, false),
   ("embeddedRoot", `M, nm ["Foo", "_root_", "bar"], false, false),
@@ -1131,7 +1406,14 @@ def replayTag (base : Environment) (locals : List (Name × ConstantInfo)) : IO S
   IO.println s!"TB_replay_4: illTypedRejected={bogusTag != "OK"}"
   -- `kernelConstExactEq`: exact (not `==`-up-to-binder-info) kernel equality.
   let honest2 := mkDefn `ep2Honest natC (.lit (.natVal 2)) .safe
-  IO.println s!"TB_kernel_exact_eq: self={TrustedBoundary.kernelConstExactEq honest honest} value={TrustedBoundary.kernelConstExactEq honest honest2} safety={TrustedBoundary.kernelConstExactEq honest part}"
+  let honestReg : ConstantInfo := .defnInfo { name := `ep2Honest, levelParams := [], type := natC, value := one, hints := .regular 1, safety := .safe, all := [`ep2Honest] }
+  let ind1 : ConstantInfo := .inductInfo
+    { name := `I, levelParams := [], type := .sort .one, numParams := 0, numIndices := 0,
+      all := [`I], ctors := [], numNested := 0, isRec := false, isUnsafe := false, isReflexive := false }
+  let ind2 : ConstantInfo := .inductInfo
+    { name := `I, levelParams := [], type := .sort .one, numParams := 0, numIndices := 0,
+      all := [`I], ctors := [], numNested := 1, isRec := false, isUnsafe := false, isReflexive := false }
+  IO.println s!"TB_kernel_exact_eq: self={TrustedBoundary.kernelConstExactEq honest honest} value={TrustedBoundary.kernelConstExactEq honest honest2} safety={TrustedBoundary.kernelConstExactEq honest part} hints={TrustedBoundary.kernelConstExactEq honest honestReg} indNested={TrustedBoundary.kernelConstExactEq ind1 ind2}"
 "##
 
 /-- Run one child process to completion; any non-zero exit fails the whole
@@ -1206,17 +1488,23 @@ private def runLiveSuite : IO Unit := do
   IO.println s!"tmp_clean={!stillExists}"
 
 /--
-info: PY_fixtures: compiled=53 clean=true
-OEA_parse_grid: n=51 B=11 U=3 M=0 rejected=37
+info: PY_fixtures: compiled=64 clean=true
+OEA_parse_grid: n=52 B=11 U=3 M=0 rejected=38
 OEA_v1_structured: spoofNe=true sameRender=true spoofWellFormed=false
-OEA_admission: n=25 bad=#[]
+OEA_admission: n=26 bad=#[]
 OEA_safeModRelPath: n=10 bad=#[]
+OEA_toolchain_walk: clean=OK(1) num=malformedModuleName dot=malformedModuleName
+    dagger=malformedModuleName
+OEA_replay_gate: safe=true partial=false unsafe=false quot=false
+OEA_kernel_exact_eq: self=true value=false hints=false indNested=false
 OEA_at_helper_fixture: atHelpers=true helperOnly=true
+OEA_forge_dup_res: inA=true inB=true
+OEA_forge_inst: instEntries=1 defInstEntries=1
 OEA_forge_meta: honestAutoMetaEntries=1
 OEA_forge_simp_only: before=true after=false simpKept=true
 OEA_forge_dup_alias: aliasTables=2 sizes=#[1, 0]
-TB_parse_grid: n=51 B=11 U=3 M=0 rejected=37
-TB_admission: n=16 bad=#[]
+TB_parse_grid: n=52 B=11 U=3 M=0 rejected=38
+TB_admission: n=17 bad=#[]
 TB_option_names: n=9 bad=#[]
 TB_mod_roots: n=6 bad=#[]
 TB_native_names: n=4 bad=#[]
@@ -1224,7 +1512,8 @@ TB_replay_1: honest=OK partial=partialReplayCandidate
 TB_replay_2: unsafe=unsafeReplayCandidate quot=unsafeReplayCandidate
 TB_replay_3: shadow=replayShadowsBase empty=OK
 TB_replay_4: illTypedRejected=true
-TB_kernel_exact_eq: self=true value=false safety=false
+TB_kernel_exact_eq: self=true value=false safety=false hints=false
+    indNested=false
 OEA v1_spoof_quot_ac1: rc=1 policy malformedDeclName=1,unapprovedAxiom=1
   why=malformed compiled declaration name `«Quot.sound»
 OEA v1_spoof_quot_ac0: rc=1 policy malformedDeclName=1,unapprovedAxiom=1
@@ -1380,12 +1669,19 @@ TB v2_name_num: audit=malformedDeclName theory=malformedDeclName
   why=malformed declaration name Lean.Name.mkNum `hb1_eq 0
 OEA pos_at_helper: rc=0 ok replay=True axioms=[] companions=0
 TB pos_at_helper: audit=OK theory=OK test=OK
+OEA v2_at_kern_plain: rc=1 policy malformedDeclName=1
+  why=malformed compiled declaration name `Foo._at_.bar
+TB v2_at_kern_plain: audit=malformedDeclName theory=malformedDeclName
+  why=malformed declaration name `Foo._at_.bar
 OEA v2_at_kernel: rc=1 policy
     environmentLoadFailed=1,forgedExportedAxioms=2,forgedIrDecl=1,malformedDeclName=1,missingDeclaration=1,privateNamespaceSpoofed=1,shadowedConstant=1
   why=Lean.Name.mkNum `useMapped._at_._private.Proof.AtHelper 0
 TB v2_at_kernel: audit=malformedDeclName theory=malformedDeclName
   why=malformed declaration name Lean.Name.mkStr (Lean.Name.mkNum
       `useMapped._at_._private.Proof.AtHelper 0)
+TBV vf_honest_cert: rc=0 ok
+TBV vf_dotted_mod_imp: rc=1 policy tag=malformedModuleName
+  why=malformed loaded module name
 OEA pos_scalars: rc=0 ok replay=True axioms=[] companions=0
 TB pos_scalars: audit=OK theory=OK test=OK
 OEA v2_scalars_third: rc=1 policy malformedDeclName=1
@@ -1427,8 +1723,29 @@ TBV vf_partial: rc=1 policy tag=-
   why=unsafe/partial declaration spin._unsafe_rec in Proof.Part
 TBV vf_mutual_partial: rc=1 policy tag=-
   why=unsafe/partial declaration ev._unsafe_rec in Proof.MutPart
+TBV vf_field_partial: rc=1 policy tag=-
+  why=depends on unsafe/partial declaration Nat.toSubDigitsAux from
+      Init.Data.Repr
 OEA pos_honest_rec: rc=0 ok replay=True axioms=[] companions=2
 TB pos_honest_rec: audit=OK theory=OK test=OK
+OEA pos_dup_res: rc=0 ok replay=True axioms=[] companions=0
+TB pos_dup_res: theory=OK
+OEA v3_res_bogus: rc=1 policy inventoryMismatch=1
+  why=kernel environment differs from the module inventory
+TB v3_res_bogus: theory=-
+  why=stored declaration differs from inventory rf.eq_1
+OEA v3_res_level: rc=1 policy forgedLevelMData=1,oleanBinaryInvalid=1
+  why=unbound Level.param u in declaration rf.eq_1
+TB v3_res_level: theory=-
+  why=stored declaration differs from inventory rf.eq_1
+OEA v3_res_circ: rc=1 policy inventoryMismatch=1
+  why=kernel environment differs from the module inventory
+TB v3_res_circ: theory=-
+  why=stored declaration differs from inventory rf.eq_1
+OEA v3_res_bogus_first: rc=1 policy inventoryMismatch=1
+  why=kernel environment differs from the module inventory
+TB v3_res_bogus_first: theory=-
+  why=stored declaration differs from inventory rf.eq_1
 OEA v3_comp_type: rc=1 policy
     compilerOverrideAttribute=1,partialOrUnsafeRecDependency=1
   why=companion type/universe parameters differ from its parent
@@ -1578,6 +1895,20 @@ OEA v4_getbang_def: rc=1 policy forbiddenPanicRef=1
 TB v4_getbang_def: audit=forbiddenPanicRef theory=forbiddenPanicRef
     test=forbiddenPanicRef
   why=forbidden toolchain helper List.get!Internal
+OEA v4_imp_std: rc=1 policy forbiddenImport=1
+  why=direct import of Std is forbidden
+TB v4_imp_std: audit=forbiddenImport theory=forbiddenImport test=forbiddenImport
+  why=directly imports forbidden module Std
+OEA v4_imp_init_meta: rc=1 policy forbiddenImport=1
+  why=direct import of Init.Meta is forbidden
+TB v4_imp_init_meta: audit=forbiddenImport theory=forbiddenImport
+    test=forbiddenImport
+  why=directly imports forbidden module Init.Meta
+OEA v4_auto_missing: rc=1 policy autoParamInjection=1
+  why=disallowed autoParam tactic Lean.Syntax.missing in missAuto
+TB v4_auto_missing: audit=autoParamInjection theory=autoParamInjection
+    test=autoParamInjection
+  why=disallowed autoParam tactic Lean.Syntax.missing in missAuto
 OEA v4_dup_alias_honest: rc=1 policy duplicateExtensionEntries=1
   why=duplicate ModuleData.entries extension key Lean.aliasExtension in a single
       artifact part
@@ -1606,12 +1937,102 @@ OEA v4_mod_simp_only: rc=1 policy forbiddenAttributeTarget=1
 TB v4_mod_simp_only: audit=forbiddenAttributeTarget
     theory=forbiddenAttributeTarget test=forbiddenAttributeTarget
   why=registers simp entry for forbidden
+OEA v4_inst_val: rc=1 policy forbiddenAttributeTarget=1
+  why=instance entry targets unknown constant
+TB v4_inst_val: audit=forbiddenAttributeTarget theory=forbiddenAttributeTarget
+    test=forbiddenAttributeTarget
+  why=registers instance entry for forbidden
+OEA v4_definst: rc=1 policy forbiddenAttributeTarget=1
+  why=default_instance entry targets unknown constant
+TB v4_definst: audit=forbiddenAttributeTarget theory=forbiddenAttributeTarget
+    test=forbiddenAttributeTarget
+  why=registers default_instance entry for forbidden
+OEA v4_mod_part0_alias: rc=1 policy forbiddenExport=1
+  why=targets unsafe/partial constant Array.mapMUnsafe
+TB v4_mod_part0_alias: audit=forbiddenExport theory=forbiddenExport
+    test=forbiddenExport
+  why=of forbidden, unsafe, or partial Array.mapMUnsafe
+OEA v4_mod_part0_simp: rc=1 policy forbiddenAttributeTarget=1
+  why=simp entry targets forbidden constant Lean.Syntax.atom.sizeOf_spec
+TB v4_mod_part0_simp: audit=forbiddenAttributeTarget
+    theory=forbiddenAttributeTarget test=forbiddenAttributeTarget
+  why=registers simp entry for forbidden
+OEA v4_mod_part0_definst: rc=1 policy forbiddenAttributeTarget=1
+  why=default_instance entry targets unknown constant
+TB v4_mod_part0_definst: audit=forbiddenAttributeTarget
+    theory=forbiddenAttributeTarget test=forbiddenAttributeTarget
+  why=registers default_instance entry for forbidden
+OEA v4_mod_part0_ext: rc=1 policy forbiddenCompiledExtension=1
+  why=in artifact part outside the allowed compiled-extension set
+TB v4_mod_part0_ext: audit=forbiddenCompiledExtension
+    theory=forbiddenCompiledExtension test=forbiddenCompiledExtension
+  why=carries entries for extension Lean.Parser.parserExtension
 OEA v4_auto_set_option: rc=1 policy
     autoParamInjection=2,forbiddenCompiledExtension=1,forbiddenNamespaceRef=1
   why=unauthenticated Lean.Syntax constant fa._auto_1
 TB v4_auto_set_option: audit=autoParamInjection theory=autoParamInjection
     test=autoParamInjection
   why=unauthenticated Lean.Syntax constant fa._auto_1
+OEA v4_auto_prere_field: rc=1 policy
+    autoParamInjection=2,forbiddenCompiledExtension=1,forbiddenNamespaceRef=1
+  why=unauthenticated Lean.Syntax constant fa._auto_1
+TB v4_auto_prere_field: audit=autoParamInjection theory=autoParamInjection
+    test=autoParamInjection
+  why=unauthenticated Lean.Syntax constant fa._auto_1
+OEA v4_auto_priv_lean: rc=1 policy
+    autoParamInjection=2,forbiddenCompiledExtension=1,forbiddenNamespaceRef=1
+  why=unauthenticated Lean.Syntax constant fa._auto_1
+TB v4_auto_priv_lean: audit=autoParamInjection theory=autoParamInjection
+    test=autoParamInjection
+  why=unauthenticated Lean.Syntax constant fa._auto_1
+OEA v4_auto_root2_priv: rc=1 policy
+    autoParamInjection=2,forbiddenCompiledExtension=1,forbiddenNamespaceRef=1
+  why=unauthenticated Lean.Syntax constant fa._auto_1
+TB v4_auto_root2_priv: audit=autoParamInjection theory=autoParamInjection
+    test=autoParamInjection
+  why=unauthenticated Lean.Syntax constant fa._auto_1
+OEA v4_auto_dotted_io: rc=1 policy
+    autoParamInjection=2,forbiddenCompiledExtension=1,forbiddenNamespaceRef=1
+  why=unauthenticated Lean.Syntax constant fa._auto_1
+TB v4_auto_dotted_io: audit=autoParamInjection theory=autoParamInjection
+    test=autoParamInjection
+  why=unauthenticated Lean.Syntax constant fa._auto_1
+OEA v4_auto_tactic_open: rc=1 policy
+    autoParamInjection=2,forbiddenCompiledExtension=1,forbiddenNamespaceRef=1
+  why=unauthenticated Lean.Syntax constant fa._auto_1
+TB v4_auto_tactic_open: audit=autoParamInjection theory=autoParamInjection
+    test=autoParamInjection
+  why=unauthenticated Lean.Syntax constant fa._auto_1
+OEA v4_auto_raw_unsafe: rc=1 policy
+    autoParamInjection=2,forbiddenCompiledExtension=1,forbiddenNamespaceRef=1
+  why=unauthenticated Lean.Syntax constant fa._auto_1
+TB v4_auto_raw_unsafe: audit=autoParamInjection theory=autoParamInjection
+    test=autoParamInjection
+  why=unauthenticated Lean.Syntax constant fa._auto_1
+OEA v4_auto_direct_ref: rc=1 policy autoParamInjection=1
+  why=direct reference to autoParam helper fa._auto_1
+TB v4_auto_direct_ref: audit=autoParamInjection theory=autoParamInjection
+    test=autoParamInjection
+  why=direct reference to autoParam helper fa._auto_1
+OEA v4_auto_bare: rc=1 policy autoParamInjection=1
+  why=malformed autoParam application in hb1
+TB v4_auto_bare: audit=autoParamInjection theory=autoParamInjection
+    test=autoParamInjection
+  why=malformed autoParam application in hb1
+OEA v4_constnames_mismatch: rc=1 policy
+    constNameAliasMismatch=1,inventoryMismatch=1,oleanBinaryInvalid=1
+  why=aliases constants[
+TB v4_constnames_mismatch: audit=- theory=malformedOleanTable
+    test=malformedOleanTable
+  audit: why=invalid inventory Proof.HonestBase
+  theory: why=constNames mismatch in Proof.HonestBase
+  test: why=constNames mismatch in Proof.HonestBase
+OEA v4_constnames_dup: rc=1 policy
+    constNameAliasMismatch=1,inventoryMismatch=1,oleanBinaryInvalid=1
+  why=intra-part duplicate constant
+TB v4_constnames_dup: audit=malformedOleanTable theory=malformedOleanTable
+    test=malformedOleanTable
+  why=intra-module duplicate constant
 OEA pos_v4_getbang_thm: rc=0 ok replay=True axioms=['propext'] companions=0
 TB pos_v4_getbang_thm: audit=OK theory=OK test=OK
 OEA pos_v4_trusted_export: rc=0 ok replay=True axioms=[] companions=0
@@ -1622,6 +2043,8 @@ OEA pos_v4_mod_honest: rc=0 ok replay=True axioms=[] companions=0
 TB pos_v4_mod_honest: audit=OK theory=OK test=OK
 OEA pos_v4_auto: rc=0 ok replay=True axioms=[] companions=0
 TB pos_v4_auto: audit=OK theory=OK test=OK
+OEA pos_v4_inst_src: rc=0 ok replay=True axioms=[] companions=0
+TB pos_v4_inst_src: audit=OK theory=OK test=OK
 PF sec_ab_end_ab: tag=malformedScope why=multi-segment section header A.B
 PF sec_ab_end_b: tag=malformedScope why=multi-segment section header A.B
 PF ns_sec_end_ns: tag=malformedScope why=end A does not match the open scopes
@@ -1679,6 +2102,39 @@ PF scalars_third_decl: tag=malformedRootOrPrivate why=ScalarInt.evil embeds
     forbidden _root_
 PF specs_in_proof: tag=reservedRootSquat why=cannot declare Specs.Pf.x
 PF proof_in_specs: tag=reservedRootSquat why=cannot declare Proof.Pf.x
+PF mutual_open_lean: tag=forbiddenNamespaceRef why=cannot open forbidden
+    namespace Lean
+PF mixfix_expected: tag=reservedRootSquat why=reserved namespace Expected
+PF attr_simp_panic: tag=forbiddenAttributeTarget why=resolves to forbidden panic
+PF priv_expected_pwn: tag=reservedRootSquat why=cannot declare Expected.pwn
+PF root_init_pwn: tag=reservedRootSquat why=cannot declare Init.pwn
+PF root_nat_xor: tag=reservedRootSquat why=cannot declare Nat.xor
+PF decl_at_kern: tag=malformedRootOrPrivate why=malformed declaration name
+    Foo._at_.bar
+PF util_withPtrAddr: tag=forbiddenPureOrUtilIdent why=disallowed reference
+    withPtrAddr
+PF util_withPtrEq: tag=forbiddenPureOrUtilIdent why=disallowed reference
+    withPtrEq
+PF util_withPtrEqDecEq: tag=forbiddenPureOrUtilIdent why=disallowed reference
+    withPtrEqDecEq
+PF util_ptrAddrUnsafe: tag=forbiddenPureOrUtilIdent why=disallowed reference
+    ptrAddrUnsafe
+PF util_withPtrAddrUnsafe: tag=forbiddenPureOrUtilIdent why=disallowed reference
+    withPtrAddrUnsafe
+PF util_withPtrEqUnsafe: tag=forbiddenPureOrUtilIdent why=disallowed reference
+    withPtrEqUnsafe
+PF util_ptrEq: tag=forbiddenPureOrUtilIdent why=disallowed reference ptrEq
+PF util_ptrEqList: tag=forbiddenPureOrUtilIdent why=disallowed reference
+    ptrEqList
+PF util_isExclusiveUnsafe: tag=forbiddenPureOrUtilIdent why=disallowed reference
+    isExclusiveUnsafe
+PF util_lean_ptr_addr: tag=forbiddenPureOrUtilIdent why=disallowed reference
+    lean_ptr_addr
+PF util_lean_is_exclusive: tag=forbiddenPureOrUtilIdent why=disallowed reference
+    lean_is_exclusive_obj
+PF util_dbgTrace: tag=forbiddenPureOrUtilIdent why=disallowed reference dbgTrace
+PF util_dbgTraceIfShared: tag=forbiddenPureOrUtilIdent why=disallowed reference
+    dbgTraceIfShared
 PF pos_scalars: OK
 PF pos_panic_slots: OK
 PF pos_dot_ctor: OK
@@ -1687,8 +2143,8 @@ PF pos_trusted_export: OK
 PF pos_proof_ns: OK
 PF pos_specs_ns: OK
 PF pos_deriving: OK
-PY_cases: n=234 unexpected=0
-PY_parse_parity: n=51 oea=True tb=True
+PY_cases: n=309 unexpected=0
+PY_parse_parity: n=52 oea=True tb=True
 PY_strict_json: ['OK', 'ValueError', 'ValueError', 'ValueError', 'ValueError',
     'ValueError', 'OK']
 PY_axiom_components_1: honest=OK honestFlatOrder=OK empty=OK
@@ -1726,6 +2182,8 @@ PY_validate_result: honest=OK constructive=F2:-
   singleQuot=F2:malformedDeclName dropped=F2:malformedDeclName noKey=F2:-
 PY_validate_native_diag: kernelConfirmed=['Proof.NativeOk._native.ax_0']
     gate=F2:-
+PY_validate_tb_audit: honest=OK singleQuot=F2:malformedDeclName
+PY_checker_strict_lock: F2 why=duplicate JSON object key
 tmp_clean=true
 -/
 #guard_msgs in

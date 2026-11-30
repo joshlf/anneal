@@ -218,7 +218,7 @@ def isForbiddenNameChar (c : Char) : Bool :=
 declaration name may never contain (they encode `_root_` escapes, private
 prefixes, macro scopes, or codegen companions). -/
 def reservedInternalSegments : List String :=
-  ["_root_", "_private", "_hyg", "_hygCtx", "_@", "_unsafe_rec", "_inaccessible", "_kernel_fresh"]
+  ["_root_", "_private", "_hyg", "_hygCtx", "_@", "_at_", "_unsafe_rec", "_inaccessible", "_kernel_fresh"]
 
 def isIdentSegmentChar (c : Char) : Bool :=
   c.isAlphanum || c == '_' || c == '\'' || (c.val ≥ 0x80 && !isForbiddenNameChar c)
@@ -276,7 +276,7 @@ forbidden characters, and not one of the internal markers handled structurally
 by `compiledDeclNameWellFormed`. -/
 def compiledSegmentOk (s : String) : Bool :=
   !s.isEmpty && !s.any isForbiddenNameChar && s != "_root_" && s != "_private" &&
-    s != "_@" && !isHygSegment s
+    s != "_@" && s != "_at_" && !isHygSegment s
 
 /-- Well-formedness of a macro-scope suffix `_@.<ctx ...>._hyg.<n>+` (components
 after `_@`). -/
@@ -7621,14 +7621,28 @@ def privatePrefixModule? (n : Name) : Option Name :=
     go [] rest
   | _ => none
 
-/-- Check whether a `Syntax.Preresolved` target `(cand, fields)` inside a
-decoded `autoParam` tactic is safe: no malformed `_root_`/`_private`/macro
-scopes, no forbidden private-origin module, no forbidden/unsafe target, and no
-forbidden/unsafe field projection `cand ++ f1 ++ ...`. -/
-def preresolvedTargetOk (env : Environment) (cand : Name) (fields : List String) : Bool :=
-  let c0 := match namePartsAcc cand [] with
-    | .inl "_root_" :: rest => partsToName rest
-    | _ => cand
+/-- Strip every leading `_root_` component (fuel-bounded by component count). -/
+def stripLeadingRoot (n : Name) : Name :=
+  let rec go : List (String ⊕ Nat) → List (String ⊕ Nat)
+    | .inl "_root_" :: rest => go rest
+    | ps => ps
+  partsToName (go (namePartsAcc n []))
+
+def stripTrailingNums : Name → Name
+  | .num p _ => stripTrailingNums p
+  | n => n
+
+/-- Check whether an identifier or `Syntax.Preresolved` target `(cand, fields)`
+inside a decoded `autoParam` tactic is safe: well-formed compiled name (no
+embedded dots/slashes/invisibles/`Name.num`, allowing trailing numeric tuple
+projections such as `h.1` only on raw `.ident` names), no malformed
+`_root_`/`_private`/macro scopes, no forbidden private-origin module, no
+forbidden/unsafe target, and no forbidden/unsafe field projection
+`cand ++ f1 ++ ...`. -/
+def preresolvedTargetOk (env : Environment) (cand : Name) (fields : List String)
+    (allowMacroScopes : Bool := false) : Bool :=
+  let c0 := stripLeadingRoot cand
+  let cCheck := if allowMacroScopes then stripTrailingNums c0 else c0
   let u := stripRootAndPrivate c0
   let privModBad :=
     if c0.getRoot == `_private then
@@ -7645,11 +7659,12 @@ def preresolvedTargetOk (env : Environment) (cand : Name) (fields : List String)
       | [] => true
       | f :: fs =>
         let next := cur.str f
-        !f.isEmpty && !f.contains '!' && f != "sliceOrPanic" && f != "_unsafe_rec" &&
+        compiledSegmentOk f && !f.contains '!' && f != "sliceOrPanic" && f != "_unsafe_rec" &&
           !isForbiddenCompiledTarget next && !isUnsafeOrPartialName env next &&
           go next fs
     go u fields && go cand fields
-  !c0.isAnonymous && !c0.hasMacroScopes && !embeddedRoot && !privModBad &&
+  !c0.isAnonymous && compiledDeclNameWellFormed cCheck &&
+    (allowMacroScopes || !c0.hasMacroScopes) && !embeddedRoot && !privModBad &&
     !u.isAnonymous && !isForbiddenCompiledTarget u && !isUnsafeOrPartialName env cand &&
     !isUnsafeOrPartialName env u && fieldsOk
 
@@ -7662,8 +7677,8 @@ def validateAutoSyntax (env : Environment) : Nat → Syntax → Bool
     match stx with
     | .ident _ _ val prere =>
       let valU := stripRootAndPrivate val
-      !isForbiddenCompiledTarget valU && !isUnsafeOrPartialName env val &&
-        !isUnsafeOrPartialName env valU && valU != `autoParam && valU != `optParam &&
+      (val.isAnonymous || preresolvedTargetOk env val [] (allowMacroScopes := true)) &&
+        valU != `autoParam && valU != `optParam &&
       prere.all fun
         | .namespace ns => preresolvedTargetOk env ns []
         | .decl d fs => preresolvedTargetOk env d fs
@@ -8178,8 +8193,20 @@ def auditCore (req : Request) (env : Environment) (libDir : System.FilePath)
       | none => report "inventoryMismatch" n m "declaration missing from the kernel environment"
       | some stored =>
         unless kernelConstExactEq stored ci || (ci matches .quotInfo _) do
-          if ← (if L.dynamicOk then reservedTheoremCopyOk env n stored ci else pure false) then
-            extraEdges := extraEdges.push (m, declEdges ci)
+          -- When two audited modules realize the same reserved theorem,
+          -- `importModules` keeps the first in `const2ModIdx` (`om == m`) and
+          -- overwrites `env.checked.get` with the later module's `stored`.
+          -- Verify BOTH `ci` and `stored` (non-circular + kernel-accepted) and
+          -- audit both proofs' dependencies so a forged later copy can never
+          -- hide behind an honest earlier copy.
+          let bothOk ←
+            if L.dynamicOk then
+              if (← reservedTheoremCopyOk env n stored ci) then
+                reservedTheoremCopyOk env n ci stored
+              else pure false
+            else pure false
+          if bothOk then
+            extraEdges := extraEdges.push (m, declEdges ci ++ declEdges stored)
           else
             report "inventoryMismatch" n m "kernel environment differs from the module inventory"
       if !declIsClosed ci then report "openExpression" n m "open expression in stored declaration"

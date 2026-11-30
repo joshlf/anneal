@@ -42,7 +42,7 @@ def isForbiddenNameChar (c : Char) : Bool :=
 /-- Lean-internal components a module, option, or user-written declaration name
 never contains. -/
 def reservedInternalSegments : List String :=
-  ["_root_", "_private", "_hyg", "_hygCtx", "_@", "_unsafe_rec", "_inaccessible", "_kernel_fresh"]
+  ["_root_", "_private", "_hyg", "_hygCtx", "_@", "_at_", "_unsafe_rec", "_inaccessible", "_kernel_fresh"]
 
 def isIdentSegmentChar (c : Char) : Bool :=
   c.isAlphanum || c == '_' || c == '\'' || (c.val ≥ 0x80 && !isForbiddenNameChar c)
@@ -89,7 +89,7 @@ def isHygSegment (s : String) : Bool := s == "_hyg" || s == "_hygCtx"
 
 def compiledSegmentOk (s : String) : Bool :=
   !s.isEmpty && !s.any isForbiddenNameChar && s != "_root_" && s != "_private" &&
-    s != "_@" && !isHygSegment s
+    s != "_@" && s != "_at_" && !isHygSegment s
 
 def macroScopeTailOk (ps : List (String ⊕ Nat)) : Bool :=
   let rec dropNums : List (String ⊕ Nat) → Nat → List (String ⊕ Nat) × Nat
@@ -246,7 +246,8 @@ def graphFor (env : Environment) (tracked : Array Name) : Json :=
   Json.mkObj <| (env.header.modules.zip env.header.moduleData).toList.filterMap fun (m, d) =>
     if tracked.contains m.module then some (m.module.toString, toJson d.imports) else none
 
-def importEnv (j : Json) (roots : Array Name) (extensions := false) : IO Environment := do
+def importEnv (j : Json) (roots : Array Name) (extensions := false)
+    (level : OLeanLevel := .private) : IO Environment := do
   let arts ← artifacts j
   -- Admitted project/locked modules resolve strictly through `arts`; standard
   -- library modules (`Init.*`, `Std.*`) resolve from the pinned `sysroot`
@@ -255,7 +256,7 @@ def importEnv (j : Json) (roots : Array Name) (extensions := false) : IO Environ
   if extensions then unsafe enableInitializersExecution
   let env ← importModules (roots.map fun n => {module := n}) {}
     (trustLevel := 0) (plugins := #[]) (loadExts := extensions)
-    (level := .private) (arts := arts)
+    (level := level) (arts := arts)
   unless env.header.modules.size == env.header.moduleData.size do
     throw <| IO.userError "module/data array alignment failure"
   return env.setExporting false
@@ -1054,21 +1055,85 @@ def kernelConstExactEq : ConstantInfo → ConstantInfo → Bool
   | .recInfo a, .recInfo b => a == b
   | _, _ => false
 
+/-- Fresh kernel scratch name for companion and reserved-theorem checks. -/
+def freshCheckName (env : Environment) : Name := Id.run do
+  let base := `_trusted_boundary_companion_check
+  let mut candidate := base
+  for i in [0:1000] do
+    if !env.contains candidate then return candidate
+    candidate := base.appendIndexAfter i
+  return base.str "exhausted"
+
+/-- Bounded reachability from `roots` to any predicate `stop` in `env`
+(fails closed with `true` on fuel exhaustion). -/
+def reachesPred (env : Environment) (roots : NameSet) (stop : Name → Bool) (fuel : Nat) : Bool := Id.run do
+  let mut visited : NameSet := {}
+  let mut pending := roots.toList
+  for _ in [0:fuel] do
+    match pending with
+    | [] => return false
+    | cur :: rest =>
+      pending := rest
+      if stop cur then return true
+      if visited.contains cur then continue
+      visited := visited.insert cur
+      let some ci := env.checked.get.find? cur | continue
+      let mut next := ci.type.getUsedConstantsAsSet
+      if let some v := ci.value? (allowOpaque := true) then
+        next := next ++ v.getUsedConstantsAsSet
+      for d in next do
+        if stop d then return true
+        unless visited.contains d do
+          pending := d :: pending
+  return true
+
+/-- A lazily realized reserved theorem (`.eq_def`, `.eq_1`, ...) may be stored
+by several audited sibling modules with different valid proofs of the exact
+same statement. Accept a non-identical copy only if it is a closed theorem
+with matching type/universe parameters, non-circular, free of kernel-native
+evaluators, and accepted by the kernel (`addDeclCore`). -/
+def reservedTheoremCopyOk (env : Environment) (n : Name) (ref cand : ConstantInfo) : IO Bool := do
+  unless Lean.isReservedName env n do return false
+  let .thmInfo rv := ref | return false
+  let .thmInfo cv := cand | return false
+  let closed (e : Expr) := !(e.hasFVar || e.hasMVar || e.hasLooseBVars || e.hasLevelMVar)
+  unless rv.type == cv.type && rv.levelParams == cv.levelParams &&
+      closed cv.type && closed cv.value do return false
+  let fuel := env.checked.get.constants.map₁.size + 65536
+  if reachesPred env cv.value.getUsedConstantsAsSet (· == n) fuel then return false
+  if reachesPred env (cv.type.getUsedConstantsAsSet ++ cv.value.getUsedConstantsAsSet)
+      (fun c => c == ``Lean.reduceBool || c == ``Lean.reduceNat) fuel then return false
+  let decl := Declaration.thmDecl {
+    name := freshCheckName env, levelParams := cv.levelParams, type := cv.type, value := cv.value }
+  match env.toKernelEnv.addDeclCore 0 0 decl none with
+  | .ok _ => return true
+  | .error _ => return false
+
 /-- Verify that `ci` in `m`'s constant inventory either has primary
     `origin env ci.name == m`, or is a Lean-reserved auxiliary declaration
-    (`Lean.isReservedName env ci.name`, e.g., lazily realized `.eq_k` /
-    `.congr_simp` / `.splitter` theorems) identically realized by an audited
-    sibling module `origMod` in `allowedSiblings` with exact kernel equality. -/
+    (`Lean.isReservedName env ci.name`, e.g., lazily realized `.eq_def` /
+    `.eq_k` / `.congr_simp` / `.splitter` theorems) realized by an audited
+    sibling module `origMod` in `allowedSiblings`. When `stored` differs from
+    `ci` (first-writer `const2ModIdx` vs. last-writer `env.constants`), verify
+    BOTH copies via `reservedTheoremCopyOk` and return both proofs' edges so
+    callers audit every dependency. -/
 def checkInventoryOrigin (env : Environment) (m : Name)
-    (allowedSiblings : Name → Bool) (ci : ConstantInfo) : IO Unit := do
+    (allowedSiblings : Name → Bool) (ci : ConstantInfo) : IO NameSet := do
   let origMod ← origin env ci.name
   if origMod != m then
     unless allowedSiblings origMod && Lean.isReservedName env ci.name do
       fail s!"inventory origin mismatch {ci.name}"
-    let some stored := env.checked.get.find? ci.name
-      | fail s!"missing stored declaration {ci.name}"
-    unless kernelConstExactEq stored ci do
+  let some stored := env.checked.get.find? ci.name
+    | fail s!"missing stored declaration {ci.name}"
+  unless kernelConstExactEq stored ci do
+    let bothOk ←
+      if (← reservedTheoremCopyOk env ci.name stored ci) then
+        reservedTheoremCopyOk env ci.name ci stored
+      else pure false
+    unless bothOk do
       fail s!"stored declaration differs from inventory {ci.name}"
+    return (← declarationEdges ci) ++ (← declarationEdges stored)
+  return {}
 
 /-! ## Codegen `_unsafe_rec` companions (V3) -/
 
@@ -1108,15 +1173,6 @@ def exprLiterals (e : Expr) (fuel : Nat := 400000) : Option (Std.HashSet Literal
       | .mdata _ b | .proj _ _ b => stack := b :: stack
       | _ => pure ()
   return none
-
-/-- Fresh kernel scratch name for companion body checks. -/
-def freshCheckName (env : Environment) : Name := Id.run do
-  let base := `_trusted_boundary_companion_check
-  let mut candidate := base
-  for i in [0:1000] do
-    if !env.contains candidate then return candidate
-    candidate := base.appendIndexAfter i
-  return base.str "exhausted"
 
 /-- Is `ci` (stored in `modName`) a genuine equation-compiler codegen companion
 `p._unsafe_rec` of a total, safe, recursive definition `p`? Mirrors
@@ -1424,12 +1480,20 @@ def privatePrefixModule? (n : Name) : Option Name :=
     go [] rest
   | _ => none
 
-/-- Validate a `Syntax.Preresolved` target `(cand, fields)` inside a decoded
-`autoParam` tactic: no malformed `_root_`/`_private`/macro scopes, no forbidden
-private-origin module, no forbidden/unsafe target, and no forbidden/unsafe field
-projection `cand ++ f1 ++ ...`. -/
-def preresolvedTargetOk (env : Environment) (cand : Name) (fields : List String) : Bool :=
+def stripTrailingNums : Name → Name
+  | .num p _ => stripTrailingNums p
+  | n => n
+
+/-- Validate an identifier or `Syntax.Preresolved` target `(cand, fields)`
+inside a decoded `autoParam` tactic: well-formed compiled name (no embedded
+dots/slashes/invisibles/`Name.num`, allowing trailing numeric tuple projections
+such as `h.1` only on raw `.ident` names), no malformed `_root_`/`_private`/
+macro scopes, no forbidden private-origin module, no forbidden/unsafe target,
+and no forbidden/unsafe field projection `cand ++ f1 ++ ...`. -/
+def preresolvedTargetOk (env : Environment) (cand : Name) (fields : List String)
+    (allowMacroScopes : Bool := false) : Bool :=
   let c0 := stripLeadingRoot cand
+  let cCheck := if allowMacroScopes then stripTrailingNums c0 else c0
   let u := stripRootAndPrivate c0
   let privModBad :=
     if c0.getRoot == `_private then
@@ -1443,11 +1507,12 @@ def preresolvedTargetOk (env : Environment) (cand : Name) (fields : List String)
       | [] => true
       | f :: fs =>
         let next := cur.str f
-        !f.isEmpty && !f.contains '!' && f != "sliceOrPanic" && f != "_unsafe_rec" &&
+        compiledSegmentOk f && !f.contains '!' && f != "sliceOrPanic" && f != "_unsafe_rec" &&
           !isForbiddenCompiledTarget next && !isUnsafeOrPartialConst env next &&
           go next fs
     go u fields && go cand fields
-  !c0.isAnonymous && !c0.hasMacroScopes && !embeddedRoot && !privModBad &&
+  !c0.isAnonymous && compiledDeclNameWellFormed cCheck &&
+    (allowMacroScopes || !c0.hasMacroScopes) && !embeddedRoot && !privModBad &&
     !u.isAnonymous && !isForbiddenCompiledTarget u && !isUnsafeOrPartialConst env cand &&
     !isUnsafeOrPartialConst env u && fieldsOk
 
@@ -1457,8 +1522,8 @@ def validateAutoSyntax (env : Environment) : Nat → Syntax → Bool
     match stx with
     | .ident _ _ val prere =>
       let valU := stripRootAndPrivate val
-      !isForbiddenCompiledTarget valU && !isUnsafeOrPartialConst env val &&
-        !isUnsafeOrPartialConst env valU && valU != `autoParam && valU != `optParam &&
+      (val.isAnonymous || preresolvedTargetOk env val [] (allowMacroScopes := true)) &&
+        valU != `autoParam && valU != `optParam &&
       prere.all fun
         | .namespace ns => preresolvedTargetOk env ns []
         | .decl d fs => preresolvedTargetOk env d fs
@@ -1661,6 +1726,25 @@ def checkLoadedModuleNames (env : Environment) : IO Unit := do
     unless validModuleName m.module do
       fail s!"[malformedModuleName] malformed loaded module name {m.module}"
 
+/-- For any audited 3-part `module`-system file (`data.isModule == true`),
+importing at `OLeanLevel.private` exposes only the final (`.olean.private`)
+part in `env.header.moduleData`, while public/server consumers see part 0
+(`.olean`) or part 1 (`.olean.server`). Re-import at `.exported` and `.server`
+and audit those parts too (zero cost when no audited module uses `module`). -/
+def checkModulePartLevels (loadAt : OLeanLevel → IO Environment) (env : Environment)
+    (isAudited : Name → Bool) : IO Unit := do
+  let hasModSys := (env.header.modules.zip env.header.moduleData).any fun (m, d) =>
+    isAudited m.module && d.isModule
+  unless hasModSys do return
+  for lvl in #[OLeanLevel.exported, OLeanLevel.server] do
+    let partEnv ← loadAt lvl
+    checkLoadedModuleNames partEnv
+    let mut modIdx := 0
+    for m in partEnv.header.modules, data in partEnv.header.moduleData do
+      if isAudited m.module && data.isModule then
+        checkCompiledModule partEnv modIdx m.module data
+      modIdx := modIdx + 1
+
 /-! ## Strict kernel replay (V3) -/
 
 /-- `Lean.Kernel.Environment.replay` silently skips `unsafe` / `partial`
@@ -1693,6 +1777,7 @@ def audit (j : Json) (env : Environment) : IO Json := do
   validateGraph j env (trusted ++ foundation)
   let axiomPolicy ← axiomPolicyOf j
   checkLoadedModuleNames env
+  checkModulePartLevels (fun lvl => importEnv j (foundation ++ trusted) false lvl) env trusted.contains
   let edgesOf ← mkCachedDeclarationEdges
   let mut locals : Std.HashMap Name ConstantInfo := {}
   let mut allNames : NameSet := {}
@@ -1772,6 +1857,8 @@ def downstreamAudit (j : Json) (env : Environment) : IO Json := do
   let strictDownstream := theory ++ examples ++ claimModules
   let allDownstream := strictDownstream ++ testModules
   let allowedAll := foundation ++ trusted ++ allDownstream
+  checkModulePartLevels (fun lvl => importEnv j allowedAll false lvl) env
+    (fun m => trusted.contains m || allDownstream.contains m)
   let lookup n := match env.checked.get.find? n with
     | some ci => pure ci | none => fail s!"missing dependency declaration {n}"
   let edgesOf ← mkCachedDeclarationEdges
@@ -1796,7 +1883,7 @@ def downstreamAudit (j : Json) (env : Environment) : IO Json := do
         else if testModules.contains m.module then allDownstream.contains
         else fun _ => false
       for ci in data.constants do
-        checkInventoryOrigin env m.module allowedSiblings ci
+        let altDeps ← checkInventoryOrigin env m.module allowedSiblings ci
         if !(← isCodegenUnsafeRec env m.module ci) then
           if trusted.contains m.module || strictDownstream.contains m.module then
             if ci.isUnsafe || ci.isPartial then fail s!"unsafe/partial declaration {ci.name} in {m.module}"
@@ -1810,10 +1897,13 @@ def downstreamAudit (j : Json) (env : Environment) : IO Json := do
             checkStatementOrigins lookup (origin env) theory claimModules ci.name ci.type edgesOf
             claimTheoremsChecked := claimTheoremsChecked + 1
             claimRoots := claimRoots.push ci.name
+            for d in altDeps do claimRoots := claimRoots.push d
           else if (theory ++ examples).contains m.module then
             theoryExampleRoots := theoryExampleRoots.push ci.name
+            for d in altDeps do theoryExampleRoots := theoryExampleRoots.push d
           else if testModules.contains m.module then
             testModRoots := (ci.name, ci.name) :: testModRoots
+            for d in altDeps do testModRoots := (ci.name, d) :: testModRoots
       if testModules.contains m.module && !testModRoots.isEmpty then
         -- File-local test axioms: only foundational axioms or axioms declared in `m.module` itself.
         let mut pending := testModRoots.reverse
@@ -1969,6 +2059,12 @@ def verifyAudit (j : Json) : IO Json := do
     hasModRoot `Mir m || hasModRoot `Obligations m || hasModRoot `Specs m ||
     hasModRoot `Assumptions m || hasModRoot `Proof m || hasModRoot `Verify m ||
     hasModRoot `CrateVerify m true
+  checkModulePartLevels
+    (fun lvl => do
+      let pe ← importModules (allAuditModules.map fun n => { module := n }) {}
+        (trustLevel := 0) (plugins := #[]) (loadExts := false) (level := lvl)
+      return pe.setExporting false)
+    env isWorkspaceMod
   -- Exact foundational axiom pairs (structural name and declaring-module
   -- equality).
   let isFoundationalPair (n modName : Name) : Bool :=
@@ -1996,7 +2092,7 @@ def verifyAudit (j : Json) : IO Json := do
       baseMods := baseMods.push m.module
     if isWorkspaceMod m.module then
       for ci in data.constants do
-        checkInventoryOrigin env m.module isWorkspaceMod ci
+        let _ ← checkInventoryOrigin env m.module isWorkspaceMod ci
         if !(← isCodegenUnsafeRec env m.module ci) then
           if ci.isUnsafe || ci.isPartial then
             fail s!"unsafe/partial declaration {ci.name} in {m.module}"

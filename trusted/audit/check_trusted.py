@@ -1002,7 +1002,7 @@ _FORBIDDEN_NAME_CHAR_RANGES = (
     (0xFFF0, 0xFFFB), (0xE0000, 0xE0FFF))
 _FORBIDDEN_NAME_CHARS = frozenset(".\\/«»✝ ")
 _RESERVED_NAME_SEGMENTS = frozenset({
-    "_root_", "_private", "_hyg", "_hygCtx", "_@", "_unsafe_rec", "_inaccessible", "_kernel_fresh"})
+    "_root_", "_private", "_hyg", "_hygCtx", "_@", "_at_", "_unsafe_rec", "_inaccessible", "_kernel_fresh"})
 
 
 def _forbidden_name_char(ch: str) -> bool:
