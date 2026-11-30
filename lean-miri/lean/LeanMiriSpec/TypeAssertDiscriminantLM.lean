@@ -875,7 +875,7 @@ def tadScalarOpsHooks : ScalarOpsHooks Provenance TadLmState Unit where
   floatBinary := fun _ _ _ _ => tadUnused
   pointerBinary := fun _ _ _ _ => tadUnused
   floatUnary := fun _ _ _ => tadUnused
-  derefValidity := fun _ _ => pure ()
+  derefValidity := fun _ _ => tadUnused
 
 private def tadCastHooksStub : CastHooks Provenance TadLmState Unit (OpTy Provenance) where
   target := lmLayout
@@ -1060,14 +1060,14 @@ def tadIntrinsicHooks : IntrinsicHooks Provenance TadLmState Unit (OpTy Provenan
   chooseEqualFloatRight := fun _ _ _ => tadUnused
   fuseMulAdd := fun _ => tadUnused
   floatFastError := fun _ _ _ => tadUnused
-  checkAlign := fun _ _ _ => pure ()
+  checkAlign := fun _ _ _ => tadUnused
   memCopy := fun _ _ _ _ _ => tadUnused
   writeBytes := fun _ _ _ _ => tadUnused
   readBytesStripProvenance := fun _ _ _ => tadUnused
   allocateStack := fun _ _ => tadUnused
   deallocateStack := fun _ _ => tadUnused
-  enforceValidity := fun _ _ => pure true
-  enforceValidityRecursively := fun _ _ => pure true
+  enforceValidity := fun _ _ => tadUnused
+  enforceValidityRecursively := fun _ _ => tadUnused
   validatePlace := fun _ _ _ _ => tadUnused
   tryAllocId := fun _ _ => tadUnused
   checkSignedAccess := fun _ _ _ => tadUnused
@@ -1601,39 +1601,53 @@ def lmTadValidateFill (tb : Bool) (lay : LocalLayout) (fill : LmFillMode) :
     | .ok _ _ => .ok ()
     | .error err _ => .error err
 
-/-- Map every one of the 13 `assertSplit` catalog cases to `(intrinsicName, tyLay, fillMode)`. -/
-def lmAssertSplitSpec : Nat → Option (String × LocalLayout × LmFillMode)
-  | 26 => some ("assert_inhabited", layNever, .oneByte)
-  | 28 => some ("assert_inhabited", layPairU8Never, .oneByte)
-  | 31 => some ("assert_inhabited", layZstUninhabited, .oneByte)
-  | 35 => some ("assert_zero_valid", layNonZeroU8, .zeroByte)
-  | 36 => some ("assert_zero_valid", mkRefLay tyRefU32, .zeroByte)
-  | 38 => some ("assert_zero_valid", layPairU32NonZero, .zeroByte)
-  | 43 => some ("assert_zero_valid", mkRefLay tyRefU32, .zeroByte)
-  | 48 => some ("assert_mem_uninitialized_valid", mkRefLay tyRefU32, .uninit)
-  | 53 => some ("assert_mem_uninitialized_valid", layOptionU32, .uninit)
-  | 56 => some ("assert_mem_uninitialized_valid", mkRefLay tyRefAlign64Zst, .uninit)
-  | 92 => some ("assert_mem_uninitialized_valid", layPresentNever, .uninit)
-  | 93 => some ("assert_mem_uninitialized_valid", layTagAt4, .uninit)
-  | 94 => some ("assert_mem_uninitialized_valid", layBoxU32, .uninit)
+/-- Map every one of the 13 `assertSplit` catalog cases to `(intrinsicName, tyLay, fillMode,
+diverging)` (`diverging = true` on `fCallDiv` cases `28` and `43`). -/
+def lmAssertSplitSpec : Nat → Option (String × LocalLayout × LmFillMode × Bool)
+  | 26 => some ("assert_inhabited", layNever, .oneByte, false)
+  | 28 => some ("assert_inhabited", layPairU8Never, .oneByte, true)
+  | 31 => some ("assert_inhabited", layZstUninhabited, .oneByte, false)
+  | 35 => some ("assert_zero_valid", layNonZeroU8, .zeroByte, false)
+  | 36 => some ("assert_zero_valid", mkRefLay tyRefU32, .zeroByte, false)
+  | 38 => some ("assert_zero_valid", layPairU32NonZero, .zeroByte, false)
+  | 43 => some ("assert_zero_valid", mkRefLay tyRefU32, .zeroByte, true)
+  | 48 => some ("assert_mem_uninitialized_valid", mkRefLay tyRefU32, .uninit, false)
+  | 53 => some ("assert_mem_uninitialized_valid", layOptionU32, .uninit, false)
+  | 56 => some ("assert_mem_uninitialized_valid", mkRefLay tyRefAlign64Zst, .uninit, false)
+  | 92 => some ("assert_mem_uninitialized_valid", layPresentNever, .uninit, false)
+  | 93 => some ("assert_mem_uninitialized_valid", layTagAt4, .uninit, false)
+  | 94 => some ("assert_mem_uninitialized_valid", layBoxU32, .uninit, false)
   | _ => none
 
-/-- Check BOTH halves of the F2 split on an `assertSplit` cell:
-1. Unmodified `Miri.Interpreter.Intrinsics.eval` returns `.okUnit` (Miri's intentional NOP per
-   `7fa591d7:src/intrinsics/mod.rs:144` / `Intrinsics.lean:512`), AND
-2. Unmodified `Miri.Interpreter.ValidityVisitor.visit` rejects the corresponding fill with
+/-- Check BOTH halves of the F2 split on an `assertSplit` cell (faithful to `fCallDiv` diverging
+call sites `28` and `43`!):
+1. Unmodified `Miri.Interpreter.Intrinsics.eval` with `ret = some 1` returns `{ obs := .okUnit,
+   err? := none }` (Miri's intentional NOP per `7fa591d7:src/intrinsics/mod.rs:144` /
+   `Intrinsics.lean:512`, writing no destination);
+2. On diverging `fCallDiv` cells (`28`, `43`, `diverging = true`), executing unmodified
+   `Intrinsics.eval` at the ACTUAL catalog call site (`ret = none`) does NOT abort — it falls
+   through into `returnToBlock none` UB (`"entering unreachable code after diverging intrinsic returned"`),
+   contrasting directly with Trusted/MiniRust aborting before return; AND
+3. Unmodified `Miri.Interpreter.ValidityVisitor.visit` rejects the corresponding fill with
    `.error (.undefinedBehavior _)`! -/
 def lmCheckAssertSplitCell (tb : Bool) (idx : Nat) : Bool :=
   match lmAssertSplitSpec idx with
   | none => false
-  | some (intrName, lay, fill) =>
+  | some (intrName, lay, fill, diverging) =>
     let miriNop :=
-      tadEvalIntrinsic ⟨lmInit tb, none⟩ intrName #[lay.ty] #[] layUnit (some 1) true == .okUnit
+      tadEvalIntrinsicRaw ⟨lmInit tb, none⟩ intrName #[lay.ty] #[] layUnit (some 1) true ==
+        { obs := .okUnit, err? := none }
+    let divCallSiteOk :=
+      if diverging then
+        tadEvalIntrinsicRaw ⟨lmInit tb, none⟩ intrName #[lay.ty] #[] layUnit none true ==
+          { obs := .ub,
+            err? := some (.undefinedBehavior "entering unreachable code after diverging intrinsic returned") }
+      else true
     let validityRejects :=
       match lmTadValidateFill tb lay fill with
       | .error (.undefinedBehavior _) => true
       | _ => false
-    miriNop && validityRejects
+    miriNop && divCallSiteOk && validityRejects
 
 /-! ### Causal Controls (evidence only — never reached from `lmTadObserve`) -/
 
@@ -1755,7 +1769,7 @@ EVERY ONE of the 10 inhabited `assertSplit` layouts the SAME layout under a vali
 def lmAssertSplitNonVacuous (tb : Bool) (idx : Nat) : Bool :=
   match lmAssertSplitSpec idx with
   | none => false
-  | some (_, lay, fill) =>
+  | some (_, lay, fill, _) =>
     lmAssertSplitReasonOk (lmTadValidateFill tb lay fill) idx &&
     (match lmAssertSplitValidControl? idx with
      | some (.fill f) => lmTadValidateFill tb lay f == .ok ()
@@ -1921,7 +1935,7 @@ unroll_loops lmTadValidateFillU := lmTadValidateFill fuel 0
 unroll_loops lmTadValidateLivePtrU := lmTadValidateLivePtr fuel 0
   with lmAllocateU, lmAccessTargetU, lmTreeAccessU, tadWriteScalarU, tadValidityHooksU
 unroll_loops lmCheckAssertSplitCellU := lmCheckAssertSplitCell fuel 0
-  with tadEvalIntrinsicU, lmTadValidateFillU
+  with tadEvalIntrinsicRawU, lmTadValidateFillU
 unroll_loops tadSetupCase63ControlU := tadSetupCase63Control fuel 0 with lmAllocateU, lmStoreU, lmRetagU
 unroll_loops tadCase63ProtectedDisabledU := tadCase63ProtectedDisabled fuel 0 with tadIntrinsicHooksU
 unroll_loops lmAssertSplitNonVacuousU := lmAssertSplitNonVacuous fuel 0
@@ -2093,12 +2107,13 @@ theorem lmTad_f2_assert_split_witness :
   all_goals kernel_rfl
 
 /-- **F2 split non-vacuity across ALL 13 `assertSplit` cells, BOTH modes**: unmodified
-`ValidityVisitor.visit` rejects each split fill for the EXPECTED reason
-(`lmAssertSplitReasonOk`: `never value` at the exact `!` field path for `26/28/31`, null reference
-for `36/43`, `NonZero<u8>` field path for `35/38`, vendored `readImmediate` `InvalidUninitBytes`
-for `48/53/56/92/93/94`), and for every inhabited layout with a uniform valid fill
-(`35, 38, 53, 92, 93`) the SAME layout under the valid fill is ACCEPTED — so the rejection is
-caused by the fill, not by a broken layout or harness. -/
+`ValidityVisitor.visit` rejects each split fill for the EXPECTED reason (`lmAssertSplitReasonOk`:
+`never value` at the exact `!` field path for `26/28/31`, null reference for `36/43`, `NonZero<u8>`
+field path for `35/38`, vendored `readImmediate` `InvalidUninitBytes` for `48/53/56/92/93/94`), and
+for ALL 10/10 inhabited `assertSplit` layouts (uniform byte fills on `35, 38, 53, 92, 93` AND
+genuine live provenance pointers via `lmTadValidateLivePtr` on `36, 43, 48, 56, 94`) the SAME
+layout under a valid representation is ACCEPTED — so rejection is caused by the invalid fill, never
+a broken layout or harness. -/
 theorem lmTad_f2_assert_split_nonvacuity :
     ∀ tb idx, idx < tadCaseCount → tadClassOf idx = .assertSplit →
       lmAssertSplitNonVacuous tb idx = true := by
@@ -2134,21 +2149,22 @@ theorem lmTad_case63_tree_borrows_causality :
     tadSetupCase63ControlU.eq_src]
   refine ⟨?_, ?_, ?_, ?_, ?_⟩ <;> kernel_rfl
 
-/-- **F18 Companion — `&!` and `Box<!>` layout-inhabitedness vs `ValidityVisitor.visit`**:
+/-- **F18 Companion — `&!` and `Box<!>` layout-inhabitedness vs `ValidityVisitor.visit`** (BOTH
+`basic` and `treeBorrows` modes):
 1. Unmodified `Intrinsics.eval "assert_inhabited"` succeeds on `&!` (`27`) and `Box<!>` (`96`)
    (`uninhabited = false`),
 2. Unmodified `ValidityVisitor.visit` rejects BOTH `&!` and `Box<!>` even on non-null `0x01` bytes
    with `"validation: safe pointer to uninhabited type"`, while accepting `*const !`! -/
-theorem lmTad_f18_ref_and_box_never_split :
-    lmTadObserve false 27 = .okUnit ∧
-    lmTadObserve false 96 = .okUnit ∧
-    lmTadValidateFill false (mkRefLay tyRefNever) .oneByte =
+theorem lmTad_f18_ref_and_box_never_split (tb : Bool) :
+    lmTadObserve tb 27 = .okUnit ∧
+    lmTadObserve tb 96 = .okUnit ∧
+    lmTadValidateFill tb (mkRefLay tyRefNever) .oneByte =
       .error (.undefinedBehavior "validation: safe pointer to uninhabited type") ∧
-    lmTadValidateFill false layBoxNever .oneByte =
+    lmTadValidateFill tb layBoxNever .oneByte =
       .error (.undefinedBehavior "validation: safe pointer to uninhabited type") ∧
-    lmTadValidateFill false (mkRawPtrLay tyRawConstNever) .oneByte = .ok () := by
+    lmTadValidateFill tb (mkRawPtrLay tyRawConstNever) .oneByte = .ok () := by
   rw [lmTadObserveU.eq_src, lmTadValidateFillU.eq_src]
-  refine ⟨?_, ?_, ?_, ?_, ?_⟩ <;> kernel_rfl
+  cases tb <;> refine ⟨?_, ?_, ?_, ?_, ?_⟩ <;> kernel_rfl
 
 /-- **F1 & F10 Upstream Companions**:
 - **F1 (`abort` vs `abort_immediate`)**: pinned vendored `Intrinsics.eval` handles `"abort_immediate"`

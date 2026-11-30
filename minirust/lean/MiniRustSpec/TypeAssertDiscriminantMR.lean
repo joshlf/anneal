@@ -1050,19 +1050,24 @@ theorem mrTad_f16_decodeDiscriminant_vs_typeDecode_companion :
     (match Type.decodeM (M := BM) mrOptionBoolNicheTy obTrue with | .ok (some _) => true | _ => false) = true := by
   refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;> kernel_rfl
 
-/-- **F18 Companion — `&!` and `Box<!>` safe-pointer-to-uninhabited UB vs `*const !`**:
-Even at non-null aligned address `1`, MiniRust `checkValueM` rejects `&!` and `Box<!>` with
-`"Value::Ptr: safe pointer to uninhabited type"`, while `*const !` (`rawThinTy`) is accepted. -/
+/-- **F18 Companion — `&!` and `Box<!>` safe-pointer-to-uninhabited UB vs `*const !`** (BOTH
+`BasicMemory` `BM` and `TreeBorrowsMemory` `TBM`): even at non-null aligned address `1`, MiniRust
+`checkValueM` rejects `&!` and `Box<!>` with `"Value::Ptr: safe pointer to uninhabited type"`,
+while `*const !` (`rawThinTy`) is accepted. -/
 theorem mrTad_f18_ref_and_box_never_companion :
-    let nonNullPtr : Value BM := .Ptr (ThinPointer.widen { addr := 1, provenance := none } none)
-    checkValueM nonNullPtr mrRefNeverTy none = .error (.ub "Value::Ptr: safe pointer to uninhabited type") ∧
-    checkValueM nonNullPtr mrBoxNeverTy none = .error (.ub "Value::Ptr: safe pointer to uninhabited type") ∧
-    checkValueM nonNullPtr rawThinTy none = .ok () := by
-  refine ⟨?_, ?_, ?_⟩ <;> kernel_rfl
+    let nonNullBM : Value BM := .Ptr (ThinPointer.widen { addr := 1, provenance := none } none)
+    let nonNullTBM : Value TBM := .Ptr (ThinPointer.widen { addr := 1, provenance := none } none)
+    checkValueM nonNullBM mrRefNeverTy none = .error (.ub "Value::Ptr: safe pointer to uninhabited type") ∧
+    checkValueM nonNullBM mrBoxNeverTy none = .error (.ub "Value::Ptr: safe pointer to uninhabited type") ∧
+    checkValueM nonNullBM rawThinTy none = .ok () ∧
+    checkValueM nonNullTBM mrRefNeverTy none = .error (.ub "Value::Ptr: safe pointer to uninhabited type") ∧
+    checkValueM nonNullTBM mrBoxNeverTy none = .error (.ub "Value::Ptr: safe pointer to uninhabited type") ∧
+    checkValueM nonNullTBM rawThinTy none = .ok () := by
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩ <;> kernel_rfl
 
-/-- **Universal MiniRust uninhabitedness for `mrNeverTy` (`!`)**: for EVERY byte sequence `bs`
-(not merely `[0x00]` or `[0x01]`), unmodified `Type.decodeM mrNeverTy bs` NEVER produces
-`.ok (some v)`. -/
+/-- **Universal MiniRust uninhabitedness for `mrNeverTy` (`!`, case `26`)**: for EVERY byte
+sequence `bs` (not merely `[0x00]` or `[0x01]`), unmodified `Type.decodeM mrNeverTy bs` NEVER
+produces `.ok (some v)` in any memory model `M` (`BM` or `TBM`). -/
 theorem mrNeverTy_decode_universal {M : Type} [Memory M] [MemoryOps M]
     (bs : List (AbstractByte (Memory.Provenance M))) (v : Value M) :
     Type.decodeM (M := M) mrNeverTy bs ≠ .ok (some v) := by
@@ -1072,28 +1077,72 @@ theorem mrNeverTy_decode_universal {M : Type} [Memory M] [MemoryOps M]
   | cons b rest =>
     simp [Type.decodeM, mrNeverTy, specPanic] at h
 
+/-- **Universal MiniRust uninhabitedness for `mrPairU8NeverTy` (`(u8, !)`, case `28`)**: for EVERY
+byte sequence `bs`, unmodified `Type.decodeM mrPairU8NeverTy bs` NEVER produces `.ok (some v)`. -/
+theorem mrPairU8NeverTy_decode_universal {M : Type} [Memory M] [MemoryOps M]
+    (bs : List (AbstractByte (Memory.Provenance M))) (v : Value M) :
+    Type.decodeM (M := M) mrPairU8NeverTy bs ≠ .ok (some v) := by
+  have hSz : (Size.align_to { bytes := 1 } { bytes := 1 }).bytes = 1 := rfl
+  have hAl : IntType.align { signed := .Unsigned, size := { bytes := 1 } } = .ok { bytes := 1 } := rfl
+  intro h
+  cases bs with
+  | nil =>
+    simp [Type.decodeM, mrPairU8NeverTy, TupleHeadLayout.head_size_and_align, hSz, specPanic] at h
+  | cons b rest =>
+    cases rest with
+    | cons b2 rest2 =>
+      simp [Type.decodeM, mrPairU8NeverTy, TupleHeadLayout.head_size_and_align, hSz, specPanic] at h
+    | nil =>
+      cases b with
+      | Uninit => cases h
+      | Init byte prov =>
+        simp [Type.decodeM, mrPairU8NeverTy, TupleHeadLayout.head_size_and_align, hSz,
+          Type.decodeFieldsM, mrNeverTy, Type.decodeIntM, tadU8Ty, tadU8IntTy,
+          subsliceWithLength, Type.layout, hAl, LayoutStrategy.expect_size,
+          AbstractByte.dataM, bind, Bind.bind, pure, Pure.pure, Except.bind, Except.pure,
+          MiniRustSpec.Interp.decodeDiscriminantM] at h
+
+/-- **Universal MiniRust uninhabitedness for `mrZstUninhabitedTy` (`ZstUninhabited`, case `31`)**:
+for EVERY byte sequence `bs`, unmodified `Type.decodeM mrZstUninhabitedTy bs` NEVER produces
+`.ok (some v)`. -/
+theorem mrZstUninhabitedTy_decode_universal {M : Type} [Memory M] [MemoryOps M]
+    (bs : List (AbstractByte (Memory.Provenance M))) (v : Value M) :
+    Type.decodeM (M := M) mrZstUninhabitedTy bs ≠ .ok (some v) := by
+  have hSz : (Size.align_to { bytes := 0 } { bytes := 1 }).bytes = 0 := rfl
+  intro h
+  cases bs with
+  | nil => cases h
+  | cons b rest =>
+    simp [Type.decodeM, mrZstUninhabitedTy, TupleHeadLayout.head_size_and_align, hSz, specPanic] at h
+
 /-- **MiniRust validity non-vacuity across ALL 10 inhabited `assertSplit` layouts** (`35, 36, 38,
-43, 48, 53, 56, 92, 93, 94`) plus universal uninhabitedness on `26`/`28`/`31`:
+43, 48, 53, 56, 92, 93, 94`) in BOTH `Mach` (`tb = false`) and `MachTB` (`tb = true`), plus
+universal uninhabitedness across ALL byte sequences for ALL 3 uninhabited types (`26`, `28`, `31`):
 1. Every inhabited `assertSplit` layout (`NonZero<u8>`, `(u32, NonZero<u8>)`, `Option<u32>`,
    `PresentNever`, `TagAt4`, `&u32`, `&Align64Zst`, `Box<u32>`) IS accepted by unmodified
-   `Type.decodeM` + `checkValueM` under a valid representation (including a real live stack
-   allocation in `m0` for `&u32` and `Box<u32>`, and aligned `64` for `&Align64Zst`);
-2. Every uninhabited type (`!`, `(u8, !)`, `ZstUninhabited`) is rejected on `0x01` non-zero bytes
-   (and `!` is universally uninhabited across all byte lists). -/
+   `Type.decodeM` + `checkValueM` under a valid representation in BOTH `Mach` and `MachTB`
+   (including a real live stack allocation in `m0` for `&u32` and `Box<u32>`, and aligned `64` for
+   `&Align64Zst`);
+2. Every uninhabited type (`!`, `(u8, !)`, `ZstUninhabited`) is universally uninhabited across ALL
+   byte sequences `bs` in BOTH `BM` and `TBM`. -/
 theorem mrTad_validity_uninhabited_and_nonvacuity :
     (∀ (bs : List (AbstractByte (Memory.Provenance BM))) (v : Value BM),
       Type.decodeM (M := BM) mrNeverTy bs ≠ .ok (some v)) ∧
-    Type.decodeM (M := BM) mrPairU8NeverTy [.Init 1 none] = .ok none ∧
-    Type.decodeM (M := BM) mrZstUninhabitedTy [] = .ok none ∧
-    -- Valid-fill acceptance on EVERY inhabited `assertSplit` byte layout:
-    mrCheckValidity false mrNonZeroU8Ty .one false = .okUnit ∧
-    mrCheckValidity false mrPairU32NonZeroTy .one false = .okUnit ∧
-    mrCheckValidity false mrOptionU32Ty .zero false = .okUnit ∧
-    mrCheckValidity false mrPresentNeverTy .zero false = .okUnit ∧
-    mrCheckValidity false mrTagAt4Ty .zero false = .okUnit ∧
-    -- Valid safe pointer acceptance: `&Align64Zst` at aligned `64`, plus `&u32` and `Box<u32>`
-    -- pointing to the genuine live 4-byte stack return slot of `bootProgramM`!
+    (∀ (bs : List (AbstractByte (Memory.Provenance BM))) (v : Value BM),
+      Type.decodeM (M := BM) mrPairU8NeverTy bs ≠ .ok (some v)) ∧
+    (∀ (bs : List (AbstractByte (Memory.Provenance BM))) (v : Value BM),
+      Type.decodeM (M := BM) mrZstUninhabitedTy bs ≠ .ok (some v)) ∧
+    -- Valid-fill acceptance on EVERY inhabited `assertSplit` byte layout in BOTH modes:
+    (∀ tb : Bool,
+      mrCheckValidity tb mrNonZeroU8Ty .one false = .okUnit ∧
+      mrCheckValidity tb mrPairU32NonZeroTy .one false = .okUnit ∧
+      mrCheckValidity tb mrOptionU32Ty .zero false = .okUnit ∧
+      mrCheckValidity tb mrPresentNeverTy .zero false = .okUnit ∧
+      mrCheckValidity tb mrTagAt4Ty .zero false = .okUnit) ∧
+    -- Valid safe pointer acceptance in BOTH `BM` (`Mach`) and `TBM` (`MachTB`):
     checkValueM (M := BM) (.Ptr (ThinPointer.widen { addr := 64, provenance := none } none))
+      mrRefAlign64ZstTy none = .ok () ∧
+    checkValueM (M := TBM) (.Ptr (ThinPointer.widen { addr := 64, provenance := none } none))
       mrRefAlign64ZstTy none = .ok () ∧
     (match bootProgramM (M := BM) () mrUnitReturnProg with
      | .ok m0 =>
@@ -1103,8 +1152,20 @@ theorem mrTad_validity_uninhabited_and_nonvacuity :
          checkValueM livePtr shrRefU32Ty (some m1) = .ok () ∧
          checkValueM livePtr mrBoxU32Ty (some m1) = .ok ()
        | .error _ => False
+     | .error _ => False) ∧
+    (match bootProgramM (M := TBM) ({ implicit_writes := true } : TreeBorrowsParams) mrUnitReturnProg with
+     | .ok m0 =>
+       match evalPlaceM m0 (.Local (locId 0)) with
+       | .ok ((place, _), m1) =>
+         let livePtr : Value TBM := .Ptr place.ptr
+         checkValueM livePtr shrRefU32Ty (some m1) = .ok () ∧
+         checkValueM livePtr mrBoxU32Ty (some m1) = .ok ()
+       | .error _ => False
      | .error _ => False) := by
-  refine ⟨mrNeverTy_decode_universal, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ⟨?_, ?_⟩⟩ <;> kernel_rfl
+  refine ⟨mrNeverTy_decode_universal, mrPairU8NeverTy_decode_universal,
+    mrZstUninhabitedTy_decode_universal, ?_, ?_, ?_, ⟨?_, ?_⟩, ⟨?_, ?_⟩⟩
+  · intro tb; cases tb <;> refine ⟨?_, ?_, ?_, ?_, ?_⟩ <;> kernel_rfl
+  all_goals kernel_rfl
 
 /-! ## §4. Strict Import-Isolation, Execution-Path Reachability, Anti-Contamination, & Axiom Audit -/
 

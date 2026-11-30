@@ -257,212 +257,217 @@ theorem tad_assertSplit_nonvacuous_closure (tb : Bool) (idx : Nat) (hi : idx < t
 
 /-! ## §2. First-Customer `zerocopy` Test Theorems (All 11 Intrinsics) -/
 
-/-- **First-customer `zerocopy` `byteorder` / `DstLayout` tests**:
-`size_of`, `align_of`, and `offset_of` across primitives, `Align64Zst`, reordered tuples, unions
-(`MaybeUninit<u32>`), enum variants (`Option<u32>`), unsized fail-closed `[u8]` / `str`, and
+/-- **First-customer `zerocopy` `byteorder` / `DstLayout` tests** (BOTH `basic` and `treeBorrows`
+modes): `size_of`, `align_of`, and `offset_of` across primitives, `Align64Zst`, reordered tuples,
+unions (`MaybeUninit<u32>`), enum variants (`Option<u32>`), unsized fail-closed `[u8]` / `str`, and
 uninitialized `offset_of` operand UB (`89`), verified across Trusted and real LeanMiri. -/
-theorem zerocopy_byteorder_dstLayout_size_align_offset_tests :
+theorem zerocopy_byteorder_dstLayout_size_align_offset_tests (tb : Bool) :
     -- `size_of` (`u32 = 4`, `(u8, u32) = 8`, `Align64Zst = 0`, unsized `[u8]` unsupported)
-    tadTrustedObserve false 0 = .returns (.scalar 4 8) ∧
-    lmTadAuthority.verdict false 0 = some (.returns (.scalar 4 8)) ∧
-    tadTrustedObserve false 1 = .returns (.scalar 8 8) ∧
-    lmTadAuthority.verdict false 1 = some (.returns (.scalar 8 8)) ∧
-    tadTrustedObserve false 2 = .returns (.scalar 0 8) ∧
-    lmTadAuthority.verdict false 2 = some (.returns (.scalar 0 8)) ∧
-    tadTrustedObserve false 3 = .unsupported ∧
+    tadTrustedObserve tb 0 = .returns (.scalar 4 8) ∧
+    lmTadAuthority.verdict tb 0 = some (.returns (.scalar 4 8)) ∧
+    tadTrustedObserve tb 1 = .returns (.scalar 8 8) ∧
+    lmTadAuthority.verdict tb 1 = some (.returns (.scalar 8 8)) ∧
+    tadTrustedObserve tb 2 = .returns (.scalar 0 8) ∧
+    lmTadAuthority.verdict tb 2 = some (.returns (.scalar 0 8)) ∧
+    tadTrustedObserve tb 3 = .unsupported ∧
     -- `align_of` (`u64 = 8`, `Align64Zst = 64`, `(u8, u32) = 4`, unsized `str` unsupported)
-    tadTrustedObserve false 5 = .returns (.scalar 8 8) ∧
-    lmTadAuthority.verdict false 5 = some (.returns (.scalar 8 8)) ∧
-    tadTrustedObserve false 6 = .returns (.scalar 64 8) ∧
-    lmTadAuthority.verdict false 6 = some (.returns (.scalar 64 8)) ∧
-    tadTrustedObserve false 7 = .returns (.scalar 4 8) ∧
-    lmTadAuthority.verdict false 7 = some (.returns (.scalar 4 8)) ∧
-    tadTrustedObserve false 8 = .unsupported ∧
+    tadTrustedObserve tb 5 = .returns (.scalar 8 8) ∧
+    lmTadAuthority.verdict tb 5 = some (.returns (.scalar 8 8)) ∧
+    tadTrustedObserve tb 6 = .returns (.scalar 64 8) ∧
+    lmTadAuthority.verdict tb 6 = some (.returns (.scalar 64 8)) ∧
+    tadTrustedObserve tb 7 = .returns (.scalar 4 8) ∧
+    lmTadAuthority.verdict tb 7 = some (.returns (.scalar 4 8)) ∧
+    tadTrustedObserve tb 8 = .unsupported ∧
     -- `offset_of` (reordered tuple `(u8, Guarded, u8)` field 2 = 5, `(u8, u32)` field 0 = 4,
     -- `MaybeUninit<u32>` field 1 = 0, `Option<u32>` variant 1 field 0 = 4, uninit operand UB 89)
-    tadTrustedObserve false 9 = .returns (.scalar 5 8) ∧
-    lmTadAuthority.verdict false 9 = some (.returns (.scalar 5 8)) ∧
-    tadTrustedObserve false 10 = .returns (.scalar 4 8) ∧
-    lmTadAuthority.verdict false 10 = some (.returns (.scalar 4 8)) ∧
-    tadTrustedObserve false 11 = .returns (.scalar 0 8) ∧
-    lmTadAuthority.verdict false 11 = some (.returns (.scalar 0 8)) ∧
-    tadTrustedObserve false 14 = .returns (.scalar 4 8) ∧
-    lmTadAuthority.verdict false 14 = some (.returns (.scalar 4 8)) ∧
-    tadTrustedObserve false 89 = .undefinedBehavior ∧
-    lmTadAuthority.verdict false 89 = some .undefinedBehavior := by
-  have hLM := fun idx hi hg => lmTableCheckOf_sound lmTadAuthority lmTadAuthority_tableCheck false idx hi hg
-  have hTr := fun idx hi => tadTrustedObserve_cell false idx hi
+    tadTrustedObserve tb 9 = .returns (.scalar 5 8) ∧
+    lmTadAuthority.verdict tb 9 = some (.returns (.scalar 5 8)) ∧
+    tadTrustedObserve tb 10 = .returns (.scalar 4 8) ∧
+    lmTadAuthority.verdict tb 10 = some (.returns (.scalar 4 8)) ∧
+    tadTrustedObserve tb 11 = .returns (.scalar 0 8) ∧
+    lmTadAuthority.verdict tb 11 = some (.returns (.scalar 0 8)) ∧
+    tadTrustedObserve tb 14 = .returns (.scalar 4 8) ∧
+    lmTadAuthority.verdict tb 14 = some (.returns (.scalar 4 8)) ∧
+    tadTrustedObserve tb 89 = .undefinedBehavior ∧
+    lmTadAuthority.verdict tb 89 = some .undefinedBehavior := by
+  have hLM := fun idx hi hg => lmTableCheckOf_sound lmTadAuthority lmTadAuthority_tableCheck tb idx hi hg
+  have hTr := fun idx hi => tadTrustedObserve_cell tb idx hi
   refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   all_goals first
-    | (rw [hTr _ (by decide)]; rfl)
-    | (rw [hLM _ (by decide) (by decide)]; rfl)
+    | (rw [hTr _ (by decide)]; cases tb <;> rfl)
+    | (rw [hLM _ (by decide) (by decide)]; cases tb <;> rfl)
 
-/-- **First-customer `zerocopy` `FromZeros::new_zeroed` / `mem::zeroed` tests**:
+/-- **First-customer `zerocopy` `FromZeros::new_zeroed` / `mem::zeroed` tests** (BOTH modes):
 `assert_zero_valid` and `assert_inhabited` across valid types (`u8`, `u32`, `bool`, `char`, `f32`,
 `*const u8`, `MaybeUninit<u32>`, `Align64Zst`), aborting types (`!`, `(u8, !)`, `ZstUninhabited`,
 `NonZero<u8>`, `&u32`, `fn()`, `(u32, NonZero<u8>)`, `*const dyn Trait`), Class-3 fail-closed
 `.unsupported` boundaries (`[NonZero<u8>; 1]`, `Result<NonZero<u8>, NonZero<u8>>`, `*const T`,
 `OpaqueAdt`), diverging passing UB (`29`), and F18 (`&!`, `Box<!>`). -/
-theorem zerocopy_fromZeros_newZeroed_tests :
+theorem zerocopy_fromZeros_newZeroed_tests (tb : Bool) :
     -- Valid zero / inhabited across 3-way and Trusted+LM
-    (mrTadAuthority.verdict false 25 = some (.returns .unit) ∧
-     lmTadAuthority.verdict false 25 = some (.returns .unit)) ∧
-    (mrTadAuthority.verdict false 32 = some (.returns .unit) ∧
-     lmTadAuthority.verdict false 32 = some (.returns .unit)) ∧
-    (mrTadAuthority.verdict false 33 = some (.returns .unit) ∧
-     lmTadAuthority.verdict false 33 = some (.returns .unit)) ∧
-    (tadTrustedObserve false 34 = .returns .unit ∧
-     lmTadAuthority.verdict false 34 = some (.returns .unit)) ∧
-    (mrTadAuthority.verdict false 41 = some (.returns .unit) ∧
-     lmTadAuthority.verdict false 41 = some (.returns .unit)) ∧
-    (mrTadAuthority.verdict false 42 = some (.returns .unit) ∧
-     lmTadAuthority.verdict false 42 = some (.returns .unit)) ∧
-    (mrTadAuthority.verdict false 44 = some (.returns .unit) ∧
-     lmTadAuthority.verdict false 44 = some (.returns .unit)) ∧
-    (tadTrustedObserve false 45 = .returns .unit ∧
-     lmTadAuthority.verdict false 45 = some (.returns .unit)) ∧
+    (mrTadAuthority.verdict tb 25 = some (.returns .unit) ∧
+     lmTadAuthority.verdict tb 25 = some (.returns .unit)) ∧
+    (mrTadAuthority.verdict tb 32 = some (.returns .unit) ∧
+     lmTadAuthority.verdict tb 32 = some (.returns .unit)) ∧
+    (mrTadAuthority.verdict tb 33 = some (.returns .unit) ∧
+     lmTadAuthority.verdict tb 33 = some (.returns .unit)) ∧
+    (tadTrustedObserve tb 34 = .returns .unit ∧
+     lmTadAuthority.verdict tb 34 = some (.returns .unit)) ∧
+    (mrTadAuthority.verdict tb 41 = some (.returns .unit) ∧
+     lmTadAuthority.verdict tb 41 = some (.returns .unit)) ∧
+    (mrTadAuthority.verdict tb 42 = some (.returns .unit) ∧
+     lmTadAuthority.verdict tb 42 = some (.returns .unit)) ∧
+    (mrTadAuthority.verdict tb 44 = some (.returns .unit) ∧
+     lmTadAuthority.verdict tb 44 = some (.returns .unit)) ∧
+    (tadTrustedObserve tb 45 = .returns .unit ∧
+     lmTadAuthority.verdict tb 45 = some (.returns .unit)) ∧
     -- Aborting zero / uninhabited (Trusted + MR abort + LM F2 ValidityVisitor split)
-    (tadTrustedObserve false 26 = .returns .abort ∧ mrTadAuthority.verdict false 26 = some (.returns .abort) ∧ lmCheckAssertSplitCell false 26 = true) ∧
-    (tadTrustedObserve false 35 = .returns .abort ∧ mrTadAuthority.verdict false 35 = some (.returns .abort) ∧ lmCheckAssertSplitCell false 35 = true) ∧
-    (tadTrustedObserve false 36 = .returns .abort ∧ mrTadAuthority.verdict false 36 = some (.returns .abort) ∧ lmCheckAssertSplitCell false 36 = true) ∧
-    (tadTrustedObserve false 37 = .returns .abort) ∧
-    (tadTrustedObserve false 38 = .returns .abort ∧ mrTadAuthority.verdict false 38 = some (.returns .abort) ∧ lmCheckAssertSplitCell false 38 = true) ∧
-    (tadTrustedObserve false 91 = .returns .abort) ∧
+    (tadTrustedObserve tb 26 = .returns .abort ∧ mrTadAuthority.verdict tb 26 = some (.returns .abort) ∧ lmCheckAssertSplitCell tb 26 = true) ∧
+    (tadTrustedObserve tb 28 = .returns .abort ∧ mrTadAuthority.verdict tb 28 = some (.returns .abort) ∧ lmCheckAssertSplitCell tb 28 = true) ∧
+    (tadTrustedObserve tb 35 = .returns .abort ∧ mrTadAuthority.verdict tb 35 = some (.returns .abort) ∧ lmCheckAssertSplitCell tb 35 = true) ∧
+    (tadTrustedObserve tb 36 = .returns .abort ∧ mrTadAuthority.verdict tb 36 = some (.returns .abort) ∧ lmCheckAssertSplitCell tb 36 = true) ∧
+    (tadTrustedObserve tb 37 = .returns .abort) ∧
+    (tadTrustedObserve tb 38 = .returns .abort ∧ mrTadAuthority.verdict tb 38 = some (.returns .abort) ∧ lmCheckAssertSplitCell tb 38 = true) ∧
+    (tadTrustedObserve tb 43 = .returns .abort ∧ mrTadAuthority.verdict tb 43 = some (.returns .abort) ∧ lmCheckAssertSplitCell tb 43 = true) ∧
+    (tadTrustedObserve tb 91 = .returns .abort) ∧
     -- Class-3 honest fail-closed `.unsupported`
-    (tadTrustedObserve false 30 = .unsupported ∧ tadTrustedObserve false 39 = .unsupported ∧
-     tadTrustedObserve false 40 = .unsupported ∧ tadTrustedObserve false 90 = .unsupported) ∧
+    (tadTrustedObserve tb 30 = .unsupported ∧ tadTrustedObserve tb 39 = .unsupported ∧
+     tadTrustedObserve tb 40 = .unsupported ∧ tadTrustedObserve tb 90 = .unsupported) ∧
     -- Diverging passing `assert_inhabited::<u8>()` is UB across all 3 authorities
-    (tadTrustedObserve false 29 = .undefinedBehavior ∧
-     mrTadAuthority.verdict false 29 = some .undefinedBehavior ∧
-     lmTadAuthority.verdict false 29 = some .undefinedBehavior) ∧
+    (tadTrustedObserve tb 29 = .undefinedBehavior ∧
+     mrTadAuthority.verdict tb 29 = some .undefinedBehavior ∧
+     lmTadAuthority.verdict tb 29 = some .undefinedBehavior) ∧
     -- F18 `&!` (27) and `Box<!>` (96): layout-inhabited in Trusted + LM, rejected by ValidityVisitor & MiniRust `checkValueM`
-    (tadTrustedObserve false 27 = .returns .unit ∧ lmTadAuthority.verdict false 27 = some (.returns .unit) ∧
-     tadTrustedObserve false 96 = .returns .unit ∧ lmTadAuthority.verdict false 96 = some (.returns .unit)) := by
-  have hMR := fun idx hi hg => mrTableCheckOf_sound mrTadAuthority mrTadAuthority_tableCheck false idx hi hg
-  have hLM := fun idx hi hg => lmTableCheckOf_sound lmTadAuthority lmTadAuthority_tableCheck false idx hi hg
-  have hTr := fun idx hi => tadTrustedObserve_cell false idx hi
+    (tadTrustedObserve tb 27 = .returns .unit ∧ lmTadAuthority.verdict tb 27 = some (.returns .unit) ∧
+     tadTrustedObserve tb 96 = .returns .unit ∧ lmTadAuthority.verdict tb 96 = some (.returns .unit)) := by
+  have hMR := fun idx hi hg => mrTableCheckOf_sound mrTadAuthority mrTadAuthority_tableCheck tb idx hi hg
+  have hLM := fun idx hi hg => lmTableCheckOf_sound lmTadAuthority lmTadAuthority_tableCheck tb idx hi hg
+  have hTr := fun idx hi => tadTrustedObserve_cell tb idx hi
   refine ⟨⟨?_, ?_⟩, ⟨?_, ?_⟩, ⟨?_, ?_⟩, ⟨?_, ?_⟩, ⟨?_, ?_⟩, ⟨?_, ?_⟩, ⟨?_, ?_⟩, ⟨?_, ?_⟩,
-    ⟨?_, ?_, lmTad_f2_assert_split_witness.1 false 26 (by decide) rfl⟩,
-    ⟨?_, ?_, lmTad_f2_assert_split_witness.1 false 35 (by decide) rfl⟩,
-    ⟨?_, ?_, lmTad_f2_assert_split_witness.1 false 36 (by decide) rfl⟩,
+    ⟨?_, ?_, lmTad_f2_assert_split_witness.1 tb 26 (by decide) rfl⟩,
+    ⟨?_, ?_, lmTad_f2_assert_split_witness.1 tb 28 (by decide) rfl⟩,
+    ⟨?_, ?_, lmTad_f2_assert_split_witness.1 tb 35 (by decide) rfl⟩,
+    ⟨?_, ?_, lmTad_f2_assert_split_witness.1 tb 36 (by decide) rfl⟩,
     ?_,
-    ⟨?_, ?_, lmTad_f2_assert_split_witness.1 false 38 (by decide) rfl⟩,
+    ⟨?_, ?_, lmTad_f2_assert_split_witness.1 tb 38 (by decide) rfl⟩,
+    ⟨?_, ?_, lmTad_f2_assert_split_witness.1 tb 43 (by decide) rfl⟩,
     ?_,
     ⟨?_, ?_, ?_, ?_⟩,
     ⟨?_, ?_, ?_⟩,
     ⟨?_, ?_, ?_, ?_⟩⟩
   all_goals first
-    | (rw [hTr _ (by decide)]; rfl)
-    | (rw [hMR _ (by decide) (by decide)]; rfl)
-    | (rw [hLM _ (by decide) (by decide)]; rfl)
+    | (rw [hTr _ (by decide)]; cases tb <;> rfl)
+    | (rw [hMR _ (by decide) (by decide)]; cases tb <;> rfl)
+    | (rw [hLM _ (by decide) (by decide)]; cases tb <;> rfl)
 
-/-- **First-customer `zerocopy` `try_read_from` / `MaybeUninit::uninit` + `assume_init` tests**:
-`assert_mem_uninitialized_valid` across valid types (`MaybeUninit<u8>`, `((), MaybeUninit<u8>)`,
-`[MaybeUninit<u8>; 4]`), aborting types (`char`, `&u32`, `Option<u32>`, `&Align64Zst`,
-`PresentNever`, `TagAt4`, `Box<u32>`), and Class-3 fail-closed `.unsupported` (`u8`, `&()`, `&!`,
-`bool`, `Box<()>`). -/
-theorem zerocopy_tryReadFrom_maybeUninit_tests :
+/-- **First-customer `zerocopy` `try_read_from` / `MaybeUninit::uninit` + `assume_init` tests**
+(BOTH modes): `assert_mem_uninitialized_valid` across valid types (`MaybeUninit<u8>`,
+`((), MaybeUninit<u8>)`, `[MaybeUninit<u8>; 4]`), aborting types (`char`, `&u32`, `Option<u32>`,
+`&Align64Zst`, `PresentNever`, `TagAt4`, `Box<u32>`), and Class-3 fail-closed `.unsupported` (`u8`,
+`&()`, `&!`, `bool`, `Box<()>`). -/
+theorem zerocopy_tryReadFrom_maybeUninit_tests (tb : Bool) :
     -- Valid uninit across all 3 authorities
-    (tadTrustedObserve false 51 = .returns .unit ∧ mrTadAuthority.verdict false 51 = some (.returns .unit) ∧ lmTadAuthority.verdict false 51 = some (.returns .unit)) ∧
-    (tadTrustedObserve false 52 = .returns .unit ∧ mrTadAuthority.verdict false 52 = some (.returns .unit) ∧ lmTadAuthority.verdict false 52 = some (.returns .unit)) ∧
-    (tadTrustedObserve false 54 = .returns .unit ∧ mrTadAuthority.verdict false 54 = some (.returns .unit) ∧ lmTadAuthority.verdict false 54 = some (.returns .unit)) ∧
+    (tadTrustedObserve tb 51 = .returns .unit ∧ mrTadAuthority.verdict tb 51 = some (.returns .unit) ∧ lmTadAuthority.verdict tb 51 = some (.returns .unit)) ∧
+    (tadTrustedObserve tb 52 = .returns .unit ∧ mrTadAuthority.verdict tb 52 = some (.returns .unit) ∧ lmTadAuthority.verdict tb 52 = some (.returns .unit)) ∧
+    (tadTrustedObserve tb 54 = .returns .unit ∧ mrTadAuthority.verdict tb 54 = some (.returns .unit) ∧ lmTadAuthority.verdict tb 54 = some (.returns .unit)) ∧
     -- Aborting uninit (Trusted + MR abort + LM F2 split; plus `char` 47 in Trusted)
-    tadTrustedObserve false 47 = .returns .abort ∧
-    (tadTrustedObserve false 48 = .returns .abort ∧ mrTadAuthority.verdict false 48 = some (.returns .abort) ∧ lmCheckAssertSplitCell false 48 = true) ∧
-    (tadTrustedObserve false 53 = .returns .abort ∧ mrTadAuthority.verdict false 53 = some (.returns .abort) ∧ lmCheckAssertSplitCell false 53 = true) ∧
-    (tadTrustedObserve false 56 = .returns .abort ∧ mrTadAuthority.verdict false 56 = some (.returns .abort) ∧ lmCheckAssertSplitCell false 56 = true) ∧
-    (tadTrustedObserve false 92 = .returns .abort ∧ mrTadAuthority.verdict false 92 = some (.returns .abort) ∧ lmCheckAssertSplitCell false 92 = true) ∧
-    (tadTrustedObserve false 93 = .returns .abort ∧ mrTadAuthority.verdict false 93 = some (.returns .abort) ∧ lmCheckAssertSplitCell false 93 = true) ∧
-    (tadTrustedObserve false 94 = .returns .abort ∧ mrTadAuthority.verdict false 94 = some (.returns .abort) ∧ lmCheckAssertSplitCell false 94 = true) ∧
+    tadTrustedObserve tb 47 = .returns .abort ∧
+    (tadTrustedObserve tb 48 = .returns .abort ∧ mrTadAuthority.verdict tb 48 = some (.returns .abort) ∧ lmCheckAssertSplitCell tb 48 = true) ∧
+    (tadTrustedObserve tb 53 = .returns .abort ∧ mrTadAuthority.verdict tb 53 = some (.returns .abort) ∧ lmCheckAssertSplitCell tb 53 = true) ∧
+    (tadTrustedObserve tb 56 = .returns .abort ∧ mrTadAuthority.verdict tb 56 = some (.returns .abort) ∧ lmCheckAssertSplitCell tb 56 = true) ∧
+    (tadTrustedObserve tb 92 = .returns .abort ∧ mrTadAuthority.verdict tb 92 = some (.returns .abort) ∧ lmCheckAssertSplitCell tb 92 = true) ∧
+    (tadTrustedObserve tb 93 = .returns .abort ∧ mrTadAuthority.verdict tb 93 = some (.returns .abort) ∧ lmCheckAssertSplitCell tb 93 = true) ∧
+    (tadTrustedObserve tb 94 = .returns .abort ∧ mrTadAuthority.verdict tb 94 = some (.returns .abort) ∧ lmCheckAssertSplitCell tb 94 = true) ∧
     -- Class-3 honest fail-closed `.unsupported`
-    (tadTrustedObserve false 46 = .unsupported ∧ tadTrustedObserve false 49 = .unsupported ∧
-     tadTrustedObserve false 50 = .unsupported ∧ tadTrustedObserve false 55 = .unsupported ∧
-     tadTrustedObserve false 95 = .unsupported) := by
-  have hMR := fun idx hi hg => mrTableCheckOf_sound mrTadAuthority mrTadAuthority_tableCheck false idx hi hg
-  have hLM := fun idx hi hg => lmTableCheckOf_sound lmTadAuthority lmTadAuthority_tableCheck false idx hi hg
-  have hTr := fun idx hi => tadTrustedObserve_cell false idx hi
+    (tadTrustedObserve tb 46 = .unsupported ∧ tadTrustedObserve tb 49 = .unsupported ∧
+     tadTrustedObserve tb 50 = .unsupported ∧ tadTrustedObserve tb 55 = .unsupported ∧
+     tadTrustedObserve tb 95 = .unsupported) := by
+  have hMR := fun idx hi hg => mrTableCheckOf_sound mrTadAuthority mrTadAuthority_tableCheck tb idx hi hg
+  have hLM := fun idx hi hg => lmTableCheckOf_sound lmTadAuthority lmTadAuthority_tableCheck tb idx hi hg
+  have hTr := fun idx hi => tadTrustedObserve_cell tb idx hi
   refine ⟨⟨?_, ?_, ?_⟩, ⟨?_, ?_, ?_⟩, ⟨?_, ?_, ?_⟩, ?_,
-    ⟨?_, ?_, lmTad_f2_assert_split_witness.1 false 48 (by decide) rfl⟩,
-    ⟨?_, ?_, lmTad_f2_assert_split_witness.1 false 53 (by decide) rfl⟩,
-    ⟨?_, ?_, lmTad_f2_assert_split_witness.1 false 56 (by decide) rfl⟩,
-    ⟨?_, ?_, lmTad_f2_assert_split_witness.1 false 92 (by decide) rfl⟩,
-    ⟨?_, ?_, lmTad_f2_assert_split_witness.1 false 93 (by decide) rfl⟩,
-    ⟨?_, ?_, lmTad_f2_assert_split_witness.1 false 94 (by decide) rfl⟩,
+    ⟨?_, ?_, lmTad_f2_assert_split_witness.1 tb 48 (by decide) rfl⟩,
+    ⟨?_, ?_, lmTad_f2_assert_split_witness.1 tb 53 (by decide) rfl⟩,
+    ⟨?_, ?_, lmTad_f2_assert_split_witness.1 tb 56 (by decide) rfl⟩,
+    ⟨?_, ?_, lmTad_f2_assert_split_witness.1 tb 92 (by decide) rfl⟩,
+    ⟨?_, ?_, lmTad_f2_assert_split_witness.1 tb 93 (by decide) rfl⟩,
+    ⟨?_, ?_, lmTad_f2_assert_split_witness.1 tb 94 (by decide) rfl⟩,
     ⟨?_, ?_, ?_, ?_, ?_⟩⟩
   all_goals first
-    | (rw [hTr _ (by decide)]; rfl)
-    | (rw [hMR _ (by decide) (by decide)]; rfl)
-    | (rw [hLM _ (by decide) (by decide)]; rfl)
+    | (rw [hTr _ (by decide)]; cases tb <;> rfl)
+    | (rw [hMR _ (by decide) (by decide)]; cases tb <;> rfl)
+    | (rw [hLM _ (by decide) (by decide)]; cases tb <;> rfl)
 
-/-- **First-customer `zerocopy` / `verus#3633` raw-pointer `needs_drop` & `variant_count` tests**:
-`*mut OpaqueAdt` has `needs_drop = false` (`24`), `dyn Trait` (`19`) and `(OpaqueAdt, dyn Trait)`
-(`20`) have `needs_drop = true`, `[OpaqueAdt; 0]` (`21`) and `u32` (`18`) have `false`, opaque ADT
-(`22`) and generic `[T; 0]` (`23`) fail closed `.unsupported`; `variant_count::<u32>() == 0` (`15`)
-while `Option<u32>` (`16`) and generic `T` (`17`) fail closed `.unsupported`. -/
-theorem zerocopy_verus3633_needsDrop_variantCount_tests :
-    (tadTrustedObserve false 24 = .returns (.scalar 0 1) ∧ lmTadAuthority.verdict false 24 = some (.returns (.scalar 0 1))) ∧
-    (tadTrustedObserve false 18 = .returns (.scalar 0 1) ∧ lmTadAuthority.verdict false 18 = some (.returns (.scalar 0 1))) ∧
-    (tadTrustedObserve false 19 = .returns (.scalar 1 1) ∧ lmTadAuthority.verdict false 19 = some (.returns (.scalar 1 1))) ∧
-    (tadTrustedObserve false 20 = .returns (.scalar 1 1) ∧ lmTadAuthority.verdict false 20 = some (.returns (.scalar 1 1))) ∧
-    (tadTrustedObserve false 21 = .returns (.scalar 0 1) ∧ lmTadAuthority.verdict false 21 = some (.returns (.scalar 0 1))) ∧
-    (tadTrustedObserve false 22 = .unsupported ∧ tadTrustedObserve false 23 = .unsupported) ∧
-    (tadTrustedObserve false 15 = .returns (.scalar 0 8) ∧ lmTadAuthority.verdict false 15 = some (.returns (.scalar 0 8))) ∧
-    (tadTrustedObserve false 16 = .unsupported ∧ tadTrustedObserve false 17 = .unsupported) := by
-  have hLM := fun idx hi hg => lmTableCheckOf_sound lmTadAuthority lmTadAuthority_tableCheck false idx hi hg
-  have hTr := fun idx hi => tadTrustedObserve_cell false idx hi
+/-- **First-customer `zerocopy` / `verus#3633` raw-pointer `needs_drop` & `variant_count` tests**
+(BOTH modes): `*mut OpaqueAdt` has `needs_drop = false` (`24`), `dyn Trait` (`19`) and
+`(OpaqueAdt, dyn Trait)` (`20`) have `needs_drop = true`, `[OpaqueAdt; 0]` (`21`) and `u32` (`18`)
+have `false`, opaque ADT (`22`) and generic `[T; 0]` (`23`) fail closed `.unsupported`;
+`variant_count::<u32>() == 0` (`15`) while `Option<u32>` (`16`) and generic `T` (`17`) fail closed
+`.unsupported`. -/
+theorem zerocopy_verus3633_needsDrop_variantCount_tests (tb : Bool) :
+    (tadTrustedObserve tb 24 = .returns (.scalar 0 1) ∧ lmTadAuthority.verdict tb 24 = some (.returns (.scalar 0 1))) ∧
+    (tadTrustedObserve tb 18 = .returns (.scalar 0 1) ∧ lmTadAuthority.verdict tb 18 = some (.returns (.scalar 0 1))) ∧
+    (tadTrustedObserve tb 19 = .returns (.scalar 1 1) ∧ lmTadAuthority.verdict tb 19 = some (.returns (.scalar 1 1))) ∧
+    (tadTrustedObserve tb 20 = .returns (.scalar 1 1) ∧ lmTadAuthority.verdict tb 20 = some (.returns (.scalar 1 1))) ∧
+    (tadTrustedObserve tb 21 = .returns (.scalar 0 1) ∧ lmTadAuthority.verdict tb 21 = some (.returns (.scalar 0 1))) ∧
+    (tadTrustedObserve tb 22 = .unsupported ∧ tadTrustedObserve tb 23 = .unsupported) ∧
+    (tadTrustedObserve tb 15 = .returns (.scalar 0 8) ∧ lmTadAuthority.verdict tb 15 = some (.returns (.scalar 0 8))) ∧
+    (tadTrustedObserve tb 16 = .unsupported ∧ tadTrustedObserve tb 17 = .unsupported) := by
+  have hLM := fun idx hi hg => lmTableCheckOf_sound lmTadAuthority lmTadAuthority_tableCheck tb idx hi hg
+  have hTr := fun idx hi => tadTrustedObserve_cell tb idx hi
   refine ⟨⟨?_, ?_⟩, ⟨?_, ?_⟩, ⟨?_, ?_⟩, ⟨?_, ?_⟩, ⟨?_, ?_⟩, ⟨?_, ?_⟩, ⟨?_, ?_⟩, ⟨?_, ?_⟩⟩
   all_goals first
-    | (rw [hTr _ (by decide)]; rfl)
-    | (rw [hLM _ (by decide) (by decide)]; rfl)
+    | (rw [hTr _ (by decide)]; cases tb <;> rfl)
+    | (rw [hLM _ (by decide) (by decide)]; cases tb <;> rfl)
 
-/-- **First-customer `zerocopy` `discriminant_value` tests**:
+/-- **First-customer `zerocopy` `discriminant_value` tests** (BOTH modes + case-63 flip):
 positive enum/struct/ZST/tag-only reads (`57, 58, 59, 60, 65, 66, 97, 99, 106, 107, 113`),
 invalid/uninit tag, uninhabited, null, misaligned, dangling UAF, and OOB UB
 (`61, 62, 64, 68, 98, 100, 101, 103, 104, 108, 111, 114`), honest `.unsupported` boundaries
 (`67, 102, 105, 109, 112, 115`), AND 3-way Tree Borrows mode flip case `63`! -/
-theorem zerocopy_discriminant_value_tests :
+theorem zerocopy_discriminant_value_tests (tb : Bool) :
     -- Positive 3-way cases (`Ordering::Less`, `NonZeroEnum::A`, `Neg16::B`, `Option<u32>` init & uninit payload, `TagAt4`, `[Ordering; 2]` offset 1)
-    (mrTadAuthority.verdict false 57 = some (.returns (.scalar 255 1)) ∧ lmTadAuthority.verdict false 57 = some (.returns (.scalar 255 1))) ∧
-    (mrTadAuthority.verdict false 59 = some (.returns (.scalar 1 1)) ∧ lmTadAuthority.verdict false 59 = some (.returns (.scalar 1 1))) ∧
-    (mrTadAuthority.verdict false 60 = some (.returns (.scalar 300 2)) ∧ lmTadAuthority.verdict false 60 = some (.returns (.scalar 300 2))) ∧
-    (mrTadAuthority.verdict false 65 = some (.returns (.scalar 1 8)) ∧ lmTadAuthority.verdict false 65 = some (.returns (.scalar 1 8))) ∧
-    (mrTadAuthority.verdict false 97 = some (.returns (.scalar 1 8)) ∧ lmTadAuthority.verdict false 97 = some (.returns (.scalar 1 8))) ∧
-    (mrTadAuthority.verdict false 99 = some (.returns (.scalar 1 8)) ∧ lmTadAuthority.verdict false 99 = some (.returns (.scalar 1 8))) ∧
-    (mrTadAuthority.verdict false 113 = some (.returns (.scalar 1 1)) ∧ lmTadAuthority.verdict false 113 = some (.returns (.scalar 1 1))) ∧
+    (mrTadAuthority.verdict tb 57 = some (.returns (.scalar 255 1)) ∧ lmTadAuthority.verdict tb 57 = some (.returns (.scalar 255 1))) ∧
+    (mrTadAuthority.verdict tb 59 = some (.returns (.scalar 1 1)) ∧ lmTadAuthority.verdict tb 59 = some (.returns (.scalar 1 1))) ∧
+    (mrTadAuthority.verdict tb 60 = some (.returns (.scalar 300 2)) ∧ lmTadAuthority.verdict tb 60 = some (.returns (.scalar 300 2))) ∧
+    (mrTadAuthority.verdict tb 65 = some (.returns (.scalar 1 8)) ∧ lmTadAuthority.verdict tb 65 = some (.returns (.scalar 1 8))) ∧
+    (mrTadAuthority.verdict tb 97 = some (.returns (.scalar 1 8)) ∧ lmTadAuthority.verdict tb 97 = some (.returns (.scalar 1 8))) ∧
+    (mrTadAuthority.verdict tb 99 = some (.returns (.scalar 1 8)) ∧ lmTadAuthority.verdict tb 99 = some (.returns (.scalar 1 8))) ∧
+    (mrTadAuthority.verdict tb 113 = some (.returns (.scalar 1 1)) ∧ lmTadAuthority.verdict tb 113 = some (.returns (.scalar 1 1))) ∧
     -- Positive Trusted + LM non-enum / ZST cases (`u32`, `Guarded`, `Option<!>` `1usize`, uninit `&u32`)
-    (lmTadAuthority.verdict false 58 = some (.returns (.scalar 0 1)) ∧ lmTadAuthority.verdict false 66 = some (.returns (.scalar 0 1)) ∧
-     lmTadAuthority.verdict false 106 = some (.returns (.scalar 0 8)) ∧ lmTadAuthority.verdict false 107 = some (.returns (.scalar 0 1))) ∧
+    (lmTadAuthority.verdict tb 58 = some (.returns (.scalar 0 1)) ∧ lmTadAuthority.verdict tb 66 = some (.returns (.scalar 0 1)) ∧
+     lmTadAuthority.verdict tb 106 = some (.returns (.scalar 0 8)) ∧ lmTadAuthority.verdict tb 107 = some (.returns (.scalar 0 1))) ∧
     -- UB cases across 3-way & Trusted+LM (invalid tag, uninit tag, uninhabited, null, misaligned, UAF, OOB)
-    (mrTadAuthority.verdict false 61 = some .undefinedBehavior ∧ lmTadAuthority.verdict false 61 = some .undefinedBehavior ∧
-     mrTadAuthority.verdict false 62 = some .undefinedBehavior ∧ lmTadAuthority.verdict false 62 = some .undefinedBehavior ∧
-     lmTadAuthority.verdict false 64 = some .undefinedBehavior ∧
-     mrTadAuthority.verdict false 68 = some .undefinedBehavior ∧ lmTadAuthority.verdict false 68 = some .undefinedBehavior ∧
-     mrTadAuthority.verdict false 98 = some .undefinedBehavior ∧ lmTadAuthority.verdict false 98 = some .undefinedBehavior ∧
-     lmTadAuthority.verdict false 100 = some .undefinedBehavior ∧ lmTadAuthority.verdict false 101 = some .undefinedBehavior ∧
-     mrTadAuthority.verdict false 103 = some .undefinedBehavior ∧ lmTadAuthority.verdict false 103 = some .undefinedBehavior ∧
-     mrTadAuthority.verdict false 104 = some .undefinedBehavior ∧ lmTadAuthority.verdict false 104 = some .undefinedBehavior ∧
-     lmTadAuthority.verdict false 108 = some .undefinedBehavior ∧ lmTadAuthority.verdict false 111 = some .undefinedBehavior ∧
-     mrTadAuthority.verdict false 114 = some .undefinedBehavior ∧ lmTadAuthority.verdict false 114 = some .undefinedBehavior) ∧
+    (mrTadAuthority.verdict tb 61 = some .undefinedBehavior ∧ lmTadAuthority.verdict tb 61 = some .undefinedBehavior ∧
+     mrTadAuthority.verdict tb 62 = some .undefinedBehavior ∧ lmTadAuthority.verdict tb 62 = some .undefinedBehavior ∧
+     lmTadAuthority.verdict tb 64 = some .undefinedBehavior ∧
+     mrTadAuthority.verdict tb 68 = some .undefinedBehavior ∧ lmTadAuthority.verdict tb 68 = some .undefinedBehavior ∧
+     mrTadAuthority.verdict tb 98 = some .undefinedBehavior ∧ lmTadAuthority.verdict tb 98 = some .undefinedBehavior ∧
+     lmTadAuthority.verdict tb 100 = some .undefinedBehavior ∧ lmTadAuthority.verdict tb 101 = some .undefinedBehavior ∧
+     mrTadAuthority.verdict tb 103 = some .undefinedBehavior ∧ lmTadAuthority.verdict tb 103 = some .undefinedBehavior ∧
+     mrTadAuthority.verdict tb 104 = some .undefinedBehavior ∧ lmTadAuthority.verdict tb 104 = some .undefinedBehavior ∧
+     lmTadAuthority.verdict tb 108 = some .undefinedBehavior ∧ lmTadAuthority.verdict tb 111 = some .undefinedBehavior ∧
+     mrTadAuthority.verdict tb 114 = some .undefinedBehavior ∧ lmTadAuthority.verdict tb 114 = some .undefinedBehavior) ∧
     -- Honest fail-closed `.unsupported` boundaries
-    (tadTrustedObserve false 67 = .unsupported ∧ tadTrustedObserve false 102 = .unsupported ∧
-     tadTrustedObserve false 105 = .unsupported ∧ tadTrustedObserve false 109 = .unsupported ∧
-     tadTrustedObserve false 112 = .unsupported ∧ tadTrustedObserve false 115 = .unsupported) ∧
+    (tadTrustedObserve tb 67 = .unsupported ∧ tadTrustedObserve tb 102 = .unsupported ∧
+     tadTrustedObserve tb 105 = .unsupported ∧ tadTrustedObserve tb 109 = .unsupported ∧
+     tadTrustedObserve tb 112 = .unsupported ∧ tadTrustedObserve tb 115 = .unsupported) ∧
     -- 3-way Tree Borrows mode flip case `63`
     (tadTrustedObserve false 63 = .returns (.scalar 255 1) ∧ tadTrustedObserve true 63 = .undefinedBehavior ∧
      mrTadAuthority.verdict false 63 = some (.returns (.scalar 255 1)) ∧ mrTadAuthority.verdict true 63 = some .undefinedBehavior ∧
      lmTadAuthority.verdict false 63 = some (.returns (.scalar 255 1)) ∧ lmTadAuthority.verdict true 63 = some .undefinedBehavior) := by
-  have hMR := fun tb idx hi hg => mrTableCheckOf_sound mrTadAuthority mrTadAuthority_tableCheck tb idx hi hg
-  have hLM := fun tb idx hi hg => lmTableCheckOf_sound lmTadAuthority lmTadAuthority_tableCheck tb idx hi hg
-  have hTr := fun tb idx hi => tadTrustedObserve_cell tb idx hi
+  have hMR := fun m idx hi hg => mrTableCheckOf_sound mrTadAuthority mrTadAuthority_tableCheck m idx hi hg
+  have hLM := fun m idx hi hg => lmTableCheckOf_sound lmTadAuthority lmTadAuthority_tableCheck m idx hi hg
+  have hTr := fun m idx hi => tadTrustedObserve_cell m idx hi
   refine ⟨⟨?_, ?_⟩, ⟨?_, ?_⟩, ⟨?_, ?_⟩, ⟨?_, ?_⟩, ⟨?_, ?_⟩, ⟨?_, ?_⟩, ⟨?_, ?_⟩,
     ⟨?_, ?_, ?_, ?_⟩,
     ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩,
     ⟨?_, ?_, ?_, ?_, ?_, ?_⟩,
     ⟨?_, ?_, ?_, ?_, ?_, ?_⟩⟩
   all_goals first
-    | (rw [hTr _ _ (by decide)]; rfl)
-    | (rw [hMR _ _ (by decide) (by decide)]; rfl)
-    | (rw [hLM _ _ (by decide) (by decide)]; rfl)
+    | (rw [hTr _ _ (by decide)]; cases tb <;> rfl)
+    | (rw [hMR _ _ (by decide) (by decide)]; cases tb <;> rfl)
+    | (rw [hLM _ _ (by decide) (by decide)]; cases tb <;> rfl)
 
 /-- **First-customer `zerocopy` `abort_immediate` & `core::intrinsics::abort` tests**:
 diverging (`69`, `72`) and non-diverging (`70`, `71`) abort across all 3 authorities, plus
@@ -481,39 +486,39 @@ theorem zerocopy_abort_intrinsics_tests (tb : Bool) :
     | (rw [hTr _ (by decide)]; cases tb <;> rfl)
     | (rw [hLM _ (by decide) (by decide)]; cases tb <;> rfl)
 
-/-- **First-customer `zerocopy` `float_to_int_unchecked` tests**:
+/-- **First-customer `zerocopy` `float_to_int_unchecked` tests** (BOTH modes):
 exact in-range truncation boundaries (`-0.9f32 -> u8 = 0`, `255.99f32 -> u8 = 255`,
 `-128.99f32 -> i8 = -128`, `-2^31 f32 -> i32::MIN`, `-2^127 f64 -> i128::MIN`,
 `2^127 f64 -> u128`, `-0.0f64 -> i64 = 0`), UB boundaries (`-2147483904.0f32 -> i32`,
 `256.0f32 -> u8`, `-1.0f32 -> u8`, `NaN -> u8`, `+inf -> u8`, `2^127 f64 -> i128`, wrong arity
 `87`, destination ABI mismatch `110`), and `f16` honest `.unsupported` (`86`), across Trusted and
 real LeanMiri. -/
-theorem zerocopy_float_to_int_unchecked_tests :
-    (tadTrustedObserve false 74 = .returns (.scalar 0 1) ∧ lmTadAuthority.verdict false 74 = some (.returns (.scalar 0 1))) ∧
-    (tadTrustedObserve false 75 = .returns (.scalar 255 1) ∧ lmTadAuthority.verdict false 75 = some (.returns (.scalar 255 1))) ∧
-    (tadTrustedObserve false 76 = .returns (.scalar 128 1) ∧ lmTadAuthority.verdict false 76 = some (.returns (.scalar 128 1))) ∧
-    (tadTrustedObserve false 77 = .returns (.scalar 2147483648 4) ∧ lmTadAuthority.verdict false 77 = some (.returns (.scalar 2147483648 4))) ∧
-    (tadTrustedObserve false 78 = .undefinedBehavior ∧ lmTadAuthority.verdict false 78 = some .undefinedBehavior) ∧
-    (tadTrustedObserve false 79 = .undefinedBehavior ∧ lmTadAuthority.verdict false 79 = some .undefinedBehavior) ∧
-    (tadTrustedObserve false 80 = .undefinedBehavior ∧ lmTadAuthority.verdict false 80 = some .undefinedBehavior) ∧
-    (tadTrustedObserve false 81 = .undefinedBehavior ∧ lmTadAuthority.verdict false 81 = some .undefinedBehavior) ∧
-    (tadTrustedObserve false 82 = .undefinedBehavior ∧ lmTadAuthority.verdict false 82 = some .undefinedBehavior) ∧
-    (tadTrustedObserve false 83 = .returns (.scalar (2 ^ 127) 16) ∧ lmTadAuthority.verdict false 83 = some (.returns (.scalar (2 ^ 127) 16))) ∧
-    (tadTrustedObserve false 84 = .undefinedBehavior ∧ lmTadAuthority.verdict false 84 = some .undefinedBehavior) ∧
-    (tadTrustedObserve false 85 = .returns (.scalar (2 ^ 127) 16) ∧ lmTadAuthority.verdict false 85 = some (.returns (.scalar (2 ^ 127) 16))) ∧
-    (tadTrustedObserve false 86 = .unsupported ∧ lmTadAuthority.verdict false 86 = some .unsupported) ∧
-    (tadTrustedObserve false 87 = .undefinedBehavior ∧ lmTadAuthority.verdict false 87 = some .undefinedBehavior) ∧
-    (tadTrustedObserve false 88 = .returns (.scalar 0 8) ∧ lmTadAuthority.verdict false 88 = some (.returns (.scalar 0 8))) ∧
-    tadTrustedObserve false 110 = .undefinedBehavior := by
-  have hLM := fun idx hi hg => lmTableCheckOf_sound lmTadAuthority lmTadAuthority_tableCheck false idx hi hg
-  have hTr := fun idx hi => tadTrustedObserve_cell false idx hi
+theorem zerocopy_float_to_int_unchecked_tests (tb : Bool) :
+    (tadTrustedObserve tb 74 = .returns (.scalar 0 1) ∧ lmTadAuthority.verdict tb 74 = some (.returns (.scalar 0 1))) ∧
+    (tadTrustedObserve tb 75 = .returns (.scalar 255 1) ∧ lmTadAuthority.verdict tb 75 = some (.returns (.scalar 255 1))) ∧
+    (tadTrustedObserve tb 76 = .returns (.scalar 128 1) ∧ lmTadAuthority.verdict tb 76 = some (.returns (.scalar 128 1))) ∧
+    (tadTrustedObserve tb 77 = .returns (.scalar 2147483648 4) ∧ lmTadAuthority.verdict tb 77 = some (.returns (.scalar 2147483648 4))) ∧
+    (tadTrustedObserve tb 78 = .undefinedBehavior ∧ lmTadAuthority.verdict tb 78 = some .undefinedBehavior) ∧
+    (tadTrustedObserve tb 79 = .undefinedBehavior ∧ lmTadAuthority.verdict tb 79 = some .undefinedBehavior) ∧
+    (tadTrustedObserve tb 80 = .undefinedBehavior ∧ lmTadAuthority.verdict tb 80 = some .undefinedBehavior) ∧
+    (tadTrustedObserve tb 81 = .undefinedBehavior ∧ lmTadAuthority.verdict tb 81 = some .undefinedBehavior) ∧
+    (tadTrustedObserve tb 82 = .undefinedBehavior ∧ lmTadAuthority.verdict tb 82 = some .undefinedBehavior) ∧
+    (tadTrustedObserve tb 83 = .returns (.scalar (2 ^ 127) 16) ∧ lmTadAuthority.verdict tb 83 = some (.returns (.scalar (2 ^ 127) 16))) ∧
+    (tadTrustedObserve tb 84 = .undefinedBehavior ∧ lmTadAuthority.verdict tb 84 = some .undefinedBehavior) ∧
+    (tadTrustedObserve tb 85 = .returns (.scalar (2 ^ 127) 16) ∧ lmTadAuthority.verdict tb 85 = some (.returns (.scalar (2 ^ 127) 16))) ∧
+    (tadTrustedObserve tb 86 = .unsupported ∧ lmTadAuthority.verdict tb 86 = some .unsupported) ∧
+    (tadTrustedObserve tb 87 = .undefinedBehavior ∧ lmTadAuthority.verdict tb 87 = some .undefinedBehavior) ∧
+    (tadTrustedObserve tb 88 = .returns (.scalar 0 8) ∧ lmTadAuthority.verdict tb 88 = some (.returns (.scalar 0 8))) ∧
+    tadTrustedObserve tb 110 = .undefinedBehavior := by
+  have hLM := fun idx hi hg => lmTableCheckOf_sound lmTadAuthority lmTadAuthority_tableCheck tb idx hi hg
+  have hTr := fun idx hi => tadTrustedObserve_cell tb idx hi
   refine ⟨⟨?_, ?_⟩, ⟨?_, ?_⟩, ⟨?_, ?_⟩, ⟨?_, ?_⟩, ⟨?_, ?_⟩, ⟨?_, ?_⟩, ⟨?_, ?_⟩, ⟨?_, ?_⟩,
     ⟨?_, ?_⟩, ⟨?_, ?_⟩, ⟨?_, ?_⟩, ⟨?_, ?_⟩, ⟨?_, ?_⟩, ⟨?_, ?_⟩, ⟨?_, ?_⟩, ?_⟩
   all_goals first
-    | (rw [hTr _ (by decide)]; rfl)
-    | (rw [hLM _ (by decide) (by decide)]; rfl)
-    | (change lmTadToVerdict (lmTadObserve false 86) = some .unsupported;
-       rw [lmTad_f1_abort_and_f10_f16_companions.2.2.2]; rfl)
+    | (rw [hTr _ (by decide)]; cases tb <;> rfl)
+    | (rw [hLM _ (by decide) (by decide)]; cases tb <;> rfl)
+    | (change lmTadToVerdict (lmTadObserve tb 86) = some .unsupported;
+       rw [lmTad_ungated_failClosed tb 86 (by decide) rfl]; rfl)
 
 /-- Lifted F1/F2/F10/F16/F18 & universal Tree Borrows `beforeMemoryRead` agreement companions from
 both shards. -/
@@ -535,9 +540,13 @@ theorem tad_lifted_companions :
     type_of% lmTad_f2_assert_split_nonvacuity ∧
     type_of% mrTad_ub_reason_locks_complete ∧
     type_of% mrTad_assertSplit_reason_locks ∧
+    type_of% @mrPairU8NeverTy_decode_universal ∧
+    type_of% @mrZstUninhabitedTy_decode_universal ∧
+    type_of% mrTad_ungated_failClosed ∧
     type_of% lmTad_ub_reason_locks_complete ∧
     type_of% lmTad_align_checkPtrAlign_structured ∧
-    type_of% lmTadObserve_rawErr_same_exec :=
+    type_of% lmTadObserve_rawErr_same_exec ∧
+    type_of% lmTad_ungated_failClosed :=
   ⟨mrTad_ub_and_abort_reason_locks,
    mrTad_f16_null_fnPtr_and_nonZero_companion,
    mrTad_f16_decodeDiscriminant_vs_typeDecode_companion,
@@ -555,9 +564,13 @@ theorem tad_lifted_companions :
    lmTad_f2_assert_split_nonvacuity,
    mrTad_ub_reason_locks_complete,
    mrTad_assertSplit_reason_locks,
+   @mrPairU8NeverTy_decode_universal,
+   @mrZstUninhabitedTy_decode_universal,
+   mrTad_ungated_failClosed,
    lmTad_ub_reason_locks_complete,
    lmTad_align_checkPtrAlign_structured,
-   lmTadObserve_rawErr_same_exec⟩
+   lmTadObserve_rawErr_same_exec,
+   lmTad_ungated_failClosed⟩
 
 /-- **Full 116 × 2 gate partition for BOTH real authorities**: on every catalog cell and mode, each
 authority either matches the frozen Trusted verdict (gated) or honestly reports `.unsupported`
@@ -756,6 +769,9 @@ run_cmd do
   let lmUbCell111 ← elabT (← `(lmUbCellOkU true 111))
   let lmUngated26 ← elabT (← `(lmTadObserveU true 26))
   let mrUngated74 ← elabT (← `(mrTadObserve false 74))
+  let lmDivSplit28 ← elabT (← `(lmCheckAssertSplitCellU true 28))
+  let lmDivCall43 ← elabT (← `((tadEvalIntrinsicRawU ⟨LeanMiriSpec.HeapAllocAndWidePtrLM.lmInit false, none⟩
+    "assert_zero_valid" #[tyRefU32] #[] layUnit none true).obs))
   let lmRealObs (tb : Bool) (i : Nat) : Expr :=
     mkApp2 (mkConst (lmNs ++ `lmTadObserve)) (toExpr tb) (mkNatLit i)
   let assertBundleMrPosVal ← liftTermElabM <| MetaM.run' <| do
@@ -835,7 +851,13 @@ run_cmd do
       eqCtl "MR ungated float case 74 forged as okScalar 0 1 instead of unsupported"
         `mrUngated74 mrObsTy mrUngated74
         (mkApp2 (mkConst (mrNs ++ `MrTadObs.okScalar)) (mkNatLit 0) (mkNatLit 1))
-        (mkConst (mrNs ++ `MrTadObs.unsupported)) ]
+        (mkConst (mrNs ++ `MrTadObs.unsupported)),
+      eqCtl "LM diverging F2 assertSplit case 28 (fCallDiv ret=none + ValidityVisitor) forged as false"
+        `lmDivSplit28Tb boolTy lmDivSplit28 (toExpr false) (toExpr true),
+      eqCtl "LM diverging assert_zero_valid::<&u32>() (case 43, ret=none) forged as okAbort instead of ub"
+        `lmDivCall43 lmObsTy lmDivCall43
+        (mkConst (lmNs ++ `LmTadObs.okAbort))
+        (mkConst (lmNs ++ `LmTadObs.ub)) ]
 
   let savedEnv ← getEnv
   let tryKernelAdd (d : Declaration) : CoreM (Option String) := do
@@ -870,7 +892,7 @@ run_cmd do
     | none => honestCount := honestCount + 1
     | some msg =>
       throwError "anti-forgery FAILURE: kernel rejected honest twin for {label}: {msg}"
-  unless rejectedCount ≥ 42 && rejectedCount == honestCount do
+  unless rejectedCount ≥ 44 && rejectedCount == honestCount do
     throwError "anti-forgery audit vacuous: rejected={rejectedCount}, honest={honestCount}"
 
   -- 2. MUTUAL 3-WAY IMPORT ISOLATION across Bundle, MR, and LM — over the full TRANSITIVE
