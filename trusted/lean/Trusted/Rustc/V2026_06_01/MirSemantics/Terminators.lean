@@ -5033,7 +5033,8 @@ handled uniformly):
      entries) and transition (`freezeTreeBorrowsOnReadAtProj`); load the active
      or foreign frame slot (dead / uninitialized -> `.ub`); verify alignment
      (`checkDiscriminantStackAlign`); project without rejecting uninitialized
-     payload fields (`readProjectedValueRaw` when `ptrVal.offsetBytes = 0`, or
+     payload fields (`readProjectedValueRaw` when `ptrVal.offsetBytes = 0` and the
+     borrowed place has type `T` itself, failing closed on any other place type, or
      `evalStackThinPtrTypedDerefRead` for non-zero element offsets); extract
      the tag (`readDirectDiscriminantTag`);
 4. validate range FIRST, declared variant, and sound variant inhabitedness via
@@ -5162,7 +5163,21 @@ def evalMultiVariantDiscriminantValue
               | true =>
                 let loadedValRes : ProjReadResult :=
                   match Nat.beq ptrVal.offsetBytes 0 with
-                  | true => readProjectedValueRaw s.frame.locals targetRootVal entry.targetProjection
+                  | true =>
+                    -- The structural read is only meaningful when the borrowed place
+                    -- has type `T` itself (a pointer cast to `*const T` from a place
+                    -- of another type would reinterpret an unrelated `Value`).
+                    match
+                      placeTyResolved
+                        targetDecls
+                        targetLayouts
+                        { local_ := entry.targetLocal, projection := entry.targetProjection }
+                    with
+                    | .some targetTy =>
+                      match rigidTyEq targetTy.kind pointeeTy with
+                      | true => readProjectedValueRaw s.frame.locals targetRootVal entry.targetProjection
+                      | false => .unsupported
+                    | .none => .unsupported
                   | false =>
                     let ptTy : Ty := { kind := pointeeTy, layoutIdx := 0 }
                     match
@@ -5213,12 +5228,13 @@ Evaluate `discriminant_value::<T>(v: &T)`.
   argument succeeds.
 - An ADT with a single-variant layout (`Variants::Single { index }`) reads no
   memory:
-  - if `layoutDeclaredTagTable l` records `discBits` at `index` and the
-    destination has known integer width `destBytes`, returns
-    `discBits mod 2^(8 * destBytes)` at `destBytes`;
+  - a declared tag table (`layoutDeclaredTagTable`) is never consulted for a
+    single-variant layout: there is no tag whose width and signedness would fix
+    how a recorded bit pattern extends to the `isize` discriminant (a negative
+    explicit discriminant masked to a narrower width would be misread);
   - if `pointeeTy` is `core::option::Option<_>` with `index = 0` (`Option<!>`)
     and `destBytes` is known, returns `0` at `destBytes` (`0isize`);
-  - if `index = 0`, `layoutDeclaredTagTable l = []`, and the destination is
+  - if `index = 0` and the destination is
     `u8` (structs and unions; note `#[repr(u8)]` enums get `Variants::Multiple`
     from `rustc`, while `#[repr(Rust)]` enums have `isize` discriminants),
     returns `0u8`;
@@ -5307,32 +5323,21 @@ def evalDiscriminantValueCall
               | true, _ => MirStepNode.fail .ub
               | false, .empty => MirStepNode.fail .ub
               | false, .single index =>
-                match get? (layoutDeclaredTagTable l) index with
-                | .some discBits =>
-                  match intrinsicDiscriminantDestTy? bodyLocalDecls bodyLayouts destination with
-                  | .some destTy =>
-                    match intCastTargetBytes destTy with
-                    | .some destBytes =>
-                      writeIntrinsicReturn s locals' destination targetBb
-                        (.scalar ⟨Nat.mod discBits (scalarModulus destBytes), destBytes⟩)
-                    | .none => MirStepNode.unsupported
+                match
+                  Bool.and (Nat.beq index 0) (stringEq defPath "core::option::Option"),
+                  intrinsicDiscriminantDestTy? bodyLocalDecls bodyLayouts destination
+                with
+                | true, .some destTy =>
+                  match intCastTargetBytes destTy with
+                  | .some destBytes =>
+                    writeIntrinsicReturn s locals' destination targetBb (.scalar ⟨0, destBytes⟩)
                   | .none => MirStepNode.unsupported
-                | .none =>
-                  match
-                    Bool.and (Nat.beq index 0) (stringEq defPath "core::option::Option"),
-                    intrinsicDiscriminantDestTy? bodyLocalDecls bodyLayouts destination
-                  with
-                  | true, .some destTy =>
-                    match intCastTargetBytes destTy with
-                    | .some destBytes =>
-                      writeIntrinsicReturn s locals' destination targetBb (.scalar ⟨0, destBytes⟩)
-                    | .none => MirStepNode.unsupported
-                  | false, .some (.uint .u8) =>
-                    match Nat.beq index 0, layoutDeclaredTagTable l with
-                    | true, .nil =>
-                      writeIntrinsicReturn s locals' destination targetBb (.scalar ⟨0, 1⟩)
-                    | _, _ => MirStepNode.unsupported
-                  | _, _ => MirStepNode.unsupported
+                | false, .some (.uint .u8) =>
+                  match Nat.beq index 0 with
+                  | true =>
+                    writeIntrinsicReturn s locals' destination targetBb (.scalar ⟨0, 1⟩)
+                  | false => MirStepNode.unsupported
+                | _, _ => MirStepNode.unsupported
               | false, .multiple tag tagField variantShapes =>
                 evalMultiVariantDiscriminantValue
                   s pointeeTy l tag tagField variantShapes
@@ -7003,6 +7008,13 @@ def evalDirectRustIntrinsic?
                  | false =>
                    match classifyRustIntrinsic? rtTarget.defPath with
                    | .some .constEvalSelect => MirStepNode.fail .ub
+                   -- An aborting runtime target (`abort_immediate`, or the pinned
+                   -- toolchain's `core::intrinsics::abort`) aborts, as it did when
+                   -- `core::intrinsics::abort` was only an aborting-panic path.
+                   | .some .abortImmediate =>
+                     match unpackedArgs with
+                     | .nil => MirStepNode.retOutcome .abort
+                     | _ => MirStepNode.fail .ub
                    | .some rtKind =>
                      let rtTarget' :=
                        withConstEvalSelectIntrinsicTypeArgs
