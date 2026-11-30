@@ -42,54 +42,72 @@ semantics: every theorem below is about `v2026Step` / `stepMirFn` on
    with first-match edge conditions), `.callCut` (modular callee-summary
    cut), and `.stuck` (fail closed).
 2. **Modular callee-summary cuts (`SymCallCut`, `SymCallExec`,
-   `SymCalleeContract`)**. A cut intercepts a direct `.call` (matched by
-   callee `DefPath`, optional monomorphized type arguments via
-   `Anneal.MirTyEqV2026`, and arity): Stage A takes the real symbolic push
-   step, then jumps straight to the caller continuation with the summary's
-   return value, WITHOUT stepping the callee body. The obligation recorded in
-   the tree (`SymCallExec`) is real trusted execution: from the pushed callee
-   entry state the machine takes at most `steps` `v2026Step`s to exactly the
-   caller continuation state (caller frame, caller stack, and base memory
-   preserved). `symProgStep_onto` proves the symbolic stepper parametric in
-   the caller stack, so a callee run proved ONCE on the empty stack
-   (`symProgRunSteps cfg k (symCalleeEntry callee args []) = .ret v fin cs`)
-   discharges that obligation above EVERY caller stack
-   (`symCalleeContract_of_run`), including nested calls inside the callee.
+   `SymCalleeContract`, `SymRelCalleeContract`, `SymPathTree.maxCutSteps`)**.
+   A cut intercepts a direct `.call` (matched by callee `DefPath`, optional
+   monomorphized type arguments via `Anneal.MirTyEqV2026`, and arity): Stage A
+   takes the real symbolic push step, then jumps straight to the caller
+   continuation with the summary's return value WITHOUT stepping the callee
+   body, consuming O(1) caller fuel regardless of `summary.steps` (including
+   symbolic `summary.steps : Nat`). Total trusted execution steps are bounded
+   by `fuel + tree.maxCutSteps` (computed via pure `@Acc.rec` over `SymTreeSub`).
+   The obligation recorded in the tree (`SymCallExec`) is real trusted
+   execution: from the pushed callee entry state the machine takes at most
+   `steps` `v2026Step`s to exactly the caller continuation state (caller frame,
+   caller stack, and base memory preserved). `symProgStep_onto` and
+   `symTreeCore_onto_return` prove symbolic stepping and path-tree execution
+   parametric in the caller stack, so both straight-line callees
+   (`symCalleeContract_of_run`) and arbitrary branching / nested-cut callees
+   (`symCalleeContract_of_tree`, `symRelCalleeContract_of_tree` with fresh
+   return variables via `symEnvUpdate` + syntactic unused-variable predicates)
+   discharge cut obligations above EVERY caller stack.
 3. **Stage B — leaf-only discharge & pruning (`SymTreeHolds`)**. Side
    conditions and leaf postconditions are proof obligations; `SwitchInt` edge
    conditions are assumptions, so infeasible alternatives are pruned at the
    leaf (`SymTreeHolds.of_false`, `SymTreeHolds.of_certCut`). Forks are
    exhaustive (`symProgStep_branch_exhaustive`), so discharging every
    feasible leaf is adequate: `symTreeHolds_sound` /
-   `symProgExecTree_sound` and the entry bridges to `ExecWithinStepsV2026`,
-   `ExecStatefulWithinStepsV2026`, `MirWpConverges`, `execStepOutcome`,
-   `VerificationResult`, and `StatefulVerificationResult`.
+   `symProgExecTree_sound`, Episode-2 loop composition bridges to
+   `StepBoundV2026.BoundedReachV2026` and `Framework.StepWp.execUntil`
+   (`reachesOrCut_to_done_or_boundedReach`, `reachesOrCut_iff_execUntil`,
+   `symProgExecTreeUntil_done_or_boundedReach`,
+   `symProgExecTreeUntil_execUntil`), and the entry bridges to
+   `ExecWithinStepsV2026`, `ExecStatefulWithinStepsV2026`, `MirWpConverges`,
+   `execStepOutcome`, `VerificationResult`, and `StatefulVerificationResult`.
 
 ## Interface for downstream modules
 
 * Trees and cuts: `SymPathTree` (`.ret`, `.cont`, `.branch`, `.callCut`,
-  `.stuck`), `SymCallCut`, `SymCallSummary`, `SymCallCutInfo`.
+  `.stuck`), `SymPathTree.maxCutSteps`, `SymCallCut`, `SymCallSummary`,
+  `SymCallCutInfo`.
 * Stage A: `symProgExecTree`, `symProgExecTreeUntil` (checkpoint predicate
-  `stop`), `symProgExecTreeWith` (`SymBlockCtx`), all instances of
+  `stop`), `symProgExecTreeWith` (`SymBlockCtx`, proven equal to
+  `symProgExecTreeUntil` by `symProgExecTreeWith_eq`), all instances of
   `symTreeCore` (arbitrary stepper / cut oracle / checkpoint predicate).
 * Stage B: `SymTreeHolds` (constructors `.ret`, `.cont`, `.branch`,
   `.callCut`), its inversions, `SymTreeHolds.mono`, `.of_false`, `.of_unsat`,
   `.of_certCut`, `.callCut_same_env`, `.callCut_of_contract`,
+  `.callCut_of_contract_pre`, `.callCut_of_relContract`,
   `symAltsHold_cons` / `symAltsHold_nil`.
-* Calls: `SymCallExec`, `SymCalleeContract`, `symCalleeEntry`,
+* Calls & framing: `SymCallExec`, `SymFramedCallExec`, `SymCalleeContract`,
+  `SymRelCalleeContract`, `SymTreeFramedHolds`, `symCalleeEntry`,
   `symReturnInto`, `symProgOnto`, `symProgStep_onto`,
   `symProgRunSteps_onto_step`, `symProgRunSteps_onto_ret`,
-  `symCallExec_of_run`, `symCalleeContract_of_run`,
-  `symProgStepSummary_sound`, `symCallCutOracle_spec`.
-* Adequacy: `ReachesOrCutWithinV2026` (+ `reachesOrCut_bind`,
-  `reachesOrCut_false_iff`, `reachesDoneWithin_of_reachesOrCut`),
+  `symTreeCore_onto_return`, `symCallExec_of_run`, `symCalleeContract_of_run`,
+  `symCalleeContract_of_tree`, `symRelCalleeContract_of_tree`, `symEnvUpdate`
+  and `sym*VarUnused` frame lemmas, `symProgStepSummary_sound`,
+  `symCallCutOracle_spec`.
+* Adequacy & loop bridges: `ReachesOrCutWithinV2026` (+ `reachesOrCut_bind`,
+  `reachesOrCut_false_iff`, `reachesDoneWithin_of_reachesOrCut`,
+  `reachesOrCut_to_done_or_boundedReach`,
+  `reachesOrCut_false_post_iff_boundedReach`, `reachesOrCut_iff_execUntil`),
   `symTreeCore_sound`, `symTreeHolds_sound`, `symTreeHoldsWith_sound`,
   `symTreeHolds_sound_resume`, `symProgExecTree_sound`,
-  `symProgExecTree_reachesDone`, `symProgStep_branch_exhaustive`, and the
+  `symProgExecTree_reachesDone`, `symProgExecTreeUntil_done_or_boundedReach`,
+  `symProgExecTreeUntil_execUntil`, `symProgStep_branch_exhaustive`, and the
   entry bridges `symProgExecTree_entry_execWithinSteps`,
-  `_entry_execStatefulWithinSteps`, `_entry_mirWpConverges`,
-  `_entry_execStepOutcome`, `_entry_verificationResult`,
-  `_entry_statefulVerificationResult`.
+  `_entry_execWithinSteps_of_le`, `_entry_execStatefulWithinSteps`,
+  `_entry_mirWpConverges`, `_entry_execStepOutcome`,
+  `_entry_verificationResult`, `_entry_statefulVerificationResult`.
 
 Every definition is computable with zero `._unsafe_rec`; every theorem
 depends on at most `propext`, except the two `VerificationResult` bridges and
@@ -176,6 +194,121 @@ inductive SymPathTree : Type where
   | callCut (info : SymCallCutInfo) (conds : List SymCond) (next : SymPathTree)
   /-- Outside the supported fragment (fail closed). -/
   | stuck (conds : List SymCond)
+
+/-- Direct immediate subterm relation on `SymPathTree ⊕ List (SymCond × SymPathTree)`
+for pure `@Acc.rec` tree recursion (zero `._unsafe_rec`, zero `_sparseCasesOn`,
+zero compiler overrides, 100% computable, zero axioms). -/
+inductive SymTreeSub :
+    Sum SymPathTree (List (SymCond × SymPathTree)) →
+    Sum SymPathTree (List (SymCond × SymPathTree)) → Prop where
+  | branchAlts (alts : List (SymCond × SymPathTree)) (cs : List SymCond) :
+      SymTreeSub (.inr alts) (.inl (.branch alts cs))
+  | callCutNext (info : SymCallCutInfo) (cs : List SymCond) (next : SymPathTree) :
+      SymTreeSub (.inl next) (.inl (.callCut info cs next))
+  | consHead (c : SymCond) (t : SymPathTree) (rest : List (SymCond × SymPathTree)) :
+      SymTreeSub (.inl t) (.inr ((c, t) :: rest))
+  | consTail (c : SymCond) (t : SymPathTree) (rest : List (SymCond × SymPathTree)) :
+      SymTreeSub (.inr rest) (.inr ((c, t) :: rest))
+
+/-- Transparent accessibility proof for `SymPathTree` under `SymTreeSub`. -/
+abbrev symTreeSubAcc : (t : SymPathTree) → Acc SymTreeSub (.inl t) :=
+  @SymPathTree.rec
+    (fun t => Acc SymTreeSub (.inl t))
+    (fun alts => Acc SymTreeSub (.inr alts))
+    (fun ct => Acc SymTreeSub (.inl ct.2))
+    (fun _ _ _ => Acc.intro _ (fun _ h => nomatch h))
+    (fun _ _ => Acc.intro _ (fun _ h => nomatch h))
+    (fun _ _ ihAlts => Acc.intro _ (fun _ h => by cases h; exact ihAlts))
+    (fun _ _ _ ihNext => Acc.intro _ (fun _ h => by cases h; exact ihNext))
+    (fun _ => Acc.intro _ (fun _ h => nomatch h))
+    (Acc.intro _ (fun _ h => nomatch h))
+    (fun head tail ihHead ihTail => Acc.intro _ (fun _ h => by
+      cases h with
+      | consHead => exact ihHead
+      | consTail => exact ihTail))
+    (fun _ _ ihT => ihT)
+
+/-- Transparent accessibility proof for `List (SymCond × SymPathTree)` under `SymTreeSub`. -/
+abbrev symTreeAltsSubAcc : (alts : List (SymCond × SymPathTree)) → Acc SymTreeSub (.inr alts) :=
+  @SymPathTree.rec_1
+    (fun t => Acc SymTreeSub (.inl t))
+    (fun alts => Acc SymTreeSub (.inr alts))
+    (fun ct => Acc SymTreeSub (.inl ct.2))
+    (fun _ _ _ => Acc.intro _ (fun _ h => nomatch h))
+    (fun _ _ => Acc.intro _ (fun _ h => nomatch h))
+    (fun _ _ ihAlts => Acc.intro _ (fun _ h => by cases h; exact ihAlts))
+    (fun _ _ _ ihNext => Acc.intro _ (fun _ h => by cases h; exact ihNext))
+    (fun _ => Acc.intro _ (fun _ h => nomatch h))
+    (Acc.intro _ (fun _ h => nomatch h))
+    (fun head tail ihHead ihTail => Acc.intro _ (fun _ h => by
+      cases h with
+      | consHead => exact ihHead
+      | consTail => exact ihTail))
+    (fun _ _ ihT => ihT)
+
+/-- Pure `@Acc.rec` computation of the maximum sum of callee-cut step budgets
+along any path of a `SymPathTree`. Reduces by `rfl` even when `info.steps` is
+symbolic. -/
+def symTreeMaxCutStepsAux (x : Sum SymPathTree (List (SymCond × SymPathTree)))
+    (h : Acc SymTreeSub x) : Nat :=
+  @Acc.rec (Sum SymPathTree (List (SymCond × SymPathTree))) SymTreeSub (fun _ _ => Nat)
+    (fun s _ ih =>
+      match s with
+      | .inr [] => 0
+      | .inr ((c, t) :: rest) =>
+        natMax (ih (.inl t) (.consHead c t rest)) (ih (.inr rest) (.consTail c t rest))
+      | .inl t =>
+        match t with
+        | .ret _ _ _ => 0
+        | .cont _ _ => 0
+        | .stuck _ => 0
+        | .branch alts cs => ih (.inr alts) (.branchAlts alts cs)
+        | .callCut info cs next => info.steps + ih (.inl next) (.callCutNext info cs next))
+    x h
+
+/-- Maximum sum of `info.steps` over `.callCut` nodes along any path of `t`
+(`0` when `t` contains no call cuts; `rfl`-reducible on concrete and symbolic
+`info.steps`). -/
+def SymPathTree.maxCutSteps (t : SymPathTree) : Nat :=
+  symTreeMaxCutStepsAux (.inl t) (symTreeSubAcc t)
+
+/-- Maximum `maxCutSteps` across a list of fork alternatives. -/
+def SymPathTree.altsMaxCutSteps (alts : List (SymCond × SymPathTree)) : Nat :=
+  symTreeMaxCutStepsAux (.inr alts) (symTreeAltsSubAcc alts)
+
+theorem SymPathTree.maxCutSteps_ret (v : SymVal) (fin : SymProg) (cs : List SymCond) :
+    (SymPathTree.ret v fin cs).maxCutSteps = 0 := rfl
+
+theorem SymPathTree.maxCutSteps_cont (p : SymProg) (cs : List SymCond) :
+    (SymPathTree.cont p cs).maxCutSteps = 0 := rfl
+
+theorem SymPathTree.maxCutSteps_stuck (cs : List SymCond) :
+    (SymPathTree.stuck cs).maxCutSteps = 0 := rfl
+
+theorem SymPathTree.maxCutSteps_branch (alts : List (SymCond × SymPathTree)) (cs : List SymCond) :
+    (SymPathTree.branch alts cs).maxCutSteps = SymPathTree.altsMaxCutSteps alts := rfl
+
+theorem SymPathTree.maxCutSteps_callCut (info : SymCallCutInfo) (cs : List SymCond)
+    (next : SymPathTree) :
+    (SymPathTree.callCut info cs next).maxCutSteps = info.steps + next.maxCutSteps := rfl
+
+theorem SymPathTree.altsMaxCutSteps_nil : SymPathTree.altsMaxCutSteps [] = 0 := rfl
+
+theorem SymPathTree.altsMaxCutSteps_cons (c : SymCond) (t : SymPathTree)
+    (rest : List (SymCond × SymPathTree)) :
+    SymPathTree.altsMaxCutSteps ((c, t) :: rest) =
+      natMax t.maxCutSteps (SymPathTree.altsMaxCutSteps rest) := rfl
+
+theorem SymPathTree.le_altsMaxCutSteps :
+    ∀ {alts : List (SymCond × SymPathTree)} {c : SymCond} {t : SymPathTree},
+      (c, t) ∈ alts → t.maxCutSteps ≤ SymPathTree.altsMaxCutSteps alts
+  | [], _, _, h => nomatch h
+  | (_, t₀) :: rest, _, _, h => by
+    cases h with
+    | head => exact le_natMax_left t₀.maxCutSteps (SymPathTree.altsMaxCutSteps rest)
+    | tail _ h' =>
+      exact Nat.le_trans (SymPathTree.le_altsMaxCutSteps h')
+        (le_natMax_right t₀.maxCutSteps (SymPathTree.altsMaxCutSteps rest))
 
 /-! ## Part II: Trusted Target Predicate with Checkpoints -/
 
@@ -319,6 +452,93 @@ theorem reachesDoneWithin_of_reachesOrCut {body : CapturedMir} {post : MirOutcom
   reachesOrCut_false_iff.mp
     (reachesOrCut_bind (fun s' hq => reachesOrCut_false_iff.mpr (hCont s' hq)) h)
 
+/-- Constructive split into exit-or-loop-checkpoint for `StepBoundV2026` loop
+rules (`v2026_loop_countdown`, `v2026_loop_nat_bounded`,
+`v2026_loop_cnfOrd_exists`). -/
+theorem reachesOrCut_to_done_or_boundedReach {body : CapturedMir} {post : MirOutcome → Prop}
+    {Q : MachineState → Prop} :
+    ∀ {b : Nat} {s : MachineState},
+      ReachesOrCutWithinV2026 body post Q b s →
+      ReachesDoneWithinV2026 body post b s ∨ BoundedReachV2026 body Q b s
+  | 0, _, h => Or.inr (BoundedReachV2026.refl 0 h)
+  | b + 1, _, h =>
+    match h with
+    | Or.inl hQ => Or.inr (BoundedReachV2026.refl (b + 1) hQ)
+    | Or.inr (Or.inl ⟨out, hs, hp⟩) => Or.inl (Or.inl ⟨out, hs, hp⟩)
+    | Or.inr (Or.inr ⟨s', hs, hRest⟩) =>
+      match reachesOrCut_to_done_or_boundedReach hRest with
+      | Or.inl hDone => Or.inl (Or.inr ⟨s', hs, hDone⟩)
+      | Or.inr hReach => Or.inr (BoundedReachV2026.step hs hReach)
+
+/-- When no `.done` exit is permitted (`post := fun _ => False`),
+`ReachesOrCutWithinV2026` is exact `StepBoundV2026.BoundedReachV2026`. -/
+theorem reachesOrCut_false_post_iff_boundedReach {body : CapturedMir} {Q : MachineState → Prop}
+    {b : Nat} {s : MachineState} :
+    ReachesOrCutWithinV2026 body (fun _ => False) Q b s ↔ BoundedReachV2026 body Q b s := by
+  refine ⟨fun h => ?_, fun h => ?_⟩
+  · cases reachesOrCut_to_done_or_boundedReach h with
+    | inl hDone =>
+      have hFalse : ∀ {k : Nat} {st : MachineState},
+          ReachesDoneWithinV2026 body (fun _ => False) k st → False := by
+        intro k
+        induction k with
+        | zero => intro _ hf; exact hf
+        | succ k ih =>
+          intro _ hD
+          cases hD with
+          | inl hOut =>
+            obtain ⟨_, _, hF⟩ := hOut
+            exact hF
+          | inr hSt =>
+            obtain ⟨_, _, hRest⟩ := hSt
+            exact ih hRest
+      exact False.elim (hFalse hDone)
+    | inr hReach => exact hReach
+  · obtain ⟨k, s', hk, hSteps, hQ⟩ := h
+    have hR : ReachesOrCutWithinV2026 body (fun _ => False) Q (k + 0) s :=
+      reachesOrCut_of_stepsTo hSteps hQ
+    rw [Nat.add_zero] at hR
+    exact ReachesOrCutWithinV2026.mono hk hR
+
+/-- Exact equivalence with `Framework.StepWp.execUntil` (feeding
+`StepBoundV2026.v2026_loop_cnfOrd_of_execUntil` directly). -/
+theorem reachesOrCut_iff_execUntil {body : CapturedMir} {post : MirOutcome → Prop}
+    {Q : MachineState → Prop} :
+    ∀ {b : Nat} {s : MachineState},
+      ReachesOrCutWithinV2026 body post Q b s ↔
+        execUntil (v2026Step body) Q post (fun _ => False) b s
+  | 0, _ => Iff.rfl
+  | b + 1, s => by
+    refine ⟨fun h => ?_, fun h => ?_⟩
+    · show Q s ∨ _
+      cases h with
+      | inl hQ => exact Or.inl hQ
+      | inr hRest =>
+        refine Or.inr ?_
+        cases hRest with
+        | inl hDone =>
+          obtain ⟨out, hs, hp⟩ := hDone
+          rw [hs]
+          exact hp
+        | inr hStep =>
+          obtain ⟨s', hs, hR⟩ := hStep
+          rw [hs]
+          exact (reachesOrCut_iff_execUntil (b := b)).mp hR
+    · cases h with
+      | inl hQ => exact Or.inl hQ
+      | inr hRest =>
+        refine Or.inr ?_
+        cases hs : v2026Step body s with
+        | done out =>
+          rw [hs] at hRest
+          exact Or.inl ⟨out, rfl, hRest⟩
+        | step s' =>
+          rw [hs] at hRest
+          exact Or.inr ⟨s', rfl, (reachesOrCut_iff_execUntil (b := b)).mpr hRest⟩
+        | fault _ =>
+          rw [hs] at hRest
+          exact False.elim hRest
+
 /-! ## Part III: Stack Parametricity of the Symbolic Stepper
 
 `symProgStep` inspects the caller stack only at a `.return_` terminator, and
@@ -353,6 +573,21 @@ theorem symProgOnto_stack (below : List SymSaved) (p : SymProg) :
   cases p
   rfl
 
+theorem symProgOnto_nil (p : SymProg) : symProgOnto [] p = p := by
+  cases p with
+  | mk f stk act =>
+    unfold symProgOnto
+    dsimp only
+    rw [List.append_nil]
+
+theorem symProgOnto_append (below₁ below₂ : List SymSaved) (p : SymProg) :
+    symProgOnto below₂ (symProgOnto below₁ p) = symProgOnto (below₁ ++ below₂) p := by
+  cases p with
+  | mk f stk act =>
+    unfold symProgOnto
+    dsimp only
+    rw [List.append_assoc]
+
 /-- `true` exactly for a dead slot. -/
 def symSlotIsDead : SymSlot → Bool
   | .dead => true
@@ -382,6 +617,356 @@ def symReturnInto (v : SymVal) (caller : SymSaved) (rest : List SymSaved) : SymS
               stack := rest
               active := some caller.callerBody } []
   | _ :: _ => .stuck
+
+theorem symReturnInto_onto {v : SymVal} {caller : SymSaved} {rest : List SymSaved}
+    {cont : SymProg} (below : List SymSaved)
+    (h : symReturnInto v caller rest = .step cont []) :
+    symReturnInto v caller (rest ++ below) = .step (symProgOnto below cont) [] := by
+  unfold symReturnInto at h
+  unfold symReturnInto
+  cases hProj : caller.destination.projection with
+  | cons _ _ => rw [hProj] at h; cases h
+  | nil =>
+    rw [hProj] at h
+    dsimp only at h
+    dsimp only
+    cases hGet : symGet? caller.frame.locals caller.destination.local_ with
+    | none => rw [hGet] at h; cases h
+    | some sl =>
+      rw [hGet] at h
+      dsimp only at h
+      dsimp only
+      cases hDead : symSlotIsDead sl with
+      | true => rw [hDead] at h; cases h
+      | false =>
+        rw [hDead] at h
+        dsimp only at h
+        dsimp only
+        cases hSet : symSet? caller.frame.locals caller.destination.local_ (.init v) with
+        | none => rw [hSet] at h; cases h
+        | some locals' =>
+          rw [hSet] at h
+          injection h with h1 _
+          subst h1
+          rfl
+
+private theorem ite_of_true {α : Type} {c : Prop} [inst : Decidable c] {t e : α} (hc : c) :
+    (if c then t else e) = t := by
+  cases inst with
+  | isTrue _ => rfl
+  | isFalse h => exact False.elim (h hc)
+
+private theorem ite_of_false {α : Type} {c : Prop} [inst : Decidable c] {t e : α} (hc : ¬ c) :
+    (if c then t else e) = e := by
+  cases inst with
+  | isTrue h => exact False.elim (hc h)
+  | isFalse _ => rfl
+
+private theorem listSet_eval_eq {env env' : SymEnv} {v ret : SymVal} :
+    ∀ (ls : List SymSlot) (idx : Nat),
+      v.eval env = ret.eval env' →
+      symSlotsEval env ls = symSlotsEval env' ls →
+      symSlotsEval env (ls.set idx (.init v)) = symSlotsEval env' (ls.set idx (.init ret))
+  | [], _, _, _ => rfl
+  | _ :: tl, 0, hVal, hLocs => by
+    unfold symSlotsEval at hLocs
+    dsimp only [List.map] at hLocs
+    injection hLocs with _ hTl
+    show LocalSlot.init (v.eval env) :: List.map (SymSlot.eval env) tl =
+      LocalSlot.init (ret.eval env') :: List.map (SymSlot.eval env') tl
+    rw [hVal, hTl]
+  | x :: tl, i + 1, hVal, hLocs => by
+    unfold symSlotsEval at hLocs
+    dsimp only [List.map] at hLocs
+    injection hLocs with hx hTl
+    show x.eval env :: symSlotsEval env (tl.set i (.init v)) =
+      x.eval env' :: symSlotsEval env' (tl.set i (.init ret))
+    rw [hx, listSet_eval_eq tl i hVal hTl]
+
+private theorem set?_eval_eq {env env' : SymEnv} {v ret : SymVal}
+    {ls : List SymSlot} {idx : Nat} {lsRet : List SymSlot}
+    (h : set? ls idx (.init ret) = some lsRet)
+    (hVal : v.eval env = ret.eval env')
+    (hLocs : symSlotsEval env ls = symSlotsEval env' ls) :
+    ∃ lsV, set? ls idx (.init v) = some lsV ∧
+      symSlotsEval env lsV = symSlotsEval env' lsRet := by
+  unfold set? at h ⊢
+  cases (inferInstance : Decidable (idx < ls.length)) with
+  | isFalse hNot =>
+    rw [ite_of_false hNot] at h
+    cases h
+  | isTrue hLt =>
+    rw [ite_of_true hLt] at h ⊢
+    cases h
+    exact ⟨ls.set idx (.init v), rfl, listSet_eval_eq ls idx hVal hLocs⟩
+
+/-- **Value-level invariance of `symReturnInto`**: whenever returning `ret` into
+`caller` above `rest` succeeds (`cont`), returning ANY `v` whose denotation
+under `env` equals `ret.eval env'` also succeeds (`contV`) and yields the EXACT
+same trusted `MachineState` over `base` whenever `caller` and `rest` agree on
+`env` and `env'`. -/
+theorem symReturnInto_eval_eq {base : Memory} {env env' : SymEnv}
+    {v ret : SymVal} {caller : SymSaved} {rest : List SymSaved} {cont : SymProg}
+    (hCont : symReturnInto ret caller rest = .step cont [])
+    (hRet : v.eval env = ret.eval env')
+    (hLocs : symSlotsEval env caller.frame.locals = symSlotsEval env' caller.frame.locals)
+    (hStack : symStackEval env rest = symStackEval env' rest) :
+    ∃ contV, symReturnInto v caller rest = .step contV [] ∧
+      contV.toMachineStateOver base env = cont.toMachineStateOver base env' := by
+  unfold symReturnInto at hCont
+  unfold symReturnInto
+  cases hProj : caller.destination.projection with
+  | cons _ _ => rw [hProj] at hCont; cases hCont
+  | nil =>
+    rw [hProj] at hCont
+    dsimp only at hCont
+    dsimp only
+    cases hGet : symGet? caller.frame.locals caller.destination.local_ with
+    | none => rw [hGet] at hCont; cases hCont
+    | some sl =>
+      rw [hGet] at hCont
+      dsimp only at hCont
+      dsimp only
+      cases hDead : symSlotIsDead sl with
+      | true => rw [hDead] at hCont; cases hCont
+      | false =>
+        rw [hDead] at hCont
+        dsimp only at hCont
+        dsimp only
+        rw [symSet?_eq] at hCont
+        rw [symSet?_eq]
+        cases hSet : set? caller.frame.locals caller.destination.local_ (.init ret) with
+        | none => rw [hSet] at hCont; cases hCont
+        | some lsRet =>
+          rw [hSet] at hCont
+          injection hCont with h1 _
+          subst h1
+          obtain ⟨lsV, hSetV, hEvalV⟩ := set?_eval_eq hSet hRet hLocs
+          rw [hSetV]
+          refine ⟨_, rfl, ?_⟩
+          unfold SymProg.toMachineStateOver SymFrame.eval SymProg.toMemoryOver
+          dsimp only
+          rw [hEvalV, hStack]
+
+/-! ### Environment update and computable freshness (`varUnused`) -/
+
+/-- Point update of a symbolic environment binding variable `varId` to `bits`
+(for fresh symbolic return variables in relational callee contracts). -/
+def symEnvUpdate (env : SymEnv) (varId bits : Nat) : SymEnv :=
+  fun i => match Nat.beq i varId with | true => bits | false => env i
+
+theorem symEnvUpdate_self (env : SymEnv) (v bits : Nat) :
+    symEnvUpdate env v bits v = bits := by
+  unfold symEnvUpdate
+  rw [show Nat.beq v v = true from natBeq_refl v]
+
+theorem symEnvUpdate_ne (env : SymEnv) {i v : Nat} (bits : Nat) (h : i ≠ v) :
+    symEnvUpdate env v bits i = env i := by
+  unfold symEnvUpdate
+  cases hEq : Nat.beq i v with
+  | false => rfl
+  | true => exact False.elim (h (natBeq_sound hEq))
+
+/-- Fuel-bounded syntactic freshness check on `SymNode` (`@Nat.rec` on `fuel`,
+zero `._unsafe_rec`, explicit arms for all 11 constructors). -/
+def symNodeVarUnusedFuel (v : Nat) (fuel : Nat) : SymNode → Bool :=
+  @Nat.rec (fun _ => SymNode → Bool)
+    (fun _ => false)
+    (fun _ ih e =>
+      match e with
+      | .var id _ => Bool.not (Nat.beq id v)
+      | .const _ => true
+      | .unaryOp _ a => ih a
+      | .binOp _ _ a b => ih a && ih b
+      | .checkedVal _ _ a b => ih a && ih b
+      | .checkedFlag _ _ a b => ih a && ih b
+      | .castInt _ _ a => ih a
+      | .wrappingOp _ a b => ih a && ih b
+      | .saturatingOp _ _ a b => ih a && ih b
+      | .uncheckedOp _ _ _ a b => ih a && ih b
+      | .bitIntrinsic _ a => ih a)
+    fuel
+
+theorem symNodeEvalFuel_update_unused (env : SymEnv) (v bits : Nat) :
+    ∀ (fuel : Nat) (e : SymNode),
+      symNodeVarUnusedFuel v fuel e = true →
+      symNodeEvalFuel (symEnvUpdate env v bits) fuel e = symNodeEvalFuel env fuel e
+  | 0, _, h => by cases h
+  | fuel + 1, e, h => by
+    cases e with
+    | var id w =>
+      show ({ bits := symEnvUpdate env v bits id, sizeBytes := w } : ScalarInt) =
+        { bits := env id, sizeBytes := w }
+      have hNe : id ≠ v := fun hEq => by
+        subst hEq
+        have h' : Bool.not (Nat.beq id id) = true := h
+        rw [show Nat.beq id id = true from natBeq_refl id] at h'
+        cases h'
+      rw [symEnvUpdate_ne env bits hNe]
+    | const _ => rfl
+    | unaryOp op a =>
+      show symUnOpEval op (symNodeEvalFuel (symEnvUpdate env v bits) fuel a) =
+        symUnOpEval op (symNodeEvalFuel env fuel a)
+      rw [symNodeEvalFuel_update_unused env v bits fuel a h]
+    | binOp op s a b =>
+      have h' : (symNodeVarUnusedFuel v fuel a && symNodeVarUnusedFuel v fuel b) = true := h
+      show (symBinOpEval op s (symNodeEvalFuel (symEnvUpdate env v bits) fuel a)
+          (symNodeEvalFuel (symEnvUpdate env v bits) fuel b)).getD symDefaultScalar =
+        (symBinOpEval op s (symNodeEvalFuel env fuel a)
+          (symNodeEvalFuel env fuel b)).getD symDefaultScalar
+      rw [symNodeEvalFuel_update_unused env v bits fuel a (band_true_left h'),
+        symNodeEvalFuel_update_unused env v bits fuel b (band_true_right h')]
+    | checkedVal k s a b =>
+      have h' : (symNodeVarUnusedFuel v fuel a && symNodeVarUnusedFuel v fuel b) = true := h
+      show (symCheckedValEval k s (symNodeEvalFuel (symEnvUpdate env v bits) fuel a)
+          (symNodeEvalFuel (symEnvUpdate env v bits) fuel b)).getD symDefaultScalar =
+        (symCheckedValEval k s (symNodeEvalFuel env fuel a)
+          (symNodeEvalFuel env fuel b)).getD symDefaultScalar
+      rw [symNodeEvalFuel_update_unused env v bits fuel a (band_true_left h'),
+        symNodeEvalFuel_update_unused env v bits fuel b (band_true_right h')]
+    | checkedFlag k s a b =>
+      have h' : (symNodeVarUnusedFuel v fuel a && symNodeVarUnusedFuel v fuel b) = true := h
+      show (symCheckedFlagEval k s (symNodeEvalFuel (symEnvUpdate env v bits) fuel a)
+          (symNodeEvalFuel (symEnvUpdate env v bits) fuel b)).getD symDefaultScalar =
+        (symCheckedFlagEval k s (symNodeEvalFuel env fuel a)
+          (symNodeEvalFuel env fuel b)).getD symDefaultScalar
+      rw [symNodeEvalFuel_update_unused env v bits fuel a (band_true_left h'),
+        symNodeEvalFuel_update_unused env v bits fuel b (band_true_right h')]
+    | castInt s tb a =>
+      show symCastIntEval s tb (symNodeEvalFuel (symEnvUpdate env v bits) fuel a) =
+        symCastIntEval s tb (symNodeEvalFuel env fuel a)
+      rw [symNodeEvalFuel_update_unused env v bits fuel a h]
+    | wrappingOp k a b =>
+      have h' : (symNodeVarUnusedFuel v fuel a && symNodeVarUnusedFuel v fuel b) = true := h
+      show (symWrapEval k (symNodeEvalFuel (symEnvUpdate env v bits) fuel a)
+          (symNodeEvalFuel (symEnvUpdate env v bits) fuel b)).getD symDefaultScalar =
+        (symWrapEval k (symNodeEvalFuel env fuel a)
+          (symNodeEvalFuel env fuel b)).getD symDefaultScalar
+      rw [symNodeEvalFuel_update_unused env v bits fuel a (band_true_left h'),
+        symNodeEvalFuel_update_unused env v bits fuel b (band_true_right h')]
+    | saturatingOp k s a b =>
+      have h' : (symNodeVarUnusedFuel v fuel a && symNodeVarUnusedFuel v fuel b) = true := h
+      show (symSatEval k s (symNodeEvalFuel (symEnvUpdate env v bits) fuel a)
+          (symNodeEvalFuel (symEnvUpdate env v bits) fuel b)).getD symDefaultScalar =
+        (symSatEval k s (symNodeEvalFuel env fuel a)
+          (symNodeEvalFuel env fuel b)).getD symDefaultScalar
+      rw [symNodeEvalFuel_update_unused env v bits fuel a (band_true_left h'),
+        symNodeEvalFuel_update_unused env v bits fuel b (band_true_right h')]
+    | uncheckedOp k ls rs a b =>
+      have h' : (symNodeVarUnusedFuel v fuel a && symNodeVarUnusedFuel v fuel b) = true := h
+      show (symUncheckedEval k ls rs (symNodeEvalFuel (symEnvUpdate env v bits) fuel a)
+          (symNodeEvalFuel (symEnvUpdate env v bits) fuel b)).getD symDefaultScalar =
+        (symUncheckedEval k ls rs (symNodeEvalFuel env fuel a)
+          (symNodeEvalFuel env fuel b)).getD symDefaultScalar
+      rw [symNodeEvalFuel_update_unused env v bits fuel a (band_true_left h'),
+        symNodeEvalFuel_update_unused env v bits fuel b (band_true_right h')]
+    | bitIntrinsic k a =>
+      show (symBitEval k (symNodeEvalFuel (symEnvUpdate env v bits) fuel a)).getD symDefaultScalar =
+        (symBitEval k (symNodeEvalFuel env fuel a)).getD symDefaultScalar
+      rw [symNodeEvalFuel_update_unused env v bits fuel a h]
+
+/-- Variable `v` does not occur in scalar `s`. -/
+def symScalarVarUnused (v : Nat) (s : SymScalar) : Bool :=
+  symNodeVarUnusedFuel v s.fuel s.node
+
+theorem symScalar_eval_update_unused (env : SymEnv) (v bits : Nat) (s : SymScalar)
+    (h : symScalarVarUnused v s = true) :
+    s.eval (symEnvUpdate env v bits) = s.eval env :=
+  symNodeEvalFuel_update_unused env v bits s.fuel s.node h
+
+/-- Variable `v` does not occur in symbolic value `val`. -/
+def symValVarUnused (v : Nat) : SymVal → Bool
+  | .unit => true
+  | .scalar s => symScalarVarUnused v s
+  | .aggregate _ fs => List.foldr (fun a acc => symScalarVarUnused v a && acc) true fs
+  | .uninit => true
+  | .concrete _ => true
+
+private theorem symFieldsEval_update_unused (env : SymEnv) (v bits : Nat) :
+    ∀ fs : List SymScalar,
+      List.foldr (fun a acc => symScalarVarUnused v a && acc) true fs = true →
+      symFieldsEval (symEnvUpdate env v bits) fs = symFieldsEval env fs
+  | [], _ => rfl
+  | a :: rest, h => by
+    have h' : (symScalarVarUnused v a &&
+        List.foldr (fun x acc => symScalarVarUnused v x && acc) true rest) = true := h
+    show Value.scalar (a.eval (symEnvUpdate env v bits)) ::
+        symFieldsEval (symEnvUpdate env v bits) rest =
+      Value.scalar (a.eval env) :: symFieldsEval env rest
+    rw [symScalar_eval_update_unused env v bits a (band_true_left h'),
+      symFieldsEval_update_unused env v bits rest (band_true_right h')]
+
+theorem symVal_eval_update_unused (env : SymEnv) (v bits : Nat) :
+    ∀ val : SymVal, symValVarUnused v val = true →
+      val.eval (symEnvUpdate env v bits) = val.eval env
+  | .unit, _ => rfl
+  | .scalar s, h => congrArg Value.scalar (symScalar_eval_update_unused env v bits s h)
+  | .aggregate idx fs, h =>
+    congrArg (Value.aggregate idx) (symFieldsEval_update_unused env v bits fs h)
+  | .uninit, _ => rfl
+  | .concrete _, _ => rfl
+
+/-- Variable `v` does not occur in local slot `sl`. -/
+def symSlotVarUnused (v : Nat) : SymSlot → Bool
+  | .dead => true
+  | .uninit => true
+  | .init val => symValVarUnused v val
+
+theorem symSlot_eval_update_unused (env : SymEnv) (v bits : Nat) :
+    ∀ sl : SymSlot, symSlotVarUnused v sl = true →
+      sl.eval (symEnvUpdate env v bits) = sl.eval env
+  | .dead, _ => rfl
+  | .uninit, _ => rfl
+  | .init val, h => congrArg LocalSlot.init (symVal_eval_update_unused env v bits val h)
+
+/-- Variable `v` does not occur in any local slot of `ls`. -/
+def symSlotsVarUnused (v : Nat) (ls : List SymSlot) : Bool :=
+  List.foldr (fun sl acc => symSlotVarUnused v sl && acc) true ls
+
+theorem symSlotsEval_update_unused (env : SymEnv) (v bits : Nat) :
+    ∀ ls : List SymSlot, symSlotsVarUnused v ls = true →
+      symSlotsEval (symEnvUpdate env v bits) ls = symSlotsEval env ls
+  | [], _ => rfl
+  | sl :: rest, h => by
+    have h' : (symSlotVarUnused v sl && symSlotsVarUnused v rest) = true := h
+    show sl.eval (symEnvUpdate env v bits) :: symSlotsEval (symEnvUpdate env v bits) rest =
+      sl.eval env :: symSlotsEval env rest
+    rw [symSlot_eval_update_unused env v bits sl (band_true_left h'),
+      symSlotsEval_update_unused env v bits rest (band_true_right h')]
+
+/-- Variable `v` does not occur in frame `f`. -/
+def symFrameVarUnused (v : Nat) (f : SymFrame) : Bool :=
+  symSlotsVarUnused v f.locals
+
+/-- Variable `v` does not occur in saved caller frame `c`. -/
+def symSavedVarUnused (v : Nat) (c : SymSaved) : Bool :=
+  symFrameVarUnused v c.frame
+
+theorem symSaved_eval_update_unused (env : SymEnv) (v bits : Nat) (c : SymSaved)
+    (h : symSavedVarUnused v c = true) :
+    c.eval (symEnvUpdate env v bits) = c.eval env := by
+  cases c with
+  | mk cb fr dst tgt unw =>
+    cases fr with
+    | mk bi si locs =>
+      unfold SymSaved.eval SymFrame.eval
+      dsimp only
+      rw [symSlotsEval_update_unused env v bits locs h]
+
+/-- Variable `v` does not occur in any saved frame of `stk`. -/
+def symStackVarUnused (v : Nat) (stk : List SymSaved) : Bool :=
+  List.foldr (fun c acc => symSavedVarUnused v c && acc) true stk
+
+theorem symStackEval_update_unused (env : SymEnv) (v bits : Nat) :
+    ∀ stk : List SymSaved, symStackVarUnused v stk = true →
+      symStackEval (symEnvUpdate env v bits) stk = symStackEval env stk
+  | [], _ => rfl
+  | c :: rest, h => by
+    have h' : (symSavedVarUnused v c && symStackVarUnused v rest) = true := h
+    show c.eval (symEnvUpdate env v bits) :: symStackEval (symEnvUpdate env v bits) rest =
+      c.eval env :: symStackEval env rest
+    rw [symSaved_eval_update_unused env v bits c (band_true_left h'),
+      symStackEval_update_unused env v bits rest (band_true_right h')]
 
 /-- Re-base every fork alternative. -/
 def symAltsOnto (below : List SymSaved) (alts : List (SymCond × SymProg)) :
@@ -856,6 +1441,74 @@ theorem SymCalleeContract.mono {cfg : SymConfig} {base : Memory} {calleeBody : C
     (hLe : steps ≤ steps') (h : SymCalleeContract cfg base calleeBody args pre ret steps) :
     SymCalleeContract cfg base calleeBody args pre ret steps' :=
   fun env caller rest cont hc hInto => (h env caller rest cont hc hInto).mono hLe
+
+/-- **Stack-parametric call-cut execution**: `SymCallExec` holds above ANY
+outer caller frames `below` mounted beneath `entry` / `cont`. Used by
+`SymTreeFramedHolds` to compose multi-level modular cuts inside branching
+callees (`main → branching mid → leaf`). -/
+def SymFramedCallExec (cfg : SymConfig) (base : Memory) (env env' : SymEnv)
+    (entry cont : SymProg) (steps : Nat) : Prop :=
+  ∀ below : List SymSaved,
+    SymCallExec cfg base env env' (symProgOnto below entry) (symProgOnto below cont) steps
+
+theorem SymFramedCallExec.to_callExec {cfg : SymConfig} {base : Memory} {env env' : SymEnv}
+    {entry cont : SymProg} {steps : Nat}
+    (h : SymFramedCallExec cfg base env env' entry cont steps) :
+    SymCallExec cfg base env env' entry cont steps := by
+  have h0 := h []
+  rw [symProgOnto_nil, symProgOnto_nil] at h0
+  exact h0
+
+theorem SymFramedCallExec.mono {cfg : SymConfig} {base : Memory} {env env' : SymEnv}
+    {entry cont : SymProg} {steps steps' : Nat} (hLe : steps ≤ steps')
+    (h : SymFramedCallExec cfg base env env' entry cont steps) :
+    SymFramedCallExec cfg base env env' entry cont steps' :=
+  fun below => (h below).mono hLe
+
+/-- A stack-generic `SymCalleeContract` directly supplies `SymFramedCallExec`
+at any call site (including nested call sites inside another callee). -/
+theorem SymCalleeContract.to_framedCallExec {cfg : SymConfig} {base : Memory}
+    {calleeBody : CapturedMir} {args : List SymVal} {pre : List SymCond} {ret : SymVal}
+    {steps : Nat} {env : SymEnv} {caller : SymSaved} {rest : List SymSaved}
+    {entry cont : SymProg}
+    (hContract : SymCalleeContract cfg base calleeBody args pre ret steps)
+    (hEntry : entry = symCalleeEntry calleeBody args (caller :: rest))
+    (hCont : symReturnInto ret caller rest = .step cont [])
+    (hPre : condsHold env pre) :
+    SymFramedCallExec cfg base env env entry cont steps := by
+  intro below
+  subst hEntry
+  exact hContract env caller (rest ++ below) (symProgOnto below cont) hPre
+    (symReturnInto_onto below hCont)
+
+/-- **Relational stack-generic callee contract** (for branching or complex
+callees abstracted by a fresh symbolic return variable): entering `calleeBody`
+on `args` above ANY saved caller frame `caller` and stack `rest` under `pre`,
+there exist concrete return bits `retBits` satisfying `relPost env retBits`
+such that for ANY `freshId` unused in `caller` and `rest` (so updating `env` at
+`freshId` preserves the caller's locals and stack), the real machine reaches
+`cont` (with `caller`'s destination holding `.scalar (.var freshId retWidth)`)
+under `symEnvUpdate env freshId retBits` within `steps` trusted steps. -/
+def SymRelCalleeContract (cfg : SymConfig) (base : Memory) (calleeBody : CapturedMir)
+    (args : List SymVal) (pre : List SymCond) (retWidth : Nat)
+    (relPost : SymEnv → Nat → Prop) (steps : Nat) : Prop :=
+  ∀ (env : SymEnv) (caller : SymSaved) (rest : List SymSaved) (freshId : Nat) (cont : SymProg),
+    condsHold env pre →
+    symSavedVarUnused freshId caller = true →
+    symStackVarUnused freshId rest = true →
+    symReturnInto (.scalar (.var freshId retWidth)) caller rest = .step cont [] →
+    ∃ retBits : Nat, relPost env retBits ∧
+      SymCallExec cfg base env (symEnvUpdate env freshId retBits)
+        (symCalleeEntry calleeBody args (caller :: rest)) cont steps
+
+theorem SymRelCalleeContract.mono {cfg : SymConfig} {base : Memory} {calleeBody : CapturedMir}
+    {args : List SymVal} {pre : List SymCond} {retWidth : Nat}
+    {relPost : SymEnv → Nat → Prop} {steps steps' : Nat} (hLe : steps ≤ steps')
+    (h : SymRelCalleeContract cfg base calleeBody args pre retWidth relPost steps) :
+    SymRelCalleeContract cfg base calleeBody args pre retWidth relPost steps' :=
+  fun env caller rest freshId cont hPre hU1 hU2 hInto =>
+    match h env caller rest freshId cont hPre hU1 hU2 hInto with
+    | ⟨retBits, hPost, hExec⟩ => ⟨retBits, hPost, hExec.mono hLe⟩
 
 /-- **Push-down call-stack framing against the trusted machine.** A symbolic
 run of `p` that returns `v` from the root frame on `p`'s own stack within `k`
@@ -1344,33 +1997,32 @@ def symTreeAlts (child : SymProg → SymPathTree) (alts : List (SymCond × SymPr
       | none => (cq.1, .stuck []) :: acc)
     [] alts
 
-/-- Emit a `.callCut` node for an accepted cut proposal whose step budget fits
-in the remaining fuel `n`; the subtree resumes from the (forced) caller
-continuation after skipping the callee's `steps` (or ends there, if the
-continuation is a checkpoint). -/
-def symTreeCutStep (stop : SymProg → Bool) (n : Nat)
-    (ih : Nat → (List SymCond → List SymCond) → SymProg → SymPathTree)
+/-- Emit a `.callCut` node for an accepted cut proposal without comparing
+`hit.summary.steps` against caller `fuel` (caller `fuel` counts caller steps
+only; total trusted steps are bounded by `fuel + tree.maxCutSteps`). This
+prevents silent fallback into stepping the callee body and supports large or
+symbolic callee step counts in `O(1)` caller fuel. -/
+def symTreeCutStep (stop : SymProg → Bool)
+    (ih : (List SymCond → List SymCond) → SymProg → SymPathTree)
     (acc : List SymCond → List SymCond) (cs : List SymCond) (q : SymProg) :
     Option SymCutHit → Option SymPathTree
   | none => none
   | some hit =>
-    match Nat.ble hit.summary.steps n with
-    | false => none
-    | true =>
-      match forceSymProg hit.cont some with
-      | none => none
-      | some cont' =>
-        some (.callCut
-          { callee := hit.callee, args := hit.args, ret := hit.summary.ret
-            pre := hit.summary.pre, steps := hit.summary.steps, entry := q, cont := cont' }
-          (acc cs) (symTreeResume stop (ih hit.summary.steps (fun tl => tl)) cont'))
+    match forceSymProg hit.cont some with
+    | none => none
+    | some cont' =>
+      some (.callCut
+        { callee := hit.callee, args := hit.args, ret := hit.summary.ret
+          pre := hit.summary.pre, steps := hit.summary.steps, entry := q, cont := cont' }
+        (acc cs) (symTreeResume stop (ih (fun tl => tl)) cont'))
 
-/-- Stage-A core (`@Nat.rec` on the trusted-step budget `fuel`, zero
+/-- Stage-A core (`@Nat.rec` on the caller-step budget `fuel`, zero
 `._unsafe_rec`): builds the `SymPathTree` of `p` under the symbolic stepper
 `step`, the cut oracle `cutAt`, and the checkpoint predicate `stop`.
 
-* `skip` burns budget without stepping (the trusted steps a preceding call cut
-  consumed), so `fuel` bounds real `v2026Step`s (`symTreeCore_sound`).
+* `fuel` counts caller symbolic steps along any path (`O(1)` per `.callCut`
+  regardless of `info.steps`, which may be large or symbolic); total trusted
+  steps are bounded by `fuel + tree.maxCutSteps` (`symTreeCore_sound`).
 * `acc` is the difference list of the side conditions since the last node.
 * Every successor, fork target, and cut continuation is forced
   (`forceSymProg`) in the discriminant of a `match`; no condition is ever
@@ -1379,31 +2031,28 @@ def symTreeCutStep (stop : SymProg → Bool) (n : Nat)
   accepted by `stop`, the tree ends in an active continuation leaf `.cont`. -/
 def symTreeCore (step : SymProg → SymStepRes)
     (cutAt : SymProg → SymProg → Option SymCutHit) (stop : SymProg → Bool) (fuel : Nat) :
-    Nat → (List SymCond → List SymCond) → SymProg → SymPathTree :=
-  @Nat.rec (fun _ => Nat → (List SymCond → List SymCond) → SymProg → SymPathTree)
-    (fun _ acc p => .cont p (acc []))
-    (fun n ih skip acc p =>
-      match skip with
-      | Nat.succ s => ih s acc p
-      | Nat.zero =>
-        match step p with
-        | .step q cs =>
-          match forceSymProg q some with
-          | none => .stuck (acc [])
-          | some q' =>
-            match symTreeCutStep stop n ih acc cs q' (cutAt p q') with
-            | some t => t
-            | none =>
-              match stop q' with
-              | true => .cont q' (acc cs)
-              | false =>
-                match forceDiffAppend cs acc some with
-                | some acc' => ih 0 acc' q'
-                | none => .stuck (acc [])
-        | .ret v fin cs => .ret v fin (acc cs)
-        | .branch alts cs =>
-          .branch (symTreeAlts (symTreeResume stop (ih 0 (fun tl => tl))) alts) (acc cs)
-        | .stuck => .stuck (acc []))
+    (List SymCond → List SymCond) → SymProg → SymPathTree :=
+  @Nat.rec (fun _ => (List SymCond → List SymCond) → SymProg → SymPathTree)
+    (fun acc p => .cont p (acc []))
+    (fun _ ih acc p =>
+      match step p with
+      | .step q cs =>
+        match forceSymProg q some with
+        | none => .stuck (acc [])
+        | some q' =>
+          match symTreeCutStep stop ih acc cs q' (cutAt p q') with
+          | some t => t
+          | none =>
+            match stop q' with
+            | true => .cont q' (acc cs)
+            | false =>
+              match forceDiffAppend cs acc some with
+              | some acc' => ih acc' q'
+              | none => .stuck (acc [])
+      | .ret v fin cs => .ret v fin (acc cs)
+      | .branch alts cs =>
+        .branch (symTreeAlts (symTreeResume stop (ih (fun tl => tl))) alts) (acc cs)
+      | .stuck => .stuck (acc []))
     fuel
 
 /-- Never stop at a checkpoint (run to return, fork leaves, or budget). -/
@@ -1413,15 +2062,19 @@ def symNoStop (_ : SymProg) : Bool := false
 def symRootLook (cfg : SymConfig) (idx : Nat) : Option BasicBlockData :=
   symGet? cfg.body.basicBlocks idx
 
-/-- **Stage A with checkpoints**: the path tree of `p` within `fuel` trusted
-steps per path, cutting calls matched by `cuts`, ending paths at successors
-accepted by `stop` (loop headers, cut points) with `.cont` leaves. -/
+/-- **Stage A with checkpoints**: the path tree of `p` within `fuel` caller
+steps per path (`fuel + tree.maxCutSteps` trusted steps total), cutting calls
+matched by `cuts`, ending paths at successors accepted by `stop` (loop headers,
+cut points) with `.cont` leaves. Note: `stop` is checked on successors (not on
+the initial state `p`), so starting at a loop header explores one iteration
+until the loop returns to the header; wrap with `symTreeResume stop` if an
+initial-state check is desired. -/
 def symProgExecTreeUntil (cfg : SymConfig) (cuts : List SymCallCut) (stop : SymProg → Bool)
     (fuel : Nat) (p : SymProg) : SymPathTree :=
-  symTreeCore (symProgStep cfg) (symCallCutOracle cfg (symRootLook cfg) cuts) stop fuel 0
+  symTreeCore (symProgStep cfg) (symCallCutOracle cfg (symRootLook cfg) cuts) stop fuel
     (fun tl => tl) p
 
-/-- **Stage A**: the path tree of `p` within `fuel` trusted steps per path,
+/-- **Stage A**: the path tree of `p` within `fuel` caller steps per path,
 cutting calls matched by `cuts` (paths that exhaust `fuel` end in `.cont`
 leaves; unsupported program points end in `.stuck` leaves). -/
 def symProgExecTree (cfg : SymConfig) (cuts : List SymCallCut) (fuel : Nat) (p : SymProg) :
@@ -1434,7 +2087,7 @@ def symProgExecTreeWith (cfg : SymConfig) (ctx : SymBlockCtx cfg.body)
     (cuts : List SymCallCut) (stop : SymProg → Bool) (fuel : Nat) (p : SymProg) :
     SymPathTree :=
   symTreeCore (symProgStepWith cfg ctx.tree.lookup?)
-    (symCallCutOracle cfg ctx.tree.lookup? cuts) stop fuel 0 (fun tl => tl) p
+    (symCallCutOracle cfg ctx.tree.lookup? cuts) stop fuel (fun tl => tl) p
 
 /-! ### Stage-A unfolding laws (forcing removed) -/
 
@@ -1467,63 +2120,55 @@ theorem symTreeAlts_mem (child : SymProg → SymPathTree) :
     | head => exact List.Mem.head _
     | tail _ h' => exact List.Mem.tail _ (ih h')
 
-theorem symTreeCutStep_none (stop : SymProg → Bool) (n : Nat)
-    (ih : Nat → (List SymCond → List SymCond) → SymProg → SymPathTree)
+theorem symTreeCutStep_none (stop : SymProg → Bool)
+    (ih : (List SymCond → List SymCond) → SymProg → SymPathTree)
     (acc : List SymCond → List SymCond) (cs : List SymCond) (q : SymProg) :
-    symTreeCutStep stop n ih acc cs q none = none := rfl
+    symTreeCutStep stop ih acc cs q none = none := rfl
 
-theorem symTreeCutStep_some (stop : SymProg → Bool) (n : Nat)
-    (ih : Nat → (List SymCond → List SymCond) → SymProg → SymPathTree)
+theorem symTreeCutStep_some (stop : SymProg → Bool)
+    (ih : (List SymCond → List SymCond) → SymProg → SymPathTree)
     (acc : List SymCond → List SymCond) (cs : List SymCond) (q : SymProg) (hit : SymCutHit) :
-    symTreeCutStep stop n ih acc cs q (some hit) =
-      match Nat.ble hit.summary.steps n with
-      | false => none
-      | true =>
-        some (.callCut
-          { callee := hit.callee, args := hit.args, ret := hit.summary.ret
-            pre := hit.summary.pre, steps := hit.summary.steps, entry := q, cont := hit.cont }
-          (acc cs) (symTreeResume stop (ih hit.summary.steps (fun tl => tl)) hit.cont)) := by
-  show (match Nat.ble hit.summary.steps n with
-    | false => none
-    | true =>
-      match forceSymProg hit.cont some with
-      | none => none
-      | some cont' =>
-        some (SymPathTree.callCut
-          { callee := hit.callee, args := hit.args, ret := hit.summary.ret
-            pre := hit.summary.pre, steps := hit.summary.steps, entry := q, cont := cont' }
-          (acc cs) (symTreeResume stop (ih hit.summary.steps (fun tl => tl)) cont'))) = _
+    symTreeCutStep stop ih acc cs q (some hit) =
+      some (.callCut
+        { callee := hit.callee, args := hit.args, ret := hit.summary.ret
+          pre := hit.summary.pre, steps := hit.summary.steps, entry := q, cont := hit.cont }
+        (acc cs) (symTreeResume stop (ih (fun tl => tl)) hit.cont)) := by
+  show (match forceSymProg hit.cont some with
+    | none => none
+    | some cont' =>
+      some (SymPathTree.callCut
+        { callee := hit.callee, args := hit.args, ret := hit.summary.ret
+          pre := hit.summary.pre, steps := hit.summary.steps, entry := q, cont := cont' }
+        (acc cs) (symTreeResume stop (ih (fun tl => tl)) cont'))) = _
   rw [forceSymProg_eq hit.cont some]
 
 theorem symTreeCore_zero (step : SymProg → SymStepRes)
-    (cutAt : SymProg → SymProg → Option SymCutHit) (stop : SymProg → Bool) (skip : Nat)
+    (cutAt : SymProg → SymProg → Option SymCutHit) (stop : SymProg → Bool)
     (acc : List SymCond → List SymCond) (p : SymProg) :
-    symTreeCore step cutAt stop 0 skip acc p = .cont p (acc []) := rfl
-
-theorem symTreeCore_succ_skip (step : SymProg → SymStepRes)
-    (cutAt : SymProg → SymProg → Option SymCutHit) (stop : SymProg → Bool) (n s : Nat)
-    (acc : List SymCond → List SymCond) (p : SymProg) :
-    symTreeCore step cutAt stop (n + 1) (s + 1) acc p = symTreeCore step cutAt stop n s acc p :=
-  rfl
+    symTreeCore step cutAt stop 0 acc p = .cont p (acc []) := rfl
 
 /-- One productive step of `symTreeCore`, with forcing removed
 (`forceSymProg_eq`, `forceDiffAppend_eq`). -/
-theorem symTreeCore_succ_zero (step : SymProg → SymStepRes)
+theorem symTreeCore_succ (step : SymProg → SymStepRes)
     (cutAt : SymProg → SymProg → Option SymCutHit) (stop : SymProg → Bool) (n : Nat)
     (acc : List SymCond → List SymCond) (p : SymProg) :
-    symTreeCore step cutAt stop (n + 1) 0 acc p =
+    symTreeCore step cutAt stop (n + 1) acc p =
       match step p with
       | .step q cs =>
-        match symTreeCutStep stop n (symTreeCore step cutAt stop n) acc cs q (cutAt p q) with
-        | some t => t
+        match cutAt p q with
+        | some hit =>
+          .callCut
+            { callee := hit.callee, args := hit.args, ret := hit.summary.ret
+              pre := hit.summary.pre, steps := hit.summary.steps, entry := q, cont := hit.cont }
+            (acc cs) (symTreeResume stop (symTreeCore step cutAt stop n (fun tl => tl)) hit.cont)
         | none =>
           match stop q with
           | true => .cont q (acc cs)
-          | false => symTreeCore step cutAt stop n 0 (fun tl => acc (cs ++ tl)) q
+          | false => symTreeCore step cutAt stop n (fun tl => acc (cs ++ tl)) q
       | .ret v fin cs => .ret v fin (acc cs)
       | .branch alts cs =>
         .branch
-          (symTreeAlts (symTreeResume stop (symTreeCore step cutAt stop n 0 (fun tl => tl))) alts)
+          (symTreeAlts (symTreeResume stop (symTreeCore step cutAt stop n (fun tl => tl))) alts)
           (acc cs)
       | .stuck => .stuck (acc []) := by
   show (match step p with
@@ -1531,19 +2176,19 @@ theorem symTreeCore_succ_zero (step : SymProg → SymStepRes)
       match forceSymProg q some with
       | none => SymPathTree.stuck (acc [])
       | some q' =>
-        match symTreeCutStep stop n (symTreeCore step cutAt stop n) acc cs q' (cutAt p q') with
+        match symTreeCutStep stop (symTreeCore step cutAt stop n) acc cs q' (cutAt p q') with
         | some t => t
         | none =>
           match stop q' with
           | true => SymPathTree.cont q' (acc cs)
           | false =>
             match forceDiffAppend cs acc some with
-            | some acc' => symTreeCore step cutAt stop n 0 acc' q'
+            | some acc' => symTreeCore step cutAt stop n acc' q'
             | none => SymPathTree.stuck (acc [])
     | .ret v fin cs => SymPathTree.ret v fin (acc cs)
     | .branch alts cs =>
       SymPathTree.branch
-        (symTreeAlts (symTreeResume stop (symTreeCore step cutAt stop n 0 (fun tl => tl))) alts)
+        (symTreeAlts (symTreeResume stop (symTreeCore step cutAt stop n (fun tl => tl))) alts)
         (acc cs)
     | .stuck => SymPathTree.stuck (acc [])) = _
   cases step p with
@@ -1551,9 +2196,11 @@ theorem symTreeCore_succ_zero (step : SymProg → SymStepRes)
     dsimp only
     rw [forceSymProg_eq q some]
     dsimp only
-    cases symTreeCutStep stop n (symTreeCore step cutAt stop n) acc cs q (cutAt p q) with
-    | some t => rfl
+    cases hCut : cutAt p q with
+    | some hit =>
+      rw [symTreeCutStep_some]
     | none =>
+      rw [symTreeCutStep_none]
       dsimp only
       cases stop q with
       | true => rfl
@@ -1563,6 +2210,89 @@ theorem symTreeCore_succ_zero (step : SymProg → SymStepRes)
   | ret _ _ _ => rfl
   | branch _ _ => rfl
   | stuck => rfl
+
+private theorem symTreeCore_congr {step₁ step₂ : SymProg → SymStepRes}
+    {cut₁ cut₂ : SymProg → SymProg → Option SymCutHit} (stop : SymProg → Bool)
+    (hStep : ∀ p, step₁ p = step₂ p) (hCut : ∀ p q, cut₁ p q = cut₂ p q) :
+    ∀ (fuel : Nat) (acc : List SymCond → List SymCond) (p : SymProg),
+      symTreeCore step₁ cut₁ stop fuel acc p = symTreeCore step₂ cut₂ stop fuel acc p
+  | 0, _, _ => rfl
+  | n + 1, acc, p => by
+    rw [symTreeCore_succ, symTreeCore_succ, hStep p]
+    cases step₂ p with
+    | ret _ _ _ => rfl
+    | stuck => rfl
+    | step q cs =>
+      dsimp only
+      rw [hCut p q]
+      cases cut₂ p q with
+      | some hit =>
+        dsimp only
+        refine congrArg (SymPathTree.callCut _ _) ?_
+        unfold symTreeResume
+        cases stop hit.cont with
+        | true => rfl
+        | false => exact symTreeCore_congr stop hStep hCut n (fun tl => tl) hit.cont
+      | none =>
+        dsimp only
+        cases stop q with
+        | true => rfl
+        | false => exact symTreeCore_congr stop hStep hCut n (fun tl => acc (cs ++ tl)) q
+    | branch alts cs =>
+      dsimp only
+      rw [symTreeAlts_eq_foldr, symTreeAlts_eq_foldr]
+      refine congrArg (fun a => SymPathTree.branch a (acc cs)) ?_
+      induction alts with
+      | nil => rfl
+      | cons cq rest ih =>
+        dsimp only [List.foldr]
+        rw [ih]
+        refine congrArg (fun t => (cq.1, t) :: _) ?_
+        unfold symTreeResume
+        cases stop cq.2 with
+        | true => rfl
+        | false => exact symTreeCore_congr stop hStep hCut n (fun tl => tl) cq.2
+
+private theorem symCallSiteWith_blockCtx_eq (cfg : SymConfig) (ctx : SymBlockCtx cfg.body)
+    (p : SymProg) :
+    symCallSiteWith cfg ctx.tree.lookup? p = symCallSiteWith cfg (symRootLook cfg) p := by
+  unfold symCallSiteWith symRootLook
+  cases p.active with
+  | some _ => rfl
+  | none =>
+    dsimp only
+    rw [forceNatHead_eq, forceNatHead_eq]
+    rw [symGet?_eq, (ctx.valid.2 p.frame.blockIdx).trans
+      (sequenceGet?_eq_listGet? cfg.body.basicBlocks p.frame.blockIdx).symm]
+
+private theorem symCallCutOracle_blockCtx_eq (cfg : SymConfig) (ctx : SymBlockCtx cfg.body)
+    (cuts : List SymCallCut) (p q : SymProg) :
+    symCallCutOracle cfg ctx.tree.lookup? cuts p q =
+      symCallCutOracle cfg (symRootLook cfg) cuts p q := by
+  unfold symCallCutOracle
+  cases cuts with
+  | nil => rfl
+  | cons _ _ =>
+    dsimp only
+    cases q.stack with
+    | nil => rfl
+    | cons _ _ =>
+      dsimp only
+      cases Nat.beq (forceLength _) (forceLength p.stack) with
+      | false => rfl
+      | true =>
+        dsimp only
+        rw [symCallSiteWith_blockCtx_eq cfg ctx p]
+
+/-- **Exact equivalence of dense `SymBlockCtx` and default Stage-A trees**:
+a tree built via `symProgExecTreeWith` plugs directly into every
+`symProgExecTree` / `symProgExecTree_entry_*` theorem. -/
+theorem symProgExecTreeWith_eq (cfg : SymConfig) (ctx : SymBlockCtx cfg.body)
+    (cuts : List SymCallCut) (stop : SymProg → Bool) (fuel : Nat) (p : SymProg) :
+    symProgExecTreeWith cfg ctx cuts stop fuel p =
+      symProgExecTreeUntil cfg cuts stop fuel p :=
+  symTreeCore_congr stop (symProgStepWith_blockCtx_eq cfg ctx)
+    (symCallCutOracle_blockCtx_eq cfg ctx cuts) fuel (fun tl => tl) p
 
 /-! ## Part VII: Stage B — Leaf-Only Discharge, Pruning, and Call-Cut Discharge -/
 
@@ -1707,13 +2437,29 @@ theorem SymTreeHolds.callCut_same_env {cfg : SymConfig} {base : Memory}
     SymTreeHolds cfg base post Q env (.callCut info cs next) :=
   .callCut env hConds hPre hExec hNext
 
-/-- **Modular call-cut discharge from a callee contract.** If the node's entry
-state is the callee's entry above the caller's saved frame and the node's
-continuation is the return of the summarized value into that frame (both
-`rfl` on the trees Stage A builds), the `SymCallExec` obligation follows from
-the callee's separately proved stack-generic `SymCalleeContract` alone,
-without stepping the callee. -/
+/-- **Modular call-cut discharge from a callee contract** (matching
+preconditions `info.pre`). If the node's entry state is the callee's entry
+above the caller's saved frame and the node's continuation is the return of
+the summarized value into that frame (both `rfl` on the trees Stage A builds),
+the `SymCallExec` obligation follows from the callee's separately proved
+stack-generic `SymCalleeContract` alone, without stepping the callee. -/
 theorem SymTreeHolds.callCut_of_contract {cfg : SymConfig} {base : Memory}
+    {post : MirOutcome → Prop} {Q : MachineState → Prop} {env : SymEnv}
+    {info : SymCallCutInfo} {cs : List SymCond} {next : SymPathTree}
+    {calleeBody : CapturedMir} {args : List SymVal}
+    {caller : SymSaved} {rest : List SymSaved}
+    (hContract : SymCalleeContract cfg base calleeBody args info.pre info.ret info.steps)
+    (hEntry : info.entry = symCalleeEntry calleeBody args (caller :: rest))
+    (hCont : symReturnInto info.ret caller rest = .step info.cont [])
+    (hConds : condsHold env cs) (hPre : condsHold env info.pre)
+    (hNext : SymTreeHolds cfg base post Q env next) :
+    SymTreeHolds cfg base post Q env (.callCut info cs next) :=
+  .callCut env hConds hPre
+    (hEntry ▸ hContract env caller rest info.cont hPre hCont) hNext
+
+/-- Variant of `callCut_of_contract` when the contract's preconditions `pre`
+differ from `info.pre`. -/
+theorem SymTreeHolds.callCut_of_contract_pre {cfg : SymConfig} {base : Memory}
     {post : MirOutcome → Prop} {Q : MachineState → Prop} {env : SymEnv}
     {info : SymCallCutInfo} {cs : List SymCond} {next : SymPathTree}
     {calleeBody : CapturedMir} {args : List SymVal} {pre : List SymCond}
@@ -1728,6 +2474,113 @@ theorem SymTreeHolds.callCut_of_contract {cfg : SymConfig} {base : Memory}
   .callCut env hConds hPre
     (hEntry ▸ hContract env caller rest info.cont hContractPre hCont) hNext
 
+/-- **Modular call-cut discharge from a relational callee contract with a fresh
+symbolic return variable**: binds `freshId` (proved unused in `caller` and
+`rest` by `rfl`) to the concrete return bits `retBits` witnessing
+`relPost env retBits`, and discharges the continuation `next` under
+`env' := symEnvUpdate env freshId retBits` with `relPost env retBits` as an
+assumption! -/
+theorem SymTreeHolds.callCut_of_relContract {cfg : SymConfig} {base : Memory}
+    {post : MirOutcome → Prop} {Q : MachineState → Prop} {env : SymEnv}
+    {info : SymCallCutInfo} {cs : List SymCond} {next : SymPathTree}
+    {calleeBody : CapturedMir} {args : List SymVal} {pre : List SymCond}
+    {freshId retWidth : Nat} {relPost : SymEnv → Nat → Prop}
+    {caller : SymSaved} {rest : List SymSaved}
+    (hContract : SymRelCalleeContract cfg base calleeBody args pre retWidth relPost info.steps)
+    (hRet : info.ret = .scalar (.var freshId retWidth))
+    (hEntry : info.entry = symCalleeEntry calleeBody args (caller :: rest))
+    (hCont : symReturnInto info.ret caller rest = .step info.cont [])
+    (hUnusedCaller : symSavedVarUnused freshId caller = true)
+    (hUnusedRest : symStackVarUnused freshId rest = true)
+    (hConds : condsHold env cs) (hPre : condsHold env info.pre)
+    (hContractPre : condsHold env pre)
+    (hNext : ∀ retBits : Nat, relPost env retBits →
+      SymTreeHolds cfg base post Q (symEnvUpdate env freshId retBits) next) :
+    SymTreeHolds cfg base post Q env (.callCut info cs next) :=
+  match hContract env caller rest freshId info.cont hContractPre hUnusedCaller hUnusedRest
+      (hRet ▸ hCont) with
+  | ⟨retBits, hRel, hExec⟩ =>
+    .callCut (symEnvUpdate env freshId retBits) hConds hPre (hEntry ▸ hExec) (hNext retBits hRel)
+
+/-- **Stack-framed Stage-B obligation for callee trees** (deriving
+`SymCalleeContract` and `SymRelCalleeContract` from branching callees that may
+themselves contain nested `.callCut` nodes): identical to `SymTreeHolds`,
+except `.ret` checks `retPost env (v.eval env)`, `.cont` is absent (callees
+must return), and inner `.callCut` nodes require stack-parametric
+`SymFramedCallExec` (supplied by inner `SymCalleeContract`s). -/
+inductive SymTreeFramedHolds (cfg : SymConfig) (base : Memory)
+    (retPost : SymEnv → Value → Prop) : SymEnv → SymPathTree → Prop where
+  | ret {env : SymEnv} {v : SymVal} {fin : SymProg} {cs : List SymCond}
+      (hConds : condsHold env cs) (hRet : retPost env (v.eval env)) :
+      SymTreeFramedHolds cfg base retPost env (.ret v fin cs)
+  | branch {env : SymEnv} {alts : List (SymCond × SymPathTree)} {cs : List SymCond}
+      (hConds : condsHold env cs)
+      (hAlts : ∀ c t, (c, t) ∈ alts → c.holds env → SymTreeFramedHolds cfg base retPost env t) :
+      SymTreeFramedHolds cfg base retPost env (.branch alts cs)
+  | callCut {env : SymEnv} {info : SymCallCutInfo} {cs : List SymCond} {next : SymPathTree}
+      (hConds : condsHold env cs) (hPre : condsHold env info.pre)
+      (hExec : SymFramedCallExec cfg base env env info.entry info.cont info.steps)
+      (hNext : SymTreeFramedHolds cfg base retPost env next) :
+      SymTreeFramedHolds cfg base retPost env (.callCut info cs next)
+
+theorem SymTreeFramedHolds.ret_inv {cfg : SymConfig} {base : Memory}
+    {retPost : SymEnv → Value → Prop} {env : SymEnv} {v : SymVal} {fin : SymProg}
+    {cs : List SymCond} (h : SymTreeFramedHolds cfg base retPost env (.ret v fin cs)) :
+    condsHold env cs ∧ retPost env (v.eval env) := by
+  cases h with
+  | ret h1 h2 => exact ⟨h1, h2⟩
+
+theorem SymTreeFramedHolds.branch_inv {cfg : SymConfig} {base : Memory}
+    {retPost : SymEnv → Value → Prop} {env : SymEnv} {alts : List (SymCond × SymPathTree)}
+    {cs : List SymCond} (h : SymTreeFramedHolds cfg base retPost env (.branch alts cs)) :
+    condsHold env cs ∧
+      ∀ c t, (c, t) ∈ alts → c.holds env → SymTreeFramedHolds cfg base retPost env t := by
+  cases h with
+  | branch h1 h2 => exact ⟨h1, h2⟩
+
+theorem SymTreeFramedHolds.callCut_inv {cfg : SymConfig} {base : Memory}
+    {retPost : SymEnv → Value → Prop} {env : SymEnv} {info : SymCallCutInfo}
+    {cs : List SymCond} {next : SymPathTree}
+    (h : SymTreeFramedHolds cfg base retPost env (.callCut info cs next)) :
+    condsHold env cs ∧ condsHold env info.pre ∧
+      SymFramedCallExec cfg base env env info.entry info.cont info.steps ∧
+      SymTreeFramedHolds cfg base retPost env next := by
+  cases h with
+  | callCut h1 h2 h3 h4 => exact ⟨h1, h2, h3, h4⟩
+
+theorem SymTreeFramedHolds.cont_inv {cfg : SymConfig} {base : Memory}
+    {retPost : SymEnv → Value → Prop} {env : SymEnv} {p : SymProg} {cs : List SymCond}
+    (h : SymTreeFramedHolds cfg base retPost env (.cont p cs)) : False := by
+  cases h
+
+theorem SymTreeFramedHolds.stuck_inv {cfg : SymConfig} {base : Memory}
+    {retPost : SymEnv → Value → Prop} {env : SymEnv} {cs : List SymCond}
+    (h : SymTreeFramedHolds cfg base retPost env (.stuck cs)) : False := by
+  cases h
+
+theorem SymTreeFramedHolds.of_false {cfg : SymConfig} {base : Memory}
+    {retPost : SymEnv → Value → Prop} {env : SymEnv} (t : SymPathTree) (hFalse : False) :
+    SymTreeFramedHolds cfg base retPost env t :=
+  False.elim hFalse
+
+theorem SymTreeFramedHolds.of_certCut {Code : Type} {check : Code → Bool} {cert : Code}
+    {cfg : SymConfig} {base : Memory} {retPost : SymEnv → Value → Prop} {env : SymEnv}
+    (t : SymPathTree) (hRefute : check cert = true → False) (hCut : BoolCertCut check cert) :
+    SymTreeFramedHolds cfg base retPost env t :=
+  False.elim (BoolCertCut.elim hRefute hCut)
+
+theorem SymTreeFramedHolds.callCut_of_contract {cfg : SymConfig} {base : Memory}
+    {retPost : SymEnv → Value → Prop} {env : SymEnv} {info : SymCallCutInfo}
+    {cs : List SymCond} {next : SymPathTree} {calleeBody : CapturedMir} {args : List SymVal}
+    {caller : SymSaved} {rest : List SymSaved}
+    (hContract : SymCalleeContract cfg base calleeBody args info.pre info.ret info.steps)
+    (hEntry : info.entry = symCalleeEntry calleeBody args (caller :: rest))
+    (hCont : symReturnInto info.ret caller rest = .step info.cont [])
+    (hConds : condsHold env cs) (hPre : condsHold env info.pre)
+    (hNext : SymTreeFramedHolds cfg base retPost env next) :
+    SymTreeFramedHolds cfg base retPost env (.callCut info cs next) :=
+  .callCut hConds hPre (hContract.to_framedCallExec hEntry hCont hPre) hNext
+
 /-! ## Part VIII: Adequacy against the Trusted Machine -/
 
 /-- Adequacy of `symTreeResume`: a checkpoint leaf is a checkpoint state;
@@ -1737,57 +2590,56 @@ theorem symTreeResume_sound {cfg : SymConfig} {base : Memory} {post : MirOutcome
     {q : SymProg} {env : SymEnv} {m : Nat}
     (h : SymTreeHolds cfg base post Q env (symTreeResume stop rec q))
     (hRec : SymTreeHolds cfg base post Q env (rec q) →
-      ReachesOrCutWithinV2026 cfg.body post Q m (q.toMachineStateOver base env)) :
-    ReachesOrCutWithinV2026 cfg.body post Q m (q.toMachineStateOver base env) := by
-  unfold symTreeResume at h
+      ReachesOrCutWithinV2026 cfg.body post Q (m + (rec q).maxCutSteps)
+        (q.toMachineStateOver base env)) :
+    ReachesOrCutWithinV2026 cfg.body post Q (m + (symTreeResume stop rec q).maxCutSteps)
+      (q.toMachineStateOver base env) := by
+  unfold symTreeResume at h ⊢
   cases hStop : stop q with
   | true =>
     rw [hStop] at h
-    exact reachesOrCut_of_cut h.cont_inv.2 m
+    exact reachesOrCut_of_cut h.cont_inv.2 _
   | false =>
     rw [hStop] at h
     exact hRec h
 
 /-- **Core adequacy of the two-stage executor.** If the Stage-B obligation
-holds for the Stage-A tree of `p` (any cut oracle `cutAt`, any checkpoint
-predicate `stop`), then the unmodified trusted machine, started from the state
-`p` denotes over ANY compatible base memory, within `fuel - skip` real
-`v2026Step`s either returns normally satisfying `post` or stands at a
-checkpoint state satisfying `Q`; and the side conditions accumulated so far
-hold. Call cuts are sound for any oracle: the proof uses only the real push
-step and the node's `SymCallExec` obligation. -/
+holds for the Stage-A tree `t` of `p` (any cut oracle `cutAt`, any checkpoint
+predicate `stop`, caller step budget `fuel`), then the unmodified trusted
+machine, started from `p.toMachineStateOver base env`, within
+`fuel + t.maxCutSteps` real `v2026Step`s either returns normally satisfying
+`post` or stands at a checkpoint state satisfying `Q`; and the side conditions
+accumulated so far hold. Call cuts are sound for any oracle: the proof uses
+only the real push step and the node's `SymCallExec` obligation. -/
 theorem symTreeCore_sound {cfg : SymConfig} {base : Memory} (hMem : SymMemCompat cfg base)
     {step : SymProg → SymStepRes} (hStep : ∀ p, step p = symProgStep cfg p)
     (cutAt : SymProg → SymProg → Option SymCutHit) (stop : SymProg → Bool)
     {post : MirOutcome → Prop} {Q : MachineState → Prop} :
-    ∀ (fuel skip : Nat) (acc : List SymCond → List SymCond) (pre : List SymCond)
+    ∀ (fuel : Nat) (acc : List SymCond → List SymCond) (pre : List SymCond)
       (p : SymProg) (env : SymEnv),
       (∀ tl, acc tl = pre ++ tl) →
-      SymTreeHolds cfg base post Q env (symTreeCore step cutAt stop fuel skip acc p) →
+      SymTreeHolds cfg base post Q env (symTreeCore step cutAt stop fuel acc p) →
       condsHold env pre ∧
-        ReachesOrCutWithinV2026 cfg.body post Q (fuel - skip) (p.toMachineStateOver base env)
-  | 0, skip, acc, pre, p, env, hAcc, h => by
-    rw [symTreeCore_zero] at h
+        ReachesOrCutWithinV2026 cfg.body post Q
+          (fuel + (symTreeCore step cutAt stop fuel acc p).maxCutSteps)
+          (p.toMachineStateOver base env)
+  | 0, acc, pre, p, env, hAcc, h => by
+    rw [symTreeCore_zero] at h ⊢
     obtain ⟨hc, hq⟩ := h.cont_inv
     rw [hAcc []] at hc
-    rw [Nat.zero_sub]
     exact ⟨((condsHold_append env pre []).mp hc).1, hq⟩
-  | n + 1, s + 1, acc, pre, p, env, hAcc, h => by
-    rw [symTreeCore_succ_skip] at h
-    rw [Nat.succ_sub_succ]
-    exact symTreeCore_sound hMem hStep cutAt stop n s acc pre p env hAcc h
-  | n + 1, 0, acc, pre, p, env, hAcc, h => by
-    rw [symTreeCore_succ_zero] at h
-    show condsHold env pre ∧
-      ReachesOrCutWithinV2026 cfg.body post Q (n + 1) (p.toMachineStateOver base env)
+  | n + 1, acc, pre, p, env, hAcc, h => by
+    rw [symTreeCore_succ] at h ⊢
     cases hs : step p with
     | ret v fin cs =>
       rw [hs] at h
+      dsimp only at h ⊢
       have hs' : symProgStep cfg p = .ret v fin cs := (hStep p).symm.trans hs
       obtain ⟨hc, hp⟩ := h.ret_inv
       rw [hAcc cs] at hc
       obtain ⟨hfin, _, _⟩ := symProgStep_ret_sound_over hMem hs' env
       subst hfin
+      rw [SymPathTree.maxCutSteps_ret, Nat.add_zero]
       exact ⟨((condsHold_append env pre cs).mp hc).1,
         reachesOrCut_of_done (symProgStep_ret_v2026_sound_over hMem hs' env) hp n⟩
     | stuck =>
@@ -1795,68 +2647,321 @@ theorem symTreeCore_sound {cfg : SymConfig} {base : Memory} (hMem : SymMemCompat
       exact False.elim h.stuck_inv
     | branch alts cs =>
       rw [hs] at h
+      dsimp only at h ⊢
       have hs' : symProgStep cfg p = .branch alts cs := (hStep p).symm.trans hs
       obtain ⟨hc, hAlts⟩ := h.branch_inv
       rw [hAcc cs] at hc
       obtain ⟨c, q, hm, hh⟩ := symProgStep_branch_exhaustive hs' env
-      have hSub := hAlts c _ (symTreeAlts_mem _ hm) hh
+      have hMemAlt := symTreeAlts_mem
+        (symTreeResume stop (symTreeCore step cutAt stop n (fun tl => tl))) hm
+      have hSub := hAlts c _ hMemAlt hh
       have hR := symTreeResume_sound hSub (fun hT =>
-        (symTreeCore_sound hMem hStep cutAt stop n 0 (fun tl => tl) [] q env
+        (symTreeCore_sound hMem hStep cutAt stop n (fun tl => tl) [] q env
           (fun _ => rfl) hT).2)
+      have hCutLe :
+          (symTreeResume stop (symTreeCore step cutAt stop n (fun tl => tl)) q).maxCutSteps ≤
+            (SymPathTree.branch
+              (symTreeAlts (symTreeResume stop (symTreeCore step cutAt stop n (fun tl => tl))) alts)
+              (acc cs)).maxCutSteps :=
+        SymPathTree.le_altsMaxCutSteps hMemAlt
+      have hR' := ReachesOrCutWithinV2026.mono (Nat.add_le_add_left hCutLe n) hR
+      rw [Nat.succ_add]
       exact ⟨((condsHold_append env pre cs).mp hc).1,
-        reachesOrCut_of_step ((symProgStep_branch_sound_over hMem hs' env).2 c q hm hh) hR⟩
+        reachesOrCut_of_step ((symProgStep_branch_sound_over hMem hs' env).2 c q hm hh) hR'⟩
     | step q cs =>
       rw [hs] at h
-      dsimp only at h
+      dsimp only at h ⊢
       have hs' : symProgStep cfg p = .step q cs := (hStep p).symm.trans hs
-      have hPlain :
-          SymTreeHolds cfg base post Q env
-            (match stop q with
-            | true => SymPathTree.cont q (acc cs)
-            | false => symTreeCore step cutAt stop n 0 (fun tl => acc (cs ++ tl)) q) →
-          condsHold env pre ∧
-            ReachesOrCutWithinV2026 cfg.body post Q (n + 1) (p.toMachineStateOver base env) := by
-        intro hT
+      cases hCut : cutAt p q with
+      | none =>
+        rw [hCut] at h
+        dsimp only at h ⊢
         cases hStop : stop q with
         | true =>
-          rw [hStop] at hT
-          obtain ⟨hc, hq⟩ := hT.cont_inv
+          rw [hStop] at h
+          dsimp only at h ⊢
+          obtain ⟨hc, hq⟩ := h.cont_inv
           rw [hAcc cs] at hc
           have hc' := (condsHold_append env pre cs).mp hc
+          rw [SymPathTree.maxCutSteps_cont, Nat.add_zero]
           exact ⟨hc'.1, reachesOrCut_of_step
             (symProgStep_v2026_sound_over hMem hs' env hc'.2) (reachesOrCut_of_cut hq n)⟩
         | false =>
-          rw [hStop] at hT
+          rw [hStop] at h
+          dsimp only at h ⊢
           obtain ⟨hc, hR⟩ :=
-            symTreeCore_sound hMem hStep cutAt stop n 0 (fun tl => acc (cs ++ tl)) (pre ++ cs)
-              q env (fun tl => (hAcc (cs ++ tl)).trans (List.append_assoc pre cs tl).symm) hT
+            symTreeCore_sound hMem hStep cutAt stop n (fun tl => acc (cs ++ tl)) (pre ++ cs)
+              q env (fun tl => (hAcc (cs ++ tl)).trans (List.append_assoc pre cs tl).symm) h
           have hc' := (condsHold_append env pre cs).mp hc
+          rw [Nat.succ_add]
           exact ⟨hc'.1, reachesOrCut_of_step
             (symProgStep_v2026_sound_over hMem hs' env hc'.2) hR⟩
+      | some hit =>
+        rw [hCut] at h
+        dsimp only at h ⊢
+        obtain ⟨hc, _, env', ⟨j, hj, hSteps⟩, hNext⟩ := h.callCut_inv
+        rw [hAcc cs] at hc
+        have hc' := (condsHold_append env pre cs).mp hc
+        have hR := symTreeResume_sound hNext (fun hT =>
+          (symTreeCore_sound hMem hStep cutAt stop n (fun tl => tl) [] hit.cont env'
+            (fun _ => rfl) hT).2)
+        have hBound :
+            j + (n + (symTreeResume stop (symTreeCore step cutAt stop n (fun tl => tl))
+              hit.cont).maxCutSteps) ≤
+              n + (hit.summary.steps + (symTreeResume stop
+                (symTreeCore step cutAt stop n (fun tl => tl)) hit.cont).maxCutSteps) := by
+          have h1 := Nat.add_le_add_right hj
+            (n + (symTreeResume stop (symTreeCore step cutAt stop n (fun tl => tl))
+              hit.cont).maxCutSteps)
+          rw [Nat.add_left_comm hit.summary.steps n] at h1
+          exact h1
+        rw [SymPathTree.maxCutSteps_callCut, Nat.succ_add]
+        exact ⟨hc'.1, reachesOrCut_of_step
+          (symProgStep_v2026_sound_over hMem hs' env hc'.2)
+          (ReachesOrCutWithinV2026.mono hBound (reachesOrCut_of_stepsTo hSteps hR))⟩
+
+private theorem symAltsOnto_mem (extra : List SymSaved) {c : SymCond} {q : SymProg} :
+    ∀ {alts : List (SymCond × SymProg)},
+      (c, q) ∈ alts → (c, symProgOnto extra q) ∈ symAltsOnto extra alts
+  | [], h => nomatch h
+  | (_, _) :: _, .head _ => .head _
+  | _ :: _, .tail _ h => .tail _ (symAltsOnto_mem extra h)
+
+/-- **Push-down call-stack framing for arbitrary branching + nested-cut callee
+trees**: if a callee `p` (started on the empty stack) has its Stage-A tree
+discharged by `SymTreeFramedHolds cfg base retPost env`, then mounted above ANY
+saved caller frame `caller` and stack `rest` (whose destination accepts returns),
+the unmodified trusted machine steps in `j ≤ fuel + tree.maxCutSteps` steps to
+some `contV` produced by returning a value `v` satisfying `retPost env (v.eval env)`
+into `caller` above `rest`. -/
+theorem symTreeCore_onto_return {cfg : SymConfig} {base : Memory} (hMem : SymMemCompat cfg base)
+    (cutAt : SymProg → SymProg → Option SymCutHit) {retPost : SymEnv → Value → Prop}
+    (caller : SymSaved) (rest : List SymSaved)
+    (hRetOk : ∀ v : SymVal, ∃ contV, symReturnInto v caller rest = .step contV []) :
+    ∀ (fuel : Nat) (acc : List SymCond → List SymCond) (pre : List SymCond)
+      (p : SymProg) (env : SymEnv),
+      (∀ tl, acc tl = pre ++ tl) →
+      SymTreeFramedHolds cfg base retPost env
+        (symTreeCore (symProgStep cfg) cutAt symNoStop fuel acc p) →
+      condsHold env pre ∧
+        ∃ (v : SymVal) (contV : SymProg) (j : Nat),
+          j ≤ fuel + (symTreeCore (symProgStep cfg) cutAt symNoStop fuel acc p).maxCutSteps ∧
+          retPost env (v.eval env) ∧
+          symReturnInto v caller rest = .step contV [] ∧
+          StepsToV2026 cfg.body j
+            ((symProgOnto (caller :: rest) p).toMachineStateOver base env)
+            (contV.toMachineStateOver base env)
+  | 0, acc, _, p, env, _, h => by
+    rw [symTreeCore_zero] at h
+    exact False.elim h.cont_inv
+  | n + 1, acc, pre, p, env, hAcc, h => by
+    rw [symTreeCore_succ] at h ⊢
+    cases hs : symProgStep cfg p with
+    | ret v fin cs =>
+      rw [hs] at h
+      dsimp only at h ⊢
+      obtain ⟨hc, hRet⟩ := h.ret_inv
+      rw [hAcc cs] at hc
+      obtain ⟨contV, hInto⟩ := hRetOk v
+      have hStepOnto : symProgStep cfg (symProgOnto (caller :: rest) p) = .step contV [] :=
+        (symProgStep_onto_ret hs caller rest).trans hInto
+      have hStep := symProgStep_v2026_sound_over hMem hStepOnto env trivial
+      rw [SymPathTree.maxCutSteps_ret, Nat.add_zero]
+      exact ⟨((condsHold_append env pre cs).mp hc).1,
+        v, contV, 1, Nat.succ_le_succ (Nat.zero_le n), hRet, hInto, StepsToV2026.single hStep⟩
+    | stuck =>
+      rw [hs] at h
+      exact False.elim h.stuck_inv
+    | branch alts cs =>
+      rw [hs] at h
+      dsimp only at h ⊢
+      obtain ⟨hc, hAlts⟩ := h.branch_inv
+      rw [hAcc cs] at hc
+      obtain ⟨c, q, hm, hh⟩ := symProgStep_branch_exhaustive hs env
+      have hMemAlt := symTreeAlts_mem
+        (symTreeResume symNoStop (symTreeCore (symProgStep cfg) cutAt symNoStop n (fun tl => tl)))
+        hm
+      have hSub := hAlts c _ hMemAlt hh
+      have hSub' : SymTreeFramedHolds cfg base retPost env
+          (symTreeCore (symProgStep cfg) cutAt symNoStop n (fun tl => tl) q) := hSub
+      obtain ⟨_, v, contV, j, hj, hRet, hInto, hSteps⟩ :=
+        symTreeCore_onto_return hMem cutAt caller rest hRetOk n (fun tl => tl) [] q env
+          (fun _ => rfl) hSub'
+      have hBranchOnto : symProgStep cfg (symProgOnto (caller :: rest) p) =
+          .branch (symAltsOnto (caller :: rest) alts) cs := by
+        rw [symProgStep_onto, hs]
+        rfl
+      have hMemOnto : (c, symProgOnto (caller :: rest) q) ∈ symAltsOnto (caller :: rest) alts :=
+        symAltsOnto_mem (caller :: rest) hm
+      have hStep := (symProgStep_branch_sound_over hMem hBranchOnto env).2 c
+        (symProgOnto (caller :: rest) q) hMemOnto hh
+      have hCutLe :
+          (symTreeCore (symProgStep cfg) cutAt symNoStop n (fun tl => tl) q).maxCutSteps ≤
+            (SymPathTree.branch
+              (symTreeAlts
+                (symTreeResume symNoStop
+                  (symTreeCore (symProgStep cfg) cutAt symNoStop n (fun tl => tl))) alts)
+              (acc cs)).maxCutSteps :=
+        SymPathTree.le_altsMaxCutSteps hMemAlt
+      rw [Nat.succ_add]
+      exact ⟨((condsHold_append env pre cs).mp hc).1,
+        v, contV, j + 1, Nat.succ_le_succ (Nat.le_trans hj (Nat.add_le_add_left hCutLe n)),
+        hRet, hInto, StepsToV2026.step hStep hSteps⟩
+    | step q cs =>
+      rw [hs] at h
+      dsimp only at h ⊢
       cases hCut : cutAt p q with
       | none =>
-        rw [hCut, symTreeCutStep_none] at h
-        exact hPlain h
+        rw [hCut] at h
+        dsimp only [symNoStop] at h ⊢
+        obtain ⟨hc, v, contV, j, hj, hRet, hInto, hSteps⟩ :=
+          symTreeCore_onto_return hMem cutAt caller rest hRetOk n (fun tl => acc (cs ++ tl))
+            (pre ++ cs) q env
+            (fun tl => (hAcc (cs ++ tl)).trans (List.append_assoc pre cs tl).symm) h
+        have hc' := (condsHold_append env pre cs).mp hc
+        have hStep := symProgStep_v2026_sound_over hMem
+          (symProgStep_onto_step hs (caller :: rest)) env hc'.2
+        rw [Nat.succ_add]
+        exact ⟨hc'.1, v, contV, j + 1, Nat.succ_le_succ hj, hRet, hInto,
+          StepsToV2026.step hStep hSteps⟩
       | some hit =>
-        rw [hCut, symTreeCutStep_some] at h
-        cases hBle : Nat.ble hit.summary.steps n with
-        | false =>
-          rw [hBle] at h
-          exact hPlain h
-        | true =>
-          rw [hBle] at h
-          obtain ⟨hc, _, env', ⟨j, hj, hSteps⟩, hNext⟩ := h.callCut_inv
-          rw [hAcc cs] at hc
-          have hc' := (condsHold_append env pre cs).mp hc
-          have hR := symTreeResume_sound hNext (fun hT =>
-            (symTreeCore_sound hMem hStep cutAt stop n hit.summary.steps (fun tl => tl) []
-              hit.cont env' (fun _ => rfl) hT).2)
-          have hLe : hit.summary.steps ≤ n := Nat.le_of_ble_eq_true hBle
-          have hBound : j + (n - hit.summary.steps) ≤ n :=
-            Nat.le_trans (Nat.add_le_add_right hj _) (Nat.le_of_eq (Nat.add_sub_of_le hLe))
-          exact ⟨hc'.1, reachesOrCut_of_step
-            (symProgStep_v2026_sound_over hMem hs' env hc'.2)
-            (ReachesOrCutWithinV2026.mono hBound (reachesOrCut_of_stepsTo hSteps hR))⟩
+        rw [hCut] at h
+        dsimp only at h ⊢
+        obtain ⟨hc, _, hFramed, hNext⟩ := h.callCut_inv
+        rw [hAcc cs] at hc
+        have hc' := (condsHold_append env pre cs).mp hc
+        obtain ⟨j1, hj1, hSteps1⟩ := hFramed (caller :: rest)
+        have hNext' : SymTreeFramedHolds cfg base retPost env
+            (symTreeCore (symProgStep cfg) cutAt symNoStop n (fun tl => tl) hit.cont) := hNext
+        obtain ⟨_, v, contV, j2, hj2, hRet, hInto, hSteps2⟩ :=
+          symTreeCore_onto_return hMem cutAt caller rest hRetOk n (fun tl => tl) [] hit.cont env
+            (fun _ => rfl) hNext'
+        have hStep := symProgStep_v2026_sound_over hMem
+          (symProgStep_onto_step hs (caller :: rest)) env hc'.2
+        have hStepsAll := StepsToV2026.step hStep (StepsToV2026.trans hSteps1 hSteps2)
+        have hSum : j1 + j2 ≤ n + (hit.summary.steps +
+            (symTreeCore (symProgStep cfg) cutAt symNoStop n (fun tl => tl) hit.cont).maxCutSteps) := by
+          have h1 := Nat.add_le_add hj1 hj2
+          rw [Nat.add_left_comm hit.summary.steps n] at h1
+          exact h1
+        rw [SymPathTree.maxCutSteps_callCut, Nat.succ_add]
+        exact ⟨hc'.1, v, contV, 1 + (j1 + j2), by
+            rw [Nat.add_comm 1 (j1 + j2)]
+            exact Nat.succ_le_succ hSum,
+          hRet, hInto, by rw [Nat.add_comm 1 (j1 + j2)]; exact hStepsAll⟩
+
+private theorem set?_any_val {β : Type} {a b : β} {ls : List β} {idx : Nat} {ls' : List β}
+    (h : set? ls idx a = some ls') : ∃ lsB, set? ls idx b = some lsB := by
+  unfold set? at h ⊢
+  cases (inferInstance : Decidable (idx < ls.length)) with
+  | isFalse hNot =>
+    rw [ite_of_false hNot] at h
+    cases h
+  | isTrue hLt =>
+    rw [ite_of_true hLt]
+    exact ⟨ls.set idx b, rfl⟩
+
+/-- Whether `symReturnInto` succeeds depends only on `caller`'s destination
+place and local slot state, not on the returned symbolic value. -/
+theorem symReturnInto_any_val {ret : SymVal} {caller : SymSaved} {rest : List SymSaved}
+    {cont : SymProg} (hCont : symReturnInto ret caller rest = .step cont []) (v : SymVal) :
+    ∃ contV, symReturnInto v caller rest = .step contV [] := by
+  unfold symReturnInto at hCont ⊢
+  cases hProj : caller.destination.projection with
+  | cons _ _ => rw [hProj] at hCont; cases hCont
+  | nil =>
+    rw [hProj] at hCont
+    dsimp only at hCont ⊢
+    cases hGet : symGet? caller.frame.locals caller.destination.local_ with
+    | none => rw [hGet] at hCont; cases hCont
+    | some sl =>
+      rw [hGet] at hCont
+      dsimp only at hCont ⊢
+      cases hDead : symSlotIsDead sl with
+      | true => rw [hDead] at hCont; cases hCont
+      | false =>
+        rw [hDead] at hCont
+        dsimp only at hCont ⊢
+        rw [symSet?_eq] at hCont ⊢
+        cases hSet : set? caller.frame.locals caller.destination.local_ (.init ret) with
+        | none => rw [hSet] at hCont; cases hCont
+        | some lsRet =>
+          obtain ⟨lsV, hV⟩ := set?_any_val (b := .init v) hSet
+          rw [hV]
+          exact ⟨_, rfl⟩
+
+/-- **Modular functional callee contract from a branching + nested-cut callee
+tree**: proves a stack-generic `SymCalleeContract` for ANY callee whose
+empty-stack Stage-A tree (`symProgExecTree cfg cuts fuel (symCalleeEntry ...)`)
+holds under `SymTreeFramedHolds` with every feasible `.ret` leaf denoting
+`ret.eval env`. -/
+theorem symCalleeContract_of_tree {cfg : SymConfig} {base : Memory} (hMem : SymMemCompat cfg base)
+    {calleeBody : CapturedMir} {args : List SymVal} {pre : List SymCond} {ret : SymVal}
+    {cuts : List SymCallCut} {fuel : Nat} {calleeTree : SymPathTree}
+    (hTree : symProgExecTree cfg cuts fuel (symCalleeEntry calleeBody args []) = calleeTree)
+    (hHolds : ∀ env : SymEnv, condsHold env pre →
+      SymTreeFramedHolds cfg base (fun e val => val = ret.eval e) env calleeTree) :
+    SymCalleeContract cfg base calleeBody args pre ret (fuel + calleeTree.maxCutSteps) := by
+  intro env caller rest cont hPre hCont
+  subst hTree
+  obtain ⟨_, v, contV, j, hj, hValEq, hIntoV, hSteps⟩ :=
+    symTreeCore_onto_return hMem (symCallCutOracle cfg (symRootLook cfg) cuts) caller rest
+      (symReturnInto_any_val hCont) fuel (fun tl => tl) [] (symCalleeEntry calleeBody args []) env
+      (fun _ => rfl) (hHolds env hPre)
+  obtain ⟨contV', hIntoV', hStateEq⟩ :=
+    symReturnInto_eval_eq (base := base) (env := env) (env' := env) hCont hValEq rfl rfl
+  have hEq : contV = contV' := by
+    have hStepEq := hIntoV.symm.trans hIntoV'
+    injection hStepEq with h1 _
+  subst hEq
+  exact ⟨j, hj, hStateEq ▸ hSteps⟩
+
+/-- **Modular relational callee contract from a branching + nested-cut callee
+tree**: proves a stack-generic `SymRelCalleeContract` (usable at caller sites
+with a fresh symbolic return variable via `SymTreeHolds.callCut_of_relContract`)
+for ANY callee whose empty-stack Stage-A tree returns a `retWidth`-byte scalar
+satisfying `relPost env sc.bits` on every feasible leaf. -/
+theorem symRelCalleeContract_of_tree {cfg : SymConfig} {base : Memory}
+    (hMem : SymMemCompat cfg base) {calleeBody : CapturedMir} {args : List SymVal}
+    {pre : List SymCond} {retWidth : Nat} {relPost : SymEnv → Nat → Prop}
+    {cuts : List SymCallCut} {fuel : Nat} {calleeTree : SymPathTree}
+    (hTree : symProgExecTree cfg cuts fuel (symCalleeEntry calleeBody args []) = calleeTree)
+    (hHolds : ∀ env : SymEnv, condsHold env pre →
+      SymTreeFramedHolds cfg base
+        (fun e val => ∃ sc : ScalarInt, val = .scalar sc ∧ sc.sizeBytes = retWidth ∧
+          relPost e sc.bits)
+        env calleeTree) :
+    SymRelCalleeContract cfg base calleeBody args pre retWidth relPost
+      (fuel + calleeTree.maxCutSteps) := by
+  intro env caller rest freshId cont hPre hUnusedCaller hUnusedRest hCont
+  subst hTree
+  obtain ⟨_, v, contV, j, hj, ⟨sc, hVal, hWidth, hRel⟩, hIntoV, hSteps⟩ :=
+    symTreeCore_onto_return hMem (symCallCutOracle cfg (symRootLook cfg) cuts) caller rest
+      (symReturnInto_any_val hCont) fuel (fun tl => tl) [] (symCalleeEntry calleeBody args []) env
+      (fun _ => rfl) (hHolds env hPre)
+  have hRetEq : v.eval env =
+      (SymVal.scalar (.var freshId retWidth)).eval (symEnvUpdate env freshId sc.bits) := by
+    rw [hVal]
+    show Value.scalar sc = Value.scalar ⟨symEnvUpdate env freshId sc.bits freshId, retWidth⟩
+    rw [symEnvUpdate_self]
+    cases sc with
+    | mk bits sz =>
+      dsimp only at hWidth
+      subst hWidth
+      rfl
+  have hLocs : symSlotsEval env caller.frame.locals =
+      symSlotsEval (symEnvUpdate env freshId sc.bits) caller.frame.locals :=
+    (symSlotsEval_update_unused env freshId sc.bits caller.frame.locals hUnusedCaller).symm
+  have hStack : symStackEval env rest =
+      symStackEval (symEnvUpdate env freshId sc.bits) rest :=
+    (symStackEval_update_unused env freshId sc.bits rest hUnusedRest).symm
+  obtain ⟨contV', hIntoV', hStateEq⟩ :=
+    symReturnInto_eval_eq (base := base) hCont hRetEq hLocs hStack
+  have hEq : contV = contV' := by
+    have hStepEq := hIntoV.symm.trans hIntoV'
+    injection hStepEq with h1 _
+  subst hEq
+  exact ⟨sc.bits, hRel, j, hj, hStateEq ▸ hSteps⟩
 
 /-- **Adequacy of Stage A + Stage B with checkpoints**
 (`symProgExecTreeUntil`). -/
@@ -1865,9 +2970,10 @@ theorem symTreeHolds_sound {cfg : SymConfig} {base : Memory} (hMem : SymMemCompa
     {tree : SymPathTree} {env : SymEnv} {post : MirOutcome → Prop} {Q : MachineState → Prop}
     (hTree : symProgExecTreeUntil cfg cuts stop fuel p = tree)
     (hHolds : SymTreeHolds cfg base post Q env tree) :
-    ReachesOrCutWithinV2026 cfg.body post Q fuel (p.toMachineStateOver base env) := by
+    ReachesOrCutWithinV2026 cfg.body post Q (fuel + tree.maxCutSteps)
+      (p.toMachineStateOver base env) := by
   subst hTree
-  exact (symTreeCore_sound hMem (fun _ => rfl) _ stop fuel 0 (fun tl => tl) [] p env
+  exact (symTreeCore_sound hMem (fun _ => rfl) _ stop fuel (fun tl => tl) [] p env
     (fun _ => rfl) hHolds).2
 
 /-- Adequacy of `symProgExecTreeWith` (dense `SymBlockCtx` block lookup). -/
@@ -1877,22 +2983,24 @@ theorem symTreeHoldsWith_sound {cfg : SymConfig} {base : Memory}
     {post : MirOutcome → Prop} {Q : MachineState → Prop}
     (hTree : symProgExecTreeWith cfg ctx cuts stop fuel p = tree)
     (hHolds : SymTreeHolds cfg base post Q env tree) :
-    ReachesOrCutWithinV2026 cfg.body post Q fuel (p.toMachineStateOver base env) := by
+    ReachesOrCutWithinV2026 cfg.body post Q (fuel + tree.maxCutSteps)
+      (p.toMachineStateOver base env) := by
   subst hTree
-  exact (symTreeCore_sound hMem (symProgStepWith_blockCtx_eq cfg ctx) _ stop fuel 0
+  exact (symTreeCore_sound hMem (symProgStepWith_blockCtx_eq cfg ctx) _ stop fuel
     (fun tl => tl) [] p env (fun _ => rfl) hHolds).2
 
 /-- **Adequacy of `symProgExecTree`**: discharging every feasible leaf and
 call cut of the Stage-A tree makes the real `V2026_06_01` machine, from the
 state `p` denotes over any compatible base memory, return normally satisfying
 `post` (or stand at a budget-exhaustion checkpoint satisfying `Q`) within
-`fuel` trusted steps. -/
+`fuel + tree.maxCutSteps` trusted steps. -/
 theorem symProgExecTree_sound {cfg : SymConfig} {base : Memory}
     (hMem : SymMemCompat cfg base) {cuts : List SymCallCut} {fuel : Nat} {p : SymProg}
     {tree : SymPathTree} {env : SymEnv} {post : MirOutcome → Prop} {Q : MachineState → Prop}
     (hTree : symProgExecTree cfg cuts fuel p = tree)
     (hHolds : SymTreeHolds cfg base post Q env tree) :
-    ReachesOrCutWithinV2026 cfg.body post Q fuel (p.toMachineStateOver base env) :=
+    ReachesOrCutWithinV2026 cfg.body post Q (fuel + tree.maxCutSteps)
+      (p.toMachineStateOver base env) :=
   symTreeHolds_sound hMem hTree hHolds
 
 /-- `symProgExecTree_sound` without checkpoints: `ReachesDoneWithinV2026`. -/
@@ -1901,19 +3009,47 @@ theorem symProgExecTree_reachesDone {cfg : SymConfig} {base : Memory}
     {tree : SymPathTree} {env : SymEnv} {post : MirOutcome → Prop}
     (hTree : symProgExecTree cfg cuts fuel p = tree)
     (hHolds : SymTreeHolds cfg base post (fun _ => False) env tree) :
-    ReachesDoneWithinV2026 cfg.body post fuel (p.toMachineStateOver base env) :=
+    ReachesDoneWithinV2026 cfg.body post (fuel + tree.maxCutSteps)
+      (p.toMachineStateOver base env) :=
   reachesOrCut_false_iff.mp (symProgExecTree_sound hMem hTree hHolds)
+
+/-- Checkpointed adequacy split into `ReachesDoneWithinV2026 ∨ BoundedReachV2026`
+for direct consumption by `StepBoundV2026.v2026_loop_{countdown,nat_bounded,cnfOrd_exists}`. -/
+theorem symProgExecTreeUntil_done_or_boundedReach {cfg : SymConfig} {base : Memory}
+    (hMem : SymMemCompat cfg base) {cuts : List SymCallCut} {stop : SymProg → Bool}
+    {fuel : Nat} {p : SymProg} {tree : SymPathTree} {env : SymEnv}
+    {post : MirOutcome → Prop} {Q : MachineState → Prop}
+    (hTree : symProgExecTreeUntil cfg cuts stop fuel p = tree)
+    (hHolds : SymTreeHolds cfg base post Q env tree) :
+    ReachesDoneWithinV2026 cfg.body post (fuel + tree.maxCutSteps)
+      (p.toMachineStateOver base env) ∨
+    BoundedReachV2026 cfg.body Q (fuel + tree.maxCutSteps)
+      (p.toMachineStateOver base env) :=
+  reachesOrCut_to_done_or_boundedReach (symTreeHolds_sound hMem hTree hHolds)
+
+/-- Checkpointed adequacy as `Framework.StepWp.execUntil` for direct consumption
+by `StepBoundV2026.v2026_loop_cnfOrd_of_execUntil`. -/
+theorem symProgExecTreeUntil_execUntil {cfg : SymConfig} {base : Memory}
+    (hMem : SymMemCompat cfg base) {cuts : List SymCallCut} {stop : SymProg → Bool}
+    {fuel : Nat} {p : SymProg} {tree : SymPathTree} {env : SymEnv}
+    {post : MirOutcome → Prop} {Q : MachineState → Prop}
+    (hTree : symProgExecTreeUntil cfg cuts stop fuel p = tree)
+    (hHolds : SymTreeHolds cfg base post Q env tree) :
+    execUntil (v2026Step cfg.body) Q post (fun _ => False) (fuel + tree.maxCutSteps)
+      (p.toMachineStateOver base env) :=
+  reachesOrCut_iff_execUntil.mp (symTreeHolds_sound hMem hTree hHolds)
 
 /-- Checkpointed adequacy resumed by a continuation: if every `.cont` leaf
 state reaches `.done` within `m` further steps, the whole run does within
-`fuel + m`. -/
+`fuel + tree.maxCutSteps + m`. -/
 theorem symTreeHolds_sound_resume {cfg : SymConfig} {base : Memory}
     (hMem : SymMemCompat cfg base) {cuts : List SymCallCut} {stop : SymProg → Bool}
     {fuel m : Nat} {p : SymProg} {tree : SymPathTree} {env : SymEnv}
     {post : MirOutcome → Prop}
     (hTree : symProgExecTreeUntil cfg cuts stop fuel p = tree)
     (hHolds : SymTreeHolds cfg base post (ReachesDoneWithinV2026 cfg.body post m) env tree) :
-    ReachesDoneWithinV2026 cfg.body post (fuel + m) (p.toMachineStateOver base env) :=
+    ReachesDoneWithinV2026 cfg.body post (fuel + tree.maxCutSteps + m)
+      (p.toMachineStateOver base env) :=
   reachesDoneWithin_of_reachesOrCut (symTreeHolds_sound hMem hTree hHolds) (fun _ h => h)
 
 /-! ## Part IX: Entry-Level Bridges -/
@@ -1925,11 +3061,22 @@ theorem symProgExecTree_entry_execWithinSteps {cfg : SymConfig} {cuts : List Sym
     {post : MirOutcome → Prop}
     (hTree : symProgExecTree cfg cuts fuel (symProgEntry cfg args) = tree)
     (hHolds : SymTreeHolds cfg (symEntryMemory cfg) post (fun _ => False) env tree) :
-    ExecWithinStepsV2026 cfg.body (symValsEval env args) cfg.callees post fuel := by
+    ExecWithinStepsV2026 cfg.body (symValsEval env args) cfg.callees post
+      (fuel + tree.maxCutSteps) := by
   have hR := symProgExecTree_reachesDone (symMemCompat_entry cfg) hTree hHolds
   unfold ExecWithinStepsV2026
   rw [← symProgEntry_toMachineState]
   exact hR
+
+/-- Entry bridge to `ExecWithinStepsV2026` with an arbitrary upper bound `bound`
+(`fuel + tree.maxCutSteps ≤ bound`). -/
+theorem symProgExecTree_entry_execWithinSteps_of_le {cfg : SymConfig} {cuts : List SymCallCut}
+    {fuel bound : Nat} {args : List SymVal} {tree : SymPathTree} {env : SymEnv}
+    {post : MirOutcome → Prop} (hLe : fuel + tree.maxCutSteps ≤ bound)
+    (hTree : symProgExecTree cfg cuts fuel (symProgEntry cfg args) = tree)
+    (hHolds : SymTreeHolds cfg (symEntryMemory cfg) post (fun _ => False) env tree) :
+    ExecWithinStepsV2026 cfg.body (symValsEval env args) cfg.callees post bound :=
+  (symProgExecTree_entry_execWithinSteps hTree hHolds).mono hLe
 
 /-- Entry bridge to `ExecStatefulWithinStepsV2026` over EVERY compatible entry
 memory (`SymStatefulMemCompat`). -/
@@ -1938,7 +3085,8 @@ theorem symProgExecTree_entry_execStatefulWithinSteps {cfg : SymConfig} {mem : M
     {args : List SymVal} {tree : SymPathTree} {env : SymEnv} {post : MirOutcome → Prop}
     (hTree : symProgExecTree cfg cuts fuel (symProgEntry cfg args) = tree)
     (hHolds : SymTreeHolds cfg (symStatefulInitMem cfg mem) post (fun _ => False) env tree) :
-    ExecStatefulWithinStepsV2026 cfg.body (symValsEval env args) mem cfg.callees post fuel := by
+    ExecStatefulWithinStepsV2026 cfg.body (symValsEval env args) mem cfg.callees post
+      (fuel + tree.maxCutSteps) := by
   have hR := symProgExecTree_reachesDone (symMemCompat_of_stateful hMem) hTree hHolds
   rw [symProgEntry_toMachineStateOver cfg hMem args env] at hR
   exact hR
@@ -1959,7 +3107,7 @@ theorem symProgExecTree_entry_execStepOutcome {cfg : SymConfig} {cuts : List Sym
     {post : MirOutcome → Prop}
     (hTree : symProgExecTree cfg cuts fuel (symProgEntry cfg args) = tree)
     (hHolds : SymTreeHolds cfg (symEntryMemory cfg) post (fun _ => False) env tree) :
-    execStepOutcome (v2026Step cfg.body) post (fun _ => False) fuel
+    execStepOutcome (v2026Step cfg.body) post (fun _ => False) (fuel + tree.maxCutSteps)
       (initMachineStateWithCallees cfg.body (symValsEval env args) cfg.callees) :=
   reachesDoneWithinV2026_iff_execStepOutcome.mp
     (symProgExecTree_entry_execWithinSteps hTree hHolds)
@@ -1980,7 +3128,7 @@ theorem symProgExecTree_entry_verificationResult (c : Claim) (cfg : SymConfig)
   obtain ⟨env, hargs, hHolds⟩ := henv args hPre
   have hE := symProgExecTree_entry_execWithinSteps hTree hHolds
   rw [hb, hcal, hargs] at hE
-  exact ⟨fuel, hE⟩
+  exact ⟨fuel + tree.maxCutSteps, hE⟩
 
 /-- Family-wide panic-forbidding `StatefulVerificationResult` over every
 compatible entry memory from one Stage-A tree. (Inherits `Quot.sound` from
@@ -1998,7 +3146,7 @@ theorem symProgExecTree_entry_statefulVerificationResult (c : StatefulClaim)
   obtain ⟨hMem, env, hargs, hHolds⟩ := henv args mem hPre
   have hS := symProgExecTree_entry_execStatefulWithinSteps hMem hTree hHolds
   rw [hb, hcal, hargs] at hS
-  exact ⟨fuel, hS⟩
+  exact ⟨fuel + tree.maxCutSteps, hS⟩
 
 /-! ## Part X: Smoke Canaries
 
@@ -2294,13 +3442,13 @@ def canaryDispatchTree (bumpBody : CapturedMir) (b : SymScalar) : SymPathTree :=
 
 set_option maxHeartbeats 4000 in
 /-- **Stage-A canary** (multi-branch `SwitchInt` + modular call cuts): one
-`rfl` builds the tree of `dispatch` for an arbitrary symbolic input variable
-`i` and ARBITRARY basic blocks `bumpBlocks` of the callee `bump`. Since the
-reduction succeeds without knowing `bumpBlocks`, the callee's MIR body is not
-stepped (nor even inspected) during caller tree construction; `bump2`'s
-nine-step body is skipped in one node as well. -/
+`rfl` builds the tree of `dispatch` in `fuel = 4` caller steps for an
+arbitrary symbolic input variable `i` and ARBITRARY basic blocks `bumpBlocks`
+of the callee `bump`. Since the reduction succeeds without knowing `bumpBlocks`,
+the callee's MIR body is not stepped (nor even inspected) during caller tree
+construction; `bump2`'s nine-step body is skipped in one node as well. -/
 theorem canary_dispatch_tree (bumpBlocks : List BasicBlockData) (i : Nat) :
-    symProgExecTree (canaryCfgWith bumpBlocks) [canaryBumpCut, canaryBump2Cut] 12
+    symProgExecTree (canaryCfgWith bumpBlocks) [canaryBumpCut, canaryBump2Cut] 4
         (symProgEntry (canaryCfgWith bumpBlocks) [.scalar (canaryIn i)]) =
       canaryDispatchTree (canaryBumpBodyWith bumpBlocks) (canaryIn i) := rfl
 
@@ -2308,7 +3456,7 @@ set_option maxHeartbeats 4000 in
 /-- The same tree through the dense `SymBlockCtx` block lookup. -/
 theorem canary_dispatch_treeWith (i : Nat) :
     symProgExecTreeWith canaryCfg (SymBlockCtx.ofBody canaryCfg.body)
-        [canaryBumpCut, canaryBump2Cut] symNoStop 12
+        [canaryBumpCut, canaryBump2Cut] symNoStop 4
         (symProgEntry canaryCfg [.scalar (canaryIn i)]) =
       canaryDispatchTree canaryBumpBody (canaryIn i) := rfl
 
@@ -2332,7 +3480,7 @@ theorem canary_dispatch_holds {base : Memory} (hMem : SymMemCompat canaryCfg bas
     (symAltsHold_cons ?_ (symAltsHold_cons ?_ (symAltsHold_cons ?_ symAltsHold_nil)))
   · intro _
     exact SymTreeHolds.callCut_of_contract (canaryBump_contract hMem (canaryIn 0)) rfl rfl
-      trivial (condsStatic_sound rfl env) (condsStatic_sound rfl env) (.ret trivial ⟨_, rfl⟩)
+      trivial (condsStatic_sound rfl env) (.ret trivial ⟨_, rfl⟩)
   · intro hEdge
     have hOne : env 0 = 1 := hEdge.1
     exact SymTreeHolds.of_certCut _ (check := fun n => Nat.beq n 1) (cert := env 0)
@@ -2340,14 +3488,14 @@ theorem canary_dispatch_holds {base : Memory} (hMem : SymMemCompat canaryCfg bas
       (BoolCertCut.seal _ _ ((congrArg (fun n => Nat.beq n 1) hOne).trans rfl))
   · intro _
     exact SymTreeHolds.callCut_of_contract (canaryBump2_contract hMem (canaryIn 0)) rfl rfl
-      trivial (condsStatic_sound rfl env) (condsStatic_sound rfl env) (.ret trivial ⟨_, rfl⟩)
+      trivial (condsStatic_sound rfl env) (.ret trivial ⟨_, rfl⟩)
 
 /-- **End-to-end canary against the trusted machine**: for every `u8` input
 other than `1`, the unmodified `V2026_06_01` semantics runs `dispatch` (linked
-against `bump` and `bump2`) to a normal scalar return within 12 steps. -/
+against `bump` and `bump2`) to a normal scalar return within `4 + 9 = 13` steps. -/
 theorem canary_dispatch_execWithinSteps (n : Nat) (hn : n ≠ 1) :
     ExecWithinStepsV2026 canaryDispatchBody [.scalar ⟨n, 1⟩]
-      [canaryBumpBody, canaryBump2Body] canaryPost 12 :=
+      [canaryBumpBody, canaryBump2Body] canaryPost 13 :=
   symProgExecTree_entry_execWithinSteps (cfg := canaryCfg) (env := fun _ => n)
     (canary_dispatch_tree canaryBumpBlocks 0)
     (canary_dispatch_holds (symMemCompat_entry canaryCfg) (fun _ => n) hn)
@@ -2371,7 +3519,7 @@ def canaryDispatchClaim : Claim :=
 /-- `VerificationResult` canary through the path tree and both call cuts. -/
 theorem canary_dispatch_verificationResult : VerificationResult canaryDispatchClaim :=
   symProgExecTree_entry_verificationResult canaryDispatchClaim canaryCfg rfl rfl
-    [canaryBumpCut, canaryBump2Cut] 12 [.scalar (canaryIn 0)] _
+    [canaryBumpCut, canaryBump2Cut] 4 [.scalar (canaryIn 0)] _
     (canary_dispatch_tree canaryBumpBlocks 0)
     (fun _ hPre =>
       match hPre with
@@ -2393,13 +3541,51 @@ cuts). -/
 theorem canary_dispatch_statefulVerificationResult :
     StatefulVerificationResult canaryDispatchStatefulClaim :=
   symProgExecTree_entry_statefulVerificationResult canaryDispatchStatefulClaim canaryCfg
-    rfl rfl [canaryBumpCut, canaryBump2Cut] 12 [.scalar (canaryIn 0)] _
+    rfl rfl [canaryBumpCut, canaryBump2Cut] 4 [.scalar (canaryIn 0)] _
     (canary_dispatch_tree canaryBumpBlocks 0)
     (fun _ _ hPre =>
       match hPre with
       | ⟨hMem, n, hn, hargs⟩ =>
         ⟨hMem, fun _ => n, hargs.symm,
           canary_dispatch_holds (symMemCompat_of_stateful hMem) (fun _ => n) hn⟩)
+
+/-! ### O(1) caller fuel with symbolic / large callee step counts -/
+
+def canaryBumpCutSteps (k : Nat) : SymCallCut :=
+  { callee := "canary::bump"
+    typeArgs := some []
+    tyFuel := 1
+    arity := 1
+    summary := fun args =>
+      match canaryOneScalarArg args with
+      | some x => some { ret := .scalar (canaryBumpOut x), pre := canaryBumpPre x, steps := k }
+      | none => none }
+
+def canaryBump2CutSteps (k : Nat) : SymCallCut :=
+  { callee := "canary::bump2"
+    typeArgs := none
+    tyFuel := 0
+    arity := 1
+    summary := fun args =>
+      match canaryOneScalarArg args with
+      | some x =>
+        some { ret := .scalar (canaryBumpOut (canaryBumpOut x))
+               pre := canaryBumpPre x ++ canaryBumpPre (canaryBumpOut x)
+               steps := k }
+      | none => none }
+
+set_option maxHeartbeats 4000 in
+/-- **Symbolic callee-step scaling canary**: even for ARBITRARY symbolic callee
+step budgets `k1 k2 : Nat` (e.g., a loop callee taking `10000` or `4 * n + 3`
+steps) and ARBITRARY opaque callee blocks `bumpBlocks`, Stage A cuts BOTH calls
+in `fuel = 4` caller steps by one `rfl`, never falling through into stepping
+callee MIR, and `maxCutSteps` reduces symbolically to `natMax k1 (natMax 0 k2)`. -/
+theorem canary_dispatch_symbolic_steps_tree (bumpBlocks : List BasicBlockData)
+    (i k1 k2 : Nat) :
+    let tree := symProgExecTree (canaryCfgWith bumpBlocks)
+      [canaryBumpCutSteps k1, canaryBump2CutSteps k2] 4
+      (symProgEntry (canaryCfgWith bumpBlocks) [.scalar (canaryIn i)])
+    tree.maxCutSteps = natMax k1 (natMax 0 (natMax k2 0)) := rfl
 
 /-! ### Call cuts above a non-empty caller stack -/
 
@@ -2474,9 +3660,10 @@ def canaryDispatchNestedTree (b : SymScalar) : SymPathTree :=
     []
 
 set_option maxHeartbeats 4000 in
-/-- Stage A with only `bump` cut, for an arbitrary symbolic input variable. -/
+/-- Stage A with only `bump` cut (`fuel = 9` caller steps, `maxCutSteps = 4`),
+for an arbitrary symbolic input variable. -/
 theorem canary_dispatch_nested_tree (i : Nat) :
-    symProgExecTree canaryCfg [canaryBumpCut] 14
+    symProgExecTree canaryCfg [canaryBumpCut] 9
         (symProgEntry canaryCfg [.scalar (canaryIn i)]) =
       canaryDispatchNestedTree (canaryIn i) := rfl
 
@@ -2492,27 +3679,27 @@ theorem canary_dispatch_nested_holds {base : Memory} (hMem : SymMemCompat canary
     (symAltsHold_cons ?_ (symAltsHold_cons ?_ (symAltsHold_cons ?_ symAltsHold_nil)))
   · intro _
     exact SymTreeHolds.callCut_of_contract (canaryBump_contract hMem (canaryIn 0)) rfl rfl
-      trivial (condsStatic_sound rfl env) (condsStatic_sound rfl env) (.ret trivial ⟨_, rfl⟩)
+      trivial (condsStatic_sound rfl env) (.ret trivial ⟨_, rfl⟩)
   · intro _
     exact .ret trivial ⟨_, rfl⟩
   · intro _
     exact SymTreeHolds.callCut_of_contract (canaryBump_contract hMem (canaryIn 0)) rfl rfl
-      trivial (condsStatic_sound rfl env) (condsStatic_sound rfl env)
+      trivial (condsStatic_sound rfl env)
       (SymTreeHolds.callCut_of_contract
         (canaryBump_contract hMem (canaryBumpOut (canaryIn 0))) rfl rfl
-        trivial (condsStatic_sound rfl env) (condsStatic_sound rfl env)
+        trivial (condsStatic_sound rfl env)
         (.ret trivial ⟨_, rfl⟩))
 
 /-- End-to-end over the trusted machine for EVERY `u8` input, through cuts at
-both stack depths. -/
+both stack depths (`9 + 4 = 13` steps). -/
 theorem canary_dispatch_nested_execWithinSteps (n : Nat) :
     ExecWithinStepsV2026 canaryDispatchBody [.scalar ⟨n, 1⟩]
-      [canaryBumpBody, canaryBump2Body] canaryPost 14 :=
+      [canaryBumpBody, canaryBump2Body] canaryPost 13 :=
   symProgExecTree_entry_execWithinSteps (cfg := canaryCfg) (env := fun _ => n)
     (canary_dispatch_nested_tree 0)
     (canary_dispatch_nested_holds (symMemCompat_entry canaryCfg) (fun _ => n))
 
-/-! ### A forged callee summary cannot be discharged -/
+/-! ### Forged, non-terminating, frame-mutating, and under-budget summaries refuted -/
 
 /-- `bump(b)` entered from `dispatch`'s `b = 0` arm. -/
 def canaryForgedEntry : SymProg :=
@@ -2521,6 +3708,14 @@ def canaryForgedEntry : SymProg :=
 /-- Continuation of a FORGED summary claiming `bump(b) = b`. -/
 def canaryForgedCont : SymProg :=
   canaryAfterCall (canaryIn 0) (.scalar (canaryIn 0))
+
+/-- Continuation of a FORGED summary mutating the caller's unmodified local `_1`. -/
+def canaryForgedMutatedCont : SymProg :=
+  { frame := { blockIdx := 4, stmtIdx := 0
+               locals := [ .init (.scalar (canaryBumpOut (canaryIn 0)))
+                         , .init (.scalar (.const ⟨99, 1⟩)) ] }
+    stack := []
+    active := some canaryDispatchBody }
 
 /-- The real state one step into `bump` (after its assignment). -/
 def canaryRealMid : SymProg :=
@@ -2532,11 +3727,7 @@ def canaryRealMid : SymProg :=
 
 /-- **Anti-forgery canary**: the `SymCallExec` obligation of the forged summary
 `bump(b) = b` is REFUTED on input `b = 0`, for every choice of post-call
-environment: the trusted machine is deterministic (`StepsToV2026.deterministic`)
-and after 0, 1, or 2 steps it is at the callee entry, inside the callee, or at
-the caller continuation holding `0 ^ 1 = 1` — never at the forged state. A
-`.callCut` node carrying a forged summary therefore has no `SymTreeHolds`
-derivation. -/
+environment. -/
 theorem canary_forged_summary_refuted (env' : SymEnv) :
     ¬ SymCallExec canaryCfg (symEntryMemory canaryCfg) (fun _ => 0) env'
         canaryForgedEntry canaryForgedCont 2 := by
@@ -2577,6 +3768,107 @@ theorem canary_forged_summary_refuted (env' : SymEnv) :
     exact Nat.not_succ_le_zero j
       (Nat.le_of_succ_le_succ (Nat.le_of_succ_le_succ hj))
 
+/-- **Anti-forgery (frame preservation)**: a forged continuation mutating the
+caller's untouched local `_1` is REFUTED for every post-call environment. -/
+theorem canary_frame_mutation_refuted (env' : SymEnv) :
+    ¬ SymCallExec canaryCfg (symEntryMemory canaryCfg) (fun _ => 0) env'
+        canaryForgedEntry canaryForgedMutatedCont 2 := by
+  intro ⟨j, hj, hSteps⟩
+  have hMem := symMemCompat_entry canaryCfg
+  have hc : condsHold (fun _ => 0) (canaryBumpPre (canaryIn 0)) := condsStatic_sound rfl _
+  have hRun1 : symProgRunSteps canaryCfg 1 canaryForgedEntry =
+      .step canaryRealMid (canaryBumpPre (canaryIn 0)) := rfl
+  have hRun2 : symProgRunSteps canaryCfg 2 canaryForgedEntry =
+      .step (canaryAfterCall (canaryIn 0) (.scalar (canaryBumpOut (canaryIn 0))))
+        (canaryBumpPre (canaryIn 0)) := rfl
+  have hReal1 := symProgRunSteps_sound_over canaryCfg hMem (fun _ => 0) 1 hRun1 hc
+  have hReal2 := symProgRunSteps_sound_over canaryCfg hMem (fun _ => 0) 2 hRun2 hc
+  match j, hj, hSteps with
+  | 0, _, hS =>
+    have h := StepsToV2026.deterministic hS (StepsToV2026.refl _)
+    have hStk := congrArg (fun s : MachineState => s.memory.callStack) h
+    cases hStk
+  | 1, _, hS =>
+    have h := StepsToV2026.deterministic hS hReal1
+    have hStk := congrArg (fun s : MachineState => s.memory.callStack) h
+    cases hStk
+  | 2, _, hS =>
+    have h := StepsToV2026.deterministic hS hReal2
+    have hLoc := congrArg (fun s : MachineState => s.frame.locals) h
+    injection hLoc with _ hRest
+    injection hRest with h1 _
+    injection h1 with h1
+    injection h1 with h1
+    injection h1 with hBits _
+    exact absurd hBits (by decide)
+  | j + 3, hj, _ =>
+    exact Nat.not_succ_le_zero j (Nat.le_of_succ_le_succ (Nat.le_of_succ_le_succ hj))
+
+/-- **Anti-forgery (step budget)**: an under-budget summary claiming 2-step
+`bump` finishes in `steps = 1` is REFUTED. -/
+theorem canary_underbudget_summary_refuted (env' : SymEnv) :
+    ¬ SymCallExec canaryCfg (symEntryMemory canaryCfg) (fun _ => 0) env'
+        canaryForgedEntry
+        (canaryAfterCall (canaryIn 0) (.scalar (canaryBumpOut (canaryIn 0)))) 1 := by
+  intro ⟨j, hj, hSteps⟩
+  have hMem := symMemCompat_entry canaryCfg
+  have hc : condsHold (fun _ => 0) (canaryBumpPre (canaryIn 0)) := condsStatic_sound rfl _
+  have hRun1 : symProgRunSteps canaryCfg 1 canaryForgedEntry =
+      .step canaryRealMid (canaryBumpPre (canaryIn 0)) := rfl
+  have hReal1 := symProgRunSteps_sound_over canaryCfg hMem (fun _ => 0) 1 hRun1 hc
+  match j, hj, hSteps with
+  | 0, _, hS =>
+    have h := StepsToV2026.deterministic hS (StepsToV2026.refl _)
+    have hStk := congrArg (fun s : MachineState => s.memory.callStack) h
+    cases hStk
+  | 1, _, hS =>
+    have h := StepsToV2026.deterministic hS hReal1
+    have hStk := congrArg (fun s : MachineState => s.memory.callStack) h
+    cases hStk
+  | j + 2, hj, _ =>
+    exact Nat.not_succ_le_zero j (Nat.le_of_succ_le_succ hj)
+
+/-- Diverging callee `fn spin(x: u8) -> u8 { loop {} }`. -/
+def canarySpinBody : CapturedMir :=
+  { defPath := "canary::spin"
+    phase := .runtimePostCleanup
+    role := .subject
+    argCount := 1
+    localDecls := [canaryDecl "_0", canaryDecl "x"]
+    basicBlocks :=
+      [ { statements := []
+          terminator := canaryTerm (.goto 0)
+          isCleanup := false } ]
+    fnAbi := canaryFnAbi
+    layouts := canaryLayouts
+    allocations := [] }
+
+def canarySpinCfg : SymConfig := { body := canaryDispatchBody, callees := [canarySpinBody] }
+
+def canarySpinEntry : SymProg :=
+  symCalleeEntry canarySpinBody [.scalar (canaryIn 0)] [canarySaved 1 (canaryIn 0)]
+
+private theorem canarySpin_steps_loop (k : Nat) (env : SymEnv) :
+    StepsToV2026 canarySpinCfg.body k
+      (canarySpinEntry.toMachineStateOver (symEntryMemory canarySpinCfg) env)
+      (canarySpinEntry.toMachineStateOver (symEntryMemory canarySpinCfg) env) := by
+  induction k with
+  | zero => exact StepsToV2026.refl _
+  | succ k ih =>
+    have h1 : symProgStep canarySpinCfg canarySpinEntry = .step canarySpinEntry [] := rfl
+    exact StepsToV2026.step
+      (symProgStep_v2026_sound_over (symMemCompat_entry canarySpinCfg) h1 env trivial) ih
+
+/-- **Anti-forgery (non-termination)**: a diverging callee has NO `SymCallExec`
+derivation for ANY step budget `k`, ANY environment, and ANY return value. -/
+theorem canary_nonterm_summary_refuted (k : Nat) (env env' : SymEnv) (ret : SymVal) :
+    ¬ SymCallExec canarySpinCfg (symEntryMemory canarySpinCfg) env env'
+        canarySpinEntry (canaryAfterCall (canaryIn 0) ret) k := by
+  intro ⟨j, _, hSteps⟩
+  have hEq := StepsToV2026.deterministic hSteps (canarySpin_steps_loop j env)
+  have hStk := congrArg (fun s : MachineState => s.memory.callStack) hEq
+  cases hStk
+
 /-! ### Checkpointed prefix-path trees (`.cont` leaves) -/
 
 /-- Checkpoint predicate: the join block `bb4` (which only `dispatch` has). -/
@@ -2601,10 +3893,11 @@ def canaryDispatchCheckpointTree (b : SymScalar) : SymPathTree :=
     []
 
 set_option maxHeartbeats 4000 in
-/-- Stage A with a checkpoint: plain successors (the `goto bb4`) and call-cut
-continuations (returns into `bb4`) both end at the checkpoint. -/
+/-- Stage A with a checkpoint (`fuel = 3` caller steps): plain successors
+(the `goto bb4`) and call-cut continuations (returns into `bb4`) both end at
+the checkpoint. -/
 theorem canary_dispatch_checkpoint_tree (i : Nat) :
-    symProgExecTreeUntil canaryCfg [canaryBumpCut, canaryBump2Cut] canaryAtJoin 12
+    symProgExecTreeUntil canaryCfg [canaryBumpCut, canaryBump2Cut] canaryAtJoin 3
         (symProgEntry canaryCfg [.scalar (canaryIn i)]) =
       canaryDispatchCheckpointTree (canaryIn i) := rfl
 
@@ -2634,7 +3927,7 @@ theorem canaryJoin_returns {base : Memory} (hMem : SymMemCompat canaryCfg base)
 checkpointed tree of `dispatch`, with every `.cont` leaf discharged against the
 continuation predicate `ReachesDoneWithinV2026 _ _ 1`, composes
 (`symTreeHolds_sound_resume`) into a full run of the trusted machine for every
-`u8` input, within `12 + 1` steps. -/
+`u8` input, within `3 + 9 + 1 = 13` steps. -/
 theorem canary_dispatch_checkpoint (n : Nat) :
     ReachesDoneWithinV2026 canaryDispatchBody canaryPost 13
       ((symProgEntry canaryCfg [.scalar (canaryIn 0)]).toMachineStateOver
@@ -2645,14 +3938,371 @@ theorem canary_dispatch_checkpoint (n : Nat) :
     (symAltsHold_cons ?_ (symAltsHold_cons ?_ (symAltsHold_cons ?_ symAltsHold_nil)))
   · intro _
     exact SymTreeHolds.callCut_of_contract (canaryBump_contract hMem (canaryIn 0)) rfl rfl
-      trivial (condsStatic_sound rfl _) (condsStatic_sound rfl _)
+      trivial (condsStatic_sound rfl _)
       (.cont trivial (canaryJoin_returns hMem _ _ true _))
   · intro _
     exact .cont trivial (canaryJoin_returns hMem _ _ false _)
   · intro _
     exact SymTreeHolds.callCut_of_contract (canaryBump2_contract hMem (canaryIn 0)) rfl rfl
-      trivial (condsStatic_sound rfl _) (condsStatic_sound rfl _)
+      trivial (condsStatic_sound rfl _)
       (.cont trivial (canaryJoin_returns hMem _ _ true _))
+
+/-! ### Branching + nested-cut callee (`symCalleeContract_of_tree` & `SymRelCalleeContract`) -/
+
+/-- Branching callee invoking `bump` on one arm and inline `x ^ 1` on the
+other: `fn choose_bump(x: u8) -> u8 { match x { 0 => bump(x), _ => x ^ 1 } }`. -/
+def canaryChooseBumpBody : CapturedMir :=
+  { defPath := "canary::choose_bump"
+    phase := .runtimePostCleanup
+    role := .subject
+    argCount := 1
+    localDecls := [canaryDecl "_0", canaryDecl "x"]
+    basicBlocks :=
+      [ { statements := []
+          terminator := canaryTerm (.switchInt (.copy (canaryLocalPlace 1))
+            { branches := [(0, 1)], otherwise := 2 })
+          isCleanup := false }
+      , { statements := []
+          terminator := canaryCall "canary::bump" (.copy (canaryLocalPlace 1)) 0 3
+          isCleanup := false }
+      , { statements :=
+            [ canaryStmt (.assign (canaryLocalPlace 0)
+                (.binaryOp .bitXor (.copy (canaryLocalPlace 1)) (canaryConstU8 1))) ]
+          terminator := canaryTerm (.goto 3)
+          isCleanup := false }
+      , { statements := []
+          terminator := canaryTerm .return_
+          isCleanup := false } ]
+    fnAbi := canaryFnAbi
+    layouts := canaryLayouts
+    allocations := [] }
+
+/-- Caller invoking `choose_bump` (cut with fresh return variable `var 1 1`)
+and returning `res`. -/
+def canaryCallChooseBody : CapturedMir :=
+  { defPath := "canary::call_choose"
+    phase := .runtimePostCleanup
+    role := .subject
+    argCount := 1
+    localDecls := [canaryDecl "_0", canaryDecl "x"]
+    basicBlocks :=
+      [ { statements := []
+          terminator := canaryCall "canary::choose_bump" (.copy (canaryLocalPlace 1)) 0 1
+          isCleanup := false }
+      , { statements := []
+          terminator := canaryTerm .return_
+          isCleanup := false } ]
+    fnAbi := canaryFnAbi
+    layouts := canaryLayouts
+    allocations := [] }
+
+def canaryChooseCfg : SymConfig :=
+  { body := canaryCallChooseBody, callees := [canaryBumpBody, canaryChooseBumpBody] }
+
+def canaryChooseSavedBump (x : SymScalar) : SymSaved :=
+  { callerBody := canaryChooseBumpBody
+    frame := { blockIdx := 1, stmtIdx := 0, locals := [.uninit, .init (.scalar x)] }
+    destination := canaryLocalPlace 0
+    returnTarget := 3
+    returnUnwind := .continue_ }
+
+def canaryChooseAfterBump (x : SymScalar) : SymProg :=
+  { frame := { blockIdx := 3, stmtIdx := 0
+               locals := [.init (.scalar (canaryBumpOut x)), .init (.scalar x)] }
+    stack := []
+    active := some canaryChooseBumpBody }
+
+def canaryChooseTree (x : SymScalar) : SymPathTree :=
+  .branch
+    [ (.switchBranchEq x 0 [],
+        .callCut
+          { callee := "canary::bump", args := [.scalar x], ret := .scalar (canaryBumpOut x)
+            pre := canaryBumpPre x, steps := 2
+            entry := symCalleeEntry canaryBumpBody [.scalar x] [canaryChooseSavedBump x]
+            cont := canaryChooseAfterBump x }
+          []
+          (.ret (.scalar (canaryBumpOut x)) (canaryChooseAfterBump x) []))
+    , (.switchBranchOtherwise x [0],
+        .ret (.scalar (canaryBumpOut x))
+          { frame := { blockIdx := 3, stmtIdx := 0
+                       locals := [.init (.scalar (canaryBumpOut x)), .init (.scalar x)] }
+            stack := []
+            active := some canaryChooseBumpBody }
+          (canaryBumpPre x)) ]
+    []
+
+set_option maxHeartbeats 4000 in
+/-- Stage A of the branching callee `choose_bump` itself cuts `bump` (never
+inlining `bump`). -/
+theorem canaryChoose_tree (i : Nat) :
+    symProgExecTree canaryChooseCfg [canaryBumpCut] 4
+        (symCalleeEntry canaryChooseBumpBody [.scalar (canaryIn i)] []) =
+      canaryChooseTree (canaryIn i) := rfl
+
+/-- `bump` contract under `canaryChooseCfg`. -/
+theorem canaryChoose_bump_contract {base : Memory} (hMem : SymMemCompat canaryChooseCfg base)
+    (x : SymScalar) :
+    SymCalleeContract canaryChooseCfg base canaryBumpBody [.scalar x] (canaryBumpPre x)
+      (.scalar (canaryBumpOut x)) 2 :=
+  symCalleeContract_of_run hMem (rfl : symProgRunSteps canaryChooseCfg 2
+    (symCalleeEntry canaryBumpBody [.scalar x] []) =
+    .ret (.scalar (canaryBumpOut x)) (canaryBumpFin x) (canaryBumpPre x))
+
+/-- **Branching + nested-cut callee contract (`symCalleeContract_of_tree`)**:
+derived from `choose_bump`'s branching Stage-A tree whose arm cuts `bump`
+(4 + 2 = 6 steps). -/
+theorem canaryChoose_contract {base : Memory} (hMem : SymMemCompat canaryChooseCfg base) :
+    SymCalleeContract canaryChooseCfg base canaryChooseBumpBody [.scalar (canaryIn 0)]
+      (canaryBumpPre (canaryIn 0)) (.scalar (canaryBumpOut (canaryIn 0))) 6 := by
+  refine symCalleeContract_of_tree hMem (canaryChoose_tree 0) (fun env hPre => ?_)
+  refine .branch trivial (symAltsHold_cons ?_ (symAltsHold_cons ?_ symAltsHold_nil))
+  · intro _
+    exact SymTreeFramedHolds.callCut_of_contract (canaryChoose_bump_contract hMem (canaryIn 0))
+      rfl rfl trivial hPre (.ret trivial rfl)
+  · intro _
+    exact .ret hPre rfl
+
+/-- **Relational callee contract (`symRelCalleeContract_of_tree`)**: abstracts
+`choose_bump(x)` by its relational postcondition `retBits = (x ^ 1).bits`
+(width 1 byte), ready for fresh-variable caller cuts. -/
+theorem canaryChoose_relContract {base : Memory} (hMem : SymMemCompat canaryChooseCfg base) :
+    SymRelCalleeContract canaryChooseCfg base canaryChooseBumpBody [.scalar (canaryIn 0)]
+      (canaryBumpPre (canaryIn 0)) 1
+      (fun env bits => bits = ((canaryBumpOut (canaryIn 0)).eval env).bits) 6 := by
+  refine symRelCalleeContract_of_tree hMem (canaryChoose_tree 0) (fun env hPre => ?_)
+  refine .branch trivial (symAltsHold_cons ?_ (symAltsHold_cons ?_ symAltsHold_nil))
+  · intro _
+    exact SymTreeFramedHolds.callCut_of_contract (canaryChoose_bump_contract hMem (canaryIn 0))
+      rfl rfl trivial hPre (.ret trivial ⟨(canaryBumpOut (canaryIn 0)).eval env, rfl, rfl, rfl⟩)
+  · intro _
+    exact .ret hPre ⟨(canaryBumpOut (canaryIn 0)).eval env, rfl, rfl, rfl⟩
+
+/-- Fresh-variable call cut for `choose_bump`: returns fresh `var 1 1` instead
+of expanding `x ^ 1` into the caller's symbolic state. -/
+def canaryChooseFreshCut : SymCallCut :=
+  { callee := "canary::choose_bump"
+    typeArgs := some []
+    tyFuel := 1
+    arity := 1
+    summary := fun args =>
+      match canaryOneScalarArg args with
+      | some x => some { ret := .scalar (.var 1 1), pre := canaryBumpPre x, steps := 6 }
+      | none => none }
+
+def canaryCallChooseSaved (x : SymScalar) : SymSaved :=
+  { callerBody := canaryCallChooseBody
+    frame := { blockIdx := 0, stmtIdx := 0, locals := [.uninit, .init (.scalar x)] }
+    destination := canaryLocalPlace 0
+    returnTarget := 1
+    returnUnwind := .continue_ }
+
+def canaryCallChooseAfter (x : SymScalar) : SymProg :=
+  { frame := { blockIdx := 1, stmtIdx := 0
+               locals := [.init (.scalar (.var 1 1)), .init (.scalar x)] }
+    stack := []
+    active := some canaryCallChooseBody }
+
+def canaryCallChooseTree (x : SymScalar) : SymPathTree :=
+  .callCut
+    { callee := "canary::choose_bump", args := [.scalar x], ret := .scalar (.var 1 1)
+      pre := canaryBumpPre x, steps := 6
+      entry := symCalleeEntry canaryChooseBumpBody [.scalar x] [canaryCallChooseSaved x]
+      cont := canaryCallChooseAfter x }
+    []
+    (.ret (.scalar (.var 1 1)) (canaryCallChooseAfter x) [])
+
+set_option maxHeartbeats 2000 in
+/-- Caller Stage A cuts `choose_bump` into fresh variable `var 1 1` in `fuel = 2`. -/
+theorem canary_callChoose_tree :
+    symProgExecTree canaryChooseCfg [canaryChooseFreshCut] 2
+        (symProgEntry canaryChooseCfg [.scalar (canaryIn 0)]) =
+      canaryCallChooseTree (canaryIn 0) := rfl
+
+/-- **End-to-end 3-level modular + fresh-variable canary**: `call_choose` cuts
+branching `choose_bump` with fresh variable `var 1 1` (discharged via
+`callCut_of_relContract` + `canaryChoose_relContract`), while `choose_bump`
+itself cut `bump` — proving the exact return bits `n ^ 1` against the real
+`V2026_06_01` machine (`2 + 6 = 8` steps). -/
+theorem canary_callChoose_execWithinSteps (n : Nat) :
+    ExecWithinStepsV2026 canaryCallChooseBody [.scalar ⟨n, 1⟩]
+      [canaryBumpBody, canaryChooseBumpBody]
+      (mirNormalPost (fun v _ =>
+        v = .scalar ((canaryBumpOut (canaryIn 0)).eval (fun _ => n)))) 8 := by
+  refine symProgExecTree_entry_execWithinSteps (cfg := canaryChooseCfg) (env := fun _ => n)
+    canary_callChoose_tree ?_
+  refine SymTreeHolds.callCut_of_relContract (freshId := 1) (retWidth := 1)
+    (canaryChoose_relContract (symMemCompat_entry canaryChooseCfg))
+    rfl rfl rfl rfl rfl trivial (condsStatic_sound rfl _) (condsStatic_sound rfl _)
+    (fun retBits hRel => ?_)
+  refine .ret trivial ?_
+  show Value.scalar ⟨symEnvUpdate (fun _ => n) 1 retBits 1, 1⟩ =
+    Value.scalar ((canaryBumpOut (canaryIn 0)).eval (fun _ => n))
+  rw [symEnvUpdate_self, hRel]
+  rfl
+
+/-! ### Non-empty `typeArgs` monomorphization cut discrimination (`MirTyEqV2026`) -/
+
+def canaryPolyFnOp (path : DefPath) (typeArgs : List RigidTy) : Operand :=
+  .constant { ty := { kind := .fnDef path typeArgs, layoutIdx := 0 }, val := .zeroSized }
+
+/-- Polymorphic callee `fn poly_id<T>(x: u8) -> u8 { x }` carrying one generic
+type parameter so `lookupCallee` instantiates distinct monomorphizations. -/
+def canaryPolyIdBody : CapturedMir :=
+  { defPath := "canary::poly_id"
+    phase := .runtimePostCleanup
+    role := .subject
+    argCount := 1
+    localDecls := [canaryDecl "_0", canaryDecl "x"]
+    basicBlocks :=
+      [ { statements :=
+            [canaryStmt (.assign (canaryLocalPlace 0) (.use (.copy (canaryLocalPlace 1))))]
+          terminator := canaryTerm .return_
+          isCleanup := false } ]
+    fnAbi := canaryFnAbi
+    layouts := canaryLayouts
+    allocations := []
+    typeParamCount := 1
+    genericParams := [{ idx := 0, name := "T" }] }
+
+/-- Caller branching on `b`: arm `0` calls `poly_id::<&u8>`, otherwise calls
+`poly_id::<&mut u8>`. -/
+def canaryPolyCallerBody : CapturedMir :=
+  { defPath := "canary::poly_caller"
+    phase := .runtimePostCleanup
+    role := .subject
+    argCount := 1
+    localDecls := [canaryDecl "_0", canaryDecl "b"]
+    basicBlocks :=
+      [ { statements := []
+          terminator := canaryTerm (.switchInt (.copy (canaryLocalPlace 1))
+            { branches := [(0, 1)], otherwise := 2 })
+          isCleanup := false }
+      , { statements := []
+          terminator := canaryTerm (.call
+            (canaryPolyFnOp "canary::poly_id" [.ref .not (.uint .u8)])
+            [.copy (canaryLocalPlace 1)] (canaryLocalPlace 0) (some 3) .continue_)
+          isCleanup := false }
+      , { statements := []
+          terminator := canaryTerm (.call
+            (canaryPolyFnOp "canary::poly_id" [.ref .mut (.uint .u8)])
+            [.copy (canaryLocalPlace 1)] (canaryLocalPlace 0) (some 3) .continue_)
+          isCleanup := false }
+      , { statements := []
+          terminator := canaryTerm .return_
+          isCleanup := false } ]
+    fnAbi := canaryFnAbi
+    layouts := canaryLayouts
+    allocations := [] }
+
+def canaryPolyCfg : SymConfig :=
+  { body := canaryPolyCallerBody, callees := [canaryPolyIdBody] }
+
+/-- Call cut matching ONLY `poly_id::<&u8>` (depth 2, `tyFuel := 2`), NOT
+`poly_id::<&mut u8>`. -/
+def canaryPolySharedCut : SymCallCut :=
+  { callee := "canary::poly_id"
+    typeArgs := some [.ref .not (.uint .u8)]
+    tyFuel := 2
+    arity := 1
+    summary := fun args =>
+      match canaryOneScalarArg args with
+      | some x => some { ret := .scalar x, pre := [], steps := 2 }
+      | none => none }
+
+def canaryIsCallCut : SymPathTree → Bool
+  | .callCut _ _ _ => true
+  | .ret _ _ _ => false
+  | .cont _ _ => false
+  | .branch _ _ => false
+  | .stuck _ => false
+
+def canaryBranchCutMask : SymPathTree → List Bool
+  | .branch alts _ => alts.map (fun ct => canaryIsCallCut ct.2)
+  | .ret _ _ _ => []
+  | .cont _ _ => []
+  | .callCut _ _ _ => []
+  | .stuck _ => []
+
+set_option maxHeartbeats 12000 in
+/-- **Non-empty `typeArgs` discrimination canary**: `MirTyEqV2026` matches
+`&u8` (arm 0 becomes `.callCut`) and rejects `&mut u8` (arm 1 inlines
+`poly_id` directly to a `.ret` leaf). -/
+theorem canary_typeArgs_cut_discrimination (i : Nat) :
+    canaryBranchCutMask
+        (symProgExecTree canaryPolyCfg [canaryPolySharedCut] 5
+          (symProgEntry canaryPolyCfg [.scalar (canaryIn i)])) =
+      [true, false] := rfl
+
+/-! ### Infeasible `.stuck` (`unreachable`) pruning & feasible `.stuck` refutation -/
+
+/-- `fn guarded(b: u8) -> u8 { match b { 0 => b, _ => unreachable!() } }`. -/
+def canaryGuardedBody : CapturedMir :=
+  { defPath := "canary::guarded"
+    phase := .runtimePostCleanup
+    role := .subject
+    argCount := 1
+    localDecls := [canaryDecl "_0", canaryDecl "b"]
+    basicBlocks :=
+      [ { statements := []
+          terminator := canaryTerm (.switchInt (.copy (canaryLocalPlace 1))
+            { branches := [(0, 1)], otherwise := 2 })
+          isCleanup := false }
+      , { statements :=
+            [canaryStmt (.assign (canaryLocalPlace 0) (.use (.copy (canaryLocalPlace 1))))]
+          terminator := canaryTerm .return_
+          isCleanup := false }
+      , { statements := []
+          terminator := canaryTerm .unreachable
+          isCleanup := false } ]
+    fnAbi := canaryFnAbi
+    layouts := canaryLayouts
+    allocations := [] }
+
+def canaryGuardedCfg : SymConfig := { body := canaryGuardedBody, callees := [] }
+
+def canaryGuardedTree (b : SymScalar) : SymPathTree :=
+  .branch
+    [ (.switchBranchEq b 0 [],
+        .ret (.scalar b)
+          { frame := { blockIdx := 1, stmtIdx := 1
+                       locals := [.init (.scalar b), .init (.scalar b)] }
+            stack := [], active := none } [])
+    , (.switchBranchOtherwise b [0], .stuck []) ]
+    []
+
+set_option maxHeartbeats 2000 in
+theorem canary_guarded_tree (i : Nat) :
+    symProgExecTree canaryGuardedCfg [] 3
+        (symProgEntry canaryGuardedCfg [.scalar (canaryIn i)]) =
+      canaryGuardedTree (canaryIn i) := rfl
+
+/-- **Infeasible `.stuck` pruning canary**: under `b = 0`, the `unreachable`
+`.stuck` arm is pruned at the leaf by `BoolCertCut`, proving real trusted
+execution. -/
+theorem canary_unreachable_pruned_exec :
+    ExecWithinStepsV2026 canaryGuardedBody [.scalar ⟨0, 1⟩] [] canaryPost 3 := by
+  refine symProgExecTree_entry_execWithinSteps (cfg := canaryGuardedCfg) (env := fun _ => 0)
+    (canary_guarded_tree 0) ?_
+  refine .branch trivial (symAltsHold_cons ?_ (symAltsHold_cons ?_ symAltsHold_nil))
+  · intro _
+    exact .ret trivial ⟨_, rfl⟩
+  · intro hOtherwise
+    exact SymTreeHolds.of_certCut _ (check := fun n => Nat.beq n 0) (cert := 0)
+      (fun h => hOtherwise 0 (List.Mem.head _) (Nat.eq_of_beq_eq_true h))
+      (BoolCertCut.seal _ _ rfl)
+
+/-- **Feasible `.stuck` refutation**: when `b = 1`, the `unreachable` `.stuck`
+arm is reachable and `SymTreeHolds` is provably impossible. -/
+theorem canary_unreachable_feasible_refuted :
+    ¬ SymTreeHolds canaryGuardedCfg (symEntryMemory canaryGuardedCfg) canaryPost (fun _ => False)
+        (fun _ => 1) (canaryGuardedTree (canaryIn 0)) := by
+  intro h
+  have hAlts := h.branch_inv.2
+  have hStuck := hAlts _ _ (List.Mem.tail _ (List.Mem.head _)) (fun u hu => by
+    cases hu with
+    | head => exact (by decide : (1 : Nat) ≠ 0)
+    | tail _ h' => nomatch h')
+  exact hStuck.stuck_inv
 
 /-! ### Wide forks -/
 
