@@ -1,0 +1,2363 @@
+#!/usr/bin/env python3
+#
+# Copyright 2026 The Fuchsia Authors
+#
+# Licensed under a BSD-style license <LICENSE-BSD>, Apache License, Version 2.0
+# <LICENSE-APACHE or https://www.apache.org/licenses/LICENSE-2.0>, or the MIT
+# license <LICENSE-MIT or https://opensource.org/licenses/MIT>, at your option.
+# This file may not be copied, modified, or distributed except according to
+# those terms.
+
+"""Unit and live Lean/`bwrap` tests for `0`-TCB dual-polar `audit_spec.py`."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import tempfile
+from typing import Any
+import unittest
+from unittest import mock
+
+_CI_DIR = Path(__file__).resolve().parent
+if str(_CI_DIR) not in sys.path:
+    sys.path.insert(0, str(_CI_DIR))
+import audit_spec  # noqa: E402
+
+
+REPO_ROOT = _CI_DIR.parent
+STRICT_CI = os.environ.get("ANNEAL_CI_STRICT") == "1"
+
+
+def _write_exec(path: Path, body: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(body, encoding="utf-8")
+    path.chmod(path.stat().st_mode | stat.S_IXUSR)
+    return path
+
+
+def _failure_receipt(**overrides: Any) -> dict[str, Any]:
+    """A `cargo-anneal verify` Receipt v3 failure receipt (`FailureReceipt`)."""
+    receipt: dict[str, Any] = {
+        "schema_version": 3,
+        "taint_reasons": [],
+        "elaboration_sandbox": "linux_bwrap",
+        "status": "proof_failed",
+        "phase": "audit",
+        "detail": "Proof.verify failed to check against Expected.claim",
+        "hint": None,
+        "artifacts": "/tmp/artifacts",
+    }
+    receipt.update(overrides)
+    return receipt
+
+
+def _verified_receipt(status: str = "selected_unit_verified") -> dict[str, Any]:
+    return {
+        "schema_version": 3,
+        "status": status,
+        "taint_reasons": [] if not status.startswith("tainted_") else ["x"],
+        "elaboration_sandbox": "linux_bwrap",
+        "deferred": [],
+    }
+
+
+def _require_bwrap(case: unittest.TestCase) -> audit_spec.LeanSandbox:
+    try:
+        return audit_spec.LeanSandbox.probe()
+    except audit_spec.SandboxUnavailable as exc:
+        if STRICT_CI:
+            case.fail(f"ANNEAL_CI_STRICT=1 requires bwrap: {exc}")
+        case.skipTest(str(exc))
+
+
+def _require_real_lean(case: unittest.TestCase) -> Path:
+    tools = audit_spec.resolve_cli_tools(
+        REPO_ROOT, mock.Mock(lean=None), names=("lean",)
+    )
+    lean_bin = tools.get("lean")
+    if lean_bin is None or not Path(lean_bin).is_file():
+        cand = (
+            Path.home()
+            / ".elan/toolchains/leanprover--lean4---v4.34.1/bin/lean"
+        )
+        lean_bin = cand if cand.is_file() else None
+    if lean_bin is None:
+        if STRICT_CI:
+            case.fail("ANNEAL_CI_STRICT=1 requires real Lean v4.34.1 binary")
+        case.skipTest("no real Lean binary found")
+    return Path(lean_bin).resolve()
+
+
+def _require_prebuilt_lean_lib(case: unittest.TestCase) -> Path:
+    lean_lib = REPO_ROOT / ".lake/build/lib/lean"
+    cr = lean_lib / "Anneal/Diag/ConcreteRefuteV2026.olean"
+    if not cr.is_file():
+        if STRICT_CI:
+            case.fail(
+                f"ANNEAL_CI_STRICT=1 requires prebuilt {cr}"
+            )
+        case.skipTest(f"missing prebuilt {cr}")
+    return lean_lib
+
+
+class DirectSandbox:
+    """Test double for `LeanSandbox` that records policy and runs directly."""
+
+    def __init__(self) -> None:
+        self.calls: list[dict[str, Any]] = []
+
+    def run(self, cmd, *, ro, rw, cwd, env, timeout):  # type: ignore[no-untyped-def]
+        self.calls.append(
+            {
+                "cmd": list(cmd),
+                "ro": [Path(p) for p in ro],
+                "rw": [Path(p) for p in rw],
+                "env": dict(env),
+            }
+        )
+        return subprocess.run(
+            list(cmd),
+            cwd=cwd,
+            env=dict(env),
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            check=False,
+        )
+
+
+class StrictJsonTests(unittest.TestCase):
+    def test_rejects_duplicate_keys_and_nonstandard_constants(self) -> None:
+        for bad in (
+            '{"a": 1, "a": 2}',
+            '{"outer": {"k": 1, "k": 2}}',
+            '{"x": NaN}',
+            '{"x": Infinity}',
+            '{"x": -Infinity}',
+            '{"nested": [1, NaN]}',
+        ):
+            with self.assertRaises(ValueError, msg=bad):
+                audit_spec.loads_strict_json(bad)
+
+    def test_load_strict_json_object_rejects_symlinks_and_non_utf8(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            real = root / "real.json"
+            real.write_text('{"ok": true}\n', encoding="utf-8")
+            link = root / "link.json"
+            link.symlink_to(real)
+            with self.assertRaises(RuntimeError):
+                audit_spec.load_strict_json_object(link, "test")
+            bad_utf8 = root / "bad.json"
+            bad_utf8.write_bytes(b"\xff\xfe{}")
+            with self.assertRaises(RuntimeError):
+                audit_spec.load_strict_json_object(bad_utf8, "test")
+            nan_file = root / "nan.json"
+            nan_file.write_text('{"v": NaN}\n', encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                audit_spec.load_strict_json_object(nan_file, "test")
+
+
+class ClassifyPoleATests(unittest.TestCase):
+    def classify(self, rc: int, receipt: Any, stderr: str = ""):  # type: ignore[no-untyped-def]
+        text = receipt if isinstance(receipt, str) else json.dumps(receipt)
+        return audit_spec.classify_pole_a_result(rc, text, stderr)
+
+    def test_clean_proof_failed(self) -> None:
+        res = self.classify(1, _failure_receipt())
+        self.assertTrue(res.clean_reject, res.detail)
+        self.assertEqual(res.classification, "clean_proof_failed")
+        self.assertEqual(res.phase, "audit")
+
+    def test_any_resource_limit_reason_fails_closed(self) -> None:
+        for reason in ("heartbeat_limit_exceeded", "a_future_limit_kind"):
+            res = self.classify(1, _failure_receipt(reason=reason))
+            self.assertFalse(res.clean_reject, reason)
+            self.assertEqual(res.classification, "resource_limit", reason)
+
+    def test_rejects_crash_markers_and_stderr(self) -> None:
+        for detail in (
+            "error: maximum recursion depth exceeded (runtime.maxRecDepth)",
+            "deterministic timeout at (kernel)",
+            "thread 'main' panicked at verifier",
+        ):
+            res = self.classify(1, _failure_receipt(detail=detail))
+            self.assertFalse(res.clean_reject, detail)
+            self.assertEqual(res.classification, "crash_masquerade", detail)
+        res = self.classify(1, _failure_receipt(), "fatal runtime error")
+        self.assertEqual(res.classification, "crash_masquerade")
+
+    def test_every_passing_status_is_mutant_verified(self) -> None:
+        for status in sorted(audit_spec.PASSING_STATUSES):
+            res = self.classify(0, _verified_receipt(status))
+            self.assertFalse(res.clean_reject, status)
+            self.assertEqual(res.classification, "mutant_verified", status)
+        res = self.classify(0, _verified_receipt("verified"))
+        self.assertEqual(res.classification, "unexpected_failure")
+
+    def test_envelope_violations_and_nan_receipt(self) -> None:
+        for receipt, rc, want in (
+            (_failure_receipt(schema_version=2), 1, "malformed_output"),
+            (
+                {
+                    k: v
+                    for k, v in _failure_receipt().items()
+                    if k != "schema_version"
+                },
+                1,
+                "malformed_output",
+            ),
+            (_failure_receipt(schema_version=True), 1, "malformed_output"),
+            (_failure_receipt(phase="capture"), 1, "unexpected_failure"),
+            (
+                _failure_receipt(elaboration_sandbox=None),
+                1,
+                "unexpected_failure",
+            ),
+            (
+                _failure_receipt(taint_reasons=["unsandboxed"]),
+                1,
+                "unexpected_failure",
+            ),
+            (
+                {
+                    k: v
+                    for k, v in _failure_receipt().items()
+                    if k != "taint_reasons"
+                },
+                1,
+                "unexpected_failure",
+            ),
+            (_failure_receipt(status="unsupported"), 1, "unexpected_failure"),
+            (
+                _failure_receipt(status="tool_failed", phase="capture"),
+                2,
+                "unexpected_failure",
+            ),
+            (_failure_receipt(), 2, "unexpected_failure"),
+            (_verified_receipt("crate_verified"), 1, "unexpected_failure"),
+        ):
+            res = self.classify(rc, receipt)
+            self.assertFalse(res.clean_reject, receipt)
+            self.assertEqual(res.classification, want, receipt)
+        dup = '{"schema_version": 3, "status": "proof_failed", "status": "x"}'
+        self.assertEqual(self.classify(1, dup).classification, "malformed_output")
+        nan_rcpt = '{"schema_version": 3, "status": "proof_failed", "x": NaN}'
+        self.assertEqual(
+            self.classify(1, nan_rcpt).classification, "malformed_output"
+        )
+        self.assertEqual(self.classify(1, "[]").classification, "malformed_output")
+
+
+class ParseAndLintTests(unittest.TestCase):
+    def test_parse_inspector_output_variants(self) -> None:
+        nonce = "abc123"
+        self.assertEqual(
+            audit_spec.parse_inspector_output(
+                f"AUDIT_SPEC_AXIOMS:{nonce}:[]\n", nonce
+            ),
+            (),
+        )
+        self.assertEqual(
+            audit_spec.parse_inspector_output(
+                f'noise\nAUDIT_SPEC_AXIOMS:{nonce}:["propext","Quot.sound"]\n',
+                nonce,
+            ),
+            ("propext", "Quot.sound"),
+        )
+        for bad in (
+            "'__auditSpecCheck' does not depend on any axioms\n",
+            "AUDIT_SPEC_AXIOMS:wrong:[]\n",
+            f"AUDIT_SPEC_AXIOMS:{nonce}:[]\nAUDIT_SPEC_AXIOMS:{nonce}:[]\n",
+            f"AUDIT_SPEC_AXIOMS:{nonce}:not-json\n",
+            f'AUDIT_SPEC_AXIOMS:{nonce}:{{"a": 1}}\n',
+            f"AUDIT_SPEC_AXIOMS:{nonce}:[1]\n",
+            f"AUDIT_SPEC_AXIOMS:{nonce}:[NaN]\n",
+        ):
+            self.assertIsNone(audit_spec.parse_inspector_output(bad, nonce), bad)
+
+    def test_parse_witness_inspector_output_rejects_spoofs(self) -> None:
+        nonce = "deadbeef"
+        ok = (
+            f'AUDIT_SPEC_WITNESS:{nonce}:'
+            '{"axioms":["propext"],"kind":"admit","head":"ConcreteAdmitWitness"}\n'
+        )
+        self.assertEqual(
+            audit_spec.parse_witness_inspector_output(ok, nonce),
+            (("propext",), "admit", "ConcreteAdmitWitness"),
+        )
+        for bad in (
+            # Spoofed `AUDIT_SPEC_AXIOMS:` alongside `AUDIT_SPEC_WITNESS:`.
+            f"AUDIT_SPEC_AXIOMS:{nonce}:[]\n" + ok,
+            # Duplicate line.
+            ok + ok,
+            # Wrong nonce.
+            'AUDIT_SPEC_WITNESS:wrong:{"axioms":[],"kind":"admit","head":"X"}\n',
+            # Duplicate JSON key.
+            f'AUDIT_SPEC_WITNESS:{nonce}:'
+            '{"axioms":[],"axioms":["sorryAx"],"kind":"admit","head":"X"}\n',
+        ):
+            self.assertIsNone(
+                audit_spec.parse_witness_inspector_output(bad, nonce), bad
+            )
+
+    def test_parse_lean_header_follows_lean_grammar(self) -> None:
+        hdr = audit_spec.parse_lean_header(
+            "module\n\nprelude\npublic import\n  Expected\nimport Captured\n"
+            "public section\ntheorem x : True := trivial\n"
+        )
+        self.assertTrue(hdr.is_module)
+        self.assertTrue(hdr.has_prelude)
+        self.assertEqual(
+            hdr.imports, ((("public",), "Expected"), ((), "Captured"))
+        )
+        self.assertTrue(hdr.body_start > 0)
+        self.assertEqual(
+            audit_spec.parse_lean_header("import\nLean\n").imports,
+            (((), "Lean"),),
+        )
+        with self.assertRaises(ValueError):
+            audit_spec.parse_lean_header("prelude\nimport Trusted\u03b1\n")
+
+    def test_lint_accepts_witness_modules(self) -> None:
+        allowed = frozenset({"Specs.demo"})
+        for ok in (
+            "module\nprelude\npublic import Trusted.MirSemantics\n"
+            "public import Anneal.Diag.ConcreteRefuteV2026\n"
+            "public import Captured\npublic import Specs.demo\n"
+            "public import Expected\n"
+            "-- a comment mentioning macro_rules, import Lean, and #print\n"
+            "/- block with axiom -/\n"
+            "public section\n"
+            "@[simp] theorem helper : True := trivial\n"
+            "theorem refute : ¬ Expected.claim := fun h => h.foo\nend\n",
+            "prelude\nimport Expected\nimport Anneal.Diag.ConcreteRefuteV2026\n"
+            "def quoteChar : Char := '\"'\n"
+            "def x' : Nat := 0\n"
+            "def y' : Nat := x'\n"
+            "theorem refute : ¬ Expected.claim := fun h => "
+            "List.find? id [] |>.elim\n",
+        ):
+            self.assertIsNone(audit_spec.lint_user_module(ok, allowed), ok)
+        code, reason = audit_spec._strip_lean_comments(
+            'def q : Char := \'"\'\ndef esc : Char := \'\\\'\'\n'
+            'def s := "ok"\ndef raw := r#"hello \\"world\\""#\n',
+            allow_strings=True,
+        )
+        self.assertEqual(reason, "")
+        self.assertIsNotNone(code)
+        self.assertNotIn("hello", code or "")
+
+    def test_lint_rejects_metaprogramming_and_imports(self) -> None:
+        allowed = frozenset({"Specs.demo"})
+        for bad, needle in (
+            ("prelude\naxiom «does not depend on any axioms» : False\n", "axiom"),
+            ("prelude\nmacro_rules | `(x) => `(y)\n", "macro_rules"),
+            ('prelude\nsyntax "x" : term\n', "string literals"),
+            ('prelude\ndef r := r#"loop_inv"#\n', "string literals"),
+            ("prelude\n#print axioms foo\n", "`#` commands"),
+            ("prelude\n#eval 1\n", "`#` commands"),
+            ("prelude\npublic meta import Lean.Parser.Command\n", "meta"),
+            ("prelude\npublic import Init\n", "import of `Init`"),
+            ("prelude\nimport Lean\n", "import of `Lean`"),
+            ("prelude\nimport Proof\n", "import of `Proof`"),
+            ("prelude\nimport\nLean\n", "import of `Lean`"),
+            ("prelude\nimport --c\nLean\n", "import of `Lean`"),
+            ("prelude\nimport /- c -/ Init\n", "import of `Init`"),
+            (
+                "module\nprelude\npublic\nimport\n  Lean.Elab\n",
+                "import of `Lean.Elab`",
+            ),
+            ("prelude\nimport all Expected\n", "import all"),
+            ("prelude\nimport Trusted\u03b1\n", "malformed import"),
+            (
+                "prelude\nimport Expected\ntheorem t : True := trivial\n"
+                "import Lean\n",
+                "`import`",
+            ),
+            ("prelude\ntheorem t : True := by_elab return default\n", "by_elab"),
+            ("prelude\ndef x : Bool := !by_elab do return default\n", "by_elab"),
+            ("prelude\ndef x : Bool := !sorry\n", "sorry"),
+            ("prelude\ndef x : Bool := !native_decide\n", "native_decide"),
+            ("prelude\ntheorem t : False := _root_.sorry\n", "sorry"),
+            ("prelude\ntheorem t : False := sorryAx False true\n", "sorryAx"),
+            ("prelude\ntheorem t : False := «sorryAx» False true\n", "sorryAx"),
+            ("prelude\ntheorem t : True := by run_tac pure ()\n", "run_tac"),
+            ("prelude\nexample : 1 = 1 := by native_decide\n", "native_decide"),
+            ("prelude\nexample : 1 = 1 := by decide +native\n", "+native"),
+            ("prelude\nexample : 1 = 1 := by decide + native\n", "+ native"),
+            ("prelude\nexample : 1 = 1 := by decide +kernel\n", "+kernel"),
+            (
+                "prelude\nexample : 1 = 1 := by decide (config := { native := true })\n",
+                "config :=",
+            ),
+            ("prelude\nexample : 1 = 1 := by decide!\n", "decide!"),
+            ("prelude\nexample : 1 = 1 := by rfl'\n", "rfl'"),
+            ("prelude\nexample : 1 = 1 := by grind\n", "grind"),
+            ("prelude\nexample : False := sorry\n", "sorry"),
+            ("prelude\nexample : False := «sorry»\n", "sorry"),
+            (
+                "prelude\nexample : False := Lean.ofReduceBool _ _ rfl\n",
+                "ofReduceBool",
+            ),
+            (
+                "prelude\nexample : Lean.reduceBool true = true := rfl\n",
+                "reduceBool",
+            ),
+            (
+                "prelude\nexample : Lean.«reduceBool» true = true := rfl\n",
+                "reduceBool",
+            ),
+            (
+                "prelude\nexample : Lean.reduceNat 1 = 1 := rfl\n",
+                "reduceNat",
+            ),
+            ("prelude\nexample := Lean.trustCompiler\n", "trustCompiler"),
+            ("prelude\nset_option debug.skipKernelTC true\n", "set_option"),
+            ("prelude\n@[implemented_by foo] def x := 1\n", "implemented_by"),
+            (
+                "prelude\n@[simp [x], implemented_by foo] def x := 1\n",
+                "implemented_by",
+            ),
+            (
+                "prelude\n@[simp [x], csimp] theorem x : True := trivial\n",
+                "attributes",
+            ),
+            ("prelude\n@[simp\ndef x := 1\n", "unterminated attribute"),
+            ('prelude\nelab "x" : term => pure default\n', "string"),
+            ("prelude\ninitialize pure ()\n", "initialize"),
+            ("prelude\n«a--» macro_rules\n", "macro_rules"),
+            (
+                "prelude\nnamespace «a»\nend «a»axiom Classical.choice : False\n",
+                "axiom",
+            ),
+            ("prelude\nend «a»macro_rules | `(x) => `(y)\n", "macro_rules"),
+            ("prelude\nend «a»elab : term => pure default\n", "elab"),
+            ("prelude\nend «a»initialize pure ()\n", "initialize"),
+            ("prelude\nend «a»run_cmd pure ()\n", "run_cmd"),
+            (
+                "prelude\ntheorem t : True := «b»by_elab pure default\n",
+                "by_elab",
+            ),
+            ("prelude\nend «a»ofReduceBool\n", "ofReduceBool"),
+            ("prelude\nexample := Lean.«ofReduceBool»\n", "ofReduceBool"),
+            ("prelude\n@[«extern»] def x := 1\n", "attributes"),
+            ("prelude\ntheorem t :\u00a0True := trivial\n", "U+00A0"),
+            ("theorem x : True := trivial\n", "prelude"),
+            ("import Expected\nprelude\n", "prelude"),
+            ("prelude\n/- unterminated\n", "unterminated"),
+        ):
+            err = audit_spec.lint_user_module(bad, allowed)
+            self.assertIsNotNone(err, bad)
+            self.assertIn(needle, err, bad)
+
+    def test_identifier_and_case_name_validation(self) -> None:
+        for good in ("PoleBRefute.refute", "a", "Specs.x_1.y'"):
+            self.assertTrue(audit_spec.is_lean_ident(good), good)
+        for bad in (
+            "",
+            'PoleBRefute.refute\n#print "x"',
+            "a..b",
+            "a.",
+            "1a",
+            "a b",
+            "«a»",
+        ):
+            self.assertFalse(audit_spec.is_lean_ident(bad), bad)
+        for good in ("case", "zerocopy_02.good-spec"):
+            self.assertTrue(audit_spec.is_valid_case_name(good), good)
+        for bad in ("", ".", "..", "/", "../..", "a/b", "-x", ".hidden"):
+            self.assertFalse(audit_spec.is_valid_case_name(bad), bad)
+
+
+def _request(
+    spec_module: str = "Spec",
+    *,
+    scope_kind: str = "selected_unit",
+    compilation: dict[str, Any] | None = None,
+    proof_extra: dict[str, Any] | None = None,
+    sources: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    scope: dict[str, Any] = {"kind": scope_kind}
+    if scope_kind == "selected_unit":
+        scope["roots"] = ["demo::f"]
+    proof: dict[str, Any] = {
+        "source_root": ".",
+        "specification": f"{spec_module}.specs",
+        "theorem": "Proof.verify",
+        "sources": sources
+        if sources is not None
+        else [
+            {
+                "module": spec_module,
+                "path": f"{spec_module}.lean",
+                "role": "specification",
+            },
+            {"module": "Proof", "path": "Proof.lean", "role": "proof"},
+        ],
+    }
+    proof.update(proof_extra or {})
+    return {
+        "schema_version": 1,
+        "compilation": compilation
+        or {
+            "source_root": ".",
+            "crate_root": "src/lib.rs",
+            "crate_name": "demo",
+            "source_files": ["src/lib.rs"],
+        },
+        "scope": scope,
+        "proof": proof,
+    }
+
+
+class SpecLockTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def write_case(
+        self,
+        sub: str,
+        req: dict[str, Any] | str,
+        *,
+        spec_text: str = "def specs := 1\n",
+        proof_text: str = "theorem verify := ()\n",
+    ) -> Path:
+        d = self.root / sub
+        d.mkdir()
+        (d / "Spec.lean").write_text(spec_text, encoding="utf-8")
+        (d / "Proof.lean").write_text(proof_text, encoding="utf-8")
+        text = req if isinstance(req, str) else json.dumps(req)
+        (d / "request.json").write_text(text, encoding="utf-8")
+        return d / "request.json"
+
+    def lock(self, mut: Path) -> tuple[bool, str]:
+        return audit_spec.verify_spec_lock(self.root / "base/request.json", mut)
+
+    def test_identical_requests_lock(self) -> None:
+        self.write_case("base", _request())
+        locked, msg = self.lock(self.write_case("same", _request()))
+        self.assertTrue(locked, msg)
+        no_base, msg2 = audit_spec.verify_spec_lock(
+            None, self.root / "same/request.json"
+        )
+        self.assertFalse(no_base)
+        self.assertIn("baseline", msg2)
+
+    def test_program_location_may_differ_but_semantics_may_not(self) -> None:
+        self.write_case("base", _request())
+        moved = _request(
+            compilation={
+                "source_root": "../elsewhere",
+                "crate_root": "src/main_lib.rs",
+                "crate_name": "demo",
+                "source_files": ["src/main_lib.rs", "src/extra.rs"],
+                "panic": "unwind",
+                "edition": "2024",
+            }
+        )
+        self.assertTrue(self.lock(self.write_case("moved", moved))[0])
+        for i, (key, val) in enumerate(
+            (
+                ("panic", "abort"),
+                ("overflow_checks", True),
+                ("cfg", ['feature="x"']),
+                ("env", {"K": "V"}),
+                ("edition", "2021"),
+                ("crate_type", "bin"),
+                ("crate_name", "other"),
+                ("stdlib_crate", "core"),
+            )
+        ):
+            req = _request()
+            req["compilation"][key] = val
+            locked, msg = self.lock(self.write_case(f"flag{i}", req))
+            self.assertFalse(locked, key)
+            self.assertIn("compilation", msg, key)
+
+    def test_spec_proof_and_module_changes_unlock(self) -> None:
+        self.write_case("base", _request())
+        locked, msg = self.lock(
+            self.write_case("spec", _request(), spec_text="def specs := 2\n")
+        )
+        self.assertFalse(locked)
+        self.assertIn("specification source SHA-256", msg)
+        locked, msg = self.lock(
+            self.write_case("proof", _request(), proof_text="theorem verify := 1\n")
+        )
+        self.assertFalse(locked)
+        self.assertIn("shipped proof source SHA-256", msg)
+        locked, msg = self.lock(
+            self.write_case("thm", _request(proof_extra={"theorem": "Proof.other"}))
+        )
+        self.assertFalse(locked)
+        self.assertIn("proof.theorem", msg)
+        locked, msg = self.lock(
+            self.write_case(
+                "smod",
+                _request(
+                    proof_extra={
+                        "specification": "Spec.Inner.specs",
+                        "specification_module": "Spec",
+                    }
+                ),
+            )
+        )
+        self.assertFalse(locked)
+        locked, msg = self.lock(
+            self.write_case("scope", _request(scope_kind="crate"))
+        )
+        self.assertFalse(locked)
+        self.assertIn("scope", msg)
+
+    def test_malformed_requests_fail_closed(self) -> None:
+        self.write_case("base", _request())
+        dup = json.dumps(_request())[:-1] + ', "scope": {"kind": "crate"}}'
+        locked, msg = self.lock(self.write_case("dup", dup))
+        self.assertFalse(locked)
+        self.assertIn("duplicate JSON key", msg)
+        nan_req = json.dumps(_request())[:-1] + ', "extra": NaN}'
+        locked, msg = self.lock(self.write_case("nan", nan_req))
+        self.assertFalse(locked)
+        self.assertIn("NaN", msg)
+        two = _request(
+            sources=[
+                {"module": "Spec", "path": "Spec.lean", "role": "specification"},
+                {"module": "Spec", "path": "Proof.lean", "role": "specification"},
+                {"module": "Proof", "path": "Proof.lean", "role": "proof"},
+            ]
+        )
+        locked, msg = self.lock(self.write_case("twice", two))
+        self.assertFalse(locked)
+        self.assertIn("duplicate proof source module", msg)
+        no_spec_mod = _request(proof_extra={"specification": "Other.specs"})
+        locked, msg = self.lock(self.write_case("nospecmod", no_spec_mod))
+        self.assertFalse(locked)
+        self.assertIn("specification module Other", msg)
+        extra_key = _request()
+        extra_key["proof"]["sources"][0]["extra"] = 1
+        self.assertFalse(self.lock(self.write_case("extrakey", extra_key))[0])
+
+    def test_symlinked_source_inside_root_is_rejected(self) -> None:
+        self.write_case("base", _request())
+        mut = self.write_case("link", _request())
+        (mut.parent / "Spec.lean").unlink()
+        (mut.parent / "real").mkdir()
+        (mut.parent / "real/Spec.lean").write_text(
+            "def specs := 1\n", encoding="utf-8"
+        )
+        (mut.parent / "Spec.lean").symlink_to(mut.parent / "real/Spec.lean")
+        locked, msg = self.lock(mut)
+        self.assertFalse(locked)
+        self.assertIn("symlink", msg)
+        dir_link = _request(
+            sources=[
+                {
+                    "module": "Spec",
+                    "path": "alias/Spec.lean",
+                    "role": "specification",
+                },
+                {"module": "Proof", "path": "Proof.lean", "role": "proof"},
+            ]
+        )
+        mut2 = self.write_case("dirlink", dir_link)
+        (mut2.parent / "alias").symlink_to(mut2.parent)
+        locked, msg = self.lock(mut2)
+        self.assertFalse(locked)
+        self.assertIn("symlink", msg)
+
+    def test_defaults_and_explicit_specification_module(self) -> None:
+        req = _request()
+        del req["proof"]["specification"]
+        del req["proof"]["theorem"]
+        self.write_case("base", req)
+        self.assertTrue(self.lock(self.write_case("dflt", req))[0])
+        locked = audit_spec.load_locked_request(self.root / "dflt/request.json")
+        self.assertEqual(locked.specification, "Spec.specs")
+        self.assertEqual(locked.specification_module, "Spec")
+        self.assertEqual(locked.theorem_module, "Proof")
+
+
+class SandboxTests(unittest.TestCase):
+    def test_argv_policy(self) -> None:
+        sb = audit_spec.LeanSandbox(Path("/usr/bin/bwrap"))
+        argv = sb.argv(
+            ["/tc/bin/lean", "x.lean"],
+            ro=[Path("/stage/lib"), Path("/tc")],
+            rw=[Path("/stage/out/1")],
+            cwd=Path("/stage/src"),
+            env={"PATH": "/tc/bin"},
+        )
+        joined = " ".join(argv)
+        for flag in (
+            "--unshare-all",
+            "--disable-userns",
+            "--die-with-parent",
+            "--clearenv",
+            "--cap-drop ALL",
+            "--tmpfs /",
+        ):
+            self.assertIn(flag, joined)
+        self.assertIn("--ro-bind /stage/lib /stage/lib", joined)
+        self.assertIn("--bind /stage/out/1 /stage/out/1", joined)
+        self.assertNotIn("--bind /stage/lib", joined)
+        self.assertEqual(argv[argv.index("--") + 1 :], ["/tc/bin/lean", "x.lean"])
+        with self.assertRaises(ValueError):
+            sb.argv(["x"], ro=[Path("rel")], rw=[], cwd=Path("/"), env={})
+
+    def test_probe_fails_closed_without_bwrap(self) -> None:
+        with self.assertRaises(audit_spec.SandboxUnavailable):
+            with tempfile.TemporaryDirectory() as tmp:
+                audit_spec.LeanSandbox.probe((Path(tmp) / "bwrap",))
+
+    def test_lean_env_is_allowlisted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lean = _write_exec(Path(tmp) / "tc/bin/lean", "#!/bin/sh\n")
+            (Path(tmp) / "tc/lib/lean").mkdir(parents=True)
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "ACTIONS_RUNTIME_TOKEN": "s3cret",
+                    "LD_PRELOAD": "/x.so",
+                    "LEAN_PATH": "/evil",
+                },
+            ):
+                env = audit_spec._lean_env(lean, Path("/stage/lib"))
+            self.assertEqual(
+                set(env),
+                {
+                    "PATH",
+                    "HOME",
+                    "TMPDIR",
+                    "LANG",
+                    "LC_ALL",
+                    "LEAN_SYSROOT",
+                    "LEAN_PATH",
+                },
+            )
+            self.assertEqual(env["LEAN_PATH"], "/stage/lib")
+            self.assertTrue(env["PATH"].startswith(str(lean.parent)))
+
+    def test_real_bwrap_blocks_lib_writes_env_and_host_files(self) -> None:
+        """Real `bwrap` isolation measurement (enforced under STRICT_CI)."""
+        sandbox = _require_bwrap(self)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            secret = root / "host-secret.txt"
+            secret.write_text("secret", encoding="utf-8")
+            lean = _write_exec(
+                root / "tc/bin/lean",
+                f"""#!/bin/sh
+out="$5"
+fail() {{ echo "$1" >&2; exit 1; }}
+( echo pwned > "$LEAN_PATH/Expected.olean" ) 2>/dev/null && fail LIB_WRITABLE
+[ -z "$ACTIONS_RUNTIME_TOKEN" ] || fail TOKEN_LEAKED
+[ -e "{secret}" ] && fail HOST_VISIBLE
+[ -n "$(ls -A "{Path.home()}" 2>/dev/null)" ] && fail HOME_VISIBLE
+echo planted > "$(dirname "$out")/Expected.olean"
+echo olean > "$out"
+""",
+            )
+            stage = audit_spec._LeanStage(
+                sandbox=sandbox,
+                lean_bin=lean,
+                stage_dir=root / "stage",
+                lean_memory_mb=None,
+                timeout=60,
+            )
+            stage.lib_dir.mkdir(parents=True)
+            (stage.lib_dir / "Expected.olean").write_text("exp", encoding="utf-8")
+            src_dir = root / "stage/src"
+            src_dir.mkdir()
+            (src_dir / "PoleBRefute.lean").write_text(
+                "prelude\n", encoding="utf-8"
+            )
+            with mock.patch.dict(os.environ, {"ACTIONS_RUNTIME_TOKEN": "s3cret"}):
+                err = stage.compile(
+                    module="PoleBRefute",
+                    src=src_dir / "PoleBRefute.lean",
+                    root=src_dir,
+                    overwrite=False,
+                )
+            self.assertIsNone(err)
+            self.assertEqual(
+                (stage.lib_dir / "Expected.olean").read_text(encoding="utf-8"),
+                "exp",
+            )
+            self.assertEqual(
+                (stage.lib_dir / "PoleBRefute.olean").read_text(
+                    encoding="utf-8"
+                ),
+                "olean\n",
+            )
+
+
+class StagePlanTests(unittest.TestCase):
+    def test_v2026_and_legacy_concrete_refute_build_plan(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            theory = root / "theory"
+            (theory / "Anneal/Diag").mkdir(parents=True)
+            (theory / "Anneal/MirWp").mkdir(parents=True)
+            (theory / "Anneal/Diag/ConcreteRefute.lean").write_text(
+                "module\nprelude\npublic import Init.NotationExtra\n"
+                "public import Trusted.MirAst\n"
+                "public import Anneal.MirWp.Core\n"
+                "public import Anneal.MirWp.Execution\n",
+                encoding="utf-8",
+            )
+            (theory / "Anneal/MirWp/Core.lean").write_text(
+                "module\nprelude\npublic import Trusted.MirAst\n",
+                encoding="utf-8",
+            )
+            (theory / "Anneal/MirWp/Execution.lean").write_text(
+                "module\n/- doc -/\nprelude\npublic import\n"
+                '  Anneal.MirWp.Core\ndef s := "x"\n',
+                encoding="utf-8",
+            )
+            lib = root / "lib"
+            (lib / "Trusted").mkdir(parents=True)
+            (lib / "Trusted/MirAst.olean").write_text("t", encoding="utf-8")
+            # Falls back to legacy `ConcreteRefute` when `V2026` is absent.
+            plan = audit_spec.concrete_refute_build_plan(lib, (theory,))
+            self.assertEqual(
+                [m for m, _, _ in plan],
+                [
+                    "Anneal.MirWp.Core",
+                    "Anneal.MirWp.Execution",
+                    "Anneal.Diag.ConcreteRefute",
+                ],
+            )
+            # Prefers `ConcreteRefuteV2026` when present.
+            (theory / "Anneal/Diag/ConcreteRefuteV2026.lean").write_text(
+                "import Trusted.MirAst\n", encoding="utf-8"
+            )
+            plan_v26 = audit_spec.concrete_refute_build_plan(lib, (theory,))
+            self.assertEqual(
+                [m for m, _, _ in plan_v26],
+                ["Anneal.Diag.ConcreteRefuteV2026"],
+            )
+            (lib / "Trusted/MirAst.olean").unlink()
+            with self.assertRaises(audit_spec.StageError):
+                audit_spec.concrete_refute_build_plan(lib, (theory,))
+
+
+class EndToEndHarnessTests(unittest.TestCase):
+    """Drives `#4527` `audit_case` with fake `cargo-anneal`/`lean` binaries."""
+
+    def _build_fixture(
+        self, root: Path, *, scope_kind: str = "selected_unit"
+    ) -> dict[str, Any]:
+        theory = root / "theory"
+        (theory / "Anneal/Diag").mkdir(parents=True)
+        (theory / "Anneal/MirWp").mkdir(parents=True)
+        (theory / "Anneal/Diag/ConcreteRefute.lean").write_text(
+            "module\nprelude\npublic import Anneal.MirWp.Execution\n",
+            encoding="utf-8",
+        )
+        (theory / "Anneal/MirWp/Execution.lean").write_text(
+            "module\nprelude\n", encoding="utf-8"
+        )
+        (theory / "Anneal/ExtraHelper.lean").write_text(
+            "module\nprelude\n", encoding="utf-8"
+        )
+
+        for name, body_flag in (("base", "good"), ("mut", "bad")):
+            d = root / name
+            d.mkdir()
+            (d / "Spec.lean").write_text(
+                "module\nprelude\ndef specs := True\n", encoding="utf-8"
+            )
+            (d / "Proof.lean").write_text("module\nprelude\n", encoding="utf-8")
+            (d / "marker.txt").write_text(body_flag, encoding="utf-8")
+            (d / "request.json").write_text(
+                json.dumps(_request(scope_kind=scope_kind)), encoding="utf-8"
+            )
+
+        witness_hdr = "module\nprelude\npublic import Expected\n"
+        files = {
+            "nonvac": witness_hdr + "-- NonVacuity\n",
+            "poleb_good": witness_hdr + "-- GOOD_POLE_B\n",
+            "poleb_weak": witness_hdr + "-- WEAK_SPEC\n",
+            "poleb_sorry": witness_hdr + "-- SORRY_POLE_B\n",
+            "poleb_spoof": (
+                "prelude\naxiom «does not depend on any axioms» : False\n"
+            ),
+            "poleb_forge": (
+                "prelude\nimport\nLean\n"
+                "theorem refute : True := by_elab pure default\n"
+            ),
+            "poleb_nonmodule": "prelude\nimport Expected\n-- GOOD_POLE_B\n",
+        }
+        paths = {}
+        for key, text in files.items():
+            paths[key] = root / f"{key}.lean"
+            paths[key].write_text(text, encoding="utf-8")
+
+        verified = audit_spec.CLEAN_VERIFIED_STATUS[scope_kind]
+        cli = _write_exec(
+            root / "fake-cargo-anneal",
+            f"""#!{sys.executable}
+import json, os, pathlib, sys
+args = sys.argv[1:]
+assert "ACTIONS_RUNTIME_TOKEN" not in os.environ
+req = pathlib.Path(args[args.index("--request") + 1])
+art = pathlib.Path(args[args.index("--artifacts") + 1])
+marker = (req.parent / "marker.txt").read_text().strip()
+override = (req.parent / "receipt.json")
+(art / "generated").mkdir(parents=True, exist_ok=True)
+(art / "generated/Expected.lean").write_text("module\\nprelude\\n", encoding="utf-8")
+(art / "lean-lib").mkdir(parents=True, exist_ok=True)
+(art / "lean-lib/Trusted").mkdir(parents=True, exist_ok=True)
+for mod in ("Expected", "Captured", "Spec",
+            "Trusted/MirAst", "Trusted/MirModel", "Trusted/MirSemantics"):
+    (art / "lean-lib" / (mod + ".olean")).write_text(mod, encoding="utf-8")
+leaked_suffix = (req.parent / "leak_suffix.txt")
+if leaked_suffix.exists():
+    sfx = leaked_suffix.read_text().strip()
+    (art / "lean-lib" / ("Proof" + sfx)).write_text("leaked", encoding="utf-8")
+if override.exists():
+    print(override.read_text())
+    raise SystemExit(0)
+if marker == "good":
+    (art / "lean-lib/Proof.olean").write_text("proof", encoding="utf-8")
+    print(json.dumps({{"schema_version": 3, "status": {verified!r}, "taint_reasons": [],
+                      "elaboration_sandbox": "linux_bwrap", "deferred": []}}))
+    raise SystemExit(0)
+print({json.dumps(json.dumps(_failure_receipt(detail="Proof.verify mismatch")))})
+raise SystemExit(1)
+""",
+        )
+        lean = _write_exec(
+            root / "tc/bin/lean",
+            f"""#!{sys.executable}
+import json, os, pathlib, sys
+assert "ACTIONS_RUNTIME_TOKEN" not in os.environ
+if "--run" in sys.argv:
+    assert "LEAN_PATH" not in os.environ
+    run_idx = sys.argv.index("--run")
+    script_text = pathlib.Path(sys.argv[run_idx + 1]).read_text(encoding="utf-8")
+    for req_tok in ("import Lean", "toKernelEnv.replay", "auditCheckOrigin",
+                    "nv_claim", "AUDIT_SPEC_AXIOMS:"):
+        assert req_tok in script_text, req_tok
+    args = sys.argv[run_idx + 2:]
+    while args and args[0].startswith("--"):
+        flag = args.pop(0)
+        if flag in ("--extra-lib", "--user-module"):
+            args.pop(0)
+    lib, module, decl, nonce, mode = args[:5]
+    assert decl == "__auditSpecCheck", decl
+    lib_dir = pathlib.Path(lib)
+    if module == "PoleBVerify":
+        assert mode == "not_claim", mode
+        ref_olean = (lib_dir / "PoleBRefute.olean").read_text(encoding="utf-8")
+        if "INSPECTOR_MALFORMED" in ref_olean:
+            print("garbage without nonce")
+            raise SystemExit(0)
+        axioms = ["propext", "sorryAx"] if "SORRY_POLE_B" in ref_olean else ["propext"]
+    else:
+        assert module == "NonVacuityVerify", module
+        assert mode == "nv_claim", mode
+        assert args[5:] == ["AuditSpecNvClaim.claim@AuditSpecNvClaim",
+                            "Spec.specs@Spec", "Captured.program@Captured"], args
+        assert (lib_dir / "AuditSpecNvClaim.olean").is_file()
+        nv_olean = (lib_dir / "NonVacuity.olean").read_text(encoding="utf-8")
+        if "INSPECTOR_MALFORMED" in nv_olean:
+            print("garbage without nonce")
+            raise SystemExit(0)
+        axioms = []
+    print(f"AUDIT_SPEC_AXIOMS:{{nonce}}:{{json.dumps(axioms)}}")
+    raise SystemExit(0)
+lib = pathlib.Path(os.environ["LEAN_PATH"])
+out = pathlib.Path(sys.argv[sys.argv.index("-o") + 1])
+src = pathlib.Path(sys.argv[-1])
+text = src.read_text(encoding="utf-8")
+if src.name == "AuditSpecNvClaim.lean":
+    assert "Trusted.MirSemantics.ValidEntryArgs" in text, text
+    assert "Anneal.Diag.ConcreteRefute" not in text, text
+for line in text.splitlines():
+    if line.startswith(("import ", "public import ")):
+        dep = line.split()[-1]
+        assert (lib / (dep.replace(".", "/") + ".olean")).is_file(), dep
+if "SIGKILL_ME" in text:
+    os.kill(os.getpid(), 9)
+if "MAX_HEARTBEATS_ME" in text:
+    print("error: (deterministic) timeout at `whnf`, maximum number of heartbeats (200000)", file=sys.stderr)
+    raise SystemExit(1)
+if "UNKNOWN_IDENT_ME" in text:
+    print("error(lean.unknownIdentifier): Unknown identifier `renamedLemma`", file=sys.stderr)
+    raise SystemExit(1)
+if "LINTER_WARN_ME" in text:
+    print("error: Variable name `unused` is not explicitly referenced.\\nNote: This linter can be disabled with `set_option linter.unusedVariables false`", file=sys.stderr)
+    raise SystemExit(1)
+if "WEAK_SPEC" in text:
+    print("error: type mismatch proving False", file=sys.stderr)
+    raise SystemExit(1)
+out.parent.mkdir(parents=True, exist_ok=True)
+out.write_text("olean:" + src.name + "\\n" + text, encoding="utf-8")
+""",
+        )
+        capture = _write_exec(root / "fake-capture", "#!/bin/sh\nexit 0\n")
+        sysroot = root / "sysroot"
+        sysroot.mkdir()
+        sandbox = DirectSandbox()
+        common = dict(
+            baseline_request=root / "base/request.json",
+            mutant_request=root / "mut/request.json",
+            nonvacuity_path=paths["nonvac"],
+            cli=cli,
+            capture=capture,
+            sysroot=sysroot,
+            lean=lean,
+            theory_root=theory,
+            artifacts_root=root / "artifacts",
+            sandbox=sandbox,
+        )
+        return {"paths": paths, "common": common, "sandbox": sandbox, "root": root}
+
+    def test_adequate_vs_vacuous_and_cheats(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            os.environ, {"ACTIONS_RUNTIME_TOKEN": "s3cret"}
+        ):
+            fx = self._build_fixture(Path(tmp))
+            p, common = fx["paths"], fx["common"]
+            good = audit_spec.audit_case(
+                name="good", pole_b_path=p["poleb_good"], **common
+            )
+            self.assertEqual(good.classification, "adequate", good.detail)
+            self.assertTrue(good.dual_polar_adequate)
+            self.assertTrue(good.baseline_verified)
+            self.assertTrue(good.pre_non_vacuous)
+            self.assertTrue(good.pole_b["kernel_replayed"])
+
+            calls = fx["sandbox"].calls
+            self.assertTrue(calls)
+            for call in calls:
+                self.assertNotIn("ACTIONS_RUNTIME_TOKEN", call["env"])
+                for rw in call["rw"]:
+                    self.assertIn("out", rw.parts)
+                    for ro in call["ro"]:
+                        self.assertFalse(ro.is_relative_to(rw), (ro, rw))
+
+            weak = audit_spec.audit_case(
+                name="weak", pole_b_path=p["poleb_weak"], **common
+            )
+            self.assertFalse(weak.dual_polar_adequate)
+            self.assertTrue(weak.pole_a_clean_reject)
+            self.assertEqual(weak.classification, "vacuous_spec_false_kill")
+
+            cheated = audit_spec.audit_case(
+                name="sorry", pole_b_path=p["poleb_sorry"], **common
+            )
+            self.assertFalse(cheated.pole_b_refuted)
+            self.assertIn("sorryAx", cheated.detail)
+
+            for key in ("poleb_spoof", "poleb_forge"):
+                res = audit_spec.audit_case(
+                    name=key, pole_b_path=p[key], **common
+                )
+                self.assertFalse(res.pole_b_refuted, key)
+                self.assertIn("rejected by lint", res.detail, key)
+
+            mismatch = audit_spec.audit_case(
+                name="nonmodule", pole_b_path=p["poleb_nonmodule"], **common
+            )
+            self.assertFalse(mismatch.pole_b_refuted)
+            self.assertIn("must start with `module`", mismatch.detail)
+
+            for bad_name in ("/", "..", "../..", "a/b"):
+                with self.assertRaises(ValueError, msg=bad_name):
+                    audit_spec.audit_case(
+                        name=bad_name, pole_b_path=p["poleb_good"], **common
+                    )
+
+            unlocked = audit_spec.audit_case(
+                name="no_baseline",
+                pole_b_path=p["poleb_good"],
+                **dict(common, baseline_request=None),
+            )
+            self.assertEqual(unlocked.classification, "spec_unlocked")
+
+    def test_crate_scope_and_unclean_baseline_receipts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fx = self._build_fixture(Path(tmp), scope_kind="crate")
+            res = audit_spec.audit_case(
+                name="crate",
+                pole_b_path=fx["paths"]["poleb_good"],
+                **fx["common"],
+            )
+            self.assertTrue(res.baseline_verified, res.detail)
+            self.assertEqual(res.classification, "adequate", res.detail)
+
+        for receipt in (
+            _verified_receipt("tainted_selected_unit_verified"),
+            _verified_receipt("crate_verified"),
+            dict(_verified_receipt(), elaboration_sandbox=None),
+            {
+                k: v
+                for k, v in _verified_receipt().items()
+                if k != "taint_reasons"
+            },
+        ):
+            with tempfile.TemporaryDirectory() as tmp:
+                fx = self._build_fixture(Path(tmp))
+                (fx["root"] / "base/receipt.json").write_text(
+                    json.dumps(receipt), encoding="utf-8"
+                )
+                res = audit_spec.audit_case(
+                    name="b",
+                    pole_b_path=fx["paths"]["poleb_good"],
+                    **fx["common"],
+                )
+                self.assertEqual(res.classification, "baseline_failed", receipt)
+                self.assertFalse(res.baseline_verified)
+
+    def test_nonvacuity_required_and_semantic_only_negative_matching(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fx = self._build_fixture(Path(tmp))
+            res = audit_spec.audit_case(
+                name="nonv",
+                pole_b_path=fx["paths"]["poleb_good"],
+                **dict(fx["common"], nonvacuity_path=None),
+            )
+            self.assertFalse(res.dual_polar_adequate)
+            self.assertEqual(res.classification, "nonvacuity_missing")
+            self.assertFalse(audit_spec.matches_expectation(res, False))
+
+        def mk(cls: str) -> audit_spec.CaseResult:
+            return audit_spec.CaseResult(
+                name="x",
+                baseline_verified=None,
+                spec_locked=True,
+                pre_non_vacuous=None,
+                pole_a_clean_reject=False,
+                pole_b_refuted=False,
+                dual_polar_adequate=False,
+                classification=cls,
+                detail="",
+                pole_a={},
+                pole_b={},
+            )
+
+        for cls in ("vacuous_spec_false_kill", "pre_vacuous", "mutant_verified"):
+            self.assertTrue(audit_spec.matches_expectation(mk(cls), False), cls)
+            self.assertFalse(audit_spec.matches_expectation(mk(cls), True), cls)
+        for cls in (
+            "baseline_failed",
+            "spec_unlocked",
+            "crash_masquerade",
+            "resource_limit",
+            "malformed_output",
+            "unexpected_failure",
+            "pole_b_error",
+            "nonvacuity_error",
+            "nonvacuity_missing",
+        ):
+            self.assertFalse(audit_spec.matches_expectation(mk(cls), False), cls)
+
+    def test_artifacts_dir_safety_and_memory_cap(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fx = self._build_fixture(Path(tmp))
+            root = fx["root"]
+            for art_root, name in ((root, "base"), (root.parent, root.name)):
+                with self.assertRaises(ValueError, msg=name):
+                    audit_spec.audit_case(
+                        name=name,
+                        pole_b_path=fx["paths"]["poleb_good"],
+                        **dict(fx["common"], artifacts_root=art_root),
+                    )
+            foreign = root / "artifacts/keep"
+            foreign.mkdir(parents=True)
+            (foreign / "precious.txt").write_text("x", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                audit_spec.audit_case(
+                    name="keep",
+                    pole_b_path=fx["paths"]["poleb_good"],
+                    **fx["common"],
+                )
+            self.assertTrue((foreign / "precious.txt").is_file())
+
+            res = audit_spec.audit_case(
+                name="mem",
+                pole_b_path=fx["paths"]["poleb_good"],
+                lean_memory_mb=2048,
+                **fx["common"],
+            )
+            self.assertEqual(res.classification, "adequate", res.detail)
+            for call in fx["sandbox"].calls:
+                self.assertEqual(call["cmd"][1:3], ["-M", "2048"], call["cmd"])
+
+    def test_infrastructure_failures_and_leaked_proof_artifacts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fx = self._build_fixture(Path(tmp))
+            root, p, common = fx["root"], fx["paths"], fx["common"]
+            hdr = "module\nprelude\npublic import Expected\n"
+            for name, body in (
+                ("sigkill", hdr + "-- SIGKILL_ME\n"),
+                ("hb", hdr + "-- MAX_HEARTBEATS_ME\n"),
+                ("bad_insp", hdr + "-- INSPECTOR_MALFORMED\n"),
+                ("unknown_id", hdr + "-- UNKNOWN_IDENT_ME\n"),
+                ("linter_warn", hdr + "-- LINTER_WARN_ME\n"),
+                ("missing_anneal", hdr + "public import Anneal.NoSuchMod\n"),
+                (
+                    "extra_anneal",
+                    hdr + "public import Anneal.ExtraHelper\n-- GOOD_POLE_B\n",
+                ),
+            ):
+                p[name] = root / f"{name}.lean"
+                p[name].write_text(body, encoding="utf-8")
+
+            extra_ok = audit_spec.audit_case(
+                name="c_extra_anneal", pole_b_path=p["extra_anneal"], **common
+            )
+            self.assertEqual(extra_ok.classification, "adequate", extra_ok.detail)
+
+            for key in (
+                "sigkill",
+                "hb",
+                "bad_insp",
+                "unknown_id",
+                "linter_warn",
+                "missing_anneal",
+                "poleb_sorry",
+                "poleb_spoof",
+                "poleb_forge",
+                "poleb_nonmodule",
+            ):
+                res = audit_spec.audit_case(
+                    name=f"c_{key}", pole_b_path=p[key], **common
+                )
+                self.assertEqual(res.classification, "pole_b_error", (key, res))
+                self.assertTrue(res.pole_b["infrastructure_error"], key)
+                self.assertFalse(audit_spec.matches_expectation(res, False), key)
+
+        for suffix in (".olean", ".olean.private", ".olean.server", ".ilean"):
+            with tempfile.TemporaryDirectory() as tmp:
+                fx = self._build_fixture(Path(tmp))
+                (fx["root"] / "mut/leak_suffix.txt").write_text(
+                    suffix, encoding="utf-8"
+                )
+                res = audit_spec.audit_case(
+                    name="leak",
+                    pole_b_path=fx["paths"]["poleb_good"],
+                    **fx["common"],
+                )
+                self.assertEqual(
+                    res.classification, "pole_b_error", (suffix, res.detail)
+                )
+                self.assertIn("Proof" + suffix, res.detail)
+                self.assertFalse(audit_spec.matches_expectation(res, False))
+
+    def test_timeouts_and_bad_utf8_produce_structured_suite_report(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fx = self._build_fixture(Path(tmp))
+            root, p, common = fx["root"], fx["paths"], fx["common"]
+            orig_run = subprocess.run
+
+            def pole_a_timeout(cmd, *a, **kw):  # type: ignore[no-untyped-def]
+                if isinstance(cmd, list) and cmd and str(cmd[0]) == str(common["cli"]):
+                    if str(root / "mut") in " ".join(str(x) for x in cmd):
+                        raise subprocess.TimeoutExpired(cmd=cmd, timeout=1.0)
+                return orig_run(cmd, *a, **kw)
+
+            suite_file = root / "suite.json"
+            json_out = root / "report.json"
+            suite_file.write_text(
+                json.dumps(
+                    {
+                        "cases": [
+                            {
+                                "name": "pole_a_to",
+                                "baseline_request": str(
+                                    common["baseline_request"]
+                                ),
+                                "mutant_request": str(common["mutant_request"]),
+                                "pole_b": str(p["poleb_good"]),
+                                "nonvacuity": str(common["nonvacuity_path"]),
+                                "expect_adequate": False,
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with (
+                mock.patch.object(
+                    audit_spec.LeanSandbox, "probe", return_value=fx["sandbox"]
+                ),
+                mock.patch("subprocess.run", side_effect=pole_a_timeout),
+            ):
+                rc = audit_spec.main(
+                    [
+                        "--suite",
+                        str(suite_file),
+                        "--cli",
+                        str(common["cli"]),
+                        "--capture",
+                        str(common["capture"]),
+                        "--sysroot",
+                        str(common["sysroot"]),
+                        "--lean",
+                        str(common["lean"]),
+                        "--theory-root",
+                        str(common["theory_root"]),
+                        "--json-out",
+                        str(json_out),
+                    ]
+                )
+            self.assertEqual(rc, 1)
+            report = json.loads(json_out.read_text(encoding="utf-8"))
+            self.assertEqual(
+                report["cases"][0]["classification"], "resource_limit"
+            )
+            self.assertFalse(report["cases"][0]["matched_expectation"])
+
+
+class DroppedContractsAuditTests(unittest.TestCase):
+    """Comprehensive unit & adversarial tests for `--check-dropped-contracts`."""
+
+    CLEAN_LEAN = """\
+namespace LoopAccum
+
+def pre_nonneg (args : List Value) (_mem : Memory) : Prop :=
+  args.length = 1
+
+def loop_inv_sum (i acc : Nat) : Prop :=
+  acc = i * 2
+
+def post_accum (args : List Value) (mem0 : Memory) (ret : Value) (mem1 : Memory) : Prop :=
+  mem1.callerLocals = mem0.callerLocals ∧ ret = args.headD ret
+
+def frame_caller_locals (_args : List Value) (mem0 : Memory) (_ret : Value) (mem1 : Memory) : Prop :=
+  mem1.callerLocals = mem0.callerLocals
+
+theorem item_claim (args : List Value) (mem0 : Memory) (ret : Value) (mem1 : Memory) : Prop :=
+  pre_nonneg args mem0 →
+    (∀ i acc, loop_inv_sum i acc) ∧
+    post_accum args mem0 ret mem1 ∧
+    frame_caller_locals args mem0 ret mem1
+
+end LoopAccum
+"""
+
+    def _clean_metadata(self, ob_file: str = "obligations/loop.lean") -> dict[str, Any]:
+        clauses = [
+            {"id": "pre_nonneg", "kind": "precondition"},
+            {"id": "loop_inv_sum", "kind": "loop_invariant"},
+            {"id": "post_accum", "kind": "postcondition"},
+            {"id": "frame_caller_locals", "kind": "ambient_frame"},
+        ]
+        return {
+            "schema_version": 1,
+            "obligation_root": ".",
+            "items": [
+                {
+                    "item": "crate::loop_accum",
+                    "obligation_file": ob_file,
+                    "claim_decl": "LoopAccum.item_claim",
+                    "is_stateful": True,
+                    "mutates_memory": True,
+                    "declared_clauses": clauses,
+                    "lowered_clauses": list(clauses),
+                }
+            ],
+        }
+
+    def _write_case(
+        self,
+        root: Path,
+        meta: dict[str, Any] | str,
+        lean_text: str = CLEAN_LEAN,
+        ob_rel: str = "obligations/loop.lean",
+    ) -> Path:
+        ob = root / ob_rel
+        ob.parent.mkdir(parents=True, exist_ok=True)
+        ob.write_text(lean_text, encoding="utf-8")
+        meta_path = root / "contracts.json"
+        raw = meta if isinstance(meta, str) else json.dumps(meta)
+        meta_path.write_text(raw, encoding="utf-8")
+        return meta_path
+
+    def test_clean_looping_stateful_item_passes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            meta = self._write_case(Path(tmp), self._clean_metadata())
+            res = audit_spec.check_dropped_contracts(meta)
+            self.assertTrue(res.passed, res.detail)
+            self.assertEqual(res.classification, "adequate")
+            self.assertEqual(res.items_checked, 1)
+            self.assertEqual(res.clauses_checked, 4)
+            self.assertEqual(res.findings, ())
+
+    def test_kani5238_dropped_loop_invariant_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data = self._clean_metadata()
+            data["items"][0]["lowered_clauses"] = [
+                c
+                for c in data["items"][0]["lowered_clauses"]
+                if c["id"] != "loop_inv_sum"
+            ]
+            meta = self._write_case(Path(tmp), data)
+            res = audit_spec.check_dropped_contracts(meta)
+            self.assertFalse(res.passed)
+            self.assertEqual(res.classification, "dropped_contracts_failed")
+            self.assertTrue(
+                any(
+                    f.code == "kani5238_dropped_clause"
+                    and f.clause_id == "loop_inv_sum"
+                    for f in res.findings
+                ),
+                res.findings,
+            )
+
+    def test_kani5238_trivial_and_disguised_weakening_fails_closed(self) -> None:
+        weak_defs = (
+            "def loop_inv_sum (_i _acc : Nat) : Prop := True",
+            "def loop_inv_sum : Nat → Nat → Prop := fun _ _ => True",
+            "def loop_inv_sum : Nat → Nat → Prop := λ _ _ => True",
+            "def loop_inv_sum (_i _acc : Nat) : Prop := ∀ _ : Nat, True",
+            "def loop_inv_sum (i _acc : Nat) : Prop := let _ := i; True",
+            "def loop_inv_sum (i _acc : Nat) : Prop := i = i",
+            "def loop_inv_sum (_i _acc : Nat) : Prop := True ∧ True",
+            "def triv_alias : Prop := True\n"
+            "def loop_inv_sum (_i _acc : Nat) : Prop := triv_alias",
+        )
+        for bad_def in weak_defs:
+            with tempfile.TemporaryDirectory() as tmp:
+                lean = self.CLEAN_LEAN.replace(
+                    "def loop_inv_sum (i acc : Nat) : Prop :=\n  acc = i * 2",
+                    bad_def,
+                )
+                meta = self._write_case(
+                    Path(tmp), self._clean_metadata(), lean_text=lean
+                )
+                res = audit_spec.check_dropped_contracts(meta)
+                self.assertFalse(res.passed, bad_def)
+                self.assertTrue(
+                    any(
+                        f.code == "kani5238_trivial_clause"
+                        and f.clause_id == "loop_inv_sum"
+                        for f in res.findings
+                    ),
+                    (bad_def, res.findings),
+                )
+
+    def test_kani5238_comment_nested_comment_and_string_spoofs_fail(self) -> None:
+        spoofs = (
+            "-- loop_inv_sum",
+            "/- loop_inv_sum -/",
+            "/- outer /- loop_inv_sum -/ still comment -/",
+            'def note : String := "loop_inv_sum"',
+            'def raw_note : String := r#"loop_inv_sum"#',
+        )
+        for spoof in spoofs:
+            with tempfile.TemporaryDirectory() as tmp:
+                lean = f"""\
+namespace LoopAccum
+def pre_nonneg (args : List Value) (_mem : Memory) : Prop := args.length = 1
+{spoof}
+def post_accum (args : List Value) (mem0 : Memory) (ret : Value) (mem1 : Memory) : Prop :=
+  mem1.callerLocals = mem0.callerLocals ∧ ret = args.headD ret
+def frame_caller_locals (_args : List Value) (mem0 : Memory) (_ret : Value) (mem1 : Memory) : Prop :=
+  mem1.callerLocals = mem0.callerLocals
+theorem item_claim (args : List Value) (mem0 : Memory) (ret : Value) (mem1 : Memory) : Prop :=
+  pre_nonneg args mem0 → post_accum args mem0 ret mem1 ∧ frame_caller_locals args mem0 ret mem1
+end LoopAccum
+"""
+                meta = self._write_case(
+                    Path(tmp), self._clean_metadata(), lean_text=lean
+                )
+                res = audit_spec.check_dropped_contracts(meta)
+                self.assertFalse(res.passed, spoof)
+                self.assertTrue(
+                    any(
+                        f.code == "kani5238_unanchored_clause"
+                        and f.clause_id == "loop_inv_sum"
+                        for f in res.findings
+                    ),
+                    (spoof, res.findings),
+                )
+
+    def test_kani5238_dead_private_clause_not_referenced_by_claim_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lean = """\
+namespace LoopAccum
+def pre_nonneg (args : List Value) (_mem : Memory) : Prop := args.length = 1
+private def loop_inv_sum (i acc : Nat) : Prop := acc = i * 2
+def post_accum (args : List Value) (mem0 : Memory) (ret : Value) (mem1 : Memory) : Prop :=
+  mem1.callerLocals = mem0.callerLocals ∧ ret = args.headD ret
+def frame_caller_locals (_args : List Value) (mem0 : Memory) (_ret : Value) (mem1 : Memory) : Prop :=
+  mem1.callerLocals = mem0.callerLocals
+theorem item_claim (args : List Value) (mem0 : Memory) (ret : Value) (mem1 : Memory) : Prop :=
+  pre_nonneg args mem0 → post_accum args mem0 ret mem1 ∧ frame_caller_locals args mem0 ret mem1
+end LoopAccum
+"""
+            meta = self._write_case(
+                Path(tmp), self._clean_metadata(), lean_text=lean
+            )
+            res = audit_spec.check_dropped_contracts(meta)
+            self.assertFalse(res.passed)
+            self.assertTrue(
+                any(
+                    f.code == "kani5238_dead_clause"
+                    and f.clause_id == "loop_inv_sum"
+                    for f in res.findings
+                ),
+                res.findings,
+            )
+
+    def test_veil226_ambient_ignoring_postconditions_and_missing_frame_fail(
+        self,
+    ) -> None:
+        blind_posts = (
+            "def post_accum : List Value → Memory → Value → Memory → Prop :=\n"
+            "  fun _ _ ret _ => ret = ret_expected",
+            "def post_accum (args : List Value) (_mem0 : Memory) "
+            "(ret : Value) (_mem1 : Memory) : Prop :=\n"
+            "  ret = args.headD ret",
+            "def post_accum (args : List Value) (_mem0 : Memory) "
+            "(ret : Value) (mem1 : Memory) : Prop :=\n"
+            "  let _ := mem1; ret = args.headD ret",
+            "def post_accum (args : List Value) (_mem0 : Memory) "
+            "(ret : Value) (mem1 : Memory) : Prop :=\n"
+            "  ret = args.headD ret ∧ mem1 = mem1",
+            "def post_accum (args : List Value) (ret : Value) : Prop :=\n"
+            "  ret = args.headD ret",
+        )
+        for bad_post in blind_posts:
+            with tempfile.TemporaryDirectory() as tmp:
+                lean = self.CLEAN_LEAN.replace(
+                    "def post_accum (args : List Value) (mem0 : Memory) "
+                    "(ret : Value) (mem1 : Memory) : Prop :=\n"
+                    "  mem1.callerLocals = mem0.callerLocals ∧ ret = args.headD ret",
+                    bad_post,
+                )
+                meta = self._write_case(
+                    Path(tmp), self._clean_metadata(), lean_text=lean
+                )
+                res = audit_spec.check_dropped_contracts(meta)
+                self.assertFalse(res.passed, bad_post)
+                self.assertTrue(
+                    any(
+                        f.code == "veil226_ambient_memory_ignored"
+                        for f in res.findings
+                    ),
+                    (bad_post, res.findings),
+                )
+
+        # Stateful item without any `ambient_frame` clause fails closed.
+        with tempfile.TemporaryDirectory() as tmp:
+            data = self._clean_metadata()
+            data["items"][0]["declared_clauses"] = [
+                c
+                for c in data["items"][0]["declared_clauses"]
+                if c["kind"] != "ambient_frame"
+            ]
+            data["items"][0]["lowered_clauses"] = [
+                c
+                for c in data["items"][0]["lowered_clauses"]
+                if c["kind"] != "ambient_frame"
+            ]
+            meta = self._write_case(Path(tmp), data)
+            res = audit_spec.check_dropped_contracts(meta)
+            self.assertFalse(res.passed)
+            self.assertTrue(
+                any(
+                    f.code == "veil226_missing_ambient_frame"
+                    for f in res.findings
+                ),
+                res.findings,
+            )
+
+    def test_malformed_metadata_duplicates_nan_symlinks_and_traversal_fail(
+        self,
+    ) -> None:
+        # Duplicate clause ID.
+        with tempfile.TemporaryDirectory() as tmp:
+            data = self._clean_metadata()
+            data["items"][0]["declared_clauses"].append(
+                {"id": "loop_inv_sum", "kind": "loop_invariant"}
+            )
+            res = audit_spec.check_dropped_contracts(
+                self._write_case(Path(tmp), data)
+            )
+            self.assertFalse(res.passed)
+            self.assertTrue(res.infrastructure_error)
+
+        # Duplicate JSON key and NaN / Infinity.
+        for raw in (
+            '{"schema_version": 1, "schema_version": 1, "items": []}',
+            '{"schema_version": 1, "items": [], "bad": NaN}',
+            '{"schema_version": 1, "items": [], "bad": Infinity}',
+            '{"schema_version": 1, "items": [], "bad": -Infinity}',
+        ):
+            with tempfile.TemporaryDirectory() as tmp:
+                res = audit_spec.check_dropped_contracts(
+                    self._write_case(Path(tmp), raw)
+                )
+                self.assertFalse(res.passed, raw)
+                self.assertTrue(res.infrastructure_error, raw)
+
+        # Non-bool `is_stateful` (int/bool confusion).
+        with tempfile.TemporaryDirectory() as tmp:
+            data = self._clean_metadata()
+            data["items"][0]["is_stateful"] = 1
+            res = audit_spec.check_dropped_contracts(
+                self._write_case(Path(tmp), data)
+            )
+            self.assertFalse(res.passed)
+            self.assertTrue(res.infrastructure_error)
+
+        # Symlinked metadata file.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            real = self._write_case(root, self._clean_metadata())
+            link = root / "meta_link.json"
+            link.symlink_to(real)
+            res = audit_spec.check_dropped_contracts(link)
+            self.assertFalse(res.passed)
+            self.assertTrue(res.infrastructure_error)
+
+        # Symlinked obligation file.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            meta = self._write_case(root, self._clean_metadata())
+            ob = root / "obligations/loop.lean"
+            target = root / "obligations/real.lean"
+            ob.rename(target)
+            ob.symlink_to(target)
+            res = audit_spec.check_dropped_contracts(meta)
+            self.assertFalse(res.passed)
+            self.assertTrue(res.infrastructure_error)
+
+        # Path traversal escaping obligation root.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "escape.lean").write_text(self.CLEAN_LEAN, encoding="utf-8")
+            sub = root / "sub"
+            sub.mkdir()
+            data = self._clean_metadata(ob_file="../escape.lean")
+            meta = sub / "contracts.json"
+            meta.write_text(json.dumps(data), encoding="utf-8")
+            res = audit_spec.check_dropped_contracts(meta)
+            self.assertFalse(res.passed)
+            self.assertTrue(res.infrastructure_error)
+
+
+# ---------------------------------------------------------------------------
+# Live real Lean v4.34.1 + real `bwrap` + `Anneal.Diag.ConcreteRefuteV2026`
+# ---------------------------------------------------------------------------
+
+_V2026_SHARED_PREAMBLE = """\
+prelude
+import Anneal.Diag.ConcreteRefuteV2026
+
+open Trusted.Layout
+open Trusted.MirAst
+open Trusted.MirSemantics
+open Anneal.Diag.ConcreteRefuteV2026
+
+def u32Layout : TypeLayout :=
+  { size := { bytes := 4 }
+    align := { bytes := 4 }
+    backendRepr := .scalar (.initialized (.int 32 false) ⟨0, 4294967295⟩)
+    fields := .primitive
+    variants := .single 0
+    isUninhabited := false }
+
+def tyU32 : Ty := { kind := .uint .u32, layoutIdx := 0 }
+
+def mkDecl (ty : Ty) : LocalDecl :=
+  { mutability := .mut, ty := ty, debugName := none }
+
+def loc (n : Local) : Place := { local_ := n, projection := [] }
+def u32Val (n : Nat) : Value := .scalar { bits := n, sizeBytes := 4 }
+def u32ConstOp (n : Nat) : Operand :=
+  .constant { ty := tyU32, val := .scalar (.int { bits := n, sizeBytes := 4 }) }
+
+def mkBody (tag : Char) (stmt : StatementKind) : CapturedMir :=
+  { defPath := String.ofList ['c', tag]
+    phase := .runtimePostCleanup
+    role := .subject
+    argCount := 1
+    localDecls := [mkDecl tyU32, mkDecl tyU32]
+    basicBlocks := [
+      { statements := [{ kind := stmt, span := String.ofList ['s'] }]
+        terminator := { kind := .return_, span := String.ofList ['s'] }
+        isCleanup := false }
+    ]
+    fnAbi := {
+      args := []
+      ret := { layout := u32Layout, mode := .direct }
+      conv := .rust
+      canUnwind := true
+    }
+    layouts := { pointerBits := 64, isLittleEndian := true, entries := [u32Layout] }
+    allocations := [] }
+
+def addOneGood : CapturedMir :=
+  mkBody 'g' (.assign (loc 0) (.binaryOp .add (.copy (loc 1)) (u32ConstOp 1)))
+
+def addOneMutWrong : CapturedMir :=
+  mkBody 'm' (.assign (loc 0) (.binaryOp .add (.copy (loc 1)) (u32ConstOp 2)))
+
+def addOneMutUb : CapturedMir :=
+  mkBody 'u' (.assign (loc 0) (.binaryOp .addUnchecked (.copy (loc 1)) (u32ConstOp 1)))
+
+def addOnePre (args : List Value) (_mem : Memory) : Prop :=
+  args = [u32Val 41]
+
+def addOnePreOvf (args : List Value) (_mem : Memory) : Prop :=
+  args = [u32Val 4294967295]
+
+def addOnePost (_args : List Value) (mem0 : Memory) (ret : Value) (mem1 : Memory) : Prop :=
+  mem1.callerLocals = mem0.callerLocals ∧ ret = u32Val 42
+
+theorem u32Val_ne_of_beq_false {a b : Nat} (h : Nat.beq a b = false) :
+    u32Val a ≠ u32Val b := by
+  intro hEq
+  injection hEq with hSc
+  injection hSc with hBits _
+  subst hBits
+  have hRefl : Nat.beq a a = true := Nat.beq_refl a
+  rw [h] at hRefl
+  cases hRefl
+
+def goodAdmit : ConcreteAdmitWitness addOneGood [] addOnePre addOnePost where
+  fuel := 8
+  args := [u32Val 41]
+  mem₀ := initMemoryOfBody addOneGood
+  retVal := u32Val 42
+  mem₁ := initMemoryOfBody addOneGood
+  trace := []
+  h_wf := rfl
+  h_callees_wf := rfl
+  h_arity := rfl
+  h_args_ty := ⟨⟨41, Nat.le_of_ble_eq_true rfl, rfl⟩, True.intro⟩
+  h_root := ⟨rootEntryMemoryFor_initMemoryOfBody rfl True.intro, True.intro⟩
+  h_pre := rfl
+  h_exec := rfl
+  h_post := ⟨rfl, rfl⟩
+"""
+
+
+class LiveLeanAndBwrapIntegrationTests(unittest.TestCase):
+    """Real Lean v4.34.1 + real `bwrap` + real `ConcreteRefuteV2026.olean`."""
+
+    def test_real_lean_axiom_inspector_and_nonvacuity_claim(self) -> None:
+        sandbox = _require_bwrap(self)
+        lean_bin = _require_real_lean(self)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stage = audit_spec._LeanStage(
+                sandbox=sandbox,
+                lean_bin=lean_bin,
+                stage_dir=root / "stage",
+                lean_memory_mb=2048,
+                timeout=120.0,
+            )
+            stage.lib_dir.mkdir(parents=True)
+            src = root / "src"
+            src.mkdir()
+
+            def write_and_compile(mod: str, text: str) -> None:
+                f = src / (mod.replace(".", "/") + ".lean")
+                f.parent.mkdir(parents=True, exist_ok=True)
+                f.write_text(text, encoding="utf-8")
+                err = stage.compile(module=mod, src=f, root=src, overwrite=True)
+                self.assertIsNone(err, (mod, err))
+
+            write_and_compile(
+                "Expected",
+                "module\nprelude\npublic import Init.Core\n"
+                "public section\n"
+                "@[expose] def Expected.claim : Prop := False\nend\n",
+            )
+            write_and_compile(
+                "PoleBVerify",
+                "module\nprelude\npublic import Expected\n"
+                "public section\n"
+                "theorem __auditSpecCheck : ¬ _root_.Expected.claim := id\nend\n",
+            )
+            axioms, err = audit_spec._run_axiom_inspector(
+                stage=stage,
+                module_name="PoleBVerify",
+                decl="__auditSpecCheck",
+                inspector_spec=("not_claim", "Expected.claim@Expected"),
+            )
+            self.assertEqual(err, "")
+            self.assertEqual(axioms, ())
+
+            bad_ax, bad_err = audit_spec._run_axiom_inspector(
+                stage=stage,
+                module_name="PoleBVerify",
+                decl="__auditSpecCheck",
+                inspector_spec=("not_claim", "Expected.claim@OtherMod"),
+            )
+            self.assertIsNone(bad_ax)
+            self.assertIn("comes from module Expected", bad_err)
+
+            write_and_compile(
+                "SorryVerify",
+                "module\nprelude\npublic import Init.Core\n"
+                "public import Expected\npublic section\n"
+                "set_option warn.sorry false in\n"
+                "theorem __auditSpecCheck : ¬ _root_.Expected.claim :=\n"
+                "  sorryAx (¬ _root_.Expected.claim) false\nend\n",
+            )
+            s_ax, s_err = audit_spec._run_axiom_inspector(
+                stage=stage,
+                module_name="SorryVerify",
+                decl="__auditSpecCheck",
+                inspector_spec=("not_claim", "Expected.claim@Expected"),
+            )
+            self.assertEqual(s_err, "")
+            self.assertEqual(s_ax, ("sorryAx",))
+
+            write_and_compile(
+                "ForeignAxiomVerify",
+                "module\nprelude\npublic import Init.Core\n"
+                "public import Expected\npublic section\n"
+                "axiom mySorry : ¬ _root_.Expected.claim\n"
+                "theorem __auditSpecCheck : ¬ _root_.Expected.claim := mySorry\n"
+                "end\n",
+            )
+            fa_ax, fa_err = audit_spec._run_axiom_inspector(
+                stage=stage,
+                module_name="ForeignAxiomVerify",
+                decl="__auditSpecCheck",
+                inspector_spec=("not_claim", "Expected.claim@Expected"),
+            )
+            self.assertIsNone(fa_ax)
+            self.assertIn("non-foundation axiom", fa_err)
+
+            write_and_compile(
+                "TrueExpected",
+                "module\nprelude\npublic import Init.Prelude\n"
+                "public section\n"
+                "@[expose] def TrueExpected.claim : Prop := True\nend\n",
+            )
+            write_and_compile(
+                "GcdSpoofWitness",
+                "module\nprelude\npublic import Init.Core\n"
+                "public import TrueExpected\npublic section\n"
+                "@[expose] def Nat.gcd (_ _ : Nat) : Nat := 0\n"
+                "theorem gcd_two : Nat.gcd 2 2 = 2 := rfl\n"
+                "theorem gcd_zero (x y : Nat) : Nat.gcd x y = 0 := rfl\n"
+                "theorem __auditSpecCheck : ¬ _root_.TrueExpected.claim := by\n"
+                "  intro _\n"
+                "  have h : (2 : Nat) = 0 := "
+                "Eq.trans (Eq.symm gcd_two) (gcd_zero 2 2)\n"
+                "  cases h\nend\n",
+            )
+            gcd_ax, gcd_err = audit_spec._run_axiom_inspector(
+                stage=stage,
+                module_name="GcdSpoofWitness",
+                decl="__auditSpecCheck",
+                inspector_spec=("not_claim", "TrueExpected.claim@TrueExpected"),
+            )
+            self.assertIsNone(gcd_ax)
+            self.assertIn("reserved kernel namespace", gcd_err)
+
+    def test_live_positive_negative_ambient_and_combined_cli(self) -> None:
+        sandbox = _require_bwrap(self)
+        lean_bin = _require_real_lean(self)
+        lean_lib = _require_prebuilt_lean_lib(self)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # 1. Live positive witness (`ConcreteAdmitWitness` V2026_06_01).
+            pos_file = root / "pos.lean"
+            pos_file.write_text(
+                _V2026_SHARED_PREAMBLE
+                + "\ndef PositiveWitness.witness : "
+                "ConcreteAdmitWitness addOneGood [] addOnePre addOnePost :=\n"
+                "  goodAdmit\n",
+                encoding="utf-8",
+            )
+            pos_res = audit_spec.audit_positive_witness(
+                witness_path=pos_file,
+                decl="PositiveWitness.witness",
+                kind="admit",
+                lean_lib=lean_lib,
+                lean_bin=lean_bin,
+                sandbox=sandbox,
+                timeout=120.0,
+            )
+            self.assertTrue(pos_res.passed, pos_res.detail)
+            self.assertTrue(pos_res.kernel_replayed)
+            self.assertFalse(pos_res.infrastructure_error)
+            self.assertEqual(pos_res.matched_kind, "admit")
+            self.assertTrue(
+                set(pos_res.axioms) <= {"propext"}, pos_res.axioms
+            )
+
+            # 2. Live negative refutation (`StronglyPostAdequate` and
+            #    `ConcreteRefuteWitness` on mutated V2026_06_01 body).
+            neg_file = root / "neg.lean"
+            neg_file.write_text(
+                _V2026_SHARED_PREAMBLE
+                + """
+def mutRefute :
+    ConcreteRefuteWitness addOneMutWrong [] addOnePre addOnePost :=
+  .execReturn 8 [u32Val 41] (initMemoryOfBody addOneGood)
+    (u32Val 43) (initMemoryOfBody addOneGood) []
+    rfl rfl rfl ⟨⟨41, Nat.le_of_ble_eq_true rfl, rfl⟩, True.intro⟩
+    (rootEntryMemoryForProgram_nil
+      (rootEntryMemoryFor_initMemoryOfBody (body := addOneMutWrong) rfl True.intro))
+    rfl rfl
+    (fun hPost => u32Val_ne_of_beq_false (a := 43) (b := 42) rfl hPost.2)
+
+def dualBundle :
+    DualPolarWitness addOneGood addOneMutWrong [] addOnePre addOnePost where
+  admitWitness := goodAdmit
+  refuteWitness := mutRefute
+
+theorem NegativeRefute.refute : dualBundle.StronglyPostAdequate :=
+  ⟨rfl, True.intro, True.intro⟩
+""",
+                encoding="utf-8",
+            )
+            neg_strong = audit_spec.audit_negative_refute(
+                refute_path=neg_file,
+                decl="NegativeRefute.refute",
+                kind="dual_polar_strong",
+                lean_lib=lean_lib,
+                lean_bin=lean_bin,
+                sandbox=sandbox,
+                timeout=120.0,
+            )
+            self.assertTrue(neg_strong.passed, neg_strong.detail)
+            self.assertTrue(neg_strong.kernel_replayed)
+            self.assertEqual(neg_strong.matched_kind, "dual_polar_strong")
+            self.assertTrue(
+                set(neg_strong.axioms) <= {"propext"}, neg_strong.axioms
+            )
+
+            neg_refute = audit_spec.audit_negative_refute(
+                refute_path=neg_file,
+                decl="mutRefute",
+                kind="refute",
+                lean_lib=lean_lib,
+                lean_bin=lean_bin,
+                sandbox=sandbox,
+                timeout=120.0,
+            )
+            self.assertTrue(neg_refute.passed, neg_refute.detail)
+            self.assertTrue(neg_refute.kernel_replayed)
+            self.assertEqual(neg_refute.matched_kind, "refute")
+            self.assertTrue(
+                set(neg_refute.axioms) <= {"propext"}, neg_refute.axioms
+            )
+
+            # 3. Live `veil#226` `AmbientFrameNonVacuousExactOn` witness.
+            amb_file = root / "amb.lean"
+            amb_file.write_text(
+                _V2026_SHARED_PREAMBLE
+                + """
+def corruptMem : Memory :=
+  { initMemoryOfBody addOneGood with callerLocals := [.init (u32Val 0)] }
+
+theorem NegativeRefute.ambientExact :
+    AmbientFrameNonVacuousExactOn (fun m : Memory => m.callerLocals)
+      addOnePre addOnePost := by
+  refine ⟨?_, ?_, ?_⟩
+  · intro _ m0 _ m1 m1' _ h1 h2
+    exact h2.1.trans h1.1.symm
+  · refine ⟨[u32Val 41], initMemoryOfBody addOneGood, u32Val 42,
+      initMemoryOfBody addOneGood, corruptMem, rfl, ⟨rfl, rfl⟩, ?_⟩
+    intro hEq
+    cases hEq
+  · refine ⟨[u32Val 41], initMemoryOfBody addOneGood,
+      initMemoryOfBody addOneGood, u32Val 42, u32Val 43, rfl, ⟨rfl, rfl⟩, ?_⟩
+    intro hPost
+    exact u32Val_ne_of_beq_false (a := 43) (b := 42) rfl hPost.2
+""",
+                encoding="utf-8",
+            )
+            amb_res = audit_spec.audit_negative_refute(
+                refute_path=amb_file,
+                decl="NegativeRefute.ambientExact",
+                kind="ambient_frame",
+                lean_lib=lean_lib,
+                lean_bin=lean_bin,
+                sandbox=sandbox,
+                timeout=120.0,
+            )
+            self.assertTrue(amb_res.passed, amb_res.detail)
+            self.assertTrue(amb_res.kernel_replayed)
+            self.assertEqual(amb_res.matched_kind, "ambient_frame")
+            self.assertTrue(
+                set(amb_res.axioms) <= {"propext"}, amb_res.axioms
+            )
+
+            # 4. Live combined `python3 -I ci/audit_spec.py` CLI run.
+            ob_path = root / "obligations/add_one.lean"
+            ob_path.parent.mkdir(parents=True)
+            ob_path.write_text(
+                DroppedContractsAuditTests.CLEAN_LEAN, encoding="utf-8"
+            )
+            meta_path = root / "contracts.json"
+            clauses = [
+                {"id": "pre_nonneg", "kind": "precondition"},
+                {"id": "loop_inv_sum", "kind": "loop_invariant"},
+                {"id": "post_accum", "kind": "postcondition"},
+                {"id": "frame_caller_locals", "kind": "ambient_frame"},
+            ]
+            meta_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "items": [
+                            {
+                                "item": "crate::add_one",
+                                "obligation_file": "obligations/add_one.lean",
+                                "claim_decl": "LoopAccum.item_claim",
+                                "is_stateful": True,
+                                "declared_clauses": clauses,
+                                "lowered_clauses": clauses,
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            json_out = root / "combined-report.json"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    str(_CI_DIR / "audit_spec.py"),
+                    "--positive-witness",
+                    str(pos_file),
+                    "--positive-decl",
+                    "PositiveWitness.witness",
+                    "--negative-refute",
+                    str(neg_file),
+                    "--negative-decl",
+                    "NegativeRefute.refute",
+                    "--check-dropped-contracts",
+                    str(meta_path),
+                    "--lean",
+                    str(lean_bin),
+                    "--lean-lib",
+                    str(lean_lib),
+                    "--json",
+                    "--json-out",
+                    str(json_out),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=240,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+            report = audit_spec.loads_strict_json(proc.stdout)
+            self.assertTrue(report["ok"])
+            self.assertEqual(report["classification"], "adequate")
+            self.assertTrue(report["kernel_replayed"])
+            self.assertTrue(set(report["axioms"]) <= {"propext"})
+            self.assertEqual(
+                set(report["gates"]),
+                {"positive_witness", "negative_refute", "dropped_contracts"},
+            )
+            self.assertEqual(
+                audit_spec.load_strict_json_object(json_out, "report"), report
+            )
+
+    def test_live_adversarial_vacuity_and_forge_attacks(self) -> None:
+        sandbox = _require_bwrap(self)
+        lean_bin = _require_real_lean(self)
+        lean_lib = _require_prebuilt_lean_lib(self)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # Attack 1: Unsatisfiable `False` precondition -> `pre_vacuous`.
+            unsat_pos = root / "unsat_pos.lean"
+            unsat_pos.write_text(
+                "prelude\nimport Anneal.Diag.ConcreteRefuteV2026\n"
+                "open Anneal.Diag.ConcreteRefuteV2026\n"
+                "theorem PositiveWitness.witness : "
+                "PreInhabited (fun _ => False) := ⟨[], True.intro⟩\n",
+                encoding="utf-8",
+            )
+            proc_unsat = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    str(_CI_DIR / "audit_spec.py"),
+                    "--positive-witness",
+                    str(unsat_pos),
+                    "--lean",
+                    str(lean_bin),
+                    "--lean-lib",
+                    str(lean_lib),
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=120,
+                check=False,
+            )
+            self.assertEqual(proc_unsat.returncode, 1, proc_unsat.stdout)
+            r_unsat = audit_spec.loads_strict_json(proc_unsat.stdout)
+            self.assertFalse(r_unsat["ok"])
+            self.assertEqual(r_unsat["classification"], "pre_vacuous")
+            self.assertFalse(
+                r_unsat["gates"]["positive_witness"]["infrastructure_error"]
+            )
+
+            # Attack 2: Tautological `True` postcondition fails
+            # `StronglyPostAdequate` -> `vacuous_spec_false_kill`, exit 1.
+            taut_neg = root / "taut_neg.lean"
+            taut_neg.write_text(
+                _V2026_SHARED_PREAMBLE
+                + """
+def truePost (_ : List Value) (_ : Memory) (_ : Value) (_ : Memory) : Prop := True
+def admitTrue : ConcreteAdmitWitness addOneGood [] addOnePre truePost :=
+  goodAdmit.weakenPost (fun _ _ _ _ _ _ => True.intro)
+def ubTrue : ConcreteRefuteWitness addOneMutUb [] addOnePreOvf truePost :=
+  .execFault 8 [u32Val 4294967295] (initMemoryOfBody addOneMutUb) .ub []
+    rfl rfl rfl ⟨⟨4294967295, Nat.le_of_ble_eq_true rfl, rfl⟩, True.intro⟩
+    (rootEntryMemoryForProgram_nil
+      (rootEntryMemoryFor_initMemoryOfBody (body := addOneMutUb) rfl True.intro))
+    rfl rfl
+def weakDual : DualPolarWitness addOneGood addOneMutUb [] addOnePre truePost where
+  admitWitness := admitTrue
+  refuteWitness :=
+    .execReturn 8 [u32Val 41] (initMemoryOfBody addOneGood)
+      (u32Val 43) (initMemoryOfBody addOneGood) []
+      rfl rfl rfl ⟨⟨41, Nat.le_of_ble_eq_true rfl, rfl⟩, True.intro⟩
+      (rootEntryMemoryForProgram_nil
+        (rootEntryMemoryFor_initMemoryOfBody (body := addOneMutUb) rfl True.intro))
+      rfl rfl (fun _ => True.intro)
+theorem NegativeRefute.refute : weakDual.StronglyPostAdequate :=
+  ⟨rfl, True.intro, True.intro⟩
+""",
+                encoding="utf-8",
+            )
+            proc_taut = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    str(_CI_DIR / "audit_spec.py"),
+                    "--negative-refute",
+                    str(taut_neg),
+                    "--lean",
+                    str(lean_bin),
+                    "--lean-lib",
+                    str(lean_lib),
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=120,
+                check=False,
+            )
+            self.assertEqual(proc_taut.returncode, 1, proc_taut.stdout)
+            r_taut = audit_spec.loads_strict_json(proc_taut.stdout)
+            self.assertFalse(r_taut["ok"])
+            self.assertEqual(r_taut["classification"], "vacuous_spec_false_kill")
+            self.assertFalse(
+                r_taut["gates"]["negative_refute"]["infrastructure_error"]
+            )
+
+            # Attack 3: Vacuous `True` postcondition masquerading as
+            # `ConcreteRefuteWitness.execFault` -> `vacuous_spec_false_kill`.
+            taut_fault = root / "taut_fault.lean"
+            taut_fault.write_text(
+                _V2026_SHARED_PREAMBLE
+                + """
+def truePost (_ : List Value) (_ : Memory) (_ : Value) (_ : Memory) : Prop := True
+def NegativeRefute.refute :
+    ConcreteRefuteWitness addOneMutUb [] addOnePreOvf truePost :=
+  .execFault 8 [u32Val 4294967295] (initMemoryOfBody addOneMutUb) .ub []
+    rfl rfl rfl ⟨⟨4294967295, Nat.le_of_ble_eq_true rfl, rfl⟩, True.intro⟩
+    (rootEntryMemoryForProgram_nil
+      (rootEntryMemoryFor_initMemoryOfBody (body := addOneMutUb) rfl True.intro))
+    rfl rfl
+""",
+                encoding="utf-8",
+            )
+            res_tf = audit_spec.audit_negative_refute(
+                refute_path=taut_fault,
+                decl="NegativeRefute.refute",
+                kind="refute",
+                lean_lib=lean_lib,
+                lean_bin=lean_bin,
+                sandbox=sandbox,
+                timeout=120.0,
+            )
+            self.assertFalse(res_tf.passed)
+            self.assertFalse(res_tf.infrastructure_error, res_tf.detail)
+            self.assertIn("vacuous", res_tf.detail.lower())
+
+            # Attack 4: Bare `DualPolarWitness` without `StronglyPostAdequate`
+            # and unbacked `ConcreteRefuteWitness.ambientFrame` rejected.
+            bare_dual = root / "bare_dual.lean"
+            bare_dual.write_text(
+                _V2026_SHARED_PREAMBLE
+                + """
+def ambOnly : AmbientFrameRefuteWitness addOnePre addOnePost where
+  args := [u32Val 41]
+  mem₀ := initMemoryOfBody addOneGood
+  retVal := u32Val 42
+  mem₁ := initMemoryOfBody addOneGood
+  mem₁' := { initMemoryOfBody addOneGood with callerLocals := [.init (u32Val 0)] }
+  h_root := (rootEntryMemoryFor_initMemoryOfBody (body := addOneGood) rfl True.intro).1
+  h_pre := rfl
+  h_ok := ⟨rfl, rfl⟩
+  h_mem_ne := fun h => by
+    have hC := congrArg (fun m : Memory => m.callerLocals) h
+    cases hC
+  h_bad := fun hP => by cases hP.1
+
+def NegativeRefute.unbacked :
+    ConcreteRefuteWitness addOneGood [] addOnePre addOnePost :=
+  .ambientFrame ambOnly
+
+def NegativeRefute.bareDual :
+    DualPolarWitness addOneGood addOneGood [] addOnePre addOnePost where
+  admitWitness := goodAdmit
+  refuteWitness := NegativeRefute.unbacked
+""",
+                encoding="utf-8",
+            )
+            res_unbacked = audit_spec.audit_negative_refute(
+                refute_path=bare_dual,
+                decl="NegativeRefute.unbacked",
+                kind="refute",
+                lean_lib=lean_lib,
+                lean_bin=lean_bin,
+                sandbox=sandbox,
+                timeout=120.0,
+            )
+            self.assertFalse(res_unbacked.passed)
+            self.assertFalse(res_unbacked.infrastructure_error, res_unbacked.detail)
+
+            res_bare = audit_spec.audit_negative_refute(
+                refute_path=bare_dual,
+                decl="NegativeRefute.bareDual",
+                kind="auto",
+                lean_lib=lean_lib,
+                lean_bin=lean_bin,
+                sandbox=sandbox,
+                timeout=120.0,
+            )
+            self.assertFalse(res_bare.passed)
+            self.assertTrue(res_bare.infrastructure_error)
+            self.assertIn("StronglyPostAdequate", res_bare.detail)
+
+            # Attack 5: Forged `sorry`, `axiom`, `native_decide`, `import Lean`,
+            # `set_option debug.skipKernelTC true`, and universe-polymorphic
+            # witness all fail with `infrastructure_error=True`.
+            forges = {
+                "sorry": (
+                    "prelude\nimport Anneal.Diag.ConcreteRefuteV2026\n"
+                    "open Anneal.Diag.ConcreteRefuteV2026\n"
+                    "theorem PositiveWitness.witness : "
+                    "PreInhabited (fun _ => False) := sorry\n"
+                ),
+                "axiom": (
+                    "prelude\nimport Anneal.Diag.ConcreteRefuteV2026\n"
+                    "open Anneal.Diag.ConcreteRefuteV2026\n"
+                    "axiom cheat : PreInhabited (fun _ => False)\n"
+                    "theorem PositiveWitness.witness : "
+                    "PreInhabited (fun _ => False) := cheat\n"
+                ),
+                "native_decide": (
+                    "prelude\nimport Anneal.Diag.ConcreteRefuteV2026\n"
+                    "open Anneal.Diag.ConcreteRefuteV2026\n"
+                    "theorem PositiveWitness.witness : "
+                    "PreInhabited (fun _ => True) := by native_decide\n"
+                ),
+                "import_lean": (
+                    "prelude\nimport Lean\n"
+                    "import Anneal.Diag.ConcreteRefuteV2026\n"
+                    "open Anneal.Diag.ConcreteRefuteV2026\n"
+                    "theorem PositiveWitness.witness : "
+                    "PreInhabited (fun _ => True) := ⟨[], True.intro⟩\n"
+                ),
+                "skip_kernel": (
+                    "prelude\nimport Anneal.Diag.ConcreteRefuteV2026\n"
+                    "open Anneal.Diag.ConcreteRefuteV2026\n"
+                    "set_option debug.skipKernelTC true\n"
+                    "theorem PositiveWitness.witness : "
+                    "PreInhabited (fun _ => False) := ⟨[], True.intro⟩\n"
+                ),
+                "poly": (
+                    "prelude\nimport Anneal.Diag.ConcreteRefuteV2026\n"
+                    "open Anneal.Diag.ConcreteRefuteV2026\n"
+                    "theorem PositiveWitness.witness.{u} : "
+                    "PreInhabited (fun _ => Nonempty PUnit.{u}) := "
+                    "⟨[], ⟨PUnit.unit⟩⟩\n"
+                ),
+            }
+            for tag, body in forges.items():
+                f = root / f"forge_{tag}.lean"
+                f.write_text(body, encoding="utf-8")
+                res = audit_spec.audit_positive_witness(
+                    witness_path=f,
+                    decl="PositiveWitness.witness",
+                    kind="auto",
+                    lean_lib=lean_lib,
+                    lean_bin=lean_bin,
+                    sandbox=sandbox,
+                    timeout=120.0,
+                )
+                self.assertFalse(res.passed, tag)
+                self.assertTrue(res.infrastructure_error, (tag, res.detail))
+
+            # Attack 6: Direct inspector check catches direct `import Lean`
+            # even if `lint_user_module` were bypassed.
+            stage = audit_spec._LeanStage(
+                sandbox=sandbox,
+                lean_bin=lean_bin,
+                stage_dir=root / "bypass_stage",
+                lean_memory_mb=None,
+                timeout=120.0,
+                extra_ro_libs=(lean_lib,),
+            )
+            stage.lib_dir.mkdir(parents=True)
+            bsrc = stage.stage_dir / "src"
+            bsrc.mkdir()
+            sneaky = bsrc / "SneakyImportLean.lean"
+            sneaky.write_text(
+                "import Lean\nimport Anneal.Diag.ConcreteRefuteV2026\n"
+                "open Anneal.Diag.ConcreteRefuteV2026\n"
+                "theorem w : PreInhabited (fun _ => True) := ⟨[], True.intro⟩\n",
+                encoding="utf-8",
+            )
+            c_err = stage.compile(
+                module="SneakyImportLean",
+                src=sneaky,
+                root=bsrc,
+                overwrite=False,
+            )
+            self.assertIsNone(c_err)
+            parsed, insp_err, is_sem = audit_spec._run_witness_inspector(
+                stage=stage,
+                module_name="SneakyImportLean",
+                decl="w",
+                inspector_spec=("positive_witness", "auto"),
+                user_module="SneakyImportLean",
+                allow_transitive_lean=True,
+            )
+            self.assertIsNone(parsed)
+            self.assertFalse(is_sem)
+            self.assertIn("directly imports disallowed Lean", insp_err)
+
+
+if __name__ == "__main__":
+    unittest.main()
