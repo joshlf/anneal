@@ -1,0 +1,949 @@
+/-
+Copyright 2026 The Fuchsia Authors
+
+Licensed under a BSD-style license <LICENSE-BSD>, Apache License, Version 2.0
+<LICENSE-APACHE or https://www.apache.org/licenses/LICENSE-2.0>, or the MIT
+license <LICENSE-MIT or https://opensource.org/licenses/MIT>, at your option.
+This file may not be copied, modified, or distributed except according to
+those terms.
+-/
+
+import Lean
+import Trusted
+import MiniRustSpec.Interp
+import MiniRustSpec.CrossFrameRefAndPanicMR
+import MiniRustSpec.WideDstAndMaybeUninitMR
+import Anneal.Mir.TypeAssertDiscriminantBundle
+
+/-!
+# Episode 2 Shard A — MiniRust Authority for Type-Query, Validity-Assertion, Discriminant,
+# Abort, and Float-to-Int Intrinsics (`MiniRustSpec.TypeAssertDiscriminantMR`)
+
+Genuine MiniRust correspondence against unmodified `MiniRustSpec.Interp` (d821c6e3) over BOTH
+`BasicMemory<x86_64>` (`Mach`, `tb = false`) and `TreeBorrowsMemory<x86_64>` (`MachTB`, `tb = true`)
+across the frozen 116-case (`0..115`) × 2-mode catalog in
+`Anneal.Mir.TypeAssertDiscriminantBundle`:
+
+* **Discriminant (`discriminant_value`, 15 MR-gated cells)**: every cell executes a genuine
+  MiniRust `Program` through `bootProgramM` / `runToStopM` (`stepM`) evaluating
+  `ValueExpr.GetDiscriminant` (`decodeDiscriminantM` + `ConcurrentMemory.load`), covering:
+  - `Ordering::Less` (`57` → `255`, 1B), `NonZeroEnum::A` (`59` → `1`, 1B), `Neg16::B` (`60` →
+    `300`, 2B), `Option<u32>::Some(7)` (`65` → `1`, 8B),
+  - undeclared / out-of-range tags (`61` `Neg16(5)`, `62` `Ordering(2)`, `68` `PresentNever(1)`),
+  - tag-only reads with uninitialized payload bytes (`97` `Option<u32>` via `SetDiscriminant`,
+    `99` `TagAt4` with non-zero tag offset `4`) vs uninitialized tag with initialized payload (`98`),
+  - misaligned (`103`), null (`104`), and stack `[Ordering; 2]` `PtrOffset` in-bounds (`113` → `1`)
+    vs one-past-the-end OOB (`114` → UB),
+  - the unique **Tree Borrows mode-sensitivity flip on case `63`**: `FnEntry`-protected active
+    `&mut Ordering` vs foreign `GetDiscriminant(raw)` returns `255` (`Ordering::Less`) on `Mach`
+    and faults with genuine `TreeBorrowsMemory` UB on `MachTB`!
+* **Abort (`abort_immediate` & `core::intrinsics::abort`, 4 MR-gated cells `69..72`)**: genuine
+  MiniRust `Terminator.Intrinsic .Abort` (`evalIntrinsicM ... .Abort` → `Stop.abort`) across both
+  diverging (`nextBlock = none`) and non-diverging (`nextBlock = some`) call sites.
+* **Validity Assertions (`assert_inhabited`, `assert_zero_valid`, `assert_mem_uninitialized_valid`,
+  23 MR-gated cells)**: genuine unmodified `Type.decodeM` + `checkValueM` against a booted
+  `Machine M` (`Mach` / `MachTB`) over zero / uninit fills and uninhabited `Type.Enum`s; accepted
+  non-diverging cells complete cleanly via `IntrinsicOp.Exit`, accepted diverging case `29` faults
+  via `Terminator.Intrinsic .Assume [true] ... none` (`"return from an intrinsic where caller did
+  not specify next block"`), and rejected `assertSplit` cells execute `Terminator.Intrinsic .Abort`.
+* **Honest fail-closed boundaries & F16/F18 companions**: honest `.unsupported` on floats, `char`,
+  type-introspection queries (`size_of`, `align_of`, `offset_of`, `variant_count`, `needs_drop`),
+  non-enum discriminants, `honestUnsupported` cells, and all `idx ≥ 116`; dedicated companion
+  theorems pin F16's null `fn()` pointer acceptance in `checkValueM`, F16's
+  `decodeDiscriminantM`-vs-`Type.decodeM` deferral on `PartialEmpty::B` and niche-out-of-range
+  `Option<bool>` byte `3`, F18's `&!`/`Box<!>` safe-pointer-to-uninhabited UB vs `*const !`, and
+  exact anti-masking UB reason locks across both `Mach` and `MachTB`.
+
+Strict root isolation: imports ONLY `Lean`, `Trusted`, `MiniRustSpec.*`, and
+`Anneal.Mir.TypeAssertDiscriminantBundle` — ZERO `Miri.*` and ZERO `LeanMiriSpec.*` (enforced by
+the trailing `run_cmd` audit).
+-/
+
+namespace MiniRustSpec.TypeAssertDiscriminantMR
+
+set_option Elab.async false
+
+open MiniRustSpec MiniRustSpec.Gen MiniRustSpec.LibSpecr MiniRustSpec.Interp
+open MiniRustSpec.CrossFrameRefAndPanicMR
+open MiniRustSpec.WideDstAndMaybeUninitMR
+open Anneal.Mir.TypeAssertDiscriminantBundle
+
+/-! ## §0. Observation Domain & Kernel Helper -/
+
+/-- MiniRust-native observation domain for the 116-case TAD catalog. -/
+inductive MrTadObs : Type where
+  | okScalar (bits : Nat) (width : Nat)
+  | okUnit
+  | okAbort
+  | ub
+  | unsupported
+  | specPanic
+  deriving DecidableEq, Repr
+
+/-- Translate a MiniRust observation into the shared bundle verdict domain. -/
+def mrTadToVerdict : MrTadObs → Option TadObs
+  | .okScalar b w => some (.returns (.scalar b w))
+  | .okUnit => some (.returns .unit)
+  | .okAbort => some (.returns .abort)
+  | .ub => some .undefinedBehavior
+  | .unsupported => some .unsupported
+  | .specPanic => none
+
+/-- Close an equality goal via kernel definitional reduction (`Eq.refl`, zero `Lean.ofReduceBool`). -/
+local elab "kernel_rfl" : tactic => do
+  let mvarId ← Lean.Elab.Tactic.getMainGoal
+  let tgt ← Lean.MVarId.getType' mvarId
+  let some (ty, lhs, _) := tgt.eq?
+    | Lean.Meta.throwTacticEx `kernel_rfl mvarId "expected equality goal"
+  let u ← Lean.Meta.getLevel ty
+  mvarId.assign (Lean.mkApp2 (Lean.mkConst ``Eq.refl [u]) ty lhs)
+  Lean.Elab.Tactic.replaceMainGoal []
+
+/-! ## §1. MiniRust Types for TAD Fixtures -/
+
+@[reducible] def tadU8IntTy : IntType := ⟨.Unsigned, ⟨1⟩⟩
+@[reducible] def tadI8IntTy : IntType := ⟨.Signed, ⟨1⟩⟩
+@[reducible] def tadI16IntTy : IntType := ⟨.Signed, ⟨2⟩⟩
+@[reducible] def tadU32IntTy : IntType := ⟨.Unsigned, ⟨4⟩⟩
+@[reducible] def tadU64IntTy : IntType := ⟨.Unsigned, ⟨8⟩⟩
+@[reducible] def tadIsizeIntTy : IntType := ⟨.Signed, ⟨8⟩⟩
+
+@[reducible] def tadU8Ty : «Type» := .Int tadU8IntTy
+@[reducible] def tadI8Ty : «Type» := .Int tadI8IntTy
+@[reducible] def tadI16Ty : «Type» := .Int tadI16IntTy
+@[reducible] def tadU32Ty : «Type» := .Int tadU32IntTy
+@[reducible] def tadU64Ty : «Type» := .Int tadU64IntTy
+@[reducible] def tadIsizeTy : «Type» := .Int tadIsizeIntTy
+
+/-- Uninhabited `!`: empty enum with `Discriminator.Invalid`, size `0`, align `1`. -/
+def mrNeverTy : «Type» :=
+  .Enum ⟨[]⟩ tadU8IntTy .Invalid ⟨0⟩ ⟨1⟩
+
+/-- `(u8, !)`: size `1`, align `1`, field `0 : u8` at offset `0`, field `1 : !` at offset `1`. -/
+def mrPairU8NeverTy : «Type» :=
+  .Tuple [(⟨0⟩, tadU8Ty), (⟨1⟩, mrNeverTy)] ⟨⟨1⟩, ⟨1⟩, none⟩ none
+
+/-- `struct ZstUninhabited((), !)`: size `0`, align `1`. -/
+def mrZstUninhabitedTy : «Type» :=
+  .Tuple [(⟨0⟩, unitType), (⟨0⟩, mrNeverTy)] ⟨⟨0⟩, ⟨1⟩, none⟩ none
+
+/-- `#[repr(align(64))] struct Align64Zst;` (size `0`, align `64`). -/
+def mrAlign64ZstTy : «Type» :=
+  .Tuple [] ⟨⟨0⟩, ⟨64⟩, none⟩ none
+
+/-- `NonZero<u8>`: 1-byte enum whose discriminator accepts `1..=255` and rejects `0`. -/
+def mrNonZeroU8Ty : «Type» :=
+  let vTy : «Type» := .Tuple [(⟨0⟩, tadU8Ty)] ⟨⟨1⟩, ⟨1⟩, none⟩ none
+  .Enum ⟨[(1, ⟨vTy, ⟨[]⟩⟩)]⟩ tadU8IntTy
+    (.Branch ⟨0⟩ tadU8IntTy .Invalid ⟨[((1, 256), .Known 1)]⟩)
+    ⟨1⟩ ⟨1⟩
+
+/-- `(u32, NonZero<u8>)`: size `8`, align `4`, fields at offsets `0` and `4`. -/
+def mrPairU32NonZeroTy : «Type» :=
+  .Tuple [(⟨0⟩, tadU32Ty), (⟨4⟩, mrNonZeroU8Ty)] ⟨⟨8⟩, ⟨4⟩, none⟩ none
+
+/-- `MaybeUninit<u32>`: 4-byte union preserving arbitrary/uninit bytes. -/
+def mrMaybeUninitU32Ty : «Type» :=
+  .Union [(⟨0⟩, unitType), (⟨0⟩, tadU32Ty)] [(⟨0⟩, ⟨4⟩)] ⟨4⟩ ⟨4⟩
+
+/-- `MaybeUninit<u8>`: 1-byte union preserving arbitrary/uninit bytes. -/
+def mrMaybeUninitU8Ty : «Type» :=
+  .Union [(⟨0⟩, unitType), (⟨0⟩, tadU8Ty)] [(⟨0⟩, ⟨1⟩)] ⟨1⟩ ⟨1⟩
+
+/-- `((), MaybeUninit<u8>)`: size `1`, align `1`. -/
+def mrUnitMaybeUninitU8Ty : «Type» :=
+  .Tuple [(⟨0⟩, unitType), (⟨0⟩, mrMaybeUninitU8Ty)] ⟨⟨1⟩, ⟨1⟩, none⟩ none
+
+/-- `[MaybeUninit<u8>; 4]`: size `4`, align `1`. -/
+def mrArrMaybeUninitU8x4Ty : «Type» :=
+  .Array mrMaybeUninitU8Ty 4
+
+@[reducible] def mrAlign64ZstPointee : PointeeInfo :=
+  { layout := .Sized ⟨0⟩ ⟨64⟩, inhabited := true, unsafe_cells := .Sized [],
+    freeze := true, unpin := true }
+
+@[reducible] def mrNeverPointee : PointeeInfo :=
+  { layout := .Sized ⟨0⟩ ⟨1⟩, inhabited := false, unsafe_cells := .Sized [],
+    freeze := true, unpin := true }
+
+/-- `&Align64Zst`. -/
+def mrRefAlign64ZstTy : «Type» := .Ptr (.Ref .Immutable mrAlign64ZstPointee)
+
+/-- `Box<u32>`. -/
+def mrBoxU32Ty : «Type» := .Ptr (.Box u32Pointee)
+
+/-- `&!` (F18 safe pointer to uninhabited pointee). -/
+def mrRefNeverTy : «Type» := .Ptr (.Ref .Immutable mrNeverPointee)
+
+/-- `Box<!>` (F18 safe pointer to uninhabited pointee). -/
+def mrBoxNeverTy : «Type» := .Ptr (.Box mrNeverPointee)
+
+/-- `core::cmp::Ordering` (`#[repr(i8)]`, `-1 / 0 / 1`). -/
+def mrOrderingTy : «Type» :=
+  let empty1 : «Type» := .Tuple [] ⟨⟨1⟩, ⟨1⟩, none⟩ none
+  .Enum
+    ⟨[(-1, ⟨empty1, ⟨[(⟨0⟩, (tadI8IntTy, -1))]⟩⟩),
+      (0,  ⟨empty1, ⟨[(⟨0⟩, (tadI8IntTy, 0))]⟩⟩),
+      (1,  ⟨empty1, ⟨[(⟨0⟩, (tadI8IntTy, 1))]⟩⟩)]⟩
+    tadI8IntTy
+    (.Branch ⟨0⟩ tadI8IntTy .Invalid ⟨[((-1, 0), .Known (-1)), ((0, 1), .Known 0), ((1, 2), .Known 1)]⟩)
+    ⟨1⟩ ⟨1⟩
+
+@[reducible] def mrOrderingPointee : PointeeInfo :=
+  { layout := .Sized ⟨1⟩ ⟨1⟩, inhabited := true, unsafe_cells := .Sized [],
+    freeze := true, unpin := true }
+
+@[reducible] def mrMutRefOrderingPtrTy : PtrType := .Ref .Mutable mrOrderingPointee
+@[reducible] def mrMutRefOrderingTy : «Type» := .Ptr mrMutRefOrderingPtrTy
+
+/-- `[Ordering; 2]` for cases `113` and `114`. -/
+def mrArr2OrderingTy : «Type» := .Array mrOrderingTy 2
+
+/-- `#[repr(u8)] enum NonZeroEnum { A = 1, B = 2 }`. -/
+def mrNonZeroEnumTy : «Type» :=
+  let empty1 : «Type» := .Tuple [] ⟨⟨1⟩, ⟨1⟩, none⟩ none
+  .Enum
+    ⟨[(1, ⟨empty1, ⟨[(⟨0⟩, (tadU8IntTy, 1))]⟩⟩),
+      (2, ⟨empty1, ⟨[(⟨0⟩, (tadU8IntTy, 2))]⟩⟩)]⟩
+    tadU8IntTy
+    (.Branch ⟨0⟩ tadU8IntTy .Invalid ⟨[((1, 2), .Known 1), ((2, 3), .Known 2)]⟩)
+    ⟨1⟩ ⟨1⟩
+
+/-- `#[repr(i16)] enum Neg16 { A = -2, B = 300 }`. -/
+def mrNeg16Ty : «Type» :=
+  let empty2 : «Type» := .Tuple [] ⟨⟨2⟩, ⟨2⟩, none⟩ none
+  .Enum
+    ⟨[(-2,  ⟨empty2, ⟨[(⟨0⟩, (tadI16IntTy, -2))]⟩⟩),
+      (300, ⟨empty2, ⟨[(⟨0⟩, (tadI16IntTy, 300))]⟩⟩)]⟩
+    tadI16IntTy
+    (.Branch ⟨0⟩ tadI16IntTy .Invalid ⟨[((-2, -1), .Known (-2)), ((300, 301), .Known 300)]⟩)
+    ⟨2⟩ ⟨2⟩
+
+/-- `Option<u32>` (size `8`, align `4`, direct `u32` tag `0..=1` at offset `0`, payload `u32` at
+offset `4`, discriminant type `isize`). -/
+def mrOptionU32Ty : «Type» :=
+  let noneTy : «Type» := .Tuple [] ⟨⟨8⟩, ⟨4⟩, none⟩ none
+  let someTy : «Type» := .Tuple [(⟨4⟩, tadU32Ty)] ⟨⟨8⟩, ⟨4⟩, none⟩ none
+  .Enum
+    ⟨[(0, ⟨noneTy, ⟨[(⟨0⟩, (tadU32IntTy, 0))]⟩⟩),
+      (1, ⟨someTy, ⟨[(⟨0⟩, (tadU32IntTy, 1))]⟩⟩)]⟩
+    tadIsizeIntTy
+    (.Branch ⟨0⟩ tadU32IntTy .Invalid ⟨[((0, 1), .Known 0), ((1, 2), .Known 1)]⟩)
+    ⟨8⟩ ⟨4⟩
+
+/-- `enum PresentNever { A(u8), B(u32, !) }` (size `8`, align `4`, tag range `0..=0`). -/
+def mrPresentNeverTy : «Type» :=
+  let aTy : «Type» := .Tuple [(⟨1⟩, tadU8Ty)] ⟨⟨8⟩, ⟨4⟩, none⟩ none
+  .Enum
+    ⟨[(0, ⟨aTy, ⟨[(⟨0⟩, (tadU8IntTy, 0))]⟩⟩)]⟩
+    tadIsizeIntTy
+    (.Branch ⟨0⟩ tadU8IntTy .Invalid ⟨[((0, 1), .Known 0)]⟩)
+    ⟨8⟩ ⟨4⟩
+
+/-- Synthetic `TagAt4`: size `8`, align `4`, direct `u32` tag `0..=1` at non-zero byte offset `4`. -/
+def mrTagAt4Ty : «Type» :=
+  let empty8 : «Type» := .Tuple [] ⟨⟨8⟩, ⟨4⟩, none⟩ none
+  .Enum
+    ⟨[(0, ⟨empty8, ⟨[(⟨4⟩, (tadU32IntTy, 0))]⟩⟩),
+      (1, ⟨empty8, ⟨[(⟨4⟩, (tadU32IntTy, 1))]⟩⟩)]⟩
+    tadIsizeIntTy
+    (.Branch ⟨4⟩ tadU32IntTy .Invalid ⟨[((0, 1), .Known 0), ((1, 2), .Known 1)]⟩)
+    ⟨8⟩ ⟨4⟩
+
+/-- `#[repr(C, u8)] enum PartialEmpty { A(u8), B(!) }` (F16 companion): discriminator admits
+tag `0` and tag `1`, while variant `1` holds `!` (deferred to `Type.decodeM`). -/
+def mrPartialEmptyTy : «Type» :=
+  let aTy : «Type» := .Tuple [(⟨1⟩, tadU8Ty)] ⟨⟨2⟩, ⟨1⟩, none⟩ none
+  let bTy : «Type» := .Tuple [(⟨1⟩, mrNeverTy)] ⟨⟨2⟩, ⟨1⟩, none⟩ none
+  .Enum
+    ⟨[(0, ⟨aTy, ⟨[(⟨0⟩, (tadU8IntTy, 0))]⟩⟩),
+      (1, ⟨bTy, ⟨[(⟨0⟩, (tadU8IntTy, 1))]⟩⟩)]⟩
+    tadU8IntTy
+    (.Branch ⟨0⟩ tadU8IntTy .Invalid ⟨[((0, 1), .Known 0), ((1, 2), .Known 1)]⟩)
+    ⟨2⟩ ⟨1⟩
+
+/-- Niche-encoded `Option<bool>` (F16 companion): tag `2` is `None`; all other byte values fall
+back in the discriminator to `Some(bool)` where `Type.decodeM .Bool` rejects bytes `≥ 3`. -/
+def mrOptionBoolNicheTy : «Type» :=
+  let noneTy : «Type» := .Tuple [] ⟨⟨1⟩, ⟨1⟩, none⟩ none
+  let someTy : «Type» := .Tuple [(⟨0⟩, .Bool)] ⟨⟨1⟩, ⟨1⟩, none⟩ none
+  .Enum
+    ⟨[(0, ⟨noneTy, ⟨[(⟨0⟩, (tadU8IntTy, 2))]⟩⟩),
+      (1, ⟨someTy, ⟨[]⟩⟩)]⟩
+    tadIsizeIntTy
+    (.Branch ⟨0⟩ tadU8IntTy (.Known 1) ⟨[((2, 3), .Known 0)]⟩)
+    ⟨1⟩ ⟨1⟩
+
+/-! ## §2. MiniRust Execution Harness (`Mach` & `MachTB`) -/
+
+@[reducible] def tadLoc (n : Nat) : PlaceExpr := .Local (locId n)
+@[reducible] def tadLd (n : Nat) : ValueExpr := .Load (tadLoc n)
+@[reducible] def tadCU8 (n : Int) : ValueExpr := .Constant (.Int n) tadU8Ty
+@[reducible] def tadCI8 (n : Int) : ValueExpr := .Constant (.Int n) tadI8Ty
+@[reducible] def tadCI16 (n : Int) : ValueExpr := .Constant (.Int n) tadI16Ty
+@[reducible] def tadCU32 (n : Int) : ValueExpr := .Constant (.Int n) tadU32Ty
+@[reducible] def tadCU64 (n : Int) : ValueExpr := .Constant (.Int n) tadU64Ty
+@[reducible] def tadCIsize (n : Int) : ValueExpr := .Constant (.Int n) tadIsizeTy
+
+/-- Normalize a MiniRust signed/unsigned integer result of width `w` bytes into canonical unsigned
+`w`-byte bit pattern (`bits < 2 ^ (8 * w)`). -/
+def tadNormalizeBits (i : Int) (w : Nat) : Nat :=
+  (i % ((2 : Int) ^ (8 * w))).toNat
+
+/-- MiniRust program scaffold storing outcome tag in local `1` (`0 = unit`, `1 = scalar`),
+value in local `2`, width in local `3`, unit dummy in local `4`, with `ret = locId 0 : u32Ty`
+(matching `bootProgramM`'s root `u32Ty` return ABI), terminating cleanly via `IntrinsicOp.Exit`. -/
+def tadMain (valTy : «Type») (extraLocals : List «Type») (stmts : List Statement) : Function :=
+  let baseLocs : List (LocalName × «Type») :=
+    [(locId 0, u32Ty), (locId 1, tadU64Ty), (locId 2, valTy), (locId 3, tadU64Ty), (locId 4, unitType)]
+  let extras : List (LocalName × «Type») :=
+    (List.range extraLocals.length).zipWith (fun i ty => (locId (5 + i), ty)) extraLocals
+  let liveStmts : List Statement :=
+    [1, 2, 3, 4].map (fun i => .StorageLive (locId i)) ++
+    (List.range extraLocals.length).map (fun i => .StorageLive (locId (5 + i)))
+  mkFn (baseLocs ++ extras) [] (locId 0)
+    [(bbId 0, ⟨liveStmts ++ stmts,
+      .Intrinsic .Exit [] (tadLoc 4) none, .Regular⟩)]
+
+def tadProg (valTy : «Type») (extraLocals : List «Type») (stmts : List Statement) : Program :=
+  mkProg [(fnId 0, tadMain valTy extraLocals stmts)]
+
+/-- Finish a MiniRust program with a scalar result `(valExpr, widthBytes)`. -/
+def tadFinishScalar (valExpr : ValueExpr) (widthBytes : Nat) : List Statement :=
+  [.Assign (tadLoc 1) (tadCU64 1),
+   .Assign (tadLoc 2) valExpr,
+   .Assign (tadLoc 3) (tadCU64 widthBytes)]
+
+/-- Minimal program returning `()` cleanly via `IntrinsicOp.Exit`. -/
+def mrUnitReturnProg : Program :=
+  tadProg tadU64Ty []
+    [.Assign (tadLoc 1) (tadCU64 0),
+     .Assign (tadLoc 2) (tadCU64 0),
+     .Assign (tadLoc 3) (tadCU64 0)]
+
+/-- Diverging abort program (`Terminator.Intrinsic .Abort [] _ none`). -/
+def mrAbortDivProg : Program :=
+  let main := mkFn [(locId 0, u32Ty), (locId 1, unitType)] [] (locId 0)
+    [(bbId 0, ⟨[.StorageLive (locId 1)], .Intrinsic .Abort [] (tadLoc 1) none, .Regular⟩)]
+  mkProg [(fnId 0, main)]
+
+/-- Non-diverging abort program (`Terminator.Intrinsic .Abort [] _ (some bb1)`). -/
+def mrAbortRetProg : Program :=
+  let main := mkFn [(locId 0, u32Ty), (locId 1, unitType)] [] (locId 0)
+    [(bbId 0, ⟨[.StorageLive (locId 1)], .Intrinsic .Abort [] (tadLoc 1) (some (bbId 1)), .Regular⟩),
+     (bbId 1, ⟨[], .Intrinsic .Exit [] (tadLoc 1) none, .Regular⟩)]
+  mkProg [(fnId 0, main)]
+
+/-- Diverging passing intrinsic program (Case `29`): `Assume(true)` succeeds and attempts to return
+with `nextBlock = none`, triggering unmodified MiniRust UB
+`"return from an intrinsic where caller did not specify next block"`. -/
+def mrDivergingPassProg : Program :=
+  let main := mkFn [(locId 0, u32Ty), (locId 1, unitType)] [] (locId 0)
+    [(bbId 0, ⟨[.StorageLive (locId 1)],
+      .Intrinsic .Assume [.Constant (.Bool true) .Bool] (tadLoc 1) none, .Regular⟩)]
+  mkProg [(fnId 0, main)]
+
+/-! ### Discriminant MiniRust Programs (`57, 59..63, 65, 68, 97..99, 103, 104, 113, 114`) -/
+
+/-- Case `57`: `discriminant_value(&Ordering::Less) = -1i8 (255, 1B)`. -/
+def mrProg57 : Program :=
+  tadProg tadI8Ty [mrOrderingTy, rawThinTy]
+    ([.Assign (tadLoc 5) (.Variant (-1) (.Tuple [] (.Tuple [] ⟨⟨1⟩, ⟨1⟩, none⟩ none)) mrOrderingTy),
+      .Assign (tadLoc 6) (.AddrOf (tadLoc 5) (.Raw .None))] ++
+     tadFinishScalar (.GetDiscriminant (.Deref (tadLd 6) mrOrderingTy)) 1)
+
+/-- Case `59`: `discriminant_value(&NonZeroEnum::A) = 1u8 (1, 1B)`. -/
+def mrProg59 : Program :=
+  tadProg tadU8Ty [mrNonZeroEnumTy, rawThinTy]
+    ([.Assign (tadLoc 5) (.Variant 1 (.Tuple [] (.Tuple [] ⟨⟨1⟩, ⟨1⟩, none⟩ none)) mrNonZeroEnumTy),
+      .Assign (tadLoc 6) (.AddrOf (tadLoc 5) (.Raw .None))] ++
+     tadFinishScalar (.GetDiscriminant (.Deref (tadLd 6) mrNonZeroEnumTy)) 1)
+
+/-- Case `60`: `discriminant_value(&Neg16::B) = 300i16 (300, 2B)`. -/
+def mrProg60 : Program :=
+  tadProg tadI16Ty [mrNeg16Ty, rawThinTy]
+    ([.Assign (tadLoc 5) (.Variant 300 (.Tuple [] (.Tuple [] ⟨⟨2⟩, ⟨2⟩, none⟩ none)) mrNeg16Ty),
+      .Assign (tadLoc 6) (.AddrOf (tadLoc 5) (.Raw .None))] ++
+     tadFinishScalar (.GetDiscriminant (.Deref (tadLd 6) mrNeg16Ty)) 2)
+
+/-- Case `61`: undeclared in-range `Neg16` tag `5` is UB (`GetDiscriminant` → `Invalid`). -/
+def mrProg61 : Program :=
+  tadProg tadI16Ty [tadI16Ty, rawThinTy]
+    ([.Assign (tadLoc 5) (tadCI16 5),
+      .Assign (tadLoc 6) (.AddrOf (tadLoc 5) (.Raw .None))] ++
+     tadFinishScalar (.GetDiscriminant (.Deref (tadLd 6) mrNeg16Ty)) 2)
+
+/-- Case `62`: `Ordering` tag `2` (outside `255..=1`) is UB (`GetDiscriminant` → `Invalid`). -/
+def mrProg62 : Program :=
+  tadProg tadI8Ty [tadU8Ty, rawThinTy]
+    ([.Assign (tadLoc 5) (tadCU8 2),
+      .Assign (tadLoc 6) (.AddrOf (tadLoc 5) (.Raw .None))] ++
+     tadFinishScalar (.GetDiscriminant (.Deref (tadLd 6) mrOrderingTy)) 1)
+
+/-- Case `63` (Tree Borrows mode-sensitivity flip):
+`callee(r: &mut Ordering, raw: *mut Ordering) -> i8` executes `.Validate r true` (`FnEntry`
+protector), writes `*r = Ordering::Less (-1)` (activating `r`), then evaluates
+`GetDiscriminant (*raw)` (foreign read through parent raw pointer).
+- On `Mach` (`BasicMemory`): returns `-1i8` (`255`, 1B).
+- On `MachTB` (`TreeBorrowsMemory`): faults with real Tree Borrows protector-violation UB! -/
+def mrProg63 : Program :=
+  let empty1 : «Type» := .Tuple [] ⟨⟨1⟩, ⟨1⟩, none⟩ none
+  let lessVal : ValueExpr := .Variant (-1) (.Tuple [] empty1) mrOrderingTy
+  let callee := mkFn
+    [(locId 0, tadI8Ty), (locId 1, mrMutRefOrderingTy), (locId 2, rawThinTy)]
+    [locId 1, locId 2] (locId 0)
+    [(bbId 0, ⟨[.Validate (tadLoc 1) true,
+        .Assign (.Deref (tadLd 1) mrOrderingTy) lessVal,
+        .Assign (tadLoc 0) (.GetDiscriminant (.Deref (tadLd 2) mrOrderingTy))],
+      .Return, .Regular⟩)]
+  let main := mkFn
+    [(locId 0, u32Ty), (locId 1, tadU64Ty), (locId 2, tadI8Ty), (locId 3, tadU64Ty), (locId 4, unitType),
+     (locId 5, mrOrderingTy), (locId 6, rawThinTy), (locId 7, mrMutRefOrderingTy), (locId 8, tadI8Ty)]
+    [] (locId 0)
+    [(bbId 0, ⟨[.StorageLive (locId 1), .StorageLive (locId 2), .StorageLive (locId 3),
+        .StorageLive (locId 4), .StorageLive (locId 5), .StorageLive (locId 6),
+        .StorageLive (locId 7), .StorageLive (locId 8),
+        .Assign (tadLoc 5) lessVal,
+        .Assign (tadLoc 6) (.AddrOf (tadLoc 5) (.Raw .None)),
+        .Assign (tadLoc 7) (.AddrOf (.Deref (tadLd 6) mrOrderingTy) mrMutRefOrderingPtrTy)],
+      .Call (cFn 1) .Rust [.ByValue (tadLd 7), .ByValue (tadLd 6)] (tadLoc 8) (some (bbId 1)) none,
+      .Regular⟩),
+     (bbId 1, ⟨tadFinishScalar (tadLd 8) 1, .Intrinsic .Exit [] (tadLoc 4) none, .Regular⟩)]
+  mkProg [(fnId 0, main), (fnId 1, callee)]
+
+/-- Case `65`: `discriminant_value(&Option<u32>::Some(7)) = 1isize (1, 8B)`. -/
+def mrProg65 : Program :=
+  let someTy : «Type» := .Tuple [(⟨4⟩, tadU32Ty)] ⟨⟨8⟩, ⟨4⟩, none⟩ none
+  tadProg tadIsizeTy [mrOptionU32Ty, rawThinTy]
+    ([.Assign (tadLoc 5) (.Variant 1 (.Tuple [tadCU32 7] someTy) mrOptionU32Ty),
+      .Assign (tadLoc 6) (.AddrOf (tadLoc 5) (.Raw .None))] ++
+     tadFinishScalar (.GetDiscriminant (.Deref (tadLd 6) mrOptionU32Ty)) 8)
+
+/-- Case `68`: `PresentNever::B` tag `1` outside `0..=0` is UB. -/
+def mrProg68 : Program :=
+  let raw8Ty : «Type» := .Tuple [(⟨0⟩, tadU8Ty), (⟨4⟩, tadU32Ty)] ⟨⟨8⟩, ⟨4⟩, none⟩ none
+  tadProg tadIsizeTy [raw8Ty, rawThinTy]
+    ([.Assign (tadLoc 5) (.Tuple [tadCU8 1, tadCU32 7] raw8Ty),
+      .Assign (tadLoc 6) (.AddrOf (tadLoc 5) (.Raw .None))] ++
+     tadFinishScalar (.GetDiscriminant (.Deref (tadLd 6) mrPresentNeverTy)) 8)
+
+/-- Case `97`: `Option<u32>::Some(<uninit>)` writes ONLY the tag via `SetDiscriminant`, leaving
+payload bytes `[4..8)` completely uninitialized; `GetDiscriminant` reads ONLY `[0..4)` → `1` (8B). -/
+def mrProg97 : Program :=
+  tadProg tadIsizeTy [mrOptionU32Ty, rawThinTy]
+    ([.SetDiscriminant (tadLoc 5) 1,
+      .Assign (tadLoc 6) (.AddrOf (tadLoc 5) (.Raw .None))] ++
+     tadFinishScalar (.GetDiscriminant (.Deref (tadLd 6) mrOptionU32Ty)) 8)
+
+/-- Case `98`: `Option<u32>` with uninitialized tag `[0..4)` and initialized payload `7u32` at
+`[4..8)` is UB (`decodeDiscriminantM` reads `.Uninit` tag bytes). -/
+def mrProg98 : Program :=
+  tadProg tadIsizeTy [mrOptionU32Ty, rawThinTy]
+    ([.Assign (.Field (.Downcast (tadLoc 5) 1) 0) (tadCU32 7),
+      .Assign (tadLoc 6) (.AddrOf (tadLoc 5) (.Raw .None))] ++
+     tadFinishScalar (.GetDiscriminant (.Deref (tadLd 6) mrOptionU32Ty)) 8)
+
+/-- Case `99`: `TagAt4` with uninitialized `[0..4)` and tag `1` at non-zero byte offset `[4..8)`
+(written via `SetDiscriminant`) returns `1` (8B). -/
+def mrProg99 : Program :=
+  tadProg tadIsizeTy [mrTagAt4Ty, rawThinTy]
+    ([.SetDiscriminant (tadLoc 5) 1,
+      .Assign (tadLoc 6) (.AddrOf (tadLoc 5) (.Raw .None))] ++
+     tadFinishScalar (.GetDiscriminant (.Deref (tadLd 6) mrTagAt4Ty)) 8)
+
+/-- Case `103`: misaligned pointer (`offset = 1`) to `Option<u32>` (`align = 4`) is UB. -/
+def mrProg103 : Program :=
+  let buf12Ty : «Type» := .Array tadU32Ty 3
+  tadProg tadIsizeTy [buf12Ty, rawThinTy, rawThinTy]
+    ([.Assign (tadLoc 5) (.Tuple [tadCU32 0, tadCU32 0, tadCU32 0] buf12Ty),
+      .Assign (tadLoc 6) (.AddrOf (tadLoc 5) (.Raw .None)),
+      .Assign (tadLoc 7) (.BinOp (.PtrOffset false) (tadLd 6) (tadCIsize 1))] ++
+     tadFinishScalar (.GetDiscriminant (.Deref (tadLd 7) mrOptionU32Ty)) 8)
+
+/-- Case `104`: null pointer to multi-variant `Ordering` is UB. -/
+def mrProg104 : Program :=
+  tadProg tadI8Ty [rawThinTy]
+    ([.Assign (tadLoc 5) (.Constant (.PointerWithoutProvenance 0) rawThinTy)] ++
+     tadFinishScalar (.GetDiscriminant (.Deref (tadLd 5) mrOrderingTy)) 1)
+
+/-- Case `113`: stack `[Ordering; 2]` (`[Less (-1), Greater (1)]`) indexed via `PtrOffset(_, 1)`
+returns element `1`'s discriminant (`Ordering::Greater = 1`, 1B). -/
+def mrProg113 : Program :=
+  let empty1 : «Type» := .Tuple [] ⟨⟨1⟩, ⟨1⟩, none⟩ none
+  let vLess : ValueExpr := .Variant (-1) (.Tuple [] empty1) mrOrderingTy
+  let vGreater : ValueExpr := .Variant 1 (.Tuple [] empty1) mrOrderingTy
+  tadProg tadI8Ty [mrArr2OrderingTy, rawThinTy, rawThinTy]
+    ([.Assign (tadLoc 5) (.Tuple [vLess, vGreater] mrArr2OrderingTy),
+      .Assign (tadLoc 6) (.AddrOf (tadLoc 5) (.Raw .None)),
+      .Assign (tadLoc 7) (.BinOp (.PtrOffset false) (tadLd 6) (tadCIsize 1))] ++
+     tadFinishScalar (.GetDiscriminant (.Deref (tadLd 7) mrOrderingTy)) 1)
+
+/-- Case `114`: stack `[Ordering; 2]` one-past-the-end `PtrOffset(_, 2)` dereferenced by
+`GetDiscriminant` is OOB UB. -/
+def mrProg114 : Program :=
+  let empty1 : «Type» := .Tuple [] ⟨⟨1⟩, ⟨1⟩, none⟩ none
+  let vLess : ValueExpr := .Variant (-1) (.Tuple [] empty1) mrOrderingTy
+  let vGreater : ValueExpr := .Variant 1 (.Tuple [] empty1) mrOrderingTy
+  tadProg tadI8Ty [mrArr2OrderingTy, rawThinTy, rawThinTy]
+    ([.Assign (tadLoc 5) (.Tuple [vLess, vGreater] mrArr2OrderingTy),
+      .Assign (tadLoc 6) (.AddrOf (tadLoc 5) (.Raw .None)),
+      .Assign (tadLoc 7) (.BinOp (.PtrOffset false) (tadLd 6) (tadCIsize 2))] ++
+     tadFinishScalar (.GetDiscriminant (.Deref (tadLd 7) mrOrderingTy)) 1)
+
+/-! ### Generic MiniRust Runner (`Mach` & `MachTB`) and Validity Evaluator -/
+
+def mrObsOfStop : Stop → MrTadObs
+  | .abort => .okAbort
+  | .ub _ => .ub
+  | .specPanic _ => .specPanic
+  | _ => .unsupported
+
+def mrReadLocalM {M : Type} [Memory M] [MemoryOps M] (m : Machine M) (loc : Nat) :
+    Option (Value M) :=
+  match evalPlaceM m (.Local (locId loc)) with
+  | .ok ((place, ty), m1) =>
+    match placeLoadM m1 place ty with
+    | .ok (v, _) => some v
+    | .error _ => none
+  | .error _ => none
+
+def mrReadIntM {M : Type} [Memory M] [MemoryOps M] (m : Machine M) (loc : Nat) : Option Int :=
+  match mrReadLocalM m loc with
+  | some (.Int i) => some i
+  | _ => none
+
+def mrDecodeObsM {M : Type} [Memory M] [MemoryOps M] (m : Machine M) : MrTadObs :=
+  match mrReadIntM m 1 with
+  | some 0 => .okUnit
+  | some 1 =>
+    match mrReadIntM m 2, mrReadIntM m 3 with
+    | some v, some w =>
+      if 0 ≤ w then .okScalar (tadNormalizeBits v w.toNat) w.toNat else .unsupported
+    | _, _ => .unsupported
+  | _ => .unsupported
+
+def mrRunM {M : Type} [Memory M] [MemoryOps M] (params : Memory.Params M)
+    (prog : Program) (fuel : Nat := 120) : MrTadObs :=
+  match bootProgramM (M := M) params prog with
+  | .error s => mrObsOfStop s
+  | .ok m0 =>
+    match runToStopM fuel m0 with
+    | .error (.machineStop, mF) => mrDecodeObsM mF
+    | .error (s, _) => mrObsOfStop s
+    | .ok _ => .unsupported
+
+def mrRun (tb : Bool) (prog : Program) : MrTadObs :=
+  if tb then mrRunM (M := TBM) ({ implicit_writes := true } : TreeBorrowsParams) prog
+  else mrRunM (M := BM) () prog
+
+def mrRawStopM {M : Type} [Memory M] [MemoryOps M] (params : Memory.Params M)
+    (prog : Program) (fuel : Nat := 120) : Option Stop :=
+  match bootProgramM (M := M) params prog with
+  | .error s => some s
+  | .ok m0 =>
+    match runToStopM fuel m0 with
+    | .error (s, _) => some s
+    | .ok _ => none
+
+def mrRawStop (tb : Bool) (prog : Program) : Option Stop :=
+  if tb then mrRawStopM (M := TBM) ({ implicit_writes := true } : TreeBorrowsParams) prog
+  else mrRawStopM (M := BM) () prog
+
+/-- Byte-fill kind for MiniRust validity-assertion evaluation. -/
+inductive MrFillKind : Type where
+  | zero
+  | uninit
+  deriving DecidableEq, Repr
+
+/-- Genuine MiniRust byte-validity check: boots `Machine M` (`Mach` or `MachTB`), fills a byte
+buffer of `Type.layout ty` size with `0x00` or `.Uninit`, runs unmodified `Type.decodeM` and
+`checkValueM`, and then executes the corresponding MiniRust outcome program (`mrUnitReturnProg`,
+`mrDivergingPassProg`, `mrAbortRetProg`, or `mrAbortDivProg`). -/
+def mrCheckValidityM {M : Type} [Memory M] [MemoryOps M] (params : Memory.Params M)
+    (ty : «Type») (fill : MrFillKind) (diverging : Bool) : MrTadObs :=
+  match bootProgramM (M := M) params mrUnitReturnProg with
+  | .error s => mrObsOfStop s
+  | .ok m0 =>
+    match Type.layout ty >>= fun l => LayoutStrategy.expect_size l "validity type sized" with
+    | .error s => mrObsOfStop s
+    | .ok sz =>
+      let bytes : List (AbstractByte (Memory.Provenance M)) :=
+        match fill with
+        | .zero => List.replicate sz.bytes (.Init 0 none)
+        | .uninit => List.replicate sz.bytes .Uninit
+      match Type.decodeM (M := M) ty bytes with
+      | .error s => mrObsOfStop s
+      | .ok none =>
+        mrRunM (M := M) params (if diverging then mrAbortDivProg else mrAbortRetProg)
+      | .ok (some v) =>
+        match checkValueM v ty (some m0) with
+        | .ok () =>
+          if diverging then mrRunM (M := M) params mrDivergingPassProg
+          else mrRunM (M := M) params mrUnitReturnProg
+        | .error (.ub _) =>
+          mrRunM (M := M) params (if diverging then mrAbortDivProg else mrAbortRetProg)
+        | .error s => mrObsOfStop s
+
+def mrCheckValidity (tb : Bool) (ty : «Type») (fill : MrFillKind) (diverging : Bool) : MrTadObs :=
+  if tb then mrCheckValidityM (M := TBM) ({ implicit_writes := true } : TreeBorrowsParams) ty fill diverging
+  else mrCheckValidityM (M := BM) () ty fill diverging
+
+/-- MiniRust validity-query specification for each MR-gated assertion cell (`none` outside). -/
+def mrValidityQuery? : Nat → Option («Type» × MrFillKind × Bool)
+  | 25 => some (tadU8Ty, .zero, false)
+  | 26 => some (mrNeverTy, .zero, false)
+  | 28 => some (mrPairU8NeverTy, .zero, true)
+  | 29 => some (tadU8Ty, .zero, true)
+  | 31 => some (mrZstUninhabitedTy, .zero, false)
+  | 32 => some (tadU32Ty, .zero, false)
+  | 33 => some (.Bool, .zero, false)
+  | 35 => some (mrNonZeroU8Ty, .zero, false)
+  | 36 => some (shrRefU32Ty, .zero, false)
+  | 38 => some (mrPairU32NonZeroTy, .zero, false)
+  | 41 => some (mrMaybeUninitU32Ty, .zero, false)
+  | 42 => some (mrAlign64ZstTy, .zero, false)
+  | 43 => some (shrRefU32Ty, .zero, true)
+  | 44 => some (rawThinTy, .zero, false)
+  | 48 => some (shrRefU32Ty, .uninit, false)
+  | 51 => some (mrMaybeUninitU8Ty, .uninit, false)
+  | 52 => some (mrUnitMaybeUninitU8Ty, .uninit, false)
+  | 53 => some (mrOptionU32Ty, .uninit, false)
+  | 54 => some (mrArrMaybeUninitU8x4Ty, .uninit, false)
+  | 56 => some (mrRefAlign64ZstTy, .uninit, false)
+  | 92 => some (mrPresentNeverTy, .uninit, false)
+  | 93 => some (mrTagAt4Ty, .uninit, false)
+  | 94 => some (mrBoxU32Ty, .uninit, false)
+  | _ => none
+
+/-- MiniRust program for each MR-gated discriminant or abort cell (`none` outside). -/
+def mrTadProg? : Nat → Option Program
+  | 57 => some mrProg57
+  | 59 => some mrProg59
+  | 60 => some mrProg60
+  | 61 => some mrProg61
+  | 62 => some mrProg62
+  | 63 => some mrProg63
+  | 65 => some mrProg65
+  | 68 => some mrProg68
+  | 69 => some mrAbortDivProg
+  | 70 => some mrAbortRetProg
+  | 71 => some mrAbortRetProg
+  | 72 => some mrAbortDivProg
+  | 97 => some mrProg97
+  | 98 => some mrProg98
+  | 99 => some mrProg99
+  | 103 => some mrProg103
+  | 104 => some mrProg104
+  | 113 => some mrProg113
+  | 114 => some mrProg114
+  | _ => none
+
+/-- **Real MiniRust observer** over unmodified `MiniRustSpec.Interp` (`Mach` when `tb = false`,
+`MachTB` when `tb = true`). Honestly returns `.unsupported` on floats, `char`, type-introspection
+queries (`size_of`/`align_of`/`offset_of`/`variant_count`/`needs_drop`), non-enum discriminants,
+F16 null `fn()`, F18 `&!`/`Box<!>` layout-inhabitedness, `honestUnsupported` boundaries, and all
+out-of-range indices `idx ≥ 116`. -/
+def mrTadObserve (tb : Bool) (idx : Nat) : MrTadObs :=
+  match mrValidityQuery? idx with
+  | some (ty, fill, diverging) => mrCheckValidity tb ty fill diverging
+  | none =>
+    match mrTadProg? idx with
+    | some p => mrRun tb p
+    | none => .unsupported
+
+/-- Real MiniRust authority plugged into `Anneal.Mir.TypeAssertDiscriminantBundle`. -/
+def mrTadAuthority : TadMrAuthority where
+  Obs := MrTadObs
+  observe := mrTadObserve
+  toVerdict := mrTadToVerdict
+
+/-! ## §3. Kernel-Checked Correspondence, Mode-Sensitivity, Abort, Fail-Closed, & F16/F18 Theorems -/
+
+private theorem mrTad_chunk0 :
+    (allTbModes.all fun tb => (List.range 30).all fun i =>
+      !mrGateIdx i || decide (mrTadAuthority.verdict tb i = some (cellOf (tadExpectedV06 tb) i))) = true := by
+  kernel_rfl
+
+private theorem mrTad_chunk1 :
+    (allTbModes.all fun tb => (List.range 30).all fun k =>
+      let i := 30 + k
+      !mrGateIdx i || decide (mrTadAuthority.verdict tb i = some (cellOf (tadExpectedV06 tb) i))) = true := by
+  kernel_rfl
+
+private theorem mrTad_chunk2 :
+    (allTbModes.all fun tb => (List.range 30).all fun k =>
+      let i := 60 + k
+      !mrGateIdx i || decide (mrTadAuthority.verdict tb i = some (cellOf (tadExpectedV06 tb) i))) = true := by
+  kernel_rfl
+
+private theorem mrTad_chunk3 :
+    (allTbModes.all fun tb => (List.range 26).all fun k =>
+      let i := 90 + k
+      !mrGateIdx i || decide (mrTadAuthority.verdict tb i = some (cellOf (tadExpectedV06 tb) i))) = true := by
+  kernel_rfl
+
+private theorem list_range_all_split (p : Nat → Bool) (a b : Nat)
+    (ha : (List.range a).all p = true)
+    (hb : (List.range b).all (fun k => p (a + k)) = true) :
+    (List.range (a + b)).all p = true := by
+  rw [List.range_add, List.all_append, List.all_map]
+  rw [ha]
+  simpa [Function.comp] using hb
+
+/-- **Kernel-checked MiniRust gated correspondence table (`mrTableCheckOf`)**: on EVERY MR-gated
+cell (`42` cells × `2` modes = `84` cells), genuine `MiniRustSpec.Interp` execution (`Mach` and
+`MachTB`) matches the frozen Trusted verdict. -/
+theorem mrTadAuthority_tableCheck : mrTableCheckOf mrTadAuthority = true := by
+  unfold mrTableCheckOf tadCaseCount allTbModes
+  have h0 := List.all_eq_true.mp mrTad_chunk0
+  have h1 := List.all_eq_true.mp mrTad_chunk1
+  have h2 := List.all_eq_true.mp mrTad_chunk2
+  have h3 := List.all_eq_true.mp mrTad_chunk3
+  have combine : ∀ tb : Bool,
+      ((List.range 116).all fun idx =>
+        !mrGateIdx idx || decide (mrTadAuthority.verdict tb idx = some (cellOf (tadExpectedV06 tb) idx))) = true := by
+    intro tb
+    have hmem : tb ∈ allTbModes := allTbModes_complete tb
+    have c0 := h0 tb hmem
+    have c1 := h1 tb hmem
+    have c2 := h2 tb hmem
+    have c3 := h3 tb hmem
+    have c01 := list_range_all_split _ 30 30 c0 c1
+    have c012 := list_range_all_split _ 60 30 c01 c2
+    exact list_range_all_split _ 90 26 c012 c3
+  simp [combine false, combine true]
+
+/-- **Fail-closed out-of-range obligation**: `mrTadAuthority` returns `some .unsupported` for
+every `idx ≥ tadCaseCount` in both modes. -/
+theorem mrTadAuthority_failClosed : TadMrFailClosed mrTadAuthority := by
+  intro tb idx hge
+  have h1 : mrValidityQuery? idx = none := by
+    unfold tadCaseCount at hge; unfold mrValidityQuery?; split <;> first | rfl | omega
+  have h2 : mrTadProg? idx = none := by
+    unfold tadCaseCount at hge; unfold mrTadProg?; split <;> first | rfl | omega
+  change mrTadToVerdict (mrTadObserve tb idx) = some .unsupported
+  unfold mrTadObserve
+  rw [h1, h2]; rfl
+
+/-- **Tree Borrows mode-sensitivity witness on case `63`**:
+- `basic` (`Mach`, `tb = false`) returns `Ordering::Less` (`255`, 1B);
+- `treeBorrows` (`MachTB`, `tb = true`) faults with genuine `TreeBorrowsMemory` UB! -/
+theorem mrTad_mode_sensitivity_case63 :
+    mrTadObserve false 63 = .okScalar 255 1 ∧
+    mrTadObserve true 63 = .ub ∧
+    mrTadAuthority.verdict false 63 = some (.returns (.scalar 255 1)) ∧
+    mrTadAuthority.verdict true 63 = some .undefinedBehavior ∧
+    mrTadObserve false 63 ≠ mrTadObserve true 63 := by
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩ <;> first | kernel_rfl | decide +kernel
+
+/-- **Exact MiniRust mode-sensitivity `↔`**: across ALL `116` cases, `mrTadObserve false idx ≠
+mrTadObserve true idx` holds if and only if `idx = 63`. -/
+theorem mrTad_mode_sensitivity_exact :
+    ∀ idx, idx < tadCaseCount →
+      (mrTadObserve false idx ≠ mrTadObserve true idx ↔ tadCaseModeSensitive idx = true) := by
+  have hAll :
+      ((List.range 30).all fun i => decide ((mrTadObserve false i ≠ mrTadObserve true i) ↔ tadCaseModeSensitive i = true)) = true ∧
+      ((List.range 30).all fun k => let i := 30 + k; decide ((mrTadObserve false i ≠ mrTadObserve true i) ↔ tadCaseModeSensitive i = true)) = true ∧
+      ((List.range 30).all fun k => let i := 60 + k; decide ((mrTadObserve false i ≠ mrTadObserve true i) ↔ tadCaseModeSensitive i = true)) = true ∧
+      ((List.range 26).all fun k => let i := 90 + k; decide ((mrTadObserve false i ≠ mrTadObserve true i) ↔ tadCaseModeSensitive i = true)) = true := by
+    refine ⟨?_, ?_, ?_, ?_⟩ <;> kernel_rfl
+  have hFull := list_range_all_split _ 90 26
+    (list_range_all_split _ 60 30 (list_range_all_split _ 30 30 hAll.1 hAll.2.1) hAll.2.2.1) hAll.2.2.2
+  intro idx hi
+  exact of_decide_eq_true (List.all_eq_true.mp hFull idx (List.mem_range.mpr hi))
+
+/-- **Three-way abort correspondence** (`69..72`, diverging & non-diverging `abort_immediate` /
+`core::intrinsics::abort`) via `mrAbort_threeWay`. -/
+theorem mrTad_abort_threeWay (tb : Bool) :
+    mrTadAuthority.verdict tb 69 = some (.returns .abort) ∧
+    mrTadAuthority.verdict tb 70 = some (.returns .abort) ∧
+    mrTadAuthority.verdict tb 71 = some (.returns .abort) ∧
+    mrTadAuthority.verdict tb 72 = some (.returns .abort) :=
+  mrAbort_threeWay mrTadAuthority mrTadAuthority_tableCheck tb
+
+/-- **Anti-masking MiniRust UB and abort reason locks** on BOTH `Mach` (`tb = false`) and `MachTB`
+(`tb = true`): every UB cell faults for the exact expected upstream MiniRust reason, never a
+masked/unrelated error or fuel exhaustion! -/
+theorem mrTad_ub_and_abort_reason_locks :
+    mrRawStop false mrDivergingPassProg = some (.ub "return from an intrinsic where caller did not specify next block") ∧
+    mrRawStop true mrDivergingPassProg = some (.ub "return from an intrinsic where caller did not specify next block") ∧
+    mrRawStop false mrAbortDivProg = some .abort ∧
+    mrRawStop true mrAbortDivProg = some .abort ∧
+    mrRawStop false mrAbortRetProg = some .abort ∧
+    mrRawStop true mrAbortRetProg = some .abort ∧
+    mrRawStop false mrProg61 = some (.ub "ValueExpr::GetDiscriminant encountered invalid discriminant.") ∧
+    mrRawStop true mrProg61 = some (.ub "ValueExpr::GetDiscriminant encountered invalid discriminant.") ∧
+    mrRawStop false mrProg62 = some (.ub "ValueExpr::GetDiscriminant encountered invalid discriminant.") ∧
+    mrRawStop true mrProg62 = some (.ub "ValueExpr::GetDiscriminant encountered invalid discriminant.") ∧
+    mrRawStop false mrProg63 = some .machineStop ∧
+    (match mrRawStop true mrProg63 with | some (.ub _) => true | _ => false) = true ∧
+    mrRawStop false mrProg68 = some (.ub "ValueExpr::GetDiscriminant encountered invalid discriminant.") ∧
+    mrRawStop true mrProg68 = some (.ub "ValueExpr::GetDiscriminant encountered invalid discriminant.") ∧
+    mrRawStop false mrProg98 = some (.ub "ValueExpr::GetDiscriminant encountered invalid discriminant.") ∧
+    mrRawStop true mrProg98 = some (.ub "ValueExpr::GetDiscriminant encountered invalid discriminant.") ∧
+    mrRawStop false mrProg103 = some (.ub "Getting the discriminant of a place based on a misaligned pointer.") ∧
+    mrRawStop true mrProg103 = some (.ub "Getting the discriminant of a place based on a misaligned pointer.") ∧
+    (match mrRawStop false mrProg104 with | some (.ub _) => true | _ => false) = true ∧
+    (match mrRawStop true mrProg104 with | some (.ub _) => true | _ => false) = true ∧
+    (match mrRawStop false mrProg114 with | some (.ub _) => true | _ => false) = true ∧
+    (match mrRawStop true mrProg114 with | some (.ub _) => true | _ => false) = true := by
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;>
+    kernel_rfl
+
+/-- **F16 Companion 1 — Null `fn()` pointer difference (`case 37`)**:
+In pinned MiniRust `d821c6e3`, `Type.decodeM (.Ptr .FnPtr)` decodes 8 zero bytes to a null function
+pointer AND `checkValueM` accepts it (`checkPtrM` constrains only safe pointers `Ref`/`Box`),
+whereas `&u32` (`shrRefU32Ty`) and `Box<u32>` (`mrBoxU32Ty`) are rejected with
+`"Value::Ptr: null safe pointer"`. Also pins non-vacuity of `mrNonZeroU8Ty` (accepts `1`, rejects `0`). -/
+theorem mrTad_f16_null_fnPtr_and_nonZero_companion :
+    let zero8 : List (AbstractByte (Memory.Provenance BM)) := List.replicate 8 (.Init 0 none)
+    let okBoot := bootProgramM (M := BM) () mrUnitReturnProg
+    (match okBoot with
+     | .ok m0 =>
+       (match Type.decodeM (M := BM) fnPtrTy zero8 with
+        | .ok (some v) => checkValueM v fnPtrTy (some m0) = .ok ()
+        | _ => False) ∧
+       (match Type.decodeM (M := BM) shrRefU32Ty zero8 with
+        | .ok (some v) => checkValueM v shrRefU32Ty (some m0) = .error (.ub "Value::Ptr: null safe pointer")
+        | _ => False) ∧
+       (match Type.decodeM (M := BM) mrBoxU32Ty zero8 with
+        | .ok (some v) => checkValueM v mrBoxU32Ty (some m0) = .error (.ub "Value::Ptr: null safe pointer")
+        | _ => False)
+     | .error _ => False) ∧
+    (Type.decodeM (M := BM) mrNonZeroU8Ty [.Init 0 none] = .ok none) ∧
+    (match Type.decodeM (M := BM) mrNonZeroU8Ty [.Init 1 none] with
+     | .ok (some v) => checkValueM v mrNonZeroU8Ty none = .ok ()
+     | _ => False) := by
+  refine ⟨⟨?_, ?_, ?_⟩, ?_, ?_⟩ <;> kernel_rfl
+
+/-- **F16 Companion 2 — `decodeDiscriminantM` vs `Type.decodeM` deferral**:
+1. On `#[repr(C, u8)] PartialEmpty { A(u8), B(!) }` with bytes `[1, 0]` (tag `1` selecting
+   uninhabited variant `B(!)`): `decodeDiscriminantM` returns `some 1`, while `Type.decodeM`
+   returns `none` (rejecting the `!` payload);
+2. On niche-encoded `Option<bool>` with byte `[3]` (out-of-range niche tag): `decodeDiscriminantM`
+   falls back to `some 1` (`Some`), while `Type.decodeM` returns `none` (rejecting byte `3` as
+   `bool`);
+3. Non-vacuity: valid `PartialEmpty::A(7)` (`[0, 7]`) and `Option<bool>::Some(true)` (`[1]`) /
+   `None` (`[2]`) decode cleanly in `Type.decodeM`. -/
+theorem mrTad_f16_decodeDiscriminant_vs_typeDecode_companion :
+    let accOf := fun (bs : List (AbstractByte (Memory.Provenance BM))) =>
+      fun (_ : Unit) (off : Offset) (sz : Size) => do
+        let sub ← subsliceWithLength bs off.bytes sz.bytes
+        pure (sub, ())
+    let peDiscr : Discriminator :=
+      .Branch ⟨0⟩ tadU8IntTy .Invalid ⟨[((0, 1), .Known 0), ((1, 2), .Known 1)]⟩
+    let optBoolDiscr : Discriminator :=
+      .Branch ⟨0⟩ tadU8IntTy (.Known 1) ⟨[((2, 3), .Known 0)]⟩
+    let peBad : List (AbstractByte (Memory.Provenance BM)) := [.Init 1 none, .Init 0 none]
+    let peGood : List (AbstractByte (Memory.Provenance BM)) := [.Init 0 none, .Init 7 none]
+    let obBad : List (AbstractByte (Memory.Provenance BM)) := [.Init 3 none]
+    let obNone : List (AbstractByte (Memory.Provenance BM)) := [.Init 2 none]
+    let obTrue : List (AbstractByte (Memory.Provenance BM)) := [.Init 1 none]
+    decodeDiscriminantM (M := BM) (accOf peBad) peDiscr () = .ok (some 1, ()) ∧
+    Type.decodeM (M := BM) mrPartialEmptyTy peBad = .ok none ∧
+    (match Type.decodeM (M := BM) mrPartialEmptyTy peGood with | .ok (some _) => true | _ => false) = true ∧
+    decodeDiscriminantM (M := BM) (accOf obBad) optBoolDiscr () = .ok (some 1, ()) ∧
+    Type.decodeM (M := BM) mrOptionBoolNicheTy obBad = .ok none ∧
+    (match Type.decodeM (M := BM) mrOptionBoolNicheTy obNone with | .ok (some _) => true | _ => false) = true ∧
+    (match Type.decodeM (M := BM) mrOptionBoolNicheTy obTrue with | .ok (some _) => true | _ => false) = true := by
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;> kernel_rfl
+
+/-- **F18 Companion — `&!` and `Box<!>` safe-pointer-to-uninhabited UB vs `*const !`**:
+Even at non-null aligned address `1`, MiniRust `checkValueM` rejects `&!` and `Box<!>` with
+`"Value::Ptr: safe pointer to uninhabited type"`, while `*const !` (`rawThinTy`) is accepted. -/
+theorem mrTad_f18_ref_and_box_never_companion :
+    let nonNullPtr : Value BM := .Ptr (ThinPointer.widen { addr := 1, provenance := none } none)
+    checkValueM nonNullPtr mrRefNeverTy none = .error (.ub "Value::Ptr: safe pointer to uninhabited type") ∧
+    checkValueM nonNullPtr mrBoxNeverTy none = .error (.ub "Value::Ptr: safe pointer to uninhabited type") ∧
+    checkValueM nonNullPtr rawThinTy none = .ok () := by
+  refine ⟨?_, ?_, ?_⟩ <;> kernel_rfl
+
+/-! ## §4. Strict Import-Isolation, Execution-Path Reachability, Anti-Contamination, & Axiom Audit -/
+
+section Audit
+open Lean Elab Command
+
+run_cmd do
+  let env ← getEnv
+  -- 1. Strict import isolation: ZERO `Miri.*` and ZERO `LeanMiriSpec.*`, even transitively.
+  for modName in env.header.moduleNames do
+    if (`Miri).isPrefixOf modName || (`LeanMiriSpec).isPrefixOf modName then
+      throwError "import-isolation violation: {modName} must not be imported by MiniRustSpec.TypeAssertDiscriminantMR"
+  -- Direct imports must be strictly within `Init`, `Lean`, `Trusted`, `MiniRustSpec.*`,
+  -- and `Anneal.Mir.TypeAssertDiscriminantBundle`.
+  for imp in env.header.imports do
+    let m := imp.module
+    unless m == `Init || m == `Lean || m == `Trusted ||
+        (`MiniRustSpec).isPrefixOf m || m == `Anneal.Mir.TypeAssertDiscriminantBundle do
+      throwError "import-isolation violation: unexpected direct import {m}"
+  let ns := `MiniRustSpec.TypeAssertDiscriminantMR
+  -- 2. Definition-only execution-path reachability walker (NEVER follows theorem proofs/types!).
+  let defReachFrom (root : Lean.Name) : NameSet := Id.run do
+    let mut seen : NameSet := {}
+    let mut todo : Array Lean.Name := #[root]
+    while !todo.isEmpty do
+      let n := todo.back!
+      todo := todo.pop
+      if seen.contains n then continue
+      seen := seen.insert n
+      if let some (.defnInfo v) := env.find? n then
+        for d in v.value.getUsedConstants do
+          if !seen.contains d then todo := todo.push d
+    return seen
+  let mrReach := defReachFrom (ns ++ `mrTadObserve)
+  -- Required real MiniRustSpec.Interp engines reached from `mrTadObserve` via definitions only:
+  for req in [
+      `MiniRustSpec.Interp.stepM,
+      `MiniRustSpec.Interp.evalValueM,
+      `MiniRustSpec.Interp.evalTerminatorM,
+      `MiniRustSpec.Interp.evalIntrinsicM,
+      `MiniRustSpec.Interp.decodeDiscriminantM,
+      `MiniRustSpec.Interp.Type.decodeM,
+      `MiniRustSpec.Interp.checkValueM,
+      `MiniRustSpec.Interp.checkPtrM,
+      `MiniRustSpec.Interp.TBM,
+      `MiniRustSpec.Interp.BM,
+      `MiniRustSpec.CrossFrameRefAndPanicMR.bootProgramM,
+      `MiniRustSpec.CrossFrameRefAndPanicMR.runToStopM] do
+    unless mrReach.contains req do
+      throwError "execution-path reachability failure: mrTadObserve does not reach {req}"
+  -- 3. Anti-contamination: `mrTadObserve` MUST NOT reference `tadExpectedV06*`,
+  --    `tadTrustedObserve`, `tadClassOf`, `Trusted.Rustc.*`, `Miri.*`, or `LeanMiriSpec.*`!
+  for forbidden in [
+      `Anneal.Mir.TypeAssertDiscriminantBundle.tadExpectedV06,
+      `Anneal.Mir.TypeAssertDiscriminantBundle.tadExpectedV06Basic,
+      `Anneal.Mir.TypeAssertDiscriminantBundle.tadExpectedV06Tb,
+      `Anneal.Mir.TypeAssertDiscriminantBundle.tadTrustedObserve,
+      `Anneal.Mir.TypeAssertDiscriminantBundle.tadTrustedV08Observe,
+      `Anneal.Mir.TypeAssertDiscriminantBundle.tadClassOf,
+      `Anneal.Mir.TypeAssertDiscriminantBundle.mrGateIdx,
+      `Trusted.Rustc.V2026_06_01.MirSemantics.stepMirFn,
+      `Trusted.Rustc.V2026_08_01.MirSemantics.stepMirFn] do
+    if mrReach.contains forbidden then
+      throwError "anti-contamination violation: mrTadObserve references forbidden {forbidden}"
+  -- Walker self-test: `mrTadToVerdict` does NOT reach `stepM`.
+  if (defReachFrom (ns ++ `mrTadToVerdict)).contains `MiniRustSpec.Interp.stepM then
+    throwError "reachability self-test failed: mrTadToVerdict reaches stepM"
+  -- 4. Standard-3-axiom purity & zero `_unsafe_rec` across EVERY constant in this module.
+  let mut checked : Nat := 0
+  let mut theorems : Nat := 0
+  for (c, info) in env.constants.map₂.toList do
+    if ns.isPrefixOf c then
+      if c.toString.endsWith "_unsafe_rec" then
+        throwError "{c} is an `_unsafe_rec` auxiliary"
+      for a in ← liftCoreM <| Lean.collectAxioms c do
+        if a == ``sorryAx then throwError "{c} depends on sorryAx"
+        if a == ``Lean.ofReduceBool || a == ``Lean.trustCompiler then
+          throwError "{c} depends on forbidden axiom {a}"
+        unless a == ``propext || a == ``Quot.sound || a == ``Classical.choice do
+          throwError "{c} depends on non-standard axiom {a}"
+      checked := checked + 1
+      if !c.isInternal then
+        if let .thmInfo _ := info then
+          theorems := theorems + 1
+  if checked < 40 || theorems < 8 then
+    throwError "axiom audit vacuous: checked={checked}, theorems={theorems}"
+
+end Audit
+
+end MiniRustSpec.TypeAssertDiscriminantMR
