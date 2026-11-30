@@ -53,19 +53,29 @@ combinators for `Trusted.Rustc.V2026_06_01.MirSemantics` and
    ambient-memory insensitivity refutations, and `VacuityClass` negative
    controls.
 5. **Fail-closed adequacy hardening**:
-   - `v2026ConcreteExecModel` rejects unresolved external calls, reports only
-     genuine `FailureKind.ub` of an existing body as `faultsUB`, and treats
-     unwind/abort memories as unobservable;
-   - `RootEntryMemory` forbids an undeclared callee table hidden in `mem₀`;
-   - `ConcreteRefuteWitness.PostDiscriminatingAt` / `.GenuineFault` and
-     `DualPolarWitness.PostAdequate` / `.Realistic` separate bundles that
-     genuinely certify postcondition adequacy from ones that exist even for
-     tautological or output-blind postconditions;
-   - `AmbientFrameExactOn` certifies that EVERY observable ambient corruption is
-     rejected (`veil#226` subtly weakened frame predicates);
+   - `v2026ConcreteExecModelWithUnsafe` / `v2026ConcreteExecModel` reject
+     malformed `prog.callees` and unresolved external calls, enforce
+     `retMatchesCalleeReturnTy` in `returnValid`, model `unsafe fn` `safetyPre`
+     gating on `BodyRefutesUB` (distinguishing caller misuse from genuine UB),
+     report only genuine `FailureKind.ub` of an existing body as `faultsUB`, and
+     treat unwind/abort memories as unobservable;
+   - `RootEntryMemory` and `RootEntryMemoryFor body mem` forbid undeclared
+     callees, `rootUnwindCeiling = false` (preventing safe panics from turning
+     into fake UB), smuggled `fnPtrs`/`traitImpls`, colliding borrow tags,
+     pre-existing borrows of root locals, and colliding global allocation IDs;
+   - `ConcreteRefuteWitness.PostDiscriminatingAt`, `.MutantBacked`,
+     `.GenuineFault`, and `DualPolarWitness.StronglyPostAdequate` close the
+     `.ambientFrame` same-body / ill-formed-body bypass and guarantee
+     `bodyMut.wellFormed = true ∧ bodyMut ≠ bodyGood`;
+   - `AmbientFrameExactOn` and `AmbientFrameNonVacuousExactOn` certify
+     universal observable-frame exactness while blocking vacuous `pre := False`,
+     `post := False`, constant `obs`, and return-value-blind frame specs
+     (`veil#226`);
    - `ConcreteRun`, `collectHeadsSteps` / `collectHeadsToEnd`, `LoopInvClause`,
-     `LoopInvMaintained`, and `LoopInvViolation` model genuine loop-head
-     invariants over reachable intermediate machine states (`kani#5238`).
+     `LoopHeadVisited`, `LoopHeadVisitedTwice`, `LoopInvMaintained`,
+     `LoopInvNonVacuouslyMaintained`, `ConjoinLoopInvs`, and `LoopInvViolation`
+     model genuine, non-vacuous loop-head invariants over reachable
+     intermediate root-frame machine states (`kani#5238`).
 -/
 
 namespace Anneal.Diag.ConcreteRefuteV2026
@@ -1642,19 +1652,70 @@ noncomputable def CratePreInhabited (itemPreOk : CrateItemEntry → Prop)
     (c : CrateClaim) : Prop :=
   c.items ≠ [] ∧ AllItemsAt (fun _ item => itemPreOk item) c.items
 
-/-- Root-frame memory admissibility: prevents smuggling a foreign `activeCallee`,
-suspended `callStack`, unclosed `activeProtectors`, or a pre-linked callee code
-table into a root `CapturedMir` entry state.
+/-- Check that every body in `bs` satisfies `CapturedMir.wellFormed` via
+`List.foldr` (zero `._unsafe_rec`). -/
+def allBodiesWellFormed (bs : List CapturedMir) : Bool :=
+  bs.foldr (fun b rest => b.wellFormed && rest) true
 
-`initMachineStateWithMemoryAndCallees body args mem callees` keeps `mem.callees`
-whenever the declared `callees` list is `[]`, so without `mem.callees = []` a
-witness declared against `callees := []` could resolve `TerminatorKind.call`
-through an undeclared callee table hidden inside `mem₀` (a spurious, unrealistic
-counterexample or admission). With `mem.callees = []` the effective callee
-table of every witness is exactly its declared `callees` parameter. -/
+/-- Check whether `target` equals any `Nat` in `xs` via `List.foldr`. -/
+def hasNat (target : Nat) (xs : List Nat) : Bool :=
+  xs.foldr (fun x rest => Nat.beq x target || rest) false
+
+/-- Root-entry Tree Borrows table consistency via `List.foldl` (zero
+`._unsafe_rec`): every entry has `tag < nextTag` (preventing fresh-tag
+collisions when the body creates references), sits at root frame depth `0`
+(since `callStack = []`), and carries a pairwise-distinct tag. -/
+def borrowsWellFormed (borrows : List BorrowEntry) (nextTag : Nat) : Bool :=
+  (borrows.foldl
+    (fun (st : Bool × List Nat) (b : BorrowEntry) =>
+      let ok := st.1 &&
+        Nat.blt b.tag nextTag &&
+        Nat.beq b.targetFrameDepth 0 &&
+        !(hasNat b.tag st.2)
+      (ok, b.tag :: st.2))
+    (true, [])).1
+
+/-- Root-frame borrow disjointness: caller-owned referent slots live at
+`targetLocal ≥ nLocals` (matching `Memory.callerLocals` indexing), preventing
+an entry `Memory` from smuggling pre-existing borrows targeting the root
+function's own unallocated stack locals `0 .. nLocals - 1`. -/
+def borrowsDisjointFromRootLocals (borrows : List BorrowEntry) (nLocals : Nat) : Bool :=
+  borrows.foldr (fun b rest => Nat.ble nLocals b.targetLocal && rest) true
+
+/-- Root-entry global allocation table consistency via `List.foldl` (zero
+`._unsafe_rec`): every allocation has `allocId < nextAllocId` and pairwise
+distinct `allocId`s. -/
+def globalsWellFormed (globals : List CapturedAllocation) (nextAllocId : Nat) : Bool :=
+  (globals.foldl
+    (fun (st : Bool × List Nat) (g : CapturedAllocation) =>
+      let ok := st.1 && Nat.blt g.allocId nextAllocId && !(hasNat g.allocId st.2)
+      (ok, g.allocId :: st.2))
+    (true, [])).1
+
+/-- Root-frame memory admissibility: prevents smuggling a foreign `activeCallee`,
+suspended `callStack`, unclosed `activeProtectors`, an undeclared `callees`
+table, a cleared `rootUnwindCeiling` (which turns defined root panics into
+spurious `.faulted .ub`!), pre-seeded `fnPtrs`, colliding `borrows`/`nextTag`,
+or colliding `globals`/`nextAllocId` into a root `CapturedMir` entry state. -/
 def RootEntryMemory (mem : Memory) : Prop :=
-  mem.activeCallee = none ∧ mem.callStack = [] ∧ mem.activeProtectors = [] ∧
-  mem.callees = []
+  mem.activeCallee = none ∧
+  mem.callStack = [] ∧
+  mem.activeProtectors = [] ∧
+  mem.callees = [] ∧
+  mem.rootUnwindCeiling = true ∧
+  mem.fnPtrs = [] ∧
+  borrowsWellFormed mem.borrows mem.nextTag = true ∧
+  globalsWellFormed mem.globals mem.nextAllocId = true
+
+/-- Body-relative root-frame memory admissibility: extends `RootEntryMemory`
+with exact `traitImpls` matching `body.traitImpls` (preventing smuggled trait
+impls when `callees = []`) and caller-local disjointness
+(`targetLocal ≥ body.localDecls.length`). -/
+def RootEntryMemoryFor (body : CapturedMir) (mem : Memory) : Prop :=
+  RootEntryMemory mem ∧
+  mem.traitImpls = body.traitImpls ∧
+  borrowsDisjointFromRootLocals mem.borrows
+    (Trusted.Sequence.length body.localDecls) = true
 
 /-- Under `RootEntryMemory`, the callee code table of the initial machine state
 is exactly the declared `callees` list. -/
@@ -1664,14 +1725,34 @@ theorem rootEntryMemory_effective_callees
     (initMachineStateWithMemoryAndCallees body args mem callees).memory.callees =
       callees := by
   cases callees with
-  | nil => exact hRoot.2.2.2
+  | nil => exact hRoot.2.2.2.1
   | cons _ _ => rfl
 
+/-- Under `RootEntryMemoryFor body`, the trait-impl table of the initial machine
+state is always `body.traitImpls` regardless of whether `callees` is empty. -/
+theorem rootEntryMemoryFor_effective_traitImpls
+    {body : CapturedMir} {callees : List CapturedMir} {args : List Value}
+    {mem : Memory} (hRoot : RootEntryMemoryFor body mem) :
+    (initMachineStateWithMemoryAndCallees body args mem callees).memory.traitImpls =
+      body.traitImpls := by
+  cases callees with
+  | nil => exact hRoot.2.1
+  | cons _ _ => rfl
+
+/-- `initMemoryOfBody body` satisfies `RootEntryMemoryFor body` whenever
+`body.allocations` has well-formed unique `allocId`s below its length. -/
+theorem rootEntryMemoryFor_initMemoryOfBody
+    {body : CapturedMir}
+    (hGlobals : globalsWellFormed body.allocations
+      (Trusted.Sequence.length body.allocations) = true) :
+    RootEntryMemoryFor body (initMemoryOfBody body) :=
+  ⟨⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, hGlobals⟩, rfl, rfl⟩
+
 /-- `Coins`-style positive concrete specification instantiation witness:
-concrete structurally valid `(args, mem₀)` satisfies `pre` (with clean root
-frame and type-valid arguments), real `V2026_06_01` execution reaches normal
-return `(retVal, mem₁)` along `trace`, and `post` accepts
-`(args, mem₀, retVal, mem₁)`. -/
+concrete structurally valid `(args, mem₀)` satisfies `pre` (with well-formed
+`body` and `callees`, body-admissible root frame, and type-valid arguments),
+real `V2026_06_01` execution reaches normal return `(retVal, mem₁)` along
+`trace`, and `post` accepts `(args, mem₀, retVal, mem₁)`. -/
 structure ConcreteAdmitWitness
     (body : CapturedMir) (callees : List CapturedMir)
     (pre : List Value → Memory → Prop)
@@ -1683,9 +1764,10 @@ structure ConcreteAdmitWitness
   mem₁ : Memory
   trace : List (Event MirEffect)
   h_wf : body.wellFormed = true
+  h_callees_wf : allBodiesWellFormed callees = true
   h_arity : Trusted.Sequence.length args = body.argCount
   h_args_ty : argsMatchCalleeParamTys body args
-  h_root : RootEntryMemory mem₀
+  h_root : RootEntryMemoryFor body mem₀
   h_pre : pre args mem₀
   h_exec : execMirConcreteWithCallees fuel body callees args mem₀ =
     .returned retVal mem₁ trace
@@ -1698,6 +1780,9 @@ def ConcreteAdmitWitness.ofStateless
     (fuel : Nat) (args : List Value)
     (retVal : Value) (mem₁ : Memory) (trace : List (Event MirEffect))
     (h_wf : body.wellFormed = true)
+    (h_callees_wf : allBodiesWellFormed callees = true)
+    (h_globals_wf : globalsWellFormed body.allocations
+      (Trusted.Sequence.length body.allocations) = true)
     (h_arity : Trusted.Sequence.length args = body.argCount)
     (h_args_ty : argsMatchCalleeParamTys body args)
     (h_pre : pre args)
@@ -1713,9 +1798,10 @@ def ConcreteAdmitWitness.ofStateless
   mem₁ := mem₁
   trace := trace
   h_wf := h_wf
+  h_callees_wf := h_callees_wf
   h_arity := h_arity
   h_args_ty := h_args_ty
-  h_root := ⟨rfl, rfl, rfl, rfl⟩
+  h_root := rootEntryMemoryFor_initMemoryOfBody h_globals_wf
   h_pre := h_pre
   h_exec := (execMirConcreteStatelessWithCallees_eq_withCallees fuel body callees args).symm.trans h_exec
   h_post := h_post
@@ -1735,6 +1821,7 @@ def ConcreteAdmitWitness.weakenPost
   mem₁ := w.mem₁
   trace := w.trace
   h_wf := w.h_wf
+  h_callees_wf := w.h_callees_wf
   h_arity := w.h_arity
   h_args_ty := w.h_args_ty
   h_root := w.h_root
@@ -1742,9 +1829,9 @@ def ConcreteAdmitWitness.weakenPost
   h_exec := w.h_exec
   h_post := hImp w.args w.mem₀ w.retVal w.mem₁ w.h_pre w.h_post
 
-/-- Ambient-state perturbation witness (`veil#226`): holding valid `(args, mem₀)`
-and return value `retVal` fixed, `post` accepts `mem₁` and rejects corrupted
-ambient memory `mem₁' ≠ mem₁`. -/
+/-- Ambient-state perturbation witness (`veil#226`): holding root-admissible
+`(args, mem₀)` and return value `retVal` fixed, `post` accepts `mem₁` and
+rejects corrupted ambient memory `mem₁' ≠ mem₁`. -/
 structure AmbientFrameRefuteWitness
     (pre : List Value → Memory → Prop)
     (post : List Value → Memory → Value → Memory → Prop) : Type where
@@ -1753,20 +1840,25 @@ structure AmbientFrameRefuteWitness
   retVal : Value
   mem₁ : Memory
   mem₁' : Memory
+  h_root : RootEntryMemory mem₀
   h_pre : pre args mem₀
   h_ok : post args mem₀ retVal mem₁
   h_mem_ne : mem₁' ≠ mem₁
   h_bad : ¬ post args mem₀ retVal mem₁'
 
 /-- Build an `AmbientFrameRefuteWitness` directly from a clean baseline
-`ConcreteAdmitWitness` and an ambient-corrupting mutant returning the exact same
-`retVal` with violating post-memory `mem₁'`. -/
+`ConcreteAdmitWitness` and a well-formed ambient-corrupting mutant returning
+the exact same `retVal` with violating post-memory `mem₁'`. -/
 def AmbientFrameRefuteWitness.ofMutantBodies
     {bodyGood bodyMut : CapturedMir} {callees : List CapturedMir}
     {pre : List Value → Memory → Prop}
     {post : List Value → Memory → Value → Memory → Prop}
     (wGood : ConcreteAdmitWitness bodyGood callees pre post)
     {fuelMut : Nat} {mem₁' : Memory} {trMut : List (Event MirEffect)}
+    (_hWfMut : bodyMut.wellFormed = true)
+    (_hArityMut : Trusted.Sequence.length wGood.args = bodyMut.argCount)
+    (_hArgsTyMut : argsMatchCalleeParamTys bodyMut wGood.args)
+    (_hRootMut : RootEntryMemoryFor bodyMut wGood.mem₀)
     (_hExecMut : execMirConcreteWithCallees fuelMut bodyMut callees wGood.args wGood.mem₀ =
       .returned wGood.retVal mem₁' trMut)
     (hBad : ¬ post wGood.args wGood.mem₀ wGood.retVal mem₁') :
@@ -1776,14 +1868,15 @@ def AmbientFrameRefuteWitness.ofMutantBodies
   retVal := wGood.retVal
   mem₁ := wGood.mem₁
   mem₁' := mem₁'
+  h_root := wGood.h_root.1
   h_pre := wGood.h_pre
   h_ok := wGood.h_post
   h_mem_ne := fun hEq => hBad (hEq ▸ wGood.h_post)
   h_bad := hBad
 
 /-- `BMC-Agent`-style negative concrete counterexample witness against a locked
-contract `(pre, post)` over a mutated/faulty `V2026_06_01` body or an ambient
-memory perturbation. -/
+contract `(pre, post)` over a well-formed mutated/faulty `V2026_06_01` body or
+an abstract ambient-memory perturbation. -/
 inductive ConcreteRefuteWitness
     (bodyMut : CapturedMir) (callees : List CapturedMir)
     (pre : List Value → Memory → Prop)
@@ -1793,9 +1886,10 @@ inductive ConcreteRefuteWitness
       (fuel : Nat) (args : List Value) (mem₀ : Memory)
       (retVal' : Value) (mem₁' : Memory) (trace : List (Event MirEffect))
       (h_wf : bodyMut.wellFormed = true)
+      (h_callees_wf : allBodiesWellFormed callees = true)
       (h_arity : Trusted.Sequence.length args = bodyMut.argCount)
       (h_args_ty : argsMatchCalleeParamTys bodyMut args)
-      (h_root : RootEntryMemory mem₀)
+      (h_root : RootEntryMemoryFor bodyMut mem₀)
       (h_pre : pre args mem₀)
       (h_exec : execMirConcreteWithCallees fuel bodyMut callees args mem₀ =
         .returned retVal' mem₁' trace)
@@ -1805,9 +1899,10 @@ inductive ConcreteRefuteWitness
       (fuel : Nat) (args : List Value) (mem₀ : Memory)
       (fk : FailureKind) (trace : List (Event MirEffect))
       (h_wf : bodyMut.wellFormed = true)
+      (h_callees_wf : allBodiesWellFormed callees = true)
       (h_arity : Trusted.Sequence.length args = bodyMut.argCount)
       (h_args_ty : argsMatchCalleeParamTys bodyMut args)
-      (h_root : RootEntryMemory mem₀)
+      (h_root : RootEntryMemoryFor bodyMut mem₀)
       (h_pre : pre args mem₀)
       (h_exec : execMirConcreteWithCallees fuel bodyMut callees args mem₀ =
         .faulted fk trace)
@@ -1816,9 +1911,10 @@ inductive ConcreteRefuteWitness
       (fuel : Nat) (args : List Value) (mem₀ : Memory)
       (trace : List (Event MirEffect))
       (h_wf : bodyMut.wellFormed = true)
+      (h_callees_wf : allBodiesWellFormed callees = true)
       (h_arity : Trusted.Sequence.length args = bodyMut.argCount)
       (h_args_ty : argsMatchCalleeParamTys bodyMut args)
-      (h_root : RootEntryMemory mem₀)
+      (h_root : RootEntryMemoryFor bodyMut mem₀)
       (h_pre : pre args mem₀)
       (h_exec : execMirConcreteWithCallees fuel bodyMut callees args mem₀ =
         .panicked trace)
@@ -1827,14 +1923,37 @@ inductive ConcreteRefuteWitness
       (fuel : Nat) (args : List Value) (mem₀ : Memory)
       (trace : List (Event MirEffect))
       (h_wf : bodyMut.wellFormed = true)
+      (h_callees_wf : allBodiesWellFormed callees = true)
       (h_arity : Trusted.Sequence.length args = bodyMut.argCount)
       (h_args_ty : argsMatchCalleeParamTys bodyMut args)
-      (h_root : RootEntryMemory mem₀)
+      (h_root : RootEntryMemoryFor bodyMut mem₀)
       (h_pre : pre args mem₀)
       (h_exec : execMirConcreteWithCallees fuel bodyMut callees args mem₀ =
         .aborted trace)
-  /-- Ambient-state perturbation witness holding `retVal` fixed. -/
+  /-- Abstract ambient-state perturbation witness holding `retVal` fixed
+  (not backed by a `bodyMut` MIR run; see `ConcreteRefuteWitness.MutantBacked`). -/
   | ambientFrame (w : AmbientFrameRefuteWitness pre post)
+
+/-- Build a mutant-backed `.execReturn` `ConcreteRefuteWitness` from a clean
+baseline `ConcreteAdmitWitness` and a well-formed ambient-corrupting mutant
+returning the exact same `wGood.retVal` with violating post-memory `mem₁'`. -/
+def ConcreteRefuteWitness.ofAmbientMutant
+    {bodyGood bodyMut : CapturedMir} {callees : List CapturedMir}
+    {pre : List Value → Memory → Prop}
+    {post : List Value → Memory → Value → Memory → Prop}
+    (wGood : ConcreteAdmitWitness bodyGood callees pre post)
+    {fuelMut : Nat} {mem₁' : Memory} {trMut : List (Event MirEffect)}
+    (hWfMut : bodyMut.wellFormed = true)
+    (hArityMut : Trusted.Sequence.length wGood.args = bodyMut.argCount)
+    (hArgsTyMut : argsMatchCalleeParamTys bodyMut wGood.args)
+    (hRootMut : RootEntryMemoryFor bodyMut wGood.mem₀)
+    (hExecMut : execMirConcreteWithCallees fuelMut bodyMut callees
+      wGood.args wGood.mem₀ = .returned wGood.retVal mem₁' trMut)
+    (hBad : ¬ post wGood.args wGood.mem₀ wGood.retVal mem₁') :
+    ConcreteRefuteWitness bodyMut callees pre post :=
+  .execReturn fuelMut wGood.args wGood.mem₀ wGood.retVal mem₁' trMut
+    hWfMut wGood.h_callees_wf hArityMut hArgsTyMut hRootMut wGood.h_pre
+    hExecMut hBad
 
 /-- Dual-polar specification adequacy bundle pairing a positive `Coins` baseline
 witness (`admitWitness`) with a negative `BMC-Agent` mutant/perturbation witness
@@ -1850,18 +1969,22 @@ structure DualPolarWitness
 
 A bare `DualPolarWitness` only says "some input is admitted on `bodyGood`" and
 "some input is refuted on `bodyMut`". That is NOT yet evidence that `post`
-discriminates anything:
+discriminates anything or that `bodyMut` is a real distinct mutant:
 
 - a fault / panic / abort refutation never mentions `post`, so it exists even
   for `post := True`;
 - an `.execReturn` refutation on a DIFFERENT input than the admission exists
   even for an output-blind `post` (one that only inspects `args`), and even
-  with `bodyMut := bodyGood`.
+  with `bodyMut := bodyGood`;
+- a bare abstract `.ambientFrame` perturbation never executes `bodyMut`, so it
+  can be paired with `bodyMut := bodyGood` or even an ill-formed `bodyMut`.
 
-`ConcreteRefuteWitness.PostDiscriminatingAt` and `DualPolarWitness.PostAdequate`
-isolate the bundles that genuinely certify postcondition adequacy, and
-`ConcreteRefuteWitness.GenuineFault` separates real undefined behavior from
-semantic-gap faults (`FailureKind.unsupported` / `FailureKind.outOfFuel`). -/
+`ConcreteRefuteWitness.PostDiscriminatingAt` (requiring the SAME input `x` on
+both `.execReturn` and `.ambientFrame`), `ConcreteRefuteWitness.MutantBacked`
+(excluding unbacked `.ambientFrame`), `ConcreteRefuteWitness.GenuineFault`,
+and `DualPolarWitness.StronglyPostAdequate` (`PostAdequate ∧ MutantBacked ∧
+Realistic`) cleanly separate these levels and guarantee `bodyMut.wellFormed =
+true` and `bodyMut ≠ bodyGood`. -/
 
 /-- Entry input `(args, mem₀)` on which a `ConcreteRefuteWitness` refutes. -/
 def ConcreteRefuteWitness.input
@@ -1869,10 +1992,10 @@ def ConcreteRefuteWitness.input
     {pre : List Value → Memory → Prop}
     {post : List Value → Memory → Value → Memory → Prop} :
     ConcreteRefuteWitness bodyMut callees pre post → List Value × Memory
-  | .execReturn _ args mem₀ _ _ _ _ _ _ _ _ _ _ => (args, mem₀)
-  | .execFault _ args mem₀ _ _ _ _ _ _ _ _ => (args, mem₀)
-  | .execPanic _ args mem₀ _ _ _ _ _ _ _ => (args, mem₀)
-  | .execAbort _ args mem₀ _ _ _ _ _ _ _ => (args, mem₀)
+  | .execReturn _ args mem₀ _ _ _ _ _ _ _ _ _ _ _ => (args, mem₀)
+  | .execFault _ args mem₀ _ _ _ _ _ _ _ _ _ => (args, mem₀)
+  | .execPanic _ args mem₀ _ _ _ _ _ _ _ _ => (args, mem₀)
+  | .execAbort _ args mem₀ _ _ _ _ _ _ _ _ => (args, mem₀)
   | .ambientFrame w => (w.args, w.mem₀)
 
 /-- Every `ConcreteRefuteWitness` refutes on an input satisfying `pre`. -/
@@ -1882,27 +2005,56 @@ theorem ConcreteRefuteWitness.input_pre
     {post : List Value → Memory → Value → Memory → Prop} :
     ∀ (r : ConcreteRefuteWitness bodyMut callees pre post),
       pre r.input.1 r.input.2
-  | .execReturn _ _ _ _ _ _ _ _ _ _ hPre _ _ => hPre
-  | .execFault _ _ _ _ _ _ _ _ _ hPre _ => hPre
-  | .execPanic _ _ _ _ _ _ _ _ hPre _ => hPre
-  | .execAbort _ _ _ _ _ _ _ _ hPre _ => hPre
+  | .execReturn _ _ _ _ _ _ _ _ _ _ _ hPre _ _ => hPre
+  | .execFault _ _ _ _ _ _ _ _ _ _ hPre _ => hPre
+  | .execPanic _ _ _ _ _ _ _ _ _ hPre _ => hPre
+  | .execAbort _ _ _ _ _ _ _ _ _ hPre _ => hPre
   | .ambientFrame w => w.h_pre
 
 /-- The refutation discriminates on the POSTCONDITION at entry input `x`: it is
-either a violating return on exactly `x`, or an ambient-frame perturbation
-(which carries its own accepted/rejected pair). Fault, panic, and abort
-refutations never mention `post` and are therefore not post-discriminating. -/
+either a violating return on `x` or an ambient-frame perturbation on `x`.
+Fault, panic, and abort refutations never mention `post` and are therefore not
+post-discriminating. -/
 def ConcreteRefuteWitness.PostDiscriminatingAt
     {bodyMut : CapturedMir} {callees : List CapturedMir}
     {pre : List Value → Memory → Prop}
     {post : List Value → Memory → Value → Memory → Prop}
     (x : List Value × Memory) :
     ConcreteRefuteWitness bodyMut callees pre post → Prop
-  | .execReturn _ args mem₀ _ _ _ _ _ _ _ _ _ _ => (args, mem₀) = x
-  | .execFault _ _ _ _ _ _ _ _ _ _ _ => False
-  | .execPanic _ _ _ _ _ _ _ _ _ _ => False
-  | .execAbort _ _ _ _ _ _ _ _ _ _ => False
-  | .ambientFrame _ => True
+  | .execReturn _ args mem₀ _ _ _ _ _ _ _ _ _ _ _ => (args, mem₀) = x
+  | .execFault _ _ _ _ _ _ _ _ _ _ _ _ => False
+  | .execPanic _ _ _ _ _ _ _ _ _ _ _ => False
+  | .execAbort _ _ _ _ _ _ _ _ _ _ _ => False
+  | .ambientFrame w => (w.args, w.mem₀) = x
+
+/-- Whether the refutation is backed by a concrete well-formed `V2026_06_01`
+execution of `bodyMut` (false for abstract unbacked `.ambientFrame`
+perturbations). -/
+def ConcreteRefuteWitness.MutantBacked
+    {bodyMut : CapturedMir} {callees : List CapturedMir}
+    {pre : List Value → Memory → Prop}
+    {post : List Value → Memory → Value → Memory → Prop} :
+    ConcreteRefuteWitness bodyMut callees pre post → Prop
+  | .execReturn _ _ _ _ _ _ _ _ _ _ _ _ _ _ => True
+  | .execFault _ _ _ _ _ _ _ _ _ _ _ _ => True
+  | .execPanic _ _ _ _ _ _ _ _ _ _ _ => True
+  | .execAbort _ _ _ _ _ _ _ _ _ _ _ => True
+  | .ambientFrame _ => False
+
+/-- Every mutant-backed refutation carries a well-formed `bodyMut` and
+well-formed `callees`. -/
+theorem ConcreteRefuteWitness.wellFormed_of_mutantBacked
+    {bodyMut : CapturedMir} {callees : List CapturedMir}
+    {pre : List Value → Memory → Prop}
+    {post : List Value → Memory → Value → Memory → Prop} :
+    ∀ (r : ConcreteRefuteWitness bodyMut callees pre post),
+      r.MutantBacked →
+      bodyMut.wellFormed = true ∧ allBodiesWellFormed callees = true
+  | .execReturn _ _ _ _ _ _ hWf hCWf _ _ _ _ _ _, _ => ⟨hWf, hCWf⟩
+  | .execFault _ _ _ _ _ hWf hCWf _ _ _ _ _, _ => ⟨hWf, hCWf⟩
+  | .execPanic _ _ _ _ hWf hCWf _ _ _ _ _, _ => ⟨hWf, hCWf⟩
+  | .execAbort _ _ _ _ hWf hCWf _ _ _ _ _, _ => ⟨hWf, hCWf⟩
+  | .ambientFrame _, hM => False.elim hM
 
 /-- A fault-backed refutation is genuine undefined behavior (`FailureKind.ub`),
 not a semantic gap (`FailureKind.unsupported`: unmodeled construct;
@@ -1913,10 +2065,10 @@ def ConcreteRefuteWitness.GenuineFault
     {pre : List Value → Memory → Prop}
     {post : List Value → Memory → Value → Memory → Prop} :
     ConcreteRefuteWitness bodyMut callees pre post → Prop
-  | .execReturn _ _ _ _ _ _ _ _ _ _ _ _ _ => True
-  | .execFault _ _ _ fk _ _ _ _ _ _ _ => fk = .ub
-  | .execPanic _ _ _ _ _ _ _ _ _ _ => True
-  | .execAbort _ _ _ _ _ _ _ _ _ _ => True
+  | .execReturn _ _ _ _ _ _ _ _ _ _ _ _ _ _ => True
+  | .execFault _ _ _ fk _ _ _ _ _ _ _ _ => fk = .ub
+  | .execPanic _ _ _ _ _ _ _ _ _ _ _ => True
+  | .execAbort _ _ _ _ _ _ _ _ _ _ _ => True
   | .ambientFrame _ => True
 
 /-- A post-discriminating refutation at an admitted input `(args, mem₀)`
@@ -1933,15 +2085,15 @@ theorem ConcreteRefuteWitness.postconditionDichotomy_of_postDiscriminatingAt
         (fun p : List Value × Memory => pre p.1 p.2)
         (fun (p : List Value × Memory) (q : Value × Memory) =>
           post p.1 p.2 q.1 q.2)
-  | .execReturn _ a m r' m' _ _ _ _ _ _ _ hBad, hAt => by
+  | .execReturn _ a m r' m' _ _ _ _ _ _ _ _ hBad, hAt => by
     have hEq : (a, m) = (args, mem₀) := hAt
     injection hEq with hA hM
     subst hA
     subst hM
     exact ⟨(a, m), hPre, ⟨(retVal, mem₁), hOk⟩, ⟨(r', m'), hBad⟩⟩
-  | .execFault _ _ _ _ _ _ _ _ _ _ _, hAt => False.elim hAt
-  | .execPanic _ _ _ _ _ _ _ _ _ _, hAt => False.elim hAt
-  | .execAbort _ _ _ _ _ _ _ _ _ _, hAt => False.elim hAt
+  | .execFault _ _ _ _ _ _ _ _ _ _ _ _, hAt => False.elim hAt
+  | .execPanic _ _ _ _ _ _ _ _ _ _ _, hAt => False.elim hAt
+  | .execAbort _ _ _ _ _ _ _ _ _ _ _, hAt => False.elim hAt
   | .ambientFrame w, _ =>
     ⟨(w.args, w.mem₀), w.h_pre, ⟨(w.retVal, w.mem₁), w.h_ok⟩,
       ⟨(w.retVal, w.mem₁'), w.h_bad⟩⟩
@@ -1976,6 +2128,16 @@ def DualPolarWitness.PostAdequate
     (w : DualPolarWitness bodyGood bodyMut callees pre post) : Prop :=
   w.refuteWitness.PostDiscriminatingAt (w.admitWitness.args, w.admitWitness.mem₀)
 
+/-- Whether the refutation leg of a `DualPolarWitness` is genuinely backed by a
+concrete well-formed `V2026_06_01` execution of `bodyMut` (not an unbacked
+abstract perturbation). -/
+def DualPolarWitness.MutantBacked
+    {bodyGood bodyMut : CapturedMir} {callees : List CapturedMir}
+    {pre : List Value → Memory → Prop}
+    {post : List Value → Memory → Value → Memory → Prop}
+    (w : DualPolarWitness bodyGood bodyMut callees pre post) : Prop :=
+  w.refuteWitness.MutantBacked
+
 /-- A `DualPolarWitness` is counterexample-realistic when its refutation is not
 a semantic-gap fault. -/
 def DualPolarWitness.Realistic
@@ -1984,6 +2146,49 @@ def DualPolarWitness.Realistic
     {post : List Value → Memory → Value → Memory → Prop}
     (w : DualPolarWitness bodyGood bodyMut callees pre post) : Prop :=
   w.refuteWitness.GenuineFault
+
+/-- Strong dual-polar adequacy: post-discriminating on the baseline's own entry
+input, genuinely backed by well-formed `V2026_06_01` mutant execution, and
+counterexample-realistic. -/
+def DualPolarWitness.StronglyPostAdequate
+    {bodyGood bodyMut : CapturedMir} {callees : List CapturedMir}
+    {pre : List Value → Memory → Prop}
+    {post : List Value → Memory → Value → Memory → Prop}
+    (w : DualPolarWitness bodyGood bodyMut callees pre post) : Prop :=
+  w.PostAdequate ∧ w.MutantBacked ∧ w.Realistic
+
+/-- A `StronglyPostAdequate` `DualPolarWitness` constructively guarantees that
+`bodyMut` is well-formed AND strictly distinct from `bodyGood` (`bodyMut ≠
+bodyGood`), closing the `.ambientFrame` same-body / garbage-body bypass. -/
+theorem DualPolarWitness.bodies_ne_and_wf_of_stronglyPostAdequate
+    {bodyGood bodyMut : CapturedMir} {callees : List CapturedMir}
+    {pre : List Value → Memory → Prop}
+    {post : List Value → Memory → Value → Memory → Prop}
+    (w : DualPolarWitness bodyGood bodyMut callees pre post)
+    (hStrong : w.StronglyPostAdequate) :
+    bodyMut.wellFormed = true ∧ bodyMut ≠ bodyGood := by
+  rcases hStrong with ⟨hPostAd, hBacked, _⟩
+  dsimp only [DualPolarWitness.PostAdequate, DualPolarWitness.MutantBacked] at hPostAd hBacked
+  cases hRef : w.refuteWitness with
+  | execReturn fuelM argsM memM retM memM' trM hWfM _ _ _ _ _ hExecM hBadM =>
+    rw [hRef] at hPostAd
+    have hEq : (argsM, memM) = (w.admitWitness.args, w.admitWitness.mem₀) := hPostAd
+    injection hEq with hA hM
+    subst hA
+    subst hM
+    refine ⟨hWfM, bodyMut_ne_bodyGood_of_outcome_ne
+      (fun h => ConcreteOutcome.noConfusion h)
+      (fun h => ConcreteOutcome.noConfusion h)
+      w.admitWitness.h_exec hExecM ?_⟩
+    intro hOutEq
+    injection hOutEq with hV hMem _
+    subst hV
+    subst hMem
+    exact hBadM w.admitWitness.h_post
+  | execFault _ _ _ _ _ _ _ _ _ _ _ _ => rw [hRef] at hPostAd; exact False.elim hPostAd
+  | execPanic _ _ _ _ _ _ _ _ _ _ _ => rw [hRef] at hPostAd; exact False.elim hPostAd
+  | execAbort _ _ _ _ _ _ _ _ _ _ _ => rw [hRef] at hPostAd; exact False.elim hPostAd
+  | ambientFrame _ => rw [hRef] at hBacked; exact False.elim hBacked
 
 /-- A post-adequate `DualPolarWitness` constructively proves
 `PostconditionDichotomy`. -/
@@ -2266,17 +2471,12 @@ theorem refute_crateVerificationResult_of_not_holds {c : CrateClaim}
 /-! ## 5. `V2026_06_01` Concrete `ExecutionModel` & `AssuranceConservation` Bridges -/
 
 /-- Multi-body concrete `V2026_06_01` program carrier for
-`v2026ConcreteExecModel`. -/
+`v2026ConcreteExecModel` / `v2026ConcreteExecModelWithUnsafe`. -/
 structure ConcreteMirProgram : Type where
   bodies : List CapturedMir
   callees : List CapturedMir := []
   entryIdx : Nat := 0
   isPartial : Bool := false
-
-/-- Check that every body in `bs` satisfies `CapturedMir.wellFormed` via
-`List.foldr` (zero `._unsafe_rec`). -/
-def allBodiesWellFormed (bs : List CapturedMir) : Bool :=
-  bs.foldr (fun b rest => b.wellFormed && rest) true
 
 /-- Check whether `target` equals any `defPath` in `bs` via `List.foldr`. -/
 def hasDefPath (target : String) (bs : List CapturedMir) : Bool :=
@@ -2295,31 +2495,28 @@ def uniqueBodyPaths (bs : List CapturedMir) : Bool :=
       (ok, b.defPath :: st.2))
     (true, [])).1
 
-/-- Honest, unbridged `Anneal.Hybrid.ExecutionModel` backed directly by
-`execMirConcreteWithCallees` (`Trusted.Rustc.V2026_06_01.MirSemantics.stepMirState`),
+/-- Parameterized honest, unbridged `Anneal.Hybrid.ExecutionModel` backed
+directly by `execMirConcreteWithCallees` (`Trusted.Rustc.V2026_06_01.MirSemantics.stepMirState`),
 with zero TCB changes, zero `Quot.sound`, and zero `Classical.choice`.
+
+`isUnsafe` classifies `unsafe fn` items (since `CapturedMir` itself does not
+carry an unsafety bit), enabling `AssuranceConservation.BodySatisfiesEntry`
+and `BodyRefutesUB` to enforce `safetyPre` on `unsafe fn` items instead of
+reporting caller misuse as UB or rejecting sound `unsafe fn` contracts.
 
 Fail-closed modeling choices (each closes a vacuous-certification hole):
 
-- **Unresolved external calls are not well-formed.** `execMirConcreteWithCallees`
-  stops at an unresolved `MirCallE` boundary (`.externalCall`), so such a run
-  neither `produces` an outcome, nor `diverges`, nor faults. If `wellFormed`
-  only excluded faults, a body that immediately calls an unlinked callee would
-  satisfy `BodySatisfiesEntry` for EVERY contract (even `postReturn := False`
-  with `terminates := true`). `wellFormed` therefore also requires that no
-  fuel reaches `.externalCall`.
-- **`faultsUB` means genuine undefined behavior of a body that exists.**
-  `FailureKind.unsupported` (unmodeled construct) and `FailureKind.outOfFuel`
-  (bounded sub-evaluation budget) are semantic gaps, not counterexamples, and a
-  missing body index has no execution at all, so neither can back
-  `BodyRefutesUB`. Positive certification (`wellFormed`) still rejects every
-  `FailureKind`.
-- **Unwind and abort memories are unobservable.** `MirOutcome.panic` and
-  `MirOutcome.abort` carry no `Memory`, so `produces _ q (.unwound m)` and
-  `produces _ q (.aborted m)` hold for EVERY `m` once the body panics or aborts:
-  an entry can only certify memory-independent `postUnwind` / `postAbort`
-  clauses, never a fabricated "memory is unchanged on unwind" frame. -/
-def v2026ConcreteExecModel :
+- **Program admission checks BOTH `prog.bodies` AND `prog.callees`.**
+- **Entry domain enforces `RootEntryMemoryFor body q.2`** (blocking cleared
+  `rootUnwindCeiling`, smuggled `callees`/`traitImpls`/`fnPtrs`, colliding
+  borrow/global IDs, and root-local borrow overlap).
+- **Return validity enforces `retMatchesCalleeReturnTy body retVal`** in
+  addition to `valueContainsUninit retVal = false`.
+- **Unresolved external calls are not well-formed.**
+- **`faultsUB` means genuine undefined behavior (`FailureKind.ub`) of a body
+  that exists.**
+- **Unwind and abort memories are unobservable.** -/
+def v2026ConcreteExecModelWithUnsafe (isUnsafe : CapturedMir → Bool) :
     ExecutionModel ConcreteMirProgram CapturedMir Nat
       (List Value × Memory) Value Memory where
   profileId := "v2026_06_01_concrete_mir"
@@ -2327,13 +2524,13 @@ def v2026ConcreteExecModel :
   programAdmitted prog :=
     match prog.bodies with
     | [] => false
-    | _ :: _ => allBodiesWellFormed prog.bodies
+    | _ :: _ => allBodiesWellFormed prog.bodies && allBodiesWellFormed prog.callees
   bodyAdmitted _ body := body.wellFormed
   isPartialScope prog := prog.isPartial
   bodyAt prog idx := Trusted.Sequence.get? prog.bodies idx
   uniqueIdentities prog := uniqueBodyPaths prog.bodies
   bodyIdentity body := body.defPath
-  bodyIsUnsafe _ := false
+  bodyIsUnsafe := isUnsafe
   bodyIsExternal _ := false
   bodyMatchesSig body argCount := Nat.beq body.argCount argCount
   modelGaps := [.unbridgedSemantics "v2026_06_01_concrete_mir"]
@@ -2343,8 +2540,9 @@ def v2026ConcreteExecModel :
     body.wellFormed = true ∧
     Trusted.Sequence.length q.1 = body.argCount ∧
     argsMatchCalleeParamTys body q.1 ∧
-    RootEntryMemory q.2
-  returnValid _ retVal _ := valueContainsUninit retVal = false
+    RootEntryMemoryFor body q.2
+  returnValid body retVal _ :=
+    retMatchesCalleeReturnTy body retVal ∧ valueContainsUninit retVal = false
   memValid _ := True
   execForBody prog defId := { prog with entryIdx := defId }
   wellFormed prog q :=
@@ -2382,9 +2580,41 @@ def v2026ConcreteExecModel :
       ∃ fuel tr,
         execMirConcreteWithCallees fuel body prog.callees q.1 q.2 = .faulted .ub tr
 
+/-- Default all-safe instantiation of `v2026ConcreteExecModelWithUnsafe`. -/
+def v2026ConcreteExecModel :
+    ExecutionModel ConcreteMirProgram CapturedMir Nat
+      (List Value × Memory) Value Memory :=
+  v2026ConcreteExecModelWithUnsafe (fun _ => false)
+
 /-- Concrete genuine-UB (`.faulted .ub`) execution establishes `BodyRefutesUB`
-on `v2026ConcreteExecModel`. `FailureKind.unsupported` / `.outOfFuel` faults are
-deliberately NOT accepted: see `not_faultsUB_of_exec`. -/
+on `v2026ConcreteExecModelWithUnsafe isUnsafe` whenever `safetyPre` holds for
+unsafe bodies (`isUnsafe body = true → r.safetyPre (args, mem₀)`). -/
+theorem bodyRefutesUB_of_execFault_withUnsafe
+    {isUnsafe : CapturedMir → Bool}
+    {prog : ConcreteMirProgram} {defId : Nat} {gaps : List DisclosedGap}
+    {body : CapturedMir} {r : RefutationEntry Nat (List Value × Memory)}
+    {fuel : Nat} {args : List Value} {mem₀ : Memory}
+    {tr : List (Event MirEffect)}
+    (hGet : Trusted.Sequence.get? prog.bodies defId = some body)
+    (hId : body.defPath = r.identity)
+    (hSig : Nat.beq body.argCount r.sig = true)
+    (hWf : body.wellFormed = true)
+    (hArity : Trusted.Sequence.length args = body.argCount)
+    (hArgsTy : argsMatchCalleeParamTys body args)
+    (hRoot : RootEntryMemoryFor body mem₀)
+    (hSafetyPre : isUnsafe body = true → r.safetyPre (args, mem₀))
+    (hWitnessPre : r.witnessPre (args, mem₀))
+    (hExec : execMirConcreteWithCallees fuel body prog.callees args mem₀ =
+      .faulted .ub tr) :
+    BodyRefutesUB (v2026ConcreteExecModelWithUnsafe isUnsafe) prog defId gaps body r := by
+  refine ⟨rfl, hId, hSig, (fun _ hg => by cases hg), (args, mem₀),
+    ⟨hWf, hArity, hArgsTy, hRoot⟩,
+    hSafetyPre, hWitnessPre, ?_⟩
+  dsimp only [v2026ConcreteExecModelWithUnsafe]
+  rw [hGet]
+  exact ⟨fuel, tr, hExec⟩
+
+/-- Safe-body specialization of `bodyRefutesUB_of_execFault_withUnsafe`. -/
 theorem bodyRefutesUB_of_execFault
     {prog : ConcreteMirProgram} {defId : Nat} {gaps : List DisclosedGap}
     {body : CapturedMir} {r : RefutationEntry Nat (List Value × Memory)}
@@ -2396,23 +2626,56 @@ theorem bodyRefutesUB_of_execFault
     (hWf : body.wellFormed = true)
     (hArity : Trusted.Sequence.length args = body.argCount)
     (hArgsTy : argsMatchCalleeParamTys body args)
-    (hRoot : RootEntryMemory mem₀)
+    (hRoot : RootEntryMemoryFor body mem₀)
     (hWitnessPre : r.witnessPre (args, mem₀))
     (hExec : execMirConcreteWithCallees fuel body prog.callees args mem₀ =
       .faulted .ub tr) :
-    BodyRefutesUB v2026ConcreteExecModel prog defId gaps body r := by
-  refine ⟨rfl, hId, hSig, (fun _ hg => by cases hg), (args, mem₀),
-    ⟨hWf, hArity, hArgsTy, hRoot⟩,
-    (fun hU => Bool.noConfusion hU), hWitnessPre, ?_⟩
-  dsimp only [v2026ConcreteExecModel]
-  rw [hGet]
-  exact ⟨fuel, tr, hExec⟩
+    BodyRefutesUB v2026ConcreteExecModel prog defId gaps body r :=
+  bodyRefutesUB_of_execFault_withUnsafe (isUnsafe := fun _ => false)
+    hGet hId hSig hWf hArity hArgsTy hRoot
+    (fun hU => Bool.noConfusion hU) hWitnessPre hExec
 
-/-- `v2026ConcreteExecModel.faultsUB` is never satisfied by a concrete run whose
-terminal outcome is anything other than genuine `FailureKind.ub`: normal
-returns, panics, aborts, unresolved external calls, and the semantic-gap faults
-`FailureKind.unsupported` / `FailureKind.outOfFuel` cannot be reported as UB
-counterexamples. -/
+/-- When `isUnsafe body = true`, caller misuse violating `r.safetyPre` can
+NEVER establish `BodyRefutesUB`: if every `entryDom` input satisfying
+`r.safetyPre ∧ r.witnessPre` avoids `faultsUB`, then `¬ BodyRefutesUB`. -/
+theorem not_bodyRefutesUB_of_unsafe_safetyPre_blocks
+    {isUnsafe : CapturedMir → Bool}
+    {prog : ConcreteMirProgram} {defId : Nat} {gaps : List DisclosedGap}
+    {body : CapturedMir} {r : RefutationEntry Nat (List Value × Memory)}
+    (hUnsafe : isUnsafe body = true)
+    (hNoUbUnderSafety : ∀ q,
+      (v2026ConcreteExecModelWithUnsafe isUnsafe).entryDom body q →
+      r.safetyPre q →
+      r.witnessPre q →
+      ¬ (v2026ConcreteExecModelWithUnsafe isUnsafe).faultsUB
+          ((v2026ConcreteExecModelWithUnsafe isUnsafe).execForBody prog defId) q) :
+    ¬ BodyRefutesUB (v2026ConcreteExecModelWithUnsafe isUnsafe) prog defId gaps body r := by
+  intro hRef
+  rcases hRef with ⟨_, _, _, _, q, hDom, hSafeImp, hWit, hUb⟩
+  exact hNoUbUnderSafety q hDom (hSafeImp hUnsafe) hWit hUb
+
+/-- `v2026ConcreteExecModelWithUnsafe.faultsUB` is never satisfied by a concrete
+run whose terminal outcome is anything other than genuine `FailureKind.ub`. -/
+theorem not_faultsUB_of_exec_withUnsafe
+    {isUnsafe : CapturedMir → Bool}
+    {prog : ConcreteMirProgram} {defId : Nat} {body : CapturedMir}
+    {fuel : Nat} {args : List Value} {mem₀ : Memory} {out : ConcreteOutcome}
+    (hGet : Trusted.Sequence.get? prog.bodies defId = some body)
+    (hExec : execMirConcreteWithCallees fuel body prog.callees args mem₀ = out)
+    (hNe : out ≠ .outOfFuel)
+    (hNotUb : ∀ tr, out ≠ .faulted .ub tr) :
+    ¬ (v2026ConcreteExecModelWithUnsafe isUnsafe).faultsUB
+        ((v2026ConcreteExecModelWithUnsafe isUnsafe).execForBody prog defId)
+        (args, mem₀) := by
+  intro hUb
+  dsimp only [v2026ConcreteExecModelWithUnsafe] at hUb
+  rw [hGet] at hUb
+  rcases hUb with ⟨fuel', tr, hFault⟩
+  exact hNotUb tr
+    (execMirConcreteWithCallees_det hNe (fun h => ConcreteOutcome.noConfusion h)
+      hExec hFault)
+
+/-- Safe-model specialization of `not_faultsUB_of_exec_withUnsafe`. -/
 theorem not_faultsUB_of_exec
     {prog : ConcreteMirProgram} {defId : Nat} {body : CapturedMir}
     {fuel : Nat} {args : List Value} {mem₀ : Memory} {out : ConcreteOutcome}
@@ -2421,14 +2684,8 @@ theorem not_faultsUB_of_exec
     (hNe : out ≠ .outOfFuel)
     (hNotUb : ∀ tr, out ≠ .faulted .ub tr) :
     ¬ v2026ConcreteExecModel.faultsUB
-        (v2026ConcreteExecModel.execForBody prog defId) (args, mem₀) := by
-  intro hUb
-  dsimp only [v2026ConcreteExecModel] at hUb
-  rw [hGet] at hUb
-  rcases hUb with ⟨fuel', tr, hFault⟩
-  exact hNotUb tr
-    (execMirConcreteWithCallees_det hNe (fun h => ConcreteOutcome.noConfusion h)
-      hExec hFault)
+        (v2026ConcreteExecModel.execForBody prog defId) (args, mem₀) :=
+  not_faultsUB_of_exec_withUnsafe (isUnsafe := fun _ => false) hGet hExec hNe hNotUb
 
 /-- A missing body index can never back a UB refutation on
 `v2026ConcreteExecModel`. -/
@@ -2438,7 +2695,7 @@ theorem not_faultsUB_of_missing_body
     ¬ v2026ConcreteExecModel.faultsUB
         (v2026ConcreteExecModel.execForBody prog defId) q := by
   intro hUb
-  dsimp only [v2026ConcreteExecModel] at hUb
+  dsimp only [v2026ConcreteExecModel, v2026ConcreteExecModelWithUnsafe] at hUb
   rw [hGet] at hUb
   exact hUb
 
@@ -2454,7 +2711,7 @@ theorem refute_bodySatisfiesEntry_of_execReturn
     (hWf : body.wellFormed = true)
     (hArity : Trusted.Sequence.length args = body.argCount)
     (hArgsTy : argsMatchCalleeParamTys body args)
-    (hRoot : RootEntryMemory mem₀)
+    (hRoot : RootEntryMemoryFor body mem₀)
     (hBehPre : e.contract.behaviorPre (args, mem₀))
     (hExec : execMirConcreteWithCallees fuel body prog.callees args mem₀ =
       .returned retVal' mem₁' tr)
@@ -2467,7 +2724,7 @@ theorem refute_bodySatisfiesEntry_of_execReturn
       v2026ConcreteExecModel.produces
         (v2026ConcreteExecModel.execForBody prog defId)
         (args, mem₀) (.returned retVal' mem₁') := by
-    dsimp only [v2026ConcreteExecModel]
+    dsimp only [v2026ConcreteExecModel, v2026ConcreteExecModelWithUnsafe]
     rw [hGet]
     exact ⟨fuel, tr, hExec⟩
   exact hBad ((hSat.2.2.2.2.2.1 (args, mem₀) ⟨hWf, hArity, hArgsTy, hRoot⟩ hEffPre).2.1
@@ -2485,7 +2742,7 @@ theorem refute_bodySatisfiesEntry_of_execFault
     (hWf : body.wellFormed = true)
     (hArity : Trusted.Sequence.length args = body.argCount)
     (hArgsTy : argsMatchCalleeParamTys body args)
-    (hRoot : RootEntryMemory mem₀)
+    (hRoot : RootEntryMemoryFor body mem₀)
     (hExec : execMirConcreteWithCallees fuel body prog.callees args mem₀ =
       .faulted fk tr) :
     ¬ BodySatisfiesEntry v2026ConcreteExecModel prog defId gaps body e := by
@@ -2494,7 +2751,7 @@ theorem refute_bodySatisfiesEntry_of_execFault
       v2026ConcreteExecModel.wellFormed
         (v2026ConcreteExecModel.execForBody prog defId) (args, mem₀) :=
     hSat.2.2.2.2.1 (args, mem₀) ⟨hWf, hArity, hArgsTy, hRoot⟩ (fun h => Bool.noConfusion h)
-  dsimp only [v2026ConcreteExecModel] at hSafe
+  dsimp only [v2026ConcreteExecModel, v2026ConcreteExecModelWithUnsafe] at hSafe
   rw [hGet] at hSafe
   exact hSafe.1 ⟨fuel, fk, tr, hExec⟩
 
@@ -2511,7 +2768,7 @@ theorem refute_bodySatisfiesEntry_of_execExternalCall
     (hWf : body.wellFormed = true)
     (hArity : Trusted.Sequence.length args = body.argCount)
     (hArgsTy : argsMatchCalleeParamTys body args)
-    (hRoot : RootEntryMemory mem₀)
+    (hRoot : RootEntryMemoryFor body mem₀)
     (hExec : execMirConcreteWithCallees fuel body prog.callees args mem₀ =
       .externalCall req tr) :
     ¬ BodySatisfiesEntry v2026ConcreteExecModel prog defId gaps body e := by
@@ -2520,7 +2777,7 @@ theorem refute_bodySatisfiesEntry_of_execExternalCall
       v2026ConcreteExecModel.wellFormed
         (v2026ConcreteExecModel.execForBody prog defId) (args, mem₀) :=
     hSat.2.2.2.2.1 (args, mem₀) ⟨hWf, hArity, hArgsTy, hRoot⟩ (fun h => Bool.noConfusion h)
-  dsimp only [v2026ConcreteExecModel] at hSafe
+  dsimp only [v2026ConcreteExecModel, v2026ConcreteExecModelWithUnsafe] at hSafe
   rw [hGet] at hSafe
   exact hSafe.2 ⟨fuel, req, tr, hExec⟩
 
@@ -2536,7 +2793,7 @@ theorem refute_bodySatisfiesEntry_of_execPanic
     (hWf : body.wellFormed = true)
     (hArity : Trusted.Sequence.length args = body.argCount)
     (hArgsTy : argsMatchCalleeParamTys body args)
-    (hRoot : RootEntryMemory mem₀)
+    (hRoot : RootEntryMemoryFor body mem₀)
     (hBehPre : e.contract.behaviorPre (args, mem₀))
     (hNoUnwind : e.contract.effects.noUnwind = true)
     (hExec : execMirConcreteWithCallees fuel body prog.callees args mem₀ =
@@ -2549,7 +2806,7 @@ theorem refute_bodySatisfiesEntry_of_execPanic
       v2026ConcreteExecModel.produces
         (v2026ConcreteExecModel.execForBody prog defId)
         (args, mem₀) (.unwound mem₀) := by
-    dsimp only [v2026ConcreteExecModel]
+    dsimp only [v2026ConcreteExecModel, v2026ConcreteExecModelWithUnsafe]
     rw [hGet]
     exact ⟨fuel, tr, hExec⟩
   have hUnw := (hSat.2.2.2.2.2.1 (args, mem₀) ⟨hWf, hArity, hArgsTy, hRoot⟩ hEffPre).2.2.1
@@ -2558,10 +2815,7 @@ theorem refute_bodySatisfiesEntry_of_execPanic
   cases hUnw.2.1
 
 /-- Concrete `.panicked` execution refutes `BodySatisfiesEntry` whenever the
-entry's `postUnwind` rejects SOME memory `mBad`, even with `noUnwind = false`:
-`MirOutcome.panic` exposes no post-unwind `Memory`, so no memory-dependent
-unwind frame condition (such as "memory is unchanged on unwind") can be
-certified for a body that panics. -/
+entry's `postUnwind` rejects SOME memory `mBad`, even with `noUnwind = false`. -/
 theorem refute_bodySatisfiesEntry_of_execPanic_postUnwind
     {prog : ConcreteMirProgram} {defId : Nat} {gaps : List DisclosedGap}
     {body : CapturedMir}
@@ -2572,7 +2826,7 @@ theorem refute_bodySatisfiesEntry_of_execPanic_postUnwind
     (hWf : body.wellFormed = true)
     (hArity : Trusted.Sequence.length args = body.argCount)
     (hArgsTy : argsMatchCalleeParamTys body args)
-    (hRoot : RootEntryMemory mem₀)
+    (hRoot : RootEntryMemoryFor body mem₀)
     (hBehPre : e.contract.behaviorPre (args, mem₀))
     (hExec : execMirConcreteWithCallees fuel body prog.callees args mem₀ =
       .panicked tr)
@@ -2585,7 +2839,7 @@ theorem refute_bodySatisfiesEntry_of_execPanic_postUnwind
       v2026ConcreteExecModel.produces
         (v2026ConcreteExecModel.execForBody prog defId)
         (args, mem₀) (.unwound mBad) := by
-    dsimp only [v2026ConcreteExecModel]
+    dsimp only [v2026ConcreteExecModel, v2026ConcreteExecModelWithUnsafe]
     rw [hGet]
     exact ⟨fuel, tr, hExec⟩
   exact hBad ((hSat.2.2.2.2.2.1 (args, mem₀) ⟨hWf, hArity, hArgsTy, hRoot⟩ hEffPre).2.2.1
@@ -2603,7 +2857,7 @@ theorem refute_bodySatisfiesEntry_of_execAbort
     (hWf : body.wellFormed = true)
     (hArity : Trusted.Sequence.length args = body.argCount)
     (hArgsTy : argsMatchCalleeParamTys body args)
-    (hRoot : RootEntryMemory mem₀)
+    (hRoot : RootEntryMemoryFor body mem₀)
     (hBehPre : e.contract.behaviorPre (args, mem₀))
     (hNoAbort : e.contract.effects.noAbort = true)
     (hExec : execMirConcreteWithCallees fuel body prog.callees args mem₀ =
@@ -2616,7 +2870,7 @@ theorem refute_bodySatisfiesEntry_of_execAbort
       v2026ConcreteExecModel.produces
         (v2026ConcreteExecModel.execForBody prog defId)
         (args, mem₀) (.aborted mem₀) := by
-    dsimp only [v2026ConcreteExecModel]
+    dsimp only [v2026ConcreteExecModel, v2026ConcreteExecModelWithUnsafe]
     rw [hGet]
     exact ⟨fuel, tr, hExec⟩
   have hAb := (hSat.2.2.2.2.2.1 (args, mem₀) ⟨hWf, hArity, hArgsTy, hRoot⟩ hEffPre).2.2.2
@@ -2625,8 +2879,7 @@ theorem refute_bodySatisfiesEntry_of_execAbort
   cases hAb.2.1
 
 /-- Concrete `.aborted` execution refutes `BodySatisfiesEntry` whenever the
-entry's `postAbort` rejects SOME memory `mBad`, even with `noAbort = false`
-(`MirOutcome.abort` exposes no post-abort `Memory`). -/
+entry's `postAbort` rejects SOME memory `mBad`, even with `noAbort = false`. -/
 theorem refute_bodySatisfiesEntry_of_execAbort_postAbort
     {prog : ConcreteMirProgram} {defId : Nat} {gaps : List DisclosedGap}
     {body : CapturedMir}
@@ -2637,7 +2890,7 @@ theorem refute_bodySatisfiesEntry_of_execAbort_postAbort
     (hWf : body.wellFormed = true)
     (hArity : Trusted.Sequence.length args = body.argCount)
     (hArgsTy : argsMatchCalleeParamTys body args)
-    (hRoot : RootEntryMemory mem₀)
+    (hRoot : RootEntryMemoryFor body mem₀)
     (hBehPre : e.contract.behaviorPre (args, mem₀))
     (hExec : execMirConcreteWithCallees fuel body prog.callees args mem₀ =
       .aborted tr)
@@ -2650,7 +2903,7 @@ theorem refute_bodySatisfiesEntry_of_execAbort_postAbort
       v2026ConcreteExecModel.produces
         (v2026ConcreteExecModel.execForBody prog defId)
         (args, mem₀) (.aborted mBad) := by
-    dsimp only [v2026ConcreteExecModel]
+    dsimp only [v2026ConcreteExecModel, v2026ConcreteExecModelWithUnsafe]
     rw [hGet]
     exact ⟨fuel, tr, hExec⟩
   exact hBad ((hSat.2.2.2.2.2.1 (args, mem₀) ⟨hWf, hArity, hArgsTy, hRoot⟩ hEffPre).2.2.2
@@ -2804,6 +3057,7 @@ theorem spec_distinguishes_mutant
     (hWfMut : bodyMut.wellFormed = true)
     (hArityMut : Trusted.Sequence.length wGood.args = bodyMut.argCount)
     (hArgsTyMut : argsMatchCalleeParamTys bodyMut wGood.args)
+    (hRootMut : RootEntryMemoryFor bodyMut wGood.mem₀)
     (hExecMut : execMirConcreteWithCallees fuelMut bodyMut callees
       wGood.args wGood.mem₀ = .returned retVal' mem₁' trMut)
     (hBad : ¬ post wGood.args wGood.mem₀ retVal' mem₁') :
@@ -2847,7 +3101,7 @@ theorem spec_distinguishes_mutant
     rw [hCallees]
     exact hExecMut
   exact refute_bodySatisfiesEntry_of_execReturn hGet hWfMut hArityMut
-    hArgsTyMut wGood.h_root
+    hArgsTyMut hRootMut
     (hPreImp (wGood.args, wGood.mem₀) wGood.h_pre) hExecProg
     (fun hEPost => hBad (hPostImp (wGood.args, wGood.mem₀) retVal' mem₁' hEPost))
 
@@ -2907,6 +3161,7 @@ theorem spec_distinguishes_mutant_not_envelope
     (hWfMut : bodyMut.wellFormed = true)
     (hArityMut : Trusted.Sequence.length wGood.args = bodyMut.argCount)
     (hArgsTyMut : argsMatchCalleeParamTys bodyMut wGood.args)
+    (hRootMut : RootEntryMemoryFor bodyMut wGood.mem₀)
     (hExecMut : execMirConcreteWithCallees fuelMut bodyMut callees
       wGood.args wGood.mem₀ = .returned retVal' mem₁' trMut)
     (hBad : ¬ post wGood.args wGood.mem₀ retVal' mem₁')
@@ -2923,7 +3178,8 @@ theorem spec_distinguishes_mutant_not_envelope
           { bodies := [bodyMut], callees := callees }
           entries stubs refs shapes gaps) :=
   refute_singleBody_envelopeTheorem hMem
-    ((spec_distinguishes_mutant wGood hWfMut hArityMut hArgsTyMut hExecMut hBad).2.2.2.2
+    ((spec_distinguishes_mutant wGood hWfMut hArityMut hArgsTyMut hRootMut
+      hExecMut hBad).2.2.2.2
       { bodies := [bodyMut], callees := callees } 0 gaps e rfl rfl hPreImp hPostImp)
 
 /-- Thin `StatefulClaim` refutation companion to `spec_distinguishes_mutant`
@@ -3020,6 +3276,7 @@ theorem ambient_frame_non_vacuity_of_mutant
     (hWfMut : bodyMut.wellFormed = true)
     (hArityMut : Trusted.Sequence.length wGood.args = bodyMut.argCount)
     (hArgsTyMut : argsMatchCalleeParamTys bodyMut wGood.args)
+    (hRootMut : RootEntryMemoryFor bodyMut wGood.mem₀)
     (hExecMut : execMirConcreteWithCallees fuelMut bodyMut callees
       wGood.args wGood.mem₀ = .returned wGood.retVal mem₁' trMut)
     (hBad : ¬ post wGood.args wGood.mem₀ wGood.retVal mem₁') :
@@ -3037,9 +3294,11 @@ theorem ambient_frame_non_vacuity_of_mutant
       (∀ q, pre q.1 q.2 → e.contract.behaviorPre q) →
       (∀ q r m, e.contract.postReturn q r m → post q.1 q.2 r m) →
       ¬ BodySatisfiesEntry v2026ConcreteExecModel prog defId gaps bodyMut e) := by
-  let wAmb := AmbientFrameRefuteWitness.ofMutantBodies wGood hExecMut hBad
+  let wAmb := AmbientFrameRefuteWitness.ofMutantBodies wGood hWfMut hArityMut
+    hArgsTyMut hRootMut hExecMut hBad
   have hBase := ambient_frame_non_vacuity wAmb
-  have hDist := spec_distinguishes_mutant wGood hWfMut hArityMut hArgsTyMut hExecMut hBad
+  have hDist := spec_distinguishes_mutant wGood hWfMut hArityMut hArgsTyMut
+    hRootMut hExecMut hBad
   exact ⟨hBase.1, hBase.2.1, hBase.2.2, hDist.2.2.2.2⟩
 
 /-- Ambient frame exactness on observation `obs` (`veil#226` hardening): holding
@@ -3127,6 +3386,7 @@ theorem ambient_frame_exact_kills_mutant {α : Type}
     (hWfMut : bodyMut.wellFormed = true)
     (hArityMut : Trusted.Sequence.length wGood.args = bodyMut.argCount)
     (hArgsTyMut : argsMatchCalleeParamTys bodyMut wGood.args)
+    (hRootMut : RootEntryMemoryFor bodyMut wGood.mem₀)
     (hExecMut : execMirConcreteWithCallees fuelMut bodyMut callees
       wGood.args wGood.mem₀ = .returned wGood.retVal mem₁' trMut)
     (hObsNe : obs mem₁' ≠ obs wGood.mem₁) :
@@ -3148,9 +3408,108 @@ theorem ambient_frame_exact_kills_mutant {α : Type}
   have hBad : ¬ post wGood.args wGood.mem₀ wGood.retVal mem₁' :=
     ambientFrameExactOn_rejects_corruption hExact wGood hObsNe
   have hAmb := ambient_frame_non_vacuity_of_mutant wGood hWfMut hArityMut
-    hArgsTyMut hExecMut hBad
+    hArgsTyMut hRootMut hExecMut hBad
   exact ⟨hAmb.1, hAmb.2.1, hAmb.2.2.1,
     spec_distinguishes_mutant_bodies_ne wGood hExecMut hBad, hAmb.2.2.2⟩
+
+/-- Non-vacuous ambient-frame exactness (`veil#226` + vacuity hardening):
+raw `AmbientFrameExactOn obs pre post` holds vacuously whenever `pre` is
+unsatisfiable, `post` is unsatisfiable, `obs` is constant, or `post` ignores
+the return value. `AmbientFrameNonVacuousExactOn` rules out all four:
+1. universal exactness `AmbientFrameExactOn obs pre post`;
+2. realizability paired with an `obs`-distinct memory (so `pre` and `post` are
+   jointly inhabited and `obs` is non-constant); and
+3. return-value sensitivity at a realized `(args, mem₀, mem₁)` (so `post`
+   cannot be a return-value-blind frame predicate). -/
+def AmbientFrameNonVacuousExactOn {α : Type}
+    (obs : Memory → α)
+    (pre : List Value → Memory → Prop)
+    (post : List Value → Memory → Value → Memory → Prop) : Prop :=
+  AmbientFrameExactOn obs pre post ∧
+  (∃ args mem₀ retVal mem₁ mem₁',
+    pre args mem₀ ∧ post args mem₀ retVal mem₁ ∧ obs mem₁' ≠ obs mem₁) ∧
+  (∃ args mem₀ mem₁ rOk rBad,
+    pre args mem₀ ∧ post args mem₀ rOk mem₁ ∧ ¬ post args mem₀ rBad mem₁)
+
+/-- `AmbientFrameNonVacuousExactOn` constructively yields `ContractRealizable`,
+`PostconditionDichotomy`, return-value-fixed `DichotomyModuloObservation`,
+`¬ AmbientMemoryInsensitive`, and `¬ ForwardOutputInsensitive`. -/
+theorem ambientFrameNonVacuousExactOn_implies_adequacy {α : Type}
+    {obs : Memory → α}
+    {pre : List Value → Memory → Prop}
+    {post : List Value → Memory → Value → Memory → Prop}
+    (hNV : AmbientFrameNonVacuousExactOn obs pre post) :
+    ContractRealizable
+      (fun p : List Value × Memory => pre p.1 p.2)
+      (fun (p : List Value × Memory) (q : Value × Memory) =>
+        post p.1 p.2 q.1 q.2) ∧
+    Anneal.SpecRealizability.PostconditionDichotomy
+      (fun p : List Value × Memory => pre p.1 p.2)
+      (fun (p : List Value × Memory) (q : Value × Memory) =>
+        post p.1 p.2 q.1 q.2) ∧
+    Anneal.SpecRealizability.DichotomyModuloObservation
+      (fun (_ : List Value × Memory) (q : Value × Memory) => q.1)
+      (fun p : List Value × Memory => pre p.1 p.2)
+      (fun (p : List Value × Memory) (q : Value × Memory) =>
+        post p.1 p.2 q.1 q.2) ∧
+    ¬ AmbientMemoryInsensitive pre post ∧
+    ¬ ForwardOutputInsensitive
+        (fun p : List Value × Memory => pre p.1 p.2)
+        (fun (p : List Value × Memory) (q : Value × Memory) =>
+          post p.1 p.2 q.1 q.2) := by
+  rcases hNV with ⟨hExact, ⟨a, m₀, r, m₁, m₁', hPre, hOk, hObsNe⟩,
+    ⟨aR, m₀R, m₁R, rOk, rBad, hPreR, hOkR, hBadR⟩⟩
+  have hBadMem : ¬ post a m₀ r m₁' :=
+    fun hPost' => hObsNe (hExact a m₀ r m₁ m₁' hPre hOk hPost')
+  exact ⟨⟨(a, m₀), hPre, (r, m₁), hOk⟩,
+    ⟨(aR, m₀R), hPreR, ⟨(rOk, m₁R), hOkR⟩, ⟨(rBad, m₁R), hBadR⟩⟩,
+    ⟨(a, m₀), hPre, (r, m₁), (r, m₁'), rfl, hOk, hBadMem⟩,
+    fun hInsens => hBadMem (hInsens a m₀ r m₁ m₁' hPre hOk),
+    fun hOutIns => hBadR (hOutIns (aR, m₀R) hPreR (rOk, m₁R) (rBad, m₁R) hOkR)⟩
+
+/-- Negative control: an unsatisfiable `pre` never satisfies
+`AmbientFrameNonVacuousExactOn`. -/
+theorem not_ambientFrameNonVacuousExactOn_of_unsat_pre {α : Type}
+    {obs : Memory → α}
+    {pre : List Value → Memory → Prop}
+    {post : List Value → Memory → Value → Memory → Prop}
+    (hUnsat : ¬ PreconditionSatisfiable (fun p : List Value × Memory => pre p.1 p.2)) :
+    ¬ AmbientFrameNonVacuousExactOn obs pre post := by
+  rintro ⟨_, ⟨a, m₀, _, _, _, hPre, _, _⟩, _⟩
+  exact hUnsat ⟨(a, m₀), hPre⟩
+
+/-- Negative control: an unsatisfiable `post` never satisfies
+`AmbientFrameNonVacuousExactOn`. -/
+theorem not_ambientFrameNonVacuousExactOn_of_unsat_post {α : Type}
+    {obs : Memory → α}
+    {pre : List Value → Memory → Prop}
+    {post : List Value → Memory → Value → Memory → Prop}
+    (hUnsat : ∀ a m r m', pre a m → ¬ post a m r m') :
+    ¬ AmbientFrameNonVacuousExactOn obs pre post := by
+  rintro ⟨_, ⟨a, m₀, r, m₁, _, hPre, hOk, _⟩, _⟩
+  exact hUnsat a m₀ r m₁ hPre hOk
+
+/-- Negative control: a constant observation `obs` never satisfies
+`AmbientFrameNonVacuousExactOn`. -/
+theorem not_ambientFrameNonVacuousExactOn_of_const_obs {α : Type}
+    {obs : Memory → α}
+    {pre : List Value → Memory → Prop}
+    {post : List Value → Memory → Value → Memory → Prop}
+    (hConst : ∀ m₁ m₂, obs m₁ = obs m₂) :
+    ¬ AmbientFrameNonVacuousExactOn obs pre post := by
+  rintro ⟨_, ⟨_, _, _, m₁, m₁', _, _, hObsNe⟩, _⟩
+  exact hObsNe (hConst m₁' m₁)
+
+/-- Negative control: a return-value-blind frame postcondition never satisfies
+`AmbientFrameNonVacuousExactOn`. -/
+theorem not_ambientFrameNonVacuousExactOn_of_returnBlind {α : Type}
+    {obs : Memory → α}
+    {pre : List Value → Memory → Prop}
+    {post : List Value → Memory → Value → Memory → Prop}
+    (hBlind : ∀ a m r₁ r₂ m', pre a m → post a m r₁ m' → post a m r₂ m') :
+    ¬ AmbientFrameNonVacuousExactOn obs pre post := by
+  rintro ⟨_, _, ⟨a, m₀, m₁, rOk, rBad, hPre, hOk, hBad⟩⟩
+  exact hBad (hBlind a m₀ rOk rBad m₁ hPre hOk)
 
 /-! ### 6d. `kani#5238` Dropped-Clause / Loop-Invariant Adequacy Combinators -/
 
@@ -3214,6 +3573,7 @@ def kani5238_dropped_clause_admit_and_refute
     (hWfMut : bodyMut.wellFormed = true)
     (hArityMut : Trusted.Sequence.length wGood.args = bodyMut.argCount)
     (hArgsTyMut : argsMatchCalleeParamTys bodyMut wGood.args)
+    (hRootMut : RootEntryMemoryFor bodyMut wGood.mem₀)
     (hExecMut : execMirConcreteWithCallees fuelMut bodyMut callees
       wGood.args wGood.mem₀ = .returned retVal' mem₁' trMut)
     (hLoweredOk : ConjoinClauses lowered wGood.args wGood.mem₀ retVal' mem₁')
@@ -3229,15 +3589,16 @@ def kani5238_dropped_clause_admit_and_refute
      mem₁ := mem₁'
      trace := trMut
      h_wf := hWfMut
+     h_callees_wf := wGood.h_callees_wf
      h_arity := hArityMut
      h_args_ty := hArgsTyMut
-     h_root := wGood.h_root
+     h_root := hRootMut
      h_pre := wGood.h_pre
      h_exec := hExecMut
      h_post := hLoweredOk },
    ConcreteRefuteWitness.execReturn
      fuelMut wGood.args wGood.mem₀ retVal' mem₁' trMut
-     hWfMut hArityMut hArgsTyMut wGood.h_root wGood.h_pre hExecMut
+     hWfMut wGood.h_callees_wf hArityMut hArgsTyMut hRootMut wGood.h_pre hExecMut
      (fun hDecl => hDroppedBad (conjoinClauses_mem hDroppedMem hDecl)))
 
 /-- Propositional certification of the `kani#5238` dropped-clause soundness gap
@@ -3264,6 +3625,7 @@ theorem kani5238_dropped_clause_adequacy_gap
     (hWfMut : bodyMut.wellFormed = true)
     (hArityMut : Trusted.Sequence.length wGood.args = bodyMut.argCount)
     (hArgsTyMut : argsMatchCalleeParamTys bodyMut wGood.args)
+    (hRootMut : RootEntryMemoryFor bodyMut wGood.mem₀)
     (hExecMut : execMirConcreteWithCallees fuelMut bodyMut callees
       wGood.args wGood.mem₀ = .returned retVal' mem₁' trMut)
     (hLoweredOk : ConjoinClauses lowered wGood.args wGood.mem₀ retVal' mem₁')
@@ -3298,7 +3660,8 @@ theorem kani5238_dropped_clause_adequacy_gap
       ¬ BodySatisfiesEntry v2026ConcreteExecModel prog defId gaps bodyMut e) := by
   have hDeclBad : ¬ ConjoinClauses declared wGood.args wGood.mem₀ retVal' mem₁' :=
     fun hDecl => hDroppedBad (conjoinClauses_mem hDroppedMem hDecl)
-  have hDist := spec_distinguishes_mutant wGood hWfMut hArityMut hArgsTyMut hExecMut hDeclBad
+  have hDist := spec_distinguishes_mutant wGood hWfMut hArityMut hArgsTyMut
+    hRootMut hExecMut hDeclBad
   refine ⟨hDist.1, hDist.2.1,
     (fun _ _ _ _ hDecl => conjoinClauses_subset hLoweredSub hDecl), ?_, ?_, ?_,
     spec_distinguishes_mutant_bodies_ne wGood hExecMut hDeclBad, hDist.2.2.2.2⟩
@@ -3643,14 +4006,136 @@ theorem concreteRun_of_collectHeadsSteps :
           subst hS
           exact ConcreteRun.step hN (concreteRun_of_collectHeadsSteps hSub)
 
-/-- Decidable loop-head test: an active ROOT-frame state (`activeCallee = none`)
-positioned at the first statement of basic block `head`. -/
+/-- Every state collected by `collectHeadsSteps` is genuinely reachable along
+the segment and satisfies `isHead`. -/
+theorem mem_collectHeadsSteps_reaches :
+    ∀ {k : Nat} {body : CapturedMir} {isHead : MirExecState → Bool}
+      {s sEnd st : MirExecState} {hs : List MirExecState},
+      collectHeadsSteps k body isHead s = some (sEnd, hs) →
+      st ∈ hs →
+      ConcreteRun body s st ∧ isHead st = true
+  | 0, _, _, _, _, _, _, h, hMem => by
+    injection h with hEq
+    injection hEq with _ hL
+    subst hL
+    cases hMem
+  | k + 1, body, isHead, s, sEnd, st, hs, h, hMem => by
+    change (match concreteNextState body s with
+      | none => none
+      | some s' =>
+        match collectHeadsSteps k body isHead s' with
+        | none => none
+        | some r =>
+          some (r.1, match isHead s with
+                     | true => s :: r.2
+                     | false => r.2)) = some (sEnd, hs) at h
+    cases hN : concreteNextState body s with
+    | none => rw [hN] at h; cases h
+    | some s₁ =>
+      rw [hN] at h
+      have h' : (match collectHeadsSteps k body isHead s₁ with
+        | none => none
+        | some r =>
+          some (r.1, match isHead s with
+                     | true => s :: r.2
+                     | false => r.2)) = some (sEnd, hs) := h
+      cases hSub : collectHeadsSteps k body isHead s₁ with
+      | none => rw [hSub] at h'; cases h'
+      | some r =>
+        rw [hSub] at h'
+        cases r with
+        | mk sE hs₁ =>
+          injection h' with hEq
+          injection hEq with _ hL
+          subst hL
+          cases hH : isHead s with
+          | false =>
+            rw [hH] at hMem
+            have hRec := mem_collectHeadsSteps_reaches hSub hMem
+            exact ⟨ConcreteRun.step hN hRec.1, hRec.2⟩
+          | true =>
+            rw [hH] at hMem
+            cases hMem with
+            | head _ => exact ⟨ConcreteRun.refl s, hH⟩
+            | tail _ hTl =>
+              have hRec := mem_collectHeadsSteps_reaches hSub hTl
+              exact ⟨ConcreteRun.step hN hRec.1, hRec.2⟩
+
+/-- Every state collected by `collectHeadsToEnd` is genuinely reachable from `s`
+and satisfies `isHead`. -/
+theorem mem_collectHeadsToEnd_reaches :
+    ∀ {fuel : Nat} {body : CapturedMir} {isHead : MirExecState → Bool}
+      {s st : MirExecState} {hs : List MirExecState},
+      collectHeadsToEnd fuel body isHead s = some hs →
+      st ∈ hs →
+      ConcreteRun body s st ∧ isHead st = true
+  | 0, _, _, _, _, hs, h, _ => by
+    have h' : (none : Option (List MirExecState)) = some hs := h
+    cases h'
+  | fuel + 1, body, isHead, s, st, hs, h, hMem => by
+    change (match concreteNextState body s with
+      | none =>
+        some (match isHead s with
+              | true => [s]
+              | false => [])
+      | some s' =>
+        match collectHeadsToEnd fuel body isHead s' with
+        | none => none
+        | some hs' =>
+          some (match isHead s with
+                | true => s :: hs'
+                | false => hs')) = some hs at h
+    cases hN : concreteNextState body s with
+    | none =>
+      rw [hN] at h
+      injection h with hL
+      subst hL
+      cases hH : isHead s with
+      | false => rw [hH] at hMem; cases hMem
+      | true =>
+        rw [hH] at hMem
+        cases hMem with
+        | head _ => exact ⟨ConcreteRun.refl s, hH⟩
+        | tail _ hTl => cases hTl
+    | some s₁ =>
+      rw [hN] at h
+      have h' : (match collectHeadsToEnd fuel body isHead s₁ with
+        | none => none
+        | some hs' =>
+          some (match isHead s with
+                | true => s :: hs'
+                | false => hs')) = some hs := h
+      cases hSub : collectHeadsToEnd fuel body isHead s₁ with
+      | none => rw [hSub] at h'; cases h'
+      | some hs₁ =>
+        rw [hSub] at h'
+        injection h' with hL
+        subst hL
+        cases hH : isHead s with
+        | false =>
+          rw [hH] at hMem
+          have hRec := mem_collectHeadsToEnd_reaches hSub hMem
+          exact ⟨ConcreteRun.step hN hRec.1, hRec.2⟩
+        | true =>
+          rw [hH] at hMem
+          cases hMem with
+          | head _ => exact ⟨ConcreteRun.refl s, hH⟩
+          | tail _ hTl =>
+            have hRec := mem_collectHeadsToEnd_reaches hSub hTl
+            exact ⟨ConcreteRun.step hN hRec.1, hRec.2⟩
+
+/-- Decidable loop-head test: an active ROOT-frame state (`callStack = []`)
+positioned at the first statement of basic block `head`. Note that in
+`V2026_06_01`, returning from a linked callee restores `callStack = []` while
+setting `activeCallee := some callerBody`, so checking `callStack = []` (rather
+than `activeCallee = none`) correctly keeps tracking root loop-head visits
+after interprocedural calls while excluding nested callee frames. -/
 def isLoopHead (head : Nat) : MirExecState → Bool
   | .running s =>
     Nat.beq s.frame.blockIdx head && Nat.beq s.frame.stmtIdx 0 &&
-      (match s.memory.activeCallee with
-       | none => true
-       | some _ => false)
+      (match s.memory.callStack with
+       | [] => true
+       | _ :: _ => false)
   | .halted _ => false
   | .faulted _ => false
 
@@ -3675,11 +4160,177 @@ def LoopInvMaintained (body : CapturedMir) (callees : List CapturedMir)
   HeadInvOnRun body (isLoopHead cl.headBlock) cl.onState
     (.running (initMachineStateWithMemoryAndCallees body args mem₀ callees))
 
+/-- Concrete evidence that the run of `body` from `(args, mem₀)` genuinely
+reaches the root loop head `headBlock` at least once. -/
+def LoopHeadVisited (body : CapturedMir) (callees : List CapturedMir)
+    (headBlock : Nat) (args : List Value) (mem₀ : Memory) : Prop :=
+  ∃ s : MachineState,
+    ConcreteRun body
+      (.running (initMachineStateWithMemoryAndCallees body args mem₀ callees))
+      (.running s) ∧
+    isLoopHead headBlock (.running s) = true
+
+/-- Non-trivial multi-iteration loop witness: the run visits `headBlock` at two
+strictly distinct intermediate machine states (e.g., loop entry and back-edge),
+ruling out degenerate 0-iteration or straight-line paths. -/
+def LoopHeadVisitedTwice (body : CapturedMir) (callees : List CapturedMir)
+    (headBlock : Nat) (args : List Value) (mem₀ : Memory) : Prop :=
+  ∃ s₁ s₂ : MachineState,
+    ConcreteRun body
+      (.running (initMachineStateWithMemoryAndCallees body args mem₀ callees))
+      (.running s₁) ∧
+    isLoopHead headBlock (.running s₁) = true ∧
+    ConcreteRun body (.running s₁) (.running s₂) ∧
+    isLoopHead headBlock (.running s₂) = true ∧
+    s₁ ≠ s₂
+
+/-- Non-vacuous loop-invariant maintenance (`kani#5238` hardening): raw
+`LoopInvMaintained` holds vacuously for `inv := fun _ => False` whenever the
+loop head is dead/unreachable, or when execution aborts into `.faulted` (UB) or
+stops at `.externalCall` before entering the loop.
+`LoopInvNonVacuouslyMaintained` requires:
+1. well-formed root body, well-formed `callees`, valid entry arity/types, and
+   `RootEntryMemoryFor body mem₀`;
+2. concrete execution terminates normally in `.returned`;
+3. the root loop head `cl.headBlock` is genuinely visited (`LoopHeadVisited`);
+4. `cl.inv` holds at every reachable loop-head state (`LoopInvMaintained`). -/
+def LoopInvNonVacuouslyMaintained
+    (body : CapturedMir) (callees : List CapturedMir)
+    (cl : LoopInvClause) (args : List Value) (mem₀ : Memory) : Prop :=
+  body.wellFormed = true ∧
+  allBodiesWellFormed callees = true ∧
+  Trusted.Sequence.length args = body.argCount ∧
+  argsMatchCalleeParamTys body args ∧
+  RootEntryMemoryFor body mem₀ ∧
+  (∃ fuel retVal mem₁ tr,
+    execMirConcreteWithCallees fuel body callees args mem₀ =
+      .returned retVal mem₁ tr) ∧
+  LoopHeadVisited body callees cl.headBlock args mem₀ ∧
+  LoopInvMaintained body callees cl args mem₀
+
+/-- Negative control: an unsatisfiable invariant (`∀ s, ¬ cl.inv s`) can NEVER
+satisfy `LoopInvNonVacuouslyMaintained` (not on UB bodies, not on external-call
+bodies, and not on dead loop heads). -/
+theorem not_loopInvNonVacuouslyMaintained_of_false_inv
+    {body : CapturedMir} {callees : List CapturedMir} {cl : LoopInvClause}
+    {args : List Value} {mem₀ : Memory}
+    (hFalse : ∀ s, ¬ cl.inv s) :
+    ¬ LoopInvNonVacuouslyMaintained body callees cl args mem₀ := by
+  rintro ⟨_, _, _, _, _, _, ⟨s, hReach, hHead⟩, hMaint⟩
+  exact hFalse s (hMaint (.running s) hReach hHead)
+
+/-- Negative control: a body whose concrete run faults (`FailureKind.ub`, etc.)
+never satisfies `LoopInvNonVacuouslyMaintained` (even for `inv := True`). -/
+theorem not_loopInvNonVacuouslyMaintained_of_execFault
+    {body : CapturedMir} {callees : List CapturedMir} {cl : LoopInvClause}
+    {fuel : Nat} {args : List Value} {mem₀ : Memory}
+    {fk : FailureKind} {tr : List (Event MirEffect)}
+    (hExec : execMirConcreteWithCallees fuel body callees args mem₀ =
+      .faulted fk tr) :
+    ¬ LoopInvNonVacuouslyMaintained body callees cl args mem₀ := by
+  rintro ⟨_, _, _, _, _, ⟨fuelR, retVal, mem₁, trR, hRet⟩, _, _⟩
+  have hEq := execMirConcreteWithCallees_det
+    (fun h => ConcreteOutcome.noConfusion h)
+    (fun h => ConcreteOutcome.noConfusion h) hExec hRet
+  cases hEq
+
+/-- Negative control: a body whose concrete run stops at an unresolved external
+call never satisfies `LoopInvNonVacuouslyMaintained` (even for `inv := True`). -/
+theorem not_loopInvNonVacuouslyMaintained_of_execExternalCall
+    {body : CapturedMir} {callees : List CapturedMir} {cl : LoopInvClause}
+    {fuel : Nat} {args : List Value} {mem₀ : Memory}
+    {req : MirCallReq} {tr : List (Event MirEffect)}
+    (hExec : execMirConcreteWithCallees fuel body callees args mem₀ =
+      .externalCall req tr) :
+    ¬ LoopInvNonVacuouslyMaintained body callees cl args mem₀ := by
+  rintro ⟨_, _, _, _, _, ⟨fuelR, retVal, mem₁, trR, hRet⟩, _, _⟩
+  have hEq := execMirConcreteWithCallees_det
+    (fun h => ConcreteOutcome.noConfusion h)
+    (fun h => ConcreteOutcome.noConfusion h) hExec hRet
+  cases hEq
+
+/-- Negative control: a dead/unvisited loop head never satisfies
+`LoopInvNonVacuouslyMaintained`. -/
+theorem not_loopInvNonVacuouslyMaintained_of_unvisited_head
+    {body : CapturedMir} {callees : List CapturedMir} {cl : LoopInvClause}
+    {args : List Value} {mem₀ : Memory}
+    (hNoVisit : ¬ LoopHeadVisited body callees cl.headBlock args mem₀) :
+    ¬ LoopInvNonVacuouslyMaintained body callees cl args mem₀ := by
+  rintro ⟨_, _, _, _, _, _, hVis, _⟩
+  exact hNoVisit hVis
+
+/-- Extract `LoopHeadVisited` whenever `collectHeadsSteps` collects a `.running`
+state in `hs`. -/
+theorem loopHeadVisited_of_collectHeadsSteps
+    {k : Nat} {body : CapturedMir} {callees : List CapturedMir}
+    {headBlock : Nat} {args : List Value} {mem₀ : Memory}
+    {sEnd : MirExecState} {s : MachineState} {hs : List MirExecState}
+    (hSeg : collectHeadsSteps k body (isLoopHead headBlock)
+      (.running (initMachineStateWithMemoryAndCallees body args mem₀ callees)) =
+      some (sEnd, hs))
+    (hMem : (.running s) ∈ hs) :
+    LoopHeadVisited body callees headBlock args mem₀ :=
+  ⟨s, mem_collectHeadsSteps_reaches hSeg hMem⟩
+
+/-- Extract `LoopHeadVisited` whenever `collectHeadsToEnd` collects a `.running`
+state in `hs`. -/
+theorem loopHeadVisited_of_collectHeadsToEnd
+    {fuel : Nat} {body : CapturedMir} {callees : List CapturedMir}
+    {headBlock : Nat} {args : List Value} {mem₀ : Memory}
+    {s : MachineState} {hs : List MirExecState}
+    (hEnd : collectHeadsToEnd fuel body (isLoopHead headBlock)
+      (.running (initMachineStateWithMemoryAndCallees body args mem₀ callees)) =
+      some hs)
+    (hMem : (.running s) ∈ hs) :
+    LoopHeadVisited body callees headBlock args mem₀ :=
+  ⟨s, mem_collectHeadsToEnd_reaches hEnd hMem⟩
+
+/-- Structural conjunction of a list of loop-invariant clauses via `@List.rec`
+(zero `._unsafe_rec`). -/
+noncomputable def ConjoinLoopInvs (body : CapturedMir) (callees : List CapturedMir)
+    (invs : List LoopInvClause) (args : List Value) (mem₀ : Memory) : Prop :=
+  @List.rec LoopInvClause (fun _ => Prop) True
+    (fun cl _ rest => LoopInvMaintained body callees cl args mem₀ ∧ rest)
+    invs
+
+/-- Membership projection out of `ConjoinLoopInvs`. -/
+theorem conjoinLoopInvs_mem :
+    ∀ {body : CapturedMir} {callees : List CapturedMir}
+      {invs : List LoopInvClause} {cl : LoopInvClause}
+      {args : List Value} {mem₀ : Memory},
+      cl ∈ invs →
+      ConjoinLoopInvs body callees invs args mem₀ →
+      LoopInvMaintained body callees cl args mem₀
+  | _, _, [], _, _, _, hMem, _ => by cases hMem
+  | _, _, _ :: _, _, _, _, hMem, hConj => by
+    cases hMem with
+    | head _ => exact hConj.1
+    | tail _ hTl => exact conjoinLoopInvs_mem hTl hConj.2
+
+/-- Weakening `ConjoinLoopInvs` when every lowered loop invariant is declared. -/
+theorem conjoinLoopInvs_subset :
+    ∀ {body : CapturedMir} {callees : List CapturedMir}
+      {declared lowered : List LoopInvClause}
+      {args : List Value} {mem₀ : Memory},
+      (∀ cl, cl ∈ lowered → cl ∈ declared) →
+      ConjoinLoopInvs body callees declared args mem₀ →
+      ConjoinLoopInvs body callees lowered args mem₀
+  | _, _, _, [], _, _, _, _ => True.intro
+  | _, _, _, cl :: _rest, _, _, hSub, hDecl =>
+    ⟨conjoinLoopInvs_mem (hSub cl (List.Mem.head _)) hDecl,
+     conjoinLoopInvs_subset (fun c hc => hSub c (List.Mem.tail _ hc)) hDecl⟩
+
 /-- Concrete loop-invariant violation witness: a loop-head `MachineState`
-genuinely reachable from `(args, mem₀)` at which `cl.inv` fails. -/
+genuinely reachable from a well-formed root entry `(args, mem₀)` at which
+`cl.inv` fails. -/
 structure LoopInvViolation (body : CapturedMir) (callees : List CapturedMir)
     (cl : LoopInvClause) (args : List Value) (mem₀ : Memory) : Type where
   state : MachineState
+  h_wf : body.wellFormed = true
+  h_callees_wf : allBodiesWellFormed callees = true
+  h_arity : Trusted.Sequence.length args = body.argCount
+  h_args_ty : argsMatchCalleeParamTys body args
+  h_root : RootEntryMemoryFor body mem₀
   h_reach : ConcreteRun body
     (.running (initMachineStateWithMemoryAndCallees body args mem₀ callees))
     (.running state)
@@ -3710,12 +4361,14 @@ theorem loopInvViolation_reaches_mirTree
 
 The lowered obligation keeps only the final-state contract `(pre, post)`; the
 declared specification additionally requires loop invariant `cl`. If `bodyGood`
-is admitted and maintains `cl`, while `bodyMut` is ALSO admitted by `(pre, post)`
-on the same input yet violates `cl` at a reachable loop head, then:
+is admitted, visits `cl.headBlock`, and maintains `cl`, while `bodyMut` is ALSO
+admitted by `(pre, post)` on the same input yet violates `cl` at a reachable
+loop head, then:
 
 1. the lowered obligation accepts both bodies' final outcomes (it cannot see
    the bug, even when the two outcomes are identical);
-2. the declared loop invariant holds on `bodyGood` and fails on `bodyMut`;
+2. the declared loop invariant holds NON-VACUOUSLY on `bodyGood` and fails on
+   `bodyMut`;
 3. `bodyMut` is a genuinely different body. -/
 theorem kani5238_dropped_loop_invariant_gap
     {bodyGood bodyMut : CapturedMir} {callees : List CapturedMir}
@@ -3723,13 +4376,14 @@ theorem kani5238_dropped_loop_invariant_gap
     {post : List Value → Memory → Value → Memory → Prop}
     {cl : LoopInvClause}
     (wGood : ConcreteAdmitWitness bodyGood callees pre post)
+    (hVisited : LoopHeadVisited bodyGood callees cl.headBlock wGood.args wGood.mem₀)
     (hGoodInv : LoopInvMaintained bodyGood callees cl wGood.args wGood.mem₀)
     (wMut : ConcreteAdmitWitness bodyMut callees pre post)
     (hArgs : wMut.args = wGood.args) (hMem : wMut.mem₀ = wGood.mem₀)
     (v : LoopInvViolation bodyMut callees cl wMut.args wMut.mem₀) :
     (post wGood.args wGood.mem₀ wGood.retVal wGood.mem₁ ∧
       post wGood.args wGood.mem₀ wMut.retVal wMut.mem₁) ∧
-    LoopInvMaintained bodyGood callees cl wGood.args wGood.mem₀ ∧
+    LoopInvNonVacuouslyMaintained bodyGood callees cl wGood.args wGood.mem₀ ∧
     ¬ LoopInvMaintained bodyMut callees cl wGood.args wGood.mem₀ ∧
     bodyMut ≠ bodyGood := by
   have hPostMut : post wGood.args wGood.mem₀ wMut.retVal wMut.mem₁ := by
@@ -3740,10 +4394,68 @@ theorem kani5238_dropped_loop_invariant_gap
     have h := not_loopInvMaintained_of_violation v
     rw [hArgs, hMem] at h
     exact h
-  refine ⟨⟨wGood.h_post, hPostMut⟩, hGoodInv, hNotMut, ?_⟩
+  have hGoodNV :
+      LoopInvNonVacuouslyMaintained bodyGood callees cl wGood.args wGood.mem₀ :=
+    ⟨wGood.h_wf, wGood.h_callees_wf, wGood.h_arity, wGood.h_args_ty,
+     wGood.h_root, ⟨wGood.fuel, wGood.retVal, wGood.mem₁, wGood.trace, wGood.h_exec⟩,
+     hVisited, hGoodInv⟩
+  refine ⟨⟨wGood.h_post, hPostMut⟩, hGoodNV, hNotMut, ?_⟩
   intro hEq
   subst hEq
   exact hNotMut hGoodInv
+
+/-- Multi-clause `kani#5238` dropped loop-invariant list gap: when lowering
+retains `lowered ⊆ declared` loop invariants and drops `dropped ∈ declared`,
+and `bodyGood` maintains all `declared` (with `dropped.headBlock` visited)
+while `bodyMut` satisfies `(pre, post)` and all `lowered` loop invariants yet
+violates `dropped`, then `dropped ∉ lowered`, lowering is a strict weakening,
+`bodyGood` non-vacuously maintains `dropped`, `bodyMut` fails `declared`, and
+`bodyMut ≠ bodyGood`. -/
+theorem kani5238_dropped_loop_invariant_list_gap
+    {bodyGood bodyMut : CapturedMir} {callees : List CapturedMir}
+    {pre : List Value → Memory → Prop}
+    {post : List Value → Memory → Value → Memory → Prop}
+    {declared lowered : List LoopInvClause} {dropped : LoopInvClause}
+    (wGood : ConcreteAdmitWitness bodyGood callees pre post)
+    (hDroppedMem : dropped ∈ declared)
+    (hLoweredSub : ∀ cl, cl ∈ lowered → cl ∈ declared)
+    (hVisited : LoopHeadVisited bodyGood callees dropped.headBlock wGood.args wGood.mem₀)
+    (hGoodDecl : ConjoinLoopInvs bodyGood callees declared wGood.args wGood.mem₀)
+    (wMut : ConcreteAdmitWitness bodyMut callees pre post)
+    (hArgs : wMut.args = wGood.args) (hMem : wMut.mem₀ = wGood.mem₀)
+    (hMutLowered : ConjoinLoopInvs bodyMut callees lowered wGood.args wGood.mem₀)
+    (v : LoopInvViolation bodyMut callees dropped wMut.args wMut.mem₀) :
+    (post wGood.args wGood.mem₀ wGood.retVal wGood.mem₁ ∧
+      post wGood.args wGood.mem₀ wMut.retVal wMut.mem₁) ∧
+    ConjoinLoopInvs bodyGood callees lowered wGood.args wGood.mem₀ ∧
+    ConjoinLoopInvs bodyMut callees lowered wGood.args wGood.mem₀ ∧
+    LoopInvNonVacuouslyMaintained bodyGood callees dropped wGood.args wGood.mem₀ ∧
+    ¬ ConjoinLoopInvs bodyMut callees declared wGood.args wGood.mem₀ ∧
+    ¬ dropped ∈ lowered ∧
+    bodyMut ≠ bodyGood := by
+  have hPostMut : post wGood.args wGood.mem₀ wMut.retVal wMut.mem₁ := by
+    have h := wMut.h_post
+    rw [hArgs, hMem] at h
+    exact h
+  have hNotDropped : ¬ LoopInvMaintained bodyMut callees dropped wGood.args wGood.mem₀ := by
+    have h := not_loopInvMaintained_of_violation v
+    rw [hArgs, hMem] at h
+    exact h
+  have hGoodDropped : LoopInvMaintained bodyGood callees dropped wGood.args wGood.mem₀ :=
+    conjoinLoopInvs_mem hDroppedMem hGoodDecl
+  have hGoodNV :
+      LoopInvNonVacuouslyMaintained bodyGood callees dropped wGood.args wGood.mem₀ :=
+    ⟨wGood.h_wf, wGood.h_callees_wf, wGood.h_arity, wGood.h_args_ty,
+     wGood.h_root, ⟨wGood.fuel, wGood.retVal, wGood.mem₁, wGood.trace, wGood.h_exec⟩,
+     hVisited, hGoodDropped⟩
+  refine ⟨⟨wGood.h_post, hPostMut⟩,
+    conjoinLoopInvs_subset hLoweredSub hGoodDecl,
+    hMutLowered, hGoodNV,
+    (fun hDecl => hNotDropped (conjoinLoopInvs_mem hDroppedMem hDecl)),
+    (fun hIn => hNotDropped (conjoinLoopInvs_mem hIn hMutLowered)), ?_⟩
+  intro hEq
+  subst hEq
+  exact hNotDropped hGoodDropped
 
 /-! ### 6e. Vacuity Negative Controls & `VacuityClass` Connections -/
 
