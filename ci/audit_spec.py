@@ -985,6 +985,32 @@ def auditConstMinorBody : Nat → Expr → Option Expr
       else auditConstMinorBody fuel (b.lowerLooseBVars 1 1)
     | e' => some e'
 
+def auditOneSidedOutput (env : Environment) (lctx : LocalContext)
+    (fv1 fv2 : FVarId) (fuel : Nat) (lhs rhs : Expr) : Bool :=
+  let u1L := auditTermUsesAnyFVar env lctx fv1 fv1 fuel lhs
+  let u1R := auditTermUsesAnyFVar env lctx fv1 fv1 fuel rhs
+  let u2L := auditTermUsesAnyFVar env lctx fv2 fv2 fuel lhs
+  let u2R := auditTermUsesAnyFVar env lctx fv2 fv2 fuel rhs
+  (u1L != u1R) || (u2L != u2R)
+
+def auditUnwrapDecideEq? (env : Environment) (lctx : LocalContext)
+    (lhs rhs : Expr) : Option Expr :=
+  let wl := auditWhnf env lctx lhs
+  let wr := auditWhnf env lctx rhs
+  let check (side other : Expr) : Option Expr :=
+    if other == mkConst ``Bool.true || other == mkConst ``Bool.false then
+      let fn := auditStripMData side.getAppFn
+      let args := side.getAppArgs
+      match fn with
+      | .const n _ =>
+        if n == ``Decidable.rec && args.size >= 5 then some args[0]!
+        else none
+      | _ => none
+    else none
+  match check wl wr with
+  | some p => some p
+  | none => check wr wl
+
 def auditPropConstrainsAnyFVar (env : Environment) (lctx : LocalContext)
     (fv1 fv2 : FVarId) : Nat → Expr → Bool
   | 0, _ => false
@@ -1015,8 +1041,6 @@ def auditPropConstrainsAnyFVar (env : Environment) (lctx : LocalContext)
               (b.instantiate1 (.fvar fv))
         | .letE _ _ v b _ =>
           auditPropConstrainsAnyFVar env lctx fv1 fv2 fuel (b.instantiate1 v)
-        | .proj _ _ s =>
-          auditTermUsesAnyFVar env lctx fv1 fv2 fuel s
         | .app _ _ =>
           let fn := auditStripMData e.getAppFn
           let args := e.getAppArgs
@@ -1045,6 +1069,18 @@ def auditPropConstrainsAnyFVar (env : Environment) (lctx : LocalContext)
                   auditPropConstrainsAnyFVar env lctx' fv1 fv2 fuel xb'
               | _ =>
                 auditPropConstrainsAnyFVar env lctx fv1 fv2 fuel args[1]!
+            else if n == ``Eq && args.size == 3 then
+              match auditUnwrapDecideEq? env lctx args[1]! args[2]! with
+              | some p =>
+                auditPropConstrainsAnyFVar env lctx fv1 fv2 fuel p
+              | none =>
+                auditOneSidedOutput env lctx fv1 fv2 fuel args[1]! args[2]!
+            else if n == ``HEq && args.size == 4 then
+              auditOneSidedOutput env lctx fv1 fv2 fuel args[1]! args[3]!
+            else if n == ``Nat.le && args.size == 2 then
+              auditOneSidedOutput env lctx fv1 fv2 fuel args[0]! args[1]!
+            else if n == ``List.Mem && args.size == 3 then
+              auditOneSidedOutput env lctx fv1 fv2 fuel args[1]! args[2]!
             else
               match env.find? n with
               | some (.recInfo rval) =>
@@ -1073,16 +1109,18 @@ def auditPropConstrainsAnyFVar (env : Environment) (lctx : LocalContext)
                     (Array.range nMinors).all fun idx =>
                       auditPropConstrainsAnyFVar env lctx fv1 fv2 fuel
                         args[firstM + idx]!
-                else
+                else false
+              | _ =>
+                -- Fail closed on non-relational `Init`/`Std`/custom inductive
+                -- heads (`List.Sublist`, `List.Pairwise`, custom inductives):
+                -- only `Trusted.*` / `Anneal.*` domain predicates qualify.
+                match auditModuleOf env n with
+                | some mod =>
+                  (mod.getRoot == `Trusted || mod.getRoot == `Anneal) &&
                   args.any fun a =>
                     auditTermUsesAnyFVar env lctx fv1 fv2 fuel a
-              | _ =>
-                args.any fun a =>
-                  auditTermUsesAnyFVar env lctx fv1 fv2 fuel a
-          | _ =>
-            auditTermUsesAnyFVar env lctx fv1 fv2 fuel fn ||
-            args.any fun a =>
-              auditTermUsesAnyFVar env lctx fv1 fv2 fuel a
+                | none => false
+          | _ => false
         | _ => false
 
 def auditApplyPost4 (postExpr : Expr) :
@@ -5485,6 +5523,206 @@ def _var_visible(var: str, expr: str) -> bool:
     )
 
 
+_NAT_MEM_FIELD_RE = re.compile(
+    r"\.(?:length|nextTag|nextProtector|size|count)\b"
+)
+
+
+def _term_uses_var(
+    var: str,
+    expr: str,
+    decl_infos: dict[str, _LeanDeclInfo],
+    *,
+    depth: int = 0,
+    seen_helpers: frozenset[str] = frozenset(),
+) -> bool:
+    """Whether data term `expr` meaningfully depends on `var`.
+
+    Rejects `let _ := var; c`, `(c, var).1`, `Function.const _ c var`,
+    `flip Function.const var c`, `Option.isSome (some var)`,
+    `List.isEmpty (var :: [])`, local helpers ignoring `var`, and opaque
+    `[...]`/`⟨...⟩`/`fun` literals.
+    """
+    if depth > 16 or not var or var == "_" or var.startswith("_"):
+        return False
+    s = _desugar_pipelines(expr)
+    if not s:
+        return False
+    var_re = re.compile(rf"{_LEAN_NB}{re.escape(var)}{_LEAN_NA}")
+    if not var_re.search(s):
+        return False
+    let_split = _split_let_clause(s)
+    if let_split is not None:
+        bname, rhs_expr, cont = let_split
+        bname_re = re.compile(rf"{_LEAN_NB}{re.escape(bname)}{_LEAN_NA}")
+        if bname == "_" or bname.startswith("_") or not bname_re.search(cont):
+            return _term_uses_var(
+                var, cont, decl_infos, depth=depth + 1, seen_helpers=seen_helpers
+            )
+        if bname == var:
+            return _term_uses_var(
+                var,
+                rhs_expr,
+                decl_infos,
+                depth=depth + 1,
+                seen_helpers=seen_helpers,
+            ) and _term_uses_var(
+                bname,
+                cont,
+                decl_infos,
+                depth=depth + 1,
+                seen_helpers=seen_helpers,
+            )
+        if _term_uses_var(
+            var, rhs_expr, decl_infos, depth=depth + 1, seen_helpers=seen_helpers
+        ) and _term_uses_var(
+            bname, cont, decl_infos, depth=depth + 1, seen_helpers=seen_helpers
+        ):
+            return True
+        return _term_uses_var(
+            var, cont, decl_infos, depth=depth + 1, seen_helpers=seen_helpers
+        )
+    if re.match(r"^(?:fun\b|λ(?![A-Za-z0-9_']))", s):
+        return False
+    if (s.startswith("[") and s.endswith("]")) or (
+        s.startswith("⟨") and s.endswith("⟩")
+    ):
+        return False
+    is_proj, proj_elem = _extract_proj_pair(s)
+    if is_proj:
+        return proj_elem is not None and _term_uses_var(
+            var,
+            proj_elem,
+            decl_infos,
+            depth=depth + 1,
+            seen_helpers=seen_helpers,
+        )
+    # Strip type ascription `(e : T)`.
+    colon = _top_level_colon(s)
+    if colon != -1:
+        return _term_uses_var(
+            var,
+            s[:colon],
+            decl_infos,
+            depth=depth + 1,
+            seen_helpers=seen_helpers,
+        )
+    # Binary arithmetic/cons operators: inspect each operand structurally.
+    for op in ("+", "-", "*", "/", "++", "::"):
+        parts = _split_top_level_op(s, op)
+        if len(parts) > 1:
+            return any(
+                _term_uses_var(
+                    var,
+                    p,
+                    decl_infos,
+                    depth=depth + 1,
+                    seen_helpers=seen_helpers,
+                )
+                for p in parts
+            )
+    args = _split_top_level_args(s)
+    if len(args) >= 2:
+        raw_head = args[0]
+        rest = args[1:]
+        if re.match(r"^\(\s*(?:fun(?![A-Za-z0-9_'])|λ)", raw_head):
+            lp, lb = _extract_lambda_params_and_body(raw_head)
+            if lp:
+                for k, arg in enumerate(rest):
+                    if _term_uses_var(
+                        var,
+                        arg,
+                        decl_infos,
+                        depth=depth + 1,
+                        seen_helpers=seen_helpers,
+                    ):
+                        if k < len(lp) and _term_uses_var(
+                            lp[k][0],
+                            lb,
+                            decl_infos,
+                            depth=depth + 1,
+                            seen_helpers=seen_helpers,
+                        ):
+                            return True
+                return False
+        head = raw_head.removeprefix("_root_.").removeprefix("@")
+        if head in ("id", "Function.id") and len(rest) == 1:
+            return _term_uses_var(
+                var,
+                rest[0],
+                decl_infos,
+                depth=depth + 1,
+                seen_helpers=seen_helpers,
+            )
+        if head == "Function.const" and len(rest) >= 2:
+            return _term_uses_var(
+                var,
+                rest[1],
+                decl_infos,
+                depth=depth + 1,
+                seen_helpers=seen_helpers,
+            )
+        if (
+            head == "flip"
+            and len(rest) >= 3
+            and rest[0].removeprefix("_root_.").removeprefix("@")
+            == "Function.const"
+        ):
+            return _term_uses_var(
+                var,
+                rest[2],
+                decl_infos,
+                depth=depth + 1,
+                seen_helpers=seen_helpers,
+            )
+        if head in ("Option.isSome", "Option.isNone") and len(rest) == 1:
+            inner = _strip_outer_parens(rest[0])
+            if re.match(r"^(?:Option\.)?(?:some|none)\b", inner):
+                return False
+        if head in ("List.isEmpty", "List.length") and len(rest) == 1:
+            inner = _strip_outer_parens(rest[0])
+            if (inner.startswith("[") and inner.endswith("]")) or len(
+                _split_top_level_op(inner, "::")
+            ) > 1:
+                return False
+        hd = _lookup_local_decl(head, decl_infos)
+        if hd is not None and hd.name not in seen_helpers and hd.body:
+            explicit = not raw_head.startswith("@")
+            sig_p = _extract_param_names_from_sig(
+                hd.signature, explicit_only=explicit
+            )
+            lam_p, lam_b = _extract_lambda_params_and_body(hd.body)
+            hd_params = [*sig_p, *lam_p]
+            hd_body = lam_b if lam_p else hd.body
+            next_seen = seen_helpers | {hd.name}
+            for k, arg in enumerate(rest):
+                if k < len(hd_params) and _term_uses_var(
+                    var, arg, decl_infos, depth=depth + 1, seen_helpers=next_seen
+                ):
+                    if _term_uses_var(
+                        hd_params[k][0],
+                        hd_body,
+                        decl_infos,
+                        depth=depth + 1,
+                        seen_helpers=next_seen,
+                    ):
+                        return True
+            return False
+        return _term_uses_var(
+            var,
+            raw_head,
+            decl_infos,
+            depth=depth + 1,
+            seen_helpers=seen_helpers,
+        ) or any(
+            _term_uses_var(
+                var, a, decl_infos, depth=depth + 1, seen_helpers=seen_helpers
+            )
+            for a in rest
+        )
+    return _var_visible(var, s)
+
+
 def _expr_constrains_var(
     var: str,
     expr: str,
@@ -5668,12 +5906,12 @@ def _expr_constrains_var(
         return proj_elem is not None and rec(var, proj_elem)
 
     # Relational atom (`mem1.x = mem0.x`, `mem1.n ≤ k`, `v ∈ mem1.xs`): it
-    # constrains `var` only if `var` is visible on EXACTLY one side outside
-    # list/anonymous-constructor literals and lambdas. `0 + m.n = m.n`,
-    # `[m].length = 1`, and `List.Forall (fun _ => True) [m]` do not.
+    # constrains `var` only if `var` is used meaningfully on EXACTLY one side
+    # (filtering `Function.const`, `(0, m).1`, `let _ := m`, dropping helpers,
+    # and trivial `0 ≤ m.nextTag` Nat lower bounds).
     rel = _split_top_level_relation(s)
     if rel is not None:
-        lhs, _op, rhs = rel
+        lhs, op, rhs = rel
         for side, other in ((lhs, rhs), (rhs, lhs)):
             if _normalize_ws(other) in ("true", "Bool.true", "_root_.Bool.true"):
                 dm = re.match(
@@ -5683,7 +5921,19 @@ def _expr_constrains_var(
                 )
                 if dm:
                     return rec(var, dm.group(1))
-        return _var_visible(var, lhs) != _var_visible(var, rhs)
+        if (
+            op in ("≤", "<=")
+            and _normalize_ws(lhs) == "0"
+            and _NAT_MEM_FIELD_RE.search(rhs)
+        ) or (
+            op in ("≥", ">=")
+            and _normalize_ws(rhs) == "0"
+            and _NAT_MEM_FIELD_RE.search(lhs)
+        ):
+            return False
+        return _term_uses_var(var, lhs, infos) != _term_uses_var(
+            var, rhs, infos
+        )
 
     # Prefix forms, beta redexes, and local helper argument-drop detection.
     args = _split_top_level_args(s)
@@ -5771,7 +6021,7 @@ def _expr_constrains_var(
         # `@id Prop`, `cond`, `Function.comp`, `PProd.fst`, `List.Forall`,
         # `show … from`, ...) can discard them, so fail closed.
         return _is_contract_predicate_head(head) and any(
-            _var_visible(var, a) for a in rest
+            _term_uses_var(var, a, infos) for a in rest
         )
     return False
 
@@ -6432,22 +6682,35 @@ def _asserted_symbols_in_expr(
 
     # External atom: only a known Anneal/Trusted contract predicate
     # (`StatefulClaim.holds ⟨pre, post⟩`, `AmbientFrameExactOn …`) asserts the
-    # local declarations it mentions. Any other external head (`@id Prop`,
-    # `cast`, `cond`, `Function.comp`, `PProd.fst`, `List.Forall`, …) may
-    # discard its arguments, so nothing is counted as asserted (fail closed).
+    # local declarations passed in its arguments. Inspect each argument
+    # structurally so `Trusted.X ((∀…, inv) → True)` or `Trusted.X (¬ inv)`
+    # still fail closed.
     atom_args = _split_top_level_args(s)
     if not atom_args or not _is_contract_predicate_head(
         atom_args[0].removeprefix("_root_.")
     ):
         return set()
     out_atom: set[str] = set()
-    for tok in set(_IDENT_TOKEN_RE.findall(s)):
-        for cand in _resolve_token_to_decls(tok, by_full, by_last):
-            out_atom.add(cand)
-            if cand not in seen:
-                hstmt = _decl_statement(by_full[cand])
-                if hstmt:
-                    out_atom |= rec(hstmt, seen | {cand})
+    for arg in atom_args[1:]:
+        a_clean = _strip_outer_parens(arg)
+        if not a_clean:
+            continue
+        if (a_clean.startswith("{") and a_clean.endswith("}")) or (
+            a_clean.startswith("⟨") and a_clean.endswith("⟩")
+        ):
+            for field in _split_top_level_op(a_clean[1:-1], ","):
+                _, fval = _split_top_level_assign(field)
+                out_atom |= rec(fval or field)
+            continue
+        if re.fullmatch(_LEAN_NAME, a_clean.removeprefix("_root_.")):
+            for cand in _resolve_token_to_decls(a_clean, by_full, by_last):
+                out_atom.add(cand)
+                if cand not in seen:
+                    hstmt = _decl_statement(by_full[cand])
+                    if hstmt:
+                        out_atom |= rec(hstmt, seen | {cand})
+            continue
+        out_atom |= rec(a_clean)
     return out_atom
 
 
@@ -7803,19 +8066,23 @@ def _run_standalone_cli(args: argparse.Namespace, anneal_root: Path) -> int:
         return 2
     if (
         not needs_lean
-        and any(
-            x is not None
-            for x in (
-                args.spec_pre,
-                args.spec_post,
-                args.spec_body,
-                args.spec_callees,
+        and (
+            bool(args.extra_lean_lib)
+            or any(
+                x is not None
+                for x in (
+                    args.spec_pre,
+                    args.spec_post,
+                    args.spec_body,
+                    args.spec_callees,
+                )
             )
         )
     ):
         print(
-            "audit_spec: error: --spec-pre/--spec-post/--spec-body/"
-            "--spec-callees require --positive-witness or --negative-refute",
+            "audit_spec: error: --extra-lean-lib/--spec-pre/--spec-post/"
+            "--spec-body/--spec-callees require --positive-witness or "
+            "--negative-refute",
             file=sys.stderr,
         )
         return 2
@@ -8210,7 +8477,7 @@ def main(argv: list[str] | None = None) -> int:
     if standalone_mode:
         return _run_standalone_cli(args, anneal_root)
 
-    if any(
+    if bool(args.extra_lean_lib) or any(
         x is not None
         for x in (
             args.spec_pre,
@@ -8220,9 +8487,9 @@ def main(argv: list[str] | None = None) -> int:
         )
     ):
         print(
-            "audit_spec: error: --spec-pre/--spec-post/--spec-body/"
-            "--spec-callees are only valid with --positive-witness / "
-            "--negative-refute",
+            "audit_spec: error: --extra-lean-lib/--spec-pre/--spec-post/"
+            "--spec-body/--spec-callees are only valid with "
+            "--positive-witness / --negative-refute",
             file=sys.stderr,
         )
         return 2

@@ -4319,5 +4319,232 @@ def NegativeRefute.r_{tag} :
             self.assertIn("do not match expected sharedCallees@SharedSpec", res_bad.detail)
 
 
+class DroppedContractsA3TermAndContractArgTests(unittest.TestCase):
+    """A3: term-level dropping inside relations and contract-predicate args."""
+
+    CLEAN_LEAN = DroppedContractsAuditTests.CLEAN_LEAN
+    _clean_metadata = DroppedContractsAuditTests._clean_metadata
+    _write_case = DroppedContractsAuditTests._write_case
+    POST = DroppedContractsAdversarialTests.POST
+
+    def _check(self, lean: str) -> audit_spec.DroppedContractsReport:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = self._write_case(
+                Path(tmp), self._clean_metadata(), lean_text=lean
+            )
+            return audit_spec.check_dropped_contracts(p)
+
+    def _assert_code(self, lean: str, code: str, label: str) -> None:
+        res = self._check(lean)
+        self.assertFalse(res.passed, label)
+        self.assertFalse(res.infrastructure_error, (label, res.detail))
+        self.assertTrue(
+            any(f.code == code for f in res.findings), (label, res.findings)
+        )
+
+    def test_a3_veil226_relational_term_drop_and_zero_le_bypasses(self) -> None:
+        attacks = {
+            "rel_const": (
+                "def post_accum (args : List Value) (_mem0 : Memory) "
+                "(ret : Value) (mem1 : Memory) : Prop :=\n"
+                "  ret = args.headD ret ∧ Function.const Memory 0 mem1 = 0"
+            ),
+            "rel_prod_fst": (
+                "def post_accum (args : List Value) (_mem0 : Memory) "
+                "(ret : Value) (mem1 : Memory) : Prop :=\n"
+                "  ret = args.headD ret ∧ (0, mem1).1 = 0"
+            ),
+            "rel_option_isSome": (
+                "def post_accum (args : List Value) (_mem0 : Memory) "
+                "(ret : Value) (mem1 : Memory) : Prop :=\n"
+                "  ret = args.headD ret ∧ Option.isSome (some mem1) = true"
+            ),
+            "rel_list_isEmpty": (
+                "def post_accum (args : List Value) (_mem0 : Memory) "
+                "(ret : Value) (mem1 : Memory) : Prop :=\n"
+                "  ret = args.headD ret ∧ List.isEmpty (mem1 :: []) = false"
+            ),
+            "rel_helper_drop": (
+                "def constZero (_m : Memory) : Nat := 0\n"
+                "def post_accum (args : List Value) (_mem0 : Memory) "
+                "(ret : Value) (mem1 : Memory) : Prop :=\n"
+                "  ret = args.headD ret ∧ constZero mem1 = 0"
+            ),
+            "rel_let_drop": (
+                "def post_accum (args : List Value) (_mem0 : Memory) "
+                "(ret : Value) (mem1 : Memory) : Prop :=\n"
+                "  ret = args.headD ret ∧ (let _ := mem1; 0) = 0"
+            ),
+            "rel_zero_le": (
+                "def post_accum (args : List Value) (_mem0 : Memory) "
+                "(ret : Value) (mem1 : Memory) : Prop :=\n"
+                "  ret = args.headD ret ∧ 0 ≤ mem1.nextTag"
+            ),
+            "trusted_const_arg": (
+                "def post_accum (args : List Value) (_mem0 : Memory) "
+                "(ret : Value) (mem1 : Memory) : Prop :=\n"
+                "  ret = args.headD ret ∧ Trusted.MirSemantics.wellFormed "
+                "(Function.const Memory emptyMemory mem1)"
+            ),
+        }
+        for label, bad_post in attacks.items():
+            self._assert_code(
+                self.CLEAN_LEAN.replace(self.POST, bad_post),
+                "veil226_ambient_memory_ignored",
+                label,
+            )
+
+        # Positive controls: non-dropping helper and arithmetic on `mem1`.
+        good_posts = {
+            "rel_real_helper": (
+                "def tagOf (m : Memory) : Nat := m.nextTag\n"
+                "def post_accum (args : List Value) (mem0 : Memory) "
+                "(ret : Value) (mem1 : Memory) : Prop :=\n"
+                "  ret = args.headD ret ∧ tagOf mem1 = mem0.nextTag"
+            ),
+            "rel_arith_mem1": (
+                "def post_accum (args : List Value) (mem0 : Memory) "
+                "(ret : Value) (mem1 : Memory) : Prop :=\n"
+                "  ret = args.headD ret ∧ mem1.nextTag + 1 = mem0.nextTag + 2"
+            ),
+        }
+        for label, ok_post in good_posts.items():
+            res = self._check(self.CLEAN_LEAN.replace(self.POST, ok_post))
+            self.assertTrue(res.passed, (label, res.findings))
+
+    def test_a3_kani5238_contract_pred_argument_polarity_bypasses(self) -> None:
+        attacks = {
+            "trusted_imp_true": self.CLEAN_LEAN.replace(
+                "(∀ i acc, loop_inv_sum i acc) ∧",
+                "Trusted.VerificationResult.LoopInvariantHolds "
+                "((∀ i acc, loop_inv_sum i acc) → True) ∧",
+            ),
+            "trusted_neg": self.CLEAN_LEAN.replace(
+                "(∀ i acc, loop_inv_sum i acc) ∧",
+                "Trusted.VerificationResult.LoopInvariantHolds "
+                "(¬ loop_inv_sum 0 0) ∧",
+            ),
+        }
+        for label, lean in attacks.items():
+            self._assert_code(lean, "kani5238_clause_not_asserted", label)
+
+        # Positive control: record literal inside `StatefulClaim.holds`.
+        ok_lean = self.CLEAN_LEAN.replace(
+            "post_accum args mem0 ret mem1 ∧",
+            "StatefulClaim.holds { pre := pre_nonneg, post := post_accum } ∧",
+        )
+        res = self._check(ok_lean)
+        self.assertTrue(res.passed, res.findings)
+
+
+class LiveA3InspectorFailClosedTests(unittest.TestCase):
+    """A3: live Lean + `bwrap` tests verifying fail-closed inversion of
+    `auditPropConstrainsAnyFVar` on two-sided identities and unknown heads."""
+
+    A3_BYPASS_POSTS = {
+        "reverse_reverse": (
+            "fun _ _ _ m => m.callerLocals.reverse.reverse = m.callerLocals"
+        ),
+        "map_id": (
+            "fun _ _ _ m => m.callerLocals.map id = m.callerLocals"
+        ),
+        "nat_add_mul": (
+            "fun _ _ _ m => m.nextTag + m.nextTag = 2 * m.nextTag"
+        ),
+        "list_sublist_nil": (
+            "fun _ _ _ m => List.Sublist [] m.callerLocals"
+        ),
+        "list_pairwise_true": (
+            "fun _ _ r _ => List.Pairwise (fun _ _ => True) [r]"
+        ),
+        "custom_inductive": (
+            "fun _ _ r _ => FakeAlways r"
+        ),
+        "decide_nat_add_mul": (
+            "fun _ _ _ m => decide (m.nextTag + m.nextTag = 2 * m.nextTag) = true"
+        ),
+    }
+
+    A3_VALID_POSTS = {
+        "decide_valid_mem": (
+            "fun _ m0 _ m1 => decide (m1.nextTag = m0.nextTag) = true"
+        ),
+        "nat_le_valid": "fun _ m0 _ m1 => m1.nextTag ≤ m0.nextTag + 1",
+        "trusted_domain_pred": (
+            "fun _ _ _ m1 => RootEntryMemory m1"
+        ),
+    }
+
+    def test_live_a3_inspector_fail_closed_on_two_sided_and_unknown_heads(
+        self,
+    ) -> None:
+        sandbox = _require_bwrap(self)
+        lean_bin = _require_real_lean(self)
+        lean_lib = _require_prebuilt_lean_lib(self)
+        src = (
+            _V2026_SHARED_PREAMBLE
+            + "\ninductive FakeAlways : Value → Prop\n"
+            "  | always (r : Value) : FakeAlways r\n"
+        )
+        all_posts = {**self.A3_BYPASS_POSTS, **self.A3_VALID_POSTS}
+        for tag, post in all_posts.items():
+            src += f"""
+def post_{tag} : List Value → Memory → Value → Memory → Prop := {post}
+def NegativeRefute.r_{tag} :
+    ConcreteRefuteWitness addOneMutUb [] addOnePreOvf post_{tag} :=
+  .execFault 8 [u32Val 4294967295] (initMemoryOfBody addOneMutUb) .ub []
+    rfl rfl rfl ⟨⟨4294967295, Nat.le_of_ble_eq_true rfl, rfl⟩, True.intro⟩
+    (rootEntryMemoryForProgram_nil
+      (rootEntryMemoryFor_initMemoryOfBody (body := addOneMutUb) rfl True.intro))
+    rfl rfl
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            stage = audit_spec._LeanStage(
+                sandbox=sandbox,
+                lean_bin=lean_bin,
+                stage_dir=Path(tmp) / "stage",
+                lean_memory_mb=None,
+                timeout=300.0,
+                extra_ro_libs=(lean_lib,),
+            )
+            stage.lib_dir.mkdir(parents=True)
+            sdir = stage.stage_dir / "src"
+            sdir.mkdir()
+            neg_src = sdir / "NegativeRefute.lean"
+            neg_src.write_text(src, encoding="utf-8")
+            c_err, _ = stage.compile_classified(
+                module="NegativeRefute",
+                src=neg_src,
+                root=sdir,
+                overwrite=False,
+            )
+            self.assertIsNone(c_err, c_err)
+
+            for tag in self.A3_BYPASS_POSTS:
+                parsed, err, is_sem = audit_spec._run_witness_inspector(
+                    stage=stage,
+                    module_name="NegativeRefute",
+                    decl=f"NegativeRefute.r_{tag}",
+                    inspector_spec=("negative_refute", "refute"),
+                    user_module="NegativeRefute",
+                    allow_transitive_lean=True,
+                )
+                self.assertIsNone(parsed, tag)
+                self.assertTrue(is_sem, (tag, err))
+                self.assertIn("output-blind", err, tag)
+
+            for tag in self.A3_VALID_POSTS:
+                parsed, err, is_sem = audit_spec._run_witness_inspector(
+                    stage=stage,
+                    module_name="NegativeRefute",
+                    decl=f"NegativeRefute.r_{tag}",
+                    inspector_spec=("negative_refute", "refute"),
+                    user_module="NegativeRefute",
+                    allow_transitive_lean=True,
+                )
+                self.assertIsNotNone(parsed, (tag, err))
+                self.assertFalse(is_sem, tag)
+
+
 if __name__ == "__main__":
     unittest.main()
