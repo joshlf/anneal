@@ -401,6 +401,105 @@ theorem execMirConcreteFromState_of_runSteps :
               rw [execMirConcreteFromState_of_runSteps hSub]
               rfl
 
+/-- Prepending any trace prefix to `.outOfFuel` is still `.outOfFuel`. -/
+theorem ConcreteOutcome.prependTrace_outOfFuel :
+    ∀ (tr : List (Event MirEffect)),
+      ConcreteOutcome.prependTrace tr .outOfFuel = .outOfFuel
+  | [] => rfl
+  | ev :: tr => by
+    change ConcreteOutcome.prependEvent ev
+      (ConcreteOutcome.prependTrace tr .outOfFuel) = .outOfFuel
+    rw [ConcreteOutcome.prependTrace_outOfFuel tr]
+    rfl
+
+/-- Insufficient fuel is exactly `.outOfFuel`: if `n` non-terminal steps are
+possible from `s`, every run with fewer than `n` fuel reports `.outOfFuel`
+(never a fabricated terminal outcome). -/
+theorem execMirConcreteFromState_outOfFuel_of_runSteps :
+    ∀ {n : Nat} {body : CapturedMir} {s s' : MirExecState}
+      {tr : List (Event MirEffect)},
+      execMirConcreteRunSteps n body s = some (s', tr) →
+      ∀ fuel, fuel < n → execMirConcreteFromState fuel body s = .outOfFuel
+  | _, _, _, _, _, _, 0, _ => rfl
+  | 0, _, _, _, _, _, _ + 1, hLt => absurd hLt (Nat.not_lt_zero _)
+  | n + 1, body, s, s', tr, h, fuel + 1, hLt => by
+    have hLt' : fuel < n := Nat.lt_of_succ_lt_succ hLt
+    change (match stepMirState body s with
+      | .ret _ => none
+      | .tau s₁ => execMirConcreteRunSteps n body s₁
+      | .vis i kk =>
+        match i with
+        | .inl _ => none
+        | .inr rhs =>
+          match rhs with
+          | .inl reqObs =>
+            match execMirConcreteRunSteps n body (kk PUnit.unit) with
+            | none => none
+            | some r => some (r.1, ⟨.inr (.inl reqObs), PUnit.unit⟩ :: r.2)
+          | .inr _ => none) = some (s', tr) at h
+    cases hS : stepMirState body s with
+    | ret _ => rw [hS] at h; cases h
+    | tau s₁ =>
+      rw [hS] at h
+      rw [execMirConcreteFromState_step_tau hS]
+      exact execMirConcreteFromState_outOfFuel_of_runSteps h fuel hLt'
+    | vis i kk =>
+      rw [hS] at h
+      cases i with
+      | inl reqFail => cases h
+      | inr rhs =>
+        cases rhs with
+        | inr reqCall => cases h
+        | inl reqObs =>
+          have h' : (match execMirConcreteRunSteps n body (kk PUnit.unit) with
+            | none => none
+            | some r => some (r.1, ⟨.inr (.inl reqObs), PUnit.unit⟩ :: r.2)) =
+              some (s', tr) := h
+          cases hSub : execMirConcreteRunSteps n body (kk PUnit.unit) with
+          | none => rw [hSub] at h'; cases h'
+          | some r =>
+            cases r with
+            | mk sE trE =>
+              rw [execMirConcreteFromState_step_obs hS]
+              rw [execMirConcreteFromState_outOfFuel_of_runSteps hSub fuel hLt']
+              rfl
+
+/-- Lasso divergence: if state `s` returns to ITSELF after `k + 1` non-terminal
+steps, then EVERY fuel is exhausted from `s`. This is what distinguishes genuine
+non-termination from a run that merely needs more fuel. -/
+theorem execMirConcreteFromState_outOfFuel_of_cycle
+    {k : Nat} {body : CapturedMir} {s : MirExecState}
+    {tr : List (Event MirEffect)}
+    (hCycle : execMirConcreteRunSteps (k + 1) body s = some (s, tr)) :
+    ∀ fuel, execMirConcreteFromState fuel body s = .outOfFuel := by
+  have hRounds : ∀ m fuel, fuel < (m + 1) * (k + 1) →
+      execMirConcreteFromState fuel body s = .outOfFuel := by
+    intro m
+    induction m with
+    | zero =>
+      intro fuel hLt
+      rw [Nat.zero_add, Nat.one_mul] at hLt
+      exact execMirConcreteFromState_outOfFuel_of_runSteps hCycle fuel hLt
+    | succ m ih =>
+      intro fuel hLt
+      cases Nat.lt_or_ge fuel (k + 1) with
+      | inl hSmall =>
+        exact execMirConcreteFromState_outOfFuel_of_runSteps hCycle fuel hSmall
+      | inr hBig =>
+        rcases Nat.exists_eq_add_of_le hBig with ⟨f', hEq⟩
+        subst hEq
+        have hE : (m + 1 + 1) * (k + 1) = (k + 1) + (m + 1) * (k + 1) :=
+          (Nat.succ_mul (m + 1) (k + 1)).trans (Nat.add_comm _ _)
+        rw [hE] at hLt
+        have hLt' : f' < (m + 1) * (k + 1) := Nat.lt_of_add_lt_add_left hLt
+        rw [execMirConcreteFromState_of_runSteps hCycle, ih f' hLt']
+        exact ConcreteOutcome.prependTrace_outOfFuel tr
+  intro fuel
+  have hBound : fuel + 1 ≤ (fuel + 1) * (k + 1) := by
+    rw [Nat.mul_succ]
+    exact Nat.le_add_left _ _
+  exact hRounds fuel fuel (Nat.lt_of_lt_of_le (Nat.lt_succ_self fuel) hBound)
+
 /-- Any non-`outOfFuel` concrete outcome is preserved under adding extra fuel. -/
 theorem execMirConcreteFromState_fuel_mono :
     ∀ (fuel extra : Nat) (body : CapturedMir) (st : MirExecState)
@@ -2495,6 +2594,14 @@ def uniqueBodyPaths (bs : List CapturedMir) : Bool :=
       (ok, b.defPath :: st.2))
     (true, [])).1
 
+/-- Disclosed gap required whenever a body is CLASSIFIED `unsafe`.
+`CapturedMir` records no `unsafe fn` qualifier, so `isUnsafe` is an unverified,
+specification-supplied assumption. Without disclosure, a SAFE function with
+undefined behavior could be laundered through the envelope by declaring it
+`unsafe` and choosing a `safetyPre` that excludes exactly its UB inputs. -/
+def unsafeFnClassificationGap : DisclosedGap :=
+  .unverifiedDownstream "unsafe_fn_classification"
+
 /-- Parameterized honest, unbridged `Anneal.Hybrid.ExecutionModel` backed
 directly by `execMirConcreteWithCallees` (`Trusted.Rustc.V2026_06_01.MirSemantics.stepMirState`),
 with zero TCB changes, zero `Quot.sound`, and zero `Classical.choice`.
@@ -2534,7 +2641,10 @@ def v2026ConcreteExecModelWithUnsafe (isUnsafe : CapturedMir → Bool) :
   bodyIsExternal _ := false
   bodyMatchesSig body argCount := Nat.beq body.argCount argCount
   modelGaps := [.unbridgedSemantics "v2026_06_01_concrete_mir"]
-  requiredGaps _ := []
+  requiredGaps body :=
+    match isUnsafe body with
+    | true => [unsafeFnClassificationGap]
+    | false => []
   claimShapeGaps _ := []
   entryDom body q :=
     body.wellFormed = true ∧
@@ -2602,12 +2712,28 @@ theorem bodyRefutesUB_of_execFault_withUnsafe
     (hArity : Trusted.Sequence.length args = body.argCount)
     (hArgsTy : argsMatchCalleeParamTys body args)
     (hRoot : RootEntryMemoryFor body mem₀)
+    (hDisclosed : isUnsafe body = true → unsafeFnClassificationGap ∈ gaps)
     (hSafetyPre : isUnsafe body = true → r.safetyPre (args, mem₀))
     (hWitnessPre : r.witnessPre (args, mem₀))
     (hExec : execMirConcreteWithCallees fuel body prog.callees args mem₀ =
       .faulted .ub tr) :
     BodyRefutesUB (v2026ConcreteExecModelWithUnsafe isUnsafe) prog defId gaps body r := by
-  refine ⟨rfl, hId, hSig, (fun _ hg => by cases hg), (args, mem₀),
+  have hReq : ∀ g,
+      g ∈ (v2026ConcreteExecModelWithUnsafe isUnsafe).requiredGaps body → g ∈ gaps := by
+    intro g hg
+    dsimp only [v2026ConcreteExecModelWithUnsafe] at hg
+    cases hU : isUnsafe body with
+    | false =>
+      rw [hU] at hg
+      have hg' : g ∈ ([] : List DisclosedGap) := hg
+      cases hg'
+    | true =>
+      rw [hU] at hg
+      have hg' : g ∈ [unsafeFnClassificationGap] := hg
+      cases hg' with
+      | head _ => exact hDisclosed hU
+      | tail _ hTl => cases hTl
+  refine ⟨rfl, hId, hSig, hReq, (args, mem₀),
     ⟨hWf, hArity, hArgsTy, hRoot⟩,
     hSafetyPre, hWitnessPre, ?_⟩
   dsimp only [v2026ConcreteExecModelWithUnsafe]
@@ -2633,7 +2759,40 @@ theorem bodyRefutesUB_of_execFault
     BodyRefutesUB v2026ConcreteExecModel prog defId gaps body r :=
   bodyRefutesUB_of_execFault_withUnsafe (isUnsafe := fun _ => false)
     hGet hId hSig hWf hArity hArgsTy hRoot
+    (fun hU => Bool.noConfusion hU)
     (fun hU => Bool.noConfusion hU) hWitnessPre hExec
+
+/-- An `unsafe` classification that is NOT disclosed in `gaps` certifies nothing:
+no `VerifiedEntry` can be satisfied for a body classified `unsafe`. -/
+theorem not_bodySatisfiesEntry_of_undisclosed_unsafe
+    {isUnsafe : CapturedMir → Bool}
+    {prog : ConcreteMirProgram} {defId : Nat} {gaps : List DisclosedGap}
+    {body : CapturedMir}
+    {e : VerifiedEntry Nat (List Value × Memory) Value Memory}
+    (hUnsafe : isUnsafe body = true)
+    (hUndisclosed : ¬ unsafeFnClassificationGap ∈ gaps) :
+    ¬ BodySatisfiesEntry (v2026ConcreteExecModelWithUnsafe isUnsafe)
+        prog defId gaps body e := by
+  intro hSat
+  have hReq := hSat.2.2.2.1
+  dsimp only [v2026ConcreteExecModelWithUnsafe] at hReq
+  rw [hUnsafe] at hReq
+  exact hUndisclosed (hReq unsafeFnClassificationGap (List.Mem.head _))
+
+/-- An undisclosed `unsafe` classification cannot back `BodyRefutesUB` either. -/
+theorem not_bodyRefutesUB_of_undisclosed_unsafe
+    {isUnsafe : CapturedMir → Bool}
+    {prog : ConcreteMirProgram} {defId : Nat} {gaps : List DisclosedGap}
+    {body : CapturedMir} {r : RefutationEntry Nat (List Value × Memory)}
+    (hUnsafe : isUnsafe body = true)
+    (hUndisclosed : ¬ unsafeFnClassificationGap ∈ gaps) :
+    ¬ BodyRefutesUB (v2026ConcreteExecModelWithUnsafe isUnsafe)
+        prog defId gaps body r := by
+  intro hRef
+  have hReq := hRef.2.2.2.1
+  dsimp only [v2026ConcreteExecModelWithUnsafe] at hReq
+  rw [hUnsafe] at hReq
+  exact hUndisclosed (hReq unsafeFnClassificationGap (List.Mem.head _))
 
 /-- When `isUnsafe body = true`, caller misuse violating `r.safetyPre` can
 NEVER establish `BodyRefutesUB`: if every `entryDom` input satisfying
@@ -4456,6 +4615,109 @@ theorem kani5238_dropped_loop_invariant_list_gap
   intro hEq
   subst hEq
   exact hNotDropped hGoodDropped
+
+/-! ### 6d-ter. Concrete Divergence (Lasso) Witnesses
+
+`.outOfFuel` at one fuel value says nothing: the run may simply need more
+fuel. A non-terminating mutant, however, is admitted vacuously by every
+partial-correctness contract (even `ensures False`). A lasso (a finite stem
+followed by a state that returns to itself) is kernel-checkable evidence of
+genuine divergence. -/
+
+/-- Concrete lasso divergence witness: from a valid `(args, mem₀)` satisfying
+`pre`, `stemSteps` non-terminal steps reach `loopState`, which returns to ITSELF
+after `cycleSteps + 1` further non-terminal steps. -/
+structure ConcreteDivergeWitness
+    (body : CapturedMir) (callees : List CapturedMir)
+    (pre : List Value → Memory → Prop) : Type where
+  args : List Value
+  mem₀ : Memory
+  stemSteps : Nat
+  cycleSteps : Nat
+  loopState : MirExecState
+  stemTrace : List (Event MirEffect)
+  cycleTrace : List (Event MirEffect)
+  h_wf : body.wellFormed = true
+  h_callees_wf : allBodiesWellFormed callees = true
+  h_arity : Trusted.Sequence.length args = body.argCount
+  h_args_ty : argsMatchCalleeParamTys body args
+  h_root : RootEntryMemoryFor body mem₀
+  h_pre : pre args mem₀
+  h_stem : execMirConcreteRunSteps stemSteps body
+    (.running (initMachineStateWithMemoryAndCallees body args mem₀ callees)) =
+      some (loopState, stemTrace)
+  h_cycle : execMirConcreteRunSteps (cycleSteps + 1) body loopState =
+    some (loopState, cycleTrace)
+
+/-- A lasso exhausts EVERY fuel: the execution genuinely diverges. -/
+theorem ConcreteDivergeWitness.outOfFuel
+    {body : CapturedMir} {callees : List CapturedMir}
+    {pre : List Value → Memory → Prop}
+    (w : ConcreteDivergeWitness body callees pre) :
+    ∀ fuel, execMirConcreteWithCallees fuel body callees w.args w.mem₀ =
+      .outOfFuel := by
+  intro fuel
+  cases Nat.lt_or_ge fuel w.stemSteps with
+  | inl hSmall =>
+    exact execMirConcreteFromState_outOfFuel_of_runSteps w.h_stem fuel hSmall
+  | inr hBig =>
+    rcases Nat.exists_eq_add_of_le hBig with ⟨f', hEq⟩
+    subst hEq
+    change execMirConcreteFromState (w.stemSteps + f') body
+      (.running (initMachineStateWithMemoryAndCallees body w.args w.mem₀ callees)) = _
+    rw [execMirConcreteFromState_of_runSteps w.h_stem,
+      execMirConcreteFromState_outOfFuel_of_cycle w.h_cycle f']
+    exact ConcreteOutcome.prependTrace_outOfFuel _
+
+/-- No positive `ConcreteAdmitWitness` exists on a diverging input, for ANY
+postcondition: a diverging mutant can never be passed off as "tested". -/
+theorem not_concreteAdmitWitness_of_diverges
+    {body : CapturedMir} {callees : List CapturedMir}
+    {pre pre' : List Value → Memory → Prop}
+    {post : List Value → Memory → Value → Memory → Prop}
+    (w : ConcreteDivergeWitness body callees pre)
+    (a : ConcreteAdmitWitness body callees pre' post)
+    (hArgs : a.args = w.args) (hMem : a.mem₀ = w.mem₀) : False := by
+  have hExec := a.h_exec
+  rw [hArgs, hMem, w.outOfFuel a.fuel] at hExec
+  cases hExec
+
+/-- A lasso refutes every termination-claiming entry on
+`v2026ConcreteExecModel` (`effects.terminates = true`), whatever its
+postconditions say. -/
+theorem refute_bodySatisfiesEntry_of_diverges
+    {prog : ConcreteMirProgram} {defId : Nat} {gaps : List DisclosedGap}
+    {body : CapturedMir}
+    {pre : List Value → Memory → Prop}
+    {e : VerifiedEntry Nat (List Value × Memory) Value Memory}
+    (w : ConcreteDivergeWitness body prog.callees pre)
+    (hGet : Trusted.Sequence.get? prog.bodies defId = some body)
+    (hBehPre : e.contract.behaviorPre (w.args, w.mem₀))
+    (hTerm : e.contract.effects.terminates = true) :
+    ¬ BodySatisfiesEntry v2026ConcreteExecModel prog defId gaps body e := by
+  intro hSat
+  have hEffPre : e.contract.effectiveBehaviorPre false (w.args, w.mem₀) :=
+    ⟨fun h => Bool.noConfusion h, hBehPre⟩
+  have hNoDiv := (hSat.2.2.2.2.2.1 (w.args, w.mem₀)
+    ⟨w.h_wf, w.h_arity, w.h_args_ty, w.h_root⟩ hEffPre).1 hTerm
+  apply hNoDiv
+  dsimp only [v2026ConcreteExecModel, v2026ConcreteExecModelWithUnsafe]
+  rw [hGet]
+  exact w.outOfFuel
+
+/-- `.outOfFuel` at a single fuel is NOT divergence: any input with a terminal
+(non-`outOfFuel`) outcome at some fuel admits no `ConcreteDivergeWitness`. -/
+theorem not_concreteDivergeWitness_of_terminal
+    {body : CapturedMir} {callees : List CapturedMir}
+    {pre : List Value → Memory → Prop}
+    {fuel : Nat} {args : List Value} {mem₀ : Memory} {out : ConcreteOutcome}
+    (hExec : execMirConcreteWithCallees fuel body callees args mem₀ = out)
+    (hNe : out ≠ .outOfFuel)
+    (w : ConcreteDivergeWitness body callees pre)
+    (hArgs : w.args = args) (hMem : w.mem₀ = mem₀) : False := by
+  have hOut := w.outOfFuel fuel
+  rw [hArgs, hMem, hExec] at hOut
+  exact hNe hOut
 
 /-! ### 6e. Vacuity Negative Controls & `VacuityClass` Connections -/
 

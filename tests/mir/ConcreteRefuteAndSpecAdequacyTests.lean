@@ -2836,7 +2836,8 @@ well-formedness and genuine `unsafe fn` `safetyPre` gating (pure `[propext]`):
 - `addUncheckedBuggyBody` hits `.faulted .ub []` at `(u32Max, 0)` INSIDE
   `safetyPre`, establishing genuine `BodyRefutesUB`. -/
 theorem test_unsafe_fn_safetyPre_and_malformed_callees :
-    let gaps : List DisclosedGap := [.unbridgedSemantics "v2026_06_01_concrete_mir"]
+    let gaps : List DisclosedGap :=
+      [.unbridgedSemantics "v2026_06_01_concrete_mir", unsafeFnClassificationGap]
     let safePre : (List Value × Memory) → Prop :=
       fun q => ∃ x y : Nat, Nat.add x y < scalarModulus 4 ∧
         q.1 = [u32Val x, u32Val y] ∧ q.2.borrows = []
@@ -2883,7 +2884,13 @@ theorem test_unsafe_fn_safetyPre_and_malformed_callees :
       BodySatisfiesEntry unsafeAddExecModel
         { bodies := [addUncheckedSafeBody], callees := [] } 0 gaps
         addUncheckedSafeBody unsafeAddEntry := by
-    refine ⟨rfl, rfl, rfl, (fun _ hg => by cases hg), ?_, ?_, Or.inl ⟨rfl, ?_⟩⟩
+    refine ⟨rfl, rfl, rfl,
+      (fun g hg => by
+        have hg' : g ∈ [unsafeFnClassificationGap] := hg
+        cases hg' with
+        | head _ => exact List.Mem.tail _ (List.Mem.head _)
+        | tail _ hTl => cases hTl),
+      ?_, ?_, Or.inl ⟨rfl, ?_⟩⟩
     · intro ⟨args, mem⟩ ⟨_, _, _, hRoot⟩ hEffSafe
       rcases hEffSafe rfl with ⟨x, y, hNoOvf, hArgsEq, hBorNil⟩
       subst hArgsEq
@@ -3019,6 +3026,7 @@ theorem test_unsafe_fn_safetyPre_and_malformed_callees :
       (mem₀ := initMemoryOfBody addUncheckedBuggyBody) (tr := [])
       rfl rfl rfl rfl rfl ⟨u32Val_valid rfl, u32Val_valid rfl, True.intro⟩
       (rootEntryMemoryFor_initMemoryOfBody rfl)
+      (fun _ => List.Mem.tail _ (List.Mem.head _))
       (fun _ => ⟨u32MaxBits, 0, Nat.le_of_ble_eq_true rfl, rfl, rfl⟩)
       ⟨rfl, rfl⟩ rfl
   exact ⟨rfl, hSafeSat, hSafeEnv, rfl, hMisuseBlocked, hBuggyUbRef⟩
@@ -3344,6 +3352,118 @@ theorem test_interprocedural_linked_callee_admit_refute_and_loopHead_isolation :
   exact ⟨rfl, rfl, rfl, rfl, hNV, ⟨hRefMut⟩,
     refute_singleBody_envelopeTheorem (List.Mem.head _) hNotSat⟩
 
+/-! ### 5g. Out-of-Fuel vs Genuine Divergence, and Undisclosed `unsafe` Classification -/
+
+/-- Stuck-loop mutant (`kani#5238`-style): the loop body forgets to advance
+`i`, so `i < n` holds forever and the loop never exits. Every
+partial-correctness contract (even `ensures False`) admits it vacuously. -/
+def loopAccumMutStuck : CapturedMir :=
+  mkBody "crate::loops::sum_to_n" 1
+    [ mkDecl tyTupleU32U32 (some "ret"),
+      mkDecl tyU32 (some "n"),
+      mkDecl tyU32 (some "acc"),
+      mkDecl tyU32 (some "i"),
+      mkDecl tyBool (some "cond") ]
+    [ mkBb
+        [ mkStmt (.storageLive 2),
+          mkStmt (.assign (loc 2) (.use (u32ConstOp 0))),
+          mkStmt (.storageLive 3),
+          mkStmt (.assign (loc 3) (.use (u32ConstOp 0))),
+          mkStmt (.storageLive 4) ]
+        (.goto 1),
+      mkBb
+        [ mkStmt (.assign (loc 4) (.binaryOp .lt (.copy (loc 3)) (.copy (loc 1)))) ]
+        (.switchInt (.copy (loc 4)) { branches := [(0, 3)], otherwise := 2 }),
+      mkBb [] (.goto 1),
+      mkBb
+        [ mkStmt (.assign (loc 0) (.aggregate .tuple [.copy (loc 2), .copy (loc 3)])),
+          mkStmt (.storageDead 4),
+          mkStmt (.storageDead 3),
+          mkStmt (.storageDead 2) ]
+        .return_ ]
+    tupleU32U32Layout
+
+/-- Kernel-checked lasso for `loopAccumMutStuck` at `n = 3`: a 9-step stem
+reaches the loop head with `cond = true`, and 3 further real steps (compare,
+`SwitchInt` branch observation, back-edge `goto`) return to the SAME state. -/
+def loopAccumMutStuckDiverges :
+    ConcreteDivergeWitness loopAccumMutStuck [] loopAccumPre where
+  args := [u32Val 3]
+  mem₀ := initMemoryOfBody loopAccumMutStuck
+  stemSteps := 9
+  cycleSteps := 2
+  loopState := loopSt 0 0 (.init (.scalar ⟨1, 1⟩)) 1 0
+  stemTrace := [loopEv1]
+  cycleTrace := [loopEv1]
+  h_wf := rfl
+  h_callees_wf := rfl
+  h_arity := rfl
+  h_args_ty := ⟨u32Val_valid rfl, True.intro⟩
+  h_root := rootEntryMemoryFor_initMemoryOfBody rfl
+  h_pre := rfl
+  h_stem := rfl
+  h_cycle := rfl
+
+/-- Test 22: out-of-fuel vs genuine divergence (pure `[propext]`):
+- the stuck-loop mutant exhausts EVERY fuel (lasso), so no `ConcreteAdmitWitness`
+  exists on that input for ANY postcondition, and every termination-claiming
+  entry is refuted on `v2026ConcreteExecModel`;
+- `clampAddGood` is `.outOfFuel` at fuel `1`, but that is merely insufficient
+  fuel: it admits NO `ConcreteDivergeWitness` on that input. -/
+theorem test_outOfFuel_vs_lasso_divergence_pure :
+    (∀ fuel, execMirConcreteWithCallees fuel loopAccumMutStuck [] [u32Val 3]
+      (initMemoryOfBody loopAccumMutStuck) = .outOfFuel) ∧
+    (∀ (post : List Value → Memory → Value → Memory → Prop)
+       (a : ConcreteAdmitWitness loopAccumMutStuck [] loopAccumPre post),
+      a.mem₀ = initMemoryOfBody loopAccumMutStuck → False) ∧
+    ¬ BodySatisfiesEntry v2026ConcreteExecModel
+        { bodies := [loopAccumMutStuck] } 0
+        [.unbridgedSemantics "v2026_06_01_concrete_mir"] loopAccumMutStuck
+        { identity := "crate::loops::sum_to_n"
+          sig := 1
+          contract :=
+            { behaviorPre := fun q => loopAccumPre q.1 q.2
+              effects := { terminates := true, noUnwind := true, noAbort := true } } } ∧
+    execMirConcreteWithCallees 1 clampAddGood [] [u32Val 10, u32Val 32]
+      (initMemoryOfBody clampAddGood) = .outOfFuel ∧
+    (∀ w : ConcreteDivergeWitness clampAddGood [] clampAddPre,
+      (w.args, w.mem₀) ≠ ([u32Val 10, u32Val 32], initMemoryOfBody clampAddGood)) :=
+  ⟨loopAccumMutStuckDiverges.outOfFuel,
+   (fun _ a hMem =>
+     not_concreteAdmitWitness_of_diverges loopAccumMutStuckDiverges a a.h_pre hMem),
+   refute_bodySatisfiesEntry_of_diverges (prog := { bodies := [loopAccumMutStuck] })
+     loopAccumMutStuckDiverges rfl rfl rfl,
+   rfl,
+   (fun w hEq =>
+     not_concreteDivergeWitness_of_terminal clampAddAdmitNormal.h_exec
+       (fun h => ConcreteOutcome.noConfusion h) w
+       (congrArg Prod.fst hEq) (congrArg Prod.snd hEq))⟩
+
+/-- Test 23: an `unsafe` classification must be disclosed (pure `[propext]`).
+`CapturedMir` carries no `unsafe fn` qualifier, so classifying the SAFE-function
+UB mutant `clampAddMutUb` as `unsafe` (to hide its overflow UB behind a
+`safetyPre`) certifies and refutes NOTHING unless `unsafeFnClassificationGap` is
+disclosed; the safe model requires no such gap. -/
+theorem test_unsafe_classification_must_be_disclosed :
+    (∀ (e : VerifiedEntry Nat (List Value × Memory) Value Memory),
+      ¬ BodySatisfiesEntry (v2026ConcreteExecModelWithUnsafe (fun _ => true))
+          { bodies := [clampAddMutUb] } 0
+          [.unbridgedSemantics "v2026_06_01_concrete_mir"] clampAddMutUb e) ∧
+    (∀ (r : RefutationEntry Nat (List Value × Memory)),
+      ¬ BodyRefutesUB (v2026ConcreteExecModelWithUnsafe (fun _ => true))
+          { bodies := [clampAddMutUb] } 0
+          [.unbridgedSemantics "v2026_06_01_concrete_mir"] clampAddMutUb r) ∧
+    v2026ConcreteExecModel.requiredGaps clampAddMutUb = [] := by
+  have hNotMem : ¬ unsafeFnClassificationGap ∈
+      [DisclosedGap.unbridgedSemantics "v2026_06_01_concrete_mir"] := by
+    intro h
+    have h' : DisclosedGap.unverifiedDownstream "unsafe_fn_classification" ∈
+        [DisclosedGap.unbridgedSemantics "v2026_06_01_concrete_mir"] := h
+    cases h' with
+    | tail _ hTl => cases hTl
+  exact ⟨fun _ => not_bodySatisfiesEntry_of_undisclosed_unsafe rfl hNotMem,
+    fun _ => not_bodyRefutesUB_of_undisclosed_unsafe rfl hNotMem, rfl⟩
+
 /-! ## 6. Self-Tested Trailing `run_cmd` Axiom, Hygiene & Transitive-Source Gate
 
 Self-tests 20 independent detectors with exact diagnostic fragments (`Classical.choice`,
@@ -3412,8 +3532,15 @@ run_cmd do
            | _ => false
          (isCtor && (s == "inj" || s == "injEq" || s == "sizeOf_spec")) ||
          (isInd && (s == "brecOn" || s == "binductionOn")) ||
+         -- A genuine `foo._proof_<n>` auxiliary is referenced by `foo` itself;
+         -- a user theorem merely NAMED `foo._proof_<n>` is not, and must be pinned.
+         let parentRefs : Bool :=
+           pci.type.getUsedConstants.contains c ||
+           (match pci.value? (allowOpaque := true) with
+            | some v => v.getUsedConstants.contains c
+            | none => false)
          (isDefn && (s == "eq_def" || isNumSuffix "eq_" s ||
-           isNumSuffix "congr_eq_" s || isNumSuffix "_proof_" s))
+           isNumSuffix "congr_eq_" s || (isNumSuffix "_proof_" s && parentRefs)))
      | _ => false)
   -- Dialect pin: every `Trusted.Rustc.<dialect>.*` module reachable from the
   -- audited constants must be the pinned `V2026_06_01` dialect.
@@ -3670,6 +3797,9 @@ run_cmd do
     expectClass "non-numeric _proof_ suffix"
       (Name.str ``Anneal.Diag.ConcreteRefuteV2026.ConcreteAdmitWitness.ofStateless
         "_proof_x") false
+    expectClass "unreferenced numbered _proof_ helper"
+      (Name.str ``Anneal.Diag.ConcreteRefuteV2026.ConcreteAdmitWitness.ofStateless
+        "_proof_99") false
     expectClass "thmInfo eq_1 spoof"
       (Name.str ``Anneal.Diag.ConcreteRefuteV2026.spec_distinguishes_mutant "eq_1") false
     expectClass "thmInfo eq_def spoof"
@@ -3723,7 +3853,8 @@ run_cmd do
   checkNoDup "totalClaimClassicalAllowed" totalClaimClassicalAllowed
   -- Exact user-theorem coverage pins for `Anneal.Diag.ConcreteRefuteV2026`:
   let theoryZeroPublicPins : List Name :=
-    [ ``Anneal.Diag.ConcreteRefuteV2026.initMachineStateWithCallees_eq_withMemory,
+    [ ``Anneal.Diag.ConcreteRefuteV2026.ConcreteOutcome.prependTrace_outOfFuel,
+      ``Anneal.Diag.ConcreteRefuteV2026.initMachineStateWithCallees_eq_withMemory,
       ``Anneal.Diag.ConcreteRefuteV2026.ApproxEq.refl,
       ``Anneal.Diag.ConcreteRefuteV2026.ApproxEq.symm,
       ``Anneal.Diag.ConcreteRefuteV2026.ApproxEq.trans,
@@ -3759,7 +3890,15 @@ run_cmd do
       ``Anneal.Diag.ConcreteRefuteV2026.vacuity_deadPrecondition_sound,
       ``Anneal.Diag.ConcreteRefuteV2026.vacuity_trivialPostcondition_sound ]
   let theoryPropextPublicPins : List Name :=
-    [ ``Anneal.Diag.ConcreteRefuteV2026.execMirConcreteStatelessWithCallees_eq_withCallees,
+    [ ``Anneal.Diag.ConcreteRefuteV2026.execMirConcreteFromState_outOfFuel_of_runSteps,
+      ``Anneal.Diag.ConcreteRefuteV2026.execMirConcreteFromState_outOfFuel_of_cycle,
+      ``Anneal.Diag.ConcreteRefuteV2026.not_bodySatisfiesEntry_of_undisclosed_unsafe,
+      ``Anneal.Diag.ConcreteRefuteV2026.not_bodyRefutesUB_of_undisclosed_unsafe,
+      ``Anneal.Diag.ConcreteRefuteV2026.ConcreteDivergeWitness.outOfFuel,
+      ``Anneal.Diag.ConcreteRefuteV2026.not_concreteAdmitWitness_of_diverges,
+      ``Anneal.Diag.ConcreteRefuteV2026.refute_bodySatisfiesEntry_of_diverges,
+      ``Anneal.Diag.ConcreteRefuteV2026.not_concreteDivergeWitness_of_terminal,
+      ``Anneal.Diag.ConcreteRefuteV2026.execMirConcreteStatelessWithCallees_eq_withCallees,
       ``Anneal.Diag.ConcreteRefuteV2026.execMirConcreteFromState_zero,
       ``Anneal.Diag.ConcreteRefuteV2026.execMirConcreteFromState_step_tau,
       ``Anneal.Diag.ConcreteRefuteV2026.execMirConcreteFromState_step_obs,
@@ -3900,7 +4039,7 @@ run_cmd do
       throwError "audit: stale totalClaimClassicalAllowed entry {cl}"
   if tPubUserPinned != theoryAllPublicPins.length then
     throwError "audit: ConcreteRefuteV2026 public theorem pin drift: {tPubUserPinned} != {theoryAllPublicPins.length}"
-  if tThm != 251 || tDef != 259 || tAux != 44 || tPrivZero != 21 then
+  if tThm != 271 || tDef != 280 || tAux != 47 || tPrivZero != 21 then
     throwError "audit: ConcreteRefuteV2026 count drift: thms={tThm}, defs={tDef}, aux={tAux}, privZero={tPrivZero}"
   -- Transitive audits over `Anneal.Diag.ConcreteRefuteV2026`:
   let (theoryVisited, transUnsafe) ←
@@ -3942,7 +4081,9 @@ run_cmd do
       ``wrapScalarBits_lt,
       ``rootMem_empty ]
   let testPropextPins : List Name :=
-    [ ``u32Val_ne_of_beq_false,
+    [ ``test_outOfFuel_vs_lasso_divergence_pure,
+      ``test_unsafe_classification_must_be_disclosed,
+      ``u32Val_ne_of_beq_false,
       ``u32Val_valid,
       ``mutRefU32_valid,
       ``test_clampAdd_dualPolar_pure,
@@ -4026,7 +4167,7 @@ run_cmd do
       throwError "audit: stale testClassicalAllowed entry {cl}"
   if testUserPinned != testAllPins.length then
     throwError "audit: test user theorem pin drift: {testUserPinned} != {testAllPins.length}"
-  if testThms != 127 || testDefs != 125 || testAux != 0 then
+  if testThms != 134 || testDefs != 127 || testAux != 0 then
     throwError "audit: test count drift: thms={testThms}, defs={testDefs}, aux={testAux}"
   for q in testQuotAllowed do
     checkThinWrapper "ConcreteRefuteAndSpecAdequacyTests" "Quot.sound" q
