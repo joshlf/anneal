@@ -45,13 +45,16 @@ across the frozen 116-case (`0..115`) × 2-mode catalog in
   diverging (`nextBlock = none`) and non-diverging (`nextBlock = some`) call sites.
 * **Validity Assertions (`assert_inhabited`, `assert_zero_valid`, `assert_mem_uninitialized_valid`,
   23 MR-gated cells)**: genuine unmodified `Type.decodeM` + `checkValueM` against a booted
-  `Machine M` (`Mach` / `MachTB`) over zero / uninit fills and uninhabited `Type.Enum`s; accepted
+  `Machine M` (`Mach` / `MachTB`) over `0x01` (`assert_inhabited`, so uninhabitedness is never
+  conflated with zero-invalidity) / `0x00` / uninit fills and uninhabited `Type.Enum`s; accepted
   non-diverging cells complete cleanly via `IntrinsicOp.Exit`, accepted diverging case `29` faults
   via `Terminator.Intrinsic .Assume [true] ... none` (`"return from an intrinsic where caller did
   not specify next block"`), and rejected `assertSplit` cells execute `Terminator.Intrinsic .Abort`.
 * **Honest fail-closed boundaries & F16/F18 companions**: honest `.unsupported` on floats, `char`,
   type-introspection queries (`size_of`, `align_of`, `offset_of`, `variant_count`, `needs_drop`),
-  non-enum discriminants, `honestUnsupported` cells, and all `idx ≥ 116`; dedicated companion
+  non-enum discriminants, `honestUnsupported` cells (`mrTad_ungated_failClosed`, every ungated cell
+  in both modes), and all `idx ≥ 116` (`mrTadAuthority_failClosed`); scalar widths are derived from
+  the MiniRust result type (`mrTad_scalar_width_from_minirust_type`); dedicated companion
   theorems pin F16's null `fn()` pointer acceptance in `checkValueM`, F16's
   `decodeDiscriminantM`-vs-`Type.decodeM` deferral on `PartialEmpty::B` and niche-out-of-range
   `Option<bool>` byte `3`, F18's `&!`/`Box<!>` safe-pointer-to-uninhabited UB vs `*const !`, and
@@ -515,14 +518,28 @@ def mrReadIntM {M : Type} [Memory M] [MemoryOps M] (m : Machine M) (loc : Nat) :
   | some (.Int i) => some i
   | _ => none
 
+/-- Byte size of the DECLARED MiniRust type of local `loc`, computed by unmodified
+`Type.layout` / `LayoutStrategy.expect_size` (never a harness literal). -/
+def mrLocalTySizeM {M : Type} [Memory M] [MemoryOps M] (m : Machine M) (loc : Nat) : Option Nat :=
+  match evalPlaceM m (.Local (locId loc)) with
+  | .ok ((_, ty), _) =>
+    match Type.layout ty >>= fun l => LayoutStrategy.expect_size l "result local sized" with
+    | .ok sz => some sz.bytes
+    | .error _ => none
+  | .error _ => none
+
+/-- Decode the outcome locals. For a scalar result the reported width is cross-checked against the
+MiniRust-computed size of the declared type of the result local `2` (the `discriminant_value`
+destination type): a fixture whose width literal disagrees with its own MiniRust type fails closed
+(`.unsupported`), so no width can be hand-tuned to the expected table. -/
 def mrDecodeObsM {M : Type} [Memory M] [MemoryOps M] (m : Machine M) : MrTadObs :=
   match mrReadIntM m 1 with
   | some 0 => .okUnit
   | some 1 =>
-    match mrReadIntM m 2, mrReadIntM m 3 with
-    | some v, some w =>
-      if 0 ≤ w then .okScalar (tadNormalizeBits v w.toNat) w.toNat else .unsupported
-    | _, _ => .unsupported
+    match mrReadIntM m 2, mrReadIntM m 3, mrLocalTySizeM m 2 with
+    | some v, some w, some n =>
+      if 0 ≤ w ∧ w.toNat = n then .okScalar (tadNormalizeBits v n) n else .unsupported
+    | _, _, _ => .unsupported
   | _ => .unsupported
 
 /-- Exact stage recorded by `mrCheckValidityRawM` when evaluating a validity-assertion cell,
@@ -908,6 +925,31 @@ theorem mrTad_case63_tree_borrows_causality :
     mrRawStop true mrProg114 = some (.ub "dereferencing pointer outside the bounds of its allocation") := by
   refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;> kernel_rfl
 
+/-- Case-`57` width-literal control family (evidence only): `mrProg57WidthControl w` is `mrProg57`
+with the width literal stored in local `3` replaced by `w` (`mrProg57WidthControl 1 = mrProg57`). -/
+def mrProg57WidthControl (w : Nat) : Program :=
+  tadProg tadI8Ty [mrOrderingTy, rawThinTy]
+    ([.Assign (tadLoc 5) (.Variant (-1) (.Tuple [] (.Tuple [] ⟨⟨1⟩, ⟨1⟩, none⟩ none)) mrOrderingTy),
+      .Assign (tadLoc 6) (.AddrOf (tadLoc 5) (.Raw .None))] ++
+     tadFinishScalar (.GetDiscriminant (.Deref (tadLd 6) mrOrderingTy)) w)
+
+theorem mrProg57WidthControl_canonical : mrProg57WidthControl 1 = mrProg57 := rfl
+
+/-- **Scalar widths come from MiniRust types, not harness literals**: the reported width of a
+scalar observation is the MiniRust-computed size of the declared result type (`i8` → `1` on case
+`57`, `isize` → `8` on case `65`, `i16` → `2` on case `60`), and a fixture whose width literal
+disagrees (`2` or `8` instead of `1` on case `57`) fails closed with `.unsupported` in BOTH modes. -/
+theorem mrTad_scalar_width_from_minirust_type :
+    mrRun false (mrProg57WidthControl 1) = .okScalar 255 1 ∧
+    mrRun true (mrProg57WidthControl 1) = .okScalar 255 1 ∧
+    mrRun false (mrProg57WidthControl 2) = .unsupported ∧
+    mrRun true (mrProg57WidthControl 2) = .unsupported ∧
+    mrRun false (mrProg57WidthControl 8) = .unsupported ∧
+    mrRun true (mrProg57WidthControl 8) = .unsupported ∧
+    mrRun false mrProg65 = .okScalar 1 8 ∧
+    mrRun false mrProg60 = .okScalar 300 2 := by
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;> kernel_rfl
+
 /-- Every MR-gated cell whose frozen verdict is UB in some mode (computed, not assumed: see
 `mrTad_ub_reason_locks_complete`). -/
 def mrUbCells : List Nat := [29, 61, 62, 63, 68, 98, 103, 104, 114]
@@ -1229,7 +1271,7 @@ run_cmd do
       `Trusted.Rustc.V2026_06_01.MirSemantics.stepMirFn,
       `Trusted.Rustc.V2026_08_01.MirSemantics.stepMirFn,
       -- Causal controls and reason-lock predicates are evidence only and must never feed the observer.
-      ns ++ `mrProg63With, ns ++ `mrUbReasonOk, ns ++ `mrUbCellOk,
+      ns ++ `mrProg63With, ns ++ `mrProg57WidthControl, ns ++ `mrUbReasonOk, ns ++ `mrUbCellOk,
       ns ++ `mrUbCells, ns ++ `mrAssertSplitReasonOk] do
     if mrReach.contains forbidden then
       throwError "anti-contamination violation: mrTadObserve references forbidden {forbidden}"

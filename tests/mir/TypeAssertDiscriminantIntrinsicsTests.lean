@@ -546,7 +546,8 @@ theorem tad_lifted_companions :
     type_of% lmTad_ub_reason_locks_complete ∧
     type_of% lmTad_align_checkPtrAlign_structured ∧
     type_of% lmTadObserve_rawErr_same_exec ∧
-    type_of% lmTad_ungated_failClosed :=
+    type_of% lmTad_ungated_failClosed ∧
+    type_of% mrTad_scalar_width_from_minirust_type :=
   ⟨mrTad_ub_and_abort_reason_locks,
    mrTad_f16_null_fnPtr_and_nonZero_companion,
    mrTad_f16_decodeDiscriminant_vs_typeDecode_companion,
@@ -570,7 +571,8 @@ theorem tad_lifted_companions :
    lmTad_ub_reason_locks_complete,
    lmTad_align_checkPtrAlign_structured,
    lmTadObserve_rawErr_same_exec,
-   lmTad_ungated_failClosed⟩
+   lmTad_ungated_failClosed,
+   mrTad_scalar_width_from_minirust_type⟩
 
 /-- **Full 116 × 2 gate partition for BOTH real authorities**: on every catalog cell and mode, each
 authority either matches the frozen Trusted verdict (gated) or honestly reports `.unsupported`
@@ -769,6 +771,7 @@ run_cmd do
   let lmUbCell111 ← elabT (← `(lmUbCellOkU true 111))
   let lmUngated26 ← elabT (← `(lmTadObserveU true 26))
   let mrUngated74 ← elabT (← `(mrTadObserve false 74))
+  let mrWidth57Bad ← elabT (← `(mrRun true (mrProg57WidthControl 2)))
   let lmDivSplit28 ← elabT (← `(lmCheckAssertSplitCellU true 28))
   let lmDivCall43 ← elabT (← `((tadEvalIntrinsicRawU ⟨LeanMiriSpec.HeapAllocAndWidePtrLM.lmInit false, none⟩
     "assert_zero_valid" #[tyRefU32] #[] layUnit none true).obs))
@@ -857,7 +860,11 @@ run_cmd do
       eqCtl "LM diverging assert_zero_valid::<&u32>() (case 43, ret=none) forged as okAbort instead of ub"
         `lmDivCall43 lmObsTy lmDivCall43
         (mkConst (lmNs ++ `LmTadObs.okAbort))
-        (mkConst (lmNs ++ `LmTadObs.ub)) ]
+        (mkConst (lmNs ++ `LmTadObs.ub)),
+      eqCtl "MR case-57 width literal 2 (disagreeing with MiniRust i8 size 1) forged as okScalar 255 2"
+        `mrWidth57Bad mrObsTy mrWidth57Bad
+        (mkApp2 (mkConst (mrNs ++ `MrTadObs.okScalar)) (mkNatLit 255) (mkNatLit 2))
+        (mkConst (mrNs ++ `MrTadObs.unsupported)) ]
 
   let savedEnv ← getEnv
   let tryKernelAdd (d : Declaration) : CoreM (Option String) := do
@@ -892,7 +899,7 @@ run_cmd do
     | none => honestCount := honestCount + 1
     | some msg =>
       throwError "anti-forgery FAILURE: kernel rejected honest twin for {label}: {msg}"
-  unless rejectedCount ≥ 44 && rejectedCount == honestCount do
+  unless rejectedCount ≥ 45 && rejectedCount == honestCount do
     throwError "anti-forgery audit vacuous: rejected={rejectedCount}, honest={honestCount}"
 
   -- 2. MUTUAL 3-WAY IMPORT ISOLATION across Bundle, MR, and LM — over the full TRANSITIVE

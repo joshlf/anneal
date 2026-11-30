@@ -31,7 +31,7 @@ Genuine LeanMiri correspondence authority over the frozen 116-case (`0..115`) ×
 at commit `c92d1d9754c9dd585b6b9d6949ae67e5e4665d6a`, Miri `7fa591d7d4dd9af8154becbc8332f8096f8323b1`,
 rustc `8144389c895da997dbdecaa635e41d6a50be6ffd`):
 
-* `Miri.Interpreter.Intrinsics.eval` (`L353–374`, `L456–461`, `L498–499`, `L512–524`)
+* `Miri.Interpreter.Intrinsics.eval` (`L353–374`, `L430–438` `arith_offset`, `L456–461`, `L498–499`, `L512–524`)
 * `Miri.Interpreter.readImmediate` → `Miri.Interpreter.getPlaceAlloc` →
   `Miri.Memory.AllocationAccess.getPtrAlloc` → `Miri.TreeBorrows.BorrowTree.performBorrowAccessRange`
   (with a universal symbolic agreement theorem directly against
