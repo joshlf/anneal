@@ -552,15 +552,20 @@ def mrRawStop (tb : Bool) (prog : Program) : Option Stop :=
   if tb then mrRawStopM (M := TBM) ({ implicit_writes := true } : TreeBorrowsParams) prog
   else mrRawStopM (M := BM) () prog
 
-/-- Byte-fill kind for MiniRust validity-assertion evaluation. -/
+/-- Byte-fill kind for MiniRust validity-assertion evaluation:
+- `.one` (`0x01` non-zero bytes) for `assert_inhabited` (so uninhabitedness is never conflated with
+  zero-invalidity);
+- `.zero` (`0x00` bytes) for `assert_zero_valid`;
+- `.uninit` (`.Uninit` bytes) for `assert_mem_uninitialized_valid`. -/
 inductive MrFillKind : Type where
+  | one
   | zero
   | uninit
   deriving DecidableEq, Repr
 
 /-- Genuine MiniRust byte-validity check: boots `Machine M` (`Mach` or `MachTB`), fills a byte
-buffer of `Type.layout ty` size with `0x00` or `.Uninit`, runs unmodified `Type.decodeM` and
-`checkValueM`, and then executes the corresponding MiniRust outcome program (`mrUnitReturnProg`,
+buffer of `Type.layout ty` size with `0x01`, `0x00`, or `.Uninit`, runs unmodified `Type.decodeM`
+and `checkValueM`, and then executes the corresponding MiniRust outcome program (`mrUnitReturnProg`,
 `mrDivergingPassProg`, `mrAbortRetProg`, or `mrAbortDivProg`). -/
 def mrCheckValidityM {M : Type} [Memory M] [MemoryOps M] (params : Memory.Params M)
     (ty : «Type») (fill : MrFillKind) (diverging : Bool) : MrTadObs :=
@@ -572,6 +577,7 @@ def mrCheckValidityM {M : Type} [Memory M] [MemoryOps M] (params : Memory.Params
     | .ok sz =>
       let bytes : List (AbstractByte (Memory.Provenance M)) :=
         match fill with
+        | .one => List.replicate sz.bytes (.Init 1 none)
         | .zero => List.replicate sz.bytes (.Init 0 none)
         | .uninit => List.replicate sz.bytes .Uninit
       match Type.decodeM (M := M) ty bytes with
@@ -593,11 +599,11 @@ def mrCheckValidity (tb : Bool) (ty : «Type») (fill : MrFillKind) (diverging :
 
 /-- MiniRust validity-query specification for each MR-gated assertion cell (`none` outside). -/
 def mrValidityQuery? : Nat → Option («Type» × MrFillKind × Bool)
-  | 25 => some (tadU8Ty, .zero, false)
-  | 26 => some (mrNeverTy, .zero, false)
-  | 28 => some (mrPairU8NeverTy, .zero, true)
-  | 29 => some (tadU8Ty, .zero, true)
-  | 31 => some (mrZstUninhabitedTy, .zero, false)
+  | 25 => some (tadU8Ty, .one, false)
+  | 26 => some (mrNeverTy, .one, false)
+  | 28 => some (mrPairU8NeverTy, .one, true)
+  | 29 => some (tadU8Ty, .one, true)
+  | 31 => some (mrZstUninhabitedTy, .one, false)
   | 32 => some (tadU32Ty, .zero, false)
   | 33 => some (.Bool, .zero, false)
   | 35 => some (mrNonZeroU8Ty, .zero, false)
@@ -915,6 +921,52 @@ theorem mrTad_f18_ref_and_box_never_companion :
     checkValueM nonNullPtr rawThinTy none = .ok () := by
   refine ⟨?_, ?_, ?_⟩ <;> kernel_rfl
 
+/-- **Universal MiniRust uninhabitedness for `mrNeverTy` (`!`)**: for EVERY byte sequence `bs`
+(not merely `[0x00]` or `[0x01]`), unmodified `Type.decodeM mrNeverTy bs` NEVER produces
+`.ok (some v)`. -/
+theorem mrNeverTy_decode_universal {M : Type} [Memory M] [MemoryOps M]
+    (bs : List (AbstractByte (Memory.Provenance M))) (v : Value M) :
+    Type.decodeM (M := M) mrNeverTy bs ≠ .ok (some v) := by
+  intro h
+  cases bs with
+  | nil => cases h
+  | cons b rest =>
+    simp [Type.decodeM, mrNeverTy, specPanic] at h
+
+/-- **MiniRust validity non-vacuity across ALL 10 inhabited `assertSplit` layouts** (`35, 36, 38,
+43, 48, 53, 56, 92, 93, 94`) plus universal uninhabitedness on `26`/`28`/`31`:
+1. Every inhabited `assertSplit` layout (`NonZero<u8>`, `(u32, NonZero<u8>)`, `Option<u32>`,
+   `PresentNever`, `TagAt4`, `&u32`, `&Align64Zst`, `Box<u32>`) IS accepted by unmodified
+   `Type.decodeM` + `checkValueM` under a valid representation (including a real live stack
+   allocation in `m0` for `&u32` and `Box<u32>`, and aligned `64` for `&Align64Zst`);
+2. Every uninhabited type (`!`, `(u8, !)`, `ZstUninhabited`) is rejected on `0x01` non-zero bytes
+   (and `!` is universally uninhabited across all byte lists). -/
+theorem mrTad_validity_uninhabited_and_nonvacuity :
+    (∀ (bs : List (AbstractByte (Memory.Provenance BM))) (v : Value BM),
+      Type.decodeM (M := BM) mrNeverTy bs ≠ .ok (some v)) ∧
+    Type.decodeM (M := BM) mrPairU8NeverTy [.Init 1 none] = .ok none ∧
+    Type.decodeM (M := BM) mrZstUninhabitedTy [] = .ok none ∧
+    -- Valid-fill acceptance on EVERY inhabited `assertSplit` byte layout:
+    mrCheckValidity false mrNonZeroU8Ty .one false = .okUnit ∧
+    mrCheckValidity false mrPairU32NonZeroTy .one false = .okUnit ∧
+    mrCheckValidity false mrOptionU32Ty .zero false = .okUnit ∧
+    mrCheckValidity false mrPresentNeverTy .zero false = .okUnit ∧
+    mrCheckValidity false mrTagAt4Ty .zero false = .okUnit ∧
+    -- Valid safe pointer acceptance: `&Align64Zst` at aligned `64`, plus `&u32` and `Box<u32>`
+    -- pointing to the genuine live 4-byte stack return slot of `bootProgramM`!
+    checkValueM (M := BM) (.Ptr (ThinPointer.widen { addr := 64, provenance := none } none))
+      mrRefAlign64ZstTy none = .ok () ∧
+    (match bootProgramM (M := BM) () mrUnitReturnProg with
+     | .ok m0 =>
+       match evalPlaceM m0 (.Local (locId 0)) with
+       | .ok ((place, _), m1) =>
+         let livePtr : Value BM := .Ptr place.ptr
+         checkValueM livePtr shrRefU32Ty (some m1) = .ok () ∧
+         checkValueM livePtr mrBoxU32Ty (some m1) = .ok ()
+       | .error _ => False
+     | .error _ => False) := by
+  refine ⟨mrNeverTy_decode_universal, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ⟨?_, ?_⟩⟩ <;> kernel_rfl
+
 /-! ## §4. Strict Import-Isolation, Execution-Path Reachability, Anti-Contamination, & Axiom Audit -/
 
 section Audit
@@ -980,32 +1032,36 @@ run_cmd do
       ns ++ `mrProg63With] do
     if mrReach.contains forbidden then
       throwError "anti-contamination violation: mrTadObserve references forbidden {forbidden}"
-  -- Every TAD fixture program on the observation path must be reached (no silent bypass).
-  for req in [ns ++ `mrProg63, ns ++ `mrProg57, ns ++ `mrProg114, ns ++ `mrAbortDivProg,
-      ns ++ `mrAbortRetProg, ns ++ `mrCheckValidityM, ns ++ `mrDivergingPassProg] do
+  -- Every TAD fixture program on the observation path must be reached (all 19, no silent bypass).
+  for req in [ns ++ `mrProg57, ns ++ `mrProg59, ns ++ `mrProg60, ns ++ `mrProg61,
+      ns ++ `mrProg62, ns ++ `mrProg63, ns ++ `mrProg65, ns ++ `mrProg68,
+      ns ++ `mrProg97, ns ++ `mrProg98, ns ++ `mrProg99, ns ++ `mrProg103,
+      ns ++ `mrProg104, ns ++ `mrProg113, ns ++ `mrProg114,
+      ns ++ `mrAbortDivProg, ns ++ `mrAbortRetProg, ns ++ `mrDivergingPassProg,
+      ns ++ `mrUnitReturnProg, ns ++ `mrCheckValidityM] do
     unless mrReach.contains req do
       throwError "execution-path reachability failure: mrTadObserve does not reach {req}"
   -- Walker self-test: `mrTadToVerdict` does NOT reach `stepM`.
   if (defReachFrom (ns ++ `mrTadToVerdict)).contains `MiniRustSpec.Interp.stepM then
     throwError "reachability self-test failed: mrTadToVerdict reaches stepM"
-  -- 4. Standard-3-axiom purity & zero `_unsafe_rec` across EVERY constant in this module.
+  -- 4. Standard-3-axiom purity & zero `_unsafe_rec` across EVERY constant in this module
+  --    (no namespace filter, so `_private.*` auxiliaries are audited too!).
   let mut checked : Nat := 0
   let mut theorems : Nat := 0
   for (c, info) in env.constants.map₂.toList do
-    if ns.isPrefixOf c then
-      if c.toString.endsWith "_unsafe_rec" then
-        throwError "{c} is an `_unsafe_rec` auxiliary"
-      for a in ← liftCoreM <| Lean.collectAxioms c do
-        if a == ``sorryAx then throwError "{c} depends on sorryAx"
-        if a == ``Lean.ofReduceBool || a == ``Lean.trustCompiler then
-          throwError "{c} depends on forbidden axiom {a}"
-        unless a == ``propext || a == ``Quot.sound || a == ``Classical.choice do
-          throwError "{c} depends on non-standard axiom {a}"
-      checked := checked + 1
-      if !c.isInternal then
-        if let .thmInfo _ := info then
-          theorems := theorems + 1
-  if checked < 40 || theorems < 8 then
+    if c.toString.endsWith "_unsafe_rec" then
+      throwError "{c} is an `_unsafe_rec` auxiliary"
+    for a in ← liftCoreM <| Lean.collectAxioms c do
+      if a == ``sorryAx then throwError "{c} depends on sorryAx"
+      if a == ``Lean.ofReduceBool || a == ``Lean.trustCompiler then
+        throwError "{c} depends on forbidden axiom {a}"
+      unless a == ``propext || a == ``Quot.sound || a == ``Classical.choice do
+        throwError "{c} depends on non-standard axiom {a}"
+    checked := checked + 1
+    if ns.isPrefixOf c && !c.isInternal then
+      if let .thmInfo _ := info then
+        theorems := theorems + 1
+  if checked < 45 || theorems < 10 then
     throwError "axiom audit vacuous: checked={checked}, theorems={theorems}"
 
 end Audit

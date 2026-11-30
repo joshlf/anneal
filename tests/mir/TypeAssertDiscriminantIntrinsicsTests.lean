@@ -519,10 +519,14 @@ theorem tad_lifted_companions :
     type_of% mrTad_f16_null_fnPtr_and_nonZero_companion ∧
     type_of% mrTad_f16_decodeDiscriminant_vs_typeDecode_companion ∧
     type_of% mrTad_f18_ref_and_box_never_companion ∧
+    type_of% mrTad_validity_uninhabited_and_nonvacuity ∧
     type_of% @tadBeforeMemoryRead_agrees_with_vendored_beforeMemoryRead ∧
     type_of% lmTad_f2_assert_split_witness ∧
     type_of% lmTad_f18_ref_and_box_never_split ∧
     type_of% lmTad_f1_abort_and_f10_f16_companions ∧
+    type_of% lmTad_ub_reason_locks ∧
+    type_of% lmTad_nonzero_checkScalar_structured ∧
+    type_of% lmTad_honest_unsupported_hook_companions ∧
     type_of% mrTad_case63_tree_borrows_causality ∧
     type_of% lmTad_case63_tree_borrows_causality ∧
     type_of% lmTad_f2_assert_split_nonvacuity :=
@@ -530,10 +534,14 @@ theorem tad_lifted_companions :
    mrTad_f16_null_fnPtr_and_nonZero_companion,
    mrTad_f16_decodeDiscriminant_vs_typeDecode_companion,
    mrTad_f18_ref_and_box_never_companion,
+   mrTad_validity_uninhabited_and_nonvacuity,
    @tadBeforeMemoryRead_agrees_with_vendored_beforeMemoryRead,
    lmTad_f2_assert_split_witness,
    lmTad_f18_ref_and_box_never_split,
    lmTad_f1_abort_and_f10_f16_companions,
+   lmTad_ub_reason_locks,
+   lmTad_nonzero_checkScalar_structured,
+   lmTad_honest_unsupported_hook_companions,
    mrTad_case63_tree_borrows_causality,
    lmTad_case63_tree_borrows_causality,
    lmTad_f2_assert_split_nonvacuity⟩
@@ -688,11 +696,26 @@ run_cmd do
     "discriminant_value" #[tyOrdering] layI8))
   let lmProtDisabled ← elabT (← `(tadCase63ProtectedDisabledU tadSetupCase63U true))
   let lmNonVac53 ← elabT (← `(lmAssertSplitNonVacuousU true 53))
+  let lmNonVac94 ← elabT (← `(lmAssertSplitNonVacuousU false 94))
+  let lmRealObs (tb : Bool) (i : Nat) : Expr :=
+    mkApp2 (mkConst (lmNs ++ `lmTadObserve)) (toExpr tb) (mkNatLit i)
+  let assertBundleMrPosVal ← liftTermElabM <| MetaM.run' <| do
+    let pos ← mkAppM ``DualCorrespondenceBundle.mrPositive #[mkConst (tNs ++ `tadAssertionDualBundle)]
+    let p ← mkAppM ``PositiveWitness.p #[pos]
+    mkAppM ``Fin.val #[p]
+  let discrBundleMrPosVal ← liftTermElabM <| MetaM.run' <| do
+    let pos ← mkAppM ``DualCorrespondenceBundle.mrPositive #[mkConst (tNs ++ `tadDiscriminantDualBundle)]
+    let p ← mkAppM ``PositiveWitness.p #[pos]
+    mkAppM ``Fin.val #[p]
   let mrOk255 : Expr := mkApp2 (mkConst (mrNs ++ `MrTadObs.okScalar)) (mkNatLit 255) (mkNatLit 1)
   let lmOk255 : Expr := mkApp2 (mkConst (lmNs ++ `LmTadObs.okScalar)) (mkNatLit 255) (mkNatLit 1)
   let controls := controls ++
     [ eqCtl "Dual bundle mrPositive.p.val forged as 0 instead of 57"
         `bundleMrPosVal natTy bundleMrPosVal (mkNatLit 0) (mkNatLit 57),
+      eqCtl "Assertion dual bundle mrPositive.p.val forged as 57 instead of 25"
+        `assertBundleMrPosVal natTy assertBundleMrPosVal (mkNatLit 57) (mkNatLit 25),
+      eqCtl "Discriminant dual bundle mrPositive.p.val forged as 0 instead of 57"
+        `discrBundleMrPosVal natTy discrBundleMrPosVal (mkNatLit 0) (mkNatLit 57),
       eqCtl "MR verdict case 57 forged as some .returns .abort instead of some (.returns (.scalar 255 1))"
         `mrVerdict57 optTadObsTy
         (mkApp3 (mkConst (bNs ++ `TadMrAuthority.verdict)) (mkConst (mrNs ++ `mrTadAuthority)) (toExpr false) (mkNatLit 57))
@@ -701,6 +724,25 @@ run_cmd do
         `lmVerdict25 optTadObsTy
         (mkApp (mkConst (lmNs ++ `lmTadToVerdict)) (lmObsU false 25))
         (someObs obsAbort) (someObs obsUnit),
+      -- Direct forged controls on NON-UNROLLED `lmTadObserve`!
+      eqCtl "REAL non-unrolled lmTadObserve case 0 size_of::<u32>() forged as 8 instead of 4"
+        `realLmCase0 lmObsTy (lmRealObs false 0)
+        (mkApp2 (mkConst (lmNs ++ `LmTadObs.okScalar)) (mkNatLit 8) (mkNatLit 8))
+        (mkApp2 (mkConst (lmNs ++ `LmTadObs.okScalar)) (mkNatLit 4) (mkNatLit 8)),
+      eqCtl "REAL non-unrolled lmTadObserve case 6 align_of::<Align64Zst>() forged as 1 instead of 64"
+        `realLmCase6 lmObsTy (lmRealObs false 6)
+        (mkApp2 (mkConst (lmNs ++ `LmTadObs.okScalar)) (mkNatLit 1) (mkNatLit 8))
+        (mkApp2 (mkConst (lmNs ++ `LmTadObs.okScalar)) (mkNatLit 64) (mkNatLit 8)),
+      eqCtl "REAL non-unrolled lmTadObserve case 69 abort_immediate forged as okUnit instead of okAbort"
+        `realLmCase69 lmObsTy (lmRealObs false 69)
+        (mkConst (lmNs ++ `LmTadObs.okUnit)) (mkConst (lmNs ++ `LmTadObs.okAbort)),
+      eqCtl "REAL non-unrolled lmTadObserve case 78 float_to_int UB forged as okScalar 0 4 instead of ub"
+        `realLmCase78 lmObsTy (lmRealObs false 78)
+        (mkApp2 (mkConst (lmNs ++ `LmTadObs.okScalar)) (mkNatLit 0) (mkNatLit 4))
+        (mkConst (lmNs ++ `LmTadObs.ub)),
+      eqCtl "REAL non-unrolled lmTadObserve case 116 out-of-range forged as ub instead of unsupported"
+        `realLmOob116 lmObsTy (lmRealObs true 116)
+        (mkConst (lmNs ++ `LmTadObs.ub)) (mkConst (lmNs ++ `LmTadObs.unsupported)),
       -- Case-63 causality: a `tb`-keyed fake-out would make these one-bit controls UB too.
       eqCtl "MR case-63 child-read control under MachTB forged as UB instead of 255"
         `mrCase63ChildTb mrObsTy mrChildTb (mkConst (mrNs ++ `MrTadObs.ub)) mrOk255,
@@ -713,7 +755,9 @@ run_cmd do
       eqCtl "LM case-63 vendored ProtectedDisabled(Unique) status forged as absent"
         `lmCase63ProtDisabled boolTy lmProtDisabled (toExpr false) (toExpr true),
       eqCtl "LM F2 case 53 non-vacuity (reason + valid-fill control) forged as false"
-        `lmF2NonVac53 boolTy lmNonVac53 (toExpr false) (toExpr true) ]
+        `lmF2NonVac53 boolTy lmNonVac53 (toExpr false) (toExpr true),
+      eqCtl "LM F2 case 94 Box<u32> non-vacuity (uninit UB + live-ptr valid control) forged as false"
+        `lmF2NonVac94 boolTy lmNonVac94 (toExpr false) (toExpr true) ]
 
   let savedEnv ← getEnv
   let tryKernelAdd (d : Declaration) : CoreM (Option String) := do
@@ -748,7 +792,7 @@ run_cmd do
     | none => honestCount := honestCount + 1
     | some msg =>
       throwError "anti-forgery FAILURE: kernel rejected honest twin for {label}: {msg}"
-  unless rejectedCount ≥ 26 && rejectedCount == honestCount do
+  unless rejectedCount ≥ 34 && rejectedCount == honestCount do
     throwError "anti-forgery audit vacuous: rejected={rejectedCount}, honest={honestCount}"
 
   -- 2. MUTUAL 3-WAY IMPORT ISOLATION across Bundle, MR, and LM — over the full TRANSITIVE
@@ -807,6 +851,8 @@ run_cmd do
   let lmReach := defReachFrom (lmNs ++ `lmTadObserve)
   let valReach := defReachFrom (lmNs ++ `lmTadValidateFill)
   let bundleReach := defReachFrom (tNs ++ `tadUnifiedDualBundle)
+  let assertBundleReach := defReachFrom (tNs ++ `tadAssertionDualBundle)
+  let discrBundleReach := defReachFrom (tNs ++ `tadDiscriminantDualBundle)
   for (label, seen, reqs) in [
       ("Trusted V06", trReach, [`Trusted.Rustc.V2026_06_01.MirSemantics.stepMirFn]),
       ("Trusted V08", tr08Reach, [`Trusted.Rustc.V2026_08_01.MirSemantics.stepMirFn]),
@@ -822,13 +868,21 @@ run_cmd do
       ("LM Validity", valReach,
         [`Miri.Interpreter.ValidityVisitor.visit, `Miri.Memory.Validity.checkScalar]),
       ("Unified Bundle", bundleReach,
-        [bNs ++ `mkTadDualBundle, mrNs ++ `mrTadAuthority, lmNs ++ `lmTadAuthority]) ] do
+        [bNs ++ `mkTadDualBundle, mrNs ++ `mrTadAuthority, lmNs ++ `lmTadAuthority]),
+      ("Assertion Bundle", assertBundleReach,
+        [bNs ++ `mkTadDomainBundle, mrNs ++ `mrTadAuthority, lmNs ++ `lmTadAuthority]),
+      ("Discriminant Bundle", discrBundleReach,
+        [bNs ++ `mkTadDomainBundle, mrNs ++ `mrTadAuthority, lmNs ++ `lmTadAuthority]) ] do
     for r in reqs do
       unless seen.contains r do
         throwError "execution-path reachability failure ({label}): missing {r}"
-  -- Verify `tadUnifiedDualBundle` does NOT use `frozenMrAuthority` or `frozenLmAuthority`!
-  if bundleReach.contains (bNs ++ `frozenMrAuthority) || bundleReach.contains (bNs ++ `frozenLmAuthority) then
-    throwError "anti-forgery violation: tadUnifiedDualBundle references frozen reference authority!"
+  -- Verify NONE of the three real bundles use `frozenMrAuthority` or `frozenLmAuthority`!
+  for (label, seen) in [
+      ("tadUnifiedDualBundle", bundleReach),
+      ("tadAssertionDualBundle", assertBundleReach),
+      ("tadDiscriminantDualBundle", discrBundleReach) ] do
+    if seen.contains (bNs ++ `frozenMrAuthority) || seen.contains (bNs ++ `frozenLmAuthority) then
+      throwError "anti-forgery violation: {label} references frozen reference authority!"
   -- Verify mutual anti-contamination!
   for f in [bNs ++ `tadExpectedV06, bNs ++ `tadTrustedObserve, `Trusted.Rustc.V2026_06_01.MirSemantics.stepMirFn,
             lmNs ++ `lmTadObserve, `Miri.Interpreter.Intrinsics.eval] do
@@ -839,16 +893,42 @@ run_cmd do
     if lmReach.contains f then
       throwError "anti-contamination violation: lmTadObserve reaches {f}"
 
-  -- 4. EXHAUSTIVE AXIOM & ZERO-`_unsafe_rec` AUDIT ACROSS ALL 4 MODULES!
+  -- 4. EXHAUSTIVE AXIOM, ZERO-`_unsafe_rec`, & NON-TRIVIAL THEOREM AUDIT ACROSS ALL 4 MODULES!
   let isConstructiveAx (a : Name) : Bool := a == ``propext || a == ``Quot.sound
   let isStdAx (a : Name) : Bool := a == ``propext || a == ``Quot.sound || a == ``Classical.choice
-  let checkModuleAxioms (modName : Name) (constructiveOnly : Bool) : CommandElabM Nat := do
+  let rec isTrivialProp : Expr → Bool
+    | .forallE _ dom body _ =>
+      dom.isConstOf ``False ||
+      (!body.hasLooseBVar 0 && body == dom.liftLooseBVars 0 1) ||
+      isTrivialProp body
+    | .letE _ _ _ body _ => isTrivialProp body
+    | .mdata _ e => isTrivialProp e
+    | e =>
+      if e.isConstOf ``True then true
+      else if e.isAppOfArity ``Eq 3 then
+        e.appFn!.appArg!.consumeMData == e.appArg!.consumeMData
+      else if e.isAppOfArity ``HEq 4 then
+        e.appFn!.appFn!.appFn!.appArg!.consumeMData == e.appFn!.appArg!.consumeMData &&
+          e.appFn!.appFn!.appArg!.consumeMData == e.appArg!.consumeMData
+      else if e.isAppOfArity ``Iff 2 then
+        e.appFn!.appArg!.consumeMData == e.appArg!.consumeMData
+      else if e.isAppOfArity ``And 2 then
+        isTrivialProp e.appFn!.appArg! && isTrivialProp e.appArg!
+      else if e.isAppOfArity ``Or 2 then
+        isTrivialProp e.appFn!.appArg! || isTrivialProp e.appArg!
+      else false
+  let checkModuleAxioms (modName : Name) (constructiveOnly : Bool) (checkTrivial : Bool) :
+      CommandElabM Nat := do
     let some idx := env.getModuleIdx? modName
       | throwError "missing module {modName} for axiom audit"
     let mut count : Nat := 0
     for c in env.header.moduleData[idx.toNat]!.constNames do
       if c.toString.endsWith "_unsafe_rec" then
         throwError "module {modName}: {c} is an `_unsafe_rec` auxiliary"
+      if checkTrivial && modName.isPrefixOf c && !c.isInternal then
+        if let some (.thmInfo v) := env.find? c then
+          if isTrivialProp v.type then
+            throwError "module {modName}: public theorem {c} is syntactically trivial"
       for a in ← liftCoreM <| Lean.collectAxioms c do
         if a == ``sorryAx then throwError "module {modName}: {c} depends on sorryAx"
         if a == ``Lean.ofReduceBool || a == ``Lean.trustCompiler then
@@ -861,26 +941,28 @@ run_cmd do
             throwError "module {modName}: {c} depends on non-standard axiom {a}"
       count := count + 1
     return count
-  let bCnt ← checkModuleAxioms bNs true
-  let mrCnt ← checkModuleAxioms mrNs false
-  let lmCnt ← checkModuleAxioms lmNs false
-  -- Also audit all local declarations in this test file!
+  let bCnt ← checkModuleAxioms bNs true false
+  let mrCnt ← checkModuleAxioms mrNs false true
+  let lmCnt ← checkModuleAxioms lmNs false true
+  -- Also audit ALL local declarations in this test file (no namespace filter, catching `_private.*`!).
   let mut tCnt : Nat := 0
   let mut tThms : Nat := 0
   for (c, info) in env.constants.map₂.toList do
-    if tNs.isPrefixOf c then
-      if c.toString.endsWith "_unsafe_rec" then
-        throwError "test module: {c} is an `_unsafe_rec` auxiliary"
-      for a in ← liftCoreM <| Lean.collectAxioms c do
-        if a == ``sorryAx then throwError "test module: {c} depends on sorryAx"
-        if a == ``Lean.ofReduceBool || a == ``Lean.trustCompiler then
-          throwError "test module: {c} depends on forbidden axiom {a}"
-        unless isStdAx a do
-          throwError "test module: {c} depends on non-standard axiom {a}"
-      tCnt := tCnt + 1
-      if !c.isInternal then
-        if let .thmInfo _ := info then tThms := tThms + 1
-  if bCnt < 300 || mrCnt < 40 || lmCnt < 50 || tCnt < 15 || tThms < 12 then
+    if c.toString.endsWith "_unsafe_rec" then
+      throwError "test module: {c} is an `_unsafe_rec` auxiliary"
+    for a in ← liftCoreM <| Lean.collectAxioms c do
+      if a == ``sorryAx then throwError "test module: {c} depends on sorryAx"
+      if a == ``Lean.ofReduceBool || a == ``Lean.trustCompiler then
+        throwError "test module: {c} depends on forbidden axiom {a}"
+      unless isStdAx a do
+        throwError "test module: {c} depends on non-standard axiom {a}"
+    tCnt := tCnt + 1
+    if tNs.isPrefixOf c && !c.isInternal then
+      if let .thmInfo v := info then
+        if isTrivialProp v.type then
+          throwError "test module: public theorem {c} is syntactically trivial"
+        tThms := tThms + 1
+  if bCnt < 300 || mrCnt < 45 || lmCnt < 60 || tCnt < 15 || tThms < 14 then
     throwError "exhaustive axiom audit vacuous: bundle={bCnt}, mr={mrCnt}, lm={lmCnt}, tests={tCnt}, thms={tThms}"
   -- Auditor self-tests!
   if (← liftCoreM <| Lean.collectAxioms ``Classical.em).all isConstructiveAx then
@@ -889,6 +971,14 @@ run_cmd do
     throwError "auditor self-test failed: sorryAx not caught"
   if (← liftCoreM <| Lean.collectAxioms ``Lean.ofReduceBool).all isStdAx then
     throwError "auditor self-test failed: Lean.ofReduceBool not caught"
+  let trivEq := mkEqExpr natTy (mkNatLit 1) (mkNatLit 1)
+  let eq12 := mkEqExpr natTy (mkNatLit 1) (mkNatLit 2)
+  let forallEq := Expr.forallE `x natTy (mkEqExpr natTy (.bvar 0) (.bvar 0)) .default
+  let implSelf := Expr.forallE `h eq12 eq12 .default
+  let falseImpl := Expr.forallE `h (mkConst ``False) eq12 .default
+  unless isTrivialProp (mkConst ``True) && isTrivialProp trivEq && isTrivialProp forallEq &&
+      isTrivialProp implSelf && isTrivialProp falseImpl && !isTrivialProp eq12 do
+    throwError "auditor self-test failed: isTrivialProp detector broken"
 
 end ComprehensiveAudit
 

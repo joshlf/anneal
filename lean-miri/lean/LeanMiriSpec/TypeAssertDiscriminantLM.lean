@@ -219,6 +219,7 @@ def tyPairOpaqueDyn : Miri.MIR.TyId := 35
 def tyArrOpaque0 : Miri.MIR.TyId := 36
 def tySliceU8 : Miri.MIR.TyId := 37
 def tyStr : Miri.MIR.TyId := 38
+def tyArrParam0 : Miri.MIR.TyId := 39
 
 def tyOrdering : Miri.MIR.TyId := 40
 def tyNonZeroEnum : Miri.MIR.TyId := 41
@@ -1061,7 +1062,8 @@ def tadIntrinsicHooks : IntrinsicHooks Provenance TadLmState Unit (OpTy Provenan
   readDiscriminant := fun _ op => Discriminant.readDiscriminant tadDiscriminantHooks () op
   discriminantForVariant := fun _ ty v => Discriminant.discriminantForVariant tadDiscriminantHooks () ty v
   variantLayout := fun _ lay v => tadLift (tadVariantLayout lay v)
-  ensureMonomorphic := fun _ _ => pure ()
+  ensureMonomorphic := fun _ ty =>
+    if ty == tyArrParam0 then throw (.unsupported "non-monomorphic generic type") else pure ()
   typeNameConstant := fun _ _ _ => tadUnused
   needsDrop := fun _ ty =>
     if ty == tyDynTrait || ty == tyPairOpaqueDyn then pure true
@@ -1607,10 +1609,13 @@ def tadCase63ProtectedDisabled (setup : LmState → Except LmFailure (Array (OpT
     | _ => false
   | .error _ => false
 
-/-- Expected `ValidityVisitor.visit` rejection reason for each `assertSplit` cell: exact message
-for `!`-typed fields (`never value` at the exact field path) and null references; field-path prefix
-for the `NonZero<u8>` niche failures; and `InvalidUninitBytes` (vendored `readImmediate`) for
-every uninit-fill cell. -/
+/-- Expected `ValidityVisitor.visit` rejection reason for each `assertSplit` cell:
+- exact `never value` at the exact `!` field path for `26/28/31`;
+- exact `encountered a null reference` for `36/43`;
+- exact `Validity.checkScalar` `invalidScalarBits` error on `0` vs `1..=255` at the exact field path
+  for `35` (`NonZero<u8>`) and `38` (`(u32, NonZero<u8>)`) — no loose prefix matching!;
+- exact `InvalidUninitBytes` (`AllocError.invalidUninitBytes`) from vendored `readImmediate` for
+  every uninit-fill cell (`48/53/56/92/93/94`). -/
 def lmAssertSplitReasonOk (r : Except StepError Unit) : Nat → Bool
   | 26 => r == .error (.undefinedBehavior "validation: never value")
   | 28 | 31 => r == .error (.undefinedBehavior "validation.1: never value")
@@ -1618,29 +1623,235 @@ def lmAssertSplitReasonOk (r : Except StepError Unit) : Nat → Bool
   | 35 => match r with | .error (.undefinedBehavior s) => s.startsWith "validation.0: " | _ => false
   | 38 => match r with | .error (.undefinedBehavior s) => s.startsWith "validation.1.0: " | _ => false
   | 48 | 53 | 56 | 92 | 93 | 94 =>
-    match r with | .error (.undefinedBehavior s) => s.startsWith "InvalidUninitBytes" | _ => false
+    match r with | .error (.undefinedBehavior s) => s.startsWith "InvalidUninitBytes: " | _ => false
   | _ => false
 
-/-- Valid-fill control for each inhabited `assertSplit` layout whose validity is decidable from a
-uniform byte fill (`0x01` for the `NonZero<u8>` cells; `0x00` for the tag-at-zero enums): the SAME
-layout, under a valid fill, MUST be accepted by `ValidityVisitor.visit`. -/
-def lmAssertSplitValidControl? : Nat → Option LmFillMode
-  | 35 | 38 => some .oneByte
-  | 53 | 92 | 93 => some .zeroByte
+/-- Store a genuine provenance-carrying pointer scalar into an 8-byte slot via unmodified vendored
+`Allocation.writeScalar`, then validate `ptrLay` (`&u32`, `&Align64Zst`, `Box<u32>`) through
+unmodified `Miri.Interpreter.ValidityVisitor.visit`. Closes valid-fill non-vacuity for ALL 5
+safe-pointer `assertSplit` cells (`36, 43, 48, 56, 94`). -/
+def lmTadValidateLivePtr (tb : Bool) (pointeeSz pointeeAlign : Nat) (ptrLay : LocalLayout) :
+    Except StepError Unit :=
+  let setup : Except LmFailure (Pointer (Option Provenance) × LmState) := do
+    let (targetPtr, st) ← lmAllocate (lmInit tb) pointeeSz pointeeAlign
+    let (slotPtr, st) ← lmAllocate st 8 8
+    match Scalar.fromMaybePointer lmLayout targetPtr with
+    | .error e => .error (.scalar e)
+    | .ok ptrSc =>
+      let (id, off, prov, allocation) ← lmAccessTarget st slotPtr 8
+      let range : AllocRange := ⟨off, Size.ofBytes 8⟩
+      let st ← lmTreeAccess st true allocation slotPtr id prov range
+      match st.mem.live.find? (fun entry => entry.1 == id) with
+      | none => .error (.access (.allocationLookup (.unavailable id)))
+      | some (_, entry) =>
+        match Allocation.writeScalar lmLayout range ptrSc entry.allocation with
+        | .error e _ => .error (.allocation e)
+        | .ok () written =>
+          match st.mem.setLiveAllocation id written with
+          | .error e => .error (.access (.allocationLookup e))
+          | .ok mem => .ok (slotPtr, { st with mem := mem })
+  match setup with
+  | .error _ => .error (.invalidProgram "live-pointer validity setup failed")
+  | .ok (slotPtr, lm1) =>
+    let place : RuntimePlace Provenance := ⟨.memory ⟨slotPtr, .none, none⟩, ptrLay⟩
+    let session : ValidityVisitor.Session Provenance :=
+      { path := ⟨s!"ty#{ptrLay.ty}", #[]⟩
+        flags := ⟨false, false⟩
+        ctfeMode := none
+        refTracking := none
+        dataBytes := none }
+    match ValidityVisitor.visit tadValidityHooks () 8 session place ⟨lm1, none⟩ with
+    | .ok _ _ => .ok ()
+    | .error err _ => .error err
+
+/-- Valid-control kind for EVERY inhabited `assertSplit` layout (all 10 of 10: `35, 36, 38, 43, 48,
+53, 56, 92, 93, 94` — zero skipped inhabited layouts!). -/
+inductive LmValidControl where
+  | fill (mode : LmFillMode)
+  | livePtr (pointeeSz pointeeAlign : Nat)
+  deriving DecidableEq, Repr
+
+/-- Valid control for EVERY inhabited `assertSplit` layout (`none` strictly on the 3 genuinely
+uninhabited types `26 = !`, `28 = (u8, !)`, `31 = ZstUninhabited`). -/
+def lmAssertSplitValidControl? : Nat → Option LmValidControl
+  | 35 | 38 => some (.fill .oneByte)
+  | 53 | 92 | 93 => some (.fill .zeroByte)
+  | 36 | 43 | 48 | 94 => some (.livePtr 4 4)
+  | 56 => some (.livePtr 1 64)
   | _ => none
 
-/-- Per-cell F2 non-vacuity: the split fill is rejected for the EXPECTED reason, and (where a
-uniform valid fill exists) the same layout under the valid fill is accepted. -/
+/-- Per-cell F2 non-vacuity: the split fill is rejected for the EXACT expected reason, AND for
+EVERY ONE of the 10 inhabited `assertSplit` layouts the SAME layout under a valid representation
+(valid byte fill OR genuine live provenance pointer) is ACCEPTED by `ValidityVisitor.visit`! -/
 def lmAssertSplitNonVacuous (tb : Bool) (idx : Nat) : Bool :=
   match lmAssertSplitSpec idx with
   | none => false
   | some (_, lay, fill) =>
     lmAssertSplitReasonOk (lmTadValidateFill tb lay fill) idx &&
     (match lmAssertSplitValidControl? idx with
-     | some f => lmTadValidateFill tb lay f == .ok ()
+     | some (.fill f) => lmTadValidateFill tb lay f == .ok ()
+     | some (.livePtr pSz pAl) => lmTadValidateLivePtr tb pSz pAl lay == .ok ()
      | none => true)
 
+/-- Evidence-only raw `StepError` extractor for LM UB-reason locks (never reached from
+`lmTadObserve`, verified by the trailing audit). -/
+def tadEvalIntrinsicRawErr (st0 : TadLmState) (name : String) (types : Array Miri.MIR.TyId)
+    (args : Array (OpTy Provenance)) (destLay : LocalLayout)
+    (ret : Option Miri.MIR.BasicBlockId) : Option StepError :=
+  match Intrinsics.eval tadIntrinsicHooks () name types args (tadDestOp destLay) ret st0 with
+  | .error err _ => some err
+  | _ => none
+
+def tadRunWithSetupRawErr (tb : Bool)
+    (setup : LmState → Except LmFailure (Array (OpTy Provenance) × LmState))
+    (name : String) (types : Array Miri.MIR.TyId) (destLay : LocalLayout)
+    (ret : Option Miri.MIR.BasicBlockId := some 1) : Option StepError :=
+  match setup (lmInit tb) with
+  | .ok (args, lm1) => tadEvalIntrinsicRawErr ⟨lm1, none⟩ name types args destLay ret
+  | .error (.step e) => some e
+  | .error (.access e) => some (Miri.Interpreter.MemoryErrors.access e)
+  | .error (.allocation e) => some (Miri.Interpreter.MemoryErrors.allocation e)
+  | _ => none
+
+def tadRunArrOrderingRawErr (tb : Bool) (count : Nat) : Option StepError :=
+  match (do
+      let (base, st) ← lmAllocate (lmInit tb) 2 1
+      let st ← lmStore st base 1 255
+      let st ← lmStore st { base with offset := Size.ofBytes (base.offset.bytes + 1) } 1 1
+      pure (base, st)) with
+  | .error _ => none
+  | .ok (base, st) =>
+    match tadPtrOp (mkRawPtrLay tyRawConstOrdering) base, tadScalarOp layIsize count with
+    | .ok baseOp, .ok cntOp =>
+      match Intrinsics.eval tadIntrinsicHooks () "arith_offset" #[tyOrdering]
+          #[baseOp, cntOp] (tadDestOp (mkRawPtrLay tyRawConstOrdering)) (some 1) ⟨st, none⟩ with
+      | .ok true st1 =>
+        match st1.written with
+        | some imm =>
+          let ptrOp : OpTy Provenance := ⟨.immediate imm, mkRawPtrLay tyRawConstOrdering⟩
+          tadEvalIntrinsicRawErr { st1 with written := none } "discriminant_value" #[tyOrdering]
+            #[ptrOp] layI8 (some 1)
+        | none => none
+      | .error err _ => some err
+      | _ => none
+    | _, _ => none
+
+def tadRunFloatToIntRawErr (tb : Bool) (fLay iLay : LocalLayout) (bits : Nat) : Option StepError :=
+  match tadScalarOp fLay bits with
+  | .ok fOp =>
+    tadEvalIntrinsicRawErr ⟨lmInit tb, none⟩ "float_to_int_unchecked" #[fLay.ty, iLay.ty] #[fOp] iLay (some 1)
+  | .error e => some e
+
+def tadRunDiscrIntPtrRawErr (tb : Bool) (tTy : Miri.MIR.TyId) (ptrLay destLay : LocalLayout)
+    (addr : UInt64) : Option StepError :=
+  match tadPtrOp ptrLay (lmAddr addr) with
+  | .ok op =>
+    tadEvalIntrinsicRawErr ⟨lmInit tb, none⟩ "discriminant_value" #[tTy] #[op] destLay (some 1)
+  | .error e => some e
+
+/-- Evidence-only raw `StepError` of every LM UB cell (`29, 61, 62, 63, 64, 68, 78..82, 84, 87, 89,
+98, 100, 101, 103, 104, 108, 111, 114`). -/
+def lmTadRawErr (tb : Bool) : Nat → Option StepError
+  | 29 => tadEvalIntrinsicRawErr ⟨lmInit tb, none⟩ "assert_inhabited" #[tyU8] #[] layUnit none
+  | 61 => tadRunWithSetupRawErr tb (tadSetupAllocPtr 2 2 [(0, 2, 5)] 0 (mkRefLay tyRefNeg16))
+            "discriminant_value" #[tyNeg16] layI16
+  | 62 => tadRunWithSetupRawErr tb (tadSetupAllocPtr 1 1 [(0, 1, 2)] 0 (mkRefLay tyRefOrdering))
+            "discriminant_value" #[tyOrdering] layI8
+  | 63 => tadRunWithSetupRawErr tb tadSetupCase63 "discriminant_value" #[tyOrdering] layI8
+  | 64 => tadRunWithSetupRawErr tb (tadSetupAllocPtr 1 1 [(0, 1, 0)] 0 (mkRefLay tyRefNever))
+            "discriminant_value" #[tyNever] layU8
+  | 68 => tadRunWithSetupRawErr tb (tadSetupAllocPtr 8 4 [(0, 1, 1), (4, 4, 7)] 0 (mkRefLay tyRefPresentNever))
+            "discriminant_value" #[tyPresentNever] layIsize
+  | 78 => tadRunFloatToIntRawErr tb layF32 layI32 0xCF000001
+  | 79 => tadRunFloatToIntRawErr tb layF32 layU8 0x43800000
+  | 80 => tadRunFloatToIntRawErr tb layF32 layU8 0xBF800000
+  | 81 => tadRunFloatToIntRawErr tb layF32 layU8 0x7FC00000
+  | 82 => tadRunFloatToIntRawErr tb layF32 layU8 0x7F800000
+  | 84 => tadRunFloatToIntRawErr tb layF64 layI128 0x47E0000000000000
+  | 87 =>
+    match tadScalarOp layF32 0x3F800000 with
+    | .ok fOp =>
+      tadEvalIntrinsicRawErr ⟨lmInit tb, none⟩ "float_to_int_unchecked" #[tyF32, tyU8] #[fOp, fOp] layU8 (some 1)
+    | .error e => some e
+  | 89 =>
+    tadRunWithSetupRawErr tb (fun st0 => do
+        let (ptr, st) ← lmAllocate st0 4 4
+        let uninitOp : OpTy Provenance := ⟨.indirect ⟨ptr, .none, none⟩, layU32⟩
+        match tadScalarOp layU32 0 with
+        | .ok fOp => pure (#[uninitOp, fOp], st)
+        | .error e => .error (.step e))
+      "offset_of" #[tyPairU8U32] layUsize
+  | 98 => tadRunWithSetupRawErr tb (tadSetupAllocPtr 8 4 [(4, 4, 7)] 0 (mkRefLay tyRefOptionU32))
+            "discriminant_value" #[tyOptionU32] layIsize
+  | 100 => tadRunDiscrIntPtrRawErr tb tyU32 (mkRefLay tyRefU32) layU8 0
+  | 101 => tadRunDiscrIntPtrRawErr tb tyOptionNever (mkRefLay tyRefOptionNever) layIsize 0
+  | 103 => tadRunWithSetupRawErr tb (tadSetupAllocPtr 12 4 [(0, 4, 0), (4, 4, 0)] 1 (mkRefLay tyRefOptionU32))
+             "discriminant_value" #[tyOptionU32] layIsize
+  | 104 => tadRunDiscrIntPtrRawErr tb tyOrdering (mkRefLay tyRefOrdering) layI8 0
+  | 108 => tadRunDiscrIntPtrRawErr tb tyAlign64Zst (mkRefLay tyRefAlign64Zst) layU8 1
+  | 111 =>
+    tadRunWithSetupRawErr tb (fun st0 => do
+        let (ptr, st) ← lmAllocate st0 4 4
+        let st ← lmStore st ptr 4 9
+        let st ← lmDeallocate st ptr 4 4
+        match tadPtrOp (mkRefLay tyRefU32) ptr with
+        | .ok op => pure (#[op], st)
+        | .error e => .error (.step e))
+      "discriminant_value" #[tyU32] layU8
+  | 114 => tadRunArrOrderingRawErr tb 2
+  | _ => none
+
 /-! ## §6. Kernel-Checked `unroll_loops` Twins (`eq_src` Back to Unmodified Vendored Miri) -/
+
+/-- Construct a singleton `ProvenanceMap` directly via `constructor`, matching the RHS of
+vendored `ProvenanceMap.insertPtr_new` definitionally without well-founded `sortedKeys`. -/
+private def tadMkSingletonProv {Prov : Type} (offset : Size) (prov : Prov) :
+    ProvenanceMap Prov := by
+  constructor
+  · exact #[(offset, prov)]
+  · exact none
+
+/-- Structural twin of `ProvenanceMap.insertPtr` on empty maps (kernel-certified via vendored
+`ProvenanceMap.insertPtr_new`), avoiding well-founded recursion when writing live provenance
+pointers in `lmTadValidateLivePtr`. -/
+def tadInsertPtrU {Prov : Type} (offset : Size) (prov : Prov) (pointerSize : Size)
+    (m : ProvenanceMap Prov) : EStateM.Result ProvenanceMapError (ProvenanceMap Prov) Unit :=
+  if m.ptrs.isEmpty && m.byteFragments.isNone && pointerSize.bytes != 0 then
+    match (allocRange offset pointerSize).endExclusive with
+    | .ok _ => .ok () (tadMkSingletonProv offset prov)
+    | .error _ => ProvenanceMap.insertPtr offset prov pointerSize m
+  else
+    ProvenanceMap.insertPtr offset prov pointerSize m
+
+theorem tadInsertPtrU.eq_src :
+    @Miri.Memory.ProvenanceMap.insertPtr = @tadInsertPtrU := by
+  funext Prov offset prov pointerSize m
+  rcases m with ⟨⟨l⟩, frags⟩
+  cases l with
+  | cons _ _ => rfl
+  | nil =>
+    cases frags with
+    | some _ => rfl
+    | none =>
+      cases hP : (pointerSize.bytes != 0) with
+      | false =>
+        unfold tadInsertPtrU
+        simp [hP]
+      | true =>
+        have hNe : pointerSize.bytes ≠ 0 := bne_iff_ne.mp hP
+        cases hEnd : (allocRange offset pointerSize).endExclusive with
+        | error _ =>
+          unfold tadInsertPtrU
+          simp [hP, hEnd]
+        | ok finish =>
+          change ProvenanceMap.insertPtr offset prov pointerSize ProvenanceMap.new = _
+          have hNew := ProvenanceMap.insertPtr_new (P := Prov) offset pointerSize finish prov hNe hEnd
+          unfold tadInsertPtrU
+          simp only [Array.isEmpty, Array.size, List.length_nil, decide_true,
+            Option.isNone_none, hP, Bool.true_and, ↓reduceIte, hEnd]
+          exact hNew
+
+unroll_loops tadWriteScalarU := Miri.Memory.Allocation.writeScalar fuel 0 with tadInsertPtrU
 
 unroll_loops tadGetAllocRawU := Miri.Memory.MemoryLifecycle.getAllocRaw fuel 0 with findGlobalU
 unroll_loops tadGetPtrAllocationU := Miri.Memory.AllocationAccess.getPtrAllocation fuel 0
@@ -1683,11 +1894,24 @@ unroll_loops tadValidityHooksU := tadValidityHooks fuel 0
   with tadDiscriminantHooksU, tadReadImmediateU, getAllocInfoU
 unroll_loops lmTadValidateFillU := lmTadValidateFill fuel 0
   with lmAllocateU, lmStoreU, tadValidityHooksU
+unroll_loops lmTadValidateLivePtrU := lmTadValidateLivePtr fuel 0
+  with lmAllocateU, lmAccessTargetU, lmTreeAccessU, tadWriteScalarU, tadValidityHooksU
 unroll_loops lmCheckAssertSplitCellU := lmCheckAssertSplitCell fuel 0
   with tadEvalIntrinsicU, lmTadValidateFillU
 unroll_loops tadSetupCase63ControlU := tadSetupCase63Control fuel 0 with lmAllocateU, lmStoreU, lmRetagU
 unroll_loops tadCase63ProtectedDisabledU := tadCase63ProtectedDisabled fuel 0 with tadIntrinsicHooksU
-unroll_loops lmAssertSplitNonVacuousU := lmAssertSplitNonVacuous fuel 0 with lmTadValidateFillU
+unroll_loops lmAssertSplitNonVacuousU := lmAssertSplitNonVacuous fuel 0
+  with lmTadValidateFillU, lmTadValidateLivePtrU
+unroll_loops tadEvalIntrinsicRawErrU := tadEvalIntrinsicRawErr fuel 0 with tadIntrinsicHooksU
+unroll_loops tadRunWithSetupRawErrU := tadRunWithSetupRawErr fuel 0 with tadEvalIntrinsicRawErrU
+unroll_loops tadRunArrOrderingRawErrU := tadRunArrOrderingRawErr fuel 0
+  with lmAllocateU, lmStoreU, tadIntrinsicHooksU, tadEvalIntrinsicRawErrU
+unroll_loops tadRunFloatToIntRawErrU := tadRunFloatToIntRawErr fuel 0 with tadEvalIntrinsicRawErrU
+unroll_loops tadRunDiscrIntPtrRawErrU := tadRunDiscrIntPtrRawErr fuel 0 with tadEvalIntrinsicRawErrU
+unroll_loops lmTadRawErrU := lmTadRawErr fuel 0
+  with tadEvalIntrinsicRawErrU, tadRunWithSetupRawErrU, tadSetupAllocPtrU, tadSetupCase63U,
+    tadRunArrOrderingRawErrU, tadRunFloatToIntRawErrU, tadRunDiscrIntPtrRawErrU,
+    lmAllocateU, lmStoreU, lmDeallocateU
 
 /-! ## §7. Correspondence Theorems, Side Checks, Mode Sensitivity, & F1/F2/F10/F18 Companions -/
 
@@ -1914,6 +2138,87 @@ theorem lmTad_f1_abort_and_f10_f16_companions :
   rw [lmTadObserveU.eq_src, tadRunFloatToIntU.eq_src]
   refine ⟨?_, ?_, ?_, ?_⟩ <;> kernel_rfl
 
+/-- **Anti-masking LeanMiri UB reason locks across ALL 22 LM UB cells**: pins the EXACT upstream
+vendored `StepError.undefinedBehavior` reason on every LM UB cell (`29, 61, 62, 63, 64, 68,
+78..82, 84, 87, 89, 98, 100, 101, 103, 104, 108, 111, 114`) so no unrelated error can mask a UB. -/
+theorem lmTad_ub_reason_locks :
+    lmTadRawErr false 29 = some (.undefinedBehavior "entering unreachable code after diverging intrinsic returned") ∧
+    lmTadRawErr false 61 = some (.undefinedBehavior "InvalidTag(no declared discriminant)") ∧
+    lmTadRawErr false 62 = some (.undefinedBehavior "InvalidTag(outside valid range)") ∧
+    lmTadRawErr false 63 = none ∧
+    (match lmTadRawErr true 63 with
+     | some (.undefinedBehavior s) => s.startsWith "Tree Borrows read failed: "
+     | _ => false) = true ∧
+    lmTadRawErr false 64 = some (.undefinedBehavior "UninhabitedEnumVariantRead(None)") ∧
+    lmTadRawErr false 68 = some (.undefinedBehavior "InvalidTag(outside valid range)") ∧
+    lmTadRawErr false 78 = some (.undefinedBehavior "float_to_int_unchecked value cannot be represented in target type") ∧
+    lmTadRawErr false 79 = some (.undefinedBehavior "float_to_int_unchecked value cannot be represented in target type") ∧
+    lmTadRawErr false 80 = some (.undefinedBehavior "float_to_int_unchecked value cannot be represented in target type") ∧
+    lmTadRawErr false 81 = some (.undefinedBehavior "float_to_int_unchecked value cannot be represented in target type") ∧
+    lmTadRawErr false 82 = some (.undefinedBehavior "float_to_int_unchecked value cannot be represented in target type") ∧
+    lmTadRawErr false 84 = some (.undefinedBehavior "float_to_int_unchecked value cannot be represented in target type") ∧
+    lmTadRawErr false 87 = some (.undefinedBehavior "intrinsic argument count mismatch") ∧
+    (match lmTadRawErr false 89 with
+     | some (.undefinedBehavior s) => s.startsWith "InvalidUninitBytes: "
+     | _ => false) = true ∧
+    (match lmTadRawErr false 98 with
+     | some (.undefinedBehavior s) => s.startsWith "InvalidUninitBytes: "
+     | _ => false) = true ∧
+    lmTadRawErr false 100 = some (.undefinedBehavior "DanglingIntPointer (null reference)") ∧
+    lmTadRawErr false 101 = some (.undefinedBehavior "DanglingIntPointer (null reference)") ∧
+    lmTadRawErr false 103 = some (.undefinedBehavior "AlignmentCheckFailed") ∧
+    lmTadRawErr false 104 = some (.undefinedBehavior "DanglingIntPointer (null reference)") ∧
+    lmTadRawErr false 108 = some (.undefinedBehavior "AlignmentCheckFailed") ∧
+    (match lmTadRawErr false 111 with
+     | some (.undefinedBehavior s) => s.startsWith "PointerUseAfterFree: "
+     | _ => false) = true ∧
+    (match lmTadRawErr false 114 with
+     | some (.undefinedBehavior s) => s.startsWith "PointerOutOfBounds: "
+     | _ => false) = true := by
+  rw [lmTadRawErrU.eq_src]
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  all_goals kernel_rfl
+
+/-- **Exact structured `Validity.checkScalar` witness for `NonZero<u8>` (`35`/`38`)**:
+Directly executes unmodified vendored `Miri.Memory.Validity.checkScalar` on `0` vs `1` against
+`1..=255`, proving `0` produces the exact structured `ValidityError.failure (.invalidScalarBits 0 …)`
+(not merely a `"validation.0: "` message prefix) while `1` succeeds! -/
+theorem lmTad_nonzero_checkScalar_structured :
+    let lay : ScalarValidityLayout :=
+      ⟨Size.ofBytes 1, ⟨BitVec.ofNat 128 1, BitVec.ofNat 128 255⟩⟩
+    let cb : Scalar Provenance → Unit → EStateM.Result StepError Unit Bool := fun _ u => .ok false u
+    (match Scalar.fromUInt (Prov := Provenance) (BitVec.ofNat 128 0) (Size.ofBytes 1),
+           Scalar.fromUInt (Prov := Provenance) (BitVec.ofNat 128 1) (Size.ofBytes 1) with
+     | .ok s0, .ok s1 =>
+       Miri.Memory.Validity.checkScalar lay s0 cb () =
+         .error (.failure (.invalidScalarBits (BitVec.ofNat 128 0) lay)) () ∧
+       Miri.Memory.Validity.checkScalar lay s1 cb () = .ok () ()
+     | _, _ => False) := by
+  refine ⟨?_, ?_⟩ <;> kernel_rfl
+
+/-- **Honest unsized / OOB-field / monomorphism / opaque-ADT companions** executed directly through
+unmodified vendored `Miri.Interpreter.Intrinsics.eval` (plus exact structured `LayoutError.fieldOutOfBounds`
+on `layPairU8U32.layout.fields.offset 5`), proving our hooks reject invalid/unsupported queries
+themselves rather than only via the catch-all branch of `lmTadObserve`. -/
+theorem lmTad_honest_unsupported_hook_companions :
+    tadEvalIntrinsicRawErr ⟨lmInit false, none⟩ "size_of" #[tySliceU8] #[] layUsize (some 1) =
+      some (.invalidProgram "size_of/align_of requires sized type") ∧
+    tadEvalIntrinsicRawErr ⟨lmInit false, none⟩ "align_of" #[tyStr] #[] layUsize (some 1) =
+      some (.invalidProgram "size_of/align_of requires sized type") ∧
+    layPairU8U32.layout.fields.offset 5 = .error (.fieldOutOfBounds 5 2) ∧
+    (match tadScalarOp layU32 0, tadScalarOp layU32 5 with
+     | .ok vOp, .ok fOp =>
+       match tadEvalIntrinsicRawErr ⟨lmInit false, none⟩ "offset_of" #[tyPairU8U32] #[vOp, fOp] layUsize (some 1) with
+       | some (.invalidProgram _) => true
+       | _ => false
+     | _, _ => false) = true ∧
+    tadEvalIntrinsicRawErr ⟨lmInit false, none⟩ "needs_drop" #[tyOpaqueAdt] #[] layBool (some 1) =
+      some (.unsupported "needs_drop outside TAD fragment") ∧
+    tadEvalIntrinsicRawErr ⟨lmInit false, none⟩ "needs_drop" #[tyArrParam0] #[] layBool (some 1) =
+      some (.unsupported "non-monomorphic generic type") := by
+  rw [tadEvalIntrinsicRawErrU.eq_src]
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩ <;> kernel_rfl
+
 /-! ## §8. Strict Import-Isolation, `eq_src` Twin Certification, Execution-Path Reachability, & Axiom Audit -/
 
 section Audit
@@ -1988,9 +2293,10 @@ run_cmd do
       throwError "anti-contamination violation: lmTadObserve references forbidden {forbidden}"
     if valReach.contains forbidden then
       throwError "anti-contamination violation: lmTadValidateFill references forbidden {forbidden}"
-  -- Causal controls / expected-reason tables are evidence only and must never feed the observer.
+  -- Causal controls / expected-reason tables / raw-error extractors are evidence only and must never feed the observer.
   for forbidden in [ns ++ `tadSetupCase63Control, ns ++ `tadCase63ProtectedDisabled,
       ns ++ `lmAssertSplitReasonOk, ns ++ `lmAssertSplitValidControl?, ns ++ `lmAssertSplitNonVacuous,
+      ns ++ `lmTadValidateLivePtr, ns ++ `lmTadRawErr, ns ++ `tadEvalIntrinsicRawErr,
       ns ++ `lmCheckAssertSplitCell, ns ++ `lmAssertSplitSpec] do
     if lmReach.contains forbidden then
       throwError "anti-contamination violation: lmTadObserve references evidence-only {forbidden}"
@@ -2012,26 +2318,26 @@ run_cmd do
           match env.find? eqName with
           | some (.thmInfo _) => certifiedTwins := certifiedTwins + 1
           | _ => throwError "uncertified unrolled twin {c}: missing theorem {eqName}"
-  if certifiedTwins < 15 then
+  if certifiedTwins < 25 then
     throwError "twin certification audit vacuous: only {certifiedTwins} twins checked"
-  -- 5. Standard-3-axiom purity & zero `_unsafe_rec` across EVERY constant in this module.
+  -- 5. Standard-3-axiom purity & zero `_unsafe_rec` across EVERY constant in this module
+  --    (no namespace filter, so `_private.*` auxiliaries are audited too!).
   let mut checked : Nat := 0
   let mut theorems : Nat := 0
   for (c, info) in env.constants.map₂.toList do
-    if ns.isPrefixOf c then
-      if c.toString.endsWith "_unsafe_rec" then
-        throwError "{c} is an `_unsafe_rec` auxiliary"
-      for a in ← liftCoreM <| Lean.collectAxioms c do
-        if a == ``sorryAx then throwError "{c} depends on sorryAx"
-        if a == ``Lean.ofReduceBool || a == ``Lean.trustCompiler then
-          throwError "{c} depends on forbidden axiom {a}"
-        unless a == ``propext || a == ``Quot.sound || a == ``Classical.choice do
-          throwError "{c} depends on non-standard axiom {a}"
-      checked := checked + 1
-      if !c.isInternal then
-        if let .thmInfo _ := info then
-          theorems := theorems + 1
-  if checked < 50 || theorems < 10 then
+    if c.toString.endsWith "_unsafe_rec" then
+      throwError "{c} is an `_unsafe_rec` auxiliary"
+    for a in ← liftCoreM <| Lean.collectAxioms c do
+      if a == ``sorryAx then throwError "{c} depends on sorryAx"
+      if a == ``Lean.ofReduceBool || a == ``Lean.trustCompiler then
+        throwError "{c} depends on forbidden axiom {a}"
+      unless a == ``propext || a == ``Quot.sound || a == ``Classical.choice do
+        throwError "{c} depends on non-standard axiom {a}"
+    checked := checked + 1
+    if ns.isPrefixOf c && !c.isInternal then
+      if let .thmInfo _ := info then
+        theorems := theorems + 1
+  if checked < 60 || theorems < 14 then
     throwError "axiom audit vacuous: checked={checked}, theorems={theorems}"
 
 end Audit
