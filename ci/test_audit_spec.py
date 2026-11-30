@@ -4638,5 +4638,154 @@ class DroppedContractsB4AnnealInductiveTests(unittest.TestCase):
         self.assertTrue(res.passed, res.findings)
 
 
+class DroppedContractsA4ReflexiveTrustedPredTests(unittest.TestCase):
+    """A4: reflexive inductives inside `Trusted.*` (`TauStar`, `Reaches`) and
+    `ConcreteRefuteV2026` (`ConcreteRun`), plus duplicate-arg reflexive calls,
+    must not pass `--check-dropped-contracts`."""
+
+    CLEAN_LEAN = DroppedContractsAuditTests.CLEAN_LEAN
+    _clean_metadata = DroppedContractsAuditTests._clean_metadata
+    _write_case = DroppedContractsAuditTests._write_case
+    _check = DroppedContractsAdversarialTests._check
+    _assert_code = DroppedContractsAdversarialTests._assert_code
+    INV = "(∀ i acc, loop_inv_sum i acc)"
+
+    def test_a4_trusted_and_v2026_reflexive_inductives_rejected(self) -> None:
+        for body in (
+            "  ret = args.headD ret ∧ Trusted.ITree.TauStar mem1 mem1",
+            "  ret = args.headD ret ∧ Trusted.ITree.Reaches mem1 [] mem1",
+            "  ret = args.headD ret ∧ "
+            "Anneal.Diag.ConcreteRefuteV2026.ConcreteRun body mem1 mem1",
+            "  ret = args.headD ret ∧ "
+            "Trusted.MirSemantics.SomeRel mem1 mem1",
+        ):
+            lean = self.CLEAN_LEAN.replace(
+                DroppedContractsB2AdversarialTests.POST_BODY, body
+            )
+            self._assert_code(lean, "veil226_ambient_memory_ignored", body)
+
+        for conj in (
+            f"    Trusted.ITree.TauStar {self.INV} {self.INV} ∧\n",
+            f"    Trusted.ITree.Reaches {self.INV} [] {self.INV} ∧\n",
+            "    Anneal.Diag.ConcreteRefuteV2026.ConcreteRun body "
+            f"{self.INV} {self.INV} ∧\n",
+        ):
+            lean = self.CLEAN_LEAN.replace(
+                DroppedContractsB2AdversarialTests.INV_CONJ, conj
+            )
+            self._assert_code(lean, "kani5238_clause_not_asserted", conj)
+
+        # Positive controls: genuine unary memory predicates still pass.
+        for ok_body in (
+            "  ret = args.headD ret ∧ Trusted.MirSemantics.wellFormed mem1",
+            "  ret = args.headD ret ∧ "
+            "Anneal.Diag.ConcreteRefuteV2026.RootEntryMemory mem1",
+        ):
+            lean = self.CLEAN_LEAN.replace(
+                DroppedContractsB2AdversarialTests.POST_BODY, ok_body
+            )
+            res = self._check(lean)
+            self.assertTrue(res.passed, (ok_body, res.findings))
+
+        # Symlinked `case_art` inside `--artifacts-dir` fails closed cleanly.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            real_dir = root / "real_case"
+            real_dir.mkdir()
+            sym_case = root / "sym_case"
+            sym_case.symlink_to(real_dir)
+            with self.assertRaises(ValueError):
+                audit_spec._check_artifacts_dir(sym_case, ())
+
+
+class LiveA4PremiseFreeInductiveTests(unittest.TestCase):
+    """A4: live Lean + `bwrap` tests verifying premise-free/reflexive
+    inductives inside `Trusted.*` (`TauStar`, `Reaches`) and
+    `Anneal.Diag.ConcreteRefuteV2026` (`ConcreteRun`) are rejected."""
+
+    A4_BYPASS_POSTS = {
+        "concrete_run_refl": (
+            "fun _ _ r m => ConcreteRun addOneGood "
+            "(.halted (.normal (r, m))) (.halted (.normal (r, m)))"
+        ),
+        "taustar_refl": (
+            "fun _ _ r _ => Trusted.ITree.TauStar (E := MirEffect) "
+            "(Trusted.ITree.ITree.ret r) (Trusted.ITree.ITree.ret r)"
+        ),
+        "reaches_refl": (
+            "fun _ _ r _ => Trusted.ITree.Reaches (E := MirEffect) "
+            "(Trusted.ITree.ITree.ret r) [] (Trusted.ITree.ITree.ret r)"
+        ),
+    }
+
+    def test_live_a4_trusted_and_v2026_premise_free_inductives_rejected(
+        self,
+    ) -> None:
+        sandbox = _require_bwrap(self)
+        lean_bin = _require_real_lean(self)
+        lean_lib = _require_prebuilt_lean_lib(self)
+        src = _V2026_SHARED_PREAMBLE
+        all_posts = {
+            **self.A4_BYPASS_POSTS,
+            "valid_root_entry": "fun _ _ _ m1 => RootEntryMemory m1",
+        }
+        for tag, post in all_posts.items():
+            src += f"""
+def post_{tag} : List Value → Memory → Value → Memory → Prop := {post}
+def NegativeRefute.r_{tag} :
+    ConcreteRefuteWitness addOneMutUb [] addOnePreOvf post_{tag} :=
+  .execFault 8 [u32Val 4294967295] (initMemoryOfBody addOneMutUb) .ub []
+    rfl rfl rfl ⟨⟨4294967295, Nat.le_of_ble_eq_true rfl, rfl⟩, True.intro⟩
+    (rootEntryMemoryForProgram_nil
+      (rootEntryMemoryFor_initMemoryOfBody (body := addOneMutUb) rfl True.intro))
+    rfl rfl
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            stage = audit_spec._LeanStage(
+                sandbox=sandbox,
+                lean_bin=lean_bin,
+                stage_dir=Path(tmp) / "stage",
+                lean_memory_mb=None,
+                timeout=300.0,
+                extra_ro_libs=(lean_lib,),
+            )
+            stage.lib_dir.mkdir(parents=True)
+            sdir = stage.stage_dir / "src"
+            sdir.mkdir()
+            neg_src = sdir / "NegativeRefute.lean"
+            neg_src.write_text(src, encoding="utf-8")
+            c_err, _ = stage.compile_classified(
+                module="NegativeRefute",
+                src=neg_src,
+                root=sdir,
+                overwrite=False,
+            )
+            self.assertIsNone(c_err, c_err)
+
+            for tag in self.A4_BYPASS_POSTS:
+                parsed, err, is_sem = audit_spec._run_witness_inspector(
+                    stage=stage,
+                    module_name="NegativeRefute",
+                    decl=f"NegativeRefute.r_{tag}",
+                    inspector_spec=("negative_refute", "refute"),
+                    user_module="NegativeRefute",
+                    allow_transitive_lean=True,
+                )
+                self.assertIsNone(parsed, tag)
+                self.assertTrue(is_sem, (tag, err))
+                self.assertIn("vacuous", err, tag)
+
+            parsed_ok, err_ok, is_sem_ok = audit_spec._run_witness_inspector(
+                stage=stage,
+                module_name="NegativeRefute",
+                decl="NegativeRefute.r_valid_root_entry",
+                inspector_spec=("negative_refute", "refute"),
+                user_module="NegativeRefute",
+                allow_transitive_lean=True,
+            )
+            self.assertIsNotNone(parsed_ok, err_ok)
+            self.assertFalse(is_sem_ok)
+
+
 if __name__ == "__main__":
     unittest.main()

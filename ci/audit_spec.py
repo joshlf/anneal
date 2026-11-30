@@ -985,6 +985,39 @@ def auditConstMinorBody : Nat → Expr → Option Expr
       else auditConstMinorBody fuel (b.lowerLooseBVars 1 1)
     | e' => some e'
 
+def auditCtorHasNoPropPremises (env : Environment) (lctx : LocalContext)
+    (skipParams : Nat) : Nat → Expr → Bool
+  | 0, _ => false
+  | fuel + 1, ty =>
+    match auditStripMData ty with
+    | .forallE n d b bi =>
+      let (fv, lctx') := auditFreshFVar lctx n d bi
+      let b' := b.instantiate1 (.fvar fv)
+      if skipParams > 0 then
+        auditCtorHasNoPropPremises env lctx' (skipParams - 1) fuel b'
+      else
+        let isPropDom : Bool :=
+          match Lean.Kernel.check env lctx d with
+          | .ok sort =>
+            match auditWhnf env lctx sort with
+            | .sort lvl => lvl.isZero
+            | _ => false
+          | .error _ => false
+        if isPropDom then false
+        else auditCtorHasNoPropPremises env lctx' 0 fuel b'
+    | _ => skipParams == 0
+
+def auditInductiveHasPremiseFreeCtor (env : Environment) (n : Name) : Bool :=
+  match env.find? n with
+  | some (.inductInfo iv) =>
+    iv.ctors.any fun cname =>
+      match env.find? cname with
+      | some (.ctorInfo cv) =>
+        auditCtorHasNoPropPremises env ({} : LocalContext) iv.numParams 64
+          cv.type
+      | _ => true
+  | _ => false
+
 def auditOneSidedOutput (env : Environment) (lctx : LocalContext)
     (fv1 fv2 : FVarId) (fuel : Nat) (lhs rhs : Expr) : Bool :=
   let u1L := auditTermUsesAnyFVar env lctx fv1 fv1 fuel lhs
@@ -1112,15 +1145,16 @@ def auditPropConstrainsAnyFVar (env : Environment) (lctx : LocalContext)
                 else false
               | _ =>
                 -- Fail closed on non-relational `Init`/`Std`/custom inductive
-                -- heads (`List.Sublist`, `List.Pairwise`, custom inductives).
-                -- Only `Trusted.*` (no inductive `Prop` families) and the
-                -- `ConcreteRefuteV2026` contract module qualify: arbitrary
-                -- `Anneal.*` inductives include trivially-inhabited
-                -- reflexive closures (`ReflTrans step r r`, `TauLeN 0 t t`).
+                -- heads (`List.Sublist`, `List.Pairwise`, custom inductives),
+                -- AND reject any inductive `Prop` with a premise-free or
+                -- reflexive constructor (`ConcreteRun.refl`, `TauStar.refl`,
+                -- `Reaches.refl`, `ReflTrans.refl`, `TauLeN.refl`), even
+                -- inside `Trusted.*` or `ConcreteRefuteV2026`.
                 match auditModuleOf env n with
                 | some mod =>
                   (mod.getRoot == `Trusted ||
                     mod == `Anneal.Diag.ConcreteRefuteV2026) &&
+                  !auditInductiveHasPremiseFreeCtor env n &&
                   args.any fun a =>
                     auditTermUsesAnyFVar env lctx fv1 fv2 fuel a
                 | none => false
@@ -5441,8 +5475,14 @@ def _lookup_local_decl(
 
 
 _CONTRACT_PREDICATE_HEAD_RE = re.compile(
-    r"^(?:_root_\.)?(?:Trusted\.[A-Za-z0-9_.']+|"
-    r"Anneal\.Diag\.ConcreteRefuteV2026\.[A-Za-z0-9_.']+|"
+    r"^(?:_root_\.)?(?:"
+    r"Trusted\.(?:VerificationResult|MirSemantics)\.[A-Za-z0-9_.']+|"
+    r"Anneal\.Diag\.ConcreteRefuteV2026\."
+    r"(?:RootEntryMemory|RootEntryMemoryFor|RootEntryMemoryForProgram|"
+    r"StaticsIntact|AllStaticsIntact|AmbientFrame[A-Za-z0-9_']*|"
+    r"DualPolarWitness\.StronglyPostAdequate|ConcreteAdmitWitness|"
+    r"ConcreteRefuteWitness|PreInhabited|StatefulPreInhabited|"
+    r"CratePreInhabited)|"
     r"(?:[A-Za-z0-9_']+\.)*(?:Claim\.holds|StatefulClaim\.holds|"
     r"TotalClaim\.holds|CrateClaim\.holds|ModularClaim\.holds|"
     r"AmbientFrameExactOn|AmbientFrameNonVacuousExactOn|"
@@ -6022,12 +6062,18 @@ def _expr_constrains_var(
                 return False
             return True
         # Unknown prefix head: only Anneal/Trusted contract predicates are
-        # trusted to constrain their arguments. Init combinators (`cast`,
-        # `@id Prop`, `cond`, `Function.comp`, `PProd.fst`, `List.Forall`,
-        # `show … from`, ...) can discard them, so fail closed.
-        return _is_contract_predicate_head(head) and any(
-            _term_uses_var(var, a, infos) for a in rest
-        )
+        # trusted to constrain their arguments, and a reflexive call passing
+        # duplicate `var`-bearing arguments (`Pred mem1 mem1`) fails closed.
+        if not _is_contract_predicate_head(head):
+            return False
+        var_args = [
+            _normalize_ws(a) for a in rest if _term_uses_var(var, a, infos)
+        ]
+        if not var_args:
+            return False
+        if len(var_args) >= 2 and len(set(var_args)) < len(var_args):
+            return False
+        return True
     return False
 
 
@@ -7619,6 +7665,9 @@ def _check_artifacts_dir(case_art: Path, inputs: Sequence[Path]) -> None:
     equal or contain any request, source, or witness path, and an existing
     non-empty directory is only replaced if an earlier run marked it.
     """
+    _ensure_no_symlink_in_path(
+        case_art, "case artifacts directory", exc_type=ValueError
+    )
     case_real = Path(os.path.realpath(case_art))
     for raw in inputs:
         inp = Path(os.path.realpath(raw))
