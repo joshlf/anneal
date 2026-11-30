@@ -3843,11 +3843,12 @@ public def stormExprFuel : Nat := 8000000
 
 /-- Inductives the kernel accepts as `Expr.proj` targets: exactly one
 constructor and no indices (recursive and nested structures included). -/
-def projTargetCtor? (env : Environment) (indName : Name) : Option ConstructorVal := do
-  let .inductInfo iv ← env.find? indName | none
+def projTargetCtor? (env : Environment) (targetInds : Std.HashMap Name InductiveVal)
+    (targetCtors : Std.HashMap Name ConstructorVal) (indName : Name) : Option ConstructorVal := do
+  let iv ← targetInds[indName]? <|> (match env.find? indName with | some (.inductInfo iv) => some iv | _ => none)
   guard (iv.ctors.length == 1 && iv.numIndices == 0)
-  let .ctorInfo cv ← env.find? (← iv.ctors.head?) | none
-  return cv
+  let c ← iv.ctors.head?
+  targetCtors[c]? <|> (match env.find? c with | some (.ctorInfo cv) => some cv | _ => none)
 
 def ctorNamePrefixed (ind ctor : Name) : Bool := ind.isPrefixOf ctor && ctor != ind
 
@@ -3907,20 +3908,34 @@ def getAppArgsConsumeMData : Expr → List Expr
   | _ => []
 
 /-- Bounded head reduction of an `Expr.proj` scrutinee or `let` value: peels
-`mdata` (also inside the application spine), substitutes `let`, and beta-reduces
-a lambda head. One recursive call per step, so the work is linear in `fuel`. -/
-def whnfProjScrut : Nat → Expr → Expr
+`mdata` (also inside the application spine), substitutes `let`, beta-reduces a
+lambda head, and unfolds each local definition in `targetDefs` at most once. One
+recursive call per step, so the work is linear in `fuel`. -/
+def whnfProjScrut (targetDefs : Std.HashMap Name DefinitionVal := {})
+    (seen : NameSet := {}) : Nat → Expr → Expr
   | 0, e => e
   | fuel + 1, e =>
     match e with
-    | .mdata _ b => whnfProjScrut fuel b
-    | .letE _ _ v b _ => whnfProjScrut fuel (b.instantiate1 v)
+    | .mdata _ b => whnfProjScrut targetDefs seen fuel b
+    | .letE _ _ v b _ => whnfProjScrut targetDefs seen fuel (b.instantiate1 v)
+    | .const c _ =>
+      if !seen.contains c then
+        match targetDefs[c]? with
+        | some dv => whnfProjScrut targetDefs (seen.insert c) fuel dv.value
+        | none => e
+      else e
     | .app .. =>
       let h := getAppFnConsumeMData e
       let args := (getAppArgsConsumeMData e).reverse.toArray
       match h with
-      | .lam .. => whnfProjScrut fuel (h.beta args)
-      | .letE _ _ v b _ => whnfProjScrut fuel (mkAppN (b.instantiate1 v) args)
+      | .lam .. => whnfProjScrut targetDefs seen fuel (h.beta args)
+      | .letE _ _ v b _ => whnfProjScrut targetDefs seen fuel (mkAppN (b.instantiate1 v) args)
+      | .const c _ =>
+        if !seen.contains c then
+          match targetDefs[c]? with
+          | some dv => whnfProjScrut targetDefs (seen.insert c) fuel (mkAppN dv.value args)
+          | none => mkAppN h args
+        else mkAppN h args
       | _ => mkAppN h args
     | _ => e
 
@@ -3928,12 +3943,13 @@ def whnfProjScrut : Nat → Expr → Expr
 -/
 def letProjBudget : Nat := 4000000
 
-/-- Projections of the `let`-bound variable (`bvar` at the binder depth) inside
-`body` whose structure differs from the bound constructor's inductive.
-Memoized on (subterm, depth), pruned by the cached loose-bvar range, and bounded
-by a shared `budget`; returns the issues and the remaining budget, or `none` on
-exhaustion so callers fail closed. -/
-def letBoundCtorProjIssues (sv : ConstructorVal) (ctorName : Name) (body : Expr)
+/-- Projections of the `let`-bound or lambda-bound variable (`bvar` at the
+binder depth) inside `body` whose structure differs from the bound constructor's
+inductive. Memoized on (subterm, depth), pruned by the cached loose-bvar range,
+and bounded by a shared `budget`; returns the issues and the remaining budget,
+or `none` on exhaustion so callers fail closed. -/
+def letBoundCtorProjIssues (targetDefs : Std.HashMap Name DefinitionVal)
+    (sv : ConstructorVal) (ctorName : Name) (body : Expr)
     (budget : Nat) : Option (Array String × Nat) := Id.run do
   let mut seen : Std.HashSet (Expr × Nat) := {}
   let mut stack : List (Expr × Nat) := [(body, 0)]
@@ -3949,19 +3965,19 @@ def letBoundCtorProjIssues (sv : ConstructorVal) (ctorName : Name) (body : Expr)
       seen := seen.insert (e, depth)
       match e with
       | .proj s _ scrut =>
-        if let .bvar k := whnfProjScrut 16 scrut then
+        if let .bvar k := whnfProjScrut targetDefs {} 16 scrut then
           if k == depth && sv.induct != s then
-            acc := acc.push s!"projection of {s} applied to let-bound constructor {ctorName} of {sv.induct}"
+            acc := acc.push s!"projection of {s} applied to bound constructor {ctorName} of {sv.induct}"
         stack := (scrut, depth) :: stack
       | .mdata _ b => stack := (b, depth) :: stack
       | .app f a =>
         if let .lam _ _ b _ := f.consumeMData then
-          if let .bvar k := whnfProjScrut 16 a then
+          if let .bvar k := whnfProjScrut targetDefs {} 16 a then
             if k == depth then stack := (b, 0) :: stack
         stack := (f, depth) :: (a, depth) :: stack
       | .lam _ t b _ | .forallE _ t b _ => stack := (t, depth) :: (b, depth + 1) :: stack
       | .letE _ t v b _ =>
-        if let .bvar k := whnfProjScrut 16 v then
+        if let .bvar k := whnfProjScrut targetDefs {} 16 v then
           if k == depth then stack := (b, 0) :: stack
         stack := (t, depth) :: (v, depth) :: (b, depth + 1) :: stack
       | _ => pure ()
@@ -4101,7 +4117,7 @@ public def checkNestedInductiveAndProjIntegrity (env : Environment)
         | (e, inAlias) :: rest =>
           pending := rest
           let heads? := foldSubterms [e] fuel (#[] : Array Name) fun acc x =>
-            let x' := whnfProjScrut 32 x
+            let x' := whnfProjScrut {} {} 32 x
             match getAppFnConsumeMData x' with
             | .const c _ =>
               if iv.all.contains c then acc
@@ -4159,7 +4175,12 @@ public def checkNestedInductiveAndProjIntegrity (env : Environment)
         | some h => (targetInds[h]? <|> (match env.find? h with | some (.inductInfo iv) => some iv | _ => none)).map (·.numParams)
         | none => none
       let mut ok := expected == some ruleCtors && headParams == some rv.numParams &&
-        rv.numMotives ≥ rv.all.length && rv.numMotives > 0 && rv.numMinors ≥ rv.rules.length
+        rv.numMotives ≥ rv.all.length && rv.numMotives > 0 && rv.numMinors ≥ rv.rules.length &&
+        rv.all.eraseDups.length == rv.all.length
+      for j in rv.all do
+        match targetInds[j]? <|> (match env.find? j with | some (.inductInfo jv) => some jv | _ => none) with
+        | some jv => ok := ok && jv.all == rv.all && jv.numParams == rv.numParams
+        | none => ok := false
       if let some miv := majorInd? then
         ok := ok && rv.numIndices == miv.numIndices
       if let (some ind, some own) := (major?, owner?) then
@@ -4176,7 +4197,8 @@ public def checkNestedInductiveAndProjIntegrity (env : Environment)
         vs := vs.push (preReplayViolation "v2MalformedRecRules" rv.name m
           s!"recursor rules {ruleCtors} / numParams {rv.numParams} do not match the constructors of its major inductive")
     | _ => pure ()
-  -- `Expr.proj` targets (including `mdata`, `letE`, and head-beta scrutinees).
+  -- `Expr.proj` targets (including `mdata`, `letE`, local defs, and lambda-arg
+  -- beta scrutinees).
   for (m, ci) in targets do
     let ctorOf? (c : Name) : Option ConstructorVal :=
       targetCtors[c]? <|> (match env.find? c with | some (.ctorInfo sv) => some sv | _ => none)
@@ -4184,13 +4206,13 @@ public def checkNestedInductiveAndProjIntegrity (env : Environment)
       fun (acc, budget?) e =>
       match e with
       | .proj s idx scrut =>
-        match projTargetCtor? env s with
+        match projTargetCtor? env targetInds targetCtors s with
         | none => (acc.push s!"projection .{idx} of {s}, which is not a one-constructor, index-free inductive", budget?)
         | some cv =>
           if idx ≥ cv.numFields then
             (acc.push s!"projection .{idx} of {s} is out of range ({cv.numFields} fields)", budget?)
           else
-            match getAppFnConsumeMData (whnfProjScrut 32 scrut) with
+            match getAppFnConsumeMData (whnfProjScrut targetDefVals {} 32 scrut) with
             | .const c _ =>
               match ctorOf? c with
               | some sv =>
@@ -4199,14 +4221,27 @@ public def checkNestedInductiveAndProjIntegrity (env : Environment)
               | none => (acc, budget?)
             | _ => (acc, budget?)
       | .letE _ _ v b _ =>
-        match getAppFnConsumeMData (whnfProjScrut 32 v), budget? with
+        match getAppFnConsumeMData (whnfProjScrut targetDefVals {} 32 v), budget? with
         | .const c _, some budget =>
           match ctorOf? c with
           | some sv =>
-            match letBoundCtorProjIssues sv c b budget with
+            match letBoundCtorProjIssues targetDefVals sv c b budget with
             | some (issues, left) => (acc ++ issues, some left)
             | none => (acc, none)
           | none => (acc, budget?)
+        | _, _ => (acc, budget?)
+      | .app f a =>
+        match f.consumeMData, budget? with
+        | .lam _ _ b _, some budget =>
+          match getAppFnConsumeMData (whnfProjScrut targetDefVals {} 32 a) with
+          | .const c _ =>
+            match ctorOf? c with
+            | some sv =>
+              match letBoundCtorProjIssues targetDefVals sv c b budget with
+              | some (issues, left) => (acc ++ issues, some left)
+              | none => (acc, none)
+            | none => (acc, budget?)
+          | _ => (acc, budget?)
         | _, _ => (acc, budget?)
       | _ => (acc, budget?)
     match r with
@@ -4331,7 +4366,7 @@ def exprLevels (e : Expr) : List Level :=
   | .const _ ls => ls
   | _ => []
 
-/-- Target polymorphic definitions whose value contains (directly or
+/-- Target polymorphic definitions whose type or value contains (directly or
 transitively) any `Level.imax` node. -/
 def buildImaxDefSet (targetDefs : Std.HashMap Name DefinitionVal) (fuel : Nat) :
     NameSet × Array Name := Id.run do
@@ -4340,7 +4375,7 @@ def buildImaxDefSet (targetDefs : Std.HashMap Name DefinitionVal) (fuel : Nat) :
   let mut exh : Array Name := #[]
   for (n, dv) in targetDefs.toList do
     if dv.levelParams.isEmpty then continue
-    let r := foldSubterms [dv.value] fuel (false, false, (#[] : Array Name)) fun (hasIm, lExh, deps) x =>
+    let r := foldSubterms [dv.type, dv.value] fuel (false, false, (#[] : Array Name)) fun (hasIm, lExh, deps) x =>
       let (hasIm, lExh) := (exprLevels x).foldl (init := (hasIm, lExh)) fun (hi, le) l =>
         if hi || le then (hi, le)
         else match inspectLevelDag l dv.levelParams with
@@ -4394,7 +4429,7 @@ public def checkCtorReturnLevels (env : Environment) (targets : Array (Name × C
     if lps.eraseDups.length != lps.length then
       vs := vs.push (preReplayViolation "v4DuplicateLevelParam" ci.name m s!"duplicate universe parameters {lps}")
     let r := foldSubterms (storedExprs ci) fuel
-      (false, false, false, ([] : List Name), (#[] : Array String), ([] : List (Name × Expr × List (Name × Level))))
+      (false, false, false, ([] : List Name), (#[] : Array String), ([] : List (Name × List Expr × List (Name × Level))))
       fun (imax0, hasMVar, lvlExh, undeclared, arityBad, zeroAliasApps) e =>
         let (imax0, hasMVar, lvlExh, undeclared) :=
           (exprLevels e).foldl (init := (imax0, hasMVar, lvlExh, undeclared)) fun (imax0, hasMVar, lvlExh, undeclared) l =>
@@ -4420,7 +4455,7 @@ public def checkCtorReturnLevels (env : Environment) (targets : Array (Name × C
                   match levelDefZeroFuel u with
                   | some b => (hz || b, ze)
                   | none => (hz, true)
-                let zeroAliasApps := if hasZero then (c, dv.value, dv.levelParams.zip us) :: zeroAliasApps else zeroAliasApps
+                let zeroAliasApps := if hasZero then (c, [dv.type, dv.value], dv.levelParams.zip us) :: zeroAliasApps else zeroAliasApps
                 (arityBad, lvlExh || zExh, zeroAliasApps)
               else (arityBad, lvlExh, zeroAliasApps)
             | none => (arityBad, lvlExh, zeroAliasApps)
@@ -4445,7 +4480,7 @@ public def checkCtorReturnLevels (env : Environment) (targets : Array (Name × C
       -- Check alias-hidden `Sort (imax a b)` instantiated with a zero level
       -- across all target declarations (including non-type-former definitions).
       unless zeroAliasApps.isEmpty do
-        let mut apending : List (Name × Expr × List (Name × Level)) := zeroAliasApps
+        let mut apending : List (Name × List Expr × List (Name × Level)) := zeroAliasApps
         let mut aseen : Std.HashSet (Name × List Level) := {}
         let mut asteps := 0
         let mut aexhausted := false
@@ -4454,11 +4489,11 @@ public def checkCtorReturnLevels (env : Environment) (targets : Array (Name × C
           asteps := asteps + 1
           match apending with
           | [] => break
-          | (aname, ae, aσ) :: rest =>
+          | (aname, aes, aσ) :: rest =>
             apending := rest
             if aseen.contains (aname, aσ.map (·.2)) then continue
             aseen := aseen.insert (aname, aσ.map (·.2))
-            let ar := foldSubterms [ae] fuel (abad, false, ([] : List (Name × Expr × List (Name × Level))))
+            let ar := foldSubterms aes fuel (abad, false, ([] : List (Name × List Expr × List (Name × Level))))
               fun (abad, lex, more) x =>
                 let (abad, lex) := (exprLevels x).foldl (init := (abad, lex)) fun (abad, lex) l =>
                   match substLevelSyntacticFuel aσ l with
@@ -4477,7 +4512,7 @@ public def checkCtorReturnLevels (env : Environment) (targets : Array (Name × C
                     match targetDefs[c]? with
                     | some dv =>
                       if !dv.levelParams.isEmpty && (imaxDefs.contains c || typeFormerMap.getD c false) then
-                        (abad, lex, (c, dv.value, dv.levelParams.zip us') :: more)
+                        (abad, lex, (c, [dv.type, dv.value], dv.levelParams.zip us') :: more)
                       else (abad, lex, more)
                     | none => (abad, lex, more)
                 | _ => (abad, lex, more)

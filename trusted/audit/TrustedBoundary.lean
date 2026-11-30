@@ -589,20 +589,34 @@ def getAppArgsConsumeMData : Expr → List Expr
   | _ => []
 
 /-- Bounded head reduction of an `Expr.proj` scrutinee or `let` value: peels
-`mdata` (also inside the application spine), substitutes `let`, and beta-reduces
-a lambda head. One recursive call per step, so the work is linear in `fuel`. -/
-def whnfProjScrut : Nat → Expr → Expr
+`mdata` (also inside the application spine), substitutes `let`, beta-reduces a
+lambda head, and unfolds each local definition in `targetDefs` at most once. One
+recursive call per step, so the work is linear in `fuel`. -/
+def whnfProjScrut (targetDefs : Std.HashMap Name DefinitionVal := {})
+    (seen : NameSet := {}) : Nat → Expr → Expr
   | 0, e => e
   | fuel + 1, e =>
     match e with
-    | .mdata _ b => whnfProjScrut fuel b
-    | .letE _ _ v b _ => whnfProjScrut fuel (b.instantiate1 v)
+    | .mdata _ b => whnfProjScrut targetDefs seen fuel b
+    | .letE _ _ v b _ => whnfProjScrut targetDefs seen fuel (b.instantiate1 v)
+    | .const c _ =>
+      if !seen.contains c then
+        match targetDefs[c]? with
+        | some dv => whnfProjScrut targetDefs (seen.insert c) fuel dv.value
+        | none => e
+      else e
     | .app .. =>
       let h := getAppFnConsumeMData e
       let args := (getAppArgsConsumeMData e).reverse.toArray
       match h with
-      | .lam .. => whnfProjScrut fuel (h.beta args)
-      | .letE _ _ v b _ => whnfProjScrut fuel (mkAppN (b.instantiate1 v) args)
+      | .lam .. => whnfProjScrut targetDefs seen fuel (h.beta args)
+      | .letE _ _ v b _ => whnfProjScrut targetDefs seen fuel (mkAppN (b.instantiate1 v) args)
+      | .const c _ =>
+        if !seen.contains c then
+          match targetDefs[c]? with
+          | some dv => whnfProjScrut targetDefs (seen.insert c) fuel (mkAppN dv.value args)
+          | none => mkAppN h args
+        else mkAppN h args
       | _ => mkAppN h args
     | _ => e
 
@@ -610,12 +624,13 @@ def whnfProjScrut : Nat → Expr → Expr
 -/
 def letProjBudget : Nat := 4000000
 
-/-- Projections of the `let`-bound variable (`bvar` at the binder depth) inside
-`body` whose structure differs from the bound constructor's inductive.
-Memoized on (subterm, depth), pruned by the cached loose-bvar range, and bounded
-by a shared `budget`; returns the issues and the remaining budget, or `none` on
-exhaustion so callers fail closed. -/
-def letBoundCtorProjIssues (sv : ConstructorVal) (ctorName : Name) (body : Expr)
+/-- Projections of the `let`-bound or lambda-bound variable (`bvar` at the
+binder depth) inside `body` whose structure differs from the bound constructor's
+inductive. Memoized on (subterm, depth), pruned by the cached loose-bvar range,
+and bounded by a shared `budget`; returns the issues and the remaining budget,
+or `none` on exhaustion so callers fail closed. -/
+def letBoundCtorProjIssues (targetDefs : Std.HashMap Name DefinitionVal)
+    (sv : ConstructorVal) (ctorName : Name) (body : Expr)
     (budget : Nat) : Option (Array String × Nat) := Id.run do
   let mut seen : Std.HashSet (Expr × Nat) := {}
   let mut stack : List (Expr × Nat) := [(body, 0)]
@@ -631,19 +646,19 @@ def letBoundCtorProjIssues (sv : ConstructorVal) (ctorName : Name) (body : Expr)
       seen := seen.insert (e, depth)
       match e with
       | .proj s _ scrut =>
-        if let .bvar k := whnfProjScrut 16 scrut then
+        if let .bvar k := whnfProjScrut targetDefs {} 16 scrut then
           if k == depth && sv.induct != s then
-            acc := acc.push s!"projection of {s} applied to let-bound constructor {ctorName} of {sv.induct}"
+            acc := acc.push s!"projection of {s} applied to bound constructor {ctorName} of {sv.induct}"
         stack := (scrut, depth) :: stack
       | .mdata _ b => stack := (b, depth) :: stack
       | .app f a =>
         if let .lam _ _ b _ := f.consumeMData then
-          if let .bvar k := whnfProjScrut 16 a then
+          if let .bvar k := whnfProjScrut targetDefs {} 16 a then
             if k == depth then stack := (b, 0) :: stack
         stack := (f, depth) :: (a, depth) :: stack
       | .lam _ t b _ | .forallE _ t b _ => stack := (t, depth) :: (b, depth + 1) :: stack
       | .letE _ t v b _ =>
-        if let .bvar k := whnfProjScrut 16 v then
+        if let .bvar k := whnfProjScrut targetDefs {} 16 v then
           if k == depth then stack := (b, 0) :: stack
         stack := (t, depth) :: (v, depth) :: (b, depth + 1) :: stack
       | _ => pure ()
@@ -698,11 +713,12 @@ def forallDomains : Expr → Nat → List Expr
 
 /-- Inductives the kernel accepts as `Expr.proj` targets: exactly one
 constructor and no indices (recursive and nested structures included). -/
-def projTargetCtor? (env : Environment) (indName : Name) : Option ConstructorVal := do
-  let .inductInfo iv ← env.find? indName | none
+def projTargetCtor? (env : Environment) (targetInds : Std.HashMap Name InductiveVal)
+    (targetCtors : Std.HashMap Name ConstructorVal) (indName : Name) : Option ConstructorVal := do
+  let iv ← targetInds[indName]? <|> (match env.find? indName with | some (.inductInfo iv) => some iv | _ => none)
   guard (iv.ctors.length == 1 && iv.numIndices == 0)
-  let .ctorInfo cv ← env.find? (← iv.ctors.head?) | none
-  return cv
+  let c ← iv.ctors.head?
+  targetCtors[c]? <|> (match env.find? c with | some (.ctorInfo cv) => some cv | _ => none)
 
 /-- Nested inductive and `Expr.proj` integrity (`ammkrn/nanoda_lib#97`). -/
 def checkNestedInductiveAndProjIntegrity (env : Environment)
@@ -768,7 +784,7 @@ def checkNestedInductiveAndProjIntegrity (env : Environment)
         | (e, inAlias) :: rest =>
           pending := rest
           let heads? := foldSubterms [e] fuel (#[] : Array Name) fun acc x =>
-            let x' := whnfProjScrut 32 x
+            let x' := whnfProjScrut {} {} 32 x
             match getAppFnConsumeMData x' with
             | .const c _ =>
               if iv.all.contains c then acc
@@ -820,7 +836,12 @@ def checkNestedInductiveAndProjIntegrity (env : Environment)
         | some h => (targetInds[h]? <|> (match env.find? h with | some (.inductInfo iv) => some iv | _ => none)).map (·.numParams)
         | none => none
       let mut ok := expected == some ruleCtors && headParams == some rv.numParams &&
-        rv.numMotives ≥ rv.all.length && rv.numMotives > 0 && rv.numMinors ≥ rv.rules.length
+        rv.numMotives ≥ rv.all.length && rv.numMotives > 0 && rv.numMinors ≥ rv.rules.length &&
+        rv.all.eraseDups.length == rv.all.length
+      for j in rv.all do
+        match targetInds[j]? <|> (match env.find? j with | some (.inductInfo jv) => some jv | _ => none) with
+        | some jv => ok := ok && jv.all == rv.all && jv.numParams == rv.numParams
+        | none => ok := false
       if let some miv := majorInd? then
         ok := ok && rv.numIndices == miv.numIndices
       if let (some ind, some own) := (major?, owner?) then
@@ -842,13 +863,13 @@ def checkNestedInductiveAndProjIntegrity (env : Environment)
       fun (acc, budget?) e =>
       match e with
       | .proj s idx scrut =>
-        match projTargetCtor? env s with
+        match projTargetCtor? env targetInds targetCtors s with
         | none => (acc.push s!"projection .{idx} of {s}, which is not a one-constructor, index-free inductive", budget?)
         | some cv =>
           if idx ≥ cv.numFields then
             (acc.push s!"projection .{idx} of {s} is out of range ({cv.numFields} fields)", budget?)
           else
-            match getAppFnConsumeMData (whnfProjScrut 32 scrut) with
+            match getAppFnConsumeMData (whnfProjScrut targetDefVals {} 32 scrut) with
             | .const c _ =>
               match ctorOf? c with
               | some sv =>
@@ -857,14 +878,27 @@ def checkNestedInductiveAndProjIntegrity (env : Environment)
               | none => (acc, budget?)
             | _ => (acc, budget?)
       | .letE _ _ v b _ =>
-        match getAppFnConsumeMData (whnfProjScrut 32 v), budget? with
+        match getAppFnConsumeMData (whnfProjScrut targetDefVals {} 32 v), budget? with
         | .const c _, some budget =>
           match ctorOf? c with
           | some sv =>
-            match letBoundCtorProjIssues sv c b budget with
+            match letBoundCtorProjIssues targetDefVals sv c b budget with
             | some (issues, left) => (acc ++ issues, some left)
             | none => (acc, none)
           | none => (acc, budget?)
+        | _, _ => (acc, budget?)
+      | .app f a =>
+        match f.consumeMData, budget? with
+        | .lam _ _ b _, some budget =>
+          match getAppFnConsumeMData (whnfProjScrut targetDefVals {} 32 a) with
+          | .const c _ =>
+            match ctorOf? c with
+            | some sv =>
+              match letBoundCtorProjIssues targetDefVals sv c b budget with
+              | some (issues, left) => (acc ++ issues, some left)
+              | none => (acc, none)
+            | none => (acc, budget?)
+          | _ => (acc, budget?)
         | _, _ => (acc, budget?)
       | _ => (acc, budget?)
     match r with
@@ -989,7 +1023,7 @@ def buildImaxDefSet (targetDefs : Std.HashMap Name DefinitionVal) (fuel : Nat) :
   let mut exh : Array Name := #[]
   for (n, dv) in targetDefs.toList do
     if dv.levelParams.isEmpty then continue
-    let r := foldSubterms [dv.value] fuel (false, false, (#[] : Array Name)) fun (hasIm, lExh, deps) x =>
+    let r := foldSubterms [dv.type, dv.value] fuel (false, false, (#[] : Array Name)) fun (hasIm, lExh, deps) x =>
       let (hasIm, lExh) := (exprLevels x).foldl (init := (hasIm, lExh)) fun (hi, le) l =>
         if hi || le then (hi, le)
         else match inspectLevelDag l dv.levelParams with
@@ -1042,7 +1076,7 @@ def checkCtorReturnLevels (env : Environment) (targets : Array (Name × Constant
     if lps.eraseDups.length != lps.length then
       vs := vs.push (renderIssue "v4DuplicateLevelParam" ci.name m s!"duplicate universe parameters {lps}")
     let r := foldSubterms (storedExprs ci) fuel
-      (false, false, false, ([] : List Name), (#[] : Array String), ([] : List (Name × Expr × List (Name × Level))))
+      (false, false, false, ([] : List Name), (#[] : Array String), ([] : List (Name × List Expr × List (Name × Level))))
       fun (imax0, hasMVar, lvlExh, undeclared, arityBad, zeroAliasApps) e =>
         let (imax0, hasMVar, lvlExh, undeclared) :=
           (exprLevels e).foldl (init := (imax0, hasMVar, lvlExh, undeclared)) fun (imax0, hasMVar, lvlExh, undeclared) l =>
@@ -1068,7 +1102,7 @@ def checkCtorReturnLevels (env : Environment) (targets : Array (Name × Constant
                   match levelDefZeroFuel u with
                   | some b => (hz || b, ze)
                   | none => (hz, true)
-                let zeroAliasApps := if hasZero then (c, dv.value, dv.levelParams.zip us) :: zeroAliasApps else zeroAliasApps
+                let zeroAliasApps := if hasZero then (c, [dv.type, dv.value], dv.levelParams.zip us) :: zeroAliasApps else zeroAliasApps
                 (arityBad, lvlExh || zExh, zeroAliasApps)
               else (arityBad, lvlExh, zeroAliasApps)
             | none => (arityBad, lvlExh, zeroAliasApps)
@@ -1088,7 +1122,7 @@ def checkCtorReturnLevels (env : Environment) (targets : Array (Name × Constant
       for d in arityBad.toList.eraseDups do
         vs := vs.push (renderIssue "v4UndeclaredLevelParam" ci.name m d)
       unless zeroAliasApps.isEmpty do
-        let mut apending : List (Name × Expr × List (Name × Level)) := zeroAliasApps
+        let mut apending : List (Name × List Expr × List (Name × Level)) := zeroAliasApps
         let mut aseen : Std.HashSet (Name × List Level) := {}
         let mut asteps := 0
         let mut aexhausted := false
@@ -1097,11 +1131,11 @@ def checkCtorReturnLevels (env : Environment) (targets : Array (Name × Constant
           asteps := asteps + 1
           match apending with
           | [] => break
-          | (aname, ae, aσ) :: rest =>
+          | (aname, aes, aσ) :: rest =>
             apending := rest
             if aseen.contains (aname, aσ.map (·.2)) then continue
             aseen := aseen.insert (aname, aσ.map (·.2))
-            let ar := foldSubterms [ae] fuel (abad, false, ([] : List (Name × Expr × List (Name × Level))))
+            let ar := foldSubterms aes fuel (abad, false, ([] : List (Name × List Expr × List (Name × Level))))
               fun (abad, lex, more) x =>
                 let (abad, lex) := (exprLevels x).foldl (init := (abad, lex)) fun (abad, lex) l =>
                   match substLevelSyntacticFuel aσ l with
@@ -1120,7 +1154,7 @@ def checkCtorReturnLevels (env : Environment) (targets : Array (Name × Constant
                     match targetDefs[c]? with
                     | some dv =>
                       if !dv.levelParams.isEmpty && (imaxDefs.contains c || typeFormerMap.getD c false) then
-                        (abad, lex, (c, dv.value, dv.levelParams.zip us') :: more)
+                        (abad, lex, (c, [dv.type, dv.value], dv.levelParams.zip us') :: more)
                       else (abad, lex, more)
                     | none => (abad, lex, more)
                 | _ => (abad, lex, more)
@@ -1352,8 +1386,10 @@ def collectCommandDecls (modName : Name) : Nat → Name → Syntax → Array Use
     else if k == ``Parser.Command.mutual then
       stx[1].getArgs.foldl (fun a c => collectCommandDecls modName fuel currNs c a) (decls, unattributable)
     else if k == ``Parser.Command.in then
+      let unattr := if commandKinds.contains stx[0].getKind then unattributable
+        else unattributable.push s!"unsupported command-in prefix {stx[0].getKind}"
       let ns := if stx[0].isOfKind ``Parser.Command.namespace then qualifyDeclName currNs stx[0][1].getId else currNs
-      collectCommandDecls modName fuel ns stx[2] (decls, unattributable)
+      collectCommandDecls modName fuel ns stx[2] (decls, unattr)
     else if commandKinds.contains k then (decls, unattributable)
     else (decls, unattributable.push s!"unsupported command form {k}")
 
@@ -1495,9 +1531,29 @@ def vacuityRule (env : Environment) (e : Expr) : Expr := Id.run do
   let args := e.getAppArgs
   let .const c _ := f | return e
   let rest (n : Nat) := args.extract n args.size
-  if c == ``ite && args.size ≥ 5 && args[3]! == args[4]! then return mkAppN args[3]! (rest 5)
-  if c == ``cond && args.size ≥ 4 && args[2]! == args[3]! then return mkAppN args[2]! (rest 4)
+  if c == ``id && args.size ≥ 2 then return mkAppN args[1]! (rest 2)
+  if c == ``Function.const && args.size ≥ 4 then return mkAppN args[2]! (rest 4)
+  if c == ``flip && args.size ≥ 6 then return mkAppN (mkApp2 args[3]! args[5]! args[4]!) (rest 6)
+  if c == ``ite && args.size ≥ 5 then
+    if args[1]!.isConstOf ``True || args[2]!.consumeMData.getAppFn.isConstOf ``Decidable.isTrue then
+      return mkAppN args[3]! (rest 5)
+    if args[1]!.isConstOf ``False || args[2]!.consumeMData.getAppFn.isConstOf ``Decidable.isFalse then
+      return mkAppN args[4]! (rest 5)
+    if args[3]! == args[4]! then return mkAppN args[3]! (rest 5)
+  if c == ``cond && args.size ≥ 4 then
+    if args[1]!.isConstOf ``Bool.true then return mkAppN args[2]! (rest 4)
+    if args[1]!.isConstOf ``Bool.false then return mkAppN args[3]! (rest 4)
+    if args[2]! == args[3]! then return mkAppN args[2]! (rest 4)
   if c == ``dite && args.size ≥ 5 then
+    let isT := args[1]!.isConstOf ``True || args[2]!.consumeMData.getAppFn.isConstOf ``Decidable.isTrue
+    let isF := args[1]!.isConstOf ``False || args[2]!.consumeMData.getAppFn.isConstOf ``Decidable.isFalse
+    if isT then
+      if let .lam _ _ t _ := args[3]!.consumeMData then
+        if !t.hasLooseBVar 0 then return mkAppN (t.lowerLooseBVars 1 1) (rest 5)
+      if args[1]!.isConstOf ``True then return mkAppN (mkApp args[3]! (mkConst ``True.intro)) (rest 5)
+    if isF then
+      if let .lam _ _ el _ := args[4]!.consumeMData then
+        if !el.hasLooseBVar 0 then return mkAppN (el.lowerLooseBVars 1 1) (rest 5)
     if let (.lam _ _ t _, .lam _ _ el _) := (args[3]!.consumeMData, args[4]!.consumeMData) then
       if !t.hasLooseBVar 0 && !el.hasLooseBVar 0 && t.lowerLooseBVars 1 1 == el.lowerLooseBVars 1 1 then
         return mkAppN (t.lowerLooseBVars 1 1) (rest 5)
@@ -1553,11 +1609,13 @@ def vacuityRule (env : Environment) (e : Expr) : Expr := Id.run do
 `vacuitySteps`. -/
 def vacuityFuel : Nat := 4096
 
-/-- Reducer state: the shared definition-unfold budget, a global step budget
-(every reducer call costs one step, so work on shared or exponentially branching
-terms is bounded), and whether the step budget ran out (callers fail closed). -/
+/-- Reducer state: separate definition-unfold budgets for external/library defs
+(`libUnfold`) vs. same-module user defs (`localUnfold`), a global step budget
+(so work on shared or exponentially branching terms is bounded), and whether
+the step/depth budget ran out (callers fail closed). -/
 structure VacState where
-  unfold : Nat
+  libUnfold : Nat
+  localUnfold : Nat
   steps : Nat
   exhausted : Bool := false
 
@@ -1571,35 +1629,35 @@ def vacTick : StateM VacState Bool := do
   return true
 
 /-- Weak-head steps: `mdata`, `let`, beta, projections and recursors on
-constructors, and non-recursive definition unfolding (bounded by the shared
-unfold budget in the state). Fails closed on fuel exhaustion. -/
-def vacuityHead (env : Environment) : Nat → Expr → StateM VacState Expr
+constructors, and non-recursive definition unfolding (bounded by separate
+same-module and library unfold budgets). Fails closed on fuel exhaustion. -/
+def vacuityHead (env : Environment) (modName : Name) : Nat → Expr → StateM VacState Expr
   | 0, e => do modify fun st => { st with exhausted := true }; pure e
   | fuel + 1, e => do
     unless (← vacTick) do return e
     match e with
-    | .mdata _ b => vacuityHead env fuel b
-    | .letE _ _ v b _ => vacuityHead env fuel (b.instantiate1 v)
+    | .mdata _ b => vacuityHead env modName fuel b
+    | .letE _ _ v b _ => vacuityHead env modName fuel (b.instantiate1 v)
     | .proj _ i s =>
-      let s ← vacuityHead env fuel s
+      let s ← vacuityHead env modName fuel s
       match s.getAppFn with
       | .const c _ =>
         if let some (.ctorInfo cv) := env.find? c then
-          if let some a := s.getAppArgs[cv.numParams + i]? then return ← vacuityHead env fuel a
+          if let some a := s.getAppArgs[cv.numParams + i]? then return ← vacuityHead env modName fuel a
         return e
       | _ => return e
     | _ =>
       let f := e.getAppFn
-      if e.isApp && f.isLambda then return ← vacuityHead env fuel e.headBeta
+      if e.isApp && f.isLambda then return ← vacuityHead env modName fuel e.headBeta
       if e.isApp then
-        if let .mdata _ f' := f then return ← vacuityHead env fuel (mkAppN f' e.getAppArgs)
+        if let .mdata _ f' := f then return ← vacuityHead env modName fuel (mkAppN f' e.getAppArgs)
       let .const c ls := f | return e
       let args := e.getAppArgs
       match env.find? c with
       | some (.recInfo rv) =>
         let majorIdx := rv.numParams + rv.numMotives + rv.numMinors + rv.numIndices
         let some major := args[majorIdx]? | return e
-        let major ← vacuityHead env fuel major
+        let major ← vacuityHead env modName fuel major
         let major := (natLitToCtorExpr major).getD major
         let .const mc _ := major.getAppFn | return e
         let some rule := rv.rules.find? (·.ctor == mc) | return e
@@ -1608,37 +1666,42 @@ def vacuityHead (env : Environment) : Nat → Expr → StateM VacState Expr
         let rhs := rule.rhs.instantiateLevelParams rv.levelParams ls
         let rhs := mkAppN rhs (args.extract 0 (rv.numParams + rv.numMotives + rv.numMinors))
         let rhs := mkAppN rhs (margs.extract (margs.size - rule.nfields) margs.size)
-        vacuityHead env fuel (mkAppN rhs (args.extract (majorIdx + 1) args.size)).headBeta
+        vacuityHead env modName fuel (mkAppN rhs (args.extract (majorIdx + 1) args.size)).headBeta
       | some (.defnInfo dv) =>
         if vacuityRuleHeads.contains c || isVacuityOpaqueAux c || dv.value.getUsedConstants.contains c then
           return e
         let st ← get
-        if st.unfold == 0 then return e
-        set { st with unfold := st.unfold - 1 }
-        vacuityHead env fuel (mkAppN (dv.value.instantiateLevelParams dv.levelParams ls) args).headBeta
+        let isLocal := originOf? env c == some modName
+        if isLocal then
+          if st.localUnfold == 0 then return e
+          set { st with localUnfold := st.localUnfold - 1 }
+        else
+          if st.libUnfold == 0 then return e
+          set { st with libUnfold := st.libUnfold - 1 }
+        vacuityHead env modName fuel (mkAppN (dv.value.instantiateLevelParams dv.levelParams ls) args).headBeta
       | _ => return e
 
 /-- Bounded bottom-up vacuity reducer: head steps, then children, then local
 rules. Fails closed on depth or step exhaustion. -/
-def vacuityReduce (env : Environment) : Nat → Expr → StateM VacState Expr
+def vacuityReduce (env : Environment) (modName : Name) : Nat → Expr → StateM VacState Expr
   | 0, e => do modify fun st => { st with exhausted := true }; pure e
   | fuel + 1, e => do
     unless (← vacTick) do return e
-    let e ← vacuityHead env vacuityFuel e
+    let e ← vacuityHead env modName vacuityFuel e
     if (← get).exhausted then return e
     let e ← match e with
       | .app .. =>
-        let args ← e.getAppArgs.mapM (vacuityReduce env fuel)
+        let args ← e.getAppArgs.mapM (vacuityReduce env modName fuel)
         let f := e.getAppFn
-        let f ← if f.isConst then pure f else vacuityReduce env fuel f
+        let f ← if f.isConst then pure f else vacuityReduce env modName fuel f
         pure (mkAppN f args)
-      | .lam n t b bi => pure (.lam n (← vacuityReduce env fuel t) (← vacuityReduce env fuel b) bi)
-      | .forallE n t b bi => pure (.forallE n (← vacuityReduce env fuel t) (← vacuityReduce env fuel b) bi)
-      | .proj s i b => pure (.proj s i (← vacuityReduce env fuel b))
+      | .lam n t b bi => pure (.lam n (← vacuityReduce env modName fuel t) (← vacuityReduce env modName fuel b) bi)
+      | .forallE n t b bi => pure (.forallE n (← vacuityReduce env modName fuel t) (← vacuityReduce env modName fuel b) bi)
+      | .proj s i b => pure (.proj s i (← vacuityReduce env modName fuel b))
       | e => pure e
     if (← get).exhausted then return e
     let e1 := vacuityRule env e
-    let e2 ← vacuityHead env vacuityFuel e1
+    let e2 ← vacuityHead env modName vacuityFuel e1
     if e2 != e1 then pure (vacuityRule env e2) else pure e2
 
 /-- Unfold non-recursive type aliases (`abbrev MyProp := Prop`,
@@ -1715,9 +1778,10 @@ def isUserNamedBinder (n : Name) (bi : BinderInfo) : Bool :=
   !n.isAnonymous && !n.hasMacroScopes && !n.isInaccessibleUserName && !bi.isInstImplicit &&
     (match n with | .str _ s => !s.startsWith "_" | _ => false)
 
-/-- Shared unfold budget and global step budget per specification of the vacuity
-reducer. -/
+/-- Shared unfold budgets (`libUnfold` for library defs, `localUnfold` for
+same-module user defs) and global step budget of the vacuity reducer. -/
 def vacuityUnfoldBudget : Nat := 24
+def vacuityLocalUnfoldBudget : Nat := 256
 def vacuitySteps : Nat := 200000
 
 /-- Vacuity findings for authored `Prop`-valued specification definitions. -/
@@ -1762,7 +1826,8 @@ def inspectAuthoredSpecVacuity (env : Environment) (resolved : Array (UserDecl �
       let extra := binders.size - k
       body := mkAppN (body.liftLooseBVars 0 extra) ((List.range extra).reverse.map mkBVar).toArray
     let (reduced, vst) :=
-      (vacuityReduce env vacuityFuel body).run { unfold := vacuityUnfoldBudget, steps := vacuitySteps }
+      (vacuityReduce env d.module vacuityFuel body).run
+        { libUnfold := vacuityUnfoldBudget, localUnfold := vacuityLocalUnfoldBudget, steps := vacuitySteps }
     if vst.exhausted then
       findings := findings.push (Json.mkObj [("tag", toJson "auditFuelExhausted"),
         ("declaration", toJson ci.name.toString), ("module", toJson d.module.toString),
