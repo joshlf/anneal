@@ -11950,7 +11950,7 @@ private theorem evalNonSelectIntrinsicCall_stepCtxCB
      writeIntrinsicScalarResult_callerBodies s locals' destination targetBb r⟩
   unfold evalNonSelectIntrinsicCall
   cases kind <;> (
-    dsimp only
+    dsimp only [intrinsicNullaryQueryStep, evalFloatToIntUncheckedStep]
     repeat' (first
       | with_reducible (first
         | exact stepCtxCB_fail | exact stepCtxCB_unsupported
@@ -12015,6 +12015,194 @@ theorem evalNonSelectIntrinsicCall_withCallees
     evalNonSelectIntrinsicCall_calleeCtx_preserved kind s target bodyLocalDecls bodyLayouts
       argOps argVals locals' destination targetBb,
     MirStepNode.mapMem_comp, MirStepNode.mapMem_comp, Memory.withCallees_comp_withCalleeCtx]
+
+private theorem evalDiscriminantValueCall_stepCtxCB
+    (c : CalleeEnv) (ac : Option CapturedMir) (ti : List TraitImplEntry)
+    (s : MachineState) (target : ResolvedCallTarget)
+    (bodyLocalDecls : List LocalDecl) (bodyLayouts : LayoutTable)
+    (argOps : List Operand) (argVals : List Value) (locals' : List LocalSlot)
+    (destination : Place) (targetBb : BasicBlockIdx) :
+    StepCtxCB c ac ti s.memory.callStack
+      (evalDiscriminantValueCall (MachineState.mapMem (Memory.withCalleeCtx c ac ti) s)
+        target bodyLocalDecls bodyLayouts argOps argVals locals' destination targetBb)
+      (evalDiscriminantValueCall s target bodyLocalDecls bodyLayouts
+        argOps argVals locals' destination targetBb) := by
+  have hMissing : StepCtxCB c ac ti s.memory.callStack
+      (intrinsicMissingPointeeStep bodyLocalDecls bodyLayouts argOps)
+      (intrinsicMissingPointeeStep bodyLocalDecls bodyLayouts argOps) :=
+    ⟨by unfold intrinsicMissingPointeeStep
+        repeat' (first | rfl | split),
+     intrinsicMissingPointeeStep_callerBodies bodyLocalDecls bodyLayouts argOps⟩
+  have hRet : ∀ v, StepCtxCB c ac ti s.memory.callStack
+      (writeIntrinsicReturn (MachineState.mapMem (Memory.withCalleeCtx c ac ti) s)
+        locals' destination targetBb v)
+      (writeIntrinsicReturn s locals' destination targetBb v) := fun v =>
+    ⟨writeIntrinsicReturn_withCalleeCtx c ac ti s locals' destination targetBb v,
+     writeIntrinsicReturn_callerBodies s locals' destination targetBb v⟩
+  have hRetBor : ∀ (bs : List BorrowEntry) (v : Value), StepCtxCB c ac ti s.memory.callStack
+      (writeIntrinsicReturn
+        (MachineState.mapMem (Memory.withCalleeCtx c ac ti)
+          { s with memory := { s.memory with borrows := bs } })
+        locals' destination targetBb v)
+      (writeIntrinsicReturn
+        { s with memory := { s.memory with borrows := bs } }
+        locals' destination targetBb v) := fun bs v =>
+    ⟨writeIntrinsicReturn_withCalleeCtx c ac ti
+        { s with memory := { s.memory with borrows := bs } } locals' destination targetBb v,
+     writeIntrinsicReturn_callerBodies
+        { s with memory := { s.memory with borrows := bs } } locals' destination targetBb v⟩
+  have hRefEq : ∀ pt av,
+      checkDiscriminantRefPtr (MachineState.mapMem (Memory.withCalleeCtx c ac ti) s)
+        pt av bodyLocalDecls bodyLayouts locals' =
+      checkDiscriminantRefPtr s pt av bodyLocalDecls bodyLayouts locals' := fun _ _ => rfl
+  unfold evalDiscriminantValueCall
+  dsimp only [evalMultiVariantDiscriminantValue, finishDirectDiscriminantTag]
+  simp only [hRefEq]
+  dsimp only [MachineState.mapMem, Memory.withCalleeCtx] at hRet hRetBor ⊢
+  repeat' (first
+    | with_reducible (first
+      | exact stepCtxCB_fail | exact stepCtxCB_unsupported
+      | exact hMissing | exact hRet _ | exact hRetBor _ _)
+    | split)
+
+private theorem evalStatefulOrAbortingIntrinsic?_stepCtxCB
+    (c : CalleeEnv) (ac : Option CapturedMir) (ti : List TraitImplEntry)
+    (kind : RustIntrinsicKind) (s : MachineState)
+    (target : ResolvedCallTarget) (bodyLocalDecls : List LocalDecl) (bodyLayouts : LayoutTable)
+    (argOps : List Operand) (argVals : List Value) (locals' : List LocalSlot)
+    (destination : Place) (targetBb : BasicBlockIdx)
+    {stepNode : MirStepNode}
+    (h_sa : evalStatefulOrAbortingIntrinsic? kind s target bodyLocalDecls bodyLayouts
+      argOps argVals locals' destination targetBb = some stepNode) :
+    ∃ stepNode',
+      evalStatefulOrAbortingIntrinsic? kind (MachineState.mapMem (Memory.withCalleeCtx c ac ti) s)
+        target bodyLocalDecls bodyLayouts argOps argVals locals' destination targetBb = some stepNode' ∧
+      StepCtxCB c ac ti s.memory.callStack stepNode' stepNode := by
+  unfold evalStatefulOrAbortingIntrinsic? at h_sa ⊢
+  cases kind with
+  | assertInhabited | assertZeroValid | assertMemUninitializedValid =>
+    cases argVals with
+    | cons _ _ =>
+      injection h_sa with h_sn; subst h_sn
+      exact ⟨_, rfl, stepCtxCB_fail⟩
+    | nil =>
+      dsimp only [intrinsicAssertStep] at h_sa ⊢
+      cases h_v : intrinsicAssertVerdict? _ target bodyLocalDecls bodyLayouts with
+      | none =>
+        rw [h_v] at h_sa; injection h_sa with h_sn; subst h_sn
+        exact ⟨_, rfl, stepCtxCB_unsupported⟩
+      | some b =>
+        cases b with
+        | false =>
+          rw [h_v] at h_sa; injection h_sa with h_sn; subst h_sn
+          exact ⟨_, rfl, ⟨rfl, trivial⟩⟩
+        | true =>
+          rw [h_v] at h_sa; injection h_sa with h_sn; subst h_sn
+          exact ⟨_, rfl, ⟨writeIntrinsicReturn_withCalleeCtx c ac ti s locals' destination targetBb .unit,
+            writeIntrinsicReturn_callerBodies s locals' destination targetBb .unit⟩⟩
+  | discriminantValue =>
+    injection h_sa with h_sn; subst h_sn
+    exact ⟨_, rfl, evalDiscriminantValueCall_stepCtxCB c ac ti s target bodyLocalDecls bodyLayouts
+      argOps argVals locals' destination targetBb⟩
+  | abortImmediate =>
+    cases argVals with
+    | nil => injection h_sa with h_sn; subst h_sn; exact ⟨_, rfl, ⟨rfl, trivial⟩⟩
+    | cons _ _ => injection h_sa with h_sn; subst h_sn; exact ⟨_, rfl, stepCtxCB_fail⟩
+  | _ => cases h_sa
+
+theorem evalStatefulOrAbortingIntrinsic?_withCalleeCtx
+    (c : CalleeEnv) (ac : Option CapturedMir) (ti : List TraitImplEntry)
+    (kind : RustIntrinsicKind) (s : MachineState)
+    (target : ResolvedCallTarget) (bodyLocalDecls : List LocalDecl) (bodyLayouts : LayoutTable)
+    (argOps : List Operand) (argVals : List Value) (locals' : List LocalSlot)
+    (destination : Place) (targetBb : BasicBlockIdx) :
+    evalStatefulOrAbortingIntrinsic? kind (MachineState.mapMem (Memory.withCalleeCtx c ac ti) s)
+        target bodyLocalDecls bodyLayouts argOps argVals locals' destination targetBb =
+      (evalStatefulOrAbortingIntrinsic? kind s target bodyLocalDecls bodyLayouts
+        argOps argVals locals' destination targetBb).map (MirStepNode.mapMem (Memory.withCalleeCtx c ac ti)) := by
+  cases h_sa : evalStatefulOrAbortingIntrinsic? kind s target bodyLocalDecls bodyLayouts
+      argOps argVals locals' destination targetBb with
+  | none =>
+    cases kind <;> first | rfl | cases h_sa
+  | some stepNode =>
+    obtain ⟨stepNode', h_eq, h_cb⟩ := evalStatefulOrAbortingIntrinsic?_stepCtxCB c ac ti kind s target
+      bodyLocalDecls bodyLayouts argOps argVals locals' destination targetBb h_sa
+    rw [h_eq, h_cb.1]
+    rfl
+
+theorem evalStatefulOrAbortingIntrinsic?_withCallees
+    (c₂ : CalleeEnv) (kind : RustIntrinsicKind) (s : MachineState)
+    (target : ResolvedCallTarget) (bodyLocalDecls : List LocalDecl) (bodyLayouts : LayoutTable)
+    (argOps : List Operand) (argVals : List Value) (locals' : List LocalSlot)
+    (destination : Place) (targetBb : BasicBlockIdx) :
+    evalStatefulOrAbortingIntrinsic? kind (MachineState.mapMem (Memory.withCallees c₂) s)
+        target bodyLocalDecls bodyLayouts argOps argVals locals' destination targetBb =
+      (evalStatefulOrAbortingIntrinsic? kind s target bodyLocalDecls bodyLayouts
+        argOps argVals locals' destination targetBb).map (MirStepNode.mapMem (Memory.withCallees c₂)) := by
+  cases h_sa : evalStatefulOrAbortingIntrinsic? kind s target bodyLocalDecls bodyLayouts
+      argOps argVals locals' destination targetBb with
+  | none =>
+    cases kind <;> first | rfl | cases h_sa
+  | some stepNode =>
+    have h_self := evalStatefulOrAbortingIntrinsic?_withCalleeCtx
+      s.memory.callees s.memory.activeCallee s.memory.traitImpls
+      kind s target bodyLocalDecls bodyLayouts argOps argVals locals' destination targetBb
+    rw [MachineState.withCalleeCtx_self, h_sa] at h_self
+    dsimp only [Option.map] at h_self
+    injection h_self with h_pres
+    have h_w := evalStatefulOrAbortingIntrinsic?_withCalleeCtx
+      c₂ s.memory.activeCallee s.memory.traitImpls
+      kind s target bodyLocalDecls bodyLayouts argOps argVals locals' destination targetBb
+    rw [← MachineState.withCallees_eq_withCalleeCtx, h_sa] at h_w
+    dsimp only [Option.map] at h_w ⊢
+    rw [h_w, h_pres, MirStepNode.mapMem_comp, MirStepNode.mapMem_comp, Memory.withCallees_comp_withCalleeCtx]
+
+private theorem evalDivergingRustIntrinsic?_cases_lift
+    (target : ResolvedCallTarget) (bodyLocalDecls : List LocalDecl)
+    (bodyLayouts : LayoutTable) (argVals : List Value)
+    {stepNode : MirStepNode}
+    (h : evalDivergingRustIntrinsic? target bodyLocalDecls bodyLayouts argVals = some stepNode) :
+    stepNode = MirStepNode.retOutcome .abort ∨
+    stepNode = MirStepNode.fail .ub ∨
+    stepNode = MirStepNode.unsupported := by
+  unfold evalDivergingRustIntrinsic? at h
+  cases h_cl : classifyRustIntrinsic? target.defPath with
+  | none => rw [h_cl] at h; cases h
+  | some rk =>
+    rw [h_cl] at h
+    cases rk with
+    | abortImmediate =>
+      cases argVals with
+      | nil => injection h with h; exact Or.inl h.symm
+      | cons _ _ => injection h with h; exact Or.inr (Or.inl h.symm)
+    | assertInhabited | assertZeroValid | assertMemUninitializedValid =>
+      cases argVals with
+      | cons _ _ => injection h with h; exact Or.inr (Or.inl h.symm)
+      | nil =>
+        dsimp only [intrinsicAssertStep] at h
+        cases h_v : intrinsicAssertVerdict? _ target bodyLocalDecls bodyLayouts with
+        | none => rw [h_v] at h; injection h with h; exact Or.inr (Or.inr h.symm)
+        | some b =>
+          cases b with
+          | false => rw [h_v] at h; injection h with h; exact Or.inl h.symm
+          | true => rw [h_v] at h; injection h with h; exact Or.inr (Or.inl h.symm)
+    | _ => cases h
+
+private theorem evalDivergingRustIntrinsic?_mapMem (f : Memory → Memory)
+    (target : ResolvedCallTarget) (bodyLocalDecls : List LocalDecl)
+    (bodyLayouts : LayoutTable) (argVals : List Value) {stepNode : MirStepNode}
+    (h : evalDivergingRustIntrinsic? target bodyLocalDecls bodyLayouts argVals = some stepNode) :
+    stepNode = MirStepNode.mapMem f stepNode := by
+  rcases evalDivergingRustIntrinsic?_cases_lift target bodyLocalDecls bodyLayouts argVals h with
+    rfl | rfl | rfl <;> rfl
+
+private theorem nodeSuccs_evalDivergingRustIntrinsic? {P : MachineState → Prop}
+    (target : ResolvedCallTarget) (bodyLocalDecls : List LocalDecl)
+    (bodyLayouts : LayoutTable) (argVals : List Value) {stepNode : MirStepNode}
+    (h : evalDivergingRustIntrinsic? target bodyLocalDecls bodyLayouts argVals = some stepNode) :
+    NodeSuccs P stepNode := by
+  rcases evalDivergingRustIntrinsic?_cases_lift target bodyLocalDecls bodyLayouts argVals h with
+    rfl | rfl | rfl <;> trivial
 
 private theorem finishMemIntrinsicCall_mapMem_withCalleeCtx
     (c : CalleeEnv) (ac : Option CapturedMir) (ti : List TraitImplEntry)
@@ -12192,6 +12380,10 @@ theorem evalDirectRustIntrinsic?_withCallees_of_nonSelect (c₂ : CalleeEnv)
       exact congrArg some
         (evalWriteBytesCall_withCallees c₂ s target bodyLocalDecls bodyLayouts
           argOps argVals locals' destination targetBb)
+    | assertInhabited | assertZeroValid | assertMemUninitializedValid
+    | discriminantValue | abortImmediate =>
+      exact evalStatefulOrAbortingIntrinsic?_withCallees c₂ _ s target bodyLocalDecls bodyLayouts
+        argOps argVals locals' destination targetBb
     | _ =>
       dsimp only [Option.map]
       exact congrArg some
@@ -12310,6 +12502,7 @@ theorem evalTerminator_withCallees (cone : List DefPath) (c₂ : CalleeEnv) (s :
           repeat' (first
             | exact nodeCC_fail | rfl
             | exact nodeCC_unwind c₂ s _ _
+            | exact evalDivergingRustIntrinsic?_mapMem _ _ _ _ _ ‹_›
             | split)
   | tailCall func argOps =>
     have hq : CallTargetInCone cone s cur func (length argOps) := h_safe
@@ -13306,6 +13499,17 @@ theorem nodeSuccs_evalDirectRustIntrinsic?_of_nonSelect {cone : List DefPath}
           argOps argVals locals' destination targetBb)
         (evalNonSelectIntrinsicCall_callerBodies k s target bodyLocalDecls bodyLayouts
           argOps argVals locals' destination targetBb)
+    have h_sa_step : ∀ (k : RustIntrinsicKind) (sn : MirStepNode),
+        evalStatefulOrAbortingIntrinsic? k s target bodyLocalDecls bodyLayouts
+          argOps argVals locals' destination targetBb = some sn →
+        NodeSuccs (ClosedInv cone root c₁) sn := by
+      intro k sn h_sa
+      obtain ⟨sn', h_eq, h_cb⟩ := evalStatefulOrAbortingIntrinsic?_stepCtxCB
+        s.memory.callees s.memory.activeCallee s.memory.traitImpls k s target
+        bodyLocalDecls bodyLayouts argOps argVals locals' destination targetBb h_sa
+      rw [MachineState.withCalleeCtx_self, h_sa] at h_eq
+      injection h_eq with h_eq; subst h_eq
+      exact nodeSuccs_closedInv_of_ctx h_inv h_cb.1 h_cb.2
     cases kind with
     | constEvalSelect => cases h_cl
     | copyNonOverlapping =>
@@ -13320,6 +13524,11 @@ theorem nodeSuccs_evalDirectRustIntrinsic?_of_nonSelect {cone : List DefPath}
           argOps argVals locals' destination targetBb)
         (evalWriteBytesCall_callerBodies s target bodyLocalDecls bodyLayouts
           argOps argVals locals' destination targetBb)
+    | assertInhabited => exact h_sa_step .assertInhabited _ rfl
+    | assertZeroValid => exact h_sa_step .assertZeroValid _ rfl
+    | assertMemUninitializedValid => exact h_sa_step .assertMemUninitializedValid _ rfl
+    | discriminantValue => exact h_sa_step .discriminantValue _ rfl
+    | abortImmediate => exact h_sa_step .abortImmediate _ rfl
     | _ => exact h_step _
 
 theorem nodeSuccs_evalTerminator {cone : List DefPath} {root : CapturedMir} {c₁ : CalleeEnv}
@@ -13431,7 +13640,11 @@ theorem nodeSuccs_evalTerminator {cone : List DefPath} {root : CapturedMir} {c�
               exact closedInv_push h_inv h_cur (inConeSet_of_lookup h_dp h_lk)
           | none =>
             dsimp only
-            repeat' (first | trivial | exact nodeSuccs_applyUnwind h_inv _ _ | split)
+            repeat' (first
+              | trivial
+              | exact nodeSuccs_applyUnwind h_inv _ _
+              | exact nodeSuccs_evalDivergingRustIntrinsic? _ _ _ _ ‹_›
+              | split)
   | tailCall func argOps =>
     have hq : CallTargetInCone cone s (s.memory.activeCallee.getD root) func (length argOps) :=
       h_term
@@ -13915,6 +14128,7 @@ theorem evalTerminator_withCallees_poly (cone : List DefPath) (c₂ : CalleeEnv)
           repeat' (first
             | exact nodeCC_fail | rfl
             | exact nodeCC_unwind c₂ s _ _
+            | exact evalDivergingRustIntrinsic?_mapMem _ _ _ _ _ ‹_›
             | split)
   | tailCall func argOps =>
     have hq : CallTargetInConePoly cone c₂ s cur func (length argOps) := h_safe
@@ -14496,6 +14710,17 @@ theorem nodeSuccs_evalDirectRustIntrinsic?_poly {cone : List DefPath}
           argOps argVals locals' destination targetBb)
         (evalNonSelectIntrinsicCall_callerBodies k s target bodyLocalDecls bodyLayouts
           argOps argVals locals' destination targetBb)
+    have h_sa_step : ∀ (k : RustIntrinsicKind) (sn : MirStepNode),
+        evalStatefulOrAbortingIntrinsic? k s target bodyLocalDecls bodyLayouts
+          argOps argVals locals' destination targetBb = some sn →
+        NodeSuccs (ClosedInvPoly cone root c₁ ti) sn := by
+      intro k sn h_sa
+      obtain ⟨sn', h_eq, h_cb⟩ := evalStatefulOrAbortingIntrinsic?_stepCtxCB
+        s.memory.callees s.memory.activeCallee s.memory.traitImpls k s target
+        bodyLocalDecls bodyLayouts argOps argVals locals' destination targetBb h_sa
+      rw [MachineState.withCalleeCtx_self, h_sa] at h_eq
+      injection h_eq with h_eq; subst h_eq
+      exact nodeSuccs_closedInvPoly_of_ctx h_inv h_cb.1 h_cb.2
     cases kind with
     | constEvalSelect => cases h_cl
     | copyNonOverlapping =>
@@ -14510,6 +14735,11 @@ theorem nodeSuccs_evalDirectRustIntrinsic?_poly {cone : List DefPath}
           argOps argVals locals' destination targetBb)
         (evalWriteBytesCall_callerBodies s target bodyLocalDecls bodyLayouts
           argOps argVals locals' destination targetBb)
+    | assertInhabited => exact h_sa_step .assertInhabited _ rfl
+    | assertZeroValid => exact h_sa_step .assertZeroValid _ rfl
+    | assertMemUninitializedValid => exact h_sa_step .assertMemUninitializedValid _ rfl
+    | discriminantValue => exact h_sa_step .discriminantValue _ rfl
+    | abortImmediate => exact h_sa_step .abortImmediate _ rfl
     | _ => exact h_step _
 
 theorem nodeSuccs_evalTerminatorPoly {cone : List DefPath} {root : CapturedMir}
@@ -14615,7 +14845,11 @@ theorem nodeSuccs_evalTerminatorPoly {cone : List DefPath} {root : CapturedMir}
               exact closedInvPoly_push h_inv h_cur (inConeSetPoly_of_lookup h_dp h_no₁ h_lk)
           | none =>
             dsimp only
-            repeat' (first | trivial | exact nodeSuccs_applyUnwindPoly h_inv _ _ | split)
+            repeat' (first
+              | trivial
+              | exact nodeSuccs_applyUnwindPoly h_inv _ _
+              | exact nodeSuccs_evalDivergingRustIntrinsic? _ _ _ _ ‹_›
+              | split)
   | tailCall func argOps =>
     have hq : CallTargetInConePoly cone c₂ s (s.memory.activeCallee.getD root) func
         (length argOps) := h_term
@@ -16007,7 +16241,8 @@ theorem evalTerminator_call_nonSelectIntrinsic (s : MachineState) (cur : Capture
         { defPath := defPath, typeArgs := typeArgs, fnSig := none, isIndirect := false } = false)
     (hKind : classifyRustIntrinsic? defPath = some kind)
     (hNonSelect : isNonSelectIntrinsicOpt (some kind) = true)
-    (hNotMem : kind ≠ .copyNonOverlapping ∧ kind ≠ .writeBytes := by constructor <;> intro h <;> cases h) :
+    (hNotMem : kind ≠ .copyNonOverlapping ∧ kind ≠ .writeBytes := by constructor <;> intro h <;> cases h)
+    (hNotStateful : isStatefulOrAbortingIntrinsicKind kind = false := by decide) :
     evalTerminator s
       { kind := .call func argOps destination (some targetBb) unwind, span := span }
       (some cur) =
@@ -16031,6 +16266,8 @@ theorem evalTerminator_call_nonSelectIntrinsic (s : MachineState) (cur : Capture
   | constEvalSelect => cases hNonSelect
   | copyNonOverlapping => exact False.elim (hNotMem.1 rfl)
   | writeBytes => exact False.elim (hNotMem.2 rfl)
+  | assertInhabited | assertZeroValid | assertMemUninitializedValid
+  | discriminantValue | abortImmediate => exact False.elim (Bool.noConfusion hNotStateful)
   | _ => rfl
 
 /-- One-step `stepMirFn` / `mirStep` / `wpMirBounded` / `WpConverges` bridge from any
@@ -16538,7 +16775,8 @@ theorem stepMirFn_call_nonSelectIntrinsic {body cur : CapturedMir} {s : MachineS
         { defPath := defPath, typeArgs := typeArgs, fnSig := none, isIndirect := false } = false)
     (hKind : classifyRustIntrinsic? defPath = some kind)
     (hNonSelect : isNonSelectIntrinsicOpt (some kind) = true)
-    (hNotMem : kind ≠ .copyNonOverlapping ∧ kind ≠ .writeBytes := by constructor <;> intro h <;> cases h) :
+    (hNotMem : kind ≠ .copyNonOverlapping ∧ kind ≠ .writeBytes := by constructor <;> intro h <;> cases h)
+    (hNotStateful : isStatefulOrAbortingIntrinsicKind kind = false := by decide) :
     stepMirFn body s =
       evalNonSelectIntrinsicCall kind s
         { defPath := defPath, typeArgs := typeArgs, fnSig := none, isIndirect := false }
@@ -16546,7 +16784,7 @@ theorem stepMirFn_call_nonSelectIntrinsic {body cur : CapturedMir} {s : MachineS
   rw [stepMirFn_frame_term_constructive hCur hPhase hBb hEnd, hTerm]
   exact evalTerminator_call_nonSelectIntrinsic s cur func argOps destination targetBb unwind span
     defPath typeArgs kind argVals locals' hCallee hArgs hNoOverride hNoExact hKind hNonSelect
-    hNotMem
+    hNotMem hNotStateful
 
 /-- A `MirStepNode.fail fk` trusted step is a `mirStep` `.fault`. -/
 theorem mirStep_of_stepMirFn_fail {body : CapturedMir} {s : MachineState} {fk : FailureKind}
@@ -16583,11 +16821,12 @@ theorem mirStep_call_nonSelectIntrinsic_fail {body cur : CapturedMir} {s : Machi
         { defPath := defPath, typeArgs := typeArgs, fnSig := none, isIndirect := false }
         cur.localDecls cur.layouts argOps argVals locals' destination targetBb =
       MirStepNode.fail fk)
-    (hNotMem : kind ≠ .copyNonOverlapping ∧ kind ≠ .writeBytes := by constructor <;> intro h <;> cases h) :
+    (hNotMem : kind ≠ .copyNonOverlapping ∧ kind ≠ .writeBytes := by constructor <;> intro h <;> cases h)
+    (hNotStateful : isStatefulOrAbortingIntrinsicKind kind = false := by decide) :
     stepMirFn body s = MirStepNode.fail fk ∧ mirStep body s = .fault := by
   have hStep : stepMirFn body s = MirStepNode.fail fk :=
     (stepMirFn_call_nonSelectIntrinsic hCur hPhase hBb hEnd hTerm hCallee hArgs hNoOverride
-      hNoExact hKind hNonSelect hNotMem).trans hFail
+      hNoExact hKind hNonSelect hNotMem hNotStateful).trans hFail
   exact ⟨hStep, mirStep_of_stepMirFn_fail hStep⟩
 
 /-- **`mirStep_call_nonSelectIntrinsic_write_local`**: an intrinsic-level return write
@@ -16624,7 +16863,8 @@ theorem mirStep_call_nonSelectIntrinsic_write_local {body cur : CapturedMir} {s 
     (hSlot : get? locals' dstLoc = some slot)
     (hLive : slotLive slot = true)
     (hSet : set? locals' dstLoc (.init retVal) = some updatedLocals)
-    (hNotMem : kind ≠ .copyNonOverlapping ∧ kind ≠ .writeBytes := by constructor <;> intro h <;> cases h) :
+    (hNotMem : kind ≠ .copyNonOverlapping ∧ kind ≠ .writeBytes := by constructor <;> intro h <;> cases h)
+    (hNotStateful : isStatefulOrAbortingIntrinsicKind kind = false := by decide) :
     let s' : MachineState :=
       { frame := { s.frame with blockIdx := targetBb, stmtIdx := 0, locals := updatedLocals }
         memory :=
@@ -16638,7 +16878,7 @@ theorem mirStep_call_nonSelectIntrinsic_write_local {body cur : CapturedMir} {s 
   intro s'
   have hStep : stepMirFn body s = MirStepNode.step s' := by
     rw [stepMirFn_call_nonSelectIntrinsic hCur hPhase hBb hEnd hTerm hCallee hArgs hNoOverride
-      hNoExact hKind hNonSelect hNotMem, hEval,
+      hNoExact hKind hNonSelect hNotMem hNotStateful, hEval,
       writeIntrinsicReturn_local s locals' updatedLocals dstLoc slot targetBb retVal hSlot hLive
         hSet]
   obtain ⟨hMir, hWp, hConv⟩ := mirStep_and_wp_of_stepMirFn_step hStep

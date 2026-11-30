@@ -12726,8 +12726,202 @@ theorem evalNonSelectIntrinsicCall_cases
   | alignOfVal =>
     exact evalAlignOfValIntrinsicCall_cases target bodyLocalDecls bodyLayouts
       argOps argVals locals' destination targetBb
-  | copyNonOverlapping | writeBytes =>
+  | copyNonOverlapping | writeBytes | assertInhabited | assertZeroValid
+  | assertMemUninitializedValid | discriminantValue | abortImmediate =>
     exact Or.inr (Or.inr fun _ => rfl)
+  | sizeOf =>
+    cases argVals with
+    | cons _ _ => exact Or.inr (Or.inl ⟨.ub, fun _ => rfl⟩)
+    | nil =>
+      cases hTy : intrinsicSingleTypeArg? target with
+      | none => exact Or.inr (Or.inr fun _ => by simp only [evalNonSelectIntrinsicCall, hTy])
+      | some ty =>
+        cases hN : evalNullaryOp locals' .sizeOf { kind := ty, layoutIdx := 0 } emptyMemory bodyLocalDecls bodyLayouts with
+        | ub => exact Or.inr (Or.inl ⟨.ub, fun _ => by simp only [evalNonSelectIntrinsicCall, hTy, intrinsicNullaryQueryStep, hN]⟩)
+        | unsupported => exact Or.inr (Or.inr fun _ => by simp only [evalNonSelectIntrinsicCall, hTy, intrinsicNullaryQueryStep, hN])
+        | ok v _ _ =>
+          cases v with
+          | scalar sc => exact Or.inl ⟨.scalar sc, fun _ => by simp only [evalNonSelectIntrinsicCall, hTy, intrinsicNullaryQueryStep, hN]⟩
+          | _ => exact Or.inr (Or.inr fun _ => by simp only [evalNonSelectIntrinsicCall, hTy, intrinsicNullaryQueryStep, hN])
+  | alignOf =>
+    cases argVals with
+    | cons _ _ => exact Or.inr (Or.inl ⟨.ub, fun _ => rfl⟩)
+    | nil =>
+      cases hTy : intrinsicSingleTypeArg? target with
+      | none => exact Or.inr (Or.inr fun _ => by simp only [evalNonSelectIntrinsicCall, hTy])
+      | some ty =>
+        cases hN : evalNullaryOp locals' .alignOf { kind := ty, layoutIdx := 0 } emptyMemory bodyLocalDecls bodyLayouts with
+        | ub => exact Or.inr (Or.inl ⟨.ub, fun _ => by simp only [evalNonSelectIntrinsicCall, hTy, intrinsicNullaryQueryStep, hN]⟩)
+        | unsupported => exact Or.inr (Or.inr fun _ => by simp only [evalNonSelectIntrinsicCall, hTy, intrinsicNullaryQueryStep, hN])
+        | ok v _ _ =>
+          cases v with
+          | scalar sc => exact Or.inl ⟨.scalar sc, fun _ => by simp only [evalNonSelectIntrinsicCall, hTy, intrinsicNullaryQueryStep, hN]⟩
+          | _ => exact Or.inr (Or.inr fun _ => by simp only [evalNonSelectIntrinsicCall, hTy, intrinsicNullaryQueryStep, hN])
+  | offsetOf =>
+    cases argVals with
+    | nil => exact Or.inr (Or.inl ⟨.ub, fun _ => rfl⟩)
+    | cons a rest =>
+      cases a with
+      | scalar varSc =>
+        cases rest with
+        | nil => exact Or.inr (Or.inl ⟨.ub, fun _ => rfl⟩)
+        | cons b rest2 =>
+          cases b with
+          | scalar fldSc =>
+            cases rest2 with
+            | cons _ _ => exact Or.inr (Or.inl ⟨.ub, fun _ => rfl⟩)
+            | nil =>
+              cases hW : Bool.and (Nat.beq varSc.sizeBytes 4) (Nat.beq fldSc.sizeBytes 4) with
+              | false => exact Or.inr (Or.inl ⟨.ub, fun _ => by simp only [evalNonSelectIntrinsicCall, hW]⟩)
+              | true =>
+                cases hTy : intrinsicSingleTypeArg? target with
+                | none => exact Or.inr (Or.inr fun _ => by simp only [evalNonSelectIntrinsicCall, hW, hTy])
+                | some ty =>
+                  cases hN : evalNullaryOp locals' (.offsetOf ((varSc.bits, fldSc.bits) :: .nil)) { kind := ty, layoutIdx := 0 } emptyMemory bodyLocalDecls bodyLayouts with
+                  | ub => exact Or.inr (Or.inl ⟨.ub, fun _ => by simp only [evalNonSelectIntrinsicCall, hW, hTy, intrinsicNullaryQueryStep, hN]⟩)
+                  | unsupported => exact Or.inr (Or.inr fun _ => by simp only [evalNonSelectIntrinsicCall, hW, hTy, intrinsicNullaryQueryStep, hN])
+                  | ok v _ _ =>
+                    cases v with
+                    | scalar sc => exact Or.inl ⟨.scalar sc, fun _ => by simp only [evalNonSelectIntrinsicCall, hW, hTy, intrinsicNullaryQueryStep, hN]⟩
+                    | _ => exact Or.inr (Or.inr fun _ => by simp only [evalNonSelectIntrinsicCall, hW, hTy, intrinsicNullaryQueryStep, hN])
+          | _ => exact Or.inr (Or.inl ⟨.ub, fun _ => rfl⟩)
+      | _ => exact Or.inr (Or.inl ⟨.ub, fun _ => rfl⟩)
+  | variantCount =>
+    cases argVals with
+    | cons _ _ => exact Or.inr (Or.inl ⟨.ub, fun _ => rfl⟩)
+    | nil =>
+      cases hTy : intrinsicSingleTypeArg? target with
+      | none => exact Or.inr (Or.inr fun _ => by simp only [evalNonSelectIntrinsicCall, hTy])
+      | some ty =>
+        cases hVc : intrinsicVariantCount? ty with
+        | none => exact Or.inr (Or.inr fun _ => by simp only [evalNonSelectIntrinsicCall, hTy, hVc])
+        | some n => exact Or.inl ⟨.scalar ⟨n, layoutPointerBytes bodyLayouts⟩, fun _ => by simp only [evalNonSelectIntrinsicCall, hTy, hVc]⟩
+  | needsDrop =>
+    cases argVals with
+    | cons _ _ => exact Or.inr (Or.inl ⟨.ub, fun _ => rfl⟩)
+    | nil =>
+      cases hTy : intrinsicSingleTypeArg? target with
+      | none => exact Or.inr (Or.inr fun _ => by simp only [evalNonSelectIntrinsicCall, hTy])
+      | some ty =>
+        cases hNd : intrinsicNeedsDrop? ty with
+        | none => exact Or.inr (Or.inr fun _ => by simp only [evalNonSelectIntrinsicCall, hTy, hNd])
+        | some b => exact Or.inl ⟨.scalar (boolToScalar b), fun _ => by simp only [evalNonSelectIntrinsicCall, hTy, hNd]⟩
+  | floatToIntUnchecked =>
+    cases argVals with
+    | nil => exact Or.inr (Or.inl ⟨.ub, fun _ => rfl⟩)
+    | cons a rest =>
+      cases a with
+      | scalar sc =>
+        cases rest with
+        | cons _ _ => exact Or.inr (Or.inl ⟨.ub, fun _ => rfl⟩)
+        | nil =>
+          cases hTys : intrinsicFloatToIntTypes? target bodyLocalDecls bodyLayouts argOps destination with
+          | none => exact Or.inr (Or.inr fun _ => by simp only [evalNonSelectIntrinsicCall, evalFloatToIntUncheckedStep, hTys])
+          | some p =>
+            rcases p with ⟨srcTy, dstTy⟩
+            cases hFmt : ieeeFormatOfTy? { kind := srcTy, layoutIdx := 0 } with
+            | none => exact Or.inr (Or.inr fun _ => by simp only [evalNonSelectIntrinsicCall, evalFloatToIntUncheckedStep, hTys, hFmt])
+            | some fmt =>
+              cases hTgt : floatIntTargetOfTy? { kind := dstTy, layoutIdx := 0 } with
+              | none => exact Or.inr (Or.inr fun _ => by simp only [evalNonSelectIntrinsicCall, evalFloatToIntUncheckedStep, hTys, hFmt, hTgt])
+              | some tgt =>
+                have hCond :
+                    (∀ st, evalNonSelectIntrinsicCall .floatToIntUnchecked st target bodyLocalDecls bodyLayouts
+                        argOps [Value.scalar sc] locals' destination targetBb = .fail .ub) ∨
+                    (∀ st, evalNonSelectIntrinsicCall .floatToIntUnchecked st target bodyLocalDecls bodyLayouts
+                        argOps [Value.scalar sc] locals' destination targetBb =
+                      writeIntrinsicScalarResult st locals' destination targetBb
+                        (evalFloatToIntUncheckedScalar? fmt sc.bits tgt (floatPtrWidthOfLayouts bodyLayouts))) := by
+                  cases hW : Nat.beq sc.sizeBytes fmt.byteWidth with
+                  | false =>
+                    exact Or.inl fun st => by
+                      simp only [evalNonSelectIntrinsicCall, evalFloatToIntUncheckedStep, hTys, hFmt, hTgt, hW, Bool.false_and]
+                  | true =>
+                    have hDst :
+                        (∀ st, evalNonSelectIntrinsicCall .floatToIntUnchecked st target bodyLocalDecls bodyLayouts
+                            argOps [Value.scalar sc] locals' destination targetBb = .fail .ub) ∨
+                        (∀ st, evalNonSelectIntrinsicCall .floatToIntUnchecked st target bodyLocalDecls bodyLayouts
+                            argOps [Value.scalar sc] locals' destination targetBb =
+                          match
+                            (match argOps with
+                             | srcOp :: .nil =>
+                               match operandTy bodyLocalDecls bodyLayouts srcOp with
+                               | .some opTy => rigidTyEq opTy.kind srcTy
+                               | .none => true
+                             | _ => true) with
+                          | false => .fail .ub
+                          | true =>
+                            writeIntrinsicScalarResult st locals' destination targetBb
+                              (evalFloatToIntUncheckedScalar? fmt sc.bits tgt (floatPtrWidthOfLayouts bodyLayouts))) := by
+                      cases hPl : placeTyResolved bodyLocalDecls bodyLayouts destination with
+                      | none =>
+                        exact Or.inr fun st => by
+                          dsimp only [evalNonSelectIntrinsicCall, evalFloatToIntUncheckedStep]
+                          rw [hTys]; dsimp only; rw [hFmt, hTgt]; dsimp only
+                          rw [hW, hPl]; dsimp only
+                          rcases argOps with _ | ⟨srcOp, _ | ⟨_, _⟩⟩
+                          · rfl
+                          · dsimp only
+                            cases operandTy bodyLocalDecls bodyLayouts srcOp with
+                            | none => rfl
+                            | some opTy => dsimp only; cases rigidTyEq opTy.kind srcTy <;> rfl
+                          · rfl
+                      | some destPlaceTy =>
+                        cases hDeq : rigidTyEq destPlaceTy.kind dstTy with
+                        | false =>
+                          exact Or.inl fun st => by
+                            simp only [evalNonSelectIntrinsicCall, evalFloatToIntUncheckedStep, hTys, hFmt, hTgt, hW, hPl, hDeq, Bool.and_false]
+                        | true =>
+                          exact Or.inr fun st => by
+                            dsimp only [evalNonSelectIntrinsicCall, evalFloatToIntUncheckedStep]
+                            rw [hTys]; dsimp only; rw [hFmt, hTgt]; dsimp only
+                            rw [hW, hPl]; dsimp only; rw [hDeq]
+                            rcases argOps with _ | ⟨srcOp, _ | ⟨_, _⟩⟩
+                            · rfl
+                            · dsimp only
+                              cases operandTy bodyLocalDecls bodyLayouts srcOp with
+                              | none => rfl
+                              | some opTy => dsimp only; cases rigidTyEq opTy.kind srcTy <;> rfl
+                            · rfl
+                    rcases hDst with hUb | hSrcMatch
+                    · exact Or.inl hUb
+                    · cases hSrc :
+                        (match (generalizing := false) argOps with
+                         | srcOp :: .nil =>
+                           match operandTy bodyLocalDecls bodyLayouts srcOp with
+                           | .some opTy => rigidTyEq opTy.kind srcTy
+                           | .none => true
+                         | _ => true) with
+                      | false =>
+                        exact Or.inl fun st => by
+                          rw [hSrcMatch]
+                          rcases argOps with _ | ⟨srcOp, _ | ⟨_, _⟩⟩
+                          · cases hSrc
+                          · dsimp only at hSrc ⊢
+                            cases hOp : operandTy bodyLocalDecls bodyLayouts srcOp with
+                            | none => rw [hOp] at hSrc; cases hSrc
+                            | some _ => rw [hOp] at hSrc; dsimp only at hSrc ⊢; rw [hSrc]
+                          · cases hSrc
+                      | true =>
+                        exact Or.inr fun st => by
+                          rw [hSrcMatch]
+                          rcases argOps with _ | ⟨srcOp, _ | ⟨_, _⟩⟩
+                          · rfl
+                          · dsimp only at hSrc ⊢
+                            cases hOp : operandTy bodyLocalDecls bodyLayouts srcOp with
+                            | none => rfl
+                            | some _ => rw [hOp] at hSrc; dsimp only at hSrc ⊢; rw [hSrc]
+                          · rfl
+                rcases hCond with hUb | hOk
+                · exact Or.inr (Or.inl ⟨.ub, fun st => hUb st⟩)
+                · cases hRes : evalFloatToIntUncheckedScalar? fmt sc.bits tgt (floatPtrWidthOfLayouts bodyLayouts) with
+                  | none =>
+                    exact Or.inr (Or.inl ⟨.ub, fun st => by
+                      dsimp only; rw [hOk]; dsimp only [writeIntrinsicScalarResult]; rw [hRes]⟩)
+                  | some retSc =>
+                    exact Or.inl ⟨.scalar retSc, fun st => by
+                      dsimp only; rw [hOk]; dsimp only [writeIntrinsicScalarResult]; rw [hRes]⟩
+      | _ => exact Or.inr (Or.inl ⟨.ub, fun _ => rfl⟩)
 
 theorem writePlaceValue_deref_nil_borrows
     (locals : List LocalSlot) (loc : Local) (tl : List ProjectionElem)

@@ -2540,7 +2540,10 @@ theorem evalTerminatorSymTree_diverging_extCall
       .none)
     (h_not_unreach : isUnreachableCallTarget resolvedTarget.defPath = false)
     (h_not_abort : isAbortingPanicDefPath resolvedTarget.defPath = false)
-    (h_not_unwind : isUnwindingPanicDefPath resolvedTarget.defPath = false) :
+    (h_not_unwind : isUnwindingPanicDefPath resolvedTarget.defPath = false)
+    (h_not_div_intr :
+      evalDivergingRustIntrinsic? resolvedTarget currentBody.localDecls currentBody.layouts argVals =
+        .none) :
     evalTerminatorSymTree
       s
       { kind := .call func argOps destination .none unwind, span := span }
@@ -2561,7 +2564,7 @@ theorem evalTerminatorSymTree_diverging_extCall
   dsimp only []
   cases resolvedTarget.isIndirect
   · dsimp only []
-    rw [h_not_unreach, h_not_abort, h_not_unwind]
+    rw [h_not_unreach, h_not_abort, h_not_unwind, h_not_div_intr]
   · rfl
 
 /--
