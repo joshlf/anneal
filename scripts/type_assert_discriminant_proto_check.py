@@ -47,6 +47,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -1471,6 +1472,141 @@ def check_zerocopy(repo: Path, override: str | None, rev: str, skip: bool) -> di
 
 
 # --------------------------------------------------------------------------
+# Optional empirical probe against the pinned rustc
+# --------------------------------------------------------------------------
+
+# Each case runs in its own process: a failing assertion is `panic_nounwind`,
+# which aborts. (case, Rust statement, outcome by default, outcome under
+# `-Zstrict-init-checks`). The expected outcomes are the classes the Lean test
+# derives (`assert_*_outcomes`, `lax_check_of_an_enum_sees_only_its_tag`).
+RUSTC_ASSERT_CASES: list[tuple[str, str, str, str]] = [
+    ("zeroed Result<NonZero<u8>, NonZero<u8>>", "zeroed::<Result<NonZeroU8, NonZeroU8>>()",
+     "returns", "aborts"),
+    ("zeroed LargeZeroBad", "zeroed::<LargeZeroBad>()", "returns", "aborts"),
+    ("zeroed (u32, NonZero<u8>)", "zeroed::<(u32, NonZeroU8)>()", "aborts", "aborts"),
+    ("zeroed [NonZero<u8>; 1]", "zeroed::<[NonZeroU8; 1]>()", "returns", "aborts"),
+    ("zeroed NonZeroEnum", "zeroed::<NonZeroEnum>()", "aborts", "aborts"),
+    ("zeroed Neg16", "zeroed::<Neg16>()", "returns", "aborts"),
+    ("zeroed bool", "zeroed::<bool>()", "returns", "returns"),
+    ("zeroed char", "zeroed::<char>()", "returns", "returns"),
+    ("zeroed Option<NonNull<u32>>", "zeroed::<Option<NonNull<u32>>>()", "returns", "returns"),
+    ("zeroed &()", "zeroed::<&()>()", "aborts", "aborts"),
+    ("uninitialized Option<&u32>", "uninitialized::<Option<&u32>>()", "returns", "aborts"),
+    ("uninitialized &()", "uninitialized::<&()>()", "returns", "aborts"),
+    ("uninitialized &Align64Zst", "uninitialized::<&Align64Zst>()", "aborts", "aborts"),
+    ("uninitialized u8", "uninitialized::<u8>()", "returns", "aborts"),
+    ("uninitialized MaybeUninit<u8>", "uninitialized::<MaybeUninit<u8>>()", "returns", "returns"),
+    ("uninitialized char", "uninitialized::<char>()", "aborts", "aborts"),
+    ("uninitialized Result<NonZero<u8>, NonZero<u8>>",
+     "uninitialized::<Result<NonZeroU8, NonZeroU8>>()", "returns", "aborts"),
+    ("assume_init &!", "MaybeUninit::<&!>::uninit().assume_init()", "returns", "returns"),
+    ("assume_init (u8, !)", "MaybeUninit::<(u8, !)>::uninit().assume_init()", "aborts", "aborts"),
+]
+# (expression printed by the probe, value in the prototype's type table).
+RUSTC_LAYOUT_FACTS: list[tuple[str, int]] = [
+    ("offset_of!((u8, Guarded), 0)", 0),
+    ("offset_of!((u8, Guarded), 1)", 4),
+    ("offset_of!((u8, Guarded, u8), 0)", 4),
+    ("offset_of!((u8, Guarded, u8), 1)", 0),
+    ("offset_of!((u8, Guarded, u8), 2)", 5),
+    ("size_of::<NeverWithByte>()", 1),
+    ("offset_of!(NeverWithByte, B.1)", 1),
+    ("size_of::<AllAbsent>()", 0),
+    ("size_of::<LargeZeroBad>()", 24),
+    ("offset_of!(LargeZeroBad, A.0)", 1),
+    ("size_of::<Option<(u32, NonZeroU8)>>()", 8),
+    ("variant_count::<Option<!>>()", 2),
+    ("needs_drop::<Box<()>>() as usize", 1),
+    ("needs_drop::<[Guarded; 0]>() as usize", 0),
+]
+RUSTC_PROBE_PRELUDE = """#![feature(never_type, offset_of_enum, variant_count)]
+#![allow(dead_code, deprecated, invalid_value, unused_must_use)]
+use std::mem::{needs_drop, offset_of, size_of, uninitialized, variant_count, zeroed, MaybeUninit};
+use std::num::NonZeroU8;
+use std::ptr::NonNull;
+struct Guarded(u32);
+impl Drop for Guarded { fn drop(&mut self) {} }
+enum NeverWithByte { A(!), B(u8, !) }
+enum AllAbsent { A(!), B((), !) }
+enum LargeZeroBad { A(NonZeroU8, u64, u64), B(u8) }
+#[repr(u8)] enum NonZeroEnum { A = 1, B = 2 }
+#[repr(i16)] enum Neg16 { A = -2, B = 300, C = 7 }
+#[repr(align(64))] struct Align64Zst;
+"""
+
+
+def check_rustc_probe(toolchain: str) -> dict[str, Any]:
+    """Compile and run probes with `rustc +<toolchain>`: the outcome of each
+    validity assertion under the default and the strict check, and layout
+    facts the type table relies on."""
+    errors: list[str] = []
+    cases = "\n".join(
+        f"        {i} => {{ let _ = {stmt}; }}"
+        for i, (_, stmt, _, _) in enumerate(RUSTC_ASSERT_CASES)
+    )
+    facts = "\n".join(f'    println!("{{}}", {expr});' for expr, _ in RUSTC_LAYOUT_FACTS)
+    source = (
+        RUSTC_PROBE_PRELUDE
+        + "fn main() {\n"
+        + "    let arg = std::env::args().nth(1).unwrap();\n"
+        + '    if arg == "layout" {\n' + facts + "\n        return;\n    }\n"
+        + "    unsafe { match arg.parse::<u32>().unwrap() {\n"
+        + cases
+        + "\n        _ => {}\n    } }\n"
+        + '    println!("returned");\n}\n'
+    )
+    outcomes: list[dict[str, Any]] = []
+    layout: list[dict[str, Any]] = []
+    with tempfile.TemporaryDirectory() as tmp:
+        src = Path(tmp) / "probe.rs"
+        src.write_text(source, encoding="utf-8")
+        binaries = {}
+        for mode, flags in (("default", []), ("strict", ["-Zstrict-init-checks"])):
+            exe = Path(tmp) / f"probe_{mode}"
+            try:
+                proc = subprocess.run(
+                    ["rustc", f"+{toolchain}", "--edition", "2021", *flags, str(src),
+                     "-o", str(exe)],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False, timeout=300,
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                return {"ok": False, "errors": [f"cannot run rustc +{toolchain}: {exc!r}"]}
+            if proc.returncode != 0:
+                tail = proc.stderr.decode("utf-8", errors="replace").strip().splitlines()[-3:]
+                return {"ok": False, "errors": [f"probe does not compile ({mode}): {tail}"]}
+            binaries[mode] = exe
+
+        def run(exe: Path, arg: str) -> str:
+            proc = subprocess.run(
+                [str(exe), arg], stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
+                timeout=60,
+            )
+            return proc.stdout.decode("utf-8", errors="replace")
+
+        for i, (name, _, want_default, want_strict) in enumerate(RUSTC_ASSERT_CASES):
+            got = {
+                mode: ("returns" if "returned" in run(exe, str(i)) else "aborts")
+                for mode, exe in binaries.items()
+            }
+            outcomes.append({"case": name, **got})
+            if (got["default"], got["strict"]) != (want_default, want_strict):
+                errors.append(
+                    f"{name}: rustc gives default={got['default']} strict={got['strict']}, "
+                    f"the prototype expects default={want_default} strict={want_strict}"
+                )
+        values = run(binaries["default"], "layout").split()
+        padded = values + [""] * len(RUSTC_LAYOUT_FACTS)
+        for (expr, want), got_text in zip(RUSTC_LAYOUT_FACTS, padded):
+            layout.append({"expr": expr, "rustc": got_text, "table": want})
+            if got_text != str(want):
+                errors.append(f"{expr}: rustc gives {got_text!r}, the type table has {want}")
+    return {
+        "ok": not errors, "errors": errors, "notes": [], "toolchain": toolchain,
+        "assertions": outcomes, "layout": layout,
+    }
+
+
+# --------------------------------------------------------------------------
 # Prototype test audit
 # --------------------------------------------------------------------------
 
@@ -1668,6 +1804,18 @@ def render(result: dict[str, Any]) -> str:
             ]
             out.append(f"    {required}: {', '.join(cells) if cells else 'no occurrences'}")
 
+    if "rustc_probe" in checks:
+        header("rustc_probe", "Empirical probe against the pinned rustc (--rustc-probe)")
+        r = checks["rustc_probe"]
+        if "assertions" in r:
+            disagreeing = sum(1 for e in r["errors"] if "rustc gives default" in e)
+            agreed = len(r["assertions"]) - disagreeing
+            out.append(
+                f"    {r['toolchain']}: {agreed}/{len(r['assertions'])} assertion cases and "
+                f"{sum(1 for x in r['layout'] if x['rustc'] == str(x['table']))}/"
+                f"{len(r['layout'])} layout facts agree with the prototype"
+            )
+
     header("proto", "Prototype Lean test audit")
     p = checks["proto"]
     if "theorem_count" in p:
@@ -1703,6 +1851,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--base-ref", default="origin/unstable", help="ref the isolated directories must match"
     )
+    parser.add_argument(
+        "--rustc-probe",
+        action="store_true",
+        help="also compile and run probes with the pinned rustc (off by default)",
+    )
+    parser.add_argument(
+        "--rustc-toolchain",
+        default=None,
+        help="toolchain for --rustc-probe (default: the channel in rust-toolchain.toml)",
+    )
     args = parser.parse_args(argv)
 
     repo = Path(args.repo_root) if args.repo_root else Path(__file__).resolve().parent.parent
@@ -1712,6 +1870,14 @@ def main(argv: list[str] | None = None) -> int:
         "zerocopy": check_zerocopy(repo, args.zerocopy_repo, args.zerocopy_rev, args.skip_zerocopy),
         "proto": check_proto(repo),
     }
+    if args.rustc_probe:
+        toolchain = args.rustc_toolchain
+        if toolchain is None:
+            pinned = re.search(
+                r'^channel\s*=\s*"([^"]+)"', read_text(repo / "rust-toolchain.toml"), re.M
+            )
+            toolchain = pinned.group(1) if pinned else "nightly"
+        checks["rustc_probe"] = check_rustc_probe(toolchain)
     result = {
         "ok": all(check["ok"] for check in checks.values()),
         "target_intrinsics": TARGET_INTRINSICS,
