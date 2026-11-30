@@ -2363,6 +2363,7 @@ run_cmd do
     return seen
   let lmReach := defReachFrom (ns ++ `lmTadObserve)
   let valReach := defReachFrom (ns ++ `lmTadValidateFill)
+  let livePtrReach := defReachFrom (ns ++ `lmTadValidateLivePtr)
   for req in [
       `Miri.Interpreter.Intrinsics.eval,
       `Miri.Interpreter.readImmediate,
@@ -2389,8 +2390,14 @@ run_cmd do
       `Miri.Interpreter.readImmediate] do
     unless valReach.contains req do
       throwError "execution-path reachability failure: lmTadValidateFill does not reach {req}"
-  -- 3. Anti-contamination: `lmTadObserve` & `lmTadValidateFill` MUST NOT reference
-  --    `tadExpectedV06*`, `tadTrustedObserve`, `tadClassOf`, `lmGateIdx`, or Trusted `stepMirFn`!
+  for req in [
+      `Miri.Memory.Allocation.writeScalar,
+      `Miri.Interpreter.ValidityVisitor.visit,
+      `Miri.Memory.Validity.checkScalar] do
+    unless livePtrReach.contains req do
+      throwError "execution-path reachability failure: lmTadValidateLivePtr does not reach {req}"
+  -- 3. Anti-contamination: `lmTadObserve`, `lmTadValidateFill`, & `lmTadValidateLivePtr` MUST NOT
+  --    reference `tadExpectedV06*`, `tadTrustedObserve`, `tadClassOf`, `lmGateIdx`, or Trusted `stepMirFn`!
   for forbidden in [
       `Anneal.Mir.TypeAssertDiscriminantBundle.tadExpectedV06,
       `Anneal.Mir.TypeAssertDiscriminantBundle.tadExpectedV06Basic,
@@ -2405,6 +2412,8 @@ run_cmd do
       throwError "anti-contamination violation: lmTadObserve references forbidden {forbidden}"
     if valReach.contains forbidden then
       throwError "anti-contamination violation: lmTadValidateFill references forbidden {forbidden}"
+    if livePtrReach.contains forbidden then
+      throwError "anti-contamination violation: lmTadValidateLivePtr references forbidden {forbidden}"
   -- Causal controls / expected-reason tables / raw-error extractors are evidence only and must never feed the observer.
   for forbidden in [ns ++ `tadSetupCase63Control, ns ++ `tadCase63ProtectedDisabled,
       ns ++ `lmAssertSplitReasonOk, ns ++ `lmAssertSplitValidControl?, ns ++ `lmAssertSplitNonVacuous,

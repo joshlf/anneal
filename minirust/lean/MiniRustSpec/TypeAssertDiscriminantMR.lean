@@ -528,19 +528,22 @@ def mrLocalTySizeM {M : Type} [Memory M] [MemoryOps M] (m : Machine M) (loc : Na
     | .error _ => none
   | .error _ => none
 
-/-- Decode the outcome locals. For a scalar result the reported width is cross-checked against the
-MiniRust-computed size of the declared type of the result local `2` (the `discriminant_value`
-destination type): a fixture whose width literal disagrees with its own MiniRust type fails closed
-(`.unsupported`), so no width can be hand-tuned to the expected table. -/
+/-- Decode the outcome locals. For a unit result (`tag = 0`), locals `2` and `3` must remain `0`.
+For a scalar result (`tag = 1`), the reported width is cross-checked against the MiniRust-computed
+size of the declared type of the result local `2` (the `discriminant_value` destination type): any
+width disagreement or malformed tag returns `.specPanic` (`mrTadToVerdict = none`, NEVER
+`.unsupported`), so a broken fixture or fuel exhaustion can never masquerade as an honest
+fail-closed `.unsupported` boundary. -/
 def mrDecodeObsM {M : Type} [Memory M] [MemoryOps M] (m : Machine M) : MrTadObs :=
   match mrReadIntM m 1 with
-  | some 0 => .okUnit
+  | some 0 =>
+    if mrReadIntM m 2 == some 0 && mrReadIntM m 3 == some 0 then .okUnit else .specPanic
   | some 1 =>
     match mrReadIntM m 2, mrReadIntM m 3, mrLocalTySizeM m 2 with
     | some v, some w, some n =>
-      if 0 ≤ w ∧ w.toNat = n then .okScalar (tadNormalizeBits v n) n else .unsupported
-    | _, _, _ => .unsupported
-  | _ => .unsupported
+      if 0 ≤ w ∧ w.toNat = n then .okScalar (tadNormalizeBits v n) n else .specPanic
+    | _, _, _ => .specPanic
+  | _ => .specPanic
 
 /-- Exact stage recorded by `mrCheckValidityRawM` when evaluating a validity-assertion cell,
 pinning whether MiniRust rejected bytes during `Type.decodeM` (`none`), rejected a decoded value
@@ -569,7 +572,7 @@ def mrRunRawM {M : Type} [Memory M] [MemoryOps M] (params : Memory.Params M)
     match runToStopM fuel m0 with
     | .error (.machineStop, mF) => { obs := mrDecodeObsM mF, stop? := some .machineStop }
     | .error (s, _) => { obs := mrObsOfStop s, stop? := some s }
-    | .ok _ => { obs := .unsupported, stop? := none }
+    | .ok _ => { obs := .specPanic, stop? := none }
 
 def mrRunM {M : Type} [Memory M] [MemoryOps M] (params : Memory.Params M)
     (prog : Program) (fuel : Nat := 120) : MrTadObs :=
@@ -938,17 +941,21 @@ theorem mrProg57WidthControl_canonical : mrProg57WidthControl 1 = mrProg57 := rf
 /-- **Scalar widths come from MiniRust types, not harness literals**: the reported width of a
 scalar observation is the MiniRust-computed size of the declared result type (`i8` → `1` on case
 `57`, `isize` → `8` on case `65`, `i16` → `2` on case `60`), and a fixture whose width literal
-disagrees (`2` or `8` instead of `1` on case `57`) fails closed with `.unsupported` in BOTH modes. -/
+disagrees (`2` or `8` instead of `1` on case `57`) fails closed with `.specPanic`
+(`mrTadToVerdict = none`, never spoofing `.unsupported`) in BOTH modes. Also pins that fuel
+exhaustion (`fuel = 0`) returns `.specPanic` (`none`), never `.unsupported`. -/
 theorem mrTad_scalar_width_from_minirust_type :
     mrRun false (mrProg57WidthControl 1) = .okScalar 255 1 ∧
     mrRun true (mrProg57WidthControl 1) = .okScalar 255 1 ∧
-    mrRun false (mrProg57WidthControl 2) = .unsupported ∧
-    mrRun true (mrProg57WidthControl 2) = .unsupported ∧
-    mrRun false (mrProg57WidthControl 8) = .unsupported ∧
-    mrRun true (mrProg57WidthControl 8) = .unsupported ∧
+    mrRun false (mrProg57WidthControl 2) = .specPanic ∧
+    mrRun true (mrProg57WidthControl 2) = .specPanic ∧
+    mrRun false (mrProg57WidthControl 8) = .specPanic ∧
+    mrRun true (mrProg57WidthControl 8) = .specPanic ∧
+    mrTadToVerdict (mrRun true (mrProg57WidthControl 2)) = none ∧
+    mrRunM (M := BM) () mrUnitReturnProg 0 = .specPanic ∧
     mrRun false mrProg65 = .okScalar 1 8 ∧
     mrRun false mrProg60 = .okScalar 300 2 := by
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;> kernel_rfl
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;> kernel_rfl
 
 /-- Every MR-gated cell whose frozen verdict is UB in some mode (computed, not assumed: see
 `mrTad_ub_reason_locks_complete`). -/
@@ -1249,6 +1256,7 @@ run_cmd do
       `MiniRustSpec.Interp.evalTerminatorM,
       `MiniRustSpec.Interp.evalIntrinsicM,
       `MiniRustSpec.Interp.decodeDiscriminantM,
+      `MiniRustSpec.Interp.Type.layout,
       `MiniRustSpec.Interp.Type.decodeM,
       `MiniRustSpec.Interp.checkValueM,
       `MiniRustSpec.Interp.checkPtrM,
@@ -1281,7 +1289,8 @@ run_cmd do
       ns ++ `mrProg97, ns ++ `mrProg98, ns ++ `mrProg99, ns ++ `mrProg103,
       ns ++ `mrProg104, ns ++ `mrProg113, ns ++ `mrProg114,
       ns ++ `mrAbortDivProg, ns ++ `mrAbortRetProg, ns ++ `mrDivergingPassProg,
-      ns ++ `mrUnitReturnProg, ns ++ `mrTadExec, ns ++ `mrCheckValidityRawM, ns ++ `mrRunRawM] do
+      ns ++ `mrUnitReturnProg, ns ++ `mrLocalTySizeM, ns ++ `mrTadExec,
+      ns ++ `mrCheckValidityRawM, ns ++ `mrRunRawM] do
     unless mrReach.contains req do
       throwError "execution-path reachability failure: mrTadObserve does not reach {req}"
   -- Walker self-test: `mrTadToVerdict` does NOT reach `stepM`.

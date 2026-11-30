@@ -324,6 +324,7 @@ theorem zerocopy_fromZeros_newZeroed_tests (tb : Bool) :
     -- Aborting zero / uninhabited (Trusted + MR abort + LM F2 ValidityVisitor split)
     (tadTrustedObserve tb 26 = .returns .abort ∧ mrTadAuthority.verdict tb 26 = some (.returns .abort) ∧ lmCheckAssertSplitCell tb 26 = true) ∧
     (tadTrustedObserve tb 28 = .returns .abort ∧ mrTadAuthority.verdict tb 28 = some (.returns .abort) ∧ lmCheckAssertSplitCell tb 28 = true) ∧
+    (tadTrustedObserve tb 31 = .returns .abort ∧ mrTadAuthority.verdict tb 31 = some (.returns .abort) ∧ lmCheckAssertSplitCell tb 31 = true) ∧
     (tadTrustedObserve tb 35 = .returns .abort ∧ mrTadAuthority.verdict tb 35 = some (.returns .abort) ∧ lmCheckAssertSplitCell tb 35 = true) ∧
     (tadTrustedObserve tb 36 = .returns .abort ∧ mrTadAuthority.verdict tb 36 = some (.returns .abort) ∧ lmCheckAssertSplitCell tb 36 = true) ∧
     (tadTrustedObserve tb 37 = .returns .abort) ∧
@@ -346,6 +347,7 @@ theorem zerocopy_fromZeros_newZeroed_tests (tb : Bool) :
   refine ⟨⟨?_, ?_⟩, ⟨?_, ?_⟩, ⟨?_, ?_⟩, ⟨?_, ?_⟩, ⟨?_, ?_⟩, ⟨?_, ?_⟩, ⟨?_, ?_⟩, ⟨?_, ?_⟩,
     ⟨?_, ?_, lmTad_f2_assert_split_witness.1 tb 26 (by decide) rfl⟩,
     ⟨?_, ?_, lmTad_f2_assert_split_witness.1 tb 28 (by decide) rfl⟩,
+    ⟨?_, ?_, lmTad_f2_assert_split_witness.1 tb 31 (by decide) rfl⟩,
     ⟨?_, ?_, lmTad_f2_assert_split_witness.1 tb 35 (by decide) rfl⟩,
     ⟨?_, ?_, lmTad_f2_assert_split_witness.1 tb 36 (by decide) rfl⟩,
     ?_,
@@ -772,6 +774,7 @@ run_cmd do
   let lmUngated26 ← elabT (← `(lmTadObserveU true 26))
   let mrUngated74 ← elabT (← `(mrTadObserve false 74))
   let mrWidth57Bad ← elabT (← `(mrRun true (mrProg57WidthControl 2)))
+  let mrFuel0 ← elabT (← `(mrRunM (M := MiniRustSpec.Interp.BM) () mrUnitReturnProg 0))
   let lmDivSplit28 ← elabT (← `(lmCheckAssertSplitCellU true 28))
   let lmDivCall43 ← elabT (← `((tadEvalIntrinsicRawU ⟨LeanMiriSpec.HeapAllocAndWidePtrLM.lmInit false, none⟩
     "assert_zero_valid" #[tyRefU32] #[] layUnit none true).obs))
@@ -861,10 +864,14 @@ run_cmd do
         `lmDivCall43 lmObsTy lmDivCall43
         (mkConst (lmNs ++ `LmTadObs.okAbort))
         (mkConst (lmNs ++ `LmTadObs.ub)),
-      eqCtl "MR case-57 width literal 2 (disagreeing with MiniRust i8 size 1) forged as okScalar 255 2"
+      eqCtl "MR case-57 width literal 2 (disagreeing with MiniRust i8 size 1) forged as unsupported instead of specPanic"
         `mrWidth57Bad mrObsTy mrWidth57Bad
-        (mkApp2 (mkConst (mrNs ++ `MrTadObs.okScalar)) (mkNatLit 255) (mkNatLit 2))
-        (mkConst (mrNs ++ `MrTadObs.unsupported)) ]
+        (mkConst (mrNs ++ `MrTadObs.unsupported))
+        (mkConst (mrNs ++ `MrTadObs.specPanic)),
+      eqCtl "MR fuel-0 exhaustion on mrUnitReturnProg forged as unsupported instead of specPanic"
+        `mrFuel0 mrObsTy mrFuel0
+        (mkConst (mrNs ++ `MrTadObs.unsupported))
+        (mkConst (mrNs ++ `MrTadObs.specPanic)) ]
 
   let savedEnv ← getEnv
   let tryKernelAdd (d : Declaration) : CoreM (Option String) := do
@@ -899,7 +906,7 @@ run_cmd do
     | none => honestCount := honestCount + 1
     | some msg =>
       throwError "anti-forgery FAILURE: kernel rejected honest twin for {label}: {msg}"
-  unless rejectedCount ≥ 45 && rejectedCount == honestCount do
+  unless rejectedCount ≥ 46 && rejectedCount == honestCount do
     throwError "anti-forgery audit vacuous: rejected={rejectedCount}, honest={honestCount}"
 
   -- 2. MUTUAL 3-WAY IMPORT ISOLATION across Bundle, MR, and LM — over the full TRANSITIVE
@@ -957,6 +964,7 @@ run_cmd do
   let mrReach := defReachFrom (mrNs ++ `mrTadObserve)
   let lmReach := defReachFrom (lmNs ++ `lmTadObserve)
   let valReach := defReachFrom (lmNs ++ `lmTadValidateFill)
+  let livePtrReach := defReachFrom (lmNs ++ `lmTadValidateLivePtr)
   let bundleReach := defReachFrom (tNs ++ `tadUnifiedDualBundle)
   let assertBundleReach := defReachFrom (tNs ++ `tadAssertionDualBundle)
   let discrBundleReach := defReachFrom (tNs ++ `tadDiscriminantDualBundle)
@@ -966,7 +974,8 @@ run_cmd do
       ("MR", mrReach,
         [`MiniRustSpec.Interp.stepM, `MiniRustSpec.Interp.evalValueM,
          `MiniRustSpec.Interp.evalIntrinsicM, `MiniRustSpec.Interp.decodeDiscriminantM,
-         `MiniRustSpec.Interp.Type.decodeM, `MiniRustSpec.Interp.checkValueM,
+         `MiniRustSpec.Interp.Type.layout, `MiniRustSpec.Interp.Type.decodeM,
+         `MiniRustSpec.Interp.checkValueM, mrNs ++ `mrLocalTySizeM,
          `MiniRustSpec.Interp.TBM, `MiniRustSpec.Interp.BM]),
       ("LM", lmReach,
         [`Miri.Interpreter.Intrinsics.eval, `Miri.Interpreter.readImmediate,
@@ -976,6 +985,9 @@ run_cmd do
       ("LM Validity", valReach,
         [`Miri.Interpreter.ValidityVisitor.visit, `Miri.Memory.Validity.checkScalar,
          `Miri.Memory.checkPtrAlign, `Miri.Memory.isPtrMisaligned]),
+      ("LM Live-Ptr Validity", livePtrReach,
+        [`Miri.Memory.Allocation.writeScalar, `Miri.Interpreter.ValidityVisitor.visit,
+         `Miri.Memory.Validity.checkScalar]),
       ("Unified Bundle", bundleReach,
         [bNs ++ `mkTadDualBundle, mrNs ++ `mrTadAuthority, lmNs ++ `lmTadAuthority]),
       ("Assertion Bundle", assertBundleReach,
