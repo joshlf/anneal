@@ -8851,6 +8851,7 @@ def validate_export_ndjson_strict(
     all_decl_entries: list[tuple[str, int, tuple[tuple[str, str | int], ...], list[tuple[tuple[str, str | int], ...]], list[int]]] = []
     ctor_owners: dict[tuple[tuple[str, str | int], ...], tuple[tuple[str, str | int], ...]] = {}
     bool_records: dict[tuple[tuple[str, str | int], ...], tuple[str, int, dict[str, object]]] = {}
+    const_ref_lines: dict[tuple[tuple[str, str | int], ...], int] = {}
 
     def lock_dialect(wanted: str, lineno: int) -> None:
         nonlocal dialect
@@ -9178,8 +9179,12 @@ def validate_export_ndjson_strict(
     def _reject_const(token: str) -> object:
         raise _NonCanonicalJsonNumber(token)
 
+    stream_lf_terminated = text.endswith("\n")
     for lineno, raw_line in enumerate(raw_lines, 1):
-        line = raw_line[:-1] if raw_line.endswith("\r") else raw_line
+        # Only a CR immediately followed by LF is a line terminator; a CR at
+        # the very end of an unterminated final line is a bare CR.
+        lf_follows = lineno < len(raw_lines) or stream_lf_terminated
+        line = raw_line[:-1] if (raw_line.endswith("\r") and lf_follows) else raw_line
         if "\r" in line:
             add_finding("v3_embedded_cr", lineno, "embedded bare CR (`\\r`) inside NDJSON line")
             line = line.replace("\r", "")
@@ -9382,6 +9387,15 @@ def validate_export_ndjson_strict(
                 us = check_level_list(val["us"], lineno, "const.us")
                 if cnid is None or us is None:
                     continue
+                if us and names[cnid] in (_EXPORT_BOOL_EXACT, _EXPORT_BOOL_FALSE_EXACT, _EXPORT_BOOL_TRUE_EXACT):
+                    # `Bool`, `Bool.false`, and `Bool.true` are monomorphic:
+                    # a universe-instantiated reference is a forged constant
+                    # even when the export omits or forges the declaration.
+                    add_finding(
+                        "v1_export_bool_true_invariant", lineno,
+                        f"reference to monomorphic {_export_name_str(names[cnid])} carries {len(us)} universe argument(s)",
+                    )
+                const_ref_lines.setdefault(names[cnid], lineno)
                 exprs[eid] = ("const", cnid, us)
                 expr_has_unnorm_imax[eid] = any(level_has_unnorm_imax[u] for u in us)
                 expr_has_any_imax[eid] = any(level_has_any_imax[u] for u in us)
@@ -9613,6 +9627,18 @@ def validate_export_ndjson_strict(
             register_decl("quot", lineno, names[nid], payload, lparams, [ty])
             continue
 
+    # Closure: a `lean4export` stream carries the full dependency closure of
+    # its roots, so every referenced constant must be declared somewhere in
+    # the stream. Undeclared constants would let projections, constructor
+    # checks, and Bool provenance checks be evaded by simply omitting the
+    # declaration under scrutiny.
+    for cref, cline in const_ref_lines.items():
+        if cref not in declared_decls:
+            add_finding(
+                "v3_dangling_reference", cline,
+                f"constant {_export_name_str(cref)} is referenced but never declared in the export",
+            )
+
     # V1 completeness: if any of Bool / Bool.false / Bool.true is present, all
     # three must be declared cleanly.
     if bool_records:
@@ -9682,16 +9708,43 @@ def validate_export_ndjson_strict(
             return cur
         return cur
 
-    def collect_expr_subterms(roots: list[int], budget: int = 200000) -> set[int] | None:
+    # Global analysis work budget: every DAG walk below charges this shared
+    # budget, which is linear in the input size, so adversarial sharing (one
+    # huge subterm referenced by thousands of declarations) cannot drive the
+    # validator quadratic.  Exhaustion is a finding (fail closed).
+    work_limit = 4_000_000 + 64 * len(raw_lines)
+    work_used = 0
+    budget_reported = False
+
+    def charge(steps: int) -> bool:
+        nonlocal work_used, budget_reported
+        work_used += steps
+        if work_used <= work_limit:
+            return True
+        if not budget_reported:
+            budget_reported = True
+            add_finding(
+                "v3_analysis_budget_exceeded", 0,
+                f"semantic analysis exceeded its linear work budget ({work_limit} steps)",
+            )
+        return False
+
+    def collect_expr_subterms(
+        roots: list[int], budget: int = 200000, skip: set[int] | None = None,
+    ) -> set[int] | None:
+        """Distinct subterms reachable from `roots` (minus `skip`), or `None`
+        when the per-call or global work budget is exhausted."""
+        budget = min(budget, max(0, work_limit - work_used))
         visited: set[int] = set()
         stack = list(roots)
         steps = 0
         while stack:
             if steps >= budget:
+                charge(steps + 1)
                 return None
             steps += 1
             cur = stack.pop()
-            if cur in visited:
+            if cur in visited or (skip is not None and cur in skip):
                 continue
             visited.add(cur)
             node = exprs.get(cur)
@@ -9712,7 +9765,114 @@ def validate_export_ndjson_strict(
                 stack.append(node[3])
             elif k == "mdata":
                 stack.append(node[1])
+        if not charge(steps):
+            return None
         return visited
+
+    reduce_memo: dict[int, tuple[object, ...]] = {}
+    _REDUCE_FUEL = 4096
+
+    def reduce_head(eid: int) -> tuple[object, ...]:
+        """Weak-head reduce `eid` with a bounded Krivine machine.
+
+        Unfolds safe `def` values, beta-reduces applied lambdas, zeta-reduces
+        `let`, strips `mdata`, and reduces `proj` of constructor applications.
+        Loose bound variables of `eid` are reported relative to `eid`'s own
+        context. Returns one of:
+          ("const", name, nargs)  constant head applied to `nargs` arguments;
+          ("loose", k, nargs)     loose bound variable `k` applied to `nargs` args;
+          ("other",)              any other weak head normal form or stuck term;
+          ("mismatch", detail)    an inner projection hit a foreign constructor;
+          ("exhausted",)          fuel ran out (callers must fail closed).
+        """
+        hit = reduce_memo.get(eid)
+        if hit is not None:
+            return hit
+        # env: None | (closure, parent_env, length); closure: (eid, env).
+        term = eid
+        env: tuple[object, ...] | None = None
+        stack: list[tuple[int, object]] = []
+        frames: list[tuple[tuple[tuple[str, str | int], ...], int, list[tuple[int, object]]]] = []
+        result: tuple[object, ...] = ("exhausted",)
+        fuel = 0
+        fuel_cap = min(_REDUCE_FUEL, max(0, work_limit - work_used))
+        while fuel < fuel_cap:
+            fuel += 1
+            node = exprs.get(term)
+            if node is None:
+                result = ("other",)
+                break
+            k = node[0]
+            if k == "mdata":
+                term = node[1]
+                continue
+            if k == "app":
+                stack.append((node[2], env))
+                term = node[1]
+                continue
+            if k == "lam" and stack:
+                env = (stack.pop(), env, (env[2] if env is not None else 0) + 1)
+                term = node[3]
+                continue
+            if k == "letE":
+                env = ((node[3], env), env, (env[2] if env is not None else 0) + 1)
+                term = node[4]
+                continue
+            if k == "proj":
+                frames.append((names[node[1]], node[2], stack))
+                stack = []
+                term = node[3]
+                continue
+            if k == "bvar":
+                idx = node[1]
+                depth = env[2] if env is not None else 0
+                if idx < depth:
+                    cur_env = env
+                    for _ in range(idx):
+                        cur_env = cur_env[1]  # type: ignore[index]
+                    fuel += idx
+                    term, env = cur_env[0]  # type: ignore[index]
+                    continue
+                result = ("loose", idx - depth, len(stack)) if not frames else ("other",)
+                break
+            if k == "const":
+                cex = names[node[1]]
+                dent = defs.get(cex)
+                if dent is not None and dent[1].get("safety", "safe") == "safe":
+                    term = dent[1]["value"]
+                    env = None
+                    continue
+                if not frames:
+                    result = ("const", cex, len(stack))
+                    break
+                proj_ty, proj_idx, saved = frames.pop()
+                cent = ctors.get(cex)
+                if cent is None:
+                    result = ("other",)
+                    break
+                c_ind = names[cent[1]["induct"]]
+                if c_ind != proj_ty:
+                    result = (
+                        "mismatch",
+                        f"projection of {_export_name_str(proj_ty)} reduces onto constructor {_export_name_str(cex)}",
+                    )
+                    break
+                pos = cent[1]["numParams"] + proj_idx
+                if pos >= len(stack):
+                    result = ("other",)
+                    break
+                term, env = stack[len(stack) - 1 - pos]  # type: ignore[assignment]
+                stack = saved
+                continue
+            if frames and (k == "natVal" or (k == "strVal" and frames[-1][0] != (("str", "String"),))):
+                result = ("mismatch", f"projection of {_export_name_str(frames[-1][0])} applied to a {k} literal")
+                break
+            result = ("other",)
+            break
+        if not charge(fuel + 1):
+            result = ("exhausted",)
+        reduce_memo[eid] = result
+        return result
 
     def is_type_former_def(ex: tuple[tuple[str, str | int], ...]) -> bool:
         entry = defs.get(ex)
@@ -9740,7 +9900,9 @@ def validate_export_ndjson_strict(
                 cur = defs[cex][1]["value"]
                 continue
             return False
-        return False
+        # Over-approximate on exhaustion: treating a def as a possible type
+        # former only widens the nested-container walk (never a false accept).
+        return True
 
     type_former_defs: set[tuple[tuple[str, str | int], ...]] = {
         ex for ex in defs if is_type_former_def(ex)
@@ -9749,18 +9911,20 @@ def validate_export_ndjson_strict(
     # Build transitive set of polymorphic defs whose type/value mentions imax.
     imax_defs: set[tuple[tuple[str, str | int], ...]] = set()
     def_callers: dict[tuple[tuple[str, str | int], ...], list[tuple[tuple[str, str | int], ...]]] = {}
-    for dex, (_, dpay) in defs.items():
+    for dex, (dline, dpay) in defs.items():
         if not dpay["levelParams"]:
             continue
         ty_id, val_id = dpay["type"], dpay["value"]
         if expr_has_any_imax.get(ty_id, False) or expr_has_any_imax.get(val_id, False):
             imax_defs.add(dex)
         subs = collect_expr_subterms([ty_id, val_id])
-        if subs is not None:
-            for sid in subs:
-                for cname, _ in expr_const_refs.get(sid, ()):
-                    if cname in defs:
-                        def_callers.setdefault(cname, []).append(dex)
+        if subs is None:
+            add_finding("v4_unnormalized_imax_zero", dline, f"imax alias analysis of {_export_name_str(dex)} exhausted fuel")
+            continue
+        for sid in subs:
+            for cname, _ in expr_const_refs.get(sid, ()):
+                if cname in defs:
+                    def_callers.setdefault(cname, []).append(dex)
     work = list(imax_defs)
     while work:
         cur_d = work.pop()
@@ -9881,9 +10045,9 @@ def validate_export_ndjson_strict(
                     pending_nested.append((dom, False))
         seen_alias_defs: set[tuple[tuple[str, str | int], ...]] = set()
         reported_containers: set[tuple[tuple[str, str | int], ...]] = set()
-        nested_steps = 0
-        while pending_nested and nested_steps < 1024:
-            nested_steps += 1
+        # Every alias def is expanded at most once (`seen_alias_defs`), so the
+        # walk terminates; its cost is bounded by the global work budget.
+        while pending_nested:
             cur_eid, in_alias = pending_nested.pop()
             subs = collect_expr_subterms([cur_eid])
             if subs is None:
@@ -9901,7 +10065,9 @@ def validate_export_ndjson_strict(
                 if not in_alias:
                     arg_subs = collect_expr_subterms(args)
                     if arg_subs is None:
-                        continue
+                        add_finding("v2_nested_container_non_prefixed_ctor", lineno, "nested-container argument walk exhausted fuel")
+                        pending_nested.clear()
+                        break
                     mentions_block = any(
                         cn in all_set
                         for asid in arg_subs
@@ -9973,9 +10139,9 @@ def validate_export_ndjson_strict(
                 (e, {}) for e in (*doms, *ret_args)
             ]
             rec_seen: set[tuple[tuple[tuple[str, str | int], ...], tuple[int, ...]]] = set()
-            rec_steps = 0
-            while rec_pending and rec_steps < 1024:
-                rec_steps += 1
+            # `rec_seen` dedupes alias expansions; cost is bounded by the
+            # global work budget (exhaustion is a finding).
+            while rec_pending:
                 cur_e, pmap = rec_pending.pop()
                 subs = collect_expr_subterms([cur_e])
                 if subs is None:
@@ -10057,9 +10223,6 @@ def validate_export_ndjson_strict(
     decl_level_arity: dict[tuple[tuple[str, str | int], ...], int] = {
         ex: len(lps) for _, _, ex, lps, _ in all_decl_entries
     }
-    checked_proj_eids: set[int] = set()
-    checked_bound_proj_eids: set[int] = set()
-    checked_arity_eids: set[int] = set()
 
     def peel_lam_at_app(fn_eid: int) -> int | None:
         k = 0
@@ -10089,13 +10252,18 @@ def validate_export_ndjson_strict(
         ctor_ex: tuple[tuple[str, str | int], ...],
         ctor_ind: tuple[tuple[str, str | int], ...],
         body_eid: int,
-        budget: int = 8192,
+        budget: int = 65536,
     ) -> list[str]:
+        """Projections in `body_eid` whose scrutinee reduces to the bound
+        variable (de Bruijn 0 at entry) that holds a `ctor_ex` application."""
         issues: list[str] = []
         seen_bd: set[tuple[int, int]] = set()
         stack_bd: list[tuple[int, int]] = [(body_eid, 0)]
         steps = 0
-        while stack_bd and steps < budget:
+        while stack_bd:
+            if steps >= budget:
+                issues.append(f"bound-constructor projection walk for {_export_name_str(ctor_ex)} exhausted fuel")
+                break
             steps += 1
             cur_e, depth = stack_bd.pop()
             if (cur_e, depth) in seen_bd:
@@ -10107,9 +10275,10 @@ def validate_export_ndjson_strict(
             nk = node[0]
             if nk == "proj":
                 ty_ex = names[node[1]]
-                scrut = whnf_head(node[3], unfold_defs=True, limit=16)
-                snode = exprs.get(scrut)
-                if snode is not None and snode[0] == "bvar" and snode[1] == depth and ctor_ind != ty_ex:
+                red = reduce_head(node[3])
+                if red[0] == "exhausted":
+                    issues.append(f"projection scrutinee reduction of {_export_name_str(ty_ex)} exhausted fuel")
+                elif red[0] == "loose" and red[1] == depth and red[2] == 0 and ctor_ind != ty_ex:
                     issues.append(
                         f"projection of {_export_name_str(ty_ex)} applied to bound constructor {_export_name_str(ctor_ex)}"
                     )
@@ -10119,9 +10288,8 @@ def validate_export_ndjson_strict(
             elif nk == "app":
                 lam_body = peel_lam_at_app(node[1])
                 if lam_body is not None:
-                    arg_h = whnf_head(node[2], unfold_defs=True, limit=16)
-                    anode = exprs.get(arg_h)
-                    if anode is not None and anode[0] == "bvar" and anode[1] == depth:
+                    red = reduce_head(node[2])
+                    if red[0] == "loose" and red[1] == depth and red[2] == 0:
                         stack_bd.append((lam_body, 0))
                 stack_bd.append((node[1], depth))
                 stack_bd.append((node[2], depth))
@@ -10129,15 +10297,19 @@ def validate_export_ndjson_strict(
                 stack_bd.append((node[2], depth))
                 stack_bd.append((node[3], depth + 1))
             elif nk == "letE":
-                val_h = whnf_head(node[3], unfold_defs=True, limit=16)
-                vnode = exprs.get(val_h)
-                if vnode is not None and vnode[0] == "bvar" and vnode[1] == depth:
+                red = reduce_head(node[3])
+                if red[0] == "loose" and red[1] == depth and red[2] == 0:
                     stack_bd.append((node[4], 0))
                 stack_bd.append((node[2], depth))
                 stack_bd.append((node[3], depth))
                 stack_bd.append((node[4], depth + 1))
+        if not charge(steps):
+            issues.append("bound-constructor projection walk exceeded the global work budget")
         return issues
 
+    globally_walked: set[int] = set()
+    alias_seen: set[tuple[tuple[tuple[str, str | int], ...], tuple[tuple[bool, bool, bool], ...]]] = set()
+    zero_alias_apps: list[tuple[tuple[tuple[str, str | int], ...], list[int], dict[tuple[tuple[str, str | int], ...], tuple[bool, bool, bool]]]] = []
     for kind, lineno, decl_ex, lparams, root_eids in all_decl_entries:
         lp_set = frozenset(lparams)
         if any(expr_has_unnorm_imax.get(eid, False) for eid in root_eids):
@@ -10155,23 +10327,22 @@ def validate_export_ndjson_strict(
                 f"{kind} {_export_name_str(decl_ex)} references undeclared level parameter(s): {undecl}",
             )
 
-        subs = collect_expr_subterms(root_eids)
+        # Each expression node is analysed once, attributed to the first
+        # declaration that reaches it, keeping this pass linear in the DAG.
+        subs = collect_expr_subterms(root_eids, budget=work_limit, skip=globally_walked)
         if subs is None:
             add_finding("v3_malformed_decl_schema", lineno, f"{kind} {_export_name_str(decl_ex)} expression walk exhausted fuel")
-            continue
+            break
+        globally_walked.update(subs)
 
-        zero_alias_apps: list[tuple[tuple[tuple[str, str | int], ...], list[int], dict[tuple[tuple[str, str | int], ...], tuple[bool, bool, bool]]]] = []
         for sid in subs:
-            if sid not in checked_arity_eids:
-                checked_arity_eids.add(sid)
-                for cn, us in expr_const_refs.get(sid, ()):
-                    exp = decl_level_arity.get(cn)
-                    if exp is not None and len(us) != exp:
-                        add_finding(
-                            "v4_undeclared_level_param", lineno,
-                            f"constant {_export_name_str(cn)} instantiated with {len(us)} level(s), expected {exp}",
-                        )
             for cn, us in expr_const_refs.get(sid, ()):
+                exp = decl_level_arity.get(cn)
+                if exp is not None and len(us) != exp:
+                    add_finding(
+                        "v4_undeclared_level_param", lineno,
+                        f"constant {_export_name_str(cn)} instantiated with {len(us)} level(s), expected {exp}",
+                    )
                 if cn in imax_defs and cn in defs:
                     dpay = defs[cn][1]
                     dparams = [names[p] for p in dpay["levelParams"]]
@@ -10181,8 +10352,7 @@ def validate_export_ndjson_strict(
                             for dp, u in zip(dparams, us)
                         }
                         zero_alias_apps.append((cn, [dpay["type"], dpay["value"]], sigma))
-            if sid not in checked_proj_eids and sid in expr_projs:
-                checked_proj_eids.add(sid)
+            if sid in expr_projs:
                 for ty_ex, pidx, scrut_id in expr_projs[sid]:
                     if ty_ex not in inductives:
                         add_finding(
@@ -10204,75 +10374,71 @@ def validate_export_ndjson_strict(
                             f"projection .{pidx} of {_export_name_str(ty_ex)} is out of range",
                         )
                         continue
-                    head_e = whnf_head(scrut_id, unfold_defs=True, limit=32)
-                    fn_id, _ = get_app_spine(head_e)
-                    fnode = exprs.get(fn_id)
-                    if fnode is not None and fnode[0] == "const":
-                        sc_ex = names[fnode[1]]
+                    red = reduce_head(scrut_id)
+                    if red[0] == "exhausted":
+                        add_finding(
+                            "v2_proj_integrity", lineno,
+                            f"projection .{pidx} of {_export_name_str(ty_ex)}: scrutinee reduction exhausted fuel",
+                        )
+                    elif red[0] == "mismatch":
+                        add_finding("v2_proj_integrity", lineno, str(red[1]))
+                    elif red[0] == "const":
+                        sc_ex = red[1]
                         if sc_ex in ctors and names[ctors[sc_ex][1]["induct"]] != ty_ex:
                             add_finding(
                                 "v2_proj_integrity", lineno,
                                 f"projection of {_export_name_str(ty_ex)} applied to constructor {_export_name_str(sc_ex)}",
                             )
-            if sid not in checked_bound_proj_eids:
-                snode = exprs.get(sid)
-                if snode is not None and snode[0] in ("letE", "app"):
-                    checked_bound_proj_eids.add(sid)
-                    if snode[0] == "letE":
-                        bound_e, body_e = snode[3], snode[4]
-                    else:
-                        lam_b = peel_lam_at_app(snode[1])
-                        bound_e, body_e = (snode[2], lam_b) if lam_b is not None else (None, None)
-                    if bound_e is not None and body_e is not None:
-                        bh = whnf_head(bound_e, unfold_defs=True, limit=16)
-                        bfn, _ = get_app_spine(bh)
-                        bfnode = exprs.get(bfn)
-                        if bfnode is not None and bfnode[0] == "const":
-                            bcex = names[bfnode[1]]
-                            if bcex in ctors:
-                                bind_ex = names[ctors[bcex][1]["induct"]]
-                                for detail in bound_ctor_proj_issues(bcex, bind_ex, body_e):
-                                    add_finding("v2_proj_integrity", lineno, detail)
+            snode = exprs.get(sid)
+            if snode is not None and snode[0] in ("letE", "app"):
+                if snode[0] == "letE":
+                    bound_e, body_e = snode[3], snode[4]
+                else:
+                    lam_b = peel_lam_at_app(snode[1])
+                    bound_e, body_e = (snode[2], lam_b) if lam_b is not None else (None, None)
+                if bound_e is not None and body_e is not None:
+                    bred = reduce_head(bound_e)
+                    if bred[0] == "const" and bred[1] in ctors:
+                        bcex = bred[1]
+                        bind_ex = names[ctors[bcex][1]["induct"]]
+                        for detail in bound_ctor_proj_issues(bcex, bind_ex, body_e):
+                            add_finding("v2_proj_integrity", lineno, detail)
 
-        # Alias-hidden `Sort (imax a b)` instantiated with a zero level.
-        if zero_alias_apps:
-            aseen: set[tuple[tuple[tuple[str, str | int], ...], tuple[tuple[bool, bool, bool], ...]]] = set()
-            asteps = 0
-            while zero_alias_apps and asteps < 512:
-                asteps += 1
-                aname, aroots, asigma = zero_alias_apps.pop()
-                akey = (aname, tuple(asigma.values()))
-                if akey in aseen:
-                    continue
-                aseen.add(akey)
-                asubs = collect_expr_subterms(aroots)
-                if asubs is None:
-                    add_finding("v4_unnormalized_imax_zero", lineno, "alias level walk exhausted fuel")
-                    break
-                lmemo: dict[int, tuple[bool, bool, bool]] = {}
-                for asid in asubs:
-                    anode = exprs[asid]
-                    if anode[0] == "sort":
-                        _, _, lzim = subst_level_inspect(anode[1], asigma, lmemo)
-                        if lzim:
-                            add_finding(
-                                "v4_unnormalized_imax_zero", lineno,
-                                f"alias {_export_name_str(aname)} instantiates to unnormalized `imax 0 u`",
-                            )
-                    elif anode[0] == "const":
-                        cn = names[anode[1]]
-                        us = anode[2]
-                        inst_vals = [subst_level_inspect(u, asigma, lmemo) for u in us]
-                        if any(v[2] for v in inst_vals):
-                            add_finding(
-                                "v4_unnormalized_imax_zero", lineno,
-                                f"alias {_export_name_str(aname)} instantiates {_export_name_str(cn)} with unnormalized `imax 0 u`",
-                            )
-                        if cn in imax_defs and cn in defs:
-                            dpay = defs[cn][1]
-                            dparams = [names[p] for p in dpay["levelParams"]]
-                            if len(dparams) == len(inst_vals) and any(v[0] for v in inst_vals):
-                                zero_alias_apps.append((cn, [dpay["type"], dpay["value"]], dict(zip(dparams, inst_vals))))
+        # Alias-hidden `Sort (imax a b)` instantiated with a zero level.  Each
+        # (alias, level-shape) pair is expanded once across the whole export.
+        while zero_alias_apps:
+            aname, aroots, asigma = zero_alias_apps.pop()
+            akey = (aname, tuple(asigma.values()))
+            if akey in alias_seen:
+                continue
+            alias_seen.add(akey)
+            asubs = collect_expr_subterms(aroots)
+            if asubs is None:
+                add_finding("v4_unnormalized_imax_zero", lineno, "alias level walk exhausted fuel")
+                zero_alias_apps.clear()
+                break
+            lmemo: dict[int, tuple[bool, bool, bool]] = {}
+            for asid in asubs:
+                anode = exprs[asid]
+                if anode[0] == "sort":
+                    _, _, lzim = subst_level_inspect(anode[1], asigma, lmemo)
+                    if lzim:
+                        add_finding(
+                            "v4_unnormalized_imax_zero", lineno,
+                            f"alias {_export_name_str(aname)} instantiates to unnormalized `Sort (imax 0 u)`",
+                        )
+                elif anode[0] == "const":
+                    # Universe arguments of ordinary constants that become
+                    # `imax 0 u` only after substitution are legitimate Lean
+                    # terms (e.g. `Lean.Order.instOrderPi.{0, v}` in core), so
+                    # only follow nested imax aliases here.
+                    cn = names[anode[1]]
+                    if cn in imax_defs and cn in defs:
+                        inst_vals = [subst_level_inspect(u, asigma, lmemo) for u in anode[2]]
+                        dpay = defs[cn][1]
+                        dparams = [names[p] for p in dpay["levelParams"]]
+                        if len(dparams) == len(inst_vals) and any(v[0] for v in inst_vals):
+                            zero_alias_apps.append((cn, [dpay["type"], dpay["value"]], dict(zip(dparams, inst_vals))))
 
     return findings
 
@@ -10290,6 +10456,17 @@ def validate_export_ndjson_file(path: Path, *, max_depth: int = 128) -> dict[str
         "stage": EXPORT_NDJSON_PHASE,
         "findings": findings,
     }
+
+
+def _report_failure_stage(error: BaseException) -> None:
+    """Append a machine-readable audit-stage line after a failure report.
+
+    The existing `Trusted check failed (<phase>): ...` line is left untouched;
+    the stage (when known) is emitted on its own trailing line.
+    """
+    stage = getattr(error, "stage", None)
+    if stage in AUDIT_STAGES:
+        print(f"Trusted check failure stage: {stage}", file=sys.stderr)
 
 
 def main() -> int:
@@ -10413,6 +10590,7 @@ def _main() -> int:
             code = error.code if isinstance(error, Failure) else 2
             phase = error.phase if isinstance(error, Failure) else olean_checker.phase
             print(f"Trusted check failed ({phase}): {error}\npreserved logs: {olean_checker.stage}", file=sys.stderr)
+            _report_failure_stage(error)
             return code
         except KeyboardInterrupt:
             print(f"Trusted check interrupted; preserved logs: {olean_checker.stage}", file=sys.stderr)
@@ -10437,6 +10615,7 @@ def _main() -> int:
         phase = error.phase if isinstance(error, Failure) else checker.phase
         print(f"Trusted check failed ({phase}): {error}\nTarget execution began: {checker.execution_began}; "
               f"preserved logs: {checker.stage}\nRetry only after resolving/reobserving the reported failure.", file=sys.stderr)
+        _report_failure_stage(error)
         return code
     except KeyboardInterrupt:
         print(f"Trusted check interrupted; preserved logs: {checker.stage}", file=sys.stderr)

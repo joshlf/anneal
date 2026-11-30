@@ -792,6 +792,697 @@ private def runV7Tests (leanBin : String)
 private def metaLine : String :=
   "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}"
 
+/-- The first 400 lines of a verbatim `lean4export` 3.1.0 export of
+`Init.Prelude` (Lean 4.36.0): real names, levels, expressions, inductive
+blocks with recursors, and definitions. It must validate with zero findings. -/
+private def realPreludeExportPrefix : String := r##"{"meta":{"exporter":{"name":"lean4export","version":"3.1.0"},"format":{"version":"3.1.0"},"lean":{"githash":"611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9","version":"4.36.0"}}}
+{"in":1,"str":{"pre":0,"str":"Bool"}}
+{"il":1,"succ":0}
+{"ie":0,"sort":1}
+{"in":2,"str":{"pre":1,"str":"false"}}
+{"in":3,"str":{"pre":1,"str":"true"}}
+{"const":{"name":1,"us":[]},"ie":1}
+{"in":4,"str":{"pre":1,"str":"rec"}}
+{"in":5,"str":{"pre":0,"str":"u"}}
+{"il":2,"param":5}
+{"in":6,"str":{"pre":0,"str":"motive"}}
+{"in":7,"str":{"pre":0,"str":"t"}}
+{"ie":2,"sort":2}
+{"forallE":{"binderInfo":"default","body":2,"name":7,"type":1},"ie":3}
+{"in":8,"str":{"pre":0,"str":"false"}}
+{"bvar":0,"ie":4}
+{"const":{"name":2,"us":[]},"ie":5}
+{"app":{"arg":5,"fn":4},"ie":6}
+{"in":9,"str":{"pre":0,"str":"true"}}
+{"bvar":1,"ie":7}
+{"const":{"name":3,"us":[]},"ie":8}
+{"app":{"arg":8,"fn":7},"ie":9}
+{"bvar":3,"ie":10}
+{"app":{"arg":4,"fn":10},"ie":11}
+{"forallE":{"binderInfo":"default","body":11,"name":7,"type":1},"ie":12}
+{"forallE":{"binderInfo":"default","body":12,"name":9,"type":9},"ie":13}
+{"forallE":{"binderInfo":"default","body":13,"name":8,"type":6},"ie":14}
+{"forallE":{"binderInfo":"implicit","body":14,"name":6,"type":3},"ie":15}
+{"ie":16,"lam":{"binderInfo":"default","body":7,"name":9,"type":9}}
+{"ie":17,"lam":{"binderInfo":"default","body":16,"name":8,"type":6}}
+{"ie":18,"lam":{"binderInfo":"default","body":17,"name":6,"type":3}}
+{"ie":19,"lam":{"binderInfo":"default","body":4,"name":9,"type":9}}
+{"ie":20,"lam":{"binderInfo":"default","body":19,"name":8,"type":6}}
+{"ie":21,"lam":{"binderInfo":"default","body":20,"name":6,"type":3}}
+{"inductive":{"ctors":[{"cidx":0,"induct":1,"isUnsafe":false,"levelParams":[],"name":2,"numFields":0,"numParams":0,"type":1},{"cidx":1,"induct":1,"isUnsafe":false,"levelParams":[],"name":3,"numFields":0,"numParams":0,"type":1}],"recs":[{"all":[1],"isUnsafe":false,"k":false,"levelParams":[5],"name":4,"numIndices":0,"numMinors":2,"numMotives":1,"numParams":0,"rules":[{"ctor":2,"nfields":0,"rhs":18},{"ctor":3,"nfields":0,"rhs":21}],"type":15}],"types":[{"all":[1],"ctors":[2,3],"isRec":false,"isReflexive":false,"isUnsafe":false,"levelParams":[],"name":1,"numIndices":0,"numNested":0,"numParams":0,"type":0}]}}
+{"in":10,"str":{"pre":0,"str":"PUnit"}}
+{"in":11,"str":{"pre":10,"str":"unit"}}
+{"const":{"name":10,"us":[2]},"ie":22}
+{"in":12,"str":{"pre":10,"str":"rec"}}
+{"in":13,"str":{"pre":0,"str":"u_1"}}
+{"il":3,"param":13}
+{"ie":23,"sort":3}
+{"forallE":{"binderInfo":"default","body":23,"name":7,"type":22},"ie":24}
+{"in":14,"str":{"pre":0,"str":"unit"}}
+{"const":{"name":11,"us":[2]},"ie":25}
+{"app":{"arg":25,"fn":4},"ie":26}
+{"bvar":2,"ie":27}
+{"app":{"arg":4,"fn":27},"ie":28}
+{"forallE":{"binderInfo":"default","body":28,"name":7,"type":22},"ie":29}
+{"forallE":{"binderInfo":"default","body":29,"name":14,"type":26},"ie":30}
+{"forallE":{"binderInfo":"implicit","body":30,"name":6,"type":24},"ie":31}
+{"ie":32,"lam":{"binderInfo":"default","body":4,"name":14,"type":26}}
+{"ie":33,"lam":{"binderInfo":"default","body":32,"name":6,"type":24}}
+{"inductive":{"ctors":[{"cidx":0,"induct":10,"isUnsafe":false,"levelParams":[5],"name":11,"numFields":0,"numParams":0,"type":22}],"recs":[{"all":[10],"isUnsafe":false,"k":false,"levelParams":[13,5],"name":12,"numIndices":0,"numMinors":1,"numMotives":1,"numParams":0,"rules":[{"ctor":11,"nfields":0,"rhs":33}],"type":31}],"types":[{"all":[10],"ctors":[11],"isRec":false,"isReflexive":false,"isUnsafe":false,"levelParams":[5],"name":10,"numIndices":0,"numNested":0,"numParams":0,"type":2}]}}
+{"in":15,"str":{"pre":0,"str":"Unit"}}
+{"const":{"name":10,"us":[1]},"ie":34}
+{"def":{"all":[15],"hints":"abbrev","levelParams":[],"name":15,"safety":"safe","type":0,"value":34}}
+{"in":16,"str":{"pre":1,"str":"casesOn"}}
+{"app":{"arg":5,"fn":7},"ie":35}
+{"app":{"arg":8,"fn":27},"ie":36}
+{"app":{"arg":27,"fn":10},"ie":37}
+{"forallE":{"binderInfo":"default","body":37,"name":9,"type":36},"ie":38}
+{"forallE":{"binderInfo":"default","body":38,"name":8,"type":35},"ie":39}
+{"forallE":{"binderInfo":"default","body":39,"name":7,"type":1},"ie":40}
+{"forallE":{"binderInfo":"implicit","body":40,"name":6,"type":3},"ie":41}
+{"const":{"name":4,"us":[2]},"ie":42}
+{"app":{"arg":10,"fn":42},"ie":43}
+{"app":{"arg":7,"fn":43},"ie":44}
+{"app":{"arg":4,"fn":44},"ie":45}
+{"app":{"arg":27,"fn":45},"ie":46}
+{"ie":47,"lam":{"binderInfo":"default","body":46,"name":9,"type":36}}
+{"ie":48,"lam":{"binderInfo":"default","body":47,"name":8,"type":35}}
+{"ie":49,"lam":{"binderInfo":"default","body":48,"name":7,"type":1}}
+{"ie":50,"lam":{"binderInfo":"implicit","body":49,"name":6,"type":3}}
+{"def":{"all":[16],"hints":"abbrev","levelParams":[5],"name":16,"safety":"safe","type":41,"value":50}}
+{"in":17,"str":{"pre":15,"str":"unit"}}
+{"const":{"name":15,"us":[]},"ie":51}
+{"const":{"name":11,"us":[1]},"ie":52}
+{"def":{"all":[17],"hints":"abbrev","levelParams":[],"name":17,"safety":"safe","type":51,"value":52}}
+{"in":18,"str":{"pre":1,"str":"Internal"}}
+{"in":19,"str":{"pre":18,"str":"and"}}
+{"in":20,"str":{"pre":19,"str":"match_1"}}
+{"in":21,"str":{"pre":0,"str":"x"}}
+{"in":22,"str":{"pre":21,"str":"_@"}}
+{"in":23,"str":{"pre":22,"str":"Init"}}
+{"in":24,"str":{"pre":23,"str":"Prelude"}}
+{"in":25,"num":{"i":2579035303,"pre":24}}
+{"in":26,"str":{"pre":25,"str":"_hygCtx"}}
+{"in":27,"str":{"pre":26,"str":"_hyg"}}
+{"in":28,"num":{"i":8,"pre":27}}
+{"forallE":{"binderInfo":"default","body":23,"name":28,"type":1},"ie":53}
+{"in":29,"str":{"pre":0,"str":"h_1"}}
+{"in":30,"str":{"pre":0,"str":"_"}}
+{"app":{"arg":5,"fn":27},"ie":54}
+{"forallE":{"binderInfo":"default","body":54,"name":30,"type":51},"ie":55}
+{"in":31,"str":{"pre":0,"str":"h_2"}}
+{"app":{"arg":8,"fn":10},"ie":56}
+{"forallE":{"binderInfo":"default","body":56,"name":30,"type":51},"ie":57}
+{"forallE":{"binderInfo":"default","body":37,"name":31,"type":57},"ie":58}
+{"forallE":{"binderInfo":"default","body":58,"name":29,"type":55},"ie":59}
+{"forallE":{"binderInfo":"default","body":59,"name":28,"type":1},"ie":60}
+{"forallE":{"binderInfo":"default","body":60,"name":6,"type":53},"ie":61}
+{"const":{"name":16,"us":[3]},"ie":62}
+{"bvar":4,"ie":63}
+{"app":{"arg":4,"fn":63},"ie":64}
+{"ie":65,"lam":{"binderInfo":"default","body":64,"name":21,"type":1}}
+{"app":{"arg":65,"fn":62},"ie":66}
+{"app":{"arg":27,"fn":66},"ie":67}
+{"const":{"name":17,"us":[]},"ie":68}
+{"app":{"arg":68,"fn":7},"ie":69}
+{"app":{"arg":69,"fn":67},"ie":70}
+{"app":{"arg":68,"fn":4},"ie":71}
+{"app":{"arg":71,"fn":70},"ie":72}
+{"ie":73,"lam":{"binderInfo":"default","body":72,"name":31,"type":57}}
+{"ie":74,"lam":{"binderInfo":"default","body":73,"name":29,"type":55}}
+{"ie":75,"lam":{"binderInfo":"default","body":74,"name":28,"type":1}}
+{"ie":76,"lam":{"binderInfo":"default","body":75,"name":6,"type":53}}
+{"def":{"all":[20],"hints":"abbrev","levelParams":[13],"name":20,"safety":"safe","type":61,"value":76}}
+{"in":32,"str":{"pre":1,"str":"not"}}
+{"forallE":{"binderInfo":"default","body":1,"name":21,"type":1},"ie":77}
+{"const":{"name":4,"us":[1]},"ie":78}
+{"in":33,"num":{"i":2709464109,"pre":24}}
+{"in":34,"str":{"pre":33,"str":"_hygCtx"}}
+{"in":35,"str":{"pre":34,"str":"_hyg"}}
+{"in":36,"num":{"i":6,"pre":35}}
+{"ie":79,"lam":{"binderInfo":"default","body":1,"name":36,"type":1}}
+{"app":{"arg":79,"fn":78},"ie":80}
+{"app":{"arg":8,"fn":80},"ie":81}
+{"app":{"arg":5,"fn":81},"ie":82}
+{"app":{"arg":4,"fn":82},"ie":83}
+{"ie":84,"lam":{"binderInfo":"default","body":83,"name":21,"type":1}}
+{"def":{"all":[32],"hints":{"regular":1},"levelParams":[],"name":32,"safety":"safe","type":77,"value":84}}
+{"in":37,"str":{"pre":1,"str":"beq"}}
+{"in":38,"str":{"pre":0,"str":"a"}}
+{"forallE":{"binderInfo":"default","body":77,"name":38,"type":1},"ie":85}
+{"in":39,"str":{"pre":0,"str":"b"}}
+{"const":{"name":20,"us":[1]},"ie":86}
+{"app":{"arg":79,"fn":86},"ie":87}
+{"app":{"arg":4,"fn":87},"ie":88}
+{"const":{"name":32,"us":[]},"ie":89}
+{"app":{"arg":27,"fn":89},"ie":90}
+{"ie":91,"lam":{"binderInfo":"default","body":90,"name":30,"type":51}}
+{"app":{"arg":91,"fn":88},"ie":92}
+{"ie":93,"lam":{"binderInfo":"default","body":27,"name":30,"type":51}}
+{"app":{"arg":93,"fn":92},"ie":94}
+{"ie":95,"lam":{"binderInfo":"default","body":94,"name":39,"type":1}}
+{"ie":96,"lam":{"binderInfo":"default","body":95,"name":38,"type":1}}
+{"def":{"all":[37],"hints":{"regular":2},"levelParams":[],"name":37,"safety":"safe","type":85,"value":96}}
+{"in":40,"str":{"pre":0,"str":"Nat"}}
+{"in":41,"str":{"pre":40,"str":"zero"}}
+{"in":42,"str":{"pre":40,"str":"succ"}}
+{"const":{"name":40,"us":[]},"ie":97}
+{"in":43,"str":{"pre":0,"str":"n"}}
+{"forallE":{"binderInfo":"default","body":97,"name":43,"type":97},"ie":98}
+{"in":44,"str":{"pre":40,"str":"rec"}}
+{"forallE":{"binderInfo":"default","body":2,"name":7,"type":97},"ie":99}
+{"in":45,"str":{"pre":0,"str":"zero"}}
+{"const":{"name":41,"us":[]},"ie":100}
+{"app":{"arg":100,"fn":4},"ie":101}
+{"in":46,"str":{"pre":0,"str":"succ"}}
+{"in":47,"str":{"pre":0,"str":"n_ih"}}
+{"const":{"name":42,"us":[]},"ie":102}
+{"app":{"arg":7,"fn":102},"ie":103}
+{"app":{"arg":103,"fn":10},"ie":104}
+{"forallE":{"binderInfo":"default","body":104,"name":47,"type":28},"ie":105}
+{"forallE":{"binderInfo":"default","body":105,"name":43,"type":97},"ie":106}
+{"forallE":{"binderInfo":"default","body":11,"name":7,"type":97},"ie":107}
+{"forallE":{"binderInfo":"default","body":107,"name":46,"type":106},"ie":108}
+{"forallE":{"binderInfo":"default","body":108,"name":45,"type":101},"ie":109}
+{"forallE":{"binderInfo":"implicit","body":109,"name":6,"type":99},"ie":110}
+{"ie":111,"lam":{"binderInfo":"default","body":7,"name":46,"type":106}}
+{"ie":112,"lam":{"binderInfo":"default","body":111,"name":45,"type":101}}
+{"ie":113,"lam":{"binderInfo":"default","body":112,"name":6,"type":99}}
+{"app":{"arg":4,"fn":7},"ie":114}
+{"const":{"name":44,"us":[2]},"ie":115}
+{"app":{"arg":10,"fn":115},"ie":116}
+{"app":{"arg":27,"fn":116},"ie":117}
+{"app":{"arg":7,"fn":117},"ie":118}
+{"app":{"arg":4,"fn":118},"ie":119}
+{"app":{"arg":119,"fn":114},"ie":120}
+{"ie":121,"lam":{"binderInfo":"default","body":120,"name":43,"type":97}}
+{"ie":122,"lam":{"binderInfo":"default","body":121,"name":46,"type":106}}
+{"ie":123,"lam":{"binderInfo":"default","body":122,"name":45,"type":101}}
+{"ie":124,"lam":{"binderInfo":"default","body":123,"name":6,"type":99}}
+{"inductive":{"ctors":[{"cidx":0,"induct":40,"isUnsafe":false,"levelParams":[],"name":41,"numFields":0,"numParams":0,"type":97},{"cidx":1,"induct":40,"isUnsafe":false,"levelParams":[],"name":42,"numFields":1,"numParams":0,"type":98}],"recs":[{"all":[40],"isUnsafe":false,"k":false,"levelParams":[5],"name":44,"numIndices":0,"numMinors":2,"numMotives":1,"numParams":0,"rules":[{"ctor":41,"nfields":0,"rhs":113},{"ctor":42,"nfields":1,"rhs":124}],"type":110}],"types":[{"all":[40],"ctors":[41,42],"isRec":true,"isReflexive":false,"isUnsafe":false,"levelParams":[],"name":40,"numIndices":0,"numNested":0,"numParams":0,"type":0}]}}
+{"in":48,"str":{"pre":0,"str":"LT"}}
+{"in":49,"str":{"pre":0,"str":"α"}}
+{"il":4,"succ":2}
+{"ie":125,"sort":4}
+{"forallE":{"binderInfo":"default","body":125,"name":49,"type":125},"ie":126}
+{"in":50,"str":{"pre":48,"str":"mk"}}
+{"in":51,"str":{"pre":0,"str":"lt"}}
+{"in":52,"str":{"pre":38,"str":"_@"}}
+{"in":53,"str":{"pre":52,"str":"_internal"}}
+{"in":54,"str":{"pre":53,"str":"_hyg"}}
+{"in":55,"num":{"i":0,"pre":54}}
+{"ie":127,"sort":0}
+{"forallE":{"binderInfo":"default","body":127,"name":55,"type":7},"ie":128}
+{"forallE":{"binderInfo":"default","body":128,"name":55,"type":4},"ie":129}
+{"const":{"name":48,"us":[2]},"ie":130}
+{"app":{"arg":7,"fn":130},"ie":131}
+{"forallE":{"binderInfo":"default","body":131,"name":51,"type":129},"ie":132}
+{"forallE":{"binderInfo":"implicit","body":132,"name":49,"type":125},"ie":133}
+{"in":56,"str":{"pre":48,"str":"rec"}}
+{"app":{"arg":4,"fn":130},"ie":134}
+{"forallE":{"binderInfo":"default","body":23,"name":7,"type":134},"ie":135}
+{"in":57,"str":{"pre":0,"str":"mk"}}
+{"forallE":{"binderInfo":"default","body":127,"name":55,"type":27},"ie":136}
+{"forallE":{"binderInfo":"default","body":136,"name":55,"type":7},"ie":137}
+{"const":{"name":50,"us":[2]},"ie":138}
+{"app":{"arg":27,"fn":138},"ie":139}
+{"app":{"arg":4,"fn":139},"ie":140}
+{"app":{"arg":140,"fn":7},"ie":141}
+{"forallE":{"binderInfo":"default","body":141,"name":51,"type":137},"ie":142}
+{"app":{"arg":27,"fn":130},"ie":143}
+{"forallE":{"binderInfo":"default","body":28,"name":7,"type":143},"ie":144}
+{"forallE":{"binderInfo":"default","body":144,"name":57,"type":142},"ie":145}
+{"forallE":{"binderInfo":"implicit","body":145,"name":6,"type":135},"ie":146}
+{"forallE":{"binderInfo":"implicit","body":146,"name":49,"type":125},"ie":147}
+{"forallE":{"binderInfo":"default","body":127,"name":55,"type":10},"ie":148}
+{"forallE":{"binderInfo":"default","body":148,"name":55,"type":27},"ie":149}
+{"ie":150,"lam":{"binderInfo":"default","body":114,"name":51,"type":149}}
+{"ie":151,"lam":{"binderInfo":"default","body":150,"name":57,"type":142}}
+{"ie":152,"lam":{"binderInfo":"default","body":151,"name":6,"type":135}}
+{"ie":153,"lam":{"binderInfo":"default","body":152,"name":49,"type":125}}
+{"inductive":{"ctors":[{"cidx":0,"induct":48,"isUnsafe":false,"levelParams":[5],"name":50,"numFields":1,"numParams":1,"type":133}],"recs":[{"all":[48],"isUnsafe":false,"k":false,"levelParams":[13,5],"name":56,"numIndices":0,"numMinors":1,"numMotives":1,"numParams":1,"rules":[{"ctor":50,"nfields":1,"rhs":153}],"type":147}],"types":[{"all":[48],"ctors":[50],"isRec":false,"isReflexive":false,"isUnsafe":false,"levelParams":[5],"name":48,"numIndices":0,"numNested":0,"numParams":1,"type":126}]}}
+{"in":58,"str":{"pre":48,"str":"lt"}}
+{"in":59,"str":{"pre":0,"str":"self"}}
+{"forallE":{"binderInfo":"instImplicit","body":137,"name":59,"type":134},"ie":154}
+{"forallE":{"binderInfo":"implicit","body":154,"name":49,"type":125},"ie":155}
+{"ie":156,"proj":{"idx":0,"struct":4,"typeName":48}}
+{"ie":157,"lam":{"binderInfo":"instImplicit","body":156,"name":59,"type":134}}
+{"ie":158,"lam":{"binderInfo":"default","body":157,"name":49,"type":125}}
+{"def":{"all":[58],"hints":"abbrev","levelParams":[5],"name":58,"safety":"safe","type":155,"value":158}}
+{"in":60,"str":{"pre":40,"str":"le"}}
+{"forallE":{"binderInfo":"default","body":127,"name":55,"type":97},"ie":159}
+{"forallE":{"binderInfo":"default","body":159,"name":43,"type":97},"ie":160}
+{"in":61,"str":{"pre":60,"str":"refl"}}
+{"in":62,"str":{"pre":60,"str":"step"}}
+{"const":{"name":60,"us":[]},"ie":161}
+{"app":{"arg":4,"fn":161},"ie":162}
+{"app":{"arg":4,"fn":162},"ie":163}
+{"forallE":{"binderInfo":"implicit","body":163,"name":43,"type":97},"ie":164}
+{"in":63,"str":{"pre":0,"str":"m"}}
+{"app":{"arg":7,"fn":161},"ie":165}
+{"app":{"arg":4,"fn":165},"ie":166}
+{"app":{"arg":27,"fn":161},"ie":167}
+{"app":{"arg":103,"fn":167},"ie":168}
+{"forallE":{"binderInfo":"default","body":168,"name":55,"type":166},"ie":169}
+{"forallE":{"binderInfo":"implicit","body":169,"name":63,"type":97},"ie":170}
+{"forallE":{"binderInfo":"implicit","body":170,"name":43,"type":97},"ie":171}
+{"in":64,"str":{"pre":60,"str":"rec"}}
+{"forallE":{"binderInfo":"default","body":127,"name":7,"type":166},"ie":172}
+{"forallE":{"binderInfo":"default","body":172,"name":55,"type":97},"ie":173}
+{"in":65,"str":{"pre":0,"str":"refl"}}
+{"app":{"arg":7,"fn":4},"ie":174}
+{"const":{"name":61,"us":[]},"ie":175}
+{"app":{"arg":7,"fn":175},"ie":176}
+{"app":{"arg":176,"fn":174},"ie":177}
+{"in":66,"str":{"pre":0,"str":"step"}}
+{"app":{"arg":10,"fn":161},"ie":178}
+{"app":{"arg":4,"fn":178},"ie":179}
+{"in":67,"str":{"pre":0,"str":"a_ih"}}
+{"in":68,"str":{"pre":67,"str":"_@"}}
+{"in":69,"str":{"pre":68,"str":"_internal"}}
+{"in":70,"str":{"pre":69,"str":"_hyg"}}
+{"in":71,"num":{"i":0,"pre":70}}
+{"app":{"arg":7,"fn":10},"ie":180}
+{"app":{"arg":4,"fn":180},"ie":181}
+{"app":{"arg":27,"fn":102},"ie":182}
+{"app":{"arg":182,"fn":63},"ie":183}
+{"const":{"name":62,"us":[]},"ie":184}
+{"bvar":5,"ie":185}
+{"app":{"arg":185,"fn":184},"ie":186}
+{"app":{"arg":27,"fn":186},"ie":187}
+{"app":{"arg":7,"fn":187},"ie":188}
+{"app":{"arg":188,"fn":183},"ie":189}
+{"forallE":{"binderInfo":"default","body":189,"name":71,"type":181},"ie":190}
+{"forallE":{"binderInfo":"default","body":190,"name":55,"type":179},"ie":191}
+{"forallE":{"binderInfo":"implicit","body":191,"name":63,"type":97},"ie":192}
+{"app":{"arg":63,"fn":161},"ie":193}
+{"app":{"arg":4,"fn":193},"ie":194}
+{"app":{"arg":7,"fn":63},"ie":195}
+{"app":{"arg":4,"fn":195},"ie":196}
+{"forallE":{"binderInfo":"default","body":196,"name":7,"type":194},"ie":197}
+{"forallE":{"binderInfo":"implicit","body":197,"name":55,"type":97},"ie":198}
+{"forallE":{"binderInfo":"default","body":198,"name":66,"type":192},"ie":199}
+{"forallE":{"binderInfo":"default","body":199,"name":65,"type":177},"ie":200}
+{"forallE":{"binderInfo":"implicit","body":200,"name":6,"type":173},"ie":201}
+{"forallE":{"binderInfo":"implicit","body":201,"name":43,"type":97},"ie":202}
+{"ie":203,"lam":{"binderInfo":"default","body":7,"name":66,"type":192}}
+{"ie":204,"lam":{"binderInfo":"default","body":203,"name":65,"type":177}}
+{"ie":205,"lam":{"binderInfo":"default","body":204,"name":6,"type":173}}
+{"ie":206,"lam":{"binderInfo":"default","body":205,"name":43,"type":97}}
+{"app":{"arg":7,"fn":27},"ie":207}
+{"app":{"arg":4,"fn":207},"ie":208}
+{"const":{"name":64,"us":[]},"ie":209}
+{"app":{"arg":185,"fn":209},"ie":210}
+{"app":{"arg":63,"fn":210},"ie":211}
+{"app":{"arg":10,"fn":211},"ie":212}
+{"app":{"arg":27,"fn":212},"ie":213}
+{"app":{"arg":7,"fn":213},"ie":214}
+{"app":{"arg":4,"fn":214},"ie":215}
+{"app":{"arg":215,"fn":208},"ie":216}
+{"ie":217,"lam":{"binderInfo":"default","body":216,"name":55,"type":194}}
+{"ie":218,"lam":{"binderInfo":"implicit","body":217,"name":63,"type":97}}
+{"ie":219,"lam":{"binderInfo":"default","body":218,"name":66,"type":192}}
+{"ie":220,"lam":{"binderInfo":"default","body":219,"name":65,"type":177}}
+{"ie":221,"lam":{"binderInfo":"default","body":220,"name":6,"type":173}}
+{"ie":222,"lam":{"binderInfo":"default","body":221,"name":43,"type":97}}
+{"inductive":{"ctors":[{"cidx":0,"induct":60,"isUnsafe":false,"levelParams":[],"name":61,"numFields":0,"numParams":1,"type":164},{"cidx":1,"induct":60,"isUnsafe":false,"levelParams":[],"name":62,"numFields":2,"numParams":1,"type":171}],"recs":[{"all":[60],"isUnsafe":false,"k":false,"levelParams":[],"name":64,"numIndices":1,"numMinors":2,"numMotives":1,"numParams":1,"rules":[{"ctor":61,"nfields":0,"rhs":206},{"ctor":62,"nfields":2,"rhs":222}],"type":202}],"types":[{"all":[60],"ctors":[61,62],"isRec":true,"isReflexive":false,"isUnsafe":false,"levelParams":[],"name":60,"numIndices":1,"numNested":0,"numParams":1,"type":160}]}}
+{"in":72,"str":{"pre":40,"str":"lt"}}
+{"app":{"arg":103,"fn":161},"ie":223}
+{"app":{"arg":4,"fn":223},"ie":224}
+{"ie":225,"lam":{"binderInfo":"default","body":224,"name":63,"type":97}}
+{"ie":226,"lam":{"binderInfo":"default","body":225,"name":43,"type":97}}
+{"def":{"all":[72],"hints":{"regular":1},"levelParams":[],"name":72,"safety":"safe","type":160,"value":226}}
+{"in":73,"str":{"pre":0,"str":"instLTNat"}}
+{"const":{"name":48,"us":[0]},"ie":227}
+{"app":{"arg":97,"fn":227},"ie":228}
+{"const":{"name":50,"us":[0]},"ie":229}
+{"app":{"arg":97,"fn":229},"ie":230}
+{"const":{"name":72,"us":[]},"ie":231}
+{"app":{"arg":231,"fn":230},"ie":232}
+{"def":{"all":[73],"hints":{"regular":2},"levelParams":[],"name":73,"safety":"safe","type":228,"value":232}}
+{"in":74,"str":{"pre":0,"str":"Fin"}}
+{"forallE":{"binderInfo":"default","body":0,"name":43,"type":97},"ie":233}
+{"in":75,"str":{"pre":74,"str":"mk"}}
+{"in":76,"str":{"pre":0,"str":"val"}}
+{"in":77,"str":{"pre":0,"str":"isLt"}}
+{"const":{"name":58,"us":[0]},"ie":234}
+{"app":{"arg":97,"fn":234},"ie":235}
+{"const":{"name":73,"us":[]},"ie":236}
+{"app":{"arg":236,"fn":235},"ie":237}
+{"app":{"arg":4,"fn":237},"ie":238}
+{"app":{"arg":7,"fn":238},"ie":239}
+{"const":{"name":74,"us":[]},"ie":240}
+{"app":{"arg":27,"fn":240},"ie":241}
+{"forallE":{"binderInfo":"default","body":241,"name":77,"type":239},"ie":242}
+{"forallE":{"binderInfo":"default","body":242,"name":76,"type":97},"ie":243}
+{"forallE":{"binderInfo":"implicit","body":243,"name":43,"type":97},"ie":244}
+{"in":78,"str":{"pre":74,"str":"rec"}}
+{"app":{"arg":4,"fn":240},"ie":245}
+{"forallE":{"binderInfo":"default","body":2,"name":7,"type":245},"ie":246}
+{"app":{"arg":27,"fn":238},"ie":247}
+{"const":{"name":75,"us":[]},"ie":248}
+{"app":{"arg":10,"fn":248},"ie":249}
+{"app":{"arg":7,"fn":249},"ie":250}
+{"app":{"arg":4,"fn":250},"ie":251}
+{"app":{"arg":251,"fn":27},"ie":252}
+{"forallE":{"binderInfo":"default","body":252,"name":77,"type":247},"ie":253}
+{"forallE":{"binderInfo":"default","body":253,"name":76,"type":97},"ie":254}
+{"forallE":{"binderInfo":"default","body":28,"name":7,"type":241},"ie":255}
+{"forallE":{"binderInfo":"default","body":255,"name":57,"type":254},"ie":256}
+{"forallE":{"binderInfo":"implicit","body":256,"name":6,"type":246},"ie":257}
+{"forallE":{"binderInfo":"implicit","body":257,"name":43,"type":97},"ie":258}
+{"app":{"arg":10,"fn":238},"ie":259}
+{"ie":260,"lam":{"binderInfo":"default","body":208,"name":77,"type":259}}
+{"ie":261,"lam":{"binderInfo":"default","body":260,"name":76,"type":97}}
+{"ie":262,"lam":{"binderInfo":"default","body":261,"name":57,"type":254}}
+{"ie":263,"lam":{"binderInfo":"default","body":262,"name":6,"type":246}}
+{"ie":264,"lam":{"binderInfo":"default","body":263,"name":43,"type":97}}
+{"inductive":{"ctors":[{"cidx":0,"induct":74,"isUnsafe":false,"levelParams":[],"name":75,"numFields":2,"numParams":1,"type":244}],"recs":[{"all":[74],"isUnsafe":false,"k":false,"levelParams":[5],"name":78,"numIndices":0,"numMinors":1,"numMotives":1,"numParams":1,"rules":[{"ctor":75,"nfields":2,"rhs":264}],"type":258}],"types":[{"all":[74],"ctors":[75],"isRec":false,"isReflexive":false,"isUnsafe":false,"levelParams":[],"name":74,"numIndices":0,"numNested":0,"numParams":1,"type":233}]}}
+{"in":79,"str":{"pre":0,"str":"Eq"}}
+{"forallE":{"binderInfo":"implicit","body":129,"name":49,"type":23},"ie":265}
+{"in":80,"str":{"pre":79,"str":"refl"}}
+{"const":{"name":79,"us":[3]},"ie":266}
+{"app":{"arg":7,"fn":266},"ie":267}
+{"app":{"arg":4,"fn":267},"ie":268}
+{"app":{"arg":4,"fn":268},"ie":269}
+{"forallE":{"binderInfo":"default","body":269,"name":38,"type":4},"ie":270}
+{"forallE":{"binderInfo":"implicit","body":270,"name":49,"type":23},"ie":271}
+{"in":81,"str":{"pre":79,"str":"rec"}}
+{"app":{"arg":27,"fn":266},"ie":272}
+{"app":{"arg":7,"fn":272},"ie":273}
+{"app":{"arg":4,"fn":273},"ie":274}
+{"forallE":{"binderInfo":"default","body":2,"name":7,"type":274},"ie":275}
+{"forallE":{"binderInfo":"default","body":275,"name":55,"type":7},"ie":276}
+{"const":{"name":80,"us":[3]},"ie":277}
+{"app":{"arg":27,"fn":277},"ie":278}
+{"app":{"arg":7,"fn":278},"ie":279}
+{"app":{"arg":279,"fn":174},"ie":280}
+{"app":{"arg":63,"fn":266},"ie":281}
+{"app":{"arg":10,"fn":281},"ie":282}
+{"app":{"arg":4,"fn":282},"ie":283}
+{"forallE":{"binderInfo":"default","body":181,"name":7,"type":283},"ie":284}
+{"forallE":{"binderInfo":"implicit","body":284,"name":55,"type":10},"ie":285}
+{"forallE":{"binderInfo":"default","body":285,"name":65,"type":280},"ie":286}
+{"forallE":{"binderInfo":"implicit","body":286,"name":6,"type":276},"ie":287}
+{"forallE":{"binderInfo":"implicit","body":287,"name":55,"type":4},"ie":288}
+{"forallE":{"binderInfo":"implicit","body":288,"name":49,"type":23},"ie":289}
+{"ie":290,"lam":{"binderInfo":"default","body":4,"name":65,"type":280}}
+{"ie":291,"lam":{"binderInfo":"default","body":290,"name":6,"type":276}}
+{"ie":292,"lam":{"binderInfo":"default","body":291,"name":55,"type":4}}
+{"ie":293,"lam":{"binderInfo":"implicit","body":292,"name":49,"type":23}}
+{"inductive":{"ctors":[{"cidx":0,"induct":79,"isUnsafe":false,"levelParams":[13],"name":80,"numFields":0,"numParams":2,"type":271}],"recs":[{"all":[79],"isUnsafe":false,"k":true,"levelParams":[5,13],"name":81,"numIndices":1,"numMinors":1,"numMotives":1,"numParams":2,"rules":[{"ctor":80,"nfields":0,"rhs":293}],"type":289}],"types":[{"all":[79],"ctors":[80],"isRec":false,"isReflexive":false,"isUnsafe":false,"levelParams":[13],"name":79,"numIndices":1,"numNested":0,"numParams":2,"type":265}]}}
+{"in":82,"str":{"pre":0,"str":"HEq"}}
+{"in":83,"str":{"pre":0,"str":"β"}}
+{"forallE":{"binderInfo":"default","body":127,"name":55,"type":4},"ie":294}
+{"forallE":{"binderInfo":"implicit","body":294,"name":83,"type":2},"ie":295}
+"##
+
+/-- Adversarial NDJSON regression driver run against the production
+`validate_export_ndjson_strict`: export-level V1/V2/V4 bypass shapes
+(universe-instantiated `Bool.true`, long alias chains, projections hidden
+behind definitions, beta/let redexes, projection-of-projection, `mdata`
+towers), V3 framing and shared-subterm work amplification, V5 surrogate and
+`natVal` corner cases, a core-library false-positive control, and the real
+export prefix above (zero findings, under 50 ms). -/
+private def pyAdversarialDriver : String := r##"import json, sys, time
+sys.path.insert(0, 'trusted/audit')
+import check_trusted as ct
+
+META = {'meta': {'format': {'version': '3.1.0'}}}
+
+
+class Exp:
+    """Minimal define-before-use builder for Lean 3.1.0 reference exports."""
+
+    def __init__(self):
+        self.recs = [META]
+        self.nm = {(): 0}
+        self.lv = {}
+        self.ex = {}
+
+    def name(self, dotted):
+        cur = ()
+        for part in dotted.split('.'):
+            nxt = cur + (part,)
+            if nxt not in self.nm:
+                self.nm[nxt] = len(self.nm)
+                self.recs.append({'in': self.nm[nxt], 'str': {'pre': self.nm[cur], 'str': part}})
+            cur = nxt
+        return self.nm[cur]
+
+    def lvl(self, kind, val):
+        key = (kind, json.dumps(val))
+        if key not in self.lv:
+            self.lv[key] = len(self.lv) + 1
+            self.recs.append({'il': self.lv[key], kind: val})
+        return self.lv[key]
+
+    def e(self, kind, val, fresh=False):
+        key = (kind, json.dumps(val, sort_keys=True))
+        if fresh or key not in self.ex:
+            idx = len(self.ex)
+            self.ex[key if not fresh else ('fresh', idx)] = idx
+            self.recs.append({'ie': idx, kind: val})
+            return idx
+        return self.ex[key]
+
+    def param(self, n):
+        return self.lvl('param', self.name(n))
+
+    def succ(self, l):
+        return self.lvl('succ', l)
+
+    def sort(self, l):
+        return self.e('sort', l)
+
+    def c(self, n, us=()):
+        return self.e('const', {'name': self.name(n), 'us': list(us)})
+
+    def app(self, f, *xs):
+        for x in xs:
+            f = self.e('app', {'fn': f, 'arg': x})
+        return f
+
+    def bv(self, i):
+        return self.e('bvar', i)
+
+    def pi(self, ty, body):
+        return self.e('forallE', {'name': self.name('x'), 'type': ty, 'body': body, 'binderInfo': 'default'})
+
+    def lam(self, ty, body):
+        return self.e('lam', {'name': self.name('x'), 'type': ty, 'body': body, 'binderInfo': 'default'})
+
+    def let(self, ty, val, body):
+        return self.e('letE', {'name': self.name('y'), 'type': ty, 'value': val, 'body': body, 'nondep': False})
+
+    def proj(self, tn, i, s):
+        return self.e('proj', {'typeName': self.name(tn), 'idx': i, 'struct': s})
+
+    def mdata(self, x):
+        return self.e('mdata', {'data': {}, 'expr': x}, fresh=True)
+
+    def defn(self, n, ty, val, lps=()):
+        self.recs.append({'def': {'name': self.name(n), 'levelParams': [self.name(p) for p in lps], 'type': ty,
+                                  'value': val, 'hints': 'abbrev', 'safety': 'safe', 'all': [self.name(n)]}})
+
+    def ind(self, n, ty, ctors, lps=(), nparams=0, extra=None, rec=None):
+        nid = self.name(n)
+        lp = [self.name(p) for p in lps]
+        t = {'name': nid, 'levelParams': lp, 'type': ty, 'numParams': nparams, 'numIndices': 0, 'all': [nid],
+             'ctors': [self.name(cn) for cn, _, _ in ctors], 'numNested': 0, 'isRec': False, 'isUnsafe': False,
+             'isReflexive': False}
+        t.update(extra or {})
+        cs = [{'name': self.name(cn), 'levelParams': lp, 'type': cty, 'induct': nid, 'cidx': i, 'numParams': nparams,
+               'numFields': nf, 'isUnsafe': False} for i, (cn, cty, nf) in enumerate(ctors)]
+        self.recs.append({'inductive': {'types': [t], 'ctors': cs, 'recs': rec or []}})
+
+    def raw(self):
+        return ('\n'.join(json.dumps(r) for r in self.recs) + '\n').encode()
+
+
+def codes(raw):
+    return sorted({f['code'] for f in ct.validate_export_ndjson_strict(raw)})
+
+
+FAILS = []
+
+
+def expect(label, raw, code=None):
+    got = codes(raw)
+    ok = (not got) if code is None else (code in got)
+    if not ok:
+        FAILS.append(f'{label}: expected {code or "accept"}, got {got}')
+
+
+def nat_s1_s2():
+    x = Exp()
+    t1 = x.sort(x.succ(0))
+    nat = x.c('Nat')
+    x.ind('Nat', t1, [('Nat.zero', nat, 0)])
+    for s in ('S1', 'S2'):
+        x.ind(s, t1, [(s + '.mk', x.pi(nat, x.c(s)), 1)])
+    return x, nat, x.app(x.c('S2.mk'), x.c('Nat.zero'))
+
+
+# ---------------- V1 (export-level Bool provenance) ----------------
+x = Exp(); b = x.c('Bool'); t1 = x.sort(x.succ(0))
+x.ind('Bool', t1, [('Bool.false', b, 0), ('Bool.true', b, 0)])
+expect('v1_benign_bool', x.raw())
+x = Exp(); b = x.c('Bool'); t1 = x.sort(x.succ(0))
+x.ind('Bool', t1, [('Bool.false', b, 0), ('Bool.true', b, 0)], lps=('u',))
+expect('v1_poly_bool_family', x.raw(), 'v1_export_bool_true_invariant')
+x = Exp(); u = x.param('u')
+x.defn('useBT', x.sort(x.succ(0)), x.c('Bool.true', [u]), lps=('u',))
+expect('v1_poly_bool_true_reference', x.raw(), 'v1_export_bool_true_invariant')
+x = Exp(); nat = x.c('Nat'); x.ind('Nat', x.sort(x.succ(0)), [('Nat.zero', nat, 0)])
+x.defn('Foo.Bool.true', nat, x.c('Nat.zero'))
+expect('v1_nested_shadow', x.raw(), 'v1_export_bool_true_invariant')
+x = Exp(); nat = x.c('Nat'); x.ind('Nat', x.sort(x.succ(0)), [('Nat.zero', nat, 0)])
+pv = x.name('_private.M'); n0 = len(x.nm); x.nm[('_private', 'M', 0)] = n0
+x.recs.append({'in': n0, 'num': {'pre': pv, 'i': 0}})
+for part in ('Bool', 'true'):
+    nid = len(x.nm); x.nm[('_p', part, nid)] = nid
+    x.recs.append({'in': nid, 'str': {'pre': n0, 'str': part}}); n0 = nid
+x.recs.append({'def': {'name': n0, 'levelParams': [], 'type': nat, 'value': x.c('Nat.zero'), 'hints': 'abbrev',
+                       'safety': 'safe'}})
+expect('v1_private_num_shadow', x.raw(), 'v1_export_bool_true_invariant')
+
+# ---------------- V2 (nested containers, proj, recursors) ----------------
+def nested_alias(hops):
+    x = Exp(); t1 = x.sort(x.succ(0)); covty = x.pi(t1, t1)
+    x.ind('Cov', covty, [('Mk', x.pi(t1, x.pi(x.bv(0), x.app(x.c('Cov'), x.bv(1)))), 1)], nparams=1)
+    x.defn('A0', covty, x.lam(t1, x.app(x.c('Cov'), x.bv(0))))
+    for i in range(1, hops + 1):
+        x.defn(f'A{i}', covty, x.lam(t1, x.app(x.c(f'A{i - 1}'), x.bv(0))))
+    tree = x.c('Tree')
+    x.ind('Tree', t1, [('Tree.node', x.pi(x.app(x.c(f'A{hops}'), tree), tree), 1)], extra={'numNested': 1, 'isRec': True})
+    return x.raw()
+expect('v2_alias_nested_5', nested_alias(5), 'v2_nested_container_non_prefixed_ctor')
+expect('v2_alias_nested_1100', nested_alias(1100), 'v2_nested_container_non_prefixed_ctor')
+x = Exp(); x.defn('_nested.Cov_1', x.sort(x.succ(0)), x.sort(0))
+expect('v2_nested_name_collision', x.raw(), 'v2_nested_name_collision')
+
+x, nat, mk2 = nat_s1_s2()
+x.defn('good', nat, x.proj('S1', 0, x.app(x.c('S1.mk'), x.c('Nat.zero'))))
+expect('v2_benign_proj', x.raw())
+x, nat, mk2 = nat_s1_s2(); x.defn('bad', nat, x.proj('S1', 0, mk2))
+expect('v2_proj_direct', x.raw(), 'v2_proj_integrity')
+x, nat, mk2 = nat_s1_s2(); s2 = x.c('S2'); x.defn('a0', s2, mk2)
+for i in range(1, 41):
+    x.defn(f'a{i}', s2, x.c(f'a{i - 1}'))
+x.defn('bad', nat, x.proj('S1', 0, x.c('a40')))
+expect('v2_proj_40_hop_def_chain', x.raw(), 'v2_proj_integrity')
+x, nat, mk2 = nat_s1_s2(); s2 = x.c('S2')
+x.defn('idS2', x.pi(s2, s2), x.lam(s2, x.bv(0)))
+x.defn('bad', nat, x.proj('S1', 0, x.app(x.c('idS2'), mk2)))
+expect('v2_proj_identity_def', x.raw(), 'v2_proj_integrity')
+x, nat, mk2 = nat_s1_s2(); s2 = x.c('S2')
+x.defn('bad', nat, x.proj('S1', 0, x.app(x.lam(s2, x.bv(0)), mk2)))
+expect('v2_proj_inline_beta', x.raw(), 'v2_proj_integrity')
+x, nat, mk2 = nat_s1_s2(); s2 = x.c('S2')
+x.ind('S3', x.sort(x.succ(0)), [('S3.mk', x.pi(s2, x.c('S3')), 1)])
+x.defn('bad', nat, x.proj('S1', 0, x.proj('S3', 0, x.app(x.c('S3.mk'), mk2))))
+expect('v2_proj_of_proj', x.raw(), 'v2_proj_integrity')
+x, nat, mk2 = nat_s1_s2(); s2 = x.c('S2')
+x.defn('bad', nat, x.proj('S1', 0, x.let(s2, mk2, x.bv(0))))
+expect('v2_proj_let_in_scrutinee', x.raw(), 'v2_proj_integrity')
+x, nat, mk2 = nat_s1_s2(); s2 = x.c('S2')
+x.defn('bad', nat, x.let(s2, mk2, x.proj('S1', 0, x.bv(0))))
+expect('v2_proj_let_bound', x.raw(), 'v2_proj_integrity')
+x, nat, mk2 = nat_s1_s2()
+x.defn('bad', nat, x.proj('S1', 0, x.app(x.c('Ghost.mk'), x.c('Nat.zero'))))
+expect('v2_proj_onto_undeclared_ctor', x.raw(), 'v3_dangling_reference')
+x, nat, mk2 = nat_s1_s2(); cur = mk2
+for _ in range(300):
+    cur = x.mdata(cur)
+x.defn('bad', nat, x.proj('S1', 0, cur))
+expect('v2_proj_300_mdata', x.raw(), 'v2_proj_integrity')
+x = Exp(); t1 = x.sort(x.succ(0)); a = x.c('A'); bb = x.c('B')
+x.ind('B', t1, [('B.mk', bb, 0)])
+x.ind('A', t1, [('A.mk', a, 0)], rec=[{'name': x.name('A.rec'), 'levelParams': [], 'type': t1, 'all': [x.name('A')],
+      'numParams': 0, 'numIndices': 0, 'numMotives': 1, 'numMinors': 1, 'k': False, 'isUnsafe': False,
+      'rules': [{'ctor': x.name('B.mk'), 'nfields': 0, 'rhs': bb}]}])
+expect('v2_malformed_rec_rules', x.raw(), 'v2_malformed_rec_rules')
+
+# ---------------- V4 (universe levels) ----------------
+def lvl_def(build):
+    x = Exp(); u = x.param('u'); l = build(x, u)
+    x.defn('d', x.sort(x.succ(l)), x.sort(l), lps=('u',)); return x.raw()
+expect('v4_disguised_max00', lvl_def(lambda x, u: x.lvl('imax', [x.lvl('max', [0, 0]), u])), 'v4_unnormalized_imax_zero')
+expect('v4_disguised_imax_u0', lvl_def(lambda x, u: x.lvl('imax', [x.lvl('imax', [u, 0]), u])), 'v4_unnormalized_imax_zero')
+expect('v4_nested_imax0', lvl_def(lambda x, u: x.lvl('imax', [0, x.lvl('imax', [0, u])])), 'v4_unnormalized_imax_zero')
+x = Exp(); u, v = x.param('u'), x.param('v')
+x.ind('Sw', x.sort(x.succ(x.lvl('max', [u, v]))), [('Sw.mk', x.c('Sw', [v, u]), 0)], lps=('u', 'v'))
+expect('v4_swapped_ctor_levels', x.raw(), 'v4_non_canonical_ctor_return_level')
+x = Exp(); u = x.param('u'); x.defn('dup', x.sort(x.succ(u)), x.sort(u), lps=('u', 'u'))
+expect('v4_duplicate_level_param', x.raw(), 'v4_duplicate_level_param')
+x = Exp(); v = x.param('v'); x.defn('und', x.sort(x.succ(v)), x.sort(v), lps=('u',))
+expect('v4_undeclared_level_param', x.raw(), 'v4_undeclared_level_param')
+def imax_alias(hops):
+    x = Exp(); la, lb = x.param('a'), x.param('b'); im = x.lvl('imax', [la, lb])
+    x.defn('I0', x.sort(x.succ(im)), x.sort(im), lps=('a', 'b'))
+    for i in range(1, hops + 1):
+        x.defn(f'I{i}', x.sort(x.succ(im)), x.c(f'I{i - 1}', [la, lb]), lps=('a', 'b'))
+    u = x.param('u')
+    x.defn('Use', x.sort(x.succ(x.succ(u))), x.c(f'I{hops}', [0, u]), lps=('u',))
+    return x.raw()
+expect('v4_alias_sort_imax', imax_alias(0), 'v4_unnormalized_imax_zero')
+expect('v4_alias_sort_imax_600', imax_alias(600), 'v4_unnormalized_imax_zero')
+# False-positive control: a constant whose universe argument only becomes
+# `imax 0 v` after instantiation (the shape of core `Lean.Order.instOrderPi`).
+x = Exp(); w = x.param('w'); x.ind('PO', x.sort(x.succ(0)), [('PO.mk', x.c('PO', [w]), 0)], lps=('w',))
+la, lb = x.param('a'), x.param('b'); im = x.lvl('imax', [la, lb])
+x.defn('inst', x.c('PO', [im]), x.c('PO.mk', [im]), lps=('a', 'b'))
+v = x.param('v'); x.defn('use', x.c('PO', [v]), x.c('inst', [0, v]), lps=('v',))
+got = codes(x.raw())
+if 'v4_unnormalized_imax_zero' in got:
+    FAILS.append(f'v4_const_level_instantiation_fp: {got}')
+
+# ---------------- V3 (framing, schema, DoS) ----------------
+m = (json.dumps(META) + '\n').encode()
+for lbl, val in (('float_id', b'1.0'), ('bool_id', b'true'), ('infinity_id', b'Infinity'), ('neg_inf_id', b'-Infinity')):
+    expect('v3_' + lbl, m + b'{"ie":' + val + b',"strVal":"a"}\n', 'v3_non_canonical_int')
+deep = b'{"ie":0,"mdata":{"data":' + b'{"k":' * 6 + b'{"a":1,"\\u0061":2}' + b'}' * 6 + b',"expr":0}}\n'
+expect('v3_dup_key_7_deep_unicode', m + deep, 'v3_duplicate_json_key')
+x = Exp(); x.ind('T', x.sort(x.succ(0)), [], extra={'isNested': True})
+expect('v3_isnested_true_numnested_0', x.raw(), 'v3_contradictory_nested_fields')
+expect('v3_duplicate_id', m + b'{"ie":0,"strVal":"a"}\n{"ie":0,"strVal":"b"}\n', 'v3_malformed_decl_schema')
+expect('v3_trailing_garbage', m + b'{"ie":0,"strVal":"a"} x\n', 'v3_malformed_decl_schema')
+expect('v3_empty_middle_line', m + b'\n{"ie":0,"strVal":"a"}\n', 'v3_malformed_decl_schema')
+expect('v3_trailing_bare_cr_at_eof', m + b'{"ie":0,"strVal":"a"}\r', 'v3_embedded_cr')
+expect('v3_crlf_accepted', m.replace(b'\n', b'\r\n') + b'{"ie":0,"strVal":"a"}\r\n')
+# Quadratic-amplification DoS: one 20k-node subterm shared by 2000 decls must
+# fail closed quickly on the linear work budget instead of running for minutes.
+x = Exp(); t1 = x.sort(x.succ(0)); nat = x.c('Nat'); x.ind('Nat', t1, [('Nat.zero', nat, 0)])
+f = x.lam(nat, x.bv(0)); cur = x.c('Nat.zero')
+for _ in range(20000):
+    cur = x.app(f, cur)
+for k in range(2000):
+    x.defn(f'd{k}', nat, cur)
+t0 = time.monotonic(); got = codes(x.raw()); dt = time.monotonic() - t0
+if 'v3_analysis_budget_exceeded' not in got or dt > 10.0:
+    FAILS.append(f'v3_shared_subterm_dos: {got} in {dt:.1f}s')
+
+# ---------------- V5 (surrogates, natVal) ----------------
+expect('v5_high_then_bmp', m + rb'{"ie":0,"strVal":"\ud800\u0041"}' + b'\n', 'v5_lone_high_surrogate')
+expect('v5_high_at_end', m + rb'{"ie":0,"strVal":"ab\ud800"}' + b'\n', 'v5_lone_high_surrogate')
+for bad in (b'"0_0"', b'"00"', b'"+0"', b'"-0"', b'"0 "'):
+    expect('v5_natval_' + bad.decode(), m + b'{"ie":0,"natVal":' + bad + b'}\n', 'v5_non_canonical_natval')
+
+# ---------------- Real lean4export prefix: 0 findings, low latency --------
+real = open(sys.argv[1], 'rb').read()
+best = min((lambda t: (ct.validate_export_ndjson_strict(real), time.monotonic() - t)[1])(time.monotonic()) for _ in range(3))
+if ct.validate_export_ndjson_strict(real):
+    FAILS.append('real_prefix: unexpected findings')
+if best > 0.05:
+    FAILS.append(f'real_prefix_latency: {best * 1000:.1f} ms')
+
+if FAILS:
+    print('\n'.join(FAILS))
+    sys.exit(1)
+print('PY_NDJSON_ADVERSARIAL_PASS')
+"##
+
 private def runNdjsonAndStageTests (tmpDir : System.FilePath) : IO Unit := do
   -- Benign reference 3.1.0 export with Bool, Pair, proj, def, thm, literals
   let benignRef := String.intercalate "\n" [
@@ -956,6 +1647,22 @@ private def runNdjsonAndStageTests (tmpDir : System.FilePath) : IO Unit := do
   assertTrue "py_ndjson_stage"
     (pyOut.exitCode == 0 && containsSub pyOut.stdout "PY_NDJSON_STAGE_PASS")
     s!"rc={pyOut.exitCode} stdout={pyOut.stdout} stderr={pyOut.stderr}"
+  -- Real `lean4export` output through the CLI, then the adversarial driver.
+  assertNdjsonPass tmpDir "real_prelude_prefix" realPreludeExportPrefix
+  let realPath := tmpDir / "real_prelude_prefix.ndjson"
+  let advOut ← runCmd "python3" #["-B", "-c", pyAdversarialDriver, realPath.toString]
+  assertTrue "py_ndjson_adversarial"
+    (advOut.exitCode == 0 && containsSub advOut.stdout "PY_NDJSON_ADVERSARIAL_PASS")
+    s!"rc={advOut.exitCode} stdout={advOut.stdout} stderr={advOut.stderr}"
+  -- CLI text mode must name the stage and exit 1 on a rejected export.
+  let badPath := tmpDir / "cli_text_reject.ndjson"
+  IO.FS.writeFile badPath (metaLine ++ "\n{\"ie\":-0,\"sort\":0}\n")
+  let txtOut ← runCmd "python3"
+    #["-B", "trusted/audit/check_trusted.py", "--validate-export-ndjson", badPath.toString]
+  assertTrue "cli_text_stage"
+    (txtOut.exitCode == 1 && containsSub txtOut.stderr "Trusted check failed (export_ndjson)"
+      && containsSub txtOut.stderr "v3_non_canonical_int")
+    s!"rc={txtOut.exitCode} stderr={txtOut.stderr}"
   IO.println "V3_V5_STAGE_PASS"
 
 def runAllStormAuditTests : IO Unit := do
