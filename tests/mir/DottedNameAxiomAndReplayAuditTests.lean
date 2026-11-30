@@ -127,8 +127,11 @@ FIXTURES = [
     ("v4_syntax", "Proof.Syntax", "syntax \"evilTok\" : term\nmacro_rules | `(evilTok) => `(1)\n", []),
     ("v4_export_unsafe", "Proof.ExportUnsafe", "export Array (mapMUnsafe)\n", []),
     ("v4_export_head", "Proof.ExportHead", "export List (head!)\n", []),
+    ("v4_export_squat_expected", "Proof.ExportSquat", "namespace Expected\nexport Nat (add)\nend Expected\n", []),
+    ("v4_export_squat_trusted", "Proof.ExportTrusted", "namespace Trusted\nexport Nat (add)\nend Trusted\n", []),
     ("v4_mod_export", "Proof.ModExport", "module\npublic section\nexport Array (mapMUnsafe)\nend\n", []),
     ("v4_simp_spec", "Proof.SimpSpec", "attribute [simp] Lean.Syntax.atom.sizeOf_spec\n", []),
+    ("v4_simp_unsafe", "Proof.SimpUnsafe", "attribute [simp] Array.mapMUnsafe\n", []),
     ("v4_mod_simp", "Proof.ModSimp", "module\npublic section\nattribute [simp] Lean.Syntax.atom.sizeOf_spec\nend\n", []),
     ("v4_inst_src", "Proof.InstSrc", "class MyCls (α : Type) where\n  val : Nat\n@[default_instance] instance instCls : MyCls Nat := ⟨0⟩\n", []),
     ("v4_imp_std", "Proof.ImpStd", "import Std\ntheorem impStdT : True := trivial\n", []),
@@ -140,6 +143,7 @@ FIXTURES = [
     ("v4_prelude_xor", "Proof.PreludeXor", "prelude\ndef Nat.xor : Prop → Prop := fun a => a\n", []),
     ("v4_priv_squat", "Proof.PrivSquat", "private def Expected.pwn : Nat := 1\n", []),
     ("v4_getbang_thm", "Proof.GetBangThm", "theorem gb (xs : List Nat) : True := (fun _ => trivial) (List.get!Internal xs 0)\n", []),
+    ("v4_getbang_thm_type", "Proof.GetBangThmType", "theorem gbt (xs : List Nat) : List.get!Internal xs 0 = List.get!Internal xs 0 := rfl\n", []),
     ("v4_getbang_def", "Proof.GetBangDef", "def gd (xs : List Nat) : Nat := List.get!Internal xs 0\n", []),
     ("v4_trusted_export", "Trusted.HonestExport", "namespace Trusted.HonestExport\ndef foo : Nat := 1\nend Trusted.HonestExport\n"
      "namespace Trusted.Other\nexport Trusted.HonestExport (foo)\nend Trusted.Other\n", []),
@@ -527,6 +531,8 @@ def build_jobs():
     v4 = [("v4_syntax", "for extension Lean.Parser.parserExtension", "forbidden namespace constant Lean.ParserDescr"),
           ("v4_export_unsafe", "targets unsafe/partial constant Array.mapMUnsafe", "of forbidden, unsafe, or partial Array.mapMUnsafe"),
           ("v4_export_head", "targets forbidden constant List.head!", "of forbidden, unsafe, or partial List.head!"),
+          ("v4_export_squat_expected", "export alias Expected.add squats reserved root Expected", "exports alias Expected.add into a reserved or malformed name"),
+          ("v4_export_squat_trusted", "export alias Trusted.add squats reserved root Trusted", "exports alias Trusted.add into a reserved or malformed name"),
           ("v4_mod_export", "targets unsafe/partial constant Array.mapMUnsafe", "of forbidden, unsafe, or partial Array.mapMUnsafe"),
           ("v4_simp_spec", "simp entry targets forbidden constant Lean.Syntax.atom.sizeOf_spec", "carries entries for extension Lean.indirectModUseExt"),
           ("v4_mod_simp", "simp entry targets forbidden constant Lean.Syntax.atom.sizeOf_spec", "carries entries for extension Lean.indirectModUseExt"),
@@ -536,6 +542,7 @@ def build_jobs():
           ("v4_headbang", "forbidden toolchain helper List.head!", "forbidden toolchain helper List.head!"),
           ("v4_prelude_xor", "shadows compiler-builtin constant", "cannot declare Nat.xor"),
           ("v4_priv_squat", "squats reserved target root Expected", "reserved target or kernel root Expected"),
+          ("v4_getbang_thm_type", "forbidden toolchain helper List.get!Internal", "forbidden toolchain helper List.get!Internal"),
           ("v4_getbang_def", "forbidden toolchain helper List.get!Internal", "forbidden toolchain helper List.get!Internal"),
           ("v4_imp_std", "direct import of Std is forbidden", "directly imports forbidden module Std"),
           ("v4_imp_init_meta", "direct import of Init.Meta is forbidden", "directly imports forbidden module Init.Meta"),
@@ -548,15 +555,19 @@ def build_jobs():
                  ("v4_dup_alias_unsafe", "Proof.ExportUnsafe", False, dup + " in a single artifact part", dup),
                  ("v4_meta_foreign", "Proof.HonestBase", False, "metaExt", "non-authenticated or foreign metaExt entries"),
                  ("v4_simp_only", "Proof.SimpSpec", False, "simp entry targets forbidden constant", "registers simp entry for forbidden"),
+                 ("v4_simp_unsafe_only", "Proof.HonestBase", False, "simp entry targets unsafe/partial constant Array.mapMUnsafe", "registers simp entry for forbidden, unsafe, or partial Array.mapMUnsafe"),
                  ("v4_mod_simp_only", "Proof.ModSimp", True, "simp entry targets forbidden constant", "registers simp entry for forbidden"),
                  ("v4_inst_val", "Proof.HonestBase", False, "instance entry targets unknown constant", "registers instance entry for forbidden"),
                  ("v4_definst", "Proof.HonestBase", False, "default_instance entry targets unknown constant", "registers default_instance entry for forbidden"),
                  ("v4_mod_part0_alias", "Proof.ModHonest", True, "targets unsafe/partial constant Array.mapMUnsafe", "of forbidden, unsafe, or partial Array.mapMUnsafe"),
                  ("v4_mod_part0_simp", "Proof.ModHonest", True, "simp entry targets forbidden constant Lean.Syntax.atom.sizeOf_spec", "registers simp entry for forbidden"),
+                 ("v4_mod_part0_inst", "Proof.ModHonest", True, "instance entry targets unknown constant", "registers instance entry for forbidden"),
                  ("v4_mod_part0_definst", "Proof.ModHonest", True, "default_instance entry targets unknown constant", "registers default_instance entry for forbidden"),
                  ("v4_mod_part0_ext", "Proof.ModHonest", True, "in artifact part outside the allowed compiled-extension set", "carries entries for extension Lean.Parser.parserExtension"),
                  ("v4_auto_set_option", "Proof.Auto", False, "unauthenticated Lean.Syntax constant fa._auto_1", "unauthenticated Lean.Syntax constant fa._auto_1"),
                  ("v4_auto_prere_field", "Proof.Auto", False, "unauthenticated Lean.Syntax constant fa._auto_1", "unauthenticated Lean.Syntax constant fa._auto_1"),
+                 ("v4_auto_prere_ns", "Proof.Auto", False, "unauthenticated Lean.Syntax constant fa._auto_1", "unauthenticated Lean.Syntax constant fa._auto_1"),
+                 ("v4_auto_decide_native", "Proof.Auto", False, "unauthenticated Lean.Syntax constant fa._auto_1", "unauthenticated Lean.Syntax constant fa._auto_1"),
                  ("v4_auto_priv_lean", "Proof.Auto", False, "unauthenticated Lean.Syntax constant fa._auto_1", "unauthenticated Lean.Syntax constant fa._auto_1"),
                  ("v4_auto_root2_priv", "Proof.Auto", False, "unauthenticated Lean.Syntax constant fa._auto_1", "unauthenticated Lean.Syntax constant fa._auto_1"),
                  ("v4_auto_dotted_io", "Proof.Auto", False, "unauthenticated Lean.Syntax constant fa._auto_1", "unauthenticated Lean.Syntax constant fa._auto_1"),
@@ -595,6 +606,8 @@ COMPANION_FORGERIES = [
     ("undeclared_level", "unbound Level.param u in declaration g4._unsafe_rec"),
     ("broken_all", "companion mutual block is not the parent mutual block suffixed by _unsafe_rec"),
     ("opaque_parent", "companion parent g4 is not a definition"),
+    ("extra_const", "companion introduces constant Nat.mul absent from parent closure"),
+    ("extra_lit", "companion introduces literal"),
 ]
 
 S = SCALARS_NS
@@ -646,6 +659,11 @@ PREFLIGHT_NEG = [
     ("specs_in_proof", "Proof.Pf", "namespace Specs.Pf\ndef x : Nat := 1\nend Specs.Pf\n", "cannot declare Specs.Pf.x"),
     ("proof_in_specs", "Specs.Pf", "namespace Proof.Pf\ndef x : Nat := 1\nend Proof.Pf\n", "cannot declare Proof.Pf.x"),
     ("mutual_open_lean", "Proof.Pf", "mutual\nopen Lean\ndef f : Nat := 1\nend\n", "cannot open forbidden namespace Lean"),
+    ("mutual_ns_no_leak", "Proof.Pf", "mutual\nnamespace Safe\ndef f : Nat := 1\nend\ndef Expected.pwn : Nat := 1\n", "cannot declare Expected.pwn"),
+    ("tactic_open_lean", "Proof.Pf", "theorem t : True := by\n  open Lean in\n  trivial\n", "cannot open forbidden namespace Lean"),
+    ("open_hiding_unsafe", "Proof.Pf", "open Array hiding size\ndef g := mapMUnsafe\n", "Array.mapMUnsafe"),
+    ("open_scoped_io", "Proof.Pf", "open scoped IO\n", "cannot open forbidden namespace IO"),
+    ("export_root_squat", "Proof.Pf", "namespace Expected\nexport Nat (add)\nend Expected\n", "export alias Expected.add squats reserved root Expected"),
     ("mixfix_expected", "Proof.Pf", "namespace Expected\ninfixl:50 \" +++ \" => Nat.add\nend Expected\n", "reserved namespace Expected"),
     ("attr_simp_panic", "Proof.Pf", "attribute [simp] panic\n", "resolves to forbidden panic"),
     ("priv_expected_pwn", "Proof.Pf", "private def Expected.pwn : Nat := 1\n", "cannot declare Expected.pwn"),
@@ -887,6 +905,13 @@ def checker_e2e(ct):
     except ct.Failure as err:
         dup_msg = f"F{err.code} why={needle_in(str(err), 'duplicate JSON object key')}"
     print(f"PY_checker_strict_lock: {dup_msg}")
+    # Live `--audit-olean` CLI rejects duplicate JSON keys via `strict_json_loads`.
+    dup_req = TMP / "dup_olean_req.json"
+    dup_req.write_text('{"scope": "a", "scope": "b"}')
+    cli = subprocess.run([sys.executable, "-B", str(REPO / "trusted/audit/check_trusted.py"),
+                          "--audit-olean", str(dup_req)], capture_output=True, text=True)
+    cli_err = cli.stdout + cli.stderr
+    print(f"PY_cli_audit_olean_dup: rc={cli.returncode} why={needle_in(cli_err, 'duplicate JSON object key')}")
 
 
 PROSE_LIMIT = 80
@@ -1104,7 +1129,13 @@ def companionForgeries : Array (String × (ModuleData → ModuleData)) := #[
   ("illtyped", mapConst g4r (mapDefn fun v => { v with value := .lam `n natC (.const g4r []) .default })),
   ("undeclared_level", mapConst g4r (mapDefn fun v => { v with value := undeclaredLevelBody })),
   ("broken_all", mapConst g4r (mapDefn fun v => { v with all := [g4r, g5r] })),
-  ("opaque_parent", mapConst `g4 toOpaque)]
+  ("opaque_parent", mapConst `g4 toOpaque),
+  ("extra_const", mapConst g4r (mapDefn fun v =>
+    { v with value := v.value.replace fun
+      | .lit (.natVal 0) => some (.app (.app (.const ``Nat.mul []) (.lit (.natVal 0))) (.lit (.natVal 0)))
+      | _ => none })),
+  ("extra_lit", mapConst g4r (mapDefn fun v =>
+    { v with value := v.value.replace fun | .lit (.natVal 1) => some (.lit (.natVal 99)) | _ => none }))]
 
 def dropExt (key : Name) (d : ModuleData) : ModuleData :=
   { d with entries := d.entries.filter fun (n, _) => n != key }
@@ -1125,6 +1156,12 @@ def mkStrListExpr : List String → Expr
 
 def mkPrereDecl (d : Name) (fs : List String) : Expr :=
   .app (.app (.const ``Lean.Syntax.Preresolved.decl []) (mkNameExpr d)) (mkStrListExpr fs)
+
+def mkPrereNs (ns : Name) : Expr :=
+  .app (.const ``Lean.Syntax.Preresolved.namespace []) (mkNameExpr ns)
+
+def mkAtomStx (val : String) : Expr :=
+  .app (.const ``Lean.mkAtom []) (.lit (.strVal val))
 
 def mkPrereListExpr : List Expr → Expr
   | [] => .app (.const ``List.nil [.zero]) (.const ``Lean.Syntax.Preresolved [])
@@ -1255,6 +1292,10 @@ def runOeaReplayChecks : IO Unit := do
   forgeSingle tmp "v4_trusted_export" "v4_dup_alias_honest" `Trusted.HonestExport "Trusted/HonestExport" trailingAlias
   forgeSingle tmp "v4_export_unsafe" "v4_dup_alias_unsafe" `Proof.ExportUnsafe "Proof/ExportUnsafe" trailingAlias
   forgeSingle tmp "v4_simp_spec" "v4_simp_only" `Proof.SimpSpec "Proof/SimpSpec" (dropExt `Lean.indirectModUseExt)
+  let (simpUnsafeData, _) ← readModuleData (tmp / "fx" / "v4_simp_unsafe" / "Proof/SimpUnsafe.olean")
+  let simpUnsafeEnts := (simpUnsafeData.entries.find? (·.1 == `Lean.Meta.simpExtension)).map (·.2) |>.getD #[]
+  forgeSingle tmp "honest_base" "v4_simp_unsafe_only" `Proof.HonestBase "Proof/HonestBase"
+    (pushOrReplaceExt `Lean.Meta.simpExtension simpUnsafeEnts)
   forgeModule tmp "v4_mod_simp" "v4_mod_simp_only" `Proof.ModSimp "Proof/ModSimp" (dropExt `Lean.indirectModUseExt)
   -- `instanceExtension` & `defaultInstanceExtension` (single-part and
   -- part-0-only 3-part).
@@ -1276,6 +1317,8 @@ def runOeaReplayChecks : IO Unit := do
   let modSimpEnts := (modSimp0.entries.find? (·.1 == `Lean.Meta.simpExtension)).map (·.2) |>.getD #[]
   forgeModulePart0 tmp "v4_mod_honest" "v4_mod_part0_simp" `Proof.ModHonest "Proof/ModHonest"
     (pushOrReplaceExt `Lean.Meta.simpExtension modSimpEnts)
+  forgeModulePart0 tmp "v4_mod_honest" "v4_mod_part0_inst" `Proof.ModHonest "Proof/ModHonest"
+    (pushOrReplaceExt `Lean.Meta.instanceExtension instEnts)
   forgeModulePart0 tmp "v4_mod_honest" "v4_mod_part0_definst" `Proof.ModHonest "Proof/ModHonest"
     (pushOrReplaceExt `Lean.Meta.defaultInstanceExtension defInstEnts)
   let (synData, _) ← readModuleData (tmp / "fx" / "v4_syntax" / "Proof/Syntax.olean")
@@ -1289,6 +1332,10 @@ def runOeaReplayChecks : IO Unit := do
     mapConst (nm ["fa", "_auto_1"]) (mapDefn fun v => { v with value := val }) d
   forgeSingle tmp "v4_auto" "v4_auto_prere_field" `Proof.Auto "Proof/Auto"
     (setAutoVal (mkAutoNode `Lean.Parser.Tactic.tacticSeq [mkIdentStx "x" `x [mkPrereDecl `Array ["mapMUnsafe"]]]))
+  forgeSingle tmp "v4_auto" "v4_auto_prere_ns" `Proof.Auto "Proof/Auto"
+    (setAutoVal (mkAutoNode `Lean.Parser.Tactic.tacticSeq [mkIdentStx "x" `x [mkPrereNs `IO]]))
+  forgeSingle tmp "v4_auto" "v4_auto_decide_native" `Proof.Auto "Proof/Auto"
+    (setAutoVal (mkAutoNode `Lean.Parser.Tactic.decide [mkAtomStx "native"]))
   forgeSingle tmp "v4_auto" "v4_auto_priv_lean" `Proof.Auto "Proof/Auto"
     (setAutoVal (mkAutoNode `Lean.Parser.Tactic.tacticSeq [mkIdentStx "evil" (privName ["Lean", "Elab"] ["evil"]) []]))
   forgeSingle tmp "v4_auto" "v4_auto_root2_priv" `Proof.Auto "Proof/Auto"
@@ -1529,7 +1576,7 @@ private def runLiveSuite : IO Unit := do
   IO.println s!"tmp_clean={!stillExists}"
 
 /--
-info: PY_fixtures: compiled=64 clean=true
+info: PY_fixtures: compiled=68 clean=true
 OEA_parse_grid: n=52 B=11 U=3 M=0 rejected=38
 OEA_v1_structured: spoofNe=true sameRender=true spoofWellFormed=false
 OEA_admission: n=26 bad=#[]
@@ -1847,6 +1894,20 @@ TB v3_comp_opaque_parent: audit=- theory=- test=-
   audit: why=unsafe/partial Trusted declaration g4._unsafe_rec
   theory: why=unsafe/partial declaration g4._unsafe_rec in Proof.HonestRec
   test: why=unsafe/partial test declaration g4._unsafe_rec in Proof.HonestRec
+OEA v3_comp_extra_const: rc=1 policy
+    compilerOverrideAttribute=1,partialOrUnsafeRecDependency=1
+  why=companion introduces constant Nat.mul absent from parent closure
+TB v3_comp_extra_const: audit=- theory=- test=-
+  audit: why=unsafe/partial Trusted declaration g4._unsafe_rec
+  theory: why=unsafe/partial declaration g4._unsafe_rec in Proof.HonestRec
+  test: why=unsafe/partial test declaration g4._unsafe_rec in Proof.HonestRec
+OEA v3_comp_extra_lit: rc=1 policy
+    compilerOverrideAttribute=1,partialOrUnsafeRecDependency=1
+  why=companion introduces literal
+TB v3_comp_extra_lit: audit=- theory=- test=-
+  audit: why=unsafe/partial Trusted declaration g4._unsafe_rec
+  theory: why=unsafe/partial declaration g4._unsafe_rec in Proof.HonestRec
+  test: why=unsafe/partial test declaration g4._unsafe_rec in Proof.HonestRec
 OEA v3_native_proof: rc=1 policy unapprovedAxiom=1
   why=malformed or spoofed native-evaluation axiom
 OEA v3_native_proof_prov: rc=1 policy unapprovedAxiom=1
@@ -1887,6 +1948,16 @@ OEA v4_export_head: rc=1 policy forbiddenExport=1
 TB v4_export_head: audit=forbiddenExport theory=forbiddenExport
     test=forbiddenExport
   why=of forbidden, unsafe, or partial List.head!
+OEA v4_export_squat_expected: rc=1 policy forbiddenExport=1
+  why=export alias Expected.add squats reserved root Expected
+TB v4_export_squat_expected: audit=forbiddenExport theory=forbiddenExport
+    test=forbiddenExport
+  why=exports alias Expected.add into a reserved or malformed name
+OEA v4_export_squat_trusted: rc=1 policy forbiddenExport=1
+  why=export alias Trusted.add squats reserved root Trusted
+TB v4_export_squat_trusted: audit=forbiddenExport theory=forbiddenExport
+    test=forbiddenExport
+  why=exports alias Trusted.add into a reserved or malformed name
 OEA v4_mod_export: rc=1 policy forbiddenExport=1
   why=targets unsafe/partial constant Array.mapMUnsafe
 TB v4_mod_export: audit=forbiddenExport theory=forbiddenExport
@@ -1934,6 +2005,11 @@ OEA v4_priv_squat: rc=1 policy reservedRootSquat=1
 TB v4_priv_squat: audit=reservedRootSquat theory=reservedRootSquat
     test=reservedRootSquat
   why=reserved target or kernel root Expected
+OEA v4_getbang_thm_type: rc=1 policy forbiddenPanicRef=1
+  why=forbidden toolchain helper List.get!Internal
+TB v4_getbang_thm_type: audit=forbiddenPanicRef theory=forbiddenPanicRef
+    test=forbiddenPanicRef
+  why=forbidden toolchain helper List.get!Internal
 OEA v4_getbang_def: rc=1 policy forbiddenPanicRef=1
   why=forbidden toolchain helper List.get!Internal
 TB v4_getbang_def: audit=forbiddenPanicRef theory=forbiddenPanicRef
@@ -1976,6 +2052,11 @@ OEA v4_simp_only: rc=1 policy forbiddenAttributeTarget=1
 TB v4_simp_only: audit=forbiddenAttributeTarget theory=forbiddenAttributeTarget
     test=forbiddenAttributeTarget
   why=registers simp entry for forbidden
+OEA v4_simp_unsafe_only: rc=1 policy forbiddenAttributeTarget=2
+  why=simp entry targets unsafe/partial constant Array.mapMUnsafe
+TB v4_simp_unsafe_only: audit=forbiddenAttributeTarget
+    theory=forbiddenAttributeTarget test=forbiddenAttributeTarget
+  why=registers simp entry for forbidden, unsafe, or partial Array.mapMUnsafe
 OEA v4_mod_simp_only: rc=1 policy forbiddenAttributeTarget=1
   why=simp entry targets forbidden constant
 TB v4_mod_simp_only: audit=forbiddenAttributeTarget
@@ -2001,6 +2082,11 @@ OEA v4_mod_part0_simp: rc=1 policy forbiddenAttributeTarget=1
 TB v4_mod_part0_simp: audit=forbiddenAttributeTarget
     theory=forbiddenAttributeTarget test=forbiddenAttributeTarget
   why=registers simp entry for forbidden
+OEA v4_mod_part0_inst: rc=1 policy forbiddenAttributeTarget=1
+  why=instance entry targets unknown constant
+TB v4_mod_part0_inst: audit=forbiddenAttributeTarget
+    theory=forbiddenAttributeTarget test=forbiddenAttributeTarget
+  why=registers instance entry for forbidden
 OEA v4_mod_part0_definst: rc=1 policy forbiddenAttributeTarget=1
   why=default_instance entry targets unknown constant
 TB v4_mod_part0_definst: audit=forbiddenAttributeTarget
@@ -2021,6 +2107,18 @@ OEA v4_auto_prere_field: rc=1 policy
     autoParamInjection=2,forbiddenCompiledExtension=1,forbiddenNamespaceRef=1
   why=unauthenticated Lean.Syntax constant fa._auto_1
 TB v4_auto_prere_field: audit=autoParamInjection theory=autoParamInjection
+    test=autoParamInjection
+  why=unauthenticated Lean.Syntax constant fa._auto_1
+OEA v4_auto_prere_ns: rc=1 policy
+    autoParamInjection=2,forbiddenCompiledExtension=1,forbiddenNamespaceRef=1
+  why=unauthenticated Lean.Syntax constant fa._auto_1
+TB v4_auto_prere_ns: audit=autoParamInjection theory=autoParamInjection
+    test=autoParamInjection
+  why=unauthenticated Lean.Syntax constant fa._auto_1
+OEA v4_auto_decide_native: rc=1 policy
+    autoParamInjection=2,forbiddenCompiledExtension=1,forbiddenNamespaceRef=1
+  why=unauthenticated Lean.Syntax constant fa._auto_1
+TB v4_auto_decide_native: audit=autoParamInjection theory=autoParamInjection
     test=autoParamInjection
   why=unauthenticated Lean.Syntax constant fa._auto_1
 OEA v4_auto_priv_lean: rc=1 policy
@@ -2148,6 +2246,14 @@ PF specs_in_proof: tag=reservedRootSquat why=cannot declare Specs.Pf.x
 PF proof_in_specs: tag=reservedRootSquat why=cannot declare Proof.Pf.x
 PF mutual_open_lean: tag=forbiddenNamespaceRef why=cannot open forbidden
     namespace Lean
+PF mutual_ns_no_leak: tag=reservedRootSquat why=cannot declare Expected.pwn
+PF tactic_open_lean: tag=forbiddenNamespaceRef why=cannot open forbidden
+    namespace Lean
+PF open_hiding_unsafe: tag=forbiddenNamespaceRef why=Array.mapMUnsafe
+PF open_scoped_io: tag=forbiddenNamespaceRef why=cannot open forbidden namespace
+    IO
+PF export_root_squat: tag=forbiddenExport why=export alias Expected.add squats
+    reserved root Expected
 PF mixfix_expected: tag=reservedRootSquat why=reserved namespace Expected
 PF attr_simp_panic: tag=forbiddenAttributeTarget why=resolves to forbidden panic
 PF priv_expected_pwn: tag=reservedRootSquat why=cannot declare Expected.pwn
@@ -2187,7 +2293,7 @@ PF pos_trusted_export: OK
 PF pos_proof_ns: OK
 PF pos_specs_ns: OK
 PF pos_deriving: OK
-PY_cases: n=311 unexpected=0
+PY_cases: n=334 unexpected=0
 PY_parse_parity: n=52 oea=True tb=True
 PY_strict_json: ['OK', 'ValueError', 'ValueError', 'ValueError', 'ValueError',
     'ValueError', 'OK']
@@ -2230,6 +2336,7 @@ PY_validate_native_diag: kernelConfirmed=['Proof.NativeOk._native.ax_0']
     gate=F2:-
 PY_validate_tb_audit: honest=OK singleQuot=F2:malformedDeclName
 PY_checker_strict_lock: F2 why=duplicate JSON object key
+PY_cli_audit_olean_dup: rc=2 why=duplicate JSON object key
 tmp_clean=true
 -/
 #guard_msgs in
