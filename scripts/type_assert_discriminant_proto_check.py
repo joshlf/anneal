@@ -13,19 +13,21 @@ Four independent checks, each reported and all required for exit status 0:
 
 1. `dialects`: parse `RustIntrinsicKind` and `classifyRustIntrinsic?` of both
    Trusted MIR dialects, confirm none of the 11 target intrinsics is modeled,
-   and compare the dialects. Differences between the dialects are reported in
-   full; the check passes only when they are exactly the recorded baseline, so
-   a new difference (or a repaired one) is never silent.
+   and compare the dialects: intrinsic kinds, the helpers the intrinsics would
+   reuse, and the constructors and fields of every data type. Differences are
+   reported in full; the check passes only when they are exactly the recorded
+   baseline, so a new difference (or a repaired one) is never silent.
 2. `vendored`: the vendored Miri dispatcher has an arm for each target
-   intrinsic at the recorded line, its bytes match the vendoring manifest, and
-   `trusted/`, `lean-miri/vendor/` and `minirust/` do not differ from the base
-   ref.
+   intrinsic at the recorded line, every vendored file the prototype relies on
+   matches the vendoring manifest byte for byte, and `trusted/`,
+   `lean-miri/vendor/` and `minirust/` do not differ from the base ref.
 3. `zerocopy`: a census of the target intrinsics and of the standard-library
    wrappers that expand to them in the `zerocopy` crate sources, split into
    production code, test-only code and comments.
 4. `proto`: the prototype Lean test has no `sorry`, `admit`, `native_decide`
-   or `axiom`, and its coverage table names at least one theorem for each of
-   the 11 intrinsics.
+   or `axiom`, its coverage table names at least one theorem for each of the
+   11 intrinsics, and its trailing audit checks axioms and that the covering
+   theorems run the vendored dispatcher.
 
 Run from anywhere:
 
@@ -114,6 +116,20 @@ BASELINE_HELPER_BODIES_DIFFER: list[str] = [
     "decodeValueFromBytes",
     "evalPlaceDiscriminant",
 ]
+# Data types (`<file>::<name>`) declared in one dialect only, and data types
+# whose constructors or fields differ, with the members only one side has.
+BASELINE_TYPES_ONLY_IN: dict[str, list[str]] = {
+    "V2026_06_01": ["MirSemantics/Terminators.lean::WriteBytesAction"],
+    "V2026_08_01": [],
+}
+BASELINE_TYPE_MEMBERS_ONLY_IN: dict[str, dict[str, list[str]]] = {
+    "Layout.lean::TypeLayout": {"V2026_06_01": ["variantDiscriminants"], "V2026_08_01": []},
+    "MirSemantics/State.lean::Value": {"V2026_06_01": ["uninit"], "V2026_08_01": []},
+    "MirSemantics/Terminators.lean::RustIntrinsicKind": {
+        "V2026_06_01": ["copyNonOverlapping", "writeBytes"],
+        "V2026_08_01": [],
+    },
+}
 # `isAbortingPanicDefPath` already routes this path to an abort in both
 # dialects, outside `RustIntrinsicKind`.
 ABORT_DEF_PATH = "core::intrinsics::abort"
@@ -176,6 +192,15 @@ BASELINE_ANCHORS = [
         128,
     ),
 ]
+# Vendored files whose definitions the prototype test runs. Each must match
+# the vendoring manifest.
+VENDORED_USED = sorted(
+    {rel for rel, _, _ in BASELINE_ANCHORS}
+    | {
+        "lean-miri/vendor/Miri/Interpreter/DynamicLayout.lean",
+        "lean-miri/vendor/Miri/TreeBorrows/MachineMemoryHooks.lean",
+    }
+)
 ISOLATED_DIRS = ["trusted/", "lean-miri/vendor/", "minirust/"]
 
 PROTO_TEST = "tests/mir/TypeAssertDiscriminantProtoTests.lean"
@@ -321,6 +346,34 @@ def find_helper(trusted_root: Path, dialect: str, name: str) -> dict[str, Any] |
                 "sha256": hashlib.sha256(normalized.encode("utf-8")).hexdigest(),
             }
     return None
+
+
+def dialect_declarations(trusted_root: Path, dialect: str) -> dict[str, list[str]]:
+    """The constructors of every top-level `inductive` and the fields of every
+    `structure` of a dialect, keyed by `<file>::<name>`."""
+    root = trusted_root / dialect
+    out: dict[str, list[str]] = {}
+    for path in sorted(root.rglob("*.lean")):
+        lines = strip_lean(read_text(path), keep_strings=True).split("\n")
+        rel = path.relative_to(root).as_posix()
+        i = 0
+        while i < len(lines):
+            m = re.match(r"^(inductive|structure)\s+([\w.']+)", lines[i])
+            if not m:
+                i += 1
+                continue
+            member = re.compile(
+                r"^\s*\|\s*([\w']+)" if m.group(1) == "inductive" else r"^  ([\w']+)\s*:"
+            )
+            members: list[str] = []
+            i += 1
+            while i < len(lines) and not TOP_LEVEL.match(lines[i]):
+                hit = member.match(lines[i])
+                if hit:
+                    members.append(hit.group(1))
+                i += 1
+            out[f"{rel}::{m.group(2)}"] = members
+    return out
 
 
 def parse_dialect(trusted_root: Path, dialect: str) -> dict[str, Any]:
@@ -485,11 +538,37 @@ def check_dialects(repo: Path) -> dict[str, Any]:
             f"baseline records {sorted(BASELINE_HELPER_BODIES_DIFFER)}"
         )
 
+    declarations = {d: dialect_declarations(trusted_root, d) for d in DIALECTS}
+    types_only_in = {
+        first: sorted(set(declarations[first]) - set(declarations[second])),
+        second: sorted(set(declarations[second]) - set(declarations[first])),
+    }
+    members_only_in: dict[str, dict[str, list[str]]] = {}
+    for key in sorted(set(declarations[first]) & set(declarations[second])):
+        ours, theirs = declarations[first][key], declarations[second][key]
+        if ours != theirs:
+            members_only_in[key] = {
+                first: [x for x in ours if x not in theirs],
+                second: [x for x in theirs if x not in ours],
+            }
+    if types_only_in != {d: sorted(BASELINE_TYPES_ONLY_IN[d]) for d in DIALECTS}:
+        errors.append(
+            f"data types declared in one dialect only: {types_only_in}, baseline records "
+            f"{BASELINE_TYPES_ONLY_IN}"
+        )
+    if members_only_in != BASELINE_TYPE_MEMBERS_ONLY_IN:
+        errors.append(
+            f"data types whose members differ between dialects: {members_only_in}, "
+            f"baseline records {BASELINE_TYPE_MEMBERS_ONLY_IN}"
+        )
+
     drift = {
         "kinds_only_in": only_in,
         "helpers_missing": {d: sorted(missing[d]) for d in DIALECTS},
         "helpers_with_different_definitions": sorted(bodies_differ),
         "helpers_in_different_files": sorted(files_differ),
+        "data_types_only_in": types_only_in,
+        "data_type_members_only_in": members_only_in,
     }
     notes.append(
         "KNOWN DRIFT (matches the recorded baseline, not masked): "
@@ -505,6 +584,7 @@ def check_dialects(repo: Path) -> dict[str, Any]:
         "notes": notes,
         "dialects": summary,
         "shared_kind_count": len(shared),
+        "data_type_count": {d: len(declarations[d]) for d in DIALECTS},
         "drift": drift,
         "helpers": helpers,
     }
@@ -555,21 +635,32 @@ def check_vendored(repo: Path, base_ref: str) -> dict[str, Any]:
             errors.append(f"{rel}: /{regex}/ at lines {hits}, baseline records [{expected}]")
 
     digest = hashlib.sha256(raw).hexdigest()
-    manifest_digest = None
+    manifest: dict[str, str] = {}
+    upstream_pins: dict[str, str] = {}
     try:
         pin = json.loads(read_text(repo / VENDORED_PIN))
-        rel = Path(VENDORED_INTRINSICS).relative_to("lean-miri/vendor").as_posix()
-        for entry in pin["vendor_tree"]["files"]:
-            if entry["path"] == rel:
-                manifest_digest = entry["sha256"]
-    except (OSError, KeyError, ValueError) as exc:
-        errors.append(f"{VENDORED_PIN}: {exc}")
-    if manifest_digest is None:
-        errors.append(f"{VENDORED_PIN}: no manifest entry for the dispatcher")
-    elif manifest_digest != digest:
-        errors.append(
-            f"{VENDORED_INTRINSICS}: sha256 {digest} differs from the vendoring manifest"
-        )
+        manifest = {entry["path"]: entry["sha256"] for entry in pin["vendor_tree"]["files"]}
+        upstream_pins = {
+            key: str(pin["upstream_pins"][key]) for key in ("rustc_commit", "miri_commit")
+        }
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        errors.append(f"{VENDORED_PIN}: {exc!r}")
+    vendored_files: dict[str, Any] = {}
+    for rel in VENDORED_USED:
+        try:
+            file_digest = hashlib.sha256((repo / rel).read_bytes()).hexdigest()
+        except OSError as exc:
+            errors.append(str(exc))
+            continue
+        recorded = manifest.get(Path(rel).relative_to("lean-miri/vendor").as_posix())
+        vendored_files[rel] = {"sha256": file_digest, "matches_manifest": recorded == file_digest}
+        if recorded is None:
+            errors.append(f"{VENDORED_PIN}: no manifest entry for {rel}")
+        elif recorded != file_digest:
+            errors.append(f"{rel}: sha256 {file_digest} differs from the vendoring manifest")
+    manifest_digest = manifest.get(
+        Path(VENDORED_INTRINSICS).relative_to("lean-miri/vendor").as_posix()
+    )
 
     isolation: dict[str, Any] = {"base_ref": base_ref}
     code, _ = run_git(repo, "rev-parse", "--verify", "--quiet", base_ref + "^{commit}")
@@ -593,8 +684,9 @@ def check_vendored(repo: Path, base_ref: str) -> dict[str, Any]:
         if dirty:
             errors.append(f"uncommitted changes under {ISOLATED_DIRS}: {dirty}")
     notes.append(
-        'the pinned standard library names the abort intrinsic `core::intrinsics::abort`; '
-        'the vendored dispatcher only has an arm for "abort_immediate"'
+        'abort naming: the dispatcher has an arm for "abort_immediate" and none for "abort"; '
+        f"both Trusted dialects list `{ABORT_DEF_PATH}` as an aborting path (the vendored "
+        "interpreter follows a later rustc, which renamed the intrinsic)"
     )
     return {
         "ok": not errors,
@@ -604,6 +696,8 @@ def check_vendored(repo: Path, base_ref: str) -> dict[str, Any]:
         "anchors": anchors,
         "dispatcher_sha256": digest,
         "matches_vendoring_manifest": manifest_digest == digest,
+        "vendored_files": vendored_files,
+        "upstream_pins": upstream_pins,
         "isolation": isolation,
     }
 
@@ -770,10 +864,16 @@ ATTR = re.compile(r"#\s*(!?)\s*\[")
 
 
 def scan_item_end(code: str, start: int) -> tuple[int, bool]:
-    """Advance past balanced `(...)` and `[...]` from `start` to find an item's
-    top-level `{...}` block or terminating `;`."""
+    """The end of the item that starts at `start`: just past its body block, or
+    just past its terminating `;` (then the flag is set).
+
+    Balanced `(...)` and `[...]` are skipped, and so is a `{...}` inside
+    generic angle brackets: `Foo<{ N }>` is a const generic argument, not the
+    body. `<<`, `<=`, `<-`, `->` and `=>` are operators, not brackets.
+    """
     i = start
     n = len(code)
+    angle = 0
     while i < n:
         ch = code[i]
         if ch == "(":
@@ -781,9 +881,22 @@ def scan_item_end(code: str, start: int) -> tuple[int, bool]:
         elif ch == "[":
             i = match_delim(code, i, "[", "]")
         elif ch == "{":
-            return match_delim(code, i, "{", "}"), False
+            end = match_delim(code, i, "{", "}")
+            if angle == 0:
+                return end, False
+            i = end
         elif ch == ";":
             return i + 1, True
+        elif ch == "<":
+            if code[i + 1 : i + 2] in ("<", "=", "-"):
+                i += 2
+            else:
+                angle += 1
+                i += 1
+        elif ch == ">":
+            if angle > 0 and code[i - 1 : i] not in ("-", "="):
+                angle -= 1
+            i += 1
         else:
             i += 1
     return n, False
@@ -1093,6 +1206,31 @@ LEXER_SELF_TESTS: list[tuple[str, str, dict[str, int], int, int, int]] = [
         0,
         0,
     ),
+    (
+        "#[cfg(test)]\nimpl Foo<{ 2 }> { fn t() { size_of::<u8>(); } }\n"
+        "fn p() { size_of::<u16>(); }",
+        "size_of",
+        {"call": 1},
+        1,
+        0,
+        0,
+    ),
+    (
+        "#[test]\nfn t() -> Option<u8> { size_of::<u8>(); None }\nfn p() { size_of::<u8>(); }",
+        "size_of",
+        {"call": 1},
+        1,
+        0,
+        0,
+    ),
+    (
+        "#[cfg(kani)]\nconst B: bool = 1 << 3 < size_of::<u8>();\nfn p() { size_of::<u8>(); }",
+        "size_of",
+        {"call": 1},
+        1,
+        0,
+        0,
+    ),
 ]
 
 
@@ -1272,6 +1410,12 @@ def check_proto(repo: Path) -> dict[str, Any]:
 
     if not re.search(r"^run_cmd\b", code, re.M) or "collectAxioms" not in code:
         errors.append(f"{PROTO_TEST}: no `run_cmd` axiom audit")
+    audit = code[code.rfind("\nrun_cmd") :]
+    if "``Miri.Interpreter.Intrinsics.eval" not in audit or "pCoverage" not in audit:
+        errors.append(
+            f"{PROTO_TEST}: the `run_cmd` audit does not check that covering theorems "
+            "reach the vendored dispatcher"
+        )
     if "Intrinsics.eval" not in code:
         errors.append(f"{PROTO_TEST}: never calls `Intrinsics.eval`")
 
@@ -1326,6 +1470,14 @@ def render(result: dict[str, Any]) -> str:
             same = entry.get("same_definition")
             suffix = "" if same is None else (" same" if same else " DIFFERENT definition")
             out.append(f"    helper {name}: {', '.join(cells)}{suffix}")
+        counts = d["data_type_count"]
+        out.append(
+            "    data types: "
+            + ", ".join(f"{dialect}={counts[dialect]}" for dialect in DIALECTS)
+            + f"; only in one dialect: {d['drift']['data_types_only_in']}"
+        )
+        for key, sides in d["drift"]["data_type_members_only_in"].items():
+            out.append(f"    data type {key}: members only in {sides}")
 
     header("vendored", "Vendored dispatcher anchors and isolation")
     v = checks["vendored"]
@@ -1337,7 +1489,13 @@ def render(result: dict[str, Any]) -> str:
             f"    isolation vs {iso['base_ref']}: changed={iso.get('changed_vs_base')} "
             f"uncommitted={iso.get('uncommitted')}"
         )
-        out.append(f"    dispatcher sha256 matches manifest: {v['matches_vendoring_manifest']}")
+        files = v["vendored_files"]
+        matching = sum(1 for entry in files.values() if entry["matches_manifest"])
+        out.append(f"    vendored files matching the manifest: {matching}/{len(VENDORED_USED)}")
+        pins = v["upstream_pins"]
+        out.append(
+            f"    upstream pins: rustc {pins.get('rustc_commit')}, miri {pins.get('miri_commit')}"
+        )
 
     header("zerocopy", "zerocopy first-customer census")
     z = checks["zerocopy"]
