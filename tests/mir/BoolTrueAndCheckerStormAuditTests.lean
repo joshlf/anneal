@@ -1230,6 +1230,12 @@ class Exp:
             cur = nxt
         return self.nm[cur]
 
+    def raw_name(self, pre, kind, val):
+        idx = len(self.nm)
+        self.nm[('raw', idx)] = idx
+        self.recs.append({'in': idx, kind: {'pre': pre, ('str' if kind == 'str' else 'i'): val}})
+        return idx
+
     def lvl(self, kind, val):
         key = (kind, json.dumps(val))
         if key not in self.lv:
@@ -1451,8 +1457,8 @@ expect('v3_trailing_garbage', m + b'{"ie":0,"strVal":"a"} x\n', 'v3_malformed_de
 expect('v3_empty_middle_line', m + b'\n{"ie":0,"strVal":"a"}\n', 'v3_malformed_decl_schema')
 expect('v3_trailing_bare_cr_at_eof', m + b'{"ie":0,"strVal":"a"}\r', 'v3_embedded_cr')
 expect('v3_crlf_accepted', m.replace(b'\n', b'\r\n') + b'{"ie":0,"strVal":"a"}\r\n')
-# Quadratic-amplification DoS: one 20k-node subterm shared by 2000 decls must
-# fail closed quickly on the linear work budget instead of running for minutes.
+# Linear-time sharing: a valid 20k-node subterm shared by 2000 decls must
+# validate in linear time (< 2 s) without quadratic blowup or false positives.
 x = Exp(); t1 = x.sort(x.succ(0)); nat = x.c('Nat'); x.ind('Nat', t1, [('Nat.zero', nat, 0)])
 f = x.lam(nat, x.bv(0)); cur = x.c('Nat.zero')
 for _ in range(20000):
@@ -1460,14 +1466,127 @@ for _ in range(20000):
 for k in range(2000):
     x.defn(f'd{k}', nat, cur)
 t0 = time.monotonic(); got = codes(x.raw()); dt = time.monotonic() - t0
+if got or dt > 2.0:
+    FAILS.append(f'v3_shared_subterm_linear: {got} in {dt:.2f}s')
+# Reduction-amplification DoS: 2000 distinct proj scrutinees each forcing a
+# 3000-step beta reduction must fail closed on the global linear work budget.
+x, nat, s2v = nat_s1_s2()
+s1 = x.c('S1'); s1v = x.app(x.c('S1.mk'), x.c('Nat.zero'))
+idf = x.lam(s1, x.bv(0)); base = s1v
+for _ in range(3000):
+    base = x.app(idf, base)
+for k in range(2000):
+    scr = x.app(idf, base) if k == 0 else x.e('app', {'fn': idf, 'arg': base}, fresh=True)
+    x.defn(f'p{k}', nat, x.proj('S1', 0, scr))
+t0 = time.monotonic(); got = codes(x.raw()); dt = time.monotonic() - t0
 if 'v3_analysis_budget_exceeded' not in got or dt > 10.0:
-    FAILS.append(f'v3_shared_subterm_dos: {got} in {dt:.1f}s')
+    FAILS.append(f'v3_work_budget_exhausted_dos: {got} in {dt:.2f}s')
 
 # ---------------- V5 (surrogates, natVal) ----------------
 expect('v5_high_then_bmp', m + rb'{"ie":0,"strVal":"\ud800\u0041"}' + b'\n', 'v5_lone_high_surrogate')
 expect('v5_high_at_end', m + rb'{"ie":0,"strVal":"ab\ud800"}' + b'\n', 'v5_lone_high_surrogate')
-for bad in (b'"0_0"', b'"00"', b'"+0"', b'"-0"', b'"0 "'):
+for bad in (b'"0_0"', b'"00"', b'"+0"', b'"-0"', b'"0 "', rb'"\u0031\u0030"'):
     expect('v5_natval_' + bad.decode(), m + b'{"ie":0,"natVal":' + bad + b'}\n', 'v5_non_canonical_natval')
+
+# ---------------- A1 hardening regressions ----------------
+# V2: let-bound 4150-hop def chain (exhausted bound_e fails closed)
+x, nat, s2v = nat_s1_s2()
+x.defn('d0', x.c('S2'), s2v)
+for i in range(1, 4150):
+    x.defn(f'd{i}', x.c('S2'), x.c(f'd{i - 1}'))
+x.defn('boom', nat, x.let(x.c('S1'), x.c('d4149'), x.proj('S1', 0, x.bv(0))))
+expect('a1_let_4150hop_exhausted', x.raw(), 'v2_proj_integrity')
+# V2: closed def lambda wrapper applyProj (S2.mk 0) and let-forwarded applyProj
+x, nat, s2v = nat_s1_s2()
+x.defn('applyProj', x.pi(x.c('S1'), nat), x.lam(x.c('S1'), x.proj('S1', 0, x.bv(0))))
+x.defn('boom', nat, x.app(x.c('applyProj'), s2v))
+expect('a1_def_apply_proj_beta', x.raw(), 'v2_proj_integrity')
+x, nat, s2v = nat_s1_s2()
+x.defn('applyProj', x.pi(x.c('S1'), nat), x.lam(x.c('S1'), x.proj('S1', 0, x.bv(0))))
+x.defn('boom', nat, x.let(x.c('S1'), s2v, x.app(x.c('applyProj'), x.bv(0))))
+expect('a1_let_def_apply_proj', x.raw(), 'v2_proj_integrity')
+# V2: unapplied ctor bound in let and applied inside proj scrutinee
+x, nat, _ = nat_s1_s2()
+x.defn('boom', nat, x.let(x.pi(nat, x.c('S2')), x.c('S2.mk'), x.proj('S1', 0, x.app(x.bv(0), x.c('Nat.zero')))))
+expect('a1_let_unapplied_ctor', x.raw(), 'v2_proj_integrity')
+# V2: 260-arg lambda spine exceeds old 256 cap
+x, nat, s2v = nat_s1_s2()
+cur = x.proj('S1', 0, x.bv(0))
+for _ in range(260):
+    cur = x.lam(nat, cur)
+for _ in range(259):
+    cur = x.app(cur, x.c('Nat.zero'))
+cur = x.app(cur, s2v)
+x.defn('boom', nat, cur)
+expect('a1_260arg_lam_spine', x.raw(), 'v2_proj_integrity')
+# V2: non-safe def hiding S2.mk 0 in proj
+x, nat, s2v = nat_s1_s2()
+x.recs.append({'def': {'name': x.name('uWrap'), 'levelParams': [], 'type': x.c('S1'),
+                       'value': s2v, 'safety': 'un' + 'safe', 'all': [x.name('uWrap')]}})
+x.defn('boom', nat, x.proj('S1', 0, x.c('uWrap')))
+expect('a1_nonsafe_def_proj', x.raw(), 'v2_proj_integrity')
+# V2: private flattened-dot ctor `_private.Evil.0.«Cov.Mk»` rejected
+x = Exp(); t1 = x.sort(x.succ(0))
+p0 = x.name('_private.Evil')
+p1 = x.raw_name(p0, 'num', 0)
+flat_c = x.raw_name(p1, 'str', 'Cov.Mk')
+cov_id = x.name('Cov')
+x.recs.append({'inductive': {
+    'types': [{'name': cov_id, 'levelParams': [], 'type': x.pi(t1, t1), 'numParams': 1, 'numIndices': 0,
+               'all': [cov_id], 'ctors': [flat_c], 'numNested': 0}],
+    'ctors': [{'name': flat_c, 'levelParams': [], 'type': x.pi(t1, x.app(x.c('Cov'), x.bv(0))),
+               'induct': cov_id, 'cidx': 0, 'numParams': 1, 'numFields': 0}],
+    'recs': []}})
+expect('a1_priv_flat_dot_ctor', x.raw(), 'v2_non_prefixed_ctor')
+# V2: nested container with private ctor hidden via `let C := Cov; C Tree`
+x = Exp(); t1 = x.sort(x.succ(0))
+p0 = x.name('_private.M')
+p1 = x.raw_name(p0, 'num', 0)
+pc1 = x.raw_name(p1, 'str', 'Cov')
+pc2 = x.raw_name(pc1, 'str', 'mk')
+cov_id = x.name('Cov')
+x.recs.append({'inductive': {
+    'types': [{'name': cov_id, 'levelParams': [], 'type': x.pi(t1, t1), 'numParams': 1, 'numIndices': 0,
+               'all': [cov_id], 'ctors': [pc2], 'numNested': 0}],
+    'ctors': [{'name': pc2, 'levelParams': [], 'type': x.pi(t1, x.app(x.c('Cov'), x.bv(0))),
+               'induct': cov_id, 'cidx': 0, 'numParams': 1, 'numFields': 0}],
+    'recs': []}})
+let_cov = x.let(x.pi(t1, t1), x.c('Cov'), x.app(x.bv(0), x.c('Tree')))
+x.ind('Tree', t1, [('Tree.node', x.pi(let_cov, x.c('Tree')), 1)], extra={'numNested': 1})
+expect('a1_nested_priv_ctor_let', x.raw(), 'v2_nested_container_non_prefixed_ctor')
+# V1: Bool with isNested=True without numNested
+x = Exp(); b = x.c('Bool'); t1 = x.sort(x.succ(0))
+t_id = x.name('Bool'); f_id = x.name('Bool.false'); tr_id = x.name('Bool.true')
+x.recs.append({'inductive': {
+    'types': [{'name': t_id, 'levelParams': [], 'type': t1, 'numParams': 0, 'numIndices': 0,
+               'all': [t_id], 'ctors': [f_id, tr_id], 'isNested': True}],
+    'ctors': [{'name': f_id, 'levelParams': [], 'type': b, 'induct': t_id, 'cidx': 0, 'numParams': 0, 'numFields': 0},
+              {'name': tr_id, 'levelParams': [], 'type': b, 'induct': t_id, 'cidx': 1, 'numParams': 0, 'numFields': 0}],
+    'recs': []}})
+expect('a1_bool_isnested_true', x.raw(), 'v1_export_bool_true_invariant')
+# V2: duplicate entries in inductive.all
+x = Exp(); t1 = x.sort(x.succ(0)); tid = x.name('T')
+x.ind('T', t1, [('T.mk', x.c('T'), 0)], extra={'all': [tid, tid]})
+expect('a1_dup_ind_all', x.raw(), 'v2_inductive_metadata_mismatch')
+# V2: recursor missing inductive levelParams
+x = Exp(); u = x.param('u')
+rec = [{'name': x.name('F.rec'), 'levelParams': [], 'type': x.sort(0), 'all': [x.name('F')],
+        'numParams': 0, 'numIndices': 0, 'numMotives': 1, 'numMinors': 1,
+        'rules': [{'ctor': x.name('F.mk'), 'nfields': 0, 'rhs': x.sort(0)}], 'k': False}]
+x.ind('F', x.sort(x.succ(u)), [('F.mk', x.c('F', [u]), 0)], lps=('u',), rec=rec)
+expect('a1_rec_missing_ind_lps', x.raw(), 'v2_malformed_rec_rules')
+# V4: opaque & inductive Sort (imax a b) instantiated with a = 0
+x = Exp(); la, lb, lu = x.param('a'), x.param('b'), x.param('u')
+im = x.lvl('imax', [la, lb])
+x.recs.append({'opaque': {'name': x.name('OpIm'), 'levelParams': [x.name('a'), x.name('b')],
+                          'type': x.sort(x.succ(im)), 'value': x.sort(im), 'isUnsafe': False, 'all': [x.name('OpIm')]}})
+x.defn('UseOp', x.sort(x.succ(x.succ(lu))), x.c('OpIm', [0, lu]), lps=('u',))
+expect('a1_opaque_sort_imax', x.raw(), 'v4_unnormalized_imax_zero')
+x = Exp(); la, lb, lu = x.param('a'), x.param('b'), x.param('u')
+im = x.lvl('imax', [la, lb])
+x.ind('IndIm', x.sort(im), [], lps=('a', 'b'))
+x.defn('UseInd', x.sort(x.succ(lu)), x.c('IndIm', [0, lu]), lps=('u',))
+expect('a1_ind_sort_imax', x.raw(), 'v4_unnormalized_imax_zero')
 
 # ---------------- Real lean4export prefix: 0 findings, low latency --------
 real = open(sys.argv[1], 'rb').read()

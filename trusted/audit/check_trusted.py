@@ -8663,25 +8663,44 @@ def _export_name_str(exact_name: tuple[tuple[str, str | int], ...]) -> str:
     return ".".join(str(v) for _, v in exact_name)
 
 
-def _export_ctor_prefixed(
+def _export_ctor_strict_prefixed(
     ind_exact: tuple[tuple[str, str | int], ...],
     ctor_exact: tuple[tuple[str, str | int], ...],
 ) -> bool:
-    if len(ctor_exact) > len(ind_exact) and ctor_exact[:len(ind_exact)] == ind_exact:
+    return len(ctor_exact) > len(ind_exact) and ctor_exact[:len(ind_exact)] == ind_exact
+
+
+def _export_ctor_prefixed(
+    ind_exact: tuple[tuple[str, str | int], ...],
+    ctor_exact: tuple[tuple[str, str | int], ...],
+    inductives: dict[tuple[tuple[str, str | int], ...], tuple[int, dict[str, object]]] | None = None,
+    names_table: dict[int, tuple[tuple[str, str | int], ...]] | None = None,
+) -> bool:
+    if _export_ctor_strict_prefixed(ind_exact, ctor_exact):
         return True
-    # Allow the computed-field `X._impl` / `X.c._impl` naming pattern.
+    # Allow the computed-field `X._impl` / `X.c._impl` naming pattern only when
+    # `X` is a declared inductive listing `X.c` as a constructor.
     if (ind_exact and ctor_exact and ind_exact[-1] == ("str", "_impl")
             and ctor_exact[-1] == ("str", "_impl")):
         base_ind = ind_exact[:-1]
         base_ctor = ctor_exact[:-1]
-        if len(base_ctor) > len(base_ind) and base_ctor[:len(base_ind)] == base_ind:
-            return True
-    # Allow private constructor names (`_private.<mod>.<n>.<ind>.<ctor>`).
+        if _export_ctor_strict_prefixed(base_ind, base_ctor):
+            if inductives is None or names_table is None:
+                return True
+            if base_ind in inductives:
+                _, biv = inductives[base_ind]
+                if base_ctor in [names_table[c] for c in biv["ctors"]]:
+                    return True
+    # Allow genuine private constructors (`_private.<mod>.<n>.<ind>.<ctor>`)
+    # using structured `Name` components (never splitting dotted strings).
     if ctor_exact and ctor_exact[0] == ("str", "_private") and (
             not ind_exact or ind_exact[0] != ("str", "_private")):
-        ind_canon = _export_canon_segments(ind_exact)
-        ctor_canon = _export_canon_segments(ctor_exact)
-        if len(ctor_canon) > len(ind_canon) and ctor_canon[:len(ind_canon)] == ind_canon:
+        rest = ctor_exact[1:]
+        user_exact: tuple[tuple[str, str | int], ...] | None = None
+        for idx, comp in enumerate(rest):
+            if comp[0] == "num" and idx + 1 < len(rest):
+                user_exact = rest[idx + 1:]
+        if user_exact is not None and _export_ctor_strict_prefixed(ind_exact, user_exact):
             return True
     return False
 
@@ -8838,6 +8857,7 @@ def validate_export_ndjson_strict(
     exprs: dict[int, tuple[object, ...]] = {}
     expr_has_unnorm_imax: dict[int, bool] = {}
     expr_has_any_imax: dict[int, bool] = {}
+    expr_has_proj: dict[int, bool] = {}
     expr_level_params: dict[int, frozenset[tuple[tuple[str, str | int], ...]]] = {}
     expr_const_refs: dict[int, list[tuple[tuple[tuple[str, str | int], ...], list[int]]]] = {}
     expr_projs: dict[int, list[tuple[tuple[tuple[str, str | int], ...], int, int]]] = {}
@@ -8956,6 +8976,7 @@ def validate_export_ndjson_strict(
                 and record.get("numParams") == 0
                 and record.get("numIndices") == 0
                 and record.get("numNested", 0) == 0
+                and record.get("isNested", False) is False
                 and [names[n] for n in record.get("all", [])] == [_EXPORT_BOOL_EXACT]
                 and [names[n] for n in record.get("ctors", [])] == [_EXPORT_BOOL_FALSE_EXACT, _EXPORT_BOOL_TRUE_EXACT]
             )
@@ -9370,6 +9391,7 @@ def validate_export_ndjson_strict(
                 exprs[eid] = ("bvar", val)
                 expr_has_unnorm_imax[eid] = False
                 expr_has_any_imax[eid] = False
+                expr_has_proj[eid] = False
                 expr_level_params[eid] = frozenset()
             elif kind == "sort":
                 lid = check_level_ref(val, lineno, "sort")
@@ -9378,6 +9400,7 @@ def validate_export_ndjson_strict(
                 exprs[eid] = ("sort", lid)
                 expr_has_unnorm_imax[eid] = level_has_unnorm_imax[lid]
                 expr_has_any_imax[eid] = level_has_any_imax[lid]
+                expr_has_proj[eid] = False
                 expr_level_params[eid] = level_params_used[lid]
             elif kind == "const":
                 if not isinstance(val, dict) or set(val) != {"name", "us"}:
@@ -9399,6 +9422,7 @@ def validate_export_ndjson_strict(
                 exprs[eid] = ("const", cnid, us)
                 expr_has_unnorm_imax[eid] = any(level_has_unnorm_imax[u] for u in us)
                 expr_has_any_imax[eid] = any(level_has_any_imax[u] for u in us)
+                expr_has_proj[eid] = False
                 ps: set[tuple[tuple[str, str | int], ...]] = set()
                 for u in us:
                     ps.update(level_params_used[u])
@@ -9415,6 +9439,7 @@ def validate_export_ndjson_strict(
                 exprs[eid] = ("app", fn_id, arg_id)
                 expr_has_unnorm_imax[eid] = expr_has_unnorm_imax[fn_id] or expr_has_unnorm_imax[arg_id]
                 expr_has_any_imax[eid] = expr_has_any_imax[fn_id] or expr_has_any_imax[arg_id]
+                expr_has_proj[eid] = expr_has_proj[fn_id] or expr_has_proj[arg_id]
                 expr_level_params[eid] = expr_level_params[fn_id] | expr_level_params[arg_id]
             elif kind in ("lam", "forallE"):
                 if not isinstance(val, dict) or set(val) != {"name", "type", "body", "binderInfo"}:
@@ -9431,6 +9456,7 @@ def validate_export_ndjson_strict(
                 exprs[eid] = (kind, bnid, ty_id, body_id)
                 expr_has_unnorm_imax[eid] = expr_has_unnorm_imax[ty_id] or expr_has_unnorm_imax[body_id]
                 expr_has_any_imax[eid] = expr_has_any_imax[ty_id] or expr_has_any_imax[body_id]
+                expr_has_proj[eid] = expr_has_proj[ty_id] or expr_has_proj[body_id]
                 expr_level_params[eid] = expr_level_params[ty_id] | expr_level_params[body_id]
             elif kind == "letE":
                 if not isinstance(val, dict) or set(val) != {"name", "type", "value", "body", "nondep"}:
@@ -9452,6 +9478,9 @@ def validate_export_ndjson_strict(
                 expr_has_any_imax[eid] = (
                     expr_has_any_imax[ty_id] or expr_has_any_imax[val_id] or expr_has_any_imax[body_id]
                 )
+                expr_has_proj[eid] = (
+                    expr_has_proj[ty_id] or expr_has_proj[val_id] or expr_has_proj[body_id]
+                )
                 expr_level_params[eid] = (
                     expr_level_params[ty_id] | expr_level_params[val_id] | expr_level_params[body_id]
                 )
@@ -9469,15 +9498,21 @@ def validate_export_ndjson_strict(
                 exprs[eid] = ("proj", tnid, val["idx"], sid)
                 expr_has_unnorm_imax[eid] = expr_has_unnorm_imax[sid]
                 expr_has_any_imax[eid] = expr_has_any_imax[sid]
+                expr_has_proj[eid] = True
                 expr_level_params[eid] = expr_level_params[sid]
                 expr_projs[eid] = [(names[tnid], val["idx"], sid)]
             elif kind == "natVal":
-                if not isinstance(val, str) or not val.isascii() or _EXPORT_NATVAL_RE.fullmatch(val) is None:
+                # Reject JSON escapes anywhere in a `natVal` record (e.g.
+                # `"\u0031\u0030"`): canonical natural literals are raw ASCII.
+                if (not isinstance(val, str) or not val.isascii()
+                        or _EXPORT_NATVAL_RE.fullmatch(val) is None
+                        or "\\" in line):
                     add_finding("v5_non_canonical_natval", lineno, f"non-canonical natVal literal {val!r}")
                     continue
                 exprs[eid] = ("natVal", val)
                 expr_has_unnorm_imax[eid] = False
                 expr_has_any_imax[eid] = False
+                expr_has_proj[eid] = False
                 expr_level_params[eid] = frozenset()
             elif kind == "strVal":
                 if not isinstance(val, str):
@@ -9486,6 +9521,7 @@ def validate_export_ndjson_strict(
                 exprs[eid] = ("strVal", val)
                 expr_has_unnorm_imax[eid] = False
                 expr_has_any_imax[eid] = False
+                expr_has_proj[eid] = False
                 expr_level_params[eid] = frozenset()
             else:  # mdata
                 if not isinstance(val, dict) or set(val) != {"data", "expr"}:
@@ -9497,6 +9533,7 @@ def validate_export_ndjson_strict(
                 exprs[eid] = ("mdata", inner)
                 expr_has_unnorm_imax[eid] = expr_has_unnorm_imax[inner]
                 expr_has_any_imax[eid] = expr_has_any_imax[inner]
+                expr_has_proj[eid] = expr_has_proj[inner]
                 expr_level_params[eid] = expr_level_params[inner]
             continue
 
@@ -9581,8 +9618,14 @@ def validate_export_ndjson_strict(
                 all_nids = check_name_list(payload["all"], lineno, f"{decl_kind}.all")
                 if all_nids is None:
                     continue
-                if not all_nids or (nid is not None and names[nid] not in [names[x] for x in all_nids]):
-                    add_finding("v3_malformed_decl_schema", lineno, f"{decl_kind}.all must be non-empty and include {decl_kind}.name")
+                all_ex_list = [names[x] for x in all_nids]
+                if (not all_nids
+                        or len(set(all_ex_list)) != len(all_ex_list)
+                        or (nid is not None and names[nid] not in all_ex_list)):
+                    add_finding(
+                        "v3_malformed_decl_schema", lineno,
+                        f"{decl_kind}.all must be a duplicate-free list including {decl_kind}.name",
+                    )
                     continue
             if "hints" in payload:
                 h = payload["hints"]
@@ -9723,10 +9766,10 @@ def validate_export_ndjson_strict(
             return True
         if not budget_reported:
             budget_reported = True
-            add_finding(
+            findings.append(_export_finding(
                 "v3_analysis_budget_exceeded", 0,
                 f"semantic analysis exceeded its linear work budget ({work_limit} steps)",
-            )
+            ))
         return False
 
     def collect_expr_subterms(
@@ -9793,6 +9836,7 @@ def validate_export_ndjson_strict(
         env: tuple[object, ...] | None = None
         stack: list[tuple[int, object]] = []
         frames: list[tuple[tuple[tuple[str, str | int], ...], int, list[tuple[int, object]]]] = []
+        seen_non_safe: set[tuple[tuple[str, str | int], ...]] = set()
         result: tuple[object, ...] = ("exhausted",)
         fuel = 0
         fuel_cap = min(_REDUCE_FUEL, max(0, work_limit - work_used))
@@ -9838,10 +9882,20 @@ def validate_export_ndjson_strict(
             if k == "const":
                 cex = names[node[1]]
                 dent = defs.get(cex)
-                if dent is not None and dent[1].get("safety", "safe") == "safe":
-                    term = dent[1]["value"]
-                    env = None
-                    continue
+                if dent is not None:
+                    safety = dent[1].get("safety", "safe")
+                    if safety == "safe":
+                        term = dent[1]["value"]
+                        env = None
+                        continue
+                    if cex not in seen_non_safe:
+                        # Unfold each unsafe/partial def at most once so
+                        # non-recursive wrappers cannot hide mismatches while
+                        # recursive partial definitions terminate cleanly.
+                        seen_non_safe.add(cex)
+                        term = dent[1]["value"]
+                        env = None
+                        continue
                 if not frames:
                     result = ("const", cex, len(stack))
                     break
@@ -9908,29 +9962,32 @@ def validate_export_ndjson_strict(
         ex for ex in defs if is_type_former_def(ex)
     }
 
-    # Build transitive set of polymorphic defs whose type/value mentions imax.
-    imax_defs: set[tuple[tuple[str, str | int], ...]] = set()
-    def_callers: dict[tuple[tuple[str, str | int], ...], list[tuple[tuple[str, str | int], ...]]] = {}
-    for dex, (dline, dpay) in defs.items():
-        if not dpay["levelParams"]:
+    # Build transitive set of polymorphic declarations (defs, opaques, axioms,
+    # inductives, theorems) whose type/value mentions `imax`.
+    imax_decls: dict[tuple[tuple[str, str | int], ...], tuple[list[tuple[tuple[str, str | int], ...]], list[int]]] = {}
+    poly_decl_info: dict[tuple[tuple[str, str | int], ...], tuple[list[tuple[tuple[str, str | int], ...]], list[int]]] = {}
+    decl_callers: dict[tuple[tuple[str, str | int], ...], list[tuple[tuple[str, str | int], ...]]] = {}
+    for dkind, dline, dex, dlparams, droots in all_decl_entries:
+        if not dlparams or dkind in ("ctor", "rec"):
             continue
-        ty_id, val_id = dpay["type"], dpay["value"]
-        if expr_has_any_imax.get(ty_id, False) or expr_has_any_imax.get(val_id, False):
-            imax_defs.add(dex)
-        subs = collect_expr_subterms([ty_id, val_id])
-        if subs is None:
-            add_finding("v4_unnormalized_imax_zero", dline, f"imax alias analysis of {_export_name_str(dex)} exhausted fuel")
-            continue
-        for sid in subs:
-            for cname, _ in expr_const_refs.get(sid, ()):
-                if cname in defs:
-                    def_callers.setdefault(cname, []).append(dex)
-    work = list(imax_defs)
+        poly_decl_info[dex] = (dlparams, droots)
+        if any(expr_has_any_imax.get(rid, False) for rid in droots):
+            imax_decls[dex] = (dlparams, droots)
+        if dkind in ("def", "opaque"):
+            subs = collect_expr_subterms(droots)
+            if subs is None:
+                add_finding("v4_unnormalized_imax_zero", dline, f"imax alias analysis of {_export_name_str(dex)} exhausted fuel")
+                continue
+            for sid in subs:
+                for cname, _ in expr_const_refs.get(sid, ()):
+                    if cname != dex:
+                        decl_callers.setdefault(cname, []).append(dex)
+    work = list(imax_decls)
     while work:
         cur_d = work.pop()
-        for caller in def_callers.get(cur_d, ()):
-            if caller not in imax_defs:
-                imax_defs.add(caller)
+        for caller in decl_callers.get(cur_d, ()):
+            if caller not in imax_decls and caller in poly_decl_info:
+                imax_decls[caller] = poly_decl_info[caller]
                 work.append(caller)
 
     def subst_level_inspect(
@@ -10005,6 +10062,8 @@ def validate_export_ndjson_strict(
         all_ex = [names[x] for x in iv["all"]]
         if ind_ex not in all_ex:
             add_finding("v2_inductive_metadata_mismatch", lineno, f"inductive {_export_name_str(ind_ex)} missing from `all`")
+        if len(set(all_ex)) != len(all_ex):
+            add_finding("v2_inductive_metadata_mismatch", lineno, f"inductive {_export_name_str(ind_ex)} has duplicate entries in `all`")
         for j_ex in all_ex:
             if j_ex not in inductives:
                 add_finding("v2_inductive_metadata_mismatch", lineno, f"mutual block member {_export_name_str(j_ex)} is not declared")
@@ -10054,47 +10113,71 @@ def validate_export_ndjson_strict(
                 add_finding("v2_nested_container_non_prefixed_ctor", lineno, "nested-container walk exhausted fuel")
                 break
             for sid in subs:
+                snode = exprs.get(sid)
+                if snode is None:
+                    continue
+                cand_heads: list[tuple[tuple[tuple[str, str | int], ...], list[int] | None]] = []
+                # Direct syntactic head plus Krivine weak-head reduction (so
+                # `let C := Cov; C Tree`, `(fun C => C Tree) Cov`, and deep
+                # `mdata`/alias chains all expose nested containers).
                 head_eid = whnf_head(sid, unfold_defs=False, limit=16)
                 fn_id, args = get_app_spine(head_eid)
                 fnode = exprs.get(fn_id)
-                if fnode is None or fnode[0] != "const":
-                    continue
-                cex = names[fnode[1]]
-                if cex in all_set or cex in reported_containers:
-                    continue
-                if not in_alias:
-                    arg_subs = collect_expr_subterms(args)
-                    if arg_subs is None:
-                        add_finding("v2_nested_container_non_prefixed_ctor", lineno, "nested-container argument walk exhausted fuel")
-                        pending_nested.clear()
-                        break
-                    mentions_block = any(
-                        cn in all_set
-                        for asid in arg_subs
-                        for cn, _ in expr_const_refs.get(asid, ())
-                    )
-                    if not mentions_block:
-                        continue
-                if cex in inductives:
-                    _, civ = inductives[cex]
-                    bad_ctors = [
-                        _export_name_str(names[cc])
-                        for cc in civ["ctors"]
-                        if not _export_ctor_prefixed(cex, names[cc])
-                    ]
-                    if bad_ctors:
-                        reported_containers.add(cex)
+                if fnode is not None and fnode[0] == "const":
+                    cand_heads.append((names[fnode[1]], args))
+                if snode[0] in ("app", "letE", "proj", "mdata"):
+                    red = reduce_head(sid)
+                    if red[0] == "exhausted":
                         add_finding(
                             "v2_nested_container_non_prefixed_ctor", lineno,
-                            f"nested container {_export_name_str(cex)} has non-prefixed constructors {bad_ctors}",
+                            "nested-container head reduction exhausted fuel",
                         )
-                elif cex in defs and cex not in seen_alias_defs and cex in type_former_defs:
-                    seen_alias_defs.add(cex)
-                    pending_nested.append((defs[cex][1]["value"], True))
+                    elif red[0] == "const" and (in_alias or red[2] > 0):
+                        if not cand_heads or cand_heads[0][0] != red[1]:
+                            cand_heads.append((red[1], None))
+                for cex, cand_args in cand_heads:
+                    if cex in all_set or cex in reported_containers:
+                        continue
+                    if not in_alias:
+                        check_roots = cand_args if cand_args is not None else [sid]
+                        arg_subs = collect_expr_subterms(check_roots)
+                        if arg_subs is None:
+                            add_finding(
+                                "v2_nested_container_non_prefixed_ctor", lineno,
+                                "nested-container argument walk exhausted fuel",
+                            )
+                            pending_nested.clear()
+                            break
+                        mentions_block = any(
+                            cn in all_set
+                            for asid in arg_subs
+                            for cn, _ in expr_const_refs.get(asid, ())
+                        )
+                        if not mentions_block:
+                            continue
+                    if cex in inductives:
+                        _, civ = inductives[cex]
+                        # Nested inductive rewriting requires strict prefixing
+                        # on every constructor of the container (private and
+                        # non-prefixed constructors are vulnerable).
+                        bad_ctors = [
+                            _export_name_str(names[cc])
+                            for cc in civ["ctors"]
+                            if not _export_ctor_strict_prefixed(cex, names[cc])
+                        ]
+                        if bad_ctors:
+                            reported_containers.add(cex)
+                            add_finding(
+                                "v2_nested_container_non_prefixed_ctor", lineno,
+                                f"nested container {_export_name_str(cex)} has non-prefixed constructors {bad_ctors}",
+                            )
+                    elif cex in defs and cex not in seen_alias_defs and cex in type_former_defs:
+                        seen_alias_defs.add(cex)
+                        pending_nested.append((defs[cex][1]["value"], True))
 
     for c_ex, (lineno, cv) in ctors.items():
         ind_ex = names[cv["induct"]]
-        if not _export_ctor_prefixed(ind_ex, c_ex):
+        if not _export_ctor_prefixed(ind_ex, c_ex, inductives, names):
             add_finding(
                 "v2_non_prefixed_ctor", lineno,
                 f"constructor {_export_name_str(c_ex)} does not carry inductive {_export_name_str(ind_ex)} as prefix",
@@ -10186,9 +10269,16 @@ def validate_export_ndjson_strict(
         major_iv = inductives[target_ind][1] if target_ind in inductives else None
         expected_ctors = [names[c] for c in major_iv["ctors"]] if major_iv is not None else None
         head_params = inductives[all_ex[0]][1]["numParams"] if all_ex and all_ex[0] in inductives else None
+        ind_lps = [names[p] for p in inductives[all_ex[0]][1]["levelParams"]] if all_ex and all_ex[0] in inductives else None
+        rec_lps = [names[p] for p in rv["levelParams"]]
+        rec_lps_ok = ind_lps is not None and (
+            rec_lps == ind_lps
+            or (len(rec_lps) == len(ind_lps) + 1 and rec_lps[1:] == ind_lps)
+        )
         ok = (
             expected_ctors == rule_ctors
             and head_params == rv["numParams"]
+            and rec_lps_ok
             and rv["numMotives"] >= len(all_ex)
             and rv["numMotives"] > 0
             and rv["numMinors"] >= len(rv["rules"])
@@ -10227,26 +10317,65 @@ def validate_export_ndjson_strict(
     def peel_lam_at_app(fn_eid: int) -> int | None:
         k = 0
         cur = fn_eid
-        for _ in range(256):
+        steps = 0
+        seen_defs: set[tuple[tuple[str, str | int], ...]] = set()
+        # Collect the application depth and unfold closed `def` heads so
+        # `applyProj (S2.mk 0)` and arbitrary-arity lambda spines are exposed.
+        while True:
+            steps += 1
+            if steps > 4096 or not charge(1):
+                return None
             cur = unwrap_mdata(cur)
             node = exprs.get(cur)
-            if node is not None and node[0] == "app":
+            if node is None:
+                return None
+            if node[0] == "app":
                 cur = node[1]
                 k += 1
-            else:
-                break
+                continue
+            if node[0] == "const":
+                cex = names[node[1]]
+                if cex in defs and cex not in seen_defs:
+                    seen_defs.add(cex)
+                    cur = defs[cex][1]["value"]
+                    continue
+            break
         for _ in range(k):
+            while True:
+                steps += 1
+                if steps > 4096 or not charge(1):
+                    return None
+                cur = unwrap_mdata(cur)
+                node = exprs.get(cur)
+                if node is None:
+                    return None
+                if node[0] == "lam":
+                    cur = node[3]
+                    break
+                if node[0] == "const":
+                    cex = names[node[1]]
+                    if cex in defs and cex not in seen_defs:
+                        seen_defs.add(cex)
+                        cur = defs[cex][1]["value"]
+                        continue
+                return None
+        while True:
+            steps += 1
+            if steps > 4096 or not charge(1):
+                return None
             cur = unwrap_mdata(cur)
             node = exprs.get(cur)
-            if node is not None and node[0] == "lam":
-                cur = node[3]
-            else:
+            if node is None:
                 return None
-        cur = unwrap_mdata(cur)
-        node = exprs.get(cur)
-        if node is not None and node[0] == "lam":
-            return node[3]
-        return None
+            if node[0] == "lam":
+                return node[3]
+            if node[0] == "const":
+                cex = names[node[1]]
+                if cex in defs and cex not in seen_defs:
+                    seen_defs.add(cex)
+                    cur = defs[cex][1]["value"]
+                    continue
+            return None
 
     def bound_ctor_proj_issues(
         ctor_ex: tuple[tuple[str, str | int], ...],
@@ -10278,7 +10407,7 @@ def validate_export_ndjson_strict(
                 red = reduce_head(node[3])
                 if red[0] == "exhausted":
                     issues.append(f"projection scrutinee reduction of {_export_name_str(ty_ex)} exhausted fuel")
-                elif red[0] == "loose" and red[1] == depth and red[2] == 0 and ctor_ind != ty_ex:
+                elif red[0] == "loose" and red[1] == depth and ctor_ind != ty_ex:
                     issues.append(
                         f"projection of {_export_name_str(ty_ex)} applied to bound constructor {_export_name_str(ctor_ex)}"
                     )
@@ -10306,6 +10435,54 @@ def validate_export_ndjson_strict(
         if not charge(steps):
             issues.append("bound-constructor projection walk exceeded the global work budget")
         return issues
+
+    # Linear O(E) bottom-up table: whether an expression contains a `proj`
+    # directly or references a `def` whose value may reach a `proj`.
+    proj_defs: set[tuple[tuple[str, str | int], ...]] = {
+        dex for dex, (_, dpay) in defs.items() if expr_has_proj.get(dpay["value"], False)
+    }
+    if proj_defs:
+        pwork = list(proj_defs)
+        pcallers: dict[tuple[tuple[str, str | int], ...], list[tuple[tuple[str, str | int], ...]]] = {}
+        for dex, (_, dpay) in defs.items():
+            if expr_has_proj.get(dpay["value"], False):
+                continue
+            dsubs = collect_expr_subterms([dpay["value"]])
+            if dsubs is None:
+                proj_defs.add(dex)
+                continue
+            for sid in dsubs:
+                for cname, _ in expr_const_refs.get(sid, ()):
+                    if cname in defs:
+                        pcallers.setdefault(cname, []).append(dex)
+        while pwork:
+            cur_p = pwork.pop()
+            for caller in pcallers.get(cur_p, ()):
+                if caller not in proj_defs:
+                    proj_defs.add(caller)
+                    pwork.append(caller)
+    expr_may_proj: dict[int, bool] = {}
+    if expr_projs or proj_defs:
+        for eid, node in exprs.items():
+            nk = node[0]
+            if nk == "proj":
+                expr_may_proj[eid] = True
+            elif nk == "const":
+                expr_may_proj[eid] = names[node[1]] in proj_defs
+            elif nk == "app":
+                expr_may_proj[eid] = expr_may_proj.get(node[1], False) or expr_may_proj.get(node[2], False)
+            elif nk in ("lam", "forallE"):
+                expr_may_proj[eid] = expr_may_proj.get(node[2], False) or expr_may_proj.get(node[3], False)
+            elif nk == "letE":
+                expr_may_proj[eid] = (
+                    expr_may_proj.get(node[2], False)
+                    or expr_may_proj.get(node[3], False)
+                    or expr_may_proj.get(node[4], False)
+                )
+            elif nk == "mdata":
+                expr_may_proj[eid] = expr_may_proj.get(node[1], False)
+            else:
+                expr_may_proj[eid] = False
 
     globally_walked: set[int] = set()
     alias_seen: set[tuple[tuple[tuple[str, str | int], ...], tuple[tuple[bool, bool, bool], ...]]] = set()
@@ -10343,15 +10520,14 @@ def validate_export_ndjson_strict(
                         "v4_undeclared_level_param", lineno,
                         f"constant {_export_name_str(cn)} instantiated with {len(us)} level(s), expected {exp}",
                     )
-                if cn in imax_defs and cn in defs:
-                    dpay = defs[cn][1]
-                    dparams = [names[p] for p in dpay["levelParams"]]
+                if cn in imax_decls:
+                    dparams, droots = imax_decls[cn]
                     if len(dparams) == len(us) and any(level_def_zero[u] for u in us):
                         sigma = {
                             dp: (level_def_zero[u], level_has_unnorm_imax[u], level_has_left_zero_imax[u])
                             for dp, u in zip(dparams, us)
                         }
-                        zero_alias_apps.append((cn, [dpay["type"], dpay["value"]], sigma))
+                        zero_alias_apps.append((cn, droots, sigma))
             if sid in expr_projs:
                 for ty_ex, pidx, scrut_id in expr_projs[sid]:
                     if ty_ex not in inductives:
@@ -10396,9 +10572,13 @@ def validate_export_ndjson_strict(
                 else:
                     lam_b = peel_lam_at_app(snode[1])
                     bound_e, body_e = (snode[2], lam_b) if lam_b is not None else (None, None)
-                if bound_e is not None and body_e is not None:
+                if bound_e is not None and body_e is not None and expr_may_proj.get(body_e, False):
                     bred = reduce_head(bound_e)
-                    if bred[0] == "const" and bred[1] in ctors:
+                    if bred[0] == "exhausted":
+                        add_finding("v2_proj_integrity", lineno, "bound-value reduction exhausted fuel")
+                    elif bred[0] == "mismatch":
+                        add_finding("v2_proj_integrity", lineno, str(bred[1]))
+                    elif bred[0] == "const" and bred[1] in ctors:
                         bcex = bred[1]
                         bind_ex = names[ctors[bcex][1]["induct"]]
                         for detail in bound_ctor_proj_issues(bcex, bind_ex, body_e):
@@ -10433,12 +10613,11 @@ def validate_export_ndjson_strict(
                     # terms (e.g. `Lean.Order.instOrderPi.{0, v}` in core), so
                     # only follow nested imax aliases here.
                     cn = names[anode[1]]
-                    if cn in imax_defs and cn in defs:
+                    if cn in imax_decls:
                         inst_vals = [subst_level_inspect(u, asigma, lmemo) for u in anode[2]]
-                        dpay = defs[cn][1]
-                        dparams = [names[p] for p in dpay["levelParams"]]
+                        dparams, droots = imax_decls[cn]
                         if len(dparams) == len(inst_vals) and any(v[0] for v in inst_vals):
-                            zero_alias_apps.append((cn, [dpay["type"], dpay["value"]], dict(zip(dparams, inst_vals))))
+                            zero_alias_apps.append((cn, droots, dict(zip(dparams, inst_vals))))
 
     return findings
 
