@@ -1585,6 +1585,28 @@ RUSTC_LAYOUT_FACTS: list[tuple[str, int]] = [
     ("float_to_int_unchecked::<f32, i32>(-2147483776.0_f32) as u32 as usize", 2147483648),
     ("float_to_int_unchecked::<f32, i32>(f32::from_bits(0x4EFFFFFF)) as usize", 2147483520),
 ]
+# Probe facts whose expected value is also stated by a kernel-checked theorem
+# of the prototype test: (probe expression, the theorem's statement). `proto`
+# checks, without a Rust toolchain, that each statement is present in the Lean
+# file, so the probe's constants cannot drift away from the proven table.
+RUSTC_FACT_LEAN_STATEMENTS: dict[str, str] = {
+    "offset_of!((u8, Guarded), 0)": "pOffsetOf tTupU8Guarded 0 0 = .ok 0",
+    "offset_of!((u8, Guarded), 1)": "pOffsetOf tTupU8Guarded 0 1 = .ok 4",
+    "offset_of!((u8, Guarded, u8), 0)": "pOffsetOf tReorderedTup 0 0 = .ok 4",
+    "offset_of!((u8, Guarded, u8), 1)": "pOffsetOf tReorderedTup 0 1 = .ok 0",
+    "offset_of!((u8, Guarded, u8), 2)": "pOffsetOf tReorderedTup 0 2 = .ok 5",
+    "size_of::<NeverWithByte>()": 'pEval "size_of" [tNeverWithByte] [] tUsize = .ok 1',
+    "offset_of!(NeverWithByte, A.0)": "pOffsetOf tNeverWithByte 0 0 = .ok 0",
+    "offset_of!(NeverWithByte, B.1)": "pOffsetOf tNeverWithByte 1 1 = .ok 1",
+    "size_of::<AllAbsent>()": 'pEval "size_of" [tAllAbsent] [] tUsize = .ok 0',
+    "offset_of!(AllAbsent, B.1)": "pOffsetOf tAllAbsent 1 1 = .ok 0",
+    "offset_of!(Option<!>, Some.0)": "pOffsetOf tOptNever 1 0 = .ok 0",
+    "variant_count::<Option<!>>()": 'pEval "variant_count" [tOptNever] [] tUsize = .ok 2',
+    "variant_count::<Box<u32>>()": 'pEval "variant_count" [tBoxU32] [] tUsize = .ok 1',
+    "float_to_int_unchecked::<f32, i32>(-2147483776.0_f32) as u32 as usize":
+        "pF2I tF32 tI32 0xCF000000 = .ok 2147483648",
+}
+
 RUSTC_PROBE_PRELUDE = """#![feature(never_type, core_intrinsics, offset_of_enum, variant_count)]
 #![allow(dead_code, deprecated, invalid_value, unused_must_use,
          internal_features, enum_intrinsics_non_enums)]
@@ -1777,6 +1799,21 @@ def check_proto(repo: Path) -> dict[str, Any]:
     if "Intrinsics.eval" not in code:
         errors.append(f"{PROTO_TEST}: never calls `Intrinsics.eval`")
 
+    # The rustc probe's expected values must be the ones the Lean test proves.
+    flat = re.sub(r"\s+", " ", code_with_strings)
+    probe_exprs = {expr for expr, _ in RUSTC_LAYOUT_FACTS}
+    tied = 0
+    for expr, statement in RUSTC_FACT_LEAN_STATEMENTS.items():
+        if expr not in probe_exprs:
+            errors.append(f"rustc probe has no fact `{expr}` (stale Lean tie)")
+        elif statement not in flat:
+            errors.append(
+                f"{PROTO_TEST}: no theorem states `{statement}`, which the rustc probe "
+                f"expects for `{expr}`"
+            )
+        else:
+            tied += 1
+
     return {
         "ok": not errors,
         "errors": errors,
@@ -1786,6 +1823,7 @@ def check_proto(repo: Path) -> dict[str, Any]:
         "coverage": {name: coverage.get(name, []) for name in TARGET_INTRINSICS},
         "covered": sum(1 for name in TARGET_INTRINSICS if coverage.get(name)),
         "kernel_decide_count": len(re.findall(r"decide \+kernel", code)),
+        "rustc_facts_tied_to_lean": tied,
     }
 
 
@@ -1921,6 +1959,10 @@ def render(result: dict[str, Any]) -> str:
             f"    {p['theorem_count']} theorems, {p['kernel_decide_count']} kernel `decide`, "
             f"{p['covered']}/11 intrinsics covered, "
             f"forbidden tokens: {p['forbidden_tokens'] or 'none'}"
+        )
+        out.append(
+            f"    rustc probe facts stated by Lean theorems: {p['rustc_facts_tied_to_lean']}/"
+            f"{len(RUSTC_FACT_LEAN_STATEMENTS)}"
         )
 
     out.append("OK: all checks passed" if result["ok"] else "FAILED")
