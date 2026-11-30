@@ -1,0 +1,2984 @@
+-- Copyright 2026 The Fuchsia Authors
+--
+-- Licensed under a BSD-style license <LICENSE-BSD>, Apache License, Version 2.0
+-- <LICENSE-APACHE or https://www.apache.org/licenses/LICENSE-2.0>, or the MIT
+-- license <LICENSE-MIT or https://opensource.org/licenses/MIT>, at your option.
+-- This file may not be copied, modified, or distributed except according to
+-- those terms.
+
+prelude
+import Init.Core
+import Init.NotationExtra
+import Init.SimpLemmas
+import Init.Data.Nat.Basic
+import Init.Data.Nat.Div.Basic
+import Init.Data.List.Basic
+import Init.WF
+import Trusted
+import Anneal.Firewall
+import Anneal.Framework.StepWp
+import Anneal.ConjunctiveWp.WlpV2026
+import Anneal.StepBound.StepBoundV2026
+import Anneal.MirSymExec.SymTreeV2026
+import Anneal.MirWp.ReturnMemAndLeBytesV2026
+
+/-!
+# `V2026_06_01` Loop Invariants, Modular Call Summaries & Partial-Correctness Steps
+
+Converges `google/zerocopy#4742` (`LoopInvV2`, `CallSummaryV2`, `WlpStepV2`)
+directly onto unmodified `Trusted.Rustc.V2026_06_01.MirSemantics` atop
+`Anneal.Framework.StepWp`, `Anneal.ConjunctiveWp.WlpV2026`,
+`Anneal.StepBound.StepBoundV2026`, `Anneal.MirSymExec.SymTreeV2026`, and
+`Anneal.MirWp.ReturnMemAndLeBytesV2026`:
+
+1. **Part I — Checkpoint WP & Loop-Invariant Combinators (`LoopInvV2`):**
+   - `wpUntilV2026`, `execUntilV2026`, `wpUntilOkV2026`, `wpReachV2026`, and
+     `LoopHeadV2026` built directly over `StepWp` and `v2026Step`, with
+     equivalences to `SymTreeV2026.ReachesOrCutWithinV2026` and
+     `StepBoundV2026.BoundedReachV2026` and adequacy into `RunsV2026`,
+     `ExecWithinStepsV2026`, `MirWpConverges`, and `VerificationResult`.
+   - Constructive loop-invariant induction rules (`⊆ [propext]`, zero
+     `Classical.choice`): `wpLoopV2026_nat`, `wpLoopV2026_nat_exists`,
+     `wpLoopV2026_nat_var` (variable rank-dependent step budget via
+     `SymTreeV2026.natSumBelow`), `wpLoopV2026_countdown`, `wpLoopV2026_list`,
+     `wpLoopV2026_list_split`, `wpLoopV2026_acc`, `wpLoopV2026_nat_or_done`,
+     and `wpLoopV2026_state_exists`.
+   - Direct bridges from `SymTreeV2026` checkpointed symbolic path trees
+     (`symProgExecTreeUntil`, `symProgExecTreeAt`) into `wpUntilOkV2026` and
+     `wpLoopV2026_*`.
+2. **Part II — Three-Phase Modular Call Summaries (`CallSummaryV2`):**
+   - `calleeFrameV2026`, `stepMirFn_call_ok`, `stepMirFn_returnToCaller_ok`,
+     `CalleeReturnsV2026`, `CallSummaryV2026`, `CallSummaryBoundedV2026`.
+   - Compositional call rules `wpUntilV2026_call`,
+     `wpUntilV2026_call_of_summary`, and `wpUntilV2026_call_framed` (integrating
+     `FramedMemV2026` writable-allocation framing and `ReturnMemV2026`
+     caller-frame/stack/borrow isolation).
+   - Bidirectional bridges with `SymTreeV2026.SymDepCalleeContract` and
+     `SymTreeV2026.SymCalleeContract`.
+3. **Part III — Partial-Correctness `WlpV2026` & Conjunctive WLP+Safety
+   (`WlpStepV2`):**
+   - `wlpUntilV2026`, `execWlpUntilV2026`, `WlpV2026`, variant-free
+     `wlpLoopV2026`, `CalleeAtReturnV2026`, `CallSummaryWlpV2026`, and
+     `CallSummaryAtV2026`.
+   - Inversion step rules above arbitrary caller stacks (`WlpV2026.of_step`,
+     `assign`, `assign_local`, `assign_deref`, `storageLive`, `storageDead`,
+     `nop`, `goto`, `switchInt`, `assert`, `return_top`, `callTerm`, `returnTo`,
+     `returnToAt`, `call`, `call_of_summary`, `call_of_summaryAt`).
+   - Conjunctive `WlpV2026 + safety -> total wpUntilOkV2026 /
+     ReachesDoneWithinV2026 / ExecWithinStepsV2026 / MirWpConverges` lifting
+     via `Anneal.ConjunctiveWp.WlpV2026`.
+-/
+
+namespace Anneal.LoopInvAndCallSummaryV2026
+
+open Trusted.Sequence
+open Trusted.VerificationResult
+open Trusted.Rustc.V2026_06_01.Layout
+open Trusted.Rustc.V2026_06_01.MirAst
+open Trusted.Rustc.V2026_06_01.MirSemantics
+open Anneal.MirFuelFree
+open Anneal.Rustc.V2026_06_01.SymbolicEval (mirNormalPost)
+open Anneal.Framework.StepWp
+open Anneal.ConjunctiveWp
+open Anneal.StepBound
+open Anneal.MirSymExec.ChunkedCallV2026
+open Anneal.MirSymExec.SymTreeV2026
+open Anneal.MirWp
+
+/-! ## Part I: Checkpoint WP & Loop-Invariant Combinators (`#4742` `LoopInvV2`) -/
+
+/-- Singleton choice predicate for deterministic `V2026_06_01` stepping. -/
+abbrev ValidChoiceV2026 (_ : MachineState) (c : Unit) : Prop :=
+  c = ()
+
+/-- Choice-indexed wrapper around `v2026Step body`. -/
+abbrev v2026StepChoice (body : CapturedMir) (_ : Unit) (s : MachineState) :
+    StepResult MachineState MirOutcome V2026StepFault :=
+  v2026Step body s
+
+theorem validChoiceV2026_iff :
+    ∀ (s : MachineState) (c : Unit), ValidChoiceV2026 s c ↔ c = () :=
+  fun _ _ => Iff.rfl
+
+/-- Fuel-bounded weakest precondition of `V2026_06_01` execution up to a
+checkpoint `stop`: within `fuel` transitions of `v2026Step body`, `s` reaches
+`stop`, terminates with an outcome satisfying `onDone`, or faults with a fault
+satisfying `onFault`. -/
+def wpUntilV2026 (body : CapturedMir) (stop : MachineState → Prop)
+    (onDone : MirOutcome → Prop) (onFault : V2026StepFault → Prop)
+    (fuel : Nat) (s : MachineState) : Prop :=
+  wpUntilPred ValidChoiceV2026 (v2026StepChoice body) stop (fun _ => onDone)
+    (fun _ => onFault) fuel s
+
+/-- Checkpoint weakest precondition forbidding every fault. -/
+abbrev wpUntilOkV2026 (body : CapturedMir) (stop : MachineState → Prop)
+    (onDone : MirOutcome → Prop) (fuel : Nat) (s : MachineState) : Prop :=
+  wpUntilV2026 body stop onDone (fun _ => False) fuel s
+
+/-- Checkpoint weakest precondition forbidding both early termination and
+faults. -/
+abbrev wpReachV2026 (body : CapturedMir) (stop : MachineState → Prop)
+    (fuel : Nat) (s : MachineState) : Prop :=
+  wpUntilV2026 body stop (fun _ => False) (fun _ => False) fuel s
+
+/-- Deterministic counterpart of `wpUntilV2026` directly over `v2026Step body`. -/
+def execUntilV2026 (body : CapturedMir) (stop : MachineState → Prop)
+    (onDone : MirOutcome → Prop) (onFault : V2026StepFault → Prop)
+    (fuel : Nat) (s : MachineState) : Prop :=
+  execUntilPred (v2026Step body) stop (fun _ => onDone) (fun _ => onFault) fuel s
+
+/-- Unfold `wpUntilV2026` at fuel `0`. -/
+theorem wpUntilV2026_zero_iff {body : CapturedMir} {stop : MachineState → Prop}
+    {onDone : MirOutcome → Prop} {onFault : V2026StepFault → Prop}
+    {s : MachineState} :
+    wpUntilV2026 body stop onDone onFault 0 s ↔ stop s :=
+  Iff.rfl
+
+/-- Unfold `execUntilV2026` at fuel `0`. -/
+theorem execUntilV2026_zero_iff {body : CapturedMir} {stop : MachineState → Prop}
+    {onDone : MirOutcome → Prop} {onFault : V2026StepFault → Prop}
+    {s : MachineState} :
+    execUntilV2026 body stop onDone onFault 0 s ↔ stop s :=
+  Iff.rfl
+
+/-- Unfold `execUntilV2026` at fuel `fuel + 1`. -/
+theorem execUntilV2026_succ_iff {body : CapturedMir} {stop : MachineState → Prop}
+    {onDone : MirOutcome → Prop} {onFault : V2026StepFault → Prop}
+    {fuel : Nat} {s : MachineState} :
+    execUntilV2026 body stop onDone onFault (fuel + 1) s ↔
+      (stop s ∨
+        match v2026Step body s with
+        | .step s' => execUntilV2026 body stop onDone onFault fuel s'
+        | .done out => onDone out
+        | .fault k => onFault k) := by
+  unfold execUntilV2026
+  rw [execUntilPred_succ_iff]
+  cases v2026Step body s <;> exact Iff.rfl
+
+/-- Exact equivalence between `wpUntilV2026` and deterministic `execUntilV2026`. -/
+theorem wpUntilV2026_iff_execUntilV2026 {body : CapturedMir}
+    {stop : MachineState → Prop} {onDone : MirOutcome → Prop}
+    {onFault : V2026StepFault → Prop} {fuel : Nat} {s : MachineState} :
+    wpUntilV2026 body stop onDone onFault fuel s ↔
+      execUntilV2026 body stop onDone onFault fuel s :=
+  wpUntilPred_iff_execUntilPred (validChoice := ValidChoiceV2026) (c₀ := ())
+    validChoiceV2026_iff
+
+/-- Unfold `wpUntilV2026` at fuel `fuel + 1`. -/
+theorem wpUntilV2026_succ_iff {body : CapturedMir} {stop : MachineState → Prop}
+    {onDone : MirOutcome → Prop} {onFault : V2026StepFault → Prop}
+    {fuel : Nat} {s : MachineState} :
+    wpUntilV2026 body stop onDone onFault (fuel + 1) s ↔
+      (stop s ∨
+        match v2026Step body s with
+        | .step s' => wpUntilV2026 body stop onDone onFault fuel s'
+        | .done out => onDone out
+        | .fault k => onFault k) := by
+  rw [wpUntilV2026_iff_execUntilV2026, execUntilV2026_succ_iff]
+  cases v2026Step body s with
+  | step s' =>
+    exact ⟨fun h => match h with
+      | Or.inl hs => Or.inl hs
+      | Or.inr hr => Or.inr (wpUntilV2026_iff_execUntilV2026.mpr hr),
+      fun h => match h with
+      | Or.inl hs => Or.inl hs
+      | Or.inr hr => Or.inr (wpUntilV2026_iff_execUntilV2026.mp hr)⟩
+  | done _ => exact Iff.rfl
+  | fault _ => exact Iff.rfl
+
+/-- Lift deterministic `execUntilV2026` into `wpUntilV2026`. -/
+theorem wpUntilV2026_of_execUntilV2026 {body : CapturedMir}
+    {stop : MachineState → Prop} {onDone : MirOutcome → Prop}
+    {onFault : V2026StepFault → Prop} {fuel : Nat} {s : MachineState}
+    (h : execUntilV2026 body stop onDone onFault fuel s) :
+    wpUntilV2026 body stop onDone onFault fuel s :=
+  wpUntilV2026_iff_execUntilV2026.mpr h
+
+/-- Project `wpUntilV2026` to deterministic `execUntilV2026`. -/
+theorem execUntilV2026_of_wpUntilV2026 {body : CapturedMir}
+    {stop : MachineState → Prop} {onDone : MirOutcome → Prop}
+    {onFault : V2026StepFault → Prop} {fuel : Nat} {s : MachineState}
+    (h : wpUntilV2026 body stop onDone onFault fuel s) :
+    execUntilV2026 body stop onDone onFault fuel s :=
+  wpUntilV2026_iff_execUntilV2026.mp h
+
+/-- Transport `wpUntilV2026` along an equality of fuel budgets. -/
+theorem wpUntilV2026_fuel_cast {body : CapturedMir} {stop : MachineState → Prop}
+    {onDone : MirOutcome → Prop} {onFault : V2026StepFault → Prop}
+    {a b : Nat} {s : MachineState} (hEq : a = b)
+    (h : wpUntilV2026 body stop onDone onFault a s) :
+    wpUntilV2026 body stop onDone onFault b s :=
+  wpUntilPred_fuel_cast hEq h
+
+/-- A state satisfying `stop` satisfies `wpUntilV2026` at any fuel. -/
+theorem wpUntilV2026_stop {body : CapturedMir} {stop : MachineState → Prop}
+    {onDone : MirOutcome → Prop} {onFault : V2026StepFault → Prop}
+    {fuel : Nat} {s : MachineState} (h : stop s) :
+    wpUntilV2026 body stop onDone onFault fuel s :=
+  wpUntilPred_stop h
+
+/-- Single-step introduction rule for `wpUntilV2026`. -/
+theorem wpUntilV2026_step {body : CapturedMir} {stop : MachineState → Prop}
+    {onDone : MirOutcome → Prop} {onFault : V2026StepFault → Prop}
+    {fuel : Nat} {s : MachineState}
+    (h : match v2026Step body s with
+      | .step s' => wpUntilV2026 body stop onDone onFault fuel s'
+      | .done out => onDone out
+      | .fault k => onFault k) :
+    wpUntilV2026 body stop onDone onFault (fuel + 1) s :=
+  wpUntilV2026_succ_iff.mpr (Or.inr h)
+
+/-- Extend `wpUntilV2026` backwards across `v2026Step body s = .step s'`. -/
+theorem wpUntilV2026_step_eq {body : CapturedMir} {stop : MachineState → Prop}
+    {onDone : MirOutcome → Prop} {onFault : V2026StepFault → Prop}
+    {fuel : Nat} {s s' : MachineState}
+    (hStep : v2026Step body s = .step s')
+    (h : wpUntilV2026 body stop onDone onFault fuel s') :
+    wpUntilV2026 body stop onDone onFault (fuel + 1) s := by
+  refine wpUntilV2026_step ?_
+  rw [hStep]
+  exact h
+
+/-- Extend `wpUntilV2026` backwards across an opaque `StepShieldV2026`. -/
+theorem wpUntilV2026_of_stepShield {body : CapturedMir}
+    {stop : MachineState → Prop} {onDone : MirOutcome → Prop}
+    {onFault : V2026StepFault → Prop} {fuel : Nat} {s s' : MachineState}
+    (hShield : StepShieldV2026 body s (.step s'))
+    (h : wpUntilV2026 body stop onDone onFault fuel s') :
+    wpUntilV2026 body stop onDone onFault (fuel + 1) s :=
+  wpUntilV2026_step_eq (StepShieldV2026.unseal hShield) h
+
+/-- A terminal step satisfying `onDone` satisfies `wpUntilV2026`. -/
+theorem wpUntilV2026_done_eq {body : CapturedMir} {stop : MachineState → Prop}
+    {onDone : MirOutcome → Prop} {onFault : V2026StepFault → Prop}
+    {fuel : Nat} {s : MachineState} {out : MirOutcome}
+    (hDone : v2026Step body s = .done out) (h : onDone out) :
+    wpUntilV2026 body stop onDone onFault (fuel + 1) s := by
+  refine wpUntilV2026_step ?_
+  rw [hDone]
+  exact h
+
+/-- A faulting step satisfying `onFault` satisfies `wpUntilV2026`. -/
+theorem wpUntilV2026_fault_eq {body : CapturedMir} {stop : MachineState → Prop}
+    {onDone : MirOutcome → Prop} {onFault : V2026StepFault → Prop}
+    {fuel : Nat} {s : MachineState} {k : V2026StepFault}
+    (hFault : v2026Step body s = .fault k) (h : onFault k) :
+    wpUntilV2026 body stop onDone onFault (fuel + 1) s := by
+  refine wpUntilV2026_step ?_
+  rw [hFault]
+  exact h
+
+/-- Rule of consequence for `wpUntilV2026`. -/
+theorem wpUntilV2026_mono {body : CapturedMir}
+    {stop₁ stop₂ : MachineState → Prop}
+    {onDone₁ onDone₂ : MirOutcome → Prop}
+    {onFault₁ onFault₂ : V2026StepFault → Prop}
+    (hStop : ∀ s, stop₁ s → stop₂ s)
+    (hDone : ∀ out, onDone₁ out → onDone₂ out)
+    (hFault : ∀ k, onFault₁ k → onFault₂ k)
+    {fuel : Nat} {s : MachineState}
+    (h : wpUntilV2026 body stop₁ onDone₁ onFault₁ fuel s) :
+    wpUntilV2026 body stop₂ onDone₂ onFault₂ fuel s :=
+  wpUntilPred_mono hStop (fun _ => hDone) (fun _ => hFault) h
+
+/-- Fuel monotonicity `fuel₁ ≤ fuel₂` for `wpUntilV2026`. -/
+theorem wpUntilV2026_fuel_mono {body : CapturedMir}
+    {stop : MachineState → Prop} {onDone : MirOutcome → Prop}
+    {onFault : V2026StepFault → Prop} {fuel₁ fuel₂ : Nat} {s : MachineState}
+    (hLe : fuel₁ ≤ fuel₂)
+    (h : wpUntilV2026 body stop onDone onFault fuel₁ s) :
+    wpUntilV2026 body stop onDone onFault fuel₂ s :=
+  wpUntilPred_fuel_mono hLe h
+
+/-- Sequential composition of checkpoints with explicit budget `f₁ + f₂`. -/
+theorem wpUntilV2026_bind {body : CapturedMir} {mid stop : MachineState → Prop}
+    {onDone : MirOutcome → Prop} {onFault : V2026StepFault → Prop}
+    {f₁ f₂ : Nat} {s : MachineState}
+    (h : wpUntilV2026 body mid onDone onFault f₁ s)
+    (hK : ∀ s', mid s' → wpUntilV2026 body stop onDone onFault f₂ s') :
+    wpUntilV2026 body stop onDone onFault (f₁ + f₂) s :=
+  wpUntilPred_bind h hK
+
+/-- Sequential composition of checkpoints with existential fuel. -/
+theorem wpUntilV2026_bind_exists {body : CapturedMir}
+    {mid stop : MachineState → Prop} {onDone : MirOutcome → Prop}
+    {onFault : V2026StepFault → Prop} {s : MachineState}
+    (h : ∃ f₁, wpUntilV2026 body mid onDone onFault f₁ s)
+    (hK : ∀ s', mid s' → ∃ f₂, wpUntilV2026 body stop onDone onFault f₂ s') :
+    ∃ F, wpUntilV2026 body stop onDone onFault F s :=
+  wpUntilPred_bind_exists (validChoice := ValidChoiceV2026) (c₀ := ())
+    validChoiceV2026_iff h hK
+
+/-- Prepend a sealed `StepStageCut` onto `wpUntilV2026`. -/
+theorem wpUntilV2026_of_stepStageCut {body : CapturedMir}
+    {stop : MachineState → Prop} {onDone : MirOutcome → Prop}
+    {onFault : V2026StepFault → Prop} {f₁ f₂ : Nat} {s₀ s₁ : MachineState}
+    (hCut : StepStageCut (v2026Step body) f₁ s₀ s₁)
+    (hCont : wpUntilV2026 body stop onDone onFault f₂ s₁) :
+    wpUntilV2026 body stop onDone onFault (f₁ + f₂) s₀ :=
+  wpUntilPred_of_stepStageCut (validChoice := ValidChoiceV2026) (c₀ := ())
+    validChoiceV2026_iff hCut hCont
+
+/-- Prepend a `StepsToV2026` trace onto `wpUntilV2026`. -/
+theorem wpUntilV2026_of_stepsTo {body : CapturedMir}
+    {stop : MachineState → Prop} {onDone : MirOutcome → Prop}
+    {onFault : V2026StepFault → Prop} {f₁ f₂ : Nat} {s₀ s₁ : MachineState}
+    (hSteps : StepsToV2026 body f₁ s₀ s₁)
+    (hCont : wpUntilV2026 body stop onDone onFault f₂ s₁) :
+    wpUntilV2026 body stop onDone onFault (f₁ + f₂) s₀ :=
+  wpUntilV2026_of_stepStageCut hSteps.to_stepStageCut hCont
+
+/-! ### Exact Equivalences & Adequacy Bridges -/
+
+/-- Exact equivalence between `wpUntilOkV2026` and
+`SymTreeV2026.ReachesOrCutWithinV2026`. -/
+theorem wpUntilOkV2026_iff_reachesOrCutWithinV2026 {body : CapturedMir}
+    {stop : MachineState → Prop} {post : MirOutcome → Prop}
+    {fuel : Nat} {s : MachineState} :
+    wpUntilOkV2026 body stop post fuel s ↔
+      ReachesOrCutWithinV2026 body post stop fuel s :=
+  wpUntilV2026_iff_execUntilV2026.trans reachesOrCut_iff_execUntil.symm
+
+/-- Exact equivalence between `wpReachV2026` and
+`StepBoundV2026.BoundedReachV2026`. -/
+theorem wpReachV2026_iff_boundedReachV2026 {body : CapturedMir}
+    {stop : MachineState → Prop} {fuel : Nat} {s : MachineState} :
+    wpReachV2026 body stop fuel s ↔ BoundedReachV2026 body stop fuel s :=
+  wpUntilOkV2026_iff_reachesOrCutWithinV2026.trans
+    reachesOrCut_false_post_iff_boundedReach
+
+/-- Exact equivalence between `wpUntilOkV2026 body (fun _ => False)` and
+`ReachesDoneWithinV2026`. -/
+theorem wpUntilOkV2026_false_iff_reachesDoneWithinV2026 {body : CapturedMir}
+    {post : MirOutcome → Prop} {fuel : Nat} {s : MachineState} :
+    wpUntilOkV2026 body (fun _ => False) post fuel s ↔
+      ReachesDoneWithinV2026 body post fuel s :=
+  wpUntilOkV2026_iff_reachesOrCutWithinV2026.trans reachesOrCut_false_iff
+
+/-- Hand a fault-free checkpoint proof over to `ReachesDoneWithinV2026` with
+explicit budget `f₁ + f₂`. -/
+theorem wpUntilOkV2026_to_reachesDoneWithinV2026 {body : CapturedMir}
+    {stop : MachineState → Prop} {post : MirOutcome → Prop}
+    {f₁ f₂ : Nat} {s : MachineState}
+    (h : wpUntilOkV2026 body stop post f₁ s)
+    (hK : ∀ s', stop s' → ReachesDoneWithinV2026 body post f₂ s') :
+    ReachesDoneWithinV2026 body post (f₁ + f₂) s :=
+  wpUntilOkV2026_false_iff_reachesDoneWithinV2026.mp
+    (wpUntilV2026_bind h (fun s' hs' =>
+      wpUntilOkV2026_false_iff_reachesDoneWithinV2026.mpr (hK s' hs')))
+
+/-- Hand a fault-free checkpoint proof over to `ReachesDoneWithinV2026` with
+existential fuel. -/
+theorem wpUntilOkV2026_to_reachesDoneWithinV2026_exists {body : CapturedMir}
+    {stop : MachineState → Prop} {post : MirOutcome → Prop} {s : MachineState}
+    (h : ∃ f₁, wpUntilOkV2026 body stop post f₁ s)
+    (hK : ∀ s', stop s' → ∃ f₂, ReachesDoneWithinV2026 body post f₂ s') :
+    ∃ F, ReachesDoneWithinV2026 body post F s :=
+  let ⟨F, hF⟩ := wpUntilV2026_bind_exists h (fun s' hs' =>
+    let ⟨f₂, h₂⟩ := hK s' hs'
+    ⟨f₂, wpUntilOkV2026_false_iff_reachesDoneWithinV2026.mpr h₂⟩)
+  ⟨F, wpUntilOkV2026_false_iff_reachesDoneWithinV2026.mp hF⟩
+
+/-- Hand a fault-free checkpoint proof over to opaque fuel-hiding `RunsV2026`. -/
+theorem wpUntilV2026_to_runsV2026 {body : CapturedMir}
+    {stop : MachineState → Prop} {post : MirOutcome → Prop} {s : MachineState}
+    (h : ∃ f₁, wpUntilOkV2026 body stop post f₁ s)
+    (hK : ∀ s', stop s' → RunsV2026 body post s') :
+    RunsV2026 body post s :=
+  let ⟨_, hF⟩ := wpUntilOkV2026_to_reachesDoneWithinV2026_exists h
+    (fun s' hs' => RunsV2026.to_reachesDone (hK s' hs'))
+  RunsV2026.of_reachesDone hF
+
+/-- Whole-function adequacy into `ExecWithinStepsV2026` with explicit budget. -/
+theorem wpUntilOkV2026_to_execWithinStepsV2026 {body : CapturedMir}
+    {args : List Value} {callees : List CapturedMir}
+    {stop : MachineState → Prop} {post : MirOutcome → Prop} {f₁ f₂ : Nat}
+    (h : wpUntilOkV2026 body stop post f₁
+      (initMachineStateWithCallees body args callees))
+    (hK : ∀ s', stop s' → ReachesDoneWithinV2026 body post f₂ s') :
+    ExecWithinStepsV2026 body args callees post (f₁ + f₂) :=
+  wpUntilOkV2026_to_reachesDoneWithinV2026 h hK
+
+/-- Stateful adequacy into `ExecStatefulWithinStepsV2026`. -/
+theorem wpUntilOkV2026_to_execStatefulWithinStepsV2026 {body : CapturedMir}
+    {args : List Value} {mem : Memory} {callees : List CapturedMir}
+    {stop : MachineState → Prop} {post : MirOutcome → Prop} {f₁ f₂ : Nat}
+    (h : wpUntilOkV2026 body stop post f₁
+      (Trusted.VerificationResult.initMachineStateWithMemoryAndCallees
+        body args mem callees))
+    (hK : ∀ s', stop s' → ReachesDoneWithinV2026 body post f₂ s') :
+    ExecStatefulWithinStepsV2026 body args mem callees post (f₁ + f₂) :=
+  wpUntilOkV2026_to_reachesDoneWithinV2026 h hK
+
+/-- Fuel-free convergence adequacy into `MirWpConverges` (`⊆ [propext]`). -/
+theorem wpUntilOkV2026_to_mirWpConverges {body : CapturedMir}
+    {stop : MachineState → Prop} {post : MirOutcome → Prop} {s : MachineState}
+    (h : ∃ f₁, wpUntilOkV2026 body stop post f₁ s)
+    (hK : ∀ s', stop s' → ∃ f₂, ReachesDoneWithinV2026 body post f₂ s') :
+    MirWpConverges body s post :=
+  let ⟨_, hF⟩ := wpUntilOkV2026_to_reachesDoneWithinV2026_exists h hK
+  mirWpConverges_of_reachesDoneWithinV2026 hF
+
+/-- Non-divergence adequacy (`¬ DivergesV2026`, `⊆ [propext]`). -/
+theorem wpUntilOkV2026_to_not_divergesV2026 {body : CapturedMir}
+    {stop : MachineState → Prop} {post : MirOutcome → Prop} {s : MachineState}
+    (h : ∃ f₁, wpUntilOkV2026 body stop post f₁ s)
+    (hK : ∀ s', stop s' → ∃ f₂, ReachesDoneWithinV2026 body post f₂ s') :
+    ¬ DivergesV2026 body s :=
+  let ⟨_, hF⟩ := wpUntilOkV2026_to_reachesDoneWithinV2026_exists h hK
+  not_divergesV2026_of_reachesDoneWithinV2026 hF
+
+/-- Allow-listed `VerificationResult` bridge from `wpUntilOkV2026` (inherits
+`Quot.sound` from `verifyMirNoPanic_of_execWithinStepsV2026`). -/
+theorem verifyMirNoPanic_of_wpUntilOkV2026 (c : Claim)
+    (stop : List Value → MachineState → Prop)
+    (hPre : ∀ args, c.pre args →
+      ∃ f₁, wpUntilOkV2026 c.body (stop args)
+        (mirNormalPost (fun r _ => c.post args r)) f₁
+        (initMachineStateWithCallees c.body args c.callees))
+    (hCont : ∀ args, c.pre args → ∀ s', stop args s' →
+      ∃ f₂, ReachesDoneWithinV2026 c.body
+        (mirNormalPost (fun r _ => c.post args r)) f₂ s') :
+    VerificationResult c :=
+  verifyMirNoPanic_of_execWithinStepsV2026 c (fun args hArgs =>
+    wpUntilOkV2026_to_reachesDoneWithinV2026_exists (hPre args hArgs)
+      (hCont args hArgs))
+
+/-- Allow-listed `StatefulVerificationResult` bridge from `wpUntilOkV2026`
+(inherits `Quot.sound` from
+`verifyStatefulMirNoPanic_of_execWithinStepsV2026`). -/
+theorem verifyStatefulMirNoPanic_of_wpUntilOkV2026 (c : StatefulClaim)
+    (stop : List Value → Memory → MachineState → Prop)
+    (hPre : ∀ args mem, c.pre args mem →
+      ∃ f₁, wpUntilOkV2026 c.body (stop args mem)
+        (mirNormalPost (c.post args mem)) f₁
+        (Trusted.VerificationResult.initMachineStateWithMemoryAndCallees
+          c.body args mem c.callees))
+    (hCont : ∀ args mem, c.pre args mem → ∀ s', stop args mem s' →
+      ∃ f₂, ReachesDoneWithinV2026 c.body
+        (mirNormalPost (c.post args mem)) f₂ s') :
+    StatefulVerificationResult c :=
+  verifyStatefulMirNoPanic_of_execWithinStepsV2026 c (fun args mem hArgs =>
+    wpUntilOkV2026_to_reachesDoneWithinV2026_exists (hPre args mem hArgs)
+      (hCont args mem hArgs))
+
+/-! ### Constructive Loop-Invariant Induction Combinators (`⊆ [propext]`) -/
+
+/-- Bounded `Nat`-variant loop rule with fixed per-iteration budget `stepFuel`. -/
+theorem wpLoopV2026_nat_le {body : CapturedMir}
+    {Inv Exit : MachineState → Prop} {onDone : MirOutcome → Prop}
+    {onFault : V2026StepFault → Prop} {rank : MachineState → Nat}
+    {stepFuel : Nat}
+    (hStep : ∀ s, Inv s →
+      Exit s ∨ (0 < rank s ∧
+        wpUntilV2026 body (fun s' => (Inv s' ∧ rank s' < rank s) ∨ Exit s')
+          onDone onFault stepFuel s))
+    (n : Nat) (s : MachineState) (hInv : Inv s) (hLe : rank s ≤ n) :
+    wpUntilV2026 body Exit onDone onFault (n * stepFuel) s :=
+  wpLoop_nat_le hStep n s hInv hLe
+
+/-- Fixed-budget `Nat`-variant loop rule (`rank s * stepFuel`). -/
+theorem wpLoopV2026_nat {body : CapturedMir}
+    {Inv Exit : MachineState → Prop} {onDone : MirOutcome → Prop}
+    {onFault : V2026StepFault → Prop} {rank : MachineState → Nat}
+    {stepFuel : Nat}
+    (hStep : ∀ s, Inv s →
+      Exit s ∨ (0 < rank s ∧
+        wpUntilV2026 body (fun s' => (Inv s' ∧ rank s' < rank s) ∨ Exit s')
+          onDone onFault stepFuel s))
+    (s : MachineState) (hInv : Inv s) :
+    wpUntilV2026 body Exit onDone onFault (rank s * stepFuel) s :=
+  wpLoop_nat hStep s hInv
+
+/-- Variable-budget `Nat`-variant loop rule yielding existential total fuel. -/
+theorem wpLoopV2026_nat_exists {body : CapturedMir}
+    {Inv Exit : MachineState → Prop} {onDone : MirOutcome → Prop}
+    {onFault : V2026StepFault → Prop} {rank : MachineState → Nat}
+    (hStep : ∀ s, Inv s →
+      Exit s ∨ (0 < rank s ∧ ∃ f,
+        wpUntilV2026 body (fun s' => (Inv s' ∧ rank s' < rank s) ∨ Exit s')
+          onDone onFault f s))
+    (s : MachineState) (hInv : Inv s) :
+    ∃ F, wpUntilV2026 body Exit onDone onFault F s :=
+  wpLoop_nat_exists (validChoice := ValidChoiceV2026) (c₀ := ())
+    validChoiceV2026_iff hStep s hInv
+
+private theorem wpLoopV2026_nat_var_le {body : CapturedMir}
+    {Inv : Nat → MachineState → Prop} {Exit : MachineState → Prop}
+    {onDone : MirOutcome → Prop} {onFault : V2026StepFault → Prop}
+    (stepFuel : Nat → Nat)
+    (hStep : ∀ r s, Inv r s →
+      Exit s ∨
+        wpUntilV2026 body
+          (fun s' => (∃ r', r' < r ∧ Inv r' s') ∨ Exit s')
+          onDone onFault (stepFuel r) s) :
+    ∀ (cap r : Nat) (s : MachineState), r ≤ cap → Inv r s →
+      wpUntilV2026 body Exit onDone onFault (natSumBelow stepFuel (cap + 1)) s
+  | 0, r, s, hLe, hInv => by
+    have hZ : r = 0 := Nat.eq_zero_of_le_zero hLe
+    subst hZ
+    cases hStep 0 s hInv with
+    | inl hExit => exact wpUntilV2026_stop hExit
+    | inr hIter =>
+      have hSum : natSumBelow stepFuel 1 = stepFuel 0 := by
+        show 0 + stepFuel 0 = stepFuel 0
+        exact Nat.zero_add (stepFuel 0)
+      rw [hSum]
+      refine wpUntilV2026_mono (fun s' hMid => ?_) (fun _ h => h)
+        (fun _ h => h) hIter
+      cases hMid with
+      | inl hLt =>
+        let ⟨r', hLt0, _⟩ := hLt
+        exact False.elim (Nat.not_lt_zero r' hLt0)
+      | inr hExit => exact hExit
+  | cap + 1, r, s, hLe, hInv => by
+    cases Nat.lt_or_ge r (cap + 1) with
+    | inl hLt =>
+      have hSub := wpLoopV2026_nat_var_le stepFuel hStep cap r s
+        (Nat.le_of_lt_succ hLt) hInv
+      exact wpUntilV2026_fuel_mono (Nat.le_add_right _ (stepFuel (cap + 1))) hSub
+    | inr hGe =>
+      have hEq : r = cap + 1 := Nat.le_antisymm hLe hGe
+      subst hEq
+      cases hStep (cap + 1) s hInv with
+      | inl hExit => exact wpUntilV2026_stop hExit
+      | inr hIter =>
+        have hCont : ∀ s', ((∃ r', r' < cap + 1 ∧ Inv r' s') ∨ Exit s') →
+            wpUntilV2026 body Exit onDone onFault
+              (natSumBelow stepFuel (cap + 1)) s' := by
+          intro s' hMid
+          cases hMid with
+          | inl hNext =>
+            let ⟨r', hLt', hInv'⟩ := hNext
+            exact wpLoopV2026_nat_var_le stepFuel hStep cap r' s'
+              (Nat.le_of_lt_succ hLt') hInv'
+          | inr hExit' => exact wpUntilV2026_stop hExit'
+        have hSum :
+            stepFuel (cap + 1) + natSumBelow stepFuel (cap + 1) =
+              natSumBelow stepFuel (cap + 1 + 1) :=
+          Nat.add_comm (stepFuel (cap + 1)) (natSumBelow stepFuel (cap + 1))
+        exact wpUntilV2026_fuel_cast hSum (wpUntilV2026_bind hIter hCont)
+
+/-- **Explicit variable rank-dependent step-budget loop rule**
+(`wpLoopV2026_nat_var`): when iteration at rank `r` uses at most `stepFuel r`
+steps, the whole loop finishes in at most `natSumBelow stepFuel (k + 1) =
+∑_{r ≤ k} stepFuel r` steps (preserving exact polynomial/quadratic bounds
+for nested loops without losing them to an existential). -/
+theorem wpLoopV2026_nat_var {body : CapturedMir}
+    {Inv : Nat → MachineState → Prop} {Exit : MachineState → Prop}
+    {onDone : MirOutcome → Prop} {onFault : V2026StepFault → Prop}
+    (stepFuel : Nat → Nat)
+    (hStep : ∀ r s, Inv r s →
+      Exit s ∨
+        wpUntilV2026 body
+          (fun s' => (∃ r', r' < r ∧ Inv r' s') ∨ Exit s')
+          onDone onFault (stepFuel r) s)
+    (k : Nat) (s : MachineState) (hInv : Inv k s) :
+    wpUntilV2026 body Exit onDone onFault (natSumBelow stepFuel (k + 1)) s :=
+  wpLoopV2026_nat_var_le stepFuel hStep k k s (Nat.le_refl k) hInv
+
+/-- Exact countdown loop rule with variable per-iteration budget. -/
+theorem wpLoopV2026_countdown {body : CapturedMir}
+    {Inv : Nat → MachineState → Prop} {Exit : MachineState → Prop}
+    {onDone : MirOutcome → Prop} {onFault : V2026StepFault → Prop}
+    (hBase : ∀ s, Inv 0 s → Exit s)
+    (hStep : ∀ n s, Inv (n + 1) s →
+      ∃ f, wpUntilV2026 body (fun s' => Inv n s' ∨ Exit s') onDone onFault f s)
+    (n : Nat) (s : MachineState) (hInv : Inv n s) :
+    ∃ F, wpUntilV2026 body Exit onDone onFault F s :=
+  wpLoop_countdown (validChoice := ValidChoiceV2026) (c₀ := ())
+    validChoiceV2026_iff hBase hStep n s hInv
+
+/-- Exact countdown loop rule with fixed per-iteration budget `stepFuel`. -/
+theorem wpLoopV2026_countdown_fuel {body : CapturedMir}
+    {Inv : Nat → MachineState → Prop} {Exit : MachineState → Prop}
+    {onDone : MirOutcome → Prop} {onFault : V2026StepFault → Prop}
+    {stepFuel : Nat}
+    (hBase : ∀ s, Inv 0 s → Exit s)
+    (hStep : ∀ n s, Inv (n + 1) s →
+      wpUntilV2026 body (fun s' => Inv n s' ∨ Exit s') onDone onFault stepFuel s)
+    (n : Nat) (s : MachineState) (hInv : Inv n s) :
+    wpUntilV2026 body Exit onDone onFault (n * stepFuel) s :=
+  wpLoop_countdown_fuel hBase hStep n s hInv
+
+/-- Structural list-traversal loop rule. -/
+theorem wpLoopV2026_list {α : Type} {body : CapturedMir}
+    {Inv : List α → MachineState → Prop} {Exit : MachineState → Prop}
+    {onDone : MirOutcome → Prop} {onFault : V2026StepFault → Prop}
+    (hBase : ∀ s, Inv [] s → Exit s)
+    (hStep : ∀ x xs s, Inv (x :: xs) s →
+      ∃ f, wpUntilV2026 body (fun s' => Inv xs s' ∨ Exit s') onDone onFault f s)
+    (xs : List α) (s : MachineState) (hInv : Inv xs s) :
+    ∃ F, wpUntilV2026 body Exit onDone onFault F s :=
+  wpLoop_list (validChoice := ValidChoiceV2026) (c₀ := ())
+    validChoiceV2026_iff hBase hStep xs s hInv
+
+/-- List-length-measure loop rule. -/
+theorem wpLoopV2026_list_measure {α : Type} {body : CapturedMir}
+    {Inv : List α → MachineState → Prop} {Exit : MachineState → Prop}
+    {onDone : MirOutcome → Prop} {onFault : V2026StepFault → Prop}
+    (hBase : ∀ s, Inv [] s → Exit s)
+    (hStep : ∀ xs s, Inv xs s → xs ≠ [] →
+      ∃ f, wpUntilV2026 body
+        (fun s' => (∃ ys, ys.length < xs.length ∧ Inv ys s') ∨ Exit s')
+        onDone onFault f s)
+    (xs : List α) (s : MachineState) (hInv : Inv xs s) :
+    ∃ F, wpUntilV2026 body Exit onDone onFault F s :=
+  wpLoop_list_measure (validChoice := ValidChoiceV2026) (c₀ := ())
+    validChoiceV2026_iff hBase hStep xs s hInv
+
+/-- Chunked list-splitting loop rule (each iteration consumes a non-empty
+prefix `pre`). -/
+theorem wpLoopV2026_list_split {α : Type} {body : CapturedMir}
+    {Inv : List α → MachineState → Prop} {Exit : MachineState → Prop}
+    {onDone : MirOutcome → Prop} {onFault : V2026StepFault → Prop}
+    (hBase : ∀ s, Inv [] s → Exit s)
+    (hStep : ∀ xs s, Inv xs s → xs ≠ [] →
+      ∃ f, wpUntilV2026 body
+        (fun s' =>
+          (∃ pre rest, xs = pre ++ rest ∧ pre ≠ [] ∧ Inv rest s') ∨ Exit s')
+        onDone onFault f s)
+    (xs : List α) (s : MachineState) (hInv : Inv xs s) :
+    ∃ F, wpUntilV2026 body Exit onDone onFault F s :=
+  wpLoop_list_split (validChoice := ValidChoiceV2026) (c₀ := ())
+    validChoiceV2026_iff hBase hStep xs s hInv
+
+/-- Arbitrary well-founded / accessible (`Acc R a`) loop rule (`0` choice). -/
+theorem wpLoopV2026_acc {α : Type} {body : CapturedMir}
+    {R : α → α → Prop} {Inv : α → MachineState → Prop}
+    {Exit : MachineState → Prop} {onDone : MirOutcome → Prop}
+    {onFault : V2026StepFault → Prop}
+    (hStep : ∀ a s, Inv a s →
+      Exit s ∨ ∃ f, wpUntilV2026 body
+        (fun s' => (∃ a', R a' a ∧ Inv a' s') ∨ Exit s')
+        onDone onFault f s)
+    {a : α} (hAcc : Acc R a) (s : MachineState) (hInv : Inv a s) :
+    ∃ F, wpUntilV2026 body Exit onDone onFault F s :=
+  wpLoop_acc_exists (validChoice := ValidChoiceV2026) (c₀ := ())
+    validChoiceV2026_iff hStep hAcc s hInv
+
+/-- Breakable `Nat`-variant loop rule handing exit states directly to
+`ReachesDoneWithinV2026`. -/
+theorem wpLoopV2026_nat_or_done {body : CapturedMir}
+    {Inv Exit : MachineState → Prop} {post : MirOutcome → Prop}
+    {rank : MachineState → Nat}
+    (hStep : ∀ s, Inv s →
+      Exit s ∨ (0 < rank s ∧ ∃ f,
+        wpUntilOkV2026 body
+          (fun s' => (Inv s' ∧ rank s' < rank s) ∨ Exit s') post f s))
+    (hExit : ∀ s, Exit s → ∃ f, ReachesDoneWithinV2026 body post f s)
+    (s : MachineState) (hInv : Inv s) :
+    ∃ F, ReachesDoneWithinV2026 body post F s :=
+  wpUntilOkV2026_to_reachesDoneWithinV2026_exists
+    (wpLoopV2026_nat_exists hStep s hInv) hExit
+
+/-- Existential-rank state-invariant loop rule (`∃ n, Inv n s`). -/
+theorem wpLoopV2026_state_exists {body : CapturedMir}
+    {Inv : Nat → MachineState → Prop} {Exit : MachineState → Prop}
+    {onDone : MirOutcome → Prop} {onFault : V2026StepFault → Prop}
+    (hStep : ∀ n s, Inv n s →
+      Exit s ∨ ∃ f, wpUntilV2026 body
+        (fun s' => (∃ n', n' < n ∧ Inv n' s') ∨ Exit s')
+        onDone onFault f s)
+    {n : Nat} {s : MachineState} (hInv : Inv n s) :
+    ∃ F, wpUntilV2026 body Exit onDone onFault F s :=
+  wpLoopV2026_acc (R := fun a b : Nat => a < b) hStep (natLt_acc n) s hInv
+
+/-! ### Structural Loop Head Predicate & `SymTreeV2026` Bridges -/
+
+/-- Structural loop-head checkpoint: active block is `bb` at statement `0`,
+active callee equals `act`, call stack equals `callers`, and `P locals mem`
+holds. -/
+def LoopHeadV2026 (callers : List SavedCallerFrame)
+    (act : Option CapturedMir) (bb : BasicBlockIdx)
+    (P : List LocalSlot → Memory → Prop) (s : MachineState) : Prop :=
+  s.frame.blockIdx = bb ∧
+    s.frame.stmtIdx = 0 ∧
+    s.memory.callStack = callers ∧
+    s.memory.activeCallee = act ∧
+    P s.frame.locals s.memory
+
+theorem LoopHeadV2026.intro {callers : List SavedCallerFrame}
+    {act : Option CapturedMir} {bb : BasicBlockIdx}
+    {P : List LocalSlot → Memory → Prop} {locals : List LocalSlot}
+    {mem : Memory} (hStk : mem.callStack = callers)
+    (hAct : mem.activeCallee = act) (hP : P locals mem) :
+    LoopHeadV2026 callers act bb P (stateV2026 (headFrameV2026 bb locals) mem) :=
+  ⟨rfl, rfl, hStk, hAct, hP⟩
+
+theorem LoopHeadV2026.elim {callers : List SavedCallerFrame}
+    {act : Option CapturedMir} {bb : BasicBlockIdx}
+    {P : List LocalSlot → Memory → Prop} {s : MachineState}
+    (h : LoopHeadV2026 callers act bb P s) :
+    ∃ (locals : List LocalSlot) (mem : Memory),
+      s = stateV2026 (headFrameV2026 bb locals) mem ∧
+        mem.callStack = callers ∧ mem.activeCallee = act ∧ P locals mem := by
+  obtain ⟨hBlk, hStmt, hStk, hAct, hP⟩ := h
+  refine ⟨s.frame.locals, s.memory, ?_, hStk, hAct, hP⟩
+  cases s with
+  | mk fr mem =>
+    cases fr with
+    | mk b st ls =>
+      dsimp only at hBlk hStmt
+      subst hBlk hStmt
+      rfl
+
+theorem loopHeadV2026_stateV2026_iff {callers : List SavedCallerFrame}
+    {act : Option CapturedMir} {bb : BasicBlockIdx}
+    {P : List LocalSlot → Memory → Prop} {locals : List LocalSlot}
+    {mem : Memory} :
+    LoopHeadV2026 callers act bb P (stateV2026 (headFrameV2026 bb locals) mem) ↔
+      (mem.callStack = callers ∧ mem.activeCallee = act ∧ P locals mem) :=
+  ⟨fun ⟨_, _, h1, h2, h3⟩ => ⟨h1, h2, h3⟩,
+   fun ⟨h1, h2, h3⟩ => ⟨rfl, rfl, h1, h2, h3⟩⟩
+
+/-- Direct bridge: lift a discharged `SymTreeV2026.symProgExecTreeUntil`
+checkpointed symbolic tree directly into `wpUntilOkV2026`. -/
+theorem wpUntilOkV2026_of_symProgExecTreeUntil {cfg : SymConfig}
+    {base : Memory} (hMem : SymMemCompat cfg base)
+    {cuts : List SymCallCut} {stop : SymProg → Bool} {fuel : Nat}
+    {p : SymProg} {tree : SymPathTree} {env : SymEnv}
+    {post : MirOutcome → Prop} {Q : MachineState → Prop}
+    (hTree : symProgExecTreeUntil cfg cuts stop fuel p = tree)
+    (hHolds : SymTreeHolds cfg base post Q env tree) :
+    wpUntilOkV2026 cfg.body Q post (fuel + tree.maxCutSteps)
+      (p.toMachineStateOver base env) :=
+  wpUntilOkV2026_iff_reachesOrCutWithinV2026.mpr
+    (symTreeHolds_sound hMem hTree hHolds)
+
+/-- Direct bridge: lift a discharged site-aware `SymTreeV2026.symProgExecTreeAt`
+tree directly into `wpUntilOkV2026`. -/
+theorem wpUntilOkV2026_of_symProgExecTreeAt {cfg : SymConfig}
+    {base : Memory} (hMem : SymMemCompat cfg base)
+    {cutsAt : SymProg → List SymCallCut} {stop : SymProg → Bool} {fuel : Nat}
+    {p : SymProg} {tree : SymPathTree} {env : SymEnv}
+    {post : MirOutcome → Prop} {Q : MachineState → Prop}
+    (hTree : symProgExecTreeAt cfg cutsAt stop fuel p = tree)
+    (hHolds : SymTreeHolds cfg base post Q env tree) :
+    wpUntilOkV2026 cfg.body Q post (fuel + tree.maxCutSteps)
+      (p.toMachineStateOver base env) :=
+  wpUntilOkV2026_iff_reachesOrCutWithinV2026.mpr
+    (symProgExecTreeAt_sound hMem hTree hHolds)
+
+/-- Direct loop bridge: compose `symProgExecTreeUntil` per-iteration trees with
+`wpLoopV2026_nat_var` to discharge a ranked loop with variable step budget
+directly into `wpUntilOkV2026`. -/
+theorem wpLoopV2026_of_symProgExecTreeUntil_var {cfg : SymConfig}
+    {base : Memory} (hMem : SymMemCompat cfg base) (stop : SymProg → Bool)
+    {Inv : Nat → MachineState → Prop} {Exit : MachineState → Prop}
+    {post : MirOutcome → Prop} (stepFuel : Nat → Nat)
+    (hIter : ∀ r s, Inv r s →
+      Exit s ∨
+        ∃ (cuts : List SymCallCut) (fuel : Nat) (p : SymProg) (env : SymEnv),
+          s = p.toMachineStateOver base env ∧
+          fuel + (symProgExecTreeUntil cfg cuts stop fuel p).maxCutSteps ≤
+            stepFuel r ∧
+          SymTreeHolds cfg base post
+            (fun s' => (∃ r', r' < r ∧ Inv r' s') ∨ Exit s') env
+            (symProgExecTreeUntil cfg cuts stop fuel p))
+    (k : Nat) (s : MachineState) (hInv : Inv k s) :
+    wpUntilOkV2026 cfg.body Exit post (natSumBelow stepFuel (k + 1)) s := by
+  refine wpLoopV2026_nat_var stepFuel (fun r st hR => ?_) k s hInv
+  cases hIter r st hR with
+  | inl hEx => exact Or.inl hEx
+  | inr hRun =>
+    obtain ⟨cuts, fuel, p, env, hEq, hLe, hHolds⟩ := hRun
+    subst hEq
+    exact Or.inr (wpUntilV2026_fuel_mono hLe
+      (wpUntilOkV2026_of_symProgExecTreeUntil hMem rfl hHolds))
+
+/-! ## Part II: Three-Phase Modular Call Summaries (`#4742` `CallSummaryV2`) -/
+
+/-- Entry frame of a callee body invoked with evaluated arguments `argVals`. -/
+abbrev calleeFrameV2026 (calleeBody : CapturedMir) (argVals : List Value) :
+    StackFrame :=
+  frameV2026 0 0 (initLocals calleeBody argVals)
+
+/-- Saved caller frame constructed by `pushCalleeFrame` for a normal
+returning `.call` terminator (`isDiverging := false`). -/
+abbrev savedCallerV2026 (callerBody : CapturedMir) (callerFrame : StackFrame)
+    (localsAfterArgs : List LocalSlot) (dst : Place) (targetBb : BasicBlockIdx)
+    (protectors : List Nat) (unwind : UnwindAction := .continue_) :
+    SavedCallerFrame :=
+  { callerBody := callerBody
+    frame := { callerFrame with locals := localsAfterArgs }
+    destination := dst
+    returnTarget := targetBb
+    calleeProtectors := protectors
+    returnUnwind := unwind
+    isDiverging := false }
+
+/-- Callee entry `MachineState` built directly from a `SavedCallerFrame`
+`caller`, rest stack `restStack`, and caller memory `callerMem`. -/
+abbrev calleeEntryFromSavedV2026 (calleeBody : CapturedMir)
+    (argVals : List Value) (caller : SavedCallerFrame)
+    (restStack : List SavedCallerFrame) (callerMem : Memory) : MachineState :=
+  stateV2026 (calleeFrameV2026 calleeBody argVals)
+    { callerMem with
+      callStack := caller :: restStack
+      activeCallee := some calleeBody }
+
+/-- Definitional bridge: `pushCalleeFrame` equals `calleeEntryFromSavedV2026`
+with `savedCallerV2026`. -/
+theorem pushCalleeFrame_eq_calleeEntryFromSavedV2026 (s : MachineState)
+    (callerBody : CapturedMir) (localsAfterArgs : List LocalSlot)
+    (dst : Place) (targetBb : BasicBlockIdx) (calleeBody : CapturedMir)
+    (argVals : List Value) (unwind : UnwindAction := .continue_) :
+    pushCalleeFrame s callerBody localsAfterArgs dst targetBb calleeBody
+        argVals unwind =
+      calleeEntryFromSavedV2026 calleeBody argVals
+        (savedCallerV2026 callerBody s.frame localsAfterArgs dst targetBb
+          s.memory.activeProtectors unwind)
+        s.memory.callStack s.memory :=
+  rfl
+
+/-- Phase 1 (`stepMirFn`): a returning `.call` terminator to a linked callee
+pushes the callee entry frame (`pushCalleeFrame`). -/
+theorem stepMirFn_call_ok {rootBody curBody calleeBody : CapturedMir}
+    {bb : BasicBlockData} {s : MachineState} {func : Operand}
+    {argOps : List Operand} {dst : Place} {targetBb : BasicBlockIdx}
+    {unwind : UnwindAction} {target : ResolvedCallTarget}
+    {localsAfterFunc localsAfterArgs : List LocalSlot} {argVals : List Value}
+    (hCur : activeBodyV2026 rootBody s = curBody)
+    (hPhase : isSupportedPhaseV2026 curBody.phase = true)
+    (hBB : get? curBody.basicBlocks s.frame.blockIdx = some bb)
+    (hStmt : get? bb.statements s.frame.stmtIdx = none)
+    (hEnd : Nat.beq s.frame.stmtIdx (length bb.statements) = true)
+    (hTerm : bb.terminator.kind = .call func argOps dst (some targetBb) unwind)
+    (hRes : resolveCallTarget s func (length argOps) curBody.localDecls
+      curBody.layouts = .ok target localsAfterFunc)
+    (hArgs : evalOperandsWithBodyCast localsAfterFunc argOps s.memory.borrows
+      s.memory.globals curBody.layouts s.memory.callerLocals curBody.localDecls
+      s.memory.callStack = .ok argVals localsAfterArgs)
+    (hCallee : lookupCallee s.memory.callees curBody.layouts target.defPath
+      target.typeArgs s.memory.traitImpls = some calleeBody)
+    (hCompat : checkCalleeTargetCompatible target calleeBody (length argVals) =
+      true) :
+    stepMirFn rootBody s =
+      MirStepNode.step
+        (pushCalleeFrame s curBody localsAfterArgs dst targetBb calleeBody
+          argVals unwind) := by
+  rw [stepMirFn_term hCur hPhase hBB hStmt hEnd]
+  unfold evalTerminator
+  rw [hTerm]
+  dsimp only [bodyLocalDeclsOf]
+  rw [hRes]
+  dsimp only
+  rw [hArgs]
+  dsimp only
+  rw [hCallee]
+  dsimp only
+  rw [hCompat]
+
+/-- Phase 1 (`v2026Step`): returning `.call` terminator pushes
+`pushCalleeFrame`. -/
+theorem v2026Step_call_ok {rootBody curBody calleeBody : CapturedMir}
+    {bb : BasicBlockData} {s : MachineState} {func : Operand}
+    {argOps : List Operand} {dst : Place} {targetBb : BasicBlockIdx}
+    {unwind : UnwindAction} {target : ResolvedCallTarget}
+    {localsAfterFunc localsAfterArgs : List LocalSlot} {argVals : List Value}
+    (hCur : activeBodyV2026 rootBody s = curBody)
+    (hPhase : isSupportedPhaseV2026 curBody.phase = true)
+    (hBB : get? curBody.basicBlocks s.frame.blockIdx = some bb)
+    (hStmt : get? bb.statements s.frame.stmtIdx = none)
+    (hEnd : Nat.beq s.frame.stmtIdx (length bb.statements) = true)
+    (hTerm : bb.terminator.kind = .call func argOps dst (some targetBb) unwind)
+    (hRes : resolveCallTarget s func (length argOps) curBody.localDecls
+      curBody.layouts = .ok target localsAfterFunc)
+    (hArgs : evalOperandsWithBodyCast localsAfterFunc argOps s.memory.borrows
+      s.memory.globals curBody.layouts s.memory.callerLocals curBody.localDecls
+      s.memory.callStack = .ok argVals localsAfterArgs)
+    (hCallee : lookupCallee s.memory.callees curBody.layouts target.defPath
+      target.typeArgs s.memory.traitImpls = some calleeBody)
+    (hCompat : checkCalleeTargetCompatible target calleeBody (length argVals) =
+      true) :
+    v2026Step rootBody s =
+      .step (pushCalleeFrame s curBody localsAfterArgs dst targetBb calleeBody
+        argVals unwind) := by
+  unfold v2026Step
+  rw [stepMirFn_call_ok hCur hPhase hBB hStmt hEnd hTerm hRes hArgs hCallee
+    hCompat]
+  rfl
+
+/-- Phase 3 (`stepMirFn`): a callee frame at `.return_` above
+`caller :: restStack` pops the callee frame into `popCalleeFrameV2026` and
+dispatches `writeReturnDestination` (leaving write failures as a `match`). -/
+theorem stepMirFn_returnToCaller {rootBody calleeBody : CapturedMir}
+    {bb : BasicBlockData} {s : MachineState} {caller : SavedCallerFrame}
+    {restStack : List SavedCallerFrame} {retVal : Value}
+    (hAct : s.memory.activeCallee = some calleeBody)
+    (hPhase : isSupportedPhaseV2026 calleeBody.phase = true)
+    (hBB : get? calleeBody.basicBlocks s.frame.blockIdx = some bb)
+    (hStmt : get? bb.statements s.frame.stmtIdx = none)
+    (hEnd : Nat.beq s.frame.stmtIdx (length bb.statements) = true)
+    (hTerm : bb.terminator.kind = .return_)
+    (hStack : s.memory.callStack = caller :: restStack)
+    (hNonDiv : caller.isDiverging = false)
+    (hRet : get? s.frame.locals 0 = some (.init retVal))
+    (hProt : hasFrameDeallocProtectorConflict s.memory.borrows
+      s.memory.activeProtectors (length (caller :: restStack))
+      (length s.frame.locals) = false)
+    (hInit : valueContainsUninit retVal = false) :
+    stepMirFn rootBody s =
+      match writeReturnDestination caller.frame.locals
+          (popCalleeFrameV2026 s caller restStack) caller.destination retVal
+          caller.callerBody.localDecls caller.callerBody.layouts with
+      | .ok updatedCallerLocals mem' =>
+        MirStepNode.step
+          (stateV2026
+            (headFrameV2026 caller.returnTarget updatedCallerLocals) mem')
+      | .ub => MirStepNode.fail .ub
+      | .unsupported => MirStepNode.unsupported := by
+  have hCur : activeBodyV2026 rootBody s = calleeBody := by
+    change s.memory.activeCallee.getD rootBody = calleeBody
+    rw [hAct]
+    rfl
+  rw [stepMirFn_term hCur hPhase hBB hStmt hEnd]
+  unfold evalTerminator
+  rw [hTerm]
+  dsimp only
+  rw [hRet]
+  dsimp only
+  rw [hStack]
+  dsimp only
+  rw [hProt]
+  dsimp only
+  rw [hNonDiv]
+  dsimp only
+  rw [hInit]
+  dsimp only [popCalleeFrameV2026, stateV2026, headFrameV2026]
+  cases writeReturnDestination caller.frame.locals
+      { s.memory with
+        borrows := disableFrameBorrows s.memory.borrows
+          (length (caller :: restStack)) (length s.frame.locals)
+        callStack := restStack
+        activeCallee := some caller.callerBody
+        activeProtectors := restoreCallerProtectors caller }
+      caller.destination retVal caller.callerBody.localDecls
+      caller.callerBody.layouts with
+  | ok _ _ => rfl
+  | ub => rfl
+  | unsupported => rfl
+
+/-- Phase 3 (`v2026Step`): callee `.return_` with `writeReturnDestination`
+left as a `match`. -/
+theorem v2026Step_returnToCaller {rootBody calleeBody : CapturedMir}
+    {bb : BasicBlockData} {s : MachineState} {caller : SavedCallerFrame}
+    {restStack : List SavedCallerFrame} {retVal : Value}
+    (hAct : s.memory.activeCallee = some calleeBody)
+    (hPhase : isSupportedPhaseV2026 calleeBody.phase = true)
+    (hBB : get? calleeBody.basicBlocks s.frame.blockIdx = some bb)
+    (hStmt : get? bb.statements s.frame.stmtIdx = none)
+    (hEnd : Nat.beq s.frame.stmtIdx (length bb.statements) = true)
+    (hTerm : bb.terminator.kind = .return_)
+    (hStack : s.memory.callStack = caller :: restStack)
+    (hNonDiv : caller.isDiverging = false)
+    (hRet : get? s.frame.locals 0 = some (.init retVal))
+    (hProt : hasFrameDeallocProtectorConflict s.memory.borrows
+      s.memory.activeProtectors (length (caller :: restStack))
+      (length s.frame.locals) = false)
+    (hInit : valueContainsUninit retVal = false) :
+    v2026Step rootBody s =
+      match writeReturnDestination caller.frame.locals
+          (popCalleeFrameV2026 s caller restStack) caller.destination retVal
+          caller.callerBody.localDecls caller.callerBody.layouts with
+      | .ok updatedCallerLocals mem' =>
+        .step (stateV2026
+          (headFrameV2026 caller.returnTarget updatedCallerLocals) mem')
+      | .ub => .fault (.fail .ub)
+      | .unsupported => .fault (.fail .unsupported) := by
+  unfold v2026Step
+  rw [stepMirFn_returnToCaller hAct hPhase hBB hStmt hEnd hTerm hStack hNonDiv
+    hRet hProt hInit]
+  cases writeReturnDestination caller.frame.locals
+      (popCalleeFrameV2026 s caller restStack) caller.destination retVal
+      caller.callerBody.localDecls caller.callerBody.layouts with
+  | ok _ _ => rfl
+  | ub => rfl
+  | unsupported => rfl
+
+/-- Phase 3 (`stepMirFn`, successful return): callee `.return_` pops the frame,
+writes `retVal` to `caller.destination`, and resumes `caller` at
+`caller.returnTarget`. -/
+theorem stepMirFn_returnToCaller_ok {rootBody calleeBody : CapturedMir}
+    {bb : BasicBlockData} {s : MachineState} {caller : SavedCallerFrame}
+    {restStack : List SavedCallerFrame} {retVal : Value}
+    {updatedCallerLocals : List LocalSlot} {mem' : Memory}
+    (hAct : s.memory.activeCallee = some calleeBody)
+    (hPhase : isSupportedPhaseV2026 calleeBody.phase = true)
+    (hBB : get? calleeBody.basicBlocks s.frame.blockIdx = some bb)
+    (hStmt : get? bb.statements s.frame.stmtIdx = none)
+    (hEnd : Nat.beq s.frame.stmtIdx (length bb.statements) = true)
+    (hTerm : bb.terminator.kind = .return_)
+    (hStack : s.memory.callStack = caller :: restStack)
+    (hNonDiv : caller.isDiverging = false)
+    (hRet : get? s.frame.locals 0 = some (.init retVal))
+    (hProt : hasFrameDeallocProtectorConflict s.memory.borrows
+      s.memory.activeProtectors (length (caller :: restStack))
+      (length s.frame.locals) = false)
+    (hInit : valueContainsUninit retVal = false)
+    (hWrite : writeReturnDestination caller.frame.locals
+      (popCalleeFrameV2026 s caller restStack) caller.destination retVal
+      caller.callerBody.localDecls caller.callerBody.layouts =
+      .ok updatedCallerLocals mem') :
+    stepMirFn rootBody s =
+      MirStepNode.step
+        (stateV2026
+          (headFrameV2026 caller.returnTarget updatedCallerLocals) mem') := by
+  rw [stepMirFn_returnToCaller hAct hPhase hBB hStmt hEnd hTerm hStack hNonDiv
+    hRet hProt hInit, hWrite]
+
+/-- Phase 3 (`v2026Step`, successful return). -/
+theorem v2026Step_returnToCaller_ok {rootBody calleeBody : CapturedMir}
+    {bb : BasicBlockData} {s : MachineState} {caller : SavedCallerFrame}
+    {restStack : List SavedCallerFrame} {retVal : Value}
+    {updatedCallerLocals : List LocalSlot} {mem' : Memory}
+    (hAct : s.memory.activeCallee = some calleeBody)
+    (hPhase : isSupportedPhaseV2026 calleeBody.phase = true)
+    (hBB : get? calleeBody.basicBlocks s.frame.blockIdx = some bb)
+    (hStmt : get? bb.statements s.frame.stmtIdx = none)
+    (hEnd : Nat.beq s.frame.stmtIdx (length bb.statements) = true)
+    (hTerm : bb.terminator.kind = .return_)
+    (hStack : s.memory.callStack = caller :: restStack)
+    (hNonDiv : caller.isDiverging = false)
+    (hRet : get? s.frame.locals 0 = some (.init retVal))
+    (hProt : hasFrameDeallocProtectorConflict s.memory.borrows
+      s.memory.activeProtectors (length (caller :: restStack))
+      (length s.frame.locals) = false)
+    (hInit : valueContainsUninit retVal = false)
+    (hWrite : writeReturnDestination caller.frame.locals
+      (popCalleeFrameV2026 s caller restStack) caller.destination retVal
+      caller.callerBody.localDecls caller.callerBody.layouts =
+      .ok updatedCallerLocals mem') :
+    v2026Step rootBody s =
+      .step (stateV2026
+        (headFrameV2026 caller.returnTarget updatedCallerLocals) mem') := by
+  rw [v2026Step_returnToCaller hAct hPhase hBB hStmt hEnd hTerm hStack hNonDiv
+    hRet hProt hInit, hWrite]
+
+/-! ### Callee Return Checkpoints & Summaries (`CalleeReturnsV2026`, `CallSummaryV2026`) -/
+
+/-- Checkpoint immediately before `calleeBody` executes `.return_` into
+`caller :: restStack`: `_0` holds initialized `retVal`, teardown protector
+checks pass, and `R retVal (popCalleeFrameV2026 s caller restStack)` holds. -/
+def CalleeReturnsV2026 (calleeBody : CapturedMir) (caller : SavedCallerFrame)
+    (restStack : List SavedCallerFrame) (R : Value → Memory → Prop)
+    (s : MachineState) : Prop :=
+  ∃ (bb : BasicBlockData) (retVal : Value),
+    s.memory.activeCallee = some calleeBody ∧
+    isSupportedPhaseV2026 calleeBody.phase = true ∧
+    s.memory.callStack = caller :: restStack ∧
+    caller.isDiverging = false ∧
+    get? calleeBody.basicBlocks s.frame.blockIdx = some bb ∧
+    get? bb.statements s.frame.stmtIdx = none ∧
+    Nat.beq s.frame.stmtIdx (length bb.statements) = true ∧
+    bb.terminator.kind = .return_ ∧
+    get? s.frame.locals 0 = some (.init retVal) ∧
+    hasFrameDeallocProtectorConflict s.memory.borrows
+      s.memory.activeProtectors (length (caller :: restStack))
+      (length s.frame.locals) = false ∧
+    valueContainsUninit retVal = false ∧
+    R retVal (popCalleeFrameV2026 s caller restStack)
+
+theorem CalleeReturnsV2026.mono {calleeBody : CapturedMir}
+    {caller : SavedCallerFrame} {restStack : List SavedCallerFrame}
+    {R₁ R₂ : Value → Memory → Prop}
+    (hImp : ∀ r m, R₁ r m → R₂ r m) {s : MachineState}
+    (h : CalleeReturnsV2026 calleeBody caller restStack R₁ s) :
+    CalleeReturnsV2026 calleeBody caller restStack R₂ s :=
+  let ⟨bb, r, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, hR⟩ := h
+  ⟨bb, r, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, hImp r _ hR⟩
+
+/-- Modular total-correctness callee summary: from any callee entry state
+matching precondition `P args callerMem` above any non-diverging saved caller
+`caller` and stack `restStack`, `calleeBody` reaches `CalleeReturnsV2026` with
+post-relation `Q args callerMem` (unless it terminates early with `onDone` or
+faults with `onFault`). -/
+def CallSummaryV2026 (rootBody calleeBody : CapturedMir)
+    (P : List Value → Memory → Prop)
+    (Q : List Value → Memory → Value → Memory → Prop)
+    (onDone : MirOutcome → Prop) (onFault : V2026StepFault → Prop) : Prop :=
+  ∀ (args : List Value) (callerMem : Memory) (caller : SavedCallerFrame)
+    (restStack : List SavedCallerFrame),
+    P args callerMem →
+    caller.isDiverging = false →
+    callerMem.callStack = restStack →
+    ∃ f, wpUntilV2026 rootBody
+      (CalleeReturnsV2026 calleeBody caller restStack (Q args callerMem))
+      onDone onFault f
+      (calleeEntryFromSavedV2026 calleeBody args caller restStack callerMem)
+
+/-- Explicit step-bounded variant of `CallSummaryV2026` (`steps args mem`
+steps before the callee's `.return_`), enabling zero-loss step-bound transfer
+into `SymTreeV2026.SymDepCalleeContract`. -/
+def CallSummaryBoundedV2026 (rootBody calleeBody : CapturedMir)
+    (P : List Value → Memory → Prop)
+    (Q : List Value → Memory → Value → Memory → Prop)
+    (onDone : MirOutcome → Prop) (onFault : V2026StepFault → Prop)
+    (steps : List Value → Memory → Nat) : Prop :=
+  ∀ (args : List Value) (callerMem : Memory) (caller : SavedCallerFrame)
+    (restStack : List SavedCallerFrame),
+    P args callerMem →
+    caller.isDiverging = false →
+    callerMem.callStack = restStack →
+    wpUntilV2026 rootBody
+      (CalleeReturnsV2026 calleeBody caller restStack (Q args callerMem))
+      onDone onFault (steps args callerMem)
+      (calleeEntryFromSavedV2026 calleeBody args caller restStack callerMem)
+
+theorem CallSummaryBoundedV2026.to_summary {rootBody calleeBody : CapturedMir}
+    {P : List Value → Memory → Prop}
+    {Q : List Value → Memory → Value → Memory → Prop}
+    {onDone : MirOutcome → Prop} {onFault : V2026StepFault → Prop}
+    {steps : List Value → Memory → Nat}
+    (h : CallSummaryBoundedV2026 rootBody calleeBody P Q onDone onFault steps) :
+    CallSummaryV2026 rootBody calleeBody P Q onDone onFault :=
+  fun args mem caller rest hP hDiv hStk =>
+    ⟨steps args mem, h args mem caller rest hP hDiv hStk⟩
+
+theorem CallSummaryV2026.mono {rootBody calleeBody : CapturedMir}
+    {P₁ P₂ : List Value → Memory → Prop}
+    {Q₁ Q₂ : List Value → Memory → Value → Memory → Prop}
+    {onDone₁ onDone₂ : MirOutcome → Prop}
+    {onFault₁ onFault₂ : V2026StepFault → Prop}
+    (hP : ∀ args m, P₂ args m → P₁ args m)
+    (hQ : ∀ args m r m', P₂ args m → Q₁ args m r m' → Q₂ args m r m')
+    (hDone : ∀ o, onDone₁ o → onDone₂ o)
+    (hFault : ∀ k, onFault₁ k → onFault₂ k)
+    (h : CallSummaryV2026 rootBody calleeBody P₁ Q₁ onDone₁ onFault₁) :
+    CallSummaryV2026 rootBody calleeBody P₂ Q₂ onDone₂ onFault₂ := by
+  intro args m caller rest hP2 hDiv hStk
+  obtain ⟨f, hf⟩ := h args m caller rest (hP args m hP2) hDiv hStk
+  exact ⟨f, wpUntilV2026_mono
+    (fun _ hs => hs.mono (fun r m' hq => hQ args m r m' hP2 hq))
+    hDone hFault hf⟩
+
+/-! ### Three-Phase Compositional Call Rules -/
+
+/-- Post-pop caller-frame metadata invariant guaranteed on
+`memD = popCalleeFrameV2026 sRet caller restStack` across every returning call:
+`callStack`, `activeCallee`, and `activeProtectors` are restored to `caller`. -/
+def PoppedCallerMemV2026 (caller : SavedCallerFrame)
+    (restStack : List SavedCallerFrame) (memD : Memory) : Prop :=
+  memD.callStack = restStack ∧
+    memD.activeCallee = some caller.callerBody ∧
+    memD.activeProtectors = restoreCallerProtectors caller
+
+theorem poppedCallerMemV2026_popCalleeFrame (sRet : MachineState)
+    (caller : SavedCallerFrame) (restStack : List SavedCallerFrame) :
+    PoppedCallerMemV2026 caller restStack
+      (popCalleeFrameV2026 sRet caller restStack) :=
+  ⟨rfl, rfl, rfl⟩
+
+/-- Three-phase call composition: combines Phase 1 (`hCall` pushing the callee
+entry frame), Phase 2 (`hSum` reaching `CalleeReturnsV2026`), and Phase 3
+(`hCont` writing `retVal` to `caller.destination` and running the caller
+continuation from `caller.returnTarget`, with `PoppedCallerMemV2026` supplied
+for free). -/
+theorem wpUntilV2026_call {rootBody calleeBody : CapturedMir}
+    {s : MachineState} {caller : SavedCallerFrame}
+    {restStack : List SavedCallerFrame} {callerMem : Memory}
+    {argVals : List Value} {R : Value → Memory → Prop}
+    {stop : MachineState → Prop} {onDone : MirOutcome → Prop}
+    {onFault : V2026StepFault → Prop}
+    (hCall : v2026Step rootBody s =
+      .step (calleeEntryFromSavedV2026 calleeBody argVals caller restStack
+        callerMem))
+    (hSum : ∃ f, wpUntilV2026 rootBody
+      (CalleeReturnsV2026 calleeBody caller restStack R) onDone onFault f
+      (calleeEntryFromSavedV2026 calleeBody argVals caller restStack callerMem))
+    (hCont : ∀ retVal memD,
+      R retVal memD →
+      PoppedCallerMemV2026 caller restStack memD →
+      ∃ locals2 mem2,
+        writeReturnDestination caller.frame.locals memD caller.destination
+          retVal caller.callerBody.localDecls caller.callerBody.layouts =
+          .ok locals2 mem2 ∧
+        ∃ f, wpUntilV2026 rootBody stop onDone onFault f
+          (stateV2026 (headFrameV2026 caller.returnTarget locals2) mem2)) :
+    ∃ F, wpUntilV2026 rootBody stop onDone onFault F s := by
+  have ⟨F, hF⟩ := wpUntilV2026_bind_exists (stop := stop) hSum (fun sRet hs => by
+    obtain ⟨bb, retVal, hAct, hPh, hStk, hDiv, hBB, hSt, hEnd, hTerm, hRet,
+      hProt, hInit, hR⟩ := hs
+    obtain ⟨locals2, mem2, hWrite, f, hf⟩ :=
+      hCont retVal _ hR (poppedCallerMemV2026_popCalleeFrame sRet caller restStack)
+    exact ⟨f + 1, wpUntilV2026_step_eq
+      (v2026Step_returnToCaller_ok hAct hPh hBB hSt hEnd hTerm hStk hDiv hRet
+        hProt hInit hWrite) hf⟩)
+  exact ⟨F + 1, wpUntilV2026_step_eq hCall hF⟩
+
+/-- Three-phase call composition directly from a `CallSummaryV2026`. -/
+theorem wpUntilV2026_call_of_summary {rootBody calleeBody : CapturedMir}
+    {s : MachineState} {caller : SavedCallerFrame}
+    {restStack : List SavedCallerFrame} {callerMem : Memory}
+    {argVals : List Value} {P : List Value → Memory → Prop}
+    {Q : List Value → Memory → Value → Memory → Prop}
+    {stop : MachineState → Prop} {onDone : MirOutcome → Prop}
+    {onFault : V2026StepFault → Prop}
+    (hSummary : CallSummaryV2026 rootBody calleeBody P Q onDone onFault)
+    (hPre : P argVals callerMem)
+    (hNonDiv : caller.isDiverging = false)
+    (hStk : callerMem.callStack = restStack)
+    (hCall : v2026Step rootBody s =
+      .step (calleeEntryFromSavedV2026 calleeBody argVals caller restStack
+        callerMem))
+    (hCont : ∀ retVal memD,
+      Q argVals callerMem retVal memD →
+      PoppedCallerMemV2026 caller restStack memD →
+      ∃ locals2 mem2,
+        writeReturnDestination caller.frame.locals memD caller.destination
+          retVal caller.callerBody.localDecls caller.callerBody.layouts =
+          .ok locals2 mem2 ∧
+        ∃ f, wpUntilV2026 rootBody stop onDone onFault f
+          (stateV2026 (headFrameV2026 caller.returnTarget locals2) mem2)) :
+    ∃ F, wpUntilV2026 rootBody stop onDone onFault F s :=
+  wpUntilV2026_call hCall
+    (hSummary argVals callerMem caller restStack hPre hNonDiv hStk) hCont
+
+/-- Framed three-phase call composition (`wpUntilV2026_call_framed`):
+specializes `wpUntilV2026_call` to an unprojected live caller local destination
+`dst = ⟨lid, []⟩` and a callee summary satisfying writable-allocation framing
+`FramedMemV2026 W callerMem memD`. Guarantees to the caller continuation that:
+- `FramedMemV2026 W callerMem mem2` holds (every untouched global allocation
+  outside `W` is preserved verbatim),
+- `ReturnMemV2026 W caller restStack lid callerMem mem2` holds (caller stack,
+  active callee, restored protectors, and disjoint caller borrows are isolated),
+- destination local `lid` holds `.init retVal` (`seqGet?_set?_eq`), and
+- every sibling local `j ≠ lid` is unchanged (`seqGet?_set?_ne`). -/
+theorem wpUntilV2026_call_framed {rootBody calleeBody : CapturedMir}
+    {s : MachineState} {caller : SavedCallerFrame}
+    {restStack : List SavedCallerFrame} {callerMem : Memory}
+    {argVals : List Value} {lid : Local} {oldSlot : LocalSlot}
+    {W : AllocId → Prop} {R : Value → Memory → Prop}
+    {stop : MachineState → Prop} {onDone : MirOutcome → Prop}
+    {onFault : V2026StepFault → Prop}
+    (hCall : v2026Step rootBody s =
+      .step (calleeEntryFromSavedV2026 calleeBody argVals caller restStack
+        callerMem))
+    (hDst : caller.destination = { local_ := lid, projection := [] })
+    (hDstSlot : get? caller.frame.locals lid = some oldSlot)
+    (hDstLive : oldSlot ≠ .dead)
+    (hSum : ∃ f, wpUntilV2026 rootBody
+      (CalleeReturnsV2026 calleeBody caller restStack R) onDone onFault f
+      (calleeEntryFromSavedV2026 calleeBody argVals caller restStack callerMem))
+    (hFramed : ∀ retVal memD, R retVal memD →
+      FramedMemV2026 W callerMem memD ∧
+      hasProtectedWriteConflict memD.borrows (restoreCallerProtectors caller)
+        lid .none .nil 0 0 (length restStack) = false)
+    (hCont : ∀ retVal memBefore memD locals2 mem2,
+      R retVal memD →
+      mem2 = { memD with
+        borrows := invalidateConflictingBorrows memD.borrows lid .none
+          (length restStack) } →
+      FramedMemV2026 W callerMem mem2 →
+      ReturnMemV2026 caller restStack retVal memBefore mem2 locals2 →
+      set? caller.frame.locals lid (.init retVal) = some locals2 →
+      get? locals2 lid = some (.init retVal) →
+      (∀ j, j ≠ lid → get? locals2 j = get? caller.frame.locals j) →
+      ∃ f, wpUntilV2026 rootBody stop onDone onFault f
+        (stateV2026 (headFrameV2026 caller.returnTarget locals2) mem2)) :
+    ∃ F, wpUntilV2026 rootBody stop onDone onFault F s := by
+  have ⟨F, hF⟩ := wpUntilV2026_bind_exists (stop := stop) hSum (fun sRet hs => by
+    obtain ⟨bb, retVal, hAct, hPh, hStk, hDiv, hBB, hSt, hEnd, hTerm, hRet,
+      hProt, hInit, hR⟩ := hs
+    obtain ⟨hFrD, hNoConf⟩ := hFramed retVal _ hR
+    obtain ⟨locals2, hSet⟩ := seqSet?_some_of_get? (.init retVal) hDstSlot
+    have hCur : activeBodyV2026 rootBody sRet = calleeBody := by
+      change sRet.memory.activeCallee.getD rootBody = calleeBody
+      rw [hAct]
+      rfl
+    have hDstProj : caller.destination.projection = [] := by rw [hDst]
+    have hDstLoc : caller.destination.local_ = lid := by rw [hDst]
+    have hDstSlot' : get? caller.frame.locals caller.destination.local_ =
+        some oldSlot := by
+      rw [hDstLoc]; exact hDstSlot
+    have hNoConf' :
+        hasProtectedWriteConflict
+          (popCalleeFrameV2026 sRet caller restStack).borrows
+          (restoreCallerProtectors caller) caller.destination.local_ .none
+          .nil 0 0 (length restStack) = false := by
+      rw [hDstLoc]; exact hNoConf
+    have hSet' : set? caller.frame.locals caller.destination.local_
+        (.init retVal) = some locals2 := by
+      rw [hDstLoc]; exact hSet
+    have ⟨hStepRet, hRetMem⟩ := v2026Step_return_caller_local_ok
+      (rootBody := rootBody) hCur hPh hBB hSt hEnd hTerm hStk hDiv hRet
+      hProt hInit hDstProj hDstSlot' hDstLive hNoConf' hSet'
+    let popMem := popCalleeFrameV2026 sRet caller restStack
+    let mem2 : Memory :=
+      { popMem with
+        borrows := invalidateConflictingBorrows popMem.borrows
+          caller.destination.local_ .none (length restStack) }
+    have hMem2Eq :
+        mem2 = { popMem with
+          borrows := invalidateConflictingBorrows popMem.borrows lid .none
+            (length restStack) } := by
+      dsimp only [mem2]; rw [hDstLoc]
+    have hFr2 : FramedMemV2026 W callerMem mem2 :=
+      hFrD.trans (FramedMemV2026.of_borrows_update W popMem _)
+    have hGetEq : get? locals2 lid = some (.init retVal) :=
+      seqGet?_set?_eq hSet
+    have hGetNe : ∀ j, j ≠ lid → get? locals2 j = get? caller.frame.locals j :=
+      fun j hNe => seqGet?_set?_ne hSet hNe
+    obtain ⟨f, hf⟩ :=
+      hCont retVal sRet.memory popMem locals2 mem2 hR hMem2Eq hFr2 hRetMem
+        hSet hGetEq hGetNe
+    exact ⟨f + 1, wpUntilV2026_step_eq hStepRet hf⟩)
+  exact ⟨F + 1, wpUntilV2026_step_eq hCall hF⟩
+
+/-! ### Bridges Between `CallSummaryV2026` and `SymTreeV2026` Callee Contracts -/
+
+/-- Use a `SymTreeV2026.SymDepCalleeContract` directly inside a `wpUntilV2026`
+caller proof (combining Phase 1 `hCall` with `SymCallExec` into the caller
+continuation). -/
+theorem wpUntilV2026_call_of_symDepCalleeContract {cfg : SymConfig}
+    {base : Memory} {calleeBody : CapturedMir} {args : List SymVal}
+    {semPre : SymEnv → Prop} {ret : SymVal} {steps : SymEnv → Nat}
+    {env : SymEnv} {caller : SymSaved} {rest : List SymSaved}
+    {cont : SymProg} {s : MachineState} {stop : MachineState → Prop}
+    {onDone : MirOutcome → Prop} {onFault : V2026StepFault → Prop} {fCont : Nat}
+    (hContract : SymDepCalleeContract cfg base calleeBody args semPre ret steps)
+    (hPre : semPre env)
+    (hInto : symReturnInto ret caller rest = .step cont [])
+    (hCall : v2026Step cfg.body s =
+      .step ((symCalleeEntry calleeBody args (caller :: rest)).toMachineStateOver
+        base env))
+    (hCont : wpUntilV2026 cfg.body stop onDone onFault fCont
+      (cont.toMachineStateOver base env)) :
+    wpUntilV2026 cfg.body stop onDone onFault (1 + (steps env + fCont)) s := by
+  obtain ⟨j, hj, hSteps⟩ := hContract env caller rest cont hPre hInto
+  have hAfterCall :
+      wpUntilV2026 cfg.body stop onDone onFault (steps env + fCont)
+        ((symCalleeEntry calleeBody args (caller :: rest)).toMachineStateOver
+          base env) :=
+    wpUntilV2026_fuel_mono (Nat.add_le_add_right hj fCont)
+      (wpUntilV2026_of_stepsTo hSteps hCont)
+  exact wpUntilV2026_fuel_cast (Nat.add_comm (steps env + fCont) 1)
+    (wpUntilV2026_step_eq hCall hAfterCall)
+
+/-- Use a `SymTreeV2026.SymCalleeContract` directly inside a `wpUntilV2026`
+caller proof. -/
+theorem wpUntilV2026_call_of_symCalleeContract {cfg : SymConfig}
+    {base : Memory} {calleeBody : CapturedMir} {args : List SymVal}
+    {pre : List SymCond} {ret : SymVal} {steps : Nat} {env : SymEnv}
+    {caller : SymSaved} {rest : List SymSaved} {cont : SymProg}
+    {s : MachineState} {stop : MachineState → Prop}
+    {onDone : MirOutcome → Prop} {onFault : V2026StepFault → Prop} {fCont : Nat}
+    (hContract : SymCalleeContract cfg base calleeBody args pre ret steps)
+    (hPre : condsHold env pre)
+    (hInto : symReturnInto ret caller rest = .step cont [])
+    (hCall : v2026Step cfg.body s =
+      .step ((symCalleeEntry calleeBody args (caller :: rest)).toMachineStateOver
+        base env))
+    (hCont : wpUntilV2026 cfg.body stop onDone onFault fCont
+      (cont.toMachineStateOver base env)) :
+    wpUntilV2026 cfg.body stop onDone onFault (1 + (steps + fCont)) s :=
+  wpUntilV2026_call_of_symDepCalleeContract hContract.to_depContract hPre hInto
+    hCall hCont
+
+private theorem stepsTo_of_wpReach {body : CapturedMir}
+    {target : MachineState} :
+    ∀ {fuel : Nat} {s : MachineState},
+      wpReachV2026 body (fun st => st = target) fuel s →
+      ∃ j, j ≤ fuel ∧ StepsToV2026 body j s target
+  | 0, s, h => by
+    have hEq : s = target := h
+    subst hEq
+    exact ⟨0, Nat.le_refl 0, .refl s⟩
+  | fuel + 1, s, h => by
+    unfold wpReachV2026 at h
+    rw [wpUntilV2026_succ_iff] at h
+    cases h with
+    | inl hEq =>
+      subst hEq
+      exact ⟨0, Nat.zero_le (fuel + 1), .refl s⟩
+    | inr hSt =>
+      cases hEv : v2026Step body s with
+      | step s' =>
+        rw [hEv] at hSt
+        obtain ⟨j, hj, hRest⟩ := stepsTo_of_wpReach (fuel := fuel) hSt
+        exact ⟨j + 1, Nat.succ_le_succ hj, .step hEv hRest⟩
+      | done _ => rw [hEv] at hSt; exact False.elim hSt
+      | fault _ => rw [hEv] at hSt; exact False.elim hSt
+
+private theorem symCalleeEntry_toMachineStateOver_eq (base : Memory)
+    (env : SymEnv) (calleeBody : CapturedMir) (args : List SymVal)
+    (caller : SymSaved) (rest : List SymSaved) :
+    (symCalleeEntry calleeBody args (caller :: rest)).toMachineStateOver base
+        env =
+      calleeEntryFromSavedV2026 calleeBody (symValsEval env args)
+        (caller.eval env) (symStackEval env rest)
+        { base with callStack := symStackEval env rest } := by
+  unfold symCalleeEntry SymProg.toMachineStateOver SymProg.toMemoryOver
+    SymFrame.eval calleeEntryFromSavedV2026 calleeFrameV2026 stateV2026
+    frameV2026 initLocals
+  dsimp only [symStackEval, List.map]
+  rw [symSlotsEval_symInitLocalsAux env 0 calleeBody.localDecls args]
+
+private theorem writeReturnDestination_of_symReturnInto {base : Memory}
+    {env : SymEnv} {ret : SymVal} {caller : SymSaved} {rest : List SymSaved}
+    {cont : SymProg} (hBor : base.borrows = [])
+    (hInto : symReturnInto ret caller rest = .step cont []) :
+    let callerM : Memory :=
+      { base with
+        callStack := symStackEval env rest
+        activeCallee := some caller.callerBody
+        activeProtectors := restoreCallerProtectors (caller.eval env) }
+    writeReturnDestination (caller.eval env).frame.locals callerM
+      (caller.eval env).destination (ret.eval env)
+      (caller.eval env).callerBody.localDecls
+      (caller.eval env).callerBody.layouts =
+      .ok (symSlotsEval env cont.frame.locals) callerM ∧
+    cont.toMachineStateOver base env =
+      stateV2026
+        (headFrameV2026 (caller.eval env).returnTarget
+          (symSlotsEval env cont.frame.locals))
+        { callerM with activeProtectors := base.activeProtectors } := by
+  unfold symReturnInto at hInto
+  cases hProj : caller.destination.projection with
+  | cons _ _ => rw [hProj] at hInto; cases hInto
+  | nil =>
+    rw [hProj] at hInto
+    dsimp only at hInto
+    cases hGet : symGet? caller.frame.locals caller.destination.local_ with
+    | none => rw [hGet] at hInto; cases hInto
+    | some sl =>
+      rw [hGet] at hInto
+      dsimp only at hInto
+      cases hDead : symSlotIsDead sl with
+      | true => rw [hDead] at hInto; cases hInto
+      | false =>
+        rw [hDead] at hInto
+        dsimp only at hInto
+        rw [symSet?_eq] at hInto
+        cases hSet : set? caller.frame.locals caller.destination.local_
+            (.init ret) with
+        | none => rw [hSet] at hInto; cases hInto
+        | some locals' =>
+          rw [hSet] at hInto
+          injection hInto with hContEq _
+          subst hContEq
+          have hLive : sl.eval env ≠ .dead := by
+            cases sl with
+            | dead => cases hDead
+            | uninit => intro h; cases h
+            | init _ => intro h; cases h
+          have hGetEval :
+              get? (symSlotsEval env caller.frame.locals)
+                caller.destination.local_ = some (sl.eval env) := by
+            rw [get?_symSlotsEval, ← symGet?_eq, hGet]
+            rfl
+          have hSetEval :
+              set? (symSlotsEval env caller.frame.locals)
+                caller.destination.local_ (.init (ret.eval env)) =
+                some (symSlotsEval env locals') := by
+            change set? (symSlotsEval env caller.frame.locals)
+              caller.destination.local_ (SymSlot.eval env (.init ret)) = _
+            rw [set?_symSlotsEval, hSet]
+            rfl
+          have hDstEq : (caller.eval env).destination =
+              { local_ := caller.destination.local_, projection := [] } := by
+            unfold SymSaved.eval
+            cases hD : caller.destination with
+            | mk loc pr =>
+              rw [hD] at hProj
+              dsimp only at hProj
+              subst hProj
+              rfl
+          have hNoConf :
+              hasProtectedWriteConflict base.borrows
+                (restoreCallerProtectors (caller.eval env))
+                caller.destination.local_ .none .nil 0 0
+                (length (symStackEval env rest)) = false := by
+            rw [hBor]; rfl
+          have hInvEq :
+              invalidateConflictingBorrows base.borrows
+                caller.destination.local_ .none
+                (length (symStackEval env rest)) = base.borrows := by
+            rw [hBor]; rfl
+          have hWrite :
+              writeReturnDestination (caller.eval env).frame.locals
+                { base with
+                  callStack := symStackEval env rest
+                  activeCallee := some caller.callerBody
+                  activeProtectors := restoreCallerProtectors (caller.eval env) }
+                (caller.eval env).destination (ret.eval env)
+                (caller.eval env).callerBody.localDecls
+                (caller.eval env).callerBody.layouts =
+                .ok (symSlotsEval env locals')
+                  { base with
+                    callStack := symStackEval env rest
+                    activeCallee := some caller.callerBody
+                    activeProtectors :=
+                      restoreCallerProtectors (caller.eval env) } := by
+            rw [hDstEq]
+            have h := writeReturnDestination_local_ok
+              (callerLocals := (caller.eval env).frame.locals)
+              (mem := { base with
+                callStack := symStackEval env rest
+                activeCallee := some caller.callerBody
+                activeProtectors := restoreCallerProtectors (caller.eval env) })
+              (lid := caller.destination.local_) (retVal := ret.eval env)
+              (slot := sl.eval env) (locals' := symSlotsEval env locals')
+              (decls := (caller.eval env).callerBody.localDecls)
+              (layouts := (caller.eval env).callerBody.layouts)
+              hGetEval hLive hNoConf hSetEval
+            dsimp only at h
+            rw [hInvEq] at h
+            exact h
+          refine ⟨hWrite, ?_⟩
+          rfl
+
+/-- Reverse bridge: lift a bounded pure-memory `CallSummaryBoundedV2026`
+directly into a stack-generic `SymTreeV2026.SymDepCalleeContract`, so callees
+verified via `CallSummaryV2026` + `wpLoopV2026_*` plug straight into
+`SymTreeV2026.SymCallCut`! -/
+theorem symDepCalleeContract_of_callSummaryBoundedV2026 {cfg : SymConfig}
+    {base : Memory} {calleeBody : CapturedMir} {args : List SymVal}
+    {semPre : SymEnv → Prop} {ret : SymVal} {steps : SymEnv → Nat}
+    {P : List Value → Memory → Prop}
+    {Q : List Value → Memory → Value → Memory → Prop}
+    {bound : List Value → Memory → Nat}
+    (hBor : base.borrows = []) (hProt : base.activeProtectors = [])
+    (hSummary : CallSummaryBoundedV2026 cfg.body calleeBody P Q
+      (fun _ => False) (fun _ => False) bound)
+    (hPre : ∀ env rest, semPre env →
+      P (symValsEval env args)
+        { base with callStack := symStackEval env rest })
+    (hPost : ∀ env rest r memD, semPre env →
+      Q (symValsEval env args)
+        { base with callStack := symStackEval env rest } r memD →
+      r = ret.eval env ∧
+      memD = { base with
+        callStack := memD.callStack
+        activeCallee := memD.activeCallee
+        activeProtectors := memD.activeProtectors })
+    (hBound : ∀ env rest, semPre env →
+      bound (symValsEval env args)
+        { base with callStack := symStackEval env rest } + 1 ≤ steps env) :
+    SymDepCalleeContract cfg base calleeBody args semPre ret steps := by
+  intro env caller rest cont hSemPre hInto
+  let baseRest : Memory := { base with callStack := symStackEval env rest }
+  have hNonDiv : (caller.eval env).isDiverging = false := rfl
+  have hRun := hSummary (symValsEval env args) baseRest (caller.eval env)
+    (symStackEval env rest) (hPre env rest hSemPre) hNonDiv rfl
+  have hReachCont :
+      wpReachV2026 cfg.body (fun st => st = cont.toMachineStateOver base env)
+        (bound (symValsEval env args) baseRest + 1)
+        (calleeEntryFromSavedV2026 calleeBody (symValsEval env args)
+          (caller.eval env) (symStackEval env rest) baseRest) := by
+    refine wpUntilV2026_bind hRun (fun sRet hs => ?_)
+    obtain ⟨bb, retVal, hAct, hPh, hStk, hDiv, hBB, hSt, hEnd, hTerm, hRet,
+      hPr, hInit, hQ⟩ := hs
+    obtain ⟨hRetEq, hMemDEq⟩ := hPost env rest retVal _ hSemPre hQ
+    have hMemDEq' :
+        popCalleeFrameV2026 sRet (caller.eval env) (symStackEval env rest) =
+          { base with
+            callStack := symStackEval env rest
+            activeCallee := some caller.callerBody
+            activeProtectors := restoreCallerProtectors (caller.eval env) } :=
+      hMemDEq
+    obtain ⟨hWrite, hContEq⟩ :=
+      writeReturnDestination_of_symReturnInto (base := base) (env := env)
+        hBor hInto
+    have hProtRestore : restoreCallerProtectors (caller.eval env) =
+        base.activeProtectors := by
+      rw [hProt]; rfl
+    have hWrite' :
+        writeReturnDestination (caller.eval env).frame.locals
+          (popCalleeFrameV2026 sRet (caller.eval env) (symStackEval env rest))
+          (caller.eval env).destination retVal
+          (caller.eval env).callerBody.localDecls
+          (caller.eval env).callerBody.layouts =
+          .ok (symSlotsEval env cont.frame.locals)
+            { base with
+              callStack := symStackEval env rest
+              activeCallee := some caller.callerBody
+              activeProtectors := base.activeProtectors } := by
+      rw [hMemDEq', hRetEq, hProtRestore]
+      rw [hProtRestore] at hWrite
+      exact hWrite
+    refine wpUntilV2026_step_eq
+      (v2026Step_returnToCaller_ok hAct hPh hBB hSt hEnd hTerm hStk hDiv hRet
+        hPr hInit hWrite') ?_
+    exact wpUntilV2026_stop hContEq.symm
+  obtain ⟨j, hj, hSteps⟩ := stepsTo_of_wpReach hReachCont
+  refine ⟨j, Nat.le_trans hj (hBound env rest hSemPre), ?_⟩
+  rw [symCalleeEntry_toMachineStateOver_eq base env calleeBody args caller rest]
+  exact hSteps
+
+/-- Reverse bridge for non-dependent `SymTreeV2026.SymCalleeContract`. -/
+theorem symCalleeContract_of_callSummaryBoundedV2026 {cfg : SymConfig}
+    {base : Memory} {calleeBody : CapturedMir} {args : List SymVal}
+    {pre : List SymCond} {ret : SymVal} {steps : Nat}
+    {P : List Value → Memory → Prop}
+    {Q : List Value → Memory → Value → Memory → Prop}
+    {bound : List Value → Memory → Nat}
+    (hBor : base.borrows = []) (hProt : base.activeProtectors = [])
+    (hSummary : CallSummaryBoundedV2026 cfg.body calleeBody P Q
+      (fun _ => False) (fun _ => False) bound)
+    (hPre : ∀ env rest, condsHold env pre →
+      P (symValsEval env args)
+        { base with callStack := symStackEval env rest })
+    (hPost : ∀ env rest r memD, condsHold env pre →
+      Q (symValsEval env args)
+        { base with callStack := symStackEval env rest } r memD →
+      r = ret.eval env ∧
+      memD = { base with
+        callStack := memD.callStack
+        activeCallee := memD.activeCallee
+        activeProtectors := memD.activeProtectors })
+    (hBound : ∀ env rest, condsHold env pre →
+      bound (symValsEval env args)
+        { base with callStack := symStackEval env rest } + 1 ≤ steps) :
+    SymCalleeContract cfg base calleeBody args pre ret steps :=
+  symDepCalleeContract_of_callSummaryBoundedV2026 hBor hProt hSummary hPre hPost
+    hBound
+
+/-! ## Part III: Partial-Correctness `WlpV2026` & Conjunctive WLP+Safety (`#4742` `WlpStepV2`) -/
+
+/-- Fuel-bounded weakest liberal precondition up to a checkpoint `stop` over
+`v2026Step body`: running out of fuel or faulting satisfies `wlpUntilV2026`
+outright, while every terminal outcome reached before `stop` must satisfy
+`post`. Defined via `@Nat.rec` (zero `._unsafe_rec`). -/
+def wlpUntilV2026 (body : CapturedMir) (stop : MachineState → Prop)
+    (post : MirOutcome → Prop) (fuel : Nat) (s : MachineState) : Prop :=
+  @Nat.rec (fun _ => MachineState → Prop)
+    (fun _ => True)
+    (fun _ ih st =>
+      stop st ∨
+      match v2026Step body st with
+      | .step st' => ih st'
+      | .done out => post out
+      | .fault _ => True)
+    fuel s
+
+/-- Deterministic alias matching `execUntilV2026`. -/
+abbrev execWlpUntilV2026 := wlpUntilV2026
+
+/-- Partial correctness up to checkpoint `stop`: `wlpUntilV2026` at every fuel. -/
+def WlpV2026 (body : CapturedMir) (stop : MachineState → Prop)
+    (post : MirOutcome → Prop) (s : MachineState) : Prop :=
+  ∀ fuel : Nat, wlpUntilV2026 body stop post fuel s
+
+theorem wlpUntilV2026_zero_iff {body : CapturedMir}
+    {stop : MachineState → Prop} {post : MirOutcome → Prop}
+    {s : MachineState} :
+    wlpUntilV2026 body stop post 0 s ↔ True :=
+  Iff.rfl
+
+theorem wlpUntilV2026_succ_iff {body : CapturedMir}
+    {stop : MachineState → Prop} {post : MirOutcome → Prop}
+    {fuel : Nat} {s : MachineState} :
+    wlpUntilV2026 body stop post (fuel + 1) s ↔
+      (stop s ∨
+        match v2026Step body s with
+        | .step st' => wlpUntilV2026 body stop post fuel st'
+        | .done out => post out
+        | .fault _ => True) :=
+  Iff.rfl
+
+theorem WlpV2026.stop {body : CapturedMir} {stop : MachineState → Prop}
+    {post : MirOutcome → Prop} {s : MachineState} (h : stop s) :
+    WlpV2026 body stop post s
+  | 0 => trivial
+  | _ + 1 => Or.inl h
+
+theorem WlpV2026.step_eq {body : CapturedMir} {stop : MachineState → Prop}
+    {post : MirOutcome → Prop} {s s' : MachineState}
+    (hStep : v2026Step body s = .step s') (h : WlpV2026 body stop post s') :
+    WlpV2026 body stop post s
+  | 0 => trivial
+  | fuel + 1 => by
+    refine Or.inr ?_
+    rw [hStep]
+    exact h fuel
+
+theorem WlpV2026.done_eq {body : CapturedMir} {stop : MachineState → Prop}
+    {post : MirOutcome → Prop} {s : MachineState} {out : MirOutcome}
+    (hDone : v2026Step body s = .done out) (h : post out) :
+    WlpV2026 body stop post s
+  | 0 => trivial
+  | _ + 1 => by
+    refine Or.inr ?_
+    rw [hDone]
+    exact h
+
+theorem WlpV2026.fault_eq {body : CapturedMir} {stop : MachineState → Prop}
+    {post : MirOutcome → Prop} {s : MachineState} {k : V2026StepFault}
+    (hFault : v2026Step body s = .fault k) :
+    WlpV2026 body stop post s
+  | 0 => trivial
+  | _ + 1 => by
+    refine Or.inr ?_
+    rw [hFault]
+    exact True.intro
+
+theorem WlpV2026.true_post {body : CapturedMir} {stop : MachineState → Prop}
+    {s : MachineState} : WlpV2026 body stop (fun _ => True) s := by
+  intro fuel
+  induction fuel generalizing s with
+  | zero => exact True.intro
+  | succ _ ih =>
+    refine Or.inr ?_
+    cases v2026Step body s with
+    | step s' => exact ih
+    | done _ => exact True.intro
+    | fault _ => exact True.intro
+
+/-- Single-step inversion intro rule for `WlpV2026`: faults satisfy `WlpV2026`
+outright. -/
+theorem WlpV2026.of_step {body : CapturedMir} {stop : MachineState → Prop}
+    {post : MirOutcome → Prop} {s : MachineState}
+    (h : match v2026Step body s with
+      | .step s' => WlpV2026 body stop post s'
+      | .done out => post out
+      | .fault _ => True) :
+    WlpV2026 body stop post s := by
+  revert h
+  cases hEv : v2026Step body s with
+  | step s' => exact WlpV2026.step_eq hEv
+  | done out => exact WlpV2026.done_eq hEv
+  | fault k => exact fun _ => WlpV2026.fault_eq hEv
+
+theorem wlpUntilV2026_mono {body : CapturedMir}
+    {stop₁ stop₂ : MachineState → Prop} {post₁ post₂ : MirOutcome → Prop}
+    (hStop : ∀ s, stop₁ s → stop₂ s) (hPost : ∀ out, post₁ out → post₂ out) :
+    ∀ {fuel : Nat} {s : MachineState},
+      wlpUntilV2026 body stop₁ post₁ fuel s →
+      wlpUntilV2026 body stop₂ post₂ fuel s
+  | 0, _, _ => trivial
+  | fuel + 1, s, h => by
+    cases h with
+    | inl hs => exact Or.inl (hStop s hs)
+    | inr hr =>
+      refine Or.inr ?_
+      revert hr
+      cases v2026Step body s with
+      | step s' => exact wlpUntilV2026_mono hStop hPost
+      | done out => exact hPost out
+      | fault _ => exact fun _ => trivial
+
+theorem WlpV2026.mono {body : CapturedMir}
+    {stop₁ stop₂ : MachineState → Prop} {post₁ post₂ : MirOutcome → Prop}
+    (hStop : ∀ s, stop₁ s → stop₂ s) (hPost : ∀ out, post₁ out → post₂ out)
+    {s : MachineState} (h : WlpV2026 body stop₁ post₁ s) :
+    WlpV2026 body stop₂ post₂ s :=
+  fun fuel => wlpUntilV2026_mono hStop hPost (h fuel)
+
+private theorem wlpUntilV2026_bind_aux {body : CapturedMir}
+    {mid stop : MachineState → Prop} {post : MirOutcome → Prop}
+    (hK : ∀ s', mid s' → WlpV2026 body stop post s') :
+    ∀ {fuel : Nat} {s : MachineState},
+      wlpUntilV2026 body mid post fuel s → wlpUntilV2026 body stop post fuel s
+  | 0, _, _ => trivial
+  | fuel + 1, s, h => by
+    cases h with
+    | inl hm => exact hK s hm (fuel + 1)
+    | inr hr =>
+      refine Or.inr ?_
+      revert hr
+      cases v2026Step body s with
+      | step s' => exact wlpUntilV2026_bind_aux hK
+      | done _ => exact fun h => h
+      | fault _ => exact fun _ => trivial
+
+theorem WlpV2026.bind {body : CapturedMir} {mid stop : MachineState → Prop}
+    {post : MirOutcome → Prop} {s : MachineState}
+    (h : WlpV2026 body mid post s)
+    (hK : ∀ s', mid s' → WlpV2026 body stop post s') :
+    WlpV2026 body stop post s :=
+  fun fuel => wlpUntilV2026_bind_aux hK (h fuel)
+
+private theorem wlpUntilV2026_conj {body : CapturedMir}
+    {stop : MachineState → Prop} {post₁ post₂ : MirOutcome → Prop} :
+    ∀ {fuel : Nat} {s : MachineState},
+      wlpUntilV2026 body stop post₁ fuel s →
+      wlpUntilV2026 body stop post₂ fuel s →
+      wlpUntilV2026 body stop (fun o => post₁ o ∧ post₂ o) fuel s
+  | 0, _, _, _ => trivial
+  | fuel + 1, s, h₁, h₂ => by
+    cases h₁ with
+    | inl hs => exact Or.inl hs
+    | inr hr₁ =>
+      cases h₂ with
+      | inl hs => exact Or.inl hs
+      | inr hr₂ =>
+        refine Or.inr ?_
+        revert hr₁ hr₂
+        cases v2026Step body s with
+        | step s' => exact wlpUntilV2026_conj
+        | done _ => exact fun a b => ⟨a, b⟩
+        | fault _ => exact fun _ _ => trivial
+
+theorem WlpV2026.conj {body : CapturedMir} {stop : MachineState → Prop}
+    {post₁ post₂ : MirOutcome → Prop} {s : MachineState}
+    (h₁ : WlpV2026 body stop post₁ s) (h₂ : WlpV2026 body stop post₂ s) :
+    WlpV2026 body stop (fun o => post₁ o ∧ post₂ o) s :=
+  fun fuel => wlpUntilV2026_conj (h₁ fuel) (h₂ fuel)
+
+private theorem wlpUntilV2026_loop_aux {body : CapturedMir}
+    {Inv Exit : MachineState → Prop} {post : MirOutcome → Prop} (n : Nat)
+    (hP : ∀ m, m ≤ n → ∀ s, Inv s → wlpUntilV2026 body Exit post m s) :
+    ∀ {fuel : Nat} {s : MachineState}, fuel ≤ n →
+      wlpUntilV2026 body (fun s' => Inv s' ∨ Exit s') post fuel s →
+      wlpUntilV2026 body Exit post fuel s
+  | 0, _, _, _ => trivial
+  | fuel + 1, s, hLe, h => by
+    cases h with
+    | inl hie =>
+      cases hie with
+      | inl hInv => exact hP (fuel + 1) hLe s hInv
+      | inr hExit => exact Or.inl hExit
+    | inr hr =>
+      refine Or.inr ?_
+      revert hr
+      cases v2026Step body s with
+      | step s' =>
+        exact wlpUntilV2026_loop_aux n hP (Nat.le_trans (Nat.le_succ fuel) hLe)
+      | done _ => exact fun h => h
+      | fault _ => exact fun _ => trivial
+
+/-- Variant-free partial-correctness loop rule (`wlpLoopV2026`): every
+non-`Exit` `Inv` state must take at least one productive `v2026Step` before
+re-establishing `Inv ∨ Exit` (preventing vacuous 0-step stutters!). -/
+theorem wlpLoopV2026 {body : CapturedMir} {Inv Exit : MachineState → Prop}
+    {post : MirOutcome → Prop}
+    (hStep : ∀ s, Inv s → Exit s ∨
+      ∀ fuel, match v2026Step body s with
+        | .step s' =>
+          wlpUntilV2026 body (fun s'' => Inv s'' ∨ Exit s'') post fuel s'
+        | .done out => post out
+        | .fault _ => True)
+    {s : MachineState} (hInv : Inv s) : WlpV2026 body Exit post s := by
+  have hAll : ∀ n, ∀ m, m ≤ n → ∀ s, Inv s →
+      wlpUntilV2026 body Exit post m s := by
+    intro n
+    induction n with
+    | zero =>
+      intro m hm _ _
+      rw [Nat.eq_zero_of_le_zero hm]
+      exact True.intro
+    | succ n ih =>
+      intro m hm s hInv
+      cases Nat.lt_or_ge m (n + 1) with
+      | inl hLt => exact ih m (Nat.le_of_lt_succ hLt) s hInv
+      | inr hGe =>
+        have hEq : m = n + 1 := Nat.le_antisymm hm hGe
+        subst hEq
+        cases hStep s hInv with
+        | inl hExit => exact Or.inl hExit
+        | inr hNext =>
+          refine Or.inr ?_
+          have h := hNext n
+          revert h
+          cases v2026Step body s with
+          | step s' => exact wlpUntilV2026_loop_aux n ih (Nat.le_refl n)
+          | done _ => exact fun h => h
+          | fault _ => exact fun _ => trivial
+  exact fun fuel => hAll fuel fuel (Nat.le_refl fuel) s hInv
+
+/-! ### Partial-Correctness Inversion Step Rules Above Arbitrary Caller Stacks -/
+
+/-- Inversion rule for unprojected local assignment `_lid = rv`: all UB,
+unsupported, dead-slot, and protector-conflict branches fault and satisfy
+`WlpV2026` outright. -/
+theorem WlpV2026.assign_local {rootBody curBody : CapturedMir}
+    {bb : BasicBlockData} {s : MachineState} {stmt : Statement} {lid : Local}
+    {rv : Rvalue} {stop : MachineState → Prop} {post : MirOutcome → Prop}
+    (hCur : activeBodyV2026 rootBody s = curBody)
+    (hPhase : isSupportedPhaseV2026 curBody.phase = true)
+    (hBB : get? curBody.basicBlocks s.frame.blockIdx = some bb)
+    (hStmt : get? bb.statements s.frame.stmtIdx = some stmt)
+    (hKind : stmt.kind = .assign { local_ := lid, projection := [] } rv)
+    (hK : ∀ val locals₁ mem₁ locals₂,
+      evalRvalue s.frame.locals rv s.memory curBody.localDecls curBody.layouts =
+        .ok val locals₁ mem₁ →
+      set? locals₁ lid (.init val) = some locals₂ →
+      WlpV2026 rootBody stop post
+        (advanceStmt s locals₂
+          { mem₁ with
+            borrows := invalidateConflictingBorrows mem₁.borrows lid .none
+              (length mem₁.callStack) })) :
+    WlpV2026 rootBody stop post s := by
+  refine WlpV2026.of_step ?_
+  rw [v2026Step_stmt hCur hPhase hBB hStmt]
+  unfold evalStmt
+  rw [hKind]
+  dsimp only
+  cases hRv : evalRvalue s.frame.locals rv s.memory curBody.localDecls
+      curBody.layouts with
+  | ub => exact True.intro
+  | unsupported => exact True.intro
+  | ok val locals₁ mem₁ =>
+    dsimp only
+    cases hGet : get? locals₁ lid with
+    | none => exact True.intro
+    | some sl =>
+      cases sl with
+      | dead => exact True.intro
+      | uninit =>
+        dsimp only
+        cases hSet : set? locals₁ lid (.init val) with
+        | none => exact True.intro
+        | some locals₂ =>
+          dsimp only
+          cases hP : mem₁.activeProtectors with
+          | nil =>
+            dsimp only [ofV2026MirStepNode, MirStepNode.step]
+            have hK' := hK val locals₁ mem₁ locals₂ hRv hSet
+            rw [hP] at hK'
+            exact hK'
+          | cons ph pt =>
+            dsimp only
+            cases hasProtectedWriteConflict mem₁.borrows (ph :: pt) lid .none
+                .nil 0 0 (length mem₁.callStack) with
+            | true => exact True.intro
+            | false =>
+              dsimp only [ofV2026MirStepNode, MirStepNode.step]
+              have hK' := hK val locals₁ mem₁ locals₂ hRv hSet
+              rw [hP] at hK'
+              exact hK'
+      | init _ =>
+        dsimp only
+        cases hSet : set? locals₁ lid (.init val) with
+        | none => exact True.intro
+        | some locals₂ =>
+          dsimp only
+          cases hP : mem₁.activeProtectors with
+          | nil =>
+            dsimp only [ofV2026MirStepNode, MirStepNode.step]
+            have hK' := hK val locals₁ mem₁ locals₂ hRv hSet
+            rw [hP] at hK'
+            exact hK'
+          | cons ph pt =>
+            dsimp only
+            cases hasProtectedWriteConflict mem₁.borrows (ph :: pt) lid .none
+                .nil 0 0 (length mem₁.callStack) with
+            | true => exact True.intro
+            | false =>
+              dsimp only [ofV2026MirStepNode, MirStepNode.step]
+              have hK' := hK val locals₁ mem₁ locals₂ hRv hSet
+              rw [hP] at hK'
+              exact hK'
+
+private theorem evalStmt_assign_unproj_ne_done {s : MachineState}
+    {locals₁ : List LocalSlot} {mem₁ : Memory} {lid : Local} {val : Value}
+    {out : MirOutcome} :
+    ofV2026MirStepNode
+      (match set? locals₁ lid (.init val) with
+       | .some locals₂ =>
+         match mem₁.activeProtectors with
+         | .nil =>
+           MirStepNode.step (advanceStmt s locals₂
+             { mem₁ with
+               borrows := invalidateConflictingBorrows mem₁.borrows lid .none
+                 (length mem₁.callStack) })
+         | ph :: pt =>
+           match hasProtectedWriteConflict mem₁.borrows (ph :: pt)
+               lid .none .nil 0 0 (length mem₁.callStack) with
+           | true => MirStepNode.fail .ub
+           | false =>
+             MirStepNode.step (advanceStmt s locals₂
+               { mem₁ with
+                 borrows := invalidateConflictingBorrows mem₁.borrows lid .none
+                   (length mem₁.callStack) })
+       | .none => MirStepNode.fail .ub) = .done out → False := by
+  cases set? locals₁ lid (.init val) with
+  | none => intro h; cases h
+  | some _ =>
+    cases mem₁.activeProtectors with
+    | nil => intro h; cases h
+    | cons ph pt =>
+      dsimp only
+      cases hasProtectedWriteConflict mem₁.borrows (ph :: pt)
+          lid .none .nil 0 0 (length mem₁.callStack) with
+      | true => intro h; cases h
+      | false => intro h; cases h
+
+private theorem evalStmt_assign_proj_ne_done {s : MachineState}
+    {decls : List LocalDecl} {layouts : LayoutTable} {locals₁ : List LocalSlot}
+    {mem₁ : Memory} {lid : Local} {val : Value} {out : MirOutcome}
+    (p' : ProjectionElem) (r' : List ProjectionElem) :
+    ofV2026MirStepNode
+      (let decls' :=
+        eraseLeadingOpaqueCastDecls decls layouts lid (p' :: r')
+       match get? locals₁ lid with
+       | .some (.init rootVal) =>
+         match ensureNestedFieldShells rootVal (p' :: r') decls' layouts
+             (placeTy decls' layouts { local_ := lid, projection := .nil }) with
+         | .none => MirStepNode.fail .ub
+         | .some shelledRoot =>
+           match writeProjectedForLocal locals₁ decls' layouts
+               lid shelledRoot (p' :: r') val with
+           | .ok rootVal' =>
+             match set? locals₁ lid (.init rootVal') with
+             | .some locals₂ =>
+               let rlp := resolveBorrowWriteLocalProj decls' layouts
+                 locals₁ lid (p' :: r')
+               match mem₁.activeProtectors with
+               | .nil =>
+                 MirStepNode.step (advanceStmt s locals₂
+                   { mem₁ with
+                     borrows := invalidateConflictingBorrowsAtProj
+                       mem₁.borrows lid .none rlp 0 0 (length mem₁.callStack) })
+               | ph :: pt =>
+                 match hasProtectedWriteConflict mem₁.borrows (ph :: pt)
+                     lid .none rlp 0 0 (length mem₁.callStack) with
+                 | true => MirStepNode.fail .ub
+                 | false =>
+                   MirStepNode.step (advanceStmt s locals₂
+                     { mem₁ with
+                       borrows := invalidateConflictingBorrowsAtProj
+                         mem₁.borrows lid .none rlp 0 0 (length mem₁.callStack) })
+             | .none => MirStepNode.fail .ub
+           | .ub => MirStepNode.fail .ub
+           | .unsupported => MirStepNode.unsupported
+       | .some .uninit =>
+         match uninitFieldWriteShell? decls layouts lid p' r' with
+         | .some rootVal =>
+           match writeProjectedForLocal locals₁ decls' layouts
+               lid rootVal (p' :: r') val with
+           | .ok rootVal' =>
+             match set? locals₁ lid (.init rootVal') with
+             | .some locals₂ =>
+               let rlp := resolveBorrowWriteLocalProj decls' layouts
+                 locals₁ lid (p' :: r')
+               match mem₁.activeProtectors with
+               | .nil =>
+                 MirStepNode.step (advanceStmt s locals₂
+                   { mem₁ with
+                     borrows := invalidateConflictingBorrowsAtProj
+                       mem₁.borrows lid .none rlp 0 0 (length mem₁.callStack) })
+               | ph :: pt =>
+                 match hasProtectedWriteConflict mem₁.borrows (ph :: pt)
+                     lid .none rlp 0 0 (length mem₁.callStack) with
+                 | true => MirStepNode.fail .ub
+                 | false =>
+                   MirStepNode.step (advanceStmt s locals₂
+                     { mem₁ with
+                       borrows := invalidateConflictingBorrowsAtProj
+                         mem₁.borrows lid .none rlp 0 0 (length mem₁.callStack) })
+             | .none => MirStepNode.fail .ub
+           | .ub => MirStepNode.fail .ub
+           | .unsupported => MirStepNode.unsupported
+         | .none => MirStepNode.fail .ub
+       | .some .dead => MirStepNode.fail .ub
+       | .none => MirStepNode.fail .ub) = .done out → False := by
+  dsimp only
+  cases get? locals₁ lid with
+  | none => intro h; cases h
+  | some sl =>
+    cases sl with
+    | dead => intro h; cases h
+    | init rootVal =>
+      dsimp only
+      cases ensureNestedFieldShells rootVal (p' :: r')
+          (eraseLeadingOpaqueCastDecls decls layouts lid (p' :: r'))
+          layouts
+          (placeTy (eraseLeadingOpaqueCastDecls decls layouts lid (p' :: r'))
+            layouts { local_ := lid, projection := .nil }) with
+      | none => intro h; cases h
+      | some shelled =>
+        dsimp only
+        cases writeProjectedForLocal locals₁
+            (eraseLeadingOpaqueCastDecls decls layouts lid (p' :: r'))
+            layouts lid shelled (p' :: r') val with
+        | ub => intro h; cases h
+        | unsupported => intro h; cases h
+        | ok rv' =>
+          dsimp only
+          cases set? locals₁ lid (.init rv') with
+          | none => intro h; cases h
+          | some _ =>
+            dsimp only
+            cases mem₁.activeProtectors with
+            | nil => intro h; cases h
+            | cons ph pt =>
+              dsimp only
+              cases hasProtectedWriteConflict mem₁.borrows (ph :: pt)
+                  lid .none
+                  (resolveBorrowWriteLocalProj
+                    (eraseLeadingOpaqueCastDecls decls layouts lid (p' :: r'))
+                    layouts locals₁ lid (p' :: r'))
+                  0 0 (length mem₁.callStack) with
+              | true => intro h; cases h
+              | false => intro h; cases h
+    | uninit =>
+      dsimp only
+      cases uninitFieldWriteShell? decls layouts lid p' r' with
+      | none => intro h; cases h
+      | some rootVal =>
+        dsimp only
+        cases writeProjectedForLocal locals₁
+            (eraseLeadingOpaqueCastDecls decls layouts lid (p' :: r'))
+            layouts lid rootVal (p' :: r') val with
+        | ub => intro h; cases h
+        | unsupported => intro h; cases h
+        | ok rv' =>
+          dsimp only
+          cases set? locals₁ lid (.init rv') with
+          | none => intro h; cases h
+          | some _ =>
+            dsimp only
+            cases mem₁.activeProtectors with
+            | nil => intro h; cases h
+            | cons ph pt =>
+              dsimp only
+              cases hasProtectedWriteConflict mem₁.borrows (ph :: pt)
+                  lid .none
+                  (resolveBorrowWriteLocalProj
+                    (eraseLeadingOpaqueCastDecls decls layouts lid (p' :: r'))
+                    layouts locals₁ lid (p' :: r'))
+                  0 0 (length mem₁.callStack) with
+              | true => intro h; cases h
+              | false => intro h; cases h
+
+private theorem evalStmt_assign_ne_done {s : MachineState} {stmt : Statement}
+    {decls : List LocalDecl} {layouts : LayoutTable} {dst : Place}
+    {rv : Rvalue} {out : MirOutcome} (hKind : stmt.kind = .assign dst rv)
+    (hDone : ofV2026MirStepNode (evalStmt s stmt decls layouts) = .done out) :
+    False := by
+  unfold evalStmt at hDone
+  rw [hKind] at hDone
+  dsimp only at hDone
+  revert hDone
+  cases evalRvalue s.frame.locals rv s.memory decls layouts with
+  | ub => intro h; cases h
+  | unsupported => intro h; cases h
+  | ok val locals₁ mem₁ =>
+    dsimp only
+    cases hP : dst.projection with
+    | nil =>
+      dsimp only
+      cases get? locals₁ dst.local_ with
+      | none => intro h; cases h
+      | some sl =>
+        cases sl with
+        | dead => intro h; cases h
+        | uninit => exact evalStmt_assign_unproj_ne_done
+        | init _ => exact evalStmt_assign_unproj_ne_done
+    | cons p rest =>
+      cases p with
+      | deref =>
+        dsimp only
+        cases evalPlaceWrite locals₁ mem₁.borrows dst val mem₁.activeProtectors
+            decls layouts mem₁.callStack with
+        | ok _ =>
+          dsimp only
+          cases Bool.or (derefWriteTreeUB locals₁ mem₁.borrows dst)
+              (derefWriteUnionProtectorUB decls layouts locals₁ mem₁.borrows
+                mem₁.activeProtectors dst rest mem₁.callStack) with
+          | true => intro h; cases h
+          | false => intro h; cases h
+        | unsupported => intro h; cases h
+        | ub =>
+          dsimp only
+          cases mem₁.callStack with
+          | nil =>
+            dsimp only
+            cases mem₁.callerLocals with
+            | nil => intro h; cases h
+            | cons ch ct =>
+              cases evalCallerPlaceWrite locals₁ (ch :: ct) mem₁.borrows
+                  dst val mem₁.activeProtectors with
+              | ok _ =>
+                dsimp only
+                cases derefWriteTreeUB locals₁ mem₁.borrows dst with
+                | true => intro h; cases h
+                | false => intro h; cases h
+              | ub => intro h; cases h
+              | unsupported => intro h; cases h
+          | cons _ _ =>
+            dsimp only
+            unfold evalForeignFrameDerefWrite
+            cases foreignFrameDerefWrite locals₁ mem₁ dst rest val decls layouts with
+            | ok _ _ => intro h; cases h
+            | ub => intro h; cases h
+            | unsupported => intro h; cases h
+      | opaqueCast ty =>
+        cases stripLeadingOpaqueCast (.opaqueCast ty :: rest) with
+        | nil =>
+          dsimp only
+          cases get? locals₁ dst.local_ with
+          | none => intro h; cases h
+          | some sl =>
+            cases sl with
+            | dead => intro h; cases h
+            | uninit => exact evalStmt_assign_unproj_ne_done
+            | init _ => exact evalStmt_assign_unproj_ne_done
+        | cons _ _ => exact evalStmt_assign_proj_ne_done (.opaqueCast ty) rest
+      | field fIdx fTy => exact evalStmt_assign_proj_ne_done (.field fIdx fTy) rest
+      | index idxLoc => exact evalStmt_assign_proj_ne_done (.index idxLoc) rest
+      | constantIndex off minLen fromEnd =>
+        exact evalStmt_assign_proj_ne_done (.constantIndex off minLen fromEnd) rest
+      | subslice fromIdx toIdx fromEnd =>
+        exact evalStmt_assign_proj_ne_done (.subslice fromIdx toIdx fromEnd) rest
+      | downcast sym varIdx =>
+        exact evalStmt_assign_proj_ne_done (.downcast sym varIdx) rest
+      | unwrapUnsafeBinder ty =>
+        exact evalStmt_assign_proj_ne_done (.unwrapUnsafeBinder ty) rest
+
+/-- General inversion rule for `.assign dst rv` across all `Place` forms. -/
+theorem WlpV2026.assign {rootBody curBody : CapturedMir}
+    {bb : BasicBlockData} {s : MachineState} {stmt : Statement} {dst : Place}
+    {rv : Rvalue} {stop : MachineState → Prop} {post : MirOutcome → Prop}
+    (hCur : activeBodyV2026 rootBody s = curBody)
+    (hPhase : isSupportedPhaseV2026 curBody.phase = true)
+    (hBB : get? curBody.basicBlocks s.frame.blockIdx = some bb)
+    (hStmt : get? bb.statements s.frame.stmtIdx = some stmt)
+    (hKind : stmt.kind = .assign dst rv)
+    (hK : ∀ val locals₁ mem₁ s',
+      evalRvalue s.frame.locals rv s.memory curBody.localDecls curBody.layouts =
+        .ok val locals₁ mem₁ →
+      v2026Step rootBody s = .step s' →
+      WlpV2026 rootBody stop post s') :
+    WlpV2026 rootBody stop post s := by
+  have hStepEq := v2026Step_stmt hCur hPhase hBB hStmt
+  cases hRv : evalRvalue s.frame.locals rv s.memory curBody.localDecls
+      curBody.layouts with
+  | ub =>
+    refine WlpV2026.of_step ?_
+    rw [hStepEq]; unfold evalStmt; rw [hKind]; dsimp only; rw [hRv]
+    exact True.intro
+  | unsupported =>
+    refine WlpV2026.of_step ?_
+    rw [hStepEq]; unfold evalStmt; rw [hKind]; dsimp only; rw [hRv]
+    exact True.intro
+  | ok val locals₁ mem₁ =>
+    cases hStep : v2026Step rootBody s with
+    | step s' => exact WlpV2026.step_eq hStep (hK val locals₁ mem₁ s' hRv hStep)
+    | fault k => exact WlpV2026.fault_eq hStep
+    | done out =>
+      rw [hStepEq] at hStep
+      exact False.elim (evalStmt_assign_ne_done hKind hStep)
+
+/-- Inversion rule for dereferencing assignment `(*_lid).restProj = rv` in
+either the active frame or foreign caller frame: every faulting branch
+satisfies `WlpV2026` outright. -/
+theorem WlpV2026.assign_deref {rootBody curBody : CapturedMir}
+    {bb : BasicBlockData} {s : MachineState} {stmt : Statement} {lid : Local}
+    {restProj : List ProjectionElem} {rv : Rvalue}
+    {stop : MachineState → Prop} {post : MirOutcome → Prop}
+    (hCur : activeBodyV2026 rootBody s = curBody)
+    (hPhase : isSupportedPhaseV2026 curBody.phase = true)
+    (hBB : get? curBody.basicBlocks s.frame.blockIdx = some bb)
+    (hStmt : get? bb.statements s.frame.stmtIdx = some stmt)
+    (hKind : stmt.kind =
+      .assign { local_ := lid, projection := .deref :: restProj } rv)
+    (hK : ∀ val locals₁ mem₁ s',
+      evalRvalue s.frame.locals rv s.memory curBody.localDecls curBody.layouts =
+        .ok val locals₁ mem₁ →
+      v2026Step rootBody s = .step s' →
+      WlpV2026 rootBody stop post s') :
+    WlpV2026 rootBody stop post s :=
+  WlpV2026.assign hCur hPhase hBB hStmt hKind hK
+
+/-- Inversion rule for `.storageLive lid` above any caller stack. -/
+theorem WlpV2026.storageLive {rootBody curBody : CapturedMir}
+    {bb : BasicBlockData} {s : MachineState} {stmt : Statement} {lid : Local}
+    {stop : MachineState → Prop} {post : MirOutcome → Prop}
+    (hCur : activeBodyV2026 rootBody s = curBody)
+    (hPhase : isSupportedPhaseV2026 curBody.phase = true)
+    (hBB : get? curBody.basicBlocks s.frame.blockIdx = some bb)
+    (hStmt : get? bb.statements s.frame.stmtIdx = some stmt)
+    (hKind : stmt.kind = .storageLive lid)
+    (hK : ∀ locals',
+      set? s.frame.locals lid .uninit = some locals' →
+      WlpV2026 rootBody stop post
+        (advanceStmt s locals'
+          { s.memory with
+            borrows := disableLocalBorrows s.memory.borrows lid
+              (length s.memory.callStack) })) :
+    WlpV2026 rootBody stop post s := by
+  refine WlpV2026.of_step ?_
+  rw [v2026Step_stmt hCur hPhase hBB hStmt]
+  unfold evalStmt
+  rw [hKind]
+  dsimp only
+  cases get? s.frame.locals lid with
+  | none => exact True.intro
+  | some _ =>
+    cases hSet : set? s.frame.locals lid .uninit with
+    | none => exact True.intro
+    | some locals' =>
+      dsimp only
+      cases hP : s.memory.activeProtectors with
+      | nil =>
+        dsimp only [ofV2026MirStepNode, MirStepNode.step]
+        have hK' := hK locals' hSet
+        dsimp only at hK'
+        rw [hP] at hK'
+        exact hK'
+      | cons ph pt =>
+        dsimp only
+        cases hasProtectedLocalBorrow s.memory.borrows (ph :: pt) lid
+            (length s.memory.callStack) with
+        | true => exact True.intro
+        | false =>
+          dsimp only [ofV2026MirStepNode, MirStepNode.step]
+          have hK' := hK locals' hSet
+          dsimp only at hK'
+          rw [hP] at hK'
+          exact hK'
+
+/-- Inversion rule for `.storageDead lid` above any caller stack. -/
+theorem WlpV2026.storageDead {rootBody curBody : CapturedMir}
+    {bb : BasicBlockData} {s : MachineState} {stmt : Statement} {lid : Local}
+    {stop : MachineState → Prop} {post : MirOutcome → Prop}
+    (hCur : activeBodyV2026 rootBody s = curBody)
+    (hPhase : isSupportedPhaseV2026 curBody.phase = true)
+    (hBB : get? curBody.basicBlocks s.frame.blockIdx = some bb)
+    (hStmt : get? bb.statements s.frame.stmtIdx = some stmt)
+    (hKind : stmt.kind = .storageDead lid)
+    (hK : ∀ locals',
+      set? s.frame.locals lid .dead = some locals' →
+      WlpV2026 rootBody stop post
+        (advanceStmt s locals'
+          { s.memory with
+            borrows := disableLocalBorrows s.memory.borrows lid
+              (length s.memory.callStack) })) :
+    WlpV2026 rootBody stop post s := by
+  refine WlpV2026.of_step ?_
+  rw [v2026Step_stmt hCur hPhase hBB hStmt]
+  unfold evalStmt
+  rw [hKind]
+  dsimp only
+  cases get? s.frame.locals lid with
+  | none => exact True.intro
+  | some _ =>
+    cases hSet : set? s.frame.locals lid .dead with
+    | none => exact True.intro
+    | some locals' =>
+      dsimp only
+      cases hP : s.memory.activeProtectors with
+      | nil =>
+        dsimp only [ofV2026MirStepNode, MirStepNode.step]
+        have hK' := hK locals' hSet
+        dsimp only at hK'
+        rw [hP] at hK'
+        exact hK'
+      | cons ph pt =>
+        dsimp only
+        cases hasProtectedLocalBorrow s.memory.borrows (ph :: pt) lid
+            (length s.memory.callStack) with
+        | true => exact True.intro
+        | false =>
+          dsimp only [ofV2026MirStepNode, MirStepNode.step]
+          have hK' := hK locals' hSet
+          dsimp only at hK'
+          rw [hP] at hK'
+          exact hK'
+
+/-- Inversion rule for `.nop` above any caller stack. -/
+theorem WlpV2026.nop {rootBody curBody : CapturedMir}
+    {bb : BasicBlockData} {s : MachineState} {stmt : Statement}
+    {stop : MachineState → Prop} {post : MirOutcome → Prop}
+    (hCur : activeBodyV2026 rootBody s = curBody)
+    (hPhase : isSupportedPhaseV2026 curBody.phase = true)
+    (hBB : get? curBody.basicBlocks s.frame.blockIdx = some bb)
+    (hStmt : get? bb.statements s.frame.stmtIdx = some stmt)
+    (hKind : stmt.kind = .nop)
+    (hK : WlpV2026 rootBody stop post (advanceStmt s s.frame.locals)) :
+    WlpV2026 rootBody stop post s :=
+  WlpV2026.step_eq (v2026Step_nop hCur hPhase hBB hStmt hKind) hK
+
+/-- Inversion rule for `.goto target` above any caller stack. -/
+theorem WlpV2026.goto {rootBody curBody : CapturedMir}
+    {bb : BasicBlockData} {s : MachineState} {target : BasicBlockIdx}
+    {stop : MachineState → Prop} {post : MirOutcome → Prop}
+    (hCur : activeBodyV2026 rootBody s = curBody)
+    (hPhase : isSupportedPhaseV2026 curBody.phase = true)
+    (hBB : get? curBody.basicBlocks s.frame.blockIdx = some bb)
+    (hStmt : get? bb.statements s.frame.stmtIdx = none)
+    (hEnd : Nat.beq s.frame.stmtIdx (length bb.statements) = true)
+    (hTerm : bb.terminator.kind = .goto target)
+    (hK : WlpV2026 rootBody stop post
+      (stateV2026 (headFrameV2026 target s.frame.locals) s.memory)) :
+    WlpV2026 rootBody stop post s :=
+  WlpV2026.step_eq (v2026Step_goto hCur hPhase hBB hStmt hEnd hTerm) hK
+
+/-- Inversion rule for `.switchInt discr targets` above any caller stack:
+non-scalar / faulting discriminant reads satisfy `WlpV2026` outright. -/
+theorem WlpV2026.switchInt {rootBody curBody : CapturedMir}
+    {bb : BasicBlockData} {s : MachineState} {discr : Operand}
+    {targets : SwitchTargets} {stop : MachineState → Prop}
+    {post : MirOutcome → Prop}
+    (hCur : activeBodyV2026 rootBody s = curBody)
+    (hPhase : isSupportedPhaseV2026 curBody.phase = true)
+    (hBB : get? curBody.basicBlocks s.frame.blockIdx = some bb)
+    (hStmt : get? bb.statements s.frame.stmtIdx = none)
+    (hEnd : Nat.beq s.frame.stmtIdx (length bb.statements) = true)
+    (hTerm : bb.terminator.kind = .switchInt discr targets)
+    (hK : ∀ sc locals',
+      evalOperandWithBodyCast s.frame.locals discr s.memory.borrows
+        s.memory.globals curBody.layouts s.memory.callerLocals
+        curBody.localDecls s.memory.callStack = .ok (.scalar sc) locals' →
+      WlpV2026 rootBody stop post
+        (stateV2026
+          (headFrameV2026
+            (lookupSwitchTarget sc.bits targets.branches targets.otherwise)
+            locals')
+          s.memory)) :
+    WlpV2026 rootBody stop post s := by
+  refine WlpV2026.of_step ?_
+  rw [v2026Step_term hCur hPhase hBB hStmt hEnd]
+  unfold evalTerminator
+  rw [hTerm]
+  dsimp only [bodyLocalDeclsOf]
+  cases hD : evalOperandWithBodyCast s.frame.locals discr s.memory.borrows
+      s.memory.globals curBody.layouts s.memory.callerLocals curBody.localDecls
+      s.memory.callStack with
+  | ub => exact True.intro
+  | unsupported => exact True.intro
+  | ok v locals' =>
+    cases v with
+    | scalar sc => exact hK sc locals' hD
+    | unit => exact True.intro
+    | ptr _ _ => exact True.intro
+    | aggregate _ _ => exact True.intro
+    | uninit => exact True.intro
+
+/-- Inversion rule for `.assert cond expected target unwind` above any caller
+stack: faulting condition reads satisfy `WlpV2026` outright, matching branch
+requires `hK`, and failing assertion unwind requires `hFail` (for non-faulting
+unwind actions). -/
+theorem WlpV2026.assert {rootBody curBody : CapturedMir}
+    {bb : BasicBlockData} {s : MachineState} {cond : Operand}
+    {expected : Bool} {target : BasicBlockIdx} {unwind : UnwindAction}
+    {stop : MachineState → Prop} {post : MirOutcome → Prop}
+    (hCur : activeBodyV2026 rootBody s = curBody)
+    (hPhase : isSupportedPhaseV2026 curBody.phase = true)
+    (hBB : get? curBody.basicBlocks s.frame.blockIdx = some bb)
+    (hStmt : get? bb.statements s.frame.stmtIdx = none)
+    (hEnd : Nat.beq s.frame.stmtIdx (length bb.statements) = true)
+    (hTerm : bb.terminator.kind = .assert cond expected target unwind)
+    (hK : ∀ sc locals',
+      evalOperandWithBodyCast s.frame.locals cond s.memory.borrows
+        s.memory.globals curBody.layouts s.memory.callerLocals
+        curBody.localDecls s.memory.callStack = .ok (.scalar sc) locals' →
+      Nat.beq sc.bits (match expected with | Bool.true => 1 | Bool.false => 0) =
+        true →
+      WlpV2026 rootBody stop post
+        (stateV2026 (headFrameV2026 target locals') s.memory))
+    (hFail : ∀ sc locals',
+      evalOperandWithBodyCast s.frame.locals cond s.memory.borrows
+        s.memory.globals curBody.layouts s.memory.callerLocals
+        curBody.localDecls s.memory.callStack = .ok (.scalar sc) locals' →
+      Nat.beq sc.bits (match expected with | Bool.true => 1 | Bool.false => 0) =
+        false →
+      match applyUnwindAction s locals' s.memory unwind with
+      | .running nextState => WlpV2026 rootBody stop post nextState
+      | .halted out => post out
+      | .faulted _ => True) :
+    WlpV2026 rootBody stop post s := by
+  refine WlpV2026.of_step ?_
+  rw [v2026Step_term hCur hPhase hBB hStmt hEnd]
+  unfold evalTerminator
+  rw [hTerm]
+  dsimp only [bodyLocalDeclsOf]
+  cases hC : evalOperandWithBodyCast s.frame.locals cond s.memory.borrows
+      s.memory.globals curBody.layouts s.memory.callerLocals curBody.localDecls
+      s.memory.callStack with
+  | ub => exact True.intro
+  | unsupported => exact True.intro
+  | ok v locals' =>
+    cases v with
+    | unit => exact True.intro
+    | ptr _ _ => exact True.intro
+    | aggregate _ _ => exact True.intro
+    | uninit => exact True.intro
+    | scalar sc =>
+      cases expected with
+      | true =>
+        dsimp only at hK hFail ⊢
+        cases hB : Nat.beq sc.bits 1 with
+        | true => exact hK sc locals' hC hB
+        | false =>
+          have hF := hFail sc locals' hC hB
+          revert hF
+          cases applyUnwindAction s locals' s.memory unwind with
+          | running nextState => exact fun h => h
+          | halted out => exact fun h => h
+          | faulted _ => exact fun _ => True.intro
+      | false =>
+        dsimp only at hK hFail ⊢
+        cases hB : Nat.beq sc.bits 0 with
+        | true => exact hK sc locals' hC hB
+        | false =>
+          have hF := hFail sc locals' hC hB
+          revert hF
+          cases applyUnwindAction s locals' s.memory unwind with
+          | running nextState => exact fun h => h
+          | halted out => exact fun h => h
+          | faulted _ => exact fun _ => True.intro
+
+/-- Inversion rule for root-frame `.return_` (`s.memory.callStack = []`):
+dealloc-conflict and uninit-value faults satisfy `WlpV2026` outright. -/
+theorem WlpV2026.return_top {rootBody curBody : CapturedMir}
+    {bb : BasicBlockData} {s : MachineState} {retVal : Value}
+    {stop : MachineState → Prop} {post : MirOutcome → Prop}
+    (hCur : activeBodyV2026 rootBody s = curBody)
+    (hPhase : isSupportedPhaseV2026 curBody.phase = true)
+    (hBB : get? curBody.basicBlocks s.frame.blockIdx = some bb)
+    (hStmt : get? bb.statements s.frame.stmtIdx = none)
+    (hEnd : Nat.beq s.frame.stmtIdx (length bb.statements) = true)
+    (hTerm : bb.terminator.kind = .return_)
+    (hStack : s.memory.callStack = [])
+    (hRet : get? s.frame.locals 0 = some (.init retVal))
+    (hPost : ∀ rm, post (.normal (retVal, rm))) :
+    WlpV2026 rootBody stop post s := by
+  refine WlpV2026.of_step ?_
+  rw [v2026Step_term hCur hPhase hBB hStmt hEnd]
+  unfold evalTerminator
+  rw [hTerm]
+  dsimp only
+  rw [hRet]
+  dsimp only
+  rw [hStack]
+  dsimp only
+  cases hasFrameDeallocProtectorConflict s.memory.borrows
+      s.memory.activeProtectors (length ([] : List SavedCallerFrame))
+      (length s.frame.locals) with
+  | true => exact True.intro
+  | false =>
+    cases valueContainsUninit retVal with
+    | true => exact True.intro
+    | false => exact hPost _
+
+/-- Inversion rule for a linked `.call` terminator: every failing resolution,
+argument evaluation, or compatibility check faults and satisfies `WlpV2026`
+outright, while the linked callee entry frame requires `hK`. -/
+theorem WlpV2026.callTerm {rootBody curBody : CapturedMir}
+    {bb : BasicBlockData} {s : MachineState} {func : Operand}
+    {argOps : List Operand} {dst : Place} {targetBb : BasicBlockIdx}
+    {unwind : UnwindAction} {stop : MachineState → Prop}
+    {post : MirOutcome → Prop}
+    (hCur : activeBodyV2026 rootBody s = curBody)
+    (hPhase : isSupportedPhaseV2026 curBody.phase = true)
+    (hBB : get? curBody.basicBlocks s.frame.blockIdx = some bb)
+    (hStmt : get? bb.statements s.frame.stmtIdx = none)
+    (hEnd : Nat.beq s.frame.stmtIdx (length bb.statements) = true)
+    (hTerm : bb.terminator.kind = .call func argOps dst (some targetBb) unwind)
+    (hLinked : ∀ target localsAfterFunc argVals localsAfterArgs,
+      resolveCallTarget s func (length argOps) curBody.localDecls
+        curBody.layouts = .ok target localsAfterFunc →
+      evalOperandsWithBodyCast localsAfterFunc argOps s.memory.borrows
+        s.memory.globals curBody.layouts s.memory.callerLocals
+        curBody.localDecls s.memory.callStack = .ok argVals localsAfterArgs →
+      ∃ calleeBody,
+        lookupCallee s.memory.callees curBody.layouts target.defPath
+          target.typeArgs s.memory.traitImpls = some calleeBody)
+    (hK : ∀ target calleeBody localsAfterFunc argVals localsAfterArgs,
+      resolveCallTarget s func (length argOps) curBody.localDecls
+        curBody.layouts = .ok target localsAfterFunc →
+      evalOperandsWithBodyCast localsAfterFunc argOps s.memory.borrows
+        s.memory.globals curBody.layouts s.memory.callerLocals
+        curBody.localDecls s.memory.callStack = .ok argVals localsAfterArgs →
+      lookupCallee s.memory.callees curBody.layouts target.defPath
+        target.typeArgs s.memory.traitImpls = some calleeBody →
+      checkCalleeTargetCompatible target calleeBody (length argVals) = true →
+      WlpV2026 rootBody stop post
+        (pushCalleeFrame s curBody localsAfterArgs dst targetBb calleeBody
+          argVals unwind)) :
+    WlpV2026 rootBody stop post s := by
+  refine WlpV2026.of_step ?_
+  rw [v2026Step_term hCur hPhase hBB hStmt hEnd]
+  unfold evalTerminator
+  rw [hTerm]
+  dsimp only [bodyLocalDeclsOf]
+  cases hRes : resolveCallTarget s func (length argOps) curBody.localDecls
+      curBody.layouts with
+  | ub => exact True.intro
+  | unsupported => exact True.intro
+  | ok target localsAfterFunc =>
+    dsimp only
+    cases hArgs : evalOperandsWithBodyCast localsAfterFunc argOps
+        s.memory.borrows s.memory.globals curBody.layouts s.memory.callerLocals
+        curBody.localDecls s.memory.callStack with
+    | ub => exact True.intro
+    | unsupported => exact True.intro
+    | ok argVals localsAfterArgs =>
+      dsimp only
+      obtain ⟨calleeBody, hCallee⟩ :=
+        hLinked target localsAfterFunc argVals localsAfterArgs hRes hArgs
+      rw [hCallee]
+      dsimp only
+      cases hCompat :
+          checkCalleeTargetCompatible target calleeBody (length argVals) with
+      | false => exact True.intro
+      | true =>
+        exact hK target calleeBody localsAfterFunc argVals localsAfterArgs
+          hRes hArgs hCallee hCompat
+
+/-! ### Partial-Correctness Call Summaries & Return Rules (`CalleeAtReturnV2026`) -/
+
+/-- Partial-correctness callee return checkpoint (`CalleeAtReturnV2026`):
+holds when `calleeBody` stands at `.return_` with `_0 = .init retVal`, and `R`
+holds whenever deallocation protector and uninit checks pass (without requiring
+those checks to pass, since failing checks fault and satisfy `WlpV2026`). -/
+def CalleeAtReturnV2026 (calleeBody : CapturedMir) (caller : SavedCallerFrame)
+    (restStack : List SavedCallerFrame) (R : Value → Memory → Prop)
+    (s : MachineState) : Prop :=
+  ∃ (bb : BasicBlockData) (retVal : Value),
+    s.memory.activeCallee = some calleeBody ∧
+    isSupportedPhaseV2026 calleeBody.phase = true ∧
+    s.memory.callStack = caller :: restStack ∧
+    get? calleeBody.basicBlocks s.frame.blockIdx = some bb ∧
+    get? bb.statements s.frame.stmtIdx = none ∧
+    Nat.beq s.frame.stmtIdx (length bb.statements) = true ∧
+    bb.terminator.kind = .return_ ∧
+    get? s.frame.locals 0 = some (.init retVal) ∧
+    (caller.isDiverging = false →
+      hasFrameDeallocProtectorConflict s.memory.borrows
+        s.memory.activeProtectors (length (caller :: restStack))
+        (length s.frame.locals) = false →
+      valueContainsUninit retVal = false →
+      R retVal (popCalleeFrameV2026 s caller restStack))
+
+/-- Partial-correctness callee summary using `CalleeReturnsV2026`. -/
+def CallSummaryWlpV2026 (rootBody calleeBody : CapturedMir)
+    (P : List Value → Memory → Prop)
+    (Q : List Value → Memory → Value → Memory → Prop)
+    (post : MirOutcome → Prop) : Prop :=
+  ∀ (args : List Value) (callerMem : Memory) (caller : SavedCallerFrame)
+    (restStack : List SavedCallerFrame),
+    P args callerMem →
+    caller.isDiverging = false →
+    callerMem.callStack = restStack →
+    WlpV2026 rootBody
+      (CalleeReturnsV2026 calleeBody caller restStack (Q args callerMem)) post
+      (calleeEntryFromSavedV2026 calleeBody args caller restStack callerMem)
+
+/-- Partial-correctness callee summary using `CalleeAtReturnV2026`. -/
+def CallSummaryAtV2026 (rootBody calleeBody : CapturedMir)
+    (P : List Value → Memory → Prop)
+    (Q : List Value → Memory → Value → Memory → Prop)
+    (post : MirOutcome → Prop) : Prop :=
+  ∀ (args : List Value) (callerMem : Memory) (caller : SavedCallerFrame)
+    (restStack : List SavedCallerFrame),
+    P args callerMem →
+    callerMem.callStack = restStack →
+    WlpV2026 rootBody
+      (CalleeAtReturnV2026 calleeBody caller restStack (Q args callerMem)) post
+      (calleeEntryFromSavedV2026 calleeBody args caller restStack callerMem)
+
+theorem CallSummaryAtV2026.mono {rootBody calleeBody : CapturedMir}
+    {P : List Value → Memory → Prop}
+    {Q : List Value → Memory → Value → Memory → Prop}
+    {post post' : MirOutcome → Prop}
+    (h : CallSummaryAtV2026 rootBody calleeBody P Q post)
+    (hPost : ∀ o, post o → post' o) :
+    CallSummaryAtV2026 rootBody calleeBody P Q post' :=
+  fun args m caller rest hP hStk =>
+    WlpV2026.mono (fun _ hs => hs) hPost (h args m caller rest hP hStk)
+
+/-- Return half of a partial-correctness call (`CalleeReturnsV2026`): a
+destination write that faults satisfies `WlpV2026` outright. -/
+theorem WlpV2026.returnTo {rootBody calleeBody : CapturedMir}
+    {caller : SavedCallerFrame} {restStack : List SavedCallerFrame}
+    {R : Value → Memory → Prop} {stop : MachineState → Prop}
+    {post : MirOutcome → Prop} {s : MachineState}
+    (hSum : WlpV2026 rootBody
+      (CalleeReturnsV2026 calleeBody caller restStack R) post s)
+    (hCont : ∀ retVal memD locals2 mem2,
+      R retVal memD →
+      PoppedCallerMemV2026 caller restStack memD →
+      writeReturnDestination caller.frame.locals memD caller.destination retVal
+        caller.callerBody.localDecls caller.callerBody.layouts =
+        .ok locals2 mem2 →
+      WlpV2026 rootBody stop post
+        (stateV2026 (headFrameV2026 caller.returnTarget locals2) mem2)) :
+    WlpV2026 rootBody stop post s := by
+  refine WlpV2026.bind hSum (fun sRet hs => ?_)
+  obtain ⟨bb, retVal, hAct, hPh, hStk, hDiv, hBB, hSt, hEnd, hTerm, hRet,
+    hProt, hInit, hR⟩ := hs
+  have hStep := v2026Step_returnToCaller (rootBody := rootBody) hAct hPh hBB
+    hSt hEnd hTerm hStk hDiv hRet hProt hInit
+  cases hW : writeReturnDestination caller.frame.locals
+      (popCalleeFrameV2026 sRet caller restStack) caller.destination retVal
+      caller.callerBody.localDecls caller.callerBody.layouts with
+  | ok locals2 mem2 =>
+    rw [hW] at hStep
+    exact WlpV2026.step_eq hStep
+      (hCont retVal _ locals2 mem2 hR
+        (poppedCallerMemV2026_popCalleeFrame sRet caller restStack) hW)
+  | ub =>
+    rw [hW] at hStep
+    exact WlpV2026.fault_eq hStep
+  | unsupported =>
+    rw [hW] at hStep
+    exact WlpV2026.fault_eq hStep
+
+/-- Return half of a partial-correctness call (`CalleeAtReturnV2026`):
+protector conflicts, diverging callers, uninit returns, and failing destination
+writes all fault and satisfy `WlpV2026` outright. -/
+theorem WlpV2026.returnToAt {rootBody calleeBody : CapturedMir}
+    {caller : SavedCallerFrame} {restStack : List SavedCallerFrame}
+    {R : Value → Memory → Prop} {stop : MachineState → Prop}
+    {post : MirOutcome → Prop} {s : MachineState}
+    (hSum : WlpV2026 rootBody
+      (CalleeAtReturnV2026 calleeBody caller restStack R) post s)
+    (hCont : ∀ retVal memD locals2 mem2,
+      R retVal memD →
+      PoppedCallerMemV2026 caller restStack memD →
+      writeReturnDestination caller.frame.locals memD caller.destination retVal
+        caller.callerBody.localDecls caller.callerBody.layouts =
+        .ok locals2 mem2 →
+      WlpV2026 rootBody stop post
+        (stateV2026 (headFrameV2026 caller.returnTarget locals2) mem2)) :
+    WlpV2026 rootBody stop post s := by
+  refine WlpV2026.bind hSum (fun sRet hs => ?_)
+  obtain ⟨bb, retVal, hAct, hPh, hStk, hBB, hSt, hEnd, hTerm, hRet, hR⟩ := hs
+  have hCur : activeBodyV2026 rootBody sRet = calleeBody := by
+    change sRet.memory.activeCallee.getD rootBody = calleeBody
+    rw [hAct]
+    rfl
+  refine WlpV2026.of_step ?_
+  rw [v2026Step_term hCur hPh hBB hSt hEnd]
+  unfold evalTerminator
+  rw [hTerm]
+  dsimp only
+  rw [hRet]
+  dsimp only
+  rw [hStk]
+  dsimp only
+  cases hProt : hasFrameDeallocProtectorConflict sRet.memory.borrows
+      sRet.memory.activeProtectors (length (caller :: restStack))
+      (length sRet.frame.locals) with
+  | true => exact True.intro
+  | false =>
+    dsimp only
+    cases hDiv : caller.isDiverging with
+    | true => exact True.intro
+    | false =>
+      dsimp only
+      cases hInit : valueContainsUninit retVal with
+      | true => exact True.intro
+      | false =>
+        dsimp only
+        cases hW : writeReturnDestination caller.frame.locals
+            { sRet.memory with
+              borrows := disableFrameBorrows sRet.memory.borrows
+                (length (caller :: restStack)) (length sRet.frame.locals)
+              callStack := restStack
+              activeCallee := some caller.callerBody
+              activeProtectors := restoreCallerProtectors caller }
+            caller.destination retVal caller.callerBody.localDecls
+            caller.callerBody.layouts with
+        | ub => exact True.intro
+        | unsupported => exact True.intro
+        | ok locals2 mem2 =>
+          exact hCont retVal (popCalleeFrameV2026 sRet caller restStack)
+            locals2 mem2 (hR hDiv hProt hInit)
+            (poppedCallerMemV2026_popCalleeFrame sRet caller restStack) hW
+
+/-- Full partial-correctness call composition (`WlpV2026.call`). -/
+theorem WlpV2026.call {rootBody calleeBody : CapturedMir}
+    {s : MachineState} {caller : SavedCallerFrame}
+    {restStack : List SavedCallerFrame} {callerMem : Memory}
+    {argVals : List Value} {R : Value → Memory → Prop}
+    {stop : MachineState → Prop} {post : MirOutcome → Prop}
+    (hCall : v2026Step rootBody s =
+      .step (calleeEntryFromSavedV2026 calleeBody argVals caller restStack
+        callerMem))
+    (hSum : WlpV2026 rootBody
+      (CalleeReturnsV2026 calleeBody caller restStack R) post
+      (calleeEntryFromSavedV2026 calleeBody argVals caller restStack callerMem))
+    (hCont : ∀ retVal memD locals2 mem2,
+      R retVal memD →
+      PoppedCallerMemV2026 caller restStack memD →
+      writeReturnDestination caller.frame.locals memD caller.destination retVal
+        caller.callerBody.localDecls caller.callerBody.layouts =
+        .ok locals2 mem2 →
+      WlpV2026 rootBody stop post
+        (stateV2026 (headFrameV2026 caller.returnTarget locals2) mem2)) :
+    WlpV2026 rootBody stop post s :=
+  WlpV2026.step_eq hCall (WlpV2026.returnTo hSum hCont)
+
+/-- Full partial-correctness call composition from `CallSummaryWlpV2026`. -/
+theorem WlpV2026.call_of_summary {rootBody calleeBody : CapturedMir}
+    {s : MachineState} {caller : SavedCallerFrame}
+    {restStack : List SavedCallerFrame} {callerMem : Memory}
+    {argVals : List Value} {P : List Value → Memory → Prop}
+    {Q : List Value → Memory → Value → Memory → Prop}
+    {stop : MachineState → Prop} {post : MirOutcome → Prop}
+    (hSummary : CallSummaryWlpV2026 rootBody calleeBody P Q post)
+    (hPre : P argVals callerMem)
+    (hNonDiv : caller.isDiverging = false)
+    (hStk : callerMem.callStack = restStack)
+    (hCall : v2026Step rootBody s =
+      .step (calleeEntryFromSavedV2026 calleeBody argVals caller restStack
+        callerMem))
+    (hCont : ∀ retVal memD locals2 mem2,
+      Q argVals callerMem retVal memD →
+      PoppedCallerMemV2026 caller restStack memD →
+      writeReturnDestination caller.frame.locals memD caller.destination retVal
+        caller.callerBody.localDecls caller.callerBody.layouts =
+        .ok locals2 mem2 →
+      WlpV2026 rootBody stop post
+        (stateV2026 (headFrameV2026 caller.returnTarget locals2) mem2)) :
+    WlpV2026 rootBody stop post s :=
+  WlpV2026.call hCall
+    (hSummary argVals callerMem caller restStack hPre hNonDiv hStk) hCont
+
+/-- Full partial-correctness call composition from `CallSummaryAtV2026`. -/
+theorem WlpV2026.call_of_summaryAt {rootBody calleeBody : CapturedMir}
+    {s : MachineState} {caller : SavedCallerFrame}
+    {restStack : List SavedCallerFrame} {callerMem : Memory}
+    {argVals : List Value} {P : List Value → Memory → Prop}
+    {Q : List Value → Memory → Value → Memory → Prop}
+    {stop : MachineState → Prop} {post : MirOutcome → Prop}
+    (hSummary : CallSummaryAtV2026 rootBody calleeBody P Q post)
+    (hPre : P argVals callerMem)
+    (hStk : callerMem.callStack = restStack)
+    (hCall : v2026Step rootBody s =
+      .step (calleeEntryFromSavedV2026 calleeBody argVals caller restStack
+        callerMem))
+    (hCont : ∀ retVal memD locals2 mem2,
+      Q argVals callerMem retVal memD →
+      PoppedCallerMemV2026 caller restStack memD →
+      writeReturnDestination caller.frame.locals memD caller.destination retVal
+        caller.callerBody.localDecls caller.callerBody.layouts =
+        .ok locals2 mem2 →
+      WlpV2026 rootBody stop post
+        (stateV2026 (headFrameV2026 caller.returnTarget locals2) mem2)) :
+    WlpV2026 rootBody stop post s :=
+  WlpV2026.step_eq hCall
+    (WlpV2026.returnToAt (hSummary argVals callerMem caller restStack hPre hStk)
+      hCont)
+
+/-! ### Conjunctive `WlpV2026 + Safety -> Total WP` Lifting -/
+
+/-- Exact bridge between `wlpUntilV2026 body (fun _ => False)` and
+`Anneal.ConjunctiveWp.execWlpOutcomeV2026`. -/
+theorem wlpUntilV2026_false_iff_execWlpOutcomeV2026 {body : CapturedMir}
+    {post : MirOutcome → Prop} :
+    ∀ {fuel : Nat} {s : MachineState},
+      wlpUntilV2026 body (fun _ => False) post fuel s ↔
+        execWlpOutcomeV2026 body post (fun _ => True) fuel s
+  | 0, _ => Iff.rfl
+  | fuel + 1, s => by
+    unfold execWlpOutcomeV2026 execWlpStepOutcome
+    rw [wlpUntilV2026_succ_iff, execWlpStepPred_succ_iff]
+    constructor
+    · intro h
+      cases h with
+      | inl hf => exact False.elim hf
+      | inr hr =>
+        revert hr
+        cases v2026Step body s with
+        | step s' =>
+          exact (wlpUntilV2026_false_iff_execWlpOutcomeV2026 (fuel := fuel)).mp
+        | done _ => exact fun h => h
+        | fault _ => exact fun _ => trivial
+    · intro hr
+      refine Or.inr ?_
+      revert hr
+      cases v2026Step body s with
+      | step s' =>
+        exact (wlpUntilV2026_false_iff_execWlpOutcomeV2026 (fuel := fuel)).mpr
+      | done _ => exact fun h => h
+      | fault _ => exact fun _ => trivial
+
+/-- Fuel-matched conjunctive checkpoint lifting: combining a fault-free
+`wpUntilOkV2026` proof at `fuel` with a `wlpUntilV2026` proof at `fuel`
+establishes both postconditions simultaneously. -/
+theorem wpUntilOkV2026_conj_wlpUntil {body : CapturedMir}
+    {stop : MachineState → Prop} {postSafe postWlp : MirOutcome → Prop} :
+    ∀ {fuel : Nat} {s : MachineState},
+      wpUntilOkV2026 body stop postSafe fuel s →
+      wlpUntilV2026 body stop postWlp fuel s →
+      wpUntilOkV2026 body stop (fun o => postSafe o ∧ postWlp o) fuel s
+  | 0, _, hSafe, _ => hSafe
+  | fuel + 1, s, hSafe, hWlp => by
+    unfold wpUntilOkV2026 at hSafe ⊢
+    rw [wpUntilV2026_succ_iff] at hSafe
+    rw [wpUntilV2026_succ_iff]
+    cases hSafe with
+    | inl hs => exact Or.inl hs
+    | inr hrSafe =>
+      cases hWlp with
+      | inl hs => exact Or.inl hs
+      | inr hrWlp =>
+        refine Or.inr ?_
+        cases hEv : v2026Step body s with
+        | step s' =>
+          rw [hEv] at hrSafe hrWlp
+          exact wpUntilOkV2026_conj_wlpUntil hrSafe hrWlp
+        | done out =>
+          rw [hEv] at hrSafe hrWlp
+          exact ⟨hrSafe, hrWlp⟩
+        | fault _ =>
+          rw [hEv] at hrSafe
+          exact False.elim hrSafe
+
+/-- Conjunctive checkpoint lifting from all-fuel `WlpV2026`: combining a
+fault-free `wpUntilOkV2026` safety proof with a partial-correctness `WlpV2026`
+functional proof establishes both postconditions simultaneously. -/
+theorem wpUntilOkV2026_conj_wlp {body : CapturedMir}
+    {stop : MachineState → Prop} {postSafe postWlp : MirOutcome → Prop}
+    {fuel : Nat} {s : MachineState}
+    (hSafe : wpUntilOkV2026 body stop postSafe fuel s)
+    (hWlp : WlpV2026 body stop postWlp s) :
+    wpUntilOkV2026 body stop (fun o => postSafe o ∧ postWlp o) fuel s :=
+  wpUntilOkV2026_conj_wlpUntil hSafe (hWlp fuel)
+
+/-- Conjunctive total-correctness lifting into `ReachesDoneWithinV2026`:
+safety/termination (`ReachesDoneWithinV2026 body (fun _ => True) fuel s`) plus
+partial correctness (`WlpV2026 body (fun _ => False) post s`) yields
+`ReachesDoneWithinV2026 body post fuel s`. -/
+theorem reachesDoneWithinV2026_of_wlp_and_safety {body : CapturedMir}
+    {post : MirOutcome → Prop} {fuel : Nat} {s : MachineState}
+    (hSafe : ReachesDoneWithinV2026 body (fun _ => True) fuel s)
+    (hWlp : WlpV2026 body (fun _ => False) post s) :
+    ReachesDoneWithinV2026 body post fuel s :=
+  wpUntilOkV2026_false_iff_reachesDoneWithinV2026.mp
+    (wpUntilV2026_mono (fun _ h => h) (fun _ h => h.2) (fun _ h => h)
+      (wpUntilOkV2026_conj_wlp
+        (wpUntilOkV2026_false_iff_reachesDoneWithinV2026.mpr hSafe) hWlp))
+
+/-- Conjunctive whole-function lifting into `ExecWithinStepsV2026`. -/
+theorem execWithinStepsV2026_of_wlp_and_safety {body : CapturedMir}
+    {args : List Value} {callees : List CapturedMir}
+    {post : MirOutcome → Prop} {fuel : Nat}
+    (hSafe : ExecWithinStepsV2026 body args callees (fun _ => True) fuel)
+    (hWlp : WlpV2026 body (fun _ => False) post
+      (initMachineStateWithCallees body args callees)) :
+    ExecWithinStepsV2026 body args callees post fuel :=
+  reachesDoneWithinV2026_of_wlp_and_safety hSafe hWlp
+
+/-- Conjunctive lifting into fuel-hiding `RunsV2026`. -/
+theorem runsV2026_of_wlp_and_safety {body : CapturedMir}
+    {post : MirOutcome → Prop} {s : MachineState}
+    (hSafe : RunsV2026 body (fun _ => True) s)
+    (hWlp : WlpV2026 body (fun _ => False) post s) :
+    RunsV2026 body post s :=
+  let ⟨_, hR⟩ := RunsV2026.to_reachesDone hSafe
+  RunsV2026.of_reachesDone (reachesDoneWithinV2026_of_wlp_and_safety hR hWlp)
+
+/-- Conjunctive lifting into fuel-free `MirWpConverges` (`⊆ [propext]`). -/
+theorem mirWpConverges_of_wlp_and_safety {body : CapturedMir}
+    {post : MirOutcome → Prop} {fuel : Nat} {s : MachineState}
+    (hSafe : ReachesDoneWithinV2026 body (fun _ => True) fuel s)
+    (hWlp : WlpV2026 body (fun _ => False) post s) :
+    MirWpConverges body s post :=
+  mirWpConverges_of_reachesDoneWithinV2026
+    (reachesDoneWithinV2026_of_wlp_and_safety hSafe hWlp)
+
+/-- Allow-listed conjunctive `VerificationResult` bridge from `WlpV2026` +
+termination/safety (inherits `Quot.sound` from
+`verifyMirNoPanic_of_execWithinStepsV2026`). -/
+theorem verifyMirNoPanic_of_wlp_and_safety (c : Claim)
+    (hSafe : ∀ args, c.pre args →
+      ∃ fuel, ExecWithinStepsV2026 c.body args c.callees (fun _ => True) fuel)
+    (hWlp : ∀ args, c.pre args →
+      WlpV2026 c.body (fun _ => False)
+        (mirNormalPost (fun r _ => c.post args r))
+        (initMachineStateWithCallees c.body args c.callees)) :
+    VerificationResult c :=
+  verifyMirNoPanic_of_execWithinStepsV2026 c (fun args hArgs =>
+    let ⟨fuel, hS⟩ := hSafe args hArgs
+    ⟨fuel, execWithinStepsV2026_of_wlp_and_safety hS (hWlp args hArgs)⟩)
+
+end Anneal.LoopInvAndCallSummaryV2026
