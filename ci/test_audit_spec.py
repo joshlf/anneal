@@ -2545,6 +2545,99 @@ class JsonOutAndCliArgumentSafetyTests(unittest.TestCase):
                 audit_spec._validate_extra_lean_lib_dir(bad_extra)
 
 
+class DroppedContractsB2AdversarialTests(unittest.TestCase):
+    """B2: pipeline operators, redundant parentheses, beta redexes, and
+    trivially-true atoms that A1's structural analysis accepted."""
+
+    CLEAN_LEAN = DroppedContractsAuditTests.CLEAN_LEAN
+    _clean_metadata = DroppedContractsAuditTests._clean_metadata
+    _write_case = DroppedContractsAuditTests._write_case
+    _check = DroppedContractsAdversarialTests._check
+    _assert_code = DroppedContractsAdversarialTests._assert_code
+    POST_BODY = (
+        "  mem1.callerLocals = mem0.callerLocals ∧ ret = args.headD ret"
+    )
+    INV_CONJ = "    (∀ i acc, loop_inv_sum i acc) ∧\n"
+
+    def test_veil226_pipeline_and_paren_dropped_post_memory(self) -> None:
+        for body in (
+            "  ret = args.headD ret ∧ (mem1 |> fun _ => True)",
+            "  ret = args.headD ret ∧ (mem1 |> ign)",
+            "  ret = args.headD ret ∧ ((fun _ => True) <| mem1)",
+            "  ret = args.headD ret ∧ ((fun _ => True)) mem1",
+            "  ret = args.headD ret ∧ (ign) mem1",
+            "  ret = args.headD ret ∧ (mem1 |> fun _ => True |> id)",
+        ):
+            lean = self.CLEAN_LEAN.replace(self.POST_BODY, body).replace(
+                "def post_accum",
+                "def ign (_m : Memory) : Prop := True\ndef post_accum",
+            )
+            self._assert_code(lean, "veil226_ambient_memory_ignored", body)
+
+    def test_kani5238_invariant_only_inside_trivially_true_atoms(self) -> None:
+        for conj in (
+            "(fun _ => True) (∀ i acc, loop_inv_sum i acc)",
+            "((fun _ => True)) (∀ i acc, loop_inv_sum i acc)",
+            "((∀ i acc, loop_inv_sum i acc) |> fun _ => True)",
+            "((∀ i acc, loop_inv_sum i acc) → True) = True",
+            "HEq (loop_inv_sum 0 0) (loop_inv_sum 0 0)",
+            "((∀ i acc, loop_inv_sum i acc) ↔ (∀ i acc, loop_inv_sum i acc))",
+            "(loop_inv_sum 0 0 = loop_inv_sum 0 0)",
+        ):
+            lean = self.CLEAN_LEAN.replace(
+                self.INV_CONJ, f"    {conj} ∧\n"
+            )
+            self.assertNotEqual(lean, self.CLEAN_LEAN)
+            self._assert_code(lean, "kani5238_clause_not_asserted", conj)
+        # Positive controls: genuine pipelines / `= True` still assert.
+        for conj in (
+            "((∀ i acc, loop_inv_sum i acc) = True)",
+            "(id <| ∀ i acc, loop_inv_sum i acc)",
+        ):
+            lean = self.CLEAN_LEAN.replace(
+                self.INV_CONJ, f"    {conj} ∧\n"
+            )
+            res = self._check(lean)
+            self.assertTrue(res.passed, (conj, res.findings))
+
+    def test_desugar_pipelines_associativity(self) -> None:
+        d = audit_spec._desugar_pipelines
+        self.assertEqual(d("a |> f |> g"), "g (f a)")
+        self.assertEqual(d("f <| g <| x"), "f (g x)")
+        self.assertEqual(d("f $ x"), "f x")
+        self.assertEqual(d("x |>.foo 1"), "x.foo 1")
+        self.assertEqual(d("fun x => a |> f"), "fun x => a |> f")
+        self.assertEqual(d("a <|> b"), "a <|> b")
+
+    def test_combined_positive_negative_requires_shared_spec_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pos = root / "pos.lean"
+            neg = root / "neg.lean"
+            pos.write_text("prelude\n", encoding="utf-8")
+            neg.write_text("prelude\n", encoding="utf-8")
+            for extra in (
+                [],
+                ["--spec-pre", "P.pre@P"],
+                ["--spec-post", "P.post@P"],
+            ):
+                with mock.patch("sys.stderr") as err:
+                    rc = audit_spec.main(
+                        [
+                            "--positive-witness",
+                            str(pos),
+                            "--negative-refute",
+                            str(neg),
+                            *extra,
+                        ]
+                    )
+                self.assertEqual(rc, 2, extra)
+                written = "".join(
+                    str(c.args[0]) for c in err.write.call_args_list if c.args
+                )
+                self.assertIn("--spec-pre and --spec-post", written)
+
+
 # ---------------------------------------------------------------------------
 # Live real Lean v4.34.1 + real `bwrap` + `Anneal.Diag.ConcreteRefuteV2026`
 # ---------------------------------------------------------------------------
@@ -2640,6 +2733,37 @@ def goodAdmit : ConcreteAdmitWitness addOneGood [] addOnePre addOnePost where
   h_exec := rfl
   h_post := ⟨rfl, rfl⟩
 """
+
+
+
+def _compile_shared_spec_lib(
+    stage_dir: Path,
+    sandbox: Any,
+    lean_bin: Path,
+    lean_lib: Path,
+    extra_src: str = "",
+) -> Path:
+    """Compile `_V2026_SHARED_PREAMBLE` (+ `extra_src`) as module `SharedSpec`
+    into a fresh `--extra-lean-lib` directory and return it."""
+    stage = audit_spec._LeanStage(
+        sandbox=sandbox,
+        lean_bin=lean_bin,
+        stage_dir=stage_dir,
+        lean_memory_mb=None,
+        timeout=300.0,
+        extra_ro_libs=(lean_lib,),
+    )
+    stage.lib_dir.mkdir(parents=True)
+    src_dir = stage.stage_dir / "src"
+    src_dir.mkdir()
+    spec_file = src_dir / "SharedSpec.lean"
+    spec_file.write_text(_V2026_SHARED_PREAMBLE + extra_src, encoding="utf-8")
+    err = stage.compile(
+        module="SharedSpec", src=spec_file, root=src_dir, overwrite=False
+    )
+    if err is not None:
+        raise AssertionError(f"cannot compile SharedSpec: {err}")
+    return stage.lib_dir
 
 
 class LiveLeanAndBwrapIntegrationTests(unittest.TestCase):
@@ -2924,27 +3048,78 @@ theorem NegativeRefute.ambientExact :
                 ),
                 encoding="utf-8",
             )
+            # Both polarities must be locked to ONE shared contract: compile
+            # the `addOne*` spec once into an `--extra-lean-lib` and have both
+            # witnesses import it.
+            spec_lib = _compile_shared_spec_lib(
+                root / "spec_stage", sandbox, lean_bin, lean_lib
+            )
+            pos_shared = root / "pos_shared.lean"
+            pos_shared.write_text(
+                "prelude\nimport Anneal.Diag.ConcreteRefuteV2026\n"
+                "import SharedSpec\nopen Anneal.Diag.ConcreteRefuteV2026\n"
+                "def PositiveWitness.witness : "
+                "ConcreteAdmitWitness addOneGood [] addOnePre addOnePost :=\n"
+                "  goodAdmit\n",
+                encoding="utf-8",
+            )
+            neg_shared = root / "neg_shared.lean"
+            neg_shared.write_text(
+                "prelude\nimport Anneal.Diag.ConcreteRefuteV2026\n"
+                "import SharedSpec\n"
+                "open Trusted.MirSemantics\nopen Anneal.Diag.ConcreteRefuteV2026\n"
+                + "def mutRefute :"
+                + neg_file.read_text(encoding="utf-8").split(
+                    "def mutRefute :", 1
+                )[1],
+                encoding="utf-8",
+            )
             json_out = root / "combined-report.json"
+            base_cmd = [
+                sys.executable,
+                "-I",
+                str(_CI_DIR / "audit_spec.py"),
+                "--positive-witness",
+                str(pos_shared),
+                "--positive-decl",
+                "PositiveWitness.witness",
+                "--negative-refute",
+                str(neg_shared),
+                "--negative-decl",
+                "NegativeRefute.refute",
+                "--check-dropped-contracts",
+                str(meta_path),
+                "--lean",
+                str(lean_bin),
+                "--lean-lib",
+                str(lean_lib),
+                "--extra-lean-lib",
+                str(spec_lib),
+                "--allow-import",
+                "SharedSpec",
+                "--json",
+            ]
+            # Unbound combined run (no shared `--spec-pre/--spec-post`) is
+            # refused: its two legs could witness two different contracts.
+            proc_unbound = subprocess.run(
+                [*base_cmd, "--json-out", str(json_out)],
+                capture_output=True,
+                text=True,
+                timeout=240,
+                check=False,
+            )
+            self.assertEqual(proc_unbound.returncode, 2, proc_unbound.stdout)
+            self.assertIn("--spec-pre", proc_unbound.stderr)
+            self.assertFalse(json_out.exists())
             proc = subprocess.run(
                 [
-                    sys.executable,
-                    "-I",
-                    str(_CI_DIR / "audit_spec.py"),
-                    "--positive-witness",
-                    str(pos_file),
-                    "--positive-decl",
-                    "PositiveWitness.witness",
-                    "--negative-refute",
-                    str(neg_file),
-                    "--negative-decl",
-                    "NegativeRefute.refute",
-                    "--check-dropped-contracts",
-                    str(meta_path),
-                    "--lean",
-                    str(lean_bin),
-                    "--lean-lib",
-                    str(lean_lib),
-                    "--json",
+                    *base_cmd,
+                    "--spec-pre",
+                    "addOnePre@SharedSpec",
+                    "--spec-post",
+                    "addOnePost@SharedSpec",
+                    "--spec-body",
+                    "addOneGood@SharedSpec",
                     "--json-out",
                     str(json_out),
                 ],
@@ -3632,6 +3807,69 @@ end SharedSpec
                 "does not match expected SharedSpec.post@SharedSpec",
                 rep_bad["gates"]["negative_refute"]["detail"],
             )
+
+
+class LiveB2SpecBindingAliasTests(unittest.TestCase):
+    """B2: a refutation "mutant" that is merely an alias of the locked
+    baseline body (`abbrev goodAlias := addOneGood`) refutes the GOOD program,
+    so it must not count as a negative adequacy witness under `--spec-body`."""
+
+    def test_live_alias_of_baseline_body_is_not_a_mutant(self) -> None:
+        sandbox = _require_bwrap(self)
+        lean_bin = _require_real_lean(self)
+        lean_lib = _require_prebuilt_lean_lib(self)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            spec_lib = _compile_shared_spec_lib(
+                root / "spec_stage",
+                sandbox,
+                lean_bin,
+                lean_lib,
+                extra_src=(
+                    "\ndef wrongPost (_ : List Value) (m0 : Memory) (r : Value) "
+                    "(m1 : Memory) : Prop :=\n"
+                    "  m1.callerLocals = m0.callerLocals ∧ r = u32Val 43\n"
+                ),
+            )
+            refute_tmpl = (
+                "prelude\nimport Anneal.Diag.ConcreteRefuteV2026\n"
+                "import SharedSpec\n"
+                "open Trusted.MirSemantics\nopen Anneal.Diag.ConcreteRefuteV2026\n"
+                "abbrev goodAlias := {body}\n"
+                "def NegativeRefute.refute :\n"
+                "    ConcreteRefuteWitness goodAlias [] addOnePre wrongPost :=\n"
+                "  .execReturn 8 [u32Val 41] (initMemoryOfBody addOneGood)\n"
+                "    (u32Val {ret}) (initMemoryOfBody addOneGood) []\n"
+                "    rfl rfl rfl ⟨⟨41, Nat.le_of_ble_eq_true rfl, rfl⟩, "
+                "True.intro⟩\n"
+                "    (rootEntryMemoryForProgram_nil\n"
+                "      (rootEntryMemoryFor_initMemoryOfBody "
+                "(body := goodAlias) rfl True.intro))\n"
+                "    rfl rfl\n"
+                "    (fun hPost => u32Val_ne_of_beq_false (a := {ret}) (b := 43) "
+                "rfl hPost.2)\n"
+            )
+            f = root / "neg_alias.lean"
+            f.write_text(
+                refute_tmpl.format(body="addOneGood", ret=42), encoding="utf-8"
+            )
+            alias = audit_spec.audit_negative_refute(
+                refute_path=f,
+                decl="NegativeRefute.refute",
+                kind="refute",
+                lean_lib=lean_lib,
+                extra_lean_libs=(spec_lib,),
+                lean_bin=lean_bin,
+                sandbox=sandbox,
+                allowed_user_imports=frozenset({"SharedSpec"}),
+                timeout=300.0,
+                spec_pre="addOnePre@SharedSpec",
+                spec_post="wrongPost@SharedSpec",
+                spec_body="addOneGood@SharedSpec",
+            )
+            self.assertFalse(alias.passed, alias.detail)
+            self.assertTrue(alias.infrastructure_error, alias.detail)
+            self.assertIn("must differ from baseline", alias.detail)
 
 
 if __name__ == "__main__":

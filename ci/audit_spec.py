@@ -1140,7 +1140,10 @@ def auditVerifyExpectedBindings (env : Environment) (flags : AuditFlags)
       unless auditStripMData actualGood == mkConst expectedBody do
         auditFail s!"witness baseline body {actualGood} does not match expected {specBody}"
     | none, some actualMut =>
-      if auditStripMData actualMut == mkConst expectedBody then
+      -- Kernel definitional equality, not just syntax: an alias
+      -- `abbrev mutBody := goodBody` is the baseline, not a mutant.
+      if auditStripMData actualMut == mkConst expectedBody ||
+          auditDefEq env ({} : LocalContext) actualMut (mkConst expectedBody) then
         auditFail s!"refutation mutant body {actualMut} must differ from baseline {specBody}"
     | none, none =>
       auditFail s!"witness kind {b.kind} does not expose a target body for --expect-body {specBody}"
@@ -4409,11 +4412,108 @@ def _find_top_level_token(expr: str, tok: str, start: int = 0) -> int:
     return -1
 
 
+def _top_level_pipe_positions(expr: str) -> list[tuple[int, str]]:
+    """Top-level `|>`, `|>.`, `<|`, and `$` application operators."""
+    out: list[tuple[int, str]] = []
+    depth = 0
+    i = 0
+    n = len(expr)
+    while i < n:
+        ch = expr[i]
+        if ch in "([{⟨⦃":
+            depth += 1
+        elif ch in ")]}⟩⦄" and depth > 0:
+            depth -= 1
+        elif depth == 0:
+            if expr.startswith("<|>", i):
+                i += 3
+                continue
+            if expr.startswith("|>.", i):
+                out.append((i, "|>."))
+                i += 3
+                continue
+            if expr.startswith("|>", i):
+                out.append((i, "|>"))
+                i += 2
+                continue
+            if expr.startswith("<|", i):
+                out.append((i, "<|"))
+                i += 2
+                continue
+            if ch == "$" and (i == 0 or expr[i - 1].isspace()):
+                out.append((i, "$"))
+        i += 1
+    return out
+
+
+_PIPE_BINDER_START_RE = re.compile(
+    r"^(?:fun(?![A-Za-z0-9_'])|λ|∀|∃|forall(?![A-Za-z0-9_'])|"
+    r"exists(?![A-Za-z0-9_'])|let(?![A-Za-z0-9_'])|have(?![A-Za-z0-9_'])|"
+    r"if(?![A-Za-z0-9_'])|match(?![A-Za-z0-9_'])|by(?![A-Za-z0-9_'])|show"
+    r"(?![A-Za-z0-9_']))"
+)
+
+
+def _desugar_pipelines(expr: str) -> str:
+    """Rewrite top-level `x |> f`, `f <| x`, `f $ x`, `x |>.g` as plain
+    applications so `mem1 |> fun _ => True` cannot hide a dropped argument.
+
+    Leading binders (`fun x => a |> f`) scope over the pipeline, so they are
+    left for the binder-aware callers to strip first.
+    """
+    s = _strip_outer_parens(expr)
+    if _PIPE_BINDER_START_RE.match(s):
+        return s
+    pos = _top_level_pipe_positions(s)
+    if not pos:
+        return s
+
+    def wrap(t: str) -> str:
+        t = _strip_outer_parens(t)
+        return t if re.fullmatch(_LEAN_NAME, t) else f"({t})"
+
+    back = [p for p in pos if p[1] in ("<|", "$")]
+    if back:
+        parts: list[str] = []
+        last = 0
+        for i, op in back:
+            parts.append(s[last:i])
+            last = i + len(op)
+        parts.append(s[last:])
+        res = wrap(parts[-1])
+        for f in reversed(parts[:-1]):
+            res = f"{wrap(f)} {wrap(res)}"
+        return res
+    res = ""
+    last = 0
+    first = True
+    prev_op = ""
+    for i, op in pos:
+        seg = s[last:i]
+        if first:
+            res = wrap(seg)
+            first = False
+        else:
+            res = (
+                f"{wrap(seg)} {wrap(res)}"
+                if prev_op == "|>"
+                else f"{wrap(res)}.{seg.strip()}"
+            )
+        prev_op = op
+        last = i + len(op)
+    seg = s[last:]
+    return (
+        f"{wrap(seg)} {wrap(res)}"
+        if prev_op == "|>"
+        else f"{wrap(res)}.{seg.strip()}"
+    )
+
+
 def _strip_binders_and_lets(expr: str) -> str:
     """Strip leading Lean `fun`/`λ`/`∀`/`forall`/`let`/`have` prefixes."""
     s = _strip_outer_parens(expr)
     while True:
-        s = _strip_outer_parens(s)
+        s = _desugar_pipelines(_strip_outer_parens(s))
         if re.match(r"^(?:fun\b|λ(?![A-Za-z0-9_']))", s):
             idx = _find_top_level_token(s, "=>")
             arrow_len = 2
@@ -4474,7 +4574,15 @@ def _split_top_level_args(expr: str) -> list[str]:
         cur.append(ch)
     if cur:
         parts.append("".join(cur))
-    return parts
+    # Collapse redundant nested parentheses (`((fun _ => True))` → `(fun …)`)
+    # so redex/helper detection cannot be dodged by extra parens.
+    norm: list[str] = []
+    for part in parts:
+        inner = _strip_outer_parens(part)
+        if inner != part and inner:
+            part = inner if re.fullmatch(_LEAN_NAME, inner) else f"({inner})"
+        norm.append(part)
+    return norm
 
 
 def _negation_inner(expr: str) -> str | None:
@@ -4681,6 +4789,10 @@ def _is_trivial_lean_expr(
             lhs = _normalize_ws(rel_parts[0])
             rhs = _normalize_ws(rel_parts[1])
             if lhs and lhs == rhs:
+                return True
+            # Propositional equality of two trivially-true sides
+            # (`(inv → True) = True`).
+            if op == "=" and rec(rel_parts[0]) and rec(rel_parts[1]):
                 return True
     # Beta redex `(fun x => body) arg` with trivial body.
     if s.startswith("("):
@@ -4889,7 +5001,7 @@ def _expr_constrains_var(
     """
     if depth > 20 or not var or var == "_" or var.startswith("_"):
         return False
-    s = _strip_outer_parens(expr)
+    s = _desugar_pipelines(expr)
     if not s:
         return False
     if _is_trivial_lean_expr(s, decl_bodies) or _is_trivially_false_lean_expr(
@@ -5534,6 +5646,26 @@ def _resolve_token_to_decls(
     return list(by_last.get(clean, ()))
 
 
+def _beta_reduce_text(lam: str, args: Sequence[str]) -> str | None:
+    """Textually beta-reduce `(fun p₁ … pₖ => body) a₁ … aₙ`, or `None`."""
+    params, body = _extract_lambda_params_and_body(lam)
+    if not params:
+        return None
+    out = body
+    for (pname, _ty), arg in zip(params, args):
+        if pname == "_":
+            continue
+        out = re.sub(
+            rf"{_LEAN_NB}{re.escape(pname)}{_LEAN_NA}",
+            lambda _m, a=arg: f"({a})",
+            out,
+        )
+    extra = list(args[len(params) :])
+    if len(args) < len(params):
+        return None
+    return f"({out}) {' '.join(extra)}".strip() if extra else out
+
+
 def _asserted_symbols_in_expr(
     expr: str,
     by_full: dict[str, _LeanDeclInfo],
@@ -5557,6 +5689,31 @@ def _asserted_symbols_in_expr(
         return _asserted_symbols_in_expr(
             e, by_full, by_last, depth=depth + 1, seen=next_seen
         )
+
+    # A trivially-true subformula asserts nothing, whatever it mentions
+    # (`HEq (inv 0) (inv 0)`, `(inv ↔ inv)`, `(inv → True) = True`).
+    local_bodies = {n: d.body for n, d in by_full.items() if d.body}
+    for n, d in list(by_full.items()):
+        if d.body:
+            local_bodies.setdefault(d.short_name, d.body)
+    if _is_trivial_lean_expr(s, local_bodies):
+        return set()
+    # `X = True` / `True = X` asserts exactly `X`.
+    eq_parts = _split_top_level_op(s, "=")
+    if len(eq_parts) == 2:
+        for a, b in ((eq_parts[0], eq_parts[1]), (eq_parts[1], eq_parts[0])):
+            if _normalize_ws(b) in ("True", "_root_.True"):
+                return rec(a)
+    # Beta redex `(fun x => body) arg`: substitute and re-analyze, so a
+    # binder that discards its argument (`(fun _ => True) inv`) drops it.
+    redex_args = _split_top_level_args(s)
+    if len(redex_args) >= 2 and re.match(
+        r"^\(\s*(?:fun(?![A-Za-z0-9_'])|λ)", redex_args[0]
+    ):
+        reduced = _beta_reduce_text(redex_args[0], redex_args[1:])
+        if reduced is not None:
+            return rec(reduced)
+        return set()
 
     # Strip `∃ x, body` (witnessing an obligation asserts its body).
     ex_m = re.match(r"^(?:∃!?|exists(?![A-Za-z0-9_']))", s)
@@ -7038,6 +7195,21 @@ def _run_standalone_cli(args: argparse.Namespace, anneal_root: Path) -> int:
     needs_lean = (
         args.positive_witness is not None or args.negative_refute is not None
     )
+    if (
+        args.positive_witness is not None
+        and args.negative_refute is not None
+        and (args.spec_pre is None or args.spec_post is None)
+    ):
+        # Without a shared origin lock the two polarities may witness two
+        # unrelated contracts (positive on `pre₁/post₁`, refutation of a
+        # strawman `pre₂/post₂`), so a combined `ok: true` would be vacuous.
+        print(
+            "audit_spec: error: combining --positive-witness with "
+            "--negative-refute requires --spec-pre and --spec-post "
+            "(<Decl>@<Module>) locking both polarities to one contract",
+            file=sys.stderr,
+        )
+        return 2
     if (
         not needs_lean
         and any(
