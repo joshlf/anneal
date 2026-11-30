@@ -120,6 +120,9 @@ def EnvSnapshot.ofEntries
     extraNames := extraNames
   }
 
+def isAsciiDigit (c : Char) : Bool :=
+  c.toNat >= '0'.toNat && c.toNat <= '9'.toNat
+
 def hasSubstr (s sub : String) : Bool :=
   !sub.isEmpty && (s.splitOn sub).length > 1
 
@@ -136,6 +139,36 @@ def flattenedSegments (n : Name) : List String :=
     | .str p s, acc => go p (s.splitOn "." ++ acc)
     | .num p k, acc => go p (toString k :: acc)
   go n []
+
+/-- Canonicalized flattened segments of `n`: splits every component on `.`,
+strips a leading `_private.<mod...>.<digits>.` prefix if present, and drops
+any trailing `_@.*` macro-scope suffix. Catches escaped single-component
+names such as `«Bool.true._@.Mod.1»` and `«_private.Mod.0.Bool»`. -/
+def canonicalizedFlatSegments (n : Name) : List String :=
+  let stripPrivate (segs : List String) : List String :=
+    match segs with
+    | "_private" :: rest =>
+      let rec afterDigits : List String → List String
+        | [] => segs
+        | s :: tail =>
+          if !s.isEmpty && s.toList.all isAsciiDigit then tail
+          else afterDigits tail
+      afterDigits rest
+    | _ => segs
+  (stripPrivate (flattenedSegments n)).takeWhile (· != "_@")
+
+/-- True if `c` is a structure projection function: a definition whose body,
+under its leading lambdas, is a primitive `Expr.proj`. -/
+def isProjectionFn (snap : EnvSnapshot) (c : Name) : Bool :=
+  match snap.lookup c with
+  | some (.defnInfo dv) =>
+    let rec body : Expr → Nat → Bool
+      | .lam _ _ b _, k + 1 => body b k
+      | .mdata _ b, k + 1 => body b k
+      | .proj .., _ => true
+      | _, _ => false
+    body dv.value 64
+  | _ => false
 
 /-- True if `n` uses the reserved `_nested` auxiliary namespace either as a
 structural component or inside an escaped dotted component such as
@@ -462,15 +495,40 @@ def isFlattenedBoolCtorCollision (n : Name) : Bool :=
     | "false" :: "Bool" :: _ => !isNestedBoolCtorName n
     | _ => false
 
-/-- True if `n` carries macro scopes that pretty-printers erase down to a
-name colliding with `Bool`, `Bool.true`, or `Bool.false` (rendered as
-`Bool.true✝`, `Bool.false✝`, or `Bool✝`). -/
+/-- True if flattened segments `segs` denote `Bool` or end in `Bool.true` /
+`Bool.false`. -/
+def flatSegmentsCollideWithBool (segs : List String) : Bool :=
+  segs == ["Bool"] ||
+    match segs.reverse with
+    | "true" :: "Bool" :: _ => true
+    | "false" :: "Bool" :: _ => true
+    | _ => false
+
+/-- True if `n` carries macro scopes (either structural `_@` components or
+an escaped dotted `._@.` segment) that erase down to a name colliding with
+`Bool`, `Bool.true`, or `Bool.false`. -/
 def isMacroScopedBoolTrueShadow (n : Name) : Bool :=
-  n.hasMacroScopes &&
+  (n.hasMacroScopes &&
     (let e := privateToUserName n.eraseMacroScopes
      e == ``Bool || e == ``Bool.true || e == ``Bool.false ||
        isNestedBoolCtorName e ||
-       hasDottedBoolComponent e || isFlattenedBoolCtorCollision e)
+       hasDottedBoolComponent e || isFlattenedBoolCtorCollision e)) ||
+  ((flattenedSegments n).contains "_@" &&
+    flatSegmentsCollideWithBool (canonicalizedFlatSegments n))
+
+/-- True if `n` is a private declaration (either structural `_private` or
+escaped single-component `«_private.Mod.0.Bool...»`) that shadows `Bool`,
+`Bool.true`, or `Bool.false`. -/
+def isPrivateBoolTrueShadow (n : Name) : Bool :=
+  if isPrivateName n then
+    let u := privateToUserName n
+    u == ``Bool || u == ``Bool.true || u == ``Bool.false ||
+      isNestedBoolCtorName u || hasDottedBoolComponent u ||
+      isFlattenedBoolCtorCollision u ||
+      flatSegmentsCollideWithBool (canonicalizedFlatSegments n)
+  else
+    (flattenedSegments n).head? == some "_private" &&
+      flatSegmentsCollideWithBool (canonicalizedFlatSegments n)
 
 /-- Validate canonical `Bool` / `Bool.false` / `Bool.true` inside one snapshot
 and check for any colliding/shadowing constants. If `isTargetReplay` is true,
@@ -593,14 +651,11 @@ def checkBoolTrueInSnapshot (snap : EnvSnapshot)
     if isMacroScopedBoolTrueShadow n then
       vs := pushV "v1BoolTrueMacroScopedShadow" n
         s!"macro-scoped declaration {n} erases to a Bool/Bool.true/Bool.false shadow" vs
-    if isPrivateName n then
+    if isPrivateBoolTrueShadow n then
       let u := privateToUserName n
-      if u == ``Bool || u == ``Bool.true || u == ``Bool.false ||
-          isNestedBoolCtorName u || hasDottedBoolComponent u ||
-          isFlattenedBoolCtorCollision u then
-        vs := pushV "v1BoolTruePrivateShadow" n
-          s!"private declaration {n} shadows Bool/Bool.true/Bool.false (user name {u})" vs
-    else if orig != some `Init.Prelude && isNestedBoolCtorName n then
+      vs := pushV "v1BoolTruePrivateShadow" n
+        s!"private declaration {n} shadows Bool/Bool.true/Bool.false (user name {u})" vs
+    else if !isPrivateName n && orig != some `Init.Prelude && isNestedBoolCtorName n then
       vs := pushV "v1BoolTrueNamespaceShadow" n
         s!"nested namespace declaration {n} shadows Bool.true/Bool.false" vs
 
@@ -612,9 +667,7 @@ def checkBoolTrueInSnapshot (snap : EnvSnapshot)
          hasDottedBoolComponent n ||
          isFlattenedBoolCtorCollision u ||
          isMacroScopedBoolTrueShadow n ||
-         (isPrivateName n &&
-           (u == ``Bool || u == ``Bool.true || u == ``Bool.false ||
-            isNestedBoolCtorName u || hasDottedBoolComponent u)) ||
+         isPrivateBoolTrueShadow n ||
          isNestedBoolCtorName n) then
       vs := pushV "v1BoolTrueExtraNameShadow" n
         s!"extra compiler constant {n} collides with Bool/Bool.true/Bool.false" vs
@@ -708,37 +761,74 @@ def checkExprProjections (snap : EnvSnapshot) (declName : Name)
       Array ProtoViolation :=
     arr.push { vector := .v2NestedInductiveProj, tag, decl := declName, detail }
 
-  -- Probe the root expression once via `whnfClosure` so a top-level call such
-  -- as `helper (BoxB.mk 0)` exposes any malformed `Expr.proj` inside `helper`.
-  match whnfClosure snap rootExpr [] [] 256 with
-  | .badProj tag detail => vs := pushV tag detail vs
-  | _ => pure ()
+  let isProjTarget (c : Name) : Bool :=
+    projCarryingDefs.contains c || isProjectionFn snap c
+
+  -- Peel leading `.lam` binders (pushing `none` onto `rootEnv`) and probe via
+  -- `whnfClosure` when `rootBody` mentions a `proj`-carrying helper or `.proj`
+  -- so function-body calls like `fun n => let y := BoxB.mk n; wrapHelper y`
+  -- or `fun n => ((fun f => f) projHelper) (BoxB.mk n)` expose bad projections
+  -- in one pass without slowing down unrelated proof terms.
+  let hasProj := (rootExpr.find? fun | .proj .. => true | _ => false).isSome
+  let mut rootBody := rootExpr
+  let mut rootEnv : List (Option WClosure) := []
+  for _ in [0 : 64] do
+    match rootBody.consumeMData with
+    | .lam _ _ b _ =>
+      rootEnv := none :: rootEnv
+      rootBody := b
+    | _ => break
+  let shouldProbeRoot := hasProj ||
+    rootBody.getUsedConstants.any isProjTarget
+  if shouldProbeRoot then
+    match whnfClosure snap rootBody rootEnv [] 256 with
+    | .badProj tag detail => vs := pushV tag detail vs
+    | _ => pure ()
 
   -- Fast compiled short-circuit: only run the full contextual `let`/beta walk
   -- when `rootExpr` syntactically contains an `Expr.proj`. When `rootExpr` has
-  -- no syntactic `.proj`, probe any direct call to a `projCarryingDefs` helper
-  -- applied to a constructor / redex argument via compiled `Expr.forEach'`.
-  let hasProj := (rootExpr.find? fun | .proj .. => true | _ => false).isSome
+  -- no syntactic `.proj`, probe any direct call, over-applied lambda redex,
+  -- or `let`-bound helper call involving a `proj`-carrying definition via
+  -- compiled `Expr.forEach'`.
   if !hasProj then
-    if !projCarryingDefs.isEmpty then
+    if !projCarryingDefs.isEmpty || shouldProbeRoot then
       let helperBad : Array (String × String) := runST fun σ => do
         let ref : ST.Ref σ (Array (String × String)) ← ST.mkRef #[]
         rootExpr.forEach' (ω := σ) (m := ST σ) fun sub => do
+          let mut probe := false
           if sub.isApp then
-            if let .const c _ := sub.getAppFn.consumeMData then
-              if projCarryingDefs.contains c then
-                let hasCtorArg := sub.getAppArgs.any fun a =>
+            match sub.getAppFn.consumeMData with
+            | .const c _ =>
+              if isProjTarget c then
+                probe := sub.getAppArgs.any fun a =>
                   match a.getAppFn.consumeMData with
                   | .const k _ =>
                     match snap.lookup k with
-                    | some (.ctorInfo _) => true
+                    | some (.ctorInfo _) | some (.defnInfo _) => true
                     | _ => false
-                  | .letE .. | .lam .. => true
+                  | .letE .. | .lam .. | .proj .. => true
                   | _ => false
-                if hasCtorArg then
-                  match whnfClosure snap sub [] [] 256 with
-                  | .badProj tag detail => ref.modify (·.push (tag, detail))
-                  | _ => pure ()
+            | .lam .. =>
+              probe := sub.getAppArgs.any fun a =>
+                match a.getAppFn.consumeMData with
+                | .const k _ => isProjTarget k
+                | _ => false
+            | _ => pure ()
+          else if sub.isLet then
+            let mut inner := sub
+            for _ in [0 : 16] do
+              match inner.consumeMData with
+              | .letE _ _ _ b _ => inner := b
+              | _ => break
+            if inner.isApp then
+              match inner.getAppFn.consumeMData with
+              | .const c _ => probe := isProjTarget c
+              | .lam .. => probe := true
+              | _ => pure ()
+          if probe then
+            match whnfClosure snap sub [] [] 256 with
+            | .badProj tag detail => ref.modify (·.push (tag, detail))
+            | _ => pure ()
           pure true
         ref.get
       for (tag, detail) in helperBad do
@@ -852,17 +942,20 @@ def checkExprProjections (snap : EnvSnapshot) (declName : Name)
               | _ => break
             if argIdx < appArgs.size then
               let remExpr := mkAppN lamCur (appArgs.extract argIdx appArgs.size)
-              -- If the over-applied body is a `proj`-carrying helper call,
-              -- probe it immediately before continuing into `lamCur`.
-              if let .const c _ := lamCur.getAppFn.consumeMData then
-                if projCarryingDefs.contains c then
-                  match whnfClosure snap remExpr bEnv [] 256 with
-                  | .badProj tag detail => vs := pushV tag detail vs
-                  | _ => pure ()
+              -- If the over-applied body is a `proj`-carrying helper call or
+              -- a bound variable / redex returning one, probe it immediately.
+              let probeOverApp := match lamCur.getAppFn.consumeMData with
+                | .const c _ => isProjTarget c
+                | .bvar _ | .letE .. | .proj .. => true
+                | _ => false
+              if probeOverApp then
+                match whnfClosure snap remExpr bEnv [] 256 with
+                | .badProj tag detail => vs := pushV tag detail vs
+                | _ => pure ()
             let (s', st') := pushChild lamCur bEnv bSid bMin false seen stack
             seen := s'; stack := st'
           | .const c _ =>
-            if projCarryingDefs.contains c then
+            if isProjTarget c then
               match whnfClosure snap cur env [] 256 with
               | .badProj tag detail => vs := pushV tag detail vs
               | _ => pure ()
@@ -937,13 +1030,14 @@ def nestedContainersOf (snap : EnvSnapshot) (allInds : List Name)
     | [] => finished := true; break
     | cur :: rest =>
       stack := rest
+      let shouldNorm := cur.isApp || cur.isLet
       let candidates : List Expr :=
-        if cur.isApp then
+        if shouldNorm then
           match whnfLite snap cur 128 with
           | none => []
           | some norm => if norm == cur then [cur] else [cur, norm]
         else []
-      if cur.isApp && candidates.isEmpty then
+      if shouldNorm && candidates.isEmpty then
         return none
       for cand in candidates do
         if cand.isApp then
@@ -988,15 +1082,26 @@ def checkNestedInductiveAndProjIntegrity (snap : EnvSnapshot)
       (arr : Array ProtoViolation) : Array ProtoViolation :=
     arr.push { vector := .v2NestedInductiveProj, tag, decl, detail }
 
-  -- Precompute target definitions whose bodies directly contain `Expr.proj`
-  -- using compiled `Expr.find?` so calls to helper projections inside lambdas
-  -- are probed without slowing down unrelated proofs.
+  -- Precompute target definitions whose bodies contain `Expr.proj` (and up to
+  -- 6-hop transitive wrappers within `targetDecls`) using compiled
+  -- `Expr.find?` and `Expr.getUsedConstants` so multi-hop helper projections
+  -- inside lambdas are probed without slowing down unrelated proofs.
   let hasProjFast (e : Expr) : Bool :=
     (e.find? fun | .proj .. => true | _ => false).isSome
   let mut projDefs : NameSet := {}
+  let mut defValues : Array (Name × Expr) := #[]
   for (n, ci, _) in snap.targetDecls do
     if let .defnInfo dv := ci then
+      defValues := defValues.push (n, dv.value)
       if hasProjFast dv.value then projDefs := projDefs.insert n
+  for _ in [0 : 6] do
+    let mut changed := false
+    for (n, val) in defValues do
+      if !projDefs.contains n &&
+          val.getUsedConstants.any (projDefs.contains ·) then
+        projDefs := projDefs.insert n
+        changed := true
+    if !changed then break
 
   for (n, ci, _) in snap.targetDecls do
     match ci with
@@ -1171,64 +1276,153 @@ def levelHasImaxZero : Level → Bool
       levelHasImaxZero a || levelHasImaxZero b
   | _ => false
 
-/-- Check whether any `Level` occurring inside `rootExpr` contains an
-unnormalized `Level.imax` with a zero argument (fuel-bounded DAG walk). -/
-def exprHasImaxZero (rootExpr : Expr) (fuel : Nat := 50000) : Option Bool := Id.run do
-  let mut seen : Std.HashSet Expr := {}
-  let mut stack : List Expr := [rootExpr]
+/-- True if `l` mentions any universe parameter outside `allowed`. -/
+def levelHasUndeclaredParam (allowed : List Name) : Level → Bool
+  | .param p => !allowed.contains p
+  | .succ inner => levelHasUndeclaredParam allowed inner
+  | .max a b | .imax a b =>
+    levelHasUndeclaredParam allowed a || levelHasUndeclaredParam allowed b
+  | _ => false
+
+/-- Compiled fast check: true if any `Level` inside `e` references a universe
+parameter not listed in `allowed`. -/
+def exprHasUndeclaredLevelParamFast (allowed : List Name) (e : Expr) : Bool :=
+  (e.find? fun
+    | .sort l => levelHasUndeclaredParam allowed l
+    | .const _ us => us.any (levelHasUndeclaredParam allowed)
+    | _ => false).isSome
+
+/-- Purely syntactic level-parameter substitution using raw `Level` constructors
+(never calling `mkLevelMax` / `mkLevelIMax` normalization, so unnormalized
+`imax 0 u` and `max 0 u` remain visible after unfolding a type alias). -/
+def substLevelSyntactic (sub : List (Name × Level)) : Level → Level
+  | .zero => .zero
+  | .succ l => .succ (substLevelSyntactic sub l)
+  | .max a b => .max (substLevelSyntactic sub a) (substLevelSyntactic sub b)
+  | .imax a b => .imax (substLevelSyntactic sub a) (substLevelSyntactic sub b)
+  | .param p =>
+    match sub.find? (fun (k, _) => k == p) with
+    | some (_, v) => v
+    | none => .param p
+  | l => l
+
+/-- True if `l` syntactically contains any `Level.imax` node. -/
+def levelContainsAnyImax : Level → Bool
+  | .succ inner => levelContainsAnyImax inner
+  | .max a b => levelContainsAnyImax a || levelContainsAnyImax b
+  | .imax .. => true
+  | _ => false
+
+/-- Compiled fast check: true if `e` syntactically contains any `Level.imax`. -/
+def exprContainsAnyImaxFast (e : Expr) : Bool :=
+  (e.find? fun
+    | .sort l => levelContainsAnyImax l
+    | .const _ us => us.any levelContainsAnyImax
+    | _ => false).isSome
+
+/-- Reverse BFS over a `Name → Array Name` adjacency table (fuel-bounded). -/
+def reverseReachableNames (revGraph : Std.HashMap Name (Array Name))
+    (seeds : Array Name) (fuel : Nat := 200000) : NameSet := Id.run do
+  let mut visited : NameSet := {}
+  let mut pending : List Name := []
+  for s in seeds do
+    unless visited.contains s do
+      visited := visited.insert s
+      pending := s :: pending
+  for _ in [0 : fuel] do
+    match pending with
+    | [] => break
+    | cur :: rest =>
+      pending := rest
+      if let some parents := revGraph[cur]? then
+        for p in parents do
+          unless visited.contains p do
+            visited := visited.insert p
+            pending := p :: pending
+  return visited
+
+/-- Check whether any `Level` occurring inside `rootExpr` (including behind
+`.defnInfo` type aliases in `unfoldSet` with purely syntactic level
+substitution) contains an unnormalized `Level.imax` with a zero argument
+(fuel-bounded DAG walk). -/
+def exprHasImaxZero (snap : EnvSnapshot) (rootExpr : Expr)
+    (fuel : Nat := 50000) (unfoldSet : NameSet := {}) : Option Bool := Id.run do
+  let mut seen : Std.HashSet (Expr × List (Name × Level)) := {}
+  let mut seenDefs : Std.HashSet (Name × List Level) := {}
+  let mut stack : List (Expr × List (Name × Level)) := [(rootExpr, [])]
   for _ in [0 : fuel] do
     match stack with
     | [] => return some false
-    | cur :: rest =>
+    | (cur, sub) :: rest =>
       stack := rest
-      if seen.contains cur then continue
-      seen := seen.insert cur
+      if seen.contains (cur, sub) then continue
+      seen := seen.insert (cur, sub)
       match cur with
-      | .sort l => if levelHasImaxZero l then return some true
-      | .const _ us => if us.any levelHasImaxZero then return some true
-      | .app f a => stack := f :: a :: stack
-      | .lam _ t b _ => stack := t :: b :: stack
-      | .forallE _ t b _ => stack := t :: b :: stack
-      | .letE _ t v b _ => stack := t :: v :: b :: stack
-      | .mdata _ b => stack := b :: stack
-      | .proj _ _ s => stack := s :: stack
+      | .sort l =>
+        if levelHasImaxZero (substLevelSyntactic sub l) then return some true
+      | .const c us =>
+        let us' := us.map (substLevelSyntactic sub)
+        if us'.any levelHasImaxZero then return some true
+        if unfoldSet.contains c then
+          if let some (.defnInfo dv) := snap.lookup c then
+            if dv.levelParams.length == us'.length &&
+                !seenDefs.contains (c, us') then
+              seenDefs := seenDefs.insert (c, us')
+              stack := (dv.value, dv.levelParams.zip us') :: stack
+      | .app f a => stack := (f, sub) :: (a, sub) :: stack
+      | .lam _ t b _ => stack := (t, sub) :: (b, sub) :: stack
+      | .forallE _ t b _ => stack := (t, sub) :: (b, sub) :: stack
+      | .letE _ t v b _ => stack := (t, sub) :: (v, sub) :: (b, sub) :: stack
+      | .mdata _ b => stack := (b, sub) :: stack
+      | .proj _ _ s => stack := (s, sub) :: stack
       | _ => pure ()
   return none
 
 /-- Check every occurrence of any mutual inductive `c ∈ allInds` inside
-`argType` has exact syntactic universe levels `expectedUs` (total, fuel-bounded
-DAG walk). -/
-def checkArgInductiveLevels (declName : Name) (allInds : List Name)
-    (expectedUs : List Level) (argType : Expr) (fuel : Nat := 50000)
-    (tag : String := "v4CtorArgInductNonCanonicalLevels") :
+`argType` (including behind `.defnInfo` type aliases in `unfoldSet` with
+purely syntactic level substitution) has exact syntactic universe levels
+`expectedUs` (total, fuel-bounded DAG walk). -/
+def checkArgInductiveLevels (snap : EnvSnapshot) (declName : Name)
+    (allInds : List Name) (expectedUs : List Level) (argType : Expr)
+    (fuel : Nat := 50000)
+    (tag : String := "v4CtorArgInductNonCanonicalLevels")
+    (unfoldSet : NameSet := {}) :
     Array ProtoViolation := Id.run do
   let mut vs : Array ProtoViolation := #[]
-  let mut seen : Std.HashSet Expr := {}
-  let mut stack : List Expr := [argType]
+  let mut seen : Std.HashSet (Expr × List (Name × Level)) := {}
+  let mut seenDefs : Std.HashSet (Name × List Level) := {}
+  let mut stack : List (Expr × List (Name × Level)) := [(argType, [])]
   let mut finished := false
   for _ in [0 : fuel] do
     match stack with
     | [] => finished := true; break
-    | cur :: rest =>
+    | (cur, sub) :: rest =>
       stack := rest
-      if seen.contains cur then continue
-      seen := seen.insert cur
+      if seen.contains (cur, sub) then continue
+      seen := seen.insert (cur, sub)
       match cur with
       | .const c us =>
-        if allInds.contains c && us != expectedUs then
+        let us' := us.map (substLevelSyntactic sub)
+        if allInds.contains c && us' != expectedUs then
           vs := vs.push {
             vector := .v4CtorReturnLevels
             tag := tag
             decl := declName
-            detail := s!"inductive {c} in ctor type uses {us}, expected \
+            detail := s!"inductive {c} in ctor type uses {us'}, expected \
               {expectedUs}"
           }
-      | .app f a => stack := f :: a :: stack
-      | .lam _ t b _ => stack := t :: b :: stack
-      | .forallE _ t b _ => stack := t :: b :: stack
-      | .letE _ t v b _ => stack := t :: v :: b :: stack
-      | .mdata _ b => stack := b :: stack
-      | .proj _ _ s => stack := s :: stack
+        else if unfoldSet.contains c then
+          if let some (.defnInfo dv) := snap.lookup c then
+            if dv.levelParams.length == us'.length &&
+                !seenDefs.contains (c, us') then
+              seenDefs := seenDefs.insert (c, us')
+              stack := (dv.value, dv.levelParams.zip us') :: stack
+      | .app f a => stack := (f, sub) :: (a, sub) :: stack
+      | .lam _ t b _ => stack := (t, sub) :: (b, sub) :: stack
+      | .forallE _ t b _ => stack := (t, sub) :: (b, sub) :: stack
+      | .letE _ t v b _ => stack := (t, sub) :: (v, sub) :: (b, sub) :: stack
+      | .mdata _ b => stack := (b, sub) :: stack
+      | .proj _ _ s => stack := (s, sub) :: stack
       | _ => pure ()
   if !finished then
     vs := vs.push {
@@ -1240,9 +1434,9 @@ def checkArgInductiveLevels (declName : Name) (allInds : List Name)
   return vs
 
 /-- Check canonical syntactic constructor return-type universe levels, mutual
-recursive argument occurrences, and unnormalized `imax` with zero arguments in
-inductive parameter/index binders, inductive sorts, and constructor argument
-and return types. -/
+recursive argument occurrences, undeclared/duplicate universe parameters, and
+unnormalized `imax` with zero arguments in inductive parameter/index binders,
+inductive sorts, and constructor argument and return types. -/
 def checkCtorReturnLevels (snap : EnvSnapshot) (fuel : Nat := 50000) :
     Array ProtoViolation := Id.run do
   let mut vs : Array ProtoViolation := #[]
@@ -1250,7 +1444,38 @@ def checkCtorReturnLevels (snap : EnvSnapshot) (fuel : Nat := 50000) :
       (arr : Array ProtoViolation) : Array ProtoViolation :=
     arr.push { vector := .v4CtorReturnLevels, tag, decl, detail }
 
-  for (_, ci, _) in snap.targetDecls do
+  -- Build a single reverse dependency graph over target `.defnInfo`s and the
+  -- exact set of target `.defnInfo`s that transitively mention any `Level.imax`
+  -- so type-alias unfolding skips unrelated semantics definitions in O(1).
+  let mut revGraph : Std.HashMap Name (Array Name) := {}
+  let mut imaxSeeds : Array Name := #[]
+  for (n, ci, _) in snap.targetDecls do
+    if let .defnInfo dv := ci then
+      if exprContainsAnyImaxFast dv.value then
+        imaxSeeds := imaxSeeds.push n
+      for dep in dv.value.getUsedConstants do
+        let prev := revGraph[dep]?.getD #[]
+        revGraph := revGraph.insert dep (prev.push n)
+  let imaxUnfoldSet := reverseReachableNames revGraph imaxSeeds
+
+  for (n, ci, _) in snap.targetDecls do
+    let lps := ci.levelParams
+    if lps.eraseDups.length != lps.length then
+      vs := pushV "v4DuplicateLevelParams" n
+        s!"declaration {n} repeats a universe parameter in {lps}" vs
+    if exprHasUndeclaredLevelParamFast lps ci.type then
+      vs := pushV "v4UndeclaredLevelParam" n
+        s!"declaration {n} type mentions a universe param outside {lps}" vs
+    if let some val := ci.value? (allowOpaque := true) then
+      if exprHasUndeclaredLevelParamFast lps val then
+        vs := pushV "v4UndeclaredLevelParam" n
+          s!"declaration {n} value mentions a universe param outside {lps}" vs
+    if let .recInfo rv := ci then
+      for r in rv.rules do
+        if exprHasUndeclaredLevelParamFast lps r.rhs then
+          vs := pushV "v4UndeclaredLevelParam" n
+            s!"recursor {n} rule for {r.ctor} mentions a universe param \
+              outside {lps}" vs
     match ci with
     | .ctorInfo cv =>
       let expectedUs := cv.levelParams.map Level.param
@@ -1258,6 +1483,7 @@ def checkCtorReturnLevels (snap : EnvSnapshot) (fuel : Nat := 50000) :
         | some (.inductInfo iv) =>
           if iv.all.contains cv.induct then iv.all else cv.induct :: iv.all
         | _ => [cv.induct]
+      let blockUnfoldSet := reverseReachableNames revGraph allInds.toArray
       -- The constructor must be polymorphic over exactly the universe
       -- parameter list its inductive declares (same names, same order).
       if let some (.inductInfo iv) := snap.lookup cv.induct then
@@ -1273,8 +1499,9 @@ def checkCtorReturnLevels (snap : EnvSnapshot) (fuel : Nat := 50000) :
         vs := pushV "v4CtorTelescopeShort" cv.name msg vs
       | some (.ok (argTys, retExpr)) =>
         for ty in argTys do
-          vs := vs ++ checkArgInductiveLevels cv.name allInds expectedUs ty fuel
-          match exprHasImaxZero ty fuel with
+          vs := vs ++ checkArgInductiveLevels snap cv.name allInds expectedUs
+            ty fuel (unfoldSet := blockUnfoldSet)
+          match exprHasImaxZero snap ty fuel (unfoldSet := imaxUnfoldSet) with
           | none =>
             vs := pushV "auditFuelExhausted" cv.name
               "exprHasImaxZero exhausted fuel on ctor arg type" vs
@@ -1290,8 +1517,9 @@ def checkCtorReturnLevels (snap : EnvSnapshot) (fuel : Nat := 50000) :
           -- Occurrences of the block inside return-type arguments (params
           -- and indices) must use the canonical level list as well.
           for ra in retArgs do
-            vs := vs ++ checkArgInductiveLevels cv.name allInds expectedUs ra
-              fuel (tag := "v4CtorReturnArgInductNonCanonicalLevels")
+            vs := vs ++ checkArgInductiveLevels snap cv.name allInds expectedUs
+              ra fuel (tag := "v4CtorReturnArgInductNonCanonicalLevels")
+              (unfoldSet := blockUnfoldSet)
           match headFn with
           | .const headName us =>
             if headName != cv.induct then
@@ -1303,7 +1531,7 @@ def checkCtorReturnLevels (snap : EnvSnapshot) (fuel : Nat := 50000) :
           | _ =>
             vs := pushV "v4CtorReturnNotConst" cv.name
               "ctor return head is not a constant application" vs
-        match exprHasImaxZero retExpr fuel with
+        match exprHasImaxZero snap retExpr fuel (unfoldSet := imaxUnfoldSet) with
         | none =>
           vs := pushV "auditFuelExhausted" cv.name
             "exprHasImaxZero exhausted fuel on ctor return type" vs
@@ -1323,7 +1551,7 @@ def checkCtorReturnLevels (snap : EnvSnapshot) (fuel : Nat := 50000) :
         vs := pushV "v4InductTelescopeShort" iv.name msg vs
       | some (.ok (paramTys, sortExpr)) =>
         for pty in paramTys do
-          match exprHasImaxZero pty fuel with
+          match exprHasImaxZero snap pty fuel (unfoldSet := imaxUnfoldSet) with
           | none =>
             vs := pushV "auditFuelExhausted" iv.name
               "exprHasImaxZero exhausted fuel on inductive param/index type" vs
@@ -1346,9 +1574,6 @@ def checkCtorReturnLevels (snap : EnvSnapshot) (fuel : Nat := 50000) :
   return vs
 
 /-! ## V5: Canonical Literal Validators (Lean Prototype) -/
-
-def isAsciiDigit (c : Char) : Bool :=
-  c.toNat >= '0'.toNat && c.toNat <= '9'.toNat
 
 /-- Strict canonical ASCII natural literal grammar: `"0"` or `[1-9][0-9]*`.
 Rejects underscores (`"1_0"`), leading zeros (`"010"`), signs, whitespace, and
@@ -1391,6 +1616,8 @@ def validateJsonStringEscapes (raw : String) : Except String Unit := Id.run do
   for _ in [0 : n + 1] do
     if i >= n then break
     let c := cs[i]!
+    if c.toNat == 0x0085 || c.toNat == 0x2028 || c.toNat == 0x2029 then
+      return .error s!"v5RawUnicodeLineSeparator at offset {i}"
     if !inStr then
       if c == doubleQuoteChar then inStr := true
       i := i + 1
@@ -1779,12 +2006,18 @@ spoofs like `Spoof.noConfusion` are always resolved. Authored declarations
 that cannot be resolved are returned separately so the audit fails closed. -/
 def resolveAuthoredSpecDefs (snap : EnvSnapshot)
     (userDecls : Array UserDeclEntry) : ResolvedSpecDefs := Id.run do
+  -- Index `snap.targetDecls` only (never fall back to `baseEnv` via
+  -- `snap.lookup`), so an authored declaration missing from the target
+  -- module cannot silently resolve against a same-named base constant.
+  let mut targetMap : Std.HashMap Name ConstantInfo := {}
+  for (n, ci, _) in snap.targetDecls do
+    targetMap := targetMap.insert n ci
   let mut out : ResolvedSpecDefs := {}
   for ud in userDecls do
     if !isAuthoredSpecDefKind ud.kind then continue
     let mut matched := false
     if !ud.isPrivate then
-      if let some ci := snap.lookup ud.name then
+      if let some ci := targetMap[ud.name]? then
         out := { out with resolved := out.resolved.push (ud, ud.name, ci) }
         matched := true
     if !matched then
@@ -1848,26 +2081,48 @@ def bvarEssentiallyUsed : Expr → Nat → Bool
   | .proj _ _ s, idx => bvarEssentiallyUsed s idx
   | _, _ => false
 
-/-- Peel leading `.lam` binders whose bound variable is not essentially used,
-lowering remaining loose bound variables by instantiating the unused binder
-with `Unit.unit` (total, fuel-bounded). -/
-def stripUnusedLams (e : Expr) (fuel : Nat := 64) : Option Expr :=
-  match fuel with
-  | 0 => none
-  | k + 1 =>
-    match e with
-    | .lam _ _ b _ =>
-      if !bvarEssentiallyUsed b 0 then
-        stripUnusedLams (b.instantiate1 (.const ``Unit.unit [])) k
-      else some e
-    | _ => some e
+/-- Peel exactly `count` leading `.lam` binders whose bound variables are not
+essentially used in the body (ignoring dependencies solely between the stripped
+binders' own types, such as `Eq.rec`'s `fun x (h : a = x) => Prop` or
+`Subtype`'s `fun val (_ : P val) => True`), preserving any remaining
+return-value lambdas so over-applied eliminators can beta-reduce trailing
+arguments. -/
+def stripExactUnusedLams (e : Expr) (count : Nat) : Option Expr :=
+  let rec peel (cur : Expr) : Nat → Option Expr
+    | 0 => some cur
+    | r + 1 =>
+      match cur with
+      | .lam _ _ b _ => peel b r
+      | _ => none
+  match peel e count with
+  | none => none
+  | some body =>
+    let anyUsed := (List.range count).any (fun i => bvarEssentiallyUsed body i)
+    if anyUsed then none
+    else
+      let rec lower (cur : Expr) : Nat → Expr
+        | 0 => cur
+        | r + 1 => lower (cur.instantiate1 (.const ``Unit.unit [])) r
+      some (lower body count)
+
+/-- Count leading `.forallE` binders (looking through `.mdata`). -/
+def countLeadingForalls (e : Expr) (fuel : Nat := 64) : Option Nat :=
+  let rec go (cur : Expr) (acc : Nat) : Nat → Option Nat
+    | 0 => none
+    | k + 1 =>
+      match cur with
+      | .mdata _ inner => go inner acc k
+      | .forallE _ _ b _ => go b (acc + 1) k
+      | _ => some acc
+  go e 0 fuel
 
 /-- Recursor-like eliminator applications that `reduceForVacuity` may collapse:
-`I.rec`, `I.recOn`, and `I.casesOn`, described by the argument positions of
-their motives and minor premises (taken from the recursor `I.rec`). -/
+`I.rec`, `I.recOn`, and `I.casesOn`, recording `(argIndex, binderArity)` for
+each motive and minor premise so over-applied eliminators preserve return-type
+lambdas. -/
 structure ElimLayout where
-  motives : Array Nat
-  minors : Array Nat
+  motives : Array (Nat × Nat)
+  minors : Array (Nat × Nat)
   arity : Nat
 
 /-- Argument layout of `c` if it is `I.rec`, `I.recOn`, or `I.casesOn` for an
@@ -1882,52 +2137,67 @@ def elimLayout? (snap : EnvSnapshot) (c : Name) : Option ElimLayout := do
   let p := rv.numParams
   let m := rv.numMotives
   let q := rv.numIndices
+  let some (.ok (recBinders, _)) :=
+    peelForallTelescope rv.type (p + m + rv.numMinors) | none
+  let mut motiveEntries : Array (Nat × Nat) := #[]
+  for j in [0 : m] do
+    let mArity ← countLeadingForalls recBinders[p + j]!
+    motiveEntries := motiveEntries.push (p + j, mArity)
   if suf == "rec" then
-    let n := rv.numMinors
+    let mut minorEntries : Array (Nat × Nat) := #[]
+    for j in [0 : rv.numMinors] do
+      let arity ← countLeadingForalls recBinders[p + m + j]!
+      minorEntries := minorEntries.push (p + m + j, arity)
     return {
-      motives := (List.range m).toArray.map (p + ·)
-      minors := (List.range n).toArray.map (p + m + ·)
-      arity := p + m + n + q + 1
+      motives := motiveEntries
+      minors := minorEntries
+      arity := p + m + rv.numMinors + q + 1
     }
   guard (m == 1)
-  let n ← if suf == "recOn" then pure rv.numMinors else
-    match snap.lookup indName with
-    | some (.inductInfo iv) => pure iv.ctors.length
-    | _ => none
-  return {
-    motives := #[p]
-    minors := (List.range n).toArray.map (p + 1 + q + 1 + ·)
-    arity := p + 1 + q + 1 + n
-  }
-
-/-- True if `c` is a structure projection function: a definition whose body,
-under its leading lambdas, is a primitive `Expr.proj`. -/
-def isProjectionFn (snap : EnvSnapshot) (c : Name) : Bool :=
-  match snap.lookup c with
-  | some (.defnInfo dv) =>
-    let rec body : Expr → Nat → Bool
-      | .lam _ _ b _, k + 1 => body b k
-      | .mdata _ b, k + 1 => body b k
-      | .proj .., _ => true
-      | _, _ => false
-    body dv.value 64
-  | _ => false
+  let mArity := motiveEntries[0]!.2
+  if suf == "recOn" then
+    let mut minorEntries : Array (Nat × Nat) := #[]
+    for j in [0 : rv.numMinors] do
+      let arity ← countLeadingForalls recBinders[p + 1 + j]!
+      minorEntries := minorEntries.push (p + 1 + q + 1 + j, arity)
+    return {
+      motives := #[(p, mArity)]
+      minors := minorEntries
+      arity := p + 1 + q + 1 + rv.numMinors
+    }
+  else
+    let some (.inductInfo iv) := snap.lookup indName | none
+    let mut minorEntries : Array (Nat × Nat) := #[]
+    let mut idx := 0
+    for ctorName in iv.ctors do
+      let some (.ctorInfo cv) := snap.lookup ctorName | none
+      minorEntries := minorEntries.push (p + 1 + q + 1 + idx, cv.numFields)
+      idx := idx + 1
+    return {
+      motives := #[(p, mArity)]
+      minors := minorEntries
+      arity := p + 1 + q + 1 + iv.ctors.length
+    }
 
 /-- Simplify an authored spec body so that vacuous uses of a binder disappear
-before the unused-binder check: beta and zeta reduction, projections of
-constructor applications, vacuous `ite`/`dite`/`cond`, eliminators
-(`rec`/`recOn`/`casesOn`) whose motives are constant and whose minor premises
-all reduce to one field-independent body, and unfolding of combinators
-(`Function.const`, `id`, `Function.comp`, `flip`, `letFun`), structure
-projection functions, `abbrev` definitions, compiler `*.match_*` helpers, and
-local target definitions. Every rewrite preserves
-definitional equality, so a binder that disappears was never needed. Total
+before the unused-binder check: beta and zeta reduction (including inlining
+`let` values into bodies so projections/applications simplify), projections of
+constructor applications, vacuous `ite`/`dite`/`cond` (including over-applied
+calls), eliminators (`rec`/`recOn`/`casesOn`, including over-applied calls)
+whose motives are constant and whose minor premises all reduce to one
+field-independent body, identity equality transports (`Eq.mp`/`Eq.mpr`/`cast`
+on identical endpoints and `Eq.ndrec`/`Eq.recOn`/`Eq.subst`), vacuous
+implications (`P → True`) and disjunctions (`True ∨ P` / `P ∨ True`), and
+unfolding of combinators (`Function.const`, `id`, `Function.comp`, `flip`,
+`letFun`), structure projection functions, `abbrev` definitions (both applied
+and 0-ary), compiler `*.match_*` helpers, and local target definitions. Total
 and fuel-bounded (`none` on fuel exhaustion; callers fail closed). -/
 def reduceForVacuity (snap : EnvSnapshot) (targetNames : NameSet)
     (e : Expr) (fuel : Nat := 128) : Option Expr :=
   let canUnfold (c : Name) : Bool :=
     c == ``Function.const || c == ``id || c == ``Function.comp ||
       c == ``flip || c == ``letFun ||
+      c == ``Eq.ndrec || c == ``Eq.recOn || c == ``Eq.subst ||
       targetNames.contains c || isProjectionFn snap c ||
       (match snap.lookup c with
        | some (.defnInfo dv) => dv.hints == .abbrev
@@ -1940,13 +2210,21 @@ def reduceForVacuity (snap : EnvSnapshot) (targetNames : NameSet)
     | k + 1 =>
       match cur with
       | .mdata _ inner => go inner k
-      | .letE n t v b nd => do
-        let b' ← go b k
-        if !bvarEssentiallyUsed b' 0 then
-          go (b'.instantiate1 (.const ``Unit.unit [])) k
+      | .letE _ _ v b _ => do
+        if !bvarEssentiallyUsed b 0 then
+          go (b.instantiate1 (.const ``Unit.unit [])) k
         else
           let v' ← go v k
-          return .letE n t v' b' nd
+          go (b.instantiate1 v') k
+      | .const c us =>
+        if canUnfold c then
+          match snap.lookup c with
+          | some (.defnInfo dv) =>
+            if dv.levelParams.length == us.length then
+              go (dv.value.instantiateLevelParams dv.levelParams us) k
+            else pure cur
+          | _ => pure cur
+        else pure cur
       | .proj s i inner => do
         let inner' ← go inner k
         match inner'.getAppFn with
@@ -1965,6 +2243,7 @@ def reduceForVacuity (snap : EnvSnapshot) (targetNames : NameSet)
         let rawArgs := cur.getAppArgs
         match fn with
         | .lam .. => go (fn.beta rawArgs) k
+        | .letE _ _ v b _ => go (mkAppN (b.instantiate1 v) rawArgs) k
         | .const c us =>
           if canUnfold c then
             match snap.lookup c with
@@ -1979,41 +2258,55 @@ def reduceForVacuity (snap : EnvSnapshot) (targetNames : NameSet)
             for a in rawArgs do
               let a' ← go a k
               normArgs := normArgs.push a'
-            -- Collapse vacuous `ite` / `cond` / `dite` with identical branches.
-            if c == ``ite && normArgs.size == 5 && normArgs[3]! == normArgs[4]! then
-              return normArgs[3]!
-            if c == ``cond && normArgs.size == 4 then
+            let applyTrailing (res : Expr) (consumed : Nat) : Option Expr :=
+              if normArgs.size == consumed then some res
+              else go (mkAppN res (normArgs.extract consumed normArgs.size)) k
+            -- Collapse vacuous `Or` with `True` (`True ∨ P` / `P ∨ True`).
+            if c == ``Or && normArgs.size == 2 then
+              if normArgs[0]! == .const ``True [] ||
+                  normArgs[1]! == .const ``True [] then
+                return .const ``True []
+            -- Collapse identity equality transports (`Eq.mp`/`Eq.mpr`/`cast`)
+            -- whose reduced endpoint types are identical.
+            if (c == ``Eq.mp || c == ``Eq.mpr || c == ``cast) &&
+                normArgs.size >= 4 && normArgs[0]! == normArgs[1]! then
+              return ← applyTrailing normArgs[3]! 4
+            -- Collapse vacuous `ite` / `cond` / `dite` with identical branches
+            -- (including over-applied calls).
+            if c == ``ite && normArgs.size >= 5 && normArgs[3]! == normArgs[4]! then
+              return ← applyTrailing normArgs[3]! 5
+            if c == ``cond && normArgs.size >= 4 then
               if normArgs[1]! == .const ``Bool.true [] then
-                return normArgs[2]!
+                return ← applyTrailing normArgs[2]! 4
               if normArgs[1]! == .const ``Bool.false [] then
-                return normArgs[3]!
+                return ← applyTrailing normArgs[3]! 4
               if normArgs[2]! == normArgs[3]! then
-                return normArgs[2]!
-            if c == ``dite && normArgs.size == 5 then
+                return ← applyTrailing normArgs[2]! 4
+            if c == ``dite && normArgs.size >= 5 then
               match normArgs[3]!, normArgs[4]! with
               | .lam _ _ tb _, .lam _ _ eb _ =>
                 if !bvarEssentiallyUsed tb 0 && !bvarEssentiallyUsed eb 0 &&
                     tb == eb then
-                  return tb.instantiate1 (.const ``Unit.unit [])
+                  return ← applyTrailing
+                    (tb.instantiate1 (.const ``Unit.unit [])) 5
               | _, _ => pure ()
             -- Collapse an eliminator whose motives are constant and whose
             -- minor premises all reduce to one field- and IH-independent body.
             if let some lay := elimLayout? snap c then
-              if normArgs.size == lay.arity && !lay.minors.isEmpty then
+              if normArgs.size >= lay.arity && !lay.minors.isEmpty then
                 let mut motivesConst := true
-                for mi in lay.motives do
-                  let mb ← stripUnusedLams normArgs[mi]!
-                  if mb.isLambda then
+                for (mi, mArity) in lay.motives do
+                  if (stripExactUnusedLams normArgs[mi]! mArity).isNone then
                     motivesConst := false
                 if motivesConst then
-                  let common ← stripUnusedLams normArgs[lay.minors[0]!]!
-                  let mut allSame := true
-                  for mi in lay.minors do
-                    let mj ← stripUnusedLams normArgs[mi]!
-                    if mj != common then
-                      allSame := false
-                  if allSame then
-                    return common
+                  let (m0, a0) := lay.minors[0]!
+                  if let some common := stripExactUnusedLams normArgs[m0]! a0 then
+                    let mut allSame := true
+                    for (mi, ai) in lay.minors do
+                      if stripExactUnusedLams normArgs[mi]! ai != some common then
+                        allSame := false
+                    if allSame then
+                      return ← applyTrailing common lay.arity
             return mkAppN fn normArgs
         | _ => do
           let fn' ← go fn k
@@ -2031,6 +2324,9 @@ def reduceForVacuity (snap : EnvSnapshot) (targetNames : NameSet)
       | .forallE n t b bi => do
         let t' ← go t k
         let b' ← go b k
+        -- `P → True` is unconditionally provable regardless of `P`.
+        if b' == .const ``True [] then
+          return b'
         return .forallE n t' b' bi
       | _ => pure cur
   go (stripMData e) fuel
@@ -2065,17 +2361,53 @@ def unusedTelescopeBinders (snap : EnvSnapshot) (targetNames : NameSet)
   return unused
 
 /-- Split `e` into its leading binders (`.lam` if `lam`, else `.forallE`) and
-the remaining body, looking through `.mdata` (fuel-bounded). -/
-def peelBinders (lam : Bool) (e : Expr) (fuel : Nat := 1024) :
+the remaining body, looking through `.mdata`, zeta-reducing leading `.letE`,
+and unfolding `abbrev` / target type aliases when peeling type binders so
+point-free definitions typed via an alias cannot hide parameters. -/
+def peelBinders (snap : EnvSnapshot) (targetNames : NameSet) (lam : Bool)
+    (e : Expr) (fuel : Nat := 1024) :
     Option (Array (Name × BinderInfo × Expr) × Expr) :=
+  let canUnfoldHead (c : Name) : Bool :=
+    targetNames.contains c ||
+      match snap.lookup c with
+      | some (.defnInfo dv) => dv.hints == .abbrev
+      | _ => false
   let rec go (cur : Expr) (acc : Array (Name × BinderInfo × Expr)) :
       Nat → Option (Array (Name × BinderInfo × Expr) × Expr)
     | 0 => none
     | k + 1 =>
       match cur, lam with
       | .mdata _ inner, _ => go inner acc k
+      | .letE _ _ v b _, _ => go (b.instantiate1 v) acc k
       | .lam n t b bi, true => go b (acc.push (n, bi, t)) k
       | .forallE n t b bi, false => go b (acc.push (n, bi, t)) k
+      | .const c us, false =>
+        if canUnfoldHead c then
+          match snap.lookup c with
+          | some (.defnInfo dv) =>
+            if dv.levelParams.length == us.length then
+              go (dv.value.instantiateLevelParams dv.levelParams us) acc k
+            else some (acc, cur)
+          | _ => some (acc, cur)
+        else some (acc, cur)
+      | .app .., false =>
+        match cur.getAppFn.consumeMData with
+        | .lam .. => go (cur.getAppFn.consumeMData.beta cur.getAppArgs) acc k
+        | .const c us =>
+          if canUnfoldHead c then
+            match snap.lookup c with
+            | some (.defnInfo dv) =>
+              if dv.levelParams.length == us.length then
+                let unfolded := dv.value.instantiateLevelParams dv.levelParams us
+                go (mkAppN unfolded cur.getAppArgs) acc k
+              else some (acc, cur)
+            | _ => some (acc, cur)
+          else some (acc, cur)
+        | _ => some (acc, cur)
+      | .app .., true =>
+        match cur.getAppFn.consumeMData with
+        | .lam .. => go (cur.getAppFn.consumeMData.beta cur.getAppArgs) acc k
+        | _ => some (acc, cur)
       | other, _ => some (acc, other)
   go e #[] fuel
 
@@ -2090,8 +2422,8 @@ def collectUnusedBindersExpr (snap : EnvSnapshot) (targetNames : NameSet)
     (ci : ConstantInfo) (fuel : Nat := 1024) :
     Option (Array Name) :=
   let checkValueBinders (ty val : Expr) : Option (Array Name) := do
-    let (tyBinders, _) ← peelBinders false ty fuel
-    let (lamBinders, rawBody) ← peelBinders true val fuel
+    let (tyBinders, _) ← peelBinders snap targetNames false ty fuel
+    let (lamBinders, rawBody) ← peelBinders snap targetNames true val fuel
     let (allBinders, body) :=
       if lamBinders.size < tyBinders.size then
         let extra := tyBinders.extract lamBinders.size tyBinders.size
@@ -2105,7 +2437,7 @@ def collectUnusedBindersExpr (snap : EnvSnapshot) (targetNames : NameSet)
   | .defnInfo dv => checkValueBinders dv.type dv.value
   | .opaqueInfo ov => checkValueBinders ov.type ov.value
   | .thmInfo tv => do
-    let (binders, body) ← peelBinders false tv.type fuel
+    let (binders, body) ← peelBinders snap targetNames false tv.type fuel
     unusedTelescopeBinders snap targetNames binders body
   | _ => some #[]
 
@@ -2263,10 +2595,14 @@ elab "v6_fixture " id:ident src:str : command => do
 /-! ## V7: `partial_fixpoint` & Native-Evaluation Claim-Cone Guard -/
 
 def isNativeEvalAxiomName (n : Name) : Bool :=
+  let segs := flattenedSegments n
   n == ``Lean.ofReduceBool || n == ``Lean.ofReduceNat ||
   n == ``Lean.trustCompiler || n == ``Lean.reduceBool ||
   n == ``Lean.reduceNat || nameHasComponent n `_native ||
-  (flattenedSegments n).contains "_native"
+  segs.contains "_native" ||
+  segs == ["Lean", "ofReduceBool"] || segs == ["Lean", "ofReduceNat"] ||
+  segs == ["Lean", "trustCompiler"] || segs == ["Lean", "reduceBool"] ||
+  segs == ["Lean", "reduceNat"]
 
 /-- Identify Lean's computational `partial_fixpoint` kernel combinators
 (`Lean.Order.fix`, `CCPO`, `FlatOrder`, `MonoBind`, `MonadTail`, `admissible`,
@@ -2406,7 +2742,13 @@ def v5EscapeCases : Array (String × Bool) := #[
   ("{\"\\ud800\":1}", false),
   ("{\"strVal\":\"\\ud80\"}", false),
   ("{\"strVal\":\"\\x41\"}", false),
-  ("{\"strVal\":\"unterminated}", false)
+  ("{\"strVal\":\"unterminated}", false),
+  -- Round A2: raw Unicode line separators (U+2028, U+2029, U+0085) split
+  -- lines differently across NDJSON readers; JSON-escaped forms stay valid.
+  ("{\"strVal\":\"\\u2028\"}", true),
+  (s!"\{\"strVal\":\"a{Char.ofNat 0x2028}b\"}", false),
+  (s!"\{\"strVal\":\"a{Char.ofNat 0x2029}b\"}", false),
+  (s!"\{\"strVal\":\"a{Char.ofNat 0x0085}b\"}", false)
 ]
 
 #guard v5NatLitCases.all fun (s, ok) => validateNatLitCanonical s == ok
@@ -2526,6 +2868,51 @@ def GenuineProj (p : Nat × Nat) : Prop := p.2 = 0
 def GenuineRec (x : Nat) : Prop :=
   Nat.rec (motive := fun _ => Prop) True (fun _ _ => False) x
 theorem GenuineThm (x : Nat) : Function.const Nat (x = x) 0 := rfl
+abbrev TrueAlias : Prop := True
+abbrev SpecFn := Nat → Prop
+def LetPairDead.noConfusion (unusedArg : Nat) : Prop :=
+  let p := (unusedArg, True)
+  p.2
+def LetFunDead.noConfusion (unusedArg : Nat) : Prop :=
+  let f : Nat → Prop := fun _ => True
+  f unusedArg
+def AbbrevIteDead.noConfusion (unusedArg : Nat) : Prop :=
+  if unusedArg = 0 then TrueAlias else True
+def OverAppRecDead.noConfusion (unusedArg : Nat) : Prop :=
+  (Nat.casesOn (motive := fun _ => Nat → Prop) unusedArg
+    (fun _ => True) (fun _ _ => True)) 0
+def OverAppRecSneaky.noConfusion (unusedArg : Nat) : Prop :=
+  (Nat.casesOn (motive := fun _ => Nat → Prop) unusedArg
+    (fun _ => True) (fun _ _ => True)) unusedArg
+def AliasTypeSpoof.noConfusion : SpecFn := Function.const Nat True
+def LetBeforeLam.noConfusion : Nat → Prop :=
+  let c := True
+  fun _ => c
+def EqNdrecDead.noConfusion (unusedArg : Nat) : Prop :=
+  Eq.ndrec (motive := fun _ => Prop) True (rfl : unusedArg = unusedArg)
+def EqMprDead.noConfusion (unusedArg : Nat) : Prop :=
+  Eq.mpr (congrArg (fun _ => Prop) (rfl : unusedArg = unusedArg)) True
+def CastDead.noConfusion (unusedArg : Nat) : Prop :=
+  cast (congrArg (fun _ => Prop) (rfl : unusedArg = unusedArg)) True
+def ImpTrueDead.noConfusion (unusedArg : Nat) : Prop :=
+  (unusedArg = 0) → True
+def OrTrueDead.noConfusion (unusedArg : Nat) : Prop :=
+  True ∨ (unusedArg = 0)
+def SubtypeDead.noConfusion (unusedArg : { x : Nat // x > 0 }) : Prop :=
+  match unusedArg with
+  | ⟨_, _⟩ => True
+def GenuineLetPair (x : Nat) : Prop :=
+  let p := (x, True)
+  p.1 = 0
+def GenuineImp (x : Nat) : Prop :=
+  (x = 0) → (x < 1)
+def GenuineCast (α : Type) (h : α = Prop) (a : α) : Prop :=
+  cast h a
+def GenuineEqNdrec (x : Nat) (P : Nat → Type) (h : 0 = x) (hp : P 0) : P x :=
+  Eq.ndrec (motive := P) hp h
+def GenuineOverAppRec (x : Nat) : Prop :=
+  (Nat.casesOn (motive := fun _ => Nat → Prop) x
+    (fun k => k = 0) (fun n k => k = n)) 0
 end Anneal.BoolTrueAndCheckerStormProto.V6Fixtures
 "
 
@@ -2792,6 +3179,11 @@ def mkV1SyntheticSuites (env : Environment) :
     Name.mkStr (Name.mkNum
       (Name.mkStr (Name.mkStr .anonymous "_private") "SpoofMod") 0) "Bool"
   let scopedFalse := addMacroScope `SpoofMod ``Bool.false 1
+  -- Round A2 evasions: escaped single-component dotted macro-scoped and
+  -- private names (`«Bool.true._@.Mod.1»`, `«_private.Mod.0.Bool»`).
+  let flatMacroScoped := Name.str .anonymous "Bool.true._@.Mod.1"
+  let flatPrivBool := Name.str .anonymous "_private.Mod.0.Bool"
+  let flatPrivBoolTrue := Name.str .anonymous "_private.Mod.0.Bool.true"
   -- Benign look-alikes that must stay unflagged (0 false positives).
   let benignNames : Array Name :=
     #[`MyBool.true, `Bool.trueish, `Boolean.true, `Foo.true, `NS.Bool.truth,
@@ -2800,6 +3192,9 @@ def mkV1SyntheticSuites (env : Environment) :
     (benignNames.map fun nm => (nm, mkPropDef nm, some `BenignMod)) (some env)
 
   return #[
+    ("v1_target_escaped_macro_scoped", checkBoolTrueInvariant baseClean (mkTarget flatMacroScoped), "v1BoolTrueMacroScopedShadow"),
+    ("v1_target_escaped_private_bool", checkBoolTrueInvariant baseClean (mkTarget flatPrivBool), "v1BoolTruePrivateShadow"),
+    ("v1_target_escaped_private_bool_true", checkBoolTrueInvariant baseClean (mkTarget flatPrivBoolTrue), "v1BoolTruePrivateShadow"),
     ("v1_base_forged_bool_without_true", checkBoolTrueInvariant baseBoolOnly emptyTarget, "v1BoolInductiveMalformed"),
     ("v1_target_namespace_bool_false", checkBoolTrueInvariant baseClean (mkTarget nsFalse), "v1BoolTrueNamespaceShadow"),
     ("v1_target_private_bool_false", checkBoolTrueInvariant baseClean (mkTarget privFalse), "v1BoolTruePrivateShadow"),
@@ -3278,7 +3673,70 @@ def mkV2SyntheticSuites (env : Environment) :
     (`Shadow2, shadowEmptyAllInd, some `V2), (`Shadow2.step, shadow2Step, some `V2)
   ] (some env)
 
+  -- Round A2 evasions: `lam + let` calling `projHelper`, 2-hop wrapper
+  -- `wrapHelper`, `lam` passing `Box.alias` def, over-applied lambda redex
+  -- inside `lam`, and `let`-bound nested container `Evil._impl`.
+  let wrapHelperDef : ConstantInfo := .defnInfo {
+    name := `Box.wrapHelper
+    levelParams := []
+    type := .forallE `x (.const `BoxA []) (.const ``Nat []) .default
+    value := .lam `x (.const `BoxA [])
+      (.app (.const `Box.projHelper []) (.bvar 0)) .default
+    hints := .abbrev
+    safety := .safe
+  }
+  let mkLamHelperSnap (declNm : Name) (body : Expr) : EnvSnapshot :=
+    EnvSnapshot.ofEntries #[
+      (`BoxA, boxA, some `V2), (`BoxA.mk, boxAMk, some `V2),
+      (`BoxB, boxB, some `V2), (`BoxB.mk, boxBMk, some `V2),
+      (`Box.alias, aliasDef, some `V2),
+      (`Box.projHelper, projHelperDef, some `V2),
+      (`Box.wrapHelper, wrapHelperDef, some `V2),
+      (declNm, .defnInfo {
+        name := declNm
+        levelParams := []
+        type := .forallE `n (.const ``Nat []) (.const ``Nat []) .default
+        value := .lam `n (.const ``Nat []) body .default
+        hints := .abbrev
+        safety := .safe }, some `V2)
+    ] (some env)
+  let sLamLetHelper := mkLamHelperSnap `Box.badLamLet
+    (.letE `y boxBTy (.app (.const `BoxB.mk []) (.bvar 0))
+      (.app (.const `Box.projHelper []) (.bvar 0)) false)
+  let sLamTwoHop := mkLamHelperSnap `Box.badLamTwoHop
+    (.app (.const `Box.wrapHelper []) (.app (.const `BoxB.mk []) (.bvar 0)))
+  let sLamAliasArg := mkLamHelperSnap `Box.badLamAlias
+    (.app (.const `Box.projHelper []) (.const `Box.alias []))
+  let idFnLam : Expr :=
+    .lam `f (.forallE `x (.const `BoxA []) (.const ``Nat []) .default)
+      (.bvar 0) .default
+  let sLamOverAppBeta := mkLamHelperSnap `Box.badLamOverApp
+    (.app (.app idFnLam (.const `Box.projHelper []))
+      (.app (.const `BoxB.mk []) (.bvar 0)))
+  let shadowLetStep : ConstantInfo := .ctorInfo {
+    name := `Shadow2.step
+    levelParams := []
+    type := .forallE `c
+      (.letE `C (.forallE `α (.sort Level.one) (.sort Level.one) .default)
+        (.const `Evil._impl []) (.app (.bvar 0) (.const `Shadow2 [])) false)
+      (.const `Shadow2 []) .default
+    induct := `Shadow2
+    cidx := 0
+    numParams := 0
+    numFields := 1
+    isUnsafe := false
+  }
+  let sImplLetNested := EnvSnapshot.ofEntries #[
+    (`Evil._impl, implInd, some `V2), (`Evil.Mk._impl, implCtor, some `V2),
+    (`Shadow2, shadow2Ind, some `V2), (`Shadow2.step, shadowLetStep, some `V2)
+  ] (some env)
+
   return #[
+    ("v2_proj_mismatch_lam_let_helper", checkNestedInductiveAndProjIntegrity sLamLetHelper, "v2ProjCtorInductMismatch"),
+    ("v2_proj_mismatch_lam_two_hop_helper", checkNestedInductiveAndProjIntegrity sLamTwoHop, "v2ProjCtorInductMismatch"),
+    ("v2_proj_mismatch_lam_alias_arg_helper", checkNestedInductiveAndProjIntegrity sLamAliasArg, "v2ProjCtorInductMismatch"),
+    ("v2_proj_mismatch_lam_overapp_beta_helper", checkNestedInductiveAndProjIntegrity sLamOverAppBeta, "v2ProjCtorInductMismatch"),
+    ("v2_impl_nested_behind_let_container", checkNestedInductiveAndProjIntegrity sImplLetNested, "v2NestedContainerNonPrefixedCtor"),
     ("v2_proj_mismatch_outer_let", checkNestedInductiveAndProjIntegrity evOuterLet, "v2ProjCtorInductMismatch"),
     ("v2_proj_mismatch_outer_beta", checkNestedInductiveAndProjIntegrity evOuterBeta, "v2ProjCtorInductMismatch"),
     ("v2_proj_mismatch_helper_call", checkNestedInductiveAndProjIntegrity sHelperCall, "v2ProjCtorInductMismatch"),
@@ -3495,7 +3953,120 @@ def mkV4SyntheticSuites (env : Environment) :
     (`BadParam.mk, ctorImaxParam, some `V4)] (some env)
   let sSortImaxSecondZero := EnvSnapshot.ofEntries
     (mkFooInductive [u] (sortLvl := .imax u .zero)) (some env)
+  -- Round A2 evasions: non-canonical recursive arg hidden behind a type
+  -- alias, `imax u v` instantiated with `0` behind a polymorphic sort alias,
+  -- undeclared universe param `v ∉ [u]`, and duplicate `levelParams`.
+  let aliasInd : ConstantInfo := .inductInfo {
+    name := `V4AliasInd
+    levelParams := [`u]
+    type := .sort (.succ u)
+    numParams := 0
+    numIndices := 0
+    all := [`V4AliasInd]
+    ctors := [`V4AliasInd.mk]
+    numNested := 0
+    isRec := true
+    isUnsafe := false
+    isReflexive := false
+  }
+  let badAliasDef : ConstantInfo := .defnInfo {
+    name := `V4BadAlias
+    levelParams := [`u]
+    type := .sort (.succ u)
+    value := .const `V4AliasInd [.imax .zero u]
+    hints := .abbrev
+    safety := .safe
+  }
+  let aliasCtor : ConstantInfo := .ctorInfo {
+    name := `V4AliasInd.mk
+    levelParams := [`u]
+    type := .forallE `x (.const `V4BadAlias [u]) (.const `V4AliasInd [u]) .default
+    induct := `V4AliasInd
+    cidx := 0
+    numParams := 0
+    numFields := 1
+    isUnsafe := false
+  }
+  let sAliasRecArg := EnvSnapshot.ofEntries #[
+    (`V4BadAlias, badAliasDef, some `V4),
+    (`V4AliasInd, aliasInd, some `V4),
+    (`V4AliasInd.mk, aliasCtor, some `V4)] (some env)
+  let hiddenSortDef : ConstantInfo := .defnInfo {
+    name := `V4HiddenSort
+    levelParams := [`a, `b]
+    type := .sort (.succ (.imax (.param `a) (.param `b)))
+    value := .sort (.imax (.param `a) (.param `b))
+    hints := .abbrev
+    safety := .safe
+  }
+  let hiddenSortInd : ConstantInfo := .inductInfo {
+    name := `V4HiddenInd
+    levelParams := [`u]
+    type := .sort (.succ u)
+    numParams := 0
+    numIndices := 0
+    all := [`V4HiddenInd]
+    ctors := [`V4HiddenInd.mk]
+    numNested := 0
+    isRec := false
+    isUnsafe := false
+    isReflexive := false
+  }
+  let hiddenSortCtor : ConstantInfo := .ctorInfo {
+    name := `V4HiddenInd.mk
+    levelParams := [`u]
+    type := .forallE `x (.const `V4HiddenSort [.zero, u])
+      (.const `V4HiddenInd [u]) .default
+    induct := `V4HiddenInd
+    cidx := 0
+    numParams := 0
+    numFields := 1
+    isUnsafe := false
+  }
+  let sAliasHiddenImax := EnvSnapshot.ofEntries #[
+    (`V4HiddenSort, hiddenSortDef, some `V4),
+    (`V4HiddenInd, hiddenSortInd, some `V4),
+    (`V4HiddenInd.mk, hiddenSortCtor, some `V4)] (some env)
+  let freeUInd : ConstantInfo := .inductInfo {
+    name := `V4FreeU
+    levelParams := [`u]
+    type := .sort (.succ u)
+    numParams := 0
+    numIndices := 0
+    all := [`V4FreeU]
+    ctors := [`V4FreeU.mk]
+    numNested := 0
+    isRec := false
+    isUnsafe := false
+    isReflexive := false
+  }
+  let freeUCtor : ConstantInfo := .ctorInfo {
+    name := `V4FreeU.mk
+    levelParams := [`u]
+    type := .forallE `x (.sort v) (.const `V4FreeU [u]) .default
+    induct := `V4FreeU
+    cidx := 0
+    numParams := 0
+    numFields := 1
+    isUnsafe := false
+  }
+  let sFreeU := EnvSnapshot.ofEntries #[
+    (`V4FreeU, freeUInd, some `V4),
+    (`V4FreeU.mk, freeUCtor, some `V4)] (some env)
+  let dupLpDef : ConstantInfo := .defnInfo {
+    name := `V4DupLp
+    levelParams := [`u, `u]
+    type := .sort (.succ u)
+    value := .sort u
+    hints := .abbrev
+    safety := .safe
+  }
+  let sDupLp := EnvSnapshot.ofEntries #[(`V4DupLp, dupLpDef, some `V4)] (some env)
   return #[
+    ("v4_rec_arg_hidden_behind_type_alias", checkCtorReturnLevels sAliasRecArg, "v4CtorArgInductNonCanonicalLevels"),
+    ("v4_imax_zero_hidden_behind_poly_alias", checkCtorReturnLevels sAliasHiddenImax, "v4UnnormalizedImaxZero"),
+    ("v4_undeclared_level_param", checkCtorReturnLevels sFreeU, "v4UndeclaredLevelParam"),
+    ("v4_duplicate_level_params", checkCtorReturnLevels sDupLp, "v4DuplicateLevelParams"),
     ("v4_all_empty_still_catches_rec_arg", checkCtorReturnLevels sEmptyAll, "v4CtorArgInductNonCanonicalLevels"),
     ("v4_all_empty_missing_self", checkCtorReturnLevels sEmptyAll, "v4InductAllMissingSelf"),
     ("v4_ctor_field_sort_imax_0", checkCtorReturnLevels sImaxField, "v4UnnormalizedImaxZero"),
@@ -3644,12 +4215,27 @@ def mkV7SyntheticSuites : Array (String × Array ProtoViolation × String) :=
     (dottedNativeName, dottedNativeAx, some `V7Synth),
     (`V7Synth.viaDottedNative, mkThm `V7Synth.viaDottedNative
       (.const dottedNativeName []), some `V7Synth)]
+  -- Round A2: escaped single-component `«Lean.ofReduceBool»`.
+  let dottedReduceBool := Name.str .anonymous "Lean.ofReduceBool"
+  let dottedReduceBoolAx : ConstantInfo := .axiomInfo {
+    name := dottedReduceBool
+    levelParams := []
+    type := trueTy
+    isUnsafe := false
+  }
+  let sDottedReduceBool := EnvSnapshot.ofEntries #[
+    (dottedReduceBool, dottedReduceBoolAx, some `V7Synth),
+    (`V7Synth.viaDottedReduceBool, mkThm `V7Synth.viaDottedReduceBool
+      (.const dottedReduceBool []), some `V7Synth)]
   return #[
     ("v7_native_axiom_component",
       checkPartialFixpointClaimCone sNative #[`V7Synth.claim],
       "nativeDecideReached"),
     ("v7_native_axiom_escaped_dotted",
       checkPartialFixpointClaimCone sDottedNative #[`V7Synth.viaDottedNative],
+      "nativeDecideReached"),
+    ("v7_of_reduce_bool_escaped_dotted",
+      checkPartialFixpointClaimCone sDottedReduceBool #[`V7Synth.viaDottedReduceBool],
       "nativeDecideReached"),
     ("v7_reduce_bool_opaque_without_trust_compiler",
       checkPartialFixpointClaimCone sReduce #[`V7Synth.viaReduce],
@@ -3775,7 +4361,17 @@ run_meta do
     -- eliminators, in definitions and in theorem statements.
     `ThmConst.noConfusion, `ThmFlip.noConfusion, `ProjDead.noConfusion,
     `SndDead.noConfusion, `StructDead.noConfusion, `RecDead.noConfusion,
-    `RecOnDead.noConfusion, `FlipDead.noConfusion
+    `RecOnDead.noConfusion, `FlipDead.noConfusion,
+    -- Round A2: let-bound pairs/lambdas, 0-ary abbrev in `ite`, over-applied
+    -- eliminators, type-alias point-free defs, `let` before `lam`, equality
+    -- transports (`Eq.ndrec`/`Eq.mpr`/`cast`), and vacuous `→ True` / `True ∨`.
+    `LetPairDead.noConfusion, `LetFunDead.noConfusion,
+    `AbbrevIteDead.noConfusion, `OverAppRecDead.noConfusion,
+    `OverAppRecSneaky.noConfusion, `AliasTypeSpoof.noConfusion,
+    `LetBeforeLam.noConfusion, `EqNdrecDead.noConfusion,
+    `EqMprDead.noConfusion, `CastDead.noConfusion,
+    `ImpTrueDead.noConfusion, `OrTrueDead.noConfusion,
+    `SubtypeDead.noConfusion
   ]
   let v6Violations := auditAuthoredSpecDefsAntiVacuity v6Snap v6Coll
   let tagsOn (vs : Array ProtoViolation) (full : Name) : Array String :=
@@ -3808,7 +4404,9 @@ run_meta do
     `MyInd.noConfusion, `MyInd.noConfusionType, `MyInd.rec, `MyInd.casesOn,
     `MyStruct.rec, `MyStruct.casesOn, `MyStruct.noConfusion,
     `SafeCondHelper, `GenuineUsedSpec, `GenuineDepUse, `GenuineLiveLet,
-    `GenuineMatchUse, `GenuineIteUse, `GenuineProj, `GenuineRec, `GenuineThm
+    `GenuineMatchUse, `GenuineIteUse, `GenuineProj, `GenuineRec, `GenuineThm,
+    `GenuineLetPair, `GenuineImp, `GenuineCast, `GenuineEqNdrec,
+    `GenuineOverAppRec
   ]
   for rel in mustExistUnflagged do
     let tags := tagsOn v6Violations (pfx ++ rel)
@@ -3859,6 +4457,16 @@ end Anneal.BoolTrueAndCheckerStormProto.V6Fixtures
   rows := rows.push (suiteRow "V6" "v6_unresolved_authored_decl"
     "v6AuthoredSpecUnresolved" (ghostVs.map (·.tag))
     (hasViolationTag ghostVs "v6AuthoredSpecUnresolved"))
+  -- Round A2: an authored declaration whose name matches a `baseEnv` constant
+  -- (`Nat.noConfusion`) must fail closed as unresolved rather than falling
+  -- back to `baseEnv` via `snap.lookup`.
+  let ghostBaseColl ← collectV6 `GhostBaseMod "
+def Nat.noConfusion (unusedArg : Nat) : Prop := True
+"
+  let ghostBaseVs := auditAuthoredSpecDefsAntiVacuity v6Snap ghostBaseColl
+  rows := rows.push (suiteRow "V6" "v6_unresolved_authored_decl_matching_base_env"
+    "v6AuthoredSpecUnresolved" (ghostBaseVs.map (·.tag))
+    (hasViolationTag ghostBaseVs "v6AuthoredSpecUnresolved"))
   -- A named `section ... end` must not pop the enclosing namespace: before
   -- this fix every later spoof lost its namespace and silently evaded.
   let secColl ← collectV6 `SecMod "
@@ -3988,6 +4596,15 @@ def suitesToJson (vector : String)
     suiteRow vector label expectedTag (vs.map (·.tag))
       (hasViolationTag vs expectedTag)
 
+/-- Render a `v5EscapeCases` raw input safely for JSON-lines output (escaping
+raw Unicode line separators U+0085 / U+2028 / U+2029 as `<U+XXXX>`). -/
+def sanitizeV5Label (s : String) : String :=
+  String.ofList (s.toList.flatMap fun c =>
+    if c.toNat == 0x0085 then "<U+0085>".toList
+    else if c.toNat == 0x2028 then "<U+2028>".toList
+    else if c.toNat == 0x2029 then "<U+2029>".toList
+    else [c])
+
 /-- Run-time V5 Lean validator verdicts (`kind`, `input`, expected, actual). -/
 def v5LeanSuiteJson : Array Json :=
   (v5NatLitCases.map fun (s, ok) =>
@@ -3997,7 +4614,8 @@ def v5LeanSuiteJson : Array Json :=
       ("pass", toJson (actual == ok))]) ++
   (v5EscapeCases.map fun (s, ok) =>
     let actual := (validateJsonStringEscapes s).isOk
-    Json.mkObj [("kind", toJson "jsonStringEscapes"), ("input", toJson s),
+    Json.mkObj [("kind", toJson "jsonStringEscapes"),
+      ("input", toJson (sanitizeV5Label s)),
       ("expectedAccept", toJson ok), ("actualAccept", toJson actual),
       ("pass", toJson (actual == ok))])
 

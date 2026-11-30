@@ -238,12 +238,19 @@ def scan_json_string_escapes(line: str, lineno: int) -> list[NdjsonViolation]:
     in_str = False
     while i < n:
         ch = line[i]
+        code = ord(ch)
+        if code in (0x0085, 0x2028, 0x2029):
+            violations.append(NdjsonViolation(
+                "V5", "v5_raw_unicode_line_separator", lineno,
+                f"raw Unicode line separator U+{code:04X} at column {i + 1}",
+            ))
+            i += 1
+            continue
         if not in_str:
             if ch == '"':
                 in_str = True
             i += 1
             continue
-        code = ord(ch)
         if code < 0x20:
             violations.append(NdjsonViolation(
                 "V5", "v5_raw_control_char", lineno,
@@ -394,6 +401,22 @@ def _flattened_segments(comps: NameComps) -> tuple[str, ...]:
     return tuple(out)
 
 
+def _canonicalized_flat_segments(comps: NameComps) -> tuple[str, ...]:
+    """Flatten components on `.`, strip a leading `_private.<mod...>.<digits>.`
+    prefix if present, and drop any trailing `_@.*` macro-scope suffix.
+    Catches escaped single-component spellings such as
+    `«Bool.true._@.Mod.1»` and `«_private.Mod.0.Bool»`."""
+    segs = _flattened_segments(comps)
+    if segs and segs[0] == "_private":
+        for idx in range(1, len(segs)):
+            if segs[idx].isascii() and segs[idx].isdigit():
+                segs = segs[idx + 1 :]
+                break
+    if "_@" in segs:
+        segs = segs[: segs.index("_@")]
+    return segs
+
+
 def _uses_reserved_nested(comps: NameComps) -> bool:
     return "_nested" in _flattened_segments(comps)
 
@@ -440,13 +463,16 @@ class _ExportChecker:
         self.name_ids: dict[NameComps, int] = {(): 0}
         self.canon: dict[int, int] = {0: 0}
         self.levels: dict[int, tuple[str, Any]] = {}
+        self.level_params_used: dict[int, frozenset[int]] = {0: frozenset()}
         self.exprs: dict[int, tuple[str, Any, int]] = {}
         self.decl_kinds: dict[int, tuple[str, int]] = {}
         self.inductives: dict[int, tuple[dict[str, Any], int]] = {}
         self.ctors: dict[int, tuple[dict[str, Any], int]] = {}
         self.recs: dict[int, tuple[dict[str, Any], int]] = {}
         self.values: dict[int, int] = {}
+        self.def_lps: dict[int, list[int]] = {}
         self.decl_roots: list[tuple[int, int, bool]] = []
+        self.decl_param_checks: list[tuple[int, frozenset[int], list[int], int]] = []
         self.dialects: dict[str, int] = {}
         self.records = 0
 
@@ -573,11 +599,13 @@ class _ExportChecker:
             if self.level_ref(pay, lineno, "level succ") is None:
                 return
             self.levels[lid] = ("succ", pay)
+            self.level_params_used[lid] = self.level_params_used[pay]
         elif kind == "param":
             ref = self.name_ref(pay, lineno, "level param")
             if ref is None:
                 return
             self.levels[lid] = ("param", ref)
+            self.level_params_used[lid] = frozenset((ref,))
         else:
             if not isinstance(pay, list) or len(pay) != 2:
                 self.add("V3", "v3_malformed_level_record", lineno,
@@ -588,6 +616,9 @@ class _ExportChecker:
             if a is None or b is None:
                 return
             self.levels[lid] = (kind, (a, b))
+            self.level_params_used[lid] = (
+                self.level_params_used[a] | self.level_params_used[b]
+            )
 
     def read_expr(self, obj: dict[str, Any], lineno: int) -> None:
         rest = set(obj) - {"ie"}
@@ -828,6 +859,7 @@ class _ExportChecker:
             return
         self.decl_kinds[name] = (kind, lineno)
         self.decl_roots.append((norm["type"], lineno, False))
+        param_roots = [norm["type"]]
         if kind == "inductive":
             self.inductives[name] = (norm, lineno)
         elif kind == "ctor":
@@ -836,11 +868,19 @@ class _ExportChecker:
             self.recs[name] = (norm, lineno)
             for r in norm["rules"]:
                 self.decl_roots.append((r["rhs"], lineno, True))
+                param_roots.append(r["rhs"])
         elif kind in ("def", "thm"):
             self.values[name] = norm["value"]
+            if kind == "def":
+                self.def_lps[name] = list(norm["levelParams"])
             self.decl_roots.append((norm["value"], lineno, True))
+            param_roots.append(norm["value"])
         elif kind == "opaque":
             self.decl_roots.append((norm["value"], lineno, True))
+            param_roots.append(norm["value"])
+        self.decl_param_checks.append(
+            (name, frozenset(norm["levelParams"]), param_roots, lineno)
+        )
 
     def read_declaration(self, obj: dict[str, Any], lineno: int) -> None:
         top_keys = set(obj)
@@ -1003,32 +1043,105 @@ class _ExportChecker:
             rem -= 1
         return None
 
-    def level_is_definitely_zero(self, lid: int, fuel: int = 2048) -> bool | None:
-        """`0`, `max` of zeros, or `imax _ z` with a zero `z`. DAG-memoized;
-        returns `None` on fuel exhaustion so callers fail closed."""
-        stack = [lid]
-        seen: set[int] = set()
+    def _resolve_level(
+        self, lid: int, lenv: tuple[tuple[int, Any], ...] | None,
+        fuel: int = 256,
+    ) -> tuple[int, tuple[tuple[int, Any], ...] | None] | None:
+        """Follow `param` substitutions in `lenv` to a concrete level closure
+        `(lid, lenv)` without normalizing `imax`/`max`; `None` on fuel."""
+        cur_lid, cur_env = lid, lenv
+        for _ in range(fuel):
+            if cur_lid == 0 or not cur_env:
+                return (cur_lid, cur_env)
+            kind, pay = self.levels[cur_lid]
+            if kind != "param":
+                return (cur_lid, cur_env)
+            found = None
+            for k, val in cur_env:
+                if k == pay:
+                    found = val
+                    break
+            if found is None:
+                return (cur_lid, None)
+            cur_lid, cur_env = found
+        return None
+
+    def level_is_definitely_zero(
+        self, lid: int, lenv: tuple[tuple[int, Any], ...] | None = None,
+        fuel: int = 2048,
+    ) -> bool | None:
+        """`0`, `max` of zeros, or `imax _ z` with a zero `z` (under level
+        closure `lenv`). DAG-memoized; returns `None` on fuel exhaustion so
+        callers fail closed."""
+        stack: list[tuple[int, Any]] = [(lid, lenv)]
+        seen: set[tuple[int, Any]] = set()
         steps = 0
         while stack:
             steps += 1
             if steps > fuel:
                 return None
-            cur = stack.pop()
-            if cur == 0 or cur in seen:
+            cur_lid, cur_env = stack.pop()
+            resolved = self._resolve_level(cur_lid, cur_env)
+            if resolved is None:
+                return None
+            cur_lid, cur_env = resolved
+            if cur_lid == 0 or (cur_lid, cur_env) in seen:
                 continue
-            seen.add(cur)
-            kind, pay = self.levels[cur]
+            seen.add((cur_lid, cur_env))
+            kind, pay = self.levels[cur_lid]
             if kind == "max":
-                stack.extend(pay)
+                stack.append((pay[0], cur_env))
+                stack.append((pay[1], cur_env))
             elif kind == "imax":
-                stack.append(pay[1])
+                stack.append((pay[1], cur_env))
             else:
                 return False
         return True
 
-    def level_has_imax_zero(self, lid: int, fuel: int = 4096) -> bool | None:
-        """True if the level contains `imax z _` or `imax _ z` for a (possibly
-        disguised) zero `z`; `None` on fuel exhaustion (fail closed)."""
+    def level_has_imax_zero(
+        self, lid: int, lenv: tuple[tuple[int, Any], ...] | None = None,
+        fuel: int = 4096,
+    ) -> bool | None:
+        """True if the level (under `lenv`) contains `imax z _` or `imax _ z`
+        for a (possibly disguised) zero `z`; `None` on fuel exhaustion."""
+        stack: list[tuple[int, Any]] = [(lid, lenv)]
+        seen: set[tuple[int, Any]] = set()
+        steps = 0
+        while stack:
+            steps += 1
+            if steps > fuel:
+                return None
+            cur_lid, cur_env = stack.pop()
+            resolved = self._resolve_level(cur_lid, cur_env)
+            if resolved is None:
+                return None
+            cur_lid, cur_env = resolved
+            if cur_lid == 0 or (cur_lid, cur_env) in seen:
+                continue
+            seen.add((cur_lid, cur_env))
+            kind, pay = self.levels[cur_lid]
+            if kind == "imax":
+                z0 = self.level_is_definitely_zero(pay[0], cur_env)
+                if z0 is None:
+                    return None
+                if z0:
+                    return True
+                z1 = self.level_is_definitely_zero(pay[1], cur_env)
+                if z1 is None:
+                    return None
+                if z1:
+                    return True
+                stack.append((pay[0], cur_env))
+                stack.append((pay[1], cur_env))
+            elif kind == "max":
+                stack.append((pay[0], cur_env))
+                stack.append((pay[1], cur_env))
+            elif kind == "succ":
+                stack.append((pay, cur_env))
+        return False
+
+    def level_contains_any_imax(self, lid: int, fuel: int = 4096) -> bool | None:
+        """True if `lid` syntactically contains any `imax` node."""
         stack = [lid]
         seen: set[int] = set()
         steps = 0
@@ -1042,18 +1155,8 @@ class _ExportChecker:
             seen.add(cur)
             kind, pay = self.levels[cur]
             if kind == "imax":
-                z0 = self.level_is_definitely_zero(pay[0])
-                if z0 is None:
-                    return None
-                if z0:
-                    return True
-                z1 = self.level_is_definitely_zero(pay[1])
-                if z1 is None:
-                    return None
-                if z1:
-                    return True
-                stack.extend(pay)
-            elif kind == "max":
+                return True
+            if kind == "max":
                 stack.extend(pay)
             elif kind == "succ":
                 stack.append(pay)
@@ -1090,13 +1193,20 @@ class _ExportChecker:
                     seen.add(child)
                     stack.append(child)
 
-    def levels_are_canonical(self, us: list[int], params: list[int]) -> bool:
+    def levels_are_canonical(
+        self, us: list[int], params: list[int],
+        lenv: tuple[tuple[int, Any], ...] | None = None,
+    ) -> bool | None:
         if len(us) != len(params):
             return False
         for u_id, p_nid in zip(us, params):
-            if u_id == 0:
+            resolved = self._resolve_level(u_id, lenv)
+            if resolved is None:
+                return None
+            rlid, _ = resolved
+            if rlid == 0:
                 return False
-            kind, pay = self.levels[u_id]
+            kind, pay = self.levels[rlid]
             if kind != "param" or pay != p_nid:
                 return False
         return True
@@ -1345,7 +1455,7 @@ class _ExportChecker:
                              f"`{_fmt_name(comps)}` (kind={kind})")
             else:
                 base = _erase_macro_scopes(_unmangle_private(comps))
-                flat = _flattened_segments(base)
+                flat = _canonicalized_flat_segments(comps)
                 if (
                     base == BOOL_NAME
                     or flat == BOOL_NAME
@@ -1602,19 +1712,21 @@ class _ExportChecker:
                 self.add("V2", "audit_fuel_exhausted", line,
                          "nested container walk exhausted fuel")
                 return
-            if self.exprs[eid][0] != "app":
+            ekind = self.exprs[eid][0]
+            if ekind not in ("app", "letE"):
                 continue
-            spine = self.peel_app_spine(eid)
-            if spine is None:
-                self.add("V2", "audit_fuel_exhausted", line,
-                         "app spine peel exhausted fuel")
-                return
-            head, args = spine
-            hkind, hpay, _ = self.exprs[head]
-            if hkind == "const" and hpay["name"] in self.inductives:
-                check_container(hpay["name"], [(a, None) for a in args])
-                continue
-            # Also unfold type aliases / beta redexes (e.g. `Alias Shadow`).
+            if ekind == "app":
+                spine = self.peel_app_spine(eid)
+                if spine is None:
+                    self.add("V2", "audit_fuel_exhausted", line,
+                             "app spine peel exhausted fuel")
+                    return
+                head, args = spine
+                hkind, hpay, _ = self.exprs[head]
+                if hkind == "const" and hpay["name"] in self.inductives:
+                    check_container(hpay["name"], [(a, None) for a in args])
+                    continue
+            # Also unfold type aliases / beta redexes / `let`-bound containers.
             unfolded = self._run_closure_machine(eid, init_env=None, fuel=512)
             if unfolded is None:
                 self.add("V2", "audit_fuel_exhausted", line,
@@ -1623,44 +1735,217 @@ class _ExportChecker:
             if unfolded[0] == "induct":
                 check_container(unfolded[1], unfolded[2])
 
-    def check_arg_levels(self, root: int, block: set[int], params: list[int],
-                         ctor_comps: NameComps, line: int, tag: str) -> None:
-        for eid in self.walk_exprs(root):
-            if eid is None:
+    def _build_def_rev_graph(self) -> tuple[dict[int, list[int]], set[int]]:
+        """Build reverse dependency graph over `def` declarations plus the set
+        of `def`s whose body syntactically contains any `imax` level."""
+        rev: dict[int, list[int]] = {}
+        imax_seeds: set[int] = set()
+        for cname, val_eid in self.values.items():
+            if self.decl_kinds.get(cname, ("", 0))[0] != "def":
+                continue
+            for sub in self.walk_exprs(val_eid, fuel=50000):
+                if sub is None:
+                    imax_seeds.add(cname)
+                    break
+                sk, sp, _ = self.exprs[sub]
+                if sk == "const":
+                    dep = sp["name"]
+                    rev.setdefault(dep, []).append(cname)
+                    for lid in sp["us"]:
+                        has_im = self.level_contains_any_imax(lid)
+                        if has_im is None or has_im:
+                            imax_seeds.add(cname)
+                elif sk == "sort":
+                    has_im = self.level_contains_any_imax(sp)
+                    if has_im is None or has_im:
+                        imax_seeds.add(cname)
+        return rev, imax_seeds
+
+    @staticmethod
+    def _rev_reachable(
+        rev: dict[int, list[int]], seeds: set[int]
+    ) -> set[int]:
+        visited = set(seeds)
+        stack = list(seeds)
+        while stack:
+            cur = stack.pop()
+            for parent in rev.get(cur, ()):
+                if parent not in visited:
+                    visited.add(parent)
+                    stack.append(parent)
+        return visited
+
+    def check_arg_levels(
+        self, root: int, block: set[int], params: list[int],
+        ctor_comps: NameComps, line: int, tag: str,
+        unfold_set: set[int] | None = None, fuel: int = 200000,
+    ) -> None:
+        unfold = unfold_set or set()
+        stack: list[tuple[int, Any]] = [(root, None)]
+        seen: set[tuple[int, Any]] = {(root, None)}
+        seen_defs: set[tuple[int, Any]] = set()
+        steps = 0
+        while stack:
+            steps += 1
+            if steps > fuel:
                 self.add("V4", "audit_fuel_exhausted", line,
                          f"level walk exhausted fuel on "
                          f"{_fmt_name(ctor_comps)}")
                 return
+            eid, lenv = stack.pop()
             kind, pay, _ = self.exprs[eid]
-            if (
-                kind == "const"
-                and pay["name"] in block
-                and not self.levels_are_canonical(pay["us"], params)
-            ):
-                self.add("V4", tag, line,
-                         f"ctor {_fmt_name(ctor_comps)} mentions "
-                         f"{_fmt_name(self.comps(pay['name']))} with "
-                         f"non-canonical levels {pay['us']}")
+            if kind == "const":
+                cname = pay["name"]
+                if cname in block:
+                    canon = self.levels_are_canonical(pay["us"], params, lenv)
+                    if canon is None:
+                        self.add("V4", "audit_fuel_exhausted", line,
+                                 f"level substitution exhausted fuel on "
+                                 f"{_fmt_name(ctor_comps)}")
+                        return
+                    if not canon:
+                        self.add("V4", tag, line,
+                                 f"ctor {_fmt_name(ctor_comps)} mentions "
+                                 f"{_fmt_name(self.comps(cname))} with "
+                                 f"non-canonical levels {pay['us']}")
+                elif cname in unfold and cname in self.values:
+                    lps = self.def_lps.get(cname, [])
+                    if len(lps) == len(pay["us"]):
+                        child_env = tuple(
+                            (p, (u, lenv)) for p, u in zip(lps, pay["us"])
+                        ) or None
+                        if (cname, child_env) not in seen_defs:
+                            seen_defs.add((cname, child_env))
+                            val_eid = self.values[cname]
+                            if (val_eid, child_env) not in seen:
+                                seen.add((val_eid, child_env))
+                                stack.append((val_eid, child_env))
+            elif kind == "app":
+                for c in (pay["fn"], pay["arg"]):
+                    if (c, lenv) not in seen:
+                        seen.add((c, lenv))
+                        stack.append((c, lenv))
+            elif kind in ("lam", "forallE"):
+                for c in (pay["type"], pay["body"]):
+                    if (c, lenv) not in seen:
+                        seen.add((c, lenv))
+                        stack.append((c, lenv))
+            elif kind == "letE":
+                for c in (pay["type"], pay["value"], pay["body"]):
+                    if (c, lenv) not in seen:
+                        seen.add((c, lenv))
+                        stack.append((c, lenv))
+            elif kind == "mdata":
+                c = pay["expr"]
+                if (c, lenv) not in seen:
+                    seen.add((c, lenv))
+                    stack.append((c, lenv))
+            elif kind == "proj":
+                c = pay["struct"]
+                if (c, lenv) not in seen:
+                    seen.add((c, lenv))
+                    stack.append((c, lenv))
 
-    def expr_has_imax_zero(self, root: int) -> bool | None:
-        """True if any level in `root` contains unnormalized `imax 0 _` or
-        `imax _ 0`; returns `None` on fuel exhaustion (callers fail closed)."""
-        for eid in self.walk_exprs(root):
-            if eid is None:
+    def expr_has_imax_zero(
+        self, root: int, unfold_set: set[int] | None = None,
+        fuel: int = 200000,
+    ) -> bool | None:
+        """True if any level in `root` (including behind `def` aliases in
+        `unfold_set` with syntactic level substitution) contains unnormalized
+        `imax 0 _` or `imax _ 0`; returns `None` on fuel exhaustion."""
+        unfold = unfold_set or set()
+        stack: list[tuple[int, Any]] = [(root, None)]
+        seen: set[tuple[int, Any]] = {(root, None)}
+        seen_defs: set[tuple[int, Any]] = set()
+        steps = 0
+        while stack:
+            steps += 1
+            if steps > fuel:
                 return None
+            eid, lenv = stack.pop()
             kind, pay, _ = self.exprs[eid]
-            lids = [pay] if kind == "sort" else (
-                pay["us"] if kind == "const" else []
-            )
-            for lid in lids:
-                res = self.level_has_imax_zero(lid)
+            if kind == "sort":
+                res = self.level_has_imax_zero(pay, lenv)
                 if res is None:
                     return None
                 if res:
                     return True
+            elif kind == "const":
+                for lid in pay["us"]:
+                    res = self.level_has_imax_zero(lid, lenv)
+                    if res is None:
+                        return None
+                    if res:
+                        return True
+                cname = pay["name"]
+                if cname in unfold and cname in self.values:
+                    lps = self.def_lps.get(cname, [])
+                    if len(lps) == len(pay["us"]):
+                        child_env = tuple(
+                            (p, (u, lenv)) for p, u in zip(lps, pay["us"])
+                        ) or None
+                        if (cname, child_env) not in seen_defs:
+                            seen_defs.add((cname, child_env))
+                            val_eid = self.values[cname]
+                            if (val_eid, child_env) not in seen:
+                                seen.add((val_eid, child_env))
+                                stack.append((val_eid, child_env))
+            elif kind == "app":
+                for c in (pay["fn"], pay["arg"]):
+                    if (c, lenv) not in seen:
+                        seen.add((c, lenv))
+                        stack.append((c, lenv))
+            elif kind in ("lam", "forallE"):
+                for c in (pay["type"], pay["body"]):
+                    if (c, lenv) not in seen:
+                        seen.add((c, lenv))
+                        stack.append((c, lenv))
+            elif kind == "letE":
+                for c in (pay["type"], pay["value"], pay["body"]):
+                    if (c, lenv) not in seen:
+                        seen.add((c, lenv))
+                        stack.append((c, lenv))
+            elif kind == "mdata":
+                c = pay["expr"]
+                if (c, lenv) not in seen:
+                    seen.add((c, lenv))
+                    stack.append((c, lenv))
+            elif kind == "proj":
+                c = pay["struct"]
+                if (c, lenv) not in seen:
+                    seen.add((c, lenv))
+                    stack.append((c, lenv))
         return False
 
     def check_v4(self) -> None:
+        # 1. Every declaration's expressions may reference only universe
+        #    parameters listed in its own `levelParams`.
+        for decl_nid, allowed, roots, line in self.decl_param_checks:
+            bad_found = False
+            for r_eid in roots:
+                if bad_found:
+                    break
+                for eid in self.walk_exprs(r_eid):
+                    if eid is None:
+                        self.add("V4", "audit_fuel_exhausted", line,
+                                 "level-param walk exhausted fuel")
+                        bad_found = True
+                        break
+                    kind, pay, _ = self.exprs[eid]
+                    lids = [pay] if kind == "sort" else (
+                        pay["us"] if kind == "const" else []
+                    )
+                    for lid in lids:
+                        if not (self.level_params_used[lid] <= allowed):
+                            self.add("V4", "v4_undeclared_level_param", line,
+                                     f"declaration {_fmt_name(self.comps(decl_nid))} "
+                                     f"mentions an undeclared universe parameter")
+                            bad_found = True
+                            break
+                    if bad_found:
+                        break
+        rev_graph, imax_seeds = self._build_def_rev_graph()
+        imax_unfold = self._rev_reachable(rev_graph, imax_seeds)
         for ind_nid, (ind, line) in self.inductives.items():
             ind_comps = self.comps(ind_nid)
             peeled = self.peel_foralls(
@@ -1678,7 +1963,7 @@ class _ExportChecker:
                 continue
             param_tys, sort_eid = peeled
             for p_eid in param_tys:
-                has_im0_p = self.expr_has_imax_zero(p_eid)
+                has_im0_p = self.expr_has_imax_zero(p_eid, imax_unfold)
                 if has_im0_p is None:
                     self.add("V4", "audit_fuel_exhausted", line,
                              "level scan exhausted fuel on inductive binder")
@@ -1708,6 +1993,7 @@ class _ExportChecker:
                 (set(ind_pair[0]["all"]) | {ind_nid})
                 if ind_pair else {ind_nid}
             )
+            block_unfold = self._rev_reachable(rev_graph, block)
             params: list[int] = c["levelParams"]
             if ind_pair and ind_pair[0]["levelParams"] != params:
                 self.add("V4", "v4_ctor_level_params_mismatch", line,
@@ -1726,8 +2012,9 @@ class _ExportChecker:
                 self.check_arg_levels(
                     arg_eid, block, params, ctor_comps, line,
                     "v4_non_canonical_ctor_arg_level",
+                    unfold_set=block_unfold,
                 )
-                has_im0_a = self.expr_has_imax_zero(arg_eid)
+                has_im0_a = self.expr_has_imax_zero(arg_eid, imax_unfold)
                 if has_im0_a is None:
                     self.add("V4", "audit_fuel_exhausted", line,
                              f"level scan exhausted fuel on ctor "
@@ -1747,6 +2034,7 @@ class _ExportChecker:
                     self.check_arg_levels(
                         ra, block, params, ctor_comps, line,
                         "v4_non_canonical_ctor_return_arg_level",
+                        unfold_set=block_unfold,
                     )
                 hkind, hpay, _ = self.exprs[head_eid]
                 if hkind != "const":
@@ -1764,7 +2052,7 @@ class _ExportChecker:
                                  f"ctor {_fmt_name(ctor_comps)} return "
                                  f"levels {hpay['us']} do not syntactically "
                                  f"match params {params}")
-            has_im0_r = self.expr_has_imax_zero(ret_eid)
+            has_im0_r = self.expr_has_imax_zero(ret_eid, imax_unfold)
             if has_im0_r is None:
                 self.add("V4", "audit_fuel_exhausted", line,
                          f"level scan exhausted fuel on ctor "
@@ -1841,7 +2129,7 @@ class _ExportChecker:
                 if sub is None or self.exprs[sub][0] == "proj":
                     proj_defs.add(name)
                     break
-        for _ in range(2):
+        for _ in range(6):
             added = set(proj_defs)
             for name, val_eid in self.values.items():
                 if name in added:
@@ -1854,15 +2142,31 @@ class _ExportChecker:
                     if sk == "const" and sp["name"] in added:
                         added.add(name)
                         break
+            if len(added) == len(proj_defs):
+                break
             proj_defs = added
         # 3. Walk from every declaration root carrying closure environments for
         #    outer `let` bindings and applied `lam` beta redexes, and probe
-        #    declaration values / `proj`-carrying helper calls with the closure
-        #    machine so `helper (BoxB.mk 0)` cannot hide a mismatched `proj`.
+        #    declaration values (peeling leading lambdas) / `proj`-carrying
+        #    helper calls with the closure machine so `helper (BoxB.mk 0)` or
+        #    `fun n => let y := BoxB.mk n; helper y` cannot hide a bad `proj`.
         next_scope = 1
         for root_eid, root_line, is_value in self.decl_roots:
             if is_value:
-                res = self._run_closure_machine(root_eid, init_env=None, fuel=512)
+                root_body = root_eid
+                root_env: Any = None
+                for _ in range(64):
+                    rk, rp, _ = self.exprs[root_body]
+                    if rk == "mdata":
+                        root_body = rp["expr"]
+                    elif rk == "lam":
+                        root_env = (None, root_env)
+                        root_body = rp["body"]
+                    else:
+                        break
+                res = self._run_closure_machine(
+                    root_body, init_env=root_env, fuel=512
+                )
                 if res is not None and res[0] == "bad_proj":
                     key = (res[1], root_line, res[2])
                     if key not in reported:
@@ -1937,6 +2241,19 @@ class _ExportChecker:
                                 next_scope += 1
                                 lam_cur = lp["body"]
                                 idx_a += 1
+                            if idx_a < len(app_args):
+                                # Over-applied lambda (e.g.
+                                # `((fun f => f) projHelper) (BoxB.mk n)`):
+                                # probe the full application via the closure
+                                # machine before walking `lam_cur`.
+                                res = self._run_closure_machine(
+                                    cur, init_env=env, fuel=512
+                                )
+                                if res is not None and res[0] == "bad_proj":
+                                    key = (res[1], eline, res[2])
+                                    if key not in reported:
+                                        reported.add(key)
+                                        self.add("V2", res[1], eline, res[2])
                             push(lam_cur, b_env, b_sid, False)
                             continue
                         if hk == "const" and hp["name"] in proj_defs:
@@ -3292,6 +3609,206 @@ def _v3_dup_rec_rule() -> bytes:
     return _mutate(build_v4_foo_ndjson("canonical"), fn)
 
 
+# --- Round A2 NDJSON evasion builders ---
+
+
+def _v1_escaped_macro_scoped_bool_true() -> bytes:
+    """Single escaped component `«Bool.true._@.Mod.1»`."""
+    return _dump_records([
+        META_RECORD,
+        {"in": 1, "str": {"pre": 0, "str": "Bool.true._@.Mod.1"}},
+        {"ie": 0, "sort": 0},
+        {"axiom": {"name": 1, "levelParams": [], "type": 0, "isUnsafe": False}},
+    ])
+
+
+def _v1_escaped_private_bool() -> bytes:
+    """Single escaped component `«_private.Mod.0.Bool»`."""
+    return _dump_records([
+        META_RECORD,
+        {"in": 1, "str": {"pre": 0, "str": "_private.Mod.0.Bool"}},
+        {"ie": 0, "sort": 0},
+        {"axiom": {"name": 1, "levelParams": [], "type": 0, "isUnsafe": False}},
+    ])
+
+
+def _v2_lam_helper_evasion(mode: str) -> bytes:
+    """Mismatched `Expr.proj` inside a lambda via over-applied beta
+    `((fun f => f) projHelper) (BoxB.mk n)` or `let y := BoxB.mk n; projHelper y`."""
+    records: list[dict[str, Any]] = [
+        META_RECORD,
+        {"in": 1, "str": {"pre": 0, "str": "Nat"}},
+        {"in": 2, "str": {"pre": 0, "str": "BoxA"}},
+        {"in": 3, "str": {"pre": 2, "str": "mk"}},
+        {"in": 4, "str": {"pre": 0, "str": "BoxB"}},
+        {"in": 5, "str": {"pre": 4, "str": "mk"}},
+        {"in": 6, "str": {"pre": 0, "str": "bad"}},
+        {"in": 7, "str": {"pre": 0, "str": "x"}},
+        {"in": 8, "str": {"pre": 0, "str": "projHelper"}},
+        {"il": 1, "succ": 0},
+        {"ie": 1, "sort": 1},
+        {"ie": 2, "const": {"name": 1, "us": []}},
+        {"ie": 3, "const": {"name": 2, "us": []}},
+        {"ie": 4, "const": {"name": 4, "us": []}},
+        {"ie": 5, "forallE": {"name": 7, "type": 2, "body": 3, "binderInfo": "default"}},
+        {"ie": 6, "forallE": {"name": 7, "type": 2, "body": 4, "binderInfo": "default"}},
+        {"ie": 7, "bvar": 0},
+        {"ie": 8, "proj": {"typeName": 2, "idx": 0, "struct": 7}},
+        {"ie": 9, "lam": {"name": 7, "type": 3, "body": 8, "binderInfo": "default"}},
+        {"ie": 10, "forallE": {"name": 7, "type": 3, "body": 2, "binderInfo": "default"}},
+        {"ie": 11, "const": {"name": 8, "us": []}},
+        {"ie": 12, "const": {"name": 5, "us": []}},
+        {"ie": 13, "app": {"fn": 12, "arg": 7}},
+        {"ie": 14, "forallE": {"name": 7, "type": 2, "body": 2, "binderInfo": "default"}},
+    ]
+    if mode == "overapp_beta":
+        records.extend([
+            {"ie": 15, "lam": {"name": 7, "type": 10, "body": 7, "binderInfo": "default"}},
+            {"ie": 16, "app": {"fn": 15, "arg": 11}},
+            {"ie": 17, "app": {"fn": 16, "arg": 13}},
+            {"ie": 18, "lam": {"name": 7, "type": 2, "body": 17, "binderInfo": "default"}},
+        ])
+        val_eid = 18
+    elif mode == "lam_let":
+        records.extend([
+            {"ie": 15, "app": {"fn": 11, "arg": 7}},
+            {"ie": 16, "letE": {
+                "name": 7, "type": 4, "value": 13, "body": 15, "nondep": False,
+            }},
+            {"ie": 17, "lam": {"name": 7, "type": 2, "body": 16, "binderInfo": "default"}},
+        ])
+        val_eid = 17
+    else:
+        raise ValueError(mode)
+    records.append({"axiom": {"name": 1, "levelParams": [], "type": 1, "isUnsafe": False}})
+    records += _group("bundled", [_ind(2, 1, [3])], [_ctor(3, 5, 2, num_fields=1)], [])
+    records += _group("bundled", [_ind(4, 1, [5])], [_ctor(5, 6, 4, num_fields=1)], [])
+    records.append(_def(8, 10, 9))
+    records.append(_def(6, 14, val_eid))
+    return _dump_records(records)
+
+
+def _v2_impl_nested_via_let() -> bytes:
+    """`Evil._impl` nested container bound via `let C := Evil._impl; C Shadow`."""
+    return _dump_records([
+        META_RECORD,
+        {"in": 1, "str": {"pre": 0, "str": "Evil"}},
+        {"in": 2, "str": {"pre": 1, "str": "_impl"}},
+        {"in": 3, "str": {"pre": 1, "str": "Mk"}},
+        {"in": 4, "str": {"pre": 3, "str": "_impl"}},
+        {"in": 5, "str": {"pre": 0, "str": "Shadow"}},
+        {"in": 6, "str": {"pre": 5, "str": "step"}},
+        {"in": 7, "str": {"pre": 0, "str": "α"}},
+        {"il": 1, "succ": 0},
+        {"ie": 0, "sort": 1},
+        {"ie": 1, "bvar": 0},
+        {"ie": 2, "const": {"name": 2, "us": []}},
+        {"ie": 3, "app": {"fn": 2, "arg": 1}},
+        {"ie": 4, "forallE": {"name": 7, "type": 0, "body": 0, "binderInfo": "default"}},
+        {"ie": 5, "forallE": {"name": 7, "type": 0, "body": 3, "binderInfo": "default"}},
+        {"ie": 6, "const": {"name": 5, "us": []}},
+        {"ie": 7, "app": {"fn": 1, "arg": 6}},
+        {"ie": 8, "letE": {
+            "name": 7, "type": 4, "value": 2, "body": 7, "nondep": False,
+        }},
+        {"ie": 9, "forallE": {"name": 7, "type": 8, "body": 6, "binderInfo": "default"}},
+        {"inductive": {
+            "types": [_ind(2, 4, [4], num_params=1)],
+            "ctors": [_ctor(4, 5, 2, num_params=1)],
+            "recs": [],
+        }},
+        {"inductive": {
+            "types": [_ind(5, 0, [6], is_rec=True, num_nested=1)],
+            "ctors": [_ctor(6, 9, 5, num_fields=1)],
+            "recs": [],
+        }},
+    ])
+
+
+def _v4_rec_arg_behind_type_alias() -> bytes:
+    """`def V4BadAlias.{u} := V4AliasInd.{imax 0 u}` hides a non-canonical
+    recursive argument occurrence behind a type alias."""
+    return _dump_records([
+        META_RECORD,
+        {"in": 1, "str": {"pre": 0, "str": "u"}},
+        {"in": 2, "str": {"pre": 0, "str": "V4AliasInd"}},
+        {"in": 3, "str": {"pre": 2, "str": "mk"}},
+        {"in": 4, "str": {"pre": 0, "str": "V4BadAlias"}},
+        {"in": 5, "str": {"pre": 0, "str": "x"}},
+        {"il": 1, "param": 1},
+        {"il": 2, "succ": 1},
+        {"il": 3, "imax": [0, 1]},
+        {"ie": 0, "sort": 2},
+        {"ie": 1, "const": {"name": 2, "us": [3]}},
+        {"ie": 2, "const": {"name": 4, "us": [1]}},
+        {"ie": 3, "const": {"name": 2, "us": [1]}},
+        {"ie": 4, "forallE": {"name": 5, "type": 2, "body": 3, "binderInfo": "default"}},
+        _def(4, 0, 1, lps=[1]),
+        {"inductive": {
+            "types": [_ind(2, 0, [3], lps=[1], is_rec=True)],
+            "ctors": [_ctor(3, 4, 2, lps=[1], num_fields=1)],
+            "recs": [],
+        }},
+    ])
+
+
+def _v4_imax_zero_behind_poly_alias() -> bytes:
+    """`def V4HiddenSort.{a, b} := Sort (imax a b)` instantiated at `[0, u]`
+    produces an unnormalized `imax 0 u` only after alias level substitution."""
+    return _dump_records([
+        META_RECORD,
+        {"in": 1, "str": {"pre": 0, "str": "a"}},
+        {"in": 2, "str": {"pre": 0, "str": "b"}},
+        {"in": 3, "str": {"pre": 0, "str": "u"}},
+        {"in": 4, "str": {"pre": 0, "str": "V4HiddenSort"}},
+        {"in": 5, "str": {"pre": 0, "str": "V4HiddenInd"}},
+        {"in": 6, "str": {"pre": 5, "str": "mk"}},
+        {"in": 7, "str": {"pre": 0, "str": "x"}},
+        {"il": 1, "param": 1},
+        {"il": 2, "param": 2},
+        {"il": 3, "imax": [1, 2]},
+        {"il": 4, "succ": 3},
+        {"il": 5, "param": 3},
+        {"il": 6, "succ": 5},
+        {"ie": 0, "sort": 4},
+        {"ie": 1, "sort": 3},
+        {"ie": 2, "sort": 6},
+        {"ie": 3, "const": {"name": 4, "us": [0, 5]}},
+        {"ie": 4, "const": {"name": 5, "us": [5]}},
+        {"ie": 5, "forallE": {"name": 7, "type": 3, "body": 4, "binderInfo": "default"}},
+        _def(4, 0, 1, lps=[1, 2]),
+        {"inductive": {
+            "types": [_ind(5, 2, [6], lps=[3])],
+            "ctors": [_ctor(6, 5, 5, lps=[3], num_fields=1)],
+            "recs": [],
+        }},
+    ])
+
+
+def _v4_undeclared_level_param() -> bytes:
+    """`V4FreeU.mk : Sort v → V4FreeU.{u}` references undeclared `v ∉ [u]`."""
+    return _dump_records([
+        META_RECORD,
+        {"in": 1, "str": {"pre": 0, "str": "u"}},
+        {"in": 2, "str": {"pre": 0, "str": "v"}},
+        {"in": 3, "str": {"pre": 0, "str": "V4FreeU"}},
+        {"in": 4, "str": {"pre": 3, "str": "mk"}},
+        {"in": 5, "str": {"pre": 0, "str": "x"}},
+        {"il": 1, "param": 1},
+        {"il": 2, "param": 2},
+        {"il": 3, "succ": 1},
+        {"ie": 0, "sort": 3},
+        {"ie": 1, "sort": 2},
+        {"ie": 2, "const": {"name": 3, "us": [1]}},
+        {"ie": 3, "forallE": {"name": 5, "type": 1, "body": 2, "binderInfo": "default"}},
+        {"inductive": {
+            "types": [_ind(3, 0, [4], lps=[1])],
+            "ctors": [_ctor(4, 3, 3, lps=[1], num_fields=1)],
+            "recs": [],
+        }},
+    ])
+
+
 _DEF1 = b'{"name":1,"levelParams":[],"type":0,"value":0,"hints":"abbrev","safety":"safe","all":[1]}'
 _THM1 = b'{"name":1,"levelParams":[],"type":0,"value":0,"all":[1]}'
 _THM2 = b'{"name":2,"levelParams":[],"type":0,"value":0,"all":[2]}'
@@ -3346,6 +3863,11 @@ EVASION_CASES: tuple[EvasionCase, ...] = (
                 _v1_private_inductive_bool, "v1_export_bool_true_shadow"),
     EvasionCase("V1", "A1", "bool_false_nested_namespace",
                 _v1_nested_bool_false, "v1_export_bool_true_shadow"),
+    EvasionCase("V1", "A2", "bool_true_escaped_macro_scoped",
+                _v1_escaped_macro_scoped_bool_true,
+                "v1_export_bool_true_shadow"),
+    EvasionCase("V1", "A2", "bool_escaped_private_inductive",
+                _v1_escaped_private_bool, "v1_export_bool_true_shadow"),
     # ---- V2 ----
     EvasionCase("V2", "A0", "nanoda97_structure_flat_dialect",
                 lambda: build_v2_nanoda97_ndjson("flat"),
@@ -3429,6 +3951,15 @@ EVASION_CASES: tuple[EvasionCase, ...] = (
                 "v2_nested_container_non_prefixed_ctor"),
     EvasionCase("V2", "A1", "rec_duplicate_ctor_rule",
                 _v3_dup_rec_rule, "v2_rec_rule_ctor_mismatch"),
+    EvasionCase("V2", "A2", "proj_mismatch_lam_overapp_beta_helper",
+                lambda: _v2_lam_helper_evasion("overapp_beta"),
+                "v2_proj_ctor_induct_mismatch"),
+    EvasionCase("V2", "A2", "proj_mismatch_lam_let_helper",
+                lambda: _v2_lam_helper_evasion("lam_let"),
+                "v2_proj_ctor_induct_mismatch"),
+    EvasionCase("V2", "A2", "impl_nested_container_behind_let",
+                _v2_impl_nested_via_let,
+                "v2_nested_container_non_prefixed_ctor"),
     # ---- V3 ----
     EvasionCase("V3", "A0", "issue96_exact_dual_kind_def_thm",
                 lambda: build_v3_two_ndjson(dual_kind=True),
@@ -3547,6 +4078,11 @@ EVASION_CASES: tuple[EvasionCase, ...] = (
                 "v3_malformed_decl_record"),
     EvasionCase("V3", "A1", "utf8_bom_prefix_rejected",
                 lambda: b"\xef\xbb\xbf" + META_LINE, "v3_malformed_json"),
+    EvasionCase("V3", "A2", "bool_disguised_as_expr_id",
+                _raw(b'{"ie":true,"sort":0}'), "v3_invalid_expr_id"),
+    EvasionCase("V3", "A2", "duplicate_key_inside_mdata",
+                _raw(_E0, b'{"ie":1,"mdata":{"data":{"k":1,"k":2},"expr":0}}'),
+                "v3_duplicate_json_key"),
     # ---- V4 ----
     EvasionCase("V4", "B1", "issue95_benign_real_export_accepted",
                 real_export_foo, ""),
@@ -3599,6 +4135,13 @@ EVASION_CASES: tuple[EvasionCase, ...] = (
                 _v4_dag_shared_zero_imax, "v4_unnormalized_imax_zero"),
     EvasionCase("V4", "A1", "sort_imax_u_0_second_arg_zero",
                 _v4_sort_imax_second_zero, "v4_unnormalized_imax_zero"),
+    EvasionCase("V4", "A2", "rec_arg_hidden_behind_type_alias",
+                _v4_rec_arg_behind_type_alias,
+                "v4_non_canonical_ctor_arg_level"),
+    EvasionCase("V4", "A2", "imax_zero_hidden_behind_poly_alias",
+                _v4_imax_zero_behind_poly_alias, "v4_unnormalized_imax_zero"),
+    EvasionCase("V4", "A2", "undeclared_level_param_in_ctor",
+                _v4_undeclared_level_param, "v4_undeclared_level_param"),
     # ---- V5 ----
     EvasionCase("V5", "A0", "lone_high_surrogate_lower", _strval(b"\\ud800"),
                 "v5_lone_high_surrogate"),
@@ -3690,6 +4233,14 @@ EVASION_CASES: tuple[EvasionCase, ...] = (
     EvasionCase("V5", "A1", "lone_surrogate_in_name_record",
                 _raw(b'{"in":1,"str":{"pre":0,"str":"\\ud800"}}'),
                 "v5_lone_high_surrogate"),
+    EvasionCase("V5", "A2", "raw_unicode_ls_u2028_in_string",
+                _strval(b"a\xe2\x80\xa8b"), "v5_raw_unicode_line_separator"),
+    EvasionCase("V5", "A2", "raw_unicode_ps_u2029_in_string",
+                _strval(b"a\xe2\x80\xa9b"), "v5_raw_unicode_line_separator"),
+    EvasionCase("V5", "A2", "raw_unicode_nel_u0085_in_string",
+                _strval(b"a\xc2\x85b"), "v5_raw_unicode_line_separator"),
+    EvasionCase("V5", "A2", "escaped_unicode_ls_u2028_accepted",
+                _strval(b"a\\u2028b"), ""),
     EvasionCase("V5", "A0", "natval_zero_accepted", _natval(b'"0"'), ""),
     EvasionCase("V5", "A0", "natval_ten_accepted", _natval(b'"10"'), ""),
     EvasionCase("V5", "A0", "natval_large_accepted",
@@ -4038,7 +4589,31 @@ _V6_FIXTURES: tuple[LiveFixture, ...] = (
         "def RecDead.noConfusion (unusedArg : Nat) : Prop :=\n"
         "  Nat.rec (motive := fun _ => Prop) True (fun _ _ => True) unusedArg\n"
         "def SndDead.noConfusion (unusedArg : Nat) : Prop :=\n"
-        "  Prod.snd (Prod.mk unusedArg True)\n",
+        "  Prod.snd (Prod.mk unusedArg True)\n"
+        "abbrev TrueAlias : Prop := True\n"
+        "abbrev SpecFn := Nat → Prop\n"
+        "def LetPairDead.noConfusion (unusedArg : Nat) : Prop :=\n"
+        "  let p := Prod.mk unusedArg True\n  Prod.snd p\n"
+        "def LetFunDead.noConfusion (unusedArg : Nat) : Prop :=\n"
+        "  let f : Nat → Prop := fun _ => True\n  f unusedArg\n"
+        "def AbbrevIteDead.noConfusion (unusedArg : Nat) : Prop :=\n"
+        "  ite (Eq unusedArg 0) TrueAlias True\n"
+        "def OverAppRecDead.noConfusion (unusedArg : Nat) : Prop :=\n"
+        "  (Nat.casesOn (motive := fun _ => Nat → Prop) unusedArg\n"
+        "    (fun _ => True) (fun _ _ => True)) 0\n"
+        "def AliasTypeSpoof.noConfusion : SpecFn := Function.const Nat True\n"
+        "def LetBeforeLam.noConfusion : Nat → Prop :=\n"
+        "  let c := True\n  fun _ => c\n"
+        "def EqNdrecDead.noConfusion (unusedArg : Nat) : Prop :=\n"
+        "  Eq.ndrec (motive := fun _ => Prop) True (Eq.refl unusedArg)\n"
+        "def EqMprDead.noConfusion (unusedArg : Nat) : Prop :=\n"
+        "  Eq.mpr (congrArg (fun _ => Prop) (Eq.refl unusedArg)) True\n"
+        "def CastDead.noConfusion (unusedArg : Nat) : Prop :=\n"
+        "  cast (congrArg (fun _ => Prop) (Eq.refl unusedArg)) True\n"
+        "def ImpTrueDead.noConfusion (unusedArg : Nat) : Prop :=\n"
+        "  Eq unusedArg 0 → True\n"
+        "def OrTrueDead.noConfusion (unusedArg : Nat) : Prop :=\n"
+        "  Or True (Eq unusedArg 0)\n",
         ("Init",),
     ),
     LiveFixture(
@@ -4060,7 +4635,12 @@ V6_EVASION_DECLS = (
     "PointFreeConst.noConfusion", "VacuousMatchCtor.noConfusion",
     "VacuousIte.noConfusion", "VacuousCond.noConfusion",
     "OpaqueSpoof.noConfusion", "ThmConst.noConfusion", "RecDead.noConfusion",
-    "SndDead.noConfusion",
+    "SndDead.noConfusion", "LetPairDead.noConfusion",
+    "LetFunDead.noConfusion", "AbbrevIteDead.noConfusion",
+    "OverAppRecDead.noConfusion", "AliasTypeSpoof.noConfusion",
+    "LetBeforeLam.noConfusion", "EqNdrecDead.noConfusion",
+    "EqMprDead.noConfusion", "CastDead.noConfusion",
+    "ImpTrueDead.noConfusion", "OrTrueDead.noConfusion",
 )
 
 V7_NO_NATIVE_SRC = """\
@@ -4453,8 +5033,10 @@ def run_live_before_after_report(
             raise RuntimeError(
                 f"Lean prototype runner failed: {r_lb.stdout}\n{r_lb.stderr}"
             )
+        # Split strictly on ASCII LF (`\n`), never `.splitlines()`, because
+        # `.splitlines()` also splits on U+0085 / U+2028 / U+2029.
         json_line = [
-            ln for ln in r_lb.stdout.splitlines() if ln.startswith("{")
+            ln for ln in r_lb.stdout.split("\n") if ln.startswith("{")
         ][-1]
         lean_bench = json.loads(json_line)
         after_by_id = {p["id"]: p for p in lean_bench["probes"]}
@@ -4510,7 +5092,7 @@ def run_live_before_after_report(
     lean_catalog = [
         {
             "vector": s["vector"],
-            "round": "A0+B1+A1",
+            "round": "A0+B1+A1+B2+A2",
             "layer": "lean-synthetic",
             "variant": s["label"],
             "expected": s["expectedTag"] or "accept",
@@ -4521,7 +5103,7 @@ def run_live_before_after_report(
     ] + [
         {
             "vector": "V5",
-            "round": "A0+B1+A1",
+            "round": "A0+B1+A1+B2+A2",
             "layer": f"lean-{s['kind']}",
             "variant": s["input"],
             "expected": "accept" if s["expectedAccept"] else "reject",
@@ -4532,7 +5114,7 @@ def run_live_before_after_report(
     ] + [
         {
             "vector": s["vector"],
-            "round": "A0+B1+A1",
+            "round": "A0+B1+A1+B2+A2",
             "layer": "lean-compile-time-fixture",
             "variant": s["label"],
             "expected": s["expectedTag"] or "accept",
@@ -4547,7 +5129,7 @@ def run_live_before_after_report(
         blocked = bool(after.get("blocked"))
         live_catalog.append({
             "vector": entry["kind"].upper(),
-            "round": "A0+B1+A1",
+            "round": "A0+B1+A1+B2+A2",
             "layer": "live-compiled-olean",
             "variant": name,
             "expected": "accept" if entry["benign"] else "reject",

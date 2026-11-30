@@ -74,6 +74,7 @@ class TestStrictNdjsonGuards(unittest.TestCase):
                 self.assertTrue(any(not c.expected_tag for c in cases))
                 self.assertTrue(any(c.round == "B1" for c in cases))
                 self.assertTrue(any(c.round == "A1" for c in cases))
+                self.assertTrue(any(c.round == "A2" for c in cases))
         rows = proto.run_evasion_catalog()
         self.assertEqual(len(rows), len(proto.EVASION_CASES))
         self.assertTrue(all(r["pass"] for r in rows))
