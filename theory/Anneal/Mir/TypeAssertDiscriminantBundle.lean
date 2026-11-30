@@ -28,21 +28,27 @@ and (in lockstep) `Trusted.Rustc.V2026_08_01.MirSemantics.Terminators`:
   or an abort), `TadObs` (verdicts), `TadObsRep`, and the constructive
   `tadCodec : CodecLaws TadNormalObs TadObsRep` with tight `ValidRep` and
   malformed-wire rejection.
-* **§2–§3 Fixtures**: `89` shared `CapturedMir` fixtures, written once
+* **§2–§3 Fixtures**: `105` shared `CapturedMir` fixtures, written once
   and instantiated verbatim in both dialects (`TadV06`, `TadV08`).
 * **§4 Trusted runner**: `tadTrustedObserve` / `tadTrustedV08Observe` execute
   the *unmodified* `stepMirFn` of each dialect in `basic` mode (every `retag`
   erased) and `treeBorrows` mode. Kernel-checked tables pin every raw outcome
   (so fuel exhaustion and external calls are visibly absent), the out-of-range
   cells fail closed, V06/V08 lockstep parity holds on every case except the
-  four documented `V2026_06_01`-only tag-table cases, and the only
-  mode-sensitive cell is the Tree Borrows `discriminant_value` flip (case
-  `63`: `255` in `basic`, UB in `treeBorrows`).
+  five documented `V2026_06_01`-only tag-table cases (`60, 61, 65, 68, 97`),
+  the only mode-sensitive cell is the Tree Borrows `discriminant_value` flip
+  (case `63`: `255` in `basic`, UB in `treeBorrows`), and universal
+  constructive theorems prove `laxRejectsValidityFill = true →
+  strictAcceptsValidityFill = false` across ALL types and layouts in both
+  dialects.
 * **§5 Classification** (`TadCaseClass`): full three-way agreement,
-  Trusted + LeanMiri (MiniRust fails closed: floats, `char`, type queries),
-  the intentional F2 split on failing `assert_*` (Trusted aborts like
-  CTFE/codegen; LeanMiri's dispatcher is a no-op), Trusted-only cells, honest
-  fail-closed `.unsupported` boundaries, and out-of-range.
+  Trusted + LeanMiri (MiniRust fails closed: floats, `char`, type queries,
+  non-enum discriminants, F18 `&!`/`Box<!>` layout-inhabitedness), the
+  intentional F2 split on failing `assert_*` (Trusted aborts like CTFE/codegen;
+  LeanMiri's dispatcher is a no-op), Trusted-only cells (including wrong-arity
+  `size_of`/`abort_immediate` and wrong-width `offset_of` where vendored
+  reference interpreters do not raise UB), honest fail-closed `.unsupported`
+  boundaries, and out-of-range.
 * **§6 Authorities and bundles**: `TadMrAuthority` / `TadLmAuthority` with
   gated table certificates, the constructive corpus layer, `mkTadDualBundle`,
   per-domain bundles, and the witness projections Episode 2 instantiates.
@@ -177,7 +183,7 @@ def TadRaw.verdict : TadRaw → TadObs
 def tadFuel : Nat := 24
 
 /-- Number of canonical cases. -/
-def tadCaseCount : Nat := 89
+def tadCaseCount : Nat := 105
 
 /-! ## §3. Shared fixtures -/
 
@@ -347,6 +353,32 @@ def lZstUninhabited : TypeLayout :=
   { size := ⟨0⟩, align := ⟨1⟩, backendRepr := .memory,
     fields := .arbitrary [⟨0⟩, ⟨0⟩] [0, 1], variants := .single 0, isUninhabited := true,
     fieldLayouts := [2, 2] }
+/-- `Box<T>` (non-null pointer layout, inhabited even for `Box<!>`, F18). -/
+def lBox : TypeLayout :=
+  { size := ⟨8⟩, align := ⟨8⟩,
+    backendRepr := .scalar (.initialized (.pointer 0) { start := 1, end_ := 18446744073709551615 }),
+    fields := .arbitrary [⟨0⟩] [0], variants := .single 0, isUninhabited := false,
+    fieldLayouts := [4] }
+/-- `Option<!>` (`Variants::Single { index: 0 }`, size `0`, align `1`). -/
+def lOptionNever : TypeLayout :=
+  { size := ⟨0⟩, align := ⟨1⟩, backendRepr := .memory,
+    fields := .arbitrary [] [], variants := .single 0, isUninhabited := false }
+/-- Synthetic `TagAt4`: direct `u32` tag `0..=1` at non-zero byte offset `4` (F7). -/
+def lTagAt4 : TypeLayout :=
+  withTagTable
+  { size := ⟨8⟩, align := ⟨4⟩, backendRepr := .memory,
+    fields := .arbitrary [⟨4⟩] [0],
+    variants := .multiple (.initialized (.int 32 false) { start := 0, end_ := 1 }) 0
+      [.arbitrary [] [], .arbitrary [] []],
+    isUninhabited := false } [0, 1]
+/-- `#[repr(C, u8)] enum PartialEmpty { A(u8), B(!) }` (tag range `0..=1`, variant 1 uninhabited). -/
+def lPartialEmpty : TypeLayout :=
+  withTagTable
+  { size := ⟨2⟩, align := ⟨1⟩, backendRepr := .memory,
+    fields := .arbitrary [⟨0⟩] [0],
+    variants := .multiple (.initialized (.int 8 false) { start := 0, end_ := 1 }) 0
+      [.arbitrary [⟨1⟩] [0], .arbitrary [⟨1⟩] [0]],
+    isUninhabited := false } [0, 1]
 
 /-- Shared layout table (index = position). -/
 def tadLayouts : LayoutTable :=
@@ -356,7 +388,7 @@ def tadLayouts : LayoutTable :=
                 lU8NonZeroPat, lResultNz, lMaybeUninitU32, lMaybeUninitU8, lUnitMaybeUninitU8,
                 lOptionU32, lArrMaybeUninitU8x4, lOrdering, lNonZeroEnum, lNeg16,
                 lReorderedTup, lOptionNonZeroU8, lI16, lI32, lI128, lF32, lF64, lPresentNever,
-                lZstUninhabited] }
+                lZstUninhabited, lBox, lOptionNever, lTagAt4, lPartialEmpty] }
 
 @[reducible] def rGuarded : RigidTy := .adt "tad::Guarded" []
 @[reducible] def rAlign64Zst : RigidTy := .adt "tad::Align64Zst" []
@@ -372,6 +404,12 @@ def tadLayouts : LayoutTable :=
 @[reducible] def rOpaque : RigidTy := .adt "tad::OpaqueAdt" []
 @[reducible] def rPresentNever : RigidTy := .adt "tad::PresentNever" []
 @[reducible] def rZstUninhabited : RigidTy := .adt "tad::ZstUninhabited" []
+@[reducible] def rBoxU32 : RigidTy := .adt "alloc::boxed::Box" [.uint .u32]
+@[reducible] def rBoxUnit : RigidTy := .adt "alloc::boxed::Box" [.tuple []]
+@[reducible] def rBoxNever : RigidTy := .adt "alloc::boxed::Box" [.never]
+@[reducible] def rOptionNever : RigidTy := .adt "core::option::Option" [.never]
+@[reducible] def rTagAt4 : RigidTy := .adt "tad::TagAt4" []
+@[reducible] def rPartialEmpty : RigidTy := .adt "tad::PartialEmpty" []
 @[reducible] def rDyn : RigidTy := .dynamic "tad::OpaqueTrait"
 
 @[reducible] def tyU8 : Ty := { kind := .uint .u8, layoutIdx := 0 }
@@ -396,6 +434,12 @@ def tadLayouts : LayoutTable :=
 @[reducible] def tyOptionU32 : Ty := { kind := rOptionU32, layoutIdx := 20 }
 @[reducible] def tyOptionNonZeroU8 : Ty := { kind := rOptionNonZeroU8, layoutIdx := 26 }
 @[reducible] def tyPresentNever : Ty := { kind := rPresentNever, layoutIdx := 32 }
+@[reducible] def tyBoxU32 : Ty := { kind := rBoxU32, layoutIdx := 34 }
+@[reducible] def tyBoxUnit : Ty := { kind := rBoxUnit, layoutIdx := 34 }
+@[reducible] def tyBoxNever : Ty := { kind := rBoxNever, layoutIdx := 34 }
+@[reducible] def tyOptionNever : Ty := { kind := rOptionNever, layoutIdx := 35 }
+@[reducible] def tyTagAt4 : Ty := { kind := rTagAt4, layoutIdx := 36 }
+@[reducible] def tyPartialEmpty : Ty := { kind := rPartialEmpty, layoutIdx := 37 }
 @[reducible] def tyRefOf (pointee : RigidTy) : Ty := { kind := .ref .not pointee, layoutIdx := 4 }
 @[reducible] def tyMutRefOf (pointee : RigidTy) : Ty := { kind := .ref .mut pointee, layoutIdx := 4 }
 
@@ -417,10 +461,11 @@ def witnessDecls : List Ty :=
     tyOrdering, tyNonZeroEnum, tyNeg16,
     { kind := .tuple [.uint .u8, rGuarded, .uint .u8], layoutIdx := 25 },
     tyOptionNonZeroU8, tyGuarded, tyPresentNever,
-    { kind := rZstUninhabited, layoutIdx := 33 } ]
+    { kind := rZstUninhabited, layoutIdx := 33 },
+    tyBoxU32, tyBoxUnit, tyBoxNever, tyOptionNever, tyTagAt4, tyPartialEmpty ]
 
 /-- Number of witness locals (locals `1 .. witnessCount`). -/
-def witnessCount : Nat := 19
+def witnessCount : Nat := 25
 
 /-- First local index after the return place and the witnesses. -/
 @[reducible] def wl (k : Nat) : Nat := witnessCount + 1 + k
@@ -428,17 +473,25 @@ def witnessCount : Nat := 19
 def fFnAbi : FnAbi :=
   { args := [], ret := { layout := lU32, mode := .direct }, conv := .rust, canUnwind := false }
 
+/-- Body with return type `retTy`, the shared witnesses, `extra` locals, and
+global allocations `allocs`. -/
+def fBodyWithAllocs (name : String) (retTy : Ty) (extra : List Ty)
+    (blocks : List BasicBlockData) (allocs : List CapturedAllocation) : CapturedMir :=
+  { defPath := name, phase := .runtimePostCleanup, role := .subject, argCount := 0,
+    localDecls := (retTy :: witnessDecls ++ extra).map fDecl, basicBlocks := blocks,
+    fnAbi := fFnAbi, layouts := tadLayouts, allocations := allocs }
+
 /-- Body with return type `retTy`, the shared witnesses, and `extra` locals. -/
 def fBody (name : String) (retTy : Ty) (extra : List Ty) (blocks : List BasicBlockData) :
     CapturedMir :=
-  { defPath := name, phase := .runtimePostCleanup, role := .subject, argCount := 0,
-    localDecls := (retTy :: witnessDecls ++ extra).map fDecl, basicBlocks := blocks,
-    fnAbi := fFnAbi, layouts := tadLayouts, allocations := [] }
+  fBodyWithAllocs name retTy extra blocks []
 
 @[reducible] def fFnOp (path : String) (tys : List RigidTy := []) : Operand :=
   .constant { ty := { kind := .fnDef path tys, layoutIdx := 0 }, val := .zeroSized }
 @[reducible] def fConst (ty : Ty) (bits width : Nat) : Operand :=
   .constant { ty, val := .scalar (.int ⟨bits, width⟩) }
+@[reducible] def fPtrConst (pointee : RigidTy) (allocId offsetBytes : Nat) : Operand :=
+  .constant { ty := tyRefOf pointee, val := .scalar (.ptr { allocId, offsetBytes } 8) }
 
 /-- `_0 = path::<tys>(args)` then return. -/
 def fCallRet (name : String) (retTy : Ty) (extra : List Ty) (pre : List StatementKind)
@@ -446,6 +499,14 @@ def fCallRet (name : String) (retTy : Ty) (extra : List Ty) (pre : List Statemen
   fBody name retTy extra
     [fBb pre (.call (fFnOp path tys) args (fLoc 0) (some 1) .continue_),
      fBb [] .return_]
+
+/-- `_0 = path::<tys>(args)` with global allocations `allocs`, then return. -/
+def fCallRetAllocs (name : String) (retTy : Ty) (allocs : List CapturedAllocation)
+    (path : String) (tys : List RigidTy) (args : List Operand) : CapturedMir :=
+  fBodyWithAllocs name retTy []
+    [fBb [] (.call (fFnOp path tys) args (fLoc 0) (some 1) .continue_),
+     fBb [] .return_]
+    allocs
 
 /-- Diverging call `path::<tys>(args)` (no return target). -/
 def fCallDiv (name : String) (tys : List RigidTy) (path : String) (args : List Operand) :
@@ -479,15 +540,16 @@ def fDiscr (name : String) (retTy xTy : Ty) (init : Rvalue) (tArg : RigidTy) : C
 def fF2I (name : String) (fTy iTy : Ty) (fBytes bits : Nat) : CapturedMir :=
   fCallRet name iTy [] [] pFloatToInt [fTy.kind, iTy.kind] [fConst fTy bits fBytes]
 
-/-- Every type queried by the validity fixtures (cases `25 .. 56`), checked under
-both fills by `tad_validity_lax_strict_exclusive`. -/
+/-- Every type queried by the validity fixtures (cases `25 .. 56` and
+`90 .. 96`), checked under both fills by `tad_validity_lax_strict_exclusive`. -/
 def validityTypes : List RigidTy :=
   [.uint .u32, .bool, .char, rNonZeroU8, .ref .not (.uint .u32), .fnPtr [] (.tuple []) .safe .rust,
    .tuple [.uint .u32, rNonZeroU8], .array rNonZeroU8 1, rResultNz, rMaybeUninitU32, rAlign64Zst,
    .rawPtr .not (.uint .u8), .float .f32, .uint .u8, .ref .not (.tuple []), .ref .not .never,
    rMaybeUninitU8, .tuple [.tuple [], rMaybeUninitU8], rOptionU32, .array rMaybeUninitU8 4,
    .ref .not rAlign64Zst, .never, .tuple [.uint .u8, .never], rZstUninhabited, .ref .not (.uint .u8),
-   .array .never 0, .array .never 1, rOpaque]
+   .array .never 0, .array .never 1, rOpaque, .rawPtr .not (.param 0 "T"), .rawPtr .not rDyn,
+   rPresentNever, rTagAt4, rBoxU32, rBoxUnit, rBoxNever, rPartialEmpty]
 
 /-- Local declarations shared by every fixture body (the layout witnesses). -/
 def validityDecls : List LocalDecl := witnessDecls.map fDecl
@@ -744,7 +806,7 @@ def case61 : CapturedMir :=
 def case62 : CapturedMir :=
   fDiscr "tad::c62" tyI8 tyOrdering (.use (fConst tyOrdering 2 1)) rOrdering
 
-/-- Case 63 (`discriminantValue`): Tree Borrows: read through a `&mut Ordering` disabled by a parent write. -/
+/-- Case 63 (`discriminantValue`): Tree Borrows: `FnEntry`-protected active `&mut Ordering` vs foreign `discriminant_value(raw)` read. -/
 def case63 : CapturedMir :=
   fBody "tad::c63" tyI8 [tyOrdering, { kind := .rawPtr .mut rOrdering, layoutIdx := 3 }, tyMutRefOf rOrdering]
     [fBb [.storageLive (wl 0), .storageLive (wl 1), .storageLive (wl 2),
@@ -856,6 +918,96 @@ def case87 : CapturedMir :=
 def case88 : CapturedMir :=
   fF2I "tad::c88" tyF64 tyI64 8 0x8000000000000000
 
+/-- Case 89 (`offsetOf`): `offset_of` with an uninitialized `u32` variant operand is UB (F11). -/
+def case89 : CapturedMir :=
+  fCallRet "tad::c89" tyUsize [tyU32] [.storageLive (wl 0)]
+    pOffsetOf [.tuple [.uint .u8, .uint .u32]] [.copy (fLoc (wl 0)), fConst tyU32 0 4]
+
+/-- Case 90 (`assertZeroValid`): `assert_zero_valid::<*const T>()` fails closed (generic pointee may be `dyn Trait`). -/
+def case90 : CapturedMir :=
+  fNullary "tad::c90" tyUnit pAssertZero [.rawPtr .not (.param 0 "T")]
+
+/-- Case 91 (`assertZeroValid`): `assert_zero_valid::<*const dyn Trait>()` aborts (non-null vtable). -/
+def case91 : CapturedMir :=
+  fNullary "tad::c91" tyUnit pAssertZero [.rawPtr .not rDyn]
+
+/-- Case 92 (`assertMemUninitializedValid`): `assert_mem_uninitialized_valid::<PresentNever>()` aborts (memory-ABI tag `0..=0`). -/
+def case92 : CapturedMir :=
+  fNullary "tad::c92" tyUnit pAssertUninit [rPresentNever]
+
+/-- Case 93 (`assertMemUninitializedValid`): `assert_mem_uninitialized_valid::<TagAt4>()` aborts (memory-ABI `u32` tag `0..=1`). -/
+def case93 : CapturedMir :=
+  fNullary "tad::c93" tyUnit pAssertUninit [rTagAt4]
+
+/-- Case 94 (`assertMemUninitializedValid`): `assert_mem_uninitialized_valid::<Box<u32>>()` aborts (`builtin_deref`, F3). -/
+def case94 : CapturedMir :=
+  fNullary "tad::c94" tyUnit pAssertUninit [rBoxU32]
+
+/-- Case 95 (`assertMemUninitializedValid`): `assert_mem_uninitialized_valid::<Box<()>>()` fails closed (Class 3, F3). -/
+def case95 : CapturedMir :=
+  fNullary "tad::c95" tyUnit pAssertUninit [rBoxUnit]
+
+/-- Case 96 (`assertInhabited`): `assert_inhabited::<Box<!>>()` returns (layout-inhabited, F18). -/
+def case96 : CapturedMir :=
+  fNullary "tad::c96" tyUnit pAssertInh [rBoxNever]
+
+/-- Case 97 (`discriminantValue`): global `Option<u32>::Some(<uninit>)` reads ONLY the tag (`1isize`, F7, V06 tag table). -/
+def case97 : CapturedMir :=
+  let alloc : CapturedAllocation :=
+    { allocId := 1001,
+      bytes := [some 1, some 0, some 0, some 0, none, none, none, none],
+      relocations := [], align := ⟨4⟩, mutability := .not }
+  fCallRetAllocs "tad::c97" tyIsize [alloc]
+    "core::intrinsics::discriminant_value" [rOptionU32] [fPtrConst rOptionU32 1001 0]
+
+/-- Case 98 (`discriminantValue`): global `Option<u32>` with uninit tag and init payload is UB (F7). -/
+def case98 : CapturedMir :=
+  let alloc : CapturedAllocation :=
+    { allocId := 1002,
+      bytes := [none, none, none, none, some 7, some 0, some 0, some 0],
+      relocations := [], align := ⟨4⟩, mutability := .not }
+  fCallRetAllocs "tad::c98" tyIsize [alloc]
+    "core::intrinsics::discriminant_value" [rOptionU32] [fPtrConst rOptionU32 1002 0]
+
+/-- Case 99 (`discriminantValue`): global `TagAt4` with uninit `[0..4)` and tag `1` at `[4..8)` returns `1isize` (F7, V06 tag table). -/
+def case99 : CapturedMir :=
+  let alloc : CapturedAllocation :=
+    { allocId := 1003,
+      bytes := [none, none, none, none, some 1, some 0, some 0, some 0],
+      relocations := [], align := ⟨4⟩, mutability := .not }
+  fCallRetAllocs "tad::c99" tyIsize [alloc]
+    "core::intrinsics::discriminant_value" [rTagAt4] [fPtrConst rTagAt4 1003 0]
+
+/-- Case 100 (`discriminantValue`): `discriminant_value::<u32>(null)` returns `0u8` without reading memory (F7). -/
+def case100 : CapturedMir :=
+  fCallRet "tad::c100" tyU8 [] []
+    "core::intrinsics::discriminant_value" [.uint .u32] [fPtrConst (.uint .u32) 0 0]
+
+/-- Case 101 (`discriminantValue`): `discriminant_value::<Option<!>>(null)` returns `0isize` without reading memory (F7). -/
+def case101 : CapturedMir :=
+  fCallRet "tad::c101" tyIsize [] []
+    "core::intrinsics::discriminant_value" [rOptionNever] [fPtrConst rOptionNever 0 0]
+
+/-- Case 102 (`discriminantValue`): `PartialEmpty::B` (`aggregate 1 [.unit]`) fails closed (no per-variant inhabitedness facts). -/
+def case102 : CapturedMir :=
+  fDiscr "tad::c102" tyU8 tyPartialEmpty
+    (.aggregate (.adt "tad::PartialEmpty" 1 none) [.constant { ty := tyUnit, val := .zeroSized }])
+    rPartialEmpty
+
+/-- Case 103 (`discriminantValue`): misaligned global pointer (`offset = 1`) to `Option<u32>` (`align = 4`) is UB. -/
+def case103 : CapturedMir :=
+  let alloc : CapturedAllocation :=
+    { allocId := 1004,
+      bytes := [some 0, some 1, some 0, some 0, some 0, some 0, some 0, some 0, some 0, some 0, some 0, some 0],
+      relocations := [], align := ⟨4⟩, mutability := .not }
+  fCallRetAllocs "tad::c103" tyIsize [alloc]
+    "core::intrinsics::discriminant_value" [rOptionU32] [fPtrConst rOptionU32 1004 1]
+
+/-- Case 104 (`discriminantValue`): null pointer to multi-variant `Ordering` is UB. -/
+def case104 : CapturedMir :=
+  fCallRet "tad::c104" tyI8 [] []
+    "core::intrinsics::discriminant_value" [rOrdering] [fPtrConst rOrdering 0 0]
+
 /-- Canonical fixture of each case (`none` outside `0 .. tadCaseCount - 1`). -/
 def fixture? : Nat → Option CapturedMir
   | 0 => some case0
@@ -947,6 +1099,22 @@ def fixture? : Nat → Option CapturedMir
   | 86 => some case86
   | 87 => some case87
   | 88 => some case88
+  | 89 => some case89
+  | 90 => some case90
+  | 91 => some case91
+  | 92 => some case92
+  | 93 => some case93
+  | 94 => some case94
+  | 95 => some case95
+  | 96 => some case96
+  | 97 => some case97
+  | 98 => some case98
+  | 99 => some case99
+  | 100 => some case100
+  | 101 => some case101
+  | 102 => some case102
+  | 103 => some case103
+  | 104 => some case104
   | _ => none
 
 /-- Callee of the Tree Borrows case `63`: `fn(x: &mut Ordering, raw: *mut Ordering) -> i8` with
@@ -1138,6 +1306,32 @@ def lZstUninhabited : TypeLayout :=
   { size := ⟨0⟩, align := ⟨1⟩, backendRepr := .memory,
     fields := .arbitrary [⟨0⟩, ⟨0⟩] [0, 1], variants := .single 0, isUninhabited := true,
     fieldLayouts := [2, 2] }
+/-- `Box<T>` (non-null pointer layout, inhabited even for `Box<!>`, F18). -/
+def lBox : TypeLayout :=
+  { size := ⟨8⟩, align := ⟨8⟩,
+    backendRepr := .scalar (.initialized (.pointer 0) { start := 1, end_ := 18446744073709551615 }),
+    fields := .arbitrary [⟨0⟩] [0], variants := .single 0, isUninhabited := false,
+    fieldLayouts := [4] }
+/-- `Option<!>` (`Variants::Single { index: 0 }`, size `0`, align `1`). -/
+def lOptionNever : TypeLayout :=
+  { size := ⟨0⟩, align := ⟨1⟩, backendRepr := .memory,
+    fields := .arbitrary [] [], variants := .single 0, isUninhabited := false }
+/-- Synthetic `TagAt4`: direct `u32` tag `0..=1` at non-zero byte offset `4` (F7). -/
+def lTagAt4 : TypeLayout :=
+  withTagTable
+  { size := ⟨8⟩, align := ⟨4⟩, backendRepr := .memory,
+    fields := .arbitrary [⟨4⟩] [0],
+    variants := .multiple (.initialized (.int 32 false) { start := 0, end_ := 1 }) 0
+      [.arbitrary [] [], .arbitrary [] []],
+    isUninhabited := false } [0, 1]
+/-- `#[repr(C, u8)] enum PartialEmpty { A(u8), B(!) }` (tag range `0..=1`, variant 1 uninhabited). -/
+def lPartialEmpty : TypeLayout :=
+  withTagTable
+  { size := ⟨2⟩, align := ⟨1⟩, backendRepr := .memory,
+    fields := .arbitrary [⟨0⟩] [0],
+    variants := .multiple (.initialized (.int 8 false) { start := 0, end_ := 1 }) 0
+      [.arbitrary [⟨1⟩] [0], .arbitrary [⟨1⟩] [0]],
+    isUninhabited := false } [0, 1]
 
 /-- Shared layout table (index = position). -/
 def tadLayouts : LayoutTable :=
@@ -1147,7 +1341,7 @@ def tadLayouts : LayoutTable :=
                 lU8NonZeroPat, lResultNz, lMaybeUninitU32, lMaybeUninitU8, lUnitMaybeUninitU8,
                 lOptionU32, lArrMaybeUninitU8x4, lOrdering, lNonZeroEnum, lNeg16,
                 lReorderedTup, lOptionNonZeroU8, lI16, lI32, lI128, lF32, lF64, lPresentNever,
-                lZstUninhabited] }
+                lZstUninhabited, lBox, lOptionNever, lTagAt4, lPartialEmpty] }
 
 @[reducible] def rGuarded : RigidTy := .adt "tad::Guarded" []
 @[reducible] def rAlign64Zst : RigidTy := .adt "tad::Align64Zst" []
@@ -1163,6 +1357,12 @@ def tadLayouts : LayoutTable :=
 @[reducible] def rOpaque : RigidTy := .adt "tad::OpaqueAdt" []
 @[reducible] def rPresentNever : RigidTy := .adt "tad::PresentNever" []
 @[reducible] def rZstUninhabited : RigidTy := .adt "tad::ZstUninhabited" []
+@[reducible] def rBoxU32 : RigidTy := .adt "alloc::boxed::Box" [.uint .u32]
+@[reducible] def rBoxUnit : RigidTy := .adt "alloc::boxed::Box" [.tuple []]
+@[reducible] def rBoxNever : RigidTy := .adt "alloc::boxed::Box" [.never]
+@[reducible] def rOptionNever : RigidTy := .adt "core::option::Option" [.never]
+@[reducible] def rTagAt4 : RigidTy := .adt "tad::TagAt4" []
+@[reducible] def rPartialEmpty : RigidTy := .adt "tad::PartialEmpty" []
 @[reducible] def rDyn : RigidTy := .dynamic "tad::OpaqueTrait"
 
 @[reducible] def tyU8 : Ty := { kind := .uint .u8, layoutIdx := 0 }
@@ -1187,6 +1387,12 @@ def tadLayouts : LayoutTable :=
 @[reducible] def tyOptionU32 : Ty := { kind := rOptionU32, layoutIdx := 20 }
 @[reducible] def tyOptionNonZeroU8 : Ty := { kind := rOptionNonZeroU8, layoutIdx := 26 }
 @[reducible] def tyPresentNever : Ty := { kind := rPresentNever, layoutIdx := 32 }
+@[reducible] def tyBoxU32 : Ty := { kind := rBoxU32, layoutIdx := 34 }
+@[reducible] def tyBoxUnit : Ty := { kind := rBoxUnit, layoutIdx := 34 }
+@[reducible] def tyBoxNever : Ty := { kind := rBoxNever, layoutIdx := 34 }
+@[reducible] def tyOptionNever : Ty := { kind := rOptionNever, layoutIdx := 35 }
+@[reducible] def tyTagAt4 : Ty := { kind := rTagAt4, layoutIdx := 36 }
+@[reducible] def tyPartialEmpty : Ty := { kind := rPartialEmpty, layoutIdx := 37 }
 @[reducible] def tyRefOf (pointee : RigidTy) : Ty := { kind := .ref .not pointee, layoutIdx := 4 }
 @[reducible] def tyMutRefOf (pointee : RigidTy) : Ty := { kind := .ref .mut pointee, layoutIdx := 4 }
 
@@ -1208,10 +1414,11 @@ def witnessDecls : List Ty :=
     tyOrdering, tyNonZeroEnum, tyNeg16,
     { kind := .tuple [.uint .u8, rGuarded, .uint .u8], layoutIdx := 25 },
     tyOptionNonZeroU8, tyGuarded, tyPresentNever,
-    { kind := rZstUninhabited, layoutIdx := 33 } ]
+    { kind := rZstUninhabited, layoutIdx := 33 },
+    tyBoxU32, tyBoxUnit, tyBoxNever, tyOptionNever, tyTagAt4, tyPartialEmpty ]
 
 /-- Number of witness locals (locals `1 .. witnessCount`). -/
-def witnessCount : Nat := 19
+def witnessCount : Nat := 25
 
 /-- First local index after the return place and the witnesses. -/
 @[reducible] def wl (k : Nat) : Nat := witnessCount + 1 + k
@@ -1219,17 +1426,25 @@ def witnessCount : Nat := 19
 def fFnAbi : FnAbi :=
   { args := [], ret := { layout := lU32, mode := .direct }, conv := .rust, canUnwind := false }
 
+/-- Body with return type `retTy`, the shared witnesses, `extra` locals, and
+global allocations `allocs`. -/
+def fBodyWithAllocs (name : String) (retTy : Ty) (extra : List Ty)
+    (blocks : List BasicBlockData) (allocs : List CapturedAllocation) : CapturedMir :=
+  { defPath := name, phase := .runtimePostCleanup, role := .subject, argCount := 0,
+    localDecls := (retTy :: witnessDecls ++ extra).map fDecl, basicBlocks := blocks,
+    fnAbi := fFnAbi, layouts := tadLayouts, allocations := allocs }
+
 /-- Body with return type `retTy`, the shared witnesses, and `extra` locals. -/
 def fBody (name : String) (retTy : Ty) (extra : List Ty) (blocks : List BasicBlockData) :
     CapturedMir :=
-  { defPath := name, phase := .runtimePostCleanup, role := .subject, argCount := 0,
-    localDecls := (retTy :: witnessDecls ++ extra).map fDecl, basicBlocks := blocks,
-    fnAbi := fFnAbi, layouts := tadLayouts, allocations := [] }
+  fBodyWithAllocs name retTy extra blocks []
 
 @[reducible] def fFnOp (path : String) (tys : List RigidTy := []) : Operand :=
   .constant { ty := { kind := .fnDef path tys, layoutIdx := 0 }, val := .zeroSized }
 @[reducible] def fConst (ty : Ty) (bits width : Nat) : Operand :=
   .constant { ty, val := .scalar (.int ⟨bits, width⟩) }
+@[reducible] def fPtrConst (pointee : RigidTy) (allocId offsetBytes : Nat) : Operand :=
+  .constant { ty := tyRefOf pointee, val := .scalar (.ptr { allocId, offsetBytes } 8) }
 
 /-- `_0 = path::<tys>(args)` then return. -/
 def fCallRet (name : String) (retTy : Ty) (extra : List Ty) (pre : List StatementKind)
@@ -1237,6 +1452,14 @@ def fCallRet (name : String) (retTy : Ty) (extra : List Ty) (pre : List Statemen
   fBody name retTy extra
     [fBb pre (.call (fFnOp path tys) args (fLoc 0) (some 1) .continue_),
      fBb [] .return_]
+
+/-- `_0 = path::<tys>(args)` with global allocations `allocs`, then return. -/
+def fCallRetAllocs (name : String) (retTy : Ty) (allocs : List CapturedAllocation)
+    (path : String) (tys : List RigidTy) (args : List Operand) : CapturedMir :=
+  fBodyWithAllocs name retTy []
+    [fBb [] (.call (fFnOp path tys) args (fLoc 0) (some 1) .continue_),
+     fBb [] .return_]
+    allocs
 
 /-- Diverging call `path::<tys>(args)` (no return target). -/
 def fCallDiv (name : String) (tys : List RigidTy) (path : String) (args : List Operand) :
@@ -1270,15 +1493,16 @@ def fDiscr (name : String) (retTy xTy : Ty) (init : Rvalue) (tArg : RigidTy) : C
 def fF2I (name : String) (fTy iTy : Ty) (fBytes bits : Nat) : CapturedMir :=
   fCallRet name iTy [] [] pFloatToInt [fTy.kind, iTy.kind] [fConst fTy bits fBytes]
 
-/-- Every type queried by the validity fixtures (cases `25 .. 56`), checked under
-both fills by `tad_validity_lax_strict_exclusive`. -/
+/-- Every type queried by the validity fixtures (cases `25 .. 56` and
+`90 .. 96`), checked under both fills by `tad_validity_lax_strict_exclusive`. -/
 def validityTypes : List RigidTy :=
   [.uint .u32, .bool, .char, rNonZeroU8, .ref .not (.uint .u32), .fnPtr [] (.tuple []) .safe .rust,
    .tuple [.uint .u32, rNonZeroU8], .array rNonZeroU8 1, rResultNz, rMaybeUninitU32, rAlign64Zst,
    .rawPtr .not (.uint .u8), .float .f32, .uint .u8, .ref .not (.tuple []), .ref .not .never,
    rMaybeUninitU8, .tuple [.tuple [], rMaybeUninitU8], rOptionU32, .array rMaybeUninitU8 4,
    .ref .not rAlign64Zst, .never, .tuple [.uint .u8, .never], rZstUninhabited, .ref .not (.uint .u8),
-   .array .never 0, .array .never 1, rOpaque]
+   .array .never 0, .array .never 1, rOpaque, .rawPtr .not (.param 0 "T"), .rawPtr .not rDyn,
+   rPresentNever, rTagAt4, rBoxU32, rBoxUnit, rBoxNever, rPartialEmpty]
 
 /-- Local declarations shared by every fixture body (the layout witnesses). -/
 def validityDecls : List LocalDecl := witnessDecls.map fDecl
@@ -1535,7 +1759,7 @@ def case61 : CapturedMir :=
 def case62 : CapturedMir :=
   fDiscr "tad::c62" tyI8 tyOrdering (.use (fConst tyOrdering 2 1)) rOrdering
 
-/-- Case 63 (`discriminantValue`): Tree Borrows: read through a `&mut Ordering` disabled by a parent write. -/
+/-- Case 63 (`discriminantValue`): Tree Borrows: `FnEntry`-protected active `&mut Ordering` vs foreign `discriminant_value(raw)` read. -/
 def case63 : CapturedMir :=
   fBody "tad::c63" tyI8 [tyOrdering, { kind := .rawPtr .mut rOrdering, layoutIdx := 3 }, tyMutRefOf rOrdering]
     [fBb [.storageLive (wl 0), .storageLive (wl 1), .storageLive (wl 2),
@@ -1647,6 +1871,96 @@ def case87 : CapturedMir :=
 def case88 : CapturedMir :=
   fF2I "tad::c88" tyF64 tyI64 8 0x8000000000000000
 
+/-- Case 89 (`offsetOf`): `offset_of` with an uninitialized `u32` variant operand is UB (F11). -/
+def case89 : CapturedMir :=
+  fCallRet "tad::c89" tyUsize [tyU32] [.storageLive (wl 0)]
+    pOffsetOf [.tuple [.uint .u8, .uint .u32]] [.copy (fLoc (wl 0)), fConst tyU32 0 4]
+
+/-- Case 90 (`assertZeroValid`): `assert_zero_valid::<*const T>()` fails closed (generic pointee may be `dyn Trait`). -/
+def case90 : CapturedMir :=
+  fNullary "tad::c90" tyUnit pAssertZero [.rawPtr .not (.param 0 "T")]
+
+/-- Case 91 (`assertZeroValid`): `assert_zero_valid::<*const dyn Trait>()` aborts (non-null vtable). -/
+def case91 : CapturedMir :=
+  fNullary "tad::c91" tyUnit pAssertZero [.rawPtr .not rDyn]
+
+/-- Case 92 (`assertMemUninitializedValid`): `assert_mem_uninitialized_valid::<PresentNever>()` aborts (memory-ABI tag `0..=0`). -/
+def case92 : CapturedMir :=
+  fNullary "tad::c92" tyUnit pAssertUninit [rPresentNever]
+
+/-- Case 93 (`assertMemUninitializedValid`): `assert_mem_uninitialized_valid::<TagAt4>()` aborts (memory-ABI `u32` tag `0..=1`). -/
+def case93 : CapturedMir :=
+  fNullary "tad::c93" tyUnit pAssertUninit [rTagAt4]
+
+/-- Case 94 (`assertMemUninitializedValid`): `assert_mem_uninitialized_valid::<Box<u32>>()` aborts (`builtin_deref`, F3). -/
+def case94 : CapturedMir :=
+  fNullary "tad::c94" tyUnit pAssertUninit [rBoxU32]
+
+/-- Case 95 (`assertMemUninitializedValid`): `assert_mem_uninitialized_valid::<Box<()>>()` fails closed (Class 3, F3). -/
+def case95 : CapturedMir :=
+  fNullary "tad::c95" tyUnit pAssertUninit [rBoxUnit]
+
+/-- Case 96 (`assertInhabited`): `assert_inhabited::<Box<!>>()` returns (layout-inhabited, F18). -/
+def case96 : CapturedMir :=
+  fNullary "tad::c96" tyUnit pAssertInh [rBoxNever]
+
+/-- Case 97 (`discriminantValue`): global `Option<u32>::Some(<uninit>)` reads ONLY the tag (`1isize`, F7, V06 tag table). -/
+def case97 : CapturedMir :=
+  let alloc : CapturedAllocation :=
+    { allocId := 1001,
+      bytes := [some 1, some 0, some 0, some 0, none, none, none, none],
+      relocations := [], align := ⟨4⟩, mutability := .not }
+  fCallRetAllocs "tad::c97" tyIsize [alloc]
+    "core::intrinsics::discriminant_value" [rOptionU32] [fPtrConst rOptionU32 1001 0]
+
+/-- Case 98 (`discriminantValue`): global `Option<u32>` with uninit tag and init payload is UB (F7). -/
+def case98 : CapturedMir :=
+  let alloc : CapturedAllocation :=
+    { allocId := 1002,
+      bytes := [none, none, none, none, some 7, some 0, some 0, some 0],
+      relocations := [], align := ⟨4⟩, mutability := .not }
+  fCallRetAllocs "tad::c98" tyIsize [alloc]
+    "core::intrinsics::discriminant_value" [rOptionU32] [fPtrConst rOptionU32 1002 0]
+
+/-- Case 99 (`discriminantValue`): global `TagAt4` with uninit `[0..4)` and tag `1` at `[4..8)` returns `1isize` (F7, V06 tag table). -/
+def case99 : CapturedMir :=
+  let alloc : CapturedAllocation :=
+    { allocId := 1003,
+      bytes := [none, none, none, none, some 1, some 0, some 0, some 0],
+      relocations := [], align := ⟨4⟩, mutability := .not }
+  fCallRetAllocs "tad::c99" tyIsize [alloc]
+    "core::intrinsics::discriminant_value" [rTagAt4] [fPtrConst rTagAt4 1003 0]
+
+/-- Case 100 (`discriminantValue`): `discriminant_value::<u32>(null)` returns `0u8` without reading memory (F7). -/
+def case100 : CapturedMir :=
+  fCallRet "tad::c100" tyU8 [] []
+    "core::intrinsics::discriminant_value" [.uint .u32] [fPtrConst (.uint .u32) 0 0]
+
+/-- Case 101 (`discriminantValue`): `discriminant_value::<Option<!>>(null)` returns `0isize` without reading memory (F7). -/
+def case101 : CapturedMir :=
+  fCallRet "tad::c101" tyIsize [] []
+    "core::intrinsics::discriminant_value" [rOptionNever] [fPtrConst rOptionNever 0 0]
+
+/-- Case 102 (`discriminantValue`): `PartialEmpty::B` (`aggregate 1 [.unit]`) fails closed (no per-variant inhabitedness facts). -/
+def case102 : CapturedMir :=
+  fDiscr "tad::c102" tyU8 tyPartialEmpty
+    (.aggregate (.adt "tad::PartialEmpty" 1 none) [.constant { ty := tyUnit, val := .zeroSized }])
+    rPartialEmpty
+
+/-- Case 103 (`discriminantValue`): misaligned global pointer (`offset = 1`) to `Option<u32>` (`align = 4`) is UB. -/
+def case103 : CapturedMir :=
+  let alloc : CapturedAllocation :=
+    { allocId := 1004,
+      bytes := [some 0, some 1, some 0, some 0, some 0, some 0, some 0, some 0, some 0, some 0, some 0, some 0],
+      relocations := [], align := ⟨4⟩, mutability := .not }
+  fCallRetAllocs "tad::c103" tyIsize [alloc]
+    "core::intrinsics::discriminant_value" [rOptionU32] [fPtrConst rOptionU32 1004 1]
+
+/-- Case 104 (`discriminantValue`): null pointer to multi-variant `Ordering` is UB. -/
+def case104 : CapturedMir :=
+  fCallRet "tad::c104" tyI8 [] []
+    "core::intrinsics::discriminant_value" [rOrdering] [fPtrConst rOrdering 0 0]
+
 /-- Canonical fixture of each case (`none` outside `0 .. tadCaseCount - 1`). -/
 def fixture? : Nat → Option CapturedMir
   | 0 => some case0
@@ -1738,6 +2052,22 @@ def fixture? : Nat → Option CapturedMir
   | 86 => some case86
   | 87 => some case87
   | 88 => some case88
+  | 89 => some case89
+  | 90 => some case90
+  | 91 => some case91
+  | 92 => some case92
+  | 93 => some case93
+  | 94 => some case94
+  | 95 => some case95
+  | 96 => some case96
+  | 97 => some case97
+  | 98 => some case98
+  | 99 => some case99
+  | 100 => some case100
+  | 101 => some case101
+  | 102 => some case102
+  | 103 => some case103
+  | 104 => some case104
   | _ => none
 
 /-- Callee of the Tree Borrows case `63`: `fn(x: &mut Ordering, raw: *mut Ordering) -> i8` with
@@ -2003,7 +2333,23 @@ def tadExpectedV06Basic : List TadRaw :=
     .ret (.scalar 170141183460469231731687303715884105728 16),
     .unsupported,
     .ub,
-    .ret (.scalar 0 8) ]
+    .ret (.scalar 0 8),
+    .ub,
+    .unsupported,
+    .ret .abort,
+    .ret .abort,
+    .ret .abort,
+    .ret .abort,
+    .unsupported,
+    .ret .unit,
+    .ret (.scalar 1 8),
+    .ub,
+    .ret (.scalar 1 8),
+    .ret (.scalar 0 1),
+    .ret (.scalar 0 8),
+    .unsupported,
+    .ub,
+    .ub ]
 
 /-- Frozen `V2026_06_01` raw table, `treeBorrows` mode (only case `63` differs). -/
 def tadExpectedV06Tb : List TadRaw :=
@@ -2095,7 +2441,23 @@ def tadExpectedV06Tb : List TadRaw :=
     .ret (.scalar 170141183460469231731687303715884105728 16),
     .unsupported,
     .ub,
-    .ret (.scalar 0 8) ]
+    .ret (.scalar 0 8),
+    .ub,
+    .unsupported,
+    .ret .abort,
+    .ret .abort,
+    .ret .abort,
+    .ret .abort,
+    .unsupported,
+    .ret .unit,
+    .ret (.scalar 1 8),
+    .ub,
+    .ret (.scalar 1 8),
+    .ret (.scalar 0 1),
+    .ret (.scalar 0 8),
+    .unsupported,
+    .ub,
+    .ub ]
 
 /-- Frozen `V2026_08_01` raw table, `basic` mode. -/
 def tadExpectedV08Basic : List TadRaw :=
@@ -2187,7 +2549,23 @@ def tadExpectedV08Basic : List TadRaw :=
     .ret (.scalar 170141183460469231731687303715884105728 16),
     .unsupported,
     .ub,
-    .ret (.scalar 0 8) ]
+    .ret (.scalar 0 8),
+    .ub,
+    .unsupported,
+    .ret .abort,
+    .ret .abort,
+    .ret .abort,
+    .ret .abort,
+    .unsupported,
+    .ret .unit,
+    .unsupported,
+    .ub,
+    .ret (.scalar 1 8),
+    .ret (.scalar 0 1),
+    .ret (.scalar 0 8),
+    .unsupported,
+    .ub,
+    .ub ]
 
 /-- Frozen `V2026_08_01` raw table, `treeBorrows` mode. -/
 def tadExpectedV08Tb : List TadRaw :=
@@ -2279,7 +2657,23 @@ def tadExpectedV08Tb : List TadRaw :=
     .ret (.scalar 170141183460469231731687303715884105728 16),
     .unsupported,
     .ub,
-    .ret (.scalar 0 8) ]
+    .ret (.scalar 0 8),
+    .ub,
+    .unsupported,
+    .ret .abort,
+    .ret .abort,
+    .ret .abort,
+    .ret .abort,
+    .unsupported,
+    .ret .unit,
+    .unsupported,
+    .ub,
+    .ret (.scalar 1 8),
+    .ret (.scalar 0 1),
+    .ret (.scalar 0 8),
+    .unsupported,
+    .ub,
+    .ub ]
 
 
 /-- **Kernel-checked raw tables (`V2026_06_01`, both modes)**: every cell runs
@@ -2375,9 +2769,9 @@ theorem tad_out_of_range (tb : Bool) (idx : Nat) (h : tadCaseCount ≤ idx) :
 /-- Cases whose `V2026_06_01` answer needs `TypeLayout.variantDiscriminants`
 (a declared tag table), which the `V2026_08_01` layout does not have: `60`
 (`Neg16::B`), `61` (undeclared `Neg16` tag), `65` (`Some(7u32)`), `68`
-(`PresentNever::B`). -/
+(`PresentNever::B`), and `97` (global `Option<u32>::Some(<uninit>)`). -/
 def tadV06OnlyCase (idx : Nat) : Bool :=
-  idx == 60 || idx == 61 || idx == 65 || idx == 68
+  idx == 60 || idx == 61 || idx == 65 || idx == 68 || idx == 97
 
 /-- **Exact V06 ↔ V08 lockstep parity**: on every in-range case outside
 `tadV06OnlyCase` both dialects give identical raw outcomes in both modes, and on
@@ -2462,6 +2856,641 @@ theorem tad_validity_lax_strict_exclusive :
             TadV08.validityDecls TadV08.tadLayouts ty))) = true := by
   constructor <;> decide +kernel
 
+/-! ### Universal constructive disjointness (`laxRejects → ¬strictAccepts`, both dialects) -/
+
+section UniversalDisjointV06
+open Trusted.Rustc.V2026_06_01 Trusted.Rustc.V2026_06_01.MirAst
+  Trusted.Rustc.V2026_06_01.Layout Trusted.Rustc.V2026_06_01.MirSemantics
+
+private theorem v06_laxScalar_false_implies_strict_false
+    (fill : IntrinsicValidityFill) (sl : ScalarLayout)
+    (h : laxScalarAllowsFill fill sl = false) :
+    strictScalarAcceptsFill fill sl = false := by
+  cases sl with
+  | union _ => cases h
+  | initialized _ _ =>
+    cases fill with
+    | zero => exact h
+    | uninit => rfl
+
+private theorem v06_laxBackend_false_implies_strict_false
+    (fill : IntrinsicValidityFill) (br : BackendRepr)
+    (h : laxBackendAllowsFill fill br = false) :
+    strictBackendAcceptsFill fill br = false := by
+  cases br with
+  | memory => cases h
+  | scalar sl => exact v06_laxScalar_false_implies_strict_false fill sl h
+  | scalarPair a b =>
+    dsimp only [laxBackendAllowsFill, strictBackendAcceptsFill] at h ⊢
+    cases ha : laxScalarAllowsFill fill a with
+    | false =>
+      rw [v06_laxScalar_false_implies_strict_false fill a ha]; rfl
+    | true =>
+      rw [ha] at h
+      rw [v06_laxScalar_false_implies_strict_false fill b h]
+      cases strictScalarAcceptsFill fill a <;> rfl
+
+private theorem v06_layoutIdxList_any_not_all
+    (layouts : LayoutTable) (p q : TypeLayout → Bool)
+    (hDisj : ∀ l, p l = true → q l = false) :
+    ∀ idxs, layoutIdxListAnyB layouts p idxs = true →
+      layoutIdxListAllB layouts q idxs = false
+  | .nil, h => by cases h
+  | idx :: rest, h => by
+    dsimp only [layoutIdxListAnyB, layoutIdxListAllB] at h ⊢
+    cases hlu : LayoutTable.lookup layouts idx with
+    | none => rfl
+    | some fl =>
+      rw [hlu] at h
+      dsimp only at h ⊢
+      cases hp : p fl with
+      | true =>
+        rw [hDisj fl hp]
+      | false =>
+        rw [hp] at h
+        dsimp only at h ⊢
+        cases hq : q fl with
+        | false => rfl
+        | true => exact v06_layoutIdxList_any_not_all layouts p q hDisj rest h
+
+private theorem v06_laxLayout_implies_not_strictLayout :
+    ∀ (fuel : Nat) (layouts : LayoutTable) (fill : IntrinsicValidityFill) (l : TypeLayout),
+      laxRejectsValidityFillLayout fuel layouts fill l = true →
+      strictAcceptsValidityFillLayout fuel layouts fill l = false
+  | .zero, _, _, _, h => by cases h
+  | .succ fuel', layouts, fill, l, h => by
+    dsimp only [laxRejectsValidityFillLayout, strictAcceptsValidityFillLayout] at h ⊢
+    cases hun : l.isUninhabited with
+    | true => rfl
+    | false =>
+      rw [hun] at h
+      cases hv : l.variants with
+      | empty => rfl
+      | multiple _ _ _ => rfl
+      | single idx =>
+        rw [hv] at h
+        cases hbe : laxBackendAllowsFill fill l.backendRepr with
+        | false =>
+          rw [v06_laxBackend_false_implies_strict_false fill l.backendRepr hbe]
+        | true =>
+          rw [hbe] at h
+          cases hsbe : strictBackendAcceptsFill fill l.backendRepr with
+          | false => rfl
+          | true =>
+            cases hf : l.fields with
+            | union _ => simp [hf] at h
+            | primitive => simp [hf] at h
+            | array _ _ => simp [hf] at h
+            | arbitrary offsets _ =>
+              simp [hf] at h
+              cases hlen : Nat.beq (Trusted.Sequence.length l.fieldLayouts) (Trusted.Sequence.length offsets) with
+              | false => rw [hlen] at h; cases h
+              | true =>
+                dsimp only at h ⊢
+                rw [hlen] at h ⊢
+                dsimp only at h ⊢
+                exact v06_layoutIdxList_any_not_all layouts
+                  (laxRejectsValidityFillLayout fuel' layouts fill)
+                  (strictAcceptsValidityFillLayout fuel' layouts fill)
+                  (v06_laxLayout_implies_not_strictLayout fuel' layouts fill)
+                  l.fieldLayouts h
+
+private theorem v06_tailIsDyn_implies_not_rawPtrZeroValid :
+    ∀ (fuel : Nat) (ty : RigidTy),
+      intrinsicTailIsDyn fuel ty = true →
+      rawPtrPointeeZeroValidAux fuel ty = false
+  | .zero, _, h => by cases h
+  | .succ fuel', ty, h => by
+    cases ty with
+    | dynamic _ => rfl
+    | tuple ks =>
+      cases ks with
+      | nil => cases h
+      | cons k rest =>
+        dsimp only [intrinsicTailIsDyn, rawPtrPointeeZeroValidAux] at h ⊢
+        cases hlast : intrinsicLastRigidTy? (isUnsizedRigidTy fuel') (k :: rest) with
+        | none => rfl
+        | some lastTy =>
+          rw [hlast] at h
+          dsimp only at h ⊢
+          exact v06_tailIsDyn_implies_not_rawPtrZeroValid fuel' lastTy h
+    | _ => cases h
+
+private theorem v06_inhabitedListFold_false_exists
+    (f : RigidTy → Option Bool) :
+    ∀ ks, inhabitedListFold f ks = .some false → ∃ k, k ∈ ks ∧ f k = .some false
+  | .nil, h => by cases h
+  | k :: rest, h => by
+    dsimp only [inhabitedListFold] at h
+    cases hk : f k with
+    | some b =>
+      cases b with
+      | false => exact ⟨k, List.Mem.head _, hk⟩
+      | true =>
+        rw [hk] at h
+        obtain ⟨k', hm, hfk'⟩ := v06_inhabitedListFold_false_exists f rest h
+        exact ⟨k', List.Mem.tail _ hm, hfk'⟩
+    | none =>
+      rw [hk] at h
+      cases hrest : inhabitedListFold f rest with
+      | some b =>
+        cases b with
+        | false =>
+          obtain ⟨k', hm, hfk'⟩ := v06_inhabitedListFold_false_exists f rest hrest
+          exact ⟨k', List.Mem.tail _ hm, hfk'⟩
+        | true => rw [hrest] at h; cases h
+      | none => rw [hrest] at h; cases h
+
+private theorem v06_rigidTyListAllB_false_of_mem
+    (p : RigidTy → Bool) :
+    ∀ {ks k}, k ∈ ks → p k = false → rigidTyListAllB p ks = false
+  | _ :: _, _, .head _, hp => by dsimp only [rigidTyListAllB]; rw [hp]
+  | a :: rest, k, .tail _ hm, hp => by
+    dsimp only [rigidTyListAllB]
+    cases pa : p a with
+    | false => rfl
+    | true => exact v06_rigidTyListAllB_false_of_mem p hm hp
+
+private theorem v06_rigidTyListAnyB_not_all
+    (p q : RigidTy → Bool) (hDisj : ∀ k, p k = true → q k = false) :
+    ∀ ks, rigidTyListAnyB p ks = true → rigidTyListAllB q ks = false
+  | .nil, h => by cases h
+  | k :: rest, h => by
+    dsimp only [rigidTyListAnyB, rigidTyListAllB] at h ⊢
+    cases hp : p k with
+    | true => rw [hDisj k hp]
+    | false =>
+      rw [hp] at h
+      cases hq : q k with
+      | false => rfl
+      | true => exact v06_rigidTyListAnyB_not_all p q hDisj rest h
+
+private theorem v06_uninhabited_implies_not_strict :
+    ∀ (n : Nat) (localDecls : List LocalDecl) (layouts : LayoutTable)
+      (fill : IntrinsicValidityFill) (ty : RigidTy),
+      intrinsicLayoutInhabited? n localDecls layouts ty = .some false →
+      ∀ m, strictAcceptsValidityFillAux m localDecls layouts fill ty = false
+  | .zero, _, _, _, _, h, _ => by cases h
+  | .succ n', localDecls, layouts, fill, ty, h, m => by
+    cases m with
+    | zero => rfl
+    | succ m' =>
+      cases ty with
+      | never => rfl
+      | tuple ks =>
+        dsimp only [intrinsicLayoutInhabited?, strictAcceptsValidityFillAux] at h ⊢
+        obtain ⟨k, hm, hk⟩ :=
+          v06_inhabitedListFold_false_exists (intrinsicLayoutInhabited? n' localDecls layouts) ks h
+        exact v06_rigidTyListAllB_false_of_mem
+          (strictAcceptsValidityFillAux m' localDecls layouts fill) hm
+          (v06_uninhabited_implies_not_strict n' localDecls layouts fill k hk m')
+      | array elemTy count =>
+        cases count with
+        | zero => cases h
+        | succ _ =>
+          dsimp only [intrinsicLayoutInhabited?, strictAcceptsValidityFillAux] at h ⊢
+          exact v06_uninhabited_implies_not_strict n' localDecls layouts fill elemTy h m'
+      | adt defPath args =>
+        dsimp only [intrinsicLayoutInhabited?, strictAcceptsValidityFillAux] at h ⊢
+        cases hb : stringEq defPath "alloc::boxed::Box" with
+        | true => rfl
+        | false =>
+          cases hlu : findDeclLayoutForRigidTy localDecls layouts (.adt defPath args) with
+          | none => rfl
+          | some l =>
+            rw [hlu] at h
+            dsimp only [strictAcceptsValidityFillLayout] at h ⊢
+            cases hun : l.isUninhabited with
+            | true => rfl
+            | false =>
+              rw [hun] at h
+              cases hv : l.variants with
+              | empty => rfl
+              | multiple _ _ _ => rfl
+              | single _ => rw [hv] at h; cases h
+      | closure defPath upvars =>
+        dsimp only [intrinsicLayoutInhabited?, strictAcceptsValidityFillAux] at h ⊢
+        cases hlu : findDeclLayoutForRigidTy localDecls layouts (.closure defPath upvars) with
+        | none => rfl
+        | some l =>
+          rw [hlu] at h
+          dsimp only [strictAcceptsValidityFillLayout] at h ⊢
+          cases hun : l.isUninhabited with
+          | true => rfl
+          | false =>
+            rw [hun] at h
+            cases hv : l.variants with
+            | empty => rfl
+            | multiple _ _ _ => rfl
+            | single _ => rw [hv] at h; cases h
+      | _ => cases h
+
+private theorem v06_laxAux_implies_not_strictAux :
+    ∀ (fuel : Nat) (localDecls : List LocalDecl) (layouts : LayoutTable)
+      (fill : IntrinsicValidityFill) (ty : RigidTy),
+      laxRejectsValidityFillAux fuel localDecls layouts fill ty = true →
+      strictAcceptsValidityFillAux fuel localDecls layouts fill ty = false
+  | .zero, _, _, _, _, h => by cases h
+  | .succ fuel', localDecls, layouts, fill, ty, h => by
+    cases ty with
+    | never => rfl
+    | char =>
+      cases fill with
+      | zero => cases h
+      | uninit => rfl
+    | fnPtr _ _ _ _ => rfl
+    | rawPtr _ pointeeTy =>
+      cases fill with
+      | uninit => rfl
+      | zero =>
+        dsimp only [laxRejectsValidityFillAux, strictAcceptsValidityFillAux, rawPtrPointeeZeroValid] at h ⊢
+        exact v06_tailIsDyn_implies_not_rawPtrZeroValid 8 pointeeTy h
+    | ref _ _ => rfl
+    | tuple ks =>
+      dsimp only [laxRejectsValidityFillAux, strictAcceptsValidityFillAux] at h ⊢
+      exact v06_rigidTyListAnyB_not_all
+        (laxRejectsValidityFillAux fuel' localDecls layouts fill)
+        (strictAcceptsValidityFillAux fuel' localDecls layouts fill)
+        (v06_laxAux_implies_not_strictAux fuel' localDecls layouts fill) ks h
+    | array elemTy count =>
+      cases count with
+      | zero => cases h
+      | succ _ =>
+        dsimp only [laxRejectsValidityFillAux, strictAcceptsValidityFillAux] at h ⊢
+        cases hinh : intrinsicLayoutInhabited? 16 localDecls layouts elemTy with
+        | none => rw [hinh] at h; cases h
+        | some b =>
+          cases b with
+          | true => rw [hinh] at h; cases h
+          | false =>
+            exact v06_uninhabited_implies_not_strict 16 localDecls layouts fill elemTy hinh fuel'
+    | adt defPath args =>
+      dsimp only [laxRejectsValidityFillAux, strictAcceptsValidityFillAux] at h ⊢
+      cases hb : stringEq defPath "alloc::boxed::Box" with
+      | true => rfl
+      | false =>
+        simp [hb] at h
+        cases hlu : findDeclLayoutForRigidTy localDecls layouts (.adt defPath args) with
+        | none => rfl
+        | some l =>
+          rw [hlu] at h
+          dsimp only at h ⊢
+          exact v06_laxLayout_implies_not_strictLayout 16 layouts fill l h
+    | closure defPath upvars =>
+      dsimp only [laxRejectsValidityFillAux, strictAcceptsValidityFillAux] at h ⊢
+      cases hlu : findDeclLayoutForRigidTy localDecls layouts (.closure defPath upvars) with
+      | none => rfl
+      | some l =>
+        rw [hlu] at h
+        dsimp only at h ⊢
+        exact v06_laxLayout_implies_not_strictLayout 16 layouts fill l h
+    | _ => cases h
+
+/-- **Universal constructive disjointness (`V2026_06_01`)**: for *every* fill,
+declaration list, layout table, and `RigidTy`, `laxRejectsValidityFill = true`
+implies `strictAcceptsValidityFill = false` (zero `Classical.choice`). -/
+theorem tad_v06_validity_lax_strict_disjoint_universal
+    (fill : IntrinsicValidityFill) (localDecls : List LocalDecl)
+    (layouts : LayoutTable) (ty : RigidTy)
+    (h : laxRejectsValidityFill fill localDecls layouts ty = true) :
+    strictAcceptsValidityFill fill localDecls layouts ty = false :=
+  v06_laxAux_implies_not_strictAux 16 localDecls layouts fill ty h
+
+/-- **V06 stack aggregate with uninitialized payload (F7)**: reading
+`discriminant_value` on a stack `Option<u32>::Some(.uninit)` succeeds with
+`1isize` without rejecting the uninitialized payload field. -/
+theorem tad_v06_stack_aggregate_uninit_payload_succeeds :
+    let body := TadV06.case65
+    let ptrVal : ProvenancePtr := { allocId := 1, offsetBytes := 0 }
+    let borrowEntry : BorrowEntry :=
+      { tag := 1, targetLocal := TadV06.wl 0, targetProjection := .nil,
+        perm := .frozen, parentTag := .none, protector := .none,
+        rangeOffset := 0, rangeLen := 0, targetFrameDepth := 0 }
+    let initS := initMachineState body []
+    let locals0 :=
+      match Trusted.Sequence.set? initS.frame.locals (TadV06.wl 0) (.init (.aggregate 1 [.uninit])) with
+      | .some ls =>
+        match Trusted.Sequence.set? ls (TadV06.wl 1) (.init (.ptr ptrVal 8)) with
+        | .some ls' => ls'
+        | .none => ls
+      | .none => initS.frame.locals
+    let s : MachineState :=
+      { frame := { initS.frame with locals := locals0 },
+        memory := { initS.memory with borrows := [borrowEntry] } }
+    let target : ResolvedCallTarget :=
+      { defPath := "core::intrinsics::discriminant_value", typeArgs := [TadV06.rOptionU32],
+        isIndirect := false }
+    let node := evalDiscriminantValueCall s target body.localDecls body.layouts
+      [.copy (TadV06.fLoc (TadV06.wl 1))] [.ptr ptrVal 8] locals0 (TadV06.fLoc 0) 1
+    (match node with
+     | .tau (.running s') =>
+       match Trusted.Sequence.get? s'.frame.locals 0 with
+       | .some (.init (.scalar ⟨1, 8⟩)) => true
+       | _ => false
+     | _ => false) = true := by
+  decide +kernel
+
+end UniversalDisjointV06
+
+section UniversalDisjointV08
+open Trusted.Rustc.V2026_08_01 Trusted.Rustc.V2026_08_01.MirAst
+  Trusted.Rustc.V2026_08_01.Layout Trusted.Rustc.V2026_08_01.MirSemantics
+
+private theorem v08_laxScalar_false_implies_strict_false
+    (fill : IntrinsicValidityFill) (sl : ScalarLayout)
+    (h : laxScalarAllowsFill fill sl = false) :
+    strictScalarAcceptsFill fill sl = false := by
+  cases sl with
+  | union _ => cases h
+  | initialized _ _ =>
+    cases fill with
+    | zero => exact h
+    | uninit => rfl
+
+private theorem v08_laxBackend_false_implies_strict_false
+    (fill : IntrinsicValidityFill) (br : BackendRepr)
+    (h : laxBackendAllowsFill fill br = false) :
+    strictBackendAcceptsFill fill br = false := by
+  cases br with
+  | memory => cases h
+  | scalar sl => exact v08_laxScalar_false_implies_strict_false fill sl h
+  | scalarPair a b =>
+    dsimp only [laxBackendAllowsFill, strictBackendAcceptsFill] at h ⊢
+    cases ha : laxScalarAllowsFill fill a with
+    | false =>
+      rw [v08_laxScalar_false_implies_strict_false fill a ha]; rfl
+    | true =>
+      rw [ha] at h
+      rw [v08_laxScalar_false_implies_strict_false fill b h]
+      cases strictScalarAcceptsFill fill a <;> rfl
+
+private theorem v08_layoutIdxList_any_not_all
+    (layouts : LayoutTable) (p q : TypeLayout → Bool)
+    (hDisj : ∀ l, p l = true → q l = false) :
+    ∀ idxs, layoutIdxListAnyB layouts p idxs = true →
+      layoutIdxListAllB layouts q idxs = false
+  | .nil, h => by cases h
+  | idx :: rest, h => by
+    dsimp only [layoutIdxListAnyB, layoutIdxListAllB] at h ⊢
+    cases hlu : LayoutTable.lookup layouts idx with
+    | none => rfl
+    | some fl =>
+      rw [hlu] at h
+      dsimp only at h ⊢
+      cases hp : p fl with
+      | true => rw [hDisj fl hp]
+      | false =>
+        rw [hp] at h
+        dsimp only at h ⊢
+        cases hq : q fl with
+        | false => rfl
+        | true => exact v08_layoutIdxList_any_not_all layouts p q hDisj rest h
+
+private theorem v08_laxLayout_implies_not_strictLayout :
+    ∀ (fuel : Nat) (layouts : LayoutTable) (fill : IntrinsicValidityFill) (l : TypeLayout),
+      laxRejectsValidityFillLayout fuel layouts fill l = true →
+      strictAcceptsValidityFillLayout fuel layouts fill l = false
+  | .zero, _, _, _, h => by cases h
+  | .succ fuel', layouts, fill, l, h => by
+    dsimp only [laxRejectsValidityFillLayout, strictAcceptsValidityFillLayout] at h ⊢
+    cases hun : l.isUninhabited with
+    | true => rfl
+    | false =>
+      rw [hun] at h
+      cases hv : l.variants with
+      | empty => rfl
+      | multiple _ _ _ => rfl
+      | single idx =>
+        rw [hv] at h
+        cases hbe : laxBackendAllowsFill fill l.backendRepr with
+        | false =>
+          rw [v08_laxBackend_false_implies_strict_false fill l.backendRepr hbe]
+        | true =>
+          rw [hbe] at h
+          cases hsbe : strictBackendAcceptsFill fill l.backendRepr with
+          | false => rfl
+          | true =>
+            cases hf : l.fields with
+            | union _ => simp [hf] at h
+            | primitive => simp [hf] at h
+            | array _ _ => simp [hf] at h
+            | arbitrary offsets _ =>
+              simp [hf] at h
+              cases hlen : Nat.beq (Trusted.Sequence.length l.fieldLayouts) (Trusted.Sequence.length offsets) with
+              | false => rw [hlen] at h; cases h
+              | true =>
+                dsimp only at h ⊢
+                rw [hlen] at h ⊢
+                dsimp only at h ⊢
+                exact v08_layoutIdxList_any_not_all layouts
+                  (laxRejectsValidityFillLayout fuel' layouts fill)
+                  (strictAcceptsValidityFillLayout fuel' layouts fill)
+                  (v08_laxLayout_implies_not_strictLayout fuel' layouts fill)
+                  l.fieldLayouts h
+
+private theorem v08_tailIsDyn_implies_not_rawPtrZeroValid :
+    ∀ (fuel : Nat) (ty : RigidTy),
+      intrinsicTailIsDyn fuel ty = true →
+      rawPtrPointeeZeroValidAux fuel ty = false
+  | .zero, _, h => by cases h
+  | .succ fuel', ty, h => by
+    cases ty with
+    | dynamic _ => rfl
+    | tuple ks =>
+      cases ks with
+      | nil => cases h
+      | cons k rest =>
+        dsimp only [intrinsicTailIsDyn, rawPtrPointeeZeroValidAux] at h ⊢
+        cases hlast : intrinsicLastRigidTy? (isUnsizedRigidTy fuel') (k :: rest) with
+        | none => rfl
+        | some lastTy =>
+          rw [hlast] at h
+          dsimp only at h ⊢
+          exact v08_tailIsDyn_implies_not_rawPtrZeroValid fuel' lastTy h
+    | _ => cases h
+
+private theorem v08_inhabitedListFold_false_exists
+    (f : RigidTy → Option Bool) :
+    ∀ ks, inhabitedListFold f ks = .some false → ∃ k, k ∈ ks ∧ f k = .some false
+  | .nil, h => by cases h
+  | k :: rest, h => by
+    dsimp only [inhabitedListFold] at h
+    cases hk : f k with
+    | some b =>
+      cases b with
+      | false => exact ⟨k, List.Mem.head _, hk⟩
+      | true =>
+        rw [hk] at h
+        obtain ⟨k', hm, hfk'⟩ := v08_inhabitedListFold_false_exists f rest h
+        exact ⟨k', List.Mem.tail _ hm, hfk'⟩
+    | none =>
+      rw [hk] at h
+      cases hrest : inhabitedListFold f rest with
+      | some b =>
+        cases b with
+        | false =>
+          obtain ⟨k', hm, hfk'⟩ := v08_inhabitedListFold_false_exists f rest hrest
+          exact ⟨k', List.Mem.tail _ hm, hfk'⟩
+        | true => rw [hrest] at h; cases h
+      | none => rw [hrest] at h; cases h
+
+private theorem v08_rigidTyListAllB_false_of_mem
+    (p : RigidTy → Bool) :
+    ∀ {ks k}, k ∈ ks → p k = false → rigidTyListAllB p ks = false
+  | _ :: _, _, .head _, hp => by dsimp only [rigidTyListAllB]; rw [hp]
+  | a :: rest, k, .tail _ hm, hp => by
+    dsimp only [rigidTyListAllB]
+    cases pa : p a with
+    | false => rfl
+    | true => exact v08_rigidTyListAllB_false_of_mem p hm hp
+
+private theorem v08_rigidTyListAnyB_not_all
+    (p q : RigidTy → Bool) (hDisj : ∀ k, p k = true → q k = false) :
+    ∀ ks, rigidTyListAnyB p ks = true → rigidTyListAllB q ks = false
+  | .nil, h => by cases h
+  | k :: rest, h => by
+    dsimp only [rigidTyListAnyB, rigidTyListAllB] at h ⊢
+    cases hp : p k with
+    | true => rw [hDisj k hp]
+    | false =>
+      rw [hp] at h
+      cases hq : q k with
+      | false => rfl
+      | true => exact v08_rigidTyListAnyB_not_all p q hDisj rest h
+
+private theorem v08_uninhabited_implies_not_strict :
+    ∀ (n : Nat) (localDecls : List LocalDecl) (layouts : LayoutTable)
+      (fill : IntrinsicValidityFill) (ty : RigidTy),
+      intrinsicLayoutInhabited? n localDecls layouts ty = .some false →
+      ∀ m, strictAcceptsValidityFillAux m localDecls layouts fill ty = false
+  | .zero, _, _, _, _, h, _ => by cases h
+  | .succ n', localDecls, layouts, fill, ty, h, m => by
+    cases m with
+    | zero => rfl
+    | succ m' =>
+      cases ty with
+      | never => rfl
+      | tuple ks =>
+        dsimp only [intrinsicLayoutInhabited?, strictAcceptsValidityFillAux] at h ⊢
+        obtain ⟨k, hm, hk⟩ :=
+          v08_inhabitedListFold_false_exists (intrinsicLayoutInhabited? n' localDecls layouts) ks h
+        exact v08_rigidTyListAllB_false_of_mem
+          (strictAcceptsValidityFillAux m' localDecls layouts fill) hm
+          (v08_uninhabited_implies_not_strict n' localDecls layouts fill k hk m')
+      | array elemTy count =>
+        cases count with
+        | zero => cases h
+        | succ _ =>
+          dsimp only [intrinsicLayoutInhabited?, strictAcceptsValidityFillAux] at h ⊢
+          exact v08_uninhabited_implies_not_strict n' localDecls layouts fill elemTy h m'
+      | adt defPath args =>
+        dsimp only [intrinsicLayoutInhabited?, strictAcceptsValidityFillAux] at h ⊢
+        cases hb : stringEq defPath "alloc::boxed::Box" with
+        | true => rfl
+        | false =>
+          cases hlu : findDeclLayoutForRigidTy localDecls layouts (.adt defPath args) with
+          | none => rfl
+          | some l =>
+            rw [hlu] at h
+            dsimp only [strictAcceptsValidityFillLayout] at h ⊢
+            cases hun : l.isUninhabited with
+            | true => rfl
+            | false =>
+              rw [hun] at h
+              cases hv : l.variants with
+              | empty => rfl
+              | multiple _ _ _ => rfl
+              | single _ => rw [hv] at h; cases h
+      | closure defPath upvars =>
+        dsimp only [intrinsicLayoutInhabited?, strictAcceptsValidityFillAux] at h ⊢
+        cases hlu : findDeclLayoutForRigidTy localDecls layouts (.closure defPath upvars) with
+        | none => rfl
+        | some l =>
+          rw [hlu] at h
+          dsimp only [strictAcceptsValidityFillLayout] at h ⊢
+          cases hun : l.isUninhabited with
+          | true => rfl
+          | false =>
+            rw [hun] at h
+            cases hv : l.variants with
+            | empty => rfl
+            | multiple _ _ _ => rfl
+            | single _ => rw [hv] at h; cases h
+      | _ => cases h
+
+private theorem v08_laxAux_implies_not_strictAux :
+    ∀ (fuel : Nat) (localDecls : List LocalDecl) (layouts : LayoutTable)
+      (fill : IntrinsicValidityFill) (ty : RigidTy),
+      laxRejectsValidityFillAux fuel localDecls layouts fill ty = true →
+      strictAcceptsValidityFillAux fuel localDecls layouts fill ty = false
+  | .zero, _, _, _, _, h => by cases h
+  | .succ fuel', localDecls, layouts, fill, ty, h => by
+    cases ty with
+    | never => rfl
+    | char =>
+      cases fill with
+      | zero => cases h
+      | uninit => rfl
+    | fnPtr _ _ _ _ => rfl
+    | rawPtr _ pointeeTy =>
+      cases fill with
+      | uninit => rfl
+      | zero =>
+        dsimp only [laxRejectsValidityFillAux, strictAcceptsValidityFillAux, rawPtrPointeeZeroValid] at h ⊢
+        exact v08_tailIsDyn_implies_not_rawPtrZeroValid 8 pointeeTy h
+    | ref _ _ => rfl
+    | tuple ks =>
+      dsimp only [laxRejectsValidityFillAux, strictAcceptsValidityFillAux] at h ⊢
+      exact v08_rigidTyListAnyB_not_all
+        (laxRejectsValidityFillAux fuel' localDecls layouts fill)
+        (strictAcceptsValidityFillAux fuel' localDecls layouts fill)
+        (v08_laxAux_implies_not_strictAux fuel' localDecls layouts fill) ks h
+    | array elemTy count =>
+      cases count with
+      | zero => cases h
+      | succ _ =>
+        dsimp only [laxRejectsValidityFillAux, strictAcceptsValidityFillAux] at h ⊢
+        cases hinh : intrinsicLayoutInhabited? 16 localDecls layouts elemTy with
+        | none => rw [hinh] at h; cases h
+        | some b =>
+          cases b with
+          | true => rw [hinh] at h; cases h
+          | false =>
+            exact v08_uninhabited_implies_not_strict 16 localDecls layouts fill elemTy hinh fuel'
+    | adt defPath args =>
+      dsimp only [laxRejectsValidityFillAux, strictAcceptsValidityFillAux] at h ⊢
+      cases hb : stringEq defPath "alloc::boxed::Box" with
+      | true => rfl
+      | false =>
+        simp [hb] at h
+        cases hlu : findDeclLayoutForRigidTy localDecls layouts (.adt defPath args) with
+        | none => rfl
+        | some l =>
+          rw [hlu] at h
+          dsimp only at h ⊢
+          exact v08_laxLayout_implies_not_strictLayout 16 layouts fill l h
+    | closure defPath upvars =>
+      dsimp only [laxRejectsValidityFillAux, strictAcceptsValidityFillAux] at h ⊢
+      cases hlu : findDeclLayoutForRigidTy localDecls layouts (.closure defPath upvars) with
+      | none => rfl
+      | some l =>
+        rw [hlu] at h
+        dsimp only at h ⊢
+        exact v08_laxLayout_implies_not_strictLayout 16 layouts fill l h
+    | _ => cases h
+
+/-- **Universal constructive disjointness (`V2026_08_01`)**: for *every* fill,
+declaration list, layout table, and `RigidTy`, `laxRejectsValidityFill = true`
+implies `strictAcceptsValidityFill = false` (zero `Classical.choice`). -/
+theorem tad_v08_validity_lax_strict_disjoint_universal
+    (fill : IntrinsicValidityFill) (localDecls : List LocalDecl)
+    (layouts : LayoutTable) (ty : RigidTy)
+    (h : laxRejectsValidityFill fill localDecls layouts ty = true) :
+    strictAcceptsValidityFill fill localDecls layouts ty = false :=
+  v08_laxAux_implies_not_strictAux 16 localDecls layouts fill ty h
+
+end UniversalDisjointV08
+
 /-! ## §5. Case catalog and exact classification -/
 
 /-- The eleven intrinsics. -/
@@ -2481,7 +3510,7 @@ theorem allTadIntrinsics_complete (i : TadIntrinsic) : i ∈ allTadIntrinsics :=
 
 /-- Intrinsic exercised by each case. -/
 def tadIntrinsicTable : List TadIntrinsic :=
-  [.sizeOf, .sizeOf, .sizeOf, .sizeOf, .sizeOf, .alignOf, .alignOf, .alignOf, .alignOf, .offsetOf, .offsetOf, .offsetOf, .offsetOf, .offsetOf, .offsetOf, .variantCount, .variantCount, .variantCount, .needsDrop, .needsDrop, .needsDrop, .needsDrop, .needsDrop, .needsDrop, .needsDrop, .assertInhabited, .assertInhabited, .assertInhabited, .assertInhabited, .assertInhabited, .assertInhabited, .assertInhabited, .assertZeroValid, .assertZeroValid, .assertZeroValid, .assertZeroValid, .assertZeroValid, .assertZeroValid, .assertZeroValid, .assertZeroValid, .assertZeroValid, .assertZeroValid, .assertZeroValid, .assertZeroValid, .assertZeroValid, .assertZeroValid, .assertMemUninitializedValid, .assertMemUninitializedValid, .assertMemUninitializedValid, .assertMemUninitializedValid, .assertMemUninitializedValid, .assertMemUninitializedValid, .assertMemUninitializedValid, .assertMemUninitializedValid, .assertMemUninitializedValid, .assertMemUninitializedValid, .assertMemUninitializedValid, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .abortImmediate, .abortImmediate, .abortImmediate, .abortImmediate, .abortImmediate, .floatToIntUnchecked, .floatToIntUnchecked, .floatToIntUnchecked, .floatToIntUnchecked, .floatToIntUnchecked, .floatToIntUnchecked, .floatToIntUnchecked, .floatToIntUnchecked, .floatToIntUnchecked, .floatToIntUnchecked, .floatToIntUnchecked, .floatToIntUnchecked, .floatToIntUnchecked, .floatToIntUnchecked, .floatToIntUnchecked]
+  [.sizeOf, .sizeOf, .sizeOf, .sizeOf, .sizeOf, .alignOf, .alignOf, .alignOf, .alignOf, .offsetOf, .offsetOf, .offsetOf, .offsetOf, .offsetOf, .offsetOf, .variantCount, .variantCount, .variantCount, .needsDrop, .needsDrop, .needsDrop, .needsDrop, .needsDrop, .needsDrop, .needsDrop, .assertInhabited, .assertInhabited, .assertInhabited, .assertInhabited, .assertInhabited, .assertInhabited, .assertInhabited, .assertZeroValid, .assertZeroValid, .assertZeroValid, .assertZeroValid, .assertZeroValid, .assertZeroValid, .assertZeroValid, .assertZeroValid, .assertZeroValid, .assertZeroValid, .assertZeroValid, .assertZeroValid, .assertZeroValid, .assertZeroValid, .assertMemUninitializedValid, .assertMemUninitializedValid, .assertMemUninitializedValid, .assertMemUninitializedValid, .assertMemUninitializedValid, .assertMemUninitializedValid, .assertMemUninitializedValid, .assertMemUninitializedValid, .assertMemUninitializedValid, .assertMemUninitializedValid, .assertMemUninitializedValid, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .abortImmediate, .abortImmediate, .abortImmediate, .abortImmediate, .abortImmediate, .floatToIntUnchecked, .floatToIntUnchecked, .floatToIntUnchecked, .floatToIntUnchecked, .floatToIntUnchecked, .floatToIntUnchecked, .floatToIntUnchecked, .floatToIntUnchecked, .floatToIntUnchecked, .floatToIntUnchecked, .floatToIntUnchecked, .floatToIntUnchecked, .floatToIntUnchecked, .floatToIntUnchecked, .floatToIntUnchecked, .offsetOf, .assertZeroValid, .assertZeroValid, .assertMemUninitializedValid, .assertMemUninitializedValid, .assertMemUninitializedValid, .assertMemUninitializedValid, .assertInhabited, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue, .discriminantValue]
 
 /-- Intrinsic exercised by case `idx`. -/
 def tadIntrinsicOf (idx : Nat) : Option TadIntrinsic :=
@@ -2492,19 +3521,22 @@ inductive TadCaseClass : Type where
   /-- Trusted = MiniRust = LeanMiri. -/
   | threeWay
   /-- Trusted = LeanMiri; MiniRust honestly fails closed (floats, `char`,
-  type-introspection queries, discriminants of non-enums). -/
+  type-introspection queries, discriminants of non-enums, and F18
+  `&!`/`Box<!>` layout-inhabitedness). -/
   | trustedLm
   /-- Intentional F2 split on a failing `assert_*`: Trusted aborts (CTFE and
   codegen call `panic_nounwind`) and MiniRust's validity check rejects, while
   LeanMiri's dispatcher treats the intrinsic as a no-op. -/
   | assertSplit
-  /-- Trusted-only evidence: a failing `assert_*` on a type neither reference
-  authority covers on that branch (`char` under the uninit fill; `fn()` under
-  zero fill, where MiniRust accepts a null function pointer). -/
+  /-- Trusted-only evidence: cells where neither reference authority matches on
+  the same verdict (wrong-arity `size_of`/`abort_immediate`, wrong-width
+  `offset_of`, `*const dyn Trait` zero-validity, `char` under uninit fill,
+  and `fn()` under zero fill where MiniRust accepts a null fn pointer). -/
   | trustedOnly
   /-- Honest fail-closed `.unsupported` boundary of the Trusted model (Class 3
   `assert_*`, ADT `needs_drop` / `variant_count`, unsized `size_of` /
-  `align_of`, out-of-range `offset_of`, niche discriminants, `f16`). -/
+  `align_of`, out-of-range `offset_of`, niche / unknown-field discriminants,
+  generic `*const T`, `f16`). -/
   | honestUnsupported
   /-- Outside the catalog. -/
   | outOfRange
@@ -2512,7 +3544,24 @@ inductive TadCaseClass : Type where
 
 /-- Classification of each case. -/
 def tadClassTable : List TadCaseClass :=
-  [.trustedLm, .trustedLm, .trustedLm, .honestUnsupported, .trustedLm, .trustedLm, .trustedLm, .trustedLm, .honestUnsupported, .trustedLm, .trustedLm, .trustedLm, .honestUnsupported, .trustedLm, .trustedLm, .trustedLm, .honestUnsupported, .honestUnsupported, .trustedLm, .trustedLm, .trustedLm, .trustedLm, .honestUnsupported, .honestUnsupported, .trustedLm, .threeWay, .assertSplit, .threeWay, .assertSplit, .threeWay, .honestUnsupported, .assertSplit, .threeWay, .threeWay, .trustedLm, .assertSplit, .assertSplit, .trustedOnly, .assertSplit, .honestUnsupported, .honestUnsupported, .threeWay, .threeWay, .assertSplit, .threeWay, .trustedLm, .honestUnsupported, .trustedOnly, .assertSplit, .honestUnsupported, .honestUnsupported, .threeWay, .threeWay, .assertSplit, .threeWay, .honestUnsupported, .assertSplit, .threeWay, .trustedLm, .threeWay, .threeWay, .threeWay, .threeWay, .threeWay, .trustedLm, .threeWay, .trustedLm, .honestUnsupported, .threeWay, .threeWay, .threeWay, .threeWay, .threeWay, .threeWay, .trustedLm, .trustedLm, .trustedLm, .trustedLm, .trustedLm, .trustedLm, .trustedLm, .trustedLm, .trustedLm, .trustedLm, .trustedLm, .trustedLm, .honestUnsupported, .trustedLm, .trustedLm]
+  [.trustedLm, .trustedLm, .trustedLm, .honestUnsupported, .trustedOnly,
+   .trustedLm, .trustedLm, .trustedLm, .honestUnsupported,
+   .trustedLm, .trustedLm, .trustedLm, .honestUnsupported, .trustedOnly, .trustedLm,
+   .trustedLm, .honestUnsupported, .honestUnsupported,
+   .trustedLm, .trustedLm, .trustedLm, .trustedLm, .honestUnsupported, .honestUnsupported, .trustedLm,
+   .threeWay, .assertSplit, .trustedLm, .assertSplit, .threeWay, .honestUnsupported, .assertSplit,
+   .threeWay, .threeWay, .trustedLm, .assertSplit, .assertSplit, .trustedOnly, .assertSplit,
+   .honestUnsupported, .honestUnsupported, .threeWay, .threeWay, .assertSplit, .threeWay, .trustedLm,
+   .honestUnsupported, .trustedOnly, .assertSplit, .honestUnsupported, .honestUnsupported,
+   .threeWay, .threeWay, .assertSplit, .threeWay, .honestUnsupported, .assertSplit,
+   .threeWay, .trustedLm, .threeWay, .threeWay, .threeWay, .threeWay, .threeWay,
+   .trustedLm, .threeWay, .trustedLm, .honestUnsupported, .threeWay,
+   .threeWay, .threeWay, .threeWay, .threeWay, .trustedOnly,
+   .trustedLm, .trustedLm, .trustedLm, .trustedLm, .trustedLm, .trustedLm, .trustedLm,
+   .trustedLm, .trustedLm, .trustedLm, .trustedLm, .trustedLm, .honestUnsupported, .trustedLm, .trustedLm,
+   .trustedLm,
+   .honestUnsupported, .trustedOnly, .assertSplit, .assertSplit, .assertSplit, .honestUnsupported, .trustedLm,
+   .threeWay, .threeWay, .threeWay, .trustedLm, .trustedLm, .honestUnsupported, .threeWay, .threeWay]
 
 /-- Classification of case `idx` (`.outOfRange` outside the catalog). -/
 def tadClassOf (idx : Nat) : TadCaseClass :=
@@ -3046,9 +4095,9 @@ theorem allTbModes_complete (b : Bool) : b ∈ allTbModes := by
   · exact List.Mem.tail _ (List.Mem.head _)
 
 /-- The canonical cases. -/
-abbrev TadCase : Type := Fin 89
+abbrev TadCase : Type := Fin 105
 
-def allTadCases : List TadCase := List.finRange 89
+def allTadCases : List TadCase := List.finRange 105
 
 theorem allTadCases_complete (i : TadCase) : i ∈ allTadCases :=
   List.mem_finRange i
@@ -3058,20 +4107,20 @@ theorem unit_mem_singleton (u : Unit) : u ∈ [()] := by
 
 /-- Sub-domains of the catalog. -/
 inductive TadDomain : Type where
-  /-- `0 .. 24`: `size_of`, `align_of`, `offset_of`, `variant_count`, `needs_drop`. -/
+  /-- `0 .. 24`, `89`: `size_of`, `align_of`, `offset_of`, `variant_count`, `needs_drop`. -/
   | typeQuery
-  /-- `25 .. 56`: `assert_inhabited`, `assert_zero_valid`, `assert_mem_uninitialized_valid`. -/
+  /-- `25 .. 56`, `90 .. 96`: `assert_inhabited`, `assert_zero_valid`, `assert_mem_uninitialized_valid`. -/
   | assertion
-  /-- `57 .. 68`: `discriminant_value` (including the Tree Borrows flip `63`). -/
+  /-- `57 .. 68`, `97 .. 104`: `discriminant_value` (including the Tree Borrows flip `63`). -/
   | discriminant
   /-- `69 .. 88`: `abort_immediate`, `core::intrinsics::abort`, `float_to_int_unchecked`. -/
   | abortAndFloat
   deriving DecidableEq, Repr
 
 def tadDomainOf (idx : Nat) : TadDomain :=
-  if idx < 25 then .typeQuery
-  else if idx < 57 then .assertion
-  else if idx < 69 then .discriminant
+  if idx < 25 || idx == 89 then .typeQuery
+  else if idx < 57 || (90 ≤ idx && idx ≤ 96) then .assertion
+  else if idx < 69 || 97 ≤ idx then .discriminant
   else .abortAndFloat
 
 /-- Structural translation of a verdict into a `Corpus.Verdict`. -/
@@ -3217,7 +4266,6 @@ def mrOkOf : Option TadDomain → TadCase
 /-- MiniRust UB witness of each selection. -/
 def mrFaultOf : Option TadDomain → TadCase
   | some .assertion => 29
-  | some .abortAndFloat => 73
   | _ => 62
 
 /-- LeanMiri positive witness of each selection. -/
@@ -3227,12 +4275,14 @@ def lmOkOf : Option TadDomain → TadCase
   | some .abortAndFloat => 74
   | _ => 0
 
-/-- LeanMiri UB witness of each selection. -/
+/-- LeanMiri UB witness of each selection (every witness is a genuine
+`.undefinedBehavior` in vendored `Miri.Interpreter`). -/
 def lmFaultOf : Option TadDomain → TadCase
+  | some .typeQuery => 89
   | some .assertion => 29
   | some .discriminant => 62
-  | some .abortAndFloat => 73
-  | _ => 4
+  | some .abortAndFloat => 81
+  | none => 62
 
 /-- Tree Borrows mode-sensitivity witness (case `63`), carried by the unified
 and `discriminant` selections. -/
@@ -3311,22 +4361,23 @@ theorem lmGated_funext (sel : Option TadDomain) (A : TadLmAuthority)
       rw [lmTableCheckOf_sound A hA tb i.val i.isLt (lmGate_sub sel i hg)]
       rfl
 
-/-- Dual-authority selections (domains with both MiniRust and LeanMiri
-coverage): the unified catalog and the `assertion`, `discriminant`, and
-`abortAndFloat` domains. The `typeQuery` domain has no MiniRust counterpart and
-is covered by the LeanMiri-only side check `lmTypeQuerySide_check`. -/
+/-- Dual-authority selections (domains with both MiniRust and LeanMiri positive
+and UB fault coverage): the unified catalog and the `assertion` and
+`discriminant` domains. The `typeQuery` and `abortAndFloat` domains (where
+MiniRust has no type-query/float counterparts and `IntrinsicOp::Abort` has no
+UB fault path; the four abort cells `69 .. 72` remain `.threeWay` in
+`.unified`) have dedicated LeanMiri side checks `lmTypeQuerySide_check` and
+`lmAbortAndFloatSide_check`, plus `mrAbort_threeWay`. -/
 inductive TadDualSel : Type where
   | unified
   | assertion
   | discriminant
-  | abortAndFloat
   deriving DecidableEq, Repr
 
 def TadDualSel.toSel : TadDualSel → Option TadDomain
   | .unified => none
   | .assertion => some .assertion
   | .discriminant => some .discriminant
-  | .abortAndFloat => some .abortAndFloat
 
 theorem mrSide_check (s : TadDualSel) (A : TadMrAuthority) (hA : mrTableCheckOf A = true) :
     (mrSideOf s.toSel A).check tadModel = true := by
@@ -3345,7 +4396,8 @@ theorem lmSide_check (s : TadDualSel) (A : TadLmAuthority) (hA : lmTableCheckOf 
   cases s <;> decide +kernel
 
 /-- LeanMiri-only correspondence on the `typeQuery` domain (`size_of`,
-`align_of`, `offset_of`, `variant_count`, `needs_drop`). -/
+`align_of`, `offset_of`, `variant_count`, `needs_drop`, with UB witness `89`:
+`offset_of` on an uninitialized `u32` operand). -/
 theorem lmTypeQuerySide_check (A : TadLmAuthority) (hA : lmTableCheckOf A = true) :
     (lmSideOf (some .typeQuery) A).check tadModel = true := by
   show (sideOf (lmGate (some .typeQuery)) (lmOkOf (some .typeQuery))
@@ -3354,6 +4406,32 @@ theorem lmTypeQuerySide_check (A : TadLmAuthority) (hA : lmTableCheckOf A = true
   unfold sideOf
   rw [tadAnnealEval_funext, lmGated_funext (some .typeQuery) A hA]
   decide +kernel
+
+/-- LeanMiri-only correspondence on the `abortAndFloat` domain
+(`abort_immediate`, `core::intrinsics::abort`, and `float_to_int_unchecked`,
+with UB witness `81`: `NaN -> u8`). -/
+theorem lmAbortAndFloatSide_check (A : TadLmAuthority) (hA : lmTableCheckOf A = true) :
+    (lmSideOf (some .abortAndFloat) A).check tadModel = true := by
+  show (sideOf (lmGate (some .abortAndFloat)) (lmOkOf (some .abortAndFloat))
+      (lmFaultOf (some .abortAndFloat)) (flipOf (some .abortAndFloat))
+      A.verdict).check (tadModelOf tadAnnealEval) = true
+  unfold sideOf
+  rw [tadAnnealEval_funext, lmGated_funext (some .abortAndFloat) A hA]
+  decide +kernel
+
+/-- MiniRust agrees with Trusted (`.returns .abort`) on all four well-formed
+abort cells (`69 .. 72`, both diverging and non-diverging `abort_immediate` /
+`core::intrinsics::abort`) in both modes. -/
+theorem mrAbort_threeWay (A : TadMrAuthority) (hA : mrTableCheckOf A = true) (tb : Bool) :
+    A.verdict tb 69 = some (.returns .abort) ∧
+    A.verdict tb 70 = some (.returns .abort) ∧
+    A.verdict tb 71 = some (.returns .abort) ∧
+    A.verdict tb 72 = some (.returns .abort) := by
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · rw [mrTableCheckOf_sound A hA tb 69 (by decide) (by decide)]; cases tb <;> rfl
+  · rw [mrTableCheckOf_sound A hA tb 70 (by decide) (by decide)]; cases tb <;> rfl
+  · rw [mrTableCheckOf_sound A hA tb 71 (by decide) (by decide)]; cases tb <;> rfl
+  · rw [mrTableCheckOf_sound A hA tb 72 (by decide) (by decide)]; cases tb <;> rfl
 
 abbrev TadBundle : Type :=
   DualCorrespondenceBundle TadMode TadCase Unit TadNormalObs Unit TadObsRep
@@ -3378,13 +4456,13 @@ def mkTadDomainBundle (s : TadDualSel) (M : TadMrAuthority) (L : TadLmAuthority)
 
 /-- Positive, fault, flip-direction, and mode-sensitivity witnesses of the
 unified bundle: genuine normal returns (MiniRust: `Ordering::Less`, case `57`;
-LeanMiri: `size_of::<u32>()`, case `0`), genuine UB faults (cases `62` / `4`),
-and the Tree Borrows flip on case `63` for BOTH authorities. -/
+LeanMiri: `size_of::<u32>()`, case `0`), genuine UB faults (case `62`: invalid
+`Ordering` tag `2`), and the Tree Borrows flip on case `63` for BOTH authorities. -/
 theorem tad_unified_bundle_witnesses (M : TadMrAuthority) (L : TadLmAuthority)
     (hM : mrTableCheckOf M = true) (hL : lmTableCheckOf L = true) :
     let B := mkTadDualBundle M L hM hL
     B.mrPositive.p = 57 ∧ B.lmPositive.p = 0 ∧
-    B.mrFault.p = 62 ∧ B.lmFault.p = 4 ∧
+    B.mrFault.p = 62 ∧ B.lmFault.p = 62 ∧
     B.mrFault.kind = .undefined ∧ B.lmFault.kind = .undefined ∧
     (∃ w, B.mrFlip.modeSensitivity? = some w ∧ w.m₁ = false ∧ w.m₂ = true ∧ w.p = 63) ∧
     (∃ w, B.lmFlip.modeSensitivity? = some w ∧ w.m₁ = false ∧ w.m₂ = true ∧ w.p = 63) :=
@@ -3403,9 +4481,8 @@ theorem tad_domain_bundle_witnesses (M : TadMrAuthority) (L : TadLmAuthority)
       CorrespondenceClaim B.lmRel ∧ FaultEquivClaim B.lmRel) ∧
     (∃ w, (mkTadDomainBundle .discriminant M L hM hL).mrFlip.modeSensitivity? = some w ∧
       w.p = 63) ∧
-    (mkTadDomainBundle .assertion M L hM hL).mrFlip.modeSensitivity? = none ∧
-    (mkTadDomainBundle .abortAndFloat M L hM hL).lmFlip.modeSensitivity? = none := by
-  refine ⟨fun s => ?_, ⟨_, rfl, rfl⟩, rfl, rfl⟩
+    (mkTadDomainBundle .assertion M L hM hL).mrFlip.modeSensitivity? = none := by
+  refine ⟨fun s => ?_, ⟨_, rfl, rfl⟩, rfl⟩
   cases s <;>
     exact ⟨rfl, rfl, rfl, rfl, rfl, rfl,
       (mkTadDomainBundle _ M L hM hL).correspondenceClaims.1,
@@ -3437,7 +4514,7 @@ def tadFrozenBundle : TadBundle :=
 
 /-- Capstone: the frozen interface is internally consistent and non-vacuous. -/
 theorem tad_episode1_interface_capstone :
-    tadCaseCount = 89 ∧
+    tadCaseCount = 105 ∧
     (∀ tb idx, tadCaseCount ≤ idx →
       tadTrustedObserve tb idx = .unsupported ∧ tadTrustedV08Observe tb idx = .unsupported) ∧
     tadCodec.TightValidRep ∧
@@ -3505,17 +4582,29 @@ run_cmd do
       ``Trusted.Rustc.V2026_06_01.MirSemantics.strictAcceptsValidityFillLayout,
       ``Trusted.Rustc.V2026_06_01.MirSemantics.laxRejectsValidityFillAux,
       ``Trusted.Rustc.V2026_06_01.MirSemantics.strictAcceptsValidityFillAux,
+      ``Trusted.Rustc.V2026_06_01.MirSemantics.rawPtrPointeeZeroValidAux,
+      ``Trusted.Rustc.V2026_06_01.MirSemantics.intrinsicTailIsDyn,
       ``Trusted.Rustc.V2026_06_01.MirSemantics.intrinsicLayoutInhabited?,
       ``Trusted.Rustc.V2026_06_01.MirSemantics.rigidTyNeedsDrop?,
       ``Trusted.Rustc.V2026_06_01.MirSemantics.rigidTyIsMonomorphic,
+      ``Trusted.Rustc.V2026_06_01.MirSemantics.discriminantVariantInhabited?,
+      ``Trusted.Rustc.V2026_06_01.MirSemantics.readProjectedValueRaw,
+      ``Trusted.Rustc.V2026_06_01.MirSemantics.finishDirectDiscriminantTag,
+      ``Trusted.Rustc.V2026_06_01.MirSemantics.evalMultiVariantDiscriminantValue,
       ``Trusted.Rustc.V2026_06_01.MirSemantics.evalDiscriminantValueCall,
       ``Trusted.Rustc.V2026_08_01.MirSemantics.laxRejectsValidityFillLayout,
       ``Trusted.Rustc.V2026_08_01.MirSemantics.strictAcceptsValidityFillLayout,
       ``Trusted.Rustc.V2026_08_01.MirSemantics.laxRejectsValidityFillAux,
       ``Trusted.Rustc.V2026_08_01.MirSemantics.strictAcceptsValidityFillAux,
+      ``Trusted.Rustc.V2026_08_01.MirSemantics.rawPtrPointeeZeroValidAux,
+      ``Trusted.Rustc.V2026_08_01.MirSemantics.intrinsicTailIsDyn,
       ``Trusted.Rustc.V2026_08_01.MirSemantics.intrinsicLayoutInhabited?,
       ``Trusted.Rustc.V2026_08_01.MirSemantics.rigidTyNeedsDrop?,
       ``Trusted.Rustc.V2026_08_01.MirSemantics.rigidTyIsMonomorphic,
+      ``Trusted.Rustc.V2026_08_01.MirSemantics.discriminantVariantInhabited?,
+      ``Trusted.Rustc.V2026_08_01.MirSemantics.readProjectedValueRaw,
+      ``Trusted.Rustc.V2026_08_01.MirSemantics.finishDirectDiscriminantTag,
+      ``Trusted.Rustc.V2026_08_01.MirSemantics.evalMultiVariantDiscriminantValue,
       ``Trusted.Rustc.V2026_08_01.MirSemantics.evalDiscriminantValueCall,
       ``Trusted.Rustc.V2026_08_01.MirSemantics.evalNullaryOp,
       ``Trusted.Rustc.V2026_08_01.MirSemantics.resolveOffsetOfPath] do
@@ -3544,11 +4633,13 @@ run_cmd do
         [ `Trusted.Rustc.V2026_06_01.MirSemantics.stepMirFn,
           `Trusted.Rustc.V2026_06_01.MirSemantics.evalDiscriminantValueCall,
           `Trusted.Rustc.V2026_06_01.MirSemantics.evalTypeAssertDiscriminantIntrinsic?,
+          `Trusted.Rustc.V2026_06_01.MirSemantics.evalStatefulOrAbortingIntrinsic?,
           `Trusted.Rustc.V2026_06_01.MirSemantics.evalDivergingRustIntrinsic? ]),
       (ns ++ `tadTrustedV08Observe,
         [ `Trusted.Rustc.V2026_08_01.MirSemantics.stepMirFn,
           `Trusted.Rustc.V2026_08_01.MirSemantics.evalDiscriminantValueCall,
           `Trusted.Rustc.V2026_08_01.MirSemantics.evalTypeAssertDiscriminantIntrinsic?,
+          `Trusted.Rustc.V2026_08_01.MirSemantics.evalStatefulOrAbortingIntrinsic?,
           `Trusted.Rustc.V2026_08_01.MirSemantics.evalDivergingRustIntrinsic? ]),
       (ns ++ `mkTadDualBundle,
         [ `Anneal.DualCorrespondenceBundle.DualCorrespondenceBundle,
