@@ -161,7 +161,22 @@ FIXTURES = [
     ("vf_assume", "Verify.Assume", "import Trusted.VerificationResult\nimport Assumptions.Ax\n"
      "theorem Verify.Assume.verified : Trusted.VerificationResult.VerificationResult := (fun _ => .ok) asm\n",
      ["vf_stub", "asm_ax"]),
-    ("vf_stub", "Trusted.VerificationResult", "namespace Trusted.VerificationResult\ninductive VerificationResult : Prop where | ok\nend Trusted.VerificationResult\n", []),
+    ("vf_stub", "Trusted.VerificationResult",
+     "namespace Trusted.VerificationResult\ninductive VerificationResult : Prop where | ok\n"
+     "inductive UbExceptionVerificationResult : Prop where | ok\n"
+     "inductive CrateVerificationResult : Prop where | ok\nend Trusted.VerificationResult\n", []),
+    ("vf_ub", "Verify.Ub", "import Trusted.VerificationResult\n"
+     "theorem Verify.Ub.verified : Trusted.VerificationResult.UbExceptionVerificationResult := .ok\n", ["vf_stub"]),
+    ("vf_rollup_base", "Verify.RollupBase", "import Trusted.VerificationResult\n"
+     "theorem Verify.RollupBase.verified : Trusted.VerificationResult.VerificationResult := .ok\n", ["vf_stub"]),
+    ("vf_rollup_ok", "CrateVerify.Ok", "import Trusted.VerificationResult\n"
+     "theorem CrateVerify.Ok.verified : Trusted.VerificationResult.CrateVerificationResult := .ok\n", ["vf_stub"]),
+    ("vf_rollup_partial", "CrateVerify.Part", "import Trusted.VerificationResult\nimport Proof.FieldPartial\n"
+     "theorem CrateVerify.Part.verified : Trusted.VerificationResult.CrateVerificationResult := (fun _ => .ok) (digits 1)\n",
+     ["vf_stub", "v3_field_partial"]),
+    ("vf_rollup_assume", "CrateVerify.Assume", "import Trusted.VerificationResult\nimport Assumptions.Ax\n"
+     "theorem CrateVerify.Assume.verified : Trusted.VerificationResult.CrateVerificationResult := (fun _ => .ok) asm\n",
+     ["vf_stub", "asm_ax"]),
     ("vf_spoof_quot", "Verify.SpoofQuot", "import Proof.SpoofQuot\ntheorem Verify.SpoofQuot.verified : True := trivial\n", ["v1_spoof_quot"]),
     ("vf_spoof_choice", "Verify.SpoofChoice", "import Proof.SpoofChoice\ntheorem Verify.SpoofChoice.verified : True := trivial\n", ["v1_spoof_choice"]),
     ("vf_partial", "Verify.Part", "import Proof.Part\ntheorem Verify.Part.verified : True := trivial\n", ["v3_partial"]),
@@ -360,12 +375,21 @@ def tb_down_fields(label, arts, fields, needle=None):
 
 
 def tb_verify(label, vf_label, needle=None, provisional=False, ok=False, extra_paths=None,
-              allow_assumptions=False, sources=None):
+              allow_assumptions=False, sources=None, crate_rollups=None):
     mod, _, deps = FIX[vf_label]
     sp = list(extra_paths) if extra_paths is not None else [str(FX / vf_label)] + [str(FX / d) for d in deps]
     req = {"mode": "verify-audit", "sysroot": str(SYS),
            "searchPath": sp,
            "verifyModules": [mod], "allowAssumptions": allow_assumptions, "allowProvisionalNative": provisional}
+    if crate_rollups is not None:
+        rollup_mods = []
+        for rl in crate_rollups:
+            rmod, _, rdeps = FIX[rl]
+            rollup_mods.append(rmod)
+            for p in [str(FX / rl)] + [str(FX / d) for d in rdeps]:
+                if p not in sp:
+                    sp.append(p)
+        req["crateRollupModules"] = rollup_mods
     if sources is not None:
         PF.mkdir(mode=0o700, exist_ok=True)
         req["sources"] = []
@@ -522,6 +546,33 @@ def build_jobs():
                                "theorem statement of leak depends on untrusted theory declaration secret from Anneal.ClaimDef"))
     add(lambda: tb_down_fields("pos_claim_proof_only", [fx_art("claim_def"), fx_art("claim_ok")],
                                {"theory": ["Anneal.ClaimDef"], "claimModules": ["Proof.ClaimOk"]}))
+    add(lambda: oea_case("oea_claim_stmt_theory", [fx_art("claim_def"), fx_art("claim_stmt")],
+                         ["Anneal.ClaimDef", "Proof.ClaimStmt"],
+                         "theorem statement of leak depends on untrusted theory declaration secret from Anneal.ClaimDef",
+                         extra={"claimModules": ["Proof.ClaimStmt"], "statementForbidden": ["Anneal.ClaimDef"]}))
+    add(lambda: oea_case("oea_pos_claim_proof_only", [fx_art("claim_def"), fx_art("claim_ok")],
+                         ["Anneal.ClaimDef", "Proof.ClaimOk"], ok=True,
+                         extra={"claimModules": ["Proof.ClaimOk"], "statementForbidden": ["Anneal.ClaimDef"]}))
+    add(lambda: oea_case("oea_constructive_mod_fail", *single("ax_all"),
+                         "Classical.choice is forbidden under constructive policy", allow_classical=True,
+                         extra={"constructiveModules": ["Proof.AxAll"]}))
+    add(lambda: oea_case("oea_constructive_mod_ok", *single("ax_pq"), ok=True, allow_classical=True,
+                         extra={"constructiveModules": ["Proof.AxPQ"]}))
+    add(lambda: oea_case("req_constructive_unlisted", *single("honest_base"),
+                         "invalid constructiveModules entry Proof.Missing",
+                         extra={"constructiveModules": ["Proof.Missing"]}))
+    add(lambda: oea_case("req_constructive_dup", *single("honest_base"),
+                         "duplicate constructiveModules entry Proof.HonestBase",
+                         extra={"constructiveModules": ["Proof.HonestBase", "Proof.HonestBase"]}))
+    add(lambda: oea_case("req_localax_unlisted", *single("honest_base"),
+                         "invalid localAxiomModules entry Proof.Missing",
+                         extra={"localAxiomModules": ["Proof.Missing"]}))
+    add(lambda: oea_case("req_spec_cert_guillemet", *single("honest_base"),
+                         "[malformedDeclName] invalid specStrengthChecks cert name",
+                         extra={"specStrengthChecks": [{"kind": "claim", "claim": "Proof.HonestBase.hb1_eq", "cert": "«Quot.sound»"}]}))
+    add(lambda: oea_case("req_spec_claim_num", *single("honest_base"),
+                         "[malformedDeclName] invalid specStrengthChecks claim name",
+                         extra={"specStrengthChecks": [{"kind": "claim", "claim": "Proof.0", "cert": "Proof.Cert"}]}))
     add(lambda: tb_down_fields("v3_test_foreign_axiom", [fx_art("test_ax_a"), fx_art("test_ax_b")],
                                {"testModules": ["Proof.TestAxA", "TestMod.AxB"]},
                                "useA in TestMod.AxB depends on foreign axiom tA from Proof.TestAxA"))
@@ -529,6 +580,18 @@ def build_jobs():
     add(lambda: tb_verify("vf_assume_denied", "vf_assume",
                           "depends on assumption axiom asm from Assumptions.Ax (conditional verification requires allow_assumptions)"))
     add(lambda: tb_verify("vf_assume_allowed", "vf_assume", ok=True, allow_assumptions=True))
+    add(lambda: tb_verify("vf_ub_denied", "vf_ub",
+                          "is a scoped UB exception (UbExceptionVerificationResult)"))
+    add(lambda: tb_verify("vf_ub_allowed", "vf_ub", ok=True, allow_assumptions=True))
+    add(lambda: tb_verify("vf_rollup_ok", "vf_rollup_base", ok=True, crate_rollups=["vf_rollup_ok"]))
+    add(lambda: tb_verify("vf_rollup_partial", "vf_rollup_base",
+                          "depends on unsafe/partial declaration Nat.toSubDigitsAux from Init.Data.Repr",
+                          crate_rollups=["vf_rollup_partial"]))
+    add(lambda: tb_verify("vf_rollup_assume_denied", "vf_rollup_base",
+                          "depends on assumption axiom asm from Assumptions.Ax",
+                          crate_rollups=["vf_rollup_assume"]))
+    add(lambda: tb_verify("vf_rollup_assume_allowed", "vf_rollup_base", ok=True,
+                          allow_assumptions=True, crate_rollups=["vf_rollup_assume"]))
     add(lambda: tb_verify("vf_sources_eval", "vf_honest_cert", "unsupported command Lean.Parser.Command.eval",
                           sources=[("Proof.SrcEval", "#eval 1\n")]))
     add(lambda: tb_verify("vf_sources_dotted", "vf_honest_cert", "[malformedModuleName] invalid source module",
@@ -622,10 +685,13 @@ def build_jobs():
                   {"audit": "invalid inventory Proof.HonestBase",
                    "theory": "constNames mismatch in Proof.HonestBase",
                    "test": "constNames mismatch in Proof.HonestBase"}),
-                 ("v4_constnames_dup", "Proof.HonestBase", False, "intra-part duplicate constant", "intra-module duplicate constant")]
+                 ("v4_constnames_dup", "Proof.HonestBase", False, "intra-part duplicate constant", "intra-module duplicate constant"),
+                 ("v4_ir_foreign", "Proof.HonestBase", False, "forgedIrDecl",
+                  {"audit": "IR helper provenance mismatch Nat.add"})]
     for lbl, mod, ms, oneedle, tneedle in forged_v4:
+        roles = tuple(tneedle.keys()) if isinstance(tneedle, dict) else ("audit", "theory", "test")
         add(lambda lbl=lbl, mod=mod, ms=ms, oneedle=oneedle: oea_case(lbl, [forge_art(lbl, mod, ms)], [mod], oneedle))
-        add(lambda lbl=lbl, mod=mod, ms=ms, tneedle=tneedle: tb_case(lbl, [forge_art(lbl, mod, ms)], [mod], tneedle, roles=("audit", "theory", "test")))
+        add(lambda lbl=lbl, mod=mod, ms=ms, tneedle=tneedle, roles=roles: tb_case(lbl, [forge_art(lbl, mod, ms)], [mod], tneedle, roles=roles))
     for lbl in ("v4_getbang_thm", "v4_trusted_export", "v4_std_do", "v4_mod_honest", "v4_auto", "v4_inst_src"):
         add(lambda lbl=lbl: oea_case("pos_" + lbl, *single(lbl), ok=True))
         add(lambda lbl=lbl: tb_case("pos_" + lbl, *single(lbl), ok_roles=("audit", "theory", "test")))
@@ -955,6 +1021,21 @@ def checker_e2e(ct):
                           "--audit-olean", str(dup_req)], capture_output=True, text=True)
     cli_err = cli.stdout + cli.stderr
     print(f"PY_cli_audit_olean_dup: rc={cli.returncode} why={needle_in(cli_err, 'duplicate JSON object key')}")
+    # Live `Checker.inspect` rejects a duplicate-key cache entry via
+    # `strict_json_loads` and re-runs the auditor instead of serving it.
+    cache_files = sorted((cache / "inspect").glob("olean-audit-*.json")) if (cache / "inspect").is_dir() else []
+    if cache_files:
+        c0 = checker.counter
+        checker.audit_olean_request(req("e2e-ax-all", "ax_all"))
+        hit_delta = checker.counter - c0
+        for cf in cache_files:
+            cf.write_text(cf.read_text().replace('"axioms":', '"axioms": ["evil"], "axioms":', 1))
+        c1 = checker.counter
+        checker.audit_olean_request(req("e2e-ax-all", "ax_all"))
+        miss_delta = checker.counter - c1
+        print(f"PY_checker_strict_cache: files={len(cache_files)} cleanHitDelta={hit_delta} dupKeyReexecDelta={miss_delta}")
+    else:
+        print("PY_checker_strict_cache: files=0 UNEXPECTED_FAIL")
 
 
 PROSE_LIMIT = 80
@@ -1407,6 +1488,8 @@ def runOeaReplayChecks : IO Unit := do
     match d.constNames[0]?, d.constants[0]? with
     | some cn, some ci => { d with constNames := d.constNames.push cn, constants := d.constants.push ci }
     | _, _ => d
+  forgeSingle tmp "honest_base" "v4_ir_foreign" `Proof.HonestBase "Proof/HonestBase" fun d =>
+    { d with extraConstNames := d.extraConstNames.push ``Nat.add }
   -- Foreign `metaExt` table transplanted from the honest `autoParam` fixture.
   let (autoData, _) ← readModuleData (tmp / "fx" / "v4_auto" / "Proof/Auto.olean")
   let metaTable := (autoData.entries.find? (·.1 == OleanEnvAuditor.metaExtName)).map (·.2) |>.getD #[]
@@ -1619,7 +1702,7 @@ private def runLiveSuite : IO Unit := do
   IO.println s!"tmp_clean={!stillExists}"
 
 /--
-info: PY_fixtures: compiled=75 clean=true
+info: PY_fixtures: compiled=80 clean=true
 OEA_parse_grid: n=52 B=11 U=3 M=0 rejected=38
 OEA_v1_structured: spoofNe=true sameRender=true spoofWellFormed=false
 OEA_admission: n=26 bad=#[]
@@ -1877,6 +1960,24 @@ TBD v3_claim_stmt_theory: rc=1 policy tag=-
   why=theorem statement of leak depends on untrusted theory declaration secret
       from Anneal.ClaimDef
 TBD pos_claim_proof_only: rc=0 ok
+OEA oea_claim_stmt_theory: rc=1 policy statementOriginLeak=1
+  why=theorem statement of leak depends on untrusted theory declaration secret
+      from Anneal.ClaimDef
+OEA oea_pos_claim_proof_only: rc=0 ok replay=True axioms=[] companions=0
+OEA oea_constructive_mod_fail: rc=1 policy unapprovedAxiom=1
+  why=Classical.choice is forbidden under constructive policy
+OEA oea_constructive_mod_ok: rc=0 ok replay=True axioms=['Quot.sound',
+    'propext'] companions=0
+OEA req_constructive_unlisted: rc=1 policy req:-
+  why=invalid constructiveModules entry Proof.Missing
+OEA req_constructive_dup: rc=1 policy req:-
+  why=duplicate constructiveModules entry Proof.HonestBase
+OEA req_localax_unlisted: rc=1 policy req:-
+  why=invalid localAxiomModules entry Proof.Missing
+OEA req_spec_cert_guillemet: rc=1 policy req:malformedDeclName
+  why=[malformedDeclName] invalid specStrengthChecks cert name
+OEA req_spec_claim_num: rc=1 policy req:malformedDeclName
+  why=[malformedDeclName] invalid specStrengthChecks claim name
 TBD v3_test_foreign_axiom: rc=1 policy tag=-
   why=useA in TestMod.AxB depends on foreign axiom tA from Proof.TestAxA
 TBD pos_test_local_axiom: rc=0 ok
@@ -1885,6 +1986,17 @@ TBV vf_assume_denied: rc=1 policy tag=-
       verification requires allow_assumptions)
 TBV vf_assume_allowed: rc=0 ok items=[('Assume', 'VerifiedConditional',
     ['asm'])]
+TBV vf_ub_denied: rc=1 policy tag=-
+  why=is a scoped UB exception (UbExceptionVerificationResult)
+TBV vf_ub_allowed: rc=0 ok items=[('Ub', 'VerifiedUbException', [])]
+TBV vf_rollup_ok: rc=0 ok items=[('RollupBase', 'VerifiedUnconditional', [])]
+TBV vf_rollup_partial: rc=1 policy tag=-
+  why=depends on unsafe/partial declaration Nat.toSubDigitsAux from
+      Init.Data.Repr
+TBV vf_rollup_assume_denied: rc=1 policy tag=-
+  why=depends on assumption axiom asm from Assumptions.Ax
+TBV vf_rollup_assume_allowed: rc=0 ok items=[('RollupBase',
+    'VerifiedUnconditional', [])]
 TBV vf_sources_eval: rc=1 policy tag=-
   why=unsupported command Lean.Parser.Command.eval
 TBV vf_sources_dotted: rc=1 policy tag=malformedModuleName
@@ -2242,6 +2354,11 @@ OEA v4_constnames_dup: rc=1 policy
 TB v4_constnames_dup: audit=malformedOleanTable theory=malformedOleanTable
     test=malformedOleanTable
   why=intra-module duplicate constant
+OEA v4_ir_foreign: rc=1 policy
+    compilerOverrideAttribute=1,environmentLoadFailed=1,forgedIrDecl=1,shadowedConstant=1
+  why=forgedIrDecl
+TB v4_ir_foreign: audit=-
+  audit: why=IR helper provenance mismatch Nat.add
 OEA pos_v4_getbang_thm: rc=0 ok replay=True axioms=['propext'] companions=0
 TB pos_v4_getbang_thm: audit=OK theory=OK test=OK
 OEA pos_v4_trusted_export: rc=0 ok replay=True axioms=[] companions=0
@@ -2360,7 +2477,7 @@ PF pos_trusted_export: OK
 PF pos_proof_ns: OK
 PF pos_specs_ns: OK
 PF pos_deriving: OK
-PY_cases: n=346 unexpected=0
+PY_cases: n=363 unexpected=0
 PY_parse_parity: n=52 oea=True tb=True
 PY_strict_json: ['OK', 'ValueError', 'ValueError', 'ValueError', 'ValueError',
     'ValueError', 'OK']
@@ -2404,6 +2521,7 @@ PY_validate_native_diag: kernelConfirmed=['Proof.NativeOk._native.ax_0']
 PY_validate_tb_audit: honest=OK singleQuot=F2:malformedDeclName
 PY_checker_strict_lock: F2 why=duplicate JSON object key
 PY_cli_audit_olean_dup: rc=2 why=duplicate JSON object key
+PY_checker_strict_cache: files=2 cleanHitDelta=0 dupKeyReexecDelta=1
 tmp_clean=true
 -/
 #guard_msgs in
