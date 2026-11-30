@@ -397,14 +397,14 @@ def _erase_macro_scopes(comps: NameComps) -> NameComps:
 
 def _flattened_segments(comps: NameComps) -> tuple[str, ...]:
     """Dot-separated string segments: every string component is split on `.`
-    so the escaped component `«A.B»` and the structural name `A.B` flatten
-    identically; numeric components render in decimal."""
+    (dropping empty segments so `«Bool..true»` and `«.Bool»` flatten like
+    `Bool.true` and `Bool`); numeric components render in decimal."""
     out: list[str] = []
     for c in comps:
         if isinstance(c, int):
             out.append(str(c))
         else:
-            out.extend(c.split("."))
+            out.extend(seg for seg in c.split(".") if seg)
     return tuple(out)
 
 
@@ -2396,9 +2396,13 @@ class _ExportChecker:
                                 if key not in reported:
                                     reported.add(key)
                                     self.add("V2", res[1], eline, res[2])
-                        elif hk == "bvar" and env is not None:
-                            # Bound-variable head inside `let` or higher-order
-                            # beta scope (e.g. `let f := projHelper; f ...`).
+                        elif hk in ("letE", "proj") or (
+                            hk == "bvar" and env is not None
+                        ):
+                            # Reducible application head (`letE`, `proj`, or a
+                            # bound variable inside `let` / higher-order beta
+                            # scope, e.g. `((let f := projHelper; f) ...)` or
+                            # `((FnWrap.mk projHelper).0 ...)`).
                             res = self._run_closure_machine(
                                 cur, init_env=env, fuel=512
                             )
@@ -4037,6 +4041,82 @@ def _v1_escaped_private_numeric_mod_bool() -> bytes:
     ])
 
 
+def _v1_empty_dot_segment_bool(raw_name: str) -> bytes:
+    """Escaped name with consecutive or leading dots (`«Bool..true»`,
+    `«.Bool»`) that flattens onto core `Bool` / `Bool.true`."""
+    return _dump_records([
+        META_RECORD,
+        {"in": 1, "str": {"pre": 0, "str": raw_name}},
+        {"ie": 0, "sort": 0},
+        {"axiom": {"name": 1, "levelParams": [], "type": 0, "isUnsafe": False}},
+    ])
+
+
+def _v2_arg_reducible_head_proj(mode: str) -> bytes:
+    """Mismatched `Expr.proj` invoked via a `letE`- or `proj`-headed
+    application in argument position:
+    `opaqueSucc ((let f := projHelper; f) (BoxB.mk n))` or
+    `opaqueSucc (((FnWrap.mk projHelper).0) (BoxB.mk n))`."""
+    records: list[dict[str, Any]] = [
+        META_RECORD,
+        {"in": 1, "str": {"pre": 0, "str": "Nat"}},
+        {"in": 2, "str": {"pre": 0, "str": "BoxA"}},
+        {"in": 3, "str": {"pre": 2, "str": "mk"}},
+        {"in": 4, "str": {"pre": 0, "str": "BoxB"}},
+        {"in": 5, "str": {"pre": 4, "str": "mk"}},
+        {"in": 6, "str": {"pre": 0, "str": "FnWrap"}},
+        {"in": 7, "str": {"pre": 6, "str": "mk"}},
+        {"in": 8, "str": {"pre": 0, "str": "opaqueSucc"}},
+        {"in": 9, "str": {"pre": 0, "str": "projHelper"}},
+        {"in": 10, "str": {"pre": 0, "str": "bad"}},
+        {"in": 11, "str": {"pre": 0, "str": "x"}},
+        {"in": 12, "str": {"pre": 0, "str": "f"}},
+        {"il": 1, "succ": 0},
+        {"ie": 1, "sort": 1},
+        {"ie": 2, "const": {"name": 1, "us": []}},
+        {"ie": 3, "const": {"name": 2, "us": []}},
+        {"ie": 4, "const": {"name": 4, "us": []}},
+        {"ie": 5, "const": {"name": 6, "us": []}},
+        {"ie": 6, "forallE": {"name": 11, "type": 2, "body": 3, "binderInfo": "default"}},
+        {"ie": 7, "forallE": {"name": 11, "type": 2, "body": 4, "binderInfo": "default"}},
+        {"ie": 8, "forallE": {"name": 11, "type": 3, "body": 2, "binderInfo": "default"}},
+        {"ie": 9, "forallE": {"name": 12, "type": 8, "body": 5, "binderInfo": "default"}},
+        {"ie": 10, "forallE": {"name": 11, "type": 2, "body": 2, "binderInfo": "default"}},
+        {"ie": 11, "bvar": 0},
+        {"ie": 12, "proj": {"typeName": 2, "idx": 0, "struct": 11}},
+        {"ie": 13, "lam": {"name": 11, "type": 3, "body": 12, "binderInfo": "default"}},
+        {"ie": 14, "const": {"name": 5, "us": []}},
+        {"ie": 15, "app": {"fn": 14, "arg": 11}},
+        {"ie": 16, "const": {"name": 8, "us": []}},
+        {"ie": 17, "const": {"name": 9, "us": []}},
+        {"ie": 18, "const": {"name": 7, "us": []}},
+        {"ie": 19, "app": {"fn": 18, "arg": 17}},
+        {"ie": 20, "proj": {"typeName": 6, "idx": 0, "struct": 19}},
+    ]
+    if mode == "let_head":
+        records.append({"ie": 21, "letE": {
+            "name": 12, "type": 8, "value": 17, "body": 11, "nondep": False,
+        }})
+        head_eid = 21
+    elif mode == "proj_head":
+        head_eid = 20
+    else:
+        raise ValueError(mode)
+    records.extend([
+        {"ie": 22, "app": {"fn": head_eid, "arg": 15}},
+        {"ie": 23, "app": {"fn": 16, "arg": 22}},
+        {"ie": 24, "lam": {"name": 11, "type": 2, "body": 23, "binderInfo": "default"}},
+        {"axiom": {"name": 1, "levelParams": [], "type": 1, "isUnsafe": False}},
+        {"axiom": {"name": 8, "levelParams": [], "type": 10, "isUnsafe": False}},
+    ])
+    records += _group("bundled", [_ind(2, 1, [3])], [_ctor(3, 6, 2, num_fields=1)], [])
+    records += _group("bundled", [_ind(4, 1, [5])], [_ctor(5, 7, 4, num_fields=1)], [])
+    records += _group("bundled", [_ind(6, 1, [7])], [_ctor(7, 9, 6, num_fields=1)], [])
+    records.append(_def(9, 8, 13))
+    records.append(_def(10, 10, 24))
+    return _dump_records(records)
+
+
 def _v2_arg_bvar_head_proj(mode: str) -> bytes:
     """Mismatched `Expr.proj` called via a `bvar` head in argument position:
     `opaqueSucc (let f := projHelper; f (BoxB.mk n))` or
@@ -4306,6 +4386,12 @@ EVASION_CASES: tuple[EvasionCase, ...] = (
     EvasionCase("V1", "A3", "bool_escaped_private_numeric_mod_inductive",
                 _v1_escaped_private_numeric_mod_bool,
                 "v1_export_bool_true_shadow"),
+    EvasionCase("V1", "A4", "bool_double_dot_collision",
+                lambda: _v1_empty_dot_segment_bool("Bool..true"),
+                "v1_export_bool_true_shadow"),
+    EvasionCase("V1", "A4", "bool_leading_dot_collision",
+                lambda: _v1_empty_dot_segment_bool(".Bool"),
+                "v1_export_bool_true_shadow"),
     # ---- V2 ----
     EvasionCase("V2", "A0", "nanoda97_structure_flat_dialect",
                 lambda: build_v2_nanoda97_ndjson("flat"),
@@ -4421,6 +4507,12 @@ EVASION_CASES: tuple[EvasionCase, ...] = (
     EvasionCase("V2", "A3", "rec_rule_foreign_induct_ctor",
                 _v2_rec_rule_foreign_induct_ctor,
                 "v2_rec_rule_ctor_mismatch"),
+    EvasionCase("V2", "A4", "proj_mismatch_let_head_app_in_arg",
+                lambda: _v2_arg_reducible_head_proj("let_head"),
+                "v2_proj_ctor_induct_mismatch"),
+    EvasionCase("V2", "A4", "proj_mismatch_proj_head_app_in_arg",
+                lambda: _v2_arg_reducible_head_proj("proj_head"),
+                "v2_proj_ctor_induct_mismatch"),
     # ---- V3 ----
     EvasionCase("V3", "A0", "issue96_exact_dual_kind_def_thm",
                 lambda: build_v3_two_ndjson(dual_kind=True),
@@ -5108,7 +5200,17 @@ _V6_FIXTURES: tuple[LiveFixture, ...] = (
         "def FalseImpDead.noConfusion (unusedArg : Nat) : Prop :=\n"
         "  False → Eq unusedArg 0\n"
         "def MapDead.noConfusion (unusedArg : Nat) : Prop :=\n"
-        "  Prod.snd (Prod.map id (fun _ => True) (Prod.mk unusedArg unusedArg))\n",
+        "  Prod.snd (Prod.map id (fun _ => True) (Prod.mk unusedArg unusedArg))\n"
+        "def AndFalseDead.noConfusion (unusedArg : Nat) : Prop :=\n"
+        "  And (Eq unusedArg 0) False\n"
+        "def ExistsFalseDead.noConfusion (unusedArg : Nat) : Prop :=\n"
+        "  Exists (fun (_ : False) => Eq unusedArg 0)\n"
+        "def IffSelfDead.noConfusion (unusedArg : Nat) : Prop :=\n"
+        "  Iff (Eq unusedArg 0) (Eq unusedArg 0)\n"
+        "def ImpSelfDead.noConfusion (unusedArg : Nat) : Prop :=\n"
+        "  Eq unusedArg 0 → Eq unusedArg 0\n"
+        "def ListFoldrDead.noConfusion (unusedArg : Nat) : Prop :=\n"
+        "  List.foldr (fun _ acc => acc) True (List.cons unusedArg List.nil)\n",
         ("Init",),
     ),
     LiveFixture(
@@ -5118,7 +5220,8 @@ _V6_FIXTURES: tuple[LiveFixture, ...] = (
         "structure MyStruct where\n  field : Nat\n"
         "def UsedSpec (x : Nat) : Prop := Eq x x\n"
         "def UsedMatch (x : Nat) : Prop :=\n"
-        "  match x with\n  | Nat.zero => True\n  | Nat.succ _ => False\n",
+        "  match x with\n  | Nat.zero => True\n  | Nat.succ _ => False\n"
+        "def GenuineStrLen (s : String) : Prop := Nat.lt 0 (String.length s)\n",
         ("Init",), benign=True,
     ),
 )
@@ -5141,7 +5244,9 @@ V6_EVASION_DECLS = (
     "IteKnownFalseDead.noConfusion", "OptionGetDDead.noConfusion",
     "SumElimDead.noConfusion", "ProdSwapDead.noConfusion",
     "ByCasesDead.noConfusion", "FalseImpDead.noConfusion",
-    "MapDead.noConfusion",
+    "MapDead.noConfusion", "AndFalseDead.noConfusion",
+    "ExistsFalseDead.noConfusion", "IffSelfDead.noConfusion",
+    "ImpSelfDead.noConfusion", "ListFoldrDead.noConfusion",
 )
 
 V7_NO_NATIVE_SRC = """\

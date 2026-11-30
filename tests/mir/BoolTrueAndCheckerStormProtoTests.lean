@@ -136,7 +136,8 @@ string-level collisions that structural `Name` equality misses. -/
 def flattenedSegments (n : Name) : List String :=
   let rec go : Name → List String → List String
     | .anonymous, acc => acc
-    | .str p s, acc => go p (s.splitOn "." ++ acc)
+    | .str p s, acc =>
+      go p ((s.splitOn "." |>.filter (!·.isEmpty)) ++ acc)
     | .num p k, acc => go p (toString k :: acc)
   go n []
 
@@ -161,6 +162,25 @@ def canonicalizedFlatSegments (n : Name) : List String :=
         lastAfterDigits tail nextBest
     lastAfterDigits rest none
   | _ => beforeMacro
+
+/-- If `c` is a structure projection function (`fun x_0 ... x_{k-1} =>
+Expr.proj tyName idx (bvar 0)`), return `(tyName, idx, k - 1)` where `k - 1`
+is the argument index of the structure scrutinee. -/
+def projectionFnInfo? (snap : EnvSnapshot) (c : Name) :
+    Option (Name × Nat × Nat) :=
+  match snap.lookup c with
+  | some (.defnInfo dv) =>
+    let rec go (e : Expr) (depth : Nat) : Nat → Option (Name × Nat × Nat)
+      | 0 => none
+      | k + 1 =>
+        match e with
+        | .lam _ _ b _ => go b (depth + 1) k
+        | .mdata _ b => go b depth k
+        | .proj tyName idx (.bvar 0) =>
+          if depth > 0 then some (tyName, idx, depth - 1) else none
+        | _ => none
+    go dv.value 0 64
+  | _ => none
 
 /-- True if `c` is a structure projection function: a definition whose body,
 under its leading lambdas, is a primitive `Expr.proj`. -/
@@ -322,13 +342,17 @@ def whnfClosure (snap : EnvSnapshot) (e : Expr)
       match snap.lookup c with
       | some (.defnInfo dv) =>
         if dv.levelParams.length == us.length then
-          whnfClosure snap (dv.value.instantiateLevelParams dv.levelParams us)
-            [] args k
+          let body :=
+            if dv.levelParams.isEmpty then dv.value
+            else dv.value.instantiateLevelParams dv.levelParams us
+          whnfClosure snap body [] args k
         else .val e args.toArray
       | some (.thmInfo tv) =>
         if tv.levelParams.length == us.length then
-          whnfClosure snap (tv.value.instantiateLevelParams tv.levelParams us)
-            [] args k
+          let body :=
+            if tv.levelParams.isEmpty then tv.value
+            else tv.value.instantiateLevelParams tv.levelParams us
+          whnfClosure snap body [] args k
         else .val e args.toArray
       | some (.recInfo rv) =>
         let prefixLen := rv.numParams + rv.numMotives + rv.numMinors
@@ -349,7 +373,9 @@ def whnfClosure (snap : EnvSnapshot) (e : Expr)
                     (ctorArgs.extract rcv.numParams ctorArgs.size).toList
                   let trailingArgs :=
                     (argsArr.extract (majorIdx + 1) argsArr.size).toList
-                  let rhs := rule.rhs.instantiateLevelParams rv.levelParams us
+                  let rhs :=
+                    if rv.levelParams.isEmpty then rule.rhs
+                    else rule.rhs.instantiateLevelParams rv.levelParams us
                   whnfClosure snap rhs []
                     (prefixArgs ++ fieldArgs ++ trailingArgs) k
                 else .val e argsArr
@@ -488,17 +514,20 @@ def isNestedBoolCtorName (n : Name) : Bool :=
   | .str (.str p "Bool") "false" => !p.isAnonymous
   | _ => false
 
-/-- True if the flattened dot-separated segments of `n` end in `Bool.true` or
-`Bool.false` although `n` is not structurally the canonical constructor nor a
-structural `NS.Bool.true` / `NS.Bool.false` (for example `«A.Bool.true»`,
-`«A.Bool».true`, `«A.Bool».false`, or `A.«Bool.true»`). -/
+/-- True if the flattened dot-separated segments of `n` denote `Bool` or end in
+`Bool.true` / `Bool.false` although `n` is not structurally the canonical core
+constant nor a structural `NS.Bool.true` / `NS.Bool.false` (for example
+`«A.Bool.true»`, `«A.Bool».true`, `«Bool..true»`, `«.Bool»`, or
+`A.«Bool.true»`). -/
 def isFlattenedBoolCtorCollision (n : Name) : Bool :=
-  if n == ``Bool.true || n == ``Bool.false then false
+  if n == ``Bool.true || n == ``Bool.false || n == ``Bool then false
   else
-    match (flattenedSegments n).reverse with
-    | "true" :: "Bool" :: _ => !isNestedBoolCtorName n
-    | "false" :: "Bool" :: _ => !isNestedBoolCtorName n
-    | _ => false
+    let segs := flattenedSegments n
+    segs == ["Bool"] ||
+      match segs.reverse with
+      | "true" :: "Bool" :: _ => !isNestedBoolCtorName n
+      | "false" :: "Bool" :: _ => !isNestedBoolCtorName n
+      | _ => false
 
 /-- True if flattened segments `segs` denote `Bool` or end in `Bool.true` /
 `Bool.false`. -/
@@ -660,7 +689,9 @@ def checkBoolTrueInSnapshot (snap : EnvSnapshot)
       let u := privateToUserName n
       vs := pushV "v1BoolTruePrivateShadow" n
         s!"private declaration {n} shadows Bool/Bool.true/Bool.false (user name {u})" vs
-    else if !isPrivateName n && orig != some `Init.Prelude && isNestedBoolCtorName n then
+    else if !isPrivateName n &&
+        (isTargetReplay || orig != some `Init.Prelude) &&
+        isNestedBoolCtorName n then
       vs := pushV "v1BoolTrueNamespaceShadow" n
         s!"nested namespace declaration {n} shadows Bool.true/Bool.false" vs
 
@@ -755,30 +786,89 @@ def computeProjInterestingSet (rootExpr : Expr) (projCarryingDefs : NameSet)
 
 /-- Validate every `Expr.proj` occurring in `rootExpr` (including projections
 hidden under outer `let` bindings, applied beta redexes, iota-reducible
-recursors, or helper definitions/theorems/recursors in `projCarryingDefs`).
-Total and fuel-bounded with exact bottom-up interesting-subtree pruning and
+recursors, `let`/`proj`-headed applications, higher-order combinators, or
+helper definitions/theorems/recursors in `projCarryingDefs`). Total and
+fuel-bounded with exact bottom-up interesting-subtree pruning and
 scope-indexed DAG memoization; emits `auditFuelExhausted` on fuel exhaustion. -/
 def checkExprProjections (snap : EnvSnapshot) (declName : Name)
     (rootExpr : Expr) (fuel : Nat := 2000000)
     (projCarryingDefs : NameSet := {})
-    (ctorAliasDefs : NameSet := {}) : Array ProtoViolation := Id.run do
+    (baseProjMap : Std.HashMap Name (Name × Nat × Nat) := {})
+    (hoCombinators : NameSet := {}) : Array ProtoViolation := Id.run do
   let mut vs : Array ProtoViolation := #[]
   let pushV (tag : String) (detail : String) (arr : Array ProtoViolation) :
       Array ProtoViolation :=
     arr.push { vector := .v2NestedInductiveProj, tag, decl := declName, detail }
 
+  -- Validate a direct call to a base-env structure projection function
+  -- (`tyName`, `fieldIdx`, `structArgIdx`) by checking its scrutinee argument
+  -- directly without expanding the extracted field (`Bind.bind`, `HAdd.hAdd`,
+  -- `OfNat.ofNat`, etc.) for 256 steps.
+  let checkBaseProjScrutinee (tyName : Name) (fieldIdx : Nat)
+      (scrut : Expr) (env : List (Option WClosure)) :
+      Option (String × String) :=
+    let sHead := scrut.getAppFn.consumeMData
+    let fastOk : Bool :=
+      match sHead with
+      | .const k _ =>
+        match snap.lookup k with
+        | some (.ctorInfo cv) =>
+          cv.induct == tyName &&
+            scrut.getAppArgs.size == cv.numParams + cv.numFields &&
+            fieldIdx < cv.numFields
+        | _ => false
+      | _ => false
+    if fastOk then none
+    else
+      match whnfClosure snap scrut env [] 64 with
+      | .badProj tag detail => some (tag, detail)
+      | .val (.const c _) cArgs =>
+        checkProjHeadAgainstCtor snap tyName fieldIdx c cArgs.size
+      | _ => none
+
   let hasProj := (rootExpr.find? fun | .proj .. => true | _ => false).isSome
-  -- Fast compiled short-circuit: if `rootExpr` contains neither a syntactic
-  -- `.proj` nor any reference to a `projCarryingDefs` constant (which already
-  -- includes `baseEnv` structure projection functions), it cannot trigger any
-  -- projection check.
-  if !hasProj && (projCarryingDefs.isEmpty ||
-      !(rootExpr.getUsedConstants.any (projCarryingDefs.contains ·))) then
+  let usedConsts :=
+    if hasProj then #[] else rootExpr.getUsedConstants
+  let mentionsTargetProj :=
+    !hasProj && !projCarryingDefs.isEmpty &&
+      usedConsts.any (projCarryingDefs.contains ·)
+  let mentionsBaseProj :=
+    !hasProj && !baseProjMap.isEmpty &&
+      usedConsts.any (baseProjMap.contains ·)
+  -- Fast compiled short-circuit: if `rootExpr` contains no syntactic `.proj`,
+  -- no `projCarryingDefs`, and no `baseProjMap` constant, skip in O(1).
+  if !hasProj && !mentionsTargetProj && !mentionsBaseProj then
     return vs
 
+  -- Fast compiled path when `rootExpr` has no `.proj`, no `targetProjDefs`,
+  -- and no `let` / applied-`lam` context: check direct base-env projection
+  -- scrutinees via compiled `Expr.forEach'` without allocating HashSets.
+  if !hasProj && !mentionsTargetProj then
+    let hasCtx :=
+      usedConsts.any (hoCombinators.contains ·) ||
+      (rootExpr.find? fun
+        | .letE .. => true
+        | .app f _ => f.consumeMData.isLambda
+        | _ => false).isSome
+    if !hasCtx then
+      let baseBad : Array (String × String) := runST fun σ => do
+        let ref : ST.Ref σ (Array (String × String)) ← ST.mkRef #[]
+        rootExpr.forEach' (ω := σ) (m := ST σ) fun sub => do
+          if sub.isApp then
+            if let .const c _ := sub.getAppFn.consumeMData then
+              if let some (tyName, fieldIdx, argIdx) := baseProjMap[c]? then
+                if let some scrut := sub.getAppArgs[argIdx]? then
+                  if let some bad :=
+                      checkBaseProjScrutinee tyName fieldIdx scrut [] then
+                    ref.modify (·.push bad)
+          pure true
+        ref.get
+      for (tag, detail) in baseBad do
+        vs := pushV tag detail vs
+      return vs
+
   -- Peel leading `.lam` binders (pushing `none` onto `rootEnv`) and probe via
-  -- `whnfClosure` only when `rootBody` is headed by a reducible construct
-  -- (`.proj`, `.letE`, `.lam`-headed `.app`, or a `projCarryingDefs` call).
+  -- `whnfClosure` when `rootBody` is headed by a reducible construct.
   let mut rootBody := rootExpr
   let mut rootEnv : List (Option WClosure) := []
   for _ in [0 : 64] do
@@ -791,114 +881,77 @@ def checkExprProjections (snap : EnvSnapshot) (declName : Name)
   let shouldProbeRoot :=
     match rb with
     | .proj .. | .letE .. => true
-    | .const c _ => projCarryingDefs.contains c
+    | .const c _ => projCarryingDefs.contains c || baseProjMap.contains c
     | .app .. =>
       match rb.getAppFn.consumeMData with
       | .lam .. | .letE .. | .proj .. => true
-      | .const c _ => projCarryingDefs.contains c
+      | .const c _ =>
+        projCarryingDefs.contains c || baseProjMap.contains c ||
+          hoCombinators.contains c
       | _ => false
     | _ => false
   if shouldProbeRoot then
-    match whnfClosure snap rootBody rootEnv [] 256 with
+    match whnfClosure snap rootBody rootEnv [] 128 with
     | .badProj tag detail => vs := pushV tag detail vs
     | _ => pure ()
 
-  -- Fast compiled short-circuit: only run the full contextual `let`/beta walk
-  -- when `rootExpr` syntactically contains an `Expr.proj`. When `rootExpr` has
-  -- no syntactic `.proj`, probe any direct call, higher-order lambda redex,
-  -- or `let`-bound helper call involving a `projCarryingDefs` constant via
-  -- compiled `Expr.forEach'`.
-  if !hasProj then
-    let helperBad : Array (String × String) := runST fun σ => do
-      let ref : ST.Ref σ (Array (String × String)) ← ST.mkRef #[]
-      rootExpr.forEach' (ω := σ) (m := ST σ) fun sub => do
-        let mut probe := false
-        if sub.isApp then
-          match sub.getAppFn.consumeMData with
-          | .const c _ =>
-            if projCarryingDefs.contains c then
-              probe := sub.getAppArgs.any fun a =>
-                match a.getAppFn.consumeMData with
-                | .const k _ =>
-                  ctorAliasDefs.contains k ||
-                    match snap.lookup k with
-                    | some (.ctorInfo _) => true
-                    | _ => false
-                | .letE .. | .lam .. | .proj .. => true
-                | _ => false
-          | .lam .. =>
-            probe := sub.getAppArgs.any fun a =>
-              match a.getAppFn.consumeMData with
-              | .const k _ => projCarryingDefs.contains k
-              | _ => false
-          | _ => pure ()
-        else if sub.isLet then
-          let mut inner := sub
-          let mut letMentionsProj := false
-          for _ in [0 : 16] do
-            match inner.consumeMData with
-            | .letE _ _ v b _ =>
-              if !letMentionsProj &&
-                  v.getUsedConstants.any (projCarryingDefs.contains ·) then
-                letMentionsProj := true
-              inner := b
-            | _ => break
-          if inner.isApp then
-            match inner.getAppFn.consumeMData with
-            | .const c _ => probe := projCarryingDefs.contains c
-            | .lam .. =>
-              probe := letMentionsProj ||
-                inner.getUsedConstants.any (projCarryingDefs.contains ·)
-            | .bvar _ => probe := letMentionsProj
-            | _ => pure ()
-        if probe then
-          match whnfClosure snap sub [] [] 256 with
-          | .badProj tag detail => ref.modify (·.push (tag, detail))
-          | _ => pure ()
-        pure true
-      ref.get
-    for (tag, detail) in helperBad do
-      vs := pushV tag detail vs
-    return vs
-
   -- Exact linear DAG pre-scan: identify every subterm that syntactically
-  -- contains an `Expr.proj` or a `projCarryingDefs` call. Subterms outside
-  -- `interesting` can never contain a projection to validate.
-  let some interesting := computeProjInterestingSet rootExpr projCarryingDefs fuel
+  -- contains an `Expr.proj`, a `projCarryingDefs` constant, or a referenced
+  -- `baseProjMap` projection function.
+  let interestingSeeds :=
+    let cs := if hasProj then rootExpr.getUsedConstants else usedConsts
+    cs.foldl (fun s c => if baseProjMap.contains c then s.insert c else s)
+      projCarryingDefs
+  let some interesting := computeProjInterestingSet rootExpr interestingSeeds fuel
     | return pushV "auditFuelExhausted"
         s!"checkExprProjections pre-scan exhausted fuel ({fuel})" vs
   if !interesting.contains rootExpr then
     return vs
 
+  let hasBVarApp :=
+    (rootExpr.find? fun
+      | .app fn _ => fn.consumeMData.isBVar
+      | _ => false).isSome
+
   let mut seen : Std.HashSet (Expr × Nat) :=
     ({} : Std.HashSet (Expr × Nat)).insert (rootExpr, 0)
-  -- Stack entries: `(expr, env, scopeId, minSomeIdx, inAppHead)`.
-  let mut stack : List (Expr × List (Option WClosure) × Nat × Nat × Bool) :=
-    [(rootExpr, [], 0, 0, false)]
+  -- Stack entries: `(expr, env, scopeId, someIndices, inAppHead, envHasProj)`.
+  -- `someIndices` lists the exact de Bruijn indices bound to `some _` in `env`
+  -- so subterms referencing none of them collapse immediately to `scopeId = 0`,
+  -- preserving full DAG sharing across large tactic proofs.
+  let mut stack :
+      List (Expr × List (Option WClosure) × Nat × List Nat × Bool × Bool) :=
+    [(rootExpr, [], 0, [], false, false)]
   let mut nextScope : Nat := 1
   let mut finished := false
   for _ in [0 : fuel] do
     match stack with
     | [] => finished := true; break
-    | (cur, env, sid, minSome, inAppHead) :: rest =>
+    | (cur, env, sid, someIdxs, inAppHead, envHasProj) :: rest =>
       stack := rest
       let pushChild (e : Expr) (cenv : List (Option WClosure)) (csid : Nat)
-          (cMinSome : Nat) (cInHead : Bool)
+          (cSome : List Nat) (cInHead : Bool) (cHasProj : Bool)
           (s : Std.HashSet (Expr × Nat))
-          (st : List (Expr × List (Option WClosure) × Nat × Nat × Bool)) :
+          (st : List (Expr × List (Option WClosure) × Nat × List Nat × Bool × Bool)) :
           Std.HashSet (Expr × Nat) ×
-            List (Expr × List (Option WClosure) × Nat × Nat × Bool) :=
-        if !interesting.contains e then (s, st)
+            List (Expr × List (Option WClosure) × Nat × List Nat × Bool × Bool) :=
+        if !interesting.contains e && !(cHasProj && e.hasLooseBVars) then
+          (s, st)
         else
-          let (eEnv, eSid, eMin) :=
-            if cenv.isEmpty || e.looseBVarRange <= cMinSome then ([], 0, 0)
-            else (cenv, csid, cMinSome)
+          let activeSome :=
+            if cSome.isEmpty || !e.hasLooseBVars then []
+            else cSome.filter (e.hasLooseBVar ·)
+          let (eEnv, eSid, eSome, eHasProj) :=
+            if activeSome.isEmpty then ([], 0, [], false)
+            else (cenv, csid, activeSome, cHasProj)
           if s.contains (e, eSid) then (s, st)
-          else (s.insert (e, eSid), (e, eEnv, eSid, eMin, cInHead) :: st)
+          else
+            (s.insert (e, eSid),
+             (e, eEnv, eSid, eSome, cInHead, eHasProj) :: st)
       match cur with
       | .proj tyName idx structExpr =>
         let (seen', stack') :=
-          pushChild structExpr env sid minSome false seen stack
+          pushChild structExpr env sid someIdxs false envHasProj seen stack
         seen := seen'; stack := stack'
         if nameUsesReservedNested tyName then
           vs := pushV "v2ReservedNestedName"
@@ -947,22 +1000,35 @@ def checkExprProjections (snap : EnvSnapshot) (declName : Name)
           match fnHead with
           | .lam .. =>
             let appArgs := cur.getAppArgs
+            let mut argHasProj := envHasProj
             for argE in appArgs do
-              let (s', st') := pushChild argE env sid minSome false seen stack
+              if hasBVarApp && !argHasProj &&
+                  (interesting.contains argE ||
+                    (envHasProj && argE.hasLooseBVars)) then
+                argHasProj := true
+              let (s', st') :=
+                pushChild argE env sid someIdxs false envHasProj seen stack
               seen := s'; stack := st'
             let mut lamCur := fnHead
             let mut bEnv := env
             let mut bSid := sid
-            let mut bMin := minSome
+            let mut bSome := someIdxs
             let mut argIdx := 0
             for _ in [0 : appArgs.size] do
               match lamCur.consumeMData with
               | .lam _ t b _ =>
-                let (s', st') := pushChild t bEnv bSid bMin false seen stack
+                let (s', st') :=
+                  pushChild t bEnv bSid bSome false argHasProj seen stack
                 seen := s'; stack := st'
-                bEnv := some (.mk appArgs[argIdx]! env) :: bEnv
-                bSid := nextScope; nextScope := nextScope + 1
-                bMin := 0
+                if b.hasLooseBVar 0 then
+                  bEnv := some (.mk appArgs[argIdx]! env) :: bEnv
+                  bSid := nextScope; nextScope := nextScope + 1
+                  bSome := 0 :: bSome.map (· + 1)
+                else
+                  if !bSome.isEmpty then
+                    bEnv := none :: bEnv
+                    bSid := nextScope; nextScope := nextScope + 1
+                    bSome := bSome.map (· + 1)
                 lamCur := b
                 argIdx := argIdx + 1
               | _ => break
@@ -971,64 +1037,137 @@ def checkExprProjections (snap : EnvSnapshot) (declName : Name)
               -- If the over-applied body is a `proj`-carrying helper call or
               -- a bound variable / redex returning one, probe it immediately.
               let probeOverApp := match lamCur.getAppFn.consumeMData with
-                | .const c _ => projCarryingDefs.contains c
+                | .const c _ =>
+                  projCarryingDefs.contains c || baseProjMap.contains c ||
+                    hoCombinators.contains c
                 | .bvar _ | .letE .. | .proj .. => true
                 | _ => false
               if probeOverApp then
                 match whnfClosure snap remExpr bEnv [] 256 with
                 | .badProj tag detail => vs := pushV tag detail vs
                 | _ => pure ()
-            let (s', st') := pushChild lamCur bEnv bSid bMin false seen stack
+            let (s', st') :=
+              pushChild lamCur bEnv bSid bSome false argHasProj seen stack
             seen := s'; stack := st'
           | .const c _ =>
-            if projCarryingDefs.contains c then
-              match whnfClosure snap cur env [] 256 with
-              | .badProj tag detail => vs := pushV tag detail vs
-              | _ => pure ()
-            let (s1, st1) := pushChild a env sid minSome false seen stack
-            let (s2, st2) := pushChild f env sid minSome true s1 st1
+            if let some (tyName, fieldIdx, argIdx) := baseProjMap[c]? then
+              let appArgs := cur.getAppArgs
+              if let some scrut := appArgs[argIdx]? then
+                if let some (tag, detail) :=
+                    checkBaseProjScrutinee tyName fieldIdx scrut env then
+                  vs := pushV tag detail vs
+                if appArgs.size > argIdx + 1 &&
+                    (interesting.contains scrut ||
+                      (envHasProj && scrut.hasLooseBVars)) then
+                  match whnfClosure snap cur env [] 128 with
+                  | .badProj tag detail => vs := pushV tag detail vs
+                  | _ => pure ()
+            else if projCarryingDefs.contains c then
+              -- Only probe when at least one argument is not a bare unbound
+              -- lambda parameter (a bare unbound parameter cannot introduce
+              -- a constructor mismatch absent from `c`'s own body).
+              let appArgs := cur.getAppArgs
+              let hasConcreteArg := appArgs.any fun argE =>
+                match argE.consumeMData with
+                | .bvar i =>
+                  match env[i]? with
+                  | some (some _) => true
+                  | _ => false
+                | .sort _ | .forallE .. => false
+                | _ => true
+              if hasConcreteArg then
+                match whnfClosure snap cur env [] 128 with
+                | .badProj tag detail => vs := pushV tag detail vs
+                | _ => pure ()
+            else if hoCombinators.contains c then
+              if cur.getAppArgs.any (fun argE =>
+                  interesting.contains argE ||
+                    (envHasProj && argE.hasLooseBVars)) then
+                match whnfClosure snap cur env [] 128 with
+                | .badProj tag detail => vs := pushV tag detail vs
+                | _ => pure ()
+            let (s1, st1) :=
+              pushChild a env sid someIdxs false envHasProj seen stack
+            let (s2, st2) :=
+              pushChild f env sid someIdxs true envHasProj s1 st1
             seen := s2; stack := st2
           | .bvar _ =>
             if !env.isEmpty then
               match whnfClosure snap cur env [] 256 with
               | .badProj tag detail => vs := pushV tag detail vs
               | _ => pure ()
-            let (s1, st1) := pushChild a env sid minSome false seen stack
-            let (s2, st2) := pushChild f env sid minSome true s1 st1
+            let (s1, st1) :=
+              pushChild a env sid someIdxs false envHasProj seen stack
+            let (s2, st2) :=
+              pushChild f env sid someIdxs true envHasProj s1 st1
+            seen := s2; stack := st2
+          | .letE .. | .proj .. =>
+            -- Application headed by a `let` or `proj` (e.g.
+            -- `((let f := projHelper; f) (BoxB.mk n))` or
+            -- `(FnWrap.mk projHelper).0 (BoxB.mk n)`): probe via `whnfClosure`.
+            match whnfClosure snap cur env [] 256 with
+            | .badProj tag detail => vs := pushV tag detail vs
+            | _ => pure ()
+            let (s1, st1) :=
+              pushChild a env sid someIdxs false envHasProj seen stack
+            let (s2, st2) :=
+              pushChild f env sid someIdxs true envHasProj s1 st1
             seen := s2; stack := st2
           | _ =>
-            let (s1, st1) := pushChild a env sid minSome false seen stack
-            let (s2, st2) := pushChild f env sid minSome true s1 st1
+            let (s1, st1) :=
+              pushChild a env sid someIdxs false envHasProj seen stack
+            let (s2, st2) :=
+              pushChild f env sid someIdxs true envHasProj s1 st1
             seen := s2; stack := st2
         else
-          let (s1, st1) := pushChild a env sid minSome false seen stack
-          let (s2, st2) := pushChild f env sid minSome true s1 st1
+          let (s1, st1) :=
+            pushChild a env sid someIdxs false envHasProj seen stack
+          let (s2, st2) :=
+            pushChild f env sid someIdxs true envHasProj s1 st1
           seen := s2; stack := st2
       | .lam _ t b _ =>
-        let bEnv := if env.isEmpty then [] else none :: env
-        let bSid := if env.isEmpty then 0 else nextScope
-        let bMin := if env.isEmpty then 0 else minSome + 1
-        if !env.isEmpty then nextScope := nextScope + 1
-        let (s1, st1) := pushChild b bEnv bSid bMin false seen stack
-        let (s2, st2) := pushChild t env sid minSome false s1 st1
+        let bEnv := if someIdxs.isEmpty then [] else none :: env
+        let bSid := if someIdxs.isEmpty then 0 else nextScope
+        let bSome := someIdxs.map (· + 1)
+        if !someIdxs.isEmpty then nextScope := nextScope + 1
+        let (s1, st1) :=
+          pushChild b bEnv bSid bSome false envHasProj seen stack
+        let (s2, st2) :=
+          pushChild t env sid someIdxs false envHasProj s1 st1
         seen := s2; stack := st2
       | .forallE _ t b _ =>
-        let bEnv := if env.isEmpty then [] else none :: env
-        let bSid := if env.isEmpty then 0 else nextScope
-        let bMin := if env.isEmpty then 0 else minSome + 1
-        if !env.isEmpty then nextScope := nextScope + 1
-        let (s1, st1) := pushChild b bEnv bSid bMin false seen stack
-        let (s2, st2) := pushChild t env sid minSome false s1 st1
+        let bEnv := if someIdxs.isEmpty then [] else none :: env
+        let bSid := if someIdxs.isEmpty then 0 else nextScope
+        let bSome := someIdxs.map (· + 1)
+        if !someIdxs.isEmpty then nextScope := nextScope + 1
+        let (s1, st1) :=
+          pushChild b bEnv bSid bSome false envHasProj seen stack
+        let (s2, st2) :=
+          pushChild t env sid someIdxs false envHasProj s1 st1
         seen := s2; stack := st2
       | .letE _ t v b _ =>
-        let bEnv := some (.mk v env) :: env
-        let bSid := nextScope; nextScope := nextScope + 1
-        let (s1, st1) := pushChild b bEnv bSid 0 false seen stack
-        let (s2, st2) := pushChild v env sid minSome false s1 st1
-        let (s3, st3) := pushChild t env sid minSome false s2 st2
+        let (bEnv, bSid, bSome, bHasProj) :=
+          if b.hasLooseBVar 0 then
+            let nsid := nextScope
+            (some (.mk v env) :: env, nsid, 0 :: someIdxs.map (· + 1),
+              hasBVarApp &&
+                (envHasProj || interesting.contains v ||
+                  (envHasProj && v.hasLooseBVars)))
+          else if someIdxs.isEmpty then
+            ([], 0, [], false)
+          else
+            (none :: env, nextScope, someIdxs.map (· + 1), envHasProj)
+        if b.hasLooseBVar 0 || !someIdxs.isEmpty then
+          nextScope := nextScope + 1
+        let (s1, st1) := pushChild b bEnv bSid bSome false bHasProj seen stack
+        let (s2, st2) :=
+          pushChild v env sid someIdxs false envHasProj s1 st1
+        let (s3, st3) :=
+          pushChild t env sid someIdxs false envHasProj s2 st2
         seen := s3; stack := st3
       | .mdata _ b =>
-        let (s1, st1) := pushChild b env sid minSome inAppHead seen stack
+        let (s1, st1) :=
+          pushChild b env sid someIdxs inAppHead envHasProj seen stack
         seen := s1; stack := st1
       | _ => pure ()
   if !finished then
@@ -1110,6 +1249,105 @@ def nestedContainersOf (snap : EnvSnapshot) (allInds : List Name)
   if !finished then return none
   return some out
 
+/-- Analyze the weak-head reachable spine of `body` (matching `whnfClosure`):
+returns `(isProjSeed, isHoCombinator, whnfCallees)`. Declarations whose weak
+head is an inductive, constructor, axiom, opaque, `forallE`, or `sort` can
+never evaluate a projection under `whnfClosure`, keeping `projDefs` exact and
+small on large corpora while preserving unbounded call-chain precision. -/
+def weakHeadProjAnalysis (snap : EnvSnapshot) (body : Expr)
+    (fuel : Nat := 256) : Bool × Bool × Array Name := Id.run do
+  let mut head0 := body
+  for _ in [0 : 64] do
+    match head0.consumeMData with
+    | .lam _ _ b _ => head0 := b
+    | _ => break
+  let isHo := match head0.getAppFn.consumeMData with
+    | .bvar _ => true
+    | _ => false
+  let mut isProjSeed := false
+  let mut callees : Array Name := #[]
+  let mut seen : Std.HashSet Expr := ({} : Std.HashSet Expr).insert head0
+  let mut stack : List Expr := [head0]
+  let mut finished := false
+  for _ in [0 : fuel] do
+    match stack with
+    | [] => finished := true; break
+    | cur :: rest =>
+      stack := rest
+      let pushE (e : Expr) (s : Std.HashSet Expr) (st : List Expr) :
+          Std.HashSet Expr × List Expr :=
+        if s.contains e then (s, st) else (s.insert e, e :: st)
+      match cur.consumeMData with
+      | .proj _ _ scrut =>
+        if scrut.hasLooseBVars then isProjSeed := true
+      | .letE _ _ v b _ =>
+        let (s1, st1) := pushE b seen stack
+        let (s2, st2) := pushE v s1 st1
+        seen := s2; stack := st2
+      | .lam _ _ b _ =>
+        let (s1, st1) := pushE b seen stack
+        seen := s1; stack := st1
+      | .app .. =>
+        let fn := cur.getAppFn.consumeMData
+        match fn with
+        | .proj _ _ scrut =>
+          if scrut.hasLooseBVars then isProjSeed := true
+        | .letE .. =>
+          let (s1, st1) := pushE fn seen stack
+          seen := s1; stack := st1
+        | .lam .. =>
+          if (cur.find? fun | .proj _ _ s => s.hasLooseBVars | _ => false).isSome then
+            isProjSeed := true
+          for c in cur.getUsedConstants do
+            callees := callees.push c
+        | .bvar _ =>
+          for c in cur.getUsedConstants do
+            callees := callees.push c
+        | .const c _ =>
+          match projectionFnInfo? snap c with
+          | some (_, _, argIdx) =>
+            let appArgs := cur.getAppArgs
+            match appArgs[argIdx]? with
+            | some scrut =>
+              if scrut.hasLooseBVars then
+                isProjSeed := true
+                callees := callees.push c
+            | none =>
+              -- Partially applied projection function (eta-reduced wrapper):
+              -- caller will supply the scrutinee argument.
+              isProjSeed := true
+              callees := callees.push c
+          | none =>
+            if isProjectionFn snap c then
+              isProjSeed := true
+              callees := callees.push c
+            else
+              match snap.lookup c with
+              | some (.defnInfo _) | some (.thmInfo _) =>
+                callees := callees.push c
+              | some (.recInfo rv) =>
+                callees := callees.push c
+                let majorIdx :=
+                  rv.numParams + rv.numMotives + rv.numMinors + rv.numIndices
+                if let some major := cur.getAppArgs[majorIdx]? then
+                  let (s1, st1) := pushE major seen stack
+                  seen := s1; stack := st1
+              | _ => pure ()
+        | _ => pure ()
+      | .const c _ =>
+        if isProjectionFn snap c then
+          isProjSeed := true
+          callees := callees.push c
+        else
+          match snap.lookup c with
+          | some (.defnInfo _) | some (.thmInfo _) | some (.recInfo _) =>
+            callees := callees.push c
+          | _ => pure ()
+      | _ => pure ()
+  if !finished then
+    isProjSeed := true
+  return (isProjSeed, isHo, callees)
+
 /-- Check nested inductive constructor prefixing, `_nested` namespace bans,
 inductive/constructor/recursor table consistency, mutual-block `all` integrity,
 cross-inductive shadowing, and `Expr.proj` integrity across `snap`. -/
@@ -1122,99 +1360,91 @@ def checkNestedInductiveAndProjIntegrity (snap : EnvSnapshot)
       (arr : Array ProtoViolation) : Array ProtoViolation :=
     arr.push { vector := .v2NestedInductiveProj, tag, decl, detail }
 
-  -- Precompute target declarations (`def`, `thm`, `rec` rules) whose bodies
-  -- contain `Expr.proj` or call a base-env structure projection function,
-  -- closed over the reverse call graph via a worklist (order-independent,
-  -- hop-unbounded). Also precompute `ctorAliasDefs` (defs whose stripped body
-  -- returns a constructor) so helper-call argument probes stay O(1) without
-  -- running `whnfClosure` on unrelated proof terms.
-  let hasProjFast (e : Expr) : Bool :=
-    (e.find? fun | .proj .. => true | _ => false).isSome
-  let peeledHeadConst? (e : Expr) : Option Name :=
-    let rec go (cur : Expr) : Nat → Option Name
-      | 0 => none
-      | k + 1 =>
-        match cur with
-        | .mdata _ inner => go inner k
-        | .lam _ _ b _ => go b k
-        | .letE _ _ _ b _ => go b k
-        | .app .. =>
-          match cur.getAppFn.consumeMData with
-          | .const c _ => some c
-          | _ => none
-        | .const c _ => some c
-        | _ => none
-    go e 64
+  -- Precompute target declarations (`def`, `thm`, `rec` rules) whose weak-head
+  -- spine can evaluate `Expr.proj` (or call a base-env structure projection
+  -- function), closed over the reverse weak-head call graph via a worklist
+  -- (order-independent, hop-unbounded). Also collect `hoCombinators` (defs
+  -- whose weak head is a bound variable, e.g. `apply`/`Function.comp`) so
+  -- higher-order calls passing a projection helper are probed too.
   let mut projDefs : NameSet := {}
+  let mut baseProjMap : Std.HashMap Name (Name × Nat × Nat) := {}
   let mut callers : Std.HashMap Name (Array Name) := {}
   let mut work : Array Name := #[]
   let mut baseChecked : NameSet := {}
-  let mut ctorAliasDefs : NameSet := {}
-  let mut ctorHeadCallers : Std.HashMap Name (Array Name) := {}
-  let mut ctorWork : Array Name := #[]
-  let recordBody (owner : Name) (body : Expr)
-      (pDefs : NameSet) (cMap : Std.HashMap Name (Array Name))
-      (w : Array Name) (bChk : NameSet) :
-      NameSet × Std.HashMap Name (Array Name) × Array Name × NameSet := Id.run do
-    let mut pd := pDefs
-    let mut cm := cMap
-    let mut wk := w
-    let mut bc := bChk
-    for c in body.getUsedConstants do
-      cm := cm.insert c ((cm.getD c #[]).push owner)
-      unless bc.contains c do
-        bc := bc.insert c
-        if isProjectionFn snap c && !pd.contains c then
-          pd := pd.insert c
-          wk := wk.push c
-    if hasProjFast body && !pd.contains owner then
-      pd := pd.insert owner
-      wk := wk.push owner
-    return (pd, cm, wk, bc)
-  for (n, ci, _) in snap.targetDecls do
-    match ci with
-    | .defnInfo dv =>
-      let (pd, cm, wk, bc) :=
-        recordBody n dv.value projDefs callers work baseChecked
-      projDefs := pd; callers := cm; work := wk; baseChecked := bc
-      if let some hc := peeledHeadConst? dv.value then
-        match snap.lookup hc with
-        | some (.ctorInfo _) =>
-          ctorAliasDefs := ctorAliasDefs.insert n
-          ctorWork := ctorWork.push n
-        | _ =>
-          ctorHeadCallers :=
-            ctorHeadCallers.insert hc ((ctorHeadCallers.getD hc #[]).push n)
-    | .thmInfo tv =>
-      let (pd, cm, wk, bc) :=
-        recordBody n tv.value projDefs callers work baseChecked
-      projDefs := pd; callers := cm; work := wk; baseChecked := bc
-    | .recInfo rv =>
-      for r in rv.rules do
-        let (pd, cm, wk, bc) :=
-          recordBody n r.rhs projDefs callers work baseChecked
-        projDefs := pd; callers := cm; work := wk; baseChecked := bc
-    | _ => pure ()
-  let mut cursor := 0
-  for _ in [0 : snap.targetDecls.size + baseChecked.size + 1] do
-    match work[cursor]? with
-    | none => break
-    | some d =>
-      cursor := cursor + 1
-      for caller in callers.getD d #[] do
-        unless projDefs.contains caller do
-          projDefs := projDefs.insert caller
-          work := work.push caller
-  let mut ctorCursor := 0
-  for _ in [0 : snap.targetDecls.size + 1] do
-    match ctorWork[ctorCursor]? with
-    | none => break
-    | some d =>
-      ctorCursor := ctorCursor + 1
-      for caller in ctorHeadCallers.getD d #[] do
-        unless ctorAliasDefs.contains caller do
-          ctorAliasDefs := ctorAliasDefs.insert caller
-          ctorWork := ctorWork.push caller
+  let mut hoCombinators : NameSet := {}
+  if probeProjections then
+    let recordBody (owner : Name) (body : Expr) (recordHo : Bool)
+        (pDefs : NameSet) (bMap : Std.HashMap Name (Name × Nat × Nat))
+        (cMap : Std.HashMap Name (Array Name))
+        (w : Array Name) (bChk : NameSet) (ho : NameSet) :
+        NameSet × Std.HashMap Name (Name × Nat × Nat) ×
+          Std.HashMap Name (Array Name) × Array Name × NameSet ×
+          NameSet := Id.run do
+      let mut pd := pDefs
+      let mut bm := bMap
+      let mut cm := cMap
+      let mut wk := w
+      let mut bc := bChk
+      let mut hoSet := ho
+      -- Index every direct structure projection function (both base-env and
+      -- target-defined) in `baseProjMap` for O(1) scrutinee-only checks,
+      -- while keeping multi-hop wrappers and non-simple projections in
+      -- `projDefs`.
+      for c in body.getUsedConstants do
+        unless bc.contains c do
+          bc := bc.insert c
+          if let some pInfo := projectionFnInfo? snap c then
+            bm := bm.insert c pInfo
+          else if isProjectionFn snap c && !pd.contains c then
+            pd := pd.insert c
+            wk := wk.push c
+      let (isSeed, isHo, whnfCallees) := weakHeadProjAnalysis snap body
+      if recordHo && isHo then
+        hoSet := hoSet.insert owner
+      for c in whnfCallees do
+        cm := cm.insert c ((cm.getD c #[]).push owner)
+      if isSeed && !pd.contains owner then
+        if let some pInfo := projectionFnInfo? snap owner then
+          bm := bm.insert owner pInfo
+        pd := pd.insert owner
+        wk := wk.push owner
+      return (pd, bm, cm, wk, bc, hoSet)
+    for (n, ci, _) in snap.targetDecls do
+      match ci with
+      | .defnInfo dv =>
+        let (pd, bm, cm, wk, bc, ho) :=
+          recordBody n dv.value true projDefs baseProjMap callers work
+            baseChecked hoCombinators
+        projDefs := pd; baseProjMap := bm; callers := cm; work := wk
+        baseChecked := bc; hoCombinators := ho
+      | .thmInfo tv =>
+        let (pd, bm, cm, wk, bc, ho) :=
+          recordBody n tv.value false projDefs baseProjMap callers work
+            baseChecked hoCombinators
+        projDefs := pd; baseProjMap := bm; callers := cm; work := wk
+        baseChecked := bc; hoCombinators := ho
+      | .recInfo rv =>
+        for r in rv.rules do
+          let (pd, bm, cm, wk, bc, ho) :=
+            recordBody n r.rhs false projDefs baseProjMap callers work
+              baseChecked hoCombinators
+          projDefs := pd; baseProjMap := bm; callers := cm; work := wk
+          baseChecked := bc; hoCombinators := ho
+      | _ => pure ()
+    let mut cursor := 0
+    for _ in [0 : snap.targetDecls.size + baseChecked.size + 1] do
+      match work[cursor]? with
+      | none => break
+      | some d =>
+        cursor := cursor + 1
+        for caller in callers.getD d #[] do
+          unless projDefs.contains caller do
+            projDefs := projDefs.insert caller
+            work := work.push caller
+    -- Direct structure projection functions are checked via O(1) scrutinee
+    -- inspection in `baseProjMap`; remove them from `projDefs` after reverse
+    -- call-graph propagation so multi-hop wrappers remain in `projDefs`.
+    projDefs := baseProjMap.fold (fun s k _ => s.erase k) projDefs
 
   for (n, ci, _) in snap.targetDecls do
     match ci with
@@ -1378,12 +1608,15 @@ def checkNestedInductiveAndProjIntegrity (snap : EnvSnapshot)
 
     -- Inspect all expressions for `Expr.proj` integrity.
     if probeProjections then
-      vs := vs ++ checkExprProjections snap n ci.type exprFuel projDefs ctorAliasDefs
+      vs := vs ++ checkExprProjections snap n ci.type exprFuel projDefs
+        baseProjMap hoCombinators
       if let some v := ci.value? (allowOpaque := true) then
-        vs := vs ++ checkExprProjections snap n v exprFuel projDefs ctorAliasDefs
+        vs := vs ++ checkExprProjections snap n v exprFuel projDefs
+          baseProjMap hoCombinators
       if let .recInfo rv := ci then
         for r in rv.rules do
-          vs := vs ++ checkExprProjections snap n r.rhs exprFuel projDefs ctorAliasDefs
+          vs := vs ++ checkExprProjections snap n r.rhs exprFuel projDefs
+            baseProjMap hoCombinators
   return vs
 
 /-! ## V4: Canonical Constructor Return-Type & Recursive Universe Levels -/
@@ -2378,23 +2611,60 @@ def elimLayout? (snap : EnvSnapshot) (c : Name) : Option ElimLayout := do
       arity := p + 1 + q + 1 + iv.ctors.length
     }
 
-/-- True if `c` is a safe, non-opaque definition whose value is not
-recursive: it mentions neither `c` itself nor a recursion combinator
-(`WellFounded.fix`, a structural `brecOn` / `binductionOn`, or the
-`partial_fixpoint` combinator `Lean.Order.fix`). Unfolding such a definition
-cannot loop, so `reduceForVacuity` unfolds it without an allowlist: any
-library combinator (`Prod.map`, `Option.map`, ...) that drops an argument is
-seen through. -/
-def isNonRecursiveDef (snap : EnvSnapshot) (c : Name) : Bool :=
-  match snap.lookup c with
-  | some (.defnInfo dv) =>
-    dv.hints != .opaque && dv.safety == .safe &&
-      !(dv.value.getUsedConstants.any fun d =>
-        d == c || d == ``WellFounded.fix || d == `Lean.Order.fix ||
-          match d with
-          | .str _ last => last == "brecOn" || last == "binductionOn"
-          | _ => false)
+/-- True if `c` is a compiler-generated inductive auxiliary that should not be
+blindly unfolded as a general library definition (`casesOn`/`recOn` have
+dedicated rules in `elimLayout?`, and `noConfusion`/`ctorIdx` are large
+generated auxiliaries). -/
+def isCompilerAuxDefName (c : Name) : Bool :=
+  match c with
+  | .str _ last =>
+    last == "casesOn" || last == "recOn" || last == "noConfusion" ||
+      last == "noConfusionType" || last == "below" || last == "ibelow" ||
+      last == "brecOn" || last == "binductionOn" || last == "ctorIdx" ||
+      last == "toCtorIdx"
   | _ => false
+
+/-- True if `c` is a structural-recursion combinator (`brecOn`, `brecOn.go`,
+`binductionOn`, `binductionOn.go`, `below`, `ibelow`) that may be unfolded
+when applied to a known constructor argument. -/
+def isBrecAuxName (c : Name) : Bool :=
+  match c with
+  | .str _ "brecOn" | .str _ "binductionOn"
+  | .str _ "below" | .str _ "ibelow" => true
+  | .str (.str _ "brecOn") "go" | .str (.str _ "binductionOn") "go" => true
+  | _ => false
+
+/-- True if `c` is a safe, non-opaque, non-auxiliary definition whose value is
+not recursive: it mentions neither `c` itself nor a recursion combinator
+(`WellFounded.fix`, `._unary` wrappers, a structural `brecOn` / `binductionOn`,
+or the `partial_fixpoint` combinator `Lean.Order.fix`). -/
+def isNonRecursiveDef (snap : EnvSnapshot) (c : Name) : Bool :=
+  !isCompilerAuxDefName c &&
+    match snap.lookup c with
+    | some (.defnInfo dv) =>
+      dv.hints != .opaque && dv.safety == .safe &&
+        !(dv.value.getUsedConstants.any fun d =>
+          d == c || d == ``WellFounded.fix || d == `Lean.Order.fix ||
+            match d with
+            | .str _ last =>
+              last == "brecOn" || last == "binductionOn" || last == "_unary"
+            | _ => false)
+    | _ => false
+
+/-- True if `c` is a structurally recursive definition (`brecOn`/`binductionOn`
+or a definition whose body uses them) that can safely unfold on known
+constructor arguments (e.g. `List.foldr`/`List.foldl`/`List.map` on `[x]`). -/
+def isStructuralRecDef (snap : EnvSnapshot) (c : Name) : Bool :=
+  isBrecAuxName c ||
+    (!isCompilerAuxDefName c &&
+      match snap.lookup c with
+      | some (.defnInfo dv) =>
+        dv.hints != .opaque && dv.safety == .safe &&
+          dv.value.getUsedConstants.any fun d =>
+            match d with
+            | .str _ last => last == "brecOn" || last == "binductionOn"
+            | _ => false
+      | _ => false)
 
 /-- Heads that `reduceForVacuity` simplifies with dedicated rules (branch
 collapse and identity transports) and must therefore not unfold first. -/
@@ -2410,25 +2680,26 @@ constructor major premises (including natural literals), eliminators
 (`rec`/`recOn`/`casesOn`, including over-applied calls) whose motives are
 constant and whose minor premises all reduce to one field-independent body,
 identity equality transports (`Eq.mp`/`Eq.mpr`/`cast` on identical endpoints
-and `Eq.ndrec`/`Eq.recOn`/`Eq.subst`), vacuous implications (`P → True` and
-`False → P`) and disjunctions (`True ∨ P` / `P ∨ True`), and unfolding of core
-combinators (`Function.const`, `id`, `Function.comp`, `flip`, `letFun`,
-`Function.uncurry`, `Option.getD`, `Sum.elim`, `Prod.swap`,
-`Decidable.byCases`, `instDecidableTrue`, `instDecidableFalse`), structure
-projection functions, `abbrev` definitions (applied and 0-ary), compiler
-`*.match_*` helpers, local target definitions, and every other non-recursive
-definition (`isNonRecursiveDef`). Total and fuel-bounded (`none` on fuel
-exhaustion; callers fail closed). -/
+and `Eq.ndrec`/`Eq.recOn`/`Eq.subst`), vacuous propositions (`P → True`,
+`False → P`, non-dependent `P → P`, `True ∨ P` / `P ∨ True`, `False ∧ P` /
+`P ∧ False`, `Exists False _`, and `P ↔ P`), core combinators and target
+definitions, plus bounded unfolding (`libUnfoldBudget`) of external
+non-recursive library definitions and constructor-applied structurally
+recursive definitions (`List.foldr`/`List.foldl`/`List.map`). Separating
+`libUnfoldBudget` from AST `fuel` prevents deep stdlib internals (such as
+`String.length`) from tripping `auditFuelExhausted`. Total and fuel-bounded
+(`none` on AST fuel exhaustion; callers fail closed). -/
 def reduceForVacuity (snap : EnvSnapshot) (targetNames : NameSet)
-    (e : Expr) (fuel : Nat := 128) : Option Expr :=
-  let canUnfold (c : Name) : Bool :=
-    (!vacuityRuleHeads.contains c && isNonRecursiveDef snap c) ||
+    (e : Expr) (fuel : Nat := 128) (libUnfoldBudget : Nat := 24) :
+    Option Expr :=
+  let isCoreUnfold (c : Name) : Bool :=
     c == ``Function.const || c == ``id || c == ``Function.comp ||
       c == ``flip || c == ``letFun || c == ``Function.uncurry ||
       c == ``Option.getD || c == ``Sum.elim || c == ``Prod.swap ||
       c == ``Decidable.byCases || c == ``instDecidableTrue ||
       c == ``instDecidableFalse || c == ``instOfNatNat ||
       c == ``Eq.ndrec || c == ``Eq.recOn || c == ``Eq.subst ||
+      c == ``Not ||
       targetNames.contains c || isProjectionFn snap c ||
       (match snap.lookup c with
        | some (.defnInfo dv) => dv.hints == .abbrev
@@ -2436,8 +2707,26 @@ def reduceForVacuity (snap : EnvSnapshot) (targetNames : NameSet)
       match c with
       | .str _ last => last.startsWith "match_"
       | _ => false
-  let rec go (cur : Expr) : Nat → Option Expr
-    | 0 => none
+  let unfoldDef? (c : Name) (us : List Level) : Option Expr :=
+    match snap.lookup c with
+    | some (.defnInfo dv) =>
+      if dv.levelParams.length == us.length then
+        some (if dv.levelParams.isEmpty then dv.value
+          else dv.value.instantiateLevelParams dv.levelParams us)
+      else none
+    | _ => none
+  -- Thread `libBudget` as a *total* across-tree unfold counter (`StateT Nat
+  -- Option Expr`), preventing exponential blowup on deep stdlib bodies such
+  -- as `String.length` / `Option.get.match_1`.
+  let tryConsumeLib : StateT Nat Option Bool := do
+    let rem ← get
+    if rem > 0 then
+      set (rem - 1)
+      return true
+    else
+      return false
+  let rec go (cur : Expr) : Nat → StateT Nat Option Expr
+    | 0 => fun _ => none
     | k + 1 =>
       match cur with
       | .mdata _ inner => go inner k
@@ -2447,14 +2736,17 @@ def reduceForVacuity (snap : EnvSnapshot) (targetNames : NameSet)
         else
           let v' ← go v k
           go (b.instantiate1 v') k
-      | .const c us =>
-        if canUnfold c then
-          match snap.lookup c with
-          | some (.defnInfo dv) =>
-            if dv.levelParams.length == us.length then
-              go (dv.value.instantiateLevelParams dv.levelParams us) k
-            else pure cur
-          | _ => pure cur
+      | .const c us => do
+        if isCoreUnfold c then
+          match unfoldDef? c us with
+          | some body => go body k
+          | none => pure cur
+        else if !vacuityRuleHeads.contains c && isNonRecursiveDef snap c then
+          if ← tryConsumeLib then
+            match unfoldDef? c us with
+            | some body => go body k
+            | none => pure cur
+          else pure cur
         else pure cur
       | .proj s i inner => do
         let inner' ← go inner k
@@ -2476,26 +2768,42 @@ def reduceForVacuity (snap : EnvSnapshot) (targetNames : NameSet)
         | .lam .. => go (fn.beta rawArgs) k
         | .letE _ _ v b _ => go (mkAppN (b.instantiate1 v) rawArgs) k
         | .const c us =>
-          if canUnfold c then
-            match snap.lookup c with
-            | some (.defnInfo dv) =>
-              if dv.levelParams.length == us.length then
-                let unfolded := dv.value.instantiateLevelParams dv.levelParams us
-                go (mkAppN unfolded rawArgs) k
-              else pure cur
-            | _ => pure cur
+          if isCoreUnfold c then
+            match unfoldDef? c us with
+            | some body => go (mkAppN body rawArgs) k
+            | none => pure cur
+          else if !vacuityRuleHeads.contains c && isNonRecursiveDef snap c &&
+              (← tryConsumeLib) then
+            match unfoldDef? c us with
+            | some body => go (mkAppN body rawArgs) k
+            | none => pure cur
           else
             let mut normArgs : Array Expr := #[]
             for a in rawArgs do
               let a' ← go a k
               normArgs := normArgs.push a'
-            let applyTrailing (res : Expr) (consumed : Nat) : Option Expr :=
-              if normArgs.size == consumed then some res
-              else go (mkAppN res (normArgs.extract consumed normArgs.size)) k
+            let applyTrailing (res : Expr) (consumed : Nat) :
+                StateT Nat Option Expr :=
+              if normArgs.size == consumed then pure res
+              else
+                go (mkAppN res (normArgs.extract consumed normArgs.size)) k
             -- Collapse vacuous `Or` with `True` (`True ∨ P` / `P ∨ True`).
             if c == ``Or && normArgs.size == 2 then
               if normArgs[0]! == .const ``True [] ||
                   normArgs[1]! == .const ``True [] then
+                return .const ``True []
+            -- Collapse vacuous `And` with `False` (`False ∧ P` / `P ∧ False`).
+            if c == ``And && normArgs.size == 2 then
+              if normArgs[0]! == .const ``False [] ||
+                  normArgs[1]! == .const ``False [] then
+                return .const ``False []
+            -- Collapse vacuous `Exists` over an empty `False` domain.
+            if c == ``Exists && normArgs.size == 2 then
+              if normArgs[0]! == .const ``False [] then
+                return .const ``False []
+            -- Collapse tautological `P ↔ P`.
+            if c == ``Iff && normArgs.size == 2 then
+              if normArgs[0]! == normArgs[1]! then
                 return .const ``True []
             -- Collapse identity equality transports (`Eq.mp`/`Eq.mpr`/`cast`)
             -- whose reduced endpoint types are identical.
@@ -2565,18 +2873,17 @@ def reduceForVacuity (snap : EnvSnapshot) (targetNames : NameSet)
                         | some rule, some (.ctorInfo cv) =>
                           if ctorArgs.size == cv.numParams + rule.nfields then
                             let rhs :=
-                              rule.rhs.instantiateLevelParams rv.levelParams us
+                              if rv.levelParams.isEmpty then rule.rhs
+                              else rule.rhs.instantiateLevelParams
+                                rv.levelParams us
                             let allArgs := normArgs.extract 0 lay.prefixLen ++
                               ctorArgs.extract cv.numParams ctorArgs.size ++
                               normArgs.extract (lay.majorIdx + 1) normArgs.size
                             return ← go (mkAppN rhs allArgs) k
                         | _, _ => pure ()
                   else if lay.suf == "recOn" then
-                    if let some (.defnInfo dv) := snap.lookup c then
-                      if dv.levelParams.length == us.length then
-                        let unfolded :=
-                          dv.value.instantiateLevelParams dv.levelParams us
-                        return ← go (mkAppN unfolded normArgs) k
+                    if let some body := unfoldDef? c us then
+                      return ← go (mkAppN body normArgs) k
                 let mut motivesConst := true
                 for (mi, mArity) in lay.motives do
                   if (stripExactUnusedLams normArgs[mi]! mArity).isNone then
@@ -2590,6 +2897,13 @@ def reduceForVacuity (snap : EnvSnapshot) (targetNames : NameSet)
                         allSame := false
                     if allSame then
                       return ← applyTrailing common lay.arity
+            -- Constructor-guided structural-recursion unfolding (e.g.
+            -- `List.foldr` / `List.foldl` / `List.map` applied to `[x]`).
+            if isStructuralRecDef snap c &&
+                normArgs.any (fun a => (asCtorApp? snap a).isSome) &&
+                (← tryConsumeLib) then
+              if let some body := unfoldDef? c us then
+                return ← go (mkAppN body normArgs) k
             return mkAppN fn normArgs
         | _ => do
           let fn' ← go fn k
@@ -2607,12 +2921,15 @@ def reduceForVacuity (snap : EnvSnapshot) (targetNames : NameSet)
       | .forallE n t b bi => do
         let t' ← go t k
         let b' ← go b k
-        -- `P → True` and `False → P` are unconditionally provable.
-        if b' == .const ``True [] || t' == .const ``False [] then
+        -- `P → True`, `False → P`, and non-dependent `P → P` are
+        -- unconditionally provable.
+        if b' == .const ``True [] || t' == .const ``False [] ||
+            (!b'.hasLooseBVar 0 &&
+              b'.instantiate1 (.const ``Unit.unit []) == t') then
           return .const ``True []
         return .forallE n t' b' bi
       | _ => pure cur
-  go (stripMData e) fuel
+  (go (stripMData e) fuel).run' libUnfoldBudget
 
 /-- Names of the non-instance binders of a telescope that are not essentially
 used, after `reduceForVacuity`, in the body or in the type of any later
@@ -3241,6 +3558,34 @@ def OptMapDead.noConfusion (unusedArg : Nat) : Prop :=
 def GenuineMap (x : Nat) : Prop := (Prod.map id id (x, x)).2 = 0
 def GenuineAdd (x : Nat) : Prop := x + 1 = 2
 def GenuineDecide (x : Nat) : Prop := decide (x = 0) = true
+def AndFalseDead.noConfusion (unusedArg : Nat) : Prop :=
+  (unusedArg = 0) ∧ False
+def FalseAndDead.noConfusion (unusedArg : Nat) : Prop :=
+  False ∧ (unusedArg = 0)
+def ExistsFalseDead.noConfusion (unusedArg : Nat) : Prop :=
+  ∃ (_ : False), unusedArg = 0
+def NotFalseDead.noConfusion (unusedArg : Nat) : Prop :=
+  ¬(False ∧ (unusedArg = 0))
+def IffSelfDead.noConfusion (unusedArg : Nat) : Prop :=
+  (unusedArg = 0) ↔ (unusedArg = 0)
+def ImpSelfDead.noConfusion (unusedArg : Nat) : Prop :=
+  (unusedArg = 0) → (unusedArg = 0)
+def ListFoldrDead.noConfusion (unusedArg : Nat) : Prop :=
+  [unusedArg].foldr (fun _ acc => acc) True
+def ListFoldlDead.noConfusion (unusedArg : Nat) : Prop :=
+  [unusedArg].foldl (fun acc _ => acc) True
+def ListMapDead.noConfusion (unusedArg : Nat) : Prop :=
+  ([unusedArg].map (fun _ => True)).headD False
+def GenuineStrLen (s : String) : Prop := s.length > 0
+def GenuineListLen (xs : List Nat) : Prop := xs.length > 0
+def GenuineListAppend (xs ys : List Nat) : Prop :=
+  (xs ++ ys).length = xs.length + ys.length
+def GenuineListMap (xs : List Nat) : Prop :=
+  (xs.map (· + 1)).length = xs.length
+def GenuineArrSize (a : Array Nat) : Prop := a.size > 0
+def GenuineBitVec (b : BitVec 8) : Prop := b.toNat < 256
+def GenuineNatMul (x y : Nat) : Prop := x * y = y * x
+def GenuineIntAdd (x y : Int) : Prop := x + y = y + x
 end Anneal.BoolTrueAndCheckerStormProto.V6Fixtures
 "
 
@@ -3515,6 +3860,13 @@ def mkV1SyntheticSuites (env : Environment) :
   -- Round A3 evasion: escaped private name whose module carries numeric
   -- segments.
   let flatPrivNumModBool := Name.str .anonymous "_private.M.2026.A.0.Bool"
+  -- Round A4 evasions: target replay declaring `NS.Bool.true` while spoofing
+  -- origin `Init.Prelude`, plus consecutive/leading dot names (`«Bool..true»`,
+  -- `«.Bool»`).
+  let targetNsClaimInit := EnvSnapshot.ofEntries
+    #[(`NS.Bool.true, mkPropDef `NS.Bool.true, some `Init.Prelude)] (some env)
+  let doubleDotBoolTrue := Name.str .anonymous "Bool..true"
+  let leadingDotBool := Name.str .anonymous ".Bool"
   -- Benign look-alikes that must stay unflagged (0 false positives).
   let benignNames : Array Name :=
     #[`MyBool.true, `Bool.trueish, `Boolean.true, `Foo.true, `NS.Bool.truth,
@@ -3523,6 +3875,9 @@ def mkV1SyntheticSuites (env : Environment) :
     (benignNames.map fun nm => (nm, mkPropDef nm, some `BenignMod)) (some env)
 
   return #[
+    ("v1_target_ns_claiming_init", checkBoolTrueInvariant baseClean targetNsClaimInit, "v1BoolTrueNamespaceShadow"),
+    ("v1_target_double_dot_bool_true", checkBoolTrueInvariant baseClean (mkTarget doubleDotBoolTrue), "v1BoolTrueDottedCollision"),
+    ("v1_target_leading_dot_bool", checkBoolTrueInvariant baseClean (mkTarget leadingDotBool), "v1BoolTrueDottedCollision"),
     ("v1_target_escaped_private_numeric_mod_bool", checkBoolTrueInvariant baseClean (mkTarget flatPrivNumModBool), "v1BoolTruePrivateShadow"),
     ("v1_target_escaped_macro_scoped", checkBoolTrueInvariant baseClean (mkTarget flatMacroScoped), "v1BoolTrueMacroScopedShadow"),
     ("v1_target_escaped_private_bool", checkBoolTrueInvariant baseClean (mkTarget flatPrivBool), "v1BoolTruePrivateShadow"),
@@ -4231,7 +4586,84 @@ def mkV2SyntheticSuites (env : Environment) :
     (`BoxA.rec, mkBoxARec `BoxB.mk 1, some `V2)
   ] (some env)
 
+  -- Round A4 evasions:
+  -- 1. `let b := BoxB.mk n; opaqueSucc (projHelper b)` (`let`-bound ctor).
+  -- 2. `(fun b => opaqueSucc (projHelper b)) (BoxB.mk n)` (beta-bound ctor).
+  -- 3. `let f := projHelper; opaqueSucc (f (BoxB.mk n))` (`let`-bound helper).
+  -- 4. `opaqueSucc (projHelper (id (BoxB.mk n)))` (`id`-wrapped ctor arg).
+  -- 5. `opaqueSucc ((let f := projHelper; f) (BoxB.mk n))` (`let`-headed app).
+  -- 6. `opaqueSucc ((FnWrap.mk projHelper).0 (BoxB.mk n))` (`proj`-headed app).
+  -- 7. `opaqueSucc (applyHelper projHelper (BoxB.mk n))` (HO combinator).
+  let fnWrapInd : ConstantInfo := .inductInfo {
+    name := `Box.FnWrap, levelParams := [], type := .sort Level.one
+    numParams := 0, numIndices := 0, all := [`Box.FnWrap]
+    ctors := [`Box.FnWrap.mk], numNested := 0, isRec := false
+    isUnsafe := false, isReflexive := false
+  }
+  let fnWrapCtor : ConstantInfo := .ctorInfo {
+    name := `Box.FnWrap.mk, levelParams := []
+    type := .forallE `f boxAArrow (.const `Box.FnWrap []) .default
+    induct := `Box.FnWrap, cidx := 0, numParams := 0, numFields := 1
+    isUnsafe := false
+  }
+  let applyHelperDef : ConstantInfo := .defnInfo {
+    name := `Box.applyHelper, levelParams := []
+    type := .forallE `f boxAArrow boxAArrow .default
+    value := .lam `f boxAArrow
+      (.lam `x (.const `BoxA []) (.app (.bvar 1) (.bvar 0)) .default) .default
+    hints := .abbrev, safety := .safe
+  }
+  let mkA4V2Snap (nm : Name) (body : Expr) : EnvSnapshot :=
+    EnvSnapshot.ofEntries #[
+      (`BoxA, boxA, some `V2), (`BoxA.mk, boxAMk, some `V2),
+      (`BoxB, boxB, some `V2), (`BoxB.mk, boxBMk, some `V2),
+      (`Box.FnWrap, fnWrapInd, some `V2), (`Box.FnWrap.mk, fnWrapCtor, some `V2),
+      (`Box.opaqueSucc, opaqueSuccAx, some `V2),
+      (`Box.projHelper, projHelperDef, some `V2),
+      (`Box.applyHelper, applyHelperDef, some `V2),
+      (nm, .defnInfo {
+        name := nm, levelParams := [], type := natArrow
+        value := .lam `n (.const ``Nat []) body .default
+        hints := .abbrev, safety := .safe }, some `V2)
+    ] (some env)
+  let boxB0 := Expr.app (.const `BoxB.mk []) (.bvar 0)
+  let sA4LetCtor := mkA4V2Snap `Box.a4LetCtor
+    (.letE `b (.const `BoxB []) boxB0
+      (.app (.const `Box.opaqueSucc [])
+        (.app (.const `Box.projHelper []) (.bvar 0))) false)
+  let sA4BetaCtor := mkA4V2Snap `Box.a4BetaCtor
+    (.app (.lam `b (.const `BoxB [])
+      (.app (.const `Box.opaqueSucc [])
+        (.app (.const `Box.projHelper []) (.bvar 0))) .default) boxB0)
+  let sA4LetFn := mkA4V2Snap `Box.a4LetFn
+    (.letE `f boxAArrow (.const `Box.projHelper [])
+      (.app (.const `Box.opaqueSucc [])
+        (.app (.bvar 0) (.app (.const `BoxB.mk []) (.bvar 1)))) false)
+  let sA4IdCtor := mkA4V2Snap `Box.a4IdCtor
+    (.app (.const `Box.opaqueSucc [])
+      (.app (.const `Box.projHelper [])
+        (.app (.app (.const ``id [Level.one]) (.const `BoxB [])) boxB0)))
+  let sA4LetHeadApp := mkA4V2Snap `Box.a4LetHeadApp
+    (.app (.const `Box.opaqueSucc [])
+      (.app (.letE `f boxAArrow (.const `Box.projHelper []) (.bvar 0) false)
+        boxB0))
+  let sA4ProjHeadApp := mkA4V2Snap `Box.a4ProjHeadApp
+    (.app (.const `Box.opaqueSucc [])
+      (.app (.proj `Box.FnWrap 0
+        (.app (.const `Box.FnWrap.mk []) (.const `Box.projHelper []))) boxB0))
+  let sA4HoApply := mkA4V2Snap `Box.a4HoApply
+    (.app (.const `Box.opaqueSucc [])
+      (.app (.app (.const `Box.applyHelper []) (.const `Box.projHelper []))
+        boxB0))
+
   return #[
+    ("v2_proj_mismatch_let_ctor_in_opaque", checkNestedInductiveAndProjIntegrity sA4LetCtor, "v2ProjCtorInductMismatch"),
+    ("v2_proj_mismatch_beta_ctor_in_opaque", checkNestedInductiveAndProjIntegrity sA4BetaCtor, "v2ProjCtorInductMismatch"),
+    ("v2_proj_mismatch_let_fn_in_opaque", checkNestedInductiveAndProjIntegrity sA4LetFn, "v2ProjCtorInductMismatch"),
+    ("v2_proj_mismatch_id_ctor_in_opaque", checkNestedInductiveAndProjIntegrity sA4IdCtor, "v2ProjCtorInductMismatch"),
+    ("v2_proj_mismatch_let_head_app_in_opaque", checkNestedInductiveAndProjIntegrity sA4LetHeadApp, "v2ProjCtorInductMismatch"),
+    ("v2_proj_mismatch_proj_head_app_in_opaque", checkNestedInductiveAndProjIntegrity sA4ProjHeadApp, "v2ProjCtorInductMismatch"),
+    ("v2_proj_mismatch_ho_apply_in_opaque", checkNestedInductiveAndProjIntegrity sA4HoApply, "v2ProjCtorInductMismatch"),
     ("v2_proj_mismatch_arg_let_bvar_head", checkNestedInductiveAndProjIntegrity sArgLetBvarHead, "v2ProjCtorInductMismatch"),
     ("v2_proj_mismatch_arg_ho_beta_bvar_head", checkNestedInductiveAndProjIntegrity sArgHoBetaBvarHead, "v2ProjCtorInductMismatch"),
     ("v2_proj_mismatch_thm_wrapper", checkNestedInductiveAndProjIntegrity sThmWrapper, "v2ProjCtorInductMismatch"),
@@ -4970,7 +5402,15 @@ run_meta do
     `SpoofInst.noConfusion,
     -- Round B4: library combinators outside the unfold allowlist, now seen
     -- through by unfolding any non-recursive definition.
-    `MapDead.noConfusion, `OptMapDead.noConfusion
+    `MapDead.noConfusion, `OptMapDead.noConfusion,
+    -- Round A4: vacuous conjunctions/existentials/tautologies and structural
+    -- recursive combinators (`List.foldr`/`List.foldl`/`List.map`) on known
+    -- constructor lists.
+    `AndFalseDead.noConfusion, `FalseAndDead.noConfusion,
+    `ExistsFalseDead.noConfusion, `NotFalseDead.noConfusion,
+    `IffSelfDead.noConfusion, `ImpSelfDead.noConfusion,
+    `ListFoldrDead.noConfusion, `ListFoldlDead.noConfusion,
+    `ListMapDead.noConfusion
   ]
   let v6Violations := auditAuthoredSpecDefsAntiVacuity v6Snap v6Coll
   let tagsOn (vs : Array ProtoViolation) (full : Name) : Array String :=
@@ -5006,7 +5446,9 @@ run_meta do
     `GenuineMatchUse, `GenuineIteUse, `GenuineProj, `GenuineRec, `GenuineThm,
     `GenuineLetPair, `GenuineImp, `GenuineCast, `GenuineEqNdrec,
     `GenuineOverAppRec, `GenuineOptionGetD, `GenuineMap, `GenuineAdd,
-    `GenuineDecide
+    `GenuineDecide, `GenuineStrLen, `GenuineListLen, `GenuineListAppend,
+    `GenuineListMap, `GenuineArrSize, `GenuineBitVec, `GenuineNatMul,
+    `GenuineIntAdd
   ]
   for rel in mustExistUnflagged do
     let tags := tagsOn v6Violations (pfx ++ rel)

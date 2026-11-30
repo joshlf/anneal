@@ -629,6 +629,9 @@ class TestLiveBeforeAfterMatrixAndBenchmarks(unittest.TestCase):
         self.assertGreater(bench["peak_rss_self_kib"], 0)
         self.assertGreater(bench["peak_rss_children_kib"], 0)
         self.assertGreater(bench["lean_proto_full_corpus_cli_ms"], 0.0)
+        self.assertEqual(
+            bench["lean_execution_mode"], proto.LEAN_EXECUTION_MODE
+        )
         for key in ("python_ndjson_v1_ms", "python_ndjson_v2_ms",
                     "python_ndjson_v3_ms", "python_ndjson_v4_ms",
                     "python_ndjson_v5_ms"):
@@ -653,6 +656,9 @@ class TestLiveBeforeAfterMatrixAndBenchmarks(unittest.TestCase):
         )
         self.assertEqual(
             summary["by_layer"]["python-ndjson"], len(proto.EVASION_CASES)
+        )
+        self.assertGreaterEqual(
+            summary["python_ndjson_cases_by_round"].get("A4", 0), 4
         )
 
     def test_upstream_checkers_reproduce_issues_when_installed(self) -> None:
