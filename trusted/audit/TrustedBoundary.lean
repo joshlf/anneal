@@ -1548,6 +1548,11 @@ def vacuityRule (env : Environment) (e : Expr) : Expr := Id.run do
           if bs.all (· == b) then return mkAppN b (rest (majorIdx + 1))
   return e
 
+/-- Recursion depth bound of the reducer: deep enough for long literal lists and
+`let` chains in genuine specifications; total work is bounded by
+`vacuitySteps`. -/
+def vacuityFuel : Nat := 4096
+
 /-- Reducer state: the shared definition-unfold budget, a global step budget
 (every reducer call costs one step, so work on shared or exponentially branching
 terms is bounded), and whether the step budget ran out (callers fail closed). -/
@@ -1619,7 +1624,7 @@ def vacuityReduce (env : Environment) : Nat → Expr → StateM VacState Expr
   | 0, e => do modify fun st => { st with exhausted := true }; pure e
   | fuel + 1, e => do
     unless (← vacTick) do return e
-    let e ← vacuityHead env 256 e
+    let e ← vacuityHead env vacuityFuel e
     if (← get).exhausted then return e
     let e ← match e with
       | .app .. =>
@@ -1633,7 +1638,7 @@ def vacuityReduce (env : Environment) : Nat → Expr → StateM VacState Expr
       | e => pure e
     if (← get).exhausted then return e
     let e1 := vacuityRule env e
-    let e2 ← vacuityHead env 256 e1
+    let e2 ← vacuityHead env vacuityFuel e1
     if e2 != e1 then pure (vacuityRule env e2) else pure e2
 
 /-- Unfold non-recursive type aliases (`abbrev MyProp := Prop`,
@@ -1662,17 +1667,18 @@ raw constant head before unfolding, so typeclass projections like `LT.lt` /
 declared type is `Prop`). -/
 def isPropSyntactic (env : Environment) (binders : Array (Name × Expr × BinderInfo))
     (binderIdx : Nat) (ty : Expr) : Bool :=
-  let rec rawEndsInProp : Nat → Expr → Bool
-    | 0, _ => false
-    | n + 1, e =>
+  -- Number of binders before `Prop` in a type (unfolding aliases), if any.
+  let rec propArity : Nat → Nat → Expr → Option Nat
+    | 0, _, _ => none
+    | n + 1, k, e =>
       match e.consumeMData with
-      | .forallE _ _ b _ => rawEndsInProp n b
-      | .sort .zero => true
+      | .forallE _ _ b _ => propArity n (k + 1) b
+      | .sort .zero => some k
       | e' =>
         match whnfSpecType env 16 e' with
-        | some (.forallE _ _ b _) => rawEndsInProp n b
-        | some (.sort .zero) => true
-        | _ => false
+        | some (.forallE _ _ b _) => propArity n (k + 1) b
+        | some (.sort .zero) => some k
+        | _ => none
   let rec peelTy : Nat → Nat → Expr → Bool
     | 0, _, _ => false
     | n + 1, depth, e =>
@@ -1684,7 +1690,10 @@ def isPropSyntactic (env : Environment) (binders : Array (Name × Expr × Binder
         | .const c _ =>
           match env.find? c with
           | some ci =>
-            if rawEndsInProp 64 ci.type then true
+            -- Only a fully applied `Prop`-valued family is a proposition; a
+            -- partial application such as `(f : MyPred 1)` is a predicate
+            -- value.
+            if (propArity 64 0 ci.type).any (· ≤ e'.getAppNumArgs) then true
             else match whnfSpecType env 16 e' with
               | some e'' => if e'' != e' then peelTy n depth e'' else false
               | none => false
@@ -1693,7 +1702,7 @@ def isPropSyntactic (env : Environment) (binders : Array (Name × Expr × Binder
           if k ≥ depth && binderIdx > (k - depth) then
             let targetIdx := binderIdx - 1 - (k - depth)
             match binders[targetIdx]? with
-            | some (_, bt, _) => rawEndsInProp 16 bt
+            | some (_, bt, _) => (propArity 16 0 bt).any (· ≤ e'.getAppNumArgs)
             | none => false
           else false
         | _ =>
@@ -1706,10 +1715,9 @@ def isUserNamedBinder (n : Name) (bi : BinderInfo) : Bool :=
   !n.isAnonymous && !n.hasMacroScopes && !n.isInaccessibleUserName && !bi.isInstImplicit &&
     (match n with | .str _ s => !s.startsWith "_" | _ => false)
 
-/-- Shared unfold budget per specification and recursion fuel of the vacuity
+/-- Shared unfold budget and global step budget per specification of the vacuity
 reducer. -/
 def vacuityUnfoldBudget : Nat := 24
-def vacuityFuel : Nat := 256
 def vacuitySteps : Nat := 200000
 
 /-- Vacuity findings for authored `Prop`-valued specification definitions. -/
