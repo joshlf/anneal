@@ -1112,11 +1112,15 @@ def auditPropConstrainsAnyFVar (env : Environment) (lctx : LocalContext)
                 else false
               | _ =>
                 -- Fail closed on non-relational `Init`/`Std`/custom inductive
-                -- heads (`List.Sublist`, `List.Pairwise`, custom inductives):
-                -- only `Trusted.*` / `Anneal.*` domain predicates qualify.
+                -- heads (`List.Sublist`, `List.Pairwise`, custom inductives).
+                -- Only `Trusted.*` (no inductive `Prop` families) and the
+                -- `ConcreteRefuteV2026` contract module qualify: arbitrary
+                -- `Anneal.*` inductives include trivially-inhabited
+                -- reflexive closures (`ReflTrans step r r`, `TauLeN 0 t t`).
                 match auditModuleOf env n with
                 | some mod =>
-                  (mod.getRoot == `Trusted || mod.getRoot == `Anneal) &&
+                  (mod.getRoot == `Trusted ||
+                    mod == `Anneal.Diag.ConcreteRefuteV2026) &&
                   args.any fun a =>
                     auditTermUsesAnyFVar env lctx fv1 fv2 fuel a
                 | none => false
@@ -5437,7 +5441,8 @@ def _lookup_local_decl(
 
 
 _CONTRACT_PREDICATE_HEAD_RE = re.compile(
-    r"^(?:_root_\.)?(?:(?:Trusted|Anneal)\.[A-Za-z0-9_.']+|"
+    r"^(?:_root_\.)?(?:Trusted\.[A-Za-z0-9_.']+|"
+    r"Anneal\.Diag\.ConcreteRefuteV2026\.[A-Za-z0-9_.']+|"
     r"(?:[A-Za-z0-9_']+\.)*(?:Claim\.holds|StatefulClaim\.holds|"
     r"TotalClaim\.holds|CrateClaim\.holds|ModularClaim\.holds|"
     r"AmbientFrameExactOn|AmbientFrameNonVacuousExactOn|"

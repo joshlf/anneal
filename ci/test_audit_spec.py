@@ -4546,5 +4546,97 @@ def NegativeRefute.r_{tag} :
                 self.assertFalse(is_sem, tag)
 
 
+class LiveB4TriviallyInhabitedAnnealInductiveTests(unittest.TestCase):
+    """B4: A3 trusted every `Anneal.*` inductive head as an output-constraining
+    domain predicate, but `Anneal.ParametricCore.ReflTrans step r r`
+    is trivially inhabited by `ReflTrans.refl` for ANY `step` (even
+    `fun _ _ => False`), so it is a vacuous postcondition in disguise."""
+
+    POSTS = {
+        "refltrans_ret": (
+            "fun _ _ r _ => "
+            "Anneal.ParametricCore.ReflTrans (fun _ _ => False) r r"
+        ),
+        "refltrans_mem": (
+            "fun _ _ _ m => "
+            "Anneal.ParametricCore.ReflTrans (fun _ _ => False) m m"
+        ),
+    }
+
+    def test_live_reflexive_closure_post_is_rejected(self) -> None:
+        sandbox = _require_bwrap(self)
+        lean_bin = _require_real_lean(self)
+        lean_lib = _require_prebuilt_lean_lib(self)
+        src = _V2026_SHARED_PREAMBLE.replace(
+            "import Anneal.Diag.ConcreteRefuteV2026\n",
+            "import Anneal.Diag.ConcreteRefuteV2026\n"
+            "import Anneal.ParametricCore.LoopInv\n",
+        )
+        for tag, post in self.POSTS.items():
+            src += f"""
+def post_{tag} : List Value → Memory → Value → Memory → Prop := {post}
+def NegativeRefute.r_{tag} :
+    ConcreteRefuteWitness addOneMutUb [] addOnePreOvf post_{tag} :=
+  .execFault 8 [u32Val 4294967295] (initMemoryOfBody addOneMutUb) .ub []
+    rfl rfl rfl ⟨⟨4294967295, Nat.le_of_ble_eq_true rfl, rfl⟩, True.intro⟩
+    (rootEntryMemoryForProgram_nil
+      (rootEntryMemoryFor_initMemoryOfBody (body := addOneMutUb) rfl True.intro))
+    rfl rfl
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            f = Path(tmp) / "refltrans.lean"
+            f.write_text(src, encoding="utf-8")
+            for tag in self.POSTS:
+                res = audit_spec.audit_negative_refute(
+                    refute_path=f,
+                    decl=f"NegativeRefute.r_{tag}",
+                    kind="refute",
+                    lean_lib=lean_lib,
+                    lean_bin=lean_bin,
+                    sandbox=sandbox,
+                    timeout=300.0,
+                )
+                self.assertFalse(res.passed, (tag, res.detail))
+                self.assertFalse(res.infrastructure_error, (tag, res.detail))
+                self.assertIn("vacuous", res.detail, tag)
+
+
+class DroppedContractsB4AnnealInductiveTests(unittest.TestCase):
+    """B4: the Python contract-predicate allowlist likewise trusted any
+    `Anneal.*` head (`ReflTrans step m m`, `TauLeN 0 t t`)."""
+
+    CLEAN_LEAN = DroppedContractsAuditTests.CLEAN_LEAN
+    _clean_metadata = DroppedContractsAuditTests._clean_metadata
+    _write_case = DroppedContractsAuditTests._write_case
+    _check = DroppedContractsAdversarialTests._check
+    _assert_code = DroppedContractsAdversarialTests._assert_code
+    RT = "Anneal.ParametricCore.ReflTrans (fun _ _ => False)"
+    INV = "(∀ i acc, loop_inv_sum i acc)"
+
+    def test_reflexive_closure_heads_do_not_assert_or_constrain(self) -> None:
+        for body in (
+            f"  ret = args.headD ret ∧ {self.RT} mem1 mem1",
+            "  ret = args.headD ret ∧ "
+            "Anneal.Mir.OverflowTrapRefinement.TauLeN 0 mem1 mem1",
+        ):
+            lean = self.CLEAN_LEAN.replace(
+                DroppedContractsB2AdversarialTests.POST_BODY, body
+            )
+            self._assert_code(lean, "veil226_ambient_memory_ignored", body)
+        lean = self.CLEAN_LEAN.replace(
+            DroppedContractsB2AdversarialTests.INV_CONJ,
+            f"    {self.RT} {self.INV} {self.INV} ∧\n",
+        )
+        self._assert_code(lean, "kani5238_clause_not_asserted", "ReflTrans")
+        # Positive control: the contract module itself is still trusted.
+        lean = self.CLEAN_LEAN.replace(
+            DroppedContractsB2AdversarialTests.POST_BODY,
+            "  ret = args.headD ret ∧ "
+            "Anneal.Diag.ConcreteRefuteV2026.RootEntryMemory mem1",
+        )
+        res = self._check(lean)
+        self.assertTrue(res.passed, res.findings)
+
+
 if __name__ == "__main__":
     unittest.main()
