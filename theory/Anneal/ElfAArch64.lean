@@ -10,6 +10,7 @@ prelude
 import Anneal.ElfAArch64.Decode
 import Anneal.ElfAArch64.RelocAndElf
 import Anneal.ElfAArch64.AbiAndStride
+import Anneal.ElfAArch64.ProgramHdrsAndCt
 
 -- `Anneal.ElfAArch64.Canaries` is decoupled from this runtime umbrella and
 -- audited standalone by Pass-1 `anneal-audit`.
