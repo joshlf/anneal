@@ -2445,7 +2445,15 @@ private def setU8Pre (targetLoc : Local) (args : List Value)
 
 /-- Caller-frame-quantified postcondition for `setU8CalleeBody`: ONLY caller
 local `targetLoc` may change (to `v`), `restStack` is unchanged, `retVal = ()`,
-and `FramedMemV2026 (fun _ => False)` holds. -/
+and `FramedMemV2026 (fun _ => False)` holds.
+
+`[adv Ep2-B3]` replaced a decorative final conjunct
+`∀ tag e, lookupBorrow callerMem.borrows tag = some e →
+(e.depth < L ∨ (e.depth = L ∧ …)) → e.depth ≠ L + 1`, which never mentioned
+`memD` and was a pure arithmetic tautology (its proof ignored the lookup), by
+GENUINE caller-borrow preservation in `memD.borrows` across the callee's deref
+write (`lookupBorrow_invalidateDerefWriteBorrows{,WithLayouts}_disjoint`),
+`_0` assignment, and frame teardown. -/
 private def setU8Post (targetLoc : Local) (args : List Value)
     (caller : SavedCallerFrame) (callerMem : Memory)
     (caller' : SavedCallerFrame) (rest' : List SavedCallerFrame)
@@ -2463,7 +2471,7 @@ private def setU8Post (targetLoc : Local) (args : List Value)
       (e.targetFrameDepth < length callerMem.callStack ∨
         (e.targetFrameDepth = length callerMem.callStack ∧
           e.targetLocal ≠ targetLoc)) →
-      e.targetFrameDepth ≠ length (caller :: callerMem.callStack))
+      lookupBorrow memD.borrows tag = some e)
 
 private theorem hasProtectedWriteConflict_nil_prots
     {loc : Local} {wTag : Option Nat} {wProj : List ProjectionElem}
@@ -2617,13 +2625,35 @@ private theorem setU8_callSummaryMutBounded (rootBody : CapturedMir)
     refine ⟨_, .unit, caller', callerMem.callStack, rfl, rfl, rfl, hDiv, rfl,
       rfl, rfl, rfl, rfl, hDealloc, rfl, ptrVal, ptrSz, v, rfl, hv, rfl, rfl,
       hSF, seqGet?_set?_eq hSetT, hFrPop, ?_⟩
-    intro tag e _ hDep
-    have hLen : length (caller :: callerMem.callStack) =
-        length callerMem.callStack + 1 := rfl
-    rw [hLen]
-    cases hDep with
-    | inl hLt => exact Nat.ne_of_lt (Nat.lt_trans hLt (Nat.lt_succ_self _))
-    | inr hEq => rw [hEq.1]; exact Nat.ne_of_lt (Nat.lt_succ_self _)
+    intro tag e hE hDep
+    have hNe : e.targetFrameDepth ≠ length (caller' :: callerMem.callStack) := by
+      have hLen : length (caller' :: callerMem.callStack) =
+          length callerMem.callStack + 1 := rfl
+      rw [hLen]
+      cases hDep with
+      | inl hLt => exact Nat.ne_of_lt (Nat.lt_trans hLt (Nat.lt_succ_self _))
+      | inr hEq => rw [hEq.1]; exact Nat.ne_of_lt (Nat.lt_succ_self _)
+    have hDisj : e.targetFrameDepth ≠ entry.targetFrameDepth ∨
+        e.targetLocal ≠ entry.targetLocal := by
+      rw [hDepth, hTLoc]
+      cases hDep with
+      | inl hLt => exact Or.inl (Nat.ne_of_lt hLt)
+      | inr hEq => exact Or.inr hEq.2
+    have hPtrE : get? entryLocals ({ local_ := 1, projection := [.deref] } : Place).local_ =
+        some (.init (.ptr ptrVal ptrSz)) := rfl
+    have hB1 : lookupBorrow borrows1 tag = some e := by
+      dsimp only [borrows1]
+      cases dl.1 with
+      | nil =>
+        exact lookupBorrow_invalidateDerefWriteBorrows_disjoint hPtrE hLook hE hDisj
+      | cons _ _ =>
+        exact lookupBorrow_invalidateDerefWriteBorrowsWithLayouts_disjoint hPtrE
+          hLook hE hDisj
+    have hB2 : lookupBorrow
+        (invalidateConflictingBorrows mem1.borrows 0 .none
+          (length (caller' :: callerMem.callStack))) tag = some e :=
+      lookupBorrow_invalidateConflictingBorrows_disjoint hB1 (Or.inl hNe)
+    exact lookupBorrow_disableFrameBorrows_other_depth hB2 hNe
   exact wpUntilV2026_step_eq hStep0 (wpUntilV2026_step_eq hStep1
     (wpUntilV2026_stop hStop))
 
@@ -3860,6 +3890,11 @@ def constViolations (env : Environment) (n : Name) (ci : ConstantInfo)
   | _ => pure ()
   if let some impl := Lean.Compiler.getImplementedBy? env n then
     bad := s!"implemented_by override: {s} -> {impl}" :: bad
+  -- `[adv Ep2-B3]` the other two compiler-override channels:
+  if Lean.isExtern env n then
+    bad := s!"extern compiler override: {s}" :: bad
+  if (Lean.Compiler.CSimp.ext.getState env).thmNames.contains n then
+    bad := s!"csimp compiler override: {s}" :: bad
   for u in ci.getUsedConstantsAsSet.toList do
     let us := u.toString
     if u == ``Array.ofFn || u == ``Array.push then
@@ -4013,7 +4048,8 @@ def tokens (line : String) : List String :=
 def forbiddenToks : List String :=
   [ "so" ++ "rry", "ad" ++ "mit", "native" ++ "_decide", "decide" ++ "!"
   , "om" ++ "ega", "bv" ++ "_decide", "by" ++ "_cases", "gr" ++ "ind"
-  , "ax" ++ "iom", "non" ++ "computable", "implemented" ++ "_by" ]
+  , "ax" ++ "iom", "non" ++ "computable", "implemented" ++ "_by"
+  , "ext" ++ "ern", "cs" ++ "imp" ]
 
 /-- Declaration-modifier scan catching `partial`/`unsafe` before any
 declaration keyword even across intermediate modifiers (`private`, `protected`,
@@ -4046,13 +4082,17 @@ def hasExposeAttr (line : String) : Bool :=
     let attrBody := (seg.splitOn "]").headD ""
     (tokens attrBody).contains ("exp" ++ "ose"))
 
-/-- `maxHeartbeats N` overrides must satisfy `N <= 5000`. -/
+/-- `maxHeartbeats N` overrides must satisfy `1 <= N <= 5000` (`[adv Ep2-B3]`:
+`N = 0` means UNLIMITED in Lean and previously slipped through `N <= 5000`;
+this also covers `synthInstance.maxHeartbeats`, tokenized at the `.`). -/
 def heartbeatViolations (hb : String) : List String → List String
   | a :: b :: rest =>
     if a == hb then
       match b.toNat? with
       | some k =>
-        if k ≤ 5000 then heartbeatViolations hb rest
+        if k == 0 then
+          s!"{hb} 0 disables the limit (unlimited)" :: heartbeatViolations hb rest
+        else if k ≤ 5000 then heartbeatViolations hb rest
         else s!"{hb} {k} > 5000" :: heartbeatViolations hb rest
       | none => s!"unparsable {hb} `{b}`" :: heartbeatViolations hb rest
     else heartbeatViolations hb (b :: rest)
@@ -4147,6 +4187,8 @@ run_cmd do
     "disallowed axiom Quot.sound"
   expectFlagLib "noncomputable" ``Classical.epsilon "noncomputable"
   expectFlagLib "implemented_by" ``Array.foldlM "implemented_by"
+  expectFlagLib "extern" ``Nat.add "extern compiler override"
+  expectFlagLib "csimp" ``List.map_eq_mapTR "csimp compiler override"
   expectFlagLib "Array.push" ``Array.filter "Array.ofFn/push"
   expectFlagLib "Array.ofFn" ``Array.range "Array.ofFn/push"
   expectFlag "sorryAx" `Injected.usesSorry
@@ -4194,12 +4236,16 @@ run_cmd do
     , ("pub" ++ "lic\nsection", "public " ++ "section")
     , ("import\n" ++ "In" ++ "it", "import Init")
     , ("set_option " ++ "maxHeart" ++ "beats\n9000", "9000 > 5000")
-    , ("@[\n  " ++ "exp" ++ "ose\n] def f := 1", "expose") ]
+    , ("@[\n  " ++ "exp" ++ "ose\n] def f := 1", "expose")
+    , ("set_option " ++ "maxHeart" ++ "beats 0 in", "unlimited")
+    , ("set_option synthInstance." ++ "maxHeart" ++ "beats 0 in", "unlimited")
+    , ("@[" ++ "ext" ++ "ern \"c_f\"] def f := 1", "ext" ++ "ern")
+    , ("attribute [" ++ "cs" ++ "imp] foo_eq_fooTR", "cs" ++ "imp") ]
   for (snippet, needle) in cases435 do
     let vs := textGateSrc "sim" snippet false
     if !(vs.any (fun s => hasSubStr s needle)) then
       throwError m!"[self-test] textGateSrc failed to flag `{snippet}`: {vs}"
-  logInfo m!"[self-test] PASS: 13 constant classes + stripCode/textGateSrc self-tests"
+  logInfo m!"[self-test] PASS: 15 constant classes + stripCode/textGateSrc self-tests"
 
 open Lean Elab Command MetaAudit in
 -- Exhaustive audit across ALL FOUR converged modules (including acyclic layering):
@@ -4294,7 +4340,10 @@ run_cmd do
     , `activeFrameSlot?_foreign_none, `savedFrameAtDepth?_top
     , `foreignFrameTarget?_top, `evalPlaceWrite_foreign_deref_ub
     , `foreignFrameDerefWrite_caller_ok, `evalCallerPlaceWrite_untyped_deref_ok
-    , `v2026Step_assign_deref_caller_local_ok ].map (rm ++ ·) ++
+    , `v2026Step_assign_deref_caller_local_ok
+    , `lookupBorrow_invalidateTreeBorrowsAtProj_disjoint
+    , `lookupBorrow_invalidateDerefWriteBorrows_disjoint
+    , `lookupBorrow_invalidateDerefWriteBorrowsWithLayouts_disjoint ].map (rm ++ ·) ++
     [ `encodeLittleEndianBytes_eq_map_toLeBytes
     , `decodeLittleEndianBytes_eq_fromLeBytes
     , `decodeLittleEndianBytes_mixed_prov, `decodeScalarBytes_signed_indep

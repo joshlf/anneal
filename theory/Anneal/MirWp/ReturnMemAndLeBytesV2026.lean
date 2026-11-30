@@ -1660,6 +1660,131 @@ theorem lookupBorrow_invalidateConflictingBorrowsAtProj_disjoint
       rw [updateBorrowPermAtProj_tag, hTag]
       exact lookupBorrow_invalidateConflictingBorrowsAtProj_disjoint h hDisj
 
+/-- `[adv Ep2-B3]` The Tree-Borrows write transition
+`invalidateTreeBorrowsAtProj` preserves lookup of every borrow targeting a
+different frame depth or a different local. -/
+theorem lookupBorrow_invalidateTreeBorrowsAtProj_disjoint
+    {all : List BorrowEntry} {loc depth tag wOff wLen : Nat}
+    {wTag : Option Nat} {wProj : List ProjectionElem} {e : BorrowEntry} :
+    ∀ {bs : List BorrowEntry},
+      lookupBorrow bs tag = some e →
+      (e.targetFrameDepth ≠ depth ∨ e.targetLocal ≠ loc) →
+      lookupBorrow
+          (invalidateTreeBorrowsAtProj all bs loc wTag wProj wOff wLen depth)
+          tag =
+        some e
+  | [], h, _ => by cases h
+  | entry :: rest, h, hDisj => by
+    unfold lookupBorrow at h
+    unfold invalidateTreeBorrowsAtProj
+    cases hTag : Nat.beq entry.tag tag with
+    | true =>
+      rw [hTag] at h
+      injection h with hE
+      subst hE
+      have hUpd :
+          updateBorrowPermTreeAtProj all entry loc wTag wProj wOff wLen depth =
+            entry := by
+        unfold updateBorrowPermTreeAtProj updateBorrowPermAtProj
+        cases hDisj with
+        | inl hD =>
+          rw [nat_beq_false_of_ne_v2026 hD]
+          rfl
+        | inr hL =>
+          rw [nat_beq_false_of_ne_v2026 hL, Bool.and_false]
+      unfold lookupBorrow
+      rw [hUpd, hTag]
+    | false =>
+      rw [hTag] at h
+      unfold lookupBorrow
+      have hT :
+          (updateBorrowPermTreeAtProj all entry loc wTag wProj wOff wLen depth).tag =
+            entry.tag :=
+        updateBorrowPermAtProj_tag _ _ _ _ _ _ _
+      rw [hT, hTag]
+      exact lookupBorrow_invalidateTreeBorrowsAtProj_disjoint h hDisj
+
+/-- `[adv Ep2-B3]` A `&mut` dereference write (`invalidateDerefWriteBorrows`)
+through pointer `ptrVal` (whose borrow is `entry`) preserves lookup of EVERY
+borrow targeting a different frame depth or local than `entry`: the only
+borrows it may transition are those of the written local itself. -/
+theorem lookupBorrow_invalidateDerefWriteBorrows_disjoint
+    {locals₁ : List LocalSlot} {bs : List BorrowEntry} {dst : Place}
+    {restProj : List ProjectionElem} {callerLocals : List LocalSlot}
+    {callStack : List SavedCallerFrame} {ptrVal : ProvenancePtr} {ptrSz : Nat}
+    {entry e : BorrowEntry} {tag : Nat}
+    (hPtr : get? locals₁ dst.local_ = some (.init (.ptr ptrVal ptrSz)))
+    (hLook : lookupBorrow bs ptrVal.tag = some entry)
+    (hE : lookupBorrow bs tag = some e)
+    (hDisj : e.targetFrameDepth ≠ entry.targetFrameDepth ∨
+      e.targetLocal ≠ entry.targetLocal) :
+    lookupBorrow
+        (invalidateDerefWriteBorrows locals₁ bs dst restProj callerLocals
+          callStack) tag =
+      some e := by
+  match bs, hLook, hE with
+  | [], h, _ => cases h
+  | [_], hL, hE' =>
+    unfold invalidateDerefWriteBorrows
+    dsimp only
+    rw [hPtr]
+    dsimp only [extractDerefPtrVal?]
+    rw [hL]
+    dsimp only
+    split
+    · split
+      · exact lookupBorrow_invalidateConflictingBorrows_disjoint hE' hDisj
+      · exact lookupBorrow_invalidateConflictingBorrowsAtProj_disjoint hE' hDisj
+    · exact lookupBorrow_invalidateConflictingBorrowsAtProj_disjoint hE' hDisj
+  | _ :: _ :: _, hL, hE' =>
+    unfold invalidateDerefWriteBorrows
+    dsimp only
+    rw [hPtr]
+    dsimp only [extractDerefPtrVal?]
+    rw [hL]
+    dsimp only
+    exact lookupBorrow_invalidateTreeBorrowsAtProj_disjoint hE' hDisj
+
+/-- `[adv Ep2-B3]` Layout-aware variant of
+`lookupBorrow_invalidateDerefWriteBorrows_disjoint`
+(`invalidateDerefWriteBorrowsWithLayouts`, used for union/aggregate targets). -/
+theorem lookupBorrow_invalidateDerefWriteBorrowsWithLayouts_disjoint
+    {decls : List LocalDecl} {layouts : LayoutTable}
+    {locals₁ : List LocalSlot} {bs : List BorrowEntry} {dst : Place}
+    {restProj : List ProjectionElem} {callStack : List SavedCallerFrame}
+    {ptrVal : ProvenancePtr} {ptrSz : Nat} {entry e : BorrowEntry} {tag : Nat}
+    (hPtr : get? locals₁ dst.local_ = some (.init (.ptr ptrVal ptrSz)))
+    (hLook : lookupBorrow bs ptrVal.tag = some entry)
+    (hE : lookupBorrow bs tag = some e)
+    (hDisj : e.targetFrameDepth ≠ entry.targetFrameDepth ∨
+      e.targetLocal ≠ entry.targetLocal) :
+    lookupBorrow
+        (invalidateDerefWriteBorrowsWithLayouts decls layouts locals₁ bs dst
+          restProj callStack) tag =
+      some e := by
+  match bs, hLook, hE with
+  | [], h, _ => cases h
+  | [_], hL, hE' =>
+    unfold invalidateDerefWriteBorrowsWithLayouts
+    dsimp only
+    rw [hPtr]
+    dsimp only [extractDerefPtrVal?]
+    rw [hL]
+    dsimp only
+    split
+    · split
+      · exact lookupBorrow_invalidateConflictingBorrows_disjoint hE' hDisj
+      · exact lookupBorrow_invalidateConflictingBorrowsAtProj_disjoint hE' hDisj
+    · exact lookupBorrow_invalidateConflictingBorrowsAtProj_disjoint hE' hDisj
+  | _ :: _ :: _, hL, hE' =>
+    unfold invalidateDerefWriteBorrowsWithLayouts
+    dsimp only
+    rw [hPtr]
+    dsimp only [extractDerefPtrVal?]
+    rw [hL]
+    dsimp only
+    exact lookupBorrow_invalidateTreeBorrowsAtProj_disjoint hE' hDisj
+
 /-- `writeReturnDestination` succeeds on a non-union projected field destination
 `⟨lid, [.field fIdx fTy]⟩` of an initialized aggregate local, updating ONLY
 field `fIdx` of local `lid` and leaving sibling fields and sibling locals
