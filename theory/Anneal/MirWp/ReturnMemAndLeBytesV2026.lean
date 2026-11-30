@@ -1152,6 +1152,57 @@ theorem seqSet?_some_of_get? {α : Type} :
         rw [ite_true_of hLt']
         rfl⟩
 
+/-- Extensionality for `List` via `Trusted.Sequence.get?` (`[adv Ep2-A2]`). -/
+theorem seqGet?_ext {α : Type} :
+    ∀ {xs ys : List α}, (∀ j, get? xs j = get? ys j) → xs = ys
+  | [], [], _ => rfl
+  | [], _ :: _, h => False.elim (by cases h 0)
+  | _ :: _, [], h => False.elim (by cases h 0)
+  | x :: xs, y :: ys, h => by
+    have h0 : some x = some y := h 0
+    injection h0 with hxy
+    subst hxy
+    rw [seqGet?_ext (fun j => h (j + 1))]
+
+/-- `Trusted.Sequence.set?` preserves `Trusted.Sequence.length` (`[adv Ep2-A2]`). -/
+theorem seqLength_set? {α : Type} :
+    ∀ {xs xs' : List α} {i : Nat} {v : α},
+      Trusted.Sequence.set? xs i v = some xs' → length xs' = length xs
+  | [], _, _, _, h => by cases h
+  | x :: rest, xs', 0, v, h => by
+    unfold Trusted.Sequence.set? at h
+    have hLt : 0 < (x :: rest).length := Nat.zero_lt_succ rest.length
+    rw [ite_true_of hLt] at h
+    injection h with hEq
+    subst hEq
+    rfl
+  | x :: rest, xs', i + 1, v, h => by
+    unfold Trusted.Sequence.set? at h
+    cases Nat.lt_or_ge (i + 1) (x :: rest).length with
+    | inr hGe =>
+      rw [ite_false_of (Nat.not_lt_of_ge hGe)] at h
+      cases h
+    | inl hLt =>
+      rw [ite_true_of hLt] at h
+      injection h with hEq
+      subst hEq
+      have hLt' : i < rest.length := Nat.lt_of_succ_lt_succ hLt
+      have hSub : Trusted.Sequence.set? rest i v = some (rest.set i v) := by
+        unfold Trusted.Sequence.set?
+        rw [ite_true_of hLt']
+      have hRec := seqLength_set? hSub
+      change length (rest.set i v) + 1 = length rest + 1
+      rw [hRec]
+
+/-- `Trusted.Sequence.set?` at index `0` of a cons list always replaces the head
+(`[adv Ep2-A2]`). -/
+theorem seqSet?_cons_zero {α : Type} (x v : α) (rest : List α) :
+    Trusted.Sequence.set? (x :: rest) 0 v = some (v :: rest) := by
+  unfold Trusted.Sequence.set?
+  have hLt : 0 < (x :: rest).length := Nat.zero_lt_succ rest.length
+  rw [ite_true_of hLt]
+  rfl
+
 /-- `disableFrameBorrows` preserves lookup of every borrow targeting another
 frame depth (`e.targetFrameDepth ≠ depth`). -/
 theorem lookupBorrow_disableFrameBorrows_other_depth
@@ -1551,6 +1602,653 @@ theorem returnMemV2026_root_ok {s : MachineState} :
    rfl,
    fun _ _ hLook hGe =>
      lookupBorrow_disableFrameBorrows_caller_referent hLook hGe⟩
+
+/-! ### Projected-Field Return-Slot Isolation (`ReturnMemFieldV2026`, `[adv Ep2-A2]`) -/
+
+/-- `updateBorrowPermAtProj` preserves `.tag`. -/
+private theorem updateBorrowPermAtProj_tag (entry : BorrowEntry) (loc : Local)
+    (wTag : Option Nat) (wProj : List ProjectionElem) (wOff wLen depth : Nat) :
+    (updateBorrowPermAtProj entry loc wTag wProj wOff wLen depth).tag =
+      entry.tag := by
+  unfold updateBorrowPermAtProj
+  cases Bool.and (Nat.beq entry.targetFrameDepth depth)
+      (Nat.beq entry.targetLocal loc) with
+  | false => rfl
+  | true =>
+    cases treeBorrowWriterRelatedness entry wTag with
+    | localAccess => exact (applyTreeBorrowTransition_fields entry _).1
+    | foreignAccess =>
+      cases borrowEntryOverlapsWrite entry wProj wOff wLen with
+      | false => rfl
+      | true => exact (applyTreeBorrowTransition_fields entry _).1
+
+/-- `invalidateConflictingBorrowsAtProj` preserves lookup of any borrow
+targeting a different frame depth or a different local (`[adv Ep2-A2]`). -/
+theorem lookupBorrow_invalidateConflictingBorrowsAtProj_disjoint
+    {loc depth tag wOff wLen : Nat} {wTag : Option Nat}
+    {wProj : List ProjectionElem} {e : BorrowEntry} :
+    ∀ {bs : List BorrowEntry},
+      lookupBorrow bs tag = some e →
+      (e.targetFrameDepth ≠ depth ∨ e.targetLocal ≠ loc) →
+      lookupBorrow
+          (invalidateConflictingBorrowsAtProj bs loc wTag wProj wOff wLen depth)
+          tag =
+        some e
+  | [], h, _ => by cases h
+  | entry :: rest, h, hDisj => by
+    unfold lookupBorrow at h
+    unfold invalidateConflictingBorrowsAtProj
+    cases hTag : Nat.beq entry.tag tag with
+    | true =>
+      rw [hTag] at h
+      injection h with hE
+      subst hE
+      have hUpd : updateBorrowPermAtProj entry loc wTag wProj wOff wLen depth =
+          entry := by
+        unfold updateBorrowPermAtProj
+        cases hDisj with
+        | inl hD =>
+          rw [nat_beq_false_of_ne_v2026 hD]
+          rfl
+        | inr hL =>
+          rw [nat_beq_false_of_ne_v2026 hL, Bool.and_false]
+      unfold lookupBorrow
+      rw [hUpd, hTag]
+    | false =>
+      rw [hTag] at h
+      unfold lookupBorrow
+      rw [updateBorrowPermAtProj_tag, hTag]
+      exact lookupBorrow_invalidateConflictingBorrowsAtProj_disjoint h hDisj
+
+/-- `writeReturnDestination` succeeds on a non-union projected field destination
+`⟨lid, [.field fIdx fTy]⟩` of an initialized aggregate local, updating ONLY
+field `fIdx` of local `lid` and leaving sibling fields and sibling locals
+untouched (`[adv Ep2-A2]`). -/
+theorem writeReturnDestination_proj_field_ok
+    {callerLocals locals' : List LocalSlot} {mem : Memory} {lid : Local}
+    {vIdx : VariantIdx} {oldFields newFields : List Value} {fIdx : FieldIdx}
+    {fTy : Ty} {oldFieldVal retVal : Value} {decls : List LocalDecl}
+    {layouts : LayoutTable}
+    (hNoUnion :
+      placeTouchesUnion decls layouts
+        { local_ := lid, projection := [.field fIdx fTy] } = false)
+    (hProt :
+      hasProtectedWriteConflict mem.borrows mem.activeProtectors lid .none
+        [.field fIdx fTy] 0 0 (length mem.callStack) = false)
+    (hAgg : get? callerLocals lid = some (.init (.aggregate vIdx oldFields)))
+    (hOldField : get? oldFields fIdx = some oldFieldVal)
+    (hSetField : set? oldFields fIdx retVal = some newFields)
+    (hSetLocal :
+      set? callerLocals lid (.init (.aggregate vIdx newFields)) =
+        some locals') :
+    writeReturnDestination callerLocals mem
+        { local_ := lid, projection := [.field fIdx fTy] } retVal decls layouts =
+      .ok locals'
+        { mem with
+          borrows :=
+            invalidateConflictingBorrowsAtProj mem.borrows lid .none
+              [.field fIdx fTy] 0 0 (length mem.callStack) } := by
+  unfold writeReturnDestination
+  dsimp only [stripLeadingOpaqueCast, eraseLeadingOpaqueCastDecls,
+    resolveBorrowWriteLocalProj, resolveBorrowProjectionElems]
+  rw [hNoUnion]
+  dsimp only [Bool.and]
+  rw [hProt]
+  dsimp only
+  rw [hAgg]
+  dsimp only [ensureNestedFieldShells, writeProjectedForLocal]
+  rw [hNoUnion]
+  dsimp only [writeProjectedValue]
+  rw [hOldField]
+  dsimp only [writeProjectedValue]
+  rw [hSetField]
+  dsimp only
+  rw [hSetLocal]
+
+/-- Unguarded return-memory isolation contract for a projected-field caller
+destination `⟨lid, [.field fIdx fTy]⟩` (`[adv Ep2-A2]`): unlike
+`ReturnMemV2026`'s `projection = [] →` fields, EVERY guarantee here is
+unconditional — certifying exact field update, sibling-field preservation inside
+the same aggregate, sibling-local preservation, global framing, and disjoint
+caller borrow preservation. -/
+structure ReturnMemFieldV2026 (caller : SavedCallerFrame)
+    (restStack : List SavedCallerFrame) (vIdx : VariantIdx)
+    (oldFields newFields : List Value) (fIdx : FieldIdx) (fTy : Ty)
+    (retVal : Value) (memBefore memAfter : Memory)
+    (localsAfter : List LocalSlot) : Prop where
+  stackRestored : memAfter.callStack = restStack
+  activeRestored : memAfter.activeCallee = some caller.callerBody
+  protectorsRestored : memAfter.activeProtectors = restoreCallerProtectors caller
+  globalsFramed : FramedMemV2026 (fun _ => False) memBefore memAfter
+  callerLocalsEq : memAfter.callerLocals = memBefore.callerLocals
+  destIsField :
+    caller.destination =
+      { local_ := caller.destination.local_, projection := [.field fIdx fTy] }
+  destAggUpdated :
+    get? localsAfter caller.destination.local_ =
+      some (.init (.aggregate vIdx newFields))
+  fieldWritten : get? newFields fIdx = some retVal
+  siblingFieldsPreserved :
+    ∀ k, k ≠ fIdx → get? newFields k = get? oldFields k
+  otherLocalsPreserved :
+    ∀ j, j ≠ caller.destination.local_ →
+      get? localsAfter j = get? caller.frame.locals j
+  callerBorrowsPreserved :
+    ∀ tag e,
+      lookupBorrow memBefore.borrows tag = some e →
+      (e.targetFrameDepth < length restStack ∨
+        (e.targetFrameDepth = length restStack ∧
+          e.targetLocal ≠ caller.destination.local_)) →
+      lookupBorrow memAfter.borrows tag = some e
+
+/-- Direct callee-to-caller `.return_` step lemma + unguarded
+`ReturnMemFieldV2026` isolation for a non-union projected field destination
+`⟨lid, [.field fIdx fTy]⟩` (`[adv Ep2-A2]`). -/
+theorem v2026Step_return_caller_proj_field_ok {rootBody calleeBody : CapturedMir}
+    {bb : BasicBlockData} {s : MachineState} {caller : SavedCallerFrame}
+    {restStack : List SavedCallerFrame} {vIdx : VariantIdx}
+    {oldFields newFields : List Value} {fIdx : FieldIdx} {fTy : Ty}
+    {oldFieldVal retVal : Value} {localsAfter : List LocalSlot}
+    (hCur : activeBodyV2026 rootBody s = calleeBody)
+    (hPhase : isSupportedPhaseV2026 calleeBody.phase = true)
+    (hBB : get? calleeBody.basicBlocks s.frame.blockIdx = some bb)
+    (hStmt : get? bb.statements s.frame.stmtIdx = none)
+    (hEnd : Nat.beq s.frame.stmtIdx (length bb.statements) = true)
+    (hTerm : bb.terminator.kind = .return_)
+    (hStack : s.memory.callStack = caller :: restStack)
+    (hNonDiv : caller.isDiverging = false)
+    (hRet : get? s.frame.locals 0 = some (.init retVal))
+    (hProtCallee :
+      hasFrameDeallocProtectorConflict s.memory.borrows
+        s.memory.activeProtectors (length (caller :: restStack))
+        (length s.frame.locals) = false)
+    (hInit : valueContainsUninit retVal = false)
+    (hDstProj : caller.destination.projection = [.field fIdx fTy])
+    (hNoUnion :
+      placeTouchesUnion caller.callerBody.localDecls caller.callerBody.layouts
+        { local_ := caller.destination.local_, projection := [.field fIdx fTy] } =
+        false)
+    (hProtCaller :
+      hasProtectedWriteConflict
+        (popCalleeFrameV2026 s caller restStack).borrows
+        (restoreCallerProtectors caller) caller.destination.local_ .none
+        [.field fIdx fTy] 0 0 (length restStack) = false)
+    (hAgg :
+      get? caller.frame.locals caller.destination.local_ =
+        some (.init (.aggregate vIdx oldFields)))
+    (hOldField : get? oldFields fIdx = some oldFieldVal)
+    (hSetField : set? oldFields fIdx retVal = some newFields)
+    (hSetLocal :
+      set? caller.frame.locals caller.destination.local_
+          (.init (.aggregate vIdx newFields)) =
+        some localsAfter) :
+    let popMem := popCalleeFrameV2026 s caller restStack
+    let memAfter : Memory :=
+      { popMem with
+        borrows :=
+          invalidateConflictingBorrowsAtProj popMem.borrows
+            caller.destination.local_ .none [.field fIdx fTy] 0 0
+            (length restStack) }
+    v2026Step rootBody s =
+        .step (stateV2026 (headFrameV2026 caller.returnTarget localsAfter)
+          memAfter) ∧
+      ReturnMemFieldV2026 caller restStack vIdx oldFields newFields fIdx fTy
+        retVal s.memory memAfter localsAfter := by
+  intro popMem memAfter
+  have hDstEq : caller.destination =
+      { local_ := caller.destination.local_, projection := [.field fIdx fTy] } := by
+    cases hD : caller.destination with
+    | mk loc proj =>
+      rw [hD] at hDstProj
+      dsimp only at hDstProj
+      subst hDstProj
+      rfl
+  have hWrite :
+      writeReturnDestination caller.frame.locals popMem caller.destination
+          retVal caller.callerBody.localDecls caller.callerBody.layouts =
+        .ok localsAfter memAfter := by
+    rw [hDstEq]
+    exact writeReturnDestination_proj_field_ok hNoUnion hProtCaller hAgg
+      hOldField hSetField hSetLocal
+  constructor
+  · rw [v2026Step_term hCur hPhase hBB hStmt hEnd]
+    unfold evalTerminator
+    rw [hTerm]
+    dsimp only
+    rw [hRet]
+    dsimp only
+    rw [hStack]
+    dsimp only
+    rw [hProtCallee]
+    dsimp only
+    rw [hNonDiv]
+    dsimp only
+    rw [hInit]
+    dsimp only
+    have hPopEq :
+        ({ s.memory with
+            borrows :=
+              disableFrameBorrows s.memory.borrows
+                (length (caller :: restStack)) (length s.frame.locals)
+            callStack := restStack
+            activeCallee := some caller.callerBody
+            activeProtectors := restoreCallerProtectors caller } : Memory) =
+          popMem := rfl
+    rw [hPopEq, hWrite]
+    rfl
+  · refine ⟨rfl, rfl, rfl,
+      FramedMemV2026.of_stack_update (fun _ => False) s.memory _ restStack
+        (some caller.callerBody) (restoreCallerProtectors caller),
+      rfl, hDstEq,
+      seqGet?_set?_eq hSetLocal,
+      seqGet?_set?_eq hSetField,
+      fun k hk => seqGet?_set?_ne hSetField hk,
+      fun j hNe => seqGet?_set?_ne hSetLocal hNe,
+      fun tag e hLook hDepth => ?_⟩
+    have hNotCalleeDepth : e.targetFrameDepth ≠ length (caller :: restStack) := by
+      have hLen : length (caller :: restStack) = length restStack + 1 := rfl
+      rw [hLen]
+      cases hDepth with
+      | inl hLt =>
+        exact Nat.ne_of_lt (Nat.lt_trans hLt (Nat.lt_succ_self _))
+      | inr hEq =>
+        rw [hEq.1]
+        exact Nat.ne_of_lt (Nat.lt_succ_self _)
+    have hAfterPop : lookupBorrow popMem.borrows tag = some e :=
+      lookupBorrow_disableFrameBorrows_other_depth hLook hNotCalleeDepth
+    have hDisj :
+        e.targetFrameDepth ≠ length restStack ∨
+          e.targetLocal ≠ caller.destination.local_ := by
+      cases hDepth with
+      | inl hLt => exact Or.inl (Nat.ne_of_lt hLt)
+      | inr hEq => exact Or.inr hEq.2
+    exact lookupBorrow_invalidateConflictingBorrowsAtProj_disjoint hAfterPop hDisj
+
+/-! ### Foreign-Frame `&mut` Dereference Write Step Lemmas (`[adv Ep2-A2]`) -/
+
+/-- A borrow targeting the immediate caller frame (depth `length restStack`) is
+never in the active callee frame (depth `length restStack + 1`). -/
+theorem activeFrameSlot?_foreign_none (locals : List LocalSlot)
+    (caller : SavedCallerFrame) (restStack : List SavedCallerFrame)
+    (loc : Local) :
+    activeFrameSlot? locals (caller :: restStack) (length restStack) loc =
+      .none := by
+  unfold activeFrameSlot?
+  have hLen : length (caller :: restStack) = length restStack + 1 := rfl
+  rw [hLen, nat_beq_false_of_ne_v2026 (Nat.ne_of_lt (Nat.lt_succ_self _))]
+
+theorem activeFrameTargetLocals?_foreign_none (locals : List LocalSlot)
+    (caller : SavedCallerFrame) (restStack : List SavedCallerFrame)
+    (entry : BorrowEntry) (hDepth : entry.targetFrameDepth = length restStack) :
+    activeFrameTargetLocals? locals (caller :: restStack) entry = .none := by
+  unfold activeFrameTargetLocals?
+  rw [hDepth, activeFrameSlot?_foreign_none]
+
+private theorem nat_sub_succ_one (n : Nat) : Nat.sub (n + 1) 1 = n := rfl
+
+private theorem nat_sub_self_zero (n : Nat) : Nat.sub n n = 0 := Nat.sub_self n
+
+/-- Depth `length restStack` on `caller :: restStack` always resolves to
+`caller` at index `0`. -/
+theorem savedFrameAtDepth?_top (caller : SavedCallerFrame)
+    (restStack : List SavedCallerFrame) :
+    savedFrameAtDepth? (caller :: restStack) (length restStack) =
+      .some caller := by
+  unfold savedFrameAtDepth?
+  have hLen : length (caller :: restStack) = length restStack + 1 := rfl
+  have hLt : Nat.blt (length restStack) (length restStack + 1) = true :=
+    (nat_blt_iff _ _).mpr (Nat.lt_succ_self _)
+  rw [hLen, hLt]
+  dsimp only [frameIndexOfDepth]
+  rw [nat_sub_succ_one, nat_sub_self_zero]
+  rfl
+
+/-- An in-bounds local in the immediate caller frame resolves as
+`ForeignFrameTarget.savedFrame 0 caller.frame.locals`. -/
+theorem foreignFrameTarget?_top {caller : SavedCallerFrame}
+    {restStack : List SavedCallerFrame} {callerLocals : List LocalSlot}
+    {loc : Local} {slot : LocalSlot}
+    (hSlot : get? caller.frame.locals loc = some slot) :
+    foreignFrameTarget? (caller :: restStack) callerLocals (length restStack)
+        loc =
+      .some (.savedFrame 0 caller.frame.locals) := by
+  unfold foreignFrameTarget?
+  rw [savedFrameAtDepth?_top]
+  dsimp only
+  rw [hSlot]
+  dsimp only [frameIndexOfDepth]
+  have hLen : length (caller :: restStack) = length restStack + 1 := rfl
+  rw [hLen, nat_sub_succ_one, nat_sub_self_zero]
+
+/-- `writePlaceValue` always yields `.ub` when dereferencing a thin pointer
+whose borrow targets the immediate caller frame (depth `length restStack`),
+causing `evalStmt` to dispatch to `evalForeignFrameDerefWrite`. -/
+theorem writePlaceValue_foreign_deref_ub {locals : List LocalSlot}
+    {borrows : List BorrowEntry} {ptrLoc : Local}
+    {restProj : List ProjectionElem} {ptrVal : ProvenancePtr} {ptrSz : Nat}
+    {entry : BorrowEntry} {val : Value} {decls : List LocalDecl}
+    {layouts : LayoutTable} {caller : SavedCallerFrame}
+    {restStack : List SavedCallerFrame}
+    (hPtr : get? locals ptrLoc = some (.init (.ptr ptrVal ptrSz)))
+    (hLook : lookupBorrow borrows ptrVal.tag = some entry)
+    (hDepth : entry.targetFrameDepth = length restStack) :
+    writePlaceValue locals borrows
+        { local_ := ptrLoc, projection := .deref :: restProj } val decls layouts
+        (caller :: restStack) =
+      .ub := by
+  unfold writePlaceValue
+  dsimp only
+  rw [hPtr]
+  dsimp only
+  rw [hLook]
+  dsimp only
+  cases entry.perm with
+  | frozen => rfl
+  | disabled => rfl
+  | unique | reservedFrz _ | reservedIM | cell =>
+    cases decls with
+    | nil =>
+      dsimp only
+      cases needsThinPtrElemResolution entry.targetProjection ptrVal.offsetBytes with
+      | true =>
+        dsimp only
+        rw [hDepth, activeFrameSlot?_foreign_none]
+      | false =>
+        dsimp only
+        cases entry.targetProjection with
+        | nil =>
+          cases restProj with
+          | nil =>
+            dsimp only
+            rw [hDepth, activeFrameSlot?_foreign_none]
+          | cons _ _ =>
+            dsimp only
+            rw [hDepth, activeFrameSlot?_foreign_none]
+        | cons _ _ =>
+          dsimp only
+          rw [hDepth, activeFrameSlot?_foreign_none]
+    | cons _ _ =>
+      dsimp only
+      rw [activeFrameTargetLocals?_foreign_none locals caller restStack entry hDepth]
+
+/-- `evalPlaceWrite` always yields `.ub` when dereferencing a thin pointer
+targeting the immediate caller frame (regardless of `activeProtectors`). -/
+theorem evalPlaceWrite_foreign_deref_ub {locals : List LocalSlot}
+    {borrows : List BorrowEntry} {ptrLoc : Local}
+    {restProj : List ProjectionElem} {ptrVal : ProvenancePtr} {ptrSz : Nat}
+    {entry : BorrowEntry} {val : Value} {prots : List Nat}
+    {decls : List LocalDecl} {layouts : LayoutTable}
+    {caller : SavedCallerFrame} {restStack : List SavedCallerFrame}
+    (hPtr : get? locals ptrLoc = some (.init (.ptr ptrVal ptrSz)))
+    (hLook : lookupBorrow borrows ptrVal.tag = some entry)
+    (hDepth : entry.targetFrameDepth = length restStack) :
+    evalPlaceWrite locals borrows
+        { local_ := ptrLoc, projection := .deref :: restProj } val prots decls
+        layouts (caller :: restStack) =
+      .ub := by
+  unfold evalPlaceWrite
+  cases prots with
+  | nil => exact writePlaceValue_foreign_deref_ub hPtr hLook hDepth
+  | cons ph pt =>
+    dsimp only
+    rw [hPtr]
+    dsimp only [extractDerefPtrVal?]
+    rw [hLook]
+    dsimp only
+    cases borrows with
+    | nil => exact writePlaceValue_foreign_deref_ub hPtr hLook hDepth
+    | cons b₁ restB =>
+      cases restB with
+      | nil =>
+        cases hasProtectedWriteConflict [b₁] (ph :: pt) entry.targetLocal
+            (.some ptrVal.tag)
+            (resolveDerefWriteFullProj locals locals (.ptr ptrVal ptrSz) entry
+              restProj .nil (caller :: restStack))
+            entry.rangeOffset entry.rangeLen entry.targetFrameDepth with
+        | true => rfl
+        | false => exact writePlaceValue_foreign_deref_ub hPtr hLook hDepth
+      | cons b₂ restB2 =>
+        dsimp only
+        cases hasProtectedTreeWriteConflict (b₁ :: b₂ :: restB2)
+            (b₁ :: b₂ :: restB2) (ph :: pt) entry.targetLocal (.some ptrVal.tag)
+            (resolveDerefWriteFullProj locals locals (.ptr ptrVal ptrSz) entry
+              restProj .nil (caller :: restStack))
+            entry.rangeOffset entry.rangeLen entry.targetFrameDepth with
+        | true => rfl
+        | false => exact writePlaceValue_foreign_deref_ub hPtr hLook hDepth
+
+/-- Direct `evalCallerPlaceWrite` discharge for an untyped (`decls = []`)
+whole-local `&mut` dereference write into the immediate caller frame
+(`[adv Ep2-A2]`). -/
+theorem evalCallerPlaceWrite_untyped_deref_ok
+    {frameLocals targetLocals targetLocals' : List LocalSlot}
+    {borrows : List BorrowEntry} {ptrLoc : Local} {ptrVal : ProvenancePtr}
+    {ptrSz : Nat} {entry : BorrowEntry} {oldSlot : LocalSlot} {val : Value}
+    {caller : SavedCallerFrame} {restStack : List SavedCallerFrame}
+    (hPtr : get? frameLocals ptrLoc = some (.init (.ptr ptrVal ptrSz)))
+    (hLook : lookupBorrow borrows ptrVal.tag = some entry)
+    (hPerm : entry.perm ≠ .frozen ∧ entry.perm ≠ .disabled)
+    (hDepth : entry.targetFrameDepth = length restStack)
+    (hProj : entry.targetProjection = [])
+    (hOff : ptrVal.offsetBytes = 0)
+    (hSlot : get? targetLocals entry.targetLocal = some oldSlot)
+    (hLive : oldSlot ≠ .dead)
+    (hSet : set? targetLocals entry.targetLocal (.init val) =
+      some targetLocals') :
+    evalCallerPlaceWrite frameLocals targetLocals borrows
+        { local_ := ptrLoc, projection := [.deref] } val [] [] emptyLayoutTable
+        (caller :: restStack) =
+      .ok targetLocals' := by
+  unfold evalCallerPlaceWrite writeCallerPlaceValue
+  dsimp only
+  rw [hPtr]
+  dsimp only
+  rw [hLook]
+  dsimp only
+  cases hP : entry.perm with
+  | frozen => exact False.elim (hPerm.1 hP)
+  | disabled => exact False.elim (hPerm.2 hP)
+  | unique | reservedFrz _ | reservedIM | cell =>
+    dsimp only
+    rw [hDepth, activeFrameSlot?_foreign_none]
+    dsimp only
+    rw [hProj, hOff]
+    dsimp only [needsThinPtrElemResolution]
+    rw [hSlot]
+    cases oldSlot with
+    | dead => exact False.elim (hLive rfl)
+    | uninit =>
+      dsimp only
+      rw [hSet]
+    | init _ =>
+      dsimp only
+      rw [hSet]
+
+/-- `foreignFrameDerefWrite` step into the immediate caller frame
+(`callStack = caller :: restStack`): updates ONLY `caller.frame.locals` to
+`targetLocals'` and `borrows`, preserving `restStack` and
+`FramedMemV2026 (fun _ => False)` (`[adv Ep2-A2]`). -/
+theorem foreignFrameDerefWrite_caller_ok {locals₁ targetLocals' : List LocalSlot}
+    {mem₁ : Memory} {ptrLoc : Local} {restProj : List ProjectionElem}
+    {ptrVal : ProvenancePtr} {ptrSz : Nat} {entry : BorrowEntry}
+    {oldSlot : LocalSlot} {val : Value} {decls : List LocalDecl}
+    {layouts : LayoutTable} {caller : SavedCallerFrame}
+    {restStack : List SavedCallerFrame}
+    (hStk : mem₁.callStack = caller :: restStack)
+    (hPtr : get? locals₁ ptrLoc = some (.init (.ptr ptrVal ptrSz)))
+    (hLook : lookupBorrow mem₁.borrows ptrVal.tag = some entry)
+    (hDepth : entry.targetFrameDepth = length restStack)
+    (hSlot : get? caller.frame.locals entry.targetLocal = some oldSlot)
+    (hWrite :
+      evalCallerPlaceWrite locals₁ caller.frame.locals mem₁.borrows
+          { local_ := ptrLoc, projection := .deref :: restProj } val
+          mem₁.activeProtectors decls layouts (caller :: restStack) =
+        .ok targetLocals')
+    (hTree :
+      derefWriteTreeUB locals₁ mem₁.borrows
+        { local_ := ptrLoc, projection := .deref :: restProj } = false)
+    (hUnion :
+      let dl := foreignFrameDeclsAndLayouts (caller :: restStack) layouts
+        (length restStack) entry.targetLocal
+      derefWriteUnionProtectorUB dl.1 dl.2 locals₁ mem₁.borrows
+        mem₁.activeProtectors
+        { local_ := ptrLoc, projection := .deref :: restProj } restProj
+        (caller :: restStack) = false) :
+    let dst : Place := { local_ := ptrLoc, projection := .deref :: restProj }
+    let dl := foreignFrameDeclsAndLayouts (caller :: restStack) layouts
+      (length restStack) entry.targetLocal
+    let borrows' :=
+      match dl.1 with
+      | .nil =>
+        invalidateDerefWriteBorrows locals₁ mem₁.borrows dst restProj
+          mem₁.callerLocals (caller :: restStack)
+      | _ :: _ =>
+        invalidateDerefWriteBorrowsWithLayouts dl.1 dl.2 locals₁ mem₁.borrows
+          dst restProj (caller :: restStack)
+    let caller' : SavedCallerFrame :=
+      { caller with frame := { caller.frame with locals := targetLocals' } }
+    let mem₂ : Memory :=
+      { mem₁ with callStack := caller' :: restStack, borrows := borrows' }
+    foreignFrameDerefWrite locals₁ mem₁ dst restProj val decls layouts =
+        .ok locals₁ mem₂ ∧
+      FramedMemV2026 (fun _ => False) mem₁ mem₂ := by
+  intro dst dl borrows' caller' mem₂
+  constructor
+  · unfold foreignFrameDerefWrite
+    dsimp only [dst]
+    rw [hPtr]
+    dsimp only [extractDerefPtrVal?]
+    rw [hLook]
+    dsimp only
+    rw [hStk, hDepth, activeFrameSlot?_foreign_none]
+    dsimp only
+    rw [foreignFrameTarget?_top hSlot]
+    dsimp only [ForeignFrameTarget.locals]
+    rw [hWrite]
+    dsimp only
+    have hOr :
+        Bool.or (derefWriteTreeUB locals₁ mem₁.borrows dst)
+          (derefWriteUnionProtectorUB dl.1 dl.2 locals₁ mem₁.borrows
+            mem₁.activeProtectors dst restProj (caller :: restStack)) =
+          false := by
+      rw [hTree, hUnion]
+      rfl
+    change
+      (match
+        Bool.or (derefWriteTreeUB locals₁ mem₁.borrows dst)
+          (derefWriteUnionProtectorUB dl.1 dl.2 locals₁ mem₁.borrows
+            mem₁.activeProtectors dst restProj (caller :: restStack)) with
+      | true => FrameWriteResult.ub
+      | false =>
+        let b' :=
+          match dl.1 with
+          | .nil =>
+            invalidateDerefWriteBorrows locals₁ mem₁.borrows dst restProj
+              mem₁.callerLocals (caller :: restStack)
+          | _ :: _ =>
+            invalidateDerefWriteBorrowsWithLayouts dl.1 dl.2 locals₁
+              mem₁.borrows dst restProj (caller :: restStack)
+        match commitForeignFrameLocals mem₁
+            (.savedFrame 0 caller.frame.locals) targetLocals' with
+        | .some mem₂ => FrameWriteResult.ok locals₁ { mem₂ with borrows := b' }
+        | .none => FrameWriteResult.ub) =
+      FrameWriteResult.ok locals₁ mem₂
+    rw [hOr]
+    dsimp only
+    unfold commitForeignFrameLocals
+    dsimp only
+    rw [hStk]
+    have hGet0 : get? (caller :: restStack) 0 = some caller := rfl
+    rw [hGet0]
+    dsimp only
+    rw [seqSet?_cons_zero]
+  · exact
+      FramedMemV2026.of_stack_update (fun _ => False) mem₁ borrows'
+        (caller' :: restStack) mem₁.activeCallee mem₁.activeProtectors
+
+/-- Full `v2026Step` rule for a `&mut`-argument dereference assignment
+`*(ptrLoc).restProj = rv` targeting the immediate caller frame on `callStack`
+(`[adv Ep2-A2]`): steps deterministically, updates ONLY `caller.frame.locals`
+on `callStack`, preserves `restStack`, and certifies
+`FramedMemV2026 (fun _ => False) mem₁ mem₂`. -/
+theorem v2026Step_assign_deref_caller_local_ok
+    {rootBody curBody : CapturedMir} {bb : BasicBlockData} {stmt : Statement}
+    {s : MachineState} {ptrLoc : Local} {restProj : List ProjectionElem}
+    {rv : Rvalue} {val : Value} {locals₁ targetLocals' : List LocalSlot}
+    {mem₁ : Memory} {ptrVal : ProvenancePtr} {ptrSz : Nat}
+    {entry : BorrowEntry} {oldSlot : LocalSlot} {caller : SavedCallerFrame}
+    {restStack : List SavedCallerFrame}
+    (hCur : activeBodyV2026 rootBody s = curBody)
+    (hPhase : isSupportedPhaseV2026 curBody.phase = true)
+    (hBB : get? curBody.basicBlocks s.frame.blockIdx = some bb)
+    (hStmt : get? bb.statements s.frame.stmtIdx = some stmt)
+    (hAssign :
+      stmt.kind =
+        .assign { local_ := ptrLoc, projection := .deref :: restProj } rv)
+    (hRv :
+      evalRvalue s.frame.locals rv s.memory curBody.localDecls curBody.layouts =
+        .ok val locals₁ mem₁)
+    (hStk : mem₁.callStack = caller :: restStack)
+    (hPtr : get? locals₁ ptrLoc = some (.init (.ptr ptrVal ptrSz)))
+    (hLook : lookupBorrow mem₁.borrows ptrVal.tag = some entry)
+    (hDepth : entry.targetFrameDepth = length restStack)
+    (hSlot : get? caller.frame.locals entry.targetLocal = some oldSlot)
+    (hWrite :
+      evalCallerPlaceWrite locals₁ caller.frame.locals mem₁.borrows
+          { local_ := ptrLoc, projection := .deref :: restProj } val
+          mem₁.activeProtectors curBody.localDecls curBody.layouts
+          (caller :: restStack) =
+        .ok targetLocals')
+    (hTree :
+      derefWriteTreeUB locals₁ mem₁.borrows
+        { local_ := ptrLoc, projection := .deref :: restProj } = false)
+    (hUnion :
+      let dl := foreignFrameDeclsAndLayouts (caller :: restStack) curBody.layouts
+        (length restStack) entry.targetLocal
+      derefWriteUnionProtectorUB dl.1 dl.2 locals₁ mem₁.borrows
+        mem₁.activeProtectors
+        { local_ := ptrLoc, projection := .deref :: restProj } restProj
+        (caller :: restStack) = false) :
+    let dst : Place := { local_ := ptrLoc, projection := .deref :: restProj }
+    let dl := foreignFrameDeclsAndLayouts (caller :: restStack) curBody.layouts
+      (length restStack) entry.targetLocal
+    let borrows' :=
+      match dl.1 with
+      | .nil =>
+        invalidateDerefWriteBorrows locals₁ mem₁.borrows dst restProj
+          mem₁.callerLocals (caller :: restStack)
+      | _ :: _ =>
+        invalidateDerefWriteBorrowsWithLayouts dl.1 dl.2 locals₁ mem₁.borrows
+          dst restProj (caller :: restStack)
+    let caller' : SavedCallerFrame :=
+      { caller with frame := { caller.frame with locals := targetLocals' } }
+    let mem₂ : Memory :=
+      { mem₁ with callStack := caller' :: restStack, borrows := borrows' }
+    v2026Step rootBody s = .step (advanceStmt s locals₁ mem₂) ∧
+      FramedMemV2026 (fun _ => False) mem₁ mem₂ := by
+  intro dst dl borrows' caller' mem₂
+  have ⟨hFor, hFr⟩ := foreignFrameDerefWrite_caller_ok (decls := curBody.localDecls)
+    (layouts := curBody.layouts) hStk hPtr hLook hDepth hSlot hWrite hTree hUnion
+  refine ⟨?_, hFr⟩
+  rw [v2026Step_stmt hCur hPhase hBB hStmt]
+  unfold evalStmt
+  rw [hAssign]
+  dsimp only
+  rw [hRv]
+  dsimp only [stripLeadingOpaqueCast]
+  rw [hStk]
+  rw [evalPlaceWrite_foreign_deref_ub hPtr hLook hDepth]
+  dsimp only [evalForeignFrameDerefWrite]
+  change
+    ofV2026MirStepNode
+      (match foreignFrameDerefWrite locals₁ mem₁ dst restProj val
+          curBody.localDecls curBody.layouts with
+      | .ok locals₂ mem₂' => MirStepNode.step (advanceStmt s locals₂ mem₂')
+      | .ub => MirStepNode.fail .ub
+      | .unsupported => MirStepNode.unsupported) =
+      .step (advanceStmt s locals₁ mem₂)
+  rw [hFor]
+  rfl
 
 /-! ## Part III: `LeBytesBridgeV2026` (`#4869` `LeBytesBridge`) -/
 

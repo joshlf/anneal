@@ -2285,17 +2285,6 @@ private def mutR (c' : SavedCallerFrame) (r' : List SavedCallerFrame) (v : Value
   r' = [] ∧ v = .unit ∧ SavedFrameFramedV2026 (fun j => j = 1) mutCaller c' ∧
     get? c'.frame.locals 1 = some (.init (.scalar ⟨5, 1⟩)) ∧ m = mutPopMem
 
-private theorem list_eq_of_seqGet?_eq {α : Type} :
-    ∀ {xs ys : List α}, (∀ j, get? xs j = get? ys j) → xs = ys
-  | [], [], _ => rfl
-  | [], _ :: _, h => absurd (h 0) (fun h' => by cases h')
-  | _ :: _, [], h => absurd (h 0) (fun h' => by cases h')
-  | x :: xs, y :: ys, h => by
-    have h0 : some x = some y := h 0
-    injection h0 with hxy
-    subst hxy
-    rw [list_eq_of_seqGet?_eq (fun j => h (j + 1))]
-
 private theorem mut_stepsTo_cons {s t : MachineState} {k : Nat}
     (h : v2026Step mutArgCallerBody s = .step (mutStep s))
     (hk : StepsToV2026 mutArgCallerBody k (mutStep s) t) :
@@ -2336,8 +2325,8 @@ theorem callSummary_mut_arg_callee_framed_canary :
     refine wpUntilV2026_call_mut_framed (W := fun _ => False)
       (WL := fun j => j = 1) (lid := 3) (oldSlot := .uninit)
       mut_call_step rfl rfl (fun h => by cases h) (by decide) hSum
-      (fun c' r' v m hR => ?_) (fun c' v memD locals2 mem2 hR hSF' hMem2 _ _
-        hSet _ _ _ => ?_)
+      (fun c' r' v m hR => ?_) (fun c' v _ memD locals2 mem2 hR hSF' hMem2 _
+        _ _ hSet _ _ _ => ?_)
     · obtain ⟨hr, _, hSF', _, hm⟩ := hR
       subst hm
       exact ⟨hr, hSF',
@@ -2347,7 +2336,7 @@ theorem callSummary_mut_arg_callee_framed_canary :
     · obtain ⟨_, hv, _, h1, hm⟩ := hR
       subst hv
       subst hm
-      have hLoc : c'.frame.locals = mutL5 := list_eq_of_seqGet?_eq (fun j => by
+      have hLoc : c'.frame.locals = mutL5 := seqGet?_ext (fun j => by
         cases Nat.decEq j 1 with
         | isTrue h =>
           subst h
@@ -2366,6 +2355,650 @@ theorem callSummary_mut_arg_callee_framed_canary :
   obtain ⟨F, hF⟩ := hWp
   exact ⟨7 + F, reachesDoneWithinV2026_of_stepsTo hPre
     (wpUntilOkV2026_false_iff_reachesDoneWithinV2026.mp hF)⟩
+
+/-! ### `[adv Ep2-A2]` Genuinely Caller-Frame-Quantified Symbolic `&mut` Setter
+(`CallSummaryMutV2026` + `CallSummaryAtMutV2026`, ZERO concrete `mutPopMem`) -/
+
+/-- `fn set_u8(x: &mut u8, val: u8) { *x = val; _0 = () }`: writes a SYMBOLIC
+`u8` argument through its `&mut` argument into an ARBITRARY caller frame. -/
+private def setU8CalleeBody : CapturedMir :=
+  { defPath := "test::set_u8"
+    phase := .runtimePostCleanup
+    role := .subject
+    argCount := 2
+    localDecls :=
+      [ testDecl "_0" testUnitTy, testDecl "x" testRefMutU8Ty
+      , testDecl "val" testU8Ty ]
+    basicBlocks :=
+      [ { statements :=
+            [ testStmt (.assign { local_ := 1, projection := [.deref] }
+                (.use (.copy (testPlace 2))))
+            , testStmt (.assign (testPlace 0)
+                (.use (.constant { ty := testUnitTy, val := .zeroSized }))) ]
+          terminator := testTerm .return_
+          isCleanup := false } ]
+    fnAbi := testFnAbi
+    layouts := mutLayouts
+    allocations := [] }
+
+/-- `fn mut_sym_caller(v: u8) -> u8 { let mut a = 1; let keep = 77;
+set_u8(&mut a, v); a + keep }`. -/
+private def mutSymCallerBody : CapturedMir :=
+  { defPath := "test::mut_sym_caller"
+    phase := .runtimePostCleanup
+    role := .subject
+    argCount := 1
+    localDecls :=
+      [ testDecl "_0", testDecl "v", testDecl "a", testDecl "r" testRefMutU8Ty
+      , testDecl "u" testUnitTy, testDecl "keep" ]
+    basicBlocks :=
+      [ { statements :=
+            [ testStmt (.storageLive 2)
+            , testStmt (.assign (testPlace 2) (.use (testConstU8 1)))
+            , testStmt (.storageLive 5)
+            , testStmt (.assign (testPlace 5) (.use (testConstU8 77)))
+            , testStmt (.storageLive 3)
+            , testStmt (.assign (testPlace 3) (.ref (.mut false) (testPlace 2)))
+            , testStmt (.storageLive 4) ]
+          terminator :=
+            testCallTerm "test::set_u8"
+              [.move (testPlace 3), .copy (testPlace 1)] 4 1
+          isCleanup := false }
+      , { statements :=
+            [ testStmt (.assign (testPlace 0)
+                (.binaryOp .addUnchecked (.copy (testPlace 2))
+                  (.copy (testPlace 5)))) ]
+          terminator := testTerm .return_
+          isCleanup := false } ]
+    fnAbi := testFnAbi
+    layouts := mutLayouts
+    allocations := [] }
+
+/-- Caller-frame-quantified precondition for `setU8CalleeBody`: works for ANY
+`caller : SavedCallerFrame`, ANY `restStack`, ANY `callerMem`, ANY `targetLoc`,
+and ANY symbolic `v < 256` whose `&mut` pointer targets `(depth, targetLoc)`. -/
+private def setU8Pre (targetLoc : Local) (args : List Value)
+    (caller : SavedCallerFrame) (callerMem : Memory) : Prop :=
+  ∃ (ptrVal : ProvenancePtr) (ptrSz : Nat) (entry : BorrowEntry) (v : Nat)
+    (oldSlot : LocalSlot) (targetLocals' : List LocalSlot),
+    args = [.ptr ptrVal ptrSz, .scalar ⟨v, 1⟩] ∧
+    v < 256 ∧
+    lookupBorrow callerMem.borrows ptrVal.tag = some entry ∧
+    entry.targetFrameDepth = length callerMem.callStack ∧
+    entry.targetLocal = targetLoc ∧
+    get? caller.frame.locals targetLoc = some oldSlot ∧
+    set? caller.frame.locals targetLoc (.init (.scalar ⟨v, 1⟩)) =
+      some targetLocals' ∧
+    callerMem.activeProtectors = [] ∧
+    (let entryLocals : List LocalSlot :=
+       [.uninit, .init (.ptr ptrVal ptrSz), .init (.scalar ⟨v, 1⟩)]
+     let entryStk := caller :: callerMem.callStack
+     let dst : Place := { local_ := 1, projection := [.deref] }
+     evalCallerPlaceWrite entryLocals caller.frame.locals callerMem.borrows dst
+       (.scalar ⟨v, 1⟩) [] setU8CalleeBody.localDecls setU8CalleeBody.layouts
+       entryStk = .ok targetLocals' ∧
+     derefWriteTreeUB entryLocals callerMem.borrows dst = false ∧
+     (let dl := foreignFrameDeclsAndLayouts entryStk setU8CalleeBody.layouts
+        (length callerMem.callStack) targetLoc
+      derefWriteUnionProtectorUB dl.1 dl.2 entryLocals callerMem.borrows []
+        dst [] entryStk = false))
+
+/-- Caller-frame-quantified postcondition for `setU8CalleeBody`: ONLY caller
+local `targetLoc` may change (to `v`), `restStack` is unchanged, `retVal = ()`,
+and `FramedMemV2026 (fun _ => False)` holds. -/
+private def setU8Post (targetLoc : Local) (args : List Value)
+    (caller : SavedCallerFrame) (callerMem : Memory)
+    (caller' : SavedCallerFrame) (rest' : List SavedCallerFrame)
+    (retVal : Value) (memD : Memory) : Prop :=
+  ∃ (ptrVal : ProvenancePtr) (ptrSz : Nat) (v : Nat),
+    args = [.ptr ptrVal ptrSz, .scalar ⟨v, 1⟩] ∧
+    v < 256 ∧
+    rest' = callerMem.callStack ∧
+    retVal = .unit ∧
+    SavedFrameFramedV2026 (fun j => j = targetLoc) caller caller' ∧
+    get? caller'.frame.locals targetLoc = some (.init (.scalar ⟨v, 1⟩)) ∧
+    FramedMemV2026 (fun _ => False) callerMem memD ∧
+    (∀ tag e,
+      lookupBorrow callerMem.borrows tag = some e →
+      (e.targetFrameDepth < length callerMem.callStack ∨
+        (e.targetFrameDepth = length callerMem.callStack ∧
+          e.targetLocal ≠ targetLoc)) →
+      e.targetFrameDepth ≠ length (caller :: callerMem.callStack))
+
+private theorem hasProtectedWriteConflict_nil_prots
+    {loc : Local} {wTag : Option Nat} {wProj : List ProjectionElem}
+    {wOff wLen depth : Nat} :
+    ∀ (bs : List BorrowEntry),
+      hasProtectedWriteConflict bs [] loc wTag wProj wOff wLen depth = false
+  | [] => rfl
+  | entry :: rest => by
+    unfold hasProtectedWriteConflict
+    have hNP : isBorrowProtected [] entry = false := by
+      unfold isBorrowProtected
+      cases entry.protector <;> rfl
+    rw [hNP, Bool.false_and, Bool.and_false, Bool.and_false]
+    exact hasProtectedWriteConflict_nil_prots rest
+
+/-- **Generic symbolic `CallSummaryMutBoundedV2026` for `set_u8`**: proved ONCE
+for ALL `rootBody`, ALL `targetLoc`, ALL `caller`, ALL `restStack`, ALL
+`callerMem`, and ALL symbolic `v < 256` using `v2026Step_assign_deref_caller_local_ok`
+(ZERO concrete `mutPopMem`). -/
+private theorem setU8_callSummaryMutBounded (rootBody : CapturedMir)
+    (targetLoc : Local) (onDone : MirOutcome → Prop)
+    (onFault : V2026StepFault → Prop) :
+    CallSummaryMutBoundedV2026 rootBody setU8CalleeBody
+      (setU8Pre targetLoc) (setU8Post targetLoc) onDone onFault
+      (fun _ _ _ => 2) := by
+  intro args callerMem caller restStack hPre hDiv hStk
+  obtain ⟨ptrVal, ptrSz, entry, v, oldSlot, targetLocals', hArgs, hv, hLook,
+    hDepth, hTLoc, hSlot, hSetT, hProts, hWrite, hTree, hUnion⟩ := hPre
+  subst hArgs
+  subst hStk
+  let entryLocals : List LocalSlot :=
+    [.uninit, .init (.ptr ptrVal ptrSz), .init (.scalar ⟨v, 1⟩)]
+  let entryStk := caller :: callerMem.callStack
+  let sEntry :=
+    calleeEntryFromSavedV2026 setU8CalleeBody
+      [.ptr ptrVal ptrSz, .scalar ⟨v, 1⟩] caller callerMem.callStack callerMem
+  have hLocEq : sEntry.frame.locals = entryLocals := rfl
+  have hRv0 :
+      evalRvalue sEntry.frame.locals (.use (.copy (testPlace 2))) sEntry.memory
+          setU8CalleeBody.localDecls setU8CalleeBody.layouts =
+        .ok (.scalar ⟨v, 1⟩) entryLocals sEntry.memory := rfl
+  have hSlotE : get? caller.frame.locals entry.targetLocal = some oldSlot := by
+    rw [hTLoc]; exact hSlot
+  have hWriteE :
+      evalCallerPlaceWrite entryLocals caller.frame.locals sEntry.memory.borrows
+          { local_ := 1, projection := [.deref] } (.scalar ⟨v, 1⟩)
+          sEntry.memory.activeProtectors setU8CalleeBody.localDecls
+          setU8CalleeBody.layouts entryStk =
+        .ok targetLocals' := by
+    change evalCallerPlaceWrite entryLocals caller.frame.locals callerMem.borrows
+      { local_ := 1, projection := [.deref] } (.scalar ⟨v, 1⟩)
+      callerMem.activeProtectors setU8CalleeBody.localDecls
+      setU8CalleeBody.layouts entryStk = .ok targetLocals'
+    rw [hProts]
+    exact hWrite
+  have hUnionE :
+      let dl :=
+        foreignFrameDeclsAndLayouts entryStk setU8CalleeBody.layouts
+          (length callerMem.callStack) entry.targetLocal
+      derefWriteUnionProtectorUB dl.1 dl.2 entryLocals sEntry.memory.borrows
+        sEntry.memory.activeProtectors { local_ := 1, projection := [.deref] }
+        [] entryStk = false := by
+    change
+      (let dl :=
+        foreignFrameDeclsAndLayouts entryStk setU8CalleeBody.layouts
+          (length callerMem.callStack) entry.targetLocal
+      derefWriteUnionProtectorUB dl.1 dl.2 entryLocals callerMem.borrows
+        callerMem.activeProtectors { local_ := 1, projection := [.deref] }
+        [] entryStk = false)
+    rw [hTLoc, hProts]
+  have ⟨hStep0, hFr0⟩ := v2026Step_assign_deref_caller_local_ok
+    (rootBody := rootBody) (curBody := setU8CalleeBody)
+    (s := sEntry) (ptrLoc := 1) (restProj := [])
+    (rv := .use (.copy (testPlace 2))) (val := .scalar ⟨v, 1⟩)
+    (locals₁ := entryLocals) (targetLocals' := targetLocals')
+    (mem₁ := sEntry.memory) (ptrVal := ptrVal) (ptrSz := ptrSz)
+    (entry := entry) (oldSlot := oldSlot) (caller := caller)
+    (restStack := callerMem.callStack)
+    rfl rfl rfl rfl rfl hRv0 rfl rfl hLook hDepth hSlotE hWriteE hTree hUnionE
+  let caller' : SavedCallerFrame :=
+    { caller with frame := { caller.frame with locals := targetLocals' } }
+  let dl :=
+    foreignFrameDeclsAndLayouts entryStk setU8CalleeBody.layouts
+      (length callerMem.callStack) entry.targetLocal
+  let borrows1 :=
+    match dl.1 with
+    | .nil =>
+      invalidateDerefWriteBorrows entryLocals callerMem.borrows
+        { local_ := 1, projection := [.deref] } [] callerMem.callerLocals
+        entryStk
+    | _ :: _ =>
+      invalidateDerefWriteBorrowsWithLayouts dl.1 dl.2 entryLocals
+        callerMem.borrows { local_ := 1, projection := [.deref] } [] entryStk
+  let mem1 : Memory :=
+    { sEntry.memory with
+      callStack := caller' :: callerMem.callStack
+      borrows := borrows1 }
+  let s1 : MachineState := advanceStmt sEntry entryLocals mem1
+  let retLocals : List LocalSlot :=
+    [.init .unit, .init (.ptr ptrVal ptrSz), .init (.scalar ⟨v, 1⟩)]
+  have hStep1 :
+      v2026Step rootBody s1 =
+        .step (advanceStmt s1 retLocals
+          { mem1 with
+            borrows := invalidateConflictingBorrows mem1.borrows 0 .none
+              (length (caller' :: callerMem.callStack)) }) := by
+    have hProts1 : mem1.activeProtectors = [] := hProts
+    have hRv1 :
+        evalRvalue s1.frame.locals
+            (.use (.constant { ty := testUnitTy, val := .zeroSized }))
+            s1.memory setU8CalleeBody.localDecls setU8CalleeBody.layouts =
+          .ok .unit entryLocals s1.memory := rfl
+    have hNoProt1 :
+        hasProtectedWriteConflict mem1.borrows mem1.activeProtectors 0 .none
+          .nil 0 0 (length mem1.callStack) = false := by
+      rw [hProts1]
+      exact hasProtectedWriteConflict_nil_prots _
+    exact v2026Step_assign_local (rootBody := rootBody)
+      (curBody := setU8CalleeBody) rfl rfl rfl rfl rfl hRv1 rfl
+      (fun h => by cases h) rfl hNoProt1
+  let s2 : MachineState :=
+    advanceStmt s1 retLocals
+      { mem1 with
+        borrows := invalidateConflictingBorrows mem1.borrows 0 .none
+          (length (caller' :: callerMem.callStack)) }
+  have hDealloc :
+      hasFrameDeallocProtectorConflict s2.memory.borrows
+        s2.memory.activeProtectors (length (caller' :: callerMem.callStack))
+        (length s2.frame.locals) = false := by
+    change hasFrameDeallocProtectorConflict _ callerMem.activeProtectors _ _ = false
+    rw [hProts]
+    unfold hasFrameDeallocProtectorConflict
+    rfl
+  have hSF : SavedFrameFramedV2026 (fun j => j = targetLoc) caller caller' :=
+    SavedFrameFramedV2026.of_set? hSetT rfl
+  have hFrEntry : FramedMemV2026 (fun _ => False) callerMem sEntry.memory :=
+    FramedMemV2026.of_stack_update (fun _ => False) callerMem callerMem.borrows
+      entryStk (some setU8CalleeBody) callerMem.activeProtectors
+  have hFr1 : FramedMemV2026 (fun _ => False) callerMem mem1 := hFrEntry.trans hFr0
+  have hFrPop :
+      FramedMemV2026 (fun _ => False) callerMem
+        (popCalleeFrameV2026 s2 caller' callerMem.callStack) :=
+    hFr1.trans
+      (FramedMemV2026.of_stack_update (fun _ => False) mem1 _
+        callerMem.callStack (some caller'.callerBody)
+        (restoreCallerProtectors caller'))
+  have hStop :
+      CalleeReturnsMutV2026 setU8CalleeBody
+        (setU8Post targetLoc [.ptr ptrVal ptrSz, .scalar ⟨v, 1⟩] caller callerMem)
+        s2 := by
+    refine ⟨_, .unit, caller', callerMem.callStack, rfl, rfl, rfl, hDiv, rfl,
+      rfl, rfl, rfl, rfl, hDealloc, rfl, ptrVal, ptrSz, v, rfl, hv, rfl, rfl,
+      hSF, seqGet?_set?_eq hSetT, hFrPop, ?_⟩
+    intro tag e _ hDep
+    have hLen : length (caller :: callerMem.callStack) =
+        length callerMem.callStack + 1 := rfl
+    rw [hLen]
+    cases hDep with
+    | inl hLt => exact Nat.ne_of_lt (Nat.lt_trans hLt (Nat.lt_succ_self _))
+    | inr hEq => rw [hEq.1]; exact Nat.ne_of_lt (Nat.lt_succ_self _)
+  exact wpUntilV2026_step_eq hStep0 (wpUntilV2026_step_eq hStep1
+    (wpUntilV2026_stop hStop))
+
+/-- Every fault-free `wpUntilV2026` derivation implies `WlpV2026`. -/
+private theorem wlpV2026_of_wpUntil_noFault {body : CapturedMir}
+    {stop : MachineState → Prop} {post : MirOutcome → Prop} :
+    ∀ {f : Nat} {s : MachineState},
+      wpUntilV2026 body stop post (fun _ => False) f s →
+      WlpV2026 body stop post s
+  | 0, _, h => WlpV2026.stop (wpUntilV2026_zero_iff.mp h)
+  | f + 1, s, h => by
+    rw [wpUntilV2026_succ_iff] at h
+    cases h with
+    | inl hs => exact WlpV2026.stop hs
+    | inr hStep =>
+      refine WlpV2026.of_step ?_
+      cases hSt : v2026Step body s with
+      | step s' =>
+        rw [hSt] at hStep
+        exact wlpV2026_of_wpUntil_noFault hStep
+      | done o =>
+        rw [hSt] at hStep
+        exact hStep
+      | fault _ =>
+        exact True.intro
+
+/-- Generic partial-correctness `&mut` summary (`CallSummaryAtMutV2026`) for
+`set_u8`, derived directly from `setU8_callSummaryMutBounded` (`[adv Ep2-A2]`). -/
+private theorem setU8_callSummaryAtMut (rootBody : CapturedMir)
+    (targetLoc : Local) (post : MirOutcome → Prop) :
+    CallSummaryAtMutV2026 rootBody setU8CalleeBody
+      (fun args caller callerMem =>
+        caller.isDiverging = false ∧ setU8Pre targetLoc args caller callerMem)
+      (setU8Post targetLoc) post := by
+  intro args callerMem caller restStack ⟨hDiv, hPre⟩ hStk
+  have hWp := setU8_callSummaryMutBounded rootBody targetLoc post
+    (fun _ => False) args callerMem caller restStack hPre hDiv hStk
+  have hWlp := wlpV2026_of_wpUntil_noFault hWp
+  refine WlpV2026.mono (fun _ hs => ?_) (fun _ hp => hp) hWlp
+  obtain ⟨bb, rv, c', r', h1, h2, h3, _, h5, h6, h7, h8, h9, _, _, hR⟩ := hs
+  exact ⟨bb, rv, c', r', h1, h2, h3, h5, h6, h7, h8, h9, fun _ _ _ => hR⟩
+
+private def mutSymS0 (v : Nat) : MachineState :=
+  initMachineStateWithCallees mutSymCallerBody [.scalar ⟨v, 1⟩] [setU8CalleeBody]
+
+/-- **`[adv Ep2-A2]` Genuinely caller-frame-quantified symbolic `&mut` setter
+canary** (total + partial + conjunctive WLP+safety, ZERO hardcoded `mutPopMem`):
+1. `setU8_callSummaryMutBounded` summarizes `fn set_u8(x: &mut u8, val: u8)`
+   ONCE for ALL callers, stacks, target locals, and symbolic `v < 256` via
+   `v2026Step_assign_deref_caller_local_ok`.
+2. Composes that single summary into `mutSymCallerBody` via
+   `wpUntilV2026_call_of_summaryMut_framed` (using `PoppedCallerMemV2026` +
+   `FramedMemV2026` + `SavedFrameFramedV2026` to step the continuation WITHOUT
+   pinning `mem2 = concretePopMem`) for ALL `v < 179`, proving return `v + 77`.
+3. Discharges partial correctness via `WlpV2026.call_of_summaryAtMut` and
+   combines with safety via `execWithinStepsV2026_of_wlp_and_safety`. -/
+theorem callSummaryMut_generic_symbolic_setter_canary (v : Nat)
+    (hv : v < 179) :
+    ExecWithinStepsV2026 mutSymCallerBody [.scalar ⟨v, 1⟩] [setU8CalleeBody]
+      (mirNormalPost (fun r _ => r = .scalar ⟨v + 77, 1⟩)) 13 ∧
+    WlpV2026 mutSymCallerBody (fun _ => False)
+      (mirNormalPost (fun r _ => r = .scalar ⟨v + 77, 1⟩)) (mutSymS0 v) := by
+  have hv256 : v < 256 := Nat.lt_trans hv (by decide)
+  have hvAdd : v + 77 < 256 := Nat.add_lt_add_right hv 77
+  have hBleV : Nat.ble 256 v = false := nat_ble_false_of_lt_test hv256
+  have hBleAdd : Nat.ble 256 (v + 77) = false := nat_ble_false_of_lt_test hvAdd
+  let m0 := (mutSymS0 v).memory
+  let sv : LocalSlot := .init (.scalar ⟨v, 1⟩)
+  let s1v : LocalSlot := .init (.scalar ⟨1, 1⟩)
+  let s77 : LocalSlot := .init (.scalar ⟨77, 1⟩)
+  let s1 := stateV2026 (frameV2026 0 1 [.uninit, sv, .uninit, .dead, .dead, .dead]) m0
+  let s2 := stateV2026 (frameV2026 0 2 [.uninit, sv, s1v, .dead, .dead, .dead]) m0
+  let s3 := stateV2026 (frameV2026 0 3 [.uninit, sv, s1v, .dead, .dead, .uninit]) m0
+  let s4 := stateV2026 (frameV2026 0 4 [.uninit, sv, s1v, .dead, .dead, s77]) m0
+  let s5 := stateV2026 (frameV2026 0 5 [.uninit, sv, s1v, .uninit, .dead, s77]) m0
+  let ptrA : ProvenancePtr := { allocId := 1, offsetBytes := 0 }
+  let entryA : BorrowEntry :=
+    { tag := 1, targetLocal := 2, targetProjection := []
+    , perm := .reservedFrz false
+    , rangeOffset := 0, rangeLen := 0, protector := none, parentTag := none
+    , targetFrameDepth := 0 }
+  let mRef : Memory := { m0 with borrows := [entryA], nextTag := 2 }
+  let s6 := stateV2026
+    (frameV2026 0 6 [.uninit, sv, s1v, .init (.ptr ptrA 8), .dead, s77]) mRef
+  let sCall := stateV2026
+    (frameV2026 0 7 [.uninit, sv, s1v, .init (.ptr ptrA 8), .uninit, s77]) mRef
+  have hPre : StepsToV2026 mutSymCallerBody 7 (mutSymS0 v) sCall :=
+    .step (rfl : v2026Step mutSymCallerBody (mutSymS0 v) = .step s1)
+      (.step (rfl : v2026Step mutSymCallerBody s1 = .step s2)
+        (.step (rfl : v2026Step mutSymCallerBody s2 = .step s3)
+          (.step (rfl : v2026Step mutSymCallerBody s3 = .step s4)
+            (.step (rfl : v2026Step mutSymCallerBody s4 = .step s5)
+              (.step (rfl : v2026Step mutSymCallerBody s5 = .step s6)
+                (.step (rfl : v2026Step mutSymCallerBody s6 = .step sCall)
+                  (.refl sCall)))))))
+  let caller : SavedCallerFrame :=
+    savedCallerV2026 mutSymCallerBody sCall.frame
+      [ .uninit, .init (.scalar ⟨v, 1⟩), .init (.scalar ⟨1, 1⟩), .uninit
+      , .uninit, .init (.scalar ⟨77, 1⟩) ]
+      (testPlace 4) 1 []
+  let args : List Value := [.ptr ptrA 8, .scalar ⟨v, 1⟩]
+  have hCall :
+      v2026Step mutSymCallerBody sCall =
+        .step (calleeEntryFromSavedV2026 setU8CalleeBody args caller [] mRef) :=
+    rfl
+  let targetLocals' : List LocalSlot :=
+    [ .uninit, .init (.scalar ⟨v, 1⟩), .init (.scalar ⟨v, 1⟩), .uninit
+    , .uninit, .init (.scalar ⟨77, 1⟩) ]
+  have hSetT :
+      set? caller.frame.locals 2 (.init (.scalar ⟨v, 1⟩)) =
+        some targetLocals' := rfl
+  have hEvalWrite :
+      evalCallerPlaceWrite
+        [.uninit, .init (.ptr ptrA 8), .init (.scalar ⟨v, 1⟩)]
+        caller.frame.locals mRef.borrows
+        { local_ := 1, projection := [.deref] } (.scalar ⟨v, 1⟩) []
+        setU8CalleeBody.localDecls setU8CalleeBody.layouts [caller] =
+          .ok targetLocals' := rfl
+  have hSetU8Pre : setU8Pre 2 args caller mRef :=
+    ⟨ptrA, 8, entryA, v, .init (.scalar ⟨1, 1⟩), targetLocals', rfl, hv256,
+     rfl, rfl, rfl, rfl, hSetT, rfl, hEvalWrite, rfl, rfl⟩
+  let post : MirOutcome → Prop := mirNormalPost (fun r _ => r = .scalar ⟨v + 77, 1⟩)
+  -- Continuation helper: steps from ANY returned `(locals2, mem2)` using ONLY
+  -- `PoppedCallerMemV2026` + `get? locals2 2 = v` + `get? locals2 5 = 77`
+  -- (NO concrete `mutPopMem` equality!).
+  have hContStep : ∀ (locals2 : List LocalSlot) (mem2 : Memory),
+      PoppedCallerMemV2026 caller [] mem2 →
+      get? locals2 0 = some .uninit →
+      get? locals2 2 = some (.init (.scalar ⟨v, 1⟩)) →
+      get? locals2 5 = some (.init (.scalar ⟨77, 1⟩)) →
+      ∃ locals3,
+        set? locals2 0 (.init (.scalar ⟨v + 77, 1⟩)) = some locals3 ∧
+        v2026Step mutSymCallerBody (stateV2026 (headFrameV2026 1 locals2) mem2) =
+          .step (stateV2026 (frameV2026 1 1 locals3)
+            { mem2 with
+              borrows := invalidateConflictingBorrows mem2.borrows 0 .none 0 }) ∧
+        v2026Step mutSymCallerBody
+            (stateV2026 (frameV2026 1 1 locals3)
+              { mem2 with
+                borrows := invalidateConflictingBorrows mem2.borrows 0 .none 0 }) =
+          .done (.normal (.scalar ⟨v + 77, 1⟩,
+            { mem2 with
+              borrows := disableFrameBorrows
+                (invalidateConflictingBorrows mem2.borrows 0 .none 0) 0
+                (length locals3) })) := by
+    intro locals2 mem2 ⟨hStk2, hAct2, hProts2⟩ hL0 hL2 hL5
+    obtain ⟨locals3, hSet3⟩ := seqSet?_some_of_get? (.init (.scalar ⟨v + 77, 1⟩)) hL0
+    have hCur2 : activeBodyV2026 mutSymCallerBody
+        (stateV2026 (headFrameV2026 1 locals2) mem2) = mutSymCallerBody := by
+      change mem2.activeCallee.getD mutSymCallerBody = mutSymCallerBody
+      rw [hAct2]
+      rfl
+    have hRvAdd :
+        evalRvalue locals2
+            (.binaryOp .addUnchecked (.copy (testPlace 2)) (.copy (testPlace 5)))
+            mem2 mutSymCallerBody.localDecls mutSymCallerBody.layouts =
+          .ok (.scalar ⟨v + 77, 1⟩) locals2 mem2 := by
+      unfold evalRvalue evalOperand
+      dsimp only [testPlace]
+      rw [hL2]
+      dsimp only [readProjectedValue]
+      rw [hL5]
+      dsimp only [readProjectedValue]
+      change (match Nat.ble 256 (v + 77) with
+        | true => RvalueEvalResult.ub
+        | false => RvalueEvalResult.ok (.scalar ⟨v + 77, 1⟩) locals2 mem2) = _
+      rw [hBleAdd]
+    have hNoProt2 :
+        hasProtectedWriteConflict mem2.borrows mem2.activeProtectors 0 .none
+          .nil 0 0 (length mem2.callStack) = false := by
+      rw [hProts2]
+      exact hasProtectedWriteConflict_nil_prots _
+    have hS0 :
+        v2026Step mutSymCallerBody (stateV2026 (headFrameV2026 1 locals2) mem2) =
+          .step (stateV2026 (frameV2026 1 1 locals3)
+            { mem2 with
+              borrows := invalidateConflictingBorrows mem2.borrows 0 .none 0 }) := by
+      have hStep := v2026Step_assign_local (rootBody := mutSymCallerBody)
+        (curBody := mutSymCallerBody)
+        (s := stateV2026 (headFrameV2026 1 locals2) mem2)
+        hCur2 rfl rfl rfl rfl hRvAdd hL0 (fun h => by cases h) hSet3 hNoProt2
+      have hLen0 : length mem2.callStack = 0 := by rw [hStk2]; rfl
+      rw [hLen0] at hStep
+      exact hStep
+    have hCur3 : activeBodyV2026 mutSymCallerBody
+        (stateV2026 (frameV2026 1 1 locals3)
+          { mem2 with
+            borrows := invalidateConflictingBorrows mem2.borrows 0 .none 0 }) =
+        mutSymCallerBody := by
+      change mem2.activeCallee.getD mutSymCallerBody = mutSymCallerBody
+      rw [hAct2]
+      rfl
+    have hDealloc3 :
+        hasFrameDeallocProtectorConflict
+          (invalidateConflictingBorrows mem2.borrows 0 .none 0)
+          mem2.activeProtectors 0 (length locals3) = false := by
+      rw [hProts2]
+      unfold hasFrameDeallocProtectorConflict
+      rfl
+    have hS1 :
+        v2026Step mutSymCallerBody
+            (stateV2026 (frameV2026 1 1 locals3)
+              { mem2 with
+                borrows := invalidateConflictingBorrows mem2.borrows 0 .none 0 }) =
+          .done (.normal (.scalar ⟨v + 77, 1⟩,
+            { mem2 with
+              borrows := disableFrameBorrows
+                (invalidateConflictingBorrows mem2.borrows 0 .none 0) 0
+                (length locals3) })) :=
+      v2026Step_return_ok (rootBody := mutSymCallerBody)
+        (curBody := mutSymCallerBody) hCur3 rfl rfl rfl rfl rfl hStk2
+        (seqGet?_set?_eq hSet3) hDealloc3 rfl
+    exact ⟨locals3, hSet3, hS0, hS1⟩
+  -- Part 1: Total correctness + safety via `setU8_callSummaryMutBounded` and
+  -- `wpUntilV2026_call_of_summaryMut_framed`!
+  have hSum6 :
+      wpUntilOkV2026 mutSymCallerBody (fun _ => False) post 6 sCall := by
+    have hCallSum := setU8_callSummaryMutBounded mutSymCallerBody 2 post
+      (fun _ => False) args mRef caller [] hSetU8Pre rfl rfl
+    refine wpUntilV2026_step_eq hCall
+      (wpUntilV2026_bind (f₁ := 2) (f₂ := 3) (stop := fun _ => False) hCallSum
+        (fun sRet hs => ?_))
+    obtain ⟨bb, retVal, c', r', hAct, hPh, hStk, hDiv, hBB, hSt, hEnd, hTerm,
+      hRet, hProt, hInit, ptrV', ptrS', v', hArgsEq, _, hr', hRvEq, hSF, hGet2,
+      _, _⟩ := hs
+    injection hArgsEq with _ hTl
+    injection hTl with hScV _
+    injection hScV with hScEq
+    injection hScEq with hvEq _
+    subst hvEq
+    subst hr'
+    subst hRvEq
+    have hDstC : c'.destination = caller.destination := by
+      have h := congrArg SavedCallerFrame.destination hSF.1; exact h
+    have hRT : c'.returnTarget = caller.returnTarget := by
+      have h := congrArg SavedCallerFrame.returnTarget hSF.1; exact h
+    have hBodyC : c'.callerBody = caller.callerBody := by
+      have h := congrArg SavedCallerFrame.callerBody hSF.1; exact h
+    have hRP : restoreCallerProtectors c' = restoreCallerProtectors caller := by
+      rw [hSF.1]; rfl
+    have hSlot4 : get? c'.frame.locals 4 = some .uninit := by
+      rw [hSF.2.2 4 (by decide)]; rfl
+    obtain ⟨locals2, hSet4⟩ := seqSet?_some_of_get? (.init .unit) hSlot4
+    have hCurR : activeBodyV2026 mutSymCallerBody sRet = setU8CalleeBody := by
+      change sRet.memory.activeCallee.getD mutSymCallerBody = setU8CalleeBody
+      rw [hAct]; rfl
+    have hDstProj : c'.destination.projection = [] := by rw [hDstC]; rfl
+    have hDstLoc : c'.destination.local_ = 4 := by rw [hDstC]; rfl
+    have hSlot4' : get? c'.frame.locals c'.destination.local_ = some .uninit := by
+      rw [hDstLoc]; exact hSlot4
+    have hSet4' : set? c'.frame.locals c'.destination.local_ (.init .unit) =
+        some locals2 := by
+      rw [hDstLoc]; exact hSet4
+    have hNoConf :
+        hasProtectedWriteConflict
+          (popCalleeFrameV2026 sRet c' []).borrows
+          (restoreCallerProtectors c') c'.destination.local_ .none .nil 0 0 0 =
+          false := by
+      rw [hRP]
+      exact hasProtectedWriteConflict_nil_prots _
+    have ⟨hStepRet, hRetMem⟩ := v2026Step_return_caller_local_ok
+      (rootBody := mutSymCallerBody) hCurR hPh hBB hSt hEnd hTerm hStk hDiv
+      hRet hProt hInit hDstProj hSlot4' (fun h => by cases h) hNoConf hSet4'
+    let popMem := popCalleeFrameV2026 sRet c' []
+    let mem2 : Memory :=
+      { popMem with
+        borrows := invalidateConflictingBorrows popMem.borrows
+          c'.destination.local_ .none 0 }
+    have hPop2 : PoppedCallerMemV2026 caller [] mem2 :=
+      ⟨hRetMem.stackRestored,
+       hRetMem.activeRestored.trans (congrArg some hBodyC),
+       hRetMem.protectorsRestored.trans hRP⟩
+    have hL0 : get? locals2 0 = some .uninit :=
+      (seqGet?_set?_ne hSet4 (by decide)).trans (hSF.2.2 0 (by decide))
+    have hL2 : get? locals2 2 = some (.init (.scalar ⟨v, 1⟩)) :=
+      (seqGet?_set?_ne hSet4 (by decide)).trans hGet2
+    have hL5 : get? locals2 5 = some (.init (.scalar ⟨77, 1⟩)) :=
+      (seqGet?_set?_ne hSet4 (by decide)).trans (hSF.2.2 5 (by decide))
+    obtain ⟨_, _, hAddStep, hDoneStep⟩ := hContStep locals2 mem2 hPop2 hL0 hL2 hL5
+    rw [hRT] at hStepRet
+    exact wpUntilV2026_step_eq hStepRet
+      (wpUntilV2026_step_eq hAddStep (wpUntilV2026_done_eq hDoneStep rfl))
+  -- Also exercise `wpUntilV2026_call_of_summaryMut_framed` directly!
+  have hFramedExist :
+      ∃ F, wpUntilOkV2026 mutSymCallerBody (fun _ => False) post F sCall := by
+    refine wpUntilV2026_call_of_summaryMut_framed (W := fun _ => False)
+      (WL := fun j => j = 2) (lid := 4) (oldSlot := .uninit)
+      (setU8_callSummaryMutBounded mutSymCallerBody 2 post (fun _ => False)).to_summary
+      hSetU8Pre rfl rfl hCall rfl rfl (fun h => by cases h) (by decide)
+      (fun c' r' _ memD hQ => ?_)
+      (fun c' _ _ _ locals2 mem2 hQ _ _ _ _ hPop2 _ _ hGetNe hGetFr => ?_)
+    · obtain ⟨_, _, _, _, _, hr', _, hSF, _, hFr, _⟩ := hQ
+      exact ⟨hr', hSF, hFr, hasProtectedWriteConflict_nil_prots _⟩
+    · obtain ⟨_, _, v', hArgsEq, _, _, _, _, hGet2, _, _⟩ := hQ
+      injection hArgsEq with _ hTl
+      injection hTl with hScV _
+      injection hScV with hScEq
+      injection hScEq with hvEq _
+      subst hvEq
+      have hL0 : get? locals2 0 = some .uninit := hGetFr 0 (by decide) (by decide)
+      have hL2 : get? locals2 2 = some (.init (.scalar ⟨v, 1⟩)) :=
+        (hGetNe 2 (by decide)).trans hGet2
+      have hL5 : get? locals2 5 = some (.init (.scalar ⟨77, 1⟩)) :=
+        hGetFr 5 (by decide) (by decide)
+      obtain ⟨_, _, hAddStep, hDoneStep⟩ := hContStep locals2 mem2 hPop2 hL0 hL2 hL5
+      exact ⟨2, wpUntilV2026_step_eq hAddStep (wpUntilV2026_done_eq hDoneStep rfl)⟩
+  have _ := hFramedExist
+  -- Part 2: Partial correctness via `WlpV2026.call_of_summaryAtMut`!
+  have hWlp :
+      WlpV2026 mutSymCallerBody (fun _ => False) post (mutSymS0 v) := by
+    refine WlpV2026.of_stepsTo hPre ?_
+    refine WlpV2026.call_of_summaryAtMut
+      (setU8_callSummaryAtMut mutSymCallerBody 2 post)
+      ⟨rfl, hSetU8Pre⟩ rfl hCall
+      (fun c' r' retVal memD locals2 mem2 hQ hPopD hW => ?_)
+    obtain ⟨_, _, v', hArgsEq, _, hr', hRvEq, hSF, hGet2, _, _⟩ := hQ
+    injection hArgsEq with _ hTl
+    injection hTl with hScV _
+    injection hScV with hScEq
+    injection hScEq with hvEq _
+    subst hvEq
+    subst hr'
+    subst hRvEq
+    have hDstC : c'.destination = { local_ := 4, projection := [] } := by
+      have h := congrArg SavedCallerFrame.destination hSF.1; exact h
+    have hRT : c'.returnTarget = 1 := by
+      have h := congrArg SavedCallerFrame.returnTarget hSF.1; exact h
+    have hBodyC : c'.callerBody = mutSymCallerBody := by
+      have h := congrArg SavedCallerFrame.callerBody hSF.1; exact h
+    have hRP : restoreCallerProtectors c' = [] := by
+      rw [hSF.1]; rfl
+    have hSlot4 : get? c'.frame.locals 4 = some .uninit := by
+      rw [hSF.2.2 4 (by decide)]; rfl
+    obtain ⟨locExp, hSetExp⟩ := seqSet?_some_of_get? (.init .unit) hSlot4
+    have hNoConfD :
+        hasProtectedWriteConflict memD.borrows memD.activeProtectors 4 .none
+          .nil 0 0 (length memD.callStack) = false := by
+      rw [hPopD.2.2, hRP]
+      exact hasProtectedWriteConflict_nil_prots _
+    rw [hDstC] at hW
+    have hWExp := writeReturnDestination_local_ok
+      (decls := c'.callerBody.localDecls) (layouts := c'.callerBody.layouts)
+      hSlot4 (fun h => by cases h) hNoConfD hSetExp
+    rw [hWExp] at hW
+    injection hW with hLocEq hMemEq
+    subst hLocEq
+    subst hMemEq
+    have hPop2 : PoppedCallerMemV2026 caller []
+        { memD with
+          borrows := invalidateConflictingBorrows memD.borrows 4 .none
+            (length memD.callStack) } :=
+      ⟨hPopD.1, hPopD.2.1.trans (congrArg some hBodyC),
+       hPopD.2.2.trans hRP⟩
+    have hL0 : get? locExp 0 = some .uninit :=
+      (seqGet?_set?_ne hSetExp (by decide)).trans (hSF.2.2 0 (by decide))
+    have hL2 : get? locExp 2 = some (.init (.scalar ⟨v, 1⟩)) :=
+      (seqGet?_set?_ne hSetExp (by decide)).trans hGet2
+    have hL5 : get? locExp 5 = some (.init (.scalar ⟨77, 1⟩)) :=
+      (seqGet?_set?_ne hSetExp (by decide)).trans (hSF.2.2 5 (by decide))
+    obtain ⟨_, _, hAddStep, hDoneStep⟩ := hContStep locExp _ hPop2 hL0 hL2 hL5
+    rw [hRT]
+    exact WlpV2026.step_eq hAddStep (WlpV2026.done_eq hDoneStep rfl)
+  -- Part 3: Conjunctive WLP + safety (`execWithinStepsV2026_of_wlp_and_safety`)!
+  have hSafety :
+      ExecWithinStepsV2026 mutSymCallerBody [.scalar ⟨v, 1⟩] [setU8CalleeBody]
+        (fun _ => True) 13 :=
+    reachesDoneWithinV2026_of_stepsTo hPre
+      (wpUntilOkV2026_false_iff_reachesDoneWithinV2026.mp
+        (wpUntilV2026_mono (fun _ h => h) (fun _ _ => True.intro)
+          (fun _ h => h) hSum6))
+  have hConj :
+      ExecWithinStepsV2026 mutSymCallerBody [.scalar ⟨v, 1⟩] [setU8CalleeBody]
+        post 13 :=
+    execWithinStepsV2026_of_wlp_and_safety hSafety hWlp
+  exact ⟨hConj, hWlp⟩
 
 /-! ## Section 4: `Anneal.MirWp.ReturnMemAndLeBytesV2026` Canaries -/
 
@@ -2918,6 +3551,268 @@ theorem returnMem_framedMem_exposed_and_unwind_rejected :
     exact ⟨FramedMemV2026.of_recordExposedAllocId (fun _ => False) m aid,
       fun h5 => isExposedAllocId_recordExposedAllocId m.exposedAllocIds aid 5 h5⟩
 
+/-! ### `[adv Ep2-A2]` Projected-Field Return Destination (`ReturnMemFieldV2026`) -/
+
+private def testPairU8Layout : TypeLayout :=
+  { size := { bytes := 2 }
+    align := { bytes := 1 }
+    backendRepr := .memory
+    fields := .arbitrary [{ bytes := 0 }, { bytes := 1 }] [0, 1]
+    fieldLayouts := [0, 0]
+    variants := .single 0
+    isUninhabited := false }
+
+private def projFieldLayouts : LayoutTable :=
+  { pointerBits := 64
+    isLittleEndian := true
+    entries := [testU8Layout, testUnitLayout, testU32Layout, testPairU8Layout] }
+
+private def testPairU8Ty : Ty :=
+  { kind := .tuple [.uint .u8, .uint .u8], layoutIdx := 3 }
+
+/-- `fn proj_field_caller(n: u8) -> u8 { let mut pair: (u8, u8) = (0, 99);
+let sib: u8 = 42; pair.0 = bump(n); (pair.0 + pair.1) + sib }`, calling into
+the projected field destination `pair.0` (`[.field 0 testU8Ty]`). -/
+private def projFieldCallerBody : CapturedMir :=
+  { defPath := "test::proj_field_caller"
+    phase := .runtimePostCleanup
+    role := .subject
+    argCount := 1
+    localDecls :=
+      [ testDecl "_0", testDecl "n", testDecl "pair" testPairU8Ty
+      , testDecl "sib", testDecl "tmp" ]
+    basicBlocks :=
+      [ { statements :=
+            [ testStmt (.storageLive 2)
+            , testStmt (.assign (testPlace 2)
+                (.aggregate .tuple [testConstU8 0, testConstU8 99]))
+            , testStmt (.storageLive 3)
+            , testStmt (.assign (testPlace 3) (.use (testConstU8 42))) ]
+          terminator :=
+            testTerm (.call
+              (.constant
+                { ty := { kind := .fnDef "test::bump" [], layoutIdx := 1 }
+                  val := .zeroSized })
+              [.copy (testPlace 1)]
+              { local_ := 2, projection := [.field 0 testU8Ty] } (some 1)
+              .continue_)
+          isCleanup := false }
+      , { statements :=
+            [ testStmt (.storageLive 4)
+            , testStmt (.assign (testPlace 4)
+                (.binaryOp .addUnchecked
+                  (.copy { local_ := 2, projection := [.field 0 testU8Ty] })
+                  (.copy { local_ := 2, projection := [.field 1 testU8Ty] })))
+            , testStmt (.assign (testPlace 0)
+                (.binaryOp .addUnchecked (.copy (testPlace 4))
+                  (.copy (testPlace 3)))) ]
+          terminator := testTerm .return_
+          isCleanup := false } ]
+    fnAbi := testFnAbi
+    layouts := projFieldLayouts
+    allocations := [allocWritable, allocUntouched] }
+
+/-- **`[adv Ep2-A2]` Projected-field return-slot isolation canary**
+(`wpUntilV2026_call_framed_field` + unguarded `ReturnMemFieldV2026`): calls
+`bump(n)` directly into `pair.0` (`destination.projection = [.field 0 u8]`) for
+ALL `n < 114`, certifying `pair.0 = n + 1`, sibling field `pair.1 = 99`
+preserved, sibling local `sib = 42` preserved, untouched global
+`allocUntouched` preserved, and final return value `n + 142`. -/
+theorem returnMem_projected_field_destination_canary (n : Nat) (hn : n < 114) :
+    ∃ bound, ExecWithinStepsV2026 projFieldCallerBody [.scalar ⟨n, 1⟩]
+      [bumpCalleeBody]
+      (mirNormalPost (fun r m =>
+        r = .scalar ⟨n + 142, 1⟩ ∧
+        lookupGlobalAlloc m.globals 2 = some allocUntouched)) bound := by
+  have hLt255 : n < 255 := Nat.lt_trans hn (by decide)
+  have hAdd1 : (n + 1) + 99 < 256 := by
+    rw [Nat.add_assoc]
+    exact Nat.lt_trans (Nat.add_lt_add_right hn 100) (by decide)
+  have hAdd2 : ((n + 1) + 99) + 42 < 256 := by
+    rw [Nat.add_assoc, Nat.add_assoc]
+    exact Nat.add_lt_add_right hn 142
+  have hBle1 : Nat.ble 256 ((n + 1) + 99) = false := nat_ble_false_of_lt_test hAdd1
+  have hBle2 : Nat.ble 256 (((n + 1) + 99) + 42) = false :=
+    nat_ble_false_of_lt_test hAdd2
+  let s0 := initMachineStateWithCallees projFieldCallerBody [.scalar ⟨n, 1⟩]
+    [bumpCalleeBody]
+  let m0 := s0.memory
+  let pairInit : Value := .aggregate 0 [.scalar ⟨0, 1⟩, .scalar ⟨99, 1⟩]
+  let sn : LocalSlot := .init (.scalar ⟨n, 1⟩)
+  let s1 := stateV2026 (frameV2026 0 1 [.uninit, sn, .uninit, .dead, .dead]) m0
+  let s2 := stateV2026 (frameV2026 0 2 [.uninit, sn, .init pairInit, .dead, .dead]) m0
+  let s3 := stateV2026 (frameV2026 0 3 [.uninit, sn, .init pairInit, .uninit, .dead]) m0
+  let sCall := stateV2026
+    (frameV2026 0 4 [.uninit, sn, .init pairInit, .init (.scalar ⟨42, 1⟩), .dead]) m0
+  have hPre : StepsToV2026 projFieldCallerBody 4 s0 sCall :=
+    .step (rfl : v2026Step projFieldCallerBody s0 = .step s1)
+      (.step (rfl : v2026Step projFieldCallerBody s1 = .step s2)
+        (.step (rfl : v2026Step projFieldCallerBody s2 = .step s3)
+          (.step (rfl : v2026Step projFieldCallerBody s3 = .step sCall)
+            (.refl sCall))))
+  let caller : SavedCallerFrame :=
+    savedCallerV2026 projFieldCallerBody sCall.frame sCall.frame.locals
+      { local_ := 2, projection := [.field 0 testU8Ty] } 1 []
+  have hCall :
+      v2026Step projFieldCallerBody sCall =
+        .step (calleeEntryFromSavedV2026 bumpCalleeBody [.scalar ⟨n, 1⟩]
+          caller [] m0) := rfl
+  let post : MirOutcome → Prop :=
+    mirNormalPost (fun r m =>
+      r = .scalar ⟨n + 142, 1⟩ ∧
+      lookupGlobalAlloc m.globals 2 = some allocUntouched)
+  have hSum :=
+    bump_callSummaryBounded projFieldCallerBody [.scalar ⟨n, 1⟩] m0 caller []
+      ⟨⟨n, hLt255, rfl⟩, rfl, rfl⟩ rfl rfl
+  have hSumPost :
+      ∃ f, wpUntilV2026 projFieldCallerBody
+        (CalleeReturnsV2026 bumpCalleeBody caller []
+          (fun r memD =>
+            r = .scalar ⟨n + 1, 1⟩ ∧
+            FramedMemV2026 (fun aid => aid = 1) m0 memD ∧
+            memD.borrows = [] ∧ memD.globals = m0.globals))
+        post (fun _ => False) f
+        (calleeEntryFromSavedV2026 bumpCalleeBody [.scalar ⟨n, 1⟩]
+          caller [] m0) := by
+    refine ⟨1, wpUntilV2026_mono (fun _ hs => ?_) (fun _ h => False.elim h)
+      (fun _ h => False.elim h) hSum⟩
+    obtain ⟨bb, rv, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, n', _, hEq,
+      hRv, hFr, hBor, hGl, _⟩ := hs
+    injection hEq with hV _
+    injection hV with hSc
+    injection hSc with hnEq _
+    subst hnEq
+    exact ⟨bb, rv, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11,
+      hRv, hFr, hBor, hGl⟩
+  have hWp :
+      ∃ F, wpUntilOkV2026 projFieldCallerBody (fun _ => False) post F sCall := by
+    refine wpUntilV2026_call_framed_field (W := fun aid => aid = 1)
+      (lid := 2) (vIdx := 0) (oldFields := [.scalar ⟨0, 1⟩, .scalar ⟨99, 1⟩])
+      (fIdx := 0) (fTy := testU8Ty) (oldFieldVal := .scalar ⟨0, 1⟩)
+      hCall rfl rfl rfl rfl hSumPost
+      (fun _ memD hR => ⟨hR.2.1, by rw [hR.2.2.1]; rfl⟩)
+      (fun retVal _ memD newFields locals2 mem2 hR hMem2 hFr2 hRetField
+        hPop2 hSetF hSetL => ?_)
+    obtain ⟨hRetVal, _, hBorD, _⟩ := hR
+    subst hRetVal
+    -- Unguarded `ReturnMemFieldV2026` guarantees exact updated field + sibling
+    -- field + sibling local + untouched global allocation!
+    have hField0 : get? newFields 0 = some (.scalar ⟨n + 1, 1⟩) :=
+      hRetField.fieldWritten
+    have hField1 : get? newFields 1 = some (.scalar ⟨99, 1⟩) :=
+      hRetField.siblingFieldsPreserved 1 (by decide)
+    have hNewFieldsEq : newFields = [.scalar ⟨n + 1, 1⟩, .scalar ⟨99, 1⟩] := by
+      injection hSetF with hEq; exact hEq.symm
+    have hSib3 : get? locals2 3 = some (.init (.scalar ⟨42, 1⟩)) :=
+      hRetField.otherLocalsPreserved 3 (by change 3 ≠ 2; decide)
+    have hLoc2Eq :
+        locals2 =
+          [ .uninit, .init (.scalar ⟨n, 1⟩)
+          , .init (.aggregate 0 [.scalar ⟨n + 1, 1⟩, .scalar ⟨99, 1⟩])
+          , .init (.scalar ⟨42, 1⟩), .dead ] := by
+      rw [hNewFieldsEq] at hSetL
+      injection hSetL with hEq
+      exact hEq.symm
+    have _ : _ ∧ _ ∧ _ := ⟨hField0, hField1, hSib3⟩
+    have hGlob2 : lookupGlobalAlloc mem2.globals 2 = some allocUntouched :=
+      hFr2.globalsFrame 2 allocUntouched rfl (by decide)
+    have hBor2 : mem2.borrows = [] := by rw [hMem2, hBorD]; rfl
+    have hCur2 : activeBodyV2026 projFieldCallerBody
+        (stateV2026 (headFrameV2026 1 locals2) mem2) = projFieldCallerBody := by
+      change mem2.activeCallee.getD projFieldCallerBody = projFieldCallerBody
+      rw [hPop2.2.1]; rfl
+    let l1 : List LocalSlot :=
+      [ .uninit, .init (.scalar ⟨n, 1⟩)
+      , .init (.aggregate 0 [.scalar ⟨n + 1, 1⟩, .scalar ⟨99, 1⟩])
+      , .init (.scalar ⟨42, 1⟩), .uninit ]
+    let l2 : List LocalSlot :=
+      [ .uninit, .init (.scalar ⟨n, 1⟩)
+      , .init (.aggregate 0 [.scalar ⟨n + 1, 1⟩, .scalar ⟨99, 1⟩])
+      , .init (.scalar ⟨42, 1⟩), .init (.scalar ⟨(n + 1) + 99, 1⟩) ]
+    let l3 : List LocalSlot :=
+      [ .init (.scalar ⟨((n + 1) + 99) + 42, 1⟩), .init (.scalar ⟨n, 1⟩)
+      , .init (.aggregate 0 [.scalar ⟨n + 1, 1⟩, .scalar ⟨99, 1⟩])
+      , .init (.scalar ⟨42, 1⟩), .init (.scalar ⟨(n + 1) + 99, 1⟩) ]
+    have hStepSL :
+        v2026Step projFieldCallerBody (stateV2026 (headFrameV2026 1 locals2) mem2) =
+          .step (stateV2026 (frameV2026 1 1 l1) mem2) := by
+      rw [hLoc2Eq]
+      have hSL := v2026Step_storageLive (rootBody := projFieldCallerBody)
+        (curBody := projFieldCallerBody)
+        (s := stateV2026 (headFrameV2026 1
+          [ .uninit, .init (.scalar ⟨n, 1⟩)
+          , .init (.aggregate 0 [.scalar ⟨n + 1, 1⟩, .scalar ⟨99, 1⟩])
+          , .init (.scalar ⟨42, 1⟩), .dead ]) mem2)
+        (by rw [← hLoc2Eq]; exact hCur2) rfl rfl rfl rfl rfl rfl
+        (by rw [hBor2]; rfl)
+      have hDis : disableLocalBorrows mem2.borrows 4 (length mem2.callStack) =
+          mem2.borrows := by rw [hBor2]; rfl
+      rw [hDis] at hSL
+      exact hSL
+    have hStepAdd1 :
+        v2026Step projFieldCallerBody (stateV2026 (frameV2026 1 1 l1) mem2) =
+          .step (stateV2026 (frameV2026 1 2 l2) mem2) := by
+      have hRv1 :
+          evalRvalue l1
+              (.binaryOp .addUnchecked
+                (.copy { local_ := 2, projection := [.field 0 testU8Ty] })
+                (.copy { local_ := 2, projection := [.field 1 testU8Ty] }))
+              mem2 projFieldCallerBody.localDecls projFieldCallerBody.layouts =
+            .ok (.scalar ⟨(n + 1) + 99, 1⟩) l1 mem2 := by
+        change (match Nat.ble 256 ((n + 1) + 99) with
+          | true => RvalueEvalResult.ub
+          | false => RvalueEvalResult.ok (.scalar ⟨(n + 1) + 99, 1⟩) l1 mem2) = _
+        rw [hBle1]
+      have hAs := v2026Step_assign_local (rootBody := projFieldCallerBody)
+        (curBody := projFieldCallerBody)
+        (s := stateV2026 (frameV2026 1 1 l1) mem2)
+        (by change mem2.activeCallee.getD projFieldCallerBody = _; rw [hPop2.2.1]; rfl)
+        rfl rfl rfl rfl hRv1 rfl (fun h => by cases h) rfl
+        (by rw [hPop2.2.2]; exact hasProtectedWriteConflict_nil_prots _)
+      have hInv : invalidateConflictingBorrows mem2.borrows 4 .none
+          (length mem2.callStack) = mem2.borrows := by rw [hBor2]; rfl
+      rw [hInv] at hAs
+      exact hAs
+    have hStepAdd2 :
+        v2026Step projFieldCallerBody (stateV2026 (frameV2026 1 2 l2) mem2) =
+          .step (stateV2026 (frameV2026 1 3 l3) mem2) := by
+      have hRv2 :
+          evalRvalue l2
+              (.binaryOp .addUnchecked (.copy (testPlace 4)) (.copy (testPlace 3)))
+              mem2 projFieldCallerBody.localDecls projFieldCallerBody.layouts =
+            .ok (.scalar ⟨((n + 1) + 99) + 42, 1⟩) l2 mem2 := by
+        change (match Nat.ble 256 (((n + 1) + 99) + 42) with
+          | true => RvalueEvalResult.ub
+          | false => RvalueEvalResult.ok (.scalar ⟨((n + 1) + 99) + 42, 1⟩) l2 mem2) = _
+        rw [hBle2]
+      have hAs := v2026Step_assign_local (rootBody := projFieldCallerBody)
+        (curBody := projFieldCallerBody)
+        (s := stateV2026 (frameV2026 1 2 l2) mem2)
+        (by change mem2.activeCallee.getD projFieldCallerBody = _; rw [hPop2.2.1]; rfl)
+        rfl rfl rfl rfl hRv2 rfl (fun h => by cases h) rfl
+        (by rw [hPop2.2.2]; exact hasProtectedWriteConflict_nil_prots _)
+      have hInv : invalidateConflictingBorrows mem2.borrows 0 .none
+          (length mem2.callStack) = mem2.borrows := by rw [hBor2]; rfl
+      rw [hInv] at hAs
+      exact hAs
+    have hStepRet :
+        v2026Step projFieldCallerBody (stateV2026 (frameV2026 1 3 l3) mem2) =
+          .done (.normal (.scalar ⟨((n + 1) + 99) + 42, 1⟩,
+            { mem2 with borrows := disableFrameBorrows mem2.borrows 0 (length l3) })) :=
+      v2026Step_return_ok (rootBody := projFieldCallerBody)
+        (curBody := projFieldCallerBody)
+        (by change mem2.activeCallee.getD projFieldCallerBody = _; rw [hPop2.2.1]; rfl)
+        rfl rfl rfl rfl rfl hPop2.1 rfl
+        (by rw [hPop2.2.2]; unfold hasFrameDeallocProtectorConflict; rfl) rfl
+    have hArith : ((n + 1) + 99) + 42 = n + 142 := by
+      rw [Nat.add_assoc, Nat.add_assoc]
+    refine ⟨4, wpUntilV2026_step_eq hStepSL (wpUntilV2026_step_eq hStepAdd1
+      (wpUntilV2026_step_eq hStepAdd2 (wpUntilV2026_done_eq hStepRet ?_)))⟩
+    exact ⟨by rw [hArith], hGlob2⟩
+  obtain ⟨F, hF⟩ := hWp
+  exact ⟨4 + F, reachesDoneWithinV2026_of_stepsTo hPre
+    (wpUntilOkV2026_false_iff_reachesDoneWithinV2026.mp hF)⟩
+
 /-! ## Section 5: Exhaustive 4-Module + Test-Module `.olean` Meta-Audit
 
 `[adv Ep2-B1]` hardening of the trailing meta-audit:
@@ -3164,8 +4059,23 @@ def heartbeatViolations (hb : String) : List String → List String
   | [a] => if a == hb then [s!"dangling {hb}"] else []
   | [] => []
 
+/-- Whitespace-separated words keeping `.` inside dotted module names so
+`import Init.Prelude` is `["import", "Init.Prelude"]` while `import\nInit` is
+`["import", "Init"]`. -/
+def dottedWords (s : String) : List String :=
+  (s.splitToList (fun c => !(isTokChar c || c == '.'))).filter
+    (fun t => !t.isEmpty)
+
+/-- Reject direct `import Init` even when split across lines (`import\nInit`)
+without falsely flagging `import Init.Prelude`. -/
+def hasDirectImportInit : List String → Bool
+  | "import" :: b :: rest =>
+    if b == "In" ++ "it" then true else hasDirectImportInit (b :: rest)
+  | _ :: rest => hasDirectImportInit rest
+  | [] => false
+
 /-- Pure text-gate evaluator over source text (shared by file gate and
-self-test). -/
+self-test, `[adv Ep2-A2]` cross-line token-stream hardened). -/
 def textGateSrc (path : String) (src : String) (requirePrelude : Bool) :
     List String := Id.run do
   let mut bad : List String := []
@@ -3175,13 +4085,16 @@ def textGateSrc (path : String) (src : String) (requirePrelude : Bool) :
     let cols := (l.toList.filter (· != '\r')).length
     if cols > 100 then
       bad := s!"{path}:{ln}: {cols} cols > 100" :: bad
+  let stripped := stripCode src
   let hb := "maxHeart" ++ "beats"
   ln := 0
   let mut sawPrelude := false
   let mut sawCode := false
-  for l in (stripCode src).splitOn "\n" do
+  let mut allToks : List String := []
+  for l in stripped.splitOn "\n" do
     ln := ln + 1
     let ts := tokens l
+    allToks := allToks ++ ts
     if !sawCode && !ts.isEmpty then
       sawCode := true
       sawPrelude := ts == ["prelude"]
@@ -3197,6 +4110,15 @@ def textGateSrc (path : String) (src : String) (requirePrelude : Bool) :
         bad := s!"{path}:{ln}: forbidden token `{t}`" :: bad
     for v in forbiddenModifierDecls ts ++ heartbeatViolations hb ts do
       bad := s!"{path}:{ln}: {v}" :: bad
+  -- Whole-file flattened token-stream checks catch cross-line bypasses
+  -- (`partial\ndef`, `public\nimport`, `import\nInit`, `maxHeartbeats\n9000`,
+  -- `@[\n  expose\n]`).
+  if hasExposeAttr stripped then
+    bad := s!"{path}: cross-line forbidden `@[expose]` attribute" :: bad
+  if hasDirectImportInit (dottedWords stripped) then
+    bad := s!"{path}: cross-line direct `import Init`" :: bad
+  for v in forbiddenModifierDecls allToks ++ heartbeatViolations hb allToks do
+    bad := s!"{path}: cross-line {v}" :: bad
   if requirePrelude && !sawPrelude then
     bad := s!"{path}: first code token is not `prelude`" :: bad
   return bad
@@ -3253,7 +4175,8 @@ run_cmd do
   let vPrime := textGateSrc "sim" primeSrc false
   if vPrime.isEmpty then
     throwError m!"[self-test] stripCode swallowed token between primes!"
-  let cleanPrimes := "prelude\ndef f (a' b' : Nat) (c : Char) := (c == 'x', a' + b')"
+  let cleanPrimes :=
+    "prelude\ndef f (a' b' : Nat) (c : Char) := (c == 'x', c == '\"', a' + b')"
   let vClean := textGateSrc "sim" cleanPrimes true
   if !vClean.isEmpty then
     throwError m!"[self-test] textGateSrc spuriously flagged clean primes: {vClean}"
@@ -3265,7 +4188,13 @@ run_cmd do
     , ("@[inline, " ++ "exp" ++ "ose] def f := 1", "expose")
     , ("par" ++ "tial private def f := 1", "par" ++ "tial")
     , ("unsa" ++ "fe protected def f := 1", "unsa" ++ "fe")
-    , ("set_option " ++ "maxHeart" ++ "beats 9000", "9000 > 5000") ]
+    , ("set_option " ++ "maxHeart" ++ "beats 9000", "9000 > 5000")
+    , ("par" ++ "tial\ndef sneaky := 1", "par" ++ "tial")
+    , ("pub" ++ "lic\nimport Foo", "public " ++ "import")
+    , ("pub" ++ "lic\nsection", "public " ++ "section")
+    , ("import\n" ++ "In" ++ "it", "import Init")
+    , ("set_option " ++ "maxHeart" ++ "beats\n9000", "9000 > 5000")
+    , ("@[\n  " ++ "exp" ++ "ose\n] def f := 1", "expose") ]
   for (snippet, needle) in cases435 do
     let vs := textGateSrc "sim" snippet false
     if !(vs.any (fun s => hasSubStr s needle)) then
@@ -3322,6 +4251,7 @@ run_cmd do
     , ``loopInv_negative_diverging_and_forged_summary_refuted
     , ``callSummary_mut_arg_callee_refutes_pinned_checkpoint
     , ``callSummary_mut_arg_callee_framed_canary
+    , ``callSummaryMut_generic_symbolic_setter_canary
     , ``returnMem_leBytes_u16_u32_u64_symbolic
     , ``returnMem_leBytes_edge_cases
     , ``returnMem_leBytes_wrap_and_width_edges
@@ -3332,7 +4262,8 @@ run_cmd do
     , ``markerCrate_nested_callee_with_live_caller_borrow
     , ``returnMem_stepShield_and_framedMem_canaries
     , ``returnMem_framedMem_callerLocals_write_rejected
-    , ``returnMem_framedMem_exposed_and_unwind_rejected ]
+    , ``returnMem_framedMem_exposed_and_unwind_rejected
+    , ``returnMem_projected_field_destination_canary ]
   let env ← getEnv
   for n in required do
     match env.find? n with
@@ -3355,7 +4286,15 @@ run_cmd do
     , `v2026Step_return_ok, `FramedMemV2026, `FramedMemV2026.refl
     , `FramedMemV2026.trans, `FramedMemV2026.to_memFrameExtV2026
     , `FramedMemV2026.of_recordExposedAllocId
-    , `BorrowsDisjointFromDepthV2026, `ReturnMemV2026 ].map (rm ++ ·) ++
+    , `BorrowsDisjointFromDepthV2026, `ReturnMemV2026
+    , `seqGet?_ext, `seqLength_set?, `seqSet?_cons_zero
+    , `lookupBorrow_invalidateConflictingBorrowsAtProj_disjoint
+    , `writeReturnDestination_proj_field_ok, `ReturnMemFieldV2026
+    , `v2026Step_return_caller_proj_field_ok
+    , `activeFrameSlot?_foreign_none, `savedFrameAtDepth?_top
+    , `foreignFrameTarget?_top, `evalPlaceWrite_foreign_deref_ub
+    , `foreignFrameDerefWrite_caller_ok, `evalCallerPlaceWrite_untyped_deref_ok
+    , `v2026Step_assign_deref_caller_local_ok ].map (rm ++ ·) ++
     [ `encodeLittleEndianBytes_eq_map_toLeBytes
     , `decodeLittleEndianBytes_eq_fromLeBytes
     , `decodeLittleEndianBytes_mixed_prov, `decodeScalarBytes_signed_indep
@@ -3399,8 +4338,17 @@ run_cmd do
     , `mirWpConverges_of_wlp_and_safety
     , `callSummaryBounded_of_canonicalUnitMarkerV2026
     , `CalleeReturnsMutV2026, `CalleeReturnsV2026.to_mut, `SavedFrameFramedV2026
-    , `CallSummaryMutV2026, `CallSummaryV2026.to_mut, `wpUntilV2026_call_mut
-    , `wpUntilV2026_call_of_summaryMut, `wpUntilV2026_call_mut_framed
+    , `SavedFrameFramedV2026.trans, `SavedFrameFramedV2026.of_set?
+    , `CallSummaryMutV2026, `CallSummaryMutV2026.mono
+    , `CallSummaryMutBoundedV2026, `CallSummaryV2026.to_mut
+    , `wpUntilV2026_call_mut, `wpUntilV2026_call_of_summaryMut
+    , `wpUntilV2026_call_mut_framed, `wpUntilV2026_call_of_summaryMut_framed
+    , `wpUntilV2026_call_framed_field
+    , `CalleeAtReturnMutV2026, `CalleeAtReturnV2026.to_mut
+    , `CallSummaryWlpMutV2026, `CallSummaryAtMutV2026
+    , `CallSummaryAtV2026.to_mut, `WlpV2026.returnToMut
+    , `WlpV2026.returnToAtMut, `WlpV2026.call_mut
+    , `WlpV2026.call_of_summaryMut, `WlpV2026.call_of_summaryAtMut
     , `callSummaryBounded_of_canonicalUnitMarker_with_borrowsV2026 ].map (li ++ ·)
   let env ← getEnv
   let missing := required.filter (fun n => !env.contains n)
