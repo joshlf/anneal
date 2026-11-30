@@ -588,43 +588,59 @@ def getAppArgsConsumeMData : Expr → List Expr
   | .app f a => a :: getAppArgsConsumeMData f
   | _ => []
 
+/-- Bounded head reduction of an `Expr.proj` scrutinee or `let` value: peels
+`mdata` (also inside the application spine), substitutes `let`, and beta-reduces
+a lambda head. One recursive call per step, so the work is linear in `fuel`. -/
 def whnfProjScrut : Nat → Expr → Expr
   | 0, e => e
   | fuel + 1, e =>
     match e with
     | .mdata _ b => whnfProjScrut fuel b
     | .letE _ _ v b _ => whnfProjScrut fuel (b.instantiate1 v)
-    | .app f a =>
-      match whnfProjScrut fuel f with
-      | .lam _ _ b _ => whnfProjScrut fuel (b.instantiate1 a)
-      | f' => .app f' a
+    | .app .. =>
+      let h := getAppFnConsumeMData e
+      let args := (getAppArgsConsumeMData e).reverse.toArray
+      match h with
+      | .lam .. => whnfProjScrut fuel (h.beta args)
+      | .letE _ _ v b _ => whnfProjScrut fuel (mkAppN (b.instantiate1 v) args)
+      | _ => mkAppN h args
     | _ => e
 
-def checkLetBoundCtorProj (sv : ConstructorVal) (ctorName : Name) : Nat → Nat → Expr → Array String → Array String
-  | 0, _, _, acc => acc
-  | fuel + 1, depth, e, acc =>
-    match e with
-    | .proj s _ scrut =>
-      let acc :=
-        match whnfProjScrut 16 scrut with
-        | .bvar k =>
+/-- Shared per-declaration budget for `let`-bound constructor projection walks.
+-/
+def letProjBudget : Nat := 4000000
+
+/-- Projections of the `let`-bound variable (`bvar` at the binder depth) inside
+`body` whose structure differs from the bound constructor's inductive.
+Memoized on (subterm, depth), pruned by the cached loose-bvar range, and bounded
+by a shared `budget`; returns the issues and the remaining budget, or `none` on
+exhaustion so callers fail closed. -/
+def letBoundCtorProjIssues (sv : ConstructorVal) (ctorName : Name) (body : Expr)
+    (budget : Nat) : Option (Array String × Nat) := Id.run do
+  let mut seen : Std.HashSet (Expr × Nat) := {}
+  let mut stack : List (Expr × Nat) := [(body, 0)]
+  let mut acc : Array String := #[]
+  let mut left := budget
+  while left > 0 do
+    match stack with
+    | [] => break
+    | (e, depth) :: rest =>
+      stack := rest
+      left := left - 1
+      if e.looseBVarRange ≤ depth || seen.contains (e, depth) then continue
+      seen := seen.insert (e, depth)
+      match e with
+      | .proj s _ scrut =>
+        if let .bvar k := whnfProjScrut 16 scrut then
           if k == depth && sv.induct != s then
-            acc.push s!"projection of {s} applied to let-bound constructor {ctorName} of {sv.induct}"
-          else acc
-        | _ => acc
-      checkLetBoundCtorProj sv ctorName fuel depth scrut acc
-    | .mdata _ b => checkLetBoundCtorProj sv ctorName fuel depth b acc
-    | .app f a =>
-      let acc := checkLetBoundCtorProj sv ctorName fuel depth f acc
-      checkLetBoundCtorProj sv ctorName fuel depth a acc
-    | .lam _ t b _ | .forallE _ t b _ =>
-      let acc := checkLetBoundCtorProj sv ctorName fuel depth t acc
-      checkLetBoundCtorProj sv ctorName fuel (depth + 1) b acc
-    | .letE _ t v b _ =>
-      let acc := checkLetBoundCtorProj sv ctorName fuel depth t acc
-      let acc := checkLetBoundCtorProj sv ctorName fuel depth v acc
-      checkLetBoundCtorProj sv ctorName fuel (depth + 1) b acc
-    | _ => acc
+            acc := acc.push s!"projection of {s} applied to let-bound constructor {ctorName} of {sv.induct}"
+        stack := (scrut, depth) :: stack
+      | .mdata _ b => stack := (b, depth) :: stack
+      | .app f a => stack := (f, depth) :: (a, depth) :: stack
+      | .lam _ t b _ | .forallE _ t b _ => stack := (t, depth) :: (b, depth + 1) :: stack
+      | .letE _ t v b _ => stack := (t, depth) :: (v, depth) :: (b, depth + 1) :: stack
+      | _ => pure ()
+  if stack.isEmpty then some (acc, left) else none
 
 def peelForalls : Expr → Nat → Option Expr
   | e, 0 => some e.consumeMData
@@ -794,32 +810,42 @@ def checkNestedInductiveAndProjIntegrity (env : Environment)
           s!"recursor rules {ruleCtors} / numParams {rv.numParams} do not match the constructors of its major inductive")
     | _ => pure ()
   for (m, ci) in targets do
-    let r := foldSubterms (storedExprs ci) fuel (#[] : Array String) fun acc e =>
+    let ctorOf? (c : Name) : Option ConstructorVal :=
+      targetCtors[c]? <|> (match env.find? c with | some (.ctorInfo sv) => some sv | _ => none)
+    let r := foldSubterms (storedExprs ci) fuel ((#[] : Array String), some letProjBudget)
+      fun (acc, budget?) e =>
       match e with
       | .proj s idx scrut =>
         match projTargetCtor? env s with
-        | none => acc.push s!"projection .{idx} of {s}, which is not a one-constructor, index-free inductive"
+        | none => (acc.push s!"projection .{idx} of {s}, which is not a one-constructor, index-free inductive", budget?)
         | some cv =>
-          if idx ≥ cv.numFields then acc.push s!"projection .{idx} of {s} is out of range ({cv.numFields} fields)"
+          if idx ≥ cv.numFields then
+            (acc.push s!"projection .{idx} of {s} is out of range ({cv.numFields} fields)", budget?)
           else
             match getAppFnConsumeMData (whnfProjScrut 32 scrut) with
             | .const c _ =>
-              match targetCtors[c]? <|> (match env.find? c with | some (.ctorInfo sv) => some sv | _ => none) with
+              match ctorOf? c with
               | some sv =>
-                if sv.induct != s then acc.push s!"projection of {s} applied to constructor {c} of {sv.induct}" else acc
-              | none => acc
-            | _ => acc
+                if sv.induct != s then (acc.push s!"projection of {s} applied to constructor {c} of {sv.induct}", budget?)
+                else (acc, budget?)
+              | none => (acc, budget?)
+            | _ => (acc, budget?)
       | .letE _ _ v b _ =>
-        match getAppFnConsumeMData (whnfProjScrut 32 v) with
-        | .const c _ =>
-          match targetCtors[c]? <|> (match env.find? c with | some (.ctorInfo sv) => some sv | _ => none) with
-          | some sv => checkLetBoundCtorProj sv c 256 0 b acc
-          | none => acc
-        | _ => acc
-      | _ => acc
+        match getAppFnConsumeMData (whnfProjScrut 32 v), budget? with
+        | .const c _, some budget =>
+          match ctorOf? c with
+          | some sv =>
+            match letBoundCtorProjIssues sv c b budget with
+            | some (issues, left) => (acc ++ issues, some left)
+            | none => (acc, none)
+          | none => (acc, budget?)
+        | _, _ => (acc, budget?)
+      | _ => (acc, budget?)
     match r with
-    | none => vs := vs.push (renderIssue "auditFuelExhausted" ci.name m "projection walk exhausted its fuel")
-    | some issues => for d in issues.toList.eraseDups do vs := vs.push (renderIssue "v2ProjIntegrity" ci.name m d)
+    | none | some (_, none) =>
+      vs := vs.push (renderIssue "auditFuelExhausted" ci.name m "projection walk exhausted its fuel")
+    | some (issues, some _) =>
+      for d in issues.toList.eraseDups do vs := vs.push (renderIssue "v2ProjIntegrity" ci.name m d)
   return vs
 
 def levelDefZero : Level → Bool
@@ -1003,21 +1029,31 @@ def checkCtorReturnLevels (env : Environment) (targets : Array (Name × Constant
       vs := vs.push (renderIssue "v4UnnormalizedImaxZero" cv.name m d)
   return vs
 
-/-- Build a provenance predicate verifying that `Init.Prelude` is neither
-overridden by `arts` nor in `auditedMods`, and resolves under `sysroot`. -/
+/-- Provenance predicate for the `Bool` invariant: a standard-library module
+counts as toolchain unless it is audited. `Init.Prelude` additionally must be
+the pinned sysroot file: either resolved from `sysroot` itself, or supplied as
+an admitted foundation artifact whose every part is byte-identical to the
+corresponding sysroot part (the checker stages such verified copies). -/
 def mkToolchainModPred (sysroot : System.FilePath) (arts : NameMap ImportArtifacts)
     (auditedMods : Array Name) : IO (Name → Bool) := do
-  let realSys ← IO.FS.realPath sysroot
-  let sysPrefix := (realSys / "lib" / "lean").toString ++ "/"
-  let preludeOk ← (show IO Bool from do
-    try
-      let p ← Lean.findOLean `Init.Prelude
-      let rp ← IO.FS.realPath p
-      pure (rp.toString.startsWith sysPrefix || rp.toString.startsWith (realSys.toString ++ "/"))
-    catch _ => pure false)
+  let libDir := (← IO.FS.realPath sysroot) / "lib" / "lean"
+  let sameBytes (a b : System.FilePath) : IO Bool := do
+    try pure ((← IO.FS.readBinFile a) == (← IO.FS.readBinFile b)) catch _ => pure false
+  let preludeOk ← match arts.find? `Init.Prelude with
+    | some a =>
+      let parts := a.toArrays.foldl (· ++ ·) #[]
+      if parts.isEmpty then pure false
+      else parts.allM fun p => do
+        match p.fileName with
+        | some f => sameBytes p (libDir / "Init" / f)
+        | none => pure false
+    | none =>
+      try
+        let rp ← IO.FS.realPath (← Lean.findOLean `Init.Prelude)
+        pure (rp == (← IO.FS.realPath (libDir / "Init" / "Prelude.olean")))
+      catch _ => pure false
   return fun m =>
-    isStdlibMod m && (arts.find? m).isNone && !auditedMods.contains m &&
-      (m != `Init.Prelude || preludeOk)
+    isStdlibMod m && !auditedMods.contains m && (m != `Init.Prelude || preludeOk)
 
 /-- All pre-replay guards; fails closed with `stage=pre_replay` before `replay`
 is reached. `targets` are the declarations about to be audited/replayed
@@ -1334,12 +1370,30 @@ def vacuityRule (env : Environment) (e : Expr) : Expr := Id.run do
           if bs.all (· == b) then return mkAppN b (rest (majorIdx + 1))
   return e
 
+/-- Reducer state: the shared definition-unfold budget, a global step budget
+(every reducer call costs one step, so work on shared or exponentially branching
+terms is bounded), and whether the step budget ran out (callers fail closed). -/
+structure VacState where
+  unfold : Nat
+  steps : Nat
+  exhausted : Bool := false
+
+/-- Spend one reducer step; `false` once the step budget is exhausted. -/
+def vacTick : StateM VacState Bool := do
+  let st ← get
+  if st.steps == 0 then
+    set { st with exhausted := true }
+    return false
+  set { st with steps := st.steps - 1 }
+  return true
+
 /-- Weak-head steps: `mdata`, `let`, beta, projections and recursors on
 constructors, and non-recursive definition unfolding (bounded by the shared
 unfold budget in the state). -/
-def vacuityHead (env : Environment) : Nat → Expr → StateM Nat Expr
+def vacuityHead (env : Environment) : Nat → Expr → StateM VacState Expr
   | 0, e => pure e
   | fuel + 1, e => do
+    unless (← vacTick) do return e
     match e with
     | .mdata _ b => vacuityHead env fuel b
     | .letE _ _ v b _ => vacuityHead env fuel (b.instantiate1 v)
@@ -1374,17 +1428,18 @@ def vacuityHead (env : Environment) : Nat → Expr → StateM Nat Expr
       | some (.defnInfo dv) =>
         if vacuityRuleHeads.contains c || isVacuityOpaqueAux c || dv.value.getUsedConstants.contains c then
           return e
-        let budget ← get
-        if budget == 0 then return e
-        set (budget - 1)
+        let st ← get
+        if st.unfold == 0 then return e
+        set { st with unfold := st.unfold - 1 }
         vacuityHead env fuel (mkAppN (dv.value.instantiateLevelParams dv.levelParams ls) args).headBeta
       | _ => return e
 
 /-- Bounded bottom-up vacuity reducer: head steps, then children, then local
 rules. -/
-def vacuityReduce (env : Environment) : Nat → Expr → StateM Nat Expr
+def vacuityReduce (env : Environment) : Nat → Expr → StateM VacState Expr
   | 0, e => pure e
   | fuel + 1, e => do
+    unless (← vacTick) do return e
     let e ← vacuityHead env 64 e
     let e ← match e with
       | .app .. =>
@@ -1443,6 +1498,7 @@ def isUserNamedBinder (n : Name) (bi : BinderInfo) : Bool :=
 reducer. -/
 def vacuityUnfoldBudget : Nat := 24
 def vacuityFuel : Nat := 256
+def vacuitySteps : Nat := 200000
 
 /-- Vacuity findings for authored `Prop`-valued specification definitions and
 authored theorem statements. -/
@@ -1488,7 +1544,13 @@ def inspectAuthoredSpecVacuity (env : Environment) (resolved : Array (UserDecl �
       if k < binders.size then
         let extra := binders.size - k
         body := mkAppN (body.liftLooseBVars 0 extra) ((List.range extra).reverse.map mkBVar).toArray
-    let (reduced, _) := (vacuityReduce env vacuityFuel body).run vacuityUnfoldBudget
+    let (reduced, vst) :=
+      (vacuityReduce env vacuityFuel body).run { unfold := vacuityUnfoldBudget, steps := vacuitySteps }
+    if vst.exhausted then
+      findings := findings.push (Json.mkObj [("tag", toJson "auditFuelExhausted"),
+        ("declaration", toJson ci.name.toString), ("module", toJson d.module.toString),
+        ("detail", toJson "vacuity reducer exhausted its step budget")])
+      continue
     let n := binders.size
     let mut emittedUnused := false
     for i in [0:n] do

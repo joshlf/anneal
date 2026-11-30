@@ -3906,47 +3906,59 @@ def getAppArgsConsumeMData : Expr → List Expr
   | .app f a => a :: getAppArgsConsumeMData f
   | _ => []
 
-/-- Lightweight bounded reduction of an `Expr.proj` scrutinee: peels `mdata`,
-substitutes local `letE`, and performs head-beta. -/
+/-- Bounded head reduction of an `Expr.proj` scrutinee or `let` value: peels
+`mdata` (also inside the application spine), substitutes `let`, and beta-reduces
+a lambda head. One recursive call per step, so the work is linear in `fuel`. -/
 def whnfProjScrut : Nat → Expr → Expr
   | 0, e => e
   | fuel + 1, e =>
     match e with
     | .mdata _ b => whnfProjScrut fuel b
     | .letE _ _ v b _ => whnfProjScrut fuel (b.instantiate1 v)
-    | .app f a =>
-      match whnfProjScrut fuel f with
-      | .lam _ _ b _ => whnfProjScrut fuel (b.instantiate1 a)
-      | f' => .app f' a
+    | .app .. =>
+      let h := getAppFnConsumeMData e
+      let args := (getAppArgsConsumeMData e).reverse.toArray
+      match h with
+      | .lam .. => whnfProjScrut fuel (h.beta args)
+      | .letE _ _ v b _ => whnfProjScrut fuel (mkAppN (b.instantiate1 v) args)
+      | _ => mkAppN h args
     | _ => e
 
-/-- Check whether `b` (body of `let x := sv ...; b`) projects `x` (`bvar depth`)
-with an inductive other than `sv.induct`, bounded by `fuel`. -/
-def checkLetBoundCtorProj (sv : ConstructorVal) (ctorName : Name) : Nat → Nat → Expr → Array String → Array String
-  | 0, _, _, acc => acc
-  | fuel + 1, depth, e, acc =>
-    match e with
-    | .proj s _ scrut =>
-      let acc :=
-        match whnfProjScrut 16 scrut with
-        | .bvar k =>
+/-- Shared per-declaration budget for `let`-bound constructor projection walks.
+-/
+def letProjBudget : Nat := 4000000
+
+/-- Projections of the `let`-bound variable (`bvar` at the binder depth) inside
+`body` whose structure differs from the bound constructor's inductive.
+Memoized on (subterm, depth), pruned by the cached loose-bvar range, and bounded
+by a shared `budget`; returns the issues and the remaining budget, or `none` on
+exhaustion so callers fail closed. -/
+def letBoundCtorProjIssues (sv : ConstructorVal) (ctorName : Name) (body : Expr)
+    (budget : Nat) : Option (Array String × Nat) := Id.run do
+  let mut seen : Std.HashSet (Expr × Nat) := {}
+  let mut stack : List (Expr × Nat) := [(body, 0)]
+  let mut acc : Array String := #[]
+  let mut left := budget
+  while left > 0 do
+    match stack with
+    | [] => break
+    | (e, depth) :: rest =>
+      stack := rest
+      left := left - 1
+      if e.looseBVarRange ≤ depth || seen.contains (e, depth) then continue
+      seen := seen.insert (e, depth)
+      match e with
+      | .proj s _ scrut =>
+        if let .bvar k := whnfProjScrut 16 scrut then
           if k == depth && sv.induct != s then
-            acc.push s!"projection of {s} applied to let-bound constructor {ctorName} of {sv.induct}"
-          else acc
-        | _ => acc
-      checkLetBoundCtorProj sv ctorName fuel depth scrut acc
-    | .mdata _ b => checkLetBoundCtorProj sv ctorName fuel depth b acc
-    | .app f a =>
-      let acc := checkLetBoundCtorProj sv ctorName fuel depth f acc
-      checkLetBoundCtorProj sv ctorName fuel depth a acc
-    | .lam _ t b _ | .forallE _ t b _ =>
-      let acc := checkLetBoundCtorProj sv ctorName fuel depth t acc
-      checkLetBoundCtorProj sv ctorName fuel (depth + 1) b acc
-    | .letE _ t v b _ =>
-      let acc := checkLetBoundCtorProj sv ctorName fuel depth t acc
-      let acc := checkLetBoundCtorProj sv ctorName fuel depth v acc
-      checkLetBoundCtorProj sv ctorName fuel (depth + 1) b acc
-    | _ => acc
+            acc := acc.push s!"projection of {s} applied to let-bound constructor {ctorName} of {sv.induct}"
+        stack := (scrut, depth) :: stack
+      | .mdata _ b => stack := (b, depth) :: stack
+      | .app f a => stack := (f, depth) :: (a, depth) :: stack
+      | .lam _ t b _ | .forallE _ t b _ => stack := (t, depth) :: (b, depth + 1) :: stack
+      | .letE _ t v b _ => stack := (t, depth) :: (v, depth) :: (b, depth + 1) :: stack
+      | _ => pure ()
+  if stack.isEmpty then some (acc, left) else none
 
 /-- Strip `n` leading `∀` binders (looking through `mdata`); `none` if there are
 fewer. -/
@@ -4138,32 +4150,42 @@ public def checkNestedInductiveAndProjIntegrity (env : Environment)
     | _ => pure ()
   -- `Expr.proj` targets (including `mdata`, `letE`, and head-beta scrutinees).
   for (m, ci) in targets do
-    let r := foldSubterms (storedExprs ci) fuel (#[] : Array String) fun acc e =>
+    let ctorOf? (c : Name) : Option ConstructorVal :=
+      targetCtors[c]? <|> (match env.find? c with | some (.ctorInfo sv) => some sv | _ => none)
+    let r := foldSubterms (storedExprs ci) fuel ((#[] : Array String), some letProjBudget)
+      fun (acc, budget?) e =>
       match e with
       | .proj s idx scrut =>
         match projTargetCtor? env s with
-        | none => acc.push s!"projection .{idx} of {s}, which is not a one-constructor, index-free inductive"
+        | none => (acc.push s!"projection .{idx} of {s}, which is not a one-constructor, index-free inductive", budget?)
         | some cv =>
-          if idx ≥ cv.numFields then acc.push s!"projection .{idx} of {s} is out of range ({cv.numFields} fields)"
+          if idx ≥ cv.numFields then
+            (acc.push s!"projection .{idx} of {s} is out of range ({cv.numFields} fields)", budget?)
           else
             match getAppFnConsumeMData (whnfProjScrut 32 scrut) with
             | .const c _ =>
-              match targetCtors[c]? <|> (match env.find? c with | some (.ctorInfo sv) => some sv | _ => none) with
+              match ctorOf? c with
               | some sv =>
-                if sv.induct != s then acc.push s!"projection of {s} applied to constructor {c} of {sv.induct}" else acc
-              | none => acc
-            | _ => acc
+                if sv.induct != s then (acc.push s!"projection of {s} applied to constructor {c} of {sv.induct}", budget?)
+                else (acc, budget?)
+              | none => (acc, budget?)
+            | _ => (acc, budget?)
       | .letE _ _ v b _ =>
-        match getAppFnConsumeMData (whnfProjScrut 32 v) with
-        | .const c _ =>
-          match targetCtors[c]? <|> (match env.find? c with | some (.ctorInfo sv) => some sv | _ => none) with
-          | some sv => checkLetBoundCtorProj sv c 256 0 b acc
-          | none => acc
-        | _ => acc
-      | _ => acc
+        match getAppFnConsumeMData (whnfProjScrut 32 v), budget? with
+        | .const c _, some budget =>
+          match ctorOf? c with
+          | some sv =>
+            match letBoundCtorProjIssues sv c b budget with
+            | some (issues, left) => (acc ++ issues, some left)
+            | none => (acc, none)
+          | none => (acc, budget?)
+        | _, _ => (acc, budget?)
+      | _ => (acc, budget?)
     match r with
-    | none => vs := vs.push (preReplayViolation "auditFuelExhausted" ci.name m "projection walk exhausted its fuel")
-    | some issues =>
+    | none | some (_, none) =>
+      vs := vs.push (preReplayViolation "auditFuelExhausted" ci.name m "projection walk exhausted its fuel")
+    | some (issues, some _) =>
+      for d in issues.toList.eraseDups do vs := vs.push (preReplayViolation "v2ProjIntegrity" ci.name m d)
       for d in issues.toList.eraseDups do vs := vs.push (preReplayViolation "v2ProjIntegrity" ci.name m d)
   return vs
 
