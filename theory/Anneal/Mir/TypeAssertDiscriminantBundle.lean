@@ -3600,6 +3600,52 @@ theorem tad_v06_subrange_borrow_oob_ub :
     checkDiscriminantRefPtr s (.uint .u32) (.ptr ptrVal 8) body.localDecls body.layouts locals0 =
       .ub := rfl
 
+/-- **V06 sub-range window is absolute (`checkDiscriminantRefPtr`)**: a borrow whose
+sub-range is `[4, 8)` of an 8-byte `(u8, u32)` local does not cover a pointer at byte
+offset `0` (`BorrowEntry.rangeOffset` and `ProvenancePtr.offsetBytes` are both byte
+offsets within the borrowed place, as in `ptrAllocByteBound?`), so a `&u32` at offset
+`0` is not dereferenceable through it (`.ub`). A window-relative reading
+(`offset + 4 ≤ rangeLen`, `rangeOffset + 4 ≤ 8`) would wrongly accept it. -/
+theorem tad_v06_subrange_window_absolute_ub :
+    let body := TadV06.case58
+    let ptrVal : ProvenancePtr := { allocId := 1, offsetBytes := 0 }
+    let entry : BorrowEntry :=
+      { tag := 1, targetLocal := 1, targetProjection := .nil,
+        perm := .frozen, parentTag := .none, protector := .none,
+        rangeOffset := 4, rangeLen := 4, targetFrameDepth := 0 }
+    let initS := initMachineState body []
+    let locals0 :=
+      match Trusted.Sequence.set? initS.frame.locals 1
+          (.init (.aggregate 0 [.scalar ⟨1, 1⟩, .scalar ⟨9, 4⟩])) with
+      | .some ls => ls
+      | .none => initS.frame.locals
+    let s : MachineState :=
+      { frame := { initS.frame with locals := locals0 },
+        memory := { initS.memory with borrows := [entry] } }
+    checkDiscriminantRefPtr s (.uint .u32) (.ptr ptrVal 8) body.localDecls body.layouts locals0 =
+      .ub := rfl
+
+/-- The same borrow and local with a window `[0, 8)` accepts the `&u32` at offset `0`
+(non-vacuity of `tad_v06_subrange_window_absolute_ub`). -/
+theorem tad_v06_subrange_window_absolute_valid :
+    let body := TadV06.case58
+    let ptrVal : ProvenancePtr := { allocId := 1, offsetBytes := 0 }
+    let entry : BorrowEntry :=
+      { tag := 1, targetLocal := 1, targetProjection := .nil,
+        perm := .frozen, parentTag := .none, protector := .none,
+        rangeOffset := 0, rangeLen := 8, targetFrameDepth := 0 }
+    let initS := initMachineState body []
+    let locals0 :=
+      match Trusted.Sequence.set? initS.frame.locals 1
+          (.init (.aggregate 0 [.scalar ⟨1, 1⟩, .scalar ⟨9, 4⟩])) with
+      | .some ls => ls
+      | .none => initS.frame.locals
+    let s : MachineState :=
+      { frame := { initS.frame with locals := locals0 },
+        memory := { initS.memory with borrows := [entry] } }
+    checkDiscriminantRefPtr s (.uint .u32) (.ptr ptrVal 8) body.localDecls body.layouts locals0 =
+      .valid := rfl
+
 /-- **V06 wider scalar field-0 projection fails closed**: projecting `.field 0`
 through a 4-byte scalar (e.g. a `union` holding `256u32`) fails closed with
 `.unsupported` rather than triggering false UB on scalar width mismatch. -/

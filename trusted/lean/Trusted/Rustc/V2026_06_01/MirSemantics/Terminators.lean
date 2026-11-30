@@ -5212,9 +5212,17 @@ def evalMultiVariantDiscriminantValue
               | false => MirStepNode.fail .ub
               | true =>
                 let subRangeOk : Bool :=
+                  -- `ptrVal.offsetBytes` and the borrowed sub-range
+                  -- `[entry.rangeOffset, entry.rangeOffset + entry.rangeLen)` are both
+                  -- byte offsets within the borrowed place (`BorrowEntry.rangeOffset`,
+                  -- `ptrAllocByteBound?`), so the read `[off, off + size)` must lie
+                  -- inside that absolute window.
                   match Nat.beq entry.rangeLen 0 with
                   | true => true
-                  | false => Nat.ble (Nat.add ptrVal.offsetBytes l.size.bytes) entry.rangeLen
+                  | false =>
+                    Bool.and (Nat.ble entry.rangeOffset ptrVal.offsetBytes)
+                      (Nat.ble (Nat.add ptrVal.offsetBytes l.size.bytes)
+                        (Nat.add entry.rangeOffset entry.rangeLen))
                 match subRangeOk with
                 | false => MirStepNode.fail .ub
                 | true =>
@@ -5264,7 +5272,7 @@ def evalMultiVariantDiscriminantValue
                     let (tbRangeOff, tbRangeLen) :=
                       match Nat.beq entry.rangeLen 0 with
                       | true => (0, 0)
-                      | false => (Nat.add entry.rangeOffset ptrVal.offsetBytes, l.size.bytes)
+                      | false => (ptrVal.offsetBytes, l.size.bytes)
                     match
                       hasTreeReadUB
                         s.memory.borrows
@@ -5445,7 +5453,10 @@ def checkDiscriminantRefPtr
                     let rangeOk : Bool :=
                       match Nat.beq entry.rangeLen 0 with
                       | true => true
-                      | false => Nat.ble (Nat.add ptrVal.offsetBytes sz) entry.rangeLen
+                      | false =>
+                        Bool.and (Nat.ble entry.rangeOffset ptrVal.offsetBytes)
+                          (Nat.ble (Nat.add ptrVal.offsetBytes sz)
+                            (Nat.add entry.rangeOffset entry.rangeLen))
                     match rangeOk with
                     | false => .ub
                     | true =>
@@ -5462,10 +5473,7 @@ def checkDiscriminantRefPtr
                           match intrinsicRigidTyByteSize targetDecls targetLayouts targetTy.kind with
                           | .none => .unsupported
                           | .some targetSz =>
-                            let reqEnd :=
-                              match Nat.beq entry.rangeLen 0 with
-                              | true => sz
-                              | false => Nat.add entry.rangeOffset sz
+                            let reqEnd := Nat.add ptrVal.offsetBytes sz
                             match Nat.ble reqEnd targetSz with
                             | true => .valid
                             | false => .ub
