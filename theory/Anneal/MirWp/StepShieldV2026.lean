@@ -1062,6 +1062,63 @@ theorem spliceOptionBytesAt_get?_before (newBytes : List (Option UInt8)) :
     spliceOptionBytesAt_get?_before newBytes rest offset i
       (Nat.lt_of_succ_lt_succ h)
 
+/-- Full in-range read-back: every byte at `offset + k` within both `newBytes`
+and `oldBytes` reads back `get? newBytes k`. -/
+theorem spliceOptionBytesAt_get?_in_range :
+    ∀ (oldBytes newBytes : List (Option UInt8)) (offset k : Nat),
+      k < newBytes.length →
+      offset + k < oldBytes.length →
+      get? (spliceOptionBytesAt offset oldBytes newBytes) (offset + k) =
+        get? newBytes k
+  | [], _, _, _, _, hLt => nomatch hLt
+  | _ :: _, [], _, _, hK, _ => nomatch hK
+  | _ :: _, _ :: _, 0, 0, _, _ => rfl
+  | _ :: restOld, _ :: restNew, 0, k + 1, hK, hLt => by
+    rw [Nat.zero_add] at hLt ⊢
+    have hLt' : 0 + k < restOld.length := by
+      rw [Nat.zero_add]
+      exact Nat.lt_of_succ_lt_succ hLt
+    have ih := spliceOptionBytesAt_get?_in_range restOld restNew 0 k
+      (Nat.lt_of_succ_lt_succ hK) hLt'
+    rw [Nat.zero_add] at ih
+    exact ih
+  | _ :: restOld, newBytes, offset + 1, k, hK, hLt => by
+    have hAdd : offset + 1 + k = (offset + k) + 1 := by
+      rw [Nat.add_comm (offset + 1) k, Nat.add_succ, Nat.add_comm k offset]
+    rw [hAdd] at hLt ⊢
+    exact spliceOptionBytesAt_get?_in_range restOld newBytes offset k hK
+      (Nat.lt_of_succ_lt_succ hLt)
+
+/-- Bytes at or after `offset + newBytes.length` are untouched. -/
+theorem spliceOptionBytesAt_get?_after :
+    ∀ (oldBytes newBytes : List (Option UInt8)) (offset i : Nat),
+      offset + newBytes.length ≤ i →
+      get? (spliceOptionBytesAt offset oldBytes newBytes) i = get? oldBytes i
+  | [], _, _, _, _ => rfl
+  | o :: restOld, [], 0, i, _ => by
+    rw [spliceOptionBytesAt_cons_zero_nil]
+  | _ :: restOld, _ :: restNew, 0, 0, hGe => by
+    rw [Nat.zero_add] at hGe
+    exact False.elim (Nat.not_lt_of_ge hGe (Nat.zero_lt_succ _))
+  | _ :: restOld, _ :: restNew, 0, i + 1, hGe => by
+    have hLe : 0 + restNew.length ≤ i := by
+      rw [Nat.zero_add] at hGe ⊢
+      exact Nat.le_of_succ_le_succ hGe
+    exact spliceOptionBytesAt_get?_after restOld restNew 0 i hLe
+  | _ :: restOld, newBytes, offset + 1, 0, hGe => by
+    have hPos : 0 < offset + 1 + newBytes.length := by
+      rw [Nat.add_comm (offset + 1) newBytes.length, Nat.add_succ]
+      exact Nat.zero_lt_succ _
+    exact False.elim (Nat.not_lt_of_ge hGe hPos)
+  | _ :: restOld, newBytes, offset + 1, i + 1, hGe => by
+    have hAdd :
+        offset + 1 + newBytes.length = (offset + newBytes.length) + 1 := by
+      rw [Nat.add_comm (offset + 1) newBytes.length, Nat.add_succ,
+        Nat.add_comm newBytes.length offset]
+    rw [hAdd] at hGe
+    exact spliceOptionBytesAt_get?_after restOld newBytes offset i
+      (Nat.le_of_succ_le_succ hGe)
+
 /-- Computable checked byte write into a mutable global `CapturedAllocation`
 in `m.globals`: checks existence, `.mut` mutability, alignment, and bounds,
 then replaces the allocation via `replaceGlobalAlloc`. -/
@@ -1168,11 +1225,11 @@ theorem writeGlobalAllocBytes_rejects_immutable {m : Memory} {aid offset : Nat}
   dsimp only
   rw [hImm]
 
-/-- Exact effect of a successful global byte write (non-vacuity of
-`writeGlobalAllocBytesV2026`): the target allocation is mutable, resolves
-afterwards to itself with only its bytes spliced (same id, alignment,
-mutability, and relocations), every other allocation id resolves exactly as
-before, and all 13 non-`globals` `Memory` fields are untouched. -/
+/-- Exact effect of a successful global byte write: the target allocation is
+mutable, aligned (`alloc.align.bytes ≠ 0` and `offset % alloc.align.bytes = 0`),
+and in-bounds; it resolves afterwards to itself with only its bytes spliced
+(same id, alignment, mutability, and relocations), every other allocation id
+resolves verbatim, and all 13 non-`globals` `Memory` fields are untouched. -/
 theorem writeGlobalAllocBytes_exact {m m' : Memory} {aid offset : Nat}
     {newBytes : List (Option UInt8)}
     (h : writeGlobalAllocBytesV2026 m aid offset newBytes = some m') :
@@ -1180,6 +1237,8 @@ theorem writeGlobalAllocBytes_exact {m m' : Memory} {aid offset : Nat}
       lookupGlobalAlloc m.globals aid = some alloc ∧
       alloc.mutability = .mut ∧
       Nat.add offset newBytes.length ≤ alloc.bytes.length ∧
+      alloc.align.bytes ≠ 0 ∧
+      Nat.mod offset alloc.align.bytes = 0 ∧
       lookupGlobalAlloc m'.globals aid =
         some { alloc with
           bytes := spliceOptionBytesAt offset alloc.bytes newBytes } ∧
@@ -1204,28 +1263,68 @@ theorem writeGlobalAllocBytes_exact {m m' : Memory} {aid offset : Nat}
       | true =>
         rw [hBnd] at h
         dsimp only at h
-        cases hAl :
-            (match Nat.beq alloc.align.bytes 0 with
-             | true => false
-             | false => Nat.beq (Nat.mod offset alloc.align.bytes) 0) with
-        | false => rw [hAl] at h; cases h
-        | true =>
-          rw [hAl] at h
-          cases h
-          refine ⟨alloc, rfl, hMut, (nat_ble_iff _ _).mp hBnd, ?_,
-            fun aid' hNe =>
-              lookupGlobalAlloc_replace_ne
-                (a' := { alloc with
-                  bytes := spliceOptionBytesAt offset alloc.bytes newBytes
-                  mutability := .mut })
-                (fun hEq => hNe hEq.symm) m.globals,
-            rfl⟩
-          rw [hMut]
-          exact lookupGlobalAlloc_replace_eq
-            (a' := { alloc with
-              bytes := spliceOptionBytesAt offset alloc.bytes newBytes
-              mutability := .mut })
-            hL
+        cases hAl0 : Nat.beq alloc.align.bytes 0 with
+        | true => rw [hAl0] at h; cases h
+        | false =>
+          rw [hAl0] at h
+          dsimp only at h
+          cases hMod : Nat.beq (Nat.mod offset alloc.align.bytes) 0 with
+          | false => rw [hMod] at h; cases h
+          | true =>
+            rw [hMod] at h
+            cases h
+            have hAlNe : alloc.align.bytes ≠ 0 := fun hZ => by
+              rw [hZ] at hAl0
+              cases hAl0
+            have hModEq : Nat.mod offset alloc.align.bytes = 0 :=
+              Nat.eq_of_beq_eq_true hMod
+            refine ⟨alloc, rfl, hMut, (nat_ble_iff _ _).mp hBnd, hAlNe, hModEq,
+              ?_,
+              fun aid' hNe =>
+                lookupGlobalAlloc_replace_ne
+                  (a' := { alloc with
+                    bytes := spliceOptionBytesAt offset alloc.bytes newBytes
+                    mutability := .mut })
+                  (fun hEq => hNe hEq.symm) m.globals,
+              rfl⟩
+            rw [hMut]
+            exact lookupGlobalAlloc_replace_eq
+              (a' := { alloc with
+                bytes := spliceOptionBytesAt offset alloc.bytes newBytes
+                mutability := .mut })
+              hL
+
+/-- Positive introduction / completeness for `writeGlobalAllocBytesV2026`:
+whenever the target allocation exists, is mutable, has non-zero alignment
+dividing `offset`, and holds the written byte window, the write succeeds and
+replaces only that allocation's bytes. -/
+theorem writeGlobalAllocBytes_some_of {m : Memory} {aid offset : Nat}
+    {alloc : CapturedAllocation} {newBytes : List (Option UInt8)}
+    (hL : lookupGlobalAlloc m.globals aid = some alloc)
+    (hMut : alloc.mutability = .mut)
+    (hBnd : Nat.add offset newBytes.length ≤ alloc.bytes.length)
+    (hAlignNe : alloc.align.bytes ≠ 0)
+    (hMod : Nat.mod offset alloc.align.bytes = 0) :
+    writeGlobalAllocBytesV2026 m aid offset newBytes =
+      some
+        { m with
+          globals :=
+            replaceGlobalAlloc
+              { alloc with
+                bytes := spliceOptionBytesAt offset alloc.bytes newBytes }
+              m.globals } := by
+  unfold writeGlobalAllocBytesV2026
+  rw [hL]
+  dsimp only
+  rw [hMut]
+  dsimp only
+  rw [(nat_ble_iff _ _).mpr hBnd]
+  dsimp only
+  rw [nat_beq_false_of_ne_v2026 hAlignNe]
+  dsimp only
+  have hModT : Nat.beq (Nat.mod offset alloc.align.bytes) 0 = true := by
+    rw [hMod]; rfl
+  rw [hModT]
 
 /-- A successful global byte write preserves the byte length of the written
 allocation. -/
@@ -1236,7 +1335,7 @@ theorem writeGlobalAllocBytes_length_eq {m m' : Memory} {aid offset : Nat}
       lookupGlobalAlloc m.globals aid = some alloc ∧
       lookupGlobalAlloc m'.globals aid = some alloc' ∧
       alloc'.bytes.length = alloc.bytes.length := by
-  let ⟨alloc, hL, _, _, hL', _, _⟩ := writeGlobalAllocBytes_exact h
+  let ⟨alloc, hL, _, _, _, _, hL', _, _⟩ := writeGlobalAllocBytes_exact h
   exact ⟨alloc, _, hL, hL', spliceOptionBytesAt_length alloc.bytes offset newBytes⟩
 
 /-- Appending a single allocation with id `n` preserves the `< n + 1` upper
@@ -1400,13 +1499,33 @@ theorem calleeLiveGlobalAllocsV2026_nil_of_sub
 
 /-! ## Part IV: Single-Frame Stepping & Deterministic Outcome Uniqueness -/
 
-/-- Explicit predicate for a single-frame root `MachineState` (`callStack = []`
-and `activeCallee = none`). -/
+/-- Explicit predicate for a single-frame entry root `MachineState`
+(`callStack = []` and `activeCallee = none`). -/
 def IsSingleFrameV2026 (s : MachineState) : Prop :=
   s.memory.callStack = [] ∧ s.memory.activeCallee = none
 
-/-- Total computable check identifying call / tail-call terminators (zero
-`_sparseCasesOn`). -/
+/-- Resumable root-frame predicate for `body`: `callStack = []` and
+`activeCallee` is either `none` (initial entry) or `some body` (after an
+inlined callee returns to the root frame). -/
+def IsRootFrameV2026 (body : CapturedMir) (s : MachineState) : Prop :=
+  s.memory.callStack = [] ∧
+    (s.memory.activeCallee = none ∨ s.memory.activeCallee = some body)
+
+theorem IsSingleFrameV2026.toRoot {s : MachineState}
+    (h : IsSingleFrameV2026 s) (body : CapturedMir) :
+    IsRootFrameV2026 body s :=
+  ⟨h.1, Or.inl h.2⟩
+
+theorem IsRootFrameV2026.activeBody_eq {body : CapturedMir}
+    {s : MachineState} (h : IsRootFrameV2026 body s) :
+    activeBodyV2026 body s = body := by
+  unfold activeBodyV2026
+  cases h.2 with
+  | inl hNone => rw [hNone]; rfl
+  | inr hSome => rw [hSome]; rfl
+
+/-- Total computable check identifying call / tail-call / drop terminators that
+may push a callee frame (zero `_sparseCasesOn`). -/
 def isCallTerminatorV2026 : TerminatorKind → Bool
   | .goto _ => false
   | .switchInt _ _ => false
@@ -1414,11 +1533,24 @@ def isCallTerminatorV2026 : TerminatorKind → Bool
   | .unwindTerminate => false
   | .return_ => false
   | .unreachable => false
-  | .drop _ _ _ => false
+  | .drop _ _ _ => true
   | .call _ _ _ _ _ => true
   | .tailCall _ _ => true
   | .assert _ _ _ _ => false
   | .inlineAsm _ _ _ => false
+
+/-- Root-frame statement step over an explicit `s : MachineState` satisfying
+`IsRootFrameV2026 body s` (valid both at initial entry and after callee
+return). -/
+theorem v2026Step_stmt_root {body : CapturedMir} {bb : BasicBlockData}
+    {s : MachineState} {stmt : Statement}
+    (hRoot : IsRootFrameV2026 body s)
+    (hPhase : isSupportedPhaseV2026 body.phase = true)
+    (hBB : get? body.basicBlocks s.frame.blockIdx = some bb)
+    (hStmt : get? bb.statements s.frame.stmtIdx = some stmt) :
+    v2026Step body s =
+      ofV2026MirStepNode (evalStmt s stmt body.localDecls body.layouts) :=
+  v2026Step_stmt hRoot.activeBody_eq hPhase hBB hStmt
 
 /-- Single-frame statement step over an explicit `s : MachineState` with
 `s.memory.callStack = []` and `s.memory.activeCallee = none`. -/
@@ -1429,36 +1561,202 @@ theorem v2026Step_stmt_single {body : CapturedMir} {bb : BasicBlockData}
     (hBB : get? body.basicBlocks s.frame.blockIdx = some bb)
     (hStmt : get? bb.statements s.frame.stmtIdx = some stmt) :
     v2026Step body s =
-      ofV2026MirStepNode (evalStmt s stmt body.localDecls body.layouts) := by
-  have hCur : activeBodyV2026 body s = body := by
-    unfold activeBodyV2026
-    rw [hSingle.2]
-    rfl
-  exact v2026Step_stmt hCur hPhase hBB hStmt
+      ofV2026MirStepNode (evalStmt s stmt body.localDecls body.layouts) :=
+  v2026Step_stmt_root (hSingle.toRoot body) hPhase hBB hStmt
 
-/-- Single-frame non-call terminator step over an explicit `s : MachineState`
-with `s.memory.callStack = []` and `s.memory.activeCallee = none`. -/
-theorem v2026Step_term_single {body : CapturedMir} {bb : BasicBlockData}
+/-- Root-frame terminator step over an explicit `s : MachineState` satisfying
+`IsRootFrameV2026 body s`. -/
+theorem v2026Step_term_root {body : CapturedMir} {bb : BasicBlockData}
     {s : MachineState}
-    (hSingle : IsSingleFrameV2026 s)
+    (hRoot : IsRootFrameV2026 body s)
     (hPhase : isSupportedPhaseV2026 body.phase = true)
     (hBB : get? body.basicBlocks s.frame.blockIdx = some bb)
-    (hEnd : s.frame.stmtIdx = length bb.statements)
-    (hNotCall : isCallTerminatorV2026 bb.terminator.kind = false) :
+    (hEnd : s.frame.stmtIdx = length bb.statements) :
     v2026Step body s =
       ofV2026MirStepNode (evalTerminator s bb.terminator (some body)) := by
-  have _ := hNotCall
-  have hCur : activeBodyV2026 body s = body := by
-    unfold activeBodyV2026
-    rw [hSingle.2]
-    rfl
   have hNone : get? bb.statements s.frame.stmtIdx = none := by
     rw [hEnd]
     exact seqGet?_length_none bb.statements
   have hBeq : Nat.beq s.frame.stmtIdx (length bb.statements) = true := by
     rw [hEnd]
     exact nat_beq_refl (length bb.statements)
-  exact v2026Step_term hCur hPhase hBB hNone hBeq
+  exact v2026Step_term hRoot.activeBody_eq hPhase hBB hNone hBeq
+
+/-- Single-frame terminator step over an explicit `s : MachineState` with
+`s.memory.callStack = []` and `s.memory.activeCallee = none`. -/
+theorem v2026Step_term_single {body : CapturedMir} {bb : BasicBlockData}
+    {s : MachineState}
+    (hSingle : IsSingleFrameV2026 s)
+    (hPhase : isSupportedPhaseV2026 body.phase = true)
+    (hBB : get? body.basicBlocks s.frame.blockIdx = some bb)
+    (hEnd : s.frame.stmtIdx = length bb.statements) :
+    v2026Step body s =
+      ofV2026MirStepNode (evalTerminator s bb.terminator (some body)) :=
+  v2026Step_term_root (hSingle.toRoot body) hPhase hBB hEnd
+
+/-- Non-call, non-drop terminators in a root frame (`callStack = []`) never
+push a callee frame and leave `s.memory` verbatim on any `.step` transition
+(hence preserve both `IsSingleFrameV2026` and `IsRootFrameV2026`). -/
+theorem v2026Step_nonCall_step_preserves_memory {body : CapturedMir}
+    {bb : BasicBlockData} {s s' : MachineState}
+    (hRoot : IsRootFrameV2026 body s)
+    (hPhase : isSupportedPhaseV2026 body.phase = true)
+    (hBB : get? body.basicBlocks s.frame.blockIdx = some bb)
+    (hEnd : s.frame.stmtIdx = length bb.statements)
+    (hNotCall : isCallTerminatorV2026 bb.terminator.kind = false)
+    (hStep : v2026Step body s = .step s') :
+    s'.memory = s.memory := by
+  rw [v2026Step_term_root hRoot hPhase hBB hEnd] at hStep
+  unfold evalTerminator at hStep
+  cases hKind : bb.terminator.kind with
+  | goto target =>
+    rw [hKind] at hStep
+    dsimp only [ofV2026MirStepNode, MirStepNode.step] at hStep
+    injection hStep with hEq
+    rw [← hEq]
+  | switchInt discr targets =>
+    rw [hKind] at hStep
+    dsimp only at hStep
+    cases hEv : evalOperandWithBodyCast s.frame.locals discr s.memory.borrows
+        s.memory.globals body.layouts s.memory.callerLocals
+        (bodyLocalDeclsOf (some body)) s.memory.callStack with
+    | ub => rw [hEv] at hStep; cases hStep
+    | unsupported => rw [hEv] at hStep; cases hStep
+    | ok v ls' =>
+      rw [hEv] at hStep
+      cases v with
+      | scalar sc =>
+        dsimp only [ofV2026MirStepNode, MirStepNode.emitStep] at hStep
+        injection hStep with hEq
+        rw [← hEq]
+      | unit => cases hStep
+      | ptr _ _ => cases hStep
+      | aggregate _ _ => cases hStep
+      | uninit => cases hStep
+  | unwindResume =>
+    rw [hKind] at hStep
+    dsimp only at hStep
+    rw [hRoot.1] at hStep
+    dsimp only [unwindFromCallStack] at hStep
+    cases hCeil : s.memory.rootUnwindCeiling <;> (rw [hCeil] at hStep; cases hStep)
+  | unwindTerminate =>
+    rw [hKind] at hStep
+    cases hStep
+  | return_ =>
+    rw [hKind] at hStep
+    dsimp only at hStep
+    cases hGet : get? s.frame.locals 0 with
+    | none => rw [hGet] at hStep; cases hStep
+    | some sl =>
+      rw [hGet] at hStep
+      cases sl with
+      | dead => cases hStep
+      | uninit => cases hStep
+      | init rv =>
+        cases hProt : hasFrameDeallocProtectorConflict s.memory.borrows
+            s.memory.activeProtectors (length s.memory.callStack)
+            (length s.frame.locals) with
+        | true => rw [hProt] at hStep; cases hStep
+        | false =>
+          rw [hProt] at hStep
+          dsimp only at hStep
+          rw [hRoot.1] at hStep
+          cases hUn : valueContainsUninit rv with
+          | true => rw [hUn] at hStep; cases hStep
+          | false => rw [hUn] at hStep; cases hStep
+  | unreachable =>
+    rw [hKind] at hStep
+    cases hStep
+  | drop _ _ _ =>
+    rw [hKind] at hNotCall
+    cases hNotCall
+  | call _ _ _ _ _ =>
+    rw [hKind] at hNotCall
+    cases hNotCall
+  | tailCall _ _ =>
+    rw [hKind] at hNotCall
+    cases hNotCall
+  | assert cond expected target unwind =>
+    rw [hKind] at hStep
+    dsimp only at hStep
+    cases hEv : evalOperandWithBodyCast s.frame.locals cond s.memory.borrows
+        s.memory.globals body.layouts s.memory.callerLocals
+        (bodyLocalDeclsOf (some body)) s.memory.callStack with
+    | ub => rw [hEv] at hStep; cases hStep
+    | unsupported => rw [hEv] at hStep; cases hStep
+    | ok v ls' =>
+      rw [hEv] at hStep
+      cases v with
+      | scalar sc =>
+        dsimp only at hStep
+        cases expected with
+        | true =>
+          dsimp only at hStep
+          cases hBeq : Nat.beq sc.bits 1 with
+          | true =>
+            rw [hBeq] at hStep
+            dsimp only [ofV2026MirStepNode, MirStepNode.step] at hStep
+            injection hStep with hEq
+            rw [← hEq]
+          | false =>
+            rw [hBeq] at hStep
+            cases unwind with
+            | unreachable => cases hStep
+            | terminate => cases hStep
+            | continue_ =>
+              dsimp only [applyUnwindAction] at hStep
+              rw [hRoot.1] at hStep
+              dsimp only [unwindFromCallStack] at hStep
+              cases hCeil : s.memory.rootUnwindCeiling <;> (rw [hCeil] at hStep; cases hStep)
+            | cleanup cleanupBb =>
+              dsimp only [applyUnwindAction, ofV2026MirStepNode,
+                MirStepNode.step] at hStep
+              injection hStep with hEq
+              rw [← hEq]
+        | false =>
+          dsimp only at hStep
+          cases hBeq : Nat.beq sc.bits 0 with
+          | true =>
+            rw [hBeq] at hStep
+            dsimp only [ofV2026MirStepNode, MirStepNode.step] at hStep
+            injection hStep with hEq
+            rw [← hEq]
+          | false =>
+            rw [hBeq] at hStep
+            cases unwind with
+            | unreachable => cases hStep
+            | terminate => cases hStep
+            | continue_ =>
+              dsimp only [applyUnwindAction] at hStep
+              rw [hRoot.1] at hStep
+              dsimp only [unwindFromCallStack] at hStep
+              cases hCeil : s.memory.rootUnwindCeiling <;> (rw [hCeil] at hStep; cases hStep)
+            | cleanup cleanupBb =>
+              dsimp only [applyUnwindAction, ofV2026MirStepNode,
+                MirStepNode.step] at hStep
+              injection hStep with hEq
+              rw [← hEq]
+      | unit => cases hStep
+      | ptr _ _ => cases hStep
+      | aggregate _ _ => cases hStep
+      | uninit => cases hStep
+  | inlineAsm _ _ _ =>
+    rw [hKind] at hStep
+    cases hStep
+
+/-- Seal a root-frame statement step directly into `StepShieldV2026`. -/
+theorem StepShieldV2026.of_stmt_root {body : CapturedMir}
+    {bb : BasicBlockData} {s : MachineState} {stmt : Statement}
+    {r : StepResult MachineState MirOutcome V2026StepFault}
+    (hRoot : IsRootFrameV2026 body s)
+    (hPhase : isSupportedPhaseV2026 body.phase = true)
+    (hBB : get? body.basicBlocks s.frame.blockIdx = some bb)
+    (hStmt : get? bb.statements s.frame.stmtIdx = some stmt)
+    (hEval : ofV2026MirStepNode
+      (evalStmt s stmt body.localDecls body.layouts) = r) :
+    StepShieldV2026 body s r :=
+  StepShieldV2026.seal
+    ((v2026Step_stmt_root hRoot hPhase hBB hStmt).trans hEval)
 
 /-- Seal a single-frame statement step directly into `StepShieldV2026`. -/
 theorem StepShieldV2026.of_stmt_single {body : CapturedMir}
@@ -1471,11 +1769,23 @@ theorem StepShieldV2026.of_stmt_single {body : CapturedMir}
     (hEval : ofV2026MirStepNode
       (evalStmt s stmt body.localDecls body.layouts) = r) :
     StepShieldV2026 body s r :=
-  StepShieldV2026.seal
-    ((v2026Step_stmt_single hSingle hPhase hBB hStmt).trans hEval)
+  StepShieldV2026.of_stmt_root (hSingle.toRoot body) hPhase hBB hStmt hEval
 
-/-- Seal a single-frame non-call terminator step directly into
-`StepShieldV2026`. -/
+/-- Seal a root-frame terminator step directly into `StepShieldV2026`. -/
+theorem StepShieldV2026.of_term_root {body : CapturedMir}
+    {bb : BasicBlockData} {s : MachineState}
+    {r : StepResult MachineState MirOutcome V2026StepFault}
+    (hRoot : IsRootFrameV2026 body s)
+    (hPhase : isSupportedPhaseV2026 body.phase = true)
+    (hBB : get? body.basicBlocks s.frame.blockIdx = some bb)
+    (hEnd : s.frame.stmtIdx = length bb.statements)
+    (hEval : ofV2026MirStepNode
+      (evalTerminator s bb.terminator (some body)) = r) :
+    StepShieldV2026 body s r :=
+  StepShieldV2026.seal
+    ((v2026Step_term_root hRoot hPhase hBB hEnd).trans hEval)
+
+/-- Seal a single-frame terminator step directly into `StepShieldV2026`. -/
 theorem StepShieldV2026.of_term_single {body : CapturedMir}
     {bb : BasicBlockData} {s : MachineState}
     {r : StepResult MachineState MirOutcome V2026StepFault}
@@ -1483,12 +1793,10 @@ theorem StepShieldV2026.of_term_single {body : CapturedMir}
     (hPhase : isSupportedPhaseV2026 body.phase = true)
     (hBB : get? body.basicBlocks s.frame.blockIdx = some bb)
     (hEnd : s.frame.stmtIdx = length bb.statements)
-    (hNotCall : isCallTerminatorV2026 bb.terminator.kind = false)
     (hEval : ofV2026MirStepNode
       (evalTerminator s bb.terminator (some body)) = r) :
     StepShieldV2026 body s r :=
-  StepShieldV2026.seal
-    ((v2026Step_term_single hSingle hPhase hBB hEnd hNotCall).trans hEval)
+  StepShieldV2026.of_term_root (hSingle.toRoot body) hPhase hBB hEnd hEval
 
 /-- Rewrite the machine state inside an opaque `StepShieldV2026` barrier. -/
 theorem StepShieldV2026.congr_state {body : CapturedMir}
@@ -1657,6 +1965,44 @@ theorem no_fault_of_runsV2026 {body : CapturedMir} {post : MirOutcome → Prop}
 
 /-! ## Part V: Bridges into `ExecWithinStepsV2026` & Verification Claims -/
 
+/-- Resumable root-frame `.return_` step bundled directly with
+`ReturnMemGoalV2026` (valid both at initial entry and after an inlined callee
+returns with `activeCallee = some body`). -/
+theorem runsV2026_root_return_with_memGoal_of_root {body : CapturedMir}
+    {bb : BasicBlockData} {s : MachineState} {retVal : Value}
+    {W : AllocId → Prop} {extra : Prop}
+    (hRoot : IsRootFrameV2026 body s)
+    (hPhase : isSupportedPhaseV2026 body.phase = true)
+    (hBB : get? body.basicBlocks s.frame.blockIdx = some bb)
+    (hEnd : s.frame.stmtIdx = length bb.statements)
+    (hTerm : bb.terminator.kind = .return_)
+    (hRet : get? s.frame.locals 0 = some (.init retVal))
+    (hProt :
+      hasFrameDeallocProtectorConflict s.memory.borrows
+        s.memory.activeProtectors 0 (length s.frame.locals) = false)
+    (hInit : valueContainsUninit retVal = false) (hExtra : extra) :
+    let memAfter : Memory :=
+      { s.memory with
+        borrows :=
+          disableFrameBorrows s.memory.borrows 0 (length s.frame.locals) }
+    RunsV2026 body
+      (fun out =>
+        out = .normal (retVal, memAfter) ∧
+        ReturnMemGoalV2026 W (length s.frame.locals) s.memory memAfter extra)
+      s := by
+  have hNone : get? bb.statements s.frame.stmtIdx = none := by
+    rw [hEnd]
+    exact seqGet?_length_none bb.statements
+  have hBeq : Nat.beq s.frame.stmtIdx (length bb.statements) = true := by
+    rw [hEnd]
+    exact nat_beq_refl (length bb.statements)
+  have hStep :=
+    v2026Step_return_ok hRoot.activeBody_eq hPhase hBB hNone hBeq hTerm hRoot.1
+      hRet hProt hInit
+  exact runsV2026_done hStep
+    ⟨rfl, ReturnMemGoalV2026.of_root_return W (length s.frame.locals)
+      s.memory hExtra⟩
+
 /-- Root-frame `.return_` step bundled directly with `ReturnMemGoalV2026`. -/
 theorem runsV2026_root_return_with_memGoal {body : CapturedMir}
     {bb : BasicBlockData} {s : MachineState} {retVal : Value}
@@ -1679,23 +2025,9 @@ theorem runsV2026_root_return_with_memGoal {body : CapturedMir}
       (fun out =>
         out = .normal (retVal, memAfter) ∧
         ReturnMemGoalV2026 W (length s.frame.locals) s.memory memAfter extra)
-      s := by
-  have hCur : activeBodyV2026 body s = body := by
-    unfold activeBodyV2026
-    rw [hSingle.2]
-    rfl
-  have hNone : get? bb.statements s.frame.stmtIdx = none := by
-    rw [hEnd]
-    exact seqGet?_length_none bb.statements
-  have hBeq : Nat.beq s.frame.stmtIdx (length bb.statements) = true := by
-    rw [hEnd]
-    exact nat_beq_refl (length bb.statements)
-  have hStep :=
-    v2026Step_return_ok hCur hPhase hBB hNone hBeq hTerm hSingle.1 hRet hProt
-      hInit
-  exact runsV2026_done hStep
-    ⟨rfl, ReturnMemGoalV2026.of_root_return W (length s.frame.locals)
-      s.memory hExtra⟩
+      s :=
+  runsV2026_root_return_with_memGoal_of_root (hSingle.toRoot body) hPhase hBB
+    hEnd hTerm hRet hProt hInit hExtra
 
 theorem execWithinStepsV2026_of_stepGoalShield {body : CapturedMir}
     {args : List Value} {callees : List CapturedMir}

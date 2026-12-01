@@ -258,6 +258,66 @@ def valueLocalRefTargetsV2026 (bs : List BorrowEntry) (v : Value) :
     List (Nat × Local) :=
   ptrsLocalRefTargetsV2026 bs (valuePtrsV2026 v)
 
+/-- Membership characterization for `ptrsLocalRefTargetsV2026`. -/
+theorem mem_ptrsLocalRefTargetsV2026_iff {bs : List BorrowEntry}
+    {pair : Nat × Local} :
+    ∀ {ps : List ProvenancePtr},
+      pair ∈ ptrsLocalRefTargetsV2026 bs ps ↔
+        ∃ p e,
+          p ∈ ps ∧
+          lookupBorrow bs p.tag = some e ∧
+          e.targetFrameDepth = pair.1 ∧
+          e.targetLocal = pair.2
+  | [] =>
+    Iff.intro (fun h => nomatch h) (fun ⟨_, _, hMem, _⟩ => nomatch hMem)
+  | p :: rest => by
+    constructor
+    · intro h
+      dsimp only [ptrsLocalRefTargetsV2026, List.foldr] at h
+      cases hLk : lookupBorrow bs p.tag with
+      | none =>
+        rw [hLk] at h
+        let ⟨q, e, hIn, hQ, hD, hL⟩ :=
+          (mem_ptrsLocalRefTargetsV2026_iff (bs := bs) (ps := rest)).mp h
+        exact ⟨q, e, .tail p hIn, hQ, hD, hL⟩
+      | some e =>
+        rw [hLk] at h
+        cases h with
+        | head _ => exact ⟨p, e, .head rest, hLk, rfl, rfl⟩
+        | tail _ hT =>
+          let ⟨q, e', hIn, hQ, hD, hL⟩ :=
+            (mem_ptrsLocalRefTargetsV2026_iff (bs := bs) (ps := rest)).mp hT
+          exact ⟨q, e', .tail p hIn, hQ, hD, hL⟩
+    · intro ⟨q, e, hIn, hLk, hD, hL⟩
+      dsimp only [ptrsLocalRefTargetsV2026, List.foldr]
+      cases hIn with
+      | head _ =>
+        rw [hLk]
+        dsimp only
+        cases pair with
+        | mk pd pl =>
+          dsimp only at hD hL
+          rw [hD, hL]
+          exact .head _
+      | tail _ hInRest =>
+        have hTail :=
+          (mem_ptrsLocalRefTargetsV2026_iff (bs := bs) (ps := rest)).mpr
+            ⟨q, e, hInRest, hLk, hD, hL⟩
+        cases lookupBorrow bs p.tag with
+        | none => exact hTail
+        | some _ => exact .tail _ hTail
+
+/-- Membership characterization for `valueLocalRefTargetsV2026`. -/
+theorem mem_valueLocalRefTargetsV2026_iff {bs : List BorrowEntry} {v : Value}
+    {pair : Nat × Local} :
+    pair ∈ valueLocalRefTargetsV2026 bs v ↔
+      ∃ p e,
+        p ∈ valuePtrsV2026 v ∧
+        lookupBorrow bs p.tag = some e ∧
+        e.targetFrameDepth = pair.1 ∧
+        e.targetLocal = pair.2 :=
+  mem_ptrsLocalRefTargetsV2026_iff
+
 private def valueHasNoUninitAuxV2026 (x : Sum Value (List Value))
     (h : Acc ValueSubV2026 x) : Bool :=
   @Acc.rec (Sum Value (List Value)) ValueSubV2026 (fun _ _ => Bool)
@@ -436,10 +496,100 @@ theorem valueNoFrameDanglingPtr_survives_disableFrameBorrows
       rw [hT] at hEq; cases hEq
     exact lookupBorrow_disableFrameBorrows_other_depth hLook hNe
 
+/-- Equivalence between `ValueNoFrameDanglingPtrV2026` and the computable
+collector `valueLocalRefTargetsV2026`. -/
+theorem valueNoFrameDanglingPtr_iff_localRefTargets {frameDepth nLocals : Nat}
+    {mem : Memory} {v : Value} :
+    ValueNoFrameDanglingPtrV2026 frameDepth nLocals mem v ↔
+      ∀ pair, pair ∈ valueLocalRefTargetsV2026 mem.borrows v →
+        pair.1 = frameDepth → nLocals ≤ pair.2 := by
+  constructor
+  · intro h pair hMem hD
+    let ⟨p, e, hp, hLk, hEd, hEl⟩ :=
+      (mem_valueLocalRefTargetsV2026_iff).mp hMem
+    rw [← hEl]
+    exact h p e hp hLk (hEd.trans hD)
+  · intro h p e hp hLk hD
+    exact h (e.targetFrameDepth, e.targetLocal)
+      ((mem_valueLocalRefTargetsV2026_iff).mpr ⟨p, e, hp, hLk, rfl, rfl⟩) hD
+
+/-- Total computable checker for `ValueNoFrameDanglingPtrV2026` built directly
+from `valueLocalRefTargetsV2026` (`List.foldr`, zero `._unsafe_rec`, zero
+`_sparseCasesOn`). -/
+def valueHasNoFrameDanglingPtrV2026 (frameDepth nLocals : Nat) (mem : Memory)
+    (v : Value) : Bool :=
+  List.foldr
+    (fun pair ih =>
+      match Nat.beq pair.1 frameDepth with
+      | false => ih
+      | true => Bool.and (Nat.ble nLocals pair.2) ih)
+    true
+    (valueLocalRefTargetsV2026 mem.borrows v)
+
+private theorem foldr_noFrameDangling_iff (frameDepth nLocals : Nat) :
+    ∀ xs : List (Nat × Local),
+      List.foldr
+        (fun pair ih =>
+          match Nat.beq pair.1 frameDepth with
+          | false => ih
+          | true => Bool.and (Nat.ble nLocals pair.2) ih)
+        true xs = true ↔
+        ∀ pair, pair ∈ xs → pair.1 = frameDepth → nLocals ≤ pair.2
+  | [] => Iff.intro (fun _ _ h => nomatch h) (fun _ => rfl)
+  | pair :: rest => by
+    constructor
+    · intro h q hq hD
+      dsimp only [List.foldr] at h
+      cases hEq : Nat.beq pair.1 frameDepth with
+      | false =>
+        rw [hEq] at h
+        cases hq with
+        | head _ =>
+          have hT : Nat.beq pair.1 frameDepth = true := by
+            rw [hD]; exact nat_beq_refl frameDepth
+          rw [hT] at hEq; cases hEq
+        | tail _ hIn =>
+          exact (foldr_noFrameDangling_iff frameDepth nLocals rest).mp h q hIn hD
+      | true =>
+        rw [hEq] at h
+        cases hBle : Nat.ble nLocals pair.2 with
+        | false => rw [hBle] at h; cases h
+        | true =>
+          rw [hBle] at h
+          cases hq with
+          | head _ => exact (nat_ble_iff _ _).mp hBle
+          | tail _ hIn =>
+            exact (foldr_noFrameDangling_iff frameDepth nLocals rest).mp h q
+              hIn hD
+    · intro hAll
+      dsimp only [List.foldr]
+      cases hEq : Nat.beq pair.1 frameDepth with
+      | false =>
+        exact (foldr_noFrameDangling_iff frameDepth nLocals rest).mpr
+          (fun q hq => hAll q (.tail _ hq))
+      | true =>
+        have hLe : nLocals ≤ pair.2 :=
+          hAll pair (.head _) (Nat.eq_of_beq_eq_true hEq)
+        rw [(nat_ble_iff _ _).mpr hLe]
+        exact (foldr_noFrameDangling_iff frameDepth nLocals rest).mpr
+          (fun q hq => hAll q (.tail _ hq))
+
+/-- Soundness and completeness of the computable
+`valueHasNoFrameDanglingPtrV2026` checker against
+`ValueNoFrameDanglingPtrV2026`. -/
+theorem valueHasNoFrameDanglingPtrV2026_eq_true_iff {frameDepth nLocals : Nat}
+    {mem : Memory} {v : Value} :
+    valueHasNoFrameDanglingPtrV2026 frameDepth nLocals mem v = true ↔
+      ValueNoFrameDanglingPtrV2026 frameDepth nLocals mem v := by
+  unfold valueHasNoFrameDanglingPtrV2026
+  rw [foldr_noFrameDangling_iff]
+  exact valueNoFrameDanglingPtr_iff_localRefTargets.symm
+
 /-- Universal entry non-dangling theorem: at root entry (`callStack = []`), if
 every borrow in `mem.borrows` targets `callerLocals` (`≥ nLocals`) or another
-frame, then EVERY `Value` `v` satisfies `ValueNoFrameDanglingPtrV2026` and all
-its borrows survive `disableFrameBorrows` across `TerminatorKind.return_`. -/
+frame, then EVERY `Value` `v` satisfies `ValueNoFrameDanglingPtrV2026 0` and all
+its borrows survive `disableFrameBorrows` at `length mem.callStack` across
+`TerminatorKind.return_`. -/
 theorem valueNoFrameDanglingPtr_of_entry_callerLocals {nLocals : Nat}
     {mem : Memory} (hStack : mem.callStack = [])
     (hCaller : BorrowsAllCallerOwnedV2026 nLocals mem.borrows) (v : Value) :
@@ -447,15 +597,18 @@ theorem valueNoFrameDanglingPtr_of_entry_callerLocals {nLocals : Nat}
       (∀ p e,
         p ∈ valuePtrsV2026 v →
         lookupBorrow mem.borrows p.tag = some e →
-        lookupBorrow (disableFrameBorrows mem.borrows 0 nLocals) p.tag =
+        lookupBorrow
+            (disableFrameBorrows mem.borrows (length mem.callStack) nLocals)
+            p.tag =
           some e) := by
-  have _ := hStack
   have hNoDang : ValueNoFrameDanglingPtrV2026 0 nLocals mem v := by
     intro p e _ hLook hD
     cases hCaller e (lookupBorrow_mem hLook) with
     | inl hNe => exact False.elim (hNe hD)
     | inr hGe => exact hGe
-  exact ⟨hNoDang, valueNoFrameDanglingPtr_survives_disableFrameBorrows hNoDang⟩
+  refine ⟨hNoDang, ?_⟩
+  rw [hStack]
+  exact valueNoFrameDanglingPtr_survives_disableFrameBorrows hNoDang
 
 theorem valueNoFrameDanglingPtr_unit (d n : Nat) (mem : Memory) :
     ValueNoFrameDanglingPtrV2026 d n mem .unit :=
@@ -1689,6 +1842,824 @@ theorem evalRvalue_ref_deref_global_preserves_confinement
     hasEscapingRodataPtr_entry_false callerGlobals mem hGlobals childVal
   exact ⟨hEval, CutMemStepV2026.refl hInv, hConf, hNoDang, hNoRo⟩
 
+private theorem lookupBorrow_tag_eq {tag : Nat} {e : BorrowEntry} :
+    ∀ {bs : List BorrowEntry}, lookupBorrow bs tag = some e → e.tag = tag
+  | [], h => by cases h
+  | b :: rest, h => by
+    unfold lookupBorrow at h
+    cases hB : Nat.beq b.tag tag with
+    | true =>
+      rw [hB] at h
+      injection h with hEq
+      subst hEq
+      exact Nat.eq_of_beq_eq_true hB
+    | false =>
+      rw [hB] at h
+      exact lookupBorrow_tag_eq h
+
+private theorem list_get?_some_lt_length {α : Type} :
+    ∀ {xs : List α} {idx : Nat} {x : α},
+      get? xs idx = some x → idx < xs.length
+  | [], _, _, h => by cases h
+  | _ :: _, 0, _, _ => Nat.zero_lt_succ _
+  | _ :: rest, idx + 1, _, h =>
+    Nat.succ_lt_succ (list_get?_some_lt_length (xs := rest) h)
+
+private theorem list_set_eq_of_get? {α : Type} :
+    ∀ {xs : List α} {idx : Nat} {x : α},
+      get? xs idx = some x → xs.set idx x = xs
+  | [], _, _, h => by cases h
+  | y :: rest, 0, x, h => by
+    injection h with hEq
+    subst hEq
+    rfl
+  | y :: rest, idx + 1, x, h =>
+    congrArg (y :: ·) (list_set_eq_of_get? h)
+
+/-- Writing back the exact element already present at `idx` leaves `xs`
+unchanged. -/
+theorem seqSet?_same_of_get? {α : Type} {xs : List α} {idx : Nat} {x : α}
+    (h : get? xs idx = some x) : set? xs idx x = some xs := by
+  unfold set?
+  rw [ite_true_of (list_get?_some_lt_length h), list_set_eq_of_get? h]
+
+/-- Structural closure of return-safety confinement across a real
+`Trusted.Rustc.V2026_06_01.MirSemantics.evalStmt` function-entry retag
+(`StatementKind.retag .fnEntry`) on a caller-owned borrow-table `&T`/`&mut T`
+local: allocates fresh child tag `s.memory.nextTag`, attaches protector
+`s.memory.nextProtector`, pushes it onto `activeProtectors`, preserves
+`CutMemStepV2026`, `ValueNoFrameDanglingPtrV2026`, and
+`HasEscapingRodataPtrV2026 = false`. -/
+theorem evalStmt_retag_fnEntry_callerLocal_preserves_confinement
+    {body : CapturedMir} {s : MachineState} {lid : Local}
+    {decls : List LocalDecl} {layouts : LayoutTable}
+    {parentPtr : ProvenancePtr} {ptrSz : Nat} {decl : LocalDecl}
+    {mutability : Mutability} {pointee : RigidTy} {parentEntry : BorrowEntry}
+    {locals' : List LocalSlot} {callerGlobals : List CapturedAllocation}
+    (hInv : CutRunMemInvV2026 body (length s.frame.locals) s.memory)
+    (hGlobals : s.memory.globals = callerGlobals)
+    (hSlot : get? s.frame.locals lid = some (.init (.ptr parentPtr ptrSz)))
+    (hDecl : get? decls lid = some decl)
+    (hRefTy : decl.ty.kind = .ref mutability pointee)
+    (hInhab : rigidTyIsUninhabited 16 pointee = false)
+    (hLook : lookupBorrow s.memory.borrows parentPtr.tag = some parentEntry)
+    (hPerm :
+      match parentEntry.perm with
+      | .disabled => False
+      | .unique => True
+      | .reservedFrz _ => True
+      | .reservedIM => True
+      | .frozen => True
+      | .cell => True)
+    (hNoReadUB :
+      let skipInitRead : Bool :=
+        match fnEntryRetagPerm mutability pointee with
+        | .cell => true
+        | .unique => rigidTyIsZeroSized 16 pointee
+        | .reservedFrz _ => rigidTyIsZeroSized 16 pointee
+        | .reservedIM => rigidTyIsZeroSized 16 pointee
+        | .frozen => rigidTyIsZeroSized 16 pointee
+        | .disabled => rigidTyIsZeroSized 16 pointee
+      (match skipInitRead with
+       | true => false
+       | false =>
+         hasTreeReadUB s.memory.borrows s.memory.borrows
+           s.memory.activeProtectors parentEntry.targetLocal
+           (.some parentPtr.tag) parentEntry.targetProjection
+           parentEntry.rangeOffset parentEntry.rangeLen
+           parentEntry.targetFrameDepth) = false)
+    (hSet :
+      set? s.frame.locals lid
+          (.init (.ptr
+            { allocId := s.memory.nextTag
+              offsetBytes := parentPtr.offsetBytes } ptrSz)) =
+        some locals') :
+    let childVal : Value :=
+      .ptr { allocId := s.memory.nextTag
+             offsetBytes := parentPtr.offsetBytes } ptrSz
+    ∃ mem' : Memory,
+      evalStmt s
+          { kind := .retag .fnEntry { local_ := lid, projection := [] }
+            span := "" }
+          decls layouts =
+        MirStepNode.step (advanceStmt s locals' mem') ∧
+      CutMemStepV2026 (length s.frame.locals) s.memory mem' ∧
+      (∃ childE : BorrowEntry,
+        lookupBorrow mem'.borrows s.memory.nextTag = some childE ∧
+        childE.targetLocal = parentEntry.targetLocal ∧
+        childE.targetFrameDepth = parentEntry.targetFrameDepth ∧
+        childE.targetProjection = parentEntry.targetProjection ∧
+        childE.parentTag = some parentPtr.tag ∧
+        childE.protector = some s.memory.nextProtector) ∧
+      ValueNoFrameDanglingPtrV2026 0 (length s.frame.locals) mem' childVal ∧
+      HasEscapingRodataPtrV2026 callerGlobals mem' childVal = false ∧
+      mem'.nextTag = Nat.add s.memory.nextTag 1 ∧
+      mem'.nextProtector = Nat.add s.memory.nextProtector 1 ∧
+      mem'.activeProtectors =
+        s.memory.nextProtector :: s.memory.activeProtectors := by
+  intro childVal
+  let childPerm := fnEntryRetagPerm mutability pointee
+  let skipInitRead : Bool :=
+    match childPerm with
+    | .cell => true
+    | .unique => rigidTyIsZeroSized 16 pointee
+    | .reservedFrz _ => rigidTyIsZeroSized 16 pointee
+    | .reservedIM => rigidTyIsZeroSized 16 pointee
+    | .frozen => rigidTyIsZeroSized 16 pointee
+    | .disabled => rigidTyIsZeroSized 16 pointee
+  let borrowsAfterRead : List BorrowEntry :=
+    match skipInitRead with
+    | true => s.memory.borrows
+    | false =>
+      freezeTreeBorrowsOnReadAtProj s.memory.borrows s.memory.borrows
+        parentEntry.targetLocal (.some parentPtr.tag)
+        parentEntry.targetProjection parentEntry.rangeOffset
+        parentEntry.rangeLen s.memory.activeProtectors
+        parentEntry.targetFrameDepth
+  let childEntry : BorrowEntry :=
+    { tag := s.memory.nextTag
+      targetLocal := parentEntry.targetLocal
+      targetFrameDepth := parentEntry.targetFrameDepth
+      allocDead := parentEntry.allocDead
+      targetProjection := parentEntry.targetProjection
+      perm := childPerm
+      rangeOffset := parentEntry.rangeOffset
+      rangeLen := parentEntry.rangeLen
+      protector := .some s.memory.nextProtector
+      parentTag := .some parentPtr.tag }
+  let mem' : Memory :=
+    { s.memory with
+      borrows := childEntry :: borrowsAfterRead
+      nextTag := Nat.add s.memory.nextTag 1
+      activeProtectors := s.memory.nextProtector :: s.memory.activeProtectors
+      nextProtector := Nat.add s.memory.nextProtector 1 }
+  have hEvalOp :
+      evalOperand s.frame.locals (.copy { local_ := lid, projection := [] })
+        s.memory.borrows s.memory.globals layouts s.memory.callerLocals decls
+        s.memory.callStack =
+      .ok (.ptr parentPtr ptrSz) s.frame.locals := by
+    unfold evalOperand
+    dsimp only
+    rw [hSlot]
+    rfl
+  have hPlaceTy :
+      placeTy decls layouts { local_ := lid, projection := [] } =
+        some decl.ty := by
+    unfold placeTy
+    dsimp only
+    rw [hDecl]
+  have hEval :
+      evalStmt s
+          { kind := .retag .fnEntry { local_ := lid, projection := [] }
+            span := "" }
+          decls layouts =
+        MirStepNode.step (advanceStmt s locals' mem') := by
+    unfold evalStmt
+    dsimp only
+    rw [hEvalOp]
+    dsimp only
+    rw [hPlaceTy]
+    cases hDeclTy : decl.ty with
+    | mk dKind dLay =>
+      rw [hDeclTy] at hRefTy
+      dsimp only at hRefTy
+      subst hRefTy
+      dsimp only
+      rw [hInhab]
+      dsimp only
+      rw [hLook]
+      dsimp only
+      have hEvalFn :
+          evalFnEntryRetag s decls layouts { local_ := lid, projection := [] }
+            parentPtr ptrSz parentEntry s.frame.locals =
+          MirStepNode.step (advanceStmt s locals' mem') := by
+        unfold evalFnEntryRetag
+        dsimp only
+        rw [hPlaceTy, hDeclTy]
+        dsimp only
+        rw [hInhab]
+        dsimp only
+        cases hPermC : fnEntryRetagPerm mutability pointee with
+        | cell =>
+          dsimp only
+          rw [hSet]
+          dsimp only [mem', childEntry, borrowsAfterRead, skipInitRead, childPerm]
+          rw [hPermC]
+        | unique =>
+          dsimp only [skipInitRead, childPerm] at hNoReadUB
+          rw [hPermC] at hNoReadUB
+          dsimp only at hNoReadUB
+          dsimp only
+          refine bool_match_false_eq hNoReadUB ?_
+          rw [hSet]
+          dsimp only [mem', childEntry, borrowsAfterRead, skipInitRead, childPerm]
+          rw [hPermC]
+          rfl
+        | reservedFrz _ =>
+          dsimp only [skipInitRead, childPerm] at hNoReadUB
+          rw [hPermC] at hNoReadUB
+          dsimp only at hNoReadUB
+          dsimp only
+          refine bool_match_false_eq hNoReadUB ?_
+          rw [hSet]
+          dsimp only [mem', childEntry, borrowsAfterRead, skipInitRead, childPerm]
+          rw [hPermC]
+          rfl
+        | reservedIM =>
+          dsimp only [skipInitRead, childPerm] at hNoReadUB
+          rw [hPermC] at hNoReadUB
+          dsimp only at hNoReadUB
+          dsimp only
+          refine bool_match_false_eq hNoReadUB ?_
+          rw [hSet]
+          dsimp only [mem', childEntry, borrowsAfterRead, skipInitRead, childPerm]
+          rw [hPermC]
+          rfl
+        | frozen =>
+          dsimp only [skipInitRead, childPerm] at hNoReadUB
+          rw [hPermC] at hNoReadUB
+          dsimp only at hNoReadUB
+          dsimp only
+          refine bool_match_false_eq hNoReadUB ?_
+          rw [hSet]
+          dsimp only [mem', childEntry, borrowsAfterRead, skipInitRead, childPerm]
+          rw [hPermC]
+          rfl
+        | disabled =>
+          dsimp only [skipInitRead, childPerm] at hNoReadUB
+          rw [hPermC] at hNoReadUB
+          dsimp only at hNoReadUB
+          dsimp only
+          refine bool_match_false_eq hNoReadUB ?_
+          rw [hSet]
+          dsimp only [mem', childEntry, borrowsAfterRead, skipInitRead, childPerm]
+          rw [hPermC]
+          rfl
+      cases hP : parentEntry.perm with
+      | disabled => rw [hP] at hPerm; exact False.elim hPerm
+      | unique => exact hEvalFn
+      | reservedFrz _ => exact hEvalFn
+      | reservedIM => exact hEvalFn
+      | frozen => exact hEvalFn
+      | cell => exact hEvalFn
+  have hParentCO :
+      parentEntry.targetFrameDepth ≠ 0 ∨
+        length s.frame.locals ≤ parentEntry.targetLocal :=
+    hInv.borrowsCallerOwned parentEntry (lookupBorrow_mem hLook)
+  have hCO' : BorrowsAllCallerOwnedV2026 (length s.frame.locals) mem'.borrows := by
+    intro e he
+    cases he with
+    | head _ => exact hParentCO
+    | tail _ hIn =>
+      dsimp only [borrowsAfterRead] at hIn
+      cases hSk : skipInitRead with
+      | true => rw [hSk] at hIn; exact hInv.borrowsCallerOwned e hIn
+      | false =>
+        rw [hSk] at hIn
+        exact freezeTreeBorrowsOnReadAtProj_preserves_callerOwned
+          hInv.borrowsCallerOwned e hIn
+  have hFresh' : NextTagFreshV2026 mem' := by
+    intro e he
+    cases he with
+    | head _ => exact Nat.lt_succ_self s.memory.nextTag
+    | tail _ hIn =>
+      have hLt : e.tag < s.memory.nextTag := by
+        dsimp only [borrowsAfterRead] at hIn
+        cases hSk : skipInitRead with
+        | true => rw [hSk] at hIn; exact hInv.nextTagFresh e hIn
+        | false =>
+          rw [hSk] at hIn
+          exact freezeTreeBorrowsOnReadAtProj_preserves_tag_lt
+            hInv.nextTagFresh e hIn
+      exact Nat.lt_trans hLt (Nat.lt_succ_self s.memory.nextTag)
+  have hMeta' :
+      ∀ tag e,
+        lookupBorrow s.memory.borrows tag = some e →
+        ∃ e',
+          lookupBorrow mem'.borrows tag = some e' ∧
+          e'.targetLocal = e.targetLocal ∧
+          e'.targetFrameDepth = e.targetFrameDepth ∧
+          e'.targetProjection = e.targetProjection ∧
+          e'.parentTag = e.parentTag := by
+    intro tag e hL
+    have hTagEq : e.tag = tag := lookupBorrow_tag_eq hL
+    have hTagLt : tag < s.memory.nextTag := by
+      rw [← hTagEq]
+      exact hInv.nextTagFresh e (lookupBorrow_mem hL)
+    have hHeadNe : Nat.beq s.memory.nextTag tag = false :=
+      nat_beq_false_of_ne_v2026 (Nat.ne_of_gt hTagLt)
+    dsimp only [mem', borrowsAfterRead]
+    cases skipInitRead with
+    | true =>
+      refine ⟨e, ?_, rfl, rfl, rfl, rfl⟩
+      unfold lookupBorrow
+      rw [hHeadNe]
+      exact hL
+    | false =>
+      let ⟨e', hL', h1, h2, h3, h4⟩ :=
+        lookupBorrow_freezeTreeBorrowsOnReadAtProj_meta
+          (all := s.memory.borrows) (loc := parentEntry.targetLocal)
+          (rTag := .some parentPtr.tag) (rProj := parentEntry.targetProjection)
+          (rOff := parentEntry.rangeOffset) (rLen := parentEntry.rangeLen)
+          (prots := s.memory.activeProtectors)
+          (depth := parentEntry.targetFrameDepth) hL
+      refine ⟨e', ?_, h1, h2, h3, h4⟩
+      unfold lookupBorrow
+      rw [hHeadNe]
+      exact hL'
+  have hNoStale' :
+      ∀ tag, tag < s.memory.nextTag →
+        lookupBorrow s.memory.borrows tag = none →
+        lookupBorrow mem'.borrows tag = none := by
+    intro tag hTagLt hN
+    have hHeadNe : Nat.beq s.memory.nextTag tag = false :=
+      nat_beq_false_of_ne_v2026 (Nat.ne_of_gt hTagLt)
+    dsimp only [mem', borrowsAfterRead]
+    cases skipInitRead with
+    | true =>
+      unfold lookupBorrow
+      rw [hHeadNe]
+      exact hN
+    | false =>
+      unfold lookupBorrow
+      rw [hHeadNe]
+      exact lookupBorrow_freezeTreeBorrowsOnReadAtProj_none hN
+  have hStep : CutMemStepV2026 (length s.frame.locals) s.memory mem' :=
+    ⟨⟨fun _ _ h _ => h, Nat.le_refl _, Nat.le_succ _, Nat.le_succ _,
+      rfl, rfl, rfl, rfl, fun _ h => h, rfl⟩,
+     rfl, hInv.callStackNil, rfl, hCO', hFresh', hMeta',
+     rfl, rfl, ⟨[s.memory.nextProtector], rfl⟩, hNoStale'⟩
+  have hChildLook :
+      lookupBorrow mem'.borrows s.memory.nextTag = some childEntry := by
+    unfold lookupBorrow
+    rw [nat_beq_refl s.memory.nextTag]
+  have hNoDang :
+      ValueNoFrameDanglingPtrV2026 0 (length s.frame.locals) mem' childVal :=
+    (valueNoFrameDanglingPtr_of_entry_callerLocals hStep.callStackNil hCO'
+      childVal).1
+  have hNoRo : HasEscapingRodataPtrV2026 callerGlobals mem' childVal = false :=
+    hasEscapingRodataPtr_entry_false callerGlobals mem' hGlobals childVal
+  exact ⟨mem', hEval, hStep,
+    ⟨childEntry, hChildLook, rfl, rfl, rfl, rfl, rfl⟩, hNoDang, hNoRo,
+    rfl, rfl, rfl⟩
+
+/-- Structural closure of return-safety confinement across a real
+`Trusted.Rustc.V2026_06_01.MirSemantics.evalStmt` non-function-entry retag
+(`.default`, `.twoPhase`, or `.raw`) on a caller-owned borrow-table
+`&T`/`&mut T` local: allocates unprotected fresh child tag `s.memory.nextTag`,
+keeps `activeProtectors`/`nextProtector` verbatim, and preserves
+`CutMemStepV2026`, `ValueNoFrameDanglingPtrV2026`, and
+`HasEscapingRodataPtrV2026 = false`. -/
+theorem evalStmt_retag_nonFnEntry_callerLocal_preserves_confinement
+    {body : CapturedMir} {retagKind : RetagKind} {s : MachineState}
+    {lid : Local} {decls : List LocalDecl} {layouts : LayoutTable}
+    {parentPtr : ProvenancePtr} {ptrSz : Nat} {decl : LocalDecl}
+    {mutability : Mutability} {pointee : RigidTy} {parentEntry : BorrowEntry}
+    {locals' : List LocalSlot} {callerGlobals : List CapturedAllocation}
+    (hNonFn :
+      match retagKind with
+      | .fnEntry => False
+      | .default => True
+      | .twoPhase => True
+      | .raw => True)
+    (hInv : CutRunMemInvV2026 body (length s.frame.locals) s.memory)
+    (hGlobals : s.memory.globals = callerGlobals)
+    (hSlot : get? s.frame.locals lid = some (.init (.ptr parentPtr ptrSz)))
+    (hDecl : get? decls lid = some decl)
+    (hRefTy : decl.ty.kind = .ref mutability pointee)
+    (hInhab : rigidTyIsUninhabited 16 pointee = false)
+    (hLook : lookupBorrow s.memory.borrows parentPtr.tag = some parentEntry)
+    (hPerm :
+      match parentEntry.perm with
+      | .disabled => False
+      | .unique => True
+      | .reservedFrz _ => True
+      | .reservedIM => True
+      | .frozen => True
+      | .cell => True)
+    (hNoReadUB :
+      let skipInitRead : Bool :=
+        match retagPerm retagKind mutability pointee with
+        | .cell => true
+        | .unique => rigidTyIsZeroSized 16 pointee
+        | .reservedFrz _ => rigidTyIsZeroSized 16 pointee
+        | .reservedIM => rigidTyIsZeroSized 16 pointee
+        | .frozen => rigidTyIsZeroSized 16 pointee
+        | .disabled => rigidTyIsZeroSized 16 pointee
+      (match skipInitRead with
+       | true => false
+       | false =>
+         hasTreeReadUB s.memory.borrows s.memory.borrows
+           s.memory.activeProtectors parentEntry.targetLocal
+           (.some parentPtr.tag) parentEntry.targetProjection
+           parentEntry.rangeOffset parentEntry.rangeLen
+           parentEntry.targetFrameDepth) = false)
+    (hSet :
+      set? s.frame.locals lid
+          (.init (.ptr
+            { allocId := s.memory.nextTag
+              offsetBytes := parentPtr.offsetBytes } ptrSz)) =
+        some locals') :
+    let childVal : Value :=
+      .ptr { allocId := s.memory.nextTag
+             offsetBytes := parentPtr.offsetBytes } ptrSz
+    ∃ mem' : Memory,
+      evalStmt s
+          { kind := .retag retagKind { local_ := lid, projection := [] }
+            span := "" }
+          decls layouts =
+        MirStepNode.step (advanceStmt s locals' mem') ∧
+      CutMemStepV2026 (length s.frame.locals) s.memory mem' ∧
+      (∃ childE : BorrowEntry,
+        lookupBorrow mem'.borrows s.memory.nextTag = some childE ∧
+        childE.targetLocal = parentEntry.targetLocal ∧
+        childE.targetFrameDepth = parentEntry.targetFrameDepth ∧
+        childE.targetProjection = parentEntry.targetProjection ∧
+        childE.parentTag = some parentPtr.tag ∧
+        childE.protector = none) ∧
+      ValueNoFrameDanglingPtrV2026 0 (length s.frame.locals) mem' childVal ∧
+      HasEscapingRodataPtrV2026 callerGlobals mem' childVal = false ∧
+      mem'.nextTag = Nat.add s.memory.nextTag 1 ∧
+      mem'.activeProtectors = s.memory.activeProtectors ∧
+      mem'.nextProtector = s.memory.nextProtector := by
+  intro childVal
+  let childPerm := retagPerm retagKind mutability pointee
+  let skipInitRead : Bool :=
+    match childPerm with
+    | .cell => true
+    | .unique => rigidTyIsZeroSized 16 pointee
+    | .reservedFrz _ => rigidTyIsZeroSized 16 pointee
+    | .reservedIM => rigidTyIsZeroSized 16 pointee
+    | .frozen => rigidTyIsZeroSized 16 pointee
+    | .disabled => rigidTyIsZeroSized 16 pointee
+  let borrowsAfterRead : List BorrowEntry :=
+    match skipInitRead with
+    | true => s.memory.borrows
+    | false =>
+      freezeTreeBorrowsOnReadAtProj s.memory.borrows s.memory.borrows
+        parentEntry.targetLocal (.some parentPtr.tag)
+        parentEntry.targetProjection parentEntry.rangeOffset
+        parentEntry.rangeLen s.memory.activeProtectors
+        parentEntry.targetFrameDepth
+  let childEntry : BorrowEntry :=
+    { tag := s.memory.nextTag
+      targetLocal := parentEntry.targetLocal
+      targetFrameDepth := parentEntry.targetFrameDepth
+      allocDead := parentEntry.allocDead
+      targetProjection := parentEntry.targetProjection
+      perm := childPerm
+      rangeOffset := parentEntry.rangeOffset
+      rangeLen := parentEntry.rangeLen
+      protector := .none
+      parentTag := .some parentPtr.tag }
+  let mem' : Memory :=
+    { s.memory with
+      borrows := childEntry :: borrowsAfterRead
+      nextTag := Nat.add s.memory.nextTag 1 }
+  have hEvalOp :
+      evalOperand s.frame.locals (.copy { local_ := lid, projection := [] })
+        s.memory.borrows s.memory.globals layouts s.memory.callerLocals decls
+        s.memory.callStack =
+      .ok (.ptr parentPtr ptrSz) s.frame.locals := by
+    unfold evalOperand
+    dsimp only
+    rw [hSlot]
+    rfl
+  have hPlaceTy :
+      placeTy decls layouts { local_ := lid, projection := [] } =
+        some decl.ty := by
+    unfold placeTy
+    dsimp only
+    rw [hDecl]
+  have hEval :
+      evalStmt s
+          { kind := .retag retagKind { local_ := lid, projection := [] }
+            span := "" }
+          decls layouts =
+        MirStepNode.step (advanceStmt s locals' mem') := by
+    unfold evalStmt
+    dsimp only
+    rw [hEvalOp]
+    dsimp only
+    rw [hPlaceTy]
+    cases hDeclTy : decl.ty with
+    | mk dKind dLay =>
+      rw [hDeclTy] at hRefTy
+      dsimp only at hRefTy
+      subst hRefTy
+      dsimp only
+      rw [hInhab]
+      dsimp only
+      rw [hLook]
+      dsimp only
+      have hEvalNonFn :
+          evalNonFnEntryRetag retagKind s decls layouts
+            { local_ := lid, projection := [] }
+            parentPtr ptrSz parentEntry s.frame.locals =
+          MirStepNode.step (advanceStmt s locals' mem') := by
+        unfold evalNonFnEntryRetag
+        dsimp only
+        rw [hPlaceTy, hDeclTy]
+        dsimp only
+        rw [hInhab]
+        dsimp only
+        cases hPermC : retagPerm retagKind mutability pointee with
+        | cell =>
+          dsimp only
+          rw [hSet]
+          dsimp only [mem', childEntry, borrowsAfterRead, skipInitRead, childPerm]
+          rw [hPermC]
+        | unique =>
+          dsimp only [skipInitRead, childPerm] at hNoReadUB
+          rw [hPermC] at hNoReadUB
+          dsimp only at hNoReadUB
+          dsimp only
+          refine bool_match_false_eq hNoReadUB ?_
+          rw [hSet]
+          dsimp only [mem', childEntry, borrowsAfterRead, skipInitRead, childPerm]
+          rw [hPermC]
+          rfl
+        | reservedFrz _ =>
+          dsimp only [skipInitRead, childPerm] at hNoReadUB
+          rw [hPermC] at hNoReadUB
+          dsimp only at hNoReadUB
+          dsimp only
+          refine bool_match_false_eq hNoReadUB ?_
+          rw [hSet]
+          dsimp only [mem', childEntry, borrowsAfterRead, skipInitRead, childPerm]
+          rw [hPermC]
+          rfl
+        | reservedIM =>
+          dsimp only [skipInitRead, childPerm] at hNoReadUB
+          rw [hPermC] at hNoReadUB
+          dsimp only at hNoReadUB
+          dsimp only
+          refine bool_match_false_eq hNoReadUB ?_
+          rw [hSet]
+          dsimp only [mem', childEntry, borrowsAfterRead, skipInitRead, childPerm]
+          rw [hPermC]
+          rfl
+        | frozen =>
+          dsimp only [skipInitRead, childPerm] at hNoReadUB
+          rw [hPermC] at hNoReadUB
+          dsimp only at hNoReadUB
+          dsimp only
+          refine bool_match_false_eq hNoReadUB ?_
+          rw [hSet]
+          dsimp only [mem', childEntry, borrowsAfterRead, skipInitRead, childPerm]
+          rw [hPermC]
+          rfl
+        | disabled =>
+          dsimp only [skipInitRead, childPerm] at hNoReadUB
+          rw [hPermC] at hNoReadUB
+          dsimp only at hNoReadUB
+          dsimp only
+          refine bool_match_false_eq hNoReadUB ?_
+          rw [hSet]
+          dsimp only [mem', childEntry, borrowsAfterRead, skipInitRead, childPerm]
+          rw [hPermC]
+          rfl
+      cases hP : parentEntry.perm with
+      | disabled => rw [hP] at hPerm; exact False.elim hPerm
+      | unique =>
+        dsimp only
+        cases hRk : retagKind with
+        | fnEntry => rw [hRk] at hNonFn; exact False.elim hNonFn
+        | default => dsimp only; rw [← hRk]; exact hEvalNonFn
+        | twoPhase => dsimp only; rw [← hRk]; exact hEvalNonFn
+        | raw => dsimp only; rw [← hRk]; exact hEvalNonFn
+      | reservedFrz _ =>
+        dsimp only
+        cases hRk : retagKind with
+        | fnEntry => rw [hRk] at hNonFn; exact False.elim hNonFn
+        | default => dsimp only; rw [← hRk]; exact hEvalNonFn
+        | twoPhase => dsimp only; rw [← hRk]; exact hEvalNonFn
+        | raw => dsimp only; rw [← hRk]; exact hEvalNonFn
+      | reservedIM =>
+        dsimp only
+        cases hRk : retagKind with
+        | fnEntry => rw [hRk] at hNonFn; exact False.elim hNonFn
+        | default => dsimp only; rw [← hRk]; exact hEvalNonFn
+        | twoPhase => dsimp only; rw [← hRk]; exact hEvalNonFn
+        | raw => dsimp only; rw [← hRk]; exact hEvalNonFn
+      | frozen =>
+        dsimp only
+        cases hRk : retagKind with
+        | fnEntry => rw [hRk] at hNonFn; exact False.elim hNonFn
+        | default => dsimp only; rw [← hRk]; exact hEvalNonFn
+        | twoPhase => dsimp only; rw [← hRk]; exact hEvalNonFn
+        | raw => dsimp only; rw [← hRk]; exact hEvalNonFn
+      | cell =>
+        dsimp only
+        cases hRk : retagKind with
+        | fnEntry => rw [hRk] at hNonFn; exact False.elim hNonFn
+        | default => dsimp only; rw [← hRk]; exact hEvalNonFn
+        | twoPhase => dsimp only; rw [← hRk]; exact hEvalNonFn
+        | raw => dsimp only; rw [← hRk]; exact hEvalNonFn
+  have hParentCO :
+      parentEntry.targetFrameDepth ≠ 0 ∨
+        length s.frame.locals ≤ parentEntry.targetLocal :=
+    hInv.borrowsCallerOwned parentEntry (lookupBorrow_mem hLook)
+  have hCO' : BorrowsAllCallerOwnedV2026 (length s.frame.locals) mem'.borrows := by
+    intro e he
+    cases he with
+    | head _ => exact hParentCO
+    | tail _ hIn =>
+      dsimp only [borrowsAfterRead] at hIn
+      cases hSk : skipInitRead with
+      | true => rw [hSk] at hIn; exact hInv.borrowsCallerOwned e hIn
+      | false =>
+        rw [hSk] at hIn
+        exact freezeTreeBorrowsOnReadAtProj_preserves_callerOwned
+          hInv.borrowsCallerOwned e hIn
+  have hFresh' : NextTagFreshV2026 mem' := by
+    intro e he
+    cases he with
+    | head _ => exact Nat.lt_succ_self s.memory.nextTag
+    | tail _ hIn =>
+      have hLt : e.tag < s.memory.nextTag := by
+        dsimp only [borrowsAfterRead] at hIn
+        cases hSk : skipInitRead with
+        | true => rw [hSk] at hIn; exact hInv.nextTagFresh e hIn
+        | false =>
+          rw [hSk] at hIn
+          exact freezeTreeBorrowsOnReadAtProj_preserves_tag_lt
+            hInv.nextTagFresh e hIn
+      exact Nat.lt_trans hLt (Nat.lt_succ_self s.memory.nextTag)
+  have hMeta' :
+      ∀ tag e,
+        lookupBorrow s.memory.borrows tag = some e →
+        ∃ e',
+          lookupBorrow mem'.borrows tag = some e' ∧
+          e'.targetLocal = e.targetLocal ∧
+          e'.targetFrameDepth = e.targetFrameDepth ∧
+          e'.targetProjection = e.targetProjection ∧
+          e'.parentTag = e.parentTag := by
+    intro tag e hL
+    have hTagEq : e.tag = tag := lookupBorrow_tag_eq hL
+    have hTagLt : tag < s.memory.nextTag := by
+      rw [← hTagEq]
+      exact hInv.nextTagFresh e (lookupBorrow_mem hL)
+    have hHeadNe : Nat.beq s.memory.nextTag tag = false :=
+      nat_beq_false_of_ne_v2026 (Nat.ne_of_gt hTagLt)
+    dsimp only [mem', borrowsAfterRead]
+    cases skipInitRead with
+    | true =>
+      refine ⟨e, ?_, rfl, rfl, rfl, rfl⟩
+      unfold lookupBorrow
+      rw [hHeadNe]
+      exact hL
+    | false =>
+      let ⟨e', hL', h1, h2, h3, h4⟩ :=
+        lookupBorrow_freezeTreeBorrowsOnReadAtProj_meta
+          (all := s.memory.borrows) (loc := parentEntry.targetLocal)
+          (rTag := .some parentPtr.tag) (rProj := parentEntry.targetProjection)
+          (rOff := parentEntry.rangeOffset) (rLen := parentEntry.rangeLen)
+          (prots := s.memory.activeProtectors)
+          (depth := parentEntry.targetFrameDepth) hL
+      refine ⟨e', ?_, h1, h2, h3, h4⟩
+      unfold lookupBorrow
+      rw [hHeadNe]
+      exact hL'
+  have hNoStale' :
+      ∀ tag, tag < s.memory.nextTag →
+        lookupBorrow s.memory.borrows tag = none →
+        lookupBorrow mem'.borrows tag = none := by
+    intro tag hTagLt hN
+    have hHeadNe : Nat.beq s.memory.nextTag tag = false :=
+      nat_beq_false_of_ne_v2026 (Nat.ne_of_gt hTagLt)
+    dsimp only [mem', borrowsAfterRead]
+    cases skipInitRead with
+    | true =>
+      unfold lookupBorrow
+      rw [hHeadNe]
+      exact hN
+    | false =>
+      unfold lookupBorrow
+      rw [hHeadNe]
+      exact lookupBorrow_freezeTreeBorrowsOnReadAtProj_none hN
+  have hStep : CutMemStepV2026 (length s.frame.locals) s.memory mem' :=
+    ⟨⟨fun _ _ h _ => h, Nat.le_refl _, Nat.le_succ _, Nat.le_refl _,
+      rfl, rfl, rfl, rfl, fun _ h => h, rfl⟩,
+     rfl, hInv.callStackNil, rfl, hCO', hFresh', hMeta',
+     rfl, rfl, ⟨[], rfl⟩, hNoStale'⟩
+  have hChildLook :
+      lookupBorrow mem'.borrows s.memory.nextTag = some childEntry := by
+    unfold lookupBorrow
+    rw [nat_beq_refl s.memory.nextTag]
+  have hNoDang :
+      ValueNoFrameDanglingPtrV2026 0 (length s.frame.locals) mem' childVal :=
+    (valueNoFrameDanglingPtr_of_entry_callerLocals hStep.callStackNil hCO'
+      childVal).1
+  have hNoRo : HasEscapingRodataPtrV2026 callerGlobals mem' childVal = false :=
+    hasEscapingRodataPtr_entry_false callerGlobals mem' hGlobals childVal
+  exact ⟨mem', hEval, hStep,
+    ⟨childEntry, hChildLook, rfl, rfl, rfl, rfl, rfl⟩, hNoDang, hNoRo,
+    rfl, rfl, rfl⟩
+
+/-- Structural closure of return-safety confinement across a real
+`Trusted.Rustc.V2026_06_01.MirSemantics.evalStmt` retag of ANY `RetagKind` on a
+global-allocation `&T`/`&mut T` local (`lookupBorrow = none`,
+`lookupGlobalAlloc = some alloc`). -/
+theorem evalStmt_retag_global_preserves_confinement
+    {body : CapturedMir} {retagKind : RetagKind} {s : MachineState}
+    {lid : Local} {decls : List LocalDecl} {layouts : LayoutTable}
+    {parentPtr : ProvenancePtr} {ptrSz : Nat} {decl : LocalDecl}
+    {mutability : Mutability} {pointee : RigidTy}
+    {alloc : CapturedAllocation} {callerGlobals : List CapturedAllocation}
+    (hInv : CutRunMemInvV2026 body (length s.frame.locals) s.memory)
+    (hGlobals : s.memory.globals = callerGlobals)
+    (hSlot : get? s.frame.locals lid = some (.init (.ptr parentPtr ptrSz)))
+    (hDecl : get? decls lid = some decl)
+    (hRefTy : decl.ty.kind = .ref mutability pointee)
+    (hInhab : rigidTyIsUninhabited 16 pointee = false)
+    (hNoBorrow : lookupBorrow s.memory.borrows parentPtr.tag = none)
+    (hGlobal : lookupGlobalAlloc s.memory.globals parentPtr.allocId = some alloc)
+    (hMut : mutability = .mut → alloc.mutability = .mut)
+    (hBounds :
+      let pointeeBytes : Nat :=
+        match pointeeTyOf decl.ty with
+        | some innerTy =>
+          match rigidTyByteSize layouts innerTy with
+          | some n => n
+          | none => 0
+        | none => 0
+      Nat.ble (Nat.add parentPtr.offsetBytes pointeeBytes) (length alloc.bytes) =
+        true) :
+    let val : Value := .ptr parentPtr ptrSz
+    evalStmt s
+        { kind := .retag retagKind { local_ := lid, projection := [] }
+          span := "" }
+        decls layouts =
+      MirStepNode.step (advanceStmt s s.frame.locals s.memory) ∧
+    set? s.frame.locals lid (.init val) = some s.frame.locals ∧
+    CutMemStepV2026 (length s.frame.locals) s.memory s.memory ∧
+    ValueConfinedToGlobalsV2026 callerGlobals val ∧
+    ValueNoFrameDanglingPtrV2026 0 (length s.frame.locals) s.memory val ∧
+    HasEscapingRodataPtrV2026 callerGlobals s.memory val = false := by
+  intro val
+  have hEvalOp :
+      evalOperand s.frame.locals (.copy { local_ := lid, projection := [] })
+        s.memory.borrows s.memory.globals layouts s.memory.callerLocals decls
+        s.memory.callStack =
+      .ok val s.frame.locals := by
+    unfold evalOperand
+    dsimp only
+    rw [hSlot]
+    rfl
+  have hPlaceTy :
+      placeTy decls layouts { local_ := lid, projection := [] } =
+        some decl.ty := by
+    unfold placeTy
+    dsimp only
+    rw [hDecl]
+  have hEval :
+      evalStmt s
+          { kind := .retag retagKind { local_ := lid, projection := [] }
+            span := "" }
+          decls layouts =
+        MirStepNode.step (advanceStmt s s.frame.locals s.memory) := by
+    unfold evalStmt
+    dsimp only
+    rw [hEvalOp]
+    dsimp only
+    rw [hPlaceTy]
+    cases hDeclTy : decl.ty with
+    | mk dKind dLay =>
+      rw [hDeclTy] at hRefTy hBounds
+      dsimp only at hRefTy hBounds
+      subst hRefTy
+      dsimp only
+      rw [hInhab]
+      dsimp only [val]
+      rw [hNoBorrow]
+      dsimp only
+      rw [hGlobal]
+      dsimp only
+      cases hM : mutability with
+      | not =>
+        rw [hM] at hBounds
+        dsimp only [pointeeTyOf] at hBounds
+        refine bool_match_true_first_eq ?_ rfl
+        exact hBounds
+      | «mut» =>
+        rw [hM] at hBounds
+        dsimp only [pointeeTyOf] at hBounds
+        dsimp only
+        rw [hMut hM]
+        refine bool_match_true_first_eq ?_ rfl
+        exact hBounds
+  have hConf : ValueConfinedToGlobalsV2026 callerGlobals val :=
+    valueConfinedToGlobals_ptr (by rw [← hGlobals, hGlobal]; rfl)
+  have hNoDang :
+      ValueNoFrameDanglingPtrV2026 0 (length s.frame.locals) s.memory val :=
+    (valueNoFrameDanglingPtr_of_entry_callerLocals hInv.callStackNil
+      hInv.borrowsCallerOwned val).1
+  have hNoRo : HasEscapingRodataPtrV2026 callerGlobals s.memory val = false :=
+    hasEscapingRodataPtr_entry_false callerGlobals s.memory hGlobals val
+  exact ⟨hEval, seqSet?_same_of_get? hSlot, CutMemStepV2026.refl hInv,
+    hConf, hNoDang, hNoRo⟩
+
 /-! ## Part III: Two-Stage Cutpoint Symbolic Executor (`CutpointExecV2026`) -/
 
 /-- Modular cutpoint configuration: basic-block indices and callee `DefPath`s
@@ -1783,54 +2754,195 @@ abbrev cutSymValListSubAccV2026 :
 
 private def cutSymValEvalAuxV2026 (args : List Value)
     (x : Sum CutSymValV2026 (List CutSymValV2026))
-    (h : Acc CutSymValSubV2026 x) :
-    match x with
-    | .inl _ => Option Value
-    | .inr _ => Option (List Value) :=
+    (h : Acc CutSymValSubV2026 x) : Option (Sum Value (List Value)) :=
   @Acc.rec (Sum CutSymValV2026 (List CutSymValV2026)) CutSymValSubV2026
-    (fun cur _ =>
-      match cur with
-      | .inl _ => Option Value
-      | .inr _ => Option (List Value))
+    (fun _ _ => Option (Sum Value (List Value)))
     (fun cur _ ih =>
       match cur with
       | .inl sv =>
         match sv with
-        | .arg idx => get? args idx
-        | .constVal v => some v
+        | .arg idx =>
+          match get? args idx with
+          | some v => some (.inl v)
+          | none => none
+        | .constVal v => some (.inl v)
         | .boolNot inner =>
           match ih (.inl inner) (.boolNotArg inner) with
-          | some v => valBoolScalarNot? v
+          | some (.inl v) =>
+            match valBoolScalarNot? v with
+            | some v' => some (.inl v')
+            | none => none
+          | some (.inr _) => none
           | none => none
         | .aggregate vIdx fields =>
           match ih (.inr fields) (.aggFields vIdx fields) with
-          | some vs => some (.aggregate vIdx vs)
+          | some (.inr vs) => some (.inl (.aggregate vIdx vs))
+          | some (.inl _) => none
           | none => none
         | .reborrow m inner => ih (.inl inner) (.reborrowArg m inner)
       | .inr svs =>
         match svs with
-        | [] => some []
+        | [] => some (.inr [])
         | sv :: rest =>
           match ih (.inl sv) (.consHead sv rest) with
-          | none => none
-          | some v =>
+          | some (.inl v) =>
             match ih (.inr rest) (.consTail sv rest) with
+            | some (.inr vs) => some (.inr (v :: vs))
+            | some (.inl _) => none
             | none => none
-            | some vs => some (v :: vs))
+          | some (.inr _) => none
+          | none => none)
     x h
 
 /-- Pure deterministic evaluation of `CutSymValV2026` under entry `args`
-(`@Acc.rec` over `CutSymValSubV2026`, zero `._unsafe_rec`, zero
-`_sparseCasesOn`). -/
+(non-dependent `@Acc.rec` over `CutSymValSubV2026`, zero `._unsafe_rec`, zero
+`_sparseCasesOn`, zero abstracted `_proof_` terms). -/
 def CutSymValV2026.eval (args : List Value) (sv : CutSymValV2026) :
     Option Value :=
-  cutSymValEvalAuxV2026 args (.inl sv) (cutSymValSubAccV2026 sv)
+  match cutSymValEvalAuxV2026 args (.inl sv) (cutSymValSubAccV2026 sv) with
+  | some (.inl v) => some v
+  | some (.inr _) => none
+  | none => none
 
-/-- Evaluate a list of `CutSymValV2026` under `args` (`@Acc.rec`, zero
-`._unsafe_rec`). -/
+/-- Evaluate a list of `CutSymValV2026` under `args` (non-dependent `@Acc.rec`,
+zero `._unsafe_rec`, zero abstracted `_proof_` terms). -/
 def evalCutSymValsV2026 (args : List Value) (svs : List CutSymValV2026) :
     Option (List Value) :=
-  cutSymValEvalAuxV2026 args (.inr svs) (cutSymValListSubAccV2026 svs)
+  match cutSymValEvalAuxV2026 args (.inr svs) (cutSymValListSubAccV2026 svs) with
+  | some (.inr vs) => some vs
+  | some (.inl _) => none
+  | none => none
+
+private def cutSymValNoReborrowAuxV2026
+    (x : Sum CutSymValV2026 (List CutSymValV2026))
+    (h : Acc CutSymValSubV2026 x) : Bool :=
+  @Acc.rec (Sum CutSymValV2026 (List CutSymValV2026)) CutSymValSubV2026
+    (fun _ _ => Bool)
+    (fun cur _ ih =>
+      match cur with
+      | .inl sv =>
+        match sv with
+        | .arg _ => true
+        | .constVal _ => true
+        | .boolNot inner => ih (.inl inner) (.boolNotArg inner)
+        | .aggregate vIdx fields => ih (.inr fields) (.aggFields vIdx fields)
+        | .reborrow _ _ => false
+      | .inr svs =>
+        match svs with
+        | [] => true
+        | sv :: rest =>
+          Bool.and (ih (.inl sv) (.consHead sv rest))
+            (ih (.inr rest) (.consTail sv rest)))
+    x h
+
+/-- Total computable check that `sv` contains no `.reborrow` nodes (`@Acc.rec`,
+zero `._unsafe_rec`, zero `_sparseCasesOn`). -/
+def CutSymValV2026.hasNoReborrow (sv : CutSymValV2026) : Bool :=
+  cutSymValNoReborrowAuxV2026 (.inl sv) (cutSymValSubAccV2026 sv)
+
+/-- Total computable check that no element of `svs` contains `.reborrow`. -/
+def cutSymValsHaveNoReborrow (svs : List CutSymValV2026) : Bool :=
+  cutSymValNoReborrowAuxV2026 (.inr svs) (cutSymValListSubAccV2026 svs)
+
+theorem CutSymValV2026.eval_arg (args : List Value) (idx : Nat) :
+    CutSymValV2026.eval args (.arg idx) = get? args idx := by
+  change (match (match get? args idx with
+      | some v => some (Sum.inl (β := List Value) v)
+      | none => none) with
+    | some (Sum.inl v) => some v
+    | some (Sum.inr _) => none
+    | none => none) = get? args idx
+  cases get? args idx <;> rfl
+
+theorem CutSymValV2026.eval_constVal (args : List Value) (v : Value) :
+    CutSymValV2026.eval args (.constVal v) = some v := rfl
+
+theorem CutSymValV2026.eval_boolNot (args : List Value) (x : CutSymValV2026) :
+    CutSymValV2026.eval args (.boolNot x) =
+      (match CutSymValV2026.eval args x with
+       | some v => valBoolScalarNot? v
+       | none => none) := by
+  unfold CutSymValV2026.eval
+  change (match (match cutSymValEvalAuxV2026 args (.inl x)
+      (cutSymValSubAccV2026 x) with
+    | some (Sum.inl v) =>
+      match valBoolScalarNot? v with
+      | some v' => some (Sum.inl (β := List Value) v')
+      | none => none
+    | some (Sum.inr _) => none
+    | none => none) with
+    | some (Sum.inl v) => some v
+    | some (Sum.inr _) => none
+    | none => none) = _
+  cases cutSymValEvalAuxV2026 args (.inl x) (cutSymValSubAccV2026 x) with
+  | none => rfl
+  | some s =>
+    cases s with
+    | inr _ => rfl
+    | inl v =>
+      dsimp only
+      cases valBoolScalarNot? v <;> rfl
+
+theorem CutSymValV2026.eval_aggregate (args : List Value) (vIdx : VariantIdx)
+    (fs : List CutSymValV2026) :
+    CutSymValV2026.eval args (.aggregate vIdx fs) =
+      (match evalCutSymValsV2026 args fs with
+       | some vs => some (.aggregate vIdx vs)
+       | none => none) := by
+  unfold CutSymValV2026.eval evalCutSymValsV2026
+  change (match (match cutSymValEvalAuxV2026 args (.inr fs)
+      (cutSymValListSubAccV2026 fs) with
+    | some (Sum.inr vs) =>
+      some (Sum.inl (β := List Value) (Value.aggregate vIdx vs))
+    | some (Sum.inl _) => none
+    | none => none) with
+    | some (Sum.inl v) => some v
+    | some (Sum.inr _) => none
+    | none => none) = _
+  cases cutSymValEvalAuxV2026 args (.inr fs) (cutSymValListSubAccV2026 fs) with
+  | none => rfl
+  | some s => cases s <;> rfl
+
+theorem CutSymValV2026.eval_reborrow (args : List Value) (m : Mutability)
+    (x : CutSymValV2026) :
+    CutSymValV2026.eval args (.reborrow m x) = CutSymValV2026.eval args x := rfl
+
+theorem evalCutSymValsV2026_nil (args : List Value) :
+    evalCutSymValsV2026 args [] = some [] := rfl
+
+theorem evalCutSymValsV2026_cons (args : List Value) (sv : CutSymValV2026)
+    (rest : List CutSymValV2026) :
+    evalCutSymValsV2026 args (sv :: rest) =
+      (match CutSymValV2026.eval args sv with
+       | none => none
+       | some v =>
+         match evalCutSymValsV2026 args rest with
+         | none => none
+         | some vs => some (v :: vs)) := by
+  unfold CutSymValV2026.eval evalCutSymValsV2026
+  change (match (match cutSymValEvalAuxV2026 args (.inl sv)
+      (cutSymValSubAccV2026 sv) with
+    | some (Sum.inl v) =>
+      match cutSymValEvalAuxV2026 args (.inr rest)
+          (cutSymValListSubAccV2026 rest) with
+      | some (Sum.inr vs) => some (Sum.inr (α := Value) (v :: vs))
+      | some (Sum.inl _) => none
+      | none => none
+    | some (Sum.inr _) => none
+    | none => none) with
+    | some (Sum.inr vs) => some vs
+    | some (Sum.inl _) => none
+    | none => none) = _
+  cases cutSymValEvalAuxV2026 args (.inl sv) (cutSymValSubAccV2026 sv) with
+  | none => rfl
+  | some s1 =>
+    cases s1 with
+    | inr _ => rfl
+    | inl v =>
+      cases cutSymValEvalAuxV2026 args (.inr rest)
+          (cutSymValListSubAccV2026 rest) with
+      | none => rfl
+      | some s2 => cases s2 <;> rfl
 
 /-- Symbolic local variable slot inside a `CutSymFrameV2026`. -/
 inductive CutSymSlotV2026 : Type where
@@ -2386,7 +3498,8 @@ def cutExecTreeV2026 (body : CapturedMir) (cfg : CutConfigV2026) :
                         | .error e => .error e
                         | .ok trOth =>
                           .ok (.splitSwitch discrSv targets.branches
-                            (obsAcc ++ opObs) alts trOth)
+                            (obsAcc ++ (opObs ++ [.isScalar discrSv]))
+                            alts trOth)
                 | .assert cond expected target _ =>
                   match cutEvalOperandV2026 body.layouts sf.locals cond with
                   | .error e => .error e
@@ -2395,7 +3508,8 @@ def cutExecTreeV2026 (body : CapturedMir) (cfg : CutConfigV2026) :
                                locals := locals₁ } [] with
                     | .error e => .error e
                     | .ok trCont =>
-                      .ok (.assertGuard condSv expected (obsAcc ++ opObs)
+                      .ok (.assertGuard condSv expected
+                        (obsAcc ++ (opObs ++ [.assertMatch condSv expected]))
                         trCont)
                 | .call func argOps dst optTarget _ =>
                   match dst.projection with
@@ -2492,7 +3606,8 @@ private theorem cutExecTreeV2026_succ (body : CapturedMir)
                         | .error e => .error e
                         | .ok trOth =>
                           .ok (.splitSwitch discrSv targets.branches
-                            (obsAcc ++ opObs) alts trOth)
+                            (obsAcc ++ (opObs ++ [.isScalar discrSv]))
+                            alts trOth)
                 | .assert cond expected target _ =>
                   match cutEvalOperandV2026 body.layouts sf.locals cond with
                   | .error e => .error e
@@ -2502,7 +3617,8 @@ private theorem cutExecTreeV2026_succ (body : CapturedMir)
                           locals := locals₁ } [] with
                     | .error e => .error e
                     | .ok trCont =>
-                      .ok (.assertGuard condSv expected (obsAcc ++ opObs)
+                      .ok (.assertGuard condSv expected
+                        (obsAcc ++ (opObs ++ [.assertMatch condSv expected]))
                         trCont)
                 | .call func argOps dst optTarget _ =>
                   match dst.projection with
@@ -2770,6 +3886,126 @@ theorem CutSymValRelV2026.mono {args : List Value} {nLocals : Nat}
     (fun _ h => h)
     (fun _ _ ihH ihT _ ⟨vh, vt, hEq, hH, hT⟩ =>
       ⟨vh, vt, hEq, ihH vh hH, ihT vt hT⟩)
+
+private theorem valBoolScalarNot?_eq_some_iff {v w : Value} :
+    valBoolScalarNot? v = some w ↔
+      ∃ b : Bool,
+        v = .scalar ⟨match b with | true => 1 | false => 0, 1⟩ ∧
+        w = .scalar ⟨match b with | true => 0 | false => 1, 1⟩ := by
+  constructor
+  · intro h
+    cases v with
+    | unit => cases h
+    | ptr _ _ => cases h
+    | aggregate _ _ => cases h
+    | uninit => cases h
+    | scalar sc =>
+      cases sc with
+      | mk bits sz =>
+        unfold valBoolScalarNot? at h
+        dsimp only at h
+        cases hSz : Nat.beq sz 1 with
+        | false => rw [hSz] at h; cases h
+        | true =>
+          rw [hSz] at h
+          have hSzEq : sz = 1 := Nat.eq_of_beq_eq_true hSz
+          subst hSzEq
+          cases hB0 : Nat.beq bits 0 with
+          | true =>
+            rw [hB0] at h
+            injection h with hW
+            exact ⟨false, by rw [Nat.eq_of_beq_eq_true hB0], hW.symm⟩
+          | false =>
+            rw [hB0] at h
+            cases hB1 : Nat.beq bits 1 with
+            | false => rw [hB1] at h; cases h
+            | true =>
+              rw [hB1] at h
+              injection h with hW
+              exact ⟨true, by rw [Nat.eq_of_beq_eq_true hB1], hW.symm⟩
+  · intro ⟨b, hv, hw⟩
+    subst hv; subst hw
+    cases b <;> rfl
+
+/-- Exact agreement between computable `CutSymValV2026.eval` and the
+reborrow-aware relation `CutSymValRelV2026` whenever `sv` contains no
+`.reborrow` nodes (`sv.hasNoReborrow = true`). -/
+theorem cutSymVal_eval_iff_rel_of_noReborrow (args : List Value)
+    (mem : Memory) (nLocals : Nat) :
+    ∀ (sv : CutSymValV2026),
+      sv.hasNoReborrow = true →
+      ∀ v : Value,
+        CutSymValV2026.eval args sv = some v ↔
+          CutSymValRelV2026 args mem nLocals sv v :=
+  @CutSymValV2026.rec
+    (fun sv => sv.hasNoReborrow = true →
+      ∀ v : Value,
+        CutSymValV2026.eval args sv = some v ↔
+          CutSymValRelV2026 args mem nLocals sv v)
+    (fun svs => cutSymValsHaveNoReborrow svs = true →
+      ∀ vs : List Value,
+        evalCutSymValsV2026 args svs = some vs ↔
+          CutSymValListRelV2026 args mem nLocals svs vs)
+    (fun idx _ v => by
+      rw [CutSymValV2026.eval_arg]
+      exact Iff.rfl)
+    (fun c _ v => by
+      rw [CutSymValV2026.eval_constVal]
+      exact ⟨fun h => by injection h with hE; exact hE.symm,
+             fun h => by rw [h]⟩)
+    (fun x ih hNoR v => by
+      rw [CutSymValV2026.eval_boolNot]
+      constructor
+      · intro h
+        cases hEx : CutSymValV2026.eval args x with
+        | none => rw [hEx] at h; cases h
+        | some vx =>
+          rw [hEx] at h
+          let ⟨b, hVx, hV⟩ := valBoolScalarNot?_eq_some_iff.mp h
+          subst hVx
+          exact ⟨b, (ih hNoR _).mp hEx, hV⟩
+      · intro ⟨b, hRelX, hV⟩
+        rw [(ih hNoR _).mpr hRelX]
+        exact valBoolScalarNot?_eq_some_iff.mpr ⟨b, rfl, hV⟩)
+    (fun vIdx fs ih hNoR v => by
+      rw [CutSymValV2026.eval_aggregate]
+      constructor
+      · intro h
+        cases hEf : evalCutSymValsV2026 args fs with
+        | none => rw [hEf] at h; cases h
+        | some vs =>
+          rw [hEf] at h
+          injection h with hV
+          exact ⟨vs, hV.symm, (ih hNoR vs).mp hEf⟩
+      · intro ⟨vs, hV, hRelFs⟩
+        rw [(ih hNoR vs).mpr hRelFs, hV])
+    (fun _ _ _ hNoR _ => by cases hNoR)
+    (fun _ vs => by
+      rw [evalCutSymValsV2026_nil]
+      exact ⟨fun h => by injection h with hE; exact hE.symm,
+             fun h => by rw [h]⟩)
+    (fun sv rest ihH ihT hNoR vs => by
+      change Bool.and sv.hasNoReborrow (cutSymValsHaveNoReborrow rest) = true
+        at hNoR
+      cases hH : sv.hasNoReborrow with
+      | false => rw [hH] at hNoR; cases hNoR
+      | true =>
+        rw [hH] at hNoR
+        rw [evalCutSymValsV2026_cons]
+        constructor
+        · intro h
+          cases hE1 : CutSymValV2026.eval args sv with
+          | none => rw [hE1] at h; cases h
+          | some vh =>
+            rw [hE1] at h
+            cases hE2 : evalCutSymValsV2026 args rest with
+            | none => rw [hE2] at h; cases h
+            | some vt =>
+              rw [hE2] at h
+              injection h with hVs
+              exact ⟨vh, vt, hVs.symm, (ihH hH vh).mp hE1, (ihT hNoR vt).mp hE2⟩
+        · intro ⟨vh, vt, hVs, hRelH, hRelT⟩
+          rw [(ihH hH vh).mpr hRelH, (ihT hNoR vt).mpr hRelT, hVs])
 
 /-- Symbolic-to-concrete slot refinement. -/
 def CutSymSlotRelV2026 (args : List Value) (mem : Memory) (nLocals : Nat) :
@@ -3127,18 +4363,13 @@ def CutSymTreeHoldsV2026 (body : CapturedMir) (args : List Value)
     -- .splitSwitch
     (fun discrSv _ obs _ _ ihAlts ihOth mem =>
       cutObsHoldV2026 body args nLocals obs mem (fun memEnd =>
-        ∀ v,
+        ∀ v sc,
           CutSymValRelV2026 args memEnd nLocals discrSv v →
-          ∃ sc, v = .scalar sc ∧ ihAlts sc.bits memEnd ihOth))
+          v = .scalar sc →
+          ihAlts sc.bits memEnd ihOth))
     -- .assertGuard
-    (fun condSv expected obs _ ihCont mem =>
-      cutObsHoldV2026 body args nLocals obs mem (fun memEnd =>
-        (∀ v,
-          CutSymValRelV2026 args memEnd nLocals condSv v →
-          ∃ sc, v = .scalar sc ∧
-            Nat.beq sc.bits (match expected with | true => 1 | false => 0) =
-              true) ∧
-        ihCont memEnd))
+    (fun _ _ obs _ ihCont mem =>
+      cutObsHoldV2026 body args nLocals obs mem ihCont)
     -- .cutBlock
     (fun bb sf obs mem =>
       cutObsHoldV2026 body args nLocals obs mem (fun memEnd =>
@@ -3185,17 +4416,12 @@ def CutSymSwitchAltsHoldV2026 (body : CapturedMir) (args : List Value)
             ((sc.bits = 0 ∧ ihF memEnd) ∨ (sc.bits = 1 ∧ ihT memEnd))))
     (fun discrSv _ obs _ _ ihAlts ihOth mem =>
       cutObsHoldV2026 body args nLocals obs mem (fun memEnd =>
-        ∀ v,
+        ∀ v sc,
           CutSymValRelV2026 args memEnd nLocals discrSv v →
-          ∃ sc, v = .scalar sc ∧ ihAlts sc.bits memEnd ihOth))
-    (fun condSv expected obs _ ihCont mem =>
-      cutObsHoldV2026 body args nLocals obs mem (fun memEnd =>
-        (∀ v,
-          CutSymValRelV2026 args memEnd nLocals condSv v →
-          ∃ sc, v = .scalar sc ∧
-            Nat.beq sc.bits (match expected with | true => 1 | false => 0) =
-              true) ∧
-        ihCont memEnd))
+          v = .scalar sc →
+          ihAlts sc.bits memEnd ihOth))
+    (fun _ _ obs _ ihCont mem =>
+      cutObsHoldV2026 body args nLocals obs mem ihCont)
     (fun bb sf obs mem =>
       cutObsHoldV2026 body args nLocals obs mem (fun memEnd =>
         ∀ fr,
@@ -4413,10 +5639,15 @@ private theorem cutExecTreeV2026_sound_nil {body : CapturedMir}
                       | error _ => rw [hOth] at hExec; cases hExec
                       | ok trOth =>
                         rw [hOth] at hExec; cases hExec
+                        have hSplit :=
+                          (cutObsHoldV2026_append (xs := opObs)
+                            (ys := [.isScalar discrSv])).mp hHolds
                         let ⟨v, ls₁, hVRel, hRel₁, hEvOp, hSw⟩ :=
                           cutEvalOperandV2026_sound_bodyCast hFrame.2.2 hOp
-                            hHolds
-                        let ⟨sc, hVEq, hAltsHold⟩ := hSw v hVRel
+                            hSplit
+                        let ⟨hIsSc, hAltsK⟩ := hSw
+                        let ⟨sc, hVEq⟩ := hIsSc v hVRel
+                        have hAltsHold := hAltsK v sc hVRel hVEq
                         rw [hVEq] at hEvOp
                         have hStep :=
                           v2026Step_switchInt hCur hPh hBBs hStmts hEnds hTerm
@@ -4454,8 +5685,11 @@ private theorem cutExecTreeV2026_sound_nil {body : CapturedMir}
                   | error _ => rw [hCont] at hExec; cases hExec
                   | ok trCont =>
                     rw [hCont] at hExec; cases hExec
+                    have hSplit :=
+                      (cutObsHoldV2026_append (xs := opObs)
+                        (ys := [.assertMatch condSv expected])).mp hHolds
                     let ⟨v, ls₁, hVRel, hRel₁, hEvOp, hAssert⟩ :=
-                      cutEvalOperandV2026_sound_bodyCast hFrame.2.2 hOp hHolds
+                      cutEvalOperandV2026_sound_bodyCast hFrame.2.2 hOp hSplit
                     let ⟨hCondOk, hContHolds⟩ := hAssert
                     let ⟨sc, hVEq, hMatch⟩ := hCondOk v hVRel
                     rw [hVEq] at hEvOp
@@ -4585,6 +5819,31 @@ theorem cutExecTreeV2026_acc_factor {body : CapturedMir} {cfg : CutConfigV2026}
     cases hTree
     exact ⟨tr, rfl, rfl⟩
 
+/-- Resumable soundness for an arbitrary Stage A obligation accumulator
+`obsAcc` under `CutRunMemInvV2026`. -/
+theorem cutExecTreeV2026_sound_acc_run {body : CapturedMir}
+    {cfg : CutConfigV2026} {fuel : Nat} {args : List Value}
+    {sf : CutSymFrameV2026} {obsAcc : List CutSymObligationV2026}
+    {s : MachineState} {tree : CutSymTreeV2026} {post : MirOutcome → Prop}
+    {onCutBlock : BasicBlockIdx → StackFrame → Memory → Prop}
+    {onCutCall :
+      DefPath → List Value → Local → BasicBlockIdx → StackFrame → Memory → Prop}
+    (hInv : CutRunMemInvV2026 body (length sf.locals) s.memory)
+    (hFrame : CutSymFrameRelV2026 args s.memory (length sf.locals) sf s.frame)
+    (hTree : cutExecTreeV2026 body cfg fuel sf obsAcc = .ok tree)
+    (hCutBlock : ∀ bb fr mem, onCutBlock bb fr mem →
+      RunsV2026 body post (stateV2026 fr mem))
+    (hCutCall : ∀ callee argVals dst tgt fr mem,
+      onCutCall callee argVals dst tgt fr mem →
+      RunsV2026 body post (stateV2026 fr mem))
+    (hHolds : ∀ tr, tree = tr.prependObs obsAcc →
+      CutSymTreeHoldsV2026 body args (length sf.locals) post onCutBlock
+        onCutCall tr s.memory) :
+    RunsV2026 body post s := by
+  let ⟨tr, hTr, hEq⟩ := cutExecTreeV2026_acc_factor hTree
+  exact cutExecTreeV2026_sound_run hInv hFrame hTr hCutBlock hCutCall
+    (hHolds tr hEq)
+
 /-- Soundness for an arbitrary Stage A obligation accumulator `obsAcc`: the
 tree factors as `tr.prependObs obsAcc` (`cutExecTreeV2026_acc_factor`), and it
 suffices that the factored `obsAcc = []` tree `tr` holds at the memory of the
@@ -4607,10 +5866,48 @@ theorem cutExecTreeV2026_sound_acc {body : CapturedMir} {cfg : CutConfigV2026}
     (hHolds : ∀ tr, tree = tr.prependObs obsAcc →
       CutSymTreeHoldsV2026 body args (length sf.locals) post onCutBlock
         onCutCall tr s.memory) :
+    RunsV2026 body post s :=
+  cutExecTreeV2026_sound_acc_run (hInv.toRun body) hFrame hTree hCutBlock
+    hCutCall hHolds
+
+/-- Resumable compositional `SymTreeV2026` bridge under `CutRunMemInvV2026`:
+discharges `.cutBlock` leaves by handing them off to
+`SymTreeV2026.symProgExecTreeUntil` / `ReachesDoneWithinV2026`, valid both at
+entry and after `.cutCall` return. -/
+theorem cutExecTreeV2026_with_symTree_cont_run {body : CapturedMir}
+    {cfg : CutConfigV2026} {fuel : Nat} {args : List Value}
+    {sf : CutSymFrameV2026} {s : MachineState} {tree : CutSymTreeV2026}
+    {post : MirOutcome → Prop}
+    {onCutBlock : BasicBlockIdx → StackFrame → Memory → Prop}
+    {onCutCall :
+      DefPath → List Value → Local → BasicBlockIdx → StackFrame → Memory → Prop}
+    (hInv : CutRunMemInvV2026 body (length sf.locals) s.memory)
+    (hFrame : CutSymFrameRelV2026 args s.memory (length sf.locals) sf s.frame)
+    (hTree : cutExecTreeV2026 body cfg fuel sf [] = .ok tree)
+    (hSymCont : ∀ bb fr mem, onCutBlock bb fr mem →
+      ∃ (scfg : SymConfig) (cuts : List SymCallCut) (stop : SymProg → Bool)
+        (symFuel : Nat) (p : SymProg) (stTree : SymPathTree) (env : SymEnv),
+        scfg.body = body ∧
+        SymMemCompat scfg mem ∧
+        p.toMachineStateOver mem env = stateV2026 fr mem ∧
+        symProgExecTreeUntil scfg cuts stop symFuel p = stTree ∧
+        SymTreeHolds scfg mem post (fun _ => False) env stTree)
+    (hCutCall : ∀ callee argVals dst tgt fr mem,
+      onCutCall callee argVals dst tgt fr mem →
+      RunsV2026 body post (stateV2026 fr mem))
+    (hHolds : CutSymTreeHoldsV2026 body args (length sf.locals) post
+      onCutBlock onCutCall tree s.memory) :
     RunsV2026 body post s := by
-  let ⟨tr, hTr, hEq⟩ := cutExecTreeV2026_acc_factor hTree
-  exact cutExecTreeV2026_sound hInv hFrame hTr hCutBlock hCutCall
-    (hHolds tr hEq)
+  refine cutExecTreeV2026_sound_run hInv hFrame hTree ?_ hCutCall hHolds
+  intro bb fr mem hCB
+  let ⟨scfg, cuts, stop, symFuel, p, stTree, env, hBodyEq, hCompat, hStEq,
+    hStTree, hStHolds⟩ := hSymCont bb fr mem hCB
+  have hReach :
+      ReachesDoneWithinV2026 scfg.body post (symFuel + stTree.maxCutSteps)
+        (p.toMachineStateOver mem env) :=
+    reachesOrCut_false_iff.mp (symTreeHolds_sound hCompat hStTree hStHolds)
+  rw [hBodyEq, hStEq] at hReach
+  exact RunsV2026.of_reachesDone hReach
 
 /-- **Compositional `SymTreeV2026` Bridge**:
 Discharges `.cutBlock` leaves of `CutpointExecV2026` directly by handing them
@@ -4638,17 +5935,9 @@ theorem cutExecTreeV2026_with_symTree_cont {body : CapturedMir}
       RunsV2026 body post (stateV2026 fr mem))
     (hHolds : CutSymTreeHoldsV2026 body args (length sf.locals) post
       onCutBlock onCutCall tree s.memory) :
-    RunsV2026 body post s := by
-  refine cutExecTreeV2026_sound hInv hFrame hTree ?_ hCutCall hHolds
-  intro bb fr mem hCB
-  let ⟨scfg, cuts, stop, symFuel, p, stTree, env, hBodyEq, hCompat, hStEq,
-    hStTree, hStHolds⟩ := hSymCont bb fr mem hCB
-  have hReach :
-      ReachesDoneWithinV2026 scfg.body post (symFuel + stTree.maxCutSteps)
-        (p.toMachineStateOver mem env) :=
-    reachesOrCut_false_iff.mp (symTreeHolds_sound hCompat hStTree hStHolds)
-  rw [hBodyEq, hStEq] at hReach
-  exact RunsV2026.of_reachesDone hReach
+    RunsV2026 body post s :=
+  cutExecTreeV2026_with_symTree_cont_run (hInv.toRun body) hFrame hTree
+    hSymCont hCutCall hHolds
 
 /-! ### Top-Level Entry Bridges & Ergonomic One-Shot Combinators -/
 
@@ -5707,6 +6996,571 @@ theorem canary_reborrow_u8_callerLocal_verified (tag targetByte : Nat)
     exact ⟨hNoU, cp, mem', cE, rfl, hStep3, hProtEq, hTagEq, hCLk, hCLoc,
       hCDep, hCProj, hReferent, hNoDang', hNoRo'⟩
 
+/-- Concrete `V2026_06_01` `CapturedMir` body for
+`id_ref_retag_fnEntry(x: &u8) -> &u8`: executes
+`StatementKind.retag .fnEntry _1` followed by `_0 = move _1; return_`,
+mirroring real Tree Borrows MIR emitted on entry to reference-taking
+`zerocopy` wrappers. -/
+def canaryRetagFnEntryU8Body : CapturedMir :=
+  mkCanaryBody "canary::id_ref_retag_fnEntry" 1
+    [ canaryDecl "_0" canaryRefU8Ty
+    , canaryDecl "x" canaryRefU8Ty ]
+    [ { statements :=
+          [ canaryStmt (.retag .fnEntry (canaryPlace 1))
+          , canaryStmt (.assign (canaryPlace 0) (.use (.move (canaryPlace 1)))) ]
+        terminator := canaryTerm .return_
+        isCleanup := false } ]
+
+/-- Stage A produces the exact `.retagValid .fnEntry` tree by kernel `rfl`. -/
+theorem canary_retag_fnEntry_u8_tree :
+    cutExecTreeV2026 canaryRetagFnEntryU8Body CutConfigV2026.empty 8
+      (initCutSymFrameV2026 canaryRetagFnEntryU8Body) [] =
+      .ok (.ret (.reborrow .not (.arg 0))
+        [ .nonUninit (.arg 0)
+        , .retagValid .fnEntry 1 (.arg 0)
+        , .nonUninit (.reborrow .not (.arg 0))
+        , .validLoaded (.move (canaryPlace 1)) (.reborrow .not (.arg 0)) ]) :=
+  rfl
+
+/-- Canary 3c: End-to-end `StatementKind.retag .fnEntry` over arbitrary
+caller-owned `Memory`, discharged via
+`evalStmt_retag_fnEntry_callerLocal_preserves_confinement` and
+`cutExecTreeV2026_sound`.
+
+Proves the fresh protector `mem.nextProtector` attached to child tag
+`mem.nextTag` is pushed onto `activeProtectors`, does NOT fault
+`TerminatorKind.return_` (since target slot `3 ≥ 2` is caller-owned), survives
+`disableFrameBorrows` intact, preserves `CutMemStepV2026`, pins referent
+identity to caller slot `3`, and maintains `ValueNoFrameDanglingPtrV2026` and
+`HasEscapingRodataPtrV2026 = false`. -/
+theorem canary_retag_fnEntry_u8_callerLocal_verified (tag targetByte : Nat)
+    (mem : Memory)
+    (hInv : CutEntryMemInvV2026 2 mem)
+    (hLook :
+      lookupBorrow mem.borrows tag =
+        some { tag := tag
+               targetLocal := 3
+               targetProjection := []
+               perm := .unique
+               rangeOffset := 0
+               rangeLen := 1
+               parentTag := none
+               targetFrameDepth := 0
+               allocDead := false })
+    (hCallerTarget :
+      get? mem.callerLocals 3 = some (.init (.scalar ⟨targetByte, 1⟩)))
+    (hNoReadUB :
+      hasTreeReadUB mem.borrows mem.borrows mem.activeProtectors
+        3 (.some tag) [] 0 1 0 = false) :
+    let p : ProvenancePtr := { allocId := tag, offsetBytes := 0 }
+    RunsV2026 canaryRetagFnEntryU8Body
+      (fun out =>
+        ∃ (cp : ProvenancePtr) (mem' : Memory) (protE cE : BorrowEntry),
+          out = .normal (.ptr cp 8, mem') ∧
+          CutMemStepV2026 2 mem mem' ∧
+          mem'.nextTag = Nat.add mem.nextTag 1 ∧
+          mem'.nextProtector = Nat.add mem.nextProtector 1 ∧
+          mem'.activeProtectors = mem.nextProtector :: mem.activeProtectors ∧
+          lookupBorrow mem'.borrows mem.nextTag = some protE ∧
+          protE.protector = some mem.nextProtector ∧
+          protE.targetLocal = 3 ∧
+          protE.parentTag = some tag ∧
+          lookupBorrow mem'.borrows cp.tag = some cE ∧
+          cE.targetLocal = 3 ∧
+          cE.targetFrameDepth = 0 ∧
+          cE.targetProjection = [] ∧
+          get? mem'.callerLocals 3 =
+            some (.init (.scalar ⟨targetByte, 1⟩)) ∧
+          ValueNoFrameDanglingPtrV2026 0 2 mem' (.ptr cp 8) ∧
+          HasEscapingRodataPtrV2026 mem.globals mem' (.ptr cp 8) = false)
+      (Trusted.VerificationResult.initMachineStateWithMemoryAndCallees
+        canaryRetagFnEntryU8Body [.ptr p 8] mem []) := by
+  intro p
+  let parentEntry : BorrowEntry :=
+    { tag := tag
+      targetLocal := 3
+      targetProjection := []
+      perm := .unique
+      rangeOffset := 0
+      rangeLen := 1
+      parentTag := none
+      targetFrameDepth := 0
+      allocDead := false }
+  have hFr := initCutSymFrameV2026_rel (body := canaryRetagFnEntryU8Body)
+    (args := [.ptr p 8]) (mem := mem) rfl
+  refine cutExecTreeV2026_sound (body := canaryRetagFnEntryU8Body)
+    (cfg := CutConfigV2026.empty) (fuel := 8) (args := [.ptr p 8])
+    (sf := initCutSymFrameV2026 canaryRetagFnEntryU8Body)
+    hInv hFr canary_retag_fnEntry_u8_tree
+    (fun _ _ _ h => False.elim h) (fun _ _ _ _ _ _ h => False.elim h) ?_
+  refine ⟨fun w hW => ?_, ?_⟩
+  · have hEqW : Value.ptr p 8 = w := by injection hW
+    subst hEqW; rfl
+  · intro s₁ v₁ hMemEq0 hLen₁0 hSlot₁ hVRel₁
+    have hMemEq : s₁.memory = mem := hMemEq0
+    have hLen₁ : length s₁.frame.locals = 2 := hLen₁0
+    have hEqV₁ : Value.ptr p 8 = v₁ := by injection hVRel₁
+    subst hEqV₁
+    let childPtr : ProvenancePtr :=
+      { allocId := mem.nextTag, offsetBytes := 0 }
+    have hLt₁ : 1 < s₁.frame.locals.length := by
+      have h1 : 1 < length s₁.frame.locals := by rw [hLen₁]; exact Nat.lt_succ_self 1
+      exact h1
+    let locals₁ : List LocalSlot :=
+      s₁.frame.locals.set 1 (.init (.ptr childPtr 8))
+    have hSet₁ :
+        set? s₁.frame.locals 1 (.init (.ptr childPtr 8)) = some locals₁ := by
+      unfold set?
+      rw [ite_true_of hLt₁]
+    have hInvS₁ :
+        CutRunMemInvV2026 canaryRetagFnEntryU8Body (length s₁.frame.locals)
+          s₁.memory := by
+      rw [hLen₁, hMemEq]
+      exact hInv.toRun canaryRetagFnEntryU8Body
+    have hLookS₁ : lookupBorrow s₁.memory.borrows tag = some parentEntry := by
+      rw [hMemEq]; exact hLook
+    have hNoUBS₁ :
+        hasTreeReadUB s₁.memory.borrows s₁.memory.borrows
+          s₁.memory.activeProtectors 3 (.some tag) [] 0 1 0 = false := by
+      rw [hMemEq]; exact hNoReadUB
+    have hSetS₁ :
+        set? s₁.frame.locals 1
+            (.init (.ptr
+              { allocId := s₁.memory.nextTag, offsetBytes := p.offsetBytes } 8)) =
+          some locals₁ := by
+      rw [hMemEq]; exact hSet₁
+    let ⟨mem', hEvalRetag, hMemStep,
+        ⟨childE, hChildLk, hChLoc, hChDep, hChProj, hChPar, hChProt⟩,
+        _, _, hTagEq, hProtNext, hActProt⟩ :=
+      evalStmt_retag_fnEntry_callerLocal_preserves_confinement
+        (body := canaryRetagFnEntryU8Body) (s := s₁) (lid := 1)
+        (decls := canaryRetagFnEntryU8Body.localDecls)
+        (layouts := canaryLayouts) (parentPtr := p) (ptrSz := 8)
+        (decl := canaryDecl "x" canaryRefU8Ty) (mutability := .not)
+        (pointee := .uint .u8) (parentEntry := parentEntry)
+        (locals' := locals₁) (callerGlobals := mem.globals)
+        hInvS₁ (by rw [hMemEq]) hSlot₁ rfl rfl rfl hLookS₁ trivial
+        hNoUBS₁ hSetS₁
+    have hStep2 : CutMemStepV2026 2 mem mem' := by
+      rw [← hMemEq, ← hLen₁]; exact hMemStep
+    let ⟨pE', hPLk', hPLoc', hPDep', hPProj', _⟩ :=
+      hStep2.borrowsMetaPreserved p.tag parentEntry hLook
+    have hChildLk' : lookupBorrow mem'.borrows mem.nextTag = some childE := by
+      rw [← hMemEq]; exact hChildLk
+    have hChProt' : childE.protector = some mem.nextProtector := by
+      rw [← hMemEq]; exact hChProt
+    have hTagEq' : mem'.nextTag = Nat.add mem.nextTag 1 := by
+      rw [← hMemEq]; exact hTagEq
+    have hProtNext' : mem'.nextProtector = Nat.add mem.nextProtector 1 := by
+      rw [← hMemEq]; exact hProtNext
+    have hActProt' :
+        mem'.activeProtectors = mem.nextProtector :: mem.activeProtectors := by
+      rw [← hMemEq]; exact hActProt
+    have hRbRel :
+        ReborrowValueRelV2026 .not mem' 2 (.ptr p 8) (.ptr childPtr 8) :=
+      Or.inr ⟨p, childPtr, 8, pE', childE, rfl, rfl, hPLk', hChildLk',
+        hChLoc.trans hPLoc'.symm, hChDep.trans hPDep'.symm,
+        hChProj.trans hPProj'.symm, hChPar,
+        Or.inr (by rw [hChLoc]; exact Nat.le_succ 2)⟩
+    refine ⟨.ptr childPtr 8, locals₁, mem', hEvalRetag, hSet₁, hStep2, hRbRel,
+      ?_⟩
+    refine ⟨fun w hW => ?_, fun _ _ => rfl, fun ret hRet => ?_⟩
+    · let ⟨u, hU, hRb⟩ := hW
+      have hEqU : Value.ptr p 8 = u := by injection hU
+      subst hEqU
+      cases hRb with
+      | inl hEq => rw [hEq]
+      | inr hC =>
+        let ⟨_, _, _, _, _, _, hEq, _, _, _, _, _, _, _⟩ := hC
+        rw [hEq]
+    · let ⟨u, hU, hRb⟩ := hRet
+      have hEqU : Value.ptr p 8 = u := by injection hU
+      subst hEqU
+      have hNoDang' : ValueNoFrameDanglingPtrV2026 0 2 mem' ret :=
+        (valueNoFrameDanglingPtr_of_entry_callerLocals hStep2.callStackNil
+          hStep2.borrowsCallerOwned ret).1
+      have hNoRo' : HasEscapingRodataPtrV2026 mem.globals mem' ret = false :=
+        hasEscapingRodataPtr_entry_false mem.globals mem' hStep2.globalsEq ret
+      have hRetIsPtr :
+          ∃ (cp : ProvenancePtr) (cE : BorrowEntry),
+            ret = .ptr cp 8 ∧
+            lookupBorrow mem'.borrows cp.tag = some cE ∧
+            cE.targetLocal = 3 ∧
+            cE.targetFrameDepth = 0 ∧
+            cE.targetProjection = [] := by
+        cases hRb with
+        | inl hEq => exact ⟨p, pE', hEq, hPLk', hPLoc', hPDep', hPProj'⟩
+        | inr hC =>
+          let ⟨pPtr, cp, sz, pEn, cEn, hP1, hP2, hLkP, hLkC, hLoc, hDep, hProj,
+            _, _⟩ := hC
+          have hSzEq : sz = 8 := by injection hP1 with _ hS; exact hS.symm
+          have hPEq : pPtr = p := by injection hP1 with hPp _; exact hPp.symm
+          subst hSzEq; subst hPEq
+          have hPEn : pEn = pE' := by
+            rw [hPLk'] at hLkP
+            injection hLkP with hE
+            exact hE.symm
+          subst hPEn
+          exact ⟨cp, cEn, hP2, hLkC, hLoc.trans hPLoc', hDep.trans hPDep',
+            hProj.trans hPProj'⟩
+      let ⟨cp, cE, hRetEq, hCLk, hCLoc, hCDep, hCProj⟩ := hRetIsPtr
+      have hNoU : valueContainsUninit ret = false := by rw [hRetEq]
+      have hReferent :
+          get? mem'.callerLocals 3 = some (.init (.scalar ⟨targetByte, 1⟩)) := by
+        rw [hStep2.framed.callerLocalsEq]
+        exact hCallerTarget
+      subst hRetEq
+      exact ⟨hNoU, cp, mem', childE, cE, rfl, hStep2, hTagEq', hProtNext',
+        hActProt', hChildLk', hChProt', hChLoc, hChPar, hCLk, hCLoc, hCDep,
+        hCProj, hReferent, hNoDang', hNoRo'⟩
+
+/-- Non-vacuity witness for Canary 3c: concrete caller memory where every
+precondition of `canary_retag_fnEntry_u8_callerLocal_verified` discharges
+directly by `rfl` / elementary arithmetic. -/
+theorem canary_retag_fnEntry_u8_concrete (targetByte : Nat) :
+    let mem0 : Memory :=
+      { nextAllocId := 0
+        globals := []
+        borrows :=
+          [{ tag := 1
+             targetLocal := 3
+             targetProjection := []
+             perm := .unique
+             rangeOffset := 0
+             rangeLen := 1
+             parentTag := none
+             targetFrameDepth := 0
+             allocDead := false }]
+        nextTag := 2
+        activeProtectors := []
+        nextProtector := 7
+        callees := []
+        callStack := []
+        activeCallee := none
+        callerLocals :=
+          [.dead, .dead, .dead, .init (.scalar ⟨targetByte, 1⟩)]
+        traitImpls := [] }
+    RunsV2026 canaryRetagFnEntryU8Body
+      (fun out =>
+        ∃ (cp : ProvenancePtr) (mem' : Memory) (protE cE : BorrowEntry),
+          out = .normal (.ptr cp 8, mem') ∧
+          CutMemStepV2026 2 mem0 mem' ∧
+          mem'.nextTag = 3 ∧
+          mem'.nextProtector = 8 ∧
+          mem'.activeProtectors = [7] ∧
+          lookupBorrow mem'.borrows 2 = some protE ∧
+          protE.protector = some 7 ∧
+          protE.targetLocal = 3 ∧
+          protE.parentTag = some 1 ∧
+          lookupBorrow mem'.borrows cp.tag = some cE ∧
+          cE.targetLocal = 3 ∧
+          cE.targetFrameDepth = 0 ∧
+          cE.targetProjection = [] ∧
+          get? mem'.callerLocals 3 =
+            some (.init (.scalar ⟨targetByte, 1⟩)) ∧
+          ValueNoFrameDanglingPtrV2026 0 2 mem' (.ptr cp 8) ∧
+          HasEscapingRodataPtrV2026 mem0.globals mem' (.ptr cp 8) = false)
+      (Trusted.VerificationResult.initMachineStateWithMemoryAndCallees
+        canaryRetagFnEntryU8Body [.ptr { allocId := 1, offsetBytes := 0 } 8]
+        mem0 []) := by
+  intro mem0
+  refine canary_retag_fnEntry_u8_callerLocal_verified 1 targetByte mem0
+    ⟨rfl, rfl, ?_, ?_⟩ rfl rfl rfl
+  · intro e he
+    cases he with
+    | head _ => exact Or.inr (Nat.le_succ 2)
+    | tail _ hNil => cases hNil
+  · intro e he
+    cases he with
+    | head _ => exact Nat.lt_succ_self 1
+    | tail _ hNil => cases hNil
+
+/-- Concrete `V2026_06_01` `CapturedMir` body for
+`id_ref_retag_default(x: &u8) -> &u8`: executes
+`StatementKind.retag .default _1` followed by `_0 = move _1; return_`. -/
+def canaryRetagDefaultU8Body : CapturedMir :=
+  mkCanaryBody "canary::id_ref_retag_default" 1
+    [ canaryDecl "_0" canaryRefU8Ty
+    , canaryDecl "x" canaryRefU8Ty ]
+    [ { statements :=
+          [ canaryStmt (.retag .default (canaryPlace 1))
+          , canaryStmt (.assign (canaryPlace 0) (.use (.move (canaryPlace 1)))) ]
+        terminator := canaryTerm .return_
+        isCleanup := false } ]
+
+theorem canary_retag_default_u8_tree :
+    cutExecTreeV2026 canaryRetagDefaultU8Body CutConfigV2026.empty 8
+      (initCutSymFrameV2026 canaryRetagDefaultU8Body) [] =
+      .ok (.ret (.reborrow .not (.arg 0))
+        [ .nonUninit (.arg 0)
+        , .retagValid .default 1 (.arg 0)
+        , .nonUninit (.reborrow .not (.arg 0))
+        , .validLoaded (.move (canaryPlace 1)) (.reborrow .not (.arg 0)) ]) :=
+  rfl
+
+/-- Canary 3d: Non-function-entry `StatementKind.retag .default` over
+arbitrary caller-owned `Memory`, discharged via
+`evalStmt_retag_nonFnEntry_callerLocal_preserves_confinement` and
+`cutExecTreeV2026_sound`, proving unprotected fresh child tag creation with
+`activeProtectors` and `nextProtector` untouched. -/
+theorem canary_retag_default_u8_callerLocal_verified (tag targetByte : Nat)
+    (mem : Memory)
+    (hInv : CutEntryMemInvV2026 2 mem)
+    (hLook :
+      lookupBorrow mem.borrows tag =
+        some { tag := tag
+               targetLocal := 3
+               targetProjection := []
+               perm := .unique
+               rangeOffset := 0
+               rangeLen := 1
+               parentTag := none
+               targetFrameDepth := 0
+               allocDead := false })
+    (hCallerTarget :
+      get? mem.callerLocals 3 = some (.init (.scalar ⟨targetByte, 1⟩)))
+    (hNoReadUB :
+      hasTreeReadUB mem.borrows mem.borrows mem.activeProtectors
+        3 (.some tag) [] 0 1 0 = false) :
+    let p : ProvenancePtr := { allocId := tag, offsetBytes := 0 }
+    RunsV2026 canaryRetagDefaultU8Body
+      (fun out =>
+        ∃ (cp : ProvenancePtr) (mem' : Memory) (childE cE : BorrowEntry),
+          out = .normal (.ptr cp 8, mem') ∧
+          CutMemStepV2026 2 mem mem' ∧
+          mem'.nextTag = Nat.add mem.nextTag 1 ∧
+          mem'.activeProtectors = mem.activeProtectors ∧
+          mem'.nextProtector = mem.nextProtector ∧
+          lookupBorrow mem'.borrows mem.nextTag = some childE ∧
+          childE.protector = none ∧
+          childE.targetLocal = 3 ∧
+          lookupBorrow mem'.borrows cp.tag = some cE ∧
+          cE.targetLocal = 3 ∧
+          cE.targetFrameDepth = 0 ∧
+          cE.targetProjection = [] ∧
+          get? mem'.callerLocals 3 =
+            some (.init (.scalar ⟨targetByte, 1⟩)) ∧
+          ValueNoFrameDanglingPtrV2026 0 2 mem' (.ptr cp 8) ∧
+          HasEscapingRodataPtrV2026 mem.globals mem' (.ptr cp 8) = false)
+      (Trusted.VerificationResult.initMachineStateWithMemoryAndCallees
+        canaryRetagDefaultU8Body [.ptr p 8] mem []) := by
+  intro p
+  let parentEntry : BorrowEntry :=
+    { tag := tag
+      targetLocal := 3
+      targetProjection := []
+      perm := .unique
+      rangeOffset := 0
+      rangeLen := 1
+      parentTag := none
+      targetFrameDepth := 0
+      allocDead := false }
+  have hFr := initCutSymFrameV2026_rel (body := canaryRetagDefaultU8Body)
+    (args := [.ptr p 8]) (mem := mem) rfl
+  refine cutExecTreeV2026_sound (body := canaryRetagDefaultU8Body)
+    (cfg := CutConfigV2026.empty) (fuel := 8) (args := [.ptr p 8])
+    (sf := initCutSymFrameV2026 canaryRetagDefaultU8Body)
+    hInv hFr canary_retag_default_u8_tree
+    (fun _ _ _ h => False.elim h) (fun _ _ _ _ _ _ h => False.elim h) ?_
+  refine ⟨fun w hW => ?_, ?_⟩
+  · have hEqW : Value.ptr p 8 = w := by injection hW
+    subst hEqW; rfl
+  · intro s₁ v₁ hMemEq0 hLen₁0 hSlot₁ hVRel₁
+    have hMemEq : s₁.memory = mem := hMemEq0
+    have hLen₁ : length s₁.frame.locals = 2 := hLen₁0
+    have hEqV₁ : Value.ptr p 8 = v₁ := by injection hVRel₁
+    subst hEqV₁
+    let childPtr : ProvenancePtr :=
+      { allocId := mem.nextTag, offsetBytes := 0 }
+    have hLt₁ : 1 < s₁.frame.locals.length := by
+      have h1 : 1 < length s₁.frame.locals := by rw [hLen₁]; exact Nat.lt_succ_self 1
+      exact h1
+    let locals₁ : List LocalSlot :=
+      s₁.frame.locals.set 1 (.init (.ptr childPtr 8))
+    have hSet₁ :
+        set? s₁.frame.locals 1 (.init (.ptr childPtr 8)) = some locals₁ := by
+      unfold set?
+      rw [ite_true_of hLt₁]
+    have hInvS₁ :
+        CutRunMemInvV2026 canaryRetagDefaultU8Body (length s₁.frame.locals)
+          s₁.memory := by
+      rw [hLen₁, hMemEq]
+      exact hInv.toRun canaryRetagDefaultU8Body
+    have hLookS₁ : lookupBorrow s₁.memory.borrows tag = some parentEntry := by
+      rw [hMemEq]; exact hLook
+    have hNoUBS₁ :
+        hasTreeReadUB s₁.memory.borrows s₁.memory.borrows
+          s₁.memory.activeProtectors 3 (.some tag) [] 0 1 0 = false := by
+      rw [hMemEq]; exact hNoReadUB
+    have hSetS₁ :
+        set? s₁.frame.locals 1
+            (.init (.ptr
+              { allocId := s₁.memory.nextTag, offsetBytes := p.offsetBytes } 8)) =
+          some locals₁ := by
+      rw [hMemEq]; exact hSet₁
+    let ⟨mem', hEvalRetag, hMemStep,
+        ⟨childE, hChildLk, hChLoc, hChDep, hChProj, hChPar, hChProt⟩,
+        _, _, hTagEq, hActProt, hProtNext⟩ :=
+      evalStmt_retag_nonFnEntry_callerLocal_preserves_confinement
+        (body := canaryRetagDefaultU8Body) (retagKind := .default) (s := s₁)
+        (lid := 1) (decls := canaryRetagDefaultU8Body.localDecls)
+        (layouts := canaryLayouts) (parentPtr := p) (ptrSz := 8)
+        (decl := canaryDecl "x" canaryRefU8Ty) (mutability := .not)
+        (pointee := .uint .u8) (parentEntry := parentEntry)
+        (locals' := locals₁) (callerGlobals := mem.globals)
+        trivial hInvS₁ (by rw [hMemEq]) hSlot₁ rfl rfl rfl hLookS₁ trivial
+        hNoUBS₁ hSetS₁
+    have hStep2 : CutMemStepV2026 2 mem mem' := by
+      rw [← hMemEq, ← hLen₁]; exact hMemStep
+    let ⟨pE', hPLk', hPLoc', hPDep', hPProj', _⟩ :=
+      hStep2.borrowsMetaPreserved p.tag parentEntry hLook
+    have hChildLk' : lookupBorrow mem'.borrows mem.nextTag = some childE := by
+      rw [← hMemEq]; exact hChildLk
+    have hTagEq' : mem'.nextTag = Nat.add mem.nextTag 1 := by
+      rw [← hMemEq]; exact hTagEq
+    have hActProt' : mem'.activeProtectors = mem.activeProtectors := by
+      rw [← hMemEq]; exact hActProt
+    have hProtNext' : mem'.nextProtector = mem.nextProtector := by
+      rw [← hMemEq]; exact hProtNext
+    have hRbRel :
+        ReborrowValueRelV2026 .not mem' 2 (.ptr p 8) (.ptr childPtr 8) :=
+      Or.inr ⟨p, childPtr, 8, pE', childE, rfl, rfl, hPLk', hChildLk',
+        hChLoc.trans hPLoc'.symm, hChDep.trans hPDep'.symm,
+        hChProj.trans hPProj'.symm, hChPar,
+        Or.inr (by rw [hChLoc]; exact Nat.le_succ 2)⟩
+    refine ⟨.ptr childPtr 8, locals₁, mem', hEvalRetag, hSet₁, hStep2, hRbRel,
+      ?_⟩
+    refine ⟨fun w hW => ?_, fun _ _ => rfl, fun ret hRet => ?_⟩
+    · let ⟨u, hU, hRb⟩ := hW
+      have hEqU : Value.ptr p 8 = u := by injection hU
+      subst hEqU
+      cases hRb with
+      | inl hEq => rw [hEq]
+      | inr hC =>
+        let ⟨_, _, _, _, _, _, hEq, _, _, _, _, _, _, _⟩ := hC
+        rw [hEq]
+    · let ⟨u, hU, hRb⟩ := hRet
+      have hEqU : Value.ptr p 8 = u := by injection hU
+      subst hEqU
+      have hNoDang' : ValueNoFrameDanglingPtrV2026 0 2 mem' ret :=
+        (valueNoFrameDanglingPtr_of_entry_callerLocals hStep2.callStackNil
+          hStep2.borrowsCallerOwned ret).1
+      have hNoRo' : HasEscapingRodataPtrV2026 mem.globals mem' ret = false :=
+        hasEscapingRodataPtr_entry_false mem.globals mem' hStep2.globalsEq ret
+      have hRetIsPtr :
+          ∃ (cp : ProvenancePtr) (cE : BorrowEntry),
+            ret = .ptr cp 8 ∧
+            lookupBorrow mem'.borrows cp.tag = some cE ∧
+            cE.targetLocal = 3 ∧
+            cE.targetFrameDepth = 0 ∧
+            cE.targetProjection = [] := by
+        cases hRb with
+        | inl hEq => exact ⟨p, pE', hEq, hPLk', hPLoc', hPDep', hPProj'⟩
+        | inr hC =>
+          let ⟨pPtr, cp, sz, pEn, cEn, hP1, hP2, hLkP, hLkC, hLoc, hDep, hProj,
+            _, _⟩ := hC
+          have hSzEq : sz = 8 := by injection hP1 with _ hS; exact hS.symm
+          have hPEq : pPtr = p := by injection hP1 with hPp _; exact hPp.symm
+          subst hSzEq; subst hPEq
+          have hPEn : pEn = pE' := by
+            rw [hPLk'] at hLkP
+            injection hLkP with hE
+            exact hE.symm
+          subst hPEn
+          exact ⟨cp, cEn, hP2, hLkC, hLoc.trans hPLoc', hDep.trans hPDep',
+            hProj.trans hPProj'⟩
+      let ⟨cp, cE, hRetEq, hCLk, hCLoc, hCDep, hCProj⟩ := hRetIsPtr
+      have hNoU : valueContainsUninit ret = false := by rw [hRetEq]
+      have hReferent :
+          get? mem'.callerLocals 3 = some (.init (.scalar ⟨targetByte, 1⟩)) := by
+        rw [hStep2.framed.callerLocalsEq]
+        exact hCallerTarget
+      subst hRetEq
+      exact ⟨hNoU, cp, mem', childE, cE, rfl, hStep2, hTagEq', hActProt',
+        hProtNext', hChildLk', hChProt, hChLoc, hCLk, hCLoc, hCDep, hCProj,
+        hReferent, hNoDang', hNoRo'⟩
+
+/-- Canary 3e: Global-allocation `&u8` `StatementKind.retag .fnEntry` verified
+over arbitrary caller-owned `Memory` via
+`evalStmt_retag_global_preserves_confinement` and `cutExecTreeV2026_sound`. -/
+theorem canary_retag_fnEntry_u8_global_verified (p : ProvenancePtr)
+    (mem : Memory) (alloc : CapturedAllocation)
+    (hInv : CutEntryMemInvV2026 2 mem)
+    (hNoBorrow : lookupBorrow mem.borrows p.tag = none)
+    (hGlobal : lookupGlobalAlloc mem.globals p.allocId = some alloc)
+    (hInBounds : Nat.ble (Nat.add p.offsetBytes 1) (length alloc.bytes) = true) :
+    RunsV2026 canaryRetagFnEntryU8Body
+      (fun out =>
+        out = .normal (.ptr p 8, mem) ∧
+        ReturnMemGoalV2026 (fun _ => False) 2 mem mem True ∧
+        ValueConfinedToGlobalsV2026 mem.globals (.ptr p 8) ∧
+        ValueNoFrameDanglingPtrV2026 0 2 mem (.ptr p 8) ∧
+        HasEscapingRodataPtrV2026 mem.globals mem (.ptr p 8) = false)
+      (Trusted.VerificationResult.initMachineStateWithMemoryAndCallees
+        canaryRetagFnEntryU8Body [.ptr p 8] mem []) := by
+  have hFr := initCutSymFrameV2026_rel (body := canaryRetagFnEntryU8Body)
+    (args := [.ptr p 8]) (mem := mem) rfl
+  have hRetGoal : ReturnMemGoalV2026 (fun _ => False) 2 mem mem True := by
+    have hDis := disableFrameBorrows_eq_of_callerOwned hInv.borrowsCallerOwned
+    have hG := ReturnMemGoalV2026.of_root_return (fun _ => False) 2 mem trivial
+    rw [hDis] at hG; exact hG
+  refine cutExecTreeV2026_sound (body := canaryRetagFnEntryU8Body)
+    (cfg := CutConfigV2026.empty) (fuel := 8) (args := [.ptr p 8])
+    (sf := initCutSymFrameV2026 canaryRetagFnEntryU8Body)
+    hInv hFr canary_retag_fnEntry_u8_tree
+    (fun _ _ _ h => False.elim h) (fun _ _ _ _ _ _ h => False.elim h) ?_
+  refine ⟨fun w hW => ?_, ?_⟩
+  · have hEqW : Value.ptr p 8 = w := by injection hW
+    subst hEqW; rfl
+  · intro s₁ v₁ hMemEq0 hLen₁0 hSlot₁ hVRel₁
+    have hMemEq : s₁.memory = mem := hMemEq0
+    have hLen₁ : length s₁.frame.locals = 2 := hLen₁0
+    have hEqV₁ : Value.ptr p 8 = v₁ := by injection hVRel₁
+    subst hEqV₁
+    have hInvS₁ :
+        CutRunMemInvV2026 canaryRetagFnEntryU8Body (length s₁.frame.locals)
+          s₁.memory := by
+      rw [hLen₁, hMemEq]
+      exact hInv.toRun canaryRetagFnEntryU8Body
+    let ⟨hEv, hSet, hStep, hConf, hNoDang, hNoRo⟩ :=
+      evalStmt_retag_global_preserves_confinement
+        (body := canaryRetagFnEntryU8Body) (retagKind := .fnEntry) (s := s₁)
+        (lid := 1) (decls := canaryRetagFnEntryU8Body.localDecls)
+        (layouts := canaryLayouts) (parentPtr := p) (ptrSz := 8)
+        (decl := canaryDecl "x" canaryRefU8Ty) (mutability := .not)
+        (pointee := .uint .u8) (alloc := alloc) (callerGlobals := mem.globals)
+        hInvS₁ (by rw [hMemEq]) hSlot₁ rfl rfl rfl
+        (by rw [hMemEq]; exact hNoBorrow)
+        (by rw [hMemEq]; exact hGlobal)
+        (fun h => by cases h) hInBounds
+    have hStep2 : CutMemStepV2026 2 mem mem := by
+      rw [← hMemEq, ← hLen₁]; exact hStep
+    rw [hMemEq] at hEv hNoDang hNoRo
+    rw [hLen₁] at hNoDang
+    refine ⟨.ptr p 8, s₁.frame.locals, mem, hEv, hSet, hStep2, Or.inl rfl,
+      fun w hW => ?_, fun _ _ => rfl, fun ret hRet => ?_⟩
+    · let ⟨u, hU, hRb⟩ := hW
+      have hEqU : Value.ptr p 8 = u := by injection hU
+      subst hEqU
+      cases hRb with
+      | inl hEq => rw [hEq]
+      | inr hC =>
+        let ⟨_, _, _, _, _, _, hEq, _, _, _, _, _, _, _⟩ := hC
+        rw [hEq]
+    · let ⟨u, hU, hRb⟩ := hRet
+      have hEqU : Value.ptr p 8 = u := by injection hU
+      subst hEqU
+      cases hRb with
+      | inl hEq =>
+        rw [hEq]
+        exact ⟨rfl, rfl, hRetGoal, hConf, hNoDang, hNoRo⟩
+      | inr hC =>
+        let ⟨pPtr, _, _, _, _, hP, _, hLk, _, _, _, _, _, _⟩ := hC
+        have hPEq : p = pPtr := by injection hP
+        subst hPEq
+        rw [hNoBorrow] at hLk
+        cases hLk
+
 /-! ### Canary Family 4: Boolean `switchInt` + `unaryOp .not` + `assert`, &
 Multi-Way `switchInt` -/
 
@@ -5751,14 +7605,16 @@ theorem canary_boolBranch_tree :
         (.assertGuard (.boolNot (.arg 0)) true
           [ .nonUninit (.arg 0)
           , .isBoolScalar (.arg 0)
-          , .nonUninit (.boolNot (.arg 0)) ]
+          , .nonUninit (.boolNot (.arg 0))
+          , .assertMatch (.boolNot (.arg 0)) true ]
           (.ret (.boolNot (.arg 0))
             [ .nonUninit (.boolNot (.arg 0))
             , .validLoaded (.move (canaryPlace 2)) (.boolNot (.arg 0)) ]))
         (.assertGuard (.boolNot (.arg 0)) false
           [ .nonUninit (.arg 0)
           , .isBoolScalar (.arg 0)
-          , .nonUninit (.boolNot (.arg 0)) ]
+          , .nonUninit (.boolNot (.arg 0))
+          , .assertMatch (.boolNot (.arg 0)) false ]
           (.ret (.boolNot (.arg 0))
             [ .nonUninit (.boolNot (.arg 0))
             , .validLoaded (.move (canaryPlace 2)) (.boolNot (.arg 0)) ]))) :=
@@ -5893,7 +7749,8 @@ def canaryIntSwitchBody : CapturedMir :=
 theorem canary_intSwitch_tree :
     cutExecTreeV2026 canaryIntSwitchBody CutConfigV2026.empty 8
       (initCutSymFrameV2026 canaryIntSwitchBody) [] =
-      .ok (.splitSwitch (.arg 0) [(0, 1), (1, 2)] [.nonUninit (.arg 0)]
+      .ok (.splitSwitch (.arg 0) [(0, 1), (1, 2)]
+        [.nonUninit (.arg 0), .isScalar (.arg 0)]
         [ (0, .ret (.constVal (.scalar ⟨10, 1⟩))
             [.validLoaded
               (.constant { ty := canaryU8Ty, val := .scalar (.int ⟨10, 1⟩) })
@@ -5930,12 +7787,15 @@ theorem canary_intSwitch_verified (n : Nat) (mem : Memory)
     (sf := initCutSymFrameV2026 canaryIntSwitchBody)
     hInv hFr canary_intSwitch_tree
     (fun _ _ _ h => False.elim h) (fun _ _ _ _ _ _ h => False.elim h) ?_
-  refine ⟨fun w hW => ?_, fun w hW => ?_⟩
+  refine ⟨fun w hW => ?_, fun w hW => ?_, fun w sc hW hSc => ?_⟩
   · have hEq : Value.scalar ⟨n, 1⟩ = w := by injection hW
     subst hEq; rfl
   · have hEq : Value.scalar ⟨n, 1⟩ = w := by injection hW
+    subst hEq; exact ⟨⟨n, 1⟩, rfl⟩
+  · have hEq : Value.scalar ⟨n, 1⟩ = w := by injection hW
     subst hEq
-    refine ⟨⟨n, 1⟩, rfl, ?_⟩
+    have hScEq : ScalarInt.mk n 1 = sc := by injection hSc
+    subst hScEq
     refine ⟨fun hEq0 => ⟨fun _ _ => rfl, fun ret hRet => ?_⟩,
       fun hNe0 => ⟨fun hEq1 => ⟨fun _ _ => rfl, fun ret hRet => ?_⟩,
         fun hNe1 => ⟨fun _ _ => rfl, fun ret hRet => ?_⟩⟩⟩
