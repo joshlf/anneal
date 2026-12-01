@@ -238,12 +238,47 @@ theorem lookupBorrow_disableFrameBorrows_frame_local
         rw [hTag]
         exact lookupBorrow_disableFrameBorrows_frame_local h hDepthEq hLocLt
 
+/-- `disableFrameBorrows` never forges a borrow: a tag unresolved in `bs`
+stays unresolved after the returning frame's borrows are disabled. -/
+theorem lookupBorrow_disableFrameBorrows_none {depth nLocals tag : Nat} :
+    ∀ {bs : List BorrowEntry},
+      lookupBorrow bs tag = none →
+      lookupBorrow (disableFrameBorrows bs depth nLocals) tag = none
+  | [], _ => rfl
+  | entry :: rest, h => by
+    unfold lookupBorrow at h
+    unfold disableFrameBorrows
+    cases hTag : Nat.beq entry.tag tag with
+    | true => rw [hTag] at h; cases h
+    | false =>
+      rw [hTag] at h
+      cases Bool.and (Nat.beq entry.targetFrameDepth depth)
+          (Nat.blt entry.targetLocal nLocals) with
+      | true =>
+        dsimp only
+        unfold lookupBorrow
+        rw [hTag]
+        exact lookupBorrow_disableFrameBorrows_none h
+      | false =>
+        dsimp only
+        unfold lookupBorrow
+        rw [hTag]
+        exact lookupBorrow_disableFrameBorrows_none h
+
 /-- Complete root-frame return-memory contract governing ALL 14 fields of
 `V2026_06_01` `Memory`: `globals`, `nextAllocId`, `nextTag`, `nextProtector`,
 `callees`, `traitImpls`, `fnPtrs`, `callerLocals`, `exposedAllocIds`, and
 `rootUnwindCeiling` via `FramedMemV2026 W`, plus `callStack`, `activeCallee`,
 `activeProtectors`, and `borrows` (preserving every non-root or caller-referent
-borrow while disabling every returning-frame local borrow `< nLocals`). -/
+borrow while disabling every returning-frame local borrow `< nLocals`).
+
+`FramedMemV2026 W` alone only bounds the fresh-id counters from below, lets
+`exposedAllocIds` grow, and says nothing about borrow tags unresolved in
+`memBefore`, so the lookup-style fields would still allow a `memAfter` holding
+forged borrows, extra global allocations, or advanced counters. `memAfterEq`
+closes that gap by pinning `memAfter` to the exact memory a root
+`TerminatorKind.return_` produces; `borrowsEq`, `noForgedBorrows`, `globalsEq`,
+and the exact counter equalities below are derived from it. -/
 structure RootReturnMemV2026 (W : AllocId → Prop) (nLocals : Nat)
     (memBefore memAfter : Memory) : Prop where
   framed : FramedMemV2026 W memBefore memAfter
@@ -262,6 +297,10 @@ structure RootReturnMemV2026 (W : AllocId → Prop) (nLocals : Nat)
       e.targetLocal < nLocals →
       lookupBorrow memAfter.borrows tag =
         some { e with perm := .disabled, allocDead := true }
+  memAfterEq :
+    memAfter =
+      { memBefore with
+        borrows := disableFrameBorrows memBefore.borrows 0 nLocals }
 
 theorem RootReturnMemV2026.of_disableFrameBorrows (W : AllocId → Prop)
     (nLocals : Nat) (mem : Memory) :
@@ -274,7 +313,8 @@ theorem RootReturnMemV2026.of_disableFrameBorrows (W : AllocId → Prop)
      | Or.inl hNe => lookupBorrow_disableFrameBorrows_other_depth hLook hNe
      | Or.inr hGe => lookupBorrow_disableFrameBorrows_caller_referent hLook hGe,
    fun _ _ hLook hD hLt =>
-     lookupBorrow_disableFrameBorrows_frame_local hLook hD hLt⟩
+     lookupBorrow_disableFrameBorrows_frame_local hLook hD hLt,
+   rfl⟩
 
 theorem RootReturnMemV2026.weaken {W₁ W₂ : AllocId → Prop} {nLocals : Nat}
     {memBefore memAfter : Memory} (hSub : ∀ aid, W₁ aid → W₂ aid)
@@ -282,7 +322,66 @@ theorem RootReturnMemV2026.weaken {W₁ W₂ : AllocId → Prop} {nLocals : Nat}
     RootReturnMemV2026 W₂ nLocals memBefore memAfter :=
   ⟨h.framed.weaken hSub, h.callStackEq, h.activeCalleeEq,
    h.activeProtectorsEq, h.callerReferentBorrowsPreserved,
-   h.frameBorrowsDisabled⟩
+   h.frameBorrowsDisabled, h.memAfterEq⟩
+
+/-- Exact borrow table after a root return. -/
+theorem RootReturnMemV2026.borrowsEq {W : AllocId → Prop} {nLocals : Nat}
+    {memBefore memAfter : Memory}
+    (h : RootReturnMemV2026 W nLocals memBefore memAfter) :
+    memAfter.borrows = disableFrameBorrows memBefore.borrows 0 nLocals := by
+  rw [h.memAfterEq]
+
+/-- A root return forges no borrow: every tag unresolved before the return is
+still unresolved afterwards. -/
+theorem RootReturnMemV2026.noForgedBorrows {W : AllocId → Prop}
+    {nLocals : Nat} {memBefore memAfter : Memory}
+    (h : RootReturnMemV2026 W nLocals memBefore memAfter) (tag : Nat)
+    (hNone : lookupBorrow memBefore.borrows tag = none) :
+    lookupBorrow memAfter.borrows tag = none := by
+  rw [h.borrowsEq]
+  exact lookupBorrow_disableFrameBorrows_none hNone
+
+/-- A root return leaves the global allocation list verbatim (no allocation is
+added, removed, or rewritten, for every writable set `W`). -/
+theorem RootReturnMemV2026.globalsEq {W : AllocId → Prop} {nLocals : Nat}
+    {memBefore memAfter : Memory}
+    (h : RootReturnMemV2026 W nLocals memBefore memAfter) :
+    memAfter.globals = memBefore.globals := by
+  rw [h.memAfterEq]
+
+theorem RootReturnMemV2026.nextAllocIdEq {W : AllocId → Prop} {nLocals : Nat}
+    {memBefore memAfter : Memory}
+    (h : RootReturnMemV2026 W nLocals memBefore memAfter) :
+    memAfter.nextAllocId = memBefore.nextAllocId := by
+  rw [h.memAfterEq]
+
+theorem RootReturnMemV2026.nextTagEq {W : AllocId → Prop} {nLocals : Nat}
+    {memBefore memAfter : Memory}
+    (h : RootReturnMemV2026 W nLocals memBefore memAfter) :
+    memAfter.nextTag = memBefore.nextTag := by
+  rw [h.memAfterEq]
+
+theorem RootReturnMemV2026.nextProtectorEq {W : AllocId → Prop}
+    {nLocals : Nat} {memBefore memAfter : Memory}
+    (h : RootReturnMemV2026 W nLocals memBefore memAfter) :
+    memAfter.nextProtector = memBefore.nextProtector := by
+  rw [h.memAfterEq]
+
+theorem RootReturnMemV2026.exposedAllocIdsEq {W : AllocId → Prop}
+    {nLocals : Nat} {memBefore memAfter : Memory}
+    (h : RootReturnMemV2026 W nLocals memBefore memAfter) :
+    memAfter.exposedAllocIds = memBefore.exposedAllocIds := by
+  rw [h.memAfterEq]
+
+/-- When no borrow targets a local `< nLocals` of the returning root frame,
+the root return is the identity on `Memory`. -/
+theorem RootReturnMemV2026.memAfter_eq_of_disable_eq {W : AllocId → Prop}
+    {nLocals : Nat} {memBefore memAfter : Memory}
+    (h : RootReturnMemV2026 W nLocals memBefore memAfter)
+    (hDis : disableFrameBorrows memBefore.borrows 0 nLocals =
+      memBefore.borrows) :
+    memAfter = memBefore := by
+  rw [h.memAfterEq, hDis]
 
 theorem RootReturnMemV2026.congr_mem {W : AllocId → Prop} {nLocals : Nat}
     {m₁ m₁' m₂ m₂' : Memory} (h₁ : m₁ = m₁') (h₂ : m₂ = m₂')
@@ -328,6 +427,23 @@ theorem ReturnMemGoalV2026.extra {W : AllocId → Prop} {nLocals : Nat}
     {memBefore memAfter : Memory} {extra : Prop}
     (h : ReturnMemGoalV2026 W nLocals memBefore memAfter extra) : extra :=
   (unwrap h).2
+
+/-- Exact post-return memory exposed through the opaque goal shield. -/
+theorem ReturnMemGoalV2026.memAfterEq {W : AllocId → Prop} {nLocals : Nat}
+    {memBefore memAfter : Memory} {extra : Prop}
+    (h : ReturnMemGoalV2026 W nLocals memBefore memAfter extra) :
+    memAfter =
+      { memBefore with
+        borrows := disableFrameBorrows memBefore.borrows 0 nLocals } :=
+  (unwrap h).1.memAfterEq
+
+/-- No borrow is forged across the shielded root return. -/
+theorem ReturnMemGoalV2026.noForgedBorrows {W : AllocId → Prop}
+    {nLocals : Nat} {memBefore memAfter : Memory} {extra : Prop}
+    (h : ReturnMemGoalV2026 W nLocals memBefore memAfter extra) (tag : Nat)
+    (hNone : lookupBorrow memBefore.borrows tag = none) :
+    lookupBorrow memAfter.borrows tag = none :=
+  (unwrap h).1.noForgedBorrows tag hNone
 
 theorem ReturnMemGoalV2026.of_root_return (W : AllocId → Prop)
     (nLocals : Nat) (mem : Memory) {extra : Prop} (hExtra : extra) :
@@ -427,6 +543,58 @@ theorem CalleeReturnMemGoalV2026.congr {caller : SavedCallerFrame}
   subst hLs
   exact h
 
+/-- Semantic introduction: a real callee-to-caller `TerminatorKind.return_`
+step into an unprojected live caller local yields the sealed `StepShieldV2026`
+transition together with its `CalleeReturnMemGoalV2026` (grounded directly in
+`v2026Step` via `v2026Step_return_caller_local_ok`). -/
+theorem CalleeReturnMemGoalV2026.of_return_step
+    {rootBody calleeBody : CapturedMir} {bb : BasicBlockData}
+    {s : MachineState} {caller : SavedCallerFrame}
+    {restStack : List SavedCallerFrame} {retVal : Value} {slot : LocalSlot}
+    {localsAfter : List LocalSlot} {extra : Prop}
+    (hCur : activeBodyV2026 rootBody s = calleeBody)
+    (hPhase : isSupportedPhaseV2026 calleeBody.phase = true)
+    (hBB : get? calleeBody.basicBlocks s.frame.blockIdx = some bb)
+    (hStmt : get? bb.statements s.frame.stmtIdx = none)
+    (hEnd : Nat.beq s.frame.stmtIdx (length bb.statements) = true)
+    (hTerm : bb.terminator.kind = .return_)
+    (hStack : s.memory.callStack = caller :: restStack)
+    (hNonDiv : caller.isDiverging = false)
+    (hRet : get? s.frame.locals 0 = some (.init retVal))
+    (hProtCallee :
+      hasFrameDeallocProtectorConflict s.memory.borrows
+        s.memory.activeProtectors (length (caller :: restStack))
+        (length s.frame.locals) = false)
+    (hInit : valueContainsUninit retVal = false)
+    (hDstProj : caller.destination.projection = [])
+    (hDstSlot : get? caller.frame.locals caller.destination.local_ = some slot)
+    (hDstLive : slot ≠ .dead)
+    (hProtCaller :
+      hasProtectedWriteConflict
+        (popCalleeFrameV2026 s caller restStack).borrows
+        (restoreCallerProtectors caller) caller.destination.local_ .none
+        .nil 0 0 (length restStack) = false)
+    (hSet :
+      set? caller.frame.locals caller.destination.local_ (.init retVal) =
+        some localsAfter)
+    (hExtra : extra) :
+    let popMem := popCalleeFrameV2026 s caller restStack
+    let memAfter : Memory :=
+      { popMem with
+        borrows :=
+          invalidateConflictingBorrows popMem.borrows caller.destination.local_
+            .none (length restStack) }
+    StepShieldV2026 rootBody s
+        (.step (stateV2026 (headFrameV2026 caller.returnTarget localsAfter)
+          memAfter)) ∧
+      CalleeReturnMemGoalV2026 caller restStack retVal s.memory memAfter
+        localsAfter extra := by
+  intro popMem memAfter
+  have h :=
+    v2026Step_return_caller_local_ok hCur hPhase hBB hStmt hEnd hTerm hStack
+      hNonDiv hRet hProtCallee hInit hDstProj hDstSlot hDstLive hProtCaller hSet
+  exact ⟨StepShieldV2026.seal h.1, wrap 3 ⟨h.2, hExtra⟩⟩
+
 attribute [irreducible] CalleeReturnMemGoalV2026
 
 /-- Opaque goal shield packaging projected-field callee-to-caller
@@ -488,6 +656,85 @@ theorem CalleeReturnMemFieldGoalV2026.mono {caller : SavedCallerFrame}
     CalleeReturnMemFieldGoalV2026 caller restStack vIdx oldFields newFields
       fIdx fTy retVal memBefore memAfter localsAfter extra₂ :=
   wrap 4 ⟨(unwrap h).1, hImp (unwrap h).2⟩
+
+theorem CalleeReturnMemFieldGoalV2026.congr {caller : SavedCallerFrame}
+    {restStack : List SavedCallerFrame} {vIdx : VariantIdx}
+    {oldFields newFields : List Value} {fIdx : FieldIdx} {fTy : Ty}
+    {retVal : Value} {m₁ m₁' m₂ m₂' : Memory} {ls ls' : List LocalSlot}
+    {extra : Prop} (h₁ : m₁ = m₁') (h₂ : m₂ = m₂') (hLs : ls = ls')
+    (h : CalleeReturnMemFieldGoalV2026 caller restStack vIdx oldFields
+      newFields fIdx fTy retVal m₁ m₂ ls extra) :
+    CalleeReturnMemFieldGoalV2026 caller restStack vIdx oldFields newFields
+      fIdx fTy retVal m₁' m₂' ls' extra := by
+  subst h₁
+  subst h₂
+  subst hLs
+  exact h
+
+/-- Semantic introduction: a real callee-to-caller `TerminatorKind.return_`
+step into a non-union projected field `⟨lid, [.field fIdx fTy]⟩` yields the
+sealed `StepShieldV2026` transition together with its
+`CalleeReturnMemFieldGoalV2026` (grounded directly in `v2026Step` via
+`v2026Step_return_caller_proj_field_ok`). -/
+theorem CalleeReturnMemFieldGoalV2026.of_return_step
+    {rootBody calleeBody : CapturedMir} {bb : BasicBlockData}
+    {s : MachineState} {caller : SavedCallerFrame}
+    {restStack : List SavedCallerFrame} {vIdx : VariantIdx}
+    {oldFields newFields : List Value} {fIdx : FieldIdx} {fTy : Ty}
+    {oldFieldVal retVal : Value} {localsAfter : List LocalSlot}
+    {extra : Prop}
+    (hCur : activeBodyV2026 rootBody s = calleeBody)
+    (hPhase : isSupportedPhaseV2026 calleeBody.phase = true)
+    (hBB : get? calleeBody.basicBlocks s.frame.blockIdx = some bb)
+    (hStmt : get? bb.statements s.frame.stmtIdx = none)
+    (hEnd : Nat.beq s.frame.stmtIdx (length bb.statements) = true)
+    (hTerm : bb.terminator.kind = .return_)
+    (hStack : s.memory.callStack = caller :: restStack)
+    (hNonDiv : caller.isDiverging = false)
+    (hRet : get? s.frame.locals 0 = some (.init retVal))
+    (hProtCallee :
+      hasFrameDeallocProtectorConflict s.memory.borrows
+        s.memory.activeProtectors (length (caller :: restStack))
+        (length s.frame.locals) = false)
+    (hInit : valueContainsUninit retVal = false)
+    (hDstProj : caller.destination.projection = [.field fIdx fTy])
+    (hNoUnion :
+      placeTouchesUnion caller.callerBody.localDecls caller.callerBody.layouts
+        { local_ := caller.destination.local_
+          projection := [.field fIdx fTy] } = false)
+    (hProtCaller :
+      hasProtectedWriteConflict
+        (popCalleeFrameV2026 s caller restStack).borrows
+        (restoreCallerProtectors caller) caller.destination.local_ .none
+        [.field fIdx fTy] 0 0 (length restStack) = false)
+    (hAgg :
+      get? caller.frame.locals caller.destination.local_ =
+        some (.init (.aggregate vIdx oldFields)))
+    (hOldField : get? oldFields fIdx = some oldFieldVal)
+    (hSetField : set? oldFields fIdx retVal = some newFields)
+    (hSetLocal :
+      set? caller.frame.locals caller.destination.local_
+          (.init (.aggregate vIdx newFields)) =
+        some localsAfter)
+    (hExtra : extra) :
+    let popMem := popCalleeFrameV2026 s caller restStack
+    let memAfter : Memory :=
+      { popMem with
+        borrows :=
+          invalidateConflictingBorrowsAtProj popMem.borrows
+            caller.destination.local_ .none [.field fIdx fTy] 0 0
+            (length restStack) }
+    StepShieldV2026 rootBody s
+        (.step (stateV2026 (headFrameV2026 caller.returnTarget localsAfter)
+          memAfter)) ∧
+      CalleeReturnMemFieldGoalV2026 caller restStack vIdx oldFields newFields
+        fIdx fTy retVal s.memory memAfter localsAfter extra := by
+  intro popMem memAfter
+  have h :=
+    v2026Step_return_caller_proj_field_ok hCur hPhase hBB hStmt hEnd hTerm
+      hStack hNonDiv hRet hProtCallee hInit hDstProj hNoUnion hProtCaller hAgg
+      hOldField hSetField hSetLocal
+  exact ⟨StepShieldV2026.seal h.1, wrap 4 ⟨h.2, hExtra⟩⟩
 
 attribute [irreducible] CalleeReturnMemFieldGoalV2026
 
@@ -725,28 +972,95 @@ theorem mem_replaceGlobalAlloc_ids {a' : CapturedAllocation}
   rw [← hEq]
   exact hGs c hc
 
-private def spliceOptionBytesAtAux (oldBytes : List (Option UInt8))
-    (h : Acc (@ListTailSubV2026 (Option UInt8)) oldBytes) :
-    Nat → List (Option UInt8) → List (Option UInt8) :=
-  @Acc.rec (List (Option UInt8)) (@ListTailSubV2026 (Option UInt8))
-    (fun _ _ => Nat → List (Option UInt8) → List (Option UInt8))
-    (fun cur _ ih off nb =>
-      match cur with
-      | [] => []
-      | o :: restOld =>
-        match off with
-        | 0 =>
-          match nb with
-          | [] => o :: restOld
-          | b :: restNew => b :: ih restOld (.tail o restOld) 0 restNew
-        | off' + 1 => o :: ih restOld (.tail o restOld) off' nb)
-    oldBytes h
+/-- Splice `newBytes` into `oldBytes` starting at byte offset `offset`,
+keeping the length of `oldBytes` (`List.foldr`, zero `._unsafe_rec`, zero
+`_sparseCasesOn`).
 
-/-- Splice `newBytes` into `oldBytes` starting at byte offset `offset`
-(computable `@Acc.rec` over `ListTailSubV2026`, zero `._unsafe_rec`). -/
+Deliberately NOT written with `@Acc.rec` over `ListTailSubV2026`: the
+accessibility witness `listTailSubAccV2026 (α := Option UInt8) oldBytes` has a
+non-atomic type argument, so Lean abstracts it into an opaque auxiliary theorem
+and the elaborator can no longer unfold the definition, which made every
+equation about the splice (and hence about `writeGlobalAllocBytesV2026`)
+unprovable by `rfl`. -/
 def spliceOptionBytesAt (offset : Nat) (oldBytes newBytes : List (Option UInt8)) :
     List (Option UInt8) :=
-  spliceOptionBytesAtAux oldBytes (listTailSubAccV2026 oldBytes) offset newBytes
+  List.foldr
+    (fun o ih off nb =>
+      match off with
+      | 0 =>
+        match nb with
+        | [] => o :: ih 0 []
+        | b :: restNew => b :: ih 0 restNew
+      | off' + 1 => o :: ih off' nb)
+    (fun _ _ => [])
+    oldBytes offset newBytes
+
+theorem spliceOptionBytesAt_nil (offset : Nat)
+    (newBytes : List (Option UInt8)) :
+    spliceOptionBytesAt offset [] newBytes = [] := rfl
+
+theorem spliceOptionBytesAt_cons_zero_cons (o b : Option UInt8)
+    (rest newRest : List (Option UInt8)) :
+    spliceOptionBytesAt 0 (o :: rest) (b :: newRest) =
+      b :: spliceOptionBytesAt 0 rest newRest := rfl
+
+theorem spliceOptionBytesAt_cons_succ (o : Option UInt8)
+    (rest newBytes : List (Option UInt8)) (offset : Nat) :
+    spliceOptionBytesAt (offset + 1) (o :: rest) newBytes =
+      o :: spliceOptionBytesAt offset rest newBytes := rfl
+
+/-- An empty write is the identity on the allocation bytes. -/
+theorem spliceOptionBytesAt_nil_new :
+    ∀ (oldBytes : List (Option UInt8)) (offset : Nat),
+      spliceOptionBytesAt offset oldBytes [] = oldBytes
+  | [], _ => rfl
+  | o :: rest, 0 =>
+    congrArg (o :: ·) (spliceOptionBytesAt_nil_new rest 0)
+  | o :: rest, offset + 1 =>
+    congrArg (o :: ·) (spliceOptionBytesAt_nil_new rest offset)
+
+theorem spliceOptionBytesAt_cons_zero_nil (o : Option UInt8)
+    (rest : List (Option UInt8)) :
+    spliceOptionBytesAt 0 (o :: rest) [] = o :: rest :=
+  spliceOptionBytesAt_nil_new (o :: rest) 0
+
+/-- Splicing never changes the allocation's byte length (no out-of-bounds
+growth and no truncation, even for an over-long `newBytes`). -/
+theorem spliceOptionBytesAt_length :
+    ∀ (oldBytes : List (Option UInt8)) (offset : Nat)
+      (newBytes : List (Option UInt8)),
+      (spliceOptionBytesAt offset oldBytes newBytes).length = oldBytes.length
+  | [], _, _ => rfl
+  | _ :: rest, 0, [] =>
+    congrArg Nat.succ (spliceOptionBytesAt_length rest 0 [])
+  | _ :: rest, 0, _ :: newRest =>
+    congrArg Nat.succ (spliceOptionBytesAt_length rest 0 newRest)
+  | _ :: rest, offset + 1, newBytes =>
+    congrArg Nat.succ (spliceOptionBytesAt_length rest offset newBytes)
+
+/-- Read-back at the written offset: the first spliced byte is observable. -/
+theorem spliceOptionBytesAt_get?_written (b : Option UInt8)
+    (newRest : List (Option UInt8)) :
+    ∀ (oldBytes : List (Option UInt8)) (offset : Nat),
+      offset < oldBytes.length →
+      get? (spliceOptionBytesAt offset oldBytes (b :: newRest)) offset = some b
+  | [], _, h => nomatch h
+  | _ :: _, 0, _ => rfl
+  | _ :: rest, offset + 1, h =>
+    spliceOptionBytesAt_get?_written b newRest rest offset
+      (Nat.lt_of_succ_lt_succ h)
+
+/-- Bytes strictly before the write offset are untouched. -/
+theorem spliceOptionBytesAt_get?_before (newBytes : List (Option UInt8)) :
+    ∀ (oldBytes : List (Option UInt8)) (offset i : Nat),
+      i < offset →
+      get? (spliceOptionBytesAt offset oldBytes newBytes) i = get? oldBytes i
+  | [], _, _, _ => rfl
+  | _ :: _, 0, _, h => nomatch h
+  | _ :: _, _ + 1, 0, _ => rfl
+  | _ :: rest, offset + 1, i + 1, h =>
+    spliceOptionBytesAt_get?_before newBytes rest offset i
+      (Nat.lt_of_succ_lt_succ h)
 
 /-- Computable checked byte write into a mutable global `CapturedAllocation`
 in `m.globals`: checks existence, `.mut` mutability, alignment, and bounds,
@@ -853,6 +1167,77 @@ theorem writeGlobalAllocBytes_rejects_immutable {m : Memory} {aid offset : Nat}
   rw [hL]
   dsimp only
   rw [hImm]
+
+/-- Exact effect of a successful global byte write (non-vacuity of
+`writeGlobalAllocBytesV2026`): the target allocation is mutable, resolves
+afterwards to itself with only its bytes spliced (same id, alignment,
+mutability, and relocations), every other allocation id resolves exactly as
+before, and all 13 non-`globals` `Memory` fields are untouched. -/
+theorem writeGlobalAllocBytes_exact {m m' : Memory} {aid offset : Nat}
+    {newBytes : List (Option UInt8)}
+    (h : writeGlobalAllocBytesV2026 m aid offset newBytes = some m') :
+    ∃ alloc,
+      lookupGlobalAlloc m.globals aid = some alloc ∧
+      alloc.mutability = .mut ∧
+      Nat.add offset newBytes.length ≤ alloc.bytes.length ∧
+      lookupGlobalAlloc m'.globals aid =
+        some { alloc with
+          bytes := spliceOptionBytesAt offset alloc.bytes newBytes } ∧
+      (∀ aid', aid' ≠ aid →
+        lookupGlobalAlloc m'.globals aid' = lookupGlobalAlloc m.globals aid') ∧
+      m' = { m with globals := m'.globals } := by
+  unfold writeGlobalAllocBytesV2026 at h
+  cases hL : lookupGlobalAlloc m.globals aid with
+  | none => rw [hL] at h; cases h
+  | some alloc =>
+    rw [hL] at h
+    dsimp only at h
+    have hId : alloc.allocId = aid := lookupGlobalAlloc_allocId_eq hL
+    subst hId
+    cases hMut : alloc.mutability with
+    | not => rw [hMut] at h; cases h
+    | «mut» =>
+      rw [hMut] at h
+      dsimp only at h
+      cases hBnd : Nat.ble (Nat.add offset newBytes.length) alloc.bytes.length with
+      | false => rw [hBnd] at h; cases h
+      | true =>
+        rw [hBnd] at h
+        dsimp only at h
+        cases hAl :
+            (match Nat.beq alloc.align.bytes 0 with
+             | true => false
+             | false => Nat.beq (Nat.mod offset alloc.align.bytes) 0) with
+        | false => rw [hAl] at h; cases h
+        | true =>
+          rw [hAl] at h
+          cases h
+          refine ⟨alloc, rfl, hMut, (nat_ble_iff _ _).mp hBnd, ?_,
+            fun aid' hNe =>
+              lookupGlobalAlloc_replace_ne
+                (a' := { alloc with
+                  bytes := spliceOptionBytesAt offset alloc.bytes newBytes
+                  mutability := .mut })
+                (fun hEq => hNe hEq.symm) m.globals,
+            rfl⟩
+          rw [hMut]
+          exact lookupGlobalAlloc_replace_eq
+            (a' := { alloc with
+              bytes := spliceOptionBytesAt offset alloc.bytes newBytes
+              mutability := .mut })
+            hL
+
+/-- A successful global byte write preserves the byte length of the written
+allocation. -/
+theorem writeGlobalAllocBytes_length_eq {m m' : Memory} {aid offset : Nat}
+    {newBytes : List (Option UInt8)}
+    (h : writeGlobalAllocBytesV2026 m aid offset newBytes = some m') :
+    ∃ alloc alloc',
+      lookupGlobalAlloc m.globals aid = some alloc ∧
+      lookupGlobalAlloc m'.globals aid = some alloc' ∧
+      alloc'.bytes.length = alloc.bytes.length := by
+  let ⟨alloc, hL, _, _, hL', _, _⟩ := writeGlobalAllocBytes_exact h
+  exact ⟨alloc, _, hL, hL', spliceOptionBytesAt_length alloc.bytes offset newBytes⟩
 
 /-- Appending a single allocation with id `n` preserves the `< n + 1` upper
 bound on allocation ids. -/

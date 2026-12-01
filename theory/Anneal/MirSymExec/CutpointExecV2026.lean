@@ -51,7 +51,10 @@ syntax-directed cutpoint symbolic executor directly onto unmodified
    `.cutBlock` / `.cutCall` cutpoints, failing closed via `CutSymErrV2026`.
 3. **Stage B — Compositional Soundness & Bridges:**
    Continuation-passing obligation discharge (`cutObsHoldV2026`),
-   `CutSymTreeHoldsV2026`, `cutExecTreeV2026_sound`, direct `SymTreeV2026`
+   `CutSymTreeHoldsV2026`, `cutExecTreeV2026_sound`, its resumable form
+   `cutExecTreeV2026_sound_run` (running invariant `CutRunMemInvV2026`, valid
+   in the root frame after an inlined call returns) and its
+   accumulator-general form `cutExecTreeV2026_sound_acc`, direct `SymTreeV2026`
    continuation bridge (`cutExecTreeV2026_with_symTree_cont`), ergonomic
    one-shot combinators (`cutExecV2026_identity_verified`,
    `cutExecV2026_aggregate_verified`), and bridges into `ExecWithinStepsV2026`,
@@ -898,6 +901,30 @@ theorem lookupBorrow_freezeTreeBorrowsOnReadAtProj_meta
       rw [hM.1, hTag]
       exact hL'
 
+/-- `freezeTreeBorrowsOnReadAtProj` never forges a borrow: a tag unresolved in
+`bs` stays unresolved after the read-induced Tree Borrows transitions. -/
+theorem lookupBorrow_freezeTreeBorrowsOnReadAtProj_none
+    {all : List BorrowEntry} {loc rOff rLen depth tag : Nat}
+    {rTag : Option Nat} {rProj : List ProjectionElem} {prots : List Nat} :
+    ∀ {bs : List BorrowEntry},
+      lookupBorrow bs tag = none →
+      lookupBorrow
+          (freezeTreeBorrowsOnReadAtProj all bs loc rTag rProj rOff rLen
+            prots depth) tag = none
+  | [], _ => rfl
+  | entry :: rest, h => by
+    unfold lookupBorrow at h
+    have hM :=
+      updateBorrowPermOnReadAtProj_meta all entry loc rTag rProj rOff rLen
+        prots depth
+    cases hTag : Nat.beq entry.tag tag with
+    | true => rw [hTag] at h; cases h
+    | false =>
+      rw [hTag] at h
+      unfold freezeTreeBorrowsOnReadAtProj lookupBorrow
+      rw [hM.1, hTag]
+      exact lookupBorrow_freezeTreeBorrowsOnReadAtProj_none h
+
 theorem attachBorrowProtector_preserves_callerOwned {nLocals tag protId : Nat} :
     ∀ {bs : List BorrowEntry},
       BorrowsAllCallerOwnedV2026 nLocals bs →
@@ -1006,13 +1033,54 @@ structure CutEntryMemInvV2026 (nLocals : Nat) (mem : Memory) : Prop where
   borrowsCallerOwned : BorrowsAllCallerOwnedV2026 nLocals mem.borrows
   nextTagFresh : NextTagFreshV2026 mem
 
+/-- Running invariant for single-frame symbolic execution of `body` on `mem`:
+`CutEntryMemInvV2026` except that the active body may also be `some body`
+(the root body itself).
+
+The trusted callee-to-caller `TerminatorKind.return_` restores
+`activeCallee := some callerBody`, so a root frame that has returned from an
+inlined call satisfies `activeCallee = some body`, never `none`. Stating every
+step lemma and the core soundness proof against this weaker invariant is what
+lets symbolic execution RESUME after a `.cutCall` cutpoint
+(`cutExecTreeV2026_sound_run`). -/
+structure CutRunMemInvV2026 (body : CapturedMir) (nLocals : Nat)
+    (mem : Memory) : Prop where
+  callStackNil : mem.callStack = []
+  activeBodyRoot : mem.activeCallee = none ∨ mem.activeCallee = some body
+  borrowsCallerOwned : BorrowsAllCallerOwnedV2026 nLocals mem.borrows
+  nextTagFresh : NextTagFreshV2026 mem
+
+theorem CutEntryMemInvV2026.toRun {nLocals : Nat} {mem : Memory}
+    (h : CutEntryMemInvV2026 nLocals mem) (body : CapturedMir) :
+    CutRunMemInvV2026 body nLocals mem :=
+  ⟨h.callStackNil, Or.inl h.activeCalleeNone, h.borrowsCallerOwned,
+   h.nextTagFresh⟩
+
+/-- Under the running invariant, `stepMirFn body s` executes `body` itself. -/
+theorem CutRunMemInvV2026.activeBody_eq {body : CapturedMir} {nLocals : Nat}
+    {s : MachineState} (h : CutRunMemInvV2026 body nLocals s.memory) :
+    activeBodyV2026 body s = body := by
+  unfold activeBodyV2026
+  cases h.activeBodyRoot with
+  | inl hNone => rw [hNone]; rfl
+  | inr hSome => rw [hSome]; rfl
+
 /-- Memory transition invariant preserved across every straight-line symbolic
-step (including `Rvalue.ref` deref-reborrows and `StatementKind.retag`). -/
+step (including `Rvalue.ref` deref-reborrows and `StatementKind.retag`).
+
+Beyond `FramedMemV2026` (which only bounds counters from below and lets
+`exposedAllocIds` grow), this pins down the fields a straight-line step may
+never disturb: `globals`, `nextAllocId`, and `exposedAllocIds` are preserved
+verbatim, every caller protector stays active (`activeProtectorsSuffix`: a
+function-entry retag may only push fresh protectors in front), and no borrow is
+forged for a stale tag (`noStaleBorrowForged`: every tag below the old
+`nextTag` that was unresolved stays unresolved, so new borrows only ever use
+fresh tags). -/
 structure CutMemStepV2026 (nLocals : Nat) (mem mem' : Memory) : Prop where
   framed : FramedMemV2026 (fun _ => False) mem mem'
   globalsEq : mem'.globals = mem.globals
   callStackNil : mem'.callStack = []
-  activeCalleeNone : mem'.activeCallee = none
+  activeCalleeEq : mem'.activeCallee = mem.activeCallee
   borrowsCallerOwned : BorrowsAllCallerOwnedV2026 nLocals mem'.borrows
   nextTagFresh : NextTagFreshV2026 mem'
   borrowsMetaPreserved :
@@ -1024,13 +1092,22 @@ structure CutMemStepV2026 (nLocals : Nat) (mem mem' : Memory) : Prop where
         e'.targetFrameDepth = e.targetFrameDepth ∧
         e'.targetProjection = e.targetProjection ∧
         e'.parentTag = e.parentTag
+  nextAllocIdEq : mem'.nextAllocId = mem.nextAllocId
+  exposedAllocIdsEq : mem'.exposedAllocIds = mem.exposedAllocIds
+  activeProtectorsSuffix :
+    ∃ pre, mem'.activeProtectors = pre ++ mem.activeProtectors
+  noStaleBorrowForged :
+    ∀ tag, tag < mem.nextTag →
+      lookupBorrow mem.borrows tag = none →
+      lookupBorrow mem'.borrows tag = none
 
-theorem CutMemStepV2026.refl {nLocals : Nat} {mem : Memory}
-    (h : CutEntryMemInvV2026 nLocals mem) :
+theorem CutMemStepV2026.refl {body : CapturedMir} {nLocals : Nat}
+    {mem : Memory} (h : CutRunMemInvV2026 body nLocals mem) :
     CutMemStepV2026 nLocals mem mem :=
-  ⟨FramedMemV2026.refl _ mem, rfl, h.callStackNil, h.activeCalleeNone,
+  ⟨FramedMemV2026.refl _ mem, rfl, h.callStackNil, rfl,
    h.borrowsCallerOwned, h.nextTagFresh,
-   fun _ e hL => ⟨e, hL, rfl, rfl, rfl, rfl⟩⟩
+   fun _ e hL => ⟨e, hL, rfl, rfl, rfl, rfl⟩,
+   rfl, rfl, ⟨[], rfl⟩, fun _ _ hN => hN⟩
 
 theorem CutMemStepV2026.trans {nLocals : Nat} {m₁ m₂ m₃ : Memory}
     (h₁₂ : CutMemStepV2026 nLocals m₁ m₂)
@@ -1038,17 +1115,36 @@ theorem CutMemStepV2026.trans {nLocals : Nat} {m₁ m₂ m₃ : Memory}
     CutMemStepV2026 nLocals m₁ m₃ :=
   ⟨h₁₂.framed.trans h₂₃.framed,
    h₂₃.globalsEq.trans h₁₂.globalsEq,
-   h₂₃.callStackNil, h₂₃.activeCalleeNone,
+   h₂₃.callStackNil, h₂₃.activeCalleeEq.trans h₁₂.activeCalleeEq,
    h₂₃.borrowsCallerOwned, h₂₃.nextTagFresh,
    fun tag e hL => by
      let ⟨e₂, hL₂, a₁, a₂, a₃, a₄⟩ := h₁₂.borrowsMetaPreserved tag e hL
      let ⟨e₃, hL₃, b₁, b₂, b₃, b₄⟩ := h₂₃.borrowsMetaPreserved tag e₂ hL₂
-     exact ⟨e₃, hL₃, b₁.trans a₁, b₂.trans a₂, b₃.trans a₃, b₄.trans a₄⟩⟩
+     exact ⟨e₃, hL₃, b₁.trans a₁, b₂.trans a₂, b₃.trans a₃, b₄.trans a₄⟩,
+   h₂₃.nextAllocIdEq.trans h₁₂.nextAllocIdEq,
+   h₂₃.exposedAllocIdsEq.trans h₁₂.exposedAllocIdsEq,
+   (by
+     let ⟨p₁, e₁⟩ := h₁₂.activeProtectorsSuffix
+     let ⟨p₂, e₂⟩ := h₂₃.activeProtectorsSuffix
+     exact ⟨p₂ ++ p₁, by rw [e₂, e₁, List.append_assoc]⟩),
+   fun tag hLt hN =>
+     h₂₃.noStaleBorrowForged tag
+       (Nat.lt_of_lt_of_le hLt h₁₂.framed.nextTagLe)
+       (h₁₂.noStaleBorrowForged tag hLt hN)⟩
 
 theorem CutMemStepV2026.toEntry {nLocals : Nat} {m₁ m₂ : Memory}
+    (hInv : CutEntryMemInvV2026 nLocals m₁)
     (h : CutMemStepV2026 nLocals m₁ m₂) :
     CutEntryMemInvV2026 nLocals m₂ :=
-  ⟨h.callStackNil, h.activeCalleeNone, h.borrowsCallerOwned, h.nextTagFresh⟩
+  ⟨h.callStackNil, h.activeCalleeEq.trans hInv.activeCalleeNone,
+   h.borrowsCallerOwned, h.nextTagFresh⟩
+
+theorem CutMemStepV2026.toRun {body : CapturedMir} {nLocals : Nat}
+    {m₁ m₂ : Memory} (hInv : CutRunMemInvV2026 body nLocals m₁)
+    (h : CutMemStepV2026 nLocals m₁ m₂) :
+    CutRunMemInvV2026 body nLocals m₂ :=
+  ⟨h.callStackNil, by rw [h.activeCalleeEq]; exact hInv.activeBodyRoot,
+   h.borrowsCallerOwned, h.nextTagFresh⟩
 
 private theorem bool_match_true_eq {α : Type} {b : Bool} {u v res : α} :
     b = true → v = res → (match b with | false => u | true => v) = res := by
@@ -1072,12 +1168,13 @@ private theorem bool_match_false_eq {α : Type} {b : Bool} {u v res : α} :
 `Trusted.Rustc.V2026_06_01.MirSemantics.evalRvalue` deref-reborrow on a
 caller-owned borrow-table referent (`callerLocals`). -/
 theorem evalRvalue_ref_deref_callerLocal_preserves_confinement
+    {body : CapturedMir}
     {locals : List LocalSlot} {borrowKind : BorrowKind} {srcLid : Local}
     {mem : Memory} {decls : List LocalDecl} {layouts : LayoutTable}
     {parentPtr : ProvenancePtr} {ptrSz : Nat} {parentEntry : BorrowEntry}
     {targetRootVal : Value} {fullProj : List ProjectionElem}
     {residualOffset : Nat} {callerGlobals : List CapturedAllocation}
-    (hInv : CutEntryMemInvV2026 (length locals) mem)
+    (hInv : CutRunMemInvV2026 body (length locals) mem)
     (hGlobals : mem.globals = callerGlobals)
     (hSlot : get? locals srcLid = some (.init (.ptr parentPtr ptrSz)))
     (hSz : ptrSz = layoutPointerBytes layouts)
@@ -1162,9 +1259,13 @@ theorem evalRvalue_ref_deref_callerLocal_preserves_confinement
         childE.targetLocal = parentEntry.targetLocal ∧
         childE.targetFrameDepth = parentEntry.targetFrameDepth ∧
         childE.targetProjection = fullProj ∧
-        childE.parentTag = some parentPtr.tag) ∧
+        childE.parentTag = some parentPtr.tag ∧
+        childE.protector = none) ∧
       ValueNoFrameDanglingPtrV2026 0 (length locals) mem' childVal ∧
-      HasEscapingRodataPtrV2026 callerGlobals mem' childVal = false := by
+      HasEscapingRodataPtrV2026 callerGlobals mem' childVal = false ∧
+      mem'.nextTag = Nat.add mem.nextTag 1 ∧
+      mem'.activeProtectors = mem.activeProtectors ∧
+      mem'.nextProtector = mem.nextProtector := by
   intro childVal
   have hGe : length locals ≤ parentEntry.targetLocal := by
     cases hInv.borrowsCallerOwned parentEntry (lookupBorrow_mem hLook) with
@@ -1383,10 +1484,28 @@ theorem evalRvalue_ref_deref_callerLocal_preserves_confinement
       unfold lookupBorrow
       rw [hHeadNe]
       exact hL'
+  have hNoStale' :
+      ∀ tag, tag < mem.nextTag →
+        lookupBorrow mem.borrows tag = none →
+        lookupBorrow mem'.borrows tag = none := by
+    intro tag hTagLt hN
+    have hHeadNe : Nat.beq mem.nextTag tag = false :=
+      nat_beq_false_of_ne_v2026 (Nat.ne_of_gt hTagLt)
+    dsimp only [mem', borrowsAfterRead]
+    cases skipInitRead with
+    | true =>
+      unfold lookupBorrow
+      rw [hHeadNe]
+      exact hN
+    | false =>
+      unfold lookupBorrow
+      rw [hHeadNe]
+      exact lookupBorrow_freezeTreeBorrowsOnReadAtProj_none hN
   have hStep : CutMemStepV2026 (length locals) mem mem' :=
     ⟨⟨fun _ _ h _ => h, Nat.le_refl _, Nat.le_succ _, Nat.le_refl _,
       rfl, rfl, rfl, rfl, fun _ h => h, rfl⟩,
-     rfl, hInv.callStackNil, hInv.activeCalleeNone, hCO', hFresh', hMeta'⟩
+     rfl, hInv.callStackNil, rfl, hCO', hFresh', hMeta',
+     rfl, rfl, ⟨[], rfl⟩, hNoStale'⟩
   have hChildLook :
       lookupBorrow mem'.borrows mem.nextTag = some childEntry := by
     unfold lookupBorrow
@@ -1399,17 +1518,19 @@ theorem evalRvalue_ref_deref_callerLocal_preserves_confinement
   have hNoRo : HasEscapingRodataPtrV2026 callerGlobals mem' childVal = false :=
     hasEscapingRodataPtr_entry_false callerGlobals mem' hGlobals childVal
   exact ⟨mem', hEval, hStep,
-    ⟨childEntry, hChildLook, rfl, rfl, rfl, rfl⟩, hNoDang, hNoRo⟩
+    ⟨childEntry, hChildLook, rfl, rfl, rfl, rfl, rfl⟩, hNoDang, hNoRo,
+    rfl, rfl, rfl⟩
 
 /-- Structural closure of return-safety confinement across a real
 `Trusted.Rustc.V2026_06_01.MirSemantics.evalRvalue` deref-reborrow on a global
 allocation pointer (`lookupGlobalAlloc`). -/
 theorem evalRvalue_ref_deref_global_preserves_confinement
+    {body : CapturedMir}
     {locals : List LocalSlot} {borrowKind : BorrowKind} {srcLid : Local}
     {mem : Memory} {decls : List LocalDecl} {layouts : LayoutTable}
     {parentPtr : ProvenancePtr} {ptrSz : Nat} {alloc : CapturedAllocation}
     {callerGlobals : List CapturedAllocation}
-    (hInv : CutEntryMemInvV2026 (length locals) mem)
+    (hInv : CutRunMemInvV2026 body (length locals) mem)
     (hGlobals : mem.globals = callerGlobals)
     (hSlot : get? locals srcLid = some (.init (.ptr parentPtr ptrSz)))
     (hSz : ptrSz = layoutPointerBytes layouts)
@@ -2588,7 +2709,8 @@ theorem ReborrowValueRelV2026.mono {m : Mutability} {nLocals : Nat}
 
 /-- Reborrow-aware denotation relation between `CutSymValV2026` and runtime
 `Value` (`@CutSymValV2026.rec`, zero `._unsafe_rec`, zero `_sparseCasesOn`).
-Agrees exactly with `CutSymValV2026.eval` whenever no `.reborrow` occurs. -/
+This relation, not the computable `CutSymValV2026.eval`, is what every
+soundness theorem below is stated against. -/
 def CutSymValRelV2026 (args : List Value) (mem : Memory) (nLocals : Nat) :
     CutSymValV2026 → Value → Prop :=
   @CutSymValV2026.rec
@@ -3326,7 +3448,7 @@ private theorem cutEvalRvalueV2026_sound {body : CapturedMir}
     {slots slots₁ : List CutSymSlotV2026} {ls : List LocalSlot}
     {rv : Rvalue} {sv : CutSymValV2026} {obs : List CutSymObligationV2026}
     {k : Memory → Prop}
-    (hInv : CutEntryMemInvV2026 nLocals mem)
+    (hInv : CutRunMemInvV2026 body nLocals mem)
     (hLen : length ls = nLocals)
     (hRel : CutSymSlotsRelV2026 args mem nLocals slots ls)
     (hRv : cutEvalRvalueV2026 body slots rv = .ok (sv, slots₁, obs))
@@ -3710,7 +3832,7 @@ private theorem cutEvalRvalueV2026_length {body : CapturedMir}
 private theorem cutStepStmtV2026_sound {body : CapturedMir} {bb : BasicBlockData}
     {args : List Value} {s : MachineState} {sf sf' : CutSymFrameV2026}
     {stmt : Statement} {obs : List CutSymObligationV2026} {k : Memory → Prop}
-    (hInv : CutEntryMemInvV2026 (length sf.locals) s.memory)
+    (hInv : CutRunMemInvV2026 body (length sf.locals) s.memory)
     (hPhase : isSupportedPhaseV2026 body.phase = true)
     (hBB : get? body.basicBlocks sf.blockIdx = some bb)
     (hStmt : get? bb.statements sf.stmtIdx = some stmt)
@@ -3724,7 +3846,7 @@ private theorem cutStepStmtV2026_sound {body : CapturedMir} {bb : BasicBlockData
       CutSymFrameRelV2026 args s'.memory (length sf.locals) sf' s'.frame ∧
       k s'.memory := by
   have hCur : activeBodyV2026 body s = body := by
-    unfold activeBodyV2026; rw [hInv.activeCalleeNone]; rfl
+    exact hInv.activeBody_eq
   have hBBs : get? body.basicBlocks s.frame.blockIdx = some bb := by
     rw [hFrame.1]; exact hBB
   have hStmts : get? bb.statements s.frame.stmtIdx = some stmt := by
@@ -4072,7 +4194,7 @@ private theorem cutExecTreeV2026_sound_nil {body : CapturedMir}
       RunsV2026 body post (stateV2026 fr mem)) :
     ∀ {fuel : Nat} {sf : CutSymFrameV2026} {s : MachineState}
       {tree : CutSymTreeV2026},
-      CutEntryMemInvV2026 (length sf.locals) s.memory →
+      CutRunMemInvV2026 body (length sf.locals) s.memory →
       CutSymFrameRelV2026 args s.memory (length sf.locals) sf s.frame →
       cutExecTreeV2026 body cfg fuel sf [] = .ok tree →
       CutSymTreeHoldsV2026 body args (length sf.locals) post onCutBlock
@@ -4122,9 +4244,9 @@ private theorem cutExecTreeV2026_sound_nil {body : CapturedMir}
                 let ⟨s', hStepS, hMemStep, hLenEq, hFrame', hHolds'⟩ :=
                   cutStepStmtV2026_sound hInv hPh hBB hStmt hFrame hSt hSplit
                 rw [← hLenEq] at hFrame' hHolds'
-                have hInv' : CutEntryMemInvV2026 (length sf'.locals) s'.memory := by
+                have hInv' : CutRunMemInvV2026 body (length sf'.locals) s'.memory := by
                   rw [hLenEq]
-                  exact hMemStep.toEntry
+                  exact hMemStep.toRun hInv
                 exact runsV2026_step hStepS
                   (cutExecTreeV2026_sound_nil hCutBlock hCutCall
                     hInv' hFrame' hSub hHolds')
@@ -4137,7 +4259,7 @@ private theorem cutExecTreeV2026_sound_nil {body : CapturedMir}
               rw [hEnd] at hExec
               dsimp only at hExec
               have hCur : activeBodyV2026 body s = body := by
-                unfold activeBodyV2026; rw [hInv.activeCalleeNone]; rfl
+                exact hInv.activeBody_eq
               have hBBs : get? body.basicBlocks s.frame.blockIdx = some bb := by
                 rw [hFrame.1]; exact hBB
               have hStmts : get? bb.statements s.frame.stmtIdx = none := by
@@ -4237,7 +4359,7 @@ private theorem cutExecTreeV2026_sound_nil {body : CapturedMir}
                         cases hCases with
                         | inl hZero =>
                           rw [hZero.1] at hStep
-                          have hInv₁ : CutEntryMemInvV2026 (length locals₁) s.memory := by
+                          have hInv₁ : CutRunMemInvV2026 body (length locals₁) s.memory := by
                             rw [hLen₁]; exact hInv
                           have hFr₁ :
                               CutSymFrameRelV2026 args s.memory (length locals₁)
@@ -4257,7 +4379,7 @@ private theorem cutExecTreeV2026_sound_nil {body : CapturedMir}
                               hInv₁ hFr₁ hEF hHF)
                         | inr hOne =>
                           rw [hOne.1] at hStep
-                          have hInv₁ : CutEntryMemInvV2026 (length locals₁) s.memory := by
+                          have hInv₁ : CutRunMemInvV2026 body (length locals₁) s.memory := by
                             rw [hLen₁]; exact hInv
                           have hFr₁ :
                               CutSymFrameRelV2026 args s.memory (length locals₁)
@@ -4301,7 +4423,7 @@ private theorem cutExecTreeV2026_sound_nil {body : CapturedMir}
                             hEvOp
                         let ⟨trNext, hExecNext, hHoldNext⟩ :=
                           cutExecSwitchAlts_dispatch hOth hAlts hAltsHold
-                        have hInv₁ : CutEntryMemInvV2026 (length locals₁) s.memory := by
+                        have hInv₁ : CutRunMemInvV2026 body (length locals₁) s.memory := by
                           rw [hLen₁]; exact hInv
                         have hFr₁ :
                             CutSymFrameRelV2026 args s.memory (length locals₁)
@@ -4345,7 +4467,7 @@ private theorem cutExecTreeV2026_sound_nil {body : CapturedMir}
                         hMatchIf
                     have hLen₁ : length locals₁ = length sf.locals :=
                       cutEvalOperandV2026_length hOp
-                    have hInv₁ : CutEntryMemInvV2026 (length locals₁) s.memory := by
+                    have hInv₁ : CutRunMemInvV2026 body (length locals₁) s.memory := by
                       rw [hLen₁]; exact hInv
                     have hFr₁ :
                         CutSymFrameRelV2026 args s.memory (length locals₁)
@@ -4414,7 +4536,81 @@ theorem cutExecTreeV2026_sound {body : CapturedMir} {cfg : CutConfigV2026}
     (hHolds : CutSymTreeHoldsV2026 body args (length sf.locals) post
       onCutBlock onCutCall tree s.memory) :
     RunsV2026 body post s :=
+  cutExecTreeV2026_sound_nil hCutBlock hCutCall (hInv.toRun body) hFrame hTree
+    hHolds
+
+/-- **Resumable soundness (`cutExecTreeV2026_sound_run`)**: the main soundness
+theorem under the weaker running invariant `CutRunMemInvV2026 body`, which
+also allows `activeCallee = some body`. This is the entry point for RESUMING
+symbolic execution in the root frame after an inlined call has returned (the
+state reached behind a `.cutCall` cutpoint), where `CutEntryMemInvV2026` is
+false. -/
+theorem cutExecTreeV2026_sound_run {body : CapturedMir} {cfg : CutConfigV2026}
+    {fuel : Nat} {args : List Value} {sf : CutSymFrameV2026}
+    {s : MachineState} {tree : CutSymTreeV2026} {post : MirOutcome → Prop}
+    {onCutBlock : BasicBlockIdx → StackFrame → Memory → Prop}
+    {onCutCall :
+      DefPath → List Value → Local → BasicBlockIdx → StackFrame → Memory → Prop}
+    (hInv : CutRunMemInvV2026 body (length sf.locals) s.memory)
+    (hFrame : CutSymFrameRelV2026 args s.memory (length sf.locals) sf s.frame)
+    (hTree : cutExecTreeV2026 body cfg fuel sf [] = .ok tree)
+    (hCutBlock : ∀ bb fr mem, onCutBlock bb fr mem →
+      RunsV2026 body post (stateV2026 fr mem))
+    (hCutCall : ∀ callee argVals dst tgt fr mem,
+      onCutCall callee argVals dst tgt fr mem →
+      RunsV2026 body post (stateV2026 fr mem))
+    (hHolds : CutSymTreeHoldsV2026 body args (length sf.locals) post
+      onCutBlock onCutCall tree s.memory) :
+    RunsV2026 body post s :=
   cutExecTreeV2026_sound_nil hCutBlock hCutCall hInv hFrame hTree hHolds
+
+/-- Accumulator factorization: running Stage A with an arbitrary obligation
+accumulator `obsAcc` yields exactly the `obsAcc = []` tree with `obsAcc`
+prepended to its root obligations (no accumulated obligation is dropped or
+reordered). -/
+theorem cutExecTreeV2026_acc_factor {body : CapturedMir} {cfg : CutConfigV2026}
+    {fuel : Nat} {sf : CutSymFrameV2026} {obsAcc : List CutSymObligationV2026}
+    {tree : CutSymTreeV2026}
+    (hTree : cutExecTreeV2026 body cfg fuel sf obsAcc = .ok tree) :
+    ∃ tr,
+      cutExecTreeV2026 body cfg fuel sf [] = .ok tr ∧
+      tree = tr.prependObs obsAcc := by
+  have hFact := cutExecTreeV2026_prepend_obs body cfg obsAcc fuel sf []
+  rw [List.append_nil] at hFact
+  rw [hFact] at hTree
+  cases hSub : cutExecTreeV2026 body cfg fuel sf [] with
+  | error _ => rw [hSub] at hTree; cases hTree
+  | ok tr =>
+    rw [hSub] at hTree
+    cases hTree
+    exact ⟨tr, rfl, rfl⟩
+
+/-- Soundness for an arbitrary Stage A obligation accumulator `obsAcc`: the
+tree factors as `tr.prependObs obsAcc` (`cutExecTreeV2026_acc_factor`), and it
+suffices that the factored `obsAcc = []` tree `tr` holds at the memory of the
+concrete start state `s`. -/
+theorem cutExecTreeV2026_sound_acc {body : CapturedMir} {cfg : CutConfigV2026}
+    {fuel : Nat} {args : List Value} {sf : CutSymFrameV2026}
+    {obsAcc : List CutSymObligationV2026}
+    {s : MachineState} {tree : CutSymTreeV2026} {post : MirOutcome → Prop}
+    {onCutBlock : BasicBlockIdx → StackFrame → Memory → Prop}
+    {onCutCall :
+      DefPath → List Value → Local → BasicBlockIdx → StackFrame → Memory → Prop}
+    (hInv : CutEntryMemInvV2026 (length sf.locals) s.memory)
+    (hFrame : CutSymFrameRelV2026 args s.memory (length sf.locals) sf s.frame)
+    (hTree : cutExecTreeV2026 body cfg fuel sf obsAcc = .ok tree)
+    (hCutBlock : ∀ bb fr mem, onCutBlock bb fr mem →
+      RunsV2026 body post (stateV2026 fr mem))
+    (hCutCall : ∀ callee argVals dst tgt fr mem,
+      onCutCall callee argVals dst tgt fr mem →
+      RunsV2026 body post (stateV2026 fr mem))
+    (hHolds : ∀ tr, tree = tr.prependObs obsAcc →
+      CutSymTreeHoldsV2026 body args (length sf.locals) post onCutBlock
+        onCutCall tr s.memory) :
+    RunsV2026 body post s := by
+  let ⟨tr, hTr, hEq⟩ := cutExecTreeV2026_acc_factor hTree
+  exact cutExecTreeV2026_sound hInv hFrame hTr hCutBlock hCutCall
+    (hHolds tr hEq)
 
 /-- **Compositional `SymTreeV2026` Bridge**:
 Discharges `.cutBlock` leaves of `CutpointExecV2026` directly by handing them
@@ -5319,7 +5515,7 @@ theorem canary_reborrow_u8_global_verified (p : ProvenancePtr)
       (mem := mem) (decls := canaryReborrowU8Body.localDecls)
       (layouts := canaryLayouts) (parentPtr := p) (ptrSz := 8) (alloc := alloc)
       (callerGlobals := mem.globals)
-      hInvLs rfl hSlot rfl hNoBorrow hGlobal
+      (hInvLs.toRun canaryReborrowU8Body) rfl hSlot rfl hNoBorrow hGlobal
       (by unfold checkDerefAlign; cases Nat.beq p.offsetBytes 0 <;> rfl)
       rfl hInBounds trivial
   let ⟨hEv, hMemStep, hConf, hNoDang, hNoRo⟩ := hG
@@ -5351,9 +5547,18 @@ theorem canary_reborrow_u8_global_verified (p : ProvenancePtr)
 /-- Canary 3b: Caller-local borrow-table `&u8` deref-reborrow verified over
 arbitrary caller-owned `Memory` via
 `evalRvalue_ref_deref_callerLocal_preserves_confinement` and
-`cutExecTreeV2026_sound`, proving the fresh Tree Borrows child tag
-`mem.nextTag` preserves caller framing, `ValueNoFrameDanglingPtrV2026`, and
-`HasEscapingRodataPtrV2026 = false`. -/
+`cutExecTreeV2026_sound`.
+
+The postcondition pins the returned pointer to the SAME caller referent as the
+argument: it resolves in the final borrow table to an entry targeting caller
+slot `3` at root depth with an empty projection, and that slot still holds the
+original byte. Without this referent-identity conjunct the remaining
+conjuncts (`ValueNoFrameDanglingPtrV2026`, `HasEscapingRodataPtrV2026 = false`)
+would hold for ANY returned pointer under the caller-owned invariant, including
+an unresolvable one. The final memory is related to the entry memory by the
+full `CutMemStepV2026` (all borrow metadata preserved, no stale tag forged,
+`globals`/`nextAllocId`/`exposedAllocIds` verbatim), keeps exactly the caller's
+active protectors, and consumes exactly one fresh tag. -/
 theorem canary_reborrow_u8_callerLocal_verified (tag targetByte : Nat)
     (mem : Memory)
     (hInv : CutEntryMemInvV2026 3 mem)
@@ -5382,11 +5587,17 @@ theorem canary_reborrow_u8_callerLocal_verified (tag targetByte : Nat)
     let p : ProvenancePtr := { allocId := tag, offsetBytes := 0 }
     RunsV2026 canaryReborrowU8Body
       (fun out =>
-        ∃ (cp : ProvenancePtr) (mem' : Memory),
+        ∃ (cp : ProvenancePtr) (mem' : Memory) (cE : BorrowEntry),
           out = .normal (.ptr cp 8, mem') ∧
-          FramedMemV2026 (fun _ => False) mem mem' ∧
-          mem'.callerLocals = mem.callerLocals ∧
-          mem'.globals = mem.globals ∧
+          CutMemStepV2026 3 mem mem' ∧
+          mem'.activeProtectors = mem.activeProtectors ∧
+          mem'.nextTag = Nat.add mem.nextTag 1 ∧
+          lookupBorrow mem'.borrows cp.tag = some cE ∧
+          cE.targetLocal = 3 ∧
+          cE.targetFrameDepth = 0 ∧
+          cE.targetProjection = [] ∧
+          get? mem'.callerLocals 3 =
+            some (.init (.scalar ⟨targetByte, 1⟩)) ∧
           ValueNoFrameDanglingPtrV2026 0 3 mem' (.ptr cp 8) ∧
           HasEscapingRodataPtrV2026 mem.globals mem' (.ptr cp 8) = false)
       (Trusted.VerificationResult.initMachineStateWithMemoryAndCallees
@@ -5423,14 +5634,16 @@ theorem canary_reborrow_u8_callerLocal_verified (tag targetByte : Nat)
         false canaryReborrowU8Body.localDecls canaryLayouts =
       some (some ([], 0)) := rfl
   let ⟨mem', hEv, hMemStep,
-      ⟨childE, hChildLk, hChLoc, hChDep, hChProj, hChPar⟩, hNoDang, hNoRo⟩ :=
+      ⟨childE, hChildLk, hChLoc, hChDep, hChProj, hChPar, _⟩, hNoDang, hNoRo,
+      hTagEq, hProtEq, _⟩ :=
     evalRvalue_ref_deref_callerLocal_preserves_confinement
       (locals := ls) (borrowKind := .shared) (srcLid := 1)
       (mem := mem) (decls := canaryReborrowU8Body.localDecls)
       (layouts := canaryLayouts) (parentPtr := p) (ptrSz := 8)
       (parentEntry := parentEntry) (targetRootVal := .scalar ⟨targetByte, 1⟩)
       (fullProj := []) (residualOffset := 0) (callerGlobals := mem.globals)
-      hInvLs rfl hSlot rfl rfl hLook trivial hCallerTarget hResolve hNoReadUB rfl
+      (hInvLs.toRun canaryReborrowU8Body) rfl hSlot rfl rfl hLook trivial
+      hCallerTarget hResolve hNoReadUB rfl
   let childPtr : ProvenancePtr := { allocId := mem.nextTag, offsetBytes := 0 }
   let ⟨pE', hPLk', hPLoc', hPDep', hPProj', _⟩ :=
     hMemStep.borrowsMetaPreserved p.tag parentEntry hLook
@@ -5461,19 +5674,38 @@ theorem canary_reborrow_u8_callerLocal_verified (tag targetByte : Nat)
         hStep3.borrowsCallerOwned ret).1
     have hNoRo' : HasEscapingRodataPtrV2026 mem.globals mem' ret = false :=
       hasEscapingRodataPtr_entry_false mem.globals mem' hStep3.globalsEq ret
-    have hRetIsPtr : ∃ cp : ProvenancePtr, ret = .ptr cp 8 := by
+    have hRetIsPtr :
+        ∃ (cp : ProvenancePtr) (cE : BorrowEntry),
+          ret = .ptr cp 8 ∧
+          lookupBorrow mem'.borrows cp.tag = some cE ∧
+          cE.targetLocal = 3 ∧
+          cE.targetFrameDepth = 0 ∧
+          cE.targetProjection = [] := by
       cases hRb with
-      | inl hEq => exact ⟨p, hEq⟩
+      | inl hEq => exact ⟨p, pE', hEq, hPLk', hPLoc', hPDep', hPProj'⟩
       | inr hC =>
-        let ⟨_, cp, sz, _, _, hP1, hP2, _, _, _, _, _, _, _⟩ := hC
+        let ⟨pPtr, cp, sz, pEn, cEn, hP1, hP2, hLkP, hLkC, hLoc, hDep, hProj,
+          _, _⟩ := hC
         have hSzEq : sz = 8 := by injection hP1 with _ hS; exact hS.symm
+        have hPEq : pPtr = p := by injection hP1 with hPp _; exact hPp.symm
         subst hSzEq
-        exact ⟨cp, hP2⟩
-    let ⟨cp, hRetEq⟩ := hRetIsPtr
+        subst hPEq
+        have hPEn : pEn = pE' := by
+          rw [hPLk'] at hLkP
+          injection hLkP with hE
+          exact hE.symm
+        subst hPEn
+        exact ⟨cp, cEn, hP2, hLkC, hLoc.trans hPLoc', hDep.trans hPDep',
+          hProj.trans hPProj'⟩
+    let ⟨cp, cE, hRetEq, hCLk, hCLoc, hCDep, hCProj⟩ := hRetIsPtr
     have hNoU : valueContainsUninit ret = false := by rw [hRetEq]
+    have hReferent :
+        get? mem'.callerLocals 3 = some (.init (.scalar ⟨targetByte, 1⟩)) := by
+      rw [hStep3.framed.callerLocalsEq]
+      exact hCallerTarget
     subst hRetEq
-    exact ⟨hNoU, cp, mem', rfl, hStep3.framed,
-      hStep3.framed.callerLocalsEq, hStep3.globalsEq, hNoDang', hNoRo'⟩
+    exact ⟨hNoU, cp, mem', cE, rfl, hStep3, hProtEq, hTagEq, hCLk, hCLoc,
+      hCDep, hCProj, hReferent, hNoDang', hNoRo'⟩
 
 /-! ### Canary Family 4: Boolean `switchInt` + `unaryOp .not` + `assert`, &
 Multi-Way `switchInt` -/
@@ -5917,6 +6149,114 @@ theorem canary_cutCall_tree :
           locals := [.uninit, .init (.arg 0)] }
         [.nonUninit (.arg 0)]) := rfl
 
+/-- Concrete `V2026_06_01` `CapturedMir` callee body for `canary::helper`
+(`fn helper(x: u8) -> u8 { x }`: `_0 = move _1; return_`). -/
+def canaryHelperBody : CapturedMir :=
+  mkCanaryBody "canary::helper" 1
+    [canaryDecl "_0" canaryU8Ty, canaryDecl "x" canaryU8Ty]
+    [ { statements :=
+          [canaryStmt (.assign (canaryPlace 0) (.use (.move (canaryPlace 1))))]
+        terminator := canaryTerm .return_
+        isCleanup := false } ]
+
+/-- Canary 5d: End-to-end `.cutCall` soundness WITH resumption. Stage A stops
+at the declared call cutpoint; the `onCutCall` continuation is discharged by
+REAL `v2026Step` execution of the inlined callee (`TerminatorKind.call` frame
+push, callee `_0 = move _1`, callee-to-caller `TerminatorKind.return_`), and
+symbolic execution then RESUMES in the root frame at the call's target block
+through `cutExecTreeV2026_sound_run`.
+
+The resumed root-frame memory has `callStack = []` but
+`activeCallee = some canaryCutCallBody` (the trusted return restores the saved
+caller body rather than `none`), so `CutEntryMemInvV2026` is false there and
+only the running invariant `CutRunMemInvV2026` applies; the postcondition
+records that memory shape. -/
+theorem canary_cutCall_verified (n : Nat) :
+    RunsV2026 canaryCutCallBody
+      (fun out =>
+        ∃ memRet : Memory,
+          out = .normal (.scalar ⟨n, 1⟩, memRet) ∧
+          memRet.callStack = [] ∧
+          memRet.borrows = [] ∧
+          memRet.activeCallee = some canaryCutCallBody)
+      (initMachineStateWithCallees canaryCutCallBody [.scalar ⟨n, 1⟩]
+        [canaryHelperBody]) := by
+  let mem0 : Memory :=
+    (initMachineStateWithCallees canaryCutCallBody [.scalar ⟨n, 1⟩]
+      [canaryHelperBody]).memory
+  have hInv : CutEntryMemInvV2026 2 mem0 :=
+    cutEntryMemInv_initMachineStateWithCallees canaryCutCallBody
+      [.scalar ⟨n, 1⟩] [canaryHelperBody] 2
+  have hFr :
+      CutSymFrameRelV2026 [.scalar ⟨n, 1⟩] mem0 2
+        (initCutSymFrameV2026 canaryCutCallBody)
+        (initMachineStateWithCallees canaryCutCallBody
+          [.scalar ⟨n, 1⟩] [canaryHelperBody]).frame := by
+    rw [initMachineStateWithCallees_eq_stateV2026]
+    exact initCutSymFrameV2026_rel rfl
+  let onCC :
+      DefPath → List Value → Local → BasicBlockIdx → StackFrame → Memory →
+        Prop :=
+    fun callee argVals dst tgt fr m =>
+      callee = "canary::helper" ∧ argVals = [.scalar ⟨n, 1⟩] ∧ dst = 0 ∧
+      tgt = 1 ∧
+      fr = { blockIdx := 0, stmtIdx := 0,
+             locals := [.uninit, .init (.scalar ⟨n, 1⟩)] } ∧
+      m = mem0
+  refine cutExecTreeV2026_sound (body := canaryCutCallBody)
+    (cfg := { cutCalls := ["canary::helper"] }) (fuel := 6)
+    (args := [.scalar ⟨n, 1⟩])
+    (sf := initCutSymFrameV2026 canaryCutCallBody)
+    (onCutBlock := fun _ _ _ => False) (onCutCall := onCC)
+    hInv hFr canary_cutCall_tree (fun _ _ _ h => False.elim h) ?_ ?_
+  · intro callee argVals dst tgt fr m ⟨_, _, _, _, hF, hM⟩
+    subst hF; subst hM
+    refine runsV2026_step rfl (runsV2026_step rfl (runsV2026_step rfl ?_))
+    refine cutExecTreeV2026_sound_run (body := canaryCutCallBody)
+      (cfg := CutConfigV2026.empty) (fuel := 4) (args := [.scalar ⟨n, 1⟩])
+      (sf := { blockIdx := 1
+               stmtIdx := 0
+               locals := [.init (.arg 0), .init (.arg 0)] })
+      (tree := .ret (.arg 0) [])
+      (onCutBlock := fun _ _ _ => False)
+      (onCutCall := fun _ _ _ _ _ _ => False)
+      ⟨rfl, Or.inr rfl, (fun _ h => nomatch h), (fun _ h => nomatch h)⟩
+      ⟨rfl, rfl, rfl, rfl, trivial⟩ rfl
+      (fun _ _ _ h => False.elim h) (fun _ _ _ _ _ _ h => False.elim h) ?_
+    intro retVal hRel
+    have hEq : Value.scalar ⟨n, 1⟩ = retVal := by injection hRel
+    subst hEq
+    exact ⟨rfl, _, rfl, rfl, rfl, rfl⟩
+  · refine ⟨fun w hW => ?_, fun argVals fr hArgs hFRel => ?_⟩
+    · have hEq : Value.scalar ⟨n, 1⟩ = w := by injection hW
+      subst hEq; rfl
+    · let ⟨vh, vt, hArgEq, hHead, hTail⟩ := hArgs
+      have hVh : Value.scalar ⟨n, 1⟩ = vh := by injection hHead
+      have hVt : vt = [] := hTail
+      subst hArgEq; subst hVh; subst hVt
+      let ⟨hB, hS, hL⟩ := hFRel
+      cases fr with
+      | mk fb fs fl =>
+        dsimp only at hB hS hL
+        cases fl with
+        | nil => exact False.elim hL
+        | cons l0 rest1 =>
+          cases rest1 with
+          | nil => exact False.elim hL.2
+          | cons l1 rest2 =>
+            cases rest2 with
+            | cons _ _ => exact False.elim hL.2.2
+            | nil =>
+              cases l0 with
+              | dead | init _ => exact False.elim hL.1
+              | uninit =>
+                cases l1 with
+                | dead | uninit => exact False.elim hL.2.1
+                | init v1 =>
+                  have hV1 : Value.scalar ⟨n, 1⟩ = v1 := by injection hL.2.1
+                  subst hB; subst hS; subst hV1
+                  exact ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
+
 /-! ### Canary Family 6: Fail-Closed Negative Canaries -/
 
 /-- Negative canary 6a: zero fuel fails closed with `.error .outOfFuel`. -/
@@ -5991,6 +6331,68 @@ theorem canary_neg_invalidConst :
       (initCutSymFrameV2026 canaryBadConstBody) [] =
       .error (.invalidConst { ty := canaryU8Ty, val := .unevaluated "K" }) :=
   rfl
+
+/-- Concrete `V2026_06_01` `CapturedMir` body for the ill-formed
+`fn dangle(x: u8) -> &u8 { &x }` (`_0 = &_1; return_`), which returns a
+reference to a local of the returning frame. -/
+def canaryDanglingRefBody : CapturedMir :=
+  mkCanaryBody "canary::dangling_ref" 1
+    [canaryDecl "_0" canaryRefU8Ty, canaryDecl "x" canaryU8Ty]
+    [ { statements :=
+          [canaryStmt (.assign (canaryPlace 0)
+            (.ref .shared (canaryPlace 1)))]
+        terminator := canaryTerm .return_
+        isCleanup := false } ]
+
+/-- Negative canary 6h (Stage A): borrowing a local of the returning frame
+fails closed with `.error (.unsupportedRvalue _)`, so `CutpointExecV2026` can
+never build a tree that returns a frame-local reference. -/
+theorem canary_neg_danglingRef_stageA :
+    cutExecTreeV2026 canaryDanglingRefBody CutConfigV2026.empty 6
+      (initCutSymFrameV2026 canaryDanglingRefBody) [] =
+      .error (.unsupportedRvalue (.ref .shared (canaryPlace 1))) := rfl
+
+/-- Negative canary 6i (real `stepMirFn` semantics, end to end): running the
+dangling-reference body on unmodified `V2026_06_01` semantics returns a
+pointer whose borrow-table entry targets local `1` of the returned root frame
+and has been disabled and marked dead by `disableFrameBorrows`. The trusted
+`TerminatorKind.return_` does NOT reject this return, which is exactly why
+return safety is a separate obligation (`ValueNoFrameDanglingPtrV2026`). -/
+theorem canary_neg_danglingRef_real_semantics (n : Nat) :
+    RunsV2026 canaryDanglingRefBody
+      (fun out =>
+        ∃ (memRet : Memory) (e : BorrowEntry),
+          out = .normal (.ptr { allocId := 1, offsetBytes := 0 } 8, memRet) ∧
+          lookupBorrow memRet.borrows 1 = some e ∧
+          e.perm = .disabled ∧
+          e.allocDead = true ∧
+          e.targetFrameDepth = 0 ∧
+          e.targetLocal = 1)
+      (initMachineStateWithCallees canaryDanglingRefBody [.scalar ⟨n, 1⟩] []) :=
+  runsV2026_step rfl
+    (runsV2026_done rfl ⟨_, _, rfl, rfl, rfl, rfl, rfl, rfl⟩)
+
+/-- Negative canary 6j (return-safety rejection on the real pre-return state):
+the state reached by real `v2026Step` execution just before the return holds
+the frame-local reference in `_0`, and both the return-safety predicate
+`ValueNoFrameDanglingPtrV2026` and the executor's entry invariant
+`CutEntryMemInvV2026` are provably FALSE there. -/
+theorem canary_neg_danglingRef_rejected (n : Nat) :
+    ∃ s₁ : MachineState,
+      RunsToV2026 canaryDanglingRefBody
+        (initMachineStateWithCallees canaryDanglingRefBody [.scalar ⟨n, 1⟩] [])
+        s₁ ∧
+      get? s₁.frame.locals 0 =
+        some (.init (.ptr { allocId := 1, offsetBytes := 0 } 8)) ∧
+      ¬ ValueNoFrameDanglingPtrV2026 0 2 s₁.memory
+        (.ptr { allocId := 1, offsetBytes := 0 } 8) ∧
+      ¬ CutEntryMemInvV2026 2 s₁.memory := by
+  refine ⟨_, .step rfl (.refl _), rfl, fun hNoDang => ?_, fun hInv => ?_⟩
+  · have hLe : 2 ≤ 1 := hNoDang ⟨1, 0⟩ _ (.head _) rfl rfl
+    exact Nat.not_succ_le_self 1 hLe
+  · cases hInv.borrowsCallerOwned _ (.head _) with
+    | inl hNe => exact hNe rfl
+    | inr hGe => exact Nat.not_succ_le_self 1 hGe
 
 /-- Negative canary 6g: non-vacuity summary confirming that both
 returning-frame dangling pointers and callee-only rodata pointers are provably
