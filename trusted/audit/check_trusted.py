@@ -28,7 +28,8 @@ sys.dont_write_bytecode = True  # Public self-test imports must not write checko
 
 TOOLCHAIN = "leanprover/lean4:v4.34.1"
 PARTS = ("olean", "olean.server", "olean.private", "ir.sig", "ir")
-MAX_BYTES = 512 * 1024 * 1024
+MAX_BYTES = 1024 * 1024 * 1024
+TRUSTED_SOURCE_MAX_BYTES = 64 * 1024 * 1024
 CHILD_TIMEOUT_SECS = 300  # The -j1 compile of Anneal.PureMirExec takes 165-197 s under load.
 AUDIT_LEAN_THREADS_ENV, DEFAULT_AUDIT_LEAN_THREADS, MAX_AUDIT_LEAN_THREADS = "ANNEAL_AUDIT_LEAN_THREADS", 2, 64  # Lean children's LEAN_NUM_THREADS.
 # The compiled-environment auditor re-checks every non-toolchain declaration in the kernel (the
@@ -431,7 +432,7 @@ def snapshot(root: Path) -> tuple[dict, dict[str, str]]:
                     raise Failure(1, "snapshot", f"unexpected file in locks/: {relative}")
     if "Trusted" not in modules:
         raise Failure(1, "snapshot", "missing Trusted.lean umbrella")
-    if sum(e.get("bytes", 0) for e in inventory.values()) > MAX_BYTES // 8:
+    if sum(e.get("bytes", 0) for e in inventory.values()) > TRUSTED_SOURCE_MAX_BYTES:
         raise Failure(2, "snapshot", "Trusted input exceeds the small-check resource envelope")
     return inventory, dict(sorted(modules.items()))
 
@@ -575,11 +576,13 @@ class Checker:
         size = 0
         for p in self.stage.rglob("*"):
             try:
-                size += p.stat().st_size if p.is_file() else 0
+                st = p.lstat()
+                if stat.S_ISREG(st.st_mode):
+                    size += st.st_size
             except FileNotFoundError:
                 pass  # A concurrent downstream compile renamed its temporary output.
         if size > MAX_BYTES:
-            raise Failure(2, self.phase, "512 MiB retained-build envelope exceeded")
+            raise Failure(2, self.phase, f"{MAX_BYTES // (1024 * 1024)} MiB retained-build envelope exceeded")
 
     def process(self, label: str, arguments: list[str], *, executable: Path | None = None,
                 timeout: int = CHILD_TIMEOUT_SECS) -> str:
@@ -1533,6 +1536,7 @@ class Checker:
                 finished, _ = wait(running, return_when=FIRST_COMPLETED)
                 batch = sorted(((future, *running.pop(future)) for future in finished), key=lambda job: order[job[1]])
                 for future, module, label, stem, _, _, _ in batch:
+                    self.phase = label
                     try:
                         observation = future.result()
                     except OSError as error:
@@ -1562,10 +1566,12 @@ class Checker:
         """Compile theory/, examples/, and tests/ against audited Trusted artifacts and run downstream-audit."""
         if targets is None:
             targets = DOWNSTREAM_TARGETS
-        # One target per module, whatever `--downstream-jobs` is: a second entry would compile
-        # onto the first one's output and setup file.
+        # One target per module and per source path, whatever `--downstream-jobs` is: a second
+        # entry would collide on the staged source, output, or setup file.
         if len({module for module, _, _, _ in targets}) != len(targets):
             raise Failure(1, "preflight", "duplicate downstream target module")
+        if len({path for _, path, _, _ in targets}) != len(targets):
+            raise Failure(1, "preflight", "duplicate downstream target path")
         examples_toolchain = self.checkout / "examples/lean-toolchain"
         examples_lakefile = self.checkout / "examples/lakefile.toml"
         inputs = [self.checkout / path for _, path, _, _ in targets]

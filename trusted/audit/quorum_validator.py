@@ -246,17 +246,17 @@ def _scan_escaped_keys(raw: bytes) -> None:
     """
     n = len(raw)
     for match in _STRING_TOKEN_RE.finditer(raw):
-        token = match.group()
-        if b"\\" not in token:
-            continue
-        after = match.end()
-        while after < n and raw[after] in b" \t":
+        end = match.end()
+        after = end
+        while after < n and raw[after] in b" \t\r\n":
             after += 1
         if after < n and raw[after] == 0x3A:
-            key = json.loads(token.decode("utf-8", "strict"))
-            if _PLAIN_KEY_RE.fullmatch(key):
-                raise _Reject("escaped_object_key",
-                              f"object key {key[:32]!r} is spelled with a backslash escape")
+            start = match.start()
+            if raw.find(b"\\", start, end) != -1:
+                key = json.loads(raw[start:end].decode("utf-8", "strict"))
+                if _PLAIN_KEY_RE.fullmatch(key):
+                    raise _Reject("escaped_object_key",
+                                  f"object key {key[:32]!r} is spelled with a backslash escape")
 
 
 def _strict_object(pairs):
@@ -1096,36 +1096,48 @@ def live_targets(me, sid):
         if pid not in found:
             found.add(pid)
             pending.extend(children.get(pid, []))
-    for pid, info in table.items():
-        if pid != me and (info[2] == sid or info[3] == sid):
-            found.add(pid)
-    return [pid for pid in found if table[pid][0] != "Z"]
+    if sid is not None:
+        for pid, info in table.items():
+            if pid != me and (info[2] == sid or info[3] == sid):
+                found.add(pid)
+    live = [pid for pid in found if table[pid][0] != "Z"]
+    return live, len(live) != len(found)
 
-def reap():
+def reap(tracked_pid):
+    reaped_tracked = False
     while True:
         try:
             pid, _ = os.waitpid(-1, os.WNOHANG)
         except ChildProcessError:
-            return
+            return reaped_tracked
         if pid == 0:
-            return
+            return reaped_tracked
+        if tracked_pid is not None and pid == tracked_pid:
+            reaped_tracked = True
 
 def sweep(me, sid, budget):
     killed, deadline = set(), time.monotonic() + budget
     while True:
-        reap()
-        live = live_targets(me, sid)
-        if not live:
+        if reap(sid):
+            sid = None
+        live, has_zombies = live_targets(me, sid)
+        if not live and not has_zombies:
             return len(killed), 0
         if time.monotonic() >= deadline:
-            return len(killed), len(live)
+            if not live:
+                if reap(sid):
+                    sid = None
+                live, has_zombies = live_targets(me, sid)
+                if not live and not has_zombies:
+                    return len(killed), 0
+            return len(killed), len(live) if live else 1
         for pid in live:
             try:
                 os.kill(pid, signal.SIGKILL)
                 killed.add(pid)
             except OSError:
                 pass
-        time.sleep(0.01)
+        time.sleep(0.001 if not live else 0.01)
 
 def main():
     token, _, body = sys.stdin.buffer.read(1 << 16).partition(b"\n")
@@ -1165,15 +1177,18 @@ def main():
         os.close(out_fd)
         os.close(err_fd)
         os.close(bin_fd)
+    child_reaped = False
     try:
         code = child.wait(timeout=spec["timeout"])
+        child_reaped = True
         if code < 0:
             report["signal"] = -code
         else:
             report["exit_code"] = code
     except subprocess.TimeoutExpired:
         report["timed_out"] = True
-    report["killed_processes"], report["leftover_processes"] = sweep(os.getpid(), child.pid, spec["sweep"])
+    report["killed_processes"], report["leftover_processes"] = sweep(
+        os.getpid(), None if child_reaped else child.pid, spec["sweep"])
     return emit()
 
 sys.exit(main())
@@ -1243,15 +1258,18 @@ def _kill_process_tree(root_pid: int, rounds: int = 500) -> None:
 
 
 def _kill_by_cwd(work_dir: str) -> int:
-    """Best effort after a supervisor died: kill processes still running in the
-    checker's private working directory. A checker that left it is not found,
-    which is why the quorum aborts instead of trusting this sweep."""
+    """Best effort after a supervisor died: kill processes still running in (or
+    under) the checker's private working directory. A checker that left it is
+    not found, which is why the quorum aborts instead of trusting this sweep."""
     killed = 0
+    prefix = work_dir + "/"
+    deleted = work_dir + " (deleted)"
     for pid in _proc_table():
         if pid in (os.getpid(), 1):
             continue
         try:
-            if os.readlink(f"/proc/{pid}/cwd") == work_dir:
+            cwd = os.readlink(f"/proc/{pid}/cwd")
+            if cwd == work_dir or cwd.startswith(prefix) or cwd == deleted:
                 os.kill(pid, signal.SIGKILL)
                 killed += 1
         except OSError:
@@ -1352,12 +1370,12 @@ def _run_supervised(binary_fd: int, args: list[str], work_dir: str, timeout_sec:
         if failure == "hard_deadline":
             # `_drain` polls the supervisor. Once it has been reaped, its PID (and, after a
             # `setsid`, the process group and session of that number) may belong to an unrelated
-            # process: nothing is signalled by that number any more, and what is left of the
-            # checker is found by its working directory.
+            # process: nothing is signalled by that number any more. Always follow with a working-
+            # directory sweep too, in case the supervisor died (zombie) right before the tree kill
+            # so its session-separated checker had already reparented away from `proc.pid`.
             if proc.returncode is None:
                 _kill_process_tree(proc.pid)
-            else:
-                _kill_by_cwd(work_dir)
+            _kill_by_cwd(work_dir)
             result["errors"].append("checker_supervisor_failed:hard_deadline_exceeded")
         elif failure == "pipes_held_open":
             _kill_by_cwd(work_dir)
@@ -1434,6 +1452,36 @@ def _make_removable(root: str) -> None:
                     os.chmod(path, 0o700)
 
 
+def _open_dir_removable(name: str, dir_fd: int | None = None) -> int | None:
+    """Open a non-symlink directory and ensure owner `rwx` via `fchmod`.
+
+    If `name` was `chmod 0000`, `open(O_RDONLY)` fails with `EACCES`; we verify
+    with `lstat` that it is a real directory before restoring `0o700` and
+    re-opening with `O_NOFOLLOW | O_DIRECTORY`.
+    """
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK
+    try:
+        fd = os.open(name, flags) if dir_fd is None else os.open(name, flags, dir_fd=dir_fd)
+    except PermissionError:
+        st = os.lstat(name) if dir_fd is None else os.lstat(name, dir_fd=dir_fd)
+        if not stat.S_ISDIR(st.st_mode):
+            return None
+        if dir_fd is None:
+            os.chmod(name, 0o700)
+            fd = os.open(name, flags)
+        else:
+            os.chmod(name, 0o700, dir_fd=dir_fd)
+            fd = os.open(name, flags, dir_fd=dir_fd)
+    except OSError:
+        return None
+    try:
+        os.fchmod(fd, 0o700)
+    except OSError:
+        os.close(fd)
+        raise
+    return fd
+
+
 def _remove_tree(root: str) -> None:
     """Delete a temporary directory that a checker could reach. Whatever is
     found in its place that is not a directory (a symlink to a directory the
@@ -1446,6 +1494,61 @@ def _remove_tree(root: str) -> None:
         with contextlib.suppress(OSError):
             os.unlink(root)
         return
+    # Prefer `dir_fd`-based traversal so `fchmod` / `unlink` / `rmdir` never
+    # follow a symlink and handle `chmod 0000` trees deeper than `PATH_MAX`.
+    if os.open in os.supports_dir_fd and os.listdir in os.supports_fd:
+        root_fd = None
+        try:
+            root_fd = _open_dir_removable(root)
+        except OSError:
+            root_fd = None
+        if root_fd is not None:
+            stack: list[tuple[int, list[str], int | None, str | None]] = []
+            try:
+                stack.append((root_fd, os.listdir(root_fd), None, None))
+                root_fd = None
+                while stack:
+                    cur_fd, entries, parent_fd, cur_name = stack[-1]
+                    if not entries:
+                        stack.pop()
+                        os.close(cur_fd)
+                        if parent_fd is not None and cur_name is not None:
+                            with contextlib.suppress(OSError):
+                                os.rmdir(cur_name, dir_fd=parent_fd)
+                        continue
+                    name = entries.pop()
+                    try:
+                        st = os.lstat(name, dir_fd=cur_fd)
+                    except OSError:
+                        continue
+                    if stat.S_ISDIR(st.st_mode):
+                        child_fd = None
+                        try:
+                            child_fd = _open_dir_removable(name, dir_fd=cur_fd)
+                            if child_fd is not None:
+                                stack.append((child_fd, os.listdir(child_fd), cur_fd, name))
+                                child_fd = None
+                        except OSError:
+                            if child_fd is not None:
+                                with contextlib.suppress(OSError):
+                                    os.close(child_fd)
+                    else:
+                        with contextlib.suppress(OSError):
+                            os.unlink(name, dir_fd=cur_fd)
+            except OSError:
+                pass
+            finally:
+                if root_fd is not None:
+                    with contextlib.suppress(OSError):
+                        os.close(root_fd)
+                while stack:
+                    fd, _, _, _ = stack.pop()
+                    with contextlib.suppress(OSError):
+                        os.close(fd)
+            with contextlib.suppress(OSError):
+                os.rmdir(root)
+            if not os.path.lexists(root):
+                return
     _make_removable(root)
     shutil.rmtree(root, ignore_errors=True)
 
@@ -1471,7 +1574,7 @@ class _ReadOnlyDir:
     """A `0o500` temporary directory holding exactly one `0o400` file."""
 
     def __init__(self, prefix: str, filename: str, data: bytes):
-        self.dir = tempfile.mkdtemp(prefix=prefix)
+        self.dir = os.path.realpath(tempfile.mkdtemp(prefix=prefix))
         self.path = os.path.join(self.dir, filename)
         self.filename = filename
         self.sha256 = hashlib.sha256(data).hexdigest()
@@ -1683,14 +1786,17 @@ def run_quorum(export_path, checkers, *, required_kinds=None, allow_unsafe: bool
         #    of them can read its memory (`/proc/<pid>/mem`: the report tokens),
         #    reopen its pipe ends (`/proc/<pid>/fd`) and, where the ptrace scope
         #    admits it, attach to it. It is not dumpable while a checker can be
-        #    alive; without that guarantee no checker is started.
+        #    alive; without that guarantee no checker is started. If a checker
+        #    leaves an uncontained descendant behind (or exits abnormally), the
+        #    process stays non-dumpable rather than exposing itself on return.
+        maybe_uncontained = False
         if sys.platform.startswith("linux"):
             was_dumpable = _dumpable()
             if was_dumpable is None or _dumpable(0) != 0:
                 errors.append("checker_supervision_unavailable:prctl")
                 return report
             if was_dumpable == 1:
-                stack.callback(_dumpable, 1)
+                stack.callback(lambda: _dumpable(1) if not maybe_uncontained else None)
 
         # 4. One read-only snapshot of the validated bytes for every checker.
         snapshot = _ReadOnlyDir("anneal-quorum-snap-", "export.ndjson", data)
@@ -1716,7 +1822,7 @@ def run_quorum(export_path, checkers, *, required_kinds=None, allow_unsafe: bool
                 entry_report["errors"].append(f"checker_binary_modified_since_verification:{drift}")
                 continue
             with contextlib.ExitStack() as run:
-                work_dir = tempfile.mkdtemp(prefix="anneal-quorum-work-")
+                work_dir = os.path.realpath(tempfile.mkdtemp(prefix="anneal-quorum-work-"))
                 run.callback(_remove_tree, work_dir)
                 work_st = os.lstat(work_dir)
                 config, config_dir = None, None
@@ -1734,10 +1840,14 @@ def run_quorum(export_path, checkers, *, required_kinds=None, allow_unsafe: bool
                     config = config_dir.path
                 entry_report["ran"] = True
                 report["checkersRun"] += 1
+                maybe_uncontained = True
                 outcome = _run_supervised(pinned.fd, _checker_args(pinned.kind, snapshot.path, config),
                                           work_dir, timeout, grace)
                 entry_report["errors"].extend(outcome.pop("errors"))
                 entry_report.update(outcome)
+                if any(e.startswith("checker_supervisor_failed:") for e in entry_report["errors"]):
+                    uncontained = pinned.name
+                maybe_uncontained = uncontained is not None
                 # Immediately after it exits: whatever changed, this checker
                 # was the only one running. A modified binary is charged once;
                 # its own pre-execution check then refuses to run it.
@@ -1770,8 +1880,6 @@ def run_quorum(export_path, checkers, *, required_kinds=None, allow_unsafe: bool
                     kept = False
                 if not kept:
                     entry_report["errors"].append("checker_replaced_working_directory")
-            if any(e.startswith("checker_supervisor_failed:") for e in entry_report["errors"]):
-                uncontained = pinned.name
             rejected = entry_report["exitCode"] != 0
             entry_report["accepted"] = not entry_report["errors"] and not rejected
             if rejected and entry_report["ran"]:
@@ -2157,6 +2265,16 @@ def _self_test_ndjson(t: _SelfTest) -> None:
               appended(b'{"ie":%d,"mdata":{"expr":0,"data":{"a\\"b\\\\c":"v"}}}' % next_expr))
     t.accepts("escapes in a value that precedes a key",
               appended(b'{"ie":%d,"mdata":{"expr":0,"data":{"k":"a\\"\\u0041:","l":"v"}}}' % next_expr))
+    t.accepts("string value resembling an escaped key and colon",
+              appended(b'{"ie":%d,"strVal":"\\"\\\\u0069n\\":1,\\"foo\\":\\"bar\\\\\\""}' % next_expr))
+    t.accepts("mdata key ending in escaped backslash",
+              appended(b'{"ie":%d,"mdata":{"expr":0,"data":{"foo\\\\":"bar"}}}' % next_expr))
+    t.rejects("escaped key after value ending in escaped backslash",
+              appended(b'{"ie":%d,"mdata":{"expr":0,"data":{"k":"v\\\\","\\u006c":"w"}}}' % next_expr),
+              "escaped_object_key")
+    t.rejects("escaped key followed by tab and colon",
+              appended(b'{"ie":%d,"mdata":{"expr":0,"data":{"\\u006b"\t:"v"}}}' % next_expr),
+              "escaped_object_key")
     for label, number, code in (
             ("NaN", b"NaN", "non_finite_number"), ("Infinity", b"Infinity", "non_finite_number"),
             ("-Infinity", b"-Infinity", "non_finite_number"), ("float", b"1.0", "non_integer_number"),
@@ -2716,6 +2834,43 @@ def _self_test_quorum(t: _SelfTest, scratch: str) -> None:
     t.check(not report["accepted"] and errors_of(report, "ron") == ["checker_replaced_working_directory"],
             "removed working directory is charged", report["checkers"])
 
+    # Nested `chmod 0000` directories (including beyond PATH_MAX = 4096 bytes),
+    # symlinks inside `chmod 0000` subdirs, hard links to external files, and
+    # swapped `nanoda_bin` config directories are all cleaned safely without
+    # modifying outside targets or leaving temp dirs behind.
+    outside_file = os.path.join(scratch, "outside-hardlink-target")
+    with open(outside_file, "w", encoding="utf-8") as handle:
+        handle.write("keep")
+    os.chmod(outside_file, 0o644)
+    nasty_work = (
+        "import os, sys\n"
+        f"os.link({outside_file!r}, 'hardlinked')\n"
+        "os.mkdir('locked_sym')\n"
+        f"os.symlink({victim!r}, os.path.join('locked_sym', 'vlink'))\n"
+        "os.chmod('locked_sym', 0)\n"
+        "root = os.getcwd()\n"
+        "for _ in range(550):\n"
+        "    os.mkdir('abcdefgh')\n"
+        "    os.chdir('abcdefgh')\n"
+        "os.mkdir('leaf')\n"
+        "open(os.path.join('leaf', 'f'), 'w').close()\n"
+        "os.chmod('leaf', 0)\n"
+        "os.chdir(root)\n"
+        "os.chmod(root, 0)\n"
+        "sys.exit(0)\n")
+    report = run(roster(ron=nasty_work, python=("ron",)))
+    t.check(report["accepted"] and victim_intact()
+            and stat.S_IMODE(os.lstat(outside_file).st_mode) == 0o644
+            and os.lstat(outside_file).st_nlink == 1,
+            "PATH_MAX chmod-0000 dir, locked symlink, and hard link cleaned safely",
+            (report["checkers"], oct(stat.S_IMODE(os.lstat(outside_file).st_mode)), os.lstat(outside_file).st_nlink))
+    swap_conf = f'd="$(dirname "$1")"; chmod 700 "$d"; rm -rf "$d"; ln -s {victim} "$d"\nexit 0\n'
+    report = run(roster() + [{"name": "nanoda", "kind": "nanoda_bin", **binary(swap_conf)}])
+    by_name = {c["name"]: c for c in report["checkers"]}
+    t.check(not report["accepted"] and by_name["nanoda"]["errors"] == ["checker_tampered_config:directory_replaced"]
+            and victim_intact(),
+            "nanoda config directory swapped for a symlink is charged and not followed", report["checkers"])
+
     # The quorum process is out of reach of its checkers, which run as the same
     # user: not dumpable while one can be alive, and as before afterwards.
     dumpable_before = _dumpable()
@@ -2769,14 +2924,29 @@ def _self_test_quorum(t: _SelfTest, scratch: str) -> None:
             and report["checkersRun"] == 1 and time.monotonic() - started < 15,
             "stopped supervisor: subtree killed, quorum aborted", report["checkers"])
 
-    # A supervisor that is killed by its checker: no authenticated report.
-    report = run(roster(leche="kill -KILL $PPID\nexit 0\n"), supervisor_grace_sec=2)
+    # A supervisor that is killed by its checker: no authenticated report,
+    # any lingering child in a working-directory subdir is swept by `_kill_by_cwd`,
+    # and the quorum process stays non-dumpable on return while uncontained
+    # descendants could still exist.
+    sub_pid_file = os.path.join(scratch, "subdir-sleeper.pid")
+    kill_sup = (f"mkdir sub && cd sub\n"
+                "sleep 600 &\n"
+                f"echo $! > {sub_pid_file}\n"
+                "kill -KILL $PPID\n"
+                "exit 0\n")
+    report = run(roster(leche=kill_sup), supervisor_grace_sec=2)
     by_name = {c["name"]: c for c in report["checkers"]}
+    sub_pid = int(open(sub_pid_file).read().strip())
+    wait_until = time.monotonic() + 2.0
+    while not _gone(sub_pid) and time.monotonic() < wait_until:
+        time.sleep(0.01)
     t.check(not report["accepted"] and by_name["ron"]["accepted"]
             and has(by_name["leche"]["errors"], "checker_supervisor_failed:")
             and by_name["lean"]["errors"] == ["quorum_aborted_uncontained_checker:leche"]
-            and not by_name["lean"]["ran"] and report["checkersRun"] == 2,
-            "killed supervisor aborts the remaining checkers", report["checkers"])
+            and not by_name["lean"]["ran"] and report["checkersRun"] == 2
+            and _gone(sub_pid) and _dumpable() == 0,
+            "killed supervisor aborts remaining checkers, sweeps subdir child, and stays non-dumpable",
+            (report["checkers"], sub_pid, _dumpable()))
 
     # A supervisor that has already been reaped when the hard deadline passes:
     # its PID may have been reused, so nothing is signalled by that number.

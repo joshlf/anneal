@@ -24,6 +24,7 @@ def self_test(checkout: Path, lean: Path | None) -> int:
     spec = importlib.util.spec_from_file_location("boundary_runner", checkout / "trusted/audit/check_trusted.py")
     runner = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(runner)
+    assert runner.MAX_BYTES == 1024 * 1024 * 1024 and runner.TRUSTED_SOURCE_MAX_BYTES == 64 * 1024 * 1024
     suite = Path(tempfile.mkdtemp(prefix="anneal-trusted-tests-"))
     started, passed, sequence = time.monotonic(), [], 0
     disposable = []
@@ -59,7 +60,7 @@ def self_test(checkout: Path, lean: Path | None) -> int:
         if time.monotonic() - started > 2400:
             raise AssertionError("self-test exceeded forty-minute envelope")
         if sum(p.stat().st_size for p in suite.rglob("*") if p.is_file()) > runner.MAX_BYTES:
-            raise AssertionError("self-test exceeded 512 MiB retained envelope")
+            raise AssertionError(f"self-test exceeded {runner.MAX_BYTES // (1024 * 1024)} MiB retained envelope")
 
     def fixture(source=None, *, retain=False):
         nonlocal sequence
@@ -2407,6 +2408,12 @@ def self_test(checkout: Path, lean: Path | None) -> int:
             f"theorem ep1TriY : {ep1_stmt} := rfl\n"), ["Init"])
         olean_module(ol2, "OlEp1TriB", prelude_init + f"theorem ep1TriX : {ep1_stmt} := id rfl\n", ["Init"])
         olean_module(ol2, "OlEp1TriC", prelude_init + f"theorem ep1TriY : {ep1_stmt} := id rfl\n", ["Init"])
+        olean_module(ol2, "OlEp1TriMid", prelude_init + (
+            f"theorem ep1TriX : {ep1_stmt} := id rfl\n"
+            f"theorem ep1TriY : {ep1_stmt} := id rfl\n"), ["Init"])
+        olean_module(ol2, "OlEp1TriTail", prelude_init + (
+            f"theorem ep1TriX : {ep1_stmt} := id rfl\n"
+            f"theorem ep1TriY : {ep1_stmt} := id rfl\n"), ["Init"])
         forge_script = ol2.stage / "OleanForge.lean"
         forge_script.write_text("\n".join((
             'import Lean',
@@ -2437,6 +2444,15 @@ def self_test(checkout: Path, lean: Path | None) -> int:
             '  if op == "quot" then',
             '    constants := constants.push',
             '      (.quotInfo { name := target, levelParams := [], type := mkConst ``False, kind := .type })',
+            '  else if op == "nat-ctor" then',
+            '    constants := constants.push',
+            '      (.ctorInfo { name := target, levelParams := [], type := mkConst ``Nat,',
+            '                   induct := ``Nat, cidx := 2, numParams := 0, numFields := 0, isUnsafe := false })',
+            '  else if op == "nat-rec" then',
+            '    constants := constants.push',
+            '      (.recInfo { name := target, levelParams := [`u], type := mkConst ``Nat, all := [``Nat],',
+            '                  numParams := 0, numIndices := 0, numMotives := 1, numMinors := 0,',
+            '                  rules := [], k := false, isUnsafe := false })',
             '  else if !data.constants.any (fun ci => ci.name == target) then',
             '    throw <| IO.userError s!"{moduleName}: no declaration named {target}"',
             '  let forged : ModuleData :=',
@@ -2457,6 +2473,8 @@ def self_test(checkout: Path, lean: Path | None) -> int:
         # `True.intro` (ill typed), `thm-const` by the constant named in the argument.
         for case, module, op, target, arg in (
                 ("quot", "OlEp1Ind", "quot", "Ep1FakeQuot", ""),
+                ("nat-ctor", "OlEp1Ind", "nat-ctor", "Ep1FakeNatCtor", ""),
+                ("nat-rec", "OlEp1Ind", "nat-rec", "Ep1FakeNatRec", ""),
                 ("unsafe-ctor", "OlEp1Ind", "unsafe-ctor", "Ep1Tree.leaf", ""),
                 ("unsafe-rec", "OlEp1Ind", "unsafe-rec", "Ep1Rose.rec_1", ""),
                 ("ind-params", "OlEp1Ind", "ind-params", "Ep1QB", ""),
@@ -2468,12 +2486,20 @@ def self_test(checkout: Path, lean: Path | None) -> int:
                 ("circ-t", "OlEp1CircB", "thm-const", "ep1CircT", "ep1CircHelper"),
                 ("circ-base", "OlEp1CircD", "thm-const", "ep1CircBase", "ep1CircUser"),
                 ("tri-x", "OlEp1TriB", "thm-const", "ep1TriX", "ep1TriY"),
-                ("tri-y", "OlEp1TriC", "thm-const", "ep1TriY", "ep1TriX")):
+                ("tri-y", "OlEp1TriC", "thm-const", "ep1TriY", "ep1TriX"),
+                ("mid-x", "OlEp1TriMid", "thm-const", "ep1TriX", "ep1TriY")):
             forged = ol2.stage / "olean-forged" / case / (module + ".olean")
             forged.parent.mkdir(parents=True)
             forge_jobs.append({"op": op, "input": ol2.artifacts[module][0][0], "output": str(forged),
                                "module": module, "target": target, "arg": arg})
             forged_modules[case] = (module, str(forged))
+        # Second pass on `mid-x`: rewrite `ep1TriY := ep1TriX` in the same middle module so both
+        # `ep1TriX` and `ep1TriY` form a cycle shadowed by `OlEp1TriTail` in the loaded environment.
+        mid_cycle = ol2.stage / "olean-forged" / "mid-cycle" / "OlEp1TriMid.olean"
+        mid_cycle.parent.mkdir(parents=True)
+        forge_jobs.append({"op": "thm-const", "input": forged_modules["mid-x"][1], "output": str(mid_cycle),
+                           "module": "OlEp1TriMid", "target": "ep1TriY", "arg": "ep1TriX"})
+        forged_modules["mid-cycle"] = ("OlEp1TriMid", str(mid_cycle))
         forge_jobs_path = ol2.stage / "OleanForge.jobs.json"
         forge_jobs_path.write_text(json.dumps(forge_jobs))
         forge_log = ol2.process("olean-forge", ["--run", str(forge_script), str(forge_jobs_path)])
@@ -2497,6 +2523,10 @@ def self_test(checkout: Path, lean: Path | None) -> int:
 
         # A quotient declaration of any name and type is replayed as the argument-less `quotDecl`.
         forged_reject(["quot"], ["OlEp1Ind"], "[forgedQuotDeclaration] Ep1FakeQuot")
+        # Forged constructors or recursors whose parent inductive is in the toolchain (`Init`)
+        # must be rejected cleanly before replay without panicking.
+        forged_reject(["nat-ctor"], ["OlEp1Ind"], "[inductiveMetadataMismatch] Ep1FakeNatCtor")
+        forged_reject(["nat-rec"], ["OlEp1Ind"], "[inductiveMetadataMismatch] Ep1FakeNatRec")
         # lean4#16894: the replay skips an unsafe constructor or recursor of a safe inductive type.
         forged_reject(["unsafe-ctor"], ["OlEp1Ind"],
                       "[unsafeCtorOrRec] Ep1Tree.leaf", "[unsafeDeclaration] Ep1Tree.leaf")
@@ -2522,6 +2552,11 @@ def self_test(checkout: Path, lean: Path | None) -> int:
         # * `A: {X := rfl, Y := rfl}`, `B: {X := Y}`, `C: {Y := X}`: no replayed declaration is on
         #   the cycle; it exists only among the copies that the loaded environment serves.
         forged_reject(["tri-x", "tri-y"], ["OlEp1TriA", "OlEp1TriB", "OlEp1TriC"],
+                      "[loadedEnvMismatch] ep1TriX", "[loadedEnvMismatch] ep1TriY")
+        # * `A: {X := rfl, Y := rfl}`, `Mid: {X := Y, Y := X}`, `Tail: {X := id rfl, Y := id rfl}`:
+        #   neither `kenv` nor `loaded` contains the cycle; it lives solely in a shadowed middle
+        #   module and must still be rejected via `extraDeclEdges`.
+        forged_reject(["mid-cycle"], ["OlEp1TriA", "OlEp1TriMid", "OlEp1TriTail"],
                       "[loadedEnvMismatch] ep1TriX", "[loadedEnvMismatch] ep1TriY")
         #   One of the two forged proofs alone is another valid, acyclic proof and stays accepted.
         assert with_forged(["tri-x"], lambda: olean_accept(ol2, ["OlEp1TriA", "OlEp1TriB"]))["replay"] is True
@@ -2766,11 +2801,15 @@ def self_test(checkout: Path, lean: Path | None) -> int:
         expect_failure(
             lambda: dup_checker._compile_downstream_dag(dup_targets, {"A": []}, {}, {}, ["-j1"], 2),
             1, "preflight", "duplicate downstream target")
-        # The same list is refused whatever `--downstream-jobs` is, before anything is staged.
+        # The same list (or two modules sharing a source path) is refused whatever
+        # `--downstream-jobs` is, before anything is staged.
+        dup_path_targets = [("A", "A.lean", [], "theory"), ("B", "A.lean", [], "theory")]
         for dup_jobs in (1, 2):
             dup_checker.downstream_jobs = dup_jobs
             expect_failure(lambda: dup_checker.compile_and_audit_downstream(dup_targets),
-                           1, "preflight", "duplicate downstream target")
+                           1, "preflight", "duplicate downstream target module")
+            expect_failure(lambda: dup_checker.compile_and_audit_downstream(dup_path_targets),
+                           1, "preflight", "duplicate downstream target path")
         assert not (dup_checker.stage / "downstream-source").exists() and dup_checker.counter == 0
         stand_in_lean.unlink()
         done("downstream DAG scheduler: critical-path order, job bound, cycles, and failure draining")

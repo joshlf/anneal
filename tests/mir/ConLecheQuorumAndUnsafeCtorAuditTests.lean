@@ -217,6 +217,45 @@ import Init
 theorem ep1CircT : (0 : Nat) = 0 := id rfl
 "
 
+private def circCSrc : String := "prelude
+import Init
+theorem ep1CircBase : (0 : Nat) = 0 := rfl
+theorem ep1CircUser : (0 : Nat) = 0 := ep1CircBase
+"
+
+private def circDSrc : String := "prelude
+import Init
+theorem ep1CircBase : (0 : Nat) = 0 := id rfl
+"
+
+private def triASrc : String := "prelude
+import Init
+theorem ep1TriX : (0 : Nat) = 0 := rfl
+theorem ep1TriY : (0 : Nat) = 0 := rfl
+"
+
+private def triBSrc : String := "prelude
+import Init
+theorem ep1TriX : (0 : Nat) = 0 := id rfl
+"
+
+private def triCSrc : String := "prelude
+import Init
+theorem ep1TriY : (0 : Nat) = 0 := id rfl
+"
+
+private def triMidSrc : String := "prelude
+import Init
+theorem ep1TriX : (0 : Nat) = 0 := id rfl
+theorem ep1TriY : (0 : Nat) = 0 := id rfl
+"
+
+private def triTailSrc : String := "prelude
+import Init
+theorem ep1TriX : (0 : Nat) = 0 := id rfl
+theorem ep1TriY : (0 : Nat) = 0 := id rfl
+"
+
 private def locModSrc : String := "prelude
 import Init
 axiom ep1LocalAx : False
@@ -329,6 +368,33 @@ private def emptyAll : ConstantInfo → Option ConstantInfo
 
 private def fakeQuot : ConstantInfo :=
   .quotInfo { name := `Ep1FakeQuot, levelParams := [], type := mkConst ``False, kind := .type }
+
+/-- Forged constructor claiming a toolchain inductive (`Nat`) as its parent. -/
+private def fakeNatCtor : ConstantInfo :=
+  .ctorInfo {
+    name := `Ep1FakeNatCtor
+    levelParams := []
+    type := mkConst ``Nat
+    induct := ``Nat
+    cidx := 2
+    numParams := 0
+    numFields := 0
+    isUnsafe := false }
+
+/-- Forged recursor claiming a toolchain inductive (`Nat`) as its inductive block. -/
+private def fakeNatRec : ConstantInfo :=
+  .recInfo {
+    name := `Ep1FakeNatRec
+    levelParams := [`u]
+    type := mkConst ``Nat
+    all := [``Nat]
+    numParams := 0
+    numIndices := 0
+    numMotives := 1
+    numMinors := 0
+    rules := []
+    k := false
+    isUnsafe := false }
 
 /-- Forges a theorem's proof body to refer to `helperName` (used for 2-hop circularity tests). -/
 private def proofToConst (helperName : Name) : ConstantInfo → Option ConstantInfo
@@ -579,6 +645,9 @@ private def runSuite : IO Unit := do
         ("Ep1LetAndReducible", letAndReducibleIndSrc), ("Ep1MutualDefInst", mutualDefInstSrc),
         ("Ep1Wf", wfSrc), ("Ep1DupA", dupASrc), ("Ep1DupB", dupBSrc),
         ("Ep1CircA", circASrc), ("Ep1CircB", circBSrc),
+        ("Ep1CircC", circCSrc), ("Ep1CircD", circDSrc),
+        ("Ep1TriA", triASrc), ("Ep1TriB", triBSrc), ("Ep1TriC", triCSrc),
+        ("Ep1TriMid", triMidSrc), ("Ep1TriTail", triTailSrc),
         ("Ep1LocMod", locModSrc), ("Ep1StrictClaim", strictClaimSrc),
         ("Ep1Fn", fnSrc), ("Ep1UseA", useSrc "ep1UseA"), ("Ep1UseB", useSrc "ep1UseB"),
         ("Ep1QuotBase", quotBaseSrc)] do
@@ -608,12 +677,26 @@ private def runSuite : IO Unit := do
     let emptyAllDir ← forgeInto tmp clean "empty_all" "Ep1Single" `ep1Double_zero emptyAll
     let circDupDir ←
       forgeInto tmp clean "circ_dup_2hop" "Ep1CircB" `ep1CircT (proofToConst `ep1CircHelper)
+    let circBaseDir ←
+      forgeInto tmp clean "circ_dup_base" "Ep1CircD" `ep1CircBase (proofToConst `ep1CircUser)
+    let triXDir ←
+      forgeInto tmp clean "tri_x" "Ep1TriB" `ep1TriX (proofToConst `ep1TriY)
+    let triYDir ←
+      forgeInto tmp clean "tri_y" "Ep1TriC" `ep1TriY (proofToConst `ep1TriX)
+    let triMidStep1Dir ←
+      forgeInto tmp clean "tri_mid_step1" "Ep1TriMid" `ep1TriX (proofToConst `ep1TriY)
+    let triMidDir ←
+      forgeInto tmp triMidStep1Dir "tri_mid_cycle" "Ep1TriMid" `ep1TriY (proofToConst `ep1TriX)
     let locHideDir ←
       forgeInto tmp clean "loc_axiom_hide" "Ep1StrictClaim" .anonymous (fun _ => none) #[forgedLocT]
     let subsumedPropextDir ←
       forgeInto tmp clean "subsumed_propext" "Ep1Single" .anonymous (fun _ => none) #[forgedPropext]
     let companionAllDir ←
       forgeInto tmp clean "companion_all" "Ep1Wf" `ep1Ack._unsafe_rec ghostPeer
+    let fakeNatCtorDir ←
+      forgeInto tmp clean "forged_nat_ctor" "Ep1Single" .anonymous (fun _ => none) #[fakeNatCtor]
+    let fakeNatRecDir ←
+      forgeInto tmp clean "forged_nat_rec" "Ep1Single" .anonymous (fun _ => none) #[fakeNatRec]
 
     let unsafeTags := ["unsafeCtorOrRec", "unsafeDeclaration"]
     let scenarios : Array Scenario := #[
@@ -652,6 +735,15 @@ private def runSuite : IO Unit := do
         (some ["loadedEnvMismatch"]),
       mkScenario "exploit3_circular_dup_2hop" #[("Ep1CircA", clean), ("Ep1CircB", circDupDir)]
         (some ["loadedEnvMismatch"]),
+      mkScenario "exploit3_circular_dup_base" #[("Ep1CircC", clean), ("Ep1CircD", circBaseDir)]
+        (some ["loadedEnvMismatch"]),
+      mkScenario "exploit3_circular_dup_tri"
+        #[("Ep1TriA", clean), ("Ep1TriB", triXDir), ("Ep1TriC", triYDir)]
+        (some ["loadedEnvMismatch"]),
+      mkScenario "exploit3_acyclic_dup_tri_one" #[("Ep1TriA", clean), ("Ep1TriB", triXDir)] none,
+      mkScenario "exploit3_circular_dup_shadowed_mid"
+        #[("Ep1TriA", clean), ("Ep1TriMid", triMidDir), ("Ep1TriTail", clean)]
+        (some ["loadedEnvMismatch"]),
       mkScenario "exploit3_local_axiom_dup_hiding"
         #[("Ep1LocMod", clean), ("Ep1StrictClaim", locHideDir)]
         (some ["unapprovedAxiom"]) #["Ep1LocMod"],
@@ -659,7 +751,11 @@ private def runSuite : IO Unit := do
         (some ["inventoryMismatch", "compilerOverrideAttribute"]),
       mkScenario "forged_defn_all" #[("Ep1Single", ghostPeerDir)] (some ["declarationAllMismatch"]),
       mkScenario "forged_thm_all" #[("Ep1Single", emptyAllDir)] (some ["declarationAllMismatch"]),
-      mkScenario "forged_companion_all" #[("Ep1Wf", companionAllDir)] (some ["compilerOverrideAttribute"])]
+      mkScenario "forged_companion_all" #[("Ep1Wf", companionAllDir)] (some ["compilerOverrideAttribute"]),
+      mkScenario "forged_toolchain_parent_ctor" #[("Ep1Single", fakeNatCtorDir)]
+        (some ["inductiveMetadataMismatch"]),
+      mkScenario "forged_toolchain_parent_rec" #[("Ep1Single", fakeNatRecDir)]
+        (some ["inductiveMetadataMismatch"])]
     for line in ← inParallel 3 (scenarios.map (Scenario.run h)) do
       IO.println line
 
@@ -715,11 +811,17 @@ exploit3_forged_duplicate_first: ok=false clean=true kernelReplayFailed=true
 exploit3_valid_reserved_duplicate: ok=true replay=true
 exploit3_forged_reserved_duplicate: ok=false clean=true loadedEnvMismatch=true
 exploit3_circular_dup_2hop: ok=false clean=true loadedEnvMismatch=true
+exploit3_circular_dup_base: ok=false clean=true loadedEnvMismatch=true
+exploit3_circular_dup_tri: ok=false clean=true loadedEnvMismatch=true
+exploit3_acyclic_dup_tri_one: ok=true replay=true
+exploit3_circular_dup_shadowed_mid: ok=false clean=true loadedEnvMismatch=true
 exploit3_local_axiom_dup_hiding: ok=false clean=true unapprovedAxiom=true
 exploit_subsumed_toolchain_axiom: ok=false clean=true inventoryMismatch=true compilerOverrideAttribute=true
 forged_defn_all: ok=false clean=true declarationAllMismatch=true
 forged_thm_all: ok=false clean=true declarationAllMismatch=true
 forged_companion_all: ok=false clean=true compilerOverrideAttribute=true
+forged_toolchain_parent_ctor: ok=false clean=true inductiveMetadataMismatch=true
+forged_toolchain_parent_rec: ok=false clean=true inductiveMetadataMismatch=true
 lean4_16911_subprocess_isolation: failed_imports=3 parent_rss_flat=true
 quorum_validator_self_test: exit=0 pass=true
 tmp_clean=true

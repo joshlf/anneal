@@ -1622,10 +1622,11 @@ def sameTheoremStatement (a b : ConstantInfo) : Bool :=
     x.name == y.name && x.levelParams == y.levelParams && x.type == y.type && x.all == y.all
   | _, _ => false
 
-/-- Whether `target` is reachable in the declaration graph `lookup` starting from `roots`.
-Total and fuel-bounded; fails closed (`true`) on fuel exhaustion. -/
+/-- Whether `target` is reachable in the declaration graph `lookup` (augmented with any additional
+edges in `extraDeclEdges`, such as shadowed duplicate theorem copies across modules) starting from
+`roots`. Total and fuel-bounded; fails closed (`true`) on fuel exhaustion. -/
 def reachesDecl (lookup : Name → Option ConstantInfo) (roots : Array Name) (target : Name)
-    (fuel : Nat) : Bool := Id.run do
+    (fuel : Nat) (extraDeclEdges : Std.HashMap Name NameSet := {}) : Bool := Id.run do
   let mut visited : NameSet := {}
   let mut pending : List Name := []
   for r in roots do
@@ -1638,11 +1639,16 @@ def reachesDecl (lookup : Name → Option ConstantInfo) (roots : Array Name) (ta
     | n :: rest =>
       pending := rest
       if n == target then return true
-      let some ci := lookup n | continue
-      for d in declEdges ci do
-        unless visited.contains d do
-          visited := visited.insert d
-          pending := d :: pending
+      if let some ci := lookup n then
+        for d in declEdges ci do
+          unless visited.contains d do
+            visited := visited.insert d
+            pending := d :: pending
+      if let some extra := extraDeclEdges[n]? then
+        for d in extra do
+          unless visited.contains d do
+            visited := visited.insert d
+            pending := d :: pending
   return !pending.isEmpty
 
 /-- A name that `kenv` does not declare, for checking a theorem copy next to the replayed one. -/
@@ -1658,18 +1664,19 @@ def freshTheoremCheckName (kenv : Kernel.Environment) (base : Name) : Option Nam
 several audited modules with different proofs of the same statement; the environment serves one
 of them. A copy `cand` that differs from the declaration `kci` the kernel replayed is accepted only
 as another proof of that statement (`sameTheoremStatement`): a closed, acyclic proof that cannot
-reach the theorem itself in either `kenv` or `loaded` (blocking direct self-proofs, 2-hop cycles
-`T -> helper -> T`, and multi-theorem cycles `T1 -> T2 -> T1`) and that the kernel accepts against
+reach the theorem itself in `kenv`, `loaded`, or the union with shadowed duplicate copies
+(`extraDeclEdges` — blocking direct self-proofs, 2-hop cycles `T -> helper -> T`, served-copy
+cycles `T1 -> T2 -> T1`, and shadowed middle-module cycles) and that the kernel accepts against
 the replayed environment `kenv` under a fresh name. The caller audits the dependencies of every
 copy and never calls this on an environment that reaches a kernel-native evaluator. -/
 def kernelAcceptsTheoremCopy (loaded kenv : Kernel.Environment) (kci cand : ConstantInfo)
-    (fuel : Nat) : IO Bool := do
+    (fuel : Nat) (extraDeclEdges : Std.HashMap Name NameSet := {}) : IO Bool := do
   unless sameTheoremStatement kci cand do return false
   let .thmInfo cv := cand | return false
   unless declIsClosed cand && !cand.isUnsafe && !cand.isPartial do return false
   let valueRoots := (exprEdges cv.value {}).toArray
-  if reachesDecl (fun x => kenv.find? x) valueRoots cv.name fuel then return false
-  if reachesDecl (fun x => loaded.find? x) valueRoots cv.name fuel then return false
+  if reachesDecl (fun x => kenv.find? x) valueRoots cv.name fuel extraDeclEdges then return false
+  if reachesDecl (fun x => loaded.find? x) valueRoots cv.name fuel extraDeclEdges then return false
   let some name := freshTheoremCheckName kenv cv.name | return false
   let decl := Declaration.thmDecl {
     name, levelParams := cv.levelParams, type := cv.type, value := cv.value }
@@ -3926,8 +3933,8 @@ loaded environment serves under that name, is the kernel-checked declaration, or
 proof of the same theorem that the kernel accepts (`kernelAcceptsTheoremCopy`). Genuine
 code-generation companions are the one exception: `partial` definitions are never replayed, so
 they must be exactly what the environment serves and must be absent from the replayed one. -/
-def checkLoadedEnvAndTheoremCopies (L : Loaded) (genuine : NameSet) (kenv : Kernel.Environment) :
-    AuditM Unit := do
+def checkLoadedEnvAndTheoremCopies (L : Loaded) (genuine : NameSet) (kenv : Kernel.Environment)
+    (extraDeclEdges : Std.HashMap Name NameSet := {}) : AuditM Unit := do
   let env := L.env
   let loaded := env.checked.get
   let acycFuel := envConstantCount env + 64
@@ -3955,7 +3962,7 @@ def checkLoadedEnvAndTheoremCopies (L : Loaded) (genuine : NameSet) (kenv : Kern
           let (nativeReach, _) :=
             reachesNativeEvaluator env (declEdges cand).toArray {} acycFuel
           unless ← (if L.dynamicOk && !nativeReach then
-              kernelAcceptsTheoremCopy loaded kenv kci cand acycFuel
+              kernelAcceptsTheoremCopy loaded kenv kci cand acycFuel extraDeclEdges
             else pure false) do
             report "loadedEnvMismatch" n m
               s!"stored {kindOf cand} is neither the replayed declaration nor a kernel-accepted proof of the same theorem"
@@ -4322,7 +4329,7 @@ def auditCore (req : Request) (env : Environment) (libDir : System.FilePath)
       -- The replay returns the environment the kernel actually built. Every stored copy of every
       -- audited declaration, and what the loaded environment serves, is held against it.
       checkReplayedDeclarations L replayLocals kenv
-      checkLoadedEnvAndTheoremCopies L genuine kenv
+      checkLoadedEnvAndTheoremCopies L genuine kenv extraDeclEdges
     | .error e => report "kernelReplayFailed" .anonymous .anonymous s!"kernel replay failed: {e}"
   return (L, partsChecked, audited, replayed, replayLocals.size)
 
