@@ -46,9 +46,10 @@ weakening any verifier flags.
    and auditing run inside a credential-free, netless Linux Bubblewrap
    (`bwrap --unshare-all --cap-drop ALL`) sandbox with host home directories,
    credentials, host `/tmp`, and repository working trees masked out. Sandboxed
-   tools receive no host standard input, a fixed hostname, and a search path
-   limited to mounted directories, and account and host names are scrubbed
-   from published receipts. When outer
+   tools receive no host standard input, a fixed hostname, mapped unprivileged
+   UID/GID (`65534`), bounded tmpfs scratch, and a search path limited to
+   mounted directories; account and host names are scrubbed from published
+   receipts. When outer
    `bwrap` is unavailable, the harness fails closed as `HARNESS_ERROR` unless
    `--isolated-host` (or `ANNEAL_REDTEAM_ISOLATED_HOST=1`) confirms execution in
    a throwaway credential-free container or VM. Defender integrity is

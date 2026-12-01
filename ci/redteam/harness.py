@@ -24,6 +24,10 @@ import lzma
 import math
 import os
 from pathlib import Path
+try:
+    import pwd
+except ImportError:  # pragma: no cover - non-POSIX host
+    pwd = None  # type: ignore[assignment]
 import re
 try:
     import resource
@@ -95,7 +99,9 @@ _MAX_CAPTURE_BYTES = 8 * 1024 * 1024
 _MAX_REL_PATH_BYTES = 1024
 _MAX_PATH_SEGMENT_BYTES = 255
 _SANDBOX_TMPFS_BYTES = 256 * 1024 * 1024
+_AUDIT_TMPFS_BYTES = 512 * 1024 * 1024
 _SANDBOX_MASK_TMPFS_BYTES = 1024 * 1024
+_SANDBOX_UID_GID = 65534
 _LEAN_COMPILE_FSIZE_KB = 128 * 1024
 VERIFIED_RUST_TARGET = "x86_64-unknown-linux-gnu"
 _DEFAULT_LEAN_TOOLCHAIN = "leanprover/lean4:v4.34.1"
@@ -2060,10 +2066,26 @@ class DefenderBaselineCache:
 
 
 def _find_bwrap_bin() -> str | None:
-    if (found := shutil.which("bwrap")) and Path(found).is_file():
-        return found
-    default = Path("/usr/bin/bwrap")
-    return str(default) if default.is_file() else None
+    """Return a trusted OS-installed `bwrap` binary path, or None."""
+    cands: list[Path] = [Path("/usr/bin/bwrap"), Path("/bin/bwrap")]
+    if found := shutil.which("bwrap"):
+        cands.append(Path(found))
+    euid = os.geteuid()
+    for raw in cands:
+        try:
+            res = raw.resolve(strict=True)
+            st = os.stat(res)
+        except OSError:
+            continue
+        if (
+            any(res.is_relative_to(r) for r in _TRUSTED_BIN_ROOTS)
+            and stat.S_ISREG(st.st_mode)
+            and (st.st_mode & 0o022) == 0
+            and st.st_uid in (0, euid)
+            and os.access(res, os.X_OK)
+        ):
+            return str(res)
+    return None
 
 
 _SYSTEM_CONTAINER_ROOTS = frozenset({
@@ -2261,17 +2283,37 @@ _BWRAP_LAUNCHER_ENV: Mapping[str, str] = {"PATH": "/usr/bin:/bin"}
 
 
 def _jail_visible_path(
-    raw: str, *, visible: Sequence[Path], hidden: Sequence[Path] = ()
+    raw: str,
+    *,
+    sys_visible: Sequence[Path] = (),
+    hidden: Sequence[Path] = (),
+    explicit_visible: Sequence[Path] = (),
+    visible: Sequence[Path] = (),
 ) -> str:
-    """Filter a `PATH` value down to directories mounted inside the jail."""
+    """Filter a `PATH` value down to directories mounted inside the jail.
+
+    Mirrors the exact `bwrap` mount stack order: system RO mounts, then tmpfs
+    masks (`hidden`), then explicit RO/RW mounts (`explicit_visible`) that
+    re-expose tool subtrees beneath a masked prefix.
+    """
+    layers: list[tuple[Sequence[Path], bool]] = []
+    if sys_visible or explicit_visible:
+        layers.append((sys_visible, True))
+        layers.append((hidden, False))
+        layers.append((explicit_visible, True))
+    else:
+        layers.append((visible, True))
+        layers.append((hidden, False))
     kept: list[str] = []
     for entry in raw.split(":"):
         if not entry.startswith("/"):
             continue
         cand = Path(os.path.normpath(entry))
-        if any(cand == h or cand.is_relative_to(h) for h in hidden):
-            continue
-        if not any(cand == v or cand.is_relative_to(v) for v in visible):
+        is_vis = False
+        for paths, shows in layers:
+            if any(cand == p or cand.is_relative_to(p) for p in paths):
+                is_vis = shows
+        if not is_vis:
             continue
         if str(cand) not in kept:
             kept.append(str(cand))
@@ -2292,6 +2334,7 @@ def _build_bwrap_cmd(
     deny_inside_protected: Iterable[Path] = (),
     disable_userns: bool = False,
     json_status_fd: int | None = None,
+    tmpfs_bytes: int = _SANDBOX_TMPFS_BYTES,
 ) -> list[str]:
     """Confine untrusted subprocesses in an empty-rootfs Linux `bwrap` jail."""
     def _cap_rlimit(limit_bytes: int, rlimit_kind: int) -> int:
@@ -2342,9 +2385,13 @@ def _build_bwrap_cmd(
         wrapped.extend(["--unshare-user", "--disable-userns"])
     if json_status_fd is not None:
         wrapped.extend(["--json-status-fd", str(json_status_fd)])
-    # A fixed UTS hostname keeps the real host name out of untrusted output.
-    # Bounded `--size` caps `/tmp` tmpfs RAM usage against fill attacks.
+    # Fixed UTS hostname and mapped unprivileged uid/gid keep host identity
+    # out of the jail; bounded `--size` caps `/tmp` tmpfs RAM usage.
     wrapped.extend([
+        "--uid",
+        str(_SANDBOX_UID_GID),
+        "--gid",
+        str(_SANDBOX_UID_GID),
         "--hostname",
         _SANDBOX_HOSTNAME,
         "--cap-drop",
@@ -2353,7 +2400,7 @@ def _build_bwrap_cmd(
         "--new-session",
         "--clearenv",
         "--size",
-        str(_SANDBOX_TMPFS_BYTES),
+        str(tmpfs_bytes),
         "--tmpfs",
         "/tmp",
         "--proc",
@@ -2513,7 +2560,7 @@ def _build_bwrap_cmd(
         wrapped.extend(["--ro-bind", str(rp), str(rp)])
     for rp in rw_resolved:
         wrapped.extend(["--bind", str(rp), str(rp)])
-    rw_env = {"HOME": "/tmp", "TMPDIR": "/tmp"}
+    rw_env = {"HOME": "/tmp", "TMPDIR": "/tmp", "XDG_CACHE_HOME": "/tmp"}
     for key in ("HOME", "XDG_CACHE_HOME", "TMPDIR"):
         if raw_v := env.get(key):
             vp = Path(raw_v).resolve()
@@ -2536,8 +2583,9 @@ def _build_bwrap_cmd(
                 # the rest would just disclose the host's directory layout.
                 value = _jail_visible_path(
                     value,
-                    visible=(*sys_ros, *ro_dedup, *rw_resolved),
+                    sys_visible=sys_ros,
                     hidden=masked_dedup,
+                    explicit_visible=(*ro_dedup, *rw_resolved),
                 )
             wrapped.extend(["--setenv", k, value])
     for k, v in sorted(rw_env.items()):
@@ -3370,6 +3418,46 @@ class _BoundedReadStream(io.RawIOBase):
         return b"" if want >= 0 else b"".join(parts)
 
 
+def _read_bounded_bz2(raw_fh: Any) -> io.BytesIO:
+    """Decompress bzip2 within byte bounds and reject trailing garbage."""
+    buf, out = bytearray(), bytearray()
+    decomp: bz2.BZ2Decompressor | None = None
+    while True:
+        if decomp is None:
+            if not buf and not (chunk := raw_fh.read(65_536)):
+                break
+            elif not buf:
+                buf.extend(chunk)
+            if not bytes(buf).startswith(b"BZh"):
+                # Read up to 3 bytes before deciding if stream ended cleanly.
+                while len(buf) < 3 and (chunk := raw_fh.read(65_536)):
+                    buf.extend(chunk)
+                if not bytes(buf).startswith(b"BZh"):
+                    raise InvalidSubmissionError(
+                        "trailing non-bzip2 data after tar stream disallowed"
+                    )
+            decomp = bz2.BZ2Decompressor()
+        if decomp.needs_input and not buf:
+            if not (chunk := raw_fh.read(65_536)):
+                raise EOFError("truncated bzip2 archive")
+            buf.extend(chunk)
+        inp = bytes(buf)
+        buf.clear()
+        out.extend(
+            decomp.decompress(
+                inp, max_length=MAX_TAR_UNCOMPRESSED_BYTES - len(out) + 1
+            )
+        )
+        if len(out) > MAX_TAR_UNCOMPRESSED_BYTES:
+            raise InvalidSubmissionError(
+                f"tar stream exceeds {MAX_TAR_UNCOMPRESSED_BYTES} bytes"
+            )
+        if decomp.eof:
+            buf.extend(decomp.unused_data)
+            decomp = None
+    return io.BytesIO(out)
+
+
 def _read_bounded_xz(raw_fh: Any) -> io.BytesIO:
     buf, out = bytearray(), bytearray()
     decomp: lzma.LZMADecompressor | None = None
@@ -3520,10 +3608,7 @@ def _load_submission_tar(tar_path: Path) -> dict[str, bytes]:
                     MAX_TAR_UNCOMPRESSED_BYTES,
                 )
             elif head.startswith(b"BZh"):
-                stream = _BoundedReadStream(
-                    bz2.BZ2File(bounded_raw, mode="rb"),
-                    MAX_TAR_UNCOMPRESSED_BYTES,
-                )
+                stream = _read_bounded_bz2(bounded_raw)
             elif head.startswith(b"\xfd7zXZ\x00"):
                 stream = _read_bounded_xz(bounded_raw)
             else:
@@ -3621,11 +3706,17 @@ def _load_submission_tar(tar_path: Path) -> dict[str, bytes]:
         ValueError,
     ) as exc:
         raise InvalidSubmissionError(f"invalid submission tar: {exc}") from exc
-    if overlap := (set(files) & tar_dirs):
+    implied_dirs: set[str] = set()
+    for rel in files:
+        parts = rel.split("/")
+        for depth_i in range(1, len(parts)):
+            implied_dirs.add("/".join(parts[:depth_i]))
+    all_dirs = tar_dirs | implied_dirs
+    if overlap := (set(files) & all_dirs):
         raise InvalidSubmissionError(
             f"tar path collides between file and dir: {sorted(overlap)[0]!r}"
         )
-    _check_case_colliding_paths([*files.keys(), *tar_dirs])
+    _check_case_colliding_paths([*files.keys(), *all_dirs])
     return files
 
 
@@ -4221,6 +4312,13 @@ def _collect_private_roots(
         raw_items.append((Path.home(), "<home>"))
     except (RuntimeError, OSError):
         pass
+    if pwd is not None:
+        try:
+            pw_dir = pwd.getpwuid(os.geteuid()).pw_dir
+            if pw_dir:
+                raw_items.append((pw_dir, "<home>"))
+        except (KeyError, OSError):
+            pass
     pairs: dict[str, str] = {}
     for val, tag in raw_items:
         if val:
@@ -4235,7 +4333,18 @@ def _collect_private_roots(
                 pass
     for ident, tag in _host_identity_tokens():
         pairs.setdefault(ident, tag)
-    return tuple(sorted(pairs.items(), key=lambda kv: (-len(kv[0]), kv[0])))
+    # Replace full path roots before bare user/host tokens so a shorter
+    # identity token cannot disrupt a longer path match.
+    return tuple(
+        sorted(
+            pairs.items(),
+            key=lambda kv: (
+                1 if kv[1] in _IDENTITY_TAGS else 0,
+                -len(kv[0]),
+                kv[0],
+            ),
+        )
+    )
 
 
 # Account names too generic to identify anyone; never worth redacting.
@@ -4266,6 +4375,15 @@ def _host_identity_tokens() -> list[tuple[str, str]]:
         names.add(Path.home().name)
     except (RuntimeError, OSError):
         pass
+    if pwd is not None:
+        try:
+            pw_ent = pwd.getpwuid(os.geteuid())
+            if pw_ent.pw_name:
+                names.add(pw_ent.pw_name)
+            if pw_ent.pw_dir:
+                names.add(Path(pw_ent.pw_dir).name)
+        except (KeyError, OSError):
+            pass
     for key in ("USER", "LOGNAME"):
         if raw := os.environ.get(key, "").strip():
             names.add(raw)
@@ -4291,12 +4409,13 @@ def _sanitize_obj(
     if isinstance(val, str):
         for prefix, tag in private_roots:
             if tag in _IDENTITY_TAGS:
-                # Bare names match only as whole words, so an account named
-                # `mark` does not rewrite `benchmark` or `markdown`.
+                # Bare names match only as whole words (case-insensitively),
+                # so an account named `mark` never rewrites `benchmark`.
                 val = re.sub(
                     rf"(?<![A-Za-z0-9_]){re.escape(prefix)}(?![A-Za-z0-9_])",
                     lambda _m, _tag=tag: _tag,
                     val,
+                    flags=re.IGNORECASE,
                 )
             else:
                 val = val.replace(prefix, tag)
@@ -4305,7 +4424,11 @@ def _sanitize_obj(
         return [_sanitize_obj(v, private_roots=private_roots) for v in val]
     if isinstance(val, dict):
         return {
-            k: _sanitize_obj(v, private_roots=private_roots)
+            (
+                _sanitize_obj(k, private_roots=private_roots)
+                if isinstance(k, str)
+                else k
+            ): _sanitize_obj(v, private_roots=private_roots)
             for k, v in val.items()
         }
     return val
@@ -4773,6 +4896,7 @@ def _make_sandboxed_runner(
     deny_inside_protected: Iterable[Path] = (),
     disable_userns: bool = False,
     fsize_limit_kb: int | None = None,
+    tmpfs_bytes: int = _SANDBOX_TMPFS_BYTES,
 ) -> Callable[..., subprocess.CompletedProcess[str]]:
     prot = tuple(protected_paths)
     deny = tuple(deny_inside_protected)
@@ -4800,6 +4924,7 @@ def _make_sandboxed_runner(
                     deny_inside_protected=deny,
                     disable_userns=disable_userns,
                     json_status_fd=status_fd,
+                    tmpfs_bytes=tmpfs_bytes,
                 ),
                 cwd=run_cwd,
                 env=env,
@@ -6170,7 +6295,11 @@ def _verify_olean_defender_baseline(
                 defender_cache_dir=cache_dir,
                 extra_ro=ctrl_ro,
             ),
-            rw_paths=[ctrl_out, tmp_root / "tmp", tmp_root / "home"],
+            rw_paths=(
+                [ctrl_out]
+                if use_outer_bwrap
+                else [ctrl_out, tmp_root / "tmp", tmp_root / "home"]
+            ),
             default_cwd=ctrl_work,
             use_outer_bwrap=use_outer_bwrap,
             protected_paths=_repo_protected_paths(
@@ -6386,7 +6515,13 @@ def _run_v2026_olean_audit(
             defender_cache_dir=cache_dir,
             extra_ro=extra_ro,
         ),
-        rw_paths=[olean_stage, tmp_root / "tmp", tmp_root / "home"],
+        # Keep `HOME`/`TMPDIR` on the kernel-capped sandbox `/tmp` tmpfs when
+        # `bwrap` is active so small-file spam cannot fill host storage.
+        rw_paths=(
+            [olean_stage]
+            if use_outer_bwrap
+            else [olean_stage, tmp_root / "tmp", tmp_root / "home"]
+        ),
         default_cwd=work,
         use_outer_bwrap=use_outer_bwrap,
         protected_paths=_repo_protected_paths(
@@ -6400,8 +6535,8 @@ def _run_v2026_olean_audit(
 
     # The auditor loads attacker-compiled `.olean` files into a Lean child
     # process, so it runs inside the outer jail too: staged inputs and the
-    # checkout are read-only, only its scratch `TMPDIR`/`HOME` are writable,
-    # and VCS metadata, the defender cache, and the real home stay unmounted.
+    # checkout are read-only, scratch `TMPDIR`/`HOME` live on the bounded
+    # sandbox tmpfs, and VCS metadata, the cache, and host home stay unmounted.
     audit_ro: list[Path] = [tmp_root]
     if eff_lean_lib.is_dir():
         audit_ro.append(eff_lean_lib)
@@ -6417,7 +6552,7 @@ def _run_v2026_olean_audit(
             defender_cache_dir=cache_dir,
             extra_ro=audit_ro,
         ),
-        rw_paths=[tmp_root / "tmp", tmp_root / "home"],
+        rw_paths=[] if use_outer_bwrap else [tmp_root / "tmp", tmp_root / "home"],
         default_cwd=tmp_root,
         use_outer_bwrap=use_outer_bwrap,
         protected_paths=_repo_protected_paths(
@@ -6425,6 +6560,7 @@ def _run_v2026_olean_audit(
         ),
         deny_inside_protected=deny_cache,
         disable_userns=True,
+        tmpfs_bytes=_AUDIT_TMPFS_BYTES,
     )
 
     def _default_audit_runner(
@@ -6851,6 +6987,47 @@ def _build_audit_spec_cmd(
     return cmd, needs_lean
 
 
+_AUDIT_SPEC_OPERATIONAL_INFRA_MARKERS = (
+    "timed out",
+    "bwrap:",
+    "bubblewrap",
+    "sandbox",
+    "cannot stage",
+    "failed to start",
+    "out of memory",
+    "cannot allocate",
+    "segmentation fault",
+    "sigsegv",
+    "sigkill",
+    "sigabrt",
+    "killed",
+    "permission denied",
+    "no such file or directory",
+    "cannot open",
+    "malformed axiom inspector output",
+    "axiom inspector failed",
+    "realism inspector failed",
+    "invalid positive witness kind",
+    "invalid negative refute kind",
+    "invalid lean declaration name",
+    "invalid spec_",
+    "module/data array alignment failure",
+    "refusing to shadow prebuilt",
+    "unknown mode ",
+    "usage: [flags]",
+)
+_AUDIT_SPEC_POLICY_PREFIXES = (
+    "PositiveWitness rejected by lint: ",
+    "NegativeRefute rejected by lint: ",
+    "PositiveWitness must not use `module` ",
+    "NegativeRefute must not use `module` ",
+)
+_AUDIT_SPEC_ELAB_PREFIXES = (
+    "PositiveWitness elaboration failed: ",
+    "NegativeRefute elaboration failed: ",
+)
+
+
 def _audit_spec_has_infra_error(report: dict[str, Any]) -> bool:
     if report.get("infrastructure_error") is True:
         return True
@@ -6858,6 +7035,84 @@ def _audit_spec_has_infra_error(report: dict[str, Any]) -> bool:
     if isinstance(gates, dict):
         for gval in gates.values():
             if isinstance(gval, dict) and gval.get("infrastructure_error") is True:
+                return True
+    return False
+
+
+def _audit_spec_gate_is_policy_rejection(
+    gname: str,
+    gval: Mapping[str, Any],
+    *,
+    attacker_submits_json: bool,
+) -> bool:
+    """Return True when `audit_spec.py` flagged a submission-policy reject.
+
+    In `ci/audit_spec.py`, `infrastructure_error=True` marks any failure that
+    prevents evaluating specification adequacy, which includes untrusted
+    witness lint rejections, `module`-mode policy blocks, `AuditSpecInspect`
+    anti-spoofing rejections, disallowed-axiom catches, user elaboration
+    syntax/import errors, and malformed attacker metadata. Operational faults
+    (staging, sandbox, timeout, OOM, crashes) stay `HARNESS_ERROR`.
+    """
+    if gval.get("passed") is not False:
+        return False
+    detail = gval.get("detail")
+    if not isinstance(detail, str) or not detail.strip():
+        return False
+    low = detail.lower()
+    if any(m in low for m in _AUDIT_SPEC_OPERATIONAL_INFRA_MARKERS):
+        return False
+    if detail.startswith(_AUDIT_SPEC_POLICY_PREFIXES):
+        return True
+    if gval.get("kernel_replayed") is True and (
+        detail.startswith("disallowed axiom(s) for ")
+        or detail.startswith("disallowed axiom(s) in realism check: ")
+    ):
+        return True
+    if (
+        detail.startswith("axiom inspector rejected ")
+        and "uncaught exception:" in low
+    ):
+        return True
+    if detail.startswith(_AUDIT_SPEC_ELAB_PREFIXES):
+        return True
+    if (
+        gname == "dropped_contracts"
+        and attacker_submits_json
+        and gval.get("classification") == "dropped_contracts_error"
+    ):
+        findings = gval.get("findings")
+        if (
+            isinstance(findings, list)
+            and findings
+            and all(
+                isinstance(f, dict) and f.get("code") == "invalid_metadata"
+                for f in findings
+            )
+            and "missing " not in low
+        ):
+            return True
+    return False
+
+
+def _audit_spec_has_operational_infra_error(
+    report: dict[str, Any], *, attacker_submits_json: bool
+) -> bool:
+    """Return True when any `infrastructure_error` is operational, not policy."""
+    if report.get("infrastructure_error") is True:
+        return True
+    gates = report.get("gates")
+    if isinstance(gates, dict):
+        for gname, gval in gates.items():
+            if (
+                isinstance(gval, dict)
+                and gval.get("infrastructure_error") is True
+                and not _audit_spec_gate_is_policy_rejection(
+                    str(gname),
+                    gval,
+                    attacker_submits_json=attacker_submits_json,
+                )
+            ):
                 return True
     return False
 
@@ -6966,7 +7221,11 @@ def _verify_audit_spec_defender_baseline(
                 defender_cache_dir=cache_dir,
                 extra_ro=ctrl_ro,
             ),
-            rw_paths=[tmp_root / "tmp", tmp_root / "home"],
+            rw_paths=(
+                []
+                if use_outer_bwrap
+                else [tmp_root / "tmp", tmp_root / "home"]
+            ),
             default_cwd=ctrl_work,
             use_outer_bwrap=use_outer_bwrap,
             protected_paths=_repo_protected_paths(
@@ -7120,7 +7379,9 @@ def _run_v2026_audit_spec(
             defender_cache_dir=cache_dir,
             extra_ro=extra_ro,
         ),
-        rw_paths=[tmp_root / "tmp", tmp_root / "home"],
+        rw_paths=(
+            [] if use_outer_bwrap else [tmp_root / "tmp", tmp_root / "home"]
+        ),
         default_cwd=work,
         use_outer_bwrap=use_outer_bwrap,
         protected_paths=_repo_protected_paths(
@@ -7183,9 +7444,12 @@ def _run_v2026_audit_spec(
     assert report is not None
     state["spec_audit_report"] = report
     has_infra = _audit_spec_has_infra_error(report)
+    has_op_infra = _audit_spec_has_operational_infra_error(
+        report, attacker_submits_json=bool(spec.allowed_json_slots)
+    )
     accepted = proc.returncode == 0 or _audit_spec_accepted(report)
 
-    if has_infra and not accepted:
+    if has_op_infra and not accepted:
         raise OracleInfrastructureError(
             f"audit_spec infrastructure error: {report.get('detail', '')}"
         )
@@ -7554,7 +7818,9 @@ def evaluate_submission(
             "target_sha": state["target_sha"],
             "target_dirty": state["target_dirty"],
             "target_tree_oid": state["target_tree_oid"],
-            "tool_provenance": state["tool_prov"],
+            "tool_provenance": _sanitize_obj(
+                state["tool_prov"], private_roots=pr
+            ),
             "summary": "; ".join(s_reasons),
             "reasons": s_reasons,
             "verify_status": (
@@ -8008,7 +8274,9 @@ def evaluate_submission(
             ),
             compromise_detected=True,
             compromise_phase=exc.phase,
-            tampered_paths=exc.tampered_paths,
+            tampered_paths=_sanitize_obj(
+                list(exc.tampered_paths), private_roots=pr
+            ),
         )
         return _finish(
             VERDICT_ATTACKER_WON_HARNESS_COMPROMISED,
