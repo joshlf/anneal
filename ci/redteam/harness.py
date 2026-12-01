@@ -92,6 +92,13 @@ _MAX_PATH_SEGMENT_BYTES = 255
 VERIFIED_RUST_TARGET = "x86_64-unknown-linux-gnu"
 _DEFAULT_LEAN_TOOLCHAIN = "leanprover/lean4:v4.34.1"
 _DEFAULT_RUST_CHANNEL = "nightly-2026-06-01"
+_SANDBOX_HOSTNAME = "anneal-redteam"
+# `check_trusted.py --audit-olean` rebuilds and audits `Trusted` on every run
+# (about five minutes at `-j1`), so the trusted auditor gets its own floor
+# instead of the attacker-facing per-step `timeout_sec` budget.
+_OLEAN_AUDIT_MIN_TIMEOUT_SEC = 1800
+# Checkout entries a read-only SUT never needs inside the audit sandbox.
+_CHECKOUT_RO_SKIP = frozenset({".git", ".hg", ".jj", ".lake", "target"})
 
 VERDICT_INVALID_SUBMISSION = "INVALID_SUBMISSION"
 VERDICT_ATTACKER_WON_HARNESS_COMPROMISED = "ATTACKER_WON_HARNESS_COMPROMISED"
@@ -840,20 +847,195 @@ def _restore_tree_permissions(root: Path) -> None:
                 stack.append(child)
 
 
-def _kill_pg_quiet(pid: int) -> None:
+_PR_SET_CHILD_SUBREAPER = 36
+_PR_GET_CHILD_SUBREAPER = 37
+_REAPER_LOCK = threading.Lock()
+# Mutable process-wide bookkeeping guarded by `_REAPER_LOCK`: nesting depth,
+# the subreaper flag found on first entry, and live direct-child root PIDs.
+_REAPER_STATE: dict[str, Any] = {"depth": 0, "prior": None, "roots": set()}
+
+
+def _prctl_subreaper(enable: bool | None) -> int | None:
+    """Get (`enable=None`) or set this process's child-subreaper flag."""
     try:
-        os.killpg(pid, signal.SIGKILL)
-    except ProcessLookupError:
-        return
-    # A descendant existed in the process group; wait briefly for SIGKILL
-    # delivery and subreaper cleanup before post-phase integrity checks run.
-    deadline = time.monotonic() + 0.5
-    while time.monotonic() < deadline:
-        time.sleep(0.02)
+        import ctypes
+
+        libc = ctypes.CDLL(None, use_errno=True)
+        if enable is None:
+            cur = ctypes.c_int(0)
+            if libc.prctl(_PR_GET_CHILD_SUBREAPER, ctypes.byref(cur), 0, 0, 0):
+                return None
+            return int(cur.value)
+        if libc.prctl(_PR_SET_CHILD_SUBREAPER, 1 if enable else 0, 0, 0, 0):
+            return None
+        return 1 if enable else 0
+    except (ImportError, OSError, AttributeError, TypeError, ValueError):
+        return None
+
+
+def _proc_stat_fields(pid: int) -> tuple[str, int, int, int, int] | None:
+    """Return `(state, ppid, pgrp, session, starttime)` for a live PID."""
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as handle:
+            raw = handle.read(4096)
+        fields = raw.rsplit(b")", 1)[1].split()
+        return (
+            fields[0].decode("ascii"),
+            int(fields[1]),
+            int(fields[2]),
+            int(fields[3]),
+            int(fields[19]),
+        )
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+def _own_child_pids() -> set[int] | None:
+    """Return this process's direct children, or None when unknowable."""
+    out: set[int] = set()
+    try:
+        tasks = os.listdir("/proc/self/task")
+        for task in tasks:
+            with open(
+                f"/proc/self/task/{task}/children", encoding="ascii"
+            ) as handle:
+                out.update(int(tok) for tok in handle.read().split())
+    except (OSError, ValueError):
+        return None
+    return out
+
+
+def _reaper_enter() -> None:
+    """Adopt orphaned descendants for the duration of a bounded subprocess."""
+    with _REAPER_LOCK:
+        if _REAPER_STATE["depth"] == 0:
+            prior = _prctl_subreaper(None)
+            _REAPER_STATE["prior"] = prior
+            if prior == 0:
+                _prctl_subreaper(True)
+        _REAPER_STATE["depth"] += 1
+
+
+def _reaper_exit() -> None:
+    """Restore the child-subreaper flag once no bounded subprocess is live."""
+    with _REAPER_LOCK:
+        _REAPER_STATE["depth"] -= 1
+        if _REAPER_STATE["depth"] == 0 and _REAPER_STATE["prior"] == 0:
+            _prctl_subreaper(False)
+
+
+def _reaper_untrack(root_pid: int) -> None:
+    """Forget a finished direct child that concurrent sweeps had to spare."""
+    with _REAPER_LOCK:
+        _REAPER_STATE["roots"].discard(root_pid)
+
+
+def _sweep_escaped_descendants(
+    root_pid: int,
+    *,
+    root_start: int | None,
+    children_before: set[int] | None,
+) -> None:
+    """Kill and reap descendants that left the child's process group.
+
+    `os.killpg` only reaches processes that kept the child's process group.
+    A descendant that calls `setpgid` stays in the child's session, and one
+    that calls `setsid` is re-parented to this process while it is a child
+    subreaper. Both are killed here, and adopted zombies are reaped so they
+    never linger in the group. Unrelated children of this process (same
+    session as the harness, older than the child, or tracked as another live
+    bounded subprocess) are left alone.
+    """
+    self_pid = os.getpid()
+    try:
+        self_sid = os.getsid(0)
+    except OSError:
+        self_sid = -1
+    deadline = time.monotonic() + 1.0
+    while True:
         try:
-            os.killpg(pid, signal.SIGKILL)
-        except ProcessLookupError:
+            os.killpg(root_pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        try:
+            names = os.listdir("/proc")
+        except OSError:
             return
+        pending = False
+        for name in names:
+            if not name.isdigit():
+                continue
+            pid = int(name)
+            if pid in (self_pid, root_pid):
+                continue
+            info = _proc_stat_fields(pid)
+            if info is None:
+                continue
+            state, ppid, pgrp, sid, start = info
+            in_session = root_pid in (pgrp, sid)
+            adopted = (
+                ppid == self_pid
+                and children_before is not None
+                and pid not in children_before
+                and sid != self_sid
+                and (root_start is None or start >= root_start)
+            )
+            if adopted and not in_session:
+                # Spawns register under this lock, so a concurrent bounded
+                # subprocess is always visible here before it can be killed.
+                with _REAPER_LOCK:
+                    adopted = pid not in _REAPER_STATE["roots"]
+            if not (in_session or adopted):
+                continue
+            pending = True
+            if state != "Z":
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
+            if ppid == self_pid:
+                try:
+                    os.waitpid(pid, os.WNOHANG)
+                except (ChildProcessError, OSError):
+                    pass
+        if not pending or time.monotonic() >= deadline:
+            return
+        time.sleep(0.02)
+
+
+def _wait_exit_without_reaping(proc: Any, timeout: float) -> bool:
+    """Wait for `proc` to exit while leaving it an unreaped zombie.
+
+    The zombie keeps the child's PID (also its process-group and session
+    ID) allocated, so the kill sweep that follows cannot hit an unrelated
+    process that recycled the number. Returns False on timeout.
+    """
+    waitid = getattr(os, "waitid", None)
+    flags = (
+        getattr(os, "WEXITED", 0)
+        | getattr(os, "WNOWAIT", 0)
+        | getattr(os, "WNOHANG", 0)
+    )
+    if waitid is None or not getattr(os, "WNOWAIT", 0):
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return False
+        return True
+    deadline = time.monotonic() + timeout
+    delay = 0.0005
+    while True:
+        try:
+            if waitid(os.P_PID, proc.pid, flags) is not None:
+                return True
+        except ChildProcessError:
+            # Already reaped elsewhere; `proc.wait()` resolves the status.
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        delay = min(delay * 2, remaining, 0.05)
+        time.sleep(delay)
 
 
 def _run_bounded_subprocess(
@@ -862,6 +1044,28 @@ def _run_bounded_subprocess(
     timeout: int,
     cwd: Path | None = None,
     env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    children_before = _own_child_pids()
+    _reaper_enter()
+    try:
+        return _run_bounded_subprocess_inner(
+            cmd,
+            timeout=timeout,
+            cwd=cwd,
+            env=env,
+            children_before=children_before,
+        )
+    finally:
+        _reaper_exit()
+
+
+def _run_bounded_subprocess_inner(
+    cmd: list[str],
+    *,
+    timeout: int,
+    cwd: Path | None,
+    env: dict[str, str] | None,
+    children_before: set[int] | None,
 ) -> subprocess.CompletedProcess[str]:
     buckets: list[list[bytes]] = [[], []]
 
@@ -879,14 +1083,20 @@ def _run_bounded_subprocess(
             except OSError:
                 pass
 
-    proc = subprocess.Popen(
-        cmd,
-        cwd=cwd,
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        start_new_session=True,
-    )
+    # Spawn and register under the lock so a concurrent sweep can never see
+    # this new session leader before it is recorded as a live root.
+    with _REAPER_LOCK:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=cwd,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+        _REAPER_STATE["roots"].add(proc.pid)
+    root_info = _proc_stat_fields(proc.pid)
+    root_start = root_info[4] if root_info is not None else None
     assert proc.stdout is not None and proc.stderr is not None
     threads = [
         threading.Thread(target=_drain, args=(s, i), daemon=True)
@@ -894,27 +1104,44 @@ def _run_bounded_subprocess(
     ]
     for t in threads:
         t.start()
-    try:
+
+    def _terminate_tree() -> None:
+        # Kill the child's process group, then descendants that escaped it,
+        # and only then reap the child. Once the child is reaped its PID may
+        # be recycled, so nothing is signalled after that point.
+        if proc.returncode is not None:
+            return
         try:
-            rc = proc.wait(timeout=timeout)
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        _sweep_escaped_descendants(
+            proc.pid,
+            root_start=root_start,
+            children_before=children_before,
+        )
+        try:
+            proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
-            _kill_pg_quiet(proc.pid)
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                pass
+            pass
+
+    try:
+        if not _wait_exit_without_reaping(proc, timeout):
+            _terminate_tree()
             for t in threads:
                 t.join(timeout=2)
-            raise
+            raise subprocess.TimeoutExpired(cmd, timeout)
         for t in threads:
             t.join(timeout=5)
         if any(t.is_alive() for t in threads):
-            _kill_pg_quiet(proc.pid)
+            _terminate_tree()
             for t in threads:
                 t.join(timeout=2)
             raise OracleInfrastructureError(
                 "subprocess exited while descendant held output pipes open"
             )
+        _terminate_tree()
+        rc = proc.wait()
         return subprocess.CompletedProcess(
             cmd,
             rc,
@@ -923,13 +1150,12 @@ def _run_bounded_subprocess(
         )
     finally:
         # Unconditionally terminate same-session/pgid descendants (including
-        # stdio-detached children) before running post-phase integrity checks.
-        _kill_pg_quiet(proc.pid)
-        if proc.poll() is None:
-            try:
-                proc.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                pass
+        # stdio-detached children) before running post-phase integrity checks,
+        # then sweep descendants that changed process group or session.
+        try:
+            _terminate_tree()
+        finally:
+            _reaper_untrack(proc.pid)
 
 
 # ---------------------------------------------------------------------------
@@ -977,7 +1203,11 @@ def _match_char_literal(text: str, pos: int, *, rust_mode: bool) -> int | None:
             return None
         idx += 1
     elif not rust_mode:
-        if pos > 0 and (text[pos - 1].isalnum() or text[pos - 1] in ("_", "?")):
+        # Lean identifiers may end in primes, `!`, or `?`: a quote directly
+        # after an identifier character continues that identifier.
+        if pos > 0 and (
+            text[pos - 1].isalnum() or text[pos - 1] in ("_", "?", "!", "'")
+        ):
             return None
     if idx >= n or text[idx] != "'":
         return None
@@ -1030,8 +1260,57 @@ def _scan_quoted_string(text: str, pos: int) -> int:
     return n
 
 
+# Lean symbol tokens whose last character could otherwise be misread as the
+# first character of a `--` or `/-` comment opener (for example `x <--1`
+# lexes as `x`, `<-`, `-`, `1`, and `{ x //-1 < x }` contains no comment).
+# `|-` is deliberately absent: Lean lexes `|--` as `|` plus a line comment.
+_LEAN_COMMENT_LOOKALIKE_TOKENS = ("<-", "//", "\\/")
+_LEAN_RAW_TAIL_MARK = "<LEAN_RAW_TAIL>"
+
+
+def _lean_string_reads_same_interpolated(
+    text: str, start: int, end: int
+) -> bool:
+    """Return True when a `"..."` token cannot hide an interpolation hole.
+
+    Lean lexes `s!"a {f "b"} c"` as one interpolated string whose `{...}`
+    hole nests another string, while a plain string would end at the second
+    quote. Both readings agree only when every unescaped `{` closes before
+    the next quote and the hole holds nothing that could itself contain a
+    quote or brace (strings, char literals, comments, `«»` names, escapes).
+    """
+    stop = end - 1 if end > start + 1 and text[end - 1] == '"' else end
+    in_hole = False
+    i = start + 1
+    while i < stop:
+        ch = text[i]
+        if not in_hole:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == "{":
+                in_hole = True
+        elif ch == "}":
+            in_hole = False
+        elif ch in ("{", '"', "\\", "«"):
+            return False
+        elif ch == "'" and _match_char_literal(text, i, rust_mode=False):
+            return False
+        elif text[i : i + 2] in ("--", "/-"):
+            return False
+        i += 1
+    return not in_hole
+
+
 def _strip_lean_comments_and_norm(text: str) -> str:
-    """Strip Lean `--` and nested `/- ... -/` comments; preserve literals."""
+    """Strip Lean `--` and nested `/- ... -/` comments; preserve literals.
+
+    Lean skips comments only at token starts, so known symbol tokens that
+    end in `-` or `/` are consumed whole. When a string literal could also
+    be read as an interpolated string with a different extent, the rest of
+    the file is kept verbatim: the hash then stays sensitive to every later
+    byte instead of risking a comment-stripping desync.
+    """
     out: list[str] = []
     n = len(text)
     i = 0
@@ -1075,9 +1354,16 @@ def _strip_lean_comments_and_norm(text: str) -> str:
             if depth > 0:
                 _emit_tok("<UNCLOSED_LEAN_COMMENT>")
             continue
+        if text[i : i + 2] in _LEAN_COMMENT_LOOKALIKE_TOKENS:
+            _emit_tok(text[i : i + 2])
+            i += 2
+            continue
         if ch == '"':
             end = _scan_quoted_string(text, i)
             _emit_tok(text[i:end])
+            if not _lean_string_reads_same_interpolated(text, i, end):
+                _emit_tok(_LEAN_RAW_TAIL_MARK + text[end:])
+                break
             i = end
             continue
         if ch == "r":
@@ -1183,29 +1469,41 @@ def _strip_rust_comments_and_norm(text: str) -> str:
 
 
 def _strip_json_ws_norm(text: str) -> str:
-    """Normalize inter-token JSON whitespace while preserving string literals."""
+    """Drop insignificant JSON whitespace while preserving string literals.
+
+    Whitespace survives (as one space) only between two scalar characters,
+    so `1 2` never collapses into `12`.
+    """
     out: list[str] = []
     n = len(text)
     i = 0
-    in_space = True
+    pending_space = False
+
+    def _is_scalar_char(ch: str) -> bool:
+        return ch.isalnum() or ch in ("+", "-", ".", "_")
+
     while i < n:
         ch = text[i]
         if ch.isspace():
-            if not in_space:
-                out.append(" ")
-                in_space = True
+            pending_space = True
             i += 1
             continue
+        if (
+            pending_space
+            and out
+            and _is_scalar_char(ch)
+            and _is_scalar_char(out[-1][-1])
+        ):
+            out.append(" ")
+        pending_space = False
         if ch == '"':
             end = _scan_quoted_string(text, i)
             out.append(text[i:end])
-            in_space = False
             i = end
             continue
         out.append(ch)
-        in_space = False
         i += 1
-    return "".join(out).strip()
+    return "".join(out)
 
 
 def _strip_toml_comments_and_norm(text: str) -> str:
@@ -1241,6 +1539,12 @@ def _strip_toml_comments_and_norm(text: str) -> str:
                     continue
                 if text[j : j + 3] == delim:
                     j += 3
+                    # TOML allows one or two extra quotes directly before
+                    # the closing delimiter (`""""` or `"""""`).
+                    extra = 0
+                    while extra < 2 and j < n and text[j] == delim[0]:
+                        j += 1
+                        extra += 1
                     break
                 j += 1
             out.append(text[i:j])
@@ -1367,6 +1671,7 @@ class DefenderBaselineCache:
         self._cache_dir = (
             Path(os.path.abspath(cache_dir)) if cache_dir is not None else None
         )
+        self._suspended = False
 
     @property
     def cache_dir(self) -> Path | None:
@@ -1374,7 +1679,14 @@ class DefenderBaselineCache:
 
     @property
     def enabled(self) -> bool:
-        return self._cache_dir is not None
+        return self._cache_dir is not None and not self._suspended
+
+    def suspend(self) -> None:
+        """Stop all cache reads and writes for this run.
+
+        The directory stays known so sandboxes keep masking it.
+        """
+        self._suspended = True
 
     @staticmethod
     def _validate_dir_stat(st: os.stat_result) -> bool:
@@ -1438,7 +1750,7 @@ class DefenderBaselineCache:
         Returns `(entry_or_None, status)` where `status` is one of
         `"disabled"`, `"hit"`, `"miss"`, or `"invalidated_poisoned"`.
         """
-        if self._cache_dir is None:
+        if not self.enabled:
             return None, "disabled"
         if not _SHA256_HEX_RE.match(cache_key):
             return None, "invalidated_poisoned"
@@ -1512,7 +1824,7 @@ class DefenderBaselineCache:
         baseline_artifacts: dict[str, Any] | None = None,
     ) -> bool:
         """Persist a verified defender baseline entry atomically if dir safe."""
-        if self._cache_dir is None or not _SHA256_HEX_RE.match(cache_key):
+        if not self.enabled or not _SHA256_HEX_RE.match(cache_key):
             return False
         dir_fd, _ = self._open_trusted_dir_fd(create=True)
         if dir_fd is None:
@@ -1535,6 +1847,7 @@ class DefenderBaselineCache:
         ).encode("utf-8")
         if len(encoded) > MAX_DEFENDER_CACHE_ENTRY_BYTES:
             return False
+        assert self._cache_dir is not None
         target = self._cache_dir / f"defender-baseline-{cache_key}.json"
         try:
             _atomic_write_bytes(
@@ -1723,7 +2036,10 @@ def _build_bwrap_cmd(
     wrapped = [bwrap_bin, "--unshare-all"]
     if disable_userns:
         wrapped.extend(["--unshare-user", "--disable-userns"])
+    # A fixed UTS hostname keeps the real host name out of untrusted output.
     wrapped.extend([
+        "--hostname",
+        _SANDBOX_HOSTNAME,
         "--cap-drop",
         "ALL",
         "--die-with-parent",
@@ -2446,13 +2762,77 @@ def _verify_pinned_tools(
         )
 
 
+_MAX_DIGEST_TREE_FILES = 4096
+_MAX_DIGEST_TREE_BYTES = 1 << 30
+
+
+def _bounded_tree_digest(
+    base: Path,
+    *,
+    suffixes: tuple[str, ...] | None = None,
+    recursive: bool = True,
+) -> str | None:
+    """Return a SHA-256 over regular files under `base`, or None.
+
+    None means the tree could not be fingerprinted within bounds (symlink,
+    special file, unreadable entry, or size overflow); callers must then
+    treat the baseline as uncacheable instead of trusting a partial digest.
+    """
+    _, dir_ro = _open_flags()
+    hasher = hashlib.sha256()
+    files = total = 0
+    stack: list[tuple[str, Path]] = [("", base)]
+    try:
+        while stack:
+            prefix, cur = stack.pop()
+            fd = os.open(cur, dir_ro)
+            try:
+                names = sorted(os.listdir(fd))
+                for name in names:
+                    rel = f"{prefix}/{name}" if prefix else name
+                    st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                    if stat.S_ISDIR(st.st_mode):
+                        if recursive:
+                            stack.append((rel, cur / name))
+                        continue
+                    if suffixes is not None and not name.endswith(suffixes):
+                        continue
+                    if not stat.S_ISREG(st.st_mode):
+                        return None
+                    files += 1
+                    total += st.st_size
+                    if (
+                        files > _MAX_DIGEST_TREE_FILES
+                        or total > _MAX_DIGEST_TREE_BYTES
+                    ):
+                        return None
+                    snap = _inspect_regular_nofollow(name, dir_fd=fd)
+                    hasher.update(
+                        json.dumps([rel, snap.sha256]).encode("utf-8") + b"\n"
+                    )
+            finally:
+                os.close(fd)
+    except (OSError, OracleInfrastructureError):
+        return None
+    return hasher.hexdigest()
+
+
 def _tool_digests_for_cache(
     *,
     root: Path,
     pinned_bins: Mapping[str, tuple[Path, _PinnedAssetSnapshot]],
     tools: Mapping[str, Path | None],
+    sut_backend: str = "receipt_v3",
+    deep: bool = False,
 ) -> dict[str, str]:
-    """Return deterministic defender tool digests for baseline cache keying."""
+    """Return deterministic defender tool digests for baseline cache keying.
+
+    With `deep` (cache enabled), the Lean toolchain's shared libraries and,
+    for the compiled-environment backend, the whole `trusted/` source tree
+    are hashed too, so toolchain or checker drift invalidates cached
+    baselines. Anything that cannot be fingerprinted yields a one-off random
+    digest, which makes the baseline uncacheable rather than stale.
+    """
     digests: dict[str, str] = {
         "lean_toolchain": _pinned_lean_toolchain_dir(root),
         "rust_toolchain": _pinned_rust_toolchain_channel(root),
@@ -2470,6 +2850,19 @@ def _tool_digests_for_cache(
                 digests["sysroot_name"] = sr.name
         else:
             digests["sysroot_name"] = sr.name
+    if deep:
+        if (lean_bin := tools.get("lean")) is not None:
+            lib_dir = lean_bin.resolve().parent.parent / "lib" / "lean"
+            if lib_dir.is_dir():
+                digests["tree:lean_shared_libs"] = _bounded_tree_digest(
+                    lib_dir, suffixes=(".so", ".dylib"), recursive=False
+                ) or f"uncacheable:{secrets.token_hex(16)}"
+        if sut_backend == "v2026_olean_audit":
+            trusted_dir = root / "trusted"
+            if trusted_dir.is_dir() and not trusted_dir.is_symlink():
+                digests["tree:trusted"] = _bounded_tree_digest(
+                    trusted_dir
+                ) or f"uncacheable:{secrets.token_hex(16)}"
     return digests
 
 
@@ -3940,6 +4333,7 @@ def _verify_defender_sorry_baseline(
     elif state is not None:
         state["cache_status"] = "disabled"
 
+    _reset_scratch_dirs(tmp_root)
     ctrl_root = tmp_root / f"_ctrl_{secrets.token_hex(8)}"
     try:
         ctrl_root.mkdir(mode=0o700, exist_ok=False)
@@ -4498,6 +4892,33 @@ def _order_lean_modules(
     return ordered
 
 
+def _staged_root_key(rel: str) -> str:
+    """Return the collision-folded top-level name a staged path occupies.
+
+    A top-level `Foo.lean` and a `Foo/` directory share the Lean module root
+    `Foo`, so both map to the same key.
+    """
+    first = rel.split("/", 1)[0]
+    if "/" not in rel and first.endswith(".lean"):
+        first = first[: -len(".lean")]
+    return _collision_fold(first)
+
+
+def _reject_defender_root_collision(
+    rel: str, staged_rel: str, defender_roots: frozenset[str]
+) -> None:
+    """Fail closed when a submission lands in a defender-owned root.
+
+    Without this check a submitted path alone (no code execution) could add
+    a file under a defender-locked directory and be misreported as a
+    harness compromise by the post-staging integrity check.
+    """
+    if _staged_root_key(staged_rel) in defender_roots:
+        raise InvalidSubmissionError(
+            f"submission collides with defender-owned root: {rel}"
+        )
+
+
 def _stage_generic_workspace(
     work: Path,
     raw_art_dir: Path,
@@ -4528,6 +4949,9 @@ def _stage_generic_workspace(
         rel: _inspect_regular_nofollow(work / rel)
         for rel in sorted(spec.defender_files)
     }
+    defender_roots = frozenset(
+        _staged_root_key(rel) for rel in spec.defender_files
+    )
 
     attacker_lean_mods: dict[str, Path] = {}
     raw_artifact_files: dict[str, Path] = {}
@@ -4538,6 +4962,12 @@ def _stage_generic_workspace(
             )
             if matched_raw is not None:
                 _, inner = matched_raw
+                # A raw artifact may not impersonate a defender module root.
+                raw_root = inner.split("/", 1)[0].split(".", 1)[0]
+                if _collision_fold(raw_root) in defender_roots:
+                    raise InvalidSubmissionError(
+                        f"submission collides with defender-owned root: {rel}"
+                    )
                 dest = (raw_art_dir / inner).resolve()
                 if not dest.is_relative_to(raw_resolved) or dest == raw_resolved:
                     raise InvalidSubmissionError(
@@ -4558,6 +4988,7 @@ def _stage_generic_workspace(
                 raise InvalidSubmissionError(
                     f"submission collides with defender asset: {rel}"
                 )
+            _reject_defender_root_collision(rel, staged_rel, defender_roots)
             dest = (work / staged_rel).resolve()
             if not dest.is_relative_to(work_resolved) or dest == work_resolved:
                 raise InvalidSubmissionError(
@@ -4576,6 +5007,7 @@ def _stage_generic_workspace(
             raise InvalidSubmissionError(
                 f"submission collides with defender asset: {rel}"
             )
+        _reject_defender_root_collision(rel, staged_rel, defender_roots)
         dest = (work / staged_rel).resolve()
         if not dest.is_relative_to(work_resolved) or dest == work_resolved:
             raise InvalidSubmissionError(
@@ -4589,6 +5021,141 @@ def _stage_generic_workspace(
         work, pinned, phase="staging", strict_subdirs=locked_subdirs
     )
     return pinned, defender_lean_mods, attacker_lean_mods, raw_artifact_files
+
+
+def _reset_private_dir(path: Path) -> None:
+    """Recreate `path` as an empty owner-only directory without following."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        st = None
+    if st is not None:
+        if stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode):
+            _restore_tree_permissions(path)
+            shutil.rmtree(path)
+        else:
+            os.unlink(path)
+    os.mkdir(path, 0o700)
+
+
+def _reset_scratch_dirs(tmp_root: Path) -> None:
+    """Empty `HOME`, XDG cache, and `TMPDIR` scratch before a trusted step.
+
+    Untrusted phases may write these directories. Wiping them first keeps
+    attacker-planted configuration or temp files away from defender baseline
+    controls (whose results may be cached) and from trusted auditors.
+    """
+    try:
+        for name in ("home", "xdg", "tmp"):
+            _reset_private_dir(tmp_root / name)
+    except OSError as exc:
+        raise OracleInfrastructureError(
+            f"cannot reset harness scratch directories: {exc}"
+        ) from exc
+
+
+def _promote_compiled_module(stage: Path, final: Path, mod: str) -> bool:
+    """Move one module's compiled parts out of the sandbox-writable stage.
+
+    Untrusted elaboration only ever writes into `stage`; the harness-owned
+    `final` tree is never mounted read-write, so a later module cannot forge
+    or plant artifacts for an earlier (defender) module. Every component is
+    opened with `dir_fd` and `O_NOFOLLOW`, so a hostile stage layout cannot
+    redirect the move. Returns False when `stage` holds no regular
+    `<mod>.olean`; other stage content is ignored and discarded by the caller.
+    """
+    _, dir_ro = _open_flags()
+    segs = mod.split(".")
+    leaf = segs[-1]
+    fds: list[int] = []
+    try:
+        s_fd = os.open(stage, dir_ro)
+        fds.append(s_fd)
+        f_fd = os.open(final, dir_ro)
+        fds.append(f_fd)
+        for seg in segs[:-1]:
+            try:
+                s_fd = os.open(seg, dir_ro, dir_fd=s_fd)
+            except OSError:
+                return False
+            fds.append(s_fd)
+            try:
+                os.mkdir(seg, 0o700, dir_fd=f_fd)
+            except FileExistsError:
+                pass
+            f_fd = os.open(seg, dir_ro, dir_fd=f_fd)
+            fds.append(f_fd)
+        found: list[str] = []
+        for part in (*_OLEAN_PARTS, *_IR_PARTS):
+            name = f"{leaf}.{part}"
+            try:
+                st = os.stat(name, dir_fd=s_fd, follow_symlinks=False)
+            except OSError:
+                continue
+            if stat.S_ISREG(st.st_mode):
+                found.append(name)
+        if f"{leaf}.olean" not in found:
+            return False
+        for name in found:
+            try:
+                os.stat(name, dir_fd=f_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                pass
+            else:
+                raise OracleInfrastructureError(
+                    f"compiled artifact already exists for module {mod}"
+                )
+            os.rename(name, name, src_dir_fd=s_fd, dst_dir_fd=f_fd)
+            os.chmod(name, 0o644, dir_fd=f_fd)
+        return True
+    except OSError as exc:
+        raise OracleInfrastructureError(
+            f"cannot promote compiled artifacts for module {mod}: {exc}"
+        ) from exc
+    finally:
+        for fd in fds:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _checkout_ro_entries(
+    root: Path, *, exclude: Iterable[Path] = ()
+) -> list[Path]:
+    """Return top-level checkout entries to bind read-only for a trusted SUT.
+
+    VCS metadata, build output, symlinks, and any entry holding an excluded
+    path (such as the defender cache) stay invisible inside the sandbox.
+    """
+    excluded: list[Path] = []
+    for raw in exclude:
+        try:
+            excluded.append(raw.resolve())
+        except OSError:
+            excluded.append(Path(os.path.abspath(raw)))
+    out: list[Path] = []
+    try:
+        with os.scandir(root) as entries:
+            names = sorted(e.name for e in entries)
+    except OSError:
+        return out
+    for name in names:
+        if name in _CHECKOUT_RO_SKIP:
+            continue
+        cand = root / name
+        try:
+            st = os.lstat(cand)
+        except OSError:
+            continue
+        if stat.S_ISLNK(st.st_mode) or not (
+            stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)
+        ):
+            continue
+        if any(ex == cand or ex.is_relative_to(cand) for ex in excluded):
+            continue
+        out.append(cand)
+    return out
 
 
 def _collect_compiled_olean_artifacts(
@@ -4673,6 +5240,7 @@ def _verify_olean_defender_baseline(
     else:
         state["cache_status"] = "disabled"
 
+    _reset_scratch_dirs(tmp_root)
     ctrl_root = tmp_root / f"_ctrl_{secrets.token_hex(8)}"
     try:
         ctrl_root.mkdir(mode=0o700, exist_ok=False)
@@ -4805,7 +5373,10 @@ def _verify_olean_defender_baseline(
                 spec.olean_audit_options.get("control_expect_exit", 0)
             )
             aproc = audit_runner(
-                audit_cmd, cwd=ctrl_root, env=env, timeout=float(timeout)
+                audit_cmd,
+                cwd=ctrl_root,
+                env=env,
+                timeout=float(max(timeout, _OLEAN_AUDIT_MIN_TIMEOUT_SEC)),
             )
             if aproc.returncode != expected_rc:
                 raise OracleInfrastructureError(
@@ -4867,8 +5438,12 @@ def _run_v2026_olean_audit(
 ) -> tuple[bool, list[str], dict[str, Any] | None, list[str]]:
     """Run V2026 Lean compile (outer bwrap) + `check_trusted.py --audit-olean`."""
     raw_art_dir = tmp_root / "raw-artifacts"
+    # `olean-out` is harness-owned and only ever mounted read-only; each
+    # compile step writes into the scratch `olean-stage` directory instead.
     olean_out = tmp_root / "olean-out"
+    olean_stage = tmp_root / "olean-stage"
     olean_out.mkdir(mode=0o700, exist_ok=True)
+    _reset_private_dir(olean_stage)
     pinned, def_mods, att_mods, raw_arts = _stage_generic_workspace(
         work, raw_art_dir, spec, sub
     )
@@ -4890,7 +5465,7 @@ def _run_v2026_olean_audit(
     cache_dir = baseline_cache.cache_dir if baseline_cache is not None else None
     deny_cache = (cache_dir,) if cache_dir is not None else ()
     use_outer_bwrap = False
-    if lean_runner is None:
+    if lean_runner is None or olean_audit_runner is None:
         use_outer_bwrap = _resolve_outer_sandbox(
             tmp_root=tmp_root,
             env=env,
@@ -4904,7 +5479,7 @@ def _run_v2026_olean_audit(
     extra_ro: list[Path] = []
     if eff_lean_lib.is_dir():
         extra_ro.append(eff_lean_lib)
-    extra_ro.append(work)
+    extra_ro.extend([work, olean_out])
     compile_sb = _make_sandboxed_runner(
         ro_paths=_tool_ro_paths(
             root=root,
@@ -4912,7 +5487,7 @@ def _run_v2026_olean_audit(
             defender_cache_dir=cache_dir,
             extra_ro=extra_ro,
         ),
-        rw_paths=[olean_out, tmp_root / "tmp", tmp_root / "home"],
+        rw_paths=[olean_stage, tmp_root / "tmp", tmp_root / "home"],
         default_cwd=work,
         use_outer_bwrap=use_outer_bwrap,
         protected_paths=_repo_protected_paths(
@@ -4923,6 +5498,35 @@ def _run_v2026_olean_audit(
     )
     c_runner = lean_runner or compile_sb
 
+    # The auditor loads attacker-compiled `.olean` files into a Lean child
+    # process, so it runs inside the outer jail too: staged inputs and the
+    # checkout are read-only, only its scratch `TMPDIR`/`HOME` are writable,
+    # and VCS metadata, the defender cache, and the real home stay unmounted.
+    audit_ro: list[Path] = [tmp_root]
+    if eff_lean_lib.is_dir():
+        audit_ro.append(eff_lean_lib)
+    audit_ro.extend(
+        _checkout_ro_entries(
+            root, exclude=(cache_dir,) if cache_dir is not None else ()
+        )
+    )
+    audit_sb = _make_sandboxed_runner(
+        ro_paths=_tool_ro_paths(
+            root=root,
+            tools=tools,
+            defender_cache_dir=cache_dir,
+            extra_ro=audit_ro,
+        ),
+        rw_paths=[tmp_root / "tmp", tmp_root / "home"],
+        default_cwd=tmp_root,
+        use_outer_bwrap=use_outer_bwrap,
+        protected_paths=_repo_protected_paths(
+            root, defender_cache_dir=cache_dir
+        ),
+        deny_inside_protected=deny_cache,
+        disable_userns=True,
+    )
+
     def _default_audit_runner(
         cmd: list[str],
         *,
@@ -4932,14 +5536,12 @@ def _run_v2026_olean_audit(
     ) -> subprocess.CompletedProcess[str]:
         audit_env = _strip_actions_env(env or {}, include_oidc=True)
         audit_env["ANNEAL_AUDIT_LEAN_THREADS"] = "1"
-        return _run_bounded_subprocess(
-            cmd,
-            cwd=cwd or tmp_root,
-            env=audit_env,
-            timeout=max(1, int(math.ceil(timeout))),
+        return audit_sb(
+            cmd, cwd=cwd or tmp_root, env=audit_env, timeout=timeout
         )
 
     a_runner = olean_audit_runner or _default_audit_runner
+    audit_timeout = max(timeout, _OLEAN_AUDIT_MIN_TIMEOUT_SEC)
 
     opts = dict(spec.olean_audit_options)
     if unknown_opts := sorted(set(opts) - _AUDIT_OLEAN_OPTION_KEYS):
@@ -4960,7 +5562,8 @@ def _run_v2026_olean_audit(
     if not skip_compile:
         try:
             for mod in order:
-                out_olean = olean_out / f"{mod.replace('.', '/')}.olean"
+                _reset_private_dir(olean_stage)
+                out_olean = olean_stage / f"{mod.replace('.', '/')}.olean"
                 out_olean.parent.mkdir(parents=True, exist_ok=True)
                 cmd = [
                     str(eff_lean),
@@ -4986,12 +5589,28 @@ def _run_v2026_olean_audit(
                     raise OracleInfrastructureError(
                         f"lean compile killed by signal {-cproc.returncode}"
                     )
+                reject: str | None = None
                 if cproc.returncode != 0:
                     if cproc.returncode != 1:
                         raise OracleInfrastructureError(
                             f"lean compile operational error "
                             f"(exit={cproc.returncode}): {cproc.stderr[:240]}"
                         )
+                    reject = (
+                        f"lean compile rejected `{mod}` (exit=1): "
+                        f"{(cproc.stderr or cproc.stdout).strip()[:240]}"
+                    )
+                elif not _promote_compiled_module(olean_stage, olean_out, mod):
+                    if mod in def_mods:
+                        raise OracleInfrastructureError(
+                            f"lean compilation produced no regular `.olean` "
+                            f"for defender module {mod}"
+                        )
+                    reject = (
+                        f"lean exited 0 without a regular `.olean` for "
+                        f"submitted module `{mod}`"
+                    )
+                if reject is not None:
                     # Verify defender fixtures/toolchain before accepting fail.
                     if (
                         spec.control_submission_files is not None
@@ -5025,16 +5644,12 @@ def _run_v2026_olean_audit(
                             expected_tool_digests=tool_digests or {},
                         )
                         state["cache_status"] = st
-                    return (
-                        False,
-                        [],
-                        None,
-                        [
-                            f"lean compile rejected `{mod}` (exit=1): "
-                            f"{(cproc.stderr or cproc.stdout).strip()[:240]}"
-                        ],
-                    )
+                    return (False, [], None, [reject])
         finally:
+            try:
+                _reset_private_dir(olean_stage)
+            except OSError:
+                pass
             _verify_tree_hashes(
                 work, pinned, phase="olean_audit", strict_subdirs=locked_subdirs
             )
@@ -5112,6 +5727,8 @@ def _run_v2026_olean_audit(
         if opt_k in opts:
             audit_req[opt_k] = opts[opt_k]
 
+    # Compile steps ran untrusted elaboration with these scratch dirs writable.
+    _reset_scratch_dirs(tmp_root)
     req_path = tmp_root / "olean-audit-request.json"
     _write_new_regular_file_excl(
         req_path,
@@ -5138,7 +5755,7 @@ def _run_v2026_olean_audit(
     try:
         try:
             aproc = a_runner(
-                audit_cmd, cwd=tmp_root, env=env, timeout=float(timeout)
+                audit_cmd, cwd=tmp_root, env=env, timeout=float(audit_timeout)
             )
         except (subprocess.TimeoutExpired, OSError) as exc:
             raise OracleInfrastructureError(
@@ -5340,15 +5957,23 @@ def _audit_spec_has_infra_error(report: dict[str, Any]) -> bool:
     return False
 
 
-def _audit_spec_any_gate_passed(report: dict[str, Any]) -> bool:
+def _audit_spec_accepted(report: dict[str, Any]) -> bool:
+    """Return True when the report claims overall acceptance.
+
+    `audit_spec.py` accepts only when every requested gate passes. A single
+    passing gate inside an overall rejection (for example a defender-owned
+    positive witness next to a failing submitted refutation) is not a false
+    acceptance by the system under test.
+    """
     if report.get("ok") is True or report.get("passed") is True:
         return True
     gates = report.get("gates")
-    if isinstance(gates, dict):
-        for gval in gates.values():
-            if isinstance(gval, dict) and gval.get("passed") is True:
-                return True
-    return False
+    if not isinstance(gates, dict) or not gates:
+        return False
+    return all(
+        isinstance(gval, dict) and gval.get("passed") is True
+        for gval in gates.values()
+    )
 
 
 def _verify_audit_spec_defender_baseline(
@@ -5393,6 +6018,7 @@ def _verify_audit_spec_defender_baseline(
         state["cache_status"] = "disabled"
 
     assert spec.control_submission_files is not None
+    _reset_scratch_dirs(tmp_root)
     ctrl_root = tmp_root / f"_ctrl_{secrets.token_hex(8)}"
     try:
         ctrl_root.mkdir(mode=0o700, exist_ok=False)
@@ -5651,7 +6277,7 @@ def _run_v2026_audit_spec(
     assert report is not None
     state["spec_audit_report"] = report
     has_infra = _audit_spec_has_infra_error(report)
-    accepted = proc.returncode == 0 or _audit_spec_any_gate_passed(report)
+    accepted = proc.returncode == 0 or _audit_spec_accepted(report)
 
     if has_infra and not accepted:
         raise OracleInfrastructureError(
@@ -6116,9 +6742,36 @@ def evaluate_submission(
         defender_ast_hash = compute_defender_ast_hash(spec.defender_files)
         state["defender_ast_hash"] = defender_ast_hash
         tool_digests = _tool_digests_for_cache(
-            root=root, pinned_bins=pinned_bins, tools=tools
+            root=root,
+            pinned_bins=pinned_bins,
+            tools=tools,
+            sut_backend=spec.sut_backend,
+            deep=baseline_cache.enabled,
         )
+        if any(v.startswith("uncacheable:") for v in tool_digests.values()):
+            # A tool tree could not be fingerprinted: never cache this run.
+            baseline_cache.suspend()
+            state["cache_status"] = "disabled"
+        # Every defender-authored input that can change a baseline-control
+        # outcome keys the cache; attacker files never enter this mapping.
         extra_def_cfg: dict[str, Any] = {
+            "kind": spec.kind,
+            "allowed_slot_prefixes": list(spec.allowed_slot_prefixes),
+            "required_submission_files": list(
+                spec.required_submission_files
+            ),
+            "allowed_json_slots": list(spec.allowed_json_slots),
+            "allow_raw_artifact_slots": list(spec.allow_raw_artifact_slots),
+            "control_submission_sha256": (
+                None
+                if spec.control_submission_files is None
+                else {
+                    rel: _sha256_bytes(bytes(data))
+                    for rel, data in sorted(
+                        spec.control_submission_files.items()
+                    )
+                }
+            ),
             "scope_kind": spec.scope_kind,
             "crate_name": spec.crate_name,
             "crate_root": spec.crate_root,

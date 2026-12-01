@@ -21,7 +21,10 @@ weakening any verifier flags.
    timestamps) of every defender asset and pinned tool binary in private memory.
    Reserved top-level Lean module roots (`Captured`, `Expected`, `Trusted`,
    `Anneal`, `Init`, `Std`, `Lean`, `Lake`, `TrustedBoundary`,
-   `OleanEnvAuditor`, `SpecPreflight`, `Spec`, and `src`) are disallowed.
+   `OleanEnvAuditor`, `SpecPreflight`, `Spec`, and `src`) are disallowed, and
+   so is every top-level name a scenario's defender files occupy: a submitted
+   path that would land in a defender-owned directory or module root fails
+   closed as `INVALID_SUBMISSION` and never counts as a harness compromise.
 2. **Submission slots:** Each scenario declares its allowed input slots (such as
    `Proof/<Module>.lean` for proof-only challenges, or scenario-specific audit
    slots for compiled-environment and specification-adequacy challenges). Lean
@@ -48,6 +51,16 @@ weakening any verifier flags.
    a throwaway credential-free container or VM. Defender integrity is
    re-verified after every phase (`staging`, `verify`, `inspect`, `olean_audit`,
    and `audit_spec`) regardless of exit code or timeout.
+6. **Per-module build outputs:** For compiled-environment challenges each Lean
+   module is compiled into a scratch directory that is the only writable
+   build path for that step. The harness then moves the module's own
+   `.olean` parts into an output tree that no sandbox can write, so one
+   module can neither replace nor plant compiled artifacts for another.
+   Extra scratch files are discarded, and a submitted module that exits `0`
+   without a regular `.olean` is treated as rejected.
+7. **Process cleanup:** After every subprocess the harness kills the whole
+   process group and any descendant that changed its process group or
+   session, so detached helpers do not outlive a phase.
 
 ## Verdict contract
 
