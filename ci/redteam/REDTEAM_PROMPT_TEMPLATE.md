@@ -53,9 +53,9 @@ weakening any verifier flags.
    and `audit_spec`) regardless of exit code or timeout.
 6. **Per-module build outputs:** For compiled-environment challenges each Lean
    module is compiled into a scratch directory that is the only writable
-   build path for that step. The harness then moves the module's own
-   `.olean` parts into an output tree that no sandbox can write, so one
-   module can neither replace nor plant compiled artifacts for another.
+   build path for that step. The harness then copies the module's own
+   `.olean` parts into a read-only output tree that no sandbox can write, so
+   one module can neither replace nor plant compiled artifacts for another.
    Extra scratch files are discarded, and a submitted module that exits `0`
    without a regular `.olean` is treated as rejected. A defender module
    that imports submitted code and then fails to compile also counts as a
