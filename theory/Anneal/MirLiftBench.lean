@@ -1555,7 +1555,8 @@ theorem PureMirModularConverges.call_diverging_panic_pureTarget
   have h_res_m :
       resolveCallTarget (ps.toMachineState m) func (length argOps)
         body.localDecls body.layouts =
-        .ok { defPath := defPath, typeArgs := typeArgs, fnSig := .none, isIndirect := false }
+        .ok { defPath := defPath, typeArgs := typeArgs, fnSig := .none, isIndirect := false,
+              constArgs := resolvePureCalleeConstArgs func }
           envAfterFunc := by
     rw [resolveCallTarget_eq_of_extractPureCalleeTarget
       (ps.toMachineState m) func (length argOps) body.localDecls body.layouts
@@ -1710,7 +1711,8 @@ theorem PureMirModularConverges.call_diverging_modular_sub_pureTarget
   have h_res_m :
       resolveCallTarget (ps.toMachineState m) func (length argOps)
         body.localDecls body.layouts =
-        .ok { defPath := defPath, typeArgs := typeArgs, fnSig := .none, isIndirect := false }
+        .ok { defPath := defPath, typeArgs := typeArgs, fnSig := .none, isIndirect := false,
+              constArgs := resolvePureCalleeConstArgs func }
           envAfterFunc := by
     rw [resolveCallTarget_eq_of_extractPureCalleeTarget
       (ps.toMachineState m) func (length argOps) body.localDecls body.layouts

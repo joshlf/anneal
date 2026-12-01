@@ -522,16 +522,18 @@ private theorem evalAtomicStackOp_isStmtNode
           dsimp only
           cases atomicValuesEq? ptrBytes oldVal expected with
           | none => exact Or.inr (Or.inr rfl)
-          | some false => exact writeAtomicIntrinsicReturn_isStmtNode ..
-          | some true =>
-            dsimp only
-            cases atomicWriteBorrows? borrows₁ s.memory.activeProtectors dstPtr.tag with
-            | none => exact Or.inr (Or.inl ⟨_, rfl⟩)
-            | some borrows₂ =>
-              cases weak with
-              | true => exact Or.inr (Or.inr rfl)
-              | false =>
-                exact h_store borrows₂ newVal (.aggregate 0 (oldVal :: .scalar ⟨1, 1⟩ :: .nil))
+          | some eqBool =>
+            cases eqBool with
+            | false => exact writeAtomicIntrinsicReturn_isStmtNode ..
+            | true =>
+              dsimp only
+              cases atomicWriteBorrows? borrows₁ s.memory.activeProtectors dstPtr.tag with
+              | none => exact Or.inr (Or.inl ⟨_, rfl⟩)
+              | some borrows₂ =>
+                cases weak with
+                | true => exact Or.inr (Or.inr rfl)
+                | false =>
+                  exact h_store borrows₂ newVal (.aggregate 0 (oldVal :: .scalar ⟨1, 1⟩ :: .nil))
 
 theorem evalAtomicIntrinsicCall_isStmtNode
     (kind : RustIntrinsicKind) (s : MachineState)
@@ -798,20 +800,22 @@ private theorem evalAtomicStackOp_pushBaseStack_nil
           dsimp only
           cases atomicValuesEq? ptrBytes oldVal expected with
           | none => rfl
-          | some false =>
-            exact writeAtomicIntrinsicReturn_pushBaseStack calleeBody []
-              { s with memory := { s.memory with borrows := borrows₁ } }
-              locals' destination targetBb (.aggregate 0 (oldVal :: .scalar ⟨0, 1⟩ :: .nil))
-              bodyLocalDecls bodyLayouts (Or.inl rfl)
-          | some true =>
-            dsimp only
-            cases atomicWriteBorrows? borrows₁ s.memory.activeProtectors dstPtr.tag with
-            | none => rfl
-            | some borrows₂ =>
-              cases weak with
-              | true => rfl
-              | false =>
-                exact h_store borrows₂ newVal (.aggregate 0 (oldVal :: .scalar ⟨1, 1⟩ :: .nil))
+          | some eqBool =>
+            cases eqBool with
+            | false =>
+              exact writeAtomicIntrinsicReturn_pushBaseStack calleeBody []
+                { s with memory := { s.memory with borrows := borrows₁ } }
+                locals' destination targetBb (.aggregate 0 (oldVal :: .scalar ⟨0, 1⟩ :: .nil))
+                bodyLocalDecls bodyLayouts (Or.inl rfl)
+            | true =>
+              dsimp only
+              cases atomicWriteBorrows? borrows₁ s.memory.activeProtectors dstPtr.tag with
+              | none => rfl
+              | some borrows₂ =>
+                cases weak with
+                | true => rfl
+                | false =>
+                  exact h_store borrows₂ newVal (.aggregate 0 (oldVal :: .scalar ⟨1, 1⟩ :: .nil))
 
 private theorem evalAtomicIntrinsicCall_pushBaseStack
     (calleeBody : CapturedMir) (baseStack : List SavedCallerFrame)
@@ -1039,7 +1043,7 @@ theorem evalDirectRustIntrinsic?_nonSelect
     | exact False.elim (h_ne rfl)
     | exact False.elim (h_nc rfl)
     | exact False.elim (h_nw rfl)
-    | exact False.elim (Bool.true_ne_false h_na)
+    | exact False.elim (Bool.false_ne_true h_na.symm)
     | rfl
 
 theorem evalDirectRustIntrinsic?_atomic
@@ -1220,6 +1224,7 @@ theorem evalDirectRustIntrinsic?_pushBaseStack_of_noCallWP
                         (constEvalSelectTupleArgOps (selectTupleTyOpt target.typeArgs))
                         unpackedArgs locals' destination targetBb (Q := Q) (P := P)
                     cases rtKind <;>
+                      dsimp only [evalInlineIntrinsicCall, isAtomicIntrinsicKind] <;>
                       first
                       | (intro h_st; exact False.elim h_st)
                       | (intro h_st
@@ -3913,17 +3918,19 @@ private theorem evalAtomicStackOp_ne_nil
           dsimp only
           cases atomicValuesEq? ptrBytes oldVal expected with
           | none => exact sn_unsup
-          | some false => exact writeAtomicIntrinsicReturn_ne_nil hb₁
-          | some true =>
-            dsimp only
-            cases h_wr : atomicWriteBorrows? borrows₁ s.memory.activeProtectors dstPtr.tag with
-            | none => exact sn_fail
-            | some borrows₂ =>
-              have hb₂ := atomicWriteBorrows?_ne_nil hb₁ h_wr
-              cases weak with
-              | true => exact sn_unsup
-              | false =>
-                exact h_store borrows₂ hb₂ newVal (.aggregate 0 (oldVal :: .scalar ⟨1, 1⟩ :: .nil))
+          | some eqBool =>
+            cases eqBool with
+            | false => exact writeAtomicIntrinsicReturn_ne_nil hb₁
+            | true =>
+              dsimp only
+              cases h_wr : atomicWriteBorrows? borrows₁ s.memory.activeProtectors dstPtr.tag with
+              | none => exact sn_fail
+              | some borrows₂ =>
+                have hb₂ := atomicWriteBorrows?_ne_nil hb₁ h_wr
+                cases weak with
+                | true => exact sn_unsup
+                | false =>
+                  exact h_store borrows₂ hb₂ newVal (.aggregate 0 (oldVal :: .scalar ⟨1, 1⟩ :: .nil))
 
 private theorem evalAtomicIntrinsicCall_ne_nil
     {kind : RustIntrinsicKind} {s : MachineState}
@@ -4059,6 +4066,7 @@ private theorem evalDirectRustIntrinsic?_borrows_ne_nil_of_noCallWP
                         (constEvalSelectTupleArgOps (selectTupleTyOpt target.typeArgs))
                         unpackedArgs locals' destination targetBb (Q := Q) (P := P) h_ne
                     cases rtKind <;>
+                      dsimp only [evalInlineIntrinsicCall, isAtomicIntrinsicKind] <;>
                       first
                       | (intro h_st; exact False.elim h_st)
                       | exact h_at _ _
@@ -5532,6 +5540,7 @@ theorem extCallAbortsProp_evalDirectRustIntrinsic?
                         (constEvalSelectTupleArgOps (selectTupleTyOpt target.typeArgs))
                         unpackedArgs locals' destination targetBb
                     cases rtKind <;>
+                      dsimp only [evalInlineIntrinsicCall, isAtomicIntrinsicKind] <;>
                       first
                       | trivial
                       | exact h_at _ _
@@ -11301,6 +11310,7 @@ private theorem evalDirectRustIntrinsic?_ne_ret_normal
                         (constEvalSelectTupleArgOps (selectTupleTyOpt target.typeArgs))
                         unpackedArgs locals' destination targetBb v mOut
                     cases rtKind <;>
+                      dsimp only [evalInlineIntrinsicCall, isAtomicIntrinsicKind] <;>
                       first
                       | rintro ⟨⟩
                       | exact h_at _ _

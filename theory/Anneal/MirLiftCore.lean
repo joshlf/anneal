@@ -1775,7 +1775,8 @@ theorem resolveCallTarget_of_extractCallee (s : MachineState) (func : Operand)
         { defPath := defPath
           typeArgs := typeArgs
           fnSig := none
-          isIndirect := false }
+          isIndirect := false
+          constArgs := extractCalleeConstArgs func }
         s.frame.locals := by
   have h_path : extractCalleeDefPath? func = some defPath := by
     unfold extractCallee? at h_callee
@@ -1923,7 +1924,7 @@ theorem LiftTerminator.evalNodeWP_of {body cur : CapturedMir}
       evalTerminatorSymTree_call_inlined_of_calleeCtx
         (PureState.toMachineState { bb := bbIdx, stmtIdx := stmtIdx, env := env } mem)
         func argOps destination targetBb unwind span cur _ env argVals env' calleeBody
-        h_res h_args h_ctx (checkCalleeTargetCompatible_direct _ _ _ _ _)
+        h_res h_args h_ctx rfl
     rw [← evalTerminatorSymTree_eval, h_tree]
     exact h_next
   | callFnItem h_const h_func h_zst h_target h_args h_ctx h_next =>
@@ -1991,7 +1992,7 @@ theorem LiftTerminator.evalNodeWP_of {body cur : CapturedMir}
       evalTerminatorSymTree_tailCall_inlined_of_calleeCtx
         (PureState.toMachineState { bb := bbIdx, stmtIdx := stmtIdx, env := env } mem)
         func argOps span cur _ env argVals env' calleeBody h_res h_args h_ctx
-        (checkCalleeTargetCompatible_direct _ _ _ _ _) h_noDealloc
+        rfl h_noDealloc
     rw [← evalTerminatorSymTree_eval, h_tree]
     exact h_next
   | tailCallFnItem h_const h_func h_zst h_target h_args h_ctx h_noDealloc h_next =>
@@ -2473,7 +2474,8 @@ theorem PureMirModularConverges.call_poly_external_spec_pureTarget
   have h_rt := resolvePureCalleeTarget_ok_target h_res_pure
   subst h_rt
   refine PureMirModularConverges.call_modular_resolved
-    (resolvedTarget := { defPath := targetDefPath, typeArgs := expectedTypeArgs, fnSig := .none, isIndirect := false })
+    (resolvedTarget := { defPath := targetDefPath, typeArgs := expectedTypeArgs, fnSig := .none, isIndirect := false,
+      constArgs := resolvePureCalleeConstArgs func })
     h_sub h_phase h_bb h_end h_term h_dst_pure h_args_pure
     (fun m _ => by
       rw [resolveCallTarget_eq_of_extractPureCalleeTarget
@@ -2566,7 +2568,8 @@ theorem PureMirModularConverges.call_intrinsic_pureTarget
   have h_rt := resolvePureCalleeTarget_ok_target h_res_pure
   subst h_rt
   refine PureMirModularConverges.call_modular_resolved
-    (resolvedTarget := { defPath := defPath, typeArgs := typeArgs, fnSig := .none, isIndirect := false })
+    (resolvedTarget := { defPath := defPath, typeArgs := typeArgs, fnSig := .none, isIndirect := false,
+      constArgs := resolvePureCalleeConstArgs func })
     (calleePost := (· = retVal))
     h_sub h_phase h_bb h_end h_term h_dst_pure h_args_pure
     (fun m _ => by
@@ -2653,7 +2656,8 @@ theorem PureMirModularConverges.call_exact_div_pureTarget
     have h_res_m :
         resolveCallTarget (ps.toMachineState m) func (length argOps)
           body.localDecls body.layouts =
-          .ok { defPath := defPath, typeArgs := typeArgs, fnSig := .none, isIndirect := false }
+          .ok { defPath := defPath, typeArgs := typeArgs, fnSig := .none, isIndirect := false,
+                constArgs := resolvePureCalleeConstArgs func }
             envAfterFunc := by
       rw [resolveCallTarget_eq_of_extractPureCalleeTarget
         (ps.toMachineState m) func (length argOps)
@@ -2687,7 +2691,15 @@ theorem PureMirModularConverges.call_exact_div_pureTarget
       dsimp only [isDirectExactDivTarget]
       rw [h_exact_path]
       dsimp only
-      rw [h_signed]
+      have h_signed' :
+          resolveIntrinsicIsSigned
+            { defPath := defPath
+              typeArgs := typeArgs
+              fnSig := .none
+              isIndirect := false
+              constArgs := resolvePureCalleeConstArgs func }
+            body.localDecls body.layouts argOps = some isSigned := h_signed
+      rw [h_signed']
       dsimp only
       rw [h_div]
       dsimp only
@@ -2912,7 +2924,8 @@ theorem PureMirModularConverges.tailCall_poly_external_spec_pureTarget
   exact PureMirModularConverges.tailCall_modular_resolved
     (subContract := polyExternalSpecCallContract targetDefPath expectedTypeArgs
       sidecarBody extraPre extraPost)
-    (resolvedTarget := { defPath := targetDefPath, typeArgs := expectedTypeArgs, fnSig := .none, isIndirect := false })
+    (resolvedTarget := { defPath := targetDefPath, typeArgs := expectedTypeArgs, fnSig := .none, isIndirect := false,
+      constArgs := resolvePureCalleeConstArgs func })
     h_sub
     h_phase h_bb h_end h_term h_args_pure
     (fun m _ => by
@@ -2983,7 +2996,8 @@ theorem PureMirModularConverges.tailCall_intrinsic_pureTarget
   subst h_rt
   exact PureMirModularConverges.tailCall_modular_resolved
     (subContract := pureRustIntrinsicContract pointerBytes ubChecksEnabled rtEval)
-    (resolvedTarget := { defPath := defPath, typeArgs := typeArgs, fnSig := .none, isIndirect := false })
+    (resolvedTarget := { defPath := defPath, typeArgs := typeArgs, fnSig := .none, isIndirect := false,
+      constArgs := resolvePureCalleeConstArgs func })
     h_sub
     h_phase h_bb h_end h_term h_args_pure
     (fun m _ => by
@@ -8535,29 +8549,41 @@ private def ccEvalAssignDst
             localDecls layouts locals₁ mem₁.borrows dst restProj mem₁.callStack
         MirStepNode.step (advanceStmt s locals₂ { mem₁ with borrows := borrows' })
     | .ub =>
-      match mem₁.callStack with
-      | .nil =>
-        match mem₁.callerLocals with
-        | .nil => MirStepNode.fail .ub
+      match
+        zeroSizedNonBorrowDerefWriteOk
+          locals₁
+          mem₁.borrows
+          mem₁.globals
+          dst
+          val
+          localDecls
+          layouts
+      with
+      | true => MirStepNode.step (advanceStmt s locals₁ mem₁)
+      | false =>
+        match mem₁.callStack with
+        | .nil =>
+          match mem₁.callerLocals with
+          | .nil => MirStepNode.fail .ub
+          | _ :: _ =>
+            match
+              evalCallerPlaceWrite
+                locals₁ mem₁.callerLocals mem₁.borrows dst val mem₁.activeProtectors
+            with
+            | .ok callerLocals' =>
+              match derefWriteTreeUB locals₁ mem₁.borrows dst with
+              | true => MirStepNode.fail .ub
+              | false =>
+                let borrows' :=
+                  invalidateDerefWriteBorrows
+                    locals₁ mem₁.borrows dst restProj mem₁.callerLocals
+                MirStepNode.step
+                  (advanceStmt s locals₁
+                    { mem₁ with borrows := borrows', callerLocals := callerLocals' })
+            | .ub => MirStepNode.fail .ub
+            | .unsupported => MirStepNode.unsupported
         | _ :: _ =>
-          match
-            evalCallerPlaceWrite
-              locals₁ mem₁.callerLocals mem₁.borrows dst val mem₁.activeProtectors
-          with
-          | .ok callerLocals' =>
-            match derefWriteTreeUB locals₁ mem₁.borrows dst with
-            | true => MirStepNode.fail .ub
-            | false =>
-              let borrows' :=
-                invalidateDerefWriteBorrows
-                  locals₁ mem₁.borrows dst restProj mem₁.callerLocals
-              MirStepNode.step
-                (advanceStmt s locals₁
-                  { mem₁ with borrows := borrows', callerLocals := callerLocals' })
-          | .ub => MirStepNode.fail .ub
-          | .unsupported => MirStepNode.unsupported
-      | _ :: _ =>
-        evalForeignFrameDerefWrite s locals₁ mem₁ dst restProj val localDecls layouts
+          evalForeignFrameDerefWrite s locals₁ mem₁ dst restProj val localDecls layouts
     | .unsupported => MirStepNode.unsupported
   | .opaqueCast _ :: _, .nil =>
     match get? locals₁ dst.local_ with
@@ -12165,6 +12191,565 @@ theorem evalWriteBytesCall_withCallees
       locals' destination targetBb,
     MirStepNode.mapMem_comp, MirStepNode.mapMem_comp, Memory.withCallees_comp_withCalleeCtx]
 
+/-- The caller write of `TerminatorKind.return_` commutes with `Memory.withCalleeCtx`. -/
+theorem writeReturnDestination_withCalleeCtx (c : CalleeEnv) (ac : Option CapturedMir)
+    (ti : List TraitImplEntry) (callerLocals : List LocalSlot) (mem : Memory) (dst : Place)
+    (retVal : Value) (localDecls : List LocalDecl) (layouts : LayoutTable) :
+    writeReturnDestination callerLocals (Memory.withCalleeCtx c ac ti mem) dst retVal localDecls
+        layouts =
+      FrameWriteResult.mapMem (Memory.withCalleeCtx c ac ti)
+        (writeReturnDestination callerLocals mem dst retVal localDecls layouts) := by
+  unfold writeReturnDestination
+  dsimp only [Memory.withCalleeCtx]
+  repeat' (first | rfl | split)
+  all_goals (
+    try simp only [foreignFrameDerefWrite_withCalleeCtx'] at *
+    try simp only [*, FrameWriteResult.mapMem] at *
+    try (simp at *; done)
+    try (simp only [FrameWriteResult.ok.injEq] at *
+         obtain ⟨h₁, h₂⟩ := ‹_ ∧ _›
+         subst_vars
+         rfl))
+
+private theorem writeAtomicIntrinsicReturn_stepCtxCB
+    (c : CalleeEnv) (ac : Option CapturedMir) (ti : List TraitImplEntry)
+    {cs : List SavedCallerFrame}
+    (s : MachineState) (locals' : List LocalSlot) (destination : Place)
+    (targetBb : BasicBlockIdx) (retVal : Value)
+    (bodyLocalDecls : List LocalDecl) (bodyLayouts : LayoutTable)
+    (hcs : CallerBodiesEq cs s.memory.callStack) :
+    StepCtxCB c ac ti cs
+      (writeAtomicIntrinsicReturn (MachineState.mapMem (Memory.withCalleeCtx c ac ti) s)
+        locals' destination targetBb retVal bodyLocalDecls bodyLayouts)
+      (writeAtomicIntrinsicReturn s locals' destination targetBb retVal
+        bodyLocalDecls bodyLayouts) := by
+  rcases destination with ⟨dLoc, dProj⟩
+  have h_bor : (Memory.withCalleeCtx c ac ti s.memory).borrows = s.memory.borrows := rfl
+  have h_gl : (Memory.withCalleeCtx c ac ti s.memory).globals = s.memory.globals := rfl
+  have h_main :
+      StepCtxCB c ac ti cs
+        (match FrameWriteResult.mapMem (Memory.withCalleeCtx c ac ti)
+            (writeReturnDestination locals' s.memory ⟨dLoc, dProj⟩ retVal
+              bodyLocalDecls bodyLayouts) with
+         | .ok updatedLocals mem' =>
+           MirStepNode.step {
+             frame := { s.frame with blockIdx := targetBb, stmtIdx := 0, locals := updatedLocals }
+             memory := mem'
+           }
+         | .ub =>
+           match dProj with
+           | .deref :: _ =>
+             match zeroSizedNonBorrowDerefWriteOk locals' s.memory.borrows s.memory.globals
+                     ⟨dLoc, dProj⟩ retVal bodyLocalDecls bodyLayouts with
+             | true =>
+               MirStepNode.step {
+                 frame := { s.frame with blockIdx := targetBb, stmtIdx := 0, locals := locals' }
+                 memory := Memory.withCalleeCtx c ac ti s.memory
+               }
+             | false => MirStepNode.fail .ub
+           | _ => MirStepNode.fail .ub
+         | .unsupported => MirStepNode.unsupported)
+        (match writeReturnDestination locals' s.memory ⟨dLoc, dProj⟩ retVal
+            bodyLocalDecls bodyLayouts with
+         | .ok updatedLocals mem' =>
+           MirStepNode.step {
+             frame := { s.frame with blockIdx := targetBb, stmtIdx := 0, locals := updatedLocals }
+             memory := mem'
+           }
+         | .ub =>
+           match dProj with
+           | .deref :: _ =>
+             match zeroSizedNonBorrowDerefWriteOk locals' s.memory.borrows s.memory.globals
+                     ⟨dLoc, dProj⟩ retVal bodyLocalDecls bodyLayouts with
+             | true =>
+               MirStepNode.step {
+                 frame := { s.frame with blockIdx := targetBb, stmtIdx := 0, locals := locals' }
+                 memory := s.memory
+               }
+             | false => MirStepNode.fail .ub
+           | _ => MirStepNode.fail .ub
+         | .unsupported => MirStepNode.unsupported) := by
+    cases hWr : writeReturnDestination locals' s.memory ⟨dLoc, dProj⟩ retVal
+        bodyLocalDecls bodyLayouts with
+    | ok updL mem' =>
+      exact stepCtxCB_mk rfl (hcs.trans (writeReturnDestination_callerBodies hWr))
+    | unsupported => exact stepCtxCB_unsupported
+    | ub =>
+      cases dProj with
+      | nil => exact stepCtxCB_fail
+      | cons hd tl =>
+        cases hd with
+        | deref =>
+          cases zeroSizedNonBorrowDerefWriteOk locals' s.memory.borrows s.memory.globals
+              ⟨dLoc, .deref :: tl⟩ retVal bodyLocalDecls bodyLayouts with
+          | true => exact stepCtxCB_mk rfl hcs
+          | false => exact stepCtxCB_fail
+        | _ => exact stepCtxCB_fail
+  unfold writeAtomicIntrinsicReturn
+  dsimp only [MachineState.mapMem]
+  rw [writeReturnDestination_withCalleeCtx, h_bor, h_gl]
+  cases dProj with
+  | nil =>
+    cases bodyLocalDecls with
+    | nil => exact h_main
+    | cons hd tl =>
+      dsimp only
+      cases validateValueForTy? bodyLayouts (placeTy (hd :: tl) bodyLayouts ⟨dLoc, []⟩) retVal with
+      | false => exact stepCtxCB_fail
+      | true => exact h_main
+  | cons _ _ => exact h_main
+
+private theorem evalAtomicGlobalOp_stepCtxCB
+    (c : CalleeEnv) (ac : Option CapturedMir) (ti : List TraitImplEntry)
+    (isRelaxedLoad : Bool) (op : AtomicMemOp) (cls : AtomicValueClass)
+    (sz ptrBytes : Nat) (elemTy : Ty) (s : MachineState)
+    (alloc : CapturedAllocation) (dstPtr : ProvenancePtr)
+    (bodyLocalDecls : List LocalDecl) (bodyLayouts : LayoutTable)
+    (locals' : List LocalSlot) (destination : Place) (targetBb : BasicBlockIdx) :
+    StepCtxCB c ac ti s.memory.callStack
+      (evalAtomicGlobalOp isRelaxedLoad op cls sz ptrBytes elemTy
+        (MachineState.mapMem (Memory.withCalleeCtx c ac ti) s) alloc dstPtr
+        bodyLocalDecls bodyLayouts locals' destination targetBb)
+      (evalAtomicGlobalOp isRelaxedLoad op cls sz ptrBytes elemTy
+        s alloc dstPtr bodyLocalDecls bodyLayouts locals' destination targetBb) := by
+  unfold evalAtomicGlobalOp
+  dsimp only
+  repeat' (first
+    | with_reducible (first | exact stepCtxCB_fail | exact stepCtxCB_unsupported)
+    | exact writeAtomicIntrinsicReturn_stepCtxCB c ac ti s locals' destination targetBb _
+        bodyLocalDecls bodyLayouts (CallerBodiesEq.refl _)
+    | split)
+
+private theorem frameWrite_bool_ub_mapMem (f : Memory → Memory) (b : Bool) :
+    FrameWriteResult.mapMem f
+      (match b with | true => FrameWriteResult.unsupported | false => FrameWriteResult.ub) =
+    (match b with | true => FrameWriteResult.unsupported | false => FrameWriteResult.ub) := by
+  cases b <;> rfl
+
+private theorem frameWrite_opt_mapMem (f : Memory → Memory) (mem : Memory)
+    (opt : Option (List LocalSlot)) (onNone : FrameWriteResult)
+    (hNone : FrameWriteResult.mapMem f onNone = onNone) :
+    (match opt with | .some l => FrameWriteResult.ok l (f mem) | .none => onNone) =
+    FrameWriteResult.mapMem f
+      (match opt with | .some l => FrameWriteResult.ok l mem | .none => onNone) := by
+  cases opt with
+  | some _ => rfl
+  | none => exact hNone.symm
+
+private theorem frameWrite_commit_mapMem
+    (c : CalleeEnv) (ac : Option CapturedMir) (ti : List TraitImplEntry)
+    (locals : List LocalSlot) (mem : Memory) (ft : ForeignFrameTarget)
+    (opt : Option (List LocalSlot)) (onNone : FrameWriteResult)
+    (hNone : FrameWriteResult.mapMem (Memory.withCalleeCtx c ac ti) onNone = onNone) :
+    (match opt with
+     | .some tl =>
+       match commitForeignFrameLocals (Memory.withCalleeCtx c ac ti mem) ft tl with
+       | .some mem₂ => FrameWriteResult.ok locals mem₂
+       | .none => FrameWriteResult.ub
+     | .none => onNone) =
+    FrameWriteResult.mapMem (Memory.withCalleeCtx c ac ti)
+      (match opt with
+       | .some tl =>
+         match commitForeignFrameLocals mem ft tl with
+         | .some mem₂ => FrameWriteResult.ok locals mem₂
+         | .none => FrameWriteResult.ub
+       | .none => onNone) := by
+  cases opt with
+  | none => exact hNone.symm
+  | some tl =>
+    rw [commitForeignFrameLocals_withCalleeCtx]
+    cases commitForeignFrameLocals mem ft tl <;> rfl
+
+private theorem atomicStackTypedStore_withCalleeCtx
+    (c : CalleeEnv) (ac : Option CapturedMir) (ti : List TraitImplEntry)
+    (cls : AtomicValueClass) (sz ptrBytes : Nat) (locals : List LocalSlot)
+    (mem : Memory) (entry : BorrowEntry) (ptr : ProvenancePtr) (elemTy : Ty)
+    (val : Value) (bodyLocalDecls : List LocalDecl) (bodyLayouts : LayoutTable) :
+    atomicStackTypedStore cls sz ptrBytes locals (Memory.withCalleeCtx c ac ti mem)
+        entry ptr elemTy val bodyLocalDecls bodyLayouts =
+      FrameWriteResult.mapMem (Memory.withCalleeCtx c ac ti)
+        (atomicStackTypedStore cls sz ptrBytes locals mem entry ptr elemTy val
+          bodyLocalDecls bodyLayouts) := by
+  unfold atomicStackTypedStore
+  have h_cs : (Memory.withCalleeCtx c ac ti mem).callStack = mem.callStack := rfl
+  have h_cl : (Memory.withCalleeCtx c ac ti mem).callerLocals = mem.callerLocals := rfl
+  rw [h_cs, h_cl]
+  cases activeFrameSlot? locals mem.callStack entry.targetFrameDepth entry.targetLocal with
+  | some _ =>
+    dsimp only
+    cases writeStackThinPtrTypedDeref locals locals entry ptr .nil val
+        bodyLocalDecls bodyLayouts (.some elemTy) (.some elemTy) with
+    | ok _ => rfl
+    | unsupported =>
+      exact frameWrite_opt_mapMem (Memory.withCalleeCtx c ac ti) mem _ _ rfl
+    | ub =>
+      exact frameWrite_opt_mapMem (Memory.withCalleeCtx c ac ti) mem _ _
+        (frameWrite_bool_ub_mapMem _ _)
+  | none =>
+    dsimp only
+    cases projHasDynamicIndex entry.targetProjection with
+    | true => rfl
+    | false =>
+      dsimp only
+      cases foreignFrameTarget? mem.callStack mem.callerLocals
+          entry.targetFrameDepth entry.targetLocal with
+      | none => rfl
+      | some frameTarget =>
+        dsimp only
+        cases foreignFrameDeclsAndLayouts mem.callStack bodyLayouts
+            entry.targetFrameDepth entry.targetLocal with
+        | mk targetDecls targetLayouts =>
+          dsimp only
+          cases writeStackThinPtrTypedDeref locals frameTarget.locals entry ptr .nil val
+              bodyLocalDecls bodyLayouts (.some elemTy) (.some elemTy)
+              targetDecls targetLayouts with
+          | ok targetLocals₂ =>
+            dsimp only
+            rw [commitForeignFrameLocals_withCalleeCtx]
+            cases commitForeignFrameLocals mem frameTarget targetLocals₂ <;> rfl
+          | unsupported =>
+            exact frameWrite_commit_mapMem c ac ti locals mem frameTarget _ _ rfl
+          | ub =>
+            exact frameWrite_commit_mapMem c ac ti locals mem frameTarget _ _
+              (frameWrite_bool_ub_mapMem _ _)
+
+private theorem frameWrite_bool_ub_ne_ok (b : Bool) (l : List LocalSlot) (m : Memory) :
+    (match b with | true => FrameWriteResult.unsupported | false => FrameWriteResult.ub) ≠
+      .ok l m := by
+  cases b <;> intro h <;> cases h
+
+private theorem frameWrite_opt_callerBodies {locals₂ : List LocalSlot} {mem mem₂ : Memory}
+    {opt : Option (List LocalSlot)} {onNone : FrameWriteResult}
+    (hNone : ∀ l m, onNone ≠ .ok l m)
+    (h : (match opt with | .some l => FrameWriteResult.ok l mem | .none => onNone) =
+      .ok locals₂ mem₂) :
+    CallerBodiesEq mem.callStack mem₂.callStack := by
+  cases opt with
+  | some l =>
+    injection h with _ hMem
+    subst hMem
+    exact CallerBodiesEq.refl _
+  | none => exact False.elim (hNone locals₂ mem₂ h)
+
+private theorem frameWrite_commit_callerBodies {locals locals₂ : List LocalSlot}
+    {mem mem₂ : Memory} {ft : ForeignFrameTarget}
+    {opt : Option (List LocalSlot)} {onNone : FrameWriteResult}
+    (hNone : ∀ l m, onNone ≠ .ok l m)
+    (h : (match opt with
+          | .some tl =>
+            match commitForeignFrameLocals mem ft tl with
+            | .some m₂ => FrameWriteResult.ok locals m₂
+            | .none => FrameWriteResult.ub
+          | .none => onNone) = .ok locals₂ mem₂) :
+    CallerBodiesEq mem.callStack mem₂.callStack := by
+  cases opt with
+  | none => exact False.elim (hNone locals₂ mem₂ h)
+  | some tl =>
+    cases hC : commitForeignFrameLocals mem ft tl with
+    | none => rw [hC] at h; cases h
+    | some m₂ =>
+      rw [hC] at h
+      injection h with _ hMem
+      subst hMem
+      exact commitForeignFrameLocals_callerBodies hC
+
+private theorem atomicStackTypedStore_callerBodies
+    {cls : AtomicValueClass} {sz ptrBytes : Nat} {locals locals₂ : List LocalSlot}
+    {mem mem₂ : Memory} {entry : BorrowEntry} {ptr : ProvenancePtr} {elemTy : Ty}
+    {val : Value} {bodyLocalDecls : List LocalDecl} {bodyLayouts : LayoutTable}
+    (h : atomicStackTypedStore cls sz ptrBytes locals mem entry ptr elemTy val
+      bodyLocalDecls bodyLayouts = .ok locals₂ mem₂) :
+    CallerBodiesEq mem.callStack mem₂.callStack := by
+  unfold atomicStackTypedStore at h
+  cases hAct : activeFrameSlot? locals mem.callStack entry.targetFrameDepth entry.targetLocal with
+  | some _ =>
+    rw [hAct] at h
+    dsimp only at h
+    cases hW : writeStackThinPtrTypedDeref locals locals entry ptr .nil val
+        bodyLocalDecls bodyLayouts (.some elemTy) (.some elemTy) with
+    | ok _ =>
+      rw [hW] at h
+      dsimp only at h
+      injection h with _ hMem
+      subst hMem
+      exact CallerBodiesEq.refl _
+    | unsupported =>
+      rw [hW] at h
+      dsimp only at h
+      exact frameWrite_opt_callerBodies (fun _ _ hEq => by cases hEq) h
+    | ub =>
+      rw [hW] at h
+      dsimp only at h
+      exact frameWrite_opt_callerBodies (frameWrite_bool_ub_ne_ok _) h
+  | none =>
+    rw [hAct] at h
+    dsimp only at h
+    cases hDyn : projHasDynamicIndex entry.targetProjection with
+    | true => rw [hDyn] at h; cases h
+    | false =>
+      rw [hDyn] at h
+      dsimp only at h
+      cases hFt : foreignFrameTarget? mem.callStack mem.callerLocals
+          entry.targetFrameDepth entry.targetLocal with
+      | none => rw [hFt] at h; cases h
+      | some frameTarget =>
+        rw [hFt] at h
+        dsimp only at h
+        cases hFdl : foreignFrameDeclsAndLayouts mem.callStack bodyLayouts
+            entry.targetFrameDepth entry.targetLocal with
+        | mk targetDecls targetLayouts =>
+          rw [hFdl] at h
+          dsimp only at h
+          cases hW : writeStackThinPtrTypedDeref locals frameTarget.locals entry ptr .nil val
+              bodyLocalDecls bodyLayouts (.some elemTy) (.some elemTy)
+              targetDecls targetLayouts with
+          | ok targetLocals₂ =>
+            rw [hW] at h
+            dsimp only at h
+            cases hC : commitForeignFrameLocals mem frameTarget targetLocals₂ with
+            | none => rw [hC] at h; cases h
+            | some m₂ =>
+              rw [hC] at h
+              dsimp only at h
+              injection h with _ hMem
+              subst hMem
+              exact commitForeignFrameLocals_callerBodies hC
+          | unsupported =>
+            rw [hW] at h
+            dsimp only at h
+            exact frameWrite_commit_callerBodies (fun _ _ hEq => by cases hEq) h
+          | ub =>
+            rw [hW] at h
+            dsimp only at h
+            exact frameWrite_commit_callerBodies (frameWrite_bool_ub_ne_ok _) h
+
+private theorem evalAtomicStackOp_stepCtxCB
+    (c : CalleeEnv) (ac : Option CapturedMir) (ti : List TraitImplEntry)
+    (kind : RustIntrinsicKind) (op : AtomicMemOp) (cls : AtomicValueClass)
+    (sz ptrBytes : Nat) (elemTy : Ty) (s : MachineState)
+    (entry : BorrowEntry) (dstPtr : ProvenancePtr)
+    (bodyLocalDecls : List LocalDecl) (bodyLayouts : LayoutTable)
+    (locals' : List LocalSlot) (destination : Place) (targetBb : BasicBlockIdx) :
+    StepCtxCB c ac ti s.memory.callStack
+      (evalAtomicStackOp kind op cls sz ptrBytes elemTy
+        (MachineState.mapMem (Memory.withCalleeCtx c ac ti) s) entry dstPtr
+        bodyLocalDecls bodyLayouts locals' destination targetBb)
+      (evalAtomicStackOp kind op cls sz ptrBytes elemTy
+        s entry dstPtr bodyLocalDecls bodyLayouts locals' destination targetBb) := by
+  have h_store (borrows₂ : List BorrowEntry) (newVal retVal : Value) :
+      StepCtxCB c ac ti s.memory.callStack
+        (match atomicStackTypedStore cls sz ptrBytes locals'
+            (Memory.withCalleeCtx c ac ti s.memory) entry dstPtr elemTy
+            newVal bodyLocalDecls bodyLayouts with
+         | .ok locals₂ mem₂ =>
+           writeAtomicIntrinsicReturn
+             { MachineState.mapMem (Memory.withCalleeCtx c ac ti) s with
+               memory := { mem₂ with borrows := borrows₂ } }
+             locals₂ destination targetBb retVal bodyLocalDecls bodyLayouts
+         | .ub => MirStepNode.fail .ub
+         | .unsupported => MirStepNode.unsupported)
+        (match atomicStackTypedStore cls sz ptrBytes locals' s.memory entry dstPtr elemTy
+            newVal bodyLocalDecls bodyLayouts with
+         | .ok locals₂ mem₂ =>
+           writeAtomicIntrinsicReturn
+             { s with memory := { mem₂ with borrows := borrows₂ } }
+             locals₂ destination targetBb retVal bodyLocalDecls bodyLayouts
+         | .ub => MirStepNode.fail .ub
+         | .unsupported => MirStepNode.unsupported) := by
+    rw [atomicStackTypedStore_withCalleeCtx]
+    cases hSt : atomicStackTypedStore cls sz ptrBytes locals' s.memory entry dstPtr elemTy
+        newVal bodyLocalDecls bodyLayouts with
+    | ub => exact stepCtxCB_fail
+    | unsupported => exact stepCtxCB_unsupported
+    | ok locals₂ mem₂ =>
+      exact writeAtomicIntrinsicReturn_stepCtxCB c ac ti
+        { s with memory := { mem₂ with borrows := borrows₂ } }
+        locals₂ destination targetBb retVal bodyLocalDecls bodyLayouts
+        (atomicStackTypedStore_callerBodies hSt)
+  have h_load :
+      atomicStackTypedLoad cls sz ptrBytes locals'
+          (Memory.withCalleeCtx c ac ti s.memory) entry dstPtr elemTy
+          bodyLocalDecls bodyLayouts =
+        atomicStackTypedLoad cls sz ptrBytes locals' s.memory entry dstPtr elemTy
+          bodyLocalDecls bodyLayouts := rfl
+  unfold evalAtomicStackOp
+  dsimp only [MachineState.mapMem]
+  rw [h_load]
+  dsimp only [Memory.withCalleeCtx]
+  cases op with
+  | load =>
+    cases atomicReadBorrows? s.memory.borrows s.memory.activeProtectors dstPtr.tag with
+    | none => exact stepCtxCB_fail
+    | some borrows₁ =>
+      dsimp only
+      cases atomicStackTypedLoad cls sz ptrBytes locals' s.memory entry dstPtr elemTy
+          bodyLocalDecls bodyLayouts with
+      | ub => exact stepCtxCB_fail
+      | unsupported => exact stepCtxCB_unsupported
+      | ok oldVal _ =>
+        dsimp only
+        cases atomicValueOk cls sz ptrBytes oldVal with
+        | false => exact stepCtxCB_unsupported
+        | true =>
+          exact writeAtomicIntrinsicReturn_stepCtxCB c ac ti
+            { s with memory := { s.memory with borrows := borrows₁ } }
+            locals' destination targetBb oldVal bodyLocalDecls bodyLayouts (CallerBodiesEq.refl _)
+  | store val =>
+    cases atomicWriteBorrows? s.memory.borrows s.memory.activeProtectors dstPtr.tag with
+    | none => exact stepCtxCB_fail
+    | some borrows₂ => exact h_store borrows₂ val .unit
+  | rmw rhs =>
+    cases atomicReadBorrows? s.memory.borrows s.memory.activeProtectors dstPtr.tag with
+    | none => exact stepCtxCB_fail
+    | some borrows₁ =>
+      dsimp only
+      cases atomicWriteBorrows? borrows₁ s.memory.activeProtectors dstPtr.tag with
+      | none => exact stepCtxCB_fail
+      | some borrows₂ =>
+        dsimp only
+        cases atomicStackTypedLoad cls sz ptrBytes locals' s.memory entry dstPtr elemTy
+            bodyLocalDecls bodyLayouts with
+        | ub => exact stepCtxCB_fail
+        | unsupported => exact stepCtxCB_unsupported
+        | ok oldVal _ =>
+          dsimp only
+          cases atomicValueOk cls sz ptrBytes oldVal with
+          | false => exact stepCtxCB_unsupported
+          | true =>
+            dsimp only
+            cases atomicRmwNewValue? kind cls sz ptrBytes oldVal rhs with
+            | none => exact stepCtxCB_unsupported
+            | some newVal => exact h_store borrows₂ newVal oldVal
+  | cxchg weak expected newVal =>
+    cases atomicReadBorrows? s.memory.borrows s.memory.activeProtectors dstPtr.tag with
+    | none => exact stepCtxCB_fail
+    | some borrows₁ =>
+      dsimp only
+      cases atomicStackTypedLoad cls sz ptrBytes locals' s.memory entry dstPtr elemTy
+          bodyLocalDecls bodyLayouts with
+      | ub => exact stepCtxCB_fail
+      | unsupported => exact stepCtxCB_unsupported
+      | ok oldVal _ =>
+        dsimp only
+        cases atomicValueOk cls sz ptrBytes oldVal with
+        | false => exact stepCtxCB_unsupported
+        | true =>
+          dsimp only
+          cases atomicValuesEq? ptrBytes oldVal expected with
+          | none => exact stepCtxCB_unsupported
+          | some eqBool =>
+            cases eqBool with
+            | false =>
+              exact writeAtomicIntrinsicReturn_stepCtxCB c ac ti
+                { s with memory := { s.memory with borrows := borrows₁ } }
+                locals' destination targetBb (.aggregate 0 (oldVal :: .scalar ⟨0, 1⟩ :: .nil))
+                bodyLocalDecls bodyLayouts (CallerBodiesEq.refl _)
+            | true =>
+              dsimp only
+              cases atomicWriteBorrows? borrows₁ s.memory.activeProtectors dstPtr.tag with
+              | none => exact stepCtxCB_fail
+              | some borrows₂ =>
+                cases weak with
+                | true => exact stepCtxCB_unsupported
+                | false =>
+                  exact h_store borrows₂ newVal (.aggregate 0 (oldVal :: .scalar ⟨1, 1⟩ :: .nil))
+
+private theorem evalAtomicIntrinsicCall_stepCtxCB
+    (c : CalleeEnv) (ac : Option CapturedMir) (ti : List TraitImplEntry)
+    (kind : RustIntrinsicKind) (s : MachineState)
+    (target : ResolvedCallTarget) (bodyLocalDecls : List LocalDecl) (bodyLayouts : LayoutTable)
+    (argOps : List Operand) (argVals : List Value) (locals' : List LocalSlot)
+    (destination : Place) (targetBb : BasicBlockIdx) :
+    StepCtxCB c ac ti s.memory.callStack
+      (evalAtomicIntrinsicCall kind (MachineState.mapMem (Memory.withCalleeCtx c ac ti) s)
+        target bodyLocalDecls bodyLayouts argOps argVals locals' destination targetBb)
+      (evalAtomicIntrinsicCall kind s target bodyLocalDecls bodyLayouts
+        argOps argVals locals' destination targetBb) := by
+  have h_acc : ∀ entry dstPtr sz,
+      atomicStackAccessOk locals' (Memory.withCalleeCtx c ac ti s.memory)
+          entry dstPtr sz bodyLocalDecls bodyLayouts =
+        atomicStackAccessOk locals' s.memory entry dstPtr sz bodyLocalDecls bodyLayouts :=
+    fun _ _ _ => rfl
+  have h_inb : ∀ entry dstPtr sz,
+      atomicStackAccessInBorrowedPlace locals' (Memory.withCalleeCtx c ac ti s.memory)
+          entry dstPtr sz bodyLocalDecls bodyLayouts =
+        atomicStackAccessInBorrowedPlace locals' s.memory entry dstPtr sz
+          bodyLocalDecls bodyLayouts :=
+    fun _ _ _ => rfl
+  have h_mem_bor : (Memory.withCalleeCtx c ac ti s.memory).borrows = s.memory.borrows := rfl
+  have h_mem_gl : (Memory.withCalleeCtx c ac ti s.memory).globals = s.memory.globals := rfl
+  unfold evalAtomicIntrinsicCall
+  dsimp only [MachineState.mapMem]
+  rw [h_mem_bor, h_mem_gl]
+  simp only [h_acc, h_inb]
+  repeat' (first
+    | with_reducible (first | exact stepCtxCB_fail | exact stepCtxCB_unsupported)
+    | exact writeAtomicIntrinsicReturn_stepCtxCB c ac ti s locals' destination targetBb _
+        bodyLocalDecls bodyLayouts (CallerBodiesEq.refl _)
+    | exact evalAtomicGlobalOp_stepCtxCB c ac ti _ _ _ _ _ _ s _ _
+        bodyLocalDecls bodyLayouts locals' destination targetBb
+    | exact evalAtomicStackOp_stepCtxCB c ac ti _ _ _ _ _ _ s _ _
+        bodyLocalDecls bodyLayouts locals' destination targetBb
+    | split)
+
+theorem evalAtomicIntrinsicCall_withCalleeCtx
+    (c : CalleeEnv) (ac : Option CapturedMir) (ti : List TraitImplEntry)
+    (kind : RustIntrinsicKind) (s : MachineState)
+    (target : ResolvedCallTarget) (bodyLocalDecls : List LocalDecl) (bodyLayouts : LayoutTable)
+    (argOps : List Operand) (argVals : List Value) (locals' : List LocalSlot)
+    (destination : Place) (targetBb : BasicBlockIdx) :
+    evalAtomicIntrinsicCall kind (MachineState.mapMem (Memory.withCalleeCtx c ac ti) s)
+        target bodyLocalDecls bodyLayouts argOps argVals locals' destination targetBb =
+      MirStepNode.mapMem (Memory.withCalleeCtx c ac ti)
+        (evalAtomicIntrinsicCall kind s target bodyLocalDecls bodyLayouts
+          argOps argVals locals' destination targetBb) :=
+  (evalAtomicIntrinsicCall_stepCtxCB c ac ti kind s target bodyLocalDecls bodyLayouts
+    argOps argVals locals' destination targetBb).1
+
+theorem evalAtomicIntrinsicCall_callerBodies (kind : RustIntrinsicKind) (s : MachineState)
+    (target : ResolvedCallTarget) (bodyLocalDecls : List LocalDecl) (bodyLayouts : LayoutTable)
+    (argOps : List Operand) (argVals : List Value) (locals' : List LocalSlot)
+    (destination : Place) (targetBb : BasicBlockIdx) :
+    NodeSuccs (fun s' => CallerBodiesEq s.memory.callStack s'.memory.callStack)
+      (evalAtomicIntrinsicCall kind s target bodyLocalDecls bodyLayouts argOps argVals locals'
+        destination targetBb) :=
+  (evalAtomicIntrinsicCall_stepCtxCB [] none [] kind s target bodyLocalDecls bodyLayouts
+    argOps argVals locals' destination targetBb).2
+
+theorem evalAtomicIntrinsicCall_calleeCtx_preserved
+    (kind : RustIntrinsicKind) (s : MachineState)
+    (target : ResolvedCallTarget) (bodyLocalDecls : List LocalDecl) (bodyLayouts : LayoutTable)
+    (argOps : List Operand) (argVals : List Value) (locals' : List LocalSlot)
+    (destination : Place) (targetBb : BasicBlockIdx) :
+    evalAtomicIntrinsicCall kind s target bodyLocalDecls bodyLayouts
+        argOps argVals locals' destination targetBb =
+      MirStepNode.mapMem
+        (Memory.withCalleeCtx s.memory.callees s.memory.activeCallee s.memory.traitImpls)
+        (evalAtomicIntrinsicCall kind s target bodyLocalDecls bodyLayouts
+          argOps argVals locals' destination targetBb) := by
+  have h := evalAtomicIntrinsicCall_withCalleeCtx
+    s.memory.callees s.memory.activeCallee s.memory.traitImpls
+    kind s target bodyLocalDecls bodyLayouts argOps argVals locals' destination targetBb
+  rw [MachineState.withCalleeCtx_self] at h
+  exact h
+
+theorem evalAtomicIntrinsicCall_withCallees
+    (c₂ : CalleeEnv) (kind : RustIntrinsicKind) (s : MachineState)
+    (target : ResolvedCallTarget) (bodyLocalDecls : List LocalDecl) (bodyLayouts : LayoutTable)
+    (argOps : List Operand) (argVals : List Value) (locals' : List LocalSlot)
+    (destination : Place) (targetBb : BasicBlockIdx) :
+    evalAtomicIntrinsicCall kind (MachineState.mapMem (Memory.withCallees c₂) s)
+        target bodyLocalDecls bodyLayouts argOps argVals locals' destination targetBb =
+      MirStepNode.mapMem (Memory.withCallees c₂)
+        (evalAtomicIntrinsicCall kind s target bodyLocalDecls bodyLayouts
+          argOps argVals locals' destination targetBb) := by
+  rw [MachineState.withCallees_eq_withCalleeCtx,
+    evalAtomicIntrinsicCall_withCalleeCtx _ _ _ kind s target bodyLocalDecls bodyLayouts
+      argOps argVals locals' destination targetBb,
+    evalAtomicIntrinsicCall_calleeCtx_preserved kind s target bodyLocalDecls bodyLayouts
+      argOps argVals locals' destination targetBb,
+    MirStepNode.mapMem_comp, MirStepNode.mapMem_comp, Memory.withCallees_comp_withCalleeCtx]
+
 theorem evalDirectRustIntrinsic?_withCallees_of_nonSelect (c₂ : CalleeEnv)
     (s : MachineState) (currentBody : Option CapturedMir) (target : ResolvedCallTarget)
     (bodyLocalDecls : List LocalDecl) (bodyLayouts : LayoutTable)
@@ -12192,8 +12777,16 @@ theorem evalDirectRustIntrinsic?_withCallees_of_nonSelect (c₂ : CalleeEnv)
       exact congrArg some
         (evalWriteBytesCall_withCallees c₂ s target bodyLocalDecls bodyLayouts
           argOps argVals locals' destination targetBb)
+    | atomicLoad | atomicStore | atomicXchg | atomicCxchg | atomicCxchgWeak
+    | atomicXadd | atomicXsub | atomicAnd | atomicNand | atomicOr | atomicXor
+    | atomicMax | atomicMin | atomicUmax | atomicUmin | atomicFence
+    | atomicSingleThreadFence =>
+      dsimp only [Option.map, evalInlineIntrinsicCall, isAtomicIntrinsicKind]
+      exact congrArg some
+        (evalAtomicIntrinsicCall_withCallees c₂ _ s target bodyLocalDecls bodyLayouts
+          argOps argVals locals' destination targetBb)
     | _ =>
-      dsimp only [Option.map]
+      dsimp only [Option.map, evalInlineIntrinsicCall, isAtomicIntrinsicKind]
       exact congrArg some
         (evalNonSelectIntrinsicCall_withCallees c₂ _ s target bodyLocalDecls bodyLayouts
           argOps argVals locals' destination targetBb)
@@ -12916,7 +13509,7 @@ theorem callTargetInCone_of_directCallInCone {cone : List DefPath} {s : MachineS
     obtain ⟨⟨h_in, h_ta⟩, h_cl⟩ := h
     have h_eq : resolveCallTarget s func n (bodyLocalDeclsOf (some cur)) cur.layouts =
         .ok { defPath := dp, typeArgs := extractCalleeTypeArgs func, fnSig := none,
-              isIndirect := false } s.frame.locals := by
+              isIndirect := false, constArgs := extractCalleeConstArgs func } s.frame.locals := by
       unfold resolveCallTarget
       rw [h_dp]
     rw [h_eq] at h_res
@@ -13127,26 +13720,6 @@ theorem nodeSuccs_closedInv_of_ctx {cone : List DefPath} {root : CapturedMir}
     congrArg MachineState.memory hs'
   exact closedInv_of_callerBodies h_inv (by rw [hm]) (by rw [hm]) hb'
 
-/-- The caller write of `TerminatorKind.return_` commutes with `Memory.withCalleeCtx`. -/
-theorem writeReturnDestination_withCalleeCtx (c : CalleeEnv) (ac : Option CapturedMir)
-    (ti : List TraitImplEntry) (callerLocals : List LocalSlot) (mem : Memory) (dst : Place)
-    (retVal : Value) (localDecls : List LocalDecl) (layouts : LayoutTable) :
-    writeReturnDestination callerLocals (Memory.withCalleeCtx c ac ti mem) dst retVal localDecls
-        layouts =
-      FrameWriteResult.mapMem (Memory.withCalleeCtx c ac ti)
-        (writeReturnDestination callerLocals mem dst retVal localDecls layouts) := by
-  unfold writeReturnDestination
-  dsimp only [Memory.withCalleeCtx]
-  repeat' (first | rfl | split)
-  all_goals (
-    try simp only [foreignFrameDerefWrite_withCalleeCtx'] at *
-    try simp only [*, FrameWriteResult.mapMem] at *
-    try (simp at *; done)
-    try (simp only [FrameWriteResult.ok.injEq] at *
-         obtain ⟨h₁, h₂⟩ := ‹_ ∧ _›
-         subst_vars
-         rfl))
-
 /-- `writeReturnDestination` keeps `callees`, `activeCallee`, and `traitImpls`. -/
 theorem writeReturnDestination_ctx_preserved {callerLocals : List LocalSlot} {mem : Memory}
     {dst : Place} {retVal : Value} {localDecls : List LocalDecl} {layouts : LayoutTable}
@@ -13306,6 +13879,16 @@ theorem nodeSuccs_evalDirectRustIntrinsic?_of_nonSelect {cone : List DefPath}
           argOps argVals locals' destination targetBb)
         (evalNonSelectIntrinsicCall_callerBodies k s target bodyLocalDecls bodyLayouts
           argOps argVals locals' destination targetBb)
+    have h_at : ∀ (k : RustIntrinsicKind),
+        NodeSuccs (ClosedInv cone root c₁)
+          (evalAtomicIntrinsicCall k s target bodyLocalDecls bodyLayouts
+            argOps argVals locals' destination targetBb) := by
+      intro k
+      exact nodeSuccs_closedInv_of_ctx h_inv
+        (evalAtomicIntrinsicCall_calleeCtx_preserved k s target bodyLocalDecls bodyLayouts
+          argOps argVals locals' destination targetBb)
+        (evalAtomicIntrinsicCall_callerBodies k s target bodyLocalDecls bodyLayouts
+          argOps argVals locals' destination targetBb)
     cases kind with
     | constEvalSelect => cases h_cl
     | copyNonOverlapping =>
@@ -13320,7 +13903,15 @@ theorem nodeSuccs_evalDirectRustIntrinsic?_of_nonSelect {cone : List DefPath}
           argOps argVals locals' destination targetBb)
         (evalWriteBytesCall_callerBodies s target bodyLocalDecls bodyLayouts
           argOps argVals locals' destination targetBb)
-    | _ => exact h_step _
+    | atomicLoad | atomicStore | atomicXchg | atomicCxchg | atomicCxchgWeak
+    | atomicXadd | atomicXsub | atomicAnd | atomicNand | atomicOr | atomicXor
+    | atomicMax | atomicMin | atomicUmax | atomicUmin | atomicFence
+    | atomicSingleThreadFence =>
+      dsimp only [evalInlineIntrinsicCall, isAtomicIntrinsicKind]
+      exact h_at _
+    | _ =>
+      dsimp only [evalInlineIntrinsicCall, isAtomicIntrinsicKind]
+      exact h_step _
 
 theorem nodeSuccs_evalTerminator {cone : List DefPath} {root : CapturedMir} {c₁ : CalleeEnv}
     {s : MachineState} {term : Terminator} (h_inv : ClosedInv cone root c₁ s)
@@ -14496,6 +15087,16 @@ theorem nodeSuccs_evalDirectRustIntrinsic?_poly {cone : List DefPath}
           argOps argVals locals' destination targetBb)
         (evalNonSelectIntrinsicCall_callerBodies k s target bodyLocalDecls bodyLayouts
           argOps argVals locals' destination targetBb)
+    have h_at : ∀ (k : RustIntrinsicKind),
+        NodeSuccs (ClosedInvPoly cone root c₁ ti)
+          (evalAtomicIntrinsicCall k s target bodyLocalDecls bodyLayouts
+            argOps argVals locals' destination targetBb) := by
+      intro k
+      exact nodeSuccs_closedInvPoly_of_ctx h_inv
+        (evalAtomicIntrinsicCall_calleeCtx_preserved k s target bodyLocalDecls bodyLayouts
+          argOps argVals locals' destination targetBb)
+        (evalAtomicIntrinsicCall_callerBodies k s target bodyLocalDecls bodyLayouts
+          argOps argVals locals' destination targetBb)
     cases kind with
     | constEvalSelect => cases h_cl
     | copyNonOverlapping =>
@@ -14510,7 +15111,15 @@ theorem nodeSuccs_evalDirectRustIntrinsic?_poly {cone : List DefPath}
           argOps argVals locals' destination targetBb)
         (evalWriteBytesCall_callerBodies s target bodyLocalDecls bodyLayouts
           argOps argVals locals' destination targetBb)
-    | _ => exact h_step _
+    | atomicLoad | atomicStore | atomicXchg | atomicCxchg | atomicCxchgWeak
+    | atomicXadd | atomicXsub | atomicAnd | atomicNand | atomicOr | atomicXor
+    | atomicMax | atomicMin | atomicUmax | atomicUmin | atomicFence
+    | atomicSingleThreadFence =>
+      dsimp only [evalInlineIntrinsicCall, isAtomicIntrinsicKind]
+      exact h_at _
+    | _ =>
+      dsimp only [evalInlineIntrinsicCall, isAtomicIntrinsicKind]
+      exact h_step _
 
 theorem nodeSuccs_evalTerminatorPoly {cone : List DefPath} {root : CapturedMir}
     {c₁ c₂ : CalleeEnv} {ti : List TraitImplEntry} {s : MachineState} {term : Terminator}
@@ -15946,7 +16555,8 @@ private theorem resolveCallTarget_of_extractCallee_constructive (s : MachineStat
     (defPath : DefPath) (typeArgs : List RigidTy)
     (hCallee : extractCallee? func = some (defPath, typeArgs)) :
     resolveCallTarget s func argCount bodyLocalDecls bodyLayouts =
-      .ok { defPath := defPath, typeArgs := typeArgs, fnSig := none, isIndirect := false }
+      .ok { defPath := defPath, typeArgs := typeArgs, fnSig := none, isIndirect := false,
+            constArgs := extractCalleeConstArgs func }
         s.frame.locals := by
   unfold extractCallee? at hCallee
   cases hp : extractCalleeDefPath? func with
@@ -16007,7 +16617,8 @@ theorem evalTerminator_call_nonSelectIntrinsic (s : MachineState) (cur : Capture
         { defPath := defPath, typeArgs := typeArgs, fnSig := none, isIndirect := false } = false)
     (hKind : classifyRustIntrinsic? defPath = some kind)
     (hNonSelect : isNonSelectIntrinsicOpt (some kind) = true)
-    (hNotMem : kind ≠ .copyNonOverlapping ∧ kind ≠ .writeBytes := by constructor <;> intro h <;> cases h) :
+    (hNotMem : kind ≠ .copyNonOverlapping ∧ kind ≠ .writeBytes := by constructor <;> intro h <;> cases h)
+    (hNotAtomic : isAtomicIntrinsicKind kind = false := rfl) :
     evalTerminator s
       { kind := .call func argOps destination (some targetBb) unwind, span := span }
       (some cur) =
@@ -16024,6 +16635,7 @@ theorem evalTerminator_call_nonSelectIntrinsic (s : MachineState) (cur : Capture
   dsimp only []
   rw [hNoOverride]
   dsimp only []
+  dsimp only [isDirectExactDivTarget] at hNoExact ⊢
   rw [hNoExact]
   dsimp only [evalDirectRustIntrinsic?]
   rw [hKind]
@@ -16031,6 +16643,10 @@ theorem evalTerminator_call_nonSelectIntrinsic (s : MachineState) (cur : Capture
   | constEvalSelect => cases hNonSelect
   | copyNonOverlapping => exact False.elim (hNotMem.1 rfl)
   | writeBytes => exact False.elim (hNotMem.2 rfl)
+  | atomicLoad | atomicStore | atomicXchg | atomicCxchg | atomicCxchgWeak
+  | atomicXadd | atomicXsub | atomicAnd | atomicNand | atomicOr | atomicXor
+  | atomicMax | atomicMin | atomicUmax | atomicUmin | atomicFence
+  | atomicSingleThreadFence => cases hNotAtomic
   | _ => rfl
 
 /-- One-step `stepMirFn` / `mirStep` / `wpMirBounded` / `WpConverges` bridge from any
@@ -16538,7 +17154,8 @@ theorem stepMirFn_call_nonSelectIntrinsic {body cur : CapturedMir} {s : MachineS
         { defPath := defPath, typeArgs := typeArgs, fnSig := none, isIndirect := false } = false)
     (hKind : classifyRustIntrinsic? defPath = some kind)
     (hNonSelect : isNonSelectIntrinsicOpt (some kind) = true)
-    (hNotMem : kind ≠ .copyNonOverlapping ∧ kind ≠ .writeBytes := by constructor <;> intro h <;> cases h) :
+    (hNotMem : kind ≠ .copyNonOverlapping ∧ kind ≠ .writeBytes := by constructor <;> intro h <;> cases h)
+    (hNotAtomic : isAtomicIntrinsicKind kind = false := rfl) :
     stepMirFn body s =
       evalNonSelectIntrinsicCall kind s
         { defPath := defPath, typeArgs := typeArgs, fnSig := none, isIndirect := false }
@@ -16546,7 +17163,7 @@ theorem stepMirFn_call_nonSelectIntrinsic {body cur : CapturedMir} {s : MachineS
   rw [stepMirFn_frame_term_constructive hCur hPhase hBb hEnd, hTerm]
   exact evalTerminator_call_nonSelectIntrinsic s cur func argOps destination targetBb unwind span
     defPath typeArgs kind argVals locals' hCallee hArgs hNoOverride hNoExact hKind hNonSelect
-    hNotMem
+    hNotMem hNotAtomic
 
 /-- A `MirStepNode.fail fk` trusted step is a `mirStep` `.fault`. -/
 theorem mirStep_of_stepMirFn_fail {body : CapturedMir} {s : MachineState} {fk : FailureKind}
@@ -16583,11 +17200,12 @@ theorem mirStep_call_nonSelectIntrinsic_fail {body cur : CapturedMir} {s : Machi
         { defPath := defPath, typeArgs := typeArgs, fnSig := none, isIndirect := false }
         cur.localDecls cur.layouts argOps argVals locals' destination targetBb =
       MirStepNode.fail fk)
-    (hNotMem : kind ≠ .copyNonOverlapping ∧ kind ≠ .writeBytes := by constructor <;> intro h <;> cases h) :
+    (hNotMem : kind ≠ .copyNonOverlapping ∧ kind ≠ .writeBytes := by constructor <;> intro h <;> cases h)
+    (hNotAtomic : isAtomicIntrinsicKind kind = false := rfl) :
     stepMirFn body s = MirStepNode.fail fk ∧ mirStep body s = .fault := by
   have hStep : stepMirFn body s = MirStepNode.fail fk :=
     (stepMirFn_call_nonSelectIntrinsic hCur hPhase hBb hEnd hTerm hCallee hArgs hNoOverride
-      hNoExact hKind hNonSelect hNotMem).trans hFail
+      hNoExact hKind hNonSelect hNotMem hNotAtomic).trans hFail
   exact ⟨hStep, mirStep_of_stepMirFn_fail hStep⟩
 
 /-- **`mirStep_call_nonSelectIntrinsic_write_local`**: an intrinsic-level return write
@@ -16624,7 +17242,8 @@ theorem mirStep_call_nonSelectIntrinsic_write_local {body cur : CapturedMir} {s 
     (hSlot : get? locals' dstLoc = some slot)
     (hLive : slotLive slot = true)
     (hSet : set? locals' dstLoc (.init retVal) = some updatedLocals)
-    (hNotMem : kind ≠ .copyNonOverlapping ∧ kind ≠ .writeBytes := by constructor <;> intro h <;> cases h) :
+    (hNotMem : kind ≠ .copyNonOverlapping ∧ kind ≠ .writeBytes := by constructor <;> intro h <;> cases h)
+    (hNotAtomic : isAtomicIntrinsicKind kind = false := rfl) :
     let s' : MachineState :=
       { frame := { s.frame with blockIdx := targetBb, stmtIdx := 0, locals := updatedLocals }
         memory :=
@@ -16638,7 +17257,7 @@ theorem mirStep_call_nonSelectIntrinsic_write_local {body cur : CapturedMir} {s 
   intro s'
   have hStep : stepMirFn body s = MirStepNode.step s' := by
     rw [stepMirFn_call_nonSelectIntrinsic hCur hPhase hBb hEnd hTerm hCallee hArgs hNoOverride
-      hNoExact hKind hNonSelect hNotMem, hEval,
+      hNoExact hKind hNonSelect hNotMem hNotAtomic, hEval,
       writeIntrinsicReturn_local s locals' updatedLocals dstLoc slot targetBb retVal hSlot hLive
         hSet]
   obtain ⟨hMir, hWp, hConv⟩ := mirStep_and_wp_of_stepMirFn_step hStep
