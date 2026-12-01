@@ -2730,15 +2730,17 @@ private theorem evalStmt_assign_derefWrite_mem (s : MachineState) (decls : List 
       mem1.callerLocals = [] →
       mem1.callStack = [] →
       writePlaceValue s.frame.locals mem1.borrows ⟨p, [.deref]⟩ v decls layouts = .ub →
+      MirSemantics.zeroSizedNonBorrowDerefWriteOk s.frame.locals mem1.borrows mem1.globals
+        ⟨p, [.deref]⟩ v decls layouts = false →
       evalStmt s ⟨.assign ⟨p, [.deref]⟩ rv, span⟩ decls layouts = MirStepNode.fail .ub) ∧
     (evalRvalue s.frame.locals rv s.memory decls layouts = .ub →
       evalStmt s ⟨.assign ⟨p, [.deref]⟩ rv, span⟩ decls layouts = MirStepNode.fail .ub) := by
   refine ⟨fun v mem1 locals' hv hprot hcl hcs hw hdub hinv => ?_,
-    fun v mem1 hv hprot hcl hcs hw => ?_, fun hu => ?_⟩
+    fun v mem1 hv hprot hcl hcs hw hzst => ?_, fun hu => ?_⟩
   · simp only [evalStmt, hv, evalPlaceWrite, hprot, hcs, hw, hdub, hinv]
     cases hm : mem1
     simp_all [MirStepNode.step]
-  · simp only [evalStmt, hv, evalPlaceWrite, hprot, hcs, hw, hcl]
+  · simp only [evalStmt, hv, evalPlaceWrite, hprot, hcs, hw, hcl, hzst]
   · simp [evalStmt, hu]
 
 private theorem BorrowsOk.derefWriteRead {body : CapturedMir} {ctx : Ctx} {view : List LocalSlot}
@@ -6170,6 +6172,8 @@ theorem step_correspondence_NF (body : CapturedMir) (f : Gen.Function) (hfrag : 
                       hrel.callerLocals hrel.callStack
                       (writePlaceValue_deref_not_init s.frame.locals memFrz.borrows i _ hnotIA
                         body.localDecls body.layouts)
+                      (zeroSizedNonBorrowDerefWriteOk_of_not_init s.frame.locals memFrz.borrows
+                        memFrz.globals i _ hnotIA body.localDecls body.layouts)
                 · exact hAub (evalRvalue_derefRead_ub s.frame.locals hcrv s.memory body.localDecls
                     body.layouts (by rw [hrAgree]; exact hnotR))
               rw [hA]
@@ -6487,6 +6491,8 @@ theorem step_correspondence_NF (body : CapturedMir) (f : Gen.Function) (hfrag : 
                       exact hAwub _ (hA1 r hr)
                         (writePlaceValue_deref_not_init (rvPost s.frame.locals rv) s.memory.borrows
                           i _ hnotL1 body.localDecls body.layouts)
+                        (zeroSizedNonBorrowDerefWriteOk_of_not_init (rvPost s.frame.locals rv)
+                          s.memory.borrows s.memory.globals i _ hnotL1 body.localDecls body.layouts)
                   rw [hA]
                   exact StepRelN.ub' msg (by
                     simp [hne, listIndex_nat _ _ _ htst, evalStatement_assign_place_ub (e := e) hmsg])

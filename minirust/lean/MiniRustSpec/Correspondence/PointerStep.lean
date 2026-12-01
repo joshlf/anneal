@@ -2358,6 +2358,17 @@ theorem invalidateDerefWriteBorrowsWithLayouts_eq_of_not_union
     dsimp only
     rw [hfull, heff]
 
+theorem zeroSizedNonBorrowDerefWriteOk_of_not_init
+    (locals : List LocalSlot) (borrows : List BorrowEntry)
+    (globals : List CapturedAllocation) (p : Nat) (v : Value)
+    (hnot : locals[p]? = some .uninit ∨ locals[p]? = some .dead)
+    (decls : List LocalDecl) (layouts : Layout.LayoutTable) :
+    MirSemantics.zeroSizedNonBorrowDerefWriteOk locals borrows globals ⟨p, [.deref]⟩ v decls
+      layouts = false := by
+  rcases hnot with h | h <;>
+    simp [MirSemantics.zeroSizedNonBorrowDerefWriteOk, MirSemantics.stripTransparentProjections,
+      get?, h]
+
 /-- Anneal's write `(*_p) = rv` through an initialized pointer or reference:
 writes `rv`'s value to the target place and invalidates conflicting borrows via
 `invalidateDerefWriteBorrows`. -/
@@ -2377,14 +2388,16 @@ theorem evalStmt_assign_derefWrite (s : MachineState) (decls : List LocalDecl)
             borrows := invalidateDerefWriteBorrows s.frame.locals s.memory.borrows ⟨p, [.deref]⟩ [] }))) ∧
     (∀ v, evalRvalue s.frame.locals rv s.memory decls layouts = .ok v s.frame.locals s.memory →
       writePlaceValue s.frame.locals s.memory.borrows ⟨p, [.deref]⟩ v decls layouts = .ub →
+      MirSemantics.zeroSizedNonBorrowDerefWriteOk s.frame.locals s.memory.borrows s.memory.globals
+        ⟨p, [.deref]⟩ v decls layouts = false →
       evalStmt s ⟨.assign ⟨p, [.deref]⟩ rv, span⟩ decls layouts = MirStepNode.fail .ub) ∧
     (evalRvalue s.frame.locals rv s.memory decls layouts = .ub →
       evalStmt s ⟨.assign ⟨p, [.deref]⟩ rv, span⟩ decls layouts = MirStepNode.fail .ub) := by
-  refine ⟨fun v locals' hv hw hdub hinv => ?_, fun v hv hw => ?_, fun hu => ?_⟩
+  refine ⟨fun v locals' hv hw hdub hinv => ?_, fun v hv hw hzst => ?_, fun hu => ?_⟩
   · simp only [evalStmt, hv, evalPlaceWrite, hprot, hcs, hw, hdub, hinv]
     cases hm : s.memory
     simp_all [MirStepNode.step]
-  · simp only [evalStmt, hv, evalPlaceWrite, hprot, hcs, hw, hcl]
+  · simp only [evalStmt, hv, evalPlaceWrite, hprot, hcs, hw, hcl, hzst]
   · simp [evalStmt, hu]
 
 /-- Anneal's write `(*_p) = rv` through an initialized pointer or reference when
@@ -2415,11 +2428,13 @@ theorem evalStmt_assign_derefWrite_move (s : MachineState) (decls : List LocalDe
           .ok v s.frame.locals s.memory →
       writePlaceValue (rvPost s.frame.locals rv) s.memory.borrows ⟨p, [.deref]⟩ v decls layouts =
         .ub →
+      MirSemantics.zeroSizedNonBorrowDerefWriteOk (rvPost s.frame.locals rv) s.memory.borrows
+        s.memory.globals ⟨p, [.deref]⟩ v decls layouts = false →
       evalStmt s ⟨.assign ⟨p, [.deref]⟩ rv, span⟩ decls layouts = MirStepNode.fail .ub) ∧
     (evalRvalue s.frame.locals (copyRv rv) s.memory decls layouts = .ub →
       evalStmt s ⟨.assign ⟨p, [.deref]⟩ rv, span⟩ decls layouts = MirStepNode.fail .ub) := by
   have hR := evalRvalue_move s.frame.locals rv hk hr s.memory decls layouts hframe
-  refine ⟨fun v locals' hv hw hdub hinv => ?_, fun v hv hw => ?_, fun hu => ?_⟩
+  refine ⟨fun v locals' hv hw hdub hinv => ?_, fun v hv hw hzst => ?_, fun hu => ?_⟩
   · simp only [evalStmt]
     rw [hR, hv]
     simp only [rvWithLocals, evalPlaceWrite, hprot, hcs, hw, hdub, hinv]
@@ -2427,7 +2442,7 @@ theorem evalStmt_assign_derefWrite_move (s : MachineState) (decls : List LocalDe
     simp_all [MirStepNode.step]
   · simp only [evalStmt]
     rw [hR, hv]
-    simp only [rvWithLocals, evalPlaceWrite, hprot, hcs, hw, hcl]
+    simp only [rvWithLocals, evalPlaceWrite, hprot, hcs, hw, hcl, hzst]
   · simp only [evalStmt]
     rw [hR, hu]
     rfl
@@ -4395,10 +4410,151 @@ theorem evalStmt_retag_ref_local (s : MachineState) (decls : List LocalDecl)
       | _ => simp [intTyBytes] at hit_p
   have hpl : placeTy decls layouts ⟨i, []⟩ = some di.ty := by
     simp [placeTy, resolveProjectedTy, get?, hdi]
+  have hplRes : MirSemantics.placeTyResolved decls layouts ⟨i, []⟩ = some di.ty := by
+    simp [MirSemantics.placeTyResolved, MirSemantics.resolveProjectedTyResolved, get?, hdi]
+  have hpt_uninh : ∀ pt,
+      MirSemantics.thinPtrPointeeTy? decls layouts di.ty = some pt →
+      MirSemantics.tyResolvedIsUninhabited decls layouts pt = false := by
+    intro pt htp
+    have hResKind : ∀ t : Ty, (MirSemantics.resolveTyWithLocalDecls decls layouts t).kind = t.kind := by
+      intro t
+      unfold MirSemantics.resolveTyWithLocalDecls
+      cases layouts.entries with
+      | nil => rfl
+      | cons _ _ =>
+        cases MirSemantics.isUnresolvedLayoutIdx layouts t.layoutIdx <;> simp only []
+        cases MirSemantics.findDeclOrContainerElemTyWithKind? decls layouts t.kind with
+        | some _ => rfl
+        | none =>
+          cases Nat.beq t.layoutIdx 0 <;> cases decls <;> try rfl
+          cases MirSemantics.isPrimitiveScalarKind t.kind <;> rfl
+    have hUninhInt : ∀ t : Ty, (∃ w, t.kind = .uint w) ∨ (∃ w, t.kind = .int w) →
+        MirSemantics.tyResolvedIsUninhabited decls layouts t = false := by
+      intro t ht
+      unfold MirSemantics.tyResolvedIsUninhabited
+      have hrk := hResKind t
+      rcases ht with ⟨w, hw⟩ | ⟨w, hw⟩ <;> simp [hw, hrk, MirSemantics.rigidTyIsUninhabited]
+    have hFindDeclKind : ∀ (ds : List LocalDecl) (k : RigidTy) (t : Ty),
+        ((∃ w, k = .uint w) ∨ (∃ w, k = .int w)) →
+        MirSemantics.findDeclTyWithKind? ds k = some t →
+        t.kind = k := by
+      intro ds k t hk hfd
+      induction ds with
+      | nil => simp [MirSemantics.findDeclTyWithKind?] at hfd
+      | cons d rest ih =>
+        unfold MirSemantics.findDeclTyWithKind? at hfd
+        cases hEq : MirSemantics.rigidTyEq d.ty.kind k with
+        | false =>
+          rw [hEq] at hfd
+          exact ih hfd
+        | true =>
+          rw [hEq] at hfd
+          have hdk : d.ty.kind = k := by
+            rcases hk with ⟨w, rfl⟩ | ⟨w, rfl⟩
+            · cases hdt : d.ty.kind with
+              | uint w' =>
+                rw [hdt] at hEq
+                cases w <;> cases w' <;>
+                  simp [MirSemantics.rigidTyEq, MirSemantics.rigidTyEqAux] at hEq <;> rfl
+              | _ =>
+                rw [hdt] at hEq
+                simp [MirSemantics.rigidTyEq, MirSemantics.rigidTyEqAux] at hEq
+            · cases hdt : d.ty.kind with
+              | int w' =>
+                rw [hdt] at hEq
+                cases w <;> cases w' <;>
+                  simp [MirSemantics.rigidTyEq, MirSemantics.rigidTyEqAux] at hEq <;> rfl
+              | _ =>
+                rw [hdt] at hEq
+                simp [MirSemantics.rigidTyEq, MirSemantics.rigidTyEqAux] at hEq
+          have : d.ty = t := by simpa using hfd
+          subst this; exact hdk
+    have hFindContKind : ∀ (ds : List LocalDecl) (k : RigidTy) (t : Ty),
+        MirSemantics.findContainerElemTyWithKind? layouts ds k = some t →
+        t.kind = k := by
+      intro ds k t hfc
+      induction ds with
+      | nil => simp [MirSemantics.findContainerElemTyWithKind?] at hfc
+      | cons d rest ih =>
+        unfold MirSemantics.findContainerElemTyWithKind? at hfc
+        dsimp only at hfc
+        split at hfc
+        · split at hfc
+          · exact ih hfc
+          · split at hfc
+            · split at hfc
+              · split at hfc
+                · exact ih hfc
+                · injection hfc with ht; subst ht; rfl
+              · exact ih hfc
+            · exact ih hfc
+        · exact ih hfc
+    have hFindAnyKind : ∀ (k : RigidTy) (t : Ty),
+        ((∃ w, k = .uint w) ∨ (∃ w, k = .int w)) →
+        MirSemantics.findDeclOrContainerElemTyWithKind? decls layouts k = some t →
+        t.kind = k := by
+      intro k t hk hfa
+      unfold MirSemantics.findDeclOrContainerElemTyWithKind? at hfa
+      cases hAmb : MirSemantics.kindHasAmbiguousLayout decls layouts k with
+      | true => rw [hAmb] at hfa; simp at hfa
+      | false =>
+        rw [hAmb] at hfa
+        dsimp only at hfa
+        cases hfd : MirSemantics.findDeclTyWithKind? decls k with
+        | none =>
+          rw [hfd] at hfa
+          exact hFindContKind decls k t hfa
+        | some dt =>
+          rw [hfd] at hfa
+          dsimp only at hfa
+          have hdk := hFindDeclKind decls k dt hk hfd
+          cases hl : Layout.LayoutTable.lookup layouts dt.layoutIdx with
+          | none =>
+            rw [hl] at hfa
+            injection hfa with hdt; subst hdt; exact hdk
+          | some l =>
+            rw [hl] at hfa
+            dsimp only at hfa
+            cases hph : MirSemantics.layoutHasParamPlaceholder layouts l with
+            | true => rw [hph] at hfa; simp at hfa
+            | false => rw [hph] at hfa; injection hfa with hdt; subst hdt; exact hdk
+    have hptInt : (∃ w, pointee = .uint w) ∨ (∃ w, pointee = .int w) := by
+      cases pointee with
+      | uint w => exact Or.inl ⟨w, rfl⟩
+      | int w => exact Or.inr ⟨w, rfl⟩
+      | _ => simp [intTyBytes] at hit_p
+    apply hUninhInt pt
+    unfold MirSemantics.thinPtrPointeeTy? at htp
+    rw [htk] at htp
+    rcases hptInt with ⟨w, rfl⟩ | ⟨w, rfl⟩ <;> (
+      dsimp only at htp
+      unfold MirSemantics.resolveProjectedTyResolved at htp
+      simp only [MirSemantics.pointeeTyOf, htk] at htp
+      split at htp
+      · simp only [MirSemantics.resolveProjectedTyResolved, Option.some.injEq] at htp
+        subst htp
+        first | exact Or.inl ⟨w, rfl⟩ | exact Or.inr ⟨w, rfl⟩
+      · split at htp
+        · simp only [MirSemantics.resolveProjectedTyResolved, Option.some.injEq] at htp
+          subst htp
+          first | exact Or.inl ⟨w, rfl⟩ | exact Or.inr ⟨w, rfl⟩
+        · cases hfa : MirSemantics.findDeclOrContainerElemTyWithKind? decls layouts _ with
+          | some dt =>
+            rw [hfa] at htp
+            simp only [MirSemantics.resolveProjectedTyResolved, Option.some.injEq] at htp
+            subst htp
+            have hdk := hFindAnyKind _ dt (by first | exact Or.inl ⟨w, rfl⟩ | exact Or.inr ⟨w, rfl⟩) hfa
+            rw [hdk]
+            first | exact Or.inl ⟨w, rfl⟩ | exact Or.inr ⟨w, rfl⟩
+          | none =>
+            rw [hfa] at htp
+            simp only [MirSemantics.resolveProjectedTyResolved, Option.some.injEq] at htp
+            subst htp
+            first | exact Or.inl ⟨w, rfl⟩ | exact Or.inr ⟨w, rfl⟩)
   refine ⟨fun ptrVal entry hi hoff0 hlk hndis hrub => ?_, fun hu => ?_⟩
   · have hi_lt : i < s.frame.locals.length := (List.getElem?_eq_some_iff.mp hi).1
     rcases di with ⟨dmut, ⟨dkind, dlay⟩, dname⟩
-    dsimp only at htk
+    dsimp only at htk hpt_uninh
     subst htk
     have hop : evalOperand s.frame.locals (.copy ⟨i, []⟩) s.memory.borrows s.memory.globals
         layouts s.memory.callerLocals decls s.memory.callStack = .ok (.ptr ptrVal 8) s.frame.locals := by
@@ -4410,23 +4566,44 @@ theorem evalStmt_retag_ref_local (s : MachineState) (decls : List LocalDecl)
       | fnEntry => simp [isRetagFnEntry] at hkind
       | default | twoPhase | raw =>
         dsimp only [evalStmt]
-        rw [hop, hpl]
+        rw [hop, hpl, hplRes]
         dsimp only
-        rw [huninh]
-        dsimp only
-        rw [hlk]
-        dsimp only
-        rw [hperm]
-        dsimp only [MirSemantics.evalNonFnEntryRetag]
-        rw [hpl]
-        dsimp only
-        rw [huninh]
-        dsimp only
-        rw [hperm_eq]
-        rw [hprot] at hrub
-        cases mutbl <;>
-          simp [retagBorrowKind, refReborrowPerm, hzst, hrub, hprot, hoff0, set?, hi_lt,
-            refReborrowEntry, MirStepNode.step, advanceStmt]
+        cases htp : MirSemantics.thinPtrPointeeTy? decls layouts
+            { kind := .ref mutbl pointee, layoutIdx := dlay } with
+        | none =>
+          dsimp only
+          rw [huninh]
+          dsimp only
+          rw [hlk]
+          dsimp only
+          rw [hperm]
+          dsimp only [MirSemantics.evalNonFnEntryRetag]
+          rw [hpl]
+          dsimp only
+          rw [huninh]
+          dsimp only
+          rw [hperm_eq]
+          rw [hprot] at hrub
+          cases mutbl <;>
+            simp [retagBorrowKind, refReborrowPerm, hzst, hrub, hprot, hoff0, set?, hi_lt,
+              refReborrowEntry, MirStepNode.step, advanceStmt]
+        | some pt =>
+          dsimp only
+          rw [hpt_uninh pt htp]
+          dsimp only
+          rw [hlk]
+          dsimp only
+          rw [hperm]
+          dsimp only [MirSemantics.evalNonFnEntryRetag]
+          rw [hpl]
+          dsimp only
+          rw [huninh]
+          dsimp only
+          rw [hperm_eq]
+          rw [hprot] at hrub
+          cases mutbl <;>
+            simp [retagBorrowKind, refReborrowPerm, hzst, hrub, hprot, hoff0, set?, hi_lt,
+              refReborrowEntry, MirStepNode.step, advanceStmt]
   · rcases hu with hu | hu <;> simp [evalStmt, evalOperand, get?, hu]
 
 /-- MiniRust's execution of `Statement::Validate` on a declared pointer or
