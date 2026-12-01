@@ -479,6 +479,15 @@ theorem ReturnMemGoalV2026.of_hold {W : AllocId → Prop} {nLocals : Nat}
     ReturnMemGoalV2026 W nLocals memBefore memAfter extra :=
   wrap 2 h.val
 
+/-- Combine two post-return predicates under the same opaque
+`ReturnMemGoalV2026` shield. -/
+theorem ReturnMemGoalV2026.and {W : AllocId → Prop} {nLocals : Nat}
+    {memBefore memAfter : Memory} {extra₁ extra₂ : Prop}
+    (h₁ : ReturnMemGoalV2026 W nLocals memBefore memAfter extra₁)
+    (h₂ : ReturnMemGoalV2026 W nLocals memBefore memAfter extra₂) :
+    ReturnMemGoalV2026 W nLocals memBefore memAfter (extra₁ ∧ extra₂) :=
+  wrap 2 ⟨(unwrap h₁).1, (unwrap h₁).2, (unwrap h₂).2⟩
+
 attribute [irreducible] ReturnMemGoalV2026
 
 /-- Opaque goal shield packaging callee-to-caller `ReturnMemV2026` (all 14
@@ -1225,6 +1234,56 @@ theorem writeGlobalAllocBytes_rejects_immutable {m : Memory} {aid offset : Nat}
   dsimp only
   rw [hImm]
 
+/-- Negative check: `writeGlobalAllocBytesV2026` rejects out-of-bounds writes
+whose end offset exceeds `alloc.bytes.length`. -/
+theorem writeGlobalAllocBytes_rejects_oob {m : Memory} {aid offset : Nat}
+    {alloc : CapturedAllocation} {newBytes : List (Option UInt8)}
+    (hL : lookupGlobalAlloc m.globals aid = some alloc)
+    (hOob : alloc.bytes.length < Nat.add offset newBytes.length) :
+    writeGlobalAllocBytesV2026 m aid offset newBytes = none := by
+  unfold writeGlobalAllocBytesV2026
+  rw [hL]
+  dsimp only
+  cases alloc.mutability with
+  | not => rfl
+  | «mut» =>
+    dsimp only
+    have hBleF :
+        Nat.ble (Nat.add offset newBytes.length) alloc.bytes.length = false := by
+      cases hB : Nat.ble (Nat.add offset newBytes.length) alloc.bytes.length with
+      | false => rfl
+      | true =>
+        exact False.elim
+          (Nat.not_lt_of_ge ((nat_ble_iff _ _).mp hB) hOob)
+    rw [hBleF]
+
+/-- Negative check: `writeGlobalAllocBytesV2026` rejects zero-alignment or
+misaligned writes. -/
+theorem writeGlobalAllocBytes_rejects_unaligned {m : Memory} {aid offset : Nat}
+    {alloc : CapturedAllocation} {newBytes : List (Option UInt8)}
+    (hL : lookupGlobalAlloc m.globals aid = some alloc)
+    (hBad : alloc.align.bytes = 0 ∨ Nat.mod offset alloc.align.bytes ≠ 0) :
+    writeGlobalAllocBytesV2026 m aid offset newBytes = none := by
+  unfold writeGlobalAllocBytesV2026
+  rw [hL]
+  dsimp only
+  cases alloc.mutability with
+  | not => rfl
+  | «mut» =>
+    dsimp only
+    cases Nat.ble (Nat.add offset newBytes.length) alloc.bytes.length with
+    | false => rfl
+    | true =>
+      dsimp only
+      cases hBad with
+      | inl hZ => rw [hZ]
+      | inr hModNe =>
+        cases hZ : Nat.beq alloc.align.bytes 0 with
+        | true => rfl
+        | false =>
+          dsimp only
+          rw [nat_beq_false_of_ne_v2026 hModNe]
+
 /-- Exact effect of a successful global byte write: the target allocation is
 mutable, aligned (`alloc.align.bytes ≠ 0` and `offset % alloc.align.bytes = 0`),
 and in-bounds; it resolves afterwards to itself with only its bytes spliced
@@ -1337,6 +1396,49 @@ theorem writeGlobalAllocBytes_length_eq {m m' : Memory} {aid offset : Nat}
       alloc'.bytes.length = alloc.bytes.length := by
   let ⟨alloc, hL, _, _, _, _, hL', _, _⟩ := writeGlobalAllocBytes_exact h
   exact ⟨alloc, _, hL, hL', spliceOptionBytesAt_length alloc.bytes offset newBytes⟩
+
+/-- Byte-level read-back inside the written window of a successful
+`writeGlobalAllocBytesV2026`. -/
+theorem writeGlobalAllocBytes_readback_in_range {m m' : Memory}
+    {aid offset k : Nat} {newBytes : List (Option UInt8)}
+    (h : writeGlobalAllocBytesV2026 m aid offset newBytes = some m')
+    (hK : k < newBytes.length) :
+    ∃ alloc',
+      lookupGlobalAlloc m'.globals aid = some alloc' ∧
+      get? alloc'.bytes (offset + k) = get? newBytes k := by
+  let ⟨alloc, _, _, hBnd, _, _, hL', _, _⟩ := writeGlobalAllocBytes_exact h
+  have hOffLt : offset + k < alloc.bytes.length :=
+    Nat.lt_of_lt_of_le (Nat.add_lt_add_left hK offset) hBnd
+  refine ⟨_, hL', ?_⟩
+  exact spliceOptionBytesAt_get?_in_range alloc.bytes newBytes offset k hK hOffLt
+
+/-- Byte-level preservation strictly before the written window of a successful
+`writeGlobalAllocBytesV2026`. -/
+theorem writeGlobalAllocBytes_readback_before {m m' : Memory}
+    {aid offset i : Nat} {newBytes : List (Option UInt8)}
+    (h : writeGlobalAllocBytesV2026 m aid offset newBytes = some m')
+    (hLt : i < offset) :
+    ∃ alloc alloc',
+      lookupGlobalAlloc m.globals aid = some alloc ∧
+      lookupGlobalAlloc m'.globals aid = some alloc' ∧
+      get? alloc'.bytes i = get? alloc.bytes i := by
+  let ⟨alloc, hL, _, _, _, _, hL', _, _⟩ := writeGlobalAllocBytes_exact h
+  exact ⟨alloc, _, hL, hL',
+    spliceOptionBytesAt_get?_before newBytes alloc.bytes offset i hLt⟩
+
+/-- Byte-level preservation at or after the written window of a successful
+`writeGlobalAllocBytesV2026`. -/
+theorem writeGlobalAllocBytes_readback_after {m m' : Memory}
+    {aid offset i : Nat} {newBytes : List (Option UInt8)}
+    (h : writeGlobalAllocBytesV2026 m aid offset newBytes = some m')
+    (hGe : offset + newBytes.length ≤ i) :
+    ∃ alloc alloc',
+      lookupGlobalAlloc m.globals aid = some alloc ∧
+      lookupGlobalAlloc m'.globals aid = some alloc' ∧
+      get? alloc'.bytes i = get? alloc.bytes i := by
+  let ⟨alloc, hL, _, _, _, _, hL', _, _⟩ := writeGlobalAllocBytes_exact h
+  exact ⟨alloc, _, hL, hL',
+    spliceOptionBytesAt_get?_after alloc.bytes newBytes offset i hGe⟩
 
 /-- Appending a single allocation with id `n` preserves the `< n + 1` upper
 bound on allocation ids. -/
@@ -1496,6 +1598,71 @@ theorem calleeLiveGlobalAllocsV2026_nil_of_sub
       (natNotElemV2026_eq_false_of_mem (hSub a (.head _)))]
     exact calleeLiveGlobalAllocsV2026_nil_of_sub
       (fun x hx => hSub x (.tail _ hx))
+
+/-- Exact membership characterization of `calleeLiveGlobalAllocsV2026`: an
+allocation survives the filter iff it belongs to `gs`, is mutable (`.mut`), and
+its `allocId` appears in neither `callerIds` nor `unliveIds`. -/
+theorem mem_calleeLiveGlobalAllocsV2026_iff
+    {callerIds unliveIds : List AllocId} {a : CapturedAllocation} :
+    ∀ {gs : List CapturedAllocation},
+      a ∈ calleeLiveGlobalAllocsV2026 callerIds unliveIds gs ↔
+        a ∈ gs ∧ a.mutability = .mut ∧
+        (∀ x, x ∈ callerIds → x ≠ a.allocId) ∧
+        (∀ x, x ∈ unliveIds → x ≠ a.allocId)
+  | [] =>
+    Iff.intro
+      (fun h => by cases h)
+      (fun ⟨hIn, _, _, _⟩ => by cases hIn)
+  | g :: rest => by
+    have ih := mem_calleeLiveGlobalAllocsV2026_iff
+      (callerIds := callerIds) (unliveIds := unliveIds) (a := a) (gs := rest)
+    cases hMut : g.mutability with
+    | not =>
+      rw [calleeLiveGlobalAllocsV2026_cons_immutable hMut]
+      refine Iff.intro (fun h => ?_) (fun ⟨hIn, hAMut, hC, hU⟩ => ?_)
+      · let ⟨hR, hAMut, hC, hU⟩ := ih.mp h
+        exact ⟨.tail g hR, hAMut, hC, hU⟩
+      · cases hIn with
+        | head _ => rw [hAMut] at hMut; cases hMut
+        | tail _ hR => exact ih.mpr ⟨hR, hAMut, hC, hU⟩
+    | «mut» =>
+      cases hNC : natNotElemV2026 g.allocId callerIds with
+      | false =>
+        rw [calleeLiveGlobalAllocsV2026_cons_caller hNC]
+        refine Iff.intro (fun h => ?_) (fun ⟨hIn, hAMut, hC, hU⟩ => ?_)
+        · let ⟨hR, hAMut, hC, hU⟩ := ih.mp h
+          exact ⟨.tail g hR, hAMut, hC, hU⟩
+        · cases hIn with
+          | head _ =>
+            have hT := (natNotElemV2026_iff_forall_ne a.allocId callerIds).mpr hC
+            rw [hT] at hNC; cases hNC
+          | tail _ hR => exact ih.mpr ⟨hR, hAMut, hC, hU⟩
+      | true =>
+        cases hNU : natNotElemV2026 g.allocId unliveIds with
+        | false =>
+          rw [calleeLiveGlobalAllocsV2026_cons_unlive hNU]
+          refine Iff.intro (fun h => ?_) (fun ⟨hIn, hAMut, hC, hU⟩ => ?_)
+          · let ⟨hR, hAMut, hC, hU⟩ := ih.mp h
+            exact ⟨.tail g hR, hAMut, hC, hU⟩
+          · cases hIn with
+            | head _ =>
+              have hT := (natNotElemV2026_iff_forall_ne a.allocId unliveIds).mpr hU
+              rw [hT] at hNU; cases hNU
+            | tail _ hR => exact ih.mpr ⟨hR, hAMut, hC, hU⟩
+        | true =>
+          rw [calleeLiveGlobalAllocsV2026_cons_keep hMut hNC hNU]
+          refine Iff.intro (fun h => ?_) (fun ⟨hIn, hAMut, hC, hU⟩ => ?_)
+          · cases h with
+            | head _ =>
+              exact ⟨.head _, hMut,
+                (natNotElemV2026_iff_forall_ne a.allocId callerIds).mp hNC,
+                (natNotElemV2026_iff_forall_ne a.allocId unliveIds).mp hNU⟩
+            | tail _ hR =>
+              let ⟨hInR, hAMut, hC, hU⟩ := ih.mp hR
+              exact ⟨.tail g hInR, hAMut, hC, hU⟩
+          · cases hIn with
+            | head _ => exact .head _
+            | tail _ hR => exact .tail g (ih.mpr ⟨hR, hAMut, hC, hU⟩)
 
 /-! ## Part IV: Single-Frame Stepping & Deterministic Outcome Uniqueness -/
 
@@ -1743,6 +1910,35 @@ theorem v2026Step_nonCall_step_preserves_memory {body : CapturedMir}
   | inlineAsm _ _ _ =>
     rw [hKind] at hStep
     cases hStep
+
+/-- Non-call, non-drop terminators preserve `IsRootFrameV2026`. -/
+theorem v2026Step_nonCall_step_preserves_isRootFrame {body : CapturedMir}
+    {bb : BasicBlockData} {s s' : MachineState}
+    (hRoot : IsRootFrameV2026 body s)
+    (hPhase : isSupportedPhaseV2026 body.phase = true)
+    (hBB : get? body.basicBlocks s.frame.blockIdx = some bb)
+    (hEnd : s.frame.stmtIdx = length bb.statements)
+    (hNotCall : isCallTerminatorV2026 bb.terminator.kind = false)
+    (hStep : v2026Step body s = .step s') :
+    IsRootFrameV2026 body s' := by
+  have hMem :=
+    v2026Step_nonCall_step_preserves_memory hRoot hPhase hBB hEnd hNotCall hStep
+  exact ⟨by rw [hMem]; exact hRoot.1, by rw [hMem]; exact hRoot.2⟩
+
+/-- Non-call, non-drop terminators preserve `IsSingleFrameV2026`. -/
+theorem v2026Step_nonCall_step_preserves_isSingleFrame {body : CapturedMir}
+    {bb : BasicBlockData} {s s' : MachineState}
+    (hSingle : IsSingleFrameV2026 s)
+    (hPhase : isSupportedPhaseV2026 body.phase = true)
+    (hBB : get? body.basicBlocks s.frame.blockIdx = some bb)
+    (hEnd : s.frame.stmtIdx = length bb.statements)
+    (hNotCall : isCallTerminatorV2026 bb.terminator.kind = false)
+    (hStep : v2026Step body s = .step s') :
+    IsSingleFrameV2026 s' := by
+  have hMem :=
+    v2026Step_nonCall_step_preserves_memory (hSingle.toRoot body) hPhase hBB
+      hEnd hNotCall hStep
+  exact ⟨by rw [hMem]; exact hSingle.1, by rw [hMem]; exact hSingle.2⟩
 
 /-- Seal a root-frame statement step directly into `StepShieldV2026`. -/
 theorem StepShieldV2026.of_stmt_root {body : CapturedMir}
@@ -2118,6 +2314,41 @@ theorem StepGoalShieldV2026.and {body : CapturedMir}
   StepGoalShieldV2026.seal
     (runsV2026_and (StepGoalShieldV2026.unseal h₁)
       (StepGoalShieldV2026.unseal h₂))
+
+/-- Fault exclusion directly from an opaque `StepGoalShieldV2026`. -/
+theorem StepGoalShieldV2026.no_fault {body : CapturedMir}
+    {post : MirOutcome → Prop} {s s' : MachineState}
+    (h : StepGoalShieldV2026 body post s) (hReach : RunsToV2026 body s s')
+    (f : V2026StepFault) : v2026Step body s' ≠ .fault f :=
+  no_fault_of_runsV2026 (StepGoalShieldV2026.unseal h) hReach f
+
+/-- Directly seal a resumable root-frame `.return_` step bundled with
+`ReturnMemGoalV2026` into `StepGoalShieldV2026`. -/
+theorem StepGoalShieldV2026.of_root_return {body : CapturedMir}
+    {bb : BasicBlockData} {s : MachineState} {retVal : Value}
+    {W : AllocId → Prop} {extra : Prop}
+    (hRoot : IsRootFrameV2026 body s)
+    (hPhase : isSupportedPhaseV2026 body.phase = true)
+    (hBB : get? body.basicBlocks s.frame.blockIdx = some bb)
+    (hEnd : s.frame.stmtIdx = length bb.statements)
+    (hTerm : bb.terminator.kind = .return_)
+    (hRet : get? s.frame.locals 0 = some (.init retVal))
+    (hProt :
+      hasFrameDeallocProtectorConflict s.memory.borrows
+        s.memory.activeProtectors 0 (length s.frame.locals) = false)
+    (hInit : valueContainsUninit retVal = false) (hExtra : extra) :
+    let memAfter : Memory :=
+      { s.memory with
+        borrows :=
+          disableFrameBorrows s.memory.borrows 0 (length s.frame.locals) }
+    StepGoalShieldV2026 body
+      (fun out =>
+        out = .normal (retVal, memAfter) ∧
+        ReturnMemGoalV2026 W (length s.frame.locals) s.memory memAfter extra)
+      s :=
+  StepGoalShieldV2026.seal
+    (runsV2026_root_return_with_memGoal_of_root hRoot hPhase hBB hEnd hTerm
+      hRet hProt hInit hExtra)
 
 /-- Thin allow-listed `VerificationResult` bridge from `StepGoalShieldV2026`
 (inherits `Quot.sound` from

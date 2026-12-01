@@ -929,6 +929,70 @@ theorem disableFrameBorrows_eq_of_callerOwned {nLocals : Nat} :
       rw [disableFrameBorrows_eq_of_callerOwned
         (fun e he => hAll e (.tail _ he))]
 
+/-- Exact Tree Borrows permission discipline for a child borrow created by a
+reborrow or retag of mutability `mut`:
+- `.not` (shared `&T`): strictly shared (`.frozen` or `.cell`).
+- `.mut` (mutable `&mut T`): strictly reserved mutable (`.reservedFrz _` or
+  `.reservedIM`).
+Both branches are disjoint, exclude `.disabled`, and are invariant under
+read-induced transitions (`freezeTreeBorrowsOnReadAtProj`). -/
+def ReborrowPermMatchesMutV2026 (m : Mutability) (perm : TreeBorrowPerm) :
+    Prop :=
+  match m with
+  | .not => perm = .frozen ∨ perm = .cell
+  | .mut => (∃ c, perm = .reservedFrz c) ∨ perm = .reservedIM
+
+theorem sharedBorrowPerm_matches_not (decls : List LocalDecl)
+    (layouts : LayoutTable) (place : Place) :
+    ReborrowPermMatchesMutV2026 .not (sharedBorrowPerm decls layouts place) := by
+  unfold sharedBorrowPerm ReborrowPermMatchesMutV2026
+  cases placeTy decls layouts place with
+  | none => exact Or.inl rfl
+  | some ty =>
+    dsimp only
+    cases tyIsFreeze ty with
+    | true => exact Or.inl rfl
+    | false => exact Or.inr rfl
+
+theorem mutableBorrowPerm_matches_mut (decls : List LocalDecl)
+    (layouts : LayoutTable) (place : Place) :
+    ReborrowPermMatchesMutV2026 .mut (mutableBorrowPerm decls layouts place) := by
+  unfold mutableBorrowPerm ReborrowPermMatchesMutV2026
+  cases placeTy decls layouts place with
+  | none => exact Or.inl ⟨false, rfl⟩
+  | some ty =>
+    dsimp only
+    cases tyIsFreeze ty with
+    | true => exact Or.inl ⟨false, rfl⟩
+    | false => exact Or.inr rfl
+
+theorem fnEntryRetagPerm_matches_mut (m : Mutability) (pointee : RigidTy) :
+    ReborrowPermMatchesMutV2026 m (fnEntryRetagPerm m pointee) := by
+  unfold fnEntryRetagPerm ReborrowPermMatchesMutV2026
+  cases m with
+  | not =>
+    cases rigidTyIsFreeze 16 pointee with
+    | true => exact Or.inl rfl
+    | false => exact Or.inr rfl
+  | «mut» => exact Or.inl ⟨false, rfl⟩
+
+theorem retagPerm_matches_mut (kind : RetagKind) (m : Mutability)
+    (pointee : RigidTy) :
+    ReborrowPermMatchesMutV2026 m (retagPerm kind m pointee) := by
+  unfold retagPerm ReborrowPermMatchesMutV2026
+  cases kind with
+  | fnEntry => exact fnEntryRetagPerm_matches_mut m pointee
+  | default | twoPhase | raw =>
+    cases m with
+    | not =>
+      cases rigidTyIsFreeze 16 pointee with
+      | true => exact Or.inl rfl
+      | false => exact Or.inr rfl
+    | «mut» =>
+      cases rigidTyIsFreeze 16 pointee with
+      | true => exact Or.inl ⟨false, rfl⟩
+      | false => exact Or.inr rfl
+
 private theorem applyTreeBorrowTransition_meta (entry : BorrowEntry)
     (out : TreeBorrowTransition) :
     (applyTreeBorrowTransition entry out).tag = entry.tag ∧
@@ -937,8 +1001,37 @@ private theorem applyTreeBorrowTransition_meta (entry : BorrowEntry)
       entry.targetFrameDepth ∧
     (applyTreeBorrowTransition entry out).targetProjection =
       entry.targetProjection ∧
-    (applyTreeBorrowTransition entry out).parentTag = entry.parentTag := by
-  cases out <;> exact ⟨rfl, rfl, rfl, rfl, rfl⟩
+    (applyTreeBorrowTransition entry out).parentTag = entry.parentTag ∧
+    (applyTreeBorrowTransition entry out).rangeOffset = entry.rangeOffset ∧
+    (applyTreeBorrowTransition entry out).rangeLen = entry.rangeLen ∧
+    (applyTreeBorrowTransition entry out).allocDead = entry.allocDead ∧
+    (applyTreeBorrowTransition entry out).protector = entry.protector := by
+  cases out <;> exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+private theorem foreignRead_preserves_reborrowPerm (entry : BorrowEntry)
+    (isProt : Bool) (m : Mutability)
+    (hPerm : ReborrowPermMatchesMutV2026 m entry.perm) :
+    ReborrowPermMatchesMutV2026 m
+      (applyTreeBorrowTransition entry
+        (treeBorrowNodeAccess .read .foreignAccess entry.perm isProt)).perm := by
+  cases m with
+  | not =>
+    cases hPerm with
+    | inl hF => rw [hF]; exact Or.inl rfl
+    | inr hC => rw [hC]; exact Or.inr rfl
+  | «mut» =>
+    cases hPerm with
+    | inl hR =>
+      let ⟨c, hEq⟩ := hR
+      rw [hEq]
+      cases isProt with
+      | true => exact Or.inl ⟨true, rfl⟩
+      | false => exact Or.inl ⟨c, rfl⟩
+    | inr hIM =>
+      rw [hIM]
+      cases isProt with
+      | true => exact Or.inr hIM
+      | false => exact Or.inr rfl
 
 private theorem updateBorrowPermOnReadAtProj_meta (all : List BorrowEntry)
     (entry : BorrowEntry) (loc : Local) (rTag : Option Nat)
@@ -949,23 +1042,45 @@ private theorem updateBorrowPermOnReadAtProj_meta (all : List BorrowEntry)
     u.tag = entry.tag ∧ u.targetLocal = entry.targetLocal ∧
     u.targetFrameDepth = entry.targetFrameDepth ∧
     u.targetProjection = entry.targetProjection ∧
-    u.parentTag = entry.parentTag := by
+    u.parentTag = entry.parentTag ∧
+    u.rangeOffset = entry.rangeOffset ∧
+    u.rangeLen = entry.rangeLen ∧
+    u.allocDead = entry.allocDead ∧
+    u.protector = entry.protector ∧
+    (∀ m, ReborrowPermMatchesMutV2026 m entry.perm →
+      ReborrowPermMatchesMutV2026 m u.perm) := by
   unfold updateBorrowPermOnReadAtProj
   cases Bool.and (Nat.beq entry.targetFrameDepth depth)
       (Nat.beq entry.targetLocal loc) with
-  | false => exact ⟨rfl, rfl, rfl, rfl, rfl⟩
+  | false => exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, fun _ h => h⟩
   | true =>
     cases borrowEntryOverlapsWrite entry rProj rOff rLen with
-    | false => exact ⟨rfl, rfl, rfl, rfl, rfl⟩
+    | false =>
+      exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, fun _ h => h⟩
     | true =>
       dsimp only
       cases rTag with
-      | none => exact applyTreeBorrowTransition_meta entry _
+      | none =>
+        have hM := applyTreeBorrowTransition_meta entry
+          (treeBorrowNodeAccess .read .foreignAccess entry.perm
+            (isBorrowProtected prots entry))
+        exact ⟨hM.1, hM.2.1, hM.2.2.1, hM.2.2.2.1, hM.2.2.2.2.1,
+          hM.2.2.2.2.2.1, hM.2.2.2.2.2.2.1, hM.2.2.2.2.2.2.2.1,
+          hM.2.2.2.2.2.2.2.2,
+          fun m hm => foreignRead_preserves_reborrowPerm entry _ m hm⟩
       | some rt =>
         dsimp only
         cases isBorrowDescendantOrSelf all rt entry.tag with
-        | true => exact ⟨rfl, rfl, rfl, rfl, rfl⟩
-        | false => exact applyTreeBorrowTransition_meta entry _
+        | true =>
+          exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, fun _ h => h⟩
+        | false =>
+          have hM := applyTreeBorrowTransition_meta entry
+            (treeBorrowNodeAccess .read .foreignAccess entry.perm
+              (isBorrowProtected prots entry))
+          exact ⟨hM.1, hM.2.1, hM.2.2.1, hM.2.2.2.1, hM.2.2.2.2.1,
+            hM.2.2.2.2.2.1, hM.2.2.2.2.2.2.1, hM.2.2.2.2.2.2.2.1,
+            hM.2.2.2.2.2.2.2.2,
+            fun m hm => foreignRead_preserves_reborrowPerm entry _ m hm⟩
 
 theorem freezeTreeBorrowsOnReadAtProj_preserves_callerOwned
     {all : List BorrowEntry} {nLocals : Nat} {loc : Local}
@@ -1027,7 +1142,13 @@ theorem lookupBorrow_freezeTreeBorrowsOnReadAtProj_meta
         e'.targetLocal = e.targetLocal ∧
         e'.targetFrameDepth = e.targetFrameDepth ∧
         e'.targetProjection = e.targetProjection ∧
-        e'.parentTag = e.parentTag
+        e'.parentTag = e.parentTag ∧
+        e'.rangeOffset = e.rangeOffset ∧
+        e'.rangeLen = e.rangeLen ∧
+        e'.allocDead = e.allocDead ∧
+        e'.protector = e.protector ∧
+        (∀ m, ReborrowPermMatchesMutV2026 m e.perm →
+          ReborrowPermMatchesMutV2026 m e'.perm)
   | [], h => by cases h
   | entry :: rest, h => by
     unfold lookupBorrow at h
@@ -1040,16 +1161,18 @@ theorem lookupBorrow_freezeTreeBorrowsOnReadAtProj_meta
       injection h with hE
       subst hE
       refine ⟨updateBorrowPermOnReadAtProj all entry loc rTag rProj rOff rLen
-        prots depth, ?_, hM.2.1, hM.2.2.1, hM.2.2.2.1, hM.2.2.2.2⟩
+        prots depth, ?_, hM.2.1, hM.2.2.1, hM.2.2.2.1, hM.2.2.2.2.1,
+        hM.2.2.2.2.2.1, hM.2.2.2.2.2.2.1, hM.2.2.2.2.2.2.2.1,
+        hM.2.2.2.2.2.2.2.2.1, hM.2.2.2.2.2.2.2.2.2⟩
       unfold freezeTreeBorrowsOnReadAtProj lookupBorrow
       rw [hM.1, hTag]
     | false =>
       rw [hTag] at h
-      let ⟨e', hL', h1, h2, h3, h4⟩ :=
+      let ⟨e', hL', h1, h2, h3, h4, h5, h6, h7, h8, h9⟩ :=
         lookupBorrow_freezeTreeBorrowsOnReadAtProj_meta (all := all)
           (loc := loc) (rTag := rTag) (rProj := rProj) (rOff := rOff)
           (rLen := rLen) (prots := prots) (depth := depth) h
-      refine ⟨e', ?_, h1, h2, h3, h4⟩
+      refine ⟨e', ?_, h1, h2, h3, h4, h5, h6, h7, h8, h9⟩
       unfold freezeTreeBorrowsOnReadAtProj lookupBorrow
       rw [hM.1, hTag]
       exact hL'
@@ -1244,7 +1367,13 @@ structure CutMemStepV2026 (nLocals : Nat) (mem mem' : Memory) : Prop where
         e'.targetLocal = e.targetLocal ∧
         e'.targetFrameDepth = e.targetFrameDepth ∧
         e'.targetProjection = e.targetProjection ∧
-        e'.parentTag = e.parentTag
+        e'.parentTag = e.parentTag ∧
+        e'.rangeOffset = e.rangeOffset ∧
+        e'.rangeLen = e.rangeLen ∧
+        e'.allocDead = e.allocDead ∧
+        e'.protector = e.protector ∧
+        (∀ m, ReborrowPermMatchesMutV2026 m e.perm →
+          ReborrowPermMatchesMutV2026 m e'.perm)
   nextAllocIdEq : mem'.nextAllocId = mem.nextAllocId
   exposedAllocIdsEq : mem'.exposedAllocIds = mem.exposedAllocIds
   activeProtectorsSuffix :
@@ -1259,7 +1388,8 @@ theorem CutMemStepV2026.refl {body : CapturedMir} {nLocals : Nat}
     CutMemStepV2026 nLocals mem mem :=
   ⟨FramedMemV2026.refl _ mem, rfl, h.callStackNil, rfl,
    h.borrowsCallerOwned, h.nextTagFresh,
-   fun _ e hL => ⟨e, hL, rfl, rfl, rfl, rfl⟩,
+   fun _ e hL =>
+     ⟨e, hL, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, fun _ hm => hm⟩,
    rfl, rfl, ⟨[], rfl⟩, fun _ _ hN => hN⟩
 
 theorem CutMemStepV2026.trans {nLocals : Nat} {m₁ m₂ m₃ : Memory}
@@ -1271,9 +1401,13 @@ theorem CutMemStepV2026.trans {nLocals : Nat} {m₁ m₂ m₃ : Memory}
    h₂₃.callStackNil, h₂₃.activeCalleeEq.trans h₁₂.activeCalleeEq,
    h₂₃.borrowsCallerOwned, h₂₃.nextTagFresh,
    fun tag e hL => by
-     let ⟨e₂, hL₂, a₁, a₂, a₃, a₄⟩ := h₁₂.borrowsMetaPreserved tag e hL
-     let ⟨e₃, hL₃, b₁, b₂, b₃, b₄⟩ := h₂₃.borrowsMetaPreserved tag e₂ hL₂
-     exact ⟨e₃, hL₃, b₁.trans a₁, b₂.trans a₂, b₃.trans a₃, b₄.trans a₄⟩,
+     let ⟨e₂, hL₂, a₁, a₂, a₃, a₄, a₅, a₆, a₇, a₈, a₉⟩ :=
+       h₁₂.borrowsMetaPreserved tag e hL
+     let ⟨e₃, hL₃, b₁, b₂, b₃, b₄, b₅, b₆, b₇, b₈, b₉⟩ :=
+       h₂₃.borrowsMetaPreserved tag e₂ hL₂
+     exact ⟨e₃, hL₃, b₁.trans a₁, b₂.trans a₂, b₃.trans a₃, b₄.trans a₄,
+       b₅.trans a₅, b₆.trans a₆, b₇.trans a₇, b₈.trans a₈,
+       fun m hm => b₉ m (a₉ m hm)⟩,
    h₂₃.nextAllocIdEq.trans h₁₂.nextAllocIdEq,
    h₂₃.exposedAllocIdsEq.trans h₁₂.exposedAllocIdsEq,
    (by
@@ -1316,6 +1450,22 @@ private theorem bool_match_false_eq {α : Type} {b : Bool} {u v res : α} :
   intro hb hu
   rw [hb]
   exact hu
+
+private abbrev borrowKindPermV2026 (borrowKind : BorrowKind)
+    (decls : List LocalDecl) (layouts : LayoutTable) (place : Place) :
+    TreeBorrowPerm :=
+  match borrowKind with
+  | .shared => sharedBorrowPerm decls layouts place
+  | .mut _ => mutableBorrowPerm decls layouts place
+
+private theorem borrowKindPerm_matches_mut (borrowKind : BorrowKind)
+    (decls : List LocalDecl) (layouts : LayoutTable) (place : Place) :
+    ReborrowPermMatchesMutV2026
+      (match borrowKind with | .shared => .not | .mut _ => .mut)
+      (borrowKindPermV2026 borrowKind decls layouts place) := by
+  cases borrowKind with
+  | shared => exact sharedBorrowPerm_matches_not decls layouts place
+  | «mut» _ => exact mutableBorrowPerm_matches_mut decls layouts place
 
 /-- Structural closure of return-safety confinement across a real
 `Trusted.Rustc.V2026_06_01.MirSemantics.evalRvalue` deref-reborrow on a
@@ -1412,8 +1562,15 @@ theorem evalRvalue_ref_deref_callerLocal_preserves_confinement
         childE.targetLocal = parentEntry.targetLocal ∧
         childE.targetFrameDepth = parentEntry.targetFrameDepth ∧
         childE.targetProjection = fullProj ∧
+        childE.rangeOffset = parentEntry.rangeOffset ∧
+        childE.rangeLen = parentEntry.rangeLen ∧
+        childE.allocDead = parentEntry.allocDead ∧
         childE.parentTag = some parentPtr.tag ∧
-        childE.protector = none) ∧
+        childE.protector = none ∧
+        ReborrowPermMatchesMutV2026
+          (match borrowKind with | .shared => .not | .mut _ => .mut)
+          childE.perm) ∧
+      parentPtr.tag < mem.nextTag ∧
       ValueNoFrameDanglingPtrV2026 0 (length locals) mem' childVal ∧
       HasEscapingRodataPtrV2026 callerGlobals mem' childVal = false ∧
       mem'.nextTag = Nat.add mem.nextTag 1 ∧
@@ -1448,9 +1605,7 @@ theorem evalRvalue_ref_deref_callerLocal_preserves_confinement
     exact hCallerTarget
   let place : Place := { local_ := srcLid, projection := [.deref] }
   let perm : TreeBorrowPerm :=
-    match borrowKind with
-    | .shared => sharedBorrowPerm decls layouts place
-    | .mut _ => mutableBorrowPerm decls layouts place
+    borrowKindPermV2026 borrowKind decls layouts place
   let skipInitRead : Bool :=
     match perm with
     | .cell => true
@@ -1506,7 +1661,8 @@ theorem evalRvalue_ref_deref_callerLocal_preserves_confinement
       | disabled => rw [hP] at hPerm; exact False.elim hPerm
       | cell | reservedFrz | reservedIM | unique | frozen =>
         dsimp only [resolveBorrowProjectionElems, childVal, mem', childEntry,
-          borrowsAfterRead, skipInitRead, perm, place] at hNoReadUB ⊢
+          borrowsAfterRead, skipInitRead, perm, borrowKindPermV2026, place]
+          at hNoReadUB ⊢
         rw [hActiveNone, hForeignSome]
         dsimp only
         rw [hFD]
@@ -1538,7 +1694,8 @@ theorem evalRvalue_ref_deref_callerLocal_preserves_confinement
       | disabled | frozen => rw [hP] at hPerm; exact False.elim hPerm
       | cell | reservedFrz | reservedIM | unique =>
         dsimp only [resolveBorrowProjectionElems, childVal, mem', childEntry,
-          borrowsAfterRead, skipInitRead, perm, place] at hNoReadUB ⊢
+          borrowsAfterRead, skipInitRead, perm, borrowKindPermV2026, place]
+          at hNoReadUB ⊢
         rw [hActiveNone, hForeignSome]
         dsimp only
         rw [hFD]
@@ -1597,7 +1754,13 @@ theorem evalRvalue_ref_deref_callerLocal_preserves_confinement
           e'.targetLocal = e.targetLocal ∧
           e'.targetFrameDepth = e.targetFrameDepth ∧
           e'.targetProjection = e.targetProjection ∧
-          e'.parentTag = e.parentTag := by
+          e'.parentTag = e.parentTag ∧
+          e'.rangeOffset = e.rangeOffset ∧
+          e'.rangeLen = e.rangeLen ∧
+          e'.allocDead = e.allocDead ∧
+          e'.protector = e.protector ∧
+          (∀ m, ReborrowPermMatchesMutV2026 m e.perm →
+            ReborrowPermMatchesMutV2026 m e'.perm) := by
     intro tag e hL
     have hTagLt : tag < mem.nextTag := by
       have hEq : e.tag = tag := by
@@ -1622,18 +1785,18 @@ theorem evalRvalue_ref_deref_callerLocal_preserves_confinement
     dsimp only [mem', borrowsAfterRead]
     cases skipInitRead with
     | true =>
-      refine ⟨e, ?_, rfl, rfl, rfl, rfl⟩
+      refine ⟨e, ?_, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, fun _ hm => hm⟩
       unfold lookupBorrow
       rw [hHeadNe]
       exact hL
     | false =>
-      let ⟨e', hL', h1, h2, h3, h4⟩ :=
+      let ⟨e', hL', h1, h2, h3, h4, h5, h6, h7, h8, h9⟩ :=
         lookupBorrow_freezeTreeBorrowsOnReadAtProj_meta (all := mem.borrows)
           (loc := parentEntry.targetLocal) (rTag := some parentPtr.tag)
           (rProj := fullProj) (rOff := parentEntry.rangeOffset)
           (rLen := parentEntry.rangeLen) (prots := mem.activeProtectors)
           (depth := parentEntry.targetFrameDepth) hL
-      refine ⟨e', ?_, h1, h2, h3, h4⟩
+      refine ⟨e', ?_, h1, h2, h3, h4, h5, h6, h7, h8, h9⟩
       unfold lookupBorrow
       rw [hHeadNe]
       exact hL'
@@ -1664,6 +1827,24 @@ theorem evalRvalue_ref_deref_callerLocal_preserves_confinement
     unfold lookupBorrow
     dsimp only [mem', childEntry]
     rw [nat_beq_refl mem.nextTag]
+  have hParentTagLt : parentPtr.tag < mem.nextTag := by
+    have hEq : parentEntry.tag = parentPtr.tag := by
+      have hGen : ∀ {bs : List BorrowEntry} {t : Nat} {x : BorrowEntry},
+          lookupBorrow bs t = some x → x.tag = t := by
+        intro bs
+        induction bs with
+        | nil => intro _ _ h; cases h
+        | cons b rest ih =>
+          intro t x h
+          unfold lookupBorrow at h
+          cases hB : Nat.beq b.tag t with
+          | true =>
+            rw [hB] at h; injection h with hX; subst hX
+            exact Nat.eq_of_beq_eq_true hB
+          | false => rw [hB] at h; exact ih h
+      exact hGen hLook
+    rw [← hEq]
+    exact hInv.nextTagFresh parentEntry (lookupBorrow_mem hLook)
   have hNoDang :
       ValueNoFrameDanglingPtrV2026 0 (length locals) mem' childVal :=
     (valueNoFrameDanglingPtr_of_entry_callerLocals (mem := mem')
@@ -1671,8 +1852,9 @@ theorem evalRvalue_ref_deref_callerLocal_preserves_confinement
   have hNoRo : HasEscapingRodataPtrV2026 callerGlobals mem' childVal = false :=
     hasEscapingRodataPtr_entry_false callerGlobals mem' hGlobals childVal
   exact ⟨mem', hEval, hStep,
-    ⟨childEntry, hChildLook, rfl, rfl, rfl, rfl, rfl⟩, hNoDang, hNoRo,
-    rfl, rfl, rfl⟩
+    ⟨childEntry, hChildLook, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
+      borrowKindPerm_matches_mut borrowKind decls layouts place⟩,
+    hParentTagLt, hNoDang, hNoRo, rfl, rfl, rfl⟩
 
 /-- Structural closure of return-safety confinement across a real
 `Trusted.Rustc.V2026_06_01.MirSemantics.evalRvalue` deref-reborrow on a global
@@ -1949,8 +2131,13 @@ theorem evalStmt_retag_fnEntry_callerLocal_preserves_confinement
         childE.targetLocal = parentEntry.targetLocal ∧
         childE.targetFrameDepth = parentEntry.targetFrameDepth ∧
         childE.targetProjection = parentEntry.targetProjection ∧
+        childE.rangeOffset = parentEntry.rangeOffset ∧
+        childE.rangeLen = parentEntry.rangeLen ∧
+        childE.allocDead = parentEntry.allocDead ∧
         childE.parentTag = some parentPtr.tag ∧
-        childE.protector = some s.memory.nextProtector) ∧
+        childE.protector = some s.memory.nextProtector ∧
+        ReborrowPermMatchesMutV2026 mutability childE.perm) ∧
+      parentPtr.tag < s.memory.nextTag ∧
       ValueNoFrameDanglingPtrV2026 0 (length s.frame.locals) mem' childVal ∧
       HasEscapingRodataPtrV2026 callerGlobals mem' childVal = false ∧
       mem'.nextTag = Nat.add s.memory.nextTag 1 ∧
@@ -2140,7 +2327,13 @@ theorem evalStmt_retag_fnEntry_callerLocal_preserves_confinement
           e'.targetLocal = e.targetLocal ∧
           e'.targetFrameDepth = e.targetFrameDepth ∧
           e'.targetProjection = e.targetProjection ∧
-          e'.parentTag = e.parentTag := by
+          e'.parentTag = e.parentTag ∧
+          e'.rangeOffset = e.rangeOffset ∧
+          e'.rangeLen = e.rangeLen ∧
+          e'.allocDead = e.allocDead ∧
+          e'.protector = e.protector ∧
+          (∀ m, ReborrowPermMatchesMutV2026 m e.perm →
+            ReborrowPermMatchesMutV2026 m e'.perm) := by
     intro tag e hL
     have hTagEq : e.tag = tag := lookupBorrow_tag_eq hL
     have hTagLt : tag < s.memory.nextTag := by
@@ -2151,19 +2344,19 @@ theorem evalStmt_retag_fnEntry_callerLocal_preserves_confinement
     dsimp only [mem', borrowsAfterRead]
     cases skipInitRead with
     | true =>
-      refine ⟨e, ?_, rfl, rfl, rfl, rfl⟩
+      refine ⟨e, ?_, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, fun _ hm => hm⟩
       unfold lookupBorrow
       rw [hHeadNe]
       exact hL
     | false =>
-      let ⟨e', hL', h1, h2, h3, h4⟩ :=
+      let ⟨e', hL', h1, h2, h3, h4, h5, h6, h7, h8, h9⟩ :=
         lookupBorrow_freezeTreeBorrowsOnReadAtProj_meta
           (all := s.memory.borrows) (loc := parentEntry.targetLocal)
           (rTag := .some parentPtr.tag) (rProj := parentEntry.targetProjection)
           (rOff := parentEntry.rangeOffset) (rLen := parentEntry.rangeLen)
           (prots := s.memory.activeProtectors)
           (depth := parentEntry.targetFrameDepth) hL
-      refine ⟨e', ?_, h1, h2, h3, h4⟩
+      refine ⟨e', ?_, h1, h2, h3, h4, h5, h6, h7, h8, h9⟩
       unfold lookupBorrow
       rw [hHeadNe]
       exact hL'
@@ -2193,6 +2386,9 @@ theorem evalStmt_retag_fnEntry_callerLocal_preserves_confinement
       lookupBorrow mem'.borrows s.memory.nextTag = some childEntry := by
     unfold lookupBorrow
     rw [nat_beq_refl s.memory.nextTag]
+  have hParentTagLt : parentPtr.tag < s.memory.nextTag := by
+    rw [← lookupBorrow_tag_eq hLook]
+    exact hInv.nextTagFresh parentEntry (lookupBorrow_mem hLook)
   have hNoDang :
       ValueNoFrameDanglingPtrV2026 0 (length s.frame.locals) mem' childVal :=
     (valueNoFrameDanglingPtr_of_entry_callerLocals hStep.callStackNil hCO'
@@ -2200,8 +2396,9 @@ theorem evalStmt_retag_fnEntry_callerLocal_preserves_confinement
   have hNoRo : HasEscapingRodataPtrV2026 callerGlobals mem' childVal = false :=
     hasEscapingRodataPtr_entry_false callerGlobals mem' hGlobals childVal
   exact ⟨mem', hEval, hStep,
-    ⟨childEntry, hChildLook, rfl, rfl, rfl, rfl, rfl⟩, hNoDang, hNoRo,
-    rfl, rfl, rfl⟩
+    ⟨childEntry, hChildLook, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
+      fnEntryRetagPerm_matches_mut mutability pointee⟩,
+    hParentTagLt, hNoDang, hNoRo, rfl, rfl, rfl⟩
 
 /-- Structural closure of return-safety confinement across a real
 `Trusted.Rustc.V2026_06_01.MirSemantics.evalStmt` non-function-entry retag
@@ -2275,8 +2472,13 @@ theorem evalStmt_retag_nonFnEntry_callerLocal_preserves_confinement
         childE.targetLocal = parentEntry.targetLocal ∧
         childE.targetFrameDepth = parentEntry.targetFrameDepth ∧
         childE.targetProjection = parentEntry.targetProjection ∧
+        childE.rangeOffset = parentEntry.rangeOffset ∧
+        childE.rangeLen = parentEntry.rangeLen ∧
+        childE.allocDead = parentEntry.allocDead ∧
         childE.parentTag = some parentPtr.tag ∧
-        childE.protector = none) ∧
+        childE.protector = none ∧
+        ReborrowPermMatchesMutV2026 mutability childE.perm) ∧
+      parentPtr.tag < s.memory.nextTag ∧
       ValueNoFrameDanglingPtrV2026 0 (length s.frame.locals) mem' childVal ∧
       HasEscapingRodataPtrV2026 callerGlobals mem' childVal = false ∧
       mem'.nextTag = Nat.add s.memory.nextTag 1 ∧
@@ -2494,7 +2696,13 @@ theorem evalStmt_retag_nonFnEntry_callerLocal_preserves_confinement
           e'.targetLocal = e.targetLocal ∧
           e'.targetFrameDepth = e.targetFrameDepth ∧
           e'.targetProjection = e.targetProjection ∧
-          e'.parentTag = e.parentTag := by
+          e'.parentTag = e.parentTag ∧
+          e'.rangeOffset = e.rangeOffset ∧
+          e'.rangeLen = e.rangeLen ∧
+          e'.allocDead = e.allocDead ∧
+          e'.protector = e.protector ∧
+          (∀ m, ReborrowPermMatchesMutV2026 m e.perm →
+            ReborrowPermMatchesMutV2026 m e'.perm) := by
     intro tag e hL
     have hTagEq : e.tag = tag := lookupBorrow_tag_eq hL
     have hTagLt : tag < s.memory.nextTag := by
@@ -2505,19 +2713,19 @@ theorem evalStmt_retag_nonFnEntry_callerLocal_preserves_confinement
     dsimp only [mem', borrowsAfterRead]
     cases skipInitRead with
     | true =>
-      refine ⟨e, ?_, rfl, rfl, rfl, rfl⟩
+      refine ⟨e, ?_, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, fun _ hm => hm⟩
       unfold lookupBorrow
       rw [hHeadNe]
       exact hL
     | false =>
-      let ⟨e', hL', h1, h2, h3, h4⟩ :=
+      let ⟨e', hL', h1, h2, h3, h4, h5, h6, h7, h8, h9⟩ :=
         lookupBorrow_freezeTreeBorrowsOnReadAtProj_meta
           (all := s.memory.borrows) (loc := parentEntry.targetLocal)
           (rTag := .some parentPtr.tag) (rProj := parentEntry.targetProjection)
           (rOff := parentEntry.rangeOffset) (rLen := parentEntry.rangeLen)
           (prots := s.memory.activeProtectors)
           (depth := parentEntry.targetFrameDepth) hL
-      refine ⟨e', ?_, h1, h2, h3, h4⟩
+      refine ⟨e', ?_, h1, h2, h3, h4, h5, h6, h7, h8, h9⟩
       unfold lookupBorrow
       rw [hHeadNe]
       exact hL'
@@ -2547,6 +2755,9 @@ theorem evalStmt_retag_nonFnEntry_callerLocal_preserves_confinement
       lookupBorrow mem'.borrows s.memory.nextTag = some childEntry := by
     unfold lookupBorrow
     rw [nat_beq_refl s.memory.nextTag]
+  have hParentTagLt : parentPtr.tag < s.memory.nextTag := by
+    rw [← lookupBorrow_tag_eq hLook]
+    exact hInv.nextTagFresh parentEntry (lookupBorrow_mem hLook)
   have hNoDang :
       ValueNoFrameDanglingPtrV2026 0 (length s.frame.locals) mem' childVal :=
     (valueNoFrameDanglingPtr_of_entry_callerLocals hStep.callStackNil hCO'
@@ -2554,8 +2765,9 @@ theorem evalStmt_retag_nonFnEntry_callerLocal_preserves_confinement
   have hNoRo : HasEscapingRodataPtrV2026 callerGlobals mem' childVal = false :=
     hasEscapingRodataPtr_entry_false callerGlobals mem' hGlobals childVal
   exact ⟨mem', hEval, hStep,
-    ⟨childEntry, hChildLook, rfl, rfl, rfl, rfl, rfl⟩, hNoDang, hNoRo,
-    rfl, rfl, rfl⟩
+    ⟨childEntry, hChildLook, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
+      retagPerm_matches_mut retagKind mutability pointee⟩,
+    hParentTagLt, hNoDang, hNoRo, rfl, rfl, rfl⟩
 
 /-- Structural closure of return-safety confinement across a real
 `Trusted.Rustc.V2026_06_01.MirSemantics.evalStmt` retag of ANY `RetagKind` on a
@@ -3386,7 +3598,7 @@ def cutStepStmtV2026 (body : CapturedMir) (sf : CutSymFrameV2026)
         match cutSetSlot? sf.locals place.local_ (.init newSv) with
         | some locals' =>
           .ok ({ sf with stmtIdx := sf.stmtIdx + 1, locals := locals' },
-            [.nonUninit sv, .retagValid kind place.local_ sv])
+            [.retagValid kind place.local_ sv])
         | none => .error (.badLocal place.local_)
   | .setDiscriminant _ _ => .error (.unsupportedStmt stmt)
   | .deinit _ => .error (.unsupportedStmt stmt)
@@ -3788,20 +4000,33 @@ theorem cutExecTreeV2026_prepend_obs (body : CapturedMir)
 /-! ### Stage B — Reborrow-Aware Value Refinement, Obligations, & Soundness -/
 
 /-- Reborrow value refinement: `childVal` is either identical to `parentVal`
-(global/fat-slice/unchanged reborrow or retag) OR a fresh Tree Borrows child
-pointer targeting the exact same caller-owned referent in `mem`. -/
-def ReborrowValueRelV2026 (_mut : Mutability) (mem : Memory) (nLocals : Nat)
+(global-allocation or non-pointer reborrow/retag, where any `.ptr` MUST resolve
+in `mem.globals`) OR a fresh Tree Borrows child pointer carrying the EXACT same
+byte offset (`cPtr.offsetBytes = pPtr.offsetBytes`), size (`sz`), caller-owned
+referent (`targetLocal`, `targetFrameDepth`, `targetProjection`), byte range
+(`rangeOffset`, `rangeLen`), liveness (`allocDead`), strict child-tag ordering
+(`pPtr.tag < cPtr.tag`, `cEntry.parentTag = some pPtr.tag`), and
+mutability-matched Tree Borrows permission (`ReborrowPermMatchesMutV2026`). -/
+def ReborrowValueRelV2026 (m : Mutability) (mem : Memory) (nLocals : Nat)
     (parentVal childVal : Value) : Prop :=
-  childVal = parentVal ∨
+  (childVal = parentVal ∧
+    ∀ pPtr sz, parentVal = .ptr pPtr sz →
+      ∃ alloc, lookupGlobalAlloc mem.globals pPtr.allocId = some alloc) ∨
     ∃ (pPtr cPtr : ProvenancePtr) (sz : Nat) (pEntry cEntry : BorrowEntry),
       parentVal = .ptr pPtr sz ∧
       childVal = .ptr cPtr sz ∧
+      cPtr.offsetBytes = pPtr.offsetBytes ∧
+      pPtr.tag < cPtr.tag ∧
       lookupBorrow mem.borrows pPtr.tag = some pEntry ∧
       lookupBorrow mem.borrows cPtr.tag = some cEntry ∧
       cEntry.targetLocal = pEntry.targetLocal ∧
       cEntry.targetFrameDepth = pEntry.targetFrameDepth ∧
       cEntry.targetProjection = pEntry.targetProjection ∧
+      cEntry.rangeOffset = pEntry.rangeOffset ∧
+      cEntry.rangeLen = pEntry.rangeLen ∧
+      cEntry.allocDead = pEntry.allocDead ∧
       cEntry.parentTag = some pPtr.tag ∧
+      ReborrowPermMatchesMutV2026 m cEntry.perm ∧
       (cEntry.targetFrameDepth ≠ 0 ∨ nLocals ≤ cEntry.targetLocal)
 
 theorem ReborrowValueRelV2026.mono {m : Mutability} {nLocals : Nat}
@@ -3810,17 +4035,26 @@ theorem ReborrowValueRelV2026.mono {m : Mutability} {nLocals : Nat}
     (hRel : ReborrowValueRelV2026 m mem nLocals parentVal childVal) :
     ReborrowValueRelV2026 m mem' nLocals parentVal childVal := by
   cases hRel with
-  | inl hEq => exact Or.inl hEq
+  | inl hEq =>
+    refine Or.inl ⟨hEq.1, fun pPtr sz hP => ?_⟩
+    rw [hStep.globalsEq]
+    exact hEq.2 pPtr sz hP
   | inr hCh =>
-    let ⟨pPtr, cPtr, sz, pE, cE, hP, hC, hLP, hLC, hLoc, hDep, hProj, hPar,
-      hCO⟩ := hCh
-    let ⟨pE', hLP', p1, p2, p3, _⟩ := hStep.borrowsMetaPreserved pPtr.tag pE hLP
-    let ⟨cE', hLC', c1, c2, c3, c4⟩ := hStep.borrowsMetaPreserved cPtr.tag cE hLC
-    exact Or.inr ⟨pPtr, cPtr, sz, pE', cE', hP, hC, hLP', hLC',
+    let ⟨pPtr, cPtr, sz, pE, cE, hP, hC, hOff, hTagLt, hLP, hLC, hLoc, hDep,
+      hProj, hROff, hRLen, hDead, hPar, hPerm, hCO⟩ := hCh
+    let ⟨pE', hLP', p1, p2, p3, _, p5, p6, p7, _, _⟩ :=
+      hStep.borrowsMetaPreserved pPtr.tag pE hLP
+    let ⟨cE', hLC', c1, c2, c3, c4, c5, c6, c7, _, c9⟩ :=
+      hStep.borrowsMetaPreserved cPtr.tag cE hLC
+    exact Or.inr ⟨pPtr, cPtr, sz, pE', cE', hP, hC, hOff, hTagLt, hLP', hLC',
       by rw [c1, p1, hLoc],
       by rw [c2, p2, hDep],
       by rw [c3, p3, hProj],
+      by rw [c5, p5, hROff],
+      by rw [c6, p6, hRLen],
+      by rw [c7, p7, hDead],
       by rw [c4, hPar],
+      c9 m hPerm,
       by rw [c2, c1]; exact hCO⟩
 
 /-- Reborrow-aware denotation relation between `CutSymValV2026` and runtime
@@ -5300,9 +5534,8 @@ private theorem cutStepStmtV2026_sound {body : CapturedMir} {bb : BasicBlockData
               cases c with
               | dead | uninit => exact False.elim hCRel
               | init v =>
-                let ⟨_, hRetag⟩ := hObs
                 let ⟨v', ls', mem', hEvalStmt, hSetLs, hMemStep, hV'Rel, hK⟩ :=
-                  hRetag s v rfl hLenLs hCGet hCRel
+                  hObs s v rfl hLenLs hCGet hCRel
                 have hStepEq :
                     v2026Step body s = .step (advanceStmt s ls' mem') := by
                   rw [v2026Step_stmt hCur hPhase hBBs hStmts]
@@ -6808,26 +7041,31 @@ theorem canary_reborrow_u8_global_verified (p : ProvenancePtr)
       (by unfold checkDerefAlign; cases Nat.beq p.offsetBytes 0 <;> rfl)
       rfl hInBounds trivial
   let ⟨hEv, hMemStep, hConf, hNoDang, hNoRo⟩ := hG
-  refine ⟨.ptr p 8, mem, hEv, by rw [← hLen]; exact hMemStep, Or.inl rfl, ?_⟩
+  refine ⟨.ptr p 8, mem, hEv, by rw [← hLen]; exact hMemStep,
+    Or.inl ⟨rfl, fun pPtr _ hEq => by
+      injection hEq with hPp _
+      rw [← hPp]
+      exact ⟨alloc, hGlobal⟩⟩,
+    ?_⟩
   refine ⟨fun w hW => ?_, fun _ _ => rfl, fun ret hRet => ?_⟩
   · let ⟨u, hU, hRb⟩ := hW
     have hEqU : Value.ptr p 8 = u := by injection hU
     subst hEqU
     cases hRb with
-    | inl hEq => rw [hEq]
+    | inl hEq => rw [hEq.1]
     | inr hC =>
-      let ⟨_, _, _, _, _, _, hEq, _, _, _, _, _, _, _⟩ := hC
+      let ⟨_, _, _, _, _, _, hEq, _, _, _, _, _, _, _, _, _, _, _, _, _⟩ := hC
       rw [hEq]
   · let ⟨u, hU, hRb⟩ := hRet
     have hEqU : Value.ptr p 8 = u := by injection hU
     subst hEqU
     cases hRb with
     | inl hEq =>
-      rw [hEq]
+      rw [hEq.1]
       rw [hLen] at hNoDang
       exact ⟨rfl, rfl, hRetGoal, hConf, hNoDang, hNoRo⟩
     | inr hC =>
-      let ⟨pPtr, _, _, _, _, hP, _, hLk, _, _, _, _, _, _⟩ := hC
+      let ⟨pPtr, _, _, _, _, hP, _, _, _, hLk, _, _, _, _, _, _, _, _, _, _⟩ := hC
       have hPEq : p = pPtr := by injection hP
       subst hPEq
       rw [hNoBorrow] at hLk
@@ -6838,19 +7076,18 @@ arbitrary caller-owned `Memory` via
 `evalRvalue_ref_deref_callerLocal_preserves_confinement` and
 `cutExecTreeV2026_sound`.
 
-The postcondition pins the returned pointer to the SAME caller referent as the
-argument: it resolves in the final borrow table to an entry targeting caller
-slot `3` at root depth with an empty projection, and that slot still holds the
-original byte. Without this referent-identity conjunct the remaining
-conjuncts (`ValueNoFrameDanglingPtrV2026`, `HasEscapingRodataPtrV2026 = false`)
-would hold for ANY returned pointer under the caller-owned invariant, including
-an unresolvable one. The final memory is related to the entry memory by the
-full `CutMemStepV2026` (all borrow metadata preserved, no stale tag forged,
-`globals`/`nextAllocId`/`exposedAllocIds` verbatim), keeps exactly the caller's
-active protectors, and consumes exactly one fresh tag. -/
+The postcondition pins the returned pointer universally via the strengthened
+`ReborrowValueRelV2026`: exact byte offset (`cp.offsetBytes = 0`), strict child
+tag ordering (`tag < cp.tag`), exact parent lineage (`cE.parentTag = some tag`),
+exact caller referent (`targetLocal = 3`, `targetFrameDepth = 0`,
+`targetProjection = []`, `rangeOffset = 0`, `rangeLen = 1`,
+`allocDead = false`), shared Tree Borrows permission
+(`ReborrowPermMatchesMutV2026 .not cE.perm`, i.e., `.frozen` or `.cell`), full
+`CutMemStepV2026`, preserved caller byte, and return confinement. -/
 theorem canary_reborrow_u8_callerLocal_verified (tag targetByte : Nat)
     (mem : Memory)
     (hInv : CutEntryMemInvV2026 3 mem)
+    (hNoGlob : lookupGlobalAlloc mem.globals tag = none)
     (hLook :
       lookupBorrow mem.borrows tag =
         some { tag := tag
@@ -6878,6 +7115,8 @@ theorem canary_reborrow_u8_callerLocal_verified (tag targetByte : Nat)
       (fun out =>
         ∃ (cp : ProvenancePtr) (mem' : Memory) (cE : BorrowEntry),
           out = .normal (.ptr cp 8, mem') ∧
+          cp.offsetBytes = 0 ∧
+          tag < cp.tag ∧
           CutMemStepV2026 3 mem mem' ∧
           mem'.activeProtectors = mem.activeProtectors ∧
           mem'.nextTag = Nat.add mem.nextTag 1 ∧
@@ -6885,6 +7124,11 @@ theorem canary_reborrow_u8_callerLocal_verified (tag targetByte : Nat)
           cE.targetLocal = 3 ∧
           cE.targetFrameDepth = 0 ∧
           cE.targetProjection = [] ∧
+          cE.rangeOffset = 0 ∧
+          cE.rangeLen = 1 ∧
+          cE.allocDead = false ∧
+          cE.parentTag = some tag ∧
+          ReborrowPermMatchesMutV2026 .not cE.perm ∧
           get? mem'.callerLocals 3 =
             some (.init (.scalar ⟨targetByte, 1⟩)) ∧
           ValueNoFrameDanglingPtrV2026 0 3 mem' (.ptr cp 8) ∧
@@ -6923,8 +7167,9 @@ theorem canary_reborrow_u8_callerLocal_verified (tag targetByte : Nat)
         false canaryReborrowU8Body.localDecls canaryLayouts =
       some (some ([], 0)) := rfl
   let ⟨mem', hEv, hMemStep,
-      ⟨childE, hChildLk, hChLoc, hChDep, hChProj, hChPar, _⟩, hNoDang, hNoRo,
-      hTagEq, hProtEq, _⟩ :=
+      ⟨childE, hChildLk, hChLoc, hChDep, hChProj, hChROff, hChRLen, hChDead,
+        hChPar, _, hChPerm⟩,
+      hTagLt, hNoDang, hNoRo, hTagEq, hProtEq, _⟩ :=
     evalRvalue_ref_deref_callerLocal_preserves_confinement
       (locals := ls) (borrowKind := .shared) (srcLid := 1)
       (mem := mem) (decls := canaryReborrowU8Body.localDecls)
@@ -6934,16 +7179,17 @@ theorem canary_reborrow_u8_callerLocal_verified (tag targetByte : Nat)
       (hInvLs.toRun canaryReborrowU8Body) rfl hSlot rfl rfl hLook trivial
       hCallerTarget hResolve hNoReadUB rfl
   let childPtr : ProvenancePtr := { allocId := mem.nextTag, offsetBytes := 0 }
-  let ⟨pE', hPLk', hPLoc', hPDep', hPProj', _⟩ :=
-    hMemStep.borrowsMetaPreserved p.tag parentEntry hLook
+  let ⟨pE', hPLk', hPLoc', hPDep', hPProj', _, hPROff', hPRLen', hPDead', _,
+    _⟩ := hMemStep.borrowsMetaPreserved p.tag parentEntry hLook
   have hStep3 : CutMemStepV2026 3 mem mem' := by
     change CutMemStepV2026 (length (initCutSymFrameV2026 canaryReborrowU8Body).locals) mem mem'
     rw [← hLen]; exact hMemStep
   have hRbRel :
       ReborrowValueRelV2026 .not mem' 3 (.ptr p 8) (.ptr childPtr 8) :=
-    Or.inr ⟨p, childPtr, 8, pE', childE, rfl, rfl, hPLk', hChildLk,
+    Or.inr ⟨p, childPtr, 8, pE', childE, rfl, rfl, rfl, hTagLt, hPLk', hChildLk,
       hChLoc.trans hPLoc'.symm, hChDep.trans hPDep'.symm,
-      hChProj.trans hPProj'.symm, hChPar,
+      hChProj.trans hPProj'.symm, hChROff.trans hPROff'.symm,
+      hChRLen.trans hPRLen'.symm, hChDead.trans hPDead'.symm, hChPar, hChPerm,
       Or.inr (by rw [hChLoc]; exact Nat.le_refl 3)⟩
   refine ⟨.ptr childPtr 8, mem', hEv, hStep3, hRbRel, ?_⟩
   refine ⟨fun w hW => ?_, fun _ _ => rfl, fun ret hRet => ?_⟩
@@ -6951,9 +7197,9 @@ theorem canary_reborrow_u8_callerLocal_verified (tag targetByte : Nat)
     have hEqU : Value.ptr p 8 = u := by injection hU
     subst hEqU
     cases hRb with
-    | inl hEq => rw [hEq]
+    | inl hEq => rw [hEq.1]
     | inr hC =>
-      let ⟨_, _, _, _, _, _, hEq, _, _, _, _, _, _, _⟩ := hC
+      let ⟨_, _, _, _, _, _, hEq, _, _, _, _, _, _, _, _, _, _, _, _, _⟩ := hC
       rw [hEq]
   · let ⟨u, hU, hRb⟩ := hRet
     have hEqU : Value.ptr p 8 = u := by injection hU
@@ -6963,38 +7209,33 @@ theorem canary_reborrow_u8_callerLocal_verified (tag targetByte : Nat)
         hStep3.borrowsCallerOwned ret).1
     have hNoRo' : HasEscapingRodataPtrV2026 mem.globals mem' ret = false :=
       hasEscapingRodataPtr_entry_false mem.globals mem' hStep3.globalsEq ret
-    have hRetIsPtr :
-        ∃ (cp : ProvenancePtr) (cE : BorrowEntry),
-          ret = .ptr cp 8 ∧
-          lookupBorrow mem'.borrows cp.tag = some cE ∧
-          cE.targetLocal = 3 ∧
-          cE.targetFrameDepth = 0 ∧
-          cE.targetProjection = [] := by
-      cases hRb with
-      | inl hEq => exact ⟨p, pE', hEq, hPLk', hPLoc', hPDep', hPProj'⟩
-      | inr hC =>
-        let ⟨pPtr, cp, sz, pEn, cEn, hP1, hP2, hLkP, hLkC, hLoc, hDep, hProj,
-          _, _⟩ := hC
-        have hSzEq : sz = 8 := by injection hP1 with _ hS; exact hS.symm
-        have hPEq : pPtr = p := by injection hP1 with hPp _; exact hPp.symm
-        subst hSzEq
-        subst hPEq
-        have hPEn : pEn = pE' := by
-          rw [hPLk'] at hLkP
-          injection hLkP with hE
-          exact hE.symm
-        subst hPEn
-        exact ⟨cp, cEn, hP2, hLkC, hLoc.trans hPLoc', hDep.trans hPDep',
-          hProj.trans hPProj'⟩
-    let ⟨cp, cE, hRetEq, hCLk, hCLoc, hCDep, hCProj⟩ := hRetIsPtr
-    have hNoU : valueContainsUninit ret = false := by rw [hRetEq]
-    have hReferent :
-        get? mem'.callerLocals 3 = some (.init (.scalar ⟨targetByte, 1⟩)) := by
-      rw [hStep3.framed.callerLocalsEq]
-      exact hCallerTarget
-    subst hRetEq
-    exact ⟨hNoU, cp, mem', cE, rfl, hStep3, hProtEq, hTagEq, hCLk, hCLoc,
-      hCDep, hCProj, hReferent, hNoDang', hNoRo'⟩
+    cases hRb with
+    | inl hEq =>
+      let ⟨alloc, hGlob⟩ := hEq.2 p 8 rfl
+      rw [hStep3.globalsEq, hNoGlob] at hGlob
+      cases hGlob
+    | inr hC =>
+      let ⟨pPtr, cp, sz, pEn, cEn, hP1, hP2, hOff, hTagGt, hLkP, hLkC, hLoc,
+        hDep, hProj, hROff, hRLen, hDead, hPar, hPerm, _⟩ := hC
+      have hSzEq : sz = 8 := by injection hP1 with _ hS; exact hS.symm
+      have hPEq : pPtr = p := by injection hP1 with hPp _; exact hPp.symm
+      subst hSzEq
+      subst hPEq
+      have hPEn : pEn = pE' := by
+        rw [hPLk'] at hLkP
+        injection hLkP with hE
+        exact hE.symm
+      subst hPEn
+      have hNoU : valueContainsUninit ret = false := by rw [hP2]
+      have hReferent :
+          get? mem'.callerLocals 3 = some (.init (.scalar ⟨targetByte, 1⟩)) := by
+        rw [hStep3.framed.callerLocalsEq]
+        exact hCallerTarget
+      subst hP2
+      exact ⟨hNoU, cp, mem', cEn, rfl, hOff, hTagGt, hStep3, hProtEq, hTagEq,
+        hLkC, hLoc.trans hPLoc', hDep.trans hPDep', hProj.trans hPProj',
+        hROff.trans hPROff', hRLen.trans hPRLen', hDead.trans hPDead', hPar,
+        hPerm, hReferent, hNoDang', hNoRo'⟩
 
 /-- Concrete `V2026_06_01` `CapturedMir` body for
 `id_ref_retag_fnEntry(x: &u8) -> &u8`: executes
@@ -7016,26 +7257,29 @@ theorem canary_retag_fnEntry_u8_tree :
     cutExecTreeV2026 canaryRetagFnEntryU8Body CutConfigV2026.empty 8
       (initCutSymFrameV2026 canaryRetagFnEntryU8Body) [] =
       .ok (.ret (.reborrow .not (.arg 0))
-        [ .nonUninit (.arg 0)
-        , .retagValid .fnEntry 1 (.arg 0)
+        [ .retagValid .fnEntry 1 (.arg 0)
         , .nonUninit (.reborrow .not (.arg 0))
         , .validLoaded (.move (canaryPlace 1)) (.reborrow .not (.arg 0)) ]) :=
   rfl
 
-/-- Canary 3c: End-to-end `StatementKind.retag .fnEntry` over arbitrary
-caller-owned `Memory`, discharged via
+/-- Canary 3c: End-to-end `StatementKind.retag .fnEntry` over arbitrary byte
+offset `offset` and arbitrary caller-owned `Memory`, discharged via
 `evalStmt_retag_fnEntry_callerLocal_preserves_confinement` and
 `cutExecTreeV2026_sound`.
 
 Proves the fresh protector `mem.nextProtector` attached to child tag
 `mem.nextTag` is pushed onto `activeProtectors`, does NOT fault
 `TerminatorKind.return_` (since target slot `3 ≥ 2` is caller-owned), survives
-`disableFrameBorrows` intact, preserves `CutMemStepV2026`, pins referent
-identity to caller slot `3`, and maintains `ValueNoFrameDanglingPtrV2026` and
+`disableFrameBorrows` intact, preserves `CutMemStepV2026`, pins exact byte
+offset (`cp.offsetBytes = offset`), strict child tag ordering (`tag < cp.tag`),
+parent lineage (`cE.parentTag = some tag`), range/liveness metadata, shared
+Tree Borrows permission (`ReborrowPermMatchesMutV2026 .not cE.perm`), referent
+identity to caller slot `3`, `ValueNoFrameDanglingPtrV2026`, and
 `HasEscapingRodataPtrV2026 = false`. -/
-theorem canary_retag_fnEntry_u8_callerLocal_verified (tag targetByte : Nat)
-    (mem : Memory)
+theorem canary_retag_fnEntry_u8_callerLocal_verified
+    (tag offset targetByte : Nat) (mem : Memory)
     (hInv : CutEntryMemInvV2026 2 mem)
+    (hNoGlob : lookupGlobalAlloc mem.globals tag = none)
     (hLook :
       lookupBorrow mem.borrows tag =
         some { tag := tag
@@ -7052,11 +7296,13 @@ theorem canary_retag_fnEntry_u8_callerLocal_verified (tag targetByte : Nat)
     (hNoReadUB :
       hasTreeReadUB mem.borrows mem.borrows mem.activeProtectors
         3 (.some tag) [] 0 1 0 = false) :
-    let p : ProvenancePtr := { allocId := tag, offsetBytes := 0 }
+    let p : ProvenancePtr := { allocId := tag, offsetBytes := offset }
     RunsV2026 canaryRetagFnEntryU8Body
       (fun out =>
         ∃ (cp : ProvenancePtr) (mem' : Memory) (protE cE : BorrowEntry),
           out = .normal (.ptr cp 8, mem') ∧
+          cp.offsetBytes = offset ∧
+          tag < cp.tag ∧
           CutMemStepV2026 2 mem mem' ∧
           mem'.nextTag = Nat.add mem.nextTag 1 ∧
           mem'.nextProtector = Nat.add mem.nextProtector 1 ∧
@@ -7069,6 +7315,11 @@ theorem canary_retag_fnEntry_u8_callerLocal_verified (tag targetByte : Nat)
           cE.targetLocal = 3 ∧
           cE.targetFrameDepth = 0 ∧
           cE.targetProjection = [] ∧
+          cE.rangeOffset = 0 ∧
+          cE.rangeLen = 1 ∧
+          cE.allocDead = false ∧
+          cE.parentTag = some tag ∧
+          ReborrowPermMatchesMutV2026 .not cE.perm ∧
           get? mem'.callerLocals 3 =
             some (.init (.scalar ⟨targetByte, 1⟩)) ∧
           ValueNoFrameDanglingPtrV2026 0 2 mem' (.ptr cp 8) ∧
@@ -7093,187 +7344,122 @@ theorem canary_retag_fnEntry_u8_callerLocal_verified (tag targetByte : Nat)
     (sf := initCutSymFrameV2026 canaryRetagFnEntryU8Body)
     hInv hFr canary_retag_fnEntry_u8_tree
     (fun _ _ _ h => False.elim h) (fun _ _ _ _ _ _ h => False.elim h) ?_
-  refine ⟨fun w hW => ?_, ?_⟩
-  · have hEqW : Value.ptr p 8 = w := by injection hW
-    subst hEqW; rfl
-  · intro s₁ v₁ hMemEq0 hLen₁0 hSlot₁ hVRel₁
-    have hMemEq : s₁.memory = mem := hMemEq0
-    have hLen₁ : length s₁.frame.locals = 2 := hLen₁0
-    have hEqV₁ : Value.ptr p 8 = v₁ := by injection hVRel₁
-    subst hEqV₁
-    let childPtr : ProvenancePtr :=
-      { allocId := mem.nextTag, offsetBytes := 0 }
-    have hLt₁ : 1 < s₁.frame.locals.length := by
-      have h1 : 1 < length s₁.frame.locals := by rw [hLen₁]; exact Nat.lt_succ_self 1
-      exact h1
-    let locals₁ : List LocalSlot :=
-      s₁.frame.locals.set 1 (.init (.ptr childPtr 8))
-    have hSet₁ :
-        set? s₁.frame.locals 1 (.init (.ptr childPtr 8)) = some locals₁ := by
-      unfold set?
-      rw [ite_true_of hLt₁]
-    have hInvS₁ :
-        CutRunMemInvV2026 canaryRetagFnEntryU8Body (length s₁.frame.locals)
-          s₁.memory := by
-      rw [hLen₁, hMemEq]
-      exact hInv.toRun canaryRetagFnEntryU8Body
-    have hLookS₁ : lookupBorrow s₁.memory.borrows tag = some parentEntry := by
-      rw [hMemEq]; exact hLook
-    have hNoUBS₁ :
-        hasTreeReadUB s₁.memory.borrows s₁.memory.borrows
-          s₁.memory.activeProtectors 3 (.some tag) [] 0 1 0 = false := by
-      rw [hMemEq]; exact hNoReadUB
-    have hSetS₁ :
-        set? s₁.frame.locals 1
-            (.init (.ptr
-              { allocId := s₁.memory.nextTag, offsetBytes := p.offsetBytes } 8)) =
-          some locals₁ := by
-      rw [hMemEq]; exact hSet₁
-    let ⟨mem', hEvalRetag, hMemStep,
-        ⟨childE, hChildLk, hChLoc, hChDep, hChProj, hChPar, hChProt⟩,
-        _, _, hTagEq, hProtNext, hActProt⟩ :=
-      evalStmt_retag_fnEntry_callerLocal_preserves_confinement
-        (body := canaryRetagFnEntryU8Body) (s := s₁) (lid := 1)
-        (decls := canaryRetagFnEntryU8Body.localDecls)
-        (layouts := canaryLayouts) (parentPtr := p) (ptrSz := 8)
-        (decl := canaryDecl "x" canaryRefU8Ty) (mutability := .not)
-        (pointee := .uint .u8) (parentEntry := parentEntry)
-        (locals' := locals₁) (callerGlobals := mem.globals)
-        hInvS₁ (by rw [hMemEq]) hSlot₁ rfl rfl rfl hLookS₁ trivial
-        hNoUBS₁ hSetS₁
-    have hStep2 : CutMemStepV2026 2 mem mem' := by
-      rw [← hMemEq, ← hLen₁]; exact hMemStep
-    let ⟨pE', hPLk', hPLoc', hPDep', hPProj', _⟩ :=
-      hStep2.borrowsMetaPreserved p.tag parentEntry hLook
-    have hChildLk' : lookupBorrow mem'.borrows mem.nextTag = some childE := by
-      rw [← hMemEq]; exact hChildLk
-    have hChProt' : childE.protector = some mem.nextProtector := by
-      rw [← hMemEq]; exact hChProt
-    have hTagEq' : mem'.nextTag = Nat.add mem.nextTag 1 := by
-      rw [← hMemEq]; exact hTagEq
-    have hProtNext' : mem'.nextProtector = Nat.add mem.nextProtector 1 := by
-      rw [← hMemEq]; exact hProtNext
-    have hActProt' :
-        mem'.activeProtectors = mem.nextProtector :: mem.activeProtectors := by
-      rw [← hMemEq]; exact hActProt
-    have hRbRel :
-        ReborrowValueRelV2026 .not mem' 2 (.ptr p 8) (.ptr childPtr 8) :=
-      Or.inr ⟨p, childPtr, 8, pE', childE, rfl, rfl, hPLk', hChildLk',
-        hChLoc.trans hPLoc'.symm, hChDep.trans hPDep'.symm,
-        hChProj.trans hPProj'.symm, hChPar,
-        Or.inr (by rw [hChLoc]; exact Nat.le_succ 2)⟩
-    refine ⟨.ptr childPtr 8, locals₁, mem', hEvalRetag, hSet₁, hStep2, hRbRel,
-      ?_⟩
-    refine ⟨fun w hW => ?_, fun _ _ => rfl, fun ret hRet => ?_⟩
-    · let ⟨u, hU, hRb⟩ := hW
-      have hEqU : Value.ptr p 8 = u := by injection hU
-      subst hEqU
-      cases hRb with
-      | inl hEq => rw [hEq]
-      | inr hC =>
-        let ⟨_, _, _, _, _, _, hEq, _, _, _, _, _, _, _⟩ := hC
-        rw [hEq]
-    · let ⟨u, hU, hRb⟩ := hRet
-      have hEqU : Value.ptr p 8 = u := by injection hU
-      subst hEqU
-      have hNoDang' : ValueNoFrameDanglingPtrV2026 0 2 mem' ret :=
-        (valueNoFrameDanglingPtr_of_entry_callerLocals hStep2.callStackNil
-          hStep2.borrowsCallerOwned ret).1
-      have hNoRo' : HasEscapingRodataPtrV2026 mem.globals mem' ret = false :=
-        hasEscapingRodataPtr_entry_false mem.globals mem' hStep2.globalsEq ret
-      have hRetIsPtr :
-          ∃ (cp : ProvenancePtr) (cE : BorrowEntry),
-            ret = .ptr cp 8 ∧
-            lookupBorrow mem'.borrows cp.tag = some cE ∧
-            cE.targetLocal = 3 ∧
-            cE.targetFrameDepth = 0 ∧
-            cE.targetProjection = [] := by
-        cases hRb with
-        | inl hEq => exact ⟨p, pE', hEq, hPLk', hPLoc', hPDep', hPProj'⟩
-        | inr hC =>
-          let ⟨pPtr, cp, sz, pEn, cEn, hP1, hP2, hLkP, hLkC, hLoc, hDep, hProj,
-            _, _⟩ := hC
-          have hSzEq : sz = 8 := by injection hP1 with _ hS; exact hS.symm
-          have hPEq : pPtr = p := by injection hP1 with hPp _; exact hPp.symm
-          subst hSzEq; subst hPEq
-          have hPEn : pEn = pE' := by
-            rw [hPLk'] at hLkP
-            injection hLkP with hE
-            exact hE.symm
-          subst hPEn
-          exact ⟨cp, cEn, hP2, hLkC, hLoc.trans hPLoc', hDep.trans hPDep',
-            hProj.trans hPProj'⟩
-      let ⟨cp, cE, hRetEq, hCLk, hCLoc, hCDep, hCProj⟩ := hRetIsPtr
-      have hNoU : valueContainsUninit ret = false := by rw [hRetEq]
+  intro s₁ v₁ hMemEq0 hLen₁0 hSlot₁ hVRel₁
+  have hMemEq : s₁.memory = mem := hMemEq0
+  have hLen₁ : length s₁.frame.locals = 2 := hLen₁0
+  have hEqV₁ : Value.ptr p 8 = v₁ := by injection hVRel₁
+  subst hEqV₁
+  let childPtr : ProvenancePtr :=
+    { allocId := mem.nextTag, offsetBytes := offset }
+  have hLt₁ : 1 < s₁.frame.locals.length := by
+    have h1 : 1 < length s₁.frame.locals := by rw [hLen₁]; exact Nat.lt_succ_self 1
+    exact h1
+  let locals₁ : List LocalSlot :=
+    s₁.frame.locals.set 1 (.init (.ptr childPtr 8))
+  have hSet₁ :
+      set? s₁.frame.locals 1 (.init (.ptr childPtr 8)) = some locals₁ := by
+    unfold set?
+    rw [ite_true_of hLt₁]
+  have hInvS₁ :
+      CutRunMemInvV2026 canaryRetagFnEntryU8Body (length s₁.frame.locals)
+        s₁.memory := by
+    rw [hLen₁, hMemEq]
+    exact hInv.toRun canaryRetagFnEntryU8Body
+  have hLookS₁ : lookupBorrow s₁.memory.borrows tag = some parentEntry := by
+    rw [hMemEq]; exact hLook
+  have hNoUBS₁ :
+      hasTreeReadUB s₁.memory.borrows s₁.memory.borrows
+        s₁.memory.activeProtectors 3 (.some tag) [] 0 1 0 = false := by
+    rw [hMemEq]; exact hNoReadUB
+  have hSetS₁ :
+      set? s₁.frame.locals 1
+          (.init (.ptr
+            { allocId := s₁.memory.nextTag, offsetBytes := p.offsetBytes } 8)) =
+        some locals₁ := by
+    rw [hMemEq]; exact hSet₁
+  let ⟨mem', hEvalRetag, hMemStep,
+      ⟨childE, hChildLk, hChLoc, hChDep, hChProj, hChROff, hChRLen, hChDead,
+        hChPar, hChProt, hChPerm⟩,
+      hTagLt, _, _, hTagEq, hProtNext, hActProt⟩ :=
+    evalStmt_retag_fnEntry_callerLocal_preserves_confinement
+      (body := canaryRetagFnEntryU8Body) (s := s₁) (lid := 1)
+      (decls := canaryRetagFnEntryU8Body.localDecls)
+      (layouts := canaryLayouts) (parentPtr := p) (ptrSz := 8)
+      (decl := canaryDecl "x" canaryRefU8Ty) (mutability := .not)
+      (pointee := .uint .u8) (parentEntry := parentEntry)
+      (locals' := locals₁) (callerGlobals := mem.globals)
+      hInvS₁ (by rw [hMemEq]) hSlot₁ rfl rfl rfl hLookS₁ trivial
+      hNoUBS₁ hSetS₁
+  have hStep2 : CutMemStepV2026 2 mem mem' := by
+    rw [← hMemEq, ← hLen₁]; exact hMemStep
+  let ⟨pE', hPLk', hPLoc', hPDep', hPProj', _, hPROff', hPRLen', hPDead', _,
+    _⟩ := hStep2.borrowsMetaPreserved p.tag parentEntry hLook
+  have hChildLk' : lookupBorrow mem'.borrows mem.nextTag = some childE := by
+    rw [← hMemEq]; exact hChildLk
+  have hTagLt' : tag < mem.nextTag := by
+    rw [← hMemEq]; exact hTagLt
+  have hChProt' : childE.protector = some mem.nextProtector := by
+    rw [← hMemEq]; exact hChProt
+  have hTagEq' : mem'.nextTag = Nat.add mem.nextTag 1 := by
+    rw [← hMemEq]; exact hTagEq
+  have hProtNext' : mem'.nextProtector = Nat.add mem.nextProtector 1 := by
+    rw [← hMemEq]; exact hProtNext
+  have hActProt' :
+      mem'.activeProtectors = mem.nextProtector :: mem.activeProtectors := by
+    rw [← hMemEq]; exact hActProt
+  have hRbRel :
+      ReborrowValueRelV2026 .not mem' 2 (.ptr p 8) (.ptr childPtr 8) :=
+    Or.inr ⟨p, childPtr, 8, pE', childE, rfl, rfl, rfl, hTagLt', hPLk',
+      hChildLk', hChLoc.trans hPLoc'.symm, hChDep.trans hPDep'.symm,
+      hChProj.trans hPProj'.symm, hChROff.trans hPROff'.symm,
+      hChRLen.trans hPRLen'.symm, hChDead.trans hPDead'.symm, hChPar, hChPerm,
+      Or.inr (by rw [hChLoc]; exact Nat.le_succ 2)⟩
+  refine ⟨.ptr childPtr 8, locals₁, mem', hEvalRetag, hSet₁, hStep2, hRbRel,
+    ?_⟩
+  refine ⟨fun w hW => ?_, fun _ _ => rfl, fun ret hRet => ?_⟩
+  · let ⟨u, hU, hRb⟩ := hW
+    have hEqU : Value.ptr p 8 = u := by injection hU
+    subst hEqU
+    cases hRb with
+    | inl hEq => rw [hEq.1]
+    | inr hC =>
+      let ⟨_, _, _, _, _, _, hEq, _, _, _, _, _, _, _, _, _, _, _, _, _⟩ := hC
+      rw [hEq]
+  · let ⟨u, hU, hRb⟩ := hRet
+    have hEqU : Value.ptr p 8 = u := by injection hU
+    subst hEqU
+    have hNoDang' : ValueNoFrameDanglingPtrV2026 0 2 mem' ret :=
+      (valueNoFrameDanglingPtr_of_entry_callerLocals hStep2.callStackNil
+        hStep2.borrowsCallerOwned ret).1
+    have hNoRo' : HasEscapingRodataPtrV2026 mem.globals mem' ret = false :=
+      hasEscapingRodataPtr_entry_false mem.globals mem' hStep2.globalsEq ret
+    cases hRb with
+    | inl hEq =>
+      let ⟨alloc, hGlob⟩ := hEq.2 p 8 rfl
+      rw [hStep2.globalsEq, hNoGlob] at hGlob
+      cases hGlob
+    | inr hC =>
+      let ⟨pPtr, cp, sz, pEn, cEn, hP1, hP2, hOff, hTagGt, hLkP, hLkC, hLoc,
+        hDep, hProj, hROff, hRLen, hDead, hPar, hPerm, _⟩ := hC
+      have hSzEq : sz = 8 := by injection hP1 with _ hS; exact hS.symm
+      have hPEq : pPtr = p := by injection hP1 with hPp _; exact hPp.symm
+      subst hSzEq; subst hPEq
+      have hPEn : pEn = pE' := by
+        rw [hPLk'] at hLkP
+        injection hLkP with hE
+        exact hE.symm
+      subst hPEn
+      have hNoU : valueContainsUninit ret = false := by rw [hP2]
       have hReferent :
           get? mem'.callerLocals 3 = some (.init (.scalar ⟨targetByte, 1⟩)) := by
         rw [hStep2.framed.callerLocalsEq]
         exact hCallerTarget
-      subst hRetEq
-      exact ⟨hNoU, cp, mem', childE, cE, rfl, hStep2, hTagEq', hProtNext',
-        hActProt', hChildLk', hChProt', hChLoc, hChPar, hCLk, hCLoc, hCDep,
-        hCProj, hReferent, hNoDang', hNoRo'⟩
-
-/-- Non-vacuity witness for Canary 3c: concrete caller memory where every
-precondition of `canary_retag_fnEntry_u8_callerLocal_verified` discharges
-directly by `rfl` / elementary arithmetic. -/
-theorem canary_retag_fnEntry_u8_concrete (targetByte : Nat) :
-    let mem0 : Memory :=
-      { nextAllocId := 0
-        globals := []
-        borrows :=
-          [{ tag := 1
-             targetLocal := 3
-             targetProjection := []
-             perm := .unique
-             rangeOffset := 0
-             rangeLen := 1
-             parentTag := none
-             targetFrameDepth := 0
-             allocDead := false }]
-        nextTag := 2
-        activeProtectors := []
-        nextProtector := 7
-        callees := []
-        callStack := []
-        activeCallee := none
-        callerLocals :=
-          [.dead, .dead, .dead, .init (.scalar ⟨targetByte, 1⟩)]
-        traitImpls := [] }
-    RunsV2026 canaryRetagFnEntryU8Body
-      (fun out =>
-        ∃ (cp : ProvenancePtr) (mem' : Memory) (protE cE : BorrowEntry),
-          out = .normal (.ptr cp 8, mem') ∧
-          CutMemStepV2026 2 mem0 mem' ∧
-          mem'.nextTag = 3 ∧
-          mem'.nextProtector = 8 ∧
-          mem'.activeProtectors = [7] ∧
-          lookupBorrow mem'.borrows 2 = some protE ∧
-          protE.protector = some 7 ∧
-          protE.targetLocal = 3 ∧
-          protE.parentTag = some 1 ∧
-          lookupBorrow mem'.borrows cp.tag = some cE ∧
-          cE.targetLocal = 3 ∧
-          cE.targetFrameDepth = 0 ∧
-          cE.targetProjection = [] ∧
-          get? mem'.callerLocals 3 =
-            some (.init (.scalar ⟨targetByte, 1⟩)) ∧
-          ValueNoFrameDanglingPtrV2026 0 2 mem' (.ptr cp 8) ∧
-          HasEscapingRodataPtrV2026 mem0.globals mem' (.ptr cp 8) = false)
-      (Trusted.VerificationResult.initMachineStateWithMemoryAndCallees
-        canaryRetagFnEntryU8Body [.ptr { allocId := 1, offsetBytes := 0 } 8]
-        mem0 []) := by
-  intro mem0
-  refine canary_retag_fnEntry_u8_callerLocal_verified 1 targetByte mem0
-    ⟨rfl, rfl, ?_, ?_⟩ rfl rfl rfl
-  · intro e he
-    cases he with
-    | head _ => exact Or.inr (Nat.le_succ 2)
-    | tail _ hNil => cases hNil
-  · intro e he
-    cases he with
-    | head _ => exact Nat.lt_succ_self 1
-    | tail _ hNil => cases hNil
+      subst hP2
+      exact ⟨hNoU, cp, mem', childE, cEn, rfl, hOff, hTagGt, hStep2, hTagEq',
+        hProtNext', hActProt', hChildLk', hChProt', hChLoc, hChPar, hLkC,
+        hLoc.trans hPLoc', hDep.trans hPDep', hProj.trans hPProj',
+        hROff.trans hPROff', hRLen.trans hPRLen', hDead.trans hPDead', hPar,
+        hPerm, hReferent, hNoDang', hNoRo'⟩
 
 /-- Concrete caller memory of `canary_retag_fnEntry_u8_concrete`: one unique
 caller borrow (tag `1`) of caller slot `3`, next tag `2`, next protector `7`. -/
@@ -7300,16 +7486,105 @@ def canaryRetagConcreteMemV2026 (targetByte : Nat) : Memory :=
       [.dead, .dead, .dead, .init (.scalar ⟨targetByte, 1⟩)]
     traitImpls := [] }
 
+/-- Non-vacuity witness for Canary 3c: concrete caller memory where every
+precondition of `canary_retag_fnEntry_u8_callerLocal_verified` discharges
+directly by `rfl` / elementary arithmetic.
+
+With the strengthened `ReborrowValueRelV2026` (`cp.offsetBytes = 0`,
+`1 < cp.tag`, and `cp.tag < mem'.nextTag = 3`), pure symbolic execution ALONE
+now pins the EXACT returned pointer `{ allocId := 2, offsetBytes := 0 }`,
+protector `some 7`, and shared permission (`ReborrowPermMatchesMutV2026 .not`),
+without needing a separate concrete step trace. -/
+theorem canary_retag_fnEntry_u8_concrete (targetByte : Nat) :
+    let mem0 : Memory := canaryRetagConcreteMemV2026 targetByte
+    RunsV2026 canaryRetagFnEntryU8Body
+      (fun out =>
+        ∃ (mem' : Memory) (cE : BorrowEntry),
+          out = .normal (.ptr { allocId := 2, offsetBytes := 0 } 8, mem') ∧
+          CutMemStepV2026 2 mem0 mem' ∧
+          mem'.nextTag = 3 ∧
+          mem'.nextProtector = 8 ∧
+          mem'.activeProtectors = [7] ∧
+          lookupBorrow mem'.borrows 2 = some cE ∧
+          cE.protector = some 7 ∧
+          cE.targetLocal = 3 ∧
+          cE.targetFrameDepth = 0 ∧
+          cE.targetProjection = [] ∧
+          cE.rangeOffset = 0 ∧
+          cE.rangeLen = 1 ∧
+          cE.allocDead = false ∧
+          cE.parentTag = some 1 ∧
+          ReborrowPermMatchesMutV2026 .not cE.perm ∧
+          get? mem'.callerLocals 3 =
+            some (.init (.scalar ⟨targetByte, 1⟩)) ∧
+          ValueNoFrameDanglingPtrV2026 0 2 mem'
+            (.ptr { allocId := 2, offsetBytes := 0 } 8) ∧
+          HasEscapingRodataPtrV2026 mem0.globals mem'
+            (.ptr { allocId := 2, offsetBytes := 0 } 8) = false)
+      (Trusted.VerificationResult.initMachineStateWithMemoryAndCallees
+        canaryRetagFnEntryU8Body [.ptr { allocId := 1, offsetBytes := 0 } 8]
+        mem0 []) := by
+  intro mem0
+  have hSym :=
+    canary_retag_fnEntry_u8_callerLocal_verified 1 0 targetByte mem0
+      ⟨rfl, rfl,
+        (fun e he => by
+          cases he with
+          | head _ => exact Or.inr (Nat.le_succ 2)
+          | tail _ hNil => cases hNil),
+        (fun e he => by
+          cases he with
+          | head _ => exact Nat.lt_succ_self 1
+          | tail _ hNil => cases hNil)⟩
+      rfl rfl rfl rfl
+  refine runsV2026_mono (fun out h => ?_) hSym
+  let ⟨cp, mem', protE, cE, hOut, hOff, hGt1, hStep, hTagEq, hProtNext, hAct,
+    hProtLk, hProtId, _, _, hCLk, hCLoc, hCDep, hCProj, hCROff, hCRLen, hCDead,
+    hCPar, hCPerm, hRef, hNoDang, hNoRo⟩ := h
+  have hLt3 : cp.tag < 3 := by
+    have hTagEqE : cE.tag = cp.tag := lookupBorrow_tag_eq hCLk
+    have hLt := hStep.nextTagFresh cE (lookupBorrow_mem hCLk)
+    rw [hTagEqE, hTagEq] at hLt
+    exact hLt
+  have hTag2 : cp.tag = 2 := by
+    cases cp with
+    | mk aid off =>
+      dsimp only [ProvenancePtr.tag] at hGt1 hLt3 ⊢
+      cases aid with
+      | zero => cases hGt1
+      | succ k1 =>
+        cases k1 with
+        | zero => exact False.elim (Nat.not_lt_of_ge (Nat.le_refl 1) hGt1)
+        | succ k2 =>
+          cases k2 with
+          | zero => rfl
+          | succ k3 =>
+            exact False.elim
+              (Nat.not_lt_of_ge (Nat.succ_le_succ (Nat.succ_le_succ
+                (Nat.succ_le_succ (Nat.zero_le k3)))) hLt3)
+  have hCpEq : cp = { allocId := 2, offsetBytes := 0 } := by
+    cases cp with
+    | mk aid off =>
+      dsimp only [ProvenancePtr.tag] at hTag2 hOff
+      subst hTag2
+      subst hOff
+      rfl
+  subst hCpEq
+  have hProtCE : cE = protE := by
+    dsimp only [mem0, canaryRetagConcreteMemV2026] at hProtLk
+    dsimp only [ProvenancePtr.tag] at hCLk
+    rw [hProtLk] at hCLk
+    injection hCLk with hEq
+    exact hEq.symm
+  have hCProt : cE.protector = some 7 := by rw [hProtCE]; exact hProtId
+  exact ⟨mem', cE, hOut, hStep, hTagEq, hProtNext, hAct, hCLk, hCProt, hCLoc,
+    hCDep, hCProj, hCROff, hCRLen, hCDead, hCPar, hCPerm, hRef, hNoDang, hNoRo⟩
+
 /-- Differential canary 3c-real (unmodified `stepMirFn`, exact outcome): direct
 `v2026Step` execution of the function-entry retag body on
 `canaryRetagConcreteMemV2026` returns EXACTLY the fresh child pointer
 `⟨2, 0⟩` (same offset as the argument), whose borrow entry is a child of tag
-`1` guarded by the fresh protector `7`.
-
-The symbolic `.reborrow` value determines the returned pointer only up to
-"some borrow of the same caller referent": `ReborrowValueRelV2026` tracks
-neither the child's exact tag nor its byte offset. This real-semantics
-execution pins both. -/
+`1` guarded by the fresh protector `7`. -/
 theorem canary_retag_fnEntry_u8_concrete_real (targetByte : Nat) :
     RunsV2026 canaryRetagFnEntryU8Body
       (fun out =>
@@ -7331,11 +7606,9 @@ theorem canary_retag_fnEntry_u8_concrete_real (targetByte : Nat) :
       (runsV2026_done rfl ⟨_, _, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩))
 
 /-- Differential canary 3c-joint: by determinism (`runsV2026_and`) the
-symbolic-executor result (`canary_retag_fnEntry_u8_concrete`) and the exact
-real-semantics outcome (`canary_retag_fnEntry_u8_concrete_real`) describe the
-SAME terminal outcome. Hence the full `CutMemStepV2026` frame and return
-safety proven symbolically hold for the exact returned pointer `⟨2, 0⟩`,
-which the symbolic postcondition alone leaves existential. -/
+symbolic-executor result (`canary_retag_fnEntry_u8_concrete`) and the direct
+real-semantics trace (`canary_retag_fnEntry_u8_concrete_real`) agree on the
+exact terminal outcome and final memory. -/
 theorem canary_retag_fnEntry_u8_concrete_joint (targetByte : Nat) :
     RunsV2026 canaryRetagFnEntryU8Body
       (fun out =>
@@ -7351,13 +7624,8 @@ theorem canary_retag_fnEntry_u8_concrete_joint (targetByte : Nat) :
   refine runsV2026_mono (fun out h => ?_)
     (runsV2026_and (canary_retag_fnEntry_u8_concrete targetByte)
       (canary_retag_fnEntry_u8_concrete_real targetByte))
-  let ⟨⟨cp, mem', _, _, hOut, hStep, _, _, hAct, _, _, _, _, _, _, _, _, _,
-    hNoDang, _⟩, ⟨memRet, _, hOut', _⟩⟩ := h
-  have hEq := hOut.symm.trans hOut'
-  injection hEq with hPair
-  injection hPair with hV hM
-  injection hV with hP _
-  subst hP
+  let ⟨⟨mem', _, hOut, hStep, _, _, hAct, _, _, _, _, _, _, _, _, _, _, _,
+    hNoDang, _⟩, _⟩ := h
   exact ⟨mem', hOut, hStep, hAct, hNoDang⟩
 
 /-- Concrete `V2026_06_01` `CapturedMir` body for
@@ -7377,20 +7645,21 @@ theorem canary_retag_default_u8_tree :
     cutExecTreeV2026 canaryRetagDefaultU8Body CutConfigV2026.empty 8
       (initCutSymFrameV2026 canaryRetagDefaultU8Body) [] =
       .ok (.ret (.reborrow .not (.arg 0))
-        [ .nonUninit (.arg 0)
-        , .retagValid .default 1 (.arg 0)
+        [ .retagValid .default 1 (.arg 0)
         , .nonUninit (.reborrow .not (.arg 0))
         , .validLoaded (.move (canaryPlace 1)) (.reborrow .not (.arg 0)) ]) :=
   rfl
 
-/-- Canary 3d: Non-function-entry `StatementKind.retag .default` over
-arbitrary caller-owned `Memory`, discharged via
+/-- Canary 3d: Non-function-entry `StatementKind.retag .default` over arbitrary
+byte offset `offset` and arbitrary caller-owned `Memory`, discharged via
 `evalStmt_retag_nonFnEntry_callerLocal_preserves_confinement` and
-`cutExecTreeV2026_sound`, proving unprotected fresh child tag creation with
-`activeProtectors` and `nextProtector` untouched. -/
-theorem canary_retag_default_u8_callerLocal_verified (tag targetByte : Nat)
-    (mem : Memory)
+`cutExecTreeV2026_sound`, proving exact offset preservation, strict child tag
+ordering, unprotected fresh child tag creation, shared Tree Borrows permission,
+and untouched `activeProtectors`/`nextProtector`. -/
+theorem canary_retag_default_u8_callerLocal_verified
+    (tag offset targetByte : Nat) (mem : Memory)
     (hInv : CutEntryMemInvV2026 2 mem)
+    (hNoGlob : lookupGlobalAlloc mem.globals tag = none)
     (hLook :
       lookupBorrow mem.borrows tag =
         some { tag := tag
@@ -7407,11 +7676,13 @@ theorem canary_retag_default_u8_callerLocal_verified (tag targetByte : Nat)
     (hNoReadUB :
       hasTreeReadUB mem.borrows mem.borrows mem.activeProtectors
         3 (.some tag) [] 0 1 0 = false) :
-    let p : ProvenancePtr := { allocId := tag, offsetBytes := 0 }
+    let p : ProvenancePtr := { allocId := tag, offsetBytes := offset }
     RunsV2026 canaryRetagDefaultU8Body
       (fun out =>
         ∃ (cp : ProvenancePtr) (mem' : Memory) (childE cE : BorrowEntry),
           out = .normal (.ptr cp 8, mem') ∧
+          cp.offsetBytes = offset ∧
+          tag < cp.tag ∧
           CutMemStepV2026 2 mem mem' ∧
           mem'.nextTag = Nat.add mem.nextTag 1 ∧
           mem'.activeProtectors = mem.activeProtectors ∧
@@ -7423,6 +7694,11 @@ theorem canary_retag_default_u8_callerLocal_verified (tag targetByte : Nat)
           cE.targetLocal = 3 ∧
           cE.targetFrameDepth = 0 ∧
           cE.targetProjection = [] ∧
+          cE.rangeOffset = 0 ∧
+          cE.rangeLen = 1 ∧
+          cE.allocDead = false ∧
+          cE.parentTag = some tag ∧
+          ReborrowPermMatchesMutV2026 .not cE.perm ∧
           get? mem'.callerLocals 3 =
             some (.init (.scalar ⟨targetByte, 1⟩)) ∧
           ValueNoFrameDanglingPtrV2026 0 2 mem' (.ptr cp 8) ∧
@@ -7447,123 +7723,119 @@ theorem canary_retag_default_u8_callerLocal_verified (tag targetByte : Nat)
     (sf := initCutSymFrameV2026 canaryRetagDefaultU8Body)
     hInv hFr canary_retag_default_u8_tree
     (fun _ _ _ h => False.elim h) (fun _ _ _ _ _ _ h => False.elim h) ?_
-  refine ⟨fun w hW => ?_, ?_⟩
-  · have hEqW : Value.ptr p 8 = w := by injection hW
-    subst hEqW; rfl
-  · intro s₁ v₁ hMemEq0 hLen₁0 hSlot₁ hVRel₁
-    have hMemEq : s₁.memory = mem := hMemEq0
-    have hLen₁ : length s₁.frame.locals = 2 := hLen₁0
-    have hEqV₁ : Value.ptr p 8 = v₁ := by injection hVRel₁
-    subst hEqV₁
-    let childPtr : ProvenancePtr :=
-      { allocId := mem.nextTag, offsetBytes := 0 }
-    have hLt₁ : 1 < s₁.frame.locals.length := by
-      have h1 : 1 < length s₁.frame.locals := by rw [hLen₁]; exact Nat.lt_succ_self 1
-      exact h1
-    let locals₁ : List LocalSlot :=
-      s₁.frame.locals.set 1 (.init (.ptr childPtr 8))
-    have hSet₁ :
-        set? s₁.frame.locals 1 (.init (.ptr childPtr 8)) = some locals₁ := by
-      unfold set?
-      rw [ite_true_of hLt₁]
-    have hInvS₁ :
-        CutRunMemInvV2026 canaryRetagDefaultU8Body (length s₁.frame.locals)
-          s₁.memory := by
-      rw [hLen₁, hMemEq]
-      exact hInv.toRun canaryRetagDefaultU8Body
-    have hLookS₁ : lookupBorrow s₁.memory.borrows tag = some parentEntry := by
-      rw [hMemEq]; exact hLook
-    have hNoUBS₁ :
-        hasTreeReadUB s₁.memory.borrows s₁.memory.borrows
-          s₁.memory.activeProtectors 3 (.some tag) [] 0 1 0 = false := by
-      rw [hMemEq]; exact hNoReadUB
-    have hSetS₁ :
-        set? s₁.frame.locals 1
-            (.init (.ptr
-              { allocId := s₁.memory.nextTag, offsetBytes := p.offsetBytes } 8)) =
-          some locals₁ := by
-      rw [hMemEq]; exact hSet₁
-    let ⟨mem', hEvalRetag, hMemStep,
-        ⟨childE, hChildLk, hChLoc, hChDep, hChProj, hChPar, hChProt⟩,
-        _, _, hTagEq, hActProt, hProtNext⟩ :=
-      evalStmt_retag_nonFnEntry_callerLocal_preserves_confinement
-        (body := canaryRetagDefaultU8Body) (retagKind := .default) (s := s₁)
-        (lid := 1) (decls := canaryRetagDefaultU8Body.localDecls)
-        (layouts := canaryLayouts) (parentPtr := p) (ptrSz := 8)
-        (decl := canaryDecl "x" canaryRefU8Ty) (mutability := .not)
-        (pointee := .uint .u8) (parentEntry := parentEntry)
-        (locals' := locals₁) (callerGlobals := mem.globals)
-        trivial hInvS₁ (by rw [hMemEq]) hSlot₁ rfl rfl rfl hLookS₁ trivial
-        hNoUBS₁ hSetS₁
-    have hStep2 : CutMemStepV2026 2 mem mem' := by
-      rw [← hMemEq, ← hLen₁]; exact hMemStep
-    let ⟨pE', hPLk', hPLoc', hPDep', hPProj', _⟩ :=
-      hStep2.borrowsMetaPreserved p.tag parentEntry hLook
-    have hChildLk' : lookupBorrow mem'.borrows mem.nextTag = some childE := by
-      rw [← hMemEq]; exact hChildLk
-    have hTagEq' : mem'.nextTag = Nat.add mem.nextTag 1 := by
-      rw [← hMemEq]; exact hTagEq
-    have hActProt' : mem'.activeProtectors = mem.activeProtectors := by
-      rw [← hMemEq]; exact hActProt
-    have hProtNext' : mem'.nextProtector = mem.nextProtector := by
-      rw [← hMemEq]; exact hProtNext
-    have hRbRel :
-        ReborrowValueRelV2026 .not mem' 2 (.ptr p 8) (.ptr childPtr 8) :=
-      Or.inr ⟨p, childPtr, 8, pE', childE, rfl, rfl, hPLk', hChildLk',
-        hChLoc.trans hPLoc'.symm, hChDep.trans hPDep'.symm,
-        hChProj.trans hPProj'.symm, hChPar,
-        Or.inr (by rw [hChLoc]; exact Nat.le_succ 2)⟩
-    refine ⟨.ptr childPtr 8, locals₁, mem', hEvalRetag, hSet₁, hStep2, hRbRel,
-      ?_⟩
-    refine ⟨fun w hW => ?_, fun _ _ => rfl, fun ret hRet => ?_⟩
-    · let ⟨u, hU, hRb⟩ := hW
-      have hEqU : Value.ptr p 8 = u := by injection hU
-      subst hEqU
-      cases hRb with
-      | inl hEq => rw [hEq]
-      | inr hC =>
-        let ⟨_, _, _, _, _, _, hEq, _, _, _, _, _, _, _⟩ := hC
-        rw [hEq]
-    · let ⟨u, hU, hRb⟩ := hRet
-      have hEqU : Value.ptr p 8 = u := by injection hU
-      subst hEqU
-      have hNoDang' : ValueNoFrameDanglingPtrV2026 0 2 mem' ret :=
-        (valueNoFrameDanglingPtr_of_entry_callerLocals hStep2.callStackNil
-          hStep2.borrowsCallerOwned ret).1
-      have hNoRo' : HasEscapingRodataPtrV2026 mem.globals mem' ret = false :=
-        hasEscapingRodataPtr_entry_false mem.globals mem' hStep2.globalsEq ret
-      have hRetIsPtr :
-          ∃ (cp : ProvenancePtr) (cE : BorrowEntry),
-            ret = .ptr cp 8 ∧
-            lookupBorrow mem'.borrows cp.tag = some cE ∧
-            cE.targetLocal = 3 ∧
-            cE.targetFrameDepth = 0 ∧
-            cE.targetProjection = [] := by
-        cases hRb with
-        | inl hEq => exact ⟨p, pE', hEq, hPLk', hPLoc', hPDep', hPProj'⟩
-        | inr hC =>
-          let ⟨pPtr, cp, sz, pEn, cEn, hP1, hP2, hLkP, hLkC, hLoc, hDep, hProj,
-            _, _⟩ := hC
-          have hSzEq : sz = 8 := by injection hP1 with _ hS; exact hS.symm
-          have hPEq : pPtr = p := by injection hP1 with hPp _; exact hPp.symm
-          subst hSzEq; subst hPEq
-          have hPEn : pEn = pE' := by
-            rw [hPLk'] at hLkP
-            injection hLkP with hE
-            exact hE.symm
-          subst hPEn
-          exact ⟨cp, cEn, hP2, hLkC, hLoc.trans hPLoc', hDep.trans hPDep',
-            hProj.trans hPProj'⟩
-      let ⟨cp, cE, hRetEq, hCLk, hCLoc, hCDep, hCProj⟩ := hRetIsPtr
-      have hNoU : valueContainsUninit ret = false := by rw [hRetEq]
+  intro s₁ v₁ hMemEq0 hLen₁0 hSlot₁ hVRel₁
+  have hMemEq : s₁.memory = mem := hMemEq0
+  have hLen₁ : length s₁.frame.locals = 2 := hLen₁0
+  have hEqV₁ : Value.ptr p 8 = v₁ := by injection hVRel₁
+  subst hEqV₁
+  let childPtr : ProvenancePtr :=
+    { allocId := mem.nextTag, offsetBytes := offset }
+  have hLt₁ : 1 < s₁.frame.locals.length := by
+    have h1 : 1 < length s₁.frame.locals := by rw [hLen₁]; exact Nat.lt_succ_self 1
+    exact h1
+  let locals₁ : List LocalSlot :=
+    s₁.frame.locals.set 1 (.init (.ptr childPtr 8))
+  have hSet₁ :
+      set? s₁.frame.locals 1 (.init (.ptr childPtr 8)) = some locals₁ := by
+    unfold set?
+    rw [ite_true_of hLt₁]
+  have hInvS₁ :
+      CutRunMemInvV2026 canaryRetagDefaultU8Body (length s₁.frame.locals)
+        s₁.memory := by
+    rw [hLen₁, hMemEq]
+    exact hInv.toRun canaryRetagDefaultU8Body
+  have hLookS₁ : lookupBorrow s₁.memory.borrows tag = some parentEntry := by
+    rw [hMemEq]; exact hLook
+  have hNoUBS₁ :
+      hasTreeReadUB s₁.memory.borrows s₁.memory.borrows
+        s₁.memory.activeProtectors 3 (.some tag) [] 0 1 0 = false := by
+    rw [hMemEq]; exact hNoReadUB
+  have hSetS₁ :
+      set? s₁.frame.locals 1
+          (.init (.ptr
+            { allocId := s₁.memory.nextTag, offsetBytes := p.offsetBytes } 8)) =
+        some locals₁ := by
+    rw [hMemEq]; exact hSet₁
+  let ⟨mem', hEvalRetag, hMemStep,
+      ⟨childE, hChildLk, hChLoc, hChDep, hChProj, hChROff, hChRLen, hChDead,
+        hChPar, hChProt, hChPerm⟩,
+      hTagLt, _, _, hTagEq, hActProt, hProtNext⟩ :=
+    evalStmt_retag_nonFnEntry_callerLocal_preserves_confinement
+      (body := canaryRetagDefaultU8Body) (retagKind := .default) (s := s₁)
+      (lid := 1) (decls := canaryRetagDefaultU8Body.localDecls)
+      (layouts := canaryLayouts) (parentPtr := p) (ptrSz := 8)
+      (decl := canaryDecl "x" canaryRefU8Ty) (mutability := .not)
+      (pointee := .uint .u8) (parentEntry := parentEntry)
+      (locals' := locals₁) (callerGlobals := mem.globals)
+      trivial hInvS₁ (by rw [hMemEq]) hSlot₁ rfl rfl rfl hLookS₁ trivial
+      hNoUBS₁ hSetS₁
+  have hStep2 : CutMemStepV2026 2 mem mem' := by
+    rw [← hMemEq, ← hLen₁]; exact hMemStep
+  let ⟨pE', hPLk', hPLoc', hPDep', hPProj', _, hPROff', hPRLen', hPDead', _,
+    _⟩ := hStep2.borrowsMetaPreserved p.tag parentEntry hLook
+  have hChildLk' : lookupBorrow mem'.borrows mem.nextTag = some childE := by
+    rw [← hMemEq]; exact hChildLk
+  have hTagLt' : tag < mem.nextTag := by
+    rw [← hMemEq]; exact hTagLt
+  have hTagEq' : mem'.nextTag = Nat.add mem.nextTag 1 := by
+    rw [← hMemEq]; exact hTagEq
+  have hActProt' : mem'.activeProtectors = mem.activeProtectors := by
+    rw [← hMemEq]; exact hActProt
+  have hProtNext' : mem'.nextProtector = mem.nextProtector := by
+    rw [← hMemEq]; exact hProtNext
+  have hRbRel :
+      ReborrowValueRelV2026 .not mem' 2 (.ptr p 8) (.ptr childPtr 8) :=
+    Or.inr ⟨p, childPtr, 8, pE', childE, rfl, rfl, rfl, hTagLt', hPLk',
+      hChildLk', hChLoc.trans hPLoc'.symm, hChDep.trans hPDep'.symm,
+      hChProj.trans hPProj'.symm, hChROff.trans hPROff'.symm,
+      hChRLen.trans hPRLen'.symm, hChDead.trans hPDead'.symm, hChPar, hChPerm,
+      Or.inr (by rw [hChLoc]; exact Nat.le_succ 2)⟩
+  refine ⟨.ptr childPtr 8, locals₁, mem', hEvalRetag, hSet₁, hStep2, hRbRel,
+    ?_⟩
+  refine ⟨fun w hW => ?_, fun _ _ => rfl, fun ret hRet => ?_⟩
+  · let ⟨u, hU, hRb⟩ := hW
+    have hEqU : Value.ptr p 8 = u := by injection hU
+    subst hEqU
+    cases hRb with
+    | inl hEq => rw [hEq.1]
+    | inr hC =>
+      let ⟨_, _, _, _, _, _, hEq, _, _, _, _, _, _, _, _, _, _, _, _, _⟩ := hC
+      rw [hEq]
+  · let ⟨u, hU, hRb⟩ := hRet
+    have hEqU : Value.ptr p 8 = u := by injection hU
+    subst hEqU
+    have hNoDang' : ValueNoFrameDanglingPtrV2026 0 2 mem' ret :=
+      (valueNoFrameDanglingPtr_of_entry_callerLocals hStep2.callStackNil
+        hStep2.borrowsCallerOwned ret).1
+    have hNoRo' : HasEscapingRodataPtrV2026 mem.globals mem' ret = false :=
+      hasEscapingRodataPtr_entry_false mem.globals mem' hStep2.globalsEq ret
+    cases hRb with
+    | inl hEq =>
+      let ⟨alloc, hGlob⟩ := hEq.2 p 8 rfl
+      rw [hStep2.globalsEq, hNoGlob] at hGlob
+      cases hGlob
+    | inr hC =>
+      let ⟨pPtr, cp, sz, pEn, cEn, hP1, hP2, hOff, hTagGt, hLkP, hLkC, hLoc,
+        hDep, hProj, hROff, hRLen, hDead, hPar, hPerm, _⟩ := hC
+      have hSzEq : sz = 8 := by injection hP1 with _ hS; exact hS.symm
+      have hPEq : pPtr = p := by injection hP1 with hPp _; exact hPp.symm
+      subst hSzEq; subst hPEq
+      have hPEn : pEn = pE' := by
+        rw [hPLk'] at hLkP
+        injection hLkP with hE
+        exact hE.symm
+      subst hPEn
+      have hNoU : valueContainsUninit ret = false := by rw [hP2]
       have hReferent :
           get? mem'.callerLocals 3 = some (.init (.scalar ⟨targetByte, 1⟩)) := by
         rw [hStep2.framed.callerLocalsEq]
         exact hCallerTarget
-      subst hRetEq
-      exact ⟨hNoU, cp, mem', childE, cE, rfl, hStep2, hTagEq', hActProt',
-        hProtNext', hChildLk', hChProt, hChLoc, hCLk, hCLoc, hCDep, hCProj,
-        hReferent, hNoDang', hNoRo'⟩
+      subst hP2
+      exact ⟨hNoU, cp, mem', childE, cEn, rfl, hOff, hTagGt, hStep2, hTagEq',
+        hActProt', hProtNext', hChildLk', hChProt, hChLoc, hLkC,
+        hLoc.trans hPLoc', hDep.trans hPDep', hProj.trans hPProj',
+        hROff.trans hPROff', hRLen.trans hPRLen', hDead.trans hPDead', hPar,
+        hPerm, hReferent, hNoDang', hNoRo'⟩
 
 /-- Canary 3e: Global-allocation `&u8` `StatementKind.retag .fnEntry` verified
 over arbitrary caller-owned `Memory` via
@@ -7594,57 +7866,517 @@ theorem canary_retag_fnEntry_u8_global_verified (p : ProvenancePtr)
     (sf := initCutSymFrameV2026 canaryRetagFnEntryU8Body)
     hInv hFr canary_retag_fnEntry_u8_tree
     (fun _ _ _ h => False.elim h) (fun _ _ _ _ _ _ h => False.elim h) ?_
-  refine ⟨fun w hW => ?_, ?_⟩
-  · have hEqW : Value.ptr p 8 = w := by injection hW
-    subst hEqW; rfl
-  · intro s₁ v₁ hMemEq0 hLen₁0 hSlot₁ hVRel₁
-    have hMemEq : s₁.memory = mem := hMemEq0
-    have hLen₁ : length s₁.frame.locals = 2 := hLen₁0
-    have hEqV₁ : Value.ptr p 8 = v₁ := by injection hVRel₁
-    subst hEqV₁
-    have hInvS₁ :
-        CutRunMemInvV2026 canaryRetagFnEntryU8Body (length s₁.frame.locals)
-          s₁.memory := by
-      rw [hLen₁, hMemEq]
-      exact hInv.toRun canaryRetagFnEntryU8Body
-    let ⟨hEv, hSet, hStep, hConf, hNoDang, hNoRo⟩ :=
-      evalStmt_retag_global_preserves_confinement
-        (body := canaryRetagFnEntryU8Body) (retagKind := .fnEntry) (s := s₁)
-        (lid := 1) (decls := canaryRetagFnEntryU8Body.localDecls)
-        (layouts := canaryLayouts) (parentPtr := p) (ptrSz := 8)
-        (decl := canaryDecl "x" canaryRefU8Ty) (mutability := .not)
-        (pointee := .uint .u8) (alloc := alloc) (callerGlobals := mem.globals)
-        hInvS₁ (by rw [hMemEq]) hSlot₁ rfl rfl rfl
-        (by rw [hMemEq]; exact hNoBorrow)
-        (by rw [hMemEq]; exact hGlobal)
-        (fun h => by cases h) hInBounds
-    have hStep2 : CutMemStepV2026 2 mem mem := by
-      rw [← hMemEq, ← hLen₁]; exact hStep
-    rw [hMemEq] at hEv hNoDang hNoRo
-    rw [hLen₁] at hNoDang
-    refine ⟨.ptr p 8, s₁.frame.locals, mem, hEv, hSet, hStep2, Or.inl rfl,
-      fun w hW => ?_, fun _ _ => rfl, fun ret hRet => ?_⟩
-    · let ⟨u, hU, hRb⟩ := hW
-      have hEqU : Value.ptr p 8 = u := by injection hU
-      subst hEqU
-      cases hRb with
-      | inl hEq => rw [hEq]
-      | inr hC =>
-        let ⟨_, _, _, _, _, _, hEq, _, _, _, _, _, _, _⟩ := hC
-        rw [hEq]
-    · let ⟨u, hU, hRb⟩ := hRet
-      have hEqU : Value.ptr p 8 = u := by injection hU
-      subst hEqU
-      cases hRb with
-      | inl hEq =>
-        rw [hEq]
-        exact ⟨rfl, rfl, hRetGoal, hConf, hNoDang, hNoRo⟩
-      | inr hC =>
-        let ⟨pPtr, _, _, _, _, hP, _, hLk, _, _, _, _, _, _⟩ := hC
-        have hPEq : p = pPtr := by injection hP
-        subst hPEq
-        rw [hNoBorrow] at hLk
-        cases hLk
+  intro s₁ v₁ hMemEq0 hLen₁0 hSlot₁ hVRel₁
+  have hMemEq : s₁.memory = mem := hMemEq0
+  have hLen₁ : length s₁.frame.locals = 2 := hLen₁0
+  have hEqV₁ : Value.ptr p 8 = v₁ := by injection hVRel₁
+  subst hEqV₁
+  have hInvS₁ :
+      CutRunMemInvV2026 canaryRetagFnEntryU8Body (length s₁.frame.locals)
+        s₁.memory := by
+    rw [hLen₁, hMemEq]
+    exact hInv.toRun canaryRetagFnEntryU8Body
+  let ⟨hEv, hSet, hStep, hConf, hNoDang, hNoRo⟩ :=
+    evalStmt_retag_global_preserves_confinement
+      (body := canaryRetagFnEntryU8Body) (retagKind := .fnEntry) (s := s₁)
+      (lid := 1) (decls := canaryRetagFnEntryU8Body.localDecls)
+      (layouts := canaryLayouts) (parentPtr := p) (ptrSz := 8)
+      (decl := canaryDecl "x" canaryRefU8Ty) (mutability := .not)
+      (pointee := .uint .u8) (alloc := alloc) (callerGlobals := mem.globals)
+      hInvS₁ (by rw [hMemEq]) hSlot₁ rfl rfl rfl
+      (by rw [hMemEq]; exact hNoBorrow)
+      (by rw [hMemEq]; exact hGlobal)
+      (fun h => by cases h) hInBounds
+  have hStep2 : CutMemStepV2026 2 mem mem := by
+    rw [← hMemEq, ← hLen₁]; exact hStep
+  rw [hMemEq] at hEv hNoDang hNoRo
+  rw [hLen₁] at hNoDang
+  refine ⟨.ptr p 8, s₁.frame.locals, mem, hEv, hSet, hStep2,
+    Or.inl ⟨rfl, fun pPtr _ hEq => by
+      injection hEq with hPp _
+      rw [← hPp]
+      exact ⟨alloc, hGlobal⟩⟩,
+    fun w hW => ?_, fun _ _ => rfl, fun ret hRet => ?_⟩
+  · let ⟨u, hU, hRb⟩ := hW
+    have hEqU : Value.ptr p 8 = u := by injection hU
+    subst hEqU
+    cases hRb with
+    | inl hEq => rw [hEq.1]
+    | inr hC =>
+      let ⟨_, _, _, _, _, _, hEq, _, _, _, _, _, _, _, _, _, _, _, _, _⟩ := hC
+      rw [hEq]
+  · let ⟨u, hU, hRb⟩ := hRet
+    have hEqU : Value.ptr p 8 = u := by injection hU
+    subst hEqU
+    cases hRb with
+    | inl hEq =>
+      rw [hEq.1]
+      exact ⟨rfl, rfl, hRetGoal, hConf, hNoDang, hNoRo⟩
+    | inr hC =>
+      let ⟨pPtr, _, _, _, _, hP, _, _, _, hLk, _, _, _, _, _, _, _, _, _, _⟩ := hC
+      have hPEq : p = pPtr := by injection hP
+      subst hPEq
+      rw [hNoBorrow] at hLk
+      cases hLk
+
+/-! ### Canary Family 3f/3g: Mutable `&mut u8` Reborrow & `fnEntry` Retag -/
+
+/-- Concrete `V2026_06_01` `CapturedMir` body for
+`reborrow_mut_u8(x: &mut u8) -> &mut u8`:
+`_2 = &mut (*_1); _0 = move _2; return_`. -/
+def canaryReborrowMutU8Body : CapturedMir :=
+  mkCanaryBody "canary::reborrow_mut_u8" 1
+    [ canaryDecl "_0" canaryRefMutU8Ty
+    , canaryDecl "x" canaryRefMutU8Ty
+    , canaryDecl "rb" canaryRefMutU8Ty ]
+    [ { statements :=
+          [ canaryStmt (.storageLive 2)
+          , canaryStmt (.assign (canaryPlace 2)
+              (.ref (.mut false) { local_ := 1, projection := [.deref] }))
+          , canaryStmt (.assign (canaryPlace 0) (.use (.move (canaryPlace 2))))
+          , canaryStmt (.storageDead 2) ]
+        terminator := canaryTerm .return_
+        isCleanup := false } ]
+
+/-- Stage A produces the exact `.reborrow .mut (.arg 0)` tree by `rfl`. -/
+theorem canary_reborrow_mut_u8_tree :
+    cutExecTreeV2026 canaryReborrowMutU8Body CutConfigV2026.empty 10
+      (initCutSymFrameV2026 canaryReborrowMutU8Body) [] =
+      .ok (.ret (.reborrow .mut (.arg 0))
+        [ .reborrowValid (.mut false) 1 (.arg 0)
+        , .nonUninit (.reborrow .mut (.arg 0))
+        , .validLoaded (.move (canaryPlace 2)) (.reborrow .mut (.arg 0)) ]) :=
+  rfl
+
+/-- Canary 3f: Mutable `&mut u8` deref-reborrow verified over arbitrary
+caller-owned `Memory`, exercising `ReborrowPermMatchesMutV2026 .mut` (proving
+the child borrow is strictly reserved mutable `.reservedFrz _ ∨ .reservedIM`,
+with exact offset `0`, strict child tag `tag < cp.tag`, parent lineage, and
+full `CutMemStepV2026`). -/
+theorem canary_reborrow_mut_u8_callerLocal_verified (tag targetByte : Nat)
+    (mem : Memory)
+    (hInv : CutEntryMemInvV2026 3 mem)
+    (hNoGlob : lookupGlobalAlloc mem.globals tag = none)
+    (hLook :
+      lookupBorrow mem.borrows tag =
+        some { tag := tag
+               targetLocal := 3
+               targetProjection := []
+               perm := .unique
+               rangeOffset := 0
+               rangeLen := 1
+               parentTag := none
+               targetFrameDepth := 0
+               allocDead := false })
+    (hCallerTarget :
+      get? mem.callerLocals 3 = some (.init (.scalar ⟨targetByte, 1⟩)))
+    (hNoReadUB :
+      (match mem.borrows with
+       | [] => false
+       | _ :: rest =>
+         match rest with
+         | [] => false
+         | _ :: _ =>
+           hasTreeReadUB mem.borrows mem.borrows mem.activeProtectors
+             3 (.some tag) [] 0 1 0) = false) :
+    let p : ProvenancePtr := { allocId := tag, offsetBytes := 0 }
+    RunsV2026 canaryReborrowMutU8Body
+      (fun out =>
+        ∃ (cp : ProvenancePtr) (mem' : Memory) (cE : BorrowEntry),
+          out = .normal (.ptr cp 8, mem') ∧
+          cp.offsetBytes = 0 ∧
+          tag < cp.tag ∧
+          CutMemStepV2026 3 mem mem' ∧
+          mem'.activeProtectors = mem.activeProtectors ∧
+          mem'.nextTag = Nat.add mem.nextTag 1 ∧
+          lookupBorrow mem'.borrows cp.tag = some cE ∧
+          cE.targetLocal = 3 ∧
+          cE.targetFrameDepth = 0 ∧
+          cE.targetProjection = [] ∧
+          cE.rangeOffset = 0 ∧
+          cE.rangeLen = 1 ∧
+          cE.allocDead = false ∧
+          cE.parentTag = some tag ∧
+          ReborrowPermMatchesMutV2026 .mut cE.perm ∧
+          get? mem'.callerLocals 3 =
+            some (.init (.scalar ⟨targetByte, 1⟩)) ∧
+          ValueNoFrameDanglingPtrV2026 0 3 mem' (.ptr cp 8) ∧
+          HasEscapingRodataPtrV2026 mem.globals mem' (.ptr cp 8) = false)
+      (Trusted.VerificationResult.initMachineStateWithMemoryAndCallees
+        canaryReborrowMutU8Body [.ptr p 8] mem []) := by
+  intro p
+  let parentEntry : BorrowEntry :=
+    { tag := tag
+      targetLocal := 3
+      targetProjection := []
+      perm := .unique
+      rangeOffset := 0
+      rangeLen := 1
+      parentTag := none
+      targetFrameDepth := 0
+      allocDead := false }
+  have hFr := initCutSymFrameV2026_rel (body := canaryReborrowMutU8Body)
+    (args := [.ptr p 8]) (mem := mem) rfl
+  refine cutExecTreeV2026_sound (body := canaryReborrowMutU8Body)
+    (cfg := CutConfigV2026.empty) (fuel := 10) (args := [.ptr p 8])
+    (sf := initCutSymFrameV2026 canaryReborrowMutU8Body)
+    hInv hFr canary_reborrow_mut_u8_tree
+    (fun _ _ _ h => False.elim h) (fun _ _ _ _ _ _ h => False.elim h) ?_
+  intro ls v hLen hSlot hVRel
+  have hEqV : Value.ptr p 8 = v := by injection hVRel
+  subst hEqV
+  have hInvLs : CutEntryMemInvV2026 (length ls) mem := by rw [hLen]; exact hInv
+  have hResolve :
+      resolveRefDerefTarget? ls (.scalar ⟨targetByte, 1⟩) parentEntry p [] []
+        canaryLayouts
+        (placeTyResolved canaryReborrowMutU8Body.localDecls canaryLayouts
+          { local_ := 1, projection := [.deref] })
+        (placeTyResolved canaryReborrowMutU8Body.localDecls canaryLayouts
+          { local_ := 1, projection := [.deref] })
+        false canaryReborrowMutU8Body.localDecls canaryLayouts =
+      some (some ([], 0)) := rfl
+  let ⟨mem', hEv, hMemStep,
+      ⟨childE, hChildLk, hChLoc, hChDep, hChProj, hChROff, hChRLen, hChDead,
+        hChPar, _, hChPerm⟩,
+      hTagLt, _, _, hTagEq, hProtEq, _⟩ :=
+    evalRvalue_ref_deref_callerLocal_preserves_confinement
+      (locals := ls) (borrowKind := .mut false) (srcLid := 1)
+      (mem := mem) (decls := canaryReborrowMutU8Body.localDecls)
+      (layouts := canaryLayouts) (parentPtr := p) (ptrSz := 8)
+      (parentEntry := parentEntry) (targetRootVal := .scalar ⟨targetByte, 1⟩)
+      (fullProj := []) (residualOffset := 0) (callerGlobals := mem.globals)
+      (hInvLs.toRun canaryReborrowMutU8Body) rfl hSlot rfl rfl hLook trivial
+      hCallerTarget hResolve hNoReadUB rfl
+  let childPtr : ProvenancePtr := { allocId := mem.nextTag, offsetBytes := 0 }
+  let ⟨pE', hPLk', hPLoc', hPDep', hPProj', _, hPROff', hPRLen', hPDead', _,
+    _⟩ := hMemStep.borrowsMetaPreserved p.tag parentEntry hLook
+  have hStep3 : CutMemStepV2026 3 mem mem' := by
+    change CutMemStepV2026
+      (length (initCutSymFrameV2026 canaryReborrowMutU8Body).locals) mem mem'
+    rw [← hLen]; exact hMemStep
+  have hRbRel :
+      ReborrowValueRelV2026 .mut mem' 3 (.ptr p 8) (.ptr childPtr 8) :=
+    Or.inr ⟨p, childPtr, 8, pE', childE, rfl, rfl, rfl, hTagLt, hPLk', hChildLk,
+      hChLoc.trans hPLoc'.symm, hChDep.trans hPDep'.symm,
+      hChProj.trans hPProj'.symm, hChROff.trans hPROff'.symm,
+      hChRLen.trans hPRLen'.symm, hChDead.trans hPDead'.symm, hChPar, hChPerm,
+      Or.inr (by rw [hChLoc]; exact Nat.le_refl 3)⟩
+  refine ⟨.ptr childPtr 8, mem', hEv, hStep3, hRbRel, ?_⟩
+  refine ⟨fun w hW => ?_, fun _ _ => rfl, fun ret hRet => ?_⟩
+  · let ⟨u, hU, hRb⟩ := hW
+    have hEqU : Value.ptr p 8 = u := by injection hU
+    subst hEqU
+    cases hRb with
+    | inl hEq => rw [hEq.1]
+    | inr hC =>
+      let ⟨_, _, _, _, _, _, hEq, _, _, _, _, _, _, _, _, _, _, _, _, _⟩ := hC
+      rw [hEq]
+  · let ⟨u, hU, hRb⟩ := hRet
+    have hEqU : Value.ptr p 8 = u := by injection hU
+    subst hEqU
+    have hNoDang' : ValueNoFrameDanglingPtrV2026 0 3 mem' ret :=
+      (valueNoFrameDanglingPtr_of_entry_callerLocals hStep3.callStackNil
+        hStep3.borrowsCallerOwned ret).1
+    have hNoRo' : HasEscapingRodataPtrV2026 mem.globals mem' ret = false :=
+      hasEscapingRodataPtr_entry_false mem.globals mem' hStep3.globalsEq ret
+    cases hRb with
+    | inl hEq =>
+      let ⟨alloc, hGlob⟩ := hEq.2 p 8 rfl
+      rw [hStep3.globalsEq, hNoGlob] at hGlob
+      cases hGlob
+    | inr hC =>
+      let ⟨pPtr, cp, sz, pEn, cEn, hP1, hP2, hOff, hTagGt, hLkP, hLkC, hLoc,
+        hDep, hProj, hROff, hRLen, hDead, hPar, hPerm, _⟩ := hC
+      have hSzEq : sz = 8 := by injection hP1 with _ hS; exact hS.symm
+      have hPEq : pPtr = p := by injection hP1 with hPp _; exact hPp.symm
+      subst hSzEq; subst hPEq
+      have hPEn : pEn = pE' := by
+        rw [hPLk'] at hLkP
+        injection hLkP with hE
+        exact hE.symm
+      subst hPEn
+      have hNoU : valueContainsUninit ret = false := by rw [hP2]
+      have hReferent :
+          get? mem'.callerLocals 3 = some (.init (.scalar ⟨targetByte, 1⟩)) := by
+        rw [hStep3.framed.callerLocalsEq]
+        exact hCallerTarget
+      subst hP2
+      exact ⟨hNoU, cp, mem', cEn, rfl, hOff, hTagGt, hStep3, hProtEq, hTagEq,
+        hLkC, hLoc.trans hPLoc', hDep.trans hPDep', hProj.trans hPProj',
+        hROff.trans hPROff', hRLen.trans hPRLen', hDead.trans hPDead', hPar,
+        hPerm, hReferent, hNoDang', hNoRo'⟩
+
+/-- Non-vacuity witness for Canary 3f: concrete caller memory proving pure
+symbolic execution pins the exact mutable reborrow pointer `⟨2, 0⟩` and
+`ReborrowPermMatchesMutV2026 .mut`. -/
+theorem canary_reborrow_mut_u8_concrete (targetByte : Nat) :
+    let mem0 : Memory := canaryRetagConcreteMemV2026 targetByte
+    RunsV2026 canaryReborrowMutU8Body
+      (fun out =>
+        ∃ (mem' : Memory) (cE : BorrowEntry),
+          out = .normal (.ptr { allocId := 2, offsetBytes := 0 } 8, mem') ∧
+          CutMemStepV2026 3 mem0 mem' ∧
+          lookupBorrow mem'.borrows 2 = some cE ∧
+          cE.parentTag = some 1 ∧
+          ReborrowPermMatchesMutV2026 .mut cE.perm ∧
+          ValueNoFrameDanglingPtrV2026 0 3 mem'
+            (.ptr { allocId := 2, offsetBytes := 0 } 8))
+      (Trusted.VerificationResult.initMachineStateWithMemoryAndCallees
+        canaryReborrowMutU8Body [.ptr { allocId := 1, offsetBytes := 0 } 8]
+        mem0 []) := by
+  intro mem0
+  have hSym :=
+    canary_reborrow_mut_u8_callerLocal_verified 1 targetByte mem0
+      ⟨rfl, rfl,
+        (fun e he => by
+          cases he with
+          | head _ => exact Or.inr (Nat.le_refl 3)
+          | tail _ hNil => cases hNil),
+        (fun e he => by
+          cases he with
+          | head _ => exact Nat.lt_succ_self 1
+          | tail _ hNil => cases hNil)⟩
+      rfl rfl rfl rfl
+  refine runsV2026_mono (fun out h => ?_) hSym
+  let ⟨cp, mem', cE, hOut, hOff, hGt1, hStep, _, hTagEq, hCLk, _, _, _, _, _,
+    _, hCPar, hCPerm, _, hNoDang, _⟩ := h
+  have hLt3 : cp.tag < 3 := by
+    have hTagEqE : cE.tag = cp.tag := lookupBorrow_tag_eq hCLk
+    have hLt := hStep.nextTagFresh cE (lookupBorrow_mem hCLk)
+    rw [hTagEqE, hTagEq] at hLt
+    exact hLt
+  have hTag2 : cp.tag = 2 := by
+    cases cp with
+    | mk aid off =>
+      dsimp only [ProvenancePtr.tag] at hGt1 hLt3 ⊢
+      cases aid with
+      | zero => cases hGt1
+      | succ k1 =>
+        cases k1 with
+        | zero => exact False.elim (Nat.not_lt_of_ge (Nat.le_refl 1) hGt1)
+        | succ k2 =>
+          cases k2 with
+          | zero => rfl
+          | succ k3 =>
+            exact False.elim
+              (Nat.not_lt_of_ge (Nat.succ_le_succ (Nat.succ_le_succ
+                (Nat.succ_le_succ (Nat.zero_le k3)))) hLt3)
+  have hCpEq : cp = { allocId := 2, offsetBytes := 0 } := by
+    cases cp with
+    | mk aid off =>
+      dsimp only [ProvenancePtr.tag] at hTag2 hOff
+      subst hTag2; subst hOff; rfl
+  subst hCpEq
+  exact ⟨mem', cE, hOut, hStep, hCLk, hCPar, hCPerm, hNoDang⟩
+
+/-- Concrete `V2026_06_01` `CapturedMir` body for
+`id_ref_mut_retag_fnEntry(x: &mut u8) -> &mut u8`: executes
+`StatementKind.retag .fnEntry _1` followed by `_0 = move _1; return_`. -/
+def canaryRetagFnEntryMutU8Body : CapturedMir :=
+  mkCanaryBody "canary::id_ref_mut_retag_fnEntry" 1
+    [ canaryDecl "_0" canaryRefMutU8Ty
+    , canaryDecl "x" canaryRefMutU8Ty ]
+    [ { statements :=
+          [ canaryStmt (.retag .fnEntry (canaryPlace 1))
+          , canaryStmt (.assign (canaryPlace 0) (.use (.move (canaryPlace 1)))) ]
+        terminator := canaryTerm .return_
+        isCleanup := false } ]
+
+theorem canary_retag_fnEntry_mut_u8_tree :
+    cutExecTreeV2026 canaryRetagFnEntryMutU8Body CutConfigV2026.empty 8
+      (initCutSymFrameV2026 canaryRetagFnEntryMutU8Body) [] =
+      .ok (.ret (.reborrow .mut (.arg 0))
+        [ .retagValid .fnEntry 1 (.arg 0)
+        , .nonUninit (.reborrow .mut (.arg 0))
+        , .validLoaded (.move (canaryPlace 1)) (.reborrow .mut (.arg 0)) ]) :=
+  rfl
+
+/-- Canary 3g: Mutable `&mut u8` `StatementKind.retag .fnEntry` verified over
+arbitrary byte offset `offset` and arbitrary caller-owned `Memory`, proving
+protected fresh child creation, exact offset preservation, strict child tag
+ordering, and `ReborrowPermMatchesMutV2026 .mut`. -/
+theorem canary_retag_fnEntry_mut_u8_callerLocal_verified
+    (tag offset targetByte : Nat) (mem : Memory)
+    (hInv : CutEntryMemInvV2026 2 mem)
+    (hNoGlob : lookupGlobalAlloc mem.globals tag = none)
+    (hLook :
+      lookupBorrow mem.borrows tag =
+        some { tag := tag
+               targetLocal := 3
+               targetProjection := []
+               perm := .unique
+               rangeOffset := 0
+               rangeLen := 1
+               parentTag := none
+               targetFrameDepth := 0
+               allocDead := false })
+    (hCallerTarget :
+      get? mem.callerLocals 3 = some (.init (.scalar ⟨targetByte, 1⟩)))
+    (hNoReadUB :
+      hasTreeReadUB mem.borrows mem.borrows mem.activeProtectors
+        3 (.some tag) [] 0 1 0 = false) :
+    let p : ProvenancePtr := { allocId := tag, offsetBytes := offset }
+    RunsV2026 canaryRetagFnEntryMutU8Body
+      (fun out =>
+        ∃ (cp : ProvenancePtr) (mem' : Memory) (protE cE : BorrowEntry),
+          out = .normal (.ptr cp 8, mem') ∧
+          cp.offsetBytes = offset ∧
+          tag < cp.tag ∧
+          CutMemStepV2026 2 mem mem' ∧
+          mem'.nextTag = Nat.add mem.nextTag 1 ∧
+          mem'.nextProtector = Nat.add mem.nextProtector 1 ∧
+          mem'.activeProtectors = mem.nextProtector :: mem.activeProtectors ∧
+          lookupBorrow mem'.borrows mem.nextTag = some protE ∧
+          protE.protector = some mem.nextProtector ∧
+          lookupBorrow mem'.borrows cp.tag = some cE ∧
+          cE.targetLocal = 3 ∧
+          cE.targetFrameDepth = 0 ∧
+          cE.targetProjection = [] ∧
+          cE.rangeOffset = 0 ∧
+          cE.rangeLen = 1 ∧
+          cE.allocDead = false ∧
+          cE.parentTag = some tag ∧
+          ReborrowPermMatchesMutV2026 .mut cE.perm ∧
+          get? mem'.callerLocals 3 =
+            some (.init (.scalar ⟨targetByte, 1⟩)) ∧
+          ValueNoFrameDanglingPtrV2026 0 2 mem' (.ptr cp 8) ∧
+          HasEscapingRodataPtrV2026 mem.globals mem' (.ptr cp 8) = false)
+      (Trusted.VerificationResult.initMachineStateWithMemoryAndCallees
+        canaryRetagFnEntryMutU8Body [.ptr p 8] mem []) := by
+  intro p
+  let parentEntry : BorrowEntry :=
+    { tag := tag
+      targetLocal := 3
+      targetProjection := []
+      perm := .unique
+      rangeOffset := 0
+      rangeLen := 1
+      parentTag := none
+      targetFrameDepth := 0
+      allocDead := false }
+  have hFr := initCutSymFrameV2026_rel (body := canaryRetagFnEntryMutU8Body)
+    (args := [.ptr p 8]) (mem := mem) rfl
+  refine cutExecTreeV2026_sound (body := canaryRetagFnEntryMutU8Body)
+    (cfg := CutConfigV2026.empty) (fuel := 8) (args := [.ptr p 8])
+    (sf := initCutSymFrameV2026 canaryRetagFnEntryMutU8Body)
+    hInv hFr canary_retag_fnEntry_mut_u8_tree
+    (fun _ _ _ h => False.elim h) (fun _ _ _ _ _ _ h => False.elim h) ?_
+  intro s₁ v₁ hMemEq0 hLen₁0 hSlot₁ hVRel₁
+  have hMemEq : s₁.memory = mem := hMemEq0
+  have hLen₁ : length s₁.frame.locals = 2 := hLen₁0
+  have hEqV₁ : Value.ptr p 8 = v₁ := by injection hVRel₁
+  subst hEqV₁
+  let childPtr : ProvenancePtr :=
+    { allocId := mem.nextTag, offsetBytes := offset }
+  have hLt₁ : 1 < s₁.frame.locals.length := by
+    have h1 : 1 < length s₁.frame.locals := by rw [hLen₁]; exact Nat.lt_succ_self 1
+    exact h1
+  let locals₁ : List LocalSlot :=
+    s₁.frame.locals.set 1 (.init (.ptr childPtr 8))
+  have hSet₁ :
+      set? s₁.frame.locals 1 (.init (.ptr childPtr 8)) = some locals₁ := by
+    unfold set?
+    rw [ite_true_of hLt₁]
+  have hInvS₁ :
+      CutRunMemInvV2026 canaryRetagFnEntryMutU8Body (length s₁.frame.locals)
+        s₁.memory := by
+    rw [hLen₁, hMemEq]
+    exact hInv.toRun canaryRetagFnEntryMutU8Body
+  have hLookS₁ : lookupBorrow s₁.memory.borrows tag = some parentEntry := by
+    rw [hMemEq]; exact hLook
+  have hNoUBS₁ :
+      hasTreeReadUB s₁.memory.borrows s₁.memory.borrows
+        s₁.memory.activeProtectors 3 (.some tag) [] 0 1 0 = false := by
+    rw [hMemEq]; exact hNoReadUB
+  have hSetS₁ :
+      set? s₁.frame.locals 1
+          (.init (.ptr
+            { allocId := s₁.memory.nextTag, offsetBytes := p.offsetBytes } 8)) =
+        some locals₁ := by
+    rw [hMemEq]; exact hSet₁
+  let ⟨mem', hEvalRetag, hMemStep,
+      ⟨childE, hChildLk, hChLoc, hChDep, hChProj, hChROff, hChRLen, hChDead,
+        hChPar, hChProt, hChPerm⟩,
+      hTagLt, _, _, hTagEq, hProtNext, hActProt⟩ :=
+    evalStmt_retag_fnEntry_callerLocal_preserves_confinement
+      (body := canaryRetagFnEntryMutU8Body) (s := s₁) (lid := 1)
+      (decls := canaryRetagFnEntryMutU8Body.localDecls)
+      (layouts := canaryLayouts) (parentPtr := p) (ptrSz := 8)
+      (decl := canaryDecl "x" canaryRefMutU8Ty) (mutability := .mut)
+      (pointee := .uint .u8) (parentEntry := parentEntry)
+      (locals' := locals₁) (callerGlobals := mem.globals)
+      hInvS₁ (by rw [hMemEq]) hSlot₁ rfl rfl rfl hLookS₁ trivial
+      hNoUBS₁ hSetS₁
+  have hStep2 : CutMemStepV2026 2 mem mem' := by
+    rw [← hMemEq, ← hLen₁]; exact hMemStep
+  let ⟨pE', hPLk', hPLoc', hPDep', hPProj', _, hPROff', hPRLen', hPDead', _,
+    _⟩ := hStep2.borrowsMetaPreserved p.tag parentEntry hLook
+  have hChildLk' : lookupBorrow mem'.borrows mem.nextTag = some childE := by
+    rw [← hMemEq]; exact hChildLk
+  have hTagLt' : tag < mem.nextTag := by
+    rw [← hMemEq]; exact hTagLt
+  have hChProt' : childE.protector = some mem.nextProtector := by
+    rw [← hMemEq]; exact hChProt
+  have hTagEq' : mem'.nextTag = Nat.add mem.nextTag 1 := by
+    rw [← hMemEq]; exact hTagEq
+  have hProtNext' : mem'.nextProtector = Nat.add mem.nextProtector 1 := by
+    rw [← hMemEq]; exact hProtNext
+  have hActProt' :
+      mem'.activeProtectors = mem.nextProtector :: mem.activeProtectors := by
+    rw [← hMemEq]; exact hActProt
+  have hRbRel :
+      ReborrowValueRelV2026 .mut mem' 2 (.ptr p 8) (.ptr childPtr 8) :=
+    Or.inr ⟨p, childPtr, 8, pE', childE, rfl, rfl, rfl, hTagLt', hPLk',
+      hChildLk', hChLoc.trans hPLoc'.symm, hChDep.trans hPDep'.symm,
+      hChProj.trans hPProj'.symm, hChROff.trans hPROff'.symm,
+      hChRLen.trans hPRLen'.symm, hChDead.trans hPDead'.symm, hChPar, hChPerm,
+      Or.inr (by rw [hChLoc]; exact Nat.le_succ 2)⟩
+  refine ⟨.ptr childPtr 8, locals₁, mem', hEvalRetag, hSet₁, hStep2, hRbRel,
+    ?_⟩
+  refine ⟨fun w hW => ?_, fun _ _ => rfl, fun ret hRet => ?_⟩
+  · let ⟨u, hU, hRb⟩ := hW
+    have hEqU : Value.ptr p 8 = u := by injection hU
+    subst hEqU
+    cases hRb with
+    | inl hEq => rw [hEq.1]
+    | inr hC =>
+      let ⟨_, _, _, _, _, _, hEq, _, _, _, _, _, _, _, _, _, _, _, _, _⟩ := hC
+      rw [hEq]
+  · let ⟨u, hU, hRb⟩ := hRet
+    have hEqU : Value.ptr p 8 = u := by injection hU
+    subst hEqU
+    have hNoDang' : ValueNoFrameDanglingPtrV2026 0 2 mem' ret :=
+      (valueNoFrameDanglingPtr_of_entry_callerLocals hStep2.callStackNil
+        hStep2.borrowsCallerOwned ret).1
+    have hNoRo' : HasEscapingRodataPtrV2026 mem.globals mem' ret = false :=
+      hasEscapingRodataPtr_entry_false mem.globals mem' hStep2.globalsEq ret
+    cases hRb with
+    | inl hEq =>
+      let ⟨alloc, hGlob⟩ := hEq.2 p 8 rfl
+      rw [hStep2.globalsEq, hNoGlob] at hGlob
+      cases hGlob
+    | inr hC =>
+      let ⟨pPtr, cp, sz, pEn, cEn, hP1, hP2, hOff, hTagGt, hLkP, hLkC, hLoc,
+        hDep, hProj, hROff, hRLen, hDead, hPar, hPerm, _⟩ := hC
+      have hSzEq : sz = 8 := by injection hP1 with _ hS; exact hS.symm
+      have hPEq : pPtr = p := by injection hP1 with hPp _; exact hPp.symm
+      subst hSzEq; subst hPEq
+      have hPEn : pEn = pE' := by
+        rw [hPLk'] at hLkP
+        injection hLkP with hE
+        exact hE.symm
+      subst hPEn
+      have hNoU : valueContainsUninit ret = false := by rw [hP2]
+      have hReferent :
+          get? mem'.callerLocals 3 = some (.init (.scalar ⟨targetByte, 1⟩)) := by
+        rw [hStep2.framed.callerLocalsEq]
+        exact hCallerTarget
+      subst hP2
+      exact ⟨hNoU, cp, mem', childE, cEn, rfl, hOff, hTagGt, hStep2, hTagEq',
+        hProtNext', hActProt', hChildLk', hChProt', hLkC, hLoc.trans hPLoc',
+        hDep.trans hPDep', hProj.trans hPProj', hROff.trans hPROff',
+        hRLen.trans hPRLen', hDead.trans hPDead', hPar, hPerm, hReferent,
+        hNoDang', hNoRo'⟩
 
 /-! ### Canary Family 4: Boolean `switchInt` + `unaryOp .not` + `assert`, &
 Multi-Way `switchInt` -/
@@ -8274,6 +9006,92 @@ theorem canary_cutCall_verified (n : Nat) :
                   subst hB; subst hS; subst hV1
                   exact ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
 
+/-- Canary 5e: End-to-end `StepShieldV2026` + `CalleeReturnMemGoalV2026` +
+`StepGoalShieldV2026.of_root_return` witness over `canaryCutCallBody` calling
+`canaryHelperBody`, proving non-vacuity of all 17 hypotheses of
+`CalleeReturnMemGoalV2026.of_return_step` and direct composition with
+resumable root-frame return (`ReturnMemGoalV2026`). -/
+theorem canary_cutCall_calleeReturnMemGoal_verified (n : Nat) :
+    let s0 :=
+      initMachineStateWithCallees canaryCutCallBody [.scalar ⟨n, 1⟩]
+        [canaryHelperBody]
+    StepGoalShieldV2026 canaryCutCallBody
+      (fun out =>
+        ∃ memRet : Memory,
+          out = .normal (.scalar ⟨n, 1⟩, memRet) ∧
+          ReturnMemGoalV2026 (fun _ => False) 2 memRet memRet
+            (memRet.activeCallee = some canaryCutCallBody))
+      s0 := by
+  intro s0
+  let sCall : MachineState :=
+    { frame := { blockIdx := 0, stmtIdx := 0,
+                 locals := [.uninit, .init (.scalar ⟨n, 1⟩)] }
+      memory :=
+        { s0.memory with
+          callStack :=
+            [{ frame := s0.frame
+               destination := canaryPlace 0
+               returnTarget := 1
+               callerBody := canaryCutCallBody
+               calleeProtectors := []
+               isDiverging := false }]
+          activeCallee := some canaryHelperBody } }
+  let sCalleeRet : MachineState :=
+    { frame := { blockIdx := 0, stmtIdx := 1,
+                 locals := [.init (.scalar ⟨n, 1⟩), .uninit] }
+      memory := sCall.memory }
+  have hStepCall : v2026Step canaryCutCallBody s0 = .step sCall := rfl
+  have hStepAssign : v2026Step canaryCutCallBody sCall = .step sCalleeRet := rfl
+  let caller : SavedCallerFrame :=
+    { frame := s0.frame
+      destination := canaryPlace 0
+      returnTarget := 1
+      callerBody := canaryCutCallBody
+      calleeProtectors := []
+      isDiverging := false }
+  have hRetStep :=
+    CalleeReturnMemGoalV2026.of_return_step
+      (rootBody := canaryCutCallBody) (calleeBody := canaryHelperBody)
+      (bb := { statements :=
+                 [canaryStmt (.assign (canaryPlace 0)
+                   (.use (.move (canaryPlace 1))))]
+               terminator := canaryTerm .return_
+               isCleanup := false })
+      (s := sCalleeRet) (caller := caller) (restStack := [])
+      (retVal := .scalar ⟨n, 1⟩) (slot := .uninit)
+      (localsAfter := [.init (.scalar ⟨n, 1⟩), .init (.scalar ⟨n, 1⟩)])
+      (extra := True)
+      rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl
+      (fun h => by cases h) rfl rfl trivial
+  have hStepShield := hRetStep.1
+  let sResumed :=
+    stateV2026 (headFrameV2026 1 [.init (.scalar ⟨n, 1⟩), .init (.scalar ⟨n, 1⟩)])
+      { popCalleeFrameV2026 sCalleeRet caller [] with
+        borrows :=
+          invalidateConflictingBorrows
+            (popCalleeFrameV2026 sCalleeRet caller []).borrows 0 .none 0 }
+  have hRootRet :
+      StepGoalShieldV2026 canaryCutCallBody
+        (fun out =>
+          ∃ memRet : Memory,
+            out = .normal (.scalar ⟨n, 1⟩, memRet) ∧
+            ReturnMemGoalV2026 (fun _ => False) 2 memRet memRet
+              (memRet.activeCallee = some canaryCutCallBody))
+        sResumed := by
+    refine StepGoalShieldV2026.mono (fun out ⟨hOut, hGoal⟩ => ?_)
+      (StepGoalShieldV2026.of_root_return
+        (body := canaryCutCallBody)
+        (bb := { statements := [], terminator := canaryTerm .return_,
+                 isCleanup := false })
+        (s := sResumed) (retVal := .scalar ⟨n, 1⟩)
+        (W := fun _ => False)
+        (extra := sResumed.memory.activeCallee = some canaryCutCallBody)
+        ⟨rfl, Or.inr rfl⟩ rfl rfl rfl rfl rfl rfl rfl rfl)
+    exact ⟨sResumed.memory, hOut, hGoal⟩
+  exact StepGoalShieldV2026.step_raw hStepCall
+    (StepGoalShieldV2026.step_raw hStepAssign
+      (StepGoalShieldV2026.step hStepShield hRootRet))
+
 /-! ### Canary Family 6: Fail-Closed Negative Canaries -/
 
 /-- Negative canary 6a: zero fuel fails closed with `.error .outOfFuel`. -/
@@ -8410,6 +9228,143 @@ theorem canary_neg_danglingRef_rejected (n : Nat) :
   · cases hInv.borrowsCallerOwned _ (.head _) with
     | inl hNe => exact hNe rfl
     | inr hGe => exact Nat.not_succ_le_self 1 hGe
+
+/-- Negative canary 6k: non-vacuity refutations for the strengthened
+`ReborrowValueRelV2026`:
+1. A child pointer with the right borrow entry but a bogus byte offset (`4 ≠ 0`)
+   is rejected.
+2. A shared (`.frozen`) child borrow is rejected under mutable `.mut`, and a
+   mutable (`.reservedFrz false`) child borrow is rejected under shared `.not`.
+3. A `.disabled` child borrow is rejected under both `.not` and `.mut`.
+4. A stale/self-loop non-global pointer (`cPtr = pPtr`, `globals = []`) is
+   rejected. -/
+theorem canary_neg_reborrowValueRel_refutations :
+    let parentE : BorrowEntry :=
+      { tag := 1, targetLocal := 3, targetProjection := [], perm := .unique,
+        rangeOffset := 0, rangeLen := 1, parentTag := none,
+        targetFrameDepth := 0, allocDead := false }
+    let frozenChildE : BorrowEntry :=
+      { tag := 2, targetLocal := 3, targetProjection := [], perm := .frozen,
+        rangeOffset := 0, rangeLen := 1, parentTag := some 1,
+        targetFrameDepth := 0, allocDead := false }
+    let mutChildE : BorrowEntry :=
+      { tag := 2, targetLocal := 3, targetProjection := [],
+        perm := .reservedFrz false, rangeOffset := 0, rangeLen := 1,
+        parentTag := some 1, targetFrameDepth := 0, allocDead := false }
+    let disChildE : BorrowEntry :=
+      { tag := 2, targetLocal := 3, targetProjection := [], perm := .disabled,
+        rangeOffset := 0, rangeLen := 1, parentTag := some 1,
+        targetFrameDepth := 0, allocDead := false }
+    let memFrz : Memory :=
+      { emptyMemory with borrows := [frozenChildE, parentE], nextTag := 3 }
+    let memMut : Memory :=
+      { emptyMemory with borrows := [mutChildE, parentE], nextTag := 3 }
+    let memDis : Memory :=
+      { emptyMemory with borrows := [disChildE, parentE], nextTag := 3 }
+    (¬ ReborrowValueRelV2026 .not memFrz 2
+        (.ptr { allocId := 1, offsetBytes := 0 } 8)
+        (.ptr { allocId := 2, offsetBytes := 4 } 8)) ∧
+    (¬ ReborrowValueRelV2026 .mut memFrz 2
+        (.ptr { allocId := 1, offsetBytes := 0 } 8)
+        (.ptr { allocId := 2, offsetBytes := 0 } 8)) ∧
+    (¬ ReborrowValueRelV2026 .not memMut 2
+        (.ptr { allocId := 1, offsetBytes := 0 } 8)
+        (.ptr { allocId := 2, offsetBytes := 0 } 8)) ∧
+    (¬ ReborrowValueRelV2026 .not memDis 2
+        (.ptr { allocId := 1, offsetBytes := 0 } 8)
+        (.ptr { allocId := 2, offsetBytes := 0 } 8)) ∧
+    (¬ ReborrowValueRelV2026 .mut memDis 2
+        (.ptr { allocId := 1, offsetBytes := 0 } 8)
+        (.ptr { allocId := 2, offsetBytes := 0 } 8)) ∧
+    (¬ ReborrowValueRelV2026 .not memFrz 2
+        (.ptr { allocId := 1, offsetBytes := 0 } 8)
+        (.ptr { allocId := 1, offsetBytes := 0 } 8)) := by
+  intro parentE frozenChildE mutChildE disChildE memFrz memMut memDis
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
+  · intro h
+    cases h with
+    | inl hEq =>
+      let ⟨_, hG⟩ := hEq.2 _ 8 rfl
+      cases hG
+    | inr hC =>
+      let ⟨pPtr, cPtr, _, _, _, hP, hC2, hOff, _, _, _, _, _, _, _, _, _, _, _,
+        _⟩ := hC
+      injection hP with hPp _
+      injection hC2 with hCp _
+      rw [← hPp, ← hCp] at hOff
+      cases hOff
+  · intro h
+    cases h with
+    | inl hEq =>
+      let ⟨_, hG⟩ := hEq.2 _ 8 rfl
+      cases hG
+    | inr hC =>
+      let ⟨_, cPtr, _, _, cE, _, hC2, _, _, _, hLkC, _, _, _, _, _, _, _,
+        hPerm, _⟩ := hC
+      injection hC2 with hCp _
+      rw [← hCp] at hLkC
+      have hCEq : frozenChildE = cE := by injection hLkC
+      rw [← hCEq] at hPerm
+      cases hPerm with
+      | inl hR => let ⟨_, hEq⟩ := hR; cases hEq
+      | inr hIM => cases hIM
+  · intro h
+    cases h with
+    | inl hEq =>
+      let ⟨_, hG⟩ := hEq.2 _ 8 rfl
+      cases hG
+    | inr hC =>
+      let ⟨_, cPtr, _, _, cE, _, hC2, _, _, _, hLkC, _, _, _, _, _, _, _,
+        hPerm, _⟩ := hC
+      injection hC2 with hCp _
+      rw [← hCp] at hLkC
+      have hCEq : mutChildE = cE := by injection hLkC
+      rw [← hCEq] at hPerm
+      cases hPerm with
+      | inl hF => cases hF
+      | inr hCe => cases hCe
+  · intro h
+    cases h with
+    | inl hEq =>
+      let ⟨_, hG⟩ := hEq.2 _ 8 rfl
+      cases hG
+    | inr hC =>
+      let ⟨_, cPtr, _, _, cE, _, hC2, _, _, _, hLkC, _, _, _, _, _, _, _,
+        hPerm, _⟩ := hC
+      injection hC2 with hCp _
+      rw [← hCp] at hLkC
+      have hCEq : disChildE = cE := by injection hLkC
+      rw [← hCEq] at hPerm
+      cases hPerm with
+      | inl hF => cases hF
+      | inr hCe => cases hCe
+  · intro h
+    cases h with
+    | inl hEq =>
+      let ⟨_, hG⟩ := hEq.2 _ 8 rfl
+      cases hG
+    | inr hC =>
+      let ⟨_, cPtr, _, _, cE, _, hC2, _, _, _, hLkC, _, _, _, _, _, _, _,
+        hPerm, _⟩ := hC
+      injection hC2 with hCp _
+      rw [← hCp] at hLkC
+      have hCEq : disChildE = cE := by injection hLkC
+      rw [← hCEq] at hPerm
+      cases hPerm with
+      | inl hR => let ⟨_, hEq⟩ := hR; cases hEq
+      | inr hIM => cases hIM
+  · intro h
+    cases h with
+    | inl hEq =>
+      let ⟨_, hG⟩ := hEq.2 _ 8 rfl
+      cases hG
+    | inr hC =>
+      let ⟨pPtr, cPtr, _, _, _, hP, hC2, _, hLt, _, _, _, _, _, _, _, _, _, _,
+        _⟩ := hC
+      injection hP with hPp _
+      injection hC2 with hCp _
+      rw [← hPp, ← hCp] at hLt
+      exact Nat.lt_irrefl 1 hLt
 
 /-- Negative canary 6g: non-vacuity summary confirming that both
 returning-frame dangling pointers and callee-only rodata pointers are provably
