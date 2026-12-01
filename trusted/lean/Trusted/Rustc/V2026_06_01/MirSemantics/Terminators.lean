@@ -5641,9 +5641,9 @@ borrow entry `entry`, before the access itself: `false` (the caller faults with
 1. the backing allocation was deallocated (`entry.allocDead`) or the target
    local is dead or in no live frame;
 2. the address is not guaranteed to be a multiple of `sz`: for a whole-local
-   borrow (`entry.targetProjection = .nil`), `ptr.offsetBytes` is not a
-   multiple of `sz`; or the target local has a declaration and
-   `checkTargetPlaceAlignWalk` cannot establish `sz`-alignment of
+   borrow (`stripTransparentProjections entry.targetProjection = .nil`),
+   `ptr.offsetBytes` is not a multiple of `sz`; or the target local has a
+   declaration and `checkTargetPlaceAlignWalk` cannot establish `sz`-alignment of
    `addr(target place) + ptr.offsetBytes` in every placement of the local
    (in particular when the local's alignment is below `sz`, or when the
    projected place's byte offset plus `ptr.offsetBytes` is not a multiple of
@@ -5732,7 +5732,7 @@ def atomicStackAccessOk
       | .init v => .some v
       | _ => .none
     let wholeLocalOffOk : Bool :=
-      match entry.targetProjection with
+      match stripTransparentProjections entry.targetProjection with
       | .nil => Nat.beq (Nat.mod ptr.offsetBytes sz) 0
       | _ :: _ => true
     let alignedOk : Bool :=

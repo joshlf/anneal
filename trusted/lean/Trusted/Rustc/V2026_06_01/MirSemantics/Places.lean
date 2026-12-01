@@ -4752,7 +4752,27 @@ def aggregateFieldByteOffset?
       let layoutOpt : Option TypeLayout :=
         match encValOpt with
         | .some (.aggregate aggVar fields) =>
-          lookupAggregateLayout? layouts encTy aggVar fields
+          match lookupAggregateLayout? layouts encTy aggVar fields with
+          | .some l => .some l
+          | .none =>
+            let isAdtOrClosure : Bool :=
+              match encTy.kind with
+              | .adt _ _ | .closure _ _ => true
+              | _ => false
+            match isAdtOrClosure, aggVar, fields with
+            | true, 0, _ :: .nil =>
+              match LayoutTable.lookup layouts encTy.layoutIdx with
+              | .some l =>
+                match
+                  layoutHasParamPlaceholder layouts l,
+                  layoutValidForResolvedAdt encTy.layoutIdx l,
+                  l.fields,
+                  l.variants
+                with
+                | false, true, .primitive, .single 0 => .some l
+                | _, _, _, _ => .none
+              | .none => .none
+            | _, _, _ => .none
         | _ =>
           match LayoutTable.lookup layouts encTy.layoutIdx with
           | .none => .none
@@ -13641,8 +13661,18 @@ def splicePreservesWholePtrImages
         (abstractBytesProvRunsMultipleOf ptrBytes mergedBytes))
 
 /--
+Count the bytes in `bytes` that carry non-`none` pointer provenance.
+-/
+@[reducible]
+def abstractBytesProvCount : List AbstractByte → Nat
+  | .nil => 0
+  | .init _ (.some _) :: rest => .succ (abstractBytesProvCount rest)
+  | _ :: rest => abstractBytesProvCount rest
+
+/--
 Encode `newVal` (with optional declared type `accTyOpt` resolved in
 `(localDecls, accLayouts)`) into its raw patch bytes for byte-level splicing.
+Rejects `.ptr` values whose byte width disagrees with `layoutPointerBytes accLayouts`.
 -/
 def encodeSplicePatchBytes?
     (localDecls : List LocalDecl)
@@ -13659,7 +13689,10 @@ def encodeSplicePatchBytes?
       | _ => .none
     | .none => .some .nil
   | .scalar wSc => encodeUntypedValueToBytes defaultCodecFuel (.scalar wSc)
-  | .ptr p pSz => encodeUntypedValueToBytes defaultCodecFuel (.ptr p pSz)
+  | .ptr p pSz =>
+    match Nat.beq pSz (layoutPointerBytes accLayouts) with
+    | true => encodeUntypedValueToBytes defaultCodecFuel (.ptr p pSz)
+    | false => .none
   | .aggregate varIdx fields =>
     match accTyOpt with
     | .some accTy =>
@@ -13671,11 +13704,14 @@ def encodeSplicePatchBytes?
   | .uninit => .none
 
 /--
-Return `true` when writing `newVal` at `offsetBytes` into a pointer or aggregate
-`oldSubVal` is in bounds of `oldSubVal`'s encoded bytes, yet partially
-overwrites a provenance-bearing pointer image (`!splicePreservesWholePtrImages`),
-which the abstract memory model cannot evaluate without concrete allocation base
-addresses (so callers report `.unsupported` rather than `.ub`).
+Return `true` when writing `newVal` at `offsetBytes` into a scalar, pointer, or
+aggregate `oldSubVal` is in bounds of `oldSubVal`'s encoded bytes, yet fails
+only because the abstract memory model cannot preserve or store provenance
+without concrete allocation base addresses (splitting a `ptrBytes`-wide
+provenance run via `!splicePreservesWholePtrImages`, splicing provenance into a
+`Value.scalar`, writing a provenance-bearing value into an integer-typed
+aggregate slot, or decoding a provenance-bearing multi-variant aggregate whose
+decoder drops provenance), so callers report `.unsupported` rather than `.ub`.
 -/
 def isInBoundsPartialProvSplice
     (localDecls targetDecls : List LocalDecl)
@@ -13690,43 +13726,79 @@ def isInBoundsPartialProvSplice
   match encodeSplicePatchBytes? localDecls accLayouts accTyOpt newVal with
   | .none => false
   | .some patchBytes =>
-    let oldBytesOpt : Option (List AbstractByte) :=
-      match oldSubVal with
-      | .ptr _ pSz =>
-        match Nat.beq pSz (layoutPointerBytes layouts) with
-        | true => encodeUntypedValueToBytes defaultCodecFuel oldSubVal
-        | false => .none
-      | .aggregate oldVar oldFields =>
-        match subTyOpt with
-        | .none => .none
-        | .some subTy =>
-          match resolveFaithfulAggregateTy? targetDecls layouts subTy oldVar oldFields with
-          | .none => .none
-          | .some resolvedSubTy => encodeTypedValueToBytes layouts resolvedSubTy oldSubVal
-      | _ => .none
-    match oldBytesOpt with
-    | .none => false
-    | .some oldBytes =>
+    let ptrBytes := layoutPointerBytes layouts
+    match oldSubVal with
+    | .scalar oldSc =>
+      let oldBytes := encodeLittleEndianBytes oldSc.bits oldSc.sizeBytes .none
       match writeAbstractBytesAt oldBytes offsetBytes patchBytes with
       | .none => false
-      | .some mergedBytes =>
-        Bool.not
-          (splicePreservesWholePtrImages
-            (layoutPointerBytes layouts)
-            oldBytes
-            offsetBytes
-            (length patchBytes)
-            mergedBytes)
+      | .some mergedBytes => abstractBytesHaveProv mergedBytes
+    | .ptr _ pSz =>
+      match Nat.beq pSz ptrBytes with
+      | false => false
+      | true =>
+        match encodeUntypedValueToBytes defaultCodecFuel oldSubVal with
+        | .none => false
+        | .some oldBytes =>
+          match writeAbstractBytesAt oldBytes offsetBytes patchBytes with
+          | .none => false
+          | .some mergedBytes =>
+            Bool.not
+              (splicePreservesWholePtrImages
+                ptrBytes
+                oldBytes
+                offsetBytes
+                (length patchBytes)
+                mergedBytes)
+    | .aggregate oldVar oldFields =>
+      match subTyOpt with
+      | .none => false
+      | .some subTy =>
+        match resolveFaithfulAggregateTy? targetDecls layouts subTy oldVar oldFields with
+        | .none => false
+        | .some resolvedSubTy =>
+          match encodeTypedValueToBytes layouts resolvedSubTy oldSubVal with
+          | .none => false
+          | .some oldBytes =>
+            match writeAbstractBytesAt oldBytes offsetBytes patchBytes with
+            | .none => false
+            | .some mergedBytes =>
+              match
+                splicePreservesWholePtrImages
+                  ptrBytes
+                  oldBytes
+                  offsetBytes
+                  (length patchBytes)
+                  mergedBytes
+              with
+              | false => true
+              | true =>
+                match abstractBytesHaveProv mergedBytes with
+                | false => false
+                | true =>
+                  match decodeTypedValueFromBytes defaultCodecFuel layouts resolvedSubTy mergedBytes with
+                  | .none => abstractBytesHaveProv patchBytes
+                  | .some decVal =>
+                    match encodeTypedValueToBytes layouts resolvedSubTy decVal with
+                    | .some reBytes =>
+                      Bool.not
+                        (Nat.beq
+                          (abstractBytesProvCount mergedBytes)
+                          (abstractBytesProvCount reBytes))
+                    | .none => true
+    | _ => false
 
 /--
 Splice a value `newVal` (of static type `accTyOpt`) at byte offset `offsetBytes`
 into `oldSubVal` (of static type `subTyOpt`) by encoding both to
 `List AbstractByte`, writing the patch slice via `writeAbstractBytesAt`, and
 decoding back to `oldSubVal`'s representation. Returns `.none` on out-of-bounds
-width/offset, when either aggregate lacks a layout-faithful byte codec, or when
-the write partially overwrites a provenance-bearing pointer image
-(`splicePreservesWholePtrImages`, which cannot be represented without concrete
-allocation base addresses).
+width/offset, when either aggregate lacks a layout-faithful byte codec, when the
+write partially overwrites a provenance-bearing pointer image
+(`splicePreservesWholePtrImages`), or when decoding back to `oldSubVal` would
+drop pointer provenance (`Value.scalar` receiving provenance, or a multi-variant
+aggregate whose decoder drops provenance, which cannot be represented without
+concrete allocation base addresses).
 `accTyOpt` / `newVal` are resolved in `accLayouts` (defaulting to `layouts`), so a
 cross-frame write encodes the written value with the active frame's `LayoutTable`
 while `subTyOpt` / `oldSubVal` use the owning frame's `layouts`.
@@ -13755,9 +13827,12 @@ def spliceSubValueAtByteOffset?
       match writeAbstractBytesAt oldBytes offsetBytes patchBytes with
       | .none => .none
       | .some mergedBytes =>
-        match decodeLittleEndianBytes mergedBytes with
-        | .some (mergedBits, _) => .some (.scalar ⟨mergedBits, oldSc.sizeBytes⟩)
-        | .none => .none
+        match abstractBytesHaveProv mergedBytes with
+        | true => .none
+        | false =>
+          match decodeLittleEndianBytes mergedBytes with
+          | .some (mergedBits, _) => .some (.scalar ⟨mergedBits, oldSc.sizeBytes⟩)
+          | .none => .none
     | .ptr _ pSz =>
       match Nat.beq pSz (layoutPointerBytes layouts) with
       | false => .none
@@ -13806,7 +13881,18 @@ def spliceSubValueAtByteOffset?
               with
               | false => .none
               | true =>
-                decodeTypedValueFromBytes defaultCodecFuel layouts resolvedSubTy mergedBytes
+                match decodeTypedValueFromBytes defaultCodecFuel layouts resolvedSubTy mergedBytes with
+                | .none => .none
+                | .some decVal =>
+                  match abstractBytesHaveProv mergedBytes with
+                  | false => .some decVal
+                  | true =>
+                    match encodeTypedValueToBytes layouts resolvedSubTy decVal with
+                    | .some reBytes =>
+                      match Nat.beq (abstractBytesProvCount mergedBytes) (abstractBytesProvCount reBytes) with
+                      | true => .some decVal
+                      | false => .none
+                    | .none => .none
 
 /--
 Fit a scalar store `val` into the existing scalar sub-value `oldRead` at byte
@@ -13858,8 +13944,10 @@ Similarly, an in-bounds partial overwrite of a provenance-bearing pointer image
 in a `Value.ptr` or `Value.aggregate` slot (`spliceSubValueAtByteOffset?`
 rejects splits of `ptrBytes`-wide provenance runs via
 `splicePreservesWholePtrImages` so it never fabricates concrete address bits
-from an unknown allocation base address) returns `.unsupported` rather than
-`.ub` (`isInBoundsPartialProvSplice`).
+from an unknown allocation base address), or an in-bounds splice that writes or
+retains provenance inside a `Value.scalar` or non-pointer/multi-variant
+`Value.aggregate` slot where decoding back would drop provenance, returns
+`.unsupported` rather than `.ub` (`isInBoundsPartialProvSplice`).
 
 Reference (The Rust Reference 1.98.0, "Behavior considered undefined — Dangling pointers"):
 <https://doc.rust-lang.org/1.98.0/reference/behavior-considered-undefined.html#dangling-pointers>
