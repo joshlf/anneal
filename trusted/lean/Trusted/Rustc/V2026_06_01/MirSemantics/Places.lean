@@ -13124,6 +13124,39 @@ def fitScalarStoreAtResolved?
 Write `val` through a stack-backed thin pointer `ptrVal` (`BorrowEntry` `entry`,
 into `targetLocals` at `entry.targetLocal`) with alignment, narrower-width
 scalar splicing, out-of-bounds offset detection, and bit-validity checks.
+
+A pointer value (`Value.ptr` of pointer width) stored over a resolved
+destination slot that already holds a value is decided as follows:
+- over a `Value.scalar` slot of exactly pointer width at byte offset `0`, the
+  pointer replaces the scalar and keeps its provenance;
+- over a strict sub-range of a wider `Value.scalar` slot, the result is
+  `.unsupported` (a scalar cannot hold a pointer fragment);
+- when the store extends past a `Value.scalar` slot, or the byte codec rejects
+  the store into a `Value.aggregate` slot (`spliceSubValueAtByteOffset?`, for
+  example because integer-typed bytes cannot carry provenance), the result is
+  `.ub` only if the slot is the whole target local (empty projection) and the
+  store is known to extend past it; otherwise it is `.unsupported`.
+No pointer store is committed with its provenance removed.
+
+Reference (The Rust Reference 1.98.0, "Behavior considered undefined — Dangling pointers"):
+<https://doc.rust-lang.org/1.98.0/reference/behavior-considered-undefined.html#dangling-pointers>
+
+> "A reference/pointer is “dangling” if not all of the bytes it points to are part of the same live allocation (so in particular they all have to be part of some allocation)."
+
+Reference (The Rust Reference 1.98.0, "Behavior considered undefined"):
+<https://doc.rust-lang.org/1.98.0/reference/behavior-considered-undefined.html>
+
+> "Accessing (loading from or storing to) a place that is dangling or based on
+> a misaligned pointer."
+
+Justification and modeling choice: by these passages a store is undefined when
+its bytes leave the live allocation, which for a stack pointer is the target
+local. They do not make a store undefined because it crosses the boundary of
+the field or element that the pointer was resolved to while staying inside the
+local, nor because the stored bytes are not valid at the declared type of the
+bytes they overwrite. The model cannot represent such a store (a pointer
+spanning several leaves, or pointer bytes held by integer-typed leaves), so it
+neither commits it nor reports undefined behavior.
 -/
 def writeStackThinPtrTypedDeref
     (indexLocals : List LocalSlot)
@@ -13342,20 +13375,22 @@ def writeStackThinPtrTypedDeref
                 | .some { kind := .never, .. }, _, _ => .some .ub
                 | _, .ptr _ pSz, .scalar oldSc =>
                   let ptrBytes := layoutPointerBytes layouts
-                  match
-                    Bool.and
-                      (Nat.beq pSz ptrBytes)
-                      (Nat.ble (Nat.add ptrVal.offsetBytes pSz) oldSc.sizeBytes)
-                  with
+                  match Nat.beq pSz ptrBytes with
                   | false => .some .ub
                   | true =>
-                    match
-                      Bool.and
-                        (Nat.beq ptrVal.offsetBytes 0)
-                        (Nat.beq oldSc.sizeBytes ptrBytes)
-                    with
-                    | true => .some (commitAtProj entry.targetProjection val)
-                    | false => .some .unsupported
+                    match Nat.ble (Nat.add ptrVal.offsetBytes pSz) oldSc.sizeBytes with
+                    | false =>
+                      match entry.targetProjection with
+                      | .nil => .some .ub
+                      | _ :: _ => .some .unsupported
+                    | true =>
+                      match
+                        Bool.and
+                          (Nat.beq ptrVal.offsetBytes 0)
+                          (Nat.beq oldSc.sizeBytes ptrBytes)
+                      with
+                      | true => .some (commitAtProj entry.targetProjection val)
+                      | false => .some .unsupported
                 | _, _, _ => .none
               match ptrIntoBaseScalarOpt with
               | .some res => res
@@ -13378,7 +13413,20 @@ def writeStackThinPtrTypedDeref
                     layouts
                 with
                 | .some splicedBase => commitAtProj entry.targetProjection splicedBase
-                | .none => .ub
+                | .none =>
+                  match val, oldBaseVal with
+                  | .ptr _ pSz, .aggregate _ _ =>
+                    let slotBytesOpt : Option Nat :=
+                      match baseSubTyOpt with
+                      | .some baseSubTy => tyByteSize effTargetDecls targetLayouts baseSubTy
+                      | .none => .none
+                    match entry.targetProjection, slotBytesOpt with
+                    | .nil, .some slotBytes =>
+                      match Nat.ble (Nat.add ptrVal.offsetBytes pSz) slotBytes with
+                      | true => .unsupported
+                      | false => .ub
+                    | _, _ => .unsupported
+                  | _, _ => .ub
             | .ub =>
               match
                 placeTouchesUnion
@@ -13432,20 +13480,22 @@ def writeStackThinPtrTypedDeref
               | .some { kind := .never, .. }, _, _ => .some .ub
               | _, .ptr _ pSz, .scalar oldSc =>
                 let ptrBytes := layoutPointerBytes layouts
-                match
-                  Bool.and
-                    (Nat.beq pSz ptrBytes)
-                    (Nat.ble (Nat.add residualBytes pSz) oldSc.sizeBytes)
-                with
+                match Nat.beq pSz ptrBytes with
                 | false => .some .ub
                 | true =>
-                  match
-                    Bool.and
-                      (Nat.beq residualBytes 0)
-                      (Nat.beq oldSc.sizeBytes ptrBytes)
-                  with
-                  | true => .some (commitAtProj fullProj val)
-                  | false => .some .unsupported
+                  match Nat.ble (Nat.add residualBytes pSz) oldSc.sizeBytes with
+                  | false =>
+                    match fullProj with
+                    | .nil => .some .ub
+                    | _ :: _ => .some .unsupported
+                  | true =>
+                    match
+                      Bool.and
+                        (Nat.beq residualBytes 0)
+                        (Nat.beq oldSc.sizeBytes ptrBytes)
+                    with
+                    | true => .some (commitAtProj fullProj val)
+                    | false => .some .unsupported
               | _, _, _ => .none
             match ptrIntoScalarResOpt with
             | .some res => res
@@ -13569,7 +13619,20 @@ def writeStackThinPtrTypedDeref
                           val
                           layouts
               match storeValOpt with
-              | .none => .ub
+              | .none =>
+                match val, oldVal with
+                | .ptr _ pSz, .aggregate _ _ =>
+                  let slotBytesOpt : Option Nat :=
+                    match subTyOpt with
+                    | .some subTy => tyByteSize effTargetDecls targetLayouts subTy
+                    | .none => .none
+                  match fullProj, slotBytesOpt with
+                  | .nil, .some slotBytes =>
+                    match Nat.ble (Nat.add residualBytes pSz) slotBytes with
+                    | true => .unsupported
+                    | false => .ub
+                  | _, _ => .unsupported
+                | _, _ => .ub
               | .some storeVal => commitAtProj fullProj storeVal
       | .some .uninit =>
         match rawFullProj, Nat.beq ptrVal.offsetBytes 0 with
@@ -20373,6 +20436,34 @@ Reference (The Rust Reference, "Borrow operators"):
 > "The & (shared borrow) and &mut (mutable borrow) operators are unary prefix
 > operators. When applied to a place expression, this expressions produces a
 > reference (pointer) to the location that the value refers to."
+
+A thin pointer with neither a borrow entry nor a global allocation addresses no
+allocation. Borrowing `*p` itself at a known type succeeds only for a non-null,
+aligned pointer of pointer width to an inhabited type of `0` bytes; it is `.ub`
+for a null pointer, a malformed pointer width, an uninhabited type, a
+misaligned pointer, or a type of known non-zero size, and `.unsupported` when
+the size is unknown. Borrowing a projected place `(*p).proj`, or a place whose
+accessed type is unknown, is `.ub` for a null pointer or a malformed pointer
+width and `.unsupported` otherwise.
+
+Reference (The Rust Reference 1.98.0, "Behavior considered undefined — Dangling pointers" and "Invalid values"):
+<https://doc.rust-lang.org/1.98.0/reference/behavior-considered-undefined.html#dangling-pointers>
+<https://doc.rust-lang.org/1.98.0/reference/behavior-considered-undefined.html#invalid-values>
+
+> "A reference/pointer is “dangling” if not all of the bytes it points to are part of the same live allocation (so in particular they all have to be part of some allocation)."
+>
+> "If the size is 0, then the pointer is trivially never “dangling” (even if it is a null pointer)."
+>
+> "A reference or Box<T> must be aligned and non-null, it cannot be dangling, and it must point to a valid value (in case of dynamically sized types, using the actual dynamic type of the pointee as determined by the metadata). Note that the last point (about pointing to a valid value) remains a subject of some debate."
+
+Justification and modeling choice: by these passages a reference to `0` bytes
+is not dangling, so a reference to a projected place of `0` bytes (for example
+a zero-sized field of a zero-sized pointee reached through a non-null aligned
+pointer) can be valid. The model does not size the projected place here, so it
+does not report undefined behavior for it; it also does not evaluate it. A
+borrow through a null pointer stays `.ub` as a modeling choice: the resulting
+reference is null at offset `0`, and the model treats every other projection
+from a null pointer the same way.
 -/
 def evalRvalueRefDeref
     (locals : List LocalSlot)
@@ -20599,7 +20690,10 @@ def evalRvalueRefDeref
                 | false => .ub
               | .some (.succ _) => .ub
               | .none => .unsupported
-          | _, _ => .ub
+          | _, _ =>
+            match Bool.and (Nat.beq ptrSz ptrBytes) nonNull with
+            | false => .ub
+            | true => .unsupported
   | .some (.init (.aggregate 0 (.ptr parentPtr ptrSz :: .scalar lenSc :: .nil))) =>
     let sliceAlignTyOpt : Option Ty :=
       match pointeeTyOpt, restProj with
