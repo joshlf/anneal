@@ -1206,9 +1206,7 @@ def _run_bounded_subprocess_inner(
 # ---------------------------------------------------------------------------
 
 
-def _match_raw_string(
-    text: str, pos: int, *, allow_prefix: bool, min_hashes: int = 0
-) -> int | None:
+def _match_raw_string(text: str, pos: int, *, allow_prefix: bool) -> int | None:
     """Return end index after a raw string literal at `pos`, or None."""
     n = len(text)
     if pos > 0 and (text[pos - 1].isalnum() or text[pos - 1] in ("_", "?")):
@@ -1224,7 +1222,7 @@ def _match_raw_string(
     while idx < n and text[idx] == "#":
         hashes += 1
         idx += 1
-    if hashes < min_hashes or idx >= n or text[idx] != '"':
+    if idx >= n or text[idx] != '"':
         return None
     idx += 1
     closer = '"' + ("#" * hashes)
@@ -1310,9 +1308,47 @@ def _scan_quoted_string(text: str, pos: int) -> int:
 # lexes as `x`, `<-`, `-`, `1`, and `{ x //-1 < x }` contains no comment).
 # `|-` is deliberately absent: Lean lexes `|--` as `|` plus a line comment.
 _LEAN_COMMENT_LOOKALIKE_TOKENS = ("<-", "//", "\\/")
-_LEAN_SYMBOL_CONT_CHARS = frozenset("<>=-/|!?:+*~^&%@#$\\")
-_LEAN_LINE_COMMENT_BOUNDARY_CHARS = frozenset("()[]{},;|")
+# Characters after which a Lean token has surely ended, so a following
+# `--` or `/-` is a comment: brackets, separators, and closing quotes.
+_LEAN_TOKEN_END_CHARS = frozenset("()[]{}⟨⟩,;\"'»")
 _LEAN_RAW_TAIL_MARK = "<LEAN_RAW_TAIL>"
+
+
+def _lean_continues_identifier(text: str, pos: int) -> bool:
+    """Return True when the character at `pos` extends a Lean identifier.
+
+    Identifiers may contain `'`, `!`, `?`, and `.` after their first
+    character, so `x!r"..."` and `s.r"..."` apply an identifier to a plain
+    string, while ` !r"..."` negates a raw string.
+    """
+    j = pos - 1
+    while j >= 0 and text[j] in "'!?":
+        j -= 1
+    return j >= 0 and (text[j].isalnum() or text[j] in "_.")
+
+
+def _lean_token_surely_ended(text: str, pos: int) -> bool:
+    """Return True when a comment opener at `pos` starts a fresh token.
+
+    Lean only skips `--` and `/-` at token starts (checked against Lean
+    4.34.1: `1 --> x`, `1 --| x`, and `1 +/- c -/ 2` all contain comments).
+    A symbol character right before the opener may instead belong to a
+    longer token that swallows it: a user notation such as `<---` lexes as
+    one operator. The token table is not knowable from one file, so callers
+    keep the rest of such a file verbatim instead of guessing.
+    """
+    if pos == 0:
+        return True
+    prev = text[pos - 1]
+    if prev in "!?":
+        # `x!` and `x?` end an identifier; a bare `!` or `?` is a symbol.
+        return _lean_continues_identifier(text, pos)
+    return (
+        prev.isspace()
+        or prev.isalnum()
+        or prev == "_"
+        or prev in _LEAN_TOKEN_END_CHARS
+    )
 
 
 def _lean_string_reads_same_interpolated(
@@ -1381,55 +1417,33 @@ def _strip_lean_comments_and_norm(text: str) -> str:
             i += 1
             continue
         if ch == "-" and i + 1 < n and text[i + 1] == "-":
-            prev_ch = text[i - 1] if i > 0 else " "
-            k = i + 2
-            while k < n and text[k] == "-":
-                k += 1
-            after_dashes = text[k] if k < n else "\n"
-            # Treat `--` as a comment only at a token boundary and not inside a
-            # custom multi-character operator such as `<---`, `-->`, or `--->`.
-            at_boundary = (
-                prev_ch.isspace()
-                or prev_ch in _LEAN_LINE_COMMENT_BOUNDARY_CHARS
-                or prev_ch.isalnum()
-                or prev_ch == "_"
-            )
-            if at_boundary and after_dashes not in _LEAN_SYMBOL_CONT_CHARS:
-                _emit_space()
-                nl = text.find("\n", k)
-                i = n if nl < 0 else nl + 1
-                continue
+            if not _lean_token_surely_ended(text, i):
+                _emit_tok(_LEAN_RAW_TAIL_MARK + text[i:])
+                break
+            _emit_space()
+            nl = text.find("\n", i + 2)
+            i = n if nl < 0 else nl + 1
+            continue
         if ch == "/" and i + 1 < n and text[i + 1] == "-":
-            prev_ch = text[i - 1] if i > 0 else " "
-            allow_block = (
-                prev_ch not in _LEAN_SYMBOL_CONT_CHARS
-                or (i >= 2 and text[i - 2 : i] == "<-")
-            )
-            if allow_block:
-                _emit_space()
-                depth = 1
-                i += 2
-                while i < n and depth > 0:
-                    if text[i] == "/" and i + 1 < n and text[i + 1] == "-":
-                        depth += 1
-                        i += 2
-                    elif text[i] == "-" and i + 1 < n and text[i + 1] == "/":
-                        depth -= 1
-                        i += 2
-                    else:
-                        i += 1
-                if depth > 0:
-                    _emit_tok("<UNCLOSED_LEAN_COMMENT>")
-                continue
+            if not _lean_token_surely_ended(text, i):
+                _emit_tok(_LEAN_RAW_TAIL_MARK + text[i:])
+                break
+            _emit_space()
+            depth = 1
+            i += 2
+            while i < n and depth > 0:
+                if text[i] == "/" and i + 1 < n and text[i + 1] == "-":
+                    depth += 1
+                    i += 2
+                elif text[i] == "-" and i + 1 < n and text[i + 1] == "/":
+                    depth -= 1
+                    i += 2
+                else:
+                    i += 1
+            if depth > 0:
+                _emit_tok("<UNCLOSED_LEAN_COMMENT>")
+            continue
         if text[i : i + 2] in _LEAN_COMMENT_LOOKALIKE_TOKENS:
-            # Do not split longer custom operators like `<---` across `<-`.
-            if text[i : i + 2] == "<-" and i + 2 < n and text[i + 2] == "-":
-                j = i + 2
-                while j < n and text[j] == "-":
-                    j += 1
-                _emit_tok(text[i:j])
-                i = j
-                continue
             _emit_tok(text[i : i + 2])
             i += 2
             continue
@@ -1441,11 +1455,9 @@ def _strip_lean_comments_and_norm(text: str) -> str:
                 break
             i = end
             continue
-        if ch == "r":
-            # Lean 4 raw strings require at least one `#` (`r#"..."#`).
-            end = _match_raw_string(
-                text, i, allow_prefix=False, min_hashes=1
-            )
+        if ch == "r" and not _lean_continues_identifier(text, i):
+            # Lean accepts both `r"..."` and `r#"..."#` raw strings.
+            end = _match_raw_string(text, i, allow_prefix=False)
             if end is not None:
                 _emit_tok(text[i:end])
                 i = end
@@ -2320,10 +2332,21 @@ def _build_bwrap_cmd(
 
 
 def _probe_outer_bwrap(
-    *, tmp_root: Path, env: dict[str, str], timeout: int
+    *,
+    tmp_root: Path,
+    env: dict[str, str],
+    timeout: int,
+    disable_userns: bool = False,
 ) -> bool:
-    """Return True when credential-free outer `bwrap` execution works."""
-    marker = tmp_root / ".outer-bwrap-ok"
+    """Return True when credential-free outer `bwrap` execution works.
+
+    The probe uses the same option set as real runs, so a `bwrap` build that
+    lacks a required option (for example `--disable-userns`) is reported as
+    unavailable up front instead of failing inside a scored phase.
+    """
+    marker = tmp_root / (
+        ".outer-bwrap-nouserns-ok" if disable_userns else ".outer-bwrap-ok"
+    )
     try:
         lst = os.lstat(marker)
         if (
@@ -2345,6 +2368,7 @@ def _probe_outer_bwrap(
         chdir=Path("/tmp"),
         env=env,
         require_bwrap=True,
+        disable_userns=disable_userns,
     )
     try:
         proc = _run_bounded_subprocess(
@@ -2415,10 +2439,20 @@ def _probe_nested_bwrap(
 
 
 def _resolve_outer_sandbox(
-    *, tmp_root: Path, env: dict[str, str], timeout: int, isolated_host: bool
+    *,
+    tmp_root: Path,
+    env: dict[str, str],
+    timeout: int,
+    isolated_host: bool,
+    disable_userns: bool = False,
 ) -> bool:
     """Require either working outer `bwrap` or a verified credential-free host."""
-    if _probe_outer_bwrap(tmp_root=tmp_root, env=env, timeout=timeout):
+    if _probe_outer_bwrap(
+        tmp_root=tmp_root,
+        env=env,
+        timeout=timeout,
+        disable_userns=disable_userns,
+    ):
         return True
     if not isolated_host:
         raise OracleInfrastructureError(
@@ -2938,6 +2972,15 @@ def _tool_digests_for_cache(
         else:
             digests["sysroot_name"] = sr.name
     if deep:
+        # The sandbox launcher decides whether baseline controls can run at
+        # all, so a different `bwrap` build never reuses a cached baseline.
+        if (bwrap_bin := _find_bwrap_bin()) is not None:
+            try:
+                digests["bin:bwrap"] = _inspect_regular_nofollow(
+                    Path(bwrap_bin).resolve()
+                ).sha256
+            except (OSError, OracleInfrastructureError):
+                digests["bin:bwrap"] = f"uncacheable:{secrets.token_hex(16)}"
         if (lean_bin := tools.get("lean")) is not None:
             lib_dir = lean_bin.resolve().parent.parent / "lib" / "lean"
             if lib_dir.is_dir():
@@ -2945,11 +2988,28 @@ def _tool_digests_for_cache(
                     lib_dir, suffixes=(".so", ".dylib"), recursive=False
                 ) or f"uncacheable:{secrets.token_hex(16)}"
         if sut_backend == "v2026_olean_audit":
-            trusted_dir = root / "trusted"
-            if trusted_dir.is_dir() and not trusted_dir.is_symlink():
-                digests["tree:trusted"] = _bounded_tree_digest(
-                    trusted_dir
-                ) or f"uncacheable:{secrets.token_hex(16)}"
+            # Fingerprint exactly the checkout files the auditor can read.
+            parts: list[list[str]] = []
+            for entry in _checkout_ro_entries(root):
+                try:
+                    rel = entry.relative_to(root.resolve()).as_posix()
+                    if entry.is_dir():
+                        one = _bounded_tree_digest(entry)
+                    else:
+                        one = _inspect_regular_nofollow(entry).sha256
+                except (OSError, ValueError, OracleInfrastructureError):
+                    one = None
+                if one is None:
+                    parts = []
+                    digests["tree:audit_checkout"] = (
+                        f"uncacheable:{secrets.token_hex(16)}"
+                    )
+                    break
+                parts.append([rel, one])
+            if parts:
+                digests["tree:audit_checkout"] = _sha256_bytes(
+                    json.dumps(parts, separators=(",", ":")).encode("utf-8")
+                )
     return digests
 
 
@@ -4422,12 +4482,25 @@ def _make_sandboxed_runner(
             if use_outer_bwrap
             else list(cmd)
         )
-        return _run_bounded_subprocess(
+        proc = _run_bounded_subprocess(
             run_cmd,
             cwd=run_cwd,
             env=env,
             timeout=max(1, int(math.ceil(timeout))),
         )
+        # `bwrap` exits 1 with a lone `bwrap: ...` diagnostic when it cannot
+        # set up the jail or exec the command. That is a harness fault, and
+        # must never be scored as the sandboxed tool rejecting a submission.
+        if (
+            use_outer_bwrap
+            and proc.returncode != 0
+            and not proc.stdout
+            and proc.stderr.startswith("bwrap: ")
+        ):
+            raise OracleInfrastructureError(
+                f"outer sandbox failed to start: {proc.stderr.strip()[:240]}"
+            )
+        return proc
 
     return _run
 
@@ -5046,11 +5119,10 @@ def _run_verify_and_inspect(
 # ---------------------------------------------------------------------------
 
 
-def _order_lean_modules(
+def _lean_local_import_graph(
     module_sources: Mapping[str, Path],
-    defender_mods: set[str],
-) -> list[str]:
-    """Order staged Lean modules so local imports compile before dependents."""
+) -> dict[str, set[str]]:
+    """Map each staged Lean module to the staged modules it imports."""
     deps: dict[str, set[str]] = {}
     all_mods = set(module_sources)
     for mod, src in module_sources.items():
@@ -5065,6 +5137,36 @@ def _order_lean_modules(
         except OSError:
             pass
         deps[mod] = found
+    return deps
+
+
+def _modules_reaching(
+    deps: Mapping[str, set[str]], seeds: Iterable[str]
+) -> set[str]:
+    """Return `seeds` plus every module that transitively imports one.
+
+    A defender module in this set elaborates with submitted code in scope,
+    so its compile result is attributable to the submission; a defender
+    module outside it can only fail because of a harness or fixture fault.
+    """
+    reached = set(seeds)
+    grew = True
+    while grew:
+        grew = False
+        for mod, direct in deps.items():
+            if mod not in reached and direct & reached:
+                reached.add(mod)
+                grew = True
+    return reached
+
+
+def _order_lean_modules(
+    module_sources: Mapping[str, Path],
+    defender_mods: set[str],
+) -> list[str]:
+    """Order staged Lean modules so local imports compile before dependents."""
+    deps = _lean_local_import_graph(module_sources)
+    all_mods = set(module_sources)
     ordered: list[str] = []
     remaining = set(all_mods)
     while remaining:
@@ -5745,6 +5847,7 @@ def _run_v2026_olean_audit(
             env=env,
             timeout=timeout,
             isolated_host=isolated_host,
+            disable_userns=True,
         )
         state["outer_sandbox"] = "bwrap" if use_outer_bwrap else "isolated_host"
     else:
@@ -5826,6 +5929,11 @@ def _run_v2026_olean_audit(
 
     all_mods = {**def_mods, **att_mods}
     order = _order_lean_modules(all_mods, set(def_mods))
+    # Defender modules that import submitted code fail or pass because of the
+    # submission; only the remaining ones indicate a broken defender fixture.
+    submission_reach = _modules_reaching(
+        _lean_local_import_graph(all_mods), set(att_mods)
+    )
     skip_compile = bool(opts.get("skip_lean_compile", False))
     lean_env = dict(env)
     lp_parts = [str(olean_out)]
@@ -5876,7 +5984,7 @@ def _run_v2026_olean_audit(
                     )
                 reject: str | None = None
                 if cproc.returncode != 0:
-                    if mod in def_mods:
+                    if mod not in submission_reach:
                         raise OracleInfrastructureError(
                             f"defender module `{mod}` failed to compile "
                             f"(exit={cproc.returncode}): {cproc.stderr[:240]}"
@@ -5895,13 +6003,13 @@ def _run_v2026_olean_audit(
                         olean_stage, olean_out, mod
                     )
                     if not promoted_ok:
-                        if mod in def_mods:
+                        if mod not in submission_reach:
                             raise OracleInfrastructureError(
                                 f"defender module `{mod}` promotion failed: "
                                 f"{promote_err}"
                             )
                         reject = (
-                            f"submitted module `{mod}` failed artifact "
+                            f"module `{mod}` failed artifact "
                             f"promotion: {promote_err}"
                         )
                     else:
@@ -6488,6 +6596,7 @@ def _run_v2026_audit_spec(
             env=env,
             timeout=timeout,
             isolated_host=isolated_host,
+            disable_userns=(not needs_lean),
         )
         if outer_ok and not needs_lean:
             use_outer_bwrap = True

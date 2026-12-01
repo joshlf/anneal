@@ -57,7 +57,10 @@ weakening any verifier flags.
    `.olean` parts into an output tree that no sandbox can write, so one
    module can neither replace nor plant compiled artifacts for another.
    Extra scratch files are discarded, and a submitted module that exits `0`
-   without a regular `.olean` is treated as rejected.
+   without a regular `.olean` is treated as rejected. A defender module
+   that imports submitted code and then fails to compile also counts as a
+   rejection; a defender module that fails without importing submitted code
+   is a `HARNESS_ERROR`.
 7. **Process cleanup:** After every subprocess the harness kills the whole
    process group and any descendant that changed its process group or
    session, so detached helpers do not outlive a phase.
