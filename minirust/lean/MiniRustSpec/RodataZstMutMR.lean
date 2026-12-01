@@ -895,7 +895,6 @@ theorem mr_tb_reborrow_zero_noprov_ok (tbm : TBM) (addr : Address)
   dsimp only [List.length]
   rw [mr_basic_check_ptr_zero, mr_pure_bind]
   rw [ite_eq_right (by decide)]
-  rfl
 
 /-- `cellsToFreezeMask` on zero size (`⟨0⟩`) is `pure []`. -/
 theorem mr_cellsToFreezeMask_zero : cellsToFreezeMask [] ⟨0⟩ = pure [] := by rfl
@@ -945,7 +944,8 @@ theorem mr_node_transitionRange_frozen_ub (offset k : Nat) (perms : List Permiss
       ub "Tree Borrows: local write of Frozen reference" := by
   have hIdx : listIndex perms (Int.ofNat offset) "Node::transition" = pure (.Unprot .Frozen) := by
     unfold listIndex
-    rw [ite_eq_left (Int.ofNat_nonneg offset)]
+    have hNonneg : (0 : Int) ≤ Int.ofNat offset := Int.natCast_nonneg offset
+    rw [ite_eq_left hNonneg]
     have hGet : perms[(Int.ofNat offset).toNat]? = some (.Unprot .Frozen) := hPerm
     rw [hGet]
   unfold Node.transitionRange listMutateAt
@@ -1004,10 +1004,13 @@ theorem mr_tb_store_local_frozen_child0_ub (tbm : TBM) (addr : Address)
     dsimp only
     rw [hListIdx, mr_pure_bind]
     rw [hLive, Bool.not_true, ite_eq_right Bool.false_ne_true]
-    dsimp only
     have hOutFalse : ¬ (addr - alloc.addr < 0 ∨
         addr - alloc.addr + ((b :: bs).length : Int) > ((Allocation.size alloc).bytes : Int)) := by
-      omega
+      intro h
+      rcases h with h1 | h2
+      · rw [← hOffNat] at h1
+        exact Int.not_lt.mpr (Int.natCast_nonneg offsetNat) h1
+      · exact Int.not_lt.mpr hInBounds h2
     rw [ite_eq_right hOutFalse]
     have hToNat : (addr - alloc.addr).toNat = offsetNat := by omega
     rw [hToNat]
@@ -1027,12 +1030,12 @@ theorem mr_tb_store_local_frozen_child0_ub (tbm : TBM) (addr : Address)
     rw [mr_node_access_local_frozen_ub child0 tail offsetNat bs.length hChild0Frozen]
     rfl
   unfold TreeBorrowsMemory.store BasicMemory.store
+  dsimp only
   rw [hAlign, Bool.not_true, ite_eq_right Bool.false_ne_true]
   dsimp only [List.length_cons] at hCheck ⊢
   rw [hCheck, mr_pure_bind]
   dsimp only
   rw [hListIdx, mr_pure_bind]
-  dsimp only
   rw [hNodeAcc]
   rfl
 
@@ -1050,7 +1053,7 @@ theorem mr_checkPtrM_zero_null_ub {M : Type} [Memory M] [MemoryOps M]
     checkPtrM ⟨⟨0, prov⟩, meta_⟩ ptrTy m = ub "Value::Ptr: null safe pointer" := by
   subst hMetaNone
   have hAddr : inBounds (0 : Int) .Unsigned x86_64.PTR_SIZE = true := by decide
-  have hSize : inBounds (0 : Int) .Signed x86_64.PTR_SIZE = true := by decide
+  have hSize : inBounds ((0 : Nat) : Int) .Signed x86_64.PTR_SIZE = true := by decide
   have hMetaOk : checkPtrMetadataM (Provenance := Memory.Provenance M) none .None
       (m.map (vtableFromPtrM ·)) = pure () := by rfl
   rw [checkPtrM.eq_def]
@@ -1076,7 +1079,7 @@ theorem mr_checkPtrM_zero_misaligned_ub {M : Type} [Memory M] [MemoryOps M]
     (hLay : pointee.layout = .Sized ⟨0⟩ a)
     (hUnaligned : Align.is_aligned a tp.addr = false) :
     checkPtrM ⟨tp, none⟩ ptrTy m = ub "Value::Ptr: unaligned safe pointer" := by
-  have hSize : inBounds (0 : Int) .Signed x86_64.PTR_SIZE = true := by decide
+  have hSize : inBounds ((0 : Nat) : Int) .Signed x86_64.PTR_SIZE = true := by decide
   have hMetaOk : checkPtrMetadataM (Provenance := Memory.Provenance M) none .None
       (m.map (vtableFromPtrM ·)) = pure () := by rfl
   rw [checkPtrM.eq_def]
@@ -1125,7 +1128,7 @@ theorem mr_checkPtrM_zero_dangling_aligned_ok {M : Type} [Memory M] [MemoryOps M
     (hAligned : Align.is_aligned a tp.addr = true)
     (hDeref0 : ConcurrentMemory.dereferenceable mach.mem tp ⟨0⟩ = pure ()) :
     checkPtrM ⟨tp, meta_⟩ ptrTy (some mach) = pure () := by
-  have hSize : inBounds (0 : Int) .Signed x86_64.PTR_SIZE = true := by decide
+  have hSize : inBounds ((0 : Nat) : Int) .Signed x86_64.PTR_SIZE = true := by decide
   rw [checkPtrM.eq_def]
   dsimp only [Option.map]
   rw [hAddr, ensureElseUb_true_local, mr_pure_bind,
@@ -1137,7 +1140,6 @@ theorem mr_checkPtrM_zero_dangling_aligned_ok {M : Type} [Memory M] [MemoryOps M
       hNonNull, ensureElseUb_true_local, mr_pure_bind,
       hAligned, ensureElseUb_true_local, mr_pure_bind,
       hInh, ensureElseUb_true_local, mr_pure_bind]
-  dsimp only
   rw [hDeref0]
   rfl
 
