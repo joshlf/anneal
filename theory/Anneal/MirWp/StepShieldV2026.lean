@@ -548,6 +548,46 @@ theorem CalleeReturnMemGoalV2026.framed {caller : SavedCallerFrame}
     FramedMemV2026 (fun _ => False) memBefore memAfter :=
   (unwrap h).1.globalsFramed
 
+/-- Extract caller-borrow preservation directly through the opaque
+`CalleeReturnMemGoalV2026` shield. -/
+theorem CalleeReturnMemGoalV2026.callerBorrowsPreserved
+    {caller : SavedCallerFrame} {restStack : List SavedCallerFrame}
+    {retVal : Value} {memBefore memAfter : Memory}
+    {localsAfter : List LocalSlot} {extra : Prop}
+    (h : CalleeReturnMemGoalV2026 caller restStack retVal memBefore memAfter
+      localsAfter extra)
+    (hProj : caller.destination.projection = [])
+    {tag : Nat} {e : BorrowEntry}
+    (hLook : lookupBorrow memBefore.borrows tag = some e)
+    (hKeep :
+      e.targetFrameDepth < length restStack ∨
+        (e.targetFrameDepth = length restStack ∧
+          e.targetLocal ≠ caller.destination.local_)) :
+    lookupBorrow memAfter.borrows tag = some e :=
+  (unwrap h).1.callerBorrowsPreserved hProj tag e hLook hKeep
+
+theorem CalleeReturnMemGoalV2026.to_hold {caller : SavedCallerFrame}
+    {restStack : List SavedCallerFrame} {retVal : Value}
+    {memBefore memAfter : Memory} {localsAfter : List LocalSlot}
+    {extra : Prop}
+    (h : CalleeReturnMemGoalV2026 caller restStack retVal memBefore memAfter
+      localsAfter extra) :
+    HoldGoalV2026
+      (ReturnMemV2026 caller restStack retVal memBefore memAfter localsAfter ∧
+        extra) :=
+  ⟨unwrap h⟩
+
+theorem CalleeReturnMemGoalV2026.of_hold {caller : SavedCallerFrame}
+    {restStack : List SavedCallerFrame} {retVal : Value}
+    {memBefore memAfter : Memory} {localsAfter : List LocalSlot}
+    {extra : Prop}
+    (h : HoldGoalV2026
+      (ReturnMemV2026 caller restStack retVal memBefore memAfter localsAfter ∧
+        extra)) :
+    CalleeReturnMemGoalV2026 caller restStack retVal memBefore memAfter
+      localsAfter extra :=
+  wrap 3 h.val
+
 /-- Combine two post-return predicates under the same opaque
 `CalleeReturnMemGoalV2026` shield. -/
 theorem CalleeReturnMemGoalV2026.and {caller : SavedCallerFrame}
@@ -705,6 +745,24 @@ theorem CalleeReturnMemFieldGoalV2026.framed {caller : SavedCallerFrame}
     FramedMemV2026 (fun _ => False) memBefore memAfter :=
   (unwrap h).1.globalsFramed
 
+/-- Extract caller-borrow preservation directly through the opaque
+`CalleeReturnMemFieldGoalV2026` shield. -/
+theorem CalleeReturnMemFieldGoalV2026.callerBorrowsPreserved
+    {caller : SavedCallerFrame} {restStack : List SavedCallerFrame}
+    {vIdx : VariantIdx} {oldFields newFields : List Value} {fIdx : FieldIdx}
+    {fTy : Ty} {retVal : Value} {memBefore memAfter : Memory}
+    {localsAfter : List LocalSlot} {extra : Prop}
+    (h : CalleeReturnMemFieldGoalV2026 caller restStack vIdx oldFields
+      newFields fIdx fTy retVal memBefore memAfter localsAfter extra)
+    {tag : Nat} {e : BorrowEntry}
+    (hLook : lookupBorrow memBefore.borrows tag = some e)
+    (hKeep :
+      e.targetFrameDepth < length restStack ∨
+        (e.targetFrameDepth = length restStack ∧
+          e.targetLocal ≠ caller.destination.local_)) :
+    lookupBorrow memAfter.borrows tag = some e :=
+  (unwrap h).1.callerBorrowsPreserved tag e hLook hKeep
+
 /-- Extract sibling-field borrow preservation directly through the opaque
 `CalleeReturnMemFieldGoalV2026` shield. -/
 theorem CalleeReturnMemFieldGoalV2026.siblingFieldBorrowsPreserved
@@ -723,6 +781,32 @@ theorem CalleeReturnMemFieldGoalV2026.siblingFieldBorrowsPreserved
     lookupBorrow memAfter.borrows tag = some e :=
   (unwrap h).1.siblingFieldBorrowsPreserved tag e otherIdx otherTy hLook hDepth
     hLocal hProj hNe
+
+theorem CalleeReturnMemFieldGoalV2026.to_hold {caller : SavedCallerFrame}
+    {restStack : List SavedCallerFrame} {vIdx : VariantIdx}
+    {oldFields newFields : List Value} {fIdx : FieldIdx} {fTy : Ty}
+    {retVal : Value} {memBefore memAfter : Memory}
+    {localsAfter : List LocalSlot} {extra : Prop}
+    (h : CalleeReturnMemFieldGoalV2026 caller restStack vIdx oldFields
+      newFields fIdx fTy retVal memBefore memAfter localsAfter extra) :
+    HoldGoalV2026
+      (ReturnMemFieldV2026 caller restStack vIdx oldFields newFields fIdx fTy
+          retVal memBefore memAfter localsAfter ∧
+        extra) :=
+  ⟨unwrap h⟩
+
+theorem CalleeReturnMemFieldGoalV2026.of_hold {caller : SavedCallerFrame}
+    {restStack : List SavedCallerFrame} {vIdx : VariantIdx}
+    {oldFields newFields : List Value} {fIdx : FieldIdx} {fTy : Ty}
+    {retVal : Value} {memBefore memAfter : Memory}
+    {localsAfter : List LocalSlot} {extra : Prop}
+    (h : HoldGoalV2026
+      (ReturnMemFieldV2026 caller restStack vIdx oldFields newFields fIdx fTy
+          retVal memBefore memAfter localsAfter ∧
+        extra)) :
+    CalleeReturnMemFieldGoalV2026 caller restStack vIdx oldFields newFields
+      fIdx fTy retVal memBefore memAfter localsAfter extra :=
+  wrap 4 h.val
 
 /-- Combine two post-return predicates under the same opaque
 `CalleeReturnMemFieldGoalV2026` shield. -/
