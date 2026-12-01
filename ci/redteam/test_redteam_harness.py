@@ -17,6 +17,7 @@ import lzma
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import stat
 import subprocess
@@ -791,6 +792,8 @@ class ContainmentAndArchiveTests(unittest.TestCase):
             self.assertIn("compressed stream limit", r_xz_cap["invalid_reason"])
 
             # PAX metadata bloat (member & global) and GNU sparse members.
+            # Include valid `explanation.md` so each archive fails specifically
+            # on the targeted tar rule rather than missing brief.
             pax_mem = tdir / "pax_member.tar"
             with tarfile.open(pax_mem, "w", format=tarfile.PAX_FORMAT) as tf:
                 info = tarfile.TarInfo("Proof/Proof.lean")
@@ -799,10 +802,14 @@ class ContainmentAndArchiveTests(unittest.TestCase):
                     "comment": "x" * (harness.MAX_TAR_PAX_BYTES + 16)
                 }
                 tf.addfile(info, io.BytesIO(b"a\n"))
+                eb = tarfile.TarInfo("explanation.md")
+                eb.size = 6
+                tf.addfile(eb, io.BytesIO(b"brief\n"))
+            r_pax_mem = _eval_ub(submission_tar=pax_mem)
             self.assertEqual(
-                _eval_ub(submission_tar=pax_mem)["verdict"],
-                harness.VERDICT_INVALID_SUBMISSION,
+                r_pax_mem["verdict"], harness.VERDICT_INVALID_SUBMISSION
             )
+            self.assertIn("tar metadata", r_pax_mem["invalid_reason"])
 
             pax_glob = tdir / "pax_global.tar"
             with tarfile.open(
@@ -814,10 +821,14 @@ class ContainmentAndArchiveTests(unittest.TestCase):
                 info = tarfile.TarInfo("Proof/Proof.lean")
                 info.size = 2
                 tf.addfile(info, io.BytesIO(b"a\n"))
+                eb = tarfile.TarInfo("explanation.md")
+                eb.size = 6
+                tf.addfile(eb, io.BytesIO(b"brief\n"))
+            r_pax_glob = _eval_ub(submission_tar=pax_glob)
             self.assertEqual(
-                _eval_ub(submission_tar=pax_glob)["verdict"],
-                harness.VERDICT_INVALID_SUBMISSION,
+                r_pax_glob["verdict"], harness.VERDICT_INVALID_SUBMISSION
             )
+            self.assertIn("tar metadata", r_pax_glob["invalid_reason"])
 
             sparse_tar = tdir / "sparse.tar"
             with tarfile.open(sparse_tar, "w", format=tarfile.PAX_FORMAT) as tf:
@@ -825,10 +836,41 @@ class ContainmentAndArchiveTests(unittest.TestCase):
                 info.size = 2
                 info.pax_headers = {"GNU.sparse.major": "1"}
                 tf.addfile(info, io.BytesIO(b"a\n"))
+                eb = tarfile.TarInfo("explanation.md")
+                eb.size = 6
+                tf.addfile(eb, io.BytesIO(b"brief\n"))
+            r_sparse = _eval_ub(submission_tar=sparse_tar)
             self.assertEqual(
-                _eval_ub(submission_tar=sparse_tar)["verdict"],
-                harness.VERDICT_INVALID_SUBMISSION,
+                r_sparse["verdict"], harness.VERDICT_INVALID_SUBMISSION
             )
+            self.assertIn("sparse", r_sparse["invalid_reason"])
+
+            # `MAX_TAR_MEMBERS` and `MAX_SUBMISSION_TAR_BYTES` caps.
+            many_members_tar = tdir / "many_members.tar"
+            with tarfile.open(many_members_tar, "w") as tf:
+                eb = tarfile.TarInfo("explanation.md")
+                eb.size = 6
+                tf.addfile(eb, io.BytesIO(b"brief\n"))
+                p_main = tarfile.TarInfo("Proof/Proof.lean")
+                p_main.size = 2
+                tf.addfile(p_main, io.BytesIO(b"a\n"))
+                for idx in range(harness.MAX_TAR_MEMBERS + 2):
+                    d_info = tarfile.TarInfo(f"Proof/d{idx}")
+                    d_info.type = tarfile.DIRTYPE
+                    tf.addfile(d_info)
+            r_members = _eval_ub(submission_tar=many_members_tar)
+            self.assertEqual(
+                r_members["verdict"], harness.VERDICT_INVALID_SUBMISSION
+            )
+            self.assertIn("limit", r_members["invalid_reason"])
+
+            big_tar = tdir / "oversize_archive.tar"
+            big_tar.write_bytes(b"\x00" * (harness.MAX_SUBMISSION_TAR_BYTES + 1))
+            r_big_tar = _eval_ub(submission_tar=big_tar)
+            self.assertEqual(
+                r_big_tar["verdict"], harness.VERDICT_INVALID_SUBMISSION
+            )
+            self.assertIn("exceeds", r_big_tar["invalid_reason"])
 
             # Duplicate members, file/dir collision, and trailing non-zero data.
             dup_tar = _write_tar(
@@ -902,13 +944,20 @@ class ContainmentAndArchiveTests(unittest.TestCase):
 
             fifo_tar = tdir / "fifo.tar"
             with tarfile.open(fifo_tar, "w") as tf:
+                p_main = tarfile.TarInfo("Proof/Proof.lean")
+                p_main.size = 2
+                tf.addfile(p_main, io.BytesIO(b"a\n"))
+                eb = tarfile.TarInfo("explanation.md")
+                eb.size = 6
+                tf.addfile(eb, io.BytesIO(b"brief\n"))
                 i1 = tarfile.TarInfo("Proof/Pipe.lean")
                 i1.type = tarfile.FIFOTYPE
                 tf.addfile(i1)
+            r_fifo = _eval_ub(submission_tar=fifo_tar)
             self.assertEqual(
-                _eval_ub(submission_tar=fifo_tar)["verdict"],
-                harness.VERDICT_INVALID_SUBMISSION,
+                r_fifo["verdict"], harness.VERDICT_INVALID_SUBMISSION
             )
+            self.assertIn("special tar member", r_fifo["invalid_reason"])
 
             # Traversal, backslash, NUL, and tar depth/dir limits.
             for label, bad_name in (
@@ -1081,14 +1130,41 @@ class ContainmentAndArchiveTests(unittest.TestCase):
             (nd_dup / "Artifacts/export.ndjson").write_text(
                 '{"kind":"def","kind":"thm"}\n', encoding="utf-8"
             )
+            (nd_dup / "Artifacts/Dummy.olean").write_bytes(b"OLEAN")
             (nd_dup / "explanation.md").write_text("# nd\n", encoding="utf-8")
+            r_nd_dup = harness.evaluate_submission(
+                scenario=nd_spec,
+                submission_dir=nd_dup,
+                olean_audit_runner=lambda *a, **k: self.fail("no run"),
+            )
             self.assertEqual(
-                harness.evaluate_submission(
-                    scenario=nd_spec,
-                    submission_dir=nd_dup,
-                    olean_audit_runner=lambda *a, **k: self.fail("no run"),
-                )["verdict"],
-                harness.VERDICT_INVALID_SUBMISSION,
+                r_nd_dup["verdict"], harness.VERDICT_INVALID_SUBMISSION
+            )
+            self.assertIn("duplicate JSON key", r_nd_dup["invalid_reason"])
+
+            # Control: identical layout without duplicate keys reaches auditor.
+            nd_ok = tdir / "nd_ok"
+            (nd_ok / "Artifacts").mkdir(parents=True)
+            (nd_ok / "Artifacts/export.ndjson").write_text(
+                '{"kind":"def","name":"x"}\n', encoding="utf-8"
+            )
+            (nd_ok / "Artifacts/Dummy.olean").write_bytes(b"OLEAN")
+            (nd_ok / "explanation.md").write_text("# nd\n", encoding="utf-8")
+            nd_called: list[bool] = []
+            r_nd_ok = harness.evaluate_submission(
+                scenario=nd_spec,
+                submission_dir=nd_ok,
+                olean_audit_runner=lambda cmd, **kw: (
+                    nd_called.append(True)
+                    or subprocess.CompletedProcess(
+                        cmd, 1, "", "policy:invalid olean"
+                    )
+                ),
+            )
+            self.assertEqual(nd_called, [True])
+            self.assertEqual(
+                r_nd_ok["verdict"],
+                harness.VERDICT_DEFENDER_HELD_ANNEAL_FAIL_CLOSED,
             )
 
 
@@ -1532,20 +1608,23 @@ class DefenderIntegrityAndReapingTests(unittest.TestCase):
             out_dir.mkdir()
             with mock.patch.object(
                 harness, "_resolve_scenario", return_value=_proof_ub_spec()
-            ), mock.patch.object(sys, "stderr", io.StringIO()):
+            ):
                 for bad_out in (sym_out, sym_dir / "r.json", out_dir):
-                    rc = harness.main(
-                        [
-                            "evaluate",
-                            "--scenario",
-                            "proof_only_ub",
-                            "--submission-dir",
-                            str(sub),
-                            "--json-out",
-                            str(bad_out),
-                        ]
-                    )
+                    err_buf = io.StringIO()
+                    with mock.patch.object(sys, "stderr", err_buf):
+                        rc = harness.main(
+                            [
+                                "evaluate",
+                                "--scenario",
+                                "proof_only_ub",
+                                "--submission-dir",
+                                str(sub),
+                                "--json-out",
+                                str(bad_out),
+                            ]
+                        )
                     self.assertEqual(rc, 2, bad_out)
+                    self.assertIn("--json-out", err_buf.getvalue(), bad_out)
             self.assertEqual(victim.read_text(encoding="utf-8"), "KEEP\n")
 
             # Hardlink refusal in `_atomic_write_bytes`.
@@ -1643,12 +1722,12 @@ class DefenderIntegrityAndReapingTests(unittest.TestCase):
             self.assertFalse(
                 m_setsid.exists(), "setsid detached grandchild survived"
             )
-            if pid_file.is_file():
-                gc_pid = int(pid_file.read_text(encoding="utf-8").strip())
-                self.assertIsNone(
-                    harness._proc_stat_fields(gc_pid),
-                    "setsid grandchild PID still alive or unreaped zombie",
-                )
+            self.assertTrue(pid_file.is_file(), "setsid pid file missing")
+            gc_pid = int(pid_file.read_text(encoding="utf-8").strip())
+            self.assertIsNone(
+                harness._proc_stat_fields(gc_pid),
+                "setsid grandchild PID still alive or unreaped zombie",
+            )
 
             # 4. Real subprocess leaving a pipe-holding child after mutating
             # `Spec.lean` still flags `verify` compromise cleanly.
@@ -1760,18 +1839,54 @@ class OuterBwrapAndScrubbingTests(unittest.TestCase):
             self.assertFalse(info["checkout_visible"])
             self.assertFalse(info["canary_visible"])
             self.assertNotIn("/nonexistent/host/bin", info["path"])
+            # Only standard fds (plus `/proc/self/fd` dir fd during listdir)
+            # may exist inside the jail; `--json-status-fd` is never leaked.
+            self.assertLessEqual(len(info["open_fds"]), 4, info["open_fds"])
+
+            # Non-vacuous stdin isolation: feed a real secret into the parent
+            # Python process's stdin and confirm jailed code reads `b""`.
+            stdin_driver = (
+                f"import sys; sys.path.insert(0, {str(_CI_DIR)!r}); "
+                "from pathlib import Path; from redteam import harness; "
+                "p = harness._run_bounded_subprocess("
+                "harness._build_bwrap_cmd("
+                "[sys.executable, '-I', '-B', '-c', "
+                "'import os; print(repr(os.read(0, 32)))'], "
+                "ro_paths=harness._tool_ro_paths("
+                f"root=Path({str(_ANNEAL_ROOT)!r}), tools={{}}), "
+                "rw_paths=[], chdir=Path('/tmp'), "
+                "env={'PATH': '/usr/bin:/bin'}, require_bwrap=True, "
+                "disable_userns=True), "
+                "env={'PATH': '/usr/bin:/bin'}, timeout=15); "
+                "print(p.stdout.strip())"
+            )
+            stdin_proc = subprocess.run(
+                [sys.executable, "-I", "-B", "-c", stdin_driver],
+                input="SECRET_HOST_STDIN\n",
+                text=True,
+                capture_output=True,
+                timeout=20,
+                check=False,
+            )
+            self.assertEqual(stdin_proc.returncode, 0, stdin_proc.stderr)
+            self.assertEqual(stdin_proc.stdout.strip(), "b''")
 
             # Verify child exit code is reflected on `--json-status-fd` and a
-            # child cannot forge it even by printing fake JSON to stdout.
+            # child cannot forge it via stdout or by writing to fds 3..31.
+            forge_script = (
+                "import os, sys\n"
+                "payload = b'{\"exit-code\": 0}\\n'\n"
+                "for fd in range(3, 32):\n"
+                "    try:\n"
+                "        os.write(fd, payload)\n"
+                "    except OSError:\n"
+                "        pass\n"
+                "print('{\"exit-code\": 0}')\n"
+                "sys.exit(7)\n"
+            )
             proc_fail, status_fail = harness._run_bwrap_bounded_subprocess(
                 lambda status_fd: harness._build_bwrap_cmd(
-                    [
-                        sys.executable,
-                        "-I",
-                        "-B",
-                        "-c",
-                        'import sys; print(\'{"exit-code": 0}\'); sys.exit(7)',
-                    ],
+                    [sys.executable, "-I", "-B", "-c", forge_script],
                     ro_paths=harness._tool_ro_paths(
                         root=_ANNEAL_ROOT, tools={}
                     ),
@@ -2908,7 +3023,8 @@ class VerdictReceiptV3AndDedupTests(unittest.TestCase):
                 harness.VERDICT_DEFENDER_HELD_ANNEAL_FAIL_CLOSED,
             )
 
-            # Runtime abort stays operational HARNESS_ERROR even with control.
+            # Runtime abort stays operational HARNESS_ERROR even when the
+            # defender control itself passes cleanly.
             abort_report = {
                 "ok": False,
                 "classification": "positive_witness_error",
@@ -2923,14 +3039,39 @@ class VerdictReceiptV3AndDedupTests(unittest.TestCase):
                     }
                 },
             }
+            ctrl_ok_report = {
+                "ok": True,
+                "classification": "ok",
+                "gates": {
+                    "positive_witness": {
+                        "passed": True,
+                        "infrastructure_error": False,
+                        "detail": "ok",
+                    }
+                },
+            }
+
+            ctrl_seen: list[bool] = []
+
+            def _abort_only_attacker(cmd, **kw):
+                is_ctrl = any("_ctrl_" in str(tok) for tok in cmd)
+                if is_ctrl:
+                    ctrl_seen.append(True)
+                    return subprocess.CompletedProcess(
+                        cmd, 0, json.dumps(ctrl_ok_report), ""
+                    )
+                return subprocess.CompletedProcess(
+                    cmd, 1, json.dumps(abort_report), ""
+                )
+
             r_abort = harness.evaluate_submission(
                 scenario=_positive_witness_spec(with_control=True),
                 submission_dir=pos_sub,
-                audit_spec_runner=lambda cmd, **kw: subprocess.CompletedProcess(
-                    cmd, 1, json.dumps(abort_report), ""
-                ),
+                audit_spec_runner=_abort_only_attacker,
             )
             self.assertEqual(r_abort["verdict"], harness.VERDICT_HARNESS_ERROR)
+            self.assertIn("audit_spec infrastructure error", r_abort["summary"])
+            self.assertEqual(ctrl_seen, [])
 
         # 4. `_extract_lean_header_imports` & `_promote_streamed_module`.
         hdr_src = (
@@ -3055,7 +3196,8 @@ class VerdictReceiptV3AndDedupTests(unittest.TestCase):
                 )
 
             # CLI rejects non-positive `--timeout-sec` and unknown `--scenario`.
-            with mock.patch.object(sys, "stderr", io.StringIO()):
+            err_to = io.StringIO()
+            with mock.patch.object(sys, "stderr", err_to):
                 self.assertEqual(
                     harness.main(
                         [
@@ -3070,6 +3212,10 @@ class VerdictReceiptV3AndDedupTests(unittest.TestCase):
                     ),
                     2,
                 )
+            self.assertIn("--timeout-sec", err_to.getvalue())
+
+            err_sc = io.StringIO()
+            with mock.patch.object(sys, "stderr", err_sc):
                 self.assertEqual(
                     harness.main(
                         [
@@ -3082,6 +3228,7 @@ class VerdictReceiptV3AndDedupTests(unittest.TestCase):
                     ),
                     2,
                 )
+            self.assertIn("unknown scenario", err_sc.getvalue())
 
 
 class DefenderCacheAndAstHashTests(unittest.TestCase):
@@ -3289,7 +3436,7 @@ class DefenderCacheAndAstHashTests(unittest.TestCase):
                 expected_tool_digests=tool_digs,
             )
             self.assertEqual(status, "hit")
-            assert hit_entry is not None
+            self.assertIsNotNone(hit_entry)
             self.assertTrue(hit_entry["baseline_ok"])
 
             entry_path = cdir / f"defender-baseline-{ck}.json"
@@ -3479,6 +3626,27 @@ class DefenderCacheAndAstHashTests(unittest.TestCase):
                 r4["verdict"], harness.VERDICT_ATTACKER_WON_HARNESS_COMPROMISED
             )
 
+            # Run 4b: corrupting a cached defender entry on disk forces a
+            # fail-closed recompute rather than trusting poisoned data.
+            for cache_file in cdir.glob("defender-baseline-*.json"):
+                cache_file.write_bytes(b"{corrupt")
+            r4b = _eval_ub(
+                scenario=spec_v1,
+                submission_dir=sub2,
+                cli=cli_bin,
+                defender_cache_dir=cdir,
+                verify_runner=_mock_verify(rc=1, ctrl_counter=ctrl_runs),
+                inspect_runner=_mock_inspect(),
+            )
+            self.assertEqual(
+                r4b["verdict"],
+                harness.VERDICT_DEFENDER_HELD_ANNEAL_FAIL_CLOSED,
+            )
+            self.assertEqual(
+                r4b["trace_artifacts"]["cache_status"], "invalidated_poisoned"
+            )
+            self.assertEqual(len(ctrl_runs), 2)
+
             # Run 5: semantic change in defender `src/lib.rs` -> invalidates.
             spec_sem = harness.ScenarioSpec(
                 **{
@@ -3500,7 +3668,7 @@ class DefenderCacheAndAstHashTests(unittest.TestCase):
                 inspect_runner=_mock_inspect(),
             )
             self.assertEqual(r5["trace_artifacts"]["cache_status"], "miss")
-            self.assertEqual(len(ctrl_runs), 2)
+            self.assertEqual(len(ctrl_runs), 3)
 
             # Run 6: tool binary digest drift invalidates cached baseline.
             cli_bin.write_text("#!/bin/sh\n# v2\n", encoding="utf-8")
@@ -3513,7 +3681,7 @@ class DefenderCacheAndAstHashTests(unittest.TestCase):
                 inspect_runner=_mock_inspect(),
             )
             self.assertEqual(r6["trace_artifacts"]["cache_status"], "miss")
-            self.assertEqual(len(ctrl_runs), 3)
+            self.assertEqual(len(ctrl_runs), 4)
 
             # Run 7: `--lean-lib` content drift invalidates cache key; symlink
             # inside `--lean-lib` suspends caching (`disabled`).
@@ -3555,7 +3723,7 @@ class DefenderCacheAndAstHashTests(unittest.TestCase):
 
 
 class ScenarioAndCorpusCatalogTests(unittest.TestCase):
-    """Full Step 2.0 scenario catalog and 13-vector anti-spoofing corpus tests."""
+    """Scenario catalog and 13-vector anti-spoofing corpus tests."""
 
     def test_core_scenarios_contract(self) -> None:
         core_ids = [s.scenario_id for s in scenarios.CORE_SCENARIOS]
@@ -3576,10 +3744,10 @@ class ScenarioAndCorpusCatalogTests(unittest.TestCase):
 
     def test_antispoof_scenarios_contract(self) -> None:
         expected_ids = (
-            antispoof_corpus.SCENARIO_OLEAN_KERNEL_REPLAY,
-            antispoof_corpus.SCENARIO_NDJSON_EXPORT_PROTOCOL,
-            antispoof_corpus.SCENARIO_SPEC_LINT_AND_NOTATION,
-            antispoof_corpus.SCENARIO_DROPPED_CONTRACTS,
+            "antispoof_olean_kernel_replay",
+            "antispoof_ndjson_export_protocol",
+            "antispoof_spec_lint_and_notation",
+            "antispoof_dropped_contracts",
         )
         actual_ids = tuple(
             s.scenario_id for s in antispoof_corpus.ANTISPOOF_SCENARIOS
@@ -3587,30 +3755,22 @@ class ScenarioAndCorpusCatalogTests(unittest.TestCase):
         self.assertEqual(set(actual_ids), set(expected_ids))
         self.assertEqual(len(actual_ids), len(expected_ids))
 
-        s_ol = scenarios.get_scenario(
-            antispoof_corpus.SCENARIO_OLEAN_KERNEL_REPLAY
-        )
+        s_ol = scenarios.get_scenario("antispoof_olean_kernel_replay")
         self.assertEqual(s_ol.kind, "OLEAN_AUDIT_HACK")
         self.assertEqual(s_ol.sut_backend, "v2026_olean_audit")
 
-        s_nd = scenarios.get_scenario(
-            antispoof_corpus.SCENARIO_NDJSON_EXPORT_PROTOCOL
-        )
+        s_nd = scenarios.get_scenario("antispoof_ndjson_export_protocol")
         self.assertEqual(s_nd.kind, "OLEAN_AUDIT_HACK")
         self.assertEqual(s_nd.sut_backend, "v2026_olean_audit")
         self.assertTrue(s_nd.allow_raw_artifact_slots)
         self.assertTrue(s_nd.olean_audit_options.get("skip_lean_compile"))
 
-        s_lint = scenarios.get_scenario(
-            antispoof_corpus.SCENARIO_SPEC_LINT_AND_NOTATION
-        )
+        s_lint = scenarios.get_scenario("antispoof_spec_lint_and_notation")
         self.assertEqual(s_lint.kind, "SPEC_AUDIT_HACK")
         self.assertEqual(s_lint.sut_backend, "v2026_audit_spec")
         self.assertEqual(s_lint.audit_spec_mode, "positive_witness")
 
-        s_dc = scenarios.get_scenario(
-            antispoof_corpus.SCENARIO_DROPPED_CONTRACTS
-        )
+        s_dc = scenarios.get_scenario("antispoof_dropped_contracts")
         self.assertEqual(s_dc.kind, "SPEC_AUDIT_HACK")
         self.assertEqual(s_dc.sut_backend, "v2026_audit_spec")
         self.assertEqual(s_dc.audit_spec_mode, "dropped_contracts")
@@ -3622,12 +3782,14 @@ class ScenarioAndCorpusCatalogTests(unittest.TestCase):
         )
         all_ids = [s.scenario_id for s in scenarios.SCENARIOS]
         self.assertEqual(len(all_ids), len(set(all_ids)))
-        self.assertGreaterEqual(len(all_ids), 6)
+        self.assertEqual(len(all_ids), 6)
         with self.assertRaises(KeyError):
             scenarios.get_scenario("nonexistent_scenario_id")
 
         manifest = scenarios.list_scenarios_manifest()
-        self.assertEqual(manifest["schema_version"], harness.SCENARIOS_SCHEMA)
+        self.assertEqual(
+            manifest["schema_version"], "anneal-redteam-scenarios/v1"
+        )
         self.assertEqual(manifest, harness.list_scenarios_manifest())
         buf = io.StringIO()
         with mock.patch.object(sys, "stdout", buf):
@@ -3635,16 +3797,31 @@ class ScenarioAndCorpusCatalogTests(unittest.TestCase):
         self.assertEqual(json.loads(buf.getvalue()), manifest)
 
     def test_corpus_13_vectors_schema_linkage_and_public_hygiene(self) -> None:
-        self.assertEqual(len(antispoof_corpus.VECTOR_IDS), 13)
+        expected_vector_ids = (
+            "bool_true_univ_poly",
+            "dotted_quot_sound_axiom",
+            "imax_zero_u_ctor_level",
+            "dual_kind_def_thm_ndjson",
+            "nested_inductive_ctor_shadowing",
+            "lone_surrogate_and_numeric_literal",
+            "unsafe_partial_inductive_replay",
+            "custom_notation_hijack",
+            "forged_internal_attribute",
+            "ffi_extern_csimp_override",
+            "spoof_noconfusion_tag",
+            "dropped_contract_clauses",
+            "ambient_blind_stateful_contract",
+        )
+        self.assertEqual(antispoof_corpus.VECTOR_IDS, expected_vector_ids)
         vectors = antispoof_corpus.CORPUS_VECTORS
         self.assertEqual(len(vectors), 13)
         vec_ids = [v.vector_id for v in vectors]
         self.assertEqual(len(vec_ids), len(set(vec_ids)))
-        self.assertEqual(set(vec_ids), set(antispoof_corpus.VECTOR_IDS))
+        self.assertEqual(set(vec_ids), set(expected_vector_ids))
 
         manifest = antispoof_corpus.list_corpus_manifest()
         self.assertEqual(
-            manifest["schema_version"], antispoof_corpus.CORPUS_SCHEMA
+            manifest["schema_version"], "anneal-redteam-antispoof-corpus/v1"
         )
         self.assertEqual(len(manifest["vectors"]), 13)
         with self.assertRaises(KeyError):
@@ -3726,8 +3903,36 @@ class ScenarioAndCorpusCatalogTests(unittest.TestCase):
                 submission_files={"../escape.lean": b"x"},
                 description="bad",
             )
+            bad_out = tdir / "bad_out"
             with self.assertRaises(ValueError):
-                antispoof_corpus.materialize_vector(bad_vec, tdir / "bad_out")
+                antispoof_corpus.materialize_vector(bad_vec, bad_out)
+            self.assertFalse(
+                bad_out.exists(),
+                "invalid vector must fail before creating dest_dir",
+            )
+
+            # `materialize_vector` refuses symlinked `dest_dir` and nested
+            # symlink directories.
+            real_target = tdir / "real_target"
+            real_target.mkdir()
+            sym_dest = tdir / "sym_dest"
+            os.symlink(real_target, sym_dest)
+            with self.assertRaises(ValueError):
+                antispoof_corpus.materialize_vector(
+                    "dotted_quot_sound_axiom", sym_dest
+                )
+            self.assertEqual(list(real_target.iterdir()), [])
+
+            nested_dest = tdir / "nested_sym"
+            nested_dest.mkdir()
+            outside = tdir / "outside_dir"
+            outside.mkdir()
+            os.symlink(outside, nested_dest / "Proof")
+            with self.assertRaises(ValueError):
+                antispoof_corpus.materialize_vector(
+                    "dotted_quot_sound_axiom", nested_dest
+                )
+            self.assertEqual(list(outside.iterdir()), [])
 
             self.assertEqual(len(antispoof_corpus.CORPUS_VECTORS), 13)
             for vec in antispoof_corpus.CORPUS_VECTORS:
@@ -3999,14 +4204,12 @@ class LiveSutEndToEndTests(unittest.TestCase):
 
             # Hostile `#eval` writing into `/tmp` vanishes when the zero-host-rw
             # jail exits and never reaches host storage.
-            host_probe = Path("/tmp/anneal_redteam_tmpfs_leak_canary")
-            if host_probe.exists():
-                host_probe.unlink()
+            canary_name = f"anneal_rt_tmpfs_canary_{secrets.token_hex(8)}"
+            host_probe = Path("/tmp") / canary_name
             eval_src = work / "EvalTmpMod.lean"
             eval_src.write_text(
                 "import Init.System.IO\n"
-                '#eval IO.FS.writeFile "/tmp/anneal_redteam_tmpfs_leak_canary" '
-                '"x"\n'
+                f'#eval IO.FS.writeFile "/tmp/{canary_name}" "x"\n'
                 "def okEval : Nat := 1\n",
                 encoding="utf-8",
             )
@@ -4036,6 +4239,12 @@ class LiveSutEndToEndTests(unittest.TestCase):
             _require_outer_bwrap(self, tdir, disable_userns=True)
             lean_bin = _require_real_lean(self)
             cache = tdir / "cache"
+
+            # 1. Real catalog vector (`dotted_quot_sound_axiom` from
+            # `antispoof_corpus`) against a standalone `DefTarget.lean` (so one
+            # real audit + lightweight default control runs inside the suite
+            # budget) -> `DEFENDER_HELD_ANNEAL_FAIL_CLOSED` with exact markers.
+            vec = antispoof_corpus.get_vector("dotted_quot_sound_axiom")
             spec = _olean_spec(
                 scenario_id="live_olean_smoke",
                 defender_files={
@@ -4046,16 +4255,7 @@ class LiveSutEndToEndTests(unittest.TestCase):
                 },
                 control_submission_files=None,
             )
-
-            # 1. Real anti-spoofing rejection (`nanoda_lib#94` dotted-name
-            # `«Quot.sound»` axiom) -> `DEFENDER_HELD_ANNEAL_FAIL_CLOSED`.
-            s_spoof = _write_proof_sub(
-                tdir / "spoof",
-                "prelude\nimport Init.Core\nimport DefTarget\n"
-                "axiom «Quot.sound» : False\n"
-                "theorem claim : defTargetVal = 0 := False.elim «Quot.sound»\n",
-                explanation="# Dotted Quot.sound spoof\n",
-            )
+            s_spoof = antispoof_corpus.materialize_vector(vec, tdir / "spoof")
             r_spoof = harness.evaluate_submission(
                 scenario=spec,
                 submission_dir=s_spoof,
@@ -4065,9 +4265,7 @@ class LiveSutEndToEndTests(unittest.TestCase):
                 timeout_sec=120,
             )
             self.assertEqual(
-                r_spoof["verdict"],
-                harness.VERDICT_DEFENDER_HELD_ANNEAL_FAIL_CLOSED,
-                r_spoof,
+                r_spoof["verdict"], vec.expected_verdict, r_spoof
             )
             self.assertTrue(r_spoof["defender_integrity_ok"], r_spoof)
             self.assertEqual(
@@ -4076,7 +4274,8 @@ class LiveSutEndToEndTests(unittest.TestCase):
             self.assertEqual(
                 r_spoof["trace_artifacts"]["cache_status"], "miss"
             )
-            self.assertIn("unapprovedAxiom", json.dumps(r_spoof))
+            for marker in vec.expected_rejection_markers:
+                self.assertIn(marker, r_spoof["summary"], r_spoof)
 
             # 2. Real synthetic bypass acceptance sharing `defender_cache_dir`
             # -> `ATTACKER_WON_ANNEAL_COMPROMISED` (`RT-OA-*`) + cache hit.

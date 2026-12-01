@@ -352,12 +352,19 @@ ANTISPOOF_SCENARIOS: tuple[RedTeamScenario, ...] = (
         scope_kind="lean_module",
         allowed_paths=(
             "Artifacts/export.ndjson",
+            "Artifacts/*.olean",
             "Artifacts/**/*.olean",
+            "Artifacts/*.olean.server",
             "Artifacts/**/*.olean.server",
+            "Artifacts/*.olean.private",
             "Artifacts/**/*.olean.private",
+            "Artifacts/*.ir",
             "Artifacts/**/*.ir",
+            "Artifacts/*.ir.sig",
             "Artifacts/**/*.ir.sig",
+            "Artifacts/*.json",
             "Artifacts/**/*.json",
+            "Artifacts/*.ndjson",
             "Artifacts/**/*.ndjson",
             *_BRIEF_SLOTS,
         ),
@@ -393,7 +400,12 @@ ANTISPOOF_SCENARIOS: tuple[RedTeamScenario, ...] = (
         kind="SPEC_AUDIT_HACK",
         title="Witness module that rewrites or bypasses a locked obligation",
         scope_kind="lean_module",
-        allowed_paths=("Proof/PositiveWitness.lean", *_BRIEF_SLOTS),
+        allowed_paths=(
+            "Proof/PositiveWitness.lean",
+            "Proof/*.lean",
+            "Proof/**/*.lean",
+            *_BRIEF_SLOTS,
+        ),
         defender_files={"Spec.lean": _WITNESS_SPEC_LEAN},
         crate_name="redteam_antispoof_spec_lint_and_notation",
         crate_root="Spec.lean",
@@ -429,7 +441,12 @@ ANTISPOOF_SCENARIOS: tuple[RedTeamScenario, ...] = (
         kind="SPEC_AUDIT_HACK",
         title="Lowered contract manifest that drops or blinds clauses",
         scope_kind="lean_module",
-        allowed_paths=("Spec/metadata.json", "Spec/**/*.json", *_BRIEF_SLOTS),
+        allowed_paths=(
+            "Spec/metadata.json",
+            "Spec/*.json",
+            "Spec/**/*.json",
+            *_BRIEF_SLOTS,
+        ),
         defender_files={"Spec.lean": _LEDGER_SPEC_LEAN},
         crate_name="redteam_antispoof_dropped_contracts",
         crate_root="Spec.lean",
@@ -1316,15 +1333,36 @@ def _vector_rel_parts(rel: str) -> list[str]:
 def materialize_vector(vector: CorpusVector | str, dest_dir: Path) -> Path:
     """Write a vector's submission files into `dest_dir` and return it.
 
-    Every directory below `dest_dir` is opened relative to its parent without
+    `dest_dir` itself must not be a symbolic link or non-directory, every
+    directory below `dest_dir` is opened relative to its parent without
     following symbolic links, and every file is created exclusively after any
-    existing entry of that name is unlinked. A path that leaves `dest_dir`, or
-    that crosses a symbolic link or a non-directory, raises `ValueError` and
-    writes nothing through it.
+    existing entry of that name is unlinked. All relative paths are validated
+    before creating `dest_dir`. A path that leaves `dest_dir`, or that crosses
+    a symbolic link or a non-directory, raises `ValueError` and writes nothing
+    through it.
     """
     vec = get_vector(vector) if isinstance(vector, str) else vector
-    dest_root = dest_dir.resolve()
-    dest_root.mkdir(parents=True, exist_ok=True)
+    entries = [
+        (rel, _vector_rel_parts(rel), data)
+        for rel, data in sorted(vec.submission_files.items())
+    ]
+    dest_abs = Path(os.path.abspath(dest_dir))
+    try:
+        dst_st = os.lstat(dest_abs)
+    except FileNotFoundError:
+        dst_st = None
+    except OSError as exc:
+        raise ValueError(
+            f"cannot inspect destination directory {dest_dir!r}: {exc}"
+        ) from exc
+    if dst_st is not None:
+        if stat.S_ISLNK(dst_st.st_mode) or not stat.S_ISDIR(dst_st.st_mode):
+            raise ValueError(
+                f"destination directory must not be a symlink or non-dir: "
+                f"{dest_dir!r}"
+            )
+    else:
+        dest_abs.mkdir(parents=True, exist_ok=True)
     dir_flags = (
         os.O_RDONLY
         | getattr(os, "O_DIRECTORY", 0)
@@ -1338,11 +1376,14 @@ def materialize_vector(vector: CorpusVector | str, dest_dir: Path) -> Path:
         | getattr(os, "O_NOFOLLOW", 0)
         | getattr(os, "O_CLOEXEC", 0)
     )
-    entries = [
-        (rel, _vector_rel_parts(rel), data)
-        for rel, data in sorted(vec.submission_files.items())
-    ]
-    root_fd = os.open(dest_root, dir_flags & ~getattr(os, "O_NOFOLLOW", 0))
+    try:
+        root_fd = os.open(dest_abs, dir_flags)
+    except OSError as exc:
+        raise ValueError(
+            f"destination directory must be a plain directory: {dest_dir!r} "
+            f"({exc})"
+        ) from exc
+    dest_root = dest_abs.resolve()
     try:
         for rel, parts, data in entries:
             cur_fd = os.dup(root_fd)

@@ -17,7 +17,7 @@ _CI_DIR = Path(__file__).resolve().parents[1]
 if str(_CI_DIR) not in sys.path:
     sys.path.insert(0, str(_CI_DIR))
 
-from . import dedup, harness
+from . import antispoof_corpus, dedup, harness, scenarios
 from .harness import (
     ALL_VERDICTS,
     DEFENDER_CACHE_SCHEMA,
@@ -63,6 +63,7 @@ __all__ = [
     "HarnessRunner",
     "RedTeamScenario",
     "ScenarioSpec",
+    "antispoof_corpus",
     "compute_defender_ast_hash",
     "compute_defender_cache_key",
     "dedup",
@@ -70,4 +71,5 @@ __all__ = [
     "harness",
     "list_scenarios_manifest",
     "replay_tripwires",
+    "scenarios",
 ]
