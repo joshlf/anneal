@@ -152,6 +152,28 @@ def extractCalleeTypeArgs : Operand → List RigidTy
   | _ => .nil
 
 /--
+Extract the evaluated const-generic arguments (`ConstOperand.constArgs`) of a
+constant function-item `Operand`, in `GenericArgs::consts()` order, or `.nil`
+for every other operand.
+
+An operand that is not a constant (a copied or moved zero-sized function-item
+local) carries no captured const-generic arguments. The result `.nil` is then
+not a claim that the callee has none: the atomic intrinsics, which require
+their ordering arguments, step to `MirStepNode.unsupported` for such a call
+(`validateAtomicOrderings?`).
+
+Reference (The Rust Reference, "Function item types"):
+<https://doc.rust-lang.org/1.98.0/reference/types/function-item.html>
+
+> "When referred to, a function item, or the constructor of a tuple-like struct
+> or enum variant, yields a zero-sized value of its function item type. That
+> type uniquely identifies the function"
+-/
+def extractCalleeConstArgs : Operand → List (Option Nat)
+  | .constant c => c.constArgs
+  | _ => .nil
+
+/--
 Extract the target `(defPath, typeArgs)` pair from a direct constant
 function-item `Operand`.
 
@@ -189,6 +211,12 @@ structure ResolvedCallTarget : Type where
   fnSig : Option RigidTy := .none
   /-- True when resolved indirectly via a runtime `Value.ptr` function pointer. -/
   isIndirect : Bool := false
+  /-- Evaluated const-generic arguments of a direct constant function-item
+      callee (`ConstOperand.constArgs`, in `GenericArgs::consts()` order), or
+      `.nil` when the callee operand carries none (indirect calls and
+      non-constant function-item operands). `.none` marks an argument the
+      capture could not reduce to one scalar. -/
+  constArgs : List (Option Nat) := .nil
 
 /--
 Outcome of resolving the `func : Operand` of a `TerminatorKind.call` or
@@ -285,7 +313,9 @@ Resolve the target function `(defPath, typeArgs, fnSig)` of a direct or indirect
 `TerminatorKind.call` / `TerminatorKind.tailCall` operand `func`.
 
 - When `extractCalleeDefPath? func` is `.some defPath`, resolves directly without
-  mutating `s.frame.locals`.
+  mutating `s.frame.locals`, recording the constant's type arguments
+  (`extractCalleeTypeArgs`) and const-generic arguments
+  (`extractCalleeConstArgs`).
 - Otherwise evaluates `func` via `evalOperandWithBodyCast` (`evalOperand` with
   erased declarations, except that a moved place starting with
   `ProjectionElem.opaqueCast` is evaluated with `bodyLocalDecls`,
@@ -327,7 +357,8 @@ def resolveCallTarget
       { defPath := defPath
         typeArgs := extractCalleeTypeArgs func
         fnSig := .none
-        isIndirect := false }
+        isIndirect := false
+        constArgs := extractCalleeConstArgs func }
       s.frame.locals
   | .none =>
     match
@@ -1944,6 +1975,10 @@ def isDirectExactDivTarget (target : ResolvedCallTarget) : Bool :=
 Enumeration of `CallConv.rustIntrinsic` compiler intrinsics executed inline
 inside `core` (`BRIEF-1.3`).
 
+The 17 `.atomic*` variants are the `core::intrinsics::atomic_*` intrinsics. They
+are not value-returning: they read and write memory through their pointer
+argument under the atomic access rules (`evalAtomicIntrinsicCall`).
+
 Reference (`compiler/rustc_middle/src/ty/intrinsic.rs` and
 `library/core/src/intrinsics/mod.rs` at commit
 `14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
@@ -2002,10 +2037,129 @@ inductive RustIntrinsicKind : Type where
   | sizeOfVal : RustIntrinsicKind
   /-- `core::intrinsics::align_of_val` dynamic or static pointee alignment. -/
   | alignOfVal : RustIntrinsicKind
+  /-- `core::intrinsics::atomic_load` atomic load (`evalAtomicIntrinsicCall`). -/
+  | atomicLoad : RustIntrinsicKind
+  /-- `core::intrinsics::atomic_store` atomic store (`evalAtomicIntrinsicCall`). -/
+  | atomicStore : RustIntrinsicKind
+  /-- `core::intrinsics::atomic_xchg` atomic exchange (`evalAtomicIntrinsicCall`). -/
+  | atomicXchg : RustIntrinsicKind
+  /-- `core::intrinsics::atomic_cxchg` strong atomic compare-exchange
+  (`evalAtomicIntrinsicCall`). -/
+  | atomicCxchg : RustIntrinsicKind
+  /-- `core::intrinsics::atomic_cxchgweak` weak atomic compare-exchange
+  (`evalAtomicIntrinsicCall`). -/
+  | atomicCxchgWeak : RustIntrinsicKind
+  /-- `core::intrinsics::atomic_xadd` atomic wrapping add (`evalAtomicIntrinsicCall`). -/
+  | atomicXadd : RustIntrinsicKind
+  /-- `core::intrinsics::atomic_xsub` atomic wrapping subtract
+  (`evalAtomicIntrinsicCall`). -/
+  | atomicXsub : RustIntrinsicKind
+  /-- `core::intrinsics::atomic_and` atomic bitwise and (`evalAtomicIntrinsicCall`). -/
+  | atomicAnd : RustIntrinsicKind
+  /-- `core::intrinsics::atomic_nand` atomic bitwise nand (`evalAtomicIntrinsicCall`). -/
+  | atomicNand : RustIntrinsicKind
+  /-- `core::intrinsics::atomic_or` atomic bitwise or (`evalAtomicIntrinsicCall`). -/
+  | atomicOr : RustIntrinsicKind
+  /-- `core::intrinsics::atomic_xor` atomic bitwise xor (`evalAtomicIntrinsicCall`). -/
+  | atomicXor : RustIntrinsicKind
+  /-- `core::intrinsics::atomic_max` atomic signed maximum (`evalAtomicIntrinsicCall`). -/
+  | atomicMax : RustIntrinsicKind
+  /-- `core::intrinsics::atomic_min` atomic signed minimum (`evalAtomicIntrinsicCall`). -/
+  | atomicMin : RustIntrinsicKind
+  /-- `core::intrinsics::atomic_umax` atomic unsigned maximum
+  (`evalAtomicIntrinsicCall`). -/
+  | atomicUmax : RustIntrinsicKind
+  /-- `core::intrinsics::atomic_umin` atomic unsigned minimum
+  (`evalAtomicIntrinsicCall`). -/
+  | atomicUmin : RustIntrinsicKind
+  /-- `core::intrinsics::atomic_fence` atomic fence (`evalAtomicIntrinsicCall`). -/
+  | atomicFence : RustIntrinsicKind
+  /-- `core::intrinsics::atomic_singlethreadfence` single-thread atomic fence
+  (`evalAtomicIntrinsicCall`). -/
+  | atomicSingleThreadFence : RustIntrinsicKind
+
+/--
+Classify a canonical `DefPath` into one of the 17 `core::intrinsics::atomic_*`
+`RustIntrinsicKind`s, or `.none`.
+
+Only the canonical `core::intrinsics::atomic_*` paths are recognized. The
+stable `core::sync::atomic` methods (`fetch_add`, `load`, `fence`, ...) are
+ordinary functions that call these intrinsics; they are called like any other
+callee.
+
+Reference (`library/core/src/intrinsics/mod.rs` at commit `14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/intrinsics/mod.rs#L152-L160>
+
+> "/// The stabilized version of this intrinsic is available on the
+> /// [`atomic`] types via the `fetch_add` method. For example, [`AtomicIsize::fetch_add`].
+> #[rustc_intrinsic]
+> #[rustc_nounwind]
+> pub unsafe fn atomic_xadd<T: Copy, U: Copy, const ORD: AtomicOrdering>(dst: *mut T, src: U) -> T;"
+
+Supplied fact, not established by the quoted lines: the other 16 intrinsics are
+declared in the same module under the names matched here.
+-/
+@[reducible]
+def classifyAtomicIntrinsic? (defPath : DefPath) : Option RustIntrinsicKind :=
+  match stringEq defPath "core::intrinsics::atomic_load" with
+  | true => .some .atomicLoad
+  | false =>
+    match stringEq defPath "core::intrinsics::atomic_store" with
+    | true => .some .atomicStore
+    | false =>
+      match stringEq defPath "core::intrinsics::atomic_xchg" with
+      | true => .some .atomicXchg
+      | false =>
+        match stringEq defPath "core::intrinsics::atomic_cxchg" with
+        | true => .some .atomicCxchg
+        | false =>
+          match stringEq defPath "core::intrinsics::atomic_cxchgweak" with
+          | true => .some .atomicCxchgWeak
+          | false =>
+            match stringEq defPath "core::intrinsics::atomic_xadd" with
+            | true => .some .atomicXadd
+            | false =>
+              match stringEq defPath "core::intrinsics::atomic_xsub" with
+              | true => .some .atomicXsub
+              | false =>
+                match stringEq defPath "core::intrinsics::atomic_and" with
+                | true => .some .atomicAnd
+                | false =>
+                  match stringEq defPath "core::intrinsics::atomic_nand" with
+                  | true => .some .atomicNand
+                  | false =>
+                    match stringEq defPath "core::intrinsics::atomic_or" with
+                    | true => .some .atomicOr
+                    | false =>
+                      match stringEq defPath "core::intrinsics::atomic_xor" with
+                      | true => .some .atomicXor
+                      | false =>
+                        match stringEq defPath "core::intrinsics::atomic_max" with
+                        | true => .some .atomicMax
+                        | false =>
+                          match stringEq defPath "core::intrinsics::atomic_min" with
+                          | true => .some .atomicMin
+                          | false =>
+                            match stringEq defPath "core::intrinsics::atomic_umax" with
+                            | true => .some .atomicUmax
+                            | false =>
+                              match stringEq defPath "core::intrinsics::atomic_umin" with
+                              | true => .some .atomicUmin
+                              | false =>
+                                match stringEq defPath "core::intrinsics::atomic_fence" with
+                                | true => .some .atomicFence
+                                | false =>
+                                  match
+                                    stringEq defPath "core::intrinsics::atomic_singlethreadfence"
+                                  with
+                                  | true => .some .atomicSingleThreadFence
+                                  | false => .none
 
 /--
 Classify a canonical `DefPath` into a `RustIntrinsicKind` when it names one of
 the `core::intrinsics::*` compiler intrinsics modeled inline in `evalTerminator`.
+The `core::intrinsics::atomic_*` paths are classified by
+`classifyAtomicIntrinsic?`.
 
 Reference (`library/core/src/intrinsics/mod.rs` at commit
 `14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
@@ -2015,9 +2169,10 @@ Reference (`library/core/src/intrinsics/mod.rs` at commit
 -/
 @[reducible]
 def classifyRustIntrinsic? (defPath : DefPath) : Option RustIntrinsicKind :=
-  match stringEq defPath "core::intrinsics::ub_checks" with
-  | true => .some .ubChecks
-  | false =>
+  match classifyAtomicIntrinsic? defPath, stringEq defPath "core::intrinsics::ub_checks" with
+  | .some atomicKind, _ => .some atomicKind
+  | .none, true => .some .ubChecks
+  | .none, false =>
     match stringEq defPath "core::intrinsics::const_eval_select" with
     | true => .some .constEvalSelect
     | false =>
@@ -2880,7 +3035,8 @@ def unpackConstEvalSelectArgs?
 /--
 Resolve the runtime target function `called_at_rt : G` (the 3rd argument) of
 `core::intrinsics::const_eval_select(arg, called_in_const, called_at_rt)`:
-- Direct constant function item on `rtFnOp` (`extractCalleeDefPath? rtFnOp`),
+- Direct constant function item on `rtFnOp` (`extractCalleeDefPath? rtFnOp`,
+  with its const-generic arguments `extractCalleeConstArgs rtFnOp`),
 - Zero-sized function item (`Value.unit` or `Value.aggregate 0 .nil`) whose
   `DefPath` is carried by `operandTy bodyLocalDecls bodyLayouts rtFnOp` or by
   the 3rd type argument `G` in `target.typeArgs`, or
@@ -2918,7 +3074,8 @@ def resolveConstEvalSelectTarget?
           { defPath := defPath
             typeArgs := extractCalleeTypeArgs rtFnOp
             fnSig := .none
-            isIndirect := false }
+            isIndirect := false
+            constArgs := extractCalleeConstArgs rtFnOp }
       | .none => .none
     | .none => .none
   match directFromOp with
@@ -3109,6 +3266,10 @@ def writeIntrinsicScalarResult
 /--
 Evaluate a value-returning `RustIntrinsicKind` (all variants except
 `.constEvalSelect`) from evaluated argument values `argVals`.
+
+The atomic intrinsics (`isAtomicIntrinsicKind`) are not value-returning.
+`evalInlineIntrinsicCall` dispatches them to `evalAtomicIntrinsicCall` instead
+of this function, which steps to `MirStepNode.unsupported` for them.
 
 Malformed argument lists and values fault with `.ub`. An intrinsic whose result
 depends on the signedness of an integer type parameter steps to
@@ -3429,6 +3590,23 @@ def evalNonSelectIntrinsicCall
         | false => MirStepNode.fail .ub
         | true => intrinsicMissingPointeeStep bodyLocalDecls bodyLayouts argOps
     | _ => MirStepNode.fail .ub
+  | .atomicLoad => MirStepNode.unsupported
+  | .atomicStore => MirStepNode.unsupported
+  | .atomicXchg => MirStepNode.unsupported
+  | .atomicCxchg => MirStepNode.unsupported
+  | .atomicCxchgWeak => MirStepNode.unsupported
+  | .atomicXadd => MirStepNode.unsupported
+  | .atomicXsub => MirStepNode.unsupported
+  | .atomicAnd => MirStepNode.unsupported
+  | .atomicNand => MirStepNode.unsupported
+  | .atomicOr => MirStepNode.unsupported
+  | .atomicXor => MirStepNode.unsupported
+  | .atomicMax => MirStepNode.unsupported
+  | .atomicMin => MirStepNode.unsupported
+  | .atomicUmax => MirStepNode.unsupported
+  | .atomicUmin => MirStepNode.unsupported
+  | .atomicFence => MirStepNode.unsupported
+  | .atomicSingleThreadFence => MirStepNode.unsupported
   | .constEvalSelect => MirStepNode.fail .ub
 
 /--
@@ -3441,12 +3619,38 @@ Reference (`library/core/src/intrinsics/mod.rs` at commit
 <https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/intrinsics/mod.rs#L899-L916>
 
 > "pub const unsafe fn arith_offset<T>(dst: *const T, offset: isize) -> *const T;"
+
+The 15 memory-accessing atomic intrinsics are classified the same way: their
+first type parameter `T` is the pointee type of their first argument.
+
+Reference (`library/core/src/intrinsics/mod.rs` at commit `14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/intrinsics/mod.rs#L152-L160>
+
+> "pub unsafe fn atomic_xadd<T: Copy, U: Copy, const ORD: AtomicOrdering>(dst: *mut T, src: U) -> T;"
+
+Supplied fact, not established by the quoted line: the other 14 take their
+pointer argument of type `*mut T` (`*const T` for `atomic_load`) first as well.
 -/
 @[reducible]
 def isPtrPointeeIntrinsicKind : RustIntrinsicKind → Bool
   | .arithOffset => true
   | .sizeOfVal => true
   | .alignOfVal => true
+  | .atomicLoad => true
+  | .atomicStore => true
+  | .atomicXchg => true
+  | .atomicCxchg => true
+  | .atomicCxchgWeak => true
+  | .atomicXadd => true
+  | .atomicXsub => true
+  | .atomicAnd => true
+  | .atomicNand => true
+  | .atomicOr => true
+  | .atomicXor => true
+  | .atomicMax => true
+  | .atomicMin => true
+  | .atomicUmax => true
+  | .atomicUmin => true
   | _ => false
 
 /--
@@ -3454,16 +3658,19 @@ Supply type arguments for a runtime intrinsic target `rtTarget` of
 `const_eval_select` whose callee constant carries none (`rtTarget.typeArgs =
 []`), using the element types `elemTys` of `const_eval_select`'s first type
 argument `ARG = .tuple elemTys`:
-- for `arith_offset`, `size_of_val`, and `align_of_val` (`isPtrPointee = true`),
+- for `arith_offset`, `size_of_val`, `align_of_val`, and the memory-accessing
+  atomic intrinsics (`isPtrPointee = true`),
   the pointee `T` of the first element `*const T`, `*mut T`, or `&T`;
 - for the value intrinsics (`isPtrPointee = false`), `elemTys` itself.
 
 The bound `G: FnOnce<ARG, Output = RET>` makes `ARG` the tuple of the parameter
 types of `called_at_rt`. Each value intrinsic modeled here is generic exactly
 over the types of its leading parameters, in order (`T` of `exact_div(x: T, y:
-T)`, `T` and `U` of `unchecked_shl(x: T, y: U)`), and each pointer intrinsic is
-generic only over the pointee of its first parameter (`T` of
-`arith_offset(dst: *const T, offset: isize)`). These element types are
+T)`, `T` and `U` of `unchecked_shl(x: T, y: U)`), and each pointer intrinsic has
+the pointee of its first parameter as its first type parameter (`T` of
+`arith_offset(dst: *const T, offset: isize)`; six atomic intrinsics have a
+second type parameter `U`, which this fallback does not supply and
+`resolveAtomicTyArgs?` takes from the `src` operand type). These element types are
 therefore the instantiation that `rtTarget` omits; trailing extras, such as the
 second `T` of `exact_div`, are ignored by `resolveIntrinsicIsSigned`. Captured
 MIR always carries a callee's generic arguments, and `rustc` replaces every
@@ -3718,9 +3925,1878 @@ def isUnwindingPanicDefPath (defPath : DefPath) : Bool :=
                                                     (stringEq defPath "core::panicking::panic_const::panic_const_rem_by_zero")))))))))))))))))))))))))
 
 /--
+Memory ordering parameter of the `core::intrinsics::atomic_*` intrinsics
+(`core::intrinsics::AtomicOrdering`), with one constructor per Rust variant.
+
+Reference (`library/core/src/intrinsics/mod.rs` at commit `14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/intrinsics/mod.rs#L71-L84>
+
+> "/// A type for atomic ordering parameters for intrinsics. This is a separate type from
+> /// `atomic::Ordering` so that we can make it `ConstParamTy` and fix the values used here without a
+> /// risk of leaking that to stable code.
+> #[allow(missing_docs)]
+> #[derive(Debug, ConstParamTy, PartialEq, Eq)]
+> pub enum AtomicOrdering {
+>     // These values must match the compiler's `AtomicOrdering` defined in
+>     // `rustc_middle/src/ty/consts/int.rs`!
+>     Relaxed = 0,
+>     Release = 1,
+>     Acquire = 2,
+>     AcqRel = 3,
+>     SeqCst = 4,
+> }"
+
+The constructors correspond one-to-one to the quoted variants. Modeling scope:
+the model executes a single thread, so an ordering never changes the value an
+operation computes; it only decides whether a call is one the model evaluates
+(`validateAtomicOrderings?`) and whether a load from read-only memory is
+defined (`evalAtomicGlobalOp`).
+-/
+inductive AtomicOrdering : Type where
+  /-- `AtomicOrdering::Relaxed = 0`. -/
+  | relaxed : AtomicOrdering
+  /-- `AtomicOrdering::Release = 1`. -/
+  | release : AtomicOrdering
+  /-- `AtomicOrdering::Acquire = 2`. -/
+  | acquire : AtomicOrdering
+  /-- `AtomicOrdering::AcqRel = 3`. -/
+  | acqRel : AtomicOrdering
+  /-- `AtomicOrdering::SeqCst = 4`. -/
+  | seqCst : AtomicOrdering
+
+/--
+Decode a captured const-generic argument (`ConstOperand.constArgs` entry) into
+an `AtomicOrdering` by its discriminant. An argument the capture could not
+evaluate (`.none`) and every discriminant `>= 5` decode to `.none`, so callers
+fail closed.
+
+Reference (`library/core/src/intrinsics/mod.rs` at commit `14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/intrinsics/mod.rs#L71-L84>
+
+> "    Relaxed = 0,
+>     Release = 1,
+>     Acquire = 2,
+>     AcqRel = 3,
+>     SeqCst = 4,"
+
+The five accepted numerals are the quoted explicit discriminants. Supplied
+compiler fact, not a documented guarantee: the capture records the discriminant
+of a fieldless enum const argument as its scalar (`ConstOperand.constArgs`).
+-/
+@[reducible]
+def parseAtomicOrdering? : Option Nat → Option AtomicOrdering
+  | .some 0 => .some .relaxed
+  | .some 1 => .some .release
+  | .some 2 => .some .acquire
+  | .some 3 => .some .acqRel
+  | .some 4 => .some .seqCst
+  | _ => .none
+
+/--
+Test whether `kind` is one of the 17 `core::intrinsics::atomic_*` intrinsics
+evaluated by `evalAtomicIntrinsicCall`.
+-/
+@[reducible]
+def isAtomicIntrinsicKind : RustIntrinsicKind → Bool
+  | .atomicLoad => true
+  | .atomicStore => true
+  | .atomicXchg => true
+  | .atomicCxchg => true
+  | .atomicCxchgWeak => true
+  | .atomicXadd => true
+  | .atomicXsub => true
+  | .atomicAnd => true
+  | .atomicNand => true
+  | .atomicOr => true
+  | .atomicXor => true
+  | .atomicMax => true
+  | .atomicMin => true
+  | .atomicUmax => true
+  | .atomicUmin => true
+  | .atomicFence => true
+  | .atomicSingleThreadFence => true
+  | _ => false
+
+/--
+Test whether `kind` is `atomic_xchg` or one of the ten read-modify-write
+intrinsics `atomic_{xadd,xsub,and,nand,or,xor,max,min,umax,umin}`, which the
+model evaluates as taking `(dst, src)` and returning the previous value.
+-/
+@[reducible]
+def isAtomicRmwKind : RustIntrinsicKind → Bool
+  | .atomicXchg => true
+  | .atomicXadd => true
+  | .atomicXsub => true
+  | .atomicAnd => true
+  | .atomicNand => true
+  | .atomicOr => true
+  | .atomicXor => true
+  | .atomicMax => true
+  | .atomicMin => true
+  | .atomicUmax => true
+  | .atomicUmin => true
+  | _ => false
+
+/--
+Test whether `kind` has a second type parameter `U` for its `src` operand
+(`atomic_{xadd,xsub,and,nand,or,xor}<T, U, ORD>(dst: *mut T, src: U)`).
+
+Reference (`library/core/src/intrinsics/mod.rs` at commit `14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/intrinsics/mod.rs#L152-L160>
+
+> "pub unsafe fn atomic_xadd<T: Copy, U: Copy, const ORD: AtomicOrdering>(dst: *mut T, src: U) -> T;"
+
+Supplied fact, not established by the quoted line: `atomic_xsub`, `atomic_and`,
+`atomic_nand`, `atomic_or`, and `atomic_xor` are declared with the same
+`<T, U, ORD>` parameters, and `atomic_xchg` and the four min/max intrinsics take
+`src: T`.
+-/
+@[reducible]
+def atomicKindHasRhsTyParam : RustIntrinsicKind → Bool
+  | .atomicXadd => true
+  | .atomicXsub => true
+  | .atomicAnd => true
+  | .atomicNand => true
+  | .atomicOr => true
+  | .atomicXor => true
+  | _ => false
+
+/--
+Orderings accepted by a load and by the failure ordering of a compare-exchange:
+`Relaxed`, `Acquire`, `SeqCst`.
+
+Reference (`library/core/src/sync/atomic.rs` at commit `14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/sync/atomic.rs#L722-L724>
+
+> "    /// Panics if `order` is [`Release`] or [`AcqRel`]."
+
+The quotation documents the stable `load`: `Release` and `AcqRel` are not load
+orderings. `validateAtomicOrderings?` states how the model treats a rejected
+ordering.
+-/
+@[reducible]
+def atomicLoadOrderingOk : AtomicOrdering → Bool
+  | .relaxed => true
+  | .acquire => true
+  | .seqCst => true
+  | _ => false
+
+/--
+Orderings accepted by a store: `Relaxed`, `Release`, `SeqCst`.
+
+Reference (`library/core/src/sync/atomic.rs` at commit `14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/sync/atomic.rs#L749-L751>
+
+> "    /// Panics if `order` is [`Acquire`] or [`AcqRel`]."
+
+The quotation documents the stable `store`: `Acquire` and `AcqRel` are not
+store orderings.
+-/
+@[reducible]
+def atomicStoreOrderingOk : AtomicOrdering → Bool
+  | .relaxed => true
+  | .release => true
+  | .seqCst => true
+  | _ => false
+
+/--
+Orderings accepted by a fence: every ordering except `Relaxed`.
+
+Reference (`library/core/src/sync/atomic.rs` at commit `14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/sync/atomic.rs#L4342-L4342>
+
+> "/// Panics if `order` is [`Relaxed`]."
+
+The quotation documents the stable fence functions.
+-/
+@[reducible]
+def atomicFenceOrderingOk : AtomicOrdering → Bool
+  | .relaxed => false
+  | _ => true
+
+/--
+Validate the const-generic ordering arguments `constArgs` of a call to the
+atomic intrinsic `kind`, returning the (success) ordering when the call is one
+the model evaluates:
+- `atomic_cxchg` and `atomic_cxchgweak` take exactly two orderings
+  `[success, failure]`; `failure` must satisfy `atomicLoadOrderingOk`.
+- every other atomic intrinsic takes exactly one ordering, which must satisfy
+  `atomicLoadOrderingOk` for `atomic_load`, `atomicStoreOrderingOk` for
+  `atomic_store`, and `atomicFenceOrderingOk` for the two fences.
+Any other argument list, an unevaluated argument, or a rejected ordering
+returns `.none`, which `evalAtomicIntrinsicCall` turns into
+`MirStepNode.unsupported`.
+
+Reference (`library/core/src/sync/atomic.rs` at commit `14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/sync/atomic.rs#L722-L724>
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/sync/atomic.rs#L749-L751>
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/sync/atomic.rs#L4342-L4342>
+
+> "    /// # Panics
+>     ///
+>     /// Panics if `order` is [`Release`] or [`AcqRel`]."
+
+> "    /// # Panics
+>     ///
+>     /// Panics if `order` is [`Acquire`] or [`AcqRel`]."
+
+> "/// Panics if `order` is [`Relaxed`]."
+
+Modeling choice: the quoted `# Panics` sections describe the stable wrappers,
+which check the ordering before calling the intrinsic. They do not state what a
+call of the raw intrinsic with such an ordering does, so the model neither
+assigns it a result nor reports undefined behavior: it fails closed.
+Additional assumption, not established by the quoted lines: the failure
+ordering of a compare-exchange is restricted like a load ordering (no
+`Release` or `AcqRel`).
+-/
+@[reducible]
+def validateAtomicOrderings?
+    (kind : RustIntrinsicKind)
+    (constArgs : List (Option Nat)) :
+    Option AtomicOrdering :=
+  match kind with
+  | .atomicCxchg | .atomicCxchgWeak =>
+    match constArgs with
+    | succArg :: failArg :: .nil =>
+      match parseAtomicOrdering? succArg, parseAtomicOrdering? failArg with
+      | .some succOrd, .some failOrd =>
+        match atomicLoadOrderingOk failOrd with
+        | true => .some succOrd
+        | false => .none
+      | _, _ => .none
+    | _ => .none
+  | _ =>
+    match constArgs with
+    | ordArg :: .nil =>
+      match parseAtomicOrdering? ordArg with
+      | .some ord =>
+        let accepted : Bool :=
+          match kind with
+          | .atomicLoad => atomicLoadOrderingOk ord
+          | .atomicStore => atomicStoreOrderingOk ord
+          | .atomicFence | .atomicSingleThreadFence => atomicFenceOrderingOk ord
+          | _ => true
+        match accepted with
+        | true => .some ord
+        | false => .none
+      | .none => .none
+    | _ => .none
+
+/--
+Value class of the type parameter `T` of an atomic intrinsic: an integer type
+(with its signedness), `bool`, or a thin raw pointer.
+
+Reference (`library/core/src/intrinsics/mod.rs` at commit `14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/intrinsics/mod.rs#L152-L160>
+
+> "/// `T` must be an integer or pointer type."
+
+Modeling choice beyond the quotation: `bool` is a third class, evaluated only
+for the load, store, exchange, and compare-exchange intrinsics
+(`atomicKindAcceptsClass`), whose results involve no arithmetic on the value.
+-/
+inductive AtomicValueClass : Type where
+  /-- Integer type `iN` (`signed = true`) or `uN` (`signed = false`). -/
+  | int (signed : Bool) : AtomicValueClass
+  /-- `bool`. -/
+  | bool : AtomicValueClass
+  /-- Thin raw pointer `*const P` or `*mut P` with sized `P`. -/
+  | ptr : AtomicValueClass
+
+/--
+Byte size of a signed integer type on a target whose pointers have `ptrBytes`
+bytes.
+
+Reference (The Rust Reference, "Numeric types"):
+<https://doc.rust-lang.org/1.98.0/reference/types/numeric.html>
+
+> "The signed two's complement integer types consist of: ... i8, i16, i32, i64,
+> i128, isize"
+-/
+@[reducible]
+def atomicIntTyBytes (ptrBytes : Nat) : IntTy → Nat
+  | .i8 => 1
+  | .i16 => 2
+  | .i32 => 4
+  | .i64 => 8
+  | .i128 => 16
+  | .isize => ptrBytes
+
+/--
+Byte size of an unsigned integer type on a target whose pointers have
+`ptrBytes` bytes (the size of the signed type of the same width,
+`atomicIntTyBytes`).
+
+Reference (The Rust Reference, "Numeric types"):
+<https://doc.rust-lang.org/1.98.0/reference/types/numeric.html>
+
+> "The signed two's complement integer types consist of: ... i8, i16, i32, i64,
+> i128, isize"
+-/
+@[reducible]
+def atomicUintTyBytes (ptrBytes : Nat) : UintTy → Nat
+  | .u8 => 1
+  | .u16 => 2
+  | .u32 => 4
+  | .u64 => 8
+  | .u128 => 16
+  | .usize => ptrBytes
+
+/--
+Classify the type parameter `T` of an atomic intrinsic into its
+`AtomicValueClass` and byte size on a target with `ptrBytes`-byte pointers, or
+`.none` for every type the model does not evaluate (zero-sized types, floats,
+`char`, references, aggregates, ADTs, and raw pointers whose pointee is unsized
+by `isUnsizedRigidTy`, called with recursion fuel `8`).
+
+Reference (`library/core/src/intrinsics/mod.rs` at commit `14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/intrinsics/mod.rs#L152-L160>
+
+> "/// `T` must be an integer or pointer type."
+
+`evalAtomicIntrinsicCall` steps to `MirStepNode.unsupported` on `.none`. Not
+detected: a raw pointer to an ADT with an unsized tail (`RigidTy.adt` does not
+record fields), which is a wide pointer; its values are two-word aggregates, so
+`atomicValueOk` rejects them.
+-/
+@[reducible]
+def classifyAtomicTy? (ptrBytes : Nat) : RigidTy → Option (AtomicValueClass × Nat)
+  | .int w => .some (.int true, atomicIntTyBytes ptrBytes w)
+  | .uint w => .some (.int false, atomicUintTyBytes ptrBytes w)
+  | .bool => .some (.bool, 1)
+  | .rawPtr _ pointee =>
+    match isUnsizedRigidTy 8 pointee with
+    | true => .none
+    | false => .some (.ptr, ptrBytes)
+  | _ => .none
+
+/--
+Test whether the atomic intrinsic `kind` is evaluated at element type `elemTy`
+of class `cls`, given the resolved second type parameter `rhsTyOpt` (`U`):
+- load, store, exchange, and both compare-exchanges accept every class;
+- `atomic_{xadd,xsub,and,nand,or,xor}` accept an integer `T` when `U`, if
+  known, equals `T`, and a pointer `T` only when `U` is known to be `usize`;
+- `atomic_max` and `atomic_min` accept signed integers only, `atomic_umax` and
+  `atomic_umin` unsigned integers only.
+`evalAtomicIntrinsicCall` steps to `MirStepNode.unsupported` otherwise.
+
+Reference (`library/core/src/intrinsics/mod.rs` at commit `14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/intrinsics/mod.rs#L152-L160>
+
+> "/// `T` must be an integer or pointer type.
+> /// `U` must be the same as `T` if that is an integer type, or `usize` if `T` is a pointer type."
+
+The `U` rule is the quoted one. Modeling choice, not established by the quoted
+lines: `atomic_max` / `atomic_min` are evaluated only at signed integer types
+and `atomic_umax` / `atomic_umin` only at unsigned ones, the comparison each
+names; `bool` is not evaluated for any arithmetic or bitwise intrinsic.
+-/
+@[reducible]
+def atomicKindAcceptsClass
+    (kind : RustIntrinsicKind)
+    (elemTy : RigidTy)
+    (cls : AtomicValueClass)
+    (rhsTyOpt : Option RigidTy) :
+    Bool :=
+  match kind with
+  | .atomicLoad | .atomicStore | .atomicXchg | .atomicCxchg | .atomicCxchgWeak => true
+  | .atomicXadd | .atomicXsub | .atomicAnd | .atomicNand | .atomicOr | .atomicXor =>
+    match cls with
+    | .int _ =>
+      match rhsTyOpt with
+      | .some rhsTy => rigidTyEq elemTy rhsTy
+      | .none => true
+    | .ptr =>
+      match rhsTyOpt with
+      | .some (.uint .usize) => true
+      | _ => false
+    | .bool => false
+  | .atomicMax | .atomicMin =>
+    match cls with
+    | .int true => true
+    | _ => false
+  | .atomicUmax | .atomicUmin =>
+    match cls with
+    | .int false => true
+    | _ => false
+  | _ => false
+
+/--
+Resolve the type parameters `(T, U?)` of a memory-accessing atomic intrinsic
+call. The monomorphized `target.typeArgs` are authoritative: `[T]`, or
+`[T, U]` for the six intrinsics with a `U` parameter
+(`atomicKindHasRhsTyParam`; with only `[T]`, `U` is the type of the `src`
+operand when known). With no type arguments (hand-built MIR), `T` is the pointee
+type of the `dst` operand and `U` the type of the `src` operand when they are
+known. Every other shape returns `.none`, which `evalAtomicIntrinsicCall` turns
+into `MirStepNode.unsupported`.
+
+Reference (`library/core/src/intrinsics/mod.rs` at commit `14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/intrinsics/mod.rs#L152-L160>
+
+> "pub unsafe fn atomic_xadd<T: Copy, U: Copy, const ORD: AtomicOrdering>(dst: *mut T, src: U) -> T;"
+-/
+@[reducible]
+def resolveAtomicTyArgs?
+    (kind : RustIntrinsicKind)
+    (target : ResolvedCallTarget)
+    (bodyLocalDecls : List LocalDecl)
+    (bodyLayouts : LayoutTable)
+    (argOps : List Operand) :
+    Option (RigidTy × Option RigidTy) :=
+  let operandElemTy : Option RigidTy :=
+    match argOps with
+    | dstOp :: _ =>
+      match operandPointeeTy bodyLocalDecls bodyLayouts dstOp with
+      | .some pt => .some pt.kind
+      | .none => .none
+    | .nil => .none
+  let operandRhsTy : Option RigidTy :=
+    match argOps with
+    | _ :: rhsOp :: _ =>
+      match operandTy bodyLocalDecls bodyLayouts rhsOp with
+      | .some ty => .some ty.kind
+      | .none => .none
+    | _ => .none
+  match atomicKindHasRhsTyParam kind, target.typeArgs with
+  | false, elemTy :: .nil => .some (elemTy, .none)
+  | true, elemTy :: .nil => .some (elemTy, operandRhsTy)
+  | true, elemTy :: rhsTy :: .nil => .some (elemTy, .some rhsTy)
+  | hasRhs, .nil =>
+    match operandElemTy with
+    | .some elemTy =>
+      match hasRhs with
+      | true => .some (elemTy, operandRhsTy)
+      | false => .some (elemTy, .none)
+    | .none => .none
+  | _, _ => .none
+
+/--
+`Ty` for the element kind `elemKind` of an atomic access: the pointee `Ty` of
+the `dst` operand when it has that kind (keeping its `LayoutTable` index), and
+otherwise `elemKind` with the synthetic index `synthKindLayoutIdx`.
+-/
+@[reducible]
+def atomicElemTy
+    (bodyLocalDecls : List LocalDecl)
+    (bodyLayouts : LayoutTable)
+    (argOps : List Operand)
+    (elemKind : RigidTy) :
+    Ty :=
+  let synth : Ty := { kind := elemKind, layoutIdx := synthKindLayoutIdx bodyLayouts elemKind }
+  match argOps with
+  | dstOp :: _ =>
+    match operandPointeeTy bodyLocalDecls bodyLayouts dstOp with
+    | .some pt =>
+      match rigidTyEq pt.kind elemKind with
+      | true => pt
+      | false => synth
+    | .none => synth
+  | .nil => synth
+
+/--
+Decoded operation of a memory-accessing atomic intrinsic call, after its `dst`
+pointer argument: a load, a store of `val`, an exchange or read-modify-write
+with operand `rhs`, or a compare-exchange (`weak` for `atomic_cxchgweak`).
+-/
+inductive AtomicMemOp : Type where
+  /-- `atomic_load(src)`. -/
+  | load : AtomicMemOp
+  /-- `atomic_store(dst, val)`. -/
+  | store (val : Value) : AtomicMemOp
+  /-- `atomic_xchg(dst, src)` or a read-modify-write `atomic_*(dst, src)`. -/
+  | rmw (rhs : Value) : AtomicMemOp
+  /-- `atomic_cxchg(dst, old, src)` or `atomic_cxchgweak(dst, old, src)`. -/
+  | cxchg (weak : Bool) (expected : Value) (newVal : Value) : AtomicMemOp
+
+/--
+Split the argument values of a memory-accessing atomic intrinsic into its `dst`
+pointer value and `AtomicMemOp`: one argument for a load, two for a store, an
+exchange, and the read-modify-write intrinsics, three for the compare-exchanges.
+Any other argument count returns `.none`, which `evalAtomicIntrinsicCall` turns
+into `.ub` (a call with ABI-incompatible arguments).
+
+Reference (`library/core/src/intrinsics/mod.rs` at commit `14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/intrinsics/mod.rs#L152-L160>
+
+> "pub unsafe fn atomic_xadd<T: Copy, U: Copy, const ORD: AtomicOrdering>(dst: *mut T, src: U) -> T;"
+
+Reference (The Rust Reference, "Behavior considered undefined"):
+<https://doc.rust-lang.org/1.98.0/reference/behavior-considered-undefined.html>
+
+> "- Calling a function with the wrong call ABI or unwinding from a function
+>   with the wrong unwind ABI."
+
+Supplied fact, not established by the quoted lines: the parameter lists of the
+other 14 memory-accessing intrinsics (`(src)` for `atomic_load`, `(dst, val)`
+for `atomic_store`, `(dst, old, src)` for the compare-exchanges, `(dst, src)`
+for the rest).
+-/
+@[reducible]
+def atomicMemOpOfArgs? (kind : RustIntrinsicKind) (argVals : List Value) :
+    Option (Value × AtomicMemOp) :=
+  match kind, argVals with
+  | .atomicLoad, dstVal :: .nil => .some (dstVal, .load)
+  | .atomicStore, dstVal :: val :: .nil => .some (dstVal, .store val)
+  | .atomicCxchg, dstVal :: expected :: newVal :: .nil =>
+    .some (dstVal, .cxchg false expected newVal)
+  | .atomicCxchgWeak, dstVal :: expected :: newVal :: .nil =>
+    .some (dstVal, .cxchg true expected newVal)
+  | _, _ =>
+    match isAtomicRmwKind kind, argVals with
+    | true, dstVal :: rhs :: .nil => .some (dstVal, .rmw rhs)
+    | _, _ => .none
+
+/--
+Test whether `v` is a value of an atomic element type of class `cls` and size
+`sz` on a target with `ptrBytes`-byte pointers:
+- `.int _`: a `sz`-byte scalar with `bits < 2^(8 * sz)`;
+- `.bool`: a 1-byte scalar equal to `0` or `1`;
+- `.ptr`: a `ptrBytes`-byte pointer with provenance, or a `ptrBytes`-byte scalar
+  (a pointer without provenance).
+
+Reference (The Rust Reference, "Invalid values"):
+<https://doc.rust-lang.org/1.98.0/reference/behavior-considered-undefined.html#invalid-values>
+
+> "- A bool value must be false (0) or true (1)."
+-/
+@[reducible]
+def atomicValueOk (cls : AtomicValueClass) (sz ptrBytes : Nat) : Value → Bool
+  | .scalar sc =>
+    match cls with
+    | .bool => Bool.and (Nat.beq sc.sizeBytes 1) (Nat.ble sc.bits 1)
+    | .int _ => Bool.and (Nat.beq sc.sizeBytes sz) (Nat.blt sc.bits (scalarModulus sz))
+    | .ptr =>
+      Bool.and (Nat.beq sc.sizeBytes ptrBytes) (Nat.blt sc.bits (scalarModulus ptrBytes))
+  | .ptr _ pSz =>
+    match cls with
+    | .ptr => Nat.beq pSz ptrBytes
+    | _ => false
+  | _ => false
+
+/--
+Test whether the value arguments of `op` are values of the types the intrinsic
+`kind` declares for them: `T` for a stored, exchanged, expected, or new value
+and for the operand of an integer read-modify-write, and `usize` for the
+operand of a pointer `atomic_{xadd,xsub,and,nand,or,xor}`.
+`evalAtomicIntrinsicCall` faults with `.ub` otherwise (ABI-incompatible or
+invalid argument values).
+
+Reference (`library/core/src/intrinsics/mod.rs` at commit `14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/intrinsics/mod.rs#L152-L160>
+
+> "/// `U` must be the same as `T` if that is an integer type, or `usize` if `T` is a pointer type."
+-/
+@[reducible]
+def atomicMemOpArgsOk
+    (kind : RustIntrinsicKind)
+    (cls : AtomicValueClass)
+    (sz ptrBytes : Nat) :
+    AtomicMemOp → Bool
+  | .load => true
+  | .store val => atomicValueOk cls sz ptrBytes val
+  | .rmw rhs =>
+    match cls, atomicKindHasRhsTyParam kind with
+    | .ptr, true => atomicValueOk (.int false) ptrBytes ptrBytes rhs
+    | _, _ => atomicValueOk cls sz ptrBytes rhs
+  | .cxchg _ expected newVal =>
+    Bool.and (atomicValueOk cls sz ptrBytes expected) (atomicValueOk cls sz ptrBytes newVal)
+
+/--
+Test whether the model evaluates atomic accesses of `sz` bytes on a target with
+`ptrBytes`-byte pointers: the pointer width is 4 or 8 bytes and `sz` is 1, 2, 4,
+or 8 bytes and at most `ptrBytes`.
+
+Reference (`library/core/src/sync/atomic.rs` at commit `14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/sync/atomic.rs#L176-L189>
+
+> "//! | `x86`, `arm`, `loongarch32`, `mips`, `mips32r6`, `powerpc`, `riscv32`, `sparc`, `hexagon` | 4 bytes |
+> //! | `x86_64`, `aarch64`, `loongarch64`, `mips64`, `mips64r6`, `powerpc64`, `riscv64`, `sparc64`, `s390x` | 8 bytes |"
+
+Modeling choice: which atomic widths a target provides is target-specific, and
+the model records only the pointer width, not the architecture. It therefore
+evaluates only accesses no wider than a pointer on a 32-bit or 64-bit target,
+the sizes the quoted table rows give for the corresponding architectures, and
+steps to `MirStepNode.unsupported` for every other width (16-byte atomics,
+8-byte atomics on a 32-bit target, and all atomics on other pointer widths).
+Additional assumption: a `LayoutTable` with 32-bit or 64-bit pointers describes
+one of the architectures in the quoted rows.
+-/
+@[reducible]
+def atomicWidthSupported (ptrBytes sz : Nat) : Bool :=
+  Bool.and
+    (Bool.or (Nat.beq ptrBytes 4) (Nat.beq ptrBytes 8))
+    (Bool.and
+      (Bool.or
+        (Nat.beq sz 1)
+        (Bool.or (Nat.beq sz 2) (Bool.or (Nat.beq sz 4) (Nat.beq sz 8))))
+      (Nat.ble sz ptrBytes))
+
+/--
+New bit pattern stored by `atomic_xchg` or an integer read-modify-write `kind`
+on a `sz`-byte value with previous bits `oldBits` and operand bits `rhsBits`
+(both `< 2^(8 * sz)`), or `.none` when `kind` is not such an intrinsic:
+- `atomic_xchg`: `rhsBits`;
+- `atomic_xadd` / `atomic_xsub`: wrapping (two's complement) sum and difference
+  modulo `2^(8 * sz)`;
+- `atomic_and` / `atomic_or` / `atomic_xor`: bitwise on the low `8 * sz` bits;
+- `atomic_nand`: the complement of the bitwise and within `8 * sz` bits;
+- `atomic_max` / `atomic_min`: the larger / smaller under two's complement
+  signed order (`signedLt`);
+- `atomic_umax` / `atomic_umin`: the larger / smaller unsigned value.
+
+Reference (`library/core/src/intrinsics/mod.rs` at commit `14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/intrinsics/mod.rs#L152-L160>
+
+> "/// Adds to the current value, returning the previous value."
+
+Additional assumptions, not established by the quoted line: addition and
+subtraction wrap around on overflow, `atomic_nand` stores `!(old & src)`, and
+the four min/max intrinsics store the maximum / minimum of the previous value
+and the operand.
+-/
+@[reducible]
+def atomicRmwBits (kind : RustIntrinsicKind) (sz oldBits rhsBits : Nat) : Option Nat :=
+  let modulus := scalarModulus sz
+  let bitWidth := Nat.mul sz 8
+  match kind with
+  | .atomicXchg => .some rhsBits
+  | .atomicXadd => .some (wrapScalarBits (Nat.add oldBits rhsBits) modulus)
+  | .atomicXsub =>
+    .some
+      (wrapScalarBits
+        (Nat.add oldBits (Nat.sub modulus (Nat.mod rhsBits modulus)))
+        modulus)
+  | .atomicAnd => .some (bitwiseAndBits bitWidth oldBits rhsBits)
+  | .atomicNand =>
+    .some (Nat.sub (Nat.sub modulus 1) (bitwiseAndBits bitWidth oldBits rhsBits))
+  | .atomicOr => .some (bitwiseOrBits bitWidth oldBits rhsBits)
+  | .atomicXor => .some (bitwiseXorBits bitWidth oldBits rhsBits)
+  | .atomicMax =>
+    match signedLt oldBits rhsBits sz with
+    | true => .some rhsBits
+    | false => .some oldBits
+  | .atomicMin =>
+    match signedLt rhsBits oldBits sz with
+    | true => .some rhsBits
+    | false => .some oldBits
+  | .atomicUmax =>
+    match Nat.ble oldBits rhsBits with
+    | true => .some rhsBits
+    | false => .some oldBits
+  | .atomicUmin =>
+    match Nat.ble rhsBits oldBits with
+    | true => .some rhsBits
+    | false => .some oldBits
+  | _ => .none
+
+/--
+New value stored by `atomic_xchg` or a read-modify-write `kind` with previous
+value `oldVal` and operand `rhs`, or `.none` when the model cannot compute it
+(`evalAtomicStackOp` then steps to `MirStepNode.unsupported`).
+
+Integer and `bool` classes compute `atomicRmwBits` on the scalar bits. For a
+pointer class:
+- `atomic_xchg` stores `rhs`;
+- `atomic_xadd` / `atomic_xsub` on a pointer with provenance add or subtract the
+  `usize` operand to its byte offset modulo `2^(8 * ptrBytes)`, keeping the
+  provenance; on a pointer without provenance they compute on its address bits;
+- `atomic_and` / `atomic_nand` / `atomic_or` / `atomic_xor` compute on the
+  address bits of a pointer without provenance only.
+
+Reference (`library/core/src/intrinsics/mod.rs` at commit `14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/intrinsics/mod.rs#L152-L160>
+
+> "/// Adds to the current value, returning the previous value.
+> /// `T` must be an integer or pointer type.
+> /// `U` must be the same as `T` if that is an integer type, or `usize` if `T` is a pointer type.
+> ///
+> /// The stabilized version of this intrinsic is available on the
+> /// [`atomic`] types via the `fetch_add` method. For example, [`AtomicIsize::fetch_add`].
+> #[rustc_intrinsic]
+> #[rustc_nounwind]
+> pub unsafe fn atomic_xadd<T: Copy, U: Copy, const ORD: AtomicOrdering>(dst: *mut T, src: U) -> T;"
+
+Unsupported, stated per the correspondence policy: a `ProvenancePtr` records an
+allocation and a byte offset, not an address, so a bitwise operation on the
+address of a pointer with provenance has no computable result in this model and
+returns `.none`. Additional assumption, not established by the quoted lines: on
+a pointer, `atomic_xadd` / `atomic_xsub` add or subtract the operand to the
+address in bytes with wrap-around and keep the provenance; because the address
+is the allocation's base address plus the byte offset modulo
+`2^(8 * ptrBytes)`, this is the same operation on the offset.
+-/
+@[reducible]
+def atomicRmwNewValue?
+    (kind : RustIntrinsicKind)
+    (cls : AtomicValueClass)
+    (sz ptrBytes : Nat)
+    (oldVal rhs : Value) :
+    Option Value :=
+  match cls with
+  | .ptr =>
+    match kind with
+    | .atomicXchg => .some rhs
+    | .atomicXadd | .atomicXsub =>
+      match oldVal, rhs with
+      | .ptr p pSz, .scalar rhsSc =>
+        match atomicRmwBits kind ptrBytes p.offsetBytes rhsSc.bits with
+        | .some newOff => .some (.ptr { p with offsetBytes := newOff } pSz)
+        | .none => .none
+      | .scalar oldSc, .scalar rhsSc =>
+        match atomicRmwBits kind ptrBytes oldSc.bits rhsSc.bits with
+        | .some newBits => .some (.scalar ⟨newBits, ptrBytes⟩)
+        | .none => .none
+      | _, _ => .none
+    | .atomicAnd | .atomicNand | .atomicOr | .atomicXor =>
+      match oldVal, rhs with
+      | .scalar oldSc, .scalar rhsSc =>
+        match atomicRmwBits kind ptrBytes oldSc.bits rhsSc.bits with
+        | .some newBits => .some (.scalar ⟨newBits, ptrBytes⟩)
+        | .none => .none
+      | _, _ => .none
+    | _ => .none
+  | _ =>
+    match oldVal, rhs with
+    | .scalar oldSc, .scalar rhsSc =>
+      match atomicRmwBits kind sz oldSc.bits rhsSc.bits with
+      | .some newBits => .some (.scalar ⟨newBits, sz⟩)
+      | .none => .none
+    | _, _ => .none
+
+/--
+Decide whether the value `oldVal` loaded by a compare-exchange equals the
+`expected` argument, or `.none` when the model cannot decide
+(`evalAtomicStackOp` then steps to `MirStepNode.unsupported`):
+- two scalars (integers, `bool`s, or pointers without provenance) are equal iff
+  their bits are equal;
+- two pointers with provenance into the same allocation (`allocId`) are equal
+  iff their byte offsets agree modulo `2^(8 * ptrBytes)`;
+- two pointers into different allocations, and a pointer with provenance
+  against one without, are undecided: their equality depends on addresses the
+  model does not fix.
+
+Modeling assumption, not a documented guarantee quoted here: a compare-exchange
+compares the stored value with the expected one by value (for pointers, by
+address).
+-/
+@[reducible]
+def atomicValuesEq? (ptrBytes : Nat) : Value → Value → Option Bool
+  | .scalar a, .scalar b => .some (Nat.beq a.bits b.bits)
+  | .ptr p _, .ptr q _ =>
+    match Nat.beq p.allocId q.allocId with
+    | true =>
+      .some
+        (Nat.beq
+          (Nat.mod p.offsetBytes (scalarModulus ptrBytes))
+          (Nat.mod q.offsetBytes (scalarModulus ptrBytes)))
+    | false => .none
+  | _, _ => .none
+
+/--
+Tree Borrows read access through tag `tag`: `.none` when the access is
+undefined behavior, and otherwise the borrow table after the read transition.
+
+Checks, in order: the tag exists and its own permission is not `.disabled`; no
+ancestor forbids a child read (`treeBorrowAncestorsChildAccessUB .read`); no
+overlapping tag of the same local makes the read undefined (`hasTreeReadUB`,
+which includes the protector check on foreign reads). The result applies
+`freezeTreeBorrowsOnReadAtProj` over the tag's target sub-place and byte range.
+This is the tag-level form of the dereference read used for `Operand.copy` of
+`*p` (`derefReadTreeUB`, `freezeDerefReadBorrowsAt`).
+
+Reference (The Rust Reference, "Behavior considered undefined"):
+<https://doc.rust-lang.org/1.98.0/reference/behavior-considered-undefined.html>
+
+> "- Breaking the pointer aliasing rules."
+
+Reference (Miri Tree Borrows implementation,
+`src/borrow_tracker/tree_borrows/perms.rs` at Miri commit
+`7fa591d7d4dd9af8154becbc8332f8096f8323b1`):
+<https://github.com/rust-lang/miri/blob/7fa591d7d4dd9af8154becbc8332f8096f8323b1/src/borrow_tracker/tree_borrows/perms.rs#L10-L53>
+
+> "    /// represents: a dead pointer;
+>     /// allows: all foreign accesses;
+>     /// rejects: all child accesses (UB).
+>     Disabled,"
+
+Modeling choice: the stable documentation does not fix an aliasing model; the
+model uses Tree Borrows (`TreeBorrowPerm`), in which an atomic load is a read
+access.
+-/
+def atomicReadBorrows?
+    (borrows : List BorrowEntry)
+    (activeProtectors : List Nat)
+    (tag : Nat) :
+    Option (List BorrowEntry) :=
+  match lookupBorrow borrows tag with
+  | .none => .none
+  | .some entry =>
+    let childReadUB : Bool :=
+      match entry.perm with
+      | .disabled => true
+      | _ => false
+    match childReadUB with
+    | true => .none
+    | false =>
+      match treeBorrowAncestorsChildAccessUB .read borrows entry.parentTag with
+      | true => .none
+      | false =>
+        match
+          hasTreeReadUB
+            borrows
+            borrows
+            activeProtectors
+            entry.targetLocal
+            (.some tag)
+            entry.targetProjection
+            entry.rangeOffset
+            entry.rangeLen
+            entry.targetFrameDepth
+        with
+        | true => .none
+        | false =>
+          .some
+            (freezeTreeBorrowsOnReadAtProj
+              borrows
+              borrows
+              entry.targetLocal
+              (.some tag)
+              entry.targetProjection
+              entry.rangeOffset
+              entry.rangeLen
+              activeProtectors
+              entry.targetFrameDepth)
+
+/--
+Tree Borrows write access through tag `tag`: `.none` when the access is
+undefined behavior, and otherwise the borrow table after the write transition.
+
+1. Rejects a missing tag, `.frozen`, `.disabled`, and a protected conflicted
+   reservation (`.reservedFrz true` with `isBorrowProtected`).
+2. Rejects a write through a tag reborrowed from an ancestor that forbids child
+   writes (`treeBorrowAncestorsChildAccessUB .write`).
+3. Rejects a write that would disable an overlapping protected borrow
+   (`hasProtectedTreeWriteConflict` / `hasProtectedWriteConflict`).
+4. Applies the write transition over the tag's target sub-place and byte range
+   (`invalidateTreeBorrowsAtProj` / `invalidateConflictingBorrowsAtProj` /
+   `invalidateConflictingBorrows`).
+
+Reference (The Rust Reference, "Behavior considered undefined"):
+<https://doc.rust-lang.org/1.98.0/reference/behavior-considered-undefined.html>
+
+> "- Breaking the pointer aliasing rules."
+
+Reference (Miri Tree Borrows implementation,
+`src/borrow_tracker/tree_borrows/perms.rs` and `tree.rs` at Miri commit
+`7fa591d7d4dd9af8154becbc8332f8096f8323b1`):
+<https://github.com/rust-lang/miri/blob/7fa591d7d4dd9af8154becbc8332f8096f8323b1/src/borrow_tracker/tree_borrows/perms.rs#L179-L198>
+<https://github.com/rust-lang/miri/blob/7fa591d7d4dd9af8154becbc8332f8096f8323b1/src/borrow_tracker/tree_borrows/tree.rs#L157-L159>
+
+> "ReservedFrz { conflicted: true } if protected => return None,
+> ReservedFrz { .. } | ReservedIM | Unique => Unique,
+> Frozen | Disabled => return None,"
+
+> "if protected && self.accessed && transition.produces_disabled() {
+>     return Err(TransitionError::ProtectedDisabled(old_perm));
+> }"
+
+Modeling choice: the stable documentation does not fix an aliasing model; the
+model uses Tree Borrows (`TreeBorrowPerm`), in which an atomic store, exchange,
+read-modify-write, and successful compare-exchange is a write access.
+-/
+def atomicWriteBorrows?
+    (borrows : List BorrowEntry)
+    (activeProtectors : List Nat)
+    (tag : Nat) :
+    Option (List BorrowEntry) :=
+  match lookupBorrow borrows tag with
+  | .none => .none
+  | .some entry =>
+    let childWriteUB : Bool :=
+      match entry.perm with
+      | .frozen | .disabled => true
+      | .reservedFrz true => isBorrowProtected activeProtectors entry
+      | _ => false
+    match childWriteUB with
+    | true => .none
+    | false =>
+      match treeBorrowAncestorsChildAccessUB .write borrows entry.parentTag with
+      | true => .none
+      | false =>
+        let protConflict : Bool :=
+          match activeProtectors with
+          | .nil => false
+          | _ :: _ =>
+            match borrows with
+            | b₁ :: b₂ :: restBorrows =>
+              let allBorrows := b₁ :: b₂ :: restBorrows
+              hasProtectedTreeWriteConflict
+                allBorrows
+                allBorrows
+                activeProtectors
+                entry.targetLocal
+                (.some tag)
+                entry.targetProjection
+                entry.rangeOffset
+                entry.rangeLen
+                entry.targetFrameDepth
+            | _ =>
+              hasProtectedWriteConflict
+                borrows
+                activeProtectors
+                entry.targetLocal
+                (.some tag)
+                entry.targetProjection
+                entry.rangeOffset
+                entry.rangeLen
+                entry.targetFrameDepth
+        match protConflict with
+        | true => .none
+        | false =>
+          let borrows' : List BorrowEntry :=
+            match borrows with
+            | .nil => .nil
+            | single :: .nil =>
+              let b := single :: .nil
+              match entry.targetProjection with
+              | .nil =>
+                match Nat.beq entry.rangeLen 0 with
+                | true =>
+                  invalidateConflictingBorrows
+                    b
+                    entry.targetLocal
+                    (.some tag)
+                    entry.targetFrameDepth
+                | false =>
+                  invalidateConflictingBorrowsAtProj
+                    b
+                    entry.targetLocal
+                    (.some tag)
+                    .nil
+                    entry.rangeOffset
+                    entry.rangeLen
+                    entry.targetFrameDepth
+              | pHead :: pTail =>
+                invalidateConflictingBorrowsAtProj
+                  b
+                  entry.targetLocal
+                  (.some tag)
+                  (pHead :: pTail)
+                  entry.rangeOffset
+                  entry.rangeLen
+                  entry.targetFrameDepth
+            | b₁ :: b₂ :: restBorrows =>
+              let allBorrows := b₁ :: b₂ :: restBorrows
+              invalidateTreeBorrowsAtProj
+                allBorrows
+                allBorrows
+                entry.targetLocal
+                (.some tag)
+                entry.targetProjection
+                entry.rangeOffset
+                entry.rangeLen
+                entry.targetFrameDepth
+          .some borrows'
+
+/--
+Test whether every value in a list is a 1-byte scalar.
+-/
+@[reducible]
+def atomicAllByteScalars : List Value → Bool
+  | .nil => true
+  | .scalar sc :: rest =>
+    match Nat.beq sc.sizeBytes 1 with
+    | true => atomicAllByteScalars rest
+    | false => false
+  | _ :: _ => false
+
+/--
+Byte size of a whole local when it is known exactly: the size of its declared
+type, or, without a declaration, the size of a scalar or pointer value or the
+length of a non-empty aggregate of 1-byte scalars (which has no padding).
+Returns `.none` when the size is not known.
+-/
+@[reducible]
+def atomicWholeLocalByteSize?
+    (targetDecls : List LocalDecl)
+    (targetLayouts : LayoutTable)
+    (loc : LocalIdx)
+    (rootValOpt : Option Value) :
+    Option Nat :=
+  match get? targetDecls loc with
+  | .some decl =>
+    tyByteSize targetDecls targetLayouts (resolveTyWithLocalDecls targetDecls targetLayouts decl.ty)
+  | .none =>
+    match rootValOpt with
+    | .some (.scalar sc) => .some sc.sizeBytes
+    | .some (.ptr _ pSz) => .some pSz
+    | .some (.aggregate 0 (f :: fs)) =>
+      match atomicAllByteScalars (f :: fs) with
+      | true => .some (length (f :: fs))
+      | false => .none
+    | _ => .none
+
+/--
+Validity of a `sz`-byte atomic access through the stack pointer `ptr` with
+borrow entry `entry`, before the access itself: `false` (the caller faults with
+`.ub`) when
+1. the backing allocation was deallocated (`entry.allocDead`) or the target
+   local is dead or in no live frame;
+2. the address is not guaranteed to be a multiple of `sz`: the target local has
+   a declaration and `checkTargetPlaceAlignWalk` cannot establish
+   `sz`-alignment of `addr(target place) + ptr.offsetBytes` in every placement
+   of the local (in particular when the local's alignment is below `sz`);
+3. the pointer addresses a whole local of exactly known size
+   (`atomicWholeLocalByteSize?`) and `ptr.offsetBytes + sz` exceeds it.
+The target local, its declarations, and its layouts are those of the frame that
+owns it (`activeFrameSlot?`, `foreignFrameSlot?`,
+`foreignFrameDeclsAndLayouts`).
+
+Reference (`library/core/src/sync/atomic.rs` at commit `14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/sync/atomic.rs#L351-L353>
+
+> "/// This has the same size and bit validity as the underlying type `T`. However,
+> /// the alignment of this type is always equal to its size, even on targets where
+> /// `T` has alignment less than its size."
+
+Reference (The Rust Reference, "Behavior considered undefined"):
+<https://doc.rust-lang.org/1.98.0/reference/behavior-considered-undefined.html>
+
+> "Accessing (loading from or storing to) a place that is dangling or based on
+> a misaligned pointer."
+
+Justification: an atomic access is an access at an `Atomic<T>`-typed place, and
+the first quotation gives that type alignment equal to its size, so the
+required alignment is `sz = size_of::<T>()` rather than `align_of::<T>()`.
+
+Modeling assumptions: a target local without a declaration (a caller-owned
+referent of the root frame, or hand-built state without declarations) has no
+recorded alignment, and its placement is assumed `sz`-aligned; a target that is
+not a whole local of exactly known size is not bounds-checked here (the typed
+access `atomicStackTypedLoad` / `atomicStackTypedStore` then decides).
+-/
+def atomicStackAccessOk
+    (locals : List LocalSlot)
+    (mem : Memory)
+    (entry : BorrowEntry)
+    (ptr : ProvenancePtr)
+    (sz : Nat)
+    (bodyLocalDecls : List LocalDecl)
+    (bodyLayouts : LayoutTable) :
+    Bool :=
+  let activeSlot :=
+    activeFrameSlot? locals mem.callStack entry.targetFrameDepth entry.targetLocal
+  let slotOpt : Option LocalSlot :=
+    match activeSlot with
+    | .some slot => .some slot
+    | .none =>
+      foreignFrameSlot? mem.callStack mem.callerLocals entry.targetFrameDepth entry.targetLocal
+  let targetDeclsAndLayouts : List LocalDecl × LayoutTable :=
+    match activeSlot with
+    | .some _ => (bodyLocalDecls, bodyLayouts)
+    | .none =>
+      foreignFrameDeclsAndLayouts
+        mem.callStack
+        bodyLayouts
+        entry.targetFrameDepth
+        entry.targetLocal
+  let targetDecls := targetDeclsAndLayouts.1
+  let targetLayouts := targetDeclsAndLayouts.2
+  match entry.allocDead, slotOpt with
+  | true, _ => false
+  | false, .none => false
+  | false, .some .dead => false
+  | false, .some slot =>
+    let rootValOpt : Option Value :=
+      match slot with
+      | .init v => .some v
+      | _ => .none
+    let alignedOk : Bool :=
+      match Nat.ble sz 1, get? targetDecls entry.targetLocal with
+      | true, _ => true
+      | false, .some rootDecl =>
+        checkTargetPlaceAlignWalk
+          targetDecls
+          targetLayouts
+          sz
+          ptr.offsetBytes
+          (.some rootDecl.ty)
+          rootValOpt
+          .none
+          entry.targetProjection
+      | false, .none => true
+    let inBoundsOk : Bool :=
+      match entry.targetProjection, Nat.beq entry.rangeLen 0 with
+      | .nil, true =>
+        match
+          atomicWholeLocalByteSize? targetDecls targetLayouts entry.targetLocal rootValOpt
+        with
+        | .some localSize => Nat.ble (Nat.add ptr.offsetBytes sz) localSize
+        | .none => true
+      | _, _ => true
+    Bool.and alignedOk inBoundsOk
+
+/--
+Typed load of a value of type `elemTy` through the stack pointer `ptr` with
+borrow entry `entry`: the dereference read that `evalPlaceRead` performs for
+`Operand.copy` of `*p` at pointee type `elemTy`
+(`evalStackThinPtrTypedDerefRead`), applied to a pointer value instead of a
+pointer-holding local. The target local is resolved in the active frame or, for
+a pointer into a suspended caller frame or a caller-owned referent, in that
+frame, with that frame's declarations and layouts. A dead or uninitialized
+target is `.ub`.
+
+Reference (The Rust Reference, "Behavior considered undefined"):
+<https://doc.rust-lang.org/1.98.0/reference/behavior-considered-undefined.html>
+
+> "Accessing (loading from or storing to) a place that is dangling or based on
+> a misaligned pointer."
+
+Reference (The Rust Reference, "Invalid values"):
+<https://doc.rust-lang.org/1.98.0/reference/behavior-considered-undefined.html#invalid-values>
+
+> "- An integer (`i*`/`u*`), floating point value (`f*`), or raw pointer must be initialized, i.e., must not be obtained from uninitialized memory."
+
+Modeling choice: apart from the atomic-specific checks made by its callers, an
+atomic load reads memory like a plain load of a `T` through the same pointer.
+-/
+def atomicStackTypedLoad
+    (locals : List LocalSlot)
+    (mem : Memory)
+    (entry : BorrowEntry)
+    (ptr : ProvenancePtr)
+    (elemTy : Ty)
+    (bodyLocalDecls : List LocalDecl)
+    (bodyLayouts : LayoutTable) :
+    PlaceReadResult :=
+  match activeFrameSlot? locals mem.callStack entry.targetFrameDepth entry.targetLocal with
+  | .some (.init targetRootVal) =>
+    evalStackThinPtrTypedDerefRead
+      locals
+      targetRootVal
+      entry
+      ptr
+      .nil
+      bodyLocalDecls
+      bodyLayouts
+      (.some elemTy)
+      (.some elemTy)
+      (placeTyResolved
+        bodyLocalDecls
+        bodyLayouts
+        { local_ := entry.targetLocal, projection := entry.targetProjection })
+  | .some _ => .ub
+  | .none =>
+    match
+      foreignFrameSlot? mem.callStack mem.callerLocals entry.targetFrameDepth entry.targetLocal
+    with
+    | .some (.init targetRootVal) =>
+      let (targetDecls, targetLayouts) :=
+        foreignFrameDeclsAndLayouts
+          mem.callStack
+          bodyLayouts
+          entry.targetFrameDepth
+          entry.targetLocal
+      evalStackThinPtrTypedDerefRead
+        locals
+        targetRootVal
+        entry
+        ptr
+        .nil
+        bodyLocalDecls
+        bodyLayouts
+        (.some elemTy)
+        (.some elemTy)
+        (placeTyResolved
+          targetDecls
+          targetLayouts
+          { local_ := entry.targetLocal, projection := entry.targetProjection })
+        targetDecls
+        targetLayouts
+    | _ => .ub
+
+/--
+Typed store of `val` at type `elemTy` through the stack pointer `ptr` with
+borrow entry `entry`: the dereference write that `writePlaceValue` performs for
+an assignment to `*p` at pointee type `elemTy`
+(`writeStackThinPtrTypedDeref`), applied to a pointer value instead of a
+pointer-holding local. A target in the active frame updates `locals`; a target
+in a suspended caller frame or a caller-owned referent updates that frame in
+`mem` (`foreignFrameTarget?`, `commitForeignFrameLocals`). A dead target or one
+in no live frame is `.ub`; a store of a whole value into an uninitialized local
+initializes it. Tree Borrows is not checked here (`atomicWriteBorrows?`).
+
+Reference (The Rust Reference, "Behavior considered undefined"):
+<https://doc.rust-lang.org/1.98.0/reference/behavior-considered-undefined.html>
+
+> "Accessing (loading from or storing to) a place that is dangling or based on
+> a misaligned pointer."
+
+Modeling choice: apart from the atomic-specific checks made by its callers, an
+atomic store, exchange, read-modify-write, or successful compare-exchange
+writes memory like a plain store of a `T` through the same pointer.
+-/
+def atomicStackTypedStore
+    (locals : List LocalSlot)
+    (mem : Memory)
+    (entry : BorrowEntry)
+    (ptr : ProvenancePtr)
+    (elemTy : Ty)
+    (val : Value)
+    (bodyLocalDecls : List LocalDecl)
+    (bodyLayouts : LayoutTable) :
+    FrameWriteResult :=
+  match activeFrameSlot? locals mem.callStack entry.targetFrameDepth entry.targetLocal with
+  | .some _ =>
+    match
+      writeStackThinPtrTypedDeref
+        locals
+        locals
+        entry
+        ptr
+        .nil
+        val
+        bodyLocalDecls
+        bodyLayouts
+        (.some elemTy)
+        (.some elemTy)
+    with
+    | .ok locals₂ => .ok locals₂ mem
+    | .ub => .ub
+    | .unsupported => .unsupported
+  | .none =>
+    match
+      foreignFrameTarget? mem.callStack mem.callerLocals entry.targetFrameDepth entry.targetLocal
+    with
+    | .none => .ub
+    | .some frameTarget =>
+      let (targetDecls, targetLayouts) :=
+        foreignFrameDeclsAndLayouts
+          mem.callStack
+          bodyLayouts
+          entry.targetFrameDepth
+          entry.targetLocal
+      match
+        writeStackThinPtrTypedDeref
+          locals
+          frameTarget.locals
+          entry
+          ptr
+          .nil
+          val
+          bodyLocalDecls
+          bodyLayouts
+          (.some elemTy)
+          (.some elemTy)
+          targetDecls
+          targetLayouts
+      with
+      | .ok targetLocals₂ =>
+        match commitForeignFrameLocals mem frameTarget targetLocals₂ with
+        | .some mem₂ => .ok locals mem₂
+        | .none => .ub
+      | .ub => .ub
+      | .unsupported => .unsupported
+
+/--
+Test whether a relocation (a stored pointer of `ptrBytes` bytes at a recorded
+offset) of a global allocation overlaps the byte range
+`[offset, offset + sz)`.
+-/
+@[reducible]
+def atomicRangeHasRelocation :
+    List (Nat × ProvenancePtr) → Nat → Nat → Nat → Bool
+  | .nil, _, _, _ => false
+  | (relocOff, _) :: rest, offset, sz, ptrBytes =>
+    match
+      Bool.and
+        (Nat.blt relocOff (Nat.add offset sz))
+        (Nat.blt offset (Nat.add relocOff ptrBytes))
+    with
+    | true => true
+    | false => atomicRangeHasRelocation rest offset sz ptrBytes
+
+/--
+Typed load of an atomic element of class `cls` and size `sz` from the global
+allocation `alloc` at `offset`, for a range already known to be in bounds, on a
+target with `ptrBytes`-byte pointers:
+- an integer or `bool` reads `sz` little-endian bytes (`readGlobalScalar`);
+  an uninitialized byte is `.ub`, and a range overlapping a stored pointer
+  (relocation) is `.unsupported`, because the bytes of a pointer are not an
+  integer the model knows;
+- a pointer is decoded with `evalGlobalDerefRead` at access width `ptrBytes`;
+  when the decoder yields no value the load is `.unsupported`, because the
+  decoder does not distinguish uninitialized bytes from bytes it cannot decode.
+
+Reference (The Rust Reference, "Invalid values"):
+<https://doc.rust-lang.org/1.98.0/reference/behavior-considered-undefined.html#invalid-values>
+
+> "- An integer (`i*`/`u*`), floating point value (`f*`), or raw pointer must be initialized, i.e., must not be obtained from uninitialized memory."
+-/
+def atomicGlobalTypedLoad
+    (cls : AtomicValueClass)
+    (sz ptrBytes : Nat)
+    (elemTy : Ty)
+    (locals : List LocalSlot)
+    (alloc : CapturedAllocation)
+    (offset : Nat)
+    (bodyLayouts : LayoutTable) :
+    PlaceReadResult :=
+  match cls with
+  | .ptr =>
+    match evalGlobalDerefRead locals alloc offset ptrBytes .nil bodyLayouts (.some elemTy) with
+    | .ok v locals₂ => .ok v locals₂
+    | .ub => .unsupported
+    | .unsupported => .unsupported
+  | _ =>
+    match atomicRangeHasRelocation alloc.relocations offset sz ptrBytes with
+    | true => .unsupported
+    | false =>
+      match readGlobalScalar alloc offset sz with
+      | .some sc => .ok (.scalar sc) locals
+      | .none => .ub
+
+/--
+Evaluate a memory-accessing atomic intrinsic whose `dst` pointer `dstPtr` has no
+stack borrow entry and points into the global allocation `alloc`. Checks, in
+order:
+1. `alloc` is aligned to at least `sz`, else `.ub`;
+2. `[dstPtr.offsetBytes, dstPtr.offsetBytes + sz)` is in bounds, else `.ub`;
+3. an immutable allocation (`Mutability.not`) admits only a `Relaxed` load
+   (`isRelaxedLoad`) of a supported width (`atomicWidthSupported`); every other
+   atomic access to it, including a load with another ordering, a wider load, a
+   store, an exchange, a read-modify-write, and a compare-exchange whether or
+   not it would succeed, is `.ub`;
+4. a mutable allocation requires a supported width, else
+   `MirStepNode.unsupported`; a load reads the value (`atomicGlobalTypedLoad`),
+   and every writing operation is `MirStepNode.unsupported`, because
+   `Memory.globals` is not updated after initialization.
+A loaded value that is not valid for its type (a `bool` other than `0` or `1`)
+is `.ub`; one that is not a value of the element class is
+`MirStepNode.unsupported`.
+
+Reference (`library/core/src/sync/atomic.rs` at commit `14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/sync/atomic.rs#L160-L166>
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/sync/atomic.rs#L168-L174>
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/sync/atomic.rs#L176-L189>
+
+> "//! # Atomic accesses to read-only memory
+> //!
+> //! In general, *all* atomic accesses on read-only memory are undefined behavior. For instance, attempting
+> //! to do a `compare_exchange` that will definitely fail (making it conceptually a read-only
+> //! operation) can still cause a segmentation fault if the underlying memory page is mapped read-only. Since
+> //! atomic `load`s might be implemented using compare-exchange operations, even a `load` can fault
+> //! on read-only memory."
+
+> "//! For the purpose of this section, "read-only memory" is defined as memory that is read-only in
+> //! the underlying target, i.e., the pages are mapped with a read-only flag and any attempt to write
+> //! will cause a page fault. In particular, an `&u128` reference that points to memory that is
+> //! read-write mapped is *not* considered to point to "read-only memory". In Rust, almost all memory
+> //! is read-write; the only exceptions are memory created by `const` items or `static` items without
+> //! interior mutability, and memory that was specifically marked as read-only by the operating
+> //! system via platform-specific APIs."
+
+> "//! As an exception from the general rule stated above, "sufficiently small" atomic loads with
+> //! `Ordering::Relaxed` are implemented in a way that works on read-only memory, and are hence not
+> //! undefined behavior. The exact size limit for what makes a load "sufficiently small" varies
+> //! depending on the target:
+> //!
+> //! | `target_arch` | Size limit |
+> //! |---------------|---------|
+> //! | `x86`, `arm`, `loongarch32`, `mips`, `mips32r6`, `powerpc`, `riscv32`, `sparc`, `hexagon` | 4 bytes |
+> //! | `x86_64`, `aarch64`, `loongarch64`, `mips64`, `mips64r6`, `powerpc64`, `riscv64`, `sparc64`, `s390x` | 8 bytes |
+> //!
+> //! Atomics loads that are larger than this limit as well as atomic loads with ordering other
+> //! than `Relaxed`, as well as *all* atomic loads on targets not listed in the table, might still be
+> //! read-only under certain conditions, but that is not a stable guarantee and should not be relied
+> //! upon."
+
+Reference (`library/core/src/sync/atomic.rs` at commit `14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/sync/atomic.rs#L351-L353>
+
+> "/// This has the same size and bit validity as the underlying type `T`. However,
+> /// the alignment of this type is always equal to its size, even on targets where
+> /// `T` has alignment less than its size."
+
+Justification: the first quotation makes every atomic access to read-only
+memory undefined behavior, explicitly including a compare-exchange that will
+fail; the third exempts a `Relaxed` load of at most 4 bytes on the listed
+32-bit architectures and at most 8 bytes on the listed 64-bit ones. Check 3
+implements exactly that exemption through `atomicWidthSupported` (at most the
+pointer width, and at most 8 bytes). The last quotation gives the alignment of
+check 1.
+
+Modeling choices and assumptions: (a) a captured allocation with
+`Mutability.not` is treated as "read-only memory" in the sense of the second
+quotation (a `const` item or a `static` without interior mutability); (b) the
+exemption assumes the target is one of the 32-bit or 64-bit architectures the
+table lists, since the model records only the pointer width; (c) the model
+executes a single thread, so data races do not arise; (d) writes to mutable
+statics are unsupported rather than modeled.
+-/
+def evalAtomicGlobalOp
+    (isRelaxedLoad : Bool)
+    (op : AtomicMemOp)
+    (cls : AtomicValueClass)
+    (sz ptrBytes : Nat)
+    (elemTy : Ty)
+    (s : MachineState)
+    (alloc : CapturedAllocation)
+    (dstPtr : ProvenancePtr)
+    (bodyLayouts : LayoutTable)
+    (locals' : List LocalSlot)
+    (destination : Place)
+    (targetBb : BasicBlockIdx) :
+    MirStepNode :=
+  match
+    Bool.and
+      (Nat.ble sz alloc.align.bytes)
+      (Nat.ble (Nat.add dstPtr.offsetBytes sz) (length alloc.bytes))
+  with
+  | false => MirStepNode.fail .ub
+  | true =>
+    let widthOk := atomicWidthSupported ptrBytes sz
+    let isLoad : Bool :=
+      match op with
+      | .load => true
+      | _ => false
+    let loadStep : MirStepNode :=
+      match
+        atomicGlobalTypedLoad cls sz ptrBytes elemTy locals' alloc dstPtr.offsetBytes bodyLayouts
+      with
+      | .ub => MirStepNode.fail .ub
+      | .unsupported => MirStepNode.unsupported
+      | .ok loadedVal _ =>
+        match validateValueForTy? bodyLayouts (.some elemTy) loadedVal with
+        | false => MirStepNode.fail .ub
+        | true =>
+          match atomicValueOk cls sz ptrBytes loadedVal with
+          | false => MirStepNode.unsupported
+          | true => writeIntrinsicReturn s locals' destination targetBb loadedVal
+    match alloc.mutability with
+    | .not =>
+      match Bool.and isLoad (Bool.and isRelaxedLoad widthOk) with
+      | true => loadStep
+      | false => MirStepNode.fail .ub
+    | .mut =>
+      match widthOk with
+      | false => MirStepNode.unsupported
+      | true =>
+        match isLoad with
+        | true => loadStep
+        | false => MirStepNode.unsupported
+
+/--
+Evaluate a memory-accessing atomic intrinsic of a supported width whose `dst`
+pointer `dstPtr` carries the stack borrow entry `entry`, after
+`atomicStackAccessOk`. `s.memory.borrows` is the Tree Borrows state and
+`locals'` the frame after argument evaluation.
+
+- **load**: read access (`atomicReadBorrows?`), typed load, return the value.
+- **store**: write access (`atomicWriteBorrows?`), typed store, return `()`.
+- **exchange and the ten read-modify-write operations**: read access, then
+  write access, then typed load of the previous value, `atomicRmwNewValue?`,
+  typed store of the new value; returns the previous value. The write access
+  is performed even when the new value equals the previous one.
+- **compare-exchange**: read access and typed load; `atomicValuesEq?` against
+  the expected value.
+  - Not equal: no write access and no store; returns `(previous, false)`.
+  - Equal, strong: write access, typed store of the new value; returns
+    `(previous, true)`.
+  - Equal, weak: the write access is checked, and `.ub` is reported if it is
+    undefined; otherwise the step is `MirStepNode.unsupported`.
+A Tree Borrows violation or a typed access fault is `.ub`; a loaded value that
+is not of the element class, an undecided comparison, and an uncomputable new
+value are `MirStepNode.unsupported`. The call's return value is written to
+`destination` after the store, against the updated borrow table
+(`writeIntrinsicReturn`).
+
+Reference (`library/core/src/sync/atomic.rs` at commit `14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/sync/atomic.rs#L27-L28>
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/sync/atomic.rs#L44-L48>
+
+> "//! Rust atomics currently follow the same rules as [C++20 atomics][cpp], specifically the rules
+> //! from the [`intro.races`][cpp-intro.races] section, without the "consume" memory ordering. Since"
+
+> "//! The most important aspect of this model is that *data races* are undefined behavior. A data race
+> //! is defined as conflicting non-synchronized accesses where at least one of the accesses is
+> //! non-atomic. Here, accesses are *conflicting* if they affect overlapping regions of memory and at
+> //! least one of them is a write. (A `compare_exchange` or `compare_exchange_weak` that does not
+> //! succeed is not considered a write.) They are *non-synchronized* if neither of them"
+
+Reference (`library/core/src/sync/atomic.rs` at commit `14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/sync/atomic.rs#L842-L844>
+
+> "    /// `compare_exchange_weak` is allowed to fail spuriously even when the comparison succeeds,
+>     /// which allows the compiler to generate better assembly code when the compare and swap
+>     /// is used in a loop."
+
+Reference (The Rust Reference, "Behavior considered undefined"):
+<https://doc.rust-lang.org/1.98.0/reference/behavior-considered-undefined.html>
+
+> "- Breaking the pointer aliasing rules."
+
+Justification. The parenthetical in the second quotation makes a
+compare-exchange that does not succeed a non-write, so the not-equal case
+performs only a read access; a successful one writes. A weak compare-exchange
+whose comparison succeeds may either store and return `(previous, true)` or
+fail spuriously and return `(previous, false)` (third quotation). `MirEffect`
+has no choice effect, so the model cannot offer both outcomes; returning either
+one alone would let a proof conclude a behavior the program need not have, so
+the step is unsupported. When the write access is itself undefined behavior,
+one of the permitted behaviors is undefined, and a program must be free of
+undefined behavior on every permitted behavior, so the step is `.ub`.
+
+Modeling choices, not documented guarantees: (a) aliasing is Tree Borrows; (b)
+the exchange and read-modify-write intrinsics perform a read access and then a
+write access unconditionally, as the reference interpreter does, even when the
+stored value is unchanged; (c) the model executes a single thread: atomic
+operations are indivisible steps and data races do not arise.
+-/
+def evalAtomicStackOp
+    (kind : RustIntrinsicKind)
+    (op : AtomicMemOp)
+    (cls : AtomicValueClass)
+    (sz ptrBytes : Nat)
+    (elemTy : Ty)
+    (s : MachineState)
+    (entry : BorrowEntry)
+    (dstPtr : ProvenancePtr)
+    (bodyLocalDecls : List LocalDecl)
+    (bodyLayouts : LayoutTable)
+    (locals' : List LocalSlot)
+    (destination : Place)
+    (targetBb : BasicBlockIdx) :
+    MirStepNode :=
+  let prot := s.memory.activeProtectors
+  let loadOld : PlaceReadResult :=
+    match
+      atomicStackTypedLoad locals' s.memory entry dstPtr elemTy bodyLocalDecls bodyLayouts
+    with
+    | .ok oldVal locals₂ =>
+      match atomicValueOk cls sz ptrBytes oldVal with
+      | true => .ok oldVal locals₂
+      | false => .unsupported
+    | .ub => .ub
+    | .unsupported => .unsupported
+  let storeAndReturn : List BorrowEntry → Value → Value → MirStepNode :=
+    fun borrows₂ newVal retVal =>
+      match
+        atomicStackTypedStore
+          locals'
+          s.memory
+          entry
+          dstPtr
+          elemTy
+          newVal
+          bodyLocalDecls
+          bodyLayouts
+      with
+      | .ok locals₂ mem₂ =>
+        writeIntrinsicReturn
+          { s with memory := { mem₂ with borrows := borrows₂ } }
+          locals₂
+          destination
+          targetBb
+          retVal
+      | .ub => MirStepNode.fail .ub
+      | .unsupported => MirStepNode.unsupported
+  match op with
+  | .load =>
+    match atomicReadBorrows? s.memory.borrows prot dstPtr.tag with
+    | .none => MirStepNode.fail .ub
+    | .some borrows₁ =>
+      match loadOld with
+      | .ub => MirStepNode.fail .ub
+      | .unsupported => MirStepNode.unsupported
+      | .ok oldVal _ =>
+        writeIntrinsicReturn
+          { s with memory := { s.memory with borrows := borrows₁ } }
+          locals'
+          destination
+          targetBb
+          oldVal
+  | .store val =>
+    match atomicWriteBorrows? s.memory.borrows prot dstPtr.tag with
+    | .none => MirStepNode.fail .ub
+    | .some borrows₂ => storeAndReturn borrows₂ val .unit
+  | .rmw rhs =>
+    match atomicReadBorrows? s.memory.borrows prot dstPtr.tag with
+    | .none => MirStepNode.fail .ub
+    | .some borrows₁ =>
+      match atomicWriteBorrows? borrows₁ prot dstPtr.tag with
+      | .none => MirStepNode.fail .ub
+      | .some borrows₂ =>
+        match loadOld with
+        | .ub => MirStepNode.fail .ub
+        | .unsupported => MirStepNode.unsupported
+        | .ok oldVal _ =>
+          match atomicRmwNewValue? kind cls sz ptrBytes oldVal rhs with
+          | .none => MirStepNode.unsupported
+          | .some newVal => storeAndReturn borrows₂ newVal oldVal
+  | .cxchg weak expected newVal =>
+    match atomicReadBorrows? s.memory.borrows prot dstPtr.tag with
+    | .none => MirStepNode.fail .ub
+    | .some borrows₁ =>
+      match loadOld with
+      | .ub => MirStepNode.fail .ub
+      | .unsupported => MirStepNode.unsupported
+      | .ok oldVal _ =>
+        match atomicValuesEq? ptrBytes oldVal expected with
+        | .none => MirStepNode.unsupported
+        | .some false =>
+          writeIntrinsicReturn
+            { s with memory := { s.memory with borrows := borrows₁ } }
+            locals'
+            destination
+            targetBb
+            (.aggregate 0 (oldVal :: .scalar ⟨0, 1⟩ :: .nil))
+        | .some true =>
+          match atomicWriteBorrows? borrows₁ prot dstPtr.tag with
+          | .none => MirStepNode.fail .ub
+          | .some borrows₂ =>
+            match weak with
+            | true => MirStepNode.unsupported
+            | false =>
+              storeAndReturn
+                borrows₂
+                newVal
+                (.aggregate 0 (oldVal :: .scalar ⟨1, 1⟩ :: .nil))
+
+/--
+Evaluate a direct call to one of the 17 `core::intrinsics::atomic_*` intrinsics
+(`isAtomicIntrinsicKind kind`) whose argument operands `argOps` evaluated to
+`argVals` (with frame `locals'`), in a single-threaded execution, on a target
+whose pointers have `layoutPointerBytes bodyLayouts` bytes.
+
+**Fences** (`atomic_fence`, `atomic_singlethreadfence`): any argument is `.ub`;
+an ordering that is not exactly one accepted fence ordering is
+`MirStepNode.unsupported`; otherwise the call writes `()` to `destination` and
+continues at `targetBb`. Modeling choice (single-threaded scope): the model
+executes one thread and represents no memory-ordering state between threads,
+so a fence changes nothing in the modeled state.
+
+**Memory-accessing intrinsics**, in order:
+1. Orderings (`validateAtomicOrderings?`), else `MirStepNode.unsupported`.
+2. Argument count (`atomicMemOpOfArgs?`), and `dst` a thin pointer value of the
+   target pointer width, else `.ub`. A `dst` without provenance (a scalar,
+   including null) is `.ub`: it is not dereferenceable.
+3. Type parameters (`resolveAtomicTyArgs?`, `classifyAtomicTy?`,
+   `atomicKindAcceptsClass`) with a non-zero size, else
+   `MirStepNode.unsupported`.
+4. Argument values of the declared types (`atomicMemOpArgsOk`), else `.ub`.
+5. `dst` is not the null pointer value and its byte offset is a multiple of
+   `size_of::<T>()`, else `.ub`.
+6. A pointer without a stack borrow entry must point into a global allocation
+   (`evalAtomicGlobalOp`), else `.ub` (dangling).
+7. A stack pointer must pass `atomicStackAccessOk` (live, `size_of::<T>()`
+   aligned, in bounds), else `.ub`; then the width must be supported
+   (`atomicWidthSupported`), else `MirStepNode.unsupported`; then
+   `evalAtomicStackOp`.
+Alignment and bounds faults precede the width check, so an out-of-bounds or
+misaligned access of an unsupported width (such as a 16-byte load from a 4-byte
+allocation) is `.ub`, while an aligned in-bounds one is
+`MirStepNode.unsupported`.
+
+Reference (`library/core/src/sync/atomic.rs` at commit `14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/sync/atomic.rs#L351-L353>
+
+> "/// This has the same size and bit validity as the underlying type `T`. However,
+> /// the alignment of this type is always equal to its size, even on targets where
+> /// `T` has alignment less than its size."
+
+Reference (The Rust Reference, "Behavior considered undefined"):
+<https://doc.rust-lang.org/1.98.0/reference/behavior-considered-undefined.html>
+
+> "Accessing (loading from or storing to) a place that is dangling or based on
+> a misaligned pointer."
+
+Justification: the first quotation gives an atomic place alignment equal to its
+size, so steps 5 and 7 require `size_of::<T>()` alignment; the second makes a
+dangling or misaligned access undefined behavior.
+
+Modeling choices and assumptions, stated per the correspondence policy: (a)
+single-threaded execution, so orderings do not affect results, atomic
+operations are indivisible, and the data-race rule quoted at
+`evalAtomicStackOp` holds vacuously; (b) byte offsets are measured from the
+borrow's target place, as in `checkDerefAlign`; (c) an ordering the stable
+wrappers reject, a type the model does not classify, and an unsupported width
+are unsupported, not undefined behavior; (d) a matching weak compare-exchange
+on a writable place is unsupported (`evalAtomicStackOp`).
+-/
+def evalAtomicIntrinsicCall
+    (kind : RustIntrinsicKind)
+    (s : MachineState)
+    (target : ResolvedCallTarget)
+    (bodyLocalDecls : List LocalDecl)
+    (bodyLayouts : LayoutTable)
+    (argOps : List Operand)
+    (argVals : List Value)
+    (locals' : List LocalSlot)
+    (destination : Place)
+    (targetBb : BasicBlockIdx) :
+    MirStepNode :=
+  let ptrBytes := layoutPointerBytes bodyLayouts
+  match kind with
+  | .atomicFence | .atomicSingleThreadFence =>
+    match argVals with
+    | .nil =>
+      match validateAtomicOrderings? kind target.constArgs with
+      | .some _ => writeIntrinsicReturn s locals' destination targetBb .unit
+      | .none => MirStepNode.unsupported
+    | _ :: _ => MirStepNode.fail .ub
+  | _ =>
+    match validateAtomicOrderings? kind target.constArgs with
+    | .none => MirStepNode.unsupported
+    | .some ord =>
+      match atomicMemOpOfArgs? kind argVals with
+      | .none => MirStepNode.fail .ub
+      | .some (.ptr dstPtr dstSz, op) =>
+        match Nat.beq dstSz ptrBytes with
+        | false => MirStepNode.fail .ub
+        | true =>
+          match resolveAtomicTyArgs? kind target bodyLocalDecls bodyLayouts argOps with
+          | .none => MirStepNode.unsupported
+          | .some (elemKind, rhsTyOpt) =>
+            match classifyAtomicTy? ptrBytes elemKind with
+            | .none => MirStepNode.unsupported
+            | .some (cls, sz) =>
+              match
+                Bool.and
+                  (Bool.not (Nat.beq sz 0))
+                  (atomicKindAcceptsClass kind elemKind cls rhsTyOpt)
+              with
+              | false => MirStepNode.unsupported
+              | true =>
+                match atomicMemOpArgsOk kind cls sz ptrBytes op with
+                | false => MirStepNode.fail .ub
+                | true =>
+                  match
+                    Bool.or
+                      (Bool.and (Nat.beq dstPtr.allocId 0) (Nat.beq dstPtr.offsetBytes 0))
+                      (Bool.not (Nat.beq (Nat.mod dstPtr.offsetBytes sz) 0))
+                  with
+                  | true => MirStepNode.fail .ub
+                  | false =>
+                    let elemTy := atomicElemTy bodyLocalDecls bodyLayouts argOps elemKind
+                    match lookupBorrow s.memory.borrows dstPtr.tag with
+                    | .none =>
+                      match lookupGlobalAlloc s.memory.globals dstPtr.allocId with
+                      | .none => MirStepNode.fail .ub
+                      | .some alloc =>
+                        let isRelaxedLoad : Bool :=
+                          match kind, ord with
+                          | .atomicLoad, .relaxed => true
+                          | _, _ => false
+                        evalAtomicGlobalOp
+                          isRelaxedLoad
+                          op
+                          cls
+                          sz
+                          ptrBytes
+                          elemTy
+                          s
+                          alloc
+                          dstPtr
+                          bodyLayouts
+                          locals'
+                          destination
+                          targetBb
+                    | .some entry =>
+                      match
+                        atomicStackAccessOk
+                          locals'
+                          s.memory
+                          entry
+                          dstPtr
+                          sz
+                          bodyLocalDecls
+                          bodyLayouts
+                      with
+                      | false => MirStepNode.fail .ub
+                      | true =>
+                        match atomicWidthSupported ptrBytes sz with
+                        | false => MirStepNode.unsupported
+                        | true =>
+                          evalAtomicStackOp
+                            kind
+                            op
+                            cls
+                            sz
+                            ptrBytes
+                            elemTy
+                            s
+                            entry
+                            dstPtr
+                            bodyLocalDecls
+                            bodyLayouts
+                            locals'
+                            destination
+                            targetBb
+      | .some (_, _) => MirStepNode.fail .ub
+
+/--
+Evaluate an inline-modeled compiler intrinsic `kind` other than
+`const_eval_select` from evaluated argument values: the atomic intrinsics
+(`isAtomicIntrinsicKind`) by `evalAtomicIntrinsicCall`, every other kind by
+`evalNonSelectIntrinsicCall`. `evalDirectRustIntrinsic?` uses it for a direct
+intrinsic call and for the runtime function of `const_eval_select`.
+
+Reference (`library/core/src/intrinsics/mod.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/intrinsics/mod.rs#L1-L80>
+
+> "Compiler intrinsics."
+-/
+@[reducible]
+def evalInlineIntrinsicCall
+    (kind : RustIntrinsicKind)
+    (s : MachineState)
+    (target : ResolvedCallTarget)
+    (bodyLocalDecls : List LocalDecl)
+    (bodyLayouts : LayoutTable)
+    (argOps : List Operand)
+    (argVals : List Value)
+    (locals' : List LocalSlot)
+    (destination : Place)
+    (targetBb : BasicBlockIdx) :
+    MirStepNode :=
+  match isAtomicIntrinsicKind kind with
+  | true =>
+    evalAtomicIntrinsicCall
+      kind
+      s
+      target
+      bodyLocalDecls
+      bodyLayouts
+      argOps
+      argVals
+      locals'
+      destination
+      targetBb
+  | false =>
+    evalNonSelectIntrinsicCall
+      kind
+      s
+      target
+      bodyLocalDecls
+      bodyLayouts
+      argOps
+      argVals
+      locals'
+      destination
+      targetBb
+
+/--
 Dispatch a direct (`target.isIndirect = false`) call to a
 `CallConv.rustIntrinsic` compiler intrinsic in `evalTerminator` when
 `classifyRustIntrinsic? target.defPath` returns `.some kind`.
+
+The atomic intrinsics (`isAtomicIntrinsicKind`), called directly or as the
+runtime function of `const_eval_select`, are evaluated by
+`evalAtomicIntrinsicCall` (through `evalInlineIntrinsicCall`).
 
 Returns `.none` when `target.defPath` is not an inline-modeled intrinsic so
 `evalTerminator` falls through to `MirStepNode.extCall`.
@@ -3830,7 +5906,7 @@ def evalDirectRustIntrinsic?
                          rtTarget
                          tupleTyOpt
                          (isPtrPointeeIntrinsicKind rtKind)
-                     evalNonSelectIntrinsicCall
+                     evalInlineIntrinsicCall
                        rtKind
                        s
                        rtTarget'
@@ -3861,7 +5937,7 @@ def evalDirectRustIntrinsic?
        | _ => MirStepNode.fail .ub)
   | .some kind =>
     .some
-      (evalNonSelectIntrinsicCall
+      (evalInlineIntrinsicCall
         kind
         s
         target
