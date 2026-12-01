@@ -4970,6 +4970,9 @@ impl<'a> LeanMirParser<'a> {
     fn parse_const_operand(&mut self) -> Result<IrConstOperand, CensusError> {
         let mut ty = None;
         let mut val = None;
+        // `constArgs` defaults to `List.nil` in the Lean structure, so the
+        // emitter omits it for constants without const-generic arguments.
+        let mut const_args = Vec::new();
         self.parse_struct_fields("ConstOperand", |p, f| match f {
             "ty" => {
                 ty = Some(p.parse_ty()?);
@@ -4979,6 +4982,14 @@ impl<'a> LeanMirParser<'a> {
                 val = Some(p.parse_const_value()?);
                 Ok(())
             }
+            "constArgs" => {
+                const_args = p.parse_list("ConstOperand.constArgs", |q| {
+                    q.parse_option("ConstOperand.constArgs element", |r| {
+                        r.expect_u64("ConstOperand.constArgs value")
+                    })
+                })?;
+                Ok(())
+            }
             other => Err(CensusError::new(format!(
                 "unknown ConstOperand field `{other}`"
             ))),
@@ -4986,6 +4997,7 @@ impl<'a> LeanMirParser<'a> {
         Ok(IrConstOperand {
             ty: ty.ok_or_else(|| CensusError::new("ConstOperand is missing `ty` field"))?,
             val: val.ok_or_else(|| CensusError::new("ConstOperand is missing `val` field"))?,
+            const_args,
         })
     }
 
@@ -6092,6 +6104,7 @@ fn const_u32_operand(bits: u128) -> IrOperand {
             bits,
             size_bytes: 4,
         })),
+        const_args: Vec::new(),
     })
 }
 
@@ -6153,6 +6166,7 @@ fn build_probe_mir_body(probe: FalseProofMutationProbe) -> IrCapturedMir {
                                     layout_idx: 2,
                                 },
                                 val: IrConstValue::ZeroSized,
+                                const_args: Vec::new(),
                             }),
                             args: vec![IrOperand::Copy(IrPlace {
                                 local_: 1,
@@ -13458,6 +13472,44 @@ pub fn audit_spec_boundary_guards(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_const_operand_reads_optional_const_args() {
+        let parse = |src: &str| -> Result<IrConstOperand, CensusError> {
+            let toks = tokenize_lean_mir(src)?;
+            let mut parser = LeanMirParser {
+                toks: &toks,
+                pos: 0,
+            };
+            parser.parse_const_operand()
+        };
+        let fn_def = "{ kind := (RigidTy.fnDef \"core::intrinsics::atomic_load\" List.nil), \
+                      layoutIdx := 0 }";
+
+        // An omitted `constArgs` is the Lean default `List.nil`.
+        let plain = parse(&format!(
+            "{{ ty := {fn_def}, val := ConstValue.zeroSized }}"
+        ));
+        assert!(matches!(&plain, Ok(co) if co.const_args.is_empty()));
+
+        let with_args = parse(&format!(
+            "{{ ty := {fn_def}, val := ConstValue.zeroSized, constArgs := \
+             (List.cons (Option.some 0) (List.cons Option.none \
+             (List.cons (Option.some 4) List.nil))) }}"
+        ));
+        assert!(matches!(
+            &with_args,
+            Ok(co) if co.const_args == vec![Some(0), None, Some(4)]
+                && co.val == IrConstValue::ZeroSized
+        ));
+
+        // A const argument is a natural number literal, nothing else.
+        let bad = parse(&format!(
+            "{{ ty := {fn_def}, val := ConstValue.zeroSized, constArgs := \
+             (List.cons (Option.some RigidTy.bool) List.nil) }}"
+        ));
+        assert!(bad.is_err());
+    }
     use anneal_rustc_capture::lean_emit::emit_mir_lean_module;
 
     #[test]
@@ -13704,6 +13756,7 @@ mod tests {
                                     layout_idx: 2,
                                 },
                                 val: IrConstValue::ZeroSized,
+                                const_args: Vec::new(),
                             }),
                             args: vec![const_u32_operand(0), const_u32_operand(1)],
                             destination: IrPlace {
@@ -16187,6 +16240,7 @@ fn one() -> Result<u32, E> { Ok(1) }
                 bits: u128::from(value),
                 size_bytes: 1,
             })),
+            const_args: Vec::new(),
         })
     }
 

@@ -5472,6 +5472,82 @@ type-directed step uses the cast type.
 
 Modeling assumption: well-formedness of each cast is a compiler fact about the
 captured MIR and is not re-checked.
+
+References without a stack borrow entry (`StatementKind.retag` and
+`StatementKind.assign` through a dereference): a reference whose pointer has no
+entry in `s.memory.borrows` points into a global allocation or outside every
+known allocation.
+
+- `Retag` of a reference-typed place resolves the slice element `Ty`
+  (`fatPtrElemTy?`) or the thin pointee `Ty` (`thinPtrPointeeTy?`) from the
+  place's type and sizes it with `tyByteSize`; an unknown size faults with
+  `.ub`. The pointer and length words of a fat pointer must have the target
+  pointer width (`layoutPointerBytes layouts`).
+- Into a global allocation, the referenced bytes must lie inside the allocation
+  and the pointer must be aligned (`checkDerefAlign` and
+  `checkGlobalAllocAlign`); `&mut` into an immutable allocation is accepted only
+  when the referenced range is known to have `0` bytes.
+- Outside every known allocation, a shared or mutable reference is accepted
+  only when its range is known to have `0` bytes and the pointer is non-null
+  and aligned. This covers a provenance-free reference value (`Value.scalar`),
+  whose address must be non-zero and a multiple of the pointee alignment.
+- A place whose type is unknown, is not a reference, or is a reference to a
+  dynamically sized type other than a slice or `str` keeps the untyped checks:
+  the offset (plus the length word for fat pointers) must lie inside the
+  global allocation, no alignment is derived, and neither `0`-byte exception
+  applies.
+- `Assign` through a dereference steps without changing memory when
+  `writePlaceValue` faults and `zeroSizedNonBorrowDerefWriteOk` holds, that is,
+  for a `0`-byte typed store through such a pointer.
+
+Reference (The Rust Reference 1.98.0, "Behavior considered undefined — Mutating immutable bytes"):
+<https://doc.rust-lang.org/1.98.0/reference/behavior-considered-undefined.html>
+
+> "Mutating immutable bytes. All bytes reachable through a const-promoted expression are immutable, as well as bytes reachable through borrows in static and const initializers that have been lifetime-extended to 'static. The bytes owned by an immutable binding or immutable static are immutable, unless those bytes are part of an UnsafeCell<U>.
+>
+> Moreover, the bytes pointed to by a shared reference, including transitively through other references (both shared and mutable) and Boxes, are immutable; transitivity includes those references stored in fields of compound types.
+>
+> A mutation is any write of more than 0 bytes which overlaps with any of the relevant bytes (even if that write does not change the memory contents)."
+
+Reference (The Rust Reference 1.98.0, "Behavior considered undefined — Dangling pointers" and "Invalid values"):
+<https://doc.rust-lang.org/1.98.0/reference/behavior-considered-undefined.html#dangling-pointers>
+<https://doc.rust-lang.org/1.98.0/reference/behavior-considered-undefined.html#invalid-values>
+
+> "A reference/pointer is “dangling” if not all of the bytes it points to are part of the same live allocation (so in particular they all have to be part of some allocation)."
+>
+> "If the size is 0, then the pointer is trivially never “dangling” (even if it is a null pointer)."
+>
+> "A reference or Box<T> must be aligned and non-null, it cannot be dangling, and it must point to a valid value (in case of dynamically sized types, using the actual dynamic type of the pointee as determined by the metadata). Note that the last point (about pointing to a valid value) remains a subject of some debate."
+
+Reference (`library/core/src/slice/raw.rs` at commit `14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/slice/raw.rs#L148-L159>
+
+> "/// Behavior is undefined if any of the following conditions are violated:
+> ///
+> /// * `data` must be non-null, [valid] for both reads and writes for `len * size_of::<T>()` many bytes,
+> ///   and it must be properly aligned. This means in particular:
+> ///
+> ///     * The entire memory range of this slice must be contained within a single allocation!
+> ///       Slices can never span across multiple allocations.
+> ///     * `data` must be non-null and aligned even for zero-length slices or slices of ZSTs. One
+> ///       reason for this is that enum layout optimizations may rely on references
+> ///       (including slices of any length) being aligned and non-null to distinguish
+> ///       them from other data. You can obtain a pointer that is usable as `data`
+> ///       for zero-length slices using [`NonNull::dangling()`]."
+
+Justification: by the second and third groups of passages a reference must be
+non-null and aligned whatever the size of its referent and must not be
+dangling, and a pointer to `0` bytes is never dangling; so a reference to `0`
+bytes is valid exactly when it is non-null and aligned, while a reference to
+more bytes needs all of them inside one allocation. By the first passage only a
+write of more than `0` bytes mutates immutable bytes, so `&mut` to `0` bytes of
+an immutable allocation, and a `0`-byte store, permit no such mutation.
+
+Modeling choices, stricter than the quoted rules: `&mut` over a non-empty range
+of an immutable allocation faults at the retag, before any write; and alignment
+of a pointer outside every known allocation is checked on `offsetBytes` alone,
+which equals the address check for the provenance-free pointer encoding
+`allocId * 65536 + offsetBytes` and alignments dividing `65536`.
 -/
 def evalStmt
     (s : MachineState)
@@ -5505,64 +5581,110 @@ def evalStmt
         s.memory.callStack
     with
     | .ok val locals' =>
+      let ptrBytes := layoutPointerBytes layouts
       let placeTyOpt := placeTy localDecls layouts place
       let isMutRefPlace :=
         match placeTyOpt with
         | .some { kind := .ref .mut _, .. } => true
         | _ => false
+      let isRefPlace :=
+        match placeTyOpt with
+        | .some { kind := .ref _ _, .. } => true
+        | _ => false
+      let refPlaceTyOpt : Option Ty :=
+        match isRefPlace with
+        | false => .none
+        | true =>
+          match placeTyResolved localDecls layouts place with
+          | .some resolvedTy => .some resolvedTy
+          | .none => placeTyOpt
       let checkGlobalRetag (ptrOrFatVal : Value) (ptrVal : ProvenancePtr) : MirStepNode :=
-        match lookupGlobalAlloc s.memory.globals ptrVal.allocId with
-        | .some alloc =>
-          let mutOk :=
-            match isMutRefPlace, alloc.mutability with
-            | true, .not => false
-            | _, _ => true
-          let boundsOk :=
-            match ptrOrFatVal with
-            | .aggregate 0 (.ptr p 8 :: .scalar lenSc :: .nil) =>
-              let elemSz :=
-                match placeTyOpt with
-                | .some { kind := .ref _ (.slice ek), .. } =>
-                  match rigidTyByteSize layouts { kind := ek, layoutIdx := 0 } with
-                  | .some n => n
-                  | .none => 1
-                | .some { kind := .rawPtr _ (.slice ek), .. } =>
-                  match rigidTyByteSize layouts { kind := ek, layoutIdx := 0 } with
-                  | .some n => n
-                  | .none => 1
-                | _ => 1
-              Nat.ble
-                (Nat.add p.offsetBytes (Nat.mul lenSc.bits elemSz))
-                (length alloc.bytes)
-            | _ =>
-              let pointeeBytes :=
-                match placeTyOpt with
-                | .some pTy =>
-                  match pointeeTyOf pTy with
-                  | .some innerTy =>
-                    match rigidTyByteSize layouts innerTy with
-                    | .some n => n
-                    | .none => 0
-                  | .none => 0
-                | .none => 0
-              Nat.ble (Nat.add ptrVal.offsetBytes pointeeBytes) (length alloc.bytes)
-          match Bool.and mutOk boundsOk with
-          | true => MirStepNode.step (advanceStmt s locals')
-          | false => MirStepNode.fail .ub
-        | .none =>
-          let isNonNullEmptySlice :=
-            match ptrOrFatVal with
-            | .aggregate 0 (.ptr p 8 :: .scalar ⟨0, 8⟩ :: .nil) =>
+        let targetOpt : Option (Option Ty × Nat × Option Nat) :=
+          match ptrOrFatVal with
+          | .aggregate 0 (.ptr _ pSz :: .scalar lenSc :: .nil) =>
+            match Bool.and (Nat.beq pSz ptrBytes) (Nat.beq lenSc.sizeBytes ptrBytes) with
+            | false => .none
+            | true =>
+              match refPlaceTyOpt with
+              | .some refTy =>
+                match fatPtrElemTy? localDecls layouts refTy with
+                | .some elemTy =>
+                  match tyByteSize localDecls layouts elemTy with
+                  | .some elemSz =>
+                    .some
+                      (.some elemTy,
+                       Nat.mul lenSc.bits elemSz,
+                       .some (Nat.mul lenSc.bits elemSz))
+                  | .none => .none
+                | .none => .some (.none, lenSc.bits, .none)
+              | .none => .some (.none, lenSc.bits, .none)
+          | .ptr _ pSz =>
+            match Nat.beq pSz ptrBytes with
+            | false => .none
+            | true =>
+              match refPlaceTyOpt with
+              | .some refTy =>
+                match thinPtrPointeeTy? localDecls layouts refTy with
+                | .some pointeeTy =>
+                  match tyByteSize localDecls layouts pointeeTy with
+                  | .some pointeeBytes => .some (.some pointeeTy, pointeeBytes, .some pointeeBytes)
+                  | .none => .none
+                | .none => .none
+              | .none => .some (.none, 0, .none)
+          | _ => .none
+        match targetOpt with
+        | .none => MirStepNode.fail .ub
+        | .some (targetTyOpt, boundBytes, exactBytesOpt) =>
+          let zeroBytesKnown : Bool :=
+            match exactBytesOpt with
+            | .some exactBytes => Nat.beq exactBytes 0
+            | .none => false
+          match lookupGlobalAlloc s.memory.globals ptrVal.allocId with
+          | .some alloc =>
+            let mutOk :=
+              match isMutRefPlace, alloc.mutability with
+              | true, .not => zeroBytesKnown
+              | _, _ => true
+            let boundsOk :=
+              Nat.ble (Nat.add ptrVal.offsetBytes boundBytes) (length alloc.bytes)
+            let alignOk :=
               Bool.and
-                (Bool.not isMutRefPlace)
-                (Bool.not
+                (checkDerefAlign localDecls layouts targetTyOpt ptrVal.offsetBytes)
+                (checkGlobalAllocAlign
+                  localDecls
+                  layouts
+                  targetTyOpt
+                  alloc
+                  ptrVal.offsetBytes)
+            match Bool.and mutOk (Bool.and boundsOk alignOk) with
+            | true => MirStepNode.step (advanceStmt s locals')
+            | false => MirStepNode.fail .ub
+          | .none =>
+            let nonNull :=
+              Bool.not
+                (Bool.and
+                  (Nat.beq ptrVal.allocId 0)
+                  (Nat.beq ptrVal.offsetBytes 0))
+            let danglingOk :=
+              match targetTyOpt, ptrOrFatVal with
+              | .some targetTy, _ =>
+                Bool.and
+                  zeroBytesKnown
                   (Bool.and
-                    (Nat.beq p.allocId 0)
-                    (Nat.beq p.offsetBytes 0)))
-            | _ => false
-          match isNonNullEmptySlice with
-          | true => MirStepNode.step (advanceStmt s locals')
-          | false => MirStepNode.fail .ub
+                    nonNull
+                    (checkDerefAlign
+                      localDecls
+                      layouts
+                      (.some targetTy)
+                      ptrVal.offsetBytes))
+              | .none, .aggregate 0 (.ptr _ _ :: .scalar _ :: .nil) =>
+                Bool.and
+                  (Bool.not isRefPlace)
+                  (Bool.and (Nat.beq boundBytes 0) nonNull)
+              | .none, _ => false
+            match danglingOk with
+            | true => MirStepNode.step (advanceStmt s locals')
+            | false => MirStepNode.fail .ub
       let retagPtrVal
           (ptrVal : ProvenancePtr)
           (sz : Nat)
@@ -5596,20 +5718,67 @@ def evalStmt
           match val with
           | .ptr ptrVal sz => retagPtrVal ptrVal sz true
           | .scalar sc =>
+            let zeroSizedAlignedOk : Bool :=
+              match refPlaceTyOpt with
+              | .some refTy =>
+                match thinPtrPointeeTy? localDecls layouts refTy with
+                | .some pointeeTy =>
+                  match tyByteSizeAndAlignAux localDecls layouts 8 pointeeTy with
+                  | .some (pointeeBytes, pointeeAlign) =>
+                    Bool.and
+                      (Nat.beq pointeeBytes 0)
+                      (match Nat.ble pointeeAlign 1 with
+                       | true => true
+                       | false => Nat.beq (Nat.mod sc.bits pointeeAlign) 0)
+                  | .none => false
+                | .none => false
+              | .none => false
             match
               Bool.and
-                (rigidTyIsZeroSized 16 pointee)
-                (Bool.not (Nat.beq sc.bits 0))
+                (Nat.beq sc.sizeBytes ptrBytes)
+                (Bool.and
+                  (Bool.not (Nat.beq sc.bits 0))
+                  zeroSizedAlignedOk)
             with
             | true => MirStepNode.step (advanceStmt s locals')
             | false => MirStepNode.fail .ub
-          | .aggregate 0 (.ptr ptrVal 8 :: .scalar _ :: .nil) =>
+          | .aggregate 0 (.ptr ptrVal pSz :: .scalar lenSc :: .nil) =>
+            match Bool.and (Nat.beq pSz ptrBytes) (Nat.beq lenSc.sizeBytes ptrBytes) with
+            | false => MirStepNode.fail .ub
+            | true =>
+              match lookupBorrow s.memory.borrows ptrVal.tag with
+              | .some entry =>
+                match entry.perm, isMutRefPlace with
+                | .disabled, _ => MirStepNode.fail .ub
+                | .frozen, true => MirStepNode.fail .ub
+                | _, _ =>
+                  match retagKind with
+                  | .fnEntry =>
+                    let protId := s.memory.nextProtector
+                    let borrows' :=
+                      attachBorrowProtector s.memory.borrows ptrVal.tag protId
+                    let mem' : Memory := {
+                      s.memory with
+                      borrows := borrows'
+                      activeProtectors := protId :: s.memory.activeProtectors
+                      nextProtector := Nat.add protId 1
+                    }
+                    MirStepNode.step (advanceStmt s locals' mem')
+                  | _ => MirStepNode.step (advanceStmt s locals')
+              | .none => checkGlobalRetag val ptrVal
+          | _ => MirStepNode.fail .ub
+      | .none =>
+        match val with
+        | .ptr ptrVal sz => retagPtrVal ptrVal sz false
+        | .aggregate 0 (.ptr ptrVal pSz :: .scalar lenSc :: .nil) =>
+          match Bool.and (Nat.beq pSz ptrBytes) (Nat.beq lenSc.sizeBytes ptrBytes) with
+          | false => MirStepNode.fail .ub
+          | true =>
             match lookupBorrow s.memory.borrows ptrVal.tag with
             | .some entry =>
-              match entry.perm, isMutRefPlace with
-              | .disabled, _ => MirStepNode.fail .ub
-              | .frozen, true => MirStepNode.fail .ub
-              | _, _ =>
+              match entry.perm with
+              | .disabled => MirStepNode.fail .ub
+              | _ =>
                 match retagKind with
                 | .fnEntry =>
                   let protId := s.memory.nextProtector
@@ -5624,30 +5793,6 @@ def evalStmt
                   MirStepNode.step (advanceStmt s locals' mem')
                 | _ => MirStepNode.step (advanceStmt s locals')
             | .none => checkGlobalRetag val ptrVal
-          | _ => MirStepNode.fail .ub
-      | .none =>
-        match val with
-        | .ptr ptrVal sz => retagPtrVal ptrVal sz false
-        | .aggregate 0 (.ptr ptrVal 8 :: .scalar _ :: .nil) =>
-          match lookupBorrow s.memory.borrows ptrVal.tag with
-          | .some entry =>
-            match entry.perm with
-            | .disabled => MirStepNode.fail .ub
-            | _ =>
-              match retagKind with
-              | .fnEntry =>
-                let protId := s.memory.nextProtector
-                let borrows' :=
-                  attachBorrowProtector s.memory.borrows ptrVal.tag protId
-                let mem' : Memory := {
-                  s.memory with
-                  borrows := borrows'
-                  activeProtectors := protId :: s.memory.activeProtectors
-                  nextProtector := Nat.add protId 1
-                }
-                MirStepNode.step (advanceStmt s locals' mem')
-              | _ => MirStepNode.step (advanceStmt s locals')
-          | .none => checkGlobalRetag val ptrVal
         | _ => MirStepNode.fail .ub
       | .some _ =>
         match val with
@@ -5995,42 +6140,54 @@ def evalStmt
             MirStepNode.step
               (advanceStmt s locals₂ { mem₁ with borrows := borrows' })
         | .ub =>
-          match mem₁.callStack with
-          | .nil =>
-            match mem₁.callerLocals with
-            | .nil => MirStepNode.fail .ub
+          match
+            zeroSizedNonBorrowDerefWriteOk
+              locals₁
+              mem₁.borrows
+              mem₁.globals
+              dst
+              val
+              localDecls
+              layouts
+          with
+          | true => MirStepNode.step (advanceStmt s locals₁ mem₁)
+          | false =>
+            match mem₁.callStack with
+            | .nil =>
+              match mem₁.callerLocals with
+              | .nil => MirStepNode.fail .ub
+              | _ :: _ =>
+                match
+                  evalCallerPlaceWrite
+                    locals₁
+                    mem₁.callerLocals
+                    mem₁.borrows
+                    dst
+                    val
+                    mem₁.activeProtectors
+                with
+                | .ok callerLocals' =>
+                  match derefWriteTreeUB locals₁ mem₁.borrows dst with
+                  | true => MirStepNode.fail .ub
+                  | false =>
+                    let borrows' :=
+                      invalidateDerefWriteBorrows
+                        locals₁
+                        mem₁.borrows
+                        dst
+                        restProj
+                        mem₁.callerLocals
+                    MirStepNode.step
+                      (advanceStmt
+                        s
+                        locals₁
+                        { mem₁ with
+                          borrows := borrows'
+                          callerLocals := callerLocals' })
+                | .ub => MirStepNode.fail .ub
+                | .unsupported => MirStepNode.unsupported
             | _ :: _ =>
-              match
-                evalCallerPlaceWrite
-                  locals₁
-                  mem₁.callerLocals
-                  mem₁.borrows
-                  dst
-                  val
-                  mem₁.activeProtectors
-              with
-              | .ok callerLocals' =>
-                match derefWriteTreeUB locals₁ mem₁.borrows dst with
-                | true => MirStepNode.fail .ub
-                | false =>
-                  let borrows' :=
-                    invalidateDerefWriteBorrows
-                      locals₁
-                      mem₁.borrows
-                      dst
-                      restProj
-                      mem₁.callerLocals
-                  MirStepNode.step
-                    (advanceStmt
-                      s
-                      locals₁
-                      { mem₁ with
-                        borrows := borrows'
-                        callerLocals := callerLocals' })
-              | .ub => MirStepNode.fail .ub
-              | .unsupported => MirStepNode.unsupported
-          | _ :: _ =>
-            evalForeignFrameDerefWrite s locals₁ mem₁ dst restProj val localDecls layouts
+              evalForeignFrameDerefWrite s locals₁ mem₁ dst restProj val localDecls layouts
         | .unsupported => MirStepNode.unsupported
       | .opaqueCast _ :: _, .nil =>
         match get? locals₁ dst.local_ with
@@ -8072,6 +8229,14 @@ theorem evalStmt_assign_deref_union_field_sibling_borrow_invalidation_and_protec
         evalPlaceWrite locals₁ mem₁.borrows dst val mem₁.activeProtectors localDecls layouts
           mem₁.callStack with
     | ub =>
+      -- The written place is a field projection, so the store is not the
+      -- whole-pointee zero-byte store that `zeroSizedNonBorrowDerefWriteOk` accepts.
+      have hZst :
+          zeroSizedNonBorrowDerefWriteOk locals₁ mem₁.borrows mem₁.globals
+            ⟨ptrLoc, .deref :: .field writeIdx writeTy :: .nil⟩ val localDecls layouts =
+            false := rfl
+      dsimp only
+      rw [hZst]
       dsimp only
       rw [hCS]
       dsimp only

@@ -962,6 +962,7 @@ impl<'tcx> MirLowerCtx<'tcx> {
                         bits: u128::from(flag),
                         size_bytes: 1,
                     })),
+                    const_args: Vec::new(),
                 })
             }
         }
@@ -989,8 +990,20 @@ impl<'tcx> MirLowerCtx<'tcx> {
     /// >```
     ///
     /// Source: https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_middle/src/mir/consts.rs#L33-L71
+    ///
+    /// When the constant's type is `ty::FnDef(_, args)`, `const_args` records
+    /// `args.consts()` in order, each lowered by
+    /// [`Self::lower_fn_def_const_arg`]. Every other constant has an empty
+    /// `const_args`.
     fn lower_const_operand(&mut self, const_op: &ConstOperand<'tcx>) -> IrConstOperand {
         let ty = self.lower_ty(const_op.const_.ty());
+        let const_args = match *const_op.const_.ty().kind() {
+            TyKind::FnDef(_, args) => args
+                .consts()
+                .map(|ct| self.lower_fn_def_const_arg(ct))
+                .collect(),
+            _ => Vec::new(),
+        };
         let typing_env = self.layout_builder.typing_env();
         let val = match const_op.const_ {
             Const::Val(cv, _) => self.lower_const_value(cv),
@@ -1009,7 +1022,85 @@ impl<'tcx> MirLowerCtx<'tcx> {
                 }
             }
         };
-        IrConstOperand { ty, val }
+        IrConstOperand {
+            ty,
+            val,
+            const_args,
+        }
+    }
+
+    /// Lowers one const-generic argument `ct` of a `FnDef` constant's type to
+    /// its scalar value, or `None` when `ct` is not a single evaluated scalar.
+    ///
+    /// `rustc` (`compiler/rustc_codegen_ssa/src/mir/intrinsic.rs`) reads the
+    /// `const ORD: AtomicOrdering` argument of an atomic intrinsic as the leaf
+    /// of the first field of a branch valtree:
+    ///
+    /// >```text
+    /// >        let parse_atomic_ordering = |ord: ty::Value<'tcx>| {
+    /// >            let discr = ord.to_branch()[0].to_leaf();
+    /// >            discr.to_atomic_ordering()
+    /// >        };
+    /// >```
+    ///
+    /// Source: https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_codegen_ssa/src/mir/intrinsic.rs#L106-L109
+    ///
+    /// and maps that leaf to an ordering by its integer value
+    /// (`compiler/rustc_middle/src/ty/consts/int.rs`):
+    ///
+    /// >```text
+    /// >    pub fn to_atomic_ordering(self) -> AtomicOrdering {
+    /// >        use AtomicOrdering::*;
+    /// >        let val = self.to_u32();
+    /// >        if val == Relaxed as u32 {
+    /// >            Relaxed
+    /// >        } else if val == Release as u32 {
+    /// >            Release
+    /// >        } else if val == Acquire as u32 {
+    /// >            Acquire
+    /// >        } else if val == AcqRel as u32 {
+    /// >            AcqRel
+    /// >        } else if val == SeqCst as u32 {
+    /// >            SeqCst
+    /// >        } else {
+    /// >            panic!("not a valid atomic ordering")
+    /// >        }
+    /// >    }
+    /// >```
+    ///
+    /// Source: https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_middle/src/ty/consts/int.rs#L340-L356
+    ///
+    /// This lowering extracts the same integer without interpreting it. It
+    /// accepts a leaf valtree (a scalar-typed const argument) and a branch with
+    /// exactly one field that is itself an evaluated leaf (the representation
+    /// the first quotation reads through `to_branch()[0].to_leaf()`), and
+    /// records the leaf's bits at the leaf's own width when they fit in `u64`.
+    ///
+    /// Unlike the quoted `to_branch`, `to_leaf`, and `to_atomic_ordering`, which
+    /// panic on other shapes, every other case returns `None`: a const argument
+    /// that does not normalize to `ConstKind::Value` (still a parameter,
+    /// unevaluated, or an inference variable), a branch with zero or several
+    /// fields, a nested non-leaf field, and a leaf wider than 64 bits. A branch
+    /// with several fields is rejected because its first field alone does not
+    /// determine the value. The capture keeps only the scalar and drops the
+    /// argument's type, so the consumer must take the parameter type from the
+    /// callee's path. `None` is emitted as `Option.none`, on which the Lean
+    /// semantics must fail closed.
+    fn lower_fn_def_const_arg(&self, ct: rustc_middle::ty::Const<'tcx>) -> Option<u64> {
+        let typing_env = self.layout_builder.typing_env();
+        let ct = self
+            .tcx
+            .try_normalize_erasing_regions(typing_env, rustc_middle::ty::Unnormalized::new_wip(ct))
+            .unwrap_or(ct);
+        let value = ct.try_to_value()?;
+        let leaf = match value.try_to_leaf() {
+            Some(leaf) => leaf,
+            None => match value.try_to_branch()? {
+                [field] => field.try_to_leaf()?,
+                _ => return None,
+            },
+        };
+        u64::try_from(leaf.to_bits(leaf.size())).ok()
     }
 
     fn lower_const_value(&mut self, cv: ConstValue) -> IrConstValue {

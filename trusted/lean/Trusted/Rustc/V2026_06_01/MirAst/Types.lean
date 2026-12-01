@@ -526,7 +526,10 @@ inductive ConstValue : Type where
 Typed MIR constant operand, modeling `rustc_middle::mir::ConstOperand`.
 
 Field `ty` stores the constant's monomorphized `Ty` and `val` stores its
-`ConstValue`.
+`ConstValue`. Field `constArgs` stores the evaluated const-generic arguments of
+a `FnDef` constant: the `GenericArgs::consts()` of the `ty::FnDef(_, args)` type
+of `const_`, which `RigidTy.fnDef defPath typeArgs` does not carry because
+`typeArgs` records type arguments only.
 
 Reference (`compiler/rustc_middle/src/mir/syntax.rs` at commit
 `14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
@@ -542,12 +545,45 @@ Reference (`compiler/rustc_middle/src/mir/syntax.rs` at commit
 >
 >     pub const_: Const<'tcx>,
 > }"
+
+Reference (`compiler/rustc_codegen_ssa/src/mir/intrinsic.rs` at commit
+`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_codegen_ssa/src/mir/intrinsic.rs#L106-L109>
+
+> "        let parse_atomic_ordering = |ord: ty::Value<'tcx>| {
+>             let discr = ord.to_branch()[0].to_leaf();
+>             discr.to_atomic_ordering()
+>         };"
+
+Correspondence of `constArgs`: `rustc` reads a const-generic argument of an
+intrinsic callee (here `const ORD: AtomicOrdering` of `core::intrinsics::atomic_*`)
+from the generic arguments of the callee's `FnDef` type, as the single leaf
+scalar of a one-field branch valtree (second quotation). `constArgs` records one
+entry per const argument, in `GenericArgs::consts()` order: `.some n` when the
+capture evaluated the argument to that single leaf scalar with unsigned value
+`n`, and `.none` when the argument is unevaluated, still polymorphic, or not a
+single scalar.
+
+Modeling choices, not `rustc` guarantees: the capture keeps only the scalar
+value and drops the argument's type, so a consumer must know the parameter type
+from the callee's `defPath`; and the default `.nil` denotes a constant whose
+type has no const-generic arguments (every non-`FnDef` constant, and every
+`FnDef` whose `args.consts()` is empty), so that `{ ty := ..., val := ... }`
+denotes such a constant. No declaration in this module interprets `constArgs`.
+A semantics that needs a const argument must fail closed on `.none` and on a
+missing entry.
 -/
 structure ConstOperand : Type where
   /-- Type of the constant. -/
   ty : Ty
   /-- Evaluated constant value. -/
   val : ConstValue
+  /-- Optional evaluated const-generic arguments attached to a `FnDef` constant
+      operand (e.g., `const ORD: AtomicOrdering` on `core::intrinsics::atomic_*`),
+      in `GenericArgs::consts()` order. Each element is `.some n` when the const
+      argument evaluated to a concrete discriminant/scalar value and `.none` when
+      unevaluated or polymorphic (forcing semantics to fail closed). -/
+  constArgs : List (Option Nat) := .nil
 
 /--
 Recorded dialect and phase of a captured MIR body, modeling
@@ -1558,7 +1594,11 @@ theorem Ty.instantiate_of_hasSubstParam_false
     | _ => rfl
 
 /--
-Instantiate a `ConstOperand` by instantiating its `ty` field.
+Instantiate a `ConstOperand` by instantiating its `ty` field, preserving `val`
+and `constArgs` unchanged. Each `constArgs` entry is an already evaluated scalar
+(`.some n`) or the fail-closed marker `.none`, neither of which mentions a type
+parameter, so type substitution leaves them as captured; in particular a `.none`
+recorded for a polymorphic const argument stays `.none`.
 -/
 @[reducible]
 def ConstOperand.instantiate
@@ -1566,7 +1606,7 @@ def ConstOperand.instantiate
     (args : TypeSubst)
     (c : ConstOperand) :
     ConstOperand :=
-  { c with ty := Ty.instantiate tbl args c.ty }
+  { ty := Ty.instantiate tbl args c.ty, val := c.val, constArgs := c.constArgs }
 
 /--
 Universal identity theorem for `ConstOperand.instantiate` on `.nil`.

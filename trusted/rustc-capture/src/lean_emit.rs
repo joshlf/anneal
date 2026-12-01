@@ -381,6 +381,13 @@ pub struct IrConstOperand {
     pub ty: IrTy,
     /// Evaluated constant payload.
     pub val: IrConstValue,
+    /// Evaluated const-generic arguments of a `FnDef` constant
+    /// (`ConstOperand.constArgs`), in `GenericArgs::consts()` order: `Some(n)`
+    /// for an argument evaluated to the single scalar `n`, and `None` for an
+    /// argument the capture could not evaluate to a single scalar, which the
+    /// Lean semantics must treat as fail-closed. Empty for every constant whose
+    /// type has no const-generic arguments.
+    pub const_args: Vec<Option<u64>>,
 }
 
 /// Rvalue and terminator operand corresponding to
@@ -1456,11 +1463,28 @@ fn render_const_value(cv: &IrConstValue) -> String {
     }
 }
 
+/// Renders an `IrConstOperand` as a `MirAst.ConstOperand` structure literal.
+///
+/// A constant without const-generic arguments renders as
+/// `{ ty := .., val := .. }`, leaving `constArgs` at its Lean default
+/// `List.nil`. Otherwise the literal names `constArgs` explicitly, with each
+/// argument rendered as `(Option.some n)` or `Option.none`.
 fn render_const_operand(co: &IrConstOperand) -> String {
+    if co.const_args.is_empty() {
+        return format!(
+            "{{ ty := {}, val := {} }}",
+            render_ty(&co.ty),
+            render_const_value(&co.val)
+        );
+    }
     format!(
-        "{{ ty := {}, val := {} }}",
+        "{{ ty := {}, val := {}, constArgs := {} }}",
         render_ty(&co.ty),
-        render_const_value(&co.val)
+        render_const_value(&co.val),
+        render_list(&co.const_args, |arg| match arg {
+            Some(n) => format!("(Option.some {n})"),
+            None => String::from("Option.none"),
+        })
     )
 }
 
@@ -2135,7 +2159,7 @@ const MIR_MODULE_CTOR_ARITIES: &[MirModuleCtorArity] = &[
     mir_ctor("MirAst.ConstValue.slice", 2),
     mir_ctor("MirAst.ConstValue.indirect", 2),
     mir_ctor("MirAst.ConstValue.unevaluated", 1),
-    mir_ctor("MirAst.ConstOperand", 2),
+    mir_ctor("MirAst.ConstOperand", 3),
     mir_ctor("MirAst.MirPhaseTag.other", 1),
     mir_ctor("MirAst.ContractRole.requires", 1),
     mir_ctor("MirAst.ContractRole.ensures", 1),
@@ -3267,6 +3291,7 @@ mod tests {
                                 bits: 42,
                                 size_bytes: 4,
                             })),
+                            const_args: Vec::new(),
                         })),
                     ),
                     span: String::from("src/lib.rs:1:21: 1:23"),
@@ -3306,6 +3331,45 @@ mod tests {
             "def defaultClaim : Claim :=\n  { body := body, pre := fun _ => True, post := fun _ _ => True }"
         ));
         assert!(code.ends_with("end Mir.Demo.answer\n"));
+    }
+
+    #[test]
+    fn render_const_operand_names_const_args_only_when_present() {
+        let operand = |const_args: Vec<Option<u64>>| IrConstOperand {
+            ty: IrTy {
+                kind: IrRigidTy::FnDef(String::from("core::intrinsics::atomic_load"), vec![]),
+                layout_idx: 0,
+            },
+            val: IrConstValue::ZeroSized,
+            const_args,
+        };
+
+        // No const-generic arguments: the literal is unchanged and relies on
+        // the Lean default `constArgs := List.nil`.
+        let without = render_const_operand(&operand(Vec::new()));
+        assert!(!without.contains("constArgs"), "{without}");
+        assert!(
+            without.ends_with("val := ConstValue.zeroSized }"),
+            "{without}"
+        );
+
+        let evaluated = render_const_operand(&operand(vec![Some(0), Some(2)]));
+        assert!(
+            evaluated.ends_with(
+                "val := ConstValue.zeroSized, constArgs := \
+                 (List.cons (Option.some 0) (List.cons (Option.some 2) List.nil)) }"
+            ),
+            "{evaluated}"
+        );
+
+        // An unevaluated argument stays visible as `Option.none`.
+        let unevaluated = render_const_operand(&operand(vec![None]));
+        assert!(
+            unevaluated.ends_with(
+                "val := ConstValue.zeroSized, constArgs := (List.cons Option.none List.nil) }"
+            ),
+            "{unevaluated}"
+        );
     }
 
     #[test]
@@ -3472,6 +3536,7 @@ mod ctor_arity_tests {
                                 bits: 42,
                                 size_bytes: 4,
                             })),
+                            const_args: Vec::new(),
                         })),
                     ),
                     span: String::from("src/lib.rs:1:21: 1:23"),
@@ -3860,6 +3925,7 @@ mod lean_emit_hygiene_tests {
                                 bits: answer,
                                 size_bytes: 4,
                             })),
+                            const_args: Vec::new(),
                         })),
                     ),
                     span: String::from("src/lib.rs:1:1: 1:2"),
@@ -3996,6 +4062,7 @@ mod lean_emit_hygiene_tests {
                     val: IrConstValue::Unevaluated(String::from(
                         "demo::callee\naxiom bad_call : False\u{85}theorem evil : False := sorry",
                     )),
+                    const_args: Vec::new(),
                 }),
                 args: vec![],
                 destination: IrPlace {
@@ -4657,6 +4724,7 @@ mod lean_emit_hygiene_tests {
                     val: IrConstValue::Unevaluated(String::from(
                         "demo::CONST\naxiom bad_e2e_comment_breakout : False",
                     )),
+                    const_args: Vec::new(),
                 })),
             ),
             span: String::from("src/lib.rs:2:1: 2:2"),

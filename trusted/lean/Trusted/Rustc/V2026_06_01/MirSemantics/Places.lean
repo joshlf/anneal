@@ -3532,6 +3532,73 @@ def findDeclOrContainerElemTyWithKind?
   | .none => findContainerElemTyWithKind? layouts localDecls kind
 
 /--
+Layout index of the element type recorded by the capture on the `TypeLayout` of
+a slice fat pointer or reference type `ptrTy` (`&[T]`, `&mut [T]`, `*const [T]`,
+or `*mut [T]`), or `.none` when `ptrTy` is not such a type or its layout entry
+does not have that shape.
+
+This reads a fact supplied by `trusted/rustc-capture`, not a Rust guarantee:
+`LayoutTableBuilder::intern_ty_layout_depth` records the layout of `T` as the
+single `fieldLayouts` entry of the layout of a pointer or reference to `[T]`.
+The entry is used only when `ptrTy.layoutIdx` is a resolved index
+(`isUnresolvedLayoutIdx layouts ptrTy.layoutIdx = false`) whose layout is shaped
+like a slice fat pointer: two pointer widths, `FieldsShape.arbitrary`, and
+exactly one in-range `fieldLayouts` entry. Every other entry yields `.none`, so
+a synthesized `layoutIdx` never adopts the field layout of an unrelated type.
+-/
+@[reducible]
+def slicePtrElemLayoutIdx? (layouts : LayoutTable) (ptrTy : Ty) : Option Nat :=
+  match ptrTy.kind with
+  | .ref _ (.slice _) | .rawPtr _ (.slice _) =>
+    match isUnresolvedLayoutIdx layouts ptrTy.layoutIdx with
+    | true => .none
+    | false =>
+      match LayoutTable.lookup layouts ptrTy.layoutIdx with
+      | .some { size := pSz, fields := .arbitrary _ _, fieldLayouts := flIdx :: .nil, .. } =>
+        match
+          Bool.and
+            (Nat.beq pSz.bytes (Nat.mul 2 (layoutPointerBytes layouts)))
+            (Nat.ble (.succ flIdx) (length layouts.entries))
+        with
+        | true => .some flIdx
+        | false => .none
+      | _ => .none
+  | _ => .none
+
+/--
+Search `localDecls` for a slice fat pointer or reference declaration (`&[T]`,
+`&mut [T]`, `*const [T]`, or `*mut [T]`) whose element kind structurally matches
+`kind` and whose layout records the element layout index
+(`slicePtrElemLayoutIdx?`), returning `{ kind := kind, layoutIdx := flIdx }`.
+
+Complements `findContainerElemTyWithKind?`, which finds an element layout only
+through an array or slice typed declaration: a body that receives `&[T]` without
+declaring a local of type `T` or `[T; N]` still names the layout of `T` this
+way. As for the other declaration finders, reuse of the layout rests on equal
+`RigidTy` kinds denoting the same monomorphized type.
+-/
+@[reducible]
+def findSlicePtrElemTyWithKind?
+    (layouts : LayoutTable) :
+    List LocalDecl → RigidTy → Option Ty
+  | .nil, _ => .none
+  | decl :: rest, kind =>
+    let elemKindOpt : Option RigidTy :=
+      match decl.ty.kind with
+      | .ref _ (.slice ek) => .some ek
+      | .rawPtr _ (.slice ek) => .some ek
+      | _ => .none
+    match elemKindOpt with
+    | .some ek =>
+      match rigidTyEq ek kind with
+      | false => findSlicePtrElemTyWithKind? layouts rest kind
+      | true =>
+        match slicePtrElemLayoutIdx? layouts decl.ty with
+        | .some flIdx => .some { kind := kind, layoutIdx := flIdx }
+        | .none => findSlicePtrElemTyWithKind? layouts rest kind
+    | .none => findSlicePtrElemTyWithKind? layouts rest kind
+
+/--
 Resolve a `Ty` whose `layoutIdx` may be unresolved (`isUnresolvedLayoutIdx
 layouts ty.layoutIdx`) against `localDecls` and `layouts`:
 - If `ty.layoutIdx` is a valid non-zero index in `layouts`, returns `ty`.
@@ -6167,6 +6234,36 @@ def foldTupleMaxAlignAux
       | false => acc
     foldTupleMaxAlignAux recKind next rest
 
+/--
+Required byte alignment of `ty` by structural recursion on `fuel`, in the
+resolution order described above `foldTupleMaxAlignAux`, defaulting to `1` when
+unconstrained.
+
+When the layout entry of an array or slice does not itself fix the alignment,
+the alignment is that of the element type:
+
+Reference (The Rust Reference 1.98.0, "Array layout" and "Slice layout"):
+<https://doc.rust-lang.org/1.98.0/reference/type-layout.html#array-layout>
+<https://doc.rust-lang.org/1.98.0/reference/type-layout.html#slice-layout>
+
+> "An array of [T; N] has a size of size_of::<T>() * N and the same alignment of T. Arrays are laid out so that the zero-based nth element of the array is offset from the start of the array by n * size_of::<T>() bytes."
+>
+> "Slices have the same layout as the section of the array they slice."
+
+The element `Ty` used for that recursion is, in order: the element layout index
+recorded on the container's own resolved, array-shaped layout entry; the element
+layout named by a slice fat pointer declaration of the same element kind
+(`findSlicePtrElemTyWithKind?`); and otherwise a `Ty` with
+`unresolvedLayoutIdx layouts`, which the recursive call still resolves against
+exact and array/slice container declarations (`resolveTyWithLocalDecls`). The
+first two sources are capture-supplied layout facts. Without them, a `[T]`
+reached only through `&[T]` with an over-aligned zero-sized ADT `T` resolved to
+alignment `1`, so a misaligned `&[T]` was accepted.
+
+Modeling limit: when no source names the element layout, the element alignment
+still defaults to `1`. Callers that must fail closed on an unknown element type
+require `tyByteSize` to succeed on the same element `Ty` first.
+-/
 @[reducible]
 def tyByteAlignAux
     (localDecls : List LocalDecl)
@@ -6212,11 +6309,18 @@ def tyByteAlignAux
         | .none =>
           match rTy.kind with
           | .array elem _ | .slice elem =>
-            tyByteAlignAux
-              localDecls
-              layouts
-              fuel
-              { kind := elem, layoutIdx := unresolvedLayoutIdx layouts }
+            let elemTy : Ty :=
+              match
+                isUnresolvedLayoutIdx layouts rTy.layoutIdx,
+                LayoutTable.lookup layouts rTy.layoutIdx
+              with
+              | false, .some { fields := .array _ _, fieldLayouts := flIdx :: _, .. } =>
+                { kind := elem, layoutIdx := flIdx }
+              | _, _ =>
+                match findSlicePtrElemTyWithKind? layouts localDecls elem with
+                | .some slicePtrElemTy => slicePtrElemTy
+                | .none => { kind := elem, layoutIdx := unresolvedLayoutIdx layouts }
+            tyByteAlignAux localDecls layouts fuel elemTy
           | .tuple (k :: ks) =>
             foldTupleMaxAlignAux
               (fun fk =>
@@ -6652,6 +6756,201 @@ def checkGlobalAllocAlign
         | false =>
           let (_, rem) := divModBytesAux offsetBytes offsetBytes reqAlign 0
           Nat.beq rem 0
+
+/--
+Resolve the element `Ty` of a slice whose element kind is `elemKind`, for sizing
+and aligning a slice reached through a pointer rather than a stack place.
+
+The layout index is taken, in order, from: the slice fat pointer or reference
+type `ptrTyOpt` when it is given and its element kind is `elemKind`
+(`slicePtrElemLayoutIdx?`); a slice fat pointer declaration in `localDecls` with
+the same element kind (`findSlicePtrElemTyWithKind?`); and an exact or
+array/slice container declaration (`resolveTyWithLocalDecls`). When none names
+the layout, the result keeps `unresolvedLayoutIdx layouts` and never the
+synthesized index `0`, so `tyByteSize` returns `.none` for an ADT or closure
+element instead of adopting `layouts.entries[0]`.
+
+All three sources are capture-supplied layout facts about the same monomorphized
+type; this helper adds no Rust-level assumption.
+-/
+@[reducible]
+def resolveSliceElemTy
+    (localDecls : List LocalDecl)
+    (layouts : LayoutTable)
+    (ptrTyOpt : Option Ty)
+    (elemKind : RigidTy) :
+    Ty :=
+  let directIdxOpt : Option Nat :=
+    match ptrTyOpt with
+    | .some ptrTy =>
+      match ptrTy.kind with
+      | .ref _ (.slice ek) | .rawPtr _ (.slice ek) =>
+        match rigidTyEq ek elemKind with
+        | true => slicePtrElemLayoutIdx? layouts ptrTy
+        | false => .none
+      | _ => .none
+    | .none => .none
+  match directIdxOpt with
+  | .some flIdx => { kind := elemKind, layoutIdx := flIdx }
+  | .none =>
+    match findSlicePtrElemTyWithKind? layouts localDecls elemKind with
+    | .some elemTy => elemTy
+    | .none =>
+      resolveTyWithLocalDecls
+        localDecls
+        layouts
+        { kind := elemKind, layoutIdx := unresolvedLayoutIdx layouts }
+
+/--
+Element `Ty` of an array, slice, or `str` typed `containerTy`, or `.none` for
+every other kind.
+
+Reference (The Rust Reference 1.98.0, "Array layout", "Slice layout", and "str layout"):
+<https://doc.rust-lang.org/1.98.0/reference/type-layout.html#array-layout>
+<https://doc.rust-lang.org/1.98.0/reference/type-layout.html#slice-layout>
+<https://doc.rust-lang.org/1.98.0/reference/type-layout.html#str-layout>
+
+> "An array of [T; N] has a size of size_of::<T>() * N and the same alignment of T. Arrays are laid out so that the zero-based nth element of the array is offset from the start of the array by n * size_of::<T>() bytes."
+>
+> "Slices have the same layout as the section of the array they slice."
+>
+> "String slices are a UTF-8 representation of characters that have the same layout as slices of type [u8]."
+
+By these passages an array or slice consists of consecutive elements of the
+element type and `str` is laid out as `[u8]`, so the bytes and alignment of the
+container are determined by its element `Ty`: the element recorded on the
+container's own resolved, array-shaped layout entry when present, and otherwise
+`resolveSliceElemTy`; `u8` for `str`. The layout-entry lookup is a
+capture-supplied fact.
+-/
+@[reducible]
+def sliceOrArrayElemTy?
+    (localDecls : List LocalDecl)
+    (layouts : LayoutTable)
+    (containerTy : Ty) :
+    Option Ty :=
+  match containerTy.kind with
+  | .str =>
+    .some { kind := .uint .u8, layoutIdx := synthKindLayoutIdx layouts (.uint .u8) }
+  | .array ek _ | .slice ek =>
+    match
+      isUnresolvedLayoutIdx layouts containerTy.layoutIdx,
+      LayoutTable.lookup layouts containerTy.layoutIdx
+    with
+    | false, .some { fields := .array _ _, fieldLayouts := flIdx :: _, .. } =>
+      .some { kind := ek, layoutIdx := flIdx }
+    | _, _ => .some (resolveSliceElemTy localDecls layouts .none ek)
+  | _ => .none
+
+/--
+Element `Ty` of the slice or `str` behind a fat pointer or reference type
+`ptrTy` (`&[T]`, `&mut [T]`, `*const [T]`, `*mut [T]`, `&str`, `&mut str`,
+`*const str`, `*mut str`), or `.none` for every other type, including thin
+pointers and `dyn` trait objects.
+
+Reference (The Rust Reference 1.98.0, "Array layout", "Slice layout", and "str layout"):
+<https://doc.rust-lang.org/1.98.0/reference/type-layout.html#array-layout>
+<https://doc.rust-lang.org/1.98.0/reference/type-layout.html#slice-layout>
+<https://doc.rust-lang.org/1.98.0/reference/type-layout.html#str-layout>
+
+> "An array of [T; N] has a size of size_of::<T>() * N and the same alignment of T. Arrays are laid out so that the zero-based nth element of the array is offset from the start of the array by n * size_of::<T>() bytes."
+>
+> "Slices have the same layout as the section of the array they slice."
+>
+> "String slices are a UTF-8 representation of characters that have the same layout as slices of type [u8]."
+
+The element `Ty` comes from `resolveSliceElemTy` with `ptrTy` as the preferred
+source of the element layout, and is `u8` for `str`.
+-/
+@[reducible]
+def fatPtrElemTy?
+    (localDecls : List LocalDecl)
+    (layouts : LayoutTable)
+    (ptrTy : Ty) :
+    Option Ty :=
+  match ptrTy.kind with
+  | .ref _ (.slice ek) | .rawPtr _ (.slice ek) =>
+    .some (resolveSliceElemTy localDecls layouts (.some ptrTy) ek)
+  | .ref _ .str | .rawPtr _ .str =>
+    .some { kind := .uint .u8, layoutIdx := synthKindLayoutIdx layouts (.uint .u8) }
+  | _ => .none
+
+/--
+Pointee `Ty` of a thin pointer or reference type `ptrTy`, or `.none` when
+`ptrTy` is not a pointer or reference, or its pointee is a slice, `str`, or
+`dyn` trait object (whose pointers are fat).
+
+The pointee is resolved as the `.deref` step of `resolveProjectedTyResolved`:
+through a declaration of the same kind, then the pointee layout index the
+capture records on the pointer's own layout entry, and otherwise an unresolved
+index (`synthKindLayoutIdx`). It is therefore never
+`{ kind := pointee, layoutIdx := 0 }` for an ADT, and `tyByteSize` on the result
+returns `.none` rather than the size of `layouts.entries[0]` when the pointee
+layout is unknown.
+-/
+@[reducible]
+def thinPtrPointeeTy?
+    (localDecls : List LocalDecl)
+    (layouts : LayoutTable)
+    (ptrTy : Ty) :
+    Option Ty :=
+  match ptrTy.kind with
+  | .ref _ pointee | .rawPtr _ pointee =>
+    match pointee with
+    | .slice _ | .str | .dynamic _ => .none
+    | _ => resolveProjectedTyResolved localDecls layouts ptrTy (.deref :: .nil)
+  | _ => .none
+
+/--
+Element `Ty` of the slice produced by an array-to-slice unsizing coercion to
+`targetTy` (`&[T]`, `&mut [T]`, `*const [T]`, or `*mut [T]`) from an operand of
+optional type `srcTyOpt` (a pointer or reference to `[T; N]`), or `.none` when
+`targetTy` is not a slice pointer or reference.
+
+Reference (The Rust Reference 1.98.0, "Array layout", "Slice layout", and "str layout"):
+<https://doc.rust-lang.org/1.98.0/reference/type-layout.html#array-layout>
+<https://doc.rust-lang.org/1.98.0/reference/type-layout.html#slice-layout>
+<https://doc.rust-lang.org/1.98.0/reference/type-layout.html#str-layout>
+
+> "An array of [T; N] has a size of size_of::<T>() * N and the same alignment of T. Arrays are laid out so that the zero-based nth element of the array is offset from the start of the array by n * size_of::<T>() bytes."
+>
+> "Slices have the same layout as the section of the array they slice."
+>
+> "String slices are a UTF-8 representation of characters that have the same layout as slices of type [u8]."
+
+The slice and the source array have the same element type, so the element
+layout is taken from the target fat pointer's layout entry, then from the source
+array's layout entry (reached through the source pointer), and otherwise from
+`resolveSliceElemTy`. These lookups are capture-supplied facts; an unknown
+element layout stays unresolved.
+-/
+@[reducible]
+def unsizeSliceElemTy?
+    (localDecls : List LocalDecl)
+    (layouts : LayoutTable)
+    (srcTyOpt : Option Ty)
+    (targetTy : Ty) :
+    Option Ty :=
+  match targetTy.kind with
+  | .ref _ (.slice dstElem) | .rawPtr _ (.slice dstElem) =>
+    match slicePtrElemLayoutIdx? layouts targetTy with
+    | .some flIdx => .some { kind := dstElem, layoutIdx := flIdx }
+    | .none =>
+      let srcArrayTyOpt : Option Ty :=
+        match srcTyOpt with
+        | .some srcTy => thinPtrPointeeTy? localDecls layouts srcTy
+        | .none => .none
+      match srcArrayTyOpt with
+      | .some { kind := .array srcElem srcLen, layoutIdx := arrIdx } =>
+        match rigidTyEq srcElem dstElem with
+        | true =>
+          sliceOrArrayElemTy?
+            localDecls
+            layouts
+            { kind := .array srcElem srcLen, layoutIdx := arrIdx }
+        | false => .some (resolveSliceElemTy localDecls layouts .none dstElem)
+      | _ => .some (resolveSliceElemTy localDecls layouts .none dstElem)
+  | _ => .none
 
 /--
 Validate that runtime `Value` `v` satisfies the bit-level validity invariant of
@@ -13214,6 +13513,121 @@ def writePlaceValue
       | .none => .ub
 
 /--
+Decide whether the typed store `*p = val` (`dst = { local_ := p, projection :=
+.deref :: restProj }` with `stripTransparentProjections restProj = []`) is a
+store of `0` bytes through a thin pointer that has no stack
+borrow entry, that is, a pointer into a global allocation or outside every
+known allocation. `writePlaceValue` faults with `.ub` for every such pointer
+because it only models stores into stack locals; `evalStmt` consults this
+predicate for exactly those stores and, when it holds, steps without changing
+any local or memory.
+
+The predicate holds only when all of the following do:
+- the pointer value has the target pointer width and no entry in `borrows`;
+- the stored place has a known type whose `tyByteSize` is `0` (an unknown size
+  and every non-zero size fail);
+- `val` is valid for that type (`validateValueForTy?`);
+- the pointer is non-null and aligned for that type (`checkDerefAlign`);
+- when the pointer addresses a global allocation in `globals`, the allocation
+  is sufficiently aligned (`checkGlobalAllocAlign`) and the offset does not
+  exceed the allocation's length.
+
+Reference (The Rust Reference 1.98.0, "Behavior considered undefined — Mutating immutable bytes"):
+<https://doc.rust-lang.org/1.98.0/reference/behavior-considered-undefined.html>
+
+> "Mutating immutable bytes. All bytes reachable through a const-promoted expression are immutable, as well as bytes reachable through borrows in static and const initializers that have been lifetime-extended to 'static. The bytes owned by an immutable binding or immutable static are immutable, unless those bytes are part of an UnsafeCell<U>.
+>
+> Moreover, the bytes pointed to by a shared reference, including transitively through other references (both shared and mutable) and Boxes, are immutable; transitivity includes those references stored in fields of compound types.
+>
+> A mutation is any write of more than 0 bytes which overlaps with any of the relevant bytes (even if that write does not change the memory contents)."
+
+Reference (The Rust Reference 1.98.0, "Behavior considered undefined — Dangling pointers" and "Invalid values"):
+<https://doc.rust-lang.org/1.98.0/reference/behavior-considered-undefined.html#dangling-pointers>
+<https://doc.rust-lang.org/1.98.0/reference/behavior-considered-undefined.html#invalid-values>
+
+> "A reference/pointer is “dangling” if not all of the bytes it points to are part of the same live allocation (so in particular they all have to be part of some allocation)."
+>
+> "If the size is 0, then the pointer is trivially never “dangling” (even if it is a null pointer)."
+>
+> "A reference or Box<T> must be aligned and non-null, it cannot be dangling, and it must point to a valid value (in case of dynamically sized types, using the actual dynamic type of the pointee as determined by the metadata). Note that the last point (about pointing to a valid value) remains a subject of some debate."
+
+Reference (The Rust Reference 1.98.0, "Behavior considered undefined"):
+<https://doc.rust-lang.org/1.98.0/reference/behavior-considered-undefined.html>
+
+> "Accessing (loading from or storing to) a place that is dangling or based on
+> a misaligned pointer."
+
+Justification: a store is undefined when its place is dangling or based on a
+misaligned pointer (last passage). A place of `0` bytes is never dangling
+(second group, second passage), so only alignment remains, which the predicate
+checks. A store of `0` bytes is not a mutation (first passage, last sentence),
+so it is permitted even when the bytes around the pointer are immutable, and it
+changes no byte, which is why the caller leaves memory unchanged. Because no
+byte is accessed, the store performs no Tree Borrows access either, and the
+pointer has no borrow entry to update.
+
+Modeling choices, stricter than the quoted rules: the pointer must be non-null
+although a `0`-byte place is not dangling even at a null pointer; a pointer into
+a global allocation must stay within `[0, length]` of it; stores through a
+projected sub-place (`(*p).f`, `(*p)[i]`) and through slice fat pointers are not
+accepted and keep faulting; and alignment of a pointer outside every known
+allocation is checked on `offsetBytes` alone, which equals the address check for
+the provenance-free pointer encoding `allocId * 65536 + offsetBytes` and
+alignments dividing `65536`.
+-/
+def zeroSizedNonBorrowDerefWriteOk
+    (locals : List LocalSlot)
+    (borrows : List BorrowEntry)
+    (globals : List CapturedAllocation)
+    (dst : Place)
+    (val : Value)
+    (localDecls : List LocalDecl)
+    (layouts : LayoutTable) :
+    Bool :=
+  match dst.projection with
+  | .deref :: restProj =>
+    match stripTransparentProjections restProj, get? locals dst.local_ with
+    | .nil, .some (.init (.ptr ptrVal ptrSz)) =>
+      match lookupBorrow borrows ptrVal.tag, placeTyResolved localDecls layouts dst with
+      | .none, .some accessedTy =>
+        match tyByteSize localDecls layouts accessedTy with
+        | .some accessedBytes =>
+          let allocOk : Bool :=
+            match lookupGlobalAlloc globals ptrVal.allocId with
+            | .some alloc =>
+              Bool.and
+                (checkGlobalAllocAlign
+                  localDecls
+                  layouts
+                  (.some accessedTy)
+                  alloc
+                  ptrVal.offsetBytes)
+                (Nat.ble ptrVal.offsetBytes (length alloc.bytes))
+            | .none => true
+          Bool.and
+            (Nat.beq accessedBytes 0)
+            (Bool.and
+              (Nat.beq ptrSz (layoutPointerBytes layouts))
+              (Bool.and
+                (validateValueForTy? layouts (.some accessedTy) val)
+                (Bool.and
+                  (Bool.not
+                    (Bool.and
+                      (Nat.beq ptrVal.allocId 0)
+                      (Nat.beq ptrVal.offsetBytes 0)))
+                  (Bool.and
+                    (checkDerefAlign
+                      localDecls
+                      layouts
+                      (.some accessedTy)
+                      ptrVal.offsetBytes)
+                    allocOk))))
+        | .none => false
+      | _, _ => false
+    | _, _ => false
+  | _ => false
+
+/--
 Write `val` to `dst` in `locals` while checking active function-entry lifetime
 protectors `activeProtectors` (`hasProtectedWriteConflict`).
 
@@ -15116,6 +15530,78 @@ or `*mut [T; N]`, or provenance-less `Value.scalar sc` of type `*const [T; N]` /
 Faults with `.ub` if `op` does not evaluate to a pointer of width `ptrBytes`,
 if `targetTy` is a reference whose borrow tag is `.disabled` (or provenance-less
 scalar), or if source and target types are incompatible for slice unsizing.
+
+When the pointer has no stack borrow entry, the produced slice pointer is
+checked against the global allocation it points into, or as a pointer outside
+every known allocation:
+
+- The element size is `tyByteSize` of the element `Ty` resolved by
+  `unsizeSliceElemTy?`. An unknown element size faults with `.ub`.
+- A raw slice pointer target (`*const [T]` / `*mut [T]`) is not a reference, so
+  neither immutability of the allocation nor alignment is required. Into a
+  global allocation its `N * size_of::<T>()` bytes must still lie inside the
+  allocation; outside every known allocation the cast is accepted.
+- A reference target (`&[T]` / `&mut [T]`) into a global allocation must be
+  aligned for `T` (`checkDerefAlign` and `checkGlobalAllocAlign`) with its
+  `N * size_of::<T>()` bytes inside the allocation, and `&mut [T]` into an
+  immutable allocation is accepted only when that byte count is `0`. Outside
+  every known allocation a reference is accepted only when the byte count is
+  `0` and the pointer is non-null and aligned.
+- When the operand type is unknown, the length is the number of whole elements
+  remaining in the global allocation, which requires a non-zero element size;
+  `&mut [T]` into an immutable allocation then requires that count to be `0`.
+
+Reference (The Rust Reference 1.98.0, "Behavior considered undefined — Mutating immutable bytes"):
+<https://doc.rust-lang.org/1.98.0/reference/behavior-considered-undefined.html>
+
+> "Mutating immutable bytes. All bytes reachable through a const-promoted expression are immutable, as well as bytes reachable through borrows in static and const initializers that have been lifetime-extended to 'static. The bytes owned by an immutable binding or immutable static are immutable, unless those bytes are part of an UnsafeCell<U>.
+>
+> Moreover, the bytes pointed to by a shared reference, including transitively through other references (both shared and mutable) and Boxes, are immutable; transitivity includes those references stored in fields of compound types.
+>
+> A mutation is any write of more than 0 bytes which overlaps with any of the relevant bytes (even if that write does not change the memory contents)."
+
+Reference (The Rust Reference 1.98.0, "Behavior considered undefined — Dangling pointers" and "Invalid values"):
+<https://doc.rust-lang.org/1.98.0/reference/behavior-considered-undefined.html#dangling-pointers>
+<https://doc.rust-lang.org/1.98.0/reference/behavior-considered-undefined.html#invalid-values>
+
+> "A reference/pointer is “dangling” if not all of the bytes it points to are part of the same live allocation (so in particular they all have to be part of some allocation)."
+>
+> "If the size is 0, then the pointer is trivially never “dangling” (even if it is a null pointer)."
+>
+> "A reference or Box<T> must be aligned and non-null, it cannot be dangling, and it must point to a valid value (in case of dynamically sized types, using the actual dynamic type of the pointee as determined by the metadata). Note that the last point (about pointing to a valid value) remains a subject of some debate."
+
+Reference (`library/core/src/slice/raw.rs` at commit `14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/slice/raw.rs#L148-L159>
+
+> "/// Behavior is undefined if any of the following conditions are violated:
+> ///
+> /// * `data` must be non-null, [valid] for both reads and writes for `len * size_of::<T>()` many bytes,
+> ///   and it must be properly aligned. This means in particular:
+> ///
+> ///     * The entire memory range of this slice must be contained within a single allocation!
+> ///       Slices can never span across multiple allocations.
+> ///     * `data` must be non-null and aligned even for zero-length slices or slices of ZSTs. One
+> ///       reason for this is that enum layout optimizations may rely on references
+> ///       (including slices of any length) being aligned and non-null to distinguish
+> ///       them from other data. You can obtain a pointer that is usable as `data`
+> ///       for zero-length slices using [`NonNull::dangling()`]."
+
+Justification: by the second and third groups of passages a slice reference
+must be non-null and aligned for every length and must not be dangling, and a
+pointer to `0` bytes is never dangling. Hence a reference to `0` bytes needs
+only non-nullness and alignment, while a reference to more bytes needs all of
+them inside one allocation. By the first passage only a write of more than `0`
+bytes mutates immutable bytes, so a `&mut [T]` covering `0` bytes of an
+immutable allocation permits no such mutation.
+
+Modeling choices, stricter than the quoted rules: creating `&mut [T]` over a
+non-empty range of an immutable allocation faults here, before any write; the
+in-bounds requirement is kept for raw slice pointers into a global allocation;
+and a stack borrow entry keeps the pre-existing permission and backing-array
+checks. Alignment of a pointer outside every known allocation is checked on
+`offsetBytes` alone, which equals the address check for the provenance-free
+pointer encoding `allocId * 65536 + offsetBytes` and alignments dividing
+`65536`; this is an assumption of the pointer model, not a Rust guarantee.
 -/
 def evalUnsizeCoercion
     (locals : List LocalSlot)
@@ -15143,6 +15629,14 @@ def evalUnsizeCoercion
         | .ref _ (.slice _) => true
         | .rawPtr _ (.slice _) => true
         | _ => false
+      let isTargetMutRefSlice :=
+        match targetTy.kind with
+        | .ref .mut (.slice _) => true
+        | _ => false
+      let isTargetRawSlicePtr :=
+        match targetTy.kind with
+        | .rawPtr _ (.slice _) => true
+        | _ => false
       let borrowValid :=
         match isTargetSlicePtr with
         | false => true
@@ -15161,41 +15655,64 @@ def evalUnsizeCoercion
             let stackTargetValid :=
               match lookupBorrow mem.borrows ptrVal.tag with
               | .none =>
+                let elemTyOpt : Option Ty :=
+                  unsizeSliceElemTy? localDecls layouts (.some srcTy) targetTy
+                let elemSzOpt : Option Nat :=
+                  match elemTyOpt with
+                  | .some elemTy => tyByteSize localDecls layouts elemTy
+                  | .none => .none
                 match lookupGlobalAlloc mem.globals ptrVal.allocId with
                 | .some alloc =>
-                  let mutOk :=
-                    match isTargetMutSlicePtr, alloc.mutability with
-                    | true, .not => false
-                    | _, _ => true
-                  let elemSz :=
-                    match targetTy.kind with
-                    | .ref _ (.slice dstElem) =>
-                      match tyByteSize localDecls layouts { kind := dstElem, layoutIdx := unresolvedLayoutIdx layouts } with
-                      | .some sz => sz
-                      | .none => 1
-                    | .rawPtr _ (.slice dstElem) =>
-                      match tyByteSize localDecls layouts { kind := dstElem, layoutIdx := unresolvedLayoutIdx layouts } with
-                      | .some sz => sz
-                      | .none => 1
-                    | _ => 1
-                  let alignedOk :=
-                    match byteOffsetToElemIdx? ptrVal.offsetBytes elemSz with
-                    | .some _ => true
-                    | .none => false
-                  Bool.and
-                    mutOk
-                    (Bool.and
-                      alignedOk
-                      (Nat.ble
-                        (Nat.add ptrVal.offsetBytes (Nat.mul n elemSz))
-                        (length alloc.bytes)))
-                | .none =>
-                  match Nat.beq ptrVal.allocId 0 with
-                  | true =>
+                  match elemTyOpt, elemSzOpt with
+                  | .some elemTy, .some elemSz =>
+                    let totalBytes := Nat.mul n elemSz
+                    let mutOk :=
+                      match isTargetMutRefSlice, alloc.mutability with
+                      | true, .not => Nat.beq totalBytes 0
+                      | _, _ => true
+                    let alignedOk :=
+                      match isTargetRawSlicePtr with
+                      | true => true
+                      | false =>
+                        Bool.and
+                          (checkDerefAlign
+                            localDecls
+                            layouts
+                            (.some elemTy)
+                            ptrVal.offsetBytes)
+                          (checkGlobalAllocAlign
+                            localDecls
+                            layouts
+                            (.some elemTy)
+                            alloc
+                            ptrVal.offsetBytes)
                     Bool.and
-                      (Bool.not (Nat.beq ptrVal.offsetBytes 0))
-                      (Nat.beq n 0)
-                  | false => true
+                      mutOk
+                      (Bool.and
+                        alignedOk
+                        (Nat.ble
+                          (Nat.add ptrVal.offsetBytes totalBytes)
+                          (length alloc.bytes)))
+                  | _, _ => false
+                | .none =>
+                  match isTargetRawSlicePtr with
+                  | true => true
+                  | false =>
+                    match elemTyOpt, elemSzOpt with
+                    | .some elemTy, .some elemSz =>
+                      Bool.and
+                        (Nat.beq (Nat.mul n elemSz) 0)
+                        (Bool.and
+                          (Bool.not
+                            (Bool.and
+                              (Nat.beq ptrVal.allocId 0)
+                              (Nat.beq ptrVal.offsetBytes 0)))
+                          (checkDerefAlign
+                            localDecls
+                            layouts
+                            (.some elemTy)
+                            ptrVal.offsetBytes))
+                    | _, _ => false
               | .some entry =>
                 let rootValOpt : Option Value :=
                   match activeFrameSlot? locals' mem.callStack entry.targetFrameDepth entry.targetLocal with
@@ -15316,38 +15833,54 @@ def evalUnsizeCoercion
           | .none =>
             match lookupGlobalAlloc mem.globals ptrVal.allocId with
             | .some alloc =>
-              let mutOk :=
-                match isTargetMutSlicePtr, alloc.mutability with
-                | true, .not => false
-                | _, _ => true
-              let dstElemOpt : Option RigidTy :=
-                match targetTy.kind with
-                | .ref _ (.slice dstElem) => .some dstElem
-                | .rawPtr _ (.slice dstElem) => .some dstElem
-                | _ => .none
-              match Bool.and mutOk (Nat.ble ptrVal.offsetBytes (length alloc.bytes)), dstElemOpt with
-              | true, .some dstElem =>
-                let elemSz :=
-                  match tyByteSize localDecls layouts { kind := dstElem, layoutIdx := unresolvedLayoutIdx layouts } with
-                  | .some n => n
-                  | .none => 1
-                let remBytes := Nat.sub (length alloc.bytes) ptrVal.offsetBytes
-                match Nat.beq elemSz 0 with
-                | true => .ub
-                | false =>
-                  match
-                    byteOffsetToElemIdx? ptrVal.offsetBytes elemSz,
-                    byteOffsetToElemIdx? remBytes elemSz
-                  with
-                  | .some _, .some elemCount =>
-                    .ok
-                      (.aggregate 0
-                        (.ptr ptrVal sz ::
-                          .scalar ⟨elemCount, ptrBytes⟩ ::
-                          .nil))
-                      locals'
-                      mem
-                  | _, _ => .ub
+              match
+                Nat.ble ptrVal.offsetBytes (length alloc.bytes),
+                unsizeSliceElemTy? localDecls layouts .none targetTy
+              with
+              | true, .some elemTy =>
+                match tyByteSize localDecls layouts elemTy with
+                | .none => .ub
+                | .some elemSz =>
+                  let remBytes := Nat.sub (length alloc.bytes) ptrVal.offsetBytes
+                  match Nat.beq elemSz 0 with
+                  | true => .ub
+                  | false =>
+                    let alignedOk :=
+                      match isTargetRawSlicePtr with
+                      | true =>
+                        match byteOffsetToElemIdx? ptrVal.offsetBytes elemSz with
+                        | .some _ => true
+                        | .none => false
+                      | false =>
+                        Bool.and
+                          (checkDerefAlign
+                            localDecls
+                            layouts
+                            (.some elemTy)
+                            ptrVal.offsetBytes)
+                          (checkGlobalAllocAlign
+                            localDecls
+                            layouts
+                            (.some elemTy)
+                            alloc
+                            ptrVal.offsetBytes)
+                    match alignedOk, byteOffsetToElemIdx? remBytes elemSz with
+                    | true, .some elemCount =>
+                      let mutOk :=
+                        match isTargetMutRefSlice, alloc.mutability with
+                        | true, .not => Nat.beq elemCount 0
+                        | _, _ => true
+                      match mutOk with
+                      | true =>
+                        .ok
+                          (.aggregate 0
+                            (.ptr ptrVal sz ::
+                              .scalar ⟨elemCount, ptrBytes⟩ ::
+                              .nil))
+                          locals'
+                          mem
+                      | false => .ub
+                    | _, _ => .ub
               | _, _ => .ub
             | .none => .ub
   | .ok (.scalar sc) locals' =>
@@ -15801,14 +16334,95 @@ def evalFnPtrToPtr
   | .ok _ _ => .ub
 
 /--
+`true` when `s` is byte-equal (`stringEq`) to some element of `names`.
+-/
+@[reducible]
+def stringIsAnyOf (s : String) : List String → Bool
+  | .nil => false
+  | name :: rest =>
+    match stringEq s name with
+    | true => true
+    | false => stringIsAnyOf s rest
+
+/--
+`true` when `defPath` names the standard library atomic wrapper
+`core::sync::atomic::Atomic` (or its `std::sync::atomic` re-export path), or one
+of the atomic type names `AtomicBool`, `AtomicI8` ... `AtomicUsize`, `AtomicPtr`
+under either path.
+
+Reference (The Rust Reference 1.98.0, "Interior mutability"):
+<https://doc.rust-lang.org/1.98.0/reference/interior-mutability.html>
+
+> "std::cell::UnsafeCell<T> type is the only allowed way to disable this requirement. When UnsafeCell<T> is immutably aliased, it is still safe to mutate, or obtain a mutable reference to, the T it contains."
+>
+> "Other types with interior mutability can be created by using UnsafeCell<T> as a field. The standard library provides a variety of types that provide safe interior mutability APIs."
+>
+> "The std::sync::atomic module contains types that wrap a value that is only accessed with atomic operations, allowing the value to be shared and mutated across threads."
+
+Reference (`library/core/src/sync/atomic.rs` at commit `14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/sync/atomic.rs#L364-L368>
+
+> "#[repr(C)]
+> #[rustc_diagnostic_item = "Atomic"]
+> pub struct Atomic<T: AtomicPrimitive> {
+>     v: UnsafeCell<T::Storage>,
+> }"
+
+Correspondence: `Atomic<T>` has the field `v: UnsafeCell<T::Storage>` (second
+quotation), and a type with an `UnsafeCell<T>` field has interior mutability
+(first quotation, second passage), so it is `!Freeze`. `rigidTyIsFreeze` needs
+the name because `RigidTy.adt` carries the generic arguments and not the field
+types: recursion on the argument of `Atomic<u32>` alone would find no
+`UnsafeCell`.
+
+At the pinned commit `AtomicBool`, `AtomicPtr<T>`, and the integer atomics are
+type aliases of `Atomic<_>`, so a captured `RigidTy.adt` names `Atomic`. The
+per-type names are listed as a defensive modeling choice for captures that
+print an alias or a pre-generic definition; classifying a type as `!Freeze` only
+weakens what a shared borrow may assume about it.
+-/
+@[reducible]
+def isAtomicCellDefPath (defPath : DefPath) : Bool :=
+  stringIsAnyOf
+    defPath
+    ("core::sync::atomic::Atomic" ::
+      "std::sync::atomic::Atomic" ::
+      "core::sync::atomic::AtomicBool" ::
+      "std::sync::atomic::AtomicBool" ::
+      "core::sync::atomic::AtomicI8" ::
+      "std::sync::atomic::AtomicI8" ::
+      "core::sync::atomic::AtomicI16" ::
+      "std::sync::atomic::AtomicI16" ::
+      "core::sync::atomic::AtomicI32" ::
+      "std::sync::atomic::AtomicI32" ::
+      "core::sync::atomic::AtomicI64" ::
+      "std::sync::atomic::AtomicI64" ::
+      "core::sync::atomic::AtomicIsize" ::
+      "std::sync::atomic::AtomicIsize" ::
+      "core::sync::atomic::AtomicU8" ::
+      "std::sync::atomic::AtomicU8" ::
+      "core::sync::atomic::AtomicU16" ::
+      "std::sync::atomic::AtomicU16" ::
+      "core::sync::atomic::AtomicU32" ::
+      "std::sync::atomic::AtomicU32" ::
+      "core::sync::atomic::AtomicU64" ::
+      "std::sync::atomic::AtomicU64" ::
+      "core::sync::atomic::AtomicUsize" ::
+      "std::sync::atomic::AtomicUsize" ::
+      "core::sync::atomic::AtomicPtr" ::
+      "std::sync::atomic::AtomicPtr" ::
+      .nil)
+
+/--
 Determine whether a monomorphized `RigidTy` is `Freeze` (contains no
 `UnsafeCell` interior mutability or raw pointer), using structural recursion
 with `fuel`.
 
 Returns `false` (`!Freeze`) for `.rawPtr`, for `core::cell::UnsafeCell` /
-`std::cell::UnsafeCell`, and for any `.adt`, `.tuple`, `.array`, or `.slice`
-whose type arguments or element types contain a `!Freeze` component; returns
-`true` (`Freeze`) otherwise.
+`std::cell::UnsafeCell`, for the standard library atomic types
+(`isAtomicCellDefPath`, which wrap an `UnsafeCell` field), and for any `.adt`,
+`.tuple`, `.array`, or `.slice` whose type arguments or element types contain a
+`!Freeze` component; returns `true` (`Freeze`) otherwise.
 Modeling choice: Because `RigidTy.adt` carries generic `args` rather than full
 field declarations, `rigidTyIsFreeze` recurses structurally on `args` and also
 classifies `.rawPtr` as `!Freeze` so raw-pointer wrapper cells (such as `Cell`
@@ -15860,12 +16474,15 @@ def rigidTyIsFreeze : Nat → RigidTy → Bool
       with
       | true => false
       | false =>
-        match args with
-        | .nil => true
-        | arg :: restArgs =>
-          Bool.and
-            (rigidTyIsFreeze fuel arg)
-            (rigidTyIsFreeze fuel (.tuple restArgs))
+        match isAtomicCellDefPath defPath with
+        | true => false
+        | false =>
+          match args with
+          | .nil => true
+          | arg :: restArgs =>
+            Bool.and
+              (rigidTyIsFreeze fuel arg)
+              (rigidTyIsFreeze fuel (.tuple restArgs))
   | .succ fuel, .tuple fields =>
     match fields with
     | .nil => true
@@ -17376,6 +17993,82 @@ Supports:
 3. Element/field borrows (`&(*s)[i]` or `&(*s)[i].field` when `restProj` begins
    with `.index` or `.constantIndex`), checking `idx < lenSc.bits` and returning
    a thin pointer `.ptr { allocId := mem.nextTag, offsetBytes := 0 } ptrBytes`.
+
+When `parentPtr` has no stack borrow entry it points into a global allocation or
+outside every known allocation, and no new borrow tag is minted:
+
+- The element size is `tyByteSize` of the element `Ty` of `pointeeTyOpt`
+  (`sliceOrArrayElemTy?`); an unknown size faults with `.ub`. A call without a
+  slice, array, or `str` pointee type keeps the untyped stride guess from
+  `layouts.entries[0]` and carries no alignment requirement.
+- `checkPerm = false` identifies a raw pointer parent (`*const [T]` /
+  `*mut [T]` in `evalRvalueRawPtr`), written `rawPtrMode` below: the place is
+  computed through a raw pointer, so neither reference alignment nor
+  immutability of the allocation is required.
+- Into a global allocation, the parent's `len * size_of::<T>()` bytes must lie
+  inside the allocation, and a non-raw parent must be aligned for `T`
+  (`checkDerefAlign` and `checkGlobalAllocAlign`). A mutable borrow of an
+  immutable allocation is accepted only when the borrowed range has `0` bytes:
+  `len * size_of::<T>()` for the whole slice, `subLen * size_of::<T>()` for a
+  subslice, and `size_of::<T>()` for one element.
+- Outside every known allocation, a shared or mutable borrow is accepted only
+  when `len * size_of::<T>()` is `0`, the pointer is non-null, and a non-raw
+  parent is aligned for `T`; subslice and element projections must still be in
+  bounds of `len`, and the result keeps the parent pointer because every element
+  offset is `0` bytes.
+
+Reference (The Rust Reference 1.98.0, "Behavior considered undefined — Mutating immutable bytes"):
+<https://doc.rust-lang.org/1.98.0/reference/behavior-considered-undefined.html>
+
+> "Mutating immutable bytes. All bytes reachable through a const-promoted expression are immutable, as well as bytes reachable through borrows in static and const initializers that have been lifetime-extended to 'static. The bytes owned by an immutable binding or immutable static are immutable, unless those bytes are part of an UnsafeCell<U>.
+>
+> Moreover, the bytes pointed to by a shared reference, including transitively through other references (both shared and mutable) and Boxes, are immutable; transitivity includes those references stored in fields of compound types.
+>
+> A mutation is any write of more than 0 bytes which overlaps with any of the relevant bytes (even if that write does not change the memory contents)."
+
+Reference (The Rust Reference 1.98.0, "Behavior considered undefined — Dangling pointers" and "Invalid values"):
+<https://doc.rust-lang.org/1.98.0/reference/behavior-considered-undefined.html#dangling-pointers>
+<https://doc.rust-lang.org/1.98.0/reference/behavior-considered-undefined.html#invalid-values>
+
+> "A reference/pointer is “dangling” if not all of the bytes it points to are part of the same live allocation (so in particular they all have to be part of some allocation)."
+>
+> "If the size is 0, then the pointer is trivially never “dangling” (even if it is a null pointer)."
+>
+> "A reference or Box<T> must be aligned and non-null, it cannot be dangling, and it must point to a valid value (in case of dynamically sized types, using the actual dynamic type of the pointee as determined by the metadata). Note that the last point (about pointing to a valid value) remains a subject of some debate."
+
+Reference (`library/core/src/slice/raw.rs` at commit `14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/slice/raw.rs#L148-L159>
+
+> "/// Behavior is undefined if any of the following conditions are violated:
+> ///
+> /// * `data` must be non-null, [valid] for both reads and writes for `len * size_of::<T>()` many bytes,
+> ///   and it must be properly aligned. This means in particular:
+> ///
+> ///     * The entire memory range of this slice must be contained within a single allocation!
+> ///       Slices can never span across multiple allocations.
+> ///     * `data` must be non-null and aligned even for zero-length slices or slices of ZSTs. One
+> ///       reason for this is that enum layout optimizations may rely on references
+> ///       (including slices of any length) being aligned and non-null to distinguish
+> ///       them from other data. You can obtain a pointer that is usable as `data`
+> ///       for zero-length slices using [`NonNull::dangling()`]."
+
+Justification: by the second and third groups of passages a slice reference
+must be non-null and aligned whatever its length and must not be dangling, and
+a pointer to `0` bytes is never dangling; so a slice of `0` bytes may be
+reborrowed, shared or mutably, from a non-null aligned pointer outside every
+allocation. By the first passage only a write of more than `0` bytes mutates
+immutable bytes, so a mutable borrow of `0` bytes of an immutable allocation
+permits no such mutation.
+
+Modeling choices, stricter than the quoted rules: a mutable borrow of a
+non-empty range of an immutable allocation faults when it is created, before
+any write; the range charged to a subslice or element borrow is the borrowed
+sub-range, on the ground that a parent `&mut [T]` covering more bytes of an
+immutable allocation was already rejected when it was created or retagged; and
+alignment of a pointer outside every known allocation is checked on
+`offsetBytes` alone, which equals the address check for the provenance-free
+pointer encoding `allocId * 65536 + offsetBytes` and alignments dividing
+`65536`.
 -/
 def evalSliceFatPtrDerefBorrow
     (locals : List LocalSlot)
@@ -17654,14 +18347,16 @@ def evalSliceFatPtrDerefBorrow
                       mem'
               | _ => .ub
       | .none =>
-        match lookupGlobalAlloc mem.globals parentPtr.allocId with
-        | .some alloc =>
-          let elemKind : RigidTy :=
-            match pointeeTyOpt with
-            | .some { kind := .slice ek, .. } => ek
-            | .some { kind := .array ek _, .. } => ek
-            | .some { kind := .str, .. } => .uint .u8
-            | _ =>
+        let rawPtrMode : Bool := Bool.not checkPerm
+        let typedElemTyOpt : Option Ty :=
+          match pointeeTyOpt with
+          | .some pointeeTy => sliceOrArrayElemTy? localDecls layouts pointeeTy
+          | .none => .none
+        let elemTy : Ty :=
+          match typedElemTyOpt with
+          | .some typedElemTy => typedElemTy
+          | .none =>
+            let untypedKind : RigidTy :=
               match LayoutTable.lookup layouts 0 with
               | .some l =>
                 match l.fields with
@@ -17669,109 +18364,216 @@ def evalSliceFatPtrDerefBorrow
                 | .array stride _ => uintRigidTyOfStride stride.bytes
                 | _ => .uint .u8
               | .none => .uint .u8
-          let elemIdx :=
-            match pointeeTyOpt with
-            | .some { layoutIdx := pIdx, .. } =>
-              match LayoutTable.lookup layouts pIdx with
-              | .some { fieldLayouts := flIdx :: _, .. } => flIdx
-              | _ => unresolvedLayoutIdx layouts
-            | .none => unresolvedLayoutIdx layouts
-          let elemSz :=
-            match tyByteSize .nil layouts { kind := elemKind, layoutIdx := elemIdx } with
-            | .some n => n
-            | .none => 1
-          let mutOk :=
-            match isMut, alloc.mutability with
-            | true, .not => false
-            | _, _ => true
-          let sliceInBounds :=
-            Nat.ble
-              (Nat.add parentPtr.offsetBytes (Nat.mul lenSc.bits elemSz))
-              (length alloc.bytes)
-          match Bool.and mutOk sliceInBounds with
-          | false => .ub
-          | true =>
-            match resolvedRest with
-            | .nil =>
-              .ok
-                (.aggregate 0
-                  (.ptr parentPtr ptrBytes :: .scalar ⟨lenSc.bits, ptrBytes⟩ :: .nil))
-                locals
-                mem
-            | .subslice fromIdx toIdx fromEnd :: .nil =>
-              match Nat.ble toIdx lenSc.bits with
-              | false => .ub
-              | true =>
-                let endIdx :=
-                  match fromEnd with
-                  | true => Nat.sub lenSc.bits toIdx
-                  | false => toIdx
-                match Nat.ble fromIdx endIdx with
+            { kind := untypedKind, layoutIdx := unresolvedLayoutIdx layouts }
+        match tyByteSize localDecls layouts elemTy with
+        | .none => .ub
+        | .some elemSz =>
+          match lookupGlobalAlloc mem.globals parentPtr.allocId with
+          | .some alloc =>
+            let alignOk : Bool :=
+              match rawPtrMode with
+              | true => true
+              | false =>
+                Bool.and
+                  (checkDerefAlign
+                    localDecls
+                    layouts
+                    typedElemTyOpt
+                    parentPtr.offsetBytes)
+                  (checkGlobalAllocAlign
+                    localDecls
+                    layouts
+                    typedElemTyOpt
+                    alloc
+                    parentPtr.offsetBytes)
+            let mutOk (accessedBytes : Nat) : Bool :=
+              match rawPtrMode with
+              | true => true
+              | false =>
+                match isMut, alloc.mutability with
+                | true, .not => Nat.beq accessedBytes 0
+                | _, _ => true
+            let sliceInBounds :=
+              Nat.ble
+                (Nat.add parentPtr.offsetBytes (Nat.mul lenSc.bits elemSz))
+                (length alloc.bytes)
+            match Bool.and alignOk sliceInBounds with
+            | false => .ub
+            | true =>
+              match resolvedRest with
+              | .nil =>
+                match mutOk (Nat.mul lenSc.bits elemSz) with
                 | false => .ub
                 | true =>
-                  let subLen := Nat.sub endIdx fromIdx
-                  let newOffset :=
-                    Nat.add parentPtr.offsetBytes (Nat.mul fromIdx elemSz)
                   .ok
                     (.aggregate 0
-                      (.ptr { parentPtr with offsetBytes := newOffset } ptrBytes ::
-                        .scalar ⟨subLen, ptrBytes⟩ ::
-                        .nil))
+                      (.ptr parentPtr ptrBytes :: .scalar ⟨lenSc.bits, ptrBytes⟩ :: .nil))
                     locals
                     mem
-            | .constantIndex offset minLen fromEnd :: .nil =>
-              let fromEndBoundsOk :=
-                match fromEnd with
-                | false => true
-                | true =>
-                  Bool.and
-                    (Nat.ble 1 offset)
-                    (Nat.ble offset lenSc.bits)
-              match Bool.and (Nat.ble minLen lenSc.bits) fromEndBoundsOk with
-              | false => .ub
-              | true =>
-                let idx :=
-                  match fromEnd with
-                  | true => Nat.sub lenSc.bits offset
-                  | false => offset
-                match Nat.ble (.succ idx) lenSc.bits with
+              | .subslice fromIdx toIdx fromEnd :: .nil =>
+                match Nat.ble toIdx lenSc.bits with
                 | false => .ub
                 | true =>
-                  let newOffset :=
-                    Nat.add parentPtr.offsetBytes (Nat.mul idx elemSz)
-                  .ok
-                    (.ptr { parentPtr with offsetBytes := newOffset } ptrBytes)
-                    locals
-                    mem
-            | _ => .ub
-        | .none =>
-          let emptySliceOk :=
-            Bool.and
-              (Bool.not isMut)
-              (Bool.and
-                (Nat.beq lenSc.bits 0)
-                (Bool.not
-                  (Bool.and
-                    (Nat.beq parentPtr.allocId 0)
-                    (Nat.beq parentPtr.offsetBytes 0))))
-          let isZeroEmptySliceProj :=
-            match resolvedRest with
-            | .nil => true
-            | .subslice 0 0 _ :: .nil => true
-            | _ => false
-          match Bool.and emptySliceOk isZeroEmptySliceProj with
-          | true =>
-            .ok
-              (.aggregate 0
-                (.ptr parentPtr ptrBytes :: .scalar ⟨0, ptrBytes⟩ :: .nil))
-              locals
-              mem
-          | false => .ub
+                  let endIdx :=
+                    match fromEnd with
+                    | true => Nat.sub lenSc.bits toIdx
+                    | false => toIdx
+                  match Nat.ble fromIdx endIdx with
+                  | false => .ub
+                  | true =>
+                    let subLen := Nat.sub endIdx fromIdx
+                    match mutOk (Nat.mul subLen elemSz) with
+                    | false => .ub
+                    | true =>
+                      let newOffset :=
+                        Nat.add parentPtr.offsetBytes (Nat.mul fromIdx elemSz)
+                      .ok
+                        (.aggregate 0
+                          (.ptr { parentPtr with offsetBytes := newOffset } ptrBytes ::
+                            .scalar ⟨subLen, ptrBytes⟩ ::
+                            .nil))
+                        locals
+                        mem
+              | .constantIndex offset minLen fromEnd :: .nil =>
+                let fromEndBoundsOk :=
+                  match fromEnd with
+                  | false => true
+                  | true =>
+                    Bool.and
+                      (Nat.ble 1 offset)
+                      (Nat.ble offset lenSc.bits)
+                match Bool.and (Nat.ble minLen lenSc.bits) fromEndBoundsOk with
+                | false => .ub
+                | true =>
+                  let idx :=
+                    match fromEnd with
+                    | true => Nat.sub lenSc.bits offset
+                    | false => offset
+                  match Nat.ble (.succ idx) lenSc.bits with
+                  | false => .ub
+                  | true =>
+                    match mutOk elemSz with
+                    | false => .ub
+                    | true =>
+                      let newOffset :=
+                        Nat.add parentPtr.offsetBytes (Nat.mul idx elemSz)
+                      .ok
+                        (.ptr { parentPtr with offsetBytes := newOffset } ptrBytes)
+                        locals
+                        mem
+              | _ => .ub
+          | .none =>
+            let nonNull : Bool :=
+              Bool.not
+                (Bool.and
+                  (Nat.beq parentPtr.allocId 0)
+                  (Nat.beq parentPtr.offsetBytes 0))
+            let zeroBytes : Bool := Nat.beq (Nat.mul lenSc.bits elemSz) 0
+            let alignOk : Bool :=
+              match rawPtrMode with
+              | true => true
+              | false =>
+                checkDerefAlign localDecls layouts typedElemTyOpt parentPtr.offsetBytes
+            match Bool.and nonNull (Bool.and zeroBytes alignOk) with
+            | false => .ub
+            | true =>
+              match resolvedRest with
+              | .nil =>
+                .ok
+                  (.aggregate 0
+                    (.ptr parentPtr ptrBytes :: .scalar ⟨lenSc.bits, ptrBytes⟩ :: .nil))
+                  locals
+                  mem
+              | .subslice fromIdx toIdx fromEnd :: .nil =>
+                match Nat.ble toIdx lenSc.bits with
+                | false => .ub
+                | true =>
+                  let endIdx :=
+                    match fromEnd with
+                    | true => Nat.sub lenSc.bits toIdx
+                    | false => toIdx
+                  match Nat.ble fromIdx endIdx with
+                  | false => .ub
+                  | true =>
+                    .ok
+                      (.aggregate 0
+                        (.ptr parentPtr ptrBytes ::
+                          .scalar ⟨Nat.sub endIdx fromIdx, ptrBytes⟩ ::
+                          .nil))
+                      locals
+                      mem
+              | .constantIndex offset minLen fromEnd :: .nil =>
+                let fromEndBoundsOk :=
+                  match fromEnd with
+                  | false => true
+                  | true =>
+                    Bool.and
+                      (Nat.ble 1 offset)
+                      (Nat.ble offset lenSc.bits)
+                match Bool.and (Nat.ble minLen lenSc.bits) fromEndBoundsOk with
+                | false => .ub
+                | true =>
+                  let idx :=
+                    match fromEnd with
+                    | true => Nat.sub lenSc.bits offset
+                    | false => offset
+                  match Nat.ble (.succ idx) lenSc.bits with
+                  | false => .ub
+                  | true => .ok (.ptr parentPtr ptrBytes) locals mem
+              | _ => .ub
 
 /--
 Evaluate a dereferenced borrow or raw-address-of (`&(*p)...` or `&raw (*p)...`)
 when `p` holds a thin pointer `Value.ptr parentPtr ptrSz` backed by a global
 allocation `alloc` in `mem.globals`.
+
+`rawPtrMode` marks a raw pointer parent: the place is computed through a raw
+pointer, so neither reference alignment nor immutability of `alloc` is required
+and only the in-bounds offset rules apply. Otherwise:
+
+- The borrowed place must be aligned (`checkDerefAlign` and
+  `checkGlobalAllocAlign` on `accessedTyOpt`) and lie inside `alloc`. For
+  `restProj = []` its size is `tyByteSize` of `pointeeTyOpt`; an unknown size
+  faults with `.ub`. A call without `pointeeTyOpt` keeps the untyped behavior
+  (no size requirement).
+- A mutable borrow of an immutable `alloc` is accepted only when the borrowed
+  place is known to have `0` bytes: the pointee for `restProj = []`, one element
+  for an index, `subLen` elements for a subslice, and the projected sub-place
+  otherwise. The decision is taken per projection arm (`mutOk`), and an unknown
+  size, including every untyped call, rejects the mutable borrow.
+- For index and subslice projections of a typed array pointee the element size
+  is `tyByteSize` of the element `Ty` (`sliceOrArrayElemTy?`); an unknown
+  element size faults with `.ub`.
+
+Reference (The Rust Reference 1.98.0, "Behavior considered undefined — Mutating immutable bytes"):
+<https://doc.rust-lang.org/1.98.0/reference/behavior-considered-undefined.html>
+
+> "Mutating immutable bytes. All bytes reachable through a const-promoted expression are immutable, as well as bytes reachable through borrows in static and const initializers that have been lifetime-extended to 'static. The bytes owned by an immutable binding or immutable static are immutable, unless those bytes are part of an UnsafeCell<U>.
+>
+> Moreover, the bytes pointed to by a shared reference, including transitively through other references (both shared and mutable) and Boxes, are immutable; transitivity includes those references stored in fields of compound types.
+>
+> A mutation is any write of more than 0 bytes which overlaps with any of the relevant bytes (even if that write does not change the memory contents)."
+
+Reference (The Rust Reference 1.98.0, "Behavior considered undefined — Dangling pointers" and "Invalid values"):
+<https://doc.rust-lang.org/1.98.0/reference/behavior-considered-undefined.html#dangling-pointers>
+<https://doc.rust-lang.org/1.98.0/reference/behavior-considered-undefined.html#invalid-values>
+
+> "A reference/pointer is “dangling” if not all of the bytes it points to are part of the same live allocation (so in particular they all have to be part of some allocation)."
+>
+> "If the size is 0, then the pointer is trivially never “dangling” (even if it is a null pointer)."
+>
+> "A reference or Box<T> must be aligned and non-null, it cannot be dangling, and it must point to a valid value (in case of dynamically sized types, using the actual dynamic type of the pointee as determined by the metadata). Note that the last point (about pointing to a valid value) remains a subject of some debate."
+
+Justification: by the first passage only a write of more than `0` bytes mutates
+immutable bytes, so a `&mut` to a `0`-byte place inside an immutable allocation
+permits no such mutation; by the second group of passages such a reference is
+valid when it is non-null and aligned, since a pointer to `0` bytes is never
+dangling. Non-nullness holds because the pointer addresses a global allocation.
+
+Modeling choices, stricter than the quoted rules: a mutable borrow of a
+non-empty place of an immutable allocation faults when it is created, before any
+write, and a `0`-byte place must still start at an offset no greater than the
+allocation's length.
 -/
 def evalGlobalThinPtrDerefBorrow
     (locals : List LocalSlot)
@@ -17795,14 +18597,20 @@ def evalGlobalThinPtrDerefBorrow
       Bool.and
         (checkDerefAlign localDecls layouts accessedTyOpt off)
         (checkGlobalAllocAlign localDecls layouts accessedTyOpt alloc off)
-  let mutOk :=
-    match isMut, alloc.mutability with
-    | true, .not => false
-    | _, _ => true
+  let mutOk (accessedBytesOpt : Option Nat) : Bool :=
+    match rawPtrMode with
+    | true => true
+    | false =>
+      match isMut, alloc.mutability with
+      | true, .not =>
+        match accessedBytesOpt with
+        | .some accessedBytes => Nat.beq accessedBytes 0
+        | .none => false
+      | _, _ => true
   match
     Bool.and
       (Nat.beq ptrSz ptrBytes)
-      (Bool.and mutOk (Nat.ble parentPtr.offsetBytes (length alloc.bytes)))
+      (Nat.ble parentPtr.offsetBytes (length alloc.bytes))
   with
   | false => .ub
   | true =>
@@ -17812,100 +18620,121 @@ def evalGlobalThinPtrDerefBorrow
       let resolvedRest :=
         normalizeSubsliceProjections (stripTransparentProjections rawResolvedRest)
       let remBytes := Nat.sub (length alloc.bytes) parentPtr.offsetBytes
-      let (elemSz, maxElems) :=
+      let elemInfoOpt : Option (Nat × Nat × Option Nat) :=
         match pointeeTyOpt with
         | .some { kind := .array elemKind arrLen, layoutIdx := pIdx } =>
-          let elemIdx :=
-            match LayoutTable.lookup layouts pIdx with
-            | .some { fieldLayouts := flIdx :: _, .. } => flIdx
-            | _ => unresolvedLayoutIdx layouts
-          let sz :=
-            match tyByteSize localDecls layouts { kind := elemKind, layoutIdx := elemIdx } with
-            | .some n => n
-            | .none => 1
-          (sz, arrLen)
+          match
+            sliceOrArrayElemTy?
+              localDecls
+              layouts
+              { kind := .array elemKind arrLen, layoutIdx := pIdx }
+          with
+          | .some elemTy =>
+            match tyByteSize localDecls layouts elemTy with
+            | .some n => .some (n, arrLen, .some n)
+            | .none => .none
+          | .none => .none
         | _ =>
           match LayoutTable.lookup layouts 0 with
           | .some l =>
             match l.fields with
-            | .array stride count => (stride.bytes, count)
-            | _ => (1, remBytes)
-          | .none => (1, remBytes)
+            | .array stride count => .some (stride.bytes, count, .none)
+            | _ => .some (1, remBytes, .none)
+          | .none => .some (1, remBytes, .none)
       match resolvedRest with
       | .nil =>
-        let reqBytes :=
+        let reqOpt : Option (Nat × Option Nat) :=
           match rawPtrMode with
-          | true => 0
+          | true => .some (0, .some 0)
           | false =>
             match pointeeTyOpt with
             | .some pointeeTy =>
               match tyByteSize localDecls layouts pointeeTy with
-              | .some n => n
-              | .none => 0
-            | .none => 0
-        match
-          Bool.and
-            (Nat.ble reqBytes remBytes)
-            (alignTargetOk parentPtr.offsetBytes)
-        with
-        | true => .ok (.ptr parentPtr ptrBytes) locals mem
-        | false => .ub
-      | .constantIndex offset minLen fromEnd :: .nil =>
-        let fromEndBoundsOk :=
-          match fromEnd with
-          | false => true
-          | true =>
-            Bool.and
-              (Nat.ble 1 offset)
-              (Nat.ble offset maxElems)
-        let idx :=
-          match fromEnd with
-          | true => Nat.sub maxElems offset
-          | false => offset
-        let neededBytes :=
-          match rawPtrMode with
-          | true => Nat.mul idx elemSz
-          | false => Nat.mul (.succ idx) elemSz
-        let newOff := Nat.add parentPtr.offsetBytes (Nat.mul idx elemSz)
-        match
-          Bool.and
-            (Nat.ble minLen maxElems)
-            (Bool.and
-              fromEndBoundsOk
-              (Bool.and
-                (Nat.ble (.succ idx) maxElems)
-                (Bool.and
-                  (Nat.ble neededBytes remBytes)
-                  (alignTargetOk newOff))))
-        with
-        | true =>
-          .ok (.ptr { parentPtr with offsetBytes := newOff } ptrBytes) locals mem
-        | false => .ub
-      | .subslice fromIdx toIdx fromEnd :: .nil =>
-        match Nat.ble toIdx maxElems with
-        | false => .ub
-        | true =>
-          let endIdx :=
-            match fromEnd with
-            | true => Nat.sub maxElems toIdx
-            | false => toIdx
-          let neededBytes :=
-            match rawPtrMode with
-            | true => Nat.mul endIdx elemSz
-            | false => Nat.mul endIdx elemSz
-          let newOff := Nat.add parentPtr.offsetBytes (Nat.mul fromIdx elemSz)
+              | .some n => .some (n, .some n)
+              | .none => .none
+            | .none => .some (0, .none)
+        match reqOpt with
+        | .none => .ub
+        | .some (reqBytes, accessedBytesOpt) =>
           match
             Bool.and
-              (Nat.ble fromIdx endIdx)
+              (mutOk accessedBytesOpt)
               (Bool.and
-                (Nat.ble endIdx maxElems)
+                (Nat.ble reqBytes remBytes)
+                (alignTargetOk parentPtr.offsetBytes))
+          with
+          | true => .ok (.ptr parentPtr ptrBytes) locals mem
+          | false => .ub
+      | .constantIndex offset minLen fromEnd :: .nil =>
+        match elemInfoOpt with
+        | .none => .ub
+        | .some (elemSz, maxElems, knownElemSzOpt) =>
+          let fromEndBoundsOk :=
+            match fromEnd with
+            | false => true
+            | true =>
+              Bool.and
+                (Nat.ble 1 offset)
+                (Nat.ble offset maxElems)
+          let idx :=
+            match fromEnd with
+            | true => Nat.sub maxElems offset
+            | false => offset
+          let neededBytes :=
+            match rawPtrMode with
+            | true => Nat.mul idx elemSz
+            | false => Nat.mul (.succ idx) elemSz
+          let newOff := Nat.add parentPtr.offsetBytes (Nat.mul idx elemSz)
+          match
+            Bool.and
+              (mutOk knownElemSzOpt)
+              (Bool.and
+                (Nat.ble minLen maxElems)
                 (Bool.and
-                  (Nat.ble neededBytes remBytes)
-                  (alignTargetOk newOff)))
+                  fromEndBoundsOk
+                  (Bool.and
+                    (Nat.ble (.succ idx) maxElems)
+                    (Bool.and
+                      (Nat.ble neededBytes remBytes)
+                      (alignTargetOk newOff)))))
           with
           | true =>
             .ok (.ptr { parentPtr with offsetBytes := newOff } ptrBytes) locals mem
           | false => .ub
+      | .subslice fromIdx toIdx fromEnd :: .nil =>
+        match elemInfoOpt with
+        | .none => .ub
+        | .some (elemSz, maxElems, knownElemSzOpt) =>
+          match Nat.ble toIdx maxElems with
+          | false => .ub
+          | true =>
+            let endIdx :=
+              match fromEnd with
+              | true => Nat.sub maxElems toIdx
+              | false => toIdx
+            let neededBytes :=
+              match rawPtrMode with
+              | true => Nat.mul endIdx elemSz
+              | false => Nat.mul endIdx elemSz
+            let newOff := Nat.add parentPtr.offsetBytes (Nat.mul fromIdx elemSz)
+            let accessedBytesOpt : Option Nat :=
+              match knownElemSzOpt with
+              | .some knownElemSz => .some (Nat.mul (Nat.sub endIdx fromIdx) knownElemSz)
+              | .none => .none
+            match
+              Bool.and
+                (mutOk accessedBytesOpt)
+                (Bool.and
+                  (Nat.ble fromIdx endIdx)
+                  (Bool.and
+                    (Nat.ble endIdx maxElems)
+                    (Bool.and
+                      (Nat.ble neededBytes remBytes)
+                      (alignTargetOk newOff))))
+            with
+            | true =>
+              .ok (.ptr { parentPtr with offsetBytes := newOff } ptrBytes) locals mem
+            | false => .ub
       | _ =>
         match forwardSubslicesOrdered resolvedRest with
         | false => .ub
@@ -17951,8 +18780,10 @@ def evalGlobalThinPtrDerefBorrow
               let newOff := Nat.add parentPtr.offsetBytes fieldOff
               match
                 Bool.and
-                  (Nat.ble (Nat.add fieldOff reqTailBytes) remBytes)
-                  (alignTargetOk newOff)
+                  (mutOk (.some reqTailBytes))
+                  (Bool.and
+                    (Nat.ble (Nat.add fieldOff reqTailBytes) remBytes)
+                    (alignTargetOk newOff))
               with
               | true =>
                 .ok (.ptr { parentPtr with offsetBytes := newOff } ptrBytes) locals mem
@@ -19822,6 +20653,7 @@ def evalRvalueRawPtr
             pointeeTyOpt
             layouts
             false
+            localDecls
         | _, false =>
           let sliceAlignTyOpt : Option Ty :=
             match pointeeTyOpt, restProj with
