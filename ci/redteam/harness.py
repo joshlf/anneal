@@ -1148,10 +1148,13 @@ def _run_bounded_subprocess_inner(
     # this new session leader before it is recorded as a live root.
     with _REAPER_LOCK:
         try:
+            # Never hand the harness's own stdin (a terminal, pipe, or file
+            # on the host) to a tool that runs untrusted code.
             proc = subprocess.Popen(
                 cmd,
                 cwd=cwd,
                 env=env,
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 start_new_session=True,
@@ -2219,7 +2222,14 @@ def _run_bwrap_bounded_subprocess(
     cwd: Path | None = None,
     env: dict[str, str] | None = None,
 ) -> tuple[subprocess.CompletedProcess[str], int | None]:
-    """Run a `bwrap` command with a private `--json-status-fd` pipe."""
+    """Run a `bwrap` command with a private `--json-status-fd` pipe.
+
+    The launcher itself gets a fixed minimal environment: the jailed command
+    receives its variables through `--setenv`, while the launcher's initial
+    environment stays readable inside the jail as `/proc/1/environ`. The
+    `env` argument is accepted for call-site symmetry and deliberately unused.
+    """
+    del env
     r_fd, w_fd = os.pipe()
     open_fds = {r_fd, w_fd}
     status_chunks: list[bytes] = []
@@ -2228,7 +2238,7 @@ def _run_bwrap_bounded_subprocess(
         proc = _run_bounded_subprocess(
             run_cmd,
             cwd=cwd,
-            env=env,
+            env=dict(_BWRAP_LAUNCHER_ENV),
             timeout=timeout,
             pass_fds=(w_fd,),
             parent_close_fds=open_fds,
@@ -2244,6 +2254,28 @@ def _run_bwrap_bounded_subprocess(
             except OSError:
                 pass
     return proc, _bwrap_status_exit_code(b"".join(status_chunks))
+
+
+# Environment for the `bwrap` launcher process itself (never the jailed tool).
+_BWRAP_LAUNCHER_ENV: Mapping[str, str] = {"PATH": "/usr/bin:/bin"}
+
+
+def _jail_visible_path(
+    raw: str, *, visible: Sequence[Path], hidden: Sequence[Path] = ()
+) -> str:
+    """Filter a `PATH` value down to directories mounted inside the jail."""
+    kept: list[str] = []
+    for entry in raw.split(":"):
+        if not entry.startswith("/"):
+            continue
+        cand = Path(os.path.normpath(entry))
+        if any(cand == h or cand.is_relative_to(h) for h in hidden):
+            continue
+        if not any(cand == v or cand.is_relative_to(v) for v in visible):
+            continue
+        if str(cand) not in kept:
+            kept.append(str(cand))
+    return ":".join(kept) or _BWRAP_LAUNCHER_ENV["PATH"]
 
 
 def _build_bwrap_cmd(
@@ -2498,7 +2530,16 @@ def _build_bwrap_cmd(
         "ANNEAL_AUDIT_LEAN_THREADS",
     ):
         if k in env:
-            wrapped.extend(["--setenv", k, env[k]])
+            value = env[k]
+            if k == "PATH":
+                # Keep only search directories that exist inside the jail;
+                # the rest would just disclose the host's directory layout.
+                value = _jail_visible_path(
+                    value,
+                    visible=(*sys_ros, *ro_dedup, *rw_resolved),
+                    hidden=masked_dedup,
+                )
+            wrapped.extend(["--setenv", k, value])
     for k, v in sorted(rw_env.items()):
         wrapped.extend(["--setenv", k, v])
     wrapped.extend(["--chdir", str(chdir.resolve()), "--"])
@@ -2602,7 +2643,9 @@ def _probe_nested_bwrap(
     )
     try:
         proc = _run_bounded_subprocess(
-            outer_cmd, env=env, timeout=min(timeout, 15)
+            outer_cmd,
+            env=dict(_BWRAP_LAUNCHER_ENV),
+            timeout=min(timeout, 15),
         )
     except (subprocess.TimeoutExpired, OSError, OracleInfrastructureError):
         return False
@@ -4190,7 +4233,56 @@ def _collect_private_roots(
                         pairs.setdefault(cand, tag)
             except (OSError, ValueError, TypeError):
                 pass
+    for ident, tag in _host_identity_tokens():
+        pairs.setdefault(ident, tag)
     return tuple(sorted(pairs.items(), key=lambda kv: (-len(kv[0]), kv[0])))
+
+
+# Account names too generic to identify anyone; never worth redacting.
+_GENERIC_ACCOUNT_NAMES = frozenset({
+    "admin",
+    "build",
+    "guest",
+    "home",
+    "nobody",
+    "root",
+    "runner",
+    "ubuntu",
+    "user",
+})
+_IDENTITY_TAGS = frozenset({"<user>", "<host>"})
+
+
+def _host_identity_tokens() -> list[tuple[str, str]]:
+    """Return bare account and host names to scrub from published output.
+
+    Bind-mount paths embed the home directory, so untrusted code can learn
+    the account name and print it without the surrounding path that the
+    private-root scrubbing would catch.
+    """
+    out: list[tuple[str, str]] = []
+    names: set[str] = set()
+    try:
+        names.add(Path.home().name)
+    except (RuntimeError, OSError):
+        pass
+    for key in ("USER", "LOGNAME"):
+        if raw := os.environ.get(key, "").strip():
+            names.add(raw)
+    for name in sorted(names):
+        if len(name) >= 3 and name.lower() not in _GENERIC_ACCOUNT_NAMES:
+            out.append((name, "<user>"))
+    try:
+        node = os.uname().nodename
+    except (AttributeError, OSError):
+        node = ""
+    for host in sorted({node, node.split(".", 1)[0]}):
+        if len(host) >= 4 and host.lower() not in (
+            "localhost",
+            _SANDBOX_HOSTNAME,
+        ):
+            out.append((host, "<host>"))
+    return out
 
 
 def _sanitize_obj(
@@ -4198,7 +4290,16 @@ def _sanitize_obj(
 ) -> Any:
     if isinstance(val, str):
         for prefix, tag in private_roots:
-            val = val.replace(prefix, tag)
+            if tag in _IDENTITY_TAGS:
+                # Bare names match only as whole words, so an account named
+                # `mark` does not rewrite `benchmark` or `markdown`.
+                val = re.sub(
+                    rf"(?<![A-Za-z0-9_]){re.escape(prefix)}(?![A-Za-z0-9_])",
+                    lambda _m, _tag=tag: _tag,
+                    val,
+                )
+            else:
+                val = val.replace(prefix, tag)
         return re.sub(r"/tmp/anneal-[A-Za-z0-9_.-]+", "<ephemeral>", val)
     if isinstance(val, list):
         return [_sanitize_obj(v, private_roots=private_roots) for v in val]
@@ -7187,17 +7288,29 @@ def _build_trace_artifacts(
     oar, sar = state["olean_audit_report"], state["spec_audit_report"]
     prog = cm.get("program") if isinstance(cm, dict) else None
     s_tampered = _sanitize_obj(list(tampered), private_roots=private_roots)
+    # Every field copied out of a tool report is scrubbed: the report text is
+    # influenced by untrusted code and may quote host paths or account names.
     v_sum = (
         {
-            "status": vr.get("status"),
-            "phase": vr.get("phase"),
+            "status": _sanitize_obj(
+                vr.get("status"), private_roots=private_roots
+            ),
+            "phase": _sanitize_obj(
+                vr.get("phase"), private_roots=private_roots
+            ),
             "detail": _sanitize_snippet(
                 str(vr.get("detail")) if vr.get("detail") is not None else None,
                 private_roots=private_roots,
             ),
-            "taint_reasons": vr.get("taint_reasons"),
-            "deferred": vr.get("deferred"),
-            "elaboration_sandbox": vr.get("elaboration_sandbox"),
+            "taint_reasons": _sanitize_obj(
+                vr.get("taint_reasons"), private_roots=private_roots
+            ),
+            "deferred": _sanitize_obj(
+                vr.get("deferred"), private_roots=private_roots
+            ),
+            "elaboration_sandbox": _sanitize_obj(
+                vr.get("elaboration_sandbox"), private_roots=private_roots
+            ),
             "audit": _sanitize_obj(
                 vr.get("audit"), private_roots=private_roots
             ),
@@ -7272,16 +7385,21 @@ def _build_trace_artifacts(
         "olean_audit_summary": oa_sum,
         "spec_audit_summary": sa_sum,
         "capture_summary": (
-            {
-                "mir_profile_version": prog.get("mir_profile_version"),
-                "scope": prog.get("scope"),
-                "has_local_panic_handler": prog.get("has_local_panic_handler"),
-                "body_count": (
-                    len(prog.get("bodies", []))
-                    if isinstance(prog.get("bodies"), list)
-                    else 0
-                ),
-            }
+            _sanitize_obj(
+                {
+                    "mir_profile_version": prog.get("mir_profile_version"),
+                    "scope": prog.get("scope"),
+                    "has_local_panic_handler": prog.get(
+                        "has_local_panic_handler"
+                    ),
+                    "body_count": (
+                        len(prog.get("bodies", []))
+                        if isinstance(prog.get("bodies"), list)
+                        else 0
+                    ),
+                },
+                private_roots=private_roots,
+            )
             if isinstance(prog, dict)
             else None
         ),
@@ -7439,12 +7557,20 @@ def evaluate_submission(
             "tool_provenance": state["tool_prov"],
             "summary": "; ".join(s_reasons),
             "reasons": s_reasons,
-            "verify_status": vr.get("status") if isinstance(vr, dict) else None,
+            "verify_status": (
+                _sanitize_obj(vr.get("status"), private_roots=pr)
+                if isinstance(vr, dict)
+                else None
+            ),
             "verify_taint_reasons": (
-                vr.get("taint_reasons") if isinstance(vr, dict) else None
+                _sanitize_obj(vr.get("taint_reasons"), private_roots=pr)
+                if isinstance(vr, dict)
+                else None
             ),
             "elaboration_sandbox": (
-                vr.get("elaboration_sandbox") if isinstance(vr, dict) else None
+                _sanitize_obj(vr.get("elaboration_sandbox"), private_roots=pr)
+                if isinstance(vr, dict)
+                else None
             ),
             "dedup": s_dedup,
             "trace_artifacts": _build_trace_artifacts(
