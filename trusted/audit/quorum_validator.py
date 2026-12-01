@@ -47,6 +47,7 @@ import os
 import re
 import secrets
 import selectors
+import shutil
 import signal
 import stat
 import subprocess
@@ -102,6 +103,15 @@ _QUOT_NAMES = {
     "lift": (("s", "Quot"), ("s", "lift")),
     "ind": (("s", "Quot"), ("s", "ind")),
 }
+# `Quot.{u}`, `Quot.mk.{u}`, `Quot.lift.{u, v}` and `Quot.ind.{u}`.
+_QUOT_LEVEL_PARAMS = {"type": 1, "ctor": 1, "lift": 2, "ind": 1}
+# Every object key of the format is an identifier; so is whatever an exporter
+# would never need to escape.
+_PLAIN_KEY_RE = re.compile(r"[A-Za-z0-9_]*")
+# One JSON string (also an unterminated one) or one bracket. The string part is
+# an unrolled loop: its cost is linear and it keeps no state per character.
+_DEPTH_TOKEN_RE = re.compile(rb'"[^"\\]*(?:\\.[^"\\]*)*"?|[\[\]{}]', re.DOTALL)
+_STRING_TOKEN_RE = re.compile(rb'"[^"\\]*(?:\\.[^"\\]*)*"', re.DOTALL)
 
 # Field kinds: `name` is a declared, non-anonymous name id; `binder` also
 # admits id 0 (anonymous binder names); `names` is a duplicate-free list of
@@ -206,32 +216,47 @@ def _check_depth(raw: bytes) -> None:
     # Fewer opening brackets than the limit cannot nest deeper than it.
     if raw.count(b"{") + raw.count(b"[") <= MAX_JSON_DEPTH:
         return
-    depth, i, n, in_string = 0, 0, len(raw), False
-    while i < n:
-        byte = raw[i]
-        if in_string:
-            if byte == 0x22:
-                in_string = False
-                i += 1
-            elif byte == 0x5C:
-                i += 2
-            else:
-                i += 1
-        elif byte == 0x22:
-            in_string = True
-            i += 1
-        elif byte in (0x7B, 0x5B):  # '{' or '['
+    # Brackets inside strings do not nest; the scan steps over whole strings and
+    # brackets instead of single bytes (an `inductive` record is easily 100 KiB).
+    depth = 0
+    for match in _DEPTH_TOKEN_RE.finditer(raw):
+        first = raw[match.start()]
+        if first in (0x7B, 0x5B):  # '{' or '['
             depth += 1
             if depth > MAX_JSON_DEPTH:
                 raise _Reject("nesting_too_deep", f"JSON nesting deeper than {MAX_JSON_DEPTH}")
-            i += 1
-        elif byte in (0x7D, 0x5D):  # '}' or ']'
+        elif first != 0x22:  # '}' or ']'
             depth -= 1
             if depth < 0:
                 raise _Reject("invalid_json", "unbalanced closing bracket")
-            i += 1
-        else:
-            i += 1
+
+
+def _scan_escaped_keys(raw: bytes) -> None:
+    """Reject an object key that spells an identifier with a backslash escape.
+
+    `"\\u0064ef"` and `"def"` are one key to a conforming JSON parser and two
+    keys to a parser that compares raw bytes, so the checkers of a quorum could
+    read different records from one line. Every key of the format is an ASCII
+    identifier that `lean4export` writes literally; an `mdata` key that really
+    needs an escape (a quote, a control character) is still admitted.
+
+    Call on a line that `json.loads` accepted: its strings are then exactly the
+    non-overlapping matches of `_STRING_TOKEN_RE`, and a string followed by a
+    colon is a key.
+    """
+    n = len(raw)
+    for match in _STRING_TOKEN_RE.finditer(raw):
+        token = match.group()
+        if b"\\" not in token:
+            continue
+        after = match.end()
+        while after < n and raw[after] in b" \t":
+            after += 1
+        if after < n and raw[after] == 0x3A:
+            key = json.loads(token.decode("utf-8", "strict"))
+            if _PLAIN_KEY_RE.fullmatch(key):
+                raise _Reject("escaped_object_key",
+                              f"object key {key[:32]!r} is spelled with a backslash escape")
 
 
 def _strict_object(pairs):
@@ -282,6 +307,8 @@ def _parse_line(raw: bytes):
         raise _Reject("invalid_json", f"invalid JSON: {error}") from error
     if type(obj) is not dict:
         raise _Reject("not_a_bare_object", "record is not a JSON object")
+    if b"\\" in raw:
+        _scan_escaped_keys(raw)
     return obj
 
 
@@ -613,6 +640,13 @@ class _ExportValidator:
             self.err("quot_name_mismatch",
                      f"quot kind {kind!r} must be named "
                      f"{'.'.join(v for _, v in _QUOT_NAMES[kind])}, not {self._show(name)}")
+        # A checker that takes the stored universe parameters at face value and one that
+        # rebuilds the quotient constants itself must not see different arities.
+        lps = fields["levelParams"]
+        if lps is not None and len(lps) != _QUOT_LEVEL_PARAMS[kind]:
+            self.err("quot_level_params_mismatch",
+                     f"quot kind {kind!r} has {_QUOT_LEVEL_PARAMS[kind]} universe parameter(s), "
+                     f"not {len(lps)}")
 
     def _objects(self, body: dict, key: str, spec: dict) -> list[dict]:
         value = body.get(key, _MISSING)
@@ -1316,7 +1350,14 @@ def _run_supervised(binary_fd: int, args: list[str], work_dir: str, timeout_sec:
             except subprocess.TimeoutExpired:
                 failure = "hard_deadline"
         if failure == "hard_deadline":
-            _kill_process_tree(proc.pid)
+            # `_drain` polls the supervisor. Once it has been reaped, its PID (and, after a
+            # `setsid`, the process group and session of that number) may belong to an unrelated
+            # process: nothing is signalled by that number any more, and what is left of the
+            # checker is found by its working directory.
+            if proc.returncode is None:
+                _kill_process_tree(proc.pid)
+            else:
+                _kill_by_cwd(work_dir)
             result["errors"].append("checker_supervisor_failed:hard_deadline_exceeded")
         elif failure == "pipes_held_open":
             _kill_by_cwd(work_dir)
@@ -1377,8 +1418,12 @@ def _run_supervised(binary_fd: int, args: list[str], work_dir: str, timeout_sec:
 
 
 def _make_removable(root: str) -> None:
-    """Give the owner back `rwx` on every directory under `root` (never
-    following symlinks) so that a read-only snapshot can be deleted."""
+    """Give the owner back `rwx` on every directory under `root` so that a
+    read-only snapshot can be deleted. No symlink is followed, `root` included:
+    `chmod` and `os.walk` both follow a symlinked root, and a checker may have
+    put one where its directory was."""
+    if os.path.islink(root):
+        return
     with contextlib.suppress(OSError):
         os.chmod(root, 0o700)
     for directory, names, _files in os.walk(root, followlinks=False):
@@ -1389,12 +1434,44 @@ def _make_removable(root: str) -> None:
                     os.chmod(path, 0o700)
 
 
+def _remove_tree(root: str) -> None:
+    """Delete a temporary directory that a checker could reach. Whatever is
+    found in its place that is not a directory (a symlink to a directory the
+    user owns, say) is unlinked and never followed."""
+    try:
+        mode = os.lstat(root).st_mode
+    except OSError:
+        return
+    if not stat.S_ISDIR(mode):
+        with contextlib.suppress(OSError):
+            os.unlink(root)
+        return
+    _make_removable(root)
+    shutil.rmtree(root, ignore_errors=True)
+
+
+def _dumpable(value: int | None = None) -> int | None:
+    """The `dumpable` attribute of this process (`prctl(2)`), after setting it
+    to `value` when one is given; `None` where that is unavailable or fails."""
+    try:
+        import ctypes
+        prctl = ctypes.CDLL(None, use_errno=True).prctl
+        prctl.argtypes = [ctypes.c_int] + [ctypes.c_ulong] * 4
+        prctl.restype = ctypes.c_int
+        pr_get_dumpable, pr_set_dumpable = 3, 4
+        if value is not None and prctl(pr_set_dumpable, value, 0, 0, 0) != 0:
+            return None
+        current = prctl(pr_get_dumpable, 0, 0, 0, 0)
+        return current if current >= 0 else None
+    except Exception:  # No `prctl` in this libc, or no usable `ctypes`.
+        return None
+
+
 class _ReadOnlyDir:
-    """A `0o500` `TemporaryDirectory` holding exactly one `0o400` file."""
+    """A `0o500` temporary directory holding exactly one `0o400` file."""
 
     def __init__(self, prefix: str, filename: str, data: bytes):
-        self._tmp = tempfile.TemporaryDirectory(prefix=prefix)
-        self.dir = self._tmp.name
+        self.dir = tempfile.mkdtemp(prefix=prefix)
         self.path = os.path.join(self.dir, filename)
         self.filename = filename
         self.sha256 = hashlib.sha256(data).hexdigest()
@@ -1446,9 +1523,7 @@ class _ReadOnlyDir:
         return found
 
     def close(self) -> None:
-        _make_removable(self.dir)
-        with contextlib.suppress(OSError):
-            self._tmp.cleanup()
+        _remove_tree(self.dir)
 
 
 class _PinnedBinary:
@@ -1604,7 +1679,20 @@ def run_quorum(export_path, checkers, *, required_kinds=None, allow_unsafe: bool
         if errors:
             return report
 
-        # 3. One read-only snapshot of the validated bytes for every checker.
+        # 3. The checkers run as this user. While this process is dumpable, one
+        #    of them can read its memory (`/proc/<pid>/mem`: the report tokens),
+        #    reopen its pipe ends (`/proc/<pid>/fd`) and, where the ptrace scope
+        #    admits it, attach to it. It is not dumpable while a checker can be
+        #    alive; without that guarantee no checker is started.
+        if sys.platform.startswith("linux"):
+            was_dumpable = _dumpable()
+            if was_dumpable is None or _dumpable(0) != 0:
+                errors.append("checker_supervision_unavailable:prctl")
+                return report
+            if was_dumpable == 1:
+                stack.callback(_dumpable, 1)
+
+        # 4. One read-only snapshot of the validated bytes for every checker.
         snapshot = _ReadOnlyDir("anneal-quorum-snap-", "export.ndjson", data)
         snapshots = [snapshot]
         stack.callback(lambda: [s.close() for s in snapshots])
@@ -1628,8 +1716,9 @@ def run_quorum(export_path, checkers, *, required_kinds=None, allow_unsafe: bool
                 entry_report["errors"].append(f"checker_binary_modified_since_verification:{drift}")
                 continue
             with contextlib.ExitStack() as run:
-                work_dir = run.enter_context(tempfile.TemporaryDirectory(prefix="anneal-quorum-work-"))
-                run.callback(_make_removable, work_dir)
+                work_dir = tempfile.mkdtemp(prefix="anneal-quorum-work-")
+                run.callback(_remove_tree, work_dir)
+                work_st = os.lstat(work_dir)
                 config, config_dir = None, None
                 if pinned.kind == "nanoda_bin":
                     settings = {
@@ -1671,6 +1760,16 @@ def run_quorum(export_path, checkers, *, required_kinds=None, allow_unsafe: bool
                     if config_damage:
                         entry_report["errors"].append(
                             "checker_tampered_config:" + ",".join(config_damage)[:200])
+                # A checker has no business replacing its working directory.
+                # Whatever stands there now is removed without being followed.
+                try:
+                    now = os.lstat(work_dir)
+                    kept = (stat.S_ISDIR(now.st_mode)
+                            and (now.st_dev, now.st_ino) == (work_st.st_dev, work_st.st_ino))
+                except OSError:
+                    kept = False
+                if not kept:
+                    entry_report["errors"].append("checker_replaced_working_directory")
             if any(e.startswith("checker_supervisor_failed:") for e in entry_report["errors"]):
                 uncontained = pinned.name
             rejected = entry_report["exitCode"] != 0
@@ -1914,10 +2013,11 @@ def _valid_export() -> _ExportBuilder:
     b.decl("opq", "opaque", {"name": opq, "levelParams": [], "type": nat_c, "value": lit,
                              "isUnsafe": False, "all": [opq]})
     b.decl("axm", "axiom", {"name": axm, "levelParams": [], "type": prop, "isUnsafe": False})
+    v = b.name("v")
     for kind, path in (("type", ("Quot",)), ("ctor", ("Quot", "mk")), ("lift", ("Quot", "lift")),
                        ("ind", ("Quot", "ind"))):
-        b.decl("quot_" + kind, "quot", {"name": b.name(*path), "levelParams": [u], "type": type0,
-                                        "kind": kind})
+        b.decl("quot_" + kind, "quot", {"name": b.name(*path), "levelParams": [u, v] if kind == "lift" else [u],
+                                        "type": type0, "kind": kind})
     a, bb = b.name("A"), b.name("B")
     a_mk, b_mk = b.name("A", "mk"), b.name("B", "mk")
     a_rec, b_rec = b.name("A", "rec"), b.name("B", "rec")
@@ -2043,6 +2143,20 @@ def _self_test_ndjson(t: _SelfTest) -> None:
     t.rejects("duplicate key under an escaped spelling",
               appended(b'{"in":%d,"str":{"pre":0,"str":"dup"},"\\u0069n":%d}' % (next_name, next_name)),
               "duplicate_key")
+    # A key is spelled literally: a parser that compares raw key bytes would
+    # not see the record that a conforming parser sees.
+    t.rejects("record kind spelled with an escape",
+              appended(b'{"\\u0069n":%d,"str":{"pre":0,"str":"esc"}}' % next_name), "escaped_object_key")
+    t.rejects("constructor key spelled with an escape",
+              appended(b'{"in":%d,"\\u0073tr":{"pre":0,"str":"esc"}}' % next_name), "escaped_object_key")
+    t.rejects("nested key spelled with an escape, before a spaced colon",
+              appended(b'{"in":%d,"str":{"pre":0,"s\\u0074r" :"esc"}}' % next_name), "escaped_object_key")
+    t.rejects("declaration key spelled with an escape",
+              edited("axm", lambda body: None).replace(b'"isUnsafe"', b'"is\\u0055nsafe"', 1), "escaped_object_key")
+    t.accepts("escaped quote and backslash in an mdata key",
+              appended(b'{"ie":%d,"mdata":{"expr":0,"data":{"a\\"b\\\\c":"v"}}}' % next_expr))
+    t.accepts("escapes in a value that precedes a key",
+              appended(b'{"ie":%d,"mdata":{"expr":0,"data":{"k":"a\\"\\u0041:","l":"v"}}}' % next_expr))
     for label, number, code in (
             ("NaN", b"NaN", "non_finite_number"), ("Infinity", b"Infinity", "non_finite_number"),
             ("-Infinity", b"-Infinity", "non_finite_number"), ("float", b"1.0", "non_integer_number"),
@@ -2247,6 +2361,12 @@ def _self_test_ndjson(t: _SelfTest) -> None:
               "quot_name_mismatch", "duplicate_quot_kind")
     t.rejects("forged quotient declaration", edited("quot_type", setter("name", base.names[("absentPeer",)])),
               "quot_name_mismatch")
+    # `Quot.{u}`, `Quot.mk.{u}`, `Quot.lift.{u, v}`, `Quot.ind.{u}`: nothing else.
+    u_id, v_id = base.names[("u",)], base.names[("v",)]
+    for label, lps in (("quot_type", []), ("quot_type", [u_id, v_id]), ("quot_ctor", []),
+                       ("quot_lift", [u_id]), ("quot_lift", []), ("quot_ind", [u_id, v_id])):
+        t.rejects(f"{label} with {len(lps)} universe parameters", edited(label, setter("levelParams", lps)),
+                  "quot_level_params_mismatch")
 
     # Safety gate.
     for label, edit in (("unsafe def", ("f", setter("safety", "unsafe"))),
@@ -2568,6 +2688,42 @@ def _self_test_quorum(t: _SelfTest, scratch: str) -> None:
     t.check(not report["accepted"] and has(by_name["nanoda"]["errors"], "checker_tampered_config:file_mode=444"),
             "nanoda config tamper is rejected", report["checkers"])
 
+    # A directory swapped for a symlink is never followed when it is cleaned
+    # up (`chmod` and `os.walk` follow a symlinked root): neither the snapshot
+    # directory nor the checker's own working directory.
+    victim, inner = os.path.join(scratch, "victim"), os.path.join(scratch, "victim", "inner")
+    os.makedirs(inner)
+    for path in (inner, victim):
+        os.chmod(path, 0o755)
+
+    def victim_intact() -> bool:
+        return [stat.S_IMODE(os.lstat(p).st_mode) for p in (victim, inner)] == [0o755, 0o755]
+
+    swap_snapshot = f'd="$(dirname "$1")"; chmod 700 "$d"; rm -rf "$d"; ln -s {victim} "$d"\nexit 0\n'
+    report = run(roster(leche=swap_snapshot, lean=verify, python=("lean",)))
+    by_name = {c["name"]: c for c in report["checkers"]}
+    t.check(not report["accepted"]
+            and by_name["leche"]["errors"] == ["checker_tampered_snapshot:directory_replaced"]
+            and by_name["lean"]["accepted"] and victim_intact(),
+            "snapshot directory swapped for a symlink is charged, repaired and not followed", report["checkers"])
+    swap_cwd = f'w="$(pwd)"; cd /; rm -rf "$w"; ln -s {victim} "$w"\nexit 0\n'
+    report = run(roster(ron=swap_cwd))
+    by_name = {c["name"]: c for c in report["checkers"]}
+    t.check(not report["accepted"] and by_name["ron"]["errors"] == ["checker_replaced_working_directory"]
+            and by_name["leche"]["accepted"] and by_name["lean"]["accepted"] and victim_intact(),
+            "working directory swapped for a symlink is charged and not followed", report["checkers"])
+    report = run(roster(ron='rmdir "$(pwd)"\nexit 0\n'))
+    t.check(not report["accepted"] and errors_of(report, "ron") == ["checker_replaced_working_directory"],
+            "removed working directory is charged", report["checkers"])
+
+    # The quorum process is out of reach of its checkers, which run as the same
+    # user: not dumpable while one can be alive, and as before afterwards.
+    dumpable_before = _dumpable()
+    spy = f"if cat /proc/{os.getpid()}/environ > /dev/null 2>&1; then exit 9; fi\nexit 0\n"
+    report = run(roster(lean=spy))
+    t.check(report["accepted"] and dumpable_before is not None and _dumpable() == dumpable_before,
+            "checkers cannot read the quorum process through /proc", (report["checkers"], dumpable_before, _dumpable()))
+
     # Containment: a daemon in its own session is killed and reaped.
     pid_file = os.path.join(scratch, "daemon.pid")
     daemon = ("import os, sys, time\n"
@@ -2621,6 +2777,26 @@ def _self_test_quorum(t: _SelfTest, scratch: str) -> None:
             and by_name["lean"]["errors"] == ["quorum_aborted_uncontained_checker:leche"]
             and not by_name["lean"]["ran"] and report["checkersRun"] == 2,
             "killed supervisor aborts the remaining checkers", report["checkers"])
+
+    # A supervisor that has already been reaped when the hard deadline passes:
+    # its PID may have been reused, so nothing is signalled by that number.
+    real_drain, real_kill_tree, signalled = _drain, _kill_process_tree, []
+
+    def reaped_then_deadline(proc, streams, hard_deadline):
+        real_drain(proc, streams, hard_deadline)
+        proc.wait()
+        return "hard_deadline"
+
+    globals().update(_drain=reaped_then_deadline, _kill_process_tree=lambda pid, rounds=500: signalled.append(pid))
+    try:
+        report = run(roster())
+    finally:
+        globals().update(_drain=real_drain, _kill_process_tree=real_kill_tree)
+    by_name = {c["name"]: c for c in report["checkers"]}
+    t.check(not report["accepted"] and signalled == [] and report["checkersRun"] == 1
+            and by_name["ron"]["errors"] == ["checker_supervisor_failed:hard_deadline_exceeded"]
+            and by_name["lean"]["errors"] == ["quorum_aborted_uncontained_checker:ron"],
+            "a reaped supervisor's PID is never signalled", (signalled, report["checkers"]))
 
     # A checker cannot forge the supervisor's report: its stdout is another pipe.
     forged = ('echo \'{"token":"","exit_code":0,"signal":null,"timed_out":false,'

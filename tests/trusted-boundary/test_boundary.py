@@ -27,6 +27,33 @@ def self_test(checkout: Path, lean: Path | None) -> int:
     suite = Path(tempfile.mkdtemp(prefix="anneal-trusted-tests-"))
     started, passed, sequence = time.monotonic(), [], 0
     disposable = []
+    # Natively compiled tool binaries (`inspector-bin/<Tool>-<key>`) are content-addressed by the
+    # staged tool source, `lean` and `leanc`, and each takes a minute or more to build. Group 15
+    # builds both into a cold `--fast` cache; the later groups that need a `--fast` cache for
+    # something else start from those very binaries instead of compiling byte-identical tools
+    # again (a tool whose key differs is still built on the spot). They are parked outside
+    # `suite`, as hard links where the file system allows: they are no fixture evidence and do
+    # not count against its retained-bytes envelope.
+    tool_binaries = Path(tempfile.mkdtemp(prefix="anneal-trusted-tests-tools-"))
+
+    def link_or_copy(source, destination):
+        try:
+            os.link(source, destination)
+        except OSError:
+            shutil.copy2(source, destination)
+
+    def harvest_tool_binaries(cache):
+        for binary in sorted((cache / "inspector-bin").glob("*-*")):
+            if (binary.name.startswith(("TrustedBoundary-", "OleanEnvAuditor-"))
+                    and runner._trusted_cache_tree(cache, binary) and os.access(binary, os.X_OK)
+                    and not (tool_binaries / binary.name).exists()):
+                link_or_copy(binary, tool_binaries / binary.name)
+
+    def seed_tool_binaries(cache):
+        assert runner._ensure_trusted_cache_dir(cache, cache / "inspector-bin"), cache
+        for binary in sorted(tool_binaries.iterdir()):
+            if not (cache / "inspector-bin" / binary.name).exists():
+                link_or_copy(binary, cache / "inspector-bin" / binary.name)
 
     def check_budget():
         if time.monotonic() - started > 2400:
@@ -544,6 +571,9 @@ def self_test(checkout: Path, lean: Path | None) -> int:
                 assert "theorem statement of bad_thm depends on untrusted theory declaration Anneal.UntrustedProp" in str(error)
             else:
                 raise AssertionError("policy violation after downstream edit was accepted in --fast mode")
+        # The cold run above built the tool binaries (where `leanc` works); later `--fast` groups
+        # reuse them.
+        harvest_tool_binaries(fast_cache)
         shutil.rmtree(fast_cache, ignore_errors=True)
         done("fast incremental mode (--fast) cold populate, warm hit, and edit invalidation")
 
@@ -950,6 +980,7 @@ def self_test(checkout: Path, lean: Path | None) -> int:
         fresh_cache = suite / "olean-api-cache"
         fresh_ol = runner.Checker(fixture(), lean, temp_parent=suite, fast=True, cache_dir=fresh_cache)
         disposable.append(fresh_ol.stage)
+        seed_tool_binaries(fresh_cache)  # Fresh inspection and module caches; Group 15's tool binaries.
         fresh_ol.tool_admission()
         fresh_verdict = fresh_ol.audit_olean_request({
             "roots": ["OlClean"], "modules": ["OlClean"],
@@ -2325,21 +2356,183 @@ def self_test(checkout: Path, lean: Path | None) -> int:
         olean_reject(ol2, base_spec_mods + ["OlEp2SpecClean", "OlEp2A4Exp"], "[specInstanceAmbiguous]",
                      specStrengthChecks=[{"kind": "itemSynth", "defId": "ep2::exp", "cert": "epMultiCert"}])
         assert time.monotonic() - t_exp0 < 20.0, "A4-7 linear-budget gate exceeded time budget"
-
-        runner.make_tree_writable(ol2.stage)
-        shutil.rmtree(ol2.stage)
-        runner.make_tree_writable(ol2.checkout)
-        shutil.rmtree(ol2.checkout)
         done("Episode 2 compiled spec-strength gates (V8/V9, 4 claim & 4 synth kinds, A1-4, A3-3 _sunfold, A1-2/S3 shadows, "
              "B1-1 theorem-major, B1-4/A1-1/A2-5 native-evaluator canaries, B1-5/A1-5/A2-4 provenance & constructive, "
              "A1-3/A1-6, B2-1/A2-1/A2-2/A2-6/A3-1 forged & private-module instances, A4-7)")
 
-        # Group 31: Episode 1 checker quorum (`quorum_validator.py`, `--quorum-check`), bounded-DAG
-        # downstream compilation (`--downstream-jobs`), and the kernel-replay guards of
-        # OleanEnvAuditor (forged quotient declarations and inductive metadata, lean4#16894 unsafe
-        # constructors and recursors, unchecked duplicate theorem copies).
+        # Group 31: Episode 1 kernel-replay guards of OleanEnvAuditor (forged quotient declarations
+        # and inductive metadata, lean4#16894 unsafe constructors and recursors, unchecked and
+        # circular duplicate theorem copies), the checker quorum (`quorum_validator.py`,
+        # `--quorum-check`), and bounded-DAG downstream compilation (`--downstream-jobs`).
 
-        # 31a. The validator's own fixtures, then the `--quorum-check` command line on a fixture
+        # 31a. Kernel-replay guards of OleanEnvAuditor, on the checker of Groups 19-30: its
+        # foundation is admitted and its auditor is built, so nothing is set up a second time.
+        # `OleanForge` rewrites stored declarations of compiled modules the way a hostile build
+        # could: no kernel sees the result. One Lean process writes every forgery.
+        olean_module(ol2, "OlEp1Ind", prelude_init + (
+            "inductive Ep1Tree where\n  | leaf\n  | node (l r : Ep1Tree)\n"
+            "mutual\n"
+            "inductive Ep1QB : Bool → Type where\n  | mk : Ep1QA true → Ep1QB true\n"
+            "inductive Ep1QA : Bool → Type where\n  | nil : Ep1QA false\n  | cons : Ep1QB true → Ep1QA true\n"
+            "end\n"
+            "inductive Ep1Rose where\n  | node (kids : List Ep1Rose)\n"
+            "def ep1Size : Ep1Tree → Nat\n  | .leaf => 1\n  | .node l r => ep1Size l + ep1Size r\n"
+            "theorem ep1_leaf_size : ep1Size .leaf = 1 := rfl\n"), ["Init"])
+        ep1_clean = olean_accept(ol2, ["OlEp1Ind"])
+        assert ep1_clean["replay"] is True and ep1_clean["replayedDeclarations"] > 20, ep1_clean
+        # Two modules may prove one theorem (here under an ordinary and under a reserved name): both
+        # proofs are kernel-checked. `finalizeImport` attributes the name to the first module and
+        # serves the proof of the last, so a forged proof in the last one is what importers see.
+        olean_module(ol2, "OlEp1DupA", prelude_init + "theorem ep1Dup : (0 : Nat) = 0 := rfl\n", ["Init"])
+        olean_module(ol2, "OlEp1DupB", prelude_init + "theorem ep1Dup : (0 : Nat) = 0 := id rfl\n", ["Init"])
+        assert olean_accept(ol2, ["OlEp1DupA", "OlEp1DupB"])["replay"] is True
+        olean_module(ol2, "OlEp1Fn", prelude_init + "def ep1F : Nat → Nat | 0 => 0 | n + 1 => n\n", ["Init"])
+        for user in ("OlEp1UseA", "OlEp1UseB"):
+            olean_module(ol2, user, f"prelude\nimport Init\nimport OlEp1Fn\n"
+                         f"theorem {user[0].lower() + user[1:]} : ep1F 0 = 0 := ep1F.eq_1\n", ["Init", "OlEp1Fn"])
+        assert olean_accept(ol2, ["OlEp1Fn", "OlEp1UseA", "OlEp1UseB"])["replay"] is True
+        # Fixtures for circular duplicate proofs. Every statement is `(0 : Nat) = 0`, so each forged
+        # proof below is well typed wherever it is checked: only the cycle is wrong with it.
+        ep1_stmt = "(0 : Nat) = 0"
+        olean_module(ol2, "OlEp1CircA", prelude_init + (
+            f"theorem ep1CircT : {ep1_stmt} := rfl\n"
+            f"theorem ep1CircHelper : {ep1_stmt} := ep1CircT\n"), ["Init"])
+        olean_module(ol2, "OlEp1CircB", prelude_init + f"theorem ep1CircT : {ep1_stmt} := id rfl\n", ["Init"])
+        olean_module(ol2, "OlEp1CircC", prelude_init + (
+            f"theorem ep1CircBase : {ep1_stmt} := rfl\n"
+            f"theorem ep1CircUser : {ep1_stmt} := ep1CircBase\n"), ["Init"])
+        olean_module(ol2, "OlEp1CircD", prelude_init + f"theorem ep1CircBase : {ep1_stmt} := id rfl\n", ["Init"])
+        olean_module(ol2, "OlEp1TriA", prelude_init + (
+            f"theorem ep1TriX : {ep1_stmt} := rfl\n"
+            f"theorem ep1TriY : {ep1_stmt} := rfl\n"), ["Init"])
+        olean_module(ol2, "OlEp1TriB", prelude_init + f"theorem ep1TriX : {ep1_stmt} := id rfl\n", ["Init"])
+        olean_module(ol2, "OlEp1TriC", prelude_init + f"theorem ep1TriY : {ep1_stmt} := id rfl\n", ["Init"])
+        forge_script = ol2.stage / "OleanForge.lean"
+        forge_script.write_text("\n".join((
+            'import Lean',
+            'open Lean',
+            '',
+            'def forge (op : String) (target arg : Name) (ci : ConstantInfo) : ConstantInfo :=',
+            '  if ci.name != target then ci else',
+            '  match op, ci with',
+            '  | "unsafe-ctor", .ctorInfo v => .ctorInfo { v with isUnsafe := true }',
+            '  | "unsafe-rec", .recInfo v => .recInfo { v with isUnsafe := true }',
+            '  | "ind-params", .inductInfo v =>',
+            '    .inductInfo { v with numParams := v.numParams + 1, numIndices := v.numIndices - 1 }',
+            '  | "ind-isrec", .inductInfo v => .inductInfo { v with isRec := !v.isRec }',
+            '  | "ind-nested", .inductInfo v => .inductInfo { v with numNested := 0 }',
+            '  | "thm-value", .thmInfo v => .thmInfo { v with value := mkConst ``True.intro }',
+            '  | "thm-const", .thmInfo v => .thmInfo { v with value := mkConst arg }',
+            '  | "def-all", .defnInfo v => .defnInfo { v with all := [v.name, `forgedGhostPeer] }',
+            '  | _, _ => ci',
+            '',
+            'def forgeOne (job : Json) : IO Unit := do',
+            '  let field (key : String) : IO String := IO.ofExcept (job.getObjValAs? String key)',
+            '  let op ← field "op"',
+            '  let moduleName ← field "module"',
+            '  let target := (← field "target").toName',
+            '  let arg := (← field "arg").toName',
+            '  let (data, _) ← readModuleData (System.FilePath.mk (← field "input"))',
+            '  let mut constants := data.constants.map (forge op target arg)',
+            '  if op == "quot" then',
+            '    constants := constants.push',
+            '      (.quotInfo { name := target, levelParams := [], type := mkConst ``False, kind := .type })',
+            '  else if !data.constants.any (fun ci => ci.name == target) then',
+            '    throw <| IO.userError s!"{moduleName}: no declaration named {target}"',
+            '  let forged : ModuleData :=',
+            '    { data with constants := constants, constNames := constants.map (·.name) }',
+            '  saveModuleData (System.FilePath.mk (← field "output")) moduleName.toName forged',
+            '',
+            'def main (args : List String) : IO UInt32 := do',
+            '  let [jobsPath] := args',
+            '    | IO.eprintln "usage: OleanForge <jobs.json>"; return 2',
+            '  let jobs ← IO.ofExcept ((← IO.ofExcept (Json.parse (← IO.FS.readFile jobsPath))).getArr?)',
+            '  for job in jobs do',
+            '    forgeOne job',
+            '  IO.println s!"forged {jobs.size} modules"',
+            '  return 0',
+            '')))
+        forge_jobs, forged_modules = [], {}
+        # `(case, module, operation, declaration, argument)`: `thm-value` proves the theorem by
+        # `True.intro` (ill typed), `thm-const` by the constant named in the argument.
+        for case, module, op, target, arg in (
+                ("quot", "OlEp1Ind", "quot", "Ep1FakeQuot", ""),
+                ("unsafe-ctor", "OlEp1Ind", "unsafe-ctor", "Ep1Tree.leaf", ""),
+                ("unsafe-rec", "OlEp1Ind", "unsafe-rec", "Ep1Rose.rec_1", ""),
+                ("ind-params", "OlEp1Ind", "ind-params", "Ep1QB", ""),
+                ("ind-isrec", "OlEp1Ind", "ind-isrec", "Ep1Tree", ""),
+                ("ind-nested", "OlEp1Ind", "ind-nested", "Ep1Rose", ""),
+                ("def-all", "OlEp1Ind", "def-all", "ep1Size", ""),
+                ("dup", "OlEp1DupB", "thm-value", "ep1Dup", ""),
+                ("dup-reserved", "OlEp1UseB", "thm-value", "ep1F.eq_1", ""),
+                ("circ-t", "OlEp1CircB", "thm-const", "ep1CircT", "ep1CircHelper"),
+                ("circ-base", "OlEp1CircD", "thm-const", "ep1CircBase", "ep1CircUser"),
+                ("tri-x", "OlEp1TriB", "thm-const", "ep1TriX", "ep1TriY"),
+                ("tri-y", "OlEp1TriC", "thm-const", "ep1TriY", "ep1TriX")):
+            forged = ol2.stage / "olean-forged" / case / (module + ".olean")
+            forged.parent.mkdir(parents=True)
+            forge_jobs.append({"op": op, "input": ol2.artifacts[module][0][0], "output": str(forged),
+                               "module": module, "target": target, "arg": arg})
+            forged_modules[case] = (module, str(forged))
+        forge_jobs_path = ol2.stage / "OleanForge.jobs.json"
+        forge_jobs_path.write_text(json.dumps(forge_jobs))
+        forge_log = ol2.process("olean-forge", ["--run", str(forge_script), str(forge_jobs_path)])
+        assert f"forged {len(forge_jobs)} modules" in forge_log, forge_log
+        assert all(Path(path).is_file() for _module, path in forged_modules.values()), forged_modules
+
+        def with_forged(cases, audit):
+            """`audit()` while the modules of `cases` are replaced by their forged copies."""
+            honest = {}
+            for case in cases:
+                module, path = forged_modules[case]
+                honest[module] = ol2.artifacts[module]
+                ol2.artifacts[module] = [[path], []]
+            try:
+                return audit()
+            finally:
+                ol2.artifacts.update(honest)
+
+        def forged_reject(cases, names, *needles):
+            return with_forged(cases, lambda: olean_reject(ol2, names, *needles))
+
+        # A quotient declaration of any name and type is replayed as the argument-less `quotDecl`.
+        forged_reject(["quot"], ["OlEp1Ind"], "[forgedQuotDeclaration] Ep1FakeQuot")
+        # lean4#16894: the replay skips an unsafe constructor or recursor of a safe inductive type.
+        forged_reject(["unsafe-ctor"], ["OlEp1Ind"],
+                      "[unsafeCtorOrRec] Ep1Tree.leaf", "[unsafeDeclaration] Ep1Tree.leaf")
+        forged_reject(["unsafe-rec"], ["OlEp1Ind"], "[unsafeCtorOrRec] Ep1Rose.rec_1")
+        # The replay never compares a stored `InductiveVal` with the one the kernel regenerates.
+        forged_reject(["ind-params"], ["OlEp1Ind"], "[inductiveMetadataMismatch] Ep1QB")
+        forged_reject(["ind-isrec"], ["OlEp1Ind"], "[inductiveMetadataMismatch] Ep1Tree")
+        forged_reject(["ind-nested"], ["OlEp1Ind"], "[inductiveMetadataMismatch] Ep1Rose")
+        forged_reject(["def-all"], ["OlEp1Ind"], "[declarationAllMismatch] ep1Size")
+        # The forged proof is the served copy (last module) or the replayed copy (first module).
+        forged_reject(["dup"], ["OlEp1DupA", "OlEp1DupB"], "[loadedEnvMismatch] ep1Dup")
+        forged_reject(["dup"], ["OlEp1DupB", "OlEp1DupA"], "[kernelReplayFailed]")
+        forged_reject(["dup-reserved"], ["OlEp1Fn", "OlEp1UseA", "OlEp1UseB"], "[loadedEnvMismatch] ep1F.eq_1")
+        # Circular duplicate proofs. The kernel accepts each forged proof on its own (it only
+        # refers to a theorem of the same statement), yet the environment that is served would
+        # prove a theorem from itself. Writing `M: {T := p}` for "module `M` stores proof `p` of `T`":
+        # * `A: {T := rfl, H := T}`, `B: {T := H}`: the served `T` reaches itself through a
+        #   declaration that was replayed with the honest `T`.
+        forged_reject(["circ-t"], ["OlEp1CircA", "OlEp1CircB"], "[loadedEnvMismatch] ep1CircT")
+        # * `C: {U := Base, Base := rfl}`, `D: {Base := U}`: the dependency is re-proved from its
+        #   own dependent, which the second module does not even store.
+        forged_reject(["circ-base"], ["OlEp1CircC", "OlEp1CircD"], "[loadedEnvMismatch] ep1CircBase")
+        # * `A: {X := rfl, Y := rfl}`, `B: {X := Y}`, `C: {Y := X}`: no replayed declaration is on
+        #   the cycle; it exists only among the copies that the loaded environment serves.
+        forged_reject(["tri-x", "tri-y"], ["OlEp1TriA", "OlEp1TriB", "OlEp1TriC"],
+                      "[loadedEnvMismatch] ep1TriX", "[loadedEnvMismatch] ep1TriY")
+        #   One of the two forged proofs alone is another valid, acyclic proof and stays accepted.
+        assert with_forged(["tri-x"], lambda: olean_accept(ol2, ["OlEp1TriA", "OlEp1TriB"]))["replay"] is True
+        runner.make_tree_writable(ol2.stage)
+        shutil.rmtree(ol2.stage)
+        runner.make_tree_writable(ol2.checkout)
+        shutil.rmtree(ol2.checkout)
+        done("OleanEnvAuditor replay guards: forged quotient, inductive metadata, lean4#16894 unsafe "
+             "constructor/recursor, mutual all, and unchecked or circular duplicate theorem copies")
+
+        # 31b. The validator's own fixtures, then the `--quorum-check` command line on a fixture
         # checkout whose root manifest pins the validator.
         quorum_selftest = subprocess.run(
             [sys.executable, "-B", str(checkout / "trusted/audit/quorum_validator.py"), "--self-test"],
@@ -2480,7 +2673,7 @@ def self_test(checkout: Path, lean: Path | None) -> int:
         shutil.rmtree(qdir)
         done("quorum_validator self-test, --quorum-check command line, and manifest pinning of the validator")
 
-        # 31b. The downstream scheduler alone, driven by a stand-in compiler (no Lean): dependency
+        # 31c. The downstream scheduler alone, driven by a stand-in compiler (no Lean): dependency
         # order, the `--downstream-jobs` bound, import cycles, and failure handling.
         assert runner.resolve_downstream_jobs(None, True) == 2 and runner.resolve_downstream_jobs(None, False) == 1
         for bad_jobs in (0, runner.MAX_DOWNSTREAM_JOBS + 1, True, "2", 2.0):
@@ -2569,15 +2762,20 @@ def self_test(checkout: Path, lean: Path | None) -> int:
         assert "cyclic downstream imports" in str(failure) and events == [], (str(failure), events)
         dup_checker = runner.Checker(fixture(), lean, temp_parent=suite, downstream_jobs=2)
         disposable.append(dup_checker.stage)
+        dup_targets = [("A", "A.lean", [], "theory"), ("A", "A.lean", [], "theory")]
         expect_failure(
-            lambda: dup_checker._compile_downstream_dag(
-                [("A", "A.lean", [], "theory"), ("A", "A.lean", [], "theory")],
-                {"A": []}, {}, {}, ["-j1"], 2),
+            lambda: dup_checker._compile_downstream_dag(dup_targets, {"A": []}, {}, {}, ["-j1"], 2),
             1, "preflight", "duplicate downstream target")
+        # The same list is refused whatever `--downstream-jobs` is, before anything is staged.
+        for dup_jobs in (1, 2):
+            dup_checker.downstream_jobs = dup_jobs
+            expect_failure(lambda: dup_checker.compile_and_audit_downstream(dup_targets),
+                           1, "preflight", "duplicate downstream target")
+        assert not (dup_checker.stage / "downstream-source").exists() and dup_checker.counter == 0
         stand_in_lean.unlink()
         done("downstream DAG scheduler: critical-path order, job bound, cycles, and failure draining")
 
-        # 31c. Real downstream compilation: `--downstream-jobs 2` yields the artifacts and the report
+        # 31d. Real downstream compilation: `--downstream-jobs 2` yields the artifacts and the report
         # of `--downstream-jobs 1`, a warm cache compiles nothing, and a failing module fails cleanly.
         root, targets = setup_downstream_fixture(
             "prelude\nimport Anneal\ntheorem valid_claim : TrustedClaim := Anneal.witness\n",
@@ -2585,6 +2783,9 @@ def self_test(checkout: Path, lean: Path | None) -> int:
             test_b_source="prelude\nimport Anneal\nimport TestA\ntheorem test_b : TrustedClaim := test_a\n",
         )
         dag_cache = suite / "dag-cache"
+        # What is under test is the module and inspection caches, which start out empty. The tool
+        # binaries are Group 15's: rebuilding them here is two more minutes of `leanc`.
+        seed_tool_binaries(dag_cache)
         with patch.object(runner, "DOWNSTREAM_TARGETS", targets):
             def downstream_run(**options):
                 checker = runner.Checker(root, lean, temp_parent=suite, **options)
@@ -2627,108 +2828,6 @@ def self_test(checkout: Path, lean: Path | None) -> int:
             assert not list(broken.stage.glob("request-*-downstream-audit.json"))
         shutil.rmtree(dag_cache, ignore_errors=True)
         done("--downstream-jobs: identical artifacts and reports, warm cache hit, clean compile failure")
-
-        # 31d. Kernel-replay guards of OleanEnvAuditor. `OleanForge` rewrites one stored declaration
-        # of a compiled module the way a hostile build could: no kernel sees the result.
-        ol3 = olean_checker()
-        olean_module(ol3, "OlEp1Ind", prelude_init + (
-            "inductive Ep1Tree where\n  | leaf\n  | node (l r : Ep1Tree)\n"
-            "mutual\n"
-            "inductive Ep1QB : Bool → Type where\n  | mk : Ep1QA true → Ep1QB true\n"
-            "inductive Ep1QA : Bool → Type where\n  | nil : Ep1QA false\n  | cons : Ep1QB true → Ep1QA true\n"
-            "end\n"
-            "inductive Ep1Rose where\n  | node (kids : List Ep1Rose)\n"
-            "def ep1Size : Ep1Tree → Nat\n  | .leaf => 1\n  | .node l r => ep1Size l + ep1Size r\n"
-            "theorem ep1_leaf_size : ep1Size .leaf = 1 := rfl\n"), ["Init"])
-        ep1_clean = olean_accept(ol3, ["OlEp1Ind"])
-        assert ep1_clean["replay"] is True and ep1_clean["replayedDeclarations"] > 20, ep1_clean
-        forge_script = ol3.stage / "OleanForge.lean"
-        forge_script.write_text(
-            "import Lean\nopen Lean\n\n"
-            "def forge (op : String) (target : Name) (ci : ConstantInfo) : ConstantInfo :=\n"
-            "  if ci.name != target then ci else\n"
-            "  match op, ci with\n"
-            "  | \"unsafe-ctor\", .ctorInfo v => .ctorInfo { v with isUnsafe := true }\n"
-            "  | \"unsafe-rec\", .recInfo v => .recInfo { v with isUnsafe := true }\n"
-            "  | \"ind-params\", .inductInfo v =>\n"
-            "    .inductInfo { v with numParams := v.numParams + 1, numIndices := v.numIndices - 1 }\n"
-            "  | \"ind-isrec\", .inductInfo v => .inductInfo { v with isRec := !v.isRec }\n"
-            "  | \"ind-nested\", .inductInfo v => .inductInfo { v with numNested := 0 }\n"
-            "  | \"thm-value\", .thmInfo v => .thmInfo { v with value := mkConst ``True.intro }\n"
-            "  | \"thm-circ\", .thmInfo v => .thmInfo { v with value := mkConst `ep1CircHelper }\n"
-            "  | \"def-all\", .defnInfo v => .defnInfo { v with all := [v.name, `forgedGhostPeer] }\n"
-            "  | _, _ => ci\n\n"
-            "def main (args : List String) : IO UInt32 := do\n"
-            "  let [op, input, output, moduleName, targetName] := args\n"
-            "    | IO.eprintln \"usage: OleanForge <op> <in.olean> <out.olean> <module> <declaration>\"; return 2\n"
-            "  let target := targetName.toName\n"
-            "  let (data, _) ← readModuleData (System.FilePath.mk input)\n"
-            "  let mut constants := data.constants.map (forge op target)\n"
-            "  if op == \"quot\" then\n"
-            "    constants := constants.push\n"
-            "      (.quotInfo { name := target, levelParams := [], type := mkConst ``False, kind := .type })\n"
-            "  else if !data.constants.any (fun ci => ci.name == target) then\n"
-            "    IO.eprintln s!\"no declaration named {target}\"\n"
-            "    return 3\n"
-            "  let forged : ModuleData :=\n"
-            "    { data with constants := constants, constNames := constants.map (·.name) }\n"
-            "  saveModuleData (System.FilePath.mk output) moduleName.toName forged\n"
-            "  return 0\n")
-
-        def forged_reject(case, module, op, target, *needles, before=(), after=()):
-            """Forge `target` in a copy of `module`'s `.olean` and audit `before + [module] + after`."""
-            honest = ol3.artifacts[module]
-            forged = ol3.stage / "olean-forged" / case / (module + ".olean")
-            forged.parent.mkdir(parents=True)
-            ol3.process("olean-forge-" + case,
-                        ["--run", str(forge_script), op, honest[0][0], str(forged), module, target])
-            ol3.artifacts[module] = [[str(forged)], []]
-            try:
-                return olean_reject(ol3, [*before, module, *after], *needles)
-            finally:
-                ol3.artifacts[module] = honest
-
-        # A quotient declaration of any name and type is replayed as the argument-less `quotDecl`.
-        forged_reject("quot", "OlEp1Ind", "quot", "Ep1FakeQuot", "[forgedQuotDeclaration] Ep1FakeQuot")
-        # lean4#16894: the replay skips an unsafe constructor or recursor of a safe inductive type.
-        forged_reject("unsafe-ctor", "OlEp1Ind", "unsafe-ctor", "Ep1Tree.leaf",
-                      "[unsafeCtorOrRec] Ep1Tree.leaf", "[unsafeDeclaration] Ep1Tree.leaf")
-        forged_reject("unsafe-rec", "OlEp1Ind", "unsafe-rec", "Ep1Rose.rec_1", "[unsafeCtorOrRec] Ep1Rose.rec_1")
-        # The replay never compares a stored `InductiveVal` with the one the kernel regenerates.
-        forged_reject("ind-params", "OlEp1Ind", "ind-params", "Ep1QB", "[inductiveMetadataMismatch] Ep1QB")
-        forged_reject("ind-isrec", "OlEp1Ind", "ind-isrec", "Ep1Tree", "[inductiveMetadataMismatch] Ep1Tree")
-        forged_reject("ind-nested", "OlEp1Ind", "ind-nested", "Ep1Rose", "[inductiveMetadataMismatch] Ep1Rose")
-        forged_reject("def-all", "OlEp1Ind", "def-all", "ep1Size", "[declarationAllMismatch] ep1Size")
-        # Two modules may prove one theorem (here under an ordinary and under a reserved name): both
-        # proofs are kernel-checked. `finalizeImport` attributes the name to the first module and
-        # serves the proof of the last, so a forged proof in the last one is what importers see.
-        olean_module(ol3, "OlEp1DupA", prelude_init + "theorem ep1Dup : (0 : Nat) = 0 := rfl\n", ["Init"])
-        olean_module(ol3, "OlEp1DupB", prelude_init + "theorem ep1Dup : (0 : Nat) = 0 := id rfl\n", ["Init"])
-        assert olean_accept(ol3, ["OlEp1DupA", "OlEp1DupB"])["replay"] is True
-        forged_reject("dup-served", "OlEp1DupB", "thm-value", "ep1Dup", "[loadedEnvMismatch] ep1Dup",
-                      before=["OlEp1DupA"])
-        forged_reject("dup-replayed", "OlEp1DupB", "thm-value", "ep1Dup", "[kernelReplayFailed]",
-                      after=["OlEp1DupA"])
-        olean_module(ol3, "OlEp1Fn", prelude_init + "def ep1F : Nat → Nat | 0 => 0 | n + 1 => n\n", ["Init"])
-        for user in ("OlEp1UseA", "OlEp1UseB"):
-            olean_module(ol3, user, f"prelude\nimport Init\nimport OlEp1Fn\n"
-                         f"theorem {user[0].lower() + user[1:]} : ep1F 0 = 0 := ep1F.eq_1\n", ["Init", "OlEp1Fn"])
-        assert olean_accept(ol3, ["OlEp1Fn", "OlEp1UseA", "OlEp1UseB"])["replay"] is True
-        forged_reject("dup-reserved", "OlEp1UseB", "thm-value", "ep1F.eq_1", "[loadedEnvMismatch] ep1F.eq_1",
-                      before=["OlEp1Fn", "OlEp1UseA"])
-        # 2-hop circular duplicate theorem (`ep1CircT -> ep1CircHelper -> ep1CircT`) must be rejected.
-        olean_module(ol3, "OlEp1CircA", prelude_init + (
-            "theorem ep1CircT : (0 : Nat) = 0 := rfl\n"
-            "theorem ep1CircHelper : (0 : Nat) = 0 := ep1CircT\n"), ["Init"])
-        olean_module(ol3, "OlEp1CircB", prelude_init + "theorem ep1CircT : (0 : Nat) = 0 := id rfl\n", ["Init"])
-        forged_reject("dup-circ-2hop", "OlEp1CircB", "thm-circ", "ep1CircT", "[loadedEnvMismatch] ep1CircT",
-                      before=["OlEp1CircA"])
-        runner.make_tree_writable(ol3.stage)
-        shutil.rmtree(ol3.stage)
-        runner.make_tree_writable(ol3.checkout)
-        shutil.rmtree(ol3.checkout)
-        done("OleanEnvAuditor replay guards: forged quotient, inductive metadata, lean4#16894 unsafe "
-             "constructor/recursor, mutual all, and duplicate theorem copies")
     except BaseException as error:
         (suite / "failure.traceback").write_text(traceback.format_exc())
         print(f"SELF-TEST FAILED: {error}\nPreserved fixture sources/raw logs: {suite}", file=sys.stderr)
@@ -2737,6 +2836,7 @@ def self_test(checkout: Path, lean: Path | None) -> int:
         # This module loads its own copy of the checker; its per-process auditor binaries are not
         # the ones `check_trusted.main()` removes.
         runner.remove_process_binaries()
+        shutil.rmtree(tool_binaries, ignore_errors=True)
     print(f"PASS: {len(passed)} fixture groups in {time.monotonic() - started:.1f}s; sequential, no research builds")
     shutil.rmtree(suite)
     return 0

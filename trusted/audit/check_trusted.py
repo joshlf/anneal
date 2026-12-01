@@ -1562,6 +1562,10 @@ class Checker:
         """Compile theory/, examples/, and tests/ against audited Trusted artifacts and run downstream-audit."""
         if targets is None:
             targets = DOWNSTREAM_TARGETS
+        # One target per module, whatever `--downstream-jobs` is: a second entry would compile
+        # onto the first one's output and setup file.
+        if len({module for module, _, _, _ in targets}) != len(targets):
+            raise Failure(1, "preflight", "duplicate downstream target module")
         examples_toolchain = self.checkout / "examples/lean-toolchain"
         examples_lakefile = self.checkout / "examples/lakefile.toml"
         inputs = [self.checkout / path for _, path, _, _ in targets]
