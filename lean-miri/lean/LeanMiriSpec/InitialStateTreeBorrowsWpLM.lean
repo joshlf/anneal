@@ -3908,7 +3908,7 @@ def ep1BodyMultiStmtPositive : CapturedMir :=
   mkEp1Body "ep1::multi_stmt_positive" [ep1U32Decl, ep1TmpDecl]
     [ { statements :=
           [ { kind := .storageLive 1, span := "s0" },
-            { kind := .assign ⟨1, []⟩ (.use (.constant ⟨ep1U32Ty, .scalar (.int ⟨42, 4⟩)⟩)),
+            { kind := .assign ⟨1, []⟩ (.use (.constant ⟨ep1U32Ty, .scalar (.int ⟨42, 4⟩), .nil⟩)),
               span := "s1" },
             { kind := .placeMention ⟨1, []⟩, span := "s2" },
             { kind := .nop, span := "s3" },
@@ -4223,7 +4223,7 @@ private def ep1Ptr2Decl : LocalDecl := ⟨.mut, ep1MutPtrU32Ty, some "p_read"⟩
 def ep1BodyTbDerefWriteAndRead : CapturedMir :=
   mkEp1Body "ep1::tb_deref_write_and_read" [ep1U32Decl, ep1Ptr1Decl, ep1Ptr2Decl]
     [ { statements :=
-          [ { kind := .assign ⟨1, [.deref]⟩ (.use (.constant ⟨ep1U32Ty, .scalar (.int ⟨99, 4⟩)⟩)),
+          [ { kind := .assign ⟨1, [.deref]⟩ (.use (.constant ⟨ep1U32Ty, .scalar (.int ⟨99, 4⟩), .nil⟩)),
               span := "s0" },
             { kind := .assign ⟨0, []⟩ (.use (.copy ⟨2, [.deref]⟩)),
               span := "s1" } ],
@@ -6062,7 +6062,7 @@ theorem witness_vendored_placeMachine_tb_step_positive_and_ub_refutations :
       .ok (allocRange (Size.ofBytes 8) (Size.ofBytes 4)) := by kernel_rfl
   have hBack1 : ∀ {α : Type} (x : α), (#[x] : Array α).back? = some x := fun _ => rfl
   let stmt0 : Miri.MIR.Statement :=
-    translateStmt { kind := .assign ⟨1, [.deref]⟩ (.use (.constant ⟨ep1U32Ty, .scalar (.int ⟨99, 4⟩)⟩)),
+    translateStmt { kind := .assign ⟨1, [.deref]⟩ (.use (.constant ⟨ep1U32Ty, .scalar (.int ⟨99, 4⟩), .nil⟩)),
                     span := "s0" }
   let stmt1 : Miri.MIR.Statement :=
     translateStmt { kind := .assign ⟨0, []⟩ (.use (.copy ⟨2, [.deref]⟩)),

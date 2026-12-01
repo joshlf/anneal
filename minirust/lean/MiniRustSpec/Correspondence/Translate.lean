@@ -3467,16 +3467,18 @@ theorem rvalueOk_cast_intToInt_to_char_eq_false (layouts : Layout.LayoutTable)
 
 theorem translateRvalue_cast_intToInt_from_char_const_eq_none (layouts : Layout.LayoutTable)
     (decls : List MirAst.LocalDecl) (targetTy : Option MirAst.Ty)
-    (val : MirAst.ConstValue) (cLayoutIdx : Nat) (castTy : MirAst.Ty) :
+    (val : MirAst.ConstValue) (cLayoutIdx : Nat) (castTy : MirAst.Ty)
+    (constArgs : List (Option Nat) := .nil) :
     translateRvalue layouts decls targetTy
-      (.cast .intToInt (.constant ⟨⟨.char, cLayoutIdx⟩, val⟩) castTy) = none := by
+      (.cast .intToInt (.constant ⟨⟨.char, cLayoutIdx⟩, val, constArgs⟩) castTy) = none := by
   simp [translateRvalue, Option.bind_eq_bind, operandType, scalarTypeOf_char]
 
 theorem rvalueOk_cast_intToInt_from_char_const_eq_false (layouts : Layout.LayoutTable)
     (decls : List MirAst.LocalDecl) (it : Gen.IntType)
-    (val : MirAst.ConstValue) (cLayoutIdx : Nat) (castTy : MirAst.Ty) :
+    (val : MirAst.ConstValue) (cLayoutIdx : Nat) (castTy : MirAst.Ty)
+    (constArgs : List (Option Nat) := .nil) :
     rvalueOk layouts decls it
-      (.cast .intToInt (.constant ⟨⟨.char, cLayoutIdx⟩, val⟩) castTy) = false := by
+      (.cast .intToInt (.constant ⟨⟨.char, cLayoutIdx⟩, val, constArgs⟩) castTy) = false := by
   simp [rvalueOk, operandIntType, intTypeOf, intTyBytes, operandOkB, operandIsBool, operandType,
     scalarTypeOf_char]
 

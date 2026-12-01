@@ -988,19 +988,19 @@ def ep1Layouts : LayoutTable :=
 @[reducible] def opIdx (l : Local) (idx : Nat) : Operand := .copy (plIdx l idx)
 
 @[reducible] def cU32Op (n : Nat) : Operand :=
-  .constant ⟨tyU32, .scalar (.int ⟨n, 4⟩)⟩
+  .constant ⟨tyU32, .scalar (.int ⟨n, 4⟩), .nil⟩
 
 @[reducible] def cBoolOp (b : Bool) : Operand :=
-  .constant ⟨tyBool, .scalar (.int ⟨if b then 1 else 0, 1⟩)⟩
+  .constant ⟨tyBool, .scalar (.int ⟨if b then 1 else 0, 1⟩), .nil⟩
 
 @[reducible] def cIsizeOp (bits : Nat) : Operand :=
-  .constant ⟨tyIsize, .scalar (.int ⟨bits, 8⟩)⟩
+  .constant ⟨tyIsize, .scalar (.int ⟨bits, 8⟩), .nil⟩
 
 @[reducible] def cIsizeNeg (k : Nat) : Operand :=
   cIsizeOp (2 ^ 64 - k)
 
 @[reducible] def cFnOp (path : String) (targs : List RigidTy := []) : Operand :=
-  .constant ⟨⟨.fnDef path targs, 0⟩, .zeroSized⟩
+  .constant ⟨⟨.fnDef path targs, 0⟩, .zeroSized, .nil⟩
 
 @[reducible] def st (k : StatementKind) : Statement := { kind := k, span := "ep1.rs" }
 @[reducible] def tm (k : TerminatorKind) : Terminator := { kind := k, span := "ep1.rs" }

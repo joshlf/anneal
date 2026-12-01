@@ -2535,12 +2535,12 @@ theorem mir_evalTerminator_ub_checks_intrinsic_corresponds
   · unfold evalTerminator mkIntrinsicCallTerm
     simp [extractCalleeDefPath?, extractCalleeTypeArgs, emptyMemory,
       isDirectExactDivTarget, evalDirectRustIntrinsic?, h, hEx,
-      evalNonSelectIntrinsicCall, writeIntrinsicReturn,
+      evalInlineIntrinsicCall, isAtomicIntrinsicKind, evalNonSelectIntrinsicCall, writeIntrinsicReturn,
       writePlaceValue, get?, set?]
   · unfold evalTerminator mkIntrinsicCallTerm
     simp [extractCalleeDefPath?, extractCalleeTypeArgs, evalOperand,
       readProjectedValue, emptyMemory, get?, isDirectExactDivTarget,
-      evalDirectRustIntrinsic?, h, hEx, evalNonSelectIntrinsicCall]
+      evalDirectRustIntrinsic?, h, hEx, evalInlineIntrinsicCall, isAtomicIntrinsicKind, evalNonSelectIntrinsicCall]
 
 /--
 **Theorem L5.20 (`mir_evalTerminator_const_eval_select_intrinsic_corresponds`)**:
@@ -2866,7 +2866,7 @@ theorem mir_evalTerminator_arith_offset_intrinsic_corresponds
     unfold evalTerminator mkIntrinsicCallTerm
     simp [extractCalleeDefPath?, extractCalleeTypeArgs, evalOperand,
       readProjectedValue, emptyMemory, get?, isDirectExactDivTarget,
-      evalDirectRustIntrinsic?, hKind, hEx, evalNonSelectIntrinsicCall,
+      evalDirectRustIntrinsic?, hKind, hEx, evalInlineIntrinsicCall, isAtomicIntrinsicKind, evalNonSelectIntrinsicCall,
       intrinsicRigidTyByteSize, intrinsicRigidTyByteSizeAux, rigidTyKindByteSize,
       intCastTargetBytes, writeIntrinsicReturn, writePlaceValue, set?]
     cases evalArithOffset ptrVal 8 countSc 4 <;> rfl
@@ -2892,7 +2892,7 @@ theorem mir_evalTerminator_arith_offset_intrinsic_corresponds
     unfold evalTerminator mkIntrinsicCallTerm
     simp [extractCalleeDefPath?, extractCalleeTypeArgs, evalOperand,
       readProjectedValue, emptyMemory, get?, isDirectExactDivTarget,
-      evalDirectRustIntrinsic?, hKind, hEx, evalNonSelectIntrinsicCall, hPadSz,
+      evalDirectRustIntrinsic?, hKind, hEx, evalInlineIntrinsicCall, isAtomicIntrinsicKind, evalNonSelectIntrinsicCall, hPadSz,
       writeIntrinsicReturn, writePlaceValue, set?]
     cases evalArithOffset ptrVal 8 countSc 8 <;> rfl
   refine ⟨?_, ?_, ?_, ?_, ?_, ?_, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
@@ -2905,7 +2905,7 @@ theorem mir_evalTerminator_arith_offset_intrinsic_corresponds
   · unfold evalTerminator mkIntrinsicCallTerm
     simp [extractCalleeDefPath?, extractCalleeTypeArgs, evalOperand,
       readProjectedValue, emptyMemory, get?, isDirectExactDivTarget,
-      evalDirectRustIntrinsic?, hKind, hEx, evalNonSelectIntrinsicCall,
+      evalDirectRustIntrinsic?, hKind, hEx, evalInlineIntrinsicCall, isAtomicIntrinsicKind, evalNonSelectIntrinsicCall,
       intrinsicRigidTyByteSize, intrinsicRigidTyByteSizeAux, findDeclLayoutForRigidTy,
       intrinsicUnresolvedLayoutStep]
   · have hUnsizedSz :
@@ -2914,12 +2914,12 @@ theorem mir_evalTerminator_arith_offset_intrinsic_corresponds
     unfold evalTerminator mkIntrinsicCallTerm
     simp [extractCalleeDefPath?, extractCalleeTypeArgs, evalOperand,
       readProjectedValue, emptyMemory, get?, isDirectExactDivTarget,
-      evalDirectRustIntrinsic?, hKind, hEx, evalNonSelectIntrinsicCall, hUnsizedSz,
+      evalDirectRustIntrinsic?, hKind, hEx, evalInlineIntrinsicCall, isAtomicIntrinsicKind, evalNonSelectIntrinsicCall, hUnsizedSz,
       intrinsicUnresolvedLayoutStep]
   · unfold evalTerminator mkIntrinsicCallTerm
     simp [extractCalleeDefPath?, extractCalleeTypeArgs, evalOperand,
       readProjectedValue, emptyMemory, get?, isDirectExactDivTarget,
-      evalDirectRustIntrinsic?, hKind, hEx, evalNonSelectIntrinsicCall,
+      evalDirectRustIntrinsic?, hKind, hEx, evalInlineIntrinsicCall, isAtomicIntrinsicKind, evalNonSelectIntrinsicCall,
       intrinsicRigidTyByteSize, intrinsicRigidTyByteSizeAux,
       findDeclLayoutForRigidTy, intrinsicUnresolvedLayoutStep]
 
@@ -2975,7 +2975,7 @@ theorem mir_evalTerminator_bit_intrinsics_corresponds
     unfold evalTerminator mkIntrinsicCallTerm
     simp [extractCalleeDefPath?, extractCalleeTypeArgs, evalOperand,
       readProjectedValue, emptyMemory, get?, isDirectExactDivTarget,
-      evalDirectRustIntrinsic?, h, hEx, evalNonSelectIntrinsicCall,
+      evalDirectRustIntrinsic?, h, hEx, evalInlineIntrinsicCall, isAtomicIntrinsicKind, evalNonSelectIntrinsicCall,
       writeIntrinsicScalarResult, writeIntrinsicReturn, writePlaceValue, set?]
     cases evalCtlz sc <;> rfl
   · have h : classifyRustIntrinsic? "core::intrinsics::ctlz_nonzero" = .some .ctlzNonzero := rfl
@@ -2983,7 +2983,7 @@ theorem mir_evalTerminator_bit_intrinsics_corresponds
     unfold evalTerminator mkIntrinsicCallTerm
     simp [extractCalleeDefPath?, extractCalleeTypeArgs, evalOperand,
       readProjectedValue, emptyMemory, get?, isDirectExactDivTarget,
-      evalDirectRustIntrinsic?, h, hEx, evalNonSelectIntrinsicCall,
+      evalDirectRustIntrinsic?, h, hEx, evalInlineIntrinsicCall, isAtomicIntrinsicKind, evalNonSelectIntrinsicCall,
       writeIntrinsicScalarResult, writeIntrinsicReturn, writePlaceValue, set?]
     cases evalCtlzNonzero sc <;> rfl
   · have h : classifyRustIntrinsic? "core::intrinsics::cttz" = .some .cttz := rfl
@@ -2991,7 +2991,7 @@ theorem mir_evalTerminator_bit_intrinsics_corresponds
     unfold evalTerminator mkIntrinsicCallTerm
     simp [extractCalleeDefPath?, extractCalleeTypeArgs, evalOperand,
       readProjectedValue, emptyMemory, get?, isDirectExactDivTarget,
-      evalDirectRustIntrinsic?, h, hEx, evalNonSelectIntrinsicCall,
+      evalDirectRustIntrinsic?, h, hEx, evalInlineIntrinsicCall, isAtomicIntrinsicKind, evalNonSelectIntrinsicCall,
       writeIntrinsicScalarResult, writeIntrinsicReturn, writePlaceValue, set?]
     cases evalCttz sc <;> rfl
   · have h : classifyRustIntrinsic? "core::intrinsics::cttz_nonzero" = .some .cttzNonzero := rfl
@@ -2999,7 +2999,7 @@ theorem mir_evalTerminator_bit_intrinsics_corresponds
     unfold evalTerminator mkIntrinsicCallTerm
     simp [extractCalleeDefPath?, extractCalleeTypeArgs, evalOperand,
       readProjectedValue, emptyMemory, get?, isDirectExactDivTarget,
-      evalDirectRustIntrinsic?, h, hEx, evalNonSelectIntrinsicCall,
+      evalDirectRustIntrinsic?, h, hEx, evalInlineIntrinsicCall, isAtomicIntrinsicKind, evalNonSelectIntrinsicCall,
       writeIntrinsicScalarResult, writeIntrinsicReturn, writePlaceValue, set?]
     cases evalCttzNonzero sc <;> rfl
   · have h : classifyRustIntrinsic? "core::intrinsics::ctpop" = .some .ctpop := rfl
@@ -3007,7 +3007,7 @@ theorem mir_evalTerminator_bit_intrinsics_corresponds
     unfold evalTerminator mkIntrinsicCallTerm
     simp [extractCalleeDefPath?, extractCalleeTypeArgs, evalOperand,
       readProjectedValue, emptyMemory, get?, isDirectExactDivTarget,
-      evalDirectRustIntrinsic?, h, hEx, evalNonSelectIntrinsicCall,
+      evalDirectRustIntrinsic?, h, hEx, evalInlineIntrinsicCall, isAtomicIntrinsicKind, evalNonSelectIntrinsicCall,
       writeIntrinsicScalarResult, writeIntrinsicReturn, writePlaceValue, set?]
     cases evalCtpop sc <;> rfl
   · have h : classifyRustIntrinsic? "core::intrinsics::bswap" = .some .bswap := rfl
@@ -3015,7 +3015,7 @@ theorem mir_evalTerminator_bit_intrinsics_corresponds
     unfold evalTerminator mkIntrinsicCallTerm
     simp [extractCalleeDefPath?, extractCalleeTypeArgs, evalOperand,
       readProjectedValue, emptyMemory, get?, isDirectExactDivTarget,
-      evalDirectRustIntrinsic?, h, hEx, evalNonSelectIntrinsicCall,
+      evalDirectRustIntrinsic?, h, hEx, evalInlineIntrinsicCall, isAtomicIntrinsicKind, evalNonSelectIntrinsicCall,
       writeIntrinsicScalarResult, writeIntrinsicReturn, writePlaceValue, set?]
     cases evalBswap sc <;> rfl
   · have h : classifyRustIntrinsic? "core::intrinsics::bitreverse" = .some .bitreverse := rfl
@@ -3023,7 +3023,7 @@ theorem mir_evalTerminator_bit_intrinsics_corresponds
     unfold evalTerminator mkIntrinsicCallTerm
     simp [extractCalleeDefPath?, extractCalleeTypeArgs, evalOperand,
       readProjectedValue, emptyMemory, get?, isDirectExactDivTarget,
-      evalDirectRustIntrinsic?, h, hEx, evalNonSelectIntrinsicCall,
+      evalDirectRustIntrinsic?, h, hEx, evalInlineIntrinsicCall, isAtomicIntrinsicKind, evalNonSelectIntrinsicCall,
       writeIntrinsicScalarResult, writeIntrinsicReturn, writePlaceValue, set?]
     cases evalBitreverse sc <;> rfl
 
@@ -3101,7 +3101,7 @@ theorem mir_evalTerminator_wrapping_saturating_unchecked_intrinsics_corresponds
     unfold evalTerminator mkIntrinsicCallTerm
     simp [extractCalleeDefPath?, extractCalleeTypeArgs, evalOperand,
       readProjectedValue, emptyMemory, get?, isDirectExactDivTarget,
-      evalDirectRustIntrinsic?, h, hEx, evalNonSelectIntrinsicCall,
+      evalDirectRustIntrinsic?, h, hEx, evalInlineIntrinsicCall, isAtomicIntrinsicKind, evalNonSelectIntrinsicCall,
       writeIntrinsicScalarResult, writeIntrinsicReturn, writePlaceValue, set?]
     cases evalWrappingAdd lhs rhs <;> rfl
   · have h : classifyRustIntrinsic? "core::intrinsics::wrapping_sub" = .some .wrappingSub := rfl
@@ -3109,7 +3109,7 @@ theorem mir_evalTerminator_wrapping_saturating_unchecked_intrinsics_corresponds
     unfold evalTerminator mkIntrinsicCallTerm
     simp [extractCalleeDefPath?, extractCalleeTypeArgs, evalOperand,
       readProjectedValue, emptyMemory, get?, isDirectExactDivTarget,
-      evalDirectRustIntrinsic?, h, hEx, evalNonSelectIntrinsicCall,
+      evalDirectRustIntrinsic?, h, hEx, evalInlineIntrinsicCall, isAtomicIntrinsicKind, evalNonSelectIntrinsicCall,
       writeIntrinsicScalarResult, writeIntrinsicReturn, writePlaceValue, set?]
     cases evalWrappingSub lhs rhs <;> rfl
   · have h : classifyRustIntrinsic? "core::intrinsics::wrapping_mul" = .some .wrappingMul := rfl
@@ -3117,7 +3117,7 @@ theorem mir_evalTerminator_wrapping_saturating_unchecked_intrinsics_corresponds
     unfold evalTerminator mkIntrinsicCallTerm
     simp [extractCalleeDefPath?, extractCalleeTypeArgs, evalOperand,
       readProjectedValue, emptyMemory, get?, isDirectExactDivTarget,
-      evalDirectRustIntrinsic?, h, hEx, evalNonSelectIntrinsicCall,
+      evalDirectRustIntrinsic?, h, hEx, evalInlineIntrinsicCall, isAtomicIntrinsicKind, evalNonSelectIntrinsicCall,
       writeIntrinsicScalarResult, writeIntrinsicReturn, writePlaceValue, set?]
     cases evalWrappingMul lhs rhs <;> rfl
   · have h : classifyRustIntrinsic? "core::intrinsics::saturating_add" = .some .saturatingAdd := rfl
@@ -3125,7 +3125,7 @@ theorem mir_evalTerminator_wrapping_saturating_unchecked_intrinsics_corresponds
     unfold evalTerminator mkIntrinsicCallTerm
     simp [extractCalleeDefPath?, extractCalleeTypeArgs, evalOperand,
       readProjectedValue, emptyMemory, get?, isDirectExactDivTarget,
-      evalDirectRustIntrinsic?, h, hEx, evalNonSelectIntrinsicCall,
+      evalDirectRustIntrinsic?, h, hEx, evalInlineIntrinsicCall, isAtomicIntrinsicKind, evalNonSelectIntrinsicCall,
       writeIntrinsicScalarResult, writeIntrinsicReturn, writePlaceValue, set?]
     cases evalSaturatingAdd lhs rhs true <;> rfl
   · have h : classifyRustIntrinsic? "core::intrinsics::saturating_sub" = .some .saturatingSub := rfl
@@ -3133,7 +3133,7 @@ theorem mir_evalTerminator_wrapping_saturating_unchecked_intrinsics_corresponds
     unfold evalTerminator mkIntrinsicCallTerm
     simp [extractCalleeDefPath?, extractCalleeTypeArgs, evalOperand,
       readProjectedValue, emptyMemory, get?, isDirectExactDivTarget,
-      evalDirectRustIntrinsic?, h, hEx, evalNonSelectIntrinsicCall,
+      evalDirectRustIntrinsic?, h, hEx, evalInlineIntrinsicCall, isAtomicIntrinsicKind, evalNonSelectIntrinsicCall,
       writeIntrinsicScalarResult, writeIntrinsicReturn, writePlaceValue, set?]
     cases evalSaturatingSub lhs rhs false <;> rfl
   · have h : classifyRustIntrinsic? "core::intrinsics::unchecked_shl" = .some .uncheckedShl := rfl
@@ -3141,7 +3141,7 @@ theorem mir_evalTerminator_wrapping_saturating_unchecked_intrinsics_corresponds
     unfold evalTerminator mkIntrinsicCallTerm
     simp [extractCalleeDefPath?, extractCalleeTypeArgs, evalOperand,
       readProjectedValue, emptyMemory, get?, isDirectExactDivTarget,
-      evalDirectRustIntrinsic?, h, hEx, evalNonSelectIntrinsicCall,
+      evalDirectRustIntrinsic?, h, hEx, evalInlineIntrinsicCall, isAtomicIntrinsicKind, evalNonSelectIntrinsicCall,
       writeIntrinsicScalarResult, writeIntrinsicReturn, writePlaceValue, set?]
     cases evalUncheckedShl lhs rhs true <;> rfl
   · have h : classifyRustIntrinsic? "core::intrinsics::unchecked_shr" = .some .uncheckedShr := rfl
@@ -3149,7 +3149,7 @@ theorem mir_evalTerminator_wrapping_saturating_unchecked_intrinsics_corresponds
     unfold evalTerminator mkIntrinsicCallTerm
     simp [extractCalleeDefPath?, extractCalleeTypeArgs, evalOperand,
       readProjectedValue, emptyMemory, get?, isDirectExactDivTarget,
-      evalDirectRustIntrinsic?, h, hEx, evalNonSelectIntrinsicCall,
+      evalDirectRustIntrinsic?, h, hEx, evalInlineIntrinsicCall, isAtomicIntrinsicKind, evalNonSelectIntrinsicCall,
       writeIntrinsicScalarResult, writeIntrinsicReturn, writePlaceValue, set?]
     cases evalUncheckedShr lhs rhs true false <;> rfl
   · have h : classifyRustIntrinsic? "core::intrinsics::unchecked_add" = .some .uncheckedAdd := rfl
@@ -3157,7 +3157,7 @@ theorem mir_evalTerminator_wrapping_saturating_unchecked_intrinsics_corresponds
     unfold evalTerminator mkIntrinsicCallTerm
     simp [extractCalleeDefPath?, extractCalleeTypeArgs, evalOperand,
       readProjectedValue, emptyMemory, get?, isDirectExactDivTarget,
-      evalDirectRustIntrinsic?, h, hEx, evalNonSelectIntrinsicCall,
+      evalDirectRustIntrinsic?, h, hEx, evalInlineIntrinsicCall, isAtomicIntrinsicKind, evalNonSelectIntrinsicCall,
       writeIntrinsicScalarResult, writeIntrinsicReturn, writePlaceValue, set?]
     cases evalUncheckedAdd lhs rhs true <;> rfl
   · have h : classifyRustIntrinsic? "core::intrinsics::unchecked_sub" = .some .uncheckedSub := rfl
@@ -3165,7 +3165,7 @@ theorem mir_evalTerminator_wrapping_saturating_unchecked_intrinsics_corresponds
     unfold evalTerminator mkIntrinsicCallTerm
     simp [extractCalleeDefPath?, extractCalleeTypeArgs, evalOperand,
       readProjectedValue, emptyMemory, get?, isDirectExactDivTarget,
-      evalDirectRustIntrinsic?, h, hEx, evalNonSelectIntrinsicCall,
+      evalDirectRustIntrinsic?, h, hEx, evalInlineIntrinsicCall, isAtomicIntrinsicKind, evalNonSelectIntrinsicCall,
       writeIntrinsicScalarResult, writeIntrinsicReturn, writePlaceValue, set?]
     cases evalUncheckedSub lhs rhs false <;> rfl
   · have h : classifyRustIntrinsic? "core::intrinsics::unchecked_mul" = .some .uncheckedMul := rfl
@@ -3173,7 +3173,7 @@ theorem mir_evalTerminator_wrapping_saturating_unchecked_intrinsics_corresponds
     unfold evalTerminator mkIntrinsicCallTerm
     simp [extractCalleeDefPath?, extractCalleeTypeArgs, evalOperand,
       readProjectedValue, emptyMemory, get?, isDirectExactDivTarget,
-      evalDirectRustIntrinsic?, h, hEx, evalNonSelectIntrinsicCall,
+      evalDirectRustIntrinsic?, h, hEx, evalInlineIntrinsicCall, isAtomicIntrinsicKind, evalNonSelectIntrinsicCall,
       writeIntrinsicScalarResult, writeIntrinsicReturn, writePlaceValue, set?]
     cases evalUncheckedMul lhs rhs true <;> rfl
   · have h : classifyRustIntrinsic? "core::intrinsics::unchecked_div" = .some .uncheckedDiv := rfl
@@ -3181,7 +3181,7 @@ theorem mir_evalTerminator_wrapping_saturating_unchecked_intrinsics_corresponds
     unfold evalTerminator mkIntrinsicCallTerm
     simp [extractCalleeDefPath?, extractCalleeTypeArgs, evalOperand,
       readProjectedValue, emptyMemory, get?, isDirectExactDivTarget,
-      evalDirectRustIntrinsic?, h, hEx, evalNonSelectIntrinsicCall,
+      evalDirectRustIntrinsic?, h, hEx, evalInlineIntrinsicCall, isAtomicIntrinsicKind, evalNonSelectIntrinsicCall,
       writeIntrinsicScalarResult, writeIntrinsicReturn, writePlaceValue, set?]
     cases evalUncheckedDiv lhs rhs true <;> rfl
   · have h : classifyRustIntrinsic? "core::intrinsics::unchecked_rem" = .some .uncheckedRem := rfl
@@ -3189,7 +3189,7 @@ theorem mir_evalTerminator_wrapping_saturating_unchecked_intrinsics_corresponds
     unfold evalTerminator mkIntrinsicCallTerm
     simp [extractCalleeDefPath?, extractCalleeTypeArgs, evalOperand,
       readProjectedValue, emptyMemory, get?, isDirectExactDivTarget,
-      evalDirectRustIntrinsic?, h, hEx, evalNonSelectIntrinsicCall,
+      evalDirectRustIntrinsic?, h, hEx, evalInlineIntrinsicCall, isAtomicIntrinsicKind, evalNonSelectIntrinsicCall,
       writeIntrinsicScalarResult, writeIntrinsicReturn, writePlaceValue, set?]
     cases evalUncheckedRem lhs rhs true <;> rfl
 
@@ -3445,7 +3445,7 @@ theorem mir_evalTerminator_comparison_and_layout_intrinsics_corresponds
     unfold evalTerminator mkIntrinsicCallTerm
     simp [extractCalleeDefPath?, extractCalleeTypeArgs, evalOperand,
       readProjectedValue, emptyMemory, get?, isDirectExactDivTarget,
-      evalDirectRustIntrinsic?, h, hEx, evalNonSelectIntrinsicCall,
+      evalDirectRustIntrinsic?, h, hEx, evalInlineIntrinsicCall, isAtomicIntrinsicKind, evalNonSelectIntrinsicCall,
       writeIntrinsicScalarResult, writeIntrinsicReturn, writePlaceValue, set?]
     cases evalThreeWayCompare lhs rhs true <;> rfl
   · have h : classifyRustIntrinsic? "core::intrinsics::size_of_val" = .some .sizeOfVal := rfl
@@ -3453,7 +3453,7 @@ theorem mir_evalTerminator_comparison_and_layout_intrinsics_corresponds
     unfold evalTerminator mkIntrinsicCallTerm
     simp [extractCalleeDefPath?, extractCalleeTypeArgs, evalOperand,
       readProjectedValue, emptyMemory, get?, isDirectExactDivTarget,
-      evalDirectRustIntrinsic?, h, hEx, evalNonSelectIntrinsicCall,
+      evalDirectRustIntrinsic?, h, hEx, evalInlineIntrinsicCall, isAtomicIntrinsicKind, evalNonSelectIntrinsicCall,
       intrinsicRigidTyByteSize, intrinsicRigidTyByteSizeAux, rigidTyKindByteSize,
       intCastTargetBytes, writeIntrinsicReturn, writePlaceValue, set?]
     rfl
@@ -3462,7 +3462,7 @@ theorem mir_evalTerminator_comparison_and_layout_intrinsics_corresponds
     unfold evalTerminator mkIntrinsicCallTerm
     simp [extractCalleeDefPath?, extractCalleeTypeArgs, evalOperand,
       readProjectedValue, emptyMemory, get?, isDirectExactDivTarget,
-      evalDirectRustIntrinsic?, h, hEx, evalNonSelectIntrinsicCall,
+      evalDirectRustIntrinsic?, h, hEx, evalInlineIntrinsicCall, isAtomicIntrinsicKind, evalNonSelectIntrinsicCall,
       intrinsicRigidTyByteSize, intrinsicRigidTyByteSizeAux, rigidTyKindByteSize,
       intCastTargetBytes, writeIntrinsicScalarResult, writeIntrinsicReturn,
       writePlaceValue, set?]
@@ -3472,7 +3472,7 @@ theorem mir_evalTerminator_comparison_and_layout_intrinsics_corresponds
     unfold evalTerminator mkIntrinsicCallTerm
     simp [extractCalleeDefPath?, extractCalleeTypeArgs, evalOperand,
       readProjectedValue, emptyMemory, get?, isDirectExactDivTarget,
-      evalDirectRustIntrinsic?, h, hEx, evalNonSelectIntrinsicCall,
+      evalDirectRustIntrinsic?, h, hEx, evalInlineIntrinsicCall, isAtomicIntrinsicKind, evalNonSelectIntrinsicCall,
       intrinsicRigidTyAlign, intrinsicRigidTyAlignAux, intrinsicRigidTyKindAlign,
       intCastTargetBytes, writeIntrinsicReturn, writePlaceValue, set?]
   · have h : classifyRustIntrinsic? "core::intrinsics::align_of_val" = .some .alignOfVal := rfl
@@ -3480,7 +3480,7 @@ theorem mir_evalTerminator_comparison_and_layout_intrinsics_corresponds
     unfold evalTerminator mkIntrinsicCallTerm
     simp [extractCalleeDefPath?, extractCalleeTypeArgs, evalOperand,
       readProjectedValue, emptyMemory, get?, isDirectExactDivTarget,
-      evalDirectRustIntrinsic?, h, hEx, evalNonSelectIntrinsicCall,
+      evalDirectRustIntrinsic?, h, hEx, evalInlineIntrinsicCall, isAtomicIntrinsicKind, evalNonSelectIntrinsicCall,
       intrinsicRigidTyByteSize, intrinsicRigidTyByteSizeAux, rigidTyKindByteSize,
       intrinsicRigidTyAlign, intrinsicRigidTyAlignAux, intrinsicRigidTyKindAlign,
       intCastTargetBytes, writeIntrinsicReturn, writePlaceValue, set?]
@@ -3490,7 +3490,7 @@ theorem mir_evalTerminator_comparison_and_layout_intrinsics_corresponds
     unfold evalTerminator mkIntrinsicCallTerm
     simp [extractCalleeDefPath?, extractCalleeTypeArgs, evalOperand,
       readProjectedValue, emptyMemory, get?, isDirectExactDivTarget,
-      evalDirectRustIntrinsic?, h, hEx, evalNonSelectIntrinsicCall]
+      evalDirectRustIntrinsic?, h, hEx, evalInlineIntrinsicCall, isAtomicIntrinsicKind, evalNonSelectIntrinsicCall]
   · have h : classifyRustIntrinsic? "core::intrinsics::size_of_val" = .some .sizeOfVal := rfl
     have hEx : stringEq "core::intrinsics::size_of_val" "core::intrinsics::exact_div" = false := rfl
     have hPadSz :
@@ -3499,7 +3499,7 @@ theorem mir_evalTerminator_comparison_and_layout_intrinsics_corresponds
     unfold evalTerminator mkIntrinsicCallTerm
     simp [extractCalleeDefPath?, extractCalleeTypeArgs, evalOperand,
       readProjectedValue, emptyMemory, get?, isDirectExactDivTarget,
-      evalDirectRustIntrinsic?, h, hEx, evalNonSelectIntrinsicCall, hPadSz,
+      evalDirectRustIntrinsic?, h, hEx, evalInlineIntrinsicCall, isAtomicIntrinsicKind, evalNonSelectIntrinsicCall, hPadSz,
       writeIntrinsicReturn, writePlaceValue, set?]
     rfl
   · have h : classifyRustIntrinsic? "core::intrinsics::size_of_val" = .some .sizeOfVal := rfl
@@ -3507,31 +3507,31 @@ theorem mir_evalTerminator_comparison_and_layout_intrinsics_corresponds
     unfold evalTerminator mkIntrinsicCallTerm
     simp [extractCalleeDefPath?, extractCalleeTypeArgs, evalOperand,
       readProjectedValue, emptyMemory, get?, isDirectExactDivTarget,
-      evalDirectRustIntrinsic?, h, hEx, evalNonSelectIntrinsicCall]
+      evalDirectRustIntrinsic?, h, hEx, evalInlineIntrinsicCall, isAtomicIntrinsicKind, evalNonSelectIntrinsicCall]
   · have h : classifyRustIntrinsic? "core::intrinsics::align_of_val" = .some .alignOfVal := rfl
     have hEx : stringEq "core::intrinsics::align_of_val" "core::intrinsics::exact_div" = false := rfl
     unfold evalTerminator mkIntrinsicCallTerm
     simp [extractCalleeDefPath?, extractCalleeTypeArgs, evalOperand,
       readProjectedValue, emptyMemory, get?, isDirectExactDivTarget,
-      evalDirectRustIntrinsic?, h, hEx, evalNonSelectIntrinsicCall]
+      evalDirectRustIntrinsic?, h, hEx, evalInlineIntrinsicCall, isAtomicIntrinsicKind, evalNonSelectIntrinsicCall]
   · have h : classifyRustIntrinsic? "core::intrinsics::size_of_val" = .some .sizeOfVal := rfl
     have hEx : stringEq "core::intrinsics::size_of_val" "core::intrinsics::exact_div" = false := rfl
     unfold evalTerminator mkIntrinsicCallTerm
     simp [extractCalleeDefPath?, extractCalleeTypeArgs, evalOperand,
       readProjectedValue, emptyMemory, get?, isDirectExactDivTarget,
-      evalDirectRustIntrinsic?, h, hEx, evalNonSelectIntrinsicCall]
+      evalDirectRustIntrinsic?, h, hEx, evalInlineIntrinsicCall, isAtomicIntrinsicKind, evalNonSelectIntrinsicCall]
   · have h : classifyRustIntrinsic? "core::intrinsics::align_of_val" = .some .alignOfVal := rfl
     have hEx : stringEq "core::intrinsics::align_of_val" "core::intrinsics::exact_div" = false := rfl
     unfold evalTerminator mkIntrinsicCallTerm
     simp [extractCalleeDefPath?, extractCalleeTypeArgs, evalOperand,
       readProjectedValue, emptyMemory, get?, isDirectExactDivTarget,
-      evalDirectRustIntrinsic?, h, hEx, evalNonSelectIntrinsicCall]
+      evalDirectRustIntrinsic?, h, hEx, evalInlineIntrinsicCall, isAtomicIntrinsicKind, evalNonSelectIntrinsicCall]
   · have h : classifyRustIntrinsic? "core::intrinsics::size_of_val" = .some .sizeOfVal := rfl
     have hEx : stringEq "core::intrinsics::size_of_val" "core::intrinsics::exact_div" = false := rfl
     unfold evalTerminator mkIntrinsicCallTerm
     simp [extractCalleeDefPath?, extractCalleeTypeArgs, evalOperand,
       readProjectedValue, emptyMemory, get?, isDirectExactDivTarget,
-      evalDirectRustIntrinsic?, h, hEx, evalNonSelectIntrinsicCall,
+      evalDirectRustIntrinsic?, h, hEx, evalInlineIntrinsicCall, isAtomicIntrinsicKind, evalNonSelectIntrinsicCall,
       intrinsicRigidTyByteSize, intrinsicRigidTyByteSizeAux,
       findDeclLayoutForRigidTy, intrinsicUnresolvedLayoutStep]
 
@@ -3540,7 +3540,7 @@ theorem mir_evalTerminator_comparison_and_layout_intrinsics_corresponds
     unfold evalTerminator mkIntrinsicCallTerm
     simp [extractCalleeDefPath?, extractCalleeTypeArgs, evalOperand,
       readProjectedValue, emptyMemory, get?, isDirectExactDivTarget,
-      evalDirectRustIntrinsic?, h, hEx, evalNonSelectIntrinsicCall,
+      evalDirectRustIntrinsic?, h, hEx, evalInlineIntrinsicCall, isAtomicIntrinsicKind, evalNonSelectIntrinsicCall,
       writeIntrinsicReturn, writePlaceValue, set?]
     cases evalSliceSizeOfVal 1 lenSc <;> rfl
   · have h : classifyRustIntrinsic? "core::intrinsics::size_of_val" = .some .sizeOfVal := rfl
@@ -3548,27 +3548,27 @@ theorem mir_evalTerminator_comparison_and_layout_intrinsics_corresponds
     unfold evalTerminator mkIntrinsicCallTerm
     simp [extractCalleeDefPath?, extractCalleeTypeArgs, evalOperand,
       readProjectedValue, emptyMemory, get?, isDirectExactDivTarget,
-      evalDirectRustIntrinsic?, h, hEx, evalNonSelectIntrinsicCall,
+      evalDirectRustIntrinsic?, h, hEx, evalInlineIntrinsicCall, isAtomicIntrinsicKind, evalNonSelectIntrinsicCall,
       intrinsicWidePointeeStep]
   · have h : classifyRustIntrinsic? "core::intrinsics::align_of_val" = .some .alignOfVal := rfl
     have hEx : stringEq "core::intrinsics::align_of_val" "core::intrinsics::exact_div" = false := rfl
     unfold evalTerminator mkIntrinsicCallTerm
     simp [extractCalleeDefPath?, extractCalleeTypeArgs, evalOperand,
       readProjectedValue, emptyMemory, get?, isDirectExactDivTarget,
-      evalDirectRustIntrinsic?, h, hEx, evalNonSelectIntrinsicCall,
+      evalDirectRustIntrinsic?, h, hEx, evalInlineIntrinsicCall, isAtomicIntrinsicKind, evalNonSelectIntrinsicCall,
       intrinsicWidePointeeStep]
   · have h : classifyRustIntrinsic? "core::intrinsics::size_of_val" = .some .sizeOfVal := rfl
     have hEx : stringEq "core::intrinsics::size_of_val" "core::intrinsics::exact_div" = false := rfl
     unfold evalTerminator mkIntrinsicCallTerm
     simp [extractCalleeDefPath?, extractCalleeTypeArgs, evalOperand,
       readProjectedValue, emptyMemory, get?, isDirectExactDivTarget,
-      evalDirectRustIntrinsic?, h, hEx, evalNonSelectIntrinsicCall]
+      evalDirectRustIntrinsic?, h, hEx, evalInlineIntrinsicCall, isAtomicIntrinsicKind, evalNonSelectIntrinsicCall]
   · have h : classifyRustIntrinsic? "core::intrinsics::align_of_val" = .some .alignOfVal := rfl
     have hEx : stringEq "core::intrinsics::align_of_val" "core::intrinsics::exact_div" = false := rfl
     unfold evalTerminator mkIntrinsicCallTerm
     simp [extractCalleeDefPath?, extractCalleeTypeArgs, evalOperand,
       readProjectedValue, emptyMemory, get?, isDirectExactDivTarget,
-      evalDirectRustIntrinsic?, h, hEx, evalNonSelectIntrinsicCall]
+      evalDirectRustIntrinsic?, h, hEx, evalInlineIntrinsicCall, isAtomicIntrinsicKind, evalNonSelectIntrinsicCall]
   · have h : classifyRustIntrinsic? "core::intrinsics::size_of_val" = .some .sizeOfVal := rfl
     have hEx : stringEq "core::intrinsics::size_of_val" "core::intrinsics::exact_div" = false := rfl
     have hSz :
@@ -3578,14 +3578,14 @@ theorem mir_evalTerminator_comparison_and_layout_intrinsics_corresponds
     unfold evalTerminator mkIntrinsicCallTerm
     simp [extractCalleeDefPath?, extractCalleeTypeArgs, evalOperand,
       readProjectedValue, emptyMemory, get?, isDirectExactDivTarget,
-      evalDirectRustIntrinsic?, h, hEx, evalNonSelectIntrinsicCall, hSz,
+      evalDirectRustIntrinsic?, h, hEx, evalInlineIntrinsicCall, isAtomicIntrinsicKind, evalNonSelectIntrinsicCall, hSz,
       intrinsicUnresolvedLayoutStep]
   · have h : classifyRustIntrinsic? "core::intrinsics::align_of_val" = .some .alignOfVal := rfl
     have hEx : stringEq "core::intrinsics::align_of_val" "core::intrinsics::exact_div" = false := rfl
     unfold evalTerminator mkIntrinsicCallTerm
     simp [extractCalleeDefPath?, extractCalleeTypeArgs, evalOperand,
       readProjectedValue, emptyMemory, get?, isDirectExactDivTarget,
-      evalDirectRustIntrinsic?, h, hEx, evalNonSelectIntrinsicCall,
+      evalDirectRustIntrinsic?, h, hEx, evalInlineIntrinsicCall, isAtomicIntrinsicKind, evalNonSelectIntrinsicCall,
       intrinsicWidePointeeStep]
 
 /--
@@ -3634,14 +3634,14 @@ theorem mir_evalTerminator_align_of_val_rejects_oversized_slices
   · unfold evalTerminator mkIntrinsicCallTerm
     simp [extractCalleeDefPath?, extractCalleeTypeArgs, evalOperand,
       readProjectedValue, emptyMemory, get?, isDirectExactDivTarget,
-      evalDirectRustIntrinsic?, h, hEx, evalNonSelectIntrinsicCall,
+      evalDirectRustIntrinsic?, h, hEx, evalInlineIntrinsicCall, isAtomicIntrinsicKind, evalNonSelectIntrinsicCall,
       intrinsicRigidTyByteSize, intrinsicRigidTyByteSizeAux, rigidTyKindByteSize,
       intrinsicRigidTyAlign, intrinsicRigidTyAlignAux, intrinsicRigidTyKindAlign,
       intCastTargetBytes, hBig]
   · unfold evalTerminator mkIntrinsicCallTerm
     simp [extractCalleeDefPath?, extractCalleeTypeArgs, evalOperand,
       readProjectedValue, emptyMemory, get?, isDirectExactDivTarget,
-      evalDirectRustIntrinsic?, h, hEx, evalNonSelectIntrinsicCall, hFit,
+      evalDirectRustIntrinsic?, h, hEx, evalInlineIntrinsicCall, isAtomicIntrinsicKind, evalNonSelectIntrinsicCall, hFit,
       writeIntrinsicReturn, writePlaceValue, set?]
 
 /--
@@ -3701,7 +3701,7 @@ theorem mir_evalTerminator_intrinsic_signedness_fails_closed
     unfold evalTerminator mkIntrinsicCallTerm
     simp [extractCalleeDefPath?, extractCalleeTypeArgs, evalOperand,
       readProjectedValue, emptyMemory, get?, isDirectExactDivTarget,
-      evalDirectRustIntrinsic?, h, hEx, evalNonSelectIntrinsicCall,
+      evalDirectRustIntrinsic?, h, hEx, evalInlineIntrinsicCall, isAtomicIntrinsicKind, evalNonSelectIntrinsicCall,
       writeIntrinsicScalarResult, writeIntrinsicReturn, writePlaceValue, set?]
     cases evalThreeWayCompare lhs rhs false <;> rfl
   · have h : classifyRustIntrinsic? "core::intrinsics::saturating_add" = .some .saturatingAdd := rfl
@@ -3709,13 +3709,13 @@ theorem mir_evalTerminator_intrinsic_signedness_fails_closed
     unfold evalTerminator mkIntrinsicCallTerm
     simp [extractCalleeDefPath?, extractCalleeTypeArgs, evalOperand,
       readProjectedValue, emptyMemory, get?, isDirectExactDivTarget,
-      evalDirectRustIntrinsic?, h, hEx, evalNonSelectIntrinsicCall]
+      evalDirectRustIntrinsic?, h, hEx, evalInlineIntrinsicCall, isAtomicIntrinsicKind, evalNonSelectIntrinsicCall]
   · have h : classifyRustIntrinsic? "core::intrinsics::unchecked_shl" = .some .uncheckedShl := rfl
     have hEx : stringEq "core::intrinsics::unchecked_shl" "core::intrinsics::exact_div" = false := rfl
     unfold evalTerminator mkIntrinsicCallTerm
     simp [extractCalleeDefPath?, extractCalleeTypeArgs, evalOperand,
       readProjectedValue, emptyMemory, get?, isDirectExactDivTarget,
-      evalDirectRustIntrinsic?, h, hEx, evalNonSelectIntrinsicCall,
+      evalDirectRustIntrinsic?, h, hEx, evalInlineIntrinsicCall, isAtomicIntrinsicKind, evalNonSelectIntrinsicCall,
       resolveIntrinsicShiftSigned, operandTy, placeTy]
 
 /--
@@ -4023,7 +4023,7 @@ theorem mir_evalTerminator_dst_prefix_meta_decl_and_select_typeArgs_corresponds
     unfold evalTerminator mkIntrinsicCallTerm
     simp [extractCalleeDefPath?, extractCalleeTypeArgs, evalOperand,
       readProjectedValue, emptyMemory, get?, isDirectExactDivTarget,
-      evalDirectRustIntrinsic?, h, hEx, evalNonSelectIntrinsicCall, hSz,
+      evalDirectRustIntrinsic?, h, hEx, evalInlineIntrinsicCall, isAtomicIntrinsicKind, evalNonSelectIntrinsicCall, hSz,
       intrinsicUnresolvedLayoutStep]
   · have h : classifyRustIntrinsic? "core::intrinsics::align_of_val" = .some .alignOfVal := rfl
     have hEx : stringEq "core::intrinsics::align_of_val" "core::intrinsics::exact_div" = false := rfl
@@ -4034,52 +4034,52 @@ theorem mir_evalTerminator_dst_prefix_meta_decl_and_select_typeArgs_corresponds
     unfold evalTerminator mkIntrinsicCallTerm
     simp [extractCalleeDefPath?, extractCalleeTypeArgs, evalOperand,
       readProjectedValue, emptyMemory, get?, isDirectExactDivTarget,
-      evalDirectRustIntrinsic?, h, hEx, evalNonSelectIntrinsicCall, hAl,
+      evalDirectRustIntrinsic?, h, hEx, evalInlineIntrinsicCall, isAtomicIntrinsicKind, evalNonSelectIntrinsicCall, hAl,
       intrinsicUnresolvedLayoutStep]
   · have h : classifyRustIntrinsic? "core::intrinsics::size_of_val" = .some .sizeOfVal := rfl
     have hEx : stringEq "core::intrinsics::size_of_val" "core::intrinsics::exact_div" = false := rfl
     unfold evalTerminator mkIntrinsicCallTerm
     simp [extractCalleeDefPath?, extractCalleeTypeArgs, evalOperand,
       readProjectedValue, emptyMemory, get?, isDirectExactDivTarget,
-      evalDirectRustIntrinsic?, h, hEx, evalNonSelectIntrinsicCall,
+      evalDirectRustIntrinsic?, h, hEx, evalInlineIntrinsicCall, isAtomicIntrinsicKind, evalNonSelectIntrinsicCall,
       intrinsicWidePointeeStep]
   · have h : classifyRustIntrinsic? "core::intrinsics::align_of_val" = .some .alignOfVal := rfl
     have hEx : stringEq "core::intrinsics::align_of_val" "core::intrinsics::exact_div" = false := rfl
     unfold evalTerminator mkIntrinsicCallTerm
     simp [extractCalleeDefPath?, extractCalleeTypeArgs, evalOperand,
       readProjectedValue, emptyMemory, get?, isDirectExactDivTarget,
-      evalDirectRustIntrinsic?, h, hEx, evalNonSelectIntrinsicCall,
+      evalDirectRustIntrinsic?, h, hEx, evalInlineIntrinsicCall, isAtomicIntrinsicKind, evalNonSelectIntrinsicCall,
       intrinsicWidePointeeStep]
   · have h : classifyRustIntrinsic? "core::intrinsics::size_of_val" = .some .sizeOfVal := rfl
     have hEx : stringEq "core::intrinsics::size_of_val" "core::intrinsics::exact_div" = false := rfl
     unfold evalTerminator mkIntrinsicCallTerm
     simp [extractCalleeDefPath?, extractCalleeTypeArgs, evalOperand,
       readProjectedValue, emptyMemory, get?, isDirectExactDivTarget,
-      evalDirectRustIntrinsic?, h, hEx, evalNonSelectIntrinsicCall]
+      evalDirectRustIntrinsic?, h, hEx, evalInlineIntrinsicCall, isAtomicIntrinsicKind, evalNonSelectIntrinsicCall]
   · have h : classifyRustIntrinsic? "core::intrinsics::align_of_val" = .some .alignOfVal := rfl
     have hEx : stringEq "core::intrinsics::align_of_val" "core::intrinsics::exact_div" = false := rfl
     unfold evalTerminator mkIntrinsicCallTerm
     simp [extractCalleeDefPath?, extractCalleeTypeArgs, evalOperand,
       readProjectedValue, emptyMemory, get?, isDirectExactDivTarget,
-      evalDirectRustIntrinsic?, h, hEx, evalNonSelectIntrinsicCall]
+      evalDirectRustIntrinsic?, h, hEx, evalInlineIntrinsicCall, isAtomicIntrinsicKind, evalNonSelectIntrinsicCall]
   · have h : classifyRustIntrinsic? "core::intrinsics::size_of_val" = .some .sizeOfVal := rfl
     have hEx : stringEq "core::intrinsics::size_of_val" "core::intrinsics::exact_div" = false := rfl
     unfold evalTerminator mkIntrinsicCallTerm
     simp [extractCalleeDefPath?, extractCalleeTypeArgs, evalOperand,
       readProjectedValue, emptyMemory, get?, isDirectExactDivTarget,
-      evalDirectRustIntrinsic?, h, hEx, evalNonSelectIntrinsicCall]
+      evalDirectRustIntrinsic?, h, hEx, evalInlineIntrinsicCall, isAtomicIntrinsicKind, evalNonSelectIntrinsicCall]
   · have h : classifyRustIntrinsic? "core::intrinsics::align_of_val" = .some .alignOfVal := rfl
     have hEx : stringEq "core::intrinsics::align_of_val" "core::intrinsics::exact_div" = false := rfl
     unfold evalTerminator mkIntrinsicCallTerm
     simp [extractCalleeDefPath?, extractCalleeTypeArgs, evalOperand,
       readProjectedValue, emptyMemory, get?, isDirectExactDivTarget,
-      evalDirectRustIntrinsic?, h, hEx, evalNonSelectIntrinsicCall]
+      evalDirectRustIntrinsic?, h, hEx, evalInlineIntrinsicCall, isAtomicIntrinsicKind, evalNonSelectIntrinsicCall]
   · have h : classifyRustIntrinsic? "core::intrinsics::size_of_val" = .some .sizeOfVal := rfl
     have hEx : stringEq "core::intrinsics::size_of_val" "core::intrinsics::exact_div" = false := rfl
     unfold evalTerminator mkIntrinsicCallTerm
     simp [extractCalleeDefPath?, extractCalleeTypeArgs, evalOperand,
       readProjectedValue, emptyMemory, get?, isDirectExactDivTarget,
-      evalDirectRustIntrinsic?, h, hEx, evalNonSelectIntrinsicCall]
+      evalDirectRustIntrinsic?, h, hEx, evalInlineIntrinsicCall, isAtomicIntrinsicKind, evalNonSelectIntrinsicCall]
   · have hSel : classifyRustIntrinsic? "core::intrinsics::const_eval_select" = .some .constEvalSelect := rfl
     have hEx1 : stringEq "core::intrinsics::const_eval_select" "core::intrinsics::exact_div" = false := rfl
     have hEx2 : stringEq "core::intrinsics::exact_div" "core::intrinsics::exact_div" = true := rfl
@@ -4097,7 +4097,7 @@ theorem mir_evalTerminator_dst_prefix_meta_decl_and_select_typeArgs_corresponds
     simp [extractCalleeDefPath?, extractCalleeTypeArgs, evalOperand,
       evalConstValue, readProjectedValue, emptyMemory, get?, isDirectExactDivTarget,
       evalDirectRustIntrinsic?, hSel, hEx1, hEx2, hAdd, unpackConstEvalSelectArgs?,
-      resolveConstEvalSelectTarget?, evalNonSelectIntrinsicCall, length]
+      resolveConstEvalSelectTarget?, evalInlineIntrinsicCall, isAtomicIntrinsicKind, evalNonSelectIntrinsicCall, length]
     cases evalUncheckedAdd lhs rhs true <;> rfl
   · have hSel : classifyRustIntrinsic? "core::intrinsics::const_eval_select" = .some .constEvalSelect := rfl
     have hEx1 : stringEq "core::intrinsics::const_eval_select" "core::intrinsics::exact_div" = false := rfl
@@ -4107,7 +4107,7 @@ theorem mir_evalTerminator_dst_prefix_meta_decl_and_select_typeArgs_corresponds
     simp [extractCalleeDefPath?, extractCalleeTypeArgs, evalOperand,
       evalConstValue, readProjectedValue, emptyMemory, get?, isDirectExactDivTarget,
       evalDirectRustIntrinsic?, hSel, hEx1, hEx2, hOff, unpackConstEvalSelectArgs?,
-      resolveConstEvalSelectTarget?, evalNonSelectIntrinsicCall,
+      resolveConstEvalSelectTarget?, evalInlineIntrinsicCall, isAtomicIntrinsicKind, evalNonSelectIntrinsicCall,
       intrinsicRigidTyByteSize, intrinsicRigidTyByteSizeAux,
       rigidTyKindByteSize, intCastTargetBytes, length]
     cases evalArithOffset ptrVal 8 offsetSc 4 <;> rfl
@@ -4266,21 +4266,21 @@ theorem mir_evalTerminator_pointee_resolution_fails_closed
     unfold evalTerminator mkIntrinsicCallTerm
     simp [extractCalleeDefPath?, extractCalleeTypeArgs, evalOperand,
       readProjectedValue, emptyMemory, get?, isDirectExactDivTarget,
-      evalDirectRustIntrinsic?, h, hEx, evalNonSelectIntrinsicCall,
+      evalDirectRustIntrinsic?, h, hEx, evalInlineIntrinsicCall, isAtomicIntrinsicKind, evalNonSelectIntrinsicCall,
       resolveIntrinsicPointeeTy?, intrinsicMissingPointeeStep, operandTy, placeTy]
   · have h : classifyRustIntrinsic? "core::intrinsics::size_of_val" = .some .sizeOfVal := rfl
     have hEx : stringEq "core::intrinsics::size_of_val" "core::intrinsics::exact_div" = false := rfl
     unfold evalTerminator mkIntrinsicCallTerm
     simp [extractCalleeDefPath?, extractCalleeTypeArgs, evalOperand,
       readProjectedValue, emptyMemory, get?, isDirectExactDivTarget,
-      evalDirectRustIntrinsic?, h, hEx, evalNonSelectIntrinsicCall,
+      evalDirectRustIntrinsic?, h, hEx, evalInlineIntrinsicCall, isAtomicIntrinsicKind, evalNonSelectIntrinsicCall,
       resolveIntrinsicPointeeTy?, intrinsicMissingPointeeStep, operandTy, placeTy]
   · have h : classifyRustIntrinsic? "core::intrinsics::align_of_val" = .some .alignOfVal := rfl
     have hEx : stringEq "core::intrinsics::align_of_val" "core::intrinsics::exact_div" = false := rfl
     unfold evalTerminator mkIntrinsicCallTerm
     simp [extractCalleeDefPath?, extractCalleeTypeArgs, evalOperand,
       readProjectedValue, emptyMemory, get?, isDirectExactDivTarget,
-      evalDirectRustIntrinsic?, h, hEx, evalNonSelectIntrinsicCall,
+      evalDirectRustIntrinsic?, h, hEx, evalInlineIntrinsicCall, isAtomicIntrinsicKind, evalNonSelectIntrinsicCall,
       resolveIntrinsicPointeeTy?, intrinsicMissingPointeeStep, operandTy, placeTy]
 
 private theorem evalSignedDiv_ok_mem_eq
@@ -4528,7 +4528,7 @@ theorem mir_evalTerminator_missing_pointee_ub_and_rhs_signedness_corresponds
     unfold evalTerminator mkIntrinsicCallTerm
     simp [extractCalleeDefPath?, extractCalleeTypeArgs, evalOperand,
       readProjectedValue, emptyMemory, get?, isDirectExactDivTarget,
-      evalDirectRustIntrinsic?, h, hEx, evalNonSelectIntrinsicCall,
+      evalDirectRustIntrinsic?, h, hEx, evalInlineIntrinsicCall, isAtomicIntrinsicKind, evalNonSelectIntrinsicCall,
       resolveIntrinsicPointeeTy?, intrinsicMissingPointeeStep, operandTy, placeTy,
       resolveProjectedTy, hDecls]
   · have h : classifyRustIntrinsic? "core::intrinsics::size_of_val" = .some .sizeOfVal := rfl
@@ -4536,7 +4536,7 @@ theorem mir_evalTerminator_missing_pointee_ub_and_rhs_signedness_corresponds
     unfold evalTerminator mkIntrinsicCallTerm
     simp [extractCalleeDefPath?, extractCalleeTypeArgs, evalOperand,
       readProjectedValue, emptyMemory, get?, isDirectExactDivTarget,
-      evalDirectRustIntrinsic?, h, hEx, evalNonSelectIntrinsicCall,
+      evalDirectRustIntrinsic?, h, hEx, evalInlineIntrinsicCall, isAtomicIntrinsicKind, evalNonSelectIntrinsicCall,
       resolveIntrinsicPointeeTy?, intrinsicMissingPointeeStep, operandTy, placeTy,
       resolveProjectedTy, hDecls]
   · have h : classifyRustIntrinsic? "core::intrinsics::align_of_val" = .some .alignOfVal := rfl
@@ -4544,7 +4544,7 @@ theorem mir_evalTerminator_missing_pointee_ub_and_rhs_signedness_corresponds
     unfold evalTerminator mkIntrinsicCallTerm
     simp [extractCalleeDefPath?, extractCalleeTypeArgs, evalOperand,
       readProjectedValue, emptyMemory, get?, isDirectExactDivTarget,
-      evalDirectRustIntrinsic?, h, hEx, evalNonSelectIntrinsicCall,
+      evalDirectRustIntrinsic?, h, hEx, evalInlineIntrinsicCall, isAtomicIntrinsicKind, evalNonSelectIntrinsicCall,
       resolveIntrinsicPointeeTy?, intrinsicMissingPointeeStep, operandTy, placeTy,
       resolveProjectedTy, hDecls]
   · have h : classifyRustIntrinsic? "core::intrinsics::size_of_val" = .some .sizeOfVal := rfl
@@ -4552,42 +4552,42 @@ theorem mir_evalTerminator_missing_pointee_ub_and_rhs_signedness_corresponds
     unfold evalTerminator mkIntrinsicCallTerm
     simp [extractCalleeDefPath?, extractCalleeTypeArgs, evalOperand,
       readProjectedValue, emptyMemory, get?, isDirectExactDivTarget,
-      evalDirectRustIntrinsic?, h, hEx, evalNonSelectIntrinsicCall,
+      evalDirectRustIntrinsic?, h, hEx, evalInlineIntrinsicCall, isAtomicIntrinsicKind, evalNonSelectIntrinsicCall,
       resolveIntrinsicPointeeTy?, operandTy, placeTy]
   · have h : classifyRustIntrinsic? "core::intrinsics::align_of_val" = .some .alignOfVal := rfl
     have hEx : stringEq "core::intrinsics::align_of_val" "core::intrinsics::exact_div" = false := rfl
     unfold evalTerminator mkIntrinsicCallTerm
     simp [extractCalleeDefPath?, extractCalleeTypeArgs, evalOperand,
       readProjectedValue, emptyMemory, get?, isDirectExactDivTarget,
-      evalDirectRustIntrinsic?, h, hEx, evalNonSelectIntrinsicCall,
+      evalDirectRustIntrinsic?, h, hEx, evalInlineIntrinsicCall, isAtomicIntrinsicKind, evalNonSelectIntrinsicCall,
       resolveIntrinsicPointeeTy?, operandTy, placeTy]
   · have h : classifyRustIntrinsic? "core::intrinsics::size_of_val" = .some .sizeOfVal := rfl
     have hEx : stringEq "core::intrinsics::size_of_val" "core::intrinsics::exact_div" = false := rfl
     unfold evalTerminator mkIntrinsicCallTerm
     simp [extractCalleeDefPath?, extractCalleeTypeArgs, evalOperand,
       readProjectedValue, emptyMemory, get?, isDirectExactDivTarget,
-      evalDirectRustIntrinsic?, h, hEx, evalNonSelectIntrinsicCall,
+      evalDirectRustIntrinsic?, h, hEx, evalInlineIntrinsicCall, isAtomicIntrinsicKind, evalNonSelectIntrinsicCall,
       resolveIntrinsicPointeeTy?, operandTy, placeTy]
   · have h : classifyRustIntrinsic? "core::intrinsics::size_of_val" = .some .sizeOfVal := rfl
     have hEx : stringEq "core::intrinsics::size_of_val" "core::intrinsics::exact_div" = false := rfl
     unfold evalTerminator mkIntrinsicCallTerm
     simp [extractCalleeDefPath?, extractCalleeTypeArgs, evalOperand,
       readProjectedValue, emptyMemory, get?, isDirectExactDivTarget,
-      evalDirectRustIntrinsic?, h, hEx, evalNonSelectIntrinsicCall,
+      evalDirectRustIntrinsic?, h, hEx, evalInlineIntrinsicCall, isAtomicIntrinsicKind, evalNonSelectIntrinsicCall,
       resolveIntrinsicPointeeTy?, operandTy, placeTy]
   · have h : classifyRustIntrinsic? "core::intrinsics::size_of_val" = .some .sizeOfVal := rfl
     have hEx : stringEq "core::intrinsics::size_of_val" "core::intrinsics::exact_div" = false := rfl
     unfold evalTerminator mkIntrinsicCallTerm
     simp [extractCalleeDefPath?, extractCalleeTypeArgs, evalOperand,
       readProjectedValue, emptyMemory, get?, isDirectExactDivTarget,
-      evalDirectRustIntrinsic?, h, hEx, evalNonSelectIntrinsicCall,
+      evalDirectRustIntrinsic?, h, hEx, evalInlineIntrinsicCall, isAtomicIntrinsicKind, evalNonSelectIntrinsicCall,
       resolveIntrinsicPointeeTy?, isValidIntrinsicPtrArgVal, operandTy, placeTy]
   · have h : classifyRustIntrinsic? "core::intrinsics::align_of_val" = .some .alignOfVal := rfl
     have hEx : stringEq "core::intrinsics::align_of_val" "core::intrinsics::exact_div" = false := rfl
     unfold evalTerminator mkIntrinsicCallTerm
     simp [extractCalleeDefPath?, extractCalleeTypeArgs, evalOperand,
       readProjectedValue, emptyMemory, get?, isDirectExactDivTarget,
-      evalDirectRustIntrinsic?, h, hEx, evalNonSelectIntrinsicCall,
+      evalDirectRustIntrinsic?, h, hEx, evalInlineIntrinsicCall, isAtomicIntrinsicKind, evalNonSelectIntrinsicCall,
       resolveIntrinsicPointeeTy?, isValidIntrinsicPtrArgVal, operandTy, placeTy]
   · have hSel : classifyRustIntrinsic? "core::intrinsics::const_eval_select" = .some .constEvalSelect := rfl
     have hEx1 : stringEq "core::intrinsics::const_eval_select" "core::intrinsics::exact_div" = false := rfl
@@ -4597,7 +4597,7 @@ theorem mir_evalTerminator_missing_pointee_ub_and_rhs_signedness_corresponds
     simp [extractCalleeDefPath?, extractCalleeTypeArgs, evalOperand,
       evalConstValue, readProjectedValue, emptyMemory, get?, isDirectExactDivTarget,
       evalDirectRustIntrinsic?, hSel, hEx1, hEx2, hSz, unpackConstEvalSelectArgs?,
-      resolveConstEvalSelectTarget?, evalNonSelectIntrinsicCall,
+      resolveConstEvalSelectTarget?, evalInlineIntrinsicCall, isAtomicIntrinsicKind, evalNonSelectIntrinsicCall,
       intrinsicMissingPointeeStep, length]
   · have hSel : classifyRustIntrinsic? "core::intrinsics::const_eval_select" = .some .constEvalSelect := rfl
     have hEx1 : stringEq "core::intrinsics::const_eval_select" "core::intrinsics::exact_div" = false := rfl
@@ -4607,7 +4607,7 @@ theorem mir_evalTerminator_missing_pointee_ub_and_rhs_signedness_corresponds
     simp [extractCalleeDefPath?, extractCalleeTypeArgs, evalOperand,
       evalConstValue, readProjectedValue, emptyMemory, get?, isDirectExactDivTarget,
       evalDirectRustIntrinsic?, hSel, hEx1, hEx2, hAl, unpackConstEvalSelectArgs?,
-      resolveConstEvalSelectTarget?, evalNonSelectIntrinsicCall,
+      resolveConstEvalSelectTarget?, evalInlineIntrinsicCall, isAtomicIntrinsicKind, evalNonSelectIntrinsicCall,
       intrinsicMissingPointeeStep, length]
   · have hSel : classifyRustIntrinsic? "core::intrinsics::const_eval_select" = .some .constEvalSelect := rfl
     have hEx1 : stringEq "core::intrinsics::const_eval_select" "core::intrinsics::exact_div" = false := rfl
@@ -4617,7 +4617,7 @@ theorem mir_evalTerminator_missing_pointee_ub_and_rhs_signedness_corresponds
     simp [extractCalleeDefPath?, extractCalleeTypeArgs, evalOperand,
       evalConstValue, readProjectedValue, emptyMemory, get?, isDirectExactDivTarget,
       evalDirectRustIntrinsic?, hSel, hEx1, hEx2, hSz, unpackConstEvalSelectArgs?,
-      resolveConstEvalSelectTarget?, evalNonSelectIntrinsicCall,
+      resolveConstEvalSelectTarget?, evalInlineIntrinsicCall, isAtomicIntrinsicKind, evalNonSelectIntrinsicCall,
       intrinsicRigidTyByteSize, intrinsicRigidTyByteSizeAux, rigidTyKindByteSize,
       intCastTargetBytes, signedHalfModulus, scalarModulus, writeIntrinsicReturn,
       writePlaceValue, set?, length]
@@ -4644,7 +4644,7 @@ theorem mir_evalTerminator_missing_pointee_ub_and_rhs_signedness_corresponds
     unfold evalTerminator mkIntrinsicCallTerm
     simp [extractCalleeDefPath?, extractCalleeTypeArgs, evalOperand,
       evalConstValue, readProjectedValue, emptyMemory, get?, isDirectExactDivTarget,
-      evalDirectRustIntrinsic?, h, hEx, evalNonSelectIntrinsicCall,
+      evalDirectRustIntrinsic?, h, hEx, evalInlineIntrinsicCall, isAtomicIntrinsicKind, evalNonSelectIntrinsicCall,
       resolveIntrinsicIsSigned, operandTy, placeTy]
     cases evalSaturatingAdd lhs rhs true <;> rfl
   · have h : classifyRustIntrinsic? "core::intrinsics::unchecked_add" = .some .uncheckedAdd := rfl
@@ -4652,7 +4652,7 @@ theorem mir_evalTerminator_missing_pointee_ub_and_rhs_signedness_corresponds
     unfold evalTerminator mkIntrinsicCallTerm
     simp [extractCalleeDefPath?, extractCalleeTypeArgs, evalOperand,
       evalConstValue, readProjectedValue, emptyMemory, get?, isDirectExactDivTarget,
-      evalDirectRustIntrinsic?, h, hEx, evalNonSelectIntrinsicCall,
+      evalDirectRustIntrinsic?, h, hEx, evalInlineIntrinsicCall, isAtomicIntrinsicKind, evalNonSelectIntrinsicCall,
       resolveIntrinsicIsSigned, operandTy, placeTy]
     cases evalUncheckedAdd lhs rhs true <;> rfl
   · have h : classifyRustIntrinsic? "core::intrinsics::unchecked_shr" = .some .uncheckedShr := rfl
@@ -4660,7 +4660,7 @@ theorem mir_evalTerminator_missing_pointee_ub_and_rhs_signedness_corresponds
     unfold evalTerminator mkIntrinsicCallTerm
     simp [extractCalleeDefPath?, extractCalleeTypeArgs, evalOperand,
       evalConstValue, readProjectedValue, emptyMemory, get?, isDirectExactDivTarget,
-      evalDirectRustIntrinsic?, h, hEx, evalNonSelectIntrinsicCall,
+      evalDirectRustIntrinsic?, h, hEx, evalInlineIntrinsicCall, isAtomicIntrinsicKind, evalNonSelectIntrinsicCall,
       resolveIntrinsicIsSigned, operandTy, placeTy]
   · have hSel : classifyRustIntrinsic? "core::intrinsics::const_eval_select" = .some .constEvalSelect := rfl
     have hEx1 : stringEq "core::intrinsics::const_eval_select" "core::intrinsics::exact_div" = false := rfl
@@ -4821,10 +4821,10 @@ private def diffCInitUnionToUninitBody : CapturedMir :=
                 [.copy ⟨2, []⟩]), span := "s3" },
           { kind := .assign ⟨1, [.field 1 arr4Ty]⟩
               (.aggregate (.array u8Ty) [
-                .constant ⟨u8Ty, .scalar (.int ⟨1, 1⟩)⟩,
-                .constant ⟨u8Ty, .scalar (.int ⟨2, 1⟩)⟩,
-                .constant ⟨u8Ty, .scalar (.int ⟨3, 1⟩)⟩,
-                .constant ⟨u8Ty, .scalar (.int ⟨4, 1⟩)⟩
+                .constant ⟨u8Ty, .scalar (.int ⟨1, 1⟩), .nil⟩,
+                .constant ⟨u8Ty, .scalar (.int ⟨2, 1⟩), .nil⟩,
+                .constant ⟨u8Ty, .scalar (.int ⟨3, 1⟩), .nil⟩,
+                .constant ⟨u8Ty, .scalar (.int ⟨4, 1⟩), .nil⟩
               ]), span := "s4" },
           { kind := .storageLive 3, span := "s5" },
           { kind := .assign ⟨3, []⟩
@@ -4846,11 +4846,11 @@ private def diffCInitUnionToUninitBody : CapturedMir :=
               (.copyNonOverlapping
                 (.move ⟨5, []⟩)
                 (.move ⟨8, []⟩)
-                (.constant ⟨usizeTy, .scalar (.int ⟨4, 8⟩)⟩)),
+                (.constant ⟨usizeTy, .scalar (.int ⟨4, 8⟩), .nil⟩)),
             span := "copy_init_to_uninit" },
           { kind := .storageLive 6, span := "s16" },
           { kind := .assign ⟨6, []⟩
-              (.use (.constant ⟨usizeTy, .scalar (.int ⟨0, 8⟩)⟩)), span := "s17" }
+              (.use (.constant ⟨usizeTy, .scalar (.int ⟨0, 8⟩), .nil⟩)), span := "s17" }
         ],
         terminator := { kind := .goto 1, span := "t0" },
         isCleanup := false },
@@ -5059,11 +5059,11 @@ private def stmtDivRefMutU64Ty : Ty := { kind := .ref .mut (.uint .u64), layoutI
 
 /-- `u64` constant operand. -/
 private def stmtDivConstU64 (n : Nat) : Operand :=
-  .constant ⟨stmtDivU64Ty, .scalar (.int ⟨n, 8⟩)⟩
+  .constant ⟨stmtDivU64Ty, .scalar (.int ⟨n, 8⟩), .nil⟩
 
 /-- `usize` constant operand. -/
 private def stmtDivConstUsize (n : Nat) : Operand :=
-  .constant ⟨stmtDivUsizeTy, .scalar (.int ⟨n, 8⟩)⟩
+  .constant ⟨stmtDivUsizeTy, .scalar (.int ⟨n, 8⟩), .nil⟩
 
 /-- Mutable local declaration of type `ty`. -/
 private def stmtDivDecl (ty : Ty) : LocalDecl :=
@@ -5273,7 +5273,7 @@ private def stmtDivGlobalReadOkBody : CapturedMir :=
     [ { kind := .storageLive 1, span := "live _1" },
       { kind := .assign ⟨1, []⟩
           (.use (.constant ⟨{ kind := .rawPtr .not (.uint .u64), layoutIdx := 0 },
-            .scalar (.ptr { allocId := 1, offsetBytes := 0 } 8)⟩)),
+            .scalar (.ptr { allocId := 1, offsetBytes := 0 } 8), .nil⟩)),
         span := "_1 = &GLOBAL" },
       { kind := .assign ⟨0, []⟩ (.use (.copy ⟨1, [.deref]⟩)), span := "_0 = copy *_1" } ]
 
@@ -5682,7 +5682,7 @@ private def stmtDivRevivePtrOffsetBody : CapturedMir :=
       { kind := .storageLive 1, span := "revive _1" },
       { kind := .assign ⟨3, []⟩
           (.binaryOp .offset (.copy ⟨2, []⟩)
-            (.constant ⟨{ kind := .int .isize, layoutIdx := 0 }, .scalar (.int ⟨1, 8⟩)⟩)),
+            (.constant ⟨{ kind := .int .isize, layoutIdx := 0 }, .scalar (.int ⟨1, 8⟩), .nil⟩)),
         span := "_3 = Offset(_2, 1)" },
       { kind := .assign ⟨0, []⟩ (.use (stmtDivConstU64 0)), span := "_0 = 0" } ]
 
@@ -5782,7 +5782,7 @@ private def stmtDivU32Ty : Ty := { kind := .uint .u32, layoutIdx := 0 }
 
 /-- `u32` constant operand. -/
 private def stmtDivConstU32 (n : Nat) : Operand :=
-  .constant ⟨stmtDivU32Ty, .scalar (.int ⟨n, 4⟩)⟩
+  .constant ⟨stmtDivU32Ty, .scalar (.int ⟨n, 4⟩), .nil⟩
 
 /-- `union U { f0: u32, f1: u32 }`. -/
 private def stmtDivUnionTy : Ty := { kind := .adt "stmt_div::U" [], layoutIdx := 0 }
@@ -6214,7 +6214,7 @@ private def stmtDivUnionArrayFieldElemBody : CapturedMir :=
     [ { kind := .storageLive 1, span := "live _1" },
       { kind := .storageLive 2, span := "live _2" },
       { kind := .assign ⟨2, []⟩
-          (.use (.constant ⟨stmtDivUsizeTy, .scalar (.int ⟨0, 8⟩)⟩)),
+          (.use (.constant ⟨stmtDivUsizeTy, .scalar (.int ⟨0, 8⟩), .nil⟩)),
         span := "_2 = 0" },
       { kind := .assign ⟨1, [.field 0 stmtDivArrTy, .index 2]⟩
           (.use (stmtDivConstU64 11)),
@@ -6244,7 +6244,7 @@ private def stmtDivUninitArrayIndexWriteBody : CapturedMir :=
     [ { kind := .storageLive 1, span := "live _1" },
       { kind := .storageLive 2, span := "live _2" },
       { kind := .assign ⟨2, []⟩
-          (.use (.constant ⟨stmtDivUsizeTy, .scalar (.int ⟨0, 8⟩)⟩)),
+          (.use (.constant ⟨stmtDivUsizeTy, .scalar (.int ⟨0, 8⟩), .nil⟩)),
         span := "_2 = 0" },
       { kind := .assign ⟨1, [.index 2]⟩ (.use (stmtDivConstU64 10)),
         span := "_1[_2] = 10" },

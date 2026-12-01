@@ -15740,7 +15740,7 @@ def LTerminator.Refinable : LTerminator → Prop
   | .assert cond _ _ _ _ => OperandNonDeref cond
   | .call func args destination _ _ _ =>
     (∃ defPath typeArgs layoutIdx op,
-      func = .constant ⟨⟨.fnDef defPath typeArgs, layoutIdx⟩, .zeroSized⟩ ∧
+      func = .constant ⟨⟨.fnDef defPath typeArgs, layoutIdx⟩, .zeroSized, .nil⟩ ∧
       lowerIntrinsicKind_V2026_06_01 defPath = some op ∧
       trustedSupportsIntrinsicDefPath defPath op) ∧
     (∀ arg ∈ args, OperandNonDeref arg) ∧
@@ -16921,7 +16921,7 @@ private theorem evalLoweredTerminator_call_refines_evalTerminator_aux
           have hResTgt :
               ∀ (decls : List LocalDecl) (lays : LayoutTable),
                 resolveCallTarget { s with frame := ⟨bb, sIdx, locals1⟩ }
-                  (.constant ⟨⟨.fnDef defPath typeArgs, layoutIdx⟩, .zeroSized⟩)
+                  (.constant ⟨⟨.fnDef defPath typeArgs, layoutIdx⟩, .zeroSized, .nil⟩)
                   (length args) decls lays =
                   .ok { defPath := defPath, typeArgs := typeArgs, isIndirect := false } locals1 :=
             fun _ _ => rfl
@@ -16977,7 +16977,7 @@ private theorem evalLoweredTerminator_call_refines_evalTerminator_aux
                       have hStepEval :
                           evalTerminator { s with frame := ⟨bb, sIdx, locals1⟩ }
                             ⟨(LTerminator.call
-                              (.constant ⟨⟨.fnDef defPath typeArgs, layoutIdx⟩, .zeroSized⟩)
+                              (.constant ⟨⟨.fnDef defPath typeArgs, layoutIdx⟩, .zeroSized, .nil⟩)
                               args dest destTy (some targetBb) u).toTrusted, span⟩
                             (some cm) =
                             writeIntrinsicReturn { s with frame := ⟨bb, sIdx, locals1⟩ }
@@ -26943,7 +26943,7 @@ theorem evalLoweredTerminator_call_unreachableUnchecked_ub_parity
     {defPath : DefPath} {typeArgs : List RigidTy} {layoutIdx : LayoutIdx}
     {args : List Operand} {avs : List Value} {dest : Place} {destTy : Ty} {u : UnwindAction}
     (hb : body.blocks[bb]? = some b)
-    (hT : b.terminator = .call (.constant ⟨⟨.fnDef defPath typeArgs, layoutIdx⟩, .zeroSized⟩)
+    (hT : b.terminator = .call (.constant ⟨⟨.fnDef defPath typeArgs, layoutIdx⟩, .zeroSized, .nil⟩)
       args dest destTy none u)
     (hCallTgt : env.callTargetOf = extractLCallTarget_V2026_06_01?)
     (hLower : lowerIntrinsicKind_V2026_06_01 defPath = some .unreachableUnchecked)
@@ -26980,7 +26980,7 @@ theorem evalLoweredTerminator_call_unreachableUnchecked_ub_parity
     have hNoCallee := hCorr.noIntrinsicCallee defPath typeArgs .unreachableUnchecked hLower
     have hResTgt :
         ∀ (decls : List LocalDecl) (lays : LayoutTable),
-          resolveCallTarget s (.constant ⟨⟨.fnDef defPath typeArgs, layoutIdx⟩, .zeroSized⟩)
+          resolveCallTarget s (.constant ⟨⟨.fnDef defPath typeArgs, layoutIdx⟩, .zeroSized, .nil⟩)
             (length args) decls lays =
             .ok { defPath := defPath, typeArgs := typeArgs, isIndirect := false } s.frame.locals :=
       fun _ _ => rfl
@@ -26999,7 +26999,7 @@ theorem evalLoweredTerminator_call_exactDiv_ub_parity
     {lhs rhs : ScalarInt} {isSigned : Bool} {dest : Place} {destTy : Ty} {u : UnwindAction}
     (hb : body.blocks[bb]? = some b)
     (hT : b.terminator = .call
-      (.constant ⟨⟨.fnDef "core::intrinsics::exact_div" typeArgs, layoutIdx⟩, .zeroSized⟩)
+      (.constant ⟨⟨.fnDef "core::intrinsics::exact_div" typeArgs, layoutIdx⟩, .zeroSized, .nil⟩)
       args dest destTy (some targetBb) u)
     (hCallTgt : env.callTargetOf = extractLCallTarget_V2026_06_01?)
     (hLayouts : cm.layouts = env.layouts)
@@ -27053,7 +27053,7 @@ theorem evalLoweredTerminator_call_exactDiv_ub_parity
     have hResTgt :
         ∀ (decls : List LocalDecl) (lays : LayoutTable),
           resolveCallTarget s
-            (.constant ⟨⟨.fnDef "core::intrinsics::exact_div" typeArgs, layoutIdx⟩, .zeroSized⟩)
+            (.constant ⟨⟨.fnDef "core::intrinsics::exact_div" typeArgs, layoutIdx⟩, .zeroSized, .nil⟩)
             (length args) decls lays =
             .ok { defPath := "core::intrinsics::exact_div", typeArgs := typeArgs, isIndirect := false }
               s.frame.locals :=
@@ -27073,7 +27073,7 @@ theorem evalLoweredTerminator_call_abort_bypasses_cleanup
     {defPath : DefPath} {typeArgs : List RigidTy} {layoutIdx : LayoutIdx}
     {args : List Operand} {avs : List Value} {dest : Place} {destTy : Ty}
     (hb : body.blocks[bb]? = some b) (hNotClean : b.isCleanup = false)
-    (hT : b.terminator = .call (.constant ⟨⟨.fnDef defPath typeArgs, layoutIdx⟩, .zeroSized⟩)
+    (hT : b.terminator = .call (.constant ⟨⟨.fnDef defPath typeArgs, layoutIdx⟩, .zeroSized, .nil⟩)
       args dest destTy none (.cleanup cleanupBb))
     (hCleanBlk : ∃ cb, body.blocks[cleanupBb]? = some cb ∧ cb.isCleanup = true)
     (hCallTgt : env.callTargetOf = extractLCallTarget_V2026_06_01?)
@@ -27107,7 +27107,7 @@ theorem evalLoweredTerminator_call_abort_bypasses_cleanup
     have hNoCallee := hCorr.noIntrinsicCallee defPath typeArgs .abort hLower
     have hResTgt :
         ∀ (decls : List LocalDecl) (lays : LayoutTable),
-          resolveCallTarget s (.constant ⟨⟨.fnDef defPath typeArgs, layoutIdx⟩, .zeroSized⟩)
+          resolveCallTarget s (.constant ⟨⟨.fnDef defPath typeArgs, layoutIdx⟩, .zeroSized, .nil⟩)
             (length args) decls lays =
             .ok { defPath := defPath, typeArgs := typeArgs, isIndirect := false } s.frame.locals :=
       fun _ _ => rfl
@@ -27127,7 +27127,7 @@ theorem evalLoweredTerminator_call_panicUnwind_cleanup
     {args : List Operand} {avs : List Value} {dest : Place} {destTy : Ty}
     (hb : body.blocks[bb]? = some b) (hNotClean : b.isCleanup = false)
     (hcb : body.blocks[cleanupBb]? = some cb) (hCleanCb : cb.isCleanup = true)
-    (hT : b.terminator = .call (.constant ⟨⟨.fnDef defPath typeArgs, layoutIdx⟩, .zeroSized⟩)
+    (hT : b.terminator = .call (.constant ⟨⟨.fnDef defPath typeArgs, layoutIdx⟩, .zeroSized, .nil⟩)
       args dest destTy none (.cleanup cleanupBb))
     (hCallTgt : env.callTargetOf = extractLCallTarget_V2026_06_01?)
     (hLower : lowerIntrinsicKind_V2026_06_01 defPath = some .panicUnwind)
@@ -27162,7 +27162,7 @@ theorem evalLoweredTerminator_call_panicUnwind_cleanup
     have hNoCallee := hCorr.noIntrinsicCallee defPath typeArgs .panicUnwind hLower
     have hResTgt :
         ∀ (decls : List LocalDecl) (lays : LayoutTable),
-          resolveCallTarget s (.constant ⟨⟨.fnDef defPath typeArgs, layoutIdx⟩, .zeroSized⟩)
+          resolveCallTarget s (.constant ⟨⟨.fnDef defPath typeArgs, layoutIdx⟩, .zeroSized, .nil⟩)
             (length args) decls lays =
             .ok { defPath := defPath, typeArgs := typeArgs, isIndirect := false } s.frame.locals :=
       fun _ _ => rfl
@@ -27179,7 +27179,7 @@ theorem evalLoweredTerminator_call_panicUnwind_unreachable_ub
     {defPath : DefPath} {typeArgs : List RigidTy} {layoutIdx : LayoutIdx}
     {args : List Operand} {avs : List Value} {dest : Place} {destTy : Ty}
     (hb : body.blocks[bb]? = some b)
-    (hT : b.terminator = .call (.constant ⟨⟨.fnDef defPath typeArgs, layoutIdx⟩, .zeroSized⟩)
+    (hT : b.terminator = .call (.constant ⟨⟨.fnDef defPath typeArgs, layoutIdx⟩, .zeroSized, .nil⟩)
       args dest destTy none .unreachable)
     (hCallTgt : env.callTargetOf = extractLCallTarget_V2026_06_01?)
     (hLower : lowerIntrinsicKind_V2026_06_01 defPath = some .panicUnwind)
@@ -27217,7 +27217,7 @@ theorem evalLoweredTerminator_call_panicUnwind_unreachable_ub
     have hNoCallee := hCorr.noIntrinsicCallee defPath typeArgs .panicUnwind hLower
     have hResTgt :
         ∀ (decls : List LocalDecl) (lays : LayoutTable),
-          resolveCallTarget s (.constant ⟨⟨.fnDef defPath typeArgs, layoutIdx⟩, .zeroSized⟩)
+          resolveCallTarget s (.constant ⟨⟨.fnDef defPath typeArgs, layoutIdx⟩, .zeroSized, .nil⟩)
             (length args) decls lays =
             .ok { defPath := defPath, typeArgs := typeArgs, isIndirect := false } s.frame.locals :=
       fun _ _ => rfl
@@ -27721,7 +27721,7 @@ def LTerminator.MultiRefinable (table : LCallTable) : LTerminator → Prop
     (∀ arg ∈ args, OperandNonDeref arg) ∧
     projectionHasDeref destination.projection = false ∧
     ∃ defPath typeArgs layoutIdx,
-      func = .constant ⟨⟨.fnDef defPath typeArgs, layoutIdx⟩, .zeroSized⟩ ∧
+      func = .constant ⟨⟨.fnDef defPath typeArgs, layoutIdx⟩, .zeroSized, .nil⟩ ∧
       ((table.lookup defPath typeArgs).isSome = true ∨
         ((table.lookup defPath typeArgs).isSome = false ∧
           ∃ op, lowerIntrinsicKind_V2026_06_01 defPath = some op ∧
@@ -28942,7 +28942,7 @@ theorem stepLoweredWithCallTable_refines_trusted
                 Bool.false_eq_true, ↓reduceIte, lowerCallTarget_V2026_06_01, hLowerOp] at h
               simp only [evalLoweredTerminator, hb, hCleanEq, hT, ↓reduceIte] at h
               cases hCallEv : evalLoweredCall st.activeEnv st.activeBody st.bb block.isCleanup
-                  (.constant ⟨⟨.fnDef defPath typeArgs, layoutIdx⟩, .zeroSized⟩) args slots1
+                  (.constant ⟨⟨.fnDef defPath typeArgs, layoutIdx⟩, .zeroSized, .nil⟩) args slots1
                   dest destTy target unwind st.unwinding with
               | none => rw [hCallEv] at h; nomatch h
               | some iStep =>
@@ -28979,7 +28979,7 @@ theorem stepLoweredWithCallTable_refines_trusted
                         have hResTgt :
                             ∀ (decls : List LocalDecl) (lays : LayoutTable),
                               resolveCallTarget sEnd
-                                (.constant ⟨⟨.fnDef defPath typeArgs, layoutIdx⟩, .zeroSized⟩)
+                                (.constant ⟨⟨.fnDef defPath typeArgs, layoutIdx⟩, .zeroSized, .nil⟩)
                                 (length args) decls lays =
                                 .ok { defPath := defPath, typeArgs := typeArgs, isIndirect := false }
                                   locals1 := fun _ _ => rfl
@@ -29044,7 +29044,7 @@ theorem stepLoweredWithCallTable_refines_trusted
                                           evalTerminator sEnd
                                             ⟨(LTerminator.call
                                               (.constant ⟨⟨.fnDef defPath typeArgs, layoutIdx⟩,
-                                                .zeroSized⟩)
+                                                .zeroSized, .nil⟩)
                                               args dest destTy (some targetBb) unwind).toTrusted,
                                               span⟩
                                             (some activeCm) =
@@ -29263,10 +29263,10 @@ private def ep2Decl (ty : Ty) : LocalDecl :=
   { mutability := .mut, ty := ty, debugName := none }
 
 private def ep2FnOp (defPath : DefPath) (typeArgs : List RigidTy := []) : Operand :=
-  .constant ⟨⟨.fnDef defPath typeArgs, 0⟩, .zeroSized⟩
+  .constant ⟨⟨.fnDef defPath typeArgs, 0⟩, .zeroSized, .nil⟩
 
 private def ep2ConstSc (ty : Ty) (bits bytes : Nat) : Operand :=
-  .constant ⟨ty, .scalar (.int ⟨bits, bytes⟩)⟩
+  .constant ⟨ty, .scalar (.int ⟨bits, bytes⟩), .nil⟩
 
 private def ep2DummyLayout : TypeLayout :=
   { size := ⟨4⟩
@@ -30542,7 +30542,7 @@ theorem evalTerminator_call_copyNonOverlapping_eq {s : MachineState} {cm : Captu
     (hNoCallee :
       lookupCallee s.memory.callees cm.layouts defPath typeArgs s.memory.traitImpls = none) :
     evalTerminator s
-        ⟨.call (.constant ⟨⟨.fnDef defPath typeArgs, layoutIdx⟩, .zeroSized⟩) args dest
+        ⟨.call (.constant ⟨⟨.fnDef defPath typeArgs, layoutIdx⟩, .zeroSized, .nil⟩) args dest
           (some targetBb) u, span⟩
         (some cm) =
       evalCopyNonOverlappingCall s cm.localDecls cm.layouts args argVals locals' dest
@@ -30551,7 +30551,7 @@ theorem evalTerminator_call_copyNonOverlapping_eq {s : MachineState} {cm : Captu
     rw [classifyRustIntrinsic_eq_memIntrinsic_iff.1.mp hKind]; decide
   have hResTgt :
       ∀ (decls : List LocalDecl) (lays : LayoutTable),
-        resolveCallTarget s (.constant ⟨⟨.fnDef defPath typeArgs, layoutIdx⟩, .zeroSized⟩)
+        resolveCallTarget s (.constant ⟨⟨.fnDef defPath typeArgs, layoutIdx⟩, .zeroSized, .nil⟩)
           (length args) decls lays =
           .ok { defPath := defPath, typeArgs := typeArgs, isIndirect := false } s.frame.locals :=
     fun _ _ => rfl
@@ -30575,7 +30575,7 @@ theorem evalTerminator_call_writeBytes_eq {s : MachineState} {cm : CapturedMir}
     (hNoCallee :
       lookupCallee s.memory.callees cm.layouts defPath typeArgs s.memory.traitImpls = none) :
     evalTerminator s
-        ⟨.call (.constant ⟨⟨.fnDef defPath typeArgs, layoutIdx⟩, .zeroSized⟩) args dest
+        ⟨.call (.constant ⟨⟨.fnDef defPath typeArgs, layoutIdx⟩, .zeroSized, .nil⟩) args dest
           (some targetBb) u, span⟩
         (some cm) =
       evalWriteBytesCall s { defPath := defPath, typeArgs := typeArgs, isIndirect := false }
@@ -30584,7 +30584,7 @@ theorem evalTerminator_call_writeBytes_eq {s : MachineState} {cm : CapturedMir}
     rw [classifyRustIntrinsic_eq_memIntrinsic_iff.2.mp hKind]; decide
   have hResTgt :
       ∀ (decls : List LocalDecl) (lays : LayoutTable),
-        resolveCallTarget s (.constant ⟨⟨.fnDef defPath typeArgs, layoutIdx⟩, .zeroSized⟩)
+        resolveCallTarget s (.constant ⟨⟨.fnDef defPath typeArgs, layoutIdx⟩, .zeroSized, .nil⟩)
           (length args) decls lays =
           .ok { defPath := defPath, typeArgs := typeArgs, isIndirect := false } s.frame.locals :=
     fun _ _ => rfl
@@ -31051,7 +31051,7 @@ theorem LTerminator.refinable_call_of_lowerIntrinsicKind {defPath : DefPath}
     (hLower : lowerIntrinsicKind_V2026_06_01 defPath = some op)
     (hArgs : ∀ arg ∈ args, OperandNonDeref arg)
     (hDest : projectionHasDeref dest.projection = false) :
-    (LTerminator.call (.constant ⟨⟨.fnDef defPath typeArgs, layoutIdx⟩, .zeroSized⟩) args dest
+    (LTerminator.call (.constant ⟨⟨.fnDef defPath typeArgs, layoutIdx⟩, .zeroSized, .nil⟩) args dest
       destTy t u).Refinable :=
   ⟨⟨defPath, typeArgs, layoutIdx, op, rfl, hLower,
     trustedSupportsIntrinsicDefPath_iff_lowerIntrinsicKind.mpr hLower⟩, hArgs, hDest⟩
@@ -31067,7 +31067,7 @@ theorem LTerminator.multiRefinable_call_of_lowerIntrinsicKind {table : LCallTabl
     (hLower : lowerIntrinsicKind_V2026_06_01 defPath = some op)
     (hArgs : ∀ arg ∈ args, OperandNonDeref arg)
     (hDest : projectionHasDeref dest.projection = false) :
-    (LTerminator.call (.constant ⟨⟨.fnDef defPath typeArgs, layoutIdx⟩, .zeroSized⟩) args dest
+    (LTerminator.call (.constant ⟨⟨.fnDef defPath typeArgs, layoutIdx⟩, .zeroSized, .nil⟩) args dest
       destTy t u).MultiRefinable table :=
   ⟨hArgs, hDest, defPath, typeArgs, layoutIdx, rfl, Or.inr ⟨hUnlinked, op, hLower,
     trustedSupportsIntrinsicDefPath_iff_lowerIntrinsicKind.mpr hLower⟩⟩
@@ -31166,7 +31166,7 @@ theorem evalLoweredTerminator_call_value_intrinsic_fault_parity
     {defPath : DefPath} {typeArgs : List RigidTy} {layoutIdx : LayoutIdx} {op : LIntrinsicOp}
     {args : List Operand} {avs : List Value} {dest : Place} {destTy : Ty} {u : UnwindAction}
     (hb : body.blocks[bb]? = some b)
-    (hT : b.terminator = .call (.constant ⟨⟨.fnDef defPath typeArgs, layoutIdx⟩, .zeroSized⟩)
+    (hT : b.terminator = .call (.constant ⟨⟨.fnDef defPath typeArgs, layoutIdx⟩, .zeroSized, .nil⟩)
       args dest destTy (some targetBb) u)
     (hCallTgt : env.callTargetOf = extractLCallTarget_V2026_06_01?)
     (hUb : env.ubChecks = true)
@@ -31211,7 +31211,7 @@ theorem evalLoweredTerminator_call_value_intrinsic_fault_parity
     have hNoCallee := hCorr.noIntrinsicCallee defPath typeArgs op hLower
     have hResTgt :
         ∀ (decls : List LocalDecl) (lays : LayoutTable),
-          resolveCallTarget s (.constant ⟨⟨.fnDef defPath typeArgs, layoutIdx⟩, .zeroSized⟩)
+          resolveCallTarget s (.constant ⟨⟨.fnDef defPath typeArgs, layoutIdx⟩, .zeroSized, .nil⟩)
             (length args) decls lays =
             .ok { defPath := defPath, typeArgs := typeArgs, isIndirect := false } s.frame.locals :=
       fun _ _ => rfl
@@ -31818,7 +31818,7 @@ theorem evalLoweredTerminator_call_resolved_value_intrinsic_ub_parity
     {defPath : DefPath} {typeArgs : List RigidTy} {layoutIdx : LayoutIdx} {op : LIntrinsicOp}
     {args : List Operand} {avs : List Value} {dest : Place} {destTy : Ty} {u : UnwindAction}
     (hb : body.blocks[bb]? = some b)
-    (hT : b.terminator = .call (.constant ⟨⟨.fnDef defPath typeArgs, layoutIdx⟩, .zeroSized⟩)
+    (hT : b.terminator = .call (.constant ⟨⟨.fnDef defPath typeArgs, layoutIdx⟩, .zeroSized, .nil⟩)
       args dest destTy (some targetBb) u)
     (hCallTgt : env.callTargetOf = extractLCallTarget_V2026_06_01?)
     (hUb : env.ubChecks = true)
@@ -31846,7 +31846,7 @@ theorem evalLoweredTerminator_call_resolved_value_intrinsic_ub_parity
   have hNoCallee := hCorr.noIntrinsicCallee defPath typeArgs op hLower
   have hResTgt :
       ∀ (decls : List LocalDecl) (lays : LayoutTable),
-        resolveCallTarget s (.constant ⟨⟨.fnDef defPath typeArgs, layoutIdx⟩, .zeroSized⟩)
+        resolveCallTarget s (.constant ⟨⟨.fnDef defPath typeArgs, layoutIdx⟩, .zeroSized, .nil⟩)
           (length args) decls lays =
           .ok { defPath := defPath, typeArgs := typeArgs, isIndirect := false } s.frame.locals :=
     fun _ _ => rfl
@@ -31958,7 +31958,7 @@ theorem evalLoweredTerminator_call_nonReturning_with_target_extCall
     {defPath : DefPath} {typeArgs : List RigidTy} {layoutIdx : LayoutIdx} {op : LIntrinsicOp}
     {args : List Operand} {avs : List Value} {dest : Place} {destTy : Ty} {u : UnwindAction}
     (hb : body.blocks[bb]? = some b)
-    (hT : b.terminator = .call (.constant ⟨⟨.fnDef defPath typeArgs, layoutIdx⟩, .zeroSized⟩)
+    (hT : b.terminator = .call (.constant ⟨⟨.fnDef defPath typeArgs, layoutIdx⟩, .zeroSized, .nil⟩)
       args dest destTy (some targetBb) u)
     (hCallTgt : env.callTargetOf = extractLCallTarget_V2026_06_01?)
     (hLower : lowerIntrinsicKind_V2026_06_01 defPath = some op)
@@ -32014,7 +32014,7 @@ theorem evalLoweredTerminator_call_nonReturning_with_target_extCall
     have hNoCallee := hCorr.noIntrinsicCallee defPath typeArgs op hLower
     have hResTgt :
         ∀ (decls : List LocalDecl) (lays : LayoutTable),
-          resolveCallTarget s (.constant ⟨⟨.fnDef defPath typeArgs, layoutIdx⟩, .zeroSized⟩)
+          resolveCallTarget s (.constant ⟨⟨.fnDef defPath typeArgs, layoutIdx⟩, .zeroSized, .nil⟩)
             (length args) decls lays =
             .ok { defPath := defPath, typeArgs := typeArgs, isIndirect := false } s.frame.locals :=
       fun _ _ => rfl
@@ -32034,7 +32034,7 @@ theorem evalLoweredTerminator_call_value_without_target_extCall
     {defPath : DefPath} {typeArgs : List RigidTy} {layoutIdx : LayoutIdx} {op : LIntrinsicOp}
     {args : List Operand} {avs : List Value} {dest : Place} {destTy : Ty} {u : UnwindAction}
     (hb : body.blocks[bb]? = some b)
-    (hT : b.terminator = .call (.constant ⟨⟨.fnDef defPath typeArgs, layoutIdx⟩, .zeroSized⟩)
+    (hT : b.terminator = .call (.constant ⟨⟨.fnDef defPath typeArgs, layoutIdx⟩, .zeroSized, .nil⟩)
       args dest destTy none u)
     (hCallTgt : env.callTargetOf = extractLCallTarget_V2026_06_01?)
     (hSupp : trustedSupportsIntrinsicDefPath defPath op)
@@ -32094,7 +32094,7 @@ theorem evalLoweredTerminator_call_value_without_target_extCall
     have hNoCallee := hCorr.noIntrinsicCallee defPath typeArgs op hLower
     have hResTgt :
         ∀ (decls : List LocalDecl) (lays : LayoutTable),
-          resolveCallTarget s (.constant ⟨⟨.fnDef defPath typeArgs, layoutIdx⟩, .zeroSized⟩)
+          resolveCallTarget s (.constant ⟨⟨.fnDef defPath typeArgs, layoutIdx⟩, .zeroSized, .nil⟩)
             (length args) decls lays =
             .ok { defPath := defPath, typeArgs := typeArgs, isIndirect := false } s.frame.locals :=
       fun _ _ => rfl
@@ -32115,7 +32115,7 @@ theorem evalLoweredTerminator_call_memIntrinsic_without_target_extCall
     {defPath : DefPath} {typeArgs : List RigidTy} {layoutIdx : LayoutIdx} {op : LIntrinsicOp}
     {args : List Operand} {avs : List Value} {dest : Place} {destTy : Ty} {u : UnwindAction}
     (hb : body.blocks[bb]? = some b)
-    (hT : b.terminator = .call (.constant ⟨⟨.fnDef defPath typeArgs, layoutIdx⟩, .zeroSized⟩)
+    (hT : b.terminator = .call (.constant ⟨⟨.fnDef defPath typeArgs, layoutIdx⟩, .zeroSized, .nil⟩)
       args dest destTy none u)
     (hCallTgt : env.callTargetOf = extractLCallTarget_V2026_06_01?)
     (hSupp : trustedSupportsIntrinsicDefPath defPath op)
@@ -32175,7 +32175,7 @@ theorem evalLoweredTerminator_call_memIntrinsic_without_target_extCall
             hTOps)
     have hResTgt :
         ∀ (decls : List LocalDecl) (lays : LayoutTable),
-          resolveCallTarget s (.constant ⟨⟨.fnDef defPath typeArgs, layoutIdx⟩, .zeroSized⟩)
+          resolveCallTarget s (.constant ⟨⟨.fnDef defPath typeArgs, layoutIdx⟩, .zeroSized, .nil⟩)
             (length args) decls lays =
             .ok { defPath := defPath, typeArgs := typeArgs, isIndirect := false } s.frame.locals :=
       fun _ _ => rfl

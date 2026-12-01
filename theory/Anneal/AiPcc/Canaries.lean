@@ -115,11 +115,11 @@ def canaryMove (r : Nat) : Operand := .move (canaryPlace r)
 
 /-- Unsigned constant `n : u`. -/
 def canaryUConst (u : UintTy) (n : Nat) : Operand :=
-  .constant ⟨canaryUintTy u, .scalar (.int ⟨n, uintBytes u⟩)⟩
+  .constant ⟨canaryUintTy u, .scalar (.int ⟨n, uintBytes u⟩), .nil⟩
 
 /-- Signed constant with two's-complement bit pattern `bits : i`. -/
 def canaryIConst (i : IntTy) (bits : Nat) : Operand :=
-  .constant ⟨canaryIntTy i, .scalar (.int ⟨bits, uintBytes (intTwin i)⟩)⟩
+  .constant ⟨canaryIntTy i, .scalar (.int ⟨bits, uintBytes (intTwin i)⟩), .nil⟩
 
 /-- Non-cleanup basic block from statement kinds and a terminator kind. -/
 def canaryBlock (stmts : List StatementKind) (t : TerminatorKind) :

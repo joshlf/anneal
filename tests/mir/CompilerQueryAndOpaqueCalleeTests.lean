@@ -135,15 +135,15 @@ def fxRetU32Abi : FnAbi :=
   { args := [], ret := ⟨fxU32Layout, .direct⟩, conv := .rust, canUnwind := true }
 
 /-- `const v_u32`. -/
-def fxU32Const (v : Nat) : Operand := .constant ⟨fxU32Ty, .scalar (.int ⟨v, 4⟩)⟩
+def fxU32Const (v : Nat) : Operand := .constant ⟨fxU32Ty, .scalar (.int ⟨v, 4⟩), .nil⟩
 
 /-- Literal `bool` constant operand. -/
 def fxBoolConst (b : Bool) : Operand :=
-  .constant ⟨fxBoolTy, .scalar (.int ⟨if b then 1 else 0, 1⟩)⟩
+  .constant ⟨fxBoolTy, .scalar (.int ⟨if b then 1 else 0, 1⟩), .nil⟩
 
 /-- Function-item operand `p::<tys>`. -/
 def fxFnItem (p : DefPath) (tys : List RigidTy) : Operand :=
-  .constant ⟨⟨.fnDef p tys, 0⟩, .zeroSized⟩
+  .constant ⟨⟨.fnDef p tys, 0⟩, .zeroSized, .nil⟩
 
 /-- Return place `_0`. -/
 def fxRetPlace : Place := ⟨0, []⟩

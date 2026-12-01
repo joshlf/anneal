@@ -299,13 +299,13 @@ theorem fc_operandType_copy_float (layouts : LayoutTable) (decls : List LocalDec
 
 /-- A float constant has no MiniRust operand type. -/
 theorem fc_operandType_const_float (layouts : LayoutTable) (decls : List LocalDecl)
-    (ft : FloatTy) (idx : Nat) (val : ConstValue) :
-    operandType layouts decls (.constant ⟨⟨.float ft, idx⟩, val⟩) = none := rfl
+    (ft : FloatTy) (idx : Nat) (val : ConstValue) (constArgs : List (Option Nat) := .nil) :
+    operandType layouts decls (.constant ⟨⟨.float ft, idx⟩, val, constArgs⟩) = none := rfl
 
 /-- A float constant has no MiniRust translation (its value has no MiniRust integer type). -/
 theorem fc_translateOperand_const_float (decls : List LocalDecl) (ft : FloatTy) (idx : Nat)
-    (val : ConstValue) :
-    translateOperand decls (.constant ⟨⟨.float ft, idx⟩, val⟩) = none := by
+    (val : ConstValue) (constArgs : List (Option Nat) := .nil) :
+    translateOperand decls (.constant ⟨⟨.float ft, idx⟩, val, constArgs⟩) = none := by
   unfold translateOperand
   cases val with
   | scalar s =>

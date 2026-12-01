@@ -167,7 +167,7 @@ theorem writeBytesAction_borrows_nil (frameDepth : Nat) (target : ResolvedCallTa
                         cases Nat.ble (Nat.mul countSc.bits elemSize)
                             (Nat.sub (Nat.div (scalarModulus (layoutPointerBytes bodyLayouts)) 2) 1) <;>
                           exact ⟨_, rfl⟩
-                  rcases target with ⟨defPath, _ | ⟨elemTy, _ | _⟩, fnSig, isIndirect⟩
+                  rcases target with ⟨defPath, _ | ⟨elemTy, _ | _⟩, fnSig, isIndirect, _⟩
                   · cases argOps with
                     | nil => exact ⟨.unsupported, rfl⟩
                     | cons dstOp _ =>
@@ -283,6 +283,623 @@ theorem evalWriteBytesCall_pushBaseStack_of_noCallWP
     rw [h_nil, h_fk] at h_st
     exact False.elim h_st
 
+theorem writeReturnDestination_borrows_nil_pushBaseStack
+    (calleeBody : CapturedMir) (baseStack : List SavedCallerFrame)
+    (cl : List LocalSlot) (m : Memory) (dst : Place) (rv : Value)
+    (ld : List LocalDecl) (ly : LayoutTable)
+    (h_bor : m.borrows = []) :
+    writeReturnDestination cl (Memory.pushBaseStack calleeBody baseStack m) dst rv ld ly =
+      FrameWriteResult.pushBaseStack calleeBody baseStack
+        (writeReturnDestination cl m dst rv ld ly) := by
+  rcases m with ⟨nA, gl, bor, nT, cal, tr, cs, ac, ap, nP, cloc, fp, ex, ru⟩
+  dsimp only at h_bor; subst h_bor
+  let m0 := Memory.mk nA gl [] nT cal tr cs ac ap nP cloc fp ex ru
+  have h_mp_bor : (Memory.pushBaseStack calleeBody baseStack m0).borrows = [] := by
+    cases baseStack <;> rfl
+  have h_hpc : ∀ p loc pr d, hasProtectedWriteConflict [] p loc none pr 0 0 d = false := by
+    intro p _ _ _; cases p <;> rfl
+  have h_icb : ∀ loc d, invalidateConflictingBorrows [] loc none d = [] := fun _ _ => rfl
+  have h_icbp : ∀ loc pr d, invalidateConflictingBorrowsAtProj [] loc none pr 0 0 d = [] := fun _ _ _ => rfl
+  rcases dst with ⟨dLoc, dProj⟩
+  cases dProj with
+  | nil =>
+    unfold writeReturnDestination
+    dsimp only [m0]
+    rw [h_mp_bor]
+    simp only [h_hpc, h_icb]
+    cases get? cl dLoc with
+    | none => rfl
+    | some sl =>
+      cases sl with
+      | dead => rfl
+      | uninit | init _ =>
+        dsimp only
+        cases set? cl dLoc (.init rv) with
+        | none => rfl
+        | some _ => cases baseStack <;> rfl
+  | cons hd tl =>
+    by_cases h_nd : hd = .deref
+    · subst h_nd
+      unfold writeReturnDestination
+      dsimp only [m0]
+      rw [h_mp_bor]
+      simp only [evalPlaceWrite_deref_nil_borrows]
+      rw [foreignFrameDerefWrite_nil_borrows cl (Memory.pushBaseStack calleeBody baseStack m0) ⟨dLoc, .deref :: tl⟩ tl rv h_mp_bor ld ly,
+          foreignFrameDerefWrite_nil_borrows cl m0 ⟨dLoc, .deref :: tl⟩ tl rv rfl ld ly]
+      rfl
+    · rcases stripLeadingOpaqueCast_eq_nil_or_ne_nil (hd :: tl) with h_s | h_nr
+      · cases hd with
+        | opaqueCast castTy =>
+          unfold writeReturnDestination; dsimp only [m0] at h_s ⊢; rw [h_s, h_mp_bor]
+          simp only [h_hpc, h_icb]
+          split
+          · rfl
+          · cases get? cl dLoc with
+            | none => rfl
+            | some sl =>
+              cases sl with
+              | dead => rfl
+              | uninit | init _ =>
+                dsimp only
+                cases set? cl dLoc (.init rv) with
+                | none => rfl
+                | some _ => cases baseStack <;> rfl
+        | _ => cases h_s
+      · rw [writeReturnDestination_nonDeref cl (Memory.pushBaseStack calleeBody baseStack m0) dLoc hd tl rv ld ly h_nd h_nr,
+            writeReturnDestination_nonDeref cl m0 dLoc hd tl rv ld ly h_nd h_nr]
+        dsimp only [m0]
+        rw [h_mp_bor]
+        simp only [h_hpc, h_icbp]
+        split
+        · rfl
+        · rename_i rootVal _
+          cases writeProjectedForLocal cl (eraseLeadingOpaqueCastDecls ld ly dLoc (hd :: tl)) ly dLoc rootVal (hd :: tl) rv with
+          | ub => rfl
+          | unsupported => rfl
+          | ok rootVal' =>
+            dsimp only
+            cases set? cl dLoc (.init rootVal') with
+            | none => rfl
+            | some _ => cases baseStack <;> rfl
+
+private theorem writeAtomicIntrinsicReturn_isStmtNode
+    (s : MachineState) (locals' : List LocalSlot) (destination : Place)
+    (targetBb : BasicBlockIdx) (retVal : Value)
+    (bodyLocalDecls : List LocalDecl) (bodyLayouts : LayoutTable) :
+    IsStmtNode
+      (writeAtomicIntrinsicReturn s locals' destination targetBb retVal
+        bodyLocalDecls bodyLayouts) := by
+  rcases destination with ⟨dLoc, dProj⟩
+  have h_main :
+      IsStmtNode
+        (match writeReturnDestination locals' s.memory ⟨dLoc, dProj⟩ retVal
+            bodyLocalDecls bodyLayouts with
+         | .ok updatedLocals mem' =>
+           MirStepNode.step {
+             frame := { s.frame with blockIdx := targetBb, stmtIdx := 0, locals := updatedLocals }
+             memory := mem'
+           }
+         | .ub =>
+           match dProj with
+           | .deref :: _ =>
+             match zeroSizedNonBorrowDerefWriteOk locals' s.memory.borrows s.memory.globals
+                     ⟨dLoc, dProj⟩ retVal bodyLocalDecls bodyLayouts with
+             | true =>
+               MirStepNode.step {
+                 frame := { s.frame with blockIdx := targetBb, stmtIdx := 0, locals := locals' }
+                 memory := s.memory
+               }
+             | false => MirStepNode.fail .ub
+           | _ => MirStepNode.fail .ub
+         | .unsupported => MirStepNode.unsupported) := by
+    cases writeReturnDestination locals' s.memory ⟨dLoc, dProj⟩ retVal
+        bodyLocalDecls bodyLayouts with
+    | ok _ _ => exact Or.inl ⟨_, rfl⟩
+    | unsupported => exact Or.inr (Or.inr rfl)
+    | ub =>
+      cases dProj with
+      | nil => exact Or.inr (Or.inl ⟨_, rfl⟩)
+      | cons hd tl =>
+        cases hd with
+        | deref =>
+          cases zeroSizedNonBorrowDerefWriteOk locals' s.memory.borrows s.memory.globals
+              ⟨dLoc, .deref :: tl⟩ retVal bodyLocalDecls bodyLayouts with
+          | true => exact Or.inl ⟨_, rfl⟩
+          | false => exact Or.inr (Or.inl ⟨_, rfl⟩)
+        | _ => exact Or.inr (Or.inl ⟨_, rfl⟩)
+  unfold writeAtomicIntrinsicReturn
+  dsimp only
+  cases dProj with
+  | nil =>
+    cases bodyLocalDecls with
+    | nil => exact h_main
+    | cons hd tl =>
+      dsimp only
+      cases validateValueForTy? bodyLayouts (placeTy (hd :: tl) bodyLayouts ⟨dLoc, []⟩) retVal with
+      | false => exact Or.inr (Or.inl ⟨_, rfl⟩)
+      | true => exact h_main
+  | cons _ _ => exact h_main
+
+private theorem evalAtomicGlobalOp_isStmtNode
+    (isRelaxedLoad : Bool) (op : AtomicMemOp) (cls : AtomicValueClass)
+    (sz ptrBytes : Nat) (elemTy : Ty) (s : MachineState)
+    (alloc : CapturedAllocation) (dstPtr : ProvenancePtr)
+    (bodyLocalDecls : List LocalDecl) (bodyLayouts : LayoutTable)
+    (locals' : List LocalSlot) (destination : Place) (targetBb : BasicBlockIdx) :
+    IsStmtNode
+      (evalAtomicGlobalOp isRelaxedLoad op cls sz ptrBytes elemTy s alloc dstPtr
+        bodyLocalDecls bodyLayouts locals' destination targetBb) := by
+  unfold evalAtomicGlobalOp
+  dsimp only
+  repeat' (first
+    | exact Or.inl ⟨_, rfl⟩
+    | exact Or.inr (Or.inl ⟨_, rfl⟩)
+    | exact Or.inr (Or.inr rfl)
+    | exact writeAtomicIntrinsicReturn_isStmtNode ..
+    | split)
+
+private theorem evalAtomicStackOp_isStmtNode
+    (kind : RustIntrinsicKind) (op : AtomicMemOp) (cls : AtomicValueClass)
+    (sz ptrBytes : Nat) (elemTy : Ty) (s : MachineState)
+    (entry : BorrowEntry) (dstPtr : ProvenancePtr)
+    (bodyLocalDecls : List LocalDecl) (bodyLayouts : LayoutTable)
+    (locals' : List LocalSlot) (destination : Place) (targetBb : BasicBlockIdx) :
+    IsStmtNode
+      (evalAtomicStackOp kind op cls sz ptrBytes elemTy s entry dstPtr
+        bodyLocalDecls bodyLayouts locals' destination targetBb) := by
+  have h_store (borrows₂ : List BorrowEntry) (newVal retVal : Value) :
+      IsStmtNode
+        (match atomicStackTypedStore cls sz ptrBytes locals' s.memory entry dstPtr elemTy
+            newVal bodyLocalDecls bodyLayouts with
+         | .ok locals₂ mem₂ =>
+           writeAtomicIntrinsicReturn
+             { s with memory := { mem₂ with borrows := borrows₂ } }
+             locals₂ destination targetBb retVal bodyLocalDecls bodyLayouts
+         | .ub => MirStepNode.fail .ub
+         | .unsupported => MirStepNode.unsupported) := by
+    cases atomicStackTypedStore cls sz ptrBytes locals' s.memory entry dstPtr elemTy
+        newVal bodyLocalDecls bodyLayouts with
+    | ok _ _ => exact writeAtomicIntrinsicReturn_isStmtNode ..
+    | ub => exact Or.inr (Or.inl ⟨_, rfl⟩)
+    | unsupported => exact Or.inr (Or.inr rfl)
+  unfold evalAtomicStackOp
+  dsimp only
+  cases op with
+  | load =>
+    cases atomicReadBorrows? s.memory.borrows s.memory.activeProtectors dstPtr.tag with
+    | none => exact Or.inr (Or.inl ⟨_, rfl⟩)
+    | some borrows₁ =>
+      dsimp only
+      cases atomicStackTypedLoad cls sz ptrBytes locals' s.memory entry dstPtr elemTy
+          bodyLocalDecls bodyLayouts with
+      | ub => exact Or.inr (Or.inl ⟨_, rfl⟩)
+      | unsupported => exact Or.inr (Or.inr rfl)
+      | ok oldVal _ =>
+        dsimp only
+        cases atomicValueOk cls sz ptrBytes oldVal with
+        | false => exact Or.inr (Or.inr rfl)
+        | true => exact writeAtomicIntrinsicReturn_isStmtNode ..
+  | store val =>
+    cases atomicWriteBorrows? s.memory.borrows s.memory.activeProtectors dstPtr.tag with
+    | none => exact Or.inr (Or.inl ⟨_, rfl⟩)
+    | some borrows₂ => exact h_store borrows₂ val .unit
+  | rmw rhs =>
+    cases atomicReadBorrows? s.memory.borrows s.memory.activeProtectors dstPtr.tag with
+    | none => exact Or.inr (Or.inl ⟨_, rfl⟩)
+    | some borrows₁ =>
+      dsimp only
+      cases atomicWriteBorrows? borrows₁ s.memory.activeProtectors dstPtr.tag with
+      | none => exact Or.inr (Or.inl ⟨_, rfl⟩)
+      | some borrows₂ =>
+        dsimp only
+        cases atomicStackTypedLoad cls sz ptrBytes locals' s.memory entry dstPtr elemTy
+            bodyLocalDecls bodyLayouts with
+        | ub => exact Or.inr (Or.inl ⟨_, rfl⟩)
+        | unsupported => exact Or.inr (Or.inr rfl)
+        | ok oldVal _ =>
+          dsimp only
+          cases atomicValueOk cls sz ptrBytes oldVal with
+          | false => exact Or.inr (Or.inr rfl)
+          | true =>
+            dsimp only
+            cases atomicRmwNewValue? kind cls sz ptrBytes oldVal rhs with
+            | none => exact Or.inr (Or.inr rfl)
+            | some newVal => exact h_store borrows₂ newVal oldVal
+  | cxchg weak expected newVal =>
+    cases atomicReadBorrows? s.memory.borrows s.memory.activeProtectors dstPtr.tag with
+    | none => exact Or.inr (Or.inl ⟨_, rfl⟩)
+    | some borrows₁ =>
+      dsimp only
+      cases atomicStackTypedLoad cls sz ptrBytes locals' s.memory entry dstPtr elemTy
+          bodyLocalDecls bodyLayouts with
+      | ub => exact Or.inr (Or.inl ⟨_, rfl⟩)
+      | unsupported => exact Or.inr (Or.inr rfl)
+      | ok oldVal _ =>
+        dsimp only
+        cases atomicValueOk cls sz ptrBytes oldVal with
+        | false => exact Or.inr (Or.inr rfl)
+        | true =>
+          dsimp only
+          cases atomicValuesEq? ptrBytes oldVal expected with
+          | none => exact Or.inr (Or.inr rfl)
+          | some false => exact writeAtomicIntrinsicReturn_isStmtNode ..
+          | some true =>
+            dsimp only
+            cases atomicWriteBorrows? borrows₁ s.memory.activeProtectors dstPtr.tag with
+            | none => exact Or.inr (Or.inl ⟨_, rfl⟩)
+            | some borrows₂ =>
+              cases weak with
+              | true => exact Or.inr (Or.inr rfl)
+              | false =>
+                exact h_store borrows₂ newVal (.aggregate 0 (oldVal :: .scalar ⟨1, 1⟩ :: .nil))
+
+theorem evalAtomicIntrinsicCall_isStmtNode
+    (kind : RustIntrinsicKind) (s : MachineState)
+    (target : ResolvedCallTarget) (bodyLocalDecls : List LocalDecl)
+    (bodyLayouts : LayoutTable) (argOps : List Operand)
+    (argVals : List Value) (locals' : List LocalSlot)
+    (destination : Place) (targetBb : BasicBlockIdx) :
+    IsStmtNode
+      (evalAtomicIntrinsicCall kind s target bodyLocalDecls bodyLayouts
+        argOps argVals locals' destination targetBb) := by
+  unfold evalAtomicIntrinsicCall
+  dsimp only
+  repeat' (first
+    | exact Or.inl ⟨_, rfl⟩
+    | exact Or.inr (Or.inl ⟨_, rfl⟩)
+    | exact Or.inr (Or.inr rfl)
+    | exact writeAtomicIntrinsicReturn_isStmtNode ..
+    | exact evalAtomicGlobalOp_isStmtNode ..
+    | exact evalAtomicStackOp_isStmtNode ..
+    | split)
+
+private theorem writeReturnDestination_pushBaseStack_nil
+    (calleeBody : CapturedMir) (callerLocals : List LocalSlot) (mem : Memory)
+    (dst : Place) (retVal : Value) (localDecls : List LocalDecl) (layouts : LayoutTable) :
+    writeReturnDestination callerLocals (Memory.pushBaseStack calleeBody [] mem) dst retVal
+        localDecls layouts =
+      FrameWriteResult.pushBaseStack calleeBody []
+        (writeReturnDestination callerLocals mem dst retVal localDecls layouts) := by
+  have h_ff := fun rp =>
+    foreignFrameDerefWrite_pushBaseStack calleeBody callerLocals mem dst rp retVal localDecls layouts
+  unfold writeReturnDestination
+  dsimp only [Memory.pushBaseStack] at h_ff ⊢
+  repeat' (first
+    | exact fw_push_ub
+    | exact fw_push_unsupported
+    | exact fw_push_ok rfl
+    | exact h_ff _
+    | split)
+
+private theorem writeAtomicIntrinsicReturn_pushBaseStack
+    (calleeBody : CapturedMir) (baseStack : List SavedCallerFrame)
+    (s : MachineState) (locals' : List LocalSlot)
+    (destination : Place) (targetBb : BasicBlockIdx) (retVal : Value)
+    (bodyLocalDecls : List LocalDecl) (bodyLayouts : LayoutTable)
+    (h_bor : baseStack = [] ∨ s.memory.borrows = []) :
+    writeAtomicIntrinsicReturn (MachineState.pushBaseStack calleeBody baseStack s)
+        locals' destination targetBb retVal bodyLocalDecls bodyLayouts =
+      MirStepNode.pushBaseStack calleeBody baseStack
+        (writeAtomicIntrinsicReturn s locals' destination targetBb retVal
+          bodyLocalDecls bodyLayouts) := by
+  rcases destination with ⟨dLoc, dProj⟩
+  have h_wr_eq :
+      writeReturnDestination locals' (Memory.pushBaseStack calleeBody baseStack s.memory)
+          ⟨dLoc, dProj⟩ retVal bodyLocalDecls bodyLayouts =
+        FrameWriteResult.pushBaseStack calleeBody baseStack
+          (writeReturnDestination locals' s.memory ⟨dLoc, dProj⟩ retVal
+            bodyLocalDecls bodyLayouts) := by
+    rcases h_bor with rfl | h_nil
+    · exact writeReturnDestination_pushBaseStack_nil ..
+    · exact writeReturnDestination_borrows_nil_pushBaseStack calleeBody baseStack locals'
+        s.memory ⟨dLoc, dProj⟩ retVal bodyLocalDecls bodyLayouts h_nil
+  have h_mem_bor :
+      (Memory.pushBaseStack calleeBody baseStack s.memory).borrows = s.memory.borrows := by
+    cases baseStack <;> rfl
+  have h_mem_gl :
+      (Memory.pushBaseStack calleeBody baseStack s.memory).globals = s.memory.globals := by
+    cases baseStack <;> rfl
+  unfold writeAtomicIntrinsicReturn
+  dsimp only [MachineState.pushBaseStack]
+  rw [h_wr_eq, h_mem_bor, h_mem_gl]
+  cases dProj with
+  | nil =>
+    cases bodyLocalDecls with
+    | nil =>
+      dsimp only
+      cases writeReturnDestination locals' s.memory ⟨dLoc, []⟩ retVal [] bodyLayouts <;> rfl
+    | cons hd tl =>
+      dsimp only
+      cases validateValueForTy? bodyLayouts (placeTy (hd :: tl) bodyLayouts ⟨dLoc, []⟩) retVal with
+      | false => rfl
+      | true =>
+        dsimp only
+        cases writeReturnDestination locals' s.memory ⟨dLoc, []⟩ retVal (hd :: tl) bodyLayouts <;>
+          rfl
+  | cons hd tl =>
+    dsimp only
+    cases writeReturnDestination locals' s.memory ⟨dLoc, hd :: tl⟩ retVal
+        bodyLocalDecls bodyLayouts with
+    | ok _ _ => rfl
+    | unsupported => rfl
+    | ub =>
+      cases hd with
+      | deref =>
+        dsimp only
+        cases zeroSizedNonBorrowDerefWriteOk locals' s.memory.borrows s.memory.globals
+            ⟨dLoc, .deref :: tl⟩ retVal bodyLocalDecls bodyLayouts <;> rfl
+      | _ => rfl
+
+private theorem evalAtomicGlobalOp_pushBaseStack
+    (calleeBody : CapturedMir) (baseStack : List SavedCallerFrame)
+    (isRelaxedLoad : Bool) (op : AtomicMemOp) (cls : AtomicValueClass)
+    (sz ptrBytes : Nat) (elemTy : Ty) (s : MachineState)
+    (alloc : CapturedAllocation) (dstPtr : ProvenancePtr)
+    (bodyLocalDecls : List LocalDecl) (bodyLayouts : LayoutTable)
+    (locals' : List LocalSlot) (destination : Place) (targetBb : BasicBlockIdx)
+    (h_bor : baseStack = [] ∨ s.memory.borrows = []) :
+    evalAtomicGlobalOp isRelaxedLoad op cls sz ptrBytes elemTy
+        (MachineState.pushBaseStack calleeBody baseStack s) alloc dstPtr
+        bodyLocalDecls bodyLayouts locals' destination targetBb =
+      MirStepNode.pushBaseStack calleeBody baseStack
+        (evalAtomicGlobalOp isRelaxedLoad op cls sz ptrBytes elemTy
+          s alloc dstPtr bodyLocalDecls bodyLayouts locals' destination targetBb) := by
+  unfold evalAtomicGlobalOp
+  dsimp only
+  repeat' (first
+    | exact step_push_fail
+    | exact step_push_unsupported
+    | exact writeAtomicIntrinsicReturn_pushBaseStack calleeBody baseStack s locals'
+        destination targetBb _ bodyLocalDecls bodyLayouts h_bor
+    | split)
+
+private theorem commitForeignFrameLocals_match_pushBaseStack
+    (calleeBody : CapturedMir) (locals : List LocalSlot) (mem : Memory)
+    (ft : ForeignFrameTarget) (tl : List LocalSlot) :
+    (match (commitForeignFrameLocals mem ft tl).map (Memory.pushBaseStack calleeBody []) with
+     | .some mem₂ => FrameWriteResult.ok locals mem₂
+     | .none => FrameWriteResult.ub) =
+    FrameWriteResult.pushBaseStack calleeBody []
+      (match commitForeignFrameLocals mem ft tl with
+       | .some mem₂ => FrameWriteResult.ok locals mem₂
+       | .none => FrameWriteResult.ub) := by
+  cases commitForeignFrameLocals mem ft tl <;> rfl
+
+private theorem atomicStackTypedStore_pushBaseStack_nil
+    (calleeBody : CapturedMir) (cls : AtomicValueClass) (sz ptrBytes : Nat)
+    (locals : List LocalSlot) (mem : Memory) (entry : BorrowEntry)
+    (ptr : ProvenancePtr) (elemTy : Ty) (val : Value)
+    (bodyLocalDecls : List LocalDecl) (bodyLayouts : LayoutTable) :
+    atomicStackTypedStore cls sz ptrBytes locals (Memory.pushBaseStack calleeBody [] mem)
+        entry ptr elemTy val bodyLocalDecls bodyLayouts =
+      FrameWriteResult.pushBaseStack calleeBody []
+        (atomicStackTypedStore cls sz ptrBytes locals mem entry ptr elemTy val
+          bodyLocalDecls bodyLayouts) := by
+  unfold atomicStackTypedStore
+  simp only [commitForeignFrameLocals_pushBaseStack]
+  dsimp only [Memory.pushBaseStack]
+  repeat' (first
+    | exact fw_push_ub
+    | exact fw_push_unsupported
+    | exact fw_push_ok rfl
+    | exact commitForeignFrameLocals_match_pushBaseStack ..
+    | split)
+
+private theorem evalAtomicStackOp_pushBaseStack_nil
+    (calleeBody : CapturedMir)
+    (kind : RustIntrinsicKind) (op : AtomicMemOp) (cls : AtomicValueClass)
+    (sz ptrBytes : Nat) (elemTy : Ty) (s : MachineState)
+    (entry : BorrowEntry) (dstPtr : ProvenancePtr)
+    (bodyLocalDecls : List LocalDecl) (bodyLayouts : LayoutTable)
+    (locals' : List LocalSlot) (destination : Place) (targetBb : BasicBlockIdx) :
+    evalAtomicStackOp kind op cls sz ptrBytes elemTy
+        (MachineState.pushBaseStack calleeBody [] s) entry dstPtr
+        bodyLocalDecls bodyLayouts locals' destination targetBb =
+      MirStepNode.pushBaseStack calleeBody []
+        (evalAtomicStackOp kind op cls sz ptrBytes elemTy
+          s entry dstPtr bodyLocalDecls bodyLayouts locals' destination targetBb) := by
+  have h_store (borrows₂ : List BorrowEntry) (newVal retVal : Value) :
+      (match atomicStackTypedStore cls sz ptrBytes locals'
+          (Memory.pushBaseStack calleeBody [] s.memory) entry dstPtr elemTy
+          newVal bodyLocalDecls bodyLayouts with
+       | .ok locals₂ mem₂ =>
+         writeAtomicIntrinsicReturn
+           { MachineState.pushBaseStack calleeBody [] s with
+             memory := { mem₂ with borrows := borrows₂ } }
+           locals₂ destination targetBb retVal bodyLocalDecls bodyLayouts
+       | .ub => MirStepNode.fail .ub
+       | .unsupported => MirStepNode.unsupported) =
+      MirStepNode.pushBaseStack calleeBody []
+        (match atomicStackTypedStore cls sz ptrBytes locals' s.memory entry dstPtr elemTy
+            newVal bodyLocalDecls bodyLayouts with
+         | .ok locals₂ mem₂ =>
+           writeAtomicIntrinsicReturn
+             { s with memory := { mem₂ with borrows := borrows₂ } }
+             locals₂ destination targetBb retVal bodyLocalDecls bodyLayouts
+         | .ub => MirStepNode.fail .ub
+         | .unsupported => MirStepNode.unsupported) := by
+    rw [atomicStackTypedStore_pushBaseStack_nil]
+    cases atomicStackTypedStore cls sz ptrBytes locals' s.memory entry dstPtr elemTy
+        newVal bodyLocalDecls bodyLayouts with
+    | ub => rfl
+    | unsupported => rfl
+    | ok locals₂ mem₂ =>
+      exact writeAtomicIntrinsicReturn_pushBaseStack calleeBody []
+        { s with memory := { mem₂ with borrows := borrows₂ } }
+        locals₂ destination targetBb retVal bodyLocalDecls bodyLayouts (Or.inl rfl)
+  have h_load :
+      atomicStackTypedLoad cls sz ptrBytes locals'
+          (Memory.pushBaseStack calleeBody [] s.memory) entry dstPtr elemTy
+          bodyLocalDecls bodyLayouts =
+        atomicStackTypedLoad cls sz ptrBytes locals' s.memory entry dstPtr elemTy
+          bodyLocalDecls bodyLayouts := rfl
+  unfold evalAtomicStackOp
+  dsimp only [MachineState.pushBaseStack]
+  rw [h_load]
+  dsimp only [Memory.pushBaseStack]
+  cases op with
+  | load =>
+    cases atomicReadBorrows? s.memory.borrows s.memory.activeProtectors dstPtr.tag with
+    | none => rfl
+    | some borrows₁ =>
+      dsimp only
+      cases atomicStackTypedLoad cls sz ptrBytes locals' s.memory entry dstPtr elemTy
+          bodyLocalDecls bodyLayouts with
+      | ub => rfl
+      | unsupported => rfl
+      | ok oldVal _ =>
+        dsimp only
+        cases atomicValueOk cls sz ptrBytes oldVal with
+        | false => rfl
+        | true =>
+          exact writeAtomicIntrinsicReturn_pushBaseStack calleeBody []
+            { s with memory := { s.memory with borrows := borrows₁ } }
+            locals' destination targetBb oldVal bodyLocalDecls bodyLayouts (Or.inl rfl)
+  | store val =>
+    cases atomicWriteBorrows? s.memory.borrows s.memory.activeProtectors dstPtr.tag with
+    | none => rfl
+    | some borrows₂ => exact h_store borrows₂ val .unit
+  | rmw rhs =>
+    cases atomicReadBorrows? s.memory.borrows s.memory.activeProtectors dstPtr.tag with
+    | none => rfl
+    | some borrows₁ =>
+      dsimp only
+      cases atomicWriteBorrows? borrows₁ s.memory.activeProtectors dstPtr.tag with
+      | none => rfl
+      | some borrows₂ =>
+        dsimp only
+        cases atomicStackTypedLoad cls sz ptrBytes locals' s.memory entry dstPtr elemTy
+            bodyLocalDecls bodyLayouts with
+        | ub => rfl
+        | unsupported => rfl
+        | ok oldVal _ =>
+          dsimp only
+          cases atomicValueOk cls sz ptrBytes oldVal with
+          | false => rfl
+          | true =>
+            dsimp only
+            cases atomicRmwNewValue? kind cls sz ptrBytes oldVal rhs with
+            | none => rfl
+            | some newVal => exact h_store borrows₂ newVal oldVal
+  | cxchg weak expected newVal =>
+    cases atomicReadBorrows? s.memory.borrows s.memory.activeProtectors dstPtr.tag with
+    | none => rfl
+    | some borrows₁ =>
+      dsimp only
+      cases atomicStackTypedLoad cls sz ptrBytes locals' s.memory entry dstPtr elemTy
+          bodyLocalDecls bodyLayouts with
+      | ub => rfl
+      | unsupported => rfl
+      | ok oldVal _ =>
+        dsimp only
+        cases atomicValueOk cls sz ptrBytes oldVal with
+        | false => rfl
+        | true =>
+          dsimp only
+          cases atomicValuesEq? ptrBytes oldVal expected with
+          | none => rfl
+          | some false =>
+            exact writeAtomicIntrinsicReturn_pushBaseStack calleeBody []
+              { s with memory := { s.memory with borrows := borrows₁ } }
+              locals' destination targetBb (.aggregate 0 (oldVal :: .scalar ⟨0, 1⟩ :: .nil))
+              bodyLocalDecls bodyLayouts (Or.inl rfl)
+          | some true =>
+            dsimp only
+            cases atomicWriteBorrows? borrows₁ s.memory.activeProtectors dstPtr.tag with
+            | none => rfl
+            | some borrows₂ =>
+              cases weak with
+              | true => rfl
+              | false =>
+                exact h_store borrows₂ newVal (.aggregate 0 (oldVal :: .scalar ⟨1, 1⟩ :: .nil))
+
+private theorem evalAtomicIntrinsicCall_pushBaseStack
+    (calleeBody : CapturedMir) (baseStack : List SavedCallerFrame)
+    (kind : RustIntrinsicKind) (ms : MachineState)
+    (target : ResolvedCallTarget) (bodyLocalDecls : List LocalDecl)
+    (bodyLayouts : LayoutTable) (argOps : List Operand)
+    (argVals : List Value) (locals' : List LocalSlot)
+    (destination : Place) (targetBb : BasicBlockIdx)
+    (h_bor : baseStack = [] ∨ ms.memory.borrows = []) :
+    evalAtomicIntrinsicCall kind (MachineState.pushBaseStack calleeBody baseStack ms) target
+        bodyLocalDecls bodyLayouts argOps argVals locals' destination targetBb =
+      MirStepNode.pushBaseStack calleeBody baseStack
+        (evalAtomicIntrinsicCall kind ms target bodyLocalDecls bodyLayouts
+          argOps argVals locals' destination targetBb) := by
+  have h_mem_bor :
+      (Memory.pushBaseStack calleeBody baseStack ms.memory).borrows = ms.memory.borrows := by
+    cases baseStack <;> rfl
+  have h_mem_gl :
+      (Memory.pushBaseStack calleeBody baseStack ms.memory).globals = ms.memory.globals := by
+    cases baseStack <;> rfl
+  unfold evalAtomicIntrinsicCall
+  dsimp only [MachineState.pushBaseStack]
+  rw [h_mem_bor, h_mem_gl]
+  rcases h_bor with rfl | h_nil
+  · have h_acc : ∀ entry dstPtr sz,
+        atomicStackAccessOk locals' (Memory.pushBaseStack calleeBody [] ms.memory)
+            entry dstPtr sz bodyLocalDecls bodyLayouts =
+          atomicStackAccessOk locals' ms.memory entry dstPtr sz bodyLocalDecls bodyLayouts :=
+      fun _ _ _ => rfl
+    have h_inb : ∀ entry dstPtr sz,
+        atomicStackAccessInBorrowedPlace locals' (Memory.pushBaseStack calleeBody [] ms.memory)
+            entry dstPtr sz bodyLocalDecls bodyLayouts =
+          atomicStackAccessInBorrowedPlace locals' ms.memory entry dstPtr sz
+            bodyLocalDecls bodyLayouts :=
+      fun _ _ _ => rfl
+    simp only [h_acc, h_inb]
+    repeat' (first
+      | exact step_push_fail
+      | exact step_push_unsupported
+      | exact writeAtomicIntrinsicReturn_pushBaseStack calleeBody [] ms locals'
+          destination targetBb _ bodyLocalDecls bodyLayouts (Or.inl rfl)
+      | exact evalAtomicGlobalOp_pushBaseStack calleeBody [] _ _ _ _ _ _ ms _ _
+          bodyLocalDecls bodyLayouts locals' destination targetBb (Or.inl rfl)
+      | exact evalAtomicStackOp_pushBaseStack_nil calleeBody _ _ _ _ _ _ ms _ _
+          bodyLocalDecls bodyLayouts locals' destination targetBb
+      | split)
+  · rw [h_nil]
+    dsimp only [lookupBorrow]
+    repeat' (first
+      | exact step_push_fail
+      | exact step_push_unsupported
+      | exact writeAtomicIntrinsicReturn_pushBaseStack calleeBody baseStack ms locals'
+          destination targetBb _ bodyLocalDecls bodyLayouts (Or.inr h_nil)
+      | exact evalAtomicGlobalOp_pushBaseStack calleeBody baseStack _ _ _ _ _ _ ms _ _
+          bodyLocalDecls bodyLayouts locals' destination targetBb (Or.inr h_nil)
+      | split)
+
+theorem evalAtomicIntrinsicCall_pushBaseStack_of_noCallWP
+    (calleeBody : CapturedMir) (baseStack : List SavedCallerFrame)
+    (kind : RustIntrinsicKind) (ms : MachineState)
+    (target : ResolvedCallTarget) (bodyLocalDecls : List LocalDecl)
+    (bodyLayouts : LayoutTable) (argOps : List Operand)
+    (argVals : List Value) (locals' : List LocalSlot)
+    (destination : Place) (targetBb : BasicBlockIdx)
+    {Q : MirExecState → Prop} {P : Value → Memory → Prop}
+    (h_st :
+      evalNodeNoCallWP Q (mirNormalPost P)
+        (evalAtomicIntrinsicCall kind ms target bodyLocalDecls bodyLayouts
+          argOps argVals locals' destination targetBb))
+    (h_bor : baseStack = [] ∨ ms.memory.borrows = []) :
+    ∃ nextSt : MachineState,
+      evalAtomicIntrinsicCall kind ms target bodyLocalDecls bodyLayouts
+        argOps argVals locals' destination targetBb =
+        MirStepNode.step nextSt ∧
+      evalAtomicIntrinsicCall kind
+        (MachineState.pushBaseStack calleeBody baseStack ms) target
+        bodyLocalDecls bodyLayouts argOps argVals locals' destination targetBb =
+        MirStepNode.step (MachineState.pushBaseStack calleeBody baseStack nextSt) := by
+  have h_comm :=
+    evalAtomicIntrinsicCall_pushBaseStack calleeBody baseStack kind ms target
+      bodyLocalDecls bodyLayouts argOps argVals locals' destination targetBb h_bor
+  rcases evalAtomicIntrinsicCall_isStmtNode kind ms target bodyLocalDecls bodyLayouts
+      argOps argVals locals' destination targetBb with ⟨nextSt, h_eq⟩ | ⟨fk, h_eq⟩ | h_eq
+  · rw [h_eq] at h_comm
+    exact ⟨nextSt, h_eq, h_comm⟩
+  · rw [h_eq] at h_st; exact False.elim h_st
+  · rw [h_eq] at h_st; exact False.elim h_st
+
 @[reducible]
 def selectTupleTyOpt : List RigidTy → Option RigidTy
   | firstTy :: _ => some firstTy
@@ -347,9 +964,24 @@ def evalConstEvalSelectThree
             | .some .constEvalSelect => MirStepNode.fail .ub
             | .some rtKind =>
               let rtTarget' :=
-                withConstEvalSelectIntrinsicTypeArgs rtTarget tupleTyOpt (isPtrPointeeIntrinsicKind rtKind)
-              evalNonSelectIntrinsicCall rtKind s rtTarget' bodyLocalDecls bodyLayouts
-                selectArgOps unpackedArgs locals' destination targetBb
+                match rtKind with
+                | .atomicFence | .atomicSingleThreadFence => rtTarget
+                | _ =>
+                  withConstEvalSelectIntrinsicTypeArgs
+                    rtTarget
+                    tupleTyOpt
+                    (isPtrPointeeIntrinsicKind rtKind)
+              evalInlineIntrinsicCall
+                rtKind
+                s
+                rtTarget'
+                bodyLocalDecls
+                bodyLayouts
+                selectArgOps
+                unpackedArgs
+                locals'
+                destination
+                targetBb
             | .none =>
               match isUnreachableCallTarget rtTarget.defPath with
               | true => MirStepNode.fail .ub
@@ -394,7 +1026,8 @@ theorem evalDirectRustIntrinsic?_nonSelect
     (h_cl : classifyRustIntrinsic? target.defPath = some rk)
     (h_ne : rk ≠ .constEvalSelect)
     (h_nc : rk ≠ .copyNonOverlapping)
-    (h_nw : rk ≠ .writeBytes) :
+    (h_nw : rk ≠ .writeBytes)
+    (h_na : isAtomicIntrinsicKind rk = false) :
     evalDirectRustIntrinsic? s currentBody target bodyLocalDecls bodyLayouts
       argOps argVals locals' destination targetBb unwind =
     some (evalNonSelectIntrinsicCall rk s target bodyLocalDecls bodyLayouts
@@ -406,6 +1039,27 @@ theorem evalDirectRustIntrinsic?_nonSelect
     | exact False.elim (h_ne rfl)
     | exact False.elim (h_nc rfl)
     | exact False.elim (h_nw rfl)
+    | exact False.elim (Bool.true_ne_false h_na)
+    | rfl
+
+theorem evalDirectRustIntrinsic?_atomic
+    (s : MachineState) (currentBody : Option CapturedMir)
+    (target : ResolvedCallTarget) (bodyLocalDecls : List LocalDecl)
+    (bodyLayouts : LayoutTable) (argOps : List Operand)
+    (argVals : List Value) (locals' : List LocalSlot)
+    (destination : Place) (targetBb : BasicBlockIdx) (unwind : UnwindAction)
+    {rk : RustIntrinsicKind}
+    (h_cl : classifyRustIntrinsic? target.defPath = some rk)
+    (h_at : isAtomicIntrinsicKind rk = true) :
+    evalDirectRustIntrinsic? s currentBody target bodyLocalDecls bodyLayouts
+      argOps argVals locals' destination targetBb unwind =
+    some (evalAtomicIntrinsicCall rk s target bodyLocalDecls bodyLayouts
+      argOps argVals locals' destination targetBb) := by
+  unfold evalDirectRustIntrinsic?
+  rw [h_cl]
+  cases rk <;>
+    first
+    | exact False.elim (Bool.false_ne_true h_at)
     | rfl
 
 theorem evalDirectRustIntrinsic?_copyNonOverlapping
@@ -553,11 +1207,15 @@ theorem evalDirectRustIntrinsic?_pushBaseStack_of_noCallWP
                   dsimp only
                   cases classifyRustIntrinsic? rtTarget.defPath with
                   | some rtKind =>
-                    have h_ns := fun (k : RustIntrinsicKind) =>
+                    have h_ns := fun (k : RustIntrinsicKind) (rtT : ResolvedCallTarget) =>
                       evalNonSelectIntrinsicCall_pushBaseStack_of_noCallWP
-                        calleeBody baseStack k ms
-                        (withConstEvalSelectIntrinsicTypeArgs rtTarget
-                          (selectTupleTyOpt target.typeArgs) (isPtrPointeeIntrinsicKind k))
+                        calleeBody baseStack k ms rtT
+                        curBody.localDecls curBody.layouts
+                        (constEvalSelectTupleArgOps (selectTupleTyOpt target.typeArgs))
+                        unpackedArgs locals' destination targetBb (Q := Q) (P := P)
+                    have h_at := fun (k : RustIntrinsicKind) (rtT : ResolvedCallTarget) =>
+                      evalAtomicIntrinsicCall_pushBaseStack_of_noCallWP
+                        calleeBody baseStack k ms rtT
                         curBody.localDecls curBody.layouts
                         (constEvalSelectTupleArgOps (selectTupleTyOpt target.typeArgs))
                         unpackedArgs locals' destination targetBb (Q := Q) (P := P)
@@ -565,7 +1223,10 @@ theorem evalDirectRustIntrinsic?_pushBaseStack_of_noCallWP
                       first
                       | (intro h_st; exact False.elim h_st)
                       | (intro h_st
-                         rcases h_ns _ h_st h_bor with ⟨nextSt, h1, h2⟩
+                         rcases h_at _ _ h_st h_bor with ⟨nextSt, h1, h2⟩
+                         exact ⟨nextSt, h1, congrArg some h2⟩)
+                      | (intro h_st
+                         rcases h_ns _ _ h_st h_bor with ⟨nextSt, h1, h2⟩
                          exact ⟨nextSt, h1, congrArg some h2⟩)
                   | none =>
                     dsimp only
@@ -630,13 +1291,23 @@ theorem evalDirectRustIntrinsic?_pushBaseStack_of_noCallWP
             curBody.localDecls curBody.layouts argOps argVals locals' destination targetBb
             h_st h_bor with ⟨nextSt, h1, h2⟩
         exact ⟨nextSt, h1, congrArg some h2⟩
-      rw [evalDirectRustIntrinsic?_nonSelect _ _ _ _ _ _ _ _ _ _ _ h_cl h_cs h_cn h_wb] at h_di ⊢
-      injection h_di with h_sn
-      subst h_sn
-      rcases evalNonSelectIntrinsicCall_pushBaseStack_of_noCallWP calleeBody
-          baseStack rk ms target curBody.localDecls curBody.layouts argOps
-          argVals locals' destination targetBb h_st h_bor with ⟨nextSt, h1, h2⟩
-      exact ⟨nextSt, h1, congrArg some h2⟩
+      cases h_at : isAtomicIntrinsicKind rk with
+      | true =>
+        rw [evalDirectRustIntrinsic?_atomic _ _ _ _ _ _ _ _ _ _ _ h_cl h_at] at h_di ⊢
+        injection h_di with h_sn
+        subst h_sn
+        rcases evalAtomicIntrinsicCall_pushBaseStack_of_noCallWP calleeBody
+            baseStack rk ms target curBody.localDecls curBody.layouts argOps
+            argVals locals' destination targetBb h_st h_bor with ⟨nextSt, h1, h2⟩
+        exact ⟨nextSt, h1, congrArg some h2⟩
+      | false =>
+        rw [evalDirectRustIntrinsic?_nonSelect _ _ _ _ _ _ _ _ _ _ _ h_cl h_cs h_cn h_wb h_at] at h_di ⊢
+        injection h_di with h_sn
+        subst h_sn
+        rcases evalNonSelectIntrinsicCall_pushBaseStack_of_noCallWP calleeBody
+            baseStack rk ms target curBody.localDecls curBody.layouts argOps
+            argVals locals' destination targetBb h_st h_bor with ⟨nextSt, h1, h2⟩
+        exact ⟨nextSt, h1, congrArg some h2⟩
 
 
 private theorem evalSliceFatPtrDerefRead_nil_borrows_callStack
@@ -1795,6 +2466,7 @@ private theorem evalAssignDst_borrows_ne_nil
       unfold evalAssignDst; try dsimp only
       repeat' (first
         | exact sn_fail | exact sn_unsup
+        | exact sn_step hm1
         | exact sn_step (invalidateDerefWriteBorrowsWithLayouts_ne_nil hm1)
         | exact sn_step (invalidateDerefWriteBorrows_ne_nil hm1)
         | exact evalForeignFrameDerefWrite_ne_nil hm1
@@ -1952,85 +2624,6 @@ theorem hasFrameDeallocProtectorConflict_nil
     (ap : List Nat) (d n : Nat) :
     hasFrameDeallocProtectorConflict [] ap d n = false := by
   cases ap <;> rfl
-
-theorem writeReturnDestination_borrows_nil_pushBaseStack
-    (calleeBody : CapturedMir) (baseStack : List SavedCallerFrame)
-    (cl : List LocalSlot) (m : Memory) (dst : Place) (rv : Value)
-    (ld : List LocalDecl) (ly : LayoutTable)
-    (h_bor : m.borrows = []) :
-    writeReturnDestination cl (Memory.pushBaseStack calleeBody baseStack m) dst rv ld ly =
-      FrameWriteResult.pushBaseStack calleeBody baseStack
-        (writeReturnDestination cl m dst rv ld ly) := by
-  rcases m with ⟨nA, gl, bor, nT, cal, tr, cs, ac, ap, nP, cloc, fp, ex, ru⟩
-  dsimp only at h_bor; subst h_bor
-  let m0 := Memory.mk nA gl [] nT cal tr cs ac ap nP cloc fp ex ru
-  have h_mp_bor : (Memory.pushBaseStack calleeBody baseStack m0).borrows = [] := by
-    cases baseStack <;> rfl
-  have h_hpc : ∀ p loc pr d, hasProtectedWriteConflict [] p loc none pr 0 0 d = false := by
-    intro p _ _ _; cases p <;> rfl
-  have h_icb : ∀ loc d, invalidateConflictingBorrows [] loc none d = [] := fun _ _ => rfl
-  have h_icbp : ∀ loc pr d, invalidateConflictingBorrowsAtProj [] loc none pr 0 0 d = [] := fun _ _ _ => rfl
-  rcases dst with ⟨dLoc, dProj⟩
-  cases dProj with
-  | nil =>
-    unfold writeReturnDestination
-    dsimp only [m0]
-    rw [h_mp_bor]
-    simp only [h_hpc, h_icb]
-    cases get? cl dLoc with
-    | none => rfl
-    | some sl =>
-      cases sl with
-      | dead => rfl
-      | uninit | init _ =>
-        dsimp only
-        cases set? cl dLoc (.init rv) with
-        | none => rfl
-        | some _ => cases baseStack <;> rfl
-  | cons hd tl =>
-    by_cases h_nd : hd = .deref
-    · subst h_nd
-      unfold writeReturnDestination
-      dsimp only [m0]
-      rw [h_mp_bor]
-      simp only [evalPlaceWrite_deref_nil_borrows]
-      rw [foreignFrameDerefWrite_nil_borrows cl (Memory.pushBaseStack calleeBody baseStack m0) ⟨dLoc, .deref :: tl⟩ tl rv h_mp_bor ld ly,
-          foreignFrameDerefWrite_nil_borrows cl m0 ⟨dLoc, .deref :: tl⟩ tl rv rfl ld ly]
-      rfl
-    · rcases stripLeadingOpaqueCast_eq_nil_or_ne_nil (hd :: tl) with h_s | h_nr
-      · cases hd with
-        | opaqueCast castTy =>
-          unfold writeReturnDestination; dsimp only [m0] at h_s ⊢; rw [h_s, h_mp_bor]
-          simp only [h_hpc, h_icb]
-          split
-          · rfl
-          · cases get? cl dLoc with
-            | none => rfl
-            | some sl =>
-              cases sl with
-              | dead => rfl
-              | uninit | init _ =>
-                dsimp only
-                cases set? cl dLoc (.init rv) with
-                | none => rfl
-                | some _ => cases baseStack <;> rfl
-        | _ => cases h_s
-      · rw [writeReturnDestination_nonDeref cl (Memory.pushBaseStack calleeBody baseStack m0) dLoc hd tl rv ld ly h_nd h_nr,
-            writeReturnDestination_nonDeref cl m0 dLoc hd tl rv ld ly h_nd h_nr]
-        dsimp only [m0]
-        rw [h_mp_bor]
-        simp only [h_hpc, h_icbp]
-        split
-        · rfl
-        · rename_i rootVal _
-          cases writeProjectedForLocal cl (eraseLeadingOpaqueCastDecls ld ly dLoc (hd :: tl)) ly dLoc rootVal (hd :: tl) rv with
-          | ub => rfl
-          | unsupported => rfl
-          | ok rootVal' =>
-            dsimp only
-            cases set? cl dLoc (.init rootVal') with
-            | none => rfl
-            | some _ => cases baseStack <;> rfl
 
 private def rvalNilPushEq (c : CapturedMir) (b : List SavedCallerFrame)
     (lhs rhs : RvalueEvalResult) : Prop :=
@@ -2191,7 +2784,7 @@ private theorem evalSliceFatPtrDerefBorrow_cons_nil_rnp
       cases lookupGlobalAlloc gl parentPtr.allocId with
       | none =>
         dsimp only
-        split <;> first | exact rnp_ok rfl | exact rnp_ub
+        repeat' (first | exact rnp_ub | exact rnp_unsup | exact rnp_ok rfl | split)
       | some alloc =>
         dsimp only
         repeat' (first | exact rnp_ub | exact rnp_unsup | exact rnp_ok rfl | exact rnp_mint | split)
@@ -2861,7 +3454,12 @@ theorem evalStmt_borrows_nil_pushBaseStack
             dsimp only [MachineState.pushBaseStack, Memory.pushBaseStack] at h_ff1 ⊢
             rw [h_ff1, h_ff2]
             simp only [evalPlaceWrite_deref_nil_borrows, evalCallerPlaceWrite_deref_nil_borrows]
-            cases cs1 <;> (cases ru1 <;> cases cl1 <;> rfl)
+            cases zeroSizedNonBorrowDerefWriteOk locals₁ [] gl1 ⟨dstLoc, .deref :: tl⟩ val
+                localDecls layouts with
+            | true => rfl
+            | false =>
+              dsimp only
+              cases cs1 <;> (cases ru1 <;> cases cl1 <;> rfl)
           · rcases stripLeadingOpaqueCast_eq_nil_or_ne_nil (hd :: tl) with h_s | h_nr
             · rw [evalAssignDst_castRoot _ _ _ _ _ _ _ _ _ h_s,
                   evalAssignDst_castRoot _ _ _ _ _ _ _ _ _ h_s]
@@ -3107,6 +3705,268 @@ private theorem evalWriteBytesCall_borrows_ne_nil_of_noCallWP
     · rw [hf] at h_st; exact False.elim h_st
     · rw [hu] at h_st; exact False.elim h_st
 
+private theorem atomicReadBorrows?_ne_nil
+    {bs bs' : List BorrowEntry} {ap : List Nat} {tag : Nat}
+    (h : bs ≠ [])
+    (hok : atomicReadBorrows? bs ap tag = some bs') :
+    bs' ≠ [] := by
+  unfold atomicReadBorrows? at hok
+  cases h_lk : lookupBorrow bs tag with
+  | none => rw [h_lk] at hok; cases hok
+  | some entry =>
+    rw [h_lk] at hok
+    dsimp only at hok
+    have h1 := opt_guard_eq_some hok
+    have h2 := opt_guard_eq_some h1
+    have h3 := opt_guard_eq_some h2
+    rw [← Option.some.inj h3]
+    exact freezeTreeBorrowsOnReadAtProj_ne_nil h
+
+private theorem atomicWriteBorrows?_ne_nil
+    {bs bs' : List BorrowEntry} {ap : List Nat} {tag : Nat}
+    (h : bs ≠ [])
+    (hok : atomicWriteBorrows? bs ap tag = some bs') :
+    bs' ≠ [] := by
+  unfold atomicWriteBorrows? at hok
+  cases h_lk : lookupBorrow bs tag with
+  | none => rw [h_lk] at hok; cases hok
+  | some entry =>
+    rw [h_lk] at hok
+    dsimp only at hok
+    have h1 := opt_guard_eq_some hok
+    have h2 := opt_guard_eq_some h1
+    have h3 := opt_guard_eq_some h2
+    rw [← Option.some.inj h3]
+    rcases bs with _ | ⟨b1, _ | ⟨b2, br⟩⟩
+    · exact False.elim (h rfl)
+    · cases entry.targetProjection with
+      | nil =>
+        cases Nat.beq entry.rangeLen 0 with
+        | true => exact invalidateConflictingBorrows_ne_nil nofun
+        | false => exact invalidateConflictingBorrowsAtProj_ne_nil nofun
+      | cons _ _ => exact invalidateConflictingBorrowsAtProj_ne_nil nofun
+    · exact invalidateTreeBorrowsAtProj_ne_nil nofun
+
+private theorem writeAtomicIntrinsicReturn_ne_nil
+    {s : MachineState} {locals' : List LocalSlot} {destination : Place}
+    {targetBb : BasicBlockIdx} {retVal : Value}
+    {bodyLocalDecls : List LocalDecl} {bodyLayouts : LayoutTable}
+    (h : s.memory.borrows ≠ []) :
+    stmtStepBorrowsNeNil
+      (writeAtomicIntrinsicReturn s locals' destination targetBb retVal
+        bodyLocalDecls bodyLayouts) := by
+  rcases destination with ⟨dLoc, dProj⟩
+  have h_main :
+      stmtStepBorrowsNeNil
+        (match writeReturnDestination locals' s.memory ⟨dLoc, dProj⟩ retVal
+            bodyLocalDecls bodyLayouts with
+         | .ok updatedLocals mem' =>
+           MirStepNode.step {
+             frame := { s.frame with blockIdx := targetBb, stmtIdx := 0, locals := updatedLocals }
+             memory := mem'
+           }
+         | .ub =>
+           match dProj with
+           | .deref :: _ =>
+             match zeroSizedNonBorrowDerefWriteOk locals' s.memory.borrows s.memory.globals
+                     ⟨dLoc, dProj⟩ retVal bodyLocalDecls bodyLayouts with
+             | true =>
+               MirStepNode.step {
+                 frame := { s.frame with blockIdx := targetBb, stmtIdx := 0, locals := locals' }
+                 memory := s.memory
+               }
+             | false => MirStepNode.fail .ub
+           | _ => MirStepNode.fail .ub
+         | .unsupported => MirStepNode.unsupported) := by
+    cases h_wr : writeReturnDestination locals' s.memory ⟨dLoc, dProj⟩ retVal
+        bodyLocalDecls bodyLayouts with
+    | ok updL mem' => exact sn_step (writeReturnDestination_borrows_ne_nil h h_wr)
+    | unsupported => exact sn_unsup
+    | ub =>
+      cases dProj with
+      | nil => exact sn_fail
+      | cons hd tl =>
+        cases hd with
+        | deref =>
+          cases zeroSizedNonBorrowDerefWriteOk locals' s.memory.borrows s.memory.globals
+              ⟨dLoc, .deref :: tl⟩ retVal bodyLocalDecls bodyLayouts with
+          | true => exact sn_step h
+          | false => exact sn_fail
+        | _ => exact sn_fail
+  unfold writeAtomicIntrinsicReturn
+  dsimp only
+  cases dProj with
+  | nil =>
+    cases bodyLocalDecls with
+    | nil => exact h_main
+    | cons hd tl =>
+      dsimp only
+      cases validateValueForTy? bodyLayouts (placeTy (hd :: tl) bodyLayouts ⟨dLoc, []⟩) retVal with
+      | false => exact sn_fail
+      | true => exact h_main
+  | cons _ _ => exact h_main
+
+private theorem evalAtomicGlobalOp_ne_nil
+    {isRelaxedLoad : Bool} {op : AtomicMemOp} {cls : AtomicValueClass}
+    {sz ptrBytes : Nat} {elemTy : Ty} {s : MachineState}
+    {alloc : CapturedAllocation} {dstPtr : ProvenancePtr}
+    {bodyLocalDecls : List LocalDecl} {bodyLayouts : LayoutTable}
+    {locals' : List LocalSlot} {destination : Place} {targetBb : BasicBlockIdx}
+    (h : s.memory.borrows ≠ []) :
+    stmtStepBorrowsNeNil
+      (evalAtomicGlobalOp isRelaxedLoad op cls sz ptrBytes elemTy s alloc dstPtr
+        bodyLocalDecls bodyLayouts locals' destination targetBb) := by
+  unfold evalAtomicGlobalOp
+  dsimp only
+  repeat' (first
+    | exact sn_fail
+    | exact sn_unsup
+    | exact writeAtomicIntrinsicReturn_ne_nil h
+    | split)
+
+private theorem evalAtomicStackOp_ne_nil
+    {kind : RustIntrinsicKind} {op : AtomicMemOp} {cls : AtomicValueClass}
+    {sz ptrBytes : Nat} {elemTy : Ty} {s : MachineState}
+    {entry : BorrowEntry} {dstPtr : ProvenancePtr}
+    {bodyLocalDecls : List LocalDecl} {bodyLayouts : LayoutTable}
+    {locals' : List LocalSlot} {destination : Place} {targetBb : BasicBlockIdx}
+    (h : s.memory.borrows ≠ []) :
+    stmtStepBorrowsNeNil
+      (evalAtomicStackOp kind op cls sz ptrBytes elemTy s entry dstPtr
+        bodyLocalDecls bodyLayouts locals' destination targetBb) := by
+  have h_store (borrows₂ : List BorrowEntry) (hb₂ : borrows₂ ≠ []) (newVal retVal : Value) :
+      stmtStepBorrowsNeNil
+        (match atomicStackTypedStore cls sz ptrBytes locals' s.memory entry dstPtr elemTy
+            newVal bodyLocalDecls bodyLayouts with
+         | .ok locals₂ mem₂ =>
+           writeAtomicIntrinsicReturn
+             { s with memory := { mem₂ with borrows := borrows₂ } }
+             locals₂ destination targetBb retVal bodyLocalDecls bodyLayouts
+         | .ub => MirStepNode.fail .ub
+         | .unsupported => MirStepNode.unsupported) := by
+    cases atomicStackTypedStore cls sz ptrBytes locals' s.memory entry dstPtr elemTy
+        newVal bodyLocalDecls bodyLayouts with
+    | ok _ _ => exact writeAtomicIntrinsicReturn_ne_nil hb₂
+    | ub => exact sn_fail
+    | unsupported => exact sn_unsup
+  unfold evalAtomicStackOp
+  dsimp only
+  cases op with
+  | load =>
+    cases h_rd : atomicReadBorrows? s.memory.borrows s.memory.activeProtectors dstPtr.tag with
+    | none => exact sn_fail
+    | some borrows₁ =>
+      have hb₁ := atomicReadBorrows?_ne_nil h h_rd
+      dsimp only
+      cases atomicStackTypedLoad cls sz ptrBytes locals' s.memory entry dstPtr elemTy
+          bodyLocalDecls bodyLayouts with
+      | ub => exact sn_fail
+      | unsupported => exact sn_unsup
+      | ok oldVal _ =>
+        dsimp only
+        cases atomicValueOk cls sz ptrBytes oldVal with
+        | false => exact sn_unsup
+        | true => exact writeAtomicIntrinsicReturn_ne_nil hb₁
+  | store val =>
+    cases h_wr : atomicWriteBorrows? s.memory.borrows s.memory.activeProtectors dstPtr.tag with
+    | none => exact sn_fail
+    | some borrows₂ => exact h_store borrows₂ (atomicWriteBorrows?_ne_nil h h_wr) val .unit
+  | rmw rhs =>
+    cases h_rd : atomicReadBorrows? s.memory.borrows s.memory.activeProtectors dstPtr.tag with
+    | none => exact sn_fail
+    | some borrows₁ =>
+      have hb₁ := atomicReadBorrows?_ne_nil h h_rd
+      dsimp only
+      cases h_wr : atomicWriteBorrows? borrows₁ s.memory.activeProtectors dstPtr.tag with
+      | none => exact sn_fail
+      | some borrows₂ =>
+        have hb₂ := atomicWriteBorrows?_ne_nil hb₁ h_wr
+        dsimp only
+        cases atomicStackTypedLoad cls sz ptrBytes locals' s.memory entry dstPtr elemTy
+            bodyLocalDecls bodyLayouts with
+        | ub => exact sn_fail
+        | unsupported => exact sn_unsup
+        | ok oldVal _ =>
+          dsimp only
+          cases atomicValueOk cls sz ptrBytes oldVal with
+          | false => exact sn_unsup
+          | true =>
+            dsimp only
+            cases atomicRmwNewValue? kind cls sz ptrBytes oldVal rhs with
+            | none => exact sn_unsup
+            | some newVal => exact h_store borrows₂ hb₂ newVal oldVal
+  | cxchg weak expected newVal =>
+    cases h_rd : atomicReadBorrows? s.memory.borrows s.memory.activeProtectors dstPtr.tag with
+    | none => exact sn_fail
+    | some borrows₁ =>
+      have hb₁ := atomicReadBorrows?_ne_nil h h_rd
+      dsimp only
+      cases atomicStackTypedLoad cls sz ptrBytes locals' s.memory entry dstPtr elemTy
+          bodyLocalDecls bodyLayouts with
+      | ub => exact sn_fail
+      | unsupported => exact sn_unsup
+      | ok oldVal _ =>
+        dsimp only
+        cases atomicValueOk cls sz ptrBytes oldVal with
+        | false => exact sn_unsup
+        | true =>
+          dsimp only
+          cases atomicValuesEq? ptrBytes oldVal expected with
+          | none => exact sn_unsup
+          | some false => exact writeAtomicIntrinsicReturn_ne_nil hb₁
+          | some true =>
+            dsimp only
+            cases h_wr : atomicWriteBorrows? borrows₁ s.memory.activeProtectors dstPtr.tag with
+            | none => exact sn_fail
+            | some borrows₂ =>
+              have hb₂ := atomicWriteBorrows?_ne_nil hb₁ h_wr
+              cases weak with
+              | true => exact sn_unsup
+              | false =>
+                exact h_store borrows₂ hb₂ newVal (.aggregate 0 (oldVal :: .scalar ⟨1, 1⟩ :: .nil))
+
+private theorem evalAtomicIntrinsicCall_ne_nil
+    {kind : RustIntrinsicKind} {s : MachineState}
+    {target : ResolvedCallTarget} {bodyLocalDecls : List LocalDecl}
+    {bodyLayouts : LayoutTable} {argOps : List Operand}
+    {argVals : List Value} {locals' : List LocalSlot}
+    {destination : Place} {targetBb : BasicBlockIdx}
+    (h : s.memory.borrows ≠ []) :
+    stmtStepBorrowsNeNil
+      (evalAtomicIntrinsicCall kind s target bodyLocalDecls bodyLayouts
+        argOps argVals locals' destination targetBb) := by
+  unfold evalAtomicIntrinsicCall
+  dsimp only
+  repeat' (first
+    | exact sn_fail
+    | exact sn_unsup
+    | exact writeAtomicIntrinsicReturn_ne_nil h
+    | exact evalAtomicGlobalOp_ne_nil h
+    | exact evalAtomicStackOp_ne_nil h
+    | split)
+
+private theorem evalAtomicIntrinsicCall_borrows_ne_nil_of_noCallWP
+    (kind : RustIntrinsicKind) (ms : MachineState)
+    (target : ResolvedCallTarget) (bodyLocalDecls : List LocalDecl)
+    (bodyLayouts : LayoutTable) (argOps : List Operand)
+    (argVals : List Value) (locals' : List LocalSlot)
+    (destination : Place) (targetBb : BasicBlockIdx)
+    {Q : MirExecState → Prop} {P : Value → Memory → Prop}
+    (h_ne : ms.memory.borrows ≠ [])
+    (h_st :
+      evalNodeNoCallWP Q (mirNormalPost P)
+        (evalAtomicIntrinsicCall kind ms target bodyLocalDecls bodyLayouts
+          argOps argVals locals' destination targetBb)) :
+    ∃ nextSt : MachineState,
+      evalAtomicIntrinsicCall kind ms target bodyLocalDecls bodyLayouts
+        argOps argVals locals' destination targetBb = MirStepNode.step nextSt ∧
+      nextSt.memory.borrows ≠ [] := by
+  rcases evalAtomicIntrinsicCall_isStmtNode kind ms target bodyLocalDecls bodyLayouts
+      argOps argVals locals' destination targetBb with ⟨nextSt, h_eq⟩ | ⟨fk, h_eq⟩ | h_eq
+  · exact ⟨nextSt, h_eq, evalAtomicIntrinsicCall_ne_nil h_ne nextSt h_eq⟩
+  · rw [h_eq] at h_st; exact False.elim h_st
+  · rw [h_eq] at h_st; exact False.elim h_st
+
 private theorem evalDirectRustIntrinsic?_borrows_ne_nil_of_noCallWP
     (ms : MachineState) (curBody : CapturedMir)
     (target : ResolvedCallTarget) (argOps : List Operand)
@@ -3188,18 +4048,21 @@ private theorem evalDirectRustIntrinsic?_borrows_ne_nil_of_noCallWP
                   dsimp only
                   cases classifyRustIntrinsic? rtTarget.defPath with
                   | some rtKind =>
-                    have h_ns := fun (k : RustIntrinsicKind) =>
+                    have h_ns := fun (k : RustIntrinsicKind) (rtT : ResolvedCallTarget) =>
                       evalNonSelectIntrinsicCall_borrows_ne_nil_of_noCallWP
-                        k ms
-                        (withConstEvalSelectIntrinsicTypeArgs rtTarget
-                          (selectTupleTyOpt target.typeArgs) (isPtrPointeeIntrinsicKind k))
-                        curBody.localDecls curBody.layouts
+                        k ms rtT curBody.localDecls curBody.layouts
+                        (constEvalSelectTupleArgOps (selectTupleTyOpt target.typeArgs))
+                        unpackedArgs locals' destination targetBb (Q := Q) (P := P) h_ne
+                    have h_at := fun (k : RustIntrinsicKind) (rtT : ResolvedCallTarget) =>
+                      evalAtomicIntrinsicCall_borrows_ne_nil_of_noCallWP
+                        k ms rtT curBody.localDecls curBody.layouts
                         (constEvalSelectTupleArgOps (selectTupleTyOpt target.typeArgs))
                         unpackedArgs locals' destination targetBb (Q := Q) (P := P) h_ne
                     cases rtKind <;>
                       first
                       | (intro h_st; exact False.elim h_st)
-                      | exact h_ns _
+                      | exact h_at _ _
+                      | exact h_ns _ _
                   | none =>
                     dsimp only
                     cases isUnreachableCallTarget rtTarget.defPath with
@@ -3239,10 +4102,17 @@ private theorem evalDirectRustIntrinsic?_borrows_ne_nil_of_noCallWP
         injection h_di with h_sn; subst h_sn
         exact evalWriteBytesCall_borrows_ne_nil_of_noCallWP ms target curBody.localDecls
           curBody.layouts argOps argVals locals' destination targetBb h_ne h_st
-      rw [evalDirectRustIntrinsic?_nonSelect _ _ _ _ _ _ _ _ _ _ _ h_cl h_cs h_cn h_wb] at h_di
-      injection h_di with h_sn; subst h_sn
-      exact evalNonSelectIntrinsicCall_borrows_ne_nil_of_noCallWP
-        rk ms target curBody.localDecls curBody.layouts argOps argVals locals' destination targetBb h_ne h_st
+      cases h_at : isAtomicIntrinsicKind rk with
+      | true =>
+        rw [evalDirectRustIntrinsic?_atomic _ _ _ _ _ _ _ _ _ _ _ h_cl h_at] at h_di
+        injection h_di with h_sn; subst h_sn
+        exact evalAtomicIntrinsicCall_borrows_ne_nil_of_noCallWP
+          rk ms target curBody.localDecls curBody.layouts argOps argVals locals' destination targetBb h_ne h_st
+      | false =>
+        rw [evalDirectRustIntrinsic?_nonSelect _ _ _ _ _ _ _ _ _ _ _ h_cl h_cs h_cn h_wb h_at] at h_di
+        injection h_di with h_sn; subst h_sn
+        exact evalNonSelectIntrinsicCall_borrows_ne_nil_of_noCallWP
+          rk ms target curBody.localDecls curBody.layouts argOps argVals locals' destination targetBb h_ne h_st
 
 theorem wpMirExecNoCallSym_borrows_nil
     {f : Nat} {calleeBody : CapturedMir} {st : MirExecState}
@@ -4564,6 +5434,19 @@ theorem extCallAbortsProp_evalWriteBytesCall
     exact extCallAbortsProp_finishMemIntrinsicCall _ _ _ _
       (commitWriteBytesDstPlaceWrite_isStmtNode _ _ _ _ _ _ _)
 
+theorem extCallAbortsProp_evalAtomicIntrinsicCall
+    (kind : RustIntrinsicKind) (s : MachineState)
+    (target : ResolvedCallTarget) (bodyLocalDecls : List LocalDecl)
+    (bodyLayouts : LayoutTable) (argOps : List Operand)
+    (argVals : List Value) (locals' : List LocalSlot)
+    (destination : Place) (targetBb : BasicBlockIdx) :
+    extCallAbortsProp
+      (evalAtomicIntrinsicCall kind s target bodyLocalDecls bodyLayouts
+        argOps argVals locals' destination targetBb) := by
+  rcases evalAtomicIntrinsicCall_isStmtNode kind s target bodyLocalDecls bodyLayouts
+      argOps argVals locals' destination targetBb with ⟨_, h⟩ | ⟨_, h⟩ | h <;>
+    (rw [h]; trivial)
+
 theorem extCallAbortsProp_evalDirectRustIntrinsic?
     (s : MachineState) (currentBody : Option CapturedMir)
     (target : ResolvedCallTarget) (bodyLocalDecls : List LocalDecl)
@@ -4638,17 +5521,21 @@ theorem extCallAbortsProp_evalDirectRustIntrinsic?
                   dsimp only
                   cases classifyRustIntrinsic? rtTarget.defPath with
                   | some rtKind =>
-                    have h_ns := fun (k : RustIntrinsicKind) =>
-                      extCallAbortsProp_evalNonSelectIntrinsicCall k s
-                        (withConstEvalSelectIntrinsicTypeArgs rtTarget
-                          (selectTupleTyOpt target.typeArgs) (isPtrPointeeIntrinsicKind k))
+                    have h_ns := fun (k : RustIntrinsicKind) (rtT : ResolvedCallTarget) =>
+                      extCallAbortsProp_evalNonSelectIntrinsicCall k s rtT
+                        bodyLocalDecls bodyLayouts
+                        (constEvalSelectTupleArgOps (selectTupleTyOpt target.typeArgs))
+                        unpackedArgs locals' destination targetBb
+                    have h_at := fun (k : RustIntrinsicKind) (rtT : ResolvedCallTarget) =>
+                      extCallAbortsProp_evalAtomicIntrinsicCall k s rtT
                         bodyLocalDecls bodyLayouts
                         (constEvalSelectTupleArgOps (selectTupleTyOpt target.typeArgs))
                         unpackedArgs locals' destination targetBb
                     cases rtKind <;>
                       first
                       | trivial
-                      | exact h_ns _
+                      | exact h_at _ _
+                      | exact h_ns _ _
                   | none =>
                     dsimp only
                     cases isUnreachableCallTarget rtTarget.defPath with
@@ -4680,11 +5567,19 @@ theorem extCallAbortsProp_evalDirectRustIntrinsic?
         subst h_sn
         exact extCallAbortsProp_evalWriteBytesCall s target bodyLocalDecls bodyLayouts
           argOps argVals locals' destination targetBb
-      rw [evalDirectRustIntrinsic?_nonSelect _ _ _ _ _ _ _ _ _ _ _ h_cl h_cs h_cn h_wb] at h_di
-      injection h_di with h_sn
-      subst h_sn
-      exact extCallAbortsProp_evalNonSelectIntrinsicCall rk s target
-        bodyLocalDecls bodyLayouts argOps argVals locals' destination targetBb
+      cases h_at : isAtomicIntrinsicKind rk with
+      | true =>
+        rw [evalDirectRustIntrinsic?_atomic _ _ _ _ _ _ _ _ _ _ _ h_cl h_at] at h_di
+        injection h_di with h_sn
+        subst h_sn
+        exact extCallAbortsProp_evalAtomicIntrinsicCall rk s target
+          bodyLocalDecls bodyLayouts argOps argVals locals' destination targetBb
+      | false =>
+        rw [evalDirectRustIntrinsic?_nonSelect _ _ _ _ _ _ _ _ _ _ _ h_cl h_cs h_cn h_wb h_at] at h_di
+        injection h_di with h_sn
+        subst h_sn
+        exact extCallAbortsProp_evalNonSelectIntrinsicCall rk s target
+          bodyLocalDecls bodyLayouts argOps argVals locals' destination targetBb
 
 theorem stepMirFn_extCall_aborts_prop
     (body : CapturedMir) (s : MachineState) :
@@ -8042,6 +8937,12 @@ def extractPureCalleeTarget?
     else
       .none
 
+@[reducible]
+def resolvePureCalleeConstArgs (func : Operand) : List (Option Nat) :=
+  match extractCalleeDefPath? func with
+  | .some _ => extractCalleeConstArgs func
+  | .none => .nil
+
 /--
 Memory-independent pure call-target evaluation matching `resolveCallTarget`
 whenever `extractPureCalleeTarget? callerLocalDecls callerLayouts func =
@@ -8059,7 +8960,8 @@ def resolvePureCalleeTarget
       { defPath := defPath
         typeArgs := typeArgs
         fnSig := .none
-        isIndirect := false }
+        isIndirect := false
+        constArgs := extractCalleeConstArgs func }
       locals
   | .none =>
     match evalOperand locals func [] [] callerLayouts [] with
@@ -8183,8 +9085,10 @@ theorem resolvePureCalleeTarget_ok_target
       { defPath := defPath
         typeArgs := typeArgs
         fnSig := .none
-        isIndirect := false } := by
+        isIndirect := false
+        constArgs := resolvePureCalleeConstArgs func } := by
   unfold resolvePureCalleeTarget at h
+  unfold resolvePureCalleeConstArgs
   cases h_def : extractCalleeDefPath? func with
   | some _ =>
     rw [h_def] at h
@@ -9362,7 +10266,8 @@ theorem stepMirFn_pureCallee_step_and_replaceRoot
                                 | nil =>
                                   dsimp only
                                   cases resolveIntrinsicIsSigned
-                                      { defPath := defPath, typeArgs := typeArgs, fnSig := .none, isIndirect := false }
+                                      { defPath := defPath, typeArgs := typeArgs, fnSig := .none, isIndirect := false,
+                                        constArgs := resolvePureCalleeConstArgs func }
                                       (s.memory.activeCallee.getD body).localDecls
                                       (s.memory.activeCallee.getD body).layouts
                                       argOps with
@@ -10297,6 +11202,19 @@ private theorem evalWriteBytesCall_ne_ret_normal
     exact finishMemIntrinsicCall_ne_ret_normal _ _ _ _
       (commitWriteBytesDstPlaceWrite_isStmtNode _ _ _ _ _ _ _) v mOut
 
+private theorem evalAtomicIntrinsicCall_ne_ret_normal
+    (kind : RustIntrinsicKind) (s : MachineState)
+    (target : ResolvedCallTarget) (bodyLocalDecls : List LocalDecl)
+    (bodyLayouts : LayoutTable) (argOps : List Operand)
+    (argVals : List Value) (locals' : List LocalSlot)
+    (destination : Place) (targetBb : BasicBlockIdx)
+    (v : Value) (mOut : Memory) :
+    evalAtomicIntrinsicCall kind s target bodyLocalDecls bodyLayouts
+      argOps argVals locals' destination targetBb ≠ .ret (.normal (v, mOut)) := by
+  rcases evalAtomicIntrinsicCall_isStmtNode kind s target bodyLocalDecls bodyLayouts
+      argOps argVals locals' destination targetBb with ⟨_, h⟩ | ⟨_, h⟩ | h <;>
+    (rw [h]; rintro ⟨⟩)
+
 private theorem evalDirectRustIntrinsic?_ne_ret_normal
     (s : MachineState) (currentBody : Option CapturedMir)
     (target : ResolvedCallTarget) (bodyLocalDecls : List LocalDecl)
@@ -10372,17 +11290,21 @@ private theorem evalDirectRustIntrinsic?_ne_ret_normal
                   dsimp only
                   cases classifyRustIntrinsic? rtTarget.defPath with
                   | some rtKind =>
-                    have h_ns := fun (k : RustIntrinsicKind) =>
-                      evalNonSelectIntrinsicCall_ne_ret_normal k s
-                        (withConstEvalSelectIntrinsicTypeArgs rtTarget
-                          (selectTupleTyOpt target.typeArgs) (isPtrPointeeIntrinsicKind k))
+                    have h_ns := fun (k : RustIntrinsicKind) (rtT : ResolvedCallTarget) =>
+                      evalNonSelectIntrinsicCall_ne_ret_normal k s rtT
+                        bodyLocalDecls bodyLayouts
+                        (constEvalSelectTupleArgOps (selectTupleTyOpt target.typeArgs))
+                        unpackedArgs locals' destination targetBb v mOut
+                    have h_at := fun (k : RustIntrinsicKind) (rtT : ResolvedCallTarget) =>
+                      evalAtomicIntrinsicCall_ne_ret_normal k s rtT
                         bodyLocalDecls bodyLayouts
                         (constEvalSelectTupleArgOps (selectTupleTyOpt target.typeArgs))
                         unpackedArgs locals' destination targetBb v mOut
                     cases rtKind <;>
                       first
                       | rintro ⟨⟩
-                      | exact h_ns _
+                      | exact h_at _ _
+                      | exact h_ns _ _
                   | none =>
                     dsimp only
                     cases isUnreachableCallTarget rtTarget.defPath with
@@ -10418,11 +11340,19 @@ private theorem evalDirectRustIntrinsic?_ne_ret_normal
         subst h_sn
         exact evalWriteBytesCall_ne_ret_normal s target bodyLocalDecls bodyLayouts
           argOps argVals locals' destination targetBb v mOut
-      rw [evalDirectRustIntrinsic?_nonSelect _ _ _ _ _ _ _ _ _ _ _ h_cl h_cs h_cn h_wb] at h_di
-      injection h_di with h_sn
-      subst h_sn
-      exact evalNonSelectIntrinsicCall_ne_ret_normal rk s target
-        bodyLocalDecls bodyLayouts argOps argVals locals' destination targetBb v mOut
+      cases h_at : isAtomicIntrinsicKind rk with
+      | true =>
+        rw [evalDirectRustIntrinsic?_atomic _ _ _ _ _ _ _ _ _ _ _ h_cl h_at] at h_di
+        injection h_di with h_sn
+        subst h_sn
+        exact evalAtomicIntrinsicCall_ne_ret_normal rk s target
+          bodyLocalDecls bodyLayouts argOps argVals locals' destination targetBb v mOut
+      | false =>
+        rw [evalDirectRustIntrinsic?_nonSelect _ _ _ _ _ _ _ _ _ _ _ h_cl h_cs h_cn h_wb h_at] at h_di
+        injection h_di with h_sn
+        subst h_sn
+        exact evalNonSelectIntrinsicCall_ne_ret_normal rk s target
+          bodyLocalDecls bodyLayouts argOps argVals locals' destination targetBb v mOut
 
 private theorem stepMirFn_ret_normal_activeCallee_ceil
     {body : CapturedMir} {s : MachineState} {v : Value} {mOut : Memory}
@@ -17404,7 +18334,7 @@ theorem evalDirectRustIntrinsic_bswap_u32
       decls layouts argOps [.scalar ⟨v, 4⟩] locals' dst targetBb unwind =
     some (writeIntrinsicReturn s locals' dst targetBb (.scalar ⟨pureBswapLoop 4 v 0, 4⟩)) := by
   rw [evalDirectRustIntrinsic?_nonSelect _ _ _ _ _ _ _ _ _ _ _ (rk := .bswap) rfl (by rintro ⟨⟩) (by rintro ⟨⟩)
-    (by rintro ⟨⟩)]
+    (by rintro ⟨⟩) rfl]
   change some (writeIntrinsicScalarResult s locals' dst targetBb (evalBswap ⟨v, 4⟩)) = _
   rw [evalBswap_u32_eq hv]
 
@@ -17419,7 +18349,7 @@ theorem evalDirectRustIntrinsic_ctpop_u32
       decls layouts argOps [.scalar ⟨v, 4⟩] locals' dst targetBb unwind =
     some (writeIntrinsicReturn s locals' dst targetBb (.scalar ⟨pureCtpopLoop 32 v, 4⟩)) := by
   rw [evalDirectRustIntrinsic?_nonSelect _ _ _ _ _ _ _ _ _ _ _ (rk := .ctpop) rfl (by rintro ⟨⟩) (by rintro ⟨⟩)
-    (by rintro ⟨⟩)]
+    (by rintro ⟨⟩) rfl]
   change some (writeIntrinsicScalarResult s locals' dst targetBb (evalCtpop ⟨v, 4⟩)) = _
   rw [evalCtpop_u32_eq hv]
 
@@ -17473,7 +18403,8 @@ theorem evalDirectRustIntrinsic_constEvalSelect_ctpop_u32
       some { defPath := "core::intrinsics::ctpop"
              typeArgs := [.uint .u32]
              fnSig := .none
-             isIndirect := false } := by
+             isIndirect := false
+             constArgs := extractCalleeConstArgs rtOp } := by
     unfold resolveConstEvalSelectTarget?
     dsimp only
     rw [h_rt_def, h_rt_targs]
@@ -17535,7 +18466,8 @@ theorem PureMirModularConverges.call_inline_intrinsic
           { defPath := defPath
             typeArgs := extractCalleeTypeArgs func
             fnSig := .none
-            isIndirect := false }
+            isIndirect := false
+            constArgs := extractCalleeConstArgs func }
           body.localDecls body.layouts argOps argVals envAfterArgs
           destination targetBb unwind =
           some (writeIntrinsicReturn (ps.toMachineState m) envAfterArgs
@@ -18371,7 +19303,8 @@ private theorem evalTailCall_pure_sim
           dsimp only at h_wp ⊢
           cases h_cmp :
               checkCalleeTargetCompatible
-                { defPath := defPath, typeArgs := typeArgs, fnSig := .none, isIndirect := false }
+                { defPath := defPath, typeArgs := typeArgs, fnSig := .none, isIndirect := false,
+                  constArgs := resolvePureCalleeConstArgs func }
                 calleeBody (length argVals) with
           | false => rw [h_cmp] at h_wp; exact False.elim h_wp
           | true =>
@@ -18611,6 +19544,7 @@ private theorem applyUnwindAction_sameFrame_sim
 
 private theorem evalExactDiv_pure_sim
     {s₁ : MachineState} {defPath : DefPath} {typeArgs : List RigidTy}
+    {constArgs : List (Option Nat)}
     {argOps : List Operand} {argVals : List Value} {locals' : List LocalSlot}
     {destination : Place} {targetBb : BasicBlockIdx} {curBody : CapturedMir}
     {Q : MirExecState → Prop} {R : MirOutcome → Prop}
@@ -18621,7 +19555,8 @@ private theorem evalExactDiv_pure_sim
          | [.scalar lhsSc, .scalar rhsSc] =>
            match
              resolveIntrinsicIsSigned
-               { defPath := defPath, typeArgs := typeArgs, fnSig := .none, isIndirect := false }
+               { defPath := defPath, typeArgs := typeArgs, fnSig := .none, isIndirect := false,
+                 constArgs := constArgs }
                curBody.localDecls curBody.layouts argOps
            with
            | .none => MirStepNode.unsupported
@@ -18634,7 +19569,8 @@ private theorem evalExactDiv_pure_sim
     ∃ (lhsSc rhsSc retSc : ScalarInt) (isSigned : Bool) (updL : List LocalSlot),
       argVals = [.scalar lhsSc, .scalar rhsSc] ∧
       resolveIntrinsicIsSigned
-        { defPath := defPath, typeArgs := typeArgs, fnSig := .none, isIndirect := false }
+        { defPath := defPath, typeArgs := typeArgs, fnSig := .none, isIndirect := false,
+          constArgs := constArgs }
         curBody.localDecls curBody.layouts argOps = some isSigned ∧
       evalExactDiv lhsSc rhsSc isSigned = some retSc ∧
       writePlaceValue locals' [] destination (.scalar retSc) = .ok updL := by
@@ -18654,7 +19590,8 @@ private theorem evalExactDiv_pure_sim
             dsimp only at h_wp
             cases h_sgn :
                 resolveIntrinsicIsSigned
-                  { defPath := defPath, typeArgs := typeArgs, fnSig := .none, isIndirect := false }
+                  { defPath := defPath, typeArgs := typeArgs, fnSig := .none, isIndirect := false,
+                    constArgs := constArgs }
                   curBody.localDecls curBody.layouts argOps with
             | none => rw [h_sgn] at h_wp; exact False.elim h_wp
             | some isSigned =>
@@ -20515,7 +21452,15 @@ theorem PureMirModularConverges.call_exact_div
       dsimp only [isDirectExactDivTarget]
       rw [h_exact_path]
       dsimp only
-      rw [h_signed]
+      have h_signed' :
+          resolveIntrinsicIsSigned
+            { defPath := defPath
+              typeArgs := extractCalleeTypeArgs func
+              fnSig := .none
+              isIndirect := false
+              constArgs := extractCalleeConstArgs func }
+            body.localDecls body.layouts argOps = some isSigned := h_signed
+      rw [h_signed']
       dsimp only
       rw [h_div]
       dsimp only
@@ -20726,7 +21671,16 @@ theorem PureMirModularConverges.call_const_eval_select_summary
         MirStepNode.step
           (pushCalleeFrame s0 body envAfterArgs destination targetBb
             calleeBody unpackedArgs unwind) := by
-    have h_res_rt_m := h_resolve_rt m hm
+    have h_res_rt_m :
+        resolveConstEvalSelectTarget? (ps.toMachineState m)
+          { defPath := defPath
+            typeArgs := extractCalleeTypeArgs func
+            fnSig := .none
+            isIndirect := false
+            constArgs := extractCalleeConstArgs func }
+          body.localDecls body.layouts
+          (selectRtFnOpOpt argOps)
+          rtFnVal (length unpackedArgs) = .some rtTarget := h_resolve_rt m hm
     dsimp only [PureState.toMachineState] at h_res_rt_m
     unfold stepMirFn
     dsimp only [s0, PureState.toMachineState]

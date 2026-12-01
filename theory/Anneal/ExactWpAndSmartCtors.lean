@@ -2285,12 +2285,12 @@ theorem mkWrappingPtrOffsetSmart_eq_raw (ptr : ProvenancePtr) (ptrSz : Nat) (off
 
 /-- Extract a constant `ScalarInt` from a `MirAst.Operand` if syntactically a scalar int constant. -/
 def operandConstScalar? : Operand → Option ScalarInt
-  | .constant ⟨_, .scalar (.int sc)⟩ => some sc
+  | .constant ⟨_, .scalar (.int sc), _⟩ => some sc
   | _ => none
 
 /-- Construct a typed constant `Operand` from a `Ty` and `ScalarInt`. -/
 def mkConstScalarOp (ty : Ty) (sc : ScalarInt) : Operand :=
-  .constant ⟨ty, .scalar (.int sc)⟩
+  .constant ⟨ty, .scalar (.int sc), .nil⟩
 
 /-- MIR-level `Rvalue` smart simplifying constructors (`Bitprism` cl/1029634110 pattern).
 NOTE: Unchecked operations (`addUnchecked`, `subUnchecked`, `mulUnchecked`, `shlUnchecked`,
@@ -2448,7 +2448,7 @@ theorem mkAddSmartRvalue_zero_right_eq_raw (locals locals' : List LocalSlot)
   rw [hNotConst0]
   simp only [mkConstScalarOp, operandConstScalar?, hNe0, Bool.false_eq_true, ↓reduceIte]
   rw [evalRvalue_use_direct locals locals' lhs mem localDecls layouts sc hDirect hEval hVal]
-  have hConstEval : evalOperand locals' (.constant ⟨ty0, .scalar (.int ⟨0, sz⟩)⟩)
+  have hConstEval : evalOperand locals' (.constant ⟨ty0, .scalar (.int ⟨0, sz⟩), .nil⟩)
       mem.borrows mem.globals layouts mem.callerLocals localDecls mem.callStack =
       .ok (.scalar ⟨0, sz⟩) locals' := rfl
   simp only [evalRvalue, hEval, hConstEval]
@@ -2461,29 +2461,31 @@ theorem mkAddSmartRvalue_zero_right_eq_raw (locals locals' : List LocalSlot)
 
 /-- Inversion: `operandConstScalar? op = some sc` iff `op` is literally a scalar-int constant. -/
 theorem operandConstScalar?_eq_some {op : Operand} {sc : ScalarInt}
-    (h : operandConstScalar? op = some sc) : ∃ ty, op = .constant ⟨ty, .scalar (.int sc)⟩ := by
+    (h : operandConstScalar? op = some sc) :
+    ∃ ty ca, op = .constant ⟨ty, .scalar (.int sc), ca⟩ := by
   unfold operandConstScalar? at h
   split at h
-  · cases h; exact ⟨_, rfl⟩
+  · cases h; exact ⟨_, _, rfl⟩
   · cases h
 
 /-- Raw evaluation of `0 & c` / `c & 0` / `0 * c` / `c * 0` on two same-width (`sz ≠ 0`) scalar
 constants on unmodified `Trusted.MirSemantics.evalRvalue`. -/
-private theorem const_annihilator_raw_eval (locals : List LocalSlot) (ty0 tyR : Ty) (b sz : Nat)
+private theorem const_annihilator_raw_eval (locals : List LocalSlot) (ty0 tyR : Ty)
+    (caR : List (Option Nat)) (b sz : Nat)
     (hSz : sz ≠ 0) (mem : Memory) (localDecls : List LocalDecl) (layouts : LayoutTable) :
-    evalRvalue locals (.binaryOp .bitAnd (mkConstScalarOp ty0 ⟨0, sz⟩) (mkConstScalarOp tyR ⟨b, sz⟩))
+    evalRvalue locals (.binaryOp .bitAnd (mkConstScalarOp ty0 ⟨0, sz⟩) (.constant ⟨tyR, .scalar (.int ⟨b, sz⟩), caR⟩))
         mem localDecls layouts = .ok (.scalar ⟨0, sz⟩) locals mem ∧
-    evalRvalue locals (.binaryOp .bitAnd (mkConstScalarOp tyR ⟨b, sz⟩) (mkConstScalarOp ty0 ⟨0, sz⟩))
+    evalRvalue locals (.binaryOp .bitAnd (.constant ⟨tyR, .scalar (.int ⟨b, sz⟩), caR⟩) (mkConstScalarOp ty0 ⟨0, sz⟩))
         mem localDecls layouts = .ok (.scalar ⟨0, sz⟩) locals mem ∧
-    evalRvalue locals (.binaryOp .mul (mkConstScalarOp ty0 ⟨0, sz⟩) (mkConstScalarOp tyR ⟨b, sz⟩))
+    evalRvalue locals (.binaryOp .mul (mkConstScalarOp ty0 ⟨0, sz⟩) (.constant ⟨tyR, .scalar (.int ⟨b, sz⟩), caR⟩))
         mem localDecls layouts = .ok (.scalar ⟨0, sz⟩) locals mem ∧
-    evalRvalue locals (.binaryOp .mul (mkConstScalarOp tyR ⟨b, sz⟩) (mkConstScalarOp ty0 ⟨0, sz⟩))
+    evalRvalue locals (.binaryOp .mul (.constant ⟨tyR, .scalar (.int ⟨b, sz⟩), caR⟩) (mkConstScalarOp ty0 ⟨0, sz⟩))
         mem localDecls layouts = .ok (.scalar ⟨0, sz⟩) locals mem := by
   have hNz := nat_beq_zero_false hSz
-  have h0 : evalOperand locals (.constant ⟨ty0, .scalar (.int ⟨0, sz⟩)⟩)
+  have h0 : evalOperand locals (.constant ⟨ty0, .scalar (.int ⟨0, sz⟩), .nil⟩)
       mem.borrows mem.globals layouts mem.callerLocals localDecls mem.callStack =
       .ok (.scalar ⟨0, sz⟩) locals := rfl
-  have hB : evalOperand locals (.constant ⟨tyR, .scalar (.int ⟨b, sz⟩)⟩)
+  have hB : evalOperand locals (.constant ⟨tyR, .scalar (.int ⟨b, sz⟩), caR⟩)
       mem.borrows mem.globals layouts mem.callerLocals localDecls mem.callStack =
       .ok (.scalar ⟨b, sz⟩) locals := rfl
   refine ⟨?_, ?_, ?_, ?_⟩ <;>
@@ -2493,26 +2495,27 @@ private theorem const_annihilator_raw_eval (locals : List LocalSlot) (ty0 tyR : 
 
 /-- Smart `.use (const sc)` evaluation. -/
 private theorem use_const_scalar_eval (locals : List LocalSlot) (resTy : Ty) (sc : ScalarInt) (mem : Memory)
-    (localDecls : List LocalDecl) (layouts : LayoutTable) :
-    evalRvalue locals (.use (.constant ⟨resTy, .scalar (.int sc)⟩)) mem localDecls layouts =
+    (localDecls : List LocalDecl) (layouts : LayoutTable) (ca : List (Option Nat) := .nil) :
+    evalRvalue locals (.use (.constant ⟨resTy, .scalar (.int sc), ca⟩)) mem localDecls layouts =
       .ok (.scalar sc) locals mem :=
-  evalRvalue_use_direct locals locals (.constant ⟨resTy, .scalar (.int sc)⟩) mem localDecls
+  evalRvalue_use_direct locals locals (.constant ⟨resTy, .scalar (.int sc), ca⟩) mem localDecls
     layouts sc trivial rfl rfl
 
 /-- Raw evaluation of `allOnes | c` and `c | allOnes` on two same-width (`sz ≠ 0`) scalar constants. -/
-private theorem const_bitOr_allOnes_raw_eval (locals : List LocalSlot) (ty0 tyR : Ty) (b sz : Nat)
+private theorem const_bitOr_allOnes_raw_eval (locals : List LocalSlot) (ty0 tyR : Ty)
+    (caR : List (Option Nat)) (b sz : Nat)
     (hSz : sz ≠ 0) (mem : Memory) (localDecls : List LocalDecl) (layouts : LayoutTable) :
     evalRvalue locals (.binaryOp .bitOr (mkConstScalarOp ty0 ⟨allOnesMask sz, sz⟩)
-        (mkConstScalarOp tyR ⟨b, sz⟩)) mem localDecls layouts =
+        (.constant ⟨tyR, .scalar (.int ⟨b, sz⟩), caR⟩)) mem localDecls layouts =
       .ok (.scalar ⟨allOnesMask sz, sz⟩) locals mem ∧
-    evalRvalue locals (.binaryOp .bitOr (mkConstScalarOp tyR ⟨b, sz⟩)
+    evalRvalue locals (.binaryOp .bitOr (.constant ⟨tyR, .scalar (.int ⟨b, sz⟩), caR⟩)
         (mkConstScalarOp ty0 ⟨allOnesMask sz, sz⟩)) mem localDecls layouts =
       .ok (.scalar ⟨allOnesMask sz, sz⟩) locals mem := by
   have hNz := nat_beq_zero_false hSz
-  have hA : evalOperand locals (.constant ⟨ty0, .scalar (.int ⟨allOnesMask sz, sz⟩)⟩)
+  have hA : evalOperand locals (.constant ⟨ty0, .scalar (.int ⟨allOnesMask sz, sz⟩), .nil⟩)
       mem.borrows mem.globals layouts mem.callerLocals localDecls mem.callStack =
       .ok (.scalar ⟨allOnesMask sz, sz⟩) locals := rfl
-  have hB : evalOperand locals (.constant ⟨tyR, .scalar (.int ⟨b, sz⟩)⟩)
+  have hB : evalOperand locals (.constant ⟨tyR, .scalar (.int ⟨b, sz⟩), caR⟩)
       mem.borrows mem.globals layouts mem.callerLocals localDecls mem.callStack =
       .ok (.scalar ⟨b, sz⟩) locals := rfl
   have hMod : scalarModulus sz = 2 ^ (sz * 8) := scalarModulus_eq_two_pow sz
@@ -2537,15 +2540,15 @@ theorem mkBitAndSmartRvalue_zero_left_eq_raw (locals : List LocalSlot) (resTy ty
     rw [hR]
     rfl
   | some sc =>
-    obtain ⟨tyR, rfl⟩ := operandConstScalar?_eq_some hR
+    obtain ⟨tyR, caR, rfl⟩ := operandConstScalar?_eq_some hR
     obtain ⟨b, sz'⟩ := sc
     by_cases hC : sz ≠ 0 ∧ sz = sz'
     · obtain ⟨hSz, rfl⟩ := hC
       have hSimp : mkBitAndSmartRvalue resTy (mkConstScalarOp ty0 ⟨0, sz⟩)
-          (.constant ⟨tyR, .scalar (.int ⟨b, sz⟩)⟩) = .use (mkConstScalarOp resTy ⟨0, sz⟩) := by
+          (.constant ⟨tyR, .scalar (.int ⟨b, sz⟩), caR⟩) = .use (mkConstScalarOp resTy ⟨0, sz⟩) := by
         simp [mkBitAndSmartRvalue, mkConstScalarOp, operandConstScalar?, hSz]
       rw [hSimp, mkConstScalarOp, use_const_scalar_eval]
-      exact ((const_annihilator_raw_eval locals ty0 tyR b sz hSz mem localDecls layouts).1).symm
+      exact ((const_annihilator_raw_eval locals ty0 tyR caR b sz hSz mem localDecls layouts).1).symm
     · have hCond : (sz != 0 && sz == sz') = false := by
         cases h : (sz != 0 && sz == sz') with
         | false => rfl
@@ -2566,15 +2569,15 @@ theorem mkBitAndSmartRvalue_zero_right_eq_raw (locals : List LocalSlot) (resTy t
     rw [hL]
     rfl
   | some sc =>
-    obtain ⟨tyL, rfl⟩ := operandConstScalar?_eq_some hL
+    obtain ⟨tyL, caL, rfl⟩ := operandConstScalar?_eq_some hL
     obtain ⟨a, sz'⟩ := sc
     by_cases hC : sz' ≠ 0 ∧ sz' = sz
     · obtain ⟨hSz, rfl⟩ := hC
-      have hSimp : mkBitAndSmartRvalue resTy (.constant ⟨tyL, .scalar (.int ⟨a, sz'⟩)⟩)
+      have hSimp : mkBitAndSmartRvalue resTy (.constant ⟨tyL, .scalar (.int ⟨a, sz'⟩), caL⟩)
           (mkConstScalarOp ty0 ⟨0, sz'⟩) = .use (mkConstScalarOp resTy ⟨0, sz'⟩) := by
         simp [mkBitAndSmartRvalue, mkConstScalarOp, operandConstScalar?, hSz]
       rw [hSimp, mkConstScalarOp, use_const_scalar_eval]
-      exact ((const_annihilator_raw_eval locals ty0 tyL a sz' hSz mem localDecls layouts).2.1).symm
+      exact ((const_annihilator_raw_eval locals ty0 tyL caL a sz' hSz mem localDecls layouts).2.1).symm
     · have hCond : (sz' != 0 && sz' == sz) = false := by
         cases h : (sz' != 0 && sz' == sz) with
         | false => rfl
@@ -2595,15 +2598,15 @@ theorem mkMulSmartRvalue_zero_left_eq_raw (locals : List LocalSlot) (resTy ty0 :
     rw [hR]
     rfl
   | some sc =>
-    obtain ⟨tyR, rfl⟩ := operandConstScalar?_eq_some hR
+    obtain ⟨tyR, caR, rfl⟩ := operandConstScalar?_eq_some hR
     obtain ⟨b, sz'⟩ := sc
     by_cases hC : sz ≠ 0 ∧ sz = sz'
     · obtain ⟨hSz, rfl⟩ := hC
       have hSimp : mkMulSmartRvalue resTy (mkConstScalarOp ty0 ⟨0, sz⟩)
-          (.constant ⟨tyR, .scalar (.int ⟨b, sz⟩)⟩) = .use (mkConstScalarOp resTy ⟨0, sz⟩) := by
+          (.constant ⟨tyR, .scalar (.int ⟨b, sz⟩), caR⟩) = .use (mkConstScalarOp resTy ⟨0, sz⟩) := by
         simp [mkMulSmartRvalue, mkConstScalarOp, operandConstScalar?, hSz]
       rw [hSimp, mkConstScalarOp, use_const_scalar_eval]
-      exact ((const_annihilator_raw_eval locals ty0 tyR b sz hSz mem localDecls layouts).2.2.1).symm
+      exact ((const_annihilator_raw_eval locals ty0 tyR caR b sz hSz mem localDecls layouts).2.2.1).symm
     · have hCond : (sz != 0 && sz == sz') = false := by
         cases h : (sz != 0 && sz == sz') with
         | false => rfl
@@ -2625,15 +2628,15 @@ theorem mkMulSmartRvalue_zero_right_eq_raw (locals : List LocalSlot) (resTy ty0 
     rw [hL]
     rfl
   | some sc =>
-    obtain ⟨tyL, rfl⟩ := operandConstScalar?_eq_some hL
+    obtain ⟨tyL, caL, rfl⟩ := operandConstScalar?_eq_some hL
     obtain ⟨a, sz'⟩ := sc
     by_cases hC : sz' ≠ 0 ∧ sz' = sz
     · obtain ⟨hSz, rfl⟩ := hC
-      have hSimp : mkMulSmartRvalue resTy (.constant ⟨tyL, .scalar (.int ⟨a, sz'⟩)⟩)
+      have hSimp : mkMulSmartRvalue resTy (.constant ⟨tyL, .scalar (.int ⟨a, sz'⟩), caL⟩)
           (mkConstScalarOp ty0 ⟨0, sz'⟩) = .use (mkConstScalarOp resTy ⟨0, sz'⟩) := by
         simp [mkMulSmartRvalue, mkConstScalarOp, operandConstScalar?, hSz]
       rw [hSimp, mkConstScalarOp, use_const_scalar_eval]
-      exact ((const_annihilator_raw_eval locals ty0 tyL a sz' hSz mem localDecls layouts).2.2.2).symm
+      exact ((const_annihilator_raw_eval locals ty0 tyL caL a sz' hSz mem localDecls layouts).2.2.2).symm
     · have hCond : (sz' != 0 && sz' == sz) = false := by
         cases h : (sz' != 0 && sz' == sz) with
         | false => rfl
@@ -2673,16 +2676,16 @@ theorem mkBitOrSmartRvalue_allOnes_left_eq_raw (locals : List LocalSlot) (resTy 
       | zero => exact absurd hZ hNe
       | succ _ => rfl
   | some sc =>
-    obtain ⟨tyR, rfl⟩ := operandConstScalar?_eq_some hR
+    obtain ⟨tyR, caR, rfl⟩ := operandConstScalar?_eq_some hR
     obtain ⟨b, sz'⟩ := sc
     by_cases hC : sz ≠ 0 ∧ sz = sz'
     · obtain ⟨hSz, rfl⟩ := hC
       have hSimp : mkBitOrSmartRvalue resTy (mkConstScalarOp ty0 ⟨allOnesMask sz, sz⟩)
-          (.constant ⟨tyR, .scalar (.int ⟨b, sz⟩)⟩) =
+          (.constant ⟨tyR, .scalar (.int ⟨b, sz⟩), caR⟩) =
           .use (mkConstScalarOp resTy ⟨allOnesMask sz, sz⟩) := by
         simp [mkBitOrSmartRvalue, mkConstScalarOp, operandConstScalar?, hSz]
       rw [hSimp, mkConstScalarOp, use_const_scalar_eval]
-      exact ((const_bitOr_allOnes_raw_eval locals ty0 tyR b sz hSz mem localDecls layouts).1).symm
+      exact ((const_bitOr_allOnes_raw_eval locals ty0 tyR caR b sz hSz mem localDecls layouts).1).symm
     · have hCond : (sz != 0 && sz == sz') = false := by
         cases h : (sz != 0 && sz == sz') with
         | false => rfl
@@ -2712,16 +2715,16 @@ theorem mkBitOrSmartRvalue_allOnes_right_eq_raw (locals : List LocalSlot) (resTy
       | zero => exact absurd hZ hNe
       | succ _ => rfl
   | some sc =>
-    obtain ⟨tyL, rfl⟩ := operandConstScalar?_eq_some hL
+    obtain ⟨tyL, caL, rfl⟩ := operandConstScalar?_eq_some hL
     obtain ⟨a, sz'⟩ := sc
     by_cases hC : sz' ≠ 0 ∧ sz' = sz
     · obtain ⟨hSz, rfl⟩ := hC
-      have hSimp : mkBitOrSmartRvalue resTy (.constant ⟨tyL, .scalar (.int ⟨a, sz'⟩)⟩)
+      have hSimp : mkBitOrSmartRvalue resTy (.constant ⟨tyL, .scalar (.int ⟨a, sz'⟩), caL⟩)
           (mkConstScalarOp ty0 ⟨allOnesMask sz', sz'⟩) =
           .use (mkConstScalarOp resTy ⟨allOnesMask sz', sz'⟩) := by
         simp [mkBitOrSmartRvalue, mkConstScalarOp, operandConstScalar?, hSz]
       rw [hSimp, mkConstScalarOp, use_const_scalar_eval]
-      exact ((const_bitOr_allOnes_raw_eval locals ty0 tyL a sz' hSz mem localDecls layouts).2).symm
+      exact ((const_bitOr_allOnes_raw_eval locals ty0 tyL caL a sz' hSz mem localDecls layouts).2).symm
     · have hCond : (sz' != 0 && sz' == sz) = false := by
         cases h : (sz' != 0 && sz' == sz) with
         | false => rfl
@@ -2751,9 +2754,9 @@ theorem mkSubSmartRvalue_zero_right_eq_raw (locals locals' : List LocalSlot)
       unfold mkSubSmartRvalue; rw [hL]
       simp only [mkConstScalarOp, operandConstScalar?, hNe0, Bool.false_eq_true, ↓reduceIte]
     | some scL =>
-      obtain ⟨tyL, rfl⟩ := operandConstScalar?_eq_some hL
+      obtain ⟨tyL, caL, rfl⟩ := operandConstScalar?_eq_some hL
       have hEqSc : scL = sc := by
-        have hConst : evalOperand locals (.constant ⟨tyL, .scalar (.int scL)⟩)
+        have hConst : evalOperand locals (.constant ⟨tyL, .scalar (.int scL), caL⟩)
             mem.borrows mem.globals layouts mem.callerLocals localDecls mem.callStack =
             .ok (.scalar scL) locals := rfl
         rw [hConst] at hEval; cases hEval; rfl
@@ -2764,7 +2767,7 @@ theorem mkSubSmartRvalue_zero_right_eq_raw (locals locals' : List LocalSlot)
         subst hEqSz
         simp [mkSubSmartRvalue, mkConstScalarOp, operandConstScalar?, hSz, hCanon]
   rw [hSimp, evalRvalue_use_direct locals locals' lhs mem localDecls layouts sc hDirect hEval hVal]
-  have hConstEval : evalOperand locals' (.constant ⟨ty0, .scalar (.int ⟨0, sz⟩)⟩)
+  have hConstEval : evalOperand locals' (.constant ⟨ty0, .scalar (.int ⟨0, sz⟩), .nil⟩)
       mem.borrows mem.globals layouts mem.callerLocals localDecls mem.callStack =
       .ok (.scalar ⟨0, sz⟩) locals' := rfl
   simp only [evalRvalue, mkConstScalarOp, hEval, hConstEval]
@@ -2796,7 +2799,7 @@ theorem mkBitOrSmartRvalue_zero_right_eq_raw (locals locals' : List LocalSlot)
   rw [hNotConst]
   simp only [mkConstScalarOp, operandConstScalar?, hNe0, Bool.false_eq_true, ↓reduceIte]
   rw [evalRvalue_use_direct locals locals' lhs mem localDecls layouts sc hDirect hEval hVal]
-  have hRhsConst : evalOperand locals' (.constant ⟨ty0, .scalar (.int ⟨0, sz⟩)⟩)
+  have hRhsConst : evalOperand locals' (.constant ⟨ty0, .scalar (.int ⟨0, sz⟩), .nil⟩)
       mem.borrows mem.globals layouts mem.callerLocals localDecls mem.callStack =
       .ok (.scalar ⟨0, sz⟩) locals' := rfl
   simp only [evalRvalue, hEval, hRhsConst]
@@ -2827,7 +2830,7 @@ theorem mkBitXorSmartRvalue_zero_right_eq_raw (locals locals' : List LocalSlot)
   rw [hNotConst]
   simp only [mkConstScalarOp, operandConstScalar?, hNe0, Bool.false_eq_true, ↓reduceIte]
   rw [evalRvalue_use_direct locals locals' lhs mem localDecls layouts sc hDirect hEval hVal]
-  have hRhsConst : evalOperand locals' (.constant ⟨ty0, .scalar (.int ⟨0, sz⟩)⟩)
+  have hRhsConst : evalOperand locals' (.constant ⟨ty0, .scalar (.int ⟨0, sz⟩), .nil⟩)
       mem.borrows mem.globals layouts mem.callerLocals localDecls mem.callStack =
       .ok (.scalar ⟨0, sz⟩) locals' := rfl
   simp only [evalRvalue, hEval, hRhsConst]
@@ -2859,9 +2862,9 @@ theorem mkShlSmartRvalue_zero_right_eq_raw (locals locals' : List LocalSlot)
       unfold mkShlSmartRvalue; rw [hL]
       simp only [mkConstScalarOp, operandConstScalar?, hNe0, Bool.false_eq_true, ↓reduceIte]
     | some scL =>
-      obtain ⟨tyL, rfl⟩ := operandConstScalar?_eq_some hL
+      obtain ⟨tyL, caL, rfl⟩ := operandConstScalar?_eq_some hL
       have hEqSc : scL = sc := by
-        have hConst : evalOperand locals (.constant ⟨tyL, .scalar (.int scL)⟩)
+        have hConst : evalOperand locals (.constant ⟨tyL, .scalar (.int scL), caL⟩)
             mem.borrows mem.globals layouts mem.callerLocals localDecls mem.callStack =
             .ok (.scalar scL) locals := rfl
         rw [hConst] at hEval; cases hEval; rfl
@@ -2871,7 +2874,7 @@ theorem mkShlSmartRvalue_zero_right_eq_raw (locals locals' : List LocalSlot)
         simp only at hScSz hCanon
         simp [mkShlSmartRvalue, mkConstScalarOp, operandConstScalar?, hScSz, hSz, hCanon]
   rw [hSimp, evalRvalue_use_direct locals locals' lhs mem localDecls layouts sc hDirect hEval hVal]
-  have hRhsConst : evalOperand locals' (.constant ⟨ty0, .scalar (.int ⟨0, sz⟩)⟩)
+  have hRhsConst : evalOperand locals' (.constant ⟨ty0, .scalar (.int ⟨0, sz⟩), .nil⟩)
       mem.borrows mem.globals layouts mem.callerLocals localDecls mem.callStack =
       .ok (.scalar ⟨0, sz⟩) locals' := rfl
   simp only [evalRvalue, mkConstScalarOp, hEval, hRhsConst]
@@ -2903,9 +2906,9 @@ theorem mkShrSmartRvalue_zero_right_eq_raw (locals locals' : List LocalSlot)
       unfold mkShrSmartRvalue; rw [hL]
       simp only [mkConstScalarOp, operandConstScalar?, hNe0, Bool.false_eq_true, ↓reduceIte]
     | some scL =>
-      obtain ⟨tyL, rfl⟩ := operandConstScalar?_eq_some hL
+      obtain ⟨tyL, caL, rfl⟩ := operandConstScalar?_eq_some hL
       have hEqSc : scL = sc := by
-        have hConst : evalOperand locals (.constant ⟨tyL, .scalar (.int scL)⟩)
+        have hConst : evalOperand locals (.constant ⟨tyL, .scalar (.int scL), caL⟩)
             mem.borrows mem.globals layouts mem.callerLocals localDecls mem.callStack =
             .ok (.scalar scL) locals := rfl
         rw [hConst] at hEval; cases hEval; rfl
@@ -2915,7 +2918,7 @@ theorem mkShrSmartRvalue_zero_right_eq_raw (locals locals' : List LocalSlot)
         simp only at hScSz hCanon
         simp [mkShrSmartRvalue, mkConstScalarOp, operandConstScalar?, hScSz, hSz, hCanon]
   rw [hSimp, evalRvalue_use_direct locals locals' lhs mem localDecls layouts sc hDirect hEval hVal]
-  have hRhsConst : evalOperand locals' (.constant ⟨ty0, .scalar (.int ⟨0, sz⟩)⟩)
+  have hRhsConst : evalOperand locals' (.constant ⟨ty0, .scalar (.int ⟨0, sz⟩), .nil⟩)
       mem.borrows mem.globals layouts mem.callerLocals localDecls mem.callStack =
       .ok (.scalar ⟨0, sz⟩) locals' := rfl
   simp only [evalRvalue, mkConstScalarOp, hEval, hRhsConst, hUnsigned]
@@ -3005,12 +3008,12 @@ private theorem evalRvalue_binaryOp_ub_operand {op : BinOp}
 private theorem evalRvalue_ub_of_const_lhs {op : BinOp}
     (hSafe : op = .add ∨ op = .sub ∨ op = .mul ∨ op = .bitAnd ∨
       op = .bitOr ∨ op = .bitXor ∨ op = .shl ∨ op = .shr)
-    (locals : List LocalSlot) (ty : Ty) (sc : ScalarInt) (rhs : Operand)
+    (locals : List LocalSlot) (ty : Ty) (ca : List (Option Nat)) (sc : ScalarInt) (rhs : Operand)
     (mem : Memory) (localDecls : List LocalDecl) (layouts : LayoutTable)
-    (hUb : evalRvalue locals (.binaryOp op (.constant ⟨ty, .scalar (.int sc)⟩) rhs) mem localDecls layouts = .ub) :
+    (hUb : evalRvalue locals (.binaryOp op (.constant ⟨ty, .scalar (.int sc), ca⟩) rhs) mem localDecls layouts = .ub) :
     evalRvalue locals (.use rhs) mem localDecls layouts = .ub := by
-  have hOp := evalRvalue_binaryOp_ub_operand hSafe locals (.constant ⟨ty, .scalar (.int sc)⟩) rhs mem localDecls layouts hUb
-  have hConst : evalOperand locals (.constant ⟨ty, .scalar (.int sc)⟩) mem.borrows mem.globals layouts
+  have hOp := evalRvalue_binaryOp_ub_operand hSafe locals (.constant ⟨ty, .scalar (.int sc), ca⟩) rhs mem localDecls layouts hUb
+  have hConst : evalOperand locals (.constant ⟨ty, .scalar (.int sc), ca⟩) mem.borrows mem.globals layouts
       mem.callerLocals localDecls mem.callStack = .ok (.scalar sc) locals := rfl
   rcases hOp with hL | ⟨_, _, hL, hR⟩
   · rw [hConst] at hL; cases hL
@@ -3020,27 +3023,27 @@ private theorem evalRvalue_ub_of_const_lhs {op : BinOp}
 private theorem evalRvalue_ub_of_const_rhs {op : BinOp}
     (hSafe : op = .add ∨ op = .sub ∨ op = .mul ∨ op = .bitAnd ∨
       op = .bitOr ∨ op = .bitXor ∨ op = .shl ∨ op = .shr)
-    (locals : List LocalSlot) (lhs : Operand) (ty : Ty) (sc : ScalarInt)
+    (locals : List LocalSlot) (lhs : Operand) (ty : Ty) (ca : List (Option Nat)) (sc : ScalarInt)
     (mem : Memory) (localDecls : List LocalDecl) (layouts : LayoutTable)
-    (hUb : evalRvalue locals (.binaryOp op lhs (.constant ⟨ty, .scalar (.int sc)⟩)) mem localDecls layouts = .ub) :
+    (hUb : evalRvalue locals (.binaryOp op lhs (.constant ⟨ty, .scalar (.int sc), ca⟩)) mem localDecls layouts = .ub) :
     evalRvalue locals (.use lhs) mem localDecls layouts = .ub := by
-  have hOp := evalRvalue_binaryOp_ub_operand hSafe locals lhs (.constant ⟨ty, .scalar (.int sc)⟩) mem localDecls layouts hUb
+  have hOp := evalRvalue_binaryOp_ub_operand hSafe locals lhs (.constant ⟨ty, .scalar (.int sc), ca⟩) mem localDecls layouts hUb
   rcases hOp with hL | ⟨_, locals₁, _, hR⟩
   · simp only [evalRvalue, hL]
-  · have hConst : evalOperand locals₁ (.constant ⟨ty, .scalar (.int sc)⟩) mem.borrows mem.globals layouts
+  · have hConst : evalOperand locals₁ (.constant ⟨ty, .scalar (.int sc), ca⟩) mem.borrows mem.globals layouts
         mem.callerLocals localDecls mem.callStack = .ok (.scalar sc) locals₁ := rfl
     rw [hConst] at hR; cases hR
 
 private theorem evalRvalue_binaryOp_const_const_ne_ub {op : BinOp}
     (hSafe : op = .add ∨ op = .sub ∨ op = .mul ∨ op = .bitAnd ∨
       op = .bitOr ∨ op = .bitXor ∨ op = .shl ∨ op = .shr)
-    (locals : List LocalSlot) (ty1 ty2 : Ty) (sc1 sc2 : ScalarInt)
+    (locals : List LocalSlot) (ty1 ty2 : Ty) (ca1 ca2 : List (Option Nat)) (sc1 sc2 : ScalarInt)
     (mem : Memory) (localDecls : List LocalDecl) (layouts : LayoutTable) :
-    evalRvalue locals (.binaryOp op (.constant ⟨ty1, .scalar (.int sc1)⟩)
-      (.constant ⟨ty2, .scalar (.int sc2)⟩)) mem localDecls layouts ≠ .ub := by
+    evalRvalue locals (.binaryOp op (.constant ⟨ty1, .scalar (.int sc1), ca1⟩)
+      (.constant ⟨ty2, .scalar (.int sc2), ca2⟩)) mem localDecls layouts ≠ .ub := by
   intro hUb
   have hOp := evalRvalue_binaryOp_ub_operand hSafe locals
-    (.constant ⟨ty1, .scalar (.int sc1)⟩) (.constant ⟨ty2, .scalar (.int sc2)⟩)
+    (.constant ⟨ty1, .scalar (.int sc1), ca1⟩) (.constant ⟨ty2, .scalar (.int sc2), ca2⟩)
     mem localDecls layouts hUb
   rcases hOp with hL | ⟨_, locals₁, _, hR⟩
   · cases hL
@@ -3076,27 +3079,27 @@ theorem mkSmartRvalue_never_erases_ub (locals : List LocalSlot) (resTy : Ty)
       cases hR : operandConstScalar? rhs with
       | none => simp only [mkAddSmartRvalue, hL, hR]; exact hUb
       | some scR =>
-        obtain ⟨tyR, rfl⟩ := operandConstScalar?_eq_some hR
+        obtain ⟨tyR, caR, rfl⟩ := operandConstScalar?_eq_some hR
         rcases scR with ⟨b, sz⟩
         cases b with
         | zero =>
           simp only [mkAddSmartRvalue, hL, hR]; split
           · exact hUb
-          · exact evalRvalue_ub_of_const_rhs (Or.inl rfl) locals lhs tyR ⟨0, sz⟩ mem localDecls layouts hUb
+          · exact evalRvalue_ub_of_const_rhs (Or.inl rfl) locals lhs tyR caR ⟨0, sz⟩ mem localDecls layouts hUb
         | succ _ => simp only [mkAddSmartRvalue, hL, hR]; exact hUb
     | some scL =>
-      obtain ⟨tyL, rfl⟩ := operandConstScalar?_eq_some hL
+      obtain ⟨tyL, caL, rfl⟩ := operandConstScalar?_eq_some hL
       cases hR : operandConstScalar? rhs with
       | some scR =>
-        obtain ⟨tyR, rfl⟩ := operandConstScalar?_eq_some hR
-        exact False.elim (evalRvalue_binaryOp_const_const_ne_ub (Or.inl rfl) locals tyL tyR scL scR mem localDecls layouts hUb)
+        obtain ⟨tyR, caR, rfl⟩ := operandConstScalar?_eq_some hR
+        exact False.elim (evalRvalue_binaryOp_const_const_ne_ub (Or.inl rfl) locals tyL tyR caL caR scL scR mem localDecls layouts hUb)
       | none =>
         rcases scL with ⟨a, sz⟩
         cases a with
         | zero =>
           simp only [mkAddSmartRvalue, hL, hR]; split
           · exact hUb
-          · exact evalRvalue_ub_of_const_lhs (Or.inl rfl) locals tyL ⟨0, sz⟩ rhs mem localDecls layouts hUb
+          · exact evalRvalue_ub_of_const_lhs (Or.inl rfl) locals tyL caL ⟨0, sz⟩ rhs mem localDecls layouts hUb
         | succ _ => simp only [mkAddSmartRvalue, hL, hR]; exact hUb
   · intro hUb
     cases hL : operandConstScalar? lhs with
@@ -3104,20 +3107,20 @@ theorem mkSmartRvalue_never_erases_ub (locals : List LocalSlot) (resTy : Ty)
       cases hR : operandConstScalar? rhs with
       | none => simp only [mkSubSmartRvalue, hL, hR]; exact hUb
       | some scR =>
-        obtain ⟨tyR, rfl⟩ := operandConstScalar?_eq_some hR
+        obtain ⟨tyR, caR, rfl⟩ := operandConstScalar?_eq_some hR
         rcases scR with ⟨b, sz⟩
         cases b with
         | zero =>
           simp only [mkSubSmartRvalue, hL, hR]; split
           · exact hUb
-          · exact evalRvalue_ub_of_const_rhs (Or.inr (Or.inl rfl)) locals lhs tyR ⟨0, sz⟩ mem localDecls layouts hUb
+          · exact evalRvalue_ub_of_const_rhs (Or.inr (Or.inl rfl)) locals lhs tyR caR ⟨0, sz⟩ mem localDecls layouts hUb
         | succ _ => simp only [mkSubSmartRvalue, hL, hR]; exact hUb
     | some scL =>
-      obtain ⟨tyL, rfl⟩ := operandConstScalar?_eq_some hL
+      obtain ⟨tyL, caL, rfl⟩ := operandConstScalar?_eq_some hL
       cases hR : operandConstScalar? rhs with
       | some scR =>
-        obtain ⟨tyR, rfl⟩ := operandConstScalar?_eq_some hR
-        exact False.elim (evalRvalue_binaryOp_const_const_ne_ub (Or.inr (Or.inl rfl)) locals tyL tyR scL scR mem localDecls layouts hUb)
+        obtain ⟨tyR, caR, rfl⟩ := operandConstScalar?_eq_some hR
+        exact False.elim (evalRvalue_binaryOp_const_const_ne_ub (Or.inr (Or.inl rfl)) locals tyL tyR caL caR scL scR mem localDecls layouts hUb)
       | none => simp only [mkSubSmartRvalue, hL, hR]; exact hUb
   · intro hUb
     cases hL : operandConstScalar? lhs with
@@ -3125,7 +3128,7 @@ theorem mkSmartRvalue_never_erases_ub (locals : List LocalSlot) (resTy : Ty)
       cases hR : operandConstScalar? rhs with
       | none => simp only [mkMulSmartRvalue, hL, hR]; exact hUb
       | some scR =>
-        obtain ⟨tyR, rfl⟩ := operandConstScalar?_eq_some hR
+        obtain ⟨tyR, caR, rfl⟩ := operandConstScalar?_eq_some hR
         rcases scR with ⟨b, sz⟩
         cases b with
         | zero => simp only [mkMulSmartRvalue, hL, hR]; exact hUb
@@ -3134,14 +3137,14 @@ theorem mkSmartRvalue_never_erases_ub (locals : List LocalSlot) (resTy : Ty)
           | zero =>
             simp only [mkMulSmartRvalue, hL, hR]; split
             · exact hUb
-            · exact evalRvalue_ub_of_const_rhs (by simp) locals lhs tyR ⟨1, sz⟩ mem localDecls layouts hUb
+            · exact evalRvalue_ub_of_const_rhs (by simp) locals lhs tyR caR ⟨1, sz⟩ mem localDecls layouts hUb
           | succ _ => simp only [mkMulSmartRvalue, hL, hR]; exact hUb
     | some scL =>
-      obtain ⟨tyL, rfl⟩ := operandConstScalar?_eq_some hL
+      obtain ⟨tyL, caL, rfl⟩ := operandConstScalar?_eq_some hL
       cases hR : operandConstScalar? rhs with
       | some scR =>
-        obtain ⟨tyR, rfl⟩ := operandConstScalar?_eq_some hR
-        exact False.elim (evalRvalue_binaryOp_const_const_ne_ub (by simp) locals tyL tyR scL scR mem localDecls layouts hUb)
+        obtain ⟨tyR, caR, rfl⟩ := operandConstScalar?_eq_some hR
+        exact False.elim (evalRvalue_binaryOp_const_const_ne_ub (by simp) locals tyL tyR caL caR scL scR mem localDecls layouts hUb)
       | none =>
         rcases scL with ⟨a, sz⟩
         cases a with
@@ -3151,7 +3154,7 @@ theorem mkSmartRvalue_never_erases_ub (locals : List LocalSlot) (resTy : Ty)
           | zero =>
             simp only [mkMulSmartRvalue, hL, hR]; split
             · exact hUb
-            · exact evalRvalue_ub_of_const_lhs (by simp) locals tyL ⟨1, sz⟩ rhs mem localDecls layouts hUb
+            · exact evalRvalue_ub_of_const_lhs (by simp) locals tyL caL ⟨1, sz⟩ rhs mem localDecls layouts hUb
           | succ _ => simp only [mkMulSmartRvalue, hL, hR]; exact hUb
   · intro hUb
     cases hL : operandConstScalar? lhs with
@@ -3159,27 +3162,27 @@ theorem mkSmartRvalue_never_erases_ub (locals : List LocalSlot) (resTy : Ty)
       cases hR : operandConstScalar? rhs with
       | none => simp only [mkBitAndSmartRvalue, hL, hR]; exact hUb
       | some scR =>
-        obtain ⟨tyR, rfl⟩ := operandConstScalar?_eq_some hR
+        obtain ⟨tyR, caR, rfl⟩ := operandConstScalar?_eq_some hR
         rcases scR with ⟨b, sz⟩
         cases b with
         | zero => simp only [mkBitAndSmartRvalue, hL, hR]; exact hUb
         | succ b' =>
           simp only [mkBitAndSmartRvalue, hL, hR]; split
-          · exact evalRvalue_ub_of_const_rhs (by simp) locals lhs tyR ⟨b' + 1, sz⟩ mem localDecls layouts hUb
+          · exact evalRvalue_ub_of_const_rhs (by simp) locals lhs tyR caR ⟨b' + 1, sz⟩ mem localDecls layouts hUb
           · exact hUb
     | some scL =>
-      obtain ⟨tyL, rfl⟩ := operandConstScalar?_eq_some hL
+      obtain ⟨tyL, caL, rfl⟩ := operandConstScalar?_eq_some hL
       cases hR : operandConstScalar? rhs with
       | some scR =>
-        obtain ⟨tyR, rfl⟩ := operandConstScalar?_eq_some hR
-        exact False.elim (evalRvalue_binaryOp_const_const_ne_ub (by simp) locals tyL tyR scL scR mem localDecls layouts hUb)
+        obtain ⟨tyR, caR, rfl⟩ := operandConstScalar?_eq_some hR
+        exact False.elim (evalRvalue_binaryOp_const_const_ne_ub (by simp) locals tyL tyR caL caR scL scR mem localDecls layouts hUb)
       | none =>
         rcases scL with ⟨a, sz⟩
         cases a with
         | zero => simp only [mkBitAndSmartRvalue, hL, hR]; exact hUb
         | succ a' =>
           simp only [mkBitAndSmartRvalue, hL, hR]; split
-          · exact evalRvalue_ub_of_const_lhs (by simp) locals tyL ⟨a' + 1, sz⟩ rhs mem localDecls layouts hUb
+          · exact evalRvalue_ub_of_const_lhs (by simp) locals tyL caL ⟨a' + 1, sz⟩ rhs mem localDecls layouts hUb
           · exact hUb
   · intro hUb
     cases hL : operandConstScalar? lhs with
@@ -3187,27 +3190,27 @@ theorem mkSmartRvalue_never_erases_ub (locals : List LocalSlot) (resTy : Ty)
       cases hR : operandConstScalar? rhs with
       | none => simp only [mkBitOrSmartRvalue, hL, hR]; exact hUb
       | some scR =>
-        obtain ⟨tyR, rfl⟩ := operandConstScalar?_eq_some hR
+        obtain ⟨tyR, caR, rfl⟩ := operandConstScalar?_eq_some hR
         rcases scR with ⟨b, sz⟩
         cases b with
         | zero =>
           simp only [mkBitOrSmartRvalue, hL, hR]; split
           · exact hUb
-          · exact evalRvalue_ub_of_const_rhs (by simp) locals lhs tyR ⟨0, sz⟩ mem localDecls layouts hUb
+          · exact evalRvalue_ub_of_const_rhs (by simp) locals lhs tyR caR ⟨0, sz⟩ mem localDecls layouts hUb
         | succ _ => simp only [mkBitOrSmartRvalue, hL, hR]; exact hUb
     | some scL =>
-      obtain ⟨tyL, rfl⟩ := operandConstScalar?_eq_some hL
+      obtain ⟨tyL, caL, rfl⟩ := operandConstScalar?_eq_some hL
       cases hR : operandConstScalar? rhs with
       | some scR =>
-        obtain ⟨tyR, rfl⟩ := operandConstScalar?_eq_some hR
-        exact False.elim (evalRvalue_binaryOp_const_const_ne_ub (by simp) locals tyL tyR scL scR mem localDecls layouts hUb)
+        obtain ⟨tyR, caR, rfl⟩ := operandConstScalar?_eq_some hR
+        exact False.elim (evalRvalue_binaryOp_const_const_ne_ub (by simp) locals tyL tyR caL caR scL scR mem localDecls layouts hUb)
       | none =>
         rcases scL with ⟨a, sz⟩
         cases a with
         | zero =>
           simp only [mkBitOrSmartRvalue, hL, hR]; split
           · exact hUb
-          · exact evalRvalue_ub_of_const_lhs (by simp) locals tyL ⟨0, sz⟩ rhs mem localDecls layouts hUb
+          · exact evalRvalue_ub_of_const_lhs (by simp) locals tyL caL ⟨0, sz⟩ rhs mem localDecls layouts hUb
         | succ _ => simp only [mkBitOrSmartRvalue, hL, hR]; exact hUb
   · intro hUb
     cases hL : operandConstScalar? lhs with
@@ -3215,27 +3218,27 @@ theorem mkSmartRvalue_never_erases_ub (locals : List LocalSlot) (resTy : Ty)
       cases hR : operandConstScalar? rhs with
       | none => simp only [mkBitXorSmartRvalue, hL, hR]; exact hUb
       | some scR =>
-        obtain ⟨tyR, rfl⟩ := operandConstScalar?_eq_some hR
+        obtain ⟨tyR, caR, rfl⟩ := operandConstScalar?_eq_some hR
         rcases scR with ⟨b, sz⟩
         cases b with
         | zero =>
           simp only [mkBitXorSmartRvalue, hL, hR]; split
           · exact hUb
-          · exact evalRvalue_ub_of_const_rhs (by simp) locals lhs tyR ⟨0, sz⟩ mem localDecls layouts hUb
+          · exact evalRvalue_ub_of_const_rhs (by simp) locals lhs tyR caR ⟨0, sz⟩ mem localDecls layouts hUb
         | succ _ => simp only [mkBitXorSmartRvalue, hL, hR]; exact hUb
     | some scL =>
-      obtain ⟨tyL, rfl⟩ := operandConstScalar?_eq_some hL
+      obtain ⟨tyL, caL, rfl⟩ := operandConstScalar?_eq_some hL
       cases hR : operandConstScalar? rhs with
       | some scR =>
-        obtain ⟨tyR, rfl⟩ := operandConstScalar?_eq_some hR
-        exact False.elim (evalRvalue_binaryOp_const_const_ne_ub (by simp) locals tyL tyR scL scR mem localDecls layouts hUb)
+        obtain ⟨tyR, caR, rfl⟩ := operandConstScalar?_eq_some hR
+        exact False.elim (evalRvalue_binaryOp_const_const_ne_ub (by simp) locals tyL tyR caL caR scL scR mem localDecls layouts hUb)
       | none =>
         rcases scL with ⟨a, sz⟩
         cases a with
         | zero =>
           simp only [mkBitXorSmartRvalue, hL, hR]; split
           · exact hUb
-          · exact evalRvalue_ub_of_const_lhs (by simp) locals tyL ⟨0, sz⟩ rhs mem localDecls layouts hUb
+          · exact evalRvalue_ub_of_const_lhs (by simp) locals tyL caL ⟨0, sz⟩ rhs mem localDecls layouts hUb
         | succ _ => simp only [mkBitXorSmartRvalue, hL, hR]; exact hUb
   · intro hUb
     cases hL : operandConstScalar? lhs with
@@ -3243,20 +3246,20 @@ theorem mkSmartRvalue_never_erases_ub (locals : List LocalSlot) (resTy : Ty)
       cases hR : operandConstScalar? rhs with
       | none => simp only [mkShlSmartRvalue, hL, hR]; exact hUb
       | some scR =>
-        obtain ⟨tyR, rfl⟩ := operandConstScalar?_eq_some hR
+        obtain ⟨tyR, caR, rfl⟩ := operandConstScalar?_eq_some hR
         rcases scR with ⟨b, sz⟩
         cases b with
         | zero =>
           simp only [mkShlSmartRvalue, hL, hR]; split
           · exact hUb
-          · exact evalRvalue_ub_of_const_rhs (by simp) locals lhs tyR ⟨0, sz⟩ mem localDecls layouts hUb
+          · exact evalRvalue_ub_of_const_rhs (by simp) locals lhs tyR caR ⟨0, sz⟩ mem localDecls layouts hUb
         | succ _ => simp only [mkShlSmartRvalue, hL, hR]; exact hUb
     | some scL =>
-      obtain ⟨tyL, rfl⟩ := operandConstScalar?_eq_some hL
+      obtain ⟨tyL, caL, rfl⟩ := operandConstScalar?_eq_some hL
       cases hR : operandConstScalar? rhs with
       | some scR =>
-        obtain ⟨tyR, rfl⟩ := operandConstScalar?_eq_some hR
-        exact False.elim (evalRvalue_binaryOp_const_const_ne_ub (by simp) locals tyL tyR scL scR mem localDecls layouts hUb)
+        obtain ⟨tyR, caR, rfl⟩ := operandConstScalar?_eq_some hR
+        exact False.elim (evalRvalue_binaryOp_const_const_ne_ub (by simp) locals tyL tyR caL caR scL scR mem localDecls layouts hUb)
       | none => simp only [mkShlSmartRvalue, hL, hR]; exact hUb
   · intro hUb
     cases hL : operandConstScalar? lhs with
@@ -3264,20 +3267,20 @@ theorem mkSmartRvalue_never_erases_ub (locals : List LocalSlot) (resTy : Ty)
       cases hR : operandConstScalar? rhs with
       | none => simp only [mkShrSmartRvalue, hL, hR]; exact hUb
       | some scR =>
-        obtain ⟨tyR, rfl⟩ := operandConstScalar?_eq_some hR
+        obtain ⟨tyR, caR, rfl⟩ := operandConstScalar?_eq_some hR
         rcases scR with ⟨b, sz⟩
         cases b with
         | zero =>
           simp only [mkShrSmartRvalue, hL, hR]; split
           · exact hUb
-          · exact evalRvalue_ub_of_const_rhs (by simp) locals lhs tyR ⟨0, sz⟩ mem localDecls layouts hUb
+          · exact evalRvalue_ub_of_const_rhs (by simp) locals lhs tyR caR ⟨0, sz⟩ mem localDecls layouts hUb
         | succ _ => simp only [mkShrSmartRvalue, hL, hR]; exact hUb
     | some scL =>
-      obtain ⟨tyL, rfl⟩ := operandConstScalar?_eq_some hL
+      obtain ⟨tyL, caL, rfl⟩ := operandConstScalar?_eq_some hL
       cases hR : operandConstScalar? rhs with
       | some scR =>
-        obtain ⟨tyR, rfl⟩ := operandConstScalar?_eq_some hR
-        exact False.elim (evalRvalue_binaryOp_const_const_ne_ub (by simp) locals tyL tyR scL scR mem localDecls layouts hUb)
+        obtain ⟨tyR, caR, rfl⟩ := operandConstScalar?_eq_some hR
+        exact False.elim (evalRvalue_binaryOp_const_const_ne_ub (by simp) locals tyL tyR caL caR scL scR mem localDecls layouts hUb)
       | none => simp only [mkShrSmartRvalue, hL, hR]; exact hUb
 
 /-! ### B.5. Negative Non-Erasure Refutation Theorems (Proving Preconditions Are Essential!) -/
@@ -3385,7 +3388,7 @@ theorem mkAddSmartRvalue_ok_of_raw_ok (locals locals' : List LocalSlot)
   | unsupported => rw [hL] at hRaw'; cases hRaw'
   | ok lv locs₁ =>
     rw [hL] at hRaw'; dsimp only at hRaw'
-    have hRConst : evalOperand locs₁ (.constant ⟨ty0, .scalar (.int ⟨0, sz⟩)⟩) mem.borrows mem.globals
+    have hRConst : evalOperand locs₁ (.constant ⟨ty0, .scalar (.int ⟨0, sz⟩), .nil⟩) mem.borrows mem.globals
         layouts mem.callerLocals localDecls mem.callStack = .ok (.scalar ⟨0, sz⟩) locs₁ := rfl
     rw [hRConst] at hRaw'; dsimp only at hRaw'
     cases lv with
@@ -3420,8 +3423,8 @@ theorem mkAddSmartRvalue_ok_of_raw_ok (locals locals' : List LocalSlot)
             rw [hSimp]
             exact evalRvalue_use_direct locals locals' lhs mem localDecls layouts sc hDirect hL hVal
           | some sc0 =>
-            obtain ⟨tyL, rfl⟩ := operandConstScalar?_eq_some hC
-            have hConstL : evalOperand locals (.constant ⟨tyL, .scalar (.int sc0)⟩) mem.borrows mem.globals
+            obtain ⟨tyL, caL, rfl⟩ := operandConstScalar?_eq_some hC
+            have hConstL : evalOperand locals (.constant ⟨tyL, .scalar (.int sc0), caL⟩) mem.borrows mem.globals
                 layouts mem.callerLocals localDecls mem.callStack = .ok (.scalar sc0) locals := rfl
             rw [hConstL] at hL; cases hL
             rcases sc with ⟨a, sb⟩
@@ -3431,16 +3434,16 @@ theorem mkAddSmartRvalue_ok_of_raw_ok (locals locals' : List LocalSlot)
             · subst hA0
               have hZeroLt : 0 < scalarModulus sb := by
                 rw [scalarModulus_eq_two_pow]; exact Nat.pow_pos (by decide)
-              have hSimp : mkAddSmartRvalue (.constant ⟨tyL, .scalar (.int ⟨0, sb⟩)⟩)
+              have hSimp : mkAddSmartRvalue (.constant ⟨tyL, .scalar (.int ⟨0, sb⟩), caL⟩)
                   (mkConstScalarOp ty0 ⟨0, sb⟩) = .use (mkConstScalarOp ty0 ⟨0, sb⟩) := by
                 simp [mkAddSmartRvalue, mkConstScalarOp, operandConstScalar?, hSzNe, hZeroLt]
               rw [hSimp, mkConstScalarOp]
               exact use_const_scalar_eval locals ty0 ⟨0, sb⟩ mem localDecls layouts
-            · have hSimp : mkAddSmartRvalue (.constant ⟨tyL, .scalar (.int ⟨a, sb⟩)⟩)
-                  (mkConstScalarOp ty0 ⟨0, sb⟩) = .use (.constant ⟨tyL, .scalar (.int ⟨a, sb⟩)⟩) := by
+            · have hSimp : mkAddSmartRvalue (.constant ⟨tyL, .scalar (.int ⟨a, sb⟩), caL⟩)
+                  (mkConstScalarOp ty0 ⟨0, sb⟩) = .use (.constant ⟨tyL, .scalar (.int ⟨a, sb⟩), caL⟩) := by
                 simp [mkAddSmartRvalue, mkConstScalarOp, operandConstScalar?, hSzNe, hA0, hScCanon]
               rw [hSimp]
-              exact use_const_scalar_eval locals tyL ⟨a, sb⟩ mem localDecls layouts
+              exact use_const_scalar_eval locals tyL ⟨a, sb⟩ mem localDecls layouts caL
     | _ => cases hRaw'
 
 /-- **Width-mismatch & non-canonical constant-pair preservation**: width-mismatched constant pairs

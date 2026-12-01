@@ -2853,7 +2853,7 @@ def activeLocal0Bits (st : AnnealStepState) : Option Nat :=
 def bodyNormalReturn : CapturedMir :=
   mkEp2Body "ep2::normal_return" [u32Decl]
     [ { statements :=
-          [ { kind := .assign ⟨0, []⟩ (.use (.constant ⟨u32Ty, .scalar (.int ⟨42, 4⟩)⟩)),
+          [ { kind := .assign ⟨0, []⟩ (.use (.constant ⟨u32Ty, .scalar (.int ⟨42, 4⟩), .nil⟩)),
               span := "s0" } ],
         terminator := { kind := .return_, span := "t0" },
         isCleanup := false } ]
@@ -2904,11 +2904,11 @@ def bodyAssertPassReturn : CapturedMir :=
   mkEp2Body "ep2::assert_pass_return" [u32Decl]
     [ { statements := [],
         terminator :=
-          { kind := .assert (.constant ⟨boolTy, .scalar (.int ⟨1, 1⟩)⟩) true 1 .terminate,
+          { kind := .assert (.constant ⟨boolTy, .scalar (.int ⟨1, 1⟩), .nil⟩) true 1 .terminate,
             span := "t0" },
         isCleanup := false },
       { statements :=
-          [ { kind := .assign ⟨0, []⟩ (.use (.constant ⟨u32Ty, .scalar (.int ⟨77, 4⟩)⟩)),
+          [ { kind := .assign ⟨0, []⟩ (.use (.constant ⟨u32Ty, .scalar (.int ⟨77, 4⟩), .nil⟩)),
               span := "s1" } ],
         terminator := { kind := .return_, span := "t1" },
         isCleanup := false } ]
@@ -2927,7 +2927,7 @@ def bodyAssertFailTerminate : CapturedMir :=
   mkEp2Body "ep2::assert_fail_terminate" [u32Decl]
     [ { statements := [],
         terminator :=
-          { kind := .assert (.constant ⟨boolTy, .scalar (.int ⟨0, 1⟩)⟩) true 1 .terminate,
+          { kind := .assert (.constant ⟨boolTy, .scalar (.int ⟨0, 1⟩), .nil⟩) true 1 .terminate,
             span := "t0" },
         isCleanup := false },
       { statements := [],
@@ -2958,14 +2958,14 @@ def bodyAssertCleanupResume : CapturedMir :=
   mkEp2Body "ep2::assert_cleanup_resume" [u32Decl]
     [ { statements := [],
         terminator :=
-          { kind := .assert (.constant ⟨boolTy, .scalar (.int ⟨0, 1⟩)⟩) true 1 (.cleanup 2),
+          { kind := .assert (.constant ⟨boolTy, .scalar (.int ⟨0, 1⟩), .nil⟩) true 1 (.cleanup 2),
             span := "t0" },
         isCleanup := false },
       { statements := [],
         terminator := { kind := .return_, span := "t1" },
         isCleanup := false },
       { statements :=
-          [ { kind := .assign ⟨0, []⟩ (.use (.constant ⟨u32Ty, .scalar (.int ⟨99, 4⟩)⟩)),
+          [ { kind := .assign ⟨0, []⟩ (.use (.constant ⟨u32Ty, .scalar (.int ⟨99, 4⟩), .nil⟩)),
               span := "s2" } ],
         terminator := { kind := .unwindResume, span := "t2" },
         isCleanup := true } ]
