@@ -4211,11 +4211,18 @@ inductive AtomicValueClass : Type where
 Byte size of a signed integer type on a target whose pointers have `ptrBytes`
 bytes.
 
-Reference (The Rust Reference, "Numeric types"):
-<https://doc.rust-lang.org/1.98.0/reference/types/numeric.html>
+Reference (The Rust Reference, "Type Layout", "Primitive data layout"):
+<https://doc.rust-lang.org/1.98.0/reference/type-layout.html#primitive-data-layout>
 
-> "The signed two's complement integer types consist of: ... i8, i16, i32, i64,
-> i128, isize"
+> "The size of most primitives is given in this table."
+
+> "usize and isize have a size big enough to contain every address on the target platform. For example, on a 32 bit target, this is 4 bytes, and on a 64 bit target, this is 8 bytes."
+
+The table the first passage introduces lists `u8 / i8` with size `1`,
+`u16 / i16` with `2`, `u32 / i32` with `4`, `u64 / i64` with `8`, and
+`u128 / i128` with `16` (summarized here, not quoted). Modeling choice: `isize`
+has the size of a pointer, `ptrBytes`, matching the examples in the second
+passage.
 -/
 @[reducible]
 def atomicIntTyBytes (ptrBytes : Nat) : IntTy → Nat
@@ -5110,13 +5117,76 @@ def atomicWholeLocalByteSize?
     | .none => .none
 
 /--
+Test whether `proj` contains an unresolved dynamic `.index idxLocal` element.
+Normal MIR borrow creation resolves `.index` elements eagerly via
+`resolveBorrowProjectionElems`; a foreign-frame `BorrowEntry` carrying an
+unresolved `.index` cannot safely be resolved against the active frame's locals,
+so atomic accesses fail closed to `MirStepNode.unsupported`.
+-/
+@[reducible]
+def projHasDynamicIndex : List ProjectionElem → Bool
+  | .nil => false
+  | .index _ :: _ => true
+  | _ :: rest => projHasDynamicIndex rest
+
+/--
+Byte size of the subslice window when `normProj` ends in `.subslice`, if its
+enclosing place resolves to a fixed-length array of known element stride or
+size in `targetDecls` / `targetLayouts`. Returns `.none` when the enclosing
+container or element size is unknown (never a synthetic `0`).
+-/
+@[reducible]
+def atomicSubsliceWindowByteSize?
+    (targetDecls : List LocalDecl)
+    (targetLayouts : LayoutTable)
+    (targetLocal : LocalIdx)
+    (normProj : List ProjectionElem) :
+    Option Nat :=
+  match splitLastSubslice? normProj with
+  | .none => .none
+  | .some (initProj, fromIdx, toIdx, fromEnd) =>
+    match
+      placeTyResolved
+        targetDecls
+        targetLayouts
+        { local_ := targetLocal, projection := initProj }
+    with
+    | .some arrTy =>
+      match arrTy.kind with
+      | .array _ arrLen =>
+        let subLenOpt : Option Nat :=
+          match fromEnd with
+          | false =>
+            match Bool.and (Nat.ble fromIdx toIdx) (Nat.ble toIdx arrLen) with
+            | true => .some (Nat.sub toIdx fromIdx)
+            | false => .none
+          | true =>
+            match Nat.ble (Nat.add fromIdx toIdx) arrLen with
+            | true => .some (Nat.sub (Nat.sub arrLen toIdx) fromIdx)
+            | false => .none
+        let elemSzOpt : Option Nat :=
+          match
+            isUnresolvedLayoutIdx targetLayouts arrTy.layoutIdx,
+            LayoutTable.lookup targetLayouts arrTy.layoutIdx
+          with
+          | false, .some { fields := .array stride _, .. } => .some stride.bytes
+          | _, _ =>
+            match sliceOrArrayElemTy? targetDecls targetLayouts arrTy with
+            | .some elemTy => tyByteSize targetDecls targetLayouts elemTy
+            | .none => .none
+        match subLenOpt, elemSzOpt with
+        | .some subLen, .some elemSz => .some (Nat.mul subLen elemSz)
+        | _, _ => .none
+      | _ => .none
+    | .none => .none
+
+/--
 Byte size of the place at which the projected borrow `entry`
 (`entry.targetProjection = _ :: _`) was taken, when the place has a resolved
-type of known size in the declarations `targetDecls` and layouts
-`targetLayouts` of the frame that owns the target local. Returns `.none` for a
-borrow of a whole local, for a projection ending in `.subslice` (whose extent is
-the subslice window, bounded by `ptrAllocByteBound?`), and for a place whose
-type or size is not known.
+type or subslice window of known size in the declarations `targetDecls` and
+layouts `targetLayouts` of the frame that owns the target local. Returns
+`.none` for a borrow of a whole local and for a place whose type or window size
+is not known.
 
 Reference (The Rust Reference, "Type Layout"):
 <https://doc.rust-lang.org/1.98.0/reference/type-layout.html#size-and-alignment>
@@ -5125,8 +5195,9 @@ Reference (The Rust Reference, "Type Layout"):
 > array with that item type including alignment padding."
 
 Modeling choice: the size of the borrowed place is the size of its type
-(`tyByteSize`); `atomicStackAccessOk` and `atomicStackAccessInBorrowedPlace` use
-it to decide whether an access stays inside that place.
+(`tyByteSize`) or subslice window (`atomicSubsliceWindowByteSize?`);
+`atomicStackAccessInBorrowedPlace` uses it to decide whether an access stays
+inside that place.
 -/
 @[reducible]
 def atomicProjectedPlaceByteSize?
@@ -5137,11 +5208,11 @@ def atomicProjectedPlaceByteSize?
   match entry.targetProjection with
   | .nil => .none
   | pHead :: pTail =>
-    match
-      endsWithSubslice
-        (normalizeSubsliceProjections (stripTransparentProjections (pHead :: pTail)))
-    with
-    | true => .none
+    let normProj :=
+      normalizeSubsliceProjections (stripTransparentProjections (pHead :: pTail))
+    match endsWithSubslice normProj with
+    | true =>
+      atomicSubsliceWindowByteSize? targetDecls targetLayouts entry.targetLocal normProj
     | false =>
       match
         placeTyResolved
@@ -5162,18 +5233,18 @@ borrow entry `entry`, before the access itself: `false` (the caller faults with
    a declaration and `checkTargetPlaceAlignWalk` cannot establish
    `sz`-alignment of `addr(target place) + ptr.offsetBytes` in every placement
    of the local (in particular when the local's alignment is below `sz`);
-3. the access is certain to leave the allocation that backs the pointer:
-   - for a borrow of a whole local (`entry.targetProjection = .nil`, with or
-     without a byte sub-range), `ptr.offsetBytes + sz` exceeds
-     `atomicWholeLocalByteSize?` when that size is known;
-   - for a projected borrow (`entry.targetProjection = _ :: _`) without a byte
-     sub-range, `ptr.offsetBytes + sz` exceeds both the remaining capacity of
-     the enclosing allocation measured from the borrowed place
-     (`ptrAllocByteBound?`, when known) and the size of the borrowed place
-     (`atomicProjectedPlaceByteSize?`, when known).
-An access that stays inside the backing allocation but leaves the borrowed place
-or byte sub-range is not a fault here; `atomicStackAccessInBorrowedPlace`
-decides it.
+3. the access is certain to leave the backing local allocation when its whole
+   size `localSize` is known (`atomicWholeLocalByteSize?`):
+   - for a borrow of a whole local (`entry.targetProjection = .nil`),
+     `ptr.offsetBytes + sz > localSize`;
+   - for a projected borrow (`entry.targetProjection = _ :: _`, with or without
+     a byte sub-range or `.subslice`), `baseOff + ptr.offsetBytes + sz >
+     localSize`, where `baseOff` is the projected place's byte offset within
+     the local (`projectionChainByteOffset?`, defaulting to the lower bound `0`
+     when unknown).
+An access that stays inside the backing allocation (or whose backing allocation
+size is unknown) but leaves the borrowed place or byte sub-range is not a fault
+here; `atomicStackAccessInBorrowedPlace` decides it.
 The target local, its declarations, and its layouts are those of the frame that
 owns it (`activeFrameSlot?`, `foreignFrameSlot?`,
 `foreignFrameDeclsAndLayouts`).
@@ -5198,10 +5269,10 @@ Check 3 reports only an access that is certain to leave the backing allocation
 (a dangling place in the sense of the second quotation), and it precedes width
 rejection, so an out-of-bounds access of an unsupported width (such as `u128`
 through a pointer to a 4-byte local) is `.ub`. The quoted passages do not make
-an access undefined merely because it leaves the place or byte sub-range at
-which the borrow was taken while staying inside the same allocation (for
-example, a sibling field reached by pointer arithmetic), so that case is not
-`.ub` here.
+an access undefined merely because it leaves the place, subslice, or byte
+sub-range at which the borrow was taken while staying inside the same
+allocation (for example, a sibling field or array element reached by pointer
+arithmetic), so that case is not `.ub` here.
 
 Modeling assumptions: a target local without a declaration (a caller-owned
 referent of the root frame, or hand-built state without declarations) has no
@@ -5260,39 +5331,51 @@ def atomicStackAccessOk
           entry.targetProjection
       | false, .none => true
     let inBoundsOk : Bool :=
-      match entry.targetProjection with
-      | .nil =>
-        match
-          atomicWholeLocalByteSize? targetDecls targetLayouts entry.targetLocal rootValOpt
-        with
-        | .some localSize => Nat.ble (Nat.add ptr.offsetBytes sz) localSize
-        | .none => true
-      | _ :: _ =>
-        match Nat.beq entry.rangeLen 0 with
-        | false => true
-        | true =>
-          match ptrAllocByteBound? locals mem bodyLocalDecls bodyLayouts ptr with
-          | .none => true
-          | .some allocBound =>
-            match Nat.ble (Nat.add ptr.offsetBytes sz) allocBound with
-            | true => true
-            | false =>
-              match atomicProjectedPlaceByteSize? targetDecls targetLayouts entry with
-              | .some placeSize => Nat.ble (Nat.add ptr.offsetBytes sz) placeSize
-              | .none => false
+      match
+        atomicWholeLocalByteSize? targetDecls targetLayouts entry.targetLocal rootValOpt
+      with
+      | .none => true
+      | .some localSize =>
+        match entry.targetProjection with
+        | .nil => Nat.ble (Nat.add ptr.offsetBytes sz) localSize
+        | pHead :: pTail =>
+          let rootTyOpt : Option Ty :=
+            match get? targetDecls entry.targetLocal with
+            | .some decl => .some decl.ty
+            | .none => .none
+          let normProj :=
+            normalizeSubsliceProjections (stripTransparentProjections (pHead :: pTail))
+          let baseOff : Nat :=
+            match
+              projectionChainByteOffset?
+                targetLayouts
+                rootTyOpt
+                rootValOpt
+                .none
+                0
+                targetDecls
+                normProj
+            with
+            | .some off => off
+            | .none => 0
+          Nat.ble (Nat.add (Nat.add baseOff ptr.offsetBytes) sz) localSize
     Bool.and alignedOk inBoundsOk
 
 /--
 Test whether a `sz`-byte atomic access through the stack pointer `ptr` with
 borrow entry `entry`, already accepted by `atomicStackAccessOk`, stays inside
-the place the borrow was taken at:
+the place the borrow was taken at and can be evaluated without cross-frame
+dynamic-index resolution:
+- for a foreign-frame borrow whose `entry.targetProjection` carries an
+  unresolved `.index idxLocal` (`projHasDynamicIndex`), returns `false`,
+  because `idxLocal` does not belong to the active frame;
 - for a byte sub-range borrow (`entry.rangeLen > 0`), `[ptr.offsetBytes,
   ptr.offsetBytes + sz)` lies inside `[entry.rangeOffset, entry.rangeOffset +
   entry.rangeLen)`;
-- for a projected borrow whose place has a known size
+- for a projected borrow whose place or subslice window has a known size
   (`atomicProjectedPlaceByteSize?`), `ptr.offsetBytes + sz` does not exceed it;
-- every other access (a whole-local borrow, a subslice window, a place of
-  unknown size) is accepted here and decided by the typed access.
+- every other access (a whole-local borrow, or a place of unknown size) is
+  accepted here and decided by the typed access.
 `evalAtomicIntrinsicCall` steps to `MirStepNode.unsupported` on `false`. The
 declarations and layouts are those of the frame that owns the target local, as
 in `atomicStackAccessOk`.
@@ -5306,14 +5389,14 @@ Reference (The Rust Reference, "Behavior considered undefined"):
 Justification and modeling choice: the quoted rule makes an access undefined
 when its place is dangling, which `atomicStackAccessOk` reports for an access
 that leaves the backing allocation. It does not make an access that stays
-inside the allocation but leaves the borrowed place (a sibling field or the
-other part of a split byte range reached by pointer arithmetic) undefined, so
-reporting `.ub` for it would not be justified. The model's aliasing checks
-(`atomicReadBorrows?`, `atomicWriteBorrows?`) and typed accesses
-(`atomicStackTypedLoad`, `atomicStackTypedStore`) treat the access as one to the
-borrowed place only, so evaluating it could miss conflicts with borrows of the
-neighboring bytes; such an access is therefore neither evaluated nor reported
-as undefined behavior: it is unsupported.
+inside the allocation but leaves the borrowed place (a sibling field, sibling
+subslice element, or the other part of a split byte range reached by pointer
+arithmetic) undefined, so reporting `.ub` for it would not be justified. The
+model's aliasing checks (`atomicReadBorrows?`, `atomicWriteBorrows?`) and typed
+accesses (`atomicStackTypedLoad`, `atomicStackTypedStore`) treat the access as
+one to the borrowed place only, so evaluating it could miss conflicts with
+borrows of the neighboring bytes; such an access is therefore neither evaluated
+nor reported as undefined behavior: it is unsupported.
 -/
 def atomicStackAccessInBorrowedPlace
     (locals : List LocalSlot)
@@ -5324,28 +5407,37 @@ def atomicStackAccessInBorrowedPlace
     (bodyLocalDecls : List LocalDecl)
     (bodyLayouts : LayoutTable) :
     Bool :=
-  let targetDeclsAndLayouts : List LocalDecl × LayoutTable :=
-    match activeFrameSlot? locals mem.callStack entry.targetFrameDepth entry.targetLocal with
-    | .some _ => (bodyLocalDecls, bodyLayouts)
-    | .none =>
-      foreignFrameDeclsAndLayouts
-        mem.callStack
-        bodyLayouts
-        entry.targetFrameDepth
-        entry.targetLocal
-  match Nat.beq entry.rangeLen 0 with
+  let activeSlot :=
+    activeFrameSlot? locals mem.callStack entry.targetFrameDepth entry.targetLocal
+  let foreignDynIdx : Bool :=
+    match activeSlot with
+    | .some _ => false
+    | .none => projHasDynamicIndex entry.targetProjection
+  match foreignDynIdx with
+  | true => false
   | false =>
-    Bool.and
-      (Nat.ble entry.rangeOffset ptr.offsetBytes)
-      (Nat.ble
-        (Nat.add ptr.offsetBytes sz)
-        (Nat.add entry.rangeOffset entry.rangeLen))
-  | true =>
-    match
-      atomicProjectedPlaceByteSize? targetDeclsAndLayouts.1 targetDeclsAndLayouts.2 entry
-    with
-    | .some placeSize => Nat.ble (Nat.add ptr.offsetBytes sz) placeSize
-    | .none => true
+    let targetDeclsAndLayouts : List LocalDecl × LayoutTable :=
+      match activeSlot with
+      | .some _ => (bodyLocalDecls, bodyLayouts)
+      | .none =>
+        foreignFrameDeclsAndLayouts
+          mem.callStack
+          bodyLayouts
+          entry.targetFrameDepth
+          entry.targetLocal
+    match Nat.beq entry.rangeLen 0 with
+    | false =>
+      Bool.and
+        (Nat.ble entry.rangeOffset ptr.offsetBytes)
+        (Nat.ble
+          (Nat.add ptr.offsetBytes sz)
+          (Nat.add entry.rangeOffset entry.rangeLen))
+    | true =>
+      match
+        atomicProjectedPlaceByteSize? targetDeclsAndLayouts.1 targetDeclsAndLayouts.2 entry
+      with
+      | .some placeSize => Nat.ble (Nat.add ptr.offsetBytes sz) placeSize
+      | .none => true
 
 /--
 Check whether `TypeLayout` `l` (and any nested single-field layout up to `fuel`
@@ -5367,9 +5459,9 @@ def layoutIsSingleZeroWrapperAux (layouts : LayoutTable) : Nat → TypeLayout �
         match l.fieldLayouts with
         | .nil => true
         | fIdx :: .nil =>
-          match isUnresolvedLayoutIdx layouts fIdx, LayoutTable.lookup layouts fIdx with
-          | false, .some fl => layoutIsSingleZeroWrapperAux layouts fuel fl
-          | _, _ => true
+          match LayoutTable.lookup layouts fIdx with
+          | .some fl => layoutIsSingleZeroWrapperAux layouts fuel fl
+          | .none => false
         | _ => false
       | _ => false
     | _, _ => false
@@ -5380,10 +5472,12 @@ Test whether peeling nested single-field variant-`0` wrappers
 `atomicFallbackLoadFromBase?` / `atomicFallbackStoreToBase?`:
 - when `targetDecls` is empty (synthetic or caller-referent state without type
   declarations), peeling is permitted;
-- when the target place resolves to `projTy` with a concrete `TypeLayout` `l`,
+- when the target place resolves to `projTy` with a trusted `TypeLayout` `l`
+  (either a non-zero `projTy.layoutIdx` or a layout carried by `targetDecls`
+  via `findTrustedLayoutForKind?`, including index `0`),
   `layoutIsSingleZeroWrapperAux` must hold (preventing multi-variant enums and
   offset fields from being misinterpreted as transparent wrappers);
-- when `projTy` has no resolved `TypeLayout`, peeling is permitted only for
+- when `projTy` has no trusted `TypeLayout`, peeling is permitted only for
   known atomic / `UnsafeCell` / `SyncUnsafeCell` wrapper types.
 -/
 @[reducible]
@@ -5403,12 +5497,13 @@ def atomicWrapperPeelOk
     with
     | .none => false
     | .some projTy =>
-      match
-        isUnresolvedLayoutIdx targetLayouts projTy.layoutIdx,
-        LayoutTable.lookup targetLayouts projTy.layoutIdx
-      with
-      | false, .some l => layoutIsSingleZeroWrapperAux targetLayouts 8 l
-      | _, _ =>
+      let layoutOpt : Option TypeLayout :=
+        match isUnresolvedLayoutIdx targetLayouts projTy.layoutIdx with
+        | false => LayoutTable.lookup targetLayouts projTy.layoutIdx
+        | true => findTrustedLayoutForKind? targetDecls targetLayouts projTy.kind
+      match layoutOpt with
+      | .some l => layoutIsSingleZeroWrapperAux targetLayouts 8 l
+      | .none =>
         match projTy.kind with
         | .adt defPath _ =>
           Bool.or
@@ -5614,6 +5709,7 @@ def atomicStackTypedLoad
     (bodyLayouts : LayoutTable) :
     PlaceReadResult :=
   let fallbackLoad
+      (targetLocals : List LocalSlot)
       (targetRootVal : Value)
       (targetDecls : List LocalDecl)
       (targetLayouts : LayoutTable) :
@@ -5628,7 +5724,7 @@ def atomicStackTypedLoad
       | .nil => .ok targetRootVal
       | pHead :: pTail =>
         readProjectedForLocal
-          locals
+          targetLocals
           targetDecls
           targetLayouts
           entry.targetLocal
@@ -5672,41 +5768,47 @@ def atomicStackTypedLoad
     with
     | .ok v locals₂ => .ok v locals₂
     | .unsupported => .unsupported
-    | .ub => fallbackLoad targetRootVal bodyLocalDecls bodyLayouts
+    | .ub => fallbackLoad locals targetRootVal bodyLocalDecls bodyLayouts
   | .some _ => .ub
   | .none =>
-    match
-      foreignFrameSlot? mem.callStack mem.callerLocals entry.targetFrameDepth entry.targetLocal
-    with
-    | .some (.init targetRootVal) =>
-      let (targetDecls, targetLayouts) :=
-        foreignFrameDeclsAndLayouts
-          mem.callStack
-          bodyLayouts
-          entry.targetFrameDepth
-          entry.targetLocal
+    match projHasDynamicIndex entry.targetProjection with
+    | true => .unsupported
+    | false =>
       match
-        evalStackThinPtrTypedDerefRead
-          locals
-          targetRootVal
-          entry
-          ptr
-          .nil
-          bodyLocalDecls
-          bodyLayouts
-          (.some elemTy)
-          (.some elemTy)
-          (placeTyResolved
-            targetDecls
-            targetLayouts
-            { local_ := entry.targetLocal, projection := entry.targetProjection })
-          targetDecls
-          targetLayouts
+        foreignFrameTarget? mem.callStack mem.callerLocals entry.targetFrameDepth entry.targetLocal
       with
-      | .ok v locals₂ => .ok v locals₂
-      | .unsupported => .unsupported
-      | .ub => fallbackLoad targetRootVal targetDecls targetLayouts
-    | _ => .ub
+      | .none => .ub
+      | .some frameTarget =>
+        match get? frameTarget.locals entry.targetLocal with
+        | .some (.init targetRootVal) =>
+          let (targetDecls, targetLayouts) :=
+            foreignFrameDeclsAndLayouts
+              mem.callStack
+              bodyLayouts
+              entry.targetFrameDepth
+              entry.targetLocal
+          match
+            evalStackThinPtrTypedDerefRead
+              locals
+              targetRootVal
+              entry
+              ptr
+              .nil
+              bodyLocalDecls
+              bodyLayouts
+              (.some elemTy)
+              (.some elemTy)
+              (placeTyResolved
+                targetDecls
+                targetLayouts
+                { local_ := entry.targetLocal, projection := entry.targetProjection })
+              targetDecls
+              targetLayouts
+          with
+          | .ok v locals₂ => .ok v locals₂
+          | .unsupported => .unsupported
+          | .ub => fallbackLoad frameTarget.locals targetRootVal targetDecls targetLayouts
+        | _ => .ub
 
 /--
 Typed store of `val` at type `elemTy` through the stack pointer `ptr` with
@@ -5773,7 +5875,7 @@ def atomicStackTypedStore
       | pHead :: pTail =>
         match
           readProjectedForLocal
-            locals
+            targetLocals
             targetDecls
             targetLayouts
             entry.targetLocal
@@ -5795,7 +5897,7 @@ def atomicStackTypedStore
           | .some updatedBase =>
             match
               writeProjectedForLocal
-                locals
+                targetLocals
                 targetDecls
                 targetLayouts
                 entry.targetLocal
@@ -5830,44 +5932,47 @@ def atomicStackTypedStore
       | .some locals₂ => .ok locals₂ mem
       | .none => .ub
   | .none =>
-    match
-      foreignFrameTarget? mem.callStack mem.callerLocals entry.targetFrameDepth entry.targetLocal
-    with
-    | .none => .ub
-    | .some frameTarget =>
-      let (targetDecls, targetLayouts) :=
-        foreignFrameDeclsAndLayouts
-          mem.callStack
-          bodyLayouts
-          entry.targetFrameDepth
-          entry.targetLocal
+    match projHasDynamicIndex entry.targetProjection with
+    | true => .unsupported
+    | false =>
       match
-        writeStackThinPtrTypedDeref
-          locals
-          frameTarget.locals
-          entry
-          ptr
-          .nil
-          val
-          bodyLocalDecls
-          bodyLayouts
-          (.some elemTy)
-          (.some elemTy)
-          targetDecls
-          targetLayouts
+        foreignFrameTarget? mem.callStack mem.callerLocals entry.targetFrameDepth entry.targetLocal
       with
-      | .ok targetLocals₂ =>
-        match commitForeignFrameLocals mem frameTarget targetLocals₂ with
-        | .some mem₂ => .ok locals mem₂
-        | .none => .ub
-      | .unsupported => .unsupported
-      | .ub =>
-        match fallbackStore frameTarget.locals targetDecls targetLayouts with
-        | .some targetLocals₂ =>
+      | .none => .ub
+      | .some frameTarget =>
+        let (targetDecls, targetLayouts) :=
+          foreignFrameDeclsAndLayouts
+            mem.callStack
+            bodyLayouts
+            entry.targetFrameDepth
+            entry.targetLocal
+        match
+          writeStackThinPtrTypedDeref
+            locals
+            frameTarget.locals
+            entry
+            ptr
+            .nil
+            val
+            bodyLocalDecls
+            bodyLayouts
+            (.some elemTy)
+            (.some elemTy)
+            targetDecls
+            targetLayouts
+        with
+        | .ok targetLocals₂ =>
           match commitForeignFrameLocals mem frameTarget targetLocals₂ with
           | .some mem₂ => .ok locals mem₂
           | .none => .ub
-        | .none => .ub
+        | .unsupported => .unsupported
+        | .ub =>
+          match fallbackStore frameTarget.locals targetDecls targetLayouts with
+          | .some targetLocals₂ =>
+            match commitForeignFrameLocals mem frameTarget targetLocals₂ with
+            | .some mem₂ => .ok locals mem₂
+            | .none => .ub
+          | .none => .ub
 
 /--
 Outcome of scanning a global allocation's relocation table over the pointer
@@ -6452,9 +6557,9 @@ so a fence changes nothing in the modeled state.
    including null) is `.ub`: it is not dereferenceable.
 3. Type parameters (`resolveAtomicTyArgs?`, `classifyAtomicTy?`,
    `atomicKindAcceptsClass`) with a non-zero size, and for pointer `T` whose
-   resolved `TypeLayout` is known (`resolveTyWithLocalDecls`), layout size equal
-   to `ptrBytes` (rejecting wide custom-DST pointers), else
-   `MirStepNode.unsupported`.
+   resolved `TypeLayout` is known (`resolveTyWithLocalDecls` or
+   `findTrustedLayoutForKind?`), layout size equal to `ptrBytes` (rejecting
+   wide custom-DST pointers), else `MirStepNode.unsupported`.
 4. Argument values of the declared types (`atomicMemOpArgsOk`), else `.ub`.
 5. `dst` is not the null pointer value and its byte offset is a multiple of
    `size_of::<T>()`, else `.ub`.
@@ -6545,12 +6650,13 @@ def evalAtomicIntrinsicCall
               let ptrLayoutWidthOk : Bool :=
                 match cls with
                 | .ptr =>
-                  match
-                    isUnresolvedLayoutIdx bodyLayouts elemTy.layoutIdx,
-                    LayoutTable.lookup bodyLayouts elemTy.layoutIdx
-                  with
-                  | false, .some l => Nat.beq l.size.bytes ptrBytes
-                  | _, _ => true
+                  let ptrLayoutOpt : Option TypeLayout :=
+                    match isUnresolvedLayoutIdx bodyLayouts elemTy.layoutIdx with
+                    | false => LayoutTable.lookup bodyLayouts elemTy.layoutIdx
+                    | true => findTrustedLayoutForKind? bodyLocalDecls bodyLayouts elemTy.kind
+                  match ptrLayoutOpt with
+                  | .some l => Nat.beq l.size.bytes ptrBytes
+                  | .none => true
                 | _ => true
               match
                 Bool.and
@@ -6804,10 +6910,13 @@ def evalDirectRustIntrinsic?
                    | .some .constEvalSelect => MirStepNode.fail .ub
                    | .some rtKind =>
                      let rtTarget' :=
-                       withConstEvalSelectIntrinsicTypeArgs
-                         rtTarget
-                         tupleTyOpt
-                         (isPtrPointeeIntrinsicKind rtKind)
+                       match rtKind with
+                       | .atomicFence | .atomicSingleThreadFence => rtTarget
+                       | _ =>
+                         withConstEvalSelectIntrinsicTypeArgs
+                           rtTarget
+                           tupleTyOpt
+                           (isPtrPointeeIntrinsicKind rtKind)
                      evalInlineIntrinsicCall
                        rtKind
                        s

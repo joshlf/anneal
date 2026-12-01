@@ -5480,9 +5480,13 @@ known allocation.
 
 - `Retag` of a reference-typed place resolves the slice element `Ty`
   (`fatPtrElemTy?`) or the thin pointee `Ty` (`thinPtrPointeeTy?`) from the
-  place's type and sizes it with `tyByteSize`; an unknown size faults with
-  `.ub`. The pointer and length words of a fat pointer must have the target
-  pointer width (`layoutPointerBytes layouts`).
+  place's type and sizes it with `tyByteSize`. A null pointer or uninhabited
+  pointee/non-empty slice element faults with `.ub`; a non-null reference whose
+  element/pointee size is unknown or whose fat pointee is a custom dynamically
+  sized type other than a slice or `str` steps to `MirStepNode.unsupported`
+  rather than applying untyped bounds or faulting with `.ub`. The pointer and
+  length words of a fat pointer must have the target pointer width
+  (`layoutPointerBytes layouts`).
 - Into a global allocation, the referenced bytes must lie inside the allocation
   and the pointer must be aligned (`checkDerefAlign` and
   `checkGlobalAllocAlign`); `&mut` into an immutable allocation is accepted only
@@ -5491,8 +5495,7 @@ known allocation.
   only when its range is known to have `0` bytes and the pointer is non-null
   and aligned. This covers a provenance-free reference value (`Value.scalar`),
   whose address must be non-zero and a multiple of the pointee alignment.
-- A place whose type is unknown, is not a reference, or is a reference to a
-  dynamically sized type other than a slice or `str` keeps the untyped checks:
+- A place whose type is unknown or is not a reference keeps the untyped checks:
   the offset (plus the length word for fat pointers) must lie inside the
   global allocation, no alignment is derived, and neither `0`-byte exception
   applies.
@@ -5599,7 +5602,12 @@ def evalStmt
           | .some resolvedTy => .some resolvedTy
           | .none => placeTyOpt
       let checkGlobalRetag (ptrOrFatVal : Value) (ptrVal : ProvenancePtr) : MirStepNode :=
-        let targetOpt : Option (Option Ty × Nat × Option Nat) :=
+        let ptrNonNull : Bool :=
+          Bool.not
+            (Bool.and
+              (Nat.beq ptrVal.allocId 0)
+              (Nat.beq ptrVal.offsetBytes 0))
+        let targetOpt : Option (Option (Option Ty × Nat × Option Nat)) :=
           match ptrOrFatVal with
           | .aggregate 0 (.ptr _ pSz :: .scalar lenSc :: .nil) =>
             match Bool.and (Nat.beq pSz ptrBytes) (Nat.beq lenSc.sizeBytes ptrBytes) with
@@ -5614,14 +5622,22 @@ def evalStmt
                     | false => true
                     | true => Bool.not (tyResolvedIsUninhabited localDecls layouts elemTy)
                   match elemInhabitedOk, tyByteSize localDecls layouts elemTy with
+                  | false, _ => .none
                   | true, .some elemSz =>
                     .some
-                      (.some elemTy,
-                       Nat.mul lenSc.bits elemSz,
-                       .some (Nat.mul lenSc.bits elemSz))
-                  | _, _ => .none
-                | .none => .some (.none, lenSc.bits, .none)
-              | .none => .some (.none, lenSc.bits, .none)
+                      (.some
+                        (.some elemTy,
+                         Nat.mul lenSc.bits elemSz,
+                         .some (Nat.mul lenSc.bits elemSz)))
+                  | true, .none =>
+                    match ptrNonNull with
+                    | true => .some .none
+                    | false => .none
+                | .none =>
+                  match ptrNonNull with
+                  | true => .some .none
+                  | false => .none
+              | .none => .some (.some (.none, lenSc.bits, .none))
           | .ptr _ pSz =>
             match Nat.beq pSz ptrBytes with
             | false => .none
@@ -5634,15 +5650,20 @@ def evalStmt
                     Bool.not (tyResolvedIsUninhabited localDecls layouts pointeeTy),
                     tyByteSize localDecls layouts pointeeTy
                   with
+                  | false, _ => .none
                   | true, .some pointeeBytes =>
-                    .some (.some pointeeTy, pointeeBytes, .some pointeeBytes)
-                  | _, _ => .none
+                    .some (.some (.some pointeeTy, pointeeBytes, .some pointeeBytes))
+                  | true, .none =>
+                    match ptrNonNull with
+                    | true => .some .none
+                    | false => .none
                 | .none => .none
-              | .none => .some (.none, 0, .none)
+              | .none => .some (.some (.none, 0, .none))
           | _ => .none
         match targetOpt with
         | .none => MirStepNode.fail .ub
-        | .some (targetTyOpt, boundBytes, exactBytesOpt) =>
+        | .some .none => MirStepNode.unsupported
+        | .some (.some (targetTyOpt, boundBytes, exactBytesOpt)) =>
           let zeroBytesKnown : Bool :=
             match exactBytesOpt with
             | .some exactBytes => Nat.beq exactBytes 0
@@ -5733,36 +5754,35 @@ def evalStmt
           match val with
           | .ptr ptrVal sz => retagPtrVal ptrVal sz true
           | .scalar sc =>
-            let addrBits := wrapScalarBits sc.bits (scalarModulus ptrBytes)
-            let zeroSizedAlignedOk : Bool :=
-              match refPlaceTyOpt with
-              | .some refTy =>
-                match thinPtrPointeeTy? localDecls layouts refTy with
-                | .some pointeeTy =>
-                  match
-                    Bool.not (tyResolvedIsUninhabited localDecls layouts pointeeTy),
-                    tyByteSizeAndAlignAux localDecls layouts 8 pointeeTy
-                  with
-                  | true, .some (pointeeBytes, pointeeAlign) =>
-                    Bool.and
-                      (Nat.beq pointeeBytes 0)
-                      (match Nat.ble pointeeAlign 1 with
-                       | true => true
-                       | false => Nat.beq (Nat.mod addrBits pointeeAlign) 0)
-                  | _, _ => false
-                | .none => false
-              | .none => false
             match
               Bool.and
                 (Bool.and
                   (Nat.beq sc.sizeBytes ptrBytes)
                   (Nat.blt sc.bits (scalarModulus ptrBytes)))
-                (Bool.and
-                  (Bool.not (Nat.beq addrBits 0))
-                  zeroSizedAlignedOk)
+                (Bool.not (Nat.beq sc.bits 0))
             with
-            | true => MirStepNode.step (advanceStmt s locals')
             | false => MirStepNode.fail .ub
+            | true =>
+              match refPlaceTyOpt with
+              | .some refTy =>
+                match thinPtrPointeeTy? localDecls layouts refTy with
+                | .some pointeeTy =>
+                  match tyResolvedIsUninhabited localDecls layouts pointeeTy with
+                  | true => MirStepNode.fail .ub
+                  | false =>
+                    match tyByteSizeAndAlignAux localDecls layouts 8 pointeeTy with
+                    | .some (0, pointeeAlign) =>
+                      let alignedOk :=
+                        match Nat.ble pointeeAlign 1 with
+                        | true => true
+                        | false => Nat.beq (Nat.mod sc.bits pointeeAlign) 0
+                      match alignedOk with
+                      | true => MirStepNode.step (advanceStmt s locals')
+                      | false => MirStepNode.fail .ub
+                    | .some (.succ _, _) => MirStepNode.fail .ub
+                    | .none => MirStepNode.unsupported
+                | .none => MirStepNode.fail .ub
+              | .none => MirStepNode.fail .ub
           | .aggregate 0 (.ptr ptrVal pSz :: .scalar lenSc :: .nil) =>
             match Bool.and (Nat.beq pSz ptrBytes) (Nat.beq lenSc.sizeBytes ptrBytes) with
             | false => MirStepNode.fail .ub
