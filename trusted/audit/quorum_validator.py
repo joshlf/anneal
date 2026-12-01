@@ -62,6 +62,7 @@ sys.dont_write_bytecode = True
 # --------------------------------------------------------------------------
 
 MAX_EXPORT_BYTES = 1 << 31
+MAX_REQUEST_BYTES = 1 << 24
 # The deepest record of the format is
 # `{"inductive":{"recs":[{"rules":[{...}]}]}}` (depth 6).
 MAX_JSON_DEPTH = 8
@@ -87,8 +88,6 @@ _NAT_RE = re.compile(r"0|[1-9][0-9]*")
 _AUX_REC_RE = re.compile(r"rec_([1-9][0-9]{0,18})")
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 _ENCODED_SURROGATE_RE = re.compile(rb"\xed[\xa0-\xbf][\x80-\xbf]")
-_JSON_STRING_RE = re.compile(rb'"(?:[^"\\]|\\.)*"', re.DOTALL)
-_BRACKET_RE = re.compile(rb"[\[\]{}]")
 
 _RECORD_KINDS = ("meta", "in", "il", "ie", "axiom", "def", "opaque", "thm", "quot", "inductive")
 _NAME_CTORS = ("str", "num")
@@ -207,14 +206,32 @@ def _check_depth(raw: bytes) -> None:
     # Fewer opening brackets than the limit cannot nest deeper than it.
     if raw.count(b"{") + raw.count(b"[") <= MAX_JSON_DEPTH:
         return
-    depth = 0
-    for match in _BRACKET_RE.finditer(_JSON_STRING_RE.sub(b'""', raw)):
-        if match.group() in (b"{", b"["):
+    depth, i, n, in_string = 0, 0, len(raw), False
+    while i < n:
+        byte = raw[i]
+        if in_string:
+            if byte == 0x22:
+                in_string = False
+                i += 1
+            elif byte == 0x5C:
+                i += 2
+            else:
+                i += 1
+        elif byte == 0x22:
+            in_string = True
+            i += 1
+        elif byte in (0x7B, 0x5B):  # '{' or '['
             depth += 1
             if depth > MAX_JSON_DEPTH:
                 raise _Reject("nesting_too_deep", f"JSON nesting deeper than {MAX_JSON_DEPTH}")
-        else:
+            i += 1
+        elif byte in (0x7D, 0x5D):  # '}' or ']'
             depth -= 1
+            if depth < 0:
+                raise _Reject("invalid_json", "unbalanced closing bracket")
+            i += 1
+        else:
+            i += 1
 
 
 def _strict_object(pairs):
@@ -562,12 +579,13 @@ class _ExportValidator:
     def _mutual_decl(self, kind: str, fields: dict) -> None:
         name, peers = fields["name"], fields["all"]
         self._declare(name, kind)
-        if peers is None or name is None:
+        if peers is None:
             return
-        if name not in peers:
+        if not peers or (name is not None and name not in peers):
             self.err("decl_all_missing_self",
                      f"{kind} {self._show(name)}: `all` is empty or omits the declaration itself")
-        self.mutual.setdefault(name, (kind, tuple(peers), self.line))
+        if name is not None:
+            self.mutual.setdefault(name, (kind, tuple(peers), self.line))
 
     def _decl_def_(self, body) -> None:
         fields = self._fields(body, "def", _DEF)
@@ -627,9 +645,14 @@ class _ExportValidator:
 
         # Block-level metadata: one mutual block, one set of kernel flags.
         for t in types:
-            if block_known and t["all"] is not None and t["all"] != block:
-                self.err("inductive_all_mismatch",
-                         f"{self._show(t['name'])}: `all` differs from the block's types in block order")
+            if t["all"] is not None:
+                if block_known:
+                    if t["all"] != block:
+                        self.err("inductive_all_mismatch",
+                                 f"{self._show(t['name'])}: `all` differs from the block's types in block order")
+                elif not t["all"] or (t["name"] is not None and t["name"] not in t["all"]):
+                    self.err("inductive_all_mismatch",
+                             f"{self._show(t['name'])}: `all` is empty or omits the type itself")
             for field in ("levelParams", "numParams", "numNested", "isRec", "isReflexive"):
                 if None not in (t[field], first[field]) and t[field] != first[field]:
                     self.err("mutual_field_mismatch",
@@ -684,6 +707,7 @@ class _ExportValidator:
                      f"inductive block {label}: {len(recs)} recursors for {len(types)} types "
                      f"and numNested = {nested}")
         type_by_name = {t["name"]: t for t in types if t["name"] is not None}
+        expected_minors = next((r["numMinors"] for r in recs if r["numMinors"] is not None), None)
         seen_roles: set = set()
         for r in recs:
             rname, role = r["name"], None
@@ -703,8 +727,12 @@ class _ExportValidator:
                 if role is not None and role in seen_roles:
                     self.err("duplicate_recursor", f"{shown}: recursor appears twice")
                 seen_roles.add(role)
-            if block_known and r["all"] is not None and r["all"] != block:
-                self.err("recursor_all_mismatch", f"{shown}: `all` differs from the block's types")
+            if r["all"] is not None:
+                if block_known:
+                    if r["all"] != block:
+                        self.err("recursor_all_mismatch", f"{shown}: `all` differs from the block's types")
+                elif not r["all"]:
+                    self.err("recursor_all_mismatch", f"{shown}: `all` is empty")
             lps, block_lps = r["levelParams"], first["levelParams"]
             if None not in (lps, block_lps) and lps != block_lps and lps[1:] != block_lps:
                 self.err("recursor_level_params_mismatch",
@@ -719,7 +747,13 @@ class _ExportValidator:
                 self.err("recursor_num_minors_mismatch",
                          f"{shown}: numMinors {r['numMinors']} does not cover the block's "
                          f"{total_ctors} constructors")
+            if expected_minors is not None and r["numMinors"] is not None and r["numMinors"] != expected_minors:
+                self.err("recursor_num_minors_mismatch",
+                         f"{shown}: numMinors {r['numMinors']} differs from other recursors in the block")
             rules = r["rules"]
+            if rules is not None and r["numMinors"] is not None and len(rules) > r["numMinors"]:
+                self.err("recursor_num_minors_mismatch",
+                         f"{shown}: {len(rules)} reduction rules exceed numMinors {r['numMinors']}")
             rule_ctors = None if rules is None else [rule["ctor"] for rule in rules]
             if role is not None and role[0] == "primary":
                 parent = type_by_name[role[1]]
@@ -742,9 +776,10 @@ class _ExportValidator:
                 self.err("duplicate_rule_constructor", f"{shown}: two rules for one constructor")
             if r["k"]:
                 only = ctor_by_name.get(first["ctors"][0]) if first["ctors"] and len(first["ctors"]) == 1 else None
-                if len(types) != 1 or nested != 0 or only is None or only["numFields"] != 0:
+                if (len(types) != 1 or nested != 0 or first["isRec"] is True
+                        or only is None or only["numFields"] != 0):
                     self.err("invalid_k_flag",
-                             f"{shown}: k requires a single non-nested type with one field-less constructor")
+                             f"{shown}: k requires a single non-nested, non-recursive type with one field-less constructor")
         for t in types:
             if t["name"] is not None and recs and ("primary", t["name"]) not in seen_roles:
                 self.err("missing_primary_recursor", f"{self._show(t['name'])} has no <T>.rec in the block")
@@ -752,13 +787,20 @@ class _ExportValidator:
     def finish(self) -> None:
         if self.records == 0:
             return
+        # Lean allows `def` (e.g. a `Prop`-valued def/instance) and `thm` in one mutual block;
+        # `opaque` only pairs with `opaque`.
+        mutual_compat = {
+            "def": frozenset({"def", "thm"}),
+            "thm": frozenset({"def", "thm"}),
+            "opaque": frozenset({"opaque"}),
+        }
         for name, (kind, peers, line) in self.mutual.items():
             for peer in peers:
                 if peer == name:
                     continue
                 if peer in self.mutual:
                     peer_kind, peer_all, _ = self.mutual[peer]
-                    if peer_kind != kind:
+                    if peer_kind not in mutual_compat[kind]:
                         self.err("decl_all_kind_mismatch",
                                  f"{kind} {self._show(name)}: mutual peer {self._show(peer)} is a {peer_kind}",
                                  line)
@@ -766,7 +808,7 @@ class _ExportValidator:
                         self.err("decl_all_peer_mismatch",
                                  f"{kind} {self._show(name)}: mutual peer {self._show(peer)} "
                                  f"has a different `all`", line)
-                elif peer in self.decls:
+                elif peer in self.decls and self.decls[peer][0] not in mutual_compat[kind]:
                     self.err("decl_all_kind_mismatch",
                              f"{kind} {self._show(name)}: mutual peer {self._show(peer)} "
                              f"is a {self.decls[peer][0]}", line)
@@ -941,7 +983,8 @@ def validate_ndjson_file(path, *, allow_unsafe: bool = False) -> dict:
 # --------------------------------------------------------------------------
 
 _PRIVATE_PROOF_RE = re.compile(
-    r"_private\.([^\s.]{1,128}(?:\.[^\s.]{1,128}){0,31}?)\.0\.([^\s]{0,512}?_proof_[0-9]{1,9})")
+    r"_private\.([^\s.`'\"()\[\]{},;:]{1,128}(?:\.[^\s.`'\"()\[\]{},;:]{1,128}){0,31}?)"
+    r"\.0\.([^\s`'\"()\[\]{},;:]{0,512}?_proof_[0-9]{1,9})")
 
 
 def classify_omega_comparator_divergence(text) -> dict | None:
@@ -995,7 +1038,10 @@ def stat_of(pid):
     try:
         with open("/proc/%d/stat" % pid, "rb") as handle:
             raw = handle.read()
-        fields = raw[raw.rfind(b")") + 2:].split()
+        rparen = raw.rfind(b")")
+        if rparen < 0:
+            return None
+        fields = raw[rparen + 2:].split()
         return fields[0].decode("ascii"), int(fields[1]), int(fields[2]), int(fields[3])
     except (OSError, IndexError, ValueError):
         return None
@@ -1053,7 +1099,9 @@ def main():
               "timed_out": False, "leftover_processes": -1, "killed_processes": 0, "error": None}
 
     def emit():
-        os.write(1, json.dumps(report, separators=(",", ":")).encode("ascii")[:4096])
+        payload = memoryview(json.dumps(report, separators=(",", ":")).encode("ascii")[:4096])
+        while payload:
+            payload = payload[os.write(1, payload):]
         return 0
 
     try:
@@ -1069,11 +1117,11 @@ def main():
     except Exception:
         report["error"] = "checker_supervision_unavailable"
         return emit()
-    out_fd, err_fd = spec["stdout_fd"], spec["stderr_fd"]
+    out_fd, err_fd, bin_fd = spec["stdout_fd"], spec["stderr_fd"], spec["binary_fd"]
     try:
         child = subprocess.Popen(
             spec["argv"], cwd=spec["cwd"], env=spec["env"], stdin=subprocess.DEVNULL,
-            stdout=out_fd, stderr=err_fd, pass_fds=(spec["binary_fd"],),
+            stdout=out_fd, stderr=err_fd, pass_fds=(bin_fd,),
             start_new_session=True, close_fds=True)
     except OSError as error:
         report["error"] = "spawn_failed:" + (error.strerror or "error")
@@ -1082,6 +1130,7 @@ def main():
     finally:
         os.close(out_fd)
         os.close(err_fd)
+        os.close(bin_fd)
     try:
         code = child.wait(timeout=spec["timeout"])
         if code < 0:
@@ -1102,7 +1151,10 @@ def _proc_stat(pid: int):
     try:
         with open(f"/proc/{pid}/stat", "rb") as handle:
             raw = handle.read()
-        fields = raw[raw.rfind(b")") + 2:].split()
+        rparen = raw.rfind(b")")
+        if rparen < 0:
+            return None
+        fields = raw[rparen + 2:].split()
         return fields[0].decode("ascii"), int(fields[1]), int(fields[2]), int(fields[3])
     except (OSError, IndexError, ValueError):
         return None
@@ -1142,7 +1194,7 @@ def _kill_process_tree(root_pid: int, rounds: int = 500) -> None:
             if pid not in descendants:
                 descendants.add(pid)
                 pending.extend(children.get(pid, []))
-        groups = {g for pid in descendants for g in table[pid][2:4]} - protected_groups
+        groups = ({root_pid} | {g for pid in descendants for g in table[pid][2:4]}) - protected_groups
         targets = [pid for pid, info in table.items()
                    if pid not in (own_pid, root_pid, 1) and info[0] != "Z"
                    and (pid in descendants or info[2] in groups or info[3] in groups)]
@@ -1277,18 +1329,26 @@ def _run_supervised(binary_fd: int, args: list[str], work_dir: str, timeout_sec:
             return result
         report = None
         if not streams["report"].truncated:
-            with contextlib.suppress(ValueError):
-                report = json.loads(bytes(streams["report"].data).decode("ascii"))
+            with contextlib.suppress(ValueError, _Reject):
+                report = json.loads(bytes(streams["report"].data).decode("ascii"),
+                                    object_pairs_hook=_strict_object, parse_constant=_reject_constant)
         keys = {"token", "exit_code", "signal", "timed_out", "leftover_processes",
                 "killed_processes", "error"}
+        status_consistent = (
+            type(report) is dict
+            and (report.get("error") is not None
+                 or report.get("timed_out") is True
+                 or (report.get("exit_code") is None) != (report.get("signal") is None))
+        )
         if (proc.returncode != 0 or type(report) is not dict or set(report) != keys
                 or type(report["token"]) is not str
                 or not hmac.compare_digest(report["token"], token)
                 or type(report["timed_out"]) is not bool
                 or type(report["leftover_processes"]) is not int
-                or type(report["killed_processes"]) is not int
+                or type(report["killed_processes"]) is not int or report["killed_processes"] < 0
                 or not (report["error"] is None or type(report["error"]) is str)
-                or any(not (report[k] is None or type(report[k]) is int) for k in ("exit_code", "signal"))):
+                or any(not (report[k] is None or type(report[k]) is int) for k in ("exit_code", "signal"))
+                or not status_consistent):
             _kill_by_cwd(work_dir)
             result["errors"].append(
                 f"checker_supervisor_failed:no_authenticated_report(exit={proc.returncode})")
@@ -1392,16 +1452,17 @@ class _ReadOnlyDir:
 
 
 class _PinnedBinary:
-    """One roster entry: a descriptor opened once, its digest and its mode."""
+    """One roster entry: a descriptor opened once, its inode, digest and mode."""
 
     def __init__(self, name: str, kind: str, path: str, pinned_sha256: str):
         self.name, self.kind, self.path, self.pinned_sha256 = name, kind, path, pinned_sha256
         self.fd, st = _open_pinned(path, binary=True)
+        self.file_id = (st.st_dev, st.st_ino)
         self.mode = stat.S_IMODE(st.st_mode)
         self.sha256 = _sha256_fd(self.fd)
 
     def changed(self) -> str | None:
-        """Why the pinned inode no longer is what was verified, or `None`."""
+        """Why the pinned inode or its canonical path no longer is what was verified, or `None`."""
         st = os.fstat(self.fd)
         if not stat.S_ISREG(st.st_mode):
             return "not_regular"
@@ -1409,6 +1470,14 @@ class _PinnedBinary:
             return f"mode={stat.S_IMODE(st.st_mode):o}"
         if _sha256_fd(self.fd) != self.sha256:
             return "content"
+        try:
+            path_st = verify_canonical_binary(self.path)
+        except QuorumError as error:
+            return f"path_{error.code}"
+        if (path_st.st_dev, path_st.st_ino) != self.file_id:
+            return "path_replaced"
+        if stat.S_IMODE(path_st.st_mode) != self.mode:
+            return f"mode={stat.S_IMODE(path_st.st_mode):o}"
         return None
 
     def close(self) -> None:
@@ -1479,13 +1548,13 @@ def run_quorum(export_path, checkers, *, required_kinds=None, allow_unsafe: bool
     # 2. The roster: known, distinct kinds and names, and independent binaries.
     if overridden:
         if (type(required_kinds) not in (list, tuple) or not required_kinds
-                or any(k not in KNOWN_KINDS for k in required_kinds)
+                or any(type(k) is not str or k not in KNOWN_KINDS for k in required_kinds)
                 or len(set(required_kinds)) != len(required_kinds)):
             errors.append("invalid_required_kinds")
             return report
         report["requiredKinds"] = list(required_kinds)
     if (type(permitted_axioms) not in (list, tuple)
-            or any(type(a) is not str or not a for a in permitted_axioms)):
+            or any(type(a) is not str or not a or "\x00" in a for a in permitted_axioms)):
         errors.append("invalid_permitted_axioms")
         return report
     if type(checkers) not in (list, tuple):
@@ -1561,7 +1630,7 @@ def run_quorum(export_path, checkers, *, required_kinds=None, allow_unsafe: bool
             with contextlib.ExitStack() as run:
                 work_dir = run.enter_context(tempfile.TemporaryDirectory(prefix="anneal-quorum-work-"))
                 run.callback(_make_removable, work_dir)
-                config = None
+                config, config_dir = None, None
                 if pinned.kind == "nanoda_bin":
                     settings = {
                         "export_file_path": snapshot.path, "use_stdin": False, "num_threads": 1,
@@ -1589,13 +1658,19 @@ def run_quorum(export_path, checkers, *, required_kinds=None, allow_unsafe: bool
                         modified.add(other.name)
                         entry_report["errors"].append(
                             f"checker_modified_quorum_binaries:{other.name[:64]}:{drift}")
-                # The snapshot is judged before the working directory is
-                # removed: a hard link parked there still counts in `st_nlink`.
+                # The snapshot (and nanoda config, if any) is judged before the
+                # working directory is removed: a hard link parked there still
+                # counts in `st_nlink`.
                 damage = snapshot.problems()
                 if damage:
                     entry_report["errors"].append("checker_tampered_snapshot:" + ",".join(damage)[:200])
                     snapshot = _ReadOnlyDir("anneal-quorum-snap-", "export.ndjson", data)
                     snapshots.append(snapshot)
+                if config_dir is not None:
+                    config_damage = config_dir.problems()
+                    if config_damage:
+                        entry_report["errors"].append(
+                            "checker_tampered_config:" + ",".join(config_damage)[:200])
             if any(e.startswith("checker_supervisor_failed:") for e in entry_report["errors"]):
                 uncontained = pinned.name
             rejected = entry_report["exitCode"] != 0
@@ -1649,15 +1724,72 @@ def run_quorum_request(request) -> dict:
         raise QuorumRequestError(str(error)) from error
 
 
-def load_request(path) -> dict:
-    """Read a request file as strict JSON (no duplicate keys, no non-finite
-    numbers); raises `QuorumRequestError`."""
+def _open_regular_request(path) -> tuple[int, os.stat_result]:
+    """Open a request path without following symlinks or blocking on a FIFO."""
     try:
-        with open(path, "rb") as handle:
-            raw = handle.read(1 << 24)
-        return json.loads(raw.decode("utf-8", "strict"), object_pairs_hook=_strict_object,
-                          parse_constant=_reject_constant)
-    except (OSError, ValueError, _Reject, RecursionError) as error:
+        path_str = os.fspath(path)
+    except TypeError as error:
+        raise QuorumError("non_canonical_path", f"not a path: {path!r}") from error
+    if not isinstance(path_str, str) or not path_str or "\x00" in path_str:
+        raise QuorumError("non_canonical_path", f"invalid path: {path!r}")
+    if path_str.startswith("/"):
+        return _open_pinned(path_str, binary=False)
+    parts = path_str.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        raise QuorumError("non_canonical_path", f"non-canonical relative path: {path_str}")
+    current, st = "", None
+    for position, part in enumerate(parts):
+        current = part if position == 0 else current + "/" + part
+        try:
+            st = os.lstat(current)
+        except OSError as error:
+            raise QuorumError("path_not_found", f"cannot inspect {current}: {error.strerror}") from error
+        if stat.S_ISLNK(st.st_mode):
+            raise QuorumError("symlink_component", f"symlink in path: {current}")
+        if position < len(parts) - 1 and not stat.S_ISDIR(st.st_mode):
+            raise QuorumError("non_directory_component", f"not a directory: {current}")
+    if st is None or not stat.S_ISREG(st.st_mode):
+        raise QuorumError("not_regular_file", f"not a regular file: {path_str}")
+    try:
+        fd = os.open(path_str, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as error:
+        raise QuorumError("cannot_open", f"cannot open {path_str}: {error.strerror}") from error
+    try:
+        opened = os.fstat(fd)
+        if not stat.S_ISREG(opened.st_mode) or (opened.st_dev, opened.st_ino) != (st.st_dev, st.st_ino):
+            raise QuorumError("file_changed_during_open", f"file changed while opening: {path_str}")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd, opened
+
+
+def load_request(path) -> dict:
+    """Read a request file as strict JSON (non-symlink regular file, no FIFO
+    hang, bounded size, no NUL or lone surrogates, no duplicate keys, no
+    non-finite numbers); raises `QuorumRequestError`."""
+    try:
+        fd, st = _open_regular_request(path)
+        try:
+            if st.st_size > MAX_REQUEST_BYTES:
+                raise QuorumRequestError(f"quorum request exceeds {MAX_REQUEST_BYTES} bytes")
+            raw = _read_all(fd, MAX_REQUEST_BYTES)
+        finally:
+            os.close(fd)
+        if b"\x00" in raw:
+            raise QuorumRequestError("quorum request contains a NUL byte")
+        if _ENCODED_SURROGATE_RE.search(raw):
+            raise QuorumRequestError("quorum request contains a UTF-8-encoded surrogate")
+        if b"\\u" in raw:
+            _scan_unicode_escapes(raw)
+        obj = json.loads(raw.decode("utf-8", "strict"), object_pairs_hook=_strict_object,
+                         parse_constant=_reject_constant)
+        if type(obj) is not dict:
+            raise QuorumRequestError("quorum request must be a JSON object")
+        return obj
+    except QuorumRequestError:
+        raise
+    except (OSError, ValueError, QuorumError, _Reject, RecursionError) as error:
         raise QuorumRequestError(f"cannot read quorum request: {error}") from error
 
 
@@ -1997,20 +2129,36 @@ def _self_test_ndjson(t: _SelfTest) -> None:
     t.rejects("duplicate level parameter", edited("f", setter("levelParams", [1, 1])), "duplicate_name_in_list")
 
     # `all` on definitions, theorems and opaques (`con-leche#640`, `b3998526`).
-    f_id, g_id, thm_id = base.names[("f",)], base.names[("g",)], base.names[("thm",)]
+    f_id, g_id, h_id, thm_id, opq_id = (base.names[("f",)], base.names[("g",)], base.names[("h",)],
+                                        base.names[("thm",)], base.names[("opq",)])
     t.rejects("missing all is reported next to another error",
               edited("f", lambda body: (body.pop("all"), body.update(safety="total"))),
               "missing_key", "unknown_safety")
     t.rejects("bad all is reported next to another error",
               edited("f", lambda body: body.update(all="f", hints=7)), "wrong_type", "unknown_hints")
+    t.rejects("empty all is not suppressed when name is anonymous",
+              edited("thm", lambda body: body.update(name=0, all=[])),
+              "anonymous_name", "decl_all_missing_self")
     for label in ("thm", "opq"):
         t.rejects(f"{label} without all", edited(label, setter("all", _MISSING)), "missing_key")
     t.rejects("all omits the declaration", edited("f", setter("all", [g_id])), "decl_all_missing_self")
     t.rejects("empty all", edited("thm", setter("all", [])), "decl_all_missing_self")
     t.rejects("mutual peers disagree on all", edited("g", setter("all", [g_id, f_id])), "decl_all_peer_mismatch")
-    t.rejects("mutual peer of another kind", edited("f", setter("all", [f_id, thm_id])), "decl_all_kind_mismatch")
-    t.rejects("mutual peer is an inductive type", edited("h", setter("all", [base.names[("h",)], base.names[("Nat",)]])),
+    t.rejects("mutual def/thm peers with mismatched all", edited("thm", setter("all", [thm_id, h_id])),
+              "decl_all_peer_mismatch")
+    t.rejects("mutual peer of incompatible kind (opaque + thm)",
+              edited("opq", setter("all", [opq_id, thm_id])), "decl_all_kind_mismatch")
+    t.rejects("mutual peer is an inductive type", edited("h", setter("all", [h_id, base.names[("Nat",)]])),
               "decl_all_kind_mismatch")
+    # Valid mutual `def` + `thm` block sharing `all` (Lean 4 allows `Prop`-valued mutual defs/theorems).
+    m_def, m_thm = next_name, next_name + 1
+    t.accepts("valid mutual def + thm block", appended(
+        b'{"in":%d,"str":{"pre":0,"str":"mutDef"}}' % m_def,
+        b'{"in":%d,"str":{"pre":0,"str":"mutThm"}}' % m_thm,
+        b'{"def":{"name":%d,"levelParams":[],"type":0,"value":0,"hints":"abbrev","safety":"safe","all":[%d,%d]}}'
+        % (m_def, m_def, m_thm),
+        b'{"thm":{"name":%d,"levelParams":[],"type":0,"value":0,"all":[%d,%d]}}'
+        % (m_thm, m_def, m_thm)))
 
     # Inductive blocks (`con-leche#640`, `b3998526`, and beyond).
     a_id, b_id = base.names[("A",)], base.names[("B",)]
@@ -2018,6 +2166,12 @@ def _self_test_ndjson(t: _SelfTest) -> None:
     t.rejects("recursor without all", edited("nat", setter("recs.0.all", _MISSING)), "missing_key")
     t.rejects("type all out of block order", edited("mutual", setter("types.1.all", [b_id, a_id])),
               "inductive_all_mismatch")
+    t.rejects("type/recursor empty all not suppressed when block name is invalid",
+              edited("mutual", lambda body: (
+                  body["types"][0].update(name=0),
+                  body["types"][1].update(all=[]),
+                  body["recs"][0].update(all=[]))),
+              "anonymous_name", "inductive_all_mismatch", "recursor_all_mismatch")
     t.rejects("recursor all differs", edited("mutual", setter("recs.0.all", [a_id])), "recursor_all_mismatch")
     for field, value in (("levelParams", [1]), ("numParams", 1), ("numNested", 1), ("isRec", False),
                          ("isReflexive", True)):
@@ -2065,6 +2219,13 @@ def _self_test_ndjson(t: _SelfTest) -> None:
               "recursor_num_minors_mismatch")
     t.rejects("nested recursor numMinors below the block", edited("nested", setter("recs.1.numMinors", 0)),
               "recursor_num_minors_mismatch")
+    t.rejects("nested recursors disagree on numMinors", edited("nested", setter("recs.1.numMinors", 4)),
+              "recursor_num_minors_mismatch")
+    t.rejects("recursor rules exceed numMinors",
+              edited("nested", lambda body: (
+                  body["recs"][0].update(numMinors=1),
+                  body["recs"][1].update(numMinors=1))),
+              "recursor_num_minors_mismatch")
     t.rejects("primary recursor numIndices", edited("nat", setter("recs.0.numIndices", 1)),
               "recursor_num_indices_mismatch")
     t.rejects("rules out of constructor order", edited("nat", lambda body: body["recs"][0]["rules"].reverse()),
@@ -2079,6 +2240,7 @@ def _self_test_ndjson(t: _SelfTest) -> None:
     t.rejects("k on a two-constructor type", edited("nat", setter("recs.0.k", True)), "invalid_k_flag")
     t.rejects("k on a mutual block", edited("mutual", setter("recs.0.k", True)), "invalid_k_flag")
     t.rejects("k with a constructor field", edited("klike", setter("ctors.0.numFields", 1)), "invalid_k_flag")
+    t.rejects("k on a recursive type", edited("klike", setter("types.0.isRec", True)), "invalid_k_flag")
 
     # Quotients: canonical names, each kind once.
     t.rejects("quot kind under another name", edited("quot_ctor", setter("kind", "lift")),
@@ -2161,8 +2323,13 @@ def _self_test_classifier(t: _SelfTest) -> None:
     same = ("declaration mismatch: `_private.Lib.Arith.0.Lib.bound._proof_1` vs "
             "`_private.Lib.Arith.0.Lib.bound._proof_2`")
     t.check(classify_omega_comparator_divergence(same) is None, "same-module names are not a divergence")
-    for text in ("", "kernel type mismatch", "_private.Lib.0.x and _private.App.0.y", None, b"bytes"):
+    for text in ("", "kernel type mismatch", "_private.Lib.0.x and _private.App.0.y",
+                 "(_private.ModA.0.x,_private.ModB.0.y._proof_1)", None, b"bytes"):
         t.check(classify_omega_comparator_divergence(text) is None, "unrelated output", text)
+    comma_cross = "(_private.ModA.0.x._proof_1,_private.ModB.0.x._proof_1)"
+    comma_hint = classify_omega_comparator_divergence(comma_cross)
+    t.check(comma_hint is not None and comma_hint["modules"] == ["ModA", "ModB"],
+            "comma-separated cross-module omega divergence", comma_hint)
 
 
 def _gone(pid: int) -> bool:
@@ -2230,10 +2397,19 @@ def _self_test_quorum(t: _SelfTest, scratch: str) -> None:
         "      and config['use_stdin'] is False and stat.S_IMODE(holder.st_mode) == 0o500\n"
         "      and stat.S_IMODE(os.stat(sys.argv[1]).st_mode) == 0o400\n"
         "      and os.path.isfile(config['export_file_path'])\n"
-        "      and config['permitted_axioms'] == ['propext', 'Classical.choice', 'Quot.sound'])\n"
+        "      and config['permitted_axioms'] == ['propext', 'Classical.choice', 'Quot.sound']\n"
+        "      and dict(os.environ) == {'PATH': '/usr/bin:/bin', 'LC_ALL': 'C', 'LANG': 'C'})\n"
         "sys.exit(0 if ok else 7)\n")
     checkers = roster(probe, probe, probe) + [{"name": "nanoda", "kind": "nanoda_bin", **binary(nanoda, python=True)}]
-    report = run(checkers)
+    saved_canary = os.environ.get("ANNEAL_CANARY_ENV")
+    os.environ["ANNEAL_CANARY_ENV"] = "leak"
+    try:
+        report = run(checkers)
+    finally:
+        if saved_canary is None:
+            os.environ.pop("ANNEAL_CANARY_ENV", None)
+        else:
+            os.environ["ANNEAL_CANARY_ENV"] = saved_canary
     t.check(report["accepted"] and report["checkersRun"] == 4 and report["exportSha256"] == good_sha
             and not report["requiredKindsOverridden"], "unanimous quorum", report)
     outputs = {c["name"]: c["stdout"].splitlines() for c in report["checkers"]}
@@ -2249,7 +2425,9 @@ def _self_test_quorum(t: _SelfTest, scratch: str) -> None:
             and not any(os.path.lexists(p) for p in cwds + [snapshot]),
             "independent working directories, removed afterwards", cwds)
     environment = {line.split("=", 1)[0] for line in outputs["ron"][2:]}
-    t.check(environment <= {"PATH", "LC_ALL", "LANG", "PWD", "OLDPWD", "_"} and "PATH=/usr/bin:/bin" in outputs["ron"],
+    t.check(environment <= {"PATH", "LC_ALL", "LANG", "PWD", "OLDPWD", "SHLVL", "_"}
+            and "ANNEAL_CANARY_ENV" not in environment
+            and "PATH=/usr/bin:/bin" in outputs["ron"],
             "clean checker environment", outputs["ron"])
 
     # A rejecting checker fails the quorum; the `lean4#16909` hint is attached
@@ -2329,7 +2507,9 @@ def _self_test_quorum(t: _SelfTest, scratch: str) -> None:
     admission("relative binary path", [base[0], base[1], {**base[2], "path": "checker"}],
               "checker_binary_rejected:lean:non_canonical_path")
     admission("invalid required_kinds", base, "invalid_required_kinds", required_kinds=["con-ron", "con-ron"])
+    admission("unhashable required_kinds entry", base, "invalid_required_kinds", required_kinds=[{}])
     admission("unknown required kind", base, "invalid_required_kinds", required_kinds=["lean4checker"])
+    admission("NUL in permitted_axioms", base, "invalid_permitted_axioms", permitted_axioms=["prop\x00ext"])
     admission("required optional kind is missing", base, "missing_required_checker:nanoda_bin",
               required_kinds=list(KNOWN_KINDS))
     report = run(roster()[:1], required_kinds=("con-ron",))
@@ -2363,9 +2543,13 @@ def _self_test_quorum(t: _SelfTest, scratch: str) -> None:
                 and by_name["lean"]["accepted"] and by_name["lean"]["exitCode"] == 0,
                 f"snapshot tamper ({label}) is charged and repaired", report["checkers"])
 
-    # Binary integrity: content and mode, before and after every checker.
-    for label, attack, drift in (("rewrite", "printf '#!/bin/sh\\nexit 0\\n# forged\\n' > {victim}\n", "content"),
-                                 ("chmod", "chmod 755 {victim}\n", "mode=755")):
+    # Binary integrity: content, mode, and unlink+replace, before and after every checker.
+    for label, attack, drift in (
+            ("rewrite", "printf '#!/bin/sh\\nexit 0\\n# forged\\n' > {victim}\n", "content"),
+            ("chmod", "chmod 755 {victim}\n", "mode=755"),
+            ("unlink and replace",
+             "rm -f {victim} && printf '#!/bin/sh\\nexit 0\\n' > {victim} && chmod 700 {victim}\n",
+             "path_replaced")):
         checkers = roster()
         checkers[0] = {**checkers[0], **binary(attack.format(victim=checkers[2]["path"]) + "exit 0\n")}
         report = run(checkers)
@@ -2376,6 +2560,13 @@ def _self_test_quorum(t: _SelfTest, scratch: str) -> None:
                 and by_name["lean"]["errors"] == [f"checker_binary_modified_since_verification:{drift}"]
                 and not by_name["lean"]["ran"] and report["checkersRun"] == 2,
                 f"binary {label} tamper is charged and the binary is refused", report["checkers"])
+
+    # `nanoda_bin` config integrity: tampering with config.json is caught before cleanup.
+    nanoda_tamper = 'chmod 444 "$1"\nexit 0\n'
+    report = run(roster() + [{"name": "nanoda", "kind": "nanoda_bin", **binary(nanoda_tamper)}])
+    by_name = {c["name"]: c for c in report["checkers"]}
+    t.check(not report["accepted"] and has(by_name["nanoda"]["errors"], "checker_tampered_config:file_mode=444"),
+            "nanoda config tamper is rejected", report["checkers"])
 
     # Containment: a daemon in its own session is killed and reaped.
     pid_file = os.path.join(scratch, "daemon.pid")
@@ -2466,13 +2657,28 @@ def _self_test_quorum(t: _SelfTest, scratch: str) -> None:
     with open(request_path, "w", encoding="utf-8") as handle:
         json.dump(request, handle)
     t.check(load_request(request_path) == request, "request file")
-    with open(request_path, "w", encoding="utf-8") as handle:
-        handle.write('{"export": "a", "export": "b", "checkers": []}')
-    try:
-        load_request(request_path)
-        t.check(False, "request with a duplicate key accepted")
-    except QuorumRequestError:
-        t.check(True, "request with a duplicate key")
+    req_link, req_fifo = os.path.join(scratch, "req-link.json"), os.path.join(scratch, "req-fifo.json")
+    os.symlink(request_path, req_link)
+    os.mkfifo(req_fifo)
+    for bad_label, bad_path in (("symlinked request", req_link), ("FIFO request", req_fifo),
+                                ("directory request", scratch)):
+        started = time.monotonic()
+        try:
+            load_request(bad_path)
+            t.check(False, f"{bad_label} accepted")
+        except QuorumRequestError:
+            t.check(time.monotonic() - started < 5, bad_label)
+    for bad_label, raw_text in (
+            ("duplicate key", '{"export": "a", "export": "b", "checkers": []}'),
+            ("lone surrogate", '{"export": "\\ud800", "checkers": []}'),
+            ("top-level array", "[]")):
+        with open(request_path, "w", encoding="utf-8") as handle:
+            handle.write(raw_text)
+        try:
+            load_request(request_path)
+            t.check(False, f"request with {bad_label} accepted")
+        except QuorumRequestError:
+            t.check(True, f"request with {bad_label}")
 
 
 def self_test() -> int:

@@ -101,12 +101,133 @@ inductive Ep1Vec (α : Type) : Nat → Type where
   | cons : α → Ep1Vec α n → Ep1Vec α (n + 1)
 "
 
-/-- The type is declared by a macro, so its name carries macro scopes and its recursor is
-`Name.str <scoped name> "rec"`, which `++` would not produce. -/
-private def hygienicSrc : String := "prelude
+/-- Builds `Ep1Hygienic.olean` through the real Lean kernel (`addDeclCore`) with a genuine
+macro-scoped hygienic nested inductive (`Lean.addMacroScope `Ep1Hygienic `Ep1HygType 1`), so
+`indName ++ `rec != Name.str indName "rec"` and `indName ++ `rec_1 != Name.str indName "rec_1"`,
+without emitting a `Lean.Syntax`-referencing macro expander into the audited module. -/
+private def buildHygienicModule (leanBin sysroot : String) (tmp clean : System.FilePath) : IO Unit := do
+  IO.FS.createDirAll clean
+  let script := tmp / "BuildEp1Hygienic.lean"
+  let outPath := clean / "Ep1Hygienic.olean"
+  let code : String :=
+    "import Lean\n" ++
+    "open Lean\n" ++
+    "def main (args : List String) : IO Unit := do\n" ++
+    "  let [sysroot, outPath] := args | throw <| IO.userError \"usage\"\n" ++
+    "  searchPathRef.set [System.FilePath.mk sysroot / \"lib\" / \"lean\"]\n" ++
+    "  let env ← importModules #[{ module := `Init }] {} (trustLevel := 0) (plugins := #[])\n" ++
+    "    (loadExts := false) (level := .private)\n" ++
+    "  let indName := Lean.addMacroScope `Ep1Hygienic `Ep1HygType 1\n" ++
+    "  let ctorMk := Name.str indName \"mk\"\n" ++
+    "  let ctorNode := Name.str indName \"node\"\n" ++
+    "  if indName ++ `rec == Name.str indName \"rec\" || indName ++ `rec_1 == Name.str indName \"rec_1\" then\n" ++
+    "    throw <| IO.userError \"fixture drift: expected hygienic macro-scoped inductive name\"\n" ++
+    "  let listTy := mkApp (mkConst ``List [Level.zero]) (mkConst indName)\n" ++
+    "  let decl := Declaration.inductDecl [] 0 [{\n" ++
+    "    name := indName\n" ++
+    "    type := mkSort Level.one\n" ++
+    "    ctors := [\n" ++
+    "      { name := ctorMk, type := mkConst indName },\n" ++
+    "      { name := ctorNode, type := mkForall `kids .default listTy (mkConst indName) }\n" ++
+    "    ]\n" ++
+    "  }] false\n" ++
+    "  let kenv ← match env.toKernelEnv.addDeclCore 0 0 decl none with\n" ++
+    "    | .ok e => pure e\n" ++
+    "    | .error _ => throw <| IO.userError \"kernel rejected hygienic inductive\"\n" ++
+    "  let constants := kenv.constants.foldStage2 (fun cs _ c => cs.push c) #[]\n" ++
+    "  if !constants.any (·.name == indName) ||\n" ++
+    "     !constants.any (·.name == Name.str indName \"rec\") ||\n" ++
+    "     !constants.any (·.name == Name.str indName \"rec_1\") then\n" ++
+    "    throw <| IO.userError \"expected hygienic inductive and its primary/auxiliary recursors\"\n" ++
+    "  let modData : ModuleData := {\n" ++
+    "    isModule := false\n" ++
+    "    imports := #[{ module := `Init }]\n" ++
+    "    constNames := constants.map (·.name)\n" ++
+    "    constants := constants\n" ++
+    "    extraConstNames := #[]\n" ++
+    "    entries := #[]\n" ++
+    "  }\n" ++
+    "  saveModuleData (System.FilePath.mk outPath) `Ep1Hygienic modData\n"
+  IO.FS.writeFile script code
+  let out ← IO.Process.output {
+    cmd := leanBin
+    args := #["--run", script.toString, sysroot, outPath.toString] }
+  if out.exitCode != 0 then
+    throw <| IO.userError s!"BuildEp1Hygienic failed:\n{out.stdout}\n{out.stderr}"
+
+private def letAndReducibleIndSrc : String := "prelude
 import Init
-macro \"ep1_declare_hygienic_type\" : command => `(inductive Ep1HygType : Type)
-ep1_declare_hygienic_type
+abbrev ep1ConstNat (_ : Type) : Type := Nat
+inductive Ep1NonRecMention : Type where
+  | mk : ep1ConstNat Ep1NonRecMention → Ep1NonRecMention
+inductive Ep1LetRec : Type where
+  | base
+  | step (x : let T := Ep1LetRec; T) : Ep1LetRec
+"
+
+/-- Mixed `.defnInfo` / `.thmInfo` mutual block (`def` + `Prop`-valued `instance` sharing `all`).
+Both declarations are marked `noncomputable` so Lean skips `addAndCompilePartialRec` (which only
+checks `!kind.isTheorem && !isNoncomputable`, not `isProp`, and would otherwise emit an
+`_unsafe_rec` companion whose parent `ep1MutInst` is a `.thmInfo` rather than a `.defnInfo`). -/
+private def mutualDefInstSrc : String := "prelude
+import Init
+class Ep1P (n : Nat) : Prop where
+  val : True
+set_option warn.classDefReducibility false
+mutual
+noncomputable def ep1MutDef (n : Nat) : Ep1P n :=
+  match n with
+  | 0 => Ep1P.mk True.intro
+  | k + 1 => Ep1P.mk (ep1MutInst k).val
+noncomputable instance ep1MutInst (n : Nat) : Ep1P n :=
+  match n with
+  | 0 => Ep1P.mk True.intro
+  | k + 1 => Ep1P.mk (ep1MutDef k).val
+end
+"
+
+/-- Verifies that `Ep1MutualDefInst.olean` genuinely carries a mixed `.defnInfo`/`.thmInfo` mutual
+`all` block with no `_unsafe_rec` companions (so `clean_mutual_def_inst` is not vacuous). -/
+private def assertMixedMutualBlock (path : System.FilePath) : IO Unit := do
+  let (data, _) ← readModuleData path
+  let mut defAll? : Option (List Name) := none
+  let mut thmAll? : Option (List Name) := none
+  for ci in data.constants do
+    if (match ci.name with | .str _ "_unsafe_rec" => true | _ => false) then
+      throw <| IO.userError s!"fixture drift: unexpected _unsafe_rec companion {ci.name} in Ep1MutualDefInst"
+    match ci with
+    | .defnInfo v => if v.name == `ep1MutDef then defAll? := some v.all
+    | .thmInfo v => if v.name == `ep1MutInst then thmAll? := some v.all
+    | _ => pure ()
+  match defAll?, thmAll? with
+  | some da, some ta =>
+    unless da == ta && da.length == 2 && da.contains `ep1MutDef && da.contains `ep1MutInst do
+      throw <| IO.userError s!"fixture drift: unexpected Ep1MutualDefInst all lists ({da}, {ta})"
+  | _, _ =>
+    throw <| IO.userError "fixture drift: Ep1MutualDefInst missing mixed defnInfo/thmInfo mutual block"
+
+private def circASrc : String := "prelude
+import Init
+theorem ep1CircT : (0 : Nat) = 0 := rfl
+theorem ep1CircHelper : (0 : Nat) = 0 := ep1CircT
+"
+
+private def circBSrc : String := "prelude
+import Init
+theorem ep1CircT : (0 : Nat) = 0 := id rfl
+"
+
+private def locModSrc : String := "prelude
+import Init
+axiom ep1LocalAx : False
+theorem ep1LocT : False := ep1LocalAx
+theorem ep1LocHelper : False := ep1LocT
+"
+
+private def strictClaimSrc : String := "prelude
+import Init
+import Ep1LocMod
+theorem ep1ClaimFalse : False := ep1LocT
 "
 
 private def wfSrc : String := "prelude
@@ -209,6 +330,37 @@ private def emptyAll : ConstantInfo → Option ConstantInfo
 private def fakeQuot : ConstantInfo :=
   .quotInfo { name := `Ep1FakeQuot, levelParams := [], type := mkConst ``False, kind := .type }
 
+/-- Forges a theorem's proof body to refer to `helperName` (used for 2-hop circularity tests). -/
+private def proofToConst (helperName : Name) : ConstantInfo → Option ConstantInfo
+  | .thmInfo v => some (.thmInfo { v with value := mkConst helperName })
+  | _ => none
+
+/-- Forged duplicate of `ep1LocT : False` proving it via `ep1LocHelper` to create a 2-hop cycle
+that hides `ep1LocalAx` from `env.find? ep1LocT`. -/
+private def forgedLocT : ConstantInfo :=
+  .thmInfo {
+    name := `ep1LocT
+    levelParams := []
+    type := mkConst ``False
+    value := mkConst `ep1LocHelper
+    all := [`ep1LocT] }
+
+/-- Forged `.thmInfo` matching `Init.Core.propext`'s exact statement, so `finalizeImport`'s
+`subsumesInfo` lets it replace the toolchain axiom in the loaded environment. -/
+private def forgedPropext : ConstantInfo :=
+  let prop := mkSort Level.zero
+  let ty :=
+    mkForall `a .implicit prop <|
+      mkForall `b .implicit prop <|
+        mkForall `_ .default (mkApp2 (mkConst ``Iff []) (.bvar 1) (.bvar 0)) <|
+          mkApp3 (mkConst ``Eq [Level.one]) prop (.bvar 2) (.bvar 1)
+  .thmInfo {
+    name := ``propext
+    levelParams := []
+    type := ty
+    value := mkConst ``True.intro
+    all := [``propext] }
+
 /-- Writes a copy of the compiled module `src` in which `forge` rewrote the declaration `target`
 and `extra` was appended. The copy goes through `Lean.saveModuleData`, never through a kernel. -/
 private def forgeModule (src dst : System.FilePath) (moduleName : String) (target : Name)
@@ -286,8 +438,8 @@ private def compileModule (leanBin : String) (dir : System.FilePath) (moduleName
 
 /-- One audit in one fresh process (the auditor is one-shot by design, lean4#16911).
 `modules` are `(module, directory of its artifacts)` in root order. -/
-private def runAudit (h : Harness) (label : String) (modules : Array (String × System.FilePath)) :
-    IO Outcome := do
+private def runAudit (h : Harness) (label : String) (modules : Array (String × System.FilePath))
+    (localAxiomModules : Array String := #[]) : IO Outcome := do
   let requestPath := h.tmp / s!"{label}.request.json"
   let resultPath := h.tmp / s!"{label}.result.json"
   let mut artifacts : Array Json := #[]
@@ -302,6 +454,7 @@ private def runAudit (h : Harness) (label : String) (modules : Array (String × 
     ("artifacts", Json.arr artifacts),
     ("roots", toJson names),
     ("modules", toJson names),
+    ("localAxiomModules", toJson localAxiomModules),
     ("axioms", toJson axioms),
     ("scope", toJson label),
     ("maxReportedViolations", toJson (200 : Nat))]
@@ -344,9 +497,14 @@ private structure Scenario where
   modules : Array (String × System.FilePath)
   /-- `none`: must be accepted with a replay; `some tags`: must be rejected with these tags. -/
   rejectTags : Option (List String)
+  localAxiomModules : Array String := #[]
+
+private def mkScenario (label : String) (modules : Array (String × System.FilePath))
+    (rejectTags : Option (List String)) (localAxiomModules : Array String := #[]) : Scenario :=
+  { label, modules, rejectTags, localAxiomModules }
 
 private def Scenario.run (h : Harness) (s : Scenario) : IO String := do
-  let o ← runAudit h s.label s.modules
+  let o ← runAudit h s.label s.modules s.localAxiomModules
   return match s.rejectTags with
     | none => acceptLine s.label o
     | some tags => rejectLine s.label tags o
@@ -418,10 +576,15 @@ private def runSuite : IO Unit := do
     for (moduleName, src) in #[
         ("Ep1Single", singleSrc), ("Ep1Mutual", mutualSrc), ("Ep1Nested", nestedSrc),
         ("Ep1MutualNested", mutualNestedSrc), ("Ep1Indexed", indexedSrc),
-        ("Ep1Hygienic", hygienicSrc), ("Ep1Wf", wfSrc), ("Ep1DupA", dupASrc), ("Ep1DupB", dupBSrc),
+        ("Ep1LetAndReducible", letAndReducibleIndSrc), ("Ep1MutualDefInst", mutualDefInstSrc),
+        ("Ep1Wf", wfSrc), ("Ep1DupA", dupASrc), ("Ep1DupB", dupBSrc),
+        ("Ep1CircA", circASrc), ("Ep1CircB", circBSrc),
+        ("Ep1LocMod", locModSrc), ("Ep1StrictClaim", strictClaimSrc),
         ("Ep1Fn", fnSrc), ("Ep1UseA", useSrc "ep1UseA"), ("Ep1UseB", useSrc "ep1UseB"),
         ("Ep1QuotBase", quotBaseSrc)] do
       compileModule leanBin clean moduleName src
+    assertMixedMutualBlock (clean / "Ep1MutualDefInst.olean")
+    buildHygienicModule leanBin sysroot.toString tmp clean
 
     -- Forged copies, one directory per forgery.
     let unsafeCtorDir ← forgeInto tmp clean "unsafe_ctor" "Ep1Single" `Ep1Tree.leaf unsafeCtor
@@ -443,42 +606,60 @@ private def runSuite : IO Unit := do
     let forgedReservedDir ← forgeInto tmp clean "forged_reserved" "Ep1UseB" `ep1F.eq_1 forgedProof
     let ghostPeerDir ← forgeInto tmp clean "ghost_peer" "Ep1Single" `ep1Double ghostPeer
     let emptyAllDir ← forgeInto tmp clean "empty_all" "Ep1Single" `ep1Double_zero emptyAll
+    let circDupDir ←
+      forgeInto tmp clean "circ_dup_2hop" "Ep1CircB" `ep1CircT (proofToConst `ep1CircHelper)
+    let locHideDir ←
+      forgeInto tmp clean "loc_axiom_hide" "Ep1StrictClaim" .anonymous (fun _ => none) #[forgedLocT]
+    let subsumedPropextDir ←
+      forgeInto tmp clean "subsumed_propext" "Ep1Single" .anonymous (fun _ => none) #[forgedPropext]
+    let companionAllDir ←
+      forgeInto tmp clean "companion_all" "Ep1Wf" `ep1Ack._unsafe_rec ghostPeer
 
     let unsafeTags := ["unsafeCtorOrRec", "unsafeDeclaration"]
     let scenarios : Array Scenario := #[
-      ⟨"clean_single", #[("Ep1Single", clean)], none⟩,
-      ⟨"clean_mutual", #[("Ep1Mutual", clean)], none⟩,
-      ⟨"clean_nested", #[("Ep1Nested", clean)], none⟩,
-      ⟨"clean_mutual_nested", #[("Ep1MutualNested", clean)], none⟩,
-      ⟨"clean_indexed", #[("Ep1Indexed", clean)], none⟩,
-      ⟨"clean_hygienic", #[("Ep1Hygienic", clean)], none⟩,
-      ⟨"clean_wf_companion", #[("Ep1Wf", clean)], none⟩,
-      ⟨"lean4_16894_unsafe_ctor_single", #[("Ep1Single", unsafeCtorDir)], some unsafeTags⟩,
-      ⟨"lean4_16894_unsafe_rec_mutual", #[("Ep1Mutual", unsafeRecDir)], some unsafeTags⟩,
-      ⟨"lean4_16894_unsafe_aux_rec_nested", #[("Ep1Nested", unsafeAuxRecDir)], some unsafeTags⟩,
-      ⟨"lean4_16894_partial_rec_mutual_nested", #[("Ep1MutualNested", partialRecDir)],
-        some ["partialOrUnsafeRecDependency", "inductiveMetadataMismatch"]⟩,
-      ⟨"exploit1_fake_quot_single", #[("Ep1Single", quotDir)], some ["forgedQuotDeclaration"]⟩,
-      ⟨"exploit1_fake_quot_dag", #[("Ep1QuotBase", quotDagDir), ("Ep1QuotUser", quotDagDir)],
-        some ["forgedQuotDeclaration"]⟩,
-      ⟨"exploit2_index_as_param_mutual", #[("Ep1Indexed", indexAsParamDir)],
-        some ["inductiveMetadataMismatch"]⟩,
-      ⟨"exploit2_not_rec_single", #[("Ep1Single", notRecDir)], some ["inductiveMetadataMismatch"]⟩,
-      ⟨"exploit2_not_rec_nested", #[("Ep1Nested", notRecNestedDir)],
-        some ["inductiveMetadataMismatch"]⟩,
-      ⟨"exploit2_not_nested", #[("Ep1Nested", notNestedDir)], some ["inductiveMetadataMismatch"]⟩,
-      ⟨"exploit3_valid_duplicate", #[("Ep1DupA", clean), ("Ep1DupB", clean)], none⟩,
-      ⟨"exploit3_forged_duplicate", #[("Ep1DupA", clean), ("Ep1DupB", forgedDupDir)],
-        some ["loadedEnvMismatch"]⟩,
-      ⟨"exploit3_forged_duplicate_first", #[("Ep1DupB", forgedDupDir), ("Ep1DupA", clean)],
-        some ["kernelReplayFailed"]⟩,
-      ⟨"exploit3_valid_reserved_duplicate",
-        #[("Ep1Fn", clean), ("Ep1UseA", clean), ("Ep1UseB", otherReservedDir)], none⟩,
-      ⟨"exploit3_forged_reserved_duplicate",
-        #[("Ep1Fn", clean), ("Ep1UseA", clean), ("Ep1UseB", forgedReservedDir)],
-        some ["loadedEnvMismatch"]⟩,
-      ⟨"forged_defn_all", #[("Ep1Single", ghostPeerDir)], some ["declarationAllMismatch"]⟩,
-      ⟨"forged_thm_all", #[("Ep1Single", emptyAllDir)], some ["declarationAllMismatch"]⟩]
+      mkScenario "clean_single" #[("Ep1Single", clean)] none,
+      mkScenario "clean_mutual" #[("Ep1Mutual", clean)] none,
+      mkScenario "clean_nested" #[("Ep1Nested", clean)] none,
+      mkScenario "clean_mutual_nested" #[("Ep1MutualNested", clean)] none,
+      mkScenario "clean_indexed" #[("Ep1Indexed", clean)] none,
+      mkScenario "clean_hygienic" #[("Ep1Hygienic", clean)] none,
+      mkScenario "clean_let_and_reducible_ind" #[("Ep1LetAndReducible", clean)] none,
+      mkScenario "clean_mutual_def_inst" #[("Ep1MutualDefInst", clean)] none,
+      mkScenario "clean_wf_companion" #[("Ep1Wf", clean)] none,
+      mkScenario "lean4_16894_unsafe_ctor_single" #[("Ep1Single", unsafeCtorDir)] (some unsafeTags),
+      mkScenario "lean4_16894_unsafe_rec_mutual" #[("Ep1Mutual", unsafeRecDir)] (some unsafeTags),
+      mkScenario "lean4_16894_unsafe_aux_rec_nested" #[("Ep1Nested", unsafeAuxRecDir)] (some unsafeTags),
+      mkScenario "lean4_16894_partial_rec_mutual_nested" #[("Ep1MutualNested", partialRecDir)]
+        (some ["partialOrUnsafeRecDependency", "inductiveMetadataMismatch"]),
+      mkScenario "exploit1_fake_quot_single" #[("Ep1Single", quotDir)] (some ["forgedQuotDeclaration"]),
+      mkScenario "exploit1_fake_quot_dag" #[("Ep1QuotBase", quotDagDir), ("Ep1QuotUser", quotDagDir)]
+        (some ["forgedQuotDeclaration"]),
+      mkScenario "exploit2_index_as_param_mutual" #[("Ep1Indexed", indexAsParamDir)]
+        (some ["inductiveMetadataMismatch"]),
+      mkScenario "exploit2_not_rec_single" #[("Ep1Single", notRecDir)] (some ["inductiveMetadataMismatch"]),
+      mkScenario "exploit2_not_rec_nested" #[("Ep1Nested", notRecNestedDir)]
+        (some ["inductiveMetadataMismatch"]),
+      mkScenario "exploit2_not_nested" #[("Ep1Nested", notNestedDir)] (some ["inductiveMetadataMismatch"]),
+      mkScenario "exploit3_valid_duplicate" #[("Ep1DupA", clean), ("Ep1DupB", clean)] none,
+      mkScenario "exploit3_forged_duplicate" #[("Ep1DupA", clean), ("Ep1DupB", forgedDupDir)]
+        (some ["loadedEnvMismatch"]),
+      mkScenario "exploit3_forged_duplicate_first" #[("Ep1DupB", forgedDupDir), ("Ep1DupA", clean)]
+        (some ["kernelReplayFailed"]),
+      mkScenario "exploit3_valid_reserved_duplicate"
+        #[("Ep1Fn", clean), ("Ep1UseA", clean), ("Ep1UseB", otherReservedDir)] none,
+      mkScenario "exploit3_forged_reserved_duplicate"
+        #[("Ep1Fn", clean), ("Ep1UseA", clean), ("Ep1UseB", forgedReservedDir)]
+        (some ["loadedEnvMismatch"]),
+      mkScenario "exploit3_circular_dup_2hop" #[("Ep1CircA", clean), ("Ep1CircB", circDupDir)]
+        (some ["loadedEnvMismatch"]),
+      mkScenario "exploit3_local_axiom_dup_hiding"
+        #[("Ep1LocMod", clean), ("Ep1StrictClaim", locHideDir)]
+        (some ["unapprovedAxiom"]) #["Ep1LocMod"],
+      mkScenario "exploit_subsumed_toolchain_axiom" #[("Ep1Single", subsumedPropextDir)]
+        (some ["inventoryMismatch", "compilerOverrideAttribute"]),
+      mkScenario "forged_defn_all" #[("Ep1Single", ghostPeerDir)] (some ["declarationAllMismatch"]),
+      mkScenario "forged_thm_all" #[("Ep1Single", emptyAllDir)] (some ["declarationAllMismatch"]),
+      mkScenario "forged_companion_all" #[("Ep1Wf", companionAllDir)] (some ["compilerOverrideAttribute"])]
     for line in ← inParallel 3 (scenarios.map (Scenario.run h)) do
       IO.println line
 
@@ -515,6 +696,8 @@ clean_nested: ok=true replay=true
 clean_mutual_nested: ok=true replay=true
 clean_indexed: ok=true replay=true
 clean_hygienic: ok=true replay=true
+clean_let_and_reducible_ind: ok=true replay=true
+clean_mutual_def_inst: ok=true replay=true
 clean_wf_companion: ok=true replay=true
 lean4_16894_unsafe_ctor_single: ok=false clean=true unsafeCtorOrRec=true unsafeDeclaration=true
 lean4_16894_unsafe_rec_mutual: ok=false clean=true unsafeCtorOrRec=true unsafeDeclaration=true
@@ -531,8 +714,12 @@ exploit3_forged_duplicate: ok=false clean=true loadedEnvMismatch=true
 exploit3_forged_duplicate_first: ok=false clean=true kernelReplayFailed=true
 exploit3_valid_reserved_duplicate: ok=true replay=true
 exploit3_forged_reserved_duplicate: ok=false clean=true loadedEnvMismatch=true
+exploit3_circular_dup_2hop: ok=false clean=true loadedEnvMismatch=true
+exploit3_local_axiom_dup_hiding: ok=false clean=true unapprovedAxiom=true
+exploit_subsumed_toolchain_axiom: ok=false clean=true inventoryMismatch=true compilerOverrideAttribute=true
 forged_defn_all: ok=false clean=true declarationAllMismatch=true
 forged_thm_all: ok=false clean=true declarationAllMismatch=true
+forged_companion_all: ok=false clean=true compilerOverrideAttribute=true
 lean4_16911_subprocess_isolation: failed_imports=3 parent_rss_flat=true
 quorum_validator_self_test: exit=0 pass=true
 tmp_clean=true

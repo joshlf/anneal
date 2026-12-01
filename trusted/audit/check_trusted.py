@@ -1458,6 +1458,8 @@ class Checker:
         awaited, and the failure of the earliest target is raised.
         """
         order = {module: index for index, (module, _, _, _) in enumerate(targets)}
+        if len(order) != len(targets):
+            raise Failure(1, "preflight", "duplicate downstream target module")
         paths = {module: path for module, path, _, _ in targets}
         needs = {module: {edge["module"] for edge in header_imports[module] if edge["module"] in order}
                  for module in order}
@@ -1547,7 +1549,8 @@ class Checker:
                 self.budget()
                 if failures:
                     continue
-                for _, module, _, _, output, edge_list, cache_key in batch:
+                for _, module, label, _, output, edge_list, cache_key in batch:
+                    self.phase = label
                     self._commit_downstream_module(module, output, edge_list, cache_key)
                     release(module)
         if failures:
@@ -8706,8 +8709,8 @@ def load_quorum_validator(checkout: Path, covered: dict[str, str] | None):
     """Load `QUORUM_VALIDATOR` from `checkout` as a module, exactly as the root manifest pins it.
 
     `covered` is the result of `verify_root_manifest(checkout)`. The file must be a canonical
-    regular file that the manifest covers; the bytes that are executed are the bytes whose
-    SHA-256 the manifest lists, so nothing can be swapped in between the check and the load.
+    regular file that the manifest covers; it is opened once with `O_NOFOLLOW | O_NONBLOCK`,
+    verified by inode and SHA-256, and executed directly from the verified bytes.
     """
     path = checkout / QUORUM_VALIDATOR
     if covered is None or QUORUM_VALIDATOR not in covered:
@@ -8715,7 +8718,26 @@ def load_quorum_validator(checkout: Path, covered: dict[str, str] | None):
     if not _canonical_regular(path):
         raise Failure(1, QUORUM_PHASE, f"{QUORUM_VALIDATOR} is not a canonical regular file")
     try:
-        source = path.read_bytes()
+        before = path.lstat()
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            opened = os.fstat(fd)
+            if (not stat.S_ISREG(opened.st_mode)
+                    or (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino)):
+                raise Failure(2, "freshness", f"{QUORUM_VALIDATOR} changed while opening")
+            chunks = []
+            offset = 0
+            while True:
+                chunk = os.pread(fd, 1 << 20, offset)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                offset += len(chunk)
+            source = b"".join(chunks)
+        finally:
+            os.close(fd)
+    except Failure:
+        raise
     except OSError as error:
         raise Failure(2, QUORUM_PHASE, f"cannot read {QUORUM_VALIDATOR}: {error}") from error
     if hashlib.sha256(source).hexdigest() != covered[QUORUM_VALIDATOR]:
@@ -8729,14 +8751,24 @@ def load_quorum_validator(checkout: Path, covered: dict[str, str] | None):
 def quorum_check(checkout: Path, request_path: Path, base_snapshot: Path | None = None,
                  expected_tcb_drift=()) -> int:
     """`--quorum-check`: verify the root manifest (and `--base-snapshot`), then hand the JSON
-    request to `quorum_validator.run_quorum_request` and print its report. Returns 0 when the
-    quorum accepts, 1 when it rejects (or the TCB drifted), and 2 on an operational error."""
+    request to `quorum_validator.run_quorum_request`, re-verify checkout TCB freshness after
+    the checkers finish, and print the report. Returns 0 when the quorum accepts, 1 when it
+    rejects (or the TCB drifted), and 2 on an operational or freshness error."""
     try:
         covered = verify_root_manifest(checkout)
         if base_snapshot is not None:
             verify_base_snapshot(checkout, base_snapshot, tuple(expected_tcb_drift))
         validator = load_quorum_validator(checkout, covered)
         report = validator.run_quorum_request(validator.load_request(request_path))
+        try:
+            if verify_root_manifest(checkout) != covered:
+                raise Failure(2, "freshness", "root manifest coverage changed during quorum check")
+            if base_snapshot is not None:
+                verify_base_snapshot(checkout, base_snapshot, tuple(expected_tcb_drift))
+        except Failure as error:
+            if error.phase == "freshness":
+                raise
+            raise Failure(2, "freshness", f"TCB changed during quorum check: {error}") from error
     except Failure as error:
         print(f"Trusted check failed ({error.phase}): {error}", file=sys.stderr)
         return error.code

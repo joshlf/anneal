@@ -2418,16 +2418,65 @@ def self_test(checkout: Path, lean: Path | None) -> int:
             "checker_binary_rejected:leanchecker-paranoid:symlink_component"], (code, report, stderr)
         code, report, stderr = quorum_cli("unknown-field", exports["good"], shell=True)
         assert code == 2 and report is None and "quorum-check" in stderr, (code, report, stderr)
+        # Request-path hygiene: symlink, FIFO (non-blocking), directory, and duplicate JSON keys fail closed.
+        req_good = qdir / "good.request.json"
+        req_link, req_fifo, req_dup = qdir / "req-link.json", qdir / "req-fifo.json", qdir / "req-dup.json"
+        req_link.symlink_to(req_good)
+        os.mkfifo(req_fifo)
+        req_dup.write_text('{"export": "a", "export": "b", "checkers": []}')
+        for bad_req in (req_link, req_fifo, qdir, req_dup):
+            req_start = time.monotonic()
+            bad_res = subprocess.run(
+                [sys.executable, "-B", str(qroot / "trusted/audit/check_trusted.py"), "--quorum-check", str(bad_req)],
+                capture_output=True, text=True, timeout=60, check=False, env=quorum_env)
+            assert bad_res.returncode == 2 and not bad_res.stdout.strip() and "quorum-check" in bad_res.stderr, (
+                bad_req, bad_res.returncode, bad_res.stdout, bad_res.stderr)
+            assert time.monotonic() - req_start < 5, (bad_req, time.monotonic() - req_start)
         # The validator itself is pinned: an edited or unpinned copy is never loaded.
         validator_copy = qroot / "trusted/audit/quorum_validator.py"
         pinned_validator = validator_copy.read_bytes()
+        qsnap = qdir / "base-snap"
+        for rel, src_p in runner.tcb_snapshot_files(qroot).items():
+            dst = qsnap / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(src_p, dst)
+            runner.make_read_only(dst)
         validator_copy.write_bytes(pinned_validator + b"\n# edited after pinning\n")
         code, report, stderr = quorum_cli("drifted-validator", exports["good"])
         assert code == 1 and report is None and "root-manifest" in stderr, (code, report, stderr)
+        # Even if the manifest is refreshed, `--base-snapshot` catches unauthorized drift in quorum_validator.py.
+        qmanifest.write_text("".join(
+            f"{runner.digest(qroot / p)}  {p}\n"
+            for p in ("trusted/audit/check_trusted.py", "trusted/audit/OleanEnvAuditor.lean",
+                      "trusted/audit/quorum_validator.py")))
+        snap_res = subprocess.run(
+            [sys.executable, "-B", str(qroot / "trusted/audit/check_trusted.py"),
+             "--quorum-check", str(req_good), "--base-snapshot", str(qsnap)],
+            capture_output=True, text=True, timeout=60, check=False, env=quorum_env)
+        assert snap_res.returncode == 1 and "base-snapshot" in snap_res.stderr, (
+            snap_res.returncode, snap_res.stdout, snap_res.stderr)
         validator_copy.write_bytes(pinned_validator)
+        qmanifest.write_text("".join(
+            f"{runner.digest(qroot / p)}  {p}\n"
+            for p in ("trusted/audit/check_trusted.py", "trusted/audit/OleanEnvAuditor.lean",
+                      "trusted/audit/quorum_validator.py")))
+        # Post-run freshness: a checker that mutates a checkout TCB file during `--quorum-check` fails closed.
+        if sys.platform.startswith("linux"):
+            tamper_path = qdir / "tamper-ron"
+            tamper_path.write_text(
+                f"#!/bin/sh\nprintf '\\n# tampered\\n' >> '{validator_copy}'\nexit 0\n")
+            tamper_path.chmod(0o700)
+            tamper_roster = [
+                {"name": "con-ron", "kind": "con-ron", "path": str(tamper_path), "sha256": runner.digest(tamper_path)},
+                *quorum_roster[1:],
+            ]
+            code, report, stderr = quorum_cli("post-run-tamper", exports["good"], checkers=tamper_roster)
+            validator_copy.write_bytes(pinned_validator)
+            assert code == 2 and report is None and "freshness" in stderr, (code, report, stderr)
         qmanifest.unlink()
         code, report, stderr = quorum_cli("unpinned-validator", exports["good"])
         assert code == 1 and report is None and "does not pin" in stderr, (code, report, stderr)
+        runner.make_tree_writable(qsnap)
         shutil.rmtree(qdir)
         done("quorum_validator self-test, --quorum-check command line, and manifest pinning of the validator")
 
@@ -2509,15 +2558,22 @@ def self_test(checkout: Path, lean: Path | None) -> int:
         c, failure, events = scheduled({**dag, "C": (["A"], "FAIL\n")}, 2)
         assert failure is not None and failure.code == 2 and failure.phase == "compile-C", (failure, events)
         assert "Lean exited 1" in str(failure), str(failure)
-        started = [module for kind, module in events if kind == "start"]
-        ended = [module for kind, module in events if kind == "end"]
+        started_mods = [module for kind, module in events if kind == "start"]
+        ended_mods = [module for kind, module in events if kind == "end"]
         # Nothing that needs C ever starts, every child that started was awaited, and neither the
         # failed module nor anything finishing after it is committed.
-        assert "D" not in started and sorted(started) == sorted(ended), events
+        assert "D" not in started_mods and sorted(started_mods) == sorted(ended_mods), events
         assert "C" not in c.artifacts and "D" not in c.artifacts and "C" not in c.graph, sorted(c.artifacts)
         c, failure, events = scheduled({"A": (["B"], "a\n"), "B": (["A"], "b\n"), "C": ([], "c\n")}, 2)
         assert failure is not None and failure.code == 1 and failure.phase == "preflight", failure
         assert "cyclic downstream imports" in str(failure) and events == [], (str(failure), events)
+        dup_checker = runner.Checker(fixture(), lean, temp_parent=suite, downstream_jobs=2)
+        disposable.append(dup_checker.stage)
+        expect_failure(
+            lambda: dup_checker._compile_downstream_dag(
+                [("A", "A.lean", [], "theory"), ("A", "A.lean", [], "theory")],
+                {"A": []}, {}, {}, ["-j1"], 2),
+            1, "preflight", "duplicate downstream target")
         stand_in_lean.unlink()
         done("downstream DAG scheduler: critical-path order, job bound, cycles, and failure draining")
 
@@ -2599,6 +2655,7 @@ def self_test(checkout: Path, lean: Path | None) -> int:
             "  | \"ind-isrec\", .inductInfo v => .inductInfo { v with isRec := !v.isRec }\n"
             "  | \"ind-nested\", .inductInfo v => .inductInfo { v with numNested := 0 }\n"
             "  | \"thm-value\", .thmInfo v => .thmInfo { v with value := mkConst ``True.intro }\n"
+            "  | \"thm-circ\", .thmInfo v => .thmInfo { v with value := mkConst `ep1CircHelper }\n"
             "  | \"def-all\", .defnInfo v => .defnInfo { v with all := [v.name, `forgedGhostPeer] }\n"
             "  | _, _ => ci\n\n"
             "def main (args : List String) : IO UInt32 := do\n"
@@ -2659,6 +2716,13 @@ def self_test(checkout: Path, lean: Path | None) -> int:
         assert olean_accept(ol3, ["OlEp1Fn", "OlEp1UseA", "OlEp1UseB"])["replay"] is True
         forged_reject("dup-reserved", "OlEp1UseB", "thm-value", "ep1F.eq_1", "[loadedEnvMismatch] ep1F.eq_1",
                       before=["OlEp1Fn", "OlEp1UseA"])
+        # 2-hop circular duplicate theorem (`ep1CircT -> ep1CircHelper -> ep1CircT`) must be rejected.
+        olean_module(ol3, "OlEp1CircA", prelude_init + (
+            "theorem ep1CircT : (0 : Nat) = 0 := rfl\n"
+            "theorem ep1CircHelper : (0 : Nat) = 0 := ep1CircT\n"), ["Init"])
+        olean_module(ol3, "OlEp1CircB", prelude_init + "theorem ep1CircT : (0 : Nat) = 0 := id rfl\n", ["Init"])
+        forged_reject("dup-circ-2hop", "OlEp1CircB", "thm-circ", "ep1CircT", "[loadedEnvMismatch] ep1CircT",
+                      before=["OlEp1CircA"])
         runner.make_tree_writable(ol3.stage)
         shutil.rmtree(ol3.stage)
         runner.make_tree_writable(ol3.checkout)
