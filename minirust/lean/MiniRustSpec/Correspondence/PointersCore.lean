@@ -1029,8 +1029,7 @@ theorem tyByteSize_of_ptrPointeeOf (decls : List LocalDecl)
   rw [hrt] at hr hsz
   cases kind with
   | rawPtr m inner | ref m inner =>
-    dsimp only
-    rw [hsz]
+    cases inner <;> simp [intTyBytes] at hr <;> rfl
   | _ => simp at hr
 
 theorem encodeByteCastSourceBytes_of_ptrPointeeOf (layouts : Layout.LayoutTable) {t : MirAst.Ty}
