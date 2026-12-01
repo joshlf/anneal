@@ -5493,8 +5493,13 @@ known allocation.
   when the referenced range is known to have `0` bytes.
 - Outside every known allocation, a shared or mutable reference is accepted
   only when its range is known to have `0` bytes and the pointer is non-null
-  and aligned. This covers a provenance-free reference value (`Value.scalar`),
-  whose address must be non-zero and a multiple of the pointee alignment.
+  and aligned. This covers both thin provenance-free reference values
+  (`Value.scalar`) and provenance-free slice fat-pointer reference values
+  (`Value.aggregate 0 [Value.scalar, Value.scalar]`, e.g. empty or ZST slices
+  from `NonNull::dangling()`), whose address word must be non-zero and a
+  multiple of the pointee/element alignment (with non-empty slices of known
+  uninhabited elements faulting `.ub` and unknown-size or custom-DST fat
+  references stepping to `MirStepNode.unsupported`).
 - A place whose type is unknown or is not a reference keeps the untyped checks:
   the offset (plus the length word for fat pointers) must lie inside the
   global allocation, no alignment is derived, and neither `0`-byte exception
@@ -5817,6 +5822,46 @@ def evalStmt
                       MirStepNode.step (advanceStmt s locals' mem')
                     | _ => MirStepNode.step (advanceStmt s locals')
                 | .none => checkGlobalRetag val ptrVal
+          | .aggregate 0 (.scalar addrSc :: .scalar lenSc :: .nil) =>
+            match
+              Bool.and
+                (Bool.and
+                  (Nat.beq addrSc.sizeBytes ptrBytes)
+                  (Nat.blt addrSc.bits (scalarModulus ptrBytes)))
+                (Bool.and
+                  (Bool.and
+                    (Nat.beq lenSc.sizeBytes ptrBytes)
+                    (Nat.blt lenSc.bits (scalarModulus ptrBytes)))
+                  (Bool.not (Nat.beq addrSc.bits 0)))
+            with
+            | false => MirStepNode.fail .ub
+            | true =>
+              match refPlaceTyOpt with
+              | .some refTy =>
+                match fatPtrElemTy? localDecls layouts refTy with
+                | .none => MirStepNode.unsupported
+                | .some elemTy =>
+                  let elemInhabitedOk : Bool :=
+                    match Nat.ble 1 lenSc.bits with
+                    | false => true
+                    | true => Bool.not (tyResolvedIsUninhabited localDecls layouts elemTy)
+                  match elemInhabitedOk with
+                  | false => MirStepNode.fail .ub
+                  | true =>
+                    match tyByteSizeAndAlignAux localDecls layouts 8 elemTy with
+                    | .none => MirStepNode.unsupported
+                    | .some (elemSz, elemAlign) =>
+                      match Nat.beq (Nat.mul lenSc.bits elemSz) 0 with
+                      | false => MirStepNode.fail .ub
+                      | true =>
+                        let alignedOk :=
+                          match Nat.ble elemAlign 1 with
+                          | true => true
+                          | false => Nat.beq (Nat.mod addrSc.bits elemAlign) 0
+                        match alignedOk with
+                        | true => MirStepNode.step (advanceStmt s locals')
+                        | false => MirStepNode.fail .ub
+              | .none => MirStepNode.fail .ub
           | _ => MirStepNode.fail .ub
       | .none =>
         match val with

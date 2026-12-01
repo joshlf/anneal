@@ -4803,13 +4803,46 @@ def aggregateFieldByteOffset?
         | true => sumPrefixTupleKindBytes fieldIdx ks
         | false => .none
       | _, _ => .none
-    | .some { kind := .adt _ _, .. } | .some { kind := .closure _ _, .. } =>
-      match activeVariant, encValOpt with
-      | .none, .some (.aggregate 0 (_ :: .nil)) =>
+    | .some { kind := .adt _ _, layoutIdx := encLayoutIdx } =>
+      let allowSingleZeroFallback : Bool :=
+        match isUnresolvedLayoutIdx layouts encLayoutIdx with
+        | false => false
+        | true =>
+          match LayoutTable.lookup layouts encLayoutIdx with
+          | .none => true
+          | .some l =>
+            match layoutHasParamPlaceholder layouts l, l.variants with
+            | false, .single 0 =>
+              match l.fields with
+              | .primitive => true
+              | _ => false
+            | _, _ => false
+      match allowSingleZeroFallback, activeVariant, encValOpt with
+      | true, .none, .some (.aggregate 0 (_ :: .nil)) =>
         match Nat.beq fieldIdx 0 with
         | true => .some 0
         | false => .none
-      | _, _ => .none
+      | _, _, _ => .none
+    | .some { kind := .closure _ _, layoutIdx := encLayoutIdx } =>
+      let allowSingleZeroFallback : Bool :=
+        match isUnresolvedLayoutIdx layouts encLayoutIdx with
+        | false => false
+        | true =>
+          match LayoutTable.lookup layouts encLayoutIdx with
+          | .none => true
+          | .some l =>
+            match layoutHasParamPlaceholder layouts l, l.variants with
+            | false, .single 0 =>
+              match l.fields with
+              | .primitive => true
+              | _ => false
+            | _, _ => false
+      match allowSingleZeroFallback, activeVariant, encValOpt with
+      | true, .none, .some (.aggregate 0 (_ :: .nil)) =>
+        match Nat.beq fieldIdx 0 with
+        | true => .some 0
+        | false => .none
+      | _, _, _ => .none
     | .some _ => .none
     | .none =>
       match activeVariant, encValOpt with
@@ -12678,11 +12711,162 @@ def writeSliceFatPtrTargetValue
       | _ => .ub
 
 /--
+Check that every maximal contiguous run of bytes carrying identical non-`none`
+provenance in `bytes` has length divisible by `ptrBytes` (an intact sequence of
+`ptrBytes`-wide pointer images, with no partially overwritten pointer).
+-/
+def abstractBytesProvRunsMultipleOfAux
+    (ptrBytes : Nat)
+    (curProv : Option (Nat × Nat))
+    (curLen : Nat) :
+    List AbstractByte → Bool
+  | .nil =>
+    match curProv with
+    | .none => true
+    | .some _ => Nat.beq (Nat.mod curLen ptrBytes) 0
+  | b :: rest =>
+    let bProv : Option (Nat × Nat) :=
+      match b with
+      | .init _ p => p
+      | .uninit => .none
+    match curProv, bProv with
+    | .none, .none =>
+      abstractBytesProvRunsMultipleOfAux ptrBytes .none 0 rest
+    | .none, .some p =>
+      abstractBytesProvRunsMultipleOfAux ptrBytes (.some p) 1 rest
+    | .some p0, .some p1 =>
+      match Bool.and (Nat.beq p0.1 p1.1) (Nat.beq p0.2 p1.2) with
+      | true =>
+        abstractBytesProvRunsMultipleOfAux ptrBytes (.some p0) (.succ curLen) rest
+      | false =>
+        match Nat.beq (Nat.mod curLen ptrBytes) 0 with
+        | true => abstractBytesProvRunsMultipleOfAux ptrBytes (.some p1) 1 rest
+        | false => false
+    | .some _, .none =>
+      match Nat.beq (Nat.mod curLen ptrBytes) 0 with
+      | true => abstractBytesProvRunsMultipleOfAux ptrBytes .none 0 rest
+      | false => false
+
+/--
+Return `true` when `ptrBytes > 0` and every provenance-bearing byte run in
+`bytes` has length a multiple of `ptrBytes`.
+-/
+def abstractBytesProvRunsMultipleOf (ptrBytes : Nat) (bytes : List AbstractByte) : Bool :=
+  match Nat.beq ptrBytes 0 with
+  | true => false
+  | false => abstractBytesProvRunsMultipleOfAux ptrBytes .none 0 bytes
+
+/--
+Return `true` when splicing `patchLen` bytes at `offsetBytes` into `oldBytes`
+(producing `mergedBytes`) does not split any `ptrBytes`-wide provenance-bearing
+pointer image: a zero-byte patch always preserves all pointer images, and any
+non-empty patch must leave the untouched prefix, untouched suffix, and merged
+bytes with only `ptrBytes`-multiple provenance runs.
+-/
+def splicePreservesWholePtrImages
+    (ptrBytes : Nat)
+    (oldBytes : List AbstractByte)
+    (offsetBytes : Nat)
+    (patchLen : Nat)
+    (mergedBytes : List AbstractByte) :
+    Bool :=
+  match Nat.beq patchLen 0 with
+  | true => true
+  | false =>
+    Bool.and
+      (abstractBytesProvRunsMultipleOf ptrBytes (takeAbstractBytes offsetBytes oldBytes))
+      (Bool.and
+        (abstractBytesProvRunsMultipleOf
+          ptrBytes
+          (dropAbstractBytes (Nat.add offsetBytes patchLen) oldBytes))
+        (abstractBytesProvRunsMultipleOf ptrBytes mergedBytes))
+
+/--
+Encode `newVal` (with optional declared type `accTyOpt` resolved in
+`(localDecls, accLayouts)`) into its raw patch bytes for byte-level splicing.
+-/
+def encodeSplicePatchBytes?
+    (localDecls : List LocalDecl)
+    (accLayouts : LayoutTable)
+    (accTyOpt : Option Ty)
+    (newVal : Value) :
+    Option (List AbstractByte) :=
+  match newVal with
+  | .unit =>
+    match accTyOpt with
+    | .some accTy =>
+      match tyByteSize localDecls accLayouts accTy with
+      | .some 0 => .some .nil
+      | _ => .none
+    | .none => .some .nil
+  | .scalar wSc => encodeUntypedValueToBytes defaultCodecFuel (.scalar wSc)
+  | .ptr p pSz => encodeUntypedValueToBytes defaultCodecFuel (.ptr p pSz)
+  | .aggregate varIdx fields =>
+    match accTyOpt with
+    | .some accTy =>
+      match resolveFaithfulAggregateTy? localDecls accLayouts accTy varIdx fields with
+      | .some resolvedAccTy =>
+        encodeTypedValueToBytes accLayouts resolvedAccTy newVal
+      | .none => .none
+    | .none => .none
+
+/--
+Return `true` when writing `newVal` at `offsetBytes` into a pointer or aggregate
+`oldSubVal` is in bounds of `oldSubVal`'s encoded bytes, yet partially
+overwrites a provenance-bearing pointer image (`!splicePreservesWholePtrImages`),
+which the abstract memory model cannot evaluate without concrete allocation base
+addresses (so callers report `.unsupported` rather than `.ub`).
+-/
+def isInBoundsPartialProvSplice
+    (localDecls targetDecls : List LocalDecl)
+    (layouts : LayoutTable)
+    (subTyOpt : Option Ty)
+    (oldSubVal : Value)
+    (offsetBytes : Nat)
+    (accTyOpt : Option Ty)
+    (newVal : Value)
+    (accLayouts : LayoutTable := layouts) :
+    Bool :=
+  match encodeSplicePatchBytes? localDecls accLayouts accTyOpt newVal with
+  | .none => false
+  | .some patchBytes =>
+    let oldBytesOpt : Option (List AbstractByte) :=
+      match oldSubVal with
+      | .ptr _ pSz =>
+        match Nat.beq pSz (layoutPointerBytes layouts) with
+        | true => encodeUntypedValueToBytes defaultCodecFuel oldSubVal
+        | false => .none
+      | .aggregate oldVar oldFields =>
+        match subTyOpt with
+        | .none => .none
+        | .some subTy =>
+          match resolveFaithfulAggregateTy? targetDecls layouts subTy oldVar oldFields with
+          | .none => .none
+          | .some resolvedSubTy => encodeTypedValueToBytes layouts resolvedSubTy oldSubVal
+      | _ => .none
+    match oldBytesOpt with
+    | .none => false
+    | .some oldBytes =>
+      match writeAbstractBytesAt oldBytes offsetBytes patchBytes with
+      | .none => false
+      | .some mergedBytes =>
+        Bool.not
+          (splicePreservesWholePtrImages
+            (layoutPointerBytes layouts)
+            oldBytes
+            offsetBytes
+            (length patchBytes)
+            mergedBytes)
+
+/--
 Splice a value `newVal` (of static type `accTyOpt`) at byte offset `offsetBytes`
 into `oldSubVal` (of static type `subTyOpt`) by encoding both to
 `List AbstractByte`, writing the patch slice via `writeAbstractBytesAt`, and
 decoding back to `oldSubVal`'s representation. Returns `.none` on out-of-bounds
-width/offset or when either aggregate lacks a layout-faithful byte codec.
+width/offset, when either aggregate lacks a layout-faithful byte codec, or when
+the write partially overwrites a provenance-bearing pointer image
+(`splicePreservesWholePtrImages`, which cannot be represented without concrete
+allocation base addresses).
 `accTyOpt` / `newVal` are resolved in `accLayouts` (defaulting to `layouts`), so a
 cross-frame write encodes the written value with the active frame's `LayoutTable`
 while `subTyOpt` / `oldSubVal` use the owning frame's `layouts`.
@@ -12697,26 +12881,7 @@ def spliceSubValueAtByteOffset?
     (newVal : Value)
     (accLayouts : LayoutTable := layouts) :
     Option Value :=
-  let patchBytesOpt : Option (List AbstractByte) :=
-    match newVal with
-    | .unit =>
-      match accTyOpt with
-      | .some accTy =>
-        match tyByteSize localDecls accLayouts accTy with
-        | .some 0 => .some .nil
-        | _ => .none
-      | .none => .some .nil
-    | .scalar wSc => encodeUntypedValueToBytes defaultCodecFuel (.scalar wSc)
-    | .ptr p pSz => encodeUntypedValueToBytes defaultCodecFuel (.ptr p pSz)
-    | .aggregate varIdx fields =>
-      match accTyOpt with
-      | .some accTy =>
-        match resolveFaithfulAggregateTy? localDecls accLayouts accTy varIdx fields with
-        | .some resolvedAccTy =>
-          encodeTypedValueToBytes accLayouts resolvedAccTy newVal
-        | .none => .none
-      | .none => .none
-  match patchBytesOpt with
+  match encodeSplicePatchBytes? localDecls accLayouts accTyOpt newVal with
   | .none => .none
   | .some patchBytes =>
     match oldSubVal with
@@ -12742,11 +12907,21 @@ def spliceSubValueAtByteOffset?
           match writeAbstractBytesAt oldBytes offsetBytes patchBytes with
           | .none => .none
           | .some mergedBytes =>
-            decodePtrBytesNoForge
-              false
-              (.uint .u8)
-              (layoutPointerBytes layouts)
-              mergedBytes
+            match
+              splicePreservesWholePtrImages
+                (layoutPointerBytes layouts)
+                oldBytes
+                offsetBytes
+                (length patchBytes)
+                mergedBytes
+            with
+            | false => .none
+            | true =>
+              decodePtrBytesNoForge
+                false
+                (.uint .u8)
+                (layoutPointerBytes layouts)
+                mergedBytes
     | .aggregate oldVar oldFields =>
       match subTyOpt with
       | .none => .none
@@ -12760,7 +12935,17 @@ def spliceSubValueAtByteOffset?
             match writeAbstractBytesAt oldBytes offsetBytes patchBytes with
             | .none => .none
             | .some mergedBytes =>
-              decodeTypedValueFromBytes defaultCodecFuel layouts resolvedSubTy mergedBytes
+              match
+                splicePreservesWholePtrImages
+                  (layoutPointerBytes layouts)
+                  oldBytes
+                  offsetBytes
+                  (length patchBytes)
+                  mergedBytes
+              with
+              | false => .none
+              | true =>
+                decodeTypedValueFromBytes defaultCodecFuel layouts resolvedSubTy mergedBytes
 
 /--
 Fit a scalar store `val` into the existing scalar sub-value `oldRead` at byte
@@ -12808,6 +12993,12 @@ already holds a value is decided as follows:
   slot's byte offset within the target local via `projectionChainByteOffset?`,
   defaulting to the lower bound `0`), and `.unsupported` otherwise.
 No pointer store is committed with its provenance removed.
+Similarly, an in-bounds partial overwrite of a provenance-bearing pointer image
+in a `Value.ptr` or `Value.aggregate` slot (`spliceSubValueAtByteOffset?`
+rejects splits of `ptrBytes`-wide provenance runs via
+`splicePreservesWholePtrImages` so it never fabricates concrete address bits
+from an unknown allocation base address) returns `.unsupported` rather than
+`.ub` (`isInBoundsPartialProvSplice`).
 
 Reference (The Rust Reference 1.98.0, "Behavior considered undefined — Dangling pointers"):
 <https://doc.rust-lang.org/1.98.0/reference/behavior-considered-undefined.html#dangling-pointers>
@@ -13052,7 +13243,28 @@ def writeStackThinPtrTypedDeref
                   layouts
               with
               | .some splicedRoot => commitAtProj .nil splicedRoot
-              | .none => .ub
+              | .none =>
+                let accIsNever : Bool :=
+                  match resolvedAccTyOpt with
+                  | .some { kind := .never, .. } => true
+                  | _ => false
+                match accIsNever with
+                | true => .ub
+                | false =>
+                  match
+                    isInBoundsPartialProvSplice
+                      localDecls
+                      effTargetDecls
+                      targetLayouts
+                      (.some (resolveTyWithLocalDecls effTargetDecls targetLayouts rootDecl.ty))
+                      targetRootVal
+                      (Nat.add baseOff ptrVal.offsetBytes)
+                      resolvedAccTyOpt
+                      val
+                      layouts
+                  with
+                  | true => .unsupported
+                  | false => .ub
           | _, _ => .ub
         let reqBytesOpt : Option Nat :=
           match restProj, val with
@@ -13140,18 +13352,39 @@ def writeStackThinPtrTypedDeref
                 with
                 | .some splicedBase => commitAtProj entry.targetProjection splicedBase
                 | .none =>
-                  match val, oldBaseVal with
-                  | .ptr _ pSz, .aggregate _ _ =>
-                    let slotBytesOpt : Option Nat :=
-                      match baseSubTyOpt with
-                      | .some baseSubTy => tyByteSize effTargetDecls targetLayouts baseSubTy
-                      | .none => .none
-                    ptrStoreBoundsResult
-                      entry.targetProjection
-                      ptrVal.offsetBytes
-                      pSz
-                      slotBytesOpt
-                  | _, _ => .ub
+                  let accIsNever : Bool :=
+                    match resolvedAccTyOpt with
+                    | .some { kind := .never, .. } => true
+                    | _ => false
+                  match accIsNever with
+                  | true => .ub
+                  | false =>
+                    match
+                      isInBoundsPartialProvSplice
+                        localDecls
+                        effTargetDecls
+                        targetLayouts
+                        baseSubTyOpt
+                        oldBaseVal
+                        ptrVal.offsetBytes
+                        resolvedAccTyOpt
+                        val
+                        layouts
+                    with
+                    | true => .unsupported
+                    | false =>
+                      match val, oldBaseVal with
+                      | .ptr _ pSz, .aggregate _ _ =>
+                        let slotBytesOpt : Option Nat :=
+                          match baseSubTyOpt with
+                          | .some baseSubTy => tyByteSize effTargetDecls targetLayouts baseSubTy
+                          | .none => .none
+                        ptrStoreBoundsResult
+                          entry.targetProjection
+                          ptrVal.offsetBytes
+                          pSz
+                          slotBytesOpt
+                      | _, _ => .ub
             | .ub =>
               match
                 placeTouchesUnion
@@ -13345,14 +13578,35 @@ def writeStackThinPtrTypedDeref
                           layouts
               match storeValOpt with
               | .none =>
-                match val, oldVal with
-                | .ptr _ pSz, .aggregate _ _ =>
-                  let slotBytesOpt : Option Nat :=
-                    match subTyOpt with
-                    | .some subTy => tyByteSize effTargetDecls targetLayouts subTy
-                    | .none => .none
-                  ptrStoreBoundsResult fullProj residualBytes pSz slotBytesOpt
-                | _, _ => .ub
+                let accIsNever : Bool :=
+                  match resolvedAccTyOpt with
+                  | .some { kind := .never, .. } => true
+                  | _ => false
+                match accIsNever with
+                | true => .ub
+                | false =>
+                  match
+                    isInBoundsPartialProvSplice
+                      localDecls
+                      effTargetDecls
+                      targetLayouts
+                      subTyOpt
+                      oldVal
+                      residualBytes
+                      resolvedAccTyOpt
+                      val
+                      layouts
+                  with
+                  | true => .unsupported
+                  | false =>
+                    match val, oldVal with
+                    | .ptr _ pSz, .aggregate _ _ =>
+                      let slotBytesOpt : Option Nat :=
+                        match subTyOpt with
+                        | .some subTy => tyByteSize effTargetDecls targetLayouts subTy
+                        | .none => .none
+                      ptrStoreBoundsResult fullProj residualBytes pSz slotBytesOpt
+                    | _, _ => .ub
               | .some storeVal => commitAtProj fullProj storeVal
       | .some .uninit =>
         match rawFullProj, Nat.beq ptrVal.offsetBytes 0 with
@@ -15679,7 +15933,12 @@ checked against the global allocation it points into, or as a pointer outside
 every known allocation:
 
 - The element size is `tyByteSize` of the element `Ty` resolved by
-  `unsizeSliceElemTy?`. An unknown element size faults with `.ub`.
+  `unsizeSliceElemTy?`. An unknown element size returns `.unsupported` (rather
+  than `.ub`) when all known non-size preconditions hold (for a raw pointer into
+  a global allocation, the start offset lies in `[0, length]`; for a reference,
+  the pointer is non-null, aligned, in-bounds at the start offset when pointing
+  into a global allocation, and not a non-empty slice of a known uninhabited
+  element type), and `.ub` whenever one of those known preconditions fails.
 - A raw slice pointer target (`*const [T]` / `*mut [T]`) is not a reference, so
   neither immutability of the allocation nor alignment is required. Into a
   global allocation its `N * size_of::<T>()` bytes must still lie inside the
@@ -15795,7 +16054,7 @@ def evalUnsizeCoercion
         | .some srcTy =>
           match unsizeArrayToSliceSpec? srcTy.kind targetTy.kind with
           | .some n =>
-            let stackTargetValid :=
+            let stackTargetResult : Option Bool :=
               match lookupBorrow mem.borrows ptrVal.tag with
               | .none =>
                 let elemTyOpt : Option Ty :=
@@ -15836,19 +16095,48 @@ def evalUnsizeCoercion
                             (.some elemTy)
                             alloc
                             ptrVal.offsetBytes)
-                    Bool.and
-                      inhabitedOk
+                    .some
                       (Bool.and
-                        mutOk
+                        inhabitedOk
                         (Bool.and
-                          alignedOk
-                          (Nat.ble
-                            (Nat.add ptrVal.offsetBytes totalBytes)
-                            (length alloc.bytes))))
-                  | _, _ => false
+                          mutOk
+                          (Bool.and
+                            alignedOk
+                            (Nat.ble
+                              (Nat.add ptrVal.offsetBytes totalBytes)
+                              (length alloc.bytes)))))
+                  | .some elemTy, .none =>
+                    let ptrInBounds := Nat.ble ptrVal.offsetBytes (length alloc.bytes)
+                    match isTargetRawSlicePtr with
+                    | true =>
+                      match ptrInBounds with
+                      | true => .none
+                      | false => .some false
+                    | false =>
+                      let inhabitedOk :=
+                        match Nat.ble 1 n with
+                        | false => true
+                        | true => Bool.not (tyResolvedIsUninhabited localDecls layouts elemTy)
+                      let alignedOk :=
+                        Bool.and
+                          (checkDerefAlign
+                            localDecls
+                            layouts
+                            (.some elemTy)
+                            ptrVal.offsetBytes)
+                          (checkGlobalAllocAlign
+                            localDecls
+                            layouts
+                            (.some elemTy)
+                            alloc
+                            ptrVal.offsetBytes)
+                      match Bool.and inhabitedOk (Bool.and alignedOk ptrInBounds) with
+                      | true => .none
+                      | false => .some false
+                  | .none, _ => .some false
                 | .none =>
                   match isTargetRawSlicePtr with
-                  | true => true
+                  | true => .some true
                   | false =>
                     match elemTyOpt, elemSzOpt with
                     | .some elemTy, .some elemSz =>
@@ -15856,21 +16144,41 @@ def evalUnsizeCoercion
                         match Nat.ble 1 n with
                         | false => true
                         | true => Bool.not (tyResolvedIsUninhabited localDecls layouts elemTy)
-                      Bool.and
-                        inhabitedOk
+                      .some
                         (Bool.and
-                          (Nat.beq (Nat.mul n elemSz) 0)
+                          inhabitedOk
                           (Bool.and
-                            (Bool.not
-                              (Bool.and
-                                (Nat.beq ptrVal.allocId 0)
-                                (Nat.beq ptrVal.offsetBytes 0)))
-                            (checkDerefAlign
-                              localDecls
-                              layouts
-                              (.some elemTy)
-                              ptrVal.offsetBytes)))
-                    | _, _ => false
+                            (Nat.beq (Nat.mul n elemSz) 0)
+                            (Bool.and
+                              (Bool.not
+                                (Bool.and
+                                  (Nat.beq ptrVal.allocId 0)
+                                  (Nat.beq ptrVal.offsetBytes 0)))
+                              (checkDerefAlign
+                                localDecls
+                                layouts
+                                (.some elemTy)
+                                ptrVal.offsetBytes))))
+                    | .some elemTy, .none =>
+                      let inhabitedOk :=
+                        match Nat.ble 1 n with
+                        | false => true
+                        | true => Bool.not (tyResolvedIsUninhabited localDecls layouts elemTy)
+                      let nonNull :=
+                        Bool.not
+                          (Bool.and
+                            (Nat.beq ptrVal.allocId 0)
+                            (Nat.beq ptrVal.offsetBytes 0))
+                      let alignedOk :=
+                        checkDerefAlign
+                          localDecls
+                          layouts
+                          (.some elemTy)
+                          ptrVal.offsetBytes
+                      match Bool.and inhabitedOk (Bool.and nonNull alignedOk) with
+                      | true => .none
+                      | false => .some false
+                    | .none, _ => .some false
               | .some entry =>
                 let rootValOpt : Option Value :=
                   match activeFrameSlot? locals' mem.callStack entry.targetFrameDepth entry.targetLocal with
@@ -15880,46 +16188,48 @@ def evalUnsizeCoercion
                     match foreignFrameSlot? mem.callStack mem.callerLocals entry.targetFrameDepth entry.targetLocal with
                     | .some (.init v) => .some v
                     | _ => .none
-                match rootValOpt with
-                | .some rootVal =>
-                  let dstElemSzOpt : Option Nat :=
-                    match targetTy.kind with
-                    | .ref _ (.slice dstElem) =>
-                      tyByteSize localDecls layouts { kind := dstElem, layoutIdx := unresolvedLayoutIdx layouts }
-                    | .rawPtr _ (.slice dstElem) =>
-                      tyByteSize localDecls layouts { kind := dstElem, layoutIdx := unresolvedLayoutIdx layouts }
-                    | _ => .none
-                  match
-                    readSliceBackingAggregate?
-                      locals'
-                      rootVal
-                      entry.targetProjection
-                      n
-                      dstElemSzOpt
-                  with
-                  | .some (_, baseIdx, elems) =>
-                    let elemSz := inferElemListByteStride elems
-                    match byteOffsetToElemIdx? ptrVal.offsetBytes elemSz with
-                    | .some rawElemOffset =>
-                      let elemOffset := Nat.add rawElemOffset baseIdx
-                      Nat.ble (Nat.add elemOffset n) (length elems)
-                    | .none => false
-                  | .none =>
-                    match readProjectedValue locals' rootVal entry.targetProjection with
-                    | .ok .unit =>
-                      Bool.and
-                        (Nat.beq ptrVal.offsetBytes 0)
-                        (Nat.beq n 0)
-                    | .ok (.ptr _ _) => true
-                    | _ => false
-                | .none => false
-            match stackTargetValid with
-            | true =>
+                .some
+                  (match rootValOpt with
+                  | .some rootVal =>
+                    let dstElemSzOpt : Option Nat :=
+                      match targetTy.kind with
+                      | .ref _ (.slice dstElem) =>
+                        tyByteSize localDecls layouts { kind := dstElem, layoutIdx := unresolvedLayoutIdx layouts }
+                      | .rawPtr _ (.slice dstElem) =>
+                        tyByteSize localDecls layouts { kind := dstElem, layoutIdx := unresolvedLayoutIdx layouts }
+                      | _ => .none
+                    match
+                      readSliceBackingAggregate?
+                        locals'
+                        rootVal
+                        entry.targetProjection
+                        n
+                        dstElemSzOpt
+                    with
+                    | .some (_, baseIdx, elems) =>
+                      let elemSz := inferElemListByteStride elems
+                      match byteOffsetToElemIdx? ptrVal.offsetBytes elemSz with
+                      | .some rawElemOffset =>
+                        let elemOffset := Nat.add rawElemOffset baseIdx
+                        Nat.ble (Nat.add elemOffset n) (length elems)
+                      | .none => false
+                    | .none =>
+                      match readProjectedValue locals' rootVal entry.targetProjection with
+                      | .ok .unit =>
+                        Bool.and
+                          (Nat.beq ptrVal.offsetBytes 0)
+                          (Nat.beq n 0)
+                      | .ok (.ptr _ _) => true
+                      | _ => false
+                  | .none => false)
+            match stackTargetResult with
+            | .some true =>
               .ok
                 (.aggregate 0 (.ptr ptrVal sz :: .scalar ⟨n, ptrBytes⟩ :: .nil))
                 locals'
                 mem
-            | false => .ub
+            | .some false => .ub
+            | .none => .unsupported
           | .none => .ub
         | .none =>
           match lookupBorrow mem.borrows ptrVal.tag with
@@ -15997,7 +16307,26 @@ def evalUnsizeCoercion
               with
               | true, .some elemTy =>
                 match tyByteSize localDecls layouts elemTy with
-                | .none => .ub
+                | .none =>
+                  match isTargetRawSlicePtr with
+                  | true => .unsupported
+                  | false =>
+                    let alignedOk :=
+                      Bool.and
+                        (checkDerefAlign
+                          localDecls
+                          layouts
+                          (.some elemTy)
+                          ptrVal.offsetBytes)
+                        (checkGlobalAllocAlign
+                          localDecls
+                          layouts
+                          (.some elemTy)
+                          alloc
+                          ptrVal.offsetBytes)
+                    match alignedOk with
+                    | true => .unsupported
+                    | false => .ub
                 | .some elemSz =>
                   let remBytes := Nat.sub (length alloc.bytes) ptrVal.offsetBytes
                   match Nat.beq elemSz 0 with
@@ -18727,12 +19056,15 @@ and only the in-bounds offset rules apply. Otherwise:
   place is known to have `0` bytes: the pointee for `restProj = []`, one element
   for an index, `subLen` elements for a subslice, and the projected sub-place
   otherwise. The decision is taken per projection arm (`mutOk`), and an unknown
-  size, including every untyped call, rejects the mutable borrow; the one
-  exception is the typed pointee of unknown size with `restProj = []` above,
-  which is `.unsupported`.
+  size, including every untyped call, rejects the mutable borrow; for a typed
+  place of unknown size (`restProj = []`, an index/subslice of an array whose
+  element size is unknown, or a projected sub-place of unknown size), the result
+  is `.unsupported` once all known bounds, inhabitation, and alignment checks
+  pass, and `.ub` whenever any of those known checks fails.
 - For index and subslice projections of a typed array pointee the element size
   is `tyByteSize` of the element `Ty` (`sliceOrArrayElemTy?`); an unknown
-  element size faults with `.ub`.
+  element size returns `.unsupported` once index/subslice bounds, inhabitation,
+  and offset-`0` alignment hold, and `.ub` otherwise.
 
 Reference (The Rust Reference 1.98.0, "Behavior considered undefined — Mutating immutable bytes"):
 <https://doc.rust-lang.org/1.98.0/reference/behavior-considered-undefined.html>
@@ -18814,6 +19146,16 @@ def evalGlobalThinPtrDerefBorrow
       let resolvedRest :=
         normalizeSubsliceProjections (stripTransparentProjections rawResolvedRest)
       let remBytes := Nat.sub (length alloc.bytes) parentPtr.offsetBytes
+      let unknownArrInfoOpt : Option (Nat × Option Ty) :=
+        match pointeeTyOpt with
+        | .some { kind := .array elemKind arrLen, layoutIdx := pIdx } =>
+          .some
+            (arrLen,
+             sliceOrArrayElemTy?
+               localDecls
+               layouts
+               { kind := .array elemKind arrLen, layoutIdx := pIdx })
+        | _ => .none
       let elemInfoOpt : Option (Nat × Nat × Option Ty × Option Nat) :=
         match pointeeTyOpt with
         | .some { kind := .array elemKind arrLen, layoutIdx := pIdx } =>
@@ -18870,7 +19212,38 @@ def evalGlobalThinPtrDerefBorrow
           | false => .ub
       | .constantIndex offset minLen fromEnd :: .nil =>
         match elemInfoOpt with
-        | .none => .ub
+        | .none =>
+          match unknownArrInfoOpt with
+          | .none => .ub
+          | .some (maxElems, elemTyOpt) =>
+            let fromEndBoundsOk :=
+              match fromEnd with
+              | false => true
+              | true =>
+                Bool.and
+                  (Nat.ble 1 offset)
+                  (Nat.ble offset maxElems)
+            let idx :=
+              match fromEnd with
+              | true => Nat.sub maxElems offset
+              | false => offset
+            let zeroOffAlignOk :=
+              match Nat.beq idx 0 with
+              | true => alignTargetOk parentPtr.offsetBytes
+              | false => true
+            match
+              Bool.and
+                (Bool.and (inhabitedTargetOk elemTyOpt) (inhabitedTargetOk accessedTyOpt))
+                (Bool.and
+                  (Nat.ble minLen maxElems)
+                  (Bool.and
+                    fromEndBoundsOk
+                    (Bool.and
+                      (Nat.ble (.succ idx) maxElems)
+                      zeroOffAlignOk)))
+            with
+            | true => .unsupported
+            | false => .ub
         | .some (elemSz, maxElems, elemTyOpt, knownElemSzOpt) =>
           let fromEndBoundsOk :=
             match fromEnd with
@@ -18908,7 +19281,39 @@ def evalGlobalThinPtrDerefBorrow
           | false => .ub
       | .subslice fromIdx toIdx fromEnd :: .nil =>
         match elemInfoOpt with
-        | .none => .ub
+        | .none =>
+          match unknownArrInfoOpt with
+          | .none => .ub
+          | .some (maxElems, elemTyOpt) =>
+            match Nat.ble toIdx maxElems with
+            | false => .ub
+            | true =>
+              let endIdx :=
+                match fromEnd with
+                | true => Nat.sub maxElems toIdx
+                | false => toIdx
+              let subLen := Nat.sub endIdx fromIdx
+              let subInhabitedOk : Bool :=
+                Bool.and
+                  (match Nat.ble 1 subLen with
+                   | true => inhabitedTargetOk elemTyOpt
+                   | false => true)
+                  (inhabitedTargetOk accessedTyOpt)
+              let zeroOffAlignOk :=
+                match Nat.beq fromIdx 0 with
+                | true => alignTargetOk parentPtr.offsetBytes
+                | false => true
+              match
+                Bool.and
+                  subInhabitedOk
+                  (Bool.and
+                    (Nat.ble fromIdx endIdx)
+                    (Bool.and
+                      (Nat.ble endIdx maxElems)
+                      zeroOffAlignOk))
+              with
+              | true => .unsupported
+              | false => .ub
         | .some (elemSz, maxElems, elemTyOpt, knownElemSzOpt) =>
           match Nat.ble toIdx maxElems with
           | false => .ub
@@ -18991,7 +19396,18 @@ def evalGlobalThinPtrDerefBorrow
                 | .none => .none
                 | .some subTy => tyByteSize localDecls layouts subTy
             match reqTailBytesOpt with
-            | .none => .ub
+            | .none =>
+              match rawPtrMode, subTyOpt with
+              | false, .some _ =>
+                let newOff := Nat.add parentPtr.offsetBytes fieldOff
+                match
+                  Bool.and
+                    (Bool.and (inhabitedTargetOk subTyOpt) (inhabitedTargetOk accessedTyOpt))
+                    (Bool.and (Nat.ble fieldOff remBytes) (alignTargetOk newOff))
+                with
+                | true => .unsupported
+                | false => .ub
+              | _, _ => .ub
             | .some reqTailBytes =>
               let newOff := Nat.add parentPtr.offsetBytes fieldOff
               match

@@ -5229,10 +5229,14 @@ borrow entry `entry`, before the access itself: `false` (the caller faults with
 `.ub`) when
 1. the backing allocation was deallocated (`entry.allocDead`) or the target
    local is dead or in no live frame;
-2. the address is not guaranteed to be a multiple of `sz`: the target local has
-   a declaration and `checkTargetPlaceAlignWalk` cannot establish
-   `sz`-alignment of `addr(target place) + ptr.offsetBytes` in every placement
-   of the local (in particular when the local's alignment is below `sz`);
+2. the address is not guaranteed to be a multiple of `sz`: for a whole-local
+   borrow (`entry.targetProjection = .nil`), `ptr.offsetBytes` is not a
+   multiple of `sz`; or the target local has a declaration and
+   `checkTargetPlaceAlignWalk` cannot establish `sz`-alignment of
+   `addr(target place) + ptr.offsetBytes` in every placement of the local
+   (in particular when the local's alignment is below `sz`, or when the
+   projected place's byte offset plus `ptr.offsetBytes` is not a multiple of
+   `sz`);
 3. the access is certain to leave the backing local allocation when its whole
    size `localSize` is known (`atomicWholeLocalByteSize?`):
    - for a borrow of a whole local (`entry.targetProjection = .nil`),
@@ -5316,20 +5320,27 @@ def atomicStackAccessOk
       match slot with
       | .init v => .some v
       | _ => .none
+    let wholeLocalOffOk : Bool :=
+      match entry.targetProjection with
+      | .nil => Nat.beq (Nat.mod ptr.offsetBytes sz) 0
+      | _ :: _ => true
     let alignedOk : Bool :=
-      match Nat.ble sz 1, get? targetDecls entry.targetLocal with
-      | true, _ => true
-      | false, .some rootDecl =>
-        checkTargetPlaceAlignWalk
-          targetDecls
-          targetLayouts
-          sz
-          ptr.offsetBytes
-          (.some rootDecl.ty)
-          rootValOpt
-          .none
-          entry.targetProjection
-      | false, .none => true
+      match Nat.ble sz 1 with
+      | true => true
+      | false =>
+        match wholeLocalOffOk, get? targetDecls entry.targetLocal with
+        | false, _ => false
+        | true, .some rootDecl =>
+          checkTargetPlaceAlignWalk
+            targetDecls
+            targetLayouts
+            sz
+            ptr.offsetBytes
+            (.some rootDecl.ty)
+            rootValOpt
+            .none
+            entry.targetProjection
+        | true, .none => true
     let inBoundsOk : Bool :=
       match
         atomicWholeLocalByteSize? targetDecls targetLayouts entry.targetLocal rootValOpt
@@ -5518,6 +5529,16 @@ def atomicWrapperPeelOk
         | _ => false
 
 /--
+Test whether every byte in `bytes` is initialized (`AbstractByte.init`), i.e.
+no byte is `.uninit`.
+-/
+@[reducible]
+def atomicAllBytesInit : List AbstractByte → Bool
+  | .nil => true
+  | .init _ _ :: rest => atomicAllBytesInit rest
+  | .uninit :: _ => false
+
+/--
 Fallback atomic load from an already bounds- and alignment-checked base value
 `baseVal`, handling:
 1. nested single-field variant-`0` wrappers (`.aggregate 0 [inner]`, such as
@@ -5651,6 +5672,14 @@ def atomicFallbackStoreToBase?
         with
         | true => .some (rewrapAtomicSingleFieldWrapper depth (.scalar wSc))
         | false => .none
+      | .int _, .scalar wSc =>
+        match
+          Bool.and
+            (Nat.beq offsetBytes 0)
+            (Bool.and (Nat.beq oldSz ptrBytes) (Nat.beq wSc.sizeBytes ptrBytes))
+        with
+        | true => .some (rewrapAtomicSingleFieldWrapper depth (.scalar wSc))
+        | false => .none
       | _, _ => .none
   | depth, .aggregate 0 (f :: fs) =>
     match targetDeclsEmpty, atomicAllByteScalars (f :: fs) with
@@ -5685,11 +5714,15 @@ declarations and layouts. A dead or uninitialized target is `.ub`.
 
 The fallback is tried when the typed read is `.ub` or `.unsupported`. A
 fallback that loads no value keeps the result of the typed read (`onNone`),
-except that an `.unsupported` read of the base value is `.unsupported`. Keeping
-`onNone` covers a fault while reading the base value at the target place of
-`entry`: that place can be larger than the bytes loaded at `elemTy`, so a fault
-in it does not show that the load is undefined, and an `.unsupported` typed read
-stays `.unsupported`.
+except that an `.unsupported` read of the base value is `.unsupported`, and a
+non-pointer load whose byte range in `baseVal` is fully initialized and carries
+pointer provenance (`abstractBytesHaveProv`) returns `.unsupported` rather than
+`.ub`, matching `atomicGlobalTypedLoad` on global relocations (the bytes of an
+initialized pointer are not an integer the model knows, not undefined behavior).
+Keeping `onNone` covers a fault while reading the base value at the target
+place of `entry`: that place can be larger than the bytes loaded at `elemTy`,
+so a fault in it does not show that the load is undefined, and an `.unsupported`
+typed read stays `.unsupported`.
 
 Reference (The Rust Reference, "Behavior considered undefined"):
 <https://doc.rust-lang.org/1.98.0/reference/behavior-considered-undefined.html>
@@ -5754,7 +5787,52 @@ def atomicStackTypedLoad
           baseVal
       with
       | .some loadedVal => .ok loadedVal locals
-      | .none => onNone
+      | .none =>
+        let baseRangeHasInitProv : Bool :=
+          match cls with
+          | .ptr => false
+          | _ =>
+            let peeled := peelAtomicSingleFieldWrapper 8 baseVal
+            let directPtrHit : Bool :=
+              match peeled.1, peeled.2 with
+              | .zero, .ptr _ pSz =>
+                Bool.and (Nat.beq pSz ptrBytes) (Nat.ble (Nat.add ptr.offsetBytes sz) pSz)
+              | .succ _, .ptr _ pSz =>
+                Bool.and
+                  wrapperPeelOk
+                  (Bool.and (Nat.beq pSz ptrBytes) (Nat.ble (Nat.add ptr.offsetBytes sz) pSz))
+              | _, _ => false
+            match directPtrHit with
+            | true => true
+            | false =>
+              let encodedOpt : Option (List AbstractByte) :=
+                match baseVal with
+                | .ptr _ _ => encodeUntypedValueToBytes defaultCodecFuel baseVal
+                | .aggregate varIdx fields =>
+                  match
+                    placeTyResolved
+                      targetDecls
+                      targetLayouts
+                      { local_ := entry.targetLocal, projection := entry.targetProjection }
+                  with
+                  | .some projTy =>
+                    match
+                      resolveFaithfulAggregateTy? targetDecls targetLayouts projTy varIdx fields
+                    with
+                    | .some resolvedTy => encodeTypedValueToBytes targetLayouts resolvedTy baseVal
+                    | .none => .none
+                  | .none => .none
+                | _ => .none
+              match encodedOpt with
+              | .none => false
+              | .some encodedBytes =>
+                match sliceAbstractBytes encodedBytes ptr.offsetBytes sz with
+                | .none => false
+                | .some sliceBytes =>
+                  Bool.and (atomicAllBytesInit sliceBytes) (abstractBytesHaveProv sliceBytes)
+        match baseRangeHasInitProv with
+        | true => .unsupported
+        | false => onNone
     | .ub => onNone
     | .unsupported => .unsupported
   match activeFrameSlot? locals mem.callStack entry.targetFrameDepth entry.targetLocal with
@@ -5841,7 +5919,13 @@ Reference (The Rust Reference, "Behavior considered undefined"):
 
 Modeling choice: apart from the atomic-specific checks made by its callers, an
 atomic store, exchange, read-modify-write, or successful compare-exchange
-writes memory like a plain store of a `T` through the same pointer.
+writes memory like a plain store of a `T` through the same pointer. For an
+undeclared or flattened peelable single-field wrapper around a pointer value, a
+full-width scalar overwrite replaces the pointer with the provenance-free scalar
+(`atomicFallbackStoreToBase?`), while an in-bounds narrower partial scalar
+overwrite returns `.unsupported` rather than `.ub` (`isPartialWrappedPtrStore`)
+because the abstract memory model does not assign concrete allocation base
+addresses.
 -/
 def atomicStackTypedStore
     (cls : AtomicValueClass)
@@ -5920,6 +6004,38 @@ def atomicStackTypedStore
           | .none => .none
         | _ => .none
     | _ => .none
+  let isPartialWrappedPtrStore
+      (targetLocals : List LocalSlot)
+      (targetDecls : List LocalDecl)
+      (targetLayouts : LayoutTable) :
+      Bool :=
+    match val with
+    | .scalar wSc =>
+      match atomicWrapperPeelOk targetDecls targetLayouts entry, get? targetLocals entry.targetLocal with
+      | true, .some (.init targetRootVal) =>
+        let baseRes : ProjReadResult :=
+          match entry.targetProjection with
+          | .nil => .ok targetRootVal
+          | pHead :: pTail =>
+            readProjectedForLocal
+              targetLocals
+              targetDecls
+              targetLayouts
+              entry.targetLocal
+              targetRootVal
+              (pHead :: pTail)
+        match baseRes with
+        | .ok baseVal =>
+          let peeled := peelAtomicSingleFieldWrapper 8 baseVal
+          match peeled.1, peeled.2 with
+          | .succ _, .ptr _ oldSz =>
+            Bool.and
+              (Nat.beq oldSz ptrBytes)
+              (Nat.ble (Nat.add ptr.offsetBytes wSc.sizeBytes) oldSz)
+          | _, _ => false
+        | _ => false
+      | _, _ => false
+    | _ => false
   match activeFrameSlot? locals mem.callStack entry.targetFrameDepth entry.targetLocal with
   | .some _ =>
     match
@@ -5943,7 +6059,10 @@ def atomicStackTypedStore
     | .ub =>
       match fallbackStore locals bodyLocalDecls bodyLayouts with
       | .some locals₂ => .ok locals₂ mem
-      | .none => .ub
+      | .none =>
+        match isPartialWrappedPtrStore locals bodyLocalDecls bodyLayouts with
+        | true => .unsupported
+        | false => .ub
   | .none =>
     match projHasDynamicIndex entry.targetProjection with
     | true => .unsupported
@@ -5991,7 +6110,10 @@ def atomicStackTypedStore
             match commitForeignFrameLocals mem frameTarget targetLocals₂ with
             | .some mem₂ => .ok locals mem₂
             | .none => .ub
-          | .none => .ub
+          | .none =>
+            match isPartialWrappedPtrStore frameTarget.locals targetDecls targetLayouts with
+            | true => .unsupported
+            | false => .ub
 
 /--
 Outcome of scanning a global allocation's relocation table over the pointer
@@ -6106,10 +6228,15 @@ def atomicGlobalTypedLoad
 
 /--
 Write an atomic intrinsic's return value `retVal` to `destination` and advance
-to `targetBb`, enforcing active Tree Borrows protectors (`evalPlaceWrite`) on
-both direct and dereferenced destinations, typed layout/alignment checks
-(`bodyLocalDecls`, `bodyLayouts`), and zero-byte non-borrow deref stores
-(`zeroSizedNonBorrowDerefWriteOk`, e.g. returning `()` to `*zst_mut_ref`).
+to `targetBb`, delegating to `writeReturnDestination` (with whole-local type
+validation via `validateValueForTy?` when `bodyLocalDecls` is non-empty) so
+both direct and dereferenced destinations enforce active Tree Borrows
+protectors, union-field protector and invalidation collapse
+(`derefWriteUnionProtectorUB`, `invalidateDerefWriteBorrowsWithLayouts`,
+`resolveBorrowWriteLocalProj`), foreign-frame dereference writes, `opaqueCast`
+destinations, and typed layout/alignment checks, plus zero-byte non-borrow
+deref stores (`zeroSizedNonBorrowDerefWriteOk`, e.g. returning `()` to
+`*zst_mut_ref`).
 
 Reference (The Rust Reference, "Behavior considered undefined"):
 <https://doc.rust-lang.org/1.98.0/reference/behavior-considered-undefined.html>
@@ -6126,7 +6253,7 @@ makes a zero-byte store through a pointer outside every allocation defined
 (`zeroSizedNonBorrowDerefWriteOk`). Modeling choice, not a documented
 guarantee: the second passage leaves the aliasing rules undetermined, and the
 model uses Tree Borrows with function-entry protectors, as for every other
-write (`evalPlaceWrite`).
+write (`writeReturnDestination` / `evalPlaceWrite`).
 -/
 def writeAtomicIntrinsicReturn
     (s : MachineState)
@@ -6137,92 +6264,24 @@ def writeAtomicIntrinsicReturn
     (bodyLocalDecls : List LocalDecl)
     (bodyLayouts : LayoutTable) :
     MirStepNode :=
-  match destination.projection with
-  | .deref :: restProj =>
+  let nilTyValid : Bool :=
+    match destination.projection, bodyLocalDecls with
+    | .nil, _ :: _ =>
+      validateValueForTy? bodyLayouts (placeTy bodyLocalDecls bodyLayouts destination) retVal
+    | _, _ => true
+  match nilTyValid with
+  | false => MirStepNode.fail .ub
+  | true =>
     match
-      evalPlaceWrite
+      writeReturnDestination
         locals'
-        s.memory.borrows
+        s.memory
         destination
         retVal
-        s.memory.activeProtectors
         bodyLocalDecls
         bodyLayouts
-        s.memory.callStack
     with
-    | .ok updatedLocals =>
-      match derefWriteTreeUB locals' s.memory.borrows destination with
-      | true => MirStepNode.fail .ub
-      | false =>
-        let borrows' :=
-          invalidateDerefWriteBorrows
-            locals'
-            s.memory.borrows
-            destination
-            restProj
-            s.memory.callerLocals
-            s.memory.callStack
-        MirStepNode.step {
-          frame := {
-            s.frame with
-            blockIdx := targetBb
-            stmtIdx := 0
-            locals := updatedLocals
-          }
-          memory := { s.memory with borrows := borrows' }
-        }
-    | .ub =>
-      match
-        zeroSizedNonBorrowDerefWriteOk
-          locals'
-          s.memory.borrows
-          s.memory.globals
-          destination
-          retVal
-          bodyLocalDecls
-          bodyLayouts
-      with
-      | true =>
-        MirStepNode.step {
-          frame := {
-            s.frame with
-            blockIdx := targetBb
-            stmtIdx := 0
-            locals := locals'
-          }
-          memory := s.memory
-        }
-      | false =>
-        match
-          foreignFrameDerefWrite
-            locals' s.memory destination restProj retVal bodyLocalDecls bodyLayouts
-        with
-        | .ok updatedLocals mem' =>
-          MirStepNode.step {
-            frame := {
-              s.frame with
-              blockIdx := targetBb
-              stmtIdx := 0
-              locals := updatedLocals
-            }
-            memory := mem'
-          }
-        | .ub => MirStepNode.fail .ub
-        | .unsupported => MirStepNode.unsupported
-    | .unsupported => MirStepNode.unsupported
-  | _ =>
-    match
-      evalPlaceWrite
-        locals'
-        s.memory.borrows
-        destination
-        retVal
-        s.memory.activeProtectors
-        bodyLocalDecls
-        bodyLayouts
-        s.memory.callStack
-    with
-    | .ok updatedLocals =>
+    | .ok updatedLocals mem' =>
       MirStepNode.step {
         frame := {
           s.frame with
@@ -6230,16 +6289,41 @@ def writeAtomicIntrinsicReturn
           stmtIdx := 0
           locals := updatedLocals
         }
-        memory := invalidateDirectDestWriteBorrows s.memory locals' destination
+        memory := mem'
       }
-    | .ub => MirStepNode.fail .ub
+    | .ub =>
+      match destination.projection with
+      | .deref :: _ =>
+        match
+          zeroSizedNonBorrowDerefWriteOk
+            locals'
+            s.memory.borrows
+            s.memory.globals
+            destination
+            retVal
+            bodyLocalDecls
+            bodyLayouts
+        with
+        | true =>
+          MirStepNode.step {
+            frame := {
+              s.frame with
+              blockIdx := targetBb
+              stmtIdx := 0
+              locals := locals'
+            }
+            memory := s.memory
+          }
+        | false => MirStepNode.fail .ub
+      | _ => MirStepNode.fail .ub
     | .unsupported => MirStepNode.unsupported
 
 /--
 Evaluate a memory-accessing atomic intrinsic whose `dst` pointer `dstPtr` has no
 stack borrow entry and points into the global allocation `alloc`. Checks, in
 order:
-1. `alloc` is aligned to at least `sz`, else `.ub`;
+1. `alloc` is aligned to at least `sz` and `dstPtr.offsetBytes` is a multiple
+   of `sz`, else `.ub`;
 2. `[dstPtr.offsetBytes, dstPtr.offsetBytes + sz)` is in bounds, else `.ub`;
 3. an immutable allocation (`Mutability.not`) admits only a `Relaxed` load
    (`isRelaxedLoad`) of a supported width (`atomicWidthSupported`); every other
@@ -6330,7 +6414,9 @@ def evalAtomicGlobalOp
     MirStepNode :=
   match
     Bool.and
-      (Nat.ble sz alloc.align.bytes)
+      (Bool.and
+        (Nat.ble sz alloc.align.bytes)
+        (Nat.beq (Nat.mod dstPtr.offsetBytes sz) 0))
       (Nat.ble (Nat.add dstPtr.offsetBytes sz) (length alloc.bytes))
   with
   | false => MirStepNode.fail .ub
@@ -6580,14 +6666,17 @@ so a fence changes nothing in the modeled state.
    `findTrustedLayoutForKind?`), layout size equal to `ptrBytes` (rejecting
    wide custom-DST pointers), else `MirStepNode.unsupported`.
 4. Argument values of the declared types (`atomicMemOpArgsOk`), else `.ub`.
-5. `dst` is not the null pointer value and its byte offset is a multiple of
-   `size_of::<T>()`, else `.ub`.
+5. `dst` is not the null pointer value (`allocId = 0 ∧ offsetBytes = 0`), else
+   `.ub`.
 6. A pointer without a stack borrow entry must point into a global allocation
-   (`evalAtomicGlobalOp`), else `.ub` (dangling).
+   (`evalAtomicGlobalOp`, which checks `size_of::<T>()` allocation and offset
+   alignment and bounds), else `.ub` (dangling).
 7. A stack pointer must pass `atomicStackAccessOk` (live, `size_of::<T>()`
-   aligned, inside its backing allocation), else `.ub`; then the width must be
-   supported (`atomicWidthSupported`) and the access must stay inside the
-   borrowed place (`atomicStackAccessInBorrowedPlace`), else
+   aligned using `ptr.offsetBytes` for whole-local borrows and
+   `addr(target place) + ptr.offsetBytes` via `checkTargetPlaceAlignWalk` for
+   projected borrows, inside its backing allocation), else `.ub`; then the width
+   must be supported (`atomicWidthSupported`) and the access must stay inside
+   the borrowed place (`atomicStackAccessInBorrowedPlace`), else
    `MirStepNode.unsupported`; then `evalAtomicStackOp`.
 Alignment and bounds faults precede the width check, so an out-of-bounds or
 misaligned access of an unsupported width (such as a 16-byte load from a 4-byte
@@ -6610,17 +6699,18 @@ Reference (The Rust Reference, "Behavior considered undefined"):
 > a misaligned pointer."
 
 Justification: the first quotation gives an atomic place alignment equal to its
-size, so steps 5 and 7 require `size_of::<T>()` alignment; the second makes a
+size, so steps 6 and 7 require `size_of::<T>()` alignment; the second makes a
 dangling or misaligned access undefined behavior.
 
 Modeling choices and assumptions, stated per the correspondence policy: (a)
 single-threaded execution, so orderings do not affect results, atomic
 operations are indivisible, and the data-race rule quoted at
-`evalAtomicStackOp` holds vacuously; (b) byte offsets are measured from the
-borrow's target place, as in `checkDerefAlign`; (c) an ordering the stable
-wrappers reject, a type the model does not classify, and an unsupported width
-are unsupported, not undefined behavior; (d) a matching weak compare-exchange
-on a writable place is unsupported (`evalAtomicStackOp`).
+`evalAtomicStackOp` holds vacuously; (b) alignment of a projected stack borrow
+without declarations cannot be refuted and is accepted conservatively (as in
+`atomicStackAccessOk`); (c) an ordering the stable wrappers reject, a type the
+model does not classify, and an unsupported width are unsupported, not undefined
+behavior; (d) a matching weak compare-exchange on a writable place is
+unsupported (`evalAtomicStackOp`).
 -/
 def evalAtomicIntrinsicCall
     (kind : RustIntrinsicKind)
@@ -6692,11 +6782,7 @@ def evalAtomicIntrinsicCall
                 match atomicMemOpArgsOk kind cls sz ptrBytes op with
                 | false => MirStepNode.fail .ub
                 | true =>
-                  match
-                    Bool.or
-                      (Bool.and (Nat.beq dstPtr.allocId 0) (Nat.beq dstPtr.offsetBytes 0))
-                      (Bool.not (Nat.beq (Nat.mod dstPtr.offsetBytes sz) 0))
-                  with
+                  match Bool.and (Nat.beq dstPtr.allocId 0) (Nat.beq dstPtr.offsetBytes 0) with
                   | true => MirStepNode.fail .ub
                   | false =>
                     match lookupBorrow s.memory.borrows dstPtr.tag with
