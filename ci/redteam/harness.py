@@ -1103,6 +1103,7 @@ def _run_bounded_subprocess(
     parent_close_after_spawn: tuple[int, ...] = (),
     extra_read_fd: int | None = None,
     extra_chunks: list[bytes] | None = None,
+    extra_read_fds: Sequence[tuple[int, list[bytes], int]] = (),
 ) -> subprocess.CompletedProcess[str]:
     children_before = _own_child_pids()
     _reaper_enter()
@@ -1118,6 +1119,7 @@ def _run_bounded_subprocess(
             parent_close_after_spawn=parent_close_after_spawn,
             extra_read_fd=extra_read_fd,
             extra_chunks=extra_chunks,
+            extra_read_fds=extra_read_fds,
         )
     finally:
         _reaper_exit()
@@ -1135,17 +1137,31 @@ def _run_bounded_subprocess_inner(
     parent_close_after_spawn: tuple[int, ...] = (),
     extra_read_fd: int | None = None,
     extra_chunks: list[bytes] | None = None,
+    extra_read_fds: Sequence[tuple[int, list[bytes], int]] = (),
 ) -> subprocess.CompletedProcess[str]:
-    buckets: list[list[bytes]] = [[], []]
+    extra_specs: list[tuple[int, list[bytes], int]] = list(extra_read_fds)
     if extra_read_fd is not None:
-        buckets.append(extra_chunks if extra_chunks is not None else [])
+        extra_specs.insert(
+            0,
+            (
+                extra_read_fd,
+                extra_chunks if extra_chunks is not None else [],
+                _MAX_CAPTURE_BYTES,
+            ),
+        )
+    buckets: list[list[bytes]] = [[], []]
+    caps: list[int] = [_MAX_CAPTURE_BYTES, _MAX_CAPTURE_BYTES]
+    for _, dest_chunks, cap in extra_specs:
+        buckets.append(dest_chunks)
+        caps.append(cap)
 
     def _drain(stream: Any, idx: int) -> None:
         kept = 0
+        cap = caps[idx]
         try:
             while chunk := stream.read(65_536):
-                if kept < _MAX_CAPTURE_BYTES:
-                    take = chunk[: _MAX_CAPTURE_BYTES - kept]
+                if kept < cap:
+                    take = chunk[: cap - kept]
                     buckets[idx].append(take)
                     kept += len(take)
         finally:
@@ -1183,10 +1199,10 @@ def _run_bounded_subprocess_inner(
     root_start = root_info[4] if root_info is not None else None
     assert proc.stdout is not None and proc.stderr is not None
     streams: list[Any] = [proc.stdout, proc.stderr]
-    if extra_read_fd is not None:
+    for rfd, _, _ in extra_specs:
         if parent_close_fds is not None:
-            parent_close_fds.discard(extra_read_fd)
-        streams.append(os.fdopen(extra_read_fd, "rb"))
+            parent_close_fds.discard(rfd)
+        streams.append(os.fdopen(rfd, "rb"))
     threads = [
         threading.Thread(target=_drain, args=(s, i), daemon=True)
         for i, s in enumerate(streams)
@@ -2247,6 +2263,9 @@ def _run_bwrap_bounded_subprocess(
     timeout: int,
     cwd: Path | None = None,
     env: dict[str, str] | None = None,
+    extra_pass_fds: tuple[int, ...] = (),
+    extra_parent_close_fds: set[int] | None = None,
+    extra_read_fds: Sequence[tuple[int, list[bytes], int]] = (),
 ) -> tuple[subprocess.CompletedProcess[str], int | None]:
     """Run a `bwrap` command with a private `--json-status-fd` pipe.
 
@@ -2258,6 +2277,8 @@ def _run_bwrap_bounded_subprocess(
     del env
     r_fd, w_fd = os.pipe()
     open_fds = {r_fd, w_fd}
+    if extra_parent_close_fds is not None:
+        open_fds.update(extra_parent_close_fds)
     status_chunks: list[bytes] = []
     try:
         run_cmd = build_cmd(w_fd)
@@ -2266,15 +2287,19 @@ def _run_bwrap_bounded_subprocess(
             cwd=cwd,
             env=dict(_BWRAP_LAUNCHER_ENV),
             timeout=timeout,
-            pass_fds=(w_fd,),
+            pass_fds=(w_fd, *extra_pass_fds),
             parent_close_fds=open_fds,
-            parent_close_after_spawn=(w_fd,),
-            extra_read_fd=r_fd,
-            extra_chunks=status_chunks,
+            parent_close_after_spawn=(w_fd, *extra_pass_fds),
+            extra_read_fds=(
+                (r_fd, status_chunks, _MAX_CAPTURE_BYTES),
+                *extra_read_fds,
+            ),
         )
     finally:
         for fd in list(open_fds):
             open_fds.discard(fd)
+            if extra_parent_close_fds is not None:
+                extra_parent_close_fds.discard(fd)
             try:
                 os.close(fd)
             except OSError:
@@ -2564,6 +2589,12 @@ def _build_bwrap_cmd(
         wrapped.extend(["--ro-bind", str(rp), str(rp)])
     for rp in rw_resolved:
         wrapped.extend(["--bind", str(rp), str(rp)])
+    # Remount the empty rootfs and every masked directory read-only so jailed
+    # code cannot bypass the bounded `/tmp` tmpfs cap by writing into `/` or
+    # masked prefixes.
+    wrapped.extend(["--remount-ro", "/"])
+    for mp in masked_dedup:
+        wrapped.extend(["--remount-ro", str(mp)])
     rw_env = {"HOME": "/tmp", "TMPDIR": "/tmp", "XDG_CACHE_HOME": "/tmp"}
     for key in ("HOME", "XDG_CACHE_HOME", "TMPDIR"):
         if raw_v := env.get(key):
@@ -3422,10 +3453,14 @@ class _BoundedReadStream(io.RawIOBase):
         return b"" if want >= 0 else b"".join(parts)
 
 
+_MAX_COMPRESSED_STREAMS = 64
+
+
 def _read_bounded_bz2(raw_fh: Any) -> io.BytesIO:
     """Decompress bzip2 within byte bounds and reject trailing garbage."""
     buf, out = bytearray(), bytearray()
     decomp: bz2.BZ2Decompressor | None = None
+    streams = 0
     while True:
         if decomp is None:
             if not buf and not (chunk := raw_fh.read(65_536)):
@@ -3440,6 +3475,11 @@ def _read_bounded_bz2(raw_fh: Any) -> io.BytesIO:
                     raise InvalidSubmissionError(
                         "trailing non-bzip2 data after tar stream disallowed"
                     )
+            streams += 1
+            if streams > _MAX_COMPRESSED_STREAMS:
+                raise InvalidSubmissionError(
+                    "tar archive exceeds compressed stream limit"
+                )
             decomp = bz2.BZ2Decompressor()
         if decomp.needs_input and not buf:
             if not (chunk := raw_fh.read(65_536)):
@@ -3465,6 +3505,7 @@ def _read_bounded_bz2(raw_fh: Any) -> io.BytesIO:
 def _read_bounded_xz(raw_fh: Any) -> io.BytesIO:
     buf, out = bytearray(), bytearray()
     decomp: lzma.LZMADecompressor | None = None
+    streams = 0
     while True:
         if decomp is None:
             while len(buf) < 4 and (chunk := raw_fh.read(65_536)):
@@ -3475,6 +3516,11 @@ def _read_bounded_xz(raw_fh: Any) -> io.BytesIO:
                     buf.extend(chunk)
             if not buf:
                 break
+            streams += 1
+            if streams > _MAX_COMPRESSED_STREAMS:
+                raise InvalidSubmissionError(
+                    "tar archive exceeds compressed stream limit"
+                )
             decomp = lzma.LZMADecompressor(
                 format=lzma.FORMAT_XZ, memlimit=MAX_XZ_DECOMPRESS_MEM_BYTES
             )
@@ -5928,6 +5974,270 @@ def _reset_scratch_dirs(tmp_root: Path) -> None:
         ) from exc
 
 
+_MAX_COMPILED_MODULE_STREAM_BYTES = MAX_COMPILED_ARTIFACT_BYTES * 2 + 4096
+# Runs inside the zero-host-rw `bwrap` compile jail: closes the artifact
+# transfer pipe before invoking `lean` (so untrusted `#eval` cannot see or
+# write it), builds into the kernel-capped `/tmp` tmpfs, then validates and
+# streams only the single target module's `.olean`/`.ir` parts back out.
+_BWRAP_LEAN_STAGE_SCRIPT = (
+    "import os, stat, subprocess, sys\n"
+    "art_fd = int(sys.argv[1])\n"
+    "stage_dir, leaf = sys.argv[2], sys.argv[3]\n"
+    "max_part = int(sys.argv[4])\n"
+    "parts = sys.argv[5].split(',')\n"
+    "lean_cmd = sys.argv[6:]\n"
+    "os.makedirs(stage_dir, mode=0o700, exist_ok=True)\n"
+    "p = subprocess.run(lean_cmd, stdin=subprocess.DEVNULL, close_fds=True)\n"
+    "if p.returncode != 0:\n"
+    "    sys.exit(128 - p.returncode if p.returncode < 0 else p.returncode)\n"
+    "ro = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)\n"
+    "out = os.fdopen(art_fd, 'wb', closefd=True)\n"
+    "for suf in parts:\n"
+    "    name = f'{leaf}.{suf}'\n"
+    "    path = os.path.join(stage_dir, name)\n"
+    "    try:\n"
+    "        lst = os.lstat(path)\n"
+    "    except FileNotFoundError:\n"
+    "        continue\n"
+    "    if not stat.S_ISREG(lst.st_mode):\n"
+    "        out.write(\n"
+    "            f'ERR non-regular or symlink stage artifact `{name}`\\n'"
+    ".encode()\n"
+    "        )\n"
+    "        out.flush()\n"
+    "        sys.exit(0)\n"
+    "    if lst.st_nlink != 1:\n"
+    "        out.write(\n"
+    "            f'ERR hardlinked stage artifact `{name}` "
+    "(nlink={lst.st_nlink})\\n'.encode()\n"
+    "        )\n"
+    "        out.flush()\n"
+    "        sys.exit(0)\n"
+    "    try:\n"
+    "        fd = os.open(path, ro)\n"
+    "    except OSError as exc:\n"
+    "        out.write(\n"
+    "            f'ERR unreadable stage artifact `{name}`: {exc}\\n'.encode()\n"
+    "        )\n"
+    "        out.flush()\n"
+    "        sys.exit(0)\n"
+    "    with os.fdopen(fd, 'rb') as fh:\n"
+    "        fst = os.fstat(fh.fileno())\n"
+    "        if (\n"
+    "            not stat.S_ISREG(fst.st_mode)\n"
+    "            or fst.st_nlink != 1\n"
+    "            or fst.st_size > max_part\n"
+    "        ):\n"
+    "            out.write(\n"
+    "                f'ERR stage artifact `{name}` invalid or oversize\\n'"
+    ".encode()\n"
+    "            )\n"
+    "            out.flush()\n"
+    "            sys.exit(0)\n"
+    "        data = fh.read(max_part + 1)\n"
+    "    if len(data) > max_part:\n"
+    "        out.write(\n"
+    "            f'ERR stage artifact `{name}` exceeds size cap\\n'.encode()\n"
+    "        )\n"
+    "        out.flush()\n"
+    "        sys.exit(0)\n"
+    "    out.write(f'PART {name} {len(data)}\\n'.encode())\n"
+    "    out.write(data)\n"
+    "out.write(b'END\\n')\n"
+    "out.flush()\n"
+)
+
+
+def _promote_streamed_module(
+    stream_bytes: bytes, final: Path, mod: str
+) -> tuple[bool, str | None]:
+    """Validate a framed tmpfs-compile stream and write `0o444` files."""
+    if len(stream_bytes) > _MAX_COMPILED_MODULE_STREAM_BYTES:
+        return False, "compiled module output stream exceeds size cap"
+    segs = mod.split(".")
+    leaf = segs[-1]
+    allowed_names = frozenset(
+        f"{leaf}.{part}" for part in (*_OLEAN_PARTS, *_IR_PARTS)
+    )
+    parsed: dict[str, bytes] = {}
+    pos = 0
+    end_seen = False
+    total = len(stream_bytes)
+    while pos < total:
+        nl = stream_bytes.find(b"\n", pos)
+        if nl < 0:
+            return False, "truncated compiled artifact stream header"
+        header = stream_bytes[pos:nl].decode("utf-8", errors="replace")
+        pos = nl + 1
+        if header == "END":
+            end_seen = True
+            break
+        if header.startswith("ERR "):
+            return False, header[4:].strip() or "invalid stage artifact"
+        if not header.startswith("PART "):
+            return False, "malformed compiled artifact stream frame"
+        fields = header.split(" ")
+        if len(fields) != 3:
+            return False, "malformed compiled artifact stream header"
+        name, raw_sz = fields[1], fields[2]
+        if name not in allowed_names or name in parsed:
+            return False, f"unexpected or duplicate stage artifact `{name}`"
+        try:
+            size = int(raw_sz)
+        except ValueError:
+            return False, f"invalid stage artifact size for `{name}`"
+        if size < 0 or size > MAX_COMPILED_ARTIFACT_BYTES or pos + size > total:
+            return False, f"stage artifact `{name}` size out of bounds"
+        parsed[name] = stream_bytes[pos : pos + size]
+        pos += size
+    if not end_seen or pos != total:
+        return False, "incomplete compiled artifact stream"
+    if f"{leaf}.olean" not in parsed:
+        return False, f"no regular `{leaf}.olean` produced"
+
+    _, dir_ro = _open_flags()
+    fds: list[int] = []
+    try:
+        f_fd = os.open(final, dir_ro)
+        fds.append(f_fd)
+        for seg in segs[:-1]:
+            try:
+                os.mkdir(seg, 0o700, dir_fd=f_fd)
+            except FileExistsError:
+                pass
+            f_fd = os.open(seg, dir_ro, dir_fd=f_fd)
+            fds.append(f_fd)
+        for name, data in sorted(parsed.items()):
+            try:
+                os.stat(name, dir_fd=f_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                pass
+            else:
+                raise OracleInfrastructureError(
+                    f"compiled artifact already exists for module {mod}"
+                )
+            dst_fd = os.open(
+                name,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                0o600,
+                dir_fd=f_fd,
+            )
+            try:
+                with os.fdopen(dst_fd, "wb") as dst_h:
+                    dst_fd = -1
+                    dst_h.write(data)
+                    dst_h.flush()
+                    os.fchmod(dst_h.fileno(), 0o444)
+            finally:
+                if dst_fd >= 0:
+                    os.close(dst_fd)
+        return True, None
+    except OSError as exc:
+        raise OracleInfrastructureError(
+            f"cannot promote compiled artifacts for module {mod}: {exc}"
+        ) from exc
+    finally:
+        for fd in fds:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _compile_lean_module_in_tmpfs_bwrap(
+    *,
+    mod: str,
+    lean_bin: Path,
+    src_path: Path,
+    work: Path,
+    ro_paths: Sequence[Path],
+    env: Mapping[str, str],
+    timeout: int,
+    protected_paths: Iterable[Path] = (),
+    deny_inside_protected: Iterable[Path] = (),
+    fsize_limit_kb: int | None = None,
+) -> tuple[subprocess.CompletedProcess[str], bytes]:
+    """Compile one Lean module inside `bwrap` with zero host-writable mounts.
+
+    Every file written by `lean` or untrusted `#eval` lands in the sandbox's
+    kernel-capped `/tmp` tmpfs and vanishes when the jail exits, preventing
+    small-file exhaustion of host storage. Only the single target module's
+    validated `.olean`/`.ir` parts cross back over a private pipe closed in
+    the `lean` child process.
+    """
+    mod_rel = mod.replace(".", "/")
+    segs = mod.split(".")
+    leaf = segs[-1]
+    stage_parent = Path("/tmp/_anneal_stage") / Path(*segs[:-1])
+    out_olean = Path("/tmp/_anneal_stage") / f"{mod_rel}.olean"
+    lean_cmd = [
+        str(lean_bin),
+        "-j1",
+        "-M2048",
+        "-t0",
+        "-DElab.async=false",
+        "-Ddebug.skipKernelTC=false",
+        f"--root={work}",
+        "-o",
+        str(out_olean),
+        str(src_path),
+    ]
+    part_list = ",".join((*_OLEAN_PARTS, *_IR_PARTS))
+    art_r, art_w = os.pipe()
+    art_fds = {art_r, art_w}
+    art_chunks: list[bytes] = []
+    prot = tuple(protected_paths)
+    deny = tuple(deny_inside_protected)
+    try:
+        proc, status_rc = _run_bwrap_bounded_subprocess(
+            lambda status_fd: _build_bwrap_cmd(
+                [
+                    sys.executable,
+                    "-I",
+                    "-B",
+                    "-c",
+                    _BWRAP_LEAN_STAGE_SCRIPT,
+                    str(art_w),
+                    str(stage_parent),
+                    leaf,
+                    str(MAX_COMPILED_ARTIFACT_BYTES),
+                    part_list,
+                    *lean_cmd,
+                ],
+                ro_paths=ro_paths,
+                rw_paths=(),
+                chdir=work,
+                env=dict(env),
+                fsize_limit_kb=fsize_limit_kb,
+                require_bwrap=True,
+                protected_paths=prot,
+                deny_inside_protected=deny,
+                disable_userns=True,
+                json_status_fd=status_fd,
+            ),
+            cwd=work,
+            env=dict(env),
+            timeout=max(1, int(math.ceil(timeout))),
+            extra_pass_fds=(art_w,),
+            extra_parent_close_fds=art_fds,
+            extra_read_fds=(
+                (art_r, art_chunks, _MAX_COMPILED_MODULE_STREAM_BYTES + 1),
+            ),
+        )
+    finally:
+        for fd in list(art_fds):
+            art_fds.discard(fd)
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    if status_rc is None:
+        raise OracleInfrastructureError(
+            f"outer sandbox failed to start: {proc.stderr.strip()[:240]}"
+        )
+    return proc, b"".join(art_chunks)
+
+
 def _promote_compiled_module(
     stage: Path, final: Path, mod: str
 ) -> tuple[bool, str | None]:
@@ -6296,26 +6606,23 @@ def _verify_olean_defender_baseline(
             baseline_cache.cache_dir if baseline_cache is not None else None
         )
         deny_cache = (cache_dir,) if cache_dir is not None else ()
-        ctrl_ro: list[Path] = [ctrl_work]
+        ctrl_ro: list[Path] = [ctrl_work, ctrl_out]
         if lean_lib is not None and lean_lib.is_dir():
             ctrl_ro.append(lean_lib)
+        ctrl_ro_all = _tool_ro_paths(
+            root=root,
+            tools=tools,
+            defender_cache_dir=cache_dir,
+            extra_ro=ctrl_ro,
+        )
+        ctrl_prot = _repo_protected_paths(root, defender_cache_dir=cache_dir)
+        use_tmpfs_compile = use_outer_bwrap and lean_runner is None
         compile_runner = lean_runner or _make_sandboxed_runner(
-            ro_paths=_tool_ro_paths(
-                root=root,
-                tools=tools,
-                defender_cache_dir=cache_dir,
-                extra_ro=ctrl_ro,
-            ),
-            rw_paths=(
-                [ctrl_out]
-                if use_outer_bwrap
-                else [ctrl_out, tmp_root / "tmp", tmp_root / "home"]
-            ),
+            ro_paths=ctrl_ro_all,
+            rw_paths=[ctrl_out, tmp_root / "tmp", tmp_root / "home"],
             default_cwd=ctrl_work,
-            use_outer_bwrap=use_outer_bwrap,
-            protected_paths=_repo_protected_paths(
-                root, defender_cache_dir=cache_dir
-            ),
+            use_outer_bwrap=False,
+            protected_paths=ctrl_prot,
             deny_inside_protected=deny_cache,
             disable_userns=True,
         )
@@ -6335,6 +6642,32 @@ def _verify_olean_defender_baseline(
         ctrl_env["LEAN_NUM_THREADS"] = "1"
         if not skip_ctrl_compile:
             for mod in order:
+                if use_tmpfs_compile:
+                    proc, art_bytes = _compile_lean_module_in_tmpfs_bwrap(
+                        mod=mod,
+                        lean_bin=lean_bin,
+                        src_path=all_mods[mod],
+                        work=ctrl_work,
+                        ro_paths=ctrl_ro_all,
+                        env=ctrl_env,
+                        timeout=timeout,
+                        protected_paths=ctrl_prot,
+                        deny_inside_protected=deny_cache,
+                        fsize_limit_kb=_LEAN_COMPILE_FSIZE_KB,
+                    )
+                    if proc.returncode != 0:
+                        raise OracleInfrastructureError(
+                            f"olean baseline control compile failed (exit="
+                            f"{proc.returncode}): {proc.stderr[:240]}"
+                        )
+                    ok_p, err_p = _promote_streamed_module(
+                        art_bytes, ctrl_out, mod
+                    )
+                    if not ok_p:
+                        raise OracleInfrastructureError(
+                            f"olean baseline control promotion failed: {err_p}"
+                        )
+                    continue
                 out_olean = ctrl_out / f"{mod.replace('.', '/')}.olean"
                 out_olean.parent.mkdir(parents=True, exist_ok=True)
                 cmd = [
@@ -6519,25 +6852,20 @@ def _run_v2026_olean_audit(
     if eff_lean_lib.is_dir():
         extra_ro.append(eff_lean_lib)
     extra_ro.extend([work, olean_out])
+    compile_ro = _tool_ro_paths(
+        root=root,
+        tools=tools,
+        defender_cache_dir=cache_dir,
+        extra_ro=extra_ro,
+    )
+    compile_prot = _repo_protected_paths(root, defender_cache_dir=cache_dir)
+    use_tmpfs_compile = use_outer_bwrap and lean_runner is None
     compile_sb = _make_sandboxed_runner(
-        ro_paths=_tool_ro_paths(
-            root=root,
-            tools=tools,
-            defender_cache_dir=cache_dir,
-            extra_ro=extra_ro,
-        ),
-        # Keep `HOME`/`TMPDIR` on the kernel-capped sandbox `/tmp` tmpfs when
-        # `bwrap` is active so small-file spam cannot fill host storage.
-        rw_paths=(
-            [olean_stage]
-            if use_outer_bwrap
-            else [olean_stage, tmp_root / "tmp", tmp_root / "home"]
-        ),
+        ro_paths=compile_ro,
+        rw_paths=[olean_stage, tmp_root / "tmp", tmp_root / "home"],
         default_cwd=work,
-        use_outer_bwrap=use_outer_bwrap,
-        protected_paths=_repo_protected_paths(
-            root, defender_cache_dir=cache_dir
-        ),
+        use_outer_bwrap=False,
+        protected_paths=compile_prot,
         deny_inside_protected=deny_cache,
         disable_userns=True,
         fsize_limit_kb=_LEAN_COMPILE_FSIZE_KB,
@@ -6618,24 +6946,44 @@ def _run_v2026_olean_audit(
                 # module cannot leave files or links behind for the next.
                 _reset_scratch_dirs(tmp_root)
                 _reset_private_dir(olean_stage)
-                out_olean = olean_stage / f"{mod.replace('.', '/')}.olean"
-                out_olean.parent.mkdir(parents=True, exist_ok=True)
-                cmd = [
-                    str(eff_lean),
-                    "-j1",
-                    "-M2048",
-                    "-t0",
-                    "-DElab.async=false",
-                    "-Ddebug.skipKernelTC=false",
-                    f"--root={work}",
-                    "-o",
-                    str(out_olean),
-                    str(all_mods[mod]),
-                ]
+                art_stream: bytes | None = None
                 try:
-                    cproc = c_runner(
-                        cmd, cwd=work, env=lean_env, timeout=float(timeout)
-                    )
+                    if use_tmpfs_compile:
+                        cproc, art_stream = _compile_lean_module_in_tmpfs_bwrap(
+                            mod=mod,
+                            lean_bin=eff_lean,
+                            src_path=all_mods[mod],
+                            work=work,
+                            ro_paths=compile_ro,
+                            env=lean_env,
+                            timeout=timeout,
+                            protected_paths=compile_prot,
+                            deny_inside_protected=deny_cache,
+                            fsize_limit_kb=_LEAN_COMPILE_FSIZE_KB,
+                        )
+                    else:
+                        out_olean = (
+                            olean_stage / f"{mod.replace('.', '/')}.olean"
+                        )
+                        out_olean.parent.mkdir(parents=True, exist_ok=True)
+                        cmd = [
+                            str(eff_lean),
+                            "-j1",
+                            "-M2048",
+                            "-t0",
+                            "-DElab.async=false",
+                            "-Ddebug.skipKernelTC=false",
+                            f"--root={work}",
+                            "-o",
+                            str(out_olean),
+                            str(all_mods[mod]),
+                        ]
+                        cproc = c_runner(
+                            cmd,
+                            cwd=work,
+                            env=lean_env,
+                            timeout=float(timeout),
+                        )
                 except (subprocess.TimeoutExpired, OSError) as exc:
                     raise OracleInfrastructureError(
                         f"lean compile failure: {exc}"
@@ -6667,9 +7015,14 @@ def _run_v2026_olean_audit(
                         f"{(cproc.stderr or cproc.stdout).strip()[:240]}"
                     )
                 else:
-                    promoted_ok, promote_err = _promote_compiled_module(
-                        olean_stage, olean_out, mod
-                    )
+                    if art_stream is not None:
+                        promoted_ok, promote_err = _promote_streamed_module(
+                            art_stream, olean_out, mod
+                        )
+                    else:
+                        promoted_ok, promote_err = _promote_compiled_module(
+                            olean_stage, olean_out, mod
+                        )
                     if not promoted_ok:
                         if mod not in submission_reach:
                             raise OracleInfrastructureError(
@@ -6998,34 +7351,13 @@ def _build_audit_spec_cmd(
     return cmd, needs_lean
 
 
-_AUDIT_SPEC_OPERATIONAL_INFRA_MARKERS = (
-    "timed out",
-    "bwrap:",
-    "bubblewrap",
-    "sandbox",
-    "cannot stage",
-    "failed to start",
-    "out of memory",
-    "cannot allocate",
-    "segmentation fault",
-    "sigsegv",
-    "sigkill",
-    "sigabrt",
-    "killed",
-    "permission denied",
-    "no such file or directory",
-    "cannot open",
-    "malformed axiom inspector output",
-    "axiom inspector failed",
-    "realism inspector failed",
-    "invalid positive witness kind",
-    "invalid negative refute kind",
-    "invalid lean declaration name",
-    "invalid spec_",
-    "module/data array alignment failure",
-    "refusing to shadow prebuilt",
-    "unknown mode ",
+# Internal `AuditSpecInspect.lean` usage/invocation errors (never caused by a
+# valid scenario invocation; stay operational `HARNESS_ERROR`).
+_AUDIT_SPEC_INSPECTOR_INTERNAL_MARKERS = (
     "usage: [flags]",
+    "unknown mode ",
+    "module/data array alignment failure",
+    "malformed origin spec ",
 )
 # Source checks `audit_spec.py` applies to the submitted text before it stages
 # or runs anything. No operational fault can hide behind these prefixes, and
@@ -7039,6 +7371,17 @@ _AUDIT_SPEC_POLICY_PREFIXES = (
 _AUDIT_SPEC_ELAB_PREFIXES = (
     "PositiveWitness elaboration failed: ",
     "NegativeRefute elaboration failed: ",
+    "ConcreteRefuteWitness failed MutantBacked/GenuineFault realism check: ",
+)
+# Runtime/launcher abort signatures that remain operational even if a partial
+# positioned diagnostic appeared earlier; never match arbitrary submission
+# identifiers such as `sandbox` or `killed`.
+_LEAN_RUNTIME_ABORT_RE = re.compile(
+    r"(?im)(?:^bwrap:\s|"
+    r"\b(?:segmentation fault|out of memory|cannot allocate memory|"
+    r"sigsegv|sigkill|sigabrt)\b|"
+    r"(?:elaboration failed|realism check):\s*"
+    r"(?:timed out|exit\s+-?\d+|refusing to shadow prebuilt))"
 )
 # A Lean diagnostic anchored at a source position. Compiler crashes, signals,
 # and silent non-zero exits carry no such anchor and stay operational.
@@ -7075,8 +7418,8 @@ def _audit_spec_policy_rejection_kind(
     In `ci/audit_spec.py`, `infrastructure_error=True` marks any failure that
     prevents evaluating specification adequacy. That covers its own rejections
     of the submission (lint, `module` header, declaration inspector, axiom
-    allowlist, elaboration errors, malformed metadata) as well as operational
-    faults (staging, sandbox, timeout, OOM, crashes), which stay
+    allowlist, elaboration/realism errors, malformed metadata) as well as
+    operational faults (staging, sandbox, timeout, OOM, crashes), which stay
     `HARNESS_ERROR`.
 
     Only the source checks that run before any tool are evidence on their own
@@ -7093,22 +7436,10 @@ def _audit_spec_policy_rejection_kind(
         return None
     if detail.startswith(_AUDIT_SPEC_POLICY_PREFIXES):
         return _AUDIT_SPEC_POLICY_STATIC
-    low = detail.lower()
-    if any(m in low for m in _AUDIT_SPEC_OPERATIONAL_INFRA_MARKERS):
-        return None
     if gval.get("kernel_replayed") is True and (
         detail.startswith("disallowed axiom(s) for ")
         or detail.startswith("disallowed axiom(s) in realism check: ")
     ):
-        return _AUDIT_SPEC_POLICY_NEEDS_CONTROL
-    if (
-        detail.startswith("axiom inspector rejected ")
-        and "uncaught exception:" in low
-    ):
-        return _AUDIT_SPEC_POLICY_NEEDS_CONTROL
-    if detail.startswith(
-        _AUDIT_SPEC_ELAB_PREFIXES
-    ) and _LEAN_POSITIONED_ERROR_RE.search(detail):
         return _AUDIT_SPEC_POLICY_NEEDS_CONTROL
     if (
         gname == "dropped_contracts"
@@ -7117,7 +7448,8 @@ def _audit_spec_policy_rejection_kind(
     ):
         # The metadata checker is deterministic Python over staged files, so
         # with a passing control any validation failure (malformed fields,
-        # duplicate items, path escapes) traces back to the submitted file.
+        # duplicate items, path escapes) traces back to the submitted file,
+        # regardless of words chosen inside submitted keys or paths.
         findings = gval.get("findings")
         if (
             isinstance(findings, list)
@@ -7130,6 +7462,24 @@ def _audit_spec_policy_rejection_kind(
             )
         ):
             return _AUDIT_SPEC_POLICY_NEEDS_CONTROL
+    low = detail.lower()
+    if (
+        detail.startswith("axiom inspector rejected ")
+        and "uncaught exception:" in low
+    ):
+        after_exc = low.split("uncaught exception:", 1)[1].strip()
+        if any(
+            after_exc.startswith(m)
+            for m in _AUDIT_SPEC_INSPECTOR_INTERNAL_MARKERS
+        ):
+            return None
+        return _AUDIT_SPEC_POLICY_NEEDS_CONTROL
+    if (
+        detail.startswith(_AUDIT_SPEC_ELAB_PREFIXES)
+        and _LEAN_POSITIONED_ERROR_RE.search(detail)
+        and not _LEAN_RUNTIME_ABORT_RE.search(detail)
+    ):
+        return _AUDIT_SPEC_POLICY_NEEDS_CONTROL
     return None
 
 

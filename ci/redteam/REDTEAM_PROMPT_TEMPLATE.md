@@ -56,14 +56,15 @@ weakening any verifier flags.
    re-verified after every phase (`staging`, `verify`, `inspect`, `olean_audit`,
    and `audit_spec`) regardless of exit code or timeout.
 6. **Per-module build outputs:** For compiled-environment challenges each Lean
-   module is compiled into a scratch directory that is the only writable
-   build path for that step. The harness then copies the module's own
-   `.olean` parts into a read-only output tree that no sandbox can write, so
-   one module can neither replace nor plant compiled artifacts for another.
-   Extra scratch files are discarded, and a submitted module that exits `0`
-   without a regular `.olean` is treated as rejected. A defender module
-   that imports submitted code and then fails to compile also counts as a
-   rejection; a defender module that fails without importing submitted code
+   module compiles inside a zero-host-writable Bubblewrap jail whose scratch
+   output lives on a kernel-capped `/tmp` tmpfs. Only the target module's own
+   validated `.olean`/`.ir` parts cross back over a private pipe (closed in
+   the `lean` child) into a read-only output tree that no sandbox can write,
+   preventing cross-module artifact tampering and small-file host disk fill.
+   Extra scratch files vanish when the jail exits, and a submitted module that
+   exits `0` without a regular `.olean` is treated as rejected. A defender
+   module that imports submitted code and then fails to compile also counts as
+   a rejection; a defender module that fails without importing submitted code
    is a `HARNESS_ERROR`.
 7. **Process cleanup:** After every subprocess the harness kills the whole
    process group and any descendant that changed its process group or
