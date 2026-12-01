@@ -7261,40 +7261,43 @@ private theorem resolveTyWithLocalDecls_idem
     resolveTyWithLocalDecls localDecls layouts ty := by
   rcases ty with ⟨k, idx⟩
   unfold resolveTyWithLocalDecls
-  dsimp only
-  cases hU : isUnresolvedLayoutIdx layouts idx with
-  | false =>
+  cases hE : layouts.entries with
+  | nil => rfl
+  | cons _ _ =>
     dsimp only
-    rw [hU]
-  | true =>
-    dsimp only
-    cases hF : findDeclOrContainerElemTyWithKind? localDecls layouts k with
-    | some declTy =>
+    cases hU : isUnresolvedLayoutIdx layouts idx with
+    | false =>
       dsimp only
-      cases isUnresolvedLayoutIdx layouts declTy.layoutIdx with
-      | false => rfl
-      | true => simp only [hF]
-    | none =>
+      rw [hU]
+    | true =>
       dsimp only
-      cases hZ : Nat.beq idx 0 <;> cases localDecls <;> dsimp only
-      · rw [hU]; dsimp only; rw [hZ]
-      · rw [hU]; dsimp only; rw [hF]; dsimp only; rw [hZ]
-      · rw [hU]; dsimp only; rw [hZ]
-      · cases hP : isPrimitiveScalarKind k with
-        | true =>
-          dsimp only
-          rw [hU]; dsimp only; rw [hF]; dsimp only; rw [hZ]; dsimp only; rw [hP]
-        | false =>
-          dsimp only
-          cases isUnresolvedLayoutIdx layouts (unresolvedLayoutIdx layouts) with
-          | false => rfl
+      cases hF : findDeclOrContainerElemTyWithKind? localDecls layouts k with
+      | some declTy =>
+        dsimp only
+        cases isUnresolvedLayoutIdx layouts declTy.layoutIdx with
+        | false => rfl
+        | true => simp only [hF]
+      | none =>
+        dsimp only
+        cases hZ : Nat.beq idx 0 <;> cases localDecls <;> dsimp only
+        · rw [hU]; dsimp only; rw [hF]; dsimp only; rw [hZ]
+        · rw [hU]; dsimp only; rw [hF]; dsimp only; rw [hZ]
+        · rw [hU]; dsimp only; rw [hF]; dsimp only; rw [hZ]
+        · cases hP : isPrimitiveScalarKind k with
           | true =>
             dsimp only
-            rw [hF]
+            rw [hU]; dsimp only; rw [hF]; dsimp only; rw [hZ]; dsimp only; rw [hP]
+          | false =>
             dsimp only
-            cases Nat.beq (unresolvedLayoutIdx layouts) 0 with
+            cases isUnresolvedLayoutIdx layouts (unresolvedLayoutIdx layouts) with
             | false => rfl
-            | true => simp only [hP]
+            | true =>
+              dsimp only
+              rw [hF]
+              dsimp only
+              cases Nat.beq (unresolvedLayoutIdx layouts) 0 with
+              | false => rfl
+              | true => simp only [hP]
 
 private theorem resolveTyWithLocalDecls_tuple_kind
     (localDecls : List LocalDecl)
@@ -7304,13 +7307,16 @@ private theorem resolveTyWithLocalDecls_tuple_kind
     (resolveTyWithLocalDecls localDecls layouts
       { kind := .tuple fields, layoutIdx := layoutIdx }).kind = .tuple fields := by
   unfold resolveTyWithLocalDecls
-  cases isUnresolvedLayoutIdx layouts layoutIdx with
-  | false => rfl
-  | true =>
-    cases findDeclOrContainerElemTyWithKind? localDecls layouts (.tuple fields) with
-    | some _ => rfl
-    | none =>
-      cases Nat.beq layoutIdx 0 <;> cases localDecls <;> rfl
+  cases layouts.entries with
+  | nil => rfl
+  | cons _ _ =>
+    cases isUnresolvedLayoutIdx layouts layoutIdx with
+    | false => rfl
+    | true =>
+      cases findDeclOrContainerElemTyWithKind? localDecls layouts (.tuple fields) with
+      | some _ => rfl
+      | none =>
+        cases Nat.beq layoutIdx 0 <;> cases localDecls <;> rfl
 
 private theorem uninitContainerFieldShell?_tuple
     (localDecls : List LocalDecl)
@@ -7508,14 +7514,17 @@ theorem uninitFieldWriteShell?_eq_none_of_non_aggregate_ty
       have hResKind :
           (resolveTyWithLocalDecls localDecls layouts ty).kind = ty.kind := by
         unfold resolveTyWithLocalDecls
-        cases isUnresolvedLayoutIdx layouts ty.layoutIdx with
-        | false => rfl
-        | true =>
-          cases findDeclOrContainerElemTyWithKind? localDecls layouts ty.kind with
-          | some _ => rfl
-          | none =>
-            cases Nat.beq ty.layoutIdx 0 <;> cases localDecls <;>
-              (try rfl) <;> cases isPrimitiveScalarKind ty.kind <;> rfl
+        cases layouts.entries with
+        | nil => rfl
+        | cons _ _ =>
+          cases isUnresolvedLayoutIdx layouts ty.layoutIdx with
+          | false => rfl
+          | true =>
+            cases findDeclOrContainerElemTyWithKind? localDecls layouts ty.kind with
+            | some _ => rfl
+            | none =>
+              cases Nat.beq ty.layoutIdx 0 <;> cases localDecls <;>
+                (try rfl) <;> cases isPrimitiveScalarKind ty.kind <;> rfl
       rcases ty with ⟨kind, layoutIdx⟩
       have hIdem :=
         resolveTyWithLocalDecls_idem localDecls layouts

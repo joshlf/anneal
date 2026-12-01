@@ -7029,29 +7029,35 @@ def evalAssignDst
             localDecls layouts locals₁ mem₁.borrows dst restProj mem₁.callStack
         MirStepNode.step (advanceStmt s locals₂ { mem₁ with borrows := borrows' })
     | .ub =>
-      match mem₁.callStack with
-      | .nil =>
-        match mem₁.callerLocals with
-        | .nil => MirStepNode.fail .ub
+      match
+        zeroSizedNonBorrowDerefWriteOk
+          locals₁ mem₁.borrows mem₁.globals dst val localDecls layouts
+      with
+      | true => MirStepNode.step (advanceStmt s locals₁ mem₁)
+      | false =>
+        match mem₁.callStack with
+        | .nil =>
+          match mem₁.callerLocals with
+          | .nil => MirStepNode.fail .ub
+          | _ :: _ =>
+            match
+              evalCallerPlaceWrite
+                locals₁ mem₁.callerLocals mem₁.borrows dst val mem₁.activeProtectors
+            with
+            | .ok callerLocals' =>
+              match derefWriteTreeUB locals₁ mem₁.borrows dst with
+              | true => MirStepNode.fail .ub
+              | false =>
+                let borrows' :=
+                  invalidateDerefWriteBorrows
+                    locals₁ mem₁.borrows dst restProj mem₁.callerLocals
+                MirStepNode.step
+                  (advanceStmt s locals₁
+                    { mem₁ with borrows := borrows', callerLocals := callerLocals' })
+            | .ub => MirStepNode.fail .ub
+            | .unsupported => MirStepNode.unsupported
         | _ :: _ =>
-          match
-            evalCallerPlaceWrite
-              locals₁ mem₁.callerLocals mem₁.borrows dst val mem₁.activeProtectors
-          with
-          | .ok callerLocals' =>
-            match derefWriteTreeUB locals₁ mem₁.borrows dst with
-            | true => MirStepNode.fail .ub
-            | false =>
-              let borrows' :=
-                invalidateDerefWriteBorrows
-                  locals₁ mem₁.borrows dst restProj mem₁.callerLocals
-              MirStepNode.step
-                (advanceStmt s locals₁
-                  { mem₁ with borrows := borrows', callerLocals := callerLocals' })
-          | .ub => MirStepNode.fail .ub
-          | .unsupported => MirStepNode.unsupported
-      | _ :: _ =>
-        evalForeignFrameDerefWrite s locals₁ mem₁ dst restProj val localDecls layouts
+          evalForeignFrameDerefWrite s locals₁ mem₁ dst restProj val localDecls layouts
     | .unsupported => MirStepNode.unsupported
   | .opaqueCast _ :: _, .nil =>
     match get? locals₁ dst.local_ with
@@ -11826,22 +11832,27 @@ theorem evalStmt_isStmtNode
             | false => exact Or.inl ⟨_, rfl⟩
           | ub =>
             dsimp only
-            cases mem₁.callStack with
-            | cons _ _ => exact h_ff ..
-            | nil =>
-              cases mem₁.callerLocals with
-              | nil => exact Or.inr (Or.inl ⟨_, rfl⟩)
-              | cons _ _ =>
-                dsimp only
-                cases evalCallerPlaceWrite locals₁ _ mem₁.borrows ⟨dstLoc, .deref :: tl⟩ val
-                    mem₁.activeProtectors with
-                | ub => exact Or.inr (Or.inl ⟨_, rfl⟩)
-                | unsupported => exact Or.inr (Or.inr rfl)
-                | ok _ =>
+            cases zeroSizedNonBorrowDerefWriteOk locals₁ mem₁.borrows mem₁.globals
+                ⟨dstLoc, .deref :: tl⟩ val localDecls layouts with
+            | true => exact Or.inl ⟨_, rfl⟩
+            | false =>
+              dsimp only
+              cases mem₁.callStack with
+              | cons _ _ => exact h_ff ..
+              | nil =>
+                cases mem₁.callerLocals with
+                | nil => exact Or.inr (Or.inl ⟨_, rfl⟩)
+                | cons _ _ =>
                   dsimp only
-                  cases derefWriteTreeUB locals₁ mem₁.borrows ⟨dstLoc, .deref :: tl⟩ with
-                  | true => exact Or.inr (Or.inl ⟨_, rfl⟩)
-                  | false => exact Or.inl ⟨_, rfl⟩
+                  cases evalCallerPlaceWrite locals₁ _ mem₁.borrows ⟨dstLoc, .deref :: tl⟩ val
+                      mem₁.activeProtectors with
+                  | ub => exact Or.inr (Or.inl ⟨_, rfl⟩)
+                  | unsupported => exact Or.inr (Or.inr rfl)
+                  | ok _ =>
+                    dsimp only
+                    cases derefWriteTreeUB locals₁ mem₁.borrows ⟨dstLoc, .deref :: tl⟩ with
+                    | true => exact Or.inr (Or.inl ⟨_, rfl⟩)
+                    | false => exact Or.inl ⟨_, rfl⟩
         · rcases stripLeadingOpaqueCast_eq_nil_or_ne_nil (hd :: tl) with h_s | h_nr
           · rw [evalAssignDst_castRoot _ _ _ _ _ _ _ _ _ h_s]
             unfold evalAssignDst; dsimp only
@@ -12726,7 +12737,11 @@ theorem evalNonSelectIntrinsicCall_cases
   | alignOfVal =>
     exact evalAlignOfValIntrinsicCall_cases target bodyLocalDecls bodyLayouts
       argOps argVals locals' destination targetBb
-  | copyNonOverlapping | writeBytes =>
+  | copyNonOverlapping | writeBytes
+  | atomicLoad | atomicStore | atomicXchg | atomicCxchg | atomicCxchgWeak
+  | atomicXadd | atomicXsub | atomicAnd | atomicNand | atomicOr | atomicXor
+  | atomicMax | atomicMin | atomicUmax | atomicUmin
+  | atomicFence | atomicSingleThreadFence =>
     exact Or.inr (Or.inr fun _ => rfl)
 
 theorem writePlaceValue_deref_nil_borrows

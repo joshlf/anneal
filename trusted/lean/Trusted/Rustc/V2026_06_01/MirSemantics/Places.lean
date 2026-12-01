@@ -3780,9 +3780,12 @@ def kindHasAmbiguousLayout
     (layouts : LayoutTable)
     (kind : RigidTy) :
     Bool :=
-  match uniqueKindLayoutIdxAux layouts kind .none localDecls with
-  | .some .none => true
-  | _ => false
+  match layouts.entries with
+  | .nil => false
+  | _ :: _ =>
+    match uniqueKindLayoutIdxAux layouts kind .none localDecls with
+    | .some .none => true
+    | _ => false
 
 /--
 Search `localDecls` for an array or slice declaration whose element kind
@@ -4004,18 +4007,21 @@ def resolveTyWithLocalDecls
     (layouts : LayoutTable)
     (ty : Ty) :
     Ty :=
-  match isUnresolvedLayoutIdx layouts ty.layoutIdx with
-  | false => ty
-  | true =>
-    match findDeclOrContainerElemTyWithKind? localDecls layouts ty.kind with
-    | .some declTy => { ty with layoutIdx := declTy.layoutIdx }
-    | .none =>
-      match Nat.beq ty.layoutIdx 0, localDecls with
-      | true, _ :: _ =>
-        match isPrimitiveScalarKind ty.kind with
-        | true => ty
-        | false => { ty with layoutIdx := unresolvedLayoutIdx layouts }
-      | _, _ => ty
+  match layouts.entries with
+  | .nil => ty
+  | _ :: _ =>
+    match isUnresolvedLayoutIdx layouts ty.layoutIdx with
+    | false => ty
+    | true =>
+      match findDeclOrContainerElemTyWithKind? localDecls layouts ty.kind with
+      | .some declTy => { ty with layoutIdx := declTy.layoutIdx }
+      | .none =>
+        match Nat.beq ty.layoutIdx 0, localDecls with
+        | true, _ :: _ =>
+          match isPrimitiveScalarKind ty.kind with
+          | true => ty
+          | false => { ty with layoutIdx := unresolvedLayoutIdx layouts }
+        | _, _ => ty
 
 /--
 Determine whether a structural `RigidTy` is statically known to be uninhabited

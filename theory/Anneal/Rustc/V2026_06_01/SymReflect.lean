@@ -287,8 +287,9 @@ theorem evalSymConstVal_sound
     {localDecls : List LocalDecl}
     {callStack : List SavedCallerFrame}
     (v : Value)
-    (h : evalSymConstVal cv = .some v) :
-    evalOperand locals (.constant { ty := ty, val := cv }) borrows globals layouts callerLocals localDecls
+    (h : evalSymConstVal cv = .some v)
+    (constArgs : List (Option Nat) := .nil) :
+    evalOperand locals (.constant { ty := ty, val := cv, constArgs := constArgs }) borrows globals layouts callerLocals localDecls
         callStack =
       .ok v locals := by
   cases cv with
@@ -776,7 +777,7 @@ theorem evalSymOperand_sound
   | constant c =>
     dsimp only [evalSymOperand] at h
     cases c with
-    | mk ty cv =>
+    | mk ty cv constArgs =>
       dsimp only at h
       cases hCv : evalSymConstVal cv with
       | none =>
@@ -788,7 +789,7 @@ theorem evalSymOperand_sound
         injection hPair with hSv hSlots
         subst hSv
         subst hSlots
-        exact evalSymConstVal_sound (concretizeSymSlots args slots) ty cv borrows globals layouts v hCv
+        exact evalSymConstVal_sound (concretizeSymSlots args slots) ty cv borrows globals layouts v hCv constArgs
 
 /-- Evaluate a list of operands to concrete `Value`s left-to-right. -/
 def evalSymOperandsConcrete
@@ -4269,7 +4270,7 @@ theorem resolveAggregateAtByteOffset?_uint_eq_none
       cases isUnresolvedLayoutIdx layouts rtIdx <;> rfl
     | some l =>
       cases l with
-      | mk sz align backendRepr fieldsShape variants isUninhabited fieldLayouts =>
+      | mk sz align backendRepr fieldsShape variants isUninhabited fieldLayouts variantDiscriminants =>
         dsimp only [isPrimSingleOrNoneLayoutOpt] at hLayout
         rcases Bool.and_eq_true_iff.1 hLayout with ⟨hNotUninhab, hVarFields⟩
         rcases Bool.and_eq_true_iff.1 hVarFields with ⟨hVar, hFields⟩
@@ -4283,7 +4284,12 @@ theorem resolveAggregateAtByteOffset?_uint_eq_none
             cases fieldsShape with
             | primitive =>
               dsimp (config := { zetaHave := true }) only [layoutMatchesAggregateVariant]
-              cases isUnresolvedLayoutIdx layouts rtIdx <;> cases Nat.beq varIdx sVar <;> rfl
+              cases layoutHasParamPlaceholder layouts
+                { size := sz, align := align, backendRepr := backendRepr, fields := .primitive,
+                  variants := .single sVar, isUninhabited := false, fieldLayouts := fieldLayouts,
+                  variantDiscriminants := variantDiscriminants } <;>
+                (try dsimp only) <;>
+                first | rfl | (cases isUnresolvedLayoutIdx layouts rtIdx <;> first | rfl | (cases Nat.beq varIdx sVar <;> rfl))
             | union _ => nomatch hFields
             | array _ _ => nomatch hFields
             | arbitrary _ _ => nomatch hFields)
@@ -6122,7 +6128,7 @@ theorem symExtractDerefSlicePinEq_branch_sound
                               cases rhsOp2 with
                               | constant c2 =>
                                 cases c2 with
-                                | mk cTy2 cVal2 =>
+                                | mk cTy2 cVal2 cArgs2 =>
                                   cases cVal2 with
                                   | scalar cSc2 =>
                                     cases cSc2 with
@@ -6219,12 +6225,12 @@ theorem symExtractDerefSlicePinEq_branch_sound
                                                             dsimp only [evalSymOperand]
                                                             rw [hGetSt1Tmp, hSetSt1Move]
                                                           have hRhsOp :
-                                                              evalSymOperand slotsAfterMove (.constant { ty := cTy2, val := .scalar (.int sc0) }) st1.borrows body.localDecls body.layouts =
+                                                              evalSymOperand slotsAfterMove (.constant { ty := cTy2, val := .scalar (.int sc0), constArgs := cArgs2 }) st1.borrows body.localDecls body.layouts =
                                                                 .some (.concrete (.scalar sc0), slotsAfterMove) := rfl
                                                           dsimp only [evalRvalue, concretizeSymState, concretizeSymMemory] at hHold
                                                           rw [evalSymOperand_sound args st1.slots (.move ⟨tmpLoc, .nil⟩) borrows₁ body.allocations body.layouts (.concrete (.scalar actualSc)) slotsAfterMove hLhsOp] at hHold
                                                           dsimp only [concretizeSymReadResult] at hHold
-                                                          rw [evalSymOperand_sound args slotsAfterMove (.constant { ty := cTy2, val := .scalar (.int sc0) }) borrows₁ body.allocations body.layouts (.concrete (.scalar sc0)) slotsAfterMove hRhsOp] at hHold
+                                                          rw [evalSymOperand_sound args slotsAfterMove (.constant { ty := cTy2, val := .scalar (.int sc0), constArgs := cArgs2 }) borrows₁ body.allocations body.layouts (.concrete (.scalar sc0)) slotsAfterMove hRhsOp] at hHold
                                                           dsimp only [concretizeSymReadResult, evalScalarBinOp] at hHold
                                                           have hActSzEq : actualSc.sizeBytes = sc0.sizeBytes :=
                                                             Eq.trans

@@ -1725,42 +1725,54 @@ def finishAssignStmtNode
           MirStepNode.step
             (advanceStmt s locals₂ { mem₁ with borrows := borrows' })
       | .ub =>
-        match mem₁.callStack with
-        | .nil =>
-          match mem₁.callerLocals with
-          | .nil => MirStepNode.fail .ub
+        match
+          zeroSizedNonBorrowDerefWriteOk
+            locals₁
+            mem₁.borrows
+            mem₁.globals
+            dst
+            val
+            localDecls
+            layouts
+        with
+        | true => MirStepNode.step (advanceStmt s locals₁ mem₁)
+        | false =>
+          match mem₁.callStack with
+          | .nil =>
+            match mem₁.callerLocals with
+            | .nil => MirStepNode.fail .ub
+            | _ :: _ =>
+              match
+                evalCallerPlaceWrite
+                  locals₁
+                  mem₁.callerLocals
+                  mem₁.borrows
+                  dst
+                  val
+                  mem₁.activeProtectors
+              with
+              | .ok callerLocals' =>
+                match derefWriteTreeUB locals₁ mem₁.borrows dst with
+                | true => MirStepNode.fail .ub
+                | false =>
+                  let borrows' :=
+                    invalidateDerefWriteBorrows
+                      locals₁
+                      mem₁.borrows
+                      dst
+                      restProj
+                      mem₁.callerLocals
+                  MirStepNode.step
+                    (advanceStmt
+                      s
+                      locals₁
+                      { mem₁ with
+                        borrows := borrows'
+                        callerLocals := callerLocals' })
+              | .ub => MirStepNode.fail .ub
+              | .unsupported => MirStepNode.unsupported
           | _ :: _ =>
-            match
-              evalCallerPlaceWrite
-                locals₁
-                mem₁.callerLocals
-                mem₁.borrows
-                dst
-                val
-                mem₁.activeProtectors
-            with
-            | .ok callerLocals' =>
-              match derefWriteTreeUB locals₁ mem₁.borrows dst with
-              | true => MirStepNode.fail .ub
-              | false =>
-                let borrows' :=
-                  invalidateDerefWriteBorrows
-                    locals₁
-                    mem₁.borrows
-                    dst
-                    restProj
-                    mem₁.callerLocals
-                MirStepNode.step
-                  (advanceStmt
-                    s
-                    locals₁
-                    { mem₁ with
-                      borrows := borrows'
-                      callerLocals := callerLocals' })
-            | .ub => MirStepNode.fail .ub
-            | .unsupported => MirStepNode.unsupported
-        | _ :: _ =>
-          evalForeignFrameDerefWrite s locals₁ mem₁ dst restProj val localDecls layouts
+            evalForeignFrameDerefWrite s locals₁ mem₁ dst restProj val localDecls layouts
       | .unsupported => MirStepNode.unsupported
     | .opaqueCast _ :: _, .nil =>
       match get? locals₁ dst.local_ with

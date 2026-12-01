@@ -1907,7 +1907,7 @@ theorem stepTerminatorWith_litSwitch (resolve : CalleeResolver) (s : MachineStat
     (ty : Ty) (si : ScalarInt) (targets : SwitchTargets) (span : String)
     (currentBody : Option CapturedMir) :
     stepTerminatorWith true resolve s
-        ⟨.switchInt (.constant ⟨ty, .scalar (.int si)⟩) targets, span⟩ currentBody =
+        ⟨.switchInt (.constant ⟨ty, .scalar (.int si), .nil⟩) targets, span⟩ currentBody =
       MirStepNode.emitStep (.event si.bits) {
         s with
         frame := {
