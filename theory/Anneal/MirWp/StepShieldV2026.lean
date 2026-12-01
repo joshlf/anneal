@@ -1908,6 +1908,62 @@ theorem reachesDoneWithinV2026_joint_post {body : CapturedMir}
         subst hSt
         exact reachesDoneWithinV2026_joint_post hR₁ hR₂
 
+/-- Conjunction rule for `ReachesDoneWithinV2026` (by determinism of
+`v2026Step`): two derivations from the same state establish BOTH
+postconditions on the single reachable terminal outcome, within the fuel of
+the first derivation. -/
+theorem reachesDoneWithinV2026_and {body : CapturedMir}
+    {post₁ post₂ : MirOutcome → Prop} :
+    ∀ {b₁ b₂ : Nat} {s : MachineState},
+      ReachesDoneWithinV2026 body post₁ b₁ s →
+      ReachesDoneWithinV2026 body post₂ b₂ s →
+      ReachesDoneWithinV2026 body (fun out => post₁ out ∧ post₂ out) b₁ s
+  | 0, _, _, h₁, _ => False.elim h₁
+  | _, 0, _, _, h₂ => False.elim h₂
+  | _ + 1, _ + 1, _, h₁, h₂ => by
+    cases h₁ with
+    | inl hD₁ =>
+      let ⟨out₁, hEq₁, hP₁⟩ := hD₁
+      cases h₂ with
+      | inl hD₂ =>
+        let ⟨out₂, hEq₂, hP₂⟩ := hD₂
+        have hOut : out₁ = out₂ := by
+          have h := v2026Step_deterministic hEq₁ hEq₂
+          injection h
+        subst hOut
+        exact Or.inl ⟨out₁, hEq₁, hP₁, hP₂⟩
+      | inr hS₂ =>
+        let ⟨_, hEq₂, _⟩ := hS₂
+        have h := v2026Step_deterministic hEq₁ hEq₂
+        cases h
+    | inr hS₁ =>
+      let ⟨s₁, hEq₁, hR₁⟩ := hS₁
+      cases h₂ with
+      | inl hD₂ =>
+        let ⟨_, hEq₂, _⟩ := hD₂
+        have h := v2026Step_deterministic hEq₁ hEq₂
+        cases h
+      | inr hS₂ =>
+        let ⟨s₂, hEq₂, hR₂⟩ := hS₂
+        have hSt : s₁ = s₂ := by
+          have h := v2026Step_deterministic hEq₁ hEq₂
+          injection h
+        subst hSt
+        exact reachesDoneWithinV2026_of_step hEq₁
+          (reachesDoneWithinV2026_and hR₁ hR₂)
+
+/-- Conjunction rule for `RunsV2026` (by determinism of `v2026Step`): two
+independently proven postconditions of the same run hold jointly for its
+single terminal outcome. This lets an exact real-semantics outcome be combined
+with a postcondition proven by symbolic execution. -/
+theorem runsV2026_and {body : CapturedMir} {post₁ post₂ : MirOutcome → Prop}
+    {s : MachineState} (h₁ : RunsV2026 body post₁ s)
+    (h₂ : RunsV2026 body post₂ s) :
+    RunsV2026 body (fun out => post₁ out ∧ post₂ out) s := by
+  let ⟨_, hR₁⟩ := RunsV2026.to_reachesDone h₁
+  let ⟨_, hR₂⟩ := RunsV2026.to_reachesDone h₂
+  exact RunsV2026.of_reachesDone (reachesDoneWithinV2026_and hR₁ hR₂)
+
 /-- Deterministic outcome uniqueness for `ReachesDoneWithinV2026`: any two
 terminal outcomes reached from the same state `s` are equal. -/
 theorem reachesDoneWithinV2026_outcome_unique {body : CapturedMir}
@@ -2051,6 +2107,17 @@ theorem mirWpConverges_of_stepGoalShield {body : CapturedMir}
     {post : MirOutcome → Prop} {s : MachineState}
     (h : StepGoalShieldV2026 body post s) : MirWpConverges body s post :=
   runsV2026_to_mirWpConverges (StepGoalShieldV2026.unseal h)
+
+/-- Shielded conjunction rule: two sealed step goals over the same state
+combine into one sealed goal for the conjoined postcondition. -/
+theorem StepGoalShieldV2026.and {body : CapturedMir}
+    {post₁ post₂ : MirOutcome → Prop} {s : MachineState}
+    (h₁ : StepGoalShieldV2026 body post₁ s)
+    (h₂ : StepGoalShieldV2026 body post₂ s) :
+    StepGoalShieldV2026 body (fun out => post₁ out ∧ post₂ out) s :=
+  StepGoalShieldV2026.seal
+    (runsV2026_and (StepGoalShieldV2026.unseal h₁)
+      (StepGoalShieldV2026.unseal h₂))
 
 /-- Thin allow-listed `VerificationResult` bridge from `StepGoalShieldV2026`
 (inherits `Quot.sound` from

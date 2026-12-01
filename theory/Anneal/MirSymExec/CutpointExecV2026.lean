@@ -7275,6 +7275,91 @@ theorem canary_retag_fnEntry_u8_concrete (targetByte : Nat) :
     | head _ => exact Nat.lt_succ_self 1
     | tail _ hNil => cases hNil
 
+/-- Concrete caller memory of `canary_retag_fnEntry_u8_concrete`: one unique
+caller borrow (tag `1`) of caller slot `3`, next tag `2`, next protector `7`. -/
+def canaryRetagConcreteMemV2026 (targetByte : Nat) : Memory :=
+  { nextAllocId := 0
+    globals := []
+    borrows :=
+      [{ tag := 1
+         targetLocal := 3
+         targetProjection := []
+         perm := .unique
+         rangeOffset := 0
+         rangeLen := 1
+         parentTag := none
+         targetFrameDepth := 0
+         allocDead := false }]
+    nextTag := 2
+    activeProtectors := []
+    nextProtector := 7
+    callees := []
+    callStack := []
+    activeCallee := none
+    callerLocals :=
+      [.dead, .dead, .dead, .init (.scalar ⟨targetByte, 1⟩)]
+    traitImpls := [] }
+
+/-- Differential canary 3c-real (unmodified `stepMirFn`, exact outcome): direct
+`v2026Step` execution of the function-entry retag body on
+`canaryRetagConcreteMemV2026` returns EXACTLY the fresh child pointer
+`⟨2, 0⟩` (same offset as the argument), whose borrow entry is a child of tag
+`1` guarded by the fresh protector `7`.
+
+The symbolic `.reborrow` value determines the returned pointer only up to
+"some borrow of the same caller referent": `ReborrowValueRelV2026` tracks
+neither the child's exact tag nor its byte offset. This real-semantics
+execution pins both. -/
+theorem canary_retag_fnEntry_u8_concrete_real (targetByte : Nat) :
+    RunsV2026 canaryRetagFnEntryU8Body
+      (fun out =>
+        ∃ (memRet : Memory) (childE : BorrowEntry),
+          out = .normal (.ptr { allocId := 2, offsetBytes := 0 } 8, memRet) ∧
+          memRet.nextTag = 3 ∧
+          memRet.nextProtector = 8 ∧
+          memRet.activeProtectors = [7] ∧
+          lookupBorrow memRet.borrows 2 = some childE ∧
+          childE.protector = some 7 ∧
+          childE.parentTag = some 1 ∧
+          childE.targetLocal = 3 ∧
+          childE.targetFrameDepth = 0)
+      (Trusted.VerificationResult.initMachineStateWithMemoryAndCallees
+        canaryRetagFnEntryU8Body [.ptr { allocId := 1, offsetBytes := 0 } 8]
+        (canaryRetagConcreteMemV2026 targetByte) []) :=
+  runsV2026_step rfl
+    (runsV2026_step rfl
+      (runsV2026_done rfl ⟨_, _, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩))
+
+/-- Differential canary 3c-joint: by determinism (`runsV2026_and`) the
+symbolic-executor result (`canary_retag_fnEntry_u8_concrete`) and the exact
+real-semantics outcome (`canary_retag_fnEntry_u8_concrete_real`) describe the
+SAME terminal outcome. Hence the full `CutMemStepV2026` frame and return
+safety proven symbolically hold for the exact returned pointer `⟨2, 0⟩`,
+which the symbolic postcondition alone leaves existential. -/
+theorem canary_retag_fnEntry_u8_concrete_joint (targetByte : Nat) :
+    RunsV2026 canaryRetagFnEntryU8Body
+      (fun out =>
+        ∃ mem' : Memory,
+          out = .normal (.ptr { allocId := 2, offsetBytes := 0 } 8, mem') ∧
+          CutMemStepV2026 2 (canaryRetagConcreteMemV2026 targetByte) mem' ∧
+          mem'.activeProtectors = [7] ∧
+          ValueNoFrameDanglingPtrV2026 0 2 mem'
+            (.ptr { allocId := 2, offsetBytes := 0 } 8))
+      (Trusted.VerificationResult.initMachineStateWithMemoryAndCallees
+        canaryRetagFnEntryU8Body [.ptr { allocId := 1, offsetBytes := 0 } 8]
+        (canaryRetagConcreteMemV2026 targetByte) []) := by
+  refine runsV2026_mono (fun out h => ?_)
+    (runsV2026_and (canary_retag_fnEntry_u8_concrete targetByte)
+      (canary_retag_fnEntry_u8_concrete_real targetByte))
+  let ⟨⟨cp, mem', _, _, hOut, hStep, _, _, hAct, _, _, _, _, _, _, _, _, _,
+    hNoDang, _⟩, ⟨memRet, _, hOut', _⟩⟩ := h
+  have hEq := hOut.symm.trans hOut'
+  injection hEq with hPair
+  injection hPair with hV hM
+  injection hV with hP _
+  subst hP
+  exact ⟨mem', hOut, hStep, hAct, hNoDang⟩
+
 /-- Concrete `V2026_06_01` `CapturedMir` body for
 `id_ref_retag_default(x: &u8) -> &u8`: executes
 `StatementKind.retag .default _1` followed by `_0 = move _1; return_`. -/
@@ -7718,6 +7803,78 @@ theorem canary_boolBranch_verified (b : Bool) (mem : Memory)
       · let ⟨b0, hB0, hEqR⟩ := hRet
         have hB : b0 = true := hNotFalse (by injection hB0)
         subst hB; rw [hEqR]; exact ⟨rfl, rfl, hRetGoal⟩
+
+/-- Thin end-to-end `VerificationResult` canary for the `(u8, u32)` aggregate
+constructor (`canary::mk_pair`), exercising `StorageLive`, `Nop`, `Copy`,
+`Move`, `Aggregate`, `StorageDead`, `Goto`, and `Return` through the trusted
+`VerificationResult` claim (allow-listed `Quot.sound` bridge via
+`verifyMirNoPanic_of_runsV2026`). -/
+theorem canary_mkPair_verificationResult :
+    VerificationResult
+      { body := canaryMkPairBody
+        pre := fun args =>
+          ∃ a b : Nat, args = [.scalar ⟨a, 1⟩, .scalar ⟨b, 4⟩]
+        post := fun args ret =>
+          ∀ a b : Nat, args = [.scalar ⟨a, 1⟩, .scalar ⟨b, 4⟩] →
+            ret = .aggregate 0 [.scalar ⟨a, 1⟩, .scalar ⟨b, 4⟩] } := by
+  refine verifyMirNoPanic_of_runsV2026 _ (fun args hPre => ?_)
+  let ⟨a, b, hArgs⟩ := hPre
+  subst hArgs
+  refine runsV2026_mono (fun out hOut => ?_)
+    (canary_mkPair_verified a b _
+      (cutEntryMemInv_initMachineStateWithCallees canaryMkPairBody
+        [.scalar ⟨a, 1⟩, .scalar ⟨b, 4⟩] [] 4))
+  rw [hOut.1]
+  intro a' b' hEq
+  injection hEq with hHead hTail
+  injection hTail with hSnd _
+  injection hHead with hScA
+  injection hScA with hA _
+  injection hSnd with hScB
+  injection hScB with hB _
+  subst hA
+  subst hB
+  rfl
+
+/-- Thin end-to-end `VerificationResult` canary for boolean `switchInt` +
+`unaryOp .not` + `assert` control flow (`canary::not_via_branch`), exercising
+the `.splitBool` and `.assertGuard` tree nodes through the trusted
+`VerificationResult` claim (allow-listed `Quot.sound` bridge via
+`verifyMirNoPanic_of_runsV2026`). -/
+theorem canary_boolBranch_verificationResult :
+    VerificationResult
+      { body := canaryBoolBranchBody
+        pre := fun args =>
+          args = [.scalar ⟨0, 1⟩] ∨ args = [.scalar ⟨1, 1⟩]
+        post := fun args ret =>
+          (args = [.scalar ⟨0, 1⟩] → ret = .scalar ⟨1, 1⟩) ∧
+          (args = [.scalar ⟨1, 1⟩] → ret = .scalar ⟨0, 1⟩) } := by
+  refine verifyMirNoPanic_of_runsV2026 _ (fun args hPre => ?_)
+  cases hPre with
+  | inl hArgs =>
+    subst hArgs
+    refine runsV2026_mono (fun out hOut => ?_)
+      (canary_boolBranch_verified false _
+        (cutEntryMemInv_initMachineStateWithCallees canaryBoolBranchBody
+          [.scalar ⟨0, 1⟩] [] 3))
+    rw [hOut.1]
+    refine ⟨fun _ => rfl, fun hEq => ?_⟩
+    injection hEq with hHead _
+    injection hHead with hSc
+    injection hSc with hBits _
+    cases hBits
+  | inr hArgs =>
+    subst hArgs
+    refine runsV2026_mono (fun out hOut => ?_)
+      (canary_boolBranch_verified true _
+        (cutEntryMemInv_initMachineStateWithCallees canaryBoolBranchBody
+          [.scalar ⟨1, 1⟩] [] 3))
+    rw [hOut.1]
+    refine ⟨fun hEq => ?_, fun _ => rfl⟩
+    injection hEq with hHead _
+    injection hHead with hSc
+    injection hSc with hBits _
+    cases hBits
 
 /-- Concrete `V2026_06_01` `CapturedMir` body exercising multi-way integer
 `switchInt` (`.splitSwitch`): maps `0 -> 10`, `1 -> 20`, otherwise `-> 30`. -/
