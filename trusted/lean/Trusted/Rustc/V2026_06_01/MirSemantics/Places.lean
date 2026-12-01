@@ -3483,11 +3483,18 @@ def layoutHasParamPlaceholderAux
 /--
 Test whether `l` is (or transitively references as a compound field/element) an
 uninstantiated generic type-parameter placeholder (`layoutHasParamPlaceholderAux`
-with fuel `8`).
+with fuel `16`).
+
+The fuel equals the recording depth bound of the capture, a fact supplied by
+`trusted/rustc-capture` rather than a Rust guarantee:
+`LayoutTableBuilder::intern_ty_layout_depth` records `fieldLayouts` only for
+types interned at depth below `16`. A placeholder more than `16` steps below
+`l` is not detected: `l` is then treated as concrete, and its synthesized size
+`0` is used as a real size.
 -/
 @[reducible]
 def layoutHasParamPlaceholder (layouts : LayoutTable) (l : TypeLayout) : Bool :=
-  layoutHasParamPlaceholderAux layouts 8 l
+  layoutHasParamPlaceholderAux layouts 16 l
 
 /--
 `true` when `l` is structurally plausible as the `TypeLayout` of an `.adt` or
@@ -4433,7 +4440,13 @@ structural recursion on `fuel`:
   with `rTy.kind`, rejecting uninstantiated generic placeholder layouts
   (`layoutHasParamPlaceholder`).
 - Returns `.none` for dynamically sized kinds (`.slice _`, `.str`,
-  `.dynamic _`, `.foreign _`).
+  `.dynamic _`, `.foreign _`) and for uninstantiated type parameters
+  (`.param _ _`).
+- Sizes a float kind whose `layoutIdx` is unresolved (`isUnresolvedLayoutIdx`)
+  by `FloatTy.byteWidth` (`2`, `4`, `8`, or `16` bytes for `f16`, `f32`, `f64`,
+  or `f128`). It does not read `layouts.entries[0]`, which a synthesized
+  `layoutIdx = 0` names whether or not that entry is the layout of the float
+  type.
 - Falls back to structural tuple layout only for `isLayoutFreeTupleKinds`
   (`()`, `(T,)`, or homogeneous primitive `(T, T, ...)`), refusing unlaid-out
   heterogeneous tuples whose `repr(Rust)` layout depends on compiler reordering.
@@ -4604,13 +4617,7 @@ def tyByteSizeAndAlignAux
           match isUnresolvedLayoutIdx layouts rTy.layoutIdx with
           | true =>
             match rTy.kind with
-            | .float _ =>
-              match LayoutTable.lookup layouts rTy.layoutIdx with
-              | .some l =>
-                match layoutHasParamPlaceholder layouts l with
-                | true => .none
-                | false => .some l.size.bytes
-              | .none => .none
+            | .float fk => .some (FloatTy.byteWidth fk)
             | _ => .none
           | false =>
             match LayoutTable.lookup layouts rTy.layoutIdx with
@@ -18994,7 +19001,11 @@ When `parentPtr` has no stack borrow entry it points into a global allocation or
 outside every known allocation, and no new borrow tag is minted:
 
 - The element size is `tyByteSize` of the element `Ty` of `pointeeTyOpt`
-  (`sliceOrArrayElemTy?`); an unknown size faults with `.ub`. A call without a
+  (`sliceOrArrayElemTy?`). An unknown size is `.unsupported`, as in
+  `checkGlobalRetag`, for a raw pointer parent and for a non-null reference
+  parent whose elements are not known to be uninhabited; it is `.ub` for a null
+  reference parent and for a reference to a non-empty slice of a known
+  uninhabited element type. A call without a
   slice, array, or `str` pointee type keeps the untyped stride guess from
   `layouts.entries[0]` and carries no alignment requirement.
 - Unsupported (`.unsupported`), because the model cannot determine the element
@@ -19602,14 +19613,19 @@ and only the in-bounds offset rules apply. Otherwise:
 
 - The borrowed place must be aligned (`checkDerefAlign` and
   `checkGlobalAllocAlign` on `accessedTyOpt`) and lie inside `alloc`. For
-  `restProj = []` its size is `tyByteSize` of `pointeeTyOpt`; an unknown size
-  faults with `.ub`. A call without `pointeeTyOpt` keeps the untyped behavior
-  (no size requirement).
+  `restProj = []` its size is `tyByteSize` of `pointeeTyOpt`. An unknown size
+  is `.unsupported`, because the model can then decide neither whether the
+  place lies inside `alloc` nor whether a mutable borrow covers `0` bytes; it
+  stays `.ub` when the pointee or accessed type is known to be uninhabited or
+  the place is misaligned. A call without `pointeeTyOpt` keeps the untyped
+  behavior (no size requirement).
 - A mutable borrow of an immutable `alloc` is accepted only when the borrowed
   place is known to have `0` bytes: the pointee for `restProj = []`, one element
   for an index, `subLen` elements for a subslice, and the projected sub-place
   otherwise. The decision is taken per projection arm (`mutOk`), and an unknown
-  size, including every untyped call, rejects the mutable borrow.
+  size, including every untyped call, rejects the mutable borrow; the one
+  exception is the typed pointee of unknown size with `restProj = []` above,
+  which is `.unsupported`.
 - For index and subslice projections of a typed array pointee the element size
   is `tyByteSize` of the element `Ty` (`sliceOrArrayElemTy?`); an unknown
   element size faults with `.ub`.
@@ -19728,7 +19744,14 @@ def evalGlobalThinPtrDerefBorrow
               | .none => .none
             | .none => .some (0, .none)
         match reqOpt with
-        | .none => .ub
+        | .none =>
+          match
+            Bool.and
+              (Bool.and (inhabitedTargetOk pointeeTyOpt) (inhabitedTargetOk accessedTyOpt))
+              (alignTargetOk parentPtr.offsetBytes)
+          with
+          | true => .unsupported
+          | false => .ub
         | .some (reqBytes, accessedBytesOpt) =>
           match
             Bool.and

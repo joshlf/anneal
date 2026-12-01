@@ -5683,6 +5683,14 @@ target local is resolved in the active frame or, for a pointer into a suspended
 caller frame or a caller-owned referent, in that frame, with that frame's
 declarations and layouts. A dead or uninitialized target is `.ub`.
 
+The fallback is tried when the typed read is `.ub` or `.unsupported`. A
+fallback that loads no value keeps the result of the typed read (`onNone`),
+except that an `.unsupported` read of the base value is `.unsupported`. Keeping
+`onNone` covers a fault while reading the base value at the target place of
+`entry`: that place can be larger than the bytes loaded at `elemTy`, so a fault
+in it does not show that the load is undefined, and an `.unsupported` typed read
+stays `.unsupported`.
+
 Reference (The Rust Reference, "Behavior considered undefined"):
 <https://doc.rust-lang.org/1.98.0/reference/behavior-considered-undefined.html>
 
@@ -5747,7 +5755,7 @@ def atomicStackTypedLoad
       with
       | .some loadedVal => .ok loadedVal locals
       | .none => onNone
-    | .ub => .ub
+    | .ub => onNone
     | .unsupported => .unsupported
   match activeFrameSlot? locals mem.callStack entry.targetFrameDepth entry.targetLocal with
   | .some (.init targetRootVal) =>
