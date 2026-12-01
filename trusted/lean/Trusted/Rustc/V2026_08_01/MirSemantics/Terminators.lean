@@ -3980,8 +3980,10 @@ Reference (`library/core/src/intrinsics/mod.rs` at commit `14210df0e27ccd7d9e6a0
 >     SeqCst = 4,"
 
 The five accepted numerals are the quoted explicit discriminants. Supplied
-compiler fact, not a documented guarantee: the capture records the discriminant
-of a fieldless enum const argument as its scalar (`ConstOperand.constArgs`).
+compiler fact, not a documented guarantee: the capture records the valtree leaf
+of a fieldless enum const argument, which is its variant index, not its
+discriminant (`ConstOperand.constArgs`); for `AtomicOrdering` the two coincide,
+because the quoted discriminants `0` to `4` follow declaration order.
 -/
 @[reducible]
 def parseAtomicOrdering? : Option Nat → Option AtomicOrdering
@@ -4228,20 +4230,23 @@ def atomicIntTyBytes (ptrBytes : Nat) : IntTy → Nat
 Byte size of an unsigned integer type on a target whose pointers have
 `ptrBytes` bytes.
 
-Reference (The Rust Reference, "Numeric types"):
-<https://doc.rust-lang.org/1.98.0/reference/types/numeric.html>
+Reference (The Rust Reference, "Type Layout", "Primitive data layout"):
+<https://doc.rust-lang.org/1.98.0/reference/type-layout.html#primitive-data-layout>
 
-> "The unsigned integer types consist of:
->
-> Type   Minimum   Maximum
-> u8     0         2^8-1
-> u16    0         2^16-1
-> u32    0         2^32-1
-> u64    0         2^64-1
-> u128   0         2^128-1
-> usize  0         2^32-1 or 2^64-1"
->
+> "The size of most primitives is given in this table."
+
+> "usize and isize have a size big enough to contain every address on the target platform. For example, on a 32 bit target, this is 4 bytes, and on a 64 bit target, this is 8 bytes."
+
+Reference (The Rust Reference, "Numeric types"):
+<https://doc.rust-lang.org/1.98.0/reference/types/numeric.html#machine-dependent-integer-types>
+
 > "The usize type is an unsigned integer type with the same number of bits as the platform’s pointer type. It can represent every memory address in the process."
+
+The table the first passage introduces lists `u8 / i8` with size `1`,
+`u16 / i16` with `2`, `u32 / i32` with `4`, `u64 / i64` with `8`, and
+`u128 / i128` with `16` (summarized here, not quoted). Modeling choice: `usize`
+has the size of a pointer, `ptrBytes`, as the last passage states for its bit
+width.
 -/
 @[reducible]
 def atomicUintTyBytes (ptrBytes : Nat) : UintTy → Nat
@@ -4603,7 +4608,32 @@ Reference (`library/core/src/sync/atomic.rs` at commit `14210df0e27ccd7d9e6a05b8
 >             ///
 >             /// Returns the previous value."
 
-Each quoted wrapper calls the corresponding `atomic_*` intrinsic directly.
+Reference (`library/core/src/intrinsics/mod.rs` at commit `14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/intrinsics/mod.rs#L152-L157>
+
+> "/// Adds to the current value, returning the previous value.
+> /// `T` must be an integer or pointer type.
+> /// `U` must be the same as `T` if that is an integer type, or `usize` if `T` is a pointer type.
+> ///
+> /// The stabilized version of this intrinsic is available on the
+> /// [`atomic`] types via the `fetch_add` method. For example, [`AtomicIsize::fetch_add`]."
+
+Reference (`library/core/src/sync/atomic.rs` at commit `14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/sync/atomic.rs#L3252-L3252>
+
+> "            /// assert_eq!(foo.load(Ordering::SeqCst), !(0x13 & 0x31));"
+
+The intrinsic documentation names the stable `fetch_*` method through which
+each intrinsic is available (first passage of this group, for `atomic_xadd` and
+`fetch_add`); the wrapper passages above then give the wrap-around of addition
+and subtraction and the stored maximum or minimum, and the last passage is the
+`fetch_nand` documentation example, in which the stored value is
+`!(old & src)`. The signed or unsigned comparison of the four min/max
+intrinsics is quoted at `atomicKindAcceptsClass`. Additional assumption, not
+established by the quoted lines: every `fetch_*` wrapper quoted here stores
+exactly the value its intrinsic computes (the wrappers reach the intrinsics
+through private helper functions), and `atomic_nand` computes `!(old & src)`
+for all operands, not only those of the example.
 -/
 @[reducible]
 def atomicRmwBits (kind : RustIntrinsicKind) (sz oldBits rhsBits : Nat) : Option Nat :=
@@ -4670,13 +4700,24 @@ Reference (`library/core/src/sync/atomic.rs` at commit `14210df0e27ccd7d9e6a05b8
 >     /// This is equivalent to using [`wrapping_byte_sub`] to atomically
 >     /// perform `ptr = ptr.wrapping_byte_sub(val)`."
 
+Reference (`library/core/src/intrinsics/mod.rs` at commit `14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
+<https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/intrinsics/mod.rs#L152-L154>
+
+> "/// Adds to the current value, returning the previous value.
+> /// `T` must be an integer or pointer type.
+> /// `U` must be the same as `T` if that is an integer type, or `usize` if `T` is a pointer type."
+
 Unsupported, stated per the correspondence policy: a `ProvenancePtr` records an
 allocation and a byte offset, not an address, so a bitwise operation on the
 address of a pointer with provenance has no computable result in this model and
-returns `.none`. On a pointer with provenance, `atomic_xadd` / `atomic_xsub`
-model `wrapping_byte_add` / `wrapping_byte_sub` by wrapping `offsetBytes`
-modulo `2^(8 * ptrBytes)` and keeping provenance, because the address is the
-allocation's base address plus `offsetBytes` modulo `2^(8 * ptrBytes)`.
+returns `.none`. Additional assumption, not established by the quoted lines
+(the `AtomicPtr` passages describe the stable `fetch_byte_add` /
+`fetch_byte_sub` wrappers, and only their implementation ties them to the
+intrinsics): on a pointer, `atomic_xadd` / `atomic_xsub` behave like
+`wrapping_byte_add` / `wrapping_byte_sub`, adding or subtracting the `usize`
+operand to the address in bytes with wrap-around and keeping the provenance.
+Because the address is the allocation's base address plus `offsetBytes` modulo
+`2^(8 * ptrBytes)`, the model performs the same operation on `offsetBytes`.
 -/
 @[reducible]
 def atomicRmwNewValue?
@@ -4742,10 +4783,13 @@ Reference (`library/core/src/sync/atomic.rs` at commit `14210df0e27ccd7d9e6a05b8
 >     /// The return value is a result indicating whether the new value was written and containing
 >     /// the previous value. On success this value is guaranteed to be equal to `current`."
 
-Modeling assumption: comparing pointers across distinct allocations or mixing
-provenance with provenance-free scalars depends on concrete base addresses the
-model does not fix, so those cases fail closed to `.none`
-(`MirStepNode.unsupported`).
+Modeling assumptions, not documented guarantees quoted here: the comparison is
+by value for every element class (the quoted passages cover `bool` and
+pointers; integers are compared the same way), and two pointers into the same
+allocation are equal exactly when their byte offsets are equal. Comparing
+pointers across distinct allocations or mixing provenance with provenance-free
+scalars depends on concrete base addresses the model does not fix, so those
+cases fail closed to `.none` (`MirStepNode.unsupported`).
 -/
 @[reducible]
 def atomicValuesEq? (ptrBytes : Nat) : Value → Value → Option Bool
@@ -5066,6 +5110,49 @@ def atomicWholeLocalByteSize?
     | .none => .none
 
 /--
+Byte size of the place at which the projected borrow `entry`
+(`entry.targetProjection = _ :: _`) was taken, when the place has a resolved
+type of known size in the declarations `targetDecls` and layouts
+`targetLayouts` of the frame that owns the target local. Returns `.none` for a
+borrow of a whole local, for a projection ending in `.subslice` (whose extent is
+the subslice window, bounded by `ptrAllocByteBound?`), and for a place whose
+type or size is not known.
+
+Reference (The Rust Reference, "Type Layout"):
+<https://doc.rust-lang.org/1.98.0/reference/type-layout.html#size-and-alignment>
+
+> "The size of a value is the offset in bytes between successive elements in an
+> array with that item type including alignment padding."
+
+Modeling choice: the size of the borrowed place is the size of its type
+(`tyByteSize`); `atomicStackAccessOk` and `atomicStackAccessInBorrowedPlace` use
+it to decide whether an access stays inside that place.
+-/
+@[reducible]
+def atomicProjectedPlaceByteSize?
+    (targetDecls : List LocalDecl)
+    (targetLayouts : LayoutTable)
+    (entry : BorrowEntry) :
+    Option Nat :=
+  match entry.targetProjection with
+  | .nil => .none
+  | pHead :: pTail =>
+    match
+      endsWithSubslice
+        (normalizeSubsliceProjections (stripTransparentProjections (pHead :: pTail)))
+    with
+    | true => .none
+    | false =>
+      match
+        placeTyResolved
+          targetDecls
+          targetLayouts
+          { local_ := entry.targetLocal, projection := pHead :: pTail }
+      with
+      | .some projTy => tyByteSize targetDecls targetLayouts projTy
+      | .none => .none
+
+/--
 Validity of a `sz`-byte atomic access through the stack pointer `ptr` with
 borrow entry `entry`, before the access itself: `false` (the caller faults with
 `.ub`) when
@@ -5075,16 +5162,18 @@ borrow entry `entry`, before the access itself: `false` (the caller faults with
    a declaration and `checkTargetPlaceAlignWalk` cannot establish
    `sz`-alignment of `addr(target place) + ptr.offsetBytes` in every placement
    of the local (in particular when the local's alignment is below `sz`);
-3. the access exceeds the borrow's permitted byte range:
-   - for a sub-range borrow (`entry.rangeLen > 0`), `[ptr.offsetBytes,
-     ptr.offsetBytes + sz)` must lie inside `[entry.rangeOffset,
-     entry.rangeOffset + entry.rangeLen)`;
-   - for a whole-local borrow (`entry.targetProjection = .nil`), `ptr.offsetBytes
-     + sz` must not exceed `atomicWholeLocalByteSize?` when known;
-   - for a projected borrow (`entry.targetProjection = _ :: _`), `ptr.offsetBytes
-     + sz` must not exceed the projected place's `tyByteSize` (for non-subslice
-     projections, preventing sibling-field accesses outside the borrowed place)
-     or `ptrAllocByteBound?` (for subslice projections and unlaid-out places).
+3. the access is certain to leave the allocation that backs the pointer:
+   - for a borrow of a whole local (`entry.targetProjection = .nil`, with or
+     without a byte sub-range), `ptr.offsetBytes + sz` exceeds
+     `atomicWholeLocalByteSize?` when that size is known;
+   - for a projected borrow (`entry.targetProjection = _ :: _`) without a byte
+     sub-range, `ptr.offsetBytes + sz` exceeds both the remaining capacity of
+     the enclosing allocation measured from the borrowed place
+     (`ptrAllocByteBound?`, when known) and the size of the borrowed place
+     (`atomicProjectedPlaceByteSize?`, when known).
+An access that stays inside the backing allocation but leaves the borrowed place
+or byte sub-range is not a fault here; `atomicStackAccessInBorrowedPlace`
+decides it.
 The target local, its declarations, and its layouts are those of the frame that
 owns it (`activeFrameSlot?`, `foreignFrameSlot?`,
 `foreignFrameDeclsAndLayouts`).
@@ -5105,11 +5194,14 @@ Reference (The Rust Reference, "Behavior considered undefined"):
 Justification: an atomic access is an access at an `Atomic<T>`-typed place, and
 the first quotation gives that type alignment equal to its size, so the
 required alignment is `sz = size_of::<T>()` rather than `align_of::<T>()`.
-Enforcing sub-range and projected-place bounds prevents accesses outside the
-borrow's provenance region (which would otherwise bypass Tree Borrows checks on
-sibling fields or sibling slice halves) and ensures out-of-bounds accesses of
-unsupported widths (e.g. `u128` on a 4-byte field) fault `.ub` before width
-rejection.
+Check 3 reports only an access that is certain to leave the backing allocation
+(a dangling place in the sense of the second quotation), and it precedes width
+rejection, so an out-of-bounds access of an unsupported width (such as `u128`
+through a pointer to a 4-byte local) is `.ub`. The quoted passages do not make
+an access undefined merely because it leaves the place or byte sub-range at
+which the borrow was taken while staying inside the same allocation (for
+example, a sibling field reached by pointer arithmetic), so that case is not
+`.ub` here.
 
 Modeling assumptions: a target local without a declaration (a caller-owned
 referent of the root frame, or hand-built state without declarations) has no
@@ -5168,44 +5260,92 @@ def atomicStackAccessOk
           entry.targetProjection
       | false, .none => true
     let inBoundsOk : Bool :=
-      match Nat.beq entry.rangeLen 0 with
-      | false =>
-        Bool.and
-          (Nat.ble entry.rangeOffset ptr.offsetBytes)
-          (Nat.ble
-            (Nat.add ptr.offsetBytes sz)
-            (Nat.add entry.rangeOffset entry.rangeLen))
-      | true =>
-        match entry.targetProjection with
-        | .nil =>
-          match
-            atomicWholeLocalByteSize? targetDecls targetLayouts entry.targetLocal rootValOpt
-          with
-          | .some localSize => Nat.ble (Nat.add ptr.offsetBytes sz) localSize
+      match entry.targetProjection with
+      | .nil =>
+        match
+          atomicWholeLocalByteSize? targetDecls targetLayouts entry.targetLocal rootValOpt
+        with
+        | .some localSize => Nat.ble (Nat.add ptr.offsetBytes sz) localSize
+        | .none => true
+      | _ :: _ =>
+        match Nat.beq entry.rangeLen 0 with
+        | false => true
+        | true =>
+          match ptrAllocByteBound? locals mem bodyLocalDecls bodyLayouts ptr with
           | .none => true
-        | pHead :: pTail =>
-          let normProj :=
-            normalizeSubsliceProjections (stripTransparentProjections (pHead :: pTail))
-          let projBoundOpt : Option Nat :=
-            match endsWithSubslice normProj with
-            | true =>
-              ptrAllocByteBound? locals mem bodyLocalDecls bodyLayouts ptr
+          | .some allocBound =>
+            match Nat.ble (Nat.add ptr.offsetBytes sz) allocBound with
+            | true => true
             | false =>
-              match
-                placeTyResolved
-                  targetDecls
-                  targetLayouts
-                  { local_ := entry.targetLocal, projection := pHead :: pTail }
-              with
-              | .some projTy =>
-                match tyByteSize targetDecls targetLayouts projTy with
-                | .some projSz => .some projSz
-                | .none => ptrAllocByteBound? locals mem bodyLocalDecls bodyLayouts ptr
-              | .none => ptrAllocByteBound? locals mem bodyLocalDecls bodyLayouts ptr
-          match projBoundOpt with
-          | .some bound => Nat.ble (Nat.add ptr.offsetBytes sz) bound
-          | .none => true
+              match atomicProjectedPlaceByteSize? targetDecls targetLayouts entry with
+              | .some placeSize => Nat.ble (Nat.add ptr.offsetBytes sz) placeSize
+              | .none => false
     Bool.and alignedOk inBoundsOk
+
+/--
+Test whether a `sz`-byte atomic access through the stack pointer `ptr` with
+borrow entry `entry`, already accepted by `atomicStackAccessOk`, stays inside
+the place the borrow was taken at:
+- for a byte sub-range borrow (`entry.rangeLen > 0`), `[ptr.offsetBytes,
+  ptr.offsetBytes + sz)` lies inside `[entry.rangeOffset, entry.rangeOffset +
+  entry.rangeLen)`;
+- for a projected borrow whose place has a known size
+  (`atomicProjectedPlaceByteSize?`), `ptr.offsetBytes + sz` does not exceed it;
+- every other access (a whole-local borrow, a subslice window, a place of
+  unknown size) is accepted here and decided by the typed access.
+`evalAtomicIntrinsicCall` steps to `MirStepNode.unsupported` on `false`. The
+declarations and layouts are those of the frame that owns the target local, as
+in `atomicStackAccessOk`.
+
+Reference (The Rust Reference, "Behavior considered undefined"):
+<https://doc.rust-lang.org/1.98.0/reference/behavior-considered-undefined.html>
+
+> "Accessing (loading from or storing to) a place that is dangling or based on
+> a misaligned pointer."
+
+Justification and modeling choice: the quoted rule makes an access undefined
+when its place is dangling, which `atomicStackAccessOk` reports for an access
+that leaves the backing allocation. It does not make an access that stays
+inside the allocation but leaves the borrowed place (a sibling field or the
+other part of a split byte range reached by pointer arithmetic) undefined, so
+reporting `.ub` for it would not be justified. The model's aliasing checks
+(`atomicReadBorrows?`, `atomicWriteBorrows?`) and typed accesses
+(`atomicStackTypedLoad`, `atomicStackTypedStore`) treat the access as one to the
+borrowed place only, so evaluating it could miss conflicts with borrows of the
+neighboring bytes; such an access is therefore neither evaluated nor reported
+as undefined behavior: it is unsupported.
+-/
+def atomicStackAccessInBorrowedPlace
+    (locals : List LocalSlot)
+    (mem : Memory)
+    (entry : BorrowEntry)
+    (ptr : ProvenancePtr)
+    (sz : Nat)
+    (bodyLocalDecls : List LocalDecl)
+    (bodyLayouts : LayoutTable) :
+    Bool :=
+  let targetDeclsAndLayouts : List LocalDecl × LayoutTable :=
+    match activeFrameSlot? locals mem.callStack entry.targetFrameDepth entry.targetLocal with
+    | .some _ => (bodyLocalDecls, bodyLayouts)
+    | .none =>
+      foreignFrameDeclsAndLayouts
+        mem.callStack
+        bodyLayouts
+        entry.targetFrameDepth
+        entry.targetLocal
+  match Nat.beq entry.rangeLen 0 with
+  | false =>
+    Bool.and
+      (Nat.ble entry.rangeOffset ptr.offsetBytes)
+      (Nat.ble
+        (Nat.add ptr.offsetBytes sz)
+        (Nat.add entry.rangeOffset entry.rangeLen))
+  | true =>
+    match
+      atomicProjectedPlaceByteSize? targetDeclsAndLayouts.1 targetDeclsAndLayouts.2 entry
+    with
+    | .some placeSize => Nat.ble (Nat.add ptr.offsetBytes sz) placeSize
+    | .none => true
 
 /--
 Check whether `TypeLayout` `l` (and any nested single-field layout up to `fuel`
@@ -5850,7 +5990,19 @@ both direct and dereferenced destinations, typed layout/alignment checks
 Reference (The Rust Reference, "Behavior considered undefined"):
 <https://doc.rust-lang.org/1.98.0/reference/behavior-considered-undefined.html>
 
-> "- Breaking the pointer aliasing rules."
+> "- Accessing (loading from or storing to) a place that is dangling or based on a misaligned pointer."
+
+> "Breaking the pointer aliasing rules. The exact aliasing rules are not determined yet, but here is an outline of the general principles:"
+
+> "If the size is 0, then the pointer is trivially never “dangling” (even if it is a null pointer)."
+
+Justification: the first passage makes a return write through a dangling or
+misaligned destination undefined, which the typed write checks; the third
+makes a zero-byte store through a pointer outside every allocation defined
+(`zeroSizedNonBorrowDerefWriteOk`). Modeling choice, not a documented
+guarantee: the second passage leaves the aliasing rules undetermined, and the
+model uses Tree Borrows with function-entry protectors, as for every other
+write (`evalPlaceWrite`).
 -/
 def writeAtomicIntrinsicReturn
     (s : MachineState)
@@ -6309,13 +6461,16 @@ so a fence changes nothing in the modeled state.
 6. A pointer without a stack borrow entry must point into a global allocation
    (`evalAtomicGlobalOp`), else `.ub` (dangling).
 7. A stack pointer must pass `atomicStackAccessOk` (live, `size_of::<T>()`
-   aligned, in bounds), else `.ub`; then the width must be supported
-   (`atomicWidthSupported`), else `MirStepNode.unsupported`; then
-   `evalAtomicStackOp`.
+   aligned, inside its backing allocation), else `.ub`; then the width must be
+   supported (`atomicWidthSupported`) and the access must stay inside the
+   borrowed place (`atomicStackAccessInBorrowedPlace`), else
+   `MirStepNode.unsupported`; then `evalAtomicStackOp`.
 Alignment and bounds faults precede the width check, so an out-of-bounds or
 misaligned access of an unsupported width (such as a 16-byte load from a 4-byte
 allocation) is `.ub`, while an aligned in-bounds one is
-`MirStepNode.unsupported`.
+`MirStepNode.unsupported`. An access that stays inside the backing allocation
+but leaves the place or byte sub-range the borrow was taken at (a sibling field
+reached by pointer arithmetic) is `MirStepNode.unsupported`, not `.ub`.
 
 Reference (`library/core/src/sync/atomic.rs` at commit `14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
 <https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/sync/atomic.rs#L351-L353>
@@ -6453,7 +6608,18 @@ def evalAtomicIntrinsicCall
                       with
                       | false => MirStepNode.fail .ub
                       | true =>
-                        match atomicWidthSupported ptrBytes sz with
+                        match
+                          Bool.and
+                            (atomicWidthSupported ptrBytes sz)
+                            (atomicStackAccessInBorrowedPlace
+                              locals'
+                              s.memory
+                              entry
+                              dstPtr
+                              sz
+                              bodyLocalDecls
+                              bodyLayouts)
+                        with
                         | false => MirStepNode.unsupported
                         | true =>
                           evalAtomicStackOp

@@ -5754,7 +5754,9 @@ def evalStmt
               | .none => false
             match
               Bool.and
-                (Nat.beq sc.sizeBytes ptrBytes)
+                (Bool.and
+                  (Nat.beq sc.sizeBytes ptrBytes)
+                  (Nat.blt sc.bits (scalarModulus ptrBytes)))
                 (Bool.and
                   (Bool.not (Nat.beq addrBits 0))
                   zeroSizedAlignedOk)

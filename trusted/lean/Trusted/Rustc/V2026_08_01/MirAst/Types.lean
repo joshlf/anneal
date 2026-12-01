@@ -581,7 +581,8 @@ structure ConstOperand : Type where
   /-- Optional evaluated const-generic arguments attached to a `FnDef` constant
       operand (e.g., `const ORD: AtomicOrdering` on `core::intrinsics::atomic_*`),
       in `GenericArgs::consts()` order. Each element is `.some n` when the const
-      argument evaluated to a concrete discriminant/scalar value and `.none` when
+      argument evaluated to a concrete scalar value (for a fieldless enum, its
+      variant index, which need not equal its discriminant) and `.none` when
       unevaluated or polymorphic (forcing semantics to fail closed). -/
   constArgs : List (Option Nat) := .nil
 

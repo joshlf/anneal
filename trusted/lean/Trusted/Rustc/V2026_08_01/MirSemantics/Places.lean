@@ -3614,6 +3614,25 @@ def resolveTyWithLocalDecls
 Determine whether a structural `RigidTy` is statically known to be uninhabited
 in `Runtime(PostCleanup)` MIR (`rustc 1.98.0-nightly (14210df0e 2026-05-31)`),
 using bounded recursion with `fuel`.
+
+Reference (The Rust Reference 1.98.0, "Behavior considered undefined — Invalid values"):
+<https://doc.rust-lang.org/1.98.0/reference/behavior-considered-undefined.html#invalid-values>
+
+> "- A `!` value must never exist."
+> "- A `struct`, tuple, and array requires all fields/elements to be valid at their respective type."
+
+Justification: `!` has no value, and by the second passage neither does a
+tuple with such a field or a non-empty array of such elements. Modeling
+choices and supplied compiler facts, not established by the quoted lines:
+`core::convert::Infallible` is treated as an enum without variants; the capture
+records every type argument of a closure type, of which only the last, the
+tuple of captured upvar types, contributes fields, so a closure is uninhabited
+exactly when that last argument is (the enclosing function's type parameters,
+the closure kind, and the signature are skipped: a closure defined in a
+function instantiated at `!` is still inhabited); and the listed
+single-parameter cell and wrapper types are treated as uninhabited exactly when
+their parameter is. Fuel exhaustion and every other kind answer `false` (not
+known to be uninhabited).
 -/
 @[reducible]
 def rigidTyIsUninhabited : Nat → RigidTy → Bool
@@ -3627,10 +3646,9 @@ def rigidTyIsUninhabited : Nat → RigidTy → Bool
   | .succ _, .array _ .zero => false
   | .succ fuel, .array elem (.succ _) => rigidTyIsUninhabited fuel elem
   | .succ _, .closure _ .nil => false
-  | .succ fuel, .closure defPath (u :: us) =>
-    Bool.or
-      (rigidTyIsUninhabited fuel u)
-      (rigidTyIsUninhabited fuel (.closure defPath us))
+  | .succ fuel, .closure _ (u :: .nil) => rigidTyIsUninhabited fuel u
+  | .succ fuel, .closure defPath (_ :: u :: us) =>
+    rigidTyIsUninhabited fuel (.closure defPath (u :: us))
   | .succ fuel, .adt defPath args =>
     match
       Bool.or
@@ -3668,8 +3686,14 @@ def rigidTyIsUninhabited : Nat → RigidTy → Bool
 /--
 Determine whether `ty` is uninhabited either structurally
 (`rigidTyIsUninhabited 16 ty.kind`) or via its resolved `TypeLayout.isUninhabited`
-flag in `layouts` (guarded by `isUnresolvedLayoutIdx = false` so a synthesized
-index `0` never adopts an unrelated uninhabited layout entry at `entries[0]`).
+flag in `layouts`. The flag is read only at a layout index the capture assigned
+to this type: a resolved non-zero index (`isUnresolvedLayoutIdx = false`), or an
+index (including `0`) carried by a declaration or container element of the same
+type kind (`findDeclOrContainerElemTyWithKind?`). A synthesized index `0` with
+no such declaration never adopts an unrelated layout entry at `entries[0]`,
+while a type whose captured layout really is `entries[0]` (for example an empty
+enum sharing the first interned layout with the `!` return place) is still
+recognized as uninhabited.
 
 Reference (The Rust Reference 1.98.0, "Behavior considered undefined — Invalid values"):
 <https://doc.rust-lang.org/1.98.0/reference/behavior-considered-undefined.html#invalid-values>
@@ -3697,11 +3721,15 @@ def tyResolvedIsUninhabited
     let rTy := resolveTyWithLocalDecls localDecls layouts ty
     match rTy.kind with
     | .adt _ _ | .closure _ _ | .array _ (.succ _) | .tuple (_ :: _) =>
-      match
-        isUnresolvedLayoutIdx layouts rTy.layoutIdx,
-        LayoutTable.lookup layouts rTy.layoutIdx
-      with
-      | false, .some l => l.isUninhabited
+      let layoutIdxTrusted : Bool :=
+        match isUnresolvedLayoutIdx layouts rTy.layoutIdx with
+        | false => true
+        | true =>
+          match findDeclOrContainerElemTyWithKind? localDecls layouts rTy.kind with
+          | .some declTy => Nat.beq declTy.layoutIdx rTy.layoutIdx
+          | .none => false
+      match layoutIdxTrusted, LayoutTable.lookup layouts rTy.layoutIdx with
+      | true, .some l => l.isUninhabited
       | _, _ => false
     | _ => false
 
@@ -12410,7 +12438,7 @@ def writeStackThinPtrTypedDeref
                                 (Nat.beq pSz ptrBytes)
                             with
                             | true => .some (.some val)
-                            | false => .some .none
+                            | false => .none
                           | _, _ => .none
                         | .ptr _ pSz =>
                           match isThinPtrKind accTy.kind with
@@ -17195,6 +17223,13 @@ outside every known allocation, and no new borrow tag is minted:
   (`sliceOrArrayElemTy?`); an unknown size faults with `.ub`. A call without a
   slice, array, or `str` pointee type keeps the untyped stride guess from
   `layouts.entries[0]` and carries no alignment requirement.
+- Unsupported (`.unsupported`), because the model cannot determine the element
+  size and alignment that the quoted rules depend on and no quoted passage
+  makes these borrows undefined: a pointee type that is known but is not a
+  slice, array, or `str` (a custom dynamically sized type with a slice tail,
+  whose pointers also carry a length); and a mutable non-raw borrow without a
+  known element type of an immutable allocation or of memory outside every
+  known allocation.
 - `checkPerm = false` identifies a raw pointer parent (`*const [T]` /
   `*mut [T]` in `evalRvalueRawPtr`), written `rawPtrMode` below: the place is
   computed through a raw pointer, so neither reference alignment nor
@@ -17575,10 +17610,22 @@ def evalSliceFatPtrDerefBorrow
                 | _ => .uint .u8
               | .none => .uint .u8
             { kind := untypedKind, layoutIdx := unresolvedLayoutIdx layouts }
-        match typedShapeOk, tyByteSize localDecls layouts elemTy with
-        | false, _ => .ub
-        | _, .none => .ub
-        | true, .some elemSz =>
+        let untypedRefMutUnknown : Bool :=
+          Bool.and
+            (Bool.and isMut (Bool.not rawPtrMode))
+            (Bool.and
+              (Bool.not knownElem)
+              (match lookupGlobalAlloc mem.globals parentPtr.allocId with
+               | .some alloc =>
+                 (match alloc.mutability with
+                  | .not => true
+                  | .mut => false)
+               | .none => true))
+        match typedShapeOk, untypedRefMutUnknown, tyByteSize localDecls layouts elemTy with
+        | false, _, _ => .unsupported
+        | _, true, _ => .unsupported
+        | _, _, .none => .ub
+        | true, false, .some elemSz =>
           match lookupGlobalAlloc mem.globals parentPtr.allocId with
           | .some alloc =>
             let alignOk : Bool :=
