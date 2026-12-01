@@ -697,6 +697,7 @@ theorem rodata_zst_mut_trusted_v06_v08_14_cases_and_uninhabited :
 
 /-! ## §2. Cross-Root 3-Way Kernel Bridge (`Trusted V06/V08` + `MiniRustSpec` + `LeanMiriSpec`) -/
 
+set_option maxRecDepth 4096 in
 open Lean Elab Command Meta in
 run_cmd do
   let opts := (← getOptions).setBool `Elab.async false
@@ -1087,7 +1088,7 @@ run_cmd do
         else
           let motive ← withLocalDeclD `m natTy fun m => do
             let wm := wrap m
-            let body ← withLocalDeclD `h (lt14 wm) fun h =>
+            let body ← withLocalDeclD `h (lt14 wm) fun h => do
               mkForallFVars #[h] (← mkP wm)
             mkLambdaFVars #[m] body
           let zeroBr ← withLocalDeclD `h (lt14 (wrap (mkConst ``Nat.zero))) fun h =>
@@ -1095,7 +1096,7 @@ run_cmd do
           let tail ← go (k + 1) (fun y => wrap (mkApp (mkConst ``Nat.succ) y))
           let succBr ← withLocalDeclD `m natTy fun m => do
             let wm := wrap m
-            let ihTy ← withLocalDeclD `h (lt14 wm) fun h =>
+            let ihTy ← withLocalDeclD `h (lt14 wm) fun h => do
               mkForallFVars #[h] (← mkP wm)
             withLocalDeclD `_ih ihTy fun _ih =>
               mkLambdaFVars #[m, _ih] (mkApp tail m)
@@ -1284,7 +1285,7 @@ run_cmd do
       let pfTrue ← proveForAllLt14 (fun idx => pure (mkProp boolTrue idx)) pfsTrue
       let motive ← withLocalDeclD `tb boolTy fun tb =>
         withLocalDeclD `idx natTy fun idx =>
-          withLocalDeclD `h (lt14 idx) fun h =>
+          withLocalDeclD `h (lt14 idx) fun h => do
             mkLambdaFVars #[tb] (← mkForallFVars #[idx, h] (mkProp tb idx))
       let pf ← withLocalDeclD `tb boolTy fun tb =>
         mkLambdaFVars #[tb] (mkApp4 (mkConst ``Bool.rec [0]) motive pfFalse pfTrue tb)
@@ -1327,7 +1328,7 @@ run_cmd do
         pfs := pfs.push br
       let pf ← proveForAllLt14 mkNe11Prop pfs
       let ty ← withLocalDeclD `idx natTy fun idx =>
-        withLocalDeclD `h (lt14 idx) fun h =>
+        withLocalDeclD `h (lt14 idx) fun h => do
           mkForallFVars #[idx, h] (← mkNe11Prop idx)
       pure (ty, pf)
     addThm closedRoTbNon11Name closedRoTbNon11Ty closedRoTbNon11Pf
@@ -1369,9 +1370,9 @@ run_cmd do
       withLocalDeclD `e (mkApp3 (mkConst ``Eq [1]) natTy idxExpr (mkNatLit n)) fun e =>
         mkForallFVars #[e] (mkConst ``False)
     let mkBasicAgreeProp (idxExpr : Expr) : MetaM Expr := do
-      withLocalDeclD `h9 (← mkNeq idxExpr 9) fun h9 =>
-        withLocalDeclD `h10 (← mkNeq idxExpr 10) fun h10 =>
-          withLocalDeclD `h11 (← mkNeq idxExpr 11) fun h11 =>
+      withLocalDeclD `h9 (← mkNeq idxExpr 9) fun h9 => do
+        withLocalDeclD `h10 (← mkNeq idxExpr 10) fun h10 => do
+          withLocalDeclD `h11 (← mkNeq idxExpr 11) fun h11 => do
             withLocalDeclD `h13 (← mkNeq idxExpr 13) fun h13 =>
               mkForallFVars #[h9, h10, h11, h13]
                 (mkApp3 (mkConst ``Eq [1]) mrRoObsTy (mkApp2 roObsC boolFalse idxExpr)
@@ -1382,9 +1383,9 @@ run_cmd do
         let kLit := mkNatLit k
         let goal := mkApp3 (mkConst ``Eq [1]) mrRoObsTy (mkApp2 roObsC boolFalse kLit)
           (mkApp2 mrRoObs boolFalse kLit)
-        let br ← withLocalDeclD `h9 (← mkNeq kLit 9) fun h9 =>
-          withLocalDeclD `h10 (← mkNeq kLit 10) fun h10 =>
-          withLocalDeclD `h11 (← mkNeq kLit 11) fun h11 =>
+        let br ← withLocalDeclD `h9 (← mkNeq kLit 9) fun h9 => do
+          withLocalDeclD `h10 (← mkNeq kLit 10) fun h10 => do
+          withLocalDeclD `h11 (← mkNeq kLit 11) fun h11 => do
           withLocalDeclD `h13 (← mkNeq kLit 13) fun h13 => do
             let body :=
               if k == 9 then
@@ -1692,7 +1693,7 @@ run_cmd do
         throwError "cross-root: {n} is not safe/total"
       match ci with
       | .defnInfo v =>
-        if v.safety != .safe then throwError "cross-root: {n} is not safe"
+        if v.safety != DefinitionSafety.safe then throwError "cross-root: {n} is not safe"
       | .thmInfo _ =>
         if isTrivialProp ci.type then throwError "cross-root: {n} is a trivial theorem"
       | _ => throwError "cross-root: {n} is not a defn or thm"
@@ -1927,6 +1928,6 @@ run_cmd do
       if let .thmInfo _ := info then theorems := theorems + 1
   if theorems < 6 then
     throwError "test audit is vacuous: only {theorems} test theorems seen"
-  logInfo m!"atomics+rodata module audit: verified {checked} declarations ({theorems} test theorems) in {{propext, Classical.choice, Quot.sound}}, zero _unsafe_rec, zero sorryAx, zero ofReduceBool"
+  logInfo m!"atomics+rodata module audit: verified {checked} declarations ({theorems} test theorems) in [propext, Classical.choice, Quot.sound], zero _unsafe_rec, zero sorryAx, zero ofReduceBool"
 
 end Anneal.Mir.AtomicIntrinsicsAndRodataZstMutTests
