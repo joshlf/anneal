@@ -776,14 +776,78 @@ theorem valuesConfinedToGlobals_of_entry_valid
     ValuesConfinedToGlobalsV2026 callerGlobals vs :=
   fun v hv => valueConfinedToGlobals_of_entry_valid hGlobals (hValid v hv)
 
+/-- List-level survival across `disableFrameBorrows`: if every value in `vs` is
+free of returning-frame pointers at `frameDepth`, every borrow tag referenced
+by any value in `vs` survives `disableFrameBorrows` intact. -/
+theorem valuesNoFrameDanglingPtr_survives_disableFrameBorrows
+    {frameDepth nLocals : Nat} {mem : Memory} {vs : List Value}
+    (hNoDang : ValuesNoFrameDanglingPtrV2026 frameDepth nLocals mem vs) :
+    ∀ v, v ∈ vs → ∀ p e,
+      p ∈ valuePtrsV2026 v →
+      lookupBorrow mem.borrows p.tag = some e →
+      lookupBorrow (disableFrameBorrows mem.borrows frameDepth nLocals) p.tag =
+        some e :=
+  fun v hv => valueNoFrameDanglingPtr_survives_disableFrameBorrows (hNoDang v hv)
+
 /-- Universal list entry non-dangling theorem: under the entry borrow
-invariant EVERY list of values is free of returning-frame pointers. -/
+invariant (`callStack = []`, borrows caller-owned), EVERY list of values is
+free of returning-frame pointers AND every referenced borrow tag survives
+`disableFrameBorrows` on `TerminatorKind.return_`. -/
 theorem valuesNoFrameDanglingPtr_of_entry_callerLocals {nLocals : Nat}
     {mem : Memory} (hStack : mem.callStack = [])
     (hCaller : BorrowsAllCallerOwnedV2026 nLocals mem.borrows)
     (vs : List Value) :
-    ValuesNoFrameDanglingPtrV2026 0 nLocals mem vs :=
-  fun v _ => (valueNoFrameDanglingPtr_of_entry_callerLocals hStack hCaller v).1
+    ValuesNoFrameDanglingPtrV2026 0 nLocals mem vs ∧
+      (∀ v, v ∈ vs → ∀ p e,
+        p ∈ valuePtrsV2026 v →
+        lookupBorrow mem.borrows p.tag = some e →
+        lookupBorrow
+            (disableFrameBorrows mem.borrows (length mem.callStack) nLocals)
+            p.tag =
+          some e) :=
+  ⟨fun v _ => (valueNoFrameDanglingPtr_of_entry_callerLocals hStack hCaller v).1,
+   fun v _ => (valueNoFrameDanglingPtr_of_entry_callerLocals hStack hCaller v).2⟩
+
+/-- Total computable list-level returning-frame non-dangling checker
+(`List.foldr`, zero `._unsafe_rec`, zero `_sparseCasesOn`). -/
+def valuesHasNoFrameDanglingPtrV2026 (frameDepth nLocals : Nat) (mem : Memory) :
+    List Value → Bool :=
+  List.foldr
+    (fun v acc =>
+      Bool.and (valueHasNoFrameDanglingPtrV2026 frameDepth nLocals mem v) acc)
+    true
+
+theorem valuesHasNoFrameDanglingPtrV2026_eq_true_iff {frameDepth nLocals : Nat}
+    {mem : Memory} :
+    ∀ {vs : List Value},
+      valuesHasNoFrameDanglingPtrV2026 frameDepth nLocals mem vs = true ↔
+        ValuesNoFrameDanglingPtrV2026 frameDepth nLocals mem vs
+  | [] =>
+    Iff.intro (fun _ _ hv => nomatch hv) (fun _ => rfl)
+  | v :: rest => by
+    have ih :=
+      valuesHasNoFrameDanglingPtrV2026_eq_true_iff (frameDepth := frameDepth)
+        (nLocals := nLocals) (mem := mem) (vs := rest)
+    refine Iff.intro (fun h w hw => ?_) (fun hAll => ?_)
+    · change Bool.and (valueHasNoFrameDanglingPtrV2026 frameDepth nLocals mem v)
+        (valuesHasNoFrameDanglingPtrV2026 frameDepth nLocals mem rest) = true at h
+      cases h1 : valueHasNoFrameDanglingPtrV2026 frameDepth nLocals mem v with
+      | false => rw [h1] at h; cases h
+      | true =>
+        rw [h1] at h
+        cases hw with
+        | head _ =>
+          exact (valueHasNoFrameDanglingPtrV2026_eq_true_iff).mp h1
+        | tail _ hIn => exact ih.mp h w hIn
+    · change Bool.and (valueHasNoFrameDanglingPtrV2026 frameDepth nLocals mem v)
+        (valuesHasNoFrameDanglingPtrV2026 frameDepth nLocals mem rest) = true
+      have h1 : valueHasNoFrameDanglingPtrV2026 frameDepth nLocals mem v = true :=
+        (valueHasNoFrameDanglingPtrV2026_eq_true_iff).mpr (hAll v (.head _))
+      have h2 :
+          valuesHasNoFrameDanglingPtrV2026 frameDepth nLocals mem rest = true :=
+        ih.mpr (fun w hw => hAll w (.tail _ hw))
+      rw [h1, h2]
+      rfl
 
 /-- Universal list entry non-escaping rodata theorem. -/
 theorem valuesHaveEscapingRodataPtr_entry_false
@@ -791,6 +855,55 @@ theorem valuesHaveEscapingRodataPtr_entry_false
     (hGlobals : mem.globals = callerGlobals) (vs : List Value) :
     valuesHaveEscapingRodataPtrV2026 callerGlobals mem vs = false :=
   anyCalleeRodataAllocIdV2026_entry_false hGlobals (valueListAllocIdsV2026 vs)
+
+theorem valuesHaveEscapingRodataPtr_nil (cg : List CapturedAllocation)
+    (m : Memory) : valuesHaveEscapingRodataPtrV2026 cg m [] = false := rfl
+
+/-- Per-element `cons` characterization of `valuesHaveEscapingRodataPtrV2026`:
+one escaping rodata pointer anywhere in `v :: vs` makes it `true`. -/
+theorem valuesHaveEscapingRodataPtr_cons_false_iff
+    {cg : List CapturedAllocation} {m : Memory} {v : Value} {vs : List Value} :
+    valuesHaveEscapingRodataPtrV2026 cg m (v :: vs) = false ↔
+      HasEscapingRodataPtrV2026 cg m v = false ∧
+        valuesHaveEscapingRodataPtrV2026 cg m vs = false := by
+  unfold valuesHaveEscapingRodataPtrV2026 valueListAllocIdsV2026
+  rw [valueListPtrsV2026_cons, ptrsAllocIdsV2026_append,
+    anyCalleeRodataAllocIdV2026_append]
+  refine Iff.intro (fun h => ?_) (fun ⟨h1, h2⟩ => ?_)
+  · cases h1 : HasEscapingRodataPtrV2026 cg m v with
+    | true =>
+      change Bool.or (HasEscapingRodataPtrV2026 cg m v) _ = false at h
+      rw [h1] at h; cases h
+    | false =>
+      change Bool.or (HasEscapingRodataPtrV2026 cg m v) _ = false at h
+      rw [h1] at h
+      exact ⟨rfl, h⟩
+  · change Bool.or (HasEscapingRodataPtrV2026 cg m v)
+      (anyCalleeRodataAllocIdV2026 cg m
+        (ptrsAllocIdsV2026 (valueListPtrsV2026 vs))) = false
+    rw [h1, h2]
+    rfl
+
+theorem valuesHaveEscapingRodataPtr_append_false_iff
+    {cg : List CapturedAllocation} {m : Memory} :
+    ∀ {xs ys : List Value},
+      valuesHaveEscapingRodataPtrV2026 cg m (xs ++ ys) = false ↔
+        valuesHaveEscapingRodataPtrV2026 cg m xs = false ∧
+          valuesHaveEscapingRodataPtrV2026 cg m ys = false
+  | [], _ =>
+    Iff.intro (fun h => ⟨rfl, h⟩) (fun ⟨_, h⟩ => h)
+  | x :: rest, ys => by
+    have ih :=
+      valuesHaveEscapingRodataPtr_append_false_iff (cg := cg) (m := m)
+        (xs := rest) (ys := ys)
+    dsimp only [List.cons_append]
+    refine Iff.intro (fun h => ?_) (fun ⟨h1, h2⟩ => ?_)
+    · let ⟨hx, hR⟩ := valuesHaveEscapingRodataPtr_cons_false_iff.mp h
+      let ⟨hRest, hYs⟩ := ih.mp hR
+      exact ⟨valuesHaveEscapingRodataPtr_cons_false_iff.mpr ⟨hx, hRest⟩, hYs⟩
+    · let ⟨hx, hRest⟩ := valuesHaveEscapingRodataPtr_cons_false_iff.mp h1
+      exact valuesHaveEscapingRodataPtr_cons_false_iff.mpr
+        ⟨hx, ih.mpr ⟨hRest, h2⟩⟩
 
 /-- The list predicate is genuinely per-element: one unconfined element
 refutes it (so it inherits the non-vacuity of the single-value predicate). -/
@@ -6695,6 +6808,7 @@ private def canaryU32Ty : Ty := { kind := .uint .u32, layoutIdx := 2 }
 private def canaryU64Ty : Ty := { kind := .uint .u64, layoutIdx := 3 }
 private def canaryI8Ty : Ty := { kind := .int .i8, layoutIdx := 4 }
 private def canaryBoolTy : Ty := { kind := .bool, layoutIdx := 5 }
+private def canaryCharTy : Ty := { kind := .char, layoutIdx := 2 }
 private def canaryRefU8Ty : Ty :=
   { kind := .ref .not (.uint .u8), layoutIdx := 6 }
 private def canaryRefMutU8Ty : Ty :=
@@ -6924,6 +7038,56 @@ theorem canary_identity_array_u8_4 (b0 b1 b2 b3 : Nat) (mem : Memory)
       [.scalar ⟨b0, 1⟩, .scalar ⟨b1, 1⟩, .scalar ⟨b2, 1⟩, .scalar ⟨b3, 1⟩])
     mem hInv rfl
 
+/-- Canary 1j (`bool` identity): `zerocopy::util::must_use::<bool>`, exercising
+the non-trivial `.bool` branch of `validateLoadedValue` (bits must be `0` or
+`1`). -/
+theorem canary_identity_bool (b : Bool) (mem : Memory)
+    (hInv : CutEntryMemInvV2026 2 mem) :
+    let v : Value := .scalar ⟨match b with | true => 1 | false => 0, 1⟩
+    RunsV2026 (canaryMustUseBody "bool" canaryBoolTy)
+      (fun out =>
+        out = .normal (v, mem) ∧
+        ReturnMemGoalV2026 (fun _ => False) 2 mem mem True ∧
+        ValueNoFrameDanglingPtrV2026 0 2 mem v ∧
+        HasEscapingRodataPtrV2026 mem.globals mem v = false)
+      (Trusted.VerificationResult.initMachineStateWithMemoryAndCallees
+        (canaryMustUseBody "bool" canaryBoolTy) [v] mem []) := by
+  intro v
+  refine cutExecV2026_identity_verified (fuel := 6)
+    (obs := [.nonUninit (.arg 0), .validLoaded (.move (canaryPlace 1)) (.arg 0)])
+    rfl hInv rfl rfl ?_
+  refine ⟨fun w hW => ?_, fun w hW => ?_, rfl⟩
+  · have hEq : v = w := by injection (hW : some v = some w)
+    subst hEq; rfl
+  · have hEq : v = w := by injection (hW : some v = some w)
+    subst hEq
+    cases b <;> rfl
+
+/-- Canary 1k (`char` identity): `zerocopy::util::must_use::<char>`, exercising
+the non-trivial `.char` branch of `validateLoadedValue` (`sizeBytes = 4` and
+`isValidCharCode c = true`). -/
+theorem canary_identity_char (c : Nat) (hValid : isValidCharCode c = true)
+    (mem : Memory) (hInv : CutEntryMemInvV2026 2 mem) :
+    let v : Value := .scalar ⟨c, 4⟩
+    RunsV2026 (canaryMustUseBody "char" canaryCharTy)
+      (fun out =>
+        out = .normal (v, mem) ∧
+        ReturnMemGoalV2026 (fun _ => False) 2 mem mem True ∧
+        ValueNoFrameDanglingPtrV2026 0 2 mem v ∧
+        HasEscapingRodataPtrV2026 mem.globals mem v = false)
+      (Trusted.VerificationResult.initMachineStateWithMemoryAndCallees
+        (canaryMustUseBody "char" canaryCharTy) [v] mem []) := by
+  intro v
+  refine cutExecV2026_identity_verified (fuel := 6)
+    (obs := [.nonUninit (.arg 0), .validLoaded (.move (canaryPlace 1)) (.arg 0)])
+    rfl hInv rfl rfl ?_
+  refine ⟨fun w hW => ?_, fun w hW => ?_, rfl⟩
+  · have hEq : v = w := by injection (hW : some v = some w)
+    subst hEq; rfl
+  · have hEq : v = w := by injection (hW : some v = some w)
+    subst hEq
+    exact hValid
+
 /-- Thin end-to-end `VerificationResult` canary for `must_use::<u64>`
 (allow-listed `Quot.sound` bridge via `cutExecTreeV2026_verificationResult`). -/
 theorem canary_identity_u64_verificationResult :
@@ -7060,6 +7224,63 @@ theorem canary_mkPair_verified (a b : Nat) (mem : Memory)
   have h1 : Value.scalar ⟨b, 4⟩ = v1 := by injection hR1
   subst hEq1; subst hEq2; subst hNil; subst h0; subst h1
   exact ⟨hNorm, hMemG, hNoD, hNoR⟩
+
+/-- Concrete `V2026_06_01` `CapturedMir` body for
+`wrap_some_ref(x: &u8) -> Option<&u8>`: constructs an `AggregateKind.adt`
+variant `1` (`Option::Some`) holding caller reference `x`. -/
+def canaryWrapSomeRefBody : CapturedMir :=
+  mkCanaryBody "canary::wrap_some_ref" 1
+    [ canaryDecl "_0" canaryOptionRefU8Ty
+    , canaryDecl "x" canaryRefU8Ty ]
+    [ { statements :=
+          [ canaryStmt (.assign (canaryPlace 0)
+              (.aggregate (.adt "core::option::Option" 1 none)
+                [.move (canaryPlace 1)])) ]
+        terminator := canaryTerm .return_
+        isCleanup := false } ]
+
+theorem canary_wrapSomeRef_tree :
+    cutExecTreeV2026 canaryWrapSomeRefBody CutConfigV2026.empty 6
+      (initCutSymFrameV2026 canaryWrapSomeRefBody) [] =
+      .ok (.ret (.aggregate 1 [.arg 0]) [.nonUninit (.arg 0)]) := rfl
+
+/-- Canary 2b: ADT aggregate constructor `Option::Some(&u8)` (non-zero variant
+`vIdx = 1`) verified over arbitrary caller-owned `Memory` via
+`cutExecV2026_aggregate_verified`, bridging to the list-level confinement
+predicates `ValuesNoFrameDanglingPtrV2026` and
+`valuesHaveEscapingRodataPtrV2026`. -/
+theorem canary_wrapSomeRef_verified (p : ProvenancePtr) (mem : Memory)
+    (hInv : CutEntryMemInvV2026 2 mem) :
+    RunsV2026 canaryWrapSomeRefBody
+      (fun out =>
+        out = .normal (.aggregate 1 [.ptr p 8], mem) ∧
+        ReturnMemGoalV2026 (fun _ => False) 2 mem mem True ∧
+        ValuesNoFrameDanglingPtrV2026 0 2 mem [.ptr p 8] ∧
+        valuesHaveEscapingRodataPtrV2026 mem.globals mem [.ptr p 8] = false)
+      (Trusted.VerificationResult.initMachineStateWithMemoryAndCallees
+        canaryWrapSomeRefBody [.ptr p 8] mem []) := by
+  have hRuns := cutExecV2026_aggregate_verified (body := canaryWrapSomeRefBody)
+    (fuel := 6) (args := [.ptr p 8]) (mem := mem) rfl hInv
+    canary_wrapSomeRef_tree
+    (by
+      refine ⟨fun w hW => ?_, rfl⟩
+      have hEq : Value.ptr p 8 = w := by injection hW
+      subst hEq; rfl)
+    (by
+      intro vs hVs
+      let ⟨v0, vt, hEq, h0, hT⟩ := hVs
+      have h0Eq : Value.ptr p 8 = v0 := by injection h0
+      have hTEq : vt = [] := hT
+      subst hEq; subst h0Eq; subst hTEq; rfl)
+  refine runsV2026_mono (fun out h => ?_) hRuns
+  let ⟨vs, hVs, hOut, hGoal, hNoDang, hNoRo⟩ := h
+  let ⟨v0, vt, hEq, h0, hT⟩ := hVs
+  have h0Eq : Value.ptr p 8 = v0 := by injection h0
+  have hTEq : vt = [] := hT
+  subst hEq; subst h0Eq; subst hTEq
+  exact ⟨hOut, hGoal,
+    valueNoFrameDanglingPtr_aggregate_iff_values.mp hNoDang,
+    by rw [← hasEscapingRodataPtr_aggregate_eq_values mem.globals mem 1]; exact hNoRo⟩
 
 /-! ### Canary Family 3: Reference Reborrow (`&u8` Deref-Reborrow) -/
 
@@ -8469,6 +8690,78 @@ theorem canary_retag_fnEntry_mut_u8_callerLocal_verified
         hRLen.trans hPRLen', hDead.trans hPDead', hPar, hPerm, hReferent,
         hNoDang', hNoRo'⟩
 
+/-- Non-vacuity witness for Canary 3g: concrete caller memory where pure
+symbolic execution pins the exact mutable `fnEntry`-retagged pointer `⟨2, 0⟩`,
+fresh protector `some 7`, and `ReborrowPermMatchesMutV2026 .mut`. -/
+theorem canary_retag_fnEntry_mut_u8_concrete (targetByte : Nat) :
+    let mem0 : Memory := canaryRetagConcreteMemV2026 targetByte
+    RunsV2026 canaryRetagFnEntryMutU8Body
+      (fun out =>
+        ∃ (mem' : Memory) (cE : BorrowEntry),
+          out = .normal (.ptr { allocId := 2, offsetBytes := 0 } 8, mem') ∧
+          CutMemStepV2026 2 mem0 mem' ∧
+          mem'.activeProtectors = [7] ∧
+          lookupBorrow mem'.borrows 2 = some cE ∧
+          cE.protector = some 7 ∧
+          cE.parentTag = some 1 ∧
+          ReborrowPermMatchesMutV2026 .mut cE.perm ∧
+          ValueNoFrameDanglingPtrV2026 0 2 mem'
+            (.ptr { allocId := 2, offsetBytes := 0 } 8))
+      (Trusted.VerificationResult.initMachineStateWithMemoryAndCallees
+        canaryRetagFnEntryMutU8Body [.ptr { allocId := 1, offsetBytes := 0 } 8]
+        mem0 []) := by
+  intro mem0
+  have hSym :=
+    canary_retag_fnEntry_mut_u8_callerLocal_verified 1 0 targetByte mem0
+      ⟨rfl, rfl,
+        (fun e he => by
+          cases he with
+          | head _ => exact Or.inr (Nat.le_succ 2)
+          | tail _ hNil => cases hNil),
+        (fun e he => by
+          cases he with
+          | head _ => exact Nat.lt_succ_self 1
+          | tail _ hNil => cases hNil)⟩
+      rfl rfl rfl rfl
+  refine runsV2026_mono (fun out h => ?_) hSym
+  let ⟨cp, mem', protE, cE, hOut, hOff, hGt1, hStep, hTagEq, _, hAct, hProtLk,
+    hProtId, hCLk, _, _, _, _, _, _, hCPar, hCPerm, _, hNoDang, _⟩ := h
+  have hLt3 : cp.tag < 3 := by
+    have hTagEqE : cE.tag = cp.tag := lookupBorrow_tag_eq hCLk
+    have hLt := hStep.nextTagFresh cE (lookupBorrow_mem hCLk)
+    rw [hTagEqE, hTagEq] at hLt
+    exact hLt
+  have hTag2 : cp.tag = 2 := by
+    cases cp with
+    | mk aid off =>
+      dsimp only [ProvenancePtr.tag] at hGt1 hLt3 ⊢
+      cases aid with
+      | zero => cases hGt1
+      | succ k1 =>
+        cases k1 with
+        | zero => exact False.elim (Nat.not_lt_of_ge (Nat.le_refl 1) hGt1)
+        | succ k2 =>
+          cases k2 with
+          | zero => rfl
+          | succ k3 =>
+            exact False.elim
+              (Nat.not_lt_of_ge (Nat.succ_le_succ (Nat.succ_le_succ
+                (Nat.succ_le_succ (Nat.zero_le k3)))) hLt3)
+  have hCpEq : cp = { allocId := 2, offsetBytes := 0 } := by
+    cases cp with
+    | mk aid off =>
+      dsimp only [ProvenancePtr.tag] at hTag2 hOff
+      subst hTag2; subst hOff; rfl
+  subst hCpEq
+  have hProtCE : cE = protE := by
+    dsimp only [mem0, canaryRetagConcreteMemV2026] at hProtLk
+    dsimp only [ProvenancePtr.tag] at hCLk
+    rw [hProtLk] at hCLk
+    injection hCLk with hEq
+    exact hEq.symm
+  have hCProt : cE.protector = some 7 := by rw [hProtCE]; exact hProtId
+  exact ⟨mem', cE, hOut, hStep, hAct, hCLk, hCProt, hCPar, hCPerm, hNoDang⟩
+
 /-! ### Canary Family 4: Boolean `switchInt` + `unaryOp .not` + `assert`, &
 Multi-Way `switchInt` -/
 
@@ -9100,7 +9393,8 @@ theorem canary_cutCall_verified (n : Nat) :
 /-- Canary 5e: End-to-end `StepShieldV2026` + `CalleeReturnMemGoalV2026` +
 `StepGoalShieldV2026.of_root_return` witness over `canaryCutCallBody` calling
 `canaryHelperBody`, proving non-vacuity of all 17 hypotheses of
-`CalleeReturnMemGoalV2026.of_return_step` and direct composition with
+`CalleeReturnMemGoalV2026.of_return_step`, genuinely consuming its
+`FramedMemV2026` return-framing guarantee, and composing directly with
 resumable root-frame return (`ReturnMemGoalV2026`). -/
 theorem canary_cutCall_calleeReturnMemGoal_verified (n : Nat) :
     let s0 :=
@@ -9110,6 +9404,7 @@ theorem canary_cutCall_calleeReturnMemGoal_verified (n : Nat) :
       (fun out =>
         ∃ memRet : Memory,
           out = .normal (.scalar ⟨n, 1⟩, memRet) ∧
+          FramedMemV2026 (fun _ => False) s0.memory memRet ∧
           ReturnMemGoalV2026 (fun _ => False) 2 memRet memRet
             (memRet.activeCallee = some canaryCutCallBody))
       s0 := by
@@ -9155,17 +9450,26 @@ theorem canary_cutCall_calleeReturnMemGoal_verified (n : Nat) :
       rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl
       (fun h => by cases h) rfl rfl trivial
   have hStepShield := hRetStep.1
+  have hCalleeFramed := CalleeReturnMemGoalV2026.framed hRetStep.2
+  have hEntryFramed :
+      FramedMemV2026 (fun _ => False) s0.memory sCalleeRet.memory :=
+    ⟨fun _ _ h _ => h, Nat.le_refl _, Nat.le_refl _, Nat.le_refl _,
+     rfl, rfl, rfl, rfl, fun _ h => h, rfl⟩
   let sResumed :=
     stateV2026 (headFrameV2026 1 [.init (.scalar ⟨n, 1⟩), .init (.scalar ⟨n, 1⟩)])
       { popCalleeFrameV2026 sCalleeRet caller [] with
         borrows :=
           invalidateConflictingBorrows
             (popCalleeFrameV2026 sCalleeRet caller []).borrows 0 .none 0 }
+  have hFullFramed :
+      FramedMemV2026 (fun _ => False) s0.memory sResumed.memory :=
+    hEntryFramed.trans hCalleeFramed
   have hRootRet :
       StepGoalShieldV2026 canaryCutCallBody
         (fun out =>
           ∃ memRet : Memory,
             out = .normal (.scalar ⟨n, 1⟩, memRet) ∧
+            FramedMemV2026 (fun _ => False) s0.memory memRet ∧
             ReturnMemGoalV2026 (fun _ => False) 2 memRet memRet
               (memRet.activeCallee = some canaryCutCallBody))
         sResumed := by
@@ -9178,10 +9482,496 @@ theorem canary_cutCall_calleeReturnMemGoal_verified (n : Nat) :
         (W := fun _ => False)
         (extra := sResumed.memory.activeCallee = some canaryCutCallBody)
         ⟨rfl, Or.inr rfl⟩ rfl rfl rfl rfl rfl rfl rfl rfl)
-    exact ⟨sResumed.memory, hOut, hGoal⟩
+    exact ⟨sResumed.memory, hOut, hFullFramed, hGoal⟩
   exact StepGoalShieldV2026.step_raw hStepCall
     (StepGoalShieldV2026.step_raw hStepAssign
       (StepGoalShieldV2026.step hStepShield hRootRet))
+
+/-- Concrete 2-argument caller body for Canary 5f: calls
+`canary::helper_ref_first(x: &u8, y: u8) -> &u8` and returns the result. -/
+def canaryCutCallRefPairBody : CapturedMir :=
+  mkCanaryBody "canary::call_cut_ref_pair" 2
+    [ canaryDecl "_0" canaryRefU8Ty
+    , canaryDecl "x" canaryRefU8Ty
+    , canaryDecl "y" canaryU8Ty ]
+    [ { statements := []
+        terminator := canaryTerm
+          (.call
+            (.constant
+              { ty :=
+                  { kind := .fnDef "canary::helper_ref_first" []
+                    layoutIdx := 1 }
+                val := .zeroSized })
+            [.copy (canaryPlace 1), .copy (canaryPlace 2)]
+            (canaryPlace 0) (some 1) .continue_)
+        isCleanup := false }
+    , { statements := []
+        terminator := canaryTerm .return_
+        isCleanup := false } ]
+
+/-- Concrete 2-argument callee body for Canary 5f:
+`fn helper_ref_first(x: &u8, _y: u8) -> &u8 { x }`. -/
+def canaryHelperRefFirstBody : CapturedMir :=
+  mkCanaryBody "canary::helper_ref_first" 2
+    [ canaryDecl "_0" canaryRefU8Ty
+    , canaryDecl "x" canaryRefU8Ty
+    , canaryDecl "y" canaryU8Ty ]
+    [ { statements :=
+          [canaryStmt (.assign (canaryPlace 0) (.use (.move (canaryPlace 1))))]
+        terminator := canaryTerm .return_
+        isCleanup := false } ]
+
+theorem canary_cutCall_refPair_tree :
+    cutExecTreeV2026 canaryCutCallRefPairBody
+      { cutCalls := ["canary::helper_ref_first"] } 6
+      (initCutSymFrameV2026 canaryCutCallRefPairBody) [] =
+      .ok (.cutCall "canary::helper_ref_first" [.arg 0, .arg 1] 0 1
+        { blockIdx := 0
+          stmtIdx := 0
+          locals := [.uninit, .init (.arg 0), .init (.arg 1)] }
+        [.nonUninit (.arg 0), .nonUninit (.arg 1)]) := rfl
+
+private theorem hasProtectedWriteConflict_depth1_false_of_depth0
+    {prots : List Nat} {loc : Local} {wTag : Option Nat}
+    {wProj : List ProjectionElem} {wOff wLen : Nat} :
+    ∀ {bs : List BorrowEntry},
+      (∀ e, e ∈ bs → e.targetFrameDepth = 0) →
+      hasProtectedWriteConflict bs prots loc wTag wProj wOff wLen 1 = false
+  | [], _ => rfl
+  | e :: rest, hAll => by
+    unfold hasProtectedWriteConflict
+    rw [hAll e (.head _)]
+    dsimp only [Nat.beq, Bool.and]
+    exact hasProtectedWriteConflict_depth1_false_of_depth0
+      (fun x hx => hAll x (.tail _ hx))
+
+private theorem invalidateConflictingBorrows_depth1_eq_of_depth0
+    {loc : Local} {wTag : Option Nat} :
+    ∀ {bs : List BorrowEntry},
+      (∀ e, e ∈ bs → e.targetFrameDepth = 0) →
+      invalidateConflictingBorrows bs loc wTag 1 = bs
+  | [], _ => rfl
+  | e :: rest, hAll => by
+    unfold invalidateConflictingBorrows updateBorrowPerm
+    rw [hAll e (.head _)]
+    dsimp only [Nat.beq, Bool.and]
+    exact congrArg (e :: ·)
+      (invalidateConflictingBorrows_depth1_eq_of_depth0
+        (fun x hx => hAll x (.tail _ hx)))
+
+private theorem hasFrameDeallocProtectorConflict_depth1_false_of_depth0
+    {prots : List Nat} {nLocals : Nat} :
+    ∀ {bs : List BorrowEntry},
+      (∀ e, e ∈ bs → e.targetFrameDepth = 0) →
+      hasFrameDeallocProtectorConflict bs prots 1 nLocals = false
+  | [], _ => by
+    cases prots with
+    | nil => rfl
+    | cons _ _ => rfl
+  | e :: rest, hAll => by
+    cases prots with
+    | nil => rfl
+    | cons p ps =>
+      unfold hasFrameDeallocProtectorConflict
+      dsimp only
+      rw [hAll e (.head _)]
+      dsimp only [Nat.beq, Bool.and]
+      exact hasFrameDeallocProtectorConflict_depth1_false_of_depth0
+        (fun x hx => hAll x (.tail _ hx))
+
+private theorem disableFrameBorrows_depth1_eq_of_depth0 {nLocals : Nat} :
+    ∀ {bs : List BorrowEntry},
+      (∀ e, e ∈ bs → e.targetFrameDepth = 0) →
+      disableFrameBorrows bs 1 nLocals = bs
+  | [], _ => rfl
+  | e :: rest, hAll => by
+    unfold disableFrameBorrows
+    rw [hAll e (.head _)]
+    dsimp only [Nat.beq, Bool.and]
+    exact congrArg (e :: ·)
+      (disableFrameBorrows_depth1_eq_of_depth0
+        (fun x hx => hAll x (.tail _ hx)))
+
+/-- Canary 5f: End-to-end 2-argument reference-carrying `.cutCall` over
+arbitrary caller-owned `Memory` (arbitrary globals, caller locals, active
+protectors, and root-depth caller borrows), where `onCutCall` directly
+exercises the list-level universal theorems
+`valuesNoFrameDanglingPtr_of_entry_callerLocals` and
+`valuesHaveEscapingRodataPtr_entry_false` on the call-argument list `argVals`
+before executing the inlined callee via `v2026Step` and resuming via
+`cutExecTreeV2026_sound_run`. -/
+theorem canary_cutCall_refArgs_listSafety_verified (p : ProvenancePtr)
+    (y : Nat) (mem : Memory)
+    (hInv : CutEntryMemInvV2026 3 mem)
+    (hDepth0 : ∀ e, e ∈ mem.borrows → e.targetFrameDepth = 0) :
+    let args : List Value := [.ptr p 8, .scalar ⟨y, 1⟩]
+    let s0 :=
+      Trusted.VerificationResult.initMachineStateWithMemoryAndCallees
+        canaryCutCallRefPairBody args mem [canaryHelperRefFirstBody]
+    RunsV2026 canaryCutCallRefPairBody
+      (fun out =>
+        ∃ memRet : Memory,
+          out = .normal (.ptr p 8, memRet) ∧
+          memRet.globals = mem.globals ∧
+          memRet.borrows = mem.borrows ∧
+          memRet.activeProtectors = mem.activeProtectors ∧
+          ValuesNoFrameDanglingPtrV2026 0 3 memRet args ∧
+          valuesHaveEscapingRodataPtrV2026 mem.globals memRet args = false)
+      s0 := by
+  intro args s0
+  let mem0 : Memory := s0.memory
+  have hMem0Eq :
+      mem0 = { mem with callees := [canaryHelperRefFirstBody], traitImpls := [] } :=
+    rfl
+  have hInv0 : CutEntryMemInvV2026 3 mem0 :=
+    ⟨hInv.callStackNil, hInv.activeCalleeNone, hInv.borrowsCallerOwned,
+     hInv.nextTagFresh⟩
+  have hFr :
+      CutSymFrameRelV2026 args mem0 3
+        (initCutSymFrameV2026 canaryCutCallRefPairBody) s0.frame :=
+    initCutSymFrameV2026_rel rfl
+  let onCC :
+      DefPath → List Value → Local → BasicBlockIdx → StackFrame → Memory →
+        Prop :=
+    fun callee argVals dst tgt fr m =>
+      callee = "canary::helper_ref_first" ∧
+      argVals = args ∧
+      dst = 0 ∧
+      tgt = 1 ∧
+      fr = { blockIdx := 0, stmtIdx := 0,
+             locals := [.uninit, .init (.ptr p 8), .init (.scalar ⟨y, 1⟩)] } ∧
+      m = mem0 ∧
+      ValuesNoFrameDanglingPtrV2026 0 3 m argVals ∧
+      valuesHaveEscapingRodataPtrV2026 mem.globals m argVals = false
+  refine cutExecTreeV2026_sound (body := canaryCutCallRefPairBody)
+    (cfg := { cutCalls := ["canary::helper_ref_first"] }) (fuel := 6)
+    (args := args) (sf := initCutSymFrameV2026 canaryCutCallRefPairBody)
+    (onCutBlock := fun _ _ _ => False) (onCutCall := onCC)
+    hInv0 hFr canary_cutCall_refPair_tree (fun _ _ _ h => False.elim h) ?_ ?_
+  · intro callee argVals dst tgt fr m
+      ⟨_, hArgsEq, _, _, hFrEq, hMEq, hListNoDang, hListNoRo⟩
+    subst hArgsEq; subst hFrEq; subst hMEq
+    let caller : SavedCallerFrame :=
+      { callerBody := canaryCutCallRefPairBody
+        frame :=
+          { blockIdx := 0, stmtIdx := 0,
+            locals := [.uninit, .init (.ptr p 8), .init (.scalar ⟨y, 1⟩)] }
+        destination := canaryPlace 0
+        returnTarget := 1
+        callerProtector := none
+        calleeProtectors := mem0.activeProtectors
+        returnUnwind := .continue_
+        isDiverging := false }
+    let sCallee0 : MachineState :=
+      { frame :=
+          { blockIdx := 0, stmtIdx := 0,
+            locals := [.uninit, .init (.ptr p 8), .init (.scalar ⟨y, 1⟩)] }
+        memory :=
+          { mem0 with
+            callStack := [caller]
+            activeCallee := some canaryHelperRefFirstBody } }
+    have hStep1 :
+        v2026Step canaryCutCallRefPairBody
+          (stateV2026
+            { blockIdx := 0, stmtIdx := 0,
+              locals := [.uninit, .init (.ptr p 8), .init (.scalar ⟨y, 1⟩)] }
+            mem0) = .step sCallee0 := by
+      have hCur : activeBodyV2026 canaryCutCallRefPairBody
+          (stateV2026
+            { blockIdx := 0, stmtIdx := 0,
+              locals := [.uninit, .init (.ptr p 8), .init (.scalar ⟨y, 1⟩)] }
+            mem0) = canaryCutCallRefPairBody :=
+        (hInv0.toRun canaryCutCallRefPairBody).activeBody_eq
+      rw [v2026Step_term hCur rfl rfl rfl rfl]
+      unfold evalTerminator
+      dsimp only [canaryCutCallRefPairBody, mkCanaryBody, canaryTerm,
+        canaryPlace, bodyLocalDeclsOf, evalOperandWithBodyCast,
+        operandIsLeadingOpaqueCastMove, evalOperand, evalOperands,
+        readProjectedValue, lookupCallee, mem0, s0,
+        Trusted.VerificationResult.initMachineStateWithMemoryAndCallees,
+        initMachineStateWithMemory, canaryHelperRefFirstBody]
+      rw [hInv.callStackNil]
+      rfl
+    let sCallee1 : MachineState :=
+      { frame :=
+          { blockIdx := 0, stmtIdx := 1,
+            locals := [.init (.ptr p 8), .uninit, .init (.scalar ⟨y, 1⟩)] }
+        memory := sCallee0.memory }
+    have hStep2 :
+        v2026Step canaryCutCallRefPairBody sCallee0 = .step sCallee1 := by
+      have hProtW :
+          hasProtectedWriteConflict sCallee0.memory.borrows
+            sCallee0.memory.activeProtectors 0 .none .nil 0 0
+            (length sCallee0.memory.callStack) = false :=
+        hasProtectedWriteConflict_depth1_false_of_depth0 hDepth0
+      have hInvW :
+          invalidateConflictingBorrows sCallee0.memory.borrows 0 .none
+            (length sCallee0.memory.callStack) = sCallee0.memory.borrows :=
+        invalidateConflictingBorrows_depth1_eq_of_depth0 hDepth0
+      have hStep :=
+        v2026Step_assign_local (rootBody := canaryCutCallRefPairBody)
+          (s := sCallee0) (curBody := canaryHelperRefFirstBody)
+          rfl rfl rfl rfl rfl rfl rfl (fun h => by cases h) rfl hProtW
+      rw [hInvW] at hStep
+      exact hStep
+    let memResumed : Memory :=
+      { mem0 with
+        callStack := []
+        activeCallee := some canaryCutCallRefPairBody }
+    have hStep3 :
+        v2026Step canaryCutCallRefPairBody sCallee1 =
+          .step
+            (stateV2026
+              (headFrameV2026 1
+                [.init (.ptr p 8), .init (.ptr p 8), .init (.scalar ⟨y, 1⟩)])
+              memResumed) := by
+      have hProtCallee :
+          hasFrameDeallocProtectorConflict sCallee1.memory.borrows
+            sCallee1.memory.activeProtectors (length [caller])
+            (length sCallee1.frame.locals) = false :=
+        hasFrameDeallocProtectorConflict_depth1_false_of_depth0 hDepth0
+      have hDisCallee :
+          disableFrameBorrows mem.borrows 1 3 = mem.borrows :=
+        disableFrameBorrows_depth1_eq_of_depth0 hDepth0
+      have hProtCaller :
+          hasProtectedWriteConflict
+            (popCalleeFrameV2026 sCallee1 caller []).borrows
+            (restoreCallerProtectors caller) caller.destination.local_ .none
+            .nil 0 0 (length ([] : List SavedCallerFrame)) = false := by
+        dsimp only [popCalleeFrameV2026, sCallee1, sCallee0, caller,
+          canaryPlace, length, List.length, mem0, s0,
+          Trusted.VerificationResult.initMachineStateWithMemoryAndCallees,
+          initMachineStateWithMemory]
+        rw [hDisCallee]
+        exact hasProtectedWriteConflict_eq_false_of_callerOwned
+          (Nat.zero_lt_succ 2) hInv.borrowsCallerOwned
+      have hInvB :
+          invalidateConflictingBorrows mem.borrows 0 .none 0 = mem.borrows :=
+        invalidateConflictingBorrows_eq_of_callerOwned
+          (Nat.zero_lt_succ 2) hInv.borrowsCallerOwned
+      have hRet :=
+        CalleeReturnMemGoalV2026.of_return_step
+          (rootBody := canaryCutCallRefPairBody)
+          (calleeBody := canaryHelperRefFirstBody)
+          (bb := { statements :=
+                     [canaryStmt (.assign (canaryPlace 0)
+                       (.use (.move (canaryPlace 1))))]
+                   terminator := canaryTerm .return_
+                   isCleanup := false })
+          (s := sCallee1) (caller := caller) (restStack := [])
+          (retVal := .ptr p 8) (slot := .uninit)
+          (localsAfter :=
+            [.init (.ptr p 8), .init (.ptr p 8), .init (.scalar ⟨y, 1⟩)])
+          (extra := True)
+          rfl rfl rfl rfl rfl rfl rfl rfl rfl hProtCallee rfl rfl rfl
+          (fun h => by cases h) hProtCaller rfl trivial
+      have hStep := StepShieldV2026.unseal hRet.1
+      dsimp only [popCalleeFrameV2026, restoreCallerProtectors, caller,
+        canaryPlace, sCallee1, sCallee0, length, List.length, mem0, s0,
+        Trusted.VerificationResult.initMachineStateWithMemoryAndCallees,
+        initMachineStateWithMemory] at hStep
+      rw [hDisCallee, hInvB] at hStep
+      exact hStep
+    refine runsV2026_step hStep1 (runsV2026_step hStep2 (runsV2026_step hStep3 ?_))
+    refine cutExecTreeV2026_sound_run (body := canaryCutCallRefPairBody)
+      (cfg := CutConfigV2026.empty) (fuel := 4) (args := args)
+      (sf := { blockIdx := 1
+               stmtIdx := 0
+               locals := [.init (.arg 0), .init (.arg 0), .init (.arg 1)] })
+      (tree := .ret (.arg 0) [])
+      (onCutBlock := fun _ _ _ => False)
+      (onCutCall := fun _ _ _ _ _ _ => False)
+      ⟨rfl, Or.inr rfl, hInv.borrowsCallerOwned, hInv.nextTagFresh⟩
+      ⟨rfl, rfl, rfl, rfl, rfl, trivial⟩ rfl
+      (fun _ _ _ h => False.elim h) (fun _ _ _ _ _ _ h => False.elim h) ?_
+    intro retVal hRel
+    have hEq : Value.ptr p 8 = retVal := by injection hRel
+    subst hEq
+    exact ⟨rfl, memResumed, rfl, rfl, rfl, rfl, hListNoDang, hListNoRo⟩
+  · refine ⟨fun w hW => ?_, fun w hW => ?_, fun argVals fr hArgs hFRel => ?_⟩
+    · have hEq : Value.ptr p 8 = w := by injection hW
+      subst hEq; rfl
+    · have hEq : Value.scalar ⟨y, 1⟩ = w := by injection hW
+      subst hEq; rfl
+    · let ⟨v0, vt1, hEq1, h0, hT1⟩ := hArgs
+      let ⟨v1, vt2, hEq2, h1, hT2⟩ := hT1
+      have hV0 : Value.ptr p 8 = v0 := by injection h0
+      have hV1 : Value.scalar ⟨y, 1⟩ = v1 := by injection h1
+      have hVt2 : vt2 = [] := hT2
+      subst hEq1; subst hEq2; subst hV0; subst hV1; subst hVt2
+      let ⟨hB, hS, hL⟩ := hFRel
+      cases fr with
+      | mk fb fs fl =>
+        dsimp only at hB hS hL
+        cases fl with
+        | nil => exact False.elim hL
+        | cons l0 r1 =>
+          cases r1 with
+          | nil => exact False.elim hL.2
+          | cons l1 r2 =>
+            cases r2 with
+            | nil => exact False.elim hL.2.2
+            | cons l2 r3 =>
+              cases r3 with
+              | cons _ _ => exact False.elim hL.2.2.2
+              | nil =>
+                cases l0 with
+                | dead | init _ => exact False.elim hL.1
+                | uninit =>
+                  cases l1 with
+                  | dead | uninit => exact False.elim hL.2.1
+                  | init x1 =>
+                    cases l2 with
+                    | dead | uninit => exact False.elim hL.2.2.1
+                    | init x2 =>
+                      have hX1 : Value.ptr p 8 = x1 := by injection hL.2.1
+                      have hX2 : Value.scalar ⟨y, 1⟩ = x2 := by injection hL.2.2.1
+                      subst hB; subst hS; subst hX1; subst hX2
+                      exact ⟨rfl, rfl, rfl, rfl, rfl, rfl,
+                        (valuesNoFrameDanglingPtr_of_entry_callerLocals
+                          hInv0.callStackNil hInv0.borrowsCallerOwned args).1,
+                        valuesHaveEscapingRodataPtr_entry_false
+                          mem.globals mem0 rfl args⟩
+
+/-- Concrete `V2026_06_01` caller body for Canary 5g: sets `_0 = (0u8, b)`,
+calls `canary::helper(a)` writing directly into projected field `_0.0`, and
+returns `(a, b)` preserving sibling field `_0.1` (`b`). -/
+def canaryCutCallFieldBody : CapturedMir :=
+  mkCanaryBody "canary::call_cut_field_dest" 2
+    [ canaryDecl "_0" canaryPairU8U32Ty
+    , canaryDecl "a" canaryU8Ty
+    , canaryDecl "b" canaryU32Ty ]
+    [ { statements :=
+          [ canaryStmt (.assign (canaryPlace 0)
+              (.aggregate .tuple
+                [ .constant { ty := canaryU8Ty, val := .scalar (.int ⟨0, 1⟩) }
+                , .copy (canaryPlace 2) ])) ]
+        terminator := canaryTerm
+          (.call
+            (.constant
+              { ty := { kind := .fnDef "canary::helper" [], layoutIdx := 1 }
+                val := .zeroSized })
+            [.copy (canaryPlace 1)]
+            { local_ := 0, projection := [.field 0 canaryU8Ty] }
+            (some 1) .continue_)
+        isCleanup := false }
+    , { statements := []
+        terminator := canaryTerm .return_
+        isCleanup := false } ]
+
+/-- Canary 5g: End-to-end witness for
+`CalleeReturnMemFieldGoalV2026.of_return_step`, discharging all 19 hypotheses
+on a real projected-field callee return into `_0.0` of a `(u8, u32)` pair,
+proving sibling field `_0.1` (`b : u32`) is preserved verbatim and bridging
+through `StepGoalShieldV2026.of_root_return`. -/
+theorem canary_cutCall_fieldReturnMemGoal_verified (a b : Nat) :
+    let s0 :=
+      initMachineStateWithCallees canaryCutCallFieldBody
+        [.scalar ⟨a, 1⟩, .scalar ⟨b, 4⟩] [canaryHelperBody]
+    StepGoalShieldV2026 canaryCutCallFieldBody
+      (fun out =>
+        ∃ memRet : Memory,
+          out = .normal (.aggregate 0 [.scalar ⟨a, 1⟩, .scalar ⟨b, 4⟩], memRet) ∧
+          FramedMemV2026 (fun _ => False) s0.memory memRet ∧
+          ReturnMemGoalV2026 (fun _ => False) 3 memRet memRet
+            (memRet.activeCallee = some canaryCutCallFieldBody))
+      s0 := by
+  intro s0
+  let sInitAgg : MachineState :=
+    { frame :=
+        { blockIdx := 0, stmtIdx := 1,
+          locals :=
+            [ .init (.aggregate 0 [.scalar ⟨0, 1⟩, .scalar ⟨b, 4⟩])
+            , .init (.scalar ⟨a, 1⟩)
+            , .init (.scalar ⟨b, 4⟩) ] }
+      memory := s0.memory }
+  let caller : SavedCallerFrame :=
+    { callerBody := canaryCutCallFieldBody
+      frame := sInitAgg.frame
+      destination := { local_ := 0, projection := [.field 0 canaryU8Ty] }
+      returnTarget := 1
+      calleeProtectors := []
+      isDiverging := false }
+  let sCall : MachineState :=
+    { frame := { blockIdx := 0, stmtIdx := 0,
+                 locals := [.uninit, .init (.scalar ⟨a, 1⟩)] }
+      memory :=
+        { s0.memory with
+          callStack := [caller]
+          activeCallee := some canaryHelperBody } }
+  let sCalleeRet : MachineState :=
+    { frame := { blockIdx := 0, stmtIdx := 1,
+                 locals := [.init (.scalar ⟨a, 1⟩), .uninit] }
+      memory := sCall.memory }
+  have hStepAgg : v2026Step canaryCutCallFieldBody s0 = .step sInitAgg := rfl
+  have hStepCall : v2026Step canaryCutCallFieldBody sInitAgg = .step sCall := rfl
+  have hStepAssign :
+      v2026Step canaryCutCallFieldBody sCall = .step sCalleeRet := rfl
+  have hRetStep :=
+    CalleeReturnMemFieldGoalV2026.of_return_step
+      (rootBody := canaryCutCallFieldBody) (calleeBody := canaryHelperBody)
+      (bb := { statements :=
+                 [canaryStmt (.assign (canaryPlace 0)
+                   (.use (.move (canaryPlace 1))))]
+               terminator := canaryTerm .return_
+               isCleanup := false })
+      (s := sCalleeRet) (caller := caller) (restStack := []) (vIdx := 0)
+      (oldFields := [.scalar ⟨0, 1⟩, .scalar ⟨b, 4⟩])
+      (newFields := [.scalar ⟨a, 1⟩, .scalar ⟨b, 4⟩])
+      (fIdx := 0) (fTy := canaryU8Ty) (oldFieldVal := .scalar ⟨0, 1⟩)
+      (retVal := .scalar ⟨a, 1⟩)
+      (localsAfter :=
+        [ .init (.aggregate 0 [.scalar ⟨a, 1⟩, .scalar ⟨b, 4⟩])
+        , .init (.scalar ⟨a, 1⟩)
+        , .init (.scalar ⟨b, 4⟩) ])
+      (extra := True)
+      rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl
+      trivial
+  have hStepShield := hRetStep.1
+  have hCalleeFramed := CalleeReturnMemFieldGoalV2026.framed hRetStep.2
+  have hEntryFramed :
+      FramedMemV2026 (fun _ => False) s0.memory sCalleeRet.memory :=
+    ⟨fun _ _ h _ => h, Nat.le_refl _, Nat.le_refl _, Nat.le_refl _,
+     rfl, rfl, rfl, rfl, fun _ h => h, rfl⟩
+  let sResumed :=
+    stateV2026
+      (headFrameV2026 1
+        [ .init (.aggregate 0 [.scalar ⟨a, 1⟩, .scalar ⟨b, 4⟩])
+        , .init (.scalar ⟨a, 1⟩)
+        , .init (.scalar ⟨b, 4⟩) ])
+      { popCalleeFrameV2026 sCalleeRet caller [] with
+        borrows :=
+          invalidateConflictingBorrowsAtProj
+            (popCalleeFrameV2026 sCalleeRet caller []).borrows 0 .none
+            [.field 0 canaryU8Ty] 0 0 0 }
+  have hFullFramed :
+      FramedMemV2026 (fun _ => False) s0.memory sResumed.memory :=
+    hEntryFramed.trans hCalleeFramed
+  have hRootRet :
+      StepGoalShieldV2026 canaryCutCallFieldBody
+        (fun out =>
+          ∃ memRet : Memory,
+            out = .normal (.aggregate 0 [.scalar ⟨a, 1⟩, .scalar ⟨b, 4⟩],
+              memRet) ∧
+            FramedMemV2026 (fun _ => False) s0.memory memRet ∧
+            ReturnMemGoalV2026 (fun _ => False) 3 memRet memRet
+              (memRet.activeCallee = some canaryCutCallFieldBody))
+        sResumed := by
+    refine StepGoalShieldV2026.mono (fun out ⟨hOut, hGoal⟩ => ?_)
+      (StepGoalShieldV2026.of_root_return
+        (body := canaryCutCallFieldBody)
+        (bb := { statements := [], terminator := canaryTerm .return_,
+                 isCleanup := false })
+        (s := sResumed)
+        (retVal := .aggregate 0 [.scalar ⟨a, 1⟩, .scalar ⟨b, 4⟩])
+        (W := fun _ => False)
+        (extra := sResumed.memory.activeCallee = some canaryCutCallFieldBody)
+        ⟨rfl, Or.inr rfl⟩ rfl rfl rfl rfl rfl rfl rfl rfl)
+    exact ⟨sResumed.memory, hOut, hFullFramed, hGoal⟩
+  exact StepGoalShieldV2026.step_raw hStepAgg
+    (StepGoalShieldV2026.step_raw hStepCall
+      (StepGoalShieldV2026.step_raw hStepAssign
+        (StepGoalShieldV2026.step hStepShield hRootRet)))
 
 /-! ### Canary Family 6: Fail-Closed Negative Canaries -/
 
@@ -9456,6 +10246,56 @@ theorem canary_neg_reborrowValueRel_refutations :
       injection hC2 with hCp _
       rw [← hPp, ← hCp] at hLt
       exact Nat.lt_irrefl 1 hLt
+
+/-- Negative canary 6l: list-level non-vacuity refutations on concrete mixed
+value lists `[cleanScalar, badPtr]` (head is clean, tail is bad), proving one
+dangling, unconfined, or escaping-rodata element refutes
+`ValuesNoFrameDanglingPtrV2026`, `valuesHasNoFrameDanglingPtrV2026`,
+`ValuesConfinedToGlobalsV2026`, and `valuesHaveEscapingRodataPtrV2026`. -/
+theorem canary_neg_listConfinement_refutations :
+    let memDang : Memory :=
+      { emptyMemory with
+        borrows :=
+          [{ tag := 1, targetLocal := 1, targetProjection := [],
+             perm := .frozen, targetFrameDepth := 0 }]
+        nextTag := 2 }
+    let memRo : Memory :=
+      { emptyMemory with
+        globals :=
+          [{ allocId := 99, bytes := [some 42], relocations := [],
+             align := ⟨1⟩, mutability := .not }] }
+    let mixedDang : List Value :=
+      [.scalar ⟨42, 1⟩, .ptr { allocId := 1, offsetBytes := 0 } 8]
+    let mixedRo : List Value :=
+      [.scalar ⟨42, 1⟩, .ptr { allocId := 99, offsetBytes := 0 } 8]
+    (¬ ValuesNoFrameDanglingPtrV2026 0 2 memDang mixedDang) ∧
+    valuesHasNoFrameDanglingPtrV2026 0 2 memDang mixedDang = false ∧
+    (¬ ValuesConfinedToGlobalsV2026 [] mixedRo) ∧
+    valuesHaveEscapingRodataPtrV2026 [] memRo mixedRo = true := by
+  intro memDang memRo mixedDang mixedRo
+  refine ⟨?_, rfl, ?_, rfl⟩
+  · intro hAll
+    have hBad := (valuesNoFrameDanglingPtr_cons_iff.mp hAll).2
+    exact neg_frame_dangling_ptr_refuted.1
+      (valuesNoFrameDanglingPtr_cons_iff.mp hBad).1
+  · intro hAll
+    have hBad := (valuesConfinedToGlobals_cons_iff.mp hAll).2
+    have hPtr := (valuesConfinedToGlobals_cons_iff.mp hBad).1
+    have hRes := hPtr { allocId := 99, offsetBytes := 0 } (.head _)
+    cases hRes
+
+/-- Negative canary 6m: non-vacuity of `.validLoaded` on `bool`: loading an
+invalid `bool` scalar (`bits = 2`) into `zerocopy::util::must_use::<bool>` is
+rejected by `validateLoadedValue` (`= false`) AND faults with real
+`V2026StepFault.fail .ub` under unmodified `v2026Step`. -/
+theorem canary_neg_invalidBool_validLoaded_ub :
+    let body := canaryMustUseBody "bool" canaryBoolTy
+    let badVal : Value := .scalar ⟨2, 1⟩
+    validateLoadedValue body.layouts body.localDecls
+        (.move (canaryPlace 1)) badVal = false ∧
+      v2026Step body (initMachineStateWithCallees body [badVal] []) =
+        .fault (.fail .ub) :=
+  ⟨rfl, rfl⟩
 
 /-- Negative canary 6g: non-vacuity summary confirming that both
 returning-frame dangling pointers and callee-only rodata pointers are provably

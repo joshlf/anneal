@@ -804,6 +804,23 @@ theorem replaceGlobalAlloc_eq_self_of_forall_ne {a' : CapturedAllocation} :
     rw [replaceGlobalAlloc_cons_ne_prop (hAll g (.head _)),
       replaceGlobalAlloc_eq_self_of_forall_ne (fun x hx => hAll x (.tail _ hx))]
 
+/-- `lookupGlobalAlloc` skips any prefix in which `aid` is unresolved
+(complements `lookupGlobalAlloc_append_left`). -/
+theorem lookupGlobalAlloc_append_none_left {aid : AllocId} :
+    ∀ {pref ext : List CapturedAllocation},
+      lookupGlobalAlloc pref aid = none →
+      lookupGlobalAlloc (pref ++ ext) aid = lookupGlobalAlloc ext aid
+  | [], _, _ => rfl
+  | x :: xs, ext, hNone => by
+    unfold lookupGlobalAlloc at hNone
+    cases hEq : Nat.beq x.allocId aid with
+    | true => rw [hEq] at hNone; cases hNone
+    | false =>
+      rw [hEq] at hNone
+      dsimp only [List.cons_append]
+      rw [lookupGlobalAlloc_cons_ne_beq hEq]
+      exact lookupGlobalAlloc_append_none_left hNone
+
 /-- `lookupGlobalAlloc` skips any prefix whose allocation ids are strictly
 below `aid`. -/
 theorem lookupGlobalAlloc_append_of_lt {aid : AllocId}
@@ -2349,6 +2366,73 @@ theorem StepGoalShieldV2026.of_root_return {body : CapturedMir}
   StepGoalShieldV2026.seal
     (runsV2026_root_return_with_memGoal_of_root hRoot hPhase hBB hEnd hTerm
       hRet hProt hInit hExtra)
+
+/-- Non-vacuity witness exercising `writeGlobalAllocBytesV2026` (positive write,
+exact in-range / before / after byte read-back, and negative rejections for
+immutable, out-of-bounds, and misaligned writes) and
+`calleeLiveGlobalAllocsV2026` (filtering caller, immutable, and unlive globals
+while keeping live mutable callee globals). -/
+theorem stepShield_globalWrite_and_filter_nonvacuous :
+    let aCaller : CapturedAllocation :=
+      { allocId := 1, bytes := [some 10, some 20], relocations := [],
+        align := ⟨2⟩, mutability := .mut }
+    let aImm : CapturedAllocation :=
+      { allocId := 2, bytes := [some 30, some 40], relocations := [],
+        align := ⟨1⟩, mutability := .not }
+    let aUnlive : CapturedAllocation :=
+      { allocId := 3, bytes := [some 50], relocations := [],
+        align := ⟨1⟩, mutability := .mut }
+    let aLive : CapturedAllocation :=
+      { allocId := 4, bytes := [some 1, some 2, some 3, some 4],
+        relocations := [], align := ⟨2⟩, mutability := .mut }
+    let m0 : Memory :=
+      { emptyMemory with globals := [aCaller, aImm, aUnlive, aLive] }
+    (∃ m1 alloc',
+      writeGlobalAllocBytesV2026 m0 4 2 [some 99] = some m1 ∧
+      lookupGlobalAlloc m1.globals 4 = some alloc' ∧
+      get? alloc'.bytes 2 = some (some 99) ∧
+      get? alloc'.bytes 0 = some (some 1) ∧
+      get? alloc'.bytes 3 = some (some 4)) ∧
+    writeGlobalAllocBytesV2026 m0 2 0 [some 7] = none ∧
+    writeGlobalAllocBytesV2026 m0 4 3 [some 7, some 8] = none ∧
+    writeGlobalAllocBytesV2026 m0 4 1 [some 7] = none ∧
+    calleeLiveGlobalAllocsV2026 [1] [3] m0.globals = [aLive] := by
+  intro aCaller aImm aUnlive aLive m0
+  have hOk :
+      writeGlobalAllocBytesV2026 m0 4 2 [some 99] =
+        some
+          { m0 with
+            globals :=
+              replaceGlobalAlloc
+                { aLive with bytes := spliceOptionBytesAt 2 aLive.bytes [some 99] }
+                m0.globals } :=
+    writeGlobalAllocBytes_some_of (m := m0) (aid := 4) (offset := 2)
+      (alloc := aLive) (newBytes := [some 99]) rfl rfl (Nat.le_succ 3)
+      (fun h => by cases h) (Nat.mod_self 2)
+  let ⟨alloc', hLk', hReadIn⟩ :=
+    writeGlobalAllocBytes_readback_in_range (k := 0) hOk (Nat.zero_lt_succ 0)
+  let ⟨allocOldB, allocB, hLkOldB, hLkB, hReadBef⟩ :=
+    writeGlobalAllocBytes_readback_before (i := 0) hOk (Nat.zero_lt_succ 1)
+  let ⟨allocOldA, allocA, hLkOldA, hLkA, hReadAft⟩ :=
+    writeGlobalAllocBytes_readback_after (i := 3) hOk (Nat.le_refl 3)
+  have hEqB : allocB = alloc' := by
+    rw [hLk'] at hLkB; injection hLkB with h; exact h.symm
+  have hEqA : allocA = alloc' := by
+    rw [hLk'] at hLkA; injection hLkA with h; exact h.symm
+  have hOldB : aLive = allocOldB := by
+    change some aLive = some allocOldB at hLkOldB; injection hLkOldB
+  have hOldA : aLive = allocOldA := by
+    change some aLive = some allocOldA at hLkOldA; injection hLkOldA
+  rw [hEqB, ← hOldB] at hReadBef
+  rw [hEqA, ← hOldA] at hReadAft
+  refine ⟨⟨_, alloc', hOk, hLk', hReadIn, hReadBef, hReadAft⟩, ?_, ?_, ?_, rfl⟩
+  · exact writeGlobalAllocBytes_rejects_immutable (m := m0) (aid := 2)
+      (alloc := aImm) rfl rfl
+  · exact writeGlobalAllocBytes_rejects_oob (m := m0) (aid := 4) (offset := 3)
+      (alloc := aLive) (newBytes := [some 7, some 8]) rfl (Nat.lt_succ_self 4)
+  · exact writeGlobalAllocBytes_rejects_unaligned (m := m0) (aid := 4)
+      (offset := 1) (alloc := aLive) (newBytes := [some 7]) rfl
+      (Or.inr (fun h => by cases h))
 
 /-- Thin allow-listed `VerificationResult` bridge from `StepGoalShieldV2026`
 (inherits `Quot.sound` from
