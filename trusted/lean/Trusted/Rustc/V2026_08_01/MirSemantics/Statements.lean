@@ -5609,13 +5609,17 @@ def evalStmt
               | .some refTy =>
                 match fatPtrElemTy? localDecls layouts refTy with
                 | .some elemTy =>
-                  match tyByteSize localDecls layouts elemTy with
-                  | .some elemSz =>
+                  let elemInhabitedOk : Bool :=
+                    match Nat.ble 1 lenSc.bits with
+                    | false => true
+                    | true => Bool.not (tyResolvedIsUninhabited localDecls layouts elemTy)
+                  match elemInhabitedOk, tyByteSize localDecls layouts elemTy with
+                  | true, .some elemSz =>
                     .some
                       (.some elemTy,
                        Nat.mul lenSc.bits elemSz,
                        .some (Nat.mul lenSc.bits elemSz))
-                  | .none => .none
+                  | _, _ => .none
                 | .none => .some (.none, lenSc.bits, .none)
               | .none => .some (.none, lenSc.bits, .none)
           | .ptr _ pSz =>
@@ -5626,9 +5630,13 @@ def evalStmt
               | .some refTy =>
                 match thinPtrPointeeTy? localDecls layouts refTy with
                 | .some pointeeTy =>
-                  match tyByteSize localDecls layouts pointeeTy with
-                  | .some pointeeBytes => .some (.some pointeeTy, pointeeBytes, .some pointeeBytes)
-                  | .none => .none
+                  match
+                    Bool.not (tyResolvedIsUninhabited localDecls layouts pointeeTy),
+                    tyByteSize localDecls layouts pointeeTy
+                  with
+                  | true, .some pointeeBytes =>
+                    .some (.some pointeeTy, pointeeBytes, .some pointeeBytes)
+                  | _, _ => .none
                 | .none => .none
               | .none => .some (.none, 0, .none)
           | _ => .none
@@ -5712,32 +5720,43 @@ def evalStmt
         | .raw => MirStepNode.step (advanceStmt s locals')
         | .default | .twoPhase | .fnEntry => MirStepNode.fail .ub
       | .some { kind := .ref _ pointee, .. } =>
-        match rigidTyIsUninhabited 16 pointee with
+        let pointeeUninhabited : Bool :=
+          match refPlaceTyOpt with
+          | .some refTy =>
+            match thinPtrPointeeTy? localDecls layouts refTy with
+            | .some pointeeTy => tyResolvedIsUninhabited localDecls layouts pointeeTy
+            | .none => rigidTyIsUninhabited 16 pointee
+          | .none => rigidTyIsUninhabited 16 pointee
+        match pointeeUninhabited with
         | true => MirStepNode.fail .ub
         | false =>
           match val with
           | .ptr ptrVal sz => retagPtrVal ptrVal sz true
           | .scalar sc =>
+            let addrBits := wrapScalarBits sc.bits (scalarModulus ptrBytes)
             let zeroSizedAlignedOk : Bool :=
               match refPlaceTyOpt with
               | .some refTy =>
                 match thinPtrPointeeTy? localDecls layouts refTy with
                 | .some pointeeTy =>
-                  match tyByteSizeAndAlignAux localDecls layouts 8 pointeeTy with
-                  | .some (pointeeBytes, pointeeAlign) =>
+                  match
+                    Bool.not (tyResolvedIsUninhabited localDecls layouts pointeeTy),
+                    tyByteSizeAndAlignAux localDecls layouts 8 pointeeTy
+                  with
+                  | true, .some (pointeeBytes, pointeeAlign) =>
                     Bool.and
                       (Nat.beq pointeeBytes 0)
                       (match Nat.ble pointeeAlign 1 with
                        | true => true
-                       | false => Nat.beq (Nat.mod sc.bits pointeeAlign) 0)
-                  | .none => false
+                       | false => Nat.beq (Nat.mod addrBits pointeeAlign) 0)
+                  | _, _ => false
                 | .none => false
               | .none => false
             match
               Bool.and
                 (Nat.beq sc.sizeBytes ptrBytes)
                 (Bool.and
-                  (Bool.not (Nat.beq sc.bits 0))
+                  (Bool.not (Nat.beq addrBits 0))
                   zeroSizedAlignedOk)
             with
             | true => MirStepNode.step (advanceStmt s locals')
@@ -5746,26 +5765,36 @@ def evalStmt
             match Bool.and (Nat.beq pSz ptrBytes) (Nat.beq lenSc.sizeBytes ptrBytes) with
             | false => MirStepNode.fail .ub
             | true =>
-              match lookupBorrow s.memory.borrows ptrVal.tag with
-              | .some entry =>
-                match entry.perm, isMutRefPlace with
-                | .disabled, _ => MirStepNode.fail .ub
-                | .frozen, true => MirStepNode.fail .ub
-                | _, _ =>
-                  match retagKind with
-                  | .fnEntry =>
-                    let protId := s.memory.nextProtector
-                    let borrows' :=
-                      attachBorrowProtector s.memory.borrows ptrVal.tag protId
-                    let mem' : Memory := {
-                      s.memory with
-                      borrows := borrows'
-                      activeProtectors := protId :: s.memory.activeProtectors
-                      nextProtector := Nat.add protId 1
-                    }
-                    MirStepNode.step (advanceStmt s locals' mem')
-                  | _ => MirStepNode.step (advanceStmt s locals')
-              | .none => checkGlobalRetag val ptrVal
+              let fatElemInhabitedOk : Bool :=
+                match Nat.ble 1 lenSc.bits, refPlaceTyOpt with
+                | true, .some refTy =>
+                  match fatPtrElemTy? localDecls layouts refTy with
+                  | .some elemTy => Bool.not (tyResolvedIsUninhabited localDecls layouts elemTy)
+                  | .none => true
+                | _, _ => true
+              match fatElemInhabitedOk with
+              | false => MirStepNode.fail .ub
+              | true =>
+                match lookupBorrow s.memory.borrows ptrVal.tag with
+                | .some entry =>
+                  match entry.perm, isMutRefPlace with
+                  | .disabled, _ => MirStepNode.fail .ub
+                  | .frozen, true => MirStepNode.fail .ub
+                  | _, _ =>
+                    match retagKind with
+                    | .fnEntry =>
+                      let protId := s.memory.nextProtector
+                      let borrows' :=
+                        attachBorrowProtector s.memory.borrows ptrVal.tag protId
+                      let mem' : Memory := {
+                        s.memory with
+                        borrows := borrows'
+                        activeProtectors := protId :: s.memory.activeProtectors
+                        nextProtector := Nat.add protId 1
+                      }
+                      MirStepNode.step (advanceStmt s locals' mem')
+                    | _ => MirStepNode.step (advanceStmt s locals')
+                | .none => checkGlobalRetag val ptrVal
           | _ => MirStepNode.fail .ub
       | .none =>
         match val with
@@ -6613,9 +6642,9 @@ theorem evalStmt_storageRevive_old_ptr_deref_ub
         cases retagKind <;> rfl
       | ref m p =>
         dsimp only
-        cases rigidTyIsUninhabited 16 p
-        · dsimp only; rw [hDis]
+        split
         · rfl
+        · rw [hDis]
       | _ =>
         dsimp only
         rw [hDis]

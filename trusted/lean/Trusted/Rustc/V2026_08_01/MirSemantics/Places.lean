@@ -3611,6 +3611,101 @@ def resolveTyWithLocalDecls
       | _, _ => ty
 
 /--
+Determine whether a structural `RigidTy` is statically known to be uninhabited
+in `Runtime(PostCleanup)` MIR (`rustc 1.98.0-nightly (14210df0e 2026-05-31)`),
+using bounded recursion with `fuel`.
+-/
+@[reducible]
+def rigidTyIsUninhabited : Nat → RigidTy → Bool
+  | .zero, _ => false
+  | .succ _, .never => true
+  | .succ _, .tuple .nil => false
+  | .succ fuel, .tuple (k :: ks) =>
+    Bool.or
+      (rigidTyIsUninhabited fuel k)
+      (rigidTyIsUninhabited fuel (.tuple ks))
+  | .succ _, .array _ .zero => false
+  | .succ fuel, .array elem (.succ _) => rigidTyIsUninhabited fuel elem
+  | .succ _, .closure _ .nil => false
+  | .succ fuel, .closure defPath (u :: us) =>
+    Bool.or
+      (rigidTyIsUninhabited fuel u)
+      (rigidTyIsUninhabited fuel (.closure defPath us))
+  | .succ fuel, .adt defPath args =>
+    match
+      Bool.or
+        (stringEq defPath "core::convert::Infallible")
+        (stringEq defPath "std::convert::Infallible")
+    with
+    | true => true
+    | false =>
+      match
+        Bool.or
+          (Bool.or
+            (stringEq defPath "core::cell::UnsafeCell")
+            (stringEq defPath "std::cell::UnsafeCell"))
+          (Bool.or
+            (Bool.or
+              (stringEq defPath "core::cell::SyncUnsafeCell")
+              (stringEq defPath "std::cell::SyncUnsafeCell"))
+            (Bool.or
+              (Bool.or
+                (stringEq defPath "core::cell::Cell")
+                (stringEq defPath "std::cell::Cell"))
+              (Bool.or
+                (Bool.or
+                  (stringEq defPath "core::cell::RefCell")
+                  (stringEq defPath "std::cell::RefCell"))
+                (Bool.or
+                  (stringEq defPath "core::mem::ManuallyDrop")
+                  (stringEq defPath "std::mem::ManuallyDrop"))))),
+        args
+      with
+      | true, inner :: .nil => rigidTyIsUninhabited fuel inner
+      | _, _ => false
+  | .succ _, _ => false
+
+/--
+Determine whether `ty` is uninhabited either structurally
+(`rigidTyIsUninhabited 16 ty.kind`) or via its resolved `TypeLayout.isUninhabited`
+flag in `layouts` (guarded by `isUnresolvedLayoutIdx = false` so a synthesized
+index `0` never adopts an unrelated uninhabited layout entry at `entries[0]`).
+
+Reference (The Rust Reference 1.98.0, "Behavior considered undefined — Invalid values"):
+<https://doc.rust-lang.org/1.98.0/reference/behavior-considered-undefined.html#invalid-values>
+
+> "- A `!` value must never exist."
+> "- An `enum` must have a valid discriminant, and all fields of the variant indicated by that discriminant must be valid at their respective type."
+> "- A `struct`, tuple, and array requires all fields/elements to be valid at their respective type."
+> "- A reference or `Box<T>` must be aligned and non-null, it cannot be dangling, and it must point to a valid value (in case of dynamically sized types, using the actual dynamic type of the pointee as determined by the metadata). Note that the last point (about pointing to a valid value) remains a subject of some debate."
+
+Justification: zero-byte places of an uninhabited type have no valid values, so
+references to them and typed stores of them remain undefined behavior even
+though their byte size is `0`. Checking both structural uninhabited kinds and
+the compiler-supplied `isUninhabited` flag rejects `!`, `Infallible`, non-empty
+arrays/tuples containing them, and user-defined empty enums.
+-/
+@[reducible]
+def tyResolvedIsUninhabited
+    (localDecls : List LocalDecl)
+    (layouts : LayoutTable)
+    (ty : Ty) :
+    Bool :=
+  match rigidTyIsUninhabited 16 ty.kind with
+  | true => true
+  | false =>
+    let rTy := resolveTyWithLocalDecls localDecls layouts ty
+    match rTy.kind with
+    | .adt _ _ | .closure _ _ | .array _ (.succ _) | .tuple (_ :: _) =>
+      match
+        isUnresolvedLayoutIdx layouts rTy.layoutIdx,
+        LayoutTable.lookup layouts rTy.layoutIdx
+      with
+      | false, .some l => l.isUninhabited
+      | _, _ => false
+    | _ => false
+
+/--
 Walk `proj` from `baseTy` like `resolveProjectedTy`, but resolve `.deref` and
 `.index`/`.constantIndex` inner types through container `fieldLayouts` and
 `findDeclOrContainerElemTyWithKind?`, assigning `unresolvedLayoutIdx layouts`
@@ -3871,14 +3966,20 @@ def tyByteSizeAndAlignAux
       | .some sa => .some sa
       | .none =>
         let elemTy : Ty :=
-          match LayoutTable.lookup layouts rTy.layoutIdx with
-          | .some { fields := .array _ _, fieldLayouts := flIdx :: _, .. } =>
+          match
+            isUnresolvedLayoutIdx layouts rTy.layoutIdx,
+            LayoutTable.lookup layouts rTy.layoutIdx
+          with
+          | false, .some { fields := .array _ _, fieldLayouts := flIdx :: _, .. } =>
             { kind := elemKind, layoutIdx := flIdx }
-          | _ =>
-            resolveTyWithLocalDecls
-              localDecls
-              layouts
-              { kind := elemKind, layoutIdx := unresolvedLayoutIdx layouts }
+          | _, _ =>
+            match findSlicePtrElemTyWithKind? layouts localDecls elemKind with
+            | .some slicePtrElemTy => slicePtrElemTy
+            | .none =>
+              resolveTyWithLocalDecls
+                localDecls
+                layouts
+                { kind := elemKind, layoutIdx := unresolvedLayoutIdx layouts }
         match tyByteSizeAndAlignAux localDecls layouts fuel elemTy with
         | .some (elemSz, elemAlign) => .some (Nat.mul n elemSz, elemAlign)
         | .none => .none
@@ -6323,11 +6424,22 @@ def tyExactByteAlignAux
         | .none =>
           match rTy.kind with
           | .array elem _ | .slice elem =>
+            let elemTy : Ty :=
+              match
+                isUnresolvedLayoutIdx layouts rTy.layoutIdx,
+                LayoutTable.lookup layouts rTy.layoutIdx
+              with
+              | false, .some { fields := .array _ _, fieldLayouts := flIdx :: _, .. } =>
+                { kind := elem, layoutIdx := flIdx }
+              | _, _ =>
+                match findSlicePtrElemTyWithKind? layouts localDecls elem with
+                | .some slicePtrElemTy => slicePtrElemTy
+                | .none => { kind := elem, layoutIdx := unresolvedLayoutIdx layouts }
             tyExactByteAlignAux
               localDecls
               layouts
               fuel
-              { kind := elem, layoutIdx := unresolvedLayoutIdx layouts }
+              elemTy
           | .tuple (k :: ks) =>
             foldTupleMaxExactAlign?
               (fun fk =>
@@ -11871,10 +11983,10 @@ def spliceSubValueAtByteOffset?
           match writeAbstractBytesAt oldBytes offsetBytes patchBytes with
           | .none => .none
           | .some mergedBytes =>
-            decodeValueFromBytes
-              defaultCodecFuel
-              layouts
-              { kind := .rawPtr .mut (.uint .u8), layoutIdx := 0 }
+            decodePtrBytesNoForge
+              false
+              (.uint .u8)
+              (layoutPointerBytes layouts)
               mergedBytes
     | .aggregate oldVar oldFields =>
       match subTyOpt with
@@ -12288,7 +12400,18 @@ def writeStackThinPtrTypedDeref
                           | .some 0 => .some (.some .unit)
                           | .some _ => .some .none
                           | .none => .some (.some val)
-                        | .scalar _ => .none
+                        | .scalar oldSc =>
+                          match isThinPtrKind accTy.kind, val with
+                          | true, .ptr _ pSz =>
+                            let ptrBytes := layoutPointerBytes layouts
+                            match
+                              Bool.and
+                                (Nat.beq oldSc.sizeBytes ptrBytes)
+                                (Nat.beq pSz ptrBytes)
+                            with
+                            | true => .some (.some val)
+                            | false => .some .none
+                          | _, _ => .none
                         | .ptr _ pSz =>
                           match isThinPtrKind accTy.kind with
                           | true =>
@@ -12660,8 +12783,9 @@ any local or memory.
 
 The predicate holds only when all of the following do:
 - the pointer value has the target pointer width and no entry in `borrows`;
-- the stored place has a known type whose `tyByteSize` is `0` (an unknown size
-  and every non-zero size fail);
+- the stored place has a known, inhabited type whose `tyByteSize` is `0` (an
+  unknown size, an uninhabited type such as `!` or an empty enum, and every
+  non-zero size fail);
 - `val` is valid for that type (`validateValueForTy?`);
 - the pointer is non-null and aligned for that type (`checkDerefAlign`);
 - when the pointer addresses a global allocation in `globals`, the allocation
@@ -12743,21 +12867,23 @@ def zeroSizedNonBorrowDerefWriteOk
           Bool.and
             (Nat.beq accessedBytes 0)
             (Bool.and
-              (Nat.beq ptrSz (layoutPointerBytes layouts))
+              (Bool.not (tyResolvedIsUninhabited localDecls layouts accessedTy))
               (Bool.and
-                (validateValueForTy? layouts (.some accessedTy) val)
+                (Nat.beq ptrSz (layoutPointerBytes layouts))
                 (Bool.and
-                  (Bool.not
-                    (Bool.and
-                      (Nat.beq ptrVal.allocId 0)
-                      (Nat.beq ptrVal.offsetBytes 0)))
+                  (validateValueForTy? layouts (.some accessedTy) val)
                   (Bool.and
-                    (checkDerefAlign
-                      localDecls
-                      layouts
-                      (.some accessedTy)
-                      ptrVal.offsetBytes)
-                    allocOk))))
+                    (Bool.not
+                      (Bool.and
+                        (Nat.beq ptrVal.allocId 0)
+                        (Nat.beq ptrVal.offsetBytes 0)))
+                    (Bool.and
+                      (checkDerefAlign
+                        localDecls
+                        layouts
+                        (.some accessedTy)
+                        ptrVal.offsetBytes)
+                      allocOk)))))
         | .none => false
       | _, _ => false
     | _, _ => false
@@ -14770,6 +14896,13 @@ def evalUnsizeCoercion
                   match elemTyOpt, elemSzOpt with
                   | .some elemTy, .some elemSz =>
                     let totalBytes := Nat.mul n elemSz
+                    let inhabitedOk :=
+                      match isTargetRawSlicePtr with
+                      | true => true
+                      | false =>
+                        match Nat.ble 1 n with
+                        | false => true
+                        | true => Bool.not (tyResolvedIsUninhabited localDecls layouts elemTy)
                     let mutOk :=
                       match isTargetMutRefSlice, alloc.mutability with
                       | true, .not => Nat.beq totalBytes 0
@@ -14791,12 +14924,14 @@ def evalUnsizeCoercion
                             alloc
                             ptrVal.offsetBytes)
                     Bool.and
-                      mutOk
+                      inhabitedOk
                       (Bool.and
-                        alignedOk
-                        (Nat.ble
-                          (Nat.add ptrVal.offsetBytes totalBytes)
-                          (length alloc.bytes)))
+                        mutOk
+                        (Bool.and
+                          alignedOk
+                          (Nat.ble
+                            (Nat.add ptrVal.offsetBytes totalBytes)
+                            (length alloc.bytes))))
                   | _, _ => false
                 | .none =>
                   match isTargetRawSlicePtr with
@@ -14804,18 +14939,24 @@ def evalUnsizeCoercion
                   | false =>
                     match elemTyOpt, elemSzOpt with
                     | .some elemTy, .some elemSz =>
+                      let inhabitedOk :=
+                        match Nat.ble 1 n with
+                        | false => true
+                        | true => Bool.not (tyResolvedIsUninhabited localDecls layouts elemTy)
                       Bool.and
-                        (Nat.beq (Nat.mul n elemSz) 0)
+                        inhabitedOk
                         (Bool.and
-                          (Bool.not
-                            (Bool.and
-                              (Nat.beq ptrVal.allocId 0)
-                              (Nat.beq ptrVal.offsetBytes 0)))
-                          (checkDerefAlign
-                            localDecls
-                            layouts
-                            (.some elemTy)
-                            ptrVal.offsetBytes))
+                          (Nat.beq (Nat.mul n elemSz) 0)
+                          (Bool.and
+                            (Bool.not
+                              (Bool.and
+                                (Nat.beq ptrVal.allocId 0)
+                                (Nat.beq ptrVal.offsetBytes 0)))
+                            (checkDerefAlign
+                              localDecls
+                              layouts
+                              (.some elemTy)
+                              ptrVal.offsetBytes)))
                     | _, _ => false
               | .some entry =>
                 let rootValOpt : Option Value :=
@@ -15501,6 +15642,8 @@ def isAtomicCellDefPath (defPath : DefPath) : Bool :=
       "std::sync::atomic::AtomicI32" ::
       "core::sync::atomic::AtomicI64" ::
       "std::sync::atomic::AtomicI64" ::
+      "core::sync::atomic::AtomicI128" ::
+      "std::sync::atomic::AtomicI128" ::
       "core::sync::atomic::AtomicIsize" ::
       "std::sync::atomic::AtomicIsize" ::
       "core::sync::atomic::AtomicU8" ::
@@ -15511,6 +15654,8 @@ def isAtomicCellDefPath (defPath : DefPath) : Bool :=
       "std::sync::atomic::AtomicU32" ::
       "core::sync::atomic::AtomicU64" ::
       "std::sync::atomic::AtomicU64" ::
+      "core::sync::atomic::AtomicU128" ::
+      "std::sync::atomic::AtomicU128" ::
       "core::sync::atomic::AtomicUsize" ::
       "std::sync::atomic::AtomicUsize" ::
       "core::sync::atomic::AtomicPtr" ::
@@ -15716,61 +15861,6 @@ def placeIsZeroSized
   match placeTy localDecls layouts place with
   | .some ty => tyIsZeroSized ty
   | .none => false
-
-/--
-Determine whether a structural `RigidTy` is statically known to be uninhabited
-in `Runtime(PostCleanup)` MIR (`rustc 1.98.0-nightly (14210df0e 2026-05-31)`),
-using bounded recursion with `fuel`.
--/
-@[reducible]
-def rigidTyIsUninhabited : Nat → RigidTy → Bool
-  | .zero, _ => false
-  | .succ _, .never => true
-  | .succ _, .tuple .nil => false
-  | .succ fuel, .tuple (k :: ks) =>
-    Bool.or
-      (rigidTyIsUninhabited fuel k)
-      (rigidTyIsUninhabited fuel (.tuple ks))
-  | .succ _, .array _ .zero => false
-  | .succ fuel, .array elem (.succ _) => rigidTyIsUninhabited fuel elem
-  | .succ _, .closure _ .nil => false
-  | .succ fuel, .closure defPath (u :: us) =>
-    Bool.or
-      (rigidTyIsUninhabited fuel u)
-      (rigidTyIsUninhabited fuel (.closure defPath us))
-  | .succ fuel, .adt defPath args =>
-    match
-      Bool.or
-        (stringEq defPath "core::convert::Infallible")
-        (stringEq defPath "std::convert::Infallible")
-    with
-    | true => true
-    | false =>
-      match
-        Bool.or
-          (Bool.or
-            (stringEq defPath "core::cell::UnsafeCell")
-            (stringEq defPath "std::cell::UnsafeCell"))
-          (Bool.or
-            (Bool.or
-              (stringEq defPath "core::cell::SyncUnsafeCell")
-              (stringEq defPath "std::cell::SyncUnsafeCell"))
-            (Bool.or
-              (Bool.or
-                (stringEq defPath "core::cell::Cell")
-                (stringEq defPath "std::cell::Cell"))
-              (Bool.or
-                (Bool.or
-                  (stringEq defPath "core::cell::RefCell")
-                  (stringEq defPath "std::cell::RefCell"))
-                (Bool.or
-                  (stringEq defPath "core::mem::ManuallyDrop")
-                  (stringEq defPath "std::mem::ManuallyDrop"))))),
-        args
-      with
-      | true, inner :: .nil => rigidTyIsUninhabited fuel inner
-      | _, _ => false
-  | .succ _, _ => false
 
 /--
 Determine whether a `Ty` is uninhabited either structurally
@@ -17456,6 +17546,22 @@ def evalSliceFatPtrDerefBorrow
           match pointeeTyOpt with
           | .some pointeeTy => sliceOrArrayElemTy? localDecls layouts pointeeTy
           | .none => .none
+        let typedShapeOk : Bool :=
+          match pointeeTyOpt, typedElemTyOpt with
+          | .some _, .none => false
+          | _, _ => true
+        let knownElem : Bool :=
+          match typedElemTyOpt with
+          | .some _ => true
+          | .none => false
+        let elemInhabitedOk (count : Nat) : Bool :=
+          match rawPtrMode with
+          | true => true
+          | false =>
+            match Nat.ble 1 count, typedElemTyOpt with
+            | true, .some typedElemTy =>
+              Bool.not (tyResolvedIsUninhabited localDecls layouts typedElemTy)
+            | _, _ => true
         let elemTy : Ty :=
           match typedElemTyOpt with
           | .some typedElemTy => typedElemTy
@@ -17469,9 +17575,10 @@ def evalSliceFatPtrDerefBorrow
                 | _ => .uint .u8
               | .none => .uint .u8
             { kind := untypedKind, layoutIdx := unresolvedLayoutIdx layouts }
-        match tyByteSize localDecls layouts elemTy with
-        | .none => .ub
-        | .some elemSz =>
+        match typedShapeOk, tyByteSize localDecls layouts elemTy with
+        | false, _ => .ub
+        | _, .none => .ub
+        | true, .some elemSz =>
           match lookupGlobalAlloc mem.globals parentPtr.allocId with
           | .some alloc =>
             let alignOk : Bool :=
@@ -17495,7 +17602,7 @@ def evalSliceFatPtrDerefBorrow
               | true => true
               | false =>
                 match isMut, alloc.mutability with
-                | true, .not => Nat.beq accessedBytes 0
+                | true, .not => Bool.and knownElem (Nat.beq accessedBytes 0)
                 | _, _ => true
             let sliceInBounds :=
               Nat.ble
@@ -17506,7 +17613,11 @@ def evalSliceFatPtrDerefBorrow
             | true =>
               match resolvedRest with
               | .nil =>
-                match mutOk (Nat.mul lenSc.bits elemSz) with
+                match
+                  Bool.and
+                    (elemInhabitedOk lenSc.bits)
+                    (mutOk (Nat.mul lenSc.bits elemSz))
+                with
                 | false => .ub
                 | true =>
                   .ok
@@ -17526,7 +17637,11 @@ def evalSliceFatPtrDerefBorrow
                   | false => .ub
                   | true =>
                     let subLen := Nat.sub endIdx fromIdx
-                    match mutOk (Nat.mul subLen elemSz) with
+                    match
+                      Bool.and
+                        (elemInhabitedOk subLen)
+                        (mutOk (Nat.mul subLen elemSz))
+                    with
                     | false => .ub
                     | true =>
                       let newOffset :=
@@ -17556,7 +17671,7 @@ def evalSliceFatPtrDerefBorrow
                   match Nat.ble (.succ idx) lenSc.bits with
                   | false => .ub
                   | true =>
-                    match mutOk elemSz with
+                    match Bool.and (elemInhabitedOk 1) (mutOk elemSz) with
                     | false => .ub
                     | true =>
                       let newOffset :=
@@ -17573,21 +17688,35 @@ def evalSliceFatPtrDerefBorrow
                   (Nat.beq parentPtr.allocId 0)
                   (Nat.beq parentPtr.offsetBytes 0))
             let zeroBytes : Bool := Nat.beq (Nat.mul lenSc.bits elemSz) 0
+            let danglingMutOk : Bool :=
+              match rawPtrMode, isMut with
+              | true, _ => true
+              | false, false => true
+              | false, true => knownElem
             let alignOk : Bool :=
               match rawPtrMode with
               | true => true
               | false =>
                 checkDerefAlign localDecls layouts typedElemTyOpt parentPtr.offsetBytes
-            match Bool.and nonNull (Bool.and zeroBytes alignOk) with
+            match
+              Bool.and
+                nonNull
+                (Bool.and
+                  danglingMutOk
+                  (Bool.and zeroBytes alignOk))
+            with
             | false => .ub
             | true =>
               match resolvedRest with
               | .nil =>
-                .ok
-                  (.aggregate 0
-                    (.ptr parentPtr ptrBytes :: .scalar ⟨lenSc.bits, ptrBytes⟩ :: .nil))
-                  locals
-                  mem
+                match elemInhabitedOk lenSc.bits with
+                | false => .ub
+                | true =>
+                  .ok
+                    (.aggregate 0
+                      (.ptr parentPtr ptrBytes :: .scalar ⟨lenSc.bits, ptrBytes⟩ :: .nil))
+                    locals
+                    mem
               | .subslice fromIdx toIdx fromEnd :: .nil =>
                 match Nat.ble toIdx lenSc.bits with
                 | false => .ub
@@ -17599,13 +17728,17 @@ def evalSliceFatPtrDerefBorrow
                   match Nat.ble fromIdx endIdx with
                   | false => .ub
                   | true =>
-                    .ok
-                      (.aggregate 0
-                        (.ptr parentPtr ptrBytes ::
-                          .scalar ⟨Nat.sub endIdx fromIdx, ptrBytes⟩ ::
-                          .nil))
-                      locals
-                      mem
+                    let subLen := Nat.sub endIdx fromIdx
+                    match elemInhabitedOk subLen with
+                    | false => .ub
+                    | true =>
+                      .ok
+                        (.aggregate 0
+                          (.ptr parentPtr ptrBytes ::
+                            .scalar ⟨subLen, ptrBytes⟩ ::
+                            .nil))
+                        locals
+                        mem
               | .constantIndex offset minLen fromEnd :: .nil =>
                 let fromEndBoundsOk :=
                   match fromEnd with
@@ -17621,7 +17754,7 @@ def evalSliceFatPtrDerefBorrow
                     match fromEnd with
                     | true => Nat.sub lenSc.bits offset
                     | false => offset
-                  match Nat.ble (.succ idx) lenSc.bits with
+                  match Bool.and (Nat.ble (.succ idx) lenSc.bits) (elemInhabitedOk 1) with
                   | false => .ub
                   | true => .ok (.ptr parentPtr ptrBytes) locals mem
               | _ => .ub
@@ -17701,6 +17834,11 @@ def evalGlobalThinPtrDerefBorrow
       Bool.and
         (checkDerefAlign localDecls layouts accessedTyOpt off)
         (checkGlobalAllocAlign localDecls layouts accessedTyOpt alloc off)
+  let inhabitedTargetOk (tyOpt : Option Ty) : Bool :=
+    match rawPtrMode, tyOpt with
+    | true, _ => true
+    | false, .some ty => Bool.not (tyResolvedIsUninhabited localDecls layouts ty)
+    | false, .none => true
   let mutOk (accessedBytesOpt : Option Nat) : Bool :=
     match rawPtrMode with
     | true => true
@@ -17724,7 +17862,7 @@ def evalGlobalThinPtrDerefBorrow
       let resolvedRest :=
         normalizeSubsliceProjections (stripTransparentProjections rawResolvedRest)
       let remBytes := Nat.sub (length alloc.bytes) parentPtr.offsetBytes
-      let elemInfoOpt : Option (Nat × Nat × Option Nat) :=
+      let elemInfoOpt : Option (Nat × Nat × Option Ty × Option Nat) :=
         match pointeeTyOpt with
         | .some { kind := .array elemKind arrLen, layoutIdx := pIdx } =>
           match
@@ -17735,16 +17873,16 @@ def evalGlobalThinPtrDerefBorrow
           with
           | .some elemTy =>
             match tyByteSize localDecls layouts elemTy with
-            | .some n => .some (n, arrLen, .some n)
+            | .some n => .some (n, arrLen, .some elemTy, .some n)
             | .none => .none
           | .none => .none
         | _ =>
           match LayoutTable.lookup layouts 0 with
           | .some l =>
             match l.fields with
-            | .array stride count => .some (stride.bytes, count, .none)
-            | _ => .some (1, remBytes, .none)
-          | .none => .some (1, remBytes, .none)
+            | .array stride count => .some (stride.bytes, count, .none, .none)
+            | _ => .some (1, remBytes, .none, .none)
+          | .none => .some (1, remBytes, .none, .none)
       match resolvedRest with
       | .nil =>
         let reqOpt : Option (Nat × Option Nat) :=
@@ -17762,17 +17900,19 @@ def evalGlobalThinPtrDerefBorrow
         | .some (reqBytes, accessedBytesOpt) =>
           match
             Bool.and
-              (mutOk accessedBytesOpt)
+              (Bool.and (inhabitedTargetOk pointeeTyOpt) (inhabitedTargetOk accessedTyOpt))
               (Bool.and
-                (Nat.ble reqBytes remBytes)
-                (alignTargetOk parentPtr.offsetBytes))
+                (mutOk accessedBytesOpt)
+                (Bool.and
+                  (Nat.ble reqBytes remBytes)
+                  (alignTargetOk parentPtr.offsetBytes)))
           with
           | true => .ok (.ptr parentPtr ptrBytes) locals mem
           | false => .ub
       | .constantIndex offset minLen fromEnd :: .nil =>
         match elemInfoOpt with
         | .none => .ub
-        | .some (elemSz, maxElems, knownElemSzOpt) =>
+        | .some (elemSz, maxElems, elemTyOpt, knownElemSzOpt) =>
           let fromEndBoundsOk :=
             match fromEnd with
             | false => true
@@ -17791,16 +17931,18 @@ def evalGlobalThinPtrDerefBorrow
           let newOff := Nat.add parentPtr.offsetBytes (Nat.mul idx elemSz)
           match
             Bool.and
-              (mutOk knownElemSzOpt)
+              (Bool.and (inhabitedTargetOk elemTyOpt) (inhabitedTargetOk accessedTyOpt))
               (Bool.and
-                (Nat.ble minLen maxElems)
+                (mutOk knownElemSzOpt)
                 (Bool.and
-                  fromEndBoundsOk
+                  (Nat.ble minLen maxElems)
                   (Bool.and
-                    (Nat.ble (.succ idx) maxElems)
+                    fromEndBoundsOk
                     (Bool.and
-                      (Nat.ble neededBytes remBytes)
-                      (alignTargetOk newOff)))))
+                      (Nat.ble (.succ idx) maxElems)
+                      (Bool.and
+                        (Nat.ble neededBytes remBytes)
+                        (alignTargetOk newOff))))))
           with
           | true =>
             .ok (.ptr { parentPtr with offsetBytes := newOff } ptrBytes) locals mem
@@ -17808,7 +17950,7 @@ def evalGlobalThinPtrDerefBorrow
       | .subslice fromIdx toIdx fromEnd :: .nil =>
         match elemInfoOpt with
         | .none => .ub
-        | .some (elemSz, maxElems, knownElemSzOpt) =>
+        | .some (elemSz, maxElems, elemTyOpt, knownElemSzOpt) =>
           match Nat.ble toIdx maxElems with
           | false => .ub
           | true =>
@@ -17821,20 +17963,29 @@ def evalGlobalThinPtrDerefBorrow
               | true => Nat.mul endIdx elemSz
               | false => Nat.mul endIdx elemSz
             let newOff := Nat.add parentPtr.offsetBytes (Nat.mul fromIdx elemSz)
+            let subLen := Nat.sub endIdx fromIdx
             let accessedBytesOpt : Option Nat :=
               match knownElemSzOpt with
-              | .some knownElemSz => .some (Nat.mul (Nat.sub endIdx fromIdx) knownElemSz)
+              | .some knownElemSz => .some (Nat.mul subLen knownElemSz)
               | .none => .none
+            let subInhabitedOk : Bool :=
+              Bool.and
+                (match Nat.ble 1 subLen with
+                 | true => inhabitedTargetOk elemTyOpt
+                 | false => true)
+                (inhabitedTargetOk accessedTyOpt)
             match
               Bool.and
-                (mutOk accessedBytesOpt)
+                subInhabitedOk
                 (Bool.and
-                  (Nat.ble fromIdx endIdx)
+                  (mutOk accessedBytesOpt)
                   (Bool.and
-                    (Nat.ble endIdx maxElems)
+                    (Nat.ble fromIdx endIdx)
                     (Bool.and
-                      (Nat.ble neededBytes remBytes)
-                      (alignTargetOk newOff))))
+                      (Nat.ble endIdx maxElems)
+                      (Bool.and
+                        (Nat.ble neededBytes remBytes)
+                        (alignTargetOk newOff)))))
             with
             | true =>
               .ok (.ptr { parentPtr with offsetBytes := newOff } ptrBytes) locals mem
@@ -17855,6 +18006,11 @@ def evalGlobalThinPtrDerefBorrow
           with
           | .none => .ub
           | .some fieldOff =>
+            let subTyOpt : Option Ty :=
+              match pointeeTyOpt with
+              | .some pointeeTy =>
+                resolveProjectedTyResolved localDecls layouts pointeeTy resolvedRest
+              | .none => .none
             let reqTailBytesOpt : Option Nat :=
               match rawPtrMode with
               | true =>
@@ -17864,30 +18020,29 @@ def evalGlobalThinPtrDerefBorrow
                   match projHasFromEndSubslice resolvedRest with
                   | true => .none
                   | false => .some 0
-                | true, .some pointeeTy =>
-                  match resolveProjectedTyResolved localDecls layouts pointeeTy resolvedRest with
+                | true, .some _ =>
+                  match subTyOpt with
                   | .none => .none
                   | .some subTy =>
                     match tyByteSize localDecls layouts subTy with
                     | .some sz => .some sz
                     | .none => .some 0
               | false =>
-                match pointeeTyOpt with
+                match subTyOpt with
                 | .none => .none
-                | .some pointeeTy =>
-                  match resolveProjectedTyResolved localDecls layouts pointeeTy resolvedRest with
-                  | .none => .none
-                  | .some subTy => tyByteSize localDecls layouts subTy
+                | .some subTy => tyByteSize localDecls layouts subTy
             match reqTailBytesOpt with
             | .none => .ub
             | .some reqTailBytes =>
               let newOff := Nat.add parentPtr.offsetBytes fieldOff
               match
                 Bool.and
-                  (mutOk (.some reqTailBytes))
+                  (Bool.and (inhabitedTargetOk subTyOpt) (inhabitedTargetOk accessedTyOpt))
                   (Bool.and
-                    (Nat.ble (Nat.add fieldOff reqTailBytes) remBytes)
-                    (alignTargetOk newOff))
+                    (mutOk (.some reqTailBytes))
+                    (Bool.and
+                      (Nat.ble (Nat.add fieldOff reqTailBytes) remBytes)
+                      (alignTargetOk newOff)))
               with
               | true =>
                 .ok (.ptr { parentPtr with offsetBytes := newOff } ptrBytes) locals mem
@@ -19143,7 +19298,33 @@ def evalRvalueRefDeref
               localDecls
               false
               accessedTyOpt
-        | .none => .ub
+        | .none =>
+          let nonNull : Bool :=
+            Bool.not
+              (Bool.and
+                (Nat.beq parentPtr.allocId 0)
+                (Nat.beq parentPtr.offsetBytes 0))
+          match stripTransparentProjections restProj, accessedTyOpt with
+          | .nil, .some accTy =>
+            match tyByteSize localDecls layouts accTy with
+            | .some 0 =>
+              match
+                Bool.and
+                  (Nat.beq ptrSz ptrBytes)
+                  (Bool.and
+                    nonNull
+                    (Bool.and
+                      (Bool.not (tyResolvedIsUninhabited localDecls layouts accTy))
+                      (checkDerefAlign
+                        localDecls
+                        layouts
+                        (.some accTy)
+                        parentPtr.offsetBytes)))
+              with
+              | true => .ok (.ptr parentPtr ptrBytes) locals mem
+              | false => .ub
+            | _ => .ub
+          | _, _ => .ub
   | .some (.init (.aggregate 0 (.ptr parentPtr ptrSz :: .scalar lenSc :: .nil))) =>
     let sliceAlignTyOpt : Option Ty :=
       match pointeeTyOpt, restProj with
