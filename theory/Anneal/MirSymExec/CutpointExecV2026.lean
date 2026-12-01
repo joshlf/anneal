@@ -748,6 +748,97 @@ theorem hasEscapingRodataPtr_aggregate_false_iff
       rw [h1, h2]
       rfl
 
+/-! ### List-Level Universal Return-Safety (`List Value`) -/
+
+/-- List counterpart of `ValueConfinedToGlobalsV2026`: every value of `vs`
+(for example a call-argument list) is confined to `callerGlobals`. -/
+def ValuesConfinedToGlobalsV2026 (callerGlobals : List CapturedAllocation)
+    (vs : List Value) : Prop :=
+  ∀ v, v ∈ vs → ValueConfinedToGlobalsV2026 callerGlobals v
+
+/-- List counterpart of `ValueNoFrameDanglingPtrV2026`. -/
+def ValuesNoFrameDanglingPtrV2026 (frameDepth nLocals : Nat) (mem : Memory)
+    (vs : List Value) : Prop :=
+  ∀ v, v ∈ vs → ValueNoFrameDanglingPtrV2026 frameDepth nLocals mem v
+
+/-- List counterpart of `HasEscapingRodataPtrV2026` (computable). -/
+def valuesHaveEscapingRodataPtrV2026 (callerGlobals : List CapturedAllocation)
+    (mem : Memory) (vs : List Value) : Bool :=
+  anyCalleeRodataAllocIdV2026 callerGlobals mem (valueListAllocIdsV2026 vs)
+
+/-- Universal list confinement theorem: when `mem.globals = callerGlobals`,
+any list of values whose pointers resolve in `mem.globals` is confined, for
+ALL value shapes at once. -/
+theorem valuesConfinedToGlobals_of_entry_valid
+    {callerGlobals : List CapturedAllocation} {mem : Memory} {vs : List Value}
+    (hGlobals : mem.globals = callerGlobals)
+    (hValid : ∀ v, v ∈ vs → ValueGlobalsValidInMemV2026 mem v) :
+    ValuesConfinedToGlobalsV2026 callerGlobals vs :=
+  fun v hv => valueConfinedToGlobals_of_entry_valid hGlobals (hValid v hv)
+
+/-- Universal list entry non-dangling theorem: under the entry borrow
+invariant EVERY list of values is free of returning-frame pointers. -/
+theorem valuesNoFrameDanglingPtr_of_entry_callerLocals {nLocals : Nat}
+    {mem : Memory} (hStack : mem.callStack = [])
+    (hCaller : BorrowsAllCallerOwnedV2026 nLocals mem.borrows)
+    (vs : List Value) :
+    ValuesNoFrameDanglingPtrV2026 0 nLocals mem vs :=
+  fun v _ => (valueNoFrameDanglingPtr_of_entry_callerLocals hStack hCaller v).1
+
+/-- Universal list entry non-escaping rodata theorem. -/
+theorem valuesHaveEscapingRodataPtr_entry_false
+    (callerGlobals : List CapturedAllocation) (mem : Memory)
+    (hGlobals : mem.globals = callerGlobals) (vs : List Value) :
+    valuesHaveEscapingRodataPtrV2026 callerGlobals mem vs = false :=
+  anyCalleeRodataAllocIdV2026_entry_false hGlobals (valueListAllocIdsV2026 vs)
+
+/-- The list predicate is genuinely per-element: one unconfined element
+refutes it (so it inherits the non-vacuity of the single-value predicate). -/
+theorem valuesConfinedToGlobals_cons_iff {cg : List CapturedAllocation}
+    {v : Value} {vs : List Value} :
+    ValuesConfinedToGlobalsV2026 cg (v :: vs) ↔
+      ValueConfinedToGlobalsV2026 cg v ∧ ValuesConfinedToGlobalsV2026 cg vs :=
+  ⟨fun h => ⟨h v (.head _), fun w hw => h w (.tail _ hw)⟩,
+   fun h w hw => by
+     cases hw with
+     | head _ => exact h.1
+     | tail _ hIn => exact h.2 w hIn⟩
+
+/-- The list predicate is genuinely per-element: one dangling element refutes
+it. -/
+theorem valuesNoFrameDanglingPtr_cons_iff {d n : Nat} {mem : Memory}
+    {v : Value} {vs : List Value} :
+    ValuesNoFrameDanglingPtrV2026 d n mem (v :: vs) ↔
+      ValueNoFrameDanglingPtrV2026 d n mem v ∧
+        ValuesNoFrameDanglingPtrV2026 d n mem vs :=
+  ⟨fun h => ⟨h v (.head _), fun w hw => h w (.tail _ hw)⟩,
+   fun h w hw => by
+     cases hw with
+     | head _ => exact h.1
+     | tail _ hIn => exact h.2 w hIn⟩
+
+/-- An aggregate is confined exactly when its field list is. -/
+theorem valueConfinedToGlobals_aggregate_iff_values
+    {cg : List CapturedAllocation} {vIdx : VariantIdx} {fields : List Value} :
+    ValueConfinedToGlobalsV2026 cg (.aggregate vIdx fields) ↔
+      ValuesConfinedToGlobalsV2026 cg fields :=
+  valueConfinedToGlobals_aggregate_iff
+
+/-- An aggregate is free of returning-frame pointers exactly when its field
+list is. -/
+theorem valueNoFrameDanglingPtr_aggregate_iff_values {d n : Nat}
+    {mem : Memory} {vIdx : VariantIdx} {fields : List Value} :
+    ValueNoFrameDanglingPtrV2026 d n mem (.aggregate vIdx fields) ↔
+      ValuesNoFrameDanglingPtrV2026 d n mem fields :=
+  valueNoFrameDanglingPtr_aggregate_iff
+
+/-- The aggregate rodata check is the list check on its fields. -/
+theorem hasEscapingRodataPtr_aggregate_eq_values
+    (cg : List CapturedAllocation) (m : Memory) (vIdx : VariantIdx)
+    (fields : List Value) :
+    HasEscapingRodataPtrV2026 cg m (.aggregate vIdx fields) =
+      valuesHaveEscapingRodataPtrV2026 cg m fields := rfl
+
 /-! ### Genuine Negative Non-Vacuity Refutation Theorems -/
 
 /-- Negative counterexample: a pointer targeting a returning-frame local
