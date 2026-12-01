@@ -8,6 +8,7 @@ and trusted/audit/README.md.
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import hashlib
 import json
 import os
@@ -20,6 +21,7 @@ import sys
 import tempfile
 import time
 import tomllib
+import types
 
 sys.dont_write_bytecode = True  # Public self-test imports must not write checkout caches.
 
@@ -46,11 +48,17 @@ def remove_process_binaries() -> None:
 
 OLEAN_AUDITOR = "trusted/audit/OleanEnvAuditor.lean"
 OLEAN_AUDIT_MODES = ("olean-audit", "olean-downstream-audit")
+# The export pre-validator and checker quorum behind `--quorum-check`.
+QUORUM_VALIDATOR = "trusted/audit/quorum_validator.py"
+QUORUM_PHASE = "quorum-check"
+# Downstream modules compiled concurrently (`--downstream-jobs`). Under `--fast` two
+# single-threaded `-M3072` compiles still fit an 8 GiB / 3-thread host.
+DEFAULT_FAST_DOWNSTREAM_JOBS, MAX_DOWNSTREAM_JOBS = 2, 16
 ROOT_MANIFEST = "trusted/root-manifest.sha256"
 ROOT_MANIFEST_PHASE = "root-manifest"
-# The trusted checker and the compiled environment auditor must always be covered by the root
-# manifest, next to the root build inputs it already pins.
-ROOT_MANIFEST_REQUIRED = ("trusted/audit/check_trusted.py", OLEAN_AUDITOR)
+# The trusted checker, the compiled environment auditor and the quorum validator must always be
+# covered by the root manifest, next to the root build inputs it already pins.
+ROOT_MANIFEST_REQUIRED = ("trusted/audit/check_trusted.py", OLEAN_AUDITOR, QUORUM_VALIDATOR)
 ROOT_MANIFEST_REPO_REQUIRED = (
     "Cargo.toml",
     "Cargo.lock",
@@ -58,6 +66,7 @@ ROOT_MANIFEST_REPO_REQUIRED = (
     "flake.lock",
     "trusted/audit/check_trusted.py",
     OLEAN_AUDITOR,
+    QUORUM_VALIDATOR,
 )
 OLEAN_RESULT_KEYS = frozenset({
     "auditor", "schema", "scope", "modules", "loadedModules", "artifactPartsChecked",
@@ -170,6 +179,31 @@ def resolve_audit_lean_threads(env=None) -> str:
         return str(int(digits))
     shown = repr(raw[:32]) + "..." if isinstance(raw, str) and len(raw) > 32 else repr(raw)
     raise Failure(2, "admission", f"invalid {AUDIT_LEAN_THREADS_ENV}={shown}; expected integer in 1..{MAX_AUDIT_LEAN_THREADS}")
+
+
+def resolve_downstream_jobs(value, fast: bool) -> int:
+    """`None`: 2 under `--fast`, else 1; otherwise an `int` (never a `bool`) in 1..MAX, or Failure(2, "admission")."""
+    if value is None:
+        return DEFAULT_FAST_DOWNSTREAM_JOBS if fast else 1
+    if type(value) is not int or not 1 <= value <= MAX_DOWNSTREAM_JOBS:
+        raise Failure(2, "admission", f"invalid downstream jobs {value!r}; expected integer in 1..{MAX_DOWNSTREAM_JOBS}")
+    return value
+
+
+def _run_downstream_compile(command: list[str], cwd: Path, env: dict, stdout: Path, stderr: Path, timeout: int) -> dict:
+    """Worker-thread body of the parallel downstream compilation: one direct Lean child writing to
+    its own log files. It touches no `Checker` state and returns the `Checker.process` observation
+    (`returncode` is `None` and `timeout` is true when the child was killed after `timeout` seconds)."""
+    start, code, timed_out = time.monotonic(), None, False
+    with stdout.open("xb") as out, stderr.open("xb") as err:
+        try:
+            code = subprocess.run(command, cwd=cwd, env=env, stdout=out, stderr=err, timeout=timeout,
+                                  check=False).returncode
+        except subprocess.TimeoutExpired:
+            timed_out = True
+    return {"argv": command, "returncode": code, "timeout": timed_out,
+            "seconds": round(time.monotonic() - start, 3),
+            "stdoutBytes": stdout.stat().st_size, "stderrBytes": stderr.stat().st_size}
 
 
 def digest(path: Path) -> str:
@@ -495,11 +529,13 @@ class Checker:
         cache_dir: Path | None = None,
         base_snapshot: Path | None = None,
         expected_tcb_drift: tuple[str, ...] = (),
+        downstream_jobs: int | None = None,
     ):
         self.checkout = checkout.resolve()
         self.source = self.checkout / "trusted/lean"
         self.lean = (lean or Path.home() / ".elan/toolchains/leanprover--lean4---v4.34.1/bin/lean").absolute()
         self.fast = bool(fast)
+        self.downstream_jobs = resolve_downstream_jobs(downstream_jobs, self.fast)
         self.base_snapshot = base_snapshot.resolve() if base_snapshot is not None else None
         self.expected_tcb_drift = tuple(expected_tcb_drift)
         self.cache_dir: Path | None = None
@@ -536,7 +572,12 @@ class Checker:
         self.last_status = None
 
     def budget(self) -> None:
-        size = sum(p.stat().st_size for p in self.stage.rglob("*") if p.is_file())
+        size = 0
+        for p in self.stage.rglob("*"):
+            try:
+                size += p.stat().st_size if p.is_file() else 0
+            except FileNotFoundError:
+                pass  # A concurrent downstream compile renamed its temporary output.
         if size > MAX_BYTES:
             raise Failure(2, self.phase, "512 MiB retained-build envelope exceeded")
 
@@ -1389,6 +1430,131 @@ class Checker:
             if digest(Path(path)) != expected:
                 raise Failure(2, "freshness", f"staged artifact changed: {path}")
 
+    def _commit_downstream_module(self, module: str, output: Path, edge_list: list[dict], cache_key: str) -> None:
+        """Record the artifacts a finished downstream compile left next to `output` (main thread only)."""
+        available = {}
+        for part in PARTS:
+            artifact = output.with_name(output.name[:-5] + part)
+            if artifact.exists() or artifact.is_symlink():
+                regular(artifact, "compile")
+                available[part] = str(artifact)
+                self.expected_artifacts[str(artifact)] = digest(artifact)
+        if "olean" not in available:
+            raise Failure(2, "compile", f"compiler omitted output for {module}")
+        self.artifacts[module] = [[available[p] for p in PARTS[:3] if p in available],
+                                  [available[p] for p in PARTS[3:] if p in available]]
+        self.graph[module] = edge_list
+        self._store_cached_module(cache_key, available)
+
+    def _compile_downstream_dag(self, targets, header_imports, hashes, copies, downstream_flags, jobs: int) -> None:
+        """Compile `targets` in dependency order with at most `jobs` Lean children at a time.
+
+        The schedule is the DAG of the verified header imports, longest remaining chain of
+        dependents first (ties in `targets` order). Worker threads only run one direct Lean child
+        each (`_run_downstream_compile`). Everything that reads or writes `Checker` state, the
+        cache, or a staged setup file runs on the calling thread, which commits finished modules
+        in `targets` order before it dispatches any of their dependents. After a failed or
+        timed-out compile nothing more is committed or dispatched; the children still running are
+        awaited, and the failure of the earliest target is raised.
+        """
+        order = {module: index for index, (module, _, _, _) in enumerate(targets)}
+        paths = {module: path for module, path, _, _ in targets}
+        needs = {module: {edge["module"] for edge in header_imports[module] if edge["module"] in order}
+                 for module in order}
+        dependents: dict[str, list[str]] = {module: [] for module in order}
+        for module in order:
+            for needed in needs[module]:
+                dependents[needed].append(module)
+        waiting = {module: len(needs[module]) for module in order}
+        topological, frontier = [], [module for module in order if waiting[module] == 0]
+        while frontier:
+            module = frontier.pop()
+            topological.append(module)
+            for dependent in dependents[module]:
+                waiting[dependent] -= 1
+                if waiting[dependent] == 0:
+                    frontier.append(dependent)
+        if len(topological) != len(order):
+            cyclic = [module for module in order if module not in set(topological)]
+            raise Failure(1, "preflight", f"cyclic downstream imports among {cyclic[:8]}")
+        depth: dict[str, int] = {}
+        for module in reversed(topological):
+            depth[module] = 1 + max((depth[dependent] for dependent in dependents[module]), default=0)
+
+        waiting = {module: len(needs[module]) for module in order}
+        ready = [module for module in order if waiting[module] == 0]
+        running: dict = {}
+        failures: list[tuple[int, Failure]] = []
+        compile_env = {**self.environment, "LEAN_NUM_THREADS": "1"}
+
+        def release(module: str) -> None:
+            for dependent in dependents[module]:
+                waiting[dependent] -= 1
+                if waiting[dependent] == 0:
+                    ready.append(dependent)
+
+        with ThreadPoolExecutor(max_workers=min(jobs, len(order)) or 1, thread_name_prefix="downstream") as pool:
+            while (ready and not failures) or running:
+                while ready and not failures and len(running) < jobs:
+                    ready.sort(key=lambda candidate: (-depth[candidate], order[candidate]))
+                    module = ready.pop(0)
+                    if not self.fast:
+                        self.freshness()
+                    edge_list = header_imports[module]
+                    output = self.stage / "downstream-lib" / (module.replace(".", "/") + ".olean")
+                    cache_key = (
+                        self._module_cache_key(module, hashes[self.checkout / paths[module]], downstream_flags, edge_list)
+                        if self.fast
+                        else ""
+                    )
+                    if self.fast and self._restore_cached_module(module, cache_key, output):
+                        self.graph[module] = edge_list
+                        release(module)
+                        continue
+                    # The setup lists the artifacts committed so far; it is on disk before the
+                    # worker starts, so no worker ever reads `self.artifacts`.
+                    setup = self.make_setup(module, edge_list)
+                    setup_path = self.stage / f"{module}.setup.json"
+                    setup_path.write_text(json.dumps(setup))
+                    output.parent.mkdir(parents=True, exist_ok=True)
+                    label = "compile-" + module
+                    self.phase = label
+                    self.counter += 1
+                    stem = self.stage / f"{self.counter:03d}-{label}"
+                    command = [str(self.lean), *downstream_flags, "--setup", str(setup_path), "-o", str(output),
+                               str(copies[module])]
+                    future = pool.submit(_run_downstream_compile, command, self.stage, compile_env,
+                                         Path(str(stem) + ".stdout"), Path(str(stem) + ".stderr"), CHILD_TIMEOUT_SECS)
+                    running[future] = (module, label, stem, output, edge_list, cache_key)
+                if not running:
+                    continue
+                finished, _ = wait(running, return_when=FIRST_COMPLETED)
+                batch = sorted(((future, *running.pop(future)) for future in finished), key=lambda job: order[job[1]])
+                for future, module, label, stem, _, _, _ in batch:
+                    try:
+                        observation = future.result()
+                    except OSError as error:
+                        failures.append((order[module], Failure(2, label, f"could not execute Lean: {error}")))
+                        continue
+                    Path(str(stem) + ".status.json").write_text(json.dumps(observation, indent=2))
+                    self.last_status = observation
+                    if observation["timeout"]:
+                        failures.append((order[module], Failure(
+                            2, label, f"direct Lean child exceeded {CHILD_TIMEOUT_SECS} seconds; no retry")))
+                    elif observation["returncode"] != 0:
+                        failures.append((order[module], Failure(
+                            2, label, f"Lean exited {observation['returncode']}; see {stem}.stdout/.stderr")))
+                self.budget()
+                if failures:
+                    continue
+                for _, module, _, _, output, edge_list, cache_key in batch:
+                    self._commit_downstream_module(module, output, edge_list, cache_key)
+                    release(module)
+        if failures:
+            failure = min(failures, key=lambda entry: entry[0])[1]
+            self.phase = failure.phase
+            raise failure
+
     def compile_and_audit_downstream(self, targets=None) -> dict:
         """Compile theory/, examples/, and tests/ against audited Trusted artifacts and run downstream-audit."""
         if targets is None:
@@ -1456,47 +1622,42 @@ class Checker:
         # `LEAN_NUM_THREADS` (`ANNEAL_AUDIT_LEAN_THREADS`, default 2) with `-M4096` headroom:
         # `Elab.async=true` + `-M2048` causes intermittent "excessive memory consumption"
         # aborts on large theory modules (e.g. Anneal.PureMirExec), while `-j{LEAN_NUM_THREADS}`
-        # avoids oversubscribing 8 GiB capsules.
-        downstream_flags = (
-            [f"-j{self.environment['LEAN_NUM_THREADS']}", "-M4096", "-t0", "-DElab.async=false", "-Ddebug.skipKernelTC=false", "-DwarningAsError=true"]
-            if self.fast
-            else ["-j1", "-M2048", "-t0", "-DElab.async=false", "-Ddebug.skipKernelTC=false", "-DwarningAsError=true"]
-        )
-        for module, path, _, _ in targets:
-            if not self.fast:
-                self.freshness()
-            edge_list = header_imports[module]
-            output = self.stage / "downstream-lib" / (module.replace(".", "/") + ".olean")
-            source_sha = hashes[self.checkout / path]
-            cache_key = (
-                self._module_cache_key(module, source_sha, downstream_flags, edge_list)
-                if self.fast
-                else ""
-            )
-            if self.fast and self._restore_cached_module(module, cache_key, output):
-                self.graph[module] = edge_list
-                continue
-            setup = self.make_setup(module, edge_list)
-            setup_path = self.stage / f"{module}.setup.json"
-            setup_path.write_text(json.dumps(setup))
-            output.parent.mkdir(parents=True, exist_ok=True)
-            self.process("compile-" + module, [
-                *downstream_flags, "--setup", str(setup_path), "-o", str(output),
-                str(copies[module]),
-            ])
-            available = {}
-            for part in PARTS:
-                artifact = output.with_name(output.name[:-5] + part)
-                if artifact.exists() or artifact.is_symlink():
-                    regular(artifact, "compile")
-                    available[part] = str(artifact)
-                    self.expected_artifacts[str(artifact)] = digest(artifact)
-            if "olean" not in available:
-                raise Failure(2, "compile", f"compiler omitted output for {module}")
-            self.artifacts[module] = [[available[p] for p in PARTS[:3] if p in available],
-                                      [available[p] for p in PARTS[3:] if p in available]]
-            self.graph[module] = edge_list
-            self._store_cached_module(cache_key, available)
+        # avoids oversubscribing 8 GiB hosts. With more than one downstream job each compile is
+        # single-threaded with `-M3072`, so that two of them fit such a host.
+        jobs = self.downstream_jobs
+        common_flags = ["-t0", "-DElab.async=false", "-Ddebug.skipKernelTC=false", "-DwarningAsError=true"]
+        if not self.fast:
+            downstream_flags = ["-j1", "-M2048", *common_flags]
+        elif jobs > 1:
+            downstream_flags = ["-j1", "-M3072", *common_flags]
+        else:
+            downstream_flags = [f"-j{self.environment['LEAN_NUM_THREADS']}", "-M4096", *common_flags]
+        if jobs > 1:
+            self._compile_downstream_dag(targets, header_imports, hashes, copies, downstream_flags, jobs)
+        else:
+            for module, path, _, _ in targets:
+                if not self.fast:
+                    self.freshness()
+                edge_list = header_imports[module]
+                output = self.stage / "downstream-lib" / (module.replace(".", "/") + ".olean")
+                source_sha = hashes[self.checkout / path]
+                cache_key = (
+                    self._module_cache_key(module, source_sha, downstream_flags, edge_list)
+                    if self.fast
+                    else ""
+                )
+                if self.fast and self._restore_cached_module(module, cache_key, output):
+                    self.graph[module] = edge_list
+                    continue
+                setup = self.make_setup(module, edge_list)
+                setup_path = self.stage / f"{module}.setup.json"
+                setup_path.write_text(json.dumps(setup))
+                output.parent.mkdir(parents=True, exist_ok=True)
+                self.process("compile-" + module, [
+                    *downstream_flags, "--setup", str(setup_path), "-o", str(output),
+                    str(copies[module]),
+                ])
+                self._commit_downstream_module(module, output, edge_list, cache_key)
         if not self.fast:
             self.freshness()
         for full, expected in hashes.items():
@@ -8388,12 +8549,13 @@ def make_tree_writable(root: Path) -> None:
 
 def tcb_snapshot_files(root: Path) -> dict[str, Path]:
     """TCB files compared by `--base-snapshot`, keyed by checkout-relative POSIX path:
-    `trusted/audit/{check_trusted.py,TrustedBoundary.lean,OleanEnvAuditor.lean}`,
+    `trusted/audit/{check_trusted.py,TrustedBoundary.lean,OleanEnvAuditor.lean,quorum_validator.py}`,
     `trusted/root-manifest.sha256`, every non-doc file or symlink under `trusted/lean/`, and
     `trusted/rustc-capture/Cargo.toml`."""
     out: dict[str, Path] = {}
     for rel in ("trusted/audit/check_trusted.py", "trusted/audit/TrustedBoundary.lean", OLEAN_AUDITOR,
-                ROOT_MANIFEST, "trusted/lean/lean-toolchain", "trusted/rustc-capture/Cargo.toml"):
+                QUORUM_VALIDATOR, ROOT_MANIFEST, "trusted/lean/lean-toolchain",
+                "trusted/rustc-capture/Cargo.toml"):
         path = root / rel
         if path.exists() or path.is_symlink():
             out[rel] = path
@@ -8540,6 +8702,51 @@ def waiver_vacuity_gate(checkout: Path) -> dict[str, dict[str, int]]:
     return {"trusted": trusted, "rustcCapture": rust, "downstream": downstream}
 
 
+def load_quorum_validator(checkout: Path, covered: dict[str, str] | None):
+    """Load `QUORUM_VALIDATOR` from `checkout` as a module, exactly as the root manifest pins it.
+
+    `covered` is the result of `verify_root_manifest(checkout)`. The file must be a canonical
+    regular file that the manifest covers; the bytes that are executed are the bytes whose
+    SHA-256 the manifest lists, so nothing can be swapped in between the check and the load.
+    """
+    path = checkout / QUORUM_VALIDATOR
+    if covered is None or QUORUM_VALIDATOR not in covered:
+        raise Failure(1, ROOT_MANIFEST_PHASE, f"{ROOT_MANIFEST} does not pin {QUORUM_VALIDATOR}")
+    if not _canonical_regular(path):
+        raise Failure(1, QUORUM_PHASE, f"{QUORUM_VALIDATOR} is not a canonical regular file")
+    try:
+        source = path.read_bytes()
+    except OSError as error:
+        raise Failure(2, QUORUM_PHASE, f"cannot read {QUORUM_VALIDATOR}: {error}") from error
+    if hashlib.sha256(source).hexdigest() != covered[QUORUM_VALIDATOR]:
+        raise Failure(2, "freshness", f"{QUORUM_VALIDATOR} changed after root-manifest verification")
+    module = types.ModuleType("anneal_quorum_validator")
+    module.__file__ = str(path)
+    exec(compile(source, str(path), "exec", dont_inherit=True), module.__dict__)
+    return module
+
+
+def quorum_check(checkout: Path, request_path: Path, base_snapshot: Path | None = None,
+                 expected_tcb_drift=()) -> int:
+    """`--quorum-check`: verify the root manifest (and `--base-snapshot`), then hand the JSON
+    request to `quorum_validator.run_quorum_request` and print its report. Returns 0 when the
+    quorum accepts, 1 when it rejects (or the TCB drifted), and 2 on an operational error."""
+    try:
+        covered = verify_root_manifest(checkout)
+        if base_snapshot is not None:
+            verify_base_snapshot(checkout, base_snapshot, tuple(expected_tcb_drift))
+        validator = load_quorum_validator(checkout, covered)
+        report = validator.run_quorum_request(validator.load_request(request_path))
+    except Failure as error:
+        print(f"Trusted check failed ({error.phase}): {error}", file=sys.stderr)
+        return error.code
+    except (OSError, ValueError) as error:  # A malformed request is a `ValueError`.
+        print(f"Trusted check failed ({QUORUM_PHASE}): {error}", file=sys.stderr)
+        return 2
+    print(json.dumps(report, indent=2, sort_keys=True))
+    return 0 if report.get("accepted") is True else 1
+
+
 def main() -> int:
     try:
         return _main()
@@ -8563,6 +8770,12 @@ def _main() -> int:
     parser.add_argument("--audit-olean", type=Path, metavar="REQUEST",
                         help="audit the compiled modules named by a JSON request with OleanEnvAuditor "
                              "(trust-gating policy) and print its verdict")
+    parser.add_argument("--quorum-check", type=Path, metavar="REQUEST_JSON",
+                        help="pre-validate a lean4export NDJSON export and run the checker quorum named by "
+                             "a JSON request (trusted/audit/quorum_validator.py); print its report")
+    parser.add_argument("--downstream-jobs", type=int, metavar="N",
+                        help=f"downstream modules compiled concurrently, 1..{MAX_DOWNSTREAM_JOBS} "
+                             f"(default: {DEFAULT_FAST_DOWNSTREAM_JOBS} with --fast, otherwise 1)")
     args = parser.parse_args()
     checkout = Path(__file__).resolve().parent.parent.parent
     if args.lean is not None and not args.lean.is_absolute():
@@ -8574,6 +8787,8 @@ def _main() -> int:
     base_snapshot = args.base_snapshot
     if base_snapshot is None and os.environ.get("ANNEAL_TRUSTED_BASE_SNAPSHOT"):
         base_snapshot = Path(os.environ["ANNEAL_TRUSTED_BASE_SNAPSHOT"])
+    if args.quorum_check is not None:
+        return quorum_check(checkout, args.quorum_check, base_snapshot, tuple(args.expected_tcb_drift))
     if args.audit_vacuity:
         try:
             verify_root_manifest(checkout)
@@ -8600,7 +8815,8 @@ def _main() -> int:
             print(f"Trusted check failed (olean-audit): cannot read request: {error}", file=sys.stderr)
             return 2
         try:
-            olean_checker = Checker(checkout, args.lean, fast=args.fast, cache_dir=args.cache_dir)
+            olean_checker = Checker(checkout, args.lean, fast=args.fast, cache_dir=args.cache_dir,
+                                    downstream_jobs=args.downstream_jobs)
         except (Failure, OSError) as error:
             print(f"Trusted check failed (admission): {error}", file=sys.stderr)
             return error.code if isinstance(error, Failure) else 2
@@ -8630,7 +8846,8 @@ def _main() -> int:
         return 0
     try:
         checker = Checker(checkout, args.lean, fast=args.fast, cache_dir=args.cache_dir,
-                          base_snapshot=base_snapshot, expected_tcb_drift=tuple(args.expected_tcb_drift))
+                          base_snapshot=base_snapshot, expected_tcb_drift=tuple(args.expected_tcb_drift),
+                          downstream_jobs=args.downstream_jobs)
     except Failure as error:
         print(f"Trusted check failed ({error.phase}): {error}", file=sys.stderr)
         return error.code

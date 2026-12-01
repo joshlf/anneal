@@ -1,0 +1,2531 @@
+#!/usr/bin/env python3
+# Copyright 2026 The Fuchsia Authors
+#
+# Licensed under a BSD-style license <LICENSE-BSD>, Apache License, Version 2.0
+# <LICENSE-APACHE or https://www.apache.org/licenses/LICENSE-2.0>, or the MIT
+# license <LICENSE-MIT or https://opensource.org/licenses/MIT>, at your option.
+# This file may not be copied, modified, or distributed except according to
+# those terms.
+
+"""Strict `lean4export` 3.x NDJSON pre-validator and multi-checker quorum.
+
+Python 3 standard library only. Three layers, each usable on its own:
+
+1. `validate_ndjson_bytes` / `validate_ndjson_file` decide whether an export
+   is well formed *before* any external kernel reads it. Independent checkers
+   disagree on malformed input, so the quorum only ever sees input on which
+   their parsers cannot diverge:
+   * `con-leche#639` (`ac08fb47`): lone, reversed, or truncated `\\u`
+     surrogate escapes are rejected lexically, before `json.loads` (which
+     would accept them).
+   * `con-leche#640` (`b3998526`): inductive blocks, recursors, quotients and
+     `all` lists are checked for internal consistency.
+   * `nanoda_lib#96`: one record is exactly one kind with exactly its keys;
+     duplicate keys (also under escaped spellings) are rejected at any depth.
+2. `run_quorum` runs every checker of a roster on one immutable snapshot of
+   the validated bytes and accepts only a unanimous verdict (`lean4#16903`,
+   `google/zerocopy#4647`). Each checker runs from a pinned file descriptor,
+   in its own working directory, under a supervisor that contains its whole
+   process tree; binaries and the snapshot are re-verified around every run.
+3. `classify_omega_comparator_divergence` attaches a non-authoritative hint to
+   a rejecting checker whose output shows the cross-module `by omega` private
+   proof-name mismatch of `lean4#16909`. It never changes acceptance.
+
+`--self-test` exercises all three layers with stand-in checkers.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import copy
+import hashlib
+import hmac
+import json
+import math
+import os
+import re
+import secrets
+import selectors
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.dont_write_bytecode = True
+
+
+# --------------------------------------------------------------------------
+# Limits and vocabulary
+# --------------------------------------------------------------------------
+
+MAX_EXPORT_BYTES = 1 << 31
+# The deepest record of the format is
+# `{"inductive":{"recs":[{"rules":[{...}]}]}}` (depth 6).
+MAX_JSON_DEPTH = 8
+MAX_ID = (1 << 63) - 1
+MAX_UINT32 = 0xFFFFFFFF  # Lean's `ReducibilityHints.regular : UInt32`.
+MAX_REPORTED_ERRORS = 64
+# Parsing stops after this many errors: one bad record makes every later
+# reference dangle, and nothing after that point is informative.
+MAX_COUNTED_ERRORS = 4096
+
+OUTPUT_CAP_BYTES = 64 * 1024
+SUPERVISOR_REPORT_CAP_BYTES = 4096
+
+DEFAULT_REQUIRED_KINDS = ("con-ron", "con-leche", "leanchecker-paranoid")
+OPTIONAL_KINDS = ("nanoda_bin",)
+KNOWN_KINDS = DEFAULT_REQUIRED_KINDS + OPTIONAL_KINDS
+DEFAULT_PERMITTED_AXIOMS = ("propext", "Classical.choice", "Quot.sound")
+DEFAULT_TIMEOUT_SEC = 600.0
+DEFAULT_SUPERVISOR_GRACE_SEC = 10.0
+
+_FORMAT_VERSION_RE = re.compile(r"3\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)")
+_NAT_RE = re.compile(r"0|[1-9][0-9]*")
+_AUX_REC_RE = re.compile(r"rec_([1-9][0-9]{0,18})")
+_SHA256_RE = re.compile(r"[0-9a-f]{64}")
+_ENCODED_SURROGATE_RE = re.compile(rb"\xed[\xa0-\xbf][\x80-\xbf]")
+_JSON_STRING_RE = re.compile(rb'"(?:[^"\\]|\\.)*"', re.DOTALL)
+_BRACKET_RE = re.compile(rb"[\[\]{}]")
+
+_RECORD_KINDS = ("meta", "in", "il", "ie", "axiom", "def", "opaque", "thm", "quot", "inductive")
+_NAME_CTORS = ("str", "num")
+_LEVEL_CTORS = ("succ", "max", "imax", "param")
+_EXPR_CTORS = ("bvar", "sort", "const", "app", "lam", "forallE", "letE", "proj",
+               "natVal", "strVal", "mdata")
+_BINDER_INFOS = frozenset({"default", "implicit", "strictImplicit", "instImplicit"})
+_SAFETIES = frozenset({"unsafe", "safe", "partial"})
+_QUOT_NAMES = {
+    "type": (("s", "Quot"),),
+    "ctor": (("s", "Quot"), ("s", "mk")),
+    "lift": (("s", "Quot"), ("s", "lift")),
+    "ind": (("s", "Quot"), ("s", "ind")),
+}
+
+# Field kinds: `name` is a declared, non-anonymous name id; `binder` also
+# admits id 0 (anonymous binder names); `names` is a duplicate-free list of
+# `name`s.
+_AXIOM = {"name": "name", "levelParams": "names", "type": "expr", "isUnsafe": "bool"}
+_DEF = {"name": "name", "levelParams": "names", "type": "expr", "value": "expr",
+        "hints": "hints", "safety": "safety", "all": "names"}
+_THM = {"name": "name", "levelParams": "names", "type": "expr", "value": "expr", "all": "names"}
+_OPAQUE = {"name": "name", "levelParams": "names", "type": "expr", "value": "expr",
+           "isUnsafe": "bool", "all": "names"}
+_QUOT = {"name": "name", "levelParams": "names", "type": "expr", "kind": "quotkind"}
+_IND_TYPE = {"name": "name", "levelParams": "names", "type": "expr", "numParams": "uint",
+             "numIndices": "uint", "all": "names", "ctors": "names", "numNested": "uint",
+             "isRec": "bool", "isUnsafe": "bool", "isReflexive": "bool"}
+_IND_CTOR = {"name": "name", "levelParams": "names", "type": "expr", "induct": "name",
+             "cidx": "uint", "numParams": "uint", "numFields": "uint", "isUnsafe": "bool"}
+_IND_REC = {"name": "name", "levelParams": "names", "type": "expr", "all": "names",
+            "numParams": "uint", "numIndices": "uint", "numMotives": "uint",
+            "numMinors": "uint", "rules": "rules", "k": "bool", "isUnsafe": "bool"}
+_REC_RULE = {"ctor": "name", "nfields": "uint", "rhs": "expr"}
+_BINDER = {"name": "binder", "type": "expr", "body": "expr", "binderInfo": "binderinfo"}
+_LET = {"name": "binder", "type": "expr", "value": "expr", "body": "expr", "nondep": "bool"}
+_CONST = {"name": "name", "us": "levels"}
+_APP = {"fn": "expr", "arg": "expr"}
+_PROJ = {"typeName": "name", "idx": "uint", "struct": "expr"}
+_MDATA = {"expr": "expr", "data": "mdata"}
+
+_MISSING = object()
+
+
+class QuorumError(Exception):
+    """A fail-closed rejection carrying a stable machine-readable `code`."""
+
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+
+
+class QuorumRequestError(ValueError):
+    """A `--quorum-check` request that is not a well-formed request object."""
+
+
+class _Reject(Exception):
+    """One line that cannot be parsed into a record at all."""
+
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+
+
+# --------------------------------------------------------------------------
+# Layer 1: strict NDJSON pre-validation
+# --------------------------------------------------------------------------
+
+def _scan_unicode_escapes(raw: bytes) -> None:
+    """Reject ill-formed `\\u` escapes in every JSON string of one line.
+
+    `json.loads` decodes `"\\ud800"` to a lone surrogate instead of failing, and
+    checkers differ on what they do with it (`con-leche#639`, `ac08fb47`). Only
+    a high surrogate immediately followed by a low surrogate is a character;
+    `"\\\\ud800"` is an escaped backslash followed by plain text and is fine.
+    """
+    hexdigits = b"0123456789abcdefABCDEF"
+
+    def unit(at: int) -> int:
+        digits = raw[at:at + 4]
+        if len(digits) != 4 or any(d not in hexdigits for d in digits):
+            raise _Reject("truncated_unicode_escape", "truncated or non-hexadecimal \\u escape")
+        return int(digits, 16)
+
+    i, n, in_string = 0, len(raw), False
+    while i < n:
+        byte = raw[i]
+        if not in_string:
+            in_string = byte == 0x22
+            i += 1
+        elif byte == 0x22:
+            in_string = False
+            i += 1
+        elif byte != 0x5C:
+            i += 1
+        elif raw[i + 1:i + 2] != b"u":
+            i += 2
+        else:
+            code = unit(i + 2)
+            i += 6
+            if 0xDC00 <= code <= 0xDFFF:
+                raise _Reject("lone_low_surrogate_escape",
+                              f"low surrogate escape \\u{code:04x} without a preceding high surrogate")
+            if 0xD800 <= code <= 0xDBFF:
+                if raw[i:i + 2] != b"\\u":
+                    raise _Reject("lone_high_surrogate_escape",
+                                  f"high surrogate escape \\u{code:04x} without a following low surrogate")
+                low = unit(i + 2)
+                if not 0xDC00 <= low <= 0xDFFF:
+                    raise _Reject("lone_high_surrogate_escape",
+                                  f"high surrogate escape \\u{code:04x} followed by \\u{low:04x}")
+                i += 6
+
+
+def _check_depth(raw: bytes) -> None:
+    # Fewer opening brackets than the limit cannot nest deeper than it.
+    if raw.count(b"{") + raw.count(b"[") <= MAX_JSON_DEPTH:
+        return
+    depth = 0
+    for match in _BRACKET_RE.finditer(_JSON_STRING_RE.sub(b'""', raw)):
+        if match.group() in (b"{", b"["):
+            depth += 1
+            if depth > MAX_JSON_DEPTH:
+                raise _Reject("nesting_too_deep", f"JSON nesting deeper than {MAX_JSON_DEPTH}")
+        else:
+            depth -= 1
+
+
+def _strict_object(pairs):
+    # Keys arrive decoded, so `"\u0064ef"` and `"def"` collide here.
+    out = {}
+    for key, value in pairs:
+        if key in out:
+            raise _Reject("duplicate_key", f"duplicate JSON object key {key!r}")
+        out[key] = value
+    return out
+
+
+def _strict_int(text: str) -> int:
+    if text.startswith("-"):
+        raise _Reject("negative_integer", f"negative integer {text[:24]!r}")
+    if len(text) > 19 or int(text) > MAX_ID:
+        raise _Reject("integer_out_of_range", f"integer above 2^63 - 1: {text[:24]!r}")
+    return int(text)
+
+
+def _reject_float(text: str):
+    raise _Reject("non_integer_number", f"float or exponent {text[:24]!r}")
+
+
+def _reject_constant(text: str):
+    raise _Reject("non_finite_number", f"non-finite number {text!r}")
+
+
+def _parse_line(raw: bytes):
+    """Parse one LF-free record line into a duplicate-free JSON object."""
+    if not raw:
+        raise _Reject("blank_line", "blank line")
+    if raw[:1] != b"{" or raw[-1:] != b"}":
+        raise _Reject("not_a_bare_object", "record is not exactly one JSON object without surrounding whitespace")
+    if b"\\u" in raw:
+        _scan_unicode_escapes(raw)
+    _check_depth(raw)
+    try:
+        text = raw.decode("utf-8", "strict")
+    except UnicodeDecodeError as error:
+        raise _Reject("invalid_utf8", f"invalid or overlong UTF-8: {error.reason}") from error
+    try:
+        obj = json.loads(text, object_pairs_hook=_strict_object, parse_int=_strict_int,
+                         parse_float=_reject_float, parse_constant=_reject_constant)
+    except RecursionError as error:
+        raise _Reject("nesting_too_deep", "JSON nesting exhausted the parser") from error
+    except ValueError as error:  # Includes `json.JSONDecodeError`.
+        raise _Reject("invalid_json", f"invalid JSON: {error}") from error
+    if type(obj) is not dict:
+        raise _Reject("not_a_bare_object", "record is not a JSON object")
+    return obj
+
+
+class _ExportValidator:
+    """Streaming validator; `feed` each line, then `finish`."""
+
+    def __init__(self, allow_unsafe: bool):
+        self.allow_unsafe = allow_unsafe
+        self.errors: list[dict] = []
+        self.error_count = 0
+        self.line = 0
+        self.records = 0
+        self.format_version = None
+        # Name id 0 is `Name.anonymous`; level id 0 is `Level.zero`.
+        self.name_pre = [0]
+        self.name_comp: list = [None]
+        self.name_index: dict = {}
+        self.levels = 1
+        self.exprs = 0
+        self.decls: dict[int, tuple[str, int]] = {}
+        self.mutual: dict[int, tuple[str, tuple, int]] = {}
+        self.quot_kinds: set[str] = set()
+
+    # -- error reporting ----------------------------------------------------
+
+    def err(self, code: str, message: str, line: int | None = None) -> None:
+        self.error_count += 1
+        if len(self.errors) < MAX_REPORTED_ERRORS:
+            self.errors.append({"line": self.line if line is None else line,
+                                "code": code, "message": message})
+
+    # -- field validation ---------------------------------------------------
+
+    def _exact(self, obj, where: str, keys) -> bool:
+        if type(obj) is not dict:
+            self.err("wrong_type", f"{where}: expected an object")
+            return False
+        for key in sorted(set(keys) - set(obj)):
+            self.err("missing_key", f"{where}: missing key {key!r}")
+        for key in sorted(set(obj) - set(keys)):
+            self.err("unexpected_key", f"{where}: unexpected key {key!r}")
+        return True
+
+    def _fields(self, obj, where: str, spec: dict) -> dict:
+        """Validate `obj` against `spec`; a missing or invalid field is `None`.
+
+        Every field is checked even after an earlier one failed, so a missing
+        or malformed `all` is always reported next to any other schema error.
+        """
+        out = dict.fromkeys(spec)
+        if not self._exact(obj, where, spec):
+            return out
+        for key, kind in spec.items():
+            value = obj.get(key, _MISSING)
+            if value is not _MISSING:
+                out[key] = self._value(value, f"{where}.{key}", kind)
+        return out
+
+    def _ref(self, value, where: str, limit: int, what: str, allow_zero: bool):
+        if type(value) is not int:
+            self.err("wrong_type", f"{where}: expected an integer {what} id")
+            return None
+        if value >= limit:
+            self.err("dangling_reference", f"{where}: {what} id {value} is not defined yet")
+            return None
+        if value == 0 and not allow_zero:
+            self.err("anonymous_name", f"{where}: the anonymous name (id 0) is not allowed here")
+            return None
+        return value
+
+    def _value(self, value, where: str, kind: str):
+        if kind == "name":
+            return self._ref(value, where, len(self.name_pre), "name", False)
+        if kind == "binder":
+            return self._ref(value, where, len(self.name_pre), "name", True)
+        if kind == "level":
+            return self._ref(value, where, self.levels, "level", True)
+        if kind == "expr":
+            return self._ref(value, where, self.exprs, "expression", True)
+        if kind == "uint":
+            if type(value) is not int:
+                self.err("wrong_type", f"{where}: expected a non-negative integer")
+                return None
+            return value
+        if kind == "bool":
+            if type(value) is not bool:
+                self.err("wrong_type", f"{where}: expected a boolean")
+                return None
+            return value
+        if kind == "str":
+            if type(value) is not str:
+                self.err("wrong_type", f"{where}: expected a string")
+                return None
+            return value
+        if kind in ("names", "levels"):
+            if type(value) is not list:
+                self.err("wrong_type", f"{where}: expected an array")
+                return None
+            item = "name" if kind == "names" else "level"
+            items = [self._value(v, f"{where}[{i}]", item) for i, v in enumerate(value)]
+            if None in items:
+                return None
+            if kind == "names" and len(set(items)) != len(items):
+                self.err("duplicate_name_in_list", f"{where}: a name is listed twice")
+                return None
+            return items
+        if kind == "binderinfo":
+            if type(value) is not str or value not in _BINDER_INFOS:
+                self.err("unknown_binder_info", f"{where}: unknown binderInfo {value!r}")
+                return None
+            return value
+        if kind == "safety":
+            if type(value) is not str or value not in _SAFETIES:
+                self.err("unknown_safety", f"{where}: unknown safety {value!r}")
+                return None
+            return value
+        if kind == "quotkind":
+            if type(value) is not str or value not in _QUOT_NAMES:
+                self.err("unknown_quot_kind", f"{where}: unknown quot kind {value!r}")
+                return None
+            return value
+        if kind == "hints":
+            if type(value) is str and value in ("opaque", "abbrev"):
+                return value
+            if type(value) is dict and set(value) == {"regular"} and type(value["regular"]) is int:
+                if value["regular"] > MAX_UINT32:
+                    self.err("hints_regular_out_of_range",
+                             f"{where}: regular height {value['regular']} exceeds UInt32")
+                    return None
+                return value
+            self.err("unknown_hints", f"{where}: expected \"opaque\", \"abbrev\" or {{\"regular\": n}}")
+            return None
+        if kind == "rules":
+            if type(value) is not list:
+                self.err("wrong_type", f"{where}: expected an array")
+                return None
+            return [self._fields(rule, f"{where}[{i}]", _REC_RULE) for i, rule in enumerate(value)]
+        if kind == "mdata":
+            if type(value) is not dict or any(type(v) is not str for v in value.values()):
+                self.err("wrong_type", f"{where}: expected an object of strings")
+                return None
+            return value
+        raise AssertionError(f"unknown field kind {kind}")
+
+    # -- names --------------------------------------------------------------
+
+    def _name_path(self, name_id: int) -> tuple:
+        path = []
+        while name_id != 0:
+            path.append(self.name_comp[name_id])
+            name_id = self.name_pre[name_id]
+        return tuple(reversed(path))
+
+    def _show(self, name_id) -> str:
+        if name_id is None:
+            return "<invalid>"
+        path = self._name_path(name_id)
+        text = ".".join(str(value) for _, value in path[-8:])
+        return ("..." if len(path) > 8 else "") + (text[:120] or "[anonymous]")
+
+    def _declare(self, name_id, kind: str) -> None:
+        if name_id is None:
+            return
+        if name_id in self.decls:
+            previous_kind, previous_line = self.decls[name_id]
+            self.err("duplicate_declaration",
+                     f"{kind} {self._show(name_id)} was already declared as {previous_kind} "
+                     f"on line {previous_line}")
+        else:
+            self.decls[name_id] = (kind, self.line)
+
+    # -- records ------------------------------------------------------------
+
+    def feed(self, raw: bytes) -> None:
+        self.line += 1
+        try:
+            obj = _parse_line(raw)
+        except _Reject as reject:
+            self.err(reject.code, str(reject))
+            return
+        first = self.records == 0
+        self.records += 1
+        kinds = [kind for kind in _RECORD_KINDS if kind in obj]
+        if len(kinds) != 1:
+            if first:
+                self.err("first_record_not_meta", "the first record must be the meta header")
+            self.err("multiple_record_kinds" if kinds else "unknown_record_kind",
+                     f"a record is exactly one kind; found {kinds or sorted(obj)[:4]}")
+            return
+        kind = kinds[0]
+        if first and kind != "meta":
+            self.err("first_record_not_meta", "the first record must be the meta header")
+        if not first and kind == "meta":
+            self.err("duplicate_meta", "more than one meta header")
+        if kind in ("in", "il", "ie"):
+            ctors = {"in": _NAME_CTORS, "il": _LEVEL_CTORS, "ie": _EXPR_CTORS}[kind]
+            others = [key for key in obj if key != kind]
+            if len(others) != 1 or others[0] not in ctors:
+                self.err("bad_primitive_shape",
+                         f"{kind} record must have exactly one of {list(ctors)}; found {sorted(others)[:4]}")
+                return
+            getattr(self, "_primitive_" + kind)(obj[kind], others[0], obj[others[0]])
+            return
+        for key in sorted(set(obj) - {kind}):
+            self.err("unexpected_key", f"{kind} record: unexpected key {key!r}")
+        getattr(self, "_decl_" + ("def_" if kind == "def" else kind))(obj[kind])
+
+    def _sequential(self, index, expected: int, what: str) -> bool:
+        if type(index) is not int:
+            self.err("wrong_type", f"{what} index must be an integer")
+            return False
+        if index != expected:
+            self.err("non_sequential_id", f"{what} id {index} is not the next id {expected}")
+            return False
+        return True
+
+    def _primitive_in(self, index, ctor: str, body) -> None:
+        if ctor == "str":
+            fields = self._fields(body, "in.str", {"pre": "binder", "str": "str"})
+            pre, value = fields["pre"], fields["str"]
+            if value is not None and "\x00" in value:
+                self.err("nul_in_name", "name component contains U+0000")
+                value = None
+            comp = None if value is None else ("s", value)
+        else:
+            fields = self._fields(body, "in.num", {"pre": "binder", "i": "uint"})
+            pre, comp = fields["pre"], None if fields["i"] is None else ("n", fields["i"])
+        if not self._sequential(index, len(self.name_pre), "name") or pre is None or comp is None:
+            return
+        key = (pre, comp)
+        if key in self.name_index:
+            self.err("duplicate_name",
+                     f"name id {index} spells the same Lean name as id {self.name_index[key]}")
+        else:
+            self.name_index[key] = index
+        self.name_pre.append(pre)
+        self.name_comp.append(comp)
+
+    def _primitive_il(self, index, ctor: str, body) -> None:
+        if ctor == "succ":
+            ok = self._value(body, "il.succ", "level") is not None
+        elif ctor == "param":
+            ok = self._value(body, "il.param", "name") is not None
+        elif type(body) is list and len(body) == 2:
+            ok = None not in [self._value(v, f"il.{ctor}[{i}]", "level") for i, v in enumerate(body)]
+        else:
+            self.err("wrong_type", f"il.{ctor}: expected an array of two level ids")
+            ok = False
+        if self._sequential(index, self.levels, "level") and ok:
+            self.levels += 1
+
+    def _primitive_ie(self, index, ctor: str, body) -> None:
+        if ctor == "bvar":
+            ok = self._value(body, "ie.bvar", "uint") is not None
+        elif ctor == "sort":
+            ok = self._value(body, "ie.sort", "level") is not None
+        elif ctor == "natVal":
+            ok = type(body) is str and _NAT_RE.fullmatch(body) is not None
+            if not ok:
+                self.err("non_canonical_nat", "ie.natVal: expected a canonical ASCII decimal string")
+        elif ctor == "strVal":
+            ok = self._value(body, "ie.strVal", "str") is not None
+        else:
+            spec = {"const": _CONST, "app": _APP, "lam": _BINDER, "forallE": _BINDER,
+                    "letE": _LET, "proj": _PROJ, "mdata": _MDATA}[ctor]
+            ok = None not in self._fields(body, "ie." + ctor, spec).values()
+        if self._sequential(index, self.exprs, "expression") and ok:
+            self.exprs += 1
+
+    def _decl_meta(self, body) -> None:
+        if not self._exact(body, "meta", ("exporter", "lean", "format")):
+            return
+        if "exporter" in body:
+            self._fields(body["exporter"], "meta.exporter", {"name": "str", "version": "str"})
+        if "lean" in body:
+            self._fields(body["lean"], "meta.lean", {"githash": "str", "version": "str"})
+        if "format" in body:
+            version = self._fields(body["format"], "meta.format", {"version": "str"})["version"]
+            if version is not None:
+                if _FORMAT_VERSION_RE.fullmatch(version):
+                    self.format_version = version
+                else:
+                    self.err("unsupported_format_version",
+                             f"format version {version[:32]!r} is not 3.x.y")
+
+    def _unsafe(self, flagged, what: str) -> None:
+        if flagged and not self.allow_unsafe:
+            self.err("unsafe_declaration", f"{what} is unsafe or partial")
+
+    def _decl_axiom(self, body) -> None:
+        fields = self._fields(body, "axiom", _AXIOM)
+        self._declare(fields["name"], "axiom")
+        self._unsafe(fields["isUnsafe"], f"axiom {self._show(fields['name'])}")
+
+    def _mutual_decl(self, kind: str, fields: dict) -> None:
+        name, peers = fields["name"], fields["all"]
+        self._declare(name, kind)
+        if peers is None or name is None:
+            return
+        if name not in peers:
+            self.err("decl_all_missing_self",
+                     f"{kind} {self._show(name)}: `all` is empty or omits the declaration itself")
+        self.mutual.setdefault(name, (kind, tuple(peers), self.line))
+
+    def _decl_def_(self, body) -> None:
+        fields = self._fields(body, "def", _DEF)
+        self._mutual_decl("def", fields)
+        self._unsafe(fields["safety"] not in (None, "safe"), f"def {self._show(fields['name'])}")
+
+    def _decl_thm(self, body) -> None:
+        self._mutual_decl("thm", self._fields(body, "thm", _THM))
+
+    def _decl_opaque(self, body) -> None:
+        fields = self._fields(body, "opaque", _OPAQUE)
+        self._mutual_decl("opaque", fields)
+        self._unsafe(fields["isUnsafe"], f"opaque {self._show(fields['name'])}")
+
+    def _decl_quot(self, body) -> None:
+        fields = self._fields(body, "quot", _QUOT)
+        name, kind = fields["name"], fields["kind"]
+        self._declare(name, "quot")
+        if kind is None:
+            return
+        if kind in self.quot_kinds:
+            self.err("duplicate_quot_kind", f"quot kind {kind!r} appears more than once")
+        self.quot_kinds.add(kind)
+        if name is not None and self._name_path(name) != _QUOT_NAMES[kind]:
+            self.err("quot_name_mismatch",
+                     f"quot kind {kind!r} must be named "
+                     f"{'.'.join(v for _, v in _QUOT_NAMES[kind])}, not {self._show(name)}")
+
+    def _objects(self, body: dict, key: str, spec: dict) -> list[dict]:
+        value = body.get(key, _MISSING)
+        if value is _MISSING:
+            return []
+        if type(value) is not list:
+            self.err("wrong_type", f"inductive.{key}: expected an array")
+            return []
+        return [self._fields(item, f"inductive.{key}[{i}]", spec) for i, item in enumerate(value)]
+
+    def _decl_inductive(self, body) -> None:
+        if not self._exact(body, "inductive", ("types", "ctors", "recs")):
+            return
+        types = self._objects(body, "types", _IND_TYPE)
+        ctors = self._objects(body, "ctors", _IND_CTOR)
+        recs = self._objects(body, "recs", _IND_REC)
+        for group, kind in ((types, "inductive"), (ctors, "constructor"), (recs, "recursor")):
+            for item in group:
+                self._declare(item["name"], kind)
+        if not types:
+            self.err("empty_inductive_types", "inductive block without types")
+        if not recs:
+            self.err("empty_inductive_recs", "inductive block without recursors")
+        if not types:
+            return
+        first = types[0]
+        block = [t["name"] for t in types]
+        block_known = None not in block and len(set(block)) == len(block)
+        label = self._show(first["name"])
+
+        # Block-level metadata: one mutual block, one set of kernel flags.
+        for t in types:
+            if block_known and t["all"] is not None and t["all"] != block:
+                self.err("inductive_all_mismatch",
+                         f"{self._show(t['name'])}: `all` differs from the block's types in block order")
+            for field in ("levelParams", "numParams", "numNested", "isRec", "isReflexive"):
+                if None not in (t[field], first[field]) and t[field] != first[field]:
+                    self.err("mutual_field_mismatch",
+                             f"{self._show(t['name'])}: {field} differs from {label}")
+            if t["isRec"] is False and (t["isReflexive"] or (t["numNested"] or 0) > 0):
+                self.err("nested_or_reflexive_not_rec",
+                         f"{self._show(t['name'])}: nested or reflexive type with isRec = false")
+        flags = [item["isUnsafe"] for item in types + ctors + recs if item["isUnsafe"] is not None]
+        self._unsafe(any(flags), f"inductive block {label}")
+        if any(flags) and not all(flags):
+            self.err("inductive_safety_mismatch",
+                     f"inductive block {label} mixes safe and unsafe types, constructors or recursors")
+
+        # Constructors: each belongs to exactly one type, at its claimed index.
+        ctor_by_name = {}
+        for c in ctors:
+            if c["name"] is not None:
+                ctor_by_name.setdefault(c["name"], c)
+        claimed: set[int] = set()
+        ctor_lists_known = all(t["ctors"] is not None for t in types)
+        total_ctors = sum(len(t["ctors"] or ()) for t in types)
+        for t in types:
+            for idx, cname in enumerate(t["ctors"] or ()):
+                c = ctor_by_name.get(cname)
+                if c is None:
+                    self.err("missing_constructor",
+                             f"{self._show(t['name'])} lists {self._show(cname)} without a constructor record")
+                    continue
+                if cname in claimed:
+                    self.err("constructor_claimed_twice", f"{self._show(cname)} is listed by two types")
+                claimed.add(cname)
+                if None not in (c["induct"], t["name"]) and c["induct"] != t["name"]:
+                    self.err("constructor_induct_mismatch",
+                             f"{self._show(cname)}: induct is not {self._show(t['name'])}")
+                if c["cidx"] is not None and c["cidx"] != idx:
+                    self.err("constructor_cidx_mismatch",
+                             f"{self._show(cname)}: cidx {c['cidx']} is not its position {idx}")
+                if None not in (c["numParams"], t["numParams"]) and c["numParams"] != t["numParams"]:
+                    self.err("constructor_num_params_mismatch",
+                             f"{self._show(cname)}: numParams differs from its type")
+                if None not in (c["levelParams"], t["levelParams"]) and c["levelParams"] != t["levelParams"]:
+                    self.err("constructor_level_params_mismatch",
+                             f"{self._show(cname)}: levelParams differ from its type")
+        for c in ctors:
+            if c["name"] is not None and c["name"] not in claimed:
+                self.err("orphan_constructor", f"{self._show(c['name'])} is listed by no type of the block")
+
+        # Recursors: `<T>.rec` per type plus `<first>.rec_k` per nested type.
+        nested = first["numNested"]
+        if recs and nested is not None and len(recs) != len(types) + nested:
+            self.err("rec_count_mismatch",
+                     f"inductive block {label}: {len(recs)} recursors for {len(types)} types "
+                     f"and numNested = {nested}")
+        type_by_name = {t["name"]: t for t in types if t["name"] is not None}
+        seen_roles: set = set()
+        for r in recs:
+            rname, role = r["name"], None
+            shown = self._show(rname)
+            if rname is not None:
+                pre, comp = self.name_pre[rname], self.name_comp[rname]
+                aux = _AUX_REC_RE.fullmatch(comp[1]) if comp[0] == "s" else None
+                if comp == ("s", "rec") and pre in type_by_name:
+                    role = ("primary", pre)
+                elif aux and block_known and pre == block[0] and nested is not None \
+                        and 1 <= int(aux.group(1)) <= nested:
+                    role = ("aux", int(aux.group(1)))
+                else:
+                    self.err("bad_recursor_name",
+                             f"{shown} is neither <T>.rec for a type of the block nor "
+                             f"<first>.rec_k with 1 <= k <= numNested")
+                if role is not None and role in seen_roles:
+                    self.err("duplicate_recursor", f"{shown}: recursor appears twice")
+                seen_roles.add(role)
+            if block_known and r["all"] is not None and r["all"] != block:
+                self.err("recursor_all_mismatch", f"{shown}: `all` differs from the block's types")
+            lps, block_lps = r["levelParams"], first["levelParams"]
+            if None not in (lps, block_lps) and lps != block_lps and lps[1:] != block_lps:
+                self.err("recursor_level_params_mismatch",
+                         f"{shown}: levelParams are neither the block's nor one motive universe plus the block's")
+            if None not in (r["numParams"], first["numParams"]) and r["numParams"] != first["numParams"]:
+                self.err("recursor_num_params_mismatch", f"{shown}: numParams differs from the block")
+            if None not in (r["numMotives"], nested) and r["numMotives"] != len(types) + nested:
+                self.err("recursor_num_motives_mismatch",
+                         f"{shown}: numMotives is not len(types) + numNested")
+            if None not in (r["numMinors"], nested) and ctor_lists_known and (
+                    r["numMinors"] != total_ctors if nested == 0 else r["numMinors"] < total_ctors):
+                self.err("recursor_num_minors_mismatch",
+                         f"{shown}: numMinors {r['numMinors']} does not cover the block's "
+                         f"{total_ctors} constructors")
+            rules = r["rules"]
+            rule_ctors = None if rules is None else [rule["ctor"] for rule in rules]
+            if role is not None and role[0] == "primary":
+                parent = type_by_name[role[1]]
+                if None not in (r["numIndices"], parent["numIndices"]) \
+                        and r["numIndices"] != parent["numIndices"]:
+                    self.err("recursor_num_indices_mismatch", f"{shown}: numIndices differs from its type")
+                if rule_ctors is not None and parent["ctors"] is not None:
+                    if rule_ctors != parent["ctors"]:
+                        self.err("recursor_rules_mismatch",
+                                 f"{shown}: rules are not one per constructor in constructor order")
+                    else:
+                        for rule in rules:
+                            c = ctor_by_name.get(rule["ctor"])
+                            if c is not None and None not in (rule["nfields"], c["numFields"]) \
+                                    and rule["nfields"] != c["numFields"]:
+                                self.err("recursor_rule_nfields_mismatch",
+                                         f"{shown}: rule for {self._show(rule['ctor'])} has the wrong nfields")
+            elif rule_ctors is not None and None not in rule_ctors \
+                    and len(set(rule_ctors)) != len(rule_ctors):
+                self.err("duplicate_rule_constructor", f"{shown}: two rules for one constructor")
+            if r["k"]:
+                only = ctor_by_name.get(first["ctors"][0]) if first["ctors"] and len(first["ctors"]) == 1 else None
+                if len(types) != 1 or nested != 0 or only is None or only["numFields"] != 0:
+                    self.err("invalid_k_flag",
+                             f"{shown}: k requires a single non-nested type with one field-less constructor")
+        for t in types:
+            if t["name"] is not None and recs and ("primary", t["name"]) not in seen_roles:
+                self.err("missing_primary_recursor", f"{self._show(t['name'])} has no <T>.rec in the block")
+
+    def finish(self) -> None:
+        if self.records == 0:
+            return
+        for name, (kind, peers, line) in self.mutual.items():
+            for peer in peers:
+                if peer == name:
+                    continue
+                if peer in self.mutual:
+                    peer_kind, peer_all, _ = self.mutual[peer]
+                    if peer_kind != kind:
+                        self.err("decl_all_kind_mismatch",
+                                 f"{kind} {self._show(name)}: mutual peer {self._show(peer)} is a {peer_kind}",
+                                 line)
+                    elif peer_all != peers:
+                        self.err("decl_all_peer_mismatch",
+                                 f"{kind} {self._show(name)}: mutual peer {self._show(peer)} "
+                                 f"has a different `all`", line)
+                elif peer in self.decls:
+                    self.err("decl_all_kind_mismatch",
+                             f"{kind} {self._show(name)}: mutual peer {self._show(peer)} "
+                             f"is a {self.decls[peer][0]}", line)
+                # A peer absent from the stream is a partial export.
+
+    def result(self, digest: str, size: int) -> dict:
+        return {
+            "ok": self.error_count == 0,
+            "errorCount": self.error_count,
+            "errors": self.errors,
+            "sha256": digest,
+            "bytes": size,
+            "records": self.records,
+            "names": len(self.name_pre) - 1,
+            "levels": self.levels - 1,
+            "exprs": self.exprs,
+            "declarations": len(self.decls),
+            "formatVersion": self.format_version,
+            "allowUnsafe": self.allow_unsafe,
+        }
+
+
+def validate_ndjson_bytes(data, *, allow_unsafe: bool = False) -> dict:
+    """Validate the raw bytes of a `lean4export` 3.x NDJSON export.
+
+    Returns `{"ok", "errorCount", "errors": [{"line", "code", "message"}],
+    "sha256", ...}`; line 0 marks a whole-file error. Raw bytes are judged
+    first and records are split on LF bytes only: `str.splitlines()` also
+    splits on U+2028, U+2029 and U+0085, which are legal inside JSON strings.
+    """
+    if not isinstance(data, (bytes, bytearray, memoryview)):
+        raise TypeError("validate_ndjson_bytes expects bytes")
+    data = bytes(data)
+    validator = _ExportValidator(bool(allow_unsafe))
+    whole = []
+    if not data:
+        whole.append(("empty_export", "empty export"))
+    if data.startswith(b"\xef\xbb\xbf"):
+        whole.append(("utf8_bom", "UTF-8 byte order mark"))
+    if b"\x00" in data:
+        whole.append(("nul_byte", "NUL byte"))
+    if b"\r" in data:
+        whole.append(("carriage_return", "carriage return"))
+    if _ENCODED_SURROGATE_RE.search(data):
+        whole.append(("utf8_encoded_surrogate", "UTF-8-encoded surrogate (ED A0..BF xx, including CESU-8 pairs)"))
+    if data and not data.endswith(b"\n"):
+        whole.append(("missing_trailing_newline", "final record is not LF-terminated"))
+    for code, message in whole:
+        validator.err(code, message, 0)
+    if not whole:
+        lines = data.split(b"\n")
+        lines.pop()  # The empty tail after the final LF.
+        for raw in lines:
+            validator.feed(raw)
+            if validator.error_count >= MAX_COUNTED_ERRORS:
+                break
+        validator.finish()
+    return validator.result(hashlib.sha256(data).hexdigest(), len(data))
+
+
+# --------------------------------------------------------------------------
+# Canonical files and pinned descriptors
+# --------------------------------------------------------------------------
+
+def verify_canonical_regular_file(path) -> os.stat_result:
+    """`lstat` every component of an absolute, normalized path.
+
+    No component may be a symlink and the last one must be a regular file.
+    Nothing is opened, so a FIFO at any position cannot block the caller.
+    """
+    if not isinstance(path, str) or not path or "\x00" in path:
+        raise QuorumError("non_canonical_path", f"not a path string: {path!r}")
+    if not path.startswith("/") or path.startswith("//") or os.path.normpath(path) != path:
+        raise QuorumError("non_canonical_path", f"path is not absolute and normalized: {path}")
+    parts = path.split("/")[1:]
+    current, st = "", None
+    for position, part in enumerate(parts):
+        current += "/" + part
+        try:
+            st = os.lstat(current)
+        except OSError as error:
+            raise QuorumError("path_not_found", f"cannot inspect {current}: {error.strerror}") from error
+        if stat.S_ISLNK(st.st_mode):
+            raise QuorumError("symlink_component", f"symlink in path: {current}")
+        if position < len(parts) - 1 and not stat.S_ISDIR(st.st_mode):
+            raise QuorumError("non_directory_component", f"not a directory: {current}")
+    if st is None or not stat.S_ISREG(st.st_mode):
+        raise QuorumError("not_regular_file", f"not a regular file: {path}")
+    return st
+
+
+def verify_canonical_binary(path) -> os.stat_result:
+    """A canonical regular file (see above) with an execute bit."""
+    st = verify_canonical_regular_file(path)
+    if not st.st_mode & 0o111:
+        raise QuorumError("not_executable", f"no execute permission: {path}")
+    return st
+
+
+def _open_pinned(path: str, *, binary: bool) -> tuple[int, os.stat_result]:
+    """Open a canonical regular file once; the descriptor pins that inode.
+
+    The type is checked before `open(2)`, and `O_NONBLOCK` keeps even a file
+    swapped for a FIFO in between from blocking it.
+    """
+    before = verify_canonical_binary(path) if binary else verify_canonical_regular_file(path)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as error:
+        raise QuorumError("cannot_open", f"cannot open {path}: {error.strerror}") from error
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or (st.st_dev, st.st_ino) != (before.st_dev, before.st_ino):
+            raise QuorumError("file_changed_during_open", f"file changed while opening: {path}")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd, st
+
+
+def _sha256_fd(fd: int) -> str:
+    digest, offset = hashlib.sha256(), 0
+    while True:
+        chunk = os.pread(fd, 1 << 20, offset)
+        if not chunk:
+            return digest.hexdigest()
+        digest.update(chunk)
+        offset += len(chunk)
+
+
+def _read_all(fd: int, limit: int) -> bytes:
+    chunks, total = [], 0
+    while True:
+        chunk = os.pread(fd, 1 << 20, total)
+        if not chunk:
+            return b"".join(chunks)
+        chunks.append(chunk)
+        total += len(chunk)
+        if total > limit:
+            raise QuorumError("export_too_large", f"export exceeds {limit} bytes")
+
+
+def _write_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    while view:
+        view = view[os.write(fd, view):]
+
+
+def _read_export(path) -> bytes:
+    fd, st = _open_pinned(path, binary=False)
+    try:
+        if st.st_size > MAX_EXPORT_BYTES:
+            raise QuorumError("export_too_large", f"export exceeds {MAX_EXPORT_BYTES} bytes")
+        return _read_all(fd, MAX_EXPORT_BYTES)
+    finally:
+        os.close(fd)
+
+
+def validate_ndjson_file(path, *, allow_unsafe: bool = False) -> dict:
+    """`validate_ndjson_bytes` on a canonical regular file."""
+    try:
+        data = _read_export(path)
+    except QuorumError as error:
+        validator = _ExportValidator(bool(allow_unsafe))
+        validator.err(error.code, str(error), 0)
+        return validator.result("", 0)
+    return validate_ndjson_bytes(data, allow_unsafe=allow_unsafe)
+
+
+# --------------------------------------------------------------------------
+# Layer 3: `lean4#16909` diagnostic classifier
+# --------------------------------------------------------------------------
+
+_PRIVATE_PROOF_RE = re.compile(
+    r"_private\.([^\s.]{1,128}(?:\.[^\s.]{1,128}){0,31}?)\.0\.([^\s]{0,512}?_proof_[0-9]{1,9})")
+
+
+def classify_omega_comparator_divergence(text) -> dict | None:
+    """Recognize the cross-module `by omega` divergence of `lean4#16909`.
+
+    A proof found by `omega` is stored under a private name that embeds the
+    module that elaborated it, so two builds of one theorem can disagree on
+    `_private.<ModA>.0.<decl>._proof_n` against `_private.<ModB>.0.<decl>._proof_n`.
+    Returns a hint when `text` names such proofs under at least two different
+    modules, and `None` otherwise (in particular when every name shares one
+    module). The hint explains a rejection; it is never evidence for accepting.
+    """
+    if not isinstance(text, str):
+        return None
+    modules: dict[str, str] = {}
+    for match in _PRIVATE_PROOF_RE.finditer(text[:2 * OUTPUT_CAP_BYTES]):
+        modules.setdefault(match.group(1), match.group(0))
+    if len(modules) < 2:
+        return None
+    return {
+        "kind": "lean4#16909",
+        "authoritative": False,
+        "modules": sorted(modules)[:8],
+        "examples": [modules[m][:200] for m in sorted(modules)[:2]],
+        "summary": "private `_proof_` auxiliaries of different modules were compared; "
+                   "a cross-module `by omega` proof-name divergence is a likely cause",
+    }
+
+
+# --------------------------------------------------------------------------
+# Layer 2: contained multi-checker quorum
+# --------------------------------------------------------------------------
+
+_CLEAN_ENV = {"PATH": "/usr/bin:/bin", "LC_ALL": "C", "LANG": "C"}
+# After its supervisor is gone, a checker's output pipes are read this much
+# longer before a still-open pipe counts as an escaped process holding it.
+_PIPE_GRACE_SEC = 1.0
+# Upper bound on the time a supervisor spends killing and reaping after its
+# checker ended.
+_SWEEP_BUDGET_SEC = 5.0
+
+# Runs as `python3 -I -S -c`. It becomes a child subreaper, so every orphan of
+# the checker is re-parented to it instead of escaping to init, and it drops
+# `dumpable`, so the checker (same user) cannot reach the report pipe or the
+# token through `/proc/<pid>`. The one-time token arrives on stdin, never in
+# argv or the environment, and authenticates the single JSON report.
+_SUPERVISOR_SOURCE = r'''
+import ctypes, json, os, signal, subprocess, sys, time
+
+def stat_of(pid):
+    try:
+        with open("/proc/%d/stat" % pid, "rb") as handle:
+            raw = handle.read()
+        fields = raw[raw.rfind(b")") + 2:].split()
+        return fields[0].decode("ascii"), int(fields[1]), int(fields[2]), int(fields[3])
+    except (OSError, IndexError, ValueError):
+        return None
+
+def live_targets(me, sid):
+    table = {}
+    for entry in os.listdir("/proc"):
+        if entry.isdigit():
+            info = stat_of(int(entry))
+            if info is not None:
+                table[int(entry)] = info
+    children = {}
+    for pid, info in table.items():
+        children.setdefault(info[1], []).append(pid)
+    found, pending = set(), list(children.get(me, []))
+    while pending:
+        pid = pending.pop()
+        if pid not in found:
+            found.add(pid)
+            pending.extend(children.get(pid, []))
+    for pid, info in table.items():
+        if pid != me and (info[2] == sid or info[3] == sid):
+            found.add(pid)
+    return [pid for pid in found if table[pid][0] != "Z"]
+
+def reap():
+    while True:
+        try:
+            pid, _ = os.waitpid(-1, os.WNOHANG)
+        except ChildProcessError:
+            return
+        if pid == 0:
+            return
+
+def sweep(me, sid, budget):
+    killed, deadline = set(), time.monotonic() + budget
+    while True:
+        reap()
+        live = live_targets(me, sid)
+        if not live:
+            return len(killed), 0
+        if time.monotonic() >= deadline:
+            return len(killed), len(live)
+        for pid in live:
+            try:
+                os.kill(pid, signal.SIGKILL)
+                killed.add(pid)
+            except OSError:
+                pass
+        time.sleep(0.01)
+
+def main():
+    token, _, body = sys.stdin.buffer.read(1 << 16).partition(b"\n")
+    report = {"token": token.decode("ascii", "replace"), "exit_code": None, "signal": None,
+              "timed_out": False, "leftover_processes": -1, "killed_processes": 0, "error": None}
+
+    def emit():
+        os.write(1, json.dumps(report, separators=(",", ":")).encode("ascii")[:4096])
+        return 0
+
+    try:
+        spec = json.loads(body)
+        prctl = ctypes.CDLL(None, use_errno=True).prctl
+        prctl.argtypes = [ctypes.c_int] + [ctypes.c_ulong] * 4
+        prctl.restype = ctypes.c_int
+        PR_SET_DUMPABLE, PR_SET_CHILD_SUBREAPER = 4, 36
+        if prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0 or prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0:
+            raise OSError("prctl")
+        if stat_of(os.getpid()) is None:
+            raise OSError("procfs")
+    except Exception:
+        report["error"] = "checker_supervision_unavailable"
+        return emit()
+    out_fd, err_fd = spec["stdout_fd"], spec["stderr_fd"]
+    try:
+        child = subprocess.Popen(
+            spec["argv"], cwd=spec["cwd"], env=spec["env"], stdin=subprocess.DEVNULL,
+            stdout=out_fd, stderr=err_fd, pass_fds=(spec["binary_fd"],),
+            start_new_session=True, close_fds=True)
+    except OSError as error:
+        report["error"] = "spawn_failed:" + (error.strerror or "error")
+        report["leftover_processes"] = 0
+        return emit()
+    finally:
+        os.close(out_fd)
+        os.close(err_fd)
+    try:
+        code = child.wait(timeout=spec["timeout"])
+        if code < 0:
+            report["signal"] = -code
+        else:
+            report["exit_code"] = code
+    except subprocess.TimeoutExpired:
+        report["timed_out"] = True
+    report["killed_processes"], report["leftover_processes"] = sweep(os.getpid(), child.pid, spec["sweep"])
+    return emit()
+
+sys.exit(main())
+'''
+
+
+def _proc_stat(pid: int):
+    """`(state, ppid, pgrp, session)` of a process, or `None`."""
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as handle:
+            raw = handle.read()
+        fields = raw[raw.rfind(b")") + 2:].split()
+        return fields[0].decode("ascii"), int(fields[1]), int(fields[2]), int(fields[3])
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+def _proc_table() -> dict[int, tuple]:
+    table = {}
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return table
+    for entry in entries:
+        if entry.isdigit():
+            info = _proc_stat(int(entry))
+            if info is not None:
+                table[int(entry)] = info
+    return table
+
+
+def _kill_process_tree(root_pid: int, rounds: int = 500) -> None:
+    """Kill every descendant of `root_pid`, their process groups and sessions,
+    and only then `root_pid` itself.
+
+    The order matters when the root is a stopped or hung supervisor: its
+    children are only discoverable as its descendants while it is alive.
+    """
+    own_pid = os.getpid()
+    protected_groups = {0, 1, os.getpgrp(), os.getsid(0)}
+    for _ in range(rounds):
+        table = _proc_table()
+        children: dict[int, list[int]] = {}
+        for pid, info in table.items():
+            children.setdefault(info[1], []).append(pid)
+        descendants, pending = set(), list(children.get(root_pid, []))
+        while pending:
+            pid = pending.pop()
+            if pid not in descendants:
+                descendants.add(pid)
+                pending.extend(children.get(pid, []))
+        groups = {g for pid in descendants for g in table[pid][2:4]} - protected_groups
+        targets = [pid for pid, info in table.items()
+                   if pid not in (own_pid, root_pid, 1) and info[0] != "Z"
+                   and (pid in descendants or info[2] in groups or info[3] in groups)]
+        if not targets:
+            break
+        for pid in targets:
+            with contextlib.suppress(OSError):
+                os.kill(pid, signal.SIGKILL)
+        time.sleep(0.01)
+    with contextlib.suppress(OSError):
+        os.kill(root_pid, signal.SIGKILL)
+
+
+def _kill_by_cwd(work_dir: str) -> int:
+    """Best effort after a supervisor died: kill processes still running in the
+    checker's private working directory. A checker that left it is not found,
+    which is why the quorum aborts instead of trusting this sweep."""
+    killed = 0
+    for pid in _proc_table():
+        if pid in (os.getpid(), 1):
+            continue
+        try:
+            if os.readlink(f"/proc/{pid}/cwd") == work_dir:
+                os.kill(pid, signal.SIGKILL)
+                killed += 1
+        except OSError:
+            continue
+    return killed
+
+
+class _Stream:
+    def __init__(self, fd: int, cap: int):
+        self.fd, self.cap, self.data, self.truncated = fd, cap, bytearray(), False
+
+
+def _drain(proc: subprocess.Popen, streams: dict[str, _Stream], hard_deadline: float) -> str | None:
+    """Read every pipe to EOF on this thread, keeping at most `cap` bytes of
+    each (the rest is read and dropped so that no writer ever blocks).
+    Returns `None`, `"hard_deadline"` or `"pipes_held_open"`."""
+    with selectors.DefaultSelector() as selector:
+        for name, stream in streams.items():
+            os.set_blocking(stream.fd, False)
+            selector.register(stream.fd, selectors.EVENT_READ, name)
+        exited_at = None
+        while selector.get_map():
+            now = time.monotonic()
+            if now >= hard_deadline:
+                return "hard_deadline"
+            if proc.poll() is not None:
+                exited_at = now if exited_at is None else exited_at
+                if now - exited_at > _PIPE_GRACE_SEC:
+                    return "pipes_held_open"
+            for key, _ in selector.select(timeout=min(0.05, hard_deadline - now)):
+                try:
+                    chunk = os.read(key.fd, 65536)
+                except BlockingIOError:
+                    continue
+                except OSError:
+                    chunk = b""
+                if not chunk:
+                    selector.unregister(key.fd)
+                    continue
+                stream = streams[key.data]
+                room = stream.cap - len(stream.data)
+                stream.data += chunk[:max(room, 0)]
+                stream.truncated = stream.truncated or len(chunk) > room
+    return None
+
+
+def _run_supervised(binary_fd: int, args: list[str], work_dir: str, timeout_sec: float,
+                    grace_sec: float) -> dict:
+    """Run one checker from its pinned descriptor under the supervisor.
+
+    Returns `{"errors", "exitCode", "signal", "timedOut", "killedProcesses",
+    "stdout", "stderr", "outputTruncated"}`; an error starting with
+    `checker_supervisor_failed:` means the process tree may not be contained.
+    """
+    result = {"errors": [], "exitCode": None, "signal": None, "timedOut": False,
+              "killedProcesses": 0, "stdout": "", "stderr": "", "outputTruncated": False}
+    token = secrets.token_hex(32)
+    pipes = {name: os.pipe() for name in ("report", "stdout", "stderr", "supervisor")}
+    read_fds = {name: pair[0] for name, pair in pipes.items()}
+    write_fds = {name: pair[1] for name, pair in pipes.items()}
+    # The supervisor gets `timeout_sec` for the checker plus half of the grace
+    # period to kill and reap; past the whole grace period it counts as hung.
+    spec = {"argv": [f"/proc/self/fd/{binary_fd}", *args], "cwd": work_dir, "env": _CLEAN_ENV,
+            "stdout_fd": write_fds["stdout"], "stderr_fd": write_fds["stderr"],
+            "binary_fd": binary_fd, "timeout": timeout_sec,
+            "sweep": min(_SWEEP_BUDGET_SEC, grace_sec / 2)}
+    hard_deadline = time.monotonic() + timeout_sec + grace_sec
+    proc = None
+    try:
+        try:
+            proc = subprocess.Popen(
+                [sys.executable, "-I", "-S", "-c", _SUPERVISOR_SOURCE], stdin=subprocess.PIPE,
+                stdout=write_fds["report"], stderr=write_fds["supervisor"],
+                pass_fds=(binary_fd, write_fds["stdout"], write_fds["stderr"]),
+                close_fds=True, start_new_session=True, env=_CLEAN_ENV, cwd="/")
+        except OSError as error:
+            result["errors"].append(f"checker_supervision_unavailable:{error.strerror or 'spawn'}")
+            return result
+        finally:
+            for fd in write_fds.values():
+                os.close(fd)
+        with contextlib.suppress(OSError):
+            proc.stdin.write(token.encode("ascii") + b"\n" + json.dumps(spec).encode("ascii"))
+        with contextlib.suppress(OSError):
+            proc.stdin.close()
+        streams = {
+            "report": _Stream(read_fds["report"], SUPERVISOR_REPORT_CAP_BYTES),
+            "stdout": _Stream(read_fds["stdout"], OUTPUT_CAP_BYTES),
+            "stderr": _Stream(read_fds["stderr"], OUTPUT_CAP_BYTES),
+            "supervisor": _Stream(read_fds["supervisor"], SUPERVISOR_REPORT_CAP_BYTES),
+        }
+        failure = _drain(proc, streams, hard_deadline)
+        if failure is None:
+            try:
+                proc.wait(timeout=max(0.1, hard_deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                failure = "hard_deadline"
+        if failure == "hard_deadline":
+            _kill_process_tree(proc.pid)
+            result["errors"].append("checker_supervisor_failed:hard_deadline_exceeded")
+        elif failure == "pipes_held_open":
+            _kill_by_cwd(work_dir)
+            result["errors"].append("checker_supervisor_failed:output_pipes_held_open")
+        proc.wait()
+        result["stdout"] = bytes(streams["stdout"].data).decode("utf-8", "replace")
+        result["stderr"] = bytes(streams["stderr"].data).decode("utf-8", "replace")
+        result["outputTruncated"] = streams["stdout"].truncated or streams["stderr"].truncated
+        if failure is not None:
+            return result
+        report = None
+        if not streams["report"].truncated:
+            with contextlib.suppress(ValueError):
+                report = json.loads(bytes(streams["report"].data).decode("ascii"))
+        keys = {"token", "exit_code", "signal", "timed_out", "leftover_processes",
+                "killed_processes", "error"}
+        if (proc.returncode != 0 or type(report) is not dict or set(report) != keys
+                or type(report["token"]) is not str
+                or not hmac.compare_digest(report["token"], token)
+                or type(report["timed_out"]) is not bool
+                or type(report["leftover_processes"]) is not int
+                or type(report["killed_processes"]) is not int
+                or not (report["error"] is None or type(report["error"]) is str)
+                or any(not (report[k] is None or type(report[k]) is int) for k in ("exit_code", "signal"))):
+            _kill_by_cwd(work_dir)
+            result["errors"].append(
+                f"checker_supervisor_failed:no_authenticated_report(exit={proc.returncode})")
+            return result
+        if report["error"] == "checker_supervision_unavailable":
+            result["errors"].append("checker_supervision_unavailable")
+            return result
+        if report["error"] is not None:
+            result["errors"].append("checker_" + report["error"][:200])
+            return result
+        result["killedProcesses"] = report["killed_processes"]
+        result["exitCode"], result["signal"] = report["exit_code"], report["signal"]
+        result["timedOut"] = report["timed_out"]
+        if report["leftover_processes"] != 0:
+            result["errors"].append(
+                f"checker_supervisor_failed:leftover_processes={report['leftover_processes']}")
+        elif report["timed_out"]:
+            result["errors"].append("checker_timed_out")
+        return result
+    finally:
+        if proc is not None and proc.poll() is None:
+            _kill_process_tree(proc.pid)
+            proc.wait()
+        for fd in read_fds.values():
+            os.close(fd)
+
+
+def _make_removable(root: str) -> None:
+    """Give the owner back `rwx` on every directory under `root` (never
+    following symlinks) so that a read-only snapshot can be deleted."""
+    with contextlib.suppress(OSError):
+        os.chmod(root, 0o700)
+    for directory, names, _files in os.walk(root, followlinks=False):
+        for name in names:
+            path = os.path.join(directory, name)
+            with contextlib.suppress(OSError):
+                if not os.path.islink(path):
+                    os.chmod(path, 0o700)
+
+
+class _ReadOnlyDir:
+    """A `0o500` `TemporaryDirectory` holding exactly one `0o400` file."""
+
+    def __init__(self, prefix: str, filename: str, data: bytes):
+        self._tmp = tempfile.TemporaryDirectory(prefix=prefix)
+        self.dir = self._tmp.name
+        self.path = os.path.join(self.dir, filename)
+        self.filename = filename
+        self.sha256 = hashlib.sha256(data).hexdigest()
+        try:
+            fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            try:
+                _write_all(fd, data)
+                os.fchmod(fd, 0o400)
+                st = os.fstat(fd)
+            finally:
+                os.close(fd)
+            os.chmod(self.dir, 0o500)
+            dir_st = os.lstat(self.dir)
+        except BaseException:
+            self.close()
+            raise
+        self.file_id = (st.st_dev, st.st_ino)
+        self.dir_id = (dir_st.st_dev, dir_st.st_ino)
+
+    def problems(self) -> list[str]:
+        """Symlink-free integrity check; empty when the directory is intact."""
+        found = []
+        try:
+            dir_st = os.lstat(self.dir)
+            if not stat.S_ISDIR(dir_st.st_mode) or (dir_st.st_dev, dir_st.st_ino) != self.dir_id:
+                return ["directory_replaced"]
+            if stat.S_IMODE(dir_st.st_mode) != 0o500:
+                found.append(f"directory_mode={stat.S_IMODE(dir_st.st_mode):o}")
+            file_st = os.lstat(self.path)
+            if not stat.S_ISREG(file_st.st_mode) or (file_st.st_dev, file_st.st_ino) != self.file_id:
+                return found + ["file_replaced"]
+            if stat.S_IMODE(file_st.st_mode) != 0o400:
+                found.append(f"file_mode={stat.S_IMODE(file_st.st_mode):o}")
+            if file_st.st_nlink != 1:
+                found.append(f"file_nlink={file_st.st_nlink}")
+            # Reading needs the owner bits a checker may have cleared.
+            if not found:
+                if sorted(os.listdir(self.dir)) != [self.filename]:
+                    found.append("directory_entries_changed")
+                fd = os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                try:
+                    opened = os.fstat(fd)
+                    if (opened.st_dev, opened.st_ino) != self.file_id or _sha256_fd(fd) != self.sha256:
+                        found.append("file_content_changed")
+                finally:
+                    os.close(fd)
+        except OSError as error:
+            found.append(f"unreadable:{error.strerror}")
+        return found
+
+    def close(self) -> None:
+        _make_removable(self.dir)
+        with contextlib.suppress(OSError):
+            self._tmp.cleanup()
+
+
+class _PinnedBinary:
+    """One roster entry: a descriptor opened once, its digest and its mode."""
+
+    def __init__(self, name: str, kind: str, path: str, pinned_sha256: str):
+        self.name, self.kind, self.path, self.pinned_sha256 = name, kind, path, pinned_sha256
+        self.fd, st = _open_pinned(path, binary=True)
+        self.mode = stat.S_IMODE(st.st_mode)
+        self.sha256 = _sha256_fd(self.fd)
+
+    def changed(self) -> str | None:
+        """Why the pinned inode no longer is what was verified, or `None`."""
+        st = os.fstat(self.fd)
+        if not stat.S_ISREG(st.st_mode):
+            return "not_regular"
+        if stat.S_IMODE(st.st_mode) != self.mode or not st.st_mode & 0o111:
+            return f"mode={stat.S_IMODE(st.st_mode):o}"
+        if _sha256_fd(self.fd) != self.sha256:
+            return "content"
+        return None
+
+    def close(self) -> None:
+        with contextlib.suppress(OSError):
+            os.close(self.fd)
+
+
+def _checker_args(kind: str, export: str, config: str | None) -> list[str]:
+    if kind == "con-ron":
+        return ["--verified", export]
+    if kind == "con-leche":
+        return [export]
+    if kind == "leanchecker-paranoid":
+        return ["--silent", "--from-export", export]
+    return [config]  # nanoda_bin takes only its configuration file.
+
+
+def _positive_finite(value, name: str) -> float:
+    if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{name} must be a positive finite number, got {value!r}")
+    return float(value)
+
+
+def run_quorum(export_path, checkers, *, required_kinds=None, allow_unsafe: bool = False,
+               timeout_sec=DEFAULT_TIMEOUT_SEC, permitted_axioms=DEFAULT_PERMITTED_AXIOMS,
+               supervisor_grace_sec=DEFAULT_SUPERVISOR_GRACE_SEC) -> dict:
+    """Validate an export, then require every checker of the roster to accept it.
+
+    `checkers` is a list of `{"name", "kind", "path", "sha256"}`: a canonical
+    path to a regular executable and the lowercase SHA-256 it must have.
+    `required_kinds` defaults to `DEFAULT_REQUIRED_KINDS`; an explicit override
+    is recorded in the report. The report's `"accepted"` is true only when the
+    export is valid, the roster is admissible, and every checker exits 0
+    without any containment or integrity error. Policy rejections are
+    reported, not raised; `ValueError` is reserved for a bad `timeout_sec`.
+    """
+    timeout = _positive_finite(timeout_sec, "timeout_sec")
+    grace = _positive_finite(supervisor_grace_sec, "supervisor_grace_sec")
+    overridden = required_kinds is not None
+    report = {
+        "accepted": False,
+        "errors": [],
+        "export": export_path if isinstance(export_path, str) else repr(export_path),
+        "exportSha256": None,
+        "validation": None,
+        "requiredKinds": list(DEFAULT_REQUIRED_KINDS),
+        "requiredKindsOverridden": overridden,
+        "allowUnsafe": bool(allow_unsafe),
+        "timeoutSec": timeout,
+        "checkersRun": 0,
+        "checkers": [],
+    }
+    errors = report["errors"]
+
+    # 1. The export: one read of a canonical regular file, then validation of
+    #    exactly those bytes. An invalid export runs no checker.
+    try:
+        data = _read_export(export_path)
+    except QuorumError as error:
+        errors.append(f"export_rejected:{error.code}")
+        return report
+    validation = validate_ndjson_bytes(data, allow_unsafe=allow_unsafe)
+    report["validation"], report["exportSha256"] = validation, validation["sha256"]
+    if not validation["ok"]:
+        errors.append("export_validation_failed")
+        return report
+
+    # 2. The roster: known, distinct kinds and names, and independent binaries.
+    if overridden:
+        if (type(required_kinds) not in (list, tuple) or not required_kinds
+                or any(k not in KNOWN_KINDS for k in required_kinds)
+                or len(set(required_kinds)) != len(required_kinds)):
+            errors.append("invalid_required_kinds")
+            return report
+        report["requiredKinds"] = list(required_kinds)
+    if (type(permitted_axioms) not in (list, tuple)
+            or any(type(a) is not str or not a for a in permitted_axioms)):
+        errors.append("invalid_permitted_axioms")
+        return report
+    if type(checkers) not in (list, tuple):
+        errors.append("malformed_checker_roster")
+        return report
+    names, kinds = set(), set()
+    for position, entry in enumerate(checkers):
+        if (type(entry) is not dict or set(entry) != {"name", "kind", "path", "sha256"}
+                or any(type(v) is not str for v in entry.values())):
+            errors.append(f"malformed_checker_entry:{position}")
+            continue
+        if not entry["name"]:
+            errors.append(f"empty_checker_name:{position}")
+        elif entry["name"] in names:
+            errors.append(f"duplicate_checker_name:{entry['name'][:64]}")
+        names.add(entry["name"])
+        if entry["kind"] not in KNOWN_KINDS:
+            errors.append(f"unknown_checker_kind:{entry['kind'][:64]}")
+        elif entry["kind"] in kinds:
+            errors.append(f"duplicate_checker_kind:{entry['kind']}")
+        kinds.add(entry["kind"])
+        if not _SHA256_RE.fullmatch(entry["sha256"]):
+            errors.append(f"invalid_checker_sha256:{entry['name'][:64]}")
+    for kind in report["requiredKinds"]:
+        if kind not in kinds:
+            errors.append(f"missing_required_checker:{kind}")
+    if errors:
+        return report
+
+    with contextlib.ExitStack() as stack:
+        roster: list[_PinnedBinary] = []
+        for entry in checkers:
+            try:
+                pinned = _PinnedBinary(entry["name"], entry["kind"], entry["path"], entry["sha256"])
+            except QuorumError as error:
+                errors.append(f"checker_binary_rejected:{entry['name'][:64]}:{error.code}")
+                continue
+            stack.callback(pinned.close)
+            roster.append(pinned)
+            if pinned.sha256 != pinned.pinned_sha256:
+                errors.append(f"checker_binary_sha256_mismatch:{pinned.name[:64]}")
+        by_digest: dict[str, str] = {}
+        for pinned in roster:
+            if pinned.sha256 in by_digest:
+                errors.append(f"duplicate_checker_binary:{by_digest[pinned.sha256][:64]},{pinned.name[:64]}")
+            by_digest.setdefault(pinned.sha256, pinned.name)
+        if errors:
+            return report
+
+        # 3. One read-only snapshot of the validated bytes for every checker.
+        snapshot = _ReadOnlyDir("anneal-quorum-snap-", "export.ndjson", data)
+        snapshots = [snapshot]
+        stack.callback(lambda: [s.close() for s in snapshots])
+        uncontained = None
+        modified: set[str] = set()
+        for pinned in roster:
+            entry_report = {
+                "name": pinned.name, "kind": pinned.kind, "path": pinned.path,
+                "sha256": pinned.sha256, "ran": False, "accepted": False, "errors": [],
+                "exitCode": None, "signal": None, "timedOut": False, "killedProcesses": 0,
+                "outputTruncated": False, "stdout": "", "stderr": "", "diagnosticHints": [],
+            }
+            report["checkers"].append(entry_report)
+            if uncontained is not None:
+                entry_report["errors"].append(f"quorum_aborted_uncontained_checker:{uncontained[:64]}")
+                continue
+            # Immediately before executing: the pinned inode must still be the
+            # verified one (an earlier checker may have rewritten or chmod-ed it).
+            drift = pinned.changed()
+            if drift is not None:
+                entry_report["errors"].append(f"checker_binary_modified_since_verification:{drift}")
+                continue
+            with contextlib.ExitStack() as run:
+                work_dir = run.enter_context(tempfile.TemporaryDirectory(prefix="anneal-quorum-work-"))
+                run.callback(_make_removable, work_dir)
+                config = None
+                if pinned.kind == "nanoda_bin":
+                    settings = {
+                        "export_file_path": snapshot.path, "use_stdin": False, "num_threads": 1,
+                        "permitted_axioms": list(permitted_axioms),
+                        "unpermitted_axiom_hard_error": True,
+                        "nat_extension": True, "string_extension": True,
+                        "print_success_message": True,
+                    }
+                    config_dir = _ReadOnlyDir("anneal-quorum-conf-", "config.json",
+                                              json.dumps(settings, indent=2).encode("utf-8"))
+                    run.callback(config_dir.close)
+                    config = config_dir.path
+                entry_report["ran"] = True
+                report["checkersRun"] += 1
+                outcome = _run_supervised(pinned.fd, _checker_args(pinned.kind, snapshot.path, config),
+                                          work_dir, timeout, grace)
+                entry_report["errors"].extend(outcome.pop("errors"))
+                entry_report.update(outcome)
+                # Immediately after it exits: whatever changed, this checker
+                # was the only one running. A modified binary is charged once;
+                # its own pre-execution check then refuses to run it.
+                for other in roster:
+                    drift = None if other.name in modified else other.changed()
+                    if drift is not None:
+                        modified.add(other.name)
+                        entry_report["errors"].append(
+                            f"checker_modified_quorum_binaries:{other.name[:64]}:{drift}")
+                # The snapshot is judged before the working directory is
+                # removed: a hard link parked there still counts in `st_nlink`.
+                damage = snapshot.problems()
+                if damage:
+                    entry_report["errors"].append("checker_tampered_snapshot:" + ",".join(damage)[:200])
+                    snapshot = _ReadOnlyDir("anneal-quorum-snap-", "export.ndjson", data)
+                    snapshots.append(snapshot)
+            if any(e.startswith("checker_supervisor_failed:") for e in entry_report["errors"]):
+                uncontained = pinned.name
+            rejected = entry_report["exitCode"] != 0
+            entry_report["accepted"] = not entry_report["errors"] and not rejected
+            if rejected and entry_report["ran"]:
+                hint = classify_omega_comparator_divergence(
+                    entry_report["stderr"] + "\n" + entry_report["stdout"])
+                if hint is not None:
+                    entry_report["diagnosticHints"].append(hint)
+        report["accepted"] = bool(roster) and all(c["accepted"] for c in report["checkers"])
+    return report
+
+
+_REQUEST_KEYS = {"export", "checkers", "requiredKinds", "allowUnsafe", "timeoutSec",
+                 "permittedAxioms", "supervisorGraceSec"}
+
+
+def run_quorum_request(request) -> dict:
+    """`run_quorum` for a JSON request object:
+    `{"export", "checkers", "requiredKinds"?, "allowUnsafe"?, "timeoutSec"?,
+    "permittedAxioms"?, "supervisorGraceSec"?}`. A request of the wrong shape
+    raises `QuorumRequestError`; everything else is a reported rejection."""
+    if type(request) is not dict or not {"export", "checkers"} <= set(request):
+        raise QuorumRequestError("a quorum request is an object with `export` and `checkers`")
+    unknown = sorted(set(request) - _REQUEST_KEYS)
+    if unknown:
+        raise QuorumRequestError(f"unknown quorum request field {unknown[0]!r}")
+    if type(request["export"]) is not str:
+        raise QuorumRequestError("quorum request field `export` must be a string")
+    if type(request["checkers"]) is not list:
+        raise QuorumRequestError("quorum request field `checkers` must be an array")
+    if type(request.get("allowUnsafe", False)) is not bool:
+        raise QuorumRequestError("quorum request field `allowUnsafe` must be a boolean")
+    for key in ("requiredKinds", "permittedAxioms"):
+        if key in request and (type(request[key]) is not list
+                               or any(type(v) is not str for v in request[key])):
+            raise QuorumRequestError(f"quorum request field `{key}` must be an array of strings")
+    options = {}
+    if "requiredKinds" in request:
+        options["required_kinds"] = request["requiredKinds"]
+    if "permittedAxioms" in request:
+        options["permitted_axioms"] = request["permittedAxioms"]
+    if "timeoutSec" in request:
+        options["timeout_sec"] = request["timeoutSec"]
+    if "supervisorGraceSec" in request:
+        options["supervisor_grace_sec"] = request["supervisorGraceSec"]
+    try:
+        return run_quorum(request["export"], request["checkers"],
+                          allow_unsafe=request.get("allowUnsafe", False), **options)
+    except ValueError as error:
+        raise QuorumRequestError(str(error)) from error
+
+
+def load_request(path) -> dict:
+    """Read a request file as strict JSON (no duplicate keys, no non-finite
+    numbers); raises `QuorumRequestError`."""
+    try:
+        with open(path, "rb") as handle:
+            raw = handle.read(1 << 24)
+        return json.loads(raw.decode("utf-8", "strict"), object_pairs_hook=_strict_object,
+                          parse_constant=_reject_constant)
+    except (OSError, ValueError, _Reject, RecursionError) as error:
+        raise QuorumRequestError(f"cannot read quorum request: {error}") from error
+
+
+# --------------------------------------------------------------------------
+# Built-in self-test
+# --------------------------------------------------------------------------
+
+def _encode(records) -> bytes:
+    """Serialize records the way `lean4export` does; `bytes` entries are raw lines."""
+    return b"".join(
+        (r if isinstance(r, bytes) else
+         json.dumps(r, separators=(",", ":"), ensure_ascii=False).encode("utf-8")) + b"\n"
+        for r in records)
+
+
+class _ExportBuilder:
+    """Builds a small well-formed export; `labels` maps a label to its record."""
+
+    def __init__(self):
+        self.records: list = [{"meta": {
+            "exporter": {"name": "lean4export", "version": "3.1.0"},
+            "lean": {"githash": "0000000", "version": "4.34.1"},
+            "format": {"version": "3.1.0"}}}]
+        self.names: dict[tuple, int] = {(): 0}
+        self.levels, self.exprs = 1, 0
+        self.labels: dict[str, int] = {}
+
+    def name(self, *parts) -> int:
+        key: tuple = ()
+        for part in parts:
+            parent = self.names[key]
+            key += (part,)
+            if key not in self.names:
+                self.names[key] = len(self.names)
+                body = ({"num": {"pre": parent, "i": part}} if isinstance(part, int)
+                        else {"str": {"pre": parent, "str": part}})
+                self.records.append({**body, "in": self.names[key]})
+        return self.names[key]
+
+    def level(self, ctor: str, body) -> int:
+        self.records.append({ctor: body, "il": self.levels})
+        self.levels += 1
+        return self.levels - 1
+
+    def expr(self, ctor: str, body) -> int:
+        self.records.append({ctor: body, "ie": self.exprs})
+        self.exprs += 1
+        return self.exprs - 1
+
+    def raw_expr(self, line: bytes) -> int:
+        self.records.append(line.replace(b"@", str(self.exprs).encode("ascii")))
+        self.exprs += 1
+        return self.exprs - 1
+
+    def decl(self, label: str, kind: str, body) -> None:
+        self.labels[label] = len(self.records)
+        self.records.append({kind: body})
+
+
+def _ind(name, lps, ty, params, indices, peers, ctors, nested=0, rec=False, reflexive=False,
+         unsafe=False) -> dict:
+    return {"name": name, "levelParams": lps, "type": ty, "numParams": params,
+            "numIndices": indices, "all": peers, "ctors": ctors, "numNested": nested,
+            "isRec": rec, "isUnsafe": unsafe, "isReflexive": reflexive}
+
+
+def _ctor(name, lps, ty, induct, cidx, params, fields, unsafe=False) -> dict:
+    return {"name": name, "levelParams": lps, "type": ty, "induct": induct, "cidx": cidx,
+            "numParams": params, "numFields": fields, "isUnsafe": unsafe}
+
+
+def _rec(name, lps, ty, peers, params, indices, motives, minors, rules, k=False,
+         unsafe=False) -> dict:
+    return {"name": name, "levelParams": lps, "type": ty, "all": peers, "numParams": params,
+            "numIndices": indices, "numMotives": motives, "numMinors": minors,
+            "rules": [{"ctor": c, "nfields": n, "rhs": ty} for c, n in rules],
+            "k": k, "isUnsafe": unsafe}
+
+
+def _valid_export() -> _ExportBuilder:
+    b = _ExportBuilder()
+    u = b.name("u")
+    lu = b.level("param", u)
+    l1 = b.level("succ", 0)
+    b.level("max", [l1, lu])
+    b.level("imax", [0, lu])
+    prop, type0 = b.expr("sort", 0), b.expr("sort", l1)
+    nat, zero, succ, nat_rec = (b.name("Nat"), b.name("Nat", "zero"), b.name("Nat", "succ"),
+                                b.name("Nat", "rec"))
+    nat_c = b.expr("const", {"name": nat, "us": []})
+    # Binder names may be anonymous (id 0); nothing else may.
+    arrow = b.expr("forallE", {"name": 0, "type": nat_c, "body": nat_c, "binderInfo": "default"})
+    b.decl("nat", "inductive", {
+        "types": [_ind(nat, [], type0, 0, 0, [nat], [zero, succ], rec=True)],
+        "ctors": [_ctor(zero, [], nat_c, nat, 0, 0, 0), _ctor(succ, [], arrow, nat, 1, 0, 1)],
+        "recs": [_rec(nat_rec, [u], type0, [nat], 0, 0, 1, 2, [(zero, 0), (succ, 1)])]})
+    x = b.name("x")
+    var = b.expr("bvar", 0)
+    ident = b.expr("lam", {"name": x, "type": nat_c, "body": var, "binderInfo": "instImplicit"})
+    lit = b.expr("natVal", "18446744073709551616")
+    b.expr("bvar", MAX_ID)
+    b.expr("app", {"fn": ident, "arg": lit})
+    b.expr("letE", {"name": 0, "type": nat_c, "value": lit, "body": var, "nondep": False})
+    b.expr("proj", {"typeName": nat, "idx": 0, "struct": lit})
+    b.expr("mdata", {"expr": lit, "data": {"note": "value"}})
+    # U+2028, U+2029 and U+0085 are ordinary string content, not line breaks.
+    b.expr("strVal", "line\u2028separator\u2029and\u0085nel")
+    # A UTF-16 surrogate pair and an escaped backslash before `ud800` are fine.
+    b.raw_expr(b'{"strVal":"\\ud83d\\ude00 \\\\ud800","ie":@}')
+    b.name("_private", "Mod", 0, "helper")
+    f, g, absent = b.name("f"), b.name("g"), b.name("absentPeer")
+    b.decl("f", "def", {"name": f, "levelParams": [u], "type": arrow, "value": ident,
+                        "hints": {"regular": MAX_UINT32}, "safety": "safe", "all": [f, g]})
+    b.decl("g", "def", {"name": g, "levelParams": [u], "type": arrow, "value": ident,
+                        "hints": "abbrev", "safety": "safe", "all": [f, g]})
+    h = b.name("h")
+    # A mutual peer that the (partial) export does not contain is permitted.
+    b.decl("h", "def", {"name": h, "levelParams": [], "type": nat_c, "value": lit,
+                        "hints": "opaque", "safety": "safe", "all": [h, absent]})
+    thm, opq, axm = b.name("thm"), b.name("opq"), b.name("axm")
+    b.decl("thm", "thm", {"name": thm, "levelParams": [], "type": prop, "value": lit, "all": [thm]})
+    b.decl("opq", "opaque", {"name": opq, "levelParams": [], "type": nat_c, "value": lit,
+                             "isUnsafe": False, "all": [opq]})
+    b.decl("axm", "axiom", {"name": axm, "levelParams": [], "type": prop, "isUnsafe": False})
+    for kind, path in (("type", ("Quot",)), ("ctor", ("Quot", "mk")), ("lift", ("Quot", "lift")),
+                       ("ind", ("Quot", "ind"))):
+        b.decl("quot_" + kind, "quot", {"name": b.name(*path), "levelParams": [u], "type": type0,
+                                        "kind": kind})
+    a, bb = b.name("A"), b.name("B")
+    a_mk, b_mk = b.name("A", "mk"), b.name("B", "mk")
+    a_rec, b_rec = b.name("A", "rec"), b.name("B", "rec")
+    b.decl("mutual", "inductive", {
+        "types": [_ind(a, [], type0, 0, 0, [a, bb], [a_mk], rec=True),
+                  _ind(bb, [], type0, 0, 0, [a, bb], [b_mk], rec=True)],
+        "ctors": [_ctor(a_mk, [], arrow, a, 0, 0, 1), _ctor(b_mk, [], arrow, bb, 0, 0, 1)],
+        # Recursors may appear in any order.
+        "recs": [_rec(b_rec, [u], type0, [a, bb], 0, 0, 2, 2, [(b_mk, 1)]),
+                 _rec(a_rec, [u], type0, [a, bb], 0, 0, 2, 2, [(a_mk, 1)])]})
+    tree, node = b.name("Tree"), b.name("Tree", "node")
+    tree_rec, tree_rec1 = b.name("Tree", "rec"), b.name("Tree", "rec_1")
+    nil, cons = b.name("List", "nil"), b.name("List", "cons")
+    b.decl("nested", "inductive", {
+        "types": [_ind(tree, [], type0, 0, 0, [tree], [node], nested=1, rec=True)],
+        "ctors": [_ctor(node, [], arrow, tree, 0, 0, 1)],
+        "recs": [_rec(tree_rec1, [u], type0, [tree], 0, 0, 2, 3, [(nil, 0), (cons, 2)]),
+                 _rec(tree_rec, [u], type0, [tree], 0, 0, 2, 3, [(node, 1)])]})
+    unit, star, unit_rec = b.name("TrueLike"), b.name("TrueLike", "intro"), b.name("TrueLike", "rec")
+    b.decl("klike", "inductive", {
+        "types": [_ind(unit, [], prop, 0, 0, [unit], [star])],
+        "ctors": [_ctor(star, [], prop, unit, 0, 0, 0)],
+        # A recursor that only eliminates into `Prop` has no motive universe.
+        "recs": [_rec(unit_rec, [], prop, [unit], 0, 0, 1, 1, [(star, 0)], k=True)]})
+    return b
+
+
+class _SelfTest:
+    def __init__(self):
+        self.checks = 0
+
+    def check(self, condition, label: str, detail="") -> None:
+        self.checks += 1
+        if not condition:
+            raise AssertionError(f"{label}: {detail}"[:2000])
+
+    def rejects(self, label: str, data: bytes, *codes: str, allow_unsafe: bool = False) -> None:
+        result = validate_ndjson_bytes(data, allow_unsafe=allow_unsafe)
+        found = {e["code"] for e in result["errors"]}
+        self.check(not result["ok"] and set(codes) <= found, label, f"wanted {codes}, got {sorted(found)}")
+
+    def accepts(self, label: str, data: bytes, allow_unsafe: bool = False) -> None:
+        result = validate_ndjson_bytes(data, allow_unsafe=allow_unsafe)
+        self.check(result["ok"], label, result["errors"][:3])
+
+
+def _self_test_ndjson(t: _SelfTest) -> None:
+    base = _valid_export()
+    good = _encode(base.records)
+    t.accepts("valid export", good)
+    summary = validate_ndjson_bytes(good)
+    t.check(summary["formatVersion"] == "3.1.0" and summary["declarations"] == 27, "export summary", summary)
+
+    def edited(label: str, edit) -> bytes:
+        """A copy of the valid export with one labelled declaration edited."""
+        records = copy.deepcopy(base.records)
+        (body,) = records[base.labels[label]].values()
+        edit(body)
+        return _encode(records)
+
+    def appended(*lines: bytes) -> bytes:
+        return good + b"".join(line + b"\n" for line in lines)
+
+    def setter(path: str, value):
+        """`setter("types.0.numParams", 1)` assigns inside a declaration body."""
+        def edit(body):
+            *parents, last = path.split(".")
+            for part in parents:
+                body = body[int(part) if part.isdigit() else part]
+            if value is _MISSING:
+                del body[int(last) if last.isdigit() else last]
+            else:
+                body[int(last) if last.isdigit() else last] = value
+        return edit
+
+    next_name, next_expr = len(base.names), base.exprs
+
+    def name_line(text: bytes) -> bytes:
+        return b'{"in":%d,"str":{"pre":0,"str":%s}}' % (next_name, text)
+
+    # Raw bytes come first: BOM, NUL, CR, blank lines, the final LF.
+    t.rejects("UTF-8 BOM", b"\xef\xbb\xbf" + good, "utf8_bom")
+    t.rejects("NUL byte", good.replace(b"Nat", b"N\x00t", 1), "nul_byte")
+    t.rejects("CRLF line endings", good.replace(b"\n", b"\r\n"), "carriage_return")
+    t.rejects("blank line", good.replace(b"\n", b"\n\n", 1), "blank_line")
+    t.rejects("missing final LF", good[:-1], "missing_trailing_newline")
+    t.rejects("empty export", b"", "empty_export")
+    t.rejects("UTF-8-encoded surrogate", appended(name_line(b'"\xed\xa0\x80"')), "utf8_encoded_surrogate")
+    t.rejects("CESU-8 surrogate pair", appended(name_line(b'"\xed\xa0\xbd\xed\xb8\x80"')),
+              "utf8_encoded_surrogate")
+    t.rejects("overlong UTF-8", appended(name_line(b'"\xc0\xaf"')), "invalid_utf8")
+    t.rejects("invalid UTF-8", appended(name_line(b'"\xff"')), "invalid_utf8")
+    t.check(len(good.split(b"\n")) == len(base.records) + 1 and len(good.decode().splitlines()) > len(base.records),
+            "records are split on LF only", "U+2028/U+2029/U+0085 fixture is not live")
+
+    # `con-leche#639` (`ac08fb47`): surrogate escapes, scanned before `json.loads`.
+    for label, text, code in (
+            ("lone high surrogate", b'"\\ud800"', "lone_high_surrogate_escape"),
+            ("lone high surrogate (upper bound)", b'"\\uDBFF"', "lone_high_surrogate_escape"),
+            ("lone low surrogate", b'"\\udc00"', "lone_low_surrogate_escape"),
+            ("reversed surrogate pair", b'"\\ude00\\ud83d"', "lone_low_surrogate_escape"),
+            ("high surrogate + non-surrogate", b'"\\ud800\\u0041"', "lone_high_surrogate_escape"),
+            ("high surrogate + high surrogate", b'"\\ud800\\ud800"', "lone_high_surrogate_escape"),
+            ("truncated second escape", b'"\\ud83d\\ude0"', "truncated_unicode_escape"),
+            ("truncated escape", b'"\\ud8"', "truncated_unicode_escape"),
+            ("escaped backslash then lone surrogate", b'"\\\\\\ud800"', "lone_high_surrogate_escape")):
+        t.rejects(label, appended(name_line(text)), code)
+    t.rejects("lone surrogate in an object key",
+              appended(b'{"ie":%d,"mdata":{"expr":0,"data":{"\\ud800":"v"}}}' % next_expr),
+              "lone_high_surrogate_escape")
+    t.rejects("lone surrogate in a nested value",
+              appended(b'{"ie":%d,"mdata":{"expr":0,"data":{"k":"\\udfff"}}}' % next_expr),
+              "lone_low_surrogate_escape")
+    t.accepts("valid surrogate pair as a name", appended(name_line(b'"\\ud83d\\ude00"')))
+    t.accepts("escaped backslash before ud800", appended(name_line(b'"\\\\ud800"')))
+    t.rejects("escaped NUL in a name", appended(name_line(b'"a\\u0000b"')), "nul_in_name")
+
+    # Strict JSON (`nanoda_lib#96`): duplicate keys at any depth, numbers.
+    t.rejects("duplicate key", appended(b'{"in":%d,"in":%d,"str":{"pre":0,"str":"dup"}}' % (next_name, next_name)),
+              "duplicate_key")
+    t.rejects("duplicate nested key", appended(b'{"in":%d,"str":{"pre":0,"pre":0,"str":"dup"}}' % next_name),
+              "duplicate_key")
+    t.rejects("duplicate key under an escaped spelling",
+              appended(b'{"in":%d,"str":{"pre":0,"str":"dup"},"\\u0069n":%d}' % (next_name, next_name)),
+              "duplicate_key")
+    for label, number, code in (
+            ("NaN", b"NaN", "non_finite_number"), ("Infinity", b"Infinity", "non_finite_number"),
+            ("-Infinity", b"-Infinity", "non_finite_number"), ("float", b"1.0", "non_integer_number"),
+            ("exponent", b"1e2", "non_integer_number"), ("negative", b"-1", "negative_integer"),
+            ("negative zero", b"-0", "negative_integer"),
+            ("id above 2^63 - 1", b"9223372036854775808", "integer_out_of_range"),
+            ("huge integer", b"1" * 5000, "integer_out_of_range"),
+            ("leading zero", b"01", "invalid_json")):
+        t.rejects(label, appended(b'{"ie":%d,"bvar":%s}' % (next_expr, number)), code)
+    valid_line = b'{"ie":%d,"bvar":1}' % next_expr
+    t.accepts("plain record", appended(valid_line))
+    t.rejects("leading whitespace", appended(b" " + valid_line), "not_a_bare_object")
+    t.rejects("trailing whitespace", appended(valid_line + b" "), "not_a_bare_object")
+    t.rejects("trailing token", appended(valid_line + b"{}"), "invalid_json")
+    t.rejects("trailing garbage", appended(valid_line + b"x"), "not_a_bare_object")
+    t.rejects("top-level array", appended(b"[1]"), "not_a_bare_object")
+    t.rejects("nesting depth", appended(
+        b'{"ie":%d,"mdata":{"expr":0,"data":{"k":%s1%s}}}' % (next_expr, b"[" * 9, b"]" * 9)),
+        "nesting_too_deep")
+    t.rejects("unbounded nesting", appended(b'{"ie":%d,"bvar":%s1%s}' % (next_expr, b"[" * 100000, b"]" * 100000)),
+              "nesting_too_deep")
+
+    # Framing: exactly one `meta` header, first, with a 3.x.y format version.
+    t.rejects("first record is not meta", _encode(base.records[1:]), "first_record_not_meta")
+    t.rejects("second meta header", good + _encode(base.records[:1]), "duplicate_meta")
+    for version in ("2.0.0", "3.1", "3.01.0", "4.0.0", "3.1.0-rc1", ""):
+        records = copy.deepcopy(base.records)
+        records[0]["meta"]["format"]["version"] = version
+        t.rejects(f"format version {version!r}", _encode(records), "unsupported_format_version")
+    records = copy.deepcopy(base.records)
+    records[0]["meta"]["extra"] = {}
+    t.rejects("meta with an extra key", _encode(records), "unexpected_key")
+    records = copy.deepcopy(base.records)
+    records[0]["meta"]["format"]["version"] = "3.0.7"
+    t.accepts("format version 3.0.7", _encode(records))
+
+    # One record is exactly one kind with exactly its keys (`nanoda_lib#96`).
+    records = copy.deepcopy(base.records)
+    records[base.labels["f"]]["thm"] = copy.deepcopy(records[base.labels["thm"]]["thm"])
+    t.rejects("dual-kind record (def + thm)", _encode(records), "multiple_record_kinds")
+    records = copy.deepcopy(base.records)
+    records[base.labels["f"]]["in"] = 99
+    t.rejects("dual-kind record (def + in)", _encode(records), "multiple_record_kinds")
+    t.rejects("unknown record kind", appended(b'{"ctor":{}}'), "unknown_record_kind")
+    t.rejects("primitive with two constructors", appended(b'{"ie":%d,"bvar":0,"sort":0}' % next_expr),
+              "bad_primitive_shape")
+    t.rejects("extra key", edited("f", setter("extra", 1)), "unexpected_key")
+    t.rejects("missing key", edited("f", setter("value", _MISSING)), "missing_key")
+    t.rejects("bool for int", edited("nat", setter("types.0.numParams", True)), "wrong_type")
+    t.rejects("bool for cidx", edited("nat", setter("ctors.0.cidx", False)), "wrong_type")
+    t.rejects("int for bool", edited("nat", setter("types.0.isRec", 1)), "wrong_type")
+    t.rejects("int for isUnsafe", edited("axm", setter("isUnsafe", 0)), "wrong_type")
+    t.rejects("string for id", edited("f", setter("type", "0")), "wrong_type")
+    t.rejects("unknown binderInfo", appended(
+        b'{"ie":%d,"lam":{"name":0,"type":0,"body":0,"binderInfo":"explicit"}}' % next_expr),
+        "unknown_binder_info")
+    t.rejects("unknown hints", edited("f", setter("hints", "regular")), "unknown_hints")
+    t.rejects("hints with extra key", edited("f", setter("hints", {"regular": 1, "x": 1})), "unknown_hints")
+    t.rejects("hints.regular above UInt32", edited("f", setter("hints", {"regular": MAX_UINT32 + 1})),
+              "hints_regular_out_of_range")
+    t.rejects("unknown safety", edited("f", setter("safety", "total")), "unknown_safety")
+    t.rejects("unknown quot kind", edited("quot_ind", setter("kind", "rec")), "unknown_quot_kind")
+    for text in (b'"01"', b'"-1"', b'"1 "', b'""', b'"\xd9\xa1\xd9\xa2"', b'"0x10"', b"5"):
+        t.rejects(f"natVal {text!r}", appended(b'{"ie":%d,"natVal":%s}' % (next_expr, text)), "non_canonical_nat")
+    t.rejects("non-sequential id", appended(b'{"ie":%d,"bvar":0}' % (next_expr + 1)), "non_sequential_id")
+    t.rejects("redefined id", appended(b'{"ie":0,"bvar":0}'), "non_sequential_id")
+    t.rejects("dangling reference", appended(b'{"ie":%d,"app":{"fn":%d,"arg":0}}' % (next_expr, next_expr)),
+              "dangling_reference")
+
+    # Names and declarations are unique; the anonymous name is only a binder.
+    t.rejects("two ids for one name", appended(name_line(b'"Nat"')), "duplicate_name")
+    t.rejects("def reusing a constructor name", edited("h", setter("name", base.names[("Nat", "zero")])),
+              "duplicate_declaration")
+    t.rejects("axiom reusing a recursor name", edited("axm", setter("name", base.names[("Nat", "rec")])),
+              "duplicate_declaration")
+    t.rejects("anonymous declaration name", edited("thm", setter("name", 0)), "anonymous_name")
+    t.rejects("anonymous level parameter", edited("f", setter("levelParams", [0])), "anonymous_name")
+    t.rejects("anonymous entry in all", edited("f", setter("all", [base.names[("f",)], 0])), "anonymous_name")
+    t.rejects("anonymous il.param", appended(b'{"il":%d,"param":0}' % base.levels), "anonymous_name")
+    t.rejects("anonymous const name", appended(b'{"ie":%d,"const":{"name":0,"us":[]}}' % next_expr),
+              "anonymous_name")
+    t.rejects("anonymous proj typeName",
+              appended(b'{"ie":%d,"proj":{"typeName":0,"idx":0,"struct":0}}' % next_expr), "anonymous_name")
+    t.rejects("duplicate level parameter", edited("f", setter("levelParams", [1, 1])), "duplicate_name_in_list")
+
+    # `all` on definitions, theorems and opaques (`con-leche#640`, `b3998526`).
+    f_id, g_id, thm_id = base.names[("f",)], base.names[("g",)], base.names[("thm",)]
+    t.rejects("missing all is reported next to another error",
+              edited("f", lambda body: (body.pop("all"), body.update(safety="total"))),
+              "missing_key", "unknown_safety")
+    t.rejects("bad all is reported next to another error",
+              edited("f", lambda body: body.update(all="f", hints=7)), "wrong_type", "unknown_hints")
+    for label in ("thm", "opq"):
+        t.rejects(f"{label} without all", edited(label, setter("all", _MISSING)), "missing_key")
+    t.rejects("all omits the declaration", edited("f", setter("all", [g_id])), "decl_all_missing_self")
+    t.rejects("empty all", edited("thm", setter("all", [])), "decl_all_missing_self")
+    t.rejects("mutual peers disagree on all", edited("g", setter("all", [g_id, f_id])), "decl_all_peer_mismatch")
+    t.rejects("mutual peer of another kind", edited("f", setter("all", [f_id, thm_id])), "decl_all_kind_mismatch")
+    t.rejects("mutual peer is an inductive type", edited("h", setter("all", [base.names[("h",)], base.names[("Nat",)]])),
+              "decl_all_kind_mismatch")
+
+    # Inductive blocks (`con-leche#640`, `b3998526`, and beyond).
+    a_id, b_id = base.names[("A",)], base.names[("B",)]
+    t.rejects("type without all", edited("nat", setter("types.0.all", _MISSING)), "missing_key")
+    t.rejects("recursor without all", edited("nat", setter("recs.0.all", _MISSING)), "missing_key")
+    t.rejects("type all out of block order", edited("mutual", setter("types.1.all", [b_id, a_id])),
+              "inductive_all_mismatch")
+    t.rejects("recursor all differs", edited("mutual", setter("recs.0.all", [a_id])), "recursor_all_mismatch")
+    for field, value in (("levelParams", [1]), ("numParams", 1), ("numNested", 1), ("isRec", False),
+                         ("isReflexive", True)):
+        t.rejects(f"mutual types disagree on {field}", edited("mutual", setter(f"types.1.{field}", value)),
+                  "mutual_field_mismatch")
+    t.rejects("nested but not recursive", edited("nested", setter("types.0.isRec", False)),
+              "nested_or_reflexive_not_rec")
+    t.rejects("reflexive but not recursive",
+              edited("klike", lambda body: body["types"][0].update(isReflexive=True)),
+              "nested_or_reflexive_not_rec")
+    t.rejects("constructor at the wrong cidx", edited("nat", setter("ctors.1.cidx", 0)),
+              "constructor_cidx_mismatch")
+    t.rejects("constructor of another type", edited("mutual", setter("ctors.0.induct", b_id)),
+              "constructor_induct_mismatch")
+    t.rejects("constructor numParams", edited("nat", setter("ctors.0.numParams", 1)),
+              "constructor_num_params_mismatch")
+    t.rejects("constructor levelParams", edited("nat", setter("ctors.0.levelParams", [1])),
+              "constructor_level_params_mismatch")
+    t.rejects("constructor missing from the block", edited("nat", lambda body: body["ctors"].pop()),
+              "missing_constructor")
+    t.rejects("constructor listed by no type", edited("nat", lambda body: body["types"][0]["ctors"].pop()),
+              "orphan_constructor")
+    t.rejects("constructor listed by two types",
+              edited("mutual", lambda body: body["types"][1]["ctors"].append(body["types"][0]["ctors"][0])),
+              "constructor_claimed_twice")
+    t.rejects("no recursors", edited("nat", setter("recs", [])), "empty_inductive_recs")
+    t.rejects("no types", edited("nat", setter("types", [])), "empty_inductive_types")
+    t.rejects("too few recursors", edited("mutual", lambda body: body["recs"].pop()),
+              "rec_count_mismatch", "missing_primary_recursor")
+    t.rejects("nested block without its auxiliary recursor", edited("nested", lambda body: body["recs"].pop(0)),
+              "rec_count_mismatch")
+    t.rejects("recursor with a foreign name", edited("nat", setter("recs.0.name", base.names[("u",)])),
+              "bad_recursor_name")
+    t.rejects("auxiliary recursor index out of range",
+              edited("nested", setter("types.0.numNested", 0)), "bad_recursor_name", "rec_count_mismatch")
+    t.rejects("recursor twice", edited("mutual", lambda body: body["recs"][1].update(name=body["recs"][0]["name"])),
+              "duplicate_recursor")
+    t.rejects("recursor levelParams",
+              edited("nat", setter("recs.0.levelParams", [base.names[("u",)], base.names[("Nat",)]])),
+              "recursor_level_params_mismatch")
+    t.rejects("recursor numParams", edited("nat", setter("recs.0.numParams", 1)), "recursor_num_params_mismatch")
+    t.rejects("recursor numMotives", edited("mutual", setter("recs.0.numMotives", 1)),
+              "recursor_num_motives_mismatch")
+    t.rejects("recursor numMinors", edited("mutual", setter("recs.0.numMinors", 3)),
+              "recursor_num_minors_mismatch")
+    t.rejects("nested recursor numMinors below the block", edited("nested", setter("recs.1.numMinors", 0)),
+              "recursor_num_minors_mismatch")
+    t.rejects("primary recursor numIndices", edited("nat", setter("recs.0.numIndices", 1)),
+              "recursor_num_indices_mismatch")
+    t.rejects("rules out of constructor order", edited("nat", lambda body: body["recs"][0]["rules"].reverse()),
+              "recursor_rules_mismatch")
+    t.rejects("rule missing", edited("nat", lambda body: body["recs"][0]["rules"].pop()),
+              "recursor_rules_mismatch")
+    t.rejects("rule nfields", edited("nat", setter("recs.0.rules.1.nfields", 0)),
+              "recursor_rule_nfields_mismatch")
+    t.rejects("auxiliary recursor with a duplicate rule",
+              edited("nested", lambda body: body["recs"][0]["rules"].append(body["recs"][0]["rules"][0])),
+              "duplicate_rule_constructor")
+    t.rejects("k on a two-constructor type", edited("nat", setter("recs.0.k", True)), "invalid_k_flag")
+    t.rejects("k on a mutual block", edited("mutual", setter("recs.0.k", True)), "invalid_k_flag")
+    t.rejects("k with a constructor field", edited("klike", setter("ctors.0.numFields", 1)), "invalid_k_flag")
+
+    # Quotients: canonical names, each kind once.
+    t.rejects("quot kind under another name", edited("quot_ctor", setter("kind", "lift")),
+              "quot_name_mismatch", "duplicate_quot_kind")
+    t.rejects("forged quotient declaration", edited("quot_type", setter("name", base.names[("absentPeer",)])),
+              "quot_name_mismatch")
+
+    # Safety gate.
+    for label, edit in (("unsafe def", ("f", setter("safety", "unsafe"))),
+                        ("partial def", ("h", setter("safety", "partial"))),
+                        ("unsafe axiom", ("axm", setter("isUnsafe", True))),
+                        ("unsafe opaque", ("opq", setter("isUnsafe", True)))):
+        t.rejects(label, edited(*edit), "unsafe_declaration")
+        t.accepts(label + " with allow_unsafe", edited(*edit), allow_unsafe=True)
+    unsafe_ctor = edited("nat", setter("ctors.0.isUnsafe", True))
+    t.rejects("unsafe constructor (lean4#16894)", unsafe_ctor, "unsafe_declaration", "inductive_safety_mismatch")
+    t.rejects("unsafe constructor of a safe type, even with allow_unsafe", unsafe_ctor,
+              "inductive_safety_mismatch", allow_unsafe=True)
+    t.rejects("unsafe recursor of a safe type, even with allow_unsafe",
+              edited("nat", setter("recs.0.isUnsafe", True)), "inductive_safety_mismatch", allow_unsafe=True)
+
+    def all_unsafe(body):
+        for item in body["types"] + body["ctors"] + body["recs"]:
+            item["isUnsafe"] = True
+    t.accepts("uniformly unsafe block with allow_unsafe", edited("nat", all_unsafe), allow_unsafe=True)
+    t.rejects("uniformly unsafe block", edited("nat", all_unsafe), "unsafe_declaration")
+
+    capped = validate_ndjson_bytes(good + b"x\n" * (MAX_COUNTED_ERRORS * 2))
+    t.check(len(capped["errors"]) == MAX_REPORTED_ERRORS and capped["errorCount"] == MAX_COUNTED_ERRORS,
+            "error reporting is bounded", (len(capped["errors"]), capped["errorCount"]))
+
+
+def _self_test_files(t: _SelfTest, scratch: str) -> None:
+    good = _encode(_valid_export().records)
+    export = os.path.join(scratch, "export.ndjson")
+    with open(export, "wb") as handle:
+        handle.write(good)
+    t.check(validate_ndjson_file(export)["ok"], "valid export file")
+    link, fifo = os.path.join(scratch, "link.ndjson"), os.path.join(scratch, "fifo.ndjson")
+    os.symlink(export, link)
+    os.mkfifo(fifo)
+    linked_dir = os.path.join(scratch, "linked-dir")
+    os.symlink(scratch, linked_dir)
+
+    def code_of(path) -> str:
+        started = time.monotonic()
+        try:
+            verify_canonical_regular_file(path)
+        except QuorumError as error:
+            t.check(time.monotonic() - started < 5, "path check never blocks", path)
+            return error.code
+        return "ok"
+
+    t.check(code_of(export) == "ok", "canonical regular file")
+    t.check(code_of(link) == "symlink_component", "symlinked file", code_of(link))
+    t.check(code_of(os.path.join(linked_dir, "export.ndjson")) == "symlink_component", "symlinked directory")
+    t.check(code_of(fifo) == "not_regular_file", "FIFO is rejected before open(2)", code_of(fifo))
+    t.check(code_of(scratch) == "not_regular_file", "directory")
+    t.check(code_of(os.path.join(export, "below")) == "non_directory_component", "file used as a directory")
+    t.check(code_of(os.path.join(scratch, "missing")) == "path_not_found", "missing file")
+    for path in ("export.ndjson", scratch + "/./export.ndjson", scratch + "//export.ndjson",
+                 scratch + "/../" + os.path.basename(scratch) + "/export.ndjson", "/" + export, "", None):
+        t.check(code_of(path) == "non_canonical_path", "non-canonical path", path)
+    for path, code in ((link, "symlink_component"), (fifo, "not_regular_file")):
+        result = validate_ndjson_file(path)
+        t.check(not result["ok"] and result["errors"][0]["code"] == code, "validate_ndjson_file", result)
+    try:
+        verify_canonical_binary(export)
+        t.check(False, "non-executable binary")
+    except QuorumError as error:
+        t.check(error.code == "not_executable", "non-executable binary", error.code)
+
+
+def _self_test_classifier(t: _SelfTest) -> None:
+    cross = ("declaration mismatch: `_private.Lib.Arith.0.Lib.bound._proof_1` vs "
+             "`_private.App.Main.0.Lib.bound._proof_1`")
+    hint = classify_omega_comparator_divergence(cross)
+    t.check(hint is not None and hint["kind"] == "lean4#16909" and hint["authoritative"] is False
+            and hint["modules"] == ["App.Main", "Lib.Arith"], "cross-module omega divergence", hint)
+    same = ("declaration mismatch: `_private.Lib.Arith.0.Lib.bound._proof_1` vs "
+            "`_private.Lib.Arith.0.Lib.bound._proof_2`")
+    t.check(classify_omega_comparator_divergence(same) is None, "same-module names are not a divergence")
+    for text in ("", "kernel type mismatch", "_private.Lib.0.x and _private.App.0.y", None, b"bytes"):
+        t.check(classify_omega_comparator_divergence(text) is None, "unrelated output", text)
+
+
+def _gone(pid: int) -> bool:
+    info = _proc_stat(pid)
+    return info is None or info[0] == "Z"
+
+
+def _self_test_quorum(t: _SelfTest, scratch: str) -> None:
+    good = _encode(_valid_export().records)
+    export = os.path.join(scratch, "quorum.ndjson")
+    with open(export, "wb") as handle:
+        handle.write(good)
+    good_sha = hashlib.sha256(good).hexdigest()
+    counter = [0]
+
+    def binary(body: str, *, python: bool = False) -> dict:
+        """A stand-in checker with unique bytes: `{"path", "sha256"}`."""
+        counter[0] += 1
+        text = (f"#!{sys.executable} -I\n" if python else "#!/bin/sh\n") + f"# stand-in {counter[0]}\n" + body
+        path = os.path.join(scratch, f"checker-{counter[0]}")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        os.chmod(path, 0o700)
+        return {"path": path, "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest()}
+
+    def roster(ron="exit 0\n", leche="exit 0\n", lean="exit 0\n", python=()) -> list[dict]:
+        """The three required kinds; names in `python` are Python scripts, the rest `/bin/sh`."""
+        return [{"name": "ron", "kind": "con-ron", **binary(ron, python="ron" in python)},
+                {"name": "leche", "kind": "con-leche", **binary(leche, python="leche" in python)},
+                {"name": "lean", "kind": "leanchecker-paranoid", **binary(lean, python="lean" in python)}]
+
+    def run(checkers, **options) -> dict:
+        options.setdefault("timeout_sec", 20)
+        return run_quorum(options.pop("export", export), checkers, **options)
+
+    def errors_of(report: dict, name: str) -> list[str]:
+        return next(c for c in report["checkers"] if c["name"] == name)["errors"]
+
+    def has(errors: list[str], prefix: str) -> bool:
+        return any(e.startswith(prefix) for e in errors)
+
+    # `timeout_sec` is validated before anything else happens.
+    for bad in (0, -1, float("inf"), float("nan"), True, "5", None):
+        try:
+            run(roster(), timeout_sec=bad)
+            t.check(False, "invalid timeout_sec accepted", bad)
+        except ValueError:
+            t.check(True, "invalid timeout_sec")
+
+    if not sys.platform.startswith("linux"):
+        # No `/proc` or `prctl`: the supervisor cannot contain a checker.
+        report = run(roster())
+        t.check(not report["accepted"] and all(has(c["errors"], "checker_supervision_unavailable")
+                                               for c in report["checkers"]),
+                "fails closed without supervision", report["checkers"])
+        return
+
+    # Unanimous pass: every kind sees its own argv, cwd and a clean environment.
+    probe = 'echo "args=$*"; echo "cwd=$(pwd)"; env | sort\nexit 0\n'
+    nanoda = (
+        "import json, os, stat, sys\n"
+        "config = json.load(open(sys.argv[1]))\n"
+        "holder = os.stat(os.path.dirname(sys.argv[1]))\n"
+        "ok = (len(sys.argv) == 2 and config['unpermitted_axiom_hard_error'] is True\n"
+        "      and config['use_stdin'] is False and stat.S_IMODE(holder.st_mode) == 0o500\n"
+        "      and stat.S_IMODE(os.stat(sys.argv[1]).st_mode) == 0o400\n"
+        "      and os.path.isfile(config['export_file_path'])\n"
+        "      and config['permitted_axioms'] == ['propext', 'Classical.choice', 'Quot.sound'])\n"
+        "sys.exit(0 if ok else 7)\n")
+    checkers = roster(probe, probe, probe) + [{"name": "nanoda", "kind": "nanoda_bin", **binary(nanoda, python=True)}]
+    report = run(checkers)
+    t.check(report["accepted"] and report["checkersRun"] == 4 and report["exportSha256"] == good_sha
+            and not report["requiredKindsOverridden"], "unanimous quorum", report)
+    outputs = {c["name"]: c["stdout"].splitlines() for c in report["checkers"]}
+    snapshot = outputs["leche"][0][len("args="):]
+    t.check(outputs["ron"][0] == f"args=--verified {snapshot}"
+            and outputs["lean"][0] == f"args=--silent --from-export {snapshot}"
+            and os.path.basename(snapshot) == "export.ndjson"
+            and os.path.basename(os.path.dirname(snapshot)).startswith("anneal-quorum-snap-"),
+            "checker invocations", outputs)
+    cwds = [outputs[name][1][len("cwd="):] for name in ("ron", "leche", "lean")]
+    t.check(len(set(cwds)) == 3 and all(os.path.basename(c).startswith("anneal-quorum-work-") for c in cwds)
+            and len({os.path.dirname(c) for c in cwds} | {os.path.dirname(os.path.dirname(snapshot))}) == 1
+            and not any(os.path.lexists(p) for p in cwds + [snapshot]),
+            "independent working directories, removed afterwards", cwds)
+    environment = {line.split("=", 1)[0] for line in outputs["ron"][2:]}
+    t.check(environment <= {"PATH", "LC_ALL", "LANG", "PWD", "OLDPWD", "_"} and "PATH=/usr/bin:/bin" in outputs["ron"],
+            "clean checker environment", outputs["ron"])
+
+    # A rejecting checker fails the quorum; the `lean4#16909` hint is attached
+    # to it alone and changes nothing.
+    noisy = ("echo 'mismatch: _private.Lib.Arith.0.Lib.bound._proof_1 vs "
+             "_private.App.Main.0.Lib.bound._proof_1' >&2\n")
+    report = run(roster(ron=noisy + "exit 0\n", leche=noisy + "exit 1\n"))
+    by_name = {c["name"]: c for c in report["checkers"]}
+    t.check(not report["accepted"] and report["checkersRun"] == 3 and by_name["leche"]["exitCode"] == 1
+            and not by_name["leche"]["accepted"] and by_name["ron"]["accepted"] and by_name["lean"]["accepted"],
+            "one rejecting checker", report)
+    t.check([h["kind"] for h in by_name["leche"]["diagnosticHints"]] == ["lean4#16909"]
+            and by_name["ron"]["diagnosticHints"] == [] and by_name["lean"]["diagnosticHints"] == [],
+            "omega hint only on the rejecting checker", by_name)
+    report = run(roster(lean="kill -SEGV $$\n"))
+    t.check(not report["accepted"] and next(c for c in report["checkers"] if c["name"] == "lean")["signal"] == 11,
+            "checker killed by a signal", report["checkers"])
+
+    # An invalid export runs no checker at all.
+    marker = os.path.join(scratch, "ran-marker")
+    touching = roster(*[f"touch {marker}\nexit 0\n"] * 3)
+    for label, data in (("lone surrogate", good + b'{"in":%d,"str":{"pre":0,"str":"\\ud800"}}\n'
+                         % len(_valid_export().names)),
+                        ("duplicate key", good + b'{"ie":0,"ie":0,"bvar":0}\n'),
+                        ("missing final LF", good[:-1])):
+        bad_export = os.path.join(scratch, "bad.ndjson")
+        with open(bad_export, "wb") as handle:
+            handle.write(data)
+        report = run(touching, export=bad_export)
+        t.check(not report["accepted"] and report["checkersRun"] == 0 and report["checkers"] == []
+                and report["errors"] == ["export_validation_failed"] and not os.path.exists(marker),
+                f"invalid export ({label}) runs no checker", report)
+    fifo, link = os.path.join(scratch, "export-fifo"), os.path.join(scratch, "export-link")
+    os.mkfifo(fifo)
+    os.symlink(export, link)
+    for path, code in ((fifo, "not_regular_file"), (link, "symlink_component"), ("relative.ndjson", "non_canonical_path")):
+        started = time.monotonic()
+        report = run(touching, export=path)
+        t.check(report["errors"] == [f"export_rejected:{code}"] and report["checkersRun"] == 0
+                and time.monotonic() - started < 5 and not os.path.exists(marker),
+                "non-canonical export", report)
+
+    # Roster admission: kinds, names, pinned digests, independent binaries.
+    def admission(label: str, checkers, needle: str, **options) -> None:
+        report = run(checkers, **options)
+        t.check(not report["accepted"] and report["checkersRun"] == 0 and has(report["errors"], needle)
+                and not os.path.exists(marker), label, report["errors"])
+
+    base = touching
+    same = binary(f"touch {marker}\nexit 0\n")
+    admission("duplicate checker binary", [base[0], {**base[1], **same}, {**base[2], **same}],
+              "duplicate_checker_binary:leche,lean")
+    admission("unknown kind", [base[0], base[1], {**base[2], "kind": "lean4checker"}], "unknown_checker_kind:")
+    admission("duplicate kind", base + [{**base[0], "name": "ron2"}], "duplicate_checker_kind:con-ron")
+    admission("duplicate name", [base[0], base[1], {**base[2], "name": "ron"}], "duplicate_checker_name:ron")
+    admission("empty name", [base[0], base[1], {**base[2], "name": ""}], "empty_checker_name:")
+    admission("missing required kind", base[:2], "missing_required_checker:leanchecker-paranoid")
+    admission("extra key", [base[0], base[1], {**base[2], "args": "-x"}], "malformed_checker_entry:2")
+    admission("roster is not a list", {"ron": base[0]}, "malformed_checker_roster")
+    admission("digest mismatch", [base[0], base[1], {**base[2], "sha256": "0" * 64}],
+              "checker_binary_sha256_mismatch:lean")
+    admission("uppercase digest", [base[0], base[1], {**base[2], "sha256": base[2]["sha256"].upper()}],
+              "invalid_checker_sha256:lean")
+    plain = binary("exit 0\n")
+    os.chmod(plain["path"], 0o600)
+    admission("non-executable binary", [base[0], base[1], {**base[2], **plain}],
+              "checker_binary_rejected:lean:not_executable")
+    binary_link, binary_fifo = os.path.join(scratch, "binary-link"), os.path.join(scratch, "binary-fifo")
+    os.symlink(base[2]["path"], binary_link)
+    os.mkfifo(binary_fifo, 0o700)
+    admission("symlinked binary", [base[0], base[1], {**base[2], "path": binary_link}],
+              "checker_binary_rejected:lean:symlink_component")
+    started = time.monotonic()
+    admission("FIFO binary", [base[0], base[1], {**base[2], "path": binary_fifo}],
+              "checker_binary_rejected:lean:not_regular_file")
+    t.check(time.monotonic() - started < 5, "a FIFO binary never blocks open(2)")
+    admission("relative binary path", [base[0], base[1], {**base[2], "path": "checker"}],
+              "checker_binary_rejected:lean:non_canonical_path")
+    admission("invalid required_kinds", base, "invalid_required_kinds", required_kinds=["con-ron", "con-ron"])
+    admission("unknown required kind", base, "invalid_required_kinds", required_kinds=["lean4checker"])
+    admission("required optional kind is missing", base, "missing_required_checker:nanoda_bin",
+              required_kinds=list(KNOWN_KINDS))
+    report = run(roster()[:1], required_kinds=("con-ron",))
+    t.check(report["accepted"] and report["requiredKindsOverridden"] and report["requiredKinds"] == ["con-ron"],
+            "explicit required_kinds override is recorded", report)
+
+    # Snapshot integrity: content, modes and hard links, judged before the
+    # working directory is removed; later checkers get a clean snapshot.
+    verify = ("import hashlib, os, stat, sys\n"
+              "path = sys.argv[-1]\n"
+              f"clean = hashlib.sha256(open(path, 'rb').read()).hexdigest() == '{good_sha}'\n"
+              "modes = (stat.S_IMODE(os.stat(path).st_mode), stat.S_IMODE(os.stat(os.path.dirname(path)).st_mode))\n"
+              "sys.exit(0 if clean and modes == (0o400, 0o500) and os.stat(path).st_nlink == 1 else 9)\n")
+    for label, attack, detail in (
+            ("rewritten", 'chmod 700 "$(dirname "$1")"; chmod 600 "$1"; echo forged > "$1"\n', "mode"),
+            ("rewritten with restored modes",
+             'chmod 600 "$1"; echo forged > "$1"; chmod 400 "$1"\n', "file_content_changed"),
+            ("chmod file", 'chmod 444 "$1"\n', "file_mode=444"),
+            ("chmod directory", 'chmod 700 "$(dirname "$1")"\n', "directory_mode=700"),
+            ("hard link", 'ln "$1" ./parked\n', "file_nlink=2"),
+            ("extra entry", 'd="$(dirname "$1")"; chmod 700 "$d"; touch "$d/extra"; chmod 500 "$d"\n',
+             "directory_entries_changed"),
+            ("replaced file",
+             'd="$(dirname "$1")"; chmod 700 "$d"; cp "$1" "$d/copy"; mv -f "$d/copy" "$1"; chmod 500 "$d"\n',
+             "file_replaced")):
+        report = run(roster(leche=attack + "exit 0\n", lean=verify, python=("lean",)))
+        by_name = {c["name"]: c for c in report["checkers"]}
+        t.check(not report["accepted"] and has(by_name["leche"]["errors"], "checker_tampered_snapshot:")
+                and detail in ",".join(by_name["leche"]["errors"])
+                and by_name["leche"]["exitCode"] == 0 and by_name["ron"]["accepted"]
+                and by_name["lean"]["accepted"] and by_name["lean"]["exitCode"] == 0,
+                f"snapshot tamper ({label}) is charged and repaired", report["checkers"])
+
+    # Binary integrity: content and mode, before and after every checker.
+    for label, attack, drift in (("rewrite", "printf '#!/bin/sh\\nexit 0\\n# forged\\n' > {victim}\n", "content"),
+                                 ("chmod", "chmod 755 {victim}\n", "mode=755")):
+        checkers = roster()
+        checkers[0] = {**checkers[0], **binary(attack.format(victim=checkers[2]["path"]) + "exit 0\n")}
+        report = run(checkers)
+        by_name = {c["name"]: c for c in report["checkers"]}
+        t.check(not report["accepted"]
+                and by_name["ron"]["errors"] == [f"checker_modified_quorum_binaries:lean:{drift}"]
+                and by_name["leche"]["accepted"]
+                and by_name["lean"]["errors"] == [f"checker_binary_modified_since_verification:{drift}"]
+                and not by_name["lean"]["ran"] and report["checkersRun"] == 2,
+                f"binary {label} tamper is charged and the binary is refused", report["checkers"])
+
+    # Containment: a daemon in its own session is killed and reaped.
+    pid_file = os.path.join(scratch, "daemon.pid")
+    daemon = ("import os, sys, time\n"
+              "first = os.fork()\n"
+              "if first == 0:\n"
+              "    os.setsid()\n"
+              "    if os.fork() == 0:\n"
+              f"        open('{pid_file}', 'w').write(str(os.getpid()))\n"
+              "        time.sleep(600)\n"
+              "    os._exit(0)\n"
+              "os.waitpid(first, 0)\n"
+              f"while not os.path.exists('{pid_file}') or not open('{pid_file}').read():\n"
+              "    time.sleep(0.01)\n"
+              "sys.exit(0)\n")
+    started = time.monotonic()
+    report = run(roster(ron=daemon, python=("ron",)))
+    daemon_pid = int(open(pid_file).read())
+    by_name = {c["name"]: c for c in report["checkers"]}
+    t.check(report["accepted"] and by_name["ron"]["killedProcesses"] >= 1 and _gone(daemon_pid)
+            and time.monotonic() - started < 20, "daemonized descendant is contained", report["checkers"])
+
+    # A checker that outlives `timeout_sec` is killed with its whole group.
+    sleeper_file = os.path.join(scratch, "sleeper.pid")
+    report = run(roster(leche=f"echo $$ > {sleeper_file}\nsleep 600 &\nsleep 600\n"), timeout_sec=1)
+    by_name = {c["name"]: c for c in report["checkers"]}
+    t.check(not report["accepted"] and by_name["leche"]["errors"] == ["checker_timed_out"]
+            and by_name["leche"]["timedOut"] and by_name["leche"]["exitCode"] is None
+            and by_name["lean"]["accepted"] and _gone(int(open(sleeper_file).read())),
+            "timeout kills the checker", report["checkers"])
+
+    # A supervisor that is stopped by its checker: its whole subtree is killed
+    # before it is, and no later checker runs.
+    stopped_file = os.path.join(scratch, "stopped.pid")
+    stopper = f"echo $$ > {stopped_file}\nsleep 600 &\necho $! >> {stopped_file}\nkill -STOP $PPID\nsleep 600\n"
+    started = time.monotonic()
+    report = run(roster(ron=stopper), timeout_sec=1, supervisor_grace_sec=1)
+    by_name = {c["name"]: c for c in report["checkers"]}
+    survivors = [int(p) for p in open(stopped_file).read().split()]
+    t.check(not report["accepted"] and len(survivors) == 2 and all(_gone(p) for p in survivors)
+            and by_name["ron"]["errors"] == ["checker_supervisor_failed:hard_deadline_exceeded"]
+            and all(by_name[n]["errors"] == ["quorum_aborted_uncontained_checker:ron"] and not by_name[n]["ran"]
+                    for n in ("leche", "lean"))
+            and report["checkersRun"] == 1 and time.monotonic() - started < 15,
+            "stopped supervisor: subtree killed, quorum aborted", report["checkers"])
+
+    # A supervisor that is killed by its checker: no authenticated report.
+    report = run(roster(leche="kill -KILL $PPID\nexit 0\n"), supervisor_grace_sec=2)
+    by_name = {c["name"]: c for c in report["checkers"]}
+    t.check(not report["accepted"] and by_name["ron"]["accepted"]
+            and has(by_name["leche"]["errors"], "checker_supervisor_failed:")
+            and by_name["lean"]["errors"] == ["quorum_aborted_uncontained_checker:leche"]
+            and not by_name["lean"]["ran"] and report["checkersRun"] == 2,
+            "killed supervisor aborts the remaining checkers", report["checkers"])
+
+    # A checker cannot forge the supervisor's report: its stdout is another pipe.
+    forged = ('echo \'{"token":"","exit_code":0,"signal":null,"timed_out":false,'
+              '"leftover_processes":0,"killed_processes":0,"error":null}\'\nexit 3\n')
+    report = run(roster(lean=forged))
+    t.check(not report["accepted"] and next(c for c in report["checkers"] if c["name"] == "lean")["exitCode"] == 3,
+            "forged report on stdout is only output", report["checkers"])
+
+    # Output is drained without blocking the checker and capped per stream.
+    flood = "import sys\nsys.stdout.write('o' * 300000)\nsys.stderr.write('e' * 300000)\nsys.exit(0)\n"
+    report = run(roster(ron=flood, python=("ron",)))
+    by_name = {c["name"]: c for c in report["checkers"]}
+    t.check(report["accepted"] and by_name["ron"]["outputTruncated"] and not by_name["lean"]["outputTruncated"]
+            and len(by_name["ron"]["stdout"]) == OUTPUT_CAP_BYTES and len(by_name["ron"]["stderr"]) == OUTPUT_CAP_BYTES,
+            "output is capped at 64 KiB per stream", {k: len(by_name["ron"][k]) for k in ("stdout", "stderr")})
+
+    # The request API used by `check_trusted.py --quorum-check`.
+    request = {"export": export, "checkers": roster(), "timeoutSec": 20}
+    t.check(run_quorum_request(request)["accepted"], "request API")
+    for label, broken in (("not an object", [request]), ("missing export", {"checkers": []}),
+                          ("unknown field", {**request, "shell": True}),
+                          ("export is not a string", {**request, "export": 7}),
+                          ("checkers is not an array", {**request, "checkers": {}}),
+                          ("allowUnsafe is not a boolean", {**request, "allowUnsafe": 1}),
+                          ("requiredKinds is not an array", {**request, "requiredKinds": "con-ron"}),
+                          ("bad timeout", {**request, "timeoutSec": 0}),
+                          ("boolean timeout", {**request, "timeoutSec": True})):
+        try:
+            run_quorum_request(broken)
+            t.check(False, f"malformed request ({label}) accepted")
+        except QuorumRequestError:
+            t.check(True, "malformed request")
+    request_path = os.path.join(scratch, "request.json")
+    with open(request_path, "w", encoding="utf-8") as handle:
+        json.dump(request, handle)
+    t.check(load_request(request_path) == request, "request file")
+    with open(request_path, "w", encoding="utf-8") as handle:
+        handle.write('{"export": "a", "export": "b", "checkers": []}')
+    try:
+        load_request(request_path)
+        t.check(False, "request with a duplicate key accepted")
+    except QuorumRequestError:
+        t.check(True, "request with a duplicate key")
+
+
+def self_test() -> int:
+    """Run the built-in regression fixtures; every temporary directory is removed."""
+    t = _SelfTest()
+    temp_root = tempfile.gettempdir()
+
+    def leftovers() -> set[str]:
+        return {name for name in os.listdir(temp_root) if name.startswith("anneal-quorum-")}
+
+    before = leftovers()
+    try:
+        with tempfile.TemporaryDirectory(prefix="anneal-quorum-selftest-") as scratch:
+            scratch = os.path.realpath(scratch)
+            _self_test_ndjson(t)
+            _self_test_files(t, scratch)
+            _self_test_classifier(t)
+            _self_test_quorum(t, scratch)
+        t.check(leftovers() <= before, "temporary directories are removed", sorted(leftovers() - before))
+    except AssertionError as error:
+        print(f"SELF-TEST FAILED: {error}", file=sys.stderr)
+        return 1
+    print(f"PASS: quorum_validator self-test ({t.checks} checks)")
+    return 0
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--validate-export", metavar="PATH",
+                      help="validate a lean4export 3.x NDJSON export; exit 0 if valid, 1 if not")
+    mode.add_argument("--quorum-check", metavar="REQUEST_JSON",
+                      help="run the checker quorum described by a JSON request; "
+                           "exit 0 if accepted, 1 if rejected, 2 on an operational error")
+    mode.add_argument("--self-test", action="store_true", help="run the built-in regression fixtures")
+    parser.add_argument("--allow-unsafe", action="store_true",
+                        help="with --validate-export: admit unsafe and partial declarations")
+    args = parser.parse_args(argv)
+    if args.self_test:
+        return self_test()
+    try:
+        if args.validate_export is not None:
+            result = validate_ndjson_file(os.path.abspath(args.validate_export), allow_unsafe=args.allow_unsafe)
+            verdict = result["ok"]
+        else:
+            result = run_quorum_request(load_request(args.quorum_check))
+            verdict = result["accepted"]
+    except (QuorumRequestError, OSError) as error:
+        print(f"quorum_validator: {error}", file=sys.stderr)
+        return 2
+    print(json.dumps(result, indent=2, sort_keys=True))
+    return 0 if verdict else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -44,8 +44,9 @@ def self_test(checkout: Path, lean: Path | None) -> int:
         for name in ("foundation-lock.json", "lean-toolchain"):
             shutil.copyfile(checkout / "trusted/lean" / name, root / "trusted/lean" / name)
         # `Checker` requires the compiled-environment auditor unconditionally: a fixture without it
-        # fails admission, so every fixture carries the checked-out source.
-        for name in ("check_trusted.py", "TrustedBoundary.lean", "OleanEnvAuditor.lean"):
+        # fails admission, so every fixture carries the checked-out source (and the quorum
+        # validator that the root manifest pins next to it).
+        for name in ("check_trusted.py", "TrustedBoundary.lean", "OleanEnvAuditor.lean", "quorum_validator.py"):
             shutil.copyfile(checkout / "trusted/audit" / name, root / "trusted/audit" / name)
         (root / "trusted/lean/Trusted.lean").write_text(source if source is not None else header)
         if not retain:
@@ -1565,7 +1566,9 @@ def self_test(checkout: Path, lean: Path | None) -> int:
         def write_manifest(entries):
             manifest.write_text("# fixture manifest\n\n" + "".join(f"{runner.digest(root / p)}  {p}\n" for p in entries))
 
-        covered = ["fixture-input.txt", "trusted/audit/check_trusted.py", "trusted/audit/OleanEnvAuditor.lean"]
+        tcb = ["trusted/audit/check_trusted.py", "trusted/audit/OleanEnvAuditor.lean",
+               "trusted/audit/quorum_validator.py"]
+        covered = ["fixture-input.txt", *tcb]
         write_manifest(covered)
         assert set(runner.verify_root_manifest(root)) == set(covered)
         pinned_input.write_text("drifted build input\n")
@@ -1575,14 +1578,29 @@ def self_test(checkout: Path, lean: Path | None) -> int:
         assert not any(p.name.endswith(".status.json") for d in disposable[-1:] for p in Path(d).glob("*"))
         pinned_input.unlink()
         pinned_input.symlink_to(root / "trusted/lean/lean-toolchain")
-        write_manifest(["trusted/audit/check_trusted.py", "trusted/audit/OleanEnvAuditor.lean"])
+        write_manifest(tcb)
         manifest.write_text(manifest.read_text() + f"{runner.digest(pinned_input)}  fixture-input.txt\n")
         expect_failure(lambda: runner.verify_root_manifest(root), 1, "root-manifest", "symlink")
         pinned_input.unlink()
         pinned_input.write_text("pinned build input\n")
         write_manifest(["fixture-input.txt", "trusted/audit/check_trusted.py"])
         expect_failure(lambda: runner.verify_root_manifest(root), 1, "root-manifest",
-                       "does not cover required TCB files: trusted/audit/OleanEnvAuditor.lean")
+                       "does not cover required TCB files: trusted/audit/OleanEnvAuditor.lean, "
+                       "trusted/audit/quorum_validator.py")
+        # The quorum validator is trusted code too: a manifest that omits it, or lists it while
+        # the file is gone or edited, is rejected.
+        write_manifest(["fixture-input.txt", *tcb[:2]])
+        expect_failure(lambda: runner.verify_root_manifest(root), 1, "root-manifest",
+                       "does not cover required TCB files: trusted/audit/quorum_validator.py")
+        write_manifest(covered)
+        quorum_source = (root / "trusted/audit/quorum_validator.py").read_bytes()
+        (root / "trusted/audit/quorum_validator.py").write_bytes(quorum_source + b"# edited\n")
+        expect_failure(lambda: runner.verify_root_manifest(root), 1, "root-manifest",
+                       "drift: trusted/audit/quorum_validator.py")
+        (root / "trusted/audit/quorum_validator.py").unlink()
+        expect_failure(lambda: runner.verify_root_manifest(root), 1, "root-manifest",
+                       "missing covered file: trusted/audit/quorum_validator.py")
+        (root / "trusted/audit/quorum_validator.py").write_bytes(quorum_source)
         write_manifest(covered)
         manifest.write_text(manifest.read_text() + "not a checksum line\n")
         expect_failure(lambda: runner.verify_root_manifest(root), 1, "root-manifest", "malformed")
@@ -2315,6 +2333,338 @@ def self_test(checkout: Path, lean: Path | None) -> int:
         done("Episode 2 compiled spec-strength gates (V8/V9, 4 claim & 4 synth kinds, A1-4, A3-3 _sunfold, A1-2/S3 shadows, "
              "B1-1 theorem-major, B1-4/A1-1/A2-5 native-evaluator canaries, B1-5/A1-5/A2-4 provenance & constructive, "
              "A1-3/A1-6, B2-1/A2-1/A2-2/A2-6/A3-1 forged & private-module instances, A4-7)")
+
+        # Group 31: Episode 1 checker quorum (`quorum_validator.py`, `--quorum-check`), bounded-DAG
+        # downstream compilation (`--downstream-jobs`), and the kernel-replay guards of
+        # OleanEnvAuditor (forged quotient declarations and inductive metadata, lean4#16894 unsafe
+        # constructors and recursors, unchecked duplicate theorem copies).
+
+        # 31a. The validator's own fixtures, then the `--quorum-check` command line on a fixture
+        # checkout whose root manifest pins the validator.
+        quorum_selftest = subprocess.run(
+            [sys.executable, "-B", str(checkout / "trusted/audit/quorum_validator.py"), "--self-test"],
+            capture_output=True, text=True, timeout=900, check=False)
+        assert quorum_selftest.returncode == 0 and "PASS: quorum_validator self-test" in quorum_selftest.stdout, (
+            quorum_selftest.returncode, quorum_selftest.stdout[-2000:], quorum_selftest.stderr[-2000:])
+        qroot = fixture().resolve()
+        qmanifest = qroot / "trusted/root-manifest.sha256"
+        qmanifest.write_text("".join(
+            f"{runner.digest(qroot / p)}  {p}\n"
+            for p in ("trusted/audit/check_trusted.py", "trusted/audit/OleanEnvAuditor.lean",
+                      "trusted/audit/quorum_validator.py")))
+        qdir = (suite / "quorum").resolve()
+        qdir.mkdir()
+
+        def ndjson(*records):
+            return b"".join(
+                (r if isinstance(r, bytes) else json.dumps(r, separators=(",", ":")).encode()) + b"\n"
+                for r in records)
+
+        def def_record(peers):
+            return {"def": {"name": 1, "levelParams": [], "type": 0, "value": 0, "hints": "abbrev",
+                            "safety": "safe", "all": peers}}
+
+        export_head = [
+            {"meta": {"exporter": {"name": "lean4export", "version": "3.1.0"},
+                      "lean": {"githash": "0", "version": "4.34.1"}, "format": {"version": "3.1.0"}}},
+            {"in": 1, "str": {"pre": 0, "str": "c"}}, {"il": 1, "succ": 0}, {"ie": 0, "sort": 1}]
+        exports = {
+            "good": ndjson(*export_head, def_record([1])),
+            "lone-surrogate": ndjson(*export_head, def_record([1]), b'{"in":2,"str":{"pre":0,"str":"\\ud800"}}'),
+            "bad-all": ndjson(*export_head, def_record([])),
+            "duplicate-key": ndjson(*export_head, def_record([1]), b'{"ie":1,"ie":1,"bvar":0}'),
+        }
+
+        def stand_in_checker(kind):
+            path = qdir / kind
+            path.write_text(f"#!/bin/sh\n# stand-in {kind}\nexit 0\n")
+            path.chmod(0o700)
+            return {"name": kind, "kind": kind, "path": str(path), "sha256": runner.digest(path)}
+
+        quorum_roster = [stand_in_checker(kind) for kind in ("con-ron", "con-leche", "leanchecker-paranoid")]
+        quorum_env = {k: v for k, v in os.environ.items() if k != "ANNEAL_TRUSTED_BASE_SNAPSHOT"}
+
+        def quorum_cli(label, export, checkers=quorum_roster, **extra):
+            """Run the fixture checkout's `check_trusted.py --quorum-check`: `(exit code, report, stderr)`."""
+            export_path = qdir / f"{label}.ndjson"
+            export_path.write_bytes(export)
+            request_path = qdir / f"{label}.request.json"
+            request_path.write_text(json.dumps(
+                {"export": str(export_path), "checkers": checkers, "timeoutSec": 120, **extra}))
+            finished = subprocess.run(
+                [sys.executable, "-B", str(qroot / "trusted/audit/check_trusted.py"), "--quorum-check",
+                 str(request_path)],
+                capture_output=True, text=True, timeout=900, check=False, env=quorum_env)
+            report = json.loads(finished.stdout) if finished.stdout.strip() else None
+            return finished.returncode, report, finished.stderr
+
+        code, report, stderr = quorum_cli("good", exports["good"])
+        if sys.platform.startswith("linux"):
+            assert code == 0 and report["accepted"] is True and report["checkersRun"] == 3, (code, report, stderr)
+        else:
+            # No `/proc` and `prctl`: checkers cannot be contained, so the quorum accepts nothing.
+            assert code == 1 and report["accepted"] is False, (code, report, stderr)
+        for label, needle in (("lone-surrogate", "lone_high_surrogate_escape"),
+                              ("bad-all", "decl_all_missing_self"), ("duplicate-key", "duplicate_key")):
+            code, report, stderr = quorum_cli(label, exports[label])
+            assert code == 1 and report["accepted"] is False and report["checkersRun"] == 0, (label, code, report, stderr)
+            assert report["errors"] == ["export_validation_failed"], (label, report["errors"])
+            assert needle in {e["code"] for e in report["validation"]["errors"]}, (label, report["validation"])
+        linked_checker = qdir / "linked-checker"
+        linked_checker.symlink_to(quorum_roster[2]["path"])
+        code, report, stderr = quorum_cli(
+            "symlink-binary", exports["good"], [*quorum_roster[:2], {**quorum_roster[2], "path": str(linked_checker)}])
+        assert code == 1 and report["checkersRun"] == 0 and report["errors"] == [
+            "checker_binary_rejected:leanchecker-paranoid:symlink_component"], (code, report, stderr)
+        code, report, stderr = quorum_cli("unknown-field", exports["good"], shell=True)
+        assert code == 2 and report is None and "quorum-check" in stderr, (code, report, stderr)
+        # The validator itself is pinned: an edited or unpinned copy is never loaded.
+        validator_copy = qroot / "trusted/audit/quorum_validator.py"
+        pinned_validator = validator_copy.read_bytes()
+        validator_copy.write_bytes(pinned_validator + b"\n# edited after pinning\n")
+        code, report, stderr = quorum_cli("drifted-validator", exports["good"])
+        assert code == 1 and report is None and "root-manifest" in stderr, (code, report, stderr)
+        validator_copy.write_bytes(pinned_validator)
+        qmanifest.unlink()
+        code, report, stderr = quorum_cli("unpinned-validator", exports["good"])
+        assert code == 1 and report is None and "does not pin" in stderr, (code, report, stderr)
+        shutil.rmtree(qdir)
+        done("quorum_validator self-test, --quorum-check command line, and manifest pinning of the validator")
+
+        # 31b. The downstream scheduler alone, driven by a stand-in compiler (no Lean): dependency
+        # order, the `--downstream-jobs` bound, import cycles, and failure handling.
+        assert runner.resolve_downstream_jobs(None, True) == 2 and runner.resolve_downstream_jobs(None, False) == 1
+        for bad_jobs in (0, runner.MAX_DOWNSTREAM_JOBS + 1, True, "2", 2.0):
+            stages_before = set(suite.glob("anneal-trusted-*"))
+            expect_failure(lambda: runner.Checker(fixture(), lean, temp_parent=suite, downstream_jobs=bad_jobs),
+                           2, "admission", "downstream jobs")
+            assert set(suite.glob("anneal-trusted-*")) == stages_before, bad_jobs
+        stand_in_lean = (suite / "stand-in-lean").resolve()
+        # Records `start`/`end` per module, requires every import to be in the setup it was given,
+        # and fails on a source that contains FAIL.
+        stand_in_lean.write_text(
+            "#!/bin/sh\n"
+            'out=""; setup=""; src=""\n'
+            "while [ $# -gt 0 ]; do\n"
+            '  case "$1" in\n'
+            '    -o) out="$2"; shift 2;;\n'
+            '    --setup) setup="$2"; shift 2;;\n'
+            '    *) src="$1"; shift;;\n'
+            "  esac\n"
+            "done\n"
+            'mod="${src##*/}"; mod="${mod%.lean}"\n'
+            'echo "start $mod" >> "$TRACE"\n'
+            "status=0\n"
+            "while read -r keyword dep; do\n"
+            '  [ "$keyword" = import ] || continue\n'
+            '  grep -q "\\"$dep\\"" "$setup" || status=3\n'
+            'done < "$src"\n'
+            'grep -q FAIL "$src" && status=1\n'
+            'if [ "$status" = 0 ]; then sleep 0.2; cp "$src" "$out"; fi\n'
+            'echo "end $mod" >> "$TRACE"\n'
+            'exit "$status"\n')
+        stand_in_lean.chmod(0o755)
+
+        def scheduled(sources, jobs):
+            """`_compile_downstream_dag` over `{module: (imports, body)}` with the stand-in compiler:
+            `(checker, failure or None, [[start|end, module], ...])`."""
+            c = runner.Checker(fixture(), lean, temp_parent=suite, downstream_jobs=jobs)
+            disposable.append(c.stage)
+            trace = c.stage / "trace"
+            c.lean, c.freshness = stand_in_lean, lambda: None
+            c.make_setup = lambda module, imports: {"name": module, "importArts": dict(c.artifacts)}
+            c.environment = {**c.environment, "TRACE": str(trace)}
+            stand_in_targets, headers, copies = [], {}, {}
+            for module, (imports, body) in sources.items():
+                source = c.stage / "stand-in-src" / f"{module}.lean"
+                source.parent.mkdir(exist_ok=True)
+                source.write_text("".join(f"import {name}\n" for name in imports) + body)
+                stand_in_targets.append((module, f"{module}.lean", imports, "theory"))
+                headers[module] = [{"module": name, "importAll": False, "isExported": True, "isMeta": False}
+                                   for name in imports]
+                copies[module] = source
+            failure = None
+            try:
+                c._compile_downstream_dag(stand_in_targets, headers, {}, copies, ["-j1"], jobs)
+            except runner.Failure as error:
+                failure = error
+            events = [line.split() for line in trace.read_text().splitlines()] if trace.exists() else []
+            return c, failure, events
+
+        # A diamond (A; B, C; D), a chain (G, H, I, J) and a leaf (E): the chain is the critical path.
+        dag = {"A": ([], "a\n"), "E": ([], "e\n"), "B": (["A"], "b\n"), "C": (["A"], "c\n"),
+               "D": (["B", "C"], "d\n"), "G": ([], "g\n"), "H": (["G"], "h\n"), "I": (["H"], "i\n"),
+               "J": (["I"], "j\n")}
+        for jobs in (2, 3):
+            c, failure, events = scheduled(dag, jobs)
+            assert failure is None and set(c.artifacts) == set(dag) and set(c.graph) == set(dag), (failure, events)
+            live = peak = 0
+            for kind, _module in events:
+                live += 1 if kind == "start" else -1
+                peak = max(peak, live)
+            assert 1 <= peak <= jobs and live == 0 and len(events) == 2 * len(dag), (jobs, peak, events)
+            statuses = sorted(p.name for p in c.stage.glob("*.status.json"))
+            assert statuses[:2] == ["001-compile-G.status.json", "002-compile-A.status.json"], statuses
+            assert len(statuses) == len(dag) and c.counter == len(dag), statuses
+        c, failure, events = scheduled({**dag, "C": (["A"], "FAIL\n")}, 2)
+        assert failure is not None and failure.code == 2 and failure.phase == "compile-C", (failure, events)
+        assert "Lean exited 1" in str(failure), str(failure)
+        started = [module for kind, module in events if kind == "start"]
+        ended = [module for kind, module in events if kind == "end"]
+        # Nothing that needs C ever starts, every child that started was awaited, and neither the
+        # failed module nor anything finishing after it is committed.
+        assert "D" not in started and sorted(started) == sorted(ended), events
+        assert "C" not in c.artifacts and "D" not in c.artifacts and "C" not in c.graph, sorted(c.artifacts)
+        c, failure, events = scheduled({"A": (["B"], "a\n"), "B": (["A"], "b\n"), "C": ([], "c\n")}, 2)
+        assert failure is not None and failure.code == 1 and failure.phase == "preflight", failure
+        assert "cyclic downstream imports" in str(failure) and events == [], (str(failure), events)
+        stand_in_lean.unlink()
+        done("downstream DAG scheduler: critical-path order, job bound, cycles, and failure draining")
+
+        # 31c. Real downstream compilation: `--downstream-jobs 2` yields the artifacts and the report
+        # of `--downstream-jobs 1`, a warm cache compiles nothing, and a failing module fails cleanly.
+        root, targets = setup_downstream_fixture(
+            "prelude\nimport Anneal\ntheorem valid_claim : TrustedClaim := Anneal.witness\n",
+            test_a_source="prelude\nimport Anneal\ntheorem test_a : TrustedClaim := Anneal.witness\n",
+            test_b_source="prelude\nimport Anneal\nimport TestA\ntheorem test_b : TrustedClaim := test_a\n",
+        )
+        dag_cache = suite / "dag-cache"
+        with patch.object(runner, "DOWNSTREAM_TARGETS", targets):
+            def downstream_run(**options):
+                checker = runner.Checker(root, lean, temp_parent=suite, **options)
+                disposable.append(checker.stage)
+                report = checker.run(check_downstream=True)
+                library = str(checker.stage / "downstream-lib") + os.sep
+                digests = {p[len(library):]: h for p, h in checker.expected_artifacts.items()
+                           if p.startswith(library)}
+                return checker, report, digests
+
+            def compile_argv(checker, module):
+                (status,) = checker.stage.glob(f"*-compile-{module}.status.json")
+                return json.loads(status.read_text())["argv"]
+
+            serial, serial_report, serial_digests = downstream_run(fast=True, cache_dir=dag_cache, downstream_jobs=1)
+            parallel, parallel_report, parallel_digests = downstream_run(
+                fast=True, cache_dir=dag_cache, downstream_jobs=2)
+            assert serial_report["downstream"]["replay"] is True and len(serial_digests) >= len(targets)
+            # Identical `.olean` bytes; the audits of the second run are then served from the
+            # inspection cache, so the reports are identical down to their timings.
+            assert parallel_digests == serial_digests, (serial_digests, parallel_digests)
+            assert parallel_report == serial_report
+            for module, _, _, _ in targets:
+                assert "-M4096" in compile_argv(serial, module), compile_argv(serial, module)
+                assert {"-j1", "-M3072"} <= set(compile_argv(parallel, module)), compile_argv(parallel, module)
+            warm, warm_report, warm_digests = downstream_run(fast=True, cache_dir=dag_cache)
+            assert warm.downstream_jobs == 2 and warm_report == serial_report and warm_digests == serial_digests
+            assert [p.name for p in sorted(warm.stage.glob("*.status.json"))] == [
+                "001-version.status.json", "002-prefix.status.json"]
+            # Without `--fast`: freshness checks and setup inspections interleave with the workers.
+            plain, plain_report, plain_digests = downstream_run(downstream_jobs=2)
+            assert plain_report["downstream"]["replay"] is True and plain_digests == serial_digests
+            assert {"-j1", "-M2048"} <= set(compile_argv(plain, "TestB")), compile_argv(plain, "TestB")
+            (root / "tests/TestB.lean").write_text(
+                "prelude\nimport Anneal\nimport TestA\ntheorem test_b : TrustedClaim := no_such_proof\n")
+            broken = runner.Checker(root, lean, temp_parent=suite, fast=True, cache_dir=dag_cache, downstream_jobs=2)
+            disposable.append(broken.stage)
+            expect_failure(lambda: broken.run(check_downstream=True), 2, "compile-TestB", "Lean exited 1")
+            assert "TestB" not in broken.artifacts and "TestA" in broken.artifacts, sorted(broken.artifacts)
+            assert not list(broken.stage.glob("request-*-downstream-audit.json"))
+        shutil.rmtree(dag_cache, ignore_errors=True)
+        done("--downstream-jobs: identical artifacts and reports, warm cache hit, clean compile failure")
+
+        # 31d. Kernel-replay guards of OleanEnvAuditor. `OleanForge` rewrites one stored declaration
+        # of a compiled module the way a hostile build could: no kernel sees the result.
+        ol3 = olean_checker()
+        olean_module(ol3, "OlEp1Ind", prelude_init + (
+            "inductive Ep1Tree where\n  | leaf\n  | node (l r : Ep1Tree)\n"
+            "mutual\n"
+            "inductive Ep1QB : Bool → Type where\n  | mk : Ep1QA true → Ep1QB true\n"
+            "inductive Ep1QA : Bool → Type where\n  | nil : Ep1QA false\n  | cons : Ep1QB true → Ep1QA true\n"
+            "end\n"
+            "inductive Ep1Rose where\n  | node (kids : List Ep1Rose)\n"
+            "def ep1Size : Ep1Tree → Nat\n  | .leaf => 1\n  | .node l r => ep1Size l + ep1Size r\n"
+            "theorem ep1_leaf_size : ep1Size .leaf = 1 := rfl\n"), ["Init"])
+        ep1_clean = olean_accept(ol3, ["OlEp1Ind"])
+        assert ep1_clean["replay"] is True and ep1_clean["replayedDeclarations"] > 20, ep1_clean
+        forge_script = ol3.stage / "OleanForge.lean"
+        forge_script.write_text(
+            "import Lean\nopen Lean\n\n"
+            "def forge (op : String) (target : Name) (ci : ConstantInfo) : ConstantInfo :=\n"
+            "  if ci.name != target then ci else\n"
+            "  match op, ci with\n"
+            "  | \"unsafe-ctor\", .ctorInfo v => .ctorInfo { v with isUnsafe := true }\n"
+            "  | \"unsafe-rec\", .recInfo v => .recInfo { v with isUnsafe := true }\n"
+            "  | \"ind-params\", .inductInfo v =>\n"
+            "    .inductInfo { v with numParams := v.numParams + 1, numIndices := v.numIndices - 1 }\n"
+            "  | \"ind-isrec\", .inductInfo v => .inductInfo { v with isRec := !v.isRec }\n"
+            "  | \"ind-nested\", .inductInfo v => .inductInfo { v with numNested := 0 }\n"
+            "  | \"thm-value\", .thmInfo v => .thmInfo { v with value := mkConst ``True.intro }\n"
+            "  | \"def-all\", .defnInfo v => .defnInfo { v with all := [v.name, `forgedGhostPeer] }\n"
+            "  | _, _ => ci\n\n"
+            "def main (args : List String) : IO UInt32 := do\n"
+            "  let [op, input, output, moduleName, targetName] := args\n"
+            "    | IO.eprintln \"usage: OleanForge <op> <in.olean> <out.olean> <module> <declaration>\"; return 2\n"
+            "  let target := targetName.toName\n"
+            "  let (data, _) ← readModuleData (System.FilePath.mk input)\n"
+            "  let mut constants := data.constants.map (forge op target)\n"
+            "  if op == \"quot\" then\n"
+            "    constants := constants.push\n"
+            "      (.quotInfo { name := target, levelParams := [], type := mkConst ``False, kind := .type })\n"
+            "  else if !data.constants.any (fun ci => ci.name == target) then\n"
+            "    IO.eprintln s!\"no declaration named {target}\"\n"
+            "    return 3\n"
+            "  let forged : ModuleData :=\n"
+            "    { data with constants := constants, constNames := constants.map (·.name) }\n"
+            "  saveModuleData (System.FilePath.mk output) moduleName.toName forged\n"
+            "  return 0\n")
+
+        def forged_reject(case, module, op, target, *needles, before=(), after=()):
+            """Forge `target` in a copy of `module`'s `.olean` and audit `before + [module] + after`."""
+            honest = ol3.artifacts[module]
+            forged = ol3.stage / "olean-forged" / case / (module + ".olean")
+            forged.parent.mkdir(parents=True)
+            ol3.process("olean-forge-" + case,
+                        ["--run", str(forge_script), op, honest[0][0], str(forged), module, target])
+            ol3.artifacts[module] = [[str(forged)], []]
+            try:
+                return olean_reject(ol3, [*before, module, *after], *needles)
+            finally:
+                ol3.artifacts[module] = honest
+
+        # A quotient declaration of any name and type is replayed as the argument-less `quotDecl`.
+        forged_reject("quot", "OlEp1Ind", "quot", "Ep1FakeQuot", "[forgedQuotDeclaration] Ep1FakeQuot")
+        # lean4#16894: the replay skips an unsafe constructor or recursor of a safe inductive type.
+        forged_reject("unsafe-ctor", "OlEp1Ind", "unsafe-ctor", "Ep1Tree.leaf",
+                      "[unsafeCtorOrRec] Ep1Tree.leaf", "[unsafeDeclaration] Ep1Tree.leaf")
+        forged_reject("unsafe-rec", "OlEp1Ind", "unsafe-rec", "Ep1Rose.rec_1", "[unsafeCtorOrRec] Ep1Rose.rec_1")
+        # The replay never compares a stored `InductiveVal` with the one the kernel regenerates.
+        forged_reject("ind-params", "OlEp1Ind", "ind-params", "Ep1QB", "[inductiveMetadataMismatch] Ep1QB")
+        forged_reject("ind-isrec", "OlEp1Ind", "ind-isrec", "Ep1Tree", "[inductiveMetadataMismatch] Ep1Tree")
+        forged_reject("ind-nested", "OlEp1Ind", "ind-nested", "Ep1Rose", "[inductiveMetadataMismatch] Ep1Rose")
+        forged_reject("def-all", "OlEp1Ind", "def-all", "ep1Size", "[declarationAllMismatch] ep1Size")
+        # Two modules may prove one theorem (here under an ordinary and under a reserved name): both
+        # proofs are kernel-checked. `finalizeImport` attributes the name to the first module and
+        # serves the proof of the last, so a forged proof in the last one is what importers see.
+        olean_module(ol3, "OlEp1DupA", prelude_init + "theorem ep1Dup : (0 : Nat) = 0 := rfl\n", ["Init"])
+        olean_module(ol3, "OlEp1DupB", prelude_init + "theorem ep1Dup : (0 : Nat) = 0 := id rfl\n", ["Init"])
+        assert olean_accept(ol3, ["OlEp1DupA", "OlEp1DupB"])["replay"] is True
+        forged_reject("dup-served", "OlEp1DupB", "thm-value", "ep1Dup", "[loadedEnvMismatch] ep1Dup",
+                      before=["OlEp1DupA"])
+        forged_reject("dup-replayed", "OlEp1DupB", "thm-value", "ep1Dup", "[kernelReplayFailed]",
+                      after=["OlEp1DupA"])
+        olean_module(ol3, "OlEp1Fn", prelude_init + "def ep1F : Nat → Nat | 0 => 0 | n + 1 => n\n", ["Init"])
+        for user in ("OlEp1UseA", "OlEp1UseB"):
+            olean_module(ol3, user, f"prelude\nimport Init\nimport OlEp1Fn\n"
+                         f"theorem {user[0].lower() + user[1:]} : ep1F 0 = 0 := ep1F.eq_1\n", ["Init", "OlEp1Fn"])
+        assert olean_accept(ol3, ["OlEp1Fn", "OlEp1UseA", "OlEp1UseB"])["replay"] is True
+        forged_reject("dup-reserved", "OlEp1UseB", "thm-value", "ep1F.eq_1", "[loadedEnvMismatch] ep1F.eq_1",
+                      before=["OlEp1Fn", "OlEp1UseA"])
+        runner.make_tree_writable(ol3.stage)
+        shutil.rmtree(ol3.stage)
+        runner.make_tree_writable(ol3.checkout)
+        shutil.rmtree(ol3.checkout)
+        done("OleanEnvAuditor replay guards: forged quotient, inductive metadata, lean4#16894 unsafe "
+             "constructor/recursor, mutual all, and duplicate theorem copies")
     except BaseException as error:
         (suite / "failure.traceback").write_text(traceback.format_exc())
         print(f"SELF-TEST FAILED: {error}\nPreserved fixture sources/raw logs: {suite}", file=sys.stderr)
