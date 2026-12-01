@@ -522,6 +522,23 @@ theorem CalleeReturnMemGoalV2026.elim {caller : SavedCallerFrame}
       extra :=
   unwrap h
 
+theorem CalleeReturnMemGoalV2026.returnMem {caller : SavedCallerFrame}
+    {restStack : List SavedCallerFrame} {retVal : Value}
+    {memBefore memAfter : Memory} {localsAfter : List LocalSlot}
+    {extra : Prop}
+    (h : CalleeReturnMemGoalV2026 caller restStack retVal memBefore memAfter
+      localsAfter extra) :
+    ReturnMemV2026 caller restStack retVal memBefore memAfter localsAfter :=
+  (unwrap h).1
+
+theorem CalleeReturnMemGoalV2026.extra {caller : SavedCallerFrame}
+    {restStack : List SavedCallerFrame} {retVal : Value}
+    {memBefore memAfter : Memory} {localsAfter : List LocalSlot}
+    {extra : Prop}
+    (h : CalleeReturnMemGoalV2026 caller restStack retVal memBefore memAfter
+      localsAfter extra) : extra :=
+  (unwrap h).2
+
 theorem CalleeReturnMemGoalV2026.framed {caller : SavedCallerFrame}
     {restStack : List SavedCallerFrame} {retVal : Value}
     {memBefore memAfter : Memory} {localsAfter : List LocalSlot}
@@ -530,6 +547,20 @@ theorem CalleeReturnMemGoalV2026.framed {caller : SavedCallerFrame}
       localsAfter extra) :
     FramedMemV2026 (fun _ => False) memBefore memAfter :=
   (unwrap h).1.globalsFramed
+
+/-- Combine two post-return predicates under the same opaque
+`CalleeReturnMemGoalV2026` shield. -/
+theorem CalleeReturnMemGoalV2026.and {caller : SavedCallerFrame}
+    {restStack : List SavedCallerFrame} {retVal : Value}
+    {memBefore memAfter : Memory} {localsAfter : List LocalSlot}
+    {extra₁ extra₂ : Prop}
+    (h₁ : CalleeReturnMemGoalV2026 caller restStack retVal memBefore memAfter
+      localsAfter extra₁)
+    (h₂ : CalleeReturnMemGoalV2026 caller restStack retVal memBefore memAfter
+      localsAfter extra₂) :
+    CalleeReturnMemGoalV2026 caller restStack retVal memBefore memAfter
+      localsAfter (extra₁ ∧ extra₂) :=
+  wrap 3 ⟨(unwrap h₁).1, (unwrap h₁).2, (unwrap h₂).2⟩
 
 theorem CalleeReturnMemGoalV2026.mono {caller : SavedCallerFrame}
     {restStack : List SavedCallerFrame} {retVal : Value}
@@ -644,6 +675,26 @@ theorem CalleeReturnMemFieldGoalV2026.elim {caller : SavedCallerFrame}
       extra :=
   unwrap h
 
+theorem CalleeReturnMemFieldGoalV2026.returnMem {caller : SavedCallerFrame}
+    {restStack : List SavedCallerFrame} {vIdx : VariantIdx}
+    {oldFields newFields : List Value} {fIdx : FieldIdx} {fTy : Ty}
+    {retVal : Value} {memBefore memAfter : Memory}
+    {localsAfter : List LocalSlot} {extra : Prop}
+    (h : CalleeReturnMemFieldGoalV2026 caller restStack vIdx oldFields
+      newFields fIdx fTy retVal memBefore memAfter localsAfter extra) :
+    ReturnMemFieldV2026 caller restStack vIdx oldFields newFields fIdx fTy
+      retVal memBefore memAfter localsAfter :=
+  (unwrap h).1
+
+theorem CalleeReturnMemFieldGoalV2026.extra {caller : SavedCallerFrame}
+    {restStack : List SavedCallerFrame} {vIdx : VariantIdx}
+    {oldFields newFields : List Value} {fIdx : FieldIdx} {fTy : Ty}
+    {retVal : Value} {memBefore memAfter : Memory}
+    {localsAfter : List LocalSlot} {extra : Prop}
+    (h : CalleeReturnMemFieldGoalV2026 caller restStack vIdx oldFields
+      newFields fIdx fTy retVal memBefore memAfter localsAfter extra) : extra :=
+  (unwrap h).2
+
 theorem CalleeReturnMemFieldGoalV2026.framed {caller : SavedCallerFrame}
     {restStack : List SavedCallerFrame} {vIdx : VariantIdx}
     {oldFields newFields : List Value} {fIdx : FieldIdx} {fTy : Ty}
@@ -653,6 +704,40 @@ theorem CalleeReturnMemFieldGoalV2026.framed {caller : SavedCallerFrame}
       newFields fIdx fTy retVal memBefore memAfter localsAfter extra) :
     FramedMemV2026 (fun _ => False) memBefore memAfter :=
   (unwrap h).1.globalsFramed
+
+/-- Extract sibling-field borrow preservation directly through the opaque
+`CalleeReturnMemFieldGoalV2026` shield. -/
+theorem CalleeReturnMemFieldGoalV2026.siblingFieldBorrowsPreserved
+    {caller : SavedCallerFrame} {restStack : List SavedCallerFrame}
+    {vIdx : VariantIdx} {oldFields newFields : List Value} {fIdx : FieldIdx}
+    {fTy : Ty} {retVal : Value} {memBefore memAfter : Memory}
+    {localsAfter : List LocalSlot} {extra : Prop}
+    (h : CalleeReturnMemFieldGoalV2026 caller restStack vIdx oldFields
+      newFields fIdx fTy retVal memBefore memAfter localsAfter extra)
+    {tag : Nat} {e : BorrowEntry} {otherIdx : FieldIdx} {otherTy : Ty}
+    (hLook : lookupBorrow memBefore.borrows tag = some e)
+    (hDepth : e.targetFrameDepth = length restStack)
+    (hLocal : e.targetLocal = caller.destination.local_)
+    (hProj : e.targetProjection = [.field otherIdx otherTy])
+    (hNe : otherIdx ≠ fIdx) :
+    lookupBorrow memAfter.borrows tag = some e :=
+  (unwrap h).1.siblingFieldBorrowsPreserved tag e otherIdx otherTy hLook hDepth
+    hLocal hProj hNe
+
+/-- Combine two post-return predicates under the same opaque
+`CalleeReturnMemFieldGoalV2026` shield. -/
+theorem CalleeReturnMemFieldGoalV2026.and {caller : SavedCallerFrame}
+    {restStack : List SavedCallerFrame} {vIdx : VariantIdx}
+    {oldFields newFields : List Value} {fIdx : FieldIdx} {fTy : Ty}
+    {retVal : Value} {memBefore memAfter : Memory}
+    {localsAfter : List LocalSlot} {extra₁ extra₂ : Prop}
+    (h₁ : CalleeReturnMemFieldGoalV2026 caller restStack vIdx oldFields
+      newFields fIdx fTy retVal memBefore memAfter localsAfter extra₁)
+    (h₂ : CalleeReturnMemFieldGoalV2026 caller restStack vIdx oldFields
+      newFields fIdx fTy retVal memBefore memAfter localsAfter extra₂) :
+    CalleeReturnMemFieldGoalV2026 caller restStack vIdx oldFields newFields
+      fIdx fTy retVal memBefore memAfter localsAfter (extra₁ ∧ extra₂) :=
+  wrap 4 ⟨(unwrap h₁).1, (unwrap h₁).2, (unwrap h₂).2⟩
 
 theorem CalleeReturnMemFieldGoalV2026.mono {caller : SavedCallerFrame}
     {restStack : List SavedCallerFrame} {vIdx : VariantIdx}
@@ -1238,6 +1323,15 @@ theorem writeGlobalAllocBytes_allocIds {ids : List AllocId}
           cases h
           refine ⟨mem_replaceGlobalAlloc_ids hm, ?_⟩
           exact FramedMemV2026.of_replaceGlobalAlloc m _ (hId.symm ▸ hW)
+
+/-- Negative check: `writeGlobalAllocBytesV2026` rejects writes to an unmapped
+allocation id. -/
+theorem writeGlobalAllocBytes_rejects_missing {m : Memory} {aid offset : Nat}
+    {newBytes : List (Option UInt8)}
+    (hNone : lookupGlobalAlloc m.globals aid = none) :
+    writeGlobalAllocBytesV2026 m aid offset newBytes = none := by
+  unfold writeGlobalAllocBytesV2026
+  rw [hNone]
 
 /-- Negative check: `writeGlobalAllocBytesV2026` rejects writes to an immutable
 (`.not`) global allocation. -/
@@ -2339,6 +2433,23 @@ theorem StepGoalShieldV2026.no_fault {body : CapturedMir}
     (f : V2026StepFault) : v2026Step body s' ≠ .fault f :=
   no_fault_of_runsV2026 (StepGoalShieldV2026.unseal h) hReach f
 
+/-- Deterministic outcome uniqueness directly from opaque `StepGoalShieldV2026`
+derivations. -/
+theorem StepGoalShieldV2026.outcome_unique {body : CapturedMir}
+    {s : MachineState} {out₁ out₂ : MirOutcome}
+    (h₁ : StepGoalShieldV2026 body (fun o => o = out₁) s)
+    (h₂ : StepGoalShieldV2026 body (fun o => o = out₂) s) : out₁ = out₂ :=
+  runsV2026_outcome_unique (StepGoalShieldV2026.unseal h₁)
+    (StepGoalShieldV2026.unseal h₂)
+
+/-- Any terminal outcome reachable from an opaque `StepGoalShieldV2026` state
+satisfies its shielded postcondition. -/
+theorem StepGoalShieldV2026.post_of_runsTo_done {body : CapturedMir}
+    {post : MirOutcome → Prop} {s s' : MachineState} {out : MirOutcome}
+    (h : StepGoalShieldV2026 body post s) (hReach : RunsToV2026 body s s')
+    (hDone : v2026Step body s' = .done out) : post out :=
+  runsV2026_post_of_runsTo_done (StepGoalShieldV2026.unseal h) hReach hDone
+
 /-- Directly seal a resumable root-frame `.return_` step bundled with
 `ReturnMemGoalV2026` into `StepGoalShieldV2026`. -/
 theorem StepGoalShieldV2026.of_root_return {body : CapturedMir}
@@ -2368,10 +2479,11 @@ theorem StepGoalShieldV2026.of_root_return {body : CapturedMir}
       hRet hProt hInit hExtra)
 
 /-- Non-vacuity witness exercising `writeGlobalAllocBytesV2026` (positive write,
-exact in-range / before / after byte read-back, and negative rejections for
-immutable, out-of-bounds, and misaligned writes) and
-`calleeLiveGlobalAllocsV2026` (filtering caller, immutable, and unlive globals
-while keeping live mutable callee globals). -/
+exact in-range / before / after byte read-back, `FramedMemV2026` sibling
+preservation, `allocIdsOfGlobals` preservation, and negative rejections for
+missing id, immutable, out-of-bounds, misaligned, and zero-alignment writes)
+and `calleeLiveGlobalAllocsV2026` (filtering caller, immutable, and unlive
+globals while keeping live mutable callee globals). -/
 theorem stepShield_globalWrite_and_filter_nonvacuous :
     let aCaller : CapturedAllocation :=
       { allocId := 1, bytes := [some 10, some 20], relocations := [],
@@ -2385,19 +2497,27 @@ theorem stepShield_globalWrite_and_filter_nonvacuous :
     let aLive : CapturedAllocation :=
       { allocId := 4, bytes := [some 1, some 2, some 3, some 4],
         relocations := [], align := ⟨2⟩, mutability := .mut }
+    let aZeroAlign : CapturedAllocation :=
+      { allocId := 5, bytes := [some 60], relocations := [],
+        align := ⟨0⟩, mutability := .mut }
     let m0 : Memory :=
-      { emptyMemory with globals := [aCaller, aImm, aUnlive, aLive] }
+      { emptyMemory with
+        globals := [aCaller, aImm, aUnlive, aLive, aZeroAlign] }
     (∃ m1 alloc',
       writeGlobalAllocBytesV2026 m0 4 2 [some 99] = some m1 ∧
+      FramedMemV2026 (fun aid => aid = 4) m0 m1 ∧
+      allocIdsOfGlobals m1.globals = allocIdsOfGlobals m0.globals ∧
       lookupGlobalAlloc m1.globals 4 = some alloc' ∧
       get? alloc'.bytes 2 = some (some 99) ∧
       get? alloc'.bytes 0 = some (some 1) ∧
       get? alloc'.bytes 3 = some (some 4)) ∧
+    writeGlobalAllocBytesV2026 m0 99 0 [some 7] = none ∧
     writeGlobalAllocBytesV2026 m0 2 0 [some 7] = none ∧
     writeGlobalAllocBytesV2026 m0 4 3 [some 7, some 8] = none ∧
     writeGlobalAllocBytesV2026 m0 4 1 [some 7] = none ∧
-    calleeLiveGlobalAllocsV2026 [1] [3] m0.globals = [aLive] := by
-  intro aCaller aImm aUnlive aLive m0
+    writeGlobalAllocBytesV2026 m0 5 0 [some 7] = none ∧
+    calleeLiveGlobalAllocsV2026 [1] [3, 5] m0.globals = [aLive] := by
+  intro aCaller aImm aUnlive aLive aZeroAlign m0
   have hOk :
       writeGlobalAllocBytesV2026 m0 4 2 [some 99] =
         some
@@ -2409,6 +2529,24 @@ theorem stepShield_globalWrite_and_filter_nonvacuous :
     writeGlobalAllocBytes_some_of (m := m0) (aid := 4) (offset := 2)
       (alloc := aLive) (newBytes := [some 99]) rfl rfl (Nat.le_succ 3)
       (fun h => by cases h) (Nat.mod_self 2)
+  have hIdsEq :
+      allocIdsOfGlobals
+          { m0 with
+            globals :=
+              replaceGlobalAlloc
+                { aLive with bytes := spliceOptionBytesAt 2 aLive.bytes [some 99] }
+                m0.globals }.globals =
+        allocIdsOfGlobals m0.globals :=
+    writeGlobalAllocBytes_allocIds_eq hOk
+  have hFramed :
+      FramedMemV2026 (fun aid => aid = 4) m0
+        { m0 with
+          globals :=
+            replaceGlobalAlloc
+              { aLive with bytes := spliceOptionBytesAt 2 aLive.bytes [some 99] }
+              m0.globals } :=
+    (writeGlobalAllocBytes_allocIds (ids := allocIdsOfGlobals m0.globals)
+      (W := fun aid => aid = 4) hOk rfl (fun _ hb => mem_allocIdsOfGlobals hb)).2
   let ⟨alloc', hLk', hReadIn⟩ :=
     writeGlobalAllocBytes_readback_in_range (k := 0) hOk (Nat.zero_lt_succ 0)
   let ⟨allocOldB, allocB, hLkOldB, hLkB, hReadBef⟩ :=
@@ -2425,7 +2563,9 @@ theorem stepShield_globalWrite_and_filter_nonvacuous :
     change some aLive = some allocOldA at hLkOldA; injection hLkOldA
   rw [hEqB, ← hOldB] at hReadBef
   rw [hEqA, ← hOldA] at hReadAft
-  refine ⟨⟨_, alloc', hOk, hLk', hReadIn, hReadBef, hReadAft⟩, ?_, ?_, ?_, rfl⟩
+  refine ⟨⟨_, alloc', hOk, hFramed, hIdsEq, hLk', hReadIn, hReadBef, hReadAft⟩,
+    ?_, ?_, ?_, ?_, ?_, rfl⟩
+  · exact writeGlobalAllocBytes_rejects_missing (m := m0) (aid := 99) rfl
   · exact writeGlobalAllocBytes_rejects_immutable (m := m0) (aid := 2)
       (alloc := aImm) rfl rfl
   · exact writeGlobalAllocBytes_rejects_oob (m := m0) (aid := 4) (offset := 3)
@@ -2433,6 +2573,9 @@ theorem stepShield_globalWrite_and_filter_nonvacuous :
   · exact writeGlobalAllocBytes_rejects_unaligned (m := m0) (aid := 4)
       (offset := 1) (alloc := aLive) (newBytes := [some 7]) rfl
       (Or.inr (fun h => by cases h))
+  · exact writeGlobalAllocBytes_rejects_unaligned (m := m0) (aid := 5)
+      (offset := 0) (alloc := aZeroAlign) (newBytes := [some 7]) rfl
+      (Or.inl rfl)
 
 /-- Thin allow-listed `VerificationResult` bridge from `StepGoalShieldV2026`
 (inherits `Quot.sound` from
