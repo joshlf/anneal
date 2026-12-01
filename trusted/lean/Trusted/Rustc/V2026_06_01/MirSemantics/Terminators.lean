@@ -5862,8 +5862,8 @@ return `false`.
 def layoutIsSingleZeroWrapperAux (layouts : LayoutTable) : Nat → TypeLayout → Bool
   | .zero, _ => false
   | .succ fuel, l =>
-    match l.isUninhabited, l.variants with
-    | false, .single 0 =>
+    match layoutHasParamPlaceholder layouts l, l.isUninhabited, l.variants with
+    | false, false, .single 0 =>
       match l.fields with
       | .primitive => true
       | .arbitrary ({ bytes := 0 } :: .nil) _ =>
@@ -5875,7 +5875,7 @@ def layoutIsSingleZeroWrapperAux (layouts : LayoutTable) : Nat → TypeLayout �
           | .none => false
         | _ => false
       | _ => false
-    | _, _ => false
+    | _, _, _ => false
 
 /--
 Test whether peeling nested single-field variant-`0` wrappers
@@ -6123,7 +6123,8 @@ def atomicStackTypedLoad
       (targetLocals : List LocalSlot)
       (targetRootVal : Value)
       (targetDecls : List LocalDecl)
-      (targetLayouts : LayoutTable) :
+      (targetLayouts : LayoutTable)
+      (onNone : PlaceReadResult) :
       PlaceReadResult :=
     let targetDeclsEmpty : Bool :=
       match targetDecls with
@@ -6156,7 +6157,7 @@ def atomicStackTypedLoad
           baseVal
       with
       | .some loadedVal => .ok loadedVal locals
-      | .none => .ub
+      | .none => onNone
     | .ub => .ub
     | .unsupported => .unsupported
   match activeFrameSlot? locals mem.callStack entry.targetFrameDepth entry.targetLocal with
@@ -6178,8 +6179,8 @@ def atomicStackTypedLoad
           { local_ := entry.targetLocal, projection := entry.targetProjection })
     with
     | .ok v locals₂ => .ok v locals₂
-    | .unsupported => .unsupported
-    | .ub => fallbackLoad locals targetRootVal bodyLocalDecls bodyLayouts
+    | .unsupported => fallbackLoad locals targetRootVal bodyLocalDecls bodyLayouts .unsupported
+    | .ub => fallbackLoad locals targetRootVal bodyLocalDecls bodyLayouts .ub
   | .some _ => .ub
   | .none =>
     match projHasDynamicIndex entry.targetProjection with
@@ -6217,8 +6218,9 @@ def atomicStackTypedLoad
               targetLayouts
           with
           | .ok v locals₂ => .ok v locals₂
-          | .unsupported => .unsupported
-          | .ub => fallbackLoad frameTarget.locals targetRootVal targetDecls targetLayouts
+          | .unsupported =>
+            fallbackLoad frameTarget.locals targetRootVal targetDecls targetLayouts .unsupported
+          | .ub => fallbackLoad frameTarget.locals targetRootVal targetDecls targetLayouts .ub
         | _ => .ub
 
 /--
@@ -6337,7 +6339,10 @@ def atomicStackTypedStore
         (.some elemTy)
     with
     | .ok locals₂ => .ok locals₂ mem
-    | .unsupported => .unsupported
+    | .unsupported =>
+      match fallbackStore locals bodyLocalDecls bodyLayouts with
+      | .some locals₂ => .ok locals₂ mem
+      | .none => .unsupported
     | .ub =>
       match fallbackStore locals bodyLocalDecls bodyLayouts with
       | .some locals₂ => .ok locals₂ mem
@@ -6376,7 +6381,13 @@ def atomicStackTypedStore
           match commitForeignFrameLocals mem frameTarget targetLocals₂ with
           | .some mem₂ => .ok locals mem₂
           | .none => .ub
-        | .unsupported => .unsupported
+        | .unsupported =>
+          match fallbackStore frameTarget.locals targetDecls targetLayouts with
+          | .some targetLocals₂ =>
+            match commitForeignFrameLocals mem frameTarget targetLocals₂ with
+            | .some mem₂ => .ok locals mem₂
+            | .none => .ub
+          | .none => .unsupported
         | .ub =>
           match fallbackStore frameTarget.locals targetDecls targetLayouts with
           | .some targetLocals₂ =>
@@ -7066,7 +7077,10 @@ def evalAtomicIntrinsicCall
                     | false => LayoutTable.lookup bodyLayouts elemTy.layoutIdx
                     | true => findTrustedLayoutForKind? bodyLocalDecls bodyLayouts elemTy.kind
                   match ptrLayoutOpt with
-                  | .some l => Nat.beq l.size.bytes ptrBytes
+                  | .some l =>
+                    match layoutHasParamPlaceholder bodyLayouts l with
+                    | true => false
+                    | false => Nat.beq l.size.bytes ptrBytes
                   | .none => true
                 | _ => true
               match

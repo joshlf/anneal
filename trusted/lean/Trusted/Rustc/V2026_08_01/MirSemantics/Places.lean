@@ -3419,15 +3419,71 @@ def isHomogeneousUntypedFields : List Value → Bool
     | .none => false
 
 /--
+Test whether any layout index in `fieldIdxs` references a `TypeLayout` in
+`layouts` satisfying `check` (helper for `layoutHasParamPlaceholderAux`).
+-/
+@[reducible]
+def anyFieldLayoutSatisfies
+    (layouts : LayoutTable)
+    (check : TypeLayout → Bool) :
+    List Nat → Bool
+  | .nil => false
+  | flIdx :: rest =>
+    match LayoutTable.lookup layouts flIdx with
+    | .some fl =>
+      match check fl with
+      | true => true
+      | false => anyFieldLayoutSatisfies layouts check rest
+    | .none => anyFieldLayoutSatisfies layouts check rest
+
+/--
+Test whether `l` is an uninstantiated generic type-parameter placeholder slot
+(`TypeLayout.isParamPlaceholder l`, i.e. `fields = .primitive`, `size = 0`,
+`isUninhabited = false`), or a non-primitive compound layout that transitively
+references a placeholder through `l.fieldLayouts` within `fuel` steps (such as
+a pre-instantiation parametric aggregate `Wrapper<T>`, `(T, u32)`, or `[T; N]`
+synthesized by `lower_parametric_compound_layout`). Concrete non-placeholder
+`.primitive` layouts (including thin pointers `&T` whose `fieldLayouts` names
+`T`) are not themselves placeholders because their own size and alignment do
+not depend on `fieldLayouts`.
+-/
+@[reducible]
+def layoutHasParamPlaceholderAux
+    (layouts : LayoutTable) :
+    Nat → TypeLayout → Bool
+  | .zero, l => TypeLayout.isParamPlaceholder l
+  | .succ fuel, l =>
+    match TypeLayout.isParamPlaceholder l with
+    | true => true
+    | false =>
+      match l.fields with
+      | .primitive => false
+      | _ =>
+        anyFieldLayoutSatisfies
+          layouts
+          (layoutHasParamPlaceholderAux layouts fuel)
+          l.fieldLayouts
+
+/--
+Test whether `l` is (or transitively references as a compound field/element) an
+uninstantiated generic type-parameter placeholder (`layoutHasParamPlaceholderAux`
+with fuel `8`).
+-/
+@[reducible]
+def layoutHasParamPlaceholder (layouts : LayoutTable) (l : TypeLayout) : Bool :=
+  layoutHasParamPlaceholderAux layouts 8 l
+
+/--
 `true` when `l` is structurally plausible as the `TypeLayout` of an `.adt` or
-`.closure` (rejecting `.array` layouts and non-ZST single-variant `.primitive`
-entries such as `u8` at `layouts.entries[0]`).
+`.closure` (rejecting `.array` layouts, non-ZST single-variant `.primitive`
+entries such as `u8` at `layouts.entries[0]`, and uninstantiated generic
+type-parameter placeholder slots `TypeLayout.isParamPlaceholder`).
 -/
 @[reducible]
 def layoutValidForAdt (l : TypeLayout) : Bool :=
   match l.fields, l.variants with
   | .array _ _, _ => false
-  | .primitive, .single _ => Nat.beq l.size.bytes 0
+  | .primitive, .single _ => Bool.and (Nat.beq l.size.bytes 0) l.isUninhabited
   | _, _ => true
 
 /--
@@ -3435,9 +3491,10 @@ def layoutValidForAdt (l : TypeLayout) : Bool :=
 or `.closure`: accepts every `layoutValidForAdt l` entry, and when `layoutIdx`
 is a resolved non-zero index (`Nat.beq layoutIdx 0 = false`, ruling out the
 synthesized `0` index that could collide with `layouts.entries[0]`), also
-accepts inhabited single-variant `FieldsShape.primitive` wrapper layouts
-(such as `#[repr(transparent)]` primitive-wrapper ADTs flattened to their inner
-scalar or pointer layout).
+accepts inhabited non-zero-sized single-variant `FieldsShape.primitive` wrapper
+layouts (such as `#[repr(transparent)]` primitive-wrapper ADTs flattened to
+their inner scalar or pointer layout, while still rejecting uninstantiated
+`TypeLayout.isParamPlaceholder` slots with `size = 0`).
 
 Reference (The Rust Reference, "The transparent representation"):
 <https://doc.rust-lang.org/1.98.0/reference/type-layout.html#the-transparent-representation>
@@ -3456,8 +3513,36 @@ def layoutValidForResolvedAdt (layoutIdx : Nat) (l : TypeLayout) : Bool :=
   | true => true
   | false =>
     match Nat.beq layoutIdx 0, l.isUninhabited, l.fields, l.variants with
-    | false, false, .primitive, .single _ => true
+    | false, false, .primitive, .single _ => Nat.ble 1 l.size.bytes
     | _, _, _, _ => false
+
+/--
+`true` when `l` at a capture-assigned (trusted) layout index—including `0` when
+recorded in `fieldLayouts` of a resolved pointer/reference layout—is valid to
+size and align an `.adt` or `.closure`: accepts every `layoutValidForAdt l`
+entry as well as inhabited non-zero-sized single-variant `FieldsShape.primitive`
+wrapper layouts (such as `#[repr(transparent)]` primitive-wrapper ADTs, while
+rejecting uninstantiated `TypeLayout.isParamPlaceholder` slots with `size = 0`).
+
+Reference (The Rust Reference, "The transparent representation"):
+<https://doc.rust-lang.org/1.98.0/reference/type-layout.html#the-transparent-representation>
+
+> "The transparent representation can only be used on a struct or an enum with a
+> single variant that has:
+> - any number of fields with size 0 and alignment 1 (e.g. PhantomData<T>), and
+> - at most one other field.
+>
+> Structs and enums with this representation have the same layout and ABI as the
+> only non-size 0 non-alignment 1 field, if present, or unit otherwise."
+-/
+@[reducible]
+def layoutValidForTrustedAdt (l : TypeLayout) : Bool :=
+  match layoutValidForAdt l with
+  | true => true
+  | false =>
+    match l.isUninhabited, l.fields, l.variants with
+    | false, .primitive, .single _ => Nat.ble 1 l.size.bytes
+    | _, _, _ => false
 
 /--
 `true` when `idx` is either `0` (the default index assigned to `Ty`s synthesized
@@ -3474,9 +3559,213 @@ def isUnresolvedLayoutIdx (layouts : LayoutTable) (idx : Nat) : Bool :=
     | .none => true
 
 /--
+Layout index of the element type recorded by the capture on the `TypeLayout` of
+a slice fat pointer or reference type `ptrTy` (`&[T]`, `&mut [T]`, `*const [T]`,
+or `*mut [T]`), or `.none` when `ptrTy` is not such a type, its layout entry
+does not have that shape, or the referenced element layout is an uninstantiated
+generic type-parameter placeholder (`layoutHasParamPlaceholder`).
+
+This reads a fact supplied by `trusted/rustc-capture`, not a Rust guarantee:
+`LayoutTableBuilder::intern_ty_layout_depth` records the layout of `T` as the
+single `fieldLayouts` entry of the layout of a pointer or reference to `[T]`.
+The entry is used only when `ptrTy.layoutIdx` is a resolved index
+(`isUnresolvedLayoutIdx layouts ptrTy.layoutIdx = false`) whose layout is shaped
+like a slice fat pointer: two pointer widths, `FieldsShape.arbitrary`, and
+exactly one in-range non-placeholder `fieldLayouts` entry. Every other entry
+yields `.none`, so a synthesized `layoutIdx` or generic placeholder never adopts
+an unrelated or uninstantiated layout.
+-/
+@[reducible]
+def slicePtrElemLayoutIdx? (layouts : LayoutTable) (ptrTy : Ty) : Option Nat :=
+  match ptrTy.kind with
+  | .ref _ (.slice _) | .rawPtr _ (.slice _) =>
+    match isUnresolvedLayoutIdx layouts ptrTy.layoutIdx with
+    | true => .none
+    | false =>
+      match LayoutTable.lookup layouts ptrTy.layoutIdx with
+      | .some { size := pSz, fields := .arbitrary _ _, fieldLayouts := flIdx :: .nil, .. } =>
+        match
+          Nat.beq pSz.bytes (Nat.mul 2 (layoutPointerBytes layouts)),
+          LayoutTable.lookup layouts flIdx
+        with
+        | true, .some fl =>
+          match layoutHasParamPlaceholder layouts fl with
+          | true => .none
+          | false => .some flIdx
+        | _, _ => .none
+      | _ => .none
+  | _ => .none
+
+/--
+Layout index of the sized pointee recorded by the capture on the `TypeLayout`
+of a thin pointer or reference type `ptrTy` (`&T`, `&mut T`, `*const T`, or
+`*mut T` for sized `T`), or `.none` when `ptrTy` is not such a type, its layout
+entry does not have that shape, or the referenced pointee layout is an
+uninstantiated generic type-parameter placeholder (`layoutHasParamPlaceholder`).
+
+Reads the capture-supplied fact from
+`LayoutTableBuilder::intern_ty_layout_depth`: the layout of a thin pointer or
+reference to a sized pointee `T` records `T`'s layout index (which may be `0`,
+because children are interned before their enclosing pointer) as its single
+`fieldLayouts` entry. Requires `isUnresolvedLayoutIdx layouts ptrTy.layoutIdx =
+false`, pointer width `layoutPointerBytes layouts`, `FieldsShape.primitive`,
+and one in-range non-placeholder `fieldLayouts` index.
+-/
+@[reducible]
+def thinPtrPointeeLayoutIdx? (layouts : LayoutTable) (ptrTy : Ty) : Option Nat :=
+  match ptrTy.kind with
+  | .ref _ pointee | .rawPtr _ pointee =>
+    match pointee with
+    | .slice _ | .str | .dynamic _ => .none
+    | _ =>
+      match isUnresolvedLayoutIdx layouts ptrTy.layoutIdx with
+      | true => .none
+      | false =>
+        match LayoutTable.lookup layouts ptrTy.layoutIdx with
+        | .some { size := pSz, fields := .primitive, fieldLayouts := flIdx :: .nil, .. } =>
+          match
+            Nat.beq pSz.bytes (layoutPointerBytes layouts),
+            LayoutTable.lookup layouts flIdx
+          with
+          | true, .some fl =>
+            match layoutHasParamPlaceholder layouts fl with
+            | true => .none
+            | false => .some flIdx
+          | _, _ => .none
+        | _ => .none
+  | _ => .none
+
+/--
+Test whether a concrete (non-placeholder) `TypeLayout` `l` is structurally
+compatible with `kind` as a candidate layout when checking uniqueness across
+`localDecls`.
+-/
+@[reducible]
+def layoutCompatibleForKindCandidate
+    (layouts : LayoutTable)
+    (kind : RigidTy)
+    (l : TypeLayout) :
+    Bool :=
+  match layoutHasParamPlaceholder layouts l with
+  | true => false
+  | false =>
+    match kind with
+    | .adt _ _ | .closure _ _ => layoutValidForTrustedAdt l
+    | .tuple ks =>
+      match l.fields with
+      | .arbitrary offsets _ => Nat.beq (length offsets) (length ks)
+      | _ => false
+    | .array _ n =>
+      match l.fields with
+      | .array _ count => Nat.beq count n
+      | _ => false
+    | .rawPtr _ _ | .ref _ _ =>
+      let ptrBytes := layoutPointerBytes layouts
+      Bool.or
+        (Nat.beq l.size.bytes ptrBytes)
+        (Nat.beq l.size.bytes (Nat.mul 2 ptrBytes))
+    | _ =>
+      match rigidTyKindByteSize kind with
+      | .some sz => Nat.beq l.size.bytes sz
+      | .none => true
+
+/--
+Extract the capture-assigned layout index for `kind` named by a single
+`LocalDecl` (direct declaration, array/slice element `fieldLayouts`, resolved
+slice fat-pointer element `fieldLayouts`, or resolved thin-pointer pointee
+`fieldLayouts`), rejecting placeholder layouts (`layoutHasParamPlaceholder`) and
+structurally incompatible entries.
+-/
+@[reducible]
+def declCandidateLayoutIdx?
+    (layouts : LayoutTable)
+    (kind : RigidTy)
+    (decl : LocalDecl) :
+    Option Nat :=
+  match rigidTyEq decl.ty.kind kind with
+  | true =>
+    match LayoutTable.lookup layouts decl.ty.layoutIdx with
+    | .some l =>
+      match layoutCompatibleForKindCandidate layouts kind l with
+      | true => .some decl.ty.layoutIdx
+      | false => .none
+    | .none => .none
+  | false =>
+    match decl.ty.kind with
+    | .array ek _ | .slice ek =>
+      match rigidTyEq ek kind with
+      | false => .none
+      | true =>
+        match LayoutTable.lookup layouts decl.ty.layoutIdx with
+        | .some { fields := .array _ _, fieldLayouts := flIdx :: _, .. } =>
+          match LayoutTable.lookup layouts flIdx with
+          | .some fl =>
+            match layoutCompatibleForKindCandidate layouts kind fl with
+            | true => .some flIdx
+            | false => .none
+          | .none => .none
+        | _ => .none
+    | .ref _ (.slice ek) | .rawPtr _ (.slice ek) =>
+      match rigidTyEq ek kind with
+      | false => .none
+      | true => slicePtrElemLayoutIdx? layouts decl.ty
+    | .ref _ pk | .rawPtr _ pk =>
+      match rigidTyEq pk kind with
+      | false => .none
+      | true => thinPtrPointeeLayoutIdx? layouts decl.ty
+    | _ => .none
+
+/--
+Scan all declarations in `localDecls` for capture-assigned layout indices of
+`kind`: returns `.none` if no declaration supplies one, `.some (.some idx)` if
+every matching declaration agrees on `idx`, and `.some .none` if two
+declarations disagree (for example two const-generic instantiations `Buf<0>`
+and `Buf<16>` whose `RigidTy.adt` kinds coincide).
+-/
+@[reducible]
+def uniqueKindLayoutIdxAux
+    (layouts : LayoutTable)
+    (kind : RigidTy)
+    (acc : Option (Option Nat)) :
+    List LocalDecl → Option (Option Nat)
+  | .nil => acc
+  | decl :: rest =>
+    match acc with
+    | .some .none => .some .none
+    | _ =>
+      let nextAcc : Option (Option Nat) :=
+        match declCandidateLayoutIdx? layouts kind decl with
+        | .none => acc
+        | .some idx =>
+          match acc with
+          | .none => .some (.some idx)
+          | .some (.some prevIdx) =>
+            match Nat.beq prevIdx idx with
+            | true => .some (.some prevIdx)
+            | false => .some .none
+          | .some .none => .some .none
+      uniqueKindLayoutIdxAux layouts kind nextAcc rest
+
+/--
+`true` when two declarations in `localDecls` name distinct concrete layout
+indices for the same `RigidTy` kind `kind` (preventing kind-equality layout
+reuse across distinct const-generic ADT instantiations).
+-/
+@[reducible]
+def kindHasAmbiguousLayout
+    (localDecls : List LocalDecl)
+    (layouts : LayoutTable)
+    (kind : RigidTy) :
+    Bool :=
+  match uniqueKindLayoutIdxAux layouts kind .none localDecls with
+  | .some .none => true
+  | _ => false
+
+/--
 Search `localDecls` for an array or slice declaration whose element kind
-structurally matches `kind` and whose `TypeLayout` in `layouts` records an
-element layout index `flIdx :: _`, returning `{ kind := kind, layoutIdx := flIdx }`.
+structurally matches `kind` and whose `TypeLayout` in `layouts` records a
+non-placeholder element layout index `flIdx :: _`, returning
+`{ kind := kind, layoutIdx := flIdx }`.
 -/
 @[reducible]
 def findContainerElemTyWithKind?
@@ -3496,14 +3785,21 @@ def findContainerElemTyWithKind?
       | true =>
         match LayoutTable.lookup layouts decl.ty.layoutIdx with
         | .some { fields := .array _ _, fieldLayouts := flIdx :: _, .. } =>
-          .some { kind := kind, layoutIdx := flIdx }
+          match LayoutTable.lookup layouts flIdx with
+          | .some fl =>
+            match layoutHasParamPlaceholder layouts fl with
+            | true => findContainerElemTyWithKind? layouts rest kind
+            | false => .some { kind := kind, layoutIdx := flIdx }
+          | .none => findContainerElemTyWithKind? layouts rest kind
         | _ => findContainerElemTyWithKind? layouts rest kind
     | .none => findContainerElemTyWithKind? layouts rest kind
 
 /--
 Look up `kind` in `localDecls` first by exact `LocalDecl` match
 (`findDeclTyWithKind?`), then by array/slice container `fieldLayouts`
-(`findContainerElemTyWithKind?`).
+(`findContainerElemTyWithKind?`), failing closed (`.none`) when `kind` has
+ambiguous layouts across `localDecls` (distinct const-generic ADT
+instantiations) or resolves to an uninstantiated generic placeholder slot.
 -/
 @[reducible]
 def findDeclOrContainerElemTyWithKind?
@@ -3511,58 +3807,24 @@ def findDeclOrContainerElemTyWithKind?
     (layouts : LayoutTable)
     (kind : RigidTy) :
     Option Ty :=
-  match findDeclTyWithKind? localDecls kind with
-  | .some declTy => .some declTy
-  | .none => findContainerElemTyWithKind? layouts localDecls kind
+  match kindHasAmbiguousLayout localDecls layouts kind with
+  | true => .none
+  | false =>
+    match findDeclTyWithKind? localDecls kind with
+    | .some declTy =>
+      match LayoutTable.lookup layouts declTy.layoutIdx with
+      | .some l =>
+        match layoutHasParamPlaceholder layouts l with
+        | true => .none
+        | false => .some declTy
+      | .none => .some declTy
+    | .none => findContainerElemTyWithKind? layouts localDecls kind
 
 /--
-Layout index of the element type recorded by the capture on the `TypeLayout` of
-a slice fat pointer or reference type `ptrTy` (`&[T]`, `&mut [T]`, `*const [T]`,
-or `*mut [T]`), or `.none` when `ptrTy` is not such a type or its layout entry
-does not have that shape.
-
-This reads a fact supplied by `trusted/rustc-capture`, not a Rust guarantee:
-`LayoutTableBuilder::intern_ty_layout_depth` records the layout of `T` as the
-single `fieldLayouts` entry of the layout of a pointer or reference to `[T]`.
-The entry is used only when `ptrTy.layoutIdx` is a resolved index
-(`isUnresolvedLayoutIdx layouts ptrTy.layoutIdx = false`) whose layout is shaped
-like a slice fat pointer: two pointer widths, `FieldsShape.arbitrary`, and
-exactly one in-range `fieldLayouts` entry. Every other entry yields `.none`, so
-a synthesized `layoutIdx` never adopts the field layout of an unrelated type.
+Helper for `findSlicePtrElemTyWithKind?` walking `localDecls`.
 -/
 @[reducible]
-def slicePtrElemLayoutIdx? (layouts : LayoutTable) (ptrTy : Ty) : Option Nat :=
-  match ptrTy.kind with
-  | .ref _ (.slice _) | .rawPtr _ (.slice _) =>
-    match isUnresolvedLayoutIdx layouts ptrTy.layoutIdx with
-    | true => .none
-    | false =>
-      match LayoutTable.lookup layouts ptrTy.layoutIdx with
-      | .some { size := pSz, fields := .arbitrary _ _, fieldLayouts := flIdx :: .nil, .. } =>
-        match
-          Bool.and
-            (Nat.beq pSz.bytes (Nat.mul 2 (layoutPointerBytes layouts)))
-            (Nat.ble (.succ flIdx) (length layouts.entries))
-        with
-        | true => .some flIdx
-        | false => .none
-      | _ => .none
-  | _ => .none
-
-/--
-Search `localDecls` for a slice fat pointer or reference declaration (`&[T]`,
-`&mut [T]`, `*const [T]`, or `*mut [T]`) whose element kind structurally matches
-`kind` and whose layout records the element layout index
-(`slicePtrElemLayoutIdx?`), returning `{ kind := kind, layoutIdx := flIdx }`.
-
-Complements `findContainerElemTyWithKind?`, which finds an element layout only
-through an array or slice typed declaration: a body that receives `&[T]` without
-declaring a local of type `T` or `[T; N]` still names the layout of `T` this
-way. As for the other declaration finders, reuse of the layout rests on equal
-`RigidTy` kinds denoting the same monomorphized type.
--/
-@[reducible]
-def findSlicePtrElemTyWithKind?
+def findSlicePtrElemTyWithKindAux
     (layouts : LayoutTable) :
     List LocalDecl → RigidTy → Option Ty
   | .nil, _ => .none
@@ -3575,89 +3837,40 @@ def findSlicePtrElemTyWithKind?
     match elemKindOpt with
     | .some ek =>
       match rigidTyEq ek kind with
-      | false => findSlicePtrElemTyWithKind? layouts rest kind
+      | false => findSlicePtrElemTyWithKindAux layouts rest kind
       | true =>
         match slicePtrElemLayoutIdx? layouts decl.ty with
         | .some flIdx => .some { kind := kind, layoutIdx := flIdx }
-        | .none => findSlicePtrElemTyWithKind? layouts rest kind
-    | .none => findSlicePtrElemTyWithKind? layouts rest kind
+        | .none => findSlicePtrElemTyWithKindAux layouts rest kind
+    | .none => findSlicePtrElemTyWithKindAux layouts rest kind
 
 /--
-`true` when `l` at a capture-assigned (trusted) layout index—including `0` when
-recorded in `fieldLayouts` of a resolved pointer/reference layout—is valid to
-size and align an `.adt` or `.closure`: accepts every `layoutValidForAdt l`
-entry as well as inhabited single-variant `FieldsShape.primitive` wrapper
-layouts (such as `#[repr(transparent)]` primitive-wrapper ADTs).
+Search `localDecls` for a slice fat pointer or reference declaration (`&[T]`,
+`&mut [T]`, `*const [T]`, or `*mut [T]`) whose element kind structurally matches
+`kind` and whose layout records the element layout index
+(`slicePtrElemLayoutIdx?`), returning `{ kind := kind, layoutIdx := flIdx }`.
+Fails closed (`.none`) when `kind` has ambiguous layouts across `localDecls`.
 
-Reference (The Rust Reference, "The transparent representation"):
-<https://doc.rust-lang.org/1.98.0/reference/type-layout.html#the-transparent-representation>
-
-> "The transparent representation can only be used on a struct or an enum with a
-> single variant that has:
-> - any number of fields with size 0 and alignment 1 (e.g. PhantomData<T>), and
-> - at most one other field.
->
-> Structs and enums with this representation have the same layout and ABI as the
-> only non-size 0 non-alignment 1 field, if present, or unit otherwise."
+Complements `findContainerElemTyWithKind?`, which finds an element layout only
+through an array or slice typed declaration: a body that receives `&[T]` without
+declaring a local of type `T` or `[T; N]` still names the layout of `T` this
+way.
 -/
 @[reducible]
-def layoutValidForTrustedAdt (l : TypeLayout) : Bool :=
-  match layoutValidForAdt l with
-  | true => true
-  | false =>
-    match l.isUninhabited, l.fields, l.variants with
-    | false, .primitive, .single _ => true
-    | _, _, _ => false
+def findSlicePtrElemTyWithKind?
+    (layouts : LayoutTable)
+    (localDecls : List LocalDecl)
+    (kind : RigidTy) :
+    Option Ty :=
+  match kindHasAmbiguousLayout localDecls layouts kind with
+  | true => .none
+  | false => findSlicePtrElemTyWithKindAux layouts localDecls kind
 
 /--
-Layout index of the sized pointee recorded by the capture on the `TypeLayout`
-of a thin pointer or reference type `ptrTy` (`&T`, `&mut T`, `*const T`, or
-`*mut T` for sized `T`), or `.none` when `ptrTy` is not such a type or its
-layout entry does not have that shape.
-
-Reads the capture-supplied fact from
-`LayoutTableBuilder::intern_ty_layout_depth`: the layout of a thin pointer or
-reference to a sized pointee `T` records `T`'s layout index (which may be `0`,
-because children are interned before their enclosing pointer) as its single
-`fieldLayouts` entry. Requires `isUnresolvedLayoutIdx layouts ptrTy.layoutIdx =
-false`, pointer width `layoutPointerBytes layouts`, `FieldsShape.primitive`,
-and one in-range `fieldLayouts` index.
+Helper for `findThinPtrPointeeTyWithKind?` walking `localDecls`.
 -/
 @[reducible]
-def thinPtrPointeeLayoutIdx? (layouts : LayoutTable) (ptrTy : Ty) : Option Nat :=
-  match ptrTy.kind with
-  | .ref _ pointee | .rawPtr _ pointee =>
-    match pointee with
-    | .slice _ | .str | .dynamic _ => .none
-    | _ =>
-      match isUnresolvedLayoutIdx layouts ptrTy.layoutIdx with
-      | true => .none
-      | false =>
-        match LayoutTable.lookup layouts ptrTy.layoutIdx with
-        | .some { size := pSz, fields := .primitive, fieldLayouts := flIdx :: .nil, .. } =>
-          match
-            Bool.and
-              (Nat.beq pSz.bytes (layoutPointerBytes layouts))
-              (Nat.ble (.succ flIdx) (length layouts.entries))
-          with
-          | true => .some flIdx
-          | false => .none
-        | _ => .none
-  | _ => .none
-
-/--
-Search `localDecls` for a thin pointer or reference declaration (`&T`,
-`&mut T`, `*const T`, or `*mut T`) whose pointee kind structurally matches
-`kind` and whose layout records the pointee layout index
-(`thinPtrPointeeLayoutIdx?`), returning `{ kind := kind, layoutIdx := flIdx }`.
-
-Complements `findDeclOrContainerElemTyWithKind?` and
-`findSlicePtrElemTyWithKind?`: a body that receives or returns `&T` / `*const T`
-without declaring a local of type `T` or `[T; N]` still names the layout of `T`
-(including when `T` is interned at `entries[0]`).
--/
-@[reducible]
-def findThinPtrPointeeTyWithKind?
+def findThinPtrPointeeTyWithKindAux
     (layouts : LayoutTable) :
     List LocalDecl → RigidTy → Option Ty
   | .nil, _ => .none
@@ -3670,19 +3883,42 @@ def findThinPtrPointeeTyWithKind?
     match pointeeKindOpt with
     | .some pk =>
       match rigidTyEq pk kind with
-      | false => findThinPtrPointeeTyWithKind? layouts rest kind
+      | false => findThinPtrPointeeTyWithKindAux layouts rest kind
       | true =>
         match thinPtrPointeeLayoutIdx? layouts decl.ty with
         | .some flIdx => .some { kind := kind, layoutIdx := flIdx }
-        | .none => findThinPtrPointeeTyWithKind? layouts rest kind
-    | .none => findThinPtrPointeeTyWithKind? layouts rest kind
+        | .none => findThinPtrPointeeTyWithKindAux layouts rest kind
+    | .none => findThinPtrPointeeTyWithKindAux layouts rest kind
+
+/--
+Search `localDecls` for a thin pointer or reference declaration (`&T`,
+`&mut T`, `*const T`, or `*mut T`) whose pointee kind structurally matches
+`kind` and whose layout records the pointee layout index
+(`thinPtrPointeeLayoutIdx?`), returning `{ kind := kind, layoutIdx := flIdx }`.
+Fails closed (`.none`) when `kind` has ambiguous layouts across `localDecls`.
+
+Complements `findDeclOrContainerElemTyWithKind?` and
+`findSlicePtrElemTyWithKind?`: a body that receives or returns `&T` / `*const T`
+without declaring a local of type `T` or `[T; N]` still names the layout of `T`
+(including when `T` is interned at `entries[0]`).
+-/
+@[reducible]
+def findThinPtrPointeeTyWithKind?
+    (layouts : LayoutTable)
+    (localDecls : List LocalDecl)
+    (kind : RigidTy) :
+    Option Ty :=
+  match kindHasAmbiguousLayout localDecls layouts kind with
+  | true => .none
+  | false => findThinPtrPointeeTyWithKindAux layouts localDecls kind
 
 /--
 Look up the `TypeLayout` of `kind` recorded in `fieldLayouts` of a resolved
 slice fat pointer (`findSlicePtrElemTyWithKind?`) or thin pointer/reference
 (`findThinPtrPointeeTyWithKind?`) declaration in `localDecls`. Because the
 enclosing pointer declaration itself has a resolved non-zero `layoutIdx`, its
-`fieldLayouts` entry is capture-assigned even when it equals `0`.
+`fieldLayouts` entry is capture-assigned even when it equals `0`. Fails closed
+(`.none`) when `kind` has ambiguous layouts across `localDecls`.
 -/
 @[reducible]
 def findPtrOrSliceTargetLayout?
@@ -3702,6 +3938,8 @@ Look up the capture-assigned `TypeLayout` of `kind` across `localDecls` (exact
 or container element declarations via `findDeclOrContainerElemTyWithKind?`,
 resolved slice fat pointer element `fieldLayouts`, and resolved thin pointer or
 reference pointee `fieldLayouts`), including entries interned at index `0`.
+Fails closed (`.none`) on ambiguous const-generic ADT layouts or uninstantiated
+generic placeholder slots.
 -/
 @[reducible]
 def findTrustedLayoutForKind?
@@ -3710,7 +3948,13 @@ def findTrustedLayoutForKind?
     (kind : RigidTy) :
     Option TypeLayout :=
   match findDeclOrContainerElemTyWithKind? localDecls layouts kind with
-  | .some declTy => LayoutTable.lookup layouts declTy.layoutIdx
+  | .some declTy =>
+    match LayoutTable.lookup layouts declTy.layoutIdx with
+    | .some l =>
+      match layoutHasParamPlaceholder layouts l with
+      | true => .none
+      | false => .some l
+    | .none => .none
   | .none => findPtrOrSliceTargetLayout? localDecls layouts kind
 
 /--
@@ -3864,7 +4108,13 @@ def tyResolvedIsUninhabited
     | .adt _ _ | .closure _ _ | .array _ (.succ _) | .tuple (_ :: _) =>
       let layoutOpt : Option TypeLayout :=
         match isUnresolvedLayoutIdx layouts rTy.layoutIdx with
-        | false => LayoutTable.lookup layouts rTy.layoutIdx
+        | false =>
+          match LayoutTable.lookup layouts rTy.layoutIdx with
+          | .some l =>
+            match layoutHasParamPlaceholder layouts l with
+            | true => .none
+            | false => .some l
+          | .none => .none
         | true => findTrustedLayoutForKind? localDecls layouts ty.kind
       match layoutOpt with
       | .some l => l.isUninhabited
@@ -3875,7 +4125,11 @@ def tyResolvedIsUninhabited
 Walk `proj` from `baseTy` like `resolveProjectedTy`, but resolve `.deref` and
 `.index`/`.constantIndex` inner types through container `fieldLayouts` and
 `findDeclOrContainerElemTyWithKind?`, assigning `unresolvedLayoutIdx layouts`
-instead of `0` when no compiler layout is in scope.
+instead of `0` when no compiler layout is in scope. On `.deref`, the pointer's
+own capture-supplied pointee layout (`thinPtrPointeeLayoutIdx?`) takes
+precedence over kind-based `localDecls` lookup so distinct const-generic ADTs
+never hijack each other's pointee layout, and uninstantiated generic
+placeholder pointee/field/element layouts map to `unresolvedLayoutIdx layouts`.
 -/
 @[reducible]
 def resolveProjectedTyResolved
@@ -3894,7 +4148,13 @@ def resolveProjectedTyResolved
           match l.variants with
           | .single _ =>
             match get? l.fieldLayouts fieldIdx with
-            | .some flIdx => { fieldTy with layoutIdx := flIdx }
+            | .some flIdx =>
+              match LayoutTable.lookup layouts flIdx with
+              | .some fl =>
+                match layoutHasParamPlaceholder layouts fl with
+                | true => { fieldTy with layoutIdx := unresolvedLayoutIdx layouts }
+                | false => { fieldTy with layoutIdx := flIdx }
+              | .none => resolveTyWithLocalDecls localDecls layouts fieldTy
             | .none => resolveTyWithLocalDecls localDecls layouts fieldTy
           | _ => resolveTyWithLocalDecls localDecls layouts fieldTy
         | .none => resolveTyWithLocalDecls localDecls layouts fieldTy
@@ -3915,19 +4175,28 @@ def resolveProjectedTyResolved
     match pointeeTyOf baseTy with
     | .some { kind := inner, .. } =>
       let innerTy : Ty :=
-        match findDeclOrContainerElemTyWithKind? localDecls layouts inner with
-        | .some declTy => declTy
+        match thinPtrPointeeLayoutIdx? layouts baseTy with
+        | .some flIdx => { kind := inner, layoutIdx := flIdx }
         | .none =>
-          match LayoutTable.lookup layouts baseTy.layoutIdx with
-          | .some { size := pSz, fields := .primitive, fieldLayouts := flIdx :: .nil, .. } =>
+          let hasPlaceholderPointee : Bool :=
             match
-              Bool.and
-                (Nat.beq pSz.bytes (layoutPointerBytes layouts))
-                (Nat.ble (.succ flIdx) (length layouts.entries))
+              isUnresolvedLayoutIdx layouts baseTy.layoutIdx,
+              LayoutTable.lookup layouts baseTy.layoutIdx
             with
-            | true => { kind := inner, layoutIdx := flIdx }
-            | false => { kind := inner, layoutIdx := synthKindLayoutIdx layouts inner }
-          | _ => { kind := inner, layoutIdx := synthKindLayoutIdx layouts inner }
+            | false, .some { size := pSz, fields := .primitive, fieldLayouts := flIdx :: .nil, .. } =>
+              match
+                Nat.beq pSz.bytes (layoutPointerBytes layouts),
+                LayoutTable.lookup layouts flIdx
+              with
+              | true, .some fl => layoutHasParamPlaceholder layouts fl
+              | _, _ => false
+            | _, _ => false
+          match hasPlaceholderPointee with
+          | true => { kind := inner, layoutIdx := unresolvedLayoutIdx layouts }
+          | false =>
+            match findDeclOrContainerElemTyWithKind? localDecls layouts inner with
+            | .some declTy => declTy
+            | .none => { kind := inner, layoutIdx := synthKindLayoutIdx layouts inner }
       resolveProjectedTyResolved localDecls layouts innerTy rest
     | .none => .none
   | .index _ :: rest =>
@@ -3936,7 +4205,12 @@ def resolveProjectedTyResolved
       let elemTy : Ty :=
         match LayoutTable.lookup layouts baseTy.layoutIdx with
         | .some { fields := .array _ _, fieldLayouts := flIdx :: _, .. } =>
-          { kind := ek, layoutIdx := flIdx }
+          match LayoutTable.lookup layouts flIdx with
+          | .some fl =>
+            match layoutHasParamPlaceholder layouts fl with
+            | true => { kind := ek, layoutIdx := unresolvedLayoutIdx layouts }
+            | false => { kind := ek, layoutIdx := flIdx }
+          | .none => { kind := ek, layoutIdx := synthKindLayoutIdx layouts ek }
         | _ =>
           match findDeclOrContainerElemTyWithKind? localDecls layouts ek with
           | .some declTy => declTy
@@ -3949,7 +4223,12 @@ def resolveProjectedTyResolved
       let elemTy : Ty :=
         match LayoutTable.lookup layouts baseTy.layoutIdx with
         | .some { fields := .array _ _, fieldLayouts := flIdx :: _, .. } =>
-          { kind := ek, layoutIdx := flIdx }
+          match LayoutTable.lookup layouts flIdx with
+          | .some fl =>
+            match layoutHasParamPlaceholder layouts fl with
+            | true => { kind := ek, layoutIdx := unresolvedLayoutIdx layouts }
+            | false => { kind := ek, layoutIdx := flIdx }
+          | .none => { kind := ek, layoutIdx := synthKindLayoutIdx layouts ek }
         | _ =>
           match findDeclOrContainerElemTyWithKind? localDecls layouts ek with
           | .some declTy => declTy
@@ -4027,41 +4306,83 @@ def operandTyResolved
   | .constant c => .some c.ty
 
 /--
+Helper for `findArrayElemStrideAndAlign?` scanning all array/slice declarations
+in `localDecls` whose element kind matches `kind`, failing closed (`.some .none`)
+if two matching declarations disagree on `(stride.bytes, align)`.
+-/
+@[reducible]
+def findArrayElemStrideAndAlignAux
+    (layouts : LayoutTable)
+    (kind : RigidTy)
+    (acc : Option (Option (Nat × Nat))) :
+    List LocalDecl → Option (Option (Nat × Nat))
+  | .nil => acc
+  | decl :: rest =>
+    match acc with
+    | .some .none => .some .none
+    | _ =>
+      let candOpt : Option (Nat × Nat) :=
+        let elemKindOpt : Option RigidTy :=
+          match decl.ty.kind with
+          | .array ek _ => .some ek
+          | .slice ek => .some ek
+          | _ => .none
+        match elemKindOpt with
+        | .some ek =>
+          match rigidTyEq ek kind with
+          | false => .none
+          | true =>
+            match LayoutTable.lookup layouts decl.ty.layoutIdx with
+            | .some l =>
+              match layoutHasParamPlaceholder layouts l with
+              | true => .none
+              | false =>
+                match l.fields with
+                | .array stride _ =>
+                  match Nat.ble 1 stride.bytes with
+                  | true =>
+                    let a :=
+                      match Nat.ble 1 l.align.bytes with
+                      | true => l.align.bytes
+                      | false => 1
+                    .some (stride.bytes, a)
+                  | false => .none
+                | _ => .none
+            | .none => .none
+        | .none => .none
+      let nextAcc : Option (Option (Nat × Nat)) :=
+        match candOpt with
+        | .none => acc
+        | .some (s, a) =>
+          match acc with
+          | .none => .some (.some (s, a))
+          | .some (.some (ps, pa)) =>
+            match Bool.and (Nat.beq ps s) (Nat.beq pa a) with
+            | true => .some (.some (ps, pa))
+            | false => .some .none
+          | .some .none => .some .none
+      findArrayElemStrideAndAlignAux layouts kind nextAcc rest
+
+/--
 Search `localDecls` for an array or slice declaration whose element kind
 structurally matches `kind` and whose `TypeLayout` in `layouts` has
 `fields = .array stride _`, returning `(stride.bytes, layout.align.bytes)`.
+Fails closed (`.none`) when `kind` has ambiguous layouts across `localDecls`,
+when two matching array/slice declarations disagree on `(stride, align)`, or
+when the layout references an uninstantiated generic placeholder.
 -/
 @[reducible]
 def findArrayElemStrideAndAlign?
-    (layouts : LayoutTable) :
-    List LocalDecl → RigidTy → Option (Nat × Nat)
-  | .nil, _ => .none
-  | decl :: rest, kind =>
-    let elemKindOpt : Option RigidTy :=
-      match decl.ty.kind with
-      | .array ek _ => .some ek
-      | .slice ek => .some ek
-      | _ => .none
-    match elemKindOpt with
-    | .some ek =>
-      match rigidTyEq ek kind with
-      | false => findArrayElemStrideAndAlign? layouts rest kind
-      | true =>
-        match LayoutTable.lookup layouts decl.ty.layoutIdx with
-        | .some l =>
-          match l.fields with
-          | .array stride _ =>
-            match Nat.ble 1 stride.bytes with
-            | true =>
-              let a :=
-                match Nat.ble 1 l.align.bytes with
-                | true => l.align.bytes
-                | false => 1
-              .some (stride.bytes, a)
-            | false => findArrayElemStrideAndAlign? layouts rest kind
-          | _ => findArrayElemStrideAndAlign? layouts rest kind
-        | .none => findArrayElemStrideAndAlign? layouts rest kind
-    | .none => findArrayElemStrideAndAlign? layouts rest kind
+    (layouts : LayoutTable)
+    (localDecls : List LocalDecl)
+    (kind : RigidTy) :
+    Option (Nat × Nat) :=
+  match kindHasAmbiguousLayout localDecls layouts kind with
+  | true => .none
+  | false =>
+    match findArrayElemStrideAndAlignAux layouts kind .none localDecls with
+    | .some (.some sa) => .some sa
+    | _ => .none
 
 /--
 Accumulate the `#[repr(C)]` `(sizeBytes, alignBytes)` across tuple element
@@ -4093,7 +4414,10 @@ Compute `(sizeBytes, alignBytes)` of `ty` using `localDecls` and `layouts` with
 structural recursion on `fuel`:
 - Resolves `ty` via `resolveTyWithLocalDecls localDecls layouts ty`.
 - Checks structural compatibility of `LayoutTable.lookup layouts rTy.layoutIdx`
-  with `rTy.kind`.
+  with `rTy.kind`, rejecting uninstantiated generic placeholder layouts
+  (`layoutHasParamPlaceholder`).
+- Returns `.none` for dynamically sized kinds (`.slice _`, `.str`,
+  `.dynamic _`, `.foreign _`).
 - Falls back to structural tuple layout only for `isLayoutFreeTupleKinds`
   (`()`, `(T,)`, or homogeneous primitive `(T, T, ...)`), refusing unlaid-out
   heterogeneous tuples whose `repr(Rust)` layout depends on compiler reordering.
@@ -4108,85 +4432,117 @@ def tyByteSizeAndAlignAux
     let rTy := resolveTyWithLocalDecls localDecls layouts ty
     match rTy.kind with
     | .tuple .nil | .fnDef _ _ | .never => .some (0, 1)
+    | .slice _ | .str | .dynamic _ | .foreign _ | .param _ _ => .none
     | .array elemKind n =>
-      let layoutSizeAlignOpt : Option (Nat × Nat) :=
-        let checkArrLayout : Option TypeLayout → Option (Nat × Nat)
-          | .some l =>
-            match l.fields with
-            | .array stride count =>
-              match Nat.beq count n with
-              | false => .none
-              | true =>
-                let a :=
-                  match Nat.ble 1 l.align.bytes with
-                  | true => l.align.bytes
-                  | false => 1
-                let sz :=
-                  match Nat.beq l.size.bytes 0, Nat.ble 1 stride.bytes with
-                  | true, true => Nat.mul n stride.bytes
-                  | _, _ => l.size.bytes
-                .some (sz, a)
-            | _ => .none
-          | .none => .none
-        match checkArrLayout (LayoutTable.lookup layouts rTy.layoutIdx) with
+      let directIsPlaceholder : Bool :=
+        match isUnresolvedLayoutIdx layouts rTy.layoutIdx with
+        | true => false
+        | false =>
+          match LayoutTable.lookup layouts rTy.layoutIdx with
+          | .some l => layoutHasParamPlaceholder layouts l
+          | .none => false
+      match directIsPlaceholder with
+      | true => .none
+      | false =>
+        let layoutSizeAlignOpt : Option (Nat × Nat) :=
+          let checkArrLayout : Option TypeLayout → Option (Nat × Nat)
+            | .some l =>
+              match layoutHasParamPlaceholder layouts l with
+              | true => .none
+              | false =>
+                match l.fields with
+                | .array stride count =>
+                  match Nat.beq count n with
+                  | false => .none
+                  | true =>
+                    let a :=
+                      match Nat.ble 1 l.align.bytes with
+                      | true => l.align.bytes
+                      | false => 1
+                    let sz :=
+                      match Nat.beq l.size.bytes 0, Nat.ble 1 stride.bytes with
+                      | true, true => Nat.mul n stride.bytes
+                      | _, _ => l.size.bytes
+                    .some (sz, a)
+                | _ => .none
+            | .none => .none
+          match checkArrLayout (LayoutTable.lookup layouts rTy.layoutIdx) with
+          | .some sa => .some sa
+          | .none => checkArrLayout (findPtrOrSliceTargetLayout? localDecls layouts rTy.kind)
+        match layoutSizeAlignOpt with
         | .some sa => .some sa
-        | .none => checkArrLayout (findPtrOrSliceTargetLayout? localDecls layouts rTy.kind)
-      match layoutSizeAlignOpt with
-      | .some sa => .some sa
-      | .none =>
-        let elemTy : Ty :=
-          match
-            isUnresolvedLayoutIdx layouts rTy.layoutIdx,
-            LayoutTable.lookup layouts rTy.layoutIdx
-          with
-          | false, .some { fields := .array _ _, fieldLayouts := flIdx :: _, .. } =>
-            { kind := elemKind, layoutIdx := flIdx }
-          | _, _ =>
-            match findSlicePtrElemTyWithKind? layouts localDecls elemKind with
-            | .some slicePtrElemTy => slicePtrElemTy
-            | .none =>
-              resolveTyWithLocalDecls
-                localDecls
-                layouts
-                { kind := elemKind, layoutIdx := unresolvedLayoutIdx layouts }
-        match tyByteSizeAndAlignAux localDecls layouts fuel elemTy with
-        | .some (elemSz, elemAlign) => .some (Nat.mul n elemSz, elemAlign)
-        | .none => .none
-    | .tuple (k :: ks) =>
-      let layoutSizeAlignOpt : Option (Nat × Nat) :=
-        let checkTupleLayout : Option TypeLayout → Option (Nat × Nat)
-          | .some l =>
-            match layoutMatchesAggregateVariant l 0 (length (k :: ks)) with
-            | false => .none
-            | true =>
-              let a :=
-                match Nat.ble 1 l.align.bytes with
-                | true => l.align.bytes
-                | false => 1
-              .some (l.size.bytes, a)
-          | .none => .none
-        match checkTupleLayout (LayoutTable.lookup layouts rTy.layoutIdx) with
-        | .some sa => .some sa
-        | .none => checkTupleLayout (findPtrOrSliceTargetLayout? localDecls layouts rTy.kind)
-      match layoutSizeAlignOpt with
-      | .some sa => .some sa
-      | .none =>
-        match isLayoutFreeTupleKinds (k :: ks) with
-        | false => .none
-        | true =>
-          foldTupleKindsCReprAux
-            (fun fk =>
-              tyByteSizeAndAlignAux
-                localDecls
-                layouts
-                fuel
-                (resolveTyWithLocalDecls
+        | .none =>
+          let elemTy : Ty :=
+            match
+              isUnresolvedLayoutIdx layouts rTy.layoutIdx,
+              LayoutTable.lookup layouts rTy.layoutIdx
+            with
+            | false, .some { fields := .array _ _, fieldLayouts := flIdx :: _, .. } =>
+              match LayoutTable.lookup layouts flIdx with
+              | .some fl =>
+                match layoutHasParamPlaceholder layouts fl with
+                | true => { kind := elemKind, layoutIdx := unresolvedLayoutIdx layouts }
+                | false => { kind := elemKind, layoutIdx := flIdx }
+              | .none => { kind := elemKind, layoutIdx := unresolvedLayoutIdx layouts }
+            | _, _ =>
+              match findSlicePtrElemTyWithKind? layouts localDecls elemKind with
+              | .some slicePtrElemTy => slicePtrElemTy
+              | .none =>
+                resolveTyWithLocalDecls
                   localDecls
                   layouts
-                  { kind := fk, layoutIdx := unresolvedLayoutIdx layouts }))
-            0
-            1
-            (k :: ks)
+                  { kind := elemKind, layoutIdx := unresolvedLayoutIdx layouts }
+          match tyByteSizeAndAlignAux localDecls layouts fuel elemTy with
+          | .some (elemSz, elemAlign) => .some (Nat.mul n elemSz, elemAlign)
+          | .none => .none
+    | .tuple (k :: ks) =>
+      let directIsPlaceholder : Bool :=
+        match isUnresolvedLayoutIdx layouts rTy.layoutIdx with
+        | true => false
+        | false =>
+          match LayoutTable.lookup layouts rTy.layoutIdx with
+          | .some l => layoutHasParamPlaceholder layouts l
+          | .none => false
+      match directIsPlaceholder with
+      | true => .none
+      | false =>
+        let layoutSizeAlignOpt : Option (Nat × Nat) :=
+          let checkTupleLayout : Option TypeLayout → Option (Nat × Nat)
+            | .some l =>
+              match layoutHasParamPlaceholder layouts l with
+              | true => .none
+              | false =>
+                match layoutMatchesAggregateVariant l 0 (length (k :: ks)) with
+                | false => .none
+                | true =>
+                  let a :=
+                    match Nat.ble 1 l.align.bytes with
+                    | true => l.align.bytes
+                    | false => 1
+                  .some (l.size.bytes, a)
+            | .none => .none
+          match checkTupleLayout (LayoutTable.lookup layouts rTy.layoutIdx) with
+          | .some sa => .some sa
+          | .none => checkTupleLayout (findPtrOrSliceTargetLayout? localDecls layouts rTy.kind)
+        match layoutSizeAlignOpt with
+        | .some sa => .some sa
+        | .none =>
+          match isLayoutFreeTupleKinds (k :: ks) with
+          | false => .none
+          | true =>
+            foldTupleKindsCReprAux
+              (fun fk =>
+                tyByteSizeAndAlignAux
+                  localDecls
+                  layouts
+                  fuel
+                  (resolveTyWithLocalDecls
+                    localDecls
+                    layouts
+                    { kind := fk, layoutIdx := unresolvedLayoutIdx layouts }))
+              0
+              1
+              (k :: ks)
     | .adt _ _ | .closure _ _ =>
       let fallbackAdtOpt : Option (Nat × Nat) :=
         match findArrayElemStrideAndAlign? layouts localDecls rTy.kind with
@@ -4194,7 +4550,11 @@ def tyByteSizeAndAlignAux
         | .none =>
           match findPtrOrSliceTargetLayout? localDecls layouts rTy.kind with
           | .some l =>
-            match layoutValidForTrustedAdt l with
+            match
+              Bool.and
+                (Bool.not (layoutHasParamPlaceholder layouts l))
+                (layoutValidForTrustedAdt l)
+            with
             | true =>
               let a :=
                 match Nat.ble 1 l.align.bytes with
@@ -4205,24 +4565,59 @@ def tyByteSizeAndAlignAux
           | .none => .none
       match LayoutTable.lookup layouts rTy.layoutIdx with
       | .some l =>
-        match layoutValidForResolvedAdt rTy.layoutIdx l with
-        | false => fallbackAdtOpt
+        match layoutHasParamPlaceholder layouts l with
         | true =>
-          let a :=
-            match Nat.ble 1 l.align.bytes with
-            | true => l.align.bytes
-            | false => 1
-          .some (l.size.bytes, a)
+          match isUnresolvedLayoutIdx layouts rTy.layoutIdx with
+          | true => fallbackAdtOpt
+          | false => .none
+        | false =>
+          match layoutValidForResolvedAdt rTy.layoutIdx l with
+          | false => fallbackAdtOpt
+          | true =>
+            let a :=
+              match Nat.ble 1 l.align.bytes with
+              | true => l.align.bytes
+              | false => 1
+            .some (l.size.bytes, a)
       | .none => fallbackAdtOpt
     | _ =>
-      match rigidTyByteSize layouts rTy with
+      let szOpt : Option Nat :=
+        match rigidTyKindByteSize rTy.kind with
+        | .some sz => .some sz
+        | .none =>
+          match isUnresolvedLayoutIdx layouts rTy.layoutIdx with
+          | true =>
+            match rTy.kind with
+            | .float _ =>
+              match LayoutTable.lookup layouts rTy.layoutIdx with
+              | .some l =>
+                match layoutHasParamPlaceholder layouts l with
+                | true => .none
+                | false => .some l.size.bytes
+              | .none => .none
+            | _ => .none
+          | false =>
+            match LayoutTable.lookup layouts rTy.layoutIdx with
+            | .some l =>
+              match layoutHasParamPlaceholder layouts l with
+              | true => .none
+              | false => .some l.size.bytes
+            | .none => .none
+      match szOpt with
       | .none => .none
       | .some sz =>
         let a :=
           match LayoutTable.lookup layouts rTy.layoutIdx with
           | .some l =>
-            match l.fields, Nat.beq l.size.bytes sz with
-            | .primitive, true =>
+            match
+              Bool.and
+                (Bool.not (isUnresolvedLayoutIdx layouts rTy.layoutIdx))
+                (Bool.and
+                  (Bool.not (layoutHasParamPlaceholder layouts l))
+                  (Nat.beq l.size.bytes sz)),
+              l.fields
+            with
+            | true, .primitive =>
               match Nat.ble 1 l.align.bytes with
               | true => l.align.bytes
               | false => 1
@@ -4255,6 +4650,7 @@ def tyByteSize
 /--
 Resolve the `TypeLayout` of an aggregate `.aggregate aggVar fields` of static
 type `curTy` in `layouts`: the entry at `curTy.layoutIdx` is used only when it
+is not an uninstantiated generic placeholder (`layoutHasParamPlaceholder`) and
 is shaped like `(aggVar, length fields)` (`layoutMatchesAggregateVariant`), and
 `.none` is returned otherwise. In particular, a synthesized `layoutIdx == 0`
 whose `entries[0]` does not match is *not* replaced by some other entry of the
@@ -4269,7 +4665,13 @@ def lookupAggregateLayout?
     (aggVar : VariantIdx)
     (fields : List Value) :
     Option TypeLayout :=
-  let directOpt := LayoutTable.lookup layouts curTy.layoutIdx
+  let directOpt : Option TypeLayout :=
+    match LayoutTable.lookup layouts curTy.layoutIdx with
+    | .some l =>
+      match layoutHasParamPlaceholder layouts l with
+      | true => .none
+      | false => .some l
+    | .none => .none
   match curTy.kind with
   | .tuple ks =>
     match directOpt with
@@ -4300,8 +4702,10 @@ of optional type `encTyOpt`, active downcast variant `activeVariant`, and
 optional runtime value `encValOpt`.
 
 Uses `TypeLayout` (`FieldsShape.arbitrary`, `FieldsShape.union`,
-`FieldsShape.array`, or `VariantsShape.multiple`) from `layouts` when present,
-falling back to structural tuple element widths or prior runtime field sizes.
+`FieldsShape.array`, or `VariantsShape.multiple`) from `layouts` when present
+and validated against `encTyOpt` (rejecting uninstantiated generic placeholders
+and out-of-range/missing downcast variants on multi-variant enums), falling
+back to structural tuple element widths or prior runtime field sizes.
 
 Reference (`compiler/rustc_abi/src/lib.rs` at commit
 `14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`):
@@ -4326,34 +4730,61 @@ def aggregateFieldByteOffset?
         match encValOpt with
         | .some (.aggregate aggVar fields) =>
           lookupAggregateLayout? layouts encTy aggVar fields
-        | _ => LayoutTable.lookup layouts encTy.layoutIdx
+        | _ =>
+          match LayoutTable.lookup layouts encTy.layoutIdx with
+          | .none => .none
+          | .some l =>
+            match layoutHasParamPlaceholder layouts l with
+            | true => .none
+            | false =>
+              match encTy.kind with
+              | .adt _ _ | .closure _ _ =>
+                match layoutValidForResolvedAdt encTy.layoutIdx l with
+                | true => .some l
+                | false => .none
+              | .tuple ks =>
+                match layoutMatchesAggregateVariant l 0 (length ks) with
+                | true => .some l
+                | false => .none
+              | .array _ n =>
+                match l.fields with
+                | .array _ count =>
+                  match Nat.beq count n with
+                  | true => .some l
+                  | false => .none
+                | _ => .none
+              | _ => .none
       match layoutOpt with
       | .none => .none
       | .some layout =>
-        let shape :=
+        let shapeOpt : Option FieldsShape :=
           match activeVariant, layout.variants with
-          | .some vIdx, .multiple _ _ variants =>
-            match get? variants vIdx with
-            | .some vShape => vShape
-            | .none => layout.fields
-          | _, _ => layout.fields
-        match shape with
-        | .arbitrary offsets _ =>
+          | .some vIdx, .multiple _ _ variants => get? variants vIdx
+          | .none, .multiple _ _ _ => .none
+          | .some vIdx, .single sIdx =>
+            match Nat.beq vIdx sIdx with
+            | true => .some layout.fields
+            | false => .none
+          | .none, .single _ => .some layout.fields
+          | _, .empty => .none
+        match shapeOpt with
+        | .none => .none
+        | .some (.arbitrary offsets _) =>
           match get? offsets fieldIdx with
           | .some off => .some off.bytes
           | .none => .none
-        | .union count =>
+        | .some (.union count) =>
           match Nat.ble (.succ fieldIdx) count with
           | true => .some 0
           | false => .none
-        | .array stride count =>
+        | .some (.array stride count) =>
           match Nat.ble (.succ fieldIdx) count with
           | true => .some (Nat.mul fieldIdx stride.bytes)
           | false => .none
-        | .primitive =>
-          match encValOpt, Nat.beq fieldIdx 0 with
-          | .none, true => .some 0
-          | _, _ => .none
+        | .some .primitive =>
+          match Nat.beq fieldIdx 0 with
+          | true => .some 0
+          | false => .none
   match layoutOffOpt with
   | .some off => .some off
   | .none =>
@@ -4465,9 +4896,15 @@ def projectionChainByteOffset?
         | true, .none, .some curTy =>
           match LayoutTable.lookup layouts curTy.layoutIdx with
           | .some layout =>
-            match get? layout.fieldLayouts fieldIdx with
-            | .some flIdx => { fieldTy with layoutIdx := flIdx }
-            | .none => fieldTy
+            match layoutHasParamPlaceholder layouts layout, get? layout.fieldLayouts fieldIdx with
+            | false, .some flIdx =>
+              match LayoutTable.lookup layouts flIdx with
+              | .some fl =>
+                match layoutHasParamPlaceholder layouts fl with
+                | true => { fieldTy with layoutIdx := unresolvedLayoutIdx layouts }
+                | false => { fieldTy with layoutIdx := flIdx }
+              | .none => fieldTy
+            | _, _ => fieldTy
           | .none => fieldTy
         | _, _, _ => fieldTy
       let nextFieldTy := resolveTyWithLocalDecls localDecls layouts rawNextFieldTy
@@ -4484,6 +4921,24 @@ def projectionChainByteOffset?
       match curTyOpt with
       | .some rawCurTy => .some (resolveTyWithLocalDecls localDecls layouts rawCurTy)
       | .none => .none
+    let curArrayLayoutOpt : Option (Size × Nat × List Nat) :=
+      match resolvedCurTyOpt with
+      | .some curTy =>
+        match LayoutTable.lookup layouts curTy.layoutIdx with
+        | .some l =>
+          match layoutHasParamPlaceholder layouts l, l.fields with
+          | false, .array stride count =>
+            let lenOk : Bool :=
+              match curTy.kind with
+              | .array _ arrN => Nat.beq count arrN
+              | .slice _ => true
+              | _ => false
+            match lenOk with
+            | true => .some (stride, count, l.fieldLayouts)
+            | false => .none
+          | _, _ => .none
+        | .none => .none
+      | .none => .none
     let nextElemTyOpt : Option Ty :=
       match resolvedCurTyOpt with
       | .some curTy =>
@@ -4496,8 +4951,14 @@ def projectionChainByteOffset?
         | .none => .none
         | .some ek =>
           let flIdxOpt : Option Nat :=
-            match LayoutTable.lookup layouts curTy.layoutIdx with
-            | .some { fields := .array _ _, fieldLayouts := flIdx :: _, .. } => .some flIdx
+            match curArrayLayoutOpt with
+            | .some (_, _, flIdx :: _) =>
+              match LayoutTable.lookup layouts flIdx with
+              | .some fl =>
+                match layoutHasParamPlaceholder layouts fl with
+                | true => .none
+                | false => .some flIdx
+              | .none => .none
             | _ => .none
           match flIdxOpt with
           | .some flIdx => .some { kind := ek, layoutIdx := flIdx }
@@ -4509,14 +4970,11 @@ def projectionChainByteOffset?
                 { kind := ek, layoutIdx := unresolvedLayoutIdx layouts })
       | .none => .none
     let layoutStrideOpt : Option Nat :=
-      match resolvedCurTyOpt with
-      | .some curTy =>
-        match LayoutTable.lookup layouts curTy.layoutIdx with
-        | .some { fields := .array stride _, .. } =>
-          match Nat.ble 1 stride.bytes with
-          | true => .some stride.bytes
-          | false => .none
-        | _ => .none
+      match curArrayLayoutOpt with
+      | .some (stride, _, _) =>
+        match Nat.ble 1 stride.bytes with
+        | true => .some stride.bytes
+        | false => .none
       | .none => .none
     match curValOpt with
     | .some (.aggregate 0 elems) =>
@@ -4568,14 +5026,8 @@ def projectionChainByteOffset?
     | .some _ => .none
     | .none =>
       let layoutElemStrideOpt : Option (Nat × Nat) :=
-        match resolvedCurTyOpt with
-        | .some curTy =>
-          match LayoutTable.lookup layouts curTy.layoutIdx with
-          | .some layout =>
-            match layout.fields with
-            | .array stride count => .some (stride.bytes, count)
-            | _ => .none
-          | .none => .none
+        match curArrayLayoutOpt with
+        | .some (stride, count, _) => .some (stride.bytes, count)
         | .none => .none
       match layoutElemStrideOpt with
       | .some (elemSz, arrLen) =>
@@ -4657,28 +5109,53 @@ def projectionChainByteOffset?
       | .some { kind := .array ek _, .. } => .some ek
       | .some { kind := .slice ek, .. } => .some ek
       | _ => .none
-    let elemTyOpt : Option Ty :=
-      match resolvedCurTyOpt, elemKindOpt with
-      | .some curTy, .some ek =>
+    let curArrayLayoutOpt : Option (Size × Nat × List Nat) :=
+      match resolvedCurTyOpt with
+      | .some curTy =>
         match LayoutTable.lookup layouts curTy.layoutIdx with
-        | .some { fields := .array _ _, fieldLayouts := flIdx :: _, .. } =>
-          .some { kind := ek, layoutIdx := flIdx }
+        | .some l =>
+          match layoutHasParamPlaceholder layouts l, l.fields with
+          | false, .array stride count =>
+            let lenOk : Bool :=
+              match curTy.kind with
+              | .array _ arrN => Nat.beq count arrN
+              | .slice _ => true
+              | _ => false
+            match lenOk with
+            | true => .some (stride, count, l.fieldLayouts)
+            | false => .none
+          | _, _ => .none
+        | .none => .none
+      | .none => .none
+    let elemTyOpt : Option Ty :=
+      match elemKindOpt with
+      | .some ek =>
+        match curArrayLayoutOpt with
+        | .some (_, _, flIdx :: _) =>
+          match LayoutTable.lookup layouts flIdx with
+          | .some fl =>
+            match layoutHasParamPlaceholder layouts fl with
+            | true => .some { kind := ek, layoutIdx := unresolvedLayoutIdx layouts }
+            | false => .some { kind := ek, layoutIdx := flIdx }
+          | .none =>
+            .some
+              (resolveTyWithLocalDecls
+                localDecls
+                layouts
+                { kind := ek, layoutIdx := unresolvedLayoutIdx layouts })
         | _ =>
           .some
             (resolveTyWithLocalDecls
               localDecls
               layouts
               { kind := ek, layoutIdx := unresolvedLayoutIdx layouts })
-      | _, _ => .none
+      | .none => .none
     let layoutStrideOpt : Option Nat :=
-      match resolvedCurTyOpt with
-      | .some curTy =>
-        match LayoutTable.lookup layouts curTy.layoutIdx with
-        | .some { fields := .array stride _, .. } =>
-          match Nat.ble 1 stride.bytes with
-          | true => .some stride.bytes
-          | false => .none
-        | _ => .none
+      match curArrayLayoutOpt with
+      | .some (stride, _, _) =>
+        match Nat.ble 1 stride.bytes with
+        | true => .some stride.bytes
+        | false => .none
       | .none => .none
     match curValOpt with
     | .some (.aggregate 0 elems) =>
@@ -4720,21 +5197,17 @@ def projectionChainByteOffset?
     | .some _ => .none
     | .none =>
       let arrStrideCountOpt : Option (Nat × Option Nat) :=
-        match resolvedCurTyOpt with
-        | .some curTy =>
-          match LayoutTable.lookup layouts curTy.layoutIdx with
-          | .some { fields := .array stride count, .. } =>
-            .some (count, .some stride.bytes)
-          | _ =>
-            match curTy.kind with
-            | .array ek arrLen =>
-              let fbTy :=
-                match elemTyOpt with
-                | .some et => et
-                | .none => { kind := ek, layoutIdx := unresolvedLayoutIdx layouts }
-              .some (arrLen, tyByteSize localDecls layouts fbTy)
-            | _ => .none
-        | .none => .none
+        match curArrayLayoutOpt with
+        | .some (stride, count, _) => .some (count, .some stride.bytes)
+        | .none =>
+          match resolvedCurTyOpt with
+          | .some { kind := .array ek arrLen, .. } =>
+            let fbTy :=
+              match elemTyOpt with
+              | .some et => et
+              | .none => { kind := ek, layoutIdx := unresolvedLayoutIdx layouts }
+            .some (arrLen, tyByteSize localDecls layouts fbTy)
+          | _ => .none
       match arrStrideCountOpt with
       | .none => .none
       | .some (arrLen, strideOpt) =>
@@ -6466,88 +6939,109 @@ def tyByteAlignAux
   | .zero, _ => 1
   | .succ fuel, ty =>
     let rTy := resolveTyWithLocalDecls localDecls layouts ty
-    let directLayoutAlignOpt : Option Nat :=
-      match LayoutTable.lookup layouts rTy.layoutIdx with
-      | .none => .none
-      | .some l =>
-        let ok : Bool :=
-          match rTy.kind with
-          | .adt _ _ | .closure _ _ => layoutValidForResolvedAdt rTy.layoutIdx l
-          | .tuple ks => layoutMatchesAggregateVariant l 0 (length ks)
-          | .array _ n =>
-            match l.fields with
-            | .array _ count => Nat.beq count n
-            | _ => false
-          | _ =>
-            match l.fields, rigidTyByteSize layouts rTy with
-            | .primitive, .some sz =>
-              Bool.and (Bool.not (isUnresolvedLayoutIdx layouts rTy.layoutIdx)) (Nat.beq l.size.bytes sz)
-            | _, _ => false
-        match ok with
-        | false => .none
-        | true =>
-          match Nat.ble 1 l.align.bytes with
-          | true => .some l.align.bytes
-          | false => .some 1
-    match directLayoutAlignOpt with
-    | .some a => a
-    | .none =>
-      match tyKindByteAlign layouts rTy.kind with
-      | .some a =>
-        match Nat.ble 1 a with
-        | true => a
-        | false => 1
-      | .none =>
-        match findArrayElemStrideAndAlign? layouts localDecls rTy.kind with
-        | .some (_, a) => a
-        | .none =>
-          let ptrOrSliceAlignOpt : Option Nat :=
-            match findPtrOrSliceTargetLayout? localDecls layouts rTy.kind with
-            | .none => .none
-            | .some l =>
-              let ok : Bool :=
-                match rTy.kind with
-                | .adt _ _ | .closure _ _ => layoutValidForTrustedAdt l
-                | .tuple ks => layoutMatchesAggregateVariant l 0 (length ks)
-                | .array _ n =>
-                  match l.fields with
-                  | .array _ count => Nat.beq count n
-                  | _ => false
+    let directIsPlaceholder : Bool :=
+      match isUnresolvedLayoutIdx layouts rTy.layoutIdx with
+      | true => false
+      | false =>
+        match LayoutTable.lookup layouts rTy.layoutIdx with
+        | .some l => layoutHasParamPlaceholder layouts l
+        | .none => false
+    match directIsPlaceholder with
+    | true => 1
+    | false =>
+      let directLayoutAlignOpt : Option Nat :=
+        match LayoutTable.lookup layouts rTy.layoutIdx with
+        | .none => .none
+        | .some l =>
+          match layoutHasParamPlaceholder layouts l with
+          | true => .none
+          | false =>
+            let ok : Bool :=
+              match rTy.kind with
+              | .adt _ _ | .closure _ _ => layoutValidForResolvedAdt rTy.layoutIdx l
+              | .tuple ks => layoutMatchesAggregateVariant l 0 (length ks)
+              | .array _ n =>
+                match l.fields with
+                | .array _ count => Nat.beq count n
                 | _ => false
-              match ok with
-              | false => .none
-              | true =>
-                match Nat.ble 1 l.align.bytes with
-                | true => .some l.align.bytes
-                | false => .some 1
-          match ptrOrSliceAlignOpt with
-          | .some a => a
+              | _ =>
+                match l.fields, rigidTyByteSize layouts rTy with
+                | .primitive, .some sz =>
+                  Bool.and (Bool.not (isUnresolvedLayoutIdx layouts rTy.layoutIdx)) (Nat.beq l.size.bytes sz)
+                | _, _ => false
+            match ok with
+            | false => .none
+            | true =>
+              match Nat.ble 1 l.align.bytes with
+              | true => .some l.align.bytes
+              | false => .some 1
+      match directLayoutAlignOpt with
+      | .some a => a
+      | .none =>
+        match tyKindByteAlign layouts rTy.kind with
+        | .some a =>
+          match Nat.ble 1 a with
+          | true => a
+          | false => 1
+        | .none =>
+          match findArrayElemStrideAndAlign? layouts localDecls rTy.kind with
+          | .some (_, a) => a
           | .none =>
-            match rTy.kind with
-            | .array elem _ | .slice elem =>
-              let elemTy : Ty :=
-                match
-                  isUnresolvedLayoutIdx layouts rTy.layoutIdx,
-                  LayoutTable.lookup layouts rTy.layoutIdx
-                with
-                | false, .some { fields := .array _ _, fieldLayouts := flIdx :: _, .. } =>
-                  { kind := elem, layoutIdx := flIdx }
-                | _, _ =>
-                  match findSlicePtrElemTyWithKind? layouts localDecls elem with
-                  | .some slicePtrElemTy => slicePtrElemTy
-                  | .none => { kind := elem, layoutIdx := unresolvedLayoutIdx layouts }
-              tyByteAlignAux localDecls layouts fuel elemTy
-            | .tuple (k :: ks) =>
-              foldTupleMaxAlignAux
-                (fun fk =>
-                  tyByteAlignAux
-                    localDecls
-                    layouts
-                    fuel
-                    { kind := fk, layoutIdx := unresolvedLayoutIdx layouts })
-                1
-                (k :: ks)
-            | _ => 1
+            let ptrOrSliceAlignOpt : Option Nat :=
+              match findPtrOrSliceTargetLayout? localDecls layouts rTy.kind with
+              | .none => .none
+              | .some l =>
+                match layoutHasParamPlaceholder layouts l with
+                | true => .none
+                | false =>
+                  let ok : Bool :=
+                    match rTy.kind with
+                    | .adt _ _ | .closure _ _ => layoutValidForTrustedAdt l
+                    | .tuple ks => layoutMatchesAggregateVariant l 0 (length ks)
+                    | .array _ n =>
+                      match l.fields with
+                      | .array _ count => Nat.beq count n
+                      | _ => false
+                    | _ => false
+                  match ok with
+                  | false => .none
+                  | true =>
+                    match Nat.ble 1 l.align.bytes with
+                    | true => .some l.align.bytes
+                    | false => .some 1
+            match ptrOrSliceAlignOpt with
+            | .some a => a
+            | .none =>
+              match rTy.kind with
+              | .array elem _ | .slice elem =>
+                let elemTy : Ty :=
+                  match
+                    isUnresolvedLayoutIdx layouts rTy.layoutIdx,
+                    LayoutTable.lookup layouts rTy.layoutIdx
+                  with
+                  | false, .some { fields := .array _ _, fieldLayouts := flIdx :: _, .. } =>
+                    match LayoutTable.lookup layouts flIdx with
+                    | .some fl =>
+                      match layoutHasParamPlaceholder layouts fl with
+                      | true => { kind := elem, layoutIdx := unresolvedLayoutIdx layouts }
+                      | false => { kind := elem, layoutIdx := flIdx }
+                    | .none => { kind := elem, layoutIdx := unresolvedLayoutIdx layouts }
+                  | _, _ =>
+                    match findSlicePtrElemTyWithKind? layouts localDecls elem with
+                    | .some slicePtrElemTy => slicePtrElemTy
+                    | .none => { kind := elem, layoutIdx := unresolvedLayoutIdx layouts }
+                tyByteAlignAux localDecls layouts fuel elemTy
+              | .tuple (k :: ks) =>
+                foldTupleMaxAlignAux
+                  (fun fk =>
+                    tyByteAlignAux
+                      localDecls
+                      layouts
+                      fuel
+                      { kind := fk, layoutIdx := unresolvedLayoutIdx layouts })
+                  1
+                  (k :: ks)
+              | _ => 1
 
 @[reducible]
 def tyByteAlign
@@ -6580,8 +7074,9 @@ def foldTupleMaxExactAlign?
 /--
 Compute the exact guaranteed ABI byte alignment of `ty` when known from
 `layouts`, `tyKindByteAlign`, or `localDecls` (returning `.none` for ADTs,
-closures, dynamic trait objects, and foreign types that have no `TypeLayout`
-entry, rather than conservatively defaulting their container alignment to `1`).
+closures, dynamic trait objects, foreign types, and uninstantiated generic
+placeholder layouts that have no concrete `TypeLayout` entry, rather than
+conservatively defaulting their container alignment to `1`).
 -/
 @[reducible]
 def tyExactByteAlignAux
@@ -6591,97 +7086,118 @@ def tyExactByteAlignAux
   | .zero, _ => .none
   | .succ fuel, ty =>
     let rTy := resolveTyWithLocalDecls localDecls layouts ty
-    let directLayoutAlignOpt : Option Nat :=
-      match LayoutTable.lookup layouts rTy.layoutIdx with
-      | .none => .none
-      | .some l =>
-        let ok : Bool :=
-          match rTy.kind with
-          | .adt _ _ | .closure _ _ => layoutValidForResolvedAdt rTy.layoutIdx l
-          | .tuple ks => layoutMatchesAggregateVariant l 0 (length ks)
-          | .array _ n =>
-            match l.fields with
-            | .array _ count => Nat.beq count n
-            | _ => false
-          | _ =>
-            match l.fields, rigidTyByteSize layouts rTy with
-            | .primitive, .some sz =>
-              Bool.and
-                (Bool.not (isUnresolvedLayoutIdx layouts rTy.layoutIdx))
-                (Nat.beq l.size.bytes sz)
-            | _, _ => false
-        match ok with
-        | false => .none
-        | true =>
-          match Nat.ble 1 l.align.bytes with
-          | true => .some l.align.bytes
-          | false => .some 1
-    match directLayoutAlignOpt with
-    | .some a => .some a
-    | .none =>
-      match tyKindByteAlign layouts rTy.kind with
-      | .some a =>
-        match Nat.ble 1 a with
-        | true => .some a
-        | false => .some 1
+    let directIsPlaceholder : Bool :=
+      match isUnresolvedLayoutIdx layouts rTy.layoutIdx with
+      | true => false
+      | false =>
+        match LayoutTable.lookup layouts rTy.layoutIdx with
+        | .some l => layoutHasParamPlaceholder layouts l
+        | .none => false
+    match directIsPlaceholder with
+    | true => .none
+    | false =>
+      let directLayoutAlignOpt : Option Nat :=
+        match LayoutTable.lookup layouts rTy.layoutIdx with
+        | .none => .none
+        | .some l =>
+          match layoutHasParamPlaceholder layouts l with
+          | true => .none
+          | false =>
+            let ok : Bool :=
+              match rTy.kind with
+              | .adt _ _ | .closure _ _ => layoutValidForResolvedAdt rTy.layoutIdx l
+              | .tuple ks => layoutMatchesAggregateVariant l 0 (length ks)
+              | .array _ n =>
+                match l.fields with
+                | .array _ count => Nat.beq count n
+                | _ => false
+              | _ =>
+                match l.fields, rigidTyByteSize layouts rTy with
+                | .primitive, .some sz =>
+                  Bool.and
+                    (Bool.not (isUnresolvedLayoutIdx layouts rTy.layoutIdx))
+                    (Nat.beq l.size.bytes sz)
+                | _, _ => false
+            match ok with
+            | false => .none
+            | true =>
+              match Nat.ble 1 l.align.bytes with
+              | true => .some l.align.bytes
+              | false => .some 1
+      match directLayoutAlignOpt with
+      | .some a => .some a
       | .none =>
-        match findArrayElemStrideAndAlign? layouts localDecls rTy.kind with
-        | .some (_, a) =>
+        match tyKindByteAlign layouts rTy.kind with
+        | .some a =>
           match Nat.ble 1 a with
           | true => .some a
           | false => .some 1
         | .none =>
-          let ptrOrSliceAlignOpt : Option Nat :=
-            match findPtrOrSliceTargetLayout? localDecls layouts rTy.kind with
-            | .none => .none
-            | .some l =>
-              let ok : Bool :=
-                match rTy.kind with
-                | .adt _ _ | .closure _ _ => layoutValidForTrustedAdt l
-                | .tuple ks => layoutMatchesAggregateVariant l 0 (length ks)
-                | .array _ n =>
-                  match l.fields with
-                  | .array _ count => Nat.beq count n
-                  | _ => false
-                | _ => false
-              match ok with
-              | false => .none
-              | true =>
-                match Nat.ble 1 l.align.bytes with
-                | true => .some l.align.bytes
-                | false => .some 1
-          match ptrOrSliceAlignOpt with
-          | .some a => .some a
+          match findArrayElemStrideAndAlign? layouts localDecls rTy.kind with
+          | .some (_, a) =>
+            match Nat.ble 1 a with
+            | true => .some a
+            | false => .some 1
           | .none =>
-            match rTy.kind with
-            | .array elem _ | .slice elem =>
-              let elemTy : Ty :=
-                match
-                  isUnresolvedLayoutIdx layouts rTy.layoutIdx,
-                  LayoutTable.lookup layouts rTy.layoutIdx
-                with
-                | false, .some { fields := .array _ _, fieldLayouts := flIdx :: _, .. } =>
-                  { kind := elem, layoutIdx := flIdx }
-                | _, _ =>
-                  match findSlicePtrElemTyWithKind? layouts localDecls elem with
-                  | .some slicePtrElemTy => slicePtrElemTy
-                  | .none => { kind := elem, layoutIdx := unresolvedLayoutIdx layouts }
-              tyExactByteAlignAux
-                localDecls
-                layouts
-                fuel
-                elemTy
-            | .tuple (k :: ks) =>
-              foldTupleMaxExactAlign?
-                (fun fk =>
-                  tyExactByteAlignAux
-                    localDecls
-                    layouts
-                    fuel
-                    { kind := fk, layoutIdx := unresolvedLayoutIdx layouts })
-                1
-                (k :: ks)
-            | _ => .none
+            let ptrOrSliceAlignOpt : Option Nat :=
+              match findPtrOrSliceTargetLayout? localDecls layouts rTy.kind with
+              | .none => .none
+              | .some l =>
+                match layoutHasParamPlaceholder layouts l with
+                | true => .none
+                | false =>
+                  let ok : Bool :=
+                    match rTy.kind with
+                    | .adt _ _ | .closure _ _ => layoutValidForTrustedAdt l
+                    | .tuple ks => layoutMatchesAggregateVariant l 0 (length ks)
+                    | .array _ n =>
+                      match l.fields with
+                      | .array _ count => Nat.beq count n
+                      | _ => false
+                    | _ => false
+                  match ok with
+                  | false => .none
+                  | true =>
+                    match Nat.ble 1 l.align.bytes with
+                    | true => .some l.align.bytes
+                    | false => .some 1
+            match ptrOrSliceAlignOpt with
+            | .some a => .some a
+            | .none =>
+              match rTy.kind with
+              | .array elem _ | .slice elem =>
+                let elemTy : Ty :=
+                  match
+                    isUnresolvedLayoutIdx layouts rTy.layoutIdx,
+                    LayoutTable.lookup layouts rTy.layoutIdx
+                  with
+                  | false, .some { fields := .array _ _, fieldLayouts := flIdx :: _, .. } =>
+                    match LayoutTable.lookup layouts flIdx with
+                    | .some fl =>
+                      match layoutHasParamPlaceholder layouts fl with
+                      | true => { kind := elem, layoutIdx := unresolvedLayoutIdx layouts }
+                      | false => { kind := elem, layoutIdx := flIdx }
+                    | .none => { kind := elem, layoutIdx := unresolvedLayoutIdx layouts }
+                  | _, _ =>
+                    match findSlicePtrElemTyWithKind? layouts localDecls elem with
+                    | .some slicePtrElemTy => slicePtrElemTy
+                    | .none => { kind := elem, layoutIdx := unresolvedLayoutIdx layouts }
+                tyExactByteAlignAux
+                  localDecls
+                  layouts
+                  fuel
+                  elemTy
+              | .tuple (k :: ks) =>
+                foldTupleMaxExactAlign?
+                  (fun fk =>
+                    tyExactByteAlignAux
+                      localDecls
+                      layouts
+                      fuel
+                      { kind := fk, layoutIdx := unresolvedLayoutIdx layouts })
+                  1
+                  (k :: ks)
+              | _ => .none
 
 @[reducible]
 def tyExactByteAlign?
@@ -7087,7 +7603,12 @@ def sliceOrArrayElemTy?
       LayoutTable.lookup layouts containerTy.layoutIdx
     with
     | false, .some { fields := .array _ _, fieldLayouts := flIdx :: _, .. } =>
-      .some { kind := ek, layoutIdx := flIdx }
+      match LayoutTable.lookup layouts flIdx with
+      | .some fl =>
+        match layoutHasParamPlaceholder layouts fl with
+        | true => .some { kind := ek, layoutIdx := unresolvedLayoutIdx layouts }
+        | false => .some { kind := ek, layoutIdx := flIdx }
+      | .none => .some (resolveSliceElemTy localDecls layouts .none ek)
     | _, _ => .some (resolveSliceElemTy localDecls layouts .none ek)
   | _ => .none
 
@@ -12264,8 +12785,10 @@ Write `val` through a stack-backed thin pointer `ptrVal` (`BorrowEntry` `entry`,
 into `targetLocals` at `entry.targetLocal`) with alignment, narrower-width
 scalar splicing, out-of-bounds offset detection, and bit-validity checks.
 
-A pointer value (`Value.ptr` of pointer width) stored over a resolved
-destination slot that already holds a value is decided as follows:
+A pointer value (`Value.ptr`) stored over a resolved destination slot that
+already holds a value is decided as follows:
+- a `Value.ptr` whose width does not equal `layoutPointerBytes layouts` faults
+  with `.ub`;
 - over a `Value.scalar` slot of exactly pointer width at byte offset `0`, the
   pointer replaces the scalar and keeps its provenance;
 - over a strict sub-range of a wider `Value.scalar` slot, the result is
@@ -12273,8 +12796,10 @@ destination slot that already holds a value is decided as follows:
 - when the store extends past a `Value.scalar` slot, or the byte codec rejects
   the store into a `Value.aggregate` slot (`spliceSubValueAtByteOffset?`, for
   example because integer-typed bytes cannot carry provenance), the result is
-  `.ub` only if the slot is the whole target local (empty projection) and the
-  store is known to extend past it; otherwise it is `.unsupported`.
+  `.ub` when the whole target local's size is known and
+  `baseOff + residualOff + pSz` exceeds it (where `baseOff` is the projected
+  slot's byte offset within the target local via `projectionChainByteOffset?`,
+  defaulting to the lower bound `0`), and `.unsupported` otherwise.
 No pointer store is committed with its provenance removed.
 
 Reference (The Rust Reference 1.98.0, "Behavior considered undefined — Dangling pointers"):
@@ -12438,6 +12963,58 @@ def writeStackThinPtrTypedDeref
                 | .none => .ub
               | .ub => .ub
               | .unsupported => .unsupported
+        let ptrStoreBoundsResult
+            (proj : List ProjectionElem)
+            (extraOff pSz : Nat)
+            (slotBytesOpt : Option Nat) :
+            PlaceWriteResult :=
+          match Nat.beq pSz (layoutPointerBytes layouts) with
+          | false => .ub
+          | true =>
+            let wholeLocalBytesOpt : Option Nat :=
+              let declBytesOpt : Option Nat :=
+                match get? effTargetDecls entry.targetLocal with
+                | .some rootDecl =>
+                  tyByteSize
+                    effTargetDecls
+                    targetLayouts
+                    (resolveTyWithLocalDecls effTargetDecls targetLayouts rootDecl.ty)
+                | .none => .none
+              match declBytesOpt with
+              | .some sz => .some sz
+              | .none =>
+                match proj with
+                | .nil => slotBytesOpt
+                | _ :: _ => .none
+            match wholeLocalBytesOpt with
+            | .none => .unsupported
+            | .some wholeLocalBytes =>
+              let baseOff : Nat :=
+                match proj with
+                | .nil => 0
+                | pHead :: pTail =>
+                  let rootTyOpt : Option Ty :=
+                    match get? effTargetDecls entry.targetLocal with
+                    | .some rootDecl => .some rootDecl.ty
+                    | .none => .none
+                  let normProj :=
+                    normalizeSubsliceProjections
+                      (stripTransparentProjections (pHead :: pTail))
+                  match
+                    projectionChainByteOffset?
+                      targetLayouts
+                      rootTyOpt
+                      (.some targetRootVal)
+                      .none
+                      0
+                      effTargetDecls
+                      normProj
+                  with
+                  | .some off => off
+                  | .none => 0
+              match Nat.ble (Nat.add (Nat.add baseOff extraOff) pSz) wholeLocalBytes with
+              | true => .unsupported
+              | false => .ub
         let spliceIntoRootViaEntryOffset : PlaceWriteResult :=
           match restProj, get? effTargetDecls entry.targetLocal with
           | .nil, .some rootDecl =>
@@ -12519,9 +13096,12 @@ def writeStackThinPtrTypedDeref
                   | true =>
                     match Nat.ble (Nat.add ptrVal.offsetBytes pSz) oldSc.sizeBytes with
                     | false =>
-                      match entry.targetProjection with
-                      | .nil => .some .ub
-                      | _ :: _ => .some .unsupported
+                      .some
+                        (ptrStoreBoundsResult
+                          entry.targetProjection
+                          ptrVal.offsetBytes
+                          pSz
+                          (.some oldSc.sizeBytes))
                     | true =>
                       match
                         Bool.and
@@ -12559,12 +13139,11 @@ def writeStackThinPtrTypedDeref
                       match baseSubTyOpt with
                       | .some baseSubTy => tyByteSize effTargetDecls targetLayouts baseSubTy
                       | .none => .none
-                    match entry.targetProjection, slotBytesOpt with
-                    | .nil, .some slotBytes =>
-                      match Nat.ble (Nat.add ptrVal.offsetBytes pSz) slotBytes with
-                      | true => .unsupported
-                      | false => .ub
-                    | _, _ => .unsupported
+                    ptrStoreBoundsResult
+                      entry.targetProjection
+                      ptrVal.offsetBytes
+                      pSz
+                      slotBytesOpt
                   | _, _ => .ub
             | .ub =>
               match
@@ -12624,9 +13203,12 @@ def writeStackThinPtrTypedDeref
                 | true =>
                   match Nat.ble (Nat.add residualBytes pSz) oldSc.sizeBytes with
                   | false =>
-                    match fullProj with
-                    | .nil => .some .ub
-                    | _ :: _ => .some .unsupported
+                    .some
+                      (ptrStoreBoundsResult
+                        fullProj
+                        residualBytes
+                        pSz
+                        (.some oldSc.sizeBytes))
                   | true =>
                     match
                       Bool.and
@@ -12762,12 +13344,7 @@ def writeStackThinPtrTypedDeref
                     match subTyOpt with
                     | .some subTy => tyByteSize effTargetDecls targetLayouts subTy
                     | .none => .none
-                  match fullProj, slotBytesOpt with
-                  | .nil, .some slotBytes =>
-                    match Nat.ble (Nat.add residualBytes pSz) slotBytes with
-                    | true => .unsupported
-                    | false => .ub
-                  | _, _ => .unsupported
+                  ptrStoreBoundsResult fullProj residualBytes pSz slotBytesOpt
                 | _, _ => .ub
               | .some storeVal => commitAtProj fullProj storeVal
       | .some .uninit =>
@@ -17925,7 +18502,18 @@ def evalSliceFatPtrDerefBorrow
         match typedShapeOk, untypedRefMutUnknown, tyByteSize localDecls layouts elemTy with
         | false, _, _ => .unsupported
         | _, true, _ => .unsupported
-        | _, _, .none => .ub
+        | _, _, .none =>
+          let nonNull : Bool :=
+            Bool.not
+              (Bool.and
+                (Nat.beq parentPtr.allocId 0)
+                (Nat.beq parentPtr.offsetBytes 0))
+          match rawPtrMode with
+          | true => .unsupported
+          | false =>
+            match Bool.and nonNull (elemInhabitedOk lenSc.bits) with
+            | true => .unsupported
+            | false => .ub
         | true, false, .some elemSz =>
           match lookupGlobalAlloc mem.globals parentPtr.allocId with
           | .some alloc =>
@@ -19457,8 +20045,10 @@ aligned pointer of pointer width to an inhabited type of `0` bytes; it is `.ub`
 for a null pointer, a malformed pointer width, an uninhabited type, a
 misaligned pointer, or a type of known non-zero size, and `.unsupported` when
 the size is unknown. Borrowing a projected place `(*p).proj`, or a place whose
-accessed type is unknown, is `.ub` for a null pointer or a malformed pointer
-width and `.unsupported` otherwise.
+accessed type is unknown, is `.ub` for a null pointer, a malformed pointer
+width, a known uninhabited accessed type, or a known non-zero-sized accessed
+type, and `.unsupported` otherwise (zero-sized or unknown-sized projected
+places).
 
 Reference (The Rust Reference 1.98.0, "Behavior considered undefined — Dangling pointers" and "Invalid values"):
 <https://doc.rust-lang.org/1.98.0/reference/behavior-considered-undefined.html#dangling-pointers>
@@ -19473,11 +20063,12 @@ Reference (The Rust Reference 1.98.0, "Behavior considered undefined — Danglin
 Justification and modeling choice: by these passages a reference to `0` bytes
 is not dangling, so a reference to a projected place of `0` bytes (for example
 a zero-sized field of a zero-sized pointee reached through a non-null aligned
-pointer) can be valid. The model does not size the projected place here, so it
-does not report undefined behavior for it; it also does not evaluate it. A
-borrow through a null pointer stays `.ub` as a modeling choice: the resulting
-reference is null at offset `0`, and the model treats every other projection
-from a null pointer the same way.
+pointer) can be valid, whereas a reference to a non-zero-sized or uninhabited
+projected place through a pointer with no allocation is always dangling or
+invalid (`.ub`). For zero-sized or unknown-sized projected places the model
+does not compute the projected field's offset and alignment here, so it fails
+closed with `.unsupported`. A borrow through a null pointer stays `.ub` as a
+modeling choice consistent with every other projection from a null pointer.
 -/
 def evalRvalueRefDeref
     (locals : List LocalSlot)
@@ -19707,7 +20298,17 @@ def evalRvalueRefDeref
           | _, _ =>
             match Bool.and (Nat.beq ptrSz ptrBytes) nonNull with
             | false => .ub
-            | true => .unsupported
+            | true =>
+              match accessedTyOpt with
+              | .some accTy =>
+                match tyResolvedIsUninhabited localDecls layouts accTy with
+                | true => .ub
+                | false =>
+                  match tyByteSize localDecls layouts accTy with
+                  | .some (.succ _) => .ub
+                  | .some 0 => .unsupported
+                  | .none => .unsupported
+              | .none => .unsupported
   | .some (.init (.aggregate 0 (.ptr parentPtr ptrSz :: .scalar lenSc :: .nil))) =>
     let sliceAlignTyOpt : Option Ty :=
       match pointeeTyOpt, restProj with
