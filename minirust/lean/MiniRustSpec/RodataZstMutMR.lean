@@ -234,21 +234,30 @@ theorem allocGlobalsM_tb_wfLive :
       {ptrs : List (GlobalName × ThinPointer TreeBorrowsProvenance)},
       TreeBorrowsMemory.wfLive cm.memory →
       allocGlobalsM cm gs = .ok (ptrs, cm') →
-      TreeBorrowsMemory.wfLive cm'.memory
-  | [], _, _, _, hwf, h => by
-    obtain ⟨_, rfl⟩ := Prod.mk.inj (interp_pure_ok h)
+      TreeBorrowsMemory.wfLive cm'.memory := by
+  intro gs
+  induction gs with
+  | nil =>
+    intro cm cm' ptrs hwf h
+    simp only [allocGlobalsM] at h
+    obtain ⟨_, hcm⟩ := Prod.mk.inj (interp_pure_ok h)
+    rw [← hcm]
     exact hwf
-  | (_, _) :: rest, cm, cm', ptrs, hwf, h => by
+  | cons hd rest ih =>
+    rcases hd with ⟨name, g⟩
+    intro cm cm' ptrs hwf h
     unfold allocGlobalsM at h
     obtain ⟨⟨_, cm1⟩, hal, h⟩ := interp_bind_ok h
     obtain ⟨⟨_, cm2⟩, hrec, h⟩ := interp_bind_ok h
-    obtain ⟨_, rfl⟩ := Prod.mk.inj (interp_pure_ok h)
+    obtain ⟨_, hcm2⟩ := Prod.mk.inj (interp_pure_ok h)
     have hwf1 : TreeBorrowsMemory.wfLive cm1.memory := by
       unfold ConcurrentMemory.allocate MemoryOps.allocate instMemoryOpsTBM at hal
       obtain ⟨⟨_, tbm1⟩, hta, h1⟩ := interp_bind_ok hal
-      obtain ⟨_, rfl⟩ := Prod.mk.inj (interp_pure_ok h1)
+      obtain ⟨_, hcm1⟩ := Prod.mk.inj (interp_pure_ok h1)
+      rw [← hcm1]
       exact TreeBorrowsMemory.allocate_wfLive hwf hta
-    exact allocGlobalsM_tb_wfLive rest hwf1 hrec
+    rw [← hcm2]
+    exact ih hwf1 hrec
 
 /-- `initGlobalsM` on `TBM` preserves `TreeBorrowsMemory.wfLive`. -/
 theorem initGlobalsM_tb_wfLive (globalPtrs : LibSpecr.Map GlobalName (ThinPointer TreeBorrowsProvenance)) :
@@ -776,13 +785,13 @@ theorem mr_basic_check_ptr_zero {ProvExtra AllocExtra : Type}
     (ptr : ThinPointer (Provenance ProvExtra)) :
     BasicMemory.check_ptr mem ptr ⟨0⟩ = pure none := by
   unfold BasicMemory.check_ptr
-  exact if_pos rfl
+  exact ite_eq_left rfl
 
 /-- Universal `BM.check_ptr` zero-size law. -/
 theorem mr_bm_check_ptr_zero (mem : BM) (ptr : Ptr) :
     BM.check_ptr mem ptr ⟨0⟩ = pure none := by
   unfold BM.check_ptr
-  exact if_pos rfl
+  exact ite_eq_left rfl
 
 /-- Universal zero-byte `BasicMemory::store` law: at any aligned pointer (including provenance-free,
 dangling, or read-only pointers), storing `[]` returns `pure mem` without invoking `handleExtra`. -/
@@ -793,7 +802,7 @@ theorem mr_basic_store_zero_noop {ProvExtra AllocExtra : Type}
     (hAlign : Align.is_aligned align ptr.addr = true) :
     BasicMemory.store mem ptr [] align handleExtra = pure mem := by
   unfold BasicMemory.store
-  rw [hAlign, Bool.not_true, if_neg Bool.false_ne_true]
+  rw [hAlign, Bool.not_true, ite_eq_right Bool.false_ne_true]
   dsimp only [List.length]
   rw [mr_basic_check_ptr_zero]
   rfl
@@ -803,7 +812,7 @@ theorem mr_bm_store_zero_noop (mem : BM) (ptr : Ptr) (align : Align)
     (hAlign : Align.is_aligned align ptr.addr = true) :
     BM.store mem ptr [] align = pure mem := by
   unfold BM.store
-  rw [hAlign, Bool.not_true, if_neg Bool.false_ne_true]
+  rw [hAlign, Bool.not_true, ite_eq_right Bool.false_ne_true]
   dsimp only [List.length]
   rw [mr_bm_check_ptr_zero]
   rfl
@@ -829,7 +838,7 @@ theorem mr_basic_load_zero_noop {ProvExtra AllocExtra : Type}
     (hAlign : Align.is_aligned align ptr.addr = true) :
     BasicMemory.load mem ptr ⟨0⟩ align handleExtra = pure ([], mem) := by
   unfold BasicMemory.load
-  rw [hAlign, Bool.not_true, if_neg Bool.false_ne_true]
+  rw [hAlign, Bool.not_true, ite_eq_right Bool.false_ne_true]
   rw [mr_basic_check_ptr_zero]
   rfl
 
@@ -838,7 +847,7 @@ theorem mr_bm_load_zero_noop (mem : BM) (ptr : Ptr) (align : Align)
     (hAlign : Align.is_aligned align ptr.addr = true) :
     BM.load mem ptr ⟨0⟩ align = pure ([], mem) := by
   unfold BM.load
-  rw [hAlign, Bool.not_true, if_neg Bool.false_ne_true]
+  rw [hAlign, Bool.not_true, ite_eq_right Bool.false_ne_true]
   rw [mr_bm_check_ptr_zero]
   rfl
 
@@ -885,8 +894,7 @@ theorem mr_tb_reborrow_zero_noprov_ok (tbm : TBM) (addr : Address)
   unfold TreeBorrowsMemory.reborrow
   dsimp only [List.length]
   rw [mr_basic_check_ptr_zero, mr_pure_bind]
-  dsimp only
-  rw [if_neg (by decide)]
+  rw [ite_eq_right (by decide)]
   rfl
 
 /-- `cellsToFreezeMask` on zero size (`⟨0⟩`) is `pure []`. -/
@@ -910,7 +918,6 @@ theorem mr_freeze_mask_zst_slice {Provenance : Type}
       pure [] := by
   unfold UnsafeCellStrategy.freeze_mask
   rw [mr_cellsToFreezeMask_zero, mr_pure_bind]
-  dsimp only
   rw [mr_list_flatten_replicate_nil n.toNat]
 
 /-- `UnsafeCellStrategy::freeze_mask` on every 0-length slice (`ElementCount 0`) of sized
@@ -938,10 +945,9 @@ theorem mr_node_transitionRange_frozen_ub (offset k : Nat) (perms : List Permiss
       ub "Tree Borrows: local write of Frozen reference" := by
   have hIdx : listIndex perms (Int.ofNat offset) "Node::transition" = pure (.Unprot .Frozen) := by
     unfold listIndex
-    rw [if_pos (by omega)]
+    rw [ite_eq_left (Int.ofNat_nonneg offset)]
     have hGet : perms[(Int.ofNat offset).toNat]? = some (.Unprot .Frozen) := hPerm
     rw [hGet]
-    rfl
   unfold Node.transitionRange listMutateAt
   rw [hIdx, mr_pure_bind]
   dsimp only
@@ -959,6 +965,7 @@ theorem mr_node_access_local_frozen_ub (node : Node) (p : Path) (offset k : Nat)
     dsimp only at hPerm
     unfold Node.access Node.transition
     dsimp only
+    simp only [Option.isSome, ↓reduceIte]
     rw [mr_node_transitionRange_frozen_ub offset k perms hPerm]
     rfl
 
@@ -970,7 +977,7 @@ child `0` has `.Unprot .Frozen` at `offset`, `TreeBorrowsMemory.store` faults wi
 theorem mr_tb_store_local_frozen_child0_ub (tbm : TBM) (addr : Address)
     (id : AllocId) (tail : Path) (b : AbstractByte TreeBorrowsProvenance)
     (bs : List (AbstractByte TreeBorrowsProvenance)) (align : Align)
-    (alloc : Allocation TreeBorrowsProvenance TreeBorrowsAllocationExtra)
+    (alloc : Allocation Path TreeBorrowsAllocationExtra)
     (child0 : Node) (restChildren : List Node) (rootPerms rootPerms' : List Permission)
     (rootProt : Protected) (offsetNat : Nat)
     (hAlign : Align.is_aligned align addr = true)
@@ -988,23 +995,20 @@ theorem mr_tb_store_local_frozen_child0_ub (tbm : TBM) (addr : Address)
   have hListIdx :
       listIndex tbm.mem.allocations id._0 "self.allocations[id.0]" = pure alloc := by
     unfold listIndex
-    rw [if_pos hIdNonneg, hAlloc]
-    rfl
+    rw [ite_eq_left hIdNonneg, hAlloc]
   have hCheck :
       BasicMemory.check_ptr tbm.mem ⟨addr, some (id, 0 :: tail)⟩ ⟨(b :: bs).length⟩ =
         pure (some (id, 0 :: tail, ⟨offsetNat⟩)) := by
     unfold BasicMemory.check_ptr
-    rw [if_neg (by dsimp only; omega)]
+    rw [ite_eq_right (by simp)]
     dsimp only
     rw [hListIdx, mr_pure_bind]
-    dsimp only
-    rw [hLive, Bool.not_true, if_neg Bool.false_ne_true]
+    rw [hLive, Bool.not_true, ite_eq_right Bool.false_ne_true]
     dsimp only
     have hOutFalse : ¬ (addr - alloc.addr < 0 ∨
         addr - alloc.addr + ((b :: bs).length : Int) > ((Allocation.size alloc).bytes : Int)) := by
       omega
-    rw [if_neg hOutFalse]
-    dsimp only
+    rw [ite_eq_right hOutFalse]
     have hToNat : (addr - alloc.addr).toNat = offsetNat := by omega
     rw [hToNat]
   have hNodeAcc :
@@ -1012,17 +1016,18 @@ theorem mr_tb_store_local_frozen_child0_ub (tbm : TBM) (addr : Address)
         ub "Tree Borrows: local write of Frozen reference" := by
     rw [hRootShape]
     unfold Node.access Node.transition
-    dsimp only [List.length_cons] at hRootTrans ⊢
-    rw [hRootTrans, mr_pure_bind]
+    dsimp only [List.length_cons] at hRootTrans
+    dsimp only
+    simp only [Option.isSome, ↓reduceIte]
+    rw [hRootTrans, mr_pure_bind, mr_pure_bind]
     dsimp only
     unfold Node.accessChildren
     dsimp only
-    rw [if_pos rfl]
-    dsimp only
+    rw [ite_eq_left (by decide)]
     rw [mr_node_access_local_frozen_ub child0 tail offsetNat bs.length hChild0Frozen]
     rfl
   unfold TreeBorrowsMemory.store BasicMemory.store
-  rw [hAlign, Bool.not_true, if_neg Bool.false_ne_true]
+  rw [hAlign, Bool.not_true, ite_eq_right Bool.false_ne_true]
   dsimp only [List.length_cons] at hCheck ⊢
   rw [hCheck, mr_pure_bind]
   dsimp only
@@ -1030,6 +1035,10 @@ theorem mr_tb_store_local_frozen_child0_ub (tbm : TBM) (addr : Address)
   dsimp only
   rw [hNodeAcc]
   rfl
+
+private theorem mr_compute_size_and_align_sized {Provenance : Type}
+    (vtables : ThinPointer Provenance → Interp VTable) (s : Size) (a : Align) :
+    LayoutStrategy.compute_size_and_align vtables (.Sized s a) none = pure (s, a) := rfl
 
 /-- Universal `checkPtrM` null-pointer rejection for safe pointers (`&T`, `&mut T`, `Box<T>`). -/
 theorem mr_checkPtrM_zero_null_ub {M : Type} [Memory M] [MemoryOps M]
@@ -1044,22 +1053,14 @@ theorem mr_checkPtrM_zero_null_ub {M : Type} [Memory M] [MemoryOps M]
   have hSize : inBounds (0 : Int) .Signed x86_64.PTR_SIZE = true := by decide
   have hMetaOk : checkPtrMetadataM (Provenance := Memory.Provenance M) none .None
       (m.map (vtableFromPtrM ·)) = pure () := by rfl
-  have hComp :
-      LayoutStrategy.compute_size_and_align
-        (match m with
-         | some mach => vtableLookupM mach
-         | none => fun _ => unsupported "check_ptr for a trait-object safe pointer without a machine")
-        (.Sized ⟨0⟩ a) none = pure (⟨0⟩, a) := by
-    rfl
   rw [checkPtrM.eq_def]
   dsimp only
   rw [hAddr, ensureElseUb_true_local, mr_pure_bind,
       hMetaKind, hMetaOk, mr_pure_bind, hSafe]
   dsimp only
-  rw [hLay, hComp, mr_pure_bind]
+  rw [hLay, mr_compute_size_and_align_sized, mr_pure_bind]
   dsimp only
   rw [hSize, ensureElseUb_true_local, mr_pure_bind]
-  dsimp only
   have hNe : ((0 : Int) != 0) = false := by decide
   rw [hNe, ensureElseUb_false_local]
   exact interp_bind_err_local _ _
@@ -1078,18 +1079,12 @@ theorem mr_checkPtrM_zero_misaligned_ub {M : Type} [Memory M] [MemoryOps M]
   have hSize : inBounds (0 : Int) .Signed x86_64.PTR_SIZE = true := by decide
   have hMetaOk : checkPtrMetadataM (Provenance := Memory.Provenance M) none .None
       (m.map (vtableFromPtrM ·)) = pure () := by rfl
-  have hComp :
-      LayoutStrategy.compute_size_and_align
-        (match m with
-         | some mach => vtableLookupM mach
-         | none => fun _ => unsupported "check_ptr for a trait-object safe pointer without a machine")
-        (.Sized ⟨0⟩ a) none = pure (⟨0⟩, a) := by rfl
   rw [checkPtrM.eq_def]
   dsimp only
   rw [hAddr, ensureElseUb_true_local, mr_pure_bind,
       hMetaKind, hMetaOk, mr_pure_bind, hSafe]
   dsimp only
-  rw [hLay, hComp, mr_pure_bind]
+  rw [hLay, mr_compute_size_and_align_sized, mr_pure_bind]
   dsimp only
   rw [hSize, ensureElseUb_true_local, mr_pure_bind,
       hNonNull, ensureElseUb_true_local, mr_pure_bind,
@@ -1100,7 +1095,8 @@ theorem mr_checkPtrM_zero_misaligned_ub {M : Type} [Memory M] [MemoryOps M]
 theorem mr_concurrent_bm_dereferenceable_zero (cm : ConcurrentMemory BM) (tp : Ptr) :
     ConcurrentMemory.dereferenceable cm tp ⟨0⟩ = pure () := by
   unfold ConcurrentMemory.dereferenceable MemoryOps.dereferenceable instMemoryOpsBM
-    BM.dereferenceable
+  dsimp only
+  unfold BM.dereferenceable
   rw [mr_bm_check_ptr_zero]
   rfl
 
@@ -1108,7 +1104,8 @@ theorem mr_concurrent_tb_dereferenceable_zero (cm : ConcurrentMemory TBM)
     (tp : ThinPointer TreeBorrowsProvenance) :
     ConcurrentMemory.dereferenceable cm tp ⟨0⟩ = pure () := by
   unfold ConcurrentMemory.dereferenceable MemoryOps.dereferenceable instMemoryOpsTBM
-    TreeBorrowsMemory.dereferenceable
+  dsimp only
+  unfold TreeBorrowsMemory.dereferenceable
   rw [mr_basic_check_ptr_zero]
   rfl
 
@@ -1130,7 +1127,7 @@ theorem mr_checkPtrM_zero_dangling_aligned_ok {M : Type} [Memory M] [MemoryOps M
     checkPtrM ⟨tp, meta_⟩ ptrTy (some mach) = pure () := by
   have hSize : inBounds (0 : Int) .Signed x86_64.PTR_SIZE = true := by decide
   rw [checkPtrM.eq_def]
-  dsimp only
+  dsimp only [Option.map]
   rw [hAddr, ensureElseUb_true_local, mr_pure_bind,
       hMetaOk, mr_pure_bind, hSafe]
   dsimp only
@@ -1207,42 +1204,43 @@ def rzArrLayout (stride count elemFl : Nat) : TypeLayout :=
 def rzLayouts : LayoutTable :=
   { pointerBits := 64, isLittleEndian := true,
     entries :=
-      [ rzU8Layout,           -- 0: u8
-        rzU32Layout,          -- 1: u32
-        rzUnitLayout,         -- 2: ()
-        rzAlign8ZstLayout,    -- 3: Align8Zst
-        rzThinPtrLayout 0,    -- 4: &mut/*mut u8
-        rzThinPtrLayout 1,    -- 5: &mut u32
-        rzThinPtrLayout 2,    -- 6: &mut/*mut ()
-        rzThinPtrLayout 3,    -- 7: &mut/*mut Align8Zst
-        rzWideSliceLayout 0,  -- 8: &mut/*const [u8]
-        rzWideSliceLayout 2,  -- 9: &mut/*const [()]
-        rzArrLayout 1 0 0,    -- 10: [u8; 0]
-        rzArrLayout 0 3 2,    -- 11: [(); 3]
-        rzArrLayout 1 4 0,    -- 12: [u8; 4]
-        rzThinPtrLayout 10,   -- 13: &mut [u8; 0]
-        rzThinPtrLayout 11,   -- 14: &mut [(); 3]
-        rzThinPtrLayout 12,   -- 15: &mut [u8; 4]
-        rzUnitLayout,         -- 16: rodata::UnsizeSrc (ADT for Site 2 fallback)
-        rzThinPtrLayout 16 ] }-- 17: &mut UnsizeSrc
+      [ rzU8Layout,           -- 0: sentinel (`isUnresolvedLayoutIdx` treats 0 as unresolved)
+        rzU8Layout,           -- 1: u8
+        rzU32Layout,          -- 2: u32
+        rzUnitLayout,         -- 3: ()
+        rzAlign8ZstLayout,    -- 4: Align8Zst
+        rzThinPtrLayout 1,    -- 5: &mut/*mut u8
+        rzThinPtrLayout 2,    -- 6: &mut u32
+        rzThinPtrLayout 3,    -- 7: &mut/*mut ()
+        rzThinPtrLayout 4,    -- 8: &mut/*mut Align8Zst
+        rzWideSliceLayout 1,  -- 9: &mut/*const [u8]
+        rzWideSliceLayout 3,  -- 10: &mut/*const [()]
+        rzArrLayout 1 0 1,    -- 11: [u8; 0]
+        rzArrLayout 0 3 3,    -- 12: [(); 3]
+        rzArrLayout 1 4 1,    -- 13: [u8; 4]
+        rzThinPtrLayout 11,   -- 14: &mut [u8; 0]
+        rzThinPtrLayout 12,   -- 15: &mut [(); 3]
+        rzThinPtrLayout 13,   -- 16: &mut [u8; 4]
+        rzUnitLayout,         -- 17: rodata::UnsizeSrc (ADT for Site 2 fallback)
+        rzThinPtrLayout 17 ] }-- 18: &mut UnsizeSrc
 
-@[reducible] def rzU8Ty : Ty := { kind := .uint .u8, layoutIdx := 0 }
-@[reducible] def rzU32Ty : Ty := { kind := .uint .u32, layoutIdx := 1 }
-@[reducible] def rzUnitTy : Ty := { kind := .tuple [], layoutIdx := 2 }
-@[reducible] def rzMutRefU8Ty : Ty := { kind := .ref .mut (.uint .u8), layoutIdx := 4 }
-@[reducible] def rzMutRefU32Ty : Ty := { kind := .ref .mut (.uint .u32), layoutIdx := 5 }
-@[reducible] def rzMutRefUnitTy : Ty := { kind := .ref .mut (.tuple []), layoutIdx := 6 }
-@[reducible] def rzRawMutUnitTy : Ty := { kind := .rawPtr .mut (.tuple []), layoutIdx := 6 }
-@[reducible] def rzMutRefAlign8Ty : Ty := { kind := .ref .mut (.adt "rodata::Align8Zst" []), layoutIdx := 7 }
-@[reducible] def rzRawMutAlign8Ty : Ty := { kind := .rawPtr .mut (.adt "rodata::Align8Zst" []), layoutIdx := 7 }
-@[reducible] def rzMutSliceU8Ty : Ty := { kind := .ref .mut (.slice (.uint .u8)), layoutIdx := 8 }
-@[reducible] def rzRawSliceU8Ty : Ty := { kind := .rawPtr .not (.slice (.uint .u8)), layoutIdx := 8 }
-@[reducible] def rzMutSliceUnitTy : Ty := { kind := .ref .mut (.slice (.tuple [])), layoutIdx := 9 }
-@[reducible] def rzRawSliceUnitTy : Ty := { kind := .rawPtr .not (.slice (.tuple [])), layoutIdx := 9 }
-@[reducible] def rzMutArr0U8Ty : Ty := { kind := .ref .mut (.array (.uint .u8) 0), layoutIdx := 13 }
-@[reducible] def rzMutArr3UnitTy : Ty := { kind := .ref .mut (.array (.tuple []) 3), layoutIdx := 14 }
-@[reducible] def rzMutArr4U8Ty : Ty := { kind := .ref .mut (.array (.uint .u8) 4), layoutIdx := 15 }
-@[reducible] def rzMutRefUnsizeSrcTy : Ty := { kind := .ref .mut (.adt "rodata::UnsizeSrc" []), layoutIdx := 17 }
+@[reducible] def rzU8Ty : Ty := { kind := .uint .u8, layoutIdx := 1 }
+@[reducible] def rzU32Ty : Ty := { kind := .uint .u32, layoutIdx := 2 }
+@[reducible] def rzUnitTy : Ty := { kind := .tuple [], layoutIdx := 3 }
+@[reducible] def rzMutRefU8Ty : Ty := { kind := .ref .mut (.uint .u8), layoutIdx := 5 }
+@[reducible] def rzMutRefU32Ty : Ty := { kind := .ref .mut (.uint .u32), layoutIdx := 6 }
+@[reducible] def rzMutRefUnitTy : Ty := { kind := .ref .mut (.tuple []), layoutIdx := 7 }
+@[reducible] def rzRawMutUnitTy : Ty := { kind := .rawPtr .mut (.tuple []), layoutIdx := 7 }
+@[reducible] def rzMutRefAlign8Ty : Ty := { kind := .ref .mut (.adt "rodata::Align8Zst" []), layoutIdx := 8 }
+@[reducible] def rzRawMutAlign8Ty : Ty := { kind := .rawPtr .mut (.adt "rodata::Align8Zst" []), layoutIdx := 8 }
+@[reducible] def rzMutSliceU8Ty : Ty := { kind := .ref .mut (.slice (.uint .u8)), layoutIdx := 9 }
+@[reducible] def rzRawSliceU8Ty : Ty := { kind := .rawPtr .not (.slice (.uint .u8)), layoutIdx := 9 }
+@[reducible] def rzMutSliceUnitTy : Ty := { kind := .ref .mut (.slice (.tuple [])), layoutIdx := 10 }
+@[reducible] def rzRawSliceUnitTy : Ty := { kind := .rawPtr .not (.slice (.tuple [])), layoutIdx := 10 }
+@[reducible] def rzMutArr0U8Ty : Ty := { kind := .ref .mut (.array (.uint .u8) 0), layoutIdx := 14 }
+@[reducible] def rzMutArr3UnitTy : Ty := { kind := .ref .mut (.array (.tuple []) 3), layoutIdx := 15 }
+@[reducible] def rzMutArr4U8Ty : Ty := { kind := .ref .mut (.array (.uint .u8) 4), layoutIdx := 16 }
+@[reducible] def rzMutRefUnsizeSrcTy : Ty := { kind := .ref .mut (.adt "rodata::UnsizeSrc" []), layoutIdx := 18 }
 
 @[reducible] def rzConstU8 (n : Nat) : Operand :=
   .constant { ty := rzU8Ty, val := .scalar (.int ⟨n, 1⟩) }
@@ -1299,7 +1297,7 @@ def rzCase4Mir : CapturedMir :=
      .retag .default (rzLoc 2)]
 
 def rzCase5Mir : CapturedMir :=
-  rzBody "rz::case5" [rzU32Ty, rzMutRefUnsizeSrcTy, rzMutSliceU8Ty]
+  rzBody "rz::case5" []
     [.assign (rzLoc 1) (.use (rzConstPtr 1 4 rzMutRefUnsizeSrcTy)),
      .assign (rzLoc 2) (.cast (.pointerCoercion "Unsize") (.copy (rzLoc 1)) rzMutSliceU8Ty),
      .retag .fnEntry (rzLoc 2)]
@@ -1399,11 +1397,12 @@ def rzStep (body : CapturedMir) : RzRun → RzRun
 
 def rzLiveState (body : CapturedMir) : MachineState :=
   let base := initMachineState body []
-  { base with
-    frame := { base.frame with
-      locals := base.frame.locals.map fun
-        | .dead => .uninit
-        | slot => slot } }
+  let liveLocals :=
+    if base.frame.locals.isEmpty then [.uninit, .uninit, .uninit]
+    else base.frame.locals.map fun
+      | .dead => .uninit
+      | slot => slot
+  { base with frame := { base.frame with locals := liveLocals } }
 
 def rzRunTrusted (body : CapturedMir) (fuel : Nat := 40) : MrRodataObs :=
   match Nat.repeat (rzStep body) fuel (.running (rzLiveState body)) with
@@ -1489,30 +1488,30 @@ def rzArrLayout (stride count elemFl : Nat) : TypeLayout :=
 def rzLayouts : LayoutTable :=
   { pointerBits := 64, isLittleEndian := true,
     entries :=
-      [ rzU8Layout, rzU32Layout, rzUnitLayout, rzAlign8ZstLayout,
-        rzThinPtrLayout 0, rzThinPtrLayout 1, rzThinPtrLayout 2, rzThinPtrLayout 3,
-        rzWideSliceLayout 0, rzWideSliceLayout 2,
-        rzArrLayout 1 0 0, rzArrLayout 0 3 2, rzArrLayout 1 4 0,
-        rzThinPtrLayout 10, rzThinPtrLayout 11, rzThinPtrLayout 12,
-        rzUnitLayout, rzThinPtrLayout 16 ] }
+      [ rzU8Layout, rzU8Layout, rzU32Layout, rzUnitLayout, rzAlign8ZstLayout,
+        rzThinPtrLayout 1, rzThinPtrLayout 2, rzThinPtrLayout 3, rzThinPtrLayout 4,
+        rzWideSliceLayout 1, rzWideSliceLayout 3,
+        rzArrLayout 1 0 1, rzArrLayout 0 3 3, rzArrLayout 1 4 1,
+        rzThinPtrLayout 11, rzThinPtrLayout 12, rzThinPtrLayout 13,
+        rzUnitLayout, rzThinPtrLayout 17 ] }
 
-@[reducible] def rzU8Ty : Ty := { kind := .uint .u8, layoutIdx := 0 }
-@[reducible] def rzU32Ty : Ty := { kind := .uint .u32, layoutIdx := 1 }
-@[reducible] def rzUnitTy : Ty := { kind := .tuple [], layoutIdx := 2 }
-@[reducible] def rzMutRefU8Ty : Ty := { kind := .ref .mut (.uint .u8), layoutIdx := 4 }
-@[reducible] def rzMutRefU32Ty : Ty := { kind := .ref .mut (.uint .u32), layoutIdx := 5 }
-@[reducible] def rzMutRefUnitTy : Ty := { kind := .ref .mut (.tuple []), layoutIdx := 6 }
-@[reducible] def rzRawMutUnitTy : Ty := { kind := .rawPtr .mut (.tuple []), layoutIdx := 6 }
-@[reducible] def rzMutRefAlign8Ty : Ty := { kind := .ref .mut (.adt "rodata::Align8Zst" []), layoutIdx := 7 }
-@[reducible] def rzRawMutAlign8Ty : Ty := { kind := .rawPtr .mut (.adt "rodata::Align8Zst" []), layoutIdx := 7 }
-@[reducible] def rzMutSliceU8Ty : Ty := { kind := .ref .mut (.slice (.uint .u8)), layoutIdx := 8 }
-@[reducible] def rzRawSliceU8Ty : Ty := { kind := .rawPtr .not (.slice (.uint .u8)), layoutIdx := 8 }
-@[reducible] def rzMutSliceUnitTy : Ty := { kind := .ref .mut (.slice (.tuple [])), layoutIdx := 9 }
-@[reducible] def rzRawSliceUnitTy : Ty := { kind := .rawPtr .not (.slice (.tuple [])), layoutIdx := 9 }
-@[reducible] def rzMutArr0U8Ty : Ty := { kind := .ref .mut (.array (.uint .u8) 0), layoutIdx := 13 }
-@[reducible] def rzMutArr3UnitTy : Ty := { kind := .ref .mut (.array (.tuple []) 3), layoutIdx := 14 }
-@[reducible] def rzMutArr4U8Ty : Ty := { kind := .ref .mut (.array (.uint .u8) 4), layoutIdx := 15 }
-@[reducible] def rzMutRefUnsizeSrcTy : Ty := { kind := .ref .mut (.adt "rodata::UnsizeSrc" []), layoutIdx := 17 }
+@[reducible] def rzU8Ty : Ty := { kind := .uint .u8, layoutIdx := 1 }
+@[reducible] def rzU32Ty : Ty := { kind := .uint .u32, layoutIdx := 2 }
+@[reducible] def rzUnitTy : Ty := { kind := .tuple [], layoutIdx := 3 }
+@[reducible] def rzMutRefU8Ty : Ty := { kind := .ref .mut (.uint .u8), layoutIdx := 5 }
+@[reducible] def rzMutRefU32Ty : Ty := { kind := .ref .mut (.uint .u32), layoutIdx := 6 }
+@[reducible] def rzMutRefUnitTy : Ty := { kind := .ref .mut (.tuple []), layoutIdx := 7 }
+@[reducible] def rzRawMutUnitTy : Ty := { kind := .rawPtr .mut (.tuple []), layoutIdx := 7 }
+@[reducible] def rzMutRefAlign8Ty : Ty := { kind := .ref .mut (.adt "rodata::Align8Zst" []), layoutIdx := 8 }
+@[reducible] def rzRawMutAlign8Ty : Ty := { kind := .rawPtr .mut (.adt "rodata::Align8Zst" []), layoutIdx := 8 }
+@[reducible] def rzMutSliceU8Ty : Ty := { kind := .ref .mut (.slice (.uint .u8)), layoutIdx := 9 }
+@[reducible] def rzRawSliceU8Ty : Ty := { kind := .rawPtr .not (.slice (.uint .u8)), layoutIdx := 9 }
+@[reducible] def rzMutSliceUnitTy : Ty := { kind := .ref .mut (.slice (.tuple [])), layoutIdx := 10 }
+@[reducible] def rzRawSliceUnitTy : Ty := { kind := .rawPtr .not (.slice (.tuple [])), layoutIdx := 10 }
+@[reducible] def rzMutArr0U8Ty : Ty := { kind := .ref .mut (.array (.uint .u8) 0), layoutIdx := 14 }
+@[reducible] def rzMutArr3UnitTy : Ty := { kind := .ref .mut (.array (.tuple []) 3), layoutIdx := 15 }
+@[reducible] def rzMutArr4U8Ty : Ty := { kind := .ref .mut (.array (.uint .u8) 4), layoutIdx := 16 }
+@[reducible] def rzMutRefUnsizeSrcTy : Ty := { kind := .ref .mut (.adt "rodata::UnsizeSrc" []), layoutIdx := 18 }
 
 @[reducible] def rzConstU8 (n : Nat) : Operand :=
   .constant { ty := rzU8Ty, val := .scalar (.int ⟨n, 1⟩) }
@@ -1569,7 +1568,7 @@ def rzCase4Mir : CapturedMir :=
      .retag .default (rzLoc 2)]
 
 def rzCase5Mir : CapturedMir :=
-  rzBody "rz::case5" [rzU32Ty, rzMutRefUnsizeSrcTy, rzMutSliceU8Ty]
+  rzBody "rz::case5" []
     [.assign (rzLoc 1) (.use (rzConstPtr 1 4 rzMutRefUnsizeSrcTy)),
      .assign (rzLoc 2) (.cast (.pointerCoercion "Unsize") (.copy (rzLoc 1)) rzMutSliceU8Ty),
      .retag .fnEntry (rzLoc 2)]
@@ -1669,11 +1668,12 @@ def rzStep (body : CapturedMir) : RzRun → RzRun
 
 def rzLiveState (body : CapturedMir) : MachineState :=
   let base := initMachineState body []
-  { base with
-    frame := { base.frame with
-      locals := base.frame.locals.map fun
-        | .dead => .uninit
-        | slot => slot } }
+  let liveLocals :=
+    if base.frame.locals.isEmpty then [.uninit, .uninit, .uninit]
+    else base.frame.locals.map fun
+      | .dead => .uninit
+      | slot => slot
+  { base with frame := { base.frame with locals := liveLocals } }
 
 def rzRunTrusted (body : CapturedMir) (fuel : Nat := 40) : MrRodataObs :=
   match Nat.repeat (rzStep body) fuel (.running (rzLiveState body)) with
@@ -1845,25 +1845,25 @@ theorem ep2_minirust_rodata_zst_mut_capstone :
     type_of% trustedV08RodataObserve_table ∧
     type_of% trusted_v06_v08_rodata_lockstep ∧
     type_of% rodata_mr_trusted_correspondence_summary ∧
-    type_of% mr_basic_store_zero_noop ∧
+    type_of% @mr_basic_store_zero_noop ∧
     type_of% mr_tb_store_zero_noop ∧
-    type_of% mr_basic_load_zero_noop ∧
+    type_of% @mr_basic_load_zero_noop ∧
     type_of% mr_tb_load_zero_noop ∧
     type_of% mr_tb_reborrow_zero_noprov_ok ∧
     type_of% mr_tb_store_local_frozen_child0_ub ∧
-    type_of% mr_checkPtrM_zero_null_ub ∧
-    type_of% mr_checkPtrM_zero_misaligned_ub ∧
-    type_of% mr_checkPtrM_zero_dangling_aligned_ok :=
+    type_of% @mr_checkPtrM_zero_null_ub ∧
+    type_of% @mr_checkPtrM_zero_misaligned_ub ∧
+    type_of% @mr_checkPtrM_zero_dangling_aligned_ok :=
   ⟨mrRodataObserve_table, mrRodataObserve_out_of_range, mrRodataObserve_mode_sensitivity,
    mr_rodata_exact_ub_diagnostics, mr_case11_fnentry_vs_default_retag_tb,
    mr_case13_subslice_split, mr_rodata_case6_case7_subcases,
    trustedV06RodataObserve_table, trustedV08RodataObserve_table,
    trusted_v06_v08_rodata_lockstep, rodata_mr_trusted_correspondence_summary,
-   mr_basic_store_zero_noop, mr_tb_store_zero_noop,
-   mr_basic_load_zero_noop, mr_tb_load_zero_noop,
+   @mr_basic_store_zero_noop, mr_tb_store_zero_noop,
+   @mr_basic_load_zero_noop, mr_tb_load_zero_noop,
    mr_tb_reborrow_zero_noprov_ok, mr_tb_store_local_frozen_child0_ub,
-   mr_checkPtrM_zero_null_ub, mr_checkPtrM_zero_misaligned_ub,
-   mr_checkPtrM_zero_dangling_aligned_ok⟩
+   @mr_checkPtrM_zero_null_ub, @mr_checkPtrM_zero_misaligned_ub,
+   @mr_checkPtrM_zero_dangling_aligned_ok⟩
 
 section AxiomAudit
 open Lean Elab Command
