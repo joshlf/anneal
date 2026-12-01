@@ -51,17 +51,20 @@ def _normalize_witness_text(text: str) -> str:
 
 def compute_witness_hash(submission_files: dict[str, bytes]) -> str:
     """Compute SHA-256 over whitespace-normalized code and proof files."""
-    parts: list[str] = []
+    entries: list[list[str]] = []
     for rel in sorted(submission_files):
         if rel in _IGNORE_WITNESS_PATHS:
             continue
         raw = submission_files[rel]
         if rel.endswith(_BINARY_ARTIFACT_SUFFIXES) or b"\x00" in raw:
-            parts.append(f"{rel}:bin:{hashlib.sha256(raw).hexdigest()}")
+            entries.append([rel, "bin", hashlib.sha256(raw).hexdigest()])
         else:
             text = raw.decode("utf-8", errors="replace")
-            parts.append(f"{rel}:{_normalize_witness_text(text)}")
-    return hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()
+            entries.append([rel, "text", _normalize_witness_text(text)])
+    canonical = json.dumps(
+        entries, separators=(",", ":"), ensure_ascii=False
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def _str_list(obj: dict[str, Any], key: str) -> list[str]:
@@ -150,17 +153,13 @@ def _extract_spec_audit_anomalies(
                 and gval.get("kernel_replayed") is not True
             ):
                 anomalies.add(f"spec_audit:{gname}:kernel_replayed_false")
-    if (
-        "ok" in report
-        and report.get("ok") is True
-        and "passed" not in report
-        and not isinstance(gates, dict)
-    ):
+    has_gates = isinstance(gates, dict) and bool(gates)
+    if "ok" in report and report.get("ok") is True and "passed" not in report and not has_gates:
         anomalies.add("spec_audit:ok_true")
     if (
         "kernel_replayed" in report
         and report.get("kernel_replayed") is not True
-        and (has_lean_gate or (not isinstance(gates, dict) and report.get("ok") is True))
+        and (has_lean_gate or (not has_gates and report.get("ok") is True))
     ):
         anomalies.add("spec_audit:kernel_replayed_false")
     findings = report.get("findings")

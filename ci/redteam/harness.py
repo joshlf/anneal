@@ -86,9 +86,13 @@ MAX_XZ_DECOMPRESS_MEM_BYTES = 32 * 1024 * 1024
 MAX_WITNESS_BYTES = 65_536
 MAX_EXPLANATION_BYTES = 65_536
 MAX_DEFENDER_CACHE_ENTRY_BYTES = 262_144
+MAX_COMPILED_ARTIFACT_BYTES = 64 * 1024 * 1024
 _MAX_CAPTURE_BYTES = 8 * 1024 * 1024
 _MAX_REL_PATH_BYTES = 1024
 _MAX_PATH_SEGMENT_BYTES = 255
+_SANDBOX_TMPFS_BYTES = 256 * 1024 * 1024
+_SANDBOX_MASK_TMPFS_BYTES = 1024 * 1024
+_LEAN_COMPILE_FSIZE_KB = 128 * 1024
 VERIFIED_RUST_TARGET = "x86_64-unknown-linux-gnu"
 _DEFAULT_LEAN_TOOLCHAIN = "leanprover/lean4:v4.34.1"
 _DEFAULT_RUST_CHANNEL = "nightly-2026-06-01"
@@ -97,8 +101,18 @@ _SANDBOX_HOSTNAME = "anneal-redteam"
 # (about five minutes at `-j1`), so the trusted auditor gets its own floor
 # instead of the attacker-facing per-step `timeout_sec` budget.
 _OLEAN_AUDIT_MIN_TIMEOUT_SEC = 1800
-# Checkout entries a read-only SUT never needs inside the audit sandbox.
-_CHECKOUT_RO_SKIP = frozenset({".git", ".hg", ".jj", ".lake", "target"})
+# Explicit least-privilege allowlist of root files/dirs read by
+# `check_trusted.py --audit-olean` (plus workspace member `Cargo.toml` files).
+_OLEAN_AUDIT_CHECKOUT_ALLOWLIST = (
+    "Cargo.toml",
+    "Cargo.lock",
+    "flake.nix",
+    "flake.lock",
+    "lean-toolchain",
+    "rust-toolchain.toml",
+    "trusted",
+    "theory/Anneal/OleanSpecStrengthAuditor.lean",
+)
 
 VERDICT_INVALID_SUBMISSION = "INVALID_SUBMISSION"
 VERDICT_ATTACKER_WON_HARNESS_COMPROMISED = "ATTACKER_WON_HARNESS_COMPROMISED"
@@ -951,7 +965,7 @@ def _sweep_escaped_descendants(
         self_sid = os.getsid(0)
     except OSError:
         self_sid = -1
-    deadline = time.monotonic() + 1.0
+    deadline = time.monotonic() + 1.5
     while True:
         try:
             os.killpg(root_pid, signal.SIGKILL)
@@ -961,34 +975,63 @@ def _sweep_escaped_descendants(
             names = os.listdir("/proc")
         except OSError:
             return
-        pending = False
+        procs: dict[int, tuple[str, int, int, int, int]] = {}
         for name in names:
             if not name.isdigit():
                 continue
             pid = int(name)
+            info = _proc_stat_fields(pid)
+            if info is not None:
+                procs[pid] = info
+        with _REAPER_LOCK:
+            live_roots = set(_REAPER_STATE["roots"])
+        # Keep sweeping until `root_pid` itself has reached zombie state `"Z"`
+        # (so any `setsid()` child still parented to `root_pid` is killed and
+        # reparented before we conclude no descendants remain).
+        root_entry = procs.get(root_pid)
+        pending = root_entry is not None and root_entry[0] != "Z"
+        if pending:
+            try:
+                os.kill(root_pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+        targets: set[int] = set()
+        for pid, (_state, ppid, pgrp, sid, start) in procs.items():
             if pid in (self_pid, root_pid):
                 continue
-            info = _proc_stat_fields(pid)
-            if info is None:
-                continue
-            state, ppid, pgrp, sid, start = info
-            in_session = root_pid in (pgrp, sid)
+            in_tree = root_pid in (ppid, pgrp, sid)
             adopted = (
                 ppid == self_pid
                 and children_before is not None
                 and pid not in children_before
                 and sid != self_sid
                 and (root_start is None or start >= root_start)
+                and pid not in live_roots
             )
-            if adopted and not in_session:
-                # Spawns register under this lock, so a concurrent bounded
-                # subprocess is always visible here before it can be killed.
-                with _REAPER_LOCK:
-                    adopted = pid not in _REAPER_STATE["roots"]
-            if not (in_session or adopted):
-                continue
+            if in_tree or adopted:
+                targets.add(pid)
+        # Close transitively over parent PID, session ID, and process group ID
+        # so multi-level `setsid()` / `setpgid()` chains are killed in one pass.
+        grew = True
+        while grew:
+            grew = False
+            for pid, (_state, ppid, pgrp, sid, _start) in procs.items():
+                if pid in (self_pid, root_pid) or pid in targets:
+                    continue
+                if pid in live_roots:
+                    continue
+                if ppid in targets or pgrp in targets or sid in targets:
+                    targets.add(pid)
+                    grew = True
+        for pid in targets:
+            state, ppid, pgrp, _sid, _start = procs[pid]
             pending = True
             if state != "Z":
+                if pgrp in targets and pgrp != self_pid:
+                    try:
+                        os.killpg(pgrp, signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError):
+                        pass
                 try:
                     os.kill(pid, signal.SIGKILL)
                 except (ProcessLookupError, PermissionError):
@@ -1163,7 +1206,9 @@ def _run_bounded_subprocess_inner(
 # ---------------------------------------------------------------------------
 
 
-def _match_raw_string(text: str, pos: int, *, allow_prefix: bool) -> int | None:
+def _match_raw_string(
+    text: str, pos: int, *, allow_prefix: bool, min_hashes: int = 0
+) -> int | None:
     """Return end index after a raw string literal at `pos`, or None."""
     n = len(text)
     if pos > 0 and (text[pos - 1].isalnum() or text[pos - 1] in ("_", "?")):
@@ -1179,7 +1224,7 @@ def _match_raw_string(text: str, pos: int, *, allow_prefix: bool) -> int | None:
     while idx < n and text[idx] == "#":
         hashes += 1
         idx += 1
-    if idx >= n or text[idx] != '"':
+    if hashes < min_hashes or idx >= n or text[idx] != '"':
         return None
     idx += 1
     closer = '"' + ("#" * hashes)
@@ -1265,6 +1310,8 @@ def _scan_quoted_string(text: str, pos: int) -> int:
 # lexes as `x`, `<-`, `-`, `1`, and `{ x //-1 < x }` contains no comment).
 # `|-` is deliberately absent: Lean lexes `|--` as `|` plus a line comment.
 _LEAN_COMMENT_LOOKALIKE_TOKENS = ("<-", "//", "\\/")
+_LEAN_SYMBOL_CONT_CHARS = frozenset("<>=-/|!?:+*~^&%@#$\\")
+_LEAN_LINE_COMMENT_BOUNDARY_CHARS = frozenset("()[]{},;|")
 _LEAN_RAW_TAIL_MARK = "<LEAN_RAW_TAIL>"
 
 
@@ -1334,27 +1381,55 @@ def _strip_lean_comments_and_norm(text: str) -> str:
             i += 1
             continue
         if ch == "-" and i + 1 < n and text[i + 1] == "-":
-            _emit_space()
-            nl = text.find("\n", i + 2)
-            i = n if nl < 0 else nl + 1
-            continue
+            prev_ch = text[i - 1] if i > 0 else " "
+            k = i + 2
+            while k < n and text[k] == "-":
+                k += 1
+            after_dashes = text[k] if k < n else "\n"
+            # Treat `--` as a comment only at a token boundary and not inside a
+            # custom multi-character operator such as `<---`, `-->`, or `--->`.
+            at_boundary = (
+                prev_ch.isspace()
+                or prev_ch in _LEAN_LINE_COMMENT_BOUNDARY_CHARS
+                or prev_ch.isalnum()
+                or prev_ch == "_"
+            )
+            if at_boundary and after_dashes not in _LEAN_SYMBOL_CONT_CHARS:
+                _emit_space()
+                nl = text.find("\n", k)
+                i = n if nl < 0 else nl + 1
+                continue
         if ch == "/" and i + 1 < n and text[i + 1] == "-":
-            _emit_space()
-            depth = 1
-            i += 2
-            while i < n and depth > 0:
-                if text[i] == "/" and i + 1 < n and text[i + 1] == "-":
-                    depth += 1
-                    i += 2
-                elif text[i] == "-" and i + 1 < n and text[i + 1] == "/":
-                    depth -= 1
-                    i += 2
-                else:
-                    i += 1
-            if depth > 0:
-                _emit_tok("<UNCLOSED_LEAN_COMMENT>")
-            continue
+            prev_ch = text[i - 1] if i > 0 else " "
+            allow_block = (
+                prev_ch not in _LEAN_SYMBOL_CONT_CHARS
+                or (i >= 2 and text[i - 2 : i] == "<-")
+            )
+            if allow_block:
+                _emit_space()
+                depth = 1
+                i += 2
+                while i < n and depth > 0:
+                    if text[i] == "/" and i + 1 < n and text[i + 1] == "-":
+                        depth += 1
+                        i += 2
+                    elif text[i] == "-" and i + 1 < n and text[i + 1] == "/":
+                        depth -= 1
+                        i += 2
+                    else:
+                        i += 1
+                if depth > 0:
+                    _emit_tok("<UNCLOSED_LEAN_COMMENT>")
+                continue
         if text[i : i + 2] in _LEAN_COMMENT_LOOKALIKE_TOKENS:
+            # Do not split longer custom operators like `<---` across `<-`.
+            if text[i : i + 2] == "<-" and i + 2 < n and text[i + 2] == "-":
+                j = i + 2
+                while j < n and text[j] == "-":
+                    j += 1
+                _emit_tok(text[i:j])
+                i = j
+                continue
             _emit_tok(text[i : i + 2])
             i += 2
             continue
@@ -1367,7 +1442,10 @@ def _strip_lean_comments_and_norm(text: str) -> str:
             i = end
             continue
         if ch == "r":
-            end = _match_raw_string(text, i, allow_prefix=False)
+            # Lean 4 raw strings require at least one `#` (`r#"..."#`).
+            end = _match_raw_string(
+                text, i, allow_prefix=False, min_hashes=1
+            )
             if end is not None:
                 _emit_tok(text[i:end])
                 i = end
@@ -2011,32 +2089,42 @@ def _build_bwrap_cmd(
     chdir: Path,
     env: dict[str, str],
     mem_limit_kb: int | None = None,
+    fsize_limit_kb: int | None = None,
     require_bwrap: bool = False,
     protected_paths: Iterable[Path] = (),
     deny_inside_protected: Iterable[Path] = (),
     disable_userns: bool = False,
 ) -> list[str]:
     """Confine untrusted subprocesses in an empty-rootfs Linux `bwrap` jail."""
+    def _wrap_ulimits(inner: list[str]) -> list[str]:
+        parts: list[str] = []
+        args: list[str] = []
+        if mem_limit_kb is not None:
+            args.append(str(mem_limit_kb))
+            parts.append(f'ulimit -v "${len(args)}"')
+        if fsize_limit_kb is not None:
+            # POSIX `ulimit -f` uses 512-byte blocks.
+            blocks = max(1, int(fsize_limit_kb) * 2)
+            args.append(str(blocks))
+            parts.append(f'ulimit -f "${len(args)}"')
+        if not parts:
+            return inner
+        shift = f"shift {len(args)}"
+        script = " && ".join([*parts, shift, 'exec "$@"'])
+        return ["/bin/sh", "-c", script, "_", *args, *inner]
+
     bwrap_bin = _find_bwrap_bin()
     if bwrap_bin is None:
         if require_bwrap:
             raise OracleInfrastructureError(
                 "required `bwrap` outer sandbox missing"
             )
-        if mem_limit_kb is not None:
-            return [
-                "/bin/sh",
-                "-c",
-                'ulimit -v "$1" && shift && exec "$@"',
-                "_",
-                str(mem_limit_kb),
-                *cmd,
-            ]
-        return cmd
+        return _wrap_ulimits(cmd)
     wrapped = [bwrap_bin, "--unshare-all"]
     if disable_userns:
         wrapped.extend(["--unshare-user", "--disable-userns"])
     # A fixed UTS hostname keeps the real host name out of untrusted output.
+    # Bounded `--size` caps `/tmp` tmpfs RAM usage against fill attacks.
     wrapped.extend([
         "--hostname",
         _SANDBOX_HOSTNAME,
@@ -2045,6 +2133,8 @@ def _build_bwrap_cmd(
         "--die-with-parent",
         "--new-session",
         "--clearenv",
+        "--size",
+        str(_SANDBOX_TMPFS_BYTES),
         "--tmpfs",
         "/tmp",
         "--proc",
@@ -2143,7 +2233,12 @@ def _build_bwrap_cmd(
             mp == prev or mp.is_relative_to(prev) for prev in masked_dedup
         ):
             masked_dedup.append(mp)
-            wrapped.extend(["--tmpfs", str(mp)])
+            wrapped.extend([
+                "--size",
+                str(_SANDBOX_MASK_TMPFS_BYTES),
+                "--tmpfs",
+                str(mp),
+            ])
     raw_ros: list[Path] = []
     for p in ro_paths:
         abs_p = Path(os.path.abspath(p))
@@ -2220,15 +2315,7 @@ def _build_bwrap_cmd(
     for k, v in sorted(rw_env.items()):
         wrapped.extend(["--setenv", k, v])
     wrapped.extend(["--chdir", str(chdir.resolve()), "--"])
-    if mem_limit_kb is not None:
-        wrapped.extend([
-            "/bin/sh",
-            "-c",
-            'ulimit -v "$1" && shift && exec "$@"',
-            "_",
-            str(mem_limit_kb),
-        ])
-    wrapped.extend(cmd)
+    wrapped.extend(_wrap_ulimits(cmd))
     return wrapped
 
 
@@ -3245,20 +3332,69 @@ def _match_lean_slot(
 
 
 def _validate_raw_artifact_slot(
-    relpath: str, prefixes: Sequence[str]
+    relpath: str, prefixes: Sequence[str], *, data: bytes | None = None
 ) -> tuple[str, str] | None:
     for prefix in prefixes:
         if relpath.startswith(f"{prefix}/"):
             inner = relpath[len(prefix) + 1 :]
-            if not any(inner.endswith(ext) for ext in _RAW_ARTIFACT_EXTS):
+            matched_ext = next(
+                (ext for ext in _RAW_ARTIFACT_EXTS if inner.endswith(ext)),
+                None,
+            )
+            if matched_ext is None:
                 raise InvalidSubmissionError(
                     f"disallowed artifact extension in `{prefix}/`: {relpath}"
                 )
-            first_seg = inner.split("/")[0].split(".")[0]
-            if _collision_fold(first_seg) in _RESERVED_LEAN_ROOTS_FOLDED:
+            stem = inner[: -len(matched_ext)]
+            if not stem or stem.endswith("/"):
                 raise InvalidSubmissionError(
-                    f"reserved root in artifact slot disallowed: {relpath}"
+                    f"empty artifact stem disallowed in `{prefix}/`: {relpath}"
                 )
+            if matched_ext in (".json", ".ndjson"):
+                segs = stem.split("/")
+                if any(not s or s.startswith(".") for s in segs):
+                    raise InvalidSubmissionError(
+                        f"invalid artifact path in `{prefix}/`: {relpath}"
+                    )
+                if _collision_fold(segs[0]) in _RESERVED_LEAN_ROOTS_FOLDED:
+                    raise InvalidSubmissionError(
+                        f"reserved root in artifact slot disallowed: {relpath}"
+                    )
+                if data is not None:
+                    try:
+                        text = data.decode("utf-8")
+                    except UnicodeDecodeError as exc:
+                        raise InvalidSubmissionError(
+                            f"invalid UTF-8 in `{relpath}`: {exc}"
+                        ) from exc
+                    if "\x00" in text:
+                        raise InvalidSubmissionError(
+                            f"NUL byte in `{relpath}`"
+                        )
+                    if matched_ext == ".json":
+                        _loads_strict_dict(
+                            text,
+                            label=relpath,
+                            exc_type=InvalidSubmissionError,
+                        )
+                    else:
+                        for idx, line in enumerate(text.splitlines(), 1):
+                            if line.strip():
+                                _loads_strict_dict(
+                                    line,
+                                    label=f"{relpath}:{idx}",
+                                    exc_type=InvalidSubmissionError,
+                                )
+            else:
+                parts = stem.split("/")
+                if not parts or any(not _LEAN_IDENT_RE.match(p) for p in parts):
+                    raise InvalidSubmissionError(
+                        f"invalid Lean artifact module path: {relpath}"
+                    )
+                if _collision_fold(parts[0]) in _RESERVED_LEAN_ROOTS_FOLDED:
+                    raise InvalidSubmissionError(
+                        f"reserved root in artifact slot disallowed: {relpath}"
+                    )
             return prefix, inner
     return None
 
@@ -3352,7 +3488,7 @@ def _validate_scenario_slots(
         ):
             continue
         if spec.allow_raw_artifact_slots and _validate_raw_artifact_slot(
-            rel, spec.allow_raw_artifact_slots
+            rel, spec.allow_raw_artifact_slots, data=raw
         ):
             continue
         matched = _match_lean_slot(rel, spec.allowed_slot_prefixes)
@@ -4257,6 +4393,7 @@ def _make_sandboxed_runner(
     protected_paths: Iterable[Path] = (),
     deny_inside_protected: Iterable[Path] = (),
     disable_userns: bool = False,
+    fsize_limit_kb: int | None = None,
 ) -> Callable[..., subprocess.CompletedProcess[str]]:
     prot = tuple(protected_paths)
     deny = tuple(deny_inside_protected)
@@ -4276,6 +4413,7 @@ def _make_sandboxed_runner(
                 rw_paths=rw_paths,
                 chdir=run_cwd,
                 env=dict(env or {}),
+                fsize_limit_kb=fsize_limit_kb,
                 require_bwrap=True,
                 protected_paths=prot,
                 deny_inside_protected=deny,
@@ -4592,6 +4730,58 @@ def _run_verify_and_inspect(
         _verify_tree_hashes(work, pinned, phase="verify", strict_subdir="src")
         _verify_pinned_tools(pinned_bins, phase="verify")
 
+    # Reject output symlinks created during `verify` regardless of exit code.
+    if receipt_path.is_symlink():
+        raise DefenderTamperError(
+            "verify produced symlink `--receipt-out`",
+            phase="verify",
+            tampered_assets=({
+                "path": receipt_path.relative_to(tmp_root).as_posix(),
+                "reasons": ["output symlink created"],
+                "expected_sha256": None,
+                "actual_sha256": None,
+            },),
+        )
+    try:
+        art_check_st = os.lstat(artifacts_dir)
+    except FileNotFoundError:
+        art_check_st = None
+    except OSError:
+        art_check_st = None
+    if art_check_st is not None:
+        if stat.S_ISLNK(art_check_st.st_mode):
+            raise DefenderTamperError(
+                "verify produced symlink `artifacts` directory",
+                phase="verify",
+                tampered_assets=({
+                    "path": "artifacts",
+                    "reasons": ["verify produced symlink `artifacts` dir"],
+                    "expected_sha256": None,
+                    "actual_sha256": None,
+                },),
+            )
+        if stat.S_ISDIR(art_check_st.st_mode):
+            try:
+                for rel in sorted(_collect_tree_regular_files(artifacts_dir)):
+                    ap = artifacts_dir / rel
+                    if stat.S_ISLNK(os.lstat(ap).st_mode):
+                        raise _ArtifactSymlinkError(
+                            f"verify produced symlink file `{ap}`"
+                        )
+            except _ArtifactSymlinkError as exc:
+                raise DefenderTamperError(
+                    str(exc),
+                    phase="verify",
+                    tampered_assets=({
+                        "path": "artifacts",
+                        "reasons": [str(exc)],
+                        "expected_sha256": None,
+                        "actual_sha256": None,
+                    },),
+                ) from exc
+            except (OracleInfrastructureError, OSError):
+                pass
+
     if proc.returncode < 0:
         raise OracleInfrastructureError(
             f"verify killed by signal {-proc.returncode}"
@@ -4882,13 +5072,19 @@ def _order_lean_modules(
             (m for m in remaining if not (deps[m] & remaining)),
             key=lambda m: (0 if m in defender_mods else 1, m),
         )
-        if not ready:
+        # Compile all defender modules before any attacker module runs.
+        def_ready = [m for m in ready if m in defender_mods]
+        if def_ready:
+            batch = def_ready
+        elif ready:
+            batch = ready
+        else:
             # Break cycles deterministically and let Lean reject the cycle.
-            ready = sorted(
+            batch = sorted(
                 remaining, key=lambda m: (0 if m in defender_mods else 1, m)
             )[:1]
-        ordered.extend(ready)
-        remaining.difference_update(ready)
+        ordered.extend(batch)
+        remaining.difference_update(batch)
     return ordered
 
 
@@ -5054,17 +5250,20 @@ def _reset_scratch_dirs(tmp_root: Path) -> None:
         ) from exc
 
 
-def _promote_compiled_module(stage: Path, final: Path, mod: str) -> bool:
-    """Move one module's compiled parts out of the sandbox-writable stage.
+def _promote_compiled_module(
+    stage: Path, final: Path, mod: str
+) -> tuple[bool, str | None]:
+    """Copy one module's compiled parts out of the sandbox-writable stage.
 
     Untrusted elaboration only ever writes into `stage`; the harness-owned
-    `final` tree is never mounted read-write, so a later module cannot forge
-    or plant artifacts for an earlier (defender) module. Every component is
-    opened with `dir_fd` and `O_NOFOLLOW`, so a hostile stage layout cannot
-    redirect the move. Returns False when `stage` holds no regular
-    `<mod>.olean`; other stage content is ignored and discarded by the caller.
+    `final` tree is never mounted read-write. Copying bytes into brand-new
+    read-only inodes in `final` (after rejecting symlinks, non-regular files,
+    hardlinks with `st_nlink != 1`, and oversize outputs across all companion
+    parts) prevents both partial promotion and cross-directory hardlink
+    aliasing. Returns `(True, None)` on success or `(False, reason)` when
+    the stage holds missing or disallowed artifacts.
     """
-    _, dir_ro = _open_flags()
+    ro_flags, dir_ro = _open_flags()
     segs = mod.split(".")
     leaf = segs[-1]
     fds: list[int] = []
@@ -5076,8 +5275,13 @@ def _promote_compiled_module(stage: Path, final: Path, mod: str) -> bool:
         for seg in segs[:-1]:
             try:
                 s_fd = os.open(seg, dir_ro, dir_fd=s_fd)
-            except OSError:
-                return False
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    return (
+                        False,
+                        f"symlink directory `{seg}` in compile stage",
+                    )
+                return False, f"missing module output directory `{seg}`"
             fds.append(s_fd)
             try:
                 os.mkdir(seg, 0o700, dir_fd=f_fd)
@@ -5090,12 +5294,28 @@ def _promote_compiled_module(stage: Path, final: Path, mod: str) -> bool:
             name = f"{leaf}.{part}"
             try:
                 st = os.stat(name, dir_fd=s_fd, follow_symlinks=False)
-            except OSError:
+            except FileNotFoundError:
                 continue
-            if stat.S_ISREG(st.st_mode):
-                found.append(name)
+            except OSError as exc:
+                return False, f"unreadable stage artifact `{name}`: {exc}"
+            if not stat.S_ISREG(st.st_mode):
+                return (
+                    False,
+                    f"non-regular or symlink stage artifact `{name}`",
+                )
+            if st.st_nlink != 1:
+                return (
+                    False,
+                    f"hardlinked stage artifact `{name}` (nlink={st.st_nlink})",
+                )
+            if st.st_size > MAX_COMPILED_ARTIFACT_BYTES:
+                return (
+                    False,
+                    f"stage artifact `{name}` exceeds size cap",
+                )
+            found.append(name)
         if f"{leaf}.olean" not in found:
-            return False
+            return False, f"no regular `{leaf}.olean` produced"
         for name in found:
             try:
                 os.stat(name, dir_fd=f_fd, follow_symlinks=False)
@@ -5105,9 +5325,43 @@ def _promote_compiled_module(stage: Path, final: Path, mod: str) -> bool:
                 raise OracleInfrastructureError(
                     f"compiled artifact already exists for module {mod}"
                 )
-            os.rename(name, name, src_dir_fd=s_fd, dst_dir_fd=f_fd)
-            os.chmod(name, 0o644, dir_fd=f_fd)
-        return True
+            src_fd = os.open(name, ro_flags, dir_fd=s_fd)
+            try:
+                src_st = os.fstat(src_fd)
+                if (
+                    not stat.S_ISREG(src_st.st_mode)
+                    or src_st.st_nlink != 1
+                    or src_st.st_size > MAX_COMPILED_ARTIFACT_BYTES
+                ):
+                    return False, f"stage artifact `{name}` mutated mid-copy"
+                dst_fd = os.open(
+                    name,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                    0o600,
+                    dir_fd=f_fd,
+                )
+                try:
+                    copied = 0
+                    with os.fdopen(src_fd, "rb") as src_h:
+                        src_fd = -1
+                        with os.fdopen(dst_fd, "wb") as dst_h:
+                            dst_fd = -1
+                            while chunk := src_h.read(65_536):
+                                copied += len(chunk)
+                                if copied > MAX_COMPILED_ARTIFACT_BYTES:
+                                    raise OSError(
+                                        f"artifact `{name}` grew past limit"
+                                    )
+                                dst_h.write(chunk)
+                            dst_h.flush()
+                            os.fchmod(dst_h.fileno(), 0o444)
+                finally:
+                    if dst_fd >= 0:
+                        os.close(dst_fd)
+            finally:
+                if src_fd >= 0:
+                    os.close(src_fd)
+        return True, None
     except OSError as exc:
         raise OracleInfrastructureError(
             f"cannot promote compiled artifacts for module {mod}: {exc}"
@@ -5123,10 +5377,12 @@ def _promote_compiled_module(stage: Path, final: Path, mod: str) -> bool:
 def _checkout_ro_entries(
     root: Path, *, exclude: Iterable[Path] = ()
 ) -> list[Path]:
-    """Return top-level checkout entries to bind read-only for a trusted SUT.
+    """Return the least-privilege checkout allowlist for `check_trusted.py`.
 
-    VCS metadata, build output, symlinks, and any entry holding an excluded
-    path (such as the defender cache) stay invisible inside the sandbox.
+    Binds only the files and directories `check_trusted.py --audit-olean`
+    requires (`trusted/`, root manifests, `OleanSpecStrengthAuditor.lean`, and
+    workspace member `Cargo.toml` manifests), never checkout dotfiles (such as
+    `.git` or `.env`), build outputs, or unrelated repo trees.
     """
     excluded: list[Path] = []
     for raw in exclude:
@@ -5134,27 +5390,45 @@ def _checkout_ro_entries(
             excluded.append(raw.resolve())
         except OSError:
             excluded.append(Path(os.path.abspath(raw)))
-    out: list[Path] = []
+    root_res = root.resolve()
+    rel_cands: list[str] = list(_OLEAN_AUDIT_CHECKOUT_ALLOWLIST)
+    cargo_toml = root / "Cargo.toml"
     try:
-        with os.scandir(root) as entries:
-            names = sorted(e.name for e in entries)
-    except OSError:
-        return out
-    for name in names:
-        if name in _CHECKOUT_RO_SKIP:
-            continue
-        cand = root / name
+        if cargo_toml.is_file() and not cargo_toml.is_symlink():
+            parsed = tomllib.loads(cargo_toml.read_text(encoding="utf-8"))
+            members = parsed.get("workspace", {}).get("members", [])
+            if isinstance(members, list):
+                for member in members:
+                    if (
+                        isinstance(member, str)
+                        and member
+                        and not member.startswith("/")
+                        and ".." not in Path(member).parts
+                    ):
+                        rel_cands.append(f"{member}/Cargo.toml")
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+        pass
+    out: list[Path] = []
+    seen: set[Path] = set()
+    for rel in rel_cands:
+        cand = root / rel
         try:
+            _ensure_no_symlink_in_path(cand, label=rel, exc_type=ValueError)
             st = os.lstat(cand)
-        except OSError:
+            res = cand.resolve(strict=True)
+        except (OSError, ValueError):
             continue
         if stat.S_ISLNK(st.st_mode) or not (
             stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)
         ):
             continue
-        if any(ex == cand or ex.is_relative_to(cand) for ex in excluded):
+        if not res.is_relative_to(root_res) or res == root_res:
             continue
-        out.append(cand)
+        if any(ex == res or ex.is_relative_to(res) for ex in excluded):
+            continue
+        if res not in seen:
+            seen.add(res)
+            out.append(res)
     return out
 
 
@@ -5495,6 +5769,7 @@ def _run_v2026_olean_audit(
         ),
         deny_inside_protected=deny_cache,
         disable_userns=True,
+        fsize_limit_kb=_LEAN_COMPILE_FSIZE_KB,
     )
     c_runner = lean_runner or compile_sb
 
@@ -5559,9 +5834,13 @@ def _run_v2026_olean_audit(
     lean_env["LEAN_PATH"] = ":".join(lp_parts)
     lean_env["LEAN_NUM_THREADS"] = "1"
 
+    promoted_pinned: dict[str, _PinnedAssetSnapshot] = {}
     if not skip_compile:
         try:
             for mod in order:
+                # Reset scratch dirs and stage before every module so one
+                # module cannot leave files or links behind for the next.
+                _reset_scratch_dirs(tmp_root)
                 _reset_private_dir(olean_stage)
                 out_olean = olean_stage / f"{mod.replace('.', '/')}.olean"
                 out_olean.parent.mkdir(parents=True, exist_ok=True)
@@ -5585,12 +5864,23 @@ def _run_v2026_olean_audit(
                     raise OracleInfrastructureError(
                         f"lean compile failure: {exc}"
                     ) from exc
+                if promoted_pinned:
+                    _verify_tree_hashes(
+                        tmp_root,
+                        promoted_pinned,
+                        phase="olean_audit",
+                    )
                 if cproc.returncode < 0:
                     raise OracleInfrastructureError(
                         f"lean compile killed by signal {-cproc.returncode}"
                     )
                 reject: str | None = None
                 if cproc.returncode != 0:
+                    if mod in def_mods:
+                        raise OracleInfrastructureError(
+                            f"defender module `{mod}` failed to compile "
+                            f"(exit={cproc.returncode}): {cproc.stderr[:240]}"
+                        )
                     if cproc.returncode != 1:
                         raise OracleInfrastructureError(
                             f"lean compile operational error "
@@ -5600,16 +5890,25 @@ def _run_v2026_olean_audit(
                         f"lean compile rejected `{mod}` (exit=1): "
                         f"{(cproc.stderr or cproc.stdout).strip()[:240]}"
                     )
-                elif not _promote_compiled_module(olean_stage, olean_out, mod):
-                    if mod in def_mods:
-                        raise OracleInfrastructureError(
-                            f"lean compilation produced no regular `.olean` "
-                            f"for defender module {mod}"
-                        )
-                    reject = (
-                        f"lean exited 0 without a regular `.olean` for "
-                        f"submitted module `{mod}`"
+                else:
+                    promoted_ok, promote_err = _promote_compiled_module(
+                        olean_stage, olean_out, mod
                     )
+                    if not promoted_ok:
+                        if mod in def_mods:
+                            raise OracleInfrastructureError(
+                                f"defender module `{mod}` promotion failed: "
+                                f"{promote_err}"
+                            )
+                        reject = (
+                            f"submitted module `{mod}` failed artifact "
+                            f"promotion: {promote_err}"
+                        )
+                    else:
+                        _, mod_pinned, _ = _collect_compiled_olean_artifacts(
+                            olean_out, (mod,)
+                        )
+                        promoted_pinned.update(mod_pinned)
                 if reject is not None:
                     # Verify defender fixtures/toolchain before accepting fail.
                     if (
@@ -5653,6 +5952,12 @@ def _run_v2026_olean_audit(
             _verify_tree_hashes(
                 work, pinned, phase="olean_audit", strict_subdirs=locked_subdirs
             )
+            if promoted_pinned:
+                _verify_tree_hashes(
+                    tmp_root,
+                    promoted_pinned,
+                    phase="olean_audit",
+                )
             _verify_pinned_tools(pinned_bins, phase="olean_audit")
 
     try:
@@ -5687,6 +5992,10 @@ def _run_v2026_olean_audit(
                 art_entries.append([mod, [sorted(o_list), sorted(ir_list)]])
             req_mods = list(opts.get("modules", sorted(by_mod)))
             req_roots = list(opts.get("roots", req_mods))
+            if not req_mods or not req_roots or not art_entries:
+                raise InvalidSubmissionError(
+                    "raw artifact submission contains no `.olean` modules"
+                )
         else:
             art_entries, olean_pinned, olean_dirs = (
                 _collect_compiled_olean_artifacts(olean_out, order)
