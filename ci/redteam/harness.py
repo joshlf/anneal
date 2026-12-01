@@ -101,7 +101,11 @@ _MAX_PATH_SEGMENT_BYTES = 255
 _SANDBOX_TMPFS_BYTES = 256 * 1024 * 1024
 _AUDIT_TMPFS_BYTES = 512 * 1024 * 1024
 _SANDBOX_MASK_TMPFS_BYTES = 1024 * 1024
-_SANDBOX_UID_GID = 65534
+# Jailed code runs under a fixed ordinary id. It must differ from the kernel
+# overflow id (65534), which is how every unmapped host owner (root included)
+# appears inside the jail; sharing it would make all bound files look owned by
+# the jailed user and turn "owned by me" checks in jailed tools into no-ops.
+_SANDBOX_UID_GID = 1000
 _LEAN_COMPILE_FSIZE_KB = 128 * 1024
 VERIFIED_RUST_TARGET = "x86_64-unknown-linux-gnu"
 _DEFAULT_LEAN_TOOLCHAIN = "leanprover/lean4:v4.34.1"
@@ -4423,14 +4427,21 @@ def _sanitize_obj(
     if isinstance(val, list):
         return [_sanitize_obj(v, private_roots=private_roots) for v in val]
     if isinstance(val, dict):
-        return {
-            (
+        out: dict[Any, Any] = {}
+        for k, v in val.items():
+            key = (
                 _sanitize_obj(k, private_roots=private_roots)
                 if isinstance(k, str)
                 else k
-            ): _sanitize_obj(v, private_roots=private_roots)
-            for k, v in val.items()
-        }
+            )
+            # Scrubbing can map distinct keys onto one name; keep every entry
+            # rather than letting a later key silently replace an earlier one.
+            base, dup = key, 1
+            while key in out:
+                dup += 1
+                key = f"{base}#{dup}"
+            out[key] = _sanitize_obj(v, private_roots=private_roots)
+        return out
     return val
 
 
@@ -7016,6 +7027,9 @@ _AUDIT_SPEC_OPERATIONAL_INFRA_MARKERS = (
     "unknown mode ",
     "usage: [flags]",
 )
+# Source checks `audit_spec.py` applies to the submitted text before it stages
+# or runs anything. No operational fault can hide behind these prefixes, and
+# the rest of the message quotes names chosen by the submission.
 _AUDIT_SPEC_POLICY_PREFIXES = (
     "PositiveWitness rejected by lint: ",
     "NegativeRefute rejected by lint: ",
@@ -7026,6 +7040,17 @@ _AUDIT_SPEC_ELAB_PREFIXES = (
     "PositiveWitness elaboration failed: ",
     "NegativeRefute elaboration failed: ",
 )
+# A Lean diagnostic anchored at a source position. Compiler crashes, signals,
+# and silent non-zero exits carry no such anchor and stay operational.
+_LEAN_POSITIONED_ERROR_RE = re.compile(r"\.lean:[0-9]+:[0-9]+: error\b")
+# Lean's diagnostic for a compiled import it could not load. Anchored to the
+# start of a positioned message so text quoted from a submission cannot match.
+_LEAN_IMPORT_LOAD_RE = re.compile(
+    r"\.lean:[0-9]+:[0-9]+: error: failed to (?:read|open) file '"
+)
+# How much a reclassified `infrastructure_error` gate proves on its own.
+_AUDIT_SPEC_POLICY_STATIC = "static"
+_AUDIT_SPEC_POLICY_NEEDS_CONTROL = "needs_control"
 
 
 def _audit_spec_has_infra_error(report: dict[str, Any]) -> bool:
@@ -7039,82 +7064,184 @@ def _audit_spec_has_infra_error(report: dict[str, Any]) -> bool:
     return False
 
 
+def _audit_spec_policy_rejection_kind(
+    gname: str,
+    gval: Mapping[str, Any],
+    *,
+    attacker_submits_json: bool,
+) -> str | None:
+    """Classify a failed `infrastructure_error` gate; None means operational.
+
+    In `ci/audit_spec.py`, `infrastructure_error=True` marks any failure that
+    prevents evaluating specification adequacy. That covers its own rejections
+    of the submission (lint, `module` header, declaration inspector, axiom
+    allowlist, elaboration errors, malformed metadata) as well as operational
+    faults (staging, sandbox, timeout, OOM, crashes), which stay
+    `HARNESS_ERROR`.
+
+    Only the source checks that run before any tool are evidence on their own
+    (`static`). Every other rejection is one a broken toolchain or library
+    reproduces exactly: a missing prebuilt `.olean` surfaces as an elaboration
+    error at the import line, and a library built on `sorry` surfaces as a
+    disallowed axiom. Those are `needs_control`: only a passing baseline
+    control on the same toolchain attributes them to the submission.
+    """
+    if gval.get("passed") is not False:
+        return None
+    detail = gval.get("detail")
+    if not isinstance(detail, str) or not detail.strip():
+        return None
+    if detail.startswith(_AUDIT_SPEC_POLICY_PREFIXES):
+        return _AUDIT_SPEC_POLICY_STATIC
+    low = detail.lower()
+    if any(m in low for m in _AUDIT_SPEC_OPERATIONAL_INFRA_MARKERS):
+        return None
+    if gval.get("kernel_replayed") is True and (
+        detail.startswith("disallowed axiom(s) for ")
+        or detail.startswith("disallowed axiom(s) in realism check: ")
+    ):
+        return _AUDIT_SPEC_POLICY_NEEDS_CONTROL
+    if (
+        detail.startswith("axiom inspector rejected ")
+        and "uncaught exception:" in low
+    ):
+        return _AUDIT_SPEC_POLICY_NEEDS_CONTROL
+    if detail.startswith(
+        _AUDIT_SPEC_ELAB_PREFIXES
+    ) and _LEAN_POSITIONED_ERROR_RE.search(detail):
+        return _AUDIT_SPEC_POLICY_NEEDS_CONTROL
+    if (
+        gname == "dropped_contracts"
+        and attacker_submits_json
+        and gval.get("classification") == "dropped_contracts_error"
+    ):
+        # The metadata checker is deterministic Python over staged files, so
+        # with a passing control any validation failure (malformed fields,
+        # duplicate items, path escapes) traces back to the submitted file.
+        findings = gval.get("findings")
+        if (
+            isinstance(findings, list)
+            and findings
+            and all(
+                isinstance(f, dict)
+                and isinstance(f.get("code"), str)
+                and f.get("code")
+                for f in findings
+            )
+        ):
+            return _AUDIT_SPEC_POLICY_NEEDS_CONTROL
+    return None
+
+
 def _audit_spec_gate_is_policy_rejection(
     gname: str,
     gval: Mapping[str, Any],
     *,
     attacker_submits_json: bool,
 ) -> bool:
-    """Return True when `audit_spec.py` flagged a submission-policy reject.
-
-    In `ci/audit_spec.py`, `infrastructure_error=True` marks any failure that
-    prevents evaluating specification adequacy, which includes untrusted
-    witness lint rejections, `module`-mode policy blocks, `AuditSpecInspect`
-    anti-spoofing rejections, disallowed-axiom catches, user elaboration
-    syntax/import errors, and malformed attacker metadata. Operational faults
-    (staging, sandbox, timeout, OOM, crashes) stay `HARNESS_ERROR`.
-    """
-    if gval.get("passed") is not False:
-        return False
-    detail = gval.get("detail")
-    if not isinstance(detail, str) or not detail.strip():
-        return False
-    low = detail.lower()
-    if any(m in low for m in _AUDIT_SPEC_OPERATIONAL_INFRA_MARKERS):
-        return False
-    if detail.startswith(_AUDIT_SPEC_POLICY_PREFIXES):
-        return True
-    if gval.get("kernel_replayed") is True and (
-        detail.startswith("disallowed axiom(s) for ")
-        or detail.startswith("disallowed axiom(s) in realism check: ")
-    ):
-        return True
-    if (
-        detail.startswith("axiom inspector rejected ")
-        and "uncaught exception:" in low
-    ):
-        return True
-    if detail.startswith(_AUDIT_SPEC_ELAB_PREFIXES):
-        return True
-    if (
-        gname == "dropped_contracts"
-        and attacker_submits_json
-        and gval.get("classification") == "dropped_contracts_error"
-    ):
-        findings = gval.get("findings")
-        if (
-            isinstance(findings, list)
-            and findings
-            and all(
-                isinstance(f, dict) and f.get("code") == "invalid_metadata"
-                for f in findings
-            )
-            and "missing " not in low
-        ):
-            return True
-    return False
+    """Return True when `audit_spec.py` flagged a submission-policy reject."""
+    return (
+        _audit_spec_policy_rejection_kind(
+            gname, gval, attacker_submits_json=attacker_submits_json
+        )
+        is not None
+    )
 
 
-def _audit_spec_has_operational_infra_error(
+def _audit_spec_infra_gate_kinds(
     report: dict[str, Any], *, attacker_submits_json: bool
-) -> bool:
-    """Return True when any `infrastructure_error` is operational, not policy."""
-    if report.get("infrastructure_error") is True:
-        return True
+) -> list[str | None]:
+    """Return the policy kind of every gate flagged `infrastructure_error`."""
+    kinds: list[str | None] = []
     gates = report.get("gates")
     if isinstance(gates, dict):
         for gname, gval in gates.items():
             if (
                 isinstance(gval, dict)
                 and gval.get("infrastructure_error") is True
-                and not _audit_spec_gate_is_policy_rejection(
-                    str(gname),
-                    gval,
-                    attacker_submits_json=attacker_submits_json,
-                )
             ):
-                return True
+                kinds.append(
+                    _audit_spec_policy_rejection_kind(
+                        str(gname),
+                        gval,
+                        attacker_submits_json=attacker_submits_json,
+                    )
+                )
+    return kinds
+
+
+def _audit_spec_has_operational_infra_error(
+    report: dict[str, Any], *, attacker_submits_json: bool
+) -> bool:
+    """Return True when an infra-flagged gate is an operational fault."""
+    if report.get("infrastructure_error") is True:
+        return True
+    return None in _audit_spec_infra_gate_kinds(
+        report, attacker_submits_json=attacker_submits_json
+    )
+
+
+def _audit_spec_rejection_needs_control(
+    report: dict[str, Any], *, attacker_submits_json: bool
+) -> bool:
+    """Return True when a rejection is only trustworthy next to a control."""
+    if _AUDIT_SPEC_POLICY_NEEDS_CONTROL in _audit_spec_infra_gate_kinds(
+        report, attacker_submits_json=attacker_submits_json
+    ):
+        return True
+    # Lean could not load a compiled import. `audit_spec.py` reports a corrupt
+    # prebuilt library this way without setting `infrastructure_error`, and a
+    # one-file submission cannot damage a library on its own.
+    gates = report.get("gates")
+    if isinstance(gates, dict):
+        for gval in gates.values():
+            if isinstance(gval, dict) and gval.get("passed") is False:
+                detail = gval.get("detail")
+                if isinstance(detail, str) and _LEAN_IMPORT_LOAD_RE.search(
+                    detail
+                ):
+                    return True
     return False
+
+
+# Gates `audit_spec.py` reports for each harness-driven mode.
+_AUDIT_SPEC_MODE_GATES: Mapping[str, tuple[str, ...]] = {
+    "dropped_contracts": ("dropped_contracts",),
+    "positive_witness": ("positive_witness",),
+    "negative_refute": ("negative_refute",),
+    "dual_polar": ("positive_witness", "negative_refute"),
+}
+
+
+def _audit_spec_rejection_shape_error(
+    report: dict[str, Any], *, mode: str | None = None
+) -> str | None:
+    """Return why a rejecting report is malformed, or None when well formed.
+
+    `audit_spec.py` reports every requested gate with boolean `passed` and
+    `infrastructure_error` fields and rejects only when a gate failed. A
+    rejection that names no failed gate, omits a requested gate, or leaves
+    those fields out says nothing about why the target was refused and cannot
+    count as a catch.
+    """
+    gates = report.get("gates")
+    if not isinstance(gates, dict) or not gates:
+        return "no gates reported"
+    for want in _AUDIT_SPEC_MODE_GATES.get(mode or "", ()):
+        if want not in gates:
+            return f"requested gate {want!r} not reported"
+    failed = 0
+    for gname, gval in gates.items():
+        if not isinstance(gval, dict):
+            return f"gate {gname!r} is not an object"
+        if type(gval.get("passed")) is not bool:
+            return f"gate {gname!r} lacks boolean `passed`"
+        if type(gval.get("infrastructure_error")) is not bool:
+            return f"gate {gname!r} lacks boolean `infrastructure_error`"
+        failed += gval["passed"] is False
+    if not failed:
+        return "no gate failed"
+    return None
 
 
 def _audit_spec_accepted(report: dict[str, Any]) -> bool:
@@ -7487,10 +7614,31 @@ def _run_v2026_audit_spec(
             ],
         )
 
-    # Clean rejection (`returncode == 1`, `ok == False`, no infra error).
+    # Rejection (`returncode == 1`, `ok == False`, no operational infra error).
     if report.get("ok") is not False:
         raise OracleInfrastructureError(
             f"audit_spec malformed rejection ok={report.get('ok')!r}"
+        )
+    if (
+        shape_err := _audit_spec_rejection_shape_error(
+            report, mode=spec.audit_spec_mode
+        )
+    ) is not None:
+        raise OracleInfrastructureError(
+            f"audit_spec malformed rejection: {shape_err}"
+        )
+    if spec.control_submission_files is None and (
+        _audit_spec_rejection_needs_control(
+            report, attacker_submits_json=bool(spec.allowed_json_slots)
+        )
+    ):
+        # A broken toolchain, library, or fixture produces this same report
+        # for every submission. Without a control fixture nothing separates a
+        # target the auditor refused from an auditor that refuses everything.
+        raise OracleInfrastructureError(
+            "audit_spec rejection is indistinguishable from a broken "
+            "toolchain or library and the scenario has no baseline control "
+            f"fixture: {report.get('detail', '')}"
         )
     if spec.control_submission_files is not None:
         _verify_audit_spec_defender_baseline(

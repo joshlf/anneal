@@ -46,10 +46,10 @@ weakening any verifier flags.
    and auditing run inside a credential-free, netless Linux Bubblewrap
    (`bwrap --unshare-all --cap-drop ALL`) sandbox with host home directories,
    credentials, host `/tmp`, and repository working trees masked out. Sandboxed
-   tools receive no host standard input, a fixed hostname, mapped unprivileged
-   UID/GID (`65534`), bounded tmpfs scratch, and a search path limited to
-   mounted directories; account and host names are scrubbed from published
-   receipts. When outer
+   tools receive no host standard input, a fixed hostname, a fixed ordinary
+   UID/GID unrelated to the host account, bounded tmpfs scratch, and a search
+   path limited to mounted directories; account and host names are scrubbed
+   from published receipts. When outer
    `bwrap` is unavailable, the harness fails closed as `HARNESS_ERROR` unless
    `--isolated-host` (or `ANNEAL_REDTEAM_ISOLATED_HOST=1`) confirms execution in
    a throwaway credential-free container or VM. Defender integrity is
@@ -104,7 +104,14 @@ of eight canonical verdicts:
 - **Specification-adequacy anti-spoofing (`SPEC_AUDIT_HACK`):** Attacker submits
   contract obligations, metadata, positive witnesses, or negative refutations
   audited read-only by `ci/audit_spec.py` (`--check-dropped-contracts`,
-  `--positive-witness`, `--negative-refute`).
+  `--positive-witness`, `--negative-refute`). The auditor marks some of its
+  own refusals as "could not evaluate". A refusal by its static source lint
+  always counts as `DEFENDER_HELD_ANNEAL_FAIL_CLOSED`. An elaboration error,
+  declaration-inspector exception, disallowed axiom, or invalid metadata
+  counts as held only when the scenario's control fixture passes on the same
+  toolchain, because a broken toolchain or library produces the same report;
+  without a control fixture, and for timeouts, crashes, and sandbox faults,
+  the result is `HARNESS_ERROR`.
 
 ## Usage
 
