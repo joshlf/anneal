@@ -4649,4 +4649,133 @@ pub fn return_fn() -> fn() -> u32 {
             "the stale manifest for `lib` must be removed despite `-o output.rs`"
         );
     }
+
+    #[test]
+    fn guard_refuses_bodies_it_never_scanned() {
+        // A constant that is evaluated only when code is generated, and
+        // whose untaken branch calls a helper the evaluation never loads.
+        let fx = GuardFixture::new("late_unscanned");
+        let dep = fx.build_dep(
+            "ctfe_dep",
+            "rlib",
+            r##"pub const fn helper() -> u32 {
+    7
+}
+pub trait HasConst {
+    const VAL: u32;
+}
+impl HasConst for u8 {
+    const VAL: u32 = if false { helper() } else { 1 };
+}
+"##,
+            &[],
+        );
+        let externs = GuardFixture::extern_arg("ctfe_dep", &dep);
+        let source = r##"#[inline(never)]
+fn generic<T: ctfe_dep::HasConst>() -> u32 {
+    const { T::VAL }
+}
+pub fn entry() -> u32 {
+    generic::<u8>()
+}
+"##;
+
+        // Everything involved is harmless, so the crate is published.
+        let outcome = fx.capture("late_scanned", source, &externs);
+        assert_published(&fx, "late_scanned", &outcome);
+
+        // The same crate without the scans that follow late evaluations:
+        // the dependency's constant and its helper are reachable but were
+        // never scanned. The report must say so; silence would publish a
+        // crate that was not audited.
+        ctfe::skip_late_scans_for_test(true);
+        let outcome = fx.capture("late_unscanned", source, &externs);
+        ctfe::skip_late_scans_for_test(false);
+        assert_refused(
+            &fx,
+            "late_unscanned",
+            &outcome,
+            &[
+                (K::GuardAuditIncomplete, "ctfe_dep::HasConst>::VAL"),
+                (K::GuardAuditIncomplete, "definition "),
+            ],
+        );
+        assert_kinds(
+            "late_unscanned",
+            guard_report(&outcome),
+            &[K::GuardAuditIncomplete],
+        );
+        assert!(
+            guard_report(&outcome)
+                .violations
+                .iter()
+                .all(|v| v.message.contains("was never scanned")),
+            "{:#?}",
+            guard_report(&outcome).violations
+        );
+    }
+
+    #[test]
+    fn guard_tells_run_time_code_of_optimized_dependencies_from_constants() {
+        // Run-time uses of trait objects and of pointers to
+        // `#[track_caller]` functions in a dependency's inlinable functions
+        // are ordinary code. The check on the constant values the capture
+        // serializes must not mistake them for compile-time results.
+        let fx = GuardFixture::new("rt_dep_clean");
+        let dep = fx.build_dep(
+            "ctfe_dep",
+            "rlib",
+            r##"use core::any::TypeId;
+use core::fmt::Debug;
+
+#[track_caller]
+pub fn tracked_rt() -> u32 {
+    7
+}
+
+#[inline]
+pub fn rt_tid() -> TypeId {
+    TypeId::of::<u8>()
+}
+
+#[inline]
+pub fn rt_dyn() -> &'static (dyn Debug + Sync) {
+    &0u8
+}
+
+#[inline]
+pub fn rt_fn() -> fn() -> u32 {
+    tracked_rt
+}
+"##,
+            &["-C", "opt-level=3"],
+        );
+        let externs = GuardFixture::extern_arg("ctfe_dep", &dep);
+        let outcome = fx.capture(
+            "rt_dep_clean",
+            r##"use core::fmt::Debug;
+pub fn entry() -> (&'static (dyn Debug + Sync), u32) {
+    (ctfe_dep::rt_dyn(), ctfe_dep::rt_fn()())
+}
+"##,
+            &externs,
+        );
+        assert_published(&fx, "rt_dep_clean", &outcome);
+
+        // A run-time `TypeId::of` is different. `core` computes the
+        // identifier in an inline constant, so the hash is a compile-time
+        // value of the instance this crate uses, and it is refused like a
+        // `TypeId` in a constant of the crate itself.
+        let outcome = fx.capture(
+            "rt_dep_type_id",
+            "pub fn entry() -> core::any::TypeId {\n    ctfe_dep::rt_tid()\n}\n",
+            &externs,
+        );
+        assert_refused(
+            &fx,
+            "rt_dep_type_id",
+            &outcome,
+            &[(K::CtfeForbiddenIntrinsic, "type_id")],
+        );
+    }
 }

@@ -344,6 +344,24 @@ struct CtfeAuditState {
     /// The answer of [`trusted_core_crate`] for this session, once
     /// computed.
     trusted_core: Option<Option<u32>>,
+    /// Test-only: do not look for new bodies after the audit, so that a
+    /// test can show what the report says about bodies nobody scanned.
+    #[cfg(test)]
+    skip_late_scans: bool,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Whether sessions entered on this thread skip the scans for new
+    /// bodies that follow evaluations after the audit.
+    static SKIP_LATE_SCANS_FOR_TEST: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Makes capture sessions that this thread enters from now on skip (or
+/// stop skipping) the scans for new bodies after the audit.
+#[cfg(test)]
+pub(crate) fn skip_late_scans_for_test(skip: bool) {
+    SKIP_LATE_SCANS_FOR_TEST.with(|flag| flag.set(skip));
 }
 
 impl CtfeAuditState {
@@ -371,6 +389,8 @@ impl CtfeAuditState {
             proc_macros: BTreeSet::new(),
             hook_hits: CtfeHookHits::default(),
             trusted_core: None,
+            #[cfg(test)]
+            skip_late_scans: SKIP_LATE_SCANS_FOR_TEST.with(Cell::get),
         }
     }
 }
@@ -669,6 +689,21 @@ fn def_path(tcx: TyCtxt<'_>, def_id: DefId) -> String {
 ///
 /// This list is a modeling choice of the guard, not a `rustc` guarantee: an
 /// intrinsic added by a later compiler is not on it.
+///
+/// One consequence reaches run-time code. In this toolchain `TypeId::of`
+/// computes the identifier in an inline constant
+/// ([`library/core/src/any.rs` lines 767-769](https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/library/core/src/any.rs#L767-L769)):
+///
+/// ```text
+/// pub const fn of<T: ?Sized + 'static>() -> TypeId {
+///     const { intrinsics::type_id::<T>() }
+/// }
+/// ```
+///
+/// A crate that calls `TypeId::of::<T>()` for a concrete `T` at run time
+/// makes the compiler evaluate that constant. It is refused like a crate
+/// that keeps a `TypeId` in a constant of its own: the hash would become
+/// part of the captured bodies.
 fn is_forbidden_ctfe_intrinsic(name: Symbol) -> bool {
     matches!(
         name,
@@ -2253,16 +2288,26 @@ pub fn audit_after_analysis(tcx: TyCtxt<'_>) {
     with_state(|s| s.after_analysis_completed = true);
 }
 
-/// Closes any new compile-time bodies discovered during monomorphization or
-/// code generation (after `after_analysis` has returned, while `tcx` is
-/// still alive).
+/// Scans the bodies that became reachable through an evaluation after the
+/// audit, while the compiler is still there to produce their MIR.
 ///
-/// Without this, a generic `const { T::VAL }` evaluated during codegen can
-/// load an external body whose untaken branch calls a forbidden helper;
-/// because `SessionGuard::finalize` runs after `tcx` is dropped, that
-/// unexecuted callee would otherwise never have its MIR summarized.
+/// Constants are also evaluated after `after_analysis` has returned: a
+/// generic `const { T::VAL }`, for example, is evaluated when code is
+/// generated for an instance. Such an evaluation can load a body whose
+/// untaken branch calls a function the evaluation never loads. That callee
+/// is reachable and has to be scanned, and [`SessionGuard::finalize`]
+/// cannot do it, because it runs after the compiler is gone. Every
+/// outermost evaluation hook therefore calls this function when it is done.
+///
+/// This function keeps a clean session publishable; it is not what keeps a
+/// session with unscanned bodies from being published. That is the check
+/// in [`build_report`] (see [`unscanned_reachable_bodies`]).
 fn drain_post_analysis_if_idle(tcx: TyCtxt<'_>) {
     if in_any_ctfe_eval() {
+        return;
+    }
+    #[cfg(test)]
+    if with_state(|s| s.skip_late_scans).unwrap_or(false) {
         return;
     }
     let should_drain = with_state(|s| s.after_analysis_completed && !s.pending_closure.is_empty())
@@ -2423,6 +2468,45 @@ fn force_summary(tcx: TyCtxt<'_>, key: BodyKey, def_id: DefId) {
 
 // --- Constants evaluated by the capture itself ----------------------------
 
+/// Checks a constant value that the capture is about to write into a
+/// captured body.
+///
+/// The value may have been computed where no hook of this session saw it:
+/// the optimized MIR of a dependency can carry a constant as a finished
+/// value. The memory the value points to is therefore scanned here, like
+/// the result of an evaluation: type identifiers, vtables, and pointers to
+/// `#[track_caller]` functions are refused. References to statics are
+/// allowed, because the body that holds the constant may be ordinary
+/// run-time code. Functions the value points to become roots.
+///
+/// Not covered: a value without pointers, such as an integer a dependency
+/// computed from a source position. Nothing distinguishes it from a
+/// literal; it is covered only when the dependency is itself captured.
+fn check_serialized_const_value<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    owner_path: &str,
+    value: ConstValue,
+) -> Result<ConstValue, String> {
+    let mut summary = CtfeBodySummary::default();
+    scan_const_val(tcx, owner_path, value, true, &mut summary);
+    if !summary.callees.is_empty() {
+        with_state(|s| {
+            for callee in &summary.callees {
+                s.selected_const_roots.insert(*callee);
+                if !s.closed_bodies.contains(callee) {
+                    s.pending_closure.insert(*callee);
+                }
+            }
+        });
+    }
+    if !summary.violations.is_empty() {
+        let first = summary.violations[0].message.clone();
+        with_state(|s| s.unconditional.extend(summary.violations));
+        return Err(first);
+    }
+    Ok(value)
+}
+
 /// Evaluates a MIR constant on behalf of the capture, under the guard.
 ///
 /// The capture serializes the values of the constants that occur in the
@@ -2506,35 +2590,6 @@ fn force_summary(tcx: TyCtxt<'_>, key: BodyKey, def_id: DefId) {
 /// Not covered: what a captured run-time body does with caller locations
 /// at run time. That is a question for the semantics the captured MIR is
 /// given, not for this guard.
-/// Inspects a constant value about to be serialized into captured MIR for
-/// ambient global allocations (`TypeId`, vtables, or `#[track_caller]`
-/// function pointers). Static references are permitted because the enclosing
-/// body may be an ordinary run-time function.
-fn check_serialized_const_value<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    owner_path: &str,
-    value: ConstValue,
-) -> Result<ConstValue, String> {
-    let mut summary = CtfeBodySummary::default();
-    scan_const_val(tcx, owner_path, value, true, &mut summary);
-    if !summary.callees.is_empty() {
-        with_state(|s| {
-            for callee in &summary.callees {
-                s.selected_const_roots.insert(*callee);
-                if !s.closed_bodies.contains(callee) {
-                    s.pending_closure.insert(*callee);
-                }
-            }
-        });
-    }
-    if !summary.violations.is_empty() {
-        let first = summary.violations[0].message.clone();
-        with_state(|s| s.unconditional.extend(summary.violations));
-        return Err(first);
-    }
-    Ok(value)
-}
-
 pub fn eval_mir_const_audited<'tcx>(
     tcx: TyCtxt<'tcx>,
     typing_env: TypingEnv<'tcx>,
@@ -3413,6 +3468,45 @@ fn collect_violations(state: &CtfeAuditState) -> BTreeSet<CtfeViolation> {
     found
 }
 
+/// The bodies reachable from a root that the guard never tried to scan.
+///
+/// [`drain_worklist`] adds a body to `closed_bodies` when it visits it:
+/// it then asks the compiler for the body's compile-time MIR, which runs
+/// the hook that summarizes it, or finds that there is none. It can only
+/// do so while the compiler is alive. A body that becomes reachable later
+/// has no summary, and [`collect_bfs_violations`] cannot tell that from a
+/// body without compile-time MIR: it would pass over it in silence.
+///
+/// [`build_report`] therefore refuses a session in which some reachable
+/// body is not in `closed_bodies`. The verdict then does not depend on
+/// every late evaluation being followed by another scan
+/// ([`drain_post_analysis_if_idle`]); a scan that is missing costs a
+/// refusal, not an unaudited manifest.
+fn unscanned_reachable_bodies(state: &CtfeAuditState) -> Vec<BodyKey> {
+    let mut seen: BTreeSet<BodyKey> = BTreeSet::new();
+    let mut queue: VecDeque<BodyKey> = state
+        .eval_roots
+        .iter()
+        .chain(state.local_const_roots.iter())
+        .chain(state.static_roots.iter())
+        .chain(state.selected_const_roots.iter())
+        .copied()
+        .collect();
+    let mut unscanned = Vec::new();
+    while let Some(key) = queue.pop_front() {
+        if !seen.insert(key) {
+            continue;
+        }
+        if !state.closed_bodies.contains(&key) {
+            unscanned.push(key);
+        }
+        if let Some(summary) = state.body_summaries.get(&key) {
+            queue.extend(summary.callees.iter().copied());
+        }
+    }
+    unscanned
+}
+
 fn build_report(state: &CtfeAuditState, compiler_succeeded: bool) -> CtfeAuditReport {
     let mut violations = collect_violations(state);
     let audited =
@@ -3423,6 +3517,23 @@ fn build_report(state: &CtfeAuditState, compiler_succeeded: bool) -> CtfeAuditRe
             "audit",
             "the capture guard's audit after analysis did not run to completion",
         ));
+    } else {
+        // Without a completed audit nothing was scanned, and the finding
+        // above says so once.
+        for key in unscanned_reachable_bodies(state) {
+            let subject = state
+                .body_summaries
+                .get(&key)
+                .map(|summary| summary.path.clone())
+                .filter(|path| !path.is_empty())
+                .unwrap_or_else(|| format!("definition {}:{}", key.krate, key.index));
+            violations.insert(CtfeViolation::new(
+                CtfeViolationKind::GuardAuditIncomplete,
+                subject,
+                "a compile-time body became reachable after the capture guard last looked for \
+                 new bodies and was never scanned",
+            ));
+        }
     }
     CtfeAuditReport {
         config: state.config,
