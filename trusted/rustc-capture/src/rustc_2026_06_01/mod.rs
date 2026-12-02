@@ -5573,12 +5573,30 @@ pub fn g<U>() {
             &[(K::CtfeTrackCaller, "DepDrop as")],
         );
 
-        // Positive control: clean multi-hop generic `const trait` call plus
-        // polymorphic recursion stays bounded and publishes cleanly.
+        // Positive control: a clean multi-hop generic `const trait` call
+        // publishes cleanly.
         let outcome = fx.capture(
-            "clean_multi_hop_and_poly_rec",
+            "clean_multi_hop",
             r##"#![feature(const_trait_impl)]
-pub const fn poly_rec<T>(n: u32) -> u32 {
+pub fn g<U>() -> u32 {
+    const {
+        let _: Option<U> = None;
+        ctfe_dep::call_clean::<u8>()
+    }
+}
+"##,
+            &externs,
+        );
+        assert_published(&fx, "clean_multi_hop", &outcome);
+
+        // Polymorphic recursion has no last instantiation, so the walk
+        // that carries generic arguments along stops at its bound. An
+        // instantiation beyond the bound could select a trait
+        // implementation that nobody looked at; the crate is therefore
+        // reported as incompletely audited rather than published.
+        let outcome = fx.capture(
+            "poly_rec",
+            r##"pub const fn poly_rec<T>(n: u32) -> u32 {
     if n == 0 {
         0
     } else {
@@ -5588,13 +5606,19 @@ pub const fn poly_rec<T>(n: u32) -> u32 {
 pub fn g<U>() -> u32 {
     const {
         let _: Option<U> = None;
-        ctfe_dep::call_clean::<u8>() + poly_rec::<u8>(0)
+        poly_rec::<u8>(0)
     }
 }
 "##,
             &externs,
         );
-        assert_published(&fx, "clean_multi_hop_and_poly_rec", &outcome);
+        assert_refused(
+            &fx,
+            "poly_rec",
+            &outcome,
+            &[(K::GuardAuditIncomplete, "poly_rec")],
+        );
+        assert_kinds("poly_rec", guard_report(&outcome), &[K::GuardAuditIncomplete]);
     }
 
     #[test]
@@ -5884,6 +5908,68 @@ pub fn g<U>() -> u32 {
         assert!(
             report_json.contains("\"kind\": \"ambient_fs_crate_root_unresolvable\""),
             "expected AmbientFsCrateRootUnresolvable in piped stdin report:\n{report_json}"
+        );
+    }
+
+    #[test]
+    fn guard_reports_generic_chains_longer_than_it_follows() {
+        // A dependency's trait implementation uses a type identifier. An
+        // uncalled `const fn` reaches it through a chain of generic
+        // functions. Nothing evaluates the chain, so only the pass that
+        // carries generic arguments from caller to callee can find the
+        // implementation, and that pass follows a bounded number of hops.
+        let fx = GuardFixture::new("generic_hops");
+        let dep = fx.build_dep(
+            "ctfe_dep",
+            "rlib",
+            r##"#![feature(const_trait_impl)]
+use core::any::TypeId;
+pub const trait Tr {
+    fn f() -> u32;
+}
+impl const Tr for u8 {
+    fn f() -> u32 {
+        let _ = TypeId::of::<u8>();
+        1
+    }
+}
+"##,
+            &[],
+        );
+        let externs = GuardFixture::extern_arg("ctfe_dep", &dep);
+        let chain = |hops: usize| {
+            let mut source =
+                String::from("#![feature(const_trait_impl)]\nuse ctfe_dep::Tr;\n");
+            source.push_str(&format!(
+                "pub const fn h{hops}<T: [const] Tr>() -> u32 {{\n    T::f()\n}}\n"
+            ));
+            for i in (0..hops).rev() {
+                source.push_str(&format!(
+                    "pub const fn h{i}<T: [const] Tr>() -> u32 {{\n    h{}::<T>()\n}}\n",
+                    i + 1
+                ));
+            }
+            source.push_str("pub const fn entry() -> u32 {\n    h0::<u8>()\n}\n");
+            source
+        };
+
+        // Within the bound, the implementation is found.
+        let outcome = fx.capture("hops_3", &chain(3), &externs);
+        assert_refused(
+            &fx,
+            "hops_3",
+            &outcome,
+            &[(K::CtfeForbiddenIntrinsic, "type_id")],
+        );
+
+        // Beyond it the pass gives up, and it has to say so. Stopping in
+        // silence published this crate, whose last callee nobody checked.
+        let outcome = fx.capture("hops_20", &chain(20), &externs);
+        assert_refused(
+            &fx,
+            "hops_20",
+            &outcome,
+            &[(K::GuardAuditIncomplete, "entry")],
         );
     }
 }

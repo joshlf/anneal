@@ -71,7 +71,8 @@ const UNSIZE_DEPTH_LIMIT: usize = 64;
 
 /// Bound on the nesting of owned composite types that
 /// [`CtfePostAnalysisResolver::scan_const_drop_ty`] descends through when
-/// searching for `const Drop` destructors.
+/// searching for `const Drop` destructors. A type nested more deeply is
+/// reported, not passed over.
 const DROP_WALK_DEPTH_LIMIT: usize = 64;
 
 /// Maximum call depth that [`resolve_body_targets`] follows when propagating
@@ -79,7 +80,9 @@ const DROP_WALK_DEPTH_LIMIT: usize = 64;
 const INSTANTIATED_SCAN_DEPTH_LIMIT: usize = 16;
 
 /// Maximum number of instantiated callee scans performed per root body in
-/// [`resolve_body_targets`], bounding polymorphic recursion.
+/// [`resolve_body_targets`], bounding polymorphic recursion. A body whose
+/// callees exceed this bound or [`INSTANTIATED_SCAN_DEPTH_LIMIT`] is
+/// reported: the bounds limit the work, not what gets checked.
 const INSTANTIATED_SCAN_BUDGET: usize = 256;
 
 /// Deterministic key of one MIR body: a definition, or one of its promoted
@@ -1875,7 +1878,22 @@ impl<'tcx> CtfePostAnalysisResolver<'_, 'tcx> {
     }
 
     fn scan_const_drop_ty_inner(&mut self, root_ty: ty::Ty<'tcx>, depth: usize) {
-        if depth == 0 || !self.visited_drop_tys.insert(root_ty) {
+        if !self.visited_drop_tys.insert(root_ty) {
+            return;
+        }
+        if depth == 0 {
+            // Giving up in silence would let a deeply nested type hide a
+            // destructor; the nesting is reported instead.
+            self.summary.violations.push(CtfeViolation::new(
+                CtfeViolationKind::GuardAuditIncomplete,
+                self.owner_path,
+                format!(
+                    "a type that compile-time body `{}` owns nests more than \
+                     {DROP_WALK_DEPTH_LIMIT} types deep; the destructors below that depth were \
+                     not checked",
+                    self.owner_path,
+                ),
+            ));
             return;
         }
         let ty = if matches!(root_ty.kind(), ty::Alias(..))
@@ -2052,7 +2070,8 @@ fn fetch_ctfe_body<'tcx>(tcx: TyCtxt<'tcx>, key: BodyKey) -> Option<&'tcx mir::B
 /// on polymorphic callees reachable with specialized generic arguments (up to
 /// [`INSTANTIATED_SCAN_DEPTH_LIMIT`] hops and [`INSTANTIATED_SCAN_BUDGET`]
 /// instantiated scans), returning any additional violations and resolved
-/// callees.
+/// callees. If callees remain beyond those bounds, the body is reported as
+/// incompletely audited (`GuardAuditIncomplete`).
 fn resolve_body_targets<'tcx>(
     tcx: TyCtxt<'tcx>,
     key: BodyKey,
@@ -2065,6 +2084,7 @@ fn resolve_body_targets<'tcx>(
     let mut pending: VecDeque<(BodyKey, Option<ty::GenericArgsRef<'tcx>>, usize)> = VecDeque::new();
     let mut seen_inst: HashSet<(BodyKey, ty::GenericArgsRef<'tcx>)> = HashSet::new();
     let mut inst_scans = 0usize;
+    let mut gave_up = false;
     pending.push_back((key, None, 0));
 
     while let Some((cur_key, substs, depth)) = pending.pop_front() {
@@ -2110,17 +2130,33 @@ fn resolve_body_targets<'tcx>(
         }
         all_violations.extend(resolver.summary.violations);
         all_callees.extend(resolver.summary.callees);
-        if depth < INSTANTIATED_SCAN_DEPTH_LIMIT {
-            for (next_key, next_args) in resolver.instantiated_callees {
-                if inst_scans >= INSTANTIATED_SCAN_BUDGET {
-                    break;
-                }
-                if seen_inst.insert((next_key, next_args)) {
-                    inst_scans += 1;
-                    pending.push_back((next_key, Some(next_args), depth + 1));
-                }
+        for (next_key, next_args) in resolver.instantiated_callees {
+            if seen_inst.contains(&(next_key, next_args)) {
+                continue;
             }
+            if depth >= INSTANTIATED_SCAN_DEPTH_LIMIT || inst_scans >= INSTANTIATED_SCAN_BUDGET {
+                // The bounds keep this walk finite. What lies beyond them
+                // was not checked, and saying nothing would let a long
+                // enough chain of generic functions hide its last callee.
+                gave_up = true;
+                continue;
+            }
+            seen_inst.insert((next_key, next_args));
+            inst_scans += 1;
+            pending.push_back((next_key, Some(next_args), depth + 1));
         }
+    }
+    if gave_up {
+        all_violations.push(CtfeViolation::new(
+            CtfeViolationKind::GuardAuditIncomplete,
+            owner_path,
+            format!(
+                "compile-time body `{owner_path}` reaches generic callees through more than \
+                 {INSTANTIATED_SCAN_DEPTH_LIMIT} instantiations in a row or more than \
+                 {INSTANTIATED_SCAN_BUDGET} in total; the callees beyond that were not checked \
+                 with their generic arguments",
+            ),
+        ));
     }
 
     (all_violations, all_callees)
