@@ -23601,7 +23601,7 @@ theorem TypedAt.unsize_array_to_slice {α : Type} {n N : Nat} {c : ByteLensCodec
         { kind := slicePtrKind isRef m dstElem, layoutIdx := dstLIdx } with
       | some elemTy => tyByteSize localDecls layouts elemTy = some n
       | none => False)
-    (hAlign : (byteOffsetToElemIdx? p.offsetBytes n).isSome = true)
+    (_hAlign : (byteOffsetToElemIdx? p.offsetBytes n).isSome = true)
     (hArr : TypedAt (c.array N) p.offsetBytes xs (globalAllocByteMem alloc))
     (hInhab : isRef = true → 1 ≤ N →
       match unsizeSliceElemTy? localDecls layouts (.some srcTy)
@@ -23647,7 +23647,7 @@ theorem TypedAt.unsize_array_to_slice {α : Type} {n N : Nat} {c : ByteLensCodec
     | false =>
       cases m <;>
         simp only [slicePtrKind, hOp, Nat.beq_refl, hNoBorrow', hTy, hSpec, hAlloc, hElem, hSz, hb,
-          Bool.and_true, Bool.and_self, ProvenancePtr.tag, WidePtrVal.toValue] at hSpec hElem ⊢ <;>
+          Bool.and_self, ProvenancePtr.tag, WidePtrVal.toValue] at hSpec hElem ⊢ <;>
         rfl
     | true =>
       have hDA := hDerefAlign rfl
@@ -24198,7 +24198,7 @@ theorem SliceTypedAt.evalSliceFatPtrDerefBorrow_subslice {α : Type} {n : Nat}
       cases isMut with
       | false =>
         simp only [Bool.not_true, Bool.not_false, Bool.and_false, Bool.false_and,
-          Bool.and_true, Bool.true_and]
+          Bool.and_true]
         rw [hDA, hGA, hBleFit, hBleTo, hBleFromTo]
         cases Nat.ble 1 (Nat.sub toIdx fromIdx) <;>
           simp [hInh, WidePtrVal.toValue, WidePtrVal.elemPtr, WidePtrVal.elemOffset]
@@ -24279,7 +24279,7 @@ theorem SliceTypedAt.evalSliceFatPtrDerefBorrow_elem {α : Type} {n : Nat}
       cases isMut with
       | false =>
         simp only [Bool.not_true, Bool.not_false, Bool.and_false, Bool.false_and,
-          Bool.and_true, Bool.true_and]
+          Bool.and_true]
         rw [hDA, hGA, hBleFit, hBleMin, hBleIdx, hInh]
         rfl
       | true =>

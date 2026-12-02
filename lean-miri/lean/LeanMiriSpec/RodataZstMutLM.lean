@@ -1137,30 +1137,32 @@ private def v06Body (name : String) (argCount : Nat) (decls : List Ty) (stmts : 
 
 /-- Bounded interpreter observer for `Trusted.Rustc.V2026_06_01.MirSemantics.stepMirFn`. -/
 def runTrustedV06Obs (body : CapturedMir) (steps : Nat) (st : MachineState) : LmRodataObs :=
-  match steps with
-  | 0 => .unsupported
-  | Nat.succ steps' =>
-    match stepMirFn body st with
-    | .ret (.normal _) => .ok
-    | .ret .panic => .specPanic
-    | .ret .abort => .unsupported
-    | .tau (.running st') => runTrustedV06Obs body steps' st'
-    | .tau (.halted (.normal _)) => .ok
-    | .tau (.halted .panic) => .specPanic
-    | .tau (.halted .abort) => .unsupported
-    | .tau (.faulted .ub) => .ub
-    | .tau (.faulted _) => .unsupported
-    | .vis (.inl (.fail .ub)) _ => .ub
-    | .vis (.inl (.fail _)) _ => .unsupported
-    | .vis (.inr (.inl (.emit _))) k =>
-      match k PUnit.unit with
-      | .running st' => runTrustedV06Obs body steps' st'
-      | .halted (.normal _) => .ok
-      | .halted .panic => .specPanic
-      | .halted .abort => .unsupported
-      | .faulted .ub => .ub
-      | .faulted _ => .unsupported
-    | .vis (.inr (.inr _)) _ => .unsupported
+  Nat.rec
+    (motive := fun _ => MachineState → LmRodataObs)
+    (fun _ => .unsupported)
+    (fun _ ih st =>
+      match stepMirFn body st with
+      | .ret (.normal _) => .ok
+      | .ret .panic => .specPanic
+      | .ret .abort => .unsupported
+      | .tau (.running st') => ih st'
+      | .tau (.halted (.normal _)) => .ok
+      | .tau (.halted .panic) => .specPanic
+      | .tau (.halted .abort) => .unsupported
+      | .tau (.faulted .ub) => .ub
+      | .tau (.faulted _) => .unsupported
+      | .vis (.inl (.fail .ub)) _ => .ub
+      | .vis (.inl (.fail _)) _ => .unsupported
+      | .vis (.inr (.inl (.emit _))) k =>
+        match k PUnit.unit with
+        | .running st' => ih st'
+        | .halted (.normal _) => .ok
+        | .halted .panic => .specPanic
+        | .halted .abort => .unsupported
+        | .faulted .ub => .ub
+        | .faulted _ => .unsupported
+      | .vis (.inr (.inr _)) _ => .unsupported)
+    steps st
 
 def v06Run (body : CapturedMir) (args : List Value) : LmRodataObs :=
   runTrustedV06Obs body 16 (initMachineState body args)
@@ -1338,30 +1340,32 @@ private def v08Body (name : String) (argCount : Nat) (decls : List Ty) (stmts : 
 
 /-- Bounded interpreter observer for `Trusted.Rustc.V2026_08_01.MirSemantics.stepMirFn`. -/
 def runTrustedV08Obs (body : CapturedMir) (steps : Nat) (st : MachineState) : LmRodataObs :=
-  match steps with
-  | 0 => .unsupported
-  | Nat.succ steps' =>
-    match stepMirFn body st with
-    | .ret (.normal _) => .ok
-    | .ret .panic => .specPanic
-    | .ret .abort => .unsupported
-    | .tau (.running st') => runTrustedV08Obs body steps' st'
-    | .tau (.halted (.normal _)) => .ok
-    | .tau (.halted .panic) => .specPanic
-    | .tau (.halted .abort) => .unsupported
-    | .tau (.faulted .ub) => .ub
-    | .tau (.faulted _) => .unsupported
-    | .vis (.inl (.fail .ub)) _ => .ub
-    | .vis (.inl (.fail _)) _ => .unsupported
-    | .vis (.inr (.inl (.emit _))) k =>
-      match k PUnit.unit with
-      | .running st' => runTrustedV08Obs body steps' st'
-      | .halted (.normal _) => .ok
-      | .halted .panic => .specPanic
-      | .halted .abort => .unsupported
-      | .faulted .ub => .ub
-      | .faulted _ => .unsupported
-    | .vis (.inr (.inr _)) _ => .unsupported
+  Nat.rec
+    (motive := fun _ => MachineState → LmRodataObs)
+    (fun _ => .unsupported)
+    (fun _ ih st =>
+      match stepMirFn body st with
+      | .ret (.normal _) => .ok
+      | .ret .panic => .specPanic
+      | .ret .abort => .unsupported
+      | .tau (.running st') => ih st'
+      | .tau (.halted (.normal _)) => .ok
+      | .tau (.halted .panic) => .specPanic
+      | .tau (.halted .abort) => .unsupported
+      | .tau (.faulted .ub) => .ub
+      | .tau (.faulted _) => .unsupported
+      | .vis (.inl (.fail .ub)) _ => .ub
+      | .vis (.inl (.fail _)) _ => .unsupported
+      | .vis (.inr (.inl (.emit _))) k =>
+        match k PUnit.unit with
+        | .running st' => ih st'
+        | .halted (.normal _) => .ok
+        | .halted .panic => .specPanic
+        | .halted .abort => .unsupported
+        | .faulted .ub => .ub
+        | .faulted _ => .unsupported
+      | .vis (.inr (.inr _)) _ => .unsupported)
+    steps st
 
 def v08Run (body : CapturedMir) (args : List Value) : LmRodataObs :=
   runTrustedV08Obs body 16 (initMachineState body args)
