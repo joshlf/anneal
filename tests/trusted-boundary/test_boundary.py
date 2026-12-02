@@ -2612,7 +2612,7 @@ def self_test(checkout: Path, lean: Path | None) -> int:
         quorum_roster = [stand_in_checker(kind) for kind in ("con-ron", "con-leche", "leanchecker-paranoid")]
         quorum_env = {k: v for k, v in os.environ.items() if k != "ANNEAL_TRUSTED_BASE_SNAPSHOT"}
 
-        def quorum_cli(label, export, checkers=quorum_roster, **extra):
+        def quorum_cli(label, export, checkers=quorum_roster, *, launcher=(), **extra):
             """Run the fixture checkout's `check_trusted.py --quorum-check`: `(exit code, report, stderr)`."""
             export_path = qdir / f"{label}.ndjson"
             export_path.write_bytes(export)
@@ -2620,7 +2620,7 @@ def self_test(checkout: Path, lean: Path | None) -> int:
             request_path.write_text(json.dumps(
                 {"export": str(export_path), "checkers": checkers, "timeoutSec": 120, **extra}))
             finished = subprocess.run(
-                [sys.executable, "-B", str(qroot / "trusted/audit/check_trusted.py"), "--quorum-check",
+                [*launcher, sys.executable, "-B", str(qroot / "trusted/audit/check_trusted.py"), "--quorum-check",
                  str(request_path)],
                 capture_output=True, text=True, timeout=900, check=False, env=quorum_env)
             report = json.loads(finished.stdout) if finished.stdout.strip() else None
@@ -2629,6 +2629,23 @@ def self_test(checkout: Path, lean: Path | None) -> int:
         code, report, stderr = quorum_cli("good", exports["good"])
         if sys.platform.startswith("linux"):
             assert code == 0 and report["accepted"] is True and report["checkersRun"] == 3, (code, report, stderr)
+            # An ignored SIGCHLD is inherited across `exec`; the kernel then discards every exit
+            # status and `subprocess` would read a rejecting checker (or a failing Lean) as exit
+            # code 0. `check_trusted.py` restores the default disposition before it runs a child.
+            rejecting_path = qdir / "rejecting-con-leche"
+            rejecting_path.write_text("#!/bin/sh\n# stand-in rejecting con-leche\nexit 1\n")
+            rejecting_path.chmod(0o700)
+            rejecting_roster = [quorum_roster[0], {**quorum_roster[1], "path": str(rejecting_path),
+                                                   "sha256": runner.digest(rejecting_path)}, quorum_roster[2]]
+            ignore_sigchld = (sys.executable, "-c", "import os, signal, sys\n"
+                              "signal.signal(signal.SIGCHLD, signal.SIG_IGN)\n"
+                              "os.execv(sys.argv[1], sys.argv[1:])\n")
+            code, report, stderr = quorum_cli("sigchld-ignored", exports["good"], rejecting_roster,
+                                              launcher=ignore_sigchld)
+            verdicts = {c["name"]: (c["ran"], c["exitCode"], c["accepted"]) for c in (report or {}).get("checkers", [])}
+            assert code == 1 and report["accepted"] is False and verdicts == {
+                "con-ron": (True, 0, True), "con-leche": (True, 1, False),
+                "leanchecker-paranoid": (True, 0, True)}, (code, report, stderr)
         else:
             # No `/proc` and `prctl`: checkers cannot be contained, so the quorum accepts nothing.
             assert code == 1 and report["accepted"] is False, (code, report, stderr)

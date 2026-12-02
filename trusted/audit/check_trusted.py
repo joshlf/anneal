@@ -15,6 +15,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -8790,6 +8791,10 @@ def quorum_check(checkout: Path, request_path: Path, base_snapshot: Path | None 
 
 
 def main() -> int:
+    # An ignored SIGCHLD is inherited across `exec`. The kernel then discards the exit status of
+    # every child, and `subprocess` reports a failing Lean or a rejecting checker as exit code 0.
+    if hasattr(signal, "SIGCHLD"):
+        signal.signal(signal.SIGCHLD, signal.SIG_DFL)
     try:
         return _main()
     finally:

@@ -1076,7 +1076,12 @@ def stat_of(pid):
         if rparen < 0:
             return None
         fields = raw[rparen + 2:].split()
-        return fields[0].decode("ascii"), int(fields[1]), int(fields[2]), int(fields[3])
+        state = fields[0].decode("ascii")
+        # A thread-group leader that exited while other threads run on reads "Z",
+        # but that process is alive: only one without live threads is a zombie.
+        if state == "Z" and int(fields[17]) > 1:
+            state = "L"
+        return state, int(fields[1]), int(fields[2]), int(fields[3])
     except (OSError, IndexError, ValueError):
         return None
 
@@ -1152,6 +1157,9 @@ def main():
 
     try:
         spec = json.loads(body)
+        # An ignored SIGCHLD survives `exec`. The kernel then discards the exit
+        # status of every child, and `Popen.wait` reports the checker as exit 0.
+        signal.signal(signal.SIGCHLD, signal.SIG_DFL)
         prctl = ctypes.CDLL(None, use_errno=True).prctl
         prctl.argtypes = [ctypes.c_int] + [ctypes.c_ulong] * 4
         prctl.restype = ctypes.c_int
@@ -1196,7 +1204,12 @@ sys.exit(main())
 
 
 def _proc_stat(pid: int):
-    """`(state, ppid, pgrp, session)` of a process, or `None`."""
+    """`(state, ppid, pgrp, session)` of a process, or `None`.
+
+    The state is `"Z"` only for a process without live threads. A thread-group
+    leader that exited while other threads run on reads `Z` in procfs although
+    the process is alive and killable; it is reported as `"L"`.
+    """
     try:
         with open(f"/proc/{pid}/stat", "rb") as handle:
             raw = handle.read()
@@ -1204,7 +1217,10 @@ def _proc_stat(pid: int):
         if rparen < 0:
             return None
         fields = raw[rparen + 2:].split()
-        return fields[0].decode("ascii"), int(fields[1]), int(fields[2]), int(fields[3])
+        state = fields[0].decode("ascii")
+        if state == "Z" and int(fields[17]) > 1:
+            state = "L"
+        return state, int(fields[1]), int(fields[2]), int(fields[3])
     except (OSError, IndexError, ValueError):
         return None
 
@@ -1258,22 +1274,32 @@ def _kill_process_tree(root_pid: int, rounds: int = 500) -> None:
 
 
 def _kill_by_cwd(work_dir: str) -> int:
-    """Best effort after a supervisor died: kill processes still running in (or
-    under) the checker's private working directory. A checker that left it is
-    not found, which is why the quorum aborts instead of trusting this sweep."""
+    """Best effort after a supervisor died: kill processes with a thread still
+    running in (or under) the checker's private working directory. A checker
+    that left it (or made itself non-dumpable) is not found, which is why the
+    quorum aborts instead of trusting this sweep."""
     killed = 0
     prefix = work_dir + "/"
     deleted = work_dir + " (deleted)"
     for pid in _proc_table():
         if pid in (os.getpid(), 1):
             continue
+        # Thread by thread: a thread-group leader that exited has no `cwd` of
+        # its own while the other threads of the process run on.
         try:
-            cwd = os.readlink(f"/proc/{pid}/cwd")
-            if cwd == work_dir or cwd.startswith(prefix) or cwd == deleted:
-                os.kill(pid, signal.SIGKILL)
-                killed += 1
+            tasks = os.listdir(f"/proc/{pid}/task")
         except OSError:
             continue
+        for tid in tasks:
+            try:
+                cwd = os.readlink(f"/proc/{pid}/task/{tid}/cwd")
+            except OSError:
+                continue
+            if cwd == work_dir or cwd.startswith(prefix) or cwd == deleted:
+                with contextlib.suppress(OSError):
+                    os.kill(pid, signal.SIGKILL)
+                    killed += 1
+                break
     return killed
 
 
@@ -1453,33 +1479,89 @@ def _make_removable(root: str) -> None:
 
 
 def _open_dir_removable(name: str, dir_fd: int | None = None) -> int | None:
-    """Open a non-symlink directory and ensure owner `rwx` via `fchmod`.
+    """Open the directory `name`, never a symlink, and give its owner `rwx`
+    back; `None` when it is not a directory that can be opened.
 
-    If `name` was `chmod 0000`, `open(O_RDONLY)` fails with `EACCES`; we verify
-    with `lstat` that it is a real directory before restoring `0o700` and
-    re-opening with `O_NOFOLLOW | O_DIRECTORY`.
+    A `chmod 0000` directory cannot be opened for reading. It is reached through
+    an `O_PATH` descriptor, which needs no permission on the directory itself,
+    and both the `chmod` and the reopening go through that descriptor: a symlink
+    swapped in under `name` in the meantime is never followed.
     """
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK
     try:
-        fd = os.open(name, flags) if dir_fd is None else os.open(name, flags, dir_fd=dir_fd)
-    except PermissionError:
-        st = os.lstat(name) if dir_fd is None else os.lstat(name, dir_fd=dir_fd)
-        if not stat.S_ISDIR(st.st_mode):
-            return None
-        if dir_fd is None:
-            os.chmod(name, 0o700)
-            fd = os.open(name, flags)
-        else:
-            os.chmod(name, 0o700, dir_fd=dir_fd)
+        try:
             fd = os.open(name, flags, dir_fd=dir_fd)
-    except OSError:
+        except PermissionError:
+            path_fd = os.open(name, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+            try:
+                os.chmod(f"/proc/self/fd/{path_fd}", 0o700)
+                fd = os.open(f"/proc/self/fd/{path_fd}", os.O_RDONLY | os.O_DIRECTORY | os.O_NONBLOCK)
+            finally:
+                os.close(path_fd)
+        try:
+            os.fchmod(fd, 0o700)
+        except OSError:
+            os.close(fd)
+            raise
+    except (OSError, AttributeError):  # `AttributeError`: a platform without `O_PATH`.
         return None
-    try:
-        os.fchmod(fd, 0o700)
-    except OSError:
-        os.close(fd)
-        raise
     return fd
+
+
+def _empty_directory(fd: int) -> None:
+    """Remove everything below the directory open as `fd`, and close `fd`.
+
+    Every step is relative to a descriptor: `unlink` and `rmdir` never follow a
+    symlink and no path grows towards `PATH_MAX`. Only the directory being
+    emptied is held open, so a tree deeper than `RLIMIT_NOFILE` is removed as
+    well; the way back up is `..`, accepted only when it is the directory the
+    traversal came down from.
+    """
+    # Per level above `fd`: (identity of that directory, name of the way down, names left in it).
+    trail: list[tuple[tuple[int, int], str, list[str]]] = []
+    try:
+        here = os.fstat(fd)
+        here_id, names = (here.st_dev, here.st_ino), os.listdir(fd)
+        while True:
+            if names:
+                name = names.pop()
+                try:
+                    is_dir = stat.S_ISDIR(os.lstat(name, dir_fd=fd).st_mode)
+                except OSError:
+                    continue
+                if not is_dir:
+                    with contextlib.suppress(OSError):
+                        os.unlink(name, dir_fd=fd)
+                    continue
+                child = _open_dir_removable(name, dir_fd=fd)
+                if child is None:
+                    continue
+                try:
+                    child_st, child_names = os.fstat(child), os.listdir(child)
+                except OSError:
+                    os.close(child)
+                    continue
+                trail.append((here_id, name, names))
+                parent, fd = fd, child
+                here_id, names = (child_st.st_dev, child_st.st_ino), child_names
+                os.close(parent)
+            elif trail:
+                here_id, name, names = trail.pop()
+                child, fd = fd, os.open("..", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                                        dir_fd=fd)
+                os.close(child)
+                up = os.fstat(fd)
+                if (up.st_dev, up.st_ino) != here_id:
+                    return  # The tree was rearranged under the traversal: nothing else is touched.
+                with contextlib.suppress(OSError):
+                    os.rmdir(name, dir_fd=fd)
+            else:
+                return
+    except OSError:
+        return
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(fd)
 
 
 def _remove_tree(root: str) -> None:
@@ -1494,63 +1576,22 @@ def _remove_tree(root: str) -> None:
         with contextlib.suppress(OSError):
             os.unlink(root)
         return
-    # Prefer `dir_fd`-based traversal so `fchmod` / `unlink` / `rmdir` never
-    # follow a symlink and handle `chmod 0000` trees deeper than `PATH_MAX`.
-    if os.open in os.supports_dir_fd and os.listdir in os.supports_fd:
-        root_fd = None
-        try:
-            root_fd = _open_dir_removable(root)
-        except OSError:
-            root_fd = None
+    if {os.open, os.stat, os.unlink, os.rmdir} <= os.supports_dir_fd and os.listdir in os.supports_fd:
+        root_fd = _open_dir_removable(root)
         if root_fd is not None:
-            stack: list[tuple[int, list[str], int | None, str | None]] = []
-            try:
-                stack.append((root_fd, os.listdir(root_fd), None, None))
-                root_fd = None
-                while stack:
-                    cur_fd, entries, parent_fd, cur_name = stack[-1]
-                    if not entries:
-                        stack.pop()
-                        os.close(cur_fd)
-                        if parent_fd is not None and cur_name is not None:
-                            with contextlib.suppress(OSError):
-                                os.rmdir(cur_name, dir_fd=parent_fd)
-                        continue
-                    name = entries.pop()
-                    try:
-                        st = os.lstat(name, dir_fd=cur_fd)
-                    except OSError:
-                        continue
-                    if stat.S_ISDIR(st.st_mode):
-                        child_fd = None
-                        try:
-                            child_fd = _open_dir_removable(name, dir_fd=cur_fd)
-                            if child_fd is not None:
-                                stack.append((child_fd, os.listdir(child_fd), cur_fd, name))
-                                child_fd = None
-                        except OSError:
-                            if child_fd is not None:
-                                with contextlib.suppress(OSError):
-                                    os.close(child_fd)
-                    else:
-                        with contextlib.suppress(OSError):
-                            os.unlink(name, dir_fd=cur_fd)
-            except OSError:
-                pass
-            finally:
-                if root_fd is not None:
-                    with contextlib.suppress(OSError):
-                        os.close(root_fd)
-                while stack:
-                    fd, _, _, _ = stack.pop()
-                    with contextlib.suppress(OSError):
-                        os.close(fd)
+            _empty_directory(root_fd)
             with contextlib.suppress(OSError):
                 os.rmdir(root)
             if not os.path.lexists(root):
                 return
     _make_removable(root)
     shutil.rmtree(root, ignore_errors=True)
+
+
+def _sigchld_ignored() -> bool:
+    """Whether this process ignores SIGCHLD, so that its children leave no exit status."""
+    sigchld = getattr(signal, "SIGCHLD", None)
+    return sigchld is not None and signal.getsignal(sigchld) == signal.SIG_IGN
 
 
 def _dumpable(value: int | None = None) -> int | None:
@@ -1790,6 +1831,14 @@ def run_quorum(export_path, checkers, *, required_kinds=None, allow_unsafe: bool
         #    leaves an uncontained descendant behind (or exits abnormally), the
         #    process stays non-dumpable rather than exposing itself on return.
         maybe_uncontained = False
+        # An ignored SIGCHLD (inherited across `exec`) makes the kernel reap
+        # children at once and discard their status: `subprocess` then reports
+        # exit code 0, and a supervisor's PID can be reused while it is still
+        # believed to be alive. The supervisor restores the default for itself;
+        # this process only refuses to run a checker that way.
+        if _sigchld_ignored():
+            errors.append("checker_supervision_unavailable:sigchld_ignored")
+            return report
         if sys.platform.startswith("linux"):
             was_dumpable = _dumpable()
             if was_dumpable is None or _dumpable(0) != 0:
@@ -2968,6 +3017,181 @@ def _self_test_quorum(t: _SelfTest, scratch: str) -> None:
             and by_name["lean"]["errors"] == ["quorum_aborted_uncontained_checker:ron"],
             "a reaped supervisor's PID is never signalled", (signalled, report["checkers"]))
 
+    # A process whose thread-group leader exited while another thread runs on
+    # reads `Z` in `/proc/<pid>/stat` and has no `/proc/<pid>/cwd`, yet it is
+    # alive. No sweep takes it for a zombie, and each of them kills it.
+    linger_script = os.path.join(scratch, "linger.py")
+    with open(linger_script, "w", encoding="utf-8") as handle:
+        handle.write(
+            "import ctypes, os, signal, sys, threading, time\n"
+            "marker, action = sys.argv[1], sys.argv[2]\n"
+            "null = os.open(os.devnull, os.O_WRONLY)\n"
+            "os.dup2(null, 1)\n"
+            "os.dup2(null, 2)\n"
+            "def note(text):\n"
+            "    with open(marker + '.tmp', 'w') as handle:\n"
+            "        handle.write(text)\n"
+            "    os.rename(marker + '.tmp', marker)\n"
+            "def linger():\n"
+            "    while open('/proc/self/stat', 'rb').read().rpartition(b') ')[2][:1] != b'Z':\n"
+            "        time.sleep(0.005)\n"
+            "    note(str(os.getpid()))\n"
+            "    if action == 'kill-parent':\n"
+            "        os.kill(os.getppid(), signal.SIGKILL)\n"
+            "    time.sleep(600)\n"
+            "try:\n"
+            "    leave = ctypes.CDLL(None).pthread_exit\n"
+            "except (AttributeError, OSError):\n"
+            "    note('unsupported')\n"
+            "    os._exit(0)\n"
+            "threading.Thread(target=linger).start()\n"
+            "leave(None)\n")
+
+    def lingering_pid(marker: str, alive=lambda: False) -> int | None:
+        """The PID a `linger.py` process reported, or `None` where the leader of a
+        thread group cannot exit on its own (no `pthread_exit`)."""
+        deadline = time.monotonic() + 20
+        while not os.path.exists(marker):
+            if time.monotonic() >= deadline or not alive():
+                return None
+            time.sleep(0.01)
+        with open(marker, encoding="utf-8") as handle:
+            text = handle.read()
+        return int(text) if text.isdigit() else None
+
+    def wait_gone(pid: int, seconds: float = 2.0) -> bool:
+        deadline = time.monotonic() + seconds
+        while not _gone(pid) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        return _gone(pid)
+
+    tree_marker = os.path.join(scratch, "linger-tree.pid")
+    tree = subprocess.Popen(
+        [sys.executable, "-I", "-c",
+         "import os, sys\n"
+         "child = os.fork()\n"
+         "if child == 0:\n"
+         "    os.execv(sys.executable, [sys.executable, '-I', *sys.argv[1:], 'stay'])\n"
+         "os.waitpid(child, 0)\n", linger_script, tree_marker],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    try:
+        tree_pid = lingering_pid(tree_marker, lambda: tree.poll() is None)
+        tree_stat = None if tree_pid is None else _proc_stat(tree_pid)
+        _kill_process_tree(tree.pid)
+    finally:
+        tree.kill()
+        tree.wait()
+    if tree_pid is not None:
+        t.check(tree_stat is not None and tree_stat[0] == "L" and wait_gone(tree_pid),
+                "process with an exited thread-group leader is alive, and killed with its tree",
+                (tree_stat, _proc_stat(tree_pid)))
+
+        grand_marker = os.path.join(scratch, "linger-grandchild.pid")
+        grandchild = (
+            "import os, sys, time\n"
+            "child = os.fork()\n"
+            "if child == 0:\n"
+            f"    os.execv(sys.executable, [sys.executable, '-I', {linger_script!r}, {grand_marker!r}, 'stay'])\n"
+            f"while not os.path.exists({grand_marker!r}) and os.waitpid(child, os.WNOHANG)[0] == 0:\n"
+            "    time.sleep(0.01)\n"
+            "sys.exit(0)\n")
+        report = run(roster(ron=grandchild, python=("ron",)))
+        by_name = {c["name"]: c for c in report["checkers"]}
+        grand_pid = lingering_pid(grand_marker)
+        t.check(report["accepted"] and grand_pid is not None and by_name["ron"]["killedProcesses"] >= 1
+                and _gone(grand_pid),
+                "descendant with an exited thread-group leader is killed by the supervisor",
+                (report["checkers"], grand_pid))
+
+        killer_marker = os.path.join(scratch, "linger-killer.pid")
+        killer = ("import os, sys\n"
+                  f"os.execv(sys.executable, [sys.executable, '-I', {linger_script!r}, {killer_marker!r}, "
+                  "'kill-parent'])\n")
+        report = run(roster(ron=killer, python=("ron",)), supervisor_grace_sec=2)
+        by_name = {c["name"]: c for c in report["checkers"]}
+        killer_pid = lingering_pid(killer_marker)
+        t.check(not report["accepted"] and killer_pid is not None
+                and has(by_name["ron"]["errors"], "checker_supervisor_failed:") and wait_gone(killer_pid),
+                "checker with an exited thread-group leader is found by its working directory",
+                (report["checkers"], killer_pid))
+
+    # An ignored SIGCHLD is inherited across `exec`: the kernel then discards
+    # every exit status and `subprocess` reads a rejecting checker as exit 0.
+    # This process runs no checker that way, the supervisor restores the
+    # default for itself, and so does the command line.
+    rejecting = roster(leche="exit 1\n")
+    previous_sigchld = signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+    try:
+        report = run(rejecting)
+    finally:
+        signal.signal(signal.SIGCHLD, previous_sigchld)
+    t.check(not report["accepted"] and report["checkersRun"] == 0
+            and report["errors"] == ["checker_supervision_unavailable:sigchld_ignored"],
+            "no checker runs while SIGCHLD is ignored", report)
+    ignore_sigchld = ("import os, signal, sys\n"
+                      "signal.signal(signal.SIGCHLD, signal.SIG_IGN)\n"
+                      "os.execv(sys.executable, [sys.executable, *sys.argv[1:]])\n")
+    null_fds = [os.open(os.devnull, os.O_RDWR) for _ in range(3)]
+    try:
+        spec = {"argv": ["/bin/sh", "-c", "exit 3"], "cwd": scratch, "env": _CLEAN_ENV,
+                "stdout_fd": null_fds[0], "stderr_fd": null_fds[1], "binary_fd": null_fds[2],
+                "timeout": 20, "sweep": 1}
+        finished = subprocess.run(
+            [sys.executable, "-I", "-S", "-c", ignore_sigchld, "-I", "-S", "-c", _SUPERVISOR_SOURCE],
+            input=b"token\n" + json.dumps(spec).encode("ascii"), capture_output=True, timeout=60,
+            pass_fds=null_fds, check=False)
+    finally:
+        for fd in null_fds:
+            os.close(fd)
+    try:
+        supervised = json.loads(finished.stdout)
+    except ValueError:
+        supervised = None
+    t.check(finished.returncode == 0 and type(supervised) is dict and supervised.get("token") == "token"
+            and supervised.get("exit_code") == 3 and supervised.get("leftover_processes") == 0,
+            "supervisor reports the real exit status under an inherited ignored SIGCHLD",
+            (finished.returncode, finished.stdout[-400:], finished.stderr[-400:]))
+    sigchld_request = os.path.join(scratch, "sigchld-request.json")
+    with open(sigchld_request, "w", encoding="utf-8") as handle:
+        json.dump({"export": export, "checkers": rejecting, "timeoutSec": 20}, handle)
+    finished = subprocess.run(
+        [sys.executable, "-I", "-c", ignore_sigchld, "-B", os.path.abspath(__file__), "--quorum-check",
+         sigchld_request], capture_output=True, text=True, timeout=120, check=False)
+    try:
+        by_name = {c["name"]: c for c in json.loads(finished.stdout)["checkers"]}
+    except (ValueError, KeyError, TypeError):
+        by_name = {}
+    t.check(finished.returncode == 1 and set(by_name) == {"ron", "leche", "lean"}
+            and by_name["leche"]["ran"] and by_name["leche"]["exitCode"] == 1 and not by_name["leche"]["accepted"]
+            and by_name["ron"]["accepted"] and by_name["lean"]["accepted"],
+            "command line rejects with the real exit status under an inherited ignored SIGCHLD",
+            (finished.returncode, finished.stdout[-800:], finished.stderr[-400:]))
+
+    # Cleanup holds one descriptor, not one per level: a tree deeper than
+    # `RLIMIT_NOFILE` (with a `chmod 0000` leaf) is removed as well.
+    import resource
+    deep = os.path.join(scratch, "deeper-than-nofile")
+    os.mkdir(deep)
+    level = os.open(deep, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for _ in range(160):
+            os.mkdir("d", dir_fd=level)
+            below = os.open("d", os.O_RDONLY | os.O_DIRECTORY, dir_fd=level)
+            os.close(level)
+            level = below
+        os.mkdir("locked", dir_fd=level)
+        os.close(os.open("locked/f", os.O_WRONLY | os.O_CREAT, 0o600, dir_fd=level))
+        os.chmod("locked", 0, dir_fd=level)
+    finally:
+        os.close(level)
+    soft_nofile, hard_nofile = resource.getrlimit(resource.RLIMIT_NOFILE)
+    resource.setrlimit(resource.RLIMIT_NOFILE, (64, hard_nofile))
+    try:
+        _remove_tree(deep)
+    finally:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft_nofile, hard_nofile))
+    t.check(not os.path.lexists(deep), "tree deeper than RLIMIT_NOFILE is removed")
+
     # A checker cannot forge the supervisor's report: its stdout is another pipe.
     forged = ('echo \'{"token":"","exit_code":0,"signal":null,"timed_out":false,'
               '"leftover_processes":0,"killed_processes":0,"error":null}\'\nexit 3\n')
@@ -3063,6 +3287,11 @@ def main(argv=None) -> int:
     parser.add_argument("--allow-unsafe", action="store_true",
                         help="with --validate-export: admit unsafe and partial declarations")
     args = parser.parse_args(argv)
+    # As a command, never run with an inherited ignored SIGCHLD (see `run_quorum`).
+    # Only the main thread may change a disposition; elsewhere `run_quorum` refuses.
+    if _sigchld_ignored():
+        with contextlib.suppress(ValueError):
+            signal.signal(signal.SIGCHLD, signal.SIG_DFL)
     if args.self_test:
         return self_test()
     try:
