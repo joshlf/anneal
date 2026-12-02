@@ -114,8 +114,8 @@ theorem dropValues_succ_of_cons :
     ∀ (args : List Value) (idx : Nat) (v : Value) (restArgs : List Value),
       dropValues idx args = v :: restArgs →
       dropValues (.succ idx) args = restArgs
-  | .nil, .zero, _, _, h => nomatch h
-  | .nil, .succ _, _, _, h => nomatch h
+  | .nil, .zero, _, _, h => by cases h
+  | .nil, .succ _, _, _, h => by cases h
   | _ :: _, .zero, _, _, h => by
     injection h
   | _ :: tail, .succ idx, v, restArgs, h =>
@@ -243,28 +243,28 @@ theorem readProjectedPure_sound
     · injection h with hEq
       subst hEq
       rfl
-    · nomatch h
+    · cases h
   | .aggregate _ fields, .field idx _ :: rest, res, h => by
     dsimp only [readProjectedPure] at h
     dsimp only [readProjectedValue]
     cases hGet : get? fields idx with
     | none =>
       rw [hGet] at h
-      nomatch h
+      cases h
     | some fieldVal =>
       rw [hGet] at h
       exact readProjectedPure_sound locals fieldVal rest res h
-  | .uninit, .field _ _ :: _, _, h => nomatch h
-  | .unit, .field _ _ :: _, _, h => nomatch h
-  | .scalar _, .field _ _ :: _, _, h => nomatch h
-  | .ptr _ _, .field _ _ :: _, _, h => nomatch h
-  | _, .deref :: _, _, h => nomatch h
-  | _, .index _ :: _, _, h => nomatch h
-  | _, .constantIndex _ _ _ :: _, _, h => nomatch h
-  | _, .subslice _ _ _ :: _, _, h => nomatch h
-  | _, .downcast _ _ :: _, _, h => nomatch h
-  | _, .opaqueCast _ :: _, _, h => nomatch h
-  | _, .unwrapUnsafeBinder _ :: _, _, h => nomatch h
+  | .uninit, .field _ _ :: _, _, h => by cases h
+  | .unit, .field _ _ :: _, _, h => by cases h
+  | .scalar _, .field _ _ :: _, _, h => by cases h
+  | .ptr _ _, .field _ _ :: _, _, h => by cases h
+  | _, .deref :: _, _, h => by cases h
+  | _, .index _ :: _, _, h => by cases h
+  | _, .constantIndex _ _ _ :: _, _, h => by cases h
+  | _, .subslice _ _ _ :: _, _, h => by cases h
+  | _, .downcast _ _ :: _, _, h => by cases h
+  | _, .opaqueCast _ :: _, _, h => by cases h
+  | _, .unwrapUnsafeBinder _ :: _, _, h => by cases h
 
 
 /-- Evaluate a non-indirect, non-slice `ConstValue` to a concrete `Value`. -/
@@ -307,9 +307,9 @@ theorem evalSymConstVal_sound
       injection h with hEq
       subst hEq
       rfl
-  | slice _ _ => nomatch h
-  | indirect _ _ => nomatch h
-  | unevaluated _ => nomatch h
+  | slice _ _ => cases h
+  | indirect _ _ => cases h
+  | unevaluated _ => cases h
 
 /-- Evaluate a `Place` read (as in `Operand.copy` or projected `Operand.move`)
 over symbolic slots `slots`. -/
@@ -405,7 +405,7 @@ theorem evalSymPlaceCopy_sound_copy
       cases hGet : get? slots loc with
       | none =>
         rw [hGet] at h
-        nomatch h
+        cases h
       | some slot =>
         rw [hGet] at h
         cases slot with
@@ -419,7 +419,7 @@ theorem evalSymPlaceCopy_sound_copy
         | symPair0 v0 idx =>
           dsimp only at h
           cases hU0 : valueContainsUninit v0 with
-          | true => rw [hU0] at h; nomatch h
+          | true => rw [hU0] at h; cases h
           | false =>
             rw [hU0] at h
             injection h with hEq
@@ -434,12 +434,12 @@ theorem evalSymPlaceCopy_sound_copy
               cases valueContainsUninit v <;> rfl
         | concrete cSlot =>
           cases cSlot with
-          | dead => nomatch h
-          | uninit => nomatch h
+          | dead => cases h
+          | uninit => cases h
           | init rootVal =>
             dsimp only at h
             cases hU : valueContainsUninit rootVal with
-            | true => rw [hU] at h; nomatch h
+            | true => rw [hU] at h; cases h
             | false =>
               rw [hU] at h
               injection h with hEq
@@ -450,14 +450,14 @@ theorem evalSymPlaceCopy_sound_copy
       cases hHead : pHead with
       | deref =>
         subst hHead
-        nomatch h
+        cases h
       | field fIdx fTy =>
         subst hHead
         dsimp only [evalSymPlaceCopy] at h
         cases hUnion : placeTouchesUnion localDecls layouts ⟨loc, .field fIdx fTy :: pTail⟩ with
         | true =>
           rw [hUnion] at h
-          nomatch h
+          cases h
         | false =>
           rw [hUnion] at h
           dsimp only at h
@@ -466,21 +466,21 @@ theorem evalSymPlaceCopy_sound_copy
           cases hGet : get? slots loc with
           | none =>
             rw [hGet] at h
-            nomatch h
+            cases h
           | some slot =>
             rw [hGet] at h
             cases slot with
-            | symArg _ => nomatch h
+            | symArg _ => cases h
             | symPair0 v0 idx =>
               dsimp only at h
               cases fIdx with
               | zero =>
                 cases pTail with
-                | cons _ _ => nomatch h
+                | cons _ _ => cases h
                 | nil =>
                   dsimp only at h
                   cases hU0 : valueContainsUninit v0 with
-                  | true => rw [hU0] at h; nomatch h
+                  | true => rw [hU0] at h; cases h
                   | false =>
                     rw [hU0] at h
                     injection h with hEq
@@ -497,7 +497,7 @@ theorem evalSymPlaceCopy_sound_copy
                 cases fIdx' with
                 | zero =>
                   cases pTail with
-                  | cons _ _ => nomatch h
+                  | cons _ _ => cases h
                   | nil =>
                     injection h with hEq
                     subst hEq
@@ -509,11 +509,11 @@ theorem evalSymPlaceCopy_sound_copy
                       rw [hUnion]
                       dsimp only [readProjectedValue, get?, List.getElem?_cons_succ, List.getElem?_cons_zero]
                       cases valueContainsUninit v <;> rfl
-                | succ _ => nomatch h
+                | succ _ => cases h
             | concrete cSlot =>
               cases cSlot with
-              | dead => nomatch h
-              | uninit => nomatch h
+              | dead => cases h
+              | uninit => cases h
               | init rootVal =>
                 dsimp only at h
                 dsimp only [concretizeSymSlot]
@@ -522,7 +522,7 @@ theorem evalSymPlaceCopy_sound_copy
                 cases hRead : readProjectedPure rootVal (.field fIdx fTy :: pTail) with
                 | none =>
                   rw [hRead] at h
-                  nomatch h
+                  cases h
                 | some fieldVal =>
                   rw [hRead] at h
                   injection h with hEq
@@ -540,25 +540,25 @@ theorem evalSymPlaceCopy_sound_copy
         cases hUnion : placeTouchesUnion localDecls layouts ⟨loc, _ :: pTail⟩ with
         | true =>
           rw [hUnion] at h
-          nomatch h
+          cases h
         | false =>
           rw [hUnion] at h
           dsimp only at h
           cases hGet : get? slots loc with
           | none =>
             rw [hGet] at h
-            nomatch h
+            cases h
           | some slot =>
             rw [hGet] at h
             cases slot with
-            | symArg _ | symPair0 _ _ => nomatch h
+            | symArg _ | symPair0 _ _ => cases h
             | concrete cSlot =>
               cases cSlot with
-              | dead => nomatch h
-              | uninit => nomatch h
+              | dead => cases h
+              | uninit => cases h
               | init rootVal =>
                 dsimp only at h
-                nomatch h
+                cases h
 
 
 private theorem evalSymPlaceCopy_not_opaqueCast
@@ -571,17 +571,17 @@ private theorem evalSymPlaceCopy_not_opaqueCast
   subst hEq
   dsimp only [evalSymPlaceCopy] at h
   cases hUnion : placeTouchesUnion localDecls layouts ⟨loc, .opaqueCast castTy :: pTail⟩ with
-  | true => rw [hUnion] at h; nomatch h
+  | true => rw [hUnion] at h; cases h
   | false =>
     rw [hUnion] at h
     dsimp only at h
     cases hGet : get? slots loc with
-    | none => rw [hGet] at h; nomatch h
+    | none => rw [hGet] at h; cases h
     | some slot =>
       rw [hGet] at h
       cases slot with
-      | symArg _ | symPair0 _ _ => nomatch h
-      | concrete cSlot => cases cSlot <;> nomatch h
+      | symArg _ | symPair0 _ _ => cases h
+      | concrete cSlot => cases cSlot <;> cases h
 
 theorem evalOperand_move_cons_eq_copy
     (locals : List LocalSlot)
@@ -669,7 +669,7 @@ theorem evalSymOperand_sound
     cases hCopy : evalSymPlaceCopy slots p borrows localDecls layouts with
     | none =>
       rw [hCopy] at h
-      nomatch h
+      cases h
     | some sv0 =>
       rw [hCopy] at h
       injection h with hPair
@@ -688,7 +688,7 @@ theorem evalSymOperand_sound
         cases hGet : get? slots loc with
         | none =>
           rw [hGet] at h
-          nomatch h
+          cases h
         | some sSlot =>
           rw [hGet] at h
           cases sSlot with
@@ -697,7 +697,7 @@ theorem evalSymOperand_sound
             cases hSet : set? slots loc (.concrete .uninit) with
             | none =>
               rw [hSet] at h
-              nomatch h
+              cases h
             | some slots1 =>
               rw [hSet] at h
               injection h with hPair
@@ -714,14 +714,14 @@ theorem evalSymOperand_sound
           | symPair0 v0 idx =>
             dsimp only at h
             cases hU0 : valueContainsUninit v0 with
-            | true => rw [hU0] at h; nomatch h
+            | true => rw [hU0] at h; cases h
             | false =>
               rw [hU0] at h
               dsimp only at h
               cases hSet : set? slots loc (.concrete .uninit) with
               | none =>
                 rw [hSet] at h
-                nomatch h
+                cases h
               | some slots1 =>
                 rw [hSet] at h
                 injection h with hPair
@@ -738,19 +738,19 @@ theorem evalSymOperand_sound
                   cases valueContainsUninit v <;> rfl
           | concrete cSlot =>
             cases cSlot with
-            | dead => nomatch h
-            | uninit => nomatch h
+            | dead => cases h
+            | uninit => cases h
             | init rootVal =>
               dsimp only at h
               cases hU : valueContainsUninit rootVal with
-              | true => rw [hU] at h; nomatch h
+              | true => rw [hU] at h; cases h
               | false =>
                 rw [hU] at h
                 dsimp only at h
                 cases hSet : set? slots loc (.concrete .uninit) with
                 | none =>
                   rw [hSet] at h
-                  nomatch h
+                  cases h
                 | some slots1 =>
                   rw [hSet] at h
                   injection h with hPair
@@ -764,7 +764,7 @@ theorem evalSymOperand_sound
         cases hCopy : evalSymPlaceCopy slots ⟨loc, pHead :: pTail⟩ borrows localDecls layouts with
         | none =>
           rw [hCopy] at h
-          nomatch h
+          cases h
         | some sv0 =>
           rw [hCopy] at h
           injection h with hPair
@@ -782,7 +782,7 @@ theorem evalSymOperand_sound
       cases hCv : evalSymConstVal cv with
       | none =>
         rw [hCv] at h
-        nomatch h
+        cases h
       | some v =>
         rw [hCv] at h
         injection h with hPair
@@ -837,13 +837,13 @@ theorem evalSymOperandsConcrete_sound
     cases hOp : evalSymOperand slots op borrows localDecls layouts with
     | none =>
       rw [hOp] at h
-      nomatch h
+      cases h
     | some pair1 =>
       rw [hOp] at h
       cases pair1 with
       | mk sv1 slots1 =>
         cases sv1 with
-        | symArg _ | symPair0 _ _ | symGuarded _ _ => nomatch h
+        | symArg _ | symPair0 _ _ | symGuarded _ _ => cases h
         | concrete v1 =>
           dsimp only at h
           rw [evalSymOperand_sound args slots op borrows globals layouts (.concrete v1) slots1 hOp]
@@ -851,7 +851,7 @@ theorem evalSymOperandsConcrete_sound
           cases hRest : evalSymOperandsConcrete slots1 rest borrows localDecls layouts with
           | none =>
             rw [hRest] at h
-            nomatch h
+            cases h
           | some pair2 =>
             rw [hRest] at h
             cases pair2 with
@@ -983,7 +983,7 @@ theorem evalSymScalarBinOp_sound
   cases hSz0 : Nat.beq lhs.sizeBytes 0 with
   | true =>
     rw [hSz0] at h
-    nomatch h
+    cases h
   | false =>
     rw [hSz0] at h
     dsimp only at h
@@ -991,7 +991,7 @@ theorem evalSymScalarBinOp_sound
     cases hSzEq : Nat.beq lhs.sizeBytes rhs.sizeBytes with
     | false =>
       rw [hSzEq] at h
-      nomatch h
+      cases h
     | true =>
       rw [hSzEq] at h
       dsimp only at h
@@ -1023,7 +1023,7 @@ theorem evalSymScalarBinOp_sound
           injection h with hEq
           subst hEq
           rfl
-      | _ => nomatch h
+      | _ => cases h
 
 theorem concretizeSymSlot_not_dead
     (args : List Value)
@@ -1065,7 +1065,7 @@ theorem symSlot_not_dead_of_match_some
   | symPair0 _ _ => exact ⟨rfl, h⟩
   | concrete c =>
     cases c with
-    | dead => nomatch h
+    | dead => cases h
     | uninit | init _ => exact ⟨rfl, h⟩
 
 theorem concretizeSymSlot_eq_of_not_dead
@@ -1086,7 +1086,7 @@ theorem concretizeSymSlot_eq_of_not_dead
     | some v1 => exact Or.inr ⟨.aggregate 0 (v0 :: v1 :: .nil), rfl⟩
   | concrete c =>
     cases c with
-    | dead => nomatch hNotDead
+    | dead => cases hNotDead
     | uninit => exact Or.inl rfl
     | init v => exact Or.inr ⟨v, rfl⟩
 
@@ -1114,14 +1114,14 @@ theorem resolveSymBorrowProjectionElems_sound
     rfl
   | cons pHead pTail ih =>
     cases pHead with
-    | deref | index _ | subslice _ _ _ => nomatch h
+    | deref | index _ | subslice _ _ _ => cases h
     | field _ _ | constantIndex _ _ _ | downcast _ _ | opaqueCast _ | unwrapUnsafeBinder _ =>
       dsimp only [resolveSymBorrowProjectionElems] at h
       dsimp only [resolveBorrowProjectionElems]
       cases hRest : resolveSymBorrowProjectionElems pTail with
       | none =>
         rw [hRest] at h
-        nomatch h
+        cases h
       | some rest' =>
         rw [hRest] at h
         injection h with hEq
@@ -1139,13 +1139,13 @@ theorem projHasSubslice_of_resolveSymBorrowProjectionElems
     rfl
   | cons pHead pTail ih =>
     cases pHead with
-    | deref | index _ | subslice _ _ _ => nomatch h
+    | deref | index _ | subslice _ _ _ => cases h
     | field _ _ | constantIndex _ _ _ | downcast _ _ | opaqueCast _ | unwrapUnsafeBinder _ =>
       dsimp only [resolveSymBorrowProjectionElems] at h
       cases hRest : resolveSymBorrowProjectionElems pTail with
       | none =>
         rw [hRest] at h
-        nomatch h
+        cases h
       | some rest' =>
         rw [hRest] at h
         injection h with hEq
@@ -1198,7 +1198,7 @@ theorem freezeSymDerefReadBorrowsAt_sound
     freezeDerefReadBorrowsAt
         (concretizeSymSlots args slots) ptrLoc restProj borrows activeProtectors =
       freezeSymDerefReadBorrowsAt slots ptrLoc restProj borrows activeProtectors := by
-  nomatch h
+  cases h
 
 /-- Symbolic counterpart of `derefReadTreeUB` over `slots : List SymSlot`. -/
 def derefSymReadTreeUB
@@ -1245,7 +1245,7 @@ theorem derefSymReadTreeUB_sound
     derefReadTreeUB
         (concretizeSymSlots args slots) ptrLoc restProj borrows activeProtectors =
       derefSymReadTreeUB slots ptrLoc restProj borrows activeProtectors := by
-  nomatch h
+  cases h
 
 /-- Update `borrows` after an `Operand` read in `Rvalue.use`. -/
 def freezeSymOperandReadBorrows
@@ -1537,7 +1537,7 @@ theorem concretizeSymReadResult_to_rvalue_valid
               dsimp only
               exact hValid
             | uninit | unit | ptr _ _ | aggregate _ _ =>
-              nomatch hValid
+              cases hValid
           | char =>
             rw [hTy] at hValid; dsimp only at hValid
             cases v with
@@ -1545,7 +1545,7 @@ theorem concretizeSymReadResult_to_rvalue_valid
               dsimp only
               exact hValid
             | uninit | unit | ptr _ _ | aggregate _ _ =>
-              nomatch hValid
+              cases hValid
           | _ => rfl
       | move p =>
         dsimp only [validateLoadedValue]
@@ -1562,7 +1562,7 @@ theorem concretizeSymReadResult_to_rvalue_valid
               dsimp only
               exact hValid
             | uninit | unit | ptr _ _ | aggregate _ _ =>
-              nomatch hValid
+              cases hValid
           | char =>
             rw [hTy] at hValid; dsimp only at hValid
             cases v with
@@ -1570,7 +1570,7 @@ theorem concretizeSymReadResult_to_rvalue_valid
               dsimp only
               exact hValid
             | uninit | unit | ptr _ _ | aggregate _ _ =>
-              nomatch hValid
+              cases hValid
           | _ => rfl
     rw [hVal]
   | symArg idx =>
@@ -1591,8 +1591,8 @@ theorem concretizeSymReadResult_to_rvalue_valid
       | some ty =>
         cases ty with | mk kind layoutIdx =>
         cases kind with
-        | bool => rw [hTy] at hValid; dsimp only at hValid; nomatch hValid
-        | char => rw [hTy] at hValid; dsimp only at hValid; nomatch hValid
+        | bool => rw [hTy] at hValid; dsimp only at hValid; cases hValid
+        | char => rw [hTy] at hValid; dsimp only at hValid; cases hValid
         | _ =>
           cases get? args idx with
           | none => rfl
@@ -1608,8 +1608,8 @@ theorem concretizeSymReadResult_to_rvalue_valid
       | some ty =>
         cases ty with | mk kind layoutIdx =>
         cases kind with
-        | bool => rw [hTy] at hValid; dsimp only at hValid; nomatch hValid
-        | char => rw [hTy] at hValid; dsimp only at hValid; nomatch hValid
+        | bool => rw [hTy] at hValid; dsimp only at hValid; cases hValid
+        | char => rw [hTy] at hValid; dsimp only at hValid; cases hValid
         | _ =>
           cases get? args idx with
           | none => rfl
@@ -1632,8 +1632,8 @@ theorem concretizeSymReadResult_to_rvalue_valid
       | some ty =>
         cases ty with | mk kind layoutIdx =>
         cases kind with
-        | bool => rw [hTy] at hValid; dsimp only at hValid; nomatch hValid
-        | char => rw [hTy] at hValid; dsimp only at hValid; nomatch hValid
+        | bool => rw [hTy] at hValid; dsimp only at hValid; cases hValid
+        | char => rw [hTy] at hValid; dsimp only at hValid; cases hValid
         | _ =>
           cases get? args idx with
           | none => rfl
@@ -1649,8 +1649,8 @@ theorem concretizeSymReadResult_to_rvalue_valid
       | some ty =>
         cases ty with | mk kind layoutIdx =>
         cases kind with
-        | bool => rw [hTy] at hValid; dsimp only at hValid; nomatch hValid
-        | char => rw [hTy] at hValid; dsimp only at hValid; nomatch hValid
+        | bool => rw [hTy] at hValid; dsimp only at hValid; cases hValid
+        | char => rw [hTy] at hValid; dsimp only at hValid; cases hValid
         | _ =>
           cases get? args idx with
           | none => rfl
@@ -1675,7 +1675,7 @@ theorem concretizeSymReadResult_to_rvalue_valid
               dsimp only
               exact hValid
             | uninit | unit | ptr _ _ | aggregate _ _ =>
-              nomatch hValid
+              cases hValid
           | char =>
             rw [hTy] at hValid; dsimp only at hValid
             cases v0 with
@@ -1683,7 +1683,7 @@ theorem concretizeSymReadResult_to_rvalue_valid
               dsimp only
               exact hValid
             | uninit | unit | ptr _ _ | aggregate _ _ =>
-              nomatch hValid
+              cases hValid
           | _ => rfl
       | move p =>
         dsimp only [validateLoadedValue]
@@ -1700,7 +1700,7 @@ theorem concretizeSymReadResult_to_rvalue_valid
               dsimp only
               exact hValid
             | uninit | unit | ptr _ _ | aggregate _ _ =>
-              nomatch hValid
+              cases hValid
           | char =>
             rw [hTy] at hValid; dsimp only at hValid
             cases v0 with
@@ -1708,7 +1708,7 @@ theorem concretizeSymReadResult_to_rvalue_valid
               dsimp only
               exact hValid
             | uninit | unit | ptr _ _ | aggregate _ _ =>
-              nomatch hValid
+              cases hValid
           | _ => rfl
     cases get? args idx with
     | none => rfl
@@ -1743,7 +1743,7 @@ theorem evalSymRvalueConcrete_sound
     cases hOp : evalSymOperand slots op mem.borrows localDecls layouts with
     | none =>
       rw [hOp] at h
-      nomatch h
+      cases h
     | some pair =>
       rw [hOp] at h
       cases pair with
@@ -1752,14 +1752,14 @@ theorem evalSymRvalueConcrete_sound
         cases hValid : symValidateLoadedValue layouts localDecls op sv0 with
         | false =>
           rw [hValid] at h
-          nomatch h
+          cases h
         | true =>
           rw [hValid] at h
           dsimp only at h
           cases hUB : symOperandReadTreeUB slots op mem.borrows mem.activeProtectors with
           | true =>
             rw [hUB] at h
-            nomatch h
+            cases h
           | false =>
             rw [hUB] at h
             injection h with hTup
@@ -1787,9 +1787,9 @@ theorem evalSymRvalueConcrete_sound
                     cases hCopy : evalSymPlaceCopy slots { local_ := loc, projection := .deref :: pTail } mem.borrows localDecls layouts with
                     | none =>
                       rw [hCopy] at hOp
-                      nomatch hOp
+                      cases hOp
                     | some sv1 =>
-                      nomatch hCopy
+                      cases hCopy
                   | field _ _ | index _ | constantIndex _ _ _ | subslice _ _ _ | downcast _ _ | opaqueCast _ | unwrapUnsafeBinder _ =>
                     dsimp only [freezeSymOperandReadBorrows]
                     exact concretizeSymReadResult_to_rvalue_valid args sv0 s1 mem layouts localDecls _ hValid
@@ -1807,9 +1807,9 @@ theorem evalSymRvalueConcrete_sound
                     cases hCopy : evalSymPlaceCopy slots { local_ := loc, projection := .deref :: pTail } mem.borrows localDecls layouts with
                     | none =>
                       rw [hCopy] at hOp
-                      nomatch hOp
+                      cases hOp
                     | some sv1 =>
-                      nomatch hCopy
+                      cases hCopy
                   | field _ _ | index _ | constantIndex _ _ _ | subslice _ _ _ | downcast _ _ | opaqueCast _ | unwrapUnsafeBinder _ =>
                     dsimp only [freezeSymOperandReadBorrows]
                     exact concretizeSymReadResult_to_rvalue_valid args sv0 s1 mem layouts localDecls _ hValid
@@ -1819,13 +1819,13 @@ theorem evalSymRvalueConcrete_sound
     cases hCopy : evalSymPlaceCopy slots place mem.borrows localDecls layouts with
     | none =>
       rw [hCopy] at h
-      nomatch h
+      cases h
     | some sv0 =>
       rw [hCopy] at h
       cases hUB : symPlaceReadTreeUB slots place mem.borrows mem.activeProtectors with
       | true =>
         rw [hUB] at h
-        nomatch h
+        cases h
       | false =>
         rw [hUB] at h
         injection h with hTup
@@ -1882,7 +1882,7 @@ theorem evalSymRvalueConcrete_sound
         cases hGet : get? slots loc with
         | none =>
           rw [hGet] at h
-          nomatch h
+          cases h
         | some sSlot =>
           rw [hGet] at h
           have ⟨hNotDead, hOk⟩ := symSlot_not_dead_of_match_some h
@@ -1896,17 +1896,17 @@ theorem evalSymRvalueConcrete_sound
             (rw [hSlot]; rfl)
       | cons pHead pTail =>
         cases pHead with
-        | deref => nomatch h
+        | deref => cases h
         | index _ | subslice _ _ _ =>
           dsimp only [evalSymRvalueConcrete, resolveSymBorrowProjectionElems] at h
           cases hGet : get? slots loc with
           | none =>
             rw [hGet] at h
-            nomatch h
+            cases h
           | some sSlot =>
             rw [hGet] at h
             have ⟨_, hOk⟩ := symSlot_not_dead_of_match_some h
-            nomatch hOk
+            cases hOk
         | field _ _ | constantIndex _ _ _ | downcast _ _ | opaqueCast _ | unwrapUnsafeBinder _ =>
           dsimp only [evalSymRvalueConcrete, resolveSymBorrowProjectionElems] at h
           dsimp only [evalRvalue, resolveBorrowProjectionElems]
@@ -1914,14 +1914,14 @@ theorem evalSymRvalueConcrete_sound
           cases hGet : get? slots loc with
           | none =>
             rw [hGet] at h
-            nomatch h
+            cases h
           | some sSlot =>
             rw [hGet] at h
             have ⟨hNotDead, hOk⟩ := symSlot_not_dead_of_match_some h
             cases hRes : resolveSymBorrowProjectionElems pTail with
             | none =>
               rw [hRes] at hOk
-              nomatch hOk
+              cases hOk
             | some rest' =>
               rw [hRes] at hOk
               injection hOk with hTup
@@ -1941,16 +1941,16 @@ theorem evalSymRvalueConcrete_sound
     cases hLhs : evalSymOperand slots lhsOp mem.borrows localDecls layouts with
     | none =>
       rw [hLhs] at h
-      nomatch h
+      cases h
     | some pair1 =>
       rw [hLhs] at h
       cases pair1 with
       | mk sv1 slots1 =>
         cases sv1 with
-        | symArg _ | symPair0 _ _ | symGuarded _ _ => nomatch h
+        | symArg _ | symPair0 _ _ | symGuarded _ _ => cases h
         | concrete v1 =>
           cases v1 with
-          | uninit | unit | ptr _ _ | aggregate _ _ => nomatch h
+          | uninit | unit | ptr _ _ | aggregate _ _ => cases h
           | scalar lhs =>
             dsimp only at h
             rw [evalSymOperand_sound args slots lhsOp mem.borrows mem.globals layouts (.concrete (.scalar lhs)) slots1 hLhs]
@@ -1958,16 +1958,16 @@ theorem evalSymRvalueConcrete_sound
             cases hRhs : evalSymOperand slots1 rhsOp mem.borrows localDecls layouts with
             | none =>
               rw [hRhs] at h
-              nomatch h
+              cases h
             | some pair2 =>
               rw [hRhs] at h
               cases pair2 with
               | mk sv2 slots2 =>
                 cases sv2 with
-                | symArg _ | symPair0 _ _ | symGuarded _ _ => nomatch h
+                | symArg _ | symPair0 _ _ | symGuarded _ _ => cases h
                 | concrete v2 =>
                   cases v2 with
-                  | uninit | unit | ptr _ _ | aggregate _ _ => nomatch h
+                  | uninit | unit | ptr _ _ | aggregate _ _ => cases h
                   | scalar rhs =>
                     dsimp only at h
                     rw [evalSymOperand_sound args slots1 rhsOp mem.borrows mem.globals layouts (.concrete (.scalar rhs)) slots2 hRhs]
@@ -1975,7 +1975,7 @@ theorem evalSymRvalueConcrete_sound
                     cases hBin : evalSymScalarBinOp op lhs rhs (operandIsSigned localDecls lhsOp layouts) with
                     | none =>
                       rw [hBin] at h
-                      nomatch h
+                      cases h
                     | some resVal =>
                       rw [hBin] at h
                       injection h with hTup
@@ -2011,37 +2011,37 @@ theorem evalSymRvalueConcrete_sound
         rw [hOps] at h
         dsimp only at h
         cases ops with
-        | nil => nomatch h
+        | nil => cases h
         | cons op0 opsRest1 =>
           cases opsRest1 with
-          | nil => nomatch h
+          | nil => cases h
           | cons op1 opsRest2 =>
             cases opsRest2 with
-            | cons _ _ => nomatch h
+            | cons _ _ => cases h
             | nil =>
               dsimp only at h
               cases hOp0 : evalSymOperand slots op0 mem.borrows localDecls layouts with
               | none =>
                 rw [hOp0] at h
-                nomatch h
+                cases h
               | some pair0 =>
                 rw [hOp0] at h
                 cases pair0 with
                 | mk sv0 slots1 =>
                   cases sv0 with
-                  | symArg _ | symPair0 _ _ | symGuarded _ _ => nomatch h
+                  | symArg _ | symPair0 _ _ | symGuarded _ _ => cases h
                   | concrete v0 =>
                     dsimp only at h
                     cases hOp1 : evalSymOperand slots1 op1 mem.borrows localDecls layouts with
                     | none =>
                       rw [hOp1] at h
-                      nomatch h
+                      cases h
                     | some pair1 =>
                       rw [hOp1] at h
                       cases pair1 with
                       | mk sv1 slots2 =>
                         cases sv1 with
-                        | concrete _ | symPair0 _ _ | symGuarded _ _ => nomatch h
+                        | concrete _ | symPair0 _ _ | symGuarded _ _ => cases h
                         | symArg idx =>
                           injection h with hTup
                           injection hTup with hV hRest1
@@ -2059,14 +2059,14 @@ theorem evalSymRvalueConcrete_sound
                           | some v1 => dsimp only; cases valueContainsUninit v1 <;> rfl
     | adt _ variantIdx activeField =>
       cases activeField with
-      | some _ => nomatch h
+      | some _ => cases h
       | none =>
         dsimp only [evalSymRvalueConcrete] at h
         dsimp only [evalRvalue, evalAggregateAdt]
         cases hOps : evalSymOperandsConcrete slots ops mem.borrows localDecls layouts with
         | none =>
           rw [hOps] at h
-          nomatch h
+          cases h
         | some pair =>
           rw [hOps] at h
           cases pair with
@@ -2078,8 +2078,8 @@ theorem evalSymRvalueConcrete_sound
             subst hV; subst hS; subst hB; subst hT
             rw [evalSymOperandsConcrete_sound args ops slots mem.borrows mem.globals layouts vals s1 hOps]
             rfl
-    | _ => nomatch h
-  | _ => nomatch h
+    | _ => cases h
+  | _ => cases h
 
 
 /-- Symbolic machine state for single-frame closure abstract interpretation. -/
@@ -2232,7 +2232,7 @@ theorem symPlaceIndexLocalsInit_concretize
       simp only [placeIndexLocalsInit, get?_concretizeSymSlots args slots idxLocal]
       revert h
       cases get? slots idxLocal with
-      | none => intro h; nomatch h
+      | none => intro h; cases h
       | some sl =>
         cases sl with
         | concrete c =>
@@ -2240,14 +2240,14 @@ theorem symPlaceIndexLocalsInit_concretize
           | init v =>
             cases v with
             | scalar sc => intro h; exact ih h
-            | uninit => intro h; nomatch h
-            | unit => intro h; nomatch h
-            | ptr _ _ => intro h; nomatch h
-            | aggregate _ _ => intro h; nomatch h
-          | uninit => intro h; nomatch h
-          | dead => intro h; nomatch h
-        | symArg _ => intro h; nomatch h
-        | symPair0 _ _ => intro h; nomatch h
+            | uninit => intro h; cases h
+            | unit => intro h; cases h
+            | ptr _ _ => intro h; cases h
+            | aggregate _ _ => intro h; cases h
+          | uninit => intro h; cases h
+          | dead => intro h; cases h
+        | symArg _ => intro h; cases h
+        | symPair0 _ _ => intro h; cases h
     | deref => exact ih h
     | field _ _ => exact ih h
     | constantIndex _ _ _ => exact ih h
@@ -2426,7 +2426,7 @@ theorem symStepStmtConcrete_sound
       cases hGet : get? st.slots place.local_ with
       | none =>
         rw [hGet] at h
-        nomatch h
+        cases h
       | some sSlot =>
         rw [hGet] at h
         have hRes : symSlotIsDead sSlot = false ∧
@@ -2436,7 +2436,7 @@ theorem symStepStmtConcrete_sound
           cases sSlot with
           | concrete c =>
             cases c with
-            | dead => nomatch h
+            | dead => cases h
             | uninit => exact ⟨rfl, h⟩
             | init _ => exact ⟨rfl, h⟩
           | symArg _ => exact ⟨rfl, h⟩
@@ -2445,7 +2445,7 @@ theorem symStepStmtConcrete_sound
         cases hM : symPlaceMentionOk st.slots sSlot place.projection with
         | false =>
           rw [hM] at hOk
-          nomatch hOk
+          cases hOk
         | true =>
           rw [hM] at hOk
           injection hOk with hEq
@@ -2464,7 +2464,7 @@ theorem symStepStmtConcrete_sound
       cases hGet : get? st.slots loc with
       | none =>
         rw [hGet] at h
-        nomatch h
+        cases h
       | some sSlot =>
         rw [hGet] at h
         dsimp only at h
@@ -2473,7 +2473,7 @@ theorem symStepStmtConcrete_sound
         cases hSet : set? st.slots loc (.concrete .uninit) with
         | none =>
           rw [hSet] at h
-          nomatch h
+          cases h
         | some slots' =>
           rw [hSet] at h
           injection h with hEq
@@ -2486,7 +2486,7 @@ theorem symStepStmtConcrete_sound
       cases hGet : get? st.slots loc with
       | none =>
         rw [hGet] at h
-        nomatch h
+        cases h
       | some sSlot =>
         rw [hGet] at h
         dsimp only at h
@@ -2495,7 +2495,7 @@ theorem symStepStmtConcrete_sound
         cases hSet : set? st.slots loc (.concrete .dead) with
         | none =>
           rw [hSet] at h
-          nomatch h
+          cases h
         | some slots' =>
           rw [hSet] at h
           injection h with hEq
@@ -2505,14 +2505,14 @@ theorem symStepStmtConcrete_sound
       cases dst with
       | mk dstLoc dstProj =>
         cases dstProj with
-        | cons _ _ => nomatch h
+        | cons _ _ => cases h
         | nil =>
           dsimp only [symStepStmtConcrete] at h
           dsimp only [evalStmt, concretizeSymState]
           cases hRv : evalSymRvalueConcrete st.slots st.borrows st.nextTag .nil body.localDecls body.layouts rv with
           | none =>
             rw [hRv] at h
-            nomatch h
+            cases h
           | some tup =>
             rw [hRv] at h
             cases tup with
@@ -2529,7 +2529,7 @@ theorem symStepStmtConcrete_sound
                   cases hGet : get? slots1 dstLoc with
                   | none =>
                     rw [hGet] at h
-                    nomatch h
+                    cases h
                   | some sSlot =>
                     rw [hGet] at h
                     have ⟨hNotDead, hOk⟩ := symSlot_not_dead_of_match_some h
@@ -2540,7 +2540,7 @@ theorem symStepStmtConcrete_sound
                       cases hSet : set? slots1 dstLoc (.concrete (.init val)) with
                       | none =>
                         rw [hSet] at hOk
-                        nomatch hOk
+                        cases hOk
                       | some slots2 =>
                         rw [hSet] at hOk
                         injection hOk with hEq
@@ -2554,7 +2554,7 @@ theorem symStepStmtConcrete_sound
                       cases hSet : set? slots1 dstLoc (.symArg valIdx) with
                       | none =>
                         rw [hSet] at hOk
-                        nomatch hOk
+                        cases hOk
                       | some slots2 =>
                         rw [hSet] at hOk
                         injection hOk with hEq
@@ -2581,7 +2581,7 @@ theorem symStepStmtConcrete_sound
                       cases hSet : set? slots1 dstLoc (.symPair0 v0 valIdx) with
                       | none =>
                         rw [hSet] at hOk
-                        nomatch hOk
+                        cases hOk
                       | some slots2 =>
                         rw [hSet] at hOk
                         injection hOk with hEq
@@ -2608,7 +2608,7 @@ theorem symStepStmtConcrete_sound
                       cases hSet : set? slots1 dstLoc (.concrete (.init v0)) with
                       | none =>
                         rw [hSet] at hOk
-                        nomatch hOk
+                        cases hOk
                       | some slots2 =>
                         rw [hSet] at hOk
                         injection hOk with hEq
@@ -2623,7 +2623,7 @@ theorem symStepStmtConcrete_sound
                           dsimp only
                           rcases concretizeSymSlot_eq_of_not_dead args sSlot hNotDead with hSlot | ⟨_, hSlot⟩ <;>
                             (rw [hSlot]; exact Or.inl rfl)
-    | _ => nomatch h
+    | _ => cases h
 
 theorem symStepTermConcrete_sound
     (body : CapturedMir)
@@ -2647,7 +2647,7 @@ theorem symStepTermConcrete_sound
       cases place with
       | mk loc proj =>
         cases proj with
-        | cons _ _ => nomatch h
+        | cons _ _ => cases h
         | nil =>
           dsimp only [symStepTermConcrete] at h
           dsimp only [evalTerminator, concretizeSymState, concretizeSymMemory]
@@ -2655,14 +2655,14 @@ theorem symStepTermConcrete_sound
           cases hGet : get? st.slots loc with
           | none =>
             rw [hGet] at h
-            nomatch h
+            cases h
           | some sSlot =>
             rw [hGet] at h
             have ⟨hNotDead, hOk⟩ := symSlot_not_dead_of_match_some h
             cases hSet : set? st.slots loc (.concrete .uninit) with
             | none =>
               rw [hSet] at hOk
-              nomatch hOk
+              cases hOk
             | some slots' =>
               rw [hSet] at hOk
               injection hOk with hEq
@@ -2678,16 +2678,16 @@ theorem symStepTermConcrete_sound
       cases hOp : evalSymOperand st.slots discr st.borrows .nil body.layouts with
       | none =>
         rw [hOp] at h
-        nomatch h
+        cases h
       | some pair =>
         rw [hOp] at h
         cases pair with
         | mk sv slots' =>
           cases sv with
-          | symArg _ | symPair0 _ _ | symGuarded _ _ => nomatch h
+          | symArg _ | symPair0 _ _ | symGuarded _ _ => cases h
           | concrete v =>
             cases v with
-            | uninit | unit | ptr _ _ | aggregate _ _ => nomatch h
+            | uninit | unit | ptr _ _ | aggregate _ _ => cases h
             | scalar sc =>
               injection h with hEq
               subst hEq
@@ -2702,7 +2702,7 @@ theorem symStepTermConcrete_sound
                     | opaqueCast castTy =>
                       dsimp only [evalSymOperand] at hOp
                       cases hC : evalSymPlaceCopy st.slots ⟨loc, .opaqueCast castTy :: pTail⟩ st.borrows .nil body.layouts with
-                      | none => rw [hC] at hOp; nomatch hOp
+                      | none => rw [hC] at hOp; cases hOp
                       | some _ => exact False.elim (evalSymPlaceCopy_not_opaqueCast hC castTy rfl)
                     | _ => rfl
               unfold evalOperandWithBodyCast
@@ -2716,16 +2716,16 @@ theorem symStepTermConcrete_sound
       cases hOp : evalSymOperand st.slots cond st.borrows .nil body.layouts with
       | none =>
         rw [hOp] at h
-        nomatch h
+        cases h
       | some pair =>
         rw [hOp] at h
         cases pair with
         | mk sv slots' =>
           cases sv with
-          | symArg _ | symPair0 _ _ | symGuarded _ _ => nomatch h
+          | symArg _ | symPair0 _ _ | symGuarded _ _ => cases h
           | concrete v =>
             cases v with
-            | uninit | unit | ptr _ _ | aggregate _ _ => nomatch h
+            | uninit | unit | ptr _ _ | aggregate _ _ => cases h
             | scalar sc =>
               have hNoCast : operandIsLeadingOpaqueCastMove cond = false := by
                 cases cond with
@@ -2737,7 +2737,7 @@ theorem symStepTermConcrete_sound
                     | opaqueCast castTy =>
                       dsimp only [evalSymOperand] at hOp
                       cases hC : evalSymPlaceCopy st.slots ⟨loc, .opaqueCast castTy :: pTail⟩ st.borrows .nil body.layouts with
-                      | none => rw [hC] at hOp; nomatch hOp
+                      | none => rw [hC] at hOp; cases hOp
                       | some _ => exact False.elim (evalSymPlaceCopy_not_opaqueCast hC castTy rfl)
                     | _ => rfl
               cases expected with
@@ -2746,7 +2746,7 @@ theorem symStepTermConcrete_sound
                 cases hEqBit : Nat.beq sc.bits 0 with
                 | false =>
                   rw [hEqBit] at h
-                  nomatch h
+                  cases h
                 | true =>
                   rw [hEqBit] at h
                   injection h with hEq
@@ -2763,7 +2763,7 @@ theorem symStepTermConcrete_sound
                 cases hEqBit : Nat.beq sc.bits 1 with
                 | false =>
                   rw [hEqBit] at h
-                  nomatch h
+                  cases h
                 | true =>
                   rw [hEqBit] at h
                   injection h with hEq
@@ -2775,7 +2775,7 @@ theorem symStepTermConcrete_sound
                     (.concrete (.scalar sc)) slots' hOp]
                   dsimp only [concretizeSymReadResult]
                   rw [hEqBit]
-    | _ => nomatch h
+    | _ => cases h
 
 /-- Direct node evaluator over `MirStepNode` for bounded boolean predicate inversion. -/
 def evalMirBoolExecHoldBounded : Nat → CapturedMir → MirExecState → Prop
@@ -2896,16 +2896,16 @@ theorem symStepConcrete_sound
   cases hPhase : body.phase with
   | other _ =>
     rw [hPhase] at h
-    nomatch h
+    cases h
   | runtimePostCleanup | runtimeOptimized =>
     have hNotOther : ∀ msg, body.phase ≠ .other msg := by
-      intro msg hm; rw [hPhase] at hm; nomatch hm
+      intro msg hm; rw [hPhase] at hm; cases hm
     rw [hPhase] at h
     dsimp only at h
     cases hBb : get? body.basicBlocks st.blockIdx with
     | none =>
       rw [hBb] at h
-      nomatch h
+      cases h
     | some bb =>
       rw [hBb] at h
       dsimp only at h
@@ -2925,7 +2925,7 @@ theorem symStepConcrete_sound
         cases hLen : Nat.beq st.stmtIdx (length bb.statements) with
         | false =>
           rw [hLen] at h
-          nomatch h
+          cases h
         | true =>
           rw [hLen] at h
           dsimp only at h
@@ -2971,30 +2971,30 @@ theorem symIsReturnFalse_sound
   cases hPhase : body.phase with
   | other _ =>
     rw [hPhase] at h
-    nomatch h
+    cases h
   | runtimePostCleanup | runtimeOptimized =>
     have hNotOther : ∀ msg, body.phase ≠ .other msg := by
-      intro msg hm; rw [hPhase] at hm; nomatch hm
+      intro msg hm; rw [hPhase] at hm; cases hm
     rw [hPhase] at h
     dsimp only at h
     cases hBb : get? body.basicBlocks st.blockIdx with
     | none =>
       rw [hBb] at h
-      nomatch h
+      cases h
     | some bb =>
       rw [hBb] at h
       dsimp only at h
       cases hStmt : get? bb.statements st.stmtIdx with
       | some _ =>
         rw [hStmt] at h
-        nomatch h
+        cases h
       | none =>
         rw [hStmt] at h
         dsimp only at h
         cases hLen : Nat.beq st.stmtIdx (length bb.statements) with
         | false =>
           rw [hLen] at h
-          nomatch h
+          cases h
         | true =>
           rw [hLen] at h
           dsimp only at h
@@ -3011,35 +3011,35 @@ theorem symIsReturnFalse_sound
               cases hGet0 : get? st.slots 0 with
               | none =>
                 rw [hGet0] at h
-                nomatch h
+                cases h
               | some sSlot0 =>
                 rw [hGet0] at h hHold
                 cases sSlot0 with
-                | symArg _ | symPair0 _ _ => nomatch h
+                | symArg _ | symPair0 _ _ => cases h
                 | concrete cSlot0 =>
                   cases cSlot0 with
-                  | dead | uninit => nomatch h
+                  | dead | uninit => cases h
                   | init retVal =>
                     cases retVal with
-                    | uninit | unit | ptr _ _ | aggregate _ _ => nomatch h
+                    | uninit | unit | ptr _ _ | aggregate _ _ => cases h
                     | scalar sc =>
                       cases sc with
                       | mk bits sz =>
                         cases bits with
-                        | succ _ => nomatch h
+                        | succ _ => cases h
                         | zero =>
                           cases sz with
-                          | zero => nomatch h
+                          | zero => cases h
                           | succ sz' =>
                             cases sz' with
-                            | succ _ => nomatch h
+                            | succ _ => cases h
                             | zero =>
                               rw [hasFrameDeallocProtectorConflict.eq_1] at hHold
                               dsimp only [concretizeSymSlot, stepResultHoldBounded, evalNodeWP, MirStepNode.retNormal, mirSafePost] at hHold
                               injection hHold with hSc
                               injection hSc with hBits _
-                              nomatch hBits
-            | _ => nomatch h
+                              cases hBits
+            | _ => cases h
 
 /-- Check whether concrete symbolic execution from `st` reaches `Return` with
 `false` (`.scalar ⟨0, 1⟩`) within `fuel` steps. -/
@@ -3055,7 +3055,7 @@ theorem checkSymReturnsFalse_sound :
       checkSymReturnsFalse fuel body st = true →
       evalMirBoolHoldBounded fuel body (concretizeSymState body args st) →
       False
-  | .zero, _, _, _, hCheck, _ => nomatch hCheck
+  | .zero, _, _, _, hCheck, _ => by cases hCheck
   | .succ fuel, body, args, st, hCheck, hHold => by
     dsimp only [checkSymReturnsFalse] at hCheck
     cases hStep : symStepConcrete body st with
@@ -3287,27 +3287,27 @@ theorem symFinishPinEq_branch_ok_sound
   cases hExpSz0 : Nat.beq expectedSc.sizeBytes 0 with
   | true =>
     rw [hExpSz0] at hFin
-    nomatch hFin
+    cases hFin
   | false =>
     rw [hExpSz0] at hFin
     dsimp only at hFin
     cases hGetDst : get? slots₂ dstLoc with
     | none =>
       rw [hGetDst] at hFin
-      nomatch hFin
+      cases hFin
     | some dstSlot =>
       rw [hGetDst] at hFin
       have ⟨hNotDead, hOk⟩ := symSlot_not_dead_of_match_some hFin
       cases hSetT : set? slots₂ dstLoc (.concrete (.init (.scalar ⟨1, 1⟩))) with
       | none =>
         rw [hSetT] at hOk
-        nomatch hOk
+        cases hOk
       | some slotsTrue =>
         rw [hSetT] at hOk
         cases hSetF : set? slots₂ dstLoc (.concrete (.init (.scalar ⟨0, 1⟩))) with
         | none =>
           rw [hSetF] at hOk
-          nomatch hOk
+          cases hOk
         | some slotsFalse =>
           rw [hSetF] at hOk
           injection hOk with hTup
@@ -3370,7 +3370,7 @@ theorem symFinishPinEq_expSz0_false
   | false => rfl
   | true =>
     rw [h] at hFin
-    nomatch hFin
+    cases hFin
 
 theorem symFinishPinEq_scOut_eq
     {st : SymState}
@@ -3385,21 +3385,21 @@ theorem symFinishPinEq_scOut_eq
     scOut = expectedSc := by
   dsimp only [symFinishPinEq] at hFin
   cases hExpSz0 : Nat.beq expectedSc.sizeBytes 0 with
-  | true => rw [hExpSz0] at hFin; nomatch hFin
+  | true => rw [hExpSz0] at hFin; cases hFin
   | false =>
     rw [hExpSz0] at hFin
     dsimp only at hFin
     cases hGetDst : get? slots₂ dstLoc with
-    | none => rw [hGetDst] at hFin; nomatch hFin
+    | none => rw [hGetDst] at hFin; cases hFin
     | some dstSlot =>
       rw [hGetDst] at hFin
       have ⟨_, hOk⟩ := symSlot_not_dead_of_match_some hFin
       cases hSetT : set? slots₂ dstLoc (.concrete (.init (.scalar ⟨1, 1⟩))) with
-      | none => rw [hSetT] at hOk; nomatch hOk
+      | none => rw [hSetT] at hOk; cases hOk
       | some slotsTrue =>
         rw [hSetT] at hOk
         cases hSetF : set? slots₂ dstLoc (.concrete (.init (.scalar ⟨0, 1⟩))) with
-        | none => rw [hSetF] at hOk; nomatch hOk
+        | none => rw [hSetF] at hOk; cases hOk
         | some slotsFalse =>
           rw [hSetF] at hOk
           injection hOk with hTup
@@ -3427,21 +3427,21 @@ theorem symExtractPinEq_branch_sound
   cases hPhase : body.phase with
   | other _ =>
     rw [hPhase] at hExt
-    nomatch hExt
+    cases hExt
   | runtimePostCleanup | runtimeOptimized =>
     rw [hPhase] at hExt hHold
     dsimp only at hExt hHold
     cases hBb : get? body.basicBlocks st.blockIdx with
     | none =>
       rw [hBb] at hExt
-      nomatch hExt
+      cases hExt
     | some bb =>
       rw [hBb] at hExt hHold
       dsimp only at hExt hHold
       cases hStmt : get? bb.statements st.stmtIdx with
       | none =>
         rw [hStmt] at hExt
-        nomatch hExt
+        cases hExt
       | some stmt =>
         rw [hStmt] at hExt hHold
         dsimp only at hExt hHold
@@ -3452,7 +3452,7 @@ theorem symExtractPinEq_branch_sound
             cases dst with
             | mk dstLoc dstProj =>
               cases dstProj with
-              | cons _ _ => nomatch hExt
+              | cons _ _ => cases hExt
               | nil =>
                 cases rv with
                 | binaryOp op lhsOp rhsOp =>
@@ -3462,7 +3462,7 @@ theorem symExtractPinEq_branch_sound
                     have hPtrTy : isPtrOrUntypedOperand body.localDecls body.layouts lhsOp = false := by
                       cases h : isPtrOrUntypedOperand body.localDecls body.layouts lhsOp with
                       | false => rfl
-                      | true => rw [h] at hExt; nomatch hExt
+                      | true => rw [h] at hExt; cases hExt
                     rw [hPtrTy] at hExt
                     dsimp only at hExt
                     rw [evalStmt_assign_nil_eq] at hHold
@@ -3470,7 +3470,7 @@ theorem symExtractPinEq_branch_sound
                     cases hLhs : evalSymOperand st.slots lhsOp st.borrows body.localDecls body.layouts with
                     | none =>
                       rw [hLhs] at hExt
-                      nomatch hExt
+                      cases hExt
                     | some pair1 =>
                       rw [hLhs] at hExt
                       cases pair1 with
@@ -3479,7 +3479,7 @@ theorem symExtractPinEq_branch_sound
                         cases hRhs : evalSymOperand slots1 rhsOp st.borrows body.localDecls body.layouts with
                         | none =>
                           rw [hRhs] at hExt
-                          nomatch hExt
+                          cases hExt
                         | some pair2 =>
                           rw [hRhs] at hExt
                           cases pair2 with
@@ -3489,13 +3489,13 @@ theorem symExtractPinEq_branch_sound
                               args st.slots lhsOp st.borrows body.allocations body.layouts
                               sv1 slots1 hLhs] at hHold
                             cases sv1 with
-                            | symPair0 _ _ | symGuarded _ _ => nomatch hExt
+                            | symPair0 _ _ | symGuarded _ _ => cases hExt
                             | symArg idx0 =>
                               cases sv2 with
-                              | symArg _ | symPair0 _ _ | symGuarded _ _ => nomatch hExt
+                              | symArg _ | symPair0 _ _ | symGuarded _ _ => cases hExt
                               | concrete v2 =>
                                 cases v2 with
-                                | uninit | unit | ptr _ _ | aggregate _ _ => nomatch hExt
+                                | uninit | unit | ptr _ _ | aggregate _ _ => cases hExt
                                 | scalar sc0 =>
                                   dsimp only at hExt
                                   dsimp only [concretizeSymReadResult] at hHold
@@ -3558,10 +3558,10 @@ theorem symExtractPinEq_branch_sound
                                               exact Or.inl ⟨hArg0, hTruePair.2 (by rw [← hScEq]; exact hArg0)⟩
                             | concrete v1 =>
                               cases v1 with
-                              | uninit | unit | ptr _ _ | aggregate _ _ => nomatch hExt
+                              | uninit | unit | ptr _ _ | aggregate _ _ => cases hExt
                               | scalar sc0 =>
                                 cases sv2 with
-                                | concrete _ | symPair0 _ _ | symGuarded _ _ => nomatch hExt
+                                | concrete _ | symPair0 _ _ | symGuarded _ _ => cases hExt
                                 | symArg idx0 =>
                                   dsimp only at hExt
                                   dsimp only [concretizeSymReadResult] at hHold
@@ -3616,9 +3616,9 @@ theorem symExtractPinEq_branch_sound
                                               (Nat.eq_of_beq_eq_true hSzEq)
                                           rw [hIdxEq, hScOutEq, hScEq]
                                           exact Or.inl ⟨hArg0, hTruePair.2 (by rw [hScEq]; exact hArg0)⟩
-                  | _ => nomatch hExt
-                | _ => nomatch hExt
-          | _ => nomatch hExt
+                  | _ => cases hExt
+                | _ => cases hExt
+          | _ => cases hExt
 
 theorem symExtractPinEq_sound
     (fuel : Nat)
@@ -3661,7 +3661,7 @@ def uintTyEq : UintTy → UintTy → Bool
   | _, _ => false
 
 theorem uintTyEq_eq_true {a b : UintTy} (h : uintTyEq a b = true) : a = b := by
-  cases a <;> cases b <;> first | rfl | nomatch h
+  cases a <;> cases b <;> first | rfl | cases h
 
 /-- Check whether `k` is `.uint uKind`. -/
 def isUintRigidKind (uKind : UintTy) : RigidTy → Bool
@@ -3674,7 +3674,7 @@ theorem eq_uint_of_isUintRigidKind
     k = .uint uKind := by
   cases k with
   | uint k' => exact congrArg RigidTy.uint (uintTyEq_eq_true h)
-  | _ => nomatch h
+  | _ => cases h
 
 /-- Check whether `opt` is `.some { kind := .uint uKind, layoutIdx := _ }`. -/
 def isSomeUintKindTy (uKind : UintTy) : Option Ty → Bool
@@ -3725,7 +3725,7 @@ theorem extractValueScalarSlice0?_scalar_self
   cases sc with
   | mk bits sz =>
     cases sz with
-    | zero => nomatch hSz0
+    | zero => cases hSz0
     | succ k =>
       have hBle1 : Nat.ble 1 (.succ k) = true := rfl
       have hAdd0 : Nat.add 0 (.succ k) = .succ k := Nat.zero_add (.succ k)
@@ -3803,7 +3803,7 @@ theorem resolveStackThinPtrTargetProjWithResidual?_field_of_closureOrTupleOrAdt
   dsimp only [stripTransparentProjections, normalizeSubsliceProjections,
     normalizeAdjacentSubslices, endsWithSubslice, startsWithArrayOrSliceProj]
   cases effPointeeTyOpt with
-  | none => nomatch hEffPt
+  | none => cases hEffPt
   | some ePt =>
     cases ePt with
     | mk ek el =>
@@ -3812,7 +3812,7 @@ theorem resolveStackThinPtrTargetProjWithResidual?_field_of_closureOrTupleOrAdt
           placeTyResolved targetDecls layouts { local_ := entry.targetLocal, projection := .nil } =
             tOpt at hTarget ⊢
       cases tOpt with
-      | none => nomatch hTarget
+      | none => cases hTarget
       | some tTy =>
         cases tTy with
         | mk tk tl =>
@@ -3888,19 +3888,19 @@ theorem evalStackThinPtrTypedDerefRead_concreteFieldPtr_eq
       (placeTyResolved localDecls layouts { local_ := entry.targetLocal, projection := entry.targetProjection }) =
       .ok (.ptr fPtr 8) locals := by
   cases localDecls with
-  | nil => nomatch hCtx
+  | nil => cases hCtx
   | cons d ds =>
     cases hTProj : entry.targetProjection with
     | cons _ _ =>
       dsimp only [checkConcreteFieldPtrDerefCtx] at hCtx
       rw [hTProj] at hCtx
-      nomatch hCtx
+      cases hCtx
     | nil =>
       cases hOff : Nat.beq ptrVal.offsetBytes 0 with
       | false =>
         dsimp only [checkConcreteFieldPtrDerefCtx] at hCtx
         rw [hTProj, hOff] at hCtx
-        nomatch hCtx
+        cases hCtx
       | true =>
         have hOffEq : ptrVal.offsetBytes = 0 := Nat.eq_of_beq_eq_true hOff
         dsimp only [checkConcreteFieldPtrDerefCtx] at hCtx
@@ -3919,7 +3919,7 @@ theorem evalStackThinPtrTypedDerefRead_concreteFieldPtr_eq
           cases hU : placeTouchesUnion (d :: ds) layouts
               { local_ := entry.targetLocal, projection := .field fIdx fTy :: .nil } with
           | false => rfl
-          | true => rw [hU] at hNoUnion; nomatch hNoUnion
+          | true => rw [hU] at hNoUnion; cases hNoUnion
         have hResProj := resolveStackThinPtrTargetProjWithResidual?_field_of_closureOrTupleOrAdt
           locals (.aggregate 0 fields) entry ptrVal fIdx fTy (d :: ds) layouts
           (match placeTyResolved (d :: ds) layouts { local_ := loc, projection := .deref :: .nil } with
@@ -3932,7 +3932,7 @@ theorem evalStackThinPtrTypedDerefRead_concreteFieldPtr_eq
             placeTyResolved (d :: ds) layouts { local_ := loc, projection := .deref :: .nil } =
               ptOpt at hPt hEffPt hAlign1 hAlign2 hResProj ⊢
         cases ptOpt with
-        | none => nomatch hPt
+        | none => cases hPt
         | some pt =>
           cases pt with
           | mk pk pl =>
@@ -3952,7 +3952,7 @@ theorem evalStackThinPtrTypedDerefRead_concreteFieldPtr_eq
                     { local_ := loc, projection := .deref :: .field fIdx fTy :: .nil } =
                     accTyOpt at hAcc ⊢
               cases accTyOpt with
-              | none => nomatch hAcc
+              | none => cases hAcc
               | some rawAccTy =>
                 dsimp (config := { zetaHave := true }) only at hAcc ⊢
                 generalize hA1 :
@@ -3966,7 +3966,7 @@ theorem evalStackThinPtrTypedDerefRead_concreteFieldPtr_eq
                       dsimp (config := { zetaHave := true }) only [tyScalarBytes, intCastTargetBytes,
                         isThinPtrKind, Bool.not, Nat.beq, Bool.and, validateValueForTy?]
                       rw [hPtrSz])
-                  | _ => nomatch hAcc)
+                  | _ => cases hAcc)
 
 theorem length_encodeLittleEndianBytes :
     ∀ (n bits : Nat) (prov : Option (Nat × Nat)),
@@ -4035,19 +4035,19 @@ theorem resolveFaithfulAggregateTy?_uint_eq_none
       rcases Bool.and_eq_true_iff.1 hLayout with ⟨hNotUninhab, hVarFields⟩
       rcases Bool.and_eq_true_iff.1 hVarFields with ⟨hVar, hFields⟩
       cases isUninhabited with
-      | true => nomatch hNotUninhab
+      | true => cases hNotUninhab
       | false =>
         cases variants with
-        | empty => nomatch hVar
-        | multiple _ _ _ => nomatch hVar
+        | empty => cases hVar
+        | multiple _ _ _ => cases hVar
         | single sVar =>
           cases fieldsShape with
           | primitive =>
             dsimp only [layoutMatchesAggregateVariant]
             rw [Bool.and_false]
-          | union _ => nomatch hFields
-          | array _ _ => nomatch hFields
-          | arbitrary _ _ => nomatch hFields
+          | union _ => cases hFields
+          | array _ _ => cases hFields
+          | arbitrary _ _ => cases hFields
 
 theorem decodeSubValueAtByteOffset?_nonagg_uint_eq_none
     (localDecls : List LocalDecl)
@@ -4094,10 +4094,10 @@ theorem decodeSubValueAtByteOffset?_nonagg_uint_eq_none
       cases hB : Nat.beq (uintBytesOfKind uKind) sc.sizeBytes with
       | true =>
         rw [hB] at hSlice
-        nomatch hSlice
+        cases hSlice
       | false =>
         rw [hB] at hSlice
-        nomatch hSlice
+        cases hSlice
     | false =>
       dsimp only [encodeUntypedValueToBytes, defaultCodecFuel, encodeScalarBytes]
       cases Nat.beq sc.sizeBytes 0 with
@@ -4119,7 +4119,7 @@ theorem decodeSubValueAtByteOffset?_nonagg_uint_eq_none
       | false => rfl
       | true =>
         cases uKind <;> rfl
-  | aggregate _ _ => nomatch hNonAgg
+  | aggregate _ _ => cases hNonAgg
 
 theorem decodeSubValueAtByteOffset?_agg_uint_eq_none
     (localDecls : List LocalDecl)
@@ -4193,9 +4193,9 @@ theorem resolveSeqContainerElemByteStride_uint_eq_zero
         rcases Bool.and_eq_true_iff.1 hVarFields with ⟨_, hFields⟩
         cases fieldsShape with
         | primitive => rfl
-        | union _ => nomatch hFields
-        | array _ _ => nomatch hFields
-        | arbitrary _ _ => nomatch hFields
+        | union _ => cases hFields
+        | array _ _ => cases hFields
+        | arbitrary _ _ => cases hFields
 
 theorem resolveStackThinPtrTargetProjWithResidual?_nil_nonagg_of_uint
     (locals : List LocalSlot)
@@ -4230,7 +4230,7 @@ theorem resolveStackThinPtrTargetProjWithResidual?_nil_nonagg_of_uint
   | unit => rfl
   | scalar _ => rfl
   | ptr _ _ => rfl
-  | aggregate _ _ => nomatch hNonAgg
+  | aggregate _ _ => cases hNonAgg
 
 theorem resolveAggregateAtByteOffset?_uint_eq_none
     (layouts : LayoutTable)
@@ -4275,11 +4275,11 @@ theorem resolveAggregateAtByteOffset?_uint_eq_none
         rcases Bool.and_eq_true_iff.1 hLayout with ⟨hNotUninhab, hVarFields⟩
         rcases Bool.and_eq_true_iff.1 hVarFields with ⟨hVar, hFields⟩
         cases isUninhabited with
-        | true => nomatch hNotUninhab
+        | true => cases hNotUninhab
         | false =>
           cases variants with
-          | empty => nomatch hVar
-          | multiple _ _ _ => nomatch hVar
+          | empty => cases hVar
+          | multiple _ _ _ => cases hVar
           | single sVar =>
             cases fieldsShape with
             | primitive =>
@@ -4290,9 +4290,9 @@ theorem resolveAggregateAtByteOffset?_uint_eq_none
                   variantDiscriminants := variantDiscriminants } <;>
                 (try dsimp only) <;>
                 first | rfl | (cases isUnresolvedLayoutIdx layouts rtIdx <;> first | rfl | (cases Nat.beq varIdx sVar <;> rfl))
-            | union _ => nomatch hFields
-            | array _ _ => nomatch hFields
-            | arbitrary _ _ => nomatch hFields)
+            | union _ => cases hFields
+            | array _ _ => cases hFields
+            | arbitrary _ _ => cases hFields)
 
 theorem resolveStackThinPtrFieldOffsetProj?_nil_agg_of_uint
     (locals : List LocalSlot)
@@ -4421,12 +4421,12 @@ theorem resolveStackThinPtrTargetProjWithResidual?_nil_agg_of_uint
       | true =>
         cases f0 with
         | uninit =>
-          cases fRest <;> nomatch hHom
+          cases fRest <;> cases hHom
         | unit => rfl
         | scalar _ => rfl
         | ptr _ _ => rfl
         | aggregate _ _ =>
-          cases fRest <;> nomatch hHom
+          cases fRest <;> cases hHom
 
 /-- Static context check for a 0-offset thin-pointer dereference read `*loc`
 at unsigned integer type `uKind`. -/
@@ -4499,19 +4499,19 @@ theorem evalStackThinPtrTypedDerefRead_uint_eq
       | .some slicedSc => .ok (.scalar slicedSc) locals
       | .none => .ub := by
   cases localDecls with
-  | nil => nomatch hCtx
+  | nil => cases hCtx
   | cons d ds =>
     cases hTProj : entry.targetProjection with
     | cons _ _ =>
       dsimp only [checkCanonicalUintDerefReadCtx] at hCtx
       rw [hTProj] at hCtx
-      nomatch hCtx
+      cases hCtx
     | nil =>
       cases hOff : Nat.beq ptrVal.offsetBytes 0 with
       | false =>
         dsimp only [checkCanonicalUintDerefReadCtx] at hCtx
         rw [hTProj, hOff] at hCtx
-        nomatch hCtx
+        cases hCtx
       | true =>
         have hOffEq : ptrVal.offsetBytes = 0 := Nat.eq_of_beq_eq_true hOff
         dsimp only [checkCanonicalUintDerefReadCtx] at hCtx
@@ -4521,19 +4521,19 @@ theorem evalStackThinPtrTypedDerefRead_uint_eq
             placeTyResolved (d :: ds) layouts { local_ := loc, projection := .deref :: .nil } =
               ptOpt at hCtx ⊢
         cases ptOpt with
-        | none => nomatch hCtx
+        | none => cases hCtx
         | some pt =>
           generalize hT :
               placeTyResolved (d :: ds) layouts { local_ := entry.targetLocal, projection := .nil } =
                 tOpt at hCtx ⊢
           cases tOpt with
-          | none => nomatch hCtx
+          | none => cases hCtx
           | some targetTy =>
             generalize hSubT :
                 placeTyResolved (d :: ds) layouts { local_ := entry.targetLocal, projection := .constantIndex 0 0 false :: .nil } =
                   subTOpt at hCtx
             cases subTOpt with
-            | some _ => nomatch hCtx
+            | some _ => cases hCtx
             | none =>
               dsimp only at hCtx
               rcases Bool.and_eq_true_iff.1 hCtx with ⟨hNoUnion0, hRestA⟩
@@ -4552,7 +4552,7 @@ theorem evalStackThinPtrTypedDerefRead_uint_eq
                 cases hU : placeTouchesUnion (d :: ds) layouts
                     { local_ := entry.targetLocal, projection := .constantIndex 0 0 false :: .nil } with
                 | false => rfl
-                | true => rw [hU] at hNoUnion0; nomatch hNoUnion0
+                | true => rw [hU] at hNoUnion0; cases hNoUnion0
               generalize hE : resolveTyWithLocalDecls (d :: ds) layouts pt = effPt at hEffKind hREffKind hREffIdx hAlign1 hAlign2
               cases effPt with
               | mk ek rpIdx =>
@@ -4659,7 +4659,7 @@ theorem evalStackThinPtrTypedDerefRead_uint_eq
                           dsimp only [extractValueScalarSlice0?] at hSelf
                           rw [← hEqSz] at hSelf
                           rw [hSelf] at hSlice
-                          nomatch hSlice
+                          cases hSlice
                       rw [hOffEq, hSlice, hT,
                         decodeSubValueAtByteOffset?_nonagg_uint_eq_none
                           (d :: ds) layouts (.some { kind := .uint uKind, layoutIdx := tIdx })
@@ -4709,7 +4709,7 @@ theorem evalStackThinPtrTypedDerefRead_uint_eq
                           dsimp (config := { zetaHave := true }) only [Nat.beq]
                           cases f0 with
                           | uninit =>
-                            cases fRest <;> nomatch hHom
+                            cases fRest <;> cases hHom
                           | unit =>
                             dsimp (config := { zetaHave := true }) only [extractValueScalarSlice0?, valueContainsUninit]
                             rw [decodeSubValueAtByteOffset?_nonagg_uint_eq_none
@@ -4719,7 +4719,7 @@ theorem evalStackThinPtrTypedDerefRead_uint_eq
                             rw [decodeSubValueAtByteOffset?_nonagg_uint_eq_none
                               (d :: ds) layouts .none uKind rpIdx (.ptr p sz) hREffEq rfl rfl]
                           | aggregate _ _ =>
-                            cases fRest <;> nomatch hHom
+                            cases fRest <;> cases hHom
                           | scalar sc =>
                             dsimp (config := { zetaHave := true }) only [extractValueScalarSlice0?, valueContainsUninit]
                             rw [hHom]
@@ -4797,13 +4797,13 @@ theorem evalStackThinPtrTypedDerefRead_concreteScalar_eq
       (placeTyResolved localDecls layouts { local_ := entry.targetLocal, projection := entry.targetProjection }) =
       .ok (.scalar slicedSc) locals := by
   cases localDecls with
-  | nil => nomatch hCtx
+  | nil => cases hCtx
   | cons d ds =>
     cases hTProj : entry.targetProjection with
     | cons _ _ =>
       dsimp only [checkConcreteScalarDerefCtx] at hCtx
       rw [hTProj] at hCtx
-      nomatch hCtx
+      cases hCtx
     | nil =>
       dsimp only [checkConcreteScalarDerefCtx] at hCtx
       rw [hTProj] at hCtx
@@ -4812,7 +4812,7 @@ theorem evalStackThinPtrTypedDerefRead_concreteScalar_eq
           placeTyResolved (d :: ds) layouts { local_ := loc, projection := .deref :: .nil } =
             ptOpt at hCtx ⊢
       cases ptOpt with
-      | none => nomatch hCtx
+      | none => cases hCtx
       | some pt =>
         dsimp only at hCtx
         unfold evalStackThinPtrTypedDerefRead
@@ -4828,28 +4828,28 @@ theorem evalStackThinPtrTypedDerefRead_concreteScalar_eq
               (checkTargetPlaceAlign (d :: ds) layouts (.some (resolveTyWithLocalDecls (d :: ds) layouts pt)) entry ptrVal .none) with
         | false =>
           rw [hAlign] at hCtx
-          nomatch hCtx
+          cases hCtx
         | true =>
           rw [hAlign] at hCtx
           dsimp only at hCtx ⊢
           cases hReqB : tyScalarBytes (resolveTyWithLocalDecls (d :: ds) layouts pt) with
           | none =>
             rw [hReqB] at hCtx
-            nomatch hCtx
+            cases hCtx
           | some reqBytes =>
             rw [hReqB] at hCtx
             dsimp only [readProjectedForLocal, placeTouchesUnion, readProjectedValue] at hCtx ⊢
             cases hSlice : extractScalarSlice? sc ptrVal.offsetBytes reqBytes with
             | none =>
               rw [hSlice] at hCtx
-              nomatch hCtx
+              cases hCtx
             | some sSc =>
               rw [hSlice] at hCtx
               dsimp only at hCtx ⊢
               cases hVal : validateValueForTy? layouts (.some (resolveTyWithLocalDecls (d :: ds) layouts pt)) (.scalar sSc) with
               | false =>
                 rw [hVal] at hCtx
-                nomatch hCtx
+                cases hCtx
               | true =>
                 rw [hVal] at hCtx
                 injection hCtx with hEq
@@ -4915,8 +4915,8 @@ theorem symValidateLoadedValue_of_isNonBoolNonCharOperandTy
     cases ty with
     | mk kind layoutIdx =>
       cases kind with
-      | bool => nomatch h
-      | char => nomatch h
+      | bool => cases h
+      | char => cases h
       | _ => rfl
 
 theorem evalOperand_copy_deref_of_ptr
@@ -4964,7 +4964,7 @@ theorem evalOperand_copy_deref_of_ptr
   cases hPerm : entry.perm with
   | disabled =>
     rw [hPerm] at hNotDis
-    nomatch hNotDis
+    cases hNotDis
   | cell | reservedIM | reservedFrz _ | unique | frozen =>
     dsimp only
     rw [activeFrameSlot?_nil, hTarget]
@@ -5039,13 +5039,13 @@ theorem evalRvalue_use_copy_deref_ok_of_ptr
           dsimp only at hValid
           cases loadedVal with
           | scalar sc => exact hValid
-          | uninit | unit | ptr _ _ | aggregate _ _ => nomatch hValid
+          | uninit | unit | ptr _ _ | aggregate _ _ => cases hValid
         | char =>
           rw [hTy] at hValid
           dsimp only at hValid
           cases loadedVal with
           | scalar sc => exact hValid
-          | uninit | unit | ptr _ _ | aggregate _ _ => nomatch hValid
+          | uninit | unit | ptr _ _ | aggregate _ _ => cases hValid
         | _ => rfl
   rw [hVal]
   dsimp only
@@ -5107,7 +5107,7 @@ theorem list_get?_set_self {α : Type} :
     ∀ (xs : List α) (i : Nat) (a : α),
       i < xs.length →
       get? (xs.set i a) i = .some a
-  | .nil, _, _, h => nomatch h
+  | .nil, _, _, h => by cases h
   | _ :: _, .zero, _, _ => rfl
   | _ :: rest, .succ i, a, h => list_get?_set_self rest i a (Nat.lt_of_succ_lt_succ h)
 
@@ -5129,7 +5129,7 @@ theorem set?_eq_some_set_of_set?_some {α : Type}
     split
     · exact ⟨hLt, Eq.symm hYs, rfl⟩
     · next hNot => exact absurd hLt hNot
-  · nomatch h
+  · cases h
 
 theorem extractScalarSlice?_sizeBytes
     (s : ScalarInt)
@@ -5141,7 +5141,7 @@ theorem extractScalarSlice?_sizeBytes
   cases hBle : Bool.and (Nat.ble 1 targetBytes) (Nat.ble (Nat.add byteOffset targetBytes) s.sizeBytes) with
   | false =>
     rw [hBle] at h
-    nomatch h
+    cases h
   | true =>
     rw [hBle] at h
     dsimp only at h
@@ -5165,24 +5165,24 @@ theorem extractValueScalarSlice0?_sizeBytes
     (h : extractValueScalarSlice0? v targetBytes = .some sc) :
     sc.sizeBytes = targetBytes := by
   cases v with
-  | uninit | unit | ptr _ _ => nomatch h
+  | uninit | unit | ptr _ _ => cases h
   | scalar s =>
     exact extractScalarSlice?_sizeBytes s 0 targetBytes sc h
   | aggregate varIdx fields =>
     cases varIdx with
-    | succ _ => nomatch h
+    | succ _ => cases h
     | zero =>
       cases fields with
-      | nil => nomatch h
+      | nil => cases h
       | cons f0 fRest =>
         cases f0 with
-        | uninit | unit | ptr _ _ | aggregate _ _ => nomatch h
+        | uninit | unit | ptr _ _ | aggregate _ _ => cases h
         | scalar s =>
           dsimp only [extractValueScalarSlice0?] at h
           cases hHom : isHomogeneousUntypedFields (.scalar s :: fRest) with
           | false =>
             rw [hHom] at h
-            nomatch h
+            cases h
           | true =>
             rw [hHom] at h
             exact extractScalarSlice?_sizeBytes s 0 targetBytes sc h
@@ -5277,7 +5277,7 @@ theorem symStepStmtConcreteDeref_sound
   cases hDecls : body.localDecls with
   | nil =>
     rw [hDecls] at h
-    nomatch h
+    cases h
   | cons d ds =>
     rw [hDecls] at h
     cases stmt with
@@ -5287,7 +5287,7 @@ theorem symStepStmtConcreteDeref_sound
         cases dst with
         | mk dstLoc dstProj =>
           cases dstProj with
-          | cons _ _ => nomatch h
+          | cons _ _ => cases h
           | nil =>
             cases rv with
             | use op =>
@@ -5296,33 +5296,33 @@ theorem symStepStmtConcreteDeref_sound
                 cases p with
                 | mk ptrLoc proj =>
                   cases proj with
-                  | nil => nomatch h
+                  | nil => cases h
                   | cons pHead restProj =>
                     cases pHead with
                     | deref =>
                       dsimp only at h
                       rw [← hDecls] at h
                       cases hPtr : get? st.slots ptrLoc with
-                      | none => rw [hPtr] at h; nomatch h
+                      | none => rw [hPtr] at h; cases h
                       | some ptrSlot =>
                         rw [hPtr] at h
                         cases ptrSlot with
-                        | symArg _ | symPair0 _ _ => nomatch h
+                        | symArg _ | symPair0 _ _ => cases h
                         | concrete cPtrSlot =>
                           cases cPtrSlot with
-                          | dead | uninit => nomatch h
+                          | dead | uninit => cases h
                           | init ptrRootVal =>
                             cases ptrRootVal with
-                            | uninit | unit | scalar _ | aggregate _ _ => nomatch h
+                            | uninit | unit | scalar _ | aggregate _ _ => cases h
                             | ptr ptrVal ptrSz =>
                               dsimp only at h
                               cases hBorrow : lookupBorrow st.borrows ptrVal.tag with
-                              | none => rw [hBorrow] at h; nomatch h
+                              | none => rw [hBorrow] at h; cases h
                               | some entry =>
                                 rw [hBorrow] at h
                                 dsimp only at h
                                 cases hDis : treeBorrowPermIsDisabled entry.perm with
-                                | true => rw [hDis] at h; nomatch h
+                                | true => rw [hDis] at h; cases h
                                 | false =>
                                   rw [hDis] at h
                                   dsimp only at h
@@ -5353,21 +5353,21 @@ theorem symStepStmtConcreteDeref_sound
                                     cases restProj with
                                     | nil =>
                                       cases hTSlot : get? st.slots entry.targetLocal with
-                                      | none => rw [hTSlot] at h; nomatch h
+                                      | none => rw [hTSlot] at h; cases h
                                       | some tSlot =>
                                         rw [hTSlot] at h
                                         cases tSlot with
-                                        | symArg _ | symPair0 _ _ => nomatch h
+                                        | symArg _ | symPair0 _ _ => cases h
                                         | concrete cTSlot =>
                                           cases cTSlot with
-                                          | dead | uninit => nomatch h
+                                          | dead | uninit => cases h
                                           | init tVal =>
                                             cases tVal with
-                                            | uninit | unit | ptr _ _ | aggregate _ _ => nomatch h
+                                            | uninit | unit | ptr _ _ | aggregate _ _ => cases h
                                             | scalar sc =>
                                               dsimp only at h ⊢
                                               cases hCtx : checkConcreteScalarDerefCtx body.localDecls body.layouts ptrLoc entry ptrVal sc with
-                                              | none => rw [hCtx] at h; nomatch h
+                                              | none => rw [hCtx] at h; cases h
                                               | some slicedSc =>
                                                 refine ⟨.scalar slicedSc, rfl, ?_⟩
                                                 have hTarget :
@@ -5386,48 +5386,48 @@ theorem symStepStmtConcreteDeref_sound
                                       cases rHead with
                                       | field fIdx fTy =>
                                         cases rTail with
-                                        | cons _ _ => nomatch h
+                                        | cons _ _ => cases h
                                         | nil =>
                                           cases hTSlot : get? st.slots entry.targetLocal with
-                                          | none => rw [hTSlot] at h; nomatch h
+                                          | none => rw [hTSlot] at h; cases h
                                           | some tSlot =>
                                             rw [hTSlot] at h
                                             cases tSlot with
-                                            | symArg _ | symPair0 _ _ => nomatch h
+                                            | symArg _ | symPair0 _ _ => cases h
                                             | concrete cTSlot =>
                                               cases cTSlot with
-                                              | dead | uninit => nomatch h
+                                              | dead | uninit => cases h
                                               | init tVal =>
                                                 cases tVal with
-                                                | uninit | unit | scalar _ | ptr _ _ => nomatch h
+                                                | uninit | unit | scalar _ | ptr _ _ => cases h
                                                 | aggregate varIdx fields =>
                                                   cases varIdx with
-                                                  | succ _ => nomatch h
+                                                  | succ _ => cases h
                                                   | zero =>
                                                     dsimp only at h ⊢
                                                     cases hField : get? fields fIdx with
-                                                    | none => rw [hField] at h; nomatch h
+                                                    | none => rw [hField] at h; cases h
                                                     | some fVal =>
                                                       rw [hField] at h
                                                       dsimp only at h ⊢
                                                       cases hPtr8 : isPtr8Value fVal with
-                                                      | none => rw [hPtr8] at h; nomatch h
+                                                      | none => rw [hPtr8] at h; cases h
                                                       | some fPtr =>
                                                         rw [hPtr8] at h
                                                         have hFValEq : fVal = .ptr fPtr 8 := by
                                                           cases fVal with
-                                                          | uninit | unit | scalar _ | aggregate _ _ => nomatch hPtr8
+                                                          | uninit | unit | scalar _ | aggregate _ _ => cases hPtr8
                                                           | ptr p sz =>
                                                             dsimp only [isPtr8Value] at hPtr8
                                                             cases hSz8 : Nat.beq sz 8 with
-                                                            | false => rw [hSz8] at hPtr8; nomatch hPtr8
+                                                            | false => rw [hSz8] at hPtr8; cases hPtr8
                                                             | true =>
                                                               rw [hSz8] at hPtr8
                                                               injection hPtr8 with hp
                                                               rw [hp, Nat.eq_of_beq_eq_true hSz8]
                                                         rw [hFValEq] at hField
                                                         cases hCtx : checkConcreteFieldPtrDerefCtx body.localDecls body.layouts ptrLoc fIdx fTy entry ptrVal with
-                                                        | false => rw [hCtx] at h; nomatch h
+                                                        | false => rw [hCtx] at h; cases h
                                                         | true =>
                                                           refine ⟨.ptr fPtr 8, rfl, ?_⟩
                                                           have hTarget :
@@ -5442,26 +5442,26 @@ theorem symStepStmtConcreteDeref_sound
                                                           exact evalStackThinPtrTypedDerefRead_concreteFieldPtr_eq
                                                             (concretizeSymSlots args st.slots) (d :: ds) body.layouts
                                                             ptrLoc fIdx fTy entry ptrVal fields fPtr hCtx hField
-                                      | _ => nomatch h
+                                      | _ => cases h
                                   rcases hLoaded with ⟨loadedVal, hLOpt, hOp⟩
                                   rw [hLOpt] at h
                                   dsimp only at h
                                   cases hValid : symValidateLoadedValue body.layouts body.localDecls (.copy { local_ := ptrLoc, projection := .deref :: restProj }) (.concrete loadedVal) with
-                                  | false => rw [hValid] at h; nomatch h
+                                  | false => rw [hValid] at h; cases h
                                   | true =>
                                     rw [hValid] at h
                                     cases hUB : symOperandReadTreeUB st.slots (.copy { local_ := ptrLoc, projection := .deref :: restProj }) st.borrows .nil with
-                                    | true => rw [hUB] at h; nomatch h
+                                    | true => rw [hUB] at h; cases h
                                     | false =>
                                       rw [hUB] at h
                                       dsimp only at h
                                       cases hDst : get? st.slots dstLoc with
-                                      | none => rw [hDst] at h; nomatch h
+                                      | none => rw [hDst] at h; cases h
                                       | some dstSlot =>
                                         rw [hDst] at h
                                         have ⟨hNotDead, hOk⟩ := symSlot_not_dead_of_match_some h
                                         cases hSet : set? st.slots dstLoc (.concrete (.init loadedVal)) with
-                                        | none => rw [hSet] at hOk; nomatch hOk
+                                        | none => rw [hSet] at hOk; cases hOk
                                         | some slots₂ =>
                                           rw [hSet] at hOk
                                           injection hOk with hSt'
@@ -5475,10 +5475,10 @@ theorem symStepStmtConcreteDeref_sound
                                             body args st dstLoc loadedVal
                                             (freezeSymOperandReadBorrows st.slots (.copy { local_ := ptrLoc, projection := .deref :: restProj }) st.borrows .nil)
                                             dstSlot slots₂ hDst hNotDead hSet
-                    | _ => nomatch h
-              | _ => nomatch h
-            | _ => nomatch h
-      | _ => nomatch h
+                    | _ => cases h
+              | _ => cases h
+            | _ => cases h
+      | _ => cases h
 
 theorem symStepConcreteDeref_stepMirFn_eq
     (body : CapturedMir)
@@ -5489,19 +5489,19 @@ theorem symStepConcreteDeref_stepMirFn_eq
       MirStepNode.step (concretizeSymState body args st') := by
   dsimp only [symStepConcreteDeref] at h
   cases hPhase : body.phase with
-  | other _ => rw [hPhase] at h; nomatch h
+  | other _ => rw [hPhase] at h; cases h
   | runtimePostCleanup | runtimeOptimized =>
     have hNotOther : ∀ msg, body.phase ≠ .other msg := by
-      intro msg hm; rw [hPhase] at hm; nomatch hm
+      intro msg hm; rw [hPhase] at hm; cases hm
     rw [hPhase] at h
     dsimp only at h
     cases hBb : get? body.basicBlocks st.blockIdx with
-    | none => rw [hBb] at h; nomatch h
+    | none => rw [hBb] at h; cases h
     | some bb =>
       rw [hBb] at h
       dsimp only at h
       cases hStmt : get? bb.statements st.stmtIdx with
-      | none => rw [hStmt] at h; nomatch h
+      | none => rw [hStmt] at h; cases h
       | some stmt =>
         rw [hStmt] at h
         rw [stepMirFn_concretize_stmt body args st bb stmt hNotOther hBb hStmt]
@@ -5555,7 +5555,7 @@ theorem checkSymReturnsFalseExt_sound :
       checkSymReturnsFalseExt fuel body st = true →
       evalMirBoolHoldBounded fuel body (concretizeSymState body args st) →
       False
-  | .zero, _, _, _, hCheck, _ => nomatch hCheck
+  | .zero, _, _, _, hCheck, _ => by cases hCheck
   | .succ fuel, body, args, st, hCheck, hHold => by
     dsimp only [checkSymReturnsFalseExt] at hCheck
     cases hStep : symStepConcreteExt body st with
@@ -5644,7 +5644,7 @@ theorem symMatchDerefSymArgLoad_evalStmt
           | .none => MirStepNode.fail .ub := by
   dsimp only [symMatchDerefSymArgLoad] at hMatch
   cases hDecls : body.localDecls with
-  | nil => rw [hDecls] at hMatch; nomatch hMatch
+  | nil => rw [hDecls] at hMatch; cases hMatch
   | cons d ds =>
     rw [hDecls] at hMatch
     cases stmt with
@@ -5654,7 +5654,7 @@ theorem symMatchDerefSymArgLoad_evalStmt
         cases dst with
         | mk dLoc dProj =>
           cases dProj with
-          | cons _ _ => nomatch hMatch
+          | cons _ _ => cases hMatch
           | nil =>
             cases rv with
             | use op =>
@@ -5663,49 +5663,49 @@ theorem symMatchDerefSymArgLoad_evalStmt
                 cases p with
                 | mk ptrLoc proj =>
                   cases proj with
-                  | nil => nomatch hMatch
+                  | nil => cases hMatch
                   | cons pHead pTail =>
                     cases pHead with
                     | deref =>
                       cases pTail with
-                      | cons _ _ => nomatch hMatch
+                      | cons _ _ => cases hMatch
                       | nil =>
                         dsimp only at hMatch
                         rw [← hDecls] at hMatch
                         cases hPtr : get? st.slots ptrLoc with
-                        | none => rw [hPtr] at hMatch; nomatch hMatch
+                        | none => rw [hPtr] at hMatch; cases hMatch
                         | some ptrSlot =>
                           rw [hPtr] at hMatch
                           cases ptrSlot with
-                          | symArg _ | symPair0 _ _ => nomatch hMatch
+                          | symArg _ | symPair0 _ _ => cases hMatch
                           | concrete cPtrSlot =>
                             cases cPtrSlot with
-                            | dead | uninit => nomatch hMatch
+                            | dead | uninit => cases hMatch
                             | init ptrRootVal =>
                               cases ptrRootVal with
-                              | uninit | unit | scalar _ | aggregate _ _ => nomatch hMatch
+                              | uninit | unit | scalar _ | aggregate _ _ => cases hMatch
                               | ptr ptrVal ptrSz =>
                                 dsimp only at hMatch
                                 cases hBorrow : lookupBorrow st.borrows ptrVal.tag with
-                                | none => rw [hBorrow] at hMatch; nomatch hMatch
+                                | none => rw [hBorrow] at hMatch; cases hMatch
                                 | some entry =>
                                   rw [hBorrow] at hMatch
                                   dsimp only at hMatch
                                   cases hDis : treeBorrowPermIsDisabled entry.perm with
-                                  | true => rw [hDis] at hMatch; nomatch hMatch
+                                  | true => rw [hDis] at hMatch; cases hMatch
                                   | false =>
                                     rw [hDis] at hMatch
                                     dsimp only at hMatch
                                     cases hTSlot : get? st.slots entry.targetLocal with
-                                    | none => rw [hTSlot] at hMatch; nomatch hMatch
+                                    | none => rw [hTSlot] at hMatch; cases hMatch
                                     | some tSlot =>
                                       rw [hTSlot] at hMatch
                                       cases tSlot with
-                                      | concrete _ | symPair0 _ _ => nomatch hMatch
+                                      | concrete _ | symPair0 _ _ => cases hMatch
                                       | symArg slotIdx =>
                                         dsimp only at hMatch
                                         cases hPTy : placeTyResolved body.localDecls body.layouts { local_ := ptrLoc, projection := .deref :: .nil } with
-                                        | none => rw [hPTy] at hMatch; nomatch hMatch
+                                        | none => rw [hPTy] at hMatch; cases hMatch
                                         | some pTy =>
                                           rw [hPTy] at hMatch
                                           cases pTy with
@@ -5714,20 +5714,20 @@ theorem symMatchDerefSymArgLoad_evalStmt
                                             | uint uK =>
                                               dsimp only at hMatch
                                               cases hCtx : checkCanonicalUintDerefReadCtx body.localDecls body.layouts ptrLoc uK entry ptrVal with
-                                              | false => rw [hCtx] at hMatch; nomatch hMatch
+                                              | false => rw [hCtx] at hMatch; cases hMatch
                                               | true =>
                                                 rw [hCtx] at hMatch
                                                 cases hNonBool : isNonBoolNonCharOperandTy (operandTy body.localDecls body.layouts (.copy { local_ := ptrLoc, projection := .deref :: .nil })) with
-                                                | false => rw [hNonBool] at hMatch; nomatch hMatch
+                                                | false => rw [hNonBool] at hMatch; cases hMatch
                                                 | true =>
                                                   rw [hNonBool] at hMatch
                                                   cases hUB : symOperandReadTreeUB st.slots (.copy { local_ := ptrLoc, projection := .deref :: .nil }) st.borrows .nil with
-                                                  | true => rw [hUB] at hMatch; nomatch hMatch
+                                                  | true => rw [hUB] at hMatch; cases hMatch
                                                   | false =>
                                                     rw [hUB] at hMatch
                                                     dsimp only at hMatch
                                                     cases hDst : get? st.slots dLoc with
-                                                    | none => rw [hDst] at hMatch; nomatch hMatch
+                                                    | none => rw [hDst] at hMatch; cases hMatch
                                                     | some dstSlot =>
                                                       rw [hDst] at hMatch
                                                       have ⟨hNotDead, hOk⟩ := symSlot_not_dead_of_match_some hMatch
@@ -5816,11 +5816,11 @@ theorem symMatchDerefSymArgLoad_evalStmt
                                                               (rw [hSlot]
                                                                dsimp only
                                                                rw [set?_concretizeSymSlots_concrete args (.init (.scalar actualSc)) st.slots dLoc, hSet])
-                                            | _ => nomatch hMatch
-                    | _ => nomatch hMatch
-              | _ => nomatch hMatch
-            | _ => nomatch hMatch
-      | _ => nomatch hMatch
+                                            | _ => cases hMatch
+                    | _ => cases hMatch
+              | _ => cases hMatch
+            | _ => cases hMatch
+      | _ => cases hMatch
 
 def symStepDerefLoadSlice
     (body : CapturedMir)
@@ -5930,38 +5930,38 @@ theorem symStepDerefSymArg_stepMirFn_eq
       MirStepNode.step (concretizeSymState body args st') := by
   dsimp only [symStepDerefSymArg] at h
   cases hPhase : body.phase with
-  | other _ => rw [hPhase] at h; nomatch h
+  | other _ => rw [hPhase] at h; cases h
   | runtimePostCleanup | runtimeOptimized =>
     have hNotOther : ∀ msg, body.phase ≠ .other msg := by
-      intro msg hm; rw [hPhase] at hm; nomatch hm
+      intro msg hm; rw [hPhase] at hm; cases hm
     rw [hPhase] at h
     dsimp only at h
     cases hBb : get? body.basicBlocks st.blockIdx with
-    | none => rw [hBb] at h; nomatch h
+    | none => rw [hBb] at h; cases h
     | some bb =>
       rw [hBb] at h
       dsimp only at h
       cases hStmt : get? bb.statements st.stmtIdx with
-      | none => rw [hStmt] at h; nomatch h
+      | none => rw [hStmt] at h; cases h
       | some stmt =>
         rw [hStmt] at h
         dsimp only at h
         cases hMatch : symMatchDerefSymArgLoad body st stmt with
-        | none => rw [hMatch] at h; nomatch h
+        | none => rw [hMatch] at h; cases h
         | some tup =>
           rw [hMatch] at h
           rcases tup with ⟨idx, uKind, dstLoc, borrows₂⟩
           dsimp only at h
           cases hIdx : Nat.beq idx expectedIdx with
-          | false => rw [hIdx] at h; nomatch h
+          | false => rw [hIdx] at h; cases h
           | true =>
             rw [hIdx] at h
             cases hKindSz : Nat.beq (uintBytesOfKind uKind) expectedSz with
-            | false => rw [hKindSz] at h; nomatch h
+            | false => rw [hKindSz] at h; cases h
             | true =>
               rw [hKindSz] at h
               cases hSet : set? st.slots dstLoc (.symArg expectedIdx) with
-              | none => rw [hSet] at h; nomatch h
+              | none => rw [hSet] at h; cases h
               | some slots₂ =>
                 rw [hSet] at h
                 injection h with hSt'
@@ -6080,28 +6080,28 @@ theorem symExtractDerefSlicePinEq_branch_sound
   dsimp only [symExtractDerefSlicePinEq] at hExt
   change stepResultHoldBounded (.succ fuel) body (stepMirFn body (concretizeSymState body args st)) at hHold
   cases hPhase : body.phase with
-  | other _ => rw [hPhase] at hExt; nomatch hExt
+  | other _ => rw [hPhase] at hExt; cases hExt
   | runtimePostCleanup | runtimeOptimized =>
     have hNotOther : ∀ msg, body.phase ≠ .other msg := by
-      intro msg hm; rw [hPhase] at hm; nomatch hm
+      intro msg hm; rw [hPhase] at hm; cases hm
     rw [hPhase] at hExt
     dsimp only at hExt
     cases hBb : get? body.basicBlocks st.blockIdx with
-    | none => rw [hBb] at hExt; nomatch hExt
+    | none => rw [hBb] at hExt; cases hExt
     | some bb =>
       rw [hBb] at hExt
       dsimp only at hExt
       cases hStmt1 : get? bb.statements st.stmtIdx with
-      | none => rw [hStmt1] at hExt; nomatch hExt
+      | none => rw [hStmt1] at hExt; cases hExt
       | some stmt1 =>
         rw [hStmt1] at hExt
         cases hStmt2 : get? bb.statements (Nat.add st.stmtIdx 1) with
-        | none => rw [hStmt2] at hExt; nomatch hExt
+        | none => rw [hStmt2] at hExt; cases hExt
         | some stmt2 =>
           rw [hStmt2] at hExt
           dsimp only at hExt
           cases hMatch1 : symMatchDerefSymArgLoad body st stmt1 with
-          | none => rw [hMatch1] at hExt; nomatch hExt
+          | none => rw [hMatch1] at hExt; cases hExt
           | some tup1 =>
             rw [hMatch1] at hExt
             rcases tup1 with ⟨idx0, uKind, tmpLoc, borrows₁⟩
@@ -6112,7 +6112,7 @@ theorem symExtractDerefSlicePinEq_branch_sound
                 cases dst2 with
                 | mk eqDstLoc eqDstProj =>
                   cases eqDstProj with
-                  | cons _ _ => nomatch hExt
+                  | cons _ _ => cases hExt
                   | nil =>
                     cases rv2 with
                     | binaryOp op2 lhsOp2 rhsOp2 =>
@@ -6123,7 +6123,7 @@ theorem symExtractDerefSlicePinEq_branch_sound
                           cases mp with
                           | mk tmpLoc2 mpProj =>
                             cases mpProj with
-                            | cons _ _ => nomatch hExt
+                            | cons _ _ => cases hExt
                             | nil =>
                               cases rhsOp2 with
                               | constant c2 =>
@@ -6135,37 +6135,37 @@ theorem symExtractDerefSlicePinEq_branch_sound
                                     | int sc0 =>
                                       dsimp only at hExt
                                       cases hTmpEq : Nat.beq tmpLoc tmpLoc2 with
-                                      | false => rw [hTmpEq] at hExt; nomatch hExt
+                                      | false => rw [hTmpEq] at hExt; cases hExt
                                       | true =>
                                         rw [hTmpEq] at hExt
                                         cases hKindSz : Nat.beq (uintBytesOfKind uKind) sc0.sizeBytes with
-                                        | false => rw [hKindSz] at hExt; nomatch hExt
+                                        | false => rw [hKindSz] at hExt; cases hExt
                                         | true =>
                                           rw [hKindSz] at hExt
                                           cases hSz0 : Nat.beq sc0.sizeBytes 0 with
-                                          | true => rw [hSz0] at hExt; nomatch hExt
+                                          | true => rw [hSz0] at hExt; cases hExt
                                           | false =>
                                             rw [hSz0] at hExt
                                             cases hPtrOp : isPtrOrUntypedOperand body.localDecls body.layouts (.move ⟨tmpLoc, .nil⟩) with
-                                            | true => rw [hPtrOp] at hExt; nomatch hExt
+                                            | true => rw [hPtrOp] at hExt; cases hExt
                                             | false =>
                                               rw [hPtrOp] at hExt
                                               cases hSetMove : set? st.slots tmpLoc (.concrete .uninit) with
-                                              | none => rw [hSetMove] at hExt; nomatch hExt
+                                              | none => rw [hSetMove] at hExt; cases hExt
                                               | some slotsAfterMove =>
                                                 rw [hSetMove] at hExt
                                                 dsimp only at hExt
                                                 cases hGetEqDst : get? slotsAfterMove eqDstLoc with
-                                                | none => rw [hGetEqDst] at hExt; nomatch hExt
+                                                | none => rw [hGetEqDst] at hExt; cases hExt
                                                 | some eqDstSlot =>
                                                   rw [hGetEqDst] at hExt
                                                   have ⟨hEqNotDead, hOk⟩ := symSlot_not_dead_of_match_some hExt
                                                   cases hSetT : set? slotsAfterMove eqDstLoc (.concrete (.init (.scalar ⟨1, 1⟩))) with
-                                                  | none => rw [hSetT] at hOk; nomatch hOk
+                                                  | none => rw [hSetT] at hOk; cases hOk
                                                   | some slotsTrue =>
                                                     rw [hSetT] at hOk
                                                     cases hSetF : set? slotsAfterMove eqDstLoc (.concrete (.init (.scalar ⟨0, 1⟩))) with
-                                                    | none => rw [hSetF] at hOk; nomatch hOk
+                                                    | none => rw [hSetF] at hOk; cases hOk
                                                     | some slotsFalse =>
                                                       rw [hSetF] at hOk
                                                       injection hOk with hTup
@@ -6274,13 +6274,13 @@ theorem symExtractDerefSlicePinEq_branch_sound
                                                               Nat.eq_of_beq_eq_true hKindSz
                                                             rw [hKindSzEq, hScEq'] at hSlice
                                                             exact Or.inl ⟨⟨v, rfl, hSlice⟩, hHold⟩
-                                    | ptr _ _ => nomatch hExt
-                                  | _ => nomatch hExt
-                              | _ => nomatch hExt
-                        | _ => nomatch hExt
-                      | _ => nomatch hExt
-                    | _ => nomatch hExt
-              | _ => nomatch hExt
+                                    | ptr _ _ => cases hExt
+                                  | _ => cases hExt
+                              | _ => cases hExt
+                        | _ => cases hExt
+                      | _ => cases hExt
+                    | _ => cases hExt
+              | _ => cases hExt
 
 theorem symExtractDerefSlicePinEq_sound
     (fuel : Nat)
@@ -6329,7 +6329,7 @@ theorem allScalarPinsHold_of_removeScalarPin
       removeScalarPin idx sc pins = .some pins' →
       AllScalarPinsHold args pins' →
       AllScalarPinsHold args pins
-  | .nil, _, hRem, _ => nomatch hRem
+  | .nil, _, hRem, _ => by cases hRem
   | (i, s) :: rest, pins', hRem, hRestHold => by
     dsimp only [removeScalarPin] at hRem
     cases hEqIdx : Nat.beq i idx with
@@ -6357,7 +6357,7 @@ theorem allScalarPinsHold_of_removeScalarPin
           cases hRec : removeScalarPin idx sc rest with
           | none =>
             rw [hRec] at hRem
-            nomatch hRem
+            cases hRem
           | some rest' =>
             rw [hRec] at hRem
             injection hRem with hPins
@@ -6369,7 +6369,7 @@ theorem allScalarPinsHold_of_removeScalarPin
         cases hRec : removeScalarPin idx sc rest with
         | none =>
           rw [hRec] at hRem
-          nomatch hRem
+          cases hRem
         | some rest' =>
           rw [hRec] at hRem
           injection hRem with hPins
@@ -6381,7 +6381,7 @@ theorem allScalarPinsHold_of_removeScalarPin
       cases hRec : removeScalarPin idx sc rest with
       | none =>
         rw [hRec] at hRem
-        nomatch hRem
+        cases hRem
       | some rest' =>
         rw [hRec] at hRem
         injection hRem with hPins
@@ -6417,7 +6417,7 @@ theorem checkSymPinsLoopDirect_sound :
       evalMirBoolHoldBounded fuel body (concretizeSymState body args st) →
       AllScalarPinsHold args pins
   | _, _, _, _, .nil, _, _ => True.intro
-  | .zero, _, _, _, _ :: _, hCheck, _ => nomatch hCheck
+  | .zero, _, _, _, _ :: _, hCheck, _ => by cases hCheck
   | .succ fuel, body, args, st, p :: ps, hCheck, hHold => by
     dsimp only [checkSymPinsLoopDirect] at hCheck
     cases hStep : symStepConcrete body st with
@@ -6432,7 +6432,7 @@ theorem checkSymPinsLoopDirect_sound :
       cases hExt : symExtractPinEq body st with
       | none =>
         rw [hExt] at hCheck
-        nomatch hCheck
+        cases hCheck
       | some tup =>
         rw [hExt] at hCheck
         cases tup with
@@ -6445,7 +6445,7 @@ theorem checkSymPinsLoopDirect_sound :
               cases hFalse : checkSymReturnsFalse fuel body stFalse with
               | false =>
                 rw [hFalse] at hCheck
-                nomatch hCheck
+                cases hCheck
               | true =>
                 rw [hFalse] at hCheck
                 dsimp only at hCheck
@@ -6481,8 +6481,8 @@ theorem args_eq_mapScalarValues_of_pins
       AllScalarPinsHold args (zipIdxScalars idx expected) →
       remArgs = mapScalarValues expected
   | .nil, .nil, _, _, _, _ => rfl
-  | .nil, _ :: _, _, _, hLen, _ => nomatch hLen
-  | _ :: _, .nil, _, _, hLen, _ => nomatch hLen
+  | .nil, _ :: _, _, _, hLen, _ => by cases hLen
+  | _ :: _, .nil, _, _, hLen, _ => by cases hLen
   | sc :: restSc, v :: restArgs, idx, hDrop, hLen, ⟨hPin, hRestPins⟩ => by
     rw [get?_eq_head_dropValues args idx, hDrop] at hPin
     injection hPin with hV
@@ -6525,7 +6525,7 @@ theorem checkMirRequiresPinsScalarsDirect_sound
   cases hArgEq : Nat.beq specBody.argCount (length expectedScalars) with
   | false =>
     rw [hArgEq] at h_check
-    nomatch h_check
+    cases h_check
   | true =>
     rw [hArgEq] at h_check
     dsimp only [Bool.and] at h_check
@@ -6558,7 +6558,7 @@ theorem allScalarSlicePinsHold_of_removeScalarPin
       removeScalarPin idx sc pins = .some pins' →
       AllScalarSlicePinsHold args pins' →
       AllScalarSlicePinsHold args pins
-  | .nil, _, hRem, _ => nomatch hRem
+  | .nil, _, hRem, _ => by cases hRem
   | (i, s) :: rest, pins', hRem, hRestHold => by
     dsimp only [removeScalarPin] at hRem
     cases hEqIdx : Nat.beq i idx with
@@ -6584,7 +6584,7 @@ theorem allScalarSlicePinsHold_of_removeScalarPin
           rw [hEqSz] at hRem
           dsimp only [Bool.and] at hRem
           cases hRec : removeScalarPin idx sc rest with
-          | none => rw [hRec] at hRem; nomatch hRem
+          | none => rw [hRec] at hRem; cases hRem
           | some rest' =>
             rw [hRec] at hRem
             injection hRem with hPins
@@ -6594,7 +6594,7 @@ theorem allScalarSlicePinsHold_of_removeScalarPin
         rw [hEqBits] at hRem
         dsimp only [Bool.and] at hRem
         cases hRec : removeScalarPin idx sc rest with
-        | none => rw [hRec] at hRem; nomatch hRem
+        | none => rw [hRec] at hRem; cases hRem
         | some rest' =>
           rw [hRec] at hRem
           injection hRem with hPins
@@ -6604,7 +6604,7 @@ theorem allScalarSlicePinsHold_of_removeScalarPin
       rw [hEqIdx] at hRem
       dsimp only [Bool.and] at hRem
       cases hRec : removeScalarPin idx sc rest with
-      | none => rw [hRec] at hRem; nomatch hRem
+      | none => rw [hRec] at hRem; cases hRem
       | some rest' =>
         rw [hRec] at hRem
         injection hRem with hPins
@@ -6621,17 +6621,17 @@ theorem symExtractPinEq_expSz0_false
     Nat.beq expectedSc.sizeBytes 0 = false := by
   dsimp only [symExtractPinEq] at hExt
   cases hPhase : body.phase with
-  | other _ => rw [hPhase] at hExt; nomatch hExt
+  | other _ => rw [hPhase] at hExt; cases hExt
   | runtimePostCleanup | runtimeOptimized =>
     rw [hPhase] at hExt
     dsimp only at hExt
     cases hBb : get? body.basicBlocks st.blockIdx with
-    | none => rw [hBb] at hExt; nomatch hExt
+    | none => rw [hBb] at hExt; cases hExt
     | some bb =>
       rw [hBb] at hExt
       dsimp only at hExt
       cases hStmt : get? bb.statements st.stmtIdx with
-      | none => rw [hStmt] at hExt; nomatch hExt
+      | none => rw [hStmt] at hExt; cases hExt
       | some stmt =>
         rw [hStmt] at hExt
         dsimp only at hExt
@@ -6642,7 +6642,7 @@ theorem symExtractPinEq_expSz0_false
             cases dst with
             | mk dstLoc dstProj =>
               cases dstProj with
-              | cons _ _ => nomatch hExt
+              | cons _ _ => cases hExt
               | nil =>
                 cases rv with
                 | binaryOp op lhsOp rhsOp =>
@@ -6650,47 +6650,47 @@ theorem symExtractPinEq_expSz0_false
                   | eq =>
                     dsimp only [symExtractPinEqStmt] at hExt
                     cases hPtr : isPtrOrUntypedOperand body.localDecls body.layouts lhsOp with
-                    | true => rw [hPtr] at hExt; nomatch hExt
+                    | true => rw [hPtr] at hExt; cases hExt
                     | false =>
                       rw [hPtr] at hExt
                       dsimp only at hExt
                       cases hLhs : evalSymOperand st.slots lhsOp st.borrows body.localDecls body.layouts with
-                      | none => rw [hLhs] at hExt; nomatch hExt
+                      | none => rw [hLhs] at hExt; cases hExt
                       | some pair1 =>
                         rw [hLhs] at hExt
                         rcases pair1 with ⟨sv1, slots1⟩
                         dsimp only at hExt
                         cases hRhs : evalSymOperand slots1 rhsOp st.borrows body.localDecls body.layouts with
-                        | none => rw [hRhs] at hExt; nomatch hExt
+                        | none => rw [hRhs] at hExt; cases hExt
                         | some pair2 =>
                           rw [hRhs] at hExt
                           rcases pair2 with ⟨sv2, slots2⟩
                           dsimp only at hExt
                           cases sv1 with
-                          | symPair0 _ _ | symGuarded _ _ => nomatch hExt
+                          | symPair0 _ _ | symGuarded _ _ => cases hExt
                           | symArg idx0 =>
                             cases sv2 with
-                            | symArg _ | symPair0 _ _ | symGuarded _ _ => nomatch hExt
+                            | symArg _ | symPair0 _ _ | symGuarded _ _ => cases hExt
                             | concrete v2 =>
                               cases v2 with
-                              | uninit | unit | ptr _ _ | aggregate _ _ => nomatch hExt
+                              | uninit | unit | ptr _ _ | aggregate _ _ => cases hExt
                               | scalar sc0 =>
                                 dsimp only at hExt
                                 rw [symFinishPinEq_scOut_eq hExt]
                                 exact symFinishPinEq_expSz0_false hExt
                           | concrete v1 =>
                             cases v1 with
-                            | uninit | unit | ptr _ _ | aggregate _ _ => nomatch hExt
+                            | uninit | unit | ptr _ _ | aggregate _ _ => cases hExt
                             | scalar sc0 =>
                               cases sv2 with
-                              | concrete _ | symPair0 _ _ | symGuarded _ _ => nomatch hExt
+                              | concrete _ | symPair0 _ _ | symGuarded _ _ => cases hExt
                               | symArg idx0 =>
                                 dsimp only at hExt
                                 rw [symFinishPinEq_scOut_eq hExt]
                                 exact symFinishPinEq_expSz0_false hExt
-                  | _ => nomatch hExt
-                | _ => nomatch hExt
-          | _ => nomatch hExt
+                  | _ => cases hExt
+                | _ => cases hExt
+          | _ => cases hExt
 
 /-- Symbolic abstract interpreter loop verifying that `body` from `st` pins all
 `(idx, sc)` obligations in `pins` (supporting both direct scalar comparisons and
@@ -6734,7 +6734,7 @@ theorem checkSymPinsLoop_sound :
       evalMirBoolHoldBounded fuel body (concretizeSymState body args st) →
       AllScalarSlicePinsHold args pins
   | _, _, _, _, .nil, _, _ => True.intro
-  | .zero, _, _, _, _ :: _, hCheck, _ => nomatch hCheck
+  | .zero, _, _, _, _ :: _, hCheck, _ => by cases hCheck
   | .succ fuel, body, args, st, p :: ps, hCheck, hHold => by
     unfold checkSymPinsLoop at hCheck
     cases hStep : symStepConcreteExt body st with
@@ -6752,7 +6752,7 @@ theorem checkSymPinsLoop_sound :
         rcases tup with ⟨idx, sc, stTrue, stFalse⟩
         dsimp only at hCheck
         cases hFalse : checkSymReturnsFalseExt fuel body stFalse with
-        | false => rw [hFalse] at hCheck; nomatch hCheck
+        | false => rw [hFalse] at hCheck; cases hCheck
         | true =>
           rw [hFalse] at hCheck
           dsimp only at hCheck
@@ -6776,16 +6776,16 @@ theorem checkSymPinsLoop_sound :
       | none =>
         rw [hExt] at hCheck
         cases fuel with
-        | zero => nomatch hCheck
+        | zero => cases hCheck
         | succ fuel' =>
           cases hExtDeref : symExtractDerefSlicePinEq body st with
-          | none => rw [hExtDeref] at hCheck; nomatch hCheck
+          | none => rw [hExtDeref] at hCheck; cases hCheck
           | some tup =>
             rw [hExtDeref] at hCheck
             rcases tup with ⟨idx, sc, stTrue, stFalse⟩
             dsimp only at hCheck
             cases hFalse : checkSymReturnsFalseExt fuel' body stFalse with
-            | false => rw [hFalse] at hCheck; nomatch hCheck
+            | false => rw [hFalse] at hCheck; cases hCheck
             | true =>
               rw [hFalse] at hCheck
               dsimp only at hCheck
@@ -6831,7 +6831,7 @@ theorem checkMirRequiresPinsScalars_sound
   cases hArgEq : Nat.beq specBody.argCount (length expectedScalars) with
   | false =>
     rw [hArgEq] at h_check
-    nomatch h_check
+    cases h_check
   | true =>
     rw [hArgEq] at h_check
     dsimp only [Bool.and] at h_check
@@ -7000,7 +7000,7 @@ def checkOptMirRequiresPinsScalars
 theorem args_eq_nil_of_length_zero :
     ∀ (args : List Value), length args = 0 → args = .nil
   | .nil, _ => rfl
-  | _ :: _, h => nomatch h
+  | _ :: _, h => by cases h
 
 theorem checkOptMirRequiresPinsScalarsDirect_sound
     (fuel : Nat)
@@ -7024,7 +7024,7 @@ theorem checkOptMirRequiresPinsScalarsDirect_sound
     rw [args_eq_nil_of_length_zero args hArgs0]
     cases expectedScalars with
     | nil => rfl
-    | cons _ _ => nomatch hExp0
+    | cons _ _ => cases hExp0
 
 /-- Every argument in `args` is a `Value.scalar` whose `sizeBytes` matches the
 corresponding `ScalarInt` in `expected`. -/
@@ -7045,7 +7045,7 @@ theorem eq_scalar_of_extractValueScalarSlice0?
   cases sc with
   | mk sBits sSz =>
     cases sSz with
-    | zero => nomatch hSlice
+    | zero => cases hSlice
     | succ k =>
       have hSelf :=
         extractValueScalarSlice0?_scalar_self
@@ -7066,8 +7066,8 @@ theorem args_eq_mapScalarValues_of_slicePins
       AllScalarSlicePinsHold args (zipIdxScalars idx expected) →
       remArgs = mapScalarValues expected
   | .nil, .nil, _, _, _, _ => rfl
-  | .nil, _ :: _, _, _, hW, _ => nomatch hW
-  | _ :: _, .nil, _, _, hW, _ => nomatch hW
+  | .nil, _ :: _, _, _, hW, _ => by cases hW
+  | _ :: _, .nil, _, _, hW, _ => by cases hW
   | sc :: restSc, v :: restArgs, idx, hDrop, ⟨hScalar, hRestW⟩, ⟨⟨vPin, hPin, hSlice⟩, hRestPins⟩ => by
     rw [get?_eq_head_dropValues args idx, hDrop] at hPin
     injection hPin with hV
@@ -7107,7 +7107,7 @@ theorem scalar_of_valueValidForTy_uintWidth
       cases kind with
       | uint uKind =>
         cases hL : sigGet? layouts.entries layoutIdx with
-        | none => rw [hL] at hDecl; nomatch hDecl
+        | none => rw [hL] at hDecl; cases hDecl
         | some layout =>
           rw [hL] at hDecl
           rcases Bool.and_eq_true_iff.1 hDecl with ⟨hKindW, _⟩
@@ -7118,7 +7118,7 @@ theorem scalar_of_valueValidForTy_uintWidth
           rw [hCast, hW] at hVal
           rcases hVal with ⟨bits, _, hEq⟩
           exact ⟨bits, hEq⟩
-      | _ => nomatch hDecl
+      | _ => cases hDecl
 
 theorem scalar_of_valueMatchesTyAndLayout_uintWidth
     (body : CapturedMir)
@@ -7138,7 +7138,7 @@ theorem scalar_of_valueMatchesTyAndLayout_uintWidth
       cases kind with
       | uint uKind =>
         cases hL : sigGet? body.layouts.entries layoutIdx with
-        | none => rw [hL] at hDecl; nomatch hDecl
+        | none => rw [hL] at hDecl; cases hDecl
         | some layout =>
           rw [hL] at hDecl hMatch
           rcases Bool.and_eq_true_iff.1 hDecl with ⟨_, hLayW⟩
@@ -7155,7 +7155,7 @@ theorem scalar_of_valueMatchesTyAndLayout_uintWidth
               dsimp only at hSz
               subst hSz
               exact ⟨bits, rfl⟩
-      | _ => nomatch hDecl
+      | _ => cases hDecl
 
 def checkParamDeclsMatchWidths
     (layouts : LayoutTable) :
@@ -7205,9 +7205,9 @@ theorem argsAreScalarsOfWidths_of_argsValidForParamDecls
       argsValidForParamDecls layouts decls args →
       ArgsAreScalarsOfWidths args expected
   | _, .nil, .nil, _, _, _ => True.intro
-  | _, .nil, _ :: _, hLen, _, _ => nomatch hLen
-  | _, _ :: _, .nil, hLen, _, _ => nomatch hLen
-  | .nil, _ :: _, _ :: _, _, hCheck, _ => nomatch hCheck
+  | _, .nil, _ :: _, hLen, _, _ => by cases hLen
+  | _, _ :: _, .nil, hLen, _, _ => by cases hLen
+  | .nil, _ :: _, _ :: _, _, hCheck, _ => by cases hCheck
   | d :: ds, v :: vs, sc :: scs, hLen, hCheck, ⟨hVal, hRestVal⟩ => by
     dsimp only [checkParamDeclsMatchWidths] at hCheck
     rcases Bool.and_eq_true_iff.1 hCheck with ⟨hD, hDs⟩
@@ -7227,9 +7227,9 @@ theorem argsAreScalarsOfWidths_of_argsMatchSignatureAux
       argsMatchSignatureAux defaultSignatureFuel body args decls mem →
       ArgsAreScalarsOfWidths args expected
   | _, .nil, .nil, _, _, _ => True.intro
-  | _, .nil, _ :: _, hLen, _, _ => nomatch hLen
-  | _, _ :: _, .nil, hLen, _, _ => nomatch hLen
-  | .nil, _ :: _, _ :: _, _, hCheck, _ => nomatch hCheck
+  | _, .nil, _ :: _, hLen, _, _ => by cases hLen
+  | _, _ :: _, .nil, hLen, _, _ => by cases hLen
+  | .nil, _ :: _, _ :: _, _, hCheck, _ => by cases hCheck
   | d :: ds, v :: vs, sc :: scs, hLen, hCheck, ⟨hVal, hRestVal⟩ => by
     dsimp only [checkParamDeclsMatchWidths] at hCheck
     rcases Bool.and_eq_true_iff.1 hCheck with ⟨hD, hDs⟩
@@ -7255,7 +7255,7 @@ theorem argsAreScalarsOfWidths_of_argsTypedForSubject
     rw [args_eq_nil_of_length_zero args hArgs0]
     cases expected with
     | nil => exact True.intro
-    | cons _ _ => nomatch hExp0
+    | cons _ _ => cases hExp0
   | cons retDecl paramDecls =>
     dsimp only [checkSubjectParamsMatchWidths] at hCheck
     rw [hDecls] at hCheck
@@ -7279,9 +7279,9 @@ theorem get?_argsAreScalarsOfWidths :
       ArgsAreScalarsOfWidths args expected →
       get? expected idx = .some sc →
       ∃ b0 : Nat, get? args idx = .some (.scalar { bits := b0, sizeBytes := sc.sizeBytes })
-  | .nil, .nil, _, _, _, hGet => nomatch hGet
-  | .nil, _ :: _, _, _, hW, _ => nomatch hW
-  | _ :: _, .nil, _, _, hW, _ => nomatch hW
+  | .nil, .nil, _, _, _, hGet => by cases hGet
+  | .nil, _ :: _, _, _, hW, _ => by cases hW
+  | _ :: _, .nil, _, _, hW, _ => by cases hW
   | _ :: _, _ :: _, .zero, sc, ⟨hScalar, _⟩, hGet => by
     dsimp only [get?] at hGet ⊢
     injection hGet with hEq
@@ -7329,12 +7329,12 @@ theorem symStepDerefSymArgWithExpected_hold_sound
     evalMirBoolHoldBounded fuel body (concretizeSymState body args st') := by
   dsimp only [symStepDerefSymArgWithExpected] at h
   cases hPeek : symPeekDerefArgIdx body st with
-  | none => rw [hPeek] at h; nomatch h
+  | none => rw [hPeek] at h; cases h
   | some idx =>
     rw [hPeek] at h
     dsimp only at h
     cases hGetExp : get? expected idx with
-    | none => rw [hGetExp] at h; nomatch h
+    | none => rw [hGetExp] at h; cases h
     | some sc =>
       rw [hGetExp] at h
       rcases get?_argsAreScalarsOfWidths args expected idx sc hWidths hGetExp with ⟨b0, hb0⟩
@@ -7378,7 +7378,7 @@ theorem checkSymPinsExtLoop_sound
       evalMirBoolHoldBounded fuel body (concretizeSymState body args st) →
       AllScalarPinsHold args pins
   | _, _, _, _, .nil, _, _, _ => True.intro
-  | .zero, _, _, _, _ :: _, _, hCheck, _ => nomatch hCheck
+  | .zero, _, _, _, _ :: _, _, hCheck, _ => by cases hCheck
   | .succ fuel, body, args, st, p :: ps, hWidths, hCheck, hHold => by
     unfold checkSymPinsExtLoop at hCheck
     cases hStep : symStepConcreteExt body st with
@@ -7397,7 +7397,7 @@ theorem checkSymPinsExtLoop_sound
         dsimp only at hCheck
         rw [strictSymStatePeriodic_eq] at hCheck
         cases hFalse : checkSymReturnsFalseExt fuel body stFalse with
-        | false => rw [hFalse] at hCheck; nomatch hCheck
+        | false => rw [hFalse] at hCheck; cases hCheck
         | true =>
           rw [hFalse] at hCheck
           dsimp only at hCheck
@@ -7421,7 +7421,7 @@ theorem checkSymPinsExtLoop_sound
       | none =>
         rw [hExt] at hCheck
         cases hDeref : symStepDerefSymArgWithExpected body st expected with
-        | none => rw [hDeref] at hCheck; nomatch hCheck
+        | none => rw [hDeref] at hCheck; cases hCheck
         | some st' =>
           rw [hDeref] at hCheck
           (dsimp only at hCheck; rw [strictSymStatePeriodic_eq] at hCheck)
@@ -7471,7 +7471,7 @@ theorem checkOptMirRequiresPinsScalarsExt_sound
     rw [args_eq_nil_of_length_zero args hArgs0]
     cases expectedScalars with
     | nil => rfl
-    | cons _ _ => nomatch hExp0
+    | cons _ _ => cases hExp0
 
 /-- Closed-term check that `optReqBody` pins the parameters of `subjectBody` to
 `expectedScalars`, by one of three routes:
@@ -7556,7 +7556,7 @@ theorem checkOptMirRequiresPinsScalars_sound
         rw [args_eq_nil_of_length_zero args hArgs0]
         cases expectedScalars with
         | nil => rfl
-        | cons _ _ => nomatch hExp0
+        | cons _ _ => cases hExp0
 
 /--
 Spine-normalize a `ScalarInt` (`strictBits 128` bits, `strictBits 16` width).
@@ -7658,7 +7658,7 @@ theorem wpMirBounded_normal_of_checkMirRustPinnedSpecOptWithCallees
     this subjectFuel _ h_ok
   intro fuel
   induction fuel with
-  | zero => intro _ h; nomatch h
+  | zero => intro _ h; cases h
   | succ fuel' ih =>
     intro st h
     unfold checkMirRustPinnedSpecOptWithCallees.loop at h
@@ -7674,18 +7674,18 @@ theorem wpMirBounded_normal_of_checkMirRustPinnedSpecOptWithCallees
         exact ⟨rv, m, rfl,
           optMirBoolPredicateHolds_of_checkBounded
             specFuel optEnsBody (args ++ [rv]) h⟩
-      | panic => nomatch h
-      | abort => nomatch h
+      | panic => cases h
+      | abort => cases h
     | tau st' =>
       simp only [h_step] at h ⊢
       exact ih st' h
     | vis i k =>
       simp only [h_step] at h ⊢
       rcases i with f | (e | c)
-      · nomatch h
+      · cases h
       · cases e
         exact ih (k PUnit.unit) h
-      · nomatch h
+      · cases h
 
 theorem wpMirBounded_normal_of_checkMirRustPinnedSpecOpt
     (subjectFuel specFuel : Nat)
@@ -7826,14 +7826,14 @@ theorem dischargeRustPinnedContractAuto
   cases hArgEq : Nat.beq c.body.argCount (length expected) with
   | false =>
     rw [hArgEq] at h_check
-    nomatch h_check
+    cases h_check
   | true =>
     rw [hArgEq] at h_check
     dsimp only [Bool.and] at h_check
     cases hPins : checkOptMirRequiresPinsScalarsForSubject specFuel c.body optReqBody expected with
     | false =>
       rw [hPins] at h_check
-      nomatch h_check
+      cases h_check
     | true =>
       rw [hPins] at h_check
       dsimp only [Bool.and] at h_check
@@ -7909,14 +7909,14 @@ theorem dischargeRustTotalPinnedContractAuto
   cases hArgEq : Nat.beq c.body.argCount (length expected) with
   | false =>
     rw [hArgEq] at h_check
-    nomatch h_check
+    cases h_check
   | true =>
     rw [hArgEq] at h_check
     dsimp only [Bool.and] at h_check
     cases hPins : checkOptMirRequiresPinsScalarsForSubject specFuel c.body optReqBody expected with
     | false =>
       rw [hPins] at h_check
-      nomatch h_check
+      cases h_check
     | true =>
       rw [hPins] at h_check
       dsimp only [Bool.and] at h_check
@@ -8012,7 +8012,7 @@ theorem wpMirBounded_normal_of_checkMirRustPinnedSpecOptWithSpecCallees
     this subjectFuel _ h_ok
   intro fuel
   induction fuel with
-  | zero => intro _ h; nomatch h
+  | zero => intro _ h; cases h
   | succ fuel' ih =>
     intro st h
     unfold checkMirRustPinnedSpecOptWithSpecCallees.loop at h
@@ -8028,18 +8028,18 @@ theorem wpMirBounded_normal_of_checkMirRustPinnedSpecOptWithSpecCallees
         exact ⟨rv, m, rfl,
           optMirBoolPredicateHoldsWithCallees_of_checkBounded
             specFuel optEnsBody specCallees (args ++ [rv]) h⟩
-      | panic => nomatch h
-      | abort => nomatch h
+      | panic => cases h
+      | abort => cases h
     | tau st' =>
       simp only [h_step] at h ⊢
       exact ih st' h
     | vis i k =>
       simp only [h_step] at h ⊢
       rcases i with f | (e | c)
-      · nomatch h
+      · cases h
       · cases e
         exact ih (k PUnit.unit) h
-      · nomatch h
+      · cases h
 
 theorem wpMirBounded_safe_of_checkMirRustPinnedSpecOptWithSpecCallees
     (subjectFuel specFuel : Nat)
@@ -8144,14 +8144,14 @@ theorem dischargeRustPinnedContractWithSpecCalleesAuto
   cases hArgEq : Nat.beq c.body.argCount (length expected) with
   | false =>
     rw [hArgEq] at h_check
-    nomatch h_check
+    cases h_check
   | true =>
     rw [hArgEq] at h_check
     dsimp only [Bool.and] at h_check
     cases hPins : checkOptMirRequiresPinsScalarsForSubject specFuel c.body optReqBody expected with
     | false =>
       rw [hPins] at h_check
-      nomatch h_check
+      cases h_check
     | true =>
       rw [hPins] at h_check
       dsimp only [Bool.and] at h_check
@@ -8232,14 +8232,14 @@ theorem dischargeRustTotalPinnedContractWithSpecCalleesAuto
   cases hArgEq : Nat.beq c.body.argCount (length expected) with
   | false =>
     rw [hArgEq] at h_check
-    nomatch h_check
+    cases h_check
   | true =>
     rw [hArgEq] at h_check
     dsimp only [Bool.and] at h_check
     cases hPins : checkOptMirRequiresPinsScalarsForSubject specFuel c.body optReqBody expected with
     | false =>
       rw [hPins] at h_check
-      nomatch h_check
+      cases h_check
     | true =>
       rw [hPins] at h_check
       dsimp only [Bool.and] at h_check
@@ -8306,7 +8306,7 @@ theorem evalScalarBinOp_unsignedUpperBound_eq
   | eq | lt | le =>
     rw [hSzEq]
     rfl
-  | _ => nomatch hOp
+  | _ => cases hOp
 
 /-- Compute the tight inclusive unsigned upper bound on `lhs` for `op` against `rhs`. -/
 @[simp, reducible]
@@ -8329,18 +8329,18 @@ theorem ble_of_evalUnsignedUpperBoundCmp
     dsimp only [evalUnsignedUpperBoundCmp, tightUnsignedUpperBoundBits] at hCmp ⊢
     cases b with
     | zero =>
-      nomatch hCmp
+      cases hCmp
     | succ k =>
       cases hBle : Nat.ble (.succ k) a with
       | true =>
         rw [hBle] at hCmp
-        nomatch hCmp
+        cases hCmp
       | false =>
         exact Nat.le_of_lt_succ ((nat_ble_eq_false_iff (.succ k) a).1 hBle)
   | le =>
     dsimp only [evalUnsignedUpperBoundCmp, tightUnsignedUpperBoundBits] at hCmp ⊢
     exact Nat.le_of_ble_eq_true hCmp
-  | _ => nomatch hOp
+  | _ => cases hOp
 
 /-- Extract a 1-argument unsigned upper bound `(boundSc, stFalse)` from `stmt`
 when `stmt` compares `.symArg 0` against `.concrete (.scalar boundSc)` via
@@ -8416,21 +8416,21 @@ theorem symExtractUpperBound1_sound
   cases hPhase : body.phase with
   | other _ =>
     rw [hPhase] at hExt
-    nomatch hExt
+    cases hExt
   | runtimePostCleanup | runtimeOptimized =>
     rw [hPhase] at hExt hHold
     dsimp only at hExt hHold
     cases hBb : get? body.basicBlocks st.blockIdx with
     | none =>
       rw [hBb] at hExt
-      nomatch hExt
+      cases hExt
     | some bb =>
       rw [hBb] at hExt hHold
       dsimp only at hExt hHold
       cases hStmt : get? bb.statements st.stmtIdx with
       | none =>
         rw [hStmt] at hExt
-        nomatch hExt
+        cases hExt
       | some stmt =>
         rw [hStmt] at hExt hHold
         dsimp only at hExt hHold
@@ -8441,7 +8441,7 @@ theorem symExtractUpperBound1_sound
             cases dst with
             | mk dstLoc dstProj =>
               cases dstProj with
-              | cons _ _ => nomatch hExt
+              | cons _ _ => cases hExt
               | nil =>
                 cases rv with
                 | binaryOp op lhsOp rhsOp =>
@@ -8449,19 +8449,19 @@ theorem symExtractUpperBound1_sound
                   cases hOp : isUnsignedUpperBoundOp op with
                   | false =>
                     rw [hOp] at hExt
-                    nomatch hExt
+                    cases hExt
                   | true =>
                     rw [hOp] at hExt
                     cases hSig : operandIsSigned body.localDecls lhsOp body.layouts with
                     | true =>
                       rw [hSig] at hExt
-                      nomatch hExt
+                      cases hExt
                     | false =>
                       rw [hSig] at hExt
                       have hPtrTy : isPtrOrUntypedOperand body.localDecls body.layouts lhsOp = false := by
                         cases h : isPtrOrUntypedOperand body.localDecls body.layouts lhsOp with
                         | false => rfl
-                        | true => rw [h] at hExt; nomatch hExt
+                        | true => rw [h] at hExt; cases hExt
                       rw [hPtrTy] at hExt
                       dsimp only at hExt
                       rw [evalStmt_assign_nil_eq] at hHold
@@ -8469,31 +8469,31 @@ theorem symExtractUpperBound1_sound
                       cases hLhs : evalSymOperand st.slots lhsOp st.borrows body.localDecls body.layouts with
                       | none =>
                         rw [hLhs] at hExt
-                        nomatch hExt
+                        cases hExt
                       | some pair1 =>
                         rw [hLhs] at hExt
                         cases pair1 with
                         | mk sv1 slots1 =>
                           cases sv1 with
-                          | concrete _ | symPair0 _ _ | symGuarded _ _ => nomatch hExt
+                          | concrete _ | symPair0 _ _ | symGuarded _ _ => cases hExt
                           | symArg idx0 =>
                             cases idx0 with
-                            | succ _ => nomatch hExt
+                            | succ _ => cases hExt
                             | zero =>
                               dsimp only at hExt
                               cases hRhs : evalSymOperand slots1 rhsOp st.borrows body.localDecls body.layouts with
                               | none =>
                                 rw [hRhs] at hExt
-                                nomatch hExt
+                                cases hExt
                               | some pair2 =>
                                 rw [hRhs] at hExt
                                 cases pair2 with
                                 | mk sv2 slots2 =>
                                   cases sv2 with
-                                  | symArg _ | symPair0 _ _ | symGuarded _ _ => nomatch hExt
+                                  | symArg _ | symPair0 _ _ | symGuarded _ _ => cases hExt
                                   | concrete v2 =>
                                     cases v2 with
-                                    | uninit | unit | ptr _ _ | aggregate _ _ => nomatch hExt
+                                    | uninit | unit | ptr _ _ | aggregate _ _ => cases hExt
                                     | scalar sc0 =>
                                       dsimp only at hExt
                                       let tightSc : ScalarInt := {
@@ -8503,7 +8503,7 @@ theorem symExtractUpperBound1_sound
                                       cases hFin : symFinishPinEq st dstLoc slots2 0 tightSc with
                                       | none =>
                                         rw [hFin] at hExt
-                                        nomatch hExt
+                                        cases hExt
                                       | some tup =>
                                         rw [hFin] at hExt
                                         cases tup with
@@ -8547,7 +8547,7 @@ theorem symExtractUpperBound1_sound
                                                       dsimp only [isPtrRelationalBinOp] at hHold
                                                       rw [hPtrTy] at hHold
                                                       exact False.elim hHold
-                                                    | _ => nomatch hOp
+                                                    | _ => cases hOp
                                                   | scalar actualSc =>
                                                   have hNotOff : op = .le ∨ op = .lt ∨ op = .eq := by
                                                     cases op <;> simp_all [isUnsignedUpperBoundOp]
@@ -8605,8 +8605,8 @@ theorem symExtractUpperBound1_sound
                                                             dsimp only at hSz ⊢
                                                             subst hSz
                                                             rfl)
-                | _ => nomatch hExt
-          | _ => nomatch hExt
+                | _ => cases hExt
+          | _ => cases hExt
 
 /-- Extract the 1-argument unsigned upper bound `boundSc` from `body` within `fuel` steps. -/
 def extractMirUpperBound1Loop : Nat → CapturedMir → SymState → Option ScalarInt
@@ -8657,7 +8657,7 @@ theorem checkSymUpperBound1LoopDirect_sound :
       ∃ b : Nat,
         b ≤ boundSc.bits ∧
         get? args 0 = .some (.scalar { bits := b, sizeBytes := boundSc.sizeBytes })
-  | .zero, _, _, _, _, hCheck, _ => nomatch hCheck
+  | .zero, _, _, _, _, hCheck, _ => by cases hCheck
   | .succ fuel, body, args, st, boundSc, hCheck, hHold => by
     dsimp only [checkSymUpperBound1LoopDirect] at hCheck
     cases hStep : symStepConcreteExt body st with
@@ -8672,7 +8672,7 @@ theorem checkSymUpperBound1LoopDirect_sound :
       cases hExt : symExtractUpperBound1 body st with
       | none =>
         rw [hExt] at hCheck
-        nomatch hCheck
+        cases hCheck
       | some pair =>
         rw [hExt] at hCheck
         cases pair with
@@ -8681,13 +8681,13 @@ theorem checkSymUpperBound1LoopDirect_sound :
           cases hBitsEq : Nat.beq scOut.bits boundSc.bits with
           | false =>
             rw [hBitsEq] at hCheck
-            nomatch hCheck
+            cases hCheck
           | true =>
             rw [hBitsEq] at hCheck
             cases hSzEq : Nat.beq scOut.sizeBytes boundSc.sizeBytes with
             | false =>
               rw [hSzEq] at hCheck
-              nomatch hCheck
+              cases hCheck
             | true =>
               rw [hSzEq] at hCheck
               dsimp only [Bool.and] at hCheck
@@ -8732,7 +8732,7 @@ theorem checkSymUpperBound1Loop_sound :
       ∃ b : Nat,
         b ≤ boundSc.bits ∧
         get? args 0 = .some (.scalar { bits := b, sizeBytes := boundSc.sizeBytes })
-  | .zero, _, _, _, _, hCheck, _, _ => nomatch hCheck
+  | .zero, _, _, _, _, hCheck, _, _ => by cases hCheck
   | .succ fuel, body, args, st, boundSc, hCheck, hArg0, hHold => by
     dsimp only [checkSymUpperBound1Loop] at hCheck
     cases hStep : symStepConcreteExt body st with
@@ -8753,13 +8753,13 @@ theorem checkSymUpperBound1Loop_sound :
           cases hBitsEq : Nat.beq scOut.bits boundSc.bits with
           | false =>
             rw [hBitsEq] at hCheck
-            nomatch hCheck
+            cases hCheck
           | true =>
             rw [hBitsEq] at hCheck
             cases hSzEq : Nat.beq scOut.sizeBytes boundSc.sizeBytes with
             | false =>
               rw [hSzEq] at hCheck
-              nomatch hCheck
+              cases hCheck
             | true =>
               rw [hSzEq] at hCheck
               dsimp only [Bool.and] at hCheck
@@ -8776,7 +8776,7 @@ theorem checkSymUpperBound1Loop_sound :
         cases hDeref : symStepDerefSymArg body st 0 boundSc.sizeBytes with
         | none =>
           rw [hDeref] at hCheck
-          nomatch hCheck
+          cases hCheck
         | some st' =>
           rw [hDeref] at hCheck
           (dsimp only at hCheck; rw [strictSymStatePeriodic_eq] at hCheck)
@@ -8791,12 +8791,12 @@ theorem args_eq_singleton_of_get?_zero :
       length args = 1 →
       get? args 0 = .some v →
       args = [v]
-  | .nil, _, hLen, _ => nomatch hLen
+  | .nil, _, hLen, _ => by cases hLen
   | _ :: .nil, _, _, hGet => by
     injection hGet with hEq
     subst hEq
     rfl
-  | _ :: _ :: _, _, hLen, _ => nomatch hLen
+  | _ :: _ :: _, _, hLen, _ => by cases hLen
 
 /-- Direct (non-deref) check that `reqBody` is a 1-argument predicate establishing `arg0 ≤ boundSc.bits`. -/
 def checkMirUpperBound1Direct
@@ -8823,7 +8823,7 @@ theorem checkMirUpperBound1Direct_sound
   cases hArg1 : Nat.beq reqBody.argCount 1 with
   | false =>
     rw [hArg1] at h_check
-    nomatch h_check
+    cases h_check
   | true =>
     rw [hArg1] at h_check
     dsimp only [Bool.and] at h_check
@@ -8862,7 +8862,7 @@ theorem checkMirUpperBound1_sound
   cases hArg1 : Nat.beq reqBody.argCount 1 with
   | false =>
     rw [hArg1] at h_check
-    nomatch h_check
+    cases h_check
   | true =>
     rw [hArg1] at h_check
     dsimp only [Bool.and] at h_check
@@ -8914,14 +8914,14 @@ theorem checkMirUpperBound1ForSubject_sound
     cases hWidths : checkSubjectParamsMatchWidths subjectBody [boundSc] with
     | false =>
       rw [hWidths] at h_check
-      nomatch h_check
+      cases h_check
     | true =>
       rw [hWidths] at h_check
       dsimp only [Bool.and] at h_check
       have hScalars : ArgsAreScalarsOfWidths args [boundSc] :=
         argsAreScalarsOfWidths_of_argsTypedForSubject subjectBody args [boundSc] h_len hWidths h_typed
       rcases args with _ | ⟨v0, rest⟩
-      · nomatch h_len
+      · cases h_len
       · dsimp only [ArgsAreScalarsOfWidths] at hScalars
         rcases hScalars.1 with ⟨b0, hb0⟩
         have hArg0 : ∃ b0 : Nat, get? (v0 :: rest) 0 = .some (.scalar { bits := b0, sizeBytes := boundSc.sizeBytes }) :=
@@ -8960,7 +8960,7 @@ private theorem not_dwlp_of_checkMirReturnsFalseExecBounded
         PUnit.unit) :
     False := by
   induction fuel generalizing st with
-  | zero => nomatch h_false
+  | zero => cases h_false
   | succ fuel' ih =>
     unfold checkMirReturnsFalseExecBounded at h_false
     rw [stepMirStatePeriodic_eq] at h_false
@@ -8978,19 +8978,19 @@ private theorem not_dwlp_of_checkMirReturnsFalseExecBounded
           cases bits with
           | zero =>
             cases sz with
-            | zero => nomatch h_false
+            | zero => cases h_false
             | succ s' =>
               cases s' with
               | zero =>
                 have h_eq := h_dwlp (.scalar { bits := 0, sizeBytes := 1 }) mem' rfl
                 injection h_eq with h_sc
                 injection h_sc with h_bits _
-                nomatch h_bits
-              | succ _ => nomatch h_false
-          | succ _ => nomatch h_false
-        | _ => nomatch h_false
-      | panic => nomatch h_false
-      | abort => nomatch h_false
+                cases h_bits
+              | succ _ => cases h_false
+          | succ _ => cases h_false
+        | _ => cases h_false
+      | panic => cases h_false
+      | abort => cases h_false
     | tau st' =>
       rw [h_step] at h_false h_dwlp
       dsimp only [ITreeF.map] at h_dwlp
@@ -8999,10 +8999,10 @@ private theorem not_dwlp_of_checkMirReturnsFalseExecBounded
       rw [h_step] at h_false h_dwlp
       dsimp only [ITreeF.map] at h_dwlp
       rcases i with f | (e | c)
-      · nomatch h_false
+      · cases h_false
       · cases e
         exact ih (k PUnit.unit) h_false h_dwlp
-      · nomatch h_false
+      · cases h_false
 
 theorem not_mirBoolPredicateHolds_of_checkReturnsFalseBounded
     (fuel : Nat) (specBody : CapturedMir) (args : List Value)
@@ -9064,7 +9064,7 @@ theorem checkAllScalarRange1_at_sound
         (checkFn [.scalar { bits := .succ k, sizeBytes := sz }]) with
     | false =>
       rw [hHead] at hAll
-      nomatch hAll
+      cases hAll
     | true =>
       rw [hHead] at hAll
       dsimp only [Bool.and] at hAll
@@ -9171,7 +9171,7 @@ theorem dischargeRustBoundedRange1Auto
   cases hExt : extractMirUpperBound1 specFuel reqBody with
   | none =>
     rw [hExt] at h_check
-    nomatch h_check
+    cases h_check
   | some boundSc =>
     rw [hExt] at h_check h_typed
     dsimp only at h_check h_typed
@@ -9180,14 +9180,14 @@ theorem dischargeRustBoundedRange1Auto
     cases hArg1 : Nat.beq c.body.argCount 1 with
     | false =>
       rw [hArg1] at h_check
-      nomatch h_check
+      cases h_check
     | true =>
       rw [hArg1] at h_check
       dsimp only [Bool.and] at h_check
       cases hUb : checkMirUpperBound1ForSubject specFuel c.body reqBody boundSc with
       | false =>
         rw [hUb] at h_check
-        nomatch h_check
+        cases h_check
       | true =>
         rw [hUb] at h_check
         dsimp only [Bool.and] at h_check
@@ -9267,7 +9267,7 @@ theorem dischargeRustTotalBoundedRange1Auto
   cases hExt : extractMirUpperBound1 specFuel reqBody with
   | none =>
     rw [hExt] at h_check
-    nomatch h_check
+    cases h_check
   | some boundSc =>
     rw [hExt] at h_check h_typed
     dsimp only at h_check h_typed
@@ -9276,14 +9276,14 @@ theorem dischargeRustTotalBoundedRange1Auto
     cases hArg1 : Nat.beq c.body.argCount 1 with
     | false =>
       rw [hArg1] at h_check
-      nomatch h_check
+      cases h_check
     | true =>
       rw [hArg1] at h_check
       dsimp only [Bool.and] at h_check
       cases hUb : checkMirUpperBound1ForSubject specFuel c.body reqBody boundSc with
       | false =>
         rw [hUb] at h_check
-        nomatch h_check
+        cases h_check
       | true =>
         rw [hUb] at h_check
         dsimp only [Bool.and] at h_check
@@ -9398,7 +9398,7 @@ theorem dischargeRustBoundedRange1WithSpecCalleesAuto
   cases hExt : extractMirUpperBound1 specFuel reqBody with
   | none =>
     rw [hExt] at h_check
-    nomatch h_check
+    cases h_check
   | some boundSc =>
     rw [hExt] at h_check h_typed
     dsimp only at h_check h_typed
@@ -9407,14 +9407,14 @@ theorem dischargeRustBoundedRange1WithSpecCalleesAuto
     cases hArg1 : Nat.beq c.body.argCount 1 with
     | false =>
       rw [hArg1] at h_check
-      nomatch h_check
+      cases h_check
     | true =>
       rw [hArg1] at h_check
       dsimp only [Bool.and] at h_check
       cases hUb : checkMirUpperBound1ForSubject specFuel c.body reqBody boundSc with
       | false =>
         rw [hUb] at h_check
-        nomatch h_check
+        cases h_check
       | true =>
         rw [hUb] at h_check
         dsimp only [Bool.and] at h_check
@@ -9498,7 +9498,7 @@ theorem dischargeRustTotalBoundedRange1WithSpecCalleesAuto
   cases hExt : extractMirUpperBound1 specFuel reqBody with
   | none =>
     rw [hExt] at h_check
-    nomatch h_check
+    cases h_check
   | some boundSc =>
     rw [hExt] at h_check h_typed
     dsimp only at h_check h_typed
@@ -9507,14 +9507,14 @@ theorem dischargeRustTotalBoundedRange1WithSpecCalleesAuto
     cases hArg1 : Nat.beq c.body.argCount 1 with
     | false =>
       rw [hArg1] at h_check
-      nomatch h_check
+      cases h_check
     | true =>
       rw [hArg1] at h_check
       dsimp only [Bool.and] at h_check
       cases hUb : checkMirUpperBound1ForSubject specFuel c.body reqBody boundSc with
       | false =>
         rw [hUb] at h_check
-        nomatch h_check
+        cases h_check
       | true =>
         rw [hUb] at h_check
         dsimp only [Bool.and] at h_check
@@ -9608,7 +9608,7 @@ theorem get?_some_of_blt_length :
     ∀ (args : List Value) (idx : Nat),
       Nat.blt idx (length args) = true →
       ∃ v, get? args idx = .some v
-  | .nil, _, h => nomatch h
+  | .nil, _, h => by cases h
   | v :: _, .zero, _ => ⟨v, rfl⟩
   | _ :: rest, .succ idx, h => get?_some_of_blt_length rest idx h
 
@@ -9644,8 +9644,8 @@ theorem placeMentionOperandsInit_concretize_of_symPlaceMentionOk
     | concrete c =>
       cases c with
       | init v => exact hIdx
-      | uninit => nomatch hRootOk
-      | dead => nomatch hRootOk
+      | uninit => cases hRootOk
+      | dead => cases hRootOk
     | symArg idx =>
       rcases get?_some_of_blt_length args idx hRootInB with ⟨v, hv⟩
       dsimp only [concretizeSymSlot]
@@ -9688,20 +9688,20 @@ theorem valueListContainsUninit_of_allFlatValuesOfSize (sz : Nat) :
   | .nil, _ => rfl
   | x :: rest, h => by
     cases x with
-    | uninit => nomatch h
-    | aggregate _ _ => nomatch h
-    | unit => nomatch h
+    | uninit => cases h
+    | aggregate _ _ => cases h
+    | unit => cases h
     | scalar sc =>
       dsimp only [allFlatValuesOfSize, flatValueByteSize?] at h
       cases hSz : Nat.beq sz sc.sizeBytes with
-      | false => rw [hSz] at h; nomatch h
+      | false => rw [hSz] at h; cases h
       | true =>
         rw [hSz] at h
         exact valueListContainsUninit_of_allFlatValuesOfSize sz rest h
     | ptr _ pSz =>
       dsimp only [allFlatValuesOfSize, flatValueByteSize?] at h
       cases hSz : Nat.beq sz pSz with
-      | false => rw [hSz] at h; nomatch h
+      | false => rw [hSz] at h; cases h
       | true =>
         rw [hSz] at h
         exact valueListContainsUninit_of_allFlatValuesOfSize sz rest h
@@ -9711,21 +9711,21 @@ theorem valueContainsUninit_of_extractValueScalarSlice0?
     (h : extractValueScalarSlice0? v targetBytes = .some sc) :
     valueContainsUninit v = false := by
   cases v with
-  | uninit | unit | ptr _ _ => nomatch h
+  | uninit | unit | ptr _ _ => cases h
   | scalar _ => rfl
   | aggregate varIdx fields =>
     cases varIdx with
-    | succ _ => nomatch h
+    | succ _ => cases h
     | zero =>
       cases fields with
-      | nil => nomatch h
+      | nil => cases h
       | cons f0 fRest =>
         cases f0 with
-        | uninit | unit | ptr _ _ | aggregate _ _ => nomatch h
+        | uninit | unit | ptr _ _ | aggregate _ _ => cases h
         | scalar s0 =>
           dsimp only [extractValueScalarSlice0?] at h
           cases hHom : isHomogeneousUntypedFields (.scalar s0 :: fRest) with
-          | false => rw [hHom] at h; nomatch h
+          | false => rw [hHom] at h; cases h
           | true =>
             dsimp only [valueContainsUninit, valueListContainsUninit, Bool.false_or]
             cases fRest with
@@ -9733,7 +9733,7 @@ theorem valueContainsUninit_of_extractValueScalarSlice0?
             | cons f1 rest2 =>
               dsimp only [isHomogeneousUntypedFields, flatValueByteSize?] at hHom
               cases hBle : Nat.ble 1 s0.sizeBytes with
-              | false => rw [hBle] at hHom; nomatch hHom
+              | false => rw [hBle] at hHom; cases hHom
               | true =>
                 rw [hBle] at hHom
                 exact valueListContainsUninit_of_allFlatValuesOfSize s0.sizeBytes (f1 :: rest2) hHom
@@ -9764,7 +9764,7 @@ theorem symStepStmtConcrete_step_of_inBounds
       cases hGet : get? st.slots place.local_ with
       | none =>
         rw [hGet] at h
-        nomatch h
+        cases h
       | some sSlot =>
         rw [hGet] at h hInB
         dsimp only at hInB
@@ -9775,7 +9775,7 @@ theorem symStepStmtConcrete_step_of_inBounds
           cases sSlot with
           | concrete c =>
             cases c with
-            | dead => nomatch h
+            | dead => cases h
             | uninit => exact ⟨rfl, h⟩
             | init _ => exact ⟨rfl, h⟩
           | symArg _ => exact ⟨rfl, h⟩
@@ -9784,7 +9784,7 @@ theorem symStepStmtConcrete_step_of_inBounds
         cases hM : symPlaceMentionOk st.slots sSlot place.projection with
         | false =>
           rw [hM] at hOk
-          nomatch hOk
+          cases hOk
         | true =>
           rw [hM] at hOk
           injection hOk with hEq
@@ -9808,7 +9808,7 @@ theorem symStepStmtConcrete_step_of_inBounds
       cases hGet : get? st.slots loc with
       | none =>
         rw [hGet] at h
-        nomatch h
+        cases h
       | some sSlot =>
         rw [hGet] at h
         dsimp only at h ⊢
@@ -9816,7 +9816,7 @@ theorem symStepStmtConcrete_step_of_inBounds
         cases hSet : set? st.slots loc (.concrete .uninit) with
         | none =>
           rw [hSet] at h
-          nomatch h
+          cases h
         | some slots' =>
           rw [hSet] at h
           injection h with hEq
@@ -9829,7 +9829,7 @@ theorem symStepStmtConcrete_step_of_inBounds
       cases hGet : get? st.slots loc with
       | none =>
         rw [hGet] at h
-        nomatch h
+        cases h
       | some sSlot =>
         rw [hGet] at h
         dsimp only at h ⊢
@@ -9837,7 +9837,7 @@ theorem symStepStmtConcrete_step_of_inBounds
         cases hSet : set? st.slots loc (.concrete .dead) with
         | none =>
           rw [hSet] at h
-          nomatch h
+          cases h
         | some slots' =>
           rw [hSet] at h
           injection h with hEq
@@ -9847,7 +9847,7 @@ theorem symStepStmtConcrete_step_of_inBounds
       cases dst with
       | mk dstLoc dstProj =>
         cases dstProj with
-        | cons _ _ => nomatch h
+        | cons _ _ => cases h
         | nil =>
           dsimp only [symStepStmtConcrete] at h
           dsimp only [symStepStmtInBounds] at hInB
@@ -9855,7 +9855,7 @@ theorem symStepStmtConcrete_step_of_inBounds
           cases hRv : evalSymRvalueConcrete st.slots st.borrows st.nextTag .nil body.localDecls body.layouts rv with
           | none =>
             rw [hRv] at h
-            nomatch h
+            cases h
           | some tup =>
             rw [hRv] at h hInB
             cases tup with
@@ -9872,7 +9872,7 @@ theorem symStepStmtConcrete_step_of_inBounds
                   cases hGet : get? slots1 dstLoc with
                   | none =>
                     rw [hGet] at h
-                    nomatch h
+                    cases h
                   | some sSlot =>
                     rw [hGet] at h
                     have ⟨hNotDead, hOk⟩ := symSlot_not_dead_of_match_some h
@@ -9883,7 +9883,7 @@ theorem symStepStmtConcrete_step_of_inBounds
                       cases hSet : set? slots1 dstLoc (.concrete (.init val)) with
                       | none =>
                         rw [hSet] at hOk
-                        nomatch hOk
+                        cases hOk
                       | some slots2 =>
                         rw [hSet] at hOk
                         injection hOk with hEq
@@ -9897,7 +9897,7 @@ theorem symStepStmtConcrete_step_of_inBounds
                       cases hSet : set? slots1 dstLoc (.symArg valIdx) with
                       | none =>
                         rw [hSet] at hOk
-                        nomatch hOk
+                        cases hOk
                       | some slots2 =>
                         rw [hSet] at hOk
                         injection hOk with hEq
@@ -9907,7 +9907,7 @@ theorem symStepStmtConcrete_step_of_inBounds
                         | none =>
                           rcases get?_some_of_blt_length args valIdx (hLen.symm ▸ hInB) with ⟨_, hSome⟩
                           rw [hArgVal] at hSome
-                          nomatch hSome
+                          cases hSome
                         | some val =>
                           dsimp only
                           rw [hArgsInit valIdx val hArgVal]
@@ -9925,7 +9925,7 @@ theorem symStepStmtConcrete_step_of_inBounds
                       cases hSet : set? slots1 dstLoc (.symPair0 v0 valIdx) with
                       | none =>
                         rw [hSet] at hOk
-                        nomatch hOk
+                        cases hOk
                       | some slots2 =>
                         rw [hSet] at hOk
                         injection hOk with hEq
@@ -9935,7 +9935,7 @@ theorem symStepStmtConcrete_step_of_inBounds
                         | none =>
                           rcases get?_some_of_blt_length args valIdx (hLen.symm ▸ hInB) with ⟨_, hSome⟩
                           rw [hArgVal] at hSome
-                          nomatch hSome
+                          cases hSome
                         | some val =>
                           dsimp only
                           rw [hArgsInit valIdx val hArgVal]
@@ -9953,7 +9953,7 @@ theorem symStepStmtConcrete_step_of_inBounds
                       cases hSet : set? slots1 dstLoc (.concrete (.init v0)) with
                       | none =>
                         rw [hSet] at hOk
-                        nomatch hOk
+                        cases hOk
                       | some slots2 =>
                         rw [hSet] at hOk
                         injection hOk with hEq
@@ -9963,7 +9963,7 @@ theorem symStepStmtConcrete_step_of_inBounds
                         | none =>
                           rcases get?_some_of_blt_length args valIdx (hLen.symm ▸ hInB) with ⟨_, hSome⟩
                           rw [hArgVal] at hSome
-                          nomatch hSome
+                          cases hSome
                         | some _ =>
                           dsimp only
                           rw [get?_concretizeSymSlots args slots1 dstLoc, hGet]
@@ -9971,7 +9971,7 @@ theorem symStepStmtConcrete_step_of_inBounds
                           dsimp only
                           rcases concretizeSymSlot_eq_of_not_dead args sSlot hNotDead with hSlot | ⟨_, hSlot⟩ <;>
                             (rw [hSlot]; rfl)
-    | _ => nomatch h
+    | _ => cases h
 
 /-- Execute one concrete symbolic step of `body` from `st`, requiring any symbolic
 argument indices to be `< body.argCount`. -/
@@ -10007,16 +10007,16 @@ theorem symStepConcreteInBounds_true_sound
   cases hPhase : body.phase with
   | other _ =>
     rw [hPhase] at h
-    nomatch h
+    cases h
   | runtimePostCleanup | runtimeOptimized =>
     have hNotOther : ∀ msg, body.phase ≠ .other msg := by
-      intro msg hm; rw [hPhase] at hm; nomatch hm
+      intro msg hm; rw [hPhase] at hm; cases hm
     rw [hPhase] at h
     dsimp only at h
     cases hBb : get? body.basicBlocks st.blockIdx with
     | none =>
       rw [hBb] at h
-      nomatch h
+      cases h
     | some bb =>
       rw [hBb] at h
       dsimp only at h
@@ -10027,7 +10027,7 @@ theorem symStepConcreteInBounds_true_sound
         cases hInB : symStepStmtInBounds body.argCount body.localDecls body.layouts st stmt with
         | false =>
           rw [hInB] at h
-          nomatch h
+          cases h
         | true =>
           rw [hInB] at h
           dsimp only at h
@@ -10040,7 +10040,7 @@ theorem symStepConcreteInBounds_true_sound
         cases hLenBb : Nat.beq st.stmtIdx (length bb.statements) with
         | false =>
           rw [hLenBb] at h
-          nomatch h
+          cases h
         | true =>
           rw [hLenBb] at h
           dsimp only at h
@@ -10085,30 +10085,30 @@ theorem symIsReturnTrue_sound
   cases hPhase : body.phase with
   | other _ =>
     rw [hPhase] at h
-    nomatch h
+    cases h
   | runtimePostCleanup | runtimeOptimized =>
     have hNotOther : ∀ msg, body.phase ≠ .other msg := by
-      intro msg hm; rw [hPhase] at hm; nomatch hm
+      intro msg hm; rw [hPhase] at hm; cases hm
     rw [hPhase] at h
     dsimp only at h
     cases hBb : get? body.basicBlocks st.blockIdx with
     | none =>
       rw [hBb] at h
-      nomatch h
+      cases h
     | some bb =>
       rw [hBb] at h
       dsimp only at h
       cases hStmt : get? bb.statements st.stmtIdx with
       | some _ =>
         rw [hStmt] at h
-        nomatch h
+        cases h
       | none =>
         rw [hStmt] at h
         dsimp only at h
         cases hLen : Nat.beq st.stmtIdx (length bb.statements) with
         | false =>
           rw [hLen] at h
-          nomatch h
+          cases h
         | true =>
           rw [hLen] at h
           dsimp only at h
@@ -10125,35 +10125,35 @@ theorem symIsReturnTrue_sound
               cases hGet0 : get? st.slots 0 with
               | none =>
                 rw [hGet0] at h
-                nomatch h
+                cases h
               | some sSlot0 =>
                 rw [hGet0] at h
                 cases sSlot0 with
-                | symArg _ | symPair0 _ _ => nomatch h
+                | symArg _ | symPair0 _ _ => cases h
                 | concrete cSlot0 =>
                   cases cSlot0 with
-                  | dead | uninit => nomatch h
+                  | dead | uninit => cases h
                   | init retVal =>
                     cases retVal with
-                    | uninit | unit | ptr _ _ | aggregate _ _ => nomatch h
+                    | uninit | unit | ptr _ _ | aggregate _ _ => cases h
                     | scalar sc =>
                       cases sc with
                       | mk bits sz =>
                         cases bits with
-                        | zero => nomatch h
+                        | zero => cases h
                         | succ b' =>
                           cases b' with
-                          | succ _ => nomatch h
+                          | succ _ => cases h
                           | zero =>
                             cases sz with
-                            | zero => nomatch h
+                            | zero => cases h
                             | succ sz' =>
                               cases sz' with
-                              | succ _ => nomatch h
+                              | succ _ => cases h
                               | zero =>
                                 rw [hasFrameDeallocProtectorConflict.eq_1]
                                 rfl
-            | _ => nomatch h
+            | _ => cases h
 
 theorem symStepConcreteDeref_true_sound
     (fuel : Nat)
@@ -10199,7 +10199,7 @@ theorem checkSymReturnsTrue_sound :
       (∀ idx w, get? args idx = .some w → valueContainsUninit w = false) →
       checkSymReturnsTrue fuel body st = true →
       evalMirBoolTrueBounded fuel body (concretizeSymState body args st)
-  | .zero, _, _, _, _, _, hCheck => nomatch hCheck
+  | .zero, _, _, _, _, _, hCheck => by cases hCheck
   | .succ fuel, body, args, st, hLen, hArgsInit, hCheck => by
     dsimp only [checkSymReturnsTrue] at hCheck
     cases hStep : symStepConcreteInBounds body st with
@@ -10236,7 +10236,7 @@ theorem isUnsignedUpperBoundOp_of_ensuresUpper
     isUnsignedUpperBoundOp op = true := by
   cases op with
   | le | lt => rfl
-  | _ => nomatch h
+  | _ => cases h
 
 theorem evalUnsignedUpperBoundCmp_eq_true_of_ble
     (op : BinOp)
@@ -10251,12 +10251,12 @@ theorem evalUnsignedUpperBoundCmp_eq_true_of_ble
   | lt =>
     dsimp only [isUnsignedEnsuresUpperOp, evalUnsignedUpperBoundCmp, tightUnsignedUpperBoundBits] at hOp hBle ⊢
     cases b with
-    | zero => nomatch hOp
+    | zero => cases hOp
     | succ k =>
       dsimp only [Nat.pred] at hBle
       rw [(nat_ble_eq_false_iff (.succ k) a).2 (Nat.lt_succ_of_le hBle)]
       rfl
-  | _ => nomatch hOp
+  | _ => cases hOp
 
 /-- Complete an `ensures` upper-bound comparison at `dstLoc` by setting `dstLoc` to `true` (`⟨1, 1⟩`). -/
 def symFinishEnsTrue
@@ -10305,21 +10305,21 @@ theorem symFinishEnsTrue_ok_sound
   cases hExpSz0 : Nat.beq expectedSc.sizeBytes 0 with
   | true =>
     rw [hExpSz0] at hFin
-    nomatch hFin
+    cases hFin
   | false =>
     rw [hExpSz0] at hFin
     dsimp only at hFin
     cases hGetDst : get? slots₂ dstLoc with
     | none =>
       rw [hGetDst] at hFin
-      nomatch hFin
+      cases hFin
     | some dstSlot =>
       rw [hGetDst] at hFin
       have ⟨hNotDead, hOk⟩ := symSlot_not_dead_of_match_some hFin
       cases hSetT : set? slots₂ dstLoc (.concrete (.init (.scalar ⟨1, 1⟩))) with
       | none =>
         rw [hSetT] at hOk
-        nomatch hOk
+        cases hOk
       | some slotsTrue =>
         rw [hSetT] at hOk
         injection hOk with hPair
@@ -10422,23 +10422,23 @@ theorem symExtractEnsuresUpperBound1_sound
   cases hPhase : body.phase with
   | other _ =>
     rw [hPhase] at hExt
-    nomatch hExt
+    cases hExt
   | runtimePostCleanup | runtimeOptimized =>
     have hNotOther : ∀ msg, body.phase ≠ .other msg := by
-      intro msg hm; rw [hPhase] at hm; nomatch hm
+      intro msg hm; rw [hPhase] at hm; cases hm
     rw [hPhase] at hExt
     dsimp only at hExt
     cases hBb : get? body.basicBlocks st.blockIdx with
     | none =>
       rw [hBb] at hExt
-      nomatch hExt
+      cases hExt
     | some bb =>
       rw [hBb] at hExt
       dsimp only at hExt
       cases hStmt : get? bb.statements st.stmtIdx with
       | none =>
         rw [hStmt] at hExt
-        nomatch hExt
+        cases hExt
       | some stmt =>
         rw [hStmt] at hExt
         dsimp only at hExt
@@ -10450,7 +10450,7 @@ theorem symExtractEnsuresUpperBound1_sound
             cases dst with
             | mk dstLoc dstProj =>
               cases dstProj with
-              | cons _ _ => nomatch hExt
+              | cons _ _ => cases hExt
               | nil =>
                 cases rv with
                 | binaryOp op lhsOp rhsOp =>
@@ -10458,52 +10458,52 @@ theorem symExtractEnsuresUpperBound1_sound
                   cases hLhs : evalSymOperand st.slots lhsOp st.borrows body.localDecls body.layouts with
                   | none =>
                     rw [hLhs] at hExt
-                    nomatch hExt
+                    cases hExt
                   | some pair1 =>
                     rw [hLhs] at hExt
                     cases pair1 with
                     | mk sv1 slots1 =>
                       cases sv1 with
-                      | concrete _ | symPair0 _ _ | symGuarded _ _ => nomatch hExt
+                      | concrete _ | symPair0 _ _ | symGuarded _ _ => cases hExt
                       | symArg idx0 =>
                         cases idx0 with
-                        | zero => nomatch hExt
+                        | zero => cases hExt
                         | succ idx1 =>
                           cases idx1 with
-                          | succ _ => nomatch hExt
+                          | succ _ => cases hExt
                           | zero =>
                             dsimp only at hExt
                             cases hRhs : evalSymOperand slots1 rhsOp st.borrows body.localDecls body.layouts with
                             | none =>
                               rw [hRhs] at hExt
-                              nomatch hExt
+                              cases hExt
                             | some pair2 =>
                               rw [hRhs] at hExt
                               cases pair2 with
                               | mk sv2 slots2 =>
                                 cases sv2 with
-                                | symArg _ | symPair0 _ _ | symGuarded _ _ => nomatch hExt
+                                | symArg _ | symPair0 _ _ | symGuarded _ _ => cases hExt
                                 | concrete v2 =>
                                   cases v2 with
-                                  | uninit | unit | ptr _ _ | aggregate _ _ => nomatch hExt
+                                  | uninit | unit | ptr _ _ | aggregate _ _ => cases hExt
                                   | scalar sc0 =>
                                     dsimp only at hExt
                                     cases hOp : isUnsignedEnsuresUpperOp op sc0.bits with
                                     | false =>
                                       rw [hOp] at hExt
-                                      nomatch hExt
+                                      cases hExt
                                     | true =>
                                       rw [hOp] at hExt
                                       cases hSig : operandIsSigned body.localDecls lhsOp body.layouts with
                                       | true =>
                                         rw [hSig] at hExt
-                                        nomatch hExt
+                                        cases hExt
                                       | false =>
                                         rw [hSig] at hExt
                                         cases hSz0 : Nat.beq sc0.sizeBytes 0 with
                                         | true =>
                                           rw [hSz0] at hExt
-                                          nomatch hExt
+                                          cases hExt
                                         | false =>
                                           rw [hSz0] at hExt
                                           dsimp only at hExt
@@ -10554,8 +10554,8 @@ theorem symExtractEnsuresUpperBound1_sound
                                               hUbOp hSz0 hSzEq]
                                             rw [evalUnsignedUpperBoundCmp_eq_true_of_ble _ r sc0.bits hOp hBle]
                                             exact hStepTrue)
-                | _ => nomatch hExt
-          | _ => nomatch hExt
+                | _ => cases hExt
+          | _ => cases hExt
 
 /-- Check that `body` from `st` is satisfied whenever `arg 1` (`ret`) has
 `sizeBytes = boundSc.sizeBytes` and `bits ≤ boundSc.bits`. -/
@@ -10594,7 +10594,7 @@ theorem checkSymEnsuresUpperBound1Loop_sound :
       get? args 1 = .some (.scalar { bits := r, sizeBytes := boundSc.sizeBytes }) →
       r ≤ boundSc.bits →
       evalMirBoolTrueBounded fuel body (concretizeSymState body args st)
-  | .zero, _, _, _, _, _, _, _, hCheck, _, _ => nomatch hCheck
+  | .zero, _, _, _, _, _, _, _, hCheck, _, _ => by cases hCheck
   | .succ fuel, body, args, st, boundSc, r, hLen, hArgsInit, hCheck, hArg1, hBle => by
     dsimp only [checkSymEnsuresUpperBound1Loop] at hCheck
     cases hStep : symStepConcreteInBounds body st with
@@ -10623,7 +10623,7 @@ theorem checkSymEnsuresUpperBound1Loop_sound :
           cases hDerefSym : symStepDerefSymArg body st 1 boundSc.sizeBytes with
           | none =>
             rw [hDerefSym] at hCheck
-            nomatch hCheck
+            cases hCheck
           | some st' =>
             rw [hDerefSym] at hCheck
             (dsimp only at hCheck; rw [strictSymStatePeriodic_eq] at hCheck)
@@ -10639,13 +10639,13 @@ theorem checkSymEnsuresUpperBound1Loop_sound :
             cases hBitsEq : Nat.beq scOut.bits boundSc.bits with
             | false =>
               rw [hBitsEq] at hCheck
-              nomatch hCheck
+              cases hCheck
             | true =>
               rw [hBitsEq] at hCheck
               cases hSzEq : Nat.beq scOut.sizeBytes boundSc.sizeBytes with
               | false =>
                 rw [hSzEq] at hCheck
-                nomatch hCheck
+                cases hCheck
               | true =>
                 rw [hSzEq] at hCheck
                 dsimp only [Bool.and] at hCheck
@@ -10685,7 +10685,7 @@ theorem checkMirEnsuresUpperBound1_sound
   cases hArg2 : Nat.beq ensBody.argCount 2 with
   | false =>
     rw [hArg2] at h_check
-    nomatch h_check
+    cases h_check
   | true =>
     rw [hArg2] at h_check
     dsimp only [Bool.and] at h_check
@@ -10704,7 +10704,7 @@ theorem checkMirEnsuresUpperBound1_sound
         | zero =>
           injection hGet with hEq
           rw [← hEq]
-        | succ _ => nomatch hGet
+        | succ _ => cases hGet
     apply mirBoolPredicateHolds_of_evalMirBoolTrueBounded fuel ensBody args
     rw [← concretizeSymState_initSymState ensBody args hLen]
     exact checkSymEnsuresUpperBound1Loop_sound
@@ -10881,13 +10881,13 @@ theorem dischargeRustSymRange1Auto
   cases hArg1 : Nat.beq c.body.argCount 1 with
   | false =>
     rw [hArg1] at h_bound
-    nomatch h_bound
+    cases h_bound
   | true =>
     rw [hArg1] at h_bound
     cases hReqUb : checkMirUpperBound1ForSubject specFuel c.body reqBody (peekMirUpperBound reqBody) with
     | false =>
       rw [hReqUb] at h_bound
-      nomatch h_bound
+      cases h_bound
     | true =>
       rw [hReqUb] at h_bound
       dsimp only [Bool.and] at h_bound
@@ -10981,13 +10981,13 @@ theorem dischargeRustTotalSymRange1Auto
   cases hArg1 : Nat.beq c.body.argCount 1 with
   | false =>
     rw [hArg1] at h_bound
-    nomatch h_bound
+    cases h_bound
   | true =>
     rw [hArg1] at h_bound
     cases hReqUb : checkMirUpperBound1ForSubject specFuel c.body reqBody (peekMirUpperBound reqBody) with
     | false =>
       rw [hReqUb] at h_bound
-      nomatch h_bound
+      cases h_bound
     | true =>
       rw [hReqUb] at h_bound
       dsimp only [Bool.and] at h_bound
@@ -11031,8 +11031,8 @@ theorem get?_append_left :
     ∀ (xs ys : List Value) (idx : Nat) (v : Value),
       get? xs idx = .some v →
       get? (xs ++ ys) idx = .some v
-  | .nil, _, .zero, _, h => nomatch h
-  | .nil, _, .succ _, _, h => nomatch h
+  | .nil, _, .zero, _, h => by cases h
+  | .nil, _, .succ _, _, h => by cases h
   | _ :: _, _, .zero, _, h => h
   | _ :: rest, ys, .succ idx, v, h => get?_append_left rest ys idx v h
 
@@ -11165,7 +11165,7 @@ theorem checkSymSinglePinExtLoop_sound :
       (∃ b0 : Nat, get? args expectedIdx = .some (.scalar { bits := b0, sizeBytes := expectedSc.sizeBytes })) →
       evalMirBoolHoldBounded fuel body (concretizeSymState body args st) →
       get? args expectedIdx = .some (.scalar expectedSc)
-  | .zero, _, _, _, _, _, hCheck, _, _ => nomatch hCheck
+  | .zero, _, _, _, _, _, hCheck, _, _ => by cases hCheck
   | .succ fuel, body, args, st, expectedIdx, expectedSc, hCheck, hArg, hHold => by
     dsimp only [checkSymSinglePinExtLoop] at hCheck
     cases hStep : symStepConcreteExt body st with
@@ -11184,7 +11184,7 @@ theorem checkSymSinglePinExtLoop_sound :
         dsimp only at hCheck
         rw [strictSymStatePeriodic_eq] at hCheck
         cases hFalse : checkSymReturnsFalseExt fuel body stFalse with
-        | false => rw [hFalse] at hCheck; nomatch hCheck
+        | false => rw [hFalse] at hCheck; cases hCheck
         | true =>
           rw [hFalse] at hCheck
           dsimp only at hCheck
@@ -11212,7 +11212,7 @@ theorem checkSymSinglePinExtLoop_sound :
       | none =>
         rw [hExt] at hCheck
         cases hDeref : symStepDerefSymArg body st expectedIdx expectedSc.sizeBytes with
-        | none => rw [hDeref] at hCheck; nomatch hCheck
+        | none => rw [hDeref] at hCheck; cases hCheck
         | some st' =>
           rw [hDeref] at hCheck
           (dsimp only at hCheck; rw [strictSymStatePeriodic_eq] at hCheck)
@@ -11282,7 +11282,7 @@ theorem checkCalleeEnsuresPinsRet_sound
     cases hArgEq : Nat.beq calleeEnsBody.argCount (.succ (length callArgs)) with
     | false =>
       rw [hArgEq] at hDir
-      nomatch hDir
+      cases hDir
     | true =>
       rw [hArgEq] at hDir
       dsimp only [Bool.and] at hDir
@@ -11307,21 +11307,21 @@ theorem checkCalleeEnsuresPinsRet_sound
     cases hHasDeref : mirBodyHasCopyDeref calleeEnsBody with
     | false =>
       rw [hHasDeref] at h_check
-      nomatch h_check
+      cases h_check
     | true =>
       rw [hHasDeref] at h_check h_ret_ty
       dsimp only [Bool.and, Bool.not, OptRetIsScalarOfWidth] at h_check h_ret_ty
       cases hArgEq : Nat.beq calleeEnsBody.argCount (.succ (length callArgs)) with
       | false =>
         rw [hArgEq] at h_check
-        nomatch h_check
+        cases h_check
       | true =>
         rw [hArgEq] at h_check
         dsimp only [Bool.and] at h_check
         cases hWidthEq : Nat.beq (peekCalleeEnsuresRetWidth calleeEnsBody) expectedRet.sizeBytes with
         | false =>
           rw [hWidthEq] at h_check
-          nomatch h_check
+          cases h_check
         | true =>
           rw [hWidthEq] at h_check
           dsimp only [Bool.and] at h_check
@@ -11484,7 +11484,7 @@ theorem wpMirModularBounded_of_checkMirRustModularPinnedSpec
     this subjectFuel _ h_ok
   intro fuel
   induction fuel with
-  | zero => intro _ h; nomatch h
+  | zero => intro _ h; cases h
   | succ fuel' ih =>
     intro st h
     unfold checkMirRustModularPinnedSpecLoop at h
@@ -11499,15 +11499,15 @@ theorem wpMirModularBounded_of_checkMirRustModularPinnedSpec
         simp only [strictValue_eq] at h
         exact h_post rv m (optMirBoolPredicateHolds_of_checkBounded
           specFuel optSubjectEnsBody (args ++ [rv]) h)
-      | panic => nomatch h
-      | abort => nomatch h
+      | panic => cases h
+      | abort => cases h
     | tau st' =>
       simp only [h_step] at h ⊢
       exact ih st' h
     | vis i k =>
       simp only [h_step] at h ⊢
       cases i with
-      | inl f => nomatch h
+      | inl f => cases h
       | inr rest =>
         cases rest with
         | inl e =>
@@ -11522,7 +11522,7 @@ theorem wpMirModularBounded_of_checkMirRustModularPinnedSpec
             cases hExt : extractCalleeEnsuresRetPin specFuel calleeEnsBody req.args with
             | none =>
               rw [hExt] at h
-              nomatch h
+              cases h
             | some expectedRet =>
               rw [hExt] at h
               dsimp only at h
@@ -11531,19 +11531,19 @@ theorem wpMirModularBounded_of_checkMirRustModularPinnedSpec
               cases hPath : decide (req.defPath = calleeDefPath) with
               | false =>
                 rw [hPath] at h
-                nomatch h
+                cases h
               | true =>
                 rw [hPath] at h
                 cases hLen : Nat.beq (length req.args) calleeArgCount with
                 | false =>
                   rw [hLen] at h
-                  nomatch h
+                  cases h
                 | true =>
                   rw [hLen] at h
                   cases hReq : checkOptMirBoolBounded specFuel optCalleeReqBody req.args with
                   | false =>
                     rw [hReq] at h
-                    nomatch h
+                    cases h
                   | true =>
                     rw [hReq] at h
                     dsimp only [Bool.and] at h
@@ -11551,7 +11551,7 @@ theorem wpMirModularBounded_of_checkMirRustModularPinnedSpec
                       checkCalleeEnsuresPinsRet specFuel calleeEnsBody req.args expectedRet with
                     | false =>
                       rw [hPin] at h
-                      nomatch h
+                      cases h
                     | true =>
                       rw [hPin] at h
                       dsimp only [Bool.and] at h
@@ -11696,14 +11696,14 @@ theorem dischargeRustModularContractAuto
   cases hArgEq : Nat.beq subjectBody.argCount (length expected) with
   | false =>
     rw [hArgEq] at h_check
-    nomatch h_check
+    cases h_check
   | true =>
     rw [hArgEq] at h_check
     dsimp only [Bool.and] at h_check
     cases hPins : checkOptMirRequiresPinsScalarsForSubject specFuel subjectBody optSubjectReqBody expected with
     | false =>
       rw [hPins] at h_check
-      nomatch h_check
+      cases h_check
     | true =>
       rw [hPins] at h_check
       dsimp only [Bool.and] at h_check
@@ -11868,7 +11868,7 @@ theorem dischargeRustModularBoundedRange1Auto
   cases hExt : extractMirUpperBound1 specFuel subjectReqBody with
   | none =>
     rw [hExt] at h_check
-    nomatch h_check
+    cases h_check
   | some boundSc =>
     rw [hExt] at h_check h_typed
     dsimp only at h_check h_typed
@@ -11877,14 +11877,14 @@ theorem dischargeRustModularBoundedRange1Auto
     cases hArg1 : Nat.beq subjectBody.argCount 1 with
     | false =>
       rw [hArg1] at h_check
-      nomatch h_check
+      cases h_check
     | true =>
       rw [hArg1] at h_check
       dsimp only [Bool.and] at h_check
       cases hUb : checkMirUpperBound1ForSubject specFuel subjectBody subjectReqBody boundSc with
       | false =>
         rw [hUb] at h_check
-        nomatch h_check
+        cases h_check
       | true =>
         rw [hUb] at h_check
         dsimp only [Bool.and] at h_check
@@ -11934,7 +11934,7 @@ theorem get?_two_eq_of_blt
   | succ idx1 =>
     cases idx1 with
     | zero => rfl
-    | succ _ => nomatch hBlt
+    | succ _ => cases hBlt
 
 theorem symStepDerefLoadSlice_true_sound
     (fuel : Nat)
@@ -11950,38 +11950,38 @@ theorem symStepDerefLoadSlice_true_sound
   dsimp only [symStepDerefLoadSlice] at h
   change stepResultTrueBounded fuel body (stepMirFn body (concretizeSymState body [v, v] st))
   cases hPhase : body.phase with
-  | other _ => rw [hPhase] at h; nomatch h
+  | other _ => rw [hPhase] at h; cases h
   | runtimePostCleanup | runtimeOptimized =>
     have hNotOther : ∀ msg, body.phase ≠ .other msg := by
-      intro msg hm; rw [hPhase] at hm; nomatch hm
+      intro msg hm; rw [hPhase] at hm; cases hm
     rw [hPhase] at h
     dsimp only at h
     cases hBb : get? body.basicBlocks st.blockIdx with
-    | none => rw [hBb] at h; nomatch h
+    | none => rw [hBb] at h; cases h
     | some bb =>
       rw [hBb] at h
       dsimp only at h
       cases hStmt : get? bb.statements st.stmtIdx with
-      | none => rw [hStmt] at h; nomatch h
+      | none => rw [hStmt] at h; cases h
       | some stmt =>
         rw [hStmt] at h
         dsimp only at h
         cases hMatch : symMatchDerefSymArgLoad body st stmt with
-        | none => rw [hMatch] at h; nomatch h
+        | none => rw [hMatch] at h; cases h
         | some tup =>
           rw [hMatch] at h
           rcases tup with ⟨idx, uKind, dstLoc, borrows₂⟩
           dsimp only at h
           cases hBlt : Nat.blt idx body.argCount with
-          | false => rw [hBlt] at h; nomatch h
+          | false => rw [hBlt] at h; cases h
           | true =>
             rw [hBlt] at h
             cases hKindSz : Nat.beq (uintBytesOfKind uKind) expectedSc.sizeBytes with
-            | false => rw [hKindSz] at h; nomatch h
+            | false => rw [hKindSz] at h; cases h
             | true =>
               rw [hKindSz] at h
               cases hSet : set? st.slots dstLoc (.concrete (.init (.scalar expectedSc))) with
-              | none => rw [hSet] at h; nomatch h
+              | none => rw [hSet] at h; cases h
               | some slots₂ =>
                 rw [hSet] at h
                 injection h with hSt'
@@ -12024,7 +12024,7 @@ theorem checkSymSliceBoolTrueBounded_sound :
       extractValueScalarSlice0? v expectedSc.sizeBytes = .some expectedSc →
       checkSymSliceBoolTrueBounded fuel body expectedSc st = true →
       evalMirBoolTrueBounded fuel body (concretizeSymState body [v, v] st)
-  | .zero, _, _, _, _, _, _, hCheck => nomatch hCheck
+  | .zero, _, _, _, _, _, _, hCheck => by cases hCheck
   | .succ fuel, body, v, expectedSc, st, hArgCount, hSlice, hCheck => by
     dsimp only [checkSymSliceBoolTrueBounded] at hCheck
     have hLen : length [v, v] = body.argCount := Eq.symm hArgCount
@@ -12037,7 +12037,7 @@ theorem checkSymSliceBoolTrueBounded_sound :
       | succ idx1 =>
         cases idx1 with
         | zero => injection hGet with hEq; rw [← hEq]; exact hVInit
-        | succ _ => nomatch hGet
+        | succ _ => cases hGet
     cases hStep1 : symStepConcreteInBounds body st with
     | some st' =>
       rw [hStep1] at hCheck
@@ -12112,24 +12112,24 @@ theorem wpCoalBounded_of_symIsReturnSymArg0
   unfold wpCoalBounded stepMirState
   dsimp only
   cases hPhase : body.phase with
-  | other _ => rw [hPhase] at hRet; nomatch hRet
+  | other _ => rw [hPhase] at hRet; cases hRet
   | runtimePostCleanup | runtimeOptimized =>
     have hNotOther : ∀ msg, body.phase ≠ .other msg := by
-      intro msg hm; rw [hPhase] at hm; nomatch hm
+      intro msg hm; rw [hPhase] at hm; cases hm
     rw [hPhase] at hRet
     dsimp only at hRet
     cases hBb : get? body.basicBlocks st.blockIdx with
-    | none => rw [hBb] at hRet; nomatch hRet
+    | none => rw [hBb] at hRet; cases hRet
     | some bb =>
       rw [hBb] at hRet
       dsimp only at hRet
       cases hStmt : get? bb.statements st.stmtIdx with
-      | some _ => rw [hStmt] at hRet; nomatch hRet
+      | some _ => rw [hStmt] at hRet; cases hRet
       | none =>
         rw [hStmt] at hRet
         dsimp only at hRet
         cases hLen : Nat.beq st.stmtIdx (length bb.statements) with
-        | false => rw [hLen] at hRet; nomatch hRet
+        | false => rw [hLen] at hRet; cases hRet
         | true =>
           rw [hLen] at hRet
           dsimp only at hRet
@@ -12144,14 +12144,14 @@ theorem wpCoalBounded_of_symIsReturnSymArg0
               dsimp only [evalTerminator, concretizeSymState, concretizeSymMemory]
               rw [get?_concretizeSymSlots [v] st.slots 0]
               cases hGet0 : get? st.slots 0 with
-              | none => rw [hGet0] at hRet; nomatch hRet
+              | none => rw [hGet0] at hRet; cases hRet
               | some sSlot0 =>
                 rw [hGet0] at hRet
                 cases sSlot0 with
-                | concrete _ | symPair0 _ _ => nomatch hRet
+                | concrete _ | symPair0 _ _ => cases hRet
                 | symArg idx0 =>
                   cases idx0 with
-                  | succ _ => nomatch hRet
+                  | succ _ => cases hRet
                   | zero =>
                     rw [hasFrameDeallocProtectorConflict.eq_1]
                     dsimp only [concretizeSymSlot, get?, List.getElem?_cons_zero]
@@ -12162,7 +12162,7 @@ theorem wpCoalBounded_of_symIsReturnSymArg0
                     injection hPair with hRv _
                     subst hRv
                     exact hP
-            | _ => nomatch hRet
+            | _ => cases hRet
 
 theorem wpCoalBounded_of_checkSymReturnsSymArg0 :
     ∀ (fuel : Nat)
@@ -12177,7 +12177,7 @@ theorem wpCoalBounded_of_checkSymReturnsSymArg0 :
       wpCoalBounded fuel mirDefaultWP (stepMirState body)
         (fun out _ => ∀ retVal mem', out = .normal (retVal, mem') → P retVal)
         (.running (concretizeSymState body [v] st)) PUnit.unit
-  | .zero, _, _, _, _, _, _, hCheck, _ => nomatch hCheck
+  | .zero, _, _, _, _, _, _, hCheck, _ => by cases hCheck
   | .succ fuel, body, v, st, P, hArg1, hVInit, hCheck, hP => by
     dsimp only [checkSymReturnsSymArg0] at hCheck
     have hLen : length [v] = body.argCount := Eq.symm hArg1
@@ -12185,7 +12185,7 @@ theorem wpCoalBounded_of_checkSymReturnsSymArg0 :
       intro idx w hGet
       cases idx with
       | zero => injection hGet with hEq; rw [← hEq]; exact hVInit
-      | succ _ => nomatch hGet
+      | succ _ => cases hGet
     cases hStep : symStepConcreteInBounds body st with
     | none =>
       rw [hStep] at hCheck
@@ -12198,14 +12198,14 @@ theorem wpCoalBounded_of_checkSymReturnsSymArg0 :
       unfold wpCoalBounded stepMirState
       dsimp only
       cases hPhase : body.phase with
-      | other _ => rw [hPhase] at hStep; nomatch hStep
+      | other _ => rw [hPhase] at hStep; cases hStep
       | runtimePostCleanup | runtimeOptimized =>
         have hNotOther : ∀ msg, body.phase ≠ .other msg := by
-          intro msg hm; rw [hPhase] at hm; nomatch hm
+          intro msg hm; rw [hPhase] at hm; cases hm
         rw [hPhase] at hStep
         dsimp only at hStep
         cases hBb : get? body.basicBlocks st.blockIdx with
-        | none => rw [hBb] at hStep; nomatch hStep
+        | none => rw [hBb] at hStep; cases hStep
         | some bb =>
           rw [hBb] at hStep
           dsimp only at hStep
@@ -12214,7 +12214,7 @@ theorem wpCoalBounded_of_checkSymReturnsSymArg0 :
             rw [hStmt] at hStep
             dsimp only at hStep
             cases hInB : symStepStmtInBounds body.argCount body.localDecls body.layouts st stmt with
-            | false => rw [hInB] at hStep; nomatch hStep
+            | false => rw [hInB] at hStep; cases hStep
             | true =>
               rw [hInB] at hStep
               dsimp only at hStep
@@ -12225,7 +12225,7 @@ theorem wpCoalBounded_of_checkSymReturnsSymArg0 :
             rw [hStmt] at hStep
             dsimp only at hStep
             cases hLenBb : Nat.beq st.stmtIdx (length bb.statements) with
-            | false => rw [hLenBb] at hStep; nomatch hStep
+            | false => rw [hLenBb] at hStep; cases hStep
             | true =>
               rw [hLenBb] at hStep
               dsimp only at hStep
@@ -12358,13 +12358,13 @@ theorem dischargeRustEqScalar1
       checkMirRequiresPinsScalars_sound
         specFuel reqBody [expectedSc] args hSlicePins h_len h_req
     cases args with
-    | nil => nomatch h_len
+    | nil => cases h_len
     | cons v0 restArgs =>
       cases restArgs with
       | cons _ _ =>
         dsimp only [length] at h_len
         injection h_len with h_len'
-        nomatch h_len'
+        cases h_len'
       | nil =>
         rcases hPins with ⟨⟨vPin, hGet0, hSlice0⟩, _⟩
         dsimp only [get?] at hGet0
@@ -12373,7 +12373,7 @@ theorem dischargeRustEqScalar1
         have hCalleesNil : c.callees = .nil := by
           cases hCal : c.callees with
           | nil => rfl
-          | cons _ _ => rw [hCal] at hNilCallees; nomatch hNilCallees
+          | cons _ _ => rw [hCal] at hNilCallees; cases hNilCallees
         have hEnsHolds : MirBoolPredicateHoldsWithCallees ensBody c.callees [v0, v0] := by
           rw [hCalleesNil]
           change MirBoolPredicateHolds ensBody [v0, v0]

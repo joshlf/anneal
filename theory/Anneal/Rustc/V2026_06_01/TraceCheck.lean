@@ -99,9 +99,9 @@ theorem scalarIntEq_sound {s₁ s₂ : ScalarInt}
       unfold scalarIntEq at h
       revert h
       cases hb : Nat.beq b₁ b₂ <;> cases hsz : Nat.beq sz₁ sz₂ <;> intro h
-      · nomatch h
-      · nomatch h
-      · nomatch h
+      · cases h
+      · cases h
+      · cases h
       · rw [Nat.beq_eq.mp hb, Nat.beq_eq.mp hsz]
 
 theorem scalarIntEq_refl (s : ScalarInt) : scalarIntEq s s = true := by
@@ -132,9 +132,9 @@ theorem provenancePtrEq_sound {p₁ p₂ : ProvenancePtr}
       unfold provenancePtrEq at h
       revert h
       cases ha : Nat.beq a₁ a₂ <;> cases ho : Nat.beq o₁ o₂ <;> intro h
-      · nomatch h
-      · nomatch h
-      · nomatch h
+      · cases h
+      · cases h
+      · cases h
       · rw [Nat.beq_eq.mp ha, Nat.beq_eq.mp ho]
 
 theorem provenancePtrEq_refl (p : ProvenancePtr) : provenancePtrEq p p = true := by
@@ -179,44 +179,44 @@ mutual
     | unit =>
       cases v₂ with
       | unit => rfl
-      | scalar _ => nomatch h
-      | ptr _ _ => nomatch h
-      | aggregate _ _ => nomatch h
-      | uninit => nomatch h
+      | scalar _ => cases h
+      | ptr _ _ => cases h
+      | aggregate _ _ => cases h
+      | uninit => cases h
     | uninit =>
       cases v₂ with
       | uninit => rfl
-      | unit => nomatch h
-      | scalar _ => nomatch h
-      | ptr _ _ => nomatch h
-      | aggregate _ _ => nomatch h
+      | unit => cases h
+      | scalar _ => cases h
+      | ptr _ _ => cases h
+      | aggregate _ _ => cases h
     | scalar s₁ =>
       cases v₂ with
       | scalar s₂ =>
         exact congrArg Value.scalar (scalarIntEq_sound h)
-      | _ => nomatch h
+      | _ => cases h
     | ptr p₁ sz₁ =>
       cases v₂ with
       | ptr p₂ sz₂ =>
         unfold valueEq at h
         revert h
         cases hp : provenancePtrEq p₁ p₂ <;> cases hsz : Nat.beq sz₁ sz₂ <;> intro h
-        · nomatch h
-        · nomatch h
-        · nomatch h
+        · cases h
+        · cases h
+        · cases h
         · rw [provenancePtrEq_sound hp, Nat.beq_eq.mp hsz]
-      | _ => nomatch h
+      | _ => cases h
     | aggregate var₁ fs₁ =>
       cases v₂ with
       | aggregate var₂ fs₂ =>
         unfold valueEq at h
         revert h
         cases hv : Nat.beq var₁ var₂ <;> cases hfs : valueListEq fs₁ fs₂ <;> intro h
-        · nomatch h
-        · nomatch h
-        · nomatch h
+        · cases h
+        · cases h
+        · cases h
         · rw [Nat.beq_eq.mp hv, valueListEq_sound hfs]
-      | _ => nomatch h
+      | _ => cases h
 
   theorem valueListEq_sound {vs₁ vs₂ : List Value}
       (h : valueListEq vs₁ vs₂ = true) : vs₁ = vs₂ := by
@@ -224,17 +224,17 @@ mutual
     | nil =>
       cases vs₂ with
       | nil => rfl
-      | cons _ _ => nomatch h
+      | cons _ _ => cases h
     | cons v₁ rest₁ =>
       cases vs₂ with
-      | nil => nomatch h
+      | nil => cases h
       | cons v₂ rest₂ =>
         unfold valueListEq at h
         revert h
         cases hv : valueEq v₁ v₂ <;> cases hrest : valueListEq rest₁ rest₂ <;> intro h
-        · nomatch h
-        · nomatch h
-        · nomatch h
+        · cases h
+        · cases h
+        · cases h
         · rw [valueEq_sound hv, valueListEq_sound hrest]
 end
 
@@ -347,50 +347,50 @@ theorem valueHeadEq_sound
   | unit =>
     cases v₂ with
     | unit => rfl
-    | scalar _ => nomatch h
-    | ptr _ _ => nomatch h
-    | aggregate _ _ => nomatch h
-    | uninit => nomatch h
+    | scalar _ => cases h
+    | ptr _ _ => cases h
+    | aggregate _ _ => cases h
+    | uninit => cases h
   | uninit =>
     cases v₂ with
     | uninit => rfl
-    | unit => nomatch h
-    | scalar _ => nomatch h
-    | ptr _ _ => nomatch h
-    | aggregate _ _ => nomatch h
+    | unit => cases h
+    | scalar _ => cases h
+    | ptr _ _ => cases h
+    | aggregate _ _ => cases h
   | scalar s₁ =>
     cases v₂ with
-    | unit => nomatch h
+    | unit => cases h
     | scalar s₂ => exact congrArg Value.scalar (scalarIntEq_sound h)
-    | ptr _ _ => nomatch h
-    | aggregate _ _ => nomatch h
-    | uninit => nomatch h
+    | ptr _ _ => cases h
+    | aggregate _ _ => cases h
+    | uninit => cases h
   | ptr p₁ sz₁ =>
     cases v₂ with
-    | unit => nomatch h
-    | scalar _ => nomatch h
+    | unit => cases h
+    | scalar _ => cases h
     | ptr p₂ sz₂ =>
       rcases Bool.and_eq_true_iff.mp h with ⟨hp, hsz⟩
       rw [provenancePtrEq_sound hp, Nat.beq_eq.mp hsz]
-    | aggregate _ _ => nomatch h
-    | uninit => nomatch h
+    | aggregate _ _ => cases h
+    | uninit => cases h
   | aggregate var₁ fs₁ =>
     cases v₂ with
-    | unit => nomatch h
-    | scalar _ => nomatch h
-    | ptr _ _ => nomatch h
+    | unit => cases h
+    | scalar _ => cases h
+    | ptr _ _ => cases h
     | aggregate var₂ fs₂ =>
       rcases Bool.and_eq_true_iff.mp h with ⟨hvar, hfs⟩
       rw [Nat.beq_eq.mp hvar, h_ih hfs]
-    | uninit => nomatch h
+    | uninit => cases h
 
 theorem valueListEqFuel_sound :
     ∀ (fuel : Nat) {xs ys : List Value},
       valueListEqFuel fuel xs ys = true → xs = ys
-  | 0, _, _, h => nomatch h
+  | 0, _, _, h => by cases h
   | _ + 1, [], [], _ => rfl
-  | _ + 1, [], _ :: _, h => nomatch h
-  | _ + 1, _ :: _, [], h => nomatch h
+  | _ + 1, [], _ :: _, h => by cases h
+  | _ + 1, _ :: _, [], h => by cases h
   | fuel + 1, v₁ :: vs₁, v₂ :: vs₂, h => by
     change
       (valueHeadEq (valueListEqFuel fuel) v₁ v₂ &&
@@ -444,30 +444,33 @@ deriving instance DecidableEq, Repr for Safety
 
 mutual
   @[reducible]
-  def rigidTyEq : RigidTy → RigidTy → Bool
-    | .bool, .bool => true
-    | .char, .char => true
-    | .int w₁, .int w₂ => decide (w₁ = w₂)
-    | .uint w₁, .uint w₂ => decide (w₁ = w₂)
-    | .float w₁, .float w₂ => decide (w₁ = w₂)
-    | .never, .never => true
-    | .str, .str => true
-    | .tuple fs₁, .tuple fs₂ => rigidTyListEq fs₁ fs₂
-    | .array e₁ n₁, .array e₂ n₂ => rigidTyEq e₁ e₂ && Nat.beq n₁ n₂
-    | .slice e₁, .slice e₂ => rigidTyEq e₁ e₂
-    | .ref m₁ p₁, .ref m₂ p₂ => decide (m₁ = m₂) && rigidTyEq p₁ p₂
-    | .rawPtr m₁ p₁, .rawPtr m₂ p₂ => decide (m₁ = m₂) && rigidTyEq p₁ p₂
-    | .adt d₁ a₁, .adt d₂ a₂ => (d₁ == d₂) && rigidTyListEq a₁ a₂
-    | .fnDef d₁ a₁, .fnDef d₂ a₂ => (d₁ == d₂) && rigidTyListEq a₁ a₂
-    | .fnPtr i₁ o₁ s₁ c₁, .fnPtr i₂ o₂ s₂ c₂ =>
-      rigidTyListEq i₁ i₂ && rigidTyEq o₁ o₂ && decide (s₁ = s₂) && decide (c₁ = c₂)
-    | .closure d₁ u₁, .closure d₂ u₂ => (d₁ == d₂) && rigidTyListEq u₁ u₂
-    | .dynamic d₁, .dynamic d₂ => d₁ == d₂
-    | .foreign d₁, .foreign d₂ => d₁ == d₂
-    | .param i₁ n₁, .param i₂ n₂ => Nat.beq i₁ i₂ && (n₁ == n₂)
-    | .alias d₁ a₁, .alias d₂ a₂ => (d₁ == d₂) && rigidTyListEq a₁ a₂
-    | .other s₁, .other s₂ => s₁ == s₂
-    | _, _ => false
+  def rigidTyEq (t₁ t₂ : RigidTy) : Bool :=
+    match t₁ with
+    | .bool => match t₂ with | .bool => true | _ => false
+    | .char => match t₂ with | .char => true | _ => false
+    | .int w₁ => match t₂ with | .int w₂ => decide (w₁ = w₂) | _ => false
+    | .uint w₁ => match t₂ with | .uint w₂ => decide (w₁ = w₂) | _ => false
+    | .float w₁ => match t₂ with | .float w₂ => decide (w₁ = w₂) | _ => false
+    | .never => match t₂ with | .never => true | _ => false
+    | .str => match t₂ with | .str => true | _ => false
+    | .tuple fs₁ => match t₂ with | .tuple fs₂ => rigidTyListEq fs₁ fs₂ | _ => false
+    | .array e₁ n₁ => match t₂ with | .array e₂ n₂ => rigidTyEq e₁ e₂ && Nat.beq n₁ n₂ | _ => false
+    | .slice e₁ => match t₂ with | .slice e₂ => rigidTyEq e₁ e₂ | _ => false
+    | .ref m₁ p₁ => match t₂ with | .ref m₂ p₂ => decide (m₁ = m₂) && rigidTyEq p₁ p₂ | _ => false
+    | .rawPtr m₁ p₁ => match t₂ with | .rawPtr m₂ p₂ => decide (m₁ = m₂) && rigidTyEq p₁ p₂ | _ => false
+    | .adt d₁ a₁ => match t₂ with | .adt d₂ a₂ => (d₁ == d₂) && rigidTyListEq a₁ a₂ | _ => false
+    | .fnDef d₁ a₁ => match t₂ with | .fnDef d₂ a₂ => (d₁ == d₂) && rigidTyListEq a₁ a₂ | _ => false
+    | .fnPtr i₁ o₁ s₁ c₁ =>
+      match t₂ with
+      | .fnPtr i₂ o₂ s₂ c₂ =>
+        rigidTyListEq i₁ i₂ && rigidTyEq o₁ o₂ && decide (s₁ = s₂) && decide (c₁ = c₂)
+      | _ => false
+    | .closure d₁ u₁ => match t₂ with | .closure d₂ u₂ => (d₁ == d₂) && rigidTyListEq u₁ u₂ | _ => false
+    | .dynamic d₁ => match t₂ with | .dynamic d₂ => d₁ == d₂ | _ => false
+    | .foreign d₁ => match t₂ with | .foreign d₂ => d₁ == d₂ | _ => false
+    | .param i₁ n₁ => match t₂ with | .param i₂ n₂ => Nat.beq i₁ i₂ && (n₁ == n₂) | _ => false
+    | .alias d₁ a₁ => match t₂ with | .alias d₂ a₂ => (d₁ == d₂) && rigidTyListEq a₁ a₂ | _ => false
+    | .other s₁ => match t₂ with | .other s₂ => s₁ == s₂ | _ => false
 
   @[reducible]
   def rigidTyListEq : List RigidTy → List RigidTy → Bool
@@ -480,147 +483,147 @@ mutual
   theorem rigidTyEq_sound {t₁ t₂ : RigidTy}
       (h : rigidTyEq t₁ t₂ = true) : t₁ = t₂ := by
     cases t₁ with
-    | bool => cases t₂ with | bool => rfl | _ => nomatch h
-    | char => cases t₂ with | char => rfl | _ => nomatch h
-    | never => cases t₂ with | never => rfl | _ => nomatch h
-    | str => cases t₂ with | str => rfl | _ => nomatch h
+    | bool => cases t₂ with | bool => rfl | _ => cases h
+    | char => cases t₂ with | char => rfl | _ => cases h
+    | never => cases t₂ with | never => rfl | _ => cases h
+    | str => cases t₂ with | str => rfl | _ => cases h
     | int w₁ =>
       cases t₂ with
       | int w₂ => exact congrArg RigidTy.int (of_decide_eq_true h)
-      | _ => nomatch h
+      | _ => cases h
     | uint w₁ =>
       cases t₂ with
       | uint w₂ => exact congrArg RigidTy.uint (of_decide_eq_true h)
-      | _ => nomatch h
+      | _ => cases h
     | float w₁ =>
       cases t₂ with
       | float w₂ => exact congrArg RigidTy.float (of_decide_eq_true h)
-      | _ => nomatch h
+      | _ => cases h
     | tuple fs₁ =>
       cases t₂ with
       | tuple fs₂ => exact congrArg RigidTy.tuple (rigidTyListEq_sound h)
-      | _ => nomatch h
+      | _ => cases h
     | array e₁ n₁ =>
       cases t₂ with
       | array e₂ n₂ =>
-        unfold rigidTyEq at h
+        unfold rigidTyEq at h; dsimp only at h
         revert h
         cases he : rigidTyEq e₁ e₂ <;> cases hn : Nat.beq n₁ n₂ <;> intro h
-        · nomatch h
-        · nomatch h
-        · nomatch h
+        · cases h
+        · cases h
+        · cases h
         · rw [rigidTyEq_sound he, Nat.beq_eq.mp hn]
-      | _ => nomatch h
+      | _ => cases h
     | slice e₁ =>
       cases t₂ with
       | slice e₂ => exact congrArg RigidTy.slice (rigidTyEq_sound h)
-      | _ => nomatch h
+      | _ => cases h
     | ref m₁ p₁ =>
       cases t₂ with
       | ref m₂ p₂ =>
-        unfold rigidTyEq at h
+        unfold rigidTyEq at h; dsimp only at h
         revert h
         cases hm : decide (m₁ = m₂) <;> cases hp : rigidTyEq p₁ p₂ <;> intro h
-        · nomatch h
-        · nomatch h
-        · nomatch h
+        · cases h
+        · cases h
+        · cases h
         · rw [of_decide_eq_true hm, rigidTyEq_sound hp]
-      | _ => nomatch h
+      | _ => cases h
     | rawPtr m₁ p₁ =>
       cases t₂ with
       | rawPtr m₂ p₂ =>
-        unfold rigidTyEq at h
+        unfold rigidTyEq at h; dsimp only at h
         revert h
         cases hm : decide (m₁ = m₂) <;> cases hp : rigidTyEq p₁ p₂ <;> intro h
-        · nomatch h
-        · nomatch h
-        · nomatch h
+        · cases h
+        · cases h
+        · cases h
         · rw [of_decide_eq_true hm, rigidTyEq_sound hp]
-      | _ => nomatch h
+      | _ => cases h
     | adt d₁ a₁ =>
       cases t₂ with
       | adt d₂ a₂ =>
-        unfold rigidTyEq at h
+        unfold rigidTyEq at h; dsimp only at h
         revert h
         cases hd : (d₁ == d₂) <;> cases ha : rigidTyListEq a₁ a₂ <;> intro h
-        · nomatch h
-        · nomatch h
-        · nomatch h
+        · cases h
+        · cases h
+        · cases h
         · rw [beq_iff_eq.mp hd, rigidTyListEq_sound ha]
-      | _ => nomatch h
+      | _ => cases h
     | fnDef d₁ a₁ =>
       cases t₂ with
       | fnDef d₂ a₂ =>
-        unfold rigidTyEq at h
+        unfold rigidTyEq at h; dsimp only at h
         revert h
         cases hd : (d₁ == d₂) <;> cases ha : rigidTyListEq a₁ a₂ <;> intro h
-        · nomatch h
-        · nomatch h
-        · nomatch h
+        · cases h
+        · cases h
+        · cases h
         · rw [beq_iff_eq.mp hd, rigidTyListEq_sound ha]
-      | _ => nomatch h
+      | _ => cases h
     | fnPtr i₁ o₁ s₁ conv₁ =>
       cases t₂ with
       | fnPtr i₂ o₂ s₂ conv₂ =>
-        unfold rigidTyEq at h
+        unfold rigidTyEq at h; dsimp only at h
         revert h
         cases hi : rigidTyListEq i₁ i₂
-        · intro h; nomatch h
+        · intro h; cases h
         · cases ho : rigidTyEq o₁ o₂
-          · intro h; nomatch h
+          · intro h; cases h
           · cases hs : decide (s₁ = s₂)
-            · intro h; nomatch h
+            · intro h; cases h
             · cases hc : decide (conv₁ = conv₂)
-              · intro h; nomatch h
+              · intro h; cases h
               · intro _
                 rw [rigidTyListEq_sound hi, rigidTyEq_sound ho,
                   of_decide_eq_true hs, of_decide_eq_true hc]
-      | _ => nomatch h
+      | _ => cases h
     | closure d₁ u₁ =>
       cases t₂ with
       | closure d₂ u₂ =>
-        unfold rigidTyEq at h
+        unfold rigidTyEq at h; dsimp only at h
         revert h
         cases hd : (d₁ == d₂) <;> cases hu : rigidTyListEq u₁ u₂ <;> intro h
-        · nomatch h
-        · nomatch h
-        · nomatch h
+        · cases h
+        · cases h
+        · cases h
         · rw [beq_iff_eq.mp hd, rigidTyListEq_sound hu]
-      | _ => nomatch h
+      | _ => cases h
     | dynamic d₁ =>
       cases t₂ with
       | dynamic d₂ => exact congrArg RigidTy.dynamic (beq_iff_eq.mp h)
-      | _ => nomatch h
+      | _ => cases h
     | foreign d₁ =>
       cases t₂ with
       | foreign d₂ => exact congrArg RigidTy.foreign (beq_iff_eq.mp h)
-      | _ => nomatch h
+      | _ => cases h
     | param i₁ n₁ =>
       cases t₂ with
       | param i₂ n₂ =>
-        unfold rigidTyEq at h
+        unfold rigidTyEq at h; dsimp only at h
         revert h
         cases hi : Nat.beq i₁ i₂ <;> cases hn : (n₁ == n₂) <;> intro h
-        · nomatch h
-        · nomatch h
-        · nomatch h
+        · cases h
+        · cases h
+        · cases h
         · rw [Nat.beq_eq.mp hi, beq_iff_eq.mp hn]
-      | _ => nomatch h
+      | _ => cases h
     | alias d₁ a₁ =>
       cases t₂ with
       | alias d₂ a₂ =>
-        unfold rigidTyEq at h
+        unfold rigidTyEq at h; dsimp only at h
         revert h
         cases hd : (d₁ == d₂) <;> cases ha : rigidTyListEq a₁ a₂ <;> intro h
-        · nomatch h
-        · nomatch h
-        · nomatch h
+        · cases h
+        · cases h
+        · cases h
         · rw [beq_iff_eq.mp hd, rigidTyListEq_sound ha]
-      | _ => nomatch h
+      | _ => cases h
     | other s₁ =>
       cases t₂ with
       | other s₂ => exact congrArg RigidTy.other (beq_iff_eq.mp h)
-      | _ => nomatch h
+      | _ => cases h
 
   theorem rigidTyListEq_sound {ts₁ ts₂ : List RigidTy}
       (h : rigidTyListEq ts₁ ts₂ = true) : ts₁ = ts₂ := by
@@ -628,17 +631,17 @@ mutual
     | nil =>
       cases ts₂ with
       | nil => rfl
-      | cons _ _ => nomatch h
+      | cons _ _ => cases h
     | cons t₁ rest₁ =>
       cases ts₂ with
-      | nil => nomatch h
+      | nil => cases h
       | cons t₂ rest₂ =>
         unfold rigidTyListEq at h
         revert h
         cases ht : rigidTyEq t₁ t₂ <;> cases hrest : rigidTyListEq rest₁ rest₂ <;> intro h
-        · nomatch h
-        · nomatch h
-        · nomatch h
+        · cases h
+        · cases h
+        · cases h
         · rw [rigidTyEq_sound ht, rigidTyListEq_sound hrest]
 end
 
@@ -646,27 +649,27 @@ mutual
   theorem rigidTyEq_refl : (t : RigidTy) → rigidTyEq t t = true
     | .bool => rfl
     | .char => rfl
-    | .int w => by unfold rigidTyEq; exact decide_eq_true rfl
-    | .uint w => by unfold rigidTyEq; exact decide_eq_true rfl
-    | .float w => by unfold rigidTyEq; exact decide_eq_true rfl
+    | .int w => by unfold rigidTyEq; dsimp only; exact decide_eq_true rfl
+    | .uint w => by unfold rigidTyEq; dsimp only; exact decide_eq_true rfl
+    | .float w => by unfold rigidTyEq; dsimp only; exact decide_eq_true rfl
     | .never => rfl
     | .str => rfl
     | .tuple fs => rigidTyListEq_refl fs
-    | .array e n => by unfold rigidTyEq; rw [rigidTyEq_refl e, Nat.beq_refl n]; rfl
+    | .array e n => by unfold rigidTyEq; dsimp only; rw [rigidTyEq_refl e, Nat.beq_refl n]; rfl
     | .slice e => rigidTyEq_refl e
-    | .ref m p => by unfold rigidTyEq; rw [decide_eq_true rfl, rigidTyEq_refl p]; rfl
-    | .rawPtr m p => by unfold rigidTyEq; rw [decide_eq_true rfl, rigidTyEq_refl p]; rfl
-    | .adt d a => by unfold rigidTyEq; rw [beq_self_eq_true d, rigidTyListEq_refl a]; rfl
-    | .fnDef d a => by unfold rigidTyEq; rw [beq_self_eq_true d, rigidTyListEq_refl a]; rfl
+    | .ref m p => by unfold rigidTyEq; dsimp only; rw [decide_eq_true rfl, rigidTyEq_refl p]; rfl
+    | .rawPtr m p => by unfold rigidTyEq; dsimp only; rw [decide_eq_true rfl, rigidTyEq_refl p]; rfl
+    | .adt d a => by unfold rigidTyEq; dsimp only; rw [beq_self_eq_true d, rigidTyListEq_refl a]; rfl
+    | .fnDef d a => by unfold rigidTyEq; dsimp only; rw [beq_self_eq_true d, rigidTyListEq_refl a]; rfl
     | .fnPtr i o s conv => by
-      unfold rigidTyEq
+      unfold rigidTyEq; dsimp only
       rw [rigidTyListEq_refl i, rigidTyEq_refl o, decide_eq_true rfl, decide_eq_true rfl]
       rfl
-    | .closure d u => by unfold rigidTyEq; rw [beq_self_eq_true d, rigidTyListEq_refl u]; rfl
+    | .closure d u => by unfold rigidTyEq; dsimp only; rw [beq_self_eq_true d, rigidTyListEq_refl u]; rfl
     | .dynamic d => beq_self_eq_true d
     | .foreign d => beq_self_eq_true d
-    | .param i n => by unfold rigidTyEq; rw [Nat.beq_refl i, beq_self_eq_true n]; rfl
-    | .alias d a => by unfold rigidTyEq; rw [beq_self_eq_true d, rigidTyListEq_refl a]; rfl
+    | .param i n => by unfold rigidTyEq; dsimp only; rw [Nat.beq_refl i, beq_self_eq_true n]; rfl
+    | .alias d a => by unfold rigidTyEq; dsimp only; rw [beq_self_eq_true d, rigidTyListEq_refl a]; rfl
     | .other s => beq_self_eq_true s
 
   theorem rigidTyListEq_refl : (ts : List RigidTy) → rigidTyListEq ts ts = true
@@ -1100,17 +1103,17 @@ theorem checkOutcomeMatches_sound {obsOut : ObservedOutcome} {out : MirOutcome}
   | normal expectedRet =>
     cases out with
     | normal p => exact valueEqFuel_sound h
-    | panic => nomatch h
-    | abort => nomatch h
+    | panic => cases h
+    | abort => cases h
   | panic =>
     cases out with
-    | normal _ => nomatch h
+    | normal _ => cases h
     | panic => trivial
-    | abort => nomatch h
+    | abort => cases h
   | abort =>
     cases out with
-    | normal _ => nomatch h
-    | panic => nomatch h
+    | normal _ => cases h
+    | panic => cases h
     | abort => trivial
 
 /--
@@ -1167,7 +1170,7 @@ theorem matchCallObservedEvent_sound
     (h : matchCallObservedEvent req obsEv = some ans) :
     MatchesObservedEvent obsEv ⟨.inr (.inr (.call req)), ans⟩ := by
   cases obsEv with
-  | branch _ => nomatch h
+  | branch _ => cases h
   | extCall defPath args retVal =>
     change
       (if (req.defPath == defPath) && valueListEqFuel 16 req.args args then
@@ -1177,9 +1180,9 @@ theorem matchCallObservedEvent_sound
     revert h
     cases hd : (req.defPath == defPath) <;>
       cases ha : valueListEqFuel 16 req.args args <;> intro h
-    · nomatch h
-    · nomatch h
-    · nomatch h
+    · cases h
+    · cases h
+    · cases h
     · cases h
       exact ⟨beq_iff_eq.mp hd, valueListEqFuel_sound 16 ha, rfl⟩
   | extCallPanic defPath args =>
@@ -1191,9 +1194,9 @@ theorem matchCallObservedEvent_sound
     revert h
     cases hd : (req.defPath == defPath) <;>
       cases ha : valueListEqFuel 16 req.args args <;> intro h
-    · nomatch h
-    · nomatch h
-    · nomatch h
+    · cases h
+    · cases h
+    · cases h
     · cases h
       exact ⟨beq_iff_eq.mp hd, valueListEqFuel_sound 16 ha, rfl⟩
   | extCallAbort defPath args =>
@@ -1205,9 +1208,9 @@ theorem matchCallObservedEvent_sound
     revert h
     cases hd : (req.defPath == defPath) <;>
       cases ha : valueListEqFuel 16 req.args args <;> intro h
-    · nomatch h
-    · nomatch h
-    · nomatch h
+    · cases h
+    · cases h
+    · cases h
     · cases h
       exact ⟨beq_iff_eq.mp hd, valueListEqFuel_sound 16 ha, rfl⟩
 
@@ -1928,7 +1931,7 @@ theorem reconstructFullMirTrace_sound
     MatchesObservedOutcome outcome out ∧
     ReachesRet (ITree.cofix (stepMirState body) st) tr out := by
   induction fuel generalizing st events tr with
-  | zero => nomatch h_ok
+  | zero => cases h_ok
   | succ fuel' ih =>
     unfold reconstructFullMirTrace at h_ok
     simp only [stepMirStatePeriodic_eq] at h_ok
@@ -1943,7 +1946,7 @@ theorem reconstructFullMirTrace_sound
       | nil =>
         revert h_ok
         cases hm : checkOutcomeMatches outcome out₀ <;> intro h_ok
-        · nomatch h_ok
+        · cases h_ok
         · injection h_ok with h_pair
           injection h_pair with h_tr h_o
           subst h_tr h_o
@@ -1951,7 +1954,7 @@ theorem reconstructFullMirTrace_sound
           dsimp only [ITreeF.map] at h_obs
           exact ⟨trivial, checkOutcomeMatches_sound hm,
             ⟨ITree.cofix (stepMirState body) st, .refl _, h_obs⟩⟩
-      | cons _ _ => nomatch h_ok
+      | cons _ _ => cases h_ok
     | tau st' =>
       simp only [h_step] at h_ok
       rw [h_step] at h_obs
@@ -1960,15 +1963,15 @@ theorem reconstructFullMirTrace_sound
       exact ⟨h_evs, h_out, ⟨u, .tau h_obs h_reach, h_u⟩⟩
     | vis i k =>
       rcases i with f | (obsReq | callReq)
-      · simp only [h_step] at h_ok; nomatch h_ok
+      · simp only [h_step] at h_ok; cases h_ok
       · cases obsReq with
         | emit obs =>
           cases obs with
-          | silent => simp only [h_step] at h_ok; nomatch h_ok
+          | silent => simp only [h_step] at h_ok; cases h_ok
           | event tag =>
             simp only [h_step] at h_ok
             cases events with
-            | nil => nomatch h_ok
+            | nil => cases h_ok
             | cons ev rest =>
               cases ev with
               | branch expectedTag =>
@@ -1982,9 +1985,9 @@ theorem reconstructFullMirTrace_sound
                     none) = some (tr, out) at h_ok
                 revert h_ok
                 cases htag : Nat.beq tag expectedTag <;> intro h_ok
-                · nomatch h_ok
+                · cases h_ok
                 · cases h_rec : reconstructFullMirTrace fuel' body (k PUnit.unit) rest outcome with
-                  | none => rw [h_rec] at h_ok; nomatch h_ok
+                  | none => rw [h_rec] at h_ok; cases h_ok
                   | some pair =>
                     rw [h_rec] at h_ok
                     cases h_ok
@@ -1994,18 +1997,18 @@ theorem reconstructFullMirTrace_sound
                     dsimp only [ITreeF.map] at h_obs
                     exact ⟨⟨Nat.beq_eq.mp htag, h_evs⟩, h_out,
                       ⟨u, .vis h_obs False.elim PUnit.unit h_reach, h_u⟩⟩
-              | _ => nomatch h_ok
+              | _ => cases h_ok
       · cases callReq with
         | call req =>
           simp only [h_step] at h_ok
           cases h_imp :
               findActiveCallImpurePtrArgIdx?
                 (execStateActiveBody body st) (execStateCursor st).1 req with
-          | some _ => simp only [h_imp] at h_ok; nomatch h_ok
+          | some _ => simp only [h_imp] at h_ok; cases h_ok
           | none =>
             simp only [h_imp] at h_ok
             cases events with
-            | nil => nomatch h_ok
+            | nil => cases h_ok
             | cons obsEv rest =>
               change
                 (match matchCallObservedEvent req obsEv with
@@ -2016,7 +2019,7 @@ theorem reconstructFullMirTrace_sound
                    | none => none
                  | none => none) = some (tr, out) at h_ok
               cases h_match : matchCallObservedEvent req obsEv with
-              | none => rw [h_match] at h_ok; nomatch h_ok
+              | none => rw [h_match] at h_ok; cases h_ok
               | some ans =>
                 rw [h_match] at h_ok
                 change
@@ -2025,7 +2028,7 @@ theorem reconstructFullMirTrace_sound
                      some (⟨.inr (.inr (.call req)), ans⟩ :: trRest, out)
                    | none => none) = some (tr, out) at h_ok
                 cases h_rec : reconstructFullMirTrace fuel' body (k ans) rest outcome with
-                | none => rw [h_rec] at h_ok; nomatch h_ok
+                | none => rw [h_rec] at h_ok; cases h_ok
                 | some pair =>
                   rw [h_rec] at h_ok
                   cases h_ok
@@ -2052,7 +2055,7 @@ theorem reconstructFullMirTraceFast_sound
       ReachesRet (ITree.cofix (stepMirState body) st) tr out := by
   rw [reconstructFullMirTraceFast_eq] at h_ok
   cases h_rec : reconstructFullMirTrace fuel body st events outcome with
-  | none => rw [h_rec] at h_ok; nomatch h_ok
+  | none => rw [h_rec] at h_ok; cases h_ok
   | some pair =>
     rw [h_rec] at h_ok
     injection h_ok with h_out
@@ -2074,7 +2077,7 @@ theorem checkFullMirTraceFast_sound
       ReachesRet (ITree.cofix (stepMirState body) st) tr out := by
   rw [checkFullMirTraceFast_eq] at h_ok
   cases h_rec : reconstructFullMirTrace fuel body st events outcome with
-  | none => rw [h_rec] at h_ok; nomatch h_ok
+  | none => rw [h_rec] at h_ok; cases h_ok
   | some pair =>
     exact ⟨pair.1, pair.2,
       reconstructFullMirTrace_sound fuel body st events outcome pair.1 pair.2 h_rec⟩
@@ -2094,7 +2097,7 @@ theorem checkFullObservedTraceBounded_sound
       ReachesRet (mirTree body s) tr out := by
   unfold checkFullObservedTraceBounded at h_ok
   cases h_rec : reconstructFullMirTrace fuel body (.running s) events outcome with
-  | none => rw [h_rec] at h_ok; nomatch h_ok
+  | none => rw [h_rec] at h_ok; cases h_ok
   | some pair =>
     exact ⟨pair.1, pair.2,
       reconstructFullMirTrace_sound fuel body (.running s) events outcome
@@ -2482,7 +2485,7 @@ theorem reconstructObsErasedMirTrace_sound
     MatchesObservedOutcome outcome out ∧
     ReachesRet (ITree.interp silenceMirObs (ITree.cofix (stepMirState body) st)) tr out := by
   induction fuel generalizing st events tr with
-  | zero => nomatch h_ok
+  | zero => cases h_ok
   | succ fuel' ih =>
     unfold reconstructObsErasedMirTrace at h_ok
     simp only [stepMirStatePeriodic_eq] at h_ok
@@ -2497,7 +2500,7 @@ theorem reconstructObsErasedMirTrace_sound
       | nil =>
         revert h_ok
         cases hm : checkOutcomeMatches outcome out₀ <;> intro h_ok
-        · nomatch h_ok
+        · cases h_ok
         · injection h_ok with h_pair
           injection h_pair with h_tr h_o
           subst h_tr h_o
@@ -2505,7 +2508,7 @@ theorem reconstructObsErasedMirTrace_sound
           dsimp only [ITreeF.map] at h_obs
           exact ⟨trivial, checkOutcomeMatches_sound hm,
             reachesRet_interp_silenceMirObs_ret h_obs⟩
-      | cons _ _ => nomatch h_ok
+      | cons _ _ => cases h_ok
     | tau st' =>
       simp only [h_step] at h_ok
       rw [h_step] at h_obs
@@ -2514,7 +2517,7 @@ theorem reconstructObsErasedMirTrace_sound
       exact ⟨h_evs, h_out, reachesRet_interp_silenceMirObs_tau h_obs h_reach⟩
     | vis i k =>
       rcases i with f | (obsReq | callReq)
-      · simp only [h_step] at h_ok; nomatch h_ok
+      · simp only [h_step] at h_ok; cases h_ok
       · simp only [h_step] at h_ok
         rw [h_step] at h_obs
         dsimp only [ITreeF.map] at h_obs
@@ -2526,11 +2529,11 @@ theorem reconstructObsErasedMirTrace_sound
           cases h_imp :
               findActiveCallImpurePtrArgIdx?
                 (execStateActiveBody body st) (execStateCursor st).1 req with
-          | some _ => simp only [h_imp] at h_ok; nomatch h_ok
+          | some _ => simp only [h_imp] at h_ok; cases h_ok
           | none =>
             simp only [h_imp] at h_ok
             cases events with
-            | nil => nomatch h_ok
+            | nil => cases h_ok
             | cons obsEv rest =>
               change
                 (match matchCallObservedEvent req obsEv with
@@ -2541,7 +2544,7 @@ theorem reconstructObsErasedMirTrace_sound
                    | none => none
                  | none => none) = some (tr, out) at h_ok
               cases h_match : matchCallObservedEvent req obsEv with
-              | none => rw [h_match] at h_ok; nomatch h_ok
+              | none => rw [h_match] at h_ok; cases h_ok
               | some ans =>
                 rw [h_match] at h_ok
                 change
@@ -2550,7 +2553,7 @@ theorem reconstructObsErasedMirTrace_sound
                      some (⟨.inr (.inr (.call req)), ans⟩ :: trRest, out)
                    | none => none) = some (tr, out) at h_ok
                 cases h_rec : reconstructObsErasedMirTrace fuel' body (k ans) rest outcome with
-                | none => rw [h_rec] at h_ok; nomatch h_ok
+                | none => rw [h_rec] at h_ok; cases h_ok
                 | some pair =>
                   rcases pair with ⟨trRest, out'⟩
                   rw [h_rec] at h_ok
@@ -2578,7 +2581,7 @@ theorem reconstructObsErasedMirTraceFast_sound
       ReachesRet (ITree.interp silenceMirObs (ITree.cofix (stepMirState body) st)) tr out := by
   rw [reconstructObsErasedMirTraceFast_eq] at h_ok
   cases h_rec : reconstructObsErasedMirTrace fuel body st events outcome with
-  | none => rw [h_rec] at h_ok; nomatch h_ok
+  | none => rw [h_rec] at h_ok; cases h_ok
   | some pair =>
     rw [h_rec] at h_ok
     injection h_ok with h_out
@@ -2601,7 +2604,7 @@ theorem checkObsErasedMirTraceFast_sound
       ReachesRet (ITree.interp silenceMirObs (ITree.cofix (stepMirState body) st)) tr out := by
   rw [checkObsErasedMirTraceFast_eq] at h_ok
   cases h_rec : reconstructObsErasedMirTrace fuel body st events outcome with
-  | none => rw [h_rec] at h_ok; nomatch h_ok
+  | none => rw [h_rec] at h_ok; cases h_ok
   | some pair =>
     exact ⟨pair.1, pair.2,
       reconstructObsErasedMirTrace_sound fuel body st events outcome pair.1 pair.2 h_rec⟩
@@ -2627,7 +2630,7 @@ theorem checkObsErasedObservedTraceBounded_sound
   cases h_rec :
       reconstructObsErasedMirTrace fuel body
         (.running (initMachineStateWithMemory body args mem)) events outcome with
-  | none => rw [h_rec] at h_ok; nomatch h_ok
+  | none => rw [h_rec] at h_ok; cases h_ok
   | some pair =>
     exact ⟨pair.1, pair.2,
       reconstructObsErasedMirTrace_sound fuel body
@@ -2659,7 +2662,7 @@ theorem checkObsErasedObservedTraceWithCalleesBounded_sound
       reconstructObsErasedMirTrace fuel body
         (.running (initMachineStateWithMemoryAndCallees body args mem callees))
         events outcome with
-  | none => rw [h_rec] at h_ok; nomatch h_ok
+  | none => rw [h_rec] at h_ok; cases h_ok
   | some pair =>
     exact ⟨pair.1, pair.2,
       reconstructObsErasedMirTrace_sound fuel body
@@ -2932,25 +2935,25 @@ theorem checkMirTraceApprox_sound_reachesRetApprox
       MatchesObservedOutcome outcome out ∧
       ReachesRetApprox a tr out := by
   induction a generalizing events with
-  | zero => nomatch h_ok
+  | zero => cases h_ok
   | ret out₀ =>
     cases events with
     | nil =>
       exact ⟨[], out₀, trivial, checkOutcomeMatches_sound h_ok, .ret out₀⟩
-    | cons _ _ => nomatch h_ok
+    | cons _ _ => cases h_ok
   | tau t' ih =>
     rcases ih h_ok with ⟨tr, out, h_evs, h_out, h_reach⟩
     exact ⟨tr, out, h_evs, h_out, .tau h_reach⟩
   | vis i k ih =>
     rcases i with f | (obsReq | callReq)
-    · nomatch h_ok
+    · cases h_ok
     · cases obsReq with
       | emit obs =>
         cases obs with
-        | silent => nomatch h_ok
+        | silent => cases h_ok
         | event tag =>
           cases events with
-          | nil => nomatch h_ok
+          | nil => cases h_ok
           | cons ev rest =>
             cases ev with
             | branch expectedTag =>
@@ -2960,27 +2963,27 @@ theorem checkMirTraceApprox_sound_reachesRetApprox
                 else false) = true at h_ok
               revert h_ok
               cases htag : Nat.beq tag expectedTag <;> intro h_ok
-              · nomatch h_ok
+              · cases h_ok
               · rcases ih PUnit.unit h_ok with ⟨trRest, out, h_evs, h_out, h_reach⟩
                 exact ⟨⟨.inr (.inl (.emit (.event tag))), PUnit.unit⟩ :: trRest,
                   out, ⟨Nat.beq_eq.mp htag, h_evs⟩, h_out,
                   ReachesRetApprox.vis (E := MirEffect)
                     (i := .inr (.inl (.emit (.event tag))))
                     False.elim PUnit.unit h_reach⟩
-            | _ => nomatch h_ok
+            | _ => cases h_ok
     · cases callReq with
       | call req =>
         unfold checkMirTraceApprox elimMirVis at h_ok
         dsimp only at h_ok
         cases h_imp : findCallReqImpurePtrArgIdx? req with
-        | some _ => simp only [h_imp] at h_ok; nomatch h_ok
+        | some _ => simp only [h_imp] at h_ok; cases h_ok
         | none =>
           simp only [h_imp] at h_ok
           cases events with
-          | nil => nomatch h_ok
+          | nil => cases h_ok
           | cons obsEv rest =>
             cases h_match : matchCallObservedEvent req obsEv with
-            | none => simp only [h_match] at h_ok; nomatch h_ok
+            | none => simp only [h_match] at h_ok; cases h_ok
             | some ans =>
               simp only [h_match] at h_ok
               rcases ih ans h_ok with ⟨trRest, out, h_evs, h_out, h_reach⟩
@@ -3084,7 +3087,7 @@ theorem findCallReqImpurePtrArgIdx?_eq_none_of_active
     findCallReqImpurePtrArgIdx? req = none := by
   unfold findActiveCallImpurePtrArgIdx? at h
   split at h
-  · nomatch h
+  · cases h
   · exact h
 
 /--
@@ -3254,8 +3257,8 @@ private theorem checkMirTraceApprox_interpSilence_aux :
   induction n with
   | zero =>
     refine ⟨fun _ _ _ h => ?_, fun _ _ _ _ _ h => ?_⟩
-    · nomatch h
-    · nomatch h
+    · cases h
+    · cases h
   | succ m ih =>
     obtain ⟨ihS, ihH⟩ := ih
     refine ⟨?_, ?_⟩
@@ -3267,7 +3270,7 @@ private theorem checkMirTraceApprox_interpSilence_aux :
       | vis i k =>
         rcases i with f | (obsReq | callReq)
         · cases f with
-          | fail fk => nomatch h
+          | fail fk => cases h
         · cases obsReq with
           | emit obs =>
             cases obs <;> exact ihS (k PUnit.unit) events outcome h
@@ -3292,7 +3295,7 @@ private theorem checkMirTraceApprox_interpSilence_aux :
             | none =>
               simp only [hreq] at h ⊢
               cases events with
-              | nil => nomatch h
+              | nil => cases h
               | cons obsEv rest =>
                 dsimp only at h ⊢
                 cases hm : matchCallObservedEvent req obsEv with
@@ -3302,7 +3305,7 @@ private theorem checkMirTraceApprox_interpSilence_aux :
                   exact ihH req k ans rest outcome h
     · intro d req k ans events outcome h
       cases m with
-      | zero => nomatch h
+      | zero => cases h
       | succ m' =>
         exact ihS (k ans) events outcome h
 
@@ -3333,7 +3336,7 @@ theorem checkFullMirTraceFast_mono
     (hmn : m ≤ n) :
     checkFullMirTraceFast n body st events outcome = true := by
   induction m generalizing n st events with
-  | zero => nomatch h_ok
+  | zero => cases h_ok
   | succ m' ih =>
     cases n with
     | zero => omega
@@ -3350,39 +3353,39 @@ theorem checkFullMirTraceFast_mono
         exact ih st' events h_ok hmn'
       | vis i k =>
         rcases i with f | (obsReq | callReq)
-        · simp only [h_step] at h_ok; nomatch h_ok
+        · simp only [h_step] at h_ok; cases h_ok
         · cases obsReq with
           | emit obs =>
             cases obs with
-            | silent => simp only [h_step] at h_ok; nomatch h_ok
+            | silent => simp only [h_step] at h_ok; cases h_ok
             | event tag =>
               simp only [h_step] at h_ok ⊢
               cases events with
-              | nil => nomatch h_ok
+              | nil => cases h_ok
               | cons ev rest =>
                 cases ev with
                 | branch expectedTag =>
                   dsimp only at h_ok ⊢
                   revert h_ok
                   cases Nat.beq tag expectedTag <;> intro h_ok
-                  · nomatch h_ok
+                  · cases h_ok
                   · exact ih (k PUnit.unit) rest h_ok hmn'
-                | _ => nomatch h_ok
+                | _ => cases h_ok
         · cases callReq with
           | call req =>
             simp only [h_step] at h_ok ⊢
             cases h_imp :
                 findActiveCallImpurePtrArgIdx?
                   (execStateActiveBody body st) (execStateCursor st).1 req with
-            | some _ => simp only [h_imp] at h_ok; nomatch h_ok
+            | some _ => simp only [h_imp] at h_ok; cases h_ok
             | none =>
               simp only [h_imp] at h_ok ⊢
               cases events with
-              | nil => nomatch h_ok
+              | nil => cases h_ok
               | cons obsEv rest =>
                 dsimp only at h_ok ⊢
                 cases h_match : matchCallObservedEvent req obsEv with
-                | none => simp only [h_match] at h_ok; nomatch h_ok
+                | none => simp only [h_match] at h_ok; cases h_ok
                 | some ans =>
                   simp only [h_match] at h_ok ⊢
                   exact ih (k ans) rest h_ok hmn'
@@ -3396,7 +3399,7 @@ theorem checkObsErasedMirTraceFast_mono
     (hmn : m ≤ n) :
     checkObsErasedMirTraceFast n body st events outcome = true := by
   induction m generalizing n st events with
-  | zero => nomatch h_ok
+  | zero => cases h_ok
   | succ m' ih =>
     cases n with
     | zero => omega
@@ -3413,7 +3416,7 @@ theorem checkObsErasedMirTraceFast_mono
         exact ih st' events h_ok hmn'
       | vis i k =>
         rcases i with f | (obsReq | callReq)
-        · simp only [h_step] at h_ok; nomatch h_ok
+        · simp only [h_step] at h_ok; cases h_ok
         · simp only [h_step] at h_ok ⊢
           exact ih (k PUnit.unit) events h_ok hmn'
         · cases callReq with
@@ -3422,15 +3425,15 @@ theorem checkObsErasedMirTraceFast_mono
             cases h_imp :
                 findActiveCallImpurePtrArgIdx?
                   (execStateActiveBody body st) (execStateCursor st).1 req with
-            | some _ => simp only [h_imp] at h_ok; nomatch h_ok
+            | some _ => simp only [h_imp] at h_ok; cases h_ok
             | none =>
               simp only [h_imp] at h_ok ⊢
               cases events with
-              | nil => nomatch h_ok
+              | nil => cases h_ok
               | cons obsEv rest =>
                 dsimp only at h_ok ⊢
                 cases h_match : matchCallObservedEvent req obsEv with
-                | none => simp only [h_match] at h_ok; nomatch h_ok
+                | none => simp only [h_match] at h_ok; cases h_ok
                 | some ans =>
                   simp only [h_match] at h_ok ⊢
                   exact ih (k ans) rest h_ok hmn'
@@ -3451,7 +3454,7 @@ private theorem checkObsErasedMirTraceFast_imp_interpSilence_aux
         (interpApprox silenceMirObsApprox n (mirExecGuardedApprox body m st))
         events outcome = true := by
   induction fuel with
-  | zero => intro _ _ _ _ _ h_ok _ _; nomatch h_ok
+  | zero => intro _ _ _ _ _ h_ok _ _; cases h_ok
   | succ fuel' ih =>
     intro m n st events outcome h_ok hfm hfn
     cases m with
@@ -3472,7 +3475,7 @@ private theorem checkObsErasedMirTraceFast_imp_interpSilence_aux
           exact ih st' events outcome h_ok (by omega) (by omega)
         | vis i k =>
           rcases i with f | (obsReq | callReq)
-          · simp only [hs] at h_ok; nomatch h_ok
+          · simp only [hs] at h_ok; cases h_ok
           · cases obsReq with
             | emit obs =>
               simp only [hs] at h_ok
@@ -3485,15 +3488,15 @@ private theorem checkObsErasedMirTraceFast_imp_interpSilence_aux
               cases hpol :
                   findActiveCallImpurePtrArgIdx? (execStateActiveBody body st)
                     (execStateCursor st).1 req with
-              | some _ => simp only [hpol] at h_ok; nomatch h_ok
+              | some _ => simp only [hpol] at h_ok; cases h_ok
               | none =>
                 simp only [hpol] at h_ok
                 cases events with
-                | nil => nomatch h_ok
+                | nil => cases h_ok
                 | cons obsEv rest =>
                   dsimp only at h_ok
                   cases hm : matchCallObservedEvent req obsEv with
-                  | none => simp only [hm] at h_ok; nomatch h_ok
+                  | none => simp only [hm] at h_ok; cases h_ok
                   | some ans =>
                     simp only [hm] at h_ok
                     cases n' with
@@ -3550,7 +3553,7 @@ theorem checkMirTraceApprox_trunc
     (h : checkMirTraceApprox a.trunc events outcome = true) :
     checkMirTraceApprox a events outcome = true := by
   induction n generalizing events with
-  | zero => nomatch h
+  | zero => cases h
   | succ m' ih =>
     cases a with
     | ret out₀ => exact h
@@ -3558,14 +3561,14 @@ theorem checkMirTraceApprox_trunc
     | vis i k =>
       rcases i with f | (obsReq | callReq)
       · cases f with
-        | fail _ => nomatch h
+        | fail _ => cases h
       · cases obsReq with
         | emit obs =>
           cases obs with
-          | silent => nomatch h
+          | silent => cases h
           | event tag =>
             cases events with
-            | nil => nomatch h
+            | nil => cases h
             | cons ev rest =>
               cases ev with
               | branch expectedTag =>
@@ -3579,23 +3582,23 @@ theorem checkMirTraceApprox_trunc
                   else false) = true
                 revert h
                 cases Nat.beq tag expectedTag <;> intro h
-                · nomatch h
+                · cases h
                 · exact ih h
-              | _ => nomatch h
+              | _ => cases h
       · cases callReq with
         | call req =>
           revert h
           unfold CofixA.trunc approxStep checkMirTraceApprox elimMirVis
           dsimp only
           cases findCallReqImpurePtrArgIdx? req with
-          | some _ => intro h; nomatch h
+          | some _ => intro h; cases h
           | none =>
             cases events with
-            | nil => intro h; nomatch h
+            | nil => intro h; cases h
             | cons obsEv rest =>
               dsimp only
               cases matchCallObservedEvent req obsEv with
-              | none => intro h; nomatch h
+              | none => intro h; cases h
               | some ans =>
                 intro h
                 exact ih h
@@ -3661,8 +3664,8 @@ theorem verifiedClaim_satisfies_observedTrace
     subst h_out
     exact (h_ver.proof args h_pre).2 (tr, .normal (actualRet, mem'))
       h_reach h_pre actualRet mem' rfl
-  | panic => nomatch h_out
-  | abort => nomatch h_out
+  | panic => cases h_out
+  | abort => cases h_out
 
 /--
 Refute a stateless `Claim` (`¬ c.holds`) by exhibiting a runtime trace
@@ -3712,8 +3715,8 @@ theorem verifiedStatefulClaim_satisfies_observedTrace
     subst h_out
     exact ⟨mem', (h_ver.proof args mem h_pre).2 (tr, .normal (actualRet, mem'))
       h_reach h_pre actualRet mem' rfl⟩
-  | panic => nomatch h_out
-  | abort => nomatch h_out
+  | panic => cases h_out
+  | abort => cases h_out
 
 /--
 Refute a `StatefulClaim` (`¬ c.holds`) by exhibiting a runtime trace consistent
@@ -5522,7 +5525,7 @@ theorem checkRawByteTraceFullBounded_sound
         tr out := by
   unfold checkRawByteTraceFullBounded at h_ok
   cases h_dec : decodeRawByteTrace rootBody calleeSigs table rawTrace with
-  | none => rw [h_dec] at h_ok; nomatch h_ok
+  | none => rw [h_dec] at h_ok; cases h_ok
   | some obsTrace =>
     rw [h_dec] at h_ok
     rcases checkFullObservedTraceBounded_sound fuel rootBody
@@ -5553,7 +5556,7 @@ theorem checkRawByteTraceObsErasedBounded_sound
         tr out := by
   unfold checkRawByteTraceObsErasedBounded at h_ok
   cases h_dec : decodeRawByteTrace rootBody calleeSigs table rawTrace with
-  | none => rw [h_dec] at h_ok; nomatch h_ok
+  | none => rw [h_dec] at h_ok; cases h_ok
   | some obsTrace =>
     rw [h_dec] at h_ok
     rcases checkObsErasedObservedTraceBounded_sound fuel rootBody obsTrace.args
@@ -5614,7 +5617,7 @@ theorem checkRawByteTraceWithCalleesFullBounded_sound
         tr out := by
   unfold checkRawByteTraceWithCalleesFullBounded at h_ok
   cases h_dec : decodeRawByteTrace rootBody calleeSigs table rawTrace with
-  | none => rw [h_dec] at h_ok; nomatch h_ok
+  | none => rw [h_dec] at h_ok; cases h_ok
   | some obsTrace =>
     rw [h_dec] at h_ok
     rcases checkFullObservedTraceBounded_sound fuel rootBody
@@ -5646,7 +5649,7 @@ theorem checkRawByteTraceWithCalleesObsErasedBounded_sound
         tr out := by
   unfold checkRawByteTraceWithCalleesObsErasedBounded at h_ok
   cases h_dec : decodeRawByteTrace rootBody calleeSigs table rawTrace with
-  | none => rw [h_dec] at h_ok; nomatch h_ok
+  | none => rw [h_dec] at h_ok; cases h_ok
   | some obsTrace =>
     rw [h_dec] at h_ok
     rcases checkObsErasedObservedTraceWithCalleesBounded_sound
@@ -5954,7 +5957,7 @@ theorem checkRawByteTraceObsErasedApprox_imp
   unfold checkRawByteTraceObsErasedApprox at h_ok
   unfold checkRawByteTraceObsErasedBoundedFast
   cases h_dec : decodeRawByteTrace rootBody calleeSigs table rawTrace with
-  | none => rw [h_dec] at h_ok; nomatch h_ok
+  | none => rw [h_dec] at h_ok; cases h_ok
   | some obsTrace =>
     rw [h_dec] at h_ok
     exact checkMirTraceApprox_interpSilence_guarded_imp _ _ _ _ _ h_ok
@@ -5973,7 +5976,7 @@ theorem checkRawByteTraceWithCalleesObsErasedApprox_imp
   unfold checkRawByteTraceWithCalleesObsErasedApprox at h_ok
   unfold checkRawByteTraceWithCalleesObsErasedBoundedFast
   cases h_dec : decodeRawByteTrace rootBody calleeSigs table rawTrace with
-  | none => rw [h_dec] at h_ok; nomatch h_ok
+  | none => rw [h_dec] at h_ok; cases h_ok
   | some obsTrace =>
     rw [h_dec] at h_ok
     exact checkMirTraceApprox_interpSilence_guarded_imp _ _ _ _ _ h_ok
@@ -6057,11 +6060,11 @@ theorem decodeRawObservedEvents_length
   | ev :: rest, _, h => by
     unfold decodeRawObservedEvents at h
     cases h₁ : decodeRawObservedEvent calleeSigs table ev with
-    | none => rw [h₁] at h; nomatch h
+    | none => rw [h₁] at h; cases h
     | some dEv =>
       rw [h₁] at h
       cases h₂ : decodeRawObservedEvents calleeSigs table rest with
-      | none => rw [h₂] at h; nomatch h
+      | none => rw [h₂] at h; cases h
       | some dRest =>
         rw [h₂] at h
         injection h with h'
@@ -6076,15 +6079,15 @@ theorem decodeRawByteTrace_events_length
     obsTrace.events.length = rawTrace.events.length := by
   unfold decodeRawByteTrace at h
   cases h₁ : decodeFnArgsFromRawBytes rootBody table rawTrace.rawArgs with
-  | none => rw [h₁] at h; nomatch h
+  | none => rw [h₁] at h; cases h
   | some args =>
     rw [h₁] at h
     cases h₂ : decodeRawObservedEvents calleeSigs table rawTrace.events with
-    | none => rw [h₂] at h; nomatch h
+    | none => rw [h₂] at h; cases h
     | some events =>
       rw [h₂] at h
       cases h₃ : decodeRawObservedOutcome rootBody table rawTrace.outcome with
-      | none => rw [h₃] at h; nomatch h
+      | none => rw [h₃] at h; cases h
       | some outcome =>
         rw [h₃] at h
         injection h with h'
@@ -6101,7 +6104,7 @@ theorem checkRawByteTraceFullBounded_mono
   rw [← checkRawByteTraceFullBoundedFast_eq] at h_ok ⊢
   unfold checkRawByteTraceFullBoundedFast at h_ok ⊢
   cases h_dec : decodeRawByteTrace rootBody calleeSigs table rawTrace with
-  | none => rw [h_dec] at h_ok; nomatch h_ok
+  | none => rw [h_dec] at h_ok; cases h_ok
   | some obsTrace =>
     rw [h_dec] at h_ok
     exact checkFullMirTraceFast_mono rootBody _ obsTrace.events obsTrace.outcome h_ok hmn
@@ -6116,7 +6119,7 @@ theorem checkRawByteTraceObsErasedBounded_mono
   rw [← checkRawByteTraceObsErasedBoundedFast_eq] at h_ok ⊢
   unfold checkRawByteTraceObsErasedBoundedFast at h_ok ⊢
   cases h_dec : decodeRawByteTrace rootBody calleeSigs table rawTrace with
-  | none => rw [h_dec] at h_ok; nomatch h_ok
+  | none => rw [h_dec] at h_ok; cases h_ok
   | some obsTrace =>
     rw [h_dec] at h_ok
     exact checkObsErasedMirTraceFast_mono rootBody _ obsTrace.events obsTrace.outcome h_ok hmn
@@ -6140,7 +6143,7 @@ theorem checkRawByteTraceObsErasedApprox_mono
     checkRawByteTraceObsErasedApprox n rootBody calleeSigs table rawTrace = true := by
   unfold checkRawByteTraceObsErasedApprox at h_ok ⊢
   cases h_dec : decodeRawByteTrace rootBody calleeSigs table rawTrace with
-  | none => rw [h_dec] at h_ok; nomatch h_ok
+  | none => rw [h_dec] at h_ok; cases h_ok
   | some obsTrace =>
     rw [h_dec] at h_ok
     exact checkMirTraceApprox_interpSilence_guarded_mono
@@ -6157,7 +6160,7 @@ theorem checkRawByteTraceWithCalleesFullBounded_mono
   rw [← checkRawByteTraceWithCalleesFullBoundedFast_eq] at h_ok ⊢
   unfold checkRawByteTraceWithCalleesFullBoundedFast at h_ok ⊢
   cases h_dec : decodeRawByteTrace rootBody calleeSigs table rawTrace with
-  | none => rw [h_dec] at h_ok; nomatch h_ok
+  | none => rw [h_dec] at h_ok; cases h_ok
   | some obsTrace =>
     rw [h_dec] at h_ok
     exact checkFullMirTraceFast_mono rootBody _ obsTrace.events obsTrace.outcome h_ok hmn
@@ -6173,7 +6176,7 @@ theorem checkRawByteTraceWithCalleesObsErasedBounded_mono
   rw [← checkRawByteTraceWithCalleesObsErasedBoundedFast_eq] at h_ok ⊢
   unfold checkRawByteTraceWithCalleesObsErasedBoundedFast at h_ok ⊢
   cases h_dec : decodeRawByteTrace rootBody calleeSigs table rawTrace with
-  | none => rw [h_dec] at h_ok; nomatch h_ok
+  | none => rw [h_dec] at h_ok; cases h_ok
   | some obsTrace =>
     rw [h_dec] at h_ok
     exact checkObsErasedMirTraceFast_mono rootBody _ obsTrace.events obsTrace.outcome h_ok hmn
@@ -6200,7 +6203,7 @@ theorem checkRawByteTraceWithCalleesObsErasedApprox_mono
     checkRawByteTraceWithCalleesObsErasedApprox n rootBody calleeSigs table rawTrace = true := by
   unfold checkRawByteTraceWithCalleesObsErasedApprox at h_ok ⊢
   cases h_dec : decodeRawByteTrace rootBody calleeSigs table rawTrace with
-  | none => rw [h_dec] at h_ok; nomatch h_ok
+  | none => rw [h_dec] at h_ok; cases h_ok
   | some obsTrace =>
     rw [h_dec] at h_ok
     exact checkMirTraceApprox_interpSilence_guarded_mono
@@ -6219,7 +6222,7 @@ theorem checkRawByteTraceObsErasedBounded_imp_approx
   unfold checkRawByteTraceObsErasedBoundedFast at h_ok
   unfold checkRawByteTraceObsErasedApprox
   cases h_dec : decodeRawByteTrace rootBody calleeSigs table rawTrace with
-  | none => rw [h_dec] at h_ok; nomatch h_ok
+  | none => rw [h_dec] at h_ok; cases h_ok
   | some obsTrace =>
     rw [h_dec] at h_ok
     have hlen := decodeRawByteTrace_events_length h_dec
@@ -6243,7 +6246,7 @@ theorem checkRawByteTraceWithCalleesObsErasedBounded_imp_approx
   unfold checkRawByteTraceWithCalleesObsErasedBoundedFast at h_ok
   unfold checkRawByteTraceWithCalleesObsErasedApprox
   cases h_dec : decodeRawByteTrace rootBody calleeSigs table rawTrace with
-  | none => rw [h_dec] at h_ok; nomatch h_ok
+  | none => rw [h_dec] at h_ok; cases h_ok
   | some obsTrace =>
     rw [h_dec] at h_ok
     have hlen := decodeRawByteTrace_events_length h_dec
@@ -6694,18 +6697,18 @@ tag is itself a sound `ReachesRet` certificate
 private theorem listByteEq_eq_true_iff_eq :
     ∀ (xs ys : List UInt8), listByteEq xs ys = true ↔ xs = ys
   | [], [] => ⟨fun _ => rfl, fun _ => rfl⟩
-  | [], _ :: _ => ⟨fun h => (nomatch h), fun h => (nomatch h)⟩
-  | _ :: _, [] => ⟨fun h => (nomatch h), fun h => (nomatch h)⟩
+  | [], _ :: _ => ⟨fun h => (by cases h), fun h => (by cases h)⟩
+  | _ :: _, [] => ⟨fun h => (by cases h), fun h => (by cases h)⟩
   | b₁ :: bs₁, b₂ :: bs₂ => by
     have ih := listByteEq_eq_true_iff_eq bs₁ bs₂
     simp only [listByteEq]
     cases hb : Nat.beq b₁.toBitVec.toNat b₂.toBitVec.toNat with
     | false =>
-      refine ⟨fun h => (nomatch h), fun h => ?_⟩
+      refine ⟨fun h => (by cases h), fun h => ?_⟩
       injection h with hb₁ _
       subst hb₁
       rw [Nat.beq_refl] at hb
-      nomatch hb
+      cases hb
     | true =>
       have hByte : b₁ = b₂ :=
         UInt8.eq_of_toBitVec_eq (BitVec.eq_of_toNat_eq (Nat.eq_of_beq_eq_true hb))
@@ -6756,21 +6759,21 @@ theorem diagnoseCallObservedEvent_error_not_ok
     simp only [diagnoseCallObservedEvent] at h
     split at h
     · split at h
-      · nomatch h
+      · cases h
       · injection h with h; subst h; rfl
     · injection h with h; subst h; rfl
   | extCallPanic defPath args =>
     simp only [diagnoseCallObservedEvent] at h
     split at h
     · split at h
-      · nomatch h
+      · cases h
       · injection h with h; subst h; rfl
     · injection h with h; subst h; rfl
   | extCallAbort defPath args =>
     simp only [diagnoseCallObservedEvent] at h
     split at h
     · split at h
-      · nomatch h
+      · cases h
       · injection h with h; subst h; rfl
     · injection h with h; subst h; rfl
 
@@ -6985,14 +6988,14 @@ theorem diagnoseDecodeRawEvent_error_not_ok
     (h : diagnoseDecodeRawEvent calleeSigs table evIdx ev = .error d) :
     d.isOk = false := by
   cases ev with
-  | branch _ => nomatch h
+  | branch _ => cases h
   | extCall defPath rawArgs rawRet =>
     simp only [diagnoseDecodeRawEvent] at h
     split at h
     · split at h
       · injection h with h; subst h; rfl
       · split at h
-        · nomatch h
+        · cases h
         · injection h with h; subst h; rfl
     · injection h with h; subst h; rfl
   | extCallPanic defPath rawArgs =>
@@ -7001,7 +7004,7 @@ theorem diagnoseDecodeRawEvent_error_not_ok
     · split at h
       · injection h with h; subst h; rfl
       · split at h
-        · nomatch h
+        · cases h
         · injection h with h; subst h; rfl
     · injection h with h; subst h; rfl
   | extCallAbort defPath rawArgs =>
@@ -7010,7 +7013,7 @@ theorem diagnoseDecodeRawEvent_error_not_ok
     · split at h
       · injection h with h; subst h; rfl
       · split at h
-        · nomatch h
+        · cases h
         · injection h with h; subst h; rfl
     · injection h with h; subst h; rfl
 
@@ -7048,7 +7051,7 @@ theorem diagnoseDecodeRawEventsAux_error_not_ok
     ∀ {evIdx : Nat} {evs : List RawObservedEvent} {d : TraceReplayDiag},
       diagnoseDecodeRawEventsAux calleeSigs table evIdx evs = .error d →
       d.isOk = false
-  | _, [], _, h => nomatch h
+  | _, [], _, h => by cases h
   | evIdx, ev :: rest, d, h => by
     simp only [diagnoseDecodeRawEventsAux] at h
     cases hd : diagnoseDecodeRawEvent calleeSigs table evIdx ev with
@@ -7068,7 +7071,7 @@ theorem diagnoseDecodeRawEventsAux_error_not_ok
         exact diagnoseDecodeRawEventsAux_error_not_ok hr
       | ok dRest =>
         rw [hr] at h
-        nomatch h
+        cases h
 
 private theorem diagnoseRawByteTraceBounded_isOk_aux
     (fuel : Nat) (checkBranches : Bool) (rootBody : CapturedMir)
@@ -7260,7 +7263,7 @@ theorem diagnoseRawByteTraceWithCalleesObsErasedBounded_tag_ok_sound
 
 theorem TraceReplayDiag.tagName_eq_ok_of_isOk {d : TraceReplayDiag}
     (h : d.isOk = true) : d.tagName = "ok" := by
-  cases d <;> first | rfl | nomatch h
+  cases d <;> first | rfl | cases h
 
 /-- Fuel monotonicity of `diagnoseRawByteTraceFullBounded`'s `"ok"` tag. -/
 theorem diagnoseRawByteTraceFullBounded_tag_ok_mono
@@ -7328,7 +7331,7 @@ theorem TraceReplayDiag.tagName_eraseTrace (d : TraceReplayDiag) :
 
 theorem TraceReplayDiag.eraseTrace_eq_self_of_not_isOk {d : TraceReplayDiag}
     (h : d.isOk = false) : d.eraseTrace = d := by
-  cases d <;> first | rfl | nomatch h
+  cases d <;> first | rfl | cases h
 
 /-- Tail-recursive allocation-free diagnostic replay over `stepMirState body`
 parameterized by `checkBranches : Bool`. Returns `.ok [] actualOut` on exact
@@ -7705,22 +7708,22 @@ theorem checkMirTraceApprox_imp_obsErased
     (h : checkMirTraceApprox a events outcome = true) :
     checkMirObsErasedTraceApprox a (eraseBranchEvents events) outcome = true := by
   induction a generalizing events with
-  | zero => nomatch h
+  | zero => cases h
   | ret out =>
     cases events with
     | nil => exact h
-    | cons _ _ => nomatch h
+    | cons _ _ => cases h
   | tau t' ih => exact ih h
   | vis i k ih =>
     rcases i with f | (obsReq | callReq)
-    · cases f; nomatch h
+    · cases f; cases h
     · cases obsReq with
       | emit obs =>
         cases obs with
-        | silent => nomatch h
+        | silent => cases h
         | event tag =>
           cases events with
-          | nil => nomatch h
+          | nil => cases h
           | cons ev rest =>
             cases ev with
             | branch expectedTag =>
@@ -7730,42 +7733,42 @@ theorem checkMirTraceApprox_imp_obsErased
                 else false) = true at h
               revert h
               cases Nat.beq tag expectedTag <;> intro h
-              · nomatch h
+              · cases h
               · exact ih PUnit.unit (events := rest) h
-            | extCall _ _ _ => nomatch h
-            | extCallPanic _ _ => nomatch h
-            | extCallAbort _ _ => nomatch h
+            | extCall _ _ _ => cases h
+            | extCallPanic _ _ => cases h
+            | extCallAbort _ _ => cases h
     · cases callReq with
       | call req =>
         revert h
         unfold checkMirTraceApprox checkMirObsErasedTraceApprox elimMirVis
         dsimp only
         cases findCallReqImpurePtrArgIdx? req with
-        | some _ => intro h; nomatch h
+        | some _ => intro h; cases h
         | none =>
           cases events with
-          | nil => intro h; nomatch h
+          | nil => intro h; cases h
           | cons obsEv rest =>
             cases obsEv with
-            | branch _ => intro h; nomatch h
+            | branch _ => intro h; cases h
             | extCall defPath args retVal =>
               dsimp only
               cases matchCallObservedEvent req (.extCall defPath args retVal) with
-              | none => intro h; nomatch h
+              | none => intro h; cases h
               | some ans =>
                 intro h
                 exact ih ans (events := rest) h
             | extCallPanic defPath args =>
               dsimp only
               cases matchCallObservedEvent req (.extCallPanic defPath args) with
-              | none => intro h; nomatch h
+              | none => intro h; cases h
               | some ans =>
                 intro h
                 exact ih ans (events := rest) h
             | extCallAbort defPath args =>
               dsimp only
               cases matchCallObservedEvent req (.extCallAbort defPath args) with
-              | none => intro h; nomatch h
+              | none => intro h; cases h
               | some ans =>
                 intro h
                 exact ih ans (events := rest) h
@@ -7794,29 +7797,29 @@ private theorem eraseBranchEvents_cons_of_decode
     simp only [decodeRawObservedEvent] at h
     split at h
     · split at h
-      · nomatch h
+      · cases h
       · split at h
         · injection h with h; subst h; rfl
-        · nomatch h
-    · nomatch h
+        · cases h
+    · cases h
   | extCallPanic defPath rawArgs =>
     simp only [decodeRawObservedEvent] at h
     split at h
     · split at h
-      · nomatch h
+      · cases h
       · split at h
         · injection h with h; subst h; rfl
-        · nomatch h
-    · nomatch h
+        · cases h
+    · cases h
   | extCallAbort defPath rawArgs =>
     simp only [decodeRawObservedEvent] at h
     split at h
     · split at h
-      · nomatch h
+      · cases h
       · split at h
         · injection h with h; subst h; rfl
-        · nomatch h
-    · nomatch h
+        · cases h
+    · cases h
 
 private theorem decodeRawObservedEvents_cons_erase
     (calleeSigs : List CapturedMir) (table : ShadowProvenanceTable)
@@ -7848,13 +7851,13 @@ theorem decodeRawObservedEvents_eraseRawBranchEvents
     rw [ih]
     cases decodeRawObservedEvents calleeSigs table rest <;> rfl
   | .extCall defPath rawArgs rawRet :: rest =>
-    decodeRawObservedEvents_cons_erase calleeSigs table (.extCall defPath rawArgs rawRet) (fun _ h => nomatch h) rest
+    decodeRawObservedEvents_cons_erase calleeSigs table (.extCall defPath rawArgs rawRet) (fun _ h => by cases h) rest
       (decodeRawObservedEvents_eraseRawBranchEvents calleeSigs table rest)
   | .extCallPanic defPath rawArgs :: rest =>
-    decodeRawObservedEvents_cons_erase calleeSigs table (.extCallPanic defPath rawArgs) (fun _ h => nomatch h) rest
+    decodeRawObservedEvents_cons_erase calleeSigs table (.extCallPanic defPath rawArgs) (fun _ h => by cases h) rest
       (decodeRawObservedEvents_eraseRawBranchEvents calleeSigs table rest)
   | .extCallAbort defPath rawArgs :: rest =>
-    decodeRawObservedEvents_cons_erase calleeSigs table (.extCallAbort defPath rawArgs) (fun _ h => nomatch h) rest
+    decodeRawObservedEvents_cons_erase calleeSigs table (.extCallAbort defPath rawArgs) (fun _ h => by cases h) rest
       (decodeRawObservedEvents_eraseRawBranchEvents calleeSigs table rest)
 
 /-- Decoding a branch-erased `RawByteTrace` erases the branches of the decoded
@@ -7894,7 +7897,7 @@ theorem checkRawByteTraceObsErasedBounded_of_full
   unfold checkRawByteTraceObsErasedBoundedFast
   rw [decodeRawByteTrace_eraseRawBranchEvents]
   cases h_dec : decodeRawByteTrace rootBody calleeSigs table rawTrace with
-  | none => rw [h_dec] at h_ok; nomatch h_ok
+  | none => rw [h_dec] at h_ok; cases h_ok
   | some obsTrace =>
     rw [h_dec] at h_ok
     exact checkFullMirTraceFast_imp_obsErased rootBody fuel _ _ _ h_ok
@@ -7913,7 +7916,7 @@ theorem checkRawByteTraceWithCalleesObsErasedBounded_of_full
   unfold checkRawByteTraceWithCalleesObsErasedBoundedFast
   rw [decodeRawByteTrace_eraseRawBranchEvents]
   cases h_dec : decodeRawByteTrace rootBody calleeSigs table rawTrace with
-  | none => rw [h_dec] at h_ok; nomatch h_ok
+  | none => rw [h_dec] at h_ok; cases h_ok
   | some obsTrace =>
     rw [h_dec] at h_ok
     exact checkFullMirTraceFast_imp_obsErased rootBody fuel _ _ _ h_ok
@@ -8431,7 +8434,7 @@ theorem stepFullMirEventWithin_sound (body : CapturedMir) :
         (ITree.cofix (stepMirState body) st') := by
   intro fuel
   induction fuel with
-  | zero => intro _ _ _ _ h; nomatch h
+  | zero => intro _ _ _ _ h; cases h
   | succ fuel' ih =>
     intro st ev e st' h_ok
     unfold stepFullMirEventWithin at h_ok
@@ -8441,7 +8444,7 @@ theorem stepFullMirEventWithin_sound (body : CapturedMir) :
           (stepMirState body st).map (ITree.cofix (stepMirState body)) :=
       ITree.observe_cofix (stepMirState body) st
     cases h_step : stepMirState body st with
-    | ret out₀ => simp only [h_step] at h_ok; nomatch h_ok
+    | ret out₀ => simp only [h_step] at h_ok; cases h_ok
     | tau st₁ =>
       simp only [h_step] at h_ok
       rw [h_step] at h_obs
@@ -8450,11 +8453,11 @@ theorem stepFullMirEventWithin_sound (body : CapturedMir) :
       exact ⟨h_ev, .tau h_obs h_reach⟩
     | vis i k =>
       rcases i with f | (obsReq | callReq)
-      · simp only [h_step] at h_ok; nomatch h_ok
+      · simp only [h_step] at h_ok; cases h_ok
       · cases obsReq with
         | emit obs =>
           cases obs with
-          | silent => simp only [h_step] at h_ok; nomatch h_ok
+          | silent => simp only [h_step] at h_ok; cases h_ok
           | event tag =>
             simp only [h_step] at h_ok
             cases ev with
@@ -8465,13 +8468,13 @@ theorem stepFullMirEventWithin_sound (body : CapturedMir) :
                 else none) = some (e, st') at h_ok
               revert h_ok
               cases htag : Nat.beq tag expectedTag <;> intro h_ok
-              · nomatch h_ok
+              · cases h_ok
               · cases h_ok
                 rw [h_step] at h_obs
                 dsimp only [ITreeF.map] at h_obs
                 exact ⟨Nat.beq_eq.mp htag,
                   .vis h_obs False.elim PUnit.unit (.refl _)⟩
-            | _ => nomatch h_ok
+            | _ => cases h_ok
       · cases callReq with
         | call req =>
           simp only [h_step] at h_ok
@@ -8479,12 +8482,12 @@ theorem stepFullMirEventWithin_sound (body : CapturedMir) :
           cases h_imp :
               findActiveCallImpurePtrArgIdx?
                 (execStateActiveBody body st) (execStateCursor st).1 req with
-          | some _ => rw [h_imp] at h_ok; nomatch h_ok
+          | some _ => rw [h_imp] at h_ok; cases h_ok
           | none =>
             rw [h_imp] at h_ok
             dsimp only at h_ok
             cases h_match : matchCallObservedEvent req ev with
-            | none => rw [h_match] at h_ok; nomatch h_ok
+            | none => rw [h_match] at h_ok; cases h_ok
             | some ans =>
               rw [h_match] at h_ok
               cases h_ok
@@ -8500,7 +8503,7 @@ theorem finishFullMirTraceWithin_sound (body : CapturedMir) :
       ReachesRet (ITree.cofix (stepMirState body) st) [] out := by
   intro fuel
   induction fuel with
-  | zero => intro _ _ _ h; nomatch h
+  | zero => intro _ _ _ h; cases h
   | succ fuel' ih =>
     intro st outcome out h_ok
     unfold finishFullMirTraceWithin at h_ok
@@ -8514,7 +8517,7 @@ theorem finishFullMirTraceWithin_sound (body : CapturedMir) :
       simp only [h_step] at h_ok
       revert h_ok
       cases hm : checkOutcomeMatches outcome out₀ <;> intro h_ok
-      · nomatch h_ok
+      · cases h_ok
       · simp only [ite_true, Option.some.injEq] at h_ok
         subst h_ok
         rw [h_step] at h_obs
@@ -8527,7 +8530,7 @@ theorem finishFullMirTraceWithin_sound (body : CapturedMir) :
       dsimp only [ITreeF.map] at h_obs
       rcases ih st₁ outcome out h_ok with ⟨h_out, ⟨u, h_reach, h_u⟩⟩
       exact ⟨h_out, ⟨u, .tau h_obs h_reach, h_u⟩⟩
-    | vis _ _ => simp only [h_step] at h_ok; nomatch h_ok
+    | vis _ _ => simp only [h_step] at h_ok; cases h_ok
 
 /--
 Soundness of `reconstructFullMirTraceWithin` for every per-segment budget `intra`:
@@ -8548,7 +8551,7 @@ theorem reconstructFullMirTraceWithin_sound
     intro outcome tr out h_ok
     unfold reconstructFullMirTraceWithin at h_ok
     cases h_fin : finishFullMirTraceWithin body intra st outcome with
-    | none => rw [h_fin] at h_ok; nomatch h_ok
+    | none => rw [h_fin] at h_ok; cases h_ok
     | some out₀ =>
       rw [h_fin] at h_ok
       cases h_ok
@@ -8559,13 +8562,13 @@ theorem reconstructFullMirTraceWithin_sound
     intro outcome tr out h_ok
     unfold reconstructFullMirTraceWithin at h_ok
     cases h_seg : stepFullMirEventWithin body intra st ev with
-    | none => rw [h_seg] at h_ok; nomatch h_ok
+    | none => rw [h_seg] at h_ok; cases h_ok
     | some pair =>
       rcases pair with ⟨e, st₁⟩
       rw [h_seg] at h_ok
       cases h_rec : reconstructFullMirTraceWithin body intra st₁ rest outcome with
       | none =>
-        simp only [h_rec] at h_ok; nomatch h_ok
+        simp only [h_rec] at h_ok; cases h_ok
       | some q =>
         rcases q with ⟨trRest, out₁⟩
         simp only [h_rec, Option.some.injEq, Prod.mk.injEq] at h_ok
@@ -8600,7 +8603,7 @@ theorem stepFullMirEventWithin_mono (body : CapturedMir) :
       stepFullMirEventWithin body n st ev = some r := by
   intro m
   induction m with
-  | zero => intro _ _ _ _ h; nomatch h
+  | zero => intro _ _ _ _ h; cases h
   | succ m' ih =>
     intro n st ev r h_ok hmn
     cases n with
@@ -8628,7 +8631,7 @@ theorem finishFullMirTraceWithin_mono (body : CapturedMir) :
       finishFullMirTraceWithin body n st outcome = some out := by
   intro m
   induction m with
-  | zero => intro _ _ _ _ h; nomatch h
+  | zero => intro _ _ _ _ h; cases h
   | succ m' ih =>
     intro n st outcome out h_ok hmn
     cases n with
@@ -8659,7 +8662,7 @@ theorem reconstructFullMirTraceWithin_mono (body : CapturedMir) {m n : Nat}
     intro outcome p h_ok
     unfold reconstructFullMirTraceWithin at h_ok ⊢
     cases h_fin : finishFullMirTraceWithin body m st outcome with
-    | none => rw [h_fin] at h_ok; nomatch h_ok
+    | none => rw [h_fin] at h_ok; cases h_ok
     | some out =>
       rw [h_fin] at h_ok
       rw [finishFullMirTraceWithin_mono body st outcome out h_fin h_le]
@@ -8668,13 +8671,13 @@ theorem reconstructFullMirTraceWithin_mono (body : CapturedMir) {m n : Nat}
     intro outcome p h_ok
     unfold reconstructFullMirTraceWithin at h_ok ⊢
     cases h_seg : stepFullMirEventWithin body m st ev with
-    | none => rw [h_seg] at h_ok; nomatch h_ok
+    | none => rw [h_seg] at h_ok; cases h_ok
     | some pair =>
       rcases pair with ⟨e, st₁⟩
       rw [h_seg] at h_ok
       rw [stepFullMirEventWithin_mono body st ev (e, st₁) h_seg h_le]
       cases h_rec : reconstructFullMirTraceWithin body m st₁ rest outcome with
-      | none => simp only [h_rec] at h_ok; nomatch h_ok
+      | none => simp only [h_rec] at h_ok; cases h_ok
       | some q =>
         simp only [h_rec] at h_ok
         simp only [ih st₁ outcome q h_rec]
@@ -8692,7 +8695,7 @@ theorem stepFullMirEventWithin_checkFullMirTraceFast (body : CapturedMir) :
       checkFullMirTraceFast (fuel + g) body st (ev :: rest) outcome = true := by
   intro fuel
   induction fuel with
-  | zero => intro _ _ _ _ _ _ _ h; nomatch h
+  | zero => intro _ _ _ _ _ _ _ h; cases h
   | succ fuel' ih =>
     intro g st ev rest outcome e st' h_seg h_rest
     rw [Nat.add_right_comm]
@@ -8700,17 +8703,17 @@ theorem stepFullMirEventWithin_checkFullMirTraceFast (body : CapturedMir) :
     unfold checkFullMirTraceFast
     simp only [stepMirStatePeriodic_eq] at h_seg ⊢
     cases h_step : stepMirState body st with
-    | ret out₀ => simp only [h_step] at h_seg; nomatch h_seg
+    | ret out₀ => simp only [h_step] at h_seg; cases h_seg
     | tau st₁ =>
       simp only [h_step] at h_seg ⊢
       exact ih g st₁ ev rest outcome e st' h_seg h_rest
     | vis i k =>
       rcases i with f | (obsReq | callReq)
-      · simp only [h_step] at h_seg; nomatch h_seg
+      · simp only [h_step] at h_seg; cases h_seg
       · cases obsReq with
         | emit obs =>
           cases obs with
-          | silent => simp only [h_step] at h_seg; nomatch h_seg
+          | silent => simp only [h_step] at h_seg; cases h_seg
           | event tag =>
             simp only [h_step] at h_seg ⊢
             dsimp only [elimMirVis] at h_seg
@@ -8719,13 +8722,13 @@ theorem stepFullMirEventWithin_checkFullMirTraceFast (body : CapturedMir) :
               dsimp only at h_seg ⊢
               revert h_seg
               cases Nat.beq tag expectedTag <;> intro h_seg
-              · nomatch h_seg
+              · cases h_seg
               · cases h_seg
                 exact checkFullMirTraceFast_mono body _ rest outcome h_rest
                   (Nat.le_add_left g fuel')
-            | extCall _ _ _ => nomatch h_seg
-            | extCallPanic _ _ => nomatch h_seg
-            | extCallAbort _ _ => nomatch h_seg
+            | extCall _ _ _ => cases h_seg
+            | extCallPanic _ _ => cases h_seg
+            | extCallAbort _ _ => cases h_seg
       · cases callReq with
         | call req =>
           simp only [h_step] at h_seg ⊢
@@ -8733,12 +8736,12 @@ theorem stepFullMirEventWithin_checkFullMirTraceFast (body : CapturedMir) :
           cases h_imp :
               findActiveCallImpurePtrArgIdx?
                 (execStateActiveBody body st) (execStateCursor st).1 req with
-          | some _ => rw [h_imp] at h_seg; nomatch h_seg
+          | some _ => rw [h_imp] at h_seg; cases h_seg
           | none =>
             rw [h_imp] at h_seg
             dsimp only at h_seg ⊢
             cases h_match : matchCallObservedEvent req ev with
-            | none => rw [h_match] at h_seg; nomatch h_seg
+            | none => rw [h_match] at h_seg; cases h_seg
             | some ans =>
               rw [h_match] at h_seg
               cases h_seg
@@ -8753,7 +8756,7 @@ theorem finishFullMirTraceWithin_checkFullMirTraceFast (body : CapturedMir) :
       checkFullMirTraceFast fuel body st [] outcome = true := by
   intro fuel
   induction fuel with
-  | zero => intro _ _ _ h; nomatch h
+  | zero => intro _ _ _ h; cases h
   | succ fuel' ih =>
     intro st outcome out h_fin
     unfold finishFullMirTraceWithin at h_fin
@@ -8764,12 +8767,12 @@ theorem finishFullMirTraceWithin_checkFullMirTraceFast (body : CapturedMir) :
       simp only [h_step] at h_fin ⊢
       revert h_fin
       cases checkOutcomeMatches outcome out₀ <;> intro h_fin
-      · nomatch h_fin
+      · cases h_fin
       · rfl
     | tau st₁ =>
       simp only [h_step] at h_fin ⊢
       exact ih st₁ outcome out h_fin
-    | vis _ _ => simp only [h_step] at h_fin; nomatch h_fin
+    | vis _ _ => simp only [h_step] at h_fin; cases h_fin
 
 /--
 Every trace accepted by the observation-driven replay with per-segment budget `intra`
@@ -8788,7 +8791,7 @@ theorem reconstructFullMirTraceWithin_checkFullMirTraceFast
     intro outcome p h_ok
     unfold reconstructFullMirTraceWithin at h_ok
     cases h_fin : finishFullMirTraceWithin body intra st outcome with
-    | none => rw [h_fin] at h_ok; nomatch h_ok
+    | none => rw [h_fin] at h_ok; cases h_ok
     | some out₀ =>
       rw [List.length_nil, Nat.zero_add, Nat.one_mul]
       exact finishFullMirTraceWithin_checkFullMirTraceFast body intra st outcome out₀ h_fin
@@ -8796,12 +8799,12 @@ theorem reconstructFullMirTraceWithin_checkFullMirTraceFast
     intro outcome p h_ok
     unfold reconstructFullMirTraceWithin at h_ok
     cases h_seg : stepFullMirEventWithin body intra st ev with
-    | none => rw [h_seg] at h_ok; nomatch h_ok
+    | none => rw [h_seg] at h_ok; cases h_ok
     | some pair =>
       rcases pair with ⟨e, st₁⟩
       rw [h_seg] at h_ok
       cases h_rec : reconstructFullMirTraceWithin body intra st₁ rest outcome with
-      | none => simp only [h_rec] at h_ok; nomatch h_ok
+      | none => simp only [h_rec] at h_ok; cases h_ok
       | some q =>
         have h_fuel :
             ((ev :: rest).length + 1) * intra = intra + (rest.length + 1) * intra := by
@@ -8820,7 +8823,7 @@ theorem reconstructFullMirTraceAuto_checkFullMirTraceFast
     checkFullMirTraceFast (defaultTraceSteps body inlinedCallees events)
       body st events outcome = true := by
   cases h_rec : reconstructFullMirTraceAuto body inlinedCallees st events outcome with
-  | none => rw [h_rec] at h_ok; nomatch h_ok
+  | none => rw [h_rec] at h_ok; cases h_ok
   | some p =>
     exact reconstructFullMirTraceWithin_checkFullMirTraceFast body _ st events outcome p h_rec
 
@@ -8833,7 +8836,7 @@ theorem checkFullMirTraceWithin_mono (body : CapturedMir) {m n : Nat}
     checkFullMirTraceWithin body n st events outcome = true := by
   rw [checkFullMirTraceWithin_eq] at h_ok ⊢
   cases h_rec : reconstructFullMirTraceWithin body m st events outcome with
-  | none => rw [h_rec] at h_ok; nomatch h_ok
+  | none => rw [h_rec] at h_ok; cases h_ok
   | some p =>
     rw [reconstructFullMirTraceWithin_mono body h_le st events outcome p h_rec]
     rfl
@@ -8849,7 +8852,7 @@ theorem checkFullMirTraceWithin_sound
       ReachesRet (ITree.cofix (stepMirState body) st) tr out := by
   rw [checkFullMirTraceWithin_eq] at h_ok
   cases h_rec : reconstructFullMirTraceWithin body intra st events outcome with
-  | none => rw [h_rec] at h_ok; nomatch h_ok
+  | none => rw [h_rec] at h_ok; cases h_ok
   | some p =>
     exact ⟨p.1, p.2,
       reconstructFullMirTraceWithin_sound body intra st events outcome p.1 p.2 h_rec⟩
@@ -8901,7 +8904,7 @@ private theorem checkFullMirTraceFast_imp_within_aux (body : CapturedMir) :
         checkFullMirTraceWithinCur body curBudget intra st events outcome = true := by
   intro fuel
   induction fuel with
-  | zero => intro _ _ _ _ _ _ _ h; nomatch h
+  | zero => intro _ _ _ _ _ _ _ h; cases h
   | succ fuel' ih =>
     intro curBudget intra h_cur h_intra st events outcome h_fast
     cases curBudget with
@@ -8919,7 +8922,7 @@ private theorem checkFullMirTraceFast_imp_within_aux (body : CapturedMir) :
           unfold checkFullMirTraceWithinCur checkFullMirFinishWithin
           rw [stepMirStatePeriodic_eq, h_step]
           exact h_fast
-        | cons _ _ => nomatch h_fast
+        | cons _ _ => cases h_fast
       | tau st₁ =>
         rw [h_step] at h_fast
         cases events with
@@ -8934,14 +8937,14 @@ private theorem checkFullMirTraceFast_imp_within_aux (body : CapturedMir) :
       | vis i k =>
         rw [h_step] at h_fast
         rcases i with f | (obsReq | callReq)
-        · cases f; nomatch h_fast
+        · cases f; cases h_fast
         · cases obsReq with
           | emit obs =>
             cases obs with
-            | silent => nomatch h_fast
+            | silent => cases h_fast
             | event tag =>
               cases events with
-              | nil => nomatch h_fast
+              | nil => cases h_fast
               | cons ev rest =>
                 cases ev with
                 | branch expectedTag =>
@@ -8950,24 +8953,24 @@ private theorem checkFullMirTraceFast_imp_within_aux (body : CapturedMir) :
                   dsimp only [elimMirVis] at h_fast ⊢
                   revert h_fast
                   cases Nat.beq tag expectedTag <;> intro h_fast
-                  · nomatch h_fast
+                  · cases h_fast
                   · change checkFullMirTraceWithin body intra (k PUnit.unit) rest outcome = true
                     rw [← checkFullMirTraceWithinCur_self]
                     exact ih intra intra h_intra' h_intra' (k PUnit.unit) rest outcome h_fast
-                | extCall _ _ _ => nomatch h_fast
-                | extCallPanic _ _ => nomatch h_fast
-                | extCallAbort _ _ => nomatch h_fast
+                | extCall _ _ _ => cases h_fast
+                | extCallPanic _ _ => cases h_fast
+                | extCallAbort _ _ => cases h_fast
         · cases callReq with
           | call req =>
             dsimp only at h_fast
             cases h_imp :
                 findActiveCallImpurePtrArgIdx?
                   (execStateActiveBody body st) (execStateCursor st).1 req with
-            | some _ => rw [h_imp] at h_fast; nomatch h_fast
+            | some _ => rw [h_imp] at h_fast; cases h_fast
             | none =>
               rw [h_imp] at h_fast
               cases events with
-              | nil => nomatch h_fast
+              | nil => cases h_fast
               | cons ev rest =>
                 change
                   (match matchCallObservedEvent req ev with
@@ -8979,7 +8982,7 @@ private theorem checkFullMirTraceFast_imp_within_aux (body : CapturedMir) :
                 rw [h_imp]
                 dsimp only
                 cases h_match : matchCallObservedEvent req ev with
-                | none => rw [h_match] at h_fast; nomatch h_fast
+                | none => rw [h_match] at h_fast; cases h_fast
                 | some ans =>
                   rw [h_match] at h_fast
                   change checkFullMirTraceWithin body intra (k ans) rest outcome = true
@@ -9195,7 +9198,7 @@ theorem checkRawByteTraceFull_sound
         tr out := by
   unfold checkRawByteTraceFull at h_ok
   cases h_dec : decodeRawByteTrace rootBody calleeSigs table rawTrace with
-  | none => rw [h_dec] at h_ok; nomatch h_ok
+  | none => rw [h_dec] at h_ok; cases h_ok
   | some obsTrace =>
     rw [h_dec] at h_ok
     rcases checkFullMirTraceAuto_sound rootBody obsTrace.inlinedCallees
@@ -9221,7 +9224,7 @@ theorem checkRawByteTraceObsErased_sound
         tr out := by
   unfold checkRawByteTraceObsErased at h_ok
   cases h_dec : decodeRawByteTrace rootBody calleeSigs table rawTrace with
-  | none => rw [h_dec] at h_ok; nomatch h_ok
+  | none => rw [h_dec] at h_ok; cases h_ok
   | some obsTrace =>
     rw [h_dec] at h_ok
     rcases checkObsErasedObservedTraceBounded_sound _ rootBody obsTrace.args
@@ -9245,7 +9248,7 @@ theorem checkRawByteTraceWithCalleesFull_sound
         tr out := by
   unfold checkRawByteTraceWithCalleesFull at h_ok
   cases h_dec : decodeRawByteTrace rootBody calleeSigs table rawTrace with
-  | none => rw [h_dec] at h_ok; nomatch h_ok
+  | none => rw [h_dec] at h_ok; cases h_ok
   | some obsTrace =>
     rw [h_dec] at h_ok
     rcases checkFullMirTraceAuto_sound rootBody
@@ -9272,7 +9275,7 @@ theorem checkRawByteTraceWithCalleesObsErased_sound
         tr out := by
   unfold checkRawByteTraceWithCalleesObsErased at h_ok
   cases h_dec : decodeRawByteTrace rootBody calleeSigs table rawTrace with
-  | none => rw [h_dec] at h_ok; nomatch h_ok
+  | none => rw [h_dec] at h_ok; cases h_ok
   | some obsTrace =>
     rw [h_dec] at h_ok
     rcases checkObsErasedObservedTraceWithCalleesBounded_sound _ rootBody obsTrace.args
@@ -9297,15 +9300,15 @@ theorem decodeRawByteTrace_inlinedCallees
     obsTrace.inlinedCallees = rawTrace.inlinedCallees := by
   unfold decodeRawByteTrace at h
   cases h₁ : decodeFnArgsFromRawBytes rootBody table rawTrace.rawArgs with
-  | none => rw [h₁] at h; nomatch h
+  | none => rw [h₁] at h; cases h
   | some args =>
     rw [h₁] at h
     cases h₂ : decodeRawObservedEvents calleeSigs table rawTrace.events with
-    | none => rw [h₂] at h; nomatch h
+    | none => rw [h₂] at h; cases h
     | some events =>
       rw [h₂] at h
       cases h₃ : decodeRawObservedOutcome rootBody table rawTrace.outcome with
-      | none => rw [h₃] at h; nomatch h
+      | none => rw [h₃] at h; cases h
       | some outcome =>
         rw [h₃] at h
         injection h with h'
@@ -9321,15 +9324,15 @@ theorem decodeRawByteTrace_initMem_callees
     obsTrace.initMem.callees = rawTrace.initMem.callees := by
   unfold decodeRawByteTrace at h
   cases h₁ : decodeFnArgsFromRawBytes rootBody table rawTrace.rawArgs with
-  | none => rw [h₁] at h; nomatch h
+  | none => rw [h₁] at h; cases h
   | some args =>
     rw [h₁] at h
     cases h₂ : decodeRawObservedEvents calleeSigs table rawTrace.events with
-    | none => rw [h₂] at h; nomatch h
+    | none => rw [h₂] at h; cases h
     | some events =>
       rw [h₂] at h
       cases h₃ : decodeRawObservedOutcome rootBody table rawTrace.outcome with
-      | none => rw [h₃] at h; nomatch h
+      | none => rw [h₃] at h; cases h
       | some outcome =>
         rw [h₃] at h
         injection h with h'
@@ -9361,7 +9364,7 @@ theorem checkRawByteTraceFull_imp_bounded
   unfold checkRawByteTraceFull at h_ok
   unfold checkRawByteTraceFullBoundedFast
   cases h_dec : decodeRawByteTrace rootBody calleeSigs table rawTrace with
-  | none => rw [h_dec] at h_ok; nomatch h_ok
+  | none => rw [h_dec] at h_ok; cases h_ok
   | some obsTrace =>
     rw [h_dec] at h_ok
     have h_len := decodeRawByteTrace_events_length h_dec
@@ -9384,7 +9387,7 @@ theorem checkRawByteTraceFullBounded_imp_fuelFree_of_le
   unfold checkRawByteTraceFullBoundedFast at h_ok
   unfold checkRawByteTraceFull
   cases h_dec : decodeRawByteTrace rootBody calleeSigs table rawTrace with
-  | none => rw [h_dec] at h_ok; nomatch h_ok
+  | none => rw [h_dec] at h_ok; cases h_ok
   | some obsTrace =>
     rw [h_dec] at h_ok
     have h_cal := decodeRawByteTrace_inlinedCallees h_dec
@@ -9405,7 +9408,7 @@ theorem checkRawByteTraceWithCalleesFull_imp_bounded
   unfold checkRawByteTraceWithCalleesFull at h_ok
   unfold checkRawByteTraceWithCalleesFullBoundedFast
   cases h_dec : decodeRawByteTrace rootBody calleeSigs table rawTrace with
-  | none => rw [h_dec] at h_ok; nomatch h_ok
+  | none => rw [h_dec] at h_ok; cases h_ok
   | some obsTrace =>
     rw [h_dec] at h_ok
     have h_len := decodeRawByteTrace_events_length h_dec
@@ -9432,7 +9435,7 @@ theorem checkRawByteTraceWithCalleesFullBounded_imp_fuelFree_of_le
   unfold checkRawByteTraceWithCalleesFullBoundedFast at h_ok
   unfold checkRawByteTraceWithCalleesFull
   cases h_dec : decodeRawByteTrace rootBody calleeSigs table rawTrace with
-  | none => rw [h_dec] at h_ok; nomatch h_ok
+  | none => rw [h_dec] at h_ok; cases h_ok
   | some obsTrace =>
     rw [h_dec] at h_ok
     have h_cal := decodeRawByteTrace_effectiveInlinedCallees h_dec
@@ -9764,7 +9767,7 @@ theorem diagnoseStepFullMirEventWithin_error_not_ok (body : CapturedMir) :
               revert h
               cases Nat.beq actualTag expectedTag <;> intro h
               · injection h with h; subst h; rfl
-              · nomatch h
+              · cases h
             | extCall _ _ _ => injection h with h; subst h; rfl
             | extCallPanic _ _ => injection h with h; subst h; rfl
             | extCallAbort _ _ => injection h with h; subst h; rfl
@@ -9783,7 +9786,7 @@ theorem diagnoseStepFullMirEventWithin_error_not_ok (body : CapturedMir) :
               rw [hd] at h; injection h with h; subst h
               exact diagnoseCallObservedEvent_error_not_ok hd
             | ok _ =>
-              rw [hd] at h; nomatch h
+              rw [hd] at h; cases h
 
 theorem diagnoseStepFullMirEventFastWithin_eq (body : CapturedMir) :
     ∀ (fuel : Nat) (st : MirExecState) (ev : ObservedEvent) (remCount : Nat),
