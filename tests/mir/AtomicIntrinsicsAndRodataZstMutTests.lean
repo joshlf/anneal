@@ -443,10 +443,18 @@ theorem zerocopy_first_customer_atomics_and_rodata_v06_v08 :
      trustedV08ZerocopyCellObserve .atomicPtrU8 = .okCellPtr 50 4) ∧
     (trustedV06RodataObserve 1 = .okSlice 3 ∧
      trustedV08RodataObserve 1 = .okSlice 3 ∧
+     trustedV06RodataObserve 2 = .okZst ∧
+     trustedV08RodataObserve 2 = .okZst ∧
+     trustedV06RodataObserve 4 = .okZst ∧
+     trustedV08RodataObserve 4 = .okZst ∧
      MiniRustSpec.RodataZstMutMR.mrRodataObserve false 1 = .ok ∧
      MiniRustSpec.RodataZstMutMR.mrRodataObserve true 1 = .ok ∧
      MiniRustSpec.RodataZstMutMR.trustedV06RodataObserve 1 = .ok ∧
-     MiniRustSpec.RodataZstMutMR.trustedV08RodataObserve 1 = .ok) := by
+     MiniRustSpec.RodataZstMutMR.trustedV08RodataObserve 1 = .ok ∧
+     MiniRustSpec.RodataZstMutMR.mrRodataObserve false 2 = .ok ∧
+     MiniRustSpec.RodataZstMutMR.mrRodataObserve true 2 = .ok ∧
+     MiniRustSpec.RodataZstMutMR.trustedV06RodataObserve 2 = .ok ∧
+     MiniRustSpec.RodataZstMutMR.trustedV08RodataObserve 2 = .ok) := by
   have hFreeze :
       (Trusted.Rustc.V2026_06_01.MirSemantics.rigidTyIsFreeze 16
          (.adt "core::sync::atomic::AtomicBool" .nil) = false ∧
@@ -491,6 +499,17 @@ theorem zerocopy_first_customer_atomics_and_rodata_v06_v08 :
     · omega
     · omega
     · omega
+  have hMr2 := MiniRustSpec.RodataZstMutMR.rodata_mr_trusted_correspondence_summary 2 (by decide)
+  have hMr2Ok :
+      MiniRustSpec.RodataZstMutMR.mrRodataObserve false 2 = .ok ∧
+      MiniRustSpec.RodataZstMutMR.mrRodataObserve true 2 = .ok ∧
+      MiniRustSpec.RodataZstMutMR.trustedV06RodataObserve 2 = .ok ∧
+      MiniRustSpec.RodataZstMutMR.trustedV08RodataObserve 2 = .ok := by
+    rcases hMr2 with ⟨_, h⟩ | ⟨hF, _⟩ | ⟨hF, _⟩ | ⟨hF, _⟩
+    · exact h
+    · omega
+    · omega
+    · omega
   exact ⟨hFreeze,
    fun k =>
      ⟨trusted_v06_zerocopy_cell_matches_expected k,
@@ -504,7 +523,12 @@ theorem zerocopy_first_customer_atomics_and_rodata_v06_v08 :
     (trusted_v08_zerocopy_cell_matches_expected .atomicPtrU8).trans rfl⟩,
    ⟨rodata_zerocopy_mut_from_bytes_witness.1.1,
     rodata_zerocopy_mut_from_bytes_witness.1.2,
-    hMr1Ok.1, hMr1Ok.2.1, hMr1Ok.2.2.1, hMr1Ok.2.2.2⟩⟩
+    rodata_zerocopy_mut_from_bytes_witness.2.1.1,
+    rodata_zerocopy_mut_from_bytes_witness.2.1.2,
+    (trusted_v06_rodata_matches_expected 4 (by decide)).trans rfl,
+    (trusted_v08_rodata_matches_expected 4 (by decide)).trans rfl,
+    hMr1Ok.1, hMr1Ok.2.1, hMr1Ok.2.2.1, hMr1Ok.2.2.2,
+    hMr2Ok.1, hMr2Ok.2.1, hMr2Ok.2.2.1, hMr2Ok.2.2.2⟩⟩
 
 private theorem mr_rodata_cell_ok (idx : Nat) (hLt : idx < 8) :
     MiniRustSpec.RodataZstMutMR.mrRodataObserve false idx = .ok ∧
@@ -1364,7 +1388,7 @@ run_cmd do
     addThm closedRoCase11DivName (← MetaM.run' <| inferType case11DivPf) case11DivPf
     added := added.push closedRoCase11DivName
 
-    -- Closed theorem D: `BasicMemory` 9 agreeing cells (`0..8, 12`) + 4 exact divergences (`9, 10, 11, 13`).
+    -- Closed theorem D: `BasicMemory` 10 agreeing cells (`0..8, 12`) + 4 exact divergences (`9, 10, 11, 13`).
     let closedRoBasicDivName := ns ++ `closed_rodata_basic_divergences_pinned
     let mkNeq (idxExpr : Expr) (n : Nat) : MetaM Expr :=
       withLocalDeclD `e (mkApp3 (mkConst ``Eq [1]) natTy idxExpr (mkNatLit n)) fun e =>
@@ -1810,6 +1834,7 @@ run_cmd do
     let atomicReach := reachFrom (ns ++ `closed_ep2_atomic_trusted_triangle_capstone)
     let requiredAtomicReach : List Lean.Name :=
       [ contractName,
+        dsNs ++ `ep2_atomic_intrinsics_dual_authority_capstone,
         tbNs ++ `ep2_atomic_trusted_triangle_capstone,
         `Trusted.Rustc.V2026_06_01.MirSemantics.stepMirFn,
         `Trusted.Rustc.V2026_08_01.MirSemantics.stepMirFn,
@@ -1848,6 +1873,8 @@ run_cmd do
         `MiniRustSpec.CrossFrameRefAndPanicMR.runToStopM,
         `MiniRustSpec.Interp.stepM,
         `MiniRustSpec.Interp.TreeBorrowsMemory.store,
+        `MiniRustSpec.Interp.TreeBorrowsMemory.reborrowInitAccess,
+        `MiniRustSpec.Interp.UnsafeCellStrategy.freeze_mask,
         `MiniRustSpec.Interp.checkPtrM,
         mrRoNs ++ `mrRodataObserve,
         mrRoNs ++ `ep2_minirust_rodata_zst_mut_capstone,

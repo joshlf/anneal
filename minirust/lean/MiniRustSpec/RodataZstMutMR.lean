@@ -1068,7 +1068,8 @@ theorem mr_checkPtrM_zero_null_ub {M : Type} [Memory M] [MemoryOps M]
   rw [hNe, ensureElseUb_false_local]
   exact interp_bind_err_local _ _
 
-/-- Universal `checkPtrM` misaligned-pointer rejection for aligned ZSTs (`align = 8`, `addr = 2^32 + 1`). -/
+/-- Universal `checkPtrM` misaligned-pointer rejection for aligned ZSTs (for any unaligned
+address, e.g., `align = 8`, offset `1`). -/
 theorem mr_checkPtrM_zero_misaligned_ub {M : Type} [Memory M] [MemoryOps M]
     (tp : ThinPointer (Memory.Provenance M)) (ptrTy : PtrType) (pointee : PointeeInfo)
     (a : Align) (m : Option (Machine M))
@@ -1852,6 +1853,10 @@ theorem ep2_minirust_rodata_zst_mut_capstone :
     type_of% @mr_basic_load_zero_noop ∧
     type_of% mr_tb_load_zero_noop ∧
     type_of% mr_tb_reborrow_zero_noprov_ok ∧
+    type_of% mr_tb_reborrowInitAccess_nil ∧
+    type_of% @mr_freeze_mask_zst_sized ∧
+    type_of% @mr_freeze_mask_zst_slice ∧
+    type_of% @mr_freeze_mask_empty_slice ∧
     type_of% mr_tb_store_local_frozen_child0_ub ∧
     type_of% @mr_checkPtrM_zero_null_ub ∧
     type_of% @mr_checkPtrM_zero_misaligned_ub ∧
@@ -1863,7 +1868,9 @@ theorem ep2_minirust_rodata_zst_mut_capstone :
    trusted_v06_v08_rodata_lockstep, rodata_mr_trusted_correspondence_summary,
    @mr_basic_store_zero_noop, mr_tb_store_zero_noop,
    @mr_basic_load_zero_noop, mr_tb_load_zero_noop,
-   mr_tb_reborrow_zero_noprov_ok, mr_tb_store_local_frozen_child0_ub,
+   mr_tb_reborrow_zero_noprov_ok, mr_tb_reborrowInitAccess_nil,
+   @mr_freeze_mask_zst_sized, @mr_freeze_mask_zst_slice, @mr_freeze_mask_empty_slice,
+   mr_tb_store_local_frozen_child0_ub,
    @mr_checkPtrM_zero_null_ub, @mr_checkPtrM_zero_misaligned_ub,
    @mr_checkPtrM_zero_dangling_aligned_ok⟩
 
@@ -1890,6 +1897,10 @@ run_cmd do
       (ns ++ `mr_basic_load_zero_noop, `MiniRustSpec.Interp.BasicMemory.load),
       (ns ++ `mr_tb_load_zero_noop, `MiniRustSpec.Interp.TreeBorrowsMemory.load),
       (ns ++ `mr_tb_reborrow_zero_noprov_ok, `MiniRustSpec.Interp.TreeBorrowsMemory.reborrow),
+      (ns ++ `mr_tb_reborrowInitAccess_nil, `MiniRustSpec.Interp.TreeBorrowsMemory.reborrowInitAccess),
+      (ns ++ `mr_freeze_mask_zst_sized, `MiniRustSpec.Interp.UnsafeCellStrategy.freeze_mask),
+      (ns ++ `mr_freeze_mask_zst_slice, `MiniRustSpec.Interp.UnsafeCellStrategy.freeze_mask),
+      (ns ++ `mr_freeze_mask_empty_slice, `MiniRustSpec.Interp.UnsafeCellStrategy.freeze_mask),
       (ns ++ `mr_node_access_local_frozen_ub, `MiniRustSpec.Interp.Node.access),
       (ns ++ `mr_tb_store_local_frozen_child0_ub, `MiniRustSpec.Interp.TreeBorrowsMemory.store),
       (ns ++ `mr_checkPtrM_zero_null_ub, `MiniRustSpec.Interp.checkPtrM),

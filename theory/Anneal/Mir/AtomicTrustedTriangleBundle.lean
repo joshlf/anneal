@@ -34,7 +34,11 @@ Closes the full 3-way verification triangle (`Trusted V2026_06_01` ×
    `Trusted.Rustc.V2026_06_01.MirSemantics.stepMirFn` and
    `Trusted.Rustc.V2026_08_01.MirSemantics.stepMirFn`, and project the resulting
    return value and post-state memory into `AtomicAccessOutcome` (zero mocks
-   and zero shadow evaluators).
+   and zero shadow evaluators). Because `Trusted.MirSemantics` has no
+   Tree-Borrows-off toggle (`atomicWriteBorrows?` always checks `BorrowEntry.perm`),
+   Cases `23..27` encode `.basic` with writable `.unique` borrow permission
+   (matching MiniRust's untagged `BasicMemory` pointer) and `.treeBorrows` with
+   `.frozen` borrow permission (matching MiniRust's `Frozen` shared retag).
 2. **§2 3-Way Triangle Closure (Kernel-Checked via `decide +kernel` / Algebra)**:
    - `Trusted V06 == Trusted V08 == LeanMiri` across all `56` cells
      (`2 modes × 28 cases`);
@@ -62,9 +66,10 @@ Closes the full 3-way verification triangle (`Trusted V2026_06_01` ×
      and uninhabited `&mut [!]` (`len = 1`) UB.
 4. **§4 Capstone & Audit**: `ep2_atomic_trusted_triangle_capstone` plus trailing
    `run_cmd` enforcing strict root import isolation (zero `Miri.*` /
-   `LeanMiriSpec.*` imports), clean Lean kernel axioms (`propext`,
-   `Classical.choice`, `Quot.sound` only across every declaration in
-   `env.constants.map₂`), and non-vacuous theorem-count coverage.
+   `LeanMiriSpec.*` imports), per-observer bridge-reality reachability to real
+   `Trusted.Rustc.V2026_{06,08}_01.MirSemantics.stepMirFn`, clean Lean kernel
+   axioms (`propext`, `Classical.choice`, `Quot.sound` only across every
+   declaration in `env.constants.map₂`), and non-vacuous theorem-count coverage.
 -/
 
 namespace Anneal.Mir.AtomicTrustedTriangleBundle
@@ -1343,12 +1348,16 @@ def observeUninhabitedSlice (len : Nat) : RodataZstOutcome :=
 end V08Runner
 
 /-- Direct `Trusted.Rustc.V2026_06_01.MirSemantics.stepMirFn` execution across all `28`
-canonical atomic intrinsic cases (`0..27`) in both `.basic` and `.treeBorrows`. -/
+canonical atomic intrinsic cases (`0..27`) in both `.basic` and `.treeBorrows`
+(on Cases `23..27`, `.basic` sets `.unique` borrow permission and `.treeBorrows`
+sets `.frozen`, since `Trusted.MirSemantics` always checks `BorrowEntry.perm`). -/
 def trustedV06AtomicObserve (m : AtomicMemoryMode) (idx : Nat) : AtomicAccessOutcome :=
   V06Runner.observeCanonical m idx
 
 /-- Direct `Trusted.Rustc.V2026_08_01.MirSemantics.stepMirFn` execution across all `28`
-canonical atomic intrinsic cases (`0..27`) in both `.basic` and `.treeBorrows`. -/
+canonical atomic intrinsic cases (`0..27`) in both `.basic` and `.treeBorrows`
+(on Cases `23..27`, `.basic` sets `.unique` borrow permission and `.treeBorrows`
+sets `.frozen`, since `Trusted.MirSemantics` always checks `BorrowEntry.perm`). -/
 def trustedV08AtomicObserve (m : AtomicMemoryMode) (idx : Nat) : AtomicAccessOutcome :=
   V08Runner.observeCanonical m idx
 
@@ -1758,6 +1767,7 @@ atomic ground-semantics lockstep witnesses (`0..15`), `zerocopy/src/impls.rs`
 `!Freeze` `.cell` retag execution, and all `14` `.rodata` ZST `&mut` lockstep
 witnesses (`0..13`). -/
 theorem ep2_atomic_trusted_triangle_capstone (c : AtomicDualContract) :
+    type_of% (ep2_atomic_intrinsics_dual_authority_capstone c) ∧
     (∀ (m : AtomicMemoryMode) (idx : Nat), idx < canonicalCaseCount →
       trustedV06AtomicObserve m idx = trustedV08AtomicObserve m idx ∧
       trustedV06AtomicObserve m idx = c.lm.observe m.toLmTreeBorrows idx ∧
@@ -1785,7 +1795,7 @@ theorem ep2_atomic_trusted_triangle_capstone (c : AtomicDualContract) :
     (∀ (idx : Nat), idx < rodataCaseCount →
       trustedV06RodataObserve idx = rodataExpectedOutcome idx ∧
       trustedV08RodataObserve idx = rodataExpectedOutcome idx) := by
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  refine ⟨ep2_atomic_intrinsics_dual_authority_capstone c, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · intro m idx hIdx
     have hEq := triangle_trusted_eq_leanmiri_all_56 c m idx hIdx
     exact ⟨trusted_v06_v08_atomic_lockstep m idx hIdx, hEq.1, hEq.2⟩
@@ -1819,6 +1829,37 @@ run_cmd do
   for modName in env.header.moduleNames do
     if (`Miri).isPrefixOf modName || (`LeanMiriSpec).isPrefixOf modName then
       throwError "import-isolation violation: {modName} must not be imported in Anneal.Mir.AtomicTrustedTriangleBundle"
+  let ns := `Anneal.Mir.AtomicTrustedTriangleBundle
+  let mut localNames : NameSet := {}
+  for (c, _) in env.constants.map₂.toList do
+    localNames := localNames.insert c
+  let bridgeReq : List (Lean.Name × Lean.Name) :=
+    [ (ns ++ `trustedV06AtomicObserve, `Trusted.Rustc.V2026_06_01.MirSemantics.stepMirFn),
+      (ns ++ `trustedV08AtomicObserve, `Trusted.Rustc.V2026_08_01.MirSemantics.stepMirFn),
+      (ns ++ `trustedV06ExtraAtomicObserve, `Trusted.Rustc.V2026_06_01.MirSemantics.stepMirFn),
+      (ns ++ `trustedV08ExtraAtomicObserve, `Trusted.Rustc.V2026_08_01.MirSemantics.stepMirFn),
+      (ns ++ `trustedV06ZerocopyCellObserve, `Trusted.Rustc.V2026_06_01.MirSemantics.stepMirFn),
+      (ns ++ `trustedV08ZerocopyCellObserve, `Trusted.Rustc.V2026_08_01.MirSemantics.stepMirFn),
+      (ns ++ `trustedV06RodataObserve, `Trusted.Rustc.V2026_06_01.MirSemantics.stepMirFn),
+      (ns ++ `trustedV08RodataObserve, `Trusted.Rustc.V2026_08_01.MirSemantics.stepMirFn),
+      (ns ++ `V06Runner.observeUninhabitedSlice, `Trusted.Rustc.V2026_06_01.MirSemantics.stepMirFn),
+      (ns ++ `V08Runner.observeUninhabitedSlice, `Trusted.Rustc.V2026_08_01.MirSemantics.stepMirFn) ]
+  for (obs, req) in bridgeReq do
+    unless env.contains obs do throwError "bridge audit: {obs} missing"
+    let mut seen : NameSet := {}
+    let mut todo : Array Lean.Name := #[obs]
+    while !todo.isEmpty do
+      let n := todo.back!
+      todo := todo.pop
+      if seen.contains n then continue
+      seen := seen.insert n
+      if n == req then break
+      if localNames.contains n then
+        if let some nci := env.find? n then
+          for d in nci.getUsedConstantsAsSet do
+            if !seen.contains d then todo := todo.push d
+    unless seen.contains req do
+      throwError "shadow-evaluator audit: {obs} does not reach real {req}"
   let mut checked : Nat := 0
   let mut theorems : Nat := 0
   for (c, info) in env.constants.map₂.toList do
@@ -1830,11 +1871,11 @@ run_cmd do
       unless a == ``propext || a == ``Quot.sound || a == ``Classical.choice do
         throwError "{c} depends on non-standard assumption {a}"
     checked := checked + 1
-    if (`Anneal.Mir.AtomicTrustedTriangleBundle).isPrefixOf c then
+    if ns.isPrefixOf c then
       if let .thmInfo _ := info then theorems := theorems + 1
   if theorems < 12 then
     throwError "theorem-count audit is vacuous: only {theorems} theorems seen"
-  logInfo m!"Anneal.Mir.AtomicTrustedTriangleBundle: verified {checked} declarations ({theorems} theorems), import_isolated=true, sorryAx_free=true, ofReduceBool_free=true"
+  logInfo m!"Anneal.Mir.AtomicTrustedTriangleBundle: verified {checked} declarations ({theorems} theorems), bridge_observers={bridgeReq.length}, import_isolated=true, sorryAx_free=true, ofReduceBool_free=true"
 
 end AxiomAudit
 
