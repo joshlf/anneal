@@ -192,15 +192,78 @@ def resolve_downstream_jobs(value, fast: bool) -> int:
     return value
 
 
-def _run_downstream_compile(command: list[str], cwd: Path, env: dict, stdout: Path, stderr: Path, timeout: int) -> dict:
+def _ensure_sigchld_default(phase: str) -> None:
+    """Refuse to run children when SIGCHLD is ignored or handled outside SIG_DFL.
+
+    Under `SIG_IGN` or an asynchronous `SIGCHLD` reaper, `waitpid` can get `ECHILD`
+    and `subprocess` reports a failing Lean or rejecting auditor as exit code 0.
+    """
+    sigchld = getattr(signal, "SIGCHLD", None)
+    if sigchld is not None and signal.getsignal(sigchld) != signal.SIG_DFL:
+        raise Failure(2, phase, "cannot observe child exit status while SIGCHLD is not SIG_DFL")
+
+
+def _run_checked_subprocess(command: list[str], *, cwd: Path, env: dict, stdout, stderr,
+                            timeout: int, phase: str) -> int:
+    """Run one direct child process and return its exit code without `subprocess`'s
+    `ECHILD -> 0` fallback.
+
+    Reaps via `os.waitpid(proc.pid, os.WNOHANG)` so that even `SA_NOCLDWAIT` or a
+    mid-flight external reaper raises `Failure(2, phase, ...)` instead of fabricating
+    exit code 0. Raises `subprocess.TimeoutExpired` after killing and reaping on timeout.
+    """
+    _ensure_sigchld_default(phase)
+    proc = subprocess.Popen(command, cwd=cwd, env=env, stdout=stdout, stderr=stderr)
+    deadline = time.monotonic() + timeout
+    delay = 0.0005
+    try:
+        while True:
+            try:
+                pid, status = os.waitpid(proc.pid, os.WNOHANG)
+            except ChildProcessError as error:
+                proc.returncode = -1
+                raise Failure(2, phase, "child exit status was discarded (ECHILD)") from error
+            if pid != 0:
+                proc.returncode = os.waitstatus_to_exitcode(status)
+                return proc.returncode
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                try:
+                    _, status = os.waitpid(proc.pid, 0)
+                    proc.returncode = os.waitstatus_to_exitcode(status)
+                except ChildProcessError:
+                    proc.returncode = -1
+                raise subprocess.TimeoutExpired(command, timeout)
+            time.sleep(min(delay, remaining))
+            delay = min(delay * 2, 0.05)
+    except BaseException:
+        if proc.returncode is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            try:
+                _, status = os.waitpid(proc.pid, 0)
+                proc.returncode = os.waitstatus_to_exitcode(status)
+            except ChildProcessError:
+                proc.returncode = -1
+        raise
+
+
+def _run_downstream_compile(command: list[str], cwd: Path, env: dict, stdout: Path, stderr: Path, timeout: int,
+                            phase: str = "compile") -> dict:
     """Worker-thread body of the parallel downstream compilation: one direct Lean child writing to
     its own log files. It touches no `Checker` state and returns the `Checker.process` observation
     (`returncode` is `None` and `timeout` is true when the child was killed after `timeout` seconds)."""
     start, code, timed_out = time.monotonic(), None, False
     with stdout.open("xb") as out, stderr.open("xb") as err:
         try:
-            code = subprocess.run(command, cwd=cwd, env=env, stdout=out, stderr=err, timeout=timeout,
-                                  check=False).returncode
+            code = _run_checked_subprocess(
+                command, cwd=cwd, env=env, stdout=out, stderr=err, timeout=timeout, phase=phase)
         except subprocess.TimeoutExpired:
             timed_out = True
     return {"argv": command, "returncode": code, "timeout": timed_out,
@@ -588,6 +651,7 @@ class Checker:
     def process(self, label: str, arguments: list[str], *, executable: Path | None = None,
                 timeout: int = CHILD_TIMEOUT_SECS) -> str:
         self.phase = label
+        _ensure_sigchld_default(label)
         self.counter += 1
         stem = self.stage / f"{self.counter:03d}-{label}"
         stdout, stderr = Path(str(stem) + ".stdout"), Path(str(stem) + ".stderr")
@@ -596,9 +660,9 @@ class Checker:
         try:
             with stdout.open("xb") as out, stderr.open("xb") as err:
                 try:
-                    completed = subprocess.run(command, cwd=self.stage, env=self.environment,
-                                               stdout=out, stderr=err, timeout=timeout, check=False)
-                    code = completed.returncode
+                    code = _run_checked_subprocess(
+                        command, cwd=self.stage, env=self.environment, stdout=out, stderr=err,
+                        timeout=timeout, phase=label)
                 except subprocess.TimeoutExpired:
                     timed_out = True
         except OSError as error:
@@ -644,27 +708,27 @@ class Checker:
         try:
             c_path = tmp_dir / "TrustedBoundary.c"
             tmp_bin = tmp_dir / "TrustedBoundary"
-            res_c = subprocess.run(
+            res_c = _run_checked_subprocess(
                 [str(self.lean), "-c", str(c_path), str(self.inspector)],
                 cwd=self.stage,
                 env=self.environment,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 timeout=CHILD_TIMEOUT_SECS,
-                check=False,
+                phase=self.phase,
             )
-            if res_c.returncode != 0 or not c_path.is_file():
+            if res_c != 0 or not c_path.is_file():
                 return None
-            res_bin = subprocess.run(
+            res_bin = _run_checked_subprocess(
                 [str(leanc), "-O3", "-rdynamic", "-o", str(tmp_bin), str(c_path)],
                 cwd=self.stage,
                 env=self.environment,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 timeout=CHILD_TIMEOUT_SECS,
-                check=False,
+                phase=self.phase,
             )
-            if res_bin.returncode != 0 or not tmp_bin.is_file():
+            if res_bin != 0 or not tmp_bin.is_file():
                 return None
             tmp_bin.chmod(0o755)
             os.replace(tmp_bin, bin_path)
@@ -733,19 +797,19 @@ class Checker:
             c_path = tmp_dir / "OleanEnvAuditor.c"
             tmp_bin = tmp_dir / "OleanEnvAuditor"
             # No status files: the warm-cache contract counts only checked Lean children.
-            res_c = subprocess.run(
+            res_c = _run_checked_subprocess(
                 [str(self.lean), "-c", str(c_path), str(self.olean_auditor)],
                 cwd=self.stage, env=self.environment, stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL, timeout=CHILD_TIMEOUT_SECS, check=False)
-            if res_c.returncode != 0 or not c_path.is_file():
+                stderr=subprocess.DEVNULL, timeout=CHILD_TIMEOUT_SECS, phase=self.phase)
+            if res_c != 0 or not c_path.is_file():
                 return None
             if digest(self.olean_auditor) != self.olean_auditor_hash:
                 raise Failure(2, "freshness", "staged OleanEnvAuditor changed while compiling")
-            res_bin = subprocess.run(
+            res_bin = _run_checked_subprocess(
                 [str(leanc), "-O3", "-rdynamic", "-o", str(tmp_bin), str(c_path)],
                 cwd=self.stage, env=self.environment, stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL, timeout=CHILD_TIMEOUT_SECS, check=False)
-            if res_bin.returncode != 0 or not tmp_bin.is_file():
+                stderr=subprocess.DEVNULL, timeout=CHILD_TIMEOUT_SECS, phase=self.phase)
+            if res_bin != 0 or not tmp_bin.is_file():
                 return None
             tmp_bin.chmod(0o755)
             os.replace(tmp_bin, bin_path)
@@ -1492,6 +1556,7 @@ class Checker:
         running: dict = {}
         failures: list[tuple[int, Failure]] = []
         compile_env = {**self.environment, "LEAN_NUM_THREADS": "1"}
+        _ensure_sigchld_default("compile")
 
         def release(module: str) -> None:
             for dependent in dependents[module]:
@@ -1530,7 +1595,8 @@ class Checker:
                     command = [str(self.lean), *downstream_flags, "--setup", str(setup_path), "-o", str(output),
                                str(copies[module])]
                     future = pool.submit(_run_downstream_compile, command, self.stage, compile_env,
-                                         Path(str(stem) + ".stdout"), Path(str(stem) + ".stderr"), CHILD_TIMEOUT_SECS)
+                                         Path(str(stem) + ".stdout"), Path(str(stem) + ".stderr"),
+                                         CHILD_TIMEOUT_SECS, label)
                     running[future] = (module, label, stem, output, edge_list, cache_key)
                 if not running:
                     continue
@@ -1540,6 +1606,9 @@ class Checker:
                     self.phase = label
                     try:
                         observation = future.result()
+                    except Failure as error:
+                        failures.append((order[module], error))
+                        continue
                     except OSError as error:
                         failures.append((order[module], Failure(2, label, f"could not execute Lean: {error}")))
                         continue
@@ -8794,7 +8863,10 @@ def main() -> int:
     # An ignored SIGCHLD is inherited across `exec`. The kernel then discards the exit status of
     # every child, and `subprocess` reports a failing Lean or a rejecting checker as exit code 0.
     if hasattr(signal, "SIGCHLD"):
-        signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+        try:
+            signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+        except ValueError:
+            pass
     try:
         return _main()
     finally:

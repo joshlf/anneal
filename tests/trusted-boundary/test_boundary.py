@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import copy
 import importlib.util
 import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -27,6 +29,7 @@ def self_test(checkout: Path, lean: Path | None) -> int:
     assert runner.MAX_BYTES == 1024 * 1024 * 1024 and runner.TRUSTED_SOURCE_MAX_BYTES == 64 * 1024 * 1024
     suite = Path(tempfile.mkdtemp(prefix="anneal-trusted-tests-"))
     started, passed, sequence = time.monotonic(), [], 0
+    pool_workers = min(4, max(2, (os.cpu_count() or 2) // 2))
     disposable = []
     # Natively compiled tool binaries (`inspector-bin/<Tool>-<key>`) are content-addressed by the
     # staged tool source, `lean` and `leanc`, and each takes a minute or more to build. Group 15
@@ -197,9 +200,9 @@ def self_test(checkout: Path, lean: Path | None) -> int:
         sentinel = suite / "must-not-exist"
         negative_sources["evaluation sentinel"] = header + f'#eval IO.FS.writeFile "{sentinel}" "executed"\n'
         # The ~27 independent preflight rejections dominate this group (about 7 s each). Fixtures are
-        # created sequentially (`fixture()` is not reentrant); the checks run two at a time, each in
-        # its own Checker stage, so the suite stays well inside the 900 s default `anneal-lean-run`
-        # build timeout that the Episode 2 receipts invoke it under (measured: 900.4 s sequential).
+        # created sequentially (`fixture()` is not reentrant); the checks run up to `pool_workers`
+        # at a time (2 on 4-core/8 GiB hosts, up to 4 on larger hosts), each in its own Checker
+        # stage, so the suite stays well inside the 900 s default build timeout.
         negative_roots = [(label, fixture(source)) for label, source in negative_sources.items()]
 
         def negative_check(item):
@@ -209,7 +212,7 @@ def self_test(checkout: Path, lean: Path | None) -> int:
             except AssertionError as error:
                 raise AssertionError(f"preflight negative {label!r}: {error}") from error
 
-        with ThreadPoolExecutor(max_workers=2) as negative_pool:
+        with ThreadPoolExecutor(max_workers=pool_workers) as negative_pool:
             for _ in negative_pool.map(negative_check, negative_roots):
                 assert not sentinel.exists()
         assert not sentinel.exists()
@@ -368,7 +371,8 @@ def self_test(checkout: Path, lean: Path | None) -> int:
             checker.prefix, checker.foundation, checker.lock, checker.inspector = root, [], {"axioms": []}, root / "unused"
             try:
                 if behavior == "timeout":
-                    with patch.object(runner.subprocess, "run", side_effect=subprocess.TimeoutExpired([str(fake)], 60)):
+                    with patch.object(runner, "_run_checked_subprocess",
+                                      side_effect=subprocess.TimeoutExpired([str(fake)], 60)):
                         checker.inspect("foundation")
                 elif behavior == "policy-budget":
                     with patch.object(checker, "budget", side_effect=runner.Failure(2, "budget", "fixture envelope failure")):
@@ -2368,52 +2372,95 @@ def self_test(checkout: Path, lean: Path | None) -> int:
 
         # 31a. Kernel-replay guards of OleanEnvAuditor, on the checker of Groups 19-30: its
         # foundation is admitted and its auditor is built, so nothing is set up a second time.
-        # `OleanForge` rewrites stored declarations of compiled modules the way a hostile build
-        # could: no kernel sees the result. One Lean process writes every forgery.
-        olean_module(ol2, "OlEp1Ind", prelude_init + (
-            "inductive Ep1Tree where\n  | leaf\n  | node (l r : Ep1Tree)\n"
-            "mutual\n"
-            "inductive Ep1QB : Bool → Type where\n  | mk : Ep1QA true → Ep1QB true\n"
-            "inductive Ep1QA : Bool → Type where\n  | nil : Ep1QA false\n  | cons : Ep1QB true → Ep1QA true\n"
-            "end\n"
-            "inductive Ep1Rose where\n  | node (kids : List Ep1Rose)\n"
-            "def ep1Size : Ep1Tree → Nat\n  | .leaf => 1\n  | .node l r => ep1Size l + ep1Size r\n"
-            "theorem ep1_leaf_size : ep1Size .leaf = 1 := rfl\n"), ["Init"])
-        ep1_clean = olean_accept(ol2, ["OlEp1Ind"])
-        assert ep1_clean["replay"] is True and ep1_clean["replayedDeclarations"] > 20, ep1_clean
-        # Two modules may prove one theorem (here under an ordinary and under a reserved name): both
-        # proofs are kernel-checked. `finalizeImport` attributes the name to the first module and
-        # serves the proof of the last, so a forged proof in the last one is what importers see.
-        olean_module(ol2, "OlEp1DupA", prelude_init + "theorem ep1Dup : (0 : Nat) = 0 := rfl\n", ["Init"])
-        olean_module(ol2, "OlEp1DupB", prelude_init + "theorem ep1Dup : (0 : Nat) = 0 := id rfl\n", ["Init"])
-        assert olean_accept(ol2, ["OlEp1DupA", "OlEp1DupB"])["replay"] is True
-        olean_module(ol2, "OlEp1Fn", prelude_init + "def ep1F : Nat → Nat | 0 => 0 | n + 1 => n\n", ["Init"])
-        for user in ("OlEp1UseA", "OlEp1UseB"):
-            olean_module(ol2, user, f"prelude\nimport Init\nimport OlEp1Fn\n"
-                         f"theorem {user[0].lower() + user[1:]} : ep1F 0 = 0 := ep1F.eq_1\n", ["Init", "OlEp1Fn"])
-        assert olean_accept(ol2, ["OlEp1Fn", "OlEp1UseA", "OlEp1UseB"])["replay"] is True
-        # Fixtures for circular duplicate proofs. Every statement is `(0 : Nat) = 0`, so each forged
-        # proof below is well typed wherever it is checked: only the cycle is wrong with it.
+        # Independent fixture modules compile in parallel waves (committing to `ol2` sequentially),
+        # `OleanForge` writes every forgery in one Lean process, and all 20 audits run concurrently
+        # against isolated shallow copies of `ol2` sharing the already-built native auditor binary.
+        def olean_modules_parallel(ol, specs):
+            prepared = []
+            base_arts = dict(ol.artifacts)
+            compile_env = {**ol.environment, "LEAN_NUM_THREADS": "1"}
+            for name, source, imports in specs:
+                rel = name.replace(".", "/")
+                src = ol.stage / "olean-src" / (rel + ".lean")
+                src.parent.mkdir(parents=True, exist_ok=True)
+                src.write_text(source)
+                out = ol.stage / "olean-lib" / (rel + ".olean")
+                out.parent.mkdir(parents=True, exist_ok=True)
+                edges = [{"module": m, "importAll": False, "isExported": True, "isMeta": False} for m in imports]
+                setup = {"name": name, "isModule": False, "imports": edges, "importArts": base_arts,
+                         "dynlibs": [], "plugins": [], "options": {}}
+                setup_path = ol.stage / f"{name}.olean-fixture.setup.json"
+                setup_path.write_text(json.dumps(setup))
+                cmd = [str(ol.lean), "-j1", "-M4096", "-t0", "--setup", str(setup_path), "-o", str(out), str(src)]
+                prepared.append((name, edges, out, cmd))
+
+            def compile_one(item):
+                name, _edges, _out, cmd = item
+                res = subprocess.run(cmd, cwd=ol.stage, env=compile_env, capture_output=True, text=True,
+                                     timeout=runner.CHILD_TIMEOUT_SECS, check=False)
+                if res.returncode != 0:
+                    raise AssertionError(
+                        f"olean fixture compile {name} failed ({res.returncode}): {res.stdout}\n{res.stderr}")
+                return item
+
+            with ThreadPoolExecutor(max_workers=min(pool_workers, len(prepared)) or 1) as compile_pool:
+                for name, edges, out, _cmd in compile_pool.map(compile_one, prepared):
+                    parts = {}
+                    for part in runner.PARTS:
+                        artifact = out.with_name(out.name[:-5] + part)
+                        if artifact.exists():
+                            parts[part] = str(artifact)
+                            ol.expected_artifacts[str(artifact)] = runner.digest(artifact)
+                    assert "olean" in parts, (name, parts)
+                    ol.artifacts[name] = [[parts[p] for p in runner.PARTS[:3] if p in parts],
+                                          [parts[p] for p in runner.PARTS[3:] if p in parts]]
+                    ol.graph[name] = edges
+
         ep1_stmt = "(0 : Nat) = 0"
-        olean_module(ol2, "OlEp1CircA", prelude_init + (
-            f"theorem ep1CircT : {ep1_stmt} := rfl\n"
-            f"theorem ep1CircHelper : {ep1_stmt} := ep1CircT\n"), ["Init"])
-        olean_module(ol2, "OlEp1CircB", prelude_init + f"theorem ep1CircT : {ep1_stmt} := id rfl\n", ["Init"])
-        olean_module(ol2, "OlEp1CircC", prelude_init + (
-            f"theorem ep1CircBase : {ep1_stmt} := rfl\n"
-            f"theorem ep1CircUser : {ep1_stmt} := ep1CircBase\n"), ["Init"])
-        olean_module(ol2, "OlEp1CircD", prelude_init + f"theorem ep1CircBase : {ep1_stmt} := id rfl\n", ["Init"])
-        olean_module(ol2, "OlEp1TriA", prelude_init + (
-            f"theorem ep1TriX : {ep1_stmt} := rfl\n"
-            f"theorem ep1TriY : {ep1_stmt} := rfl\n"), ["Init"])
-        olean_module(ol2, "OlEp1TriB", prelude_init + f"theorem ep1TriX : {ep1_stmt} := id rfl\n", ["Init"])
-        olean_module(ol2, "OlEp1TriC", prelude_init + f"theorem ep1TriY : {ep1_stmt} := id rfl\n", ["Init"])
-        olean_module(ol2, "OlEp1TriMid", prelude_init + (
-            f"theorem ep1TriX : {ep1_stmt} := id rfl\n"
-            f"theorem ep1TriY : {ep1_stmt} := id rfl\n"), ["Init"])
-        olean_module(ol2, "OlEp1TriTail", prelude_init + (
-            f"theorem ep1TriX : {ep1_stmt} := id rfl\n"
-            f"theorem ep1TriY : {ep1_stmt} := id rfl\n"), ["Init"])
+        olean_modules_parallel(ol2, [
+            ("OlEp1Ind", prelude_init + (
+                "inductive Ep1Tree where\n  | leaf\n  | node (l r : Ep1Tree)\n"
+                "mutual\n"
+                "inductive Ep1QB : Bool → Type where\n  | mk : Ep1QA true → Ep1QB true\n"
+                "inductive Ep1QA : Bool → Type where\n  | nil : Ep1QA false\n  | cons : Ep1QB true → Ep1QA true\n"
+                "end\n"
+                "inductive Ep1Rose where\n  | node (kids : List Ep1Rose)\n"
+                "def ep1Size : Ep1Tree → Nat\n  | .leaf => 1\n  | .node l r => ep1Size l + ep1Size r\n"
+                "theorem ep1_leaf_size : ep1Size .leaf = 1 := rfl\n"), ["Init"]),
+            # Two modules may prove one theorem (here under an ordinary and under a reserved name):
+            # both proofs are kernel-checked. `finalizeImport` attributes the name to the first
+            # module and serves the proof of the last, so a forged proof in the last one is what
+            # importers see.
+            ("OlEp1DupA", prelude_init + "theorem ep1Dup : (0 : Nat) = 0 := rfl\n", ["Init"]),
+            ("OlEp1DupB", prelude_init + "theorem ep1Dup : (0 : Nat) = 0 := id rfl\n", ["Init"]),
+            ("OlEp1Fn", prelude_init + "def ep1F : Nat → Nat | 0 => 0 | n + 1 => n\n", ["Init"]),
+            # Fixtures for circular duplicate proofs. Every statement is `(0 : Nat) = 0`, so each
+            # forged proof below is well typed wherever it is checked: only the cycle is wrong.
+            ("OlEp1CircA", prelude_init + (
+                f"theorem ep1CircT : {ep1_stmt} := rfl\n"
+                f"theorem ep1CircHelper : {ep1_stmt} := ep1CircT\n"), ["Init"]),
+            ("OlEp1CircB", prelude_init + f"theorem ep1CircT : {ep1_stmt} := id rfl\n", ["Init"]),
+            ("OlEp1CircC", prelude_init + (
+                f"theorem ep1CircBase : {ep1_stmt} := rfl\n"
+                f"theorem ep1CircUser : {ep1_stmt} := ep1CircBase\n"), ["Init"]),
+            ("OlEp1CircD", prelude_init + f"theorem ep1CircBase : {ep1_stmt} := id rfl\n", ["Init"]),
+            ("OlEp1TriA", prelude_init + (
+                f"theorem ep1TriX : {ep1_stmt} := rfl\n"
+                f"theorem ep1TriY : {ep1_stmt} := rfl\n"), ["Init"]),
+            ("OlEp1TriB", prelude_init + f"theorem ep1TriX : {ep1_stmt} := id rfl\n", ["Init"]),
+            ("OlEp1TriC", prelude_init + f"theorem ep1TriY : {ep1_stmt} := id rfl\n", ["Init"]),
+            ("OlEp1TriMid", prelude_init + (
+                f"theorem ep1TriX : {ep1_stmt} := id rfl\n"
+                f"theorem ep1TriY : {ep1_stmt} := id rfl\n"), ["Init"]),
+            ("OlEp1TriTail", prelude_init + (
+                f"theorem ep1TriX : {ep1_stmt} := id rfl\n"
+                f"theorem ep1TriY : {ep1_stmt} := id rfl\n"), ["Init"]),
+        ])
+        olean_modules_parallel(ol2, [
+            (user, f"prelude\nimport Init\nimport OlEp1Fn\n"
+                   f"theorem {user[0].lower() + user[1:]} : ep1F 0 = 0 := ep1F.eq_1\n", ["Init", "OlEp1Fn"])
+            for user in ("OlEp1UseA", "OlEp1UseB")
+        ])
         forge_script = ol2.stage / "OleanForge.lean"
         forge_script.write_text("\n".join((
             'import Lean',
@@ -2506,60 +2553,64 @@ def self_test(checkout: Path, lean: Path | None) -> int:
         assert f"forged {len(forge_jobs)} modules" in forge_log, forge_log
         assert all(Path(path).is_file() for _module, path in forged_modules.values()), forged_modules
 
-        def with_forged(cases, audit):
-            """`audit()` while the modules of `cases` are replaced by their forged copies."""
-            honest = {}
+        # Ensure the per-process compiled OleanEnvAuditor binary is resolved once before fanning out.
+        ol2._get_compiled_olean_auditor()
+        ep1_audits = [
+            # Clean honest controls (inductive/mutual/nested, ordinary duplicate, reserved duplicate).
+            ("clean-ind", [], ["OlEp1Ind"], None,
+             lambda res: res["replay"] is True and res["replayedDeclarations"] > 20),
+            ("clean-dup", [], ["OlEp1DupA", "OlEp1DupB"], None, lambda res: res["replay"] is True),
+            ("clean-reserved", [], ["OlEp1Fn", "OlEp1UseA", "OlEp1UseB"], None, lambda res: res["replay"] is True),
+            # A quotient declaration of any name and type is replayed as the argument-less `quotDecl`.
+            ("quot", ["quot"], ["OlEp1Ind"], ("[forgedQuotDeclaration] Ep1FakeQuot",), None),
+            # Forged constructors or recursors whose parent inductive is in the toolchain (`Init`)
+            # must be rejected cleanly before replay without panicking.
+            ("nat-ctor", ["nat-ctor"], ["OlEp1Ind"], ("[inductiveMetadataMismatch] Ep1FakeNatCtor",), None),
+            ("nat-rec", ["nat-rec"], ["OlEp1Ind"], ("[inductiveMetadataMismatch] Ep1FakeNatRec",), None),
+            # lean4#16894: the replay skips an unsafe constructor or recursor of a safe inductive type.
+            ("unsafe-ctor", ["unsafe-ctor"], ["OlEp1Ind"],
+             ("[unsafeCtorOrRec] Ep1Tree.leaf", "[unsafeDeclaration] Ep1Tree.leaf"), None),
+            ("unsafe-rec", ["unsafe-rec"], ["OlEp1Ind"], ("[unsafeCtorOrRec] Ep1Rose.rec_1",), None),
+            # The replay never compares a stored `InductiveVal` with the one the kernel regenerates.
+            ("ind-params", ["ind-params"], ["OlEp1Ind"], ("[inductiveMetadataMismatch] Ep1QB",), None),
+            ("ind-isrec", ["ind-isrec"], ["OlEp1Ind"], ("[inductiveMetadataMismatch] Ep1Tree",), None),
+            ("ind-nested", ["ind-nested"], ["OlEp1Ind"], ("[inductiveMetadataMismatch] Ep1Rose",), None),
+            ("def-all", ["def-all"], ["OlEp1Ind"], ("[declarationAllMismatch] ep1Size",), None),
+            # The forged proof is the served copy (last module) or the replayed copy (first module).
+            ("dup-last", ["dup"], ["OlEp1DupA", "OlEp1DupB"], ("[loadedEnvMismatch] ep1Dup",), None),
+            ("dup-first", ["dup"], ["OlEp1DupB", "OlEp1DupA"], ("[kernelReplayFailed]",), None),
+            ("dup-reserved", ["dup-reserved"], ["OlEp1Fn", "OlEp1UseA", "OlEp1UseB"],
+             ("[loadedEnvMismatch] ep1F.eq_1",), None),
+            # Circular duplicate proofs: 2-hop, base-dependent, 3-module served cycle, and shadowed
+            # middle-module cycle (caught via `extraDeclEdges`); one forged proof alone stays accepted.
+            ("circ-t", ["circ-t"], ["OlEp1CircA", "OlEp1CircB"], ("[loadedEnvMismatch] ep1CircT",), None),
+            ("circ-base", ["circ-base"], ["OlEp1CircC", "OlEp1CircD"], ("[loadedEnvMismatch] ep1CircBase",), None),
+            ("tri-cycle", ["tri-x", "tri-y"], ["OlEp1TriA", "OlEp1TriB", "OlEp1TriC"],
+             ("[loadedEnvMismatch] ep1TriX", "[loadedEnvMismatch] ep1TriY"), None),
+            ("mid-cycle", ["mid-cycle"], ["OlEp1TriA", "OlEp1TriMid", "OlEp1TriTail"],
+             ("[loadedEnvMismatch] ep1TriX", "[loadedEnvMismatch] ep1TriY"), None),
+            ("tri-one-ok", ["tri-x"], ["OlEp1TriA", "OlEp1TriB"], None, lambda res: res["replay"] is True),
+        ]
+
+        def run_ep1_audit(indexed_job):
+            idx, (label, cases, names, needles, accept_pred) = indexed_job
+            case_ol = copy.copy(ol2)
+            case_ol.stage = ol2.stage / f"ep1-audit-{idx:02d}-{label}"
+            case_ol.stage.mkdir(parents=True)
+            case_ol.counter = 0
+            case_ol.last_status = None
+            case_ol.artifacts = dict(ol2.artifacts)
             for case in cases:
                 module, path = forged_modules[case]
-                honest[module] = ol2.artifacts[module]
-                ol2.artifacts[module] = [[path], []]
-            try:
-                return audit()
-            finally:
-                ol2.artifacts.update(honest)
+                case_ol.artifacts[module] = [[path], []]
+            if needles is not None:
+                olean_reject(case_ol, names, *needles)
+            else:
+                res = olean_accept(case_ol, names)
+                assert accept_pred(res), (label, res)
 
-        def forged_reject(cases, names, *needles):
-            return with_forged(cases, lambda: olean_reject(ol2, names, *needles))
-
-        # A quotient declaration of any name and type is replayed as the argument-less `quotDecl`.
-        forged_reject(["quot"], ["OlEp1Ind"], "[forgedQuotDeclaration] Ep1FakeQuot")
-        # Forged constructors or recursors whose parent inductive is in the toolchain (`Init`)
-        # must be rejected cleanly before replay without panicking.
-        forged_reject(["nat-ctor"], ["OlEp1Ind"], "[inductiveMetadataMismatch] Ep1FakeNatCtor")
-        forged_reject(["nat-rec"], ["OlEp1Ind"], "[inductiveMetadataMismatch] Ep1FakeNatRec")
-        # lean4#16894: the replay skips an unsafe constructor or recursor of a safe inductive type.
-        forged_reject(["unsafe-ctor"], ["OlEp1Ind"],
-                      "[unsafeCtorOrRec] Ep1Tree.leaf", "[unsafeDeclaration] Ep1Tree.leaf")
-        forged_reject(["unsafe-rec"], ["OlEp1Ind"], "[unsafeCtorOrRec] Ep1Rose.rec_1")
-        # The replay never compares a stored `InductiveVal` with the one the kernel regenerates.
-        forged_reject(["ind-params"], ["OlEp1Ind"], "[inductiveMetadataMismatch] Ep1QB")
-        forged_reject(["ind-isrec"], ["OlEp1Ind"], "[inductiveMetadataMismatch] Ep1Tree")
-        forged_reject(["ind-nested"], ["OlEp1Ind"], "[inductiveMetadataMismatch] Ep1Rose")
-        forged_reject(["def-all"], ["OlEp1Ind"], "[declarationAllMismatch] ep1Size")
-        # The forged proof is the served copy (last module) or the replayed copy (first module).
-        forged_reject(["dup"], ["OlEp1DupA", "OlEp1DupB"], "[loadedEnvMismatch] ep1Dup")
-        forged_reject(["dup"], ["OlEp1DupB", "OlEp1DupA"], "[kernelReplayFailed]")
-        forged_reject(["dup-reserved"], ["OlEp1Fn", "OlEp1UseA", "OlEp1UseB"], "[loadedEnvMismatch] ep1F.eq_1")
-        # Circular duplicate proofs. The kernel accepts each forged proof on its own (it only
-        # refers to a theorem of the same statement), yet the environment that is served would
-        # prove a theorem from itself. Writing `M: {T := p}` for "module `M` stores proof `p` of `T`":
-        # * `A: {T := rfl, H := T}`, `B: {T := H}`: the served `T` reaches itself through a
-        #   declaration that was replayed with the honest `T`.
-        forged_reject(["circ-t"], ["OlEp1CircA", "OlEp1CircB"], "[loadedEnvMismatch] ep1CircT")
-        # * `C: {U := Base, Base := rfl}`, `D: {Base := U}`: the dependency is re-proved from its
-        #   own dependent, which the second module does not even store.
-        forged_reject(["circ-base"], ["OlEp1CircC", "OlEp1CircD"], "[loadedEnvMismatch] ep1CircBase")
-        # * `A: {X := rfl, Y := rfl}`, `B: {X := Y}`, `C: {Y := X}`: no replayed declaration is on
-        #   the cycle; it exists only among the copies that the loaded environment serves.
-        forged_reject(["tri-x", "tri-y"], ["OlEp1TriA", "OlEp1TriB", "OlEp1TriC"],
-                      "[loadedEnvMismatch] ep1TriX", "[loadedEnvMismatch] ep1TriY")
-        # * `A: {X := rfl, Y := rfl}`, `Mid: {X := Y, Y := X}`, `Tail: {X := id rfl, Y := id rfl}`:
-        #   neither `kenv` nor `loaded` contains the cycle; it lives solely in a shadowed middle
-        #   module and must still be rejected via `extraDeclEdges`.
-        forged_reject(["mid-cycle"], ["OlEp1TriA", "OlEp1TriMid", "OlEp1TriTail"],
-                      "[loadedEnvMismatch] ep1TriX", "[loadedEnvMismatch] ep1TriY")
-        #   One of the two forged proofs alone is another valid, acyclic proof and stays accepted.
-        assert with_forged(["tri-x"], lambda: olean_accept(ol2, ["OlEp1TriA", "OlEp1TriB"]))["replay"] is True
+        with ThreadPoolExecutor(max_workers=pool_workers) as ep1_pool:
+            list(ep1_pool.map(run_ep1_audit, enumerate(ep1_audits)))
         runner.make_tree_writable(ol2.stage)
         shutil.rmtree(ol2.stage)
         runner.make_tree_writable(ol2.checkout)
@@ -2646,6 +2697,36 @@ def self_test(checkout: Path, lean: Path | None) -> int:
             assert code == 1 and report["accepted"] is False and verdicts == {
                 "con-ron": (True, 0, True), "con-leche": (True, 1, False),
                 "leanchecker-paranoid": (True, 0, True)}, (code, report, stderr)
+            # In-process callers of `check_trusted.Checker` (not via `main()`) must also refuse to
+            # run children under `SIG_IGN` / non-default `SIGCHLD` or `ECHILD` instead of reading
+            # a failing Lean or rejecting auditor as exit code 0.
+            sig_checker = runner.Checker(qroot, rejecting_path, temp_parent=suite)
+            disposable.append(sig_checker.stage)
+            for handler in (signal.SIG_IGN, lambda _s, _f: None):
+                prev = signal.signal(signal.SIGCHLD, handler)
+                try:
+                    expect_failure(lambda: sig_checker.process("sigchld-check", []), 2, "sigchld-check", "SIGCHLD")
+                    expect_failure(
+                        lambda: runner._run_downstream_compile(
+                            [str(rejecting_path)], sig_checker.stage, sig_checker.environment,
+                            sig_checker.stage / f"sig-{id(handler)}.out",
+                            sig_checker.stage / f"sig-{id(handler)}.err", 10, "sigchld-ds"),
+                        2, "sigchld-ds", "SIGCHLD")
+                finally:
+                    signal.signal(signal.SIGCHLD, prev)
+            real_waitpid = runner.os.waitpid
+
+            def echild_once(pid, options):
+                if options == os.WNOHANG:
+                    try:
+                        real_waitpid(pid, 0)
+                    except ChildProcessError:
+                        pass
+                    raise ChildProcessError("simulated ECHILD")
+                return real_waitpid(pid, options)
+
+            with patch.object(runner.os, "waitpid", side_effect=echild_once):
+                expect_failure(lambda: sig_checker.process("echild-check", []), 2, "echild-check", "ECHILD")
         else:
             # No `/proc` and `prctl`: checkers cannot be contained, so the quorum accepts nothing.
             assert code == 1 and report["accepted"] is False, (code, report, stderr)
@@ -2843,9 +2924,10 @@ def self_test(checkout: Path, lean: Path | None) -> int:
         # binaries are Group 15's: rebuilding them here is two more minutes of `leanc`.
         seed_tool_binaries(dag_cache)
         with patch.object(runner, "DOWNSTREAM_TARGETS", targets):
-            def downstream_run(**options):
+            def downstream_run(*, track=True, **options):
                 checker = runner.Checker(root, lean, temp_parent=suite, **options)
-                disposable.append(checker.stage)
+                if track:
+                    disposable.append(checker.stage)
                 report = checker.run(check_downstream=True)
                 library = str(checker.stage / "downstream-lib") + os.sep
                 digests = {p[len(library):]: h for p, h in checker.expected_artifacts.items()
@@ -2856,23 +2938,53 @@ def self_test(checkout: Path, lean: Path | None) -> int:
                 (status,) = checker.stage.glob(f"*-compile-{module}.status.json")
                 return json.loads(status.read_text())["argv"]
 
-            serial, serial_report, serial_digests = downstream_run(fast=True, cache_dir=dag_cache, downstream_jobs=1)
-            parallel, parallel_report, parallel_digests = downstream_run(
-                fast=True, cache_dir=dag_cache, downstream_jobs=2)
-            assert serial_report["downstream"]["replay"] is True and len(serial_digests) >= len(targets)
-            # Identical `.olean` bytes; the audits of the second run are then served from the
-            # inspection cache, so the reports are identical down to their timings.
-            assert parallel_digests == serial_digests, (serial_digests, parallel_digests)
-            assert parallel_report == serial_report
-            for module, _, _, _ in targets:
-                assert "-M4096" in compile_argv(serial, module), compile_argv(serial, module)
-                assert {"-j1", "-M3072"} <= set(compile_argv(parallel, module)), compile_argv(parallel, module)
-            warm, warm_report, warm_digests = downstream_run(fast=True, cache_dir=dag_cache)
-            assert warm.downstream_jobs == 2 and warm_report == serial_report and warm_digests == serial_digests
-            assert [p.name for p in sorted(warm.stage.glob("*.status.json"))] == [
-                "001-version.status.json", "002-prefix.status.json"]
+            # On multi-core hosts, overlap the read-only non-`--fast` `plain` run (own stage, no
+            # cache) with the `dag_cache` sequence (`serial` -> `parallel` -> `warm`) and join it
+            # strictly before mutating `root/tests/TestB.lean`.
+            plain_stages: list[Path] = []
+
+            def run_plain():
+                checker = runner.Checker(root, lean, temp_parent=suite, downstream_jobs=2)
+                plain_stages.append(checker.stage)
+                report = checker.run(check_downstream=True)
+                library = str(checker.stage / "downstream-lib") + os.sep
+                digests = {p[len(library):]: h for p, h in checker.expected_artifacts.items()
+                           if p.startswith(library)}
+                return checker, report, digests
+
+            def run_cached_sequence():
+                serial, serial_report, serial_digests = downstream_run(
+                    fast=True, cache_dir=dag_cache, downstream_jobs=1)
+                parallel, parallel_report, parallel_digests = downstream_run(
+                    fast=True, cache_dir=dag_cache, downstream_jobs=2)
+                assert serial_report["downstream"]["replay"] is True and len(serial_digests) >= len(targets)
+                # Identical `.olean` bytes; the audits of the second run are then served from the
+                # inspection cache, so the reports are identical down to their timings.
+                assert parallel_digests == serial_digests, (serial_digests, parallel_digests)
+                assert parallel_report == serial_report
+                for module, _, _, _ in targets:
+                    assert "-M4096" in compile_argv(serial, module), compile_argv(serial, module)
+                    assert {"-j1", "-M3072"} <= set(compile_argv(parallel, module)), compile_argv(parallel, module)
+                warm, warm_report, warm_digests = downstream_run(fast=True, cache_dir=dag_cache)
+                assert warm.downstream_jobs == 2 and warm_report == serial_report and warm_digests == serial_digests
+                assert [p.name for p in sorted(warm.stage.glob("*.status.json"))] == [
+                    "001-version.status.json", "002-prefix.status.json"]
+                return serial_digests
+
+            plain_result = None
+            try:
+                if pool_workers >= 3:
+                    with ThreadPoolExecutor(max_workers=1) as plain_pool:
+                        plain_future = plain_pool.submit(run_plain)
+                        serial_digests = run_cached_sequence()
+                        plain_result = plain_future.result()
+                else:
+                    serial_digests = run_cached_sequence()
+                    plain_result = run_plain()
+            finally:
+                disposable.extend(plain_stages)
             # Without `--fast`: freshness checks and setup inspections interleave with the workers.
-            plain, plain_report, plain_digests = downstream_run(downstream_jobs=2)
+            plain, plain_report, plain_digests = plain_result
             assert plain_report["downstream"]["replay"] is True and plain_digests == serial_digests
             assert {"-j1", "-M2048"} <= set(compile_argv(plain, "TestB")), compile_argv(plain, "TestB")
             (root / "tests/TestB.lean").write_text(
