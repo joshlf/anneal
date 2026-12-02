@@ -1752,480 +1752,19 @@ theorem tailCalleeEntryMemory_borrows_ne_nil
   cases cs with
   | nil => exact relocateRootCallerReferents_borrows_ne_nil h
   | cons _ _ => exact h
-theorem invalidateConflictingBorrows_ne_nil
-    {bs : List BorrowEntry} {tl : Local} {wt : Option Nat} {d : Nat}
-    (h : bs ≠ []) : invalidateConflictingBorrows bs tl wt d ≠ [] := by
-  cases bs with | nil => exact absurd rfl h | cons _ _ => nofun
-
-theorem invalidateConflictingBorrowsAtProj_ne_nil
-    {bs : List BorrowEntry} {tl : Local} {wt : Option Nat}
-    {wp : List ProjectionElem} {ro rl d : Nat}
-    (h : bs ≠ []) : invalidateConflictingBorrowsAtProj bs tl wt wp ro rl d ≠ [] := by
-  cases bs with | nil => exact absurd rfl h | cons _ _ => nofun
-
-theorem invalidateTreeBorrowsAtProj_ne_nil
-    {all bs : List BorrowEntry} {tl : Local} {wt : Option Nat}
-    {wp : List ProjectionElem} {ro rl d : Nat}
-    (h : bs ≠ []) : invalidateTreeBorrowsAtProj all bs tl wt wp ro rl d ≠ [] := by
-  cases bs with | nil => exact absurd rfl h | cons _ _ => nofun
-
-theorem freezeTreeBorrowsOnReadAtProj_ne_nil
-    {all bs : List BorrowEntry} {tl : Local} {rt : Option Nat}
-    {rp : List ProjectionElem} {ro rl : Nat} {ap : List Nat} {d : Nat}
-    (h : bs ≠ []) : freezeTreeBorrowsOnReadAtProj all bs tl rt rp ro rl ap d ≠ [] := by
-  cases bs with | nil => exact absurd rfl h | cons _ _ => nofun
-
-theorem freezeDerefReadBorrowsAt_ne_nil
-    {locs : List LocalSlot} {pl : Local} {rp : List ProjectionElem}
-    {bs : List BorrowEntry} {ap : List Nat}
-    (h : bs ≠ []) : freezeDerefReadBorrowsAt locs pl rp bs ap ≠ [] := by
-  unfold freezeDerefReadBorrowsAt
-  repeat' (first | exact h | exact freezeTreeBorrowsOnReadAtProj_ne_nil h | split)
-
-theorem attachBorrowProtector_ne_nil
-    {bs : List BorrowEntry} {tag protId : Nat}
-    (h : bs ≠ []) : attachBorrowProtector bs tag protId ≠ [] := by
-  cases bs with
-  | nil => exact absurd rfl h
-  | cons e rest => dsimp only [attachBorrowProtector]; split <;> nofun
-
-theorem disableLocalBorrows_ne_nil
-    {bs : List BorrowEntry} {loc d : Nat}
-    (h : bs ≠ []) : disableLocalBorrows bs loc d ≠ [] := by
-  cases bs with
-  | nil => exact absurd rfl h
-  | cons e rest => dsimp only [disableLocalBorrows]; split <;> nofun
-
-theorem disableFrameBorrows_ne_nil
-    {bs : List BorrowEntry} {d n : Nat}
-    (h : bs ≠ []) : disableFrameBorrows bs d n ≠ [] := by
-  cases bs with
-  | nil => exact absurd rfl h
-  | cons e rest => dsimp only [disableFrameBorrows]; split <;> nofun
-
-theorem disableFramesAbove_ne_nil
-    {bs : List BorrowEntry} {d : Nat}
-    (h : bs ≠ []) : disableFramesAbove bs d ≠ [] := by
-  cases bs with
-  | nil => exact absurd rfl h
-  | cons e rest => dsimp only [disableFramesAbove]; split <;> nofun
-
-theorem invalidateDerefWriteBorrows_ne_nil
-    {locs : List LocalSlot} {bs : List BorrowEntry} {dst : Place}
-    {rp : List ProjectionElem} {cl : List LocalSlot} {cs : List SavedCallerFrame}
-    (h : bs ≠ []) : invalidateDerefWriteBorrows locs bs dst rp cl cs ≠ [] := by
-  rcases bs with _ | ⟨s1, _ | ⟨s2, rest⟩⟩
-  · exact absurd rfl h
-  · unfold invalidateDerefWriteBorrows; dsimp only
-    have hb : ([s1] : List BorrowEntry) ≠ [] := nofun
-    repeat' (first
-      | exact hb
-      | exact invalidateConflictingBorrows_ne_nil hb
-      | exact invalidateConflictingBorrowsAtProj_ne_nil hb
-      | split)
-  · unfold invalidateDerefWriteBorrows; dsimp only
-    have hb : (s1 :: s2 :: rest : List BorrowEntry) ≠ [] := nofun
-    repeat' (first | exact hb | exact invalidateTreeBorrowsAtProj_ne_nil hb | split)
-
-theorem invalidateDerefWriteBorrowsWithLayouts_ne_nil
-    {ld : List LocalDecl} {ly : LayoutTable} {locs : List LocalSlot}
-    {bs : List BorrowEntry} {dst : Place} {rp : List ProjectionElem}
-    {cs : List SavedCallerFrame}
-    (h : bs ≠ []) : invalidateDerefWriteBorrowsWithLayouts ld ly locs bs dst rp cs ≠ [] := by
-  rcases bs with _ | ⟨s1, _ | ⟨s2, rest⟩⟩
-  · exact absurd rfl h
-  · unfold invalidateDerefWriteBorrowsWithLayouts; dsimp only
-    have hb : ([s1] : List BorrowEntry) ≠ [] := nofun
-    repeat' (first
-      | exact hb
-      | exact invalidateConflictingBorrows_ne_nil hb
-      | exact invalidateConflictingBorrowsAtProj_ne_nil hb
-      | split)
-  · unfold invalidateDerefWriteBorrowsWithLayouts; dsimp only
-    have hb : (s1 :: s2 :: rest : List BorrowEntry) ≠ [] := nofun
-    repeat' (first | exact hb | exact invalidateTreeBorrowsAtProj_ne_nil hb | split)
-
 def rvalOkBorrowsNeNil (r : RvalueEvalResult) : Prop :=
   ∀ v l m, r = .ok v l m → m.borrows ≠ []
-
-private theorem rok_ub : rvalOkBorrowsNeNil .ub := fun _ _ _ h => nomatch h
-private theorem rok_unsup : rvalOkBorrowsNeNil .unsupported := fun _ _ _ h => nomatch h
-private theorem rok_ok {v : Value} {l : List LocalSlot} {m : Memory}
-    (h : m.borrows ≠ []) : rvalOkBorrowsNeNil (.ok v l m) := by
-  intro _ _ _ heq; injection heq with _ _ hm; subst hm; exact h
-private theorem rok_ok_cons {v l e bs nA gl nT cal tr cs ac ap nP cl fp ex ru} :
-    rvalOkBorrowsNeNil (.ok v l (Memory.mk nA gl (e :: bs) nT cal tr cs ac ap nP cl fp ex ru)) :=
-  rok_ok nofun
-
-private theorem internFnPtr_ne_nil {mem : Memory} (dp ta fs) (h : mem.borrows ≠ []) :
-    (internFnPtr mem dp ta fs).2.borrows ≠ [] := by
-  unfold internFnPtr; dsimp only; split <;> exact h
-
-private theorem evalUnsafeFnPointer_ne_nil {locals op ty mem ld ly} (h : mem.borrows ≠ []) :
-    rvalOkBorrowsNeNil (evalUnsafeFnPointer locals op ty mem ld ly) := by
-  unfold evalUnsafeFnPointer; dsimp only
-  repeat' (first | exact rok_ub | exact rok_unsup | exact rok_ok h | exact rok_ok_cons | split)
-
-private theorem deriveStackElemThinPtr_ne_nil {l mem pv pe ec pb} (h : mem.borrows ≠ []) :
-    rvalOkBorrowsNeNil (deriveStackElemThinPtr l mem pv pe ec pb) := by
-  unfold deriveStackElemThinPtr; dsimp only
-  repeat' (first | exact rok_ub | exact rok_unsup | exact rok_ok h | exact rok_ok_cons | split)
-
-private theorem evalUnsizeCoercion_ne_nil {locals op ty mem ld ly} (h : mem.borrows ≠ []) :
-    rvalOkBorrowsNeNil (evalUnsizeCoercion locals op ty mem ld ly) := by
-  unfold evalUnsizeCoercion; dsimp only
-  repeat' (first | exact rok_ub | exact rok_unsup | exact rok_ok h | exact rok_ok_cons | split)
-
-private theorem evalSliceFatPtrDerefBorrow_ne_nil
-    {l mem pp ps ls rp pm im pt ly cp ld fp ca} (h : mem.borrows ≠ []) :
-    rvalOkBorrowsNeNil (evalSliceFatPtrDerefBorrow l mem pp ps ls rp pm im pt ly cp ld fp ca) := by
-  unfold evalSliceFatPtrDerefBorrow; dsimp only
-  cases Bool.and (Nat.beq ps (layoutPointerBytes ly)) (Nat.beq ls.sizeBytes (layoutPointerBytes ly)) with
-  | false => exact rok_ub
-  | true =>
-    dsimp only
-    cases resolveBorrowProjectionElems l (stripTransparentProjections rp) with
-    | none => exact rok_ub
-    | some _ =>
-      dsimp only
-      cases lookupBorrow mem.borrows pp.tag <;>
-        repeat' (first | exact rok_ub | exact rok_unsup | exact rok_ok h | exact rok_ok_cons | split)
-
-private theorem evalGlobalThinPtrDerefBorrow_ne_nil
-    {l mem al pp ps rp im pt ly ld rm fp} (h : mem.borrows ≠ []) :
-    rvalOkBorrowsNeNil (evalGlobalThinPtrDerefBorrow l mem al pp ps rp im pt ly ld rm fp) := by
-  unfold evalGlobalThinPtrDerefBorrow; dsimp only
-  repeat' (first | exact rok_ub | exact rok_unsup | exact rok_ok h | exact rok_ok_cons | split)
-
-private theorem evalScalarSliceFatPtrDerefRaw_ne_nil
-    {l mem pp ps ls rp mutab pt} (h : mem.borrows ≠ []) :
-    rvalOkBorrowsNeNil (evalScalarSliceFatPtrDerefRaw l mem pp ps ls rp mutab pt) := by
-  unfold evalScalarSliceFatPtrDerefRaw; try dsimp only
-  repeat' (first | exact rok_ub | exact rok_unsup | exact rok_ok h | split)
-
-private theorem evalReifyFnPointer_ne_nil {locals op ty mem ld ly ck} (h : mem.borrows ≠ []) :
-    rvalOkBorrowsNeNil (evalReifyFnPointer locals op ty mem ld ly ck) := by
-  unfold evalReifyFnPointer
-  cases isReifyFnPointerCoercion ck with
-  | false =>
-    dsimp only
-    repeat' (first
-      | exact rok_ub
-      | exact rok_unsup
-      | exact rok_ok h
-      | exact rok_ok_cons
-      | exact evalUnsizeCoercion_ne_nil h
-      | exact deriveStackElemThinPtr_ne_nil h
-      | split)
-  | true =>
-    cases stringEq ck "UnsafeFnPointer" with
-    | true => exact evalUnsafeFnPointer_ne_nil h
-    | false =>
-      dsimp only
-      cases evalOperand locals op mem.borrows mem.globals ly mem.callerLocals [] mem.callStack with
-      | ub => exact rok_ub
-      | unsupported => exact rok_unsup
-      | ok v l' =>
-        dsimp only
-        repeat' (first
-          | exact rok_ub
-          | exact rok_unsup
-          | exact rok_ok h
-          | exact rok_ok (internFnPtr_ne_nil _ _ _ h)
-          | split)
-
-private theorem evalFnPtrToPtr_ne_nil {locals op ty mem ld ly} (h : mem.borrows ≠ []) :
-    rvalOkBorrowsNeNil (evalFnPtrToPtr locals op ty mem ld ly) := by
-  unfold evalFnPtrToPtr; dsimp only
-  repeat' (first | exact rok_ub | exact rok_unsup | exact rok_ok h | split)
-
-private theorem evalByteCast_ne_nil {locals op ty mem ld ly} (h : mem.borrows ≠ []) :
-    rvalOkBorrowsNeNil (evalByteCast locals op ty mem ld ly) := by
-  cases h0 : evalOperand locals op mem.borrows mem.globals ly mem.callerLocals ld mem.callStack with
-  | ub => rw [evalByteCast_ub_of_load h0]; exact rok_ub
-  | unsupported => rw [evalByteCast_unsupported_of_load h0]; exact rok_unsup
-  | ok v l' =>
-    rw [evalByteCast_ok_of_load h0]
-    rcases evalByteCastBody_shape op ty ld ly v l' with h_ub | h_un | ⟨v', h_ok⟩
-    · rw [h_ub mem]; exact rok_ub
-    · rw [h_un mem]; exact rok_unsup
-    · rw [h_ok mem]; exact rok_ok h
-
-private theorem evalScalarBinOp_ne_nil {op lhs rhs l mem sgn} (h : mem.borrows ≠ []) :
-    rvalOkBorrowsNeNil (evalScalarBinOp op lhs rhs l mem sgn) := by
-  rw [evalScalarBinOp_eq_withMem]
-  cases evalScalarBinOp op lhs rhs l emptyMemory sgn with
-  | ub => exact rok_ub
-  | unsupported => exact rok_unsup
-  | ok _ _ _ => exact rok_ok h
-
-private theorem evalRvalueRefDeref_ne_nil {locals bk place rp pm mem ld ly} (h : mem.borrows ≠ []) :
-    rvalOkBorrowsNeNil (evalRvalueRefDeref locals bk place rp pm mem ld ly) := by
-  dsimp only [evalRvalueRefDeref]
-  repeat' (first
-    | exact rok_ub
-    | exact rok_unsup
-    | exact rok_ok h
-    | exact rok_ok_cons
-    | exact evalSliceFatPtrDerefBorrow_ne_nil h
-    | exact evalGlobalThinPtrDerefBorrow_ne_nil h
-    | exact rok_ok (freezeTreeBorrowsOnReadAtProj_ne_nil nofun)
-    | split)
-
-private theorem evalRvalueRawPtr_ne_nil {locals mutab place mem ld ly} (h : mem.borrows ≠ []) :
-    rvalOkBorrowsNeNil (evalRvalueRawPtr locals mutab place mem ld ly) := by
-  rcases place with ⟨pLoc, _ | ⟨phd, restProj⟩⟩
-  · dsimp only [evalRvalueRawPtr]
-    cases get? locals pLoc with
-    | none => exact rok_ub
-    | some sl =>
-      cases sl with
-      | dead => exact rok_ub
-      | uninit | init _ => exact rok_ok_cons
-  · cases phd with
-    | deref =>
-      dsimp only [evalRvalueRawPtr]
-      repeat' (first
-        | exact rok_ub
-        | exact rok_unsup
-        | exact rok_ok h
-        | exact rok_ok_cons
-        | exact evalSliceFatPtrDerefBorrow_ne_nil h
-        | exact evalGlobalThinPtrDerefBorrow_ne_nil h
-        | exact evalScalarSliceFatPtrDerefRaw_ne_nil h
-        | split)
-    | _ =>
-      dsimp only [evalRvalueRawPtr]
-      cases get? locals pLoc with
-      | none => exact rok_ub
-      | some sl =>
-        cases sl with
-        | dead => exact rok_ub
-        | uninit | init _ =>
-          dsimp only
-          cases resolveBorrowProjectionElems locals _ with
-          | none => exact rok_ub
-          | some rp =>
-            dsimp only
-            cases projHasSubslice rp with
-            | false => exact rok_ok_cons
-            | true =>
-              dsimp only
-              cases validateNonDerefSubslices locals ld ly pLoc _ rp with
-              | true => exact rok_ok_cons
-              | false => exact rok_ub
-
-private theorem evalPtrOffsetBinOp_ne_nil {l mem ld ly lhsOp pv sz rs} (h : mem.borrows ≠ []) :
-    rvalOkBorrowsNeNil (evalPtrOffsetBinOp l mem ld ly lhsOp pv sz rs) := by
-  unfold evalPtrOffsetBinOp; try dsimp only
-  repeat' (first | exact rok_ub | exact rok_unsup | exact rok_ok h | split)
-
-private theorem evalScalarPtrOffsetBinOp_ne_nil {l mem ld ly lhsOp ls rs} (h : mem.borrows ≠ []) :
-    rvalOkBorrowsNeNil (evalScalarPtrOffsetBinOp l mem ld ly lhsOp ls rs) := by
-  unfold evalScalarPtrOffsetBinOp; try dsimp only
-  repeat' (first | exact rok_ub | exact rok_unsup | exact rok_ok h | split)
-
-private theorem evalRvalue_use_ne_nil
-    {locals : List LocalSlot} {op : Operand} {mem : Memory}
-    {ld : List LocalDecl} {ly : LayoutTable}
-    (h : mem.borrows ≠ []) :
-    rvalOkBorrowsNeNil (evalRvalue locals (.use op) mem ld ly) := by
-  cases op
-  all_goals
-    dsimp only [evalRvalue]
-    repeat' (first
-      | exact rok_ub | exact rok_unsup | exact rok_ok h | exact rok_ok_cons
-      | exact rok_ok (freezeDerefReadBorrowsAt_ne_nil h)
-      | exact rok_ok (freezeDerefReadBorrowsAt_ne_nil nofun)
-      | exact rok_ok (freezeTreeBorrowsOnReadAtProj_ne_nil nofun)
-      | split)
-
-private theorem evalFloatCastRvalue_ne_nil
-    {locals : List LocalSlot} {ck : CastKind} {op : Operand}
-    {ty : Ty} {mem : Memory} {ld : List LocalDecl} {ly : LayoutTable}
-    (h : mem.borrows ≠ []) :
-    rvalOkBorrowsNeNil (evalFloatCastRvalue locals ck op ty mem ld ly) := by
-  unfold evalFloatCastRvalue
-  cases evalOperand locals op mem.borrows mem.globals ly mem.callerLocals ld mem.callStack with
-  | ub => exact rok_ub
-  | unsupported => exact rok_unsup
-  | ok v l' =>
-    dsimp only
-    cases evalFloatCast ck (operandTy ld ly op) ty ly v with
-    | none => exact rok_unsup
-    | some v' => exact rok_ok h
-
-private theorem evalRvalue_binaryOp_ne_nil
-    {locals : List LocalSlot} {op : BinOp} {lhsOp rhsOp : Operand}
-    {mem : Memory} {ld : List LocalDecl} {ly : LayoutTable}
-    (h : mem.borrows ≠ []) :
-    rvalOkBorrowsNeNil (evalRvalue locals (.binaryOp op lhsOp rhsOp) mem ld ly) := by
-  dsimp only [evalRvalue]
-  cases evalOperand locals lhsOp mem.borrows mem.globals ly mem.callerLocals ld mem.callStack with
-  | ub => exact rok_ub
-  | unsupported => exact rok_unsup
-  | ok lv l1 =>
-    dsimp only
-    cases evalOperand l1 rhsOp mem.borrows mem.globals ly mem.callerLocals ld mem.callStack with
-    | ub => exact rok_ub
-    | unsupported => exact rok_unsup
-    | ok rv2 l2 =>
-      dsimp only
-      cases lv with
-      | scalar ls =>
-        cases rv2 with
-        | scalar rs =>
-          cases op <;> dsimp only
-          all_goals first | exact evalScalarBinOp_ne_nil h | exact evalScalarPtrOffsetBinOp_ne_nil h
-        | ptr pv sz =>
-          dsimp only
-          repeat' (first | exact rok_ub | exact rok_unsup | exact evalScalarBinOp_ne_nil h | split)
-        | _ => exact rok_unsup
-      | ptr pv sz =>
-        cases rv2 with
-        | scalar rs =>
-          cases op with
-          | offset => exact evalPtrOffsetBinOp_ne_nil h
-          | _ =>
-            dsimp only
-            repeat' (first | exact rok_ub | exact rok_unsup | exact evalScalarBinOp_ne_nil h | split)
-        | ptr rp rsz =>
-          dsimp only [evalWidePtrRelBinOp]
-          repeat' (first | exact rok_ub | exact rok_unsup | exact rok_ok h | exact evalScalarBinOp_ne_nil h | split)
-        | _ => exact rok_unsup
-      | aggregate lv lf =>
-        cases rv2 with
-        | aggregate rv rf =>
-          dsimp only [evalWidePtrAggregateRelBinOp, evalWidePtrRelBinOp]
-          repeat' (first | exact rok_ub | exact rok_unsup | exact rok_ok h | exact evalScalarBinOp_ne_nil h | split)
-        | _ => exact rok_unsup
-      | _ => exact rok_unsup
 
 theorem evalRvalue_ok_borrows_ne_nil
     {locals : List LocalSlot} {rv : Rvalue} {mem : Memory}
     {ld : List LocalDecl} {ly : LayoutTable}
     (h : mem.borrows ≠ []) :
     rvalOkBorrowsNeNil (evalRvalue locals rv mem ld ly) := by
-  cases rv with
-  | use op => exact evalRvalue_use_ne_nil h
-  | «repeat» op _ =>
-    cases op
-    all_goals
-      dsimp only [evalRvalue]; repeat' (first | exact rok_ub | exact rok_unsup | exact rok_ok h | split)
-  | ref bk place =>
-    dsimp only [evalRvalue]
-    repeat' (first | exact rok_ub | exact rok_unsup | exact rok_ok_cons | exact evalRvalueRefDeref_ne_nil h | split)
-  | threadLocalRef _ => exact rok_unsup
-  | rawPtr mutab place => exact evalRvalueRawPtr_ne_nil h
-  | len place =>
-    dsimp only [evalRvalue, evalPlaceLen]
-    cases splitLastDeref? place.projection <;>
-      repeat' (first | exact rok_ub | exact rok_unsup | exact rok_ok h | split)
-  | cast ck op ty =>
-    cases ck with
-    | pointerCoercion cs => exact evalReifyFnPointer_ne_nil h
-    | fnPtrToPtr => exact evalFnPtrToPtr_ne_nil h
-    | ptrToPtr =>
-      dsimp only [evalRvalue, evalCastPtrToPtr]
-      repeat' (first | exact rok_ub | exact rok_unsup | exact rok_ok h | exact deriveStackElemThinPtr_ne_nil h | split)
-    | pointerExposeProvenance =>
-      dsimp only [evalRvalue, evalPointerExposeProvenance]
-      repeat' (first | exact rok_ub | exact rok_unsup | exact rok_ok h | split)
-    | pointerWithExposedProvenance =>
-      dsimp only [evalRvalue, evalPointerWithExposedProvenance]
-      repeat' (first | exact rok_ub | exact rok_unsup | exact rok_ok h | split)
-    | transmute | subtype => exact evalByteCast_ne_nil h
-    | floatToInt | intToFloat | floatToFloat => exact evalFloatCastRvalue_ne_nil h
-    | _ =>
-      dsimp only [evalRvalue]
-      repeat' (first | exact rok_ub | exact rok_unsup | exact rok_ok h | split)
-  | binaryOp op lhsOp rhsOp => exact evalRvalue_binaryOp_ne_nil h
-  | nullaryOp op ty =>
-    show rvalOkBorrowsNeNil (evalNullaryOp locals op ty mem ld ly)
-    rcases evalNullaryOp_shape locals op ty ld ly with h_un | ⟨sc, h_ok⟩
-    · rw [h_un mem]; exact rok_unsup
-    · rw [h_ok mem]; exact rok_ok h
-  | unaryOp uop op =>
-    cases uop with
-    | not =>
-      dsimp only [evalRvalue]
-      cases evalOperand locals op mem.borrows mem.globals ly mem.callerLocals ld mem.callStack with
-      | ub => exact rok_ub
-      | unsupported => exact rok_unsup
-      | ok v l' =>
-        cases v with
-        | scalar sc =>
-          dsimp only
-          rw [evalUnaryNot_eq_withMem]
-          cases evalUnaryNot sc (operandTy ld ly op) l' emptyMemory with
-          | ub => exact rok_ub
-          | unsupported => exact rok_unsup
-          | ok _ _ _ => exact rok_ok h
-        | _ => exact rok_unsup
-    | neg =>
-      dsimp only [evalRvalue]
-      repeat' (first | exact rok_ub | exact rok_unsup | exact rok_ok h | split)
-    | ptrMetadata =>
-      dsimp only [evalRvalue, evalUnaryPtrMetadata]
-      repeat' (first | exact rok_ub | exact rok_unsup | exact rok_ok h | split)
-  | discriminant place =>
-    dsimp only [evalRvalue, evalPlaceDiscriminant]
-    repeat' (first | exact rok_ub | exact rok_unsup | exact rok_ok h | split)
-  | aggregate kind ops =>
-    cases kind with
-    | rawPtr pt _ =>
-      dsimp only [evalRvalue, evalAggregateRawPtr]
-      repeat' (first | exact rok_ub | exact rok_unsup | exact rok_ok h | split)
-    | adt dp vi af =>
-      dsimp only [evalRvalue, evalAggregateAdt]
-      cases evalOperands locals ops mem.borrows mem.globals ly mem.callerLocals ld mem.callStack with
-      | ub => exact rok_ub
-      | unsupported => exact rok_unsup
-      | ok _ _ =>
-        dsimp only
-        repeat' (first | exact rok_ub | exact rok_unsup | exact rok_ok h | split)
-    | _ =>
-      dsimp only [evalRvalue]
-      repeat' (first | exact rok_ub | exact rok_unsup | exact rok_ok h | split)
-  | shallowInitBox op ty =>
-    have hU : rvalOkBorrowsNeNil (evalUseRvalue locals op mem ld ly) :=
-      evalRvalue_use_ne_nil (locals := locals) (op := op) (ld := ld) (ly := ly) h
-    show rvalOkBorrowsNeNil (evalShallowInitBox locals op ty mem ld ly)
-    cases h0 : evalUseRvalue locals op mem ld ly with
-    | ub => rw [evalShallowInitBox_ub_of_use h0]; exact rok_ub
-    | unsupported => rw [evalShallowInitBox_unsupported_of_use h0]; exact rok_unsup
-    | ok v l m =>
-      have hm : m.borrows ≠ [] := hU v l m h0
-      rw [evalShallowInitBox_ok_of_use h0]
-      rcases evalShallowInitBoxBody_shape op ld ly v l with h_un | ⟨p, sz, h_ok⟩
-      · rw [h_un m]; exact rok_unsup
-      · rw [h_ok m]; exact rok_ok hm
-  | copyForDeref place =>
-    dsimp only [evalRvalue]
-    cases evalOperand locals (.copy place) mem.borrows mem.globals ly mem.callerLocals ld mem.callStack <;>
-      repeat' (first
-        | exact rok_ub
-        | exact rok_unsup
-        | exact rok_ok h
-        | exact rok_ok_cons
-        | exact rok_ok (freezeDerefReadBorrowsAt_ne_nil h)
-        | exact rok_ok (freezeDerefReadBorrowsAt_ne_nil nofun)
-        | exact rok_ok (freezeTreeBorrowsOnReadAtProj_ne_nil nofun)
-        | split)
-  | wrapUnsafeBinder op ty =>
-    have hU : rvalOkBorrowsNeNil (evalUseRvalue locals op mem ld ly) :=
-      evalRvalue_use_ne_nil (locals := locals) (op := op) (ld := ld) (ly := ly) h
-    show rvalOkBorrowsNeNil (evalWrapUnsafeBinder locals op ty mem ld ly)
-    cases h0 : evalUseRvalue locals op mem ld ly with
-    | ub => rw [evalWrapUnsafeBinder_ub_of_use h0]; exact rok_ub
-    | unsupported => rw [evalWrapUnsafeBinder_unsupported_of_use h0]; exact rok_unsup
-    | ok v l m =>
-      have hm : m.borrows ≠ [] := hU v l m h0
-      rw [evalWrapUnsafeBinder_ok_of_use h0]
-      rcases evalWrapUnsafeBinderBody_shape op ty ld ly v l with h_ub | h_un | ⟨outVal, h_ok⟩
-      · rw [h_ub m]; exact rok_ub
-      · rw [h_un m]; exact rok_unsup
-      · rw [h_ok m]; exact rok_ok hm
+  have hbn := (CalleeCtxCore.evalRvalue_rvCtxCS mem.callees mem.activeCallee mem.traitImpls
+    locals rv mem ld ly (Or.inr ⟨rfl, rfl⟩)).2.2 h
+  intro v l m heq
+  rw [heq] at hbn
+  exact hbn
 
 def stmtStepBorrowsNeNil (n : MirStepNode) : Prop :=
   ∀ ns : MachineState, n = MirStepNode.step ns → ns.memory.borrows ≠ []
@@ -2237,142 +1776,18 @@ private theorem sn_fail {fk : FailureKind} : stmtStepBorrowsNeNil (MirStepNode.f
   fun _ h => nomatch h
 private theorem sn_unsup : stmtStepBorrowsNeNil MirStepNode.unsupported :=
   fun _ h => nomatch h
-private theorem sn_step_cons {f nA gl e bs nT cal tr cs ac ap nP cl fp ex ru} :
-    stmtStepBorrowsNeNil
-      (MirStepNode.step { frame := f, memory := Memory.mk nA gl (e :: bs) nT cal tr cs ac ap nP cl fp ex ru }) :=
-  sn_step nofun
 
-private theorem copyWriteDstVal_ne_nil {s l3 dp dl dt nv ld ly} (h : s.memory.borrows ≠ []) :
-    stmtStepBorrowsNeNil (copyWriteDstVal s l3 dp dl dt nv ld ly) := by
-  unfold copyWriteDstVal; dsimp only
-  repeat' (first | exact sn_fail | exact sn_unsup | exact sn_step (invalidateConflictingBorrows_ne_nil h) | split)
-
-
-private theorem evalCopySingleDirect_ne_nil
-    {s src dst ld ly sp dp se de l3} (h : s.memory.borrows ≠ []) :
-    stmtStepBorrowsNeNil (evalCopySingleDirect s src dst ld ly sp dp se de l3) := by
-  unfold evalCopySingleDirect; try dsimp only
-  repeat' (first
-    | exact sn_fail
-    | exact sn_unsup
-    | exact sn_step h
-    | exact sn_step (invalidateConflictingBorrows_ne_nil h)
-    | split)
-
-private theorem evalCopyUnionBytes_ne_nil
-    {s src dst ld ly sp dp se de su du n l3} (h : s.memory.borrows ≠ []) :
-    stmtStepBorrowsNeNil (evalCopyUnionBytes s src dst ld ly sp dp se de su du n l3) := by
-  unfold evalCopyUnionBytes; try dsimp only
-  repeat' (first
-    | exact sn_fail
-    | exact sn_unsup
-    | exact sn_step h
-    | exact sn_step (invalidateConflictingBorrows_ne_nil h)
-    | exact copyWriteDstVal_ne_nil h
-    | split)
-
-private theorem opt_guard_eq_some {α : Type} {b : Bool} {x : Option α} {v : α}
-    (h : (match b with | true => none | false => x) = some v) : x = some v := by
-  cases b
-  · exact h
-  · cases h
-
-private theorem borrowsAfterCopySingleDirect_ne_nil
-    {bs bs' : List BorrowEntry} {ap : List Nat}
-    {sp dp : ProvenancePtr} {se de : BorrowEntry}
-    (h : bs ≠ [])
-    (hok : borrowsAfterCopySingleDirect bs ap sp dp se de = some bs') :
-    bs' ≠ [] := by
-  unfold borrowsAfterCopySingleDirect at hok
-  have h1 := opt_guard_eq_some hok
-  have h2 := opt_guard_eq_some h1
-  have h3 := opt_guard_eq_some h2
-  rw [← Option.some.inj h3]
-  rcases bs with _ | ⟨b1, _ | ⟨b2, br⟩⟩
-  · exact False.elim (h rfl)
-  · cases de.targetProjection with
-    | nil =>
-      cases de.rangeLen.beq 0 <;> nofun
-    | cons _ _ => nofun
-  · nofun
-
-private theorem commitCopyDstPlaceWriteWithBorrows_ne_nil
-    {s dp l3 nv ld ly} {bs' : List BorrowEntry} (h : bs' ≠ []) :
-    stmtStepBorrowsNeNil (commitCopyDstPlaceWriteWithBorrows s dp l3 nv bs' ld ly) := by
-  unfold commitCopyDstPlaceWriteWithBorrows; dsimp only
-  repeat' (first | exact sn_fail | exact sn_unsup | exact sn_step h | split)
-
-private theorem evalCopySubplaceMulti_ne_nil
-    {s src dst ld ly sp dp se de cb l3} (h : s.memory.borrows ≠ []) :
-    stmtStepBorrowsNeNil (evalCopySubplaceMulti s src dst ld ly sp dp se de cb l3) := by
-  unfold evalCopySubplaceMulti
-  split
-  · exact sn_fail
-  · exact sn_unsup
-  · exact sn_step h
-  · next dstPlace newVal srcWin dstWin _ =>
-    cases h_ba : borrowsAfterCopySlice s.memory.borrows s.memory.activeProtectors sp dp se de
-        srcWin dstWin with
-    | none => exact sn_fail
-    | some bs' =>
-      exact commitCopyDstPlaceWriteWithBorrows_ne_nil
-        (borrowsAfterCopySingleDirect_ne_nil h (by unfold borrowsAfterCopySlice at h_ba; exact h_ba))
+private theorem stmtStepBorrowsNeNil_of_core {n : MirStepNode}
+    (h : CalleeCtxCore.NodeBorrowsNeNil n) : stmtStepBorrowsNeNil n := by
+  intro ns heq
+  rw [heq] at h
+  exact h
 
 private theorem evalCopyNonOverlappingWithCount_ne_nil
     {s src dst ld ly sv dv cnt l3} (h : s.memory.borrows ≠ []) :
-    stmtStepBorrowsNeNil (evalCopyNonOverlappingWithCount s src dst ld ly sv dv cnt l3) := by
-  have h_ff {sp dp se de cb l3} :
-      stmtStepBorrowsNeNil (evalForeignFrameCopySingleDirect s src dst ld ly sp dp se de cb l3) := by
-    unfold evalForeignFrameCopySingleDirect; try dsimp only
-    cases Nat.beq cb 1 && (Nat.beq sp.offsetBytes 0 && Nat.beq dp.offsetBytes 0) with
-    | false => exact sn_unsup
-    | true =>
-      dsimp only
-      split
-      · exact sn_fail
-      · cases readFrameLocalSlot l3 s.memory.callStack s.memory.callerLocals se.targetFrameDepth se.targetLocal with
-        | none => exact sn_fail
-        | some sl =>
-          cases sl with
-          | uninit | dead => exact sn_fail
-          | init srv =>
-            dsimp only
-            cases readProjectedValue l3 srv se.targetProjection with
-            | ub => exact sn_fail
-            | unsupported => exact sn_unsup
-            | ok _ =>
-              dsimp only
-              split
-              · exact sn_fail
-              · cases h_ba : borrowsAfterCopySingleDirect s.memory.borrows s.memory.activeProtectors sp dp se de with
-                | none => exact sn_fail
-                | some bs' =>
-                  have hbs' := borrowsAfterCopySingleDirect_ne_nil h h_ba
-                  dsimp only
-                  repeat' (first | exact sn_fail | exact sn_unsup | exact sn_step hbs' | split)
-  have h_perm {sp dp se de cb l3} :
-      stmtStepBorrowsNeNil (evalCopyNonOverlappingPermOk s src dst ld ly sp dp se de cb l3) := by
-    unfold evalCopyNonOverlappingPermOk; try dsimp only
-    repeat' (first
-      | exact sn_fail
-      | exact sn_unsup
-      | exact evalCopyUnionBytes_ne_nil h
-      | exact evalCopySingleDirect_ne_nil h
-      | exact evalCopySubplaceMulti_ne_nil h
-      | exact copyWriteDstVal_ne_nil h
-      | split)
-  unfold evalCopyNonOverlappingWithCount; try dsimp only
-  repeat' (first | exact sn_fail | exact sn_unsup | exact sn_step h | exact h_ff | exact h_perm | split)
-
-private theorem evalCopyNonOverlapping_ne_nil
-    {s src dst count ld ly} (h : s.memory.borrows ≠ []) :
-    stmtStepBorrowsNeNil (evalCopyNonOverlapping s src dst count ld ly) := by
-  unfold evalCopyNonOverlapping; try dsimp only
-  repeat' (first
-    | exact sn_fail
-    | exact sn_unsup
-    | exact evalCopyNonOverlappingWithCount_ne_nil h
-    | split)
+    stmtStepBorrowsNeNil (evalCopyNonOverlappingWithCount s src dst ld ly sv dv cnt l3) :=
+  stmtStepBorrowsNeNil_of_core
+    ((CalleeCtxCore.evalCopyNonOverlappingWithCount_stepCtxCB [] none [] s src dst ld ly sv dv cnt l3).2.2.2 h)
 
 private def fwOkBorrowsNeNil (r : FrameWriteResult) : Prop :=
   ∀ l m, r = .ok l m → m.borrows ≠ []
@@ -2387,59 +1802,8 @@ private theorem foreignFrameDerefWrite_ne_nil
     {l1 : List LocalSlot} {m1 : Memory} {dst : Place} {rp : List ProjectionElem} {val : Value}
     {ld : List LocalDecl} {ly : LayoutTable}
     (h : m1.borrows ≠ []) :
-    fwOkBorrowsNeNil (foreignFrameDerefWrite l1 m1 dst rp val ld ly) := by
-  unfold foreignFrameDerefWrite; try dsimp only
-  repeat' (first
-    | exact fw_ub
-    | exact fw_unsup
-    | exact fw_ok (invalidateDerefWriteBorrows_ne_nil h)
-    | exact fw_ok (invalidateDerefWriteBorrowsWithLayouts_ne_nil h)
-    | split)
-
-private theorem evalForeignFrameDerefWrite_ne_nil
-    {s l1 m1 dst rp val ld ly} (h : m1.borrows ≠ []) :
-    stmtStepBorrowsNeNil (evalForeignFrameDerefWrite s l1 m1 dst rp val ld ly) := by
-  unfold evalForeignFrameDerefWrite
-  cases h_ff : foreignFrameDerefWrite l1 m1 dst rp val ld ly with
-  | ub => exact sn_fail
-  | unsupported => exact sn_unsup
-  | ok l2 m2 => exact sn_step (foreignFrameDerefWrite_ne_nil h l2 m2 h_ff)
-
-private theorem evalSetDiscriminantDerefWrite_ne_nil
-    {s l1 p rest nv ld ly} (h : s.memory.borrows ≠ []) :
-    stmtStepBorrowsNeNil (evalSetDiscriminantDerefWrite s l1 p rest nv ld ly) := by
-  unfold evalSetDiscriminantDerefWrite; try dsimp only
-  repeat' (first
-    | exact sn_fail
-    | exact sn_unsup
-    | exact sn_step (invalidateDerefWriteBorrowsWithLayouts_ne_nil h)
-    | exact evalForeignFrameDerefWrite_ne_nil h
-    | split)
-
-private theorem evalFnEntryRetag_ne_nil
-    {s ld ly p pv sz e l'} (h : s.memory.borrows ≠ []) :
-    stmtStepBorrowsNeNil (evalFnEntryRetag s ld ly p pv sz e l') := by
-  unfold evalFnEntryRetag; dsimp only
-  repeat' (first | exact sn_fail | exact sn_unsup | exact sn_step h | exact sn_step_cons | exact sn_step (attachBorrowProtector_ne_nil h) | split)
-
-private theorem evalNonFnEntryRetag_ne_nil
-    {rk s ld ly p pv sz e l'} (h : s.memory.borrows ≠ []) :
-    stmtStepBorrowsNeNil (evalNonFnEntryRetag rk s ld ly p pv sz e l') := by
-  unfold evalNonFnEntryRetag; dsimp only
-  repeat' (first | exact sn_fail | exact sn_unsup | exact sn_step h | exact sn_step_cons | split)
-
-private theorem evalStmt_deinit_borrows_ne_nil
-    {s : MachineState} {p : Place} {sp : String}
-    {ld : List LocalDecl} {ly : LayoutTable}
-    (h : s.memory.borrows ≠ []) :
-    stmtStepBorrowsNeNil (evalStmt s { kind := .deinit p, span := sp } ld ly) := by
-  unfold evalStmt; dsimp only
-  repeat' (first
-    | exact sn_fail
-    | exact sn_unsup
-    | exact sn_step (invalidateConflictingBorrows_ne_nil h)
-    | exact sn_step (invalidateConflictingBorrowsAtProj_ne_nil h)
-    | split)
+    fwOkBorrowsNeNil (foreignFrameDerefWrite l1 m1 dst rp val ld ly) :=
+  fun _ _ heq => CalleeCtxCore.foreignFrameDerefWrite_borrows_ne_nil heq h
 
 private theorem evalTerminator_drop_borrows_ne_nil
     {s : MachineState} {place : Place} {target : BasicBlockIdx}
@@ -2459,113 +1823,18 @@ private theorem evalAssignDst_borrows_ne_nil
     {l1 : List LocalSlot} {m1 : Memory}
     {ld : List LocalDecl} {ly : LayoutTable}
     (hm1 : m1.borrows ≠ []) :
-    stmtStepBorrowsNeNil (evalAssignDst s dst val l1 m1 ld ly) := by
-  rcases dst with ⟨dLoc, dProj⟩
-  cases dProj with
-  | nil =>
-    unfold evalAssignDst; try dsimp only
-    repeat' (first | exact sn_fail | exact sn_step (invalidateConflictingBorrows_ne_nil hm1) | split)
-  | cons hd tl =>
-    by_cases h_d : hd = .deref
-    · subst h_d
-      unfold evalAssignDst; try dsimp only
-      repeat' (first
-        | exact sn_fail | exact sn_unsup
-        | exact sn_step hm1
-        | exact sn_step (invalidateDerefWriteBorrowsWithLayouts_ne_nil hm1)
-        | exact sn_step (invalidateDerefWriteBorrows_ne_nil hm1)
-        | exact evalForeignFrameDerefWrite_ne_nil hm1
-        | split)
-    · rcases stripLeadingOpaqueCast_eq_nil_or_ne_nil (hd :: tl) with h_s | h_nr
-      · rw [evalAssignDst_castRoot _ _ _ _ _ _ _ _ _ h_s]
-        unfold evalAssignDst; try dsimp only
-        repeat' (first | exact sn_fail | exact sn_step (invalidateConflictingBorrows_ne_nil hm1) | split)
-      · rw [evalAssignDst_nonDeref _ _ _ _ _ _ _ _ _ h_d h_nr]
-        unfold evalAssignNonDeref; try dsimp only
-        repeat' (first
-          | exact sn_fail | exact sn_unsup
-          | exact sn_step (invalidateConflictingBorrowsAtProj_ne_nil hm1)
-          | split)
+    stmtStepBorrowsNeNil (evalAssignDst s dst val l1 m1 ld ly) :=
+  stmtStepBorrowsNeNil_of_core
+    ((CalleeCtxCore.evalAssignDst_stepCtxCB [] none [] s dst val l1 m1 ld ly
+      (CalleeCtxCore.CallerBodiesEq.refl _)).2.2.2 hm1)
 
 theorem evalStmt_borrows_ne_nil
     {s : MachineState} {stmt : Statement} {ld : List LocalDecl} {ly : LayoutTable}
     (h : s.memory.borrows ≠ []) :
-    stmtStepBorrowsNeNil (evalStmt s stmt ld ly) := by
-  rcases stmt with ⟨kind, sp⟩
-  cases kind with
-  | nop | coverage | constEvalCounter | backwardIncompatibleDropHint _ =>
-    exact sn_step h
-  | placeMention p =>
-    unfold evalStmt; dsimp only
-    repeat' (first | exact sn_fail | exact sn_step h | split)
-  | deinit p =>
-    exact evalStmt_deinit_borrows_ne_nil h
-  | storageLive loc | storageDead loc =>
-    unfold evalStmt; dsimp only
-    repeat' (first | exact sn_fail | exact sn_step (disableLocalBorrows_ne_nil h) | split)
-  | retag rk p =>
-    unfold evalStmt; dsimp only
-    repeat' (first | exact sn_fail | exact sn_unsup | exact sn_step h | exact sn_step (attachBorrowProtector_ne_nil h) | exact evalFnEntryRetag_ne_nil h | exact evalNonFnEntryRetag_ne_nil h | split)
-  | intrinsic intr =>
-    cases intr with
-    | assume op =>
-      unfold evalStmt; dsimp only
-      repeat' (first | exact sn_fail | exact sn_unsup | exact sn_step h | split)
-    | copyNonOverlapping src dst count =>
-      exact evalCopyNonOverlapping_ne_nil h
-  | setDiscriminant p vi =>
-    rcases p with ⟨pLoc, _ | ⟨phd, ptl⟩⟩
-    · unfold evalStmt evalSetDiscriminantLocal; dsimp only
-      repeat' (first
-        | exact sn_fail
-        | exact sn_unsup
-        | exact sn_step (invalidateConflictingBorrows_ne_nil h)
-        | split)
-    · by_cases h_d : phd = .deref
-      · subst h_d
-        unfold evalStmt; dsimp only
-        cases evalOperand s.frame.locals (.copy ⟨pLoc, .deref :: ptl⟩) s.memory.borrows
-            s.memory.globals ly s.memory.callerLocals ld s.memory.callStack with
-        | unsupported => exact sn_unsup
-        | ok v l1 =>
-          cases v with
-          | aggregate _ fields =>
-            dsimp only
-            cases padSetDiscriminantInitFields? ld ly ⟨pLoc, .deref :: ptl⟩ vi fields with
-            | none => exact sn_fail
-            | some _ => exact evalSetDiscriminantDerefWrite_ne_nil h
-          | _ => exact sn_fail
-        | ub =>
-          cases ptl with
-          | cons _ _ => exact sn_fail
-          | nil =>
-            dsimp only
-            repeat' (first
-              | exact sn_fail
-              | exact sn_unsup
-              | exact evalSetDiscriminantDerefWrite_ne_nil h
-              | split)
-      · rcases stripLeadingOpaqueCast_eq_nil_or_ne_nil (phd :: ptl) with h_s | h_nr
-        · rw [evalStmt_setDiscriminant_castRoot _ _ _ _ _ _ _ _ h_s]
-          unfold evalStmt evalSetDiscriminantLocal; dsimp only
-          repeat' (first
-            | exact sn_fail
-            | exact sn_unsup
-            | exact sn_step (invalidateConflictingBorrows_ne_nil h)
-            | split)
-        · rw [evalStmt_setDiscriminant_nonDeref _ _ _ _ _ _ _ _ h_d h_nr]; dsimp only
-          repeat' (first
-            | exact sn_fail
-            | exact sn_unsup
-            | exact sn_step (invalidateConflictingBorrowsAtProj_ne_nil h)
-            | split)
-  | assign dst rv =>
-    rw [evalStmt_assign_eq]
-    cases h_rv : evalRvalue s.frame.locals rv s.memory ld ly with
-    | ub => exact sn_fail
-    | unsupported => exact sn_unsup
-    | ok val l1 m1 =>
-      exact evalAssignDst_borrows_ne_nil (evalRvalue_ok_borrows_ne_nil h val l1 m1 h_rv)
+    stmtStepBorrowsNeNil (evalStmt s stmt ld ly) :=
+  stmtStepBorrowsNeNil_of_core
+    ((CalleeCtxCore.evalStmt_stepCtxCB s.memory.callees s.memory.activeCallee s.memory.traitImpls
+      s stmt ld ly (Or.inr ⟨rfl, rfl⟩)).2.2.2 h)
 
 theorem unwindFromCallStack_borrows_ne_nil
     {stk : List SavedCallerFrame} {m : Memory} {ns : MachineState}
@@ -3027,9 +2296,27 @@ theorem evalRvalue_borrows_nil_pushBaseStack
         exact evalReifyFnPointer_cons_nil_rnp calleeBody bHd bTl locals op targetTy
           nA gl nT cal tr cs ac ap nP cl fp ex ru localDecls layouts ckStr
       | fnPtrToPtr =>
-        dsimp only [m0, evalRvalue, evalFnPtrToPtr, Memory.pushBaseStack]
-        try simp only [evalOperand_nil_borrows_callStack]
-        repeat' (first | exact rnp_ub | exact rnp_unsup | exact rnp_ok rfl | split)
+        show rvalNilPushEq calleeBody (bHd :: bTl)
+          (evalFnPtrToPtr locals op targetTy (Memory.pushBaseStack calleeBody (bHd :: bTl) m0) localDecls layouts)
+          (evalFnPtrToPtr locals op targetTy m0 localDecls layouts)
+        have h_op :
+            evalOperand locals op (Memory.pushBaseStack calleeBody (bHd :: bTl) m0).borrows
+              (Memory.pushBaseStack calleeBody (bHd :: bTl) m0).globals layouts
+              (Memory.pushBaseStack calleeBody (bHd :: bTl) m0).callerLocals localDecls
+              (Memory.pushBaseStack calleeBody (bHd :: bTl) m0).callStack =
+            evalOperand locals op m0.borrows m0.globals layouts m0.callerLocals localDecls m0.callStack := by
+          dsimp only [m0, Memory.pushBaseStack]
+          exact (evalOperand_nil_borrows_callStack ..).trans (evalOperand_nil_borrows_callStack ..).symm
+        have h1 := evalFnPtrToPtr_of_fields_eq (targetTy := targetTy) h_op rfl rfl
+        have h2 := evalFnPtrToPtr_of_fields_eq (locals := locals) (op := op) (targetTy := targetTy)
+          (mem₁ := m0) (mem₂ := m0) (localDecls := localDecls) (layouts := layouts) rfl rfl rfl
+        rw [h1]
+        cases hr : evalFnPtrToPtr locals op targetTy m0 localDecls layouts with
+        | ub => exact rnp_ub
+        | unsupported => exact rnp_unsup
+        | ok v l m =>
+          rw [hr] at h2; dsimp only [RvalueEvalResult.withMem] at h2 ⊢
+          have hm : m = m0 := (RvalueEvalResult.ok.inj h2).2.2; subst hm; exact rnp_ok rfl
       | ptrToPtr =>
         dsimp only [m0, evalRvalue, evalCastPtrToPtr, Memory.pushBaseStack, lookupBorrow]
         try simp only [evalOperand_nil_borrows_callStack]
@@ -3121,30 +2408,93 @@ theorem evalRvalue_borrows_nil_pushBaseStack
         try simp only [evalOperand_nil_borrows_callStack]
         repeat' (first | exact rnp_ub | exact rnp_unsup | exact rnp_ok rfl | split)
       | ptrMetadata =>
-        dsimp only [m0, evalRvalue, evalUnaryPtrMetadata, Memory.pushBaseStack]
-        try simp only [evalOperand_nil_borrows_callStack]
-        repeat' (first | exact rnp_ub | exact rnp_unsup | exact rnp_ok rfl | split)
+        show rvalNilPushEq calleeBody (bHd :: bTl)
+          (evalUnaryPtrMetadata locals op (Memory.pushBaseStack calleeBody (bHd :: bTl) m0) localDecls layouts)
+          (evalUnaryPtrMetadata locals op m0 localDecls layouts)
+        have h_op :
+            evalOperand locals op (Memory.pushBaseStack calleeBody (bHd :: bTl) m0).borrows
+              (Memory.pushBaseStack calleeBody (bHd :: bTl) m0).globals layouts
+              (Memory.pushBaseStack calleeBody (bHd :: bTl) m0).callerLocals localDecls
+              (Memory.pushBaseStack calleeBody (bHd :: bTl) m0).callStack =
+            evalOperand locals op m0.borrows m0.globals layouts m0.callerLocals localDecls m0.callStack := by
+          dsimp only [m0, Memory.pushBaseStack]
+          exact (evalOperand_nil_borrows_callStack ..).trans (evalOperand_nil_borrows_callStack ..).symm
+        have h1 := evalUnaryPtrMetadata_of_evalOperand_eq h_op
+        have h2 := evalUnaryPtrMetadata_of_evalOperand_eq (locals := locals) (op := op)
+          (mem₁ := m0) (mem₂ := m0) (localDecls := localDecls) (layouts := layouts) rfl
+        rw [h1]
+        cases hr : evalUnaryPtrMetadata locals op m0 localDecls layouts with
+        | ub => exact rnp_ub
+        | unsupported => exact rnp_unsup
+        | ok v l m =>
+          rw [hr] at h2; dsimp only [RvalueEvalResult.withMem] at h2 ⊢
+          have hm : m = m0 := (RvalueEvalResult.ok.inj h2).2.2; subst hm; exact rnp_ok rfl
     | discriminant place =>
-      dsimp only [m0, evalRvalue, evalPlaceDiscriminant, Memory.pushBaseStack]
-      try simp only [evalOperand_nil_borrows_callStack]
-      try simp only [evalPlaceRead_nil_borrows_callStack]
-      try simp only [checkSafeRefDerefOk_nil_borrows]
-      repeat' (first | exact rnp_ub | exact rnp_unsup | exact rnp_ok rfl | split)
+      have hDisc : ∀ v l,
+          rvalNilPushEq calleeBody (bHd :: bTl)
+            (evalPlaceDiscriminant v l (Memory.pushBaseStack calleeBody (bHd :: bTl) m0) place localDecls layouts)
+            (evalPlaceDiscriminant v l m0 place localDecls layouts) :=
+        fun v l => rnp_of_eq (evalPlaceDiscriminant_pushBaseStack calleeBody (bHd :: bTl) v l m0 place localDecls layouts)
+      have h_op :
+          evalOperand locals (.copy place) (Memory.pushBaseStack calleeBody (bHd :: bTl) m0).borrows
+            (Memory.pushBaseStack calleeBody (bHd :: bTl) m0).globals layouts
+            (Memory.pushBaseStack calleeBody (bHd :: bTl) m0).callerLocals localDecls
+            (Memory.pushBaseStack calleeBody (bHd :: bTl) m0).callStack =
+          evalOperand locals (.copy place) m0.borrows m0.globals layouts m0.callerLocals localDecls m0.callStack := by
+        dsimp only [m0, Memory.pushBaseStack]
+        exact (evalOperand_nil_borrows_callStack ..).trans (evalOperand_nil_borrows_callStack ..).symm
+      dsimp only [evalRvalue]
+      rw [h_op]
+      repeat' (first
+        | exact rnp_ub | exact rnp_unsup | exact rnp_ok rfl
+        | exact hDisc _ _
+        | split)
     | aggregate kind ops =>
       cases kind with
       | rawPtr pt _ =>
-        dsimp only [m0, evalRvalue, evalAggregateRawPtr, Memory.pushBaseStack]
-        try simp only [evalOperands_nil_borrows_callStack]
-        repeat' (first | exact rnp_ub | exact rnp_unsup | exact rnp_ok rfl | split)
-      | adt dp vi af =>
-        dsimp only [m0, evalRvalue, evalAggregateAdt, Memory.pushBaseStack]
-        try simp only [evalOperands_nil_borrows_callStack]
-        cases evalOperands locals ops [] gl layouts cl localDecls [] with
+        show rvalNilPushEq calleeBody (bHd :: bTl)
+          (evalAggregateRawPtr locals pt ops (Memory.pushBaseStack calleeBody (bHd :: bTl) m0) localDecls layouts)
+          (evalAggregateRawPtr locals pt ops m0 localDecls layouts)
+        have h_op :
+            evalOperands locals ops (Memory.pushBaseStack calleeBody (bHd :: bTl) m0).borrows
+              (Memory.pushBaseStack calleeBody (bHd :: bTl) m0).globals layouts
+              (Memory.pushBaseStack calleeBody (bHd :: bTl) m0).callerLocals localDecls
+              (Memory.pushBaseStack calleeBody (bHd :: bTl) m0).callStack =
+            evalOperands locals ops m0.borrows m0.globals layouts m0.callerLocals localDecls m0.callStack := by
+          dsimp only [m0, Memory.pushBaseStack]
+          exact (evalOperands_nil_borrows_callStack ..).trans (evalOperands_nil_borrows_callStack ..).symm
+        have h1 := evalAggregateRawPtr_of_evalOperands_eq (pointeeTy := pt) h_op
+        have h2 := evalAggregateRawPtr_of_evalOperands_eq (locals := locals) (pointeeTy := pt) (ops := ops)
+          (mem₁ := m0) (mem₂ := m0) (localDecls := localDecls) (layouts := layouts) rfl
+        rw [h1]
+        cases hr : evalAggregateRawPtr locals pt ops m0 localDecls layouts with
         | ub => exact rnp_ub
         | unsupported => exact rnp_unsup
-        | ok _ _ =>
-          dsimp only
-          repeat' (first | exact rnp_ub | exact rnp_unsup | exact rnp_ok rfl | split)
+        | ok v l m =>
+          rw [hr] at h2; dsimp only [RvalueEvalResult.withMem] at h2 ⊢
+          have hm : m = m0 := (RvalueEvalResult.ok.inj h2).2.2; subst hm; exact rnp_ok rfl
+      | adt dp vi af =>
+        show rvalNilPushEq calleeBody (bHd :: bTl)
+          (evalAggregateAdt locals dp vi af ops (Memory.pushBaseStack calleeBody (bHd :: bTl) m0) localDecls layouts)
+          (evalAggregateAdt locals dp vi af ops m0 localDecls layouts)
+        have h_op :
+            evalOperands locals ops (Memory.pushBaseStack calleeBody (bHd :: bTl) m0).borrows
+              (Memory.pushBaseStack calleeBody (bHd :: bTl) m0).globals layouts
+              (Memory.pushBaseStack calleeBody (bHd :: bTl) m0).callerLocals localDecls
+              (Memory.pushBaseStack calleeBody (bHd :: bTl) m0).callStack =
+            evalOperands locals ops m0.borrows m0.globals layouts m0.callerLocals localDecls m0.callStack := by
+          dsimp only [m0, Memory.pushBaseStack]
+          exact (evalOperands_nil_borrows_callStack ..).trans (evalOperands_nil_borrows_callStack ..).symm
+        have h1 := evalAggregateAdt_of_evalOperands_eq (defPath := dp) (variantIdx := vi) (activeField := af) h_op
+        have h2 := evalAggregateAdt_of_evalOperands_eq (locals := locals) (defPath := dp) (variantIdx := vi)
+          (activeField := af) (ops := ops) (mem₁ := m0) (mem₂ := m0) (localDecls := localDecls) (layouts := layouts) rfl
+        rw [h1]
+        cases hr : evalAggregateAdt locals dp vi af ops m0 localDecls layouts with
+        | ub => exact rnp_ub
+        | unsupported => exact rnp_unsup
+        | ok v l m =>
+          rw [hr] at h2; dsimp only [RvalueEvalResult.withMem] at h2 ⊢
+          have hm : m = m0 := (RvalueEvalResult.ok.inj h2).2.2; subst hm; exact rnp_ok rfl
       | _ =>
         dsimp only [m0, evalRvalue, Memory.pushBaseStack]
         try simp only [evalOperands_nil_borrows_callStack]
@@ -3634,6 +2984,10 @@ private theorem evalCopyNonOverlappingCall_borrows_ne_nil_of_noCallWP
           s'.frame.locals destination targetBb .unit (h_sn s' hs') h_st
       · rw [hf] at h_st; exact False.elim h_st
       · rw [hu] at h_st; exact False.elim h_st
+
+private theorem opt_guard_eq_some {α : Type} {b : Bool} {x : Option α} {v : α}
+    (h : (match b with | true => none | false => x) = some v) : x = some v := by
+  cases b with | true => cases h | false => exact h
 
 private theorem borrowsAfterWriteBytes_ne_nil
     {bs bs' : List BorrowEntry} {ap : List Nat} {dt : Nat} {de : BorrowEntry}
