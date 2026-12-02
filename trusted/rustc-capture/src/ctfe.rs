@@ -312,7 +312,8 @@ struct CtfeBodySummary {
     in_trusted_core: bool,
     /// Whether this body mentions trait associated items, `Drop` terminators,
     /// or composite types whose concrete trait implementations or `const Drop`
-    /// destructors must be resolved after analysis outside any query hook.
+    /// destructors must be resolved after analysis, by [`drain_worklist`]
+    /// rather than by the hook that produced this summary.
     needs_post_analysis_resolve: bool,
     /// The body's definition path, kept so that the verdict, which is
     /// computed after the compiler is gone, can say how a body was reached.
@@ -1626,8 +1627,15 @@ fn summarize_mir_body<'tcx>(
 ///     );
 /// ```
 ///
-/// This helper runs only after analysis and outside every query hook, so trait
-/// selection cannot form a query cycle with `mir_for_ctfe`. It returns `None`
+/// This helper runs only after analysis, from [`drain_worklist`], on a body
+/// whose MIR is already cached, so trait selection cannot form a query
+/// cycle with `mir_for_ctfe`. It is not always outside a query, though:
+/// when the scan follows a late evaluation
+/// ([`drain_post_analysis_if_idle`]) it runs inside the provider of the
+/// evaluation query that just finished. Should trait selection ever ask
+/// for that same evaluation, the compiler reports a query cycle as an
+/// error, and the session fails without publishing a manifest. No such
+/// cycle has been observed. It returns `None`
 /// when `did` is not a trait associated function or constant, when arguments
 /// contain escaping bound variables, inference variables, or errors, or when
 /// resolution stays on `did` itself.
@@ -1680,8 +1688,10 @@ fn resolve_trait_assoc<'tcx>(
 /// items are never executed by the interpreter in the defining crate, so
 /// [`CtfeMirScanner`] sees only trait declarations (`Tr::f`, `HasConst::C`)
 /// and composite local/drop types (`Wrapper`). Running this visitor from
-/// [`drain_worklist`] after analysis — outside any query provider — closes
-/// those edges without risking query cycles.
+/// [`drain_worklist`] after analysis, on bodies whose MIR is already
+/// cached, closes those edges. [`resolve_trait_assoc`] describes the one
+/// case in which it runs inside a query provider and what a query cycle
+/// would lead to there.
 struct CtfePostAnalysisResolver<'a, 'tcx> {
     tcx: TyCtxt<'tcx>,
     owner_def: DefId,
